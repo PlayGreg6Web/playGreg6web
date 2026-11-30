@@ -17,6 +17,7 @@
 #include <map>
 #include <string>
 
+#include "gpu/native_exec/create_time_model.h"
 #include "gpu/native_exec/present_model.h"
 #include "gpu/native_exec/shader_quarantine.h"
 #include <vector>
@@ -355,6 +356,8 @@ struct ExecutorStats {
     uint64_t slow_packets = 0;
     uint64_t slow_packet_max_ns = 0;
     uint64_t textures_created = 0;
+    // Time in device.CreateTexture (+ default view) and the slow creates among it (create_time_model.h).
+    CreateTimeStats texture_create;
     uint64_t texture_uploads = 0;
     uint64_t texture_upload_bytes = 0;
     // ClearTexture (clear_model.h): textures zeroed on the GPU, the zero-buffer copies and texel bytes
@@ -366,6 +369,15 @@ struct ExecutorStats {
     uint64_t clear_flushes = 0;
     uint64_t clears_covered = 0;
     uint64_t clears_missing = 0;
+    // ... and the clears that were not encoded because nothing had written the texture since it was
+    // created or last zeroed (with the bytes they would have copied); of the clears that were, how many
+    // (and bytes) were due to a write / a copy / a texture the GPU can write (storage, render
+    // attachment) and how many were of a chain under 64 KiB, 1 MiB, 4 MiB, 16 MiB and bigger.
+    uint64_t clears_skipped_clean = 0;
+    uint64_t clear_bytes_skipped = 0;
+    uint64_t clear_reason_count[3] = {0, 0, 0};
+    uint64_t clear_reason_bytes[3] = {0, 0, 0};
+    uint64_t clear_size_count[5] = {0, 0, 0, 0, 0};
     uint64_t texture_copies = 0;  // CopyTexture (opcode 62) copies encoded
     uint64_t samplers_created = 0;
     uint64_t bind_group_layouts = 0;
@@ -762,5 +774,10 @@ private:
     explicit NativeExecutor(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
 };
+
+// True when the executor has no shader-worker job and no async pipeline compile outstanding: the compile
+// capacity is free, so a pipeline prewarm submitted now does not wait behind (or slow down) the title's own
+// compiles. Readable from any thread (the prewarm builder polls it while the pump is busy).
+bool compile_idle() noexcept;
 
 }  // namespace playgta6::gpu::native_exec

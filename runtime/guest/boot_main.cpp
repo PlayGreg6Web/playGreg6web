@@ -30,6 +30,9 @@
 //                        lifted functions (sub_<guest VA>) / runtime / OS and writes `guest_profile` (flat + inclusive top-N per thread)
 //                        into the boot report plus <report>.guest-profile.collapsed.txt (flamegraph.pl input); with
 //                        --live-executor / --window the executor's pump thread is sampled too (thread_id 4294901761)
+//   --profile-split-ms <ms>[,<ms>]  with --profile-guest: also write one collapsed file per time window
+//                        (<report>.guest-profile.<from>-<to>ms.collapsed.txt, the last one <from>-endms), split at these run
+//                        times in ms since launch (window = [from, to); the first starts at --profile-start-ms; at most 64 points)
 //   --no-present-pacing  presents do not wait for the 60 Hz vblank (benchmarks; gpu/present_pacing.h)
 //   --flush-full         CPU-visible buffer flush compares every buffer / uniform range at every
 //                        submission (the pre-#1963 behaviour; A/B runs)
@@ -168,6 +171,7 @@
 #include "gpu/native_exec/native_executor.h"
 #endif
 #include "guest/input_script.h"
+#include "guest/profile_windows.h"
 #include "guest/keymap.h"
 #include "guest/stop_message.h"
 #include "gpu/gpu_va_watch.h"
@@ -296,6 +300,7 @@ struct Options {
     bool profile_guest = false;           // --profile-guest[=hz]: per-function flat + inclusive guest profile (report guest_profile + collapsed stacks)
     uint64_t profile_guest_hz = 1000;
     uint64_t profile_start_ms = 0;        // --profile-start-ms: sample only from this time on (a screen's window)
+    std::vector<uint64_t> profile_split_ms;  // --profile-split-ms: extra collapsed-stack files per time window
     std::string audio_dump;         // --audio-dump: WAV of the stereo mix
     std::string audio_mmcss;        // --audio-mmcss / PLAYGTA6_AUDIO_MMCSS (empty = default)
     bool audio_out = false;         // --audio-out: live WASAPI playback of the stereo mix
@@ -385,6 +390,7 @@ void usage() {
                  "                     [--cmdline <text>] [--survey] [--max-calls N] [--max-ms N]\n"
                  "                     [--watchdog-ms N] [--stack BYTES] [--host-stack-mb N]\n"
                  "                     [--report <file>] [--summary <file>] [--no-tls-callbacks]\n"
+                 "                     [--profile-guest[=hz]] [--profile-start-ms N] [--profile-split-ms <ms>[,<ms>]]\n"
                  "                     [--no-entry] [--quiet] [--no-fault-record] [--dump-on-fault] [--no-dump-guest-memory] [--watch-guest-va <addr>[:len]] [--probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG+OFF,MIN][:caller=ADDR]] [--probe-file FILE] [--probe-out FILE] [--hw-watch [name=]ADDR[,OFF...][:LEN]] [--hw-watch-out FILE] [--record-indirect-targets <file>] [--no-present-pacing] [--no-xmem-shared-pages] [--flush-full|--flush-crosscheck [n]]\n"
                  "                     [--gpu-capture <file> [--gpu-capture-frames N] [--gpu-capture-payloads]\n"
                  "                      [--gpu-capture-start-ms N | --gpu-capture-start-at-script]]\n"
@@ -493,6 +499,12 @@ bool parse(int argc, char** argv, Options& o) {
             o.profile_guest = true;
             if (a.size() > 15) {
                 if (!parse_u64(a.substr(16).c_str(), o.profile_guest_hz) || o.profile_guest_hz == 0) return false;
+            }
+        } else if (a == "--profile-split-ms" && i + 1 < argc) {
+            if (!playgta6::guest::parse_profile_splits(argv[++i], o.profile_split_ms)) {
+                std::fprintf(stderr, "--profile-split-ms: <ms>[,<ms>] (at most %zu points)\n",
+                             playgta6::guest::kMaxProfileSplits);
+                return false;
             }
         } else if (a == "--no-present-pacing") {
             o.present_pacing = false;
@@ -1037,6 +1049,8 @@ struct GuestProfileThread {
 };
 std::map<uint32_t, GuestProfileThread> g_gp_threads;
 std::map<std::string, uint64_t> g_gp_collapsed;
+playgta6::guest::ProfileWindows g_gp_windows;  // --profile-split-ms, one collapsed map per window
+size_t g_gp_window = 0;
 uint64_t g_gp_dropped_stacks = 0;
 uint64_t g_gp_rounds = 0;
 double g_gp_elapsed_ms = 0;
@@ -1128,6 +1142,7 @@ void gp_record(uint32_t thread_id, const CONTEXT& ctx, uint64_t top) {
     if (!outer_guest.empty()) {
         ++t.entry[outer_guest];
     }
+    g_gp_windows.add(g_gp_window, stack);
     auto it = g_gp_collapsed.find(stack);
     if (it != g_gp_collapsed.end()) {
         ++it->second;
@@ -1195,10 +1210,17 @@ void gp_finish() {
     }
     const std::string path = g_options.report + ".guest-profile.collapsed.txt";
     write_text(path, collapsed);
+    for (size_t w = 0; w < g_gp_windows.size(); ++w) {
+        write_text(g_options.report + ".guest-profile." +
+                       playgta6::guest::profile_window_label(g_options.profile_split_ms, g_options.profile_start_ms, w) +
+                       ".collapsed.txt",
+                   g_gp_windows.text(w));
+    }
     std::fprintf(stderr, "[harness] guest profile: %" PRIu64 " samples, collapsed stacks in %s\n", total, path.c_str());
 }
 
 void profile_loop(uint64_t interval_us, uint64_t start_ms) {
+    g_gp_windows.configure(g_options.profile_split_ms.size(), kGpMaxCollapsedKeys);
     const auto begin = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point sampling_begin{};
     while (!g_profile_stop.load(std::memory_order_relaxed)) {
@@ -1211,6 +1233,9 @@ void profile_loop(uint64_t interval_us, uint64_t start_ms) {
             std::lock_guard<std::mutex> lock(g_profile_mutex);
             threads = g_profile_threads;
         }
+        const auto run_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count());
+        g_gp_window = playgta6::guest::profile_window_index(g_options.profile_split_ms, run_ms);
         for (const SampledThread& t : threads) {
             if (SuspendThread(t.handle) == static_cast<DWORD>(-1)) {
                 continue;
@@ -2180,10 +2205,7 @@ int main(int argc, char** argv) {
         const std::string path = from_flag ? g_options.bcpack_tables : (env != nullptr ? env : "");
         if (!path.empty()) {
             std::string error;
-            if (os::bcpack::load_tables_file(path, &error)) {
-                std::fprintf(stderr, "[harness] BCPack tables loaded from %s (%s)\n", path.c_str(),
-                             os::bcpack::supported_formats(*os::bcpack::active_tables()).c_str());
-            } else {
+            if (!os::bcpack::load_tables_file(path, &error)) {
                 std::fprintf(stderr, "[harness] %s: BCPack tables not loaded: %s\n", from_flag ? "error" : "warning",
                              error.c_str());
                 if (from_flag) {
@@ -2191,6 +2213,8 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        const auto active = os::bcpack::active_tables();
+        std::fprintf(stderr, "[harness] %s\n", os::bcpack::tables_status_line(active.get(), path).c_str());
     }
     // Write tracking on the guest address space (Windows): the GPU layer then compares only the
     // written pages of CPU-visible buffers at each ExecuteCommandLists instead of whole buffers.
@@ -2359,7 +2383,12 @@ int main(int argc, char** argv) {
 #ifdef PLAYGTA6_NATIVE_EXECUTOR
                      // --live-executor: build only while the pump is idle, so a prewarm compile never
                      // queues ahead of the title's own batches (it starved the menu-to-ingame load).
-                     []() { return !g_live_started || g_live.idle(); }
+                     []() { return !g_live_started || g_live.idle(); },
+                     // ... but a busy pump still takes one build per interval while no compile (shader
+                     // worker job, async pipeline) is outstanding: the build then neither queues behind
+                     // nor delays a compile of the title's, and the warm list is not starved by a
+                     // pump that is never idle during the load.
+                     []() { return g_live_started && ne::compile_idle(); }
 #else
                      {}
 #endif
@@ -2555,6 +2584,8 @@ int main(int argc, char** argv) {
     // the browser's input bridge writes (the title reads it through the GameInput adapter).
     static playgta6::InputState script_input{};
     static std::unique_ptr<playgta6::guest::InputScriptPlayer> script_player;
+    static playgta6::InputState host_state{};
+    static playgta6::guest::InputHandover input_handover;
     if (!g_options.watch_gpu_va.empty()) {
         std::string error;
         if (!gpu::va_watch::configure(g_options.watch_gpu_va, &error)) {
@@ -2629,9 +2660,21 @@ int main(int argc, char** argv) {
         // press edge so the title's next GameInput reading still sees it once, as with --host-input.
         script_player->set_on_write([] { playgta6::os::scarlett::sample_game_input_presses(); });
         script_player->set_log(true);
+        if (g_options.host_input) {
+            // Script first, then the real keyboard/pad: at the end of the script or at the first host event.
+            script_player->set_live_yield_probe([] { return playgta6::guest::host_input_active(host_state); });
+            script_player->set_on_done([](bool yielded) {
+                const auto reason = yielded ? playgta6::guest::HandoverReason::HostInput
+                                            : playgta6::guest::HandoverReason::ScriptFinished;
+                if (input_handover.engage(reason)) {
+                    playgta6::os::scarlett::set_game_input_state(&host_state);
+                    std::fprintf(stderr, "[harness] %s\n", playgta6::guest::InputHandover::message(reason));
+                }
+            });
+        }
         script_player->start();
-    } else if (g_options.host_input) {
-        static playgta6::InputState host_state{};
+    }
+    if (g_options.host_input) {
         static playgta6::guest::host_input::HostInputSource host_source(&host_state);
         {
             playgta6::guest::keymap::Keymap map;
@@ -2647,7 +2690,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[harness] keymap: %s%s\n", used.empty() ? "built-in table" : used.c_str(),
                          map.mouse_look ? " (mouse look on)" : "");
         }
-        playgta6::os::scarlett::set_game_input_state(&host_state);
+        if (!script_player) {
+            playgta6::os::scarlett::set_game_input_state(&host_state);
+        }
         playgta6::os::scarlett::set_game_input_press_sampler(true);
         static playgta6::guest::InputRecorder recorder;
         if (!g_options.record_input.empty()) {
@@ -2663,7 +2708,8 @@ int main(int argc, char** argv) {
         g_host_source.store(&host_source);
 #endif
         host_source.start();
-        std::fprintf(stderr, "[harness] host input: XInput pad + keyboard\n");
+        std::fprintf(stderr, "[harness] host input: XInput pad + keyboard%s\n",
+                     script_player ? " (after the input script)" : "");
     }
     if (!g_options.record_input.empty() && !g_options.host_input) {
         std::fprintf(stderr, "[harness] --record-input needs --host-input\n");

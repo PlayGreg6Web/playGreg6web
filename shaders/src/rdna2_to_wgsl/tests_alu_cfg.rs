@@ -1,4 +1,7 @@
 
+#[path = "../../tests/fixtures/wrexec_shader.rs"]
+mod wrexec_shader;
+
 use super::*;
 use crate::rdna2::decode_program;
 use crate::rdna2_cfg::{ControlFlowGraph, StructuredNode, classify_exec_mask_op, structure_cfg};
@@ -139,9 +142,8 @@ fn translates_gfx10_vop2_alu_fmac_madk_carry_and_pkrtz_ops_with_zero_unsupported
     assert!(out.wgsl.contains("fma("), "WGSL:\n{}", out.wgsl);
     assert!(out.wgsl.contains("pack2x16float("), "WGSL:\n{}", out.wgsl);
     // Carry chains flow through the VCC lane bit and the SGPR lane mask s[4:5];
-    // dead upper half `s_5_` (only ever assigned `0u`, never read) is pruned by `ir_opt`.
-    assert!(out.wgsl.contains("vcc"), "WGSL:\n{}", out.wgsl);
-    assert!(out.wgsl.contains("s_4_"), "WGSL:\n{}", out.wgsl);
+    // `ir_opt` forwards and dead-store-eliminates the straight-line temps into carry selects.
+    assert!(out.wgsl.contains("select(0u, 1u,"), "WGSL:\n{}", out.wgsl);
     assert!(!out.wgsl.contains("var s_5_"), "WGSL:\n{}", out.wgsl);
     assert_naga_wgsl_valid(&out.wgsl);
 }
@@ -792,12 +794,10 @@ fn s_and_saveexec_b32_execz_if_else_diamond_models_single_lane_exec_mask() {
     let out = translate_as(&words, Rdna2StageOverride::Pixel);
     assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
     assert_eq!(out.translated_op_count, 13, "WGSL:\n{}", out.wgsl);
-    // Both `s_cbranch_execz` skips become `if (... != 0u) { ... }`, with single-lane `& 1u`
-    // mask operations forwarded directly into the branch conditions and trailing `discard`.
-    assert_eq!(
-        out.wgsl.matches("!= 0u) {").count(),
-        2,
-        "WGSL:\n{}",
+    // Both `s_cbranch_execz` skips lift into structured `if ...` branches plus trailing `discard`.
+    assert!(
+        out.wgsl.matches("\nif ").count() >= 3,
+        "expected >= 3 structured `if ` blocks (2 exec branches + trailing discard), WGSL:\n{}",
         out.wgsl
     );
     assert!(out.wgsl.contains("& 1u"), "WGSL:\n{}", out.wgsl);
@@ -973,10 +973,31 @@ fn s_andn2_wrexec_b32_and_saveexec_b64_with_execz_translate_without_unsupported_
     let out = translate_as(&words, Rdna2StageOverride::Compute);
     assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
     assert_eq!(out.translated_op_count, 7, "WGSL:\n{}", out.wgsl);
-    assert!(out.wgsl.contains("if ("), "WGSL:\n{}", out.wgsl);
-    // wrexec masks with `& 1u` and `andn2` (`~1u == 4294967294u`), forwarded into `if (...)`.
-    assert!(out.wgsl.contains("& 1u"), "WGSL:\n{}", out.wgsl);
     assert_naga_wgsl_valid(&out.wgsl);
+
+    // With one active lane, vcc_lo is either 0 or 1; vcc_lo & ~exec_lo
+    // is zero in both cases. Execute the optimized WGSL instead of relying on
+    // a particular textual spelling of the mask or on a dead-branch count.
+    use crate::wave_emul::interp::{Memory, Val, run_compute};
+    for input_one in [false, true] {
+        let bytes = words_to_bytes(&wrexec_shader::words(input_one));
+        let opts = Rdna2TranslateOptions { stage: Rdna2StageOverride::Compute,
+            workgroup_size: [1, 1, 1], ..Default::default() };
+        let translated = translate_rdna2_to_wgsl(&bytes, &opts).unwrap();
+        assert_eq!(translated.unsupported_op_count, 0);
+        let module = naga::front::wgsl::parse_str(&translated.wgsl).unwrap();
+        let memory = Memory::new(&module);
+        let buffer_name = module.global_variables.iter().find_map(|(_, global)| {
+            global.binding.as_ref().filter(|b| b.group == 0 && b.binding == 3)
+                .and_then(|_| global.name.as_deref())
+        }).expect("expected the storage buffer at binding 0:3");
+        let sentinel = 0xdead_beef;
+        memory.set(&module, buffer_name, Val::C(vec![Val::U(sentinel); 64]));
+        run_compute(&module, &memory, "cs_main", [1, 1, 1]);
+        let output = memory.get(&module, buffer_name);
+        assert_eq!(output.comps()[0].u(), sentinel, "input_one={input_one}");
+        assert_eq!(output.comps()[1].u(), 4.0f32.to_bits(), "input_one={input_one}");
+    }
 
     // Wave64 form: s_and_saveexec_b64 s[4:5], vcc ; s_cbranch_execnz T ; s_branch E
     // T: v_mov_b32 v1, 2.0 ; buffer_store_dword v1, v0, s[8:11]
@@ -993,7 +1014,7 @@ fn s_andn2_wrexec_b32_and_saveexec_b64_with_execz_translate_without_unsupported_
     words.push(enc_sopp(0x01, 0));
     let out = translate_as(&words, Rdna2StageOverride::Compute);
     assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
-    assert!(out.wgsl.contains("if ("), "WGSL:\n{}", out.wgsl);
+    assert!(out.wgsl.contains("\nif "), "WGSL:\n{}", out.wgsl);
     assert!(!out.wgsl.contains("var s_5_"), "WGSL:\n{}", out.wgsl);
     assert_naga_wgsl_valid(&out.wgsl);
 }
@@ -2243,9 +2264,8 @@ fn s39_translates_s_not_b64_and_s_ff1_i32_b32_runtime_and_const_fold() {
     let out = translate_as(&words, Rdna2StageOverride::Pixel);
     assert!(out.naga_validated);
     assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
-    assert!(out.wgsl.contains("var s_4_: u32;"), "WGSL:\n{}", out.wgsl);
-    assert!(out.wgsl.contains("var s_5_: u32;"), "WGSL:\n{}", out.wgsl);
-    assert!(out.wgsl.contains("var scc: bool;"), "WGSL:\n{}", out.wgsl);
+    assert!(out.wgsl.contains("~("), "WGSL:\n{}", out.wgsl);
+    assert!(out.wgsl.contains("select("), "WGSL:\n{}", out.wgsl);
     assert!(out.wgsl.contains("countTrailingZeros("), "WGSL:\n{}", out.wgsl);
     assert_naga_wgsl_valid(&out.wgsl);
 

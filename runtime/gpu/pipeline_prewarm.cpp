@@ -262,8 +262,23 @@ bool PipelinePrewarm::note_locked(const Identity& id, PrewarmDetail detail) {
         } else if (s.state == State::Done) {
             set_slot_state(s, State::Used);  // built ahead of the title's first use
         }
+        promote_ahead_locked(it->second - 1);
     }
     return true;
+}
+
+void PipelinePrewarm::promote_ahead_locked(size_t index) {
+    // The list is in the order earlier runs first used the pipelines, so the title is about to ask for the
+    // entries right after the one it reached: build those before the rest of the speculative queue (which
+    // may still start with entries the title has already passed or will not need for a while).
+    const size_t end = std::min(slots_.size(), index + 1 + kPrewarmLookahead);
+    for (size_t i = index + 1; i < end; ++i) {
+        Slot& s = slots_[i];
+        if (s.state != State::Queued || s.in_priority) continue;
+        s.in_priority = true;
+        priority_queue_.push_back(static_cast<uint32_t>(i + 1));
+        ++priority_queued_;
+    }
 }
 
 bool PipelinePrewarm::note_title_pipeline(uint32_t kind, uint64_t key0, uint64_t key1) {
@@ -371,6 +386,21 @@ void PipelinePrewarm::note_unrecorded(PrewarmUnrecorded why, uint64_t key0, uint
     }
 }
 
+void PipelinePrewarm::note_no_key(PrewarmNoKey cause, uint64_t identity) {
+    std::lock_guard<std::mutex> lock(mu_);
+    ++unrecorded_no_key_;
+    ++no_key_by_cause_[static_cast<size_t>(cause)];
+    if (identity != 0 && no_key_identities_.size() < kNoKeyIdentities &&
+        std::find(no_key_identities_.begin(), no_key_identities_.end(), identity) == no_key_identities_.end()) {
+        no_key_identities_.push_back(identity);
+    }
+}
+
+std::vector<uint64_t> PipelinePrewarm::no_key_identities() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return no_key_identities_;
+}
+
 const char* prewarm_provenance_name(PrewarmProvenance p) noexcept {
     switch (p) {
         case PrewarmProvenance::Prewarmed: return "prewarmed";
@@ -469,6 +499,7 @@ PrewarmDiagnostics PipelinePrewarm::diagnostics() const {
     d.priority_queued = priority_queued_;
     d.unrecorded_no_key = unrecorded_no_key_;
     d.unrecorded_layout = unrecorded_layout_;
+    for (size_t i = 0; i < 3; ++i) d.no_key_by_cause[i] = no_key_by_cause_[i];
     for (const Slot& s : slots_) d.kept_unreached += keep_unreached(s) ? 1u : 0u;
     d.builds_completed = builds_completed_;
     d.avg_build_ns = builds_completed_ != 0 ? (total_ns_ / builds_completed_) : 0;
@@ -502,6 +533,8 @@ void PipelinePrewarm::reset() {
     priority_queued_ = 0;
     unrecorded_no_key_ = 0;
     unrecorded_layout_ = 0;
+    for (uint32_t& n : no_key_by_cause_) n = 0;
+    no_key_identities_.clear();
     layout_unreplayable_.clear();
     builds_completed_ = 0;
     for (size_t i = 0; i < 5; ++i) latency_buckets_[i] = 0;

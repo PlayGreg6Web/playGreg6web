@@ -1630,13 +1630,18 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
     if (!b.running.load(std::memory_order_relaxed)) {
         return;
     }
-    const uint64_t gen = b.generation.load(std::memory_order_acquire);
-    if (t_observer.generation != gen) {
+    // Per-call path (a sort loop dispatches a comparator per element): every thread_local is read
+    // once into a local, the probe checks are filtered before their arguments are gathered.
+    ThreadLocalObserver& obs = t_observer;
+    GuestThreadContext* const active = t_active;
+    uint64_t& dispatch_count = t_dispatch_count;
+    if (obs.generation != b.generation.load(std::memory_order_acquire)) {
         bind_thread_observer(b);
     }
-    if (++t_observer.dispatch_pending >= kDispatchBatchSize) {
-        t_observer.flush_dispatches();
+    if (++obs.dispatch_pending >= kDispatchBatchSize) {
+        obs.flush_dispatches();
     }
+    const bool synthetic = is_synthetic_address(target);
     if (b.bink.active()) {
         bool first = false;
         const long bink_index = b.bink.hit(target, &first);
@@ -1647,7 +1652,7 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
     if (b.guest_probes.active()) {
         guest_probe_hit(b, state, b.guest_probes.find(target), target, false);
     }
-    if (b.audio_probes.active()) {
+    if (b.audio_probes.active() && b.audio_probes.may_hit(target)) {
         const uint64_t args[AudioProbes::kArgs] = {state->gpr[GuestReg::Rcx], state->gpr[GuestReg::Rdx],
                                                    state->gpr[GuestReg::R8], state->gpr[GuestReg::R9]};
         bool first = false;
@@ -1663,15 +1668,15 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
         // With the fault record off only the latest slot is kept (event-trace caller / import
         // return address), so the write cost stays one slot.
         if (!b.fault_record) {
-            t_dispatch_count = 1;
+            dispatch_count = 1;
         }
-        DispatchRecord& d = b.fault_record ? t_dispatch_ring[t_dispatch_count++ % kDispatchRing]
+        DispatchRecord& d = b.fault_record ? t_dispatch_ring[dispatch_count++ % kDispatchRing]
                                            : t_dispatch_ring[0];
         d.target = target;
         d.rcx = state->gpr[GuestReg::Rcx];
         d.rdx = state->gpr[GuestReg::Rdx];
-        if (t_active != nullptr && b.arena != nullptr && rsp >= t_active->thread.stack_limit &&
-            rsp <= t_active->thread.stack_top - 8) {
+        if (active != nullptr && b.arena != nullptr && rsp >= active->thread.stack_limit &&
+            rsp <= active->thread.stack_top - 8) {
             // The thread's own stack is committed read/write for its whole life: read it like
             // lifted code does, without the arena lock (taken on every dispatch, it serialized
             // all guest threads).
@@ -1680,11 +1685,11 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
             read_u64(*b.arena, rsp, return_address);
         }
         d.return_address = return_address;
-        if (t_observer.indirect_log && !is_synthetic_address(target)) {
-            t_observer.indirect_targets.note(return_address, target);
+        if (obs.indirect_log && !synthetic) {
+            obs.indirect_targets.note(return_address, target);
         }
     }
-    if (is_synthetic_address(target)) {
+    if (synthetic) {
         // Fast O(1) lookup for statically bound IAT slots; only fall back to describe_synthetic
         // once for host callables or dynamically bound slots.
         long index = -1;
@@ -1714,15 +1719,15 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
             entry.args[1] = state->gpr[GuestReg::Rdx];
             entry.args[2] = state->gpr[GuestReg::R8];
             entry.args[3] = state->gpr[GuestReg::R9];
-            if (t_active != nullptr && b.arena != nullptr && rsp >= t_active->thread.stack_limit &&
-                t_active->thread.stack_top >= 0x30 && rsp <= t_active->thread.stack_top - 0x30) {
+            if (active != nullptr && b.arena != nullptr && rsp >= active->thread.stack_limit &&
+                active->thread.stack_top >= 0x30 && rsp <= active->thread.stack_top - 0x30) {
                 std::memcpy(&entry.args[4], b.arena->translate(rsp + 0x28), sizeof(entry.args[4]));
             } else if (b.arena != nullptr) {
                 read_u64(*b.arena, rsp + 0x28, entry.args[4]);
             }
-            entry.thread = t_active != nullptr ? t_active->thread_id : 0;
+            entry.thread = active != nullptr ? active->thread_id : 0;
             entry.return_address = return_address;
-            entry.ctx = t_active;
+            entry.ctx = active;
             const BootImport& imp = b.imports[static_cast<size_t>(index)].import;
             const char* first_call_milestone = nullptr;
             bool first_call = false;
@@ -1736,7 +1741,7 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
             }
             if (b.present_seen_atomic.load(std::memory_order_relaxed) && b.trace_limit == 0 && !first_call) {
                 // Steady-state post-present fast path: zero global mutex, zero map lookup.
-                t_observer.slot->record(entry);
+                obs.slot->record(entry);
             } else {
                 std::string strings;
                 if (b.trace_limit != 0) {
@@ -1759,8 +1764,8 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
                         b.trace_truncated = true;
                     }
                 }
-                if (t_active != nullptr) {
-                    b.thread_last[t_active] = entry;
+                if (active != nullptr) {
+                    b.thread_last[active] = entry;
                 }
                 if (!b.present_seen) {
                     ++b.pre_present_counts[(static_cast<uint64_t>(entry.thread) << 32) | static_cast<uint32_t>(index)];
@@ -1798,7 +1803,7 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
                                                   [&](const FirstCall& f) { return f.name == info.name; });
                     if (!seen) {
                         b.first_calls.push_back(FirstCall{info.name, 0, elapsed_ms(),
-                                                          t_active != nullptr ? t_active->thread_id : 0});
+                                                          active != nullptr ? active->thread_id : 0});
                     }
                     break;
                 }
@@ -1809,7 +1814,7 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
         return;  // bounds can only stop the boot's own thread
     }
     if (g_stop_requested.load(std::memory_order_relaxed)) {
-        t_observer.flush_dispatches();
+        obs.flush_dispatches();
         if (const char* kind = g_stop_fault_kind.load(std::memory_order_acquire)) {
             stop_on_host_failure(state, kind, target);
         }
@@ -1817,14 +1822,14 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
     }
     if (b.max_dispatches != 0) {
         const uint64_t total =
-            t_observer.dispatch_target->dispatches.load(std::memory_order_relaxed) + t_observer.dispatch_pending;
+            obs.dispatch_target->dispatches.load(std::memory_order_relaxed) + obs.dispatch_pending;
         if (total > b.max_dispatches) {
-            t_observer.flush_dispatches();
+            obs.flush_dispatches();
             stop_on_limit(state, "dispatch_limit", target);
         }
     }
-    if (b.max_wall_ms != 0 && (t_dispatch_count & kWallCheckMask) == 0 && elapsed_ms() > b.max_wall_ms) {
-        t_observer.flush_dispatches();
+    if (b.max_wall_ms != 0 && (dispatch_count & kWallCheckMask) == 0 && elapsed_ms() > b.max_wall_ms) {
+        obs.flush_dispatches();
         stop_on_limit(state, "wall_time_limit", target);
     }
 }

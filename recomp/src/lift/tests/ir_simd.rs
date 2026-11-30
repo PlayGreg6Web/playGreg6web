@@ -863,11 +863,11 @@ fn r59_simd_vector_lowering_avoids_scalar_loops() {
             }
             "vpermilpd_var" => {
                 assert!(!ir.contains("extractelement"), "vpermilpd scalarized:\n{ir}");
-                assert!(ir.contains("select <2 x i1>"), "{ir}");
+                assert!(ir.contains("@llvm.wasm.bitselect.v2i64("), "{ir}");
             }
             "ptest" | "vptest256" => {
                 assert!(!ir.contains("extractelement"), "{} scalarized:\n{ir}", name.0);
-                assert!(ir.contains("bitcast <2 x i1>"), "{ir}");
+                assert!(ir.contains("@llvm.wasm.anytrue.v2i64("), "{ir}");
             }
             "phminposuw" => {
                 assert!(ir.contains("@llvm.umin.v8i16"), "{ir}");

@@ -75,6 +75,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check HTTP range cache replacement on Windows
+        env:
+          PG6_TEST_REQUIRE_FILE_ID: "1"
+        run: python -m unittest tests.test_serve_local.TestServeLocalRangeFastpath.test_same_size_same_mtime_replacement_invalidates_cached_range tests.test_serve_local.TestServeLocalRangeFastpath.test_replaced_file_does_not_mix_old_and_new_pooled_readers tests.test_serve_local.TestServeLocalRangeFastpath.test_windows_ctime_disagreement_does_not_change_validator
       - name: Cache pinned Dawn + DXC prebuilts
         uses: actions/cache@v4
         with:

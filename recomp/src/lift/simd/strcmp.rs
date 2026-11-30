@@ -8,8 +8,8 @@
 use iced_x86::{Code, Instruction, Mnemonic};
 
 use super::super::integer::{RAX, RCX, RDX};
-use super::super::{Flag, FunctionLifter, R};
-use super::{Elem, Intr, Ty};
+use super::super::{Flag, FunctionLifter, R, parse_const};
+use super::{Elem, Intr, Ty, same_reg};
 use crate::lift::{BitIntrinsic, Support};
 
 /// Whether [`FunctionLifter::lift_strcmp`] handles `m`.
@@ -60,49 +60,72 @@ impl FunctionLifter<'_> {
                 | M::Vpcmpestri64
         );
         let imm = Self::imm8(ins)?;
-        let a = self.v128(ins, 0, Elem::I64)?;
-        let b = self.v128(ins, 1, Elem::I64)?;
-        let (la, lb) = if explicit {
-            let wide = matches!(
+        let n: u32 = if imm & 1 != 0 { 8 } else { 16 };
+        let agg = (imm >> 2) & 3;
+        let pol = (imm >> 4) & 3;
+        let wide_len = explicit
+            && matches!(
                 ins.code(),
                 Code::Pcmpestri64_xmm_xmmm128_imm8
                     | Code::Pcmpestrm64_xmm_xmmm128_imm8
                     | Code::VEX_Vpcmpestri64_xmm_xmmm128_imm8
                     | Code::VEX_Vpcmpestrm64_xmm_xmmm128_imm8
             );
-            let mut lens = Vec::new();
-            for reg in [RAX, RDX] {
-                let v = self.load_gpr(reg)?;
-                lens.push(if wide {
-                    v
-                } else {
-                    let t = self.val(&format!("trunc i64 {v} to i32"));
-                    self.val(&format!("sext i32 {t} to i64"))
-                });
-            }
-            (lens[0].clone(), lens[1].clone())
+        let res = if agg == 2 {
+            // Inline SIMD128 fast path for `EqualEach` (`strcmp`/`strncmp`/`memcmp`): zero stack
+            // allocas, zero call overhead, straight-line `i8x16`/`i16x8` eq + bitmask (~20 Wasm ops).
+            self.strcmp_equal_each(ins, explicit, wide_len, imm & 1 != 0, pol)?
         } else {
-            ("0".to_string(), "0".to_string())
+            let a = self.v128(ins, 0, Elem::I64)?;
+            let b = self.v128(ins, 1, Elem::I64)?;
+            let (la, lb) = if explicit {
+                let la = self.strcmp_explicit_raw(RAX, wide_len)?;
+                let lb = self.strcmp_explicit_raw(RDX, wide_len)?;
+                (la, lb)
+            } else {
+                ("0".to_string(), "0".to_string())
+            };
+            self.use_helper(Intr::PcmpStr);
+            let r = self.val(&format!(
+                "call {{ i32, i32 }} @__playgta6_pcmpstr(i32 {imm}, <2 x i64> {a}, <2 x i64> {b}, \
+                 i64 {la}, i64 {lb}, i1 {})",
+                !explicit
+            ));
+            let res = self.val(&format!("extractvalue {{ i32, i32 }} {r}, 0"));
+            let any_flag = [Flag::Cf, Flag::Zf, Flag::Sf, Flag::Of]
+                .into_iter()
+                .any(|f| self.flag_live(f));
+            if any_flag {
+                let flags = self.val(&format!("extractvalue {{ i32, i32 }} {r}, 1"));
+                for (flag, bit) in [(Flag::Cf, 0), (Flag::Zf, 1), (Flag::Sf, 2), (Flag::Of, 3)] {
+                    if self.flag_live(flag) {
+                        let sh = if bit == 0 {
+                            flags.clone()
+                        } else {
+                            self.val(&format!("lshr i32 {flags}, {bit}"))
+                        };
+                        let t = self.val(&format!("trunc i32 {sh} to i1"));
+                        self.set_flag(flag, &t);
+                    }
+                }
+            }
+            self.set_flag(Flag::Af, "false");
+            self.set_flag(Flag::Pf, "false");
+            res
         };
-        self.use_helper(Intr::PcmpStr);
-        let r = self.val(&format!(
-            "call {{ i32, i32 }} @__playgta6_pcmpstr(i32 {imm}, <2 x i64> {a}, <2 x i64> {b}, \
-             i64 {la}, i64 {lb}, i1 {})",
-            !explicit
-        ));
-        let res = self.val(&format!("extractvalue {{ i32, i32 }} {r}, 0"));
-        let flags = self.val(&format!("extractvalue {{ i32, i32 }} {r}, 1"));
-        for (flag, bit) in [(Flag::Cf, 0), (Flag::Zf, 1), (Flag::Sf, 2), (Flag::Of, 3)] {
-            let sh = self.val(&format!("lshr i32 {flags}, {bit}"));
-            let t = self.val(&format!("trunc i32 {sh} to i1"));
-            self.set_flag(flag, &t);
-        }
-        self.set_flag(Flag::Af, "false");
-        self.set_flag(Flag::Pf, "false");
-        let n: u32 = if imm & 1 != 0 { 8 } else { 16 };
         if index_form {
             // Index of the least (or most) significant set bit of IntRes2, `n` when it is zero.
-            let idx = if imm & 0x40 == 0 {
+            let idx = if let Some(c) = parse_const(&res, 32) {
+                let c32 = c as u32;
+                let v = if c32 == 0 {
+                    n
+                } else if imm & 0x40 == 0 {
+                    c32.trailing_zeros()
+                } else {
+                    31 - c32.leading_zeros()
+                };
+                v.to_string()
+            } else if imm & 0x40 == 0 {
                 let with_sentinel = self.val(&format!("or i32 {res}, {}", 1u32 << n));
                 self.support
                     .insert(Support::BitIntrinsic(BitIntrinsic::Cttz, 32));
@@ -159,5 +182,147 @@ impl FunctionLifter<'_> {
             }
         }
         Ok(true)
+    }
+
+    fn strcmp_explicit_raw(&mut self, reg: usize, wide: bool) -> R<String> {
+        let v = self.load_gpr(reg)?;
+        Ok(if wide {
+            v
+        } else {
+            let t = self.val(&format!("trunc i64 {v} to i32"));
+            self.val(&format!("sext i32 {t} to i64"))
+        })
+    }
+
+    fn strcmp_explicit_len(&mut self, reg: usize, wide: bool, n: u32) -> R<String> {
+        let raw = self.strcmp_explicit_raw(reg, wide)?;
+        if let Some(c) = parse_const(&raw, 64) {
+            return Ok((c as i64).unsigned_abs().min(u64::from(n)).to_string());
+        }
+        let neg = self.val(&format!("icmp slt i64 {raw}, 0"));
+        let negated = self.val(&format!("sub i64 0, {raw}"));
+        let abs = self.val(&format!("select i1 {neg}, i64 {negated}, i64 {raw}"));
+        let big = self.val(&format!("icmp ugt i64 {abs}, {n}"));
+        let clamped = self.val(&format!("select i1 {big}, i64 {n}, i64 {abs}"));
+        Ok(self.val(&format!("trunc i64 {clamped} to i32")))
+    }
+
+    fn strcmp_implicit_len(&mut self, v: &str, e: Elem) -> String {
+        if v == "zeroinitializer" {
+            return "0".to_string();
+        }
+        let n = e.lanes();
+        let vt = Ty::v(e).ir();
+        let z = self.val(&format!("icmp eq {vt} {v}, zeroinitializer"));
+        let zm = self.val(&format!("sext <{n} x i1> {z} to {vt}"));
+        let zbm = self.intr(Intr::Bitmask, Ty::v(e), &[&zm]);
+        let with_sent = self.val(&format!("or i32 {zbm}, {}", 1u32 << n));
+        self.support
+            .insert(Support::BitIntrinsic(BitIntrinsic::Cttz, 32));
+        self.val(&format!(
+            "call i32 @llvm.cttz.i32(i32 {with_sent}, i1 true)"
+        ))
+    }
+
+    /// Straight-line inline SIMD128 lowering for `EqualEach` (`agg == 2`: `strcmp`/`strncmp`/
+    /// `memcmp`), matching Intel SDM bit-for-bit across all polarities, lengths, and flags.
+    fn strcmp_equal_each(
+        &mut self,
+        ins: &Instruction,
+        explicit: bool,
+        wide_len: bool,
+        is_word: bool,
+        pol: u32,
+    ) -> R<String> {
+        let e = if is_word { Elem::I16 } else { Elem::I8 };
+        let n = e.lanes();
+        let all_mask = (1u32 << n) - 1;
+        let vt = Ty::v(e).ir();
+        let same = same_reg(ins, 0, 1);
+        let a = self.v128(ins, 0, e)?;
+        let b = if same {
+            a.clone()
+        } else {
+            self.v128(ins, 1, e)?
+        };
+        let want_cf = self.flag_live(Flag::Cf);
+        let want_zf = self.flag_live(Flag::Zf);
+        let want_sf = self.flag_live(Flag::Sf);
+        let want_of = self.flag_live(Flag::Of);
+
+        let (la, lb, res) = if !explicit && same {
+            // `a == b` and implicit lengths => `la == lb` and `IntRes1 == all_mask`.
+            let need_len = pol == 3 || want_zf || want_sf;
+            let len = if need_len {
+                self.strcmp_implicit_len(&a, e)
+            } else {
+                String::new()
+            };
+            let res = match pol {
+                0 | 2 => all_mask.to_string(),
+                1 => "0".to_string(),
+                _ => {
+                    let sh = self.val(&format!("shl i32 1, {len}"));
+                    let vb = self.val(&format!("sub i32 {sh}, 1"));
+                    self.val(&format!("xor i32 {all_mask}, {vb}"))
+                }
+            };
+            (len.clone(), len, res)
+        } else {
+            let (la, lb) = if explicit {
+                (
+                    self.strcmp_explicit_len(RAX, wide_len, n)?,
+                    self.strcmp_explicit_len(RDX, wide_len, n)?,
+                )
+            } else {
+                (
+                    self.strcmp_implicit_len(&a, e),
+                    self.strcmp_implicit_len(&b, e),
+                )
+            };
+            let sha = self.val(&format!("shl i32 1, {la}"));
+            let va = self.val(&format!("sub i32 {sha}, 1"));
+            let shb = self.val(&format!("shl i32 1, {lb}"));
+            let vb = self.val(&format!("sub i32 {shb}, 1"));
+            let int_res1 = if same {
+                let diff = self.val(&format!("xor i32 {va}, {vb}"));
+                self.val(&format!("xor i32 {diff}, {all_mask}"))
+            } else {
+                let eq = self.val(&format!("icmp eq {vt} {a}, {b}"));
+                let eqm = self.val(&format!("sext <{n} x i1> {eq} to {vt}"));
+                let eq_mask = self.intr(Intr::Bitmask, Ty::v(e), &[&eqm]);
+                let both_valid = self.val(&format!("and i32 {va}, {vb}"));
+                let eq_valid = self.val(&format!("and i32 {eq_mask}, {both_valid}"));
+                let either_valid = self.val(&format!("or i32 {va}, {vb}"));
+                let both_invalid = self.val(&format!("xor i32 {either_valid}, {all_mask}"));
+                self.val(&format!("or i32 {eq_valid}, {both_invalid}"))
+            };
+            let res = match pol {
+                0 | 2 => int_res1,
+                1 => self.val(&format!("xor i32 {int_res1}, {all_mask}")),
+                _ => self.val(&format!("xor i32 {int_res1}, {vb}")),
+            };
+            (la, lb, res)
+        };
+
+        if want_cf {
+            let cf = self.val(&format!("icmp ne i32 {res}, 0"));
+            self.set_flag(Flag::Cf, &cf);
+        }
+        if want_zf {
+            let zf = self.val(&format!("icmp ult i32 {lb}, {n}"));
+            self.set_flag(Flag::Zf, &zf);
+        }
+        if want_sf {
+            let sf = self.val(&format!("icmp ult i32 {la}, {n}"));
+            self.set_flag(Flag::Sf, &sf);
+        }
+        if want_of {
+            let of = self.val(&format!("trunc i32 {res} to i1"));
+            self.set_flag(Flag::Of, &of);
+        }
+        self.set_flag(Flag::Af, "false");
+        self.set_flag(Flag::Pf, "false");
+        Ok(res)
     }
 }

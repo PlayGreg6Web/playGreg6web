@@ -23,22 +23,23 @@ use super::types::{CbvRefSource, WgslBindingSource};
 const MAX_USER_DATA_TGID_SGPR: u8 = 31;
 
 #[inline]
-fn mark_sgpr_if_user(reg: u32, occupied: &mut BTreeSet<u8>) {
+fn mark_sgpr_if_user(reg: u32, occupied: &mut u32) {
     if reg <= u32::from(MAX_USER_DATA_TGID_SGPR) {
-        occupied.insert(reg as u8);
+        *occupied |= 1u32 << reg;
     }
 }
 
-fn record_cbv_ref_user_sgprs(
-    cbv: CbvRefSource,
-    smem_rbw_base_sgprs: &BTreeSet<u8>,
-    occupied: &mut BTreeSet<u8>,
-) {
+#[inline]
+const fn user_mask_contains(mask: u32, reg: u8) -> bool {
+    reg <= MAX_USER_DATA_TGID_SGPR && (mask & (1u32 << reg)) != 0
+}
+
+fn record_cbv_ref_user_sgprs(cbv: CbvRefSource, smem_rbw_mask: u32, occupied: &mut u32) {
     match cbv {
         CbvRefSource::Table { user_sgpr, .. } => {
             mark_sgpr_if_user(user_sgpr, occupied);
             if let Some(hi) = u8::try_from(user_sgpr).ok().and_then(|u| u.checked_add(1))
-                && smem_rbw_base_sgprs.contains(&hi)
+                && user_mask_contains(smem_rbw_mask, hi)
             {
                 mark_sgpr_if_user(u32::from(hi), occupied);
             }
@@ -50,7 +51,7 @@ fn record_cbv_ref_user_sgprs(
                 if let Some(r) = user_sgpr
                     .checked_add(extra)
                     .and_then(|v| u8::try_from(v).ok())
-                    && smem_rbw_base_sgprs.contains(&r)
+                    && user_mask_contains(smem_rbw_mask, r)
                 {
                     mark_sgpr_if_user(u32::from(r), occupied);
                 }
@@ -62,16 +63,12 @@ fn record_cbv_ref_user_sgprs(
     }
 }
 
-fn record_binding_source_user_sgprs(
-    src: WgslBindingSource,
-    smem_rbw_base_sgprs: &BTreeSet<u8>,
-    occupied: &mut BTreeSet<u8>,
-) {
+fn record_binding_source_user_sgprs(src: WgslBindingSource, smem_rbw_mask: u32, occupied: &mut u32) {
     match src {
         WgslBindingSource::Table { user_sgpr, .. } => {
             mark_sgpr_if_user(user_sgpr, occupied);
             if let Some(hi) = u8::try_from(user_sgpr).ok().and_then(|u| u.checked_add(1))
-                && smem_rbw_base_sgprs.contains(&hi)
+                && user_mask_contains(smem_rbw_mask, hi)
             {
                 mark_sgpr_if_user(u32::from(hi), occupied);
             }
@@ -83,7 +80,7 @@ fn record_binding_source_user_sgprs(
             mark_sgpr_if_user(user_sgpr, occupied);
             if table_byte_offset.is_some() {
                 if let Some(hi) = u8::try_from(user_sgpr).ok().and_then(|u| u.checked_add(1))
-                    && smem_rbw_base_sgprs.contains(&hi)
+                    && user_mask_contains(smem_rbw_mask, hi)
                 {
                     mark_sgpr_if_user(u32::from(hi), occupied);
                 }
@@ -94,7 +91,7 @@ fn record_binding_source_user_sgprs(
                     if let Some(r) = user_sgpr
                         .checked_add(extra)
                         .and_then(|v| u8::try_from(v).ok())
-                        && smem_rbw_base_sgprs.contains(&r)
+                        && user_mask_contains(smem_rbw_mask, r)
                     {
                         mark_sgpr_if_user(u32::from(r), occupied);
                     }
@@ -118,7 +115,7 @@ fn record_binding_source_user_sgprs(
             if let Some(hi) = u8::try_from(base_user_sgpr)
                 .ok()
                 .and_then(|u| u.checked_add(1))
-                && smem_rbw_base_sgprs.contains(&hi)
+                && user_mask_contains(smem_rbw_mask, hi)
             {
                 mark_sgpr_if_user(u32::from(hi), occupied);
             }
@@ -126,12 +123,12 @@ fn record_binding_source_user_sgprs(
         }
         WgslBindingSource::CbvIndexedResourceHeap(h)
         | WgslBindingSource::CbvIndexedSamplerHeap(h) => {
-            record_cbv_ref_user_sgprs(h.cbv, smem_rbw_base_sgprs, occupied);
+            record_cbv_ref_user_sgprs(h.cbv, smem_rbw_mask, occupied);
         }
         WgslBindingSource::LaneIndexedResourceHeap(h)
         | WgslBindingSource::LaneIndexedSamplerHeap(h) => {
             if let Some(wb) = h.window_base {
-                record_cbv_ref_user_sgprs(wb.cbv, smem_rbw_base_sgprs, occupied);
+                record_cbv_ref_user_sgprs(wb.cbv, smem_rbw_mask, occupied);
             }
         }
         WgslBindingSource::StaticSampler { .. } | WgslBindingSource::InlineSampler { .. } => {}
@@ -163,11 +160,11 @@ fn is_tgid_mul_const(val: u32) -> bool {
 fn detect_compute_tgid_x_sgpr(
     active: &[Rdna2Instruction],
     read_before_write_sgprs: &BTreeSet<u8>,
-    occupied_user_sgprs: &BTreeSet<u8>,
+    occupied_user_mask: u32,
 ) -> Option<u8> {
     let mut sgpr_entry_origin: [Option<u8>; 106] = [None; 106];
     for &r in read_before_write_sgprs {
-        if r <= MAX_USER_DATA_TGID_SGPR && !occupied_user_sgprs.contains(&r) {
+        if r <= MAX_USER_DATA_TGID_SGPR && !user_mask_contains(occupied_user_mask, r) {
             sgpr_entry_origin[usize::from(r)] = Some(r);
         }
     }
@@ -528,14 +525,15 @@ pub(super) fn infer_compute_seed_wg_sgprs(
         return seeded;
     }
 
-    let mut occupied_user_sgprs: BTreeSet<u8> = BTreeSet::new();
+    let mut smem_rbw_mask: u32 = 0;
     for &r in smem_rbw_base_sgprs {
         if r <= MAX_USER_DATA_TGID_SGPR {
-            occupied_user_sgprs.insert(r);
+            smem_rbw_mask |= 1u32 << r;
         }
     }
+    let mut occupied_user_mask: u32 = smem_rbw_mask;
     for &src in cbv_sources.values() {
-        record_binding_source_user_sgprs(src, smem_rbw_base_sgprs, &mut occupied_user_sgprs);
+        record_binding_source_user_sgprs(src, smem_rbw_mask, &mut occupied_user_mask);
     }
     let dispatch_keys = inst_storage_buf_dispatches
         .values()
@@ -552,13 +550,17 @@ pub(super) fn infer_compute_seed_wg_sgprs(
         .chain(dispatch_keys)
     {
         if let Some(src) = key.to_source() {
-            record_binding_source_user_sgprs(src, smem_rbw_base_sgprs, &mut occupied_user_sgprs);
+            record_binding_source_user_sgprs(src, smem_rbw_mask, &mut occupied_user_mask);
         }
     }
 
-    let max_occupied = occupied_user_sgprs.iter().next_back().copied();
+    let max_occupied = if occupied_user_mask == 0 {
+        None
+    } else {
+        Some((31 - occupied_user_mask.leading_zeros()) as u8)
+    };
     let detected_tgid_x =
-        detect_compute_tgid_x_sgpr(active, read_before_write_sgprs, &occupied_user_sgprs);
+        detect_compute_tgid_x_sgpr(active, read_before_write_sgprs, occupied_user_mask);
 
     let wg_base = if let Some(tgid_x) = detected_tgid_x
         && max_occupied.is_none_or(|m| tgid_x > m)
@@ -574,7 +576,7 @@ pub(super) fn infer_compute_seed_wg_sgprs(
             && !read_before_write_sgprs.contains(&base)
             && !written_sgprs.contains(&base)
             && read_before_write_sgprs.contains(&(base + 1))
-            && !occupied_user_sgprs.contains(&(base + 1))
+            && !user_mask_contains(occupied_user_mask, base + 1)
         {
             base += 1;
         }
@@ -584,12 +586,12 @@ pub(super) fn infer_compute_seed_wg_sgprs(
     };
 
     let collect_seeded = |base: u8| -> Vec<(u8, u32)> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(3);
         for c in 0..3u8 {
             if let Some(reg) = checked_sgpr_reg(base, c)
                 && sgprs.contains(&reg)
                 && read_before_write_sgprs.contains(&reg)
-                && !occupied_user_sgprs.contains(&reg)
+                && !user_mask_contains(occupied_user_mask, reg)
             {
                 out.push((reg, u32::from(c)));
             }

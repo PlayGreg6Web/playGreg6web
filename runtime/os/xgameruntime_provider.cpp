@@ -2,6 +2,7 @@
 #include "os/xgameruntime_provider.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <chrono>
@@ -15,6 +16,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -147,41 +149,213 @@ namespace {
 // Guest-visible handles
 // ---------------------------------------------------------------------------
 
+// Starvation-free 32-bit atomic RW lock (reader-concurrent on Windows, Linux, and Emscripten).
+class ProviderRwLock {
+public:
+    struct ReadGuard {
+        const ProviderRwLock& lock;
+        explicit ReadGuard(const ProviderRwLock& l) : lock(l) { lock.lock_shared(); }
+        ~ReadGuard() { lock.unlock_shared(); }
+        ReadGuard(const ReadGuard&) = delete;
+        ReadGuard& operator=(const ReadGuard&) = delete;
+    };
+
+    struct WriteGuard {
+        const ProviderRwLock& lock;
+        std::lock_guard<std::mutex> mlock;
+        explicit WriteGuard(const ProviderRwLock& l) : lock(l), mlock(l.write_mutex_) {
+            lock.lock_exclusive_under_mutex();
+        }
+        ~WriteGuard() { lock.unlock_exclusive_under_mutex(); }
+        WriteGuard(const WriteGuard&) = delete;
+        WriteGuard& operator=(const WriteGuard&) = delete;
+    };
+
+private:
+    static constexpr uint32_t kWriterFlag = 0x80000000u;
+    static constexpr uint32_t kReaderMask = 0x7FFFFFFFu;
+
+    void lock_shared() const {
+        uint32_t s = state_.load(std::memory_order_relaxed);
+        for (;;) {
+            if ((s & kWriterFlag) != 0) {
+                state_.wait(s, std::memory_order_relaxed);
+                s = state_.load(std::memory_order_relaxed);
+                continue;
+            }
+            if (state_.compare_exchange_weak(s, s + 1u, std::memory_order_acquire,
+                                             std::memory_order_relaxed)) {
+                return;
+            }
+        }
+    }
+
+    void unlock_shared() const {
+        const uint32_t prev = state_.fetch_sub(1u, std::memory_order_acq_rel);
+        if (prev == (kWriterFlag | 1u)) {
+            state_.notify_all();
+        }
+    }
+
+    void lock_exclusive_under_mutex() const {
+        uint32_t s = state_.fetch_or(kWriterFlag, std::memory_order_acq_rel) | kWriterFlag;
+        while ((s & kReaderMask) != 0) {
+            state_.wait(s, std::memory_order_acquire);
+            s = state_.load(std::memory_order_acquire);
+        }
+    }
+
+    void unlock_exclusive_under_mutex() const {
+        state_.fetch_and(~kWriterFlag, std::memory_order_acq_rel);
+        state_.notify_all();
+    }
+
+    mutable std::mutex write_mutex_;
+    mutable std::atomic<uint32_t> state_{0};
+};
+
 // XTaskQueue / XUser / XStore handles given to guest code are the host shims' handle values
 // (64-bit, opaque to the guest). Every one handed out is counted here, so a bogus handle coming
 // back is rejected with a diagnostic instead of being dereferenced by a shim.
 class HandleTable {
 public:
+    HandleTable() : slots_(kInitialCapacity) {}
+
     void add(const void* handle) {
-        if (handle != nullptr) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            ++counts_[handle];
+        if (handle == nullptr) {
+            return;
+        }
+        ProviderRwLock::WriteGuard guard(lock_);
+        if ((live_ + 1) * 3 >= slots_.size() * 2) {
+            rehash_locked(slots_.size() * 2);
+        }
+        const uintptr_t key = reinterpret_cast<uintptr_t>(handle);
+        const size_t mask = slots_.size() - 1;
+        size_t idx = hash_key(key, mask);
+        for (;;) {
+            Slot& s = slots_[idx];
+            if (s.key == 0) {
+                s.key = key;
+                s.count = 1;
+                ++live_;
+                size_atomic_.store(live_, std::memory_order_release);
+                return;
+            }
+            if (s.key == key) {
+                ++s.count;
+                return;
+            }
+            idx = (idx + 1) & mask;
         }
     }
+
     bool remove(const void* handle) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = counts_.find(handle);
-        if (it != counts_.end() && --it->second == 0) {
-            counts_.erase(it);
-            return true;
+        if (handle == nullptr) {
+            return false;
         }
-        return false;
+        ProviderRwLock::WriteGuard guard(lock_);
+        const uintptr_t key = reinterpret_cast<uintptr_t>(handle);
+        const size_t mask = slots_.size() - 1;
+        size_t idx = hash_key(key, mask);
+        for (;;) {
+            Slot& s = slots_[idx];
+            if (s.key == 0) {
+                return false;
+            }
+            if (s.key == key) {
+                if (--s.count == 0) {
+                    erase_slot_locked(idx);
+                    --live_;
+                    size_atomic_.store(live_, std::memory_order_release);
+                    return true;
+                }
+                return false;
+            }
+            idx = (idx + 1) & mask;
+        }
     }
+
     bool contains(const void* handle) const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return counts_.count(handle) != 0;
+        if (handle == nullptr || size_atomic_.load(std::memory_order_acquire) == 0) {
+            return false;
+        }
+        ProviderRwLock::ReadGuard guard(lock_);
+        const uintptr_t key = reinterpret_cast<uintptr_t>(handle);
+        const size_t mask = slots_.size() - 1;
+        size_t idx = hash_key(key, mask);
+        for (;;) {
+            const Slot& s = slots_[idx];
+            if (s.key == 0) {
+                return false;
+            }
+            if (s.key == key) {
+                return true;
+            }
+            idx = (idx + 1) & mask;
+        }
     }
+
     void clear() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        counts_.clear();
+        ProviderRwLock::WriteGuard guard(lock_);
+        for (Slot& s : slots_) {
+            s.key = 0;
+            s.count = 0;
+        }
+        live_ = 0;
+        size_atomic_.store(0, std::memory_order_release);
     }
-    size_t size() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return counts_.size();
-    }
+
+    size_t size() const { return size_atomic_.load(std::memory_order_acquire); }
+
 private:
-    mutable std::mutex mutex_;
-    std::unordered_map<const void*, uint64_t> counts_;
+    static constexpr size_t kInitialCapacity = 64;
+    struct Slot {
+        uintptr_t key = 0;
+        uint64_t count = 0;
+    };
+
+    static size_t hash_key(uintptr_t key, size_t mask) {
+        uint64_t h = (static_cast<uint64_t>(key) >> 3) * 0x9E3779B97F4A7C15ULL;
+        h ^= h >> 32;
+        return static_cast<size_t>(h) & mask;
+    }
+
+    void erase_slot_locked(size_t pos) {
+        const size_t mask = slots_.size() - 1;
+        size_t hole = pos;
+        size_t cur = (hole + 1) & mask;
+        while (slots_[cur].key != 0) {
+            const size_t home = hash_key(slots_[cur].key, mask);
+            const bool wraps = (cur < hole) ? (home > cur && home <= hole)
+                                            : (home <= hole || home > cur);
+            if (wraps) {
+                slots_[hole] = slots_[cur];
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        slots_[hole] = Slot{};
+    }
+
+    void rehash_locked(size_t new_cap) {
+        std::vector<Slot> old = std::move(slots_);
+        slots_.assign(new_cap, Slot{});
+        const size_t mask = new_cap - 1;
+        for (const Slot& s : old) {
+            if (s.key != 0) {
+                size_t idx = hash_key(s.key, mask);
+                while (slots_[idx].key != 0) {
+                    idx = (idx + 1) & mask;
+                }
+                slots_[idx] = s;
+            }
+        }
+    }
+
+    mutable ProviderRwLock lock_;
+    std::vector<Slot> slots_;
+    size_t live_ = 0;
+    std::atomic<size_t> size_atomic_{0};
 };
 
 HandleTable& queues() {
@@ -240,63 +414,76 @@ class GuestShadowTracker {
 public:
     static constexpr size_t kMaxTrackedShadows = 64;
 
+    GuestShadowTracker() { order_.reserve(kMaxTrackedShadows + 4); }
+
     void track_and_reclaim(uint64_t guest_block) {
-        std::vector<uint64_t> to_end;
+        uint64_t stack_end[kMaxTrackedShadows];
+        size_t stack_count = 0;
+        std::vector<uint64_t> overflow_end;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            auto existing = index_.find(guest_block);
-            if (existing != index_.end()) {
-                order_.erase(existing->second);
-                index_.erase(existing);
+            auto existing = std::find(order_.begin(), order_.end(), guest_block);
+            if (existing != order_.end()) {
+                order_.erase(existing);
             }
             if (order_.size() >= kMaxTrackedShadows) {
-                for (auto it = order_.begin(); it != order_.end() && order_.size() >= kMaxTrackedShadows;) {
-                    const uint64_t candidate = *it;
-                    Pg6XAsyncBlock* shadow = cbk::async_shadow_find(candidate);
-                    if (shadow == nullptr) {
-                        index_.erase(candidate);
-                        it = order_.erase(it);
-                    } else if (!xasync_in_flight(shadow)) {
-                        to_end.push_back(candidate);
-                        index_.erase(candidate);
-                        it = order_.erase(it);
-                    } else {
-                        ++it;
+                size_t write = 0;
+                const size_t n = order_.size();
+                size_t remaining = n;
+                for (size_t read = 0; read < n; ++read) {
+                    const uint64_t candidate = order_[read];
+                    if (remaining >= kMaxTrackedShadows) {
+                        Pg6XAsyncBlock* shadow = cbk::async_shadow_find(candidate);
+                        if (shadow == nullptr) {
+                            --remaining;
+                            continue;
+                        }
+                        if (!xasync_in_flight(shadow)) {
+                            if (stack_count < kMaxTrackedShadows) {
+                                stack_end[stack_count++] = candidate;
+                            } else {
+                                overflow_end.push_back(candidate);
+                            }
+                            --remaining;
+                            continue;
+                        }
                     }
+                    order_[write++] = candidate;
                 }
+                order_.resize(write);
             }
             order_.push_back(guest_block);
-            index_[guest_block] = std::prev(order_.end());
+            size_atomic_.store(order_.size(), std::memory_order_release);
         }
-        for (uint64_t va : to_end) {
+        for (size_t i = 0; i < stack_count; ++i) {
+            cbk::async_shadow_end(stack_end[i]);
+        }
+        for (uint64_t va : overflow_end) {
             cbk::async_shadow_end(va);
         }
     }
 
     void untrack(uint64_t guest_block) {
         std::lock_guard<std::mutex> lock(mutex_);
-        auto it = index_.find(guest_block);
-        if (it != index_.end()) {
-            order_.erase(it->second);
-            index_.erase(it);
+        auto it = std::find(order_.begin(), order_.end(), guest_block);
+        if (it != order_.end()) {
+            order_.erase(it);
+            size_atomic_.store(order_.size(), std::memory_order_release);
         }
     }
 
-    size_t size() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return order_.size();
-    }
+    size_t size() const { return size_atomic_.load(std::memory_order_acquire); }
 
     void clear() {
         std::lock_guard<std::mutex> lock(mutex_);
         order_.clear();
-        index_.clear();
+        size_atomic_.store(0, std::memory_order_release);
     }
 
 private:
     mutable std::mutex mutex_;
-    std::list<uint64_t> order_;
-    std::unordered_map<uint64_t, std::list<uint64_t>::iterator> index_;
+    std::vector<uint64_t> order_;
+    std::atomic<size_t> size_atomic_{0};
 };
 
 GuestShadowTracker& shadow_tracker() {
@@ -376,8 +563,8 @@ public:
 
     HResult call(XAsyncOp op, XAsyncBlock* /*shadow*/, size_t buffer_size, uint64_t buffer) override {
         if (op == XAsyncOp::GetResult) {
-            com::write_guest(data_ + offsetof(GuestAsyncProviderData, buffer_size), static_cast<uint64_t>(buffer_size));
-            com::write_guest(data_ + offsetof(GuestAsyncProviderData, buffer), buffer);
+            const uint64_t pair[2] = {static_cast<uint64_t>(buffer_size), buffer};
+            com::write_guest(data_ + offsetof(GuestAsyncProviderData, buffer_size), pair, sizeof(pair));
         }
         playgta6::GuestState& state = com::current_guest_state();
         const com::GuestFunction<int32_t(uint32_t, uint64_t)> provider(function_);
@@ -394,12 +581,34 @@ private:
 
 std::string guest_string(uint64_t va, size_t max) {
     std::string text;
-    for (uint64_t i = 0; va != 0 && i < max; ++i) {
-        char c = 0;
-        if (!com::read_guest(va + i, &c, 1) || c == 0) {
+    if (va == 0 || max == 0) {
+        return text;
+    }
+    char chunk[64];
+    size_t offset = 0;
+    while (offset < max) {
+        const uint64_t cur = va + offset;
+        const size_t page_rem = 4096u - static_cast<size_t>(cur & 4095u);
+        const size_t to_read = std::min({sizeof(chunk), max - offset, page_rem});
+        if (!com::read_guest(cur, chunk, to_read)) {
+            // Partial-page fallback (only if a custom reader fails on chunk reads).
+            for (size_t j = 0; j < to_read; ++j) {
+                char c = 0;
+                if (!com::read_guest(cur + j, &c, 1) || c == 0) {
+                    return text;
+                }
+                text.push_back(c);
+            }
+            offset += to_read;
+            continue;
+        }
+        const void* nul = std::memchr(chunk, '\0', to_read);
+        if (nul != nullptr) {
+            text.append(chunk, static_cast<const char*>(nul) - chunk);
             break;
         }
-        text.push_back(c);
+        text.append(chunk, to_read);
+        offset += to_read;
     }
     return text;
 }
@@ -425,8 +634,11 @@ public:
             thread_ = std::thread([this] { run(); });
         }
         pg6_gdk_xtask_queue_duplicate_handle(item.queue, &item.queue);  // keep the queue alive
+        const bool wake = items_.empty() || item.due < items_.begin()->first;
         items_.emplace(item.due, item);
-        cv_.notify_all();
+        if (wake) {
+            cv_.notify_one();
+        }
     }
 
     void cancel_queue(Pg6XTaskQueueHandle target) {
@@ -1160,6 +1372,15 @@ public:
     static constexpr const char* kComClassName = "xgameruntime XGameRuntimeFeature";
     bool IsFeatureAvailable(uint32_t feature) {
         const bool available = feature_is_served(feature);
+        if (feature < 64u) {
+            const uint64_t bit = uint64_t{1} << feature;
+            if ((seen_fast_mask_.load(std::memory_order_relaxed) & bit) == 0 &&
+                (seen_fast_mask_.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+                os::log("xgameruntime: XGameRuntimeIsFeatureAvailable(" + std::to_string(feature) + ") -> " +
+                        (available ? "true" : "false"));
+            }
+            return available;
+        }
         {
             std::lock_guard<std::mutex> lock(seen_mutex_);
             if (seen_.insert(feature).second) {
@@ -1171,6 +1392,7 @@ public:
     }
 
 private:
+    std::atomic<uint64_t> seen_fast_mask_{0};
     std::mutex seen_mutex_;
     std::set<uint32_t> seen_;
 };
@@ -2127,34 +2349,51 @@ class SaveHandles {
 public:
     explicit constexpr SaveHandles(uint64_t first) : first_(first) {}
     uint64_t add(std::shared_ptr<T> object) {
-        std::lock_guard<std::mutex> lock(mutex_);
+        ProviderRwLock::WriteGuard guard(lock_);
         const uint64_t id = first_ + next_++;
-        objects_.emplace(id, std::move(object));
+        objects_.emplace_back(id, std::move(object));
+        size_atomic_.store(objects_.size(), std::memory_order_release);
         return id;
     }
     std::shared_ptr<T> find(uint64_t id) const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = objects_.find(id);
-        return it == objects_.end() ? nullptr : it->second;
+        if (id < first_ || size_atomic_.load(std::memory_order_acquire) == 0) {
+            return nullptr;
+        }
+        ProviderRwLock::ReadGuard guard(lock_);
+        auto it = std::lower_bound(
+            objects_.begin(), objects_.end(), id,
+            [](const Entry& e, uint64_t key) { return e.first < key; });
+        return (it != objects_.end() && it->first == id) ? it->second : nullptr;
     }
     bool remove(uint64_t id) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return objects_.erase(id) != 0;
+        if (id < first_) {
+            return false;
+        }
+        ProviderRwLock::WriteGuard guard(lock_);
+        auto it = std::lower_bound(
+            objects_.begin(), objects_.end(), id,
+            [](const Entry& e, uint64_t key) { return e.first < key; });
+        if (it == objects_.end() || it->first != id) {
+            return false;
+        }
+        objects_.erase(it);
+        size_atomic_.store(objects_.size(), std::memory_order_release);
+        return true;
     }
     void clear() {
-        std::lock_guard<std::mutex> lock(mutex_);
+        ProviderRwLock::WriteGuard guard(lock_);
         objects_.clear();
+        size_atomic_.store(0, std::memory_order_release);
     }
-    size_t size() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return objects_.size();
-    }
+    size_t size() const { return size_atomic_.load(std::memory_order_acquire); }
 
 private:
+    using Entry = std::pair<uint64_t, std::shared_ptr<T>>;
     uint64_t first_;
-    mutable std::mutex mutex_;
-    std::map<uint64_t, std::shared_ptr<T>> objects_;
+    mutable ProviderRwLock lock_;
+    std::vector<Entry> objects_;
     uint64_t next_ = 1;
+    std::atomic<size_t> size_atomic_{0};
 };
 
 SaveHandles<SaveProvider>& save_providers() {
@@ -3309,11 +3548,12 @@ constexpr size_t kApiCount = sizeof(kApis) / sizeof(kApis[0]);
 
 struct ProviderState {
     std::mutex mutex;
-    com::ComObject* singletons[kApiCount] = {};
-    std::map<std::pair<std::string, std::string>, std::pair<uint64_t, bool>> requests;
-    uint64_t query_api = 0;
-    uint64_t initialize_api = 0;
-    uint64_t uninitialize_api = 0;
+    std::atomic<com::ComObject*> singletons[kApiCount]{};
+    std::atomic<uint64_t> known_counts[kApiCount]{};
+    std::map<std::pair<std::string, std::string>, uint64_t> unknown_requests;
+    std::atomic<uint64_t> query_api{0};
+    std::atomic<uint64_t> initialize_api{0};
+    std::atomic<uint64_t> uninitialize_api{0};
 };
 
 ProviderState& state() {
@@ -3347,26 +3587,31 @@ int32_t QueryApiImpl(GuestPtr<Guid> provider_ptr, GuestPtr<Guid> iid_ptr, OutPtr
             break;
         }
     }
-    com::ComObject* object = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(st.mutex);
-        auto& request = st.requests[{com::format_guid(provider), com::format_guid(iid)}];
-        ++request.first;
-        request.second = index != kApiCount;
-        if (index != kApiCount) {
-            if (st.singletons[index] == nullptr) {
-                st.singletons[index] = kApis[index].create();
-            }
-            object = st.singletons[index];
+    if (index == kApiCount) [[unlikely]] {
+        const std::string p_str = com::format_guid(provider);
+        const std::string i_str = com::format_guid(iid);
+        bool first_hit = false;
+        {
+            std::lock_guard<std::mutex> lock(st.mutex);
+            first_hit = (++st.unknown_requests[{p_str, i_str}] == 1);
         }
-        if (index == kApiCount && request.first == 1) {
+        if (first_hit) {
             com::detail::diagnostic(("xgameruntime: QueryApiImpl for unknown API provider " +
-                                     com::format_guid(provider) + " interface " + com::format_guid(iid))
+                                     p_str + " interface " + i_str)
                                         .c_str());
         }
-    }
-    if (index == kApiCount) {
         return kUnknownApiResult;
+    }
+
+    st.known_counts[index].fetch_add(1, std::memory_order_relaxed);
+    com::ComObject* object = st.singletons[index].load(std::memory_order_acquire);
+    if (object == nullptr) [[unlikely]] {
+        std::lock_guard<std::mutex> lock(st.mutex);
+        object = st.singletons[index].load(std::memory_order_relaxed);
+        if (object == nullptr) {
+            object = kApis[index].create();
+            st.singletons[index].store(object, std::memory_order_release);
+        }
     }
     if (object == nullptr) {
         return E_OUTOFMEMORY_HR;
@@ -3397,14 +3642,7 @@ void UninitializeApiImpl() {
 }
 
 void XErrorReport(int32_t hr, uint64_t message) {
-    std::string text;
-    for (uint64_t i = 0; message != 0 && i < 512; ++i) {
-        char c = 0;
-        if (!com::read_guest(message + i, &c, 1) || c == 0) {
-            break;
-        }
-        text.push_back(c);
-    }
+    const std::string text = guest_string(message, 512);
     char prefix[64];
     std::snprintf(prefix, sizeof(prefix), "xgameruntime: XErrorReport hr=0x%08X ", static_cast<uint32_t>(hr));
     com::detail::diagnostic((prefix + text).c_str());
@@ -3413,7 +3651,7 @@ void XErrorReport(int32_t hr, uint64_t message) {
 struct ExportSpec {
     const char* name;
     playgta6::guest::HostThunkFn thunk;
-    uint64_t ProviderState::*slot;
+    std::atomic<uint64_t> ProviderState::*slot;
 };
 
 const ExportSpec kExports[] = {
@@ -3446,34 +3684,46 @@ uint64_t register_xgameruntime_provider() {
             return 0;
         }
         if (e.slot != nullptr) {
-            st.*(e.slot) = callable;
+            (st.*(e.slot)).store(callable, std::memory_order_release);
         }
     }
     return module;
 }
 
 uint64_t query_api_address() {
-    std::lock_guard<std::mutex> lock(state().mutex);
-    return state().query_api;
+    return state().query_api.load(std::memory_order_acquire);
 }
 
 uint64_t initialize_api_address() {
-    std::lock_guard<std::mutex> lock(state().mutex);
-    return state().initialize_api;
+    return state().initialize_api.load(std::memory_order_acquire);
 }
 
 uint64_t uninitialize_api_address() {
-    std::lock_guard<std::mutex> lock(state().mutex);
-    return state().uninitialize_api;
+    return state().uninitialize_api.load(std::memory_order_acquire);
 }
 
 std::vector<ApiRequest> api_requests() {
     ProviderState& st = state();
-    std::lock_guard<std::mutex> lock(st.mutex);
     std::vector<ApiRequest> out;
-    for (const auto& [key, value] : st.requests) {
-        out.push_back(ApiRequest{key.first, key.second, value.first, value.second});
+    for (size_t i = 0; i < kApiCount; ++i) {
+        const uint64_t count = st.known_counts[i].load(std::memory_order_relaxed);
+        if (count != 0) {
+            out.push_back(ApiRequest{com::format_guid(kApis[i].provider),
+                                     com::format_guid(kApis[i].iid), count, true});
+        }
     }
+    {
+        std::lock_guard<std::mutex> lock(st.mutex);
+        for (const auto& [key, count] : st.unknown_requests) {
+            out.push_back(ApiRequest{key.first, key.second, count, false});
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const ApiRequest& a, const ApiRequest& b) {
+        if (a.provider != b.provider) {
+            return a.provider < b.provider;
+        }
+        return a.interface_id < b.interface_id;
+    });
     return out;
 }
 
@@ -3576,10 +3826,15 @@ void reset_xgameruntime_provider() {
     ProviderState& st = state();
     std::lock_guard<std::mutex> lock(st.mutex);
     for (auto& object : st.singletons) {
-        object = nullptr;  // owned by the COM bridge registry, dropped by reset_com_bridge()
+        object.store(nullptr, std::memory_order_release);  // owned by the COM bridge registry, dropped by reset_com_bridge()
     }
-    st.requests.clear();
-    st.query_api = st.initialize_api = st.uninitialize_api = 0;
+    for (auto& count : st.known_counts) {
+        count.store(0, std::memory_order_relaxed);
+    }
+    st.unknown_requests.clear();
+    st.query_api.store(0, std::memory_order_release);
+    st.initialize_api.store(0, std::memory_order_release);
+    st.uninitialize_api.store(0, std::memory_order_release);
     queues().clear();
     users().clear();
     stores().clear();

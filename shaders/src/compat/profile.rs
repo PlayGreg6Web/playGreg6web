@@ -3,12 +3,41 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::features::WebGpuFeature;
 use super::naga_audit::{
     StageResourceCounts, audit_naga_module_with_limits, check_stage_resource_limits,
-    check_workgroup_size_with_limits, collect_referenced_globals, compute_workgroup_storage_bytes,
-    tally_global_resource,
+    check_workgroup_size_with_limits, compute_workgroup_storage_bytes, tally_global_resource,
 };
 use super::types::{
     CompatAudit, CompatIssue, CompatIssueKind, CompatSeverity, WebGpuLimits,
 };
+
+#[inline]
+pub(super) const fn feature_bit(feature: WebGpuFeature) -> u32 {
+    match feature {
+        WebGpuFeature::Bgra8UnormStorage => 1 << 0,
+        WebGpuFeature::BindingArray => 1 << 1,
+        WebGpuFeature::ClipDistances => 1 << 2,
+        WebGpuFeature::DepthClipControl => 1 << 3,
+        WebGpuFeature::Depth32FloatStencil8 => 1 << 4,
+        WebGpuFeature::DualSourceBlending => 1 << 5,
+        WebGpuFeature::Float32Filterable => 1 << 6,
+        WebGpuFeature::IndirectFirstInstance => 1 << 7,
+        WebGpuFeature::Rg11b10UfloatRenderable => 1 << 8,
+        WebGpuFeature::ShaderF16 => 1 << 9,
+        WebGpuFeature::Subgroups => 1 << 10,
+        WebGpuFeature::TextureCompressionAstc => 1 << 11,
+        WebGpuFeature::TextureCompressionBc => 1 << 12,
+        WebGpuFeature::TextureCompressionEtc2 => 1 << 13,
+        WebGpuFeature::TimestampQuery => 1 << 14,
+    }
+}
+
+#[inline]
+pub(super) fn feature_set_mask(features: &BTreeSet<WebGpuFeature>) -> u32 {
+    let mut mask = 0u32;
+    for &f in features {
+        mask |= feature_bit(f);
+    }
+    mask
+}
 
 /// Target browser WebGPU adapter/device capability profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,30 +121,63 @@ impl ShaderCompatRequirements {
             }
         }
 
-        let mut worst_counts = if module.entry_points.is_empty() {
-            module_counts
-        } else {
-            StageResourceCounts::default()
-        };
-
-        for ep in &module.entry_points {
-            if ep.stage == naga::ShaderStage::Compute && ep.workgroup_size_overrides.is_none() {
+        let worst_counts = if module.entry_points.len() <= 1 {
+            if let Some(ep) = module.entry_points.first()
+                && ep.stage == naga::ShaderStage::Compute
+                && ep.workgroup_size_overrides.is_none()
+            {
                 req.compute_workgroup_size =
                     select_worst_workgroup_size(req.compute_workgroup_size, ep.workgroup_size);
             }
+            // For 0 or 1 entry points, `stage_counts.elementwise_max(&module_counts)` is always
+            // identical to `module_counts` since referenced globals are a subset of all globals.
+            module_counts
+        } else {
+            let num_globals = module.global_variables.len();
+            let num_funcs = module.functions.len();
+            let mut seen_globals = vec![false; num_globals];
+            let mut visited_fns = vec![false; num_funcs];
+            let mut pending_fns: Vec<naga::Handle<naga::Function>> = Vec::new();
+            let mut block_stack: Vec<&naga::Block> = Vec::new();
+            let mut worst = StageResourceCounts::default();
 
-            let referenced = collect_referenced_globals(module, &ep.function);
-            let mut stage_counts = StageResourceCounts::default();
-            for handle in referenced {
-                tally_global_resource(module, &module.global_variables[handle], &mut stage_counts);
+            for ep in &module.entry_points {
+                if ep.stage == naga::ShaderStage::Compute && ep.workgroup_size_overrides.is_none() {
+                    req.compute_workgroup_size =
+                        select_worst_workgroup_size(req.compute_workgroup_size, ep.workgroup_size);
+                }
+
+                seen_globals.fill(false);
+                visited_fns.fill(false);
+                pending_fns.clear();
+
+                let mut stage_counts = StageResourceCounts::default();
+                tally_function_globals(
+                    module,
+                    &ep.function,
+                    &mut seen_globals,
+                    &mut stage_counts,
+                    &mut pending_fns,
+                    &mut block_stack,
+                );
+                while let Some(fn_handle) = pending_fns.pop() {
+                    let idx = fn_handle.index();
+                    if !visited_fns[idx] {
+                        visited_fns[idx] = true;
+                        tally_function_globals(
+                            module,
+                            &module.functions[fn_handle],
+                            &mut seen_globals,
+                            &mut stage_counts,
+                            &mut pending_fns,
+                            &mut block_stack,
+                        );
+                    }
+                }
+                worst = worst.elementwise_max(&stage_counts);
             }
-            let effective = if module.entry_points.len() == 1 {
-                stage_counts.elementwise_max(&module_counts)
-            } else {
-                stage_counts
-            };
-            worst_counts = worst_counts.elementwise_max(&effective);
-        }
+            worst
+        };
 
         req.storage_buffers_per_stage = worst_counts.storage_buffers;
         req.uniform_buffers_per_stage = worst_counts.uniform_buffers;
@@ -224,6 +286,72 @@ impl ShaderCompatRequirements {
     }
 }
 
+fn tally_function_globals<'a>(
+    module: &naga::Module,
+    func: &'a naga::Function,
+    seen_globals: &mut [bool],
+    stage_counts: &mut StageResourceCounts,
+    callees: &mut Vec<naga::Handle<naga::Function>>,
+    block_stack: &mut Vec<&'a naga::Block>,
+) {
+    for (_, expr) in func.expressions.iter() {
+        if let naga::Expression::GlobalVariable(handle) = *expr {
+            let idx = handle.index();
+            if !seen_globals[idx] {
+                seen_globals[idx] = true;
+                tally_global_resource(module, &module.global_variables[handle], stage_counts);
+            }
+        }
+    }
+    block_stack.clear();
+    let mut current = &func.body;
+    loop {
+        for stmt in current.iter() {
+            match stmt {
+                naga::Statement::Block(inner) => {
+                    if !inner.is_empty() {
+                        block_stack.push(inner);
+                    }
+                }
+                naga::Statement::If { accept, reject, .. } => {
+                    if !reject.is_empty() {
+                        block_stack.push(reject);
+                    }
+                    if !accept.is_empty() {
+                        block_stack.push(accept);
+                    }
+                }
+                naga::Statement::Switch { cases, .. } => {
+                    for case in cases.iter().rev() {
+                        if !case.body.is_empty() {
+                            block_stack.push(&case.body);
+                        }
+                    }
+                }
+                naga::Statement::Loop {
+                    body, continuing, ..
+                } => {
+                    if !continuing.is_empty() {
+                        block_stack.push(continuing);
+                    }
+                    if !body.is_empty() {
+                        block_stack.push(body);
+                    }
+                }
+                naga::Statement::Call { function, .. } => {
+                    callees.push(*function);
+                }
+                _ => {}
+            }
+        }
+        let Some(next) = block_stack.pop() else {
+            break;
+        };
+        current = next;
+    }
+}
+
+#[inline]
 fn select_worst_workgroup_size(current: Option<[u32; 3]>, candidate: [u32; 3]) -> Option<[u32; 3]> {
     let Some(cur) = current else {
         return Some(candidate);
@@ -299,21 +427,24 @@ pub fn evaluate_webgpu_compat(
     let mut limit_violations = Vec::new();
     let mut audit = CompatAudit::default();
 
-    // 1. Required WebGPU feature guards (canonical BTreeSet order).
-    for &feature in &required_features {
-        if !profile.enabled_features.contains(&feature) {
-            missing_features.push(feature);
-            let name = feature.as_str();
-            audit.push_unique(CompatIssue {
-                severity: CompatSeverity::Blocker,
-                kind: CompatIssueKind::RequiredFeatureMissing,
-                message: format!(
-                    "shader/pipeline requires WebGPU feature '{name}', which is not enabled on the target device profile"
-                ),
-                hint: Some(format!(
-                    "request '{name}' in GPUAdapter.requestDevice(requiredFeatures) or enable a fallback path"
-                )),
-            });
+    // 1. Required WebGPU feature guards (canonical BTreeSet order, O(1) bitmask membership).
+    if !required_features.is_empty() {
+        let enabled_mask = feature_set_mask(&profile.enabled_features);
+        for &feature in &required_features {
+            if (enabled_mask & feature_bit(feature)) == 0 {
+                missing_features.push(feature);
+                let name = feature.as_str();
+                audit.push_unique(CompatIssue {
+                    severity: CompatSeverity::Blocker,
+                    kind: CompatIssueKind::RequiredFeatureMissing,
+                    message: format!(
+                        "shader/pipeline requires WebGPU feature '{name}', which is not enabled on the target device profile"
+                    ),
+                    hint: Some(format!(
+                        "request '{name}' in GPUAdapter.requestDevice(requiredFeatures) or enable a fallback path"
+                    )),
+                });
+            }
         }
     }
 
@@ -569,8 +700,12 @@ pub fn evaluate_webgpu_compat(
         });
     }
 
-    limit_violations.sort();
-    audit.sort_deterministic();
+    if limit_violations.len() > 1 {
+        limit_violations.sort();
+    }
+    if audit.issues.len() > 1 {
+        audit.sort_deterministic();
+    }
 
     WebGpuCompatReport {
         required_features,
@@ -594,4 +729,50 @@ pub fn evaluate_naga_module_compat(
         .audit
         .merge(audit_naga_module_with_limits(module, &profile.limits));
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feature_bit_is_unique_and_covers_all_webgpu_features() {
+        let mut seen = 0u32;
+        for &feat in WebGpuFeature::ALL {
+            let bit = feature_bit(feat);
+            assert_ne!(bit, 0);
+            assert_eq!(seen & bit, 0, "duplicate bit for {feat:?}");
+            seen |= bit;
+        }
+        assert_eq!(seen.count_ones() as usize, WebGpuFeature::ALL.len());
+    }
+
+    #[test]
+    fn multi_entry_point_naga_requirements_count_per_stage_transitively() {
+        let wgsl = r#"
+@group(0) @binding(0) var<storage, read> sb0: array<u32>;
+@group(0) @binding(1) var<storage, read> sb1: array<u32>;
+@group(0) @binding(2) var<uniform> ub0: vec4<u32>;
+
+fn read_sb1() -> u32 {
+    return sb1[0];
+}
+
+@compute @workgroup_size(8, 1, 1)
+fn cs_a() {
+    let _x = sb0[0] + read_sb1();
+}
+
+@compute @workgroup_size(16, 1, 1)
+fn cs_b() {
+    let _y = ub0.x;
+}
+"#;
+        let module = naga::front::wgsl::parse_str(wgsl).expect("parse wgsl");
+        let req = ShaderCompatRequirements::from_naga_module(&module);
+        assert_eq!(req.storage_buffers_per_stage, 2);
+        assert_eq!(req.uniform_buffers_per_stage, 1);
+        assert_eq!(req.compute_workgroup_size, Some([16, 1, 1]));
+        assert_eq!(req.required_bind_groups(), 1);
+    }
 }

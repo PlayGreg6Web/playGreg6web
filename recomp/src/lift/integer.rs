@@ -4,6 +4,8 @@
 //! `lahf`/`sahf`, `enter`, `xlat`, `movbe`, `adcx`/`adox`, `crc32`, `loop*`/`jrcxz`/`jecxz`
 //! conditions, fences, hint no-ops and the runtime-provided `cpuid`/`rdtsc`/`rdtscp`/`xgetbv`.
 
+use std::fmt::Write as _;
+
 use iced_x86::{Code, Instruction, Mnemonic, OpKind, Register};
 
 use super::{
@@ -85,6 +87,104 @@ entry:
   ret i32 %r
 }
 ";
+
+/// Reflected CRC-32C (Castagnoli) polynomial.
+const CRC32C_POLY: u32 = 0x82F6_3B78;
+
+/// Computes `bytes` (`1 | 2 | 4 | 8`) little-endian bytes of reflected CRC-32C.
+fn crc32c_const(mut crc: u32, mut src: u64, bytes: u32) -> u32 {
+    for _ in 0..bytes {
+        crc ^= (src & 0xFF) as u32;
+        src >>= 8;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ CRC32C_POLY
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc
+}
+
+/// Slice-by-4 lookup tables (`tbl1..tbl3`, extending `@__playgta6_crc32c_tbl`) plus
+/// `@__playgta6_crc32c_u16` and `@__playgta6_crc32c_u32`: breaks the 8-deep serial table chain of
+/// 64-bit `crc32` into 2 parallel 4-byte hops (4 independent L1 lookups per 32-bit word).
+pub(in crate::lift) fn crc32c_wide_ir() -> String {
+    let mut t = [[0u32; 256]; 4];
+    for (i, slot) in t[0].iter_mut().enumerate() {
+        *slot = crc32c_const(0, i as u64, 1);
+    }
+    for k in 1..4 {
+        for i in 0..256 {
+            let prev = t[k - 1][i];
+            t[k][i] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
+        }
+    }
+    let mut out = String::with_capacity(10_500);
+    for (k, table) in t.iter().enumerate().skip(1) {
+        let _ = write!(
+            out,
+            "@__playgta6_crc32c_tbl{k} = internal unnamed_addr constant [256 x i32] ["
+        );
+        for (i, &val) in table.iter().enumerate() {
+            if i != 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "i32 {}", val as i32);
+        }
+        out.push_str("], align 4\n");
+    }
+    out.push_str(
+        "\
+define internal i32 @__playgta6_crc32c_u16(i32 %crc, i16 %word) unnamed_addr #0 {
+entry:
+  %w = zext i16 %word to i32
+  %x = xor i32 %crc, %w
+  %i0 = and i32 %x, 255
+  %x1 = lshr i32 %x, 8
+  %i1 = and i32 %x1, 255
+  %z0 = zext i32 %i0 to i64
+  %z1 = zext i32 %i1 to i64
+  %p0 = getelementptr inbounds [256 x i32], ptr @__playgta6_crc32c_tbl1, i64 0, i64 %z0
+  %p1 = getelementptr inbounds [256 x i32], ptr @__playgta6_crc32c_tbl, i64 0, i64 %z1
+  %t0 = load i32, ptr %p0, align 4
+  %t1 = load i32, ptr %p1, align 4
+  %hi = lshr i32 %crc, 16
+  %r0 = xor i32 %hi, %t0
+  %r = xor i32 %r0, %t1
+  ret i32 %r
+}
+define internal i32 @__playgta6_crc32c_u32(i32 %crc, i32 %dword) unnamed_addr #0 {
+entry:
+  %x = xor i32 %crc, %dword
+  %i0 = and i32 %x, 255
+  %x1 = lshr i32 %x, 8
+  %i1 = and i32 %x1, 255
+  %x2 = lshr i32 %x, 16
+  %i2 = and i32 %x2, 255
+  %i3 = lshr i32 %x, 24
+  %z0 = zext i32 %i0 to i64
+  %z1 = zext i32 %i1 to i64
+  %z2 = zext i32 %i2 to i64
+  %z3 = zext i32 %i3 to i64
+  %p0 = getelementptr inbounds [256 x i32], ptr @__playgta6_crc32c_tbl3, i64 0, i64 %z0
+  %p1 = getelementptr inbounds [256 x i32], ptr @__playgta6_crc32c_tbl2, i64 0, i64 %z1
+  %p2 = getelementptr inbounds [256 x i32], ptr @__playgta6_crc32c_tbl1, i64 0, i64 %z2
+  %p3 = getelementptr inbounds [256 x i32], ptr @__playgta6_crc32c_tbl, i64 0, i64 %z3
+  %t0 = load i32, ptr %p0, align 4
+  %t1 = load i32, ptr %p1, align 4
+  %t2 = load i32, ptr %p2, align 4
+  %t3 = load i32, ptr %p3, align 4
+  %a = xor i32 %t0, %t1
+  %b = xor i32 %t2, %t3
+  %r = xor i32 %a, %b
+  ret i32 %r
+}
+",
+    );
+    out
+}
 
 impl FunctionLifter<'_> {
     /// Lifts the instructions this module family owns; `None` hands the instruction back to the
@@ -442,28 +542,56 @@ impl FunctionLifter<'_> {
     }
 
     /// SSE4.2 `crc32 r32/r64, r/m8/16/32/64` (CRC-32C, no flags; the result is zero-extended).
+    /// Constant-folds when both operands are lift-time constants, and uses slice-by-4 parallel
+    /// table lookups (`@__playgta6_crc32c_u16` / `@__playgta6_crc32c_u32`) for 16/32/64-bit inputs.
     fn crc32(&mut self, ins: &Instruction) -> R<()> {
         let dst_bits = self.op_bits(ins, 0)?;
         let src_bits = self.op_bits(ins, 1)?;
         let src = self.read_op(ins, 1, src_bits)?;
         let (dst, _) = self.read_reg(ins.op_register(0))?;
-        let mut crc = if dst_bits == 64 {
+        let crc0 = if dst_bits == 64 {
             self.val(&format!("trunc i64 {dst} to i32"))
         } else {
             dst
         };
-        self.support.insert(Support::Crc32c);
-        for byte in 0..src_bits / 8 {
-            let b = if src_bits == 8 {
-                src.clone()
-            } else {
-                let shifted = self.val(&format!("lshr i{src_bits} {src}, {}", byte * 8));
-                self.val(&format!("trunc i{src_bits} {shifted} to i8"))
-            };
-            crc = self.val(&format!(
-                "call i32 @__playgta6_crc32c_u8(i32 {crc}, i8 {b})"
-            ));
-        }
+        let crc = if let (Some(c), Some(s)) = (parse_const(&crc0, 32), parse_const(&src, src_bits))
+        {
+            imm(u64::from(crc32c_const(c as u32, s, src_bits / 8)), 32)
+        } else {
+            match src_bits {
+                8 => {
+                    self.support.insert(Support::Crc32c);
+                    self.val(&format!(
+                        "call i32 @__playgta6_crc32c_u8(i32 {crc0}, i8 {src})"
+                    ))
+                }
+                16 => {
+                    self.support.insert(Support::Crc32cWide);
+                    self.val(&format!(
+                        "call i32 @__playgta6_crc32c_u16(i32 {crc0}, i16 {src})"
+                    ))
+                }
+                32 => {
+                    self.support.insert(Support::Crc32cWide);
+                    self.val(&format!(
+                        "call i32 @__playgta6_crc32c_u32(i32 {crc0}, i32 {src})"
+                    ))
+                }
+                64 => {
+                    self.support.insert(Support::Crc32cWide);
+                    let lo = self.val(&format!("trunc i64 {src} to i32"));
+                    let mid = self.val(&format!(
+                        "call i32 @__playgta6_crc32c_u32(i32 {crc0}, i32 {lo})"
+                    ));
+                    let hi64 = self.val(&format!("lshr i64 {src}, 32"));
+                    let hi = self.val(&format!("trunc i64 {hi64} to i32"));
+                    self.val(&format!(
+                        "call i32 @__playgta6_crc32c_u32(i32 {mid}, i32 {hi})"
+                    ))
+                }
+                _ => return unsupported("crc32 operand size"),
+            }
+        };
         if dst_bits == 64 {
             let wide = self.val(&format!("zext i32 {crc} to i64"));
             self.write_op(ins, 0, &wide, 64)

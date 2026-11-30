@@ -2,10 +2,12 @@
 // quota, persistence across provider re-init and error codes.
 
 #include <cstdint>
+#include <atomic>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "os/xgamesave_local.h"
@@ -377,6 +379,87 @@ void test_legacy_root_fallback(const fs::path& base) {
     CHECK(fs::exists(fs::path(legacy) / "title"));
 }
 
+void test_large_blob_and_concurrent_rw(const fs::path& base) {
+    const fs::path root = base / "perf_concurrent";
+    gs::Store store(root.string());
+    CHECK(store.create_container("LargeSlot") == S_OK_HR);
+    CHECK(store.create_container("MutSlot") == S_OK_HR);
+
+    // 2 MiB binary blob (every byte value including 0x00 and 0xFF) + 0-byte blob + max display name.
+    constexpr size_t k2M = 2u << 20;
+    std::vector<uint8_t> payload(k2M);
+    for (size_t i = 0; i < k2M; ++i) {
+        payload[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+    }
+    const std::string max_dn(gs::kMaxDisplayNameChars, 'D');
+    CHECK(store.submit_update("LargeSlot", {{"big.bin", payload}, {"empty.bin", {}}}, {}, &max_dn, false) == S_OK_HR);
+    // Display name > kMaxDisplayNameChars is rejected.
+    const std::string too_long_dn(gs::kMaxDisplayNameChars + 1, 'X');
+    CHECK(store.submit_update("LargeSlot", {}, {}, &too_long_dn, false) == E_INVALIDARG_HR);
+
+    // Encoded-length boundary checks (zero-alloc valid_name exactness).
+    CHECK(gs::valid_container_name(std::string(240, 'a')));
+    CHECK(!gs::valid_container_name(std::string(241, 'a')));
+    CHECK(gs::valid_container_name(std::string(120, 'A')));   // 120 * 2 = 240 encoded chars
+    CHECK(!gs::valid_container_name(std::string(121, 'A')));  // 121 * 2 = 242 > 240
+    CHECK(gs::valid_blob_name(std::string(80, ' ')));         // 80 * 3 = 240 encoded chars
+    CHECK(!gs::valid_blob_name(std::string(81, ' ')));        // 81 * 3 = 243 > 240
+
+    std::vector<uint8_t> read_back;
+    CHECK(store.read_blob("LargeSlot", "big.bin", &read_back) == S_OK_HR && read_back == payload);
+    CHECK(store.read_blob("LargeSlot", "empty.bin", &read_back) == S_OK_HR && read_back.empty());
+    gs::ContainerInfo info;
+    CHECK(store.get_container_info("LargeSlot", &info) == S_OK_HR && info.display_name == max_dn &&
+          info.blob_count == 2 && info.total_size == k2M);
+
+    // 8 concurrent readers (shared lock) racing with 1 writer updating MutSlot (exclusive lock).
+    std::atomic<bool> stop{false};
+    std::atomic<int> errs{0};
+    std::vector<std::thread> readers;
+    for (int r = 0; r < 8; ++r) {
+        readers.emplace_back([&, r] {
+            std::vector<uint8_t> buf;
+            std::vector<gs::ContainerInfo> cinfo;
+            std::vector<gs::BlobInfo> binfo;
+            int iter = 0;
+            while (!stop.load(std::memory_order_relaxed)) {
+                if ((iter + r) % 4 == 0) {
+                    if (store.read_blob("LargeSlot", "big.bin", &buf) != S_OK_HR || buf.size() != k2M ||
+                        buf[0] != payload[0] || buf[k2M - 1] != payload[k2M - 1]) {
+                        errs.fetch_add(1);
+                    }
+                } else if ((iter + r) % 4 == 1) {
+                    if (store.enumerate_containers("", &cinfo) != S_OK_HR || cinfo.size() != 2) {
+                        errs.fetch_add(1);
+                    }
+                } else if ((iter + r) % 4 == 2) {
+                    if (store.enumerate_blobs("LargeSlot", &binfo) != S_OK_HR || binfo.size() != 2 ||
+                        binfo[0].name != "big.bin" || binfo[1].name != "empty.bin") {
+                        errs.fetch_add(1);
+                    }
+                } else {
+                    int64_t rem = -1;
+                    if (store.remaining_quota(&rem) != S_OK_HR || rem <= 0) {
+                        errs.fetch_add(1);
+                    }
+                }
+                ++iter;
+            }
+        });
+    }
+    for (int i = 0; i < 25; ++i) {
+        std::vector<uint8_t> v(64, static_cast<uint8_t>(i));
+        if (store.submit_update("MutSlot", {{"tick", v}}, {}) != S_OK_HR) {
+            errs.fetch_add(1);
+        }
+    }
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& t : readers) {
+        t.join();
+    }
+    CHECK(errs.load() == 0);
+}
+
 int main() {
     const fs::path base = fs::temp_directory_path() / "pg6_o34_store_test";
     fs::remove_all(base);
@@ -391,6 +474,7 @@ int main() {
     test_save_dir_survives_restart(base);
     test_o52_atomic_story_mode_and_crash3(base);
     test_legacy_root_fallback(base);
+    test_large_blob_and_concurrent_rw(base);
     fs::remove_all(base);
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

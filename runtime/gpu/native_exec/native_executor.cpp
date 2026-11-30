@@ -80,6 +80,10 @@ namespace playgta6::gpu::native_exec {
 
 namespace {
 
+// Shader-worker jobs plus async pipeline compiles handed out and not finished (compile_idle()). Signed: a
+// late callback of a torn-down executor may land after the count was reset.
+std::atomic<int64_t> g_compile_pending{0};
+
 // Set on the shader worker threads: a device error raised there is queued for the executor thread
 // instead of touching the stats from a second thread.
 thread_local bool tl_shader_worker = false;
@@ -565,6 +569,9 @@ struct TextureEntry {
     uint32_t sample_count = 1;
     bool promoted_1d = false;
     bool bc3d_fallback = false;  // 3D BC texture created as rgba8unorm: uploads are skipped
+    // Why the texture may hold non-zero texels since it was created or last zeroed (kDirty*): a
+    // ClearTexture of a texture with none of these set is a no-op (clear_model.h).
+    uint8_t dirty_by = 0;
     std::vector<std::pair<uint64_t, wgpu::TextureView>> views;  // by texture_view key, oldest first (at most 64)
     // Views of the depth / norm16 twins as bind groups bind them (twin_view): by twin slot and descriptor.
     struct TwinView {
@@ -3403,21 +3410,23 @@ struct NativeExecutor::Impl {
     // Returns how many were still compiling. The frames after a recovery then draw with them instead of
     // dropping their draws as pipeline_pending while the (much larger) rest of the queue drains.
     uint64_t wait_hot_pipelines(uint64_t budget_ns) {
-        const uint64_t t0 = now_ns();
-        uint64_t unfinished = 0;
+        std::vector<const AsyncSlot*> slots;
+        slots.reserve(replay_hot.size());
         for (const auto& [id, compute] : replay_hot) {
-            if (lost) break;
-            const uint64_t spent = now_ns() - t0;
-            const uint64_t left = spent >= budget_ns ? 0 : budget_ns - spent;
             const AsyncSlot* slot = nullptr;
             if (compute) {
                 if (auto it = compute_pipelines.find(id); it != compute_pipelines.end()) slot = &it->second;
             } else if (auto it = render_pipelines.find(id); it != render_pipelines.end()) {
                 slot = &it->second;
             }
-            if (slot && !wait_pipe_for(*slot, left)) ++unfinished;
+            if (slot) slots.push_back(slot);
         }
-        return unfinished;
+        // All of them are handed to Dawn before the first is waited for (recovery_replay_model.h): its pool
+        // compiles them in parallel instead of one after the other.
+        return wait_hot_pipelines_parallel(
+            slots.size(), budget_ns,
+            [&](size_t i, uint64_t left) { return lost || !slots[i]->deferred || settle(*slots[i], left); },
+            [&](size_t i, uint64_t left) { return lost || wait_pipe_for(*slots[i], left); }, [] { return now_ns(); });
     }
 
     // Drops every object of the lost device (the executor's own state; the journal stays).
@@ -3425,7 +3434,11 @@ struct NativeExecutor::Impl {
         const uint64_t t0 = now_ns();
         // Queued shader-worker jobs each hold the lost device (adapter_model.h): dropped, running ones waited
         // for. Their entries go with `shaders` below; the new device materializes what it needs again.
-        if (shader_workers.running()) stats.recovery_shader_jobs_dropped += shader_workers.cancel_pending();
+        if (shader_workers.running()) {
+            const uint64_t dropped = shader_workers.cancel_pending();
+            g_compile_pending.fetch_sub(static_cast<int64_t>(dropped), std::memory_order_relaxed);
+            stats.recovery_shader_jobs_dropped += dropped;
+        }
         pass_cmds.clear();
         recorded_readbacks.clear();
         readback_flush_wanted = false;
@@ -5335,7 +5348,11 @@ struct NativeExecutor::Impl {
             e->pending = false;
             e->queued = true;
             ++stats.shader_async_queued;
-            shader_workers.submit([dev = device, pk = pack, e] { materialize_on_worker(dev, pk, *e); });
+            g_compile_pending.fetch_add(1, std::memory_order_relaxed);
+            shader_workers.submit([dev = device, pk = pack, e] {
+                materialize_on_worker(dev, pk, *e);
+                g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
+            });
             return true;
         }
         if (!e->queued) return false;
@@ -5709,10 +5726,13 @@ struct NativeExecutor::Impl {
         // this opcode instead of reaching the uncaptured callback as an unattributed error, which would arm the
         // per-packet diagnostic scopes (error_scope_active) for the next kErrorScopeAutoPresents presents.
         // The error texture is kept, as before (the worker keeps its invalid GPUTexture too).
+        const uint64_t create_t0 = now_ns();
         const bool valid = created_valid([&] {
             e.texture = device.CreateTexture(&td);
             if (e.texture) e.default_view = e.texture.CreateView();
         });
+        const uint64_t create_ns = now_ns() - create_t0;
+        stats.texture_create.note(create_ns);
         if (!e.texture) {
             packet_error(op, "CreateTexture " + std::to_string(id) + ": createTexture failed");
             return;
@@ -5786,6 +5806,7 @@ struct NativeExecutor::Impl {
         layout.bytesPerRow = plan.bytes_per_row ? plan.bytes_per_row : wgpu::kCopyStrideUndefined;
         layout.rowsPerImage = plan.rows_per_image ? plan.rows_per_image : wgpu::kCopyStrideUndefined;
         const wgpu::Extent3D size{plan.width, plan.height, plan.depth};
+        t.dirty_by |= kDirtyWrite;
         queue.WriteTexture(&dst, p.payload + 48, w.data_len, &layout, &size);
         ++t.depth_gen;
         ++stats.texture_uploads;
@@ -5795,6 +5816,8 @@ struct NativeExecutor::Impl {
     // ---- ClearTexture (opcode 63, clear_model.h) ----
 
     static constexpr uint64_t kZeroBufferBytes = 4ull << 20;
+    static constexpr uint8_t kDirtyWrite = 1;  // a WriteTexture landed
+    static constexpr uint8_t kDirtyCopy = 2;   // a CopyTexture (or its transcode) wrote it
 
     // Records the texture as pending: its zero copies go into the next submitted encoder.
     void clear_texture(uint32_t id) {
@@ -5804,13 +5827,17 @@ struct NativeExecutor::Impl {
             ++stats.clears_missing;  // never created here (a lazy create): it is created zero later
             return;
         }
-        const TextureEntry& t = it->second;
+        TextureEntry& t = it->second;
         const FormatInfo& fi = format_info(t.geom.format);
         if (format_is_depth_or_stencil(t.geom.format) || t.sample_count > 1 || fi.bytes == 0 ||
             (t.usage & GpuTextureUsage::CopyDst) == 0) {
             packet_error(op, "ClearTexture " + std::to_string(id) + ": not a single-sample color COPY_DST texture");
             return;
         }
+        // A texture only the GPU copy / write paths can fill, and none did since it was created or zeroed,
+        // reads zero already (Dawn zero-initializes a new texture): nothing to clear. Textures a pass or a
+        // dispatch can write (storage / render attachment) are never provably clean.
+        const bool gpu_writable = (t.usage & (GpuTextureUsage::StorageBinding | GpuTextureUsage::RenderAttachment)) != 0;
         ClearGeometry g;
         g.width = t.geom.width;
         g.height = t.geom.height;
@@ -5820,7 +5847,20 @@ struct NativeExecutor::Impl {
         g.block_w = fi.compressed ? fi.block_w : 1;
         g.block_h = fi.compressed ? fi.block_h : 1;
         g.block_bytes = fi.bytes;
-        pending_clears[id].reset(g);
+        PendingClear pc;
+        pc.reset(g);
+        const uint32_t reason = gpu_writable ? 2u : (t.dirty_by & kDirtyWrite) ? 0u : 1u;
+        if (!gpu_writable && t.dirty_by == 0) {
+            ++stats.clears_skipped_clean;
+            stats.clear_bytes_skipped += pc.total_bytes();
+            return;
+        }
+        ++stats.clear_reason_count[reason];
+        stats.clear_reason_bytes[reason] += pc.total_bytes();
+        const uint64_t tb = pc.total_bytes();
+        ++stats.clear_size_count[tb < (64u << 10) ? 0 : tb < (1u << 20) ? 1 : tb < (4u << 20) ? 2 : tb < (16u << 20) ? 3 : 4];
+        t.dirty_by = 0;
+        pending_clears[id] = std::move(pc);
         ++stats.textures_cleared;
     }
 
@@ -6930,9 +6970,11 @@ struct NativeExecutor::Impl {
 
     void create_render_async(const wgpu::RenderPipelineDescriptor& rd, RenderPipelineEntry* e) {
         auto state = std::make_shared<PendingPipe>();
+        g_compile_pending.fetch_add(1, std::memory_order_relaxed);
         e->future = device.CreateRenderPipelineAsync(
             &rd, wgpu::CallbackMode::AllowProcessEvents,
             [state](wgpu::CreatePipelineAsyncStatus s, wgpu::RenderPipeline pl, wgpu::StringView msg) {
+                g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
                 state->done = true;
                 state->status = s;
                 if (s == wgpu::CreatePipelineAsyncStatus::Success) state->render = std::move(pl);
@@ -6944,9 +6986,11 @@ struct NativeExecutor::Impl {
 
     void create_compute_async(const wgpu::ComputePipelineDescriptor& cd, ComputePipelineEntry* e) {
         auto state = std::make_shared<PendingPipe>();
+        g_compile_pending.fetch_add(1, std::memory_order_relaxed);
         e->future = device.CreateComputePipelineAsync(
             &cd, wgpu::CallbackMode::AllowProcessEvents,
             [state](wgpu::CreatePipelineAsyncStatus s, wgpu::ComputePipeline pl, wgpu::StringView msg) {
+                g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
                 state->done = true;
                 state->status = s;
                 if (s == wgpu::CreatePipelineAsyncStatus::Success) state->compute = std::move(pl);
@@ -12478,6 +12522,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         dst.aspect = wgpu::TextureAspect::All;
         const wgpu::Extent3D dext{dw, dh, c.depth_or_layers};
         enc.CopyBufferToTexture(&mid, &dst, &dext);
+        dt.dirty_by |= kDirtyCopy;
         ++dt.depth_gen;
         ++stats.texture_copies;
     }
@@ -12550,6 +12595,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         dst.aspect = wgpu::TextureAspect::All;
         const wgpu::Extent3D extent{c.width, c.height, c.depth_or_layers};
         enc.CopyTextureToTexture(&src, &dst, &extent);
+        dt.dirty_by |= kDirtyCopy;
         ++dt.depth_gen;
         ++stats.texture_copies;
     }
@@ -13151,6 +13197,7 @@ std::unique_ptr<NativeExecutor> NativeExecutor::create(const ExecutorOptions& op
     if (!status) status = &local_status;
     if (!error) error = &local_error;
     auto impl = std::make_unique<Impl>();
+    g_compile_pending.store(0, std::memory_order_relaxed);
     impl->options = options;
     impl->journal_init_budget();
     {
@@ -13557,6 +13604,9 @@ std::string NativeExecutor::stats_json() const {
     num("slow_packets", st.slow_packets);
     num("slow_packet_max_ms", st.slow_packet_max_ns / 1000000ull);
     num("textures_created", st.textures_created);
+    num("texture_create_ns", st.texture_create.total_ns);
+    num("texture_creates_slow", st.texture_create.slow);
+    num("texture_create_slow_ns", st.texture_create.slow_ns);
     num("texture_uploads", st.texture_uploads);
     num("texture_upload_bytes", st.texture_upload_bytes);
     num("textures_cleared", st.textures_cleared);
@@ -13565,6 +13615,19 @@ std::string NativeExecutor::stats_json() const {
     num("clear_flushes", st.clear_flushes);
     num("clears_covered", st.clears_covered);
     num("clears_missing", st.clears_missing);
+    num("clears_skipped_clean", st.clears_skipped_clean);
+    num("clear_bytes_skipped", st.clear_bytes_skipped);
+    num("clear_dirty_write_count", st.clear_reason_count[0]);
+    num("clear_dirty_write_bytes", st.clear_reason_bytes[0]);
+    num("clear_dirty_copy_count", st.clear_reason_count[1]);
+    num("clear_dirty_copy_bytes", st.clear_reason_bytes[1]);
+    num("clear_gpu_writable_count", st.clear_reason_count[2]);
+    num("clear_gpu_writable_bytes", st.clear_reason_bytes[2]);
+    num("clear_size_lt64k", st.clear_size_count[0]);
+    num("clear_size_lt1m", st.clear_size_count[1]);
+    num("clear_size_lt4m", st.clear_size_count[2]);
+    num("clear_size_lt16m", st.clear_size_count[3]);
+    num("clear_size_ge16m", st.clear_size_count[4]);
     num("texture_copies", st.texture_copies);
     num("samplers_created", st.samplers_created);
     num("bind_group_layouts", st.bind_group_layouts);
@@ -14048,5 +14111,7 @@ bool NativeExecutor::read_buffer(uint32_t id, uint64_t offset, uint64_t size, st
     staging.Unmap();
     return true;
 }
+
+bool compile_idle() noexcept { return g_compile_pending.load(std::memory_order_relaxed) <= 0; }
 
 }  // namespace playgta6::gpu::native_exec

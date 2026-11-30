@@ -676,6 +676,87 @@ void test_stress_5000_entries_parity() {
     }
 }
 
+// Exercises flat bucket inline<->heap transitions (<=4 vs >4 items), overlapping cross-granule
+// delta re-keying, 4 KiB bitmask fast path (including sparse, full-granule, and boundary hits),
+// and conservative min/max granule bounds tightening on hulls().
+void test_bucket_transitions_delta_rekey_and_bitmask_edges() {
+    HostPageIndex idx;
+    uint8_t keys[16] = {};
+
+    // 1. Inline-to-heap (4 -> 5 -> 8) and heap-to-empty-to-inline bucket recycling in one granule.
+    for (size_t i = 0; i < 8; ++i) {
+        const uintptr_t lo = kBase + static_cast<uintptr_t>(i) * 2 * kPage + 0x10;
+        idx.add(&keys[i], lo, lo + 0x200);
+    }
+    CHECK(idx.size() == 8);
+    // Multi-page 4 KiB bitmask query covering pages 0, 2, 4, 6, 15 (should hit keys 0, 1, 2, 3 only).
+    {
+        const std::vector<uintptr_t> pages = {
+            kBase + 0 * kPage,
+            kBase + 2 * kPage,
+            kBase + 4 * kPage,
+            kBase + 6 * kPage,
+            kBase + 15 * kPage,
+        };
+        const auto hit = pages_hit(idx, pages);
+        CHECK(hit == sorted({&keys[0], &keys[1], &keys[2], &keys[3]}));
+    }
+    // Remove all 8 entries (returns bucket to free pool), then re-add 3 inline entries.
+    for (size_t i = 0; i < 8; ++i) {
+        idx.remove(&keys[i]);
+    }
+    CHECK(idx.size() == 0 && idx.hulls().empty());
+    for (size_t i = 0; i < 3; ++i) {
+        const uintptr_t lo = kBase + static_cast<uintptr_t>(i) * kPage + 0xFFF;
+        idx.add(&keys[i], lo, lo + 2);  // straddles page i and page i+1
+    }
+    CHECK(pages_hit(idx, {kBase + 0 * kPage, kBase + 3 * kPage}) == sorted({&keys[0], &keys[2]}));
+    CHECK(pages_hit(idx, {kBase + 1 * kPage, kBase + 2 * kPage}) == sorted({&keys[0], &keys[1], &keys[2]}));
+
+    // 2. Overlapping cross-granule delta re-keying (grow right, grow left, shrink, shift).
+    idx.clear();
+    idx.add(&keys[0], kBase + 2 * k64K, kBase + 5 * k64K);  // granules 2, 3, 4
+    idx.add(&keys[0], kBase + 1 * k64K, kBase + 6 * k64K);  // expand both sides -> 1..5
+    CHECK(pages_hit(idx, {kBase + 1 * k64K, kBase + 5 * k64K}) == sorted({&keys[0]}));
+    idx.add(&keys[0], kBase + 3 * k64K, kBase + 7 * k64K);  // shift right overlapping 3..5 -> 3..6
+    CHECK(pages_hit(idx, {kBase + 1 * k64K, kBase + 2 * k64K}).empty());
+    CHECK(pages_hit(idx, {kBase + 3 * k64K, kBase + 6 * k64K}) == sorted({&keys[0]}));
+    idx.add(&keys[0], kBase + 4 * k64K + 0x100, kBase + 4 * k64K + 0x200);  // shrink to granule 4
+    CHECK(pages_hit(idx, {kBase + 3 * k64K, kBase + 5 * k64K, kBase + 6 * k64K}).empty());
+    CHECK(pages_hit(idx, {kBase + 4 * k64K}) == sorted({&keys[0]}));
+
+    // 3. Out-of-bounds fast-path rejection and bounds tightening via hulls().
+    idx.add(&keys[1], kBase + 500 * k64K, kBase + 500 * k64K + 128);
+    CHECK(idx.hulls().size() == 2);
+    // Queries strictly below min_granule_ and above max_granule_ (including >8 pages for binary-search skip).
+    std::vector<uintptr_t> low_pages, high_pages, mixed_pages;
+    for (uintptr_t p = 0; p < 12; ++p) {
+        low_pages.push_back(kBase + p * kPage);
+        high_pages.push_back(kBase + 600 * k64K + p * kPage);
+        mixed_pages.push_back(kBase + p * kPage);
+    }
+    mixed_pages.push_back(kBase + 4 * k64K);
+    mixed_pages.push_back(kBase + 600 * k64K);
+    CHECK(pages_hit(idx, low_pages).empty());
+    CHECK(pages_hit(idx, high_pages).empty());
+    CHECK(pages_hit(idx, mixed_pages) == sorted({&keys[0]}));
+
+    // Remove extreme key and tighten bounds via hulls(); query at old max must miss.
+    idx.remove(&keys[1]);
+    CHECK(idx.hulls().size() == 1);
+    std::vector<const void*> out;
+    idx.collect_range(kBase + 500 * k64K, kBase + 501 * k64K, &out);
+    CHECK(out.empty());
+    idx.collect_range(kBase, kBase + 2 * k64K, &out);
+    CHECK(out.empty());
+
+    // Unaligned 4 KiB page fallback path still returns exact hits.
+    out.clear();
+    const std::vector<uintptr_t> unaligned_pages = {kBase + 4 * k64K + 0x80, kBase + 4 * k64K + 0x2080};
+    idx.collect_pages(unaligned_pages, kPage, &out);
+    CHECK(out.size() == 1 && out[0] == &keys[0]);
+}
+
 }  // namespace
 
 int main() {
@@ -690,6 +771,7 @@ int main() {
     test_large_vs_narrow_range_and_multi_granule_pages();
     test_swap_and_pop_rekey_clear_and_extremes();
     test_stress_5000_entries_parity();
+    test_bucket_transitions_delta_rekey_and_bitmask_edges();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

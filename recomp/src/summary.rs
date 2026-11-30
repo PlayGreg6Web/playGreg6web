@@ -1,9 +1,11 @@
 //! Deterministic JSON summary of a discovery run (addresses and counts only, never code bytes).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use crate::cfg::{CallTarget, Edge};
+use crate::cfg::{CallTarget, Diagnostic, Edge};
 use crate::code_image::CodeImage;
 use crate::discover::Analysis;
 use crate::lift::MemoryModel;
@@ -35,6 +37,24 @@ const RELOC_KINDS: [RelocKind; 11] = [
     RelocKind::JumpTableEntry,
 ];
 
+#[inline]
+fn reloc_index(kind: RelocKind) -> usize {
+    match kind {
+        RelocKind::CallTarget => 0,
+        RelocKind::BranchTarget => 1,
+        RelocKind::RipData => 2,
+        RelocKind::RipAddress => 3,
+        RelocKind::CallSlot => 4,
+        RelocKind::JumpSlot => 5,
+        RelocKind::AbsoluteImmediate => 6,
+        RelocKind::AbsoluteDisplacement => 7,
+        RelocKind::JumpTable => 8,
+        RelocKind::JumpTableIndex => 9,
+        RelocKind::JumpTableEntry => 10,
+    }
+}
+
+#[inline]
 fn edge_index(edge: &Edge) -> usize {
     match edge {
         Edge::Fallthrough(_) => 0,
@@ -47,9 +67,24 @@ fn edge_index(edge: &Edge) -> usize {
     }
 }
 
-fn hex_list(values: impl IntoIterator<Item = u64>) -> String {
-    let items: Vec<String> = values.into_iter().map(|v| format!("\"0x{v:x}\"")).collect();
-    format!("[{}]", items.join(", "))
+/// Zero-alloc comparison identical to `a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())`.
+#[inline]
+fn cmp_ascii_lowercase(a: &str, b: &str) -> Ordering {
+    a.as_bytes()
+        .iter()
+        .map(u8::to_ascii_lowercase)
+        .cmp(b.as_bytes().iter().map(u8::to_ascii_lowercase))
+}
+
+fn write_hex_list(out: &mut String, values: impl IntoIterator<Item = u64>) {
+    out.push('[');
+    for (i, v) in values.into_iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "\"0x{v:x}\"");
+    }
+    out.push(']');
 }
 
 /// Render the summary as pretty-printed JSON with a trailing newline.
@@ -60,16 +95,16 @@ pub fn render_summary_json(image: &CodeImage<'_>, analysis: &Analysis) -> String
     let mut diagnostic_count = 0;
     // `jmp reg` / `jmp [computed]` sites left unresolved (blocks shared by several functions are
     // counted once).
-    let mut unresolved_jumps = BTreeSet::new();
+    let mut unresolved_jumps: HashSet<u64> = HashSet::new();
     let mut resume_targets = 0;
     let mut resume_functions = 0;
     for function in analysis.functions.values() {
         resume_targets += function.resume_targets.len();
         resume_functions += usize::from(!function.resume_targets.is_empty());
         block_count += function.blocks.len();
-        instruction_count += function.instruction_count();
-        diagnostic_count += function.diagnostics().count();
         for block in function.blocks.values() {
+            instruction_count += block.instructions.len();
+            diagnostic_count += block.diagnostics.len();
             for edge in &block.successors {
                 edge_counts[edge_index(edge)] += 1;
                 if *edge == (Edge::IndirectJump { slot: None }) {
@@ -79,16 +114,32 @@ pub fn render_summary_json(image: &CodeImage<'_>, analysis: &Analysis) -> String
         }
     }
 
-    let mut out = String::new();
+    let mut reloc_counts = [0usize; RELOC_KINDS.len()];
+    for r in analysis.relocations.entries() {
+        reloc_counts[reloc_index(r.kind)] += 1;
+    }
+
+    let est_cap = 512
+        + image.entry_points.len().saturating_mul(16)
+        + analysis.functions.len().saturating_mul(176);
+    let mut out = String::with_capacity(est_cap);
     out.push_str("{\n");
     let _ = writeln!(out, "  \"image_base\": \"0x{:x}\",", image.base());
     let _ = writeln!(out, "  \"image_end\": \"0x{:x}\",", image.end());
-    let entry_points: BTreeSet<u64> = image.entry_points.iter().copied().collect();
-    let _ = writeln!(
-        out,
-        "  \"entry_points\": {},",
-        hex_list(entry_points)
-    );
+    out.push_str("  \"entry_points\": ");
+    let entries_already_canonical = image
+        .entry_points
+        .windows(2)
+        .all(|w| w[0] < w[1]);
+    if entries_already_canonical {
+        write_hex_list(&mut out, image.entry_points.iter().copied());
+    } else {
+        let mut sorted_entries = image.entry_points.clone();
+        sorted_entries.sort_unstable();
+        sorted_entries.dedup();
+        write_hex_list(&mut out, sorted_entries);
+    }
+    out.push_str(",\n");
     let _ = writeln!(out, "  \"function_count\": {},", analysis.functions.len());
     let _ = writeln!(out, "  \"block_count\": {block_count},");
     let _ = writeln!(out, "  \"instruction_count\": {instruction_count},");
@@ -126,61 +177,85 @@ pub fn render_summary_json(image: &CodeImage<'_>, analysis: &Analysis) -> String
 
     out.push_str("  \"edges\": {");
     for (i, (name, count)) in EDGE_KINDS.iter().zip(edge_counts).enumerate() {
-        let sep = if i == 0 { "" } else { ", " };
-        let _ = write!(out, "{sep}\"{name}\": {count}");
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "\"{name}\": {count}");
     }
     out.push_str("},\n");
 
     out.push_str("  \"relocations\": {");
-    for (i, kind) in RELOC_KINDS.iter().enumerate() {
-        let count = analysis
-            .relocations
-            .entries()
-            .iter()
-            .filter(|r| r.kind == *kind)
-            .count();
-        let sep = if i == 0 { "" } else { ", " };
-        let _ = write!(out, "{sep}\"{}\": {count}", kind.as_str());
+    for (i, (kind, count)) in RELOC_KINDS.iter().zip(reloc_counts).enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "\"{}\": {count}", kind.as_str());
     }
     out.push_str("},\n");
+
+    // Reuse scratch buffers across all 437k+ functions to eliminate per-function heap churn.
+    let mut diag_buf: Vec<&Diagnostic> = Vec::new();
+    let mut tail_buf: Vec<u64> = Vec::new();
 
     out.push_str("  \"functions\": [");
     for (i, function) in analysis.functions.values().enumerate() {
         out.push_str(if i == 0 { "\n" } else { ",\n" });
-        let indirect_calls = function
-            .calls()
-            .filter(|c| matches!(c.target, CallTarget::Indirect { .. }))
-            .count();
-        let mut sorted_diags: Vec<_> = function.diagnostics().collect();
-        sorted_diags.sort_by(|a, b| {
-            a.site
-                .cmp(&b.site)
-                .then_with(|| a.address.cmp(&b.address))
-                .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
-        });
-        let diagnostics: Vec<String> = sorted_diags
-            .into_iter()
-            .map(|d| {
-                format!(
-                    "{{\"site\": \"0x{:x}\", \"address\": \"0x{:x}\", \"kind\": \"{}\"}}",
-                    d.site,
-                    d.address,
-                    d.kind.as_str()
-                )
-            })
-            .collect();
-        let tail_calls: BTreeSet<u64> = function.tail_calls().collect();
+        let mut fn_insns = 0usize;
+        let mut indirect_calls = 0usize;
+        diag_buf.clear();
+        tail_buf.clear();
+        for block in function.blocks.values() {
+            fn_insns += block.instructions.len();
+            for call in &block.calls {
+                if matches!(call.target, CallTarget::Indirect { .. }) {
+                    indirect_calls += 1;
+                }
+            }
+            for edge in &block.successors {
+                if let Edge::TailCall(target) = *edge {
+                    tail_buf.push(target);
+                }
+            }
+            if !block.diagnostics.is_empty() {
+                diag_buf.extend(block.diagnostics.iter());
+            }
+        }
+        if tail_buf.len() > 1 {
+            tail_buf.sort_unstable();
+            tail_buf.dedup();
+        }
+        if diag_buf.len() > 1 {
+            diag_buf.sort_by(|a, b| {
+                a.site
+                    .cmp(&b.site)
+                    .then_with(|| a.address.cmp(&b.address))
+                    .then_with(|| a.kind.as_str().cmp(b.kind.as_str()))
+            });
+        }
+
         let _ = write!(
             out,
-            "    {{\"entry\": \"0x{:x}\", \"blocks\": {}, \"instructions\": {}, \"callees\": {}, \
-             \"tail_calls\": {}, \"indirect_calls\": {indirect_calls}, \"diagnostics\": [{}]}}",
+            "    {{\"entry\": \"0x{:x}\", \"blocks\": {}, \"instructions\": {fn_insns}, \"callees\": ",
             function.entry,
             function.blocks.len(),
-            function.instruction_count(),
-            hex_list(function.callees.iter().copied()),
-            hex_list(tail_calls),
-            diagnostics.join(", ")
         );
+        write_hex_list(&mut out, function.callees.iter().copied());
+        out.push_str(", \"tail_calls\": ");
+        write_hex_list(&mut out, tail_buf.iter().copied());
+        let _ = write!(out, ", \"indirect_calls\": {indirect_calls}, \"diagnostics\": [");
+        for (di, d) in diag_buf.iter().enumerate() {
+            if di > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(
+                out,
+                "{{\"site\": \"0x{:x}\", \"address\": \"0x{:x}\", \"kind\": \"{}\"}}",
+                d.site,
+                d.address,
+                d.kind.as_str()
+            );
+        }
+        out.push_str("]}");
     }
     if analysis.functions.is_empty() {
         out.push_str("]\n");
@@ -290,13 +365,30 @@ pub fn sanitize_label(raw: &str) -> String {
     }
 }
 
+/// Zero-alloc ASCII case-insensitive check for `"file://"` in `bytes`.
+fn contains_file_uri_ci(bytes: &[u8]) -> bool {
+    if bytes.len() < 7 {
+        return false;
+    }
+    for i in 4..bytes.len().saturating_sub(2) {
+        if bytes[i] == b':'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2] == b'/'
+            && bytes[i - 4..i].eq_ignore_ascii_case(b"file")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` if `text` appears to contain a leaked Windows, Unix/macOS, or `file://` host
 /// filesystem path.
 pub fn contains_host_path(text: &str) -> bool {
     let bytes = text.as_bytes();
 
-    // 1. file:// URI scheme (case-insensitive)
-    if text.to_ascii_lowercase().contains("file://") {
+    // 1. file:// URI scheme (case-insensitive, zero-alloc)
+    if contains_file_uri_ci(bytes) {
         return true;
     }
 
@@ -381,26 +473,36 @@ pub fn contains_host_path(text: &str) -> bool {
     false
 }
 
-fn json_string(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 2);
+fn write_json_string(out: &mut String, input: &str) {
     out.push('"');
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+    let bytes = input.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0C => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x00..=0x1F => None,
+            _ => continue,
+        };
+        if i > start {
+            out.push_str(&input[start..i]);
         }
+        if let Some(s) = esc {
+            out.push_str(s);
+        } else {
+            let _ = write!(out, "\\u{:04x}", b);
+        }
+        start = i + 1;
+    }
+    if start < input.len() {
+        out.push_str(&input[start..]);
     }
     out.push('"');
-    out
 }
 
 /// Sanitized, counts-only coverage summary for discovery, lifting, and import binding.
@@ -426,11 +528,16 @@ impl CoverageSummary {
         let mut diagnostic_count = 0usize;
 
         for function in analysis.functions.values() {
-            let fn_diags = function.diagnostics().count();
+            let mut fn_insns = 0usize;
+            let mut fn_diags = 0usize;
+            for block in function.blocks.values() {
+                fn_insns = fn_insns.saturating_add(block.instructions.len());
+                fn_diags = fn_diags.saturating_add(block.diagnostics.len());
+            }
             if fn_diags == 0 {
                 lifted_functions += 1;
             }
-            decoded_instructions = decoded_instructions.saturating_add(function.instruction_count());
+            decoded_instructions = decoded_instructions.saturating_add(fn_insns);
             diagnostic_count = diagnostic_count.saturating_add(fn_diags);
         }
 
@@ -526,7 +633,7 @@ where
     I: IntoIterator<Item = (S, usize)>,
     S: AsRef<str>,
 {
-    let mut totals: BTreeMap<String, usize> = BTreeMap::new();
+    let mut totals: HashMap<String, usize> = HashMap::new();
     for (raw_label, count) in entries {
         if count == 0 {
             continue;
@@ -543,7 +650,7 @@ where
     ranked.sort_by(|a, b| {
         b.count
             .cmp(&a.count)
-            .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+            .then_with(|| cmp_ascii_lowercase(&a.label, &b.label))
             .then_with(|| a.label.cmp(&b.label))
     });
     ranked
@@ -576,7 +683,7 @@ where
     }
 
     let shown = ranked.len().min(limit);
-    let mut out = String::new();
+    let mut out = String::with_capacity(shown * 24 + 16);
     for (idx, item) in ranked.iter().take(shown).enumerate() {
         if idx > 0 {
             out.push_str(", ");
@@ -591,12 +698,16 @@ where
 
 /// Deterministically ranks decode diagnostic kinds across an [`Analysis`].
 pub fn diagnostic_breakdown(analysis: &Analysis) -> Vec<RankedCount> {
-    let entries = analysis
-        .functions
-        .values()
-        .flat_map(|f| f.diagnostics())
-        .map(|d| (d.kind.as_str(), 1usize));
-    aggregate_and_rank(entries)
+    let mut raw_counts: HashMap<&'static str, usize> = HashMap::new();
+    for function in analysis.functions.values() {
+        for block in function.blocks.values() {
+            for diag in &block.diagnostics {
+                let slot = raw_counts.entry(diag.kind.as_str()).or_insert(0);
+                *slot = slot.saturating_add(1);
+            }
+        }
+    }
+    aggregate_and_rank(raw_counts)
 }
 
 /// Deterministically ranks up to `limit` DLLs with unresolved imports from `(dll, bound, unresolved)` tuples.
@@ -721,7 +832,7 @@ fn sort_shards_deterministic(shards: &mut [FastBootShardEntry]) {
             .then_with(|| b.instructions.cmp(&a.instructions))
             .then_with(|| b.functions.cmp(&a.functions))
             .then_with(|| a.index.cmp(&b.index))
-            .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+            .then_with(|| cmp_ascii_lowercase(&a.label, &b.label))
             .then_with(|| a.label.cmp(&b.label))
     });
 }
@@ -1136,21 +1247,25 @@ impl FastBootSummary {
         if shown_shards == 0 {
             let _ = writeln!(out, "Heaviest Shards (top {top_n}): none");
         } else {
-            let mut items = Vec::with_capacity(shown_shards);
-            for shard in shards_sorted.iter().take(shown_shards) {
-                items.push(format!(
+            let _ = write!(out, "Heaviest Shards (top {top_n}): ");
+            for (idx, shard) in shards_sorted.iter().take(shown_shards).enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(
+                    out,
                     "#{} {} ({} bytes, {} instrs, {} fns)",
                     shard.index,
                     shard.label,
                     shard.effective_bytes(),
                     shard.instructions,
                     shard.functions
-                ));
+                );
             }
             if shards_sorted.len() > shown_shards {
-                items.push(format!("+{} more", shards_sorted.len() - shown_shards));
+                let _ = write!(out, ", +{} more", shards_sorted.len() - shown_shards);
             }
-            let _ = writeln!(out, "Heaviest Shards (top {top_n}): {}", items.join(", "));
+            out.push('\n');
         }
         let _ = writeln!(out, "Top Unresolved Imports (top {top_n}): {top_unresolved}");
         let _ = writeln!(
@@ -1195,17 +1310,22 @@ impl FastBootSummary {
         let boot_bytes = self.boot_payload_bytes();
 
         let mut out = String::with_capacity(1024);
-        out.push_str("{\n");
-        let _ = writeln!(out, "  \"schema\": {},", json_string(FAST_BOOT_SUMMARY_SCHEMA));
+        out.push_str("{\n  \"schema\": ");
+        write_json_string(&mut out, FAST_BOOT_SUMMARY_SCHEMA);
         let _ = writeln!(
             out,
-            "  \"schema_version\": {},",
+            ",\n  \"schema_version\": {},",
             FAST_BOOT_SUMMARY_SCHEMA_VERSION
         );
-        let _ = writeln!(out, "  \"module\": {},", json_string(&module));
-        let _ = writeln!(out, "  \"target\": {},", json_string(&target));
-        let _ = writeln!(out, "  \"memory_model\": {},", json_string(&memory));
-        let _ = writeln!(out, "  \"indirect_dispatch\": {},", json_string(&dispatch));
+        out.push_str("  \"module\": ");
+        write_json_string(&mut out, &module);
+        out.push_str(",\n  \"target\": ");
+        write_json_string(&mut out, &target);
+        out.push_str(",\n  \"memory_model\": ");
+        write_json_string(&mut out, &memory);
+        out.push_str(",\n  \"indirect_dispatch\": ");
+        write_json_string(&mut out, &dispatch);
+        out.push_str(",\n");
         let _ = writeln!(out, "  \"coverage\": {{");
         let _ = writeln!(
             out,
@@ -1381,19 +1501,23 @@ impl FastBootSummary {
             out.push_str("  \"heaviest_shards\": [\n");
             for (idx, shard) in shards_sorted.iter().take(shown_shards).enumerate() {
                 let comma = if idx + 1 < shown_shards { "," } else { "" };
-                let obj_val = match shard.obj_bytes {
-                    Some(v) => v.to_string(),
-                    None => "null".to_string(),
-                };
+                let _ = write!(out, "    {{\"index\": {}, \"label\": ", shard.index);
+                write_json_string(&mut out, &shard.label);
+                let _ = write!(
+                    out,
+                    ", \"functions\": {}, \"instructions\": {}, \"ll_bytes\": {}, \"obj_bytes\": ",
+                    shard.functions, shard.instructions, shard.ll_bytes,
+                );
+                match shard.obj_bytes {
+                    Some(v) => {
+                        let _ = write!(out, "{v}");
+                    }
+                    None => out.push_str("null"),
+                }
                 let _ = writeln!(
                     out,
-                    "    {{\"index\": {}, \"label\": {}, \"functions\": {}, \"instructions\": {}, \"ll_bytes\": {}, \"obj_bytes\": {obj_val}, \"effective_bytes\": {}}}{comma}",
-                    shard.index,
-                    json_string(&shard.label),
-                    shard.functions,
-                    shard.instructions,
-                    shard.ll_bytes,
-                    shard.effective_bytes(),
+                    ", \"effective_bytes\": {}}}{comma}",
+                    shard.effective_bytes()
                 );
             }
             out.push_str("  ],\n");
@@ -1415,12 +1539,9 @@ fn write_ranked_json(out: &mut String, key: &str, items: &[RankedCount], trailin
     let _ = writeln!(out, "  \"{key}\": [");
     for (idx, item) in items.iter().enumerate() {
         let comma = if idx + 1 < items.len() { "," } else { "" };
-        let _ = writeln!(
-            out,
-            "    {{\"label\": {}, \"count\": {}}}{comma}",
-            json_string(&item.label),
-            item.count
-        );
+        out.push_str("    {\"label\": ");
+        write_json_string(out, &item.label);
+        let _ = writeln!(out, ", \"count\": {}}}{comma}", item.count);
     }
     let _ = writeln!(out, "  ]{comma_end}");
 }
@@ -1429,17 +1550,12 @@ fn finite_or_zero(value: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
 }
 
-fn nearest_rank_percentile(sorted: &[usize], p: usize) -> usize {
-    if sorted.is_empty() {
-        return 0;
-    }
-    let n = sorted.len() as u128;
-    let idx = n
-        .saturating_mul(p as u128)
+fn nearest_rank_index(len: usize, p: usize) -> usize {
+    let n = len as u128;
+    n.saturating_mul(p as u128)
         .div_ceil(100)
         .saturating_sub(1)
-        .min(n - 1) as usize;
-    sorted[idx]
+        .min(n - 1) as usize
 }
 
 /// Sanitized size metrics for one discovered function (addresses and counts only, never code bytes).
@@ -1452,15 +1568,31 @@ pub struct FunctionSizeEntry {
     pub diagnostics: usize,
 }
 
+#[inline]
+fn cmp_function_size_entry(a: &FunctionSizeEntry, b: &FunctionSizeEntry) -> Ordering {
+    b.instructions
+        .cmp(&a.instructions)
+        .then_with(|| b.blocks.cmp(&a.blocks))
+        .then_with(|| a.entry.cmp(&b.entry))
+        .then_with(|| b.indirect_calls.cmp(&a.indirect_calls))
+        .then_with(|| b.diagnostics.cmp(&a.diagnostics))
+}
+
 fn sort_function_size_entries(entries: &mut [FunctionSizeEntry]) {
-    entries.sort_by(|a, b| {
-        b.instructions
-            .cmp(&a.instructions)
-            .then_with(|| b.blocks.cmp(&a.blocks))
-            .then_with(|| a.entry.cmp(&b.entry))
-            .then_with(|| b.indirect_calls.cmp(&a.indirect_calls))
-            .then_with(|| b.diagnostics.cmp(&a.diagnostics))
-    });
+    entries.sort_by(cmp_function_size_entry);
+}
+
+fn ensure_sorted_top(top_functions: &[FunctionSizeEntry]) -> Cow<'_, [FunctionSizeEntry]> {
+    let already_sorted = top_functions
+        .windows(2)
+        .all(|w| cmp_function_size_entry(&w[0], &w[1]) != Ordering::Greater);
+    if already_sorted {
+        Cow::Borrowed(top_functions)
+    } else {
+        let mut owned = top_functions.to_vec();
+        sort_function_size_entries(&mut owned);
+        Cow::Owned(owned)
+    }
 }
 
 /// Deterministic function-size distribution and top-N largest-function summary.
@@ -1485,20 +1617,28 @@ pub struct FunctionSizeStats {
 impl FunctionSizeStats {
     /// Computes deterministic function-size distribution and top-`top_n` largest functions from [`Analysis`].
     pub fn from_analysis(analysis: &Analysis, top_n: usize) -> Self {
-        let entries: Vec<FunctionSizeEntry> = analysis
-            .functions
-            .values()
-            .map(|function| FunctionSizeEntry {
+        let mut entries = Vec::with_capacity(analysis.functions.len());
+        for function in analysis.functions.values() {
+            let mut instructions = 0usize;
+            let mut indirect_calls = 0usize;
+            let mut diagnostics = 0usize;
+            for block in function.blocks.values() {
+                instructions = instructions.saturating_add(block.instructions.len());
+                diagnostics = diagnostics.saturating_add(block.diagnostics.len());
+                for call in &block.calls {
+                    if matches!(call.target, CallTarget::Indirect { .. }) {
+                        indirect_calls = indirect_calls.saturating_add(1);
+                    }
+                }
+            }
+            entries.push(FunctionSizeEntry {
                 entry: function.entry,
                 blocks: function.blocks.len(),
-                instructions: function.instruction_count(),
-                indirect_calls: function
-                    .calls()
-                    .filter(|c| matches!(c.target, CallTarget::Indirect { .. }))
-                    .count(),
-                diagnostics: function.diagnostics().count(),
-            })
-            .collect();
+                instructions,
+                indirect_calls,
+                diagnostics,
+            });
+        }
         Self::from_entries(entries, top_n)
     }
 
@@ -1521,7 +1661,7 @@ impl FunctionSizeStats {
         let mut max_instructions = 0usize;
         let mut functions_over_1k_insns = 0usize;
         let mut functions_over_10k_insns = 0usize;
-        let mut sorted_insns = Vec::with_capacity(total_functions);
+        let mut insns = Vec::with_capacity(total_functions);
 
         for entry in &entries {
             total_blocks = total_blocks.saturating_add(entry.blocks);
@@ -1536,17 +1676,37 @@ impl FunctionSizeStats {
             if entry.instructions > 10_000 {
                 functions_over_10k_insns = functions_over_10k_insns.saturating_add(1);
             }
-            sorted_insns.push(entry.instructions);
+            insns.push(entry.instructions);
         }
 
-        sorted_insns.sort_unstable();
-        let mean_instructions = ratio_u128_2dp(total_instructions_u128, total_functions as u128);
-        let p50_instructions = nearest_rank_percentile(&sorted_insns, 50);
-        let p95_instructions = nearest_rank_percentile(&sorted_insns, 95);
-        let p99_instructions = nearest_rank_percentile(&sorted_insns, 99);
+        // Exact nearest-rank percentiles in O(N) via descending-order quickselect.
+        let idx99 = nearest_rank_index(total_functions, 99);
+        let idx95 = nearest_rank_index(total_functions, 95);
+        let idx50 = nearest_rank_index(total_functions, 50);
+        let p99_instructions = *insns.select_nth_unstable(idx99).1;
+        let p95_instructions = if idx95 == idx99 {
+            p99_instructions
+        } else {
+            *insns[..idx99].select_nth_unstable(idx95).1
+        };
+        let p50_instructions = if idx50 == idx95 {
+            p95_instructions
+        } else {
+            *insns[..idx95].select_nth_unstable(idx50).1
+        };
 
-        sort_function_size_entries(&mut entries);
-        entries.truncate(top_n);
+        let mean_instructions = ratio_u128_2dp(total_instructions_u128, total_functions as u128);
+
+        // Select and sort only the top `top_n` entries in O(N + top_n log top_n).
+        if top_n == 0 {
+            entries.clear();
+        } else if top_n < entries.len() {
+            entries.select_nth_unstable_by(top_n, cmp_function_size_entry);
+            entries.truncate(top_n);
+            sort_function_size_entries(&mut entries);
+        } else {
+            sort_function_size_entries(&mut entries);
+        }
 
         Self {
             total_functions,
@@ -1584,10 +1744,9 @@ impl FunctionSizeStats {
 
     /// Renders a deterministic, strictly sanitized multi-line text summary with a trailing newline.
     pub fn render_text(&self) -> String {
-        let mut sorted_top = self.top_functions.clone();
-        sort_function_size_entries(&mut sorted_top);
+        let sorted_top = ensure_sorted_top(&self.top_functions);
 
-        let mut out = String::with_capacity(256);
+        let mut out = String::with_capacity(256 + sorted_top.len() * 80);
         let _ = writeln!(out, "Function Size Distribution");
         let _ = writeln!(out, "Summary: {}", self.render_one_line());
         if sorted_top.is_empty() {
@@ -1612,10 +1771,9 @@ impl FunctionSizeStats {
 
     /// Renders deterministic, strictly sanitized RFC 8259 JSON with sorted keys and a trailing newline.
     pub fn render_json(&self) -> String {
-        let mut sorted_top = self.top_functions.clone();
-        sort_function_size_entries(&mut sorted_top);
+        let sorted_top = ensure_sorted_top(&self.top_functions);
 
-        let mut out = String::with_capacity(512);
+        let mut out = String::with_capacity(512 + sorted_top.len() * 112);
         out.push_str("{\n");
         let _ = writeln!(
             out,
@@ -1707,7 +1865,7 @@ fn sort_side_modules_deterministic(modules: &mut [SideModuleEntry]) {
         b.bytes
             .cmp(&a.bytes)
             .then_with(|| b.shards.cmp(&a.shards))
-            .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+            .then_with(|| cmp_ascii_lowercase(&a.label, &b.label))
             .then_with(|| a.label.cmp(&b.label))
     });
 }
@@ -2037,14 +2195,18 @@ impl Wasm64HeadroomReport {
                 } else {
                     ""
                 };
-                let _ = writeln!(
+                let _ = write!(
                     out,
-                    "    {{\"bytes\": {}, \"bytes_mib\": {:.2}, \"exceeds_cap\": {}, \"headroom_bytes\": {}, \"label\": {}, \"shards\": {}, \"utilization_pct\": {:.2}}}{comma}",
+                    "    {{\"bytes\": {}, \"bytes_mib\": {:.2}, \"exceeds_cap\": {}, \"headroom_bytes\": {}, \"label\": ",
                     module.bytes,
                     module.bytes_mib(),
                     module.exceeds_cap(self.module_cap_bytes),
                     module.headroom_bytes(self.module_cap_bytes),
-                    json_string(&module.label),
+                );
+                write_json_string(&mut out, &module.label);
+                let _ = writeln!(
+                    out,
+                    ", \"shards\": {}, \"utilization_pct\": {:.2}}}{comma}",
                     module.shards,
                     module.utilization_pct(self.module_cap_bytes),
                 );
@@ -2065,6 +2227,8 @@ impl Wasm64HeadroomReport {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::code_image::CodeSection;
     use crate::discover::discover;
@@ -3274,5 +3438,86 @@ mod tests {
         assert!(json.contains("\"label\": \"guest_part_2.wasm\""));
         assert!(json.contains("\"label\": \"guest_part_1.wasm\""));
         assert!(json.contains("\"label\": \"<unknown>\""));
+    }
+
+    #[test]
+    fn quickselect_percentiles_and_top_n_match_full_sort_reference() {
+        for n in [1usize, 2, 3, 5, 19, 20, 100, 101] {
+            // Deterministic pseudo-random-ish sizes with ties on instructions, blocks, and entry.
+            let entries: Vec<FunctionSizeEntry> = (0..n)
+                .map(|i| FunctionSizeEntry {
+                    entry: 0x1000 + ((i * 37) % n) as u64 * 0x10 + (i as u64),
+                    blocks: (i * 7) % 13 + 1,
+                    instructions: ((i * 53 + 11) % 31) * 100,
+                    indirect_calls: i % 4,
+                    diagnostics: i % 3,
+                })
+                .collect();
+
+            let mut ref_insns: Vec<usize> = entries.iter().map(|e| e.instructions).collect();
+            ref_insns.sort_unstable();
+            let ref_p50 = ref_insns[nearest_rank_index(n, 50)];
+            let ref_p95 = ref_insns[nearest_rank_index(n, 95)];
+            let ref_p99 = ref_insns[nearest_rank_index(n, 99)];
+
+            let mut ref_sorted = entries.clone();
+            sort_function_size_entries(&mut ref_sorted);
+
+            for top_n in [0, 1, 5, n, n + 5] {
+                let stats = FunctionSizeStats::from_entries(entries.clone(), top_n);
+                assert_eq!(stats.p50_instructions, ref_p50, "p50 mismatch for n={n}");
+                assert_eq!(stats.p95_instructions, ref_p95, "p95 mismatch for n={n}");
+                assert_eq!(stats.p99_instructions, ref_p99, "p99 mismatch for n={n}");
+                assert_eq!(
+                    stats.top_functions,
+                    ref_sorted[..top_n.min(n)],
+                    "top_functions mismatch for n={n}, top_n={top_n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zero_alloc_file_uri_and_ascii_lowercase_cmp_match_reference() {
+        let uri_cases = [
+            "",
+            "file:/",
+            "ile://x",
+            "file://",
+            "FILE://C:/x",
+            "prefix FiLe:///Users/a",
+            "no_scheme_here:123//456",
+            "afile://b",
+        ];
+        for s in uri_cases {
+            assert_eq!(
+                contains_file_uri_ci(s.as_bytes()),
+                s.to_ascii_lowercase().contains("file://"),
+                "file uri mismatch for {s:?}"
+            );
+        }
+
+        let words = [
+            "",
+            "Alpha",
+            "alpha",
+            "ALPHA",
+            "beta",
+            "Beta_1",
+            "beta_0",
+            "kernel32.dll",
+            "KERNEL32.DLL",
+            "utf8—é",
+            "UTF8—É",
+        ];
+        for &a in &words {
+            for &b in &words {
+                assert_eq!(
+                    cmp_ascii_lowercase(a, b),
+                    a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()),
+                    "cmp_ascii_lowercase mismatch for ({a:?}, {b:?})"
+                );
+            }
+        }
     }
 }

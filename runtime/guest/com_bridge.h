@@ -255,7 +255,7 @@ public:
 
 private:
     const uint8_t* data_ = nullptr;
-    std::unique_lock<std::mutex> hold_;
+    os::VirtualMemoryArena::ReadHold hold_;
 };
 bool read_guest(uint64_t va, void* dst, size_t len);
 // #663: read_guest for each request (`ok` = its result), the arena lock taken once for all of them.

@@ -352,6 +352,8 @@ fn s66_vop2_and_vop3_remaining_ops_and_div_sequence() {
     words.extend_from_slice(&enc_vop3(0x34B, 23, 256 + 0, 256 + 1, 256 + 2, false, 0b1101, 0, 0));
     words.extend_from_slice(&enc_vop3(0x35E, 24, 256 + 0, 256 + 1, 256 + 2, true, 0b1110, 0, 0));
 
+    // Observe v5 (`v_ldexp_f16`) alongside v20..v24 so dead-store elimination retains `ldexp(`.
+    words.push(enc_vop2(0x03, 20, 256 + 20, 5));
     words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [20, 21, 22, 24]));
     words.push(enc_sopp(0x01, 0));
 

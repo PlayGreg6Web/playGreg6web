@@ -114,7 +114,7 @@
     ? dsp.isDetachedArrayBuffer
     : function isDetachedArrayBufferFallback(buf) {
         if (!(buf instanceof ArrayBuffer)) return false;
-        if (buf.detached === true) return true;
+        if (typeof buf.detached === 'boolean') return buf.detached;
         try {
           void buf.byteLength;
           return false;
@@ -481,8 +481,12 @@
     }
 
     const s = raw && typeof raw === 'object' ? raw : {};
-    const nowFn = typeof options.now === 'function' ? options.now : () => Date.now();
-    const rawTs = options.timestamp !== undefined ? options.timestamp : nowFn();
+    const rawTs =
+      options.timestamp !== undefined
+        ? options.timestamp
+        : typeof options.now === 'function'
+          ? options.now()
+          : Date.now();
     const timestamp =
       typeof rawTs === 'number' && Number.isFinite(rawTs) && rawTs >= 0
         ? Math.floor(rawTs)
@@ -1203,13 +1207,13 @@
         const secondSamples = samplesToRead - firstSamples;
         const ringData = this._data;
 
-        for (let i = 0; i < firstSamples; i++) {
-          let v = ringData[startSlot + i];
-          if (v - v !== 0) {
-            v = 0.0;
-            sanitizedSamples += 1;
-          } else if (softClip) {
-            if (v > knee) {
+        if (softClip) {
+          for (let i = 0; i < firstSamples; i++) {
+            let v = ringData[startSlot + i];
+            if (v - v !== 0) {
+              v = 0.0;
+              sanitizedSamples += 1;
+            } else if (v > knee) {
               clippedSamples += 1;
               softClippedSamples += 1;
               const compressed = knee + headroom * Math.tanh((v - knee) / headroom);
@@ -1220,27 +1224,19 @@
               const compressed = knee + headroom * Math.tanh((-v - knee) / headroom);
               v = compressed > 1.0 ? -1.0 : -compressed;
             }
-          } else if (v > 1.0) {
-            v = 1.0;
-            clippedSamples += 1;
-          } else if (v < -1.0) {
-            v = -1.0;
-            clippedSamples += 1;
+            const absV = v < 0 ? -v : v;
+            if (absV > peakLevel) {
+              peakLevel = absV;
+            }
+            output[i] = v;
           }
-          const absV = v < 0 ? -v : v;
-          if (absV > peakLevel) {
-            peakLevel = absV;
-          }
-          output[i] = v;
-        }
 
-        for (let i = 0; i < secondSamples; i++) {
-          let v = ringData[i];
-          if (v - v !== 0) {
-            v = 0.0;
-            sanitizedSamples += 1;
-          } else if (softClip) {
-            if (v > knee) {
+          for (let i = 0; i < secondSamples; i++) {
+            let v = ringData[i];
+            if (v - v !== 0) {
+              v = 0.0;
+              sanitizedSamples += 1;
+            } else if (v > knee) {
               clippedSamples += 1;
               softClippedSamples += 1;
               const compressed = knee + headroom * Math.tanh((v - knee) / headroom);
@@ -1251,18 +1247,50 @@
               const compressed = knee + headroom * Math.tanh((-v - knee) / headroom);
               v = compressed > 1.0 ? -1.0 : -compressed;
             }
-          } else if (v > 1.0) {
-            v = 1.0;
-            clippedSamples += 1;
-          } else if (v < -1.0) {
-            v = -1.0;
-            clippedSamples += 1;
+            const absV = v < 0 ? -v : v;
+            if (absV > peakLevel) {
+              peakLevel = absV;
+            }
+            output[firstSamples + i] = v;
           }
-          const absV = v < 0 ? -v : v;
-          if (absV > peakLevel) {
-            peakLevel = absV;
+        } else {
+          for (let i = 0; i < firstSamples; i++) {
+            let v = ringData[startSlot + i];
+            if (v - v !== 0) {
+              v = 0.0;
+              sanitizedSamples += 1;
+            } else if (v > 1.0) {
+              v = 1.0;
+              clippedSamples += 1;
+            } else if (v < -1.0) {
+              v = -1.0;
+              clippedSamples += 1;
+            }
+            const absV = v < 0 ? -v : v;
+            if (absV > peakLevel) {
+              peakLevel = absV;
+            }
+            output[i] = v;
           }
-          output[firstSamples + i] = v;
+
+          for (let i = 0; i < secondSamples; i++) {
+            let v = ringData[i];
+            if (v - v !== 0) {
+              v = 0.0;
+              sanitizedSamples += 1;
+            } else if (v > 1.0) {
+              v = 1.0;
+              clippedSamples += 1;
+            } else if (v < -1.0) {
+              v = -1.0;
+              clippedSamples += 1;
+            }
+            const absV = v < 0 ? -v : v;
+            if (absV > peakLevel) {
+              peakLevel = absV;
+            }
+            output[firstSamples + i] = v;
+          }
         }
 
         read = (read + samplesToRead) >>> 0;
@@ -1945,14 +1973,14 @@
 
         for (let i = 0; i < firstSampleCount; i++) {
           const v = pcm[srcBase + i];
-          ringSamples[dstBase + i] = Number.isFinite(v) ? v : 0.0;
+          ringSamples[dstBase + i] = v - v === 0 ? v : 0.0;
         }
 
         if (secondSampleCount > 0) {
           const srcSecondBase = srcBase + firstSampleCount;
           for (let i = 0; i < secondSampleCount; i++) {
             const v = pcm[srcSecondBase + i];
-            ringSamples[i] = Number.isFinite(v) ? v : 0.0;
+            ringSamples[i] = v - v === 0 ? v : 0.0;
           }
         }
 

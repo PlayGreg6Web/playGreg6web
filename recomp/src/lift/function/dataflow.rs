@@ -815,6 +815,12 @@ pub(in crate::lift) fn gpr_rw_masks(
             | M::Vpextrd
             | M::Pextrq
             | M::Vpextrq
+            | M::Pextrb
+            | M::Vpextrb
+            | M::Pextrw
+            | M::Vpextrw
+            | M::Pdep
+            | M::Pext
     ) || (ins.mnemonic() == M::Imul && ins.op_count() == 3);
 
     if is_unconditional_op0_full_write
@@ -844,6 +850,23 @@ pub(in crate::lift) fn gpr_rw_masks(
         }
     }
     if matches!(ins.mnemonic(), M::Cdq | M::Cqo) {
+        let rdx_bit = 1u16 << 2;
+        if reads & rdx_bit == 0 {
+            full_writes |= rdx_bit;
+        }
+    }
+    // One-operand 32/64-bit `mul`/`imul` unconditionally writes the high half to `edx`/`rdx`.
+    if matches!(ins.mnemonic(), M::Mul | M::Imul)
+        && ins.op_count() == 1
+        && matches!(
+            match ins.op_kind(0) {
+                OpKind::Register => ins.op_register(0).size(),
+                OpKind::Memory => ins.memory_size().size(),
+                _ => 0,
+            },
+            4 | 8
+        )
+    {
         let rdx_bit = 1u16 << 2;
         if reads & rdx_bit == 0 {
             full_writes |= rdx_bit;

@@ -2794,14 +2794,90 @@ test('W117 ?streamShaders=1 and ?streamThresholdMb=32 forward streamThresholdByt
         bootUrlOptions: app.bootUrlOptions,
         workerCall: workerCalls[0],
         initPayload: postedMessages[0].payload,
+        gpuEnv: webgpu,
       };
     } finally {
       await app.destroy();
     }
   }
 
+  // A low-RAM launcher URL must reach the actual GPU worker init payload.
+  const lowRamLaunch = await launchWithUrl({ search: '?ramProfile=low' });
+  const { createRequire } = await import('node:module');
+  const { createWorkerBootInitPayloads } = createRequire(import.meta.url)('../web/loader.js');
+  assert.equal(lowRamLaunch.initPayload.memoryProfile, 'low');
+  assert.equal(createWorkerBootInitPayloads(lowRamLaunch.initPayload).gpuInit.memoryProfile, 'low');
+  // Continue the exact bootstrap payload through the production GPU worker handler
+  // and command decoder, observing bytes written by the fake GPU queue.
+  const { createWgpuWorkerHandler, OPCODES, BUFFER_USAGE } = createRequire(import.meta.url)('../web/workers/wgpu_worker.js');
+  const gpuInit = createWorkerBootInitPayloads(lowRamLaunch.initPayload).gpuInit;
+  gpuInit.canvas = lowRamLaunch.gpuEnv.canvas;
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { gpu: lowRamLaunch.gpuEnv.gpu } });
+  const handler = createWgpuWorkerHandler({ postMessage() {}, enableSwapchain: false });
+  try {
+    await handler.handleMessage(gpuInit);
+    const proc = handler.processor;
+    assert.ok(proc, 'GPU worker initialized');
+    const mib = 1024 * 1024;
+    assert.equal(proc._stagingHelper.getStats().maxPoolBytes, 16 * mib);
+    const bytes = new Uint8Array(2 * mib + 256);
+    for (let i = 0; i < bytes.length; ++i) bytes[i] = i % 251;
+    const packet = new ArrayBuffer(8 + 16 + 8 + 16 + bytes.length);
+    const view = new DataView(packet);
+    view.setUint16(0, OPCODES.CREATE_BUFFER, true);
+    view.setUint32(4, 16, true);
+    view.setUint32(8, 37, true);
+    view.setUint32(12, BUFFER_USAGE.COPY_DST, true);
+    view.setBigUint64(16, BigInt(bytes.length), true);
+    view.setUint16(24, OPCODES.WRITE_BUFFER, true);
+    view.setUint32(28, 16 + bytes.length, true);
+    view.setUint32(32, 37, true);
+    view.setUint32(40, bytes.length, true);
+    new Uint8Array(packet, 48).set(bytes);
+    await handler.handleMessage({ cmdBuffer: packet });
+    const writes = proc.buffers.get(37).writes;
+    assert.deepEqual(writes.map((w) => w.bytes.length), [mib, mib, 256]);
+    assert.deepEqual(Buffer.concat(writes.map((w) => Buffer.from(w.bytes))), Buffer.from(bytes));
+    const newEnv = createMockWebGpuEnv();
+    proc.rebindDevice(newEnv.device, newEnv.context);
+    assert.equal(proc._stagingHelper.getStats().maxWriteBufferChunkBytes, mib);
+    assert.equal(proc._stagingHelper.getStats().maxPoolBytes, 16 * mib);
+    proc.destroy();
+    const restarted = createWgpuWorkerHandler({ postMessage() {}, enableSwapchain: false });
+    await restarted.handleMessage(gpuInit);
+    assert.equal(restarted.processor._stagingHelper.getStats().memoryProfile, 'low');
+    restarted.processor.destroy();
+  } finally {
+    if (descriptor) Object.defineProperty(globalThis, 'navigator', descriptor);
+    else delete globalThis.navigator;
+  }
+  const invalidRamLaunch = await launchWithUrl({ search: '?ramProfile=../../bad' });
+  assert.equal('memoryProfile' in invalidRamLaunch.initPayload, false);
+  const overrideRamLaunch = await launchWithUrl({ search: '?ramProfile=low', bootstrapOptions: { memoryProfile: 'default' } });
+  assert.equal(overrideRamLaunch.initPayload.memoryProfile, 'default');
+
   // 1. Omitted params leave default boot options completely untouched.
   const defaultLaunch = await launchWithUrl({ search: '' });
+  assert.equal('memoryProfile' in defaultLaunch.initPayload, false);
+  const defaultGpuInit = createWorkerBootInitPayloads(defaultLaunch.initPayload).gpuInit;
+  assert.equal('memoryProfile' in defaultGpuInit, false);
+  const ownerCalls = [];
+  const defaultEnv = defaultLaunch.gpuEnv;
+  defaultGpuInit.canvas = defaultEnv.canvas;
+  const priorNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { gpu: defaultEnv.gpu } });
+  const defaultHandler = createWgpuWorkerHandler({ postMessage() {}, enableSwapchain: false,
+    resourceTable: { setMemoryProfile(name) { ownerCalls.push(name); } } });
+  try {
+    await defaultHandler.handleMessage(defaultGpuInit);
+    assert.ok(defaultHandler.processor);
+    assert.deepEqual(ownerCalls, []);
+    defaultHandler.processor.destroy();
+  } finally {
+    if (priorNavigator) Object.defineProperty(globalThis, 'navigator', priorNavigator);
+    else delete globalThis.navigator;
+  }
   assert.equal(defaultLaunch.bootUrlOptions.streamShaders, false);
   assert.equal(defaultLaunch.bootUrlOptions.streamThresholdBytes, null);
   assert.equal('streamShaders' in defaultLaunch.workerCall, false);

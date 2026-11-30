@@ -500,6 +500,7 @@ enum Support {
     Pdep,
     Pext,
     Crc32c,
+    Crc32cWide,
     Helper(RuntimeHelper),
     /// The `@__playgta6_guest_base` declaration ([`GuestBase::Symbol`]).
     GuestBase,
@@ -688,6 +689,9 @@ pub fn emit_module_with_dispatch(
     if support.contains(&Support::Sdiv128) {
         support.insert(Support::Udiv128);
     }
+    if support.contains(&Support::Crc32cWide) {
+        support.insert(Support::Crc32c);
+    }
 
     let mut out = String::new();
     out.push_str("; playgta6 recomp: x86-64 guest code lifted to LLVM IR (generated file)\n");
@@ -777,22 +781,46 @@ pub fn emit_module_with_dispatch(
             | Support::Cmpxchg16b
             | Support::Pdep
             | Support::Pext
-            | Support::Crc32c => {}
+            | Support::Crc32c
+            | Support::Crc32cWide => {}
         }
     }
     for item in &support {
-        let text = match item {
-            Support::Umul128 => function::UMUL128_IR,
-            Support::Udiv128 => function::UDIV128_IR,
-            Support::Sdiv128 => function::SDIV128_IR,
-            Support::Cmpxchg16b => function::CMPXCHG16B_IR,
-            Support::Pdep => function::PDEP_IR,
-            Support::Pext => function::PEXT_IR,
-            Support::Crc32c => function::CRC32C_IR,
-            _ => continue,
-        };
-        out.push('\n');
-        out.push_str(text);
+        match item {
+            Support::Umul128 => {
+                out.push('\n');
+                out.push_str(function::UMUL128_IR);
+            }
+            Support::Udiv128 => {
+                out.push('\n');
+                out.push_str(function::UDIV128_IR);
+            }
+            Support::Sdiv128 => {
+                out.push('\n');
+                out.push_str(function::SDIV128_IR);
+            }
+            Support::Cmpxchg16b => {
+                out.push('\n');
+                out.push_str(function::CMPXCHG16B_IR);
+            }
+            Support::Pdep => {
+                out.push('\n');
+                out.push_str(function::PDEP_IR);
+            }
+            Support::Pext => {
+                out.push('\n');
+                out.push_str(function::PEXT_IR);
+            }
+            Support::Crc32c => {
+                out.push('\n');
+                out.push_str(function::CRC32C_IR);
+            }
+            Support::Crc32cWide => {
+                out.push('\n');
+                out.push_str(&function::crc32c_wide_ir());
+            }
+            _ => {}
+        }
     }
     // The variable header/helpers are already emitted. Reserve known definitions
     // plus final attributes/metadata and a bound for dispatcher text and linkage.

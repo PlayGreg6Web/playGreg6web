@@ -1138,6 +1138,36 @@ function forwardGpuWorkerMessage(eventData, postMessageFn) {
     telemetry.renderStateStats = renderStateStats;
     lastRenderStateStats = renderStateStats;
   }
+  const rawRenderStateDiagnostics =
+    (eventData.renderStateDiagnostics &&
+      typeof eventData.renderStateDiagnostics === 'object' &&
+      !Array.isArray(eventData.renderStateDiagnostics)
+      ? eventData.renderStateDiagnostics
+      : null) ||
+    (rawStats &&
+      rawStats.renderStateDiagnostics &&
+      typeof rawStats.renderStateDiagnostics === 'object' &&
+      !Array.isArray(rawStats.renderStateDiagnostics)
+      ? rawStats.renderStateDiagnostics
+      : null);
+  if (rawRenderStateDiagnostics) {
+    telemetry.renderStateDiagnostics = rawRenderStateDiagnostics;
+  }
+  const rawPipelineDiagnostics =
+    (eventData.pipelineDiagnostics &&
+      typeof eventData.pipelineDiagnostics === 'object' &&
+      !Array.isArray(eventData.pipelineDiagnostics)
+      ? eventData.pipelineDiagnostics
+      : null) ||
+    (rawStats &&
+      rawStats.pipelineDiagnostics &&
+      typeof rawStats.pipelineDiagnostics === 'object' &&
+      !Array.isArray(rawStats.pipelineDiagnostics)
+      ? rawStats.pipelineDiagnostics
+      : null);
+  if (rawPipelineDiagnostics) {
+    telemetry.pipelineDiagnostics = rawPipelineDiagnostics;
+  }
   if (telemetry.frameStats && telemetry.frameStats.gpuMemory) {
     telemetry.gpuMemory = Object.assign({}, telemetry.frameStats.gpuMemory);
   }
@@ -1348,7 +1378,7 @@ function createWorkerBootInitPayloads(msg = {}) {
   return {
     ioInit: Object.assign({ init: true, dataBase: msg.dataBase }, bootFields),
     gpuInit: Object.assign(
-      { init: true, canvas: msg.canvas, width: msg.width, height: msg.height },
+      { init: true, canvas: msg.canvas, width: msg.width, height: msg.height, memoryProfile: msg.memoryProfile },
       bootFields,
     ),
   };
@@ -5775,7 +5805,15 @@ if (typeof self !== 'undefined') {
             // Non-fatal audio ring milestone retry failure.
           }
         }
-        report(`WebGPU frame #${data.frame} presented`);
+        const presentedFrameNum = Number(data.frame);
+        if (
+          presentedFrameNum === 1 ||
+          presentedFrameNum === 10 ||
+          presentedFrameNum === 60 ||
+          (presentedFrameNum > 60 && (presentedFrameNum - 60) % 300 === 0)
+        ) {
+          report(`WebGPU frame #${data.frame} presented`);
+        }
         const nowPollMs = Date.now();
         if (
           ioWorker &&

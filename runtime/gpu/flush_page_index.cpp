@@ -6,6 +6,189 @@
 
 namespace playgta6::gpu::d3d12_guest {
 
+uint32_t HostPageIndex::find_key(const void* key) const noexcept {
+    if (key_slots_.empty()) {
+        return kEmptyId;
+    }
+    const size_t mask = key_slots_.size() - 1;
+    size_t idx = hash_u64(reinterpret_cast<uintptr_t>(key)) & mask;
+    for (;;) {
+        const KeySlot& s = key_slots_[idx];
+        if (s.id == kEmptyId) {
+            return kEmptyId;
+        }
+        if (s.key == key) {
+            return s.id;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+void HostPageIndex::rehash_keys(size_t new_cap) {
+    std::vector<KeySlot> next(new_cap);
+    const size_t mask = new_cap - 1;
+    for (const KeySlot& s : key_slots_) {
+        if (s.id == kEmptyId) {
+            continue;
+        }
+        size_t idx = hash_u64(reinterpret_cast<uintptr_t>(s.key)) & mask;
+        while (next[idx].id != kEmptyId) {
+            idx = (idx + 1) & mask;
+        }
+        next[idx] = s;
+    }
+    key_slots_.swap(next);
+}
+
+void HostPageIndex::insert_key(const void* key, uint32_t id) {
+    if ((key_count_ + 1) * 10 > key_slots_.size() * 7) {
+        rehash_keys(key_slots_.empty() ? 16 : key_slots_.size() * 2);
+    }
+    const size_t mask = key_slots_.size() - 1;
+    size_t idx = hash_u64(reinterpret_cast<uintptr_t>(key)) & mask;
+    for (;;) {
+        KeySlot& s = key_slots_[idx];
+        if (s.id == kEmptyId) {
+            s.key = key;
+            s.id = id;
+            ++key_count_;
+            return;
+        }
+        if (s.key == key) {
+            s.id = id;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+uint32_t HostPageIndex::erase_key(const void* key) noexcept {
+    if (key_slots_.empty()) {
+        return kEmptyId;
+    }
+    const size_t mask = key_slots_.size() - 1;
+    size_t pos = hash_u64(reinterpret_cast<uintptr_t>(key)) & mask;
+    for (;;) {
+        const KeySlot& s = key_slots_[pos];
+        if (s.id == kEmptyId) {
+            return kEmptyId;
+        }
+        if (s.key == key) {
+            break;
+        }
+        pos = (pos + 1) & mask;
+    }
+    const uint32_t removed_id = key_slots_[pos].id;
+    size_t empty = pos;
+    size_t cur = (pos + 1) & mask;
+    while (key_slots_[cur].id != kEmptyId) {
+        const size_t home = hash_u64(reinterpret_cast<uintptr_t>(key_slots_[cur].key)) & mask;
+        if (((empty - home) & mask) < ((cur - home) & mask)) {
+            key_slots_[empty] = key_slots_[cur];
+            empty = cur;
+        }
+        cur = (cur + 1) & mask;
+    }
+    key_slots_[empty].key = nullptr;
+    key_slots_[empty].id = kEmptyId;
+    --key_count_;
+    return removed_id;
+}
+
+uint32_t HostPageIndex::find_granule(uintptr_t g) const noexcept {
+    if (granule_slots_.empty()) {
+        return kEmptyId;
+    }
+    const size_t mask = granule_slots_.size() - 1;
+    size_t idx = hash_u64(static_cast<uint64_t>(g)) & mask;
+    for (;;) {
+        const GranuleSlot& s = granule_slots_[idx];
+        if (s.bucket_idx == kEmptyId) {
+            return kEmptyId;
+        }
+        if (s.granule == g) {
+            return s.bucket_idx;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+void HostPageIndex::rehash_granules(size_t new_cap) {
+    std::vector<GranuleSlot> next(new_cap);
+    const size_t mask = new_cap - 1;
+    for (const GranuleSlot& s : granule_slots_) {
+        if (s.bucket_idx == kEmptyId) {
+            continue;
+        }
+        size_t idx = hash_u64(static_cast<uint64_t>(s.granule)) & mask;
+        while (next[idx].bucket_idx != kEmptyId) {
+            idx = (idx + 1) & mask;
+        }
+        next[idx] = s;
+    }
+    granule_slots_.swap(next);
+}
+
+uint32_t HostPageIndex::get_or_create_granule(uintptr_t g) {
+    if ((granule_count_ + 1) * 10 > granule_slots_.size() * 7) {
+        rehash_granules(granule_slots_.empty() ? 16 : granule_slots_.size() * 2);
+    }
+    const size_t mask = granule_slots_.size() - 1;
+    size_t idx = hash_u64(static_cast<uint64_t>(g)) & mask;
+    for (;;) {
+        GranuleSlot& s = granule_slots_[idx];
+        if (s.bucket_idx == kEmptyId) {
+            uint32_t bidx = 0;
+            if (!free_buckets_.empty()) {
+                bidx = free_buckets_.back();
+                free_buckets_.pop_back();
+            } else {
+                bidx = static_cast<uint32_t>(buckets_.size());
+                buckets_.emplace_back();
+            }
+            s.granule = g;
+            s.bucket_idx = bidx;
+            ++granule_count_;
+            return bidx;
+        }
+        if (s.granule == g) {
+            return s.bucket_idx;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+void HostPageIndex::erase_granule(uintptr_t g) noexcept {
+    if (granule_slots_.empty()) {
+        return;
+    }
+    const size_t mask = granule_slots_.size() - 1;
+    size_t pos = hash_u64(static_cast<uint64_t>(g)) & mask;
+    for (;;) {
+        const GranuleSlot& s = granule_slots_[pos];
+        if (s.bucket_idx == kEmptyId) {
+            return;
+        }
+        if (s.granule == g) {
+            break;
+        }
+        pos = (pos + 1) & mask;
+    }
+    size_t empty = pos;
+    size_t cur = (pos + 1) & mask;
+    while (granule_slots_[cur].bucket_idx != kEmptyId) {
+        const size_t home = hash_u64(static_cast<uint64_t>(granule_slots_[cur].granule)) & mask;
+        if (((empty - home) & mask) < ((cur - home) & mask)) {
+            granule_slots_[empty] = granule_slots_[cur];
+            empty = cur;
+        }
+        cur = (cur + 1) & mask;
+    }
+    granule_slots_[empty].granule = 0;
+    granule_slots_[empty].bucket_idx = kEmptyId;
+    --granule_count_;
+}
+
 uint64_t HostPageIndex::next_visit_gen() const {
     if (++visit_gen_ == 0) {
         for (const Entry& e : pool_) {
@@ -42,22 +225,54 @@ void HostPageIndex::note_hull_change(const Range* removed, const Range* added) {
     }
 }
 
-void HostPageIndex::unlink(uint32_t id, uintptr_t lo, uintptr_t hi) {
-    const uintptr_t g_lo = lo >> kGranuleShift;
-    const uintptr_t g_hi = (hi - 1) >> kGranuleShift;
+void HostPageIndex::link_granules(const BucketItem& item, uintptr_t g_lo, uintptr_t g_hi) {
     for (uintptr_t g = g_lo;; ++g) {
-        const auto it = by_granule_.find(g);
-        if (it != by_granule_.end()) {
-            auto& bucket = it->second;
-            for (size_t idx = 0; idx < bucket.size(); ++idx) {
-                if (bucket[idx].id == id) {
-                    bucket[idx] = bucket.back();
-                    bucket.pop_back();
+        const uint32_t bidx = get_or_create_granule(g);
+        buckets_[bidx].push(item);
+        if (g == g_hi) {
+            break;
+        }
+    }
+}
+
+void HostPageIndex::unlink_granules(uint32_t id, uintptr_t g_lo, uintptr_t g_hi) {
+    for (uintptr_t g = g_lo;; ++g) {
+        const uint32_t bidx = find_granule(g);
+        if (bidx != kEmptyId) {
+            Bucket& bucket = buckets_[bidx];
+            BucketItem* items = bucket.data();
+            const uint32_t count = bucket.count;
+            for (uint32_t idx = 0; idx < count; ++idx) {
+                if (items[idx].id == id) {
+                    bucket.erase_at(idx);
                     break;
                 }
             }
-            if (bucket.empty()) {
-                by_granule_.erase(it);
+            if (bucket.count == 0) {
+                bucket.reset();
+                free_buckets_.push_back(bidx);
+                erase_granule(g);
+            }
+        }
+        if (g == g_hi) {
+            break;
+        }
+    }
+}
+
+void HostPageIndex::update_granules_inplace(uint32_t id, uintptr_t lo, uintptr_t hi, uintptr_t g_lo, uintptr_t g_hi) {
+    for (uintptr_t g = g_lo;; ++g) {
+        const uint32_t bidx = find_granule(g);
+        if (bidx != kEmptyId) {
+            Bucket& bucket = buckets_[bidx];
+            BucketItem* items = bucket.data();
+            const uint32_t count = bucket.count;
+            for (uint32_t idx = 0; idx < count; ++idx) {
+                if (items[idx].id == id) {
+                    items[idx].lo = lo;
+                    items[idx].hi = hi;
+                    break;
+                }
             }
         }
         if (g == g_hi) {
@@ -73,10 +288,8 @@ void HostPageIndex::add(const void* key, uintptr_t lo, uintptr_t hi) {
     }
     const uintptr_t new_g_lo = lo >> kGranuleShift;
     const uintptr_t new_g_hi = (hi - 1) >> kGranuleShift;
-    const auto it = key_to_id_.find(key);
-    uint32_t id = 0;
-    if (it != key_to_id_.end()) {
-        id = it->second;
+    uint32_t id = find_key(key);
+    if (id != kEmptyId) {
         Entry& e = pool_[id];
         if (e.lo == lo && e.hi == hi) {
             return;
@@ -87,6 +300,12 @@ void HostPageIndex::add(const void* key, uintptr_t lo, uintptr_t hi) {
         const uintptr_t old_g_hi = (old_hi - 1) >> kGranuleShift;
         e.lo = lo;
         e.hi = hi;
+        if (new_g_lo < min_granule_) {
+            min_granule_ = new_g_lo;
+        }
+        if (new_g_hi > max_granule_) {
+            max_granule_ = new_g_hi;
+        }
         {
             const Range was = aligned(old_lo, old_hi);
             const Range now = aligned(lo, hi);
@@ -95,56 +314,63 @@ void HostPageIndex::add(const void* key, uintptr_t lo, uintptr_t hi) {
             }
         }
         if (old_g_lo == new_g_lo && old_g_hi == new_g_hi) {
-            for (uintptr_t g = new_g_lo;; ++g) {
-                const auto bit = by_granule_.find(g);
-                if (bit != by_granule_.end()) {
-                    for (BucketItem& item : bit->second) {
-                        if (item.id == id) {
-                            item.lo = lo;
-                            item.hi = hi;
-                            break;
-                        }
-                    }
-                }
-                if (g == new_g_hi) {
-                    break;
-                }
+            update_granules_inplace(id, lo, hi, new_g_lo, new_g_hi);
+            return;
+        }
+        const BucketItem item{lo, hi, id};
+        if (old_g_lo <= new_g_hi && new_g_lo <= old_g_hi) {
+            const uintptr_t ov_lo = std::max(old_g_lo, new_g_lo);
+            const uintptr_t ov_hi = std::min(old_g_hi, new_g_hi);
+            update_granules_inplace(id, lo, hi, ov_lo, ov_hi);
+            if (old_g_lo < ov_lo) {
+                unlink_granules(id, old_g_lo, ov_lo - 1);
+            }
+            if (ov_hi < old_g_hi) {
+                unlink_granules(id, ov_hi + 1, old_g_hi);
+            }
+            if (new_g_lo < ov_lo) {
+                link_granules(item, new_g_lo, ov_lo - 1);
+            }
+            if (ov_hi < new_g_hi) {
+                link_granules(item, ov_hi + 1, new_g_hi);
             }
             return;
         }
-        unlink(id, old_lo, old_hi);
+        unlink_granules(id, old_g_lo, old_g_hi);
+        link_granules(item, new_g_lo, new_g_hi);
+        return;
+    }
+
+    if (!free_ids_.empty()) {
+        id = free_ids_.back();
+        free_ids_.pop_back();
+        Entry& e = pool_[id];
+        e.key = key;
+        e.lo = lo;
+        e.hi = hi;
+        e.last_seen_gen = 0;
     } else {
-        if (!free_ids_.empty()) {
-            id = free_ids_.back();
-            free_ids_.pop_back();
-            Entry& e = pool_[id];
-            e.key = key;
-            e.lo = lo;
-            e.hi = hi;
-            e.last_seen_gen = 0;
-        } else {
-            id = static_cast<uint32_t>(pool_.size());
-            pool_.push_back(Entry{key, lo, hi, 0});
-        }
-        key_to_id_.emplace(key, id);
-        const Range now = aligned(lo, hi);
-        note_hull_change(nullptr, &now);
+        id = static_cast<uint32_t>(pool_.size());
+        pool_.push_back(Entry{key, lo, hi, 0});
     }
+    insert_key(key, id);
+    if (new_g_lo < min_granule_) {
+        min_granule_ = new_g_lo;
+    }
+    if (new_g_hi > max_granule_) {
+        max_granule_ = new_g_hi;
+    }
+    const Range now = aligned(lo, hi);
+    note_hull_change(nullptr, &now);
     const BucketItem item{lo, hi, id};
-    for (uintptr_t g = new_g_lo;; ++g) {
-        by_granule_[g].push_back(item);
-        if (g == new_g_hi) {
-            break;
-        }
-    }
+    link_granules(item, new_g_lo, new_g_hi);
 }
 
 void HostPageIndex::remove(const void* key) {
-    const auto it = key_to_id_.find(key);
-    if (it == key_to_id_.end()) {
+    const uint32_t id = erase_key(key);
+    if (id == kEmptyId) {
         return;
     }
-    const uint32_t id = it->second;
     Entry& e = pool_[id];
     const uintptr_t old_lo = e.lo;
     const uintptr_t old_hi = e.hi;
@@ -152,38 +378,59 @@ void HostPageIndex::remove(const void* key) {
     e.lo = 0;
     e.hi = 0;
     e.last_seen_gen = 0;
-    key_to_id_.erase(it);
-    unlink(id, old_lo, old_hi);
+    unlink_granules(id, old_lo >> kGranuleShift, (old_hi - 1) >> kGranuleShift);
     const Range was = aligned(old_lo, old_hi);
     note_hull_change(&was, nullptr);
-    if (key_to_id_.empty()) {
+    if (key_count_ == 0) {
         pool_.clear();
         free_ids_.clear();
         sorted_.clear();
         pending_add_.clear();
         pending_remove_.clear();
         rebuild_sorted_ = false;
+        min_granule_ = kMaxGranule;
+        max_granule_ = 0;
     } else {
         free_ids_.push_back(id);
     }
 }
 
 bool HostPageIndex::range_of(const void* key, uintptr_t* lo, uintptr_t* hi) const {
-    const auto it = key_to_id_.find(key);
-    if (it == key_to_id_.end()) {
+    const uint32_t id = find_key(key);
+    if (id == kEmptyId) {
         return false;
     }
-    const Entry& e = pool_[it->second];
+    const Entry& e = pool_[id];
     *lo = e.lo;
     *hi = e.hi;
     return true;
 }
 
 void HostPageIndex::clear() {
-    key_to_id_.clear();
+    if (key_slots_.size() <= 4096) {
+        for (KeySlot& s : key_slots_) {
+            s.key = nullptr;
+            s.id = kEmptyId;
+        }
+    } else {
+        key_slots_.clear();
+    }
+    key_count_ = 0;
     pool_.clear();
     free_ids_.clear();
-    by_granule_.clear();
+    if (granule_slots_.size() <= 4096) {
+        for (GranuleSlot& s : granule_slots_) {
+            s.granule = 0;
+            s.bucket_idx = kEmptyId;
+        }
+    } else {
+        granule_slots_.clear();
+    }
+    granule_count_ = 0;
+    buckets_.clear();
+    free_buckets_.clear();
+    min_granule_ = kMaxGranule;
+    max_granule_ = 0;
     hulls_.clear();
     hulls_dirty_ = false;
     sorted_.clear();
@@ -195,10 +442,18 @@ void HostPageIndex::clear() {
 
 void HostPageIndex::collect_pages(const std::vector<uintptr_t>& pages, uintptr_t page_bytes,
                                   std::vector<const void*>* out) const {
-    if (pages.empty() || page_bytes == 0 || key_to_id_.empty()) {
+    if (pages.empty() || page_bytes == 0 || key_count_ == 0) {
         return;
     }
     constexpr uintptr_t kMaxAddr = std::numeric_limits<uintptr_t>::max();
+    if ((pages.front() >> kGranuleShift) > max_granule_) {
+        return;
+    }
+    const uintptr_t back_p = pages.back();
+    const uintptr_t back_end_incl = (back_p > kMaxAddr - (page_bytes - 1)) ? kMaxAddr : (back_p + (page_bytes - 1));
+    if ((back_end_incl >> kGranuleShift) < min_granule_) {
+        return;
+    }
     const auto less_page_end = [page_bytes](uintptr_t v, uintptr_t page) {
         return v < page || (v - page) < page_bytes;
     };
@@ -217,29 +472,93 @@ void HostPageIndex::collect_pages(const std::vector<uintptr_t>& pages, uintptr_t
 
     const uint64_t gen = next_visit_gen();
     size_t i = 0;
-    while (i < pages.size()) {
-        const uintptr_t g = pages[i] >> kGranuleShift;
-        size_t j = i + 1;
-        while (j < pages.size() && (pages[j] >> kGranuleShift) == g) {
-            ++j;
+    const size_t n_pages = pages.size();
+    const uintptr_t* const page_data = pages.data();
+    const uintptr_t min_addr = min_granule_ << kGranuleShift;
+    if (n_pages > 8 && page_data[0] < min_addr) {
+        const auto start_it = std::upper_bound(pages.begin(), pages.end(), min_addr, less_page_end);
+        i = static_cast<size_t>(start_it - pages.begin());
+    }
+
+    const bool is_4k = (page_bytes == kHullPage);
+    while (i < n_pages) {
+        const uintptr_t run_lo = page_data[i];
+        const uintptr_t g = run_lo >> kGranuleShift;
+        if (g > max_granule_) {
+            break;
         }
-        const uintptr_t run_lo = pages[i];
-        const uintptr_t last_p = pages[j - 1];
-        const bool run_hi_wraps = (last_p > kMaxAddr - page_bytes);
-        const uintptr_t run_hi = run_hi_wraps ? kMaxAddr : (last_p + page_bytes);
-        // A page may also reach into subsequent granules (e.g. page_bytes > kGranuleBytes): probe
-        // through the last page's final granule as well.
+        size_t j = i + 1;
+        uint32_t run_mask = 0;
+        uintptr_t misaligned = run_lo;
+        if (is_4k) {
+            run_mask = 1u << ((run_lo >> 12) & 15u);
+            while (j < n_pages && (page_data[j] >> kGranuleShift) == g) {
+                const uintptr_t pj = page_data[j];
+                misaligned |= pj;
+                run_mask |= 1u << ((pj >> 12) & 15u);
+                ++j;
+            }
+        } else {
+            while (j < n_pages && (page_data[j] >> kGranuleShift) == g) {
+                ++j;
+            }
+        }
+        const uintptr_t last_p = page_data[j - 1];
         const uintptr_t last_end_incl =
             (last_p > kMaxAddr - (page_bytes - 1)) ? kMaxAddr : (last_p + (page_bytes - 1));
         const uintptr_t g_last = last_end_incl >> kGranuleShift;
+        if (g_last < min_granule_) {
+            i = j;
+            continue;
+        }
+        const bool run_hi_wraps = (last_p > kMaxAddr - page_bytes);
+        const uintptr_t run_hi = run_hi_wraps ? kMaxAddr : (last_p + page_bytes);
         const bool single_page = (j == i + 1);
+        const bool use_4k_mask = is_4k && !single_page && ((misaligned & (kHullPage - 1)) == 0);
+
+        if (use_4k_mask) {
+            // Every page in [i, j) is 4 KiB-aligned inside granule g, so g_last == g.
+            const uint32_t bidx = find_granule(g);
+            if (bidx != kEmptyId) {
+                const uintptr_t g_base = g << kGranuleShift;
+                const Bucket& bucket = buckets_[bidx];
+                const BucketItem* const items = bucket.data();
+                const uint32_t count = bucket.count;
+                for (uint32_t k = 0; k < count; ++k) {
+                    const BucketItem& item = items[k];
+                    if (item.hi <= run_lo || (!run_hi_wraps && item.lo >= run_hi)) {
+                        continue;
+                    }
+                    const Entry& e = pool_[item.id];
+                    if (e.last_seen_gen == gen) {
+                        continue;
+                    }
+                    const uint32_t lo_p = (item.lo <= g_base) ? 0u : static_cast<uint32_t>((item.lo - g_base) >> 12);
+                    const uintptr_t hi_off = (item.hi - 1) - g_base;
+                    const uint32_t hi_p = (hi_off >= kGranuleBytes - 1) ? 15u : static_cast<uint32_t>(hi_off >> 12);
+                    const uint32_t item_mask = ((2u << hi_p) - 1u) & ~((1u << lo_p) - 1u);
+                    if ((run_mask & item_mask) != 0) {
+                        e.last_seen_gen = gen;
+                        out->push_back(e.key);
+                    }
+                }
+            }
+            i = j;
+            continue;
+        }
+
         const auto run_begin = pages.begin() + static_cast<std::ptrdiff_t>(i);
         const auto run_end = pages.begin() + static_cast<std::ptrdiff_t>(j);
-
-        for (uintptr_t gk = g;; ++gk) {
-            const auto it = by_granule_.find(gk);
-            if (it != by_granule_.end()) {
-                for (const BucketItem& item : it->second) {
+        const uintptr_t gk_lo = std::max(g, min_granule_);
+        const uintptr_t gk_hi = std::min(g_last, max_granule_);
+        for (uintptr_t gk = gk_lo;; ++gk) {
+            const uint32_t bidx = find_granule(gk);
+            if (bidx != kEmptyId) {
+                const Bucket& bucket = buckets_[bidx];
+                const BucketItem* const items = bucket.data();
+                const uint32_t count = bucket.count;
+                for (uint32_t k = 0; k < count; ++k) {
+                    const BucketItem& item = items[k];
                     if (item.hi <= run_lo || (!run_hi_wraps && item.lo >= run_hi)) {
                         continue;
                     }
@@ -251,7 +570,6 @@ void HostPageIndex::collect_pages(const std::vector<uintptr_t>& pages, uintptr_t
                         e.last_seen_gen = gen;
                         out->push_back(e.key);
                     } else {
-                        // First page of the run that ends after item.lo: does it start before item.hi?
                         const auto p = std::upper_bound(run_begin, run_end, item.lo, less_page_end);
                         if (p != run_end && *p < item.hi) {
                             e.last_seen_gen = gen;
@@ -260,7 +578,7 @@ void HostPageIndex::collect_pages(const std::vector<uintptr_t>& pages, uintptr_t
                     }
                 }
             }
-            if (gk == g_last) {
+            if (gk == gk_hi) {
                 break;
             }
         }
@@ -269,15 +587,24 @@ void HostPageIndex::collect_pages(const std::vector<uintptr_t>& pages, uintptr_t
 }
 
 void HostPageIndex::collect_range(uintptr_t lo, uintptr_t hi, std::vector<const void*>* out) const {
-    if (hi <= lo || key_to_id_.empty()) {
+    if (hi <= lo || key_count_ == 0) {
         return;
     }
-    const uintptr_t g_lo = lo >> kGranuleShift;
-    const uintptr_t g_hi = (hi - 1) >> kGranuleShift;
+    uintptr_t g_lo = lo >> kGranuleShift;
+    uintptr_t g_hi = (hi - 1) >> kGranuleShift;
+    if (g_hi < min_granule_ || g_lo > max_granule_) {
+        return;
+    }
+    g_lo = std::max(g_lo, min_granule_);
+    g_hi = std::min(g_hi, max_granule_);
     if (g_lo == g_hi) {
-        const auto it = by_granule_.find(g_lo);
-        if (it != by_granule_.end()) {
-            for (const BucketItem& item : it->second) {
+        const uint32_t bidx = find_granule(g_lo);
+        if (bidx != kEmptyId) {
+            const Bucket& bucket = buckets_[bidx];
+            const BucketItem* const items = bucket.data();
+            const uint32_t count = bucket.count;
+            for (uint32_t k = 0; k < count; ++k) {
+                const BucketItem& item = items[k];
                 if (item.lo < hi && lo < item.hi) {
                     out->push_back(pool_[item.id].key);
                 }
@@ -295,9 +622,13 @@ void HostPageIndex::collect_range(uintptr_t lo, uintptr_t hi, std::vector<const 
     }
     const uint64_t gen = next_visit_gen();
     for (uintptr_t g = g_lo;; ++g) {
-        const auto it = by_granule_.find(g);
-        if (it != by_granule_.end()) {
-            for (const BucketItem& item : it->second) {
+        const uint32_t bidx = find_granule(g);
+        if (bidx != kEmptyId) {
+            const Bucket& bucket = buckets_[bidx];
+            const BucketItem* const items = bucket.data();
+            const uint32_t count = bucket.count;
+            for (uint32_t k = 0; k < count; ++k) {
+                const BucketItem& item = items[k];
                 if (item.lo < hi && lo < item.hi) {
                     const Entry& e = pool_[item.id];
                     if (e.last_seen_gen != gen) {
@@ -317,7 +648,9 @@ const std::vector<HostPageIndex::Range>& HostPageIndex::hulls() const {
     if (hulls_dirty_) {
         if (rebuild_sorted_) {
             sorted_.clear();
-            sorted_.reserve(key_to_id_.size());
+            if (sorted_.capacity() < key_count_) {
+                sorted_.reserve(key_count_);
+            }
             for (const Entry& e : pool_) {
                 if (e.lo < e.hi) {
                     sorted_.push_back(aligned(e.lo, e.hi));
@@ -327,20 +660,40 @@ const std::vector<HostPageIndex::Range>& HostPageIndex::hulls() const {
             rebuild_sorted_ = false;
         } else if (!pending_add_.empty() || !pending_remove_.empty()) {
             // sorted_ + added - removed (multisets): every removed range is in sorted_ or was added.
-            std::sort(pending_add_.begin(), pending_add_.end());
-            std::sort(pending_remove_.begin(), pending_remove_.end());
-            merge_scratch_.clear();
-            merge_scratch_.reserve(sorted_.size() + pending_add_.size());
-            std::merge(sorted_.begin(), sorted_.end(), pending_add_.begin(), pending_add_.end(),
-                       std::back_inserter(merge_scratch_));
-            sorted_.clear();
-            std::set_difference(merge_scratch_.begin(), merge_scratch_.end(), pending_remove_.begin(),
-                                pending_remove_.end(), std::back_inserter(sorted_));
+            if (pending_add_.size() > 1) {
+                std::sort(pending_add_.begin(), pending_add_.end());
+            }
+            if (pending_remove_.size() > 1) {
+                std::sort(pending_remove_.begin(), pending_remove_.end());
+            }
+            if (pending_remove_.empty()) {
+                merge_scratch_.clear();
+                merge_scratch_.reserve(sorted_.size() + pending_add_.size());
+                std::merge(sorted_.begin(), sorted_.end(), pending_add_.begin(), pending_add_.end(),
+                           std::back_inserter(merge_scratch_));
+                sorted_.swap(merge_scratch_);
+            } else if (pending_add_.empty()) {
+                merge_scratch_.clear();
+                merge_scratch_.reserve(sorted_.size());
+                std::set_difference(sorted_.begin(), sorted_.end(), pending_remove_.begin(),
+                                    pending_remove_.end(), std::back_inserter(merge_scratch_));
+                sorted_.swap(merge_scratch_);
+            } else {
+                merge_scratch_.clear();
+                merge_scratch_.reserve(sorted_.size() + pending_add_.size());
+                std::merge(sorted_.begin(), sorted_.end(), pending_add_.begin(), pending_add_.end(),
+                           std::back_inserter(merge_scratch_));
+                sorted_.clear();
+                std::set_difference(merge_scratch_.begin(), merge_scratch_.end(), pending_remove_.begin(),
+                                    pending_remove_.end(), std::back_inserter(sorted_));
+            }
         }
         pending_add_.clear();
         pending_remove_.clear();
         hulls_.clear();
-        hulls_.reserve(sorted_.size());
+        if (hulls_.capacity() < sorted_.size()) {
+            hulls_.reserve(sorted_.size());
+        }
         for (const Range& r : sorted_) {
             if (!hulls_.empty()) {
                 const uintptr_t prev_hi = hulls_.back().second;
@@ -350,6 +703,13 @@ const std::vector<HostPageIndex::Range>& HostPageIndex::hulls() const {
                 }
             }
             hulls_.push_back(r);
+        }
+        if (hulls_.empty()) {
+            min_granule_ = kMaxGranule;
+            max_granule_ = 0;
+        } else {
+            min_granule_ = hulls_.front().first >> kGranuleShift;
+            max_granule_ = (hulls_.back().second - 1) >> kGranuleShift;
         }
         hulls_dirty_ = false;
     }

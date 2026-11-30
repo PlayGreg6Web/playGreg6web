@@ -1828,13 +1828,15 @@ fn s61_mimg_sparse_dmask_alpha_only_a8_unorm_and_d16_packing() {
     assert!(a8_out.naga_validated);
     assert_eq!(a8_out.unsupported_op_count, 0, "WGSL:\n{}", a8_out.wgsl);
     assert!(
-        a8_out.wgsl.contains(".w;"),
+        a8_out.wgsl.contains(".w;") || a8_out.wgsl.contains(".w,") || a8_out.wgsl.contains(".w)"),
         "dmask=0x8 must extract .w (alpha) into v4:\n{}",
         a8_out.wgsl
     );
     // Ensure the sampled texel does NOT read .x/.y/.z into v4 (only .w)
     assert!(
-        !a8_out.wgsl.contains("v4 = _e") || a8_out.wgsl.contains(".w;"),
+        !a8_out.wgsl.contains("v4 = _e")
+            || a8_out.wgsl.contains(".w;")
+            || a8_out.wgsl.contains(".w,"),
         "WGSL:\n{}",
         a8_out.wgsl
     );

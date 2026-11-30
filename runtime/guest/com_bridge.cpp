@@ -475,7 +475,7 @@ namespace {
 // moving reads as not mapped).
 // Lock order (#1913): only the arena lock is taken here, and the window translation it re-checks
 // is lock-free; callers must not hold the window or XMem locks.
-uint8_t* window_range_held(uint64_t va, size_t n, std::unique_lock<std::mutex>& hold) {
+uint8_t* window_range_held(uint64_t va, size_t n, os::VirtualMemoryArena::ReadHold& hold) {
     auto* p = static_cast<uint8_t*>(os::guest_window::contiguous(va, n));
     if (p == nullptr) {
         return nullptr;
@@ -515,7 +515,7 @@ bool window_access(uint64_t va, size_t len, Access&& access) {
     while (done < len) {
         const uint64_t at = va + done;
         size_t n = len - done;
-        std::unique_lock<std::mutex> hold;
+        os::VirtualMemoryArena::ReadHold hold;
         uint8_t* p = window_range_held(at, n, hold);
         if (p == nullptr) {
             const uint64_t left = os::guest_window::kSlotBytes - (at & (os::guest_window::kSlotBytes - 1));

@@ -135,135 +135,37 @@
   const BC_TEXTURE_FORMATS = codecMod ? codecMod.BC_TEXTURE_FORMATS : Object.freeze([]);
   const EMPTY_VIEW_FORMATS = codecMod ? codecMod.EMPTY_VIEW_FORMATS : Object.freeze([]);
 
+  const bindCodec = (fnName) => bindExtractedFn(codecMod, 'PlayGta6ResourceTableCodec', fnName);
+
   // Re-exported codec functions (strict === identity when sibling module is loaded).
-  const isBcFormat = bindExtractedFn(codecMod, 'PlayGta6ResourceTableCodec', 'isBcFormat');
-  const estimateTextureByteSize = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'estimateTextureByteSize'
-  );
-  const isViewDimensionCompatible = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'isViewDimensionCompatible'
-  );
-  const deviceSupportsBc = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'deviceSupportsBc'
-  );
-  const computeMaxMipLevels = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'computeMaxMipLevels'
-  );
-  const clampMipLevelCount = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'clampMipLevelCount'
-  );
-  const clampSampleCount = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'clampSampleCount'
-  );
-  const alignBcDimension = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'alignBcDimension'
-  );
-  const alignBufferSize = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'alignBufferSize'
-  );
-  const padBufferUploadData = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'padBufferUploadData'
-  );
-  const decodeCreateTexture2 = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'decodeCreateTexture2'
-  );
-  const sanitizeTextureDescriptor = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'sanitizeTextureDescriptor'
-  );
-  const computeBindGroupHashFast = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'computeBindGroupHashFast'
-  );
-  const canonicalizeTextureViewDescriptorKey = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'canonicalizeTextureViewDescriptorKey'
-  );
-  const canonicalizeSlotDescriptorKey = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'canonicalizeSlotDescriptorKey'
-  );
+  const isBcFormat = bindCodec('isBcFormat');
+  const estimateTextureByteSize = bindCodec('estimateTextureByteSize');
+  const isViewDimensionCompatible = bindCodec('isViewDimensionCompatible');
+  const deviceSupportsBc = bindCodec('deviceSupportsBc');
+  const computeMaxMipLevels = bindCodec('computeMaxMipLevels');
+  const clampMipLevelCount = bindCodec('clampMipLevelCount');
+  const clampSampleCount = bindCodec('clampSampleCount');
+  const alignBcDimension = bindCodec('alignBcDimension');
+  const alignBufferSize = bindCodec('alignBufferSize');
+  const padBufferUploadData = bindCodec('padBufferUploadData');
+  const decodeCreateTexture2 = bindCodec('decodeCreateTexture2');
+  const sanitizeTextureDescriptor = bindCodec('sanitizeTextureDescriptor');
+  const computeBindGroupHashFast = bindCodec('computeBindGroupHashFast');
+  const canonicalizeTextureViewDescriptorKey = bindCodec('canonicalizeTextureViewDescriptorKey');
+  const canonicalizeSlotDescriptorKey = bindCodec('canonicalizeSlotDescriptorKey');
 
   // Internal codec helpers.
-  const isValidSlotIndex = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'isValidSlotIndex'
-  );
-  const normalizeBufferUploadView = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'normalizeBufferUploadView'
-  );
-  const normalizeBufferCreateArgs = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'normalizeBufferCreateArgs'
-  );
-  const normalizeExternalTextureMeta = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'normalizeExternalTextureMeta'
-  );
-  const resolveActualTextureDimension = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'resolveActualTextureDimension'
-  );
-  const sanitizeViewDescriptorForTextureInto = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'sanitizeViewDescriptorForTextureInto'
-  );
-  const parseSlotDescriptorInto = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'parseSlotDescriptorInto'
-  );
-  const buildSlotSnapshot = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'buildSlotSnapshot'
-  );
-  const buildCustomSlotViewDescriptor = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'buildCustomSlotViewDescriptor'
-  );
-  const normalizeGenerationBucket = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'normalizeGenerationBucket'
-  );
-  const normalizeGenerationBucketFast = bindExtractedFn(
-    codecMod,
-    'PlayGta6ResourceTableCodec',
-    'normalizeGenerationBucketFast'
-  );
+  const isValidSlotIndex = bindCodec('isValidSlotIndex');
+  const normalizeBufferUploadView = bindCodec('normalizeBufferUploadView');
+  const normalizeBufferCreateArgs = bindCodec('normalizeBufferCreateArgs');
+  const normalizeExternalTextureMeta = bindCodec('normalizeExternalTextureMeta');
+  const resolveActualTextureDimension = bindCodec('resolveActualTextureDimension');
+  const sanitizeViewDescriptorForTextureInto = bindCodec('sanitizeViewDescriptorForTextureInto');
+  const parseSlotDescriptorInto = bindCodec('parseSlotDescriptorInto');
+  const buildSlotSnapshot = bindCodec('buildSlotSnapshot');
+  const buildCustomSlotViewDescriptor = bindCodec('buildCustomSlotViewDescriptor');
+  const normalizeGenerationBucket = bindCodec('normalizeGenerationBucket');
+  const normalizeGenerationBucketFast = bindCodec('normalizeGenerationBucketFast');
 
   /**
    * Hardened WebGPU resource table managing buffers, textures (v1 & ABI v2
@@ -380,6 +282,11 @@
       this._baseMaxWriteChunkBytes = this._maxWriteChunkBytes;
       this._writeChunkCalls = 0;
       this._peakWriteBufferCallBytes = 0;
+      this._writeScratchSubLen = -1;
+      this._writeScratchSubView = null;
+      this._deferredBatchPool = [];
+      this._syncDestroyBatch = { items: null, kinds: null, _cursor: 0 };
+      this._boundFastSlotIndices = [];
 
       // Opt-in lazy GPUBuffer materialization when maxEagerBufferBytes > 0 (default 0 = eager).
       this._maxEagerBufferBytes = rawMaxEager;
@@ -437,32 +344,13 @@
     }
 
     _trackObjectOrigin(obj, kind, handle, generation, parentTextureHandle, parentTextureGeneration) {
-      return getLru().trackObjectOriginOnTable(
-        this,
-        obj,
-        kind,
-        handle,
-        generation,
-        parentTextureHandle,
-        parentTextureGeneration
-      );
+      return getLru().trackObjectOriginOnTable(this, obj, kind, handle, generation, parentTextureHandle, parentTextureGeneration);
     }
 
-    _linkTextureViewParent(viewId, textureId) {
-      return getLru().linkTextureViewParentOnTable(this, viewId, textureId);
-    }
-
-    _unlinkTextureViewParent(viewId) {
-      return getLru().unlinkTextureViewParentOnTable(this, viewId);
-    }
-
-    getResourceGeneration(kind, handle) {
-      return getLru().getResourceGenerationOnTable(this, kind, handle);
-    }
-
-    isResourceGenerationCurrent(kind, handle, generation) {
-      return getLru().isResourceGenerationCurrentOnTable(this, kind, handle, generation);
-    }
+    _linkTextureViewParent(viewId, textureId) { return getLru().linkTextureViewParentOnTable(this, viewId, textureId); }
+    _unlinkTextureViewParent(viewId) { return getLru().unlinkTextureViewParentOnTable(this, viewId); }
+    getResourceGeneration(kind, handle) { return getLru().getResourceGenerationOnTable(this, kind, handle); }
+    isResourceGenerationCurrent(kind, handle, generation) { return getLru().isResourceGenerationCurrentOnTable(this, kind, handle, generation); }
 
     _getLiveHandleCount() {
       return (
@@ -545,6 +433,8 @@
       }
       if (this._writeScratch && this._writeScratch.byteLength > this._maxWriteChunkBytes) {
         this._writeScratch = null;
+        this._writeScratchSubLen = -1;
+        this._writeScratchSubView = null;
       }
       return this._maxWriteChunkBytes;
     }
@@ -691,7 +581,8 @@
         );
       }
 
-      const existed = this.buffers.has(id) || this._deferredBuffers.has(id);
+      const existed =
+        this.buffers.has(id) || (this._deferredBuffers.size > 0 && this._deferredBuffers.has(id));
       if (existed) {
         this._destroyBufferInternal(id, false);
       }
@@ -805,7 +696,25 @@
           ? Math.min(this._maxWriteChunkBytes, Math.max(requiredBytes, this._writeScratch.byteLength * 2))
           : requiredBytes;
       this._writeScratch = new Uint8Array(allocBytes);
+      this._writeScratchSubLen = -1;
+      this._writeScratchSubView = null;
       return this._writeScratch;
+    }
+
+    _getWriteScratchView(scratch, byteLength) {
+      if (!scratch) {
+        return new Uint8Array(byteLength);
+      }
+      if (scratch.byteLength === byteLength) {
+        return scratch;
+      }
+      if (this._writeScratchSubLen === byteLength && this._writeScratchSubView !== null) {
+        return this._writeScratchSubView;
+      }
+      const view = scratch.subarray(0, byteLength);
+      this._writeScratchSubLen = byteLength;
+      this._writeScratchSubView = view;
+      return view;
     }
 
     writeBuffer(idOrBuffer, bufferOffset, data, dataOffset, size) {
@@ -813,7 +722,11 @@
       let resourceId = -1;
       if (typeof idOrBuffer === 'number') {
         resourceId = idOrBuffer;
-        buffer = this.buffers.get(idOrBuffer) || this.materializeBuffer(idOrBuffer) || null;
+        buffer = this.buffers.get(idOrBuffer);
+        if (buffer === undefined) {
+          buffer =
+            this._deferredBuffers.size > 0 ? this.materializeBuffer(idOrBuffer) || null : null;
+        }
         if (!buffer) {
           this._missingLookups += 1;
         }
@@ -830,20 +743,25 @@
       }
 
       const dstOffset = Math.max(0, Math.floor(Number(bufferOffset) || 0));
-      const byteView = normalizeBufferUploadView(data, dataOffset, size);
+      const byteView =
+        data instanceof Uint8Array && dataOffset === undefined && size === undefined
+          ? data
+          : normalizeBufferUploadView(data, dataOffset, size);
 
       const originalByteLength = byteView.byteLength;
       if (originalByteLength === 0) {
         return true;
       }
 
-      const remainder = originalByteLength % BUFFER_ALIGNMENT_BYTES;
+      const remainder = originalByteLength & (BUFFER_ALIGNMENT_BYTES - 1);
       const padded = remainder !== 0;
       const alignedByteLength = padded
         ? originalByteLength + (BUFFER_ALIGNMENT_BYTES - remainder)
         : originalByteLength;
       const isShared =
-        typeof SharedArrayBuffer !== 'undefined' && byteView.buffer instanceof SharedArrayBuffer;
+        !(byteView.buffer instanceof ArrayBuffer) &&
+        typeof SharedArrayBuffer !== 'undefined' &&
+        byteView.buffer instanceof SharedArrayBuffer;
 
       if (padded) {
         this._bufferAlignPadCount += 1;
@@ -860,11 +778,7 @@
           this.device.queue.writeBuffer(buffer, dstOffset, byteView);
         } else {
           const scratch = this._acquireWriteScratch(alignedByteLength);
-          const dst = scratch
-            ? scratch.byteLength === alignedByteLength
-              ? scratch
-              : scratch.subarray(0, alignedByteLength)
-            : new Uint8Array(alignedByteLength);
+          const dst = this._getWriteScratchView(scratch, alignedByteLength);
           dst.set(byteView, 0);
           if (padded) {
             dst.fill(0, originalByteLength, alignedByteLength);
@@ -878,7 +792,7 @@
       } else {
         for (let off = 0; off < originalByteLength; off += chunkMax) {
           const rawLen = Math.min(chunkMax, originalByteLength - off);
-          const chunkRem = rawLen % BUFFER_ALIGNMENT_BYTES;
+          const chunkRem = rawLen & (BUFFER_ALIGNMENT_BYTES - 1);
           const chunkAlignedLen =
             chunkRem === 0 ? rawLen : rawLen + (BUFFER_ALIGNMENT_BYTES - chunkRem);
           const srcSlice = byteView.subarray(off, off + rawLen);
@@ -886,11 +800,7 @@
             this.device.queue.writeBuffer(buffer, dstOffset + off, srcSlice);
           } else {
             const scratch = this._acquireWriteScratch(chunkAlignedLen);
-            const dst = scratch
-              ? scratch.byteLength === chunkAlignedLen
-                ? scratch
-                : scratch.subarray(0, chunkAlignedLen)
-              : new Uint8Array(chunkAlignedLen);
+            const dst = this._getWriteScratchView(scratch, chunkAlignedLen);
             dst.set(srcSlice, 0);
             if (chunkRem !== 0) {
               dst.fill(0, rawLen, chunkAlignedLen);
@@ -914,15 +824,57 @@
     // -------------------------------------------------------------------------
 
     beginFrame() {
-      return getLru().beginFrameOnTable(this);
+      this._inFrame = true;
+      return true;
     }
 
     _destroySingleResourceNow(resource, kind) {
       return getLru().destroySingleResourceNowOnTable(this, resource, kind);
     }
 
+    _releaseDeferredBatch(batch) {
+      if (!batch || batch === this._syncDestroyBatch) {
+        return;
+      }
+      if (batch.items) batch.items.length = 0;
+      if (batch.kinds) batch.kinds.length = 0;
+      batch._cursor = 0;
+      if (this._deferredBatchPool.length < 8) {
+        this._deferredBatchPool.push(batch);
+      }
+    }
+
     _destroyBatchNow(batch) {
-      return getLru().destroyBatchNowOnTable(this, batch);
+      if (!batch || !batch.items) {
+        return 0;
+      }
+      const items = batch.items;
+      const kinds = batch.kinds || null;
+      let idx = batch._cursor || 0;
+      if (idx >= items.length) {
+        items.length = 0;
+        if (kinds) kinds.length = 0;
+        batch._cursor = 0;
+        return 0;
+      }
+      const destroyOne = getLru().destroySingleResourceNowOnTable;
+      let destroyed = 0;
+      while (idx < items.length) {
+        const cur = idx;
+        idx += 1;
+        batch._cursor = idx;
+        const res = items[cur];
+        const kind = kinds ? kinds[cur] : '';
+        items[cur] = null;
+        if (kinds) kinds[cur] = '';
+        if (res && destroyOne(this, res, kind)) {
+          destroyed += 1;
+        }
+      }
+      items.length = 0;
+      if (kinds) kinds.length = 0;
+      batch._cursor = 0;
+      return destroyed;
     }
 
     _destroyOrDefer(resource, kind = '') {
@@ -930,33 +882,98 @@
     }
 
     _getPendingDeferredDestroyCount() {
-      return getLru().getPendingDeferredDestroyCountOnTable(this);
+      let pending = this._deferredDestroys.length;
+      if (this._inFlightDeferredBatches.size > 0) {
+        for (const batch of this._inFlightDeferredBatches) {
+          pending += batch.items.length - (batch._cursor || 0);
+        }
+      }
+      return pending;
     }
 
     endFrame(queue) {
-      return getLru().endFrameOnTable(this, queue);
+      this._inFrame = false;
+      if (this._deferredDestroys.length === 0) {
+        return 0;
+      }
+      if (queue && typeof queue.onSubmittedWorkDone === 'function') {
+        let workPromise;
+        try {
+          workPromise = queue.onSubmittedWorkDone();
+        } catch (_err) {
+          workPromise = null;
+        }
+        if (workPromise && typeof workPromise.then === 'function') {
+          const batch =
+            this._deferredBatchPool.length > 0
+              ? this._deferredBatchPool.pop()
+              : { items: [], kinds: [], _cursor: 0 };
+          const nextItems = batch.items;
+          const nextKinds = batch.kinds;
+          batch.items = this._deferredDestroys;
+          batch.kinds = this._deferredDestroyKinds;
+          batch._cursor = 0;
+          this._deferredDestroys = nextItems;
+          this._deferredDestroyKinds = nextKinds;
+          this._inFlightDeferredBatches.add(batch);
+          const finalize = () => {
+            this._inFlightDeferredBatches.delete(batch);
+            const count = this._destroyBatchNow(batch);
+            this._releaseDeferredBatch(batch);
+            return count;
+          };
+          return workPromise.then(finalize, finalize).catch(() => 0);
+        }
+      }
+      const syncBatch = this._syncDestroyBatch;
+      syncBatch.items = this._deferredDestroys;
+      syncBatch.kinds = this._deferredDestroyKinds;
+      syncBatch._cursor = 0;
+      const destroyed = this._destroyBatchNow(syncBatch);
+      syncBatch.items = null;
+      syncBatch.kinds = null;
+      return destroyed;
     }
 
     flushDeferredDestroys() {
-      return getLru().flushDeferredDestroysOnTable(this);
+      let destroyed = 0;
+      if (this._deferredDestroys.length > 0) {
+        const syncBatch = this._syncDestroyBatch;
+        syncBatch.items = this._deferredDestroys;
+        syncBatch.kinds = this._deferredDestroyKinds;
+        syncBatch._cursor = 0;
+        destroyed += this._destroyBatchNow(syncBatch);
+        syncBatch.items = null;
+        syncBatch.kinds = null;
+      }
+      if (this._inFlightDeferredBatches.size > 0) {
+        for (const batch of this._inFlightDeferredBatches) {
+          this._inFlightDeferredBatches.delete(batch);
+          destroyed += this._destroyBatchNow(batch);
+          this._releaseDeferredBatch(batch);
+        }
+      }
+      this._deferredDestroySet.clear();
+      this._pendingDeferredDestroyBytes = 0;
+      return destroyed;
     }
 
     trimWriteScratch() {
+      this._writeScratchSubLen = -1;
+      this._writeScratchSubView = null;
       return getLru().trimWriteScratchOnTable(this);
     }
 
     getMemoryStats() {
       const base = getLru().getMemoryStatsOnTable(this);
-      return {
-        ...base,
-        deferredBuffersActive: this._deferredBuffers.size,
-        deferredBufferBytes: this._deferredBufferBytes,
-        deferredBufferBytesSaved: this._deferredBufferBytesSaved,
-        maxEagerBufferBytes: this._maxEagerBufferBytes,
-        maxWriteBufferChunkBytes: this._maxWriteChunkBytes,
-        memoryProfile: this._memoryProfile,
-        pressureLevel: this._pressureLevel,
-      };
+      base.deferredBuffersActive = this._deferredBuffers.size;
+      base.deferredBufferBytes = this._deferredBufferBytes;
+      base.deferredBufferBytesSaved = this._deferredBufferBytesSaved;
+      base.maxEagerBufferBytes = this._maxEagerBufferBytes;
+      base.maxWriteBufferChunkBytes = this._maxWriteChunkBytes;
+      base.memoryProfile = this._memoryProfile;
+      base.pressureLevel = this._pressureLevel;
+      return base;
     }
 
     // -------------------------------------------------------------------------
@@ -1380,7 +1397,7 @@
 
     getBuffer(id) {
       let value = this.buffers.get(id);
-      if (value === undefined && this._deferredBuffers.has(id)) {
+      if (value === undefined && this._deferredBuffers.size > 0 && this._deferredBuffers.has(id)) {
         value = this.materializeBuffer(id);
       }
       if (value === undefined) {
@@ -1408,7 +1425,7 @@
     }
 
     hasBuffer(id) {
-      return this.buffers.has(id) || this._deferredBuffers.has(id);
+      return this.buffers.has(id) || (this._deferredBuffers.size > 0 && this._deferredBuffers.has(id));
     }
 
     getTexture(id) {
@@ -1548,8 +1565,9 @@
         this._destroyOrDefer(existing, 'texture');
       }
       const childViews = this._textureChildViews.get(id);
-      const childViewIds = childViews ? Array.from(childViews) : [];
-      this._textureChildViews.delete(id);
+      if (childViews !== undefined) {
+        this._textureChildViews.delete(id);
+      }
 
       const prevTexMeta = this._textureMeta.get(id);
       if (prevTexMeta && typeof prevTexMeta.byteSize === 'number' && prevTexMeta.byteSize > 0) {
@@ -1566,18 +1584,19 @@
       this._invalidateBindGroupsForBucketHandle('texture', id);
       this._invalidateBindGroupsForBucketHandle('textureView', id);
 
-      for (let i = 0; i < childViewIds.length; i += 1) {
-        const childViewId = childViewIds[i];
-        if (childViewId === id) {
-          continue;
+      if (childViews !== undefined) {
+        for (const childViewId of childViews) {
+          if (childViewId === id) {
+            continue;
+          }
+          this.textureViews.delete(childViewId);
+          this._textureViewParents.delete(childViewId);
+          if (this.resourceRegistry && typeof this.resourceRegistry.retire === 'function') {
+            this.resourceRegistry.retire('textureView', childViewId);
+          }
+          this._advanceResourceGeneration('textureView', childViewId, false);
+          this._invalidateBindGroupsForBucketHandle('textureView', childViewId);
         }
-        this.textureViews.delete(childViewId);
-        this._textureViewParents.delete(childViewId);
-        if (this.resourceRegistry && typeof this.resourceRegistry.retire === 'function') {
-          this.resourceRegistry.retire('textureView', childViewId);
-        }
-        this._advanceResourceGeneration('textureView', childViewId, false);
-        this._invalidateBindGroupsForBucketHandle('textureView', childViewId);
       }
 
       if (countDelete) {
@@ -1788,6 +1807,7 @@
           extraViewKey,
           cachedView: null,
           snapshot: null,
+          _boundListIdx: -1,
         };
         if (useFastArray) {
           this._fastSlots[slotIndex] = entry;
@@ -1822,6 +1842,10 @@
       }
 
       if (!wasBound) {
+        if (useFastArray) {
+          entry._boundListIdx = this._boundFastSlotIndices.length;
+          this._boundFastSlotIndices.push(slotIndex);
+        }
         this._activeSlots += 1;
       }
       this._tableVersion += 1;
@@ -1848,6 +1872,7 @@
       entry.extraViewKey = '';
       entry.cachedView = null;
       entry.snapshot = null;
+      entry._boundListIdx = -1;
       entry.version += 1;
     }
 
@@ -1858,6 +1883,20 @@
       }
       if (entry.handle !== null) {
         this._removeSlotResourceRef(entry.kind, entry.handle, slotIndex);
+      }
+      const listIdx = entry._boundListIdx;
+      if (listIdx >= 0) {
+        const list = this._boundFastSlotIndices;
+        const lastIdx = list.length - 1;
+        if (listIdx !== lastIdx) {
+          const movedSlot = list[lastIdx];
+          list[listIdx] = movedSlot;
+          const movedEntry = this._fastSlots[movedSlot];
+          if (movedEntry) {
+            movedEntry._boundListIdx = listIdx;
+          }
+        }
+        list.pop();
       }
       this._resetBoundSlotEntry(entry);
       this._activeSlots -= 1;
@@ -1870,13 +1909,15 @@
         return 0;
       }
       let cleared = 0;
-      for (let i = 0; i < this._fastSlots.length; i += 1) {
-        const entry = this._fastSlots[i];
+      const list = this._boundFastSlotIndices;
+      for (let i = 0; i < list.length; i += 1) {
+        const entry = this._fastSlots[list[i]];
         if (entry && entry.bound) {
           this._resetBoundSlotEntry(entry);
           cleared += 1;
         }
       }
+      list.length = 0;
       if (this._overflowSlots.size > 0) {
         for (const entry of this._overflowSlots.values()) {
           if (entry && entry.bound) {
@@ -1897,12 +1938,7 @@
       return cleared;
     }
 
-    resolveSlot(slotIndex) {
-      this._slotLookups += 1;
-      const entry = this._getSlotEntry(slotIndex);
-      if (!entry || !entry.bound) {
-        return undefined;
-      }
+    _resolveSlotEntry(entry) {
       if (entry.resource !== null) {
         return entry.resource;
       }
@@ -1910,7 +1946,12 @@
         return undefined;
       }
       if (entry.kind === 'buffer') {
-        return this.buffers.get(entry.handle) || this.materializeBuffer(entry.handle);
+        const buf = this.buffers.get(entry.handle);
+        return buf !== undefined
+          ? buf
+          : this._deferredBuffers.size > 0
+            ? this.materializeBuffer(entry.handle)
+            : undefined;
       }
       if (entry.kind === 'texture' || entry.kind === 'textureView') {
         const hasCustomView =
@@ -1947,26 +1988,57 @@
       }
       return (
         this.buffers.get(entry.handle) ||
-        this.materializeBuffer(entry.handle) ||
+        (this._deferredBuffers.size > 0 ? this.materializeBuffer(entry.handle) : undefined) ||
         this.textureViews.get(entry.handle) ||
         this.samplers.get(entry.handle) ||
         this.shaderModules.get(entry.handle)
       );
     }
 
+    resolveSlot(slotIndex) {
+      this._slotLookups += 1;
+      const entry = this._getSlotEntry(slotIndex);
+      if (!entry || !entry.bound) {
+        return undefined;
+      }
+      return this._resolveSlotEntry(entry);
+    }
+
     getSlotResource(slotIndex) {
       return this.resolveSlot(slotIndex);
     }
 
-    getBindGroupEntry(binding, slotIndex) {
+    getBindGroupEntry(binding, slotIndex, out) {
+      this._slotLookups += 1;
       const entry = this._getSlotEntry(slotIndex);
       if (!entry || !entry.bound) {
-        this._slotLookups += 1;
         return null;
       }
-      const res = this.resolveSlot(slotIndex);
+      const res = this._resolveSlotEntry(entry);
       if (!res) {
         return null;
+      }
+      if (out && typeof out === 'object') {
+        out.binding = binding;
+        if (entry.kind === 'buffer') {
+          let bufBinding = out._bufBinding;
+          if (!bufBinding || typeof bufBinding !== 'object') {
+            bufBinding = { buffer: res, offset: entry.offset };
+            out._bufBinding = bufBinding;
+          } else {
+            bufBinding.buffer = res;
+            bufBinding.offset = entry.offset;
+          }
+          if (entry.size !== undefined) {
+            bufBinding.size = entry.size;
+          } else if ('size' in bufBinding) {
+            delete bufBinding.size;
+          }
+          out.resource = bufBinding;
+        } else {
+          out.resource = res;
+        }
+        return out;
       }
       if (entry.kind === 'buffer') {
         const bufBinding = { buffer: res, offset: entry.offset };
@@ -2036,143 +2108,42 @@
     // Generation-stamped bounded LRU GPUBindGroup cache (delegated to lruMod)
     // -------------------------------------------------------------------------
 
-    get maxBindGroups() {
-      return this._maxBindGroups;
-    }
-
-    _getNumericLayoutId(layout) {
-      return getLru().getNumericLayoutIdOnTable(this, layout);
-    }
-
-    _getLayoutId(layout) {
-      return getLru().getLayoutIdOnTable(this, layout);
-    }
-
-    _detachFastBgSlot(entry) {
-      return getLru().detachFastBgSlotOnTable(this, entry);
-    }
-
-    _getExternalObjectId(obj) {
-      return getLru().getExternalObjectIdOnTable(this, obj);
-    }
-
-    _addBindGroupResourceRefs(cacheKey, stamps) {
-      return getLru().addBindGroupResourceRefsOnTable(this, cacheKey, stamps);
-    }
-
-    _removeBindGroupResourceRefs(cacheKey, stamps) {
-      return getLru().removeBindGroupResourceRefsOnTable(this, cacheKey, stamps);
-    }
-
-    _evictBindGroupEntry(cacheKey, entry, reason) {
-      return getLru().evictBindGroupEntryOnTable(this, cacheKey, entry, reason);
-    }
-
-    _invalidateBindGroupsForBucketHandle(bucket, handle) {
-      return getLru().invalidateBindGroupsForBucketHandleOnTable(this, bucket, handle);
-    }
-
-    invalidateBindGroupsForResource(kind, handle) {
-      return getLru().invalidateBindGroupsForResourceOnTable(this, kind, handle);
-    }
-
-    _isBindGroupEntryValid(entry) {
-      return getLru().isBindGroupEntryValidOnTable(this, entry);
-    }
-
+    get maxBindGroups() { return this._maxBindGroups; }
+    _getNumericLayoutId(layout) { return getLru().getNumericLayoutIdOnTable(this, layout); }
+    _getLayoutId(layout) { return getLru().getLayoutIdOnTable(this, layout); }
+    _detachFastBgSlot(entry) { return getLru().detachFastBgSlotOnTable(this, entry); }
+    _getExternalObjectId(obj) { return getLru().getExternalObjectIdOnTable(this, obj); }
+    _addBindGroupResourceRefs(cacheKey, stamps) { return getLru().addBindGroupResourceRefsOnTable(this, cacheKey, stamps); }
+    _removeBindGroupResourceRefs(cacheKey, stamps) { return getLru().removeBindGroupResourceRefsOnTable(this, cacheKey, stamps); }
+    _evictBindGroupEntry(cacheKey, entry, reason) { return getLru().evictBindGroupEntryOnTable(this, cacheKey, entry, reason); }
+    _invalidateBindGroupsForBucketHandle(bucket, handle) { return getLru().invalidateBindGroupsForBucketHandleOnTable(this, bucket, handle); }
+    invalidateBindGroupsForResource(kind, handle) { return getLru().invalidateBindGroupsForResourceOnTable(this, kind, handle); }
+    _isBindGroupEntryValid(entry) { return getLru().isBindGroupEntryValidOnTable(this, entry); }
     _appendStamp(stamps, seenKeys, kind, handle, generation, directResources) {
-      return getLru().appendStampOnTable(
-        this,
-        stamps,
-        seenKeys,
-        kind,
-        handle,
-        generation,
-        directResources
-      );
+      return getLru().appendStampOnTable(this, stamps, seenKeys, kind, handle, generation, directResources);
     }
-
-    _normalizeBindGroupStamps(resourceRefs, requireLive) {
-      return getLru().normalizeBindGroupStampsOnTable(this, resourceRefs, requireLive);
-    }
-
+    _normalizeBindGroupStamps(resourceRefs, requireLive) { return getLru().normalizeBindGroupStampsOnTable(this, resourceRefs, requireLive); }
     _storeBindGroupEntryRecord(cacheKey, bindGroup, stamps, directResources, slotSnapshot) {
-      return getLru().storeBindGroupEntryRecordOnTable(
-        this,
-        cacheKey,
-        bindGroup,
-        stamps,
-        directResources,
-        slotSnapshot
-      );
+      return getLru().storeBindGroupEntryRecordOnTable(this, cacheKey, bindGroup, stamps, directResources, slotSnapshot);
     }
-
     _storeBindGroupEntry(cacheKey, bindGroup, stamps, directResources, slotSnapshot) {
-      return (
-        this._storeBindGroupEntryRecord(cacheKey, bindGroup, stamps, directResources, slotSnapshot) !==
-        null
-      );
+      return this._storeBindGroupEntryRecord(cacheKey, bindGroup, stamps, directResources, slotSnapshot) !== null;
     }
-
-    setBindGroup(key, bindGroup, resourceRefs = []) {
-      return getLru().setBindGroupOnTable(this, key, bindGroup, resourceRefs);
-    }
-
-    getBindGroup(key) {
-      return getLru().getBindGroupOnTable(this, key);
-    }
-
-    hasBindGroup(key) {
-      return getLru().hasBindGroupOnTable(this, key);
-    }
-
-    getBindGroupMeta(key) {
-      return getLru().getBindGroupMetaOnTable(this, key);
-    }
-
-    deleteBindGroup(key) {
-      return getLru().deleteBindGroupOnTable(this, key);
-    }
-
-    clearBindGroups() {
-      return getLru().clearBindGroupsOnTable(this);
-    }
-
-    evictStaleBindGroups() {
-      return getLru().evictStaleBindGroupsOnTable(this);
-    }
-
-    _resolveBindGroupEntries(rawEntries, rawSlots) {
-      return getLru().resolveBindGroupEntriesOnTable(this, rawEntries, rawSlots);
-    }
-
-    _extractFastBindGroupProbe(entries, slots) {
-      return getLru().extractFastBindGroupProbeOnTable(this, entries, slots);
-    }
-
-    _isSlotEntryLiveForFastProbe(slotEntry) {
-      return getLru().isSlotEntryLiveForFastProbeOnTable(this, slotEntry);
-    }
-
-    _hashFastProbe(layoutId, entryCount) {
-      return getLru().hashFastProbeOnTable(this, layoutId, entryCount);
-    }
-
-    _fastSlotMatchesProbe(slot, layoutId, entryCount) {
-      return getLru().fastSlotMatchesProbeOnTable(this, slot, layoutId, entryCount);
-    }
-
-    _probeFastBindGroupCache(layoutId, entryCount) {
-      return getLru().probeFastBindGroupCacheOnTable(this, layoutId, entryCount);
-    }
-
-    _insertFastBindGroupEntry(entry, layoutId, entryCount) {
-      return getLru().insertFastBindGroupEntryOnTable(this, entry, layoutId, entryCount);
-    }
-
-    getOrCreateBindGroup(arg0, arg1, arg2, arg3) {
-      return getLru().getOrCreateBindGroupOnTable(this, arg0, arg1, arg2, arg3);
-    }
+    setBindGroup(key, bindGroup, resourceRefs = []) { return getLru().setBindGroupOnTable(this, key, bindGroup, resourceRefs); }
+    getBindGroup(key) { return getLru().getBindGroupOnTable(this, key); }
+    hasBindGroup(key) { return getLru().hasBindGroupOnTable(this, key); }
+    getBindGroupMeta(key) { return getLru().getBindGroupMetaOnTable(this, key); }
+    deleteBindGroup(key) { return getLru().deleteBindGroupOnTable(this, key); }
+    clearBindGroups() { return getLru().clearBindGroupsOnTable(this); }
+    evictStaleBindGroups() { return getLru().evictStaleBindGroupsOnTable(this); }
+    _resolveBindGroupEntries(rawEntries, rawSlots) { return getLru().resolveBindGroupEntriesOnTable(this, rawEntries, rawSlots); }
+    _extractFastBindGroupProbe(entries, slots) { return getLru().extractFastBindGroupProbeOnTable(this, entries, slots); }
+    _isSlotEntryLiveForFastProbe(slotEntry) { return getLru().isSlotEntryLiveForFastProbeOnTable(this, slotEntry); }
+    _hashFastProbe(layoutId, entryCount) { return getLru().hashFastProbeOnTable(this, layoutId, entryCount); }
+    _fastSlotMatchesProbe(slot, layoutId, entryCount) { return getLru().fastSlotMatchesProbeOnTable(this, slot, layoutId, entryCount); }
+    _probeFastBindGroupCache(layoutId, entryCount) { return getLru().probeFastBindGroupCacheOnTable(this, layoutId, entryCount); }
+    _insertFastBindGroupEntry(entry, layoutId, entryCount) { return getLru().insertFastBindGroupEntryOnTable(this, entry, layoutId, entryCount); }
+    getOrCreateBindGroup(arg0, arg1, arg2, arg3) { return getLru().getOrCreateBindGroupOnTable(this, arg0, arg1, arg2, arg3); }
 
     // -------------------------------------------------------------------------
     // Full teardown & sanitized telemetry
@@ -2183,26 +2154,17 @@
       this._suppressDeferDestroys = true;
       this._inFrame = false;
       try {
-        for (const id of Array.from(this.buffers.keys())) {
-          this.destroyBuffer(id);
-        }
-        for (const id of Array.from(this._deferredBuffers.keys())) {
-          this.destroyBuffer(id);
-        }
-        for (const id of Array.from(this.textures.keys())) {
-          this.destroyTexture(id);
-        }
-        for (const id of Array.from(this.textureViews.keys())) {
-          this.destroyTextureView(id);
-        }
-        for (const id of Array.from(this.samplers.keys())) {
-          this.destroy(id);
-        }
-        for (const id of Array.from(this.shaderModules.keys())) {
-          this.destroy(id);
-        }
+        for (const id of this.buffers.keys()) this.destroyBuffer(id);
+        for (const id of this._deferredBuffers.keys()) this.destroyBuffer(id);
+        for (const id of this.textures.keys()) this.destroyTexture(id);
+        for (const id of this.textureViews.keys()) this.destroyTextureView(id);
+        for (const id of this.samplers.keys()) this.destroy(id);
+        for (const id of this.shaderModules.keys()) this.destroy(id);
         this.flushDeferredDestroys();
+        this._deferredBatchPool.length = 0;
         this._writeScratch = null;
+        this._writeScratchSubLen = -1;
+        this._writeScratchSubView = null;
         this._liveBufferBytes = 0;
         this._deferredBufferBytes = 0;
         this._liveTextureBytes = 0;
@@ -2399,42 +2361,18 @@
     exportsObj = Object.freeze(module.exports);
   } else {
     exportsObj = Object.freeze({
-      CREATE_TEXTURE2_OPCODE,
-      CREATE_TEXTURE2_PAYLOAD_BYTES,
-      MAX_TEXTURE_VIEW_FORMATS,
-      GPU_BUFFER_USAGE,
-      GPU_TEXTURE_USAGE,
-      V1_TEXTURE_FORMAT_NAMES,
-      TEXTURE_FORMAT_NAMES,
-      TEXTURE_DIMENSION_NAMES,
-      BC_TEXTURE_FORMATS,
-      BC_FALLBACK_FORMAT,
-      TEXTURE_COMPRESSION_BC_FEATURE,
-      BUFFER_ALIGNMENT_BYTES,
-      UNIFORM_BUFFER_MIN_BYTES,
-      DEFAULT_MAX_WRITE_CHUNK_BYTES,
-      MODERATE_PRESSURE_MAX_WRITE_CHUNK_BYTES,
-      LOW_RAM_MAX_WRITE_CHUNK_BYTES,
-      DEFAULT_FAST_SLOT_CAPACITY,
-      DEFAULT_MAX_BIND_GROUPS,
-      DEFAULT_FAST_BIND_GROUP_BUCKETS,
-      isBcFormat,
-      estimateTextureByteSize,
-      isViewDimensionCompatible,
-      deviceSupportsBc,
-      computeMaxMipLevels,
-      clampMipLevelCount,
-      clampSampleCount,
-      alignBcDimension,
-      alignBufferSize,
-      padBufferUploadData,
-      decodeCreateTexture2,
-      sanitizeTextureDescriptor,
-      computeBindGroupHashFast,
-      canonicalizeTextureViewDescriptorKey,
-      canonicalizeSlotDescriptorKey,
-      ResourceTable,
-      GpuResourceTable: ResourceTable,
+      CREATE_TEXTURE2_OPCODE, CREATE_TEXTURE2_PAYLOAD_BYTES, MAX_TEXTURE_VIEW_FORMATS,
+      GPU_BUFFER_USAGE, GPU_TEXTURE_USAGE, V1_TEXTURE_FORMAT_NAMES, TEXTURE_FORMAT_NAMES,
+      TEXTURE_DIMENSION_NAMES, BC_TEXTURE_FORMATS, BC_FALLBACK_FORMAT,
+      TEXTURE_COMPRESSION_BC_FEATURE, BUFFER_ALIGNMENT_BYTES, UNIFORM_BUFFER_MIN_BYTES,
+      DEFAULT_MAX_WRITE_CHUNK_BYTES, MODERATE_PRESSURE_MAX_WRITE_CHUNK_BYTES,
+      LOW_RAM_MAX_WRITE_CHUNK_BYTES, DEFAULT_FAST_SLOT_CAPACITY, DEFAULT_MAX_BIND_GROUPS,
+      DEFAULT_FAST_BIND_GROUP_BUCKETS, isBcFormat, estimateTextureByteSize,
+      isViewDimensionCompatible, deviceSupportsBc, computeMaxMipLevels, clampMipLevelCount,
+      clampSampleCount, alignBcDimension, alignBufferSize, padBufferUploadData,
+      decodeCreateTexture2, sanitizeTextureDescriptor, computeBindGroupHashFast,
+      canonicalizeTextureViewDescriptorKey, canonicalizeSlotDescriptorKey,
+      ResourceTable, GpuResourceTable: ResourceTable,
     });
   }
 

@@ -33,8 +33,9 @@ import struct
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, BinaryIO, Iterable, Mapping, Sequence
 
 # ---------------------------------------------------------------------------
 # Constants matching shaders/src/dxbc.rs, tools/inspect_wgsl_pack.py,
@@ -58,6 +59,13 @@ DXBC_CHUNK_HEADER_STRUCT = struct.Struct("<4sI")
 DXBC_CHUNK_HEADER_BYTES = DXBC_CHUNK_HEADER_STRUCT.size  # 8 bytes
 DXBC_MIN_CHUNKS = 1
 DXBC_MAX_CHUNKS = 64
+_DXBC_OFFSET_TABLE_STRUCTS: tuple[struct.Struct, ...] = tuple(
+    struct.Struct(f"<{n}I") for n in range(DXBC_MAX_CHUNKS + 1)
+)
+_DXIL_PROGRAM_HEADER_STRUCT = struct.Struct("<6I")
+_LEGACY_SHADER_HEADER_STRUCT = struct.Struct("<2I")
+_U32_LE_STRUCT = struct.Struct("<I")
+_U32_BE_STRUCT = struct.Struct(">I")
 DXBC_MAX_CONTAINER_BYTES = 256 * 1024 * 1024  # 256 MiB sanity upper bound
 DXIL_PROGRAM_HEADER_BYTES = 24
 LLVM_BITCODE_MAGIC = b"\x42\x43\xc0\xde"
@@ -176,6 +184,7 @@ INCOMPLETE_SUFFIXES: tuple[str, ...] = (
     ".bc!",
 )
 SPARSE_HEADER_PROBE_BYTES = 0x208  # 520 bytes
+_SPARSE_ZERO_PROBE = b"\x00" * SPARSE_HEADER_PROBE_BYTES
 
 # Ordered list of binary magics scanned via C-accelerated bytes.find()
 _SEARCH_MAGICS: tuple[tuple[bytes, str], ...] = (
@@ -208,6 +217,8 @@ _SAFE_SENTINEL_LABELS: frozenset[str] = frozenset(
 )
 _HEX_HASH_RE = re.compile(r"^(?:0[xX])?([0-9a-fA-F]+)$")
 _SIZE_SUFFIX_RE = re.compile(r"^\s*(\d+)\s*([kKmMgG](?:i?[bB])?|[bB])?\s*$")
+_PATH_SEP_RE = re.compile(r"[/\\]+")
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 
 
 # ---------------------------------------------------------------------------
@@ -315,29 +326,44 @@ def _sensitive_host_paths(extra_paths: Sequence[Path | str] = ()) -> list[str]:
     return variants
 
 
-def _compile_host_prefix_patterns(
-    extra_paths: Sequence[Path | str] = (),
-) -> list[re.Pattern[str]]:
+@lru_cache(maxsize=64)
+def _compile_host_prefix_patterns_cached(
+    prefixes: tuple[str, ...],
+) -> tuple[re.Pattern[str], ...]:
     patterns: list[re.Pattern[str]] = []
-    for host_prefix in _sensitive_host_paths(extra_paths):
-        flags = re.IGNORECASE if (os.name == "nt" or re.match(r"^[A-Za-z]:", host_prefix)) else 0
+    is_nt = os.name == "nt"
+    for host_prefix in prefixes:
+        flags = re.IGNORECASE if (is_nt or _DRIVE_PREFIX_RE.match(host_prefix)) else 0
         patterns.append(
             re.compile(
                 rf"{re.escape(host_prefix)}(?:[\\/](?:[^\s\"'<>|,;()\[\]:]+(?: +[^\s\"'<>|,;()\[\]:]+)*(?=[\\/])[\\/])*[^\s\"'<>|,;()\[\]:]*)?",
                 flags,
             )
         )
-    return patterns
+    return tuple(patterns)
 
 
-def _compile_username_patterns() -> list[re.Pattern[str]]:
-    return [
+def _compile_host_prefix_patterns(
+    extra_paths: Sequence[Path | str] = (),
+) -> tuple[re.Pattern[str], ...]:
+    return _compile_host_prefix_patterns_cached(tuple(_sensitive_host_paths(extra_paths)))
+
+
+@lru_cache(maxsize=32)
+def _compile_username_patterns_cached(
+    usernames: tuple[str, ...],
+) -> tuple[re.Pattern[str], ...]:
+    return tuple(
         re.compile(
             rf"(?<![A-Za-z0-9]){re.escape(username)}(?![A-Za-z0-9])",
             re.IGNORECASE,
         )
-        for username in _current_usernames()
-    ]
+        for username in usernames
+    )
+
+
+def _compile_username_patterns() -> tuple[re.Pattern[str], ...]:
+    return _compile_username_patterns_cached(tuple(_current_usernames()))
 
 
 def _sanitize_text_with_patterns(
@@ -372,11 +398,11 @@ def _scrub_sensitive_text(text: str) -> str:
     return sanitize_text(text)
 
 
-def sanitize_json_payload(value: Any, *, extra_paths: Sequence[Path | str] = ()) -> Any:
-    """Recursively sanitize every string value in a JSON payload before serialization."""
-    prefix_patterns = _compile_host_prefix_patterns(extra_paths)
-    username_patterns = _compile_username_patterns()
-
+def _sanitize_json_payload_with_patterns(
+    value: Any,
+    prefix_patterns: Sequence[re.Pattern[str]],
+    username_patterns: Sequence[re.Pattern[str]],
+) -> Any:
     def _walk(node: Any) -> Any:
         if isinstance(node, str):
             return _sanitize_text_with_patterns(node, prefix_patterns, username_patterns)
@@ -391,8 +417,20 @@ def sanitize_json_payload(value: Any, *, extra_paths: Sequence[Path | str] = ())
     return _walk(value)
 
 
-def sanitize_source_label(source: str | Path | None) -> str:
-    """Return a strictly sanitized basename-only label (no host paths or usernames)."""
+def sanitize_json_payload(value: Any, *, extra_paths: Sequence[Path | str] = ()) -> Any:
+    """Recursively sanitize every string value in a JSON payload before serialization."""
+    return _sanitize_json_payload_with_patterns(
+        value,
+        _compile_host_prefix_patterns(extra_paths),
+        _compile_username_patterns(),
+    )
+
+
+def _sanitize_source_label_with_patterns(
+    source: str | Path | None,
+    prefix_patterns: Sequence[re.Pattern[str]],
+    username_patterns: Sequence[re.Pattern[str]],
+) -> str:
     if source is None:
         return "<memory>"
     raw = str(source).strip()
@@ -403,29 +441,70 @@ def sanitize_source_label(source: str | Path | None) -> str:
     stripped = raw.rstrip("/\\")
     if not stripped:
         return "<unknown>"
-    parts = re.split(r"[/\\]+", stripped)
+    parts = _PATH_SEP_RE.split(stripped)
     base = parts[-1]
     if not base or (len(base) == 2 and base[1] == ":"):
         return "<unknown>"
-    return _scrub_sensitive_text(base)
+    return _sanitize_text_with_patterns(base, prefix_patterns, username_patterns)
 
 
-def sanitize_relative_path(path: Path, base_dir: Path | None) -> str:
-    """Return a strictly sanitized POSIX relative path under `base_dir` or basename."""
+def sanitize_source_label(source: str | Path | None) -> str:
+    """Return a strictly sanitized basename-only label (no host paths or usernames)."""
+    if source is None:
+        return "<memory>"
+    raw = str(source).strip()
+    if not raw:
+        return "<unknown>"
+    if raw in _SAFE_SENTINEL_LABELS:
+        return raw
+    return _sanitize_source_label_with_patterns(
+        raw,
+        _compile_host_prefix_patterns(),
+        _compile_username_patterns(),
+    )
+
+
+def _sanitize_relative_path_fast(
+    path: Path,
+    base_dir: Path | None,
+    *,
+    resolved_base_dir: Path | None = None,
+    prefix_patterns: Sequence[re.Pattern[str]] | None = None,
+    username_patterns: Sequence[re.Pattern[str]] | None = None,
+) -> str:
     if base_dir is not None:
         rel: Path | None = None
-        try:
-            rel = path.resolve().relative_to(base_dir.resolve())
-        except (ValueError, OSError):
+        if ".." not in path.parts:
             try:
                 rel = path.relative_to(base_dir)
             except ValueError:
                 rel = None
+        if rel is None:
+            try:
+                base_resolved = (
+                    resolved_base_dir if resolved_base_dir is not None else base_dir.resolve()
+                )
+                rel = path.resolve().relative_to(base_resolved)
+            except (ValueError, OSError):
+                try:
+                    rel = path.relative_to(base_dir)
+                except ValueError:
+                    rel = None
         if rel is not None:
             parts = [p for p in rel.parts if p not in ("", ".", "..")]
             if parts and not (len(parts[0]) == 2 and parts[0][1] == ":"):
-                return _scrub_sensitive_text("/".join(parts))
+                joined = "/".join(parts)
+                if prefix_patterns is not None and username_patterns is not None:
+                    return _sanitize_text_with_patterns(joined, prefix_patterns, username_patterns)
+                return _scrub_sensitive_text(joined)
+    if prefix_patterns is not None and username_patterns is not None:
+        return _sanitize_source_label_with_patterns(path, prefix_patterns, username_patterns)
     return sanitize_source_label(path)
+
+
+def sanitize_relative_path(path: Path, base_dir: Path | None) -> str:
+    """Return a strictly sanitized POSIX relative path under `base_dir` or basename."""
+    return _sanitize_relative_path_fast(path, base_dir)
 
 
 def sanitize_error_message(source: str | Path, exc: BaseException) -> str:
@@ -780,9 +859,29 @@ class DirectoryScanReport:
     stage_breakdown: dict[str, dict[str, Any]] = field(default_factory=dict)
     discovered_hashes: tuple[str, ...] = field(default_factory=tuple)
 
-    def to_dict(self) -> dict[str, Any]:
-        sorted_files = sorted(self.files, key=canonical_file_sort_key)
-        sorted_skipped = sorted(self.skipped_incomplete, key=canonical_skipped_sort_key)
+    def _to_dict_with_extra_paths(
+        self, extra_paths: Sequence[Path | str] = ()
+    ) -> dict[str, Any]:
+        prefix_patterns = _compile_host_prefix_patterns(extra_paths)
+        username_patterns = _compile_username_patterns()
+
+        def _scrub(text: str) -> str:
+            return _sanitize_text_with_patterns(text, prefix_patterns, username_patterns)
+
+        def _file_key(result: FileScanResult) -> tuple[Any, ...]:
+            return (
+                _scrub(result.path),
+                result.file_size,
+                result.bytes_scanned,
+                _scrub(result.error) if result.error is not None else "",
+                _scrub(result.skipped_reason) if result.skipped_reason is not None else "",
+            )
+
+        def _skip_key(entry: SkippedFile) -> tuple[Any, ...]:
+            return (_scrub(entry.path), entry.file_size, _scrub(entry.reason))
+
+        sorted_files = sorted(self.files, key=_file_key)
+        sorted_skipped = sorted(self.skipped_incomplete, key=_skip_key)
         sorted_stage_hints = dict(sorted(self.stage_hint_counts.items()))
         stage_breakdown = (
             {
@@ -803,7 +902,7 @@ class DirectoryScanReport:
         )
         payload = {
             "schema_version": self.schema_version,
-            "target": _scrub_sensitive_text(self.target_label),
+            "target": _scrub(self.target_label),
             "target_kind": self.target_kind,
             "max_bytes_per_file": self.max_bytes_per_file,
             "skip_incomplete": self.skip_incomplete,
@@ -824,7 +923,10 @@ class DirectoryScanReport:
             "files": [entry.to_dict() for entry in sorted_files],
             "skipped_incomplete": [entry.to_dict() for entry in sorted_skipped],
         }
-        return sanitize_json_payload(payload)
+        return _sanitize_json_payload_with_patterns(payload, prefix_patterns, username_patterns)
+
+    def to_dict(self) -> dict[str, Any]:
+        return self._to_dict_with_extra_paths()
 
 
 # ---------------------------------------------------------------------------
@@ -832,8 +934,14 @@ class DirectoryScanReport:
 # ---------------------------------------------------------------------------
 
 
-def _is_printable_fourcc(raw: bytes) -> bool:
-    return len(raw) == 4 and all(0x20 <= b <= 0x7E for b in raw)
+def _is_printable_fourcc(raw: bytes | memoryview) -> bool:
+    return (
+        len(raw) == 4
+        and 0x20 <= raw[0] <= 0x7E
+        and 0x20 <= raw[1] <= 0x7E
+        and 0x20 <= raw[2] <= 0x7E
+        and 0x20 <= raw[3] <= 0x7E
+    )
 
 
 def _decode_dxil_program_header(payload: bytes | memoryview) -> tuple[str | None, str | None, bool]:
@@ -841,7 +949,7 @@ def _decode_dxil_program_header(payload: bytes | memoryview) -> tuple[str | None
     if len(payload) < DXIL_PROGRAM_HEADER_BYTES:
         return None, None, False
     program_version, _size_u32, _dxil_magic, _dxil_ver, bitcode_offset, bitcode_size = (
-        struct.unpack_from("<6I", payload, 0)
+        _DXIL_PROGRAM_HEADER_STRUCT.unpack_from(payload, 0)
     )
     kind_raw = (program_version >> 16) & 0xFFFF
     sm_major = (program_version >> 4) & 0xF
@@ -855,7 +963,7 @@ def _decode_dxil_program_header(payload: bytes | memoryview) -> tuple[str | None
         bitcode_size >= 4
         and bc_start + 4 <= len(payload)
         and bc_start + bitcode_size <= len(payload)
-        and bytes(payload[bc_start : bc_start + 4]) == LLVM_BITCODE_MAGIC
+        and payload[bc_start : bc_start + 4] == LLVM_BITCODE_MAGIC
     )
     return shader_kind, shader_model, has_llvm
 
@@ -864,7 +972,7 @@ def _decode_legacy_shader_header(payload: bytes | memoryview) -> tuple[str | Non
     """Decode `(shader_kind, shader_model)` from a legacy `SHEX`/`SHDR` chunk payload."""
     if len(payload) < 8:
         return None, None
-    version_token, _dword_count = struct.unpack_from("<2I", payload, 0)
+    version_token, _dword_count = _LEGACY_SHADER_HEADER_STRUCT.unpack_from(payload, 0)
     kind_raw = (version_token >> 16) & 0xFFFF
     sm_major = (version_token >> 4) & 0xF
     sm_minor = version_token & 0xF
@@ -885,7 +993,7 @@ def _decode_rdef_shader_model(payload: bytes | memoryview) -> str | None:
 
 
 def _validate_dxbc_at(
-    buf: bytes,
+    buf: bytes | bytearray | memoryview,
     rel_offset: int,
     abs_offset: int,
     file_size: int | None,
@@ -919,7 +1027,7 @@ def _validate_dxbc_at(
     if rel_offset + table_end > buf_len:
         return None
 
-    offsets = struct.unpack_from(f"<{chunk_count}I", buf, rel_offset + DXBC_HEADER_BYTES)
+    offsets = _DXBC_OFFSET_TABLE_STRUCTS[chunk_count].unpack_from(buf, rel_offset + DXBC_HEADER_BYTES)
 
     # Every chunk offset must fall after the offset table and leave room for the 8-byte header.
     seen_chunk_offsets: set[int] = set()
@@ -930,6 +1038,7 @@ def _validate_dxbc_at(
             return None
         seen_chunk_offsets.add(off)
 
+    mv = buf if isinstance(buf, memoryview) else memoryview(buf)
     chunk_tags: list[str] = []
     known_tag_count = 0
     readable_chunks = 0
@@ -945,7 +1054,7 @@ def _validate_dxbc_at(
         chunk_pos = rel_offset + off
         if chunk_pos + DXBC_CHUNK_HEADER_BYTES > buf_len:
             continue
-        fourcc_bytes, chunk_size = DXBC_CHUNK_HEADER_STRUCT.unpack_from(buf, chunk_pos)
+        fourcc_bytes, chunk_size = DXBC_CHUNK_HEADER_STRUCT.unpack_from(mv, chunk_pos)
         if not _is_printable_fourcc(fourcc_bytes):
             return None
         if off + DXBC_CHUNK_HEADER_BYTES + chunk_size > total_size:
@@ -957,16 +1066,22 @@ def _validate_dxbc_at(
         if tag in KNOWN_DXBC_FOURCCS:
             known_tag_count += 1
 
-        payload_start = chunk_pos + DXBC_CHUNK_HEADER_BYTES
-        payload_avail_end = min(payload_start + chunk_size, buf_len)
-        payload = buf[payload_start:payload_avail_end]
-
         if tag == "DXIL" and dxil_kind is None:
-            dxil_kind, dxil_sm, has_llvm_bc = _decode_dxil_program_header(payload)
+            payload_start = chunk_pos + DXBC_CHUNK_HEADER_BYTES
+            payload_avail_end = min(payload_start + chunk_size, buf_len)
+            dxil_kind, dxil_sm, has_llvm_bc = _decode_dxil_program_header(
+                mv[payload_start:payload_avail_end]
+            )
         elif tag in ("SHEX", "SHDR") and legacy_kind is None:
-            legacy_kind, legacy_sm = _decode_legacy_shader_header(payload)
+            payload_start = chunk_pos + DXBC_CHUNK_HEADER_BYTES
+            payload_avail_end = min(payload_start + chunk_size, buf_len)
+            legacy_kind, legacy_sm = _decode_legacy_shader_header(
+                mv[payload_start:payload_avail_end]
+            )
         elif tag == "RDEF" and rdef_sm is None:
-            rdef_sm = _decode_rdef_shader_model(payload)
+            payload_start = chunk_pos + DXBC_CHUNK_HEADER_BYTES
+            payload_avail_end = min(payload_start + chunk_size, buf_len)
+            rdef_sm = _decode_rdef_shader_model(mv[payload_start:payload_avail_end])
 
     # Require at least one structurally verified, recognized DXBC/DXIL FourCC tag.
     if readable_chunks == 0 or known_tag_count == 0:
@@ -997,12 +1112,12 @@ def _validate_dxbc_at(
         chunks=tuple(chunk_tags),
         has_llvm_bitcode=has_llvm_bc if container_format == "DXIL_SM6" else None,
         confidence="validated",
-        shader_hash=format_shader_hash(fnv1a_64(buf[rel_offset : rel_offset + table_end])),
+        shader_hash=format_shader_hash(fnv1a_64(mv[rel_offset : rel_offset + table_end])),
     )
 
 
 def _validate_spirv_at(
-    buf: bytes,
+    buf: bytes | bytearray | memoryview,
     rel_offset: int,
     abs_offset: int,
     endian: str,
@@ -1012,8 +1127,9 @@ def _validate_spirv_at(
     if rel_offset + SPIRV_HEADER_BYTES > buf_len:
         return None
 
-    header_struct = SPIRV_HEADER_LE if endian == "little" else SPIRV_HEADER_BE
-    word_struct = struct.Struct("<I" if endian == "little" else ">I")
+    is_little = endian == "little"
+    header_struct = SPIRV_HEADER_LE if is_little else SPIRV_HEADER_BE
+    word_struct = _U32_LE_STRUCT if is_little else _U32_BE_STRUCT
 
     magic, version, _generator, bound, schema = header_struct.unpack_from(buf, rel_offset)
     if magic != 0x07230203:
@@ -1056,6 +1172,7 @@ def _validate_spirv_at(
             break
         cursor = next_cursor
 
+    mv = buf if isinstance(buf, memoryview) else memoryview(buf)
     return ShaderHit(
         format="SPIRV",
         offset=abs_offset,
@@ -1066,13 +1183,13 @@ def _validate_spirv_at(
         spirv_bound=bound,
         confidence="validated",
         shader_hash=format_shader_hash(
-            fnv1a_64(buf[rel_offset : rel_offset + SPIRV_HEADER_BYTES])
+            fnv1a_64(mv[rel_offset : rel_offset + SPIRV_HEADER_BYTES])
         ),
     )
 
 
 def _validate_wgpk_at(
-    buf: bytes,
+    buf: bytes | bytearray | memoryview,
     rel_offset: int,
     abs_offset: int,
     file_size: int | None,
@@ -1098,6 +1215,7 @@ def _validate_wgpk_at(
         # Empty WGPK packs must have zero flags to prevent false positives on random noise.
         if flags != 0:
             return None
+        mv = buf if isinstance(buf, memoryview) else memoryview(buf)
         return ShaderHit(
             format="WGPK",
             offset=abs_offset,
@@ -1108,7 +1226,7 @@ def _validate_wgpk_at(
             wgpk_stage_counts=dict(sorted(stage_counts.items())),
             confidence="validated",
             shader_hash=format_shader_hash(
-                fnv1a_64(buf[rel_offset : rel_offset + WGPK_HEADER_BYTES])
+                fnv1a_64(mv[rel_offset : rel_offset + WGPK_HEADER_BYTES])
             ),
             wgpk_shader_hashes=(),
         )
@@ -1152,9 +1270,12 @@ def _validate_wgpk_at(
     # Reject overlapping non-empty payload ranges (matching inspect_wgsl_pack.py).
     if len(non_empty_ranges) > 1:
         non_empty_ranges.sort()
-        for prev, curr in zip(non_empty_ranges, non_empty_ranges[1:]):
-            if curr[0] < prev[1]:
+        it = iter(non_empty_ranges)
+        prev_end = next(it)[1]
+        for curr_start, curr_end in it:
+            if curr_start < prev_end:
                 return None
+            prev_end = curr_end
 
     stage_hints = tuple(name for name in ("vertex", "fragment", "compute") if stage_counts[name] > 0)
     known_size = max_end if inspected == entry_count else None
@@ -1179,7 +1300,7 @@ def _validate_wgpk_at(
 
 
 def _validate_rage_at(
-    buf: bytes,
+    buf: bytes | bytearray | memoryview,
     rel_offset: int,
     abs_offset: int,
     magic: bytes,
@@ -1193,17 +1314,21 @@ def _validate_rage_at(
     # When embedded at an arbitrary offset inside binary blobs, verify plausible header bytes
     # right after the magic to suppress accidental 4-byte collisions in multi-GB archives.
     if abs_offset > 0 and extension_hint != "fxc":
-        tail4 = buf[rel_offset + 4 : rel_offset + 8]
-        val_le = struct.unpack("<I", tail4)[0]
-        val_be = struct.unpack(">I", tail4)[0]
-        is_ascii = all(0x20 <= b <= 0x7E for b in tail4)
-        if (
-            val_le > RAGE_MAX_EMBEDDED_HEADER_WORD
-            and val_be > RAGE_MAX_EMBEDDED_HEADER_WORD
-            and not is_ascii
-        ):
-            return None
+        tail_off = rel_offset + 4
+        val_le = _U32_LE_STRUCT.unpack_from(buf, tail_off)[0]
+        if val_le > RAGE_MAX_EMBEDDED_HEADER_WORD:
+            val_be = _U32_BE_STRUCT.unpack_from(buf, tail_off)[0]
+            if val_be > RAGE_MAX_EMBEDDED_HEADER_WORD:
+                is_ascii = (
+                    0x20 <= buf[tail_off] <= 0x7E
+                    and 0x20 <= buf[tail_off + 1] <= 0x7E
+                    and 0x20 <= buf[tail_off + 2] <= 0x7E
+                    and 0x20 <= buf[tail_off + 3] <= 0x7E
+                )
+                if not is_ascii:
+                    return None
 
+    mv = buf if isinstance(buf, memoryview) else memoryview(buf)
     fmt = "RAGE_RGSH" if magic == RAGE_RGSH_MAGIC else "RAGE_FXC"
     return ShaderHit(
         format=fmt,
@@ -1211,7 +1336,7 @@ def _validate_rage_at(
         size=None,
         confidence="validated",
         shader_hash=format_shader_hash(
-            fnv1a_64(buf[rel_offset : rel_offset + RAGE_MIN_HEADER_BYTES])
+            fnv1a_64(mv[rel_offset : rel_offset + RAGE_MIN_HEADER_BYTES])
         ),
     )
 
@@ -1222,7 +1347,7 @@ def _validate_rage_at(
 
 
 def _scan_window(
-    window: bytes,
+    window: bytes | bytearray,
     *,
     window_file_offset: int,
     scan_limit: int,
@@ -1231,24 +1356,41 @@ def _scan_window(
     seen: set[tuple[int, str]],
     max_hits: int | None,
     hits: list[ShaderHit],
+    window_mv: memoryview | None = None,
+    window_start: int = 0,
+    window_end: int | None = None,
 ) -> None:
-    """Scan `[0 .. scan_limit)` of `window` for validated shader containers."""
-    if scan_limit <= 0 or not window:
+    """Scan `[0 .. scan_limit)` of `window[window_start:window_end]` for validated shader containers."""
+    buf_end = len(window) if window_end is None else window_end
+    if scan_limit <= 0 or window_start >= buf_end:
         return
     if max_hits is not None and len(hits) >= max_hits:
         return
 
+    search_limit = window_start + scan_limit
     candidates: list[tuple[int, str]] = []
+    find_fn = window.find
     for magic, kind in _SEARCH_MAGICS:
-        pos = window.find(magic, 0, scan_limit + len(magic) - 1)
-        while pos != -1 and pos < scan_limit:
-            candidates.append((pos, kind))
-            pos = window.find(magic, pos + 1, scan_limit + len(magic) - 1)
+        end_bound = search_limit + len(magic) - 1
+        if end_bound > buf_end:
+            end_bound = buf_end
+        pos = find_fn(magic, window_start, end_bound)
+        while pos != -1 and pos < search_limit:
+            candidates.append((pos - window_start, kind))
+            pos = find_fn(magic, pos + 1, end_bound)
 
     if not candidates:
         return
 
-    candidates.sort(key=lambda item: (item[0], item[1]))
+    if len(candidates) > 1:
+        candidates.sort(key=lambda item: (item[0], item[1]))
+
+    base_mv = window_mv if window_mv is not None else memoryview(window)
+    view_slice = (
+        base_mv
+        if (window_start == 0 and buf_end == len(base_mv))
+        else base_mv[window_start:buf_end]
+    )
 
     for rel_offset, kind in candidates:
         if max_hits is not None and len(hits) >= max_hits:
@@ -1257,17 +1399,17 @@ def _scan_window(
         hit: ShaderHit | None = None
 
         if kind == "dxbc":
-            hit = _validate_dxbc_at(window, rel_offset, abs_offset, file_size)
+            hit = _validate_dxbc_at(view_slice, rel_offset, abs_offset, file_size)
         elif kind == "spirv_le":
-            hit = _validate_spirv_at(window, rel_offset, abs_offset, "little")
+            hit = _validate_spirv_at(view_slice, rel_offset, abs_offset, "little")
         elif kind == "spirv_be":
-            hit = _validate_spirv_at(window, rel_offset, abs_offset, "big")
+            hit = _validate_spirv_at(view_slice, rel_offset, abs_offset, "big")
         elif kind == "wgpk":
-            hit = _validate_wgpk_at(window, rel_offset, abs_offset, file_size)
+            hit = _validate_wgpk_at(view_slice, rel_offset, abs_offset, file_size)
         elif kind == "rage_rgsh":
-            hit = _validate_rage_at(window, rel_offset, abs_offset, RAGE_RGSH_MAGIC, extension_hint)
+            hit = _validate_rage_at(view_slice, rel_offset, abs_offset, RAGE_RGSH_MAGIC, extension_hint)
         elif kind == "rage_fxc":
-            hit = _validate_rage_at(window, rel_offset, abs_offset, RAGE_FXC_MAGIC, extension_hint)
+            hit = _validate_rage_at(view_slice, rel_offset, abs_offset, RAGE_FXC_MAGIC, extension_hint)
 
         if hit is not None:
             key = (hit.offset, hit.format)
@@ -1315,53 +1457,97 @@ def scan_bytes(
     if limit == 0:
         return hits
 
-    tail = b""
-    window_file_offset = 0
-    cursor = 0
+    if isinstance(data, (bytes, bytearray)):
+        # Zero-copy sliding window directly over `data` using C-accelerated `.find()` + `memoryview`.
+        window_file_offset = 0
+        cursor = 0
+        while cursor < limit:
+            end = min(cursor + chunk_size, limit)
+            cursor = end
+            is_final = cursor >= limit
+            window_len = end - window_file_offset
+            scan_limit = window_len if is_final else max(0, window_len - overlap)
 
-    while cursor < limit:
-        end = min(cursor + chunk_size, limit)
-        chunk = bytes(view[cursor:end])
-        cursor = end
-        is_final = cursor >= limit
+            _scan_window(
+                data,
+                window_file_offset=window_file_offset,
+                scan_limit=scan_limit,
+                file_size=effective_file_size,
+                extension_hint=extension_hint,
+                seen=seen,
+                max_hits=max_hits,
+                hits=hits,
+                window_mv=view,
+                window_start=window_file_offset,
+                window_end=end,
+            )
 
-        window = tail + chunk if tail else chunk
-        if is_final:
-            scan_limit = len(window)
-        else:
-            scan_limit = max(0, len(window) - overlap)
+            if is_final or (max_hits is not None and len(hits) >= max_hits):
+                break
 
-        _scan_window(
-            window,
-            window_file_offset=window_file_offset,
-            scan_limit=scan_limit,
-            file_size=effective_file_size,
-            extension_hint=extension_hint,
-            seen=seen,
-            max_hits=max_hits,
-            hits=hits,
-        )
+            if overlap > 0:
+                window_file_offset += scan_limit
+            else:
+                window_file_offset = end
+    else:
+        # Generic memoryview: reuse a single bounded bytearray buffer across chunks.
+        buf_cap = min(limit, chunk_size) if limit <= chunk_size else (chunk_size + overlap)
+        buf = bytearray(buf_cap)
+        buf_mv = memoryview(buf)
+        try:
+            tail_len = 0
+            window_file_offset = 0
+            cursor = 0
+            while cursor < limit:
+                end = min(cursor + chunk_size, limit)
+                n = end - cursor
+                buf_mv[tail_len : tail_len + n] = view[cursor:end]
+                cursor = end
+                is_final = cursor >= limit
+                window_len = tail_len + n
+                scan_limit = window_len if is_final else max(0, window_len - overlap)
 
-        if is_final or (max_hits is not None and len(hits) >= max_hits):
-            break
+                _scan_window(
+                    buf,
+                    window_file_offset=window_file_offset,
+                    scan_limit=scan_limit,
+                    file_size=effective_file_size,
+                    extension_hint=extension_hint,
+                    seen=seen,
+                    max_hits=max_hits,
+                    hits=hits,
+                    window_mv=buf_mv,
+                    window_start=0,
+                    window_end=window_len,
+                )
 
-        if overlap > 0:
-            tail = window[scan_limit:]
-            window_file_offset += scan_limit
-        else:
-            tail = b""
-            window_file_offset += len(window)
+                if is_final or (max_hits is not None and len(hits) >= max_hits):
+                    break
+
+                if overlap > 0:
+                    new_tail_len = window_len - scan_limit
+                    if new_tail_len > 0:
+                        buf[:new_tail_len] = buf[scan_limit:window_len]
+                    tail_len = new_tail_len
+                    window_file_offset += scan_limit
+                else:
+                    tail_len = 0
+                    window_file_offset += window_len
+        finally:
+            buf_mv.release()
 
     hits.sort(key=canonical_hit_sort_key)
     return hits
 
 
+def _has_incomplete_suffix(name_lower: str) -> bool:
+    return name_lower.endswith(INCOMPLETE_SUFFIXES)
+
+
 def check_incomplete_file(path: Path) -> str | None:
     """Return an incomplete-download reason code if `path` looks partial/unallocated, else None."""
-    name_lower = path.name.lower()
-    for suffix in INCOMPLETE_SUFFIXES:
-        if name_lower.endswith(suffix):
-            return "temp_suffix"
+    if _has_incomplete_suffix(path.name.lower()):
+        return "temp_suffix"
     try:
         st = path.stat()
     except OSError:
@@ -1372,11 +1558,22 @@ def check_incomplete_file(path: Path) -> str | None:
         try:
             with path.open("rb") as fp:
                 probe = fp.read(SPARSE_HEADER_PROBE_BYTES)
-            if len(probe) == SPARSE_HEADER_PROBE_BYTES and not any(probe):
+            if len(probe) == SPARSE_HEADER_PROBE_BYTES and probe == _SPARSE_ZERO_PROBE:
                 return "sparse_zero_header"
         except OSError:
             return None
     return None
+
+
+def _readinto_full(fp: BinaryIO, mv: memoryview, offset: int, count: int) -> int:
+    """Read up to `count` bytes into `mv[offset : offset + count]` until full or EOF."""
+    got = 0
+    while got < count:
+        n = fp.readinto(mv[offset + got : offset + count])  # type: ignore[attr-defined]
+        if not n:
+            break
+        got += n
+    return got
 
 
 def scan_file(
@@ -1388,6 +1585,7 @@ def scan_file(
     overlap: int = DEFAULT_OVERLAP_BYTES,
     skip_incomplete: bool = False,
     max_hits: int | None = None,
+    _rel_label: str | None = None,
 ) -> FileScanResult:
     """Stream-scan a single file on disk in bounded memory (`chunk_size + overlap`)."""
     file_path = Path(path)
@@ -1395,13 +1593,23 @@ def scan_file(
         raise ValueError(f"max_bytes must be a positive integer or None, got {max_bytes!r}")
 
     chunk_size, overlap = _validate_chunk_params(chunk_size, overlap)
-    rel_label = sanitize_relative_path(file_path, base_dir)
-    extension_hint = "fxc" if file_path.name.lower().endswith(".fxc") else None
+    rel_label = _rel_label if _rel_label is not None else sanitize_relative_path(file_path, base_dir)
+    name_lower = file_path.name.lower()
+    extension_hint = "fxc" if name_lower.endswith(".fxc") else None
 
     try:
         st = file_path.stat()
         file_size = st.st_size
     except OSError as exc:
+        if skip_incomplete and _has_incomplete_suffix(name_lower):
+            return FileScanResult(
+                path=rel_label,
+                file_size=0,
+                bytes_scanned=0,
+                truncated=False,
+                extension_hint=extension_hint,
+                skipped_reason="temp_suffix",
+            )
         return FileScanResult(
             path=rel_label,
             file_size=0,
@@ -1412,70 +1620,181 @@ def scan_file(
         )
 
     if skip_incomplete:
-        incomplete_reason = check_incomplete_file(file_path)
-        if incomplete_reason is not None:
+        if _has_incomplete_suffix(name_lower):
             return FileScanResult(
                 path=rel_label,
                 file_size=file_size,
                 bytes_scanned=0,
                 truncated=False,
                 extension_hint=extension_hint,
-                skipped_reason=incomplete_reason,
+                skipped_reason="temp_suffix",
+            )
+        if file_size == 0:
+            return FileScanResult(
+                path=rel_label,
+                file_size=0,
+                bytes_scanned=0,
+                truncated=False,
+                extension_hint=extension_hint,
+                skipped_reason="empty_file",
             )
 
     hits: list[ShaderHit] = []
     seen: set[tuple[int, str]] = set()
     bytes_scanned = 0
-    tail = b""
     window_file_offset = 0
+    need_sparse_check = skip_incomplete and file_size >= SPARSE_HEADER_PROBE_BYTES
 
     try:
         with file_path.open("rb") as fp:
-            while True:
-                if max_bytes is not None:
-                    remaining = max_bytes - bytes_scanned
-                    if remaining <= 0:
-                        break
-                    to_read = min(chunk_size, remaining)
-                else:
-                    to_read = chunk_size
+            if need_sparse_check and max_bytes is not None and max_bytes < SPARSE_HEADER_PROBE_BYTES:
+                probe = fp.read(SPARSE_HEADER_PROBE_BYTES)
+                if len(probe) == SPARSE_HEADER_PROBE_BYTES and probe == _SPARSE_ZERO_PROBE:
+                    return FileScanResult(
+                        path=rel_label,
+                        file_size=file_size,
+                        bytes_scanned=0,
+                        truncated=False,
+                        extension_hint=extension_hint,
+                        skipped_reason="sparse_zero_header",
+                    )
+                chunk = probe[:max_bytes]
+                bytes_scanned = len(chunk)
+                if chunk:
+                    _scan_window(
+                        chunk,
+                        window_file_offset=0,
+                        scan_limit=bytes_scanned,
+                        file_size=file_size,
+                        extension_hint=extension_hint,
+                        seen=seen,
+                        max_hits=max_hits,
+                        hits=hits,
+                    )
+                single_chunk_limit = -1
+            else:
+                single_chunk_limit = chunk_size if max_bytes is None else min(chunk_size, max_bytes)
+            if single_chunk_limit >= 0 and 0 < file_size <= single_chunk_limit:
+                # Small-file fast path: single exact-size read, zero 4 MiB buffer allocation.
+                chunk = fp.read(single_chunk_limit)
+                bytes_scanned = len(chunk)
+                if (
+                    need_sparse_check
+                    and bytes_scanned >= SPARSE_HEADER_PROBE_BYTES
+                    and chunk[:SPARSE_HEADER_PROBE_BYTES] == _SPARSE_ZERO_PROBE
+                ):
+                    return FileScanResult(
+                        path=rel_label,
+                        file_size=file_size,
+                        bytes_scanned=0,
+                        truncated=False,
+                        extension_hint=extension_hint,
+                        skipped_reason="sparse_zero_header",
+                    )
+                if chunk:
+                    _scan_window(
+                        chunk,
+                        window_file_offset=0,
+                        scan_limit=bytes_scanned,
+                        file_size=file_size,
+                        extension_hint=extension_hint,
+                        seen=seen,
+                        max_hits=max_hits,
+                        hits=hits,
+                    )
+            elif single_chunk_limit >= 0:
+                # Streaming bounded path: reuse one preallocated bytearray across all chunks.
+                buf = bytearray(chunk_size + overlap)
+                buf_mv = memoryview(buf)
+                tail_len = 0
+                sparse_probe_checked = not need_sparse_check
+                sparse_probe_accum = bytearray() if need_sparse_check and chunk_size < SPARSE_HEADER_PROBE_BYTES else None
+                try:
+                    while True:
+                        if max_bytes is not None:
+                            remaining = max_bytes - bytes_scanned
+                            if remaining <= 0:
+                                break
+                            to_read = min(chunk_size, remaining)
+                        else:
+                            to_read = chunk_size
 
-                chunk = fp.read(to_read)
-                bytes_scanned += len(chunk)
+                        got = _readinto_full(fp, buf_mv, tail_len, to_read)
+                        bytes_scanned += got
 
-                reached_limit = max_bytes is not None and bytes_scanned >= max_bytes
-                eof = len(chunk) < to_read
-                is_final = eof or reached_limit
+                        if not sparse_probe_checked:
+                            if sparse_probe_accum is None:
+                                sparse_probe_checked = True
+                                if (
+                                    got >= SPARSE_HEADER_PROBE_BYTES
+                                    and buf_mv[:SPARSE_HEADER_PROBE_BYTES] == _SPARSE_ZERO_PROBE
+                                ):
+                                    return FileScanResult(
+                                        path=rel_label,
+                                        file_size=file_size,
+                                        bytes_scanned=0,
+                                        truncated=False,
+                                        extension_hint=extension_hint,
+                                        skipped_reason="sparse_zero_header",
+                                    )
+                            else:
+                                need_more = SPARSE_HEADER_PROBE_BYTES - len(sparse_probe_accum)
+                                if got > 0:
+                                    sparse_probe_accum.extend(
+                                        buf_mv[tail_len : tail_len + min(got, need_more)]
+                                    )
+                                if len(sparse_probe_accum) >= SPARSE_HEADER_PROBE_BYTES:
+                                    sparse_probe_checked = True
+                                    if sparse_probe_accum == _SPARSE_ZERO_PROBE:
+                                        return FileScanResult(
+                                            path=rel_label,
+                                            file_size=file_size,
+                                            bytes_scanned=0,
+                                            truncated=False,
+                                            extension_hint=extension_hint,
+                                            skipped_reason="sparse_zero_header",
+                                        )
+                                elif got < to_read:
+                                    sparse_probe_checked = True
 
-                window = tail + chunk if tail else chunk
-                if not window:
-                    break
+                        reached_limit = max_bytes is not None and bytes_scanned >= max_bytes
+                        eof = got < to_read
+                        is_final = eof or reached_limit
+                        window_len = tail_len + got
 
-                if is_final:
-                    scan_limit = len(window)
-                else:
-                    scan_limit = max(0, len(window) - overlap)
+                        if window_len == 0:
+                            break
 
-                _scan_window(
-                    window,
-                    window_file_offset=window_file_offset,
-                    scan_limit=scan_limit,
-                    file_size=file_size,
-                    extension_hint=extension_hint,
-                    seen=seen,
-                    max_hits=max_hits,
-                    hits=hits,
-                )
+                        scan_limit = window_len if is_final else max(0, window_len - overlap)
 
-                if is_final or (max_hits is not None and len(hits) >= max_hits):
-                    break
+                        _scan_window(
+                            buf,
+                            window_file_offset=window_file_offset,
+                            scan_limit=scan_limit,
+                            file_size=file_size,
+                            extension_hint=extension_hint,
+                            seen=seen,
+                            max_hits=max_hits,
+                            hits=hits,
+                            window_mv=buf_mv,
+                            window_start=0,
+                            window_end=window_len,
+                        )
 
-                if overlap > 0:
-                    tail = window[scan_limit:]
-                    window_file_offset += scan_limit
-                else:
-                    tail = b""
-                    window_file_offset += len(window)
+                        if is_final or (max_hits is not None and len(hits) >= max_hits):
+                            break
+
+                        if overlap > 0:
+                            new_tail_len = window_len - scan_limit
+                            if new_tail_len > 0:
+                                buf[:new_tail_len] = buf[scan_limit:window_len]
+                            tail_len = new_tail_len
+                            window_file_offset += scan_limit
+                        else:
+                            tail_len = 0
+                            window_file_offset += window_len
+                finally:
+                    buf_mv.release()
     except OSError as exc:
         return FileScanResult(
             path=rel_label,
@@ -1519,6 +1838,12 @@ def _build_report(
     skipped_files: Sequence[SkippedFile],
     include_empty: bool,
 ) -> DirectoryScanReport:
+    prefix_patterns = _compile_host_prefix_patterns()
+    username_patterns = _compile_username_patterns()
+
+    def _scrub(text: str) -> str:
+        return _sanitize_text_with_patterns(text, prefix_patterns, username_patterns)
+
     format_counts: Counter[str] = Counter()
     stage_hint_counts: Counter[str] = Counter()
     dxbc_chunk_counts: Counter[str] = Counter()
@@ -1537,15 +1862,15 @@ def _build_report(
             sorted((_normalize_hit(hit) for hit in raw_res.hits), key=canonical_hit_sort_key)
         )
         res = FileScanResult(
-            path=_scrub_sensitive_text(raw_res.path),
+            path=_scrub(raw_res.path),
             file_size=raw_res.file_size,
             bytes_scanned=raw_res.bytes_scanned,
             truncated=raw_res.truncated,
             hits=sorted_hits,
             extension_hint=raw_res.extension_hint,
-            error=_scrub_sensitive_text(raw_res.error) if raw_res.error is not None else None,
+            error=_scrub(raw_res.error) if raw_res.error is not None else None,
             skipped_reason=(
-                _scrub_sensitive_text(raw_res.skipped_reason)
+                _scrub(raw_res.skipped_reason)
                 if raw_res.skipped_reason is not None
                 else None
             ),
@@ -1573,17 +1898,25 @@ def _build_report(
         if include_empty or target_kind == "file" or res.hits or res.error is not None:
             reported_files.append(res)
 
-    reported_files.sort(key=canonical_file_sort_key)
+    reported_files.sort(
+        key=lambda r: (
+            r.path,
+            r.file_size,
+            r.bytes_scanned,
+            r.error if r.error is not None else "",
+            r.skipped_reason if r.skipped_reason is not None else "",
+        )
+    )
     normalized_skipped = sorted(
         (
             SkippedFile(
-                path=_scrub_sensitive_text(entry.path),
+                path=_scrub(entry.path),
                 file_size=entry.file_size,
-                reason=_scrub_sensitive_text(entry.reason),
+                reason=_scrub(entry.reason),
             )
             for entry in skipped_files
         ),
-        key=canonical_skipped_sort_key,
+        key=lambda e: (e.path, e.file_size, e.reason),
     )
     sorted_stage_hints = dict(sorted(stage_hint_counts.items()))
     stage_breakdown = compute_stage_breakdown(sorted_stage_hints, total_hits=total_hits)
@@ -1591,7 +1924,7 @@ def _build_report(
 
     return DirectoryScanReport(
         schema_version=SCHEMA_VERSION,
-        target_label=_scrub_sensitive_text(target_label),
+        target_label=_scrub(target_label),
         target_kind=target_kind,
         max_bytes_per_file=max_bytes_per_file,
         skip_incomplete=skip_incomplete,
@@ -1638,48 +1971,60 @@ def scan_directory(
         )
     chunk_size, overlap = _validate_chunk_params(chunk_size, overlap)
 
-    label = sanitize_source_label(target_label if target_label is not None else root)
+    prefix_patterns = _compile_host_prefix_patterns()
+    username_patterns = _compile_username_patterns()
+    label = _sanitize_source_label_with_patterns(
+        target_label if target_label is not None else root,
+        prefix_patterns,
+        username_patterns,
+    )
+    try:
+        resolved_root = root.resolve()
+    except OSError:
+        resolved_root = root
 
-    discovered_files: list[Path] = []
+    discovered: list[tuple[str, str, Path]] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames.sort()
         filenames.sort()
         base = Path(dirpath)
         for fname in filenames:
-            discovered_files.append(base / fname)
+            fpath = base / fname
+            rel_label = _sanitize_relative_path_fast(
+                fpath,
+                root,
+                resolved_base_dir=resolved_root,
+                prefix_patterns=prefix_patterns,
+                username_patterns=username_patterns,
+            )
+            discovered.append((rel_label, fpath.as_posix(), fpath))
 
-    discovered_files.sort(key=lambda p: (sanitize_relative_path(p, root), p.as_posix()))
+    discovered.sort(key=lambda item: (item[0], item[1]))
 
     all_results: list[FileScanResult] = []
     skipped_files: list[SkippedFile] = []
 
-    for fpath in discovered_files:
-        if skip_incomplete:
-            reason = check_incomplete_file(fpath)
-            if reason is not None:
-                try:
-                    fsize = fpath.stat().st_size
-                except OSError:
-                    fsize = 0
-                skipped_files.append(
-                    SkippedFile(
-                        path=sanitize_relative_path(fpath, root),
-                        file_size=fsize,
-                        reason=reason,
-                    )
-                )
-                continue
-
+    for rel_label, _posix, fpath in discovered:
         res = scan_file(
             fpath,
             base_dir=root,
             max_bytes=max_bytes_per_file,
             chunk_size=chunk_size,
             overlap=overlap,
-            skip_incomplete=False,
+            skip_incomplete=skip_incomplete,
             max_hits=max_hits_per_file,
+            _rel_label=rel_label,
         )
-        all_results.append(res)
+        if res.skipped_reason is not None:
+            skipped_files.append(
+                SkippedFile(
+                    path=rel_label,
+                    file_size=res.file_size,
+                    reason=res.skipped_reason,
+                )
+            )
+        else:
+            all_results.append(res)
 
     return _build_report(
         target_label=label,
@@ -1718,31 +2063,26 @@ def scan_path(
         )
     if target_path.is_file():
         label = sanitize_source_label(target_label if target_label is not None else target_path)
-        if skip_incomplete:
-            reason = check_incomplete_file(target_path)
-            if reason is not None:
-                try:
-                    fsize = target_path.stat().st_size
-                except OSError:
-                    fsize = 0
-                return _build_report(
-                    target_label=label,
-                    target_kind="file",
-                    max_bytes_per_file=max_bytes_per_file,
-                    skip_incomplete=True,
-                    all_results=(),
-                    skipped_files=(SkippedFile(path=label, file_size=fsize, reason=reason),),
-                    include_empty=include_empty,
-                )
-
         res = scan_file(
             target_path,
             max_bytes=max_bytes_per_file,
             chunk_size=chunk_size,
             overlap=overlap,
-            skip_incomplete=False,
+            skip_incomplete=skip_incomplete,
             max_hits=max_hits_per_file,
         )
+        if res.skipped_reason is not None:
+            return _build_report(
+                target_label=label,
+                target_kind="file",
+                max_bytes_per_file=max_bytes_per_file,
+                skip_incomplete=True,
+                all_results=(),
+                skipped_files=(
+                    SkippedFile(path=label, file_size=res.file_size, reason=res.skipped_reason),
+                ),
+                include_empty=include_empty,
+            )
         return _build_report(
             target_label=label,
             target_kind="file",
@@ -1770,13 +2110,19 @@ def render_json(
     extra_paths: Sequence[Path | str] = (),
 ) -> str:
     """Render a strictly sanitized deterministic JSON report."""
-    sanitized = sanitize_json_payload(report.to_dict(), extra_paths=extra_paths)
+    sanitized = report._to_dict_with_extra_paths(extra_paths=extra_paths)
     return json.dumps(sanitized, indent=2, sort_keys=True) + "\n"
 
 
 def render_markdown(report: DirectoryScanReport) -> str:
     """Render a strictly sanitized Markdown summary report."""
-    safe_target = _scrub_sensitive_text(report.target_label)
+    prefix_patterns = _compile_host_prefix_patterns()
+    username_patterns = _compile_username_patterns()
+
+    def _scrub(text: str) -> str:
+        return _sanitize_text_with_patterns(text, prefix_patterns, username_patterns)
+
+    safe_target = _scrub(report.target_label)
     lines: list[str] = [
         f"# Shader Container Scan Report: `{_escape_md_cell(safe_target)}`",
         "",
@@ -1844,7 +2190,13 @@ def render_markdown(report: DirectoryScanReport) -> str:
 
     matched_or_errored = sorted(
         (f for f in report.files if f.hits or f.error),
-        key=canonical_file_sort_key,
+        key=lambda r: (
+            _scrub(r.path),
+            r.file_size,
+            r.bytes_scanned,
+            _scrub(r.error) if r.error is not None else "",
+            _scrub(r.skipped_reason) if r.skipped_reason is not None else "",
+        ),
     )
     if matched_or_errored:
         lines.extend(
@@ -1859,12 +2211,12 @@ def render_markdown(report: DirectoryScanReport) -> str:
             fmts = ", ".join(f"{k}:{v}" for k, v in entry.format_counts.items()) or "-"
             stages = ", ".join(entry.stage_hints) or "-"
             status = (
-                f"error: {_scrub_sensitive_text(entry.error)}"
+                f"error: {_scrub(entry.error)}"
                 if entry.error
                 else ("truncated" if entry.truncated else "ok")
             )
             lines.append(
-                f"| `{_escape_md_cell(_scrub_sensitive_text(entry.path))}` | {entry.bytes_scanned}/{entry.file_size} "
+                f"| `{_escape_md_cell(_scrub(entry.path))}` | {entry.bytes_scanned}/{entry.file_size} "
                 f"| `{_escape_md_cell(fmts)}` | `{_escape_md_cell(stages)}` | {_escape_md_cell(status)} |"
             )
         lines.append("")
