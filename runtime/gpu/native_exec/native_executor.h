@@ -196,6 +196,14 @@ struct ExecutorOptions {
     // On-screen stats overlay (overlay_model.h) at start; F3 toggles it in a window, set_overlay() at run time.
     // Drawn after every copy of the guest's frame: digests and screenshots are unchanged.
     bool overlay = false;
+    // Live play (#663): a batch that recorded a read-back normally ends with an early submit so the
+    // read-back's maps start at once (flush_readbacks_now). While the pump already holds the next
+    // batch (set_backlog), up to this many such submits in a row are merged into a later batch's
+    // instead; the read-back copy stays recorded at its stream position, so the bytes are the same,
+    // they only land after the queued batches were encoded. A later packet that writes or replaces
+    // state at once (WriteBuffer, DestroyResource, ...) submits them first. 0 = submit after every
+    // such batch.
+    uint32_t defer_readback_flush_batches = 0;
 };
 
 inline constexpr size_t kOpcodeSlots = 64;
@@ -416,6 +424,11 @@ struct ExecutorStats {
     uint64_t readbacks_failed = 0;     // counter advanced without data (copy / map failed, no memory, out of range)
     uint64_t readback_bytes = 0;
     uint64_t early_readback_flushes = 0;  // submits that ran the recorded work up to a read-back (no present)
+    uint64_t early_flush_readbacks = 0;   // read-backs those submits carried
+    uint64_t early_flush_cmds = 0;        // pass commands they recorded
+    uint64_t early_flushes_backlogged = 0;   // ran while the pump already held the next batch (deferrable)
+    uint64_t readback_flushes_deferred = 0;  // merged into a later batch's submit (defer_readback_flush_batches)
+    uint64_t readback_flushes_forced = 0;    // deferred ones submitted early: a later packet writes / replaces state
     uint64_t command_buffers = 0;         // command buffers submitted by presents and read-back flushes (split_passes: one per pass)
     // Usage scopes (usage_scope_model.h): a resource written and read through bindings of one render pass /
     // one dispatch. Render passes split at a draw that conflicts with an earlier draw of the pass; passes
@@ -699,6 +712,8 @@ public:
     // Executes one batch of complete packets (as handed to os::wgpu_submit). Returns the number of
     // Present packets in it (the worker's `presents`).
     uint32_t execute(const uint8_t* data, size_t len);
+    // Live pump hint for the next execute(): another batch is already queued behind it.
+    void set_backlog(bool more_queued);
 
     // Loads a .wgsl.pack (WGPK v1) for hash-only CreateShaderModule payloads, like the replay page's
     // `processor.loadWgslPack`. Only the entry table is read now; WGSL is read on demand.

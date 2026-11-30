@@ -297,6 +297,10 @@ void ReadbackGate::notify() {
     st.cv_.notify_one();
 }
 
+bool ReadbackGate::holding_signals() const {
+    return state_->fast_parked_or_releasing_.load(std::memory_order_acquire) != 0;
+}
+
 bool ReadbackGate::park(std::function<void()> release) {
     if (!hold_) {
         return false;
@@ -382,6 +386,10 @@ size_t ReadbackGate::poll_state(State& st) {
                     }
                     break;
                 }
+                count_work(Work::ReadbackSignalHoldUs,
+                           now >= p.at ? static_cast<uint64_t>(
+                                             std::chrono::duration_cast<std::chrono::microseconds>(now - p.at).count())
+                                       : 0);
                 ready.push_back(std::move(p.release));
                 st.parked_.pop_front();
             }

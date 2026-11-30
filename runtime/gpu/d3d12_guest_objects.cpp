@@ -2696,6 +2696,9 @@ void Fence::publish_value_locked() {
 HResult Fence::SetEventOnCompletion(uint64_t value, uint64_t event_handle) {
     // Waits complete on the executed value (our GPU work for it is done) and publish it: only
     // polling sees the publication lag (DeviceOptions::fence_publish_lag).
+    if (value_.load(std::memory_order_acquire) < value && device_->readbacks().holding_signals()) {
+        count_work(Work::ReadbackFenceWaitsWhileHeld);  // #663: the guest waits on a read-back now
+    }
     if (event_handle == 0) {
         // D3D12: a null event blocks synchronously until the fence reaches `value`.
         if (value_.load(std::memory_order_acquire) < value) {
