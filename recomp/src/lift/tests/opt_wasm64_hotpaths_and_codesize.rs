@@ -543,9 +543,9 @@ fn wasm64_exec_and_edge_cases_all_optimizations() {
             a.db(&[0x87, 0xF6])?; // xchg esi, esi (zeroes upper 32 bits of rsi!)
             // `stc`/`cmc` carry chain:
             a.stc()?;
-            a.adc(rcx, 0)?; // 0x11223344 + 1 = 0x11223345
-            a.cmc()?; // CF = 0
-            a.adc(rdx, 0)?; // 0x55 + 0 = 0x55
+            a.adc(rcx, 0)?; // 0x11223344 + 1 = 0x11223345, CF = 0 (no unsigned carry out)
+            a.cmc()?; // CF = !0 = 1
+            a.adc(rdx, 0)?; // 0x55 + 1 = 0x56
             a.add(rsp, 0x40)?;
             a.ret()
         })
@@ -650,7 +650,7 @@ fn wasm64_exec_and_edge_cases_all_optimizations() {
 
     // Verify Case 0: sub-element mem forwarding, overlap invalidation, xchg/mov 32-bit zeroing.
     assert_eq!(out[0].regs[RCX], 0x1122_3345);
-    assert_eq!(out[0].regs[RDX], 0x55);
+    assert_eq!(out[0].regs[RDX], 0x56);
     assert_eq!(out[0].regs[R8], 0xAABB_CCDD_5566_7788);
     assert_eq!(out[0].regs[R10], 0xFEDC_BA98_7654_3210);
     assert_eq!(out[0].regs[RBX], 0x0000_0000_1234_5678);
