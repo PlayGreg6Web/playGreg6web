@@ -1,8 +1,6 @@
 //! Window-burst discovery (`find_window_bursts`) and burst barrier/access classification for
 //! coalescing consecutive `WindowCheck::Branch` memory checks across shared addressing bases.
 
-use std::collections::BTreeMap;
-
 use iced_x86::{Code, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind, Register};
 
 use crate::lift::MemoryModel;
@@ -56,7 +54,7 @@ impl FunctionLifter<'_> {
         let mut barriers = vec![false; body.len()];
         let mut written = vec![0u16; body.len()];
         let mut accesses = vec![None; body.len()];
-        let mut active: BTreeMap<memory_access::BurstKey, Active> = BTreeMap::new();
+        let mut active: Vec<(memory_access::BurstKey, Active)> = Vec::with_capacity(8);
         let mut candidates: Vec<SingleCandidate> = Vec::new();
         let mut factory = InstructionInfoFactory::new();
 
@@ -79,9 +77,9 @@ impl FunctionLifter<'_> {
                     });
                 }
             };
-        let close_all = |active: &mut BTreeMap<memory_access::BurstKey, Active>,
+        let close_all = |active: &mut Vec<(memory_access::BurstKey, Active)>,
                          out: &mut Vec<SingleCandidate>| {
-            for (key, a) in std::mem::take(active) {
+            for (key, a) in active.drain(..) {
                 emit_candidate(key, a, out);
             }
         };
@@ -90,6 +88,9 @@ impl FunctionLifter<'_> {
             if is_burst_barrier(ins) {
                 barriers[i] = true;
                 close_all(&mut active, &mut candidates);
+                continue;
+            }
+            if matches!(ins.mnemonic(), Mnemonic::Nop | Mnemonic::Endbr64) {
                 continue;
             }
             let info = factory.info(ins);
@@ -117,48 +118,53 @@ impl FunctionLifter<'_> {
 
             // Any active key whose base or index GPR is written WITHOUT being this instruction's
             // own addressing key closes BEFORE instruction `i`.
-            if written_gprs != 0 {
-                let to_close: Vec<memory_access::BurstKey> = active
-                    .keys()
-                    .copied()
-                    .filter(|&k| written_gprs & k.gpr_mask() != 0 && mem_key != Some(k))
-                    .collect();
-                for k in to_close {
-                    if let Some(a) = active.remove(&k) {
-                        emit_candidate(k, a, &mut candidates);
+            if written_gprs != 0 && !active.is_empty() {
+                let mut idx = 0;
+                while idx < active.len() {
+                    let k = active[idx].0;
+                    if written_gprs & k.gpr_mask() != 0 && mem_key != Some(k) {
+                        let (key, a) = active.swap_remove(idx);
+                        emit_candidate(key, a, &mut candidates);
+                    } else {
+                        idx += 1;
                     }
                 }
             }
 
             if let Some((key, disp, size, is_write, is_simd_mem)) = mem_access {
                 let end_d = disp.saturating_add(size as i64);
-                let extend = match active.get(&key).copied() {
-                    Some(a) if i - a.start < MAX_BURST_INSNS => {
+                let existing = active.iter().position(|(k, _)| *k == key);
+                if let Some(pos) = existing {
+                    let a = active[pos].1;
+                    let extended = (i - a.start < MAX_BURST_INSNS).then(|| {
                         let new_min = a.min_d.min(disp);
                         let new_max = a.max_end.max(end_d);
-                        if span_ok(new_min, new_max) {
-                            Some(Active {
-                                start: a.start,
-                                end: i,
-                                min_d: new_min,
-                                max_end: new_max,
-                                count: a.count + 1,
-                                has_write: a.has_write || is_write,
-                                has_simd_mem: a.has_simd_mem || is_simd_mem,
-                            })
-                        } else {
-                            None
-                        }
+                        span_ok(new_min, new_max).then_some(Active {
+                            start: a.start,
+                            end: i,
+                            min_d: new_min,
+                            max_end: new_max,
+                            count: a.count + 1,
+                            has_write: a.has_write || is_write,
+                            has_simd_mem: a.has_simd_mem || is_simd_mem,
+                        })
+                    });
+                    if let Some(Some(updated)) = extended {
+                        active[pos].1 = updated;
+                    } else {
+                        emit_candidate(key, a, &mut candidates);
+                        active[pos].1 = Active {
+                            start: i,
+                            end: i,
+                            min_d: disp,
+                            max_end: end_d,
+                            count: 1,
+                            has_write: is_write,
+                            has_simd_mem: is_simd_mem,
+                        };
                     }
-                    _ => None,
-                };
-                if let Some(updated) = extend {
-                    active.insert(key, updated);
                 } else {
-                    if let Some(old) = active.remove(&key) {
-                        emit_candidate(key, old, &mut candidates);
-                    }
-                    active.insert(
+                    active.push((
                         key,
                         Active {
                             start: i,
@@ -169,7 +175,7 @@ impl FunctionLifter<'_> {
                             has_write: is_write,
                             has_simd_mem: is_simd_mem,
                         },
-                    );
+                    ));
                 }
             }
 
@@ -178,36 +184,38 @@ impl FunctionLifter<'_> {
             // instruction of the burst.
             if let Some(k) = mem_key
                 && written_gprs & k.gpr_mask() != 0
-                && let Some(a) = active.remove(&k)
+                && let Some(pos) = active.iter().position(|(ak, _)| *ak == k)
             {
-                emit_candidate(k, a, &mut candidates);
+                let (key, a) = active.swap_remove(pos);
+                emit_candidate(key, a, &mut candidates);
             }
         }
         close_all(&mut active, &mut candidates);
 
         // Pick non-overlapping bursts in program order (preferring earlier start, then larger span),
         // iteratively merging up to `MAX_BURST_BASES` (3) overlapping unmodified keys (R63b/R64b/R67).
-        candidates.sort_by_key(|b| (b.start, std::cmp::Reverse(b.end)));
+        // Sort in reverse priority so `pop()` picks the highest-priority candidate in O(1).
+        candidates.sort_unstable_by_key(|b| (std::cmp::Reverse(b.start), b.end));
         let mut chosen: Vec<memory_access::WindowBurst> = Vec::new();
-        while !candidates.is_empty() {
-            let a = candidates.remove(0);
+        let mut partners: Vec<(memory_access::BurstKey, Partner)> = Vec::new();
+        let mut next_candidates: Vec<SingleCandidate> = Vec::new();
+        #[derive(Clone, Copy)]
+        struct Partner {
+            last_i: usize,
+            min_d: i64,
+            max_end: i64,
+            count: usize,
+            has_write: bool,
+            has_simd_mem: bool,
+            frozen: bool,
+            dead: bool,
+        }
+        while let Some(a) = candidates.pop() {
             let limit = (a.start + MAX_BURST_INSNS - 1).min(body.len() - 1);
             let mut bases = [a.base; memory_access::MAX_BURST_BASES];
             let mut base_count = 1usize;
             let mut merged_end = a.end;
             let mut chosen_mask = a.base.key.gpr_mask();
-
-            #[derive(Clone, Copy)]
-            struct Partner {
-                last_i: usize,
-                min_d: i64,
-                max_end: i64,
-                count: usize,
-                has_write: bool,
-                has_simd_mem: bool,
-                frozen: bool,
-                dead: bool,
-            }
 
             while base_count < memory_access::MAX_BURST_BASES {
                 let mut max_end_idx = merged_end;
@@ -220,7 +228,7 @@ impl FunctionLifter<'_> {
                     }
                 }
 
-                let mut partners: BTreeMap<memory_access::BurstKey, Partner> = BTreeMap::new();
+                partners.clear();
                 let mut written_since_start: u16 = 0;
 
                 for k in a.start..=max_end_idx {
@@ -228,7 +236,7 @@ impl FunctionLifter<'_> {
                         && !bases[..base_count].iter().any(|b| b.key == key)
                     {
                         let end_d = disp.saturating_add(size as i64);
-                        if let Some(p) = partners.get_mut(&key) {
+                        if let Some((_, p)) = partners.iter_mut().find(|(pk, _)| *pk == key) {
                             if !p.dead && !p.frozen {
                                 let new_min = p.min_d.min(disp);
                                 let new_max = p.max_end.max(end_d);
@@ -249,7 +257,7 @@ impl FunctionLifter<'_> {
                         {
                             // Only merge a partner key that overlaps the burst and whose base/index
                             // GPRs were unmodified since `a.start`.
-                            partners.insert(
+                            partners.push((
                                 key,
                                 Partner {
                                     last_i: k,
@@ -261,13 +269,13 @@ impl FunctionLifter<'_> {
                                     frozen: false,
                                     dead: false,
                                 },
-                            );
+                            ));
                         }
                     }
                     let w_mask = written[k];
                     written_since_start |= w_mask;
                     if w_mask != 0 {
-                        for (&key2, p) in &mut partners {
+                        for (key2, p) in &mut partners {
                             if w_mask & key2.gpr_mask() != 0 && !p.dead {
                                 if k < merged_end {
                                     // Modified strictly inside `[a.start, merged_end)`: unsafe to hoist.
@@ -289,14 +297,15 @@ impl FunctionLifter<'_> {
                             && meets_threshold(p.count, p.has_write, p.has_simd_mem)
                             && span_ok(p.min_d, p.max_end)
                     })
-                    .max_by_key(|(_, p)| {
+                    .max_by_key(|&(key2, p)| {
                         (
                             p.count,
                             usize::from(p.has_write),
                             usize::from(p.has_simd_mem),
+                            *key2,
                         )
                     })
-                    .map(|(&key2, &p)| (key2, p));
+                    .map(|&(key2, p)| (key2, p));
 
                 let Some((key2, p)) = best_partner else {
                     break;
@@ -321,8 +330,8 @@ impl FunctionLifter<'_> {
 
             // Drop covered candidates and trim any candidate whose tail extends past `merged_end`.
             let mut needs_sort = false;
-            let mut next_candidates = Vec::with_capacity(candidates.len());
-            for c in candidates {
+            next_candidates.clear();
+            for c in candidates.drain(..) {
                 if c.start > merged_end {
                     next_candidates.push(c);
                 } else if c.end > merged_end {
@@ -379,9 +388,9 @@ impl FunctionLifter<'_> {
                     }
                 }
             }
-            candidates = next_candidates;
+            std::mem::swap(&mut candidates, &mut next_candidates);
             if needs_sort {
-                candidates.sort_by_key(|b| (b.start, std::cmp::Reverse(b.end)));
+                candidates.sort_unstable_by_key(|b| (std::cmp::Reverse(b.start), b.end));
             }
         }
         chosen
