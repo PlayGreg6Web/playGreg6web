@@ -539,6 +539,11 @@ else()
     add_test(NAME playgta6_guest_boot_tests COMMAND test_guest_boot)
 
     if(WIN32)
+        # The process opts out of Windows 11 efficiency-core-only scheduling when its window is hidden (#2523).
+        add_executable(test_host_sleep_qos ../tests/test_host_sleep_qos.cpp os/host_sleep.cpp)
+        target_include_directories(test_host_sleep_qos PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        add_test(NAME playgta6_host_sleep_qos_tests COMMAND test_host_sleep_qos)
+
         add_executable(test_minidump_fault ../tests/test_minidump_fault.cpp os/host_sleep.cpp)
         target_include_directories(test_minidump_fault PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
         add_test(NAME playgta6_minidump_fault_tests COMMAND test_minidump_fault)

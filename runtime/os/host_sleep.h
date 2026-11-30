@@ -23,11 +23,12 @@ inline void sleep_for(std::chrono::steady_clock::duration duration) {
 // elsewhere). Without it every timed guest wait (WaitForSingleObject / SleepConditionVariable with a
 // few ms timeout, the title's own frame limiter) wakes on the next 15.6 ms tick, so a 16.7 ms frame
 // limit becomes 16-31 ms frames and the title settles near 40 fps. Idempotent; the OS restores the
-// resolution at process exit.
+// resolution at process exit. In every mode it also opts the process out of Windows 11 execution-speed
+// throttling (efficiency cores only while the window is minimized or occluded).
 void raise_timer_resolution();
 
-// --timer-resolution 1ms|default. `default` keeps the OS tick: raise_timer_resolution() does nothing
-// and sleep_until uses the plain standard sleep (the A/B baseline). Set before the first use.
+// --timer-resolution 1ms|default. `default` keeps the OS tick: raise_timer_resolution() leaves the
+// timer resolution alone and sleep_until uses the plain standard sleep (the A/B baseline). Set before the first use.
 enum class Mode { OneMs, Default };
 void set_mode(Mode mode);
 Mode mode();

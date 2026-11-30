@@ -265,6 +265,22 @@ std::string guest_timed_wait_stats_json() {
 }
 
 void raise_timer_resolution() {
+#ifdef _WIN32
+    // Windows 11 gives a process whose window is minimized or occluded (another window in front)
+    // low QoS: on hybrid CPUs all its threads run on the efficiency cores only, where ~50 guest
+    // threads plus the GPU thread saturate them and every Sleep(1) / short timed wait waits for a
+    // quantum end (~15 ms). A title load phase polling with Sleep(1) then runs ~10x slower. Opting
+    // out of execution-speed throttling keeps the process on all cores whatever its window state.
+    PROCESS_POWER_THROTTLING_STATE st{};
+    st.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    st.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    st.StateMask = 0;
+    if (mode() == Mode::OneMs) {
+        // Do not let a windowless / occluded process have its timer resolution ignored either.
+        st.ControlMask |= PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    }
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof(st));
+#endif
     if (mode() == Mode::Default) return;
 #ifdef _WIN32
     static const bool done = [] {
@@ -272,12 +288,6 @@ void raise_timer_resolution() {
         return true;
     }();
     (void)done;
-    // Windows 11: do not let a windowless / occluded process have its timer resolution ignored.
-    PROCESS_POWER_THROTTLING_STATE st{};
-    st.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-    st.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
-    st.StateMask = 0;
-    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof(st));
 #endif
 }
 
