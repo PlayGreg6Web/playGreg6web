@@ -1868,6 +1868,35 @@ class SidecarTests(unittest.TestCase):
             doc, skipped = sidecar.build([bad])
             self.assertEqual(skipped, {"malformed unresolved source": 1})
 
+    def test_unresolved_reason_on_sourceless_binding_becomes_the_sidecar_label(self):
+        # The translator tags a source-less binding with why it could not trace it; a bare `true` loses that.
+        entry = self._sourceless_fragment("0x00000000000000f7", ["texture_2d", "texture_2d", "texture_2d"])
+        entry["bindings"][1]["unresolved_reason"] = "shader_call_clobber"
+        entry["bindings"][2]["unresolved_reason"] = r"C:\Users\x"
+        doc, skipped = sidecar.build([{"entries": [entry]}], unresolved=True)
+        self.assertEqual(skipped, {})
+        bindings = doc["stages"]["0x00000000000000f7"]["bindings"]
+        self.assertEqual(bindings[1]["source"], {"unresolved": "shader_call_clobber"})
+        self.assertEqual(bindings[2]["source"], {"unresolved": True})
+        self.assertEqual(bindings[3]["source"], {"unresolved": True})
+
+    def test_unresolved_reasons_file_cli_fills_reasons_(self):
+        entry = self._sourceless_fragment("0x00000000000000f8", ["texture_2d", "sampler"])
+        reasons = {"0x00000000000000f8": {"0:1": "cfg_join_conflict", "0:2": "descriptor_loaded_from_cbv_or_buffer"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "pack.json"
+            rsn = Path(tmp) / "reasons.json"
+            out = Path(tmp) / "pk.wgsl.pack.reflect.json"
+            src.write_text(json.dumps({"entries": [entry]}), encoding="utf-8")
+            rsn.write_text(json.dumps(reasons), encoding="utf-8")
+            with redirect_stdout(io.StringIO()):
+                rc = sidecar.main([str(src), "--out", str(out), "--unresolved-sources", "--unresolved-reasons", str(rsn)])
+            self.assertEqual(rc, 0)
+            fresh = json.loads(out.read_text(encoding="utf-8"))
+            marks = [b["source"] for b in fresh["stages"]["0x00000000000000f8"]["bindings"][1:]]
+            self.assertEqual(marks, [{"unresolved": "cfg_join_conflict"},
+                                     {"unresolved": "descriptor_loaded_from_cbv_or_buffer"}])
+
     def test_unresolved_sources_cli_merge_and_version_checks(self):
         tex = self._sourceless_fragment("0x00000000000000f6", ["texture_2d"])
         with tempfile.TemporaryDirectory() as tmp:

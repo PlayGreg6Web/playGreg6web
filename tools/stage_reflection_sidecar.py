@@ -34,7 +34,7 @@ Stages without them are skipped and counted, so the runtime keeps its convention
 `--verify-pack` stream-validates WGPK v1 (20-byte TOC, 32-bit offsets) and WGPK v2 (>4 GiB,
 24-byte TOC, 64-bit offsets) headers/TOCs in bounded chunks without loading WGSL payloads into RAM.
 
-    python tools/stage_reflection_sidecar.py <json>... --out <pack>.reflect.json [--unresolved-sources] [--merge-existing <reflect.json>] [--diff-baseline <reflect.json>] [--fail-on-regressions] [--report-missing-sources <report.json>] [--verify-pack <wgsl.pack>] [--json]
+    python tools/stage_reflection_sidecar.py <json>... --out <pack>.reflect.json [--unresolved-sources] [--unresolved-reasons <reasons.json>] [--merge-existing <reflect.json>] [--diff-baseline <reflect.json>] [--fail-on-regressions] [--report-missing-sources <report.json>] [--verify-pack <wgsl.pack>] [--json]
 
 The sidecar is derived from the title's shaders: write it under work/, never into the repository.
 """
@@ -449,6 +449,9 @@ def convert(entry: dict[str, Any], *, unresolved: bool = False) -> tuple[str | N
             if kind_mapped not in _UNRESOLVABLE_KIND_SET:
                 return key, None, "writable binding without source"
             source = dict(UNRESOLVED_SOURCE)
+            reason = b.get("unresolved_reason")
+            if isinstance(reason, str) and _SAFE_LABEL_RE.match(reason):
+                source = {"unresolved": reason}
         source_err = _validate_binding_source(
             source,
             kind=raw_kind,
@@ -504,6 +507,24 @@ def convert(entry: dict[str, Any], *, unresolved: bool = False) -> tuple[str | N
         if ps_inputs:
             out["ps_inputs"] = ps_inputs
     return key, out, ""
+
+
+def apply_unresolved_reasons(docs: list[Any], reasons: dict[str, Any]) -> int:
+    """Set `unresolved_reason` on source-less bindings from `{"0x<hash>": {"<group>:<binding>": "<reason>"}}`."""
+    applied = 0
+    for doc in docs:
+        for entry in entries_of(doc):
+            per_stage = reasons.get(entry.get("hash_fnv1a64"))
+            bindings = entry.get("bindings")
+            if not isinstance(per_stage, dict) or not isinstance(bindings, list):
+                continue
+            for b in bindings:
+                if isinstance(b, dict) and not isinstance(b.get("source"), dict):
+                    reason = per_stage.get(f"{b.get('group', 0)}:{b.get('binding')}")
+                    if isinstance(reason, str):
+                        b["unresolved_reason"] = reason
+                        applied += 1
+    return applied
 
 
 def entries_of(doc: Any) -> list[dict[str, Any]]:
@@ -1712,6 +1733,13 @@ def main(argv: list[str] | None = None) -> int:
         help="write a sanitized JSON report summarizing skipped 'binding without source' stages and per-cause gaps",
     )
     parser.add_argument(
+        "--unresolved-reasons",
+        type=Path,
+        default=None,
+        help="reasons.json from the pack_rdna2_reasons example ({hash: {group:binding: reason}}): source-less bindings "
+        "kept by --unresolved-sources get {unresolved: <reason>} instead of true",
+    )
+    parser.add_argument(
         "--verify-pack",
         type=Path,
         default=None,
@@ -1814,6 +1842,21 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
+
+        if args.unresolved_reasons is not None:
+            try:
+                with args.unresolved_reasons.open(encoding="utf-8-sig") as f:
+                    reasons_doc = json.load(f)
+            except (OSError, json.JSONDecodeError) as exc:
+                print(
+                    f"error: failed to load --unresolved-reasons {_sanitize_path_label(args.unresolved_reasons)}: {type(exc).__name__}",
+                    file=sys.stderr,
+                )
+                return 1
+            if not isinstance(reasons_doc, dict):
+                print("error: --unresolved-reasons must be a JSON object", file=sys.stderr)
+                return 1
+            apply_unresolved_reasons(docs, reasons_doc)
 
         sidecar, skipped = build(
             docs,
