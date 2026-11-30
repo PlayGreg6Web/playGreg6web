@@ -415,5 +415,55 @@ class ProgressionAndCompareTests(unittest.TestCase):
             self.assertNotIn(str(Path(td)), out_err.getvalue())
 
 
+class OptimizedPathParityTests(unittest.TestCase):
+    def test_pure_vs_numpy_parity_across_bars_full_black_and_white(self):
+        if vfa._import_numpy() is None:
+            self.skipTest("numpy not installed")
+        # 1. Full 16:9 gradient (sym_v == 0, sym_h == 0 fast path)
+        w, h = 64, 36
+        rgb_grad = bytearray(w * h * 3)
+        for y in range(h):
+            for x in range(w):
+                idx = (y * w + x) * 3
+                rgb_grad[idx] = (x * 4) & 0xFF
+                rgb_grad[idx + 1] = (y * 7) & 0xFF
+                rgb_grad[idx + 2] = ((x + y) * 3) & 0xFF
+        # 2. Letterboxed frame (sym_v > 0 separate active region)
+        rgb_lb = bytearray(rgb_grad)
+        for y in (*range(6), *range(h - 6, h)):
+            rgb_lb[y * w * 3 : (y + 1) * w * 3] = b"\x00" * (w * 3)
+        # 3. All black and all white
+        rgb_black = bytes(w * h * 3)
+        rgb_white = b"\xff" * (w * h * 3)
+
+        for label, buf in (
+            ("gradient", bytes(rgb_grad)),
+            ("letterbox", bytes(rgb_lb)),
+            ("black", rgb_black),
+            ("white", rgb_white),
+        ):
+            img = vfa.DecodedImage(width=w, height=h, rgb=buf, decoder="test")
+            m_pure = vfa.analyze_frame_rgb(img, _use_numpy=False)
+            m_np = vfa.analyze_frame_rgb(img, _use_numpy=True)
+            self.assertEqual(m_pure, m_np, msg=f"mismatch for {label}")
+
+    def test_single_pass_pil_crop_and_thumb_matches_stdlib_metrics(self):
+        pil = vfa._import_pil_image()
+        if pil is None:
+            self.skipTest("Pillow not installed")
+        w, h = 64, 36
+        rgb = bytes(((x * 5 + y * 3) & 0xFF for y in range(h) for x in range(w) for _ in range(3)))
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "frame_0001.png"
+            pil.frombytes("RGB", (w, h), rgb).save(p, format="PNG")
+            rep_pil = vfa.audit_directory(td, crop_x=16, include_per_frame=True, _auto_import_pil=True)
+            rep_std = vfa.audit_directory(td, crop_x=16, include_per_frame=True, _auto_import_pil=False)
+            self.assertEqual(rep_pil["frames"][0]["width"], 48)
+            self.assertEqual(rep_pil["frames"][0]["width"], rep_std["frames"][0]["width"])
+            self.assertEqual(rep_pil["luminance"], rep_std["luminance"])
+            self.assertEqual(rep_pil["color"], rep_std["color"])
+            self.assertEqual(rep_pil["framing"], rep_std["framing"])
+
+
 if __name__ == "__main__":
     unittest.main()

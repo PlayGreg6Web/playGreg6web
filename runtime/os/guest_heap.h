@@ -221,6 +221,154 @@ private:
         FreeAddrMap::iterator addr_it;
     };
 
+    struct Segment {
+        uint64_t base = 0;
+        uint64_t size = 0;
+    };
+
+    // Flat open-addressed hash table (power-of-2, linear probe, backward-shift delete) for live
+    // guest blocks: eliminates per-alloc/free std::unordered_map node heap allocations.
+    class FlatBlockMap {
+    public:
+        static constexpr size_t kInitialCapacity = 512;
+
+        Block* find(uint64_t key) noexcept {
+            if (key == 0 || slots_.empty()) {
+                return nullptr;
+            }
+            const size_t mask = mask_;
+            size_t idx = hash_key(key, mask);
+            for (;;) {
+                Entry& e = slots_[idx];
+                if (e.key == key) {
+                    return &e.value;
+                }
+                if (e.key == 0) {
+                    return nullptr;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        const Block* find(uint64_t key) const noexcept {
+            return const_cast<FlatBlockMap*>(this)->find(key);
+        }
+
+        void insert(uint64_t key, const Block& value) {
+            if (key == 0) {
+                return;
+            }
+            if (slots_.empty()) {
+                rehash(kInitialCapacity);
+            } else if ((size_ + 1) * 3 > slots_.size() * 2) {
+                rehash(slots_.size() * 2);
+            }
+            const size_t mask = mask_;
+            size_t idx = hash_key(key, mask);
+            for (;;) {
+                Entry& e = slots_[idx];
+                if (e.key == 0) {
+                    e.key = key;
+                    e.value = value;
+                    ++size_;
+                    return;
+                }
+                if (e.key == key) {
+                    e.value = value;
+                    return;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+
+        bool erase(uint64_t key, Block* removed_out = nullptr) noexcept {
+            if (key == 0 || slots_.empty()) {
+                return false;
+            }
+            const size_t mask = mask_;
+            size_t idx = hash_key(key, mask);
+            for (;;) {
+                const uint64_t k = slots_[idx].key;
+                if (k == 0) {
+                    return false;
+                }
+                if (k == key) {
+                    break;
+                }
+                idx = (idx + 1) & mask;
+            }
+            if (removed_out != nullptr) {
+                *removed_out = slots_[idx].value;
+            }
+            // Backward-shift deletion preserves the linear-probing invariant without tombstones.
+            size_t hole = idx;
+            size_t cur = (hole + 1) & mask;
+            while (slots_[cur].key != 0) {
+                const size_t home = hash_key(slots_[cur].key, mask);
+                if (((hole - home) & mask) < ((cur - home) & mask)) {
+                    slots_[hole] = slots_[cur];
+                    hole = cur;
+                }
+                cur = (cur + 1) & mask;
+            }
+            slots_[hole].key = 0;
+            --size_;
+            return true;
+        }
+
+        template <typename Fn>
+        void for_each(Fn&& fn) const {
+            for (const Entry& e : slots_) {
+                if (e.key != 0) {
+                    fn(e.key, e.value);
+                }
+            }
+        }
+
+        void clear() noexcept {
+            slots_.clear();
+            mask_ = 0;
+            size_ = 0;
+        }
+
+    private:
+        struct Entry {
+            uint64_t key = 0;  // 0 == empty
+            Block value{};
+        };
+
+        static inline size_t hash_key(uint64_t key, size_t mask) noexcept {
+            uint64_t x = key >> 4;
+            x ^= x >> 30;
+            x *= 0xbf58476d1ce4e5b9ULL;
+            x ^= x >> 27;
+            x *= 0x94d049bb133111ebULL;
+            x ^= x >> 31;
+            return static_cast<size_t>(x) & mask;
+        }
+
+        void rehash(size_t new_cap) {
+            std::vector<Entry> next(new_cap);
+            const size_t new_mask = new_cap - 1;
+            for (const Entry& old : slots_) {
+                if (old.key == 0) {
+                    continue;
+                }
+                size_t idx = hash_key(old.key, new_mask);
+                while (next[idx].key != 0) {
+                    idx = (idx + 1) & new_mask;
+                }
+                next[idx] = old;
+            }
+            slots_.swap(next);
+            mask_ = new_mask;
+        }
+
+        std::vector<Entry> slots_;
+        size_t mask_ = 0;
+        size_t size_ = 0;
+    };
+
     bool charge_locked(uint64_t size, HeapFamily family);
     void uncharge_locked(uint64_t size, HeapFamily family);
     void resize_charge_locked(const Block& block, uint64_t new_size);
@@ -232,12 +380,12 @@ private:
     void insert_free_locked(uint64_t addr, uint64_t size);
     FreeAddrMap::iterator erase_free_locked(FreeAddrMap::iterator it);
     void add_free_locked(uint64_t addr, uint64_t size);
-    std::map<uint64_t, uint64_t>::iterator find_segment_locked(uint64_t addr);
-    uint64_t segment_base_locked(uint64_t addr) const;
+    std::vector<Segment>::iterator find_segment_locked(uint64_t addr);
 
     uint64_t reserve_large(uint64_t size, uint64_t alignment);
     void note_invalid_free(uint64_t va);
-    int resize_in_place_locked(uint64_t va, Block& block, uint64_t size, uint32_t flags);
+    int resize_in_place_locked(uint64_t va, Block& block, uint64_t size, uint32_t flags,
+                               uint64_t* zero_va_out = nullptr, uint64_t* zero_len_out = nullptr);
     void zero(uint64_t va, uint64_t len) const;
 
     VirtualMemoryArena& arena_;
@@ -252,12 +400,12 @@ private:
     uint64_t soft_limit_ = 0;
     uint32_t invalid_logged_ = 0;
 
-    std::map<uint64_t, uint64_t> segments_;          // base -> size
+    std::vector<Segment> segments_;                  // sorted by base
     FreeAddrMap free_by_addr_;                       // maximal free ranges
     std::array<std::vector<BinEntry>, kNumSizeBins> bins_;
     uint64_t free_bin_mask_ = 0;
     uint64_t cached_empty_segment_ = 0;              // hot 1-segment empty cache
-    std::unordered_map<uint64_t, Block> live_;
+    FlatBlockMap live_;
 
     GuestHeapStats stats_;
 };

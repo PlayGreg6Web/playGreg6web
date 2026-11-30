@@ -51,6 +51,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import hashlib
+import heapq
 import importlib.util
 import json
 import os
@@ -116,8 +117,10 @@ WGPK_ENTRY_BYTES_V2 = WGPK_ENTRY_STRUCT_V2.size  # 24 bytes
 WGPK_STAGE_NAMES: dict[int, str] = {1: "vertex", 2: "fragment", 3: "compute"}
 WGPK_MAX_U32 = 0xFFFFFFFF
 WGPK_MAX_U64 = 0xFFFFFFFFFFFFFFFF
+WGPK_TOC_CHUNK_ENTRIES = 4096
 WGPK_MAX_ENTRY_ERRORS = 8
 WGPK_MAX_SAMPLE_HASHES = 8
+_CANONICAL_HASH_HEX_RE = re.compile(r"^0x[0-9a-f]{16}$")
 _HASH_HEX_RE = re.compile(r"^(?:0[xX])?([0-9a-fA-F]{1,16})$")
 
 ALLOWED_INPUT_SCRIPT_PRESETS: dict[str, str] = {
@@ -173,7 +176,7 @@ ALLOWLISTED_MANIFEST_NAMES: frozenset[str] = frozenset(
     }
 )
 ALLOWLISTED_BOOT_SUFFIXES: tuple[str, ...] = (".pgim",)
-COPY_CHUNK_BYTES = 256 * 1024
+COPY_CHUNK_BYTES = 4 * 1024 * 1024
 
 _UNC_BS_PATH_RE = re.compile(r"\\\\[^\s\"'<>|,;()\[\]]+")
 _UNC_FS_PATH_RE = re.compile(r"(?<!:)//[^\s\"'<>|,;()\[\]]+")
@@ -181,6 +184,10 @@ _WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s\"'<>|,;()\[\]]*")
 _POSIX_PATH_RE = re.compile(
     r"/(?:Users|home|tmp|var|opt|root|mnt|private|etc|usr|Library|Volumes)/[^\s\"'<>|,;()\[\]]*"
 )
+
+_SANITIZE_CACHE_KEY: tuple[str, ...] | None = None
+_SANITIZE_HOME_PATTERNS: tuple[re.Pattern[str], ...] = ()
+_SANITIZE_USER_PATTERNS: tuple[re.Pattern[str], ...] = ()
 
 
 class StageBrowserBootError(Exception):
@@ -227,14 +234,42 @@ def _home_path_variants() -> list[str]:
     return variants
 
 
+def _get_sanitize_patterns() -> tuple[tuple[re.Pattern[str], ...], tuple[re.Pattern[str], ...]]:
+    global _SANITIZE_CACHE_KEY, _SANITIZE_HOME_PATTERNS, _SANITIZE_USER_PATTERNS
+    env_key = (
+        os.environ.get("USERNAME", ""),
+        os.environ.get("USER", ""),
+        os.environ.get("LOGNAME", ""),
+        os.environ.get("HOME", ""),
+        os.environ.get("USERPROFILE", ""),
+        os.environ.get("HOMEDRIVE", ""),
+        os.environ.get("HOMEPATH", ""),
+    )
+    if env_key != _SANITIZE_CACHE_KEY:
+        _SANITIZE_HOME_PATTERNS = tuple(
+            re.compile(re.escape(home_str), re.IGNORECASE)
+            for home_str in _home_path_variants()
+            if home_str
+        )
+        _SANITIZE_USER_PATTERNS = tuple(
+            re.compile(
+                rf"(?<![A-Za-z0-9_]){re.escape(username)}(?![A-Za-z0-9_])",
+                re.IGNORECASE,
+            )
+            for username in _current_usernames()
+        )
+        _SANITIZE_CACHE_KEY = env_key
+    return _SANITIZE_HOME_PATTERNS, _SANITIZE_USER_PATTERNS
+
+
 def sanitize_text(raw: str | None) -> str:
     """Strip Windows/POSIX/UNC host paths (both `\\` and `/`) and active usernames."""
     if raw is None:
         return ""
     text = str(raw)
-    for home_str in _home_path_variants():
-        if home_str:
-            text = re.sub(re.escape(home_str), "<path>", text, flags=re.IGNORECASE)
+    home_patterns, user_patterns = _get_sanitize_patterns()
+    for home_pattern in home_patterns:
+        text = home_pattern.sub("<path>", text)
     # Strip Windows UNC backslash paths before normalizing separators so
     # `\\server\share\user\file` never survives as `//server/share/...`.
     text = _UNC_BS_PATH_RE.sub("<path>", text)
@@ -242,12 +277,8 @@ def sanitize_text(raw: str | None) -> str:
     text = _WINDOWS_PATH_RE.sub("<path>", text)
     text = _UNC_FS_PATH_RE.sub("<path>", text)
     text = _POSIX_PATH_RE.sub("<path>", text)
-    for username in _current_usernames():
-        pattern = re.compile(
-            rf"(?<![A-Za-z0-9_]){re.escape(username)}(?![A-Za-z0-9_])",
-            re.IGNORECASE,
-        )
-        text = pattern.sub("<user>", text)
+    for user_pattern in user_patterns:
+        text = user_pattern.sub("<user>", text)
     return text
 
 
@@ -533,18 +564,27 @@ class FileStagePlan:
     sha256: str
 
 
-def plan_file_stage(src: Path, dst: Path) -> FileStagePlan:
-    """Determine whether `src` must be copied to `dst` (missing, size, or SHA-256 changed)."""
+def plan_file_stage(
+    src: Path,
+    dst: Path,
+    *,
+    defer_hash_if_copying: bool = False,
+) -> FileStagePlan:
+    """Determine whether `src` must be copied to `dst` (missing, size, or SHA-256 changed).
+
+    When `defer_hash_if_copying=True` and `dst` is missing, a symlink, or has a
+    different byte size, skips pre-hashing `src` and leaves `sha256=""` so the
+    caller can compute SHA-256 in a single streaming pass while copying.
+    """
     src_stat = src.stat()
     src_size = int(src_stat.st_size)
-    src_digest = sha256_file(src)
 
     if dst.is_symlink():
         return FileStagePlan(
             needs_copy=True,
             reason="replace_symlink",
             size_bytes=src_size,
-            sha256=src_digest,
+            sha256="" if defer_hash_if_copying else sha256_file(src),
         )
 
     if not dst.exists():
@@ -552,7 +592,7 @@ def plan_file_stage(src: Path, dst: Path) -> FileStagePlan:
             needs_copy=True,
             reason="missing",
             size_bytes=src_size,
-            sha256=src_digest,
+            sha256="" if defer_hash_if_copying else sha256_file(src),
         )
 
     if not dst.is_file():
@@ -560,26 +600,35 @@ def plan_file_stage(src: Path, dst: Path) -> FileStagePlan:
             f"destination path is not a regular file: {basename_label(dst)}"
         )
 
-    try:
-        if src.resolve() == dst.resolve():
-            return FileStagePlan(
-                needs_copy=False,
-                reason="unchanged",
-                size_bytes=src_size,
-                sha256=src_digest,
-            )
-    except OSError:
-        pass
-
     dst_stat = dst.stat()
+    same_file = False
+    try:
+        if os.path.samestat(src_stat, dst_stat):
+            same_file = True
+    except (OSError, AttributeError, TypeError):
+        pass
+    if not same_file:
+        try:
+            same_file = src.resolve() == dst.resolve()
+        except OSError:
+            same_file = False
+    if same_file:
+        return FileStagePlan(
+            needs_copy=False,
+            reason="unchanged",
+            size_bytes=src_size,
+            sha256=sha256_file(src),
+        )
+
     if int(dst_stat.st_size) != src_size:
         return FileStagePlan(
             needs_copy=True,
             reason="size_changed",
             size_bytes=src_size,
-            sha256=src_digest,
+            sha256="" if defer_hash_if_copying else sha256_file(src),
         )
 
+    src_digest = sha256_file(src)
     dst_digest = sha256_file(dst)
     if dst_digest != src_digest:
         return FileStagePlan(
@@ -597,8 +646,14 @@ def plan_file_stage(src: Path, dst: Path) -> FileStagePlan:
     )
 
 
-def _write_temp_copy(src: Path, dst_dir: Path, final_name: str) -> Path:
-    """Stream-copy `src` into a new temp file in `dst_dir`, preserving timestamps."""
+def _write_temp_copy_and_hash(
+    src: Path,
+    dst_dir: Path,
+    final_name: str,
+    *,
+    compute_sha256: bool = False,
+) -> tuple[Path, str]:
+    """Stream-copy `src` into a new temp file in `dst_dir`, optionally hashing inline in one pass."""
     dst_dir.mkdir(parents=True, exist_ok=True)
     src_stat = src.stat()
     fd, tmp_str = tempfile.mkstemp(
@@ -607,13 +662,20 @@ def _write_temp_copy(src: Path, dst_dir: Path, final_name: str) -> Path:
         dir=dst_dir,
     )
     tmp_path = Path(tmp_str)
+    hasher = hashlib.sha256() if compute_sha256 else None
     try:
+        buf_size = min(COPY_CHUNK_BYTES, max(65536, int(src_stat.st_size))) if src_stat.st_size > 0 else 65536
+        buf = bytearray(buf_size)
+        view = memoryview(buf)
         with os.fdopen(fd, "wb") as dst_fh, src.open("rb") as src_fh:
             while True:
-                chunk = src_fh.read(COPY_CHUNK_BYTES)
-                if not chunk:
+                n = src_fh.readinto(buf)
+                if not n:
                     break
-                dst_fh.write(chunk)
+                chunk_view = view[:n]
+                dst_fh.write(chunk_view)
+                if hasher is not None:
+                    hasher.update(chunk_view)
             dst_fh.flush()
             try:
                 os.fsync(dst_fh.fileno())
@@ -623,10 +685,16 @@ def _write_temp_copy(src: Path, dst_dir: Path, final_name: str) -> Path:
             os.utime(tmp_path, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
         except OSError:
             pass
-        return tmp_path
+        return tmp_path, (hasher.hexdigest() if hasher is not None else "")
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _write_temp_copy(src: Path, dst_dir: Path, final_name: str) -> Path:
+    """Stream-copy `src` into a new temp file in `dst_dir`, preserving timestamps."""
+    tmp_path, _ = _write_temp_copy_and_hash(src, dst_dir, final_name, compute_sha256=False)
+    return tmp_path
 
 
 def atomic_copy_file(src: Path, dst: Path) -> None:
@@ -639,17 +707,42 @@ def atomic_copy_file(src: Path, dst: Path) -> None:
         raise
 
 
+def _atomic_copy_file_with_hash(src: Path, dst: Path, *, compute_sha256: bool) -> str:
+    """Atomically copy `src` to `dst` and return its SHA-256 digest when `compute_sha256=True`."""
+    tmp_path, digest = _write_temp_copy_and_hash(
+        src, dst.parent, dst.name, compute_sha256=compute_sha256
+    )
+    try:
+        os.replace(tmp_path, dst)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return digest
+
+
 def atomic_copy_files(pairs: Sequence[tuple[Path, Path]]) -> None:
     """Prepare all temp files first, then atomically replace each destination."""
+    _atomic_copy_files_with_hashes([(src, dst, False) for src, dst in pairs])
+
+
+def _atomic_copy_files_with_hashes(
+    items: Sequence[tuple[Path, Path, bool]],
+) -> list[str]:
+    """Prepare all temp files first (computing SHA-256 inline where requested), then replace."""
     staged: list[tuple[Path, Path]] = []
+    digests: list[str] = []
     replaced: set[Path] = set()
     try:
-        for src, dst in pairs:
-            tmp_path = _write_temp_copy(src, dst.parent, dst.name)
+        for src, dst, need_hash in items:
+            tmp_path, digest = _write_temp_copy_and_hash(
+                src, dst.parent, dst.name, compute_sha256=need_hash
+            )
             staged.append((tmp_path, dst))
+            digests.append(digest)
         for tmp_path, dst in staged:
             os.replace(tmp_path, dst)
             replaced.add(tmp_path)
+        return digests
     except Exception:
         for tmp_path, _ in staged:
             if tmp_path not in replaced:
@@ -747,18 +840,34 @@ def _atomic_stage_mixed(
     byte_pairs: Sequence[tuple[bytes, Path]],
 ) -> None:
     """Prepare all file/bytes temp outputs first, then atomically replace each destination."""
+    _atomic_stage_mixed_with_hashes(
+        [(src, dst, False) for src, dst in file_pairs],
+        byte_pairs,
+    )
+
+
+def _atomic_stage_mixed_with_hashes(
+    file_items: Sequence[tuple[Path, Path, bool]],
+    byte_pairs: Sequence[tuple[bytes, Path]],
+) -> list[str]:
+    """Prepare all file/bytes temp outputs first (hashing inline where requested), then replace."""
     staged: list[tuple[Path, Path]] = []
+    digests: list[str] = []
     replaced: set[Path] = set()
     try:
-        for src, dst in file_pairs:
-            tmp_path = _write_temp_copy(src, dst.parent, dst.name)
+        for src, dst, need_hash in file_items:
+            tmp_path, digest = _write_temp_copy_and_hash(
+                src, dst.parent, dst.name, compute_sha256=need_hash
+            )
             staged.append((tmp_path, dst))
+            digests.append(digest)
         for payload, dst in byte_pairs:
             tmp_path = _write_temp_bytes(payload, dst.parent, dst.name)
             staged.append((tmp_path, dst))
         for tmp_path, dst in staged:
             os.replace(tmp_path, dst)
             replaced.add(tmp_path)
+        return digests
     except Exception:
         for tmp_path, _ in staged:
             if tmp_path not in replaced:
@@ -811,10 +920,13 @@ def validate_wasm_candidate(
         }
 
     expected_total = len(getattr(wasm_mod, "REQUIRED_HOST_IMPORTS", ()))
-    raw: bytes | None = None
+    fallback_size = 0
     try:
-        raw = wasm_path.read_bytes()
-        module = wasm_mod.parse_wasm_module(raw)
+        try:
+            fallback_size = int(wasm_path.stat().st_size)
+        except OSError:
+            fallback_size = 0
+        module = wasm_mod.parse_wasm_file(wasm_path)
         report = wasm_mod.validate_runtime_wasm(
             module,
             require_memory64=True,
@@ -826,7 +938,7 @@ def validate_wasm_candidate(
         return {
             "checked": True,
             "ok": False,
-            "byte_size": len(raw) if raw is not None else 0,
+            "byte_size": fallback_size,
             "is_memory64": False,
             "is_shared_memory": False,
             "all_host_imports_ok": False,
@@ -953,7 +1065,10 @@ def validate_guest_manifest(
     """Validate a `guest_manifest.json` file (non-empty valid JSON object, sanitized module labels)."""
     label = basename_label(manifest_path)
     try:
-        raw_text = manifest_path.read_text(encoding="utf-8-sig")
+        raw_bytes = manifest_path.read_bytes()
+        if raw_bytes.startswith(b"\xef\xbb\xbf"):
+            raw_bytes = raw_bytes[3:]
+        raw_text = raw_bytes.decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         return (
             False,
@@ -961,7 +1076,7 @@ def validate_guest_manifest(
             [sanitize_text(f"failed to read {label}: {exc}")],
         )
 
-    size_bytes = len(raw_text.encode("utf-8"))
+    size_bytes = len(raw_bytes)
     if not raw_text.strip():
         return (
             False,
@@ -1153,14 +1268,19 @@ def _empty_wasm_section() -> dict[str, Any]:
     }
 
 
-def _check_file_within_root(path: Path, root: Path) -> tuple[bool, Path | None]:
+def _check_file_within_root(
+    path: Path,
+    root: Path,
+    *,
+    resolved_root: Path | None = None,
+) -> tuple[bool, Path | None]:
     """Verify `path` exists as a regular file whose resolved target stays inside `root`."""
-    resolved_root = root.resolve()
+    effective_root = root.resolve() if resolved_root is None else resolved_root
     try:
         resolved = path.resolve(strict=True)
     except OSError:
         return False, None
-    if not resolved.is_relative_to(resolved_root):
+    if not resolved.is_relative_to(effective_root):
         return False, None
     if not resolved.is_file():
         return False, None
@@ -1314,10 +1434,13 @@ def stage_wasm_runtime(
                 sanitize_value(warnings),
             )
 
+    defer_hash = not dry_run
     plans: list[tuple[str, Path, Path, bool, FileStagePlan]] = []
     for name, src_file, dst_file, is_side_module in candidates:
         try:
-            plan = plan_file_stage(src_file, dst_file)
+            plan = plan_file_stage(
+                src_file, dst_file, defer_hash_if_copying=defer_hash
+            )
         except (OSError, StageBrowserBootError) as exc:
             wasm_section["status"] = "error"
             errors.append(f"failed to inspect {sanitize_text(name)}: {sanitize_text(str(exc))}")
@@ -1328,14 +1451,15 @@ def stage_wasm_runtime(
             )
         plans.append((name, src_file, dst_file, is_side_module, plan))
 
-    to_copy = [
-        (src_file, dst_file)
-        for _, src_file, dst_file, _, plan in plans
-        if plan.needs_copy
-    ]
-    if to_copy and not dry_run:
+    copy_indices = [idx for idx, (_, _, _, _, plan) in enumerate(plans) if plan.needs_copy]
+    copied_digests: dict[int, str] = {}
+    if copy_indices and not dry_run:
+        to_copy_items = [
+            (plans[idx][1], plans[idx][2], not bool(plans[idx][4].sha256))
+            for idx in copy_indices
+        ]
         try:
-            atomic_copy_files(to_copy)
+            digests = _atomic_copy_files_with_hashes(to_copy_items)
         except OSError as exc:
             wasm_section["status"] = "error"
             errors.append(
@@ -1346,13 +1470,16 @@ def stage_wasm_runtime(
                 sanitize_value(errors),
                 sanitize_value(warnings),
             )
+        for idx, digest in zip(copy_indices, digests):
+            if digest:
+                copied_digests[idx] = digest
 
     copied = 0
     planned = 0
     unchanged = 0
     file_entries: list[dict[str, Any]] = []
     side_module_entries: list[dict[str, Any]] = []
-    for name, _, _, is_side_module, plan in plans:
+    for idx, (name, _, _, is_side_module, plan) in enumerate(plans):
         if not plan.needs_copy:
             unchanged += 1
             action = "unchanged"
@@ -1367,7 +1494,7 @@ def stage_wasm_runtime(
             "action": action,
             "reason": plan.reason,
             "size_bytes": plan.size_bytes,
-            "sha256": plan.sha256,
+            "sha256": copied_digests.get(idx, plan.sha256),
         }
         file_entries.append(entry)
         if is_side_module:
@@ -1413,18 +1540,20 @@ def _empty_shaders_section() -> dict[str, Any]:
 
 def _normalize_hash_hex(raw: Any) -> str | None:
     """Normalize a 64-bit hex shader hash string or integer to canonical `0x` + 16 lowercase hex digits."""
+    if isinstance(raw, str):
+        if len(raw) == 18 and _CANONICAL_HASH_HEX_RE.match(raw) is not None:
+            return raw
+        match = _HASH_HEX_RE.match(raw.strip())
+        if not match:
+            return None
+        return f"0x{int(match.group(1), 16):016x}"
     if isinstance(raw, bool):
         return None
     if isinstance(raw, int):
         if 0 <= raw <= WGPK_MAX_U64:
             return f"0x{raw:016x}"
         return None
-    if not isinstance(raw, str):
-        return None
-    match = _HASH_HEX_RE.match(raw.strip())
-    if not match:
-        return None
-    return f"0x{int(match.group(1), 16):016x}"
+    return None
 
 
 def _wgpk_entry_stride(version: int) -> int:
@@ -1551,78 +1680,156 @@ def validate_wgpk_pack(
                                     f"{data_start} bytes, file is {size_bytes} bytes"
                                 )
                             else:
-                                table_raw = fh.read(table_bytes)
-                                if len(table_raw) < table_bytes:
-                                    errors.append(
-                                        f"WGPK pack {safe_label} truncated while reading entry table"
-                                    )
-                                else:
-                                    table_ok = True
-                                    highest_end = data_start
-                                    entry_errors_reported = 0
-                                    suppressed_entry_errors = 0
-                                    non_empty_ranges: list[tuple[int, int, int]] = []
+                                is_v2 = version == WGPK_VERSION_V2
+                                entry_struct = (
+                                    WGPK_ENTRY_STRUCT_V2 if is_v2 else WGPK_ENTRY_STRUCT_V1
+                                )
+                                highest_end = data_start
+                                entry_errors_reported = 0
+                                suppressed_entry_errors = 0
+                                non_empty_ranges: list[tuple[int, int, int]] = []
+                                monotonic_non_overlapping = True
+                                prev_end = 0
+                                stage_names = WGPK_STAGE_NAMES
+                                processed = 0
+                                table_truncated = False
 
-                                    for idx in range(entry_count):
-                                        base = idx * entry_stride
-                                        shader_hash, stage_raw, _res, offset, length = (
-                                            _unpack_wgpk_entry(version, table_raw, base)
+                                while processed < entry_count:
+                                    batch = min(WGPK_TOC_CHUNK_ENTRIES, entry_count - processed)
+                                    chunk_len = batch * entry_stride
+                                    chunk = fh.read(chunk_len)
+                                    if len(chunk) < chunk_len:
+                                        errors.append(
+                                            f"WGPK pack {safe_label} truncated while reading entry table"
                                         )
-                                        stage_name = WGPK_STAGE_NAMES.get(stage_raw)
-                                        if stage_name is None:
-                                            invalid_stage_entries += 1
-                                            if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:
-                                                errors.append(
-                                                    f"WGPK pack {safe_label} entry {idx} has "
-                                                    f"invalid shader stage {stage_raw}"
-                                                )
-                                                entry_errors_reported += 1
-                                            else:
-                                                suppressed_entry_errors += 1
-                                        else:
-                                            stage_counts[stage_name] += 1
-                                            entry_stages[f"0x{shader_hash:016x}"] = stage_name
+                                        table_truncated = True
+                                        break
 
-                                        payload_end = offset + length
-                                        if (
-                                            offset < data_start
-                                            or payload_end > max_offset_limit
-                                            or payload_end > size_bytes
-                                        ):
-                                            out_of_bounds_entries += 1
-                                            if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:
-                                                if offset < data_start:
-                                                    reason = (
-                                                        f"overlaps header/entry table "
-                                                        f"(offset {offset} < data_start {data_start})"
+                                    idx = processed
+                                    if is_v2:
+                                        for shader_hash, stage_raw, _res, length, offset in entry_struct.iter_unpack(chunk):
+                                            stage_name = stage_names.get(stage_raw)
+                                            if stage_name is None:
+                                                invalid_stage_entries += 1
+                                                if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:
+                                                    errors.append(
+                                                        f"WGPK pack {safe_label} entry {idx} has "
+                                                        f"invalid shader stage {stage_raw}"
                                                     )
-                                                elif payload_end > max_offset_limit:
-                                                    width = "uint64" if version == WGPK_VERSION_V2 else "uint32"
-                                                    reason = (
-                                                        f"range overflows {width} "
-                                                        f"[{offset}..+{length}]"
-                                                    )
+                                                    entry_errors_reported += 1
                                                 else:
-                                                    reason = (
-                                                        f"exceeds pack bounds "
-                                                        f"[{data_start}..{size_bytes}]"
-                                                    )
-                                                errors.append(
-                                                    f"WGPK pack {safe_label} entry {idx} payload "
-                                                    f"[{offset}..+{length}] {reason}"
-                                                )
-                                                entry_errors_reported += 1
+                                                    suppressed_entry_errors += 1
                                             else:
-                                                suppressed_entry_errors += 1
-                                        else:
-                                            if payload_end > highest_end:
-                                                highest_end = payload_end
-                                            if length > 0:
-                                                non_empty_ranges.append((offset, payload_end, idx))
+                                                stage_counts[stage_name] += 1
+                                                entry_stages[f"0x{shader_hash:016x}"] = stage_name
 
-                                    if len(non_empty_ranges) > 1:
-                                        non_empty_ranges.sort(key=lambda item: (item[0], item[1]))
-                                        for prev, curr in zip(non_empty_ranges, non_empty_ranges[1:]):
+                                            payload_end = offset + length
+                                            if (
+                                                offset < data_start
+                                                or payload_end > max_offset_limit
+                                                or payload_end > size_bytes
+                                            ):
+                                                out_of_bounds_entries += 1
+                                                if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:
+                                                    if offset < data_start:
+                                                        reason = (
+                                                            f"overlaps header/entry table "
+                                                            f"(offset {offset} < data_start {data_start})"
+                                                        )
+                                                    elif payload_end > max_offset_limit:
+                                                        reason = (
+                                                            f"range overflows uint64 "
+                                                            f"[{offset}..+{length}]"
+                                                        )
+                                                    else:
+                                                        reason = (
+                                                            f"exceeds pack bounds "
+                                                            f"[{data_start}..{size_bytes}]"
+                                                        )
+                                                    errors.append(
+                                                        f"WGPK pack {safe_label} entry {idx} payload "
+                                                        f"[{offset}..+{length}] {reason}"
+                                                    )
+                                                    entry_errors_reported += 1
+                                                else:
+                                                    suppressed_entry_errors += 1
+                                            else:
+                                                if payload_end > highest_end:
+                                                    highest_end = payload_end
+                                                if length > 0:
+                                                    if offset < prev_end:
+                                                        monotonic_non_overlapping = False
+                                                    else:
+                                                        prev_end = payload_end
+                                                    non_empty_ranges.append((offset, payload_end, idx))
+                                            idx += 1
+                                    else:
+                                        for shader_hash, stage_raw, _res, offset, length in entry_struct.iter_unpack(chunk):
+                                            stage_name = stage_names.get(stage_raw)
+                                            if stage_name is None:
+                                                invalid_stage_entries += 1
+                                                if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:
+                                                    errors.append(
+                                                        f"WGPK pack {safe_label} entry {idx} has "
+                                                        f"invalid shader stage {stage_raw}"
+                                                    )
+                                                    entry_errors_reported += 1
+                                                else:
+                                                    suppressed_entry_errors += 1
+                                            else:
+                                                stage_counts[stage_name] += 1
+                                                entry_stages[f"0x{shader_hash:016x}"] = stage_name
+
+                                            payload_end = offset + length
+                                            if (
+                                                offset < data_start
+                                                or payload_end > max_offset_limit
+                                                or payload_end > size_bytes
+                                            ):
+                                                out_of_bounds_entries += 1
+                                                if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:
+                                                    if offset < data_start:
+                                                        reason = (
+                                                            f"overlaps header/entry table "
+                                                            f"(offset {offset} < data_start {data_start})"
+                                                        )
+                                                    elif payload_end > max_offset_limit:
+                                                        reason = (
+                                                            f"range overflows uint32 "
+                                                            f"[{offset}..+{length}]"
+                                                        )
+                                                    else:
+                                                        reason = (
+                                                            f"exceeds pack bounds "
+                                                            f"[{data_start}..{size_bytes}]"
+                                                        )
+                                                    errors.append(
+                                                        f"WGPK pack {safe_label} entry {idx} payload "
+                                                        f"[{offset}..+{length}] {reason}"
+                                                    )
+                                                    entry_errors_reported += 1
+                                                else:
+                                                    suppressed_entry_errors += 1
+                                            else:
+                                                if payload_end > highest_end:
+                                                    highest_end = payload_end
+                                                if length > 0:
+                                                    if offset < prev_end:
+                                                        monotonic_non_overlapping = False
+                                                    else:
+                                                        prev_end = payload_end
+                                                    non_empty_ranges.append((offset, payload_end, idx))
+                                            idx += 1
+
+                                    processed += batch
+
+                                if not table_truncated:
+                                    table_ok = True
+                                    if not monotonic_non_overlapping and len(non_empty_ranges) > 1:
+                                        non_empty_ranges.sort()
+                                        range_it = iter(non_empty_ranges)
+                                        prev = next(range_it)
+                                        for curr in range_it:
                                             if curr[0] < prev[1]:
                                                 overlapping_payloads += 1
                                                 if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:
@@ -1634,6 +1841,7 @@ def validate_wgpk_pack(
                                                     entry_errors_reported += 1
                                                 else:
                                                     suppressed_entry_errors += 1
+                                            prev = curr
 
                                     if suppressed_entry_errors > 0:
                                         errors.append(
@@ -1704,8 +1912,7 @@ def check_wgpk_sidecar_sync(
     matched = 0
     missing_in_sidecar: list[str] = []
     stage_mismatches: list[str] = []
-    for hash_hex in sorted(norm_pack):
-        pack_stage = norm_pack[hash_hex]
+    for hash_hex, pack_stage in norm_pack.items():
         if hash_hex not in norm_sidecar:
             missing_in_sidecar.append(hash_hex)
         else:
@@ -1716,14 +1923,28 @@ def check_wgpk_sidecar_sync(
                     f"{hash_hex} (pack={pack_stage}, sidecar={sc_stage})"
                 )
 
-    extra_in_sidecar = sorted(k for k in norm_sidecar if k not in norm_pack)
+    missing_samples = (
+        heapq.nsmallest(WGPK_MAX_SAMPLE_HASHES, missing_in_sidecar)
+        if missing_in_sidecar
+        else []
+    )
+    mismatch_samples = (
+        heapq.nsmallest(WGPK_MAX_SAMPLE_HASHES, stage_mismatches)
+        if stage_mismatches
+        else []
+    )
+    extra_keys = norm_sidecar.keys() - norm_pack.keys()
+    extra_count = len(extra_keys)
+    extra_samples = (
+        heapq.nsmallest(WGPK_MAX_SAMPLE_HASHES, extra_keys) if extra_count else []
+    )
     pack_count = len(norm_pack)
     sidecar_count = len(sidecar_stages)
 
     if stage_mismatches:
         errors.append(
             f"sidecar {safe_sidecar} stage mismatch with {safe_pack}: "
-            f"{len(stage_mismatches)} shader(s) disagree ({', '.join(stage_mismatches[:4])})"
+            f"{len(stage_mismatches)} shader(s) disagree ({', '.join(mismatch_samples[:4])})"
         )
 
     if pack_count > 0:
@@ -1749,11 +1970,11 @@ def check_wgpk_sidecar_sync(
         "sidecar_stage_count": sidecar_count,
         "matched_hash_count": matched,
         "missing_in_sidecar_count": len(missing_in_sidecar),
-        "missing_in_sidecar_samples": missing_in_sidecar[:WGPK_MAX_SAMPLE_HASHES],
-        "extra_in_sidecar_count": len(extra_in_sidecar),
-        "extra_in_sidecar_samples": extra_in_sidecar[:WGPK_MAX_SAMPLE_HASHES],
+        "missing_in_sidecar_samples": missing_samples,
+        "extra_in_sidecar_count": extra_count,
+        "extra_in_sidecar_samples": extra_samples,
         "stage_mismatch_count": len(stage_mismatches),
-        "stage_mismatch_samples": stage_mismatches[:WGPK_MAX_SAMPLE_HASHES],
+        "stage_mismatch_samples": mismatch_samples,
         "synchronized": synchronized,
         "ok": len(errors) == 0,
     }
@@ -1773,7 +1994,10 @@ def validate_reflection_manifest(
     stage_counts: dict[str, int] = {"vertex": 0, "fragment": 0, "compute": 0}
 
     try:
-        raw_text = manifest_path.read_text(encoding="utf-8-sig")
+        raw_bytes = manifest_path.read_bytes()
+        if raw_bytes.startswith(b"\xef\xbb\xbf"):
+            raw_bytes = raw_bytes[3:]
+        raw_text = raw_bytes.decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         errors.append(sanitize_text(f"failed to read {label}: {exc}"))
         return (
@@ -1783,7 +2007,7 @@ def validate_reflection_manifest(
             warnings,
         )
 
-    size_bytes = len(raw_text.encode("utf-8"))
+    size_bytes = len(raw_bytes)
     if not raw_text.strip():
         errors.append(f"invalid {label}: file is empty")
         return (
@@ -1888,6 +2112,8 @@ def validate_reflection_manifest(
     matched_hashes = 0
     missing_in_manifest: list[str] = []
     stage_mismatches: list[str] = []
+    missing_samples: list[str] = []
+    mismatch_samples: list[str] = []
     hash_parity_ok: bool | None = None
     if pack_entries is not None and isinstance(shaders_map, dict):
         norm_pack = {
@@ -1895,8 +2121,7 @@ def validate_reflection_manifest(
             for k, st in pack_entries.items()
             if (norm := _normalize_hash_hex(k)) is not None
         }
-        for hash_hex in sorted(norm_pack):
-            pack_stage = norm_pack[hash_hex]
+        for hash_hex, pack_stage in norm_pack.items():
             if hash_hex not in norm_manifest_shaders:
                 missing_in_manifest.append(hash_hex)
             else:
@@ -1906,11 +2131,21 @@ def validate_reflection_manifest(
                     stage_mismatches.append(
                         f"{hash_hex} (pack={pack_stage}, manifest={manifest_stage})"
                     )
+        missing_samples = (
+            heapq.nsmallest(WGPK_MAX_SAMPLE_HASHES, missing_in_manifest)
+            if missing_in_manifest
+            else []
+        )
+        mismatch_samples = (
+            heapq.nsmallest(WGPK_MAX_SAMPLE_HASHES, stage_mismatches)
+            if stage_mismatches
+            else []
+        )
         hash_parity_ok = len(missing_in_manifest) == 0 and len(stage_mismatches) == 0
         if stage_mismatches:
             errors.append(
                 f"{label} stage mismatch with WGPK pack: {len(stage_mismatches)} shader(s) disagree "
-                f"({', '.join(stage_mismatches[:4])})"
+                f"({', '.join(mismatch_samples[:4])})"
             )
         if missing_in_manifest:
             errors.append(
@@ -1930,9 +2165,9 @@ def validate_reflection_manifest(
         "stage_counts": stage_counts,
         "matched_hash_count": matched_hashes,
         "missing_in_manifest_count": len(missing_in_manifest),
-        "missing_in_manifest_samples": missing_in_manifest[:WGPK_MAX_SAMPLE_HASHES],
+        "missing_in_manifest_samples": missing_samples,
         "stage_mismatch_count": len(stage_mismatches),
-        "stage_mismatch_samples": stage_mismatches[:WGPK_MAX_SAMPLE_HASHES],
+        "stage_mismatch_samples": mismatch_samples,
         "hash_parity_ok": hash_parity_ok,
         "errors": sanitize_value(errors),
     }
@@ -2590,10 +2825,13 @@ def stage_shader_pack(
             "utf-8"
         )
 
+        defer_hash = not dry_run
         pack_plan: FileStagePlan | None = None
         if src_pack is not None:
             try:
-                pack_plan = plan_file_stage(src_pack, dst_pack)
+                pack_plan = plan_file_stage(
+                    src_pack, dst_pack, defer_hash_if_copying=defer_hash
+                )
             except (OSError, StageBrowserBootError) as exc:
                 shaders_section["status"] = "error"
                 errors.append(
@@ -2609,7 +2847,9 @@ def stage_shader_pack(
         manifest_plan: FileStagePlan | None = None
         if manifest_resolved is not None:
             try:
-                manifest_plan = plan_file_stage(manifest_resolved, dst_manifest)
+                manifest_plan = plan_file_stage(
+                    manifest_resolved, dst_manifest, defer_hash_if_copying=defer_hash
+                )
             except (OSError, StageBrowserBootError) as exc:
                 shaders_section["status"] = "error"
                 errors.append(
@@ -2636,18 +2876,22 @@ def stage_shader_pack(
                 sanitize_value(warnings),
             )
 
-        file_pairs: list[tuple[Path, Path]] = []
+        file_items: list[tuple[str, Path, Path, bool]] = []
         byte_pairs: list[tuple[bytes, Path]] = []
         if src_pack is not None and pack_plan is not None and pack_plan.needs_copy:
-            file_pairs.append((src_pack, dst_pack))
+            file_items.append(("pack", src_pack, dst_pack, not bool(pack_plan.sha256)))
         if manifest_resolved is not None and manifest_plan is not None and manifest_plan.needs_copy:
-            file_pairs.append((manifest_resolved, dst_manifest))
+            file_items.append(("manifest", manifest_resolved, dst_manifest, not bool(manifest_plan.sha256)))
         if sidecar_plan.needs_copy:
             byte_pairs.append((merged_payload, dst_sidecar))
 
-        if (file_pairs or byte_pairs) and not dry_run:
+        inline_digests: dict[str, str] = {}
+        if (file_items or byte_pairs) and not dry_run:
             try:
-                _atomic_stage_mixed(file_pairs, byte_pairs)
+                digests = _atomic_stage_mixed_with_hashes(
+                    [(src_p, dst_p, need_h) for _, src_p, dst_p, need_h in file_items],
+                    byte_pairs,
+                )
             except OSError as exc:
                 shaders_section["status"] = "error"
                 errors.append(
@@ -2658,6 +2902,9 @@ def stage_shader_pack(
                     sanitize_value(errors),
                     sanitize_value(warnings),
                 )
+            for (tag, _, _, _), digest in zip(file_items, digests):
+                if digest:
+                    inline_digests[tag] = digest
 
         copied = 0
         planned = 0
@@ -2677,7 +2924,7 @@ def stage_shader_pack(
                 "action": pack_action,
                 "reason": pack_plan.reason,
                 "size_bytes": pack_plan.size_bytes,
-                "sha256": pack_plan.sha256,
+                "sha256": inline_digests.get("pack", pack_plan.sha256),
             }
             if wgpk_summary is not None:
                 pack_entry["wgpk_version"] = wgpk_summary.get("version")
@@ -2699,7 +2946,7 @@ def stage_shader_pack(
                 "action": manifest_action,
                 "reason": manifest_plan.reason,
                 "size_bytes": manifest_plan.size_bytes,
-                "sha256": manifest_plan.sha256,
+                "sha256": inline_digests.get("manifest", manifest_plan.sha256),
                 "source": manifest_source,
             }
             if manifest_action in ("copied", "unchanged"):
@@ -2785,10 +3032,13 @@ def stage_shader_pack(
     if manifest_resolved is not None:
         candidates.append(("manifest", REFLECTION_MANIFEST_NAME, manifest_resolved, dst_manifest))
 
+    defer_hash = not dry_run
     plans: list[tuple[str, str, Path, Path, FileStagePlan]] = []
     for kind, dest_name, src_file, dst_file in candidates:
         try:
-            plan = plan_file_stage(src_file, dst_file)
+            plan = plan_file_stage(
+                src_file, dst_file, defer_hash_if_copying=defer_hash
+            )
         except (OSError, StageBrowserBootError) as exc:
             shaders_section["status"] = "error"
             errors.append(
@@ -2802,14 +3052,15 @@ def stage_shader_pack(
             )
         plans.append((kind, dest_name, src_file, dst_file, plan))
 
-    to_copy = [
-        (src_file, dst_file)
-        for _, _, src_file, dst_file, plan in plans
-        if plan.needs_copy
-    ]
-    if to_copy and not dry_run:
+    copy_indices = [idx for idx, (_, _, _, _, plan) in enumerate(plans) if plan.needs_copy]
+    copied_digests: dict[int, str] = {}
+    if copy_indices and not dry_run:
+        to_copy_items = [
+            (plans[idx][2], plans[idx][3], not bool(plans[idx][4].sha256))
+            for idx in copy_indices
+        ]
         try:
-            atomic_copy_files(to_copy)
+            digests = _atomic_copy_files_with_hashes(to_copy_items)
         except OSError as exc:
             shaders_section["status"] = "error"
             errors.append(
@@ -2820,11 +3071,14 @@ def stage_shader_pack(
                 sanitize_value(errors),
                 sanitize_value(warnings),
             )
+        for idx, digest in zip(copy_indices, digests):
+            if digest:
+                copied_digests[idx] = digest
 
     copied = 0
     planned = 0
     unchanged = 0
-    for kind, dest_name, _, _, plan in plans:
+    for idx, (kind, dest_name, _, _, plan) in enumerate(plans):
         if not plan.needs_copy:
             unchanged += 1
             action = "unchanged"
@@ -2840,7 +3094,7 @@ def stage_shader_pack(
             "action": action,
             "reason": plan.reason,
             "size_bytes": plan.size_bytes,
-            "sha256": plan.sha256,
+            "sha256": copied_digests.get(idx, plan.sha256),
         }
         if kind == "pack":
             if wgpk_summary is not None:
@@ -3933,6 +4187,7 @@ def stage_browser_boot(
                 artifact_entries: list[dict[str, Any]] = []
                 boot_failed = False
 
+                defer_hash = not dry_run
                 for artifact in discovery.artifacts:
                     dst_file = (boot_path / artifact.rel_posix)
                     # Guard against destination path traversal even if rel_posix were strange.
@@ -3943,7 +4198,11 @@ def stage_browser_boot(
                         )
                         continue
                     try:
-                        plan = plan_file_stage(artifact.source_path, dst_file)
+                        plan = plan_file_stage(
+                            artifact.source_path,
+                            dst_file,
+                            defer_hash_if_copying=defer_hash,
+                        )
                     except (OSError, StageBrowserBootError) as exc:
                         boot_failed = True
                         errors.append(
@@ -3953,6 +4212,7 @@ def stage_browser_boot(
                         continue
 
                     total_bytes += plan.size_bytes
+                    digest = plan.sha256
                     if not plan.needs_copy:
                         unchanged += 1
                         action = "unchanged"
@@ -3961,7 +4221,14 @@ def stage_browser_boot(
                         action = "plan_copy"
                     else:
                         try:
-                            atomic_copy_file(artifact.source_path, dst_file)
+                            need_hash = not bool(digest)
+                            inline_digest = _atomic_copy_file_with_hash(
+                                artifact.source_path,
+                                dst_file,
+                                compute_sha256=need_hash,
+                            )
+                            if need_hash:
+                                digest = inline_digest
                         except OSError as exc:
                             boot_failed = True
                             errors.append(
@@ -3979,7 +4246,7 @@ def stage_browser_boot(
                             "action": action,
                             "reason": plan.reason,
                             "size_bytes": plan.size_bytes,
-                            "sha256": plan.sha256,
+                            "sha256": digest,
                         }
                     )
 

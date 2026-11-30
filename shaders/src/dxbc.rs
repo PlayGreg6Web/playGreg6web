@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 
 use crate::convert::{fnv1a_64, format_shader_hash};
@@ -707,37 +707,57 @@ fn parse_dxbc_chunks_with_header(
         }
     }
 
-    let mut seen_tags: BTreeMap<[u8; 4], usize> = BTreeMap::new();
-    for entry in &parsed {
-        if let Some(&prev_idx) = seen_tags.get(&entry.chunk.fourcc) {
-            let (first_index, duplicate_index) = if prev_idx <= entry.table_index {
-                (prev_idx, entry.table_index)
-            } else {
-                (entry.table_index, prev_idx)
-            };
-            return Err(DxbcError::DuplicateChunkTag {
-                fourcc: entry.chunk.fourcc,
-                first_index,
-                duplicate_index,
-            });
+    if parsed.len() <= 32 {
+        for (i, entry) in parsed.iter().enumerate() {
+            if let Some(prev) = parsed[..i]
+                .iter()
+                .find(|prev| prev.chunk.fourcc == entry.chunk.fourcc)
+            {
+                let prev_idx = prev.table_index;
+                let (first_index, duplicate_index) = if prev_idx <= entry.table_index {
+                    (prev_idx, entry.table_index)
+                } else {
+                    (entry.table_index, prev_idx)
+                };
+                return Err(DxbcError::DuplicateChunkTag {
+                    fourcc: entry.chunk.fourcc,
+                    first_index,
+                    duplicate_index,
+                });
+            }
         }
-        seen_tags.insert(entry.chunk.fourcc, entry.table_index);
+    } else {
+        let mut seen_tags: HashMap<[u8; 4], usize> = HashMap::with_capacity(parsed.len());
+        for entry in &parsed {
+            if let Some(&prev_idx) = seen_tags.get(&entry.chunk.fourcc) {
+                let (first_index, duplicate_index) = if prev_idx <= entry.table_index {
+                    (prev_idx, entry.table_index)
+                } else {
+                    (entry.table_index, prev_idx)
+                };
+                return Err(DxbcError::DuplicateChunkTag {
+                    fourcc: entry.chunk.fourcc,
+                    first_index,
+                    duplicate_index,
+                });
+            }
+            seen_tags.insert(entry.chunk.fourcc, entry.table_index);
+        }
     }
 
     Ok(parsed.into_iter().map(|entry| entry.chunk).collect())
 }
 
-/// Parse a DXBC / DXIL shader container binary into a structured [`DxbcInfo`] summary.
-///
-/// Computes the deterministic 64-bit FNV-1a hash over `bytes` and summarizes recognized chunks
-/// (`DXIL`, `SHDR`, `SHEX`, `RDEF`, `ISGN`/`OSGN`/`ISG1`/`OSG1`/`PSG1`/`PCSG`, `STAT`, `HASH`,
-/// `SFI0`) in deterministic canonical ascending-offset order without retaining raw shader bytecode.
-pub fn parse_dxbc(bytes: &[u8]) -> Result<DxbcInfo, DxbcError> {
+/// Single-pass DXBC parser returning both the summarized [`DxbcInfo`] and zero-copy
+/// [`DxbcChunkRef`] slices so downstream reflection never validates/sorts chunks twice.
+pub(crate) fn parse_dxbc_with_chunks(
+    bytes: &[u8],
+) -> Result<(DxbcInfo, Vec<DxbcChunkRef<'_>>), DxbcError> {
     let header = parse_dxbc_header(bytes)?;
     let chunk_refs = parse_dxbc_chunks_with_header(bytes, header.total_size, header.chunk_count)?;
 
     let mut chunks = Vec::with_capacity(chunk_refs.len());
-    for chunk in chunk_refs {
+    for chunk in &chunk_refs {
         let size = u32::try_from(chunk.payload.len())
             .map_err(|_| DxbcError::Overflow("chunk payload exceeds u32::MAX".to_string()))?;
         let detail = summarize_chunk(chunk.fourcc, chunk.payload);
@@ -749,7 +769,7 @@ pub fn parse_dxbc(bytes: &[u8]) -> Result<DxbcInfo, DxbcError> {
         });
     }
 
-    Ok(DxbcInfo {
+    let info = DxbcInfo {
         fnv1a_hash: fnv1a_64(bytes),
         digest: header.digest,
         version_major: header.version_major,
@@ -757,7 +777,18 @@ pub fn parse_dxbc(bytes: &[u8]) -> Result<DxbcInfo, DxbcError> {
         total_size: header.total_size,
         actual_bytes: bytes.len(),
         chunks,
-    })
+    };
+    Ok((info, chunk_refs))
+}
+
+/// Parse a DXBC / DXIL shader container binary into a structured [`DxbcInfo`] summary.
+///
+/// Computes the deterministic 64-bit FNV-1a hash over `bytes` and summarizes recognized chunks
+/// (`DXIL`, `SHDR`, `SHEX`, `RDEF`, `ISGN`/`OSGN`/`ISG1`/`OSG1`/`PSG1`/`PCSG`, `STAT`, `HASH`,
+/// `SFI0`) in deterministic canonical ascending-offset order without retaining raw shader bytecode.
+pub fn parse_dxbc(bytes: &[u8]) -> Result<DxbcInfo, DxbcError> {
+    let (info, _) = parse_dxbc_with_chunks(bytes)?;
+    Ok(info)
 }
 
 fn parse_dxbc_header(bytes: &[u8]) -> Result<ParsedHeader, DxbcError> {
@@ -1048,9 +1079,11 @@ fn read_c_string(bytes: &[u8], offset: usize, max_len: usize) -> Option<String> 
 }
 
 fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        let _ = write!(out, "{b:02x}");
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xF) as usize] as char);
     }
     out
 }

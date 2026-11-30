@@ -13,6 +13,7 @@ import {
   MIN_SCRIPT_HOLD_MS,
   CHROME_MENU_FLOW_4_HOLD_MS,
   CHROME_LEGAL_TERMS_ACCEPT_OFFSETS,
+  CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS,
   DEFAULT_VISIBLE_FRAME_FALLBACK_MS,
   FIRST_VISIBLE_FRAME_INITIAL_A_DELAY_MS,
   FIRST_VISIBLE_FRAME_INITIAL_A_HOLD_MS,
@@ -1319,8 +1320,8 @@ test('W362 chrome-to-ingame preset drives Start Screen -> LEGAL NOTICES -> Legal
   assert.equal(Object.isFrozen(spec), true);
   assert.equal(spec.name, 'chrome-to-ingame');
   assert.equal(spec.loop, undefined);
-  // 24 Phase 1 (5s..74s) + 81 Phase 2 (9x9: 80s..206s warm+cold) + 56 Phase 3 (4x14) + 16 Phase 4a + 25 Phase 4b (4x6 + 1) = 202 events
-  assert.equal(spec.events.length, 202);
+  // 24 Phase 1 (5s..74s) + 81 Phase 2 (9x9: 80s..206s warm+cold) + 48 Phase 3 (4-stage full-scroll Gray code) + 16 Phase 4a + 25 Phase 4b (4x6 + 1) = 194 events
+  assert.equal(spec.events.length, 194);
   assert.equal(spec.events[0].atMs, 5000);
   assert.equal(spec.events[spec.events.length - 1].atMs, 418000);
 
@@ -1386,27 +1387,24 @@ test('W362 chrome-to-ingame preset drives Start Screen -> LEGAL NOTICES -> Legal
   }
   assert.equal(expectedCount, 105);
 
-  // Phase 3 (210s..274s): 4 rounds of 16 s CHROME_LEGAL_TERMS_ACCEPT_OFFSETS (Up x6 -> A -> Down -> A -> Down -> A).
-  for (let round = 0; round < 4; round++) {
-    const base = 210000 + round * 16000;
-    for (const step of CHROME_LEGAL_TERMS_ACCEPT_OFFSETS) {
-      expectedCount += 1;
-      const t = base + step.offsetMs;
-      const s = player.sampleAt(t);
-      if (step.button !== undefined) {
-        assert.equal(s.buttonsMask, step.button, `Phase 3 round ${round} +${step.offsetMs}`);
-        assert.equal(player.sampleAt(t + step.holdMs - 1).buttonsMask, step.button);
-      } else {
-        assert.equal(s.buttonsMask, 0);
-        assert.equal(s.sticks?.ry, step.sticks.ry, `Phase 3 round ${round} scroll +${step.offsetMs}`);
-        assert.equal(player.sampleAt(t + step.holdMs - 1).sticks?.ry, step.sticks.ry);
-      }
-      assert.equal(player.sampleAt(t + step.holdMs).buttonsMask, 0);
-      assert.equal(player.sampleAt(t + step.holdMs).sticks, undefined);
-      assert.equal(player.pressCountAt(t), expectedCount);
+  // Phase 3 (210s..277.42s): 4-stage full-scroll Gray-code CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS.
+  for (const step of CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS) {
+    expectedCount += 1;
+    const t = 210000 + step.offsetMs;
+    const s = player.sampleAt(t);
+    if (step.button !== undefined) {
+      assert.equal(s.buttonsMask, step.button, `Phase 3 +${step.offsetMs}`);
+      assert.equal(player.sampleAt(t + step.holdMs - 1).buttonsMask, step.button);
+    } else {
+      assert.equal(s.buttonsMask, 0);
+      assert.equal(s.sticks?.ry, step.sticks.ry, `Phase 3 scroll +${step.offsetMs}`);
+      assert.equal(player.sampleAt(t + step.holdMs - 1).sticks?.ry, step.sticks.ry);
     }
+    assert.equal(player.sampleAt(t + step.holdMs).buttonsMask, 0);
+    assert.equal(player.sampleAt(t + step.holdMs).sticks, undefined);
+    assert.equal(player.pressCountAt(t), expectedCount);
   }
-  assert.equal(expectedCount, 161);
+  assert.equal(expectedCount, 153);
 
   // Phase 4a (280s..340s): Main Menu -> Story Mode spaced A every 4000 ms (16 presses).
   for (let atMs = 280000; atMs <= 340000; atMs += 4000) {
@@ -1416,7 +1414,7 @@ test('W362 chrome-to-ingame preset drives Start Screen -> LEGAL NOTICES -> Legal
     assert.equal(player.sampleAt(atMs + 220).buttonsMask, 0);
     assert.equal(player.pressCountAt(atMs), expectedCount);
   }
-  assert.equal(expectedCount, 177);
+  assert.equal(expectedCount, 169);
 
   // Phase 4b (346s..420s): Gentle in-game left-stick forward + right-stick look sweeps + A confirms.
   assert.equal(player.sampleAt(346000).buttonsMask, INPUT_BUTTONS.A);
@@ -1428,7 +1426,7 @@ test('W362 chrome-to-ingame preset drives Start Screen -> LEGAL NOTICES -> Legal
   assert.equal(player.sampleAt(418000).buttonsMask, INPUT_BUTTONS.A);
   assert.equal(player.sampleAt(418220).buttonsMask, 0);
   assert.equal(player.nextTransitionMs(418220), null);
-  assert.equal(player.pressCountAt(450000), 202);
+  assert.equal(player.pressCountAt(450000), 194);
 
   // Zero B presses across entire 425 s window; only A, DPAD_UP, DPAD_DOWN buttons ever used.
   const allowed = new Set([0, INPUT_BUTTONS.A, INPUT_BUTTONS.DPAD_UP, INPUT_BUTTONS.DPAD_DOWN]);
@@ -1494,25 +1492,25 @@ test('W362 InputBridge re-anchors chrome-to-ingame to FIRST_VISIBLE_FRAME, write
   clock.advanceTo(visibleAt + 156500);
   assert.equal(bridge.getSnapshot().buttons, INPUT_BUTTONS.A);
 
-  // Phase 3 ROCKSTAR GAMES LEGAL TERMS & POLICIES checkbox sequence at +210s:
-  // Up x6 -> scroll ry:-0.95 -> A (Privacy Policy) -> Down -> scroll ry:-0.95 -> A (ToS) -> Down -> A (Confirm >)
+  // Phase 3 ROCKSTAR GAMES LEGAL TERMS & POLICIES full-scroll checkbox sequence at +210s:
+  // Up x6 -> 8.5 s scroll ry:-1.0 -> A (Privacy Policy) -> Down -> 8.5 s scroll ry:-1.0 -> A (ToS) -> Down -> A (Confirm >)
   clock.advanceTo(visibleAt + 210000);
   assert.equal(bridge.getSnapshot().buttons, INPUT_BUTTONS.DPAD_UP);
   clock.advanceTo(visibleAt + 212700);
   assert.equal(bridge.getSnapshot().buttons, 0);
-  assert.ok(Math.abs(bridge.getSnapshot().ry - -0.95) < 1e-5);
-  clock.advanceTo(visibleAt + 214000);
+  assert.ok(Math.abs(bridge.getSnapshot().ry - -1.0) < 1e-5);
+  clock.advanceTo(visibleAt + 221600);
   assert.equal(bridge.getSnapshot().buttons, INPUT_BUTTONS.A);
   assert.equal(bridge.getSnapshot().ry, 0);
-  clock.advanceTo(visibleAt + 215200);
+  clock.advanceTo(visibleAt + 222400);
   assert.equal(bridge.getSnapshot().buttons, INPUT_BUTTONS.DPAD_DOWN);
-  clock.advanceTo(visibleAt + 215800);
-  assert.ok(Math.abs(bridge.getSnapshot().ry - -0.95) < 1e-5);
-  clock.advanceTo(visibleAt + 217100);
+  clock.advanceTo(visibleAt + 223000);
+  assert.ok(Math.abs(bridge.getSnapshot().ry - -1.0) < 1e-5);
+  clock.advanceTo(visibleAt + 231900);
   assert.equal(bridge.getSnapshot().buttons, INPUT_BUTTONS.A);
-  clock.advanceTo(visibleAt + 218300);
+  clock.advanceTo(visibleAt + 232700);
   assert.equal(bridge.getSnapshot().buttons, INPUT_BUTTONS.DPAD_DOWN);
-  clock.advanceTo(visibleAt + 219500);
+  clock.advanceTo(visibleAt + 233500);
   assert.equal(bridge.getSnapshot().buttons, INPUT_BUTTONS.A);
 
   // Phase 4 Main Menu A -> in-game left-stick forward & right-stick look sweeps.

@@ -1,5 +1,6 @@
 #include "gpu/xbox_embedded_native.h"
 
+#include <bit>
 #include <cstring>
 
 #include "os/xbox_scarlett_guest.h"
@@ -10,6 +11,9 @@ namespace {
 
 constexpr uint32_t kDxbcMagic = 0x43425844u;  // "DXBC"
 constexpr uint32_t kDxilPart = 0x4C495844u;   // "DXIL"
+constexpr uint32_t kXdatMagic = 0x54414458u;  // "XDAT"
+constexpr uint32_t kXbchMagic = 0x48434258u;  // "XBCH"
+constexpr uint32_t kFssmMagic = 0x4D535346u;  // "FSSM"
 constexpr size_t kXdatOffset = 0x18;
 constexpr uint32_t kMaxXdatEntries = 64;
 constexpr uint32_t kKindNative = 0x0d;
@@ -36,28 +40,40 @@ constexpr Slot kSlots[] = {{EmbeddedStage::Ls, 0x08}, {EmbeddedStage::Hs, 0x10},
                            {EmbeddedStage::Gs, 0x20}, {EmbeddedStage::Vs, 0x28}, {EmbeddedStage::Ps, 0x30},
                            {EmbeddedStage::Ms, 0x48}, {EmbeddedStage::Cs, 0x60}};
 
-bool in(size_t len, uint64_t at, uint64_t n) {
+inline bool in(size_t len, uint64_t at, uint64_t n) {
     return at <= len && n <= len - at;
 }
 
-uint32_t u32(const uint8_t* p, size_t at) {
-    uint32_t v;
-    std::memcpy(&v, p + at, 4);
-    return v;
+inline uint32_t u32(const uint8_t* p, size_t at) {
+    if constexpr (std::endian::native == std::endian::little) {
+        uint32_t v;
+        std::memcpy(&v, p + at, 4);
+        return v;
+    } else {
+        const uint8_t* q = p + at;
+        return static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 8) |
+               (static_cast<uint32_t>(q[2]) << 16) | (static_cast<uint32_t>(q[3]) << 24);
+    }
 }
 
-uint64_t u64(const uint8_t* p, size_t at) {
-    uint64_t v;
-    std::memcpy(&v, p + at, 8);
-    return v;
+inline uint64_t u64(const uint8_t* p, size_t at) {
+    if constexpr (std::endian::native == std::endian::little) {
+        uint64_t v;
+        std::memcpy(&v, p + at, 8);
+        return v;
+    } else {
+        return static_cast<uint64_t>(u32(p, at)) | (static_cast<uint64_t>(u32(p, at + 4)) << 32);
+    }
 }
 
 bool programs_of(const std::vector<uint8_t>& fssm, std::vector<EmbeddedProgram>* out, std::string* error) {
     auto fail = [&](const char* m) {
-        *error = m;
+        if (error != nullptr) {
+            *error = m;
+        }
         return false;
     };
-    if (fssm.size() < kFssmHeader + 0x68 || std::memcmp(fssm.data(), "FSSM", 4) != 0) {
+    if (fssm.size() < kFssmHeader + 0x68 || u32(fssm.data(), 0) != kFssmMagic) {
         return fail("native blob lacks FSSM magic");
     }
     if (u32(fssm.data(), 4) != kFssmVersion) {
@@ -71,6 +87,16 @@ bool programs_of(const std::vector<uint8_t>& fssm, std::vector<EmbeddedProgram>*
     if (u64(pl, 0) != kGraphicsSlots) {
         return fail("unexpected FSSM slot count");
     }
+    size_t present = 0;
+    for (const Slot& s : kSlots) {
+        if (u64(pl, s.at) != kAbsent) {
+            ++present;
+        }
+    }
+    if (present == 0) {
+        return true;
+    }
+    out->reserve(out->size() + present);
     for (const Slot& s : kSlots) {
         const uint64_t start = u64(pl, s.at);
         if (start == kAbsent) {
@@ -79,25 +105,30 @@ bool programs_of(const std::vector<uint8_t>& fssm, std::vector<EmbeddedProgram>*
         if (!in(len, start, kRecordBytes)) {
             return fail("FSSM record out of bounds");
         }
-        const uint64_t code_at = u64(pl, start);
-        const uint64_t code_size = u64(pl, start + 8);
-        if (code_size == 0 || code_size % 4 != 0 || !in(len, code_at, code_size)) {
+        const size_t start_off = static_cast<size_t>(start);
+        const uint64_t code_at = u64(pl, start_off);
+        const uint64_t code_size = u64(pl, start_off + 8);
+        if (code_size == 0 || (code_size & 3u) != 0 || !in(len, code_at, code_size)) {
             return fail("native code out of bounds");
         }
+        const size_t code_off = static_cast<size_t>(code_at);
+        const size_t code_bytes = static_cast<size_t>(code_size);
         EmbeddedProgram p;
         p.stage = s.stage;
-        p.code.assign(pl + code_at, pl + code_at + code_size);
+        p.code.assign(pl + code_off, pl + code_off + code_bytes);
         if (s.stage == EmbeddedStage::Ps) {
             const uint64_t e = start + kRecordBytes;
             if (!in(len, e, kPsPatches + kMrts * kPatchBytes)) {
                 return fail("pixel stage data out of bounds");
             }
-            const uint32_t dwords = u32(pl, e + kPsPatchSize);
+            const size_t e_off = static_cast<size_t>(e);
+            const uint32_t dwords = u32(pl, e_off + kPsPatchSize);
             if (dwords > kPatchVariantDwords) {
                 return fail("implausible export patch size");
             }
+            const size_t patch_bytes = size_t{dwords} * 4;
             for (size_t mrt = 0; mrt < kMrts; ++mrt) {
-                const size_t at = e + kPsPatches + mrt * kPatchBytes;
+                const size_t at = e_off + kPsPatches + mrt * kPatchBytes;
                 const uint32_t offset = u32(pl, at);
                 if (offset == 0xFFFFFFFFu) {
                     continue;
@@ -105,8 +136,10 @@ bool programs_of(const std::vector<uint8_t>& fssm, std::vector<EmbeddedProgram>*
                 if ((uint64_t{offset} + dwords) * 4 > code_size) {
                     return fail("export patch outside the code");
                 }
-                std::memcpy(p.code.data() + size_t{offset} * 4, pl + at + 4 + kPatchFull * kPatchVariantDwords * 4,
-                            size_t{dwords} * 4);
+                if (patch_bytes != 0) {
+                    std::memcpy(p.code.data() + size_t{offset} * 4,
+                                pl + at + 4 + kPatchFull * kPatchVariantDwords * 4, patch_bytes);
+                }
             }
         }
         out->push_back(std::move(p));
@@ -117,12 +150,17 @@ bool programs_of(const std::vector<uint8_t>& fssm, std::vector<EmbeddedProgram>*
 }  // namespace
 
 bool extract_embedded_native(const uint8_t* c, size_t n, EmbeddedNative* out, std::string* error) {
-    *out = EmbeddedNative{};
     auto fail = [&](const char* m) {
-        *error = m;
+        if (error != nullptr) {
+            *error = m;
+        }
         return false;
     };
-    if (n < 32 || u32(c, 0) != kDxbcMagic) {
+    if (out == nullptr) {
+        return fail("null output");
+    }
+    *out = EmbeddedNative{};
+    if (c == nullptr || n < 32 || u32(c, 0) != kDxbcMagic) {
         return true;
     }
     const uint32_t parts = u32(c, 28);
@@ -132,24 +170,25 @@ bool extract_embedded_native(const uint8_t* c, size_t n, EmbeddedNative* out, st
     const uint8_t* d = nullptr;
     size_t dn = 0;
     for (uint32_t i = 0; i < parts; ++i) {
-        const uint32_t off = u32(c, 32 + i * 4);
+        const uint32_t off = u32(c, 32 + size_t{i} * 4);
         if (!in(n, off, 8)) {
             return true;
         }
-        const uint32_t size = u32(c, off + 4);
+        const uint32_t size = u32(c, size_t{off} + 4);
         if (u32(c, off) == kDxilPart && in(n, uint64_t{off} + 8, size)) {
             d = c + off + 8;
             dn = size;
             break;
         }
     }
-    if (d == nullptr || dn < kXdatOffset + 12 || std::memcmp(d + kXdatOffset, "XDAT", 4) != 0) {
+    if (d == nullptr || dn < kXdatOffset + 12 || u32(d, kXdatOffset) != kXdatMagic) {
         return true;
     }
     const uint32_t count = u32(d, kXdatOffset + 4);
     if (count > kMaxXdatEntries || !in(dn, kXdatOffset + 12, uint64_t{count} * 12)) {
         return fail("implausible XDAT entry count");
     }
+    std::vector<uint8_t> scratch;
     for (uint32_t i = 0; i < count; ++i) {
         const size_t at = kXdatOffset + 12 + 12 * size_t{i};
         if (u32(d, at) != kKindNative) {
@@ -157,7 +196,7 @@ bool extract_embedded_native(const uint8_t* c, size_t n, EmbeddedNative* out, st
         }
         const uint32_t off = u32(d, at + 4);
         const uint32_t size = u32(d, at + 8);
-        if (!in(dn, off, size) || size < kXbchHeader || std::memcmp(d + off, "XBCH", 4) != 0) {
+        if (!in(dn, off, size) || size < kXbchHeader || u32(d, off) != kXbchMagic) {
             return fail("native XDAT entry lacks XBCH");
         }
         const uint8_t* blob = d + off;
@@ -169,19 +208,20 @@ bool extract_embedded_native(const uint8_t* c, size_t n, EmbeddedNative* out, st
         if (unpacked > kMaxUnpacked || !in(size, kXbchHeader, packed)) {
             return fail("implausible XBCH sizes");
         }
-        std::vector<uint8_t> fssm(static_cast<size_t>(unpacked));
+        scratch.resize(static_cast<size_t>(unpacked));
         size_t produced = 0;
         namespace g = playgta6::os::scarlett::guest_api;
-        if (g::inflate_stream(blob + kXbchHeader, static_cast<size_t>(packed), fssm.data(), fssm.size(), &produced) !=
-                g::InflateStatus::Ok ||
-            produced != fssm.size()) {
+        if (g::inflate_stream(blob + kXbchHeader, static_cast<size_t>(packed), scratch.data(), scratch.size(),
+                              &produced) != g::InflateStatus::Ok ||
+            produced != scratch.size()) {
             return fail("XBCH stream does not inflate to its stated size");
         }
-        if (!programs_of(fssm, &out->programs, error)) {
+        if (!programs_of(scratch, &out->programs, error)) {
             return false;
         }
         if (out->fssm.empty()) {
-            out->fssm = std::move(fssm);
+            out->fssm = std::move(scratch);
+            scratch.clear();
         }
     }
     return true;

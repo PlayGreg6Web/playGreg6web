@@ -2,7 +2,7 @@
 use naga::{
     BinaryOperator, Binding, BuiltIn, Expression, Function, FunctionArgument, FunctionResult,
     Handle, Literal, LocalVariable, MathFunction, Module, Range, ScalarKind, Span, Statement,
-    SwizzleComponent, Type, UnaryOperator, VectorSize,
+    SwizzleComponent, Type, TypeInner, UnaryOperator, VectorSize,
 };
 
 use crate::convert::ShaderStage;
@@ -31,29 +31,65 @@ impl IrEmitter {
         h
     }
 
+    #[inline]
+    fn is_definitely_runtime_expr(&self, h: Handle<Expression>) -> bool {
+        matches!(
+            self.func.expressions[h],
+            Expression::Load { .. }
+                | Expression::FunctionArgument(_)
+                | Expression::GlobalVariable(_)
+                | Expression::LocalVariable(_)
+                | Expression::CallResult(_)
+                | Expression::ImageSample { .. }
+                | Expression::ImageLoad { .. }
+                | Expression::ImageQuery { .. }
+                | Expression::ArrayLength(_)
+                | Expression::AtomicResult { .. }
+                | Expression::SubgroupBallotResult
+                | Expression::SubgroupOperationResult { .. }
+        )
+    }
+
     pub(super) fn is_const_expr(&self, h: Handle<Expression>) -> bool {
+        let mut budget = 64usize;
+        self.is_const_expr_bounded(h, &mut budget)
+    }
+
+    fn is_const_expr_bounded(&self, h: Handle<Expression>, budget: &mut usize) -> bool {
+        if *budget == 0 {
+            // Deep pure-const DAG: conservatively treat as const so WGSL const-eval guards trigger
+            // without exponential traversal.
+            return true;
+        }
+        *budget -= 1;
         match self.func.expressions[h] {
             Expression::Literal(_) | Expression::ZeroValue(_) => true,
             Expression::Unary { expr, .. } | Expression::As { expr, .. } => {
-                self.is_const_expr(expr)
+                self.is_const_expr_bounded(expr, budget)
             }
             Expression::Binary { left, right, .. } => {
-                self.is_const_expr(left) && self.is_const_expr(right)
+                !self.is_definitely_runtime_expr(right)
+                    && !self.is_definitely_runtime_expr(left)
+                    && self.is_const_expr_bounded(left, budget)
+                    && self.is_const_expr_bounded(right, budget)
             }
             Expression::Select {
                 condition,
                 accept,
                 reject,
             } => {
-                self.is_const_expr(condition)
-                    && self.is_const_expr(accept)
-                    && self.is_const_expr(reject)
+                !self.is_definitely_runtime_expr(condition)
+                    && !self.is_definitely_runtime_expr(accept)
+                    && !self.is_definitely_runtime_expr(reject)
+                    && self.is_const_expr_bounded(condition, budget)
+                    && self.is_const_expr_bounded(accept, budget)
+                    && self.is_const_expr_bounded(reject, budget)
             }
-            Expression::Splat { value, .. } => self.is_const_expr(value),
-            Expression::Swizzle { vector, .. } => self.is_const_expr(vector),
-            Expression::AccessIndex { base, .. } => self.is_const_expr(base),
+            Expression::Splat { value, .. } => self.is_const_expr_bounded(value, budget),
+            Expression::Swizzle { vector, .. } => self.is_const_expr_bounded(vector, budget),
+            Expression::AccessIndex { base, .. } => self.is_const_expr_bounded(base, budget),
             Expression::Compose { ref components, .. } => {
-                components.iter().all(|&c| self.is_const_expr(c))
+                components.iter().all(|&c| self.is_const_expr_bounded(c, budget))
             }
             Expression::Math {
                 arg,
@@ -62,68 +98,143 @@ impl IrEmitter {
                 arg3,
                 ..
             } => {
-                self.is_const_expr(arg)
-                    && arg1.is_none_or(|a| self.is_const_expr(a))
-                    && arg2.is_none_or(|a| self.is_const_expr(a))
-                    && arg3.is_none_or(|a| self.is_const_expr(a))
+                !self.is_definitely_runtime_expr(arg)
+                    && self.is_const_expr_bounded(arg, budget)
+                    && arg1.is_none_or(|a| self.is_const_expr_bounded(a, budget))
+                    && arg2.is_none_or(|a| self.is_const_expr_bounded(a, budget))
+                    && arg3.is_none_or(|a| self.is_const_expr_bounded(a, budget))
             }
             _ => false,
         }
     }
 
-    pub(super) fn const_expr_type(&self, h: Handle<Expression>) -> Option<ConstExprType> {
+    /// Fast O(1) check for the guaranteed scalar kind of `h` (works for both scalars and vectors
+    /// since `Expression::As { convert: None }` preserves vector dimensionality).
+    #[inline]
+    fn expr_scalar_kind(&self, h: Handle<Expression>) -> Option<ScalarKind> {
         match self.func.expressions[h] {
-            Expression::Literal(Literal::F32(_)) => Some(ConstExprType::F32),
-            Expression::Literal(Literal::U32(_)) => Some(ConstExprType::U32),
-            Expression::Literal(Literal::I32(_)) => Some(ConstExprType::I32),
-            Expression::As { kind, .. } => match kind {
-                ScalarKind::Float => Some(ConstExprType::F32),
-                ScalarKind::Uint => Some(ConstExprType::U32),
-                ScalarKind::Sint => Some(ConstExprType::I32),
+            Expression::Literal(Literal::F32(_)) => Some(ScalarKind::Float),
+            Expression::Literal(Literal::U32(_)) => Some(ScalarKind::Uint),
+            Expression::Literal(Literal::I32(_)) => Some(ScalarKind::Sint),
+            Expression::Literal(Literal::Bool(_)) => Some(ScalarKind::Bool),
+            Expression::As { kind, .. } => Some(kind),
+            Expression::ArrayLength(_) => Some(ScalarKind::Uint),
+            Expression::ZeroValue(ty) => match self.module.types[ty].inner {
+                TypeInner::Scalar(s) | TypeInner::Vector { scalar: s, .. } => Some(s.kind),
                 _ => None,
             },
-            Expression::Compose { ty, .. } if ty == self.types.vec2_f32_ty => {
-                Some(ConstExprType::Vec2F32)
+            Expression::Load { pointer } => {
+                if let Expression::LocalVariable(lv) = self.func.expressions[pointer] {
+                    match self.module.types[self.func.local_variables[lv].ty].inner {
+                        TypeInner::Scalar(s) | TypeInner::Vector { scalar: s, .. } => Some(s.kind),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
             }
-            Expression::Splat {
-                size: VectorSize::Bi,
-                value,
-            } if self.const_expr_type(value) == Some(ConstExprType::F32) => {
-                Some(ConstExprType::Vec2F32)
-            }
-            Expression::Swizzle {
-                size: VectorSize::Bi,
-                vector,
-                ..
-            } if self.const_expr_type(vector) == Some(ConstExprType::Vec2F32) => {
-                Some(ConstExprType::Vec2F32)
-            }
-            Expression::AccessIndex { base, .. }
-                if self.const_expr_type(base) == Some(ConstExprType::Vec2F32) =>
-            {
-                Some(ConstExprType::F32)
-            }
-            Expression::Unary { expr, .. } => self.const_expr_type(expr),
-            Expression::Binary { op, left, .. } => match op {
-                BinaryOperator::Equal
-                | BinaryOperator::NotEqual
-                | BinaryOperator::Less
-                | BinaryOperator::LessEqual
-                | BinaryOperator::Greater
-                | BinaryOperator::GreaterEqual
-                | BinaryOperator::LogicalAnd
-                | BinaryOperator::LogicalOr => None,
-                _ => self.const_expr_type(left),
-            },
-            Expression::Select { accept, .. } => self.const_expr_type(accept),
-            Expression::Math { fun, arg, .. } => match fun {
-                MathFunction::Unpack2x16float => Some(ConstExprType::Vec2F32),
-                MathFunction::Pack2x16float => Some(ConstExprType::U32),
-                MathFunction::Dot => Some(ConstExprType::F32),
-                _ => self.const_expr_type(arg),
+            Expression::CallResult(f) => self.module.functions[f].result.as_ref().and_then(|r| {
+                match self.module.types[r.ty].inner {
+                    TypeInner::Scalar(s) | TypeInner::Vector { scalar: s, .. } => Some(s.kind),
+                    _ => None,
+                }
+            }),
+            Expression::Math { fun, .. } => match fun {
+                MathFunction::Pack2x16float => Some(ScalarKind::Uint),
+                MathFunction::Unpack2x16float | MathFunction::Dot => Some(ScalarKind::Float),
+                _ => None,
             },
             _ => None,
         }
+    }
+
+    #[inline]
+    fn expr_is_scalar_u32(&self, h: Handle<Expression>) -> bool {
+        match self.func.expressions[h] {
+            Expression::Literal(Literal::U32(_)) | Expression::ArrayLength(_) => true,
+            Expression::ZeroValue(ty) => ty == self.types.u32_ty,
+            Expression::Load { pointer } => {
+                if let Expression::LocalVariable(lv) = self.func.expressions[pointer] {
+                    self.func.local_variables[lv].ty == self.types.u32_ty
+                } else {
+                    false
+                }
+            }
+            Expression::As {
+                kind: ScalarKind::Uint,
+                expr,
+                ..
+            } => !matches!(
+                self.func.expressions[expr],
+                Expression::Compose { .. } | Expression::Splat { .. } | Expression::Swizzle { .. }
+            ),
+            Expression::CallResult(f) => self.module.functions[f]
+                .result
+                .as_ref()
+                .is_some_and(|r| r.ty == self.types.u32_ty),
+            _ => false,
+        }
+    }
+
+    pub(super) fn const_expr_type(&self, mut h: Handle<Expression>) -> Option<ConstExprType> {
+        for _ in 0..64 {
+            match self.func.expressions[h] {
+                Expression::Literal(Literal::F32(_)) => return Some(ConstExprType::F32),
+                Expression::Literal(Literal::U32(_)) => return Some(ConstExprType::U32),
+                Expression::Literal(Literal::I32(_)) => return Some(ConstExprType::I32),
+                Expression::As { kind, .. } => {
+                    return match kind {
+                        ScalarKind::Float => Some(ConstExprType::F32),
+                        ScalarKind::Uint => Some(ConstExprType::U32),
+                        ScalarKind::Sint => Some(ConstExprType::I32),
+                        _ => None,
+                    };
+                }
+                Expression::Compose { ty, .. } if ty == self.types.vec2_f32_ty => {
+                    return Some(ConstExprType::Vec2F32);
+                }
+                Expression::Splat {
+                    size: VectorSize::Bi,
+                    value,
+                } => {
+                    return (self.const_expr_type(value) == Some(ConstExprType::F32))
+                        .then_some(ConstExprType::Vec2F32);
+                }
+                Expression::Swizzle {
+                    size: VectorSize::Bi,
+                    vector,
+                    ..
+                } => {
+                    return (self.const_expr_type(vector) == Some(ConstExprType::Vec2F32))
+                        .then_some(ConstExprType::Vec2F32);
+                }
+                Expression::AccessIndex { base, .. } => {
+                    return (self.const_expr_type(base) == Some(ConstExprType::Vec2F32))
+                        .then_some(ConstExprType::F32);
+                }
+                Expression::Unary { expr, .. } => h = expr,
+                Expression::Binary { op, left, .. } => match op {
+                    BinaryOperator::Equal
+                    | BinaryOperator::NotEqual
+                    | BinaryOperator::Less
+                    | BinaryOperator::LessEqual
+                    | BinaryOperator::Greater
+                    | BinaryOperator::GreaterEqual
+                    | BinaryOperator::LogicalAnd
+                    | BinaryOperator::LogicalOr => return None,
+                    _ => h = left,
+                },
+                Expression::Select { accept, .. } => h = accept,
+                Expression::Math { fun, arg, .. } => match fun {
+                    MathFunction::Unpack2x16float => return Some(ConstExprType::Vec2F32),
+                    MathFunction::Pack2x16float => return Some(ConstExprType::U32),
+                    MathFunction::Dot => return Some(ConstExprType::F32),
+                    _ => h = arg,
+                },
+                _ => return None,
+            }
+        }
+        None
     }
 
     pub(super) fn call_helper_1(
@@ -832,6 +943,18 @@ impl IrEmitter {
             // WGSL const-eval never rejects shift/add/sub/mul overflow on literal operands,
             // and guard non-finite float const-eval operations through runtime helpers.
             Expression::Binary { op, left, right } => {
+                // Bit-exact same-operand idempotent integer/boolean ops.
+                if left == right
+                    && matches!(
+                        op,
+                        BinaryOperator::And
+                            | BinaryOperator::InclusiveOr
+                            | BinaryOperator::LogicalAnd
+                            | BinaryOperator::LogicalOr
+                    )
+                {
+                    return left;
+                }
                 match (&self.func.expressions[left], &self.func.expressions[right]) {
                     (
                         Expression::Literal(Literal::U32(a)),
@@ -942,6 +1065,251 @@ impl IrEmitter {
                             });
                         }
                     }
+                    // Single-literal bit-exact integer/bool algebraic identities (never floats).
+                    (_, Expression::Literal(Literal::U32(b))) => {
+                        let b = *b;
+                        match op {
+                            BinaryOperator::Add
+                            | BinaryOperator::Subtract
+                            | BinaryOperator::InclusiveOr
+                            | BinaryOperator::ExclusiveOr
+                                if b == 0 =>
+                            {
+                                return left;
+                            }
+                            BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight
+                                if (b & 31) == 0 =>
+                            {
+                                return left;
+                            }
+                            BinaryOperator::Multiply | BinaryOperator::Divide if b == 1 => {
+                                return left;
+                            }
+                            BinaryOperator::Multiply if b == 0 && self.expr_is_scalar_u32(left) => {
+                                return right;
+                            }
+                            BinaryOperator::Modulo if b == 1 => {
+                                return self.lit_u32(0);
+                            }
+                            BinaryOperator::Modulo if b > 1 && b.is_power_of_two() => {
+                                let mask = self.lit_u32(b - 1);
+                                return self.emit_expr(Expression::Binary {
+                                    op: BinaryOperator::And,
+                                    left,
+                                    right: mask,
+                                });
+                            }
+                            BinaryOperator::And if b == u32::MAX => return left,
+                            BinaryOperator::And if b == 0 => return right,
+                            BinaryOperator::And => {
+                                // Collapse chained u32 masks `(y & m1) & m2 -> y & (m1 & m2)`.
+                                if let Expression::Binary {
+                                    op: BinaryOperator::And,
+                                    left: inner_l,
+                                    right: inner_r,
+                                } = self.func.expressions[left]
+                                {
+                                    if let Expression::Literal(Literal::U32(m1)) =
+                                        self.func.expressions[inner_r]
+                                    {
+                                        let combined = m1 & b;
+                                        if combined == m1 {
+                                            return left;
+                                        }
+                                        let m_lit = self.lit_u32(combined);
+                                        return self.emit_expr(Expression::Binary {
+                                            op: BinaryOperator::And,
+                                            left: inner_l,
+                                            right: m_lit,
+                                        });
+                                    }
+                                    if let Expression::Literal(Literal::U32(m1)) =
+                                        self.func.expressions[inner_l]
+                                    {
+                                        let combined = m1 & b;
+                                        if combined == m1 {
+                                            return left;
+                                        }
+                                        let m_lit = self.lit_u32(combined);
+                                        return self.emit_expr(Expression::Binary {
+                                            op: BinaryOperator::And,
+                                            left: inner_r,
+                                            right: m_lit,
+                                        });
+                                    }
+                                }
+                            }
+                            BinaryOperator::InclusiveOr if b == u32::MAX => return right,
+                            _ => {}
+                        }
+                        if matches!(
+                            op,
+                            BinaryOperator::Add
+                                | BinaryOperator::Subtract
+                                | BinaryOperator::Multiply
+                                | BinaryOperator::Divide
+                                | BinaryOperator::Modulo
+                                | BinaryOperator::ShiftLeft
+                                | BinaryOperator::ShiftRight
+                        ) && !self.is_definitely_runtime_expr(left)
+                            && self.is_const_expr(left)
+                        {
+                            let rt_left = self.wrap_const_runtime(left);
+                            return self.emit_expr_raw(Expression::Binary {
+                                op,
+                                left: rt_left,
+                                right,
+                            });
+                        }
+                    }
+                    (Expression::Literal(Literal::U32(a)), _) => {
+                        let a = *a;
+                        match op {
+                            BinaryOperator::Add
+                            | BinaryOperator::InclusiveOr
+                            | BinaryOperator::ExclusiveOr
+                                if a == 0 =>
+                            {
+                                return right;
+                            }
+                            BinaryOperator::Multiply if a == 1 => return right,
+                            BinaryOperator::Multiply
+                                if a == 0 && self.expr_is_scalar_u32(right) =>
+                            {
+                                return left;
+                            }
+                            BinaryOperator::And if a == u32::MAX => return right,
+                            BinaryOperator::And
+                            | BinaryOperator::ShiftLeft
+                            | BinaryOperator::ShiftRight
+                                if a == 0 =>
+                            {
+                                return left;
+                            }
+                            BinaryOperator::InclusiveOr if a == u32::MAX => return left,
+                            _ => {}
+                        }
+                        if matches!(
+                            op,
+                            BinaryOperator::Add
+                                | BinaryOperator::Subtract
+                                | BinaryOperator::Multiply
+                                | BinaryOperator::Divide
+                                | BinaryOperator::Modulo
+                                | BinaryOperator::ShiftLeft
+                                | BinaryOperator::ShiftRight
+                        ) && !self.is_definitely_runtime_expr(right)
+                            && self.is_const_expr(right)
+                        {
+                            let rt_left = self.wrap_const_runtime(left);
+                            return self.emit_expr_raw(Expression::Binary {
+                                op,
+                                left: rt_left,
+                                right,
+                            });
+                        }
+                    }
+                    (_, Expression::Literal(Literal::I32(b))) => {
+                        let b = *b;
+                        match op {
+                            BinaryOperator::Add
+                            | BinaryOperator::Subtract
+                            | BinaryOperator::InclusiveOr
+                            | BinaryOperator::ExclusiveOr
+                                if b == 0 =>
+                            {
+                                return left;
+                            }
+                            BinaryOperator::Multiply | BinaryOperator::Divide if b == 1 => {
+                                return left;
+                            }
+                            BinaryOperator::And if b == -1 => return left,
+                            BinaryOperator::And if b == 0 => return right,
+                            BinaryOperator::InclusiveOr if b == -1 => return right,
+                            _ => {}
+                        }
+                        if matches!(
+                            op,
+                            BinaryOperator::Add
+                                | BinaryOperator::Subtract
+                                | BinaryOperator::Multiply
+                                | BinaryOperator::Divide
+                                | BinaryOperator::Modulo
+                                | BinaryOperator::ShiftLeft
+                                | BinaryOperator::ShiftRight
+                        ) && !self.is_definitely_runtime_expr(left)
+                            && self.is_const_expr(left)
+                        {
+                            let rt_left = self.wrap_const_runtime(left);
+                            return self.emit_expr_raw(Expression::Binary {
+                                op,
+                                left: rt_left,
+                                right,
+                            });
+                        }
+                    }
+                    (Expression::Literal(Literal::I32(a)), _) => {
+                        let a = *a;
+                        match op {
+                            BinaryOperator::Add
+                            | BinaryOperator::InclusiveOr
+                            | BinaryOperator::ExclusiveOr
+                                if a == 0 =>
+                            {
+                                return right;
+                            }
+                            BinaryOperator::Multiply if a == 1 => return right,
+                            BinaryOperator::And if a == -1 => return right,
+                            BinaryOperator::And
+                            | BinaryOperator::ShiftLeft
+                            | BinaryOperator::ShiftRight
+                                if a == 0 =>
+                            {
+                                return left;
+                            }
+                            BinaryOperator::InclusiveOr if a == -1 => return left,
+                            _ => {}
+                        }
+                        if matches!(
+                            op,
+                            BinaryOperator::Add
+                                | BinaryOperator::Subtract
+                                | BinaryOperator::Multiply
+                                | BinaryOperator::Divide
+                                | BinaryOperator::Modulo
+                                | BinaryOperator::ShiftLeft
+                                | BinaryOperator::ShiftRight
+                        ) && !self.is_definitely_runtime_expr(right)
+                            && self.is_const_expr(right)
+                        {
+                            let rt_left = self.wrap_const_runtime(left);
+                            return self.emit_expr_raw(Expression::Binary {
+                                op,
+                                left: rt_left,
+                                right,
+                            });
+                        }
+                    }
+                    (_, Expression::Literal(Literal::Bool(b))) => {
+                        let b = *b;
+                        match op {
+                            BinaryOperator::LogicalAnd => return if b { left } else { right },
+                            BinaryOperator::LogicalOr => return if b { right } else { left },
+                            BinaryOperator::Equal if b => return left,
+                            BinaryOperator::NotEqual if !b => return left,
+                            _ => {}
+                        }
+                    }
+                    (Expression::Literal(Literal::Bool(a)), _) => {
+                        let a = *a;
+                        match op {
+                            BinaryOperator::LogicalAnd => return if a { right } else { left },
+                            BinaryOperator::LogicalOr => return if a { left } else { right },
+                            BinaryOperator::Equal if a => return right,
+                            BinaryOperator::NotEqual if !a => return right,
+                            _ => {}
+                        }
+                    }
                     _ => {
                         if matches!(
                             op,
@@ -952,7 +1320,9 @@ impl IrEmitter {
                                 | BinaryOperator::Modulo
                                 | BinaryOperator::ShiftLeft
                                 | BinaryOperator::ShiftRight
-                        ) && self.is_const_expr(left)
+                        ) && !self.is_definitely_runtime_expr(left)
+                            && !self.is_definitely_runtime_expr(right)
+                            && self.is_const_expr(left)
                             && self.is_const_expr(right)
                         {
                             let rt_left = self.wrap_const_runtime(left);
@@ -974,11 +1344,29 @@ impl IrEmitter {
                     (UnaryOperator::BitwiseNot, Expression::Literal(Literal::I32(a))) => {
                         return self.lit_i32(!*a);
                     }
+                    (
+                        UnaryOperator::BitwiseNot,
+                        Expression::Unary {
+                            op: UnaryOperator::BitwiseNot,
+                            expr: orig,
+                        },
+                    ) => {
+                        return *orig;
+                    }
                     (UnaryOperator::Negate, Expression::Literal(Literal::I32(a))) => {
                         return self.lit_i32((*a).wrapping_neg());
                     }
                     (UnaryOperator::LogicalNot, Expression::Literal(Literal::Bool(a))) => {
                         return self.lit_bool(!*a);
+                    }
+                    (
+                        UnaryOperator::LogicalNot,
+                        Expression::Unary {
+                            op: UnaryOperator::LogicalNot,
+                            expr: orig,
+                        },
+                    ) => {
+                        return *orig;
                     }
                     _ => {}
                 }
@@ -989,8 +1377,24 @@ impl IrEmitter {
                 accept,
                 reject,
             } => {
-                if let Expression::Literal(Literal::Bool(c)) = self.func.expressions[condition] {
-                    return if c { accept } else { reject };
+                if accept == reject {
+                    return accept;
+                }
+                match self.func.expressions[condition] {
+                    Expression::Literal(Literal::Bool(c)) => {
+                        return if c { accept } else { reject };
+                    }
+                    Expression::Unary {
+                        op: UnaryOperator::LogicalNot,
+                        expr: inner_cond,
+                    } => {
+                        return self.emit_expr_raw(Expression::Select {
+                            condition: inner_cond,
+                            accept: reject,
+                            reject: accept,
+                        });
+                    }
+                    _ => {}
                 }
                 self.emit_expr_raw(Expression::Select {
                     condition,
@@ -999,12 +1403,41 @@ impl IrEmitter {
                 })
             }
             Expression::As {
-                expr: inner,
+                expr: mut inner,
                 kind,
                 convert,
             } => {
                 match convert {
                     None => {
+                        // Collapse chained bitcasts `bitcast<T>(bitcast<U>(x))` and identity
+                        // bitcasts `bitcast<T>(x_of_T)` (100% bit-exact for all 32-bit patterns
+                        // including NaN, -0.0, subnormals, and INT_MIN).
+                        // Keep a single `bitcast<u32>(Load)` wrapper intact when reinterpreting as
+                        // `i32` so post-lowering `local_forward` + exact round-trip cancellation
+                        // can eliminate `bitcast<u32>(bitcast<f32>(u32_val))` on forwarded VGPRs.
+                        while let Expression::As {
+                            expr: orig,
+                            kind: inner_kind,
+                            convert: None,
+                        } = self.func.expressions[inner]
+                        {
+                            if inner_kind == kind {
+                                return inner;
+                            }
+                            if self.expr_scalar_kind(orig) == Some(kind) {
+                                return orig;
+                            }
+                            if matches!(self.func.expressions[orig], Expression::Load { .. })
+                                && inner_kind == ScalarKind::Uint
+                                && kind == ScalarKind::Sint
+                            {
+                                break;
+                            }
+                            inner = orig;
+                        }
+                        if self.expr_scalar_kind(inner) == Some(kind) {
+                            return inner;
+                        }
                         match (&self.func.expressions[inner], kind) {
                             (Expression::Literal(Literal::U32(bits)), ScalarKind::Float) => {
                                 let bits = *bits;
@@ -1444,26 +1877,56 @@ impl IrEmitter {
         }
     }
 
-    pub(super) fn store_vgpr_f32(&mut self, reg: u8, val: Handle<Expression>) {
-        if let Some(&local) = self.vgpr_locals.get(&reg) {
-            self.store_local(local, val);
+    fn store_vgpr_lane_slots_u32(&mut self, reg: u8, val_u32: Handle<Expression>) {
+        let Some(slot_len) = self.vgpr_lane_slots.get(&reg).map(Vec::len) else {
+            return;
+        };
+        if slot_len == 0 {
+            return;
         }
-        if let Some(slots) = self.vgpr_lane_slots.get(&reg).cloned() {
-            let u = self.bitcast_f32_to_u32(val);
-            for (_, slot_local) in slots {
-                self.store_local(slot_local, u);
+        if slot_len <= 8 {
+            let mut locals = [None; 8];
+            for (dst, &(_, lv)) in locals.iter_mut().zip(self.vgpr_lane_slots[&reg].iter()) {
+                *dst = Some(lv);
+            }
+            for slot_local in locals.into_iter().take(slot_len).flatten() {
+                self.store_local(slot_local, val_u32);
+            }
+        } else {
+            for i in 0..slot_len {
+                let slot_local = self.vgpr_lane_slots[&reg][i].1;
+                self.store_local(slot_local, val_u32);
             }
         }
     }
 
+    pub(super) fn store_vgpr_f32(&mut self, reg: u8, val: Handle<Expression>) {
+        if let Some(&local) = self.vgpr_locals.get(&reg) {
+            self.store_local(local, val);
+        }
+        if self.vgpr_lane_slots.get(&reg).is_some_and(|s| !s.is_empty()) {
+            let u = self.bitcast_f32_to_u32(val);
+            self.store_vgpr_lane_slots_u32(reg, u);
+        }
+    }
+
     pub(super) fn store_vgpr_u32(&mut self, reg: u8, val: Handle<Expression>) {
-        let f = self.bitcast_u32_to_f32(val);
-        self.store_vgpr_f32(reg, f);
+        if let Some(&local) = self.vgpr_locals.get(&reg) {
+            let f = self.bitcast_u32_to_f32(val);
+            self.store_local(local, f);
+        }
+        self.store_vgpr_lane_slots_u32(reg, val);
     }
 
     pub(super) fn store_vgpr_i32(&mut self, reg: u8, val: Handle<Expression>) {
-        let f = self.bitcast_i32_to_f32(val);
-        self.store_vgpr_f32(reg, f);
+        if let Some(&local) = self.vgpr_locals.get(&reg) {
+            let f = self.bitcast_i32_to_f32(val);
+            self.store_local(local, f);
+        }
+        if self.vgpr_lane_slots.get(&reg).is_some_and(|s| !s.is_empty()) {
+            let u = self.bitcast_i32_to_u32(val);
+            self.store_vgpr_lane_slots_u32(reg, u);
+        }
     }
 
     /// Checked VGPR load at `base + offset`: returns `0.0` when `base + offset > 255`.
@@ -1866,7 +2329,28 @@ impl IrEmitter {
 
     /// Unpack a 16-bit IEEE-754 `f16` literal stored in the low 16 bits of a 32-bit word into `f32`.
     pub(super) fn lit_f16_from_u32_lo(&mut self, bits: u32) -> Handle<Expression> {
-        let u = self.lit_u32(bits & 0xFFFF);
+        let h = bits & 0xFFFF;
+        let exp = (h >> 10) & 0x1F;
+        if exp < 31 {
+            // Exact IEEE-754 binary16 -> binary32 conversion for all finite values (including
+            // signed zero and subnormals, which are normal in binary32).
+            let sign = (h & 0x8000) << 16;
+            let mant = h & 0x03FF;
+            let f32_bits = if exp == 0 {
+                if mant == 0 {
+                    sign
+                } else {
+                    let k = 31 - mant.leading_zeros();
+                    let f_exp = (103 + k) << 23;
+                    let f_mant = (mant << (23 - k)) & 0x007F_FFFF;
+                    sign | f_exp | f_mant
+                }
+            } else {
+                sign | ((exp + 112) << 23) | (mant << 13)
+            };
+            return self.lit_f32_from_bits(f32_bits);
+        }
+        let u = self.lit_u32(h);
         let pair = self.emit_expr(Expression::Math {
             fun: MathFunction::Unpack2x16float,
             arg: u,
@@ -2275,6 +2759,16 @@ impl IrEmitter {
         a: Handle<Expression>,
         b: Handle<Expression>,
     ) -> Handle<Expression> {
+        match (&self.func.expressions[a], &self.func.expressions[b]) {
+            (Expression::Literal(Literal::U32(av)), Expression::Literal(Literal::U32(bv))) => {
+                return self.lit_u32(((u64::from(*av) * u64::from(*bv)) >> 32) as u32);
+            }
+            (Expression::Literal(Literal::U32(0 | 1)), _)
+            | (_, Expression::Literal(Literal::U32(0 | 1))) => {
+                return self.lit_u32(0);
+            }
+            _ => {}
+        }
         let m16 = self.lit_u32(0xFFFF);
         let s16 = self.lit_u32(16);
         let a_lo = self.emit_bin(BinaryOperator::And, a, m16);
@@ -2307,6 +2801,17 @@ impl IrEmitter {
         a: Handle<Expression>,
         b: Handle<Expression>,
     ) -> Handle<Expression> {
+        match (&self.func.expressions[a], &self.func.expressions[b]) {
+            (Expression::Literal(Literal::U32(av)), Expression::Literal(Literal::U32(bv))) => {
+                let prod = i64::from(*av as i32) * i64::from(*bv as i32);
+                return self.lit_u32((prod >> 32) as u32);
+            }
+            (Expression::Literal(Literal::U32(0)), _)
+            | (_, Expression::Literal(Literal::U32(0))) => {
+                return self.lit_u32(0);
+            }
+            _ => {}
+        }
         let hu = self.emit_mul_hi_u32(a, b);
         let sign = self.lit_u32(0x8000_0000);
         let zero = self.lit_u32(0);
@@ -2327,12 +2832,81 @@ impl IrEmitter {
         hi: Handle<Expression>,
         amount: Handle<Expression>,
     ) -> (Handle<Expression>, Handle<Expression>) {
+        // Fast path for compile-time constant shift amounts (very common for 64-bit VA/mask ops).
+        if let Expression::Literal(Literal::U32(raw_amt)) = self.func.expressions[amount] {
+            let amt = raw_amt & 63;
+            if amt == 0 {
+                return (lo, hi);
+            }
+            return match kind {
+                Shift64Kind::Left => {
+                    if amt == 32 {
+                        (self.lit_u32(0), lo)
+                    } else if amt < 32 {
+                        let s = self.lit_u32(amt);
+                        let inv = self.lit_u32(32 - amt);
+                        let out_lo = self.emit_bin(BinaryOperator::ShiftLeft, lo, s);
+                        let hi_sh = self.emit_bin(BinaryOperator::ShiftLeft, hi, s);
+                        let spill = self.emit_bin(BinaryOperator::ShiftRight, lo, inv);
+                        let out_hi = self.emit_bin(BinaryOperator::InclusiveOr, hi_sh, spill);
+                        (out_lo, out_hi)
+                    } else {
+                        let s = self.lit_u32(amt - 32);
+                        let out_hi = self.emit_bin(BinaryOperator::ShiftLeft, lo, s);
+                        (self.lit_u32(0), out_hi)
+                    }
+                }
+                Shift64Kind::LogicalRight => {
+                    if amt == 32 {
+                        (hi, self.lit_u32(0))
+                    } else if amt < 32 {
+                        let s = self.lit_u32(amt);
+                        let inv = self.lit_u32(32 - amt);
+                        let lo_sh = self.emit_bin(BinaryOperator::ShiftRight, lo, s);
+                        let spill = self.emit_bin(BinaryOperator::ShiftLeft, hi, inv);
+                        let out_lo = self.emit_bin(BinaryOperator::InclusiveOr, lo_sh, spill);
+                        let out_hi = self.emit_bin(BinaryOperator::ShiftRight, hi, s);
+                        (out_lo, out_hi)
+                    } else {
+                        let s = self.lit_u32(amt - 32);
+                        let out_lo = self.emit_bin(BinaryOperator::ShiftRight, hi, s);
+                        (out_lo, self.lit_u32(0))
+                    }
+                }
+                Shift64Kind::ArithmeticRight => {
+                    let hi_i = self.bitcast_u32_to_i32(hi);
+                    if amt == 32 {
+                        let c31 = self.lit_u32(31);
+                        let sign_i = self.emit_bin(BinaryOperator::ShiftRight, hi_i, c31);
+                        let sign = self.bitcast_i32_to_u32(sign_i);
+                        (hi, sign)
+                    } else if amt < 32 {
+                        let s = self.lit_u32(amt);
+                        let inv = self.lit_u32(32 - amt);
+                        let lo_sh = self.emit_bin(BinaryOperator::ShiftRight, lo, s);
+                        let spill = self.emit_bin(BinaryOperator::ShiftLeft, hi, inv);
+                        let out_lo = self.emit_bin(BinaryOperator::InclusiveOr, lo_sh, spill);
+                        let hi_sar_i = self.emit_bin(BinaryOperator::ShiftRight, hi_i, s);
+                        let out_hi = self.bitcast_i32_to_u32(hi_sar_i);
+                        (out_lo, out_hi)
+                    } else {
+                        let s = self.lit_u32(amt - 32);
+                        let lo_sar_i = self.emit_bin(BinaryOperator::ShiftRight, hi_i, s);
+                        let out_lo = self.bitcast_i32_to_u32(lo_sar_i);
+                        let c31 = self.lit_u32(31);
+                        let sign_i = self.emit_bin(BinaryOperator::ShiftRight, hi_i, c31);
+                        let sign = self.bitcast_i32_to_u32(sign_i);
+                        (out_lo, sign)
+                    }
+                }
+            };
+        }
         let mask63 = self.lit_u32(63);
         let mask31 = self.lit_u32(31);
         let c32 = self.lit_u32(32);
         let zero = self.lit_u32(0);
         let amt = self.emit_bin(BinaryOperator::And, amount, mask63);
-        let s5 = self.emit_bin(BinaryOperator::And, amt, mask31);
+        let s5 = self.emit_bin(BinaryOperator::And, amount, mask31);
         let big = self.emit_bin(BinaryOperator::GreaterEqual, amt, c32);
         let s5_nonzero = self.emit_bin(BinaryOperator::NotEqual, s5, zero);
         let inv_raw = self.emit_bin(BinaryOperator::Subtract, c32, s5);
@@ -2404,6 +2978,78 @@ impl IrEmitter {
         bits: Handle<Expression>,
         mask: Handle<Expression>,
     ) -> Handle<Expression> {
+        if let Expression::Literal(Literal::U32(m)) = self.func.expressions[mask] {
+            let m10 = m & 0x3FF;
+            if m10 == 0 {
+                return self.lit_bool(false);
+            }
+            if let Expression::Literal(Literal::U32(b)) = self.func.expressions[bits] {
+                if m10 == 0x3FF {
+                    return self.lit_bool(true);
+                }
+                let exp = (b >> 23) & 0xFF;
+                let mant = b & 0x007F_FFFF;
+                let neg = (b >> 31) != 0;
+                let idx = if exp == 0xFF {
+                    if mant == 0 {
+                        if neg { 2 } else { 9 }
+                    } else if (b & 0x0040_0000) != 0 {
+                        1
+                    } else {
+                        0
+                    }
+                } else if exp == 0 {
+                    if mant == 0 {
+                        if neg { 5 } else { 6 }
+                    } else if neg {
+                        4
+                    } else {
+                        7
+                    }
+                } else if neg {
+                    3
+                } else {
+                    8
+                };
+                return self.lit_bool(((m10 >> idx) & 1) != 0);
+            }
+            // Fast 2-op bit-exact checks for the standard IEEE-754 class masks emitted by DXC/LLVM.
+            match m10 {
+                0x003 | 0x204 | 0x060 | 0x3FC => {
+                    let abs_mask = self.lit_u32(0x7FFF_FFFF);
+                    let abs_bits = self.emit_bin(BinaryOperator::And, bits, abs_mask);
+                    return match m10 {
+                        0x003 => {
+                            let inf = self.lit_u32(0x7F80_0000);
+                            self.emit_bin(BinaryOperator::Greater, abs_bits, inf)
+                        }
+                        0x204 => {
+                            let inf = self.lit_u32(0x7F80_0000);
+                            self.emit_bin(BinaryOperator::Equal, abs_bits, inf)
+                        }
+                        0x060 => {
+                            let zero = self.lit_u32(0);
+                            self.emit_bin(BinaryOperator::Equal, abs_bits, zero)
+                        }
+                        _ => {
+                            let inf = self.lit_u32(0x7F80_0000);
+                            self.emit_bin(BinaryOperator::LessEqual, abs_bits, inf)
+                        }
+                    };
+                }
+                0x207 | 0x1F8 => {
+                    let exp_bits_mask = self.lit_u32(0x7F80_0000);
+                    let exp_bits = self.emit_bin(BinaryOperator::And, bits, exp_bits_mask);
+                    let op = if m10 == 0x207 {
+                        BinaryOperator::Equal
+                    } else {
+                        BinaryOperator::NotEqual
+                    };
+                    return self.emit_bin(op, exp_bits, exp_bits_mask);
+                }
+                _ => {}
+            }
+        }
         let s23 = self.lit_u32(23);
         let s31 = self.lit_u32(31);
         let exp_mask = self.lit_u32(0xFF);
@@ -2422,8 +3068,6 @@ impl IrEmitter {
         let quiet_raw = self.emit_bin(BinaryOperator::And, bits, quiet_bit);
         let quiet = self.emit_bin(BinaryOperator::NotEqual, quiet_raw, zero);
 
-        let idx_snan = self.lit_u32(0);
-        let idx_qnan = self.lit_u32(1);
         let idx_ninf = self.lit_u32(2);
         let idx_nnorm = self.lit_u32(3);
         let idx_nsub = self.lit_u32(4);
@@ -2433,7 +3077,7 @@ impl IrEmitter {
         let idx_pnorm = self.lit_u32(8);
         let idx_pinf = self.lit_u32(9);
 
-        let nan_idx = self.emit_select(quiet, idx_qnan, idx_snan);
+        let nan_idx = self.emit_select(quiet, one, zero);
         let inf_idx = self.emit_select(neg, idx_ninf, idx_pinf);
         let zero_idx = self.emit_select(neg, idx_nzero, idx_pzero);
         let sub_idx = self.emit_select(neg, idx_nsub, idx_psub);
@@ -2456,6 +3100,77 @@ impl IrEmitter {
         bits16: Handle<Expression>,
         mask: Handle<Expression>,
     ) -> Handle<Expression> {
+        if let Expression::Literal(Literal::U32(m)) = self.func.expressions[mask] {
+            let m10 = m & 0x3FF;
+            if m10 == 0 {
+                return self.lit_bool(false);
+            }
+            if let Expression::Literal(Literal::U32(b)) = self.func.expressions[bits16] {
+                if m10 == 0x3FF {
+                    return self.lit_bool(true);
+                }
+                let exp = (b >> 10) & 0x1F;
+                let mant = b & 0x03FF;
+                let neg = ((b >> 15) & 1) != 0;
+                let idx = if exp == 0x1F {
+                    if mant == 0 {
+                        if neg { 2 } else { 9 }
+                    } else if (b & 0x0200) != 0 {
+                        1
+                    } else {
+                        0
+                    }
+                } else if exp == 0 {
+                    if mant == 0 {
+                        if neg { 5 } else { 6 }
+                    } else if neg {
+                        4
+                    } else {
+                        7
+                    }
+                } else if neg {
+                    3
+                } else {
+                    8
+                };
+                return self.lit_bool(((m10 >> idx) & 1) != 0);
+            }
+            match m10 {
+                0x003 | 0x204 | 0x060 | 0x3FC => {
+                    let abs_mask = self.lit_u32(0x7FFF);
+                    let abs_bits = self.emit_bin(BinaryOperator::And, bits16, abs_mask);
+                    return match m10 {
+                        0x003 => {
+                            let inf = self.lit_u32(0x7C00);
+                            self.emit_bin(BinaryOperator::Greater, abs_bits, inf)
+                        }
+                        0x204 => {
+                            let inf = self.lit_u32(0x7C00);
+                            self.emit_bin(BinaryOperator::Equal, abs_bits, inf)
+                        }
+                        0x060 => {
+                            let zero = self.lit_u32(0);
+                            self.emit_bin(BinaryOperator::Equal, abs_bits, zero)
+                        }
+                        _ => {
+                            let inf = self.lit_u32(0x7C00);
+                            self.emit_bin(BinaryOperator::LessEqual, abs_bits, inf)
+                        }
+                    };
+                }
+                0x207 | 0x1F8 => {
+                    let exp_bits_mask = self.lit_u32(0x7C00);
+                    let exp_bits = self.emit_bin(BinaryOperator::And, bits16, exp_bits_mask);
+                    let op = if m10 == 0x207 {
+                        BinaryOperator::Equal
+                    } else {
+                        BinaryOperator::NotEqual
+                    };
+                    return self.emit_bin(op, exp_bits, exp_bits_mask);
+                }
+                _ => {}
+            }
+        }
         let s10 = self.lit_u32(10);
         let s15 = self.lit_u32(15);
         let exp_mask = self.lit_u32(0x1F);
@@ -2475,8 +3190,6 @@ impl IrEmitter {
         let quiet_raw = self.emit_bin(BinaryOperator::And, bits16, quiet_bit);
         let quiet = self.emit_bin(BinaryOperator::NotEqual, quiet_raw, zero);
 
-        let idx_snan = self.lit_u32(0);
-        let idx_qnan = self.lit_u32(1);
         let idx_ninf = self.lit_u32(2);
         let idx_nnorm = self.lit_u32(3);
         let idx_nsub = self.lit_u32(4);
@@ -2486,7 +3199,7 @@ impl IrEmitter {
         let idx_pnorm = self.lit_u32(8);
         let idx_pinf = self.lit_u32(9);
 
-        let nan_idx = self.emit_select(quiet, idx_qnan, idx_snan);
+        let nan_idx = self.emit_select(quiet, one, zero);
         let inf_idx = self.emit_select(neg, idx_ninf, idx_pinf);
         let zero_idx = self.emit_select(neg, idx_nzero, idx_pzero);
         let sub_idx = self.emit_select(neg, idx_nsub, idx_psub);

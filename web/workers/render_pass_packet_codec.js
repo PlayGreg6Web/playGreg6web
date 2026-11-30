@@ -126,12 +126,31 @@
 
   const MAX_SCISSOR_UINT32 = 0xffffffff;
 
-  // Pre-allocated 4-byte DataView so f32FromBits performs zero heap allocations.
-  const _f32ScratchView = new DataView(new ArrayBuffer(4));
+  // Precomputed canonical lowercase texture format lookup set so hot validators skip
+  // `.trim().toLowerCase()` string allocations on already-canonical WebGPU format names.
+  const CANONICAL_TEXTURE_FORMATS = new Set();
+  if (Array.isArray(TEXTURE_FORMAT_NAMES)) {
+    for (let i = 0; i < TEXTURE_FORMAT_NAMES.length; i += 1) {
+      const name = TEXTURE_FORMAT_NAMES[i];
+      if (typeof name === 'string' && name.length > 0 && name !== 'undefined') {
+        CANONICAL_TEXTURE_FORMATS.add(name);
+      }
+    }
+  }
 
-  function f32FromBits(bits) {
-    _f32ScratchView.setUint32(0, bits, true);
-    return _f32ScratchView.getFloat32(0, true);
+  // Internal synchronous scratch structs for render-pass attachment size checks (never exposed).
+  const _rpScratchSize = { width: 0, height: 0 };
+  const _rpScratchDsSize = { width: 0, height: 0 };
+  const _rpScratchResolveSize = { width: 0, height: 0 };
+
+  function writeCreateTexture2Error(targetOut, id, message) {
+    if (targetOut) {
+      targetOut.id = id;
+      targetOut.error = message;
+      if ('descriptor' in targetOut) delete targetOut.descriptor;
+      return targetOut;
+    }
+    return { id, error: message };
   }
 
   function attachNonEnumerablePool(obj, pool) {
@@ -159,18 +178,26 @@
   }
 
   // W101/W354: normalize a setBindGroup dynamicOffsets argument (Array / typed array / null) into a
-  // plain array of uint32 offsets; empty/invalid input returns shared frozen EMPTY_DYNAMIC_OFFSETS.
-  function normalizeDynamicOffsets(raw) {
+  // plain array of uint32 offsets; empty/invalid input returns shared frozen EMPTY_DYNAMIC_OFFSETS
+  // (or clears `out.length = 0` when an explicit scratch array `out` is supplied).
+  function normalizeDynamicOffsets(raw, out = null) {
     if (!raw || !(Array.isArray(raw) || ArrayBuffer.isView(raw)) || raw.length === 0) {
+      if (Array.isArray(out)) {
+        out.length = 0;
+        return out;
+      }
       return EMPTY_DYNAMIC_OFFSETS;
     }
     const len = raw.length;
-    const out = new Array(len);
+    const dst = Array.isArray(out) ? out : new Array(len);
+    if (dst.length !== len) {
+      dst.length = len;
+    }
     for (let i = 0; i < len; i += 1) {
       const v = Number(raw[i]);
-      out[i] = Number.isFinite(v) && v > 0 ? Math.floor(v) >>> 0 : 0;
+      dst[i] = Number.isFinite(v) && v > 0 ? Math.floor(v) >>> 0 : 0;
     }
-    return out;
+    return dst;
   }
 
   // W101: WebGPU orders setBindGroup dynamicOffsets by ascending layout binding number over the
@@ -178,18 +205,25 @@
   function dynamicOffsetIndicesForLayoutEntries(entries) {
     const indices = new Map();
     if (!Array.isArray(entries) || entries.length === 0) return indices;
+    let firstDynBinding = -1;
     let dynBindings = null;
     for (let i = 0; i < entries.length; i += 1) {
       const e = entries[i];
       if (e && e.buffer && e.buffer.hasDynamicOffset) {
-        if (dynBindings === null) dynBindings = [];
-        dynBindings.push(e.binding);
+        if (firstDynBinding === -1) {
+          firstDynBinding = e.binding;
+        } else {
+          if (dynBindings === null) dynBindings = [firstDynBinding];
+          dynBindings.push(e.binding);
+        }
       }
     }
-    if (dynBindings === null) return indices;
-    if (dynBindings.length > 1) {
-      dynBindings.sort((a, b) => a - b);
+    if (firstDynBinding === -1) return indices;
+    if (dynBindings === null) {
+      indices.set(firstDynBinding, 0);
+      return indices;
     }
+    dynBindings.sort((a, b) => a - b);
     for (let i = 0; i < dynBindings.length; i += 1) indices.set(dynBindings[i], i);
     return indices;
   }
@@ -336,28 +370,43 @@
     return dst;
   }
 
+  function writeVertexLayoutResult(out, valid, error) {
+    if (out) {
+      out.valid = valid;
+      if (error !== undefined) {
+        out.error = error;
+      } else if ('error' in out) {
+        delete out.error;
+      }
+      return out;
+    }
+    return error !== undefined ? { valid, error } : { valid };
+  }
+
   // Validates decoded GPURenderPipelineDescriptor.vertex.buffers against WebGPU layout rules.
-  function validateVertexBufferLayouts(buffers, device = null) {
+  // Uses a 16-bit location bitmask (zero Set allocation) and supports an optional `out` scratch target.
+  function validateVertexBufferLayouts(buffers, device = null, out = null) {
     if (!Array.isArray(buffers)) {
-      return { valid: false, error: 'vertex buffers must be an array' };
+      return writeVertexLayoutResult(out, false, 'vertex buffers must be an array');
     }
     const maxStride = getDeviceLimit(
       device,
       'maxVertexBufferArrayStride',
       DEFAULT_MAX_VERTEX_BUFFER_ARRAY_STRIDE
     );
-    const usedLocations = new Set();
+    let usedLocationsMask = 0;
     for (let i = 0; i < buffers.length; i += 1) {
       const slot = buffers[i];
       if (slot === null) continue;
       if (!slot || typeof slot !== 'object') {
-        return { valid: false, error: `vertex buffer slot ${i}: invalid layout object` };
+        return writeVertexLayoutResult(out, false, `vertex buffer slot ${i}: invalid layout object`);
       }
       if (slot.stepMode !== 'vertex' && slot.stepMode !== 'instance') {
-        return {
-          valid: false,
-          error: `vertex buffer slot ${i}: invalid stepMode ${String(slot.stepMode)}`,
-        };
+        return writeVertexLayoutResult(
+          out,
+          false,
+          `vertex buffer slot ${i}: invalid stepMode ${String(slot.stepMode)}`
+        );
       }
       if (
         !Number.isInteger(slot.arrayStride) ||
@@ -365,96 +414,142 @@
         slot.arrayStride % 4 !== 0 ||
         slot.arrayStride > maxStride
       ) {
-        return {
-          valid: false,
-          error: `vertex buffer slot ${i}: invalid arrayStride ${slot.arrayStride}`,
-        };
+        return writeVertexLayoutResult(
+          out,
+          false,
+          `vertex buffer slot ${i}: invalid arrayStride ${slot.arrayStride}`
+        );
       }
       if (!Array.isArray(slot.attributes)) {
-        return { valid: false, error: `vertex buffer slot ${i}: attributes must be an array` };
+        return writeVertexLayoutResult(out, false, `vertex buffer slot ${i}: attributes must be an array`);
       }
       for (let j = 0; j < slot.attributes.length; j += 1) {
         const attr = slot.attributes[j];
         if (!attr || typeof attr !== 'object') {
-          return { valid: false, error: `vertex buffer slot ${i} attr ${j}: invalid attribute` };
+          return writeVertexLayoutResult(out, false, `vertex buffer slot ${i} attr ${j}: invalid attribute`);
         }
         const byteSize = VERTEX_FORMAT_BYTE_SIZES[attr.format];
         if (!byteSize) {
-          return {
-            valid: false,
-            error: `vertex buffer slot ${i} attr ${j}: invalid format ${String(attr.format)}`,
-          };
+          return writeVertexLayoutResult(
+            out,
+            false,
+            `vertex buffer slot ${i} attr ${j}: invalid format ${String(attr.format)}`
+          );
         }
         if (!Number.isInteger(attr.offset) || attr.offset < 0) {
-          return {
-            valid: false,
-            error: `vertex buffer slot ${i} attr ${j}: invalid offset ${attr.offset}`,
-          };
+          return writeVertexLayoutResult(
+            out,
+            false,
+            `vertex buffer slot ${i} attr ${j}: invalid offset ${attr.offset}`
+          );
         }
         const offsetAlign = Math.min(4, byteSize);
         if (attr.offset % offsetAlign !== 0) {
-          return {
-            valid: false,
-            error: `vertex buffer slot ${i} attr ${j}: offset ${attr.offset} not aligned to ${offsetAlign}`,
-          };
+          return writeVertexLayoutResult(
+            out,
+            false,
+            `vertex buffer slot ${i} attr ${j}: offset ${attr.offset} not aligned to ${offsetAlign}`
+          );
         }
-        if (!Number.isInteger(attr.shaderLocation) || attr.shaderLocation < 0 || attr.shaderLocation >= 16) {
-          return {
-            valid: false,
-            error: `vertex buffer slot ${i} attr ${j}: invalid shaderLocation ${attr.shaderLocation}`,
-          };
+        const loc = attr.shaderLocation;
+        if (!Number.isInteger(loc) || loc < 0 || loc >= 16) {
+          return writeVertexLayoutResult(
+            out,
+            false,
+            `vertex buffer slot ${i} attr ${j}: invalid shaderLocation ${loc}`
+          );
         }
-        if (usedLocations.has(attr.shaderLocation)) {
-          return {
-            valid: false,
-            error: `vertex buffer slot ${i} attr ${j}: duplicate shaderLocation ${attr.shaderLocation}`,
-          };
+        const locBit = 1 << loc;
+        if ((usedLocationsMask & locBit) !== 0) {
+          return writeVertexLayoutResult(
+            out,
+            false,
+            `vertex buffer slot ${i} attr ${j}: duplicate shaderLocation ${loc}`
+          );
         }
-        usedLocations.add(attr.shaderLocation);
+        usedLocationsMask |= locBit;
         if (slot.arrayStride > 0 && attr.offset + byteSize > slot.arrayStride) {
-          return {
-            valid: false,
-            error: `vertex buffer slot ${i} attr ${j}: offset ${attr.offset} + ${byteSize} exceeds arrayStride ${slot.arrayStride}`,
-          };
+          return writeVertexLayoutResult(
+            out,
+            false,
+            `vertex buffer slot ${i} attr ${j}: offset ${attr.offset} + ${byteSize} exceeds arrayStride ${slot.arrayStride}`
+          );
         }
         if (slot.arrayStride === 0 && attr.offset + byteSize > maxStride) {
-          return {
-            valid: false,
-            error: `vertex buffer slot ${i} attr ${j}: offset ${attr.offset} + ${byteSize} exceeds maxVertexBufferArrayStride ${maxStride}`,
-          };
+          return writeVertexLayoutResult(
+            out,
+            false,
+            `vertex buffer slot ${i} attr ${j}: offset ${attr.offset} + ${byteSize} exceeds maxVertexBufferArrayStride ${maxStride}`
+          );
         }
       }
     }
-    return { valid: true };
+    return writeVertexLayoutResult(out, true);
   }
 
   // Sanitizes a GPUSamplerDescriptor against Dawn validation rules:
   // finite non-negative lodMinClamp <= lodMaxClamp, and maxAnisotropy > 1 only when all filters are 'linear'.
-  function sanitizeSamplerDescriptor(desc) {
+  // When `out` is provided, populates `out` in-place with zero heap allocations (safe when `out === desc`).
+  function sanitizeSamplerDescriptor(desc, out = null) {
     if (!desc || typeof desc !== 'object') return desc;
-    const out = { ...desc };
-    const lodMin = Math.max(0, finiteOr(out.lodMinClamp, 0)) || 0;
-    const rawMax = finiteOr(out.lodMaxClamp, 32);
-    const lodMax = Math.max(lodMin, rawMax) || 0;
-    out.lodMinClamp = lodMin;
-    out.lodMaxClamp = lodMax;
-    const rawAniso = Math.floor(finiteOr(out.maxAnisotropy, 1));
-    const allLinear =
-      out.magFilter === 'linear' && out.minFilter === 'linear' && out.mipmapFilter === 'linear';
-    out.maxAnisotropy = allLinear ? Math.min(16, Math.max(1, rawAniso)) : 1;
-    if ('compare' in out && (!out.compare || out.compare === 'undefined')) {
-      delete out.compare;
+    let dst;
+    if (out) {
+      dst = out;
+      if (dst !== desc) {
+        dst.addressModeU = desc.addressModeU;
+        dst.addressModeV = desc.addressModeV;
+        dst.addressModeW = desc.addressModeW;
+        dst.magFilter = desc.magFilter;
+        dst.minFilter = desc.minFilter;
+        dst.mipmapFilter = desc.mipmapFilter;
+        if (desc.compare && desc.compare !== 'undefined') {
+          dst.compare = desc.compare;
+        } else if ('compare' in dst) {
+          delete dst.compare;
+        }
+      }
+    } else {
+      dst = { ...desc };
     }
-    return out;
+    const lodMin = Math.max(0, finiteOr(desc.lodMinClamp, 0)) || 0;
+    const rawMax = finiteOr(desc.lodMaxClamp, 32);
+    const lodMax = Math.max(lodMin, rawMax) || 0;
+    dst.lodMinClamp = lodMin;
+    dst.lodMaxClamp = lodMax;
+    const rawAniso = Math.floor(finiteOr(desc.maxAnisotropy, 1));
+    const allLinear =
+      dst.magFilter === 'linear' && dst.minFilter === 'linear' && dst.mipmapFilter === 'linear';
+    dst.maxAnisotropy = allLinear ? Math.min(16, Math.max(1, rawAniso)) : 1;
+    if ('compare' in dst && (!dst.compare || dst.compare === 'undefined')) {
+      delete dst.compare;
+    }
+    return dst;
+  }
+
+  function writeBlendSanitizeResult(out, target, stripped, reason) {
+    if (out) {
+      out.target = target;
+      out.stripped = stripped;
+      out.reason = reason;
+      return out;
+    }
+    return { target, stripped, reason };
   }
 
   // W266 + Dawn parity: strips `.blend` when format is not blendable or dual-source blending is
   // unsupported, and forces srcFactor='one', dstFactor='one' for 'min'/'max' blend operations.
-  function sanitizeColorTargetBlendState(target, device, colorTargetCount = 1) {
+  // Supports optional `out` scratch target and fast-paths canonical lowercase format strings.
+  function sanitizeColorTargetBlendState(target, device, colorTargetCount = 1, out = null) {
     if (!target || typeof target !== 'object' || !target.blend) {
-      return { target, stripped: false, reason: null };
+      return writeBlendSanitizeResult(out, target, false, null);
     }
-    const format = typeof target.format === 'string' ? target.format.trim().toLowerCase() : '';
+    const rawFmt = target.format;
+    const format =
+      typeof rawFmt === 'string'
+        ? CANONICAL_TEXTURE_FORMATS.has(rawFmt)
+          ? rawFmt
+          : rawFmt.trim().toLowerCase()
+        : '';
     if (!isBlendableTextureFormat(format, device)) {
       const cleanTarget = { ...target };
       delete cleanTarget.blend;
@@ -464,7 +559,7 @@
       } else if (FLOAT32_TEXTURE_FORMATS.has(format)) {
         reason = 'float32-format-not-blendable';
       }
-      return { target: cleanTarget, stripped: true, reason };
+      return writeBlendSanitizeResult(out, cleanTarget, true, reason);
     }
     const blend = target.blend;
     const usesDualSource =
@@ -472,7 +567,7 @@
     if (usesDualSource && (!deviceHasFeature(device, 'dual-source-blending') || colorTargetCount > 1)) {
       const cleanTarget = { ...target };
       delete cleanTarget.blend;
-      return { target: cleanTarget, stripped: true, reason: 'dual-source-blending-unsupported' };
+      return writeBlendSanitizeResult(out, cleanTarget, true, 'dual-source-blending-unsupported');
     }
     let colorComp = blend.color;
     let alphaComp = blend.alpha;
@@ -494,13 +589,14 @@
       adjusted = true;
     }
     if (adjusted) {
-      return {
-        target: { ...target, blend: { color: colorComp, alpha: alphaComp } },
-        stripped: false,
-        reason: 'min-max-blend-factors-normalized',
-      };
+      return writeBlendSanitizeResult(
+        out,
+        { ...target, blend: { color: colorComp, alpha: alphaComp } },
+        false,
+        'min-max-blend-factors-normalized'
+      );
     }
-    return { target, stripped: false, reason: null };
+    return writeBlendSanitizeResult(out, target, false, null);
   }
 
   // Sanitizes a GPUTextureDescriptor against WebGPU format & device capability constraints
@@ -911,17 +1007,32 @@
     );
   }
 
-  function resolveAttachmentViewSize(view, explicitSize) {
-    if (explicitSize) {
-      const valid = validTargetSize(explicitSize.width, explicitSize.height);
-      if (valid) return valid;
+  function resolveAttachmentViewSize(view, explicitSize, out = null) {
+    if (explicitSize && isValidTargetDims(explicitSize.width, explicitSize.height)) {
+      const w = Math.floor(explicitSize.width);
+      const h = Math.floor(explicitSize.height);
+      if (out) {
+        out.width = w;
+        out.height = h;
+        return out;
+      }
+      return { width: w, height: h };
     }
     if (!view || typeof view !== 'object') return null;
-    const fromView = validTargetSize(view.width, view.height);
-    if (fromView) return fromView;
+    if (isValidTargetDims(view.width, view.height)) {
+      const w = Math.floor(view.width);
+      const h = Math.floor(view.height);
+      if (out) {
+        out.width = w;
+        out.height = h;
+        return out;
+      }
+      return { width: w, height: h };
+    }
     if (view.texture && typeof view.texture === 'object') {
-      const fromTex = validTargetSize(view.texture.width, view.texture.height);
-      if (fromTex) {
+      if (isValidTargetDims(view.texture.width, view.texture.height)) {
+        const texW = Math.floor(view.texture.width);
+        const texH = Math.floor(view.texture.height);
         const rawMip =
           typeof view.baseMipLevel === 'number'
             ? view.baseMipLevel
@@ -931,14 +1042,24 @@
                 ? view.viewDesc.baseMipLevel
                 : 0;
         const mip = Number.isFinite(rawMip) && rawMip > 0 ? Math.floor(rawMip) : 0;
+        let w = texW;
+        let h = texH;
         if (mip > 0) {
-          const scale = mip >= 31 ? Infinity : Math.pow(2, mip);
-          return {
-            width: scale === Infinity ? 1 : Math.max(1, Math.floor(fromTex.width / scale)),
-            height: scale === Infinity ? 1 : Math.max(1, Math.floor(fromTex.height / scale)),
-          };
+          if (mip >= 31) {
+            w = 1;
+            h = 1;
+          } else {
+            const scale = Math.pow(2, mip);
+            w = Math.max(1, Math.floor(texW / scale));
+            h = Math.max(1, Math.floor(texH / scale));
+          }
         }
-        return fromTex;
+        if (out) {
+          out.width = w;
+          out.height = h;
+          return out;
+        }
+        return { width: w, height: h };
       }
     }
     return null;
@@ -1041,34 +1162,56 @@
     const rawColors = Array.isArray(descriptor.colorAttachments) ? descriptor.colorAttachments : null;
     const colorCount = rawColors ? rawColors.length : 0;
 
-    let referenceSize = null;
+    let hasReferenceSize = false;
+    let refWidth = 0;
+    let refHeight = 0;
+    let firstRefSizeIdx = -1;
+    let firstRefSampleIdx = -1;
     let referenceSampleCount = null;
     // Pass 1: locate referenceSize and referenceSampleCount from the first non-null attachment.
     for (let i = 0; i < colorCount; i += 1) {
       const att = rawColors[i];
       if (!att) continue;
-      if (!referenceSize) {
-        const sz = resolveAttachmentViewSize(att.view, colorSizesInput ? colorSizesInput[i] || null : null);
-        if (sz) referenceSize = sz;
+      if (!hasReferenceSize) {
+        const sz = resolveAttachmentViewSize(
+          att.view,
+          colorSizesInput ? colorSizesInput[i] || null : null,
+          _rpScratchSize
+        );
+        if (sz) {
+          hasReferenceSize = true;
+          refWidth = sz.width;
+          refHeight = sz.height;
+          firstRefSizeIdx = i;
+        }
       }
       if (referenceSampleCount === null) {
         const sc = resolveAttachmentSampleCount(
           att.view,
           colorSampleCountsInput ? colorSampleCountsInput[i] : null
         );
-        if (sc !== null) referenceSampleCount = sc;
+        if (sc !== null) {
+          referenceSampleCount = sc;
+          firstRefSampleIdx = i;
+        }
       }
-      if (referenceSize && referenceSampleCount !== null) break;
+      if (hasReferenceSize && referenceSampleCount !== null) break;
     }
     const rawDs = descriptor.depthStencilAttachment || null;
     const dsSize = rawDs
-      ? resolveAttachmentViewSize(rawDs.view, attachmentSizes ? attachmentSizes.depthStencil : null)
+      ? resolveAttachmentViewSize(
+          rawDs.view,
+          attachmentSizes ? attachmentSizes.depthStencil : null,
+          _rpScratchDsSize
+        )
       : null;
     const dsSampleCount = rawDs
       ? resolveAttachmentSampleCount(rawDs.view, attachmentSizes ? attachmentSizes.depthSampleCount : null)
       : null;
-    if (!referenceSize && dsSize) {
-      referenceSize = dsSize;
+    if (!hasReferenceSize && dsSize) {
+      hasReferenceSize = true;
+      refWidth = dsSize.width;
+      refHeight = dsSize.height;
     }
     if (referenceSampleCount === null && dsSampleCount !== null) {
       referenceSampleCount = dsSampleCount;
@@ -1081,22 +1224,31 @@
     for (let i = 0; i < colorCount; i += 1) {
       const att = rawColors[i];
       if (!att) continue;
-      const sz = resolveAttachmentViewSize(att.view, colorSizesInput ? colorSizesInput[i] || null : null);
-      if (referenceSize && sz && (sz.width !== referenceSize.width || sz.height !== referenceSize.height)) {
-        if (!outColors) outColors = rawColors.slice();
-        outColors[i] = null;
-        sanitizedCount += 1;
-        warnings = _appendSanitizeWarning(
-          warnings,
-          `rp-color-size-mismatch:${i}:${sz.width}x${sz.height}:${referenceSize.width}x${referenceSize.height}`,
-          `render pass: dropped colorAttachments[${i}] (${sz.width}x${sz.height}) mismatched with pass target (${referenceSize.width}x${referenceSize.height})`
+      if (i !== firstRefSizeIdx) {
+        const sz = resolveAttachmentViewSize(
+          att.view,
+          colorSizesInput ? colorSizesInput[i] || null : null,
+          _rpScratchSize
         );
-        continue;
+        if (hasReferenceSize && sz && (sz.width !== refWidth || sz.height !== refHeight)) {
+          if (!outColors) outColors = rawColors.slice();
+          outColors[i] = null;
+          sanitizedCount += 1;
+          warnings = _appendSanitizeWarning(
+            warnings,
+            `rp-color-size-mismatch:${i}:${sz.width}x${sz.height}:${refWidth}x${refHeight}`,
+            `render pass: dropped colorAttachments[${i}] (${sz.width}x${sz.height}) mismatched with pass target (${refWidth}x${refHeight})`
+          );
+          continue;
+        }
       }
-      const attSampleCount = resolveAttachmentSampleCount(
-        att.view,
-        colorSampleCountsInput ? colorSampleCountsInput[i] : null
-      );
+      const attSampleCount =
+        i === firstRefSampleIdx
+          ? referenceSampleCount
+          : resolveAttachmentSampleCount(
+              att.view,
+              colorSampleCountsInput ? colorSampleCountsInput[i] : null
+            );
       if (
         referenceSampleCount !== null &&
         attSampleCount !== null &&
@@ -1171,18 +1323,22 @@
           attachmentSizes && Array.isArray(attachmentSizes.resolveTargets)
             ? attachmentSizes.resolveTargets[i] || null
             : null;
-        const resolveSz = resolveAttachmentViewSize(att.resolveTarget, resolveExplicit);
+        const resolveSz = resolveAttachmentViewSize(
+          att.resolveTarget,
+          resolveExplicit,
+          _rpScratchResolveSize
+        );
         const resolveSc = resolveAttachmentSampleCount(att.resolveTarget, null);
         const viewFmt = resolveAttachmentFormat(att.view, colorFormatsInput ? colorFormatsInput[i] : null);
         const resolveFmt = resolveAttachmentFormat(att.resolveTarget, null);
         const resolveUsage = resolveAttachmentUsage(att.resolveTarget, null);
         let dropResolveReason = null;
         if (
-          referenceSize &&
+          hasReferenceSize &&
           resolveSz &&
-          (resolveSz.width !== referenceSize.width || resolveSz.height !== referenceSize.height)
+          (resolveSz.width !== refWidth || resolveSz.height !== refHeight)
         ) {
-          dropResolveReason = `size ${resolveSz.width}x${resolveSz.height} != ${referenceSize.width}x${referenceSize.height}`;
+          dropResolveReason = `size ${resolveSz.width}x${resolveSz.height} != ${refWidth}x${refHeight}`;
         } else if (attSampleCount !== null && attSampleCount <= 1) {
           dropResolveReason = `attachment is single-sampled (sampleCount=${attSampleCount})`;
         } else if (resolveSc !== null && resolveSc !== 1) {
@@ -1221,17 +1377,17 @@
       );
       const dsUsage = resolveAttachmentUsage(rawDs.view, attachmentSizes ? attachmentSizes.depthUsage : null);
       if (
-        referenceSize &&
+        hasReferenceSize &&
         dsSize &&
-        (dsSize.width !== referenceSize.width || dsSize.height !== referenceSize.height)
+        (dsSize.width !== refWidth || dsSize.height !== refHeight)
       ) {
         outDs = null;
         dsChanged = true;
         sanitizedCount += 1;
         warnings = _appendSanitizeWarning(
           warnings,
-          `rp-depth-size-mismatch:${dsSize.width}x${dsSize.height}:${referenceSize.width}x${referenceSize.height}`,
-          `render pass: dropped depthStencilAttachment (${dsSize.width}x${dsSize.height}) mismatched with pass target (${referenceSize.width}x${referenceSize.height})`
+          `rp-depth-size-mismatch:${dsSize.width}x${dsSize.height}:${refWidth}x${refHeight}`,
+          `render pass: dropped depthStencilAttachment (${dsSize.width}x${dsSize.height}) mismatched with pass target (${refWidth}x${refHeight})`
         );
       } else if (
         referenceSampleCount !== null &&
@@ -1441,6 +1597,23 @@
       }
     }
 
+    let referenceSize = null;
+    if (hasReferenceSize) {
+      if (out) {
+        let outPool = out._pool;
+        if (!outPool) {
+          outPool = attachNonEnumerablePool(out, {
+            referenceSize: { width: 0, height: 0 },
+          });
+        }
+        referenceSize = outPool.referenceSize;
+        referenceSize.width = refWidth;
+        referenceSize.height = refHeight;
+      } else {
+        referenceSize = { width: refWidth, height: refHeight };
+      }
+    }
+
     if (outColors === null && !dsChanged) {
       if (out) {
         out.descriptor = descriptor;
@@ -1567,6 +1740,16 @@
       attributes: pipelineAttrs,
     });
 
+    const sanitizeRenderPass = {
+      descriptor: null,
+      referenceSize: null,
+      sanitizedCount: 0,
+      warnings: EMPTY_WARNINGS,
+    };
+    attachNonEnumerablePool(sanitizeRenderPass, {
+      referenceSize: { width: 0, height: 0 },
+    });
+
     return {
       viewport: { x: 0, y: 0, width: 0, height: 0, minDepth: 0, maxDepth: 1 },
       viewportClamped: { x: 0, y: 0, width: 0, height: 0, minDepth: 0, maxDepth: 1 },
@@ -1597,6 +1780,9 @@
       createTexture2,
       beginRenderPass,
       renderPipelineKey,
+      sanitizeRenderPass,
+      sanitizeBlend: { target: null, stripped: false, reason: null },
+      vertexLayoutValidation: { valid: true },
       copyTexture: {
         dstId: 0,
         srcId: 0,
@@ -1649,17 +1835,12 @@
       targetOut = payloadBytes;
       explicitPayloadBytes = undefined;
     }
-    const writeError = (id, message) => {
-      if (targetOut) {
-        targetOut.id = id;
-        targetOut.error = message;
-        if ('descriptor' in targetOut) delete targetOut.descriptor;
-        return targetOut;
-      }
-      return { id, error: message };
-    };
     if (!view) {
-      return writeError(0, `CreateTexture2: payload 0 < ${CREATE_TEXTURE2_BYTES} bytes`);
+      return writeCreateTexture2Error(
+        targetOut,
+        0,
+        `CreateTexture2: payload 0 < ${CREATE_TEXTURE2_BYTES} bytes`
+      );
     }
     const available =
       explicitPayloadBytes !== undefined ? explicitPayloadBytes : view.byteLength - offset;
@@ -1668,7 +1849,11 @@
       available < CREATE_TEXTURE2_BYTES ||
       offset + CREATE_TEXTURE2_BYTES > view.byteLength
     ) {
-      return writeError(0, `CreateTexture2: payload ${available} < ${CREATE_TEXTURE2_BYTES} bytes`);
+      return writeCreateTexture2Error(
+        targetOut,
+        0,
+        `CreateTexture2: payload ${available} < ${CREATE_TEXTURE2_BYTES} bytes`
+      );
     }
     const id = view.getUint32(offset, true);
     const rawWidth = view.getUint32(offset + 4, true);
@@ -1683,14 +1868,23 @@
 
     const format = nameOf(TEXTURE_FORMAT_NAMES, formatCode);
     if (formatCode === 0 || !format || format === 'undefined') {
-      return writeError(id, `CreateTexture2 ${id}: invalid texture format code ${formatCode}`);
+      return writeCreateTexture2Error(
+        targetOut,
+        id,
+        `CreateTexture2 ${id}: invalid texture format code ${formatCode}`
+      );
     }
     const dimension = nameOf(TEXTURE_DIMENSION_NAMES, dimensionCode);
     if (!dimension) {
-      return writeError(id, `CreateTexture2 ${id}: invalid dimension ${dimensionCode}`);
+      return writeCreateTexture2Error(
+        targetOut,
+        id,
+        `CreateTexture2 ${id}: invalid dimension ${dimensionCode}`
+      );
     }
     if (viewFormatCount > MAX_TEXTURE_VIEW_FORMATS) {
-      return writeError(
+      return writeCreateTexture2Error(
+        targetOut,
         id,
         `CreateTexture2 ${id}: view_format_count ${viewFormatCount} > ${MAX_TEXTURE_VIEW_FORMATS}`
       );
@@ -1728,7 +1922,11 @@
       const vf = nameOf(TEXTURE_FORMAT_NAMES, code);
       if (code === 0 || !vf || vf === 'undefined') {
         viewFormats.length = 0;
-        return writeError(id, `CreateTexture2 ${id}: invalid view format code ${code}`);
+        return writeCreateTexture2Error(
+          targetOut,
+          id,
+          `CreateTexture2 ${id}: invalid view format code ${code}`
+        );
       }
       viewFormats.push(vf);
     }
@@ -2023,14 +2221,30 @@
     if (!view || offset < 0 || offset + TEXTURE_VIEW_DESC_BYTES > view.byteLength) {
       return null;
     }
+    // Fast path: all-zero 16-byte default view descriptor (most render pass attachments).
+    const w0 = view.getUint32(offset, true);
+    const w1 = view.getUint32(offset + 4, true);
+    const w2 = view.getUint32(offset + 8, true);
+    const w3 = view.getUint32(offset + 12, true);
+    if ((w0 | w1 | w2 | w3) === 0) {
+      if (!out) return {};
+      if ('format' in out) delete out.format;
+      if ('dimension' in out) delete out.dimension;
+      if ('aspect' in out) delete out.aspect;
+      if ('baseMipLevel' in out) delete out.baseMipLevel;
+      if ('mipLevelCount' in out) delete out.mipLevelCount;
+      if ('baseArrayLayer' in out) delete out.baseArrayLayer;
+      if ('arrayLayerCount' in out) delete out.arrayLayerCount;
+      return out;
+    }
     const desc = out || {};
-    const format = view.getUint8(offset);
-    const dimension = view.getUint8(offset + 1);
-    const aspect = view.getUint8(offset + 2);
-    const baseMipLevel = view.getUint16(offset + 4, true);
-    const mipLevelCount = view.getUint16(offset + 6, true);
-    const baseArrayLayer = view.getUint32(offset + 8, true);
-    const arrayLayerCount = view.getUint32(offset + 12, true);
+    const format = w0 & 0xff;
+    const dimension = (w0 >>> 8) & 0xff;
+    const aspect = (w0 >>> 16) & 0xff;
+    const baseMipLevel = w1 & 0xffff;
+    const mipLevelCount = w1 >>> 16;
+    const baseArrayLayer = w2;
+    const arrayLayerCount = w3;
     if (format !== 0) desc.format = nameOf(TEXTURE_FORMAT_NAMES, format);
     else if (out && 'format' in desc) delete desc.format;
     if (dimension !== 0) desc.dimension = nameOf(VIEW_DIMENSION_NAMES, dimension);
@@ -2117,7 +2331,14 @@
     }
 
     if (type === BINDING_LAYOUT_TYPE.BUFFER) {
-      const minBindingSize = Number(view.getBigUint64(offset + 16, true));
+      const mbsLo = view.getUint32(offset + 16, true);
+      const mbsHi = view.getUint32(offset + 20, true);
+      const minBindingSize =
+        mbsHi === 0
+          ? mbsLo
+          : mbsHi < 0x200000
+            ? mbsHi * 4294967296 + mbsLo
+            : Number(view.getBigUint64(offset + 16, true));
       if (pool) {
         const b = pool.buffer;
         b.type = bufferType;
@@ -2315,8 +2536,8 @@
         depthStencil.stencilReadMask = view.getUint32(ds + 12, true);
         depthStencil.stencilWriteMask = view.getUint32(ds + 16, true);
         depthStencil.depthBias = view.getInt32(ds + 20, true);
-        depthStencil.depthBiasSlopeScale = finiteOr(f32FromBits(view.getUint32(ds + 24, true)), 0);
-        depthStencil.depthBiasClamp = finiteOr(f32FromBits(view.getUint32(ds + 28, true)), 0);
+        depthStencil.depthBiasSlopeScale = finiteOr(view.getFloat32(ds + 24, true), 0);
+        depthStencil.depthBiasClamp = finiteOr(view.getFloat32(ds + 28, true), 0);
         if (hasDepth) {
           depthStencil.depthCompare = validCompare || 'always';
         } else if (validCompare === 'always') {
@@ -2333,8 +2554,8 @@
           stencilReadMask: view.getUint32(ds + 12, true),
           stencilWriteMask: view.getUint32(ds + 16, true),
           depthBias: view.getInt32(ds + 20, true),
-          depthBiasSlopeScale: finiteOr(f32FromBits(view.getUint32(ds + 24, true)), 0),
-          depthBiasClamp: finiteOr(f32FromBits(view.getUint32(ds + 28, true)), 0),
+          depthBiasSlopeScale: finiteOr(view.getFloat32(ds + 24, true), 0),
+          depthBiasClamp: finiteOr(view.getFloat32(ds + 28, true), 0),
         };
         if (hasDepth) {
           // Depth-containing formats (e.g. depth24plus-stencil8, depth32float) must always carry a

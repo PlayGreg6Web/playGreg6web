@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import codecs
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -35,6 +36,20 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+
+def _import_wgpk_io() -> Any:
+    try:
+        return importlib.import_module("wgpk_io")
+    except ModuleNotFoundError:
+        tools_dir = str(Path(__file__).resolve().parent)
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        return importlib.import_module("wgpk_io")
+
+
+_wgpk_io = _import_wgpk_io()
+_HEX_DIGITS_RE = re.compile(r"^[0-9a-fA-F]{1,16}$")
 
 # ---------------------------------------------------------------------------
 # WGPK & schema constants
@@ -190,8 +205,8 @@ def normalize_shader_hash(value: int | str) -> int:
         return value
     if isinstance(value, str):
         trimmed = value.strip()
-        raw_hex = trimmed[2:] if trimmed.lower().startswith("0x") else trimmed
-        if not raw_hex or len(raw_hex) > 16 or not re.fullmatch(r"[0-9a-fA-F]+", raw_hex):
+        raw_hex = trimmed[2:] if trimmed.startswith(("0x", "0X")) else trimmed
+        if not raw_hex or len(raw_hex) > 16 or _HEX_DIGITS_RE.match(raw_hex) is None:
             raise ValueError("invalid hex shader hash")
         return int(raw_hex, 16)
     raise TypeError(f"unsupported shader hash type: {type(value).__name__}")
@@ -259,19 +274,7 @@ class WgpkToc:
 
 
 def _read_exact(fh: Any, count: int) -> bytes:
-    if count <= 0:
-        return b""
-    chunks: list[bytes] = []
-    left = count
-    while left > 0:
-        chunk = fh.read(left)
-        if not chunk:
-            break
-        chunks.append(chunk)
-        left -= len(chunk)
-    if not chunks:
-        return b""
-    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    return _wgpk_io.read_exact(fh, count)
 
 
 def read_wgpk_toc(path: str | Path, *, source_label: str | None = None) -> WgpkToc:
@@ -290,6 +293,14 @@ def read_wgpk_toc(path: str | Path, *, source_label: str | None = None) -> WgpkT
             code="invalid_pack",
             source=label,
         )
+
+    entries: list[WgpkTocEntry] = []
+    seen_hashes: set[int] = set()
+    non_empty_ranges: list[tuple[int, int, int]] = []
+    entries_append = entries.append
+    seen_add = seen_hashes.add
+    ranges_append = non_empty_ranges.append
+    stage_name_get = STAGE_CODE_TO_NAME.get
 
     try:
         with p.open("rb") as fh:
@@ -332,66 +343,58 @@ def read_wgpk_toc(path: str | Path, *, source_label: str | None = None) -> WgpkT
                     code="truncated_table",
                     source=label,
                 )
-            table_buf = _read_exact(fh, table_bytes)
-            if len(table_buf) < table_bytes:
+
+            try:
+                for idx, shader_hash, stage_code, offset, length in _wgpk_io.iter_toc_chunks(
+                    fh, version, entry_count
+                ):
+                    stage_name = stage_name_get(stage_code)
+                    if stage_name is None:
+                        raise DiffMissingShadersError(
+                            f"{label}: invalid shader stage code {stage_code} at entry {idx}",
+                            code="invalid_stage",
+                            source=label,
+                        )
+
+                    end = offset + length
+                    if offset < data_start or end > file_size:
+                        raise DiffMissingShadersError(
+                            f"{label}: entry {idx} payload [{offset}..+{length}] exceeds pack bounds "
+                            f"[{data_start}..{file_size}]",
+                            code="out_of_bounds",
+                            source=label,
+                        )
+
+                    if shader_hash in seen_hashes:
+                        raise DiffMissingShadersError(
+                            f"{label}: duplicate shader hash {format_shader_hash(shader_hash)} at entry {idx}",
+                            code="duplicate_hash",
+                            source=label,
+                        )
+                    seen_add(shader_hash)
+
+                    if length > 0:
+                        ranges_append((offset, end, idx))
+
+                    entries_append(
+                        WgpkTocEntry(
+                            hash=shader_hash,
+                            stage_code=stage_code,
+                            stage=stage_name,
+                            offset=offset,
+                            length=length,
+                        )
+                    )
+            except EOFError as exc:
                 raise DiffMissingShadersError(
                     f"{label}: short read on entry table",
                     code="truncated_table",
                     source=label,
-                )
+                ) from exc
     except DiffMissingShadersError:
         raise
     except OSError as exc:
         raise DiffMissingShadersError(_format_os_error(label, exc), code="io_error", source=label) from exc
-
-    entries: list[WgpkTocEntry] = []
-    seen_hashes: set[int] = set()
-    non_empty_ranges: list[tuple[int, int, int]] = []
-
-    for idx in range(entry_count):
-        rec_off = idx * ent_struct.size
-        if version == 2:
-            shader_hash, stage_code, _reserved, length, offset = ent_struct.unpack_from(table_buf, rec_off)
-        else:
-            shader_hash, stage_code, _reserved, offset, length = ent_struct.unpack_from(table_buf, rec_off)
-
-        stage_name = STAGE_CODE_TO_NAME.get(stage_code)
-        if stage_name is None:
-            raise DiffMissingShadersError(
-                f"{label}: invalid shader stage code {stage_code} at entry {idx}",
-                code="invalid_stage",
-                source=label,
-            )
-
-        end = offset + length
-        if offset < data_start or end > file_size:
-            raise DiffMissingShadersError(
-                f"{label}: entry {idx} payload [{offset}..+{length}] exceeds pack bounds "
-                f"[{data_start}..{file_size}]",
-                code="out_of_bounds",
-                source=label,
-            )
-
-        if shader_hash in seen_hashes:
-            raise DiffMissingShadersError(
-                f"{label}: duplicate shader hash {format_shader_hash(shader_hash)} at entry {idx}",
-                code="duplicate_hash",
-                source=label,
-            )
-        seen_hashes.add(shader_hash)
-
-        if length > 0:
-            non_empty_ranges.append((offset, end, idx))
-
-        entries.append(
-            WgpkTocEntry(
-                hash=shader_hash,
-                stage_code=stage_code,
-                stage=stage_name,
-                offset=offset,
-                length=length,
-            )
-        )
 
     if len(non_empty_ranges) > 1:
         non_empty_ranges.sort(key=lambda item: (item[0], item[1], item[2]))
@@ -474,7 +477,7 @@ def load_reflect_sidecar(
         )
 
     try:
-        raw_text = path.read_text(encoding="utf-8-sig")
+        doc = _wgpk_io.load_json_bytes(path)
     except OSError as exc:
         raise DiffMissingShadersError(_format_os_error(label, exc), code="io_error", source=label) from exc
     except UnicodeDecodeError as exc:
@@ -483,9 +486,6 @@ def load_reflect_sidecar(
             code="invalid_reflect_sidecar",
             source=label,
         ) from exc
-
-    try:
-        doc = json.loads(raw_text)
     except json.JSONDecodeError as exc:
         raise DiffMissingShadersError(
             f"{label}: invalid JSON in reflection sidecar (line {exc.lineno}, col {exc.colno}): {exc.msg}",
@@ -631,6 +631,8 @@ def _infer_stage_around_span(line: str, span_start: int, span_end: int, prev_end
 
 def extract_demanded_shaders_from_log_line(line: str) -> list[tuple[int, str]]:
     """Extract (hash_int, stage_name) occurrences from a single console log line."""
+    if len(line) < 16:
+        return []
     # 1. Standalone priority-hash line: `[0x]<16-hex>` (with optional `#` comment).
     code_part = line.split("#", 1)[0].strip()
     if code_part:
@@ -1367,29 +1369,25 @@ def _stream_slice_sha256(
     length: int,
     *,
     check_utf8: bool,
-) -> tuple[str | None, str | None]:
-    """Stream `[offset .. offset + length)` returning (sha256_hex, error_message)."""
-    fh.seek(offset)
-    hasher = hashlib.sha256()
-    decoder = codecs.getincrementaldecoder("utf-8")() if check_utf8 else None
-    left = length
-    while left > 0:
-        chunk = fh.read(min(STREAM_CHUNK_BYTES, left))
-        if not chunk:
-            return None, f"short read ({length - left} of {length} bytes)"
-        hasher.update(chunk)
-        if decoder is not None:
-            try:
-                decoder.decode(chunk, final=False)
-            except UnicodeDecodeError as exc:
-                return None, f"invalid UTF-8: {exc.reason}"
-        left -= len(chunk)
-    if decoder is not None:
-        try:
-            decoder.decode(b"", final=True)
-        except UnicodeDecodeError as exc:
-            return None, f"invalid UTF-8: {exc.reason}"
-    return hasher.hexdigest(), None
+    buf: bytearray | None = None,
+    cur_pos: int | None = None,
+) -> tuple[str | None, str | None, int | None]:
+    """Stream `[offset .. offset + length)` returning (sha256_hex, error_message, new_pos)."""
+    work_buf = buf if buf is not None else bytearray(min(STREAM_CHUNK_BYTES, max(1, length)))
+    try:
+        digest, new_pos = _wgpk_io.stream_slice_sha256_and_utf8(
+            fh,
+            offset,
+            length,
+            work_buf,
+            check_utf8=check_utf8,
+            cur_pos=cur_pos,
+        )
+        return digest, None, new_pos
+    except EOFError as exc:
+        return None, str(exc), None
+    except UnicodeDecodeError as exc:
+        return None, f"invalid UTF-8: {exc.reason}", None
 
 
 def verify_merge(
@@ -1481,10 +1479,19 @@ def verify_merge(
 
         # Stream every merged payload sequentially to validate UTF-8 and compute SHA-256.
         read_plan = sorted(merged_toc.entries, key=lambda e: e.offset)
+        stream_buf = bytearray(STREAM_CHUNK_BYTES) if read_plan else None
         try:
             with merged_p.open("rb") as fh:
+                cur_pos: int | None = 0
                 for entry in read_plan:
-                    digest, err = _stream_slice_sha256(fh, entry.offset, entry.length, check_utf8=True)
+                    digest, err, cur_pos = _stream_slice_sha256(
+                        fh,
+                        entry.offset,
+                        entry.length,
+                        check_utf8=True,
+                        buf=stream_buf,
+                        cur_pos=cur_pos,
+                    )
                     if err is not None or digest is None:
                         utf8_errors += 1
                         code = "invalid_utf8" if (err and "UTF-8" in err) else "short_read"
@@ -1542,10 +1549,20 @@ def verify_merge(
             items.sort(key=lambda item: item[0])
             in_p = input_ps[win_idx]
             in_label = input_labels[win_idx]
+            if stream_buf is None:
+                stream_buf = bytearray(STREAM_CHUNK_BYTES)
             try:
                 with in_p.open("rb") as fh:
+                    cur_pos = 0
                     for off, length, h in items:
-                        exp_digest, err = _stream_slice_sha256(fh, off, length, check_utf8=False)
+                        exp_digest, err, cur_pos = _stream_slice_sha256(
+                            fh,
+                            off,
+                            length,
+                            check_utf8=False,
+                            buf=stream_buf,
+                            cur_pos=cur_pos,
+                        )
                         if err is not None or exp_digest is None:
                             add_violation(
                                 "input_short_read",

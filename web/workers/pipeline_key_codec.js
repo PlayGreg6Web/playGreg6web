@@ -213,6 +213,84 @@
     'rgb10a2uint',
   ]);
 
+  const CANONICAL_SRGB_FORMATS = new Set([
+    'rgba8unorm-srgb',
+    'bgra8unorm-srgb',
+    'bc1-rgba-unorm-srgb',
+    'bc2-rgba-unorm-srgb',
+    'bc3-rgba-unorm-srgb',
+    'bc7-rgba-unorm-srgb',
+  ]);
+
+  const CANONICAL_NON_SRGB_FORMATS = new Set([
+    'r8unorm',
+    'r8snorm',
+    'r8uint',
+    'r8sint',
+    'r16unorm',
+    'r16snorm',
+    'r16uint',
+    'r16sint',
+    'r16float',
+    'rg8unorm',
+    'rg8snorm',
+    'rg8uint',
+    'rg8sint',
+    'r32uint',
+    'r32sint',
+    'r32float',
+    'rg16unorm',
+    'rg16snorm',
+    'rg16uint',
+    'rg16sint',
+    'rg16float',
+    'rgba8unorm',
+    'rgba8snorm',
+    'rgba8uint',
+    'rgba8sint',
+    'bgra8unorm',
+    'rgb9e5ufloat',
+    'rgb10a2uint',
+    'rgb10a2unorm',
+    'rg11b10ufloat',
+    'rg32uint',
+    'rg32sint',
+    'rg32float',
+    'rgba16unorm',
+    'rgba16snorm',
+    'rgba16uint',
+    'rgba16sint',
+    'rgba16float',
+    'rgba32uint',
+    'rgba32sint',
+    'rgba32float',
+    'stencil8',
+    'depth16unorm',
+    'depth24plus',
+    'depth24plus-stencil8',
+    'depth32float',
+    'depth32float-stencil8',
+    'bc1-rgba-unorm',
+    'bc2-rgba-unorm',
+    'bc3-rgba-unorm',
+    'bc4-r-unorm',
+    'bc4-r-snorm',
+    'bc5-rg-unorm',
+    'bc5-rg-snorm',
+    'bc6h-rgb-ufloat',
+    'bc6h-rgb-float',
+    'bc7-rgba-unorm',
+  ]);
+
+  const CANONICAL_LOWERCASE_FORMATS = new Set([
+    ...CANONICAL_SRGB_FORMATS,
+    ...CANONICAL_NON_SRGB_FORMATS,
+  ]);
+
+  const STAGE_NAME_TO_BIT_MAP = new Map(Object.entries(STAGE_NAME_TO_BIT));
+  const VERTEX_FORMAT_BYTE_SIZES_MAP = new Map(Object.entries(VERTEX_FORMAT_BYTE_SIZES));
+  const DUAL_SOURCE_BLEND_FALLBACK_MAP = new Map(Object.entries(DUAL_SOURCE_BLEND_FALLBACKS));
+
   // Canonical W167 fallback sampler descriptors for stages declaring sampler bindings
   // without an explicit static sampler in the root signature.
   const DEFAULT_SAMPLER_DESCRIPTORS = Object.freeze({
@@ -293,6 +371,48 @@
 
   const FALLBACK_LABEL_RE =
     /^fallback:(default|minimal|fullscreen[_-]triangle[_-]cbv|fullscreen[_-]cbv|textured[_-]quad[_-]24b|textured[_-]24b|splash[_-]rect[_-]24b|rectlist[_-]24b|frame1[_-]splash[_-]24b)(?:[:\s]|$)/i;
+
+  const DEFAULT_SAMPLER_KIND_MAP = new Map(Object.entries(DEFAULT_SAMPLER_KIND_ALIASES));
+  const FALLBACK_PROFILE_MAP = new Map(Object.entries(FALLBACK_PROFILE_ALIASES));
+
+  // Preallocated non-reentrant scratch structs for zero-alloc hot hashing & normalization.
+  const _fnvScratchState = { hi: 0, lo: 0 };
+  const _hashDescriptorState = { hi: 0, lo: 0 };
+  const _hashDescriptorSink = { state: _hashDescriptorState, buf: '' };
+  let _hashDescriptorBusy = false;
+  const _fastKeySink = { state: null, buf: '' };
+  let _fastKeyBusy = false;
+  const _fastIntHashState = { h1: 0, h2: 0 };
+  const _fastHandleHashState = { h1: 0, h2: 0 };
+  const _constKeysScratch = [];
+  const _blendColorScratch = { component: null, changed: false };
+  const _blendAlphaScratch = { component: null, changed: false };
+  const _stencilFrontScratch = { face: null, changed: false };
+  const _stencilBackScratch = { face: null, changed: false };
+  const _dsNormScratch = { depthStencil: null, changed: false };
+  const _colorTargetsScratch = { targets: null, changed: false };
+  const _vblNormScratch = { buffers: null, changed: false };
+  const _vblOptsScratch = {
+    fallbackProfile: null,
+    vertexStride: undefined,
+    maxVertexBuffers: undefined,
+    maxVertexAttributes: undefined,
+    maxVertexBufferArrayStride: undefined,
+  };
+
+  function pushUniqueReason(reasons, reason) {
+    if (reasons !== null && !reasons.includes(reason)) {
+      reasons.push(reason);
+    }
+  }
+
+  function hasFallbackLabelPrefix(label) {
+    const len = label.length;
+    if (len < 9) return false;
+    const c0 = label.charCodeAt(0);
+    // 'f' (102), 'F' (70), or leading whitespace (<= 32)
+    return c0 === 102 || c0 === 70 || c0 <= 32;
+  }
 
   // Canonical Frame-1 24-byte-stride vertex layout (DrawInstanced(3, 1) / textured_quad_24b):
   // @location(0) float32x4 @ offset 0 (16 B) + @location(1) float32x2 @ offset 16 (8 B).
@@ -509,9 +629,10 @@
    * @returns {string}
    */
   function fnv1a64Hex(str) {
-    const state = { hi: FNV1A_64_INIT_HI, lo: FNV1A_64_INIT_LO };
-    fnv1a64UpdateString(state, String(str));
-    return fnv1a64FinalizeHex(state);
+    _fnvScratchState.hi = FNV1A_64_INIT_HI;
+    _fnvScratchState.lo = FNV1A_64_INIT_LO;
+    fnv1a64UpdateString(_fnvScratchState, typeof str === 'string' ? str : String(str));
+    return fnv1a64FinalizeHex(_fnvScratchState);
   }
 
   function formatCanonicalNumber(n) {
@@ -677,32 +798,37 @@
   }
 
   function emitFastConstants(obj, sink) {
-    const keys = [];
-    for (const k in obj) {
-      if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
-      const v = obj[k];
-      if (v === undefined || typeof v === 'function') continue;
-      keys.push(k);
-    }
-    if (keys.length > 1) {
-      keys.sort();
-    }
-    emitToken(sink, '|c:');
-    emitToken(sink, formatCanonicalNumber(keys.length));
-    emitToken(sink, ':[');
-    for (let i = 0; i < keys.length; i += 1) {
-      if (i > 0) emitToken(sink, ',');
-      const k = keys[i];
-      const v = obj[k];
-      emitLenStr(sink, k);
-      if (typeof v === 'boolean') {
-        emitToken(sink, v ? '=b:1' : '=b:0');
-      } else {
-        emitToken(sink, '=n:');
-        emitToken(sink, formatCanonicalNumber(v));
+    const keys = _constKeysScratch;
+    keys.length = 0;
+    try {
+      for (const k in obj) {
+        if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+        const v = obj[k];
+        if (v === undefined || typeof v === 'function') continue;
+        keys.push(k);
       }
+      if (keys.length > 1) {
+        keys.sort();
+      }
+      emitToken(sink, '|c:');
+      emitToken(sink, formatCanonicalNumber(keys.length));
+      emitToken(sink, ':[');
+      for (let i = 0; i < keys.length; i += 1) {
+        if (i > 0) emitToken(sink, ',');
+        const k = keys[i];
+        const v = obj[k];
+        emitLenStr(sink, k);
+        if (typeof v === 'boolean') {
+          emitToken(sink, v ? '=b:1' : '=b:0');
+        } else {
+          emitToken(sink, '=n:');
+          emitToken(sink, formatCanonicalNumber(v));
+        }
+      }
+      emitToken(sink, ']');
+    } finally {
+      keys.length = 0;
     }
-    emitToken(sink, ']');
   }
 
   function isFastVertexAttribute(attr) {
@@ -1684,9 +1810,20 @@
    * @returns {string}
    */
   function buildFastPipelineKey(descriptor) {
-    const sink = { state: null, buf: '' };
-    emitDescriptorToSink(descriptor, sink);
-    return sink.buf;
+    if (_fastKeyBusy) {
+      const sink = { state: null, buf: '' };
+      emitDescriptorToSink(descriptor, sink);
+      return sink.buf;
+    }
+    _fastKeyBusy = true;
+    _fastKeySink.buf = '';
+    try {
+      emitDescriptorToSink(descriptor, _fastKeySink);
+      return _fastKeySink.buf;
+    } finally {
+      _fastKeySink.buf = '';
+      _fastKeyBusy = false;
+    }
   }
 
   /**
@@ -1701,9 +1838,21 @@
    * @returns {string}
    */
   function hashDescriptorKey(obj) {
-    const state = { hi: FNV1A_64_INIT_HI, lo: FNV1A_64_INIT_LO };
-    emitDescriptorToSink(obj, { state, buf: '' });
-    return fnv1a64FinalizeHex(state);
+    if (_hashDescriptorBusy) {
+      const state = { hi: FNV1A_64_INIT_HI, lo: FNV1A_64_INIT_LO };
+      emitDescriptorToSink(obj, { state, buf: '' });
+      return fnv1a64FinalizeHex(state);
+    }
+    _hashDescriptorBusy = true;
+    _hashDescriptorState.hi = FNV1A_64_INIT_HI;
+    _hashDescriptorState.lo = FNV1A_64_INIT_LO;
+    _hashDescriptorSink.state = _hashDescriptorState;
+    try {
+      emitDescriptorToSink(obj, _hashDescriptorSink);
+      return fnv1a64FinalizeHex(_hashDescriptorState);
+    } finally {
+      _hashDescriptorBusy = false;
+    }
   }
 
   // --- W281: Fast-Path Integer Hash & Structural Descriptor Snapshot Helpers ---
@@ -1777,12 +1926,13 @@
       if (token === null) {
         return null;
       }
-      const st = { h1: 0x9e3779b9, h2: 0x85ebca6b };
-      mixFastString(st, token);
+      _fastHandleHashState.h1 = 0x9e3779b9;
+      _fastHandleHashState.h2 = 0x85ebca6b;
+      mixFastString(_fastHandleHashState, token);
       const entry = {
         token,
-        h1: st.h1,
-        h2: st.h2,
+        h1: _fastHandleHashState.h1,
+        h2: _fastHandleHashState.h2,
         regVer: shaderModuleRegistryVersion,
         label: val.label,
         wgpkHash: val.wgpkHash,
@@ -1799,9 +1949,10 @@
     if (token === null) {
       return null;
     }
-    const st = { h1: 0x9e3779b9, h2: 0x85ebca6b };
-    mixFastString(st, token);
-    return { token, h1: st.h1, h2: st.h2 };
+    _fastHandleHashState.h1 = 0x9e3779b9;
+    _fastHandleHashState.h2 = 0x85ebca6b;
+    mixFastString(_fastHandleHashState, token);
+    return { token, h1: _fastHandleHashState.h1, h2: _fastHandleHashState.h2 };
   }
 
   function mixFastGpuHandle(state, handleFast) {
@@ -1821,7 +1972,11 @@
     ) {
       return true;
     }
-    if (typeof mod.label === 'string' && FALLBACK_LABEL_RE.test(mod.label.trim())) {
+    if (
+      typeof mod.label === 'string' &&
+      hasFallbackLabelPrefix(mod.label) &&
+      FALLBACK_LABEL_RE.test(mod.label.trim())
+    ) {
       return true;
     }
     return false;
@@ -1924,7 +2079,9 @@
     const layoutFast = resolveGpuHandleFast(desc.layout);
     if (layoutFast === null) return null;
 
-    const state = { h1: 0x52454e44, h2: 0x13579bdf };
+    const state = _fastIntHashState;
+    state.h1 = 0x52454e44;
+    state.h2 = 0x13579bdf;
     mixFastInt(state, 0x101);
     mixFastGpuHandle(state, layoutFast);
 
@@ -2289,7 +2446,9 @@
       if (ck !== 'module' && ck !== 'entryPoint') return null;
     }
 
-    const state = { h1: 0x434f4d50, h2: 0x2468ace0 };
+    const state = _fastIntHashState;
+    state.h1 = 0x434f4d50;
+    state.h2 = 0x2468ace0;
     mixFastInt(state, 0x701);
     mixFastGpuHandle(state, layoutFast);
 
@@ -2755,6 +2914,10 @@
     }
 
     if (typeof visibility === 'string') {
+      const directBit = STAGE_NAME_TO_BIT_MAP.get(visibility);
+      if (directBit !== undefined) {
+        return directBit;
+      }
       const tokens = visibility
         .split(/[\s|,+/]+/)
         .map((s) => s.trim().toLowerCase())
@@ -2764,7 +2927,7 @@
       }
       let mask = 0;
       for (let i = 0; i < tokens.length; i += 1) {
-        const bit = STAGE_NAME_TO_BIT[tokens[i]];
+        const bit = STAGE_NAME_TO_BIT_MAP.get(tokens[i]);
         if (bit === undefined) {
           throw new RangeError(`Unknown shader stage visibility token: "${tokens[i]}"`);
         }
@@ -2923,17 +3086,19 @@
    * @returns {'filtering' | 'non-filtering' | 'comparison'}
    */
   function normalizeDefaultSamplerKind(kind) {
-    if (typeof kind !== 'string') {
+    if (typeof kind !== 'string' || kind.length === 0) {
       return 'filtering';
+    }
+    const direct = DEFAULT_SAMPLER_KIND_MAP.get(kind);
+    if (direct !== undefined) {
+      return direct;
     }
     const key = kind.trim().toLowerCase();
     if (key.length === 0) {
       return 'filtering';
     }
-    if (Object.prototype.hasOwnProperty.call(DEFAULT_SAMPLER_KIND_ALIASES, key)) {
-      return DEFAULT_SAMPLER_KIND_ALIASES[key];
-    }
-    return 'filtering';
+    const mapped = DEFAULT_SAMPLER_KIND_MAP.get(key);
+    return mapped !== undefined ? mapped : 'filtering';
   }
 
   /**
@@ -2958,7 +3123,16 @@
    * @returns {boolean}
    */
   function isSrgbColorFormat(format) {
-    return typeof format === 'string' && format.trim().toLowerCase().endsWith('-srgb');
+    if (typeof format !== 'string' || format.length < 5) {
+      return false;
+    }
+    if (CANONICAL_SRGB_FORMATS.has(format)) {
+      return true;
+    }
+    if (CANONICAL_NON_SRGB_FORMATS.has(format)) {
+      return false;
+    }
+    return format.trim().toLowerCase().endsWith('-srgb');
   }
 
   function descriptorHasBlendState(descriptor) {
@@ -3077,21 +3251,41 @@
     if (typeof format !== 'string' || format.length === 0) {
       return true;
     }
-    const normalized = format.trim().toLowerCase();
-    if (BLENDABLE_CORE_FORMATS.has(normalized)) {
+    // Fast-path canonical lowercase WebGPU format strings without `.trim().toLowerCase()`.
+    if (BLENDABLE_CORE_FORMATS.has(format)) {
       return true;
     }
-    if (NON_BLENDABLE_INTEGER_FORMATS.has(normalized)) {
+    if (NON_BLENDABLE_INTEGER_FORMATS.has(format)) {
       return false;
     }
-    if (FLOAT32_COLOR_FORMATS.has(normalized)) {
+    if (FLOAT32_COLOR_FORMATS.has(format)) {
       return deviceFeaturesHas(deviceFeatures, 'float32-blendable');
     }
-    if (normalized === 'rg11b10ufloat') {
+    if (format === 'rg11b10ufloat') {
       return deviceFeaturesHas(deviceFeatures, 'rg11b10ufloat-renderable');
     }
-    if (TIER1_BLENDABLE_FORMATS.has(normalized)) {
+    if (TIER1_BLENDABLE_FORMATS.has(format)) {
       return deviceFeaturesHas(deviceFeatures, 'texture-formats-tier1');
+    }
+    const normalized = CANONICAL_LOWERCASE_FORMATS.has(format)
+      ? format
+      : format.trim().toLowerCase();
+    if (normalized !== format) {
+      if (BLENDABLE_CORE_FORMATS.has(normalized)) {
+        return true;
+      }
+      if (NON_BLENDABLE_INTEGER_FORMATS.has(normalized)) {
+        return false;
+      }
+      if (FLOAT32_COLOR_FORMATS.has(normalized)) {
+        return deviceFeaturesHas(deviceFeatures, 'float32-blendable');
+      }
+      if (normalized === 'rg11b10ufloat') {
+        return deviceFeaturesHas(deviceFeatures, 'rg11b10ufloat-renderable');
+      }
+      if (TIER1_BLENDABLE_FORMATS.has(normalized)) {
+        return deviceFeaturesHas(deviceFeatures, 'texture-formats-tier1');
+      }
     }
     if (
       normalized === 'rgb9e5ufloat' ||
@@ -3109,13 +3303,12 @@
     return true;
   }
 
-  function normalizeBlendComponentInternal(rawComp, addReason, allowDualSource = false) {
+  function normalizeBlendComponentInternal(rawComp, reasons, allowDualSource, out) {
     if (!rawComp || typeof rawComp !== 'object' || Array.isArray(rawComp)) {
-      addReason('normalized-blend-component');
-      return {
-        component: { operation: 'add', srcFactor: 'one', dstFactor: 'zero' },
-        changed: true,
-      };
+      pushUniqueReason(reasons, 'normalized-blend-component');
+      out.component = { operation: 'add', srcFactor: 'one', dstFactor: 'zero' };
+      out.changed = true;
+      return out;
     }
 
     let changed = false;
@@ -3123,21 +3316,21 @@
     if (typeof operation !== 'string' || !VALID_BLEND_OPERATIONS.has(operation)) {
       operation = 'add';
       changed = true;
-      addReason('normalized-blend-component');
+      pushUniqueReason(reasons, 'normalized-blend-component');
     }
 
     let srcFactor = rawComp.srcFactor;
     if (typeof srcFactor !== 'string' || !VALID_BLEND_FACTORS.has(srcFactor)) {
       srcFactor = 'one';
       changed = true;
-      addReason('normalized-blend-component');
+      pushUniqueReason(reasons, 'normalized-blend-component');
     }
 
     let dstFactor = rawComp.dstFactor;
     if (typeof dstFactor !== 'string' || !VALID_BLEND_FACTORS.has(dstFactor)) {
       dstFactor = operation === 'min' || operation === 'max' ? 'one' : 'zero';
       changed = true;
-      addReason('normalized-blend-component');
+      pushUniqueReason(reasons, 'normalized-blend-component');
     }
 
     // WebGPU spec §10.2.4: 'min' and 'max' blend operations REQUIRE srcFactor === 'one' and dstFactor === 'one'.
@@ -3146,87 +3339,96 @@
         srcFactor = 'one';
         dstFactor = 'one';
         changed = true;
-        addReason('normalized-blend-component');
+        pushUniqueReason(reasons, 'normalized-blend-component');
       }
     }
 
     // WebGPU spec: dual-source blend factors require 'dual-source-blending' feature and targets.length === 1.
     if (!allowDualSource) {
-      if (Object.prototype.hasOwnProperty.call(DUAL_SOURCE_BLEND_FALLBACKS, srcFactor)) {
-        srcFactor = DUAL_SOURCE_BLEND_FALLBACKS[srcFactor];
+      const srcFallback = DUAL_SOURCE_BLEND_FALLBACK_MAP.get(srcFactor);
+      if (srcFallback !== undefined) {
+        srcFactor = srcFallback;
         changed = true;
-        addReason('normalized-dual-source-blend');
+        pushUniqueReason(reasons, 'normalized-dual-source-blend');
       }
-      if (Object.prototype.hasOwnProperty.call(DUAL_SOURCE_BLEND_FALLBACKS, dstFactor)) {
-        dstFactor = DUAL_SOURCE_BLEND_FALLBACKS[dstFactor];
+      const dstFallback = DUAL_SOURCE_BLEND_FALLBACK_MAP.get(dstFactor);
+      if (dstFallback !== undefined) {
+        dstFactor = dstFallback;
         changed = true;
-        addReason('normalized-dual-source-blend');
+        pushUniqueReason(reasons, 'normalized-dual-source-blend');
       }
     }
 
     if (!changed) {
-      return { component: rawComp, changed: false };
+      out.component = rawComp;
+      out.changed = false;
+      return out;
     }
 
-    return {
-      component: { operation, srcFactor, dstFactor },
-      changed: true,
-    };
+    out.component = { operation, srcFactor, dstFactor };
+    out.changed = true;
+    return out;
   }
 
-  function normalizeColorTargetsInternal(targets, defaultColorFormat, deviceFeatures = null) {
-    const reasons = [];
-    const addReason = (r) => {
-      if (!reasons.includes(r)) {
-        reasons.push(r);
-      }
-    };
-
+  function normalizeColorTargetsInternal(targets, defaultColorFormat, deviceFeatures, reasons) {
     if (!Array.isArray(targets) || targets.length === 0) {
-      addReason('default-color-target');
-      return {
-        targets: [{ format: defaultColorFormat }],
-        changed: true,
-        reasons,
-      };
+      pushUniqueReason(reasons, 'default-color-target');
+      _colorTargetsScratch.targets = [{ format: defaultColorFormat }];
+      _colorTargetsScratch.changed = true;
+      return _colorTargetsScratch;
     }
 
     const allowDualSource =
       targets.length === 1 && deviceFeaturesHas(deviceFeatures, 'dual-source-blending');
     let changed = false;
-    const normalizedTargets = new Array(targets.length);
+    let normalizedTargets = null;
 
     for (let i = 0; i < targets.length; i += 1) {
       const rawTarget = targets[i];
       if (rawTarget === null) {
-        normalizedTargets[i] = null;
+        if (normalizedTargets !== null) {
+          normalizedTargets[i] = null;
+        }
         continue;
       }
       if (rawTarget === undefined) {
+        if (normalizedTargets === null) {
+          normalizedTargets = targets.slice();
+        }
         normalizedTargets[i] = null;
         changed = true;
-        addReason('normalized-color-target');
+        pushUniqueReason(reasons, 'normalized-color-target');
         continue;
       }
       if (typeof rawTarget !== 'object' || Array.isArray(rawTarget)) {
+        if (normalizedTargets === null) {
+          normalizedTargets = targets.slice();
+        }
         normalizedTargets[i] = { format: defaultColorFormat };
         changed = true;
-        addReason('normalized-color-target');
+        pushUniqueReason(reasons, 'normalized-color-target');
         continue;
       }
 
       let targetChanged = false;
       let nextFormat = rawTarget.format;
-      if (typeof nextFormat !== 'string' || nextFormat.trim().length === 0) {
+      if (typeof nextFormat !== 'string') {
         nextFormat = defaultColorFormat;
         targetChanged = true;
-        addReason('default-color-target-format');
-      } else {
-        const lowerFmt = nextFormat.trim().toLowerCase();
-        if (lowerFmt !== nextFormat) {
-          nextFormat = lowerFmt;
+        pushUniqueReason(reasons, 'default-color-target-format');
+      } else if (!CANONICAL_LOWERCASE_FORMATS.has(nextFormat)) {
+        const trimmed = nextFormat.trim();
+        if (trimmed.length === 0) {
+          nextFormat = defaultColorFormat;
           targetChanged = true;
-          addReason('normalized-color-target-format');
+          pushUniqueReason(reasons, 'default-color-target-format');
+        } else {
+          const lowerFmt = trimmed.toLowerCase();
+          if (lowerFmt !== nextFormat) {
+            nextFormat = lowerFmt;
+            targetChanged = true;
+            pushUniqueReason(reasons, 'normalized-color-target-format');
+          }
         }
       }
 
@@ -3235,27 +3437,29 @@
       if (rawTarget.blend === null) {
         stripBlend = true;
         targetChanged = true;
-        addReason('null-blend-cleared');
+        pushUniqueReason(reasons, 'null-blend-cleared');
       } else if (rawTarget.blend !== undefined) {
         if (typeof rawTarget.blend !== 'object' || Array.isArray(rawTarget.blend)) {
           stripBlend = true;
           targetChanged = true;
-          addReason('invalid-blend-cleared');
+          pushUniqueReason(reasons, 'invalid-blend-cleared');
         } else if (!isBlendableColorFormat(nextFormat, deviceFeatures)) {
           // WebGPU forbids blending on integer (*uint/*sint) and non-blendable float32 formats.
           stripBlend = true;
           targetChanged = true;
-          addReason('stripped-non-blendable-blend');
+          pushUniqueReason(reasons, 'stripped-non-blendable-blend');
         } else {
           const colorRes = normalizeBlendComponentInternal(
             rawTarget.blend.color,
-            addReason,
-            allowDualSource
+            reasons,
+            allowDualSource,
+            _blendColorScratch
           );
           const alphaRes = normalizeBlendComponentInternal(
             rawTarget.blend.alpha,
-            addReason,
-            allowDualSource
+            reasons,
+            allowDualSource,
+            _blendAlphaScratch
           );
           if (colorRes.changed || alphaRes.changed) {
             nextBlend = {
@@ -3264,6 +3468,8 @@
             };
             targetChanged = true;
           }
+          _blendColorScratch.component = null;
+          _blendAlphaScratch.component = null;
         }
       }
 
@@ -3280,13 +3486,18 @@
               ? Math.trunc(rawTarget.writeMask) & 0xf
               : 0xf;
           targetChanged = true;
-          addReason('clamped-write-mask');
+          pushUniqueReason(reasons, 'clamped-write-mask');
         }
       }
 
       if (!targetChanged) {
-        normalizedTargets[i] = rawTarget;
+        if (normalizedTargets !== null) {
+          normalizedTargets[i] = rawTarget;
+        }
       } else {
+        if (normalizedTargets === null) {
+          normalizedTargets = targets.slice();
+        }
         changed = true;
         const copy = { ...rawTarget, format: nextFormat };
         if (stripBlend) {
@@ -3301,15 +3512,16 @@
       }
     }
 
-    if (!changed) {
-      return { targets, changed: false, reasons };
-    }
-    return { targets: normalizedTargets, changed: true, reasons };
+    _colorTargetsScratch.targets = changed ? normalizedTargets : targets;
+    _colorTargetsScratch.changed = changed;
+    return _colorTargetsScratch;
   }
 
-  function normalizeStencilFaceInternal(face, addReason) {
+  function normalizeStencilFaceInternal(face, reasons, out) {
     if (!face || typeof face !== 'object' || Array.isArray(face)) {
-      return { face, changed: false };
+      out.face = face;
+      out.changed = false;
+      return out;
     }
     let changed = false;
     let compare = face.compare;
@@ -3336,117 +3548,140 @@
       changed = true;
     }
     if (!changed) {
-      return { face, changed: false };
+      out.face = face;
+      out.changed = false;
+      return out;
     }
-    addReason('normalized-depth-stencil');
+    pushUniqueReason(reasons, 'normalized-depth-stencil');
     const copy = { ...face };
     if (compare !== undefined) copy.compare = compare;
     if (failOp !== undefined) copy.failOp = failOp;
     if (depthFailOp !== undefined) copy.depthFailOp = depthFailOp;
     if (passOp !== undefined) copy.passOp = passOp;
-    return { face: copy, changed: true };
+    out.face = copy;
+    out.changed = true;
+    return out;
   }
 
-  function normalizeDepthStencilInternal(ds, effectiveTopology, addReason) {
+  function normalizeDepthStencilInternal(ds, effectiveTopology, reasons) {
     if (!ds || typeof ds !== 'object' || Array.isArray(ds)) {
-      return { depthStencil: ds, changed: false };
+      _dsNormScratch.depthStencil = ds;
+      _dsNormScratch.changed = false;
+      return _dsNormScratch;
     }
-    const format = typeof ds.format === 'string' ? ds.format.trim().toLowerCase() : ds.format;
+    const rawFmt = ds.format;
+    const format =
+      typeof rawFmt === 'string'
+        ? DEPTH_ASPECT_FORMATS.has(rawFmt) || rawFmt === 'stencil8'
+          ? rawFmt
+          : rawFmt.trim().toLowerCase()
+        : rawFmt;
     const isStencilOnly = format === 'stencil8';
     const hasDepthAspect = typeof format === 'string' && DEPTH_ASPECT_FORMATS.has(format);
     const isTriangleTopology =
       effectiveTopology === 'triangle-list' || effectiveTopology === 'triangle-strip';
 
-    let changed = false;
     let copy = null;
-    const ensureCopy = () => {
-      if (copy === null) {
-        copy = { ...ds };
-      }
-      changed = true;
-      return copy;
-    };
 
-    if (typeof ds.format === 'string' && format !== ds.format) {
-      ensureCopy().format = format;
-      addReason('normalized-depth-stencil');
+    if (typeof rawFmt === 'string' && format !== rawFmt) {
+      if (copy === null) copy = { ...ds };
+      copy.format = format;
+      pushUniqueReason(reasons, 'normalized-depth-stencil');
     }
 
     if (isStencilOnly) {
       if (ds.depthWriteEnabled === true) {
-        ensureCopy().depthWriteEnabled = false;
-        addReason('normalized-depth-stencil');
+        if (copy === null) copy = { ...ds };
+        copy.depthWriteEnabled = false;
+        pushUniqueReason(reasons, 'normalized-depth-stencil');
       }
       if (ds.depthCompare !== undefined && ds.depthCompare !== 'always') {
-        delete ensureCopy().depthCompare;
-        addReason('normalized-depth-stencil');
+        if (copy === null) copy = { ...ds };
+        delete copy.depthCompare;
+        pushUniqueReason(reasons, 'normalized-depth-stencil');
       }
     } else if (hasDepthAspect) {
       const effectiveDepthWrite =
         ds.depthWriteEnabled !== undefined ? Boolean(ds.depthWriteEnabled) : undefined;
       if (ds.depthWriteEnabled !== undefined && typeof ds.depthWriteEnabled !== 'boolean') {
-        ensureCopy().depthWriteEnabled = effectiveDepthWrite;
-        addReason('normalized-depth-stencil');
+        if (copy === null) copy = { ...ds };
+        copy.depthWriteEnabled = effectiveDepthWrite;
+        pushUniqueReason(reasons, 'normalized-depth-stencil');
       }
       if (ds.depthCompare !== undefined) {
         if (typeof ds.depthCompare !== 'string' || !VALID_COMPARE_FUNCTIONS.has(ds.depthCompare)) {
-          ensureCopy().depthCompare = 'always';
-          addReason('normalized-depth-stencil');
+          if (copy === null) copy = { ...ds };
+          copy.depthCompare = 'always';
+          pushUniqueReason(reasons, 'normalized-depth-stencil');
         }
         if (ds.depthWriteEnabled === undefined) {
-          ensureCopy().depthWriteEnabled = false;
-          addReason('normalized-depth-stencil');
+          if (copy === null) copy = { ...ds };
+          copy.depthWriteEnabled = false;
+          pushUniqueReason(reasons, 'normalized-depth-stencil');
         }
       } else if (effectiveDepthWrite === true) {
         // WebGPU requires depthCompare when depthWriteEnabled is true on a depth-aspect format.
-        ensureCopy().depthCompare = 'always';
-        addReason('normalized-depth-stencil');
+        if (copy === null) copy = { ...ds };
+        copy.depthCompare = 'always';
+        pushUniqueReason(reasons, 'normalized-depth-stencil');
       }
     }
 
     if (!isTriangleTopology) {
       // WebGPU forbids non-zero depthBias / depthBiasSlopeScale / depthBiasClamp on non-triangle topologies.
       if (ds.depthBias !== undefined && ds.depthBias !== 0) {
-        ensureCopy().depthBias = 0;
-        addReason('cleared-non-triangle-depth-bias');
+        if (copy === null) copy = { ...ds };
+        copy.depthBias = 0;
+        pushUniqueReason(reasons, 'cleared-non-triangle-depth-bias');
       }
       if (ds.depthBiasSlopeScale !== undefined && ds.depthBiasSlopeScale !== 0) {
-        ensureCopy().depthBiasSlopeScale = 0;
-        addReason('cleared-non-triangle-depth-bias');
+        if (copy === null) copy = { ...ds };
+        copy.depthBiasSlopeScale = 0;
+        pushUniqueReason(reasons, 'cleared-non-triangle-depth-bias');
       }
       if (ds.depthBiasClamp !== undefined && ds.depthBiasClamp !== 0) {
-        ensureCopy().depthBiasClamp = 0;
-        addReason('cleared-non-triangle-depth-bias');
+        if (copy === null) copy = { ...ds };
+        copy.depthBiasClamp = 0;
+        pushUniqueReason(reasons, 'cleared-non-triangle-depth-bias');
       }
     } else {
       if (ds.depthBias !== undefined && (!Number.isFinite(ds.depthBias) || !Number.isInteger(ds.depthBias))) {
-        ensureCopy().depthBias = Number.isFinite(ds.depthBias) ? Math.trunc(ds.depthBias) : 0;
-        addReason('normalized-depth-stencil');
+        if (copy === null) copy = { ...ds };
+        copy.depthBias = Number.isFinite(ds.depthBias) ? Math.trunc(ds.depthBias) : 0;
+        pushUniqueReason(reasons, 'normalized-depth-stencil');
       }
       if (ds.depthBiasSlopeScale !== undefined && !Number.isFinite(ds.depthBiasSlopeScale)) {
-        ensureCopy().depthBiasSlopeScale = 0;
-        addReason('normalized-depth-stencil');
+        if (copy === null) copy = { ...ds };
+        copy.depthBiasSlopeScale = 0;
+        pushUniqueReason(reasons, 'normalized-depth-stencil');
       }
       if (ds.depthBiasClamp !== undefined && !Number.isFinite(ds.depthBiasClamp)) {
-        ensureCopy().depthBiasClamp = 0;
-        addReason('normalized-depth-stencil');
+        if (copy === null) copy = { ...ds };
+        copy.depthBiasClamp = 0;
+        pushUniqueReason(reasons, 'normalized-depth-stencil');
       }
     }
 
     if (ds.stencilFront !== undefined) {
-      const frontRes = normalizeStencilFaceInternal(ds.stencilFront, addReason);
+      const frontRes = normalizeStencilFaceInternal(ds.stencilFront, reasons, _stencilFrontScratch);
       if (frontRes.changed) {
-        ensureCopy().stencilFront = frontRes.face;
+        if (copy === null) copy = { ...ds };
+        copy.stencilFront = frontRes.face;
       }
+      _stencilFrontScratch.face = null;
     }
     if (ds.stencilBack !== undefined) {
-      const backRes = normalizeStencilFaceInternal(ds.stencilBack, addReason);
+      const backRes = normalizeStencilFaceInternal(ds.stencilBack, reasons, _stencilBackScratch);
       if (backRes.changed) {
-        ensureCopy().stencilBack = backRes.face;
+        if (copy === null) copy = { ...ds };
+        copy.stencilBack = backRes.face;
       }
+      _stencilBackScratch.face = null;
     }
 
-    return changed ? { depthStencil: copy, changed: true } : { depthStencil: ds, changed: false };
+    _dsNormScratch.depthStencil = copy !== null ? copy : ds;
+    _dsNormScratch.changed = copy !== null;
+    return _dsNormScratch;
   }
 
   /**
@@ -3457,30 +3692,40 @@
    * @returns {'default' | 'fullscreen_triangle_cbv' | 'textured_quad_24b'}
    */
   function normalizeFallbackProfile(profile) {
-    if (typeof profile !== 'string') {
+    if (typeof profile !== 'string' || profile.length === 0) {
       return 'default';
+    }
+    const direct = FALLBACK_PROFILE_MAP.get(profile);
+    if (direct !== undefined) {
+      return direct;
     }
     const key = profile.trim().toLowerCase();
     if (key.length === 0) {
       return 'default';
     }
-    if (Object.prototype.hasOwnProperty.call(FALLBACK_PROFILE_ALIASES, key)) {
-      return FALLBACK_PROFILE_ALIASES[key];
-    }
-    return 'default';
+    const mapped = FALLBACK_PROFILE_MAP.get(key);
+    return mapped !== undefined ? mapped : 'default';
   }
 
   function detectModuleFallbackProfile(mod) {
     if (!mod || typeof mod !== 'object') {
       return null;
     }
-    if (typeof mod.fallbackProfile === 'string' && mod.fallbackProfile.trim().length > 0) {
-      return normalizeFallbackProfile(mod.fallbackProfile);
+    if (typeof mod.fallbackProfile === 'string' && mod.fallbackProfile.length > 0) {
+      const direct = FALLBACK_PROFILE_MAP.get(mod.fallbackProfile);
+      if (direct !== undefined) return direct;
+      if (mod.fallbackProfile.trim().length > 0) {
+        return normalizeFallbackProfile(mod.fallbackProfile);
+      }
     }
-    if (typeof mod.profile === 'string' && mod.profile.trim().length > 0) {
-      return normalizeFallbackProfile(mod.profile);
+    if (typeof mod.profile === 'string' && mod.profile.length > 0) {
+      const direct = FALLBACK_PROFILE_MAP.get(mod.profile);
+      if (direct !== undefined) return direct;
+      if (mod.profile.trim().length > 0) {
+        return normalizeFallbackProfile(mod.profile);
+      }
     }
-    if (typeof mod.label === 'string') {
+    if (typeof mod.label === 'string' && hasFallbackLabelPrefix(mod.label)) {
       const m = FALLBACK_LABEL_RE.exec(mod.label.trim());
       if (m) {
         return normalizeFallbackProfile(m[1]);
@@ -3540,13 +3785,11 @@
    * @returns {number}
    */
   function getVertexFormatByteSize(format) {
-    if (
-      typeof format === 'string' &&
-      Object.prototype.hasOwnProperty.call(VERTEX_FORMAT_BYTE_SIZES, format)
-    ) {
-      return VERTEX_FORMAT_BYTE_SIZES[format];
+    if (typeof format !== 'string') {
+      return 0;
     }
-    return 0;
+    const size = VERTEX_FORMAT_BYTE_SIZES_MAP.get(format);
+    return size !== undefined ? size : 0;
   }
 
   function cloneFrame1VertexLayout24B(stepMode) {
@@ -3657,6 +3900,15 @@
     return { maxVertexBuffers, maxVertexAttributes, maxVertexBufferArrayStride };
   }
 
+  function nextFreeVertexLocationMask(usedLocMask, maxVertexAttributes) {
+    for (let loc = 0; loc < maxVertexAttributes; loc += 1) {
+      if ((usedLocMask & (1 << loc)) === 0) {
+        return loc;
+      }
+    }
+    return -1;
+  }
+
   function nextFreeVertexLocation(usedLocations, maxVertexAttributes) {
     for (let loc = 0; loc < maxVertexAttributes; loc += 1) {
       if (!usedLocations.has(loc)) {
@@ -3664,6 +3916,75 @@
       }
     }
     return -1;
+  }
+
+  function isVertexBufferLayoutsAlreadyCanonical(
+    buffers,
+    maxVertexBuffers,
+    maxVertexAttributes,
+    maxVertexBufferArrayStride
+  ) {
+    if (
+      !Array.isArray(buffers) ||
+      buffers.length === 0 ||
+      buffers.length > maxVertexBuffers ||
+      maxVertexAttributes > 31
+    ) {
+      return false;
+    }
+    let usedLocMask = 0;
+    for (let i = 0; i < buffers.length; i += 1) {
+      const buf = buffers[i];
+      if (buf === null) continue;
+      if (!buf || typeof buf !== 'object' || Array.isArray(buf)) return false;
+      if (buf.stepMode !== undefined && buf.stepMode !== 'vertex' && buf.stepMode !== 'instance') {
+        return false;
+      }
+      const rawStride = buf.arrayStride;
+      const isExplicitZero = rawStride === 0;
+      const isValidPositiveStride =
+        typeof rawStride === 'number' &&
+        Number.isFinite(rawStride) &&
+        rawStride > 0 &&
+        rawStride <= maxVertexBufferArrayStride &&
+        rawStride % 4 === 0;
+      if (!isExplicitZero && !isValidPositiveStride) return false;
+
+      const rawAttrs = buf.attributes;
+      if (!Array.isArray(rawAttrs)) return false;
+      if (rawAttrs.length === 0) {
+        if (!isExplicitZero) return false;
+        continue;
+      }
+      for (let j = 0; j < rawAttrs.length; j += 1) {
+        const attr = rawAttrs[j];
+        if (!attr || typeof attr !== 'object' || Array.isArray(attr)) return false;
+        const fmtSize = getVertexFormatByteSize(attr.format);
+        if (fmtSize === 0) return false;
+        const align = fmtSize < 4 ? fmtSize : 4;
+        const off = attr.offset;
+        if (
+          typeof off !== 'number' ||
+          !Number.isFinite(off) ||
+          off < 0 ||
+          Math.floor(off) !== off ||
+          off % align !== 0
+        ) {
+          return false;
+        }
+        if (isValidPositiveStride) {
+          if (rawStride < fmtSize || off + fmtSize > rawStride) return false;
+        } else if (off + fmtSize > maxVertexBufferArrayStride) {
+          return false;
+        }
+        const loc = attr.shaderLocation;
+        if (!Number.isInteger(loc) || loc < 0 || loc >= maxVertexAttributes) return false;
+        const bit = 1 << loc;
+        if ((usedLocMask & bit) !== 0) return false;
+        usedLocMask |= bit;
+      }
+    }
+    return true;
   }
 
   /**
@@ -3744,22 +4065,38 @@
     ];
   }
 
-  function normalizeVertexBufferLayoutsInternal(buffers, options = {}) {
-    const opts = options && typeof options === 'object' ? options : {};
-    const { maxVertexBuffers, maxVertexAttributes, maxVertexBufferArrayStride } =
-      resolveVertexLimits(opts);
-    const reasons = [];
-    const addReason = (reason) => {
-      if (!reasons.includes(reason)) {
-        reasons.push(reason);
-      }
-    };
+  function normalizeVertexBufferLayoutsInternal(
+    buffers,
+    options = null,
+    reasons = null,
+    noCloneIfUnchanged = false
+  ) {
+    const opts = options && typeof options === 'object' ? options : null;
+    const maxVertexBuffers =
+      opts !== null && Number.isInteger(opts.maxVertexBuffers) && opts.maxVertexBuffers > 0
+        ? opts.maxVertexBuffers
+        : DEFAULT_MAX_VERTEX_BUFFERS;
+    const maxVertexAttributes =
+      opts !== null && Number.isInteger(opts.maxVertexAttributes) && opts.maxVertexAttributes > 0
+        ? opts.maxVertexAttributes
+        : DEFAULT_MAX_VERTEX_ATTRIBUTES;
+    const rawMaxStride =
+      opts !== null &&
+      Number.isInteger(opts.maxVertexBufferArrayStride) &&
+      opts.maxVertexBufferArrayStride >= 4
+        ? opts.maxVertexBufferArrayStride
+        : DEFAULT_MAX_VERTEX_BUFFER_STRIDE;
+    const maxVertexBufferArrayStride = Math.max(4, alignDown(rawMaxStride, 4));
 
     const rawProfile =
-      typeof opts.fallbackProfile === 'string' && opts.fallbackProfile.trim().length > 0
-        ? opts.fallbackProfile
-        : typeof opts.profile === 'string' && opts.profile.trim().length > 0
-          ? opts.profile
+      opts !== null && typeof opts.fallbackProfile === 'string' && opts.fallbackProfile.length > 0
+        ? FALLBACK_PROFILE_MAP.has(opts.fallbackProfile) || opts.fallbackProfile.trim().length > 0
+          ? opts.fallbackProfile
+          : null
+        : opts !== null && typeof opts.profile === 'string' && opts.profile.length > 0
+          ? FALLBACK_PROFILE_MAP.has(opts.profile) || opts.profile.trim().length > 0
+            ? opts.profile
+            : null
           : null;
 
     if (rawProfile !== null) {
@@ -3767,82 +4104,112 @@
       if (profile === 'fullscreen_triangle_cbv' || profile === 'default') {
         const alreadyEmpty = Array.isArray(buffers) && buffers.length === 0;
         if (!alreadyEmpty) {
-          addReason('fallback-empty-vertex-buffers');
+          pushUniqueReason(reasons, 'fallback-empty-vertex-buffers');
         }
-        return { buffers: [], changed: !alreadyEmpty, reasons };
+        _vblNormScratch.buffers = alreadyEmpty && noCloneIfUnchanged ? buffers : [];
+        _vblNormScratch.changed = !alreadyEmpty;
+        return _vblNormScratch;
       }
       if (profile === 'textured_quad_24b') {
         const alreadyCanonical = isCanonical24BLayoutList(buffers);
         if (!alreadyCanonical) {
-          addReason('fallback-24b-vertex-layout');
+          pushUniqueReason(reasons, 'fallback-24b-vertex-layout');
         }
-        return {
-          buffers: [cloneFrame1VertexLayout24B('vertex')],
-          changed: !alreadyCanonical,
-          reasons,
-        };
+        _vblNormScratch.buffers =
+          alreadyCanonical && noCloneIfUnchanged ? buffers : [cloneFrame1VertexLayout24B('vertex')];
+        _vblNormScratch.changed = !alreadyCanonical;
+        return _vblNormScratch;
       }
       if (profile === 'splash_rect_24b') {
         const alreadyCanonical = isCanonicalSplashRect24BLayoutList(buffers);
         if (!alreadyCanonical) {
-          addReason('fallback-splash-rect-24b-vertex-layout');
+          pushUniqueReason(reasons, 'fallback-splash-rect-24b-vertex-layout');
         }
-        return {
-          buffers: [cloneFrame1SplashRect24B('vertex')],
-          changed: !alreadyCanonical,
-          reasons,
-        };
+        _vblNormScratch.buffers =
+          alreadyCanonical && noCloneIfUnchanged ? buffers : [cloneFrame1SplashRect24B('vertex')];
+        _vblNormScratch.changed = !alreadyCanonical;
+        return _vblNormScratch;
       }
     }
 
+    if (
+      noCloneIfUnchanged &&
+      isVertexBufferLayoutsAlreadyCanonical(
+        buffers,
+        maxVertexBuffers,
+        maxVertexAttributes,
+        maxVertexBufferArrayStride
+      )
+    ) {
+      _vblNormScratch.buffers = buffers;
+      _vblNormScratch.changed = false;
+      return _vblNormScratch;
+    }
+
     if (typeof buffers === 'number') {
-      const built = buildVertexBufferLayoutForStride(buffers, opts);
-      addReason('stride-to-vertex-layout');
-      return { buffers: built, changed: true, reasons };
+      const built = buildVertexBufferLayoutForStride(buffers, opts || undefined);
+      pushUniqueReason(reasons, 'stride-to-vertex-layout');
+      _vblNormScratch.buffers = built;
+      _vblNormScratch.changed = true;
+      return _vblNormScratch;
     }
 
     if (buffers === undefined || buffers === null) {
       if (
+        opts !== null &&
         typeof opts.vertexStride === 'number' &&
         Number.isFinite(opts.vertexStride) &&
         opts.vertexStride > 0
       ) {
         const built = buildVertexBufferLayoutForStride(opts.vertexStride, opts);
-        addReason('vertex-stride-layout-synthesized');
-        return { buffers: built, changed: true, reasons };
+        pushUniqueReason(reasons, 'vertex-stride-layout-synthesized');
+        _vblNormScratch.buffers = built;
+        _vblNormScratch.changed = true;
+        return _vblNormScratch;
       }
       const changed = buffers === null;
       if (changed) {
-        addReason('null-vertex-buffers-cleared');
+        pushUniqueReason(reasons, 'null-vertex-buffers-cleared');
       }
-      return { buffers: [], changed, reasons };
+      _vblNormScratch.buffers = [];
+      _vblNormScratch.changed = changed;
+      return _vblNormScratch;
     }
 
     if (!Array.isArray(buffers)) {
-      addReason('invalid-vertex-buffers-cleared');
-      return { buffers: [], changed: true, reasons };
+      pushUniqueReason(reasons, 'invalid-vertex-buffers-cleared');
+      _vblNormScratch.buffers = [];
+      _vblNormScratch.changed = true;
+      return _vblNormScratch;
     }
 
     if (buffers.length === 0) {
       if (
+        opts !== null &&
         typeof opts.vertexStride === 'number' &&
         Number.isFinite(opts.vertexStride) &&
         opts.vertexStride > 0
       ) {
         const built = buildVertexBufferLayoutForStride(opts.vertexStride, opts);
-        addReason('vertex-stride-layout-synthesized');
-        return { buffers: built, changed: true, reasons };
+        pushUniqueReason(reasons, 'vertex-stride-layout-synthesized');
+        _vblNormScratch.buffers = built;
+        _vblNormScratch.changed = true;
+        return _vblNormScratch;
       }
-      return { buffers: [], changed: false, reasons };
+      _vblNormScratch.buffers = noCloneIfUnchanged ? buffers : [];
+      _vblNormScratch.changed = false;
+      return _vblNormScratch;
     }
 
     let changed = false;
     if (buffers.length > maxVertexBuffers) {
       changed = true;
-      addReason('clamped-vertex-buffer-count');
+      pushUniqueReason(reasons, 'clamped-vertex-buffer-count');
     }
 
-    const usedLocations = new Set();
+    const useBitmask = maxVertexAttributes <= 31;
+    let usedLocMask = 0;
+    const usedLocations = useBitmask ? null : new Set();
     const normalizedBuffers = [];
     const slotCount = Math.min(buffers.length, maxVertexBuffers);
 
@@ -3855,7 +4222,7 @@
       }
       if (!buf || typeof buf !== 'object' || Array.isArray(buf)) {
         changed = true;
-        addReason('dropped-invalid-vertex-buffer');
+        pushUniqueReason(reasons, 'dropped-invalid-vertex-buffer');
         continue;
       }
 
@@ -3864,7 +4231,7 @@
         stepMode = 'instance';
       } else if (buf.stepMode !== undefined && buf.stepMode !== 'vertex') {
         changed = true;
-        addReason('normalized-step-mode');
+        pushUniqueReason(reasons, 'normalized-step-mode');
       }
 
       const rawStride = buf.arrayStride;
@@ -3877,14 +4244,14 @@
         const aligned = Math.min(maxVertexBufferArrayStride, alignUp4(rawStride));
         if (aligned !== rawStride) {
           changed = true;
-          addReason('clamped-vertex-stride');
+          pushUniqueReason(reasons, 'clamped-vertex-stride');
         }
         stride = aligned;
       } else if (isExplicitZero) {
         stride = 0;
       } else {
         changed = true;
-        addReason('invalid-vertex-stride');
+        pushUniqueReason(reasons, 'invalid-vertex-stride');
       }
 
       const rawAttrs = buf.attributes;
@@ -3895,7 +4262,7 @@
           const attr = rawAttrs[j];
           if (!attr || typeof attr !== 'object' || Array.isArray(attr)) {
             changed = true;
-            addReason('dropped-invalid-vertex-attribute');
+            pushUniqueReason(reasons, 'dropped-invalid-vertex-attribute');
             continue;
           }
 
@@ -3912,7 +4279,7 @@
                     : 'float32';
             fmtSize = getVertexFormatByteSize(format);
             changed = true;
-            addReason('fallback-vertex-format');
+            pushUniqueReason(reasons, 'fallback-vertex-format');
           }
 
           const align = Math.min(4, fmtSize);
@@ -3920,13 +4287,13 @@
           if (typeof attr.offset !== 'number' || !Number.isFinite(attr.offset) || attr.offset < 0) {
             offset = 0;
             changed = true;
-            addReason('clamped-vertex-offset');
+            pushUniqueReason(reasons, 'clamped-vertex-offset');
           } else {
             const floored = Math.floor(attr.offset);
             offset = alignDown(floored, align);
             if (offset !== attr.offset) {
               changed = true;
-              addReason('aligned-vertex-offset');
+              pushUniqueReason(reasons, 'aligned-vertex-offset');
             }
           }
 
@@ -3935,23 +4302,23 @@
               stride = Math.min(maxVertexBufferArrayStride, alignUp4(fmtSize));
               offset = 0;
               changed = true;
-              addReason('expanded-vertex-stride');
+              pushUniqueReason(reasons, 'expanded-vertex-stride');
             } else if (offset + fmtSize > stride) {
               offset = alignDown(stride - fmtSize, align);
               changed = true;
-              addReason('clamped-vertex-offset');
+              pushUniqueReason(reasons, 'clamped-vertex-offset');
             }
           } else if (isExplicitZero) {
             if (offset + fmtSize > maxVertexBufferArrayStride) {
               offset = alignDown(maxVertexBufferArrayStride - fmtSize, align);
               changed = true;
-              addReason('clamped-vertex-offset');
+              pushUniqueReason(reasons, 'clamped-vertex-offset');
             }
           } else {
             if (offset + fmtSize > maxVertexBufferArrayStride) {
               offset = alignDown(maxVertexBufferArrayStride - fmtSize, align);
               changed = true;
-              addReason('clamped-vertex-offset');
+              pushUniqueReason(reasons, 'clamped-vertex-offset');
             }
             const required = Math.min(maxVertexBufferArrayStride, alignUp4(offset + fmtSize));
             if (required > stride) {
@@ -3960,24 +4327,30 @@
           }
 
           let loc = attr.shaderLocation;
-          if (
+          const locInvalidOrUsed =
             !Number.isInteger(loc) ||
             loc < 0 ||
             loc >= maxVertexAttributes ||
-            usedLocations.has(loc)
-          ) {
-            const nextLoc = nextFreeVertexLocation(usedLocations, maxVertexAttributes);
+            (useBitmask ? (usedLocMask & (1 << loc)) !== 0 : usedLocations.has(loc));
+          if (locInvalidOrUsed) {
+            const nextLoc = useBitmask
+              ? nextFreeVertexLocationMask(usedLocMask, maxVertexAttributes)
+              : nextFreeVertexLocation(usedLocations, maxVertexAttributes);
             if (nextLoc < 0) {
               changed = true;
-              addReason('clamped-vertex-attribute-count');
+              pushUniqueReason(reasons, 'clamped-vertex-attribute-count');
               continue;
             }
             loc = nextLoc;
             changed = true;
-            addReason('reassigned-vertex-location');
+            pushUniqueReason(reasons, 'reassigned-vertex-location');
           }
 
-          usedLocations.add(loc);
+          if (useBitmask) {
+            usedLocMask |= 1 << loc;
+          } else {
+            usedLocations.add(loc);
+          }
           normalizedAttrs.push({
             shaderLocation: loc,
             offset,
@@ -3996,13 +4369,22 @@
           const templateAttrs = synthesized.length > 0 ? synthesized[0].attributes : [];
           for (let k = 0; k < templateAttrs.length; k += 1) {
             const tpl = templateAttrs[k];
-            const loc = usedLocations.has(tpl.shaderLocation)
-              ? nextFreeVertexLocation(usedLocations, maxVertexAttributes)
+            const tplUsed = useBitmask
+              ? (usedLocMask & (1 << tpl.shaderLocation)) !== 0
+              : usedLocations.has(tpl.shaderLocation);
+            const loc = tplUsed
+              ? useBitmask
+                ? nextFreeVertexLocationMask(usedLocMask, maxVertexAttributes)
+                : nextFreeVertexLocation(usedLocations, maxVertexAttributes)
               : tpl.shaderLocation;
             if (loc < 0) {
               break;
             }
-            usedLocations.add(loc);
+            if (useBitmask) {
+              usedLocMask |= 1 << loc;
+            } else {
+              usedLocations.add(loc);
+            }
             normalizedAttrs.push({
               shaderLocation: loc,
               offset: tpl.offset,
@@ -4010,14 +4392,15 @@
             });
           }
           changed = true;
-          addReason(
+          pushUniqueReason(
+            reasons,
             stride === FRAME1_VERTEX_STRIDE_24B
               ? 'synthesized-24b-attributes'
               : 'synthesized-vertex-attributes'
           );
         } else if (!isExplicitZero) {
           changed = true;
-          addReason('dropped-empty-invalid-vertex-buffer');
+          pushUniqueReason(reasons, 'dropped-empty-invalid-vertex-buffer');
           continue;
         }
       }
@@ -4029,11 +4412,9 @@
       });
     }
 
-    return {
-      buffers: normalizedBuffers,
-      changed,
-      reasons,
-    };
+    _vblNormScratch.buffers = normalizedBuffers;
+    _vblNormScratch.changed = changed;
+    return _vblNormScratch;
   }
 
   /**
@@ -4052,8 +4433,11 @@
    * }} [options]
    * @returns {Array<GPUVertexBufferLayout>}
    */
-  function normalizeVertexBufferLayouts(buffers, options = {}) {
-    return normalizeVertexBufferLayoutsInternal(buffers, options).buffers;
+  function normalizeVertexBufferLayouts(buffers, options = null) {
+    const res = normalizeVertexBufferLayoutsInternal(buffers, options, null, false);
+    const out = res.buffers;
+    res.buffers = null;
+    return out;
   }
 
   /**
@@ -4110,24 +4494,25 @@
    *   reasons: Array<string>,
    * }}
    */
-  function normalizeRenderPipelineDescriptor(descriptor, options = {}) {
+  function normalizeRenderPipelineDescriptor(descriptor, options = null, out = null) {
     if (!descriptor || typeof descriptor !== 'object' || Array.isArray(descriptor)) {
       throw new TypeError('normalizeRenderPipelineDescriptor requires a descriptor object');
     }
 
-    const opts = options && typeof options === 'object' ? options : {};
+    const opts = options && typeof options === 'object' ? options : null;
     const fallbackProfile = detectFallbackProfile(descriptor, opts);
     const defaultColorFormat =
-      typeof opts.defaultColorFormat === 'string' && opts.defaultColorFormat.length > 0
+      opts !== null && typeof opts.defaultColorFormat === 'string' && opts.defaultColorFormat.length > 0
         ? opts.defaultColorFormat
         : DEFAULT_COLOR_FORMAT;
 
-    const reasons = [];
-    const addReason = (r) => {
-      if (!reasons.includes(r)) {
-        reasons.push(r);
-      }
-    };
+    let reasons;
+    if (out !== null && Array.isArray(out.reasons)) {
+      reasons = out.reasons;
+      reasons.length = 0;
+    } else {
+      reasons = [];
+    }
 
     let layoutNormalized = false;
     let vertexLayoutNormalized = false;
@@ -4155,35 +4540,35 @@
     let nextLayout = rawLayout;
 
     if (fallbackProfile !== null) {
-      if (opts.fallbackLayout !== undefined && opts.fallbackLayout !== null) {
+      if (opts !== null && opts.fallbackLayout !== undefined && opts.fallbackLayout !== null) {
         if (rawLayout !== opts.fallbackLayout) {
           nextLayout = opts.fallbackLayout;
           layoutNormalized = true;
-          addReason('fallback-layout-supplied');
+          pushUniqueReason(reasons, 'fallback-layout-supplied');
         }
       } else if (!hasValidRawLayout) {
         nextLayout = 'auto';
         layoutNormalized = true;
-        addReason('missing-layout');
+        pushUniqueReason(reasons, 'missing-layout');
       } else if (
         rawLayout !== 'auto' &&
         fallbackPipelineLayoutProfiles.get(rawLayout) !== fallbackProfile
       ) {
         nextLayout = 'auto';
         layoutNormalized = true;
-        addReason('fallback-layout-auto');
+        pushUniqueReason(reasons, 'fallback-layout-auto');
       }
     } else if (!hasValidRawLayout) {
       nextLayout = 'auto';
       layoutNormalized = true;
-      addReason('missing-layout');
+      pushUniqueReason(reasons, 'missing-layout');
     }
 
     // 2. Vertex stage & vertex-buffer layout normalization
     let nextVertex = descriptor.vertex;
     if (descriptor.vertex && typeof descriptor.vertex === 'object') {
       const effectiveStride =
-        typeof opts.vertexStride === 'number'
+        opts !== null && typeof opts.vertexStride === 'number'
           ? opts.vertexStride
           : typeof descriptor.vertexStride === 'number'
             ? descriptor.vertexStride
@@ -4198,20 +4583,23 @@
 
       let nextBuffers = descriptor.vertex.buffers;
       if (shouldInspectBuffers) {
-        const vblResult = normalizeVertexBufferLayoutsInternal(descriptor.vertex.buffers, {
-          fallbackProfile,
-          vertexStride: effectiveStride,
-          maxVertexBuffers: opts.maxVertexBuffers,
-          maxVertexAttributes: opts.maxVertexAttributes,
-          maxVertexBufferArrayStride: opts.maxVertexBufferArrayStride,
-        });
+        _vblOptsScratch.fallbackProfile = fallbackProfile;
+        _vblOptsScratch.vertexStride = effectiveStride;
+        _vblOptsScratch.maxVertexBuffers = opts !== null ? opts.maxVertexBuffers : undefined;
+        _vblOptsScratch.maxVertexAttributes = opts !== null ? opts.maxVertexAttributes : undefined;
+        _vblOptsScratch.maxVertexBufferArrayStride =
+          opts !== null ? opts.maxVertexBufferArrayStride : undefined;
+        const vblResult = normalizeVertexBufferLayoutsInternal(
+          descriptor.vertex.buffers,
+          _vblOptsScratch,
+          reasons,
+          true
+        );
         if (vblResult.changed) {
           nextBuffers = vblResult.buffers;
           vertexLayoutNormalized = true;
-          for (let i = 0; i < vblResult.reasons.length; i += 1) {
-            addReason(vblResult.reasons[i]);
-          }
         }
+        vblResult.buffers = null;
       }
 
       let nextVsEntryPoint = descriptor.vertex.entryPoint;
@@ -4219,12 +4607,12 @@
         fallbackProfile !== null &&
         (typeof nextVsEntryPoint !== 'string' ||
           nextVsEntryPoint.length === 0 ||
-          opts.forceFallbackEntryPoints === true) &&
+          (opts !== null && opts.forceFallbackEntryPoints === true)) &&
         nextVsEntryPoint !== 'vs_main'
       ) {
         nextVsEntryPoint = 'vs_main';
         otherNormalized = true;
-        addReason('fallback-vertex-entrypoint');
+        pushUniqueReason(reasons, 'fallback-vertex-entrypoint');
       }
 
       const hasVertexCodeMeta =
@@ -4267,29 +4655,28 @@
         fallbackProfile !== null &&
         (typeof nextFsEntryPoint !== 'string' ||
           nextFsEntryPoint.length === 0 ||
-          opts.forceFallbackEntryPoints === true) &&
+          (opts !== null && opts.forceFallbackEntryPoints === true)) &&
         nextFsEntryPoint !== 'fs_main'
       ) {
         nextFsEntryPoint = 'fs_main';
         fragChanged = true;
         otherNormalized = true;
-        addReason('fallback-fragment-entrypoint');
+        pushUniqueReason(reasons, 'fallback-fragment-entrypoint');
       }
 
       let nextTargets = descriptor.fragment.targets;
       const targetsResult = normalizeColorTargetsInternal(
         nextTargets,
         defaultColorFormat,
-        opts.deviceFeatures || null
+        opts !== null ? opts.deviceFeatures || null : null,
+        reasons
       );
       if (targetsResult.changed) {
         nextTargets = targetsResult.targets;
         fragChanged = true;
         otherNormalized = true;
-        for (let i = 0; i < targetsResult.reasons.length; i += 1) {
-          addReason(targetsResult.reasons[i]);
-        }
       }
+      targetsResult.targets = null;
 
       if (fragChanged || hasFragmentCodeMeta) {
         nextFragment = {
@@ -4313,18 +4700,13 @@
     if (descriptor.primitive && typeof descriptor.primitive === 'object') {
       const rawPrim = descriptor.primitive;
       let primCopy = null;
-      const ensurePrimCopy = () => {
-        if (primCopy === null) {
-          primCopy = { ...rawPrim };
-        }
-        otherNormalized = true;
-        return primCopy;
-      };
 
       if (rawPrim.topology !== undefined) {
         if (!VALID_PRIMITIVE_TOPOLOGIES.has(rawPrim.topology)) {
-          ensurePrimCopy().topology = 'triangle-list';
-          addReason('clamped-primitive-topology');
+          if (primCopy === null) primCopy = { ...rawPrim };
+          otherNormalized = true;
+          primCopy.topology = 'triangle-list';
+          pushUniqueReason(reasons, 'clamped-primitive-topology');
           effectiveTopology = 'triangle-list';
         } else {
           effectiveTopology = rawPrim.topology;
@@ -4336,31 +4718,42 @@
       if (rawPrim.stripIndexFormat !== undefined) {
         if (!isStripTopology) {
           // WebGPU forbids stripIndexFormat when topology is not line-strip or triangle-strip.
-          delete ensurePrimCopy().stripIndexFormat;
-          addReason('stripped-strip-index-format');
+          if (primCopy === null) primCopy = { ...rawPrim };
+          otherNormalized = true;
+          delete primCopy.stripIndexFormat;
+          pushUniqueReason(reasons, 'stripped-strip-index-format');
         } else if (!VALID_STRIP_INDEX_FORMATS.has(rawPrim.stripIndexFormat)) {
-          delete ensurePrimCopy().stripIndexFormat;
-          addReason('invalid-strip-index-format');
+          if (primCopy === null) primCopy = { ...rawPrim };
+          otherNormalized = true;
+          delete primCopy.stripIndexFormat;
+          pushUniqueReason(reasons, 'invalid-strip-index-format');
         }
       }
 
       if (
         rawPrim.unclippedDepth === true &&
+        opts !== null &&
         opts.deviceFeatures &&
         typeof opts.deviceFeatures.has === 'function' &&
         !deviceFeaturesHas(opts.deviceFeatures, 'depth-clip-control')
       ) {
-        delete ensurePrimCopy().unclippedDepth;
-        addReason('stripped-unclipped-depth');
+        if (primCopy === null) primCopy = { ...rawPrim };
+        otherNormalized = true;
+        delete primCopy.unclippedDepth;
+        pushUniqueReason(reasons, 'stripped-unclipped-depth');
       }
 
       if (rawPrim.cullMode !== undefined && !VALID_CULL_MODES.has(rawPrim.cullMode)) {
-        ensurePrimCopy().cullMode = 'none';
-        addReason('normalized-primitive-state');
+        if (primCopy === null) primCopy = { ...rawPrim };
+        otherNormalized = true;
+        primCopy.cullMode = 'none';
+        pushUniqueReason(reasons, 'normalized-primitive-state');
       }
       if (rawPrim.frontFace !== undefined && !VALID_FRONT_FACES.has(rawPrim.frontFace)) {
-        ensurePrimCopy().frontFace = 'ccw';
-        addReason('normalized-primitive-state');
+        if (primCopy === null) primCopy = { ...rawPrim };
+        otherNormalized = true;
+        primCopy.frontFace = 'ccw';
+        pushUniqueReason(reasons, 'normalized-primitive-state');
       }
 
       if (primCopy !== null) {
@@ -4373,23 +4766,33 @@
     if (descriptor.depthStencil === null) {
       stripDepthStencil = true;
       otherNormalized = true;
-      addReason('null-depth-stencil-cleared');
+      pushUniqueReason(reasons, 'null-depth-stencil-cleared');
     } else if (descriptor.depthStencil && typeof descriptor.depthStencil === 'object') {
       const dsRes = normalizeDepthStencilInternal(
         descriptor.depthStencil,
         effectiveTopology,
-        addReason
+        reasons
       );
       if (dsRes.changed) {
         nextDepthStencil = dsRes.depthStencil;
         otherNormalized = true;
       }
+      dsRes.depthStencil = null;
     }
 
     const normalized = layoutNormalized || vertexLayoutNormalized || otherNormalized;
     const hasStageCodeMeta =
       nextVertex !== descriptor.vertex || nextFragment !== descriptor.fragment;
     if (!normalized && !hasHelperMeta && !hasStageCodeMeta) {
+      if (out !== null) {
+        out.descriptor = descriptor;
+        out.normalized = false;
+        out.vertexLayoutNormalized = false;
+        out.layoutNormalized = false;
+        out.fallbackProfile = fallbackProfile;
+        out.reasons = reasons;
+        return out;
+      }
       return {
         descriptor,
         normalized: false,
@@ -4432,6 +4835,15 @@
       nextDescriptor.primitive = nextPrimitive;
     }
 
+    if (out !== null) {
+      out.descriptor = nextDescriptor;
+      out.normalized = normalized;
+      out.vertexLayoutNormalized = vertexLayoutNormalized;
+      out.layoutNormalized = layoutNormalized;
+      out.fallbackProfile = fallbackProfile;
+      out.reasons = reasons;
+      return out;
+    }
     return {
       descriptor: nextDescriptor,
       normalized,
@@ -4442,7 +4854,7 @@
     };
   }
 
-  function normalizeComputePipelineDescriptor(descriptor) {
+  function normalizeComputePipelineDescriptor(descriptor, out = null) {
     if (!descriptor || typeof descriptor !== 'object' || Array.isArray(descriptor)) {
       throw new TypeError('normalizeComputePipelineDescriptor requires a descriptor object');
     }
@@ -4450,17 +4862,30 @@
     const hasValidRawLayout =
       rawLayout === 'auto' || (rawLayout !== null && typeof rawLayout === 'object');
     if (hasValidRawLayout) {
+      if (out !== null) {
+        out.descriptor = descriptor;
+        out.normalized = false;
+        out.layoutNormalized = false;
+        return out;
+      }
       return {
         descriptor,
         normalized: false,
         layoutNormalized: false,
       };
     }
+    const nextDesc = {
+      ...descriptor,
+      layout: 'auto',
+    };
+    if (out !== null) {
+      out.descriptor = nextDesc;
+      out.normalized = true;
+      out.layoutNormalized = true;
+      return out;
+    }
     return {
-      descriptor: {
-        ...descriptor,
-        layout: 'auto',
-      },
+      descriptor: nextDesc,
       normalized: true,
       layoutNormalized: true,
     };

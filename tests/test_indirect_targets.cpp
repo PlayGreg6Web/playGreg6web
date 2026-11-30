@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -43,9 +44,61 @@ size_t count_lines(const std::string& text, const std::string& needle) {
     return n;
 }
 
+// The direct-mapped cache in front of the set must not change what is recorded: a long stream of
+// repeated pairs, cache-slot conflicts, the (0, 0) pair and takes in between yields exactly the
+// set a plain std::set would, each pair reported once.
+void test_cache_matches_reference() {
+    IndirectTargetCollector c;
+    std::set<IndirectTargetPair> reference;
+    std::set<IndirectTargetPair> reported;
+    size_t reports = 0;
+    uint64_t x = 0x9E3779B97F4A7C15ull;
+    auto next = [&] {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        return x;
+    };
+    auto drain = [&] {
+        for (const IndirectTargetPair& p : c.take_pending()) {
+            reported.insert(p);
+            ++reports;
+        }
+    };
+    for (int i = 0; i < 300000; ++i) {
+        IndirectTargetPair p;
+        switch (next() % 4) {
+            case 0: p = {0x140001000ull, 0x140002000ull}; break;                           // one hot pair
+            case 1: p = {0x140000000ull + next() % 64, 0x140100000ull + next() % 64}; break;  // few pairs, reused
+            case 2: p = {next() % 4096 * 8, next() % 4096 * 8}; break;                     // many: slot conflicts
+            default: p = {next() % 2, next() % 2}; break;                                  // includes (0, 0)
+        }
+        reference.insert(p);
+        c.note(p.site, p.target);
+        if (i % 777 == 0) drain();
+    }
+    drain();
+    CHECK(reported == reference);
+    CHECK(reports == reference.size());  // every pair handed over exactly once
+    CHECK(reference.count({0, 0}) == 1 && reported.count({0, 0}) == 1);
+    for (const IndirectTargetPair& p : reference) c.note(p.site, p.target);  // all known: nothing new
+    CHECK(!c.has_pending());
+    c.reset();
+    c.note(0, 0);
+    c.note(0, 0);
+    CHECK(c.take_pending().size() == 1);
+    c.note(0x1000, 0x2000);
+    CHECK(c.take_pending().size() == 1);
+    c.reset();  // reset forgets the cache too
+    c.note(0x1000, 0x2000);
+    CHECK(c.take_pending().size() == 1);
+}
+
 }  // namespace
 
 int main() {
+    test_cache_matches_reference();
+
     const std::string path = "test_indirect_targets.tmp.txt";
     std::remove(path.c_str());
 

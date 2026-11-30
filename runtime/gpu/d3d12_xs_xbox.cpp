@@ -2268,10 +2268,11 @@ struct PreparedPresentPlane {
 
 uint32_t emit_color_managed_present_planes(Device* device, std::span<const PreparedPresentPlane> planes,
                                            CommandEncoder& enc) {
-    // Draw bottom-up (last plane first, opaque; upper planes blended premultiplied alpha over).
+    // Draw bottom-up in Xbox GDK PresentX Z-order (planes[0] base first, opaque; planes[1..]
+    // overlay planes blended premultiplied alpha over it).
     std::vector<const PreparedPresentPlane*> order;
     uint8_t canvas_format = 0;
-    for (size_t i = planes.size(); i-- > 0;) {
+    for (size_t i = 0; i < planes.size(); ++i) {
         const PreparedPresentPlane& p = planes[i];
         if (p.texture_id == 0 || p.plan.canvas_format == 0) {
             continue;
@@ -2525,7 +2526,8 @@ HResult CommandQueue::PresentX(uint32_t plane_count, uint64_t planes, uint64_t p
     }
     // Every plane's texture is drawn into the canvas at the Present, every frame: titles alternate
     // back buffers whose render-target views predate the present, and compose the frame from
-    // several planes (e.g. a 4K scene plane under a 1080p overlay plane).
+    // several planes in Xbox GDK PresentX Z-order (planes[0] base scene/calibration plane under
+    // planes[1..] premultiplied-alpha UI overlay planes).
     std::array<uint32_t, kMaxPlanes> textures{};
     std::array<PreparedPresentPlane, kMaxPlanes> prepared{};
     uint64_t max_token = 0;
@@ -2580,7 +2582,9 @@ HResult CommandQueue::PresentX(uint32_t plane_count, uint64_t planes, uint64_t p
                 uv_rect[3] = static_cast<float>(rect.bottom - rect.top) / static_cast<float>(info.height);
             }
         }
-        const bool is_overlay = (i + 1 < plane_count);
+        // Xbox GDK PresentX Z-order: planes[0] is the opaque base/primary plane and planes[1..]
+        // are premultiplied-alpha overlay planes blended on top of it.
+        const bool is_overlay = (i > 0);
         const xbox::PresentPlaneColorPlan plan =
             xbox::classify_present_plane_color(res->desc().Format, p.ColorSpace, has_sub_rect, is_overlay);
         if (plan.canvas_format != 0) {

@@ -2,6 +2,7 @@
 // %p, %a, inf/nan spellings, truncation and return values of the __stdio_common_* buffer
 // functions, and the guest-state thunks end to end on guest memory.
 
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "abi/playgta6_abi.h"
@@ -332,6 +334,91 @@ void test_stream_buffer_pointers() {
     CHECK(pg6_crt_get_stream_buffer_pointers(nullptr, &base, &ptr, &cnt) == PG6_CRT_EINVAL);
 }
 
+void test_page_boundary_edge_cases_and_concurrency() {
+    // 1. Edge-case integers, pointers, and >128-byte float heap fallback.
+    CHECK(fmt("%I64d|%I64d|%I64u",
+              {static_cast<uint64_t>(INT64_MIN), static_cast<uint64_t>(INT64_MAX), UINT64_MAX}) ==
+          "-9223372036854775808|9223372036854775807|18446744073709551615");
+    CHECK(fmt("%#x|%#o|%.0d|%+.0d|%#.0o|%p|%p",
+              {0, 0, 0, 0, 8, 0, UINT64_MAX}) ==
+          "0|0||+|010|0000000000000000|FFFFFFFFFFFFFFFF");
+    const std::string long_float = fmt("%.160f", {bits(1.5)});
+    CHECK(long_float.size() == 162 && long_float.substr(0, 4) == "1.50" && long_float.back() == '0');
+    const std::string padded_float = fmt("%180.4f", {bits(-3.25)});
+    CHECK(padded_float.size() == 180 && padded_float.substr(173) == "-3.2500");
+
+    // 2. Odd-aligned UTF-16 format & wide argument straddling a 4 KiB page boundary in guest memory.
+    using playgta6::GuestState;
+    namespace reg = playgta6::GuestReg;
+    playgta6::os::GuestHeap& heap = playgta6::os::default_guest_heap();
+    playgta6::os::VirtualMemoryArena& arena = *playgta6::os::win32::get_vmem_arena();
+    const uint64_t pages = arena.virtual_alloc(0, 0x2000, playgta6::os::kMemReserve | playgta6::os::kMemCommit,
+                                               playgta6::os::PageProtect::ReadWrite);
+    CHECK(pages != 0);
+    const char16_t wfmt_str[] = u"W=%s:%d";
+    const char16_t warg_str[] = u"EDGE_UNIT";
+    // Odd offset 0xFFF places unit 0 straddling byte 0xFFF (page 0) and byte 0x1000 (page 1).
+    const uint64_t wfmt_va = pages + 0x1000 - 3;
+    const uint64_t warg_va = pages + 0x1000 + 0x101;
+    CHECK(arena.write(wfmt_va, wfmt_str, sizeof(wfmt_str)));
+    CHECK(arena.write(warg_va, warg_str, sizeof(warg_str)));
+    const uint64_t wslots[2] = {warg_va, 99};
+    const uint64_t wva_list = heap.alloc(sizeof(wslots));
+    std::memcpy(heap.to_host(wva_list), wslots, sizeof(wslots));
+    const uint64_t wbuf = heap.alloc(128);
+    const uint64_t stack = heap.alloc(256);
+
+    GuestState state{};
+    state.gpr[reg::Rcx] = kLegacy | cf::kStandardSnprintfBehavior;
+    state.gpr[reg::Rdx] = wbuf;
+    state.gpr[reg::R8] = 64;
+    state.gpr[reg::R9] = wfmt_va;
+    state.gpr[reg::Rsp] = stack;
+    const uint64_t stack_args[2] = {0, wva_list};
+    std::memcpy(heap.to_host(stack + 40), stack_args, sizeof(stack_args));
+    pg6_gthunk_stdio_common_vswprintf(&state);
+    CHECK(static_cast<int32_t>(state.gpr[reg::Rax]) == 14);
+    const auto* wout = reinterpret_cast<const char16_t*>(heap.to_host(wbuf));
+    CHECK(std::u16string(wout) == u"W=EDGE_UNIT:99");
+    heap.free(wva_list);
+    heap.free(wbuf);
+    heap.free(stack);
+    arena.virtual_free(pages, 0, playgta6::os::kMemRelease);
+
+    // 3. Multi-threaded formatting stress (including >4 KiB strings for thread_local scratch cap).
+    constexpr int kThreads = 8;
+    constexpr int kIters = 300;
+    std::atomic<int> errors{0};
+    const std::string huge_str(5000, 'X');
+    auto worker = [&](int tid) {
+        for (int i = 0; i < kIters; ++i) {
+            const uint64_t v = static_cast<uint64_t>(tid * 1000 + i);
+            const std::string expected =
+                "t=" + std::to_string(tid) + " i=" + std::to_string(i) + " x=" +
+                fmt("%08X", {v});
+            if (fmt("t=%d i=%d x=%08X", {static_cast<uint64_t>(tid), static_cast<uint64_t>(i), v}) !=
+                expected) {
+                errors.fetch_add(1, std::memory_order_relaxed);
+            }
+            if ((i & 31) == 0) {
+                const std::string big = fmt("%s:%d", {addr(huge_str.c_str()), static_cast<uint64_t>(i)});
+                if (big.size() != huge_str.size() + 1 + std::to_string(i).size()) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back(worker, t);
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    CHECK(errors.load() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -344,6 +431,7 @@ int main() {
     test_store_semantics();
     test_thunks_on_guest_memory();
     test_stream_buffer_pointers();
+    test_page_boundary_edge_cases_and_concurrency();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_crt_format failed with %d failure(s)\n", g_failures);
         return 1;

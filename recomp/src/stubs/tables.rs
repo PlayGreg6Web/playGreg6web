@@ -12,13 +12,82 @@
 //! * The audit tables of `runtime/os/shim_audit.h` (`PG6_SHIM_AUDIT`, `PG6_IMPORT_GAPS`).
 //! * [`parse_import_list`]: the import list of `docs/imports_required.md`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::{Tok, dll_key, tokenize_keep_directives};
+use super::{Tok, tokenize_keep_directives};
 use crate::pe::ImportedSymbol;
 
 /// Maximum wrapper-call nesting depth followed by [`symbol_ref`] (e.g. `f(g(&pg6_x))`).
 const MAX_SYMBOL_REF_DEPTH: usize = 32;
+
+// ---------------------------------------------------------------------------------------------
+// Zero-allocation DLL key helpers (exact match for `super::dll_key`)
+// ---------------------------------------------------------------------------------------------
+
+/// Returns `dll` with an optional ASCII case-insensitive `.dll` suffix stripped (zero-alloc).
+#[inline]
+fn dll_stem(dll: &str) -> &str {
+    let bytes = dll.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".dll") {
+        &dll[..dll.len() - 4]
+    } else {
+        dll
+    }
+}
+
+/// Zero-alloc equality equivalent to `dll_key(a) == dll_key(b)`.
+#[inline]
+fn dll_key_eq(a: &str, b: &str) -> bool {
+    dll_stem(a).eq_ignore_ascii_case(dll_stem(b))
+}
+
+/// Zero-alloc ordering equivalent to `dll_key(a).cmp(&dll_key(b))`.
+#[inline]
+fn dll_key_cmp(a: &str, b: &str) -> Ordering {
+    dll_stem(a)
+        .as_bytes()
+        .iter()
+        .map(u8::to_ascii_lowercase)
+        .cmp(dll_stem(b).as_bytes().iter().map(u8::to_ascii_lowercase))
+}
+
+/// Zero-alloc ordering comparing an already-normalized lowercase `dll_key` against a raw `dll`.
+#[inline]
+fn cmp_lower_key_with_dll(stored_lower_key: &str, raw_dll: &str) -> Ordering {
+    stored_lower_key
+        .as_bytes()
+        .iter()
+        .copied()
+        .cmp(dll_stem(raw_dll).as_bytes().iter().map(u8::to_ascii_lowercase))
+}
+
+/// Single-allocation equivalent of `dll_key(dll)` (avoids double allocation when `.dll` is stripped).
+#[inline]
+fn dll_key_owned(dll: &str) -> String {
+    dll_stem(dll).to_ascii_lowercase()
+}
+
+/// Zero-alloc check equivalent to `name == format!("#{ordinal}")`.
+#[inline]
+fn ordinal_label_matches(name: &str, ordinal: u16) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.first() != Some(&b'#') || bytes.len() < 2 || bytes.len() > 6 {
+        return false;
+    }
+    let digits = &bytes[1..];
+    if digits.len() > 1 && digits[0] == b'0' {
+        return false;
+    }
+    let mut val = 0u32;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return false;
+        }
+        val = val * 10 + u32::from(b - b'0');
+    }
+    val == u32::from(ordinal)
+}
 
 // ---------------------------------------------------------------------------------------------
 // Checked offset / index bounds
@@ -194,12 +263,16 @@ const DLL_ROUTES: &[(DllMatch, &[&str])] = &[
 /// Shim family prefixes that may implement imports of `dll`, in priority order (empty when the
 /// runtime has no family for it). DLL names compare case-insensitively, `.dll` optional.
 pub fn shim_families_for_dll(dll: &str) -> &'static [&'static str] {
-    let key = dll_key(dll);
+    let stem = dll_stem(dll);
+    let stem_bytes = stem.as_bytes();
     DLL_ROUTES
         .iter()
         .find(|(m, _)| match m {
-            DllMatch::Exact(name) => key == *name,
-            DllMatch::Prefix(prefix) => key.starts_with(prefix),
+            DllMatch::Exact(name) => stem.eq_ignore_ascii_case(name),
+            DllMatch::Prefix(prefix) => {
+                let p = prefix.as_bytes();
+                stem_bytes.len() >= p.len() && stem_bytes[..p.len()].eq_ignore_ascii_case(p)
+            }
         })
         .map_or(&[], |(_, families)| families)
 }
@@ -225,13 +298,22 @@ impl ExportEntry {
     /// `(dll_key, name, ordinal, symbol, raw_dll, source)`.
     pub fn canonical_key(&self) -> (String, String, Option<u16>, String, String, String) {
         (
-            dll_key(&self.dll),
+            dll_key_owned(&self.dll),
             self.name.clone(),
             self.ordinal,
             self.symbol.clone(),
             self.dll.clone(),
             self.source.clone(),
         )
+    }
+
+    fn cmp_canonical(&self, other: &Self) -> Ordering {
+        dll_key_cmp(&self.dll, &other.dll)
+            .then_with(|| self.name.cmp(&other.name))
+            .then_with(|| self.ordinal.cmp(&other.ordinal))
+            .then_with(|| self.symbol.cmp(&other.symbol))
+            .then_with(|| self.dll.cmp(&other.dll))
+            .then_with(|| self.source.cmp(&other.source))
     }
 }
 
@@ -298,25 +380,33 @@ pub struct GapEntry {
 
 impl GapEntry {
     pub fn matches(&self, dll: &str, symbol: &ImportedSymbol) -> bool {
-        if dll_key(&self.dll) != dll_key(dll) {
+        if !dll_key_eq(&self.dll, dll) {
             return false;
         }
         match symbol {
             _ if self.name == "*" => true,
             ImportedSymbol::ByName { name, .. } => *name == self.name,
-            ImportedSymbol::ByOrdinal { ordinal } => self.name == format!("#{ordinal}"),
+            ImportedSymbol::ByOrdinal { ordinal } => ordinal_label_matches(&self.name, *ordinal),
         }
     }
 
     /// Canonical sort key: `(dll_key, name, raw_dll, reason, source)`.
     pub fn canonical_key(&self) -> (String, String, String, String, String) {
         (
-            dll_key(&self.dll),
+            dll_key_owned(&self.dll),
             self.name.clone(),
             self.dll.clone(),
             self.reason.clone(),
             self.source.clone(),
         )
+    }
+
+    fn cmp_canonical(&self, other: &Self) -> Ordering {
+        dll_key_cmp(&self.dll, &other.dll)
+            .then_with(|| self.name.cmp(&other.name))
+            .then_with(|| self.dll.cmp(&other.dll))
+            .then_with(|| self.reason.cmp(&other.reason))
+            .then_with(|| self.source.cmp(&other.source))
     }
 }
 
@@ -333,26 +423,17 @@ impl SourceTables {
     /// Sort and deduplicate exports, audit rows, gaps, and diagnostics into canonical order
     /// (invariant across input permutations).
     pub fn canonicalize(&mut self) {
-        let mut exports = BTreeMap::new();
-        for entry in self.exports.drain(..) {
-            exports.entry(entry.canonical_key()).or_insert(entry);
-        }
-        self.exports = exports.into_values().collect();
+        self.exports.sort_by(ExportEntry::cmp_canonical);
+        self.exports.dedup();
 
-        let mut audit = BTreeMap::new();
-        for row in self.audit.drain(..) {
-            audit.entry(row.canonical_key()).or_insert(row);
-        }
-        self.audit = audit.into_values().collect();
+        self.audit.sort();
+        self.audit.dedup();
 
-        let mut gaps = BTreeMap::new();
-        for gap in self.gaps.drain(..) {
-            gaps.entry(gap.canonical_key()).or_insert(gap);
-        }
-        self.gaps = gaps.into_values().collect();
+        self.gaps.sort_by(GapEntry::cmp_canonical);
+        self.gaps.dedup();
 
-        let diagnostics: BTreeSet<String> = self.diagnostics.drain(..).collect();
-        self.diagnostics = diagnostics.into_iter().collect();
+        self.diagnostics.sort_unstable();
+        self.diagnostics.dedup();
     }
 
     /// Return a canonically sorted and deduplicated copy of these tables.
@@ -535,135 +616,209 @@ impl TableValidation {
     }
 }
 
+/// Tracks 1 value inline with zero heap allocation, promoting to a sorted `BTreeSet` only on conflict.
+enum OneOrSet<T> {
+    One(T),
+    Many(BTreeSet<T>),
+}
+
+impl<T: Ord + Copy> OneOrSet<T> {
+    fn insert(&mut self, value: T) {
+        match self {
+            Self::One(existing) if *existing == value => {}
+            Self::One(existing) => {
+                let mut set = BTreeSet::new();
+                set.insert(*existing);
+                set.insert(value);
+                *self = Self::Many(set);
+            }
+            Self::Many(set) => {
+                set.insert(value);
+            }
+        }
+    }
+
+    fn has_multiple(&self) -> bool {
+        matches!(self, Self::Many(_))
+    }
+
+    fn into_vec<U>(self, mut map: impl FnMut(T) -> U) -> Vec<U> {
+        match self {
+            Self::One(v) => vec![map(v)],
+            Self::Many(set) => set.into_iter().map(map).collect(),
+        }
+    }
+}
+
 /// Validate export-table registrations for duplicate ordinals, conflicting ordinal names,
 /// conflicting ordinals for a name, duplicate symbol bindings, and exact duplicate rows.
 /// Results are canonically ordered and invariant across input permutations.
 pub fn validate_exports(exports: &[ExportEntry]) -> TableValidation {
-    let mut exact_counts: BTreeMap<(String, String, Option<u16>, String), usize> = BTreeMap::new();
-    let mut by_name_symbols: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-    let mut by_name_ordinals: BTreeMap<(String, String), BTreeSet<u16>> = BTreeMap::new();
-    let mut by_ordinal: BTreeMap<(String, u16), (BTreeSet<String>, BTreeSet<String>, usize)> =
-        BTreeMap::new();
+    if exports.is_empty() {
+        return TableValidation::default();
+    }
+    let dll_keys: Vec<String> = exports.iter().map(|e| dll_key_owned(&e.dll)).collect();
 
-    for entry in exports {
-        let key = dll_key(&entry.dll);
-        let exact_key = (
-            key.clone(),
-            entry.name.clone(),
-            entry.ordinal,
-            entry.symbol.clone(),
-        );
-        let exact = exact_counts.entry(exact_key).or_insert(0);
+    struct OrdinalAccum<'a> {
+        names: OneOrSet<&'a str>,
+        symbols: OneOrSet<&'a str>,
+        count: usize,
+    }
+
+    let mut exact_counts: HashMap<(&str, &str, Option<u16>, &str), usize> =
+        HashMap::with_capacity(exports.len());
+    let mut by_name_symbols: HashMap<(&str, &str), OneOrSet<&str>> =
+        HashMap::with_capacity(exports.len());
+    let mut by_name_ordinals: HashMap<(&str, &str), OneOrSet<u16>> = HashMap::new();
+    let mut by_ordinal: HashMap<(&str, u16), OrdinalAccum<'_>> = HashMap::new();
+
+    for (entry, key) in exports.iter().zip(dll_keys.iter()) {
+        let key_str = key.as_str();
+        let name_str = entry.name.as_str();
+        let sym_str = entry.symbol.as_str();
+
+        let exact = exact_counts
+            .entry((key_str, name_str, entry.ordinal, sym_str))
+            .or_insert(0);
         *exact = exact.saturating_add(1);
 
         by_name_symbols
-            .entry((key.clone(), entry.name.clone()))
-            .or_default()
-            .insert(entry.symbol.clone());
+            .entry((key_str, name_str))
+            .and_modify(|s| s.insert(sym_str))
+            .or_insert(OneOrSet::One(sym_str));
 
         if let Some(ordinal) = entry.ordinal {
             by_name_ordinals
-                .entry((key.clone(), entry.name.clone()))
-                .or_default()
-                .insert(ordinal);
+                .entry((key_str, name_str))
+                .and_modify(|s| s.insert(ordinal))
+                .or_insert(OneOrSet::One(ordinal));
 
-            let (names, symbols, count) = by_ordinal.entry((key, ordinal)).or_default();
-            names.insert(entry.name.clone());
-            symbols.insert(entry.symbol.clone());
-            *count = count.saturating_add(1);
+            by_ordinal
+                .entry((key_str, ordinal))
+                .and_modify(|acc| {
+                    acc.names.insert(name_str);
+                    acc.symbols.insert(sym_str);
+                    acc.count = acc.count.saturating_add(1);
+                })
+                .or_insert(OrdinalAccum {
+                    names: OneOrSet::One(name_str),
+                    symbols: OneOrSet::One(sym_str),
+                    count: 1,
+                });
         }
     }
 
-    let mut conflicts: BTreeSet<TableConflict> = BTreeSet::new();
+    let mut conflicts: Vec<TableConflict> = Vec::new();
 
-    for ((key, ordinal), (names, symbols, count)) in by_ordinal {
-        if names.len() > 1 {
-            conflicts.insert(TableConflict::ConflictingOrdinalName {
-                dll_key: key.clone(),
+    for ((key, ordinal), acc) in by_ordinal {
+        if acc.names.has_multiple() {
+            conflicts.push(TableConflict::ConflictingOrdinalName {
+                dll_key: key.to_string(),
                 ordinal,
-                names: names.into_iter().collect(),
+                names: acc.names.into_vec(str::to_string),
             });
         }
-        if count > 1 {
-            conflicts.insert(TableConflict::DuplicateOrdinal {
-                dll_key: key,
+        if acc.count > 1 {
+            conflicts.push(TableConflict::DuplicateOrdinal {
+                dll_key: key.to_string(),
                 ordinal,
-                symbols: symbols.into_iter().collect(),
-                count,
+                symbols: acc.symbols.into_vec(str::to_string),
+                count: acc.count,
             });
         }
     }
 
     for ((key, name), symbols) in by_name_symbols {
-        if symbols.len() > 1 {
-            conflicts.insert(TableConflict::DuplicateExportSymbol {
-                dll_key: key,
-                name,
-                symbols: symbols.into_iter().collect(),
+        if symbols.has_multiple() {
+            conflicts.push(TableConflict::DuplicateExportSymbol {
+                dll_key: key.to_string(),
+                name: name.to_string(),
+                symbols: symbols.into_vec(str::to_string),
             });
         }
     }
 
     for ((key, name), ordinals) in by_name_ordinals {
-        if ordinals.len() > 1 {
-            conflicts.insert(TableConflict::ConflictingExportOrdinal {
-                dll_key: key,
-                name,
-                ordinals: ordinals.into_iter().collect(),
+        if ordinals.has_multiple() {
+            conflicts.push(TableConflict::ConflictingExportOrdinal {
+                dll_key: key.to_string(),
+                name: name.to_string(),
+                ordinals: ordinals.into_vec(|o| o),
             });
         }
     }
 
     for ((key, name, ordinal, symbol), count) in exact_counts {
         if count > 1 {
-            conflicts.insert(TableConflict::DuplicateExportEntry {
-                dll_key: key,
-                name,
+            conflicts.push(TableConflict::DuplicateExportEntry {
+                dll_key: key.to_string(),
+                name: name.to_string(),
                 ordinal,
-                symbol,
+                symbol: symbol.to_string(),
                 count,
             });
         }
     }
 
-    TableValidation {
-        conflicts: conflicts.into_iter().collect(),
-    }
+    conflicts.sort();
+    conflicts.dedup();
+    TableValidation { conflicts }
 }
 
 /// Validate `PG6_SHIM_AUDIT` rows for duplicate symbols (whether matching or conflicting
 /// verdicts). Results are canonically ordered and invariant across input permutations.
 pub fn validate_audit(audit: &[AuditEntry]) -> TableValidation {
-    let mut by_symbol: BTreeMap<String, (BTreeSet<Verdict>, usize)> = BTreeMap::new();
+    if audit.is_empty() {
+        return TableValidation::default();
+    }
+    let verdict_bit = |v: Verdict| -> u8 {
+        match v {
+            Verdict::Ok => 1 << 0,
+            Verdict::Deny => 1 << 1,
+            Verdict::Pending => 1 << 2,
+        }
+    };
+    let mut by_symbol: HashMap<&str, (u8, usize)> = HashMap::with_capacity(audit.len());
     for row in audit {
-        let (verdicts, count) = by_symbol.entry(row.symbol.clone()).or_default();
-        verdicts.insert(row.verdict);
+        let (mask, count) = by_symbol.entry(row.symbol.as_str()).or_insert((0, 0));
+        *mask |= verdict_bit(row.verdict);
         *count = count.saturating_add(1);
     }
 
-    let mut conflicts: BTreeSet<TableConflict> = BTreeSet::new();
-    for (symbol, (verdicts, count)) in by_symbol {
+    let mut conflicts: Vec<TableConflict> = Vec::new();
+    for (symbol, (mask, count)) in by_symbol {
         if count > 1 {
-            conflicts.insert(TableConflict::DuplicateAuditSymbol {
-                symbol,
-                verdicts: verdicts.into_iter().collect(),
+            let mut verdicts = Vec::with_capacity(3);
+            if mask & (1 << 0) != 0 {
+                verdicts.push(Verdict::Ok);
+            }
+            if mask & (1 << 1) != 0 {
+                verdicts.push(Verdict::Deny);
+            }
+            if mask & (1 << 2) != 0 {
+                verdicts.push(Verdict::Pending);
+            }
+            conflicts.push(TableConflict::DuplicateAuditSymbol {
+                symbol: symbol.to_string(),
+                verdicts,
                 count,
             });
         }
     }
 
-    TableValidation {
-        conflicts: conflicts.into_iter().collect(),
-    }
+    conflicts.sort();
+    conflicts.dedup();
+    TableValidation { conflicts }
 }
 
-/// Deterministic, `BTreeMap`/`BTreeSet`-backed lookup table over scanned [`ExportEntry`] rows.
+/// Deterministic, sorted flat-slice lookup table over scanned [`ExportEntry`] rows.
+/// Lookups perform zero-allocation binary search with ASCII case-folding on DLL names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StubTableIndex {
     entries: Vec<ExportEntry>,
-    by_dll_name: BTreeMap<(String, String), BTreeSet<String>>,
-    by_dll_ordinal: BTreeMap<(String, u16), BTreeSet<String>>,
-    by_symbol: BTreeMap<String, BTreeSet<(String, String)>>,
+    by_dll_name: Vec<((String, String), Vec<String>)>,
+    by_dll_ordinal: Vec<((String, u16), Vec<String>)>,
+    by_symbol: Vec<(String, Vec<(String, String)>)>,
     validation: TableValidation,
 }
 
@@ -672,34 +827,56 @@ impl StubTableIndex {
     /// before canonical deduplication so duplicate registrations are preserved in [`Self::validation`].
     pub fn from_exports(exports: &[ExportEntry]) -> Self {
         let validation = validate_exports(exports);
-        let mut canonical = BTreeMap::new();
-        for entry in exports {
-            canonical
-                .entry(entry.canonical_key())
-                .or_insert_with(|| entry.clone());
-        }
-        let entries: Vec<ExportEntry> = canonical.into_values().collect();
-        let mut by_dll_name: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-        let mut by_dll_ordinal: BTreeMap<(String, u16), BTreeSet<String>> = BTreeMap::new();
-        let mut by_symbol: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+        let mut entries = exports.to_vec();
+        entries.sort_by(ExportEntry::cmp_canonical);
+        entries.dedup();
+
+        let mut by_dll_name_map: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+        let mut by_dll_ordinal_map: BTreeMap<(String, u16), Vec<String>> = BTreeMap::new();
+        let mut by_symbol_map: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
 
         for entry in &entries {
-            let key = dll_key(&entry.dll);
-            by_dll_name
+            let key = dll_key_owned(&entry.dll);
+            by_dll_name_map
                 .entry((key.clone(), entry.name.clone()))
                 .or_default()
-                .insert(entry.symbol.clone());
+                .push(entry.symbol.clone());
             if let Some(ordinal) = entry.ordinal {
-                by_dll_ordinal
+                by_dll_ordinal_map
                     .entry((key.clone(), ordinal))
                     .or_default()
-                    .insert(entry.name.clone());
+                    .push(entry.name.clone());
             }
-            by_symbol
+            by_symbol_map
                 .entry(entry.symbol.clone())
                 .or_default()
-                .insert((key, entry.name.clone()));
+                .push((key, entry.name.clone()));
         }
+
+        let by_dll_name = by_dll_name_map
+            .into_iter()
+            .map(|(k, mut v)| {
+                v.sort_unstable();
+                v.dedup();
+                (k, v)
+            })
+            .collect();
+        let by_dll_ordinal = by_dll_ordinal_map
+            .into_iter()
+            .map(|(k, mut v)| {
+                v.sort_unstable();
+                v.dedup();
+                (k, v)
+            })
+            .collect();
+        let by_symbol = by_symbol_map
+            .into_iter()
+            .map(|(k, mut v)| {
+                v.sort_unstable();
+                v.dedup();
+                (k, v)
+            })
+            .collect();
 
         Self {
             entries,
@@ -714,10 +891,12 @@ impl StubTableIndex {
     /// audit rows.
     pub fn from_tables(tables: &SourceTables) -> Self {
         let mut index = Self::from_exports(&tables.exports);
-        let mut conflicts: BTreeSet<TableConflict> =
-            index.validation.conflicts.into_iter().collect();
-        conflicts.extend(validate_audit(&tables.audit).conflicts);
-        index.validation.conflicts = conflicts.into_iter().collect();
+        let audit_conflicts = validate_audit(&tables.audit).conflicts;
+        if !audit_conflicts.is_empty() {
+            index.validation.conflicts.extend(audit_conflicts);
+            index.validation.conflicts.sort();
+            index.validation.conflicts.dedup();
+        }
         index
     }
 
@@ -757,33 +936,57 @@ impl StubTableIndex {
     /// Sorted distinct shim symbols registered for `(dll, name)`.
     pub fn symbols_for_name(&self, dll: &str, name: &str) -> Vec<&str> {
         self.by_dll_name
-            .get(&(dll_key(dll), name.to_string()))
-            .map(|syms| syms.iter().map(String::as_str).collect())
+            .binary_search_by(|((d, n), _)| {
+                cmp_lower_key_with_dll(d, dll).then_with(|| n.as_str().cmp(name))
+            })
+            .ok()
+            .map(|idx| {
+                self.by_dll_name[idx]
+                    .1
+                    .iter()
+                    .map(String::as_str)
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     /// Sorted distinct export names registered for `(dll, ordinal)`.
     pub fn ordinal_names(&self, dll: &str, ordinal: u16) -> Vec<&str> {
         self.by_dll_ordinal
-            .get(&(dll_key(dll), ordinal))
-            .map(|names| names.iter().map(String::as_str).collect())
+            .binary_search_by(|((d, o), _)| {
+                cmp_lower_key_with_dll(d, dll).then_with(|| o.cmp(&ordinal))
+            })
+            .ok()
+            .map(|idx| {
+                self.by_dll_ordinal[idx]
+                    .1
+                    .iter()
+                    .map(String::as_str)
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     /// Unique export name registered for `(dll, ordinal)`, or `None` when absent or conflicting.
     pub fn unique_ordinal_name(&self, dll: &str, ordinal: u16) -> Option<&str> {
-        let names = self.by_dll_ordinal.get(&(dll_key(dll), ordinal))?;
-        (names.len() == 1)
-            .then(|| names.iter().next().map(String::as_str))
-            .flatten()
+        let idx = self
+            .by_dll_ordinal
+            .binary_search_by(|((d, o), _)| {
+                cmp_lower_key_with_dll(d, dll).then_with(|| o.cmp(&ordinal))
+            })
+            .ok()?;
+        let names = &self.by_dll_ordinal[idx].1;
+        (names.len() == 1).then(|| names[0].as_str())
     }
 
     /// Sorted distinct `(dll_key, export_name)` pairs bound to `symbol`.
     pub fn exports_for_symbol(&self, symbol: &str) -> Vec<(&str, &str)> {
         self.by_symbol
-            .get(symbol)
-            .map(|pairs| {
-                pairs
+            .binary_search_by(|(s, _)| s.as_str().cmp(symbol))
+            .ok()
+            .map(|idx| {
+                self.by_symbol[idx]
+                    .1
                     .iter()
                     .map(|(d, n)| (d.as_str(), n.as_str()))
                     .collect()
@@ -808,69 +1011,88 @@ fn is_dll_name(s: &str) -> bool {
             .is_some_and(|tail| tail.eq_ignore_ascii_case(b".dll"))
 }
 
-/// `NAME` -> string for `#define NAME "..."`, `NAME[] = "..."` and `NAME = "..."`.
-fn string_constants(toks: &[Tok]) -> BTreeMap<String, String> {
-    let mut consts = BTreeMap::new();
-    let len = toks.len();
-    for (i, tok) in toks.iter().enumerate() {
-        let Tok::Ident(name) = tok else { continue };
-        let at = |offset: usize| checked_index(i, offset, len).and_then(|idx| toks.get(idx));
-        let value = if i
-            .checked_sub(1)
-            .and_then(|prev| toks.get(prev))
-            .is_some_and(|t| t.is_ident("define"))
-        {
-            match at(1) {
-                Some(Tok::Str(s)) => Some(s),
-                _ => None,
+/// O(1) lookup index for string constants by exact name or unique `<prefix>_<name>` suffix.
+struct ConstIndex<'a> {
+    exact: HashMap<&'a str, &'a str>,
+    /// Maps each `_<suffix>` (without the leading `_`) to `Some(value)` if unique across all
+    /// constants, or `None` if ambiguous (multiple constants share that suffix).
+    suffix: HashMap<&'a str, Option<&'a str>>,
+}
+
+impl<'a> ConstIndex<'a> {
+    /// Collects `#define NAME "..."`, `NAME[] = "..."` and `NAME = "..."` (last definition wins,
+    /// matching `BTreeMap::insert`).
+    fn from_tokens(toks: &'a [Tok]) -> Self {
+        let mut exact: HashMap<&'a str, &'a str> = HashMap::new();
+        let len = toks.len();
+        for (i, tok) in toks.iter().enumerate() {
+            let Tok::Ident(name) = tok else { continue };
+            let at = |offset: usize| checked_index(i, offset, len).and_then(|idx| toks.get(idx));
+            let value = if i
+                .checked_sub(1)
+                .and_then(|prev| toks.get(prev))
+                .is_some_and(|t| t.is_ident("define"))
+            {
+                match at(1) {
+                    Some(Tok::Str(s)) => Some(s.as_str()),
+                    _ => None,
+                }
+            } else if at(1).is_some_and(|t| t.is_punct('['))
+                && at(2).is_some_and(|t| t.is_punct(']'))
+                && at(3).is_some_and(|t| t.is_punct('='))
+            {
+                match at(4) {
+                    Some(Tok::Str(s)) => Some(s.as_str()),
+                    _ => None,
+                }
+            } else if at(1).is_some_and(|t| t.is_punct('=')) {
+                match (at(2), at(3)) {
+                    (Some(Tok::Str(s)), Some(end)) if end.is_punct(';') => Some(s.as_str()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(value) = value {
+                exact.insert(name.as_str(), value);
             }
-        } else if at(1).is_some_and(|t| t.is_punct('['))
-            && at(2).is_some_and(|t| t.is_punct(']'))
-            && at(3).is_some_and(|t| t.is_punct('='))
-        {
-            match at(4) {
-                Some(Tok::Str(s)) => Some(s),
-                _ => None,
-            }
-        } else if at(1).is_some_and(|t| t.is_punct('=')) {
-            match (at(2), at(3)) {
-                (Some(Tok::Str(s)), Some(end)) if end.is_punct(';') => Some(s),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let Some(value) = value {
-            consts.insert(name.clone(), value.clone());
         }
+        let mut suffix: HashMap<&'a str, Option<&'a str>> = HashMap::with_capacity(exact.len());
+        for (&k, &v) in &exact {
+            let bytes = k.as_bytes();
+            for (pos, &b) in bytes.iter().enumerate() {
+                if b == b'_' && pos + 1 < bytes.len() {
+                    let tail = &k[pos + 1..];
+                    suffix
+                        .entry(tail)
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some(v));
+                }
+            }
+        }
+        Self { exact, suffix }
     }
-    consts
+
+    /// A string constant by name, or by a unique `<prefix>_<name>` (token pasting: `E(K32, ...)`
+    /// with `#define PG6_MOD_K32 "KERNEL32.dll"` and `PG6_MOD_##mod`).
+    #[inline]
+    fn resolve(&self, name: &str) -> Option<&'a str> {
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(&value) = self.exact.get(name) {
+            return Some(value);
+        }
+        self.suffix.get(name).copied().flatten()
+    }
 }
 
-/// A string constant by name, or by a unique `<prefix>_<name>` (token pasting: `E(K32, ...)` with
-/// `#define PG6_MOD_K32 "KERNEL32.dll"` and `PG6_MOD_##mod`).
-fn resolve_constant<'a>(consts: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
-    if name.is_empty() {
-        return None;
-    }
-    if let Some(value) = consts.get(name) {
-        return Some(value);
-    }
-    let suffix = format!("_{name}");
-    let mut found = consts
-        .iter()
-        .filter(|(k, _)| k.ends_with(&suffix))
-        .map(|(_, v)| v.as_str());
-    let first = found.next()?;
-    found.next().is_none().then_some(first)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Arg {
-    Dll(String),
-    Name(String),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgRef<'a> {
+    Dll(&'a str),
+    Name(&'a str),
     Ordinal(Option<u16>),
-    Symbol(String),
+    Symbol(&'a str),
     Other,
 }
 
@@ -895,14 +1117,19 @@ fn parse_ordinal(text: &str) -> Option<Option<u16>> {
 }
 
 /// `pg6_x`, `&pg6_x`, `f(&pg6_x)` / `f(pg6_x)` -> `pg6_x`.
-fn symbol_ref(arg: &[Tok]) -> Option<String> {
+fn symbol_ref_str(arg: &[Tok]) -> Option<&str> {
     symbol_ref_bounded(arg, MAX_SYMBOL_REF_DEPTH)
 }
 
-fn symbol_ref_bounded(arg: &[Tok], depth_remaining: usize) -> Option<String> {
+#[cfg(test)]
+fn symbol_ref(arg: &[Tok]) -> Option<String> {
+    symbol_ref_str(arg).map(str::to_string)
+}
+
+fn symbol_ref_bounded(arg: &[Tok], depth_remaining: usize) -> Option<&str> {
     match arg {
-        [Tok::Ident(s)] if s.starts_with("pg6_") => Some(s.clone()),
-        [amp, Tok::Ident(s)] if amp.is_punct('&') && s.starts_with("pg6_") => Some(s.clone()),
+        [Tok::Ident(s)] if s.starts_with("pg6_") => Some(s.as_str()),
+        [amp, Tok::Ident(s)] if amp.is_punct('&') && s.starts_with("pg6_") => Some(s.as_str()),
         [Tok::Ident(_), open, inner @ .., close] if open.is_punct('(') && close.is_punct(')') => {
             let next_depth = depth_remaining.checked_sub(1)?;
             symbol_ref_bounded(inner, next_depth)
@@ -911,32 +1138,33 @@ fn symbol_ref_bounded(arg: &[Tok], depth_remaining: usize) -> Option<String> {
     }
 }
 
-fn classify_arg(arg: &[Tok], consts: &BTreeMap<String, String>) -> Arg {
-    if let Some(symbol) = symbol_ref(arg) {
-        return Arg::Symbol(symbol);
+fn classify_arg<'a>(arg: &'a [Tok], consts: &ConstIndex<'a>) -> ArgRef<'a> {
+    if let Some(symbol) = symbol_ref_str(arg) {
+        return ArgRef::Symbol(symbol);
     }
     match arg {
-        [Tok::Str(s)] if is_dll_name(s) => Arg::Dll(s.clone()),
-        [Tok::Str(s)] if !s.is_empty() => Arg::Name(s.clone()),
-        [Tok::Num(n)] => parse_ordinal(n).map_or(Arg::Other, Arg::Ordinal),
-        [Tok::Ident(id)] => match resolve_constant(consts, id) {
-            Some(value) if is_dll_name(value) => Arg::Dll(value.to_string()),
-            _ => Arg::Other,
+        [Tok::Str(s)] if is_dll_name(s) => ArgRef::Dll(s.as_str()),
+        [Tok::Str(s)] if !s.is_empty() => ArgRef::Name(s.as_str()),
+        [Tok::Num(n)] => parse_ordinal(n).map_or(ArgRef::Other, ArgRef::Ordinal),
+        [Tok::Ident(id)] => match consts.resolve(id) {
+            Some(value) if is_dll_name(value) => ArgRef::Dll(value),
+            _ => ArgRef::Other,
         },
-        _ => Arg::Other,
+        _ => ArgRef::Other,
     }
 }
 
-/// Top-level comma-separated arguments of the group opened at `open` and closed at `close`.
-/// Returns an empty vector if `open`/`close` are inverted, overflow, or out of bounds.
-fn split_args(toks: &[Tok], open: usize, close: usize) -> Vec<&[Tok]> {
+/// Populates `out` with top-level comma-separated arguments of the group opened at `open` and
+/// closed at `close`. Clears `out` first; leaves it empty if `open`/`close` are inverted,
+/// overflow, or out of bounds.
+fn split_args_into<'a>(toks: &'a [Tok], open: usize, close: usize, out: &mut Vec<&'a [Tok]>) {
+    out.clear();
     let Some(inner_start) = open.checked_add(1) else {
-        return Vec::new();
+        return;
     };
     if close > toks.len() || inner_start >= close {
-        return Vec::new();
+        return;
     }
-    let mut args = Vec::new();
     let mut depth: usize = 0;
     let mut start = inner_start;
     for j in inner_start..close {
@@ -949,10 +1177,10 @@ fn split_args(toks: &[Tok], open: usize, close: usize) -> Vec<&[Tok]> {
             depth = depth.saturating_sub(1);
         } else if depth == 0 && tok.is_punct(',') {
             if let Some(slice) = checked_slice(toks, start, j) {
-                args.push(slice);
+                out.push(slice);
             }
             let Some(next_start) = j.checked_add(1) else {
-                return args;
+                return;
             };
             start = next_start;
         }
@@ -960,8 +1188,16 @@ fn split_args(toks: &[Tok], open: usize, close: usize) -> Vec<&[Tok]> {
     if start < close
         && let Some(slice) = checked_slice(toks, start, close)
     {
-        args.push(slice);
+        out.push(slice);
     }
+}
+
+/// Top-level comma-separated arguments of the group opened at `open` and closed at `close`.
+/// Returns an empty vector if `open`/`close` are inverted, overflow, or out of bounds.
+#[cfg(test)]
+fn split_args(toks: &[Tok], open: usize, close: usize) -> Vec<&[Tok]> {
+    let mut args = Vec::new();
+    split_args_into(toks, open, close, &mut args);
     args
 }
 
@@ -1038,9 +1274,10 @@ fn macro_body(toks: &[Tok], name: &str) -> Vec<(usize, usize)> {
 /// `source` is its include spelling (for diagnostics and provenance).
 pub fn scan_tables(text: &str, source: &str) -> SourceTables {
     let toks = tokenize_keep_directives(text);
-    let consts = string_constants(&toks);
+    let consts = ConstIndex::from_tokens(&toks);
     let g = groups(&toks);
     let mut out = SourceTables::default();
+    let mut args_buf: Vec<&[Tok]> = Vec::with_capacity(8);
 
     // Audit and gap tables (macro bodies), excluded from the export-table scan.
     let mut excluded = vec![false; toks.len()];
@@ -1058,7 +1295,8 @@ pub fn scan_tables(text: &str, source: &str) -> SourceTables {
             else {
                 continue;
             };
-            match split_args(&toks, open, close).as_slice() {
+            split_args_into(&toks, open, close, &mut args_buf);
+            match args_buf.as_slice() {
                 [
                     [Tok::Ident(symbol)],
                     [Tok::Ident(verdict)],
@@ -1092,9 +1330,8 @@ pub fn scan_tables(text: &str, source: &str) -> SourceTables {
             else {
                 continue;
             };
-            if let [[Tok::Str(dll)], [Tok::Str(name)], [Tok::Str(reason)]] =
-                split_args(&toks, open, close).as_slice()
-            {
+            split_args_into(&toks, open, close, &mut args_buf);
+            if let [[Tok::Str(dll)], [Tok::Str(name)], [Tok::Str(reason)]] = args_buf.as_slice() {
                 out.gaps.push(GapEntry {
                     dll: dll.clone(),
                     name: name.clone(),
@@ -1106,24 +1343,8 @@ pub fn scan_tables(text: &str, source: &str) -> SourceTables {
     }
 
     // Export tuples.
-    let mut dll_arg_memo: BTreeMap<usize, Option<String>> = BTreeMap::new();
-    let mut dll_arg = |open: usize| -> Option<String> {
-        if let Some(cached) = dll_arg_memo.get(&open) {
-            return cached.clone();
-        }
-        let found = g.close.get(open).copied().flatten().and_then(|close| {
-            let dlls: Vec<String> = split_args(&toks, open, close)
-                .into_iter()
-                .filter_map(|a| match classify_arg(a, &consts) {
-                    Arg::Dll(d) => Some(d),
-                    _ => None,
-                })
-                .collect();
-            (dlls.len() == 1).then(|| dlls[0].clone())
-        });
-        dll_arg_memo.insert(open, found.clone());
-        found
-    };
+    let mut dll_arg_memo: HashMap<usize, Option<&str>> = HashMap::new();
+    let mut dll_args_scratch: Vec<&[Tok]> = Vec::with_capacity(8);
     for open in 0..toks.len() {
         if excluded.get(open).copied().unwrap_or(false)
             || !toks
@@ -1148,34 +1369,48 @@ pub fn scan_tables(text: &str, source: &str) -> SourceTables {
         {
             continue;
         }
-        let args: Vec<Arg> = split_args(&toks, open, close)
-            .into_iter()
-            .map(|a| classify_arg(a, &consts))
-            .collect();
-        if args.contains(&Arg::Other) {
-            continue;
-        }
-        let count = |f: fn(&Arg) -> bool| args.iter().filter(|a| f(a)).count();
-        if count(|a| matches!(a, Arg::Symbol(_))) != 1
-            || count(|a| matches!(a, Arg::Name(_))) != 1
-            || count(|a| matches!(a, Arg::Dll(_))) > 1
-            || count(|a| matches!(a, Arg::Ordinal(_))) > 1
-        {
-            continue;
-        }
-        let mut dll = None;
-        let mut name = String::new();
-        let mut symbol = String::new();
-        let mut ordinal = None;
-        for arg in args {
-            match arg {
-                Arg::Dll(d) => dll = Some(d),
-                Arg::Name(n) => name = n,
-                Arg::Symbol(s) => symbol = s,
-                Arg::Ordinal(o) => ordinal = o,
-                Arg::Other => {}
+        split_args_into(&toks, open, close, &mut args_buf);
+        let mut dll: Option<&str> = None;
+        let mut name: Option<&str> = None;
+        let mut symbol: Option<&str> = None;
+        let mut ordinal: Option<Option<u16>> = None;
+        let mut valid = true;
+        for &arg_slice in &args_buf {
+            match classify_arg(arg_slice, &consts) {
+                ArgRef::Dll(d) => {
+                    if dll.replace(d).is_some() {
+                        valid = false;
+                        break;
+                    }
+                }
+                ArgRef::Name(n) => {
+                    if name.replace(n).is_some() {
+                        valid = false;
+                        break;
+                    }
+                }
+                ArgRef::Symbol(s) => {
+                    if symbol.replace(s).is_some() {
+                        valid = false;
+                        break;
+                    }
+                }
+                ArgRef::Ordinal(o) => {
+                    if ordinal.replace(o).is_some() {
+                        valid = false;
+                        break;
+                    }
+                }
+                ArgRef::Other => {
+                    valid = false;
+                    break;
+                }
             }
         }
+        let (true, Some(name), Some(symbol)) = (valid, name, symbol) else {
+            continue;
+        };
+        let ordinal = ordinal.flatten();
         // No DLL in the tuple: an enclosing call's DLL argument (`register_exports("xmem.dll",
         // {...})`), else the next DLL literal in the enclosing top-level block (an entry array
         // registered after its definition: `register_exports("WS2_32.dll", entries, n)`).
@@ -1189,7 +1424,24 @@ pub fn scan_tables(text: &str, source: &str) -> SourceTables {
                 }
                 steps = steps.saturating_add(1);
                 if dll.is_none() {
-                    dll = dll_arg(p);
+                    dll = if let Some(&cached) = dll_arg_memo.get(&p) {
+                        cached
+                    } else {
+                        let found = g.close.get(p).copied().flatten().and_then(|p_close| {
+                            split_args_into(&toks, p, p_close, &mut dll_args_scratch);
+                            let mut only_dll: Option<&str> = None;
+                            for &a in &dll_args_scratch {
+                                if let ArgRef::Dll(d) = classify_arg(a, &consts)
+                                    && only_dll.replace(d).is_some()
+                                {
+                                    return None;
+                                }
+                            }
+                            only_dll
+                        });
+                        dll_arg_memo.insert(p, found);
+                        found
+                    };
                 }
                 top = p;
                 outer = g.parent.get(p).copied().flatten();
@@ -1201,10 +1453,8 @@ pub fn scan_tables(text: &str, source: &str) -> SourceTables {
                     .and_then(|tail_start| checked_slice(&toks, tail_start, end))
                 {
                     dll = tail.iter().find_map(|t| match t {
-                        Tok::Str(s) if is_dll_name(s) => Some(s.clone()),
-                        Tok::Ident(id) => resolve_constant(&consts, id)
-                            .filter(|v| is_dll_name(v))
-                            .map(str::to_string),
+                        Tok::Str(s) if is_dll_name(s) => Some(s.as_str()),
+                        Tok::Ident(id) => consts.resolve(id).filter(|v| is_dll_name(v)),
                         _ => None,
                     });
                 }
@@ -1212,10 +1462,10 @@ pub fn scan_tables(text: &str, source: &str) -> SourceTables {
         }
         match dll {
             Some(dll) => out.exports.push(ExportEntry {
-                dll,
-                name,
+                dll: dll.to_string(),
+                name: name.to_string(),
                 ordinal,
-                symbol,
+                symbol: symbol.to_string(),
                 source: source.to_string(),
             }),
             None => out.diagnostics.push(format!(
@@ -1235,15 +1485,15 @@ pub fn scan_tables(text: &str, source: &str) -> SourceTables {
 /// `| ordinal | \`#N\` | ... |` rows) or plain `DLL!Name` / `DLL!#N` lines. In file order.
 pub fn parse_import_list(text: &str) -> Vec<(String, ImportedSymbol)> {
     let mut out = Vec::new();
-    let mut dll: Option<String> = None;
-    let ticked = |s: &str| -> Option<String> {
+    let mut dll: Option<&str> = None;
+    fn ticked(s: &str) -> Option<&str> {
         let open = s.find('`')?;
         let start = open.checked_add(1)?;
         let rest = s.get(start..)?;
         let rel_end = rest.find('`')?;
         let end = start.checked_add(rel_end)?;
-        s.get(start..end).map(str::to_string)
-    };
+        s.get(start..end)
+    }
     for line in text.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("### ") {
@@ -1255,21 +1505,21 @@ pub fn parse_import_list(text: &str) -> Vec<(String, ImportedSymbol)> {
             continue;
         }
         if let Some(row) = line.strip_prefix('|') {
-            let Some(current) = &dll else { continue };
-            let cells: Vec<&str> = row.split('|').map(str::trim).collect();
-            let (Some(kind), Some(cell)) = (cells.first(), cells.get(1)) else {
+            let Some(current) = dll else { continue };
+            let mut cells = row.split('|').map(str::trim);
+            let (Some(kind), Some(cell)) = (cells.next(), cells.next()) else {
                 continue;
             };
             let Some(symbol) = ticked(cell) else { continue };
             if symbol.is_empty() {
                 continue;
             }
-            match *kind {
+            match kind {
                 "name" => out.push((
-                    current.clone(),
+                    current.to_string(),
                     ImportedSymbol::ByName {
                         hint: 0,
-                        name: symbol,
+                        name: symbol.to_string(),
                     },
                 )),
                 "ordinal" => {
@@ -1278,7 +1528,7 @@ pub fn parse_import_list(text: &str) -> Vec<(String, ImportedSymbol)> {
                         .and_then(|o| o.parse::<u16>().ok())
                         .filter(|&o| o != 0)
                     {
-                        out.push((current.clone(), ImportedSymbol::ByOrdinal { ordinal }));
+                        out.push((current.to_string(), ImportedSymbol::ByOrdinal { ordinal }));
                     }
                 }
                 _ => {}
@@ -1312,32 +1562,32 @@ pub fn parse_import_list(text: &str) -> Vec<(String, ImportedSymbol)> {
 pub fn canonicalize_import_list(
     imports: &[(String, ImportedSymbol)],
 ) -> Vec<(String, ImportedSymbol)> {
-    let mut canonical: BTreeMap<(String, u8, String, u16, u16, String), (String, ImportedSymbol)> =
-        BTreeMap::new();
-    for (dll, symbol) in imports {
-        let key = match symbol {
-            ImportedSymbol::ByName { hint, name } => (
-                dll_key(dll),
-                0u8,
-                name.clone(),
-                0u16,
-                *hint,
-                dll.clone(),
-            ),
-            ImportedSymbol::ByOrdinal { ordinal } => (
-                dll_key(dll),
-                1u8,
-                String::new(),
-                *ordinal,
-                0u16,
-                dll.clone(),
-            ),
+    let mut out = imports.to_vec();
+    out.sort_by(|(dll_a, sym_a), (dll_b, sym_b)| {
+        let sym_cmp = match (sym_a, sym_b) {
+            (
+                ImportedSymbol::ByName {
+                    hint: ha,
+                    name: na,
+                },
+                ImportedSymbol::ByName {
+                    hint: hb,
+                    name: nb,
+                },
+            ) => na.cmp(nb).then_with(|| ha.cmp(hb)),
+            (ImportedSymbol::ByName { .. }, ImportedSymbol::ByOrdinal { .. }) => Ordering::Less,
+            (ImportedSymbol::ByOrdinal { .. }, ImportedSymbol::ByName { .. }) => Ordering::Greater,
+            (
+                ImportedSymbol::ByOrdinal { ordinal: oa },
+                ImportedSymbol::ByOrdinal { ordinal: ob },
+            ) => oa.cmp(ob),
         };
-        canonical
-            .entry(key)
-            .or_insert_with(|| (dll.clone(), symbol.clone()));
-    }
-    canonical.into_values().collect()
+        dll_key_cmp(dll_a, dll_b)
+            .then(sym_cmp)
+            .then_with(|| dll_a.cmp(dll_b))
+    });
+    out.dedup();
+    out
 }
 
 #[cfg(test)]
@@ -2008,5 +2258,80 @@ void orphan() { use(export_entry("Lonely", &pg6_xbox_Lonely)); }
             vec![("kernel32", "Sleep"), ("kernelbase", "Sleep")]
         );
         assert!(idx.exports_for_symbol("pg6_missing").is_empty());
+    }
+
+    #[test]
+    fn zero_alloc_dll_key_helpers_match_reference_dll_key() {
+        let samples = [
+            "",
+            ".dll",
+            ".DLL",
+            "WS2_32.dll",
+            "ws2_32.DLL",
+            "WS2_32",
+            "kernel32.dll.bak",
+            "API-MS-WIN-CRT-HEAP-L1-1-0.Dll",
+            "d3d12_xs.dll",
+            "D3D12_XS",
+            "a.dll",
+            "A",
+        ];
+        for &a in &samples {
+            let ka = super::super::dll_key(a);
+            assert_eq!(dll_key_owned(a), ka, "dll_key_owned mismatch for {a:?}");
+            for &b in &samples {
+                let kb = super::super::dll_key(b);
+                assert_eq!(
+                    dll_key_eq(a, b),
+                    ka == kb,
+                    "dll_key_eq mismatch for ({a:?}, {b:?})"
+                );
+                assert_eq!(
+                    dll_key_cmp(a, b),
+                    ka.cmp(&kb),
+                    "dll_key_cmp mismatch for ({a:?}, {b:?})"
+                );
+                assert_eq!(
+                    cmp_lower_key_with_dll(&ka, b),
+                    ka.cmp(&kb),
+                    "cmp_lower_key_with_dll mismatch for ({ka:?}, {b:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ordinal_label_matches_is_exact_without_leading_zeros_or_overflow() {
+        for ord in [0u16, 1, 9, 10, 99, 100, 9999, u16::MAX] {
+            let canonical = format!("#{ord}");
+            assert!(ordinal_label_matches(&canonical, ord));
+            assert!(!ordinal_label_matches(&canonical, ord.wrapping_add(1)));
+        }
+        for bad in ["", "#", "1", "#01", "#00", "#00099", "#+1", "#65536", "#1a", "# 1"] {
+            assert!(!ordinal_label_matches(bad, 1), "must reject {bad:?}");
+            assert!(!ordinal_label_matches(bad, 0), "must reject {bad:?}");
+            assert!(!ordinal_label_matches(bad, 99), "must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn const_index_resolves_unique_suffix_and_rejects_ambiguous_suffix() {
+        let src = r#"
+#define MOD_A_SHARED "a.dll"
+#define MOD_B_SHARED "b.dll"
+#define MOD_UNIQUE "unique.dll"
+#define MOD_OVERRIDE "old.dll"
+#define MOD_OVERRIDE "new.dll"
+"#;
+        let toks = tokenize_keep_directives(src);
+        let idx = ConstIndex::from_tokens(&toks);
+        assert_eq!(idx.resolve(""), None);
+        assert_eq!(idx.resolve("MOD_UNIQUE"), Some("unique.dll"));
+        assert_eq!(idx.resolve("UNIQUE"), Some("unique.dll"));
+        assert_eq!(idx.resolve("SHARED"), None);
+        assert_eq!(idx.resolve("A_SHARED"), Some("a.dll"));
+        assert_eq!(idx.resolve("B_SHARED"), Some("b.dll"));
+        assert_eq!(idx.resolve("MOD_OVERRIDE"), Some("new.dll"));
+        assert_eq!(idx.resolve("OVERRIDE"), Some("new.dll"));
     }
 }

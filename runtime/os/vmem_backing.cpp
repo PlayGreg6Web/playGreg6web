@@ -533,22 +533,46 @@ inline bool lazy_bit_get(const LazyRange& r, size_t idx) {
 }
 
 inline void lazy_bit_set_run(LazyRange& r, size_t lo_idx, size_t hi_idx) {
-    for (size_t i = lo_idx; i < hi_idx; ++i) {
-        r.committed_bits[i >> 6] |= (uint64_t{1} << (i & 63u));
+    if (lo_idx >= hi_idx) {
+        return;
     }
+    size_t word = lo_idx >> 6;
+    const size_t end_word = (hi_idx - 1) >> 6;
+    const uint64_t first_mask = ~uint64_t{0} << (lo_idx & 63u);
+    const unsigned last_rem = static_cast<unsigned>(hi_idx & 63u);
+    const uint64_t last_mask = last_rem == 0 ? ~uint64_t{0} : ((uint64_t{1} << last_rem) - 1u);
+    if (word == end_word) {
+        r.committed_bits[word] |= (first_mask & last_mask);
+        return;
+    }
+    r.committed_bits[word] |= first_mask;
+    for (++word; word < end_word; ++word) {
+        r.committed_bits[word] = ~uint64_t{0};
+    }
+    r.committed_bits[end_word] |= last_mask;
 }
 
 size_t lazy_count_unmaterialized(const LazyRange& r, size_t lo_idx, size_t hi_idx) {
     if (r.fully_materialized || lo_idx >= hi_idx) {
         return 0;
     }
-    size_t unmat = 0;
-    for (size_t i = lo_idx; i < hi_idx; ++i) {
-        if ((r.committed_bits[i >> 6] & (uint64_t{1} << (i & 63u))) == 0) {
-            ++unmat;
-        }
+    const size_t total = hi_idx - lo_idx;
+    size_t set_bits = 0;
+    size_t word = lo_idx >> 6;
+    const size_t end_word = (hi_idx - 1) >> 6;
+    const uint64_t first_mask = ~uint64_t{0} << (lo_idx & 63u);
+    const unsigned last_rem = static_cast<unsigned>(hi_idx & 63u);
+    const uint64_t last_mask = last_rem == 0 ? ~uint64_t{0} : ((uint64_t{1} << last_rem) - 1u);
+    if (word == end_word) {
+        set_bits = static_cast<size_t>(std::popcount(r.committed_bits[word] & first_mask & last_mask));
+        return total - set_bits;
     }
-    return unmat;
+    set_bits += static_cast<size_t>(std::popcount(r.committed_bits[word] & first_mask));
+    for (++word; word < end_word; ++word) {
+        set_bits += static_cast<size_t>(std::popcount(r.committed_bits[word]));
+    }
+    set_bits += static_cast<size_t>(std::popcount(r.committed_bits[end_word] & last_mask));
+    return total - set_bits;
 }
 
 std::unique_ptr<LazyRange> make_lazy_range(uintptr_t lo, uintptr_t hi, PageProtect prot) {
@@ -1294,12 +1318,36 @@ bool try_lock_bounded_lazy(Lock& lock) {
     return false;
 }
 
+// Inline stack-buffered segment list (avoids per-read/zero heap allocation in the common case).
+struct BackingSegmentList {
+    static constexpr size_t kInlineCap = 16;
+    BackingSegment inline_buf[kInlineCap]{};
+    size_t count = 0;
+    std::vector<BackingSegment> overflow;
+
+    void push_back(const BackingSegment& s) {
+        if (overflow.empty() && count < kInlineCap) {
+            inline_buf[count++] = s;
+            return;
+        }
+        if (overflow.empty()) {
+            overflow.reserve(kInlineCap * 2);
+            overflow.assign(inline_buf, inline_buf + count);
+        }
+        overflow.push_back(s);
+        ++count;
+    }
+
+    const BackingSegment* data() const { return overflow.empty() ? inline_buf : overflow.data(); }
+    size_t size() const { return count; }
+};
+
 // Snapshots [lo, hi) into materialized vs unmaterialized segments while holding g_lazy_mutex
 // (shared) and per-range mutexes, then releases all locks BEFORE any guest/caller memory touch
 // (prevents VEH re-entrancy / SRWLOCK deadlock if dst or src faults into lazy_commit_fault or
 // track_fault).
 bool collect_backing_segments(uintptr_t lo, uintptr_t hi, bool try_lock_only,
-                              std::vector<BackingSegment>* segs) {
+                              BackingSegmentList* segs) {
     std::shared_lock<std::shared_mutex> lock(g_lazy_mutex, std::defer_lock);
     if (try_lock_only) {
         if (!try_lock_bounded_lazy(lock)) {
@@ -1367,13 +1415,16 @@ bool read_backing(const uint8_t* src, void* dst, size_t len, bool try_lock_only)
     }
     const uintptr_t lo = reinterpret_cast<uintptr_t>(src);
     const uintptr_t hi = lo + len;
-    std::vector<BackingSegment> segs;
+    BackingSegmentList segs;
     if (!collect_backing_segments(lo, hi, try_lock_only, &segs)) {
         return false;
     }
     // All lazy locks are released before touching guest or caller memory.
     uint8_t* out = static_cast<uint8_t*>(dst);
-    for (const BackingSegment& s : segs) {
+    const BackingSegment* data = segs.data();
+    const size_t n = segs.size();
+    for (size_t i = 0; i < n; ++i) {
+        const BackingSegment& s = data[i];
         uint8_t* dst_seg = out + (s.addr - lo);
         if (s.materialized) {
             std::memcpy(dst_seg, reinterpret_cast<const void*>(s.addr), s.len);
@@ -1402,10 +1453,13 @@ void zero_backing(uint8_t* dst, size_t len) {
     }
     const uintptr_t lo = reinterpret_cast<uintptr_t>(dst);
     const uintptr_t hi = lo + len;
-    std::vector<BackingSegment> segs;
+    BackingSegmentList segs;
     (void)collect_backing_segments(lo, hi, false, &segs);
     // All lazy locks are released before touching guest memory (safe if dst hits an armed shared view).
-    for (const BackingSegment& s : segs) {
+    const BackingSegment* data = segs.data();
+    const size_t n = segs.size();
+    for (size_t i = 0; i < n; ++i) {
+        const BackingSegment& s = data[i];
         if (s.materialized) {
             std::memset(reinterpret_cast<void*>(s.addr), 0, s.len);
         }
@@ -2355,7 +2409,8 @@ bool commit(uint8_t* p, uint64_t len, PageProtect /*protect*/) {
         }
     }
     // O36 zero-skip: never-committed pages stay zero from memory.grow and are NOT touched.
-    // Previously-committed (dirty) pages are coalesced into contiguous runs and zeroed on recommit.
+    // Previously-committed (dirty) pages are marked 64 pages at a time (1 atomic fetch_or per
+    // 256 KiB word) and coalesced into contiguous zero-fill runs on recommit.
     const uint64_t first_page = (start - kPoolStart) / kPageSize;
     const uint64_t last_page = (end - kPoolStart) / kPageSize;
     uint64_t zero_run_start = last_page;
@@ -2367,14 +2422,35 @@ bool commit(uint8_t* p, uint64_t len, PageProtect /*protect*/) {
             zero_run_start = last_page;
         }
     };
-    for (uint64_t page = first_page; page < last_page; ++page) {
-        const uint64_t bit = uint64_t{1} << (page % 64);
-        if ((g_dirty[page / 64].fetch_or(bit, std::memory_order_relaxed) & bit) != 0) {
-            if (zero_run_start == last_page) {
-                zero_run_start = page;
+    if (first_page < last_page) {
+        const uint64_t first_word = first_page >> 6;
+        const uint64_t last_word = (last_page - 1) >> 6;
+        for (uint64_t w = first_word; w <= last_word; ++w) {
+            const uint64_t w_lo = (w == first_word) ? (first_page & 63u) : 0u;
+            const uint64_t w_hi = (w == last_word) ? (((last_page - 1) & 63u) + 1u) : 64u;
+            const uint64_t lo_mask = ~uint64_t{0} << w_lo;
+            const uint64_t hi_mask = (w_hi == 64u) ? ~uint64_t{0} : ((uint64_t{1} << w_hi) - 1u);
+            const uint64_t mask = lo_mask & hi_mask;
+            const uint64_t dirty = g_dirty[w].fetch_or(mask, std::memory_order_relaxed) & mask;
+            const uint64_t base_page = (w << 6) + w_lo;
+            if (dirty == 0) {
+                flush_zero_run(base_page);
+            } else if (dirty == mask) {
+                if (zero_run_start == last_page) {
+                    zero_run_start = base_page;
+                }
+            } else {
+                for (uint64_t bit_idx = w_lo; bit_idx < w_hi; ++bit_idx) {
+                    const uint64_t page = (w << 6) + bit_idx;
+                    if ((dirty & (uint64_t{1} << bit_idx)) != 0) {
+                        if (zero_run_start == last_page) {
+                            zero_run_start = page;
+                        }
+                    } else {
+                        flush_zero_run(page);
+                    }
+                }
             }
-        } else {
-            flush_zero_run(page);
         }
     }
     flush_zero_run(last_page);

@@ -1,14 +1,14 @@
 //! Register high-water tracking, resource/export extraction, and stage inference.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::convert::fnv1a_64;
 
 use super::classify::classify_buf_or_flat_atomic_op;
 use super::decode::{decode_program, rdna2_code_start_offset};
 use super::opcodes::{
-    mimg_addr_vgpr, mimg_bvh_addr_vgpr_count, mimg_info, smem_info, sop1_mnemonic, sop2_mnemonic,
-    sopp_mnemonic, vop3_info, vop3_is_interp_f16, vop3p_num_srcs,
+    mimg_addr_vgpr, mimg_bvh_addr_vgpr_count, mimg_uses_sampler, smem_meta, sop1_is_64_dst,
+    sop2_is_64_dst, sopp_meta, vop3_is_interp_f16, vop3_meta, vop3p_num_srcs,
 };
 use super::operands::{
     SENDMSG_ID_GS, SENDMSG_ID_GS_ALLOC_REQ, SENDMSG_ID_GS_DONE, sendmsg_id,
@@ -73,10 +73,10 @@ pub fn analyze_instructions(
     bytes: &[u8],
     instructions: &[Rdna2Instruction],
 ) -> Rdna2ProgramSummary {
-    let mut encoding_counts: BTreeMap<Rdna2Encoding, usize> = BTreeMap::new();
+    let mut encoding_hist = [0usize; Rdna2Encoding::COUNT];
     let mut exports = Vec::new();
     let mut smem_refs = Vec::new();
-    let mut smem_base_set: BTreeSet<u8> = BTreeSet::new();
+    let mut smem_base_bits = [0u64; 4];
     let mut resource_refs = Vec::new();
     let mut branches = Vec::new();
 
@@ -95,9 +95,15 @@ pub fn analyze_instructions(
     let mut has_mesh_signal = false;
     let mut has_any_export = false;
     let mut has_compute_mem = false;
+    let mut offsets_sorted = true;
+    let mut prev_offset = 0usize;
 
     for inst in instructions {
-        *encoding_counts.entry(inst.encoding).or_insert(0) += 1;
+        if inst.offset < prev_offset {
+            offsets_sorted = false;
+        }
+        prev_offset = inst.offset;
+        encoding_hist[inst.encoding.index()] += 1;
         if inst.truncated {
             truncated_instructions += 1;
         }
@@ -130,7 +136,7 @@ pub fn analyze_instructions(
                     has_mesh_signal = true;
                 }
                 if let Some(target_offset) = branch_target {
-                    let (_, _, conditional) = sopp_mnemonic(*op);
+                    let (_, conditional) = sopp_meta(*op);
                     branches.push(Rdna2BranchRef {
                         offset: inst.offset,
                         mnemonic: inst.mnemonic.clone(),
@@ -149,7 +155,7 @@ pub fn analyze_instructions(
             Rdna2Detail::Sop1 {
                 op, sdst, ssrc0, ..
             } => {
-                let (_, is_64) = sop1_mnemonic(*op);
+                let is_64 = sop1_is_64_dst(*op);
                 let src_64 = is_64 || sop1_src_is_pair_narrow_dst(*op);
                 if *op != 0x20 && *op != 0x22 {
                     record_sgpr_range(&mut max_sgpr, *sdst, if is_64 { 2 } else { 1 });
@@ -182,7 +188,7 @@ pub fn analyze_instructions(
                 ssrc1,
                 ..
             } => {
-                let (_, is_64) = sop2_mnemonic(*op);
+                let is_64 = sop2_is_64_dst(*op);
                 let (src0_64, src1_64) = sop2_src_pair_widths(*op);
                 record_sgpr_range(&mut max_sgpr, *sdst, if is_64 { 2 } else { 1 });
                 record_sgpr_range(&mut max_sgpr, *ssrc0, if src0_64 { 2 } else { 1 });
@@ -197,7 +203,7 @@ pub fn analyze_instructions(
                 glc,
                 dlc,
             } => {
-                let (_, sdata_count, is_buffer) = smem_info(*op);
+                let (sdata_count, is_buffer) = smem_meta(*op);
                 let sbase_sgpr = sbase.saturating_mul(2);
                 if sdata_count > 0 {
                     has_compute_mem = true;
@@ -206,7 +212,7 @@ pub fn analyze_instructions(
                     if !inst.truncated && *soffset != 0x7D {
                         record_sgpr(&mut max_sgpr, *soffset);
                     }
-                    smem_base_set.insert(sbase_sgpr);
+                    smem_base_bits[(sbase_sgpr >> 6) as usize] |= 1u64 << (sbase_sgpr & 63);
                     smem_refs.push(Rdna2SmemRef {
                         offset: inst.offset,
                         mnemonic: inst.mnemonic.clone(),
@@ -253,7 +259,7 @@ pub fn analyze_instructions(
                     // v_nop / v_pipeflush / v_clrexcp promoted to VOP3 carry no register operands.
                     continue;
                 }
-                let (_, num_srcs, _) = vop3_info(*op);
+                let (num_srcs, _) = vop3_meta(*op);
                 let is_interp_f16 = vop3_is_interp_f16(*op);
                 if is_interp_f16 {
                     has_vintrp = true;
@@ -446,7 +452,7 @@ pub fn analyze_instructions(
                     has_compute_mem = true;
                 }
                 if !inst.truncated {
-                    let (_, uses_sampler) = mimg_info(*op);
+                    let uses_sampler = mimg_uses_sampler(*op);
                     let srsrc_sgpr = srsrc.saturating_mul(4);
                     let srsrc_count = if *r128 || is_bvh { 4 } else { 8 };
                     record_sgpr_range(&mut max_sgpr, srsrc_sgpr, srsrc_count);
@@ -568,10 +574,35 @@ pub fn analyze_instructions(
 
     // Enforce canonical ascending instruction-offset ordering across all summary lists
     // so callers passing pre-decoded slices always obtain deterministic outputs.
-    exports.sort_by_key(|e| e.offset);
-    smem_refs.sort_by_key(|r| r.offset);
-    resource_refs.sort_by_key(|r| r.offset);
-    branches.sort_by_key(|b| b.offset);
+    if !offsets_sorted {
+        exports.sort_by_key(|e| e.offset);
+        smem_refs.sort_by_key(|r| r.offset);
+        resource_refs.sort_by_key(|r| r.offset);
+        branches.sort_by_key(|b| b.offset);
+    }
+
+    let mut encoding_counts: BTreeMap<Rdna2Encoding, usize> = BTreeMap::new();
+    for (idx, &count) in encoding_hist.iter().enumerate() {
+        if count > 0 {
+            encoding_counts.insert(Rdna2Encoding::ALL[idx], count);
+        }
+    }
+
+    let mut smem_base_sgprs = Vec::with_capacity(
+        smem_base_bits
+            .iter()
+            .map(|w| w.count_ones() as usize)
+            .sum(),
+    );
+    for (word_idx, &word) in smem_base_bits.iter().enumerate() {
+        let mut w = word;
+        let base = (word_idx * 64) as u8;
+        while w != 0 {
+            let tz = w.trailing_zeros() as u8;
+            smem_base_sgprs.push(base + tz);
+            w &= w - 1;
+        }
+    }
 
     let inferred_stage = if has_pixel_export || has_vintrp {
         Rdna2InferredStage::Pixel
@@ -599,7 +630,7 @@ pub fn analyze_instructions(
         encoding_counts,
         exports,
         smem_refs,
-        smem_base_sgprs: smem_base_set.into_iter().collect(),
+        smem_base_sgprs,
         resource_refs,
         branches,
         max_sgpr,

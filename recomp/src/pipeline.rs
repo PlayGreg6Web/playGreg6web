@@ -118,6 +118,7 @@ pub mod program;
 pub mod refine;
 pub mod shard_lift;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::fs;
@@ -135,11 +136,12 @@ use crate::discover::{Analysis, DiscoveryTimings};
 use crate::eh::EhMetadata;
 use crate::image::{self, ImageBuild, ImageDiagnostic, ImageError, ImageOptions};
 use crate::lift::compile::{LlvmTool, compile_to_object, find_llvm_tool};
+#[cfg(test)]
+use crate::lift::function_symbol;
 use crate::lift::memory::{Window, WindowCheck};
 use crate::lift::target::LiftTarget;
 use crate::lift::{
     self, GuestBase, LiftError, MemoryModel, ShardDispatch, WASM64_DATALAYOUT, WASM64_TRIPLE,
-    function_symbol,
 };
 use crate::pdata::ExceptionDirectory;
 use crate::pe::Pe64;
@@ -337,7 +339,10 @@ pub fn parse_probe_functions(text: &str) -> Result<BTreeSet<u64>, String> {
             continue;
         }
         let token = line.split_whitespace().next().unwrap_or("");
-        let digits = token.strip_prefix("0x").or_else(|| token.strip_prefix("0X")).unwrap_or(token);
+        let digits = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
         let va = u64::from_str_radix(digits, 16)
             .map_err(|_| format!("line {}: '{token}' is not a hexadecimal address", n + 1))?;
         out.insert(va);
@@ -928,6 +933,146 @@ fn compile(
     })
 }
 
+/// Uppercase hex lookup table matching `{va:X}` formatting in [`crate::lift::function_symbol`].
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+/// Lowercase hex lookup table matching `{v:x}` formatting.
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+/// Flush threshold for chunked IR emitters.
+const EMIT_FLUSH_THRESHOLD: usize = 60 * 1024;
+const EMIT_BUF_CAPACITY: usize = 64 * 1024;
+
+#[inline]
+fn push_u64_hex_upper(buf: &mut Vec<u8>, mut v: u64) {
+    if v == 0 {
+        buf.push(b'0');
+        return;
+    }
+    let mut tmp = [0u8; 16];
+    let mut i = 16;
+    while v != 0 {
+        i -= 1;
+        tmp[i] = HEX_UPPER[(v & 0xf) as usize];
+        v >>= 4;
+    }
+    buf.extend_from_slice(&tmp[i..]);
+}
+
+#[inline]
+fn push_u64_dec(buf: &mut Vec<u8>, mut v: u64) {
+    if v == 0 {
+        buf.push(b'0');
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut i = 20;
+    while v != 0 {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    buf.extend_from_slice(&tmp[i..]);
+}
+
+#[inline]
+fn push_i64_dec(buf: &mut Vec<u8>, v: i64) {
+    if v < 0 {
+        buf.push(b'-');
+    }
+    push_u64_dec(buf, v.unsigned_abs());
+}
+
+#[inline]
+fn push_usize_dec_pad5(buf: &mut Vec<u8>, mut v: usize) {
+    if v == 0 {
+        buf.extend_from_slice(b"00000");
+        return;
+    }
+    let mut tmp = [b'0'; 20];
+    let mut i = 20;
+    while v != 0 {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    let start = i.min(15);
+    buf.extend_from_slice(&tmp[start..]);
+}
+
+#[inline]
+fn flush_chunk(buf: &mut Vec<u8>, out: &mut impl Write) -> io::Result<()> {
+    if buf.len() >= EMIT_FLUSH_THRESHOLD {
+        out.write_all(buf)?;
+        buf.clear();
+    }
+    Ok(())
+}
+
+/// Streaming writer wrapper that computes total byte count and FNV-1a 64 hash on the fly.
+struct HashingWriter<W> {
+    inner: W,
+    size: u64,
+    hash: u64,
+}
+
+impl<W> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            size: 0,
+            hash: FNV1A_64_OFFSET_BASIS,
+        }
+    }
+
+    fn finish(self) -> (W, u64, u64) {
+        (self.inner, self.size, self.hash)
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.size += n as u64;
+        let mut h = self.hash;
+        for &b in &buf[..n] {
+            h = (h ^ u64::from(b)).wrapping_mul(FNV1A_64_PRIME);
+        }
+        self.hash = h;
+        Ok(n)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.inner.write_all(buf)?;
+        self.size += buf.len() as u64;
+        let mut h = self.hash;
+        for &b in buf {
+            h = (h ^ u64::from(b)).wrapping_mul(FNV1A_64_PRIME);
+        }
+        self.hash = h;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn push_target_header(buf: &mut Vec<u8>, target: &LiftTarget) {
+    match target {
+        LiftTarget::Wasm64 => {
+            buf.extend_from_slice(b"target datalayout = \"");
+            buf.extend_from_slice(WASM64_DATALAYOUT.as_bytes());
+            buf.extend_from_slice(b"\"\ntarget triple = \"");
+            buf.extend_from_slice(WASM64_TRIPLE.as_bytes());
+            buf.extend_from_slice(b"\"\n\n");
+        }
+        LiftTarget::Native { triple, .. } => {
+            buf.extend_from_slice(b"target triple = \"");
+            buf.extend_from_slice(triple.as_bytes());
+            buf.extend_from_slice(b"\"\n\n");
+        }
+    }
+}
+
 /// Writes the registration table module (see the module docs) for the sorted, distinct
 /// function entries `entries`.
 pub fn write_registration_table(
@@ -935,59 +1080,89 @@ pub fn write_registration_table(
     entries: &[u64],
     out: &mut impl Write,
 ) -> io::Result<()> {
+    write_registration_table_for_target(&LiftTarget::Wasm64, module, entries, out)
+}
+
+fn write_registration_table_for_target(
+    target: &LiftTarget,
+    module: &str,
+    entries: &[u64],
+    out: &mut impl Write,
+) -> io::Result<()> {
     debug_assert!(entries.windows(2).all(|w| w[0] < w[1]));
-    let ty = REGISTRATION_ENTRY_TYPE;
+    let ty = REGISTRATION_ENTRY_TYPE.as_bytes();
     let (table, count_symbol) = registration_symbols(module);
-    writeln!(
-        out,
-        "; playgta6 recomp: lifted function registration table (generated file)"
-    )?;
-    writeln!(
-        out,
-        "; @{table}: {{ i64 guest_va, ptr fn }} sorted by guest_va; @{count_symbol}: entry count"
-    )?;
-    writeln!(out, "target datalayout = \"{WASM64_DATALAYOUT}\"")?;
-    writeln!(out, "target triple = \"{WASM64_TRIPLE}\"")?;
-    writeln!(out)?;
-    writeln!(out, "{ty} = type {{ i64, ptr }}")?;
-    writeln!(out)?;
+    let mut buf = Vec::with_capacity(EMIT_BUF_CAPACITY);
+
+    buf.extend_from_slice(
+        b"; playgta6 recomp: lifted function registration table (generated file)\n",
+    );
+    buf.extend_from_slice(b"; @");
+    buf.extend_from_slice(table.as_bytes());
+    buf.extend_from_slice(b": { i64 guest_va, ptr fn } sorted by guest_va; @");
+    buf.extend_from_slice(count_symbol.as_bytes());
+    buf.extend_from_slice(b": entry count\n");
+    push_target_header(&mut buf, target);
+    buf.extend_from_slice(ty);
+    buf.extend_from_slice(b" = type { i64, ptr }\n\n");
+
     for &va in entries {
-        writeln!(out, "declare void @{}(ptr)", function_symbol(va))?;
+        buf.extend_from_slice(b"declare void @sub_");
+        push_u64_hex_upper(&mut buf, va);
+        buf.extend_from_slice(b"(ptr)\n");
+        flush_chunk(&mut buf, out)?;
     }
     if !entries.is_empty() {
-        writeln!(out)?;
+        buf.push(b'\n');
     }
     let count = entries.len();
     if entries.is_empty() {
-        writeln!(
-            out,
-            "@{table} = constant [0 x {ty}] zeroinitializer, align 8"
-        )?;
+        buf.push(b'@');
+        buf.extend_from_slice(table.as_bytes());
+        buf.extend_from_slice(b" = constant [0 x ");
+        buf.extend_from_slice(ty);
+        buf.extend_from_slice(b"] zeroinitializer, align 8\n");
     } else {
-        writeln!(out, "@{table} = constant [{count} x {ty}] [")?;
+        buf.push(b'@');
+        buf.extend_from_slice(table.as_bytes());
+        buf.extend_from_slice(b" = constant [");
+        push_u64_dec(&mut buf, count as u64);
+        buf.extend_from_slice(b" x ");
+        buf.extend_from_slice(ty);
+        buf.extend_from_slice(b"] [\n");
         for (i, &va) in entries.iter().enumerate() {
-            let sep = if i + 1 == count { "" } else { "," };
-            writeln!(
-                out,
-                "  {ty} {{ i64 {}, ptr @{} }}{sep}",
-                va as i64,
-                function_symbol(va)
-            )?;
+            buf.extend_from_slice(b"  ");
+            buf.extend_from_slice(ty);
+            buf.extend_from_slice(b" { i64 ");
+            push_i64_dec(&mut buf, va as i64);
+            buf.extend_from_slice(b", ptr @sub_");
+            push_u64_hex_upper(&mut buf, va);
+            if i + 1 == count {
+                buf.extend_from_slice(b" }\n");
+            } else {
+                buf.extend_from_slice(b" },\n");
+            }
+            flush_chunk(&mut buf, out)?;
         }
-        writeln!(out, "], align 8")?;
+        buf.extend_from_slice(b"], align 8\n");
     }
-    writeln!(out, "@{count_symbol} = constant i64 {count}, align 8")?;
-    writeln!(out)?;
-    writeln!(out, "declare i32 @{RUNTIME_REGISTER_FUNCTION}(ptr, i64)")?;
-    writeln!(out)?;
-    writeln!(out, "define i32 @{}() {{", register_function_symbol(module))?;
-    writeln!(out, "entry:")?;
-    writeln!(
-        out,
-        "  %ok = call i32 @{RUNTIME_REGISTER_FUNCTION}(ptr @{table}, i64 {count})"
-    )?;
-    writeln!(out, "  ret i32 %ok")?;
-    writeln!(out, "}}")
+    buf.push(b'@');
+    buf.extend_from_slice(count_symbol.as_bytes());
+    buf.extend_from_slice(b" = constant i64 ");
+    push_u64_dec(&mut buf, count as u64);
+    buf.extend_from_slice(b", align 8\n\ndeclare i32 @");
+    buf.extend_from_slice(RUNTIME_REGISTER_FUNCTION.as_bytes());
+    buf.extend_from_slice(b"(ptr, i64)\n\ndefine i32 @");
+    buf.extend_from_slice(REGISTER_FUNCTION_PREFIX.as_bytes());
+    buf.extend_from_slice(module.as_bytes());
+    buf.extend_from_slice(b"() {\nentry:\n  %ok = call i32 @");
+    buf.extend_from_slice(RUNTIME_REGISTER_FUNCTION.as_bytes());
+    buf.extend_from_slice(b"(ptr @");
+    buf.extend_from_slice(table.as_bytes());
+    buf.extend_from_slice(b", i64 ");
+    push_u64_dec(&mut buf, count as u64);
+    buf.extend_from_slice(b")\n  ret i32 %ok\n}\n");
+    out.write_all(&buf)
 }
 
 /// Writes the shard-level dispatch registration table (`Pg6ShardDispatchTable`,
@@ -1002,114 +1177,160 @@ pub fn write_shard_registration_table(
     entries: &[(u64, u32, u32)],
     out: &mut impl Write,
 ) -> io::Result<()> {
+    write_shard_registration_table_for_target(
+        &LiftTarget::Wasm64,
+        module,
+        shard_count,
+        entries,
+        out,
+    )
+}
+
+fn write_shard_registration_table_for_target(
+    target: &LiftTarget,
+    module: &str,
+    shard_count: usize,
+    entries: &[(u64, u32, u32)],
+    out: &mut impl Write,
+) -> io::Result<()> {
     debug_assert!(entries.windows(2).all(|w| w[0].0 < w[1].0));
     debug_assert!(entries.iter().all(|&(_, s, _)| (s as usize) < shard_count));
     let dispatch_table = shard_dispatch_table_symbol(module);
     let dispatchers = format!("__playgta6_shard_dispatchers_{module}");
     let shard_entries = format!("__playgta6_shard_entries_{module}");
     let (legacy_table, legacy_count) = registration_symbols(module);
-    writeln!(
-        out,
-        "; playgta6 recomp: shard-level lifted function dispatch table (generated file)"
-    )?;
-    writeln!(
-        out,
-        "; @{dispatch_table}: Pg6ShardDispatchTable (version {SHARD_DISPATCH_VERSION})"
-    )?;
-    writeln!(out, "target datalayout = \"{WASM64_DATALAYOUT}\"")?;
-    writeln!(out, "target triple = \"{WASM64_TRIPLE}\"")?;
-    writeln!(out)?;
-    writeln!(out, "{SHARD_ENTRY_TYPE} = type {{ i64, i32, i32 }}")?;
-    writeln!(
-        out,
-        "{SHARD_TABLE_TYPE} = type {{ i32, i32, i64, ptr, ptr }}"
-    )?;
-    writeln!(out, "{REGISTRATION_ENTRY_TYPE} = type {{ i64, ptr }}")?;
-    writeln!(out)?;
+    let mod_bytes = module.as_bytes();
+    let disp_prefix = SHARD_DISPATCHER_PREFIX.as_bytes();
+    let shard_entry_ty = SHARD_ENTRY_TYPE.as_bytes();
+    let mut buf = Vec::with_capacity(EMIT_BUF_CAPACITY);
+
+    buf.extend_from_slice(
+        b"; playgta6 recomp: shard-level lifted function dispatch table (generated file)\n; @",
+    );
+    buf.extend_from_slice(dispatch_table.as_bytes());
+    buf.extend_from_slice(b": Pg6ShardDispatchTable (version ");
+    push_u64_dec(&mut buf, u64::from(SHARD_DISPATCH_VERSION));
+    buf.extend_from_slice(b")\n");
+    push_target_header(&mut buf, target);
+    buf.extend_from_slice(shard_entry_ty);
+    buf.extend_from_slice(b" = type { i64, i32, i32 }\n");
+    buf.extend_from_slice(SHARD_TABLE_TYPE.as_bytes());
+    buf.extend_from_slice(b" = type { i32, i32, i64, ptr, ptr }\n");
+    buf.extend_from_slice(REGISTRATION_ENTRY_TYPE.as_bytes());
+    buf.extend_from_slice(b" = type { i64, ptr }\n\n");
+
     for idx in 0..shard_count {
-        writeln!(
-            out,
-            "declare void @{}(i32, ptr)",
-            shard_dispatcher_symbol(module, idx)
-        )?;
+        buf.extend_from_slice(b"declare void @");
+        buf.extend_from_slice(disp_prefix);
+        buf.extend_from_slice(mod_bytes);
+        buf.push(b'_');
+        push_usize_dec_pad5(&mut buf, idx);
+        buf.extend_from_slice(b"(i32, ptr)\n");
+        flush_chunk(&mut buf, out)?;
     }
     if shard_count > 0 {
-        writeln!(out)?;
+        buf.push(b'\n');
     }
     if shard_count == 0 {
-        writeln!(
-            out,
-            "@{dispatchers} = internal constant [0 x ptr] zeroinitializer, align 8"
-        )?;
+        buf.push(b'@');
+        buf.extend_from_slice(dispatchers.as_bytes());
+        buf.extend_from_slice(b" = internal constant [0 x ptr] zeroinitializer, align 8\n");
     } else {
-        writeln!(
-            out,
-            "@{dispatchers} = internal constant [{shard_count} x ptr] ["
-        )?;
+        buf.push(b'@');
+        buf.extend_from_slice(dispatchers.as_bytes());
+        buf.extend_from_slice(b" = internal constant [");
+        push_u64_dec(&mut buf, shard_count as u64);
+        buf.extend_from_slice(b" x ptr] [\n");
         for idx in 0..shard_count {
-            let sep = if idx + 1 == shard_count { "" } else { "," };
-            writeln!(
-                out,
-                "  ptr @{}{sep}",
-                shard_dispatcher_symbol(module, idx)
-            )?;
+            buf.extend_from_slice(b"  ptr @");
+            buf.extend_from_slice(disp_prefix);
+            buf.extend_from_slice(mod_bytes);
+            buf.push(b'_');
+            push_usize_dec_pad5(&mut buf, idx);
+            if idx + 1 == shard_count {
+                buf.push(b'\n');
+            } else {
+                buf.extend_from_slice(b",\n");
+            }
+            flush_chunk(&mut buf, out)?;
         }
-        writeln!(out, "], align 8")?;
+        buf.extend_from_slice(b"], align 8\n");
     }
-    writeln!(out)?;
+    buf.push(b'\n');
     let entry_count = entries.len();
     if entries.is_empty() {
-        writeln!(
-            out,
-            "@{shard_entries} = internal constant [0 x {SHARD_ENTRY_TYPE}] zeroinitializer, align 8"
-        )?;
+        buf.push(b'@');
+        buf.extend_from_slice(shard_entries.as_bytes());
+        buf.extend_from_slice(b" = internal constant [0 x ");
+        buf.extend_from_slice(shard_entry_ty);
+        buf.extend_from_slice(b"] zeroinitializer, align 8\n");
     } else {
-        writeln!(
-            out,
-            "@{shard_entries} = internal constant [{entry_count} x {SHARD_ENTRY_TYPE}] ["
-        )?;
+        buf.push(b'@');
+        buf.extend_from_slice(shard_entries.as_bytes());
+        buf.extend_from_slice(b" = internal constant [");
+        push_u64_dec(&mut buf, entry_count as u64);
+        buf.extend_from_slice(b" x ");
+        buf.extend_from_slice(shard_entry_ty);
+        buf.extend_from_slice(b"] [\n");
         for (i, &(va, shard_idx, local_idx)) in entries.iter().enumerate() {
-            let sep = if i + 1 == entry_count { "" } else { "," };
-            writeln!(
-                out,
-                "  {SHARD_ENTRY_TYPE} {{ i64 {}, i32 {shard_idx}, i32 {local_idx} }}{sep}",
-                va as i64
-            )?;
+            buf.extend_from_slice(b"  ");
+            buf.extend_from_slice(shard_entry_ty);
+            buf.extend_from_slice(b" { i64 ");
+            push_i64_dec(&mut buf, va as i64);
+            buf.extend_from_slice(b", i32 ");
+            push_u64_dec(&mut buf, u64::from(shard_idx));
+            buf.extend_from_slice(b", i32 ");
+            push_u64_dec(&mut buf, u64::from(local_idx));
+            if i + 1 == entry_count {
+                buf.extend_from_slice(b" }\n");
+            } else {
+                buf.extend_from_slice(b" },\n");
+            }
+            flush_chunk(&mut buf, out)?;
         }
-        writeln!(out, "], align 8")?;
+        buf.extend_from_slice(b"], align 8\n");
     }
-    writeln!(out)?;
-    let shards_ptr = if shard_count == 0 {
-        "null".to_string()
+    buf.extend_from_slice(b"\n@");
+    buf.extend_from_slice(dispatch_table.as_bytes());
+    buf.extend_from_slice(b" = constant ");
+    buf.extend_from_slice(SHARD_TABLE_TYPE.as_bytes());
+    buf.extend_from_slice(b" { i32 ");
+    push_u64_dec(&mut buf, u64::from(SHARD_DISPATCH_VERSION));
+    buf.extend_from_slice(b", i32 ");
+    push_u64_dec(&mut buf, shard_count as u64);
+    buf.extend_from_slice(b", i64 ");
+    push_u64_dec(&mut buf, entry_count as u64);
+    buf.extend_from_slice(b", ptr ");
+    if shard_count == 0 {
+        buf.extend_from_slice(b"null");
     } else {
-        format!("@{dispatchers}")
-    };
-    let entries_ptr = if entries.is_empty() {
-        "null".to_string()
+        buf.push(b'@');
+        buf.extend_from_slice(dispatchers.as_bytes());
+    }
+    buf.extend_from_slice(b", ptr ");
+    if entries.is_empty() {
+        buf.extend_from_slice(b"null");
     } else {
-        format!("@{shard_entries}")
-    };
-    writeln!(
-        out,
-        "@{dispatch_table} = constant {SHARD_TABLE_TYPE} {{ i32 {SHARD_DISPATCH_VERSION}, i32 {shard_count}, i64 {entry_count}, ptr {shards_ptr}, ptr {entries_ptr} }}, align 8"
-    )?;
-    writeln!(out)?;
-    writeln!(
-        out,
-        "@{legacy_table} = constant [0 x {REGISTRATION_ENTRY_TYPE}] zeroinitializer, align 8"
-    )?;
-    writeln!(out, "@{legacy_count} = constant i64 0, align 8")?;
-    writeln!(out)?;
-    writeln!(out, "declare i32 @{RUNTIME_REGISTER_FUNCTION}(ptr, i64)")?;
-    writeln!(out)?;
-    writeln!(out, "define i32 @{}() {{", register_function_symbol(module))?;
-    writeln!(out, "entry:")?;
-    writeln!(
-        out,
-        "  %ok = call i32 @{RUNTIME_REGISTER_FUNCTION}(ptr @{legacy_table}, i64 0)"
-    )?;
-    writeln!(out, "  ret i32 %ok")?;
-    writeln!(out, "}}")
+        buf.push(b'@');
+        buf.extend_from_slice(shard_entries.as_bytes());
+    }
+    buf.extend_from_slice(b" }, align 8\n\n@");
+    buf.extend_from_slice(legacy_table.as_bytes());
+    buf.extend_from_slice(b" = constant [0 x ");
+    buf.extend_from_slice(REGISTRATION_ENTRY_TYPE.as_bytes());
+    buf.extend_from_slice(b"] zeroinitializer, align 8\n@");
+    buf.extend_from_slice(legacy_count.as_bytes());
+    buf.extend_from_slice(b" = constant i64 0, align 8\n\ndeclare i32 @");
+    buf.extend_from_slice(RUNTIME_REGISTER_FUNCTION.as_bytes());
+    buf.extend_from_slice(b"(ptr, i64)\n\ndefine i32 @");
+    buf.extend_from_slice(REGISTER_FUNCTION_PREFIX.as_bytes());
+    buf.extend_from_slice(mod_bytes);
+    buf.extend_from_slice(b"() {\nentry:\n  %ok = call i32 @");
+    buf.extend_from_slice(RUNTIME_REGISTER_FUNCTION.as_bytes());
+    buf.extend_from_slice(b"(ptr @");
+    buf.extend_from_slice(legacy_table.as_bytes());
+    buf.extend_from_slice(b", i64 0)\n  ret i32 %ok\n}\n");
+    out.write_all(&buf)
 }
 
 /// Removes shard and registration files a previous build left in `lift_dir`.
@@ -1235,6 +1456,18 @@ pub struct DiscoveryStats {
 
 impl DiscoveryStats {
     fn new(image: &CodeImage<'_>, analysis: &Analysis, rounds: usize) -> Self {
+        let mut unresolved_counts = [0usize; crate::cfg::UnresolvedJump::ALL.len()];
+        for &reason in analysis.unresolved_jumps.values() {
+            let idx = match reason {
+                crate::cfg::UnresolvedJump::MemoryOperand => 0,
+                crate::cfg::UnresolvedJump::LoadedPointer => 1,
+                crate::cfg::UnresolvedJump::TableBaseUnknown => 2,
+                crate::cfg::UnresolvedJump::TableUnbounded => 3,
+                crate::cfg::UnresolvedJump::RegisterLiveIn => 4,
+                crate::cfg::UnresolvedJump::Computed => 5,
+            };
+            unresolved_counts[idx] += 1;
+        }
         let mut stats = Self {
             rounds,
             entry_points: image.entry_points.len(),
@@ -1246,12 +1479,8 @@ impl DiscoveryStats {
             jump_tables_inferred: analysis.jump_tables.values().filter(|t| t.inferred).count(),
             jump_tables_unresolved_by_reason: crate::cfg::UnresolvedJump::ALL
                 .iter()
-                .map(|&k| {
-                    (
-                        k.name(),
-                        analysis.unresolved_jumps.values().filter(|&&r| r == k).count(),
-                    )
-                })
+                .enumerate()
+                .map(|(i, &k)| (k.name(), unresolved_counts[i]))
                 .collect(),
             trap_blocks: 0,
             invalid_blocks: 0,
@@ -1259,7 +1488,8 @@ impl DiscoveryStats {
             relocations: Vec::new(),
             diagnostics: Vec::new(),
         };
-        let mut seen = HashSet::new();
+        let total_blocks: usize = analysis.functions.values().map(|f| f.blocks.len()).sum();
+        let mut seen = HashSet::with_capacity(total_blocks);
         let mut diagnostics = BTreeSet::new();
         for function in analysis.functions.values() {
             stats.blocks += function.blocks.len();
@@ -1283,19 +1513,43 @@ impl DiscoveryStats {
                 }
             }
         }
-        let entries = analysis.relocations.entries();
+        let mut reloc_counts = [0usize; RELOC_KINDS.len()];
+        for r in analysis.relocations.entries() {
+            let idx = match r.kind {
+                RelocKind::CallTarget => 0,
+                RelocKind::BranchTarget => 1,
+                RelocKind::RipData => 2,
+                RelocKind::RipAddress => 3,
+                RelocKind::CallSlot => 4,
+                RelocKind::JumpSlot => 5,
+                RelocKind::AbsoluteImmediate => 6,
+                RelocKind::AbsoluteDisplacement => 7,
+                RelocKind::JumpTable => 8,
+                RelocKind::JumpTableIndex => 9,
+                RelocKind::JumpTableEntry => 10,
+            };
+            reloc_counts[idx] += 1;
+        }
         stats.relocations = RELOC_KINDS
             .iter()
-            .map(|&k| (k.as_str(), entries.iter().filter(|r| r.kind == k).count()))
+            .enumerate()
+            .map(|(i, &k)| (k.as_str(), reloc_counts[i]))
             .collect();
+        let mut diag_counts = [0usize; DIAGNOSTIC_KINDS.len()];
+        for d in &diagnostics {
+            let idx = match d.kind {
+                DiagnosticKind::InvalidInstruction => 0,
+                DiagnosticKind::TruncatedInstruction => 1,
+                DiagnosticKind::NotExecutable => 2,
+                DiagnosticKind::Unmapped => 3,
+                DiagnosticKind::OverlappingInstruction => 4,
+            };
+            diag_counts[idx] += 1;
+        }
         stats.diagnostics = DIAGNOSTIC_KINDS
             .iter()
-            .map(|&k| {
-                (
-                    k.as_str(),
-                    diagnostics.iter().filter(|d| d.kind == k).count(),
-                )
-            })
+            .enumerate()
+            .map(|(i, &k)| (k.as_str(), diag_counts[i]))
             .collect();
         stats
     }
@@ -1667,17 +1921,19 @@ pub fn run_module(
         ));
     }
     progress("lift");
-    let entries: Vec<u64> = analysis.functions.keys().copied().collect();
     let registration_name = format!("{REGISTRATION_STEM}.ll");
     let registration_path = out.join(LIFT_DIR).join(&registration_name);
-    {
+    let (size, hash) = {
         let context = format!("failed to write '{}'", registration_path.display());
         let file = fs::File::create(&registration_path).map_err(io_error(context.clone()))?;
-        let mut writer = BufWriter::new(file);
+        let mut writer = HashingWriter::new(BufWriter::with_capacity(EMIT_BUF_CAPACITY, file));
         match options.indirect_dispatch {
-            IndirectDispatch::Table => {
-                write_registration_table(&options.module, &entries, &mut writer)
-            }
+            IndirectDispatch::Table => write_registration_table_for_target(
+                &options.target,
+                &options.module,
+                &entries,
+                &mut writer,
+            ),
             IndirectDispatch::Shard => {
                 let mut shard_entries: Vec<(u64, u32, u32)> = Vec::with_capacity(functions.len());
                 for (shard_idx, range) in shard_ranges.iter().enumerate() {
@@ -1685,7 +1941,8 @@ pub fn run_module(
                         shard_entries.push((func.entry, shard_idx as u32, local_idx as u32));
                     }
                 }
-                write_shard_registration_table(
+                write_shard_registration_table_for_target(
+                    &options.target,
                     &options.module,
                     shard_ranges.len(),
                     &shard_entries,
@@ -1694,15 +1951,10 @@ pub fn run_module(
             }
         }
         .and_then(|()| writer.flush())
-        .map_err(io_error(context.clone()))?;
-        drop(writer);
-        if options.target.is_native() {
-            let text = fs::read_to_string(&registration_path).map_err(io_error(context.clone()))?;
-            fs::write(&registration_path, options.target.retarget(text))
-                .map_err(io_error(context))?;
-        }
-    }
-    let (size, hash) = hash_file(&registration_path)?;
+        .map_err(io_error(context))?;
+        let (_inner, size, hash) = writer.finish();
+        (size, hash)
+    };
     let registration_ll = OutputFile {
         path: format!("{LIFT_DIR}/{registration_name}"),
         size,
@@ -2136,18 +2388,33 @@ enum Json {
     Num(u64),
     Str(String),
     Arr(Vec<Json>),
-    Obj(Vec<(String, Json)>),
+    Obj(Vec<(Cow<'static, str>, Json)>),
 }
 
 fn hex(v: u64) -> Json {
-    Json::Str(format!("0x{v:x}"))
+    let mut s = String::with_capacity(18);
+    s.push_str("0x");
+    if v == 0 {
+        s.push('0');
+    } else {
+        let mut tmp = [0u8; 16];
+        let mut i = 16;
+        let mut n = v;
+        while n != 0 {
+            i -= 1;
+            tmp[i] = HEX_LOWER[(n & 0xf) as usize];
+            n >>= 4;
+        }
+        s.push_str(std::str::from_utf8(&tmp[i..]).expect("ascii hex"));
+    }
+    Json::Str(s)
 }
 
-fn obj<const N: usize>(fields: [(&str, Json); N]) -> Json {
+fn obj<const N: usize>(fields: [(&'static str, Json); N]) -> Json {
     Json::Obj(
         fields
             .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
+            .map(|(k, v)| (Cow::Borrowed(k), v))
             .collect(),
     )
 }
@@ -2160,9 +2427,36 @@ fn counts<'a>(items: impl IntoIterator<Item = (&'a str, usize)>) -> Json {
     Json::Obj(
         items
             .into_iter()
-            .map(|(k, n)| (k.to_string(), num(n)))
+            .map(|(k, n)| (Cow::Owned(k.to_string()), num(n)))
             .collect(),
     )
+}
+
+fn push_spaces(out: &mut String, mut count: usize) {
+    const SPACES: &str = "                                                                ";
+    while count >= SPACES.len() {
+        out.push_str(SPACES);
+        count -= SPACES.len();
+    }
+    if count > 0 {
+        out.push_str(&SPACES[..count]);
+    }
+}
+
+#[inline]
+fn push_u64_dec_str(out: &mut String, mut v: u64) {
+    if v == 0 {
+        out.push('0');
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut i = 20;
+    while v != 0 {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    out.push_str(std::str::from_utf8(&tmp[i..]).expect("ascii digits"));
 }
 
 fn file_json(file: &OutputFile) -> Json {
@@ -2232,9 +2526,7 @@ impl Json {
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Self::Num(n) => {
-                let _ = write!(out, "{n}");
-            }
+            Self::Num(n) => push_u64_dec_str(out, *n),
             Self::Str(s) => json_string(out, s),
             Self::Arr(items) => {
                 let flat = items.iter().all(Self::is_scalar);
@@ -2274,13 +2566,13 @@ impl Json {
                 }
             } else {
                 out.push_str(if i == 0 { "\n" } else { ",\n" });
-                out.push_str(&" ".repeat(indent + 2));
+                push_spaces(out, indent + 2);
             }
             item(out, i, indent + 2);
         }
         if !flat {
             out.push('\n');
-            out.push_str(&" ".repeat(indent));
+            push_spaces(out, indent);
         }
         out.push(close);
     }
@@ -2288,15 +2580,27 @@ impl Json {
 
 fn json_string(out: &mut String, s: &str) {
     out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if u32::from(c) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if start < i {
+                out.push_str(&s[start..i]);
             }
-            c => out.push(c),
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                _ => {
+                    out.push_str("\\u00");
+                    out.push(HEX_LOWER[(b >> 4) as usize] as char);
+                    out.push(HEX_LOWER[(b & 0xf) as usize] as char);
+                }
+            }
+            start = i + 1;
         }
+    }
+    if start < s.len() {
+        out.push_str(&s[start..]);
     }
     out.push('"');
 }
@@ -2348,8 +2652,11 @@ pub fn render_manifest(r: &PipelineReport) -> String {
     // A native build records its target; wasm64 manifests stay exactly as before.
     let options = match (&r.target, options) {
         (LiftTarget::Native { triple, cpu }, Json::Obj(mut fields)) => {
-            fields.push(("target".to_string(), Json::Str(format!("native:{triple}"))));
-            fields.push(("target_cpu".to_string(), Json::Str(cpu.clone())));
+            fields.push((
+                Cow::Borrowed("target"),
+                Json::Str(format!("native:{triple}")),
+            ));
+            fields.push((Cow::Borrowed("target_cpu"), Json::Str(cpu.clone())));
             Json::Obj(fields)
         }
         (_, options) => options,
@@ -2357,7 +2664,7 @@ pub fn render_manifest(r: &PipelineReport) -> String {
     // So does another memory model than the default.
     let options = match (memory_model_json(&r.memory), options) {
         (Some(memory), Json::Obj(mut fields)) => {
-            fields.push(("memory_model".to_string(), memory));
+            fields.push((Cow::Borrowed("memory_model"), memory));
             Json::Obj(fields)
         }
         (_, options) => options,
@@ -2366,7 +2673,7 @@ pub fn render_manifest(r: &PipelineReport) -> String {
     let options = match (r.indirect_dispatch, options) {
         (IndirectDispatch::Shard, Json::Obj(mut fields)) => {
             fields.push((
-                "indirect_dispatch".to_string(),
+                Cow::Borrowed("indirect_dispatch"),
                 Json::Str(r.indirect_dispatch.as_str().to_string()),
             ));
             Json::Obj(fields)
@@ -2430,7 +2737,7 @@ pub fn render_manifest(r: &PipelineReport) -> String {
                     Json::Obj(
                         d.jump_tables_unresolved_by_reason
                             .iter()
-                            .map(|&(name, n)| (name.to_string(), num(n)))
+                            .map(|&(name, n)| (Cow::Borrowed(name), num(n)))
                             .collect(),
                     ),
                 ),
@@ -2452,7 +2759,7 @@ pub fn render_manifest(r: &PipelineReport) -> String {
             .iter()
             .map(|&source| {
                 (
-                    source.as_str().to_string(),
+                    Cow::Borrowed(source.as_str()),
                     counts(
                         PointerStatus::ALL
                             .iter()
@@ -2587,33 +2894,30 @@ pub fn render_manifest(r: &PipelineReport) -> String {
                     .collect(),
             ),
         ),
-        (
-            "registration",
-            {
-                let reg = obj([
-                    ("table_symbol", Json::Str(table_symbol)),
-                    ("count_symbol", Json::Str(count_symbol)),
-                    (
-                        "register_function",
-                        Json::Str(register_function_symbol(&r.module)),
-                    ),
-                    ("entry_type", Json::Str(REGISTRATION_ENTRY_TYPE.to_string())),
-                    ("count", num(d.functions)),
-                    ("ll", Json::Str(l.registration_ll.path.clone())),
-                    ("obj", opt_file(&l.registration_obj)),
-                ]);
-                match (r.indirect_dispatch, reg) {
-                    (IndirectDispatch::Shard, Json::Obj(mut fields)) => {
-                        fields.push((
-                            "shard_dispatch_symbol".to_string(),
-                            Json::Str(shard_dispatch_table_symbol(&r.module)),
-                        ));
-                        Json::Obj(fields)
-                    }
-                    (_, reg) => reg,
+        ("registration", {
+            let reg = obj([
+                ("table_symbol", Json::Str(table_symbol)),
+                ("count_symbol", Json::Str(count_symbol)),
+                (
+                    "register_function",
+                    Json::Str(register_function_symbol(&r.module)),
+                ),
+                ("entry_type", Json::Str(REGISTRATION_ENTRY_TYPE.to_string())),
+                ("count", num(d.functions)),
+                ("ll", Json::Str(l.registration_ll.path.clone())),
+                ("obj", opt_file(&l.registration_obj)),
+            ]);
+            match (r.indirect_dispatch, reg) {
+                (IndirectDispatch::Shard, Json::Obj(mut fields)) => {
+                    fields.push((
+                        Cow::Borrowed("shard_dispatch_symbol"),
+                        Json::Str(shard_dispatch_table_symbol(&r.module)),
+                    ));
+                    Json::Obj(fields)
                 }
-            },
-        ),
+                (_, reg) => reg,
+            }
+        }),
     ]);
     let imports = obj([
         ("total", num(r.imports.total)),
@@ -2677,7 +2981,7 @@ pub fn render_manifest(r: &PipelineReport) -> String {
         ("diagnostics", diagnostics),
         ("files", Json::Arr(r.files.iter().map(file_json).collect())),
     ]);
-    let mut out = String::new();
+    let mut out = String::with_capacity(64 * 1024 + r.files.len() * 128 + l.shards.len() * 160);
     manifest.render(&mut out, 0);
     out.push('\n');
     out

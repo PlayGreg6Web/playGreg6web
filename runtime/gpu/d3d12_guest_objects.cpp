@@ -864,10 +864,11 @@ uint8_t present_canvas_format(pso::WgpuTextureFormat f) {
 uint32_t emit_present_plane_blit(PresentBlitCache& b, std::span<const PresentPlaneSource> planes,
                                  const std::function<uint32_t()>& allocate_id, CommandEncoder& enc,
                                  std::vector<PresentPlaneDraw>* draws_out) {
-    // Drawable planes, bottom (last plane) first; the bottom one picks the canvas format.
+    // Drawable planes, bottom (plane 0) first in Xbox GDK PresentX Z-order; the bottom valid plane
+    // picks the canvas format and upper planes (planes[1..]) blend premultiplied alpha over it.
     std::vector<const PresentPlaneSource*> order;
     uint8_t canvas_format = 0;
-    for (size_t i = planes.size(); i-- > 0;) {
+    for (size_t i = 0; i < planes.size(); ++i) {
         const PresentPlaneSource& p = planes[i];
         const uint8_t format = p.texture_id != 0 ? present_canvas_format(p.format) : 0;
         if (format == 0) {
@@ -929,7 +930,11 @@ uint32_t emit_present_plane_blit(PresentBlitCache& b, std::span<const PresentPla
             p.key.color_target_count = 1;
             GpuColorTargetKey& t = p.key.color_targets[0];
             t.format = canvas_format;
-            t.write_mask = 0xF;
+            // The swapchain pass clears to (0, 0, 0, 1). For the opaque bottom plane (k == 0,
+            // !blended), write RGB only (0x7) so canvas alpha stays 1.0 even when planes[0] has
+            // alpha == 0 (e.g. cleared menu background or 3D scene); blended overlays (k > 0) write
+            // RGBA with (One, OneMinusSrcAlpha), which preserves dst alpha == 1.0.
+            t.write_mask = blended ? 0xF : 0x7;
             if (blended) {  // premultiplied alpha over the planes below
                 t.blend_enabled = 1;
                 t.color = {static_cast<uint8_t>(pso::WgpuBlendOperation::Add),

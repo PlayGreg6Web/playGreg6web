@@ -74,6 +74,7 @@ pub(super) fn is_pure_expr_node(expr: &Expression) -> bool {
 }
 
 /// Visit every direct child `Handle<Expression>` referenced by `expr`.
+#[inline]
 pub(super) fn visit_expr_children(expr: &Expression, mut f: impl FnMut(Handle<Expression>)) {
     match expr {
         Expression::Access { base, index } => {
@@ -211,6 +212,7 @@ pub(super) fn visit_expr_children(expr: &Expression, mut f: impl FnMut(Handle<Ex
 }
 
 /// Rewrite every direct child `Handle<Expression>` inside `expr` using `map`.
+#[inline]
 pub(super) fn remap_expr_children(expr: &mut Expression, mut map: impl FnMut(Handle<Expression>) -> Handle<Expression>) {
     match expr {
         Expression::Access { base, index } => {
@@ -354,214 +356,271 @@ pub(super) fn remap_block_exprs(
     remap_results: bool,
     map: &impl Fn(Handle<Expression>) -> Handle<Expression>,
 ) {
-    for stmt in block.iter_mut() {
-        match stmt {
-            Statement::Emit(_)
-            | Statement::Break
-            | Statement::Continue
-            | Statement::Kill
-            | Statement::ControlBarrier(_)
-            | Statement::MemoryBarrier(_) => {}
-            Statement::Block(inner) => remap_block_exprs(inner, remap_results, map),
-            Statement::If {
-                condition,
-                accept,
-                reject,
-            } => {
-                *condition = map(*condition);
-                remap_block_exprs(accept, remap_results, map);
-                remap_block_exprs(reject, remap_results, map);
-            }
-            Statement::Switch { selector, cases } => {
-                *selector = map(*selector);
-                for case in cases.iter_mut() {
-                    remap_block_exprs(&mut case.body, remap_results, map);
-                }
-            }
-            Statement::Loop {
-                body,
-                continuing,
-                break_if,
-            } => {
-                remap_block_exprs(body, remap_results, map);
-                remap_block_exprs(continuing, remap_results, map);
-                if let Some(cond) = break_if {
-                    *cond = map(*cond);
-                }
-            }
-            Statement::Return { value } => {
-                if let Some(v) = value {
-                    *v = map(*v);
-                }
-            }
-            Statement::Store { pointer, value } => {
-                *pointer = map(*pointer);
-                *value = map(*value);
-            }
-            Statement::ImageStore {
-                image,
-                coordinate,
-                array_index,
-                value,
-            } => {
-                *image = map(*image);
-                *coordinate = map(*coordinate);
-                if let Some(a) = array_index {
-                    *a = map(*a);
-                }
-                *value = map(*value);
-            }
-            Statement::ImageAtomic {
-                image,
-                coordinate,
-                array_index,
-                fun: _,
-                value,
-            } => {
-                *image = map(*image);
-                *coordinate = map(*coordinate);
-                if let Some(a) = array_index {
-                    *a = map(*a);
-                }
-                *value = map(*value);
-            }
-            Statement::Atomic {
-                pointer,
-                fun,
-                value,
-                result,
-            } => {
-                *pointer = map(*pointer);
-                if let AtomicFunction::Exchange {
-                    compare: Some(cmp),
-                } = fun
-                {
-                    *cmp = map(*cmp);
-                }
-                *value = map(*value);
-                if remap_results
-                    && let Some(r) = result
-                {
-                    *r = map(*r);
-                }
-            }
-            Statement::WorkGroupUniformLoad { pointer, result } => {
-                *pointer = map(*pointer);
-                if remap_results {
-                    *result = map(*result);
-                }
-            }
-            Statement::Call {
-                function: _,
-                arguments,
-                result,
-            } => {
-                for arg in arguments.iter_mut() {
-                    *arg = map(*arg);
-                }
-                if remap_results
-                    && let Some(r) = result
-                {
-                    *r = map(*r);
-                }
-            }
-            Statement::RayQuery { query, fun } => {
-                *query = map(*query);
-                match fun {
-                    RayQueryFunction::Initialize {
-                        acceleration_structure,
-                        descriptor,
-                    } => {
-                        *acceleration_structure = map(*acceleration_structure);
-                        *descriptor = map(*descriptor);
+    let mut stack: Vec<&mut Block> = Vec::new();
+    let mut current = block;
+    loop {
+        for stmt in current.iter_mut() {
+            match stmt {
+                Statement::Emit(_)
+                | Statement::Break
+                | Statement::Continue
+                | Statement::Kill
+                | Statement::ControlBarrier(_)
+                | Statement::MemoryBarrier(_) => {}
+                Statement::Block(inner) => {
+                    if !inner.is_empty() {
+                        stack.push(inner);
                     }
-                    RayQueryFunction::Proceed { result } => {
-                        if remap_results {
-                            *result = map(*result);
+                }
+                Statement::If {
+                    condition,
+                    accept,
+                    reject,
+                } => {
+                    *condition = map(*condition);
+                    if !reject.is_empty() {
+                        stack.push(reject);
+                    }
+                    if !accept.is_empty() {
+                        stack.push(accept);
+                    }
+                }
+                Statement::Switch { selector, cases } => {
+                    *selector = map(*selector);
+                    for case in cases.iter_mut().rev() {
+                        if !case.body.is_empty() {
+                            stack.push(&mut case.body);
                         }
                     }
-                    RayQueryFunction::GenerateIntersection { hit_t } => {
-                        *hit_t = map(*hit_t);
+                }
+                Statement::Loop {
+                    body,
+                    continuing,
+                    break_if,
+                } => {
+                    if let Some(cond) = break_if {
+                        *cond = map(*cond);
                     }
-                    RayQueryFunction::ConfirmIntersection | RayQueryFunction::Terminate => {}
-                }
-            }
-            Statement::SubgroupBallot { result, predicate } => {
-                if let Some(p) = predicate {
-                    *p = map(*p);
-                }
-                if remap_results {
-                    *result = map(*result);
-                }
-            }
-            Statement::SubgroupCollectiveOperation {
-                op: _,
-                collective_op: _,
-                argument,
-                result,
-            } => {
-                *argument = map(*argument);
-                if remap_results {
-                    *result = map(*result);
-                }
-            }
-            Statement::SubgroupGather {
-                mode,
-                argument,
-                result,
-            } => {
-                *argument = map(*argument);
-                match mode {
-                    GatherMode::Broadcast(idx)
-                    | GatherMode::Shuffle(idx)
-                    | GatherMode::ShuffleDown(idx)
-                    | GatherMode::ShuffleUp(idx)
-                    | GatherMode::ShuffleXor(idx)
-                    | GatherMode::QuadBroadcast(idx) => {
-                        *idx = map(*idx);
+                    if !continuing.is_empty() {
+                        stack.push(continuing);
                     }
-                    GatherMode::BroadcastFirst | GatherMode::QuadSwap(_) => {}
+                    if !body.is_empty() {
+                        stack.push(body);
+                    }
                 }
-                if remap_results {
-                    *result = map(*result);
+                Statement::Return { value } => {
+                    if let Some(v) = value {
+                        *v = map(*v);
+                    }
                 }
-            }
-            Statement::CooperativeStore { target, data } => {
-                *target = map(*target);
-                data.pointer = map(data.pointer);
-                data.stride = map(data.stride);
-            }
-            Statement::RayPipelineFunction(RayPipelineFunction::TraceRay {
-                acceleration_structure,
-                descriptor,
-                payload,
-            }) => {
-                *acceleration_structure = map(*acceleration_structure);
-                *descriptor = map(*descriptor);
-                *payload = map(*payload);
+                Statement::Store { pointer, value } => {
+                    *pointer = map(*pointer);
+                    *value = map(*value);
+                }
+                Statement::ImageStore {
+                    image,
+                    coordinate,
+                    array_index,
+                    value,
+                } => {
+                    *image = map(*image);
+                    *coordinate = map(*coordinate);
+                    if let Some(a) = array_index {
+                        *a = map(*a);
+                    }
+                    *value = map(*value);
+                }
+                Statement::ImageAtomic {
+                    image,
+                    coordinate,
+                    array_index,
+                    fun: _,
+                    value,
+                } => {
+                    *image = map(*image);
+                    *coordinate = map(*coordinate);
+                    if let Some(a) = array_index {
+                        *a = map(*a);
+                    }
+                    *value = map(*value);
+                }
+                Statement::Atomic {
+                    pointer,
+                    fun,
+                    value,
+                    result,
+                } => {
+                    *pointer = map(*pointer);
+                    if let AtomicFunction::Exchange {
+                        compare: Some(cmp),
+                    } = fun
+                    {
+                        *cmp = map(*cmp);
+                    }
+                    *value = map(*value);
+                    if remap_results
+                        && let Some(r) = result
+                    {
+                        *r = map(*r);
+                    }
+                }
+                Statement::WorkGroupUniformLoad { pointer, result } => {
+                    *pointer = map(*pointer);
+                    if remap_results {
+                        *result = map(*result);
+                    }
+                }
+                Statement::Call {
+                    function: _,
+                    arguments,
+                    result,
+                } => {
+                    for arg in arguments.iter_mut() {
+                        *arg = map(*arg);
+                    }
+                    if remap_results
+                        && let Some(r) = result
+                    {
+                        *r = map(*r);
+                    }
+                }
+                Statement::RayQuery { query, fun } => {
+                    *query = map(*query);
+                    match fun {
+                        RayQueryFunction::Initialize {
+                            acceleration_structure,
+                            descriptor,
+                        } => {
+                            *acceleration_structure = map(*acceleration_structure);
+                            *descriptor = map(*descriptor);
+                        }
+                        RayQueryFunction::Proceed { result } => {
+                            if remap_results {
+                                *result = map(*result);
+                            }
+                        }
+                        RayQueryFunction::GenerateIntersection { hit_t } => {
+                            *hit_t = map(*hit_t);
+                        }
+                        RayQueryFunction::ConfirmIntersection | RayQueryFunction::Terminate => {}
+                    }
+                }
+                Statement::SubgroupBallot { result, predicate } => {
+                    if let Some(p) = predicate {
+                        *p = map(*p);
+                    }
+                    if remap_results {
+                        *result = map(*result);
+                    }
+                }
+                Statement::SubgroupCollectiveOperation {
+                    op: _,
+                    collective_op: _,
+                    argument,
+                    result,
+                } => {
+                    *argument = map(*argument);
+                    if remap_results {
+                        *result = map(*result);
+                    }
+                }
+                Statement::SubgroupGather {
+                    mode,
+                    argument,
+                    result,
+                } => {
+                    *argument = map(*argument);
+                    match mode {
+                        GatherMode::Broadcast(idx)
+                        | GatherMode::Shuffle(idx)
+                        | GatherMode::ShuffleDown(idx)
+                        | GatherMode::ShuffleUp(idx)
+                        | GatherMode::ShuffleXor(idx)
+                        | GatherMode::QuadBroadcast(idx) => {
+                            *idx = map(*idx);
+                        }
+                        GatherMode::BroadcastFirst | GatherMode::QuadSwap(_) => {}
+                    }
+                    if remap_results {
+                        *result = map(*result);
+                    }
+                }
+                Statement::CooperativeStore { target, data } => {
+                    *target = map(*target);
+                    data.pointer = map(data.pointer);
+                    data.stride = map(data.stride);
+                }
+                Statement::RayPipelineFunction(RayPipelineFunction::TraceRay {
+                    acceleration_structure,
+                    descriptor,
+                    payload,
+                }) => {
+                    *acceleration_structure = map(*acceleration_structure);
+                    *descriptor = map(*descriptor);
+                    *payload = map(*payload);
+                }
             }
         }
+        let Some(next) = stack.pop() else {
+            break;
+        };
+        current = next;
     }
 }
 
 #[inline]
 pub(super) fn expr_is_transitively_pure(expr: &Expression, pure: &[bool]) -> bool {
-    if !is_pure_expr_node(expr) {
-        return false;
-    }
-    let mut all_pure = true;
-    visit_expr_children(expr, |c| {
-        if !pure[c.index()] {
-            all_pure = false;
+    match expr {
+        Expression::Literal(_)
+        | Expression::Constant(_)
+        | Expression::Override(_)
+        | Expression::ZeroValue(_)
+        | Expression::FunctionArgument(_)
+        | Expression::GlobalVariable(_)
+        | Expression::LocalVariable(_) => true,
+        Expression::AccessIndex { base, .. }
+        | Expression::Splat { value: base, .. }
+        | Expression::Swizzle { vector: base, .. }
+        | Expression::Unary { expr: base, .. }
+        | Expression::As { expr: base, .. }
+        | Expression::Relational { argument: base, .. }
+        | Expression::ArrayLength(base) => pure[base.index()],
+        Expression::Access { base, index } => pure[base.index()] && pure[index.index()],
+        Expression::Binary { left, right, .. } => pure[left.index()] && pure[right.index()],
+        Expression::Select {
+            condition,
+            accept,
+            reject,
+        } => pure[condition.index()] && pure[accept.index()] && pure[reject.index()],
+        Expression::Compose { components, .. } => components.iter().all(|c| pure[c.index()]),
+        Expression::Math {
+            arg,
+            arg1,
+            arg2,
+            arg3,
+            ..
+        } => {
+            pure[arg.index()]
+                && arg1.is_none_or(|a| pure[a.index()])
+                && arg2.is_none_or(|a| pure[a.index()])
+                && arg3.is_none_or(|a| pure[a.index()])
         }
-    });
-    all_pure
+        _ => false,
+    }
 }
 
 /// Follow a remapping table to its canonical root handle (bounded to prevent cycles).
 #[inline]
-pub(super) fn resolve_remap(remap: &[Handle<Expression>], mut h: Handle<Expression>) -> Handle<Expression> {
-    for _ in 0..remap.len() {
+pub(super) fn resolve_remap(
+    remap: &[Handle<Expression>],
+    mut h: Handle<Expression>,
+) -> Handle<Expression> {
+    let next = remap[h.index()];
+    if next == h {
+        return h;
+    }
+    h = next;
+    for _ in 1..remap.len() {
         let next = remap[h.index()];
         if next == h {
             return h;
@@ -586,6 +645,9 @@ pub(super) fn is_immutable_readonly_global(var: &GlobalVariable) -> bool {
 /// (`AddressSpace::Uniform` or `AddressSpace::Storage { access: StorageAccess::LOAD }`).
 pub(super) fn compute_uniform_ptr_origins(ctx: &ModuleContext<'_>, func: &Function) -> Vec<bool> {
     let mut is_readonly = vec![false; func.expressions.len()];
+    if func.expressions.is_empty() || ctx.global_variables.is_empty() {
+        return is_readonly;
+    }
     for (h, expr) in func.expressions.iter() {
         is_readonly[h.index()] = match expr {
             Expression::GlobalVariable(g) => {
@@ -604,6 +666,9 @@ pub(super) fn compute_uniform_ptr_origins(ctx: &ModuleContext<'_>, func: &Functi
 /// [`LocalVariable`] (directly via `Expression::LocalVariable` or via `Access`/`AccessIndex`).
 pub(super) fn compute_local_ptr_origins(func: &Function) -> Vec<Option<Handle<LocalVariable>>> {
     let mut origins: Vec<Option<Handle<LocalVariable>>> = vec![None; func.expressions.len()];
+    if func.expressions.is_empty() || func.local_variables.is_empty() {
+        return origins;
+    }
     for (h, expr) in func.expressions.iter() {
         origins[h.index()] = match expr {
             Expression::LocalVariable(lv) => Some(*lv),
@@ -625,205 +690,405 @@ pub(super) fn compute_escaped_locals(
     func: &Function,
     local_origins: &[Option<Handle<LocalVariable>>],
 ) -> HashSet<Handle<LocalVariable>> {
-    let mut escaped: HashSet<Handle<LocalVariable>> = HashSet::new();
+    let total_locals = func.local_variables.len();
+    if total_locals == 0 {
+        return HashSet::new();
+    }
 
-    let mut mark_if_local = |h: Handle<Expression>| {
-        if let Some(lv) = local_origins[h.index()] {
-            escaped.insert(lv);
+    struct EscapeTracker<'a> {
+        local_origins: &'a [Option<Handle<LocalVariable>>],
+        bits: Vec<bool>,
+        count: usize,
+        total: usize,
+    }
+    impl<'a> EscapeTracker<'a> {
+        #[inline]
+        fn mark(&mut self, h: Handle<Expression>) {
+            if let Some(lv) = self.local_origins[h.index()] {
+                let slot = &mut self.bits[lv.index()];
+                if !*slot {
+                    *slot = true;
+                    self.count += 1;
+                }
+            }
         }
+        #[inline]
+        fn all_escaped(&self) -> bool {
+            self.count == self.total
+        }
+    }
+
+    let mut tracker = EscapeTracker {
+        local_origins,
+        bits: vec![false; total_locals],
+        count: 0,
+        total: total_locals,
     };
 
     // 1. Expression operands: only `Access.base`, `AccessIndex.base`, and `Load.pointer` are
     //    non-escaping local pointer positions.
     for (_, expr) in func.expressions.iter() {
         match expr {
-            Expression::LocalVariable(_) | Expression::Load { .. } => {}
+            Expression::LocalVariable(_)
+            | Expression::Load { .. }
+            | Expression::AccessIndex { base: _, .. } => {}
             Expression::Access { base: _, index } => {
-                mark_if_local(*index);
+                tracker.mark(*index);
             }
-            Expression::AccessIndex { base: _, .. } => {}
             other => {
-                visit_expr_children(other, |c| mark_if_local(c));
+                visit_expr_children(other, |c| tracker.mark(c));
             }
+        }
+        if tracker.all_escaped() {
+            break;
         }
     }
 
     // 2. Statement operands: only `Store.pointer` is a non-escaping local pointer position.
-    fn mark_escaped(
-        h: Handle<Expression>,
-        local_origins: &[Option<Handle<LocalVariable>>],
-        escaped: &mut HashSet<Handle<LocalVariable>>,
-    ) {
-        if let Some(lv) = local_origins[h.index()] {
-            escaped.insert(lv);
+    if !tracker.all_escaped() {
+        let mut stack: Vec<&Block> = Vec::new();
+        let mut current = &func.body;
+        'walk: loop {
+            for stmt in current.iter() {
+                match stmt {
+                    Statement::Emit(_)
+                    | Statement::Break
+                    | Statement::Continue
+                    | Statement::Kill
+                    | Statement::ControlBarrier(_)
+                    | Statement::MemoryBarrier(_) => {}
+                    Statement::Block(inner) => {
+                        if !inner.is_empty() {
+                            stack.push(inner);
+                        }
+                    }
+                    Statement::If {
+                        condition,
+                        accept,
+                        reject,
+                    } => {
+                        tracker.mark(*condition);
+                        if !reject.is_empty() {
+                            stack.push(reject);
+                        }
+                        if !accept.is_empty() {
+                            stack.push(accept);
+                        }
+                    }
+                    Statement::Switch { selector, cases } => {
+                        tracker.mark(*selector);
+                        for case in cases.iter().rev() {
+                            if !case.body.is_empty() {
+                                stack.push(&case.body);
+                            }
+                        }
+                    }
+                    Statement::Loop {
+                        body,
+                        continuing,
+                        break_if,
+                    } => {
+                        if let Some(cond) = break_if {
+                            tracker.mark(*cond);
+                        }
+                        if !continuing.is_empty() {
+                            stack.push(continuing);
+                        }
+                        if !body.is_empty() {
+                            stack.push(body);
+                        }
+                    }
+                    Statement::Return { value } => {
+                        if let Some(v) = value {
+                            tracker.mark(*v);
+                        }
+                    }
+                    Statement::Store { pointer: _, value } => {
+                        tracker.mark(*value);
+                    }
+                    Statement::ImageStore {
+                        image,
+                        coordinate,
+                        array_index,
+                        value,
+                    } => {
+                        tracker.mark(*image);
+                        tracker.mark(*coordinate);
+                        if let Some(a) = array_index {
+                            tracker.mark(*a);
+                        }
+                        tracker.mark(*value);
+                    }
+                    Statement::ImageAtomic {
+                        image,
+                        coordinate,
+                        array_index,
+                        value,
+                        ..
+                    } => {
+                        tracker.mark(*image);
+                        tracker.mark(*coordinate);
+                        if let Some(a) = array_index {
+                            tracker.mark(*a);
+                        }
+                        tracker.mark(*value);
+                    }
+                    Statement::Atomic {
+                        pointer,
+                        fun,
+                        value,
+                        ..
+                    } => {
+                        tracker.mark(*pointer);
+                        if let AtomicFunction::Exchange {
+                            compare: Some(cmp),
+                        } = fun
+                        {
+                            tracker.mark(*cmp);
+                        }
+                        tracker.mark(*value);
+                    }
+                    Statement::WorkGroupUniformLoad { pointer, .. } => {
+                        tracker.mark(*pointer);
+                    }
+                    Statement::Call { arguments, .. } => {
+                        for arg in arguments {
+                            tracker.mark(*arg);
+                        }
+                    }
+                    Statement::RayQuery { query, fun } => {
+                        tracker.mark(*query);
+                        match fun {
+                            RayQueryFunction::Initialize {
+                                acceleration_structure,
+                                descriptor,
+                            } => {
+                                tracker.mark(*acceleration_structure);
+                                tracker.mark(*descriptor);
+                            }
+                            RayQueryFunction::GenerateIntersection { hit_t } => {
+                                tracker.mark(*hit_t);
+                            }
+                            RayQueryFunction::Proceed { .. }
+                            | RayQueryFunction::ConfirmIntersection
+                            | RayQueryFunction::Terminate => {}
+                        }
+                    }
+                    Statement::SubgroupBallot { predicate, .. } => {
+                        if let Some(p) = predicate {
+                            tracker.mark(*p);
+                        }
+                    }
+                    Statement::SubgroupCollectiveOperation { argument, .. } => {
+                        tracker.mark(*argument);
+                    }
+                    Statement::SubgroupGather { mode, argument, .. } => {
+                        tracker.mark(*argument);
+                        match mode {
+                            GatherMode::Broadcast(idx)
+                            | GatherMode::Shuffle(idx)
+                            | GatherMode::ShuffleDown(idx)
+                            | GatherMode::ShuffleUp(idx)
+                            | GatherMode::ShuffleXor(idx)
+                            | GatherMode::QuadBroadcast(idx) => {
+                                tracker.mark(*idx);
+                            }
+                            GatherMode::BroadcastFirst | GatherMode::QuadSwap(_) => {}
+                        }
+                    }
+                    Statement::CooperativeStore { target, data } => {
+                        tracker.mark(*target);
+                        tracker.mark(data.pointer);
+                        tracker.mark(data.stride);
+                    }
+                    Statement::RayPipelineFunction(RayPipelineFunction::TraceRay {
+                        acceleration_structure,
+                        descriptor,
+                        payload,
+                    }) => {
+                        tracker.mark(*acceleration_structure);
+                        tracker.mark(*descriptor);
+                        tracker.mark(*payload);
+                    }
+                }
+                if tracker.all_escaped() {
+                    break 'walk;
+                }
+            }
+            let Some(next) = stack.pop() else {
+                break;
+            };
+            current = next;
         }
     }
 
-    fn walk_stmt_escapes(
-        block: &Block,
-        local_origins: &[Option<Handle<LocalVariable>>],
-        escaped: &mut HashSet<Handle<LocalVariable>>,
-    ) {
-        for stmt in block.iter() {
-            match stmt {
-                Statement::Emit(_)
-                | Statement::Break
-                | Statement::Continue
-                | Statement::Kill
-                | Statement::ControlBarrier(_)
-                | Statement::MemoryBarrier(_) => {}
-                Statement::Block(inner) => walk_stmt_escapes(inner, local_origins, escaped),
-                Statement::If {
-                    condition,
-                    accept,
-                    reject,
-                } => {
-                    mark_escaped(*condition, local_origins, escaped);
-                    walk_stmt_escapes(accept, local_origins, escaped);
-                    walk_stmt_escapes(reject, local_origins, escaped);
-                }
-                Statement::Switch { selector, cases } => {
-                    mark_escaped(*selector, local_origins, escaped);
-                    for case in cases {
-                        walk_stmt_escapes(&case.body, local_origins, escaped);
-                    }
-                }
-                Statement::Loop {
-                    body,
-                    continuing,
-                    break_if,
-                } => {
-                    walk_stmt_escapes(body, local_origins, escaped);
-                    walk_stmt_escapes(continuing, local_origins, escaped);
-                    if let Some(cond) = break_if {
-                        mark_escaped(*cond, local_origins, escaped);
-                    }
-                }
-                Statement::Return { value } => {
-                    if let Some(v) = value {
-                        mark_escaped(*v, local_origins, escaped);
-                    }
-                }
-                Statement::Store { pointer: _, value } => {
-                    mark_escaped(*value, local_origins, escaped);
-                }
-                Statement::ImageStore {
-                    image,
-                    coordinate,
-                    array_index,
-                    value,
-                } => {
-                    mark_escaped(*image, local_origins, escaped);
-                    mark_escaped(*coordinate, local_origins, escaped);
-                    if let Some(a) = array_index {
-                        mark_escaped(*a, local_origins, escaped);
-                    }
-                    mark_escaped(*value, local_origins, escaped);
-                }
-                Statement::ImageAtomic {
-                    image,
-                    coordinate,
-                    array_index,
-                    value,
-                    ..
-                } => {
-                    mark_escaped(*image, local_origins, escaped);
-                    mark_escaped(*coordinate, local_origins, escaped);
-                    if let Some(a) = array_index {
-                        mark_escaped(*a, local_origins, escaped);
-                    }
-                    mark_escaped(*value, local_origins, escaped);
-                }
-                Statement::Atomic {
-                    pointer,
-                    fun,
-                    value,
-                    ..
-                } => {
-                    mark_escaped(*pointer, local_origins, escaped);
-                    if let AtomicFunction::Exchange {
-                        compare: Some(cmp),
-                    } = fun
-                    {
-                        mark_escaped(*cmp, local_origins, escaped);
-                    }
-                    mark_escaped(*value, local_origins, escaped);
-                }
-                Statement::WorkGroupUniformLoad { pointer, .. } => {
-                    mark_escaped(*pointer, local_origins, escaped);
-                }
-                Statement::Call { arguments, .. } => {
-                    for arg in arguments {
-                        mark_escaped(*arg, local_origins, escaped);
-                    }
-                }
-                Statement::RayQuery { query, fun } => {
-                    mark_escaped(*query, local_origins, escaped);
-                    match fun {
-                        RayQueryFunction::Initialize {
-                            acceleration_structure,
-                            descriptor,
-                        } => {
-                            mark_escaped(*acceleration_structure, local_origins, escaped);
-                            mark_escaped(*descriptor, local_origins, escaped);
-                        }
-                        RayQueryFunction::GenerateIntersection { hit_t } => {
-                            mark_escaped(*hit_t, local_origins, escaped);
-                        }
-                        RayQueryFunction::Proceed { .. }
-                        | RayQueryFunction::ConfirmIntersection
-                        | RayQueryFunction::Terminate => {}
-                    }
-                }
-                Statement::SubgroupBallot { predicate, .. } => {
-                    if let Some(p) = predicate {
-                        mark_escaped(*p, local_origins, escaped);
-                    }
-                }
-                Statement::SubgroupCollectiveOperation { argument, .. } => {
-                    mark_escaped(*argument, local_origins, escaped);
-                }
-                Statement::SubgroupGather { mode, argument, .. } => {
-                    mark_escaped(*argument, local_origins, escaped);
-                    match mode {
-                        GatherMode::Broadcast(idx)
-                        | GatherMode::Shuffle(idx)
-                        | GatherMode::ShuffleDown(idx)
-                        | GatherMode::ShuffleUp(idx)
-                        | GatherMode::ShuffleXor(idx)
-                        | GatherMode::QuadBroadcast(idx) => {
-                            mark_escaped(*idx, local_origins, escaped);
-                        }
-                        GatherMode::BroadcastFirst | GatherMode::QuadSwap(_) => {}
-                    }
-                }
-                Statement::CooperativeStore { target, data } => {
-                    mark_escaped(*target, local_origins, escaped);
-                    mark_escaped(data.pointer, local_origins, escaped);
-                    mark_escaped(data.stride, local_origins, escaped);
-                }
-                Statement::RayPipelineFunction(RayPipelineFunction::TraceRay {
-                    acceleration_structure,
-                    descriptor,
-                    payload,
-                }) => {
-                    mark_escaped(*acceleration_structure, local_origins, escaped);
-                    mark_escaped(*descriptor, local_origins, escaped);
-                    mark_escaped(*payload, local_origins, escaped);
+    if !tracker.all_escaped() {
+        for (_, local) in func.local_variables.iter() {
+            if let Some(init_h) = local.init {
+                tracker.mark(init_h);
+                if tracker.all_escaped() {
+                    break;
                 }
             }
         }
     }
 
-    walk_stmt_escapes(&func.body, local_origins, &mut escaped);
+    if tracker.count == 0 {
+        return HashSet::new();
+    }
 
-    for (_, local) in func.local_variables.iter() {
-        if let Some(init_h) = local.init
-            && let Some(lv) = local_origins[init_h.index()]
-        {
+    let mut escaped = HashSet::with_capacity(tracker.count);
+    for (lv, _) in func.local_variables.iter() {
+        if tracker.bits[lv.index()] {
             escaped.insert(lv);
         }
     }
-
     escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use naga::{BinaryOperator, Literal, Span, SwitchCase, SwitchValue};
+
+    #[test]
+    fn safe_wgsl_f32_literal_preserves_bit_exact_boundaries() {
+        assert!(is_safe_wgsl_f32_literal(0.0_f32));
+        assert!(!is_safe_wgsl_f32_literal(-0.0_f32));
+        assert!(!is_safe_wgsl_f32_literal(f32::NAN));
+        assert!(!is_safe_wgsl_f32_literal(f32::INFINITY));
+        assert!(!is_safe_wgsl_f32_literal(f32::NEG_INFINITY));
+        assert!(!is_safe_wgsl_f32_literal(f32::from_bits(1))); // smallest subnormal
+        assert!(!is_safe_wgsl_f32_literal(f32::MAX));
+        assert!(!is_safe_wgsl_f32_literal(3.4e38_f32));
+        assert!(is_safe_wgsl_f32_literal(1.0_f32));
+        assert!(is_safe_wgsl_f32_literal(-42.5_f32));
+        assert!(is_safe_wgsl_f32_literal(f32::MIN_POSITIVE));
+    }
+
+    #[test]
+    fn resolve_remap_handles_identity_chains_and_cycles() {
+        let mut func = Function::default();
+        let h0 = func.expressions.append(Expression::Literal(Literal::U32(0)), Span::UNDEFINED);
+        let h1 = func.expressions.append(Expression::Literal(Literal::U32(1)), Span::UNDEFINED);
+        let h2 = func.expressions.append(Expression::Literal(Literal::U32(2)), Span::UNDEFINED);
+
+        // Identity and multi-hop chain: h0 -> h1 -> h2 -> h2
+        let chain = vec![h1, h2, h2];
+        assert_eq!(resolve_remap(&chain, h2), h2);
+        assert_eq!(resolve_remap(&chain, h1), h2);
+        assert_eq!(resolve_remap(&chain, h0), h2);
+
+        // Defensive cycle bound: h0 -> h1 -> h0 must terminate without hanging.
+        let cycle = vec![h1, h0, h2];
+        let _ = resolve_remap(&cycle, h0);
+    }
+
+    #[test]
+    fn expr_is_transitively_pure_matches_node_and_children_short_circuit() {
+        let mut func = Function::default();
+        let lit0 = func.expressions.append(Expression::Literal(Literal::U32(1)), Span::UNDEFINED);
+        let lit1 = func.expressions.append(Expression::Literal(Literal::U32(2)), Span::UNDEFINED);
+        let add = func.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::Add,
+                left: lit0,
+                right: lit1,
+            },
+            Span::UNDEFINED,
+        );
+        let impure = func.expressions.append(
+            Expression::Load { pointer: lit0 },
+            Span::UNDEFINED,
+        );
+        let add_impure = func.expressions.append(
+            Expression::Binary {
+                op: BinaryOperator::Add,
+                left: impure,
+                right: lit1,
+            },
+            Span::UNDEFINED,
+        );
+        let mut pure = vec![false; func.expressions.len()];
+        for (h, e) in func.expressions.iter() {
+            pure[h.index()] = expr_is_transitively_pure(e, &pure);
+        }
+        assert!(pure[lit0.index()]);
+        assert!(pure[lit1.index()]);
+        assert!(pure[add.index()]);
+        assert!(!pure[impure.index()]);
+        assert!(!pure[add_impure.index()]);
+    }
+
+    #[test]
+    fn escaped_locals_and_iterative_remap_handle_nested_control_flow() {
+        let wgsl = r#"
+fn helper(p: ptr<function, u32>) {
+    *p = *p + 1u;
+}
+@compute @workgroup_size(1, 1, 1)
+fn main(@builtin(local_invocation_index) lid: u32) {
+    var safe_local: u32 = lid;
+    var escaped_local: u32 = 0u;
+    if (lid == 0u) {
+        switch (lid) {
+            case 0u: {
+                loop {
+                    helper(&escaped_local);
+                    break;
+                }
+            }
+            default: {}
+        }
+    }
+    safe_local = safe_local + escaped_local;
+}
+"#;
+        let mut module = naga::front::wgsl::parse_str(wgsl).expect("parse wgsl");
+        let ep_func = &mut module.entry_points[0].function;
+        let origins = compute_local_ptr_origins(ep_func);
+        let escaped = compute_escaped_locals(ep_func, &origins);
+        assert_eq!(escaped.len(), 1);
+        let escaped_lv = *escaped.iter().next().unwrap();
+        assert_eq!(
+            ep_func.local_variables[escaped_lv].name.as_deref(),
+            Some("escaped_local")
+        );
+
+        // Verify iterative remap_block_exprs remaps deeply nested Switch/If/Loop cleanly.
+        let mut nested = Block::new();
+        let cond = ep_func.expressions.append(Expression::Literal(Literal::Bool(true)), Span::UNDEFINED);
+        let alt = ep_func.expressions.append(Expression::Literal(Literal::Bool(false)), Span::UNDEFINED);
+        let mut inner_body = Block::new();
+        inner_body.push(
+            Statement::Loop {
+                body: Block::new(),
+                continuing: Block::new(),
+                break_if: Some(cond),
+            },
+            Span::UNDEFINED,
+        );
+        nested.push(
+            Statement::Switch {
+                selector: cond,
+                cases: vec![SwitchCase {
+                    value: SwitchValue::Default,
+                    body: inner_body,
+                    fall_through: false,
+                }],
+            },
+            Span::UNDEFINED,
+        );
+        remap_block_exprs(&mut nested, false, &|h| if h == cond { alt } else { h });
+        match &nested[0] {
+            Statement::Switch { selector, cases } => {
+                assert_eq!(*selector, alt);
+                match &cases[0].body[0] {
+                    Statement::Loop { break_if, .. } => assert_eq!(*break_if, Some(alt)),
+                    other => panic!("unexpected inner stmt: {other:?}"),
+                }
+            }
+            other => panic!("unexpected outer stmt: {other:?}"),
+        }
+    }
 }

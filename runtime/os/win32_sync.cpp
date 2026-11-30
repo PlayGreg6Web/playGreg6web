@@ -59,6 +59,22 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// PG6_WAIT_PROFILE=1 (see wait_profile_* below); read on the first wait.
+bool wait_profile_on() {
+    static const bool on = [] {
+        const char* value = std::getenv("PG6_WAIT_PROFILE");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    return on;
+}
+
+std::atomic<uint64_t (*)()> g_event_trace_caller{nullptr};
+
+uint64_t current_guest_caller() {
+    const auto caller_fn = g_event_trace_caller.load(std::memory_order_relaxed);
+    return caller_fn != nullptr ? caller_fn() : 0;
+}
+
 // Locking model: every dispatcher object has its own lock guarding its state and waiter list.
 // A wait-all locks all of its objects in address order; nothing else ever holds two object locks.
 // A WaitBlock's mutex is innermost: it is taken under an object lock (to wake the waiter) and is
@@ -89,6 +105,8 @@ struct WaitBlock {
         index = 0;
         abandoned = false;
         newly_owned = false;
+        signaled_at = {};
+        signaler = 0;
     }
 
     // Called with the object lock held; the block outlives that lock because the waiter must take
@@ -97,19 +115,31 @@ struct WaitBlock {
         index = object_index;
         abandoned = was_abandoned;
         newly_owned = took_mutex;
+        note_signaler();
         std::lock_guard<std::mutex> guard(mutex);
         state.store(kSatisfied, std::memory_order_release);
         cv.notify_one();
     }
 
     void notify_wait_all() {
+        note_signaler();
         std::lock_guard<std::mutex> guard(mutex);
         wake_seq.fetch_add(1, std::memory_order_release);
         cv.notify_one();
     }
 
+    // PG6_WAIT_PROFILE: when and from which guest call site the waiter was released.
+    void note_signaler() {
+        if (wait_profile_on()) {
+            signaled_at = Clock::now();
+            signaler = current_guest_caller();
+        }
+    }
+
     uint32_t thread_id = 0;
     bool wait_all = false;
+    Clock::time_point signaled_at{};
+    uint64_t signaler = 0;
     std::mutex mutex;
     std::condition_variable cv;
     std::atomic<uint32_t> state{kWaiting};
@@ -236,8 +266,6 @@ struct EventTrace {
     Clock::time_point start = Clock::now();
 };
 
-std::atomic<uint64_t (*)()> g_event_trace_caller{nullptr};
-
 const EventTrace& event_trace_config() {
     static const EventTrace config = [] {
         EventTrace t;
@@ -279,8 +307,7 @@ struct PollRun {
 thread_local PollRun t_poll_run;
 
 void event_trace_line(const char* op, Handle handle, const char* detail) {
-    const auto caller_fn = g_event_trace_caller.load(std::memory_order_relaxed);
-    const uint64_t caller = caller_fn != nullptr ? caller_fn() : 0;
+    const uint64_t caller = current_guest_caller();
     const double ms =
         std::chrono::duration<double, std::milli>(Clock::now() - event_trace_config().start).count();
     std::fprintf(stderr, "[event-trace] %10.3f ms tid=%u %-6s h=0x%" PRIx64 " caller=0x%" PRIx64 "%s%s\n",
@@ -324,6 +351,172 @@ bool event_trace_enabled(Handle handle) {
 void event_trace_note(const char* op, Handle handle, const char* detail) {
     if (event_traced(handle)) {
         event_trace_line(op, handle, detail != nullptr ? detail : "");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wait profile (PG6_WAIT_PROFILE=1)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+enum class WaitKind : uint8_t { Sleep, Wait, WaitMultiple };
+
+struct WaitSiteKey {
+    WaitKind kind;
+    uint64_t site;      // guest return address of the Sleep / WaitFor* call
+    uint64_t signaler;  // guest call site that released a parked wait (0: none / host thread)
+    bool operator==(const WaitSiteKey&) const = default;
+};
+
+struct WaitSiteKeyHash {
+    size_t operator()(const WaitSiteKey& k) const {
+        return std::hash<uint64_t>()(k.site * 31 + k.signaler) ^ static_cast<size_t>(k.kind);
+    }
+};
+
+struct WaitSiteStats {
+    uint64_t calls = 0;
+    uint64_t timeouts = 0;
+    uint64_t parked = 0;  // satisfied after parking on the WaitBlock condition variable
+    double total_ms = 0;
+    double requested_ms = 0;  // Sleep only
+    double overshoot_max_ms = 0;
+    double wake_ms = 0;  // signal -> waiter running again, summed over `parked`
+    double wake_max_ms = 0;
+};
+
+struct WaitProfile {
+    std::mutex mutex;
+    std::unordered_map<WaitSiteKey, WaitSiteStats, WaitSiteKeyHash> sites;
+    Clock::time_point start = Clock::now();
+    Clock::time_point window_start = start;
+    std::once_flag reporter;
+};
+
+WaitProfile& wait_profile() {
+    static auto* profile = new WaitProfile();  // the reporter thread outlives static destruction
+    return *profile;
+}
+
+// Set by a wait that parked and was handed the object; read by the WaitFor* wrapper.
+struct LastWake {
+    bool valid = false;
+    Clock::time_point signaled_at{};
+    uint64_t signaler = 0;
+};
+thread_local LastWake t_last_wake;
+
+void note_parked_wake(const WaitBlock& block) {
+    if (wait_profile_on() && block.signaled_at != Clock::time_point{}) {
+        t_last_wake = {true, block.signaled_at, block.signaler};
+    }
+}
+
+double ms_between(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+template <typename... Args>
+void append_format(std::string& out, const char* format, Args... args) {
+    char line[256];
+    const int n = std::snprintf(line, sizeof(line), format, args...);
+    if (n > 0) {
+        out.append(line, std::min(static_cast<size_t>(n), sizeof(line) - 1));
+    }
+}
+
+std::string wait_profile_take_window() {
+    WaitProfile& p = wait_profile();
+    std::vector<std::pair<WaitSiteKey, WaitSiteStats>> rows;
+    Clock::time_point from;
+    const Clock::time_point to = Clock::now();
+    {
+        std::lock_guard<std::mutex> lock(p.mutex);
+        rows.assign(p.sites.begin(), p.sites.end());
+        p.sites.clear();
+        from = p.window_start;
+        p.window_start = to;
+    }
+    std::sort(rows.begin(), rows.end(),
+              [](const auto& a, const auto& b) { return a.second.total_ms > b.second.total_ms; });
+    std::string out;
+    append_format(out, "[wait-profile] window %.1f-%.1f s, %zu sites\n", ms_between(p.start, from) / 1000,
+                  ms_between(p.start, to) / 1000, rows.size());
+    static constexpr const char* kKind[] = {"sleep", "wait", "waitm"};
+    for (size_t i = 0; i < rows.size() && i < 20; ++i) {
+        const WaitSiteKey& k = rows[i].first;
+        const WaitSiteStats& s = rows[i].second;
+        const double calls = static_cast<double>(s.calls);
+        append_format(out,
+                      "[wait-profile]   %-5s site=0x%" PRIx64 " signaler=0x%" PRIx64
+                      " calls=%" PRIu64 " total=%.1f ms avg=%.3f ms timeouts=%" PRIu64,
+                      kKind[static_cast<int>(k.kind)], k.site, k.signaler, s.calls, s.total_ms,
+                      s.total_ms / calls, s.timeouts);
+        if (k.kind == WaitKind::Sleep) {
+            append_format(out, " requested_avg=%.3f ms overshoot_avg=%.3f max=%.3f ms",
+                          s.requested_ms / calls, (s.total_ms - s.requested_ms) / calls, s.overshoot_max_ms);
+        }
+        if (s.parked != 0) {
+            append_format(out, " parked=%" PRIu64 " wake_avg=%.3f max=%.3f ms", s.parked,
+                          s.wake_ms / static_cast<double>(s.parked), s.wake_max_ms);
+        }
+        out += '\n';
+    }
+    return out;
+}
+
+uint32_t wait_profile_interval_ms() {
+    const char* text = std::getenv("PG6_WAIT_PROFILE_MS");
+    const unsigned long ms = text != nullptr ? std::strtoul(text, nullptr, 0) : 0;
+    return ms != 0 ? static_cast<uint32_t>(ms) : 10000;
+}
+
+void wait_profile_record(WaitKind kind, Clock::time_point start, uint32_t result, double requested_ms) {
+    const Clock::time_point end = Clock::now();
+    WaitProfile& p = wait_profile();
+    std::call_once(p.reporter, [] {
+        std::thread([] {
+            const auto interval = std::chrono::milliseconds(wait_profile_interval_ms());
+            for (;;) {
+                std::this_thread::sleep_for(interval);
+                std::fputs(wait_profile_take_window().c_str(), stderr);
+            }
+        }).detach();
+    });
+    const LastWake wake = std::exchange(t_last_wake, LastWake{});
+    const WaitSiteKey key{kind, current_guest_caller(), wake.valid ? wake.signaler : 0};
+    const double took = ms_between(start, end);
+    std::lock_guard<std::mutex> lock(p.mutex);
+    WaitSiteStats& s = p.sites[key];
+    ++s.calls;
+    s.total_ms += took;
+    s.timeouts += result == WAIT_TIMEOUT ? 1 : 0;
+    if (kind == WaitKind::Sleep) {
+        s.requested_ms += requested_ms;
+        s.overshoot_max_ms = std::max(s.overshoot_max_ms, took - requested_ms);
+    }
+    if (wake.valid) {
+        const double latency = ms_between(wake.signaled_at, end);
+        ++s.parked;
+        s.wake_ms += latency;
+        s.wake_max_ms = std::max(s.wake_max_ms, latency);
+    }
+}
+
+}  // namespace
+
+bool wait_profile_enabled() {
+    return wait_profile_on();
+}
+
+std::string wait_profile_take_report() {
+    return wait_profile_take_window();
+}
+
+void wait_profile_sleep(uint32_t requested_ms, std::chrono::steady_clock::time_point start) {
+    if (wait_profile_on()) {
+        wait_profile_record(WaitKind::Sleep, start, 0, requested_ms);
     }
 }
 
@@ -611,8 +804,7 @@ int64_t steady_ns() {
 void DispatcherObject::note_signal() {
     last_signal_ns.store(steady_ns(), std::memory_order_relaxed);
     last_signal_tid.store(current_thread_info().id, std::memory_order_relaxed);
-    const auto caller_fn = g_event_trace_caller.load(std::memory_order_relaxed);
-    last_signal_caller.store(caller_fn != nullptr ? caller_fn() : 0, std::memory_order_relaxed);
+    last_signal_caller.store(current_guest_caller(), std::memory_order_relaxed);
 }
 
 namespace {
@@ -920,6 +1112,7 @@ uint32_t wait_for_single_object(Handle handle, uint32_t timeout_ms) {
         std::erase_if(object->waiters, [&](const WaiterLink& link) { return link.block == &block; });
         return WAIT_TIMEOUT;
     }
+    note_parked_wake(block);
     note_acquired(*object, {block.abandoned, block.newly_owned});
     return block.abandoned ? WAIT_ABANDONED_0 : WAIT_OBJECT_0;
 }
@@ -975,6 +1168,7 @@ uint32_t wait_any(const ObjectArray& objects, const Handle* handles, uint32_t co
     if (block.state.load(std::memory_order_acquire) != WaitBlock::kSatisfied) {
         return WAIT_TIMEOUT;
     }
+    note_parked_wake(block);
     note_acquired(*objects[block.index], {block.abandoned, block.newly_owned});
     return (block.abandoned ? WAIT_ABANDONED_0 : WAIT_OBJECT_0) + block.index;
 }
@@ -1569,23 +1763,30 @@ bool ReleaseMutex(Handle mutex) {
 // ---------------------------------------------------------------------------
 
 uint32_t WaitForSingleObject(Handle handle, uint32_t timeout_ms) {
+    const Clock::time_point start = wait_profile_on() ? Clock::now() : Clock::time_point{};
     const uint32_t result = wait_for_single_object(handle, timeout_ms);
+    if (wait_profile_on()) {
+        wait_profile_record(WaitKind::Wait, start, result, 0);
+    }
     event_trace_wait(handle, timeout_ms, result);
     return result;
 }
 
 uint32_t WaitForSingleObjectEx(Handle handle, uint32_t timeout_ms, bool alertable) {
     (void)alertable;
-    const uint32_t result = wait_for_single_object(handle, timeout_ms);
-    event_trace_wait(handle, timeout_ms, result);
-    return result;
+    return WaitForSingleObject(handle, timeout_ms);
 }
 
 uint32_t WaitForMultipleObjects(uint32_t count,
                                 const Handle* handles,
                                 bool wait_all,
                                 uint32_t timeout_ms) {
-    return wait_for_objects(count, handles, wait_all, timeout_ms);
+    const Clock::time_point start = wait_profile_on() ? Clock::now() : Clock::time_point{};
+    const uint32_t result = wait_for_objects(count, handles, wait_all, timeout_ms);
+    if (wait_profile_on()) {
+        wait_profile_record(count == 1 ? WaitKind::Wait : WaitKind::WaitMultiple, start, result, 0);
+    }
+    return result;
 }
 
 uint32_t WaitForMultipleObjectsEx(uint32_t count,
@@ -1594,7 +1795,7 @@ uint32_t WaitForMultipleObjectsEx(uint32_t count,
                                   uint32_t timeout_ms,
                                   bool alertable) {
     (void)alertable;
-    return wait_for_objects(count, handles, wait_all, timeout_ms);
+    return WaitForMultipleObjects(count, handles, wait_all, timeout_ms);
 }
 
 // ---------------------------------------------------------------------------

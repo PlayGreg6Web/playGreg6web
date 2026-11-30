@@ -13,18 +13,85 @@ use super::{
 impl FunctionLifter<'_> {
     /// Full 64x64 -> 128-bit product as `(lo, hi)`; `signed` adjusts the high half.
     pub(super) fn mul128(&mut self, a: &str, b: &str, signed: bool) -> (String, String) {
-        if memory_access::const_addr(a) == Some(0) || memory_access::const_addr(b) == Some(0) {
+        let ca = memory_access::const_addr(a);
+        let cb = memory_access::const_addr(b);
+        if ca == Some(0) || cb == Some(0) {
             return ("0".to_string(), "0".to_string());
+        }
+        if let (Some(va), Some(vb)) = (ca, cb) {
+            let prod: u128 = if signed {
+                (i128::from(va as i64) * i128::from(vb as i64)) as u128
+            } else {
+                u128::from(va) * u128::from(vb)
+            };
+            return (imm(prod as u64, 64), imm((prod >> 64) as u64, 64));
         }
         // `UMUL128_IR` places its inline-asm barrier on `%a1` (`a >> 32`); keeping a lift-time
         // constant in `%b` (e.g. MSVC's `mov rax, MAGIC; mul rcx`) lets LLVM constant-fold `%b0`
         // and `%b1`, cutting Wasm ops and `i64.mul` count in half.
-        let (a, b) =
-            if memory_access::const_addr(a).is_some() && memory_access::const_addr(b).is_none() {
-                (b, a)
-            } else {
-                (a, b)
-            };
+        let (a, b, cb) = if ca.is_some() && cb.is_none() {
+            (b, a, ca)
+        } else {
+            (a, b, cb)
+        };
+        if let Some(vb) = cb {
+            if vb == 1 {
+                let hi = if signed {
+                    self.val(&format!("ashr i64 {a}, 63"))
+                } else {
+                    "0".to_string()
+                };
+                return (a.to_string(), hi);
+            }
+            if signed && vb == u64::MAX {
+                let lo = self.val(&format!("sub i64 0, {a}"));
+                let is_min = self.val(&format!("icmp eq i64 {a}, -9223372036854775808"));
+                let sign = self.val(&format!("ashr i64 {lo}, 63"));
+                let hi = self.val(&format!("select i1 {is_min}, i64 0, i64 {sign}"));
+                return (lo, hi);
+            }
+            if vb.is_power_of_two() {
+                let k = vb.trailing_zeros();
+                if !signed && (1..64).contains(&k) {
+                    let lo = self.val(&format!("shl i64 {a}, {k}"));
+                    let hi = self.val(&format!("lshr i64 {a}, {}", 64 - k));
+                    return (lo, hi);
+                }
+                if signed && (1..63).contains(&k) {
+                    let lo = self.val(&format!("shl i64 {a}, {k}"));
+                    let hi = self.val(&format!("ashr i64 {a}, {}", 64 - k));
+                    return (lo, hi);
+                }
+            }
+        }
+        // Unsigned known-32-bit fast paths via `nonzero_bits`:
+        // - Both operands fit in u32 -> single `mul i64` with `hi = 0`.
+        // - One operand fits in u32 -> 2 multiplies, zero `@__playgta6_umul128` call/barrier.
+        if !signed {
+            let a_u32 = (self.nonzero_bits(a, 64) >> 32) == 0;
+            let b_u32 = (self.nonzero_bits(b, 64) >> 32) == 0;
+            if a_u32 && b_u32 {
+                let lo = self.val(&format!("mul i64 {a}, {b}"));
+                return (lo, "0".to_string());
+            }
+            if a_u32 || b_u32 {
+                let (narrow, wide) = if a_u32 { (a, b) } else { (b, a) };
+                let w0 = self.val(&format!("and i64 {wide}, 4294967295"));
+                let w1 = self.val(&format!("lshr i64 {wide}, 32"));
+                let p0 = self.val(&format!("mul i64 {narrow}, {w0}"));
+                let p1 = self.val(&format!("mul i64 {narrow}, {w1}"));
+                let p0h = self.val(&format!("lshr i64 {p0}, 32"));
+                let p1l = self.val(&format!("and i64 {p1}, 4294967295"));
+                let mid = self.val(&format!("add i64 {p0h}, {p1l}"));
+                let midl = self.val(&format!("shl i64 {mid}, 32"));
+                let p0l = self.val(&format!("and i64 {p0}, 4294967295"));
+                let lo = self.val(&format!("or i64 {midl}, {p0l}"));
+                let p1h = self.val(&format!("lshr i64 {p1}, 32"));
+                let midh = self.val(&format!("lshr i64 {mid}, 32"));
+                let hi = self.val(&format!("add i64 {p1h}, {midh}"));
+                return (lo, hi);
+            }
+        }
         self.support.insert(Support::Umul128);
         let p = self.val(&format!(
             "call {{ i64, i64 }} @__playgta6_umul128(i64 {a}, i64 {b})"
@@ -200,6 +267,17 @@ impl FunctionLifter<'_> {
                     .is_some_and(|v| (v & mask(bits)) == 0)
             {
                 let (lo, _) = self.read_reg(qreg)?;
+                let cd = parse_const(&divisor, bits);
+                if cd != Some(0) {
+                    if cd.is_none() {
+                        let fault = self.val(&format!("icmp eq {t} {divisor}, 0"));
+                        self.cold_trap_branch(&fault, ColdTrapKind::DivideError, ins.ip());
+                    }
+                    let q = self.val(&format!("udiv {t} {lo}, {divisor}"));
+                    let r = self.val(&format!("urem {t} {lo}, {divisor}"));
+                    self.write_reg(qreg, &q, bits)?;
+                    return self.write_reg(rreg, &r, bits);
+                }
                 let fault = self.val(&format!("icmp eq {t} {divisor}, 0"));
                 self.cold_trap_branch(&fault, ColdTrapKind::DivideError, ins.ip());
                 let q = self.val(&format!("udiv {t} {lo}, {divisor}"));
@@ -217,13 +295,28 @@ impl FunctionLifter<'_> {
                 )
             {
                 let (lo, _) = self.read_reg(qreg)?;
-                let d_zero = self.val(&format!("icmp eq {t} {divisor}, 0"));
-                let min_val = imm(1u64 << (bits - 1), bits);
-                let is_min = self.val(&format!("icmp eq {t} {lo}, {min_val}"));
-                let is_neg1 = self.val(&format!("icmp eq {t} {divisor}, -1"));
-                let ov = self.val(&format!("and i1 {is_min}, {is_neg1}"));
-                let fault = self.val(&format!("or i1 {d_zero}, {ov}"));
-                self.cold_trap_branch(&fault, ColdTrapKind::DivideError, ins.ip());
+                let cd = parse_const(&divisor, bits);
+                let all_ones = mask(bits);
+                match cd {
+                    Some(v) if v != 0 && v != all_ones => {
+                        // Non-zero, non-(-1) constant divisor can neither divide by zero nor
+                        // trigger `INT_MIN / -1` overflow.
+                    }
+                    Some(v) if v == all_ones => {
+                        let min_val = imm(1u64 << (bits - 1), bits);
+                        let is_min = self.val(&format!("icmp eq {t} {lo}, {min_val}"));
+                        self.cold_trap_branch(&is_min, ColdTrapKind::DivideError, ins.ip());
+                    }
+                    _ => {
+                        let d_zero = self.val(&format!("icmp eq {t} {divisor}, 0"));
+                        let min_val = imm(1u64 << (bits - 1), bits);
+                        let is_min = self.val(&format!("icmp eq {t} {lo}, {min_val}"));
+                        let is_neg1 = self.val(&format!("icmp eq {t} {divisor}, -1"));
+                        let ov = self.val(&format!("and i1 {is_min}, {is_neg1}"));
+                        let fault = self.val(&format!("or i1 {d_zero}, {ov}"));
+                        self.cold_trap_branch(&fault, ColdTrapKind::DivideError, ins.ip());
+                    }
+                }
                 let q = self.val(&format!("sdiv {t} {lo}, {divisor}"));
                 let r = self.val(&format!("srem {t} {lo}, {divisor}"));
                 self.write_reg(qreg, &q, bits)?;
@@ -362,44 +455,121 @@ entry:
 ";
 
 /// `{q, r, fault} = (hi:lo) / d` (unsigned 128 / 64). `fault` is set when `d == 0` or the
-/// quotient does not fit in 64 bits (`hi >= d`). Restoring division, no `i128` libcalls.
+/// quotient does not fit in 64 bits (`hi >= d`). Uses a single native `udiv`/`urem` when `hi == 0`
+/// and Warren's 2-limb base-2^32 Knuth Algorithm D (`divlu2`, 2 native `udiv i64` ops, at most 2
+/// correction steps per limb, zero 64-iteration restoring loop, zero `i128` libcalls, zero extra
+/// intrinsic declarations) when `0 < hi < d`.
 pub(in crate::lift) const UDIV128_IR: &str = "\
 define internal { i64, i64, i1 } @__playgta6_udiv128(i64 %hi, i64 %lo, i64 %d) unnamed_addr #0 {
 entry:
   %fault = icmp uge i64 %hi, %d
-  br i1 %fault, label %fail, label %ok
+  br i1 %fault, label %fail, label %ok, !prof !{!\"branch_weights\", i32 1, i32 2000}
 fail:
   ret { i64, i64, i1 } { i64 0, i64 0, i1 true }
 ok:
   %small = icmp eq i64 %hi, 0
-  br i1 %small, label %fast, label %loop
+  br i1 %small, label %fast, label %wide, !prof !{!\"branch_weights\", i32 2000, i32 1}
 fast:
   %fq = udiv i64 %lo, %d
   %fr = urem i64 %lo, %d
   %f0 = insertvalue { i64, i64, i1 } { i64 0, i64 0, i1 false }, i64 %fq, 0
   %f1 = insertvalue { i64, i64, i1 } %f0, i64 %fr, 1
   ret { i64, i64, i1 } %f1
-loop:
-  %i = phi i32 [ 0, %ok ], [ %i.next, %loop ]
-  %h = phi i64 [ %hi, %ok ], [ %h.next, %loop ]
-  %l = phi i64 [ %lo, %ok ], [ %l.next, %loop ]
-  %carry = icmp slt i64 %h, 0
-  %h.shl = shl i64 %h, 1
-  %l.top = lshr i64 %l, 63
-  %h2 = or i64 %h.shl, %l.top
-  %l2 = shl i64 %l, 1
-  %ge = icmp uge i64 %h2, %d
-  %take = or i1 %carry, %ge
-  %h.sub = sub i64 %h2, %d
-  %h.next = select i1 %take, i64 %h.sub, i64 %h2
-  %bit = zext i1 %take to i64
-  %l.next = or i64 %l2, %bit
-  %i.next = add i32 %i, 1
-  %done = icmp eq i32 %i.next, 64
-  br i1 %done, label %exit, label %loop
+wide:
+  %c32 = icmp ult i64 %d, 4294967296
+  %d32 = shl i64 %d, 32
+  %d0 = select i1 %c32, i64 %d32, i64 %d
+  %s0 = select i1 %c32, i64 32, i64 0
+  %c16 = icmp ult i64 %d0, 281474976710656
+  %d16 = shl i64 %d0, 16
+  %d1 = select i1 %c16, i64 %d16, i64 %d0
+  %s1a = or i64 %s0, 16
+  %s1 = select i1 %c16, i64 %s1a, i64 %s0
+  %c8 = icmp ult i64 %d1, 72057594037927936
+  %d8 = shl i64 %d1, 8
+  %d2 = select i1 %c8, i64 %d8, i64 %d1
+  %s2a = or i64 %s1, 8
+  %s2 = select i1 %c8, i64 %s2a, i64 %s1
+  %c4 = icmp ult i64 %d2, 1152921504606846976
+  %d4 = shl i64 %d2, 4
+  %d3 = select i1 %c4, i64 %d4, i64 %d2
+  %s3a = or i64 %s2, 4
+  %s3 = select i1 %c4, i64 %s3a, i64 %s2
+  %c2 = icmp ult i64 %d3, 4611686018427387904
+  %d2s = shl i64 %d3, 2
+  %d4v = select i1 %c2, i64 %d2s, i64 %d3
+  %s4a = or i64 %s3, 2
+  %s4 = select i1 %c2, i64 %s4a, i64 %s3
+  %c1 = icmp sge i64 %d4v, 0
+  %d1s = shl i64 %d4v, 1
+  %dn = select i1 %c1, i64 %d1s, i64 %d4v
+  %s5a = or i64 %s4, 1
+  %s = select i1 %c1, i64 %s5a, i64 %s4
+  %hi.sh = shl i64 %hi, %s
+  %lo.shr1 = lshr i64 %lo, 1
+  %s.inv = xor i64 %s, 63
+  %lo.top = lshr i64 %lo.shr1, %s.inv
+  %un64 = or i64 %hi.sh, %lo.top
+  %un10 = shl i64 %lo, %s
+  %vn1 = lshr i64 %dn, 32
+  %vn0 = and i64 %dn, 4294967295
+  %un1 = lshr i64 %un10, 32
+  %un0 = and i64 %un10, 4294967295
+  %q1.init = udiv i64 %un64, %vn1
+  %q1.mul = mul i64 %q1.init, %vn1
+  %r1.init = sub i64 %un64, %q1.mul
+  br label %adj1
+adj1:
+  %q1 = phi i64 [ %q1.init, %wide ], [ %q1.dec, %adj1.step ]
+  %r1 = phi i64 [ %r1.init, %wide ], [ %r1.inc, %adj1.step ]
+  %q1.big = icmp uge i64 %q1, 4294967296
+  %q1.v0 = mul i64 %q1, %vn0
+  %r1.sh = shl i64 %r1, 32
+  %r1.u1 = or i64 %r1.sh, %un1
+  %q1.over = icmp ugt i64 %q1.v0, %r1.u1
+  %q1.bad = or i1 %q1.big, %q1.over
+  br i1 %q1.bad, label %adj1.step, label %q0.start, !prof !{!\"branch_weights\", i32 1, i32 20}
+adj1.step:
+  %q1.dec = sub i64 %q1, 1
+  %r1.inc = add i64 %r1, %vn1
+  %r1.lt = icmp ult i64 %r1.inc, 4294967296
+  br i1 %r1.lt, label %adj1, label %q0.start
+q0.start:
+  %q1.fin = phi i64 [ %q1, %adj1 ], [ %q1.dec, %adj1.step ]
+  %un64.sh = shl i64 %un64, 32
+  %un64.u1 = or i64 %un64.sh, %un1
+  %q1.dn = mul i64 %q1.fin, %dn
+  %un21 = sub i64 %un64.u1, %q1.dn
+  %q0.init = udiv i64 %un21, %vn1
+  %q0.mul = mul i64 %q0.init, %vn1
+  %r0.init = sub i64 %un21, %q0.mul
+  br label %adj0
+adj0:
+  %q0 = phi i64 [ %q0.init, %q0.start ], [ %q0.dec, %adj0.step ]
+  %r0 = phi i64 [ %r0.init, %q0.start ], [ %r0.inc, %adj0.step ]
+  %q0.big = icmp uge i64 %q0, 4294967296
+  %q0.v0 = mul i64 %q0, %vn0
+  %r0.sh = shl i64 %r0, 32
+  %r0.u0 = or i64 %r0.sh, %un0
+  %q0.over = icmp ugt i64 %q0.v0, %r0.u0
+  %q0.bad = or i1 %q0.big, %q0.over
+  br i1 %q0.bad, label %adj0.step, label %exit, !prof !{!\"branch_weights\", i32 1, i32 20}
+adj0.step:
+  %q0.dec = sub i64 %q0, 1
+  %r0.inc = add i64 %r0, %vn1
+  %r0.lt = icmp ult i64 %r0.inc, 4294967296
+  br i1 %r0.lt, label %adj0, label %exit
 exit:
-  %e0 = insertvalue { i64, i64, i1 } { i64 0, i64 0, i1 false }, i64 %l.next, 0
-  %e1 = insertvalue { i64, i64, i1 } %e0, i64 %h.next, 1
+  %q0.fin = phi i64 [ %q0, %adj0 ], [ %q0.dec, %adj0.step ]
+  %q1.sh = shl i64 %q1.fin, 32
+  %q = or i64 %q1.sh, %q0.fin
+  %un21.sh = shl i64 %un21, 32
+  %un21.u0 = or i64 %un21.sh, %un0
+  %q0.dn = mul i64 %q0.fin, %dn
+  %rn = sub i64 %un21.u0, %q0.dn
+  %rem = lshr i64 %rn, %s
+  %e0 = insertvalue { i64, i64, i1 } { i64 0, i64 0, i1 false }, i64 %q, 0
+  %e1 = insertvalue { i64, i64, i1 } %e0, i64 %rem, 1
   ret { i64, i64, i1 } %e1
 }
 ";
@@ -418,7 +588,7 @@ entry:
   %not_ov = xor i1 %ov, true
   %ok0 = and i1 %narrow, %nz
   %fast_ok = and i1 %ok0, %not_ov
-  br i1 %fast_ok, label %fast, label %slow
+  br i1 %fast_ok, label %fast, label %slow, !prof !{!\"branch_weights\", i32 2000, i32 1}
 fast:
   %fq = sdiv i64 %lo, %d
   %fr = srem i64 %lo, %d

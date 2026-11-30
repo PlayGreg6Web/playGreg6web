@@ -269,8 +269,17 @@
     table._maxBindGroups = maxBindGroups;
     /** @type {Map<string, object>} */
     table._bindGroupCache = new Map();
+    table._bindGroupMruKey = null;
     /** @type {Map<string, Set<string>>} */
     table._bindGroupResourceRefs = new Map();
+    /** @type {Record<string, Map<number, Set<string>>>} */
+    table._bindGroupRefsByBucket = {
+      buffer: new Map(),
+      texture: new Map(),
+      textureView: new Map(),
+      sampler: new Map(),
+      shaderModule: new Map(),
+    };
     table._bindGroupHits = 0;
     table._bindGroupMisses = 0;
     table._staleBindGroupEvictions = 0;
@@ -325,6 +334,13 @@
       textureView: new Map(),
       sampler: new Map(),
       shaderModule: new Map(),
+    };
+    table._generationTombstones = {
+      buffer: new Set(),
+      texture: new Set(),
+      textureView: new Set(),
+      sampler: new Set(),
+      shaderModule: new Set(),
     };
     /** @type {Map<number, number>} */
     table._textureViewParents = new Map();
@@ -408,6 +424,12 @@
       },
       evictStaleBindGroups() {
         return evictStaleBindGroupsOnTable(this);
+      },
+      reset() {
+        return resetLruAndLifecycleStateOnTable(this);
+      },
+      destroy() {
+        return destroyLruAndLifecycleStateOnTable(this);
       },
     };
     return initLruAndLifecycleState(state, options);
@@ -523,16 +545,29 @@
     const gen = table._nextResourceGeneration;
     table._nextResourceGeneration += 1;
     const genMap = table._resourceGenerations[bucket];
-    if (genMap.has(id)) {
-      genMap.delete(id);
-    }
     genMap.set(id, gen);
     const liveMap = table._liveResourceGenerations[bucket];
+    const tombstones = table._generationTombstones ? table._generationTombstones[bucket] : null;
     if (isLive) {
       liveMap.set(id, gen);
+      if (tombstones !== null) {
+        tombstones.delete(id);
+      }
     } else {
       liveMap.delete(id);
-      if (genMap.size > liveMap.size + MAX_GENERATION_TOMBSTONES) {
+      if (tombstones !== null) {
+        if (tombstones.has(id)) {
+          tombstones.delete(id);
+        }
+        tombstones.add(id);
+        while (tombstones.size > MAX_GENERATION_TOMBSTONES) {
+          const oldestDead = tombstones.values().next().value;
+          tombstones.delete(oldestDead);
+          if (!liveMap.has(oldestDead)) {
+            genMap.delete(oldestDead);
+          }
+        }
+      } else if (genMap.size > liveMap.size + MAX_GENERATION_TOMBSTONES) {
         for (const candidateId of genMap.keys()) {
           if (!liveMap.has(candidateId)) {
             genMap.delete(candidateId);
@@ -603,7 +638,7 @@
     if (handle === null || handle === undefined) {
       return 0;
     }
-    const bucket = normalizeGenerationBucket(kind);
+    const bucket = normalizeGenerationBucketFast(kind);
     if (bucket === null) {
       return 0;
     }
@@ -620,7 +655,7 @@
     ) {
       return false;
     }
-    const bucket = normalizeGenerationBucket(kind);
+    const bucket = normalizeGenerationBucketFast(kind);
     if (bucket === null) {
       return false;
     }
@@ -670,18 +705,28 @@
   }
 
   function destroyBatchNowOnTable(table, batch) {
-    if (!batch || !batch.items || batch.items.length === 0) {
+    if (!batch || batch.draining || !batch.items || batch.items.length === 0) {
       return 0;
     }
-    const items = batch.items.splice(0, batch.items.length);
-    const kinds = batch.kinds ? batch.kinds.splice(0, batch.kinds.length) : null;
+    batch.draining = true;
+    const items = batch.items;
+    const kinds = batch.kinds;
+    const count = items.length;
     let destroyed = 0;
-    for (let i = 0; i < items.length; i += 1) {
-      const res = items[i];
-      const kind = kinds ? kinds[i] : '';
-      if (destroySingleResourceNowOnTable(table, res, kind)) {
-        destroyed += 1;
+    try {
+      for (let i = 0; i < count; i += 1) {
+        const res = items[i];
+        const kind = kinds ? kinds[i] : '';
+        if (destroySingleResourceNowOnTable(table, res, kind)) {
+          destroyed += 1;
+        }
       }
+    } finally {
+      items.length = 0;
+      if (kinds) {
+        kinds.length = 0;
+      }
+      batch.draining = false;
     }
     return destroyed;
   }
@@ -763,7 +808,12 @@
       table._deferredDestroyKinds = [];
       destroyed += destroyBatchNowOnTable(table, batch);
     }
-    if (table._inFlightDeferredBatches.size > 0) {
+    const inFlightCount = table._inFlightDeferredBatches.size;
+    if (inFlightCount === 1) {
+      const onlyBatch = table._inFlightDeferredBatches.values().next().value;
+      table._inFlightDeferredBatches.clear();
+      destroyed += destroyBatchNowOnTable(table, onlyBatch);
+    } else if (inFlightCount > 1) {
       const batches = Array.from(table._inFlightDeferredBatches);
       table._inFlightDeferredBatches.clear();
       for (let i = 0; i < batches.length; i += 1) {
@@ -874,7 +924,30 @@
     return 0;
   }
 
+  function touchBindGroupLruOnTable(table, cacheKey, entry) {
+    if (table._bindGroupCache.size > 1 && table._bindGroupMruKey !== cacheKey) {
+      table._bindGroupCache.delete(cacheKey);
+      table._bindGroupCache.set(cacheKey, entry);
+      table._bindGroupMruKey = cacheKey;
+    }
+  }
+
   function addBindGroupResourceRefsOnTable(table, cacheKey, stamps) {
+    const byBucket = table._bindGroupRefsByBucket;
+    if (byBucket) {
+      for (let i = 0; i < stamps.length; i += 1) {
+        const stamp = stamps[i];
+        const refMap = byBucket[stamp.kind];
+        if (refMap === undefined) continue;
+        let keySet = refMap.get(stamp.handle);
+        if (keySet === undefined) {
+          keySet = new Set();
+          refMap.set(stamp.handle, keySet);
+        }
+        keySet.add(cacheKey);
+      }
+      return;
+    }
     for (let i = 0; i < stamps.length; i += 1) {
       const refKey = resourceRefKey(stamps[i].kind, stamps[i].handle);
       let keySet = table._bindGroupResourceRefs.get(refKey);
@@ -887,6 +960,22 @@
   }
 
   function removeBindGroupResourceRefsOnTable(table, cacheKey, stamps) {
+    const byBucket = table._bindGroupRefsByBucket;
+    if (byBucket) {
+      for (let i = 0; i < stamps.length; i += 1) {
+        const stamp = stamps[i];
+        const refMap = byBucket[stamp.kind];
+        if (refMap === undefined) continue;
+        const keySet = refMap.get(stamp.handle);
+        if (keySet !== undefined) {
+          keySet.delete(cacheKey);
+          if (keySet.size === 0) {
+            refMap.delete(stamp.handle);
+          }
+        }
+      }
+      return;
+    }
     for (let i = 0; i < stamps.length; i += 1) {
       const refKey = resourceRefKey(stamps[i].kind, stamps[i].handle);
       const keySet = table._bindGroupResourceRefs.get(refKey);
@@ -900,10 +989,12 @@
   }
 
   function evictBindGroupEntryOnTable(table, cacheKey, entry, reason) {
-    if (!table._bindGroupCache.has(cacheKey)) {
+    if (!table._bindGroupCache.delete(cacheKey)) {
       return false;
     }
-    table._bindGroupCache.delete(cacheKey);
+    if (table._bindGroupMruKey === cacheKey) {
+      table._bindGroupMruKey = null;
+    }
     detachFastBgSlotOnTable(table, entry);
     if (entry && Array.isArray(entry.stamps)) {
       removeBindGroupResourceRefsOnTable(table, cacheKey, entry.stamps);
@@ -917,15 +1008,34 @@
   }
 
   function invalidateBindGroupsForBucketHandleOnTable(table, bucket, handle) {
+    const byBucket = table._bindGroupRefsByBucket;
+    if (byBucket) {
+      const refMap = byBucket[bucket];
+      if (refMap === undefined) {
+        return 0;
+      }
+      const keySet = refMap.get(handle);
+      if (keySet === undefined || keySet.size === 0) {
+        return 0;
+      }
+      refMap.delete(handle);
+      let evicted = 0;
+      for (const cacheKey of keySet) {
+        const entry = table._bindGroupCache.get(cacheKey);
+        if (entry !== undefined && evictBindGroupEntryOnTable(table, cacheKey, entry, 'stale')) {
+          evicted += 1;
+        }
+      }
+      return evicted;
+    }
     const refKey = resourceRefKey(bucket, handle);
     const keySet = table._bindGroupResourceRefs.get(refKey);
     if (keySet === undefined || keySet.size === 0) {
       return 0;
     }
-    const keysToEvict = Array.from(keySet);
+    table._bindGroupResourceRefs.delete(refKey);
     let evicted = 0;
-    for (let i = 0; i < keysToEvict.length; i += 1) {
-      const cacheKey = keysToEvict[i];
+    for (const cacheKey of keySet) {
       const entry = table._bindGroupCache.get(cacheKey);
       if (entry !== undefined && evictBindGroupEntryOnTable(table, cacheKey, entry, 'stale')) {
         evicted += 1;
@@ -938,7 +1048,7 @@
     if (handle === null || handle === undefined) {
       return 0;
     }
-    const bucket = normalizeGenerationBucket(kind);
+    const bucket = normalizeGenerationBucketFast(kind);
     if (bucket === null) {
       return 0;
     }
@@ -947,7 +1057,7 @@
       evicted += invalidateBindGroupsForBucketHandleOnTable(table, 'textureView', handle);
       const childViews = table._textureChildViews.get(handle);
       if (childViews !== undefined) {
-        for (const childViewId of Array.from(childViews)) {
+        for (const childViewId of childViews) {
           if (childViewId !== handle) {
             evicted += invalidateBindGroupsForBucketHandleOnTable(table, 'textureView', childViewId);
           }
@@ -1003,14 +1113,28 @@
     return true;
   }
 
+  function hasStampLinear(stamps, bucket, handle) {
+    for (let i = 0; i < stamps.length; i += 1) {
+      const s = stamps[i];
+      if (s.kind === bucket && s.handle === handle) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function appendStampOnTable(table, stamps, seenKeys, kind, handle, generation, directResources) {
-    const bucket = normalizeGenerationBucket(kind);
+    const bucket = normalizeGenerationBucketFast(kind);
     if (bucket === null || handle === null || handle === undefined) {
       return;
     }
-    const refKey = resourceRefKey(bucket, handle);
-    if (!seenKeys.has(refKey)) {
-      seenKeys.add(refKey);
+    if (seenKeys !== null && seenKeys !== undefined) {
+      const refKey = resourceRefKey(bucket, handle);
+      if (!seenKeys.has(refKey)) {
+        seenKeys.add(refKey);
+        stamps.push({ kind: bucket, handle, generation });
+      }
+    } else if (!hasStampLinear(stamps, bucket, handle)) {
       stamps.push({ kind: bucket, handle, generation });
     }
     if (directResources) {
@@ -1034,10 +1158,19 @@
     if (bucket === 'textureView') {
       const parentTexId = table._textureViewParents.get(handle);
       if (parentTexId !== undefined) {
-        const parentKey = resourceRefKey('texture', parentTexId);
-        if (!seenKeys.has(parentKey)) {
+        if (seenKeys !== null && seenKeys !== undefined) {
+          const parentKey = resourceRefKey('texture', parentTexId);
+          if (!seenKeys.has(parentKey)) {
+            const parentGen = table._liveResourceGenerations.texture.get(parentTexId) || 0;
+            seenKeys.add(parentKey);
+            stamps.push({ kind: 'texture', handle: parentTexId, generation: parentGen });
+            if (directResources) {
+              const parentTex = table.textures.get(parentTexId);
+              if (parentTex) directResources.push(parentTex);
+            }
+          }
+        } else if (!hasStampLinear(stamps, 'texture', parentTexId)) {
           const parentGen = table._liveResourceGenerations.texture.get(parentTexId) || 0;
-          seenKeys.add(parentKey);
           stamps.push({ kind: 'texture', handle: parentTexId, generation: parentGen });
           if (directResources) {
             const parentTex = table.textures.get(parentTexId);
@@ -1050,13 +1183,12 @@
 
   function normalizeBindGroupStampsOnTable(table, resourceRefs, requireLive) {
     const stamps = [];
-    const seenKeys = new Set();
     const directResources = [];
-    const slotIndices = [];
-
-    if (!Array.isArray(resourceRefs)) {
+    if (!Array.isArray(resourceRefs) || resourceRefs.length === 0) {
       return { ok: true, stamps, directResources, slotSnapshot: null };
     }
+    const seenKeys = resourceRefs.length > 16 ? new Set() : null;
+    const slotIndices = [];
 
     for (let i = 0; i < resourceRefs.length; i += 1) {
       const ref = resourceRefs[i];
@@ -1064,7 +1196,7 @@
         continue;
       }
       if (Array.isArray(ref)) {
-        const bucket = normalizeGenerationBucket(ref[0]);
+        const bucket = normalizeGenerationBucketFast(ref[0]);
         const handle = ref[1];
         if (bucket === null || typeof handle !== 'number') {
           continue;
@@ -1108,7 +1240,7 @@
               }
             }
           } else if (slotEntry.handle !== null) {
-            const bucket = normalizeGenerationBucket(slotEntry.kind);
+            const bucket = normalizeGenerationBucketFast(slotEntry.kind);
             if (bucket !== null) {
               const liveGen = table._liveResourceGenerations[bucket].get(slotEntry.handle);
               if (requireLive && liveGen === undefined) {
@@ -1150,7 +1282,7 @@
               : ref.id !== undefined
                 ? ref.id
                 : ref.resourceId;
-          const bucket = normalizeGenerationBucket(ref.kind);
+          const bucket = normalizeGenerationBucketFast(ref.kind);
           if (bucket !== null && typeof handle === 'number') {
             const explicitGen = typeof ref.generation === 'number' ? ref.generation : undefined;
             const liveGen = table._liveResourceGenerations[bucket].get(handle);
@@ -1253,6 +1385,7 @@
       evicted: false,
     };
     table._bindGroupCache.set(cacheKey, entry);
+    table._bindGroupMruKey = cacheKey;
     addBindGroupResourceRefsOnTable(table, cacheKey, stamps);
     return entry;
   }
@@ -1294,10 +1427,7 @@
       table._bindGroupMisses += 1;
       return undefined;
     }
-    if (table._bindGroupCache.size > 1) {
-      table._bindGroupCache.delete(cacheKey);
-      table._bindGroupCache.set(cacheKey, entry);
-    }
+    touchBindGroupLruOnTable(table, cacheKey, entry);
     table._bindGroupHits += 1;
     return entry.bindGroup;
   }
@@ -1359,7 +1489,15 @@
       }
     }
     table._bindGroupCache.clear();
+    table._bindGroupMruKey = null;
     table._bindGroupResourceRefs.clear();
+    if (table._bindGroupRefsByBucket) {
+      table._bindGroupRefsByBucket.buffer.clear();
+      table._bindGroupRefsByBucket.texture.clear();
+      table._bindGroupRefsByBucket.textureView.clear();
+      table._bindGroupRefsByBucket.sampler.clear();
+      table._bindGroupRefsByBucket.shaderModule.clear();
+    }
     return count;
   }
 
@@ -1405,7 +1543,7 @@
     }
     const gpuEntries = [];
     const stamps = [];
-    const seenKeys = new Set();
+    const seenKeys = sorted.length > 16 ? new Set() : null;
     const directResources = [];
     const slotIndices = [];
     const keyParts = [];
@@ -1437,7 +1575,7 @@
         slotIndices.push(slotIdx);
         directResources.push(resolvedObj);
         if (slotEntry.handle !== null) {
-          const bucket = normalizeGenerationBucket(slotEntry.kind);
+          const bucket = normalizeGenerationBucketFast(slotEntry.kind);
           if (bucket !== null) {
             const liveGen = table._liveResourceGenerations[bucket].get(slotEntry.handle);
             if (liveGen === undefined) {
@@ -1483,7 +1621,7 @@
             : item.id !== undefined
               ? item.id
               : item.resourceId;
-        const bucket = normalizeGenerationBucket(item.kind);
+        const bucket = normalizeGenerationBucketFast(item.kind);
         if (bucket === null || typeof handle !== 'number') {
           return { ok: false, reason: 'invalid_handle_entry', id: handle };
         }
@@ -2115,10 +2253,7 @@
         evictBindGroupEntryOnTable(table, slot.cacheKey, entry, 'stale');
         return null;
       }
-      if (table._bindGroupCache.size > 1) {
-        table._bindGroupCache.delete(entry.key);
-        table._bindGroupCache.set(entry.key, entry);
-      }
+      touchBindGroupLruOnTable(table, entry.key, entry);
       table._zeroAllocKeyHits += 1;
       table._bindGroupHits += 1;
       return entry.bindGroup;
@@ -2238,10 +2373,7 @@
       const existing = table._bindGroupCache.get(explicitKey);
       if (existing !== undefined) {
         if (isBindGroupEntryValidOnTable(table, existing)) {
-          if (table._bindGroupCache.size > 1) {
-            table._bindGroupCache.delete(explicitKey);
-            table._bindGroupCache.set(explicitKey, existing);
-          }
+          touchBindGroupLruOnTable(table, explicitKey, existing);
           table._bindGroupHits += 1;
           return existing.bindGroup;
         }
@@ -2296,10 +2428,7 @@
         const existing = table._bindGroupCache.get(cacheKey);
         if (existing !== undefined) {
           if (isBindGroupEntryValidOnTable(table, existing)) {
-            if (table._bindGroupCache.size > 1) {
-              table._bindGroupCache.delete(cacheKey);
-              table._bindGroupCache.set(cacheKey, existing);
-            }
+            touchBindGroupLruOnTable(table, cacheKey, existing);
             if (fastProbeCount >= 0 && table._probeEpoch === fastProbeEpoch) {
               insertFastBindGroupEntryOnTable(table, existing, fastProbeLayoutId, fastProbeCount);
             }
@@ -2320,10 +2449,6 @@
     table._bindGroupMisses += 1;
 
     const stamps = resolved ? resolved.stamps : [];
-    const seenKeys = new Set();
-    for (let i = 0; i < stamps.length; i += 1) {
-      seenKeys.add(resourceRefKey(stamps[i].kind, stamps[i].handle));
-    }
     const directResources = resolved ? resolved.directResources : [];
     let slotSnapshot = resolved ? resolved.slotSnapshot : null;
 
@@ -2337,11 +2462,23 @@
         );
         return null;
       }
+      const useSeenSet = stamps.length + extra.stamps.length > 16;
+      let seenKeys = null;
+      if (useSeenSet) {
+        seenKeys = new Set();
+        for (let i = 0; i < stamps.length; i += 1) {
+          seenKeys.add(resourceRefKey(stamps[i].kind, stamps[i].handle));
+        }
+      }
       for (let i = 0; i < extra.stamps.length; i += 1) {
         const s = extra.stamps[i];
-        const rk = resourceRefKey(s.kind, s.handle);
-        if (!seenKeys.has(rk)) {
-          seenKeys.add(rk);
+        if (seenKeys !== null) {
+          const rk = resourceRefKey(s.kind, s.handle);
+          if (!seenKeys.has(rk)) {
+            seenKeys.add(rk);
+            stamps.push(s);
+          }
+        } else if (!hasStampLinear(stamps, s.kind, s.handle)) {
           stamps.push(s);
         }
       }
@@ -2395,6 +2532,94 @@
     return bindGroup;
   }
 
+  /**
+   * Cleanly flush deferred destroys, clear cached bind groups and fast-probe slots,
+   * clear active slots and live generation/lineage maps, and release write scratch
+   * while preserving monotonic generation counters so stale handles never alias.
+   *
+   * @param {object} table
+   * @returns {{ destroyedDeferred: number, clearedBindGroups: number, releasedScratchBytes: number }}
+   */
+  function resetLruAndLifecycleStateOnTable(table) {
+    table._inFrame = false;
+    const destroyedDeferred = flushDeferredDestroysOnTable(table);
+    const clearedBindGroups = clearBindGroupsOnTable(table);
+    const releasedScratchBytes = trimWriteScratchOnTable(table);
+
+    if (Array.isArray(table._fastSlots)) {
+      table._fastSlots.length = 0;
+    }
+    if (table._overflowSlots) {
+      table._overflowSlots.clear();
+    }
+    table._activeSlots = 0;
+    table._tableVersion += 1;
+
+    if (table._resourceSlotRefs) {
+      table._resourceSlotRefs.buffer.clear();
+      table._resourceSlotRefs.texture.clear();
+      table._resourceSlotRefs.sampler.clear();
+      table._resourceSlotRefs.shaderModule.clear();
+      table._resourceSlotRefs.generic.clear();
+    }
+    if (table._liveResourceGenerations) {
+      table._liveResourceGenerations.buffer.clear();
+      table._liveResourceGenerations.texture.clear();
+      table._liveResourceGenerations.textureView.clear();
+      table._liveResourceGenerations.sampler.clear();
+      table._liveResourceGenerations.shaderModule.clear();
+    }
+    if (table._textureViewParents) {
+      table._textureViewParents.clear();
+    }
+    if (table._textureChildViews) {
+      table._textureChildViews.clear();
+    }
+    if (table._primitiveLayoutIds) {
+      table._primitiveLayoutIds.clear();
+    }
+    table._liveBufferBytes = 0;
+    table._liveTextureBytes = 0;
+    table._probeEpoch = (table._probeEpoch + 1) >>> 0;
+
+    return { destroyedDeferred, clearedBindGroups, releasedScratchBytes };
+  }
+
+  /**
+   * Full teardown helper for standalone LRU/lifecycle state objects: flushes all
+   * deferred destroys, resets caches/maps, and releases device/warning references.
+   *
+   * @param {object} table
+   * @returns {{ destroyedDeferred: number, clearedBindGroups: number, releasedScratchBytes: number }}
+   */
+  function destroyLruAndLifecycleStateOnTable(table) {
+    const res = resetLruAndLifecycleStateOnTable(table);
+    if (table._generationTombstones) {
+      table._generationTombstones.buffer.clear();
+      table._generationTombstones.texture.clear();
+      table._generationTombstones.textureView.clear();
+      table._generationTombstones.sampler.clear();
+      table._generationTombstones.shaderModule.clear();
+    }
+    if (table._resourceVersions) {
+      table._resourceVersions.buffer.clear();
+      table._resourceVersions.texture.clear();
+      table._resourceVersions.sampler.clear();
+      table._resourceVersions.shaderModule.clear();
+    }
+    if (table._fastBgSlots !== null) {
+      table._fastBgSlots.fill(null);
+    }
+    if (table.buffers) table.buffers.clear();
+    if (table.textures) table.textures.clear();
+    if (table.textureViews) table.textureViews.clear();
+    if (table.samplers) table.samplers.clear();
+    if (table.shaderModules) table.shaderModules.clear();
+    table.device = null;
+    table._onWarning = null;
+    return res;
+  }
+
   let exportsObj;
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
@@ -2405,6 +2630,8 @@
       MAX_GENERATION_TOMBSTONES,
       initLruAndLifecycleState,
       createStandaloneLruState,
+      resetLruAndLifecycleStateOnTable,
+      destroyLruAndLifecycleStateOnTable,
       getResourceVersionBucket,
       getResourceVersionOnTable,
       bumpResourceVersionOnTable,
@@ -2466,6 +2693,8 @@
       MAX_GENERATION_TOMBSTONES,
       initLruAndLifecycleState,
       createStandaloneLruState,
+      resetLruAndLifecycleStateOnTable,
+      destroyLruAndLifecycleStateOnTable,
       getResourceVersionBucket,
       getResourceVersionOnTable,
       bumpResourceVersionOnTable,

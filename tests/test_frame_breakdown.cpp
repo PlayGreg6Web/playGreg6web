@@ -175,6 +175,30 @@ void test_executor_split_and_gpu_time() {
                  "\"gpu_measured_submits\": 3.000") != std::string::npos);
 }
 
+void test_clear_reuse_and_window_cap() {
+    FrameBreakdown b;
+    FrameSample s = sample(1, 0, 0, 0);
+    b.add(1000000u, 5, s, 0);
+    for (size_t w = 0; w < FrameBreakdown::kMaxWindows + 5; ++w) {
+        s.thread_cpu_ns += 1000000u;
+        b.add(10000000u, 5, s, static_cast<uint64_t>(w) * FrameBreakdown::kWindowMs + 100u);
+    }
+    CHECK(b.windows().size() == FrameBreakdown::kMaxWindows);
+    const std::string j = b.to_json();
+    CHECK(j.find("\"windows_dropped\": 5") != std::string::npos);
+    const std::string pj = FrameBreakdown::phase_json("all", b.phase(FrameTimeStats::kAll));
+    CHECK(j.find(pj) != std::string::npos);
+
+    // clear() resets all accumulators and allows clean reuse without reallocating from scratch.
+    b.clear();
+    CHECK(b.windows().empty() && b.thread_switches() == 0 && b.phase(FrameTimeStats::kAll).frames == 0);
+    b.add(1000000u, 10, sample(7, 0, 0, 0), 0);
+    b.add(20000000u, 10, sample(7, 5, 10, 2), 500);
+    CHECK(b.phase(FrameTimeStats::kAll).frames == 1);
+    CHECK(b.windows().size() == 1 && b.windows()[0].all.frames == 1);
+    CHECK(b.to_json().find("\"wall_ms\": 20.000, \"present_thread_cpu_ms\": 5.000") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -187,6 +211,7 @@ int main() {
     test_breakdown_deltas_by_phase();
     test_thread_switch_rebases();
     test_executor_split_and_gpu_time();
+    test_clear_reuse_and_window_cap();
     if (g_failures == 0) std::printf("test_frame_breakdown: ok\n");
     return g_failures == 0 ? 0 : 1;
 }

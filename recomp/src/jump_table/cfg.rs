@@ -1,6 +1,7 @@
 //! CFG dominator-aware jump-table resolution and all-paths clobber verification.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::OnceLock;
 
 use iced_x86::{
     Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, OpAccess, Register,
@@ -21,12 +22,14 @@ const MAX_CFG_DOM_SUBGRAPH: usize = 512;
 
 /// Resolve the indirect jump at the end of `jmp_block` directly from discovery's global block map
 /// by extracting the bounded intra-function CFG reachable from `owner` and running
-/// [`resolve_in_cfg`]. Cuts the dominator chain at any block in `resume_targets`.
+/// [`resolve_in_cfg`]. Cuts the dominator chain at any block in `resume_targets` or `return_sites`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_in_subgraph(
     image: &CodeImage<'_>,
     blocks: &BTreeMap<u64, BasicBlock>,
     entries: &BTreeSet<u64>,
     resume_targets: &BTreeSet<u64>,
+    return_sites: &BTreeSet<u64>,
     owner: u64,
     jmp_block: u64,
     leaf: Option<(u64, u64)>,
@@ -62,11 +65,15 @@ pub(crate) fn resolve_in_subgraph(
     if !sub_blocks.contains_key(&jmp_block) {
         return None;
     }
-    let sub_resumes: BTreeSet<u64> = resume_targets
-        .iter()
-        .copied()
-        .filter(|va| sub_blocks.contains_key(va))
-        .collect();
+    let sub_resumes: BTreeSet<u64> = if resume_targets.is_empty() && return_sites.is_empty() {
+        BTreeSet::new()
+    } else {
+        sub_blocks
+            .keys()
+            .copied()
+            .filter(|va| resume_targets.contains(va) || return_sites.contains(va))
+            .collect()
+    };
     let func = Function {
         entry: owner,
         blocks: sub_blocks,
@@ -94,18 +101,44 @@ pub(crate) fn resolve_in_cfg(
     if last_jmp.is_invalid() || last_jmp.flow_control() != FlowControl::IndirectBranch {
         return None;
     }
+    if !func.blocks.contains_key(&func.entry) {
+        return None;
+    }
 
-    let dom_chain = func.dominator_chain(jmp_block);
+    let crate::cfg::DominatorInfo { rpo, idoms, preds } = func.compute_dominators_with_rpo();
+    let dom_chain = if jmp_block == func.entry {
+        vec![func.entry]
+    } else {
+        if !idoms.contains_key(&jmp_block) {
+            return None;
+        }
+        let mut chain = Vec::new();
+        let mut cur = jmp_block;
+        let mut steps = 0usize;
+        loop {
+            chain.push(cur);
+            if cur == func.entry {
+                break;
+            }
+            let &parent = idoms.get(&cur)?;
+            if parent == cur || steps >= idoms.len() {
+                return None;
+            }
+            cur = parent;
+            steps += 1;
+        }
+        chain.reverse();
+        chain
+    };
     if dom_chain.is_empty() {
         return None;
     }
-    let reachable: BTreeSet<u64> = func.reverse_postorder().into_iter().collect();
-    let preds = func.predecessors();
+    let reachable: HashSet<u64> = rpo.into_iter().collect();
 
     // Limit the dominating chain length and cut at any resume target (EH / longjmp can enter a
     // resume target directly, bypassing dominating guards above it).
     let mut start_idx = dom_chain.len().saturating_sub(MAX_CFG_DOM_BLOCKS);
-    let mut between_per_gap: Vec<BTreeSet<u64>> = Vec::with_capacity(dom_chain.len());
+    let mut between_per_gap: Vec<HashSet<u64>> = Vec::with_capacity(dom_chain.len());
     for i in 0..dom_chain.len().saturating_sub(1) {
         let dom = dom_chain[i];
         let next = dom_chain[i + 1];
@@ -135,9 +168,7 @@ pub(crate) fn resolve_in_cfg(
             owned.push((instr, if idx == last_instr { taken } else { None }));
         }
         if !is_last_dom && !between_per_gap[i].is_empty() {
-            for barrier in collect_clobber_barriers(func, &between_per_gap[i], &mut info) {
-                owned.push((barrier, None));
-            }
+            collect_clobber_barriers(func, &between_per_gap[i], &mut info, &mut owned);
         }
     }
 
@@ -158,9 +189,9 @@ fn blocks_between(
     dom: u64,
     target: u64,
     preds: &BTreeMap<u64, Vec<u64>>,
-    reachable: &BTreeSet<u64>,
-) -> BTreeSet<u64> {
-    let mut between = BTreeSet::new();
+    reachable: &HashSet<u64>,
+) -> HashSet<u64> {
+    let mut between = HashSet::new();
     let mut queue = VecDeque::new();
     if let Some(target_preds) = preds.get(&target) {
         for &p in target_preds {
@@ -187,7 +218,7 @@ fn blocks_between(
 fn branch_direction(
     dom_block: &BasicBlock,
     target: u64,
-    between: &BTreeSet<u64>,
+    between: &HashSet<u64>,
     func: &Function,
 ) -> Option<bool> {
     if dom_block.terminator != Terminator::Branch {
@@ -218,7 +249,7 @@ fn branch_direction(
     }
 }
 
-/// All 16 64-bit general-purpose registers in deterministic order.
+/// All 16 64-bit general-purpose registers in deterministic order (`reg.number() == 0..16`).
 const ALL_GPR64: [Register; 16] = [
     Register::RAX,
     Register::RCX,
@@ -238,27 +269,71 @@ const ALL_GPR64: [Register; 16] = [
     Register::R15,
 ];
 
+/// Bitmask of Win64 volatile GPR64 registers (clobbered across calls).
+const WIN64_VOLATILE_MASK: u16 =
+    (1 << 0) | (1 << 1) | (1 << 2) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11);
+
+struct BarrierInstrs {
+    not_gpr: [Option<Instruction>; 16],
+    mem: Option<Instruction>,
+    flags: Option<Instruction>,
+}
+
+fn barrier_instrs() -> &'static BarrierInstrs {
+    static CACHE: OnceLock<BarrierInstrs> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut not_gpr = [None; 16];
+        for (i, reg) in ALL_GPR64.into_iter().enumerate() {
+            debug_assert_eq!(reg.number(), i);
+            debug_assert_eq!(
+                !is_win64_nonvolatile(reg),
+                (WIN64_VOLATILE_MASK & (1 << i)) != 0
+            );
+            let num = i as u8;
+            let rex = 0x48 | ((num >> 3) & 1);
+            let modrm = 0xd0 | (num & 7);
+            let bytes = [rex, 0xf7, modrm];
+            let instr = Decoder::with_ip(64, &bytes, 0, DecoderOptions::NONE).decode();
+            if !instr.is_invalid() {
+                not_gpr[i] = Some(instr);
+            }
+        }
+        // `mov byte ptr [rsp], 0`: writes memory without modifying any GPR or rflags.
+        const MEM_BARRIER: [u8; 4] = [0xc6, 0x04, 0x24, 0x00];
+        let mem_instr = Decoder::with_ip(64, &MEM_BARRIER, 0, DecoderOptions::NONE).decode();
+        // `stc`: modifies rflags without modifying any GPR or memory.
+        const FLAGS_BARRIER: [u8; 1] = [0xf9];
+        let flags_instr = Decoder::with_ip(64, &FLAGS_BARRIER, 0, DecoderOptions::NONE).decode();
+        BarrierInstrs {
+            not_gpr,
+            mem: (!mem_instr.is_invalid()).then_some(mem_instr),
+            flags: (!flags_instr.is_invalid()).then_some(flags_instr),
+        }
+    })
+}
+
 /// Synthesize opaque clobber-barrier instructions for every GPR, memory write, and flag
 /// modification performed by any block in `between`, so the backward slicer rejects any value,
 /// table base, or guard that ANY intervening path could clobber.
 fn collect_clobber_barriers(
     func: &Function,
-    between: &BTreeSet<u64>,
+    between: &HashSet<u64>,
     info: &mut InstructionInfoFactory,
-) -> Vec<Instruction> {
-    let mut clobbered_regs: BTreeSet<Register> = BTreeSet::new();
+    out: &mut Vec<(Instruction, Option<bool>)>,
+) {
+    let mut clobbered_mask: u16 = 0;
     let mut clobbers_memory = false;
     let mut clobbers_flags = false;
 
     for &va in between {
         let Some(block) = func.blocks.get(&va) else {
-            clobbered_regs.extend(ALL_GPR64);
+            clobbered_mask = u16::MAX;
             clobbers_memory = true;
             clobbers_flags = true;
             break;
         };
         if block.terminator == Terminator::Invalid {
-            clobbered_regs.extend(ALL_GPR64);
+            clobbered_mask = u16::MAX;
             clobbers_memory = true;
             clobbers_flags = true;
             break;
@@ -268,11 +343,7 @@ fn collect_clobber_barriers(
                 instr.flow_control(),
                 FlowControl::Call | FlowControl::IndirectCall
             ) {
-                for reg in ALL_GPR64 {
-                    if !is_win64_nonvolatile(reg) {
-                        clobbered_regs.insert(reg);
-                    }
-                }
+                clobbered_mask |= WIN64_VOLATILE_MASK;
                 clobbers_memory = true;
                 clobbers_flags = true;
                 continue;
@@ -288,19 +359,21 @@ fn collect_clobber_barriers(
                 ) {
                     let full = used.register().full_register();
                     if full.is_gpr64() {
-                        clobbered_regs.insert(full);
+                        clobbered_mask |= 1u16 << full.number();
                     }
                 }
             }
-            if ii.used_memory().iter().any(|m| {
-                matches!(
-                    m.access(),
-                    OpAccess::Write
-                        | OpAccess::CondWrite
-                        | OpAccess::ReadWrite
-                        | OpAccess::ReadCondWrite
-                )
-            }) {
+            if !clobbers_memory
+                && ii.used_memory().iter().any(|m| {
+                    matches!(
+                        m.access(),
+                        OpAccess::Write
+                            | OpAccess::CondWrite
+                            | OpAccess::ReadWrite
+                            | OpAccess::ReadCondWrite
+                    )
+                })
+            {
                 clobbers_memory = true;
             }
             if instr.rflags_modified() != 0 {
@@ -309,36 +382,19 @@ fn collect_clobber_barriers(
         }
     }
 
-    let mut barriers = Vec::with_capacity(
-        clobbered_regs.len() + usize::from(clobbers_memory) + usize::from(clobbers_flags),
-    );
-    for reg in clobbered_regs {
-        // `not r64`: writes only `reg` (`OpAccess::ReadWrite`), touches no memory or flags, and
-        // is opaque to every value/bound/alias rule in `Slicer`.
-        let num = reg.number() as u8;
-        let rex = 0x48 | ((num >> 3) & 1);
-        let modrm = 0xd0 | (num & 7);
-        let bytes = [rex, 0xf7, modrm];
-        let instr = Decoder::with_ip(64, &bytes, 0, DecoderOptions::NONE).decode();
-        if !instr.is_invalid() {
-            barriers.push(instr);
+    let cache = barrier_instrs();
+    let mut mask = clobbered_mask;
+    while mask != 0 {
+        let idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        if let Some(instr) = cache.not_gpr[idx] {
+            out.push((instr, None));
         }
     }
-    if clobbers_memory {
-        // `mov byte ptr [rsp], 0`: writes memory without modifying any GPR or rflags.
-        const MEM_BARRIER: [u8; 4] = [0xc6, 0x04, 0x24, 0x00];
-        let instr = Decoder::with_ip(64, &MEM_BARRIER, 0, DecoderOptions::NONE).decode();
-        if !instr.is_invalid() {
-            barriers.push(instr);
-        }
+    if clobbers_memory && let Some(instr) = cache.mem {
+        out.push((instr, None));
     }
-    if clobbers_flags {
-        // `stc`: modifies rflags without modifying any GPR or memory.
-        const FLAGS_BARRIER: [u8; 1] = [0xf9];
-        let instr = Decoder::with_ip(64, &FLAGS_BARRIER, 0, DecoderOptions::NONE).decode();
-        if !instr.is_invalid() {
-            barriers.push(instr);
-        }
+    if clobbers_flags && let Some(instr) = cache.flags {
+        out.push((instr, None));
     }
-    barriers
 }
