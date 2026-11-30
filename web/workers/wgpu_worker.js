@@ -7731,6 +7731,7 @@ function createWgpuWorkerHandler(options = {}) {
           ? globalThis.PlayGta6RenderState
           : null;
       if (!renderStateApi && typeof importScripts === 'function') {
+        importScripts('./bind_group_v2_fastpath.js');
         importScripts('./render_state_packets.js');
         renderStateApi =
           typeof globalThis !== 'undefined' && globalThis.PlayGta6RenderState

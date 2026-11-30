@@ -62,6 +62,7 @@
   const packetCodec = resolveSiblingModule('PlayGta6RenderPassPacketCodec', './render_pass_packet_codec.js') || {};
   const pipelineCodec = resolveSiblingModule('PlayGta6PipelinePacketCodec', './pipeline_packet_codec.js') || {};
   const bindGroupCodec = resolveSiblingModule('PlayGta6BindGroupPacketCodec', './bind_group_packet_codec.js') || {};
+  const bindGroupFastpath = resolveSiblingModule('PlayGta6BindGroupV2Fastpath', './bind_group_v2_fastpath.js') || null;
   const attachmentProxyMod = resolveSiblingModule('PlayGta6AttachmentProxyPlanner', './attachment_proxy_planner.js') || null;
 
   const {
@@ -164,6 +165,46 @@
   const decodeSetBindGroup2Packet = bindExtractedFn(packetCodec, 'PlayGta6RenderPassPacketCodec', 'decodeSetBindGroup2Packet');
   const decodeSampler2Packet = bindExtractedFn(packetCodec, 'PlayGta6RenderPassPacketCodec', 'decodeSampler2Packet');
   const decodeTextureViewDesc = bindExtractedFn(packetCodec, 'PlayGta6RenderPassPacketCodec', 'decodeTextureViewDesc');
+  const isMonomorphicTextureViewDesc =
+    packetCodec && typeof packetCodec.isMonomorphicTextureViewDesc === 'function'
+      ? packetCodec.isMonomorphicTextureViewDesc
+      : () => false;
+  const packTextureViewKeyFast =
+    bindGroupFastpath && typeof bindGroupFastpath.packTextureViewKey === 'function'
+      ? bindGroupFastpath.packTextureViewKey
+      : null;
+  const createTextureViewCacheRecordFast =
+    bindGroupFastpath && typeof bindGroupFastpath.createTextureViewCacheRecord === 'function'
+      ? bindGroupFastpath.createTextureViewCacheRecord
+      : (defaultView = null) => ({ defaultView, byKey: null });
+  const lookupTextureViewRecordFast =
+    bindGroupFastpath && typeof bindGroupFastpath.lookupTextureViewRecord === 'function'
+      ? bindGroupFastpath.lookupTextureViewRecord
+      : null;
+  const storeTextureViewRecordFast =
+    bindGroupFastpath && typeof bindGroupFastpath.storeTextureViewRecord === 'function'
+      ? bindGroupFastpath.storeTextureViewRecord
+      : null;
+  const clearDummyResourcesFast =
+    bindGroupFastpath && typeof bindGroupFastpath.clearDummyResources === 'function'
+      ? bindGroupFastpath.clearDummyResources
+      : (dummiesMap) => {
+          if (!dummiesMap) return 0;
+          for (const entry of dummiesMap.values()) {
+            if (entry && entry.texture && typeof entry.texture.destroy === 'function') {
+              try {
+                entry.texture.destroy();
+              } catch (_) {}
+            }
+            if (entry && entry.buffer && typeof entry.buffer.destroy === 'function') {
+              try {
+                entry.buffer.destroy();
+              } catch (_) {}
+            }
+          }
+          dummiesMap.clear();
+          return 0;
+        };
   const decodeBindGroupLayoutEntry = bindExtractedFn(packetCodec, 'PlayGta6RenderPassPacketCodec', 'decodeBindGroupLayoutEntry');
   const decodeCreateTexture2 = bindExtractedFn(packetCodec, 'PlayGta6RenderPassPacketCodec', 'decodeCreateTexture2');
   const decodeRenderPipelineKey = bindExtractedFn(packetCodec, 'PlayGta6RenderPassPacketCodec', 'decodeRenderPipelineKey');
@@ -396,6 +437,7 @@ class SetBlendConstantCommand {
     this.g = g;
     this.b = b;
     this.a = a;
+    this._color = { r, g, b, a };
   }
   run(ctl) {
     if (ctl.passKind !== 'render') return;
@@ -413,7 +455,12 @@ class SetBlendConstantCommand {
         h.telemetry.elidedBlendConstantSets += 1;
         return;
       }
-      ctl.pass.setBlendConstant({ r: this.r, g: this.g, b: this.b, a: this.a });
+      const bc = this._color;
+      bc.r = this.r;
+      bc.g = this.g;
+      bc.b = this.b;
+      bc.a = this.a;
+      ctl.pass.setBlendConstant(bc);
       ps.hasBlend = true;
       ps.bcR = this.r;
       ps.bcG = this.g;
@@ -421,7 +468,12 @@ class SetBlendConstantCommand {
       ps.bcA = this.a;
       return;
     }
-    ctl.pass.setBlendConstant({ r: this.r, g: this.g, b: this.b, a: this.a });
+    const bc = this._color;
+    bc.r = this.r;
+    bc.g = this.g;
+    bc.b = this.b;
+    bc.a = this.a;
+    ctl.pass.setBlendConstant(bc);
   }
 }
 
@@ -482,19 +534,20 @@ class SetBindGroup2Command {
         effectiveOffsets
       );
     }
+    const isElidablePass = ctl.passKind === 'render' || ctl.passKind === 'compute';
     if (
       h &&
-      ctl.passKind === 'render' &&
+      isElidablePass &&
       h.elideRedundantState &&
       !h._flushHasV1BindGroup &&
-      h._isPassBindGroupRedundant(ctl.pass, this.groupIndex, this.bindGroup, effectiveOffsets)
+      h._isPassBindGroupRedundant(ctl.pass, this.groupIndex, this.bindGroup, effectiveOffsets, ctl.passKind)
     ) {
       h.telemetry.elidedBindGroupSets += 1;
       return;
     }
     ctl.pass.setBindGroup(this.groupIndex, this.bindGroup, effectiveOffsets);
-    if (h && ctl.passKind === 'render') {
-      h._recordPassBindGroup(ctl.pass, this.groupIndex, this.bindGroup, effectiveOffsets);
+    if (h && isElidablePass) {
+      h._recordPassBindGroup(ctl.pass, this.groupIndex, this.bindGroup, effectiveOffsets, ctl.passKind);
     }
   }
 }
@@ -512,20 +565,21 @@ class RemappedSetBindGroupCommand {
   run(ctl) {
     if (!ctl.pass || !this.bindGroup) return;
     const h = this._handler;
+    const isElidablePass = ctl.passKind === 'render' || ctl.passKind === 'compute';
     if (
       h &&
-      ctl.passKind === 'render' &&
+      isElidablePass &&
       h.elideRedundantState &&
       h.elideRemappedBindGroups &&
       !h._flushHasV1BindGroup &&
-      h._isPassBindGroupRedundant(ctl.pass, 0, this.bindGroup, null)
+      h._isPassBindGroupRedundant(ctl.pass, 0, this.bindGroup, null, ctl.passKind)
     ) {
       h.telemetry.elidedBindGroupSets += 1;
       return;
     }
     ctl.pass.setBindGroup(0, this.bindGroup);
-    if (h && ctl.passKind === 'render') {
-      h._recordPassBindGroup(ctl.pass, 0, this.bindGroup, null);
+    if (h && isElidablePass) {
+      h._recordPassBindGroup(ctl.pass, 0, this.bindGroup, null, ctl.passKind);
     }
   }
 }
@@ -549,6 +603,14 @@ class BeginRenderPassCommand {
     this._rsPassOp = 'beginRenderPass';
     this._wgpuMeta = this;
     this._decoded = decoded || { colors: [], depthStencil: null };
+    if (!decoded) {
+      Object.defineProperty(this._decoded, '_monomorphicViews', {
+        value: true,
+        enumerable: false,
+        configurable: false,
+        writable: false,
+      });
+    }
     this._resolvers = resolvers || { colors: [], depthStencil: null };
     this._targetIsSwapchain = Boolean(targetAttachmentIsSwapchain);
     this._staticTargetSizeSlot = { width: 0, height: 0 };
@@ -710,12 +772,15 @@ class RenderStatePackets {
     this._textureViewWeakCache = new WeakMap();
     // W354: WeakMap<GPUPipeline, GPUBindGroupLayout> caches group-0 layout lookups on PresentX / auto-remap paths.
     this._pipelineBglCache = new WeakMap();
-    // W354: per-pass state-change filter (default enabled) to elide redundant WebGPU state calls within a pass.
+    // W354/#2419: per-pass state-change filter (default enabled, including remapped bind groups
+    // across both render and compute passes, reset cleanly on pass and pipeline-layout changes).
     this.elideRedundantState = options.elideRedundantState !== false;
-    this.elideRemappedBindGroups = options.elideRemappedBindGroups === true;
+    this.elideRemappedBindGroups = options.elideRemappedBindGroups !== false;
     this._flushHasV1BindGroup = false;
     this._passState = {
       pass: null,
+      passKind: null,
+      pipelineLayoutKey: null,
       hasViewport: false,
       vpX: 0,
       vpY: 0,
@@ -754,6 +819,68 @@ class RenderStatePackets {
       bgOverflow: null,
     };
     this._scratchSwapchainFormatDesc = { format: '' };
+    this._scratchBlendConstant = { r: 0, g: 0, b: 0, a: 0 };
+    this._remapFastIndex =
+      bindGroupFastpath && typeof bindGroupFastpath.RemapFastIndex === 'function'
+        ? new bindGroupFastpath.RemapFastIndex()
+        : null;
+    this._remapEntryPool =
+      bindGroupFastpath && typeof bindGroupFastpath.BindGroupEntryPool === 'function'
+        ? new bindGroupFastpath.BindGroupEntryPool()
+        : null;
+    this._v2BindGroupDedupCache =
+      bindGroupFastpath &&
+      typeof bindGroupFastpath.BindGroupV2DedupCache === 'function' &&
+      options.enableBindGroupV2Dedup !== false
+        ? new bindGroupFastpath.BindGroupV2DedupCache(options.v2BindGroupDedupLimit)
+        : null;
+    this._deviceBufferLimitsCache =
+      bindGroupFastpath && typeof bindGroupFastpath.createDeviceBufferLimitsCache === 'function'
+        ? bindGroupFastpath.createDeviceBufferLimitsCache()
+        : null;
+    this._lastCreateBindGroup2Meta = {
+      id: 0,
+      layoutId: 0,
+      hasCbv: false,
+      hasTexture: false,
+      hasSampler: false,
+    };
+    this._reuseRenderPassDescScratch = options.reuseRenderPassDescriptorScratch === true;
+    this._scratchRpColorAttachments = [];
+    this._scratchRpColorSlots = new Array(8);
+    this._scratchRpColorClearSlots = new Array(8);
+    for (let i = 0; i < 8; i += 1) {
+      this._scratchRpColorClearSlots[i] = { r: 0, g: 0, b: 0, a: 1 };
+      this._scratchRpColorSlots[i] = {
+        view: null,
+        loadOp: 'load',
+        storeOp: 'store',
+        clearValue: undefined,
+        depthSlice: undefined,
+      };
+    }
+    this._scratchRpDepthSlot = {
+      view: null,
+      depthReadOnly: undefined,
+      depthLoadOp: undefined,
+      depthStoreOp: undefined,
+      depthClearValue: undefined,
+      stencilReadOnly: undefined,
+      stencilLoadOp: undefined,
+      stencilStoreOp: undefined,
+      stencilClearValue: undefined,
+    };
+    this._scratchRpDescriptor = {
+      colorAttachments: this._scratchRpColorAttachments,
+      depthStencilAttachment: undefined,
+      timestampWrites: undefined,
+    };
+    Object.defineProperty(this._scratchRpDescriptor, '_isScratchPassDescriptor', {
+      value: true,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
     this._scratchAttViewDesc = {
       format: undefined,
       dimension: undefined,
@@ -966,9 +1093,40 @@ class RenderStatePackets {
     };
   }
 
-  _resetPassState(pass) {
+  _resetPassBindGroups(pass, passKind = null) {
+    const ps = this._passState;
+    if (pass !== undefined && (ps.pass !== pass || (passKind !== null && ps.passKind !== passKind))) {
+      return this._resetPassState(pass, passKind);
+    }
+    let mask = ps.bgMask;
+    while (mask !== 0) {
+      const bit = mask & -mask;
+      const slot = 31 - Math.clz32(bit);
+      mask ^= bit;
+      ps.bgGroups[slot] = null;
+      ps.bgHasOffsets[slot] = 0;
+      ps.bgOffsetsLen[slot] = 0;
+    }
+    ps.bgMask = 0;
+    if (ps.bgOverflow !== null && ps.bgOverflow.size > 0) {
+      ps.bgOverflow.clear();
+    }
+    return ps;
+  }
+
+  _onPassPipelineLayoutChange(pass, layoutKey, passKind = null) {
+    const ps = this._syncPassState(pass, passKind);
+    if (ps.pipelineLayoutKey !== null && ps.pipelineLayoutKey !== layoutKey) {
+      this._resetPassBindGroups(pass, passKind);
+    }
+    ps.pipelineLayoutKey = layoutKey;
+  }
+
+  _resetPassState(pass, passKind = null) {
     const ps = this._passState;
     ps.pass = pass;
+    ps.passKind = passKind;
+    ps.pipelineLayoutKey = null;
     ps.hasViewport = false;
     ps.hasScissor = false;
     ps.hasBlend = false;
@@ -989,16 +1147,20 @@ class RenderStatePackets {
     return ps;
   }
 
-  _syncPassState(pass) {
-    if (this._passState.pass !== pass) {
-      return this._resetPassState(pass);
+  _syncPassState(pass, passKind = null) {
+    const ps = this._passState;
+    if (ps.pass !== pass || (passKind !== null && ps.passKind !== null && ps.passKind !== passKind)) {
+      return this._resetPassState(pass, passKind);
     }
-    return this._passState;
+    if (passKind !== null && ps.passKind === null) {
+      ps.passKind = passKind;
+    }
+    return ps;
   }
 
-  _isPassBindGroupRedundant(pass, groupIndex, bindGroup, offsets) {
+  _isPassBindGroupRedundant(pass, groupIndex, bindGroup, offsets, passKind = null) {
     if (!bindGroup || bindGroup.destroyed === true) return false;
-    const ps = this._syncPassState(pass);
+    const ps = this._syncPassState(pass, passKind);
     const hasOff = offsets !== null && offsets !== undefined ? 1 : 0;
     const len = hasOff === 1 ? offsets.length : 0;
     if (groupIndex >= 0 && groupIndex < MAX_FAST_PASS_BG_SLOTS) {
@@ -1038,8 +1200,8 @@ class RenderStatePackets {
     return true;
   }
 
-  _recordPassBindGroup(pass, groupIndex, bindGroup, offsets) {
-    const ps = this._syncPassState(pass);
+  _recordPassBindGroup(pass, groupIndex, bindGroup, offsets, passKind = null) {
+    const ps = this._syncPassState(pass, passKind);
     const hasOff = offsets !== null && offsets !== undefined ? 1 : 0;
     const len = hasOff === 1 ? offsets.length : 0;
     if (groupIndex >= 0 && groupIndex < MAX_FAST_PASS_BG_SLOTS) {
@@ -1557,6 +1719,21 @@ class RenderStatePackets {
     this._scratchPresentXParams.pipeline = null;
     this._scratchPresentXResult.view = null;
     this._scratchPresentXResult.bindGroup = null;
+    if (this._scratchRpColorAttachments) this._scratchRpColorAttachments.length = 0;
+    if (this._scratchRpColorSlots) {
+      for (let i = 0; i < this._scratchRpColorSlots.length; i += 1) {
+        this._scratchRpColorSlots[i].view = null;
+        this._scratchRpColorSlots[i].clearValue = undefined;
+        this._scratchRpColorSlots[i].depthSlice = undefined;
+      }
+    }
+    if (this._scratchRpDepthSlot) {
+      this._scratchRpDepthSlot.view = null;
+    }
+    if (this._scratchRpDescriptor) {
+      this._scratchRpDescriptor.depthStencilAttachment = undefined;
+      this._scratchRpDescriptor.timestampWrites = undefined;
+    }
     if (this._vpCmdPool.length > MAX_FRAME_CMD_POOL) this._vpCmdPool.length = MAX_FRAME_CMD_POOL;
     if (this._scCmdPool.length > MAX_FRAME_CMD_POOL) this._scCmdPool.length = MAX_FRAME_CMD_POOL;
     if (this._bcCmdPool.length > MAX_FRAME_CMD_POOL) this._bcCmdPool.length = MAX_FRAME_CMD_POOL;
@@ -1613,7 +1790,7 @@ class RenderStatePackets {
       this._textureViewWeakCache = new WeakMap();
       this._pipelineBglCache = new WeakMap();
       this._textureViewOwners.clear();
-      this.dummies.clear();
+      clearDummyResourcesFast(this.dummies);
       this._interstageFsModules.clear();
       this._interstageCompatCache.clear();
       this._clearPaddedBufferCache();
@@ -1626,6 +1803,9 @@ class RenderStatePackets {
       this._pendingPassRenderArea = null;
       this.layoutsByContent.clear();
       this.remappedBindGroups.clear();
+      if (this._remapFastIndex) this._remapFastIndex.clear();
+      if (this._remapEntryPool) this._remapEntryPool.clear();
+      if (this._v2BindGroupDedupCache) this._v2BindGroupDedupCache.clear();
       this._lastRemappedBgKey = null;
       this._remappedBgByBindGroupId.clear();
       this._remappedBgByPipelineKey.clear();
@@ -1635,6 +1815,11 @@ class RenderStatePackets {
       this._resetPassState(null);
       this.device = liveDevice;
       this._cachedDeviceGeneration = liveGen;
+      if (this._deviceBufferLimitsCache) {
+        this._deviceBufferLimitsCache.device = null;
+        this._deviceBufferLimitsCache.deviceGeneration = -1;
+        this._deviceBufferLimitsCache.limitsRef = null;
+      }
       return true;
     }
     return false;
@@ -1767,11 +1952,14 @@ class RenderStatePackets {
     this._pipelineBglCache = new WeakMap();
     this._textureViewOwners.clear();
     this.remappedBindGroups.clear();
+    if (this._remapFastIndex) this._remapFastIndex.clear();
+    if (this._remapEntryPool) this._remapEntryPool.clear();
+    if (this._v2BindGroupDedupCache) this._v2BindGroupDedupCache.clear();
     this._lastRemappedBgKey = null;
     this._remappedBgByBindGroupId.clear();
     this._remappedBgByPipelineKey.clear();
     this._releaseFramePools();
-    this.dummies.clear();
+    clearDummyResourcesFast(this.dummies);
     this._interstageFsModules.clear();
     this._interstageCompatCache.clear();
     this._clearPaddedBufferCache();
@@ -1788,6 +1976,11 @@ class RenderStatePackets {
     this._activePassTargetSize = null;
     this._lastPassReferenceSize = null;
     this._resetPassState(null);
+    if (this._deviceBufferLimitsCache) {
+      this._deviceBufferLimitsCache.device = null;
+      this._deviceBufferLimitsCache.deviceGeneration = -1;
+      this._deviceBufferLimitsCache.limitsRef = null;
+    }
   }
 
   destroy() {
@@ -1843,6 +2036,9 @@ class RenderStatePackets {
     this._invalidateRemappedBindGroupsForPipeline(id, true);
     this._invalidateRemappedBindGroupsForPipeline(id, false);
     this._invalidateRemappedBindGroupsForBindGroup(id);
+    if (this._v2BindGroupDedupCache) {
+      this._v2BindGroupDedupCache.invalidateResource(id);
+    }
     this.invalidatePaddedBuffersForSource(id);
     const wasTrackedTexture =
       this.textureMeta.has(id) ||
@@ -2841,6 +3037,9 @@ class RenderStatePackets {
       depthOrArrayLayers: sanitized.descriptor.size.depthOrArrayLayers,
       viewFormats: sanitized.descriptor.viewFormats || null,
     });
+    if (this._v2BindGroupDedupCache) {
+      this._v2BindGroupDedupCache.invalidateResource(id);
+    }
     this.telemetry.texture2Count += 1;
     return true;
   }
@@ -3042,7 +3241,7 @@ class RenderStatePackets {
       }
       if (defaultView && typeof defaultView === 'object') {
         if (!defaultRecord) {
-          this._textureViewWeakCache.set(texture, { defaultView, byKey: null });
+          this._textureViewWeakCache.set(texture, createTextureViewCacheRecordFast(defaultView));
         } else {
           defaultRecord.defaultView = defaultView;
         }
@@ -3306,7 +3505,9 @@ class RenderStatePackets {
       this.telemetry.textureViewCacheMisses += 1;
       let view;
       try {
-        view = hasDesc ? texture.createView(desc) : texture.createView();
+        view = hasDesc
+          ? texture.createView(isMonomorphicTextureViewDesc(desc) ? EMPTY_TEXTURE_VIEW_DESC : desc)
+          : texture.createView();
       } catch (err) {
         if (textureIdForError) {
           this._packetError = `texture ${textureIdForError} createView: ${String(
@@ -3317,7 +3518,7 @@ class RenderStatePackets {
       }
       if (view && typeof view === 'object') {
         if (!record) {
-          this._textureViewWeakCache.set(texture, { defaultView: view, byKey: null });
+          this._textureViewWeakCache.set(texture, createTextureViewCacheRecordFast(view));
         } else {
           record.defaultView = view;
         }
@@ -3325,21 +3526,37 @@ class RenderStatePackets {
       return view;
     }
 
-    const key = `${effFormat}|${effDim}|${effAspect}|${bMip}|${mCnt}|${bLay}|${lCnt}`;
-    if (record && record.byKey !== null) {
-      const cached = record.byKey.get(key);
-      if (cached) {
-        if (cached.destroyed !== true) {
-          this.telemetry.textureViewCacheHits += 1;
-          return cached;
+    const packedKey = packTextureViewKeyFast
+      ? packTextureViewKeyFast(effFormat, effDim, effAspect, bMip, mCnt, bLay, lCnt)
+      : -1;
+    const fallbackKey =
+      packedKey < 0 ? `${effFormat}|${effDim}|${effAspect}|${bMip}|${mCnt}|${bLay}|${lCnt}` : '';
+    if (record) {
+      let cached = null;
+      if (lookupTextureViewRecordFast) {
+        cached = lookupTextureViewRecordFast(record, packedKey, fallbackKey);
+      } else if (record.byKey !== null) {
+        cached = record.byKey.get(fallbackKey) || null;
+        if (cached && cached.destroyed === true) {
+          record.byKey.delete(fallbackKey);
+          cached = null;
         }
-        record.byKey.delete(key);
+      }
+      if (cached) {
+        this.telemetry.textureViewCacheHits += 1;
+        return cached;
       }
     }
 
     this.telemetry.textureViewCacheMisses += 1;
     let createDesc;
-    if (!modified && hasDesc && desc !== this._scratchAttViewDesc && desc !== this._scratchSwapchainFormatDesc) {
+    if (
+      !modified &&
+      hasDesc &&
+      desc !== this._scratchAttViewDesc &&
+      desc !== this._scratchSwapchainFormatDesc &&
+      !isMonomorphicTextureViewDesc(desc)
+    ) {
       createDesc = desc;
     } else if (!modified && desc === this._scratchSwapchainFormatDesc) {
       createDesc = { format: desc.format };
@@ -3368,9 +3585,11 @@ class RenderStatePackets {
     }
     if (textureView && typeof textureView === 'object') {
       if (!record) {
-        const byKey = new Map();
-        byKey.set(key, textureView);
-        this._textureViewWeakCache.set(texture, { defaultView: null, byKey });
+        record = createTextureViewCacheRecordFast(null);
+        this._textureViewWeakCache.set(texture, record);
+      }
+      if (storeTextureViewRecordFast) {
+        storeTextureViewRecordFast(record, packedKey, fallbackKey, textureView, MAX_VIEWS_PER_TEXTURE);
       } else {
         if (record.byKey === null) {
           record.byKey = new Map();
@@ -3378,7 +3597,7 @@ class RenderStatePackets {
           const oldestKey = record.byKey.keys().next().value;
           record.byKey.delete(oldestKey);
         }
-        record.byKey.set(key, textureView);
+        record.byKey.set(fallbackKey, textureView);
       }
     }
     return textureView;
@@ -3599,7 +3818,22 @@ class RenderStatePackets {
     colorSampleCounts.length = colorCount;
     colorFormats.length = colorCount;
     const colorSizeSlots = this._scratchColorSizeSlots;
-    const colorAttachments = new Array(colorCount);
+    const canReuseScratchDesc =
+      colorCount <= 8 &&
+      (this._reuseRenderPassDescScratch ||
+        Boolean(
+          ctl &&
+            ctl.encoder &&
+            ((typeof GPUCommandEncoder !== 'undefined' && ctl.encoder instanceof GPUCommandEncoder) ||
+              ctl.encoder._noRetainPassDescriptor === true)
+        ));
+    let colorAttachments;
+    if (canReuseScratchDesc) {
+      colorAttachments = this._scratchRpColorAttachments;
+      colorAttachments.length = colorCount;
+    } else {
+      colorAttachments = new Array(colorCount);
+    }
     for (let i = 0; i < colorCount; i += 1) {
       const c = decoded.colors[i];
       if (!c) {
@@ -3649,18 +3883,37 @@ class RenderStatePackets {
         : (c.view && c.view.format) || (full ? full.format : null);
       const loadOp = c.loadOp === 'clear' || c.loadOp === 'load' ? c.loadOp : 'load';
       const storeOp = c.storeOp === 'discard' || c.storeOp === 'store' ? c.storeOp : 'store';
-      const attachment = {
-        view: this._resolveAttachmentEntry(resolvers.colors[i], ctl),
-        loadOp,
-        storeOp,
-      };
-      if (loadOp === 'clear') {
-        attachment.clearValue = {
-          r: finiteOr(c.clearValue && c.clearValue.r, 0) || 0,
-          g: finiteOr(c.clearValue && c.clearValue.g, 0) || 0,
-          b: finiteOr(c.clearValue && c.clearValue.b, 0) || 0,
-          a: finiteOr(c.clearValue && c.clearValue.a, 1) || 0,
+      let attachment;
+      if (canReuseScratchDesc) {
+        attachment = this._scratchRpColorSlots[i];
+        attachment.view = this._resolveAttachmentEntry(resolvers.colors[i], ctl);
+        attachment.loadOp = loadOp;
+        attachment.storeOp = storeOp;
+        if (loadOp === 'clear') {
+          const cv = this._scratchRpColorClearSlots[i];
+          cv.r = finiteOr(c.clearValue && c.clearValue.r, 0) || 0;
+          cv.g = finiteOr(c.clearValue && c.clearValue.g, 0) || 0;
+          cv.b = finiteOr(c.clearValue && c.clearValue.b, 0) || 0;
+          cv.a = finiteOr(c.clearValue && c.clearValue.a, 1) || 0;
+          attachment.clearValue = cv;
+        } else {
+          attachment.clearValue = undefined;
+        }
+        attachment.depthSlice = undefined;
+      } else {
+        attachment = {
+          view: this._resolveAttachmentEntry(resolvers.colors[i], ctl),
+          loadOp,
+          storeOp,
         };
+        if (loadOp === 'clear') {
+          attachment.clearValue = {
+            r: finiteOr(c.clearValue && c.clearValue.r, 0) || 0,
+            g: finiteOr(c.clearValue && c.clearValue.g, 0) || 0,
+            b: finiteOr(c.clearValue && c.clearValue.b, 0) || 0,
+            a: finiteOr(c.clearValue && c.clearValue.a, 1) || 0,
+          };
+        }
       }
       // WebGPU requires depthSlice on 3D color attachments.
       if (!isSwap && full && full.dimension === '3d') {
@@ -3677,7 +3930,15 @@ class RenderStatePackets {
       }
       colorAttachments[i] = attachment;
     }
-    const descriptor = { colorAttachments };
+    let descriptor;
+    if (canReuseScratchDesc) {
+      descriptor = this._scratchRpDescriptor;
+      descriptor.colorAttachments = colorAttachments;
+      descriptor.depthStencilAttachment = undefined;
+      descriptor.timestampWrites = undefined;
+    } else {
+      descriptor = { colorAttachments };
+    }
     const d = decoded.depthStencil;
     let depthStencilSize = null;
     let depthSampleCount = null;
@@ -3689,7 +3950,21 @@ class RenderStatePackets {
       depthUsage = dsFull.usage;
       depthSampleCount = dsFull.sampleCount;
       depthStencilSize = this._textureAttachmentSize(d.textureId, d.view, this._scratchDepthSizeSlot);
-      const ds = { view: this._resolveAttachmentEntry(resolvers.depthStencil, ctl) };
+      let ds;
+      if (canReuseScratchDesc) {
+        ds = this._scratchRpDepthSlot;
+        ds.view = this._resolveAttachmentEntry(resolvers.depthStencil, ctl);
+        ds.depthReadOnly = undefined;
+        ds.depthLoadOp = undefined;
+        ds.depthStoreOp = undefined;
+        ds.depthClearValue = undefined;
+        ds.stencilReadOnly = undefined;
+        ds.stencilLoadOp = undefined;
+        ds.stencilStoreOp = undefined;
+        ds.stencilClearValue = undefined;
+      } else {
+        ds = { view: this._resolveAttachmentEntry(resolvers.depthStencil, ctl) };
+      }
       const hasDepth = depthFormat ? hasDepthAspect(depthFormat) : null;
       const hasStencil = depthFormat ? hasStencilAspect(depthFormat) : null;
 
