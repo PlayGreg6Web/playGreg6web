@@ -34,13 +34,13 @@ HARD_STOPS = Path(__file__).resolve().parent.parent / "docs" / "HARD_STOPS.md"
 RECOMP = "cargo run -p playgta6-recomp --release --"
 _UNIMPL_NEEDLE = "com bridge: unimplemented "
 _HOST_PATH_RE = re.compile(
-    r"(?:[A-Za-z]:[\\/]|\\\\[^\\\s]+\\|/(?:Users|home)/[^/\s]+)[^\s\"'|,;)]*"
+    r"(?:[A-Za-z]:[\\/]|\\\\[^\\\s]+\\|/(?:Users|home|tmp|var|private)/[^/\s]+)[^\s\"'|,;)]*"
 )
 
 
 def _sanitize_text(text: str) -> str:
     """Strip local host paths and usernames from diagnostic outputs."""
-    if "\\" in text or ":/" in text or "/Users/" in text or "/home/" in text:
+    if "\\" in text or ":/" in text or any(p in text for p in ("/Users/", "/home/", "/tmp/", "/var/", "/private/")):
         return _HOST_PATH_RE.sub("<path>", text)
     return text
 
