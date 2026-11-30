@@ -191,22 +191,34 @@ std::string prewarm_host_report_json() {
     const PrewarmProgress p = pipeline_prewarm().progress();
     const PrewarmUse u = pipeline_prewarm().use_stats();
     const PrewarmDiagnostics d = pipeline_prewarm().diagnostics();
-    char buf[1408];
+    char buf[1664];
     std::snprintf(buf, sizeof(buf),
                   "{\"queued_total\": %u, \"prewarmed\": %u, \"hit_before_use\": %u, \"wasted\": %u, \"failed\": %u, "
                   "\"skipped\": %u, \"observed\": %u, \"pipelines_prewarmed\": %u, "
                   "\"pipelines_hit_before_use\": %u, \"pipelines_wasted\": %u, \"build_ms\": %llu, "
                   "\"longest_build_ms\": %llu, \"races_lost\": %u, \"retired_queued\": %u, \"pack_skipped\": %u, "
                   "\"priority_queued\": %u, \"layout_rebuilds\": %u, \"yield_ms\": %llu, "
-                  "\"unrecorded_no_key\": %u, \"unrecorded_layout\": %u, \"kept_unreached\": %u, \"busy_builds\": %u}",
+                  "\"unrecorded_no_key\": %u, \"unrecorded_layout\": %u, \"kept_unreached\": %u, \"busy_builds\": %u, "
+                  "\"no_key_causes\": {\"no_module\": %u, \"mesh_draw\": %u, \"runtime\": %u}",
                   p.total, u.prewarmed, u.hit, u.wasted, p.failed, p.skipped, p.observed, u.pipelines_prewarmed,
                   u.pipelines_hit, u.pipelines_wasted,
                   static_cast<unsigned long long>(p.total_ns / 1000000),
                   static_cast<unsigned long long>(p.longest_ns / 1000000),
                   d.races_lost, d.retired_queued, d.pack_skipped, d.priority_queued, d.layout_rebuilds,
                   static_cast<unsigned long long>(g_yield_ns.load() / 1000000), d.unrecorded_no_key,
-                  d.unrecorded_layout, d.kept_unreached, g_busy_builds.load());
-    return buf;
+                  d.unrecorded_layout, d.kept_unreached, g_busy_builds.load(), d.no_key_by_cause[0], d.no_key_by_cause[1],
+                  d.no_key_by_cause[2]);
+    std::string json = buf;
+    json += ", \"no_key_identities\": [";
+    bool first = true;
+    for (const uint64_t id : pipeline_prewarm().no_key_identities()) {
+        char hex[24];
+        std::snprintf(hex, sizeof(hex), "%s\"0x%016llx\"", first ? "" : ", ", static_cast<unsigned long long>(id));
+        json += hex;
+        first = false;
+    }
+    json += "]}";
+    return json;
 }
 
 std::string pipeline_pending_report_json() {

@@ -46,6 +46,7 @@ inline constexpr uint32_t kPrewarmKindCompute = 1;
 inline constexpr size_t kPrewarmListHeaderBytes = 16;
 inline constexpr size_t kPrewarmListEntryBytes = 24;
 inline constexpr uint32_t kPrewarmMaxEntries = 1u << 20;
+inline constexpr size_t kNoKeyIdentities = 16;  // distinct no-key shader identities the report names
 inline constexpr uint32_t kPrewarmMaxDetailBytes = 1u << 20;  // per entry
 inline constexpr uint32_t kPrewarmListVersionModules = 1;
 inline constexpr uint32_t kPrewarmListVersionPipelines = 2;
@@ -97,6 +98,7 @@ struct PrewarmDiagnostics {
     uint32_t priority_queued = 0;      // entries enqueued or promoted into the priority lane
     uint32_t unrecorded_no_key = 0;    // title pipelines left out of the warm list: a stage is not a pack module
     uint32_t unrecorded_layout = 0;    // ... : the layout cannot be replayed (runtime-owned group, missing join)
+    uint32_t no_key_by_cause[3] = {};  // unrecorded_no_key by PrewarmNoKey: no module, mesh draw stage, other runtime stage
     uint32_t kept_unreached = 0;       // warm-list entries of earlier runs this run never reached, kept by save
     uint32_t builds_completed = 0;     // complete() calls (ok or failed)
     uint64_t avg_build_ns = 0;         // total_ns / builds_completed (0 when none)
@@ -108,6 +110,10 @@ using PrewarmDetail = std::shared_ptr<const std::vector<uint8_t>>;
 
 // Why a title pipeline could not become a full warm-list entry (it stays module-only, or absent).
 enum class PrewarmUnrecorded : uint8_t { NoPackKey, Layout };
+
+// What the stage without a pack key is: no module at all, the vertex stage the runtime generates for an
+// emulated mesh draw, or another module the runtime built from its own WGSL.
+enum class PrewarmNoKey : uint8_t { NoModule, MeshDraw, Runtime };
 
 // What the warm list / prewarm did for the pipelines of one shader (boot report, pipeline_pending table).
 enum class PrewarmProvenance : uint8_t {
@@ -156,6 +162,11 @@ public:
     // `key0` / `key1`: the pack keys of its stages (0 = none); kept for the layout case, so the report can
     // name the shaders whose pipelines the list cannot rebuild.
     void note_unrecorded(PrewarmUnrecorded why, uint64_t key0 = 0, uint64_t key1 = 0);
+    // A NoPackKey pipeline with the cause of its stage and the stage's shader identity (0 = none): counted like
+    // note_unrecorded(NoPackKey), plus per cause, and the first distinct identities are kept for the report.
+    void note_no_key(PrewarmNoKey cause, uint64_t identity);
+    // The first distinct shader identities note_no_key saw (bounded).
+    std::vector<uint64_t> no_key_identities() const;
     // How the pipelines using `shader_key` (either stage key of a list entry) were handled this run.
     PrewarmProvenance provenance_of(uint64_t shader_key) const;
 
@@ -244,6 +255,8 @@ private:
     uint32_t priority_queued_ = 0;
     uint32_t unrecorded_no_key_ = 0;
     uint32_t unrecorded_layout_ = 0;
+    uint32_t no_key_by_cause_[3] = {};
+    std::vector<uint64_t> no_key_identities_;
     uint32_t builds_completed_ = 0;
     uint32_t latency_buckets_[5] = {};
     uint64_t longest_ns_ = 0;

@@ -2026,6 +2026,23 @@ bool StateBridgeDevice::describe_layout(const PipelineLayoutRecord* layout, Prew
     return true;
 }
 
+void StateBridgeDevice::note_stage_without_pack_key(uint32_t module) {
+    PrewarmNoKey cause = PrewarmNoKey::NoModule;
+    uint64_t identity = 0;
+    if (module != 0) {
+        cause = PrewarmNoKey::Runtime;
+        std::shared_lock lock(resources_mutex_);
+        for (const auto& [id, m] : shader_modules_) {
+            if (m == module) {
+                identity = id;
+                if (mesh_draw_identities_.count(id) != 0) cause = PrewarmNoKey::MeshDraw;
+                break;
+            }
+        }
+    }
+    pipeline_prewarm().note_no_key(cause, identity);
+}
+
 void StateBridgeDevice::record_graphics_pipeline(const pso::GraphicsPipelineKey& key, uint32_t vs_module,
                                                  uint32_t fs_module, const PipelineLayoutRecord* layout) {
     if (!module_pack_key_) {
@@ -2036,7 +2053,7 @@ void StateBridgeDevice::record_graphics_pipeline(const pso::GraphicsPipelineKey&
     d.pack_key0 = module_pack_key_(vs_module);
     d.pack_key1 = fs_module != 0 ? module_pack_key_(fs_module) : 0;
     if (d.pack_key0 == 0 || (fs_module != 0 && d.pack_key1 == 0)) {
-        pipeline_prewarm().note_unrecorded(PrewarmUnrecorded::NoPackKey);
+        note_stage_without_pack_key(d.pack_key0 == 0 ? vs_module : fs_module);
         return;  // a stage that is not a pack module cannot be rebuilt from the warm list
     }
     if (!describe_layout(layout, &d)) {
@@ -2056,7 +2073,7 @@ void StateBridgeDevice::record_compute_pipeline(const pso::ComputePipelineKey& k
     d.kind = kPrewarmKindCompute;
     d.pack_key0 = module_pack_key_(cs_module);
     if (d.pack_key0 == 0) {
-        pipeline_prewarm().note_unrecorded(PrewarmUnrecorded::NoPackKey);
+        note_stage_without_pack_key(cs_module);
         return;
     }
     if (!describe_layout(layout, &d)) {
@@ -3203,6 +3220,10 @@ std::unique_ptr<MeshPipelineState> StateBridgeDevice::create_mesh_pipeline_state
     pso::D3D12ComputePsoDesc stage_desc{};
     stage_desc.cs = mesh_shader;
     stage_desc.root_signature_id = draw_desc.root_signature_id;
+    {
+        std::unique_lock lock(resources_mutex_);
+        mesh_draw_identities_.insert(draw_desc.vs);
+    }
     state->stage_ = create_compute_pipeline_state(stage_desc, root_signature);
     state->draw_ = create_graphics_pipeline_state(draw_desc, root_signature);
     // Both pipelines get the runtime's output group after their own (bound from the graphics root

@@ -899,6 +899,8 @@ private:
     // The title created a pipeline: describes it into the warm list.
     void record_graphics_pipeline(const pso::GraphicsPipelineKey& key, uint32_t vs_module, uint32_t fs_module,
                                   const PipelineLayoutRecord* layout);
+    // A stage of a title pipeline has no pack key: counts it with what the module is (prewarm report).
+    void note_stage_without_pack_key(uint32_t module);
     void record_compute_pipeline(const pso::ComputePipelineKey& key, uint32_t cs_module,
                                  const PipelineLayoutRecord* layout);
     bool describe_layout(const PipelineLayoutRecord* layout, PrewarmPipelineDesc* desc);
@@ -1044,6 +1046,7 @@ private:
     std::atomic<uint64_t> retire_epoch_{0};
     std::atomic<uint64_t> residency_epoch_{0};
     std::unordered_map<uint64_t, uint32_t> shader_modules_;
+    std::unordered_set<uint64_t> mesh_draw_identities_;  // vertex stages generated for emulated mesh draws
 
     mutable std::mutex views_mutex_;
     mutable std::deque<ViewRecord> views_;  // index = view_id - 1 (stable addresses)

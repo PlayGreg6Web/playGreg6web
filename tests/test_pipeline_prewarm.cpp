@@ -1014,6 +1014,18 @@ void test_provenance_of() {
     idle.note_unrecorded(PrewarmUnrecorded::Layout);
     idle.note_unrecorded(PrewarmUnrecorded::Layout);
     CHECK(idle.diagnostics().unrecorded_no_key == 1 && idle.diagnostics().unrecorded_layout == 2);
+
+    // A no-key pipeline with its cause: counted in unrecorded_no_key and per cause, identities kept distinct.
+    idle.note_no_key(PrewarmNoKey::MeshDraw, 0xAA);
+    idle.note_no_key(PrewarmNoKey::MeshDraw, 0xAA);
+    idle.note_no_key(PrewarmNoKey::Runtime, 0xBB);
+    idle.note_no_key(PrewarmNoKey::NoModule, 0);
+    const PrewarmDiagnostics nk = idle.diagnostics();
+    CHECK(nk.unrecorded_no_key == 5);
+    CHECK(nk.no_key_by_cause[0] == 1 && nk.no_key_by_cause[1] == 2 && nk.no_key_by_cause[2] == 1);
+    CHECK((idle.no_key_identities() == std::vector<uint64_t>{0xAA, 0xBB}));
+    for (uint64_t i = 0; i < 2 * kNoKeyIdentities; ++i) idle.note_no_key(PrewarmNoKey::Runtime, 0x1000 + i);
+    CHECK(idle.no_key_identities().size() == kNoKeyIdentities);
 }
 
 void test_pending_table() {
