@@ -33,6 +33,7 @@
 #include "gpu/native_exec/blit_model.h"
 #include "gpu/native_exec/window_script.h"
 #include "gpu/native_exec/blob_cache.h"
+#include "gpu/native_exec/layout_limit_model.h"
 #include "gpu/native_exec/layout_model.h"
 #include "gpu/native_exec/m1_model.h"
 #include "gpu/native_exec/m2_model.h"
@@ -248,6 +249,7 @@ struct BglEntry {
     wgpu::BindGroupLayout layout;
     std::vector<LayoutEntry> entries;
     bool entries_known = true;
+    layout_limits::StageCounts counts;  // bindings per stage and class (also for a manifest layout)
 };
 
 struct PlEntry {
@@ -255,6 +257,7 @@ struct PlEntry {
     bool group0_has_entries = false;
     // The worker's `pipelineLayoutMeta.group0Entries`: nullopt for a manifest layout or an empty slot.
     std::optional<std::vector<Group0LayoutEntry>> group0_entries;
+    layout_limits::StageCounts counts;  // all groups: what Dawn checks against the per-stage limits
 };
 
 // A bind group's recorded descriptor (`bindGroupDescriptors`): the real (non-dummy) resources with
@@ -545,6 +548,9 @@ struct NativeExecutor::Impl {
     };
     std::unordered_map<uint32_t, ReflectedLayout> reflected_render, reflected_compute;
     std::unordered_map<std::string, wgpu::BindGroupLayout> manifest_bgls;  // by layout id hex
+    // Pipelines whose layout (or shader reflection) needs more bindings per stage than the device allows.
+    layout_limits::Limits device_binding_limits;
+    layout_limits::OverLimitTable layout_over_limit;
 
     // ---- milestone 2 state ----
     GuestMemory guest_mem;
@@ -919,8 +925,12 @@ struct NativeExecutor::Impl {
         device = dr.device;
         queue = device.GetQueue();
         wgpu::Limits limits{};
-        if (device.GetLimits(&limits) == wgpu::Status::Success && limits.maxComputeWorkgroupsPerDimension >= 1)
-            max_workgroups_per_dim = limits.maxComputeWorkgroupsPerDimension;
+        if (device.GetLimits(&limits) == wgpu::Status::Success) {
+            if (limits.maxComputeWorkgroupsPerDimension >= 1) max_workgroups_per_dim = limits.maxComputeWorkgroupsPerDimension;
+            device_binding_limits.per_class = {limits.maxStorageBuffersPerShaderStage, limits.maxStorageTexturesPerShaderStage,
+                                               limits.maxUniformBuffersPerShaderStage, limits.maxSamplersPerShaderStage,
+                                               limits.maxSampledTexturesPerShaderStage};
+        }
         if (!surface) create_offscreen();
         if (options.gpu_timing) setup_timers(adapter_handle.HasFeature(wgpu::FeatureName::TimestampQuery));
         *status = CreateStatus::Ok;
@@ -2279,6 +2289,36 @@ struct NativeExecutor::Impl {
         return true;
     }
 
+    // Diagnosis only (layout_limit_model.h): Dawn's "exceeds the per-stage limit" errors name no shader, so
+    // a pipeline whose layout (or whose shaders' own reflection) needs more bindings in a stage than the
+    // device allows is recorded under its shader hashes. Nothing here changes what is created.
+    static layout_limits::StageCounts layout_counts_of(const std::vector<LayoutEntry>& entries) {
+        layout_limits::StageCounts c;
+        for (const LayoutEntry& le : entries) {
+            using Cls = layout_limits::Cls;
+            const Cls cls = le.kind == 0   ? (le.subtype == 0 ? Cls::UniformBuffer : Cls::StorageBuffer)
+                            : le.kind == 1 ? Cls::Sampler
+                            : le.kind == 2 ? Cls::SampledTexture
+                                           : Cls::StorageTexture;
+            c.add(le.visibility, cls);
+        }
+        return c;
+    }
+
+    void note_layout_fit(bool compute, const ShaderEntry& first, const ShaderEntry* fragment,
+                         const layout_limits::StageCounts* layout, const std::vector<const reflect::StageRecord*>& refls) {
+        const std::array<uint64_t, 2> hashes{first.reflect_hash, fragment ? fragment->reflect_hash : 0};
+        const uint32_t mask = compute ? 4u : (fragment ? 3u : 1u);
+        size_t over = 0;
+        if (layout) over += layout_over_limit.note(compute, hashes, mask, *layout, device_binding_limits, layout_limits::OverLimitRow::Source::Layout);
+        if (!refls.empty()) {
+            layout_limits::StageCounts rc;
+            for (const reflect::StageRecord* r : refls) rc.add(layout_limits::StageCounts::of_groups(r->group_layouts));
+            over += layout_over_limit.note(compute, hashes, mask, rc, device_binding_limits, layout_limits::OverLimitRow::Source::Reflection);
+        }
+        if (over) ++stats.layout_over_limit_pipelines;
+    }
+
     // _buildReflectedPipelineLayout: false + !*error for no reflection record at all (the pipeline
     // stays on layout:'auto'); false + *error when the loader's merge or Dawn rejects it (the
     // worker's op error, the pipeline is not created).
@@ -2777,6 +2817,17 @@ struct NativeExecutor::Impl {
         return true;
     }
 
+    // A single group over a per-stage limit is rejected by Dawn on its own (it has no shader to name yet:
+    // the pipelines that use it are attributed through their pipeline layout).
+    void note_bgl_fit(const layout_limits::StageCounts& c) {
+        for (size_t s = 0; s < layout_limits::kStageCount; ++s)
+            for (size_t k = 0; k < layout_limits::kClsCount; ++k)
+                if (c.n[s][k] > device_binding_limits.per_class[k]) {
+                    ++stats.layout_over_limit_bgls;
+                    return;
+                }
+    }
+
     bool create_bind_group_layout(const Packet& p) {
         if (p.payload_bytes < sizeof(GpuCreateBindGroupLayoutPayload)) return false;
         const auto h = read_payload<GpuCreateBindGroupLayoutPayload>(p);
@@ -2794,6 +2845,8 @@ struct NativeExecutor::Impl {
             BglEntry b;
             b.layout = layout;
             b.entries_known = false;  // `entries: null`
+            for (const reflect::LayoutEntryDesc& re : *entries) b.counts.add(re);
+            note_bgl_fit(b.counts);
             bgls[h.id] = std::move(b);
             ++stats.bind_group_layouts;
             ++stats.manifest_layouts_resolved;
@@ -2884,6 +2937,8 @@ struct NativeExecutor::Impl {
         }
         BglEntry b;
         b.layout = layout;
+        b.counts = layout_counts_of(entries);
+        note_bgl_fit(b.counts);
         b.entries = std::move(entries);
         bgls[h.id] = std::move(b);
         ++stats.bind_group_layouts;
@@ -2902,17 +2957,20 @@ struct NativeExecutor::Impl {
                 return fail("manifest pipeline layout unavailable");
             }
             std::vector<wgpu::BindGroupLayout> layouts;
+            layout_limits::StageCounts counts;
             for (const std::string& hex : *ids) {
                 wgpu::BindGroupLayout l;
                 const auto* entries = reflection.manifest_bind_group_layout_hex(hex);
                 if (!entries || !manifest_bgl(hex, *entries, &l)) return fail("manifest pipeline layout unavailable");
                 layouts.push_back(l);
+                for (const reflect::LayoutEntryDesc& re : *entries) counts.add(re);
             }
             wgpu::PipelineLayoutDescriptor d{};
             d.bindGroupLayoutCount = layouts.size();
             d.bindGroupLayouts = layouts.data();
             PlEntry e;
             e.layout = device.CreatePipelineLayout(&d);
+            e.counts = counts;
             pipeline_layouts[h.id] = std::move(e);
             ++stats.pipeline_layouts;
             ++stats.manifest_layouts_resolved;
@@ -2920,6 +2978,7 @@ struct NativeExecutor::Impl {
         }
         if (uint64_t{24} + uint64_t{h.bind_group_layout_count} * 4 > p.payload_bytes) return false;
         std::vector<wgpu::BindGroupLayout> layouts;
+        layout_limits::StageCounts counts;
         const BglEntry* group0 = nullptr;
         for (uint32_t g = 0; g < h.bind_group_layout_count; ++g) {
             const uint32_t bgl_id = read_payload<uint32_t>(p, 24 + size_t{g} * 4);
@@ -2930,6 +2989,7 @@ struct NativeExecutor::Impl {
                 rec = &it->second;
             }
             if (g == 0) group0 = rec;
+            if (rec) counts.add(rec->counts);
             layouts.push_back(rec ? rec->layout : empty_bgl());
         }
         wgpu::PipelineLayoutDescriptor d{};
@@ -2937,6 +2997,7 @@ struct NativeExecutor::Impl {
         d.bindGroupLayouts = layouts.data();
         PlEntry e;
         e.layout = device.CreatePipelineLayout(&d);
+        e.counts = counts;
         e.group0_has_entries = group0 && (!group0->entries_known || !group0->entries.empty());
         if (group0 && group0->entries_known) {
             std::vector<Group0LayoutEntry> g0;
@@ -2957,10 +3018,12 @@ struct NativeExecutor::Impl {
         bool auto_layout = h.pipeline_layout_id == 0;
         bool group0_has_entries = false;
         const std::optional<std::vector<Group0LayoutEntry>>* group0_entries = nullptr;
+        const layout_limits::StageCounts* layout_counts = nullptr;
         if (!auto_layout) {
             auto lit = pipeline_layouts.find(h.pipeline_layout_id);
             if (lit == pipeline_layouts.end()) return fail("unknown pipeline layout " + std::to_string(h.pipeline_layout_id));
             layout = lit->second.layout;
+            layout_counts = &lit->second.counts;
             group0_has_entries = lit->second.group0_has_entries;
             group0_entries = &lit->second.group0_entries;
         } else {
@@ -3106,6 +3169,14 @@ struct NativeExecutor::Impl {
         rd.multisample.mask = key.multisample.mask;
         rd.multisample.alphaToCoverageEnabled = key.multisample.alpha_to_coverage_enabled != 0;
 
+        {
+            std::vector<const reflect::StageRecord*> refls;
+            if (const auto* r = resolve_shader_reflection(vs, "vertex")) refls.push_back(r);
+            if (fs)
+                if (const auto* r = resolve_shader_reflection(*fs, "fragment")) refls.push_back(r);
+            note_layout_fit(false, vs, fs, layout_counts, refls);
+        }
+
         // An explicit layout that does not satisfy the statically referenced @group(0) bindings of the
         // WGSL becomes layout:'auto' with the worker's bind group remap (isExplicitLayoutCompatibleWithWgsl).
         AutoLayoutMeta auto_meta;
@@ -3246,10 +3317,12 @@ struct NativeExecutor::Impl {
         wgpu::PipelineLayout layout;
         const bool auto_layout = h.pipeline_layout_id == 0;
         const std::optional<std::vector<Group0LayoutEntry>>* group0_entries = nullptr;
+        const layout_limits::StageCounts* layout_counts = nullptr;
         if (!auto_layout) {
             auto lit = pipeline_layouts.find(h.pipeline_layout_id);
             if (lit == pipeline_layouts.end()) return fail("unknown pipeline layout " + std::to_string(h.pipeline_layout_id));
             layout = lit->second.layout;
+            layout_counts = &lit->second.counts;
             group0_entries = &lit->second.group0_entries;
         } else {
             ++stats.auto_layout_pipelines;
@@ -3259,6 +3332,11 @@ struct NativeExecutor::Impl {
         const ShaderEntry& cs = cit->second;
         ensure_shader(cs);
         const std::string ep = resolve_shader_entry_point(cs.code, cs.explicit_ep, "compute");
+        {
+            std::vector<const reflect::StageRecord*> refls;
+            if (const auto* r = resolve_shader_reflection(cs, "compute")) refls.push_back(r);
+            note_layout_fit(true, cs, nullptr, layout_counts, refls);
+        }
         AutoLayoutMeta auto_meta;
         if (!auto_layout && group0_entries) {
             std::vector<WgslBinding> wb = parse_wgsl_group0_bindings(cs.code);
@@ -3326,6 +3404,8 @@ struct NativeExecutor::Impl {
         if (layout_error) return;  // the worker's exception: op error, no pipeline
         if (has_reflected) {
             ++stats.reflected_render_pipelines;
+            const layout_limits::StageCounts lc = layout_limits::StageCounts::of_groups(reflected.groups);
+            note_layout_fit(false, vs, fs, &lc, {});
         } else {
             ++stats.reflection_unavailable;
         }
@@ -3412,6 +3492,8 @@ struct NativeExecutor::Impl {
         if (layout_error) return;
         if (has_reflected) {
             ++stats.reflected_compute_pipelines;
+            const layout_limits::StageCounts lc = layout_limits::StageCounts::of_groups(reflected.groups);
+            note_layout_fit(true, cs, nullptr, &lc, {});
         } else {
             ++stats.reflection_unavailable;
         }
@@ -5545,6 +5627,10 @@ std::string NativeExecutor::stats_json() const {
     num("auto_layout_pipelines", st.auto_layout_pipelines);
     num("manifest_layouts_unavailable", st.manifest_layouts_unavailable);
     num("auto_layout_remap_pipelines", st.auto_layout_remap_pipelines);
+    num("layout_over_limit_pipelines", st.layout_over_limit_pipelines);
+    num("layout_over_limit_bgls", st.layout_over_limit_bgls);
+    num("layout_over_limit_rows", impl_->layout_over_limit.rows());
+    num("layout_over_limit_rows_dropped", impl_->layout_over_limit.dropped());
     num("remapped_bind_groups", st.remapped_bind_groups);
     num("remap_cache_hits", st.remap_cache_hits);
     num("remap_dynamic_offsets", st.remap_dynamic_offsets);
@@ -5682,6 +5768,7 @@ std::string NativeExecutor::stats_json() const {
         }
         j += "]}, ";
     }
+    j += "\"layout_over_limit\": " + impl_->layout_over_limit.json() + ", ";
     j += "\"adapter\": {\"backend\": \"" + impl_->adapter.backend + "\"}";
     j += ", \"device_error_log\": [";
     for (size_t i = 0; i < st.device_error_log.size(); ++i) {
