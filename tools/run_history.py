@@ -39,39 +39,63 @@ COLUMNS = ["time", "run", "commit", "preset", "duration", "ended", "stop", "hard
 GROUP_COLUMNS = ["time", "preset", "commit", "runs", "faults", "max_draws", "fps_p50", "fps_p5", "gpu_errors",
                  "pack_misses", "underruns", "private_peak_mib", "change"]
 GPU_ERR_KEYS = ("device_errors", "device_lost", "op_errors", "packet_errors", "present_failures")
+_SINCE_REL_RE = re.compile(r"(\d+)([dh])")
+_HOST_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|\\\\[^\\\s]+\\|/(?:Users|home)/[^/\s]+)[^\s\"'|,;)]*"
+)
+
+
+def _sanitize_text(text: str) -> str:
+    """Strip local host paths and usernames from diagnostic output fields."""
+    if "\\" in text or ":/" in text or "/Users/" in text or "/home/" in text:
+        return _HOST_PATH_RE.sub("<path>", text)
+    return text
 
 
 def _read_json(p: Path) -> dict[str, Any]:
     try:
-        d = json.loads(p.read_text(encoding="utf-8"))
+        with p.open("r", encoding="utf-8") as fh:
+            d = json.load(fh)
     except (OSError, ValueError):
         return {}
     return d if isinstance(d, dict) else {}
 
 
-def find_commit(report: dict[str, Any], build_dir: Path | None) -> str:
+def find_commit(report: dict[str, Any], build_dir: Path | None,
+                *, _prebuilt_cache: dict[Path, str | None] | None = None) -> str:
     for src in (report, bs._d(report.get("build")), bs._d(report.get("boot_options"))):
         for k in ("source_commit", "git_commit", "commit"):
             v = src.get(k)
             if isinstance(v, str) and v:
-                return v[:10] + ("*" if src.get("dirty") is True else "")
+                return _sanitize_text(v[:10] + ("*" if src.get("dirty") is True else ""))
     if build_dir is not None:
-        v = _read_json(build_dir / "prebuilt.json").get("commit")
-        if isinstance(v, str) and v:
-            return v[:10]
+        if _prebuilt_cache is not None and build_dir in _prebuilt_cache:
+            cached = _prebuilt_cache[build_dir]
+        else:
+            raw = _read_json(build_dir / "prebuilt.json").get("commit")
+            cached = raw[:10] if isinstance(raw, str) and raw else None
+            if _prebuilt_cache is not None:
+                _prebuilt_cache[build_dir] = cached
+        if cached:
+            return _sanitize_text(cached)
     return "-"
 
 
 def _max_draws(report: dict[str, Any]) -> float:
     best = 0.0
     for s in bs.screen_segments(report):
-        best = max(best, bs._n(s.get("draws_per_frame")))
+        d = bs._n(s.get("draws_per_frame"))
+        if d > best:
+            best = d
     return best
 
 
 def _last_milestone(report: dict[str, Any]) -> str:
-    ms = [m for m in report.get("milestones") or [] if isinstance(m, dict) and m.get("milestone")]
-    return str(ms[-1]["milestone"]) if ms else str(report.get("phase") or "-")
+    last = None
+    for m in report.get("milestones") or ():
+        if isinstance(m, dict) and m.get("milestone"):
+            last = m["milestone"]
+    return str(last) if last is not None else str(report.get("phase") or "-")
 
 
 def ending(report: dict[str, Any], hard_stops: str | None = None) -> tuple[str, str]:
@@ -88,10 +112,10 @@ def ending(report: dict[str, Any], hard_stops: str | None = None) -> tuple[str, 
         if slot:
             what += f" {slot['iface']}[{slot['slot']}]" + (f" {slot['name']}" if slot.get("name") else "")
             st = gs.slot_hard_stop(hard_stops, slot) or "unlisted"
-        return "FAULT " + what, st
+        return _sanitize_text("FAULT " + what), _sanitize_text(st)
     status = report.get("status")
     fk = bs._d(report.get("fault")).get("kind")
-    return (f"limit ({fk})" if fk else f"{status}" if status else "limit"), ""
+    return _sanitize_text(f"limit ({fk})" if fk else f"{status}" if status else "limit"), ""
 
 
 def row_from_report(report: dict[str, Any], name: str, when: float, commit: str,
@@ -113,13 +137,14 @@ def row_from_report(report: dict[str, Any], name: str, when: float, commit: str,
             peak = None
     ao = bs._d(report.get("audio_out"))
     draws = _max_draws(report)
-    ms = _last_milestone(report)
+    ms = _sanitize_text(_last_milestone(report))
     return {
         "time": dt.datetime.fromtimestamp(when).strftime("%Y-%m-%d %H:%M"), "_t": when,
-        "run": name, "commit": commit, "preset": str(bs._d(report.get("run")).get("preset") or report.get("preset") or "-"),
+        "run": _sanitize_text(name), "commit": _sanitize_text(commit),
+        "preset": _sanitize_text(str(bs._d(report.get("run")).get("preset") or report.get("preset") or "-")),
         "duration": bs._dur(report.get("elapsed_ms")) if report.get("elapsed_ms") is not None else "-",
         "ended": end, "hard_stop": hs,
-        "stop": f"{si['key']} @ present #{si['present_index']}" if si else "",
+        "stop": _sanitize_text(f"{si['key']} @ present #{si['present_index']}") if si else "",
         "max_screen": f"{ms} / {draws:g} draws/frame" if draws else ms,
         "fps_p50": round(p50, 1) if p50 else None, "fps_p5": round(f["p5"], 1) if f else None,
         "low1_fps": round(ft["low1_fps"], 1) if ft else None, "late_pct": round(ft["late_pct"], 1) if ft else None,
@@ -131,44 +156,64 @@ def row_from_report(report: dict[str, Any], name: str, when: float, commit: str,
     }
 
 
+def _scan_run_dirs(runs_dir: Path, build_dir: Path, out: list[tuple[Path, Path]]) -> None:
+    try:
+        with os.scandir(runs_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
+    except OSError:
+        return
+    for e in entries:
+        if os.path.isfile(os.path.join(e.path, "boot-report.json")):
+            out.append((Path(e.path), build_dir))
+
+
 def discover(roots: list[Path], pattern: str, prebuilt_dir: Path | None) -> list[tuple[Path, Path]]:
     """(run dir, build dir) pairs that hold a boot-report.json."""
     builds: list[Path] = []
     for r in roots:
         try:
-            for c in sorted(r.iterdir()):
-                if c.is_dir() and fnmatch.fnmatch(c.name, pattern) and (c / "runs").is_dir():
-                    builds.append(c)
+            with os.scandir(r) as it:
+                entries = sorted(it, key=lambda e: e.name)
         except OSError:
-            pass
-    if prebuilt_dir and prebuilt_dir.is_dir():
-        builds += [c for c in sorted(prebuilt_dir.iterdir()) if c.name != "runs" and (c / "runs").is_dir()]  # legacy: runs inside the prebuilt
+            continue
+        for e in entries:
+            if not fnmatch.fnmatch(e.name, pattern):
+                continue
+            try:
+                if e.is_dir() and os.path.isdir(os.path.join(e.path, "runs")):
+                    builds.append(Path(e.path))
+            except OSError:
+                pass
+    if prebuilt_dir is not None:
+        try:
+            with os.scandir(prebuilt_dir) as it:
+                pb_entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            pb_entries = []
+        for e in pb_entries:
+            if e.name != "runs" and os.path.isdir(os.path.join(e.path, "runs")):
+                builds.append(Path(e.path))  # legacy: runs inside the prebuilt
     # current layout (tools/prebuilt_guard.py): <prebuilt_dir>/runs/<prebuilt-name>/<run>; the build dir is <prebuilt_dir>/<prebuilt-name>
     outside = (prebuilt_dir / "runs") if prebuilt_dir else None
     out_pairs: list[tuple[Path, Path]] = []
-    if outside is not None and outside.is_dir():
-        for rr in sorted(outside.iterdir()):
-            try:
-                for rd in sorted(rr.iterdir()):
-                    if (rd / "boot-report.json").is_file():
-                        out_pairs.append((rd, prebuilt_dir / rr.name))
-            except OSError:
-                pass
+    if outside is not None:
+        try:
+            with os.scandir(outside) as it:
+                rr_entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            rr_entries = []
+        for rr in rr_entries:
+            _scan_run_dirs(Path(rr.path), prebuilt_dir / rr.name, out_pairs)
     out: list[tuple[Path, Path]] = []
     for b in builds:
-        try:
-            for rd in sorted((b / "runs").iterdir()):
-                if (rd / "boot-report.json").is_file():
-                    out.append((rd, b))
-        except OSError:
-            pass
+        _scan_run_dirs(b / "runs", b, out)
     return out + out_pairs
 
 
 def parse_since(s: str | None, now: float | None = None) -> float | None:
     if not s:
         return None
-    m = re.fullmatch(r"(\d+)([dh])", s)
+    m = _SINCE_REL_RE.fullmatch(s)
     if m:
         return (now if now is not None else dt.datetime.now().timestamp()) - int(m[1]) * (86400 if m[2] == "d" else 3600)
     return dt.datetime.fromisoformat(s).timestamp()
@@ -177,19 +222,26 @@ def parse_since(s: str | None, now: float | None = None) -> float | None:
 def collect(pairs: list[tuple[Path, Path]], since: float | None = None,
             hard_stops: str | None = None) -> list[dict[str, Any]]:
     rows = []
+    prebuilt_cache: dict[Path, str | None] = {}
     for rd, build in pairs:
         p = rd / "boot-report.json"
         try:
-            report = bs.load(p)
             when = p.stat().st_mtime
-        except (OSError, ValueError):
+        except OSError:
             continue
         if since is not None and when < since:
             continue
-        if not report.get("preset"):  # native reports carry no preset; the runner's command.json does
+        try:
+            report = bs.load(p)
+        except (OSError, ValueError):
+            continue
+        if not report.get("preset") and not bs._d(report.get("run")).get("preset"):
+            # native reports carry no preset; the runner's command.json does
             report["preset"] = _read_json(rd / "command.json").get("preset")
-        rows.append(row_from_report(report, rd.name, when, find_commit(report, build), hard_stops))
-    return sorted(rows, key=lambda r: r["_t"])
+        commit = find_commit(report, build, _prebuilt_cache=prebuilt_cache)
+        rows.append(row_from_report(report, rd.name, when, commit, hard_stops))
+    rows.sort(key=lambda r: r["_t"])
+    return rows
 
 
 def group_by_commit(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -209,13 +261,15 @@ def group_by_commit(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "gpu_errors": med(rs, "gpu_errors"), "pack_misses": med(rs, "pack_misses"),
                     "underruns": med(rs, "underruns"), "private_peak_mib": med(rs, "private_peak_mib"),
                     "change": ""})
-    out.sort(key=lambda g: (g["preset"], g["_t"]))
-    prev = None
+    out.sort(key=lambda g: g["_t"])
+    prev_by_preset: dict[str, dict[str, Any]] = {}
     for g in out:
-        if prev is not None and prev["preset"] == g["preset"]:
+        preset = g["preset"]
+        prev = prev_by_preset.get(preset)
+        if prev is not None:
             g["change"] = compare_groups(prev, g)
-        prev = g
-    return sorted(out, key=lambda g: g["_t"])
+        prev_by_preset[preset] = g
+    return out
 
 
 def compare_groups(a: dict[str, Any], b: dict[str, Any]) -> str:
@@ -298,7 +352,8 @@ def main(argv: list[str] | None = None) -> int:
     hs = bs.HARD_STOPS.read_text(encoding="utf-8") if bs.HARD_STOPS.is_file() else None
     rows = collect(pairs, parse_since(args.since), hs)
     if args.stop:
-        rows = [r for r in rows if args.stop.lower() in str(r.get("stop") or "").lower()]
+        stop_needle = args.stop.lower()
+        rows = [r for r in rows if stop_needle in str(r.get("stop") or "").lower()]
     groups = group_by_commit(rows) if (args.group_by or args.fail_on_regression) else []
     shown, cols = (groups, GROUP_COLUMNS) if args.group_by else (rows, COLUMNS)
     if args.tail:

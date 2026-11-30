@@ -31,6 +31,7 @@ import argparse
 import json
 import os
 import shutil
+import stat
 import sys
 import time
 from dataclasses import dataclass, field
@@ -45,7 +46,9 @@ LOCK_FRESH_S = 24 * 3600.0
 MIN_FREE_ENV = "PLAYGTA6_MIN_FREE_GB"
 DEFAULT_MIN_FREE_GB = 20.0
 OBJ_SUFFIXES = (".obj", ".o")
-LOCK_NAMES = (".build.lock",)
+LOCK_NAMES = frozenset({".build.lock"})
+_REPARSE_FLAG = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+_IS_WINDOWS = os.name == "nt"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -105,7 +108,14 @@ def discover(env: Mapping[str, str], repo: Path = REPO_ROOT, extra_objs: Sequenc
         objs.append(build_native_boot.default_cache_dir(env))
     for scan in (scan_dirs if scan_dirs is not None else [Path(repo.anchor or "/")]):
         try:
-            objs += [p for p in scan.iterdir() if p.is_dir() and _is_obj_name(p.name)]
+            with os.scandir(scan) as it:
+                for e in it:
+                    if _is_obj_name(e.name):
+                        try:
+                            if e.is_dir():
+                                objs.append(Path(e.path))
+                        except OSError:
+                            pass
         except OSError:
             pass
     roots = []
@@ -131,20 +141,29 @@ def discover(env: Mapping[str, str], repo: Path = REPO_ROOT, extra_objs: Sequenc
                                       else Path.home() / ".cache")
     roots.append(CacheRoot("dawn", base / "playgta6" / "dawn-cache"))
     pw = base / "playgta6" / "prebuilt-web"
-    if pw.is_dir():
-        roots.append(CacheRoot("wasm", pw / "build" / "wasm_obj_cache"))
-        roots += [CacheRoot("wasm", p / "build" / "wasm_obj_cache") for p in pw.glob("*") if p.is_dir()]
+    try:
+        with os.scandir(pw) as it:
+            roots.append(CacheRoot("wasm", pw / "build" / "wasm_obj_cache"))
+            for e in it:
+                try:
+                    if e.is_dir():
+                        roots.append(CacheRoot("wasm", Path(e.path) / "build" / "wasm_obj_cache"))
+                except OSError:
+                    pass
+    except OSError:
+        pass
     seen = set()
     out = []
     for r in roots:
         try:
-            key = str(r.path.resolve()).lower()
-            if key in seen or not r.path.is_dir():
+            resolved = r.path.resolve()
+            key = str(resolved).lower()
+            if key in seen or not resolved.is_dir():
                 continue
         except OSError:
             continue
         seen.add(key)
-        out.append(CacheRoot(r.kind, r.path.resolve()))
+        out.append(CacheRoot(r.kind, resolved))
     return out
 
 
@@ -160,19 +179,45 @@ def _is_lock(name: str) -> bool:
     return name.endswith(".lock") or name in LOCK_NAMES
 
 
-def _tree(path: Path):
-    """(bytes, newest use, holds a fresh lock) of a directory tree; symlinks are never followed."""
-    size, used, lock, now = 0, 0.0, False, time.time()
-    for dirpath, _, files in os.walk(path, followlinks=False):
-        for name in files:
-            try:
-                st = os.lstat(os.path.join(dirpath, name))
-            except OSError:
-                continue
-            size += st.st_size
-            used = max(used, _used(st))
-            if _is_lock(name) and now - st.st_mtime < LOCK_FRESH_S:
-                lock = True
+def _is_reparse(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or (_IS_WINDOWS and bool(getattr(st, "st_file_attributes", 0) & _REPARSE_FLAG))
+
+
+def _tree(path: "Path | str", now: float | None = None):
+    """(bytes, newest use, holds a fresh lock) of a directory tree; symlinks/reparse points are never followed."""
+    size = 0
+    used = 0.0
+    lock = False
+    if now is None:
+        now = time.time()
+    stack = [str(path)]
+    s_isdir = stat.S_ISDIR
+    s_islnk = stat.S_ISLNK
+    is_win = _IS_WINDOWS
+    reparse_flag = _REPARSE_FLAG
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for e in it:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    mode = st.st_mode
+                    if s_islnk(mode) or (is_win and (getattr(st, "st_file_attributes", 0) & reparse_flag)):
+                        continue
+                    if s_isdir(mode):
+                        stack.append(e.path)
+                        continue
+                    size += st.st_size
+                    u = st.st_atime if st.st_atime > st.st_mtime else st.st_mtime
+                    if u > used:
+                        used = u
+                    if not lock and _is_lock(e.name) and now - st.st_mtime < LOCK_FRESH_S:
+                        lock = True
+        except OSError:
+            pass
     return size, used, lock
 
 
@@ -180,54 +225,94 @@ def scan(root: CacheRoot) -> list:
     """The trimmable entries of a root, in no particular order."""
     entries = []
     now = time.time()
-    try:
-        children = list(os.scandir(root.path))
-    except OSError:
-        return entries
     if root.kind in ("lift", "recomp", "targets"):
-        for c in children:
-            if c.is_symlink() or not c.is_dir(follow_symlinks=False):
-                continue
-            size, used, lock = _tree(Path(c.path))
+        try:
+            with os.scandir(root.path) as it:
+                for c in it:
+                    try:
+                        st = c.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if _is_reparse(st) or not stat.S_ISDIR(st.st_mode):
+                        continue
+                    size, used, lock = _tree(c.path, now)
+                    if st.st_mtime > used:  # not atime: listing a dir touches it
+                        used = st.st_mtime
+                    entries.append(Entry([Path(c.path)], size, used, lock or ".tmp" in c.name))
+        except OSError:
+            return entries
+    elif root.kind == "shard":
+        groups: dict[str, Entry] = {}
+        try:
+            with os.scandir(root.path) as it:
+                for c in it:
+                    name = c.name
+                    stem, _, ext = name.rpartition(".")
+                    if ext not in ("ll", "meta", "tmp"):
+                        continue
+                    try:
+                        if not c.is_file(follow_symlinks=False):
+                            continue
+                        st = c.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    key = stem if ext != "tmp" else name
+                    e = groups.get(key)
+                    if e is None:
+                        e = Entry([], 0, 0.0)
+                        groups[key] = e
+                    e.paths.append(Path(c.path))
+                    e.size += st.st_size
+                    if st.st_mtime > e.used:
+                        e.used = st.st_mtime
+                    if ext == "tmp":
+                        e.locked = True
+        except OSError:
+            return entries
+        entries = list(groups.values())
+    elif root.kind == "obj":
+        try:
+            with os.scandir(root.path) as it:
+                for c in it:
+                    name = c.name
+                    busy = _is_lock(name) or ".tmp" in name
+                    if not (busy or name.endswith(OBJ_SUFFIXES)):
+                        continue
+                    try:
+                        if not c.is_file(follow_symlinks=False):
+                            continue
+                        st = c.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    entries.append(Entry([Path(c.path)], st.st_size, _used(st), busy and now - st.st_mtime < LOCK_FRESH_S))
+        except OSError:
+            return entries
+    else:  # wasm, dawn: single files (may nest)
+        stack = [str(root.path)]
+        s_isdir = stat.S_ISDIR
+        s_islnk = stat.S_ISLNK
+        is_win = _IS_WINDOWS
+        reparse_flag = _REPARSE_FLAG
+        while stack:
+            cur = stack.pop()
             try:
-                used = max(used, c.stat(follow_symlinks=False).st_mtime)  # not atime: listing a dir touches it
+                with os.scandir(cur) as it:
+                    for c in it:
+                        try:
+                            st = c.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        mode = st.st_mode
+                        if s_islnk(mode) or (is_win and (getattr(st, "st_file_attributes", 0) & reparse_flag)):
+                            continue
+                        if s_isdir(mode):
+                            stack.append(c.path)
+                            continue
+                        name = c.name
+                        busy = _is_lock(name) or ".tmp" in name
+                        entries.append(Entry([Path(c.path)], st.st_size, _used(st), busy and now - st.st_mtime < LOCK_FRESH_S))
             except OSError:
                 pass
-            entries.append(Entry([Path(c.path)], size, used, lock or ".tmp" in c.name))
-    elif root.kind == "shard":
-        groups = {}
-        for c in children:
-            if not c.is_file(follow_symlinks=False):
-                continue
-            stem, _, ext = c.name.rpartition(".")
-            if ext not in ("ll", "meta", "tmp"):
-                continue
-            try:
-                st = c.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            e = groups.setdefault(stem if ext != "tmp" else c.name, Entry([], 0, 0.0))
-            e.paths.append(Path(c.path))
-            e.size += st.st_size
-            e.used = max(e.used, st.st_mtime)
-            e.locked = e.locked or ext == "tmp"
-        entries = list(groups.values())
-    else:  # obj, wasm, dawn: single files (dawn and wasm may nest)
-        if root.kind == "obj":
-            walker = [(str(root.path), [], [c.name for c in children if c.is_file(follow_symlinks=False)])]
-        else:
-            walker = os.walk(root.path, followlinks=False)
-        for dirpath, _, files in walker:
-            for name in files:
-                p = Path(dirpath) / name
-                try:
-                    st = os.lstat(p)
-                except OSError:
-                    continue
-                busy = _is_lock(name) or ".tmp" in name
-                if root.kind == "obj" and not (busy or name.endswith(OBJ_SUFFIXES)):
-                    continue
-                entries.append(Entry([p], st.st_size, _used(st), busy and now - st.st_mtime < LOCK_FRESH_S))
     return entries
 
 
@@ -253,20 +338,33 @@ def plan(root: CacheRoot, budget_bytes: int, grace_s: float = GRACE_S, now: floa
     return rep
 
 
+def _inside_resolved(path: Path, root_resolved: Path) -> bool:
+    try:
+        pr = path.resolve()
+        return pr != root_resolved and pr.relative_to(root_resolved) is not None
+    except (ValueError, OSError):
+        return False
+
+
 def _inside(path: Path, root: Path) -> bool:
     try:
-        return path.resolve() != root.resolve() and path.resolve().relative_to(root.resolve()) is not None
-    except (ValueError, OSError):
+        return _inside_resolved(path, root.resolve())
+    except OSError:
         return False
 
 
 def apply_plan(rep: Report) -> int:
     """Deletes the planned victims (only paths strictly below the cache root). Returns bytes freed."""
+    try:
+        root_resolved = rep.root.path.resolve()
+    except OSError:
+        rep.freed = 0
+        return 0
     freed = 0
     for e in rep.victims:
         ok = True
         for p in e.paths:
-            if not _inside(p, rep.root.path):
+            if not _inside_resolved(p, root_resolved):
                 ok = False
                 continue
             try:

@@ -17,10 +17,12 @@ every shard whose functions and lifter version are unchanged from the shard lift
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
 import shutil
+import time
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
@@ -34,6 +36,9 @@ SHARD_CACHE_GB_ENV = "PLAYGTA6_SHARD_LIFT_CACHE_GB"
 SHARD_CACHE_GB = 24.0  # about three full sets of shard IR of the game executable
 SHARD_TRIM_GRACE_S = 3600.0  # never trim entries used within the last hour (a build in flight)
 PROGRAM_KEEP = frozenset({"native", LIFT_STAMP})  # the harness build below the program dir is not lift output
+_DIGEST_CHUNK = 1 << 20
+_WORKSPACE_MEMBERS_RE = re.compile(r"members\s*=\s*\[(.*?)\]", re.S)
+_QUOTED_STR_RE = re.compile(r'"([^"]+)"')
 
 
 def workspace_dirs(repo: Path) -> list[Path]:
@@ -42,9 +47,9 @@ def workspace_dirs(repo: Path) -> list[Path]:
     members: list[str] = []
     if manifest.is_file():
         text = manifest.read_text(encoding="utf-8", errors="replace")
-        block = re.search(r"members\s*=\s*\[(.*?)\]", text, re.S)
+        block = _WORKSPACE_MEMBERS_RE.search(text)
         if block:
-            members = re.findall(r'"([^"]+)"', block.group(1))
+            members = _QUOTED_STR_RE.findall(block.group(1))
     return [repo / m for m in members if "*" not in m] or [repo / "recomp"]
 
 
@@ -53,18 +58,50 @@ def shim_inputs(repo: Path) -> list[Path]:
     `runtime/os/*.h` and `*.cpp` (export tables, `pg6_gthunk_*` registrations),
     `runtime/gpu/d3d12_xs.h`, `runtime/gpu/d3d12_xs_exports.*`, `runtime/guest/guest_callbacks.h`."""
     runtime = repo / "runtime"
-    files = sorted((runtime / "os").glob("*.h")) + sorted((runtime / "os").glob("*.cpp"))
-    files += [runtime / "gpu" / "d3d12_xs.h", runtime / "guest" / "guest_callbacks.h"]
-    files += sorted((runtime / "gpu").glob("d3d12_xs_exports.*"))
+    headers: list[Path] = []
+    cpps: list[Path] = []
+    os_dir = runtime / "os"
+    try:
+        with os.scandir(os_dir) as it:
+            for e in it:
+                name = e.name
+                if name.endswith(".h"):
+                    headers.append(Path(e.path))
+                elif name.endswith(".cpp"):
+                    cpps.append(Path(e.path))
+    except OSError:
+        pass
+    headers.sort()
+    cpps.sort()
+    files = headers + cpps
+    files.append(runtime / "gpu" / "d3d12_xs.h")
+    files.append(runtime / "guest" / "guest_callbacks.h")
+    gpu_exports: list[Path] = []
+    try:
+        with os.scandir(runtime / "gpu") as it:
+            for e in it:
+                if e.name.startswith("d3d12_xs_exports."):
+                    gpu_exports.append(Path(e.path))
+    except OSError:
+        pass
+    gpu_exports.sort()
+    files.extend(gpu_exports)
     return files
 
 
 def file_digest(path: Path) -> str:
-    h = hashlib.sha256()
     with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+        h = hashlib.sha256()
+        buf = bytearray(_DIGEST_CHUNK)
+        mv = memoryview(buf)
+        while True:
+            n = fh.readinto(buf)
+            if not n:
+                break
+            h.update(mv[:n])
+        return h.hexdigest()
 
 
 def lift_key(recomp_sources: Mapping[str, str], exe_hash: str, dll_hashes: Mapping[str, str],
@@ -81,16 +118,47 @@ def lift_key(recomp_sources: Mapping[str, str], exe_hash: str, dll_hashes: Mappi
     return h.hexdigest()[:32]
 
 
+def _walk_files_sorted(root: Path) -> list[Path]:
+    """Recursively collect regular files under root in deterministic sorted order via os.scandir."""
+    out: list[Path] = []
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        dirs: list[Path] = []
+        files: list[Path] = []
+        for e in entries:
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    dirs.append(Path(e.path))
+                elif e.is_file(follow_symlinks=True):
+                    files.append(Path(e.path))
+            except OSError:
+                continue
+        files.sort()
+        out.extend(files)
+        dirs.sort(reverse=True)
+        stack.extend(dirs)
+    return out
+
+
 def recomp_source_files(repo: Path) -> list[Path]:
     """The files the recompiler binary is built from: every workspace crate's `src/`, manifest and
     build script, and the root Cargo.toml / Cargo.lock."""
-    files = [repo / "Cargo.toml", repo / "Cargo.lock"]
+    files: list[Path] = []
+    for p in (repo / "Cargo.toml", repo / "Cargo.lock"):
+        if p.is_file():
+            files.append(p)
     for crate in workspace_dirs(repo):
-        files += [crate / "Cargo.toml", crate / "build.rs"]
-        for dirpath, dirnames, filenames in os.walk(crate / "src"):
-            dirnames.sort()
-            files += [Path(dirpath) / n for n in sorted(filenames)]
-    return [f for f in files if f.is_file()]
+        for p in (crate / "Cargo.toml", crate / "build.rs"):
+            if p.is_file():
+                files.append(p)
+        files.extend(_walk_files_sorted(crate / "src"))
+    return files
 
 
 def lift_inputs_key(repo: Path, exe: Path, game_dir: Path | None, options: Sequence[str]) -> str:
@@ -100,8 +168,18 @@ def lift_inputs_key(repo: Path, exe: Path, game_dir: Path | None, options: Seque
     sources = {rel(f): file_digest(f) for f in recomp_source_files(repo)}
     shims = {rel(f): file_digest(f) for f in shim_inputs(repo) + [repo / "runtime" / "abi" / "playgta6_abi.h"]
              if f.is_file()}
-    dlls = {f.name.lower(): file_digest(f) for f in sorted(game_dir.iterdir())
-            if f.is_file() and f.suffix.lower() == ".dll"} if game_dir is not None and game_dir.is_dir() else {}
+    dlls: dict[str, str] = {}
+    if game_dir is not None:
+        try:
+            with os.scandir(game_dir) as it:
+                dll_entries = sorted(
+                    (e for e in it if e.name.lower().endswith(".dll") and e.is_file()),
+                    key=lambda e: e.name,
+                )
+            for e in dll_entries:
+                dlls[e.name.lower()] = file_digest(Path(e.path))
+        except OSError:
+            pass
     return lift_key(sources, file_digest(exe), dlls, shims, options)
 
 
@@ -119,7 +197,7 @@ def lift_cache_keep(env: Mapping[str, str]) -> int:
     return int(env.get(LIFT_CACHE_KEEP_ENV) or LIFT_CACHE_KEEP)
 
 
-def _link_file(src: Path, dst: Path) -> None:
+def _link_file(src: "str | os.PathLike[str]", dst: "str | os.PathLike[str]") -> None:
     try:
         os.link(src, dst)
     except OSError:  # another volume
@@ -128,11 +206,40 @@ def _link_file(src: Path, dst: Path) -> None:
 
 def _link_tree(src: Path, dst: Path) -> None:
     """Hard-links (copies across volumes) every file below `src` to `dst`."""
-    for dirpath, _, filenames in os.walk(src):
-        out = dst / Path(dirpath).relative_to(src)
-        out.mkdir(parents=True, exist_ok=True)
-        for name in filenames:
-            _link_file(Path(dirpath) / name, out / name)
+    cross_device = False
+    stack = [(str(src), str(dst))]
+    while stack:
+        cur_src, cur_dst = stack.pop()
+        os.makedirs(cur_dst, exist_ok=True)
+        with os.scandir(cur_src) as it:
+            for e in it:
+                target = os.path.join(cur_dst, e.name)
+                if e.is_dir(follow_symlinks=False):
+                    stack.append((e.path, target))
+                elif cross_device:
+                    shutil.copy2(e.path, target)
+                else:
+                    try:
+                        os.link(e.path, target)
+                    except OSError as exc:
+                        if exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17:
+                            cross_device = True
+                        shutil.copy2(e.path, target)
+
+
+def _write_stamp(program: Path, key: str) -> None:
+    """Atomically write LIFT_STAMP inside program so interrupted runs never leave partial stamps."""
+    stamp = program / LIFT_STAMP
+    tmp = program / f"{LIFT_STAMP}.tmp-{os.getpid()}"
+    try:
+        tmp.write_text(key + "\n", encoding="utf-8")
+        os.replace(tmp, stamp)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def clear_program(program: Path, keep: Iterable[str] = PROGRAM_KEEP) -> None:
@@ -140,51 +247,69 @@ def clear_program(program: Path, keep: Iterable[str] = PROGRAM_KEEP) -> None:
     links into the lift cache, so they are unlinked before a lift, never rewritten in place."""
     import prebuilt_guard  # noqa: PLC0415
     prebuilt_guard.refuse_inside_prebuilt(program, "clear the program in")
-    if not program.is_dir():
+    keep_set = set(keep) - {LIFT_STAMP}
+    try:
+        with os.scandir(program) as it:
+            for e in it:
+                if e.name in keep_set:
+                    continue
+                if e.is_dir(follow_symlinks=False):
+                    shutil.rmtree(e.path)
+                else:
+                    os.unlink(e.path)
+    except FileNotFoundError:
         return
-    keep = set(keep) - {LIFT_STAMP}
-    for entry in program.iterdir():
-        if entry.name in keep:
-            continue
-        if entry.is_dir() and not entry.is_symlink():
-            shutil.rmtree(entry)
-        else:
-            entry.unlink()
+    except NotADirectoryError:
+        return
 
 
 def lift_cache_restore(cache: Path, key: str, program: Path, keep: Iterable[str] = PROGRAM_KEEP) -> None:
     clear_program(program, keep)
-    _link_tree(cache / key, program)
-    os.utime(cache / key)
-    (program / LIFT_STAMP).write_text(key + "\n", encoding="utf-8")
+    entry = cache / key
+    _link_tree(entry, program)
+    os.utime(entry)
+    _write_stamp(program, key)
 
 
 def lift_cache_store(cache: Path, key: str, program: Path, keep: int = LIFT_CACHE_KEEP,
                      skip: Iterable[str] = PROGRAM_KEEP) -> None:
     """Links the fresh lift output (minus `skip`) into `cache/key` and keeps the `keep` most recent entries."""
-    skip = set(skip) | {LIFT_STAMP}
+    skip_set = set(skip) | {LIFT_STAMP}
     entry = cache / key
     if not entry.is_dir():
         tmp = cache / f"{key}.tmp-{os.getpid()}"
         shutil.rmtree(tmp, ignore_errors=True)
         tmp.mkdir(parents=True)
-        for item in program.iterdir():
-            if item.name in skip:
-                continue
-            if item.is_dir():
-                _link_tree(item, tmp / item.name)
-            else:
-                _link_file(item, tmp / item.name)
+        with os.scandir(program) as it:
+            for item in it:
+                if item.name in skip_set:
+                    continue
+                if item.is_dir(follow_symlinks=False):
+                    _link_tree(Path(item.path), tmp / item.name)
+                else:
+                    _link_file(item.path, os.path.join(tmp, item.name))
         try:
             tmp.rename(entry)
         except OSError:  # another checkout stored the same key meanwhile
             shutil.rmtree(tmp, ignore_errors=True)
-    (program / LIFT_STAMP).write_text(key + "\n", encoding="utf-8")
-    entries = sorted((e for e in cache.iterdir() if e.is_dir() and ".tmp-" not in e.name),
-                     key=lambda e: e.stat().st_mtime, reverse=True)
-    for old in entries[max(keep, 1):]:
-        if old.name != key:
-            shutil.rmtree(old, ignore_errors=True)
+    _write_stamp(program, key)
+    entries: list[tuple[float, str, str]] = []
+    try:
+        with os.scandir(cache) as it:
+            for e in it:
+                if ".tmp-" in e.name:
+                    continue
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        entries.append((e.stat(follow_symlinks=False).st_mtime, e.name, e.path))
+                except OSError:
+                    continue
+    except OSError:
+        return
+    entries.sort(key=lambda item: item[0], reverse=True)
+    for _, old_name, old_path in entries[max(keep, 1):]:
+        if old_name != key:
+            shutil.rmtree(old_path, ignore_errors=True)
 
 
 def read_stamp(program: Path) -> str | None:
@@ -224,38 +349,51 @@ def trim_shard_cache(cache: Path, max_bytes: int, grace_s: float = SHARD_TRIM_GR
     the pair; a hit touches both) until the cache holds at most `max_bytes`; entries used within
     `grace_s` are kept. Stale temporaries (older than `grace_s`) always go. Returns (entries
     removed, bytes left)."""
-    import time  # noqa: PLC0415
-
     now = time.time() if now is None else now
-    if not cache.is_dir():
-        return 0, 0
     entries: dict[str, list] = {}
-    for item in cache.iterdir():
-        try:
-            st = item.stat()
-        except OSError:
-            continue
-        if item.name.endswith(".tmp"):
-            if now - st.st_mtime > grace_s:
-                item.unlink(missing_ok=True)
-            continue
-        stem, _, ext = item.name.rpartition(".")
-        if ext not in ("ll", "meta"):
-            continue
-        e = entries.setdefault(stem, [0.0, 0, []])
-        e[0] = max(e[0], st.st_mtime)
-        e[1] += st.st_size
-        e[2].append(item)
-    total = sum(e[1] for e in entries.values())
+    total = 0
+    try:
+        with os.scandir(cache) as it:
+            for item in it:
+                name = item.name
+                try:
+                    if not item.is_file(follow_symlinks=False):
+                        continue
+                    st = item.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if name.endswith(".tmp"):
+                    if now - st.st_mtime > grace_s:
+                        try:
+                            os.unlink(item.path)
+                        except OSError:
+                            pass
+                    continue
+                stem, _, ext = name.rpartition(".")
+                if ext not in ("ll", "meta"):
+                    continue
+                e = entries.get(stem)
+                if e is None:
+                    e = [st.st_mtime, st.st_size, [(ext != "meta", item.path)]]
+                    entries[stem] = e
+                else:
+                    if st.st_mtime > e[0]:
+                        e[0] = st.st_mtime
+                    e[1] += st.st_size
+                    e[2].append((ext != "meta", item.path))
+                total += st.st_size
+    except OSError:
+        return 0, 0
     removed = 0
-    for _, (used, size, files) in sorted(entries.items(), key=lambda kv: kv[1][0]):
+    for used, size, files in sorted(entries.values(), key=lambda v: v[0]):
         if total <= max_bytes:
             break
         if now - used < grace_s:
             continue
-        for f in sorted(files, key=lambda f: f.suffix != ".meta"):  # .meta first: no half entry counts
+        files.sort()  # .meta first (False < True): no half entry counts
+        for _, fpath in files:
             try:
-                f.unlink()
+                os.unlink(fpath)
             except OSError:
                 pass
         total -= size

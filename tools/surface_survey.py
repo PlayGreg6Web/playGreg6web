@@ -56,6 +56,7 @@ UNKNOWN_FN_GAP = 0x20000  # a site farther than this past the nearest function e
 # interfaces. Source: docs/HARD_STOPS.md.
 HARD_INTERFACE_LABELS = ("xgameruntime.XStore", "xgameruntime.XStoreExt", "xgameruntime.XUser",
                          "xgameruntime.XUserExt")
+_HARD_INTERFACE_SET = frozenset(HARD_INTERFACE_LABELS)
 HARD_SLOTS = {("xgameruntime.XSystem", 4), ("xgameruntime.XSystem", 5)}
 HARD_REASON = {
     "xgameruntime.XStore": "store/licence/entitlement",
@@ -78,26 +79,49 @@ METHOD_ARRAY_RE = re.compile(r'constexpr\s+com::MethodDesc\s+(\w+)\s*\[\]\s*=\s*
 DECLARE_RE = re.compile(
     r'constexpr\s+auto\s+(\w+)\s*=\s*com::declare_interface<\s*\w+\s*>\(\s*"([^"]+)"\s*,\s*(\w+)\s*,\s*'
     r'([\w.]+|\{\s*\})\s*,\s*\{([^}]*)\}\s*\)', re.S)
+SLOT_COUNT_RE = re.compile(r'\.slot_count\s*=\s*(\d+)')
 API_RE = re.compile(r'\{\s*(k\w+)\s*,\s*(k\w+)\s*,\s*&(\w+)\.info')
+_IAT_CALL_JMP_RE = re.compile(rb"\xff[\x15\x25]")
+_IAT_SCAN_CHUNK = 4 * 1024 * 1024
+_I32_STRUCT = struct.Struct("<i")
+_SEC_HDR_STRUCT = struct.Struct("<8sIIIIIIHHI")
+_HOST_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|\\\\[^\\\s]+\\|/(?:Users|home)/[^/\s]+)[^\s\"'|,;)]*"
+)
+
+
+def _sanitize_text(text: str) -> str:
+    """Strip local host paths and usernames from diagnostic snippets."""
+    if "\\" in text or ":/" in text or "/Users/" in text or "/home/" in text:
+        return _HOST_PATH_RE.sub("<path>", text)
+    return text
 
 
 def parse_provider(text: str) -> list[dict[str, Any]]:
     """Registered interfaces: label, provider GUID, iid, slot_count, policy and per-slot status."""
-    guids = {n: g.lower() for n, g in GUID_RE.findall(text)}
+    guids = {m.group(1): m.group(2).lower() for m in GUID_RE.finditer(text)}
     tables: dict[str, dict[int, tuple[str, str]]] = {}
-    for name, body in SLOT_TABLE_RE.findall(text):
-        tables[name] = {int(s): (nm, kind) for s, _, kind, nm in SLOT_ENTRY_RE.findall(body)}
-    for name, body in METHOD_ARRAY_RE.findall(text):
-        tables[name] = {3 + i: (nm, kind) for i, (_, kind, nm) in enumerate(ENTRY_RE.findall(body))}
+    for m in SLOT_TABLE_RE.finditer(text):
+        tables[m.group(1)] = {
+            int(sm.group(1)): (sm.group(4), sm.group(3))
+            for sm in SLOT_ENTRY_RE.finditer(m.group(2))
+        }
+    for m in METHOD_ARRAY_RE.finditer(text):
+        tables[m.group(1)] = {
+            3 + i: (em.group(3), em.group(2))
+            for i, em in enumerate(ENTRY_RE.finditer(m.group(2)))
+        }
     declared: dict[str, dict[str, Any]] = {}
-    for var, label, _guid_name, table_ref, opts in DECLARE_RE.findall(text):
-        slots = tables.get(table_ref.split(".")[0], {})
-        count = re.search(r'\.slot_count\s*=\s*(\d+)', opts)
+    for m in DECLARE_RE.finditer(text):
+        var, label, _guid_name, table_ref, opts = m.groups()
+        slots = tables.get(table_ref.split(".", 1)[0], {})
+        count = SLOT_COUNT_RE.search(opts)
         policy = "ReturnFixed" if "ReturnFixed" in opts else "Trap"
         declared[var] = {"label": label, "slots": slots, "slot_count": int(count.group(1)) if count else 0,
                          "policy": policy}
     out = []
-    for prov, iid, var in API_RE.findall(text):
+    for m in API_RE.finditer(text):
+        prov, iid, var = m.groups()
         d = declared.get(var)
         if d is None or prov not in guids or iid not in guids:
             continue
@@ -118,7 +142,7 @@ def slot_status(iface: dict[str, Any], slot: int) -> tuple[str, str]:
 
 
 def is_hard(label: str, slot: int) -> str | None:
-    if label in HARD_INTERFACE_LABELS or (label, slot) in HARD_SLOTS:
+    if label in _HARD_INTERFACE_SET or (label, slot) in HARD_SLOTS:
         return HARD_REASON[label]
     return None
 
@@ -133,15 +157,23 @@ def hx(text: str) -> int:
 
 class Graph:
     def __init__(self, functions: Iterable[dict[str, Any]]):
-        self.entries: list[int] = []
-        self.out: dict[int, set[int]] = defaultdict(set)
+        entries: list[int] = []
+        out: dict[int, set[int]] = defaultdict(set)
         for f in functions:
-            e = hx(f["entry"])
-            self.entries.append(e)
-            for c in list(f.get("callees", ())) + list(f.get("tail_calls", ())):
-                self.out[e].add(hx(c))
-        self.entries.sort()
-        self.entry_set = set(self.entries)
+            e = int(f["entry"], 16)
+            entries.append(e)
+            callees = f.get("callees")
+            tail_calls = f.get("tail_calls")
+            if callees or tail_calls:
+                edges = out[e]
+                if callees:
+                    edges.update(int(c, 16) for c in callees)
+                if tail_calls:
+                    edges.update(int(c, 16) for c in tail_calls)
+        entries.sort()
+        self.entries = entries
+        self.out = out
+        self.entry_set = set(entries)
         self.executed: set[int] = set()
         self._rev: dict[int, set[int]] | None = None
 
@@ -154,16 +186,34 @@ class Graph:
     def add_trace(self, pairs: Iterable[tuple[int, int]]) -> int:
         """Adds dispatched (return-address site, target) pairs as edges; returns new edges."""
         n = 0
+        entries = self.entries
+        out = self.out
+        executed = self.executed
+        bisect_right = bisect.bisect_right
+        fn_cache: dict[int, int | None] = {}
+
+        def lookup(va: int) -> int | None:
+            res = fn_cache.get(va, -1)
+            if res != -1:
+                return res
+            i = bisect_right(entries, va) - 1
+            res = None if (i < 0 or va - entries[i] > UNKNOWN_FN_GAP) else entries[i]
+            fn_cache[va] = res
+            return res
+
         for site, target in pairs:
-            src = self.function_of(site - 1)
-            dst = self.function_of(target)
+            src = lookup(site - 1)
+            dst = lookup(target)
             if dst is not None:
-                self.executed.add(dst)
+                executed.add(dst)
             if src is not None:
-                self.executed.add(src)
-                if dst is not None and dst not in self.out[src]:
-                    self.out[src].add(dst)
-                    n += 1
+                executed.add(src)
+                if dst is not None:
+                    edges = out[src]
+                    before = len(edges)
+                    edges.add(dst)
+                    if len(edges) > before:
+                        n += 1
         self._rev = None
         return n
 
@@ -182,16 +232,48 @@ class Graph:
             return {}
         depth = {start: 0}
         q = deque([start])
+        out_get = self.out.get
         while q:
             f = q.popleft()
-            for t in self.out.get(f, ()):
+            targets = out_get(f)
+            if not targets:
+                continue
+            next_d = depth[f] + 1
+            for t in targets:
                 if t not in depth:
-                    depth[t] = depth[f] + 1
+                    depth[t] = next_d
                     q.append(t)
         return depth
 
+    def ancestor_depths(self, limit: int) -> dict[int, int]:
+        """Fewest reverse hops (<= limit) from every reachable fn up to a function in self.executed,
+        computed in a single multi-source forward BFS without constructing reverse()."""
+        if not self.executed:
+            return {}
+        dist: dict[int, int] = {fn: 0 for fn in self.executed}
+        if limit <= 0:
+            return dist
+        frontier = list(self.executed)
+        out_get = self.out.get
+        for hop in range(1, limit + 1):
+            nxt: list[int] = []
+            for f in frontier:
+                targets = out_get(f)
+                if not targets:
+                    continue
+                for t in targets:
+                    if t not in dist:
+                        dist[t] = hop
+                        nxt.append(t)
+            if not nxt:
+                break
+            frontier = nxt
+        return dist
+
     def ancestor_hops(self, fn: int, limit: int) -> int | None:
         """Fewest reverse hops from fn up to a function observed executing, within limit."""
+        if not self.executed:
+            return None
         if fn in self.executed:
             return 0
         rev = self.reverse()
@@ -213,16 +295,19 @@ class Graph:
         return None
 
 
-def parse_targets(text: str) -> list[tuple[int, int]]:
-    pairs = []
-    for raw in text.splitlines():
-        line = raw.split("#")[0].split()
-        if len(line) == 2:
+def _iter_targets(lines: Iterable[str]) -> Iterable[tuple[int, int]]:
+    for raw in lines:
+        head = raw.split("#", 1)[0]
+        parts = head.split()
+        if len(parts) == 2:
             try:
-                pairs.append((hx(line[0]), hx(line[1])))
+                yield int(parts[0], 16), int(parts[1], 16)
             except ValueError:
                 pass
-    return pairs
+
+
+def parse_targets(text: str) -> list[tuple[int, int]]:
+    return list(_iter_targets(text.splitlines()))
 
 
 # ---------------------------------------------------------------------------
@@ -232,16 +317,20 @@ def parse_targets(text: str) -> list[tuple[int, int]]:
 def read_pe_layout(path: Path) -> dict[str, Any]:
     with path.open("rb") as f:
         head = f.read(0x1000)
-    lfanew = struct.unpack_from("<I", head, 0x3C)[0]
-    nsec, = struct.unpack_from("<H", head, lfanew + 6)
-    opt_size, = struct.unpack_from("<H", head, lfanew + 20)
-    opt = lfanew + 24
+        lfanew = struct.unpack_from("<I", head, 0x3C)[0]
+        nsec, = struct.unpack_from("<H", head, lfanew + 6)
+        opt_size, = struct.unpack_from("<H", head, lfanew + 20)
+        opt = lfanew + 24
+        sec = opt + opt_size
+        need = sec + 40 * nsec
+        if need > len(head):
+            head += f.read(need - len(head))
     entry_rva, = struct.unpack_from("<I", head, opt + 16)
     image_base, = struct.unpack_from("<Q", head, opt + 24)
-    sec = opt + opt_size
     sections = []
+    unpack_sec = _SEC_HDR_STRUCT.unpack_from
     for i in range(nsec):
-        name, vsize, va, rsize, raw, _r, _l, _n, _m, chars = struct.unpack_from("<8sIIIIIIHHI", head, sec + 40 * i)
+        name, vsize, va, rsize, raw, _r, _l, _n, _m, chars = unpack_sec(head, sec + 40 * i)
         sections.append({"name": name.rstrip(b"\0").decode("latin1"), "va": va, "vsize": vsize,
                          "raw": raw, "rsize": rsize, "exec": bool(chars & 0x20000000)})
     return {"image_base": image_base, "entry": image_base + entry_rva, "sections": sections}
@@ -250,21 +339,48 @@ def read_pe_layout(path: Path) -> dict[str, Any]:
 def find_iat_sites(path: Path, layout: dict[str, Any], slot_rvas: dict[int, str]) -> dict[str, list[int]]:
     """VAs of `call [rip+d]` / `jmp [rip+d]` through one of the given IAT slots (addresses only)."""
     found: dict[str, list[int]] = defaultdict(list)
-    pat = re.compile(rb"\xff[\x15\x25]")
+    if not slot_rvas:
+        return found
+    finditer = _IAT_CALL_JMP_RE.finditer
+    unpack_i32 = _I32_STRUCT.unpack_from
+    slot_rvas_get = slot_rvas.get
+    image_base = layout["image_base"]
     with path.open("rb") as f:
         for s in layout["sections"]:
             if not s["exec"]:
                 continue
+            sec_len = min(s["rsize"], s["vsize"])
+            if sec_len < 6:
+                continue
             f.seek(s["raw"])
-            data = f.read(min(s["rsize"], s["vsize"]))
-            for m in pat.finditer(data):
-                i = m.start()
-                if i + 6 > len(data):
-                    continue
-                disp, = struct.unpack_from("<i", data, i + 2)
-                name = slot_rvas.get(s["va"] + i + 6 + disp)
-                if name is not None:
-                    found[name].append(layout["image_base"] + s["va"] + i)
+            remaining = sec_len
+            sec_va = s["va"]
+            base_va = image_base + sec_va
+            tail = b""
+            buf_start = 0
+            while remaining > 0:
+                chunk = f.read(min(remaining, _IAT_SCAN_CHUNK))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                buf = tail + chunk if tail else chunk
+                buf_len = len(buf)
+                limit = buf_len - 6
+                if limit >= 0:
+                    for m in finditer(buf):
+                        i = m.start()
+                        if i > limit:
+                            break
+                        disp = unpack_i32(buf, i + 2)[0]
+                        sec_off = buf_start + i
+                        name = slot_rvas_get(sec_va + sec_off + 6 + disp)
+                        if name is not None:
+                            found[name].append(base_va + sec_off)
+                if buf_len >= 5:
+                    tail = buf[buf_len - 5:]
+                    buf_start += buf_len - 5
+                else:
+                    tail = buf
     return found
 
 
@@ -279,13 +395,20 @@ def normalise_guid(g: str) -> str:
     return g.strip("{}").lower()
 
 
-def classify_reach(graph: Graph, fwd: dict[int, int], site: int, anc_depth: int) -> dict[str, Any]:
+def classify_reach(
+    graph: Graph,
+    fwd: dict[int, int],
+    site: int,
+    anc_depth: int,
+    anc_depths: dict[int, int] | None = None,
+) -> dict[str, Any]:
     fn = graph.function_of(site)
     if fn is None:
         return {"tier": "C", "depth": None, "anc": None}
-    if fn in fwd:
-        return {"tier": "A", "depth": fwd[fn], "anc": None}
-    anc = graph.ancestor_hops(fn, anc_depth)
+    d = fwd.get(fn)
+    if d is not None:
+        return {"tier": "A", "depth": d, "anc": None}
+    anc = anc_depths.get(fn) if anc_depths is not None else graph.ancestor_hops(fn, anc_depth)
     return {"tier": "B" if anc is not None else "C", "depth": None, "anc": anc}
 
 
@@ -295,14 +418,31 @@ def best_reach(reaches: list[dict[str, Any]]) -> dict[str, Any]:
                                        r["anc"] if r["anc"] is not None else big))
 
 
-def build_survey(provider: list[dict[str, Any]], survey: dict[str, Any], graph: Graph | None, entry: int | None,
-                 stop: tuple[str, int], anc_depth: int, imports: dict[str, Any] | None) -> dict[str, Any]:
+def build_survey(
+    provider: list[dict[str, Any]],
+    survey: dict[str, Any],
+    graph: Graph | None,
+    entry: int | None,
+    stop: tuple[str, int],
+    anc_depth: int,
+    imports: dict[str, Any] | None,
+    *,
+    fwd: dict[int, int] | None = None,
+    anc_depths: dict[int, int] | None = None,
+) -> dict[str, Any]:
     by_key = {(i["provider"], i["iid"]): i for i in provider}
-    fwd = graph.forward_depths(entry) if graph is not None and entry is not None else {}
+    if fwd is None:
+        fwd = graph.forward_depths(entry) if graph is not None and entry is not None else {}
+    if anc_depths is None and graph is not None:
+        anc_depths = graph.ancestor_depths(anc_depth)
     rows: list[dict[str, Any]] = []
     unregistered: list[dict[str, Any]] = []
-    for src in survey.get("sources", []):
-        for k in src.get("keys", []):
+    ranked: list[dict[str, Any]] = []
+    hard: list[dict[str, Any]] = []
+    counts: dict[str, int] = defaultdict(int)
+    current_stop: dict[str, Any] | None = None
+    for src in survey.get("sources", ()):
+        for k in src.get("keys", ()):
             if len(k["key"]) != 2:
                 continue
             prov, iid = normalise_guid(k["key"][0]), normalise_guid(k["key"][1])
@@ -311,34 +451,39 @@ def build_survey(provider: list[dict[str, Any]], survey: dict[str, Any], graph: 
                 slot = sl["slot"]
                 if slot < 3:
                     continue  # IUnknown
-                sites = [hx(a) for a in sl.get("examples", [])]
                 if iface is None:
                     unregistered.append({"provider": prov, "iid": iid, "slot": slot, "sites": sl["sites"]})
                     continue
+                sites = [int(a, 16) for a in sl.get("examples", ())]
                 status, name = slot_status(iface, slot)
-                reach = best_reach([classify_reach(graph, fwd, s, anc_depth) for s in sites]) \
+                reach = best_reach([classify_reach(graph, fwd, s, anc_depth, anc_depths) for s in sites]) \
                     if graph is not None and sites else None
-                rows.append({
+                hard_stop = is_hard(iface["label"], slot)
+                is_stop = (iface["label"], slot) == stop
+                row = {
                     "interface": iface["label"], "provider": prov, "iid": iid, "slot": slot, "name": name,
-                    "status": status, "hard_stop": is_hard(iface["label"], slot),
+                    "status": status, "hard_stop": hard_stop,
                     "call_sites": sl["sites"], "wrapper_functions": sl["functions"],
                     "caller_sites": sl["caller_sites"], "min_args": sl["min_args"],
                     "tier": reach["tier"] if reach else "?", "depth": reach["depth"] if reach else None,
                     "anc_hops": reach["anc"] if reach else None,
-                    "is_current_stop": (iface["label"], slot) == stop,
+                    "is_current_stop": is_stop,
                     "_sites": sites,
-                })
+                }
+                rows.append(row)
+                counts[status] += 1
+                if is_stop and current_stop is None:
+                    current_stop = row
+                if status == "trap":
+                    if hard_stop:
+                        hard.append(row)
+                    elif not is_stop:
+                        ranked.append(row)
     # Only a trapping slot stops a boot; a fixed-answer stub answers. Order: reachability tier,
     # blast radius (direct callers of the wrappers), then closeness to the entry.
-    ranked = [r for r in rows if r["status"] == "trap" and not r["hard_stop"] and not r["is_current_stop"]]
     ranked.sort(key=lambda r: (TIER_RANK.get(r["tier"], 3), -r["caller_sites"],
                                r["depth"] if r["depth"] is not None else 10**6, r["interface"], r["slot"]))
-    hard = [r for r in rows if r["status"] == "trap" and r["hard_stop"]]
     hard.sort(key=lambda r: (TIER_RANK.get(r["tier"], 3), r["interface"], r["slot"]))
-    counts: dict[str, int] = defaultdict(int)
-    for r in rows:
-        counts[r["status"]] += 1
-    stop_rows = [r for r in rows if r["is_current_stop"]]
     return {
         "schema": SCHEMA, "version": VERSION,
         "stop": {"interface": stop[0], "slot": stop[1]},
@@ -348,33 +493,42 @@ def build_survey(provider: list[dict[str, Any]], survey: dict[str, Any], graph: 
             "functions": len(graph.entries), "reachable_from_entry": len(fwd),
             "observed_executed": len(graph.executed)},
         "unregistered_interface_slots": unregistered,
-        "current_stop": stop_rows[0] if stop_rows else None,
+        "current_stop": current_stop,
         "ranked": ranked, "hard_stops": hard, "all_called_slots": rows, "imports": imports,
     }
 
 
-def summarise_imports(manifest: dict[str, Any], layout: dict[str, Any] | None, pe: Path | None,
-                      graph: Graph | None, fwd: dict[int, int], anc_depth: int) -> dict[str, Any]:
-    imps = manifest.get("imports", [])
-    main_name = next((m.get("file") for m in manifest.get("modules", []) if m.get("role") == "exe"), None)
+def summarise_imports(
+    manifest: dict[str, Any],
+    layout: dict[str, Any] | None,
+    pe: Path | None,
+    graph: Graph | None,
+    fwd: dict[int, int],
+    anc_depth: int,
+    *,
+    anc_depths: dict[int, int] | None = None,
+) -> dict[str, Any]:
+    imps = manifest.get("imports", ())
+    main_name = next((m.get("file") for m in manifest.get("modules", ()) if m.get("role") == "exe"), None)
     counts: dict[str, int] = defaultdict(int)
-    unresolved = []
+    unresolved: list[tuple[dict[str, Any], str]] = []
     for i in imps:
-        counts[i["binding"]] += 1
-        if i["binding"] == "unresolved" and (main_name is None or i["importer"] == main_name):
-            unresolved.append(i)
+        binding = i["binding"]
+        counts[binding] += 1
+        if binding == "unresolved" and (main_name is None or i["importer"] == main_name):
+            lab = f'{i["dll"]}!{i["name"] or "#" + str(i["ordinal"])}'
+            unresolved.append((i, lab))
 
-    def label(i: dict[str, Any]) -> str:
-        return f'{i["dll"]}!{i["name"] or "#" + str(i["ordinal"])}'
-
-    slot_rvas = {hx(i["slot_rva"]): label(i) for i in unresolved}
+    slot_rvas = {int(i["slot_rva"], 16): lab for i, lab in unresolved}
     sites = find_iat_sites(pe, layout, slot_rvas) if layout and pe and slot_rvas else {}
+    if anc_depths is None and graph is not None and sites:
+        anc_depths = graph.ancestor_depths(anc_depth)
     rows = []
-    for i in unresolved:
-        lab = label(i)
-        reach = best_reach([classify_reach(graph, fwd, s, anc_depth) for s in sites[lab]]) \
-            if graph is not None and sites.get(lab) else None
-        rows.append({"import": lab, "reason": i.get("reason"), "call_sites": len(sites.get(lab, [])),
+    for i, lab in unresolved:
+        imp_sites = sites.get(lab)
+        reach = best_reach([classify_reach(graph, fwd, s, anc_depth, anc_depths) for s in imp_sites]) \
+            if graph is not None and imp_sites else None
+        rows.append({"import": lab, "reason": i.get("reason"), "call_sites": len(imp_sites) if imp_sites else 0,
                      "tier": reach["tier"] if reach else "?", "depth": reach["depth"] if reach else None})
     rows.sort(key=lambda r: (TIER_RANK.get(r["tier"], 3), -r["call_sites"], r["import"]))
     return {"total": len(imps), "by_binding": dict(counts), "unresolved_in_main_module": rows}
@@ -390,16 +544,25 @@ def public_row(r: dict[str, Any]) -> dict[str, Any]:
 
 def to_json(s: dict[str, Any], with_addresses: bool) -> str:
     out = dict(s)
+    cache: dict[int, dict[str, Any]] = {}
+
+    def pub(r: dict[str, Any], add_addrs: bool) -> dict[str, Any]:
+        key = id(r)
+        if add_addrs:
+            cached = cache.get(key)
+            if cached is None:
+                p = public_row(r)
+                if with_addresses:
+                    p["call_site_addresses"] = [f"0x{a:x}" for a in r.get("_sites", ())]
+                cache[key] = p
+                return p
+            return cached
+        return public_row(r)
+
     for key in ("ranked", "hard_stops", "all_called_slots"):
-        rows = []
-        for r in s[key]:
-            p = public_row(r)
-            if with_addresses:
-                p["call_site_addresses"] = [f"0x{a:x}" for a in r.get("_sites", [])]
-            rows.append(p)
-        out[key] = rows
+        out[key] = [pub(r, True) for r in s[key]]
     if out["current_stop"]:
-        out["current_stop"] = public_row(out["current_stop"])
+        out["current_stop"] = pub(out["current_stop"], False)
     return json.dumps(out, indent=2)
 
 
@@ -462,7 +625,12 @@ def to_markdown(s: dict[str, Any], top: int) -> str:
 def run_recomp(recomp: Path, args: list[str]) -> None:
     proc = subprocess.run([str(recomp), *args], capture_output=True, text=True)
     if proc.returncode != 0:
-        raise SystemExit(f"{recomp.name} {args[0]} failed: {proc.stderr.strip()[:300]}")
+        raise SystemExit(f"{recomp.name} {args[0]} failed: {_sanitize_text(proc.stderr.strip()[:300])}")
+
+
+def _load_json(path: Path) -> Any:
+    with path.open("r", encoding="utf-8") as fh:
+        return json.load(fh)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -497,19 +665,22 @@ def main(argv: list[str] | None = None) -> int:
             run_recomp(a.recomp, ["discover", str(a.pe), "--out", str(discover_path)])
 
     provider = parse_provider(a.provider_src.read_text(encoding="utf-8", errors="replace"))
-    survey = json.loads(survey_path.read_text(encoding="utf-8"))
-    graph = Graph(json.loads(discover_path.read_text(encoding="utf-8"))["functions"])
+    survey = _load_json(survey_path)
+    graph = Graph(_load_json(discover_path)["functions"])
     if a.targets and a.targets.is_file():
-        graph.add_trace(parse_targets(a.targets.read_text()))
+        with a.targets.open("r", encoding="utf-8", errors="replace") as tf:
+            graph.add_trace(_iter_targets(tf))
     layout = read_pe_layout(a.pe) if a.pe else None
     entry = layout["entry"] if layout else None
     label, _, slot = a.stop.rpartition(":")
+    fwd = graph.forward_depths(entry) if entry is not None else {}
+    anc_depths = graph.ancestor_depths(a.anc_depth)
     imports = None
     if a.program_manifest:
-        fwd = graph.forward_depths(entry) if entry is not None else {}
-        imports = summarise_imports(json.loads(a.program_manifest.read_text(encoding="utf-8")), layout, a.pe,
-                                    graph, fwd, a.anc_depth)
-    result = build_survey(provider, survey, graph, entry, (label, int(slot)), a.anc_depth, imports)
+        imports = summarise_imports(_load_json(a.program_manifest), layout, a.pe,
+                                    graph, fwd, a.anc_depth, anc_depths=anc_depths)
+    result = build_survey(provider, survey, graph, entry, (label, int(slot)), a.anc_depth, imports,
+                          fwd=fwd, anc_depths=anc_depths)
     md = to_markdown(result, a.top)
     if a.json_out:
         a.json_out.write_text(to_json(result, a.with_addresses), encoding="utf-8")
