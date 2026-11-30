@@ -30,6 +30,9 @@
 //                        lifted functions (sub_<guest VA>) / runtime / OS and writes `guest_profile` (flat + inclusive top-N per thread)
 //                        into the boot report plus <report>.guest-profile.collapsed.txt (flamegraph.pl input); with
 //                        --live-executor / --window the executor's pump thread is sampled too (thread_id 4294901761)
+//   --profile-split-ms <ms>[,<ms>]  with --profile-guest: also write one collapsed file per time window
+//                        (<report>.guest-profile.<from>-<to>ms.collapsed.txt, the last one <from>-endms), split at these run
+//                        times in ms since launch (window = [from, to); the first starts at --profile-start-ms; at most 64 points)
 //   --no-present-pacing  presents do not wait for the 60 Hz vblank (benchmarks; gpu/present_pacing.h)
 //   --flush-full         CPU-visible buffer flush compares every buffer / uniform range at every
 //                        submission (the pre-#1963 behaviour; A/B runs)
@@ -96,6 +99,11 @@
 //                        Only in builds with -DPLAYGTA6_NATIVE_EXECUTOR=ON. Works together with
 //                        --gpu-capture and --host-input (keyboard only while the window has focus).
 //                        Closing the window stops the boot cleanly (normal report, stop_requested).
+//   --dump-on-fault      also write a minidump (<report dir>/guest-fault-*.dmp) on a guest fault; host faults and
+//                        the watchdog always write one (Windows). With --watchdog-ms this is the hang dump.
+//   --no-dump-guest-memory  minidumps hold host threads only. Default: every guest thread's stack from rsp up
+//                        (max 1 MiB each) and +-64 KiB around each saved register that points into the arena
+//                        (max 256 MiB in all) are added, so guest frames and heap objects can be read back
 //   --arena-log-limit <n>     address-space events kept in the report log (default 4096)
 //   --no-tls-callbacks / --no-entry / --quiet
 //
@@ -163,6 +171,7 @@
 #include "gpu/native_exec/native_executor.h"
 #endif
 #include "guest/input_script.h"
+#include "guest/profile_windows.h"
 #include "guest/keymap.h"
 #include "guest/stop_message.h"
 #include "gpu/gpu_va_watch.h"
@@ -291,6 +300,7 @@ struct Options {
     bool profile_guest = false;           // --profile-guest[=hz]: per-function flat + inclusive guest profile (report guest_profile + collapsed stacks)
     uint64_t profile_guest_hz = 1000;
     uint64_t profile_start_ms = 0;        // --profile-start-ms: sample only from this time on (a screen's window)
+    std::vector<uint64_t> profile_split_ms;  // --profile-split-ms: extra collapsed-stack files per time window
     std::string audio_dump;         // --audio-dump: WAV of the stereo mix
     std::string audio_mmcss;        // --audio-mmcss / PLAYGTA6_AUDIO_MMCSS (empty = default)
     bool audio_out = false;         // --audio-out: live WASAPI playback of the stereo mix
@@ -346,6 +356,7 @@ struct Options {
     bool quiet = false;
     std::string record_indirect_targets;  // --record-indirect-targets <file>
     bool dump_on_fault = false;  // --dump-on-fault: also write a minidump on a guest fault
+    bool dump_guest_memory = true;  // --no-dump-guest-memory: host-only minidumps
     bool fault_record = true;    // --no-fault-record: no fault_record / entry ring (benchmarks)
     std::vector<std::string> probe_specs;  // --probe SPEC (repeatable), --probe-file FILE (one spec per line)
     std::string probe_out;                 // --probe-out FILE (default <report>.probe.jsonl)
@@ -379,7 +390,8 @@ void usage() {
                  "                     [--cmdline <text>] [--survey] [--max-calls N] [--max-ms N]\n"
                  "                     [--watchdog-ms N] [--stack BYTES] [--host-stack-mb N]\n"
                  "                     [--report <file>] [--summary <file>] [--no-tls-callbacks]\n"
-                 "                     [--no-entry] [--quiet] [--no-fault-record] [--dump-on-fault] [--watch-guest-va <addr>[:len]] [--probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG+OFF,MIN][:caller=ADDR]] [--probe-file FILE] [--probe-out FILE] [--hw-watch [name=]ADDR[,OFF...][:LEN]] [--hw-watch-out FILE] [--record-indirect-targets <file>] [--no-present-pacing] [--no-xmem-shared-pages] [--flush-full|--flush-crosscheck [n]]\n"
+                 "                     [--profile-guest[=hz]] [--profile-start-ms N] [--profile-split-ms <ms>[,<ms>]]\n"
+                 "                     [--no-entry] [--quiet] [--no-fault-record] [--dump-on-fault] [--no-dump-guest-memory] [--watch-guest-va <addr>[:len]] [--probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG+OFF,MIN][:caller=ADDR]] [--probe-file FILE] [--probe-out FILE] [--hw-watch [name=]ADDR[,OFF...][:LEN]] [--hw-watch-out FILE] [--record-indirect-targets <file>] [--no-present-pacing] [--no-xmem-shared-pages] [--flush-full|--flush-crosscheck [n]]\n"
                  "                     [--gpu-capture <file> [--gpu-capture-frames N] [--gpu-capture-payloads]\n"
                  "                      [--gpu-capture-start-ms N | --gpu-capture-start-at-script]]\n"
                  "                     [--native-pipelines] [--fence-lag] [--eager-gpu-objects]\n"
@@ -423,6 +435,8 @@ bool parse(int argc, char** argv, Options& o) {
             o.quiet = true;
         } else if (a == "--dump-on-fault") {
             o.dump_on_fault = true;
+        } else if (a == "--no-dump-guest-memory") {
+            o.dump_guest_memory = false;
         } else if (a == "--no-fault-record") {
             o.fault_record = false;
         } else if (a == "--watch-guest-va" && i + 1 < argc) {
@@ -485,6 +499,12 @@ bool parse(int argc, char** argv, Options& o) {
             o.profile_guest = true;
             if (a.size() > 15) {
                 if (!parse_u64(a.substr(16).c_str(), o.profile_guest_hz) || o.profile_guest_hz == 0) return false;
+            }
+        } else if (a == "--profile-split-ms" && i + 1 < argc) {
+            if (!playgta6::guest::parse_profile_splits(argv[++i], o.profile_split_ms)) {
+                std::fprintf(stderr, "--profile-split-ms: <ms>[,<ms>] (at most %zu points)\n",
+                             playgta6::guest::kMaxProfileSplits);
+                return false;
             }
         } else if (a == "--no-present-pacing") {
             o.present_pacing = false;
@@ -1029,6 +1049,8 @@ struct GuestProfileThread {
 };
 std::map<uint32_t, GuestProfileThread> g_gp_threads;
 std::map<std::string, uint64_t> g_gp_collapsed;
+playgta6::guest::ProfileWindows g_gp_windows;  // --profile-split-ms, one collapsed map per window
+size_t g_gp_window = 0;
 uint64_t g_gp_dropped_stacks = 0;
 uint64_t g_gp_rounds = 0;
 double g_gp_elapsed_ms = 0;
@@ -1120,6 +1142,7 @@ void gp_record(uint32_t thread_id, const CONTEXT& ctx, uint64_t top) {
     if (!outer_guest.empty()) {
         ++t.entry[outer_guest];
     }
+    g_gp_windows.add(g_gp_window, stack);
     auto it = g_gp_collapsed.find(stack);
     if (it != g_gp_collapsed.end()) {
         ++it->second;
@@ -1187,10 +1210,17 @@ void gp_finish() {
     }
     const std::string path = g_options.report + ".guest-profile.collapsed.txt";
     write_text(path, collapsed);
+    for (size_t w = 0; w < g_gp_windows.size(); ++w) {
+        write_text(g_options.report + ".guest-profile." +
+                       playgta6::guest::profile_window_label(g_options.profile_split_ms, g_options.profile_start_ms, w) +
+                       ".collapsed.txt",
+                   g_gp_windows.text(w));
+    }
     std::fprintf(stderr, "[harness] guest profile: %" PRIu64 " samples, collapsed stacks in %s\n", total, path.c_str());
 }
 
 void profile_loop(uint64_t interval_us, uint64_t start_ms) {
+    g_gp_windows.configure(g_options.profile_split_ms.size(), kGpMaxCollapsedKeys);
     const auto begin = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point sampling_begin{};
     while (!g_profile_stop.load(std::memory_order_relaxed)) {
@@ -1203,6 +1233,9 @@ void profile_loop(uint64_t interval_us, uint64_t start_ms) {
             std::lock_guard<std::mutex> lock(g_profile_mutex);
             threads = g_profile_threads;
         }
+        const auto run_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count());
+        g_gp_window = playgta6::guest::profile_window_index(g_options.profile_split_ms, run_ms);
         for (const SampledThread& t : threads) {
             if (SuspendThread(t.handle) == static_cast<DWORD>(-1)) {
                 continue;
@@ -1451,6 +1484,7 @@ bool start_live_window() {
     options.fixed_stream_size = true;
     g_live.set_tick_hook(&live_title_tick, 250);
     g_live.set_finish_hook([](ne::NativeExecutor& exec) {
+        exec.skip_host_teardown();  // the harness exits after the pump: no object-by-object free
         std::lock_guard<std::mutex> lock(g_live_final_mutex);
         g_live_final_stats = exec.stats_json();
         if (exec.faulted()) {
@@ -1747,8 +1781,18 @@ void arm_exit_backstop(int code) { g_backstop_code.store(code); }
     std::_Exit(code);
 }
 
+// A guest thread outliving the finished boot faults (its report is already built; the boot thread
+// is tearing the executor down and writes it): park it instead of turning the run into a fault.
+void park_late_guest_fault(const char* kind) {
+    if (!guest::late_guest_fault(kind)) return;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::hours(1));
+    }
+}
+
 // Reports a host fault once and terminates; later/concurrent faults just terminate.
 [[noreturn]] void host_fault(const char* kind, uint64_t address, uint64_t pc, int code) {
+    park_late_guest_fault(kind);
     arm_exit_backstop(code);
     if (claim_report()) {
         if (guest::report_host_fault(kind, address, pc)) {
@@ -1891,6 +1935,7 @@ LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* info) {
         address = static_cast<uint64_t>(info->ExceptionRecord->ExceptionInformation[1]);
     }
     const uint64_t pc = reinterpret_cast<uint64_t>(info->ExceptionRecord->ExceptionAddress);
+    park_late_guest_fault(kind);  // before the stack hint and minidump of a real fault
     print_host_stack_hint(info->ContextRecord->Rsp);
     if (code != EXCEPTION_BREAKPOINT && !g_finishing.load()) {
         const std::string path = guest::minidump::select_path(g_options.report, "host", kind,
@@ -1903,8 +1948,33 @@ LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* info) {
     host_fault(kind, address, pc, kExitHostFault);
 }
 
+// Dump memory provider (guest/minidump_writer.h set_memory_provider; runs on the requesting thread,
+// possibly in a fault handler, so no heap): guest stacks and register-referenced guest memory as
+// host address ranges, planned by guest::minidump::plan_guest_memory. Serialized by the writer.
+size_t guest_dump_ranges(guest::minidump::Writer::MemoryRange* out, size_t max) {
+    constexpr size_t kThreads = 256, kPlanned = 1024;
+    uint64_t guest_base = 0, space_base = 0, space_size = 0;
+    if (!guest::guest_address_space(&guest_base, &space_base, &space_size)) return 0;
+    static guest::GuestThreadSnapshot snapshots[kThreads];
+    static guest::minidump::GuestThreadRegs regs[kThreads];
+    static guest::minidump::VaRange plan[kPlanned];
+    const size_t threads = guest::snapshot_guest_threads(snapshots, kThreads);
+    for (size_t i = 0; i < threads; ++i) {
+        regs[i].rsp = snapshots[i].rsp;
+        regs[i].stack_limit = snapshots[i].stack_limit;
+        regs[i].stack_top = snapshots[i].stack_top;
+        std::memcpy(regs[i].gpr, snapshots[i].gpr, sizeof(regs[i].gpr));
+    }
+    const size_t planned = guest::minidump::plan_guest_memory(regs, threads, space_base, space_size,
+                                                              guest::minidump::GuestMemoryLimits{}, plan, kPlanned);
+    size_t n = 0;
+    for (size_t i = 0; i < planned && n < max; ++i) out[n++] = {guest_base + plan[i].base, plan[i].size};
+    return n;
+}
+
 void install_host_fault_handlers() {
-    guest::minidump::Writer::init();  // dbghelp + dumper thread before any fault
+    guest::minidump::Writer::init();  // the dump helper process before any fault
+    if (g_options.dump_guest_memory) guest::minidump::Writer::set_memory_provider(&guest_dump_ranges);
     guest::set_fault_hook(&guest_fault_hook);
     // Last in the vectored chain: the os layer's handlers (lazy commit-on-first-touch, #1077, and
     // shared-view write tracking) resolve their faults and resume; they are registered on first
@@ -2135,10 +2205,7 @@ int main(int argc, char** argv) {
         const std::string path = from_flag ? g_options.bcpack_tables : (env != nullptr ? env : "");
         if (!path.empty()) {
             std::string error;
-            if (os::bcpack::load_tables_file(path, &error)) {
-                std::fprintf(stderr, "[harness] BCPack tables loaded from %s (%s)\n", path.c_str(),
-                             os::bcpack::supported_formats(*os::bcpack::active_tables()).c_str());
-            } else {
+            if (!os::bcpack::load_tables_file(path, &error)) {
                 std::fprintf(stderr, "[harness] %s: BCPack tables not loaded: %s\n", from_flag ? "error" : "warning",
                              error.c_str());
                 if (from_flag) {
@@ -2146,6 +2213,8 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        const auto active = os::bcpack::active_tables();
+        std::fprintf(stderr, "[harness] %s\n", os::bcpack::tables_status_line(active.get(), path).c_str());
     }
     // Write tracking on the guest address space (Windows): the GPU layer then compares only the
     // written pages of CPU-visible buffers at each ExecuteCommandLists instead of whole buffers.
@@ -2201,6 +2270,9 @@ int main(int argc, char** argv) {
         // texels are never uploaded.
         device_options.bridge.features = static_cast<uint32_t>(g_options.wgpu_features & gpu::pso::WgpuFeature::All);
         std::fprintf(stderr, "[harness] WebGPU features 0x%x\n", device_options.bridge.features);
+        // --dump-inputs: the bridge logs how the listed pipelines' table slots decoded ([slot-trace]).
+        device_options.bridge.slot_trace_keys = g_options.dump_inputs;
+        device_options.bridge.slot_trace_presents = g_options.dump_targets_at;
         if (!g_options.dump_pipelines.empty()) {
             // The dump is derived from the title: any directory, but never inside a repository
             // checkout (an ancestor holding `.git`) unless it sits under a gitignored `work` dir.
@@ -2311,7 +2383,12 @@ int main(int argc, char** argv) {
 #ifdef PLAYGTA6_NATIVE_EXECUTOR
                      // --live-executor: build only while the pump is idle, so a prewarm compile never
                      // queues ahead of the title's own batches (it starved the menu-to-ingame load).
-                     []() { return !g_live_started || g_live.idle(); }
+                     []() { return !g_live_started || g_live.idle(); },
+                     // ... but a busy pump still takes one build per interval while no compile (shader
+                     // worker job, async pipeline) is outstanding: the build then neither queues behind
+                     // nor delays a compile of the title's, and the warm list is not starved by a
+                     // pump that is never idle during the load.
+                     []() { return g_live_started && ne::compile_idle(); }
 #else
                      {}
 #endif
@@ -2336,6 +2413,7 @@ int main(int argc, char** argv) {
             o += ", \"drops_by_program\": " + dg::drop_table().by_program_json();
             o += "}";
             o += ",\n  \"pipeline_prewarm\": " + gpu::prewarm_host_report_json();
+            o += ",\n  \"pipeline_pending\": " + gpu::pipeline_pending_report_json();
 #ifdef PLAYGTA6_NATIVE_EXECUTOR
             {
                 // stop_live_window() ran before the report: use the stats it captured on the executor thread.
@@ -2506,6 +2584,8 @@ int main(int argc, char** argv) {
     // the browser's input bridge writes (the title reads it through the GameInput adapter).
     static playgta6::InputState script_input{};
     static std::unique_ptr<playgta6::guest::InputScriptPlayer> script_player;
+    static playgta6::InputState host_state{};
+    static playgta6::guest::InputHandover input_handover;
     if (!g_options.watch_gpu_va.empty()) {
         std::string error;
         if (!gpu::va_watch::configure(g_options.watch_gpu_va, &error)) {
@@ -2580,9 +2660,21 @@ int main(int argc, char** argv) {
         // press edge so the title's next GameInput reading still sees it once, as with --host-input.
         script_player->set_on_write([] { playgta6::os::scarlett::sample_game_input_presses(); });
         script_player->set_log(true);
+        if (g_options.host_input) {
+            // Script first, then the real keyboard/pad: at the end of the script or at the first host event.
+            script_player->set_live_yield_probe([] { return playgta6::guest::host_input_active(host_state); });
+            script_player->set_on_done([](bool yielded) {
+                const auto reason = yielded ? playgta6::guest::HandoverReason::HostInput
+                                            : playgta6::guest::HandoverReason::ScriptFinished;
+                if (input_handover.engage(reason)) {
+                    playgta6::os::scarlett::set_game_input_state(&host_state);
+                    std::fprintf(stderr, "[harness] %s\n", playgta6::guest::InputHandover::message(reason));
+                }
+            });
+        }
         script_player->start();
-    } else if (g_options.host_input) {
-        static playgta6::InputState host_state{};
+    }
+    if (g_options.host_input) {
         static playgta6::guest::host_input::HostInputSource host_source(&host_state);
         {
             playgta6::guest::keymap::Keymap map;
@@ -2598,7 +2690,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[harness] keymap: %s%s\n", used.empty() ? "built-in table" : used.c_str(),
                          map.mouse_look ? " (mouse look on)" : "");
         }
-        playgta6::os::scarlett::set_game_input_state(&host_state);
+        if (!script_player) {
+            playgta6::os::scarlett::set_game_input_state(&host_state);
+        }
         playgta6::os::scarlett::set_game_input_press_sampler(true);
         static playgta6::guest::InputRecorder recorder;
         if (!g_options.record_input.empty()) {
@@ -2614,7 +2708,8 @@ int main(int argc, char** argv) {
         g_host_source.store(&host_source);
 #endif
         host_source.start();
-        std::fprintf(stderr, "[harness] host input: XInput pad + keyboard\n");
+        std::fprintf(stderr, "[harness] host input: XInput pad + keyboard%s\n",
+                     script_player ? " (after the input script)" : "");
     }
     if (!g_options.record_input.empty() && !g_options.host_input) {
         std::fprintf(stderr, "[harness] --record-input needs --host-input\n");

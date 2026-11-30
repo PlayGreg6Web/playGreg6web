@@ -8,7 +8,7 @@
 //!   [`BasicBlock::diagnostics`] say why and its terminator is [`Terminator::Invalid`].
 //! - Every [`Function::resume_targets`] address is the start of a block of the function.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, btree_map::Entry};
 
 use iced_x86::Instruction;
 
@@ -239,8 +239,19 @@ impl JumpTable {
 
     /// Distinct case targets (of every alternate too) sorted in ascending VA order.
     pub fn unique_targets(&self) -> Vec<u64> {
-        let unique: BTreeSet<u64> = self.all_targets().collect();
-        unique.into_iter().collect()
+        let cap = self.targets.len()
+            + self
+                .alternates
+                .iter()
+                .map(|t| t.targets.len())
+                .sum::<usize>();
+        let mut unique = Vec::with_capacity(cap);
+        unique.extend(self.all_targets());
+        if unique.len() > 1 {
+            unique.sort_unstable();
+            unique.dedup();
+        }
+        unique
     }
 }
 
@@ -322,30 +333,40 @@ impl BasicBlock {
 
     /// Canonically sort and deduplicate `successors`, `calls`, and `diagnostics` in place.
     pub fn canonicalize(&mut self) {
-        self.successors.sort_by_key(Edge::canonical_sort_key);
-        self.successors.dedup();
-        self.calls.sort();
-        self.calls.dedup();
-        self.diagnostics.sort();
-        self.diagnostics.dedup();
+        if self.successors.len() > 1 {
+            self.successors
+                .sort_unstable_by_key(Edge::canonical_sort_key);
+            self.successors.dedup();
+        }
+        if self.calls.len() > 1 {
+            self.calls.sort_unstable();
+            self.calls.dedup();
+        }
+        if self.diagnostics.len() > 1 {
+            self.diagnostics.sort_unstable();
+            self.diagnostics.dedup();
+        }
     }
 
     /// Return a canonically sorted, deduplicated copy of `self.successors`.
     pub fn canonical_successors(&self) -> Vec<Edge> {
         let mut edges = self.successors.clone();
-        edges.sort_by_key(Edge::canonical_sort_key);
-        edges.dedup();
+        if edges.len() > 1 {
+            edges.sort_unstable_by_key(Edge::canonical_sort_key);
+            edges.dedup();
+        }
         edges
     }
 
     /// Distinct intra-function successor block VAs, sorted ascending.
     pub fn intra_successors(&self) -> Vec<u64> {
-        let unique: BTreeSet<u64> = self
-            .successors
-            .iter()
-            .filter_map(Edge::intra_target)
-            .collect();
-        unique.into_iter().collect()
+        let mut unique = Vec::with_capacity(self.successors.len());
+        unique.extend(self.successors.iter().filter_map(Edge::intra_target));
+        if unique.len() > 1 {
+            unique.sort_unstable();
+            unique.dedup();
+        }
+        unique
     }
 }
 
@@ -362,6 +383,13 @@ pub enum CfgValidationIssue {
     MissingTarget { from: u64, target: u64 },
     /// A `resume_targets` address has no block in `Function::blocks`.
     MissingResumeTarget { target: u64 },
+}
+
+/// Single-pass reverse postorder, immediate dominators, and reachable predecessors for a function.
+pub(crate) struct DominatorInfo {
+    pub rpo: Vec<u64>,
+    pub idoms: BTreeMap<u64, u64>,
+    pub preds: BTreeMap<u64, Vec<u64>>,
 }
 
 /// A discovered function: its entry plus every block reachable through intra-function edges.
@@ -468,23 +496,40 @@ impl Function {
 
     /// Distinct tail-call targets sorted in ascending VA order.
     pub fn canonical_tail_calls(&self) -> Vec<u64> {
-        let unique: BTreeSet<u64> = self.tail_calls().collect();
-        unique.into_iter().collect()
+        let mut unique: Vec<u64> = self.tail_calls().collect();
+        if unique.len() > 1 {
+            unique.sort_unstable();
+            unique.dedup();
+        }
+        unique
+    }
+
+    /// Populate `out` with canonically sorted, deduplicated in-graph intra-function successor VAs
+    /// of `va`, reusing `out`'s allocation.
+    fn collect_intra_successors_into(&self, va: u64, out: &mut Vec<u64>) {
+        out.clear();
+        let Some(block) = self.blocks.get(&va) else {
+            return;
+        };
+        for edge in &block.successors {
+            if let Some(target) = edge.intra_target()
+                && self.blocks.contains_key(&target)
+            {
+                out.push(target);
+            }
+        }
+        if out.len() > 1 {
+            out.sort_unstable();
+            out.dedup();
+        }
     }
 
     /// Canonically sorted, deduplicated intra-function successor VAs of `va` that exist in
     /// `self.blocks`. Returns an empty `Vec` if `va` is missing or has no in-graph successors.
     pub fn intra_successors(&self, va: u64) -> Vec<u64> {
-        let Some(block) = self.blocks.get(&va) else {
-            return Vec::new();
-        };
-        let unique: BTreeSet<u64> = block
-            .successors
-            .iter()
-            .filter_map(Edge::intra_target)
-            .filter(|target| self.blocks.contains_key(target))
-            .collect();
-        unique.into_iter().collect()
+        let mut out = Vec::new();
+        self.collect_intra_successors_into(va, &mut out);
+        out
     }
 
     /// Deterministic map from every block VA to its canonically sorted, deduplicated in-graph
@@ -499,26 +544,23 @@ impl Function {
     /// Deterministic map from every block VA to its canonically sorted, deduplicated predecessor
     /// VAs. Only edges targeting blocks present in `self.blocks` are recorded.
     pub fn predecessors(&self) -> BTreeMap<u64, Vec<u64>> {
-        let mut preds: BTreeMap<u64, BTreeSet<u64>> = self
-            .blocks
-            .keys()
-            .map(|&va| (va, BTreeSet::new()))
-            .collect();
+        let mut preds: BTreeMap<u64, Vec<u64>> =
+            self.blocks.keys().map(|&va| (va, Vec::new())).collect();
 
+        // `self.blocks` is iterated in strictly ascending `src` order, so checking the last
+        // element keeps every predecessor list sorted and duplicate-free without a `BTreeSet`.
         for (&src, block) in &self.blocks {
             for edge in &block.successors {
                 if let Some(dst) = edge.intra_target()
                     && let Some(dst_preds) = preds.get_mut(&dst)
+                    && dst_preds.last() != Some(&src)
                 {
-                    dst_preds.insert(src);
+                    dst_preds.push(src);
                 }
             }
         }
 
         preds
-            .into_iter()
-            .map(|(va, set)| (va, set.into_iter().collect()))
-            .collect()
     }
 
     /// Canonically sorted, deduplicated predecessor VAs of `va` (empty if `va` is not in
@@ -527,17 +569,17 @@ impl Function {
         if !self.blocks.contains_key(&va) {
             return Vec::new();
         }
-        let mut preds: BTreeSet<u64> = BTreeSet::new();
+        let mut preds: Vec<u64> = Vec::new();
         for (&src, block) in &self.blocks {
             if block
                 .successors
                 .iter()
                 .any(|edge| edge.intra_target() == Some(va))
             {
-                preds.insert(src);
+                preds.push(src);
             }
         }
-        preds.into_iter().collect()
+        preds
     }
 
     /// Deterministic, cycle-safe iterative BFS starting at `start` over existing intra-function
@@ -552,18 +594,23 @@ impl Function {
         if self.blocks.is_empty() {
             return Vec::new();
         }
-        let valid_roots: BTreeSet<u64> = roots
+        let mut valid_roots: Vec<u64> = roots
             .into_iter()
             .filter(|va| self.blocks.contains_key(va))
             .collect();
         if valid_roots.is_empty() {
             return Vec::new();
         }
+        if valid_roots.len() > 1 {
+            valid_roots.sort_unstable();
+            valid_roots.dedup();
+        }
 
         let max_nodes = self.blocks.len();
-        let mut visited: BTreeSet<u64> = BTreeSet::new();
+        let mut visited: HashSet<u64> = HashSet::with_capacity(max_nodes);
         let mut queue: VecDeque<u64> = VecDeque::with_capacity(valid_roots.len());
         let mut order: Vec<u64> = Vec::with_capacity(max_nodes);
+        let mut succs: Vec<u64> = Vec::new();
 
         for root in valid_roots {
             if visited.insert(root) {
@@ -576,7 +623,8 @@ impl Function {
             if order.len() >= max_nodes {
                 break;
             }
-            for target in self.intra_successors(va) {
+            self.collect_intra_successors_into(va, &mut succs);
+            for &target in &succs {
                 if visited.insert(target) {
                     queue.push_back(target);
                 }
@@ -597,7 +645,7 @@ impl Function {
         if !self.blocks.contains_key(&start) {
             return Vec::new();
         }
-        let mut visited: BTreeSet<u64> = BTreeSet::new();
+        let mut visited: HashSet<u64> = HashSet::with_capacity(self.blocks.len());
         let mut order: Vec<u64> = Vec::with_capacity(self.blocks.len());
         let mut stack: Vec<(u64, Vec<u64>, usize)> = Vec::new();
 
@@ -629,26 +677,30 @@ impl Function {
         order
     }
 
-    /// Deterministic, cycle-safe immediate dominator map for every reachable non-entry block
-    /// computed via the iterative Cooper-Harvey-Kennedy algorithm over [`Self::reverse_postorder`].
-    ///
-    /// Maps every reachable block VA (excluding `self.entry`) to its immediate dominator VA.
-    /// Returns an empty map if `self.entry` is missing from `self.blocks` or has no reachable
-    /// non-entry descendants.
-    pub fn immediate_dominators(&self) -> BTreeMap<u64, u64> {
+    /// Computes `(rpo, idom_by_rpo_idx, preds_by_rpo_idx)` via Cooper-Harvey-Kennedy.
+    fn compute_idom_raw(&self) -> (Vec<u64>, Vec<Option<usize>>, Vec<Vec<usize>>) {
         let rpo = self.reverse_postorder();
         let n = rpo.len();
         if n <= 1 {
-            return BTreeMap::new();
+            let mut preds = vec![Vec::new(); n];
+            if n == 1 {
+                let mut succs = Vec::new();
+                self.collect_intra_successors_into(rpo[0], &mut succs);
+                if succs.contains(&rpo[0]) {
+                    preds[0].push(0);
+                }
+            }
+            return (rpo, vec![Some(0); n], preds);
         }
-        let rpo_index: BTreeMap<u64, usize> = rpo
-            .iter()
-            .enumerate()
-            .map(|(idx, &va)| (va, idx))
-            .collect();
+        let mut rpo_index: HashMap<u64, usize> = HashMap::with_capacity(n);
+        for (idx, &va) in rpo.iter().enumerate() {
+            rpo_index.insert(va, idx);
+        }
         let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut succs: Vec<u64> = Vec::new();
         for (src_idx, &va) in rpo.iter().enumerate() {
-            for succ in self.intra_successors(va) {
+            self.collect_intra_successors_into(va, &mut succs);
+            for &succ in &succs {
                 if let Some(&dst_idx) = rpo_index.get(&succ) {
                     preds[dst_idx].push(src_idx);
                 }
@@ -708,8 +760,46 @@ impl Function {
             }
         }
 
-        let mut out = BTreeMap::new();
+        (rpo, idom, preds)
+    }
+
+    /// Computes reverse postorder, immediate dominator map, and reachable predecessor map in one
+    /// pass (shared by CFG-aware jump-table resolution).
+    pub(crate) fn compute_dominators_with_rpo(&self) -> DominatorInfo {
+        let (rpo, idom, preds) = self.compute_idom_raw();
+        let n = rpo.len();
+        let mut idoms = BTreeMap::new();
         for i in 1..n {
+            if let Some(dom_idx) = idom[i] {
+                idoms.insert(rpo[i], rpo[dom_idx]);
+            }
+        }
+        let mut pred_map = BTreeMap::new();
+        for (i, pred_idxs) in preds.into_iter().enumerate() {
+            let mut vas: Vec<u64> = pred_idxs.into_iter().map(|p| rpo[p]).collect();
+            if vas.len() > 1 {
+                vas.sort_unstable();
+                vas.dedup();
+            }
+            pred_map.insert(rpo[i], vas);
+        }
+        DominatorInfo {
+            rpo,
+            idoms,
+            preds: pred_map,
+        }
+    }
+
+    /// Deterministic, cycle-safe immediate dominator map for every reachable non-entry block
+    /// computed via the iterative Cooper-Harvey-Kennedy algorithm over [`Self::reverse_postorder`].
+    ///
+    /// Maps every reachable block VA (excluding `self.entry`) to its immediate dominator VA.
+    /// Returns an empty map if `self.entry` is missing from `self.blocks` or has no reachable
+    /// non-entry descendants.
+    pub fn immediate_dominators(&self) -> BTreeMap<u64, u64> {
+        let (rpo, idom, _) = self.compute_idom_raw();
+        let mut out = BTreeMap::new();
+        for i in 1..rpo.len() {
             if let Some(dom_idx) = idom[i] {
                 out.insert(rpo[i], rpo[dom_idx]);
             }
@@ -799,8 +889,8 @@ impl Function {
             Black,
         }
 
-        let mut color: BTreeMap<u64, Color> = BTreeMap::new();
-        let mut back: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut color: HashMap<u64, Color> = HashMap::with_capacity(self.blocks.len());
+        let mut back: Vec<(u64, u64)> = Vec::new();
         let mut roots: Vec<u64> = Vec::with_capacity(self.blocks.len());
         if self.blocks.contains_key(&self.entry) {
             roots.push(self.entry);
@@ -829,7 +919,7 @@ impl Function {
                             stack.push((dst, self.intra_successors(dst), 0));
                         }
                         Some(Color::Gray) => {
-                            back.insert((src, dst));
+                            back.push((src, dst));
                         }
                         Some(Color::Black) => {}
                     }
@@ -841,7 +931,11 @@ impl Function {
             }
         }
 
-        back.into_iter().collect()
+        if back.len() > 1 {
+            back.sort_unstable();
+            back.dedup();
+        }
+        back
     }
 
     /// Whether the intra-function CFG contains any cycle (including self-loops or unreachable
@@ -855,14 +949,20 @@ impl Function {
     pub fn missing_targets(&self) -> BTreeMap<u64, Vec<u64>> {
         let mut missing: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         for (&src, block) in &self.blocks {
-            let dangling: BTreeSet<u64> = block
-                .successors
-                .iter()
-                .filter_map(Edge::intra_target)
-                .filter(|target| !self.blocks.contains_key(target))
-                .collect();
+            let mut dangling: Vec<u64> = Vec::new();
+            for edge in &block.successors {
+                if let Some(target) = edge.intra_target()
+                    && !self.blocks.contains_key(&target)
+                {
+                    dangling.push(target);
+                }
+            }
             if !dangling.is_empty() {
-                missing.insert(src, dangling.into_iter().collect());
+                if dangling.len() > 1 {
+                    dangling.sort_unstable();
+                    dangling.dedup();
+                }
+                missing.insert(src, dangling);
             }
         }
         missing
@@ -913,7 +1013,12 @@ impl Function {
 mod tests {
     use super::*;
 
-    fn make_block(start: u64, end: u64, terminator: Terminator, successors: Vec<Edge>) -> BasicBlock {
+    fn make_block(
+        start: u64,
+        end: u64,
+        terminator: Terminator,
+        successors: Vec<Edge>,
+    ) -> BasicBlock {
         BasicBlock {
             start,
             end,
@@ -942,7 +1047,10 @@ mod tests {
         assert!(func.predecessors_of(0x1000).is_empty());
         assert!(func.bfs_from(0x1000).is_empty());
         assert!(func.reachable_blocks().is_empty());
-        assert!(func.reachable_from_roots([0x2000, 0x1000, 0x1000]).is_empty());
+        assert!(
+            func.reachable_from_roots([0x2000, 0x1000, 0x1000])
+                .is_empty()
+        );
         assert!(func.postorder_from(0x1000).is_empty());
         assert!(func.reverse_postorder().is_empty());
         assert!(func.back_edges().is_empty());
@@ -975,7 +1083,10 @@ mod tests {
         );
         assert_eq!(func.intra_successors(0x1000), vec![0x1000]);
         assert_eq!(func.predecessors_of(0x1000), vec![0x1000]);
-        assert_eq!(func.predecessors(), BTreeMap::from([(0x1000, vec![0x1000])]));
+        assert_eq!(
+            func.predecessors(),
+            BTreeMap::from([(0x1000, vec![0x1000])])
+        );
         assert_eq!(func.reachable_blocks(), vec![0x1000]);
         assert_eq!(func.postorder_from(0x1000), vec![0x1000]);
         assert_eq!(func.reverse_postorder(), vec![0x1000]);
@@ -1067,10 +1178,7 @@ mod tests {
 
         assert_eq!(
             func.missing_targets(),
-            BTreeMap::from([
-                (0x1000, vec![0xBEEF, 0xDEAD]),
-                (0x1010, vec![0xFEED]),
-            ])
+            BTreeMap::from([(0x1000, vec![0xBEEF, 0xDEAD]), (0x1010, vec![0xFEED]),])
         );
         assert_eq!(
             func.validate(),
@@ -1143,9 +1251,18 @@ mod tests {
             0x1020,
             0x1024,
             Terminator::Jump,
-            vec![Edge::TailCall(0x6000), Edge::TailCall(0x5000), Edge::TailCall(0x6000)],
+            vec![
+                Edge::TailCall(0x6000),
+                Edge::TailCall(0x5000),
+                Edge::TailCall(0x6000),
+            ],
         );
-        let b4_a = make_block(0x1030, 0x1031, Terminator::Return, vec![Edge::Return, Edge::Return]);
+        let b4_a = make_block(
+            0x1030,
+            0x1031,
+            Terminator::Return,
+            vec![Edge::Return, Edge::Return],
+        );
 
         // Second construction: reversed block order, duplicate block entry, permuted edge/call/diag order.
         let mut b1_b_part1 = make_block(
@@ -1259,7 +1376,10 @@ mod tests {
 
         assert!(!func.has_cycle());
         assert!(func.back_edges().is_empty());
-        assert_eq!(func.reachable_blocks(), vec![0x1000, 0x1010, 0x1020, 0x1030]);
+        assert_eq!(
+            func.reachable_blocks(),
+            vec![0x1000, 0x1010, 0x1020, 0x1030]
+        );
         assert_eq!(func.predecessors_of(0x1030), vec![0x1010, 0x1020]);
 
         let rpo = func.reverse_postorder();
@@ -1279,7 +1399,12 @@ mod tests {
             } else {
                 0x1000
             };
-            blocks.push(make_block(va, va + 4, Terminator::Jump, vec![Edge::Jump(next)]));
+            blocks.push(make_block(
+                va,
+                va + 4,
+                Terminator::Jump,
+                vec![Edge::Jump(next)],
+            ));
         }
         let func = Function::from_blocks(0x1000, blocks);
 
@@ -1338,7 +1463,12 @@ mod tests {
 
         let missing_entry = Function::from_blocks(
             0x9000,
-            [make_block(0x1000, 0x1004, Terminator::Return, vec![Edge::Return])],
+            [make_block(
+                0x1000,
+                0x1004,
+                Terminator::Return,
+                vec![Edge::Return],
+            )],
         );
         assert!(missing_entry.immediate_dominators().is_empty());
         assert!(!missing_entry.dominates(0x1000, 0x1000));
@@ -1347,7 +1477,12 @@ mod tests {
 
         let single = Function::from_blocks(
             0x1000,
-            [make_block(0x1000, 0x1004, Terminator::Return, vec![Edge::Return])],
+            [make_block(
+                0x1000,
+                0x1004,
+                Terminator::Return,
+                vec![Edge::Return],
+            )],
         );
         assert!(single.immediate_dominators().is_empty());
         assert!(single.dominates(0x1000, 0x1000));
@@ -1363,7 +1498,12 @@ mod tests {
         let linear = Function::from_blocks(
             0x1000,
             [
-                make_block(0x1000, 0x1010, Terminator::Fallthrough, vec![Edge::Fallthrough(0x1010)]),
+                make_block(
+                    0x1000,
+                    0x1010,
+                    Terminator::Fallthrough,
+                    vec![Edge::Fallthrough(0x1010)],
+                ),
                 make_block(0x1010, 0x1020, Terminator::Jump, vec![Edge::Jump(0x1020)]),
                 make_block(0x1020, 0x1030, Terminator::Jump, vec![Edge::Jump(0x1030)]),
                 make_block(0x1030, 0x1031, Terminator::Return, vec![Edge::Return]),
@@ -1417,8 +1557,14 @@ mod tests {
         assert!(diamond.dominates(0x1010, 0x1040));
         assert!(!diamond.dominates(0x1020, 0x1040));
         assert!(!diamond.dominates(0x1030, 0x1040));
-        assert_eq!(diamond.dominator_chain(0x1040), vec![0x1000, 0x1010, 0x1040]);
-        assert_eq!(diamond.dominator_chain(0x1020), vec![0x1000, 0x1010, 0x1020]);
+        assert_eq!(
+            diamond.dominator_chain(0x1040),
+            vec![0x1000, 0x1010, 0x1040]
+        );
+        assert_eq!(
+            diamond.dominator_chain(0x1020),
+            vec![0x1000, 0x1010, 0x1020]
+        );
     }
 
     #[test]

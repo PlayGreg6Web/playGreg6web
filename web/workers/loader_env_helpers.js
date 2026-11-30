@@ -9,6 +9,88 @@
 
 (function initPlayGta6LoaderEnvHelpers(root) {
   const EMSCRIPTEN_PTHREAD_WORKER_NAME = 'em-pthread';
+  const EMSCRIPTEN_PTHREAD_WORKER_PREFIX = `${EMSCRIPTEN_PTHREAD_WORKER_NAME}-`;
+  const EMPTY_OPTS = Object.freeze({});
+  const WASM_METRICS_TABLE_SIZE_KEYS = Object.freeze([
+    'totalTableSize',
+    'total_table_size',
+    'tableSize',
+    'table_size',
+    'wasmTableSize',
+    'wasm_table_size',
+  ]);
+  const WASM_METRICS_TOP_TABLE_SIZE_KEYS = Object.freeze([
+    'totalTableSize',
+    'total_table_size',
+    'wasmTableSize',
+    'wasm_table_size',
+  ]);
+  const WASM_METRICS_GOT_FUNC_KEYS = Object.freeze([
+    'totalGotFuncImports',
+    'total_got_func_imports',
+    'gotFuncImports',
+    'got_func_imports',
+  ]);
+  const WASM_METRICS_SIDE_COUNT_KEYS = Object.freeze(['sideModuleCount', 'side_module_count']);
+  const WASM_METRICS_OPTIONAL_SPECS = Object.freeze([
+    Object.freeze([
+      'totalGotMemImports',
+      Object.freeze(['totalGotMemImports', 'total_got_mem_imports', 'gotMemImports', 'got_mem_imports']),
+    ]),
+    Object.freeze([
+      'totalWasmBytes',
+      Object.freeze(['totalWasmBytes', 'total_wasm_bytes', 'wasmBytes', 'wasm_bytes']),
+    ]),
+    Object.freeze([
+      'mainWasmBytes',
+      Object.freeze(['mainWasmBytes', 'main_wasm_bytes', 'runtimeWasmBytes', 'runtime_wasm_bytes']),
+    ]),
+    Object.freeze([
+      'sideModulesTotalBytes',
+      Object.freeze(['sideModulesTotalBytes', 'side_modules_total_bytes']),
+    ]),
+    Object.freeze(['shardCount', Object.freeze(['shardCount', 'shard_count'])]),
+    Object.freeze([
+      'dispatchShardCount',
+      Object.freeze(['dispatchShardCount', 'dispatch_shard_count']),
+    ]),
+    Object.freeze(['functionCount', Object.freeze(['functionCount', 'function_count'])]),
+    Object.freeze([
+      'exportedFunctionCount',
+      Object.freeze(['exportedFunctionCount', 'exported_function_count']),
+    ]),
+  ]);
+  const MANIFEST_INDIRECT_DISPATCH_KEYS = Object.freeze(['indirectDispatch', 'indirect_dispatch']);
+  const MANIFEST_MAX_CONCURRENT_PTHREAD_KEYS = Object.freeze([
+    'maxConcurrentPthreadLoads',
+    'max_concurrent_pthread_loads',
+  ]);
+  const MANIFEST_RUNTIME_SCRIPT_KEYS = Object.freeze(['runtimeScriptUrl', 'runtimeJs', 'runtime_js']);
+  const SIDE_MODULE_ENTRY_BYTES_KEYS = Object.freeze([
+    'wasmBytes',
+    'wasm_bytes',
+    'byteLength',
+    'byte_length',
+    'sizeBytes',
+    'size_bytes',
+    'size',
+    'bytes',
+  ]);
+  const SIDE_MODULE_BUDGET_BYTES_KEYS = Object.freeze([
+    'byteLength',
+    'byte_length',
+    'wasmBytes',
+    'wasm_bytes',
+    'sizeBytes',
+    'size_bytes',
+    'size',
+    'bytes',
+  ]);
+  const SIDE_MODULE_SHARD_KEYS = Object.freeze(['shardCount', 'shard_count', 'shards']);
+  const LARGEST_SIDE_MODULE_BYTES_KEYS = Object.freeze([
+    'largestSideModuleBytes',
+    'largest_side_module_bytes',
+  ]);
   const PTHREAD_CMD_LOAD = 'load';
   const PTHREAD_CMD_LOADED = 'loaded';
   const PTHREAD_CMD_RUN = 'run';
@@ -77,7 +159,7 @@
     }
     return (
       name === EMSCRIPTEN_PTHREAD_WORKER_NAME ||
-      name.startsWith(`${EMSCRIPTEN_PTHREAD_WORKER_NAME}-`)
+      name.startsWith(EMSCRIPTEN_PTHREAD_WORKER_PREFIX)
     );
   }
 
@@ -570,21 +652,37 @@
     if (typeof relPath !== 'string' || relPath.length === 0) {
       throw new Error('HTTPFS path must be a non-empty string');
     }
-    if (relPath.includes('\\') || relPath.includes('\0')) {
-      throw new Error(`Invalid HTTPFS path: ${relPath}`);
-    }
-    const stripped = relPath.replace(/^\/+/, '');
-    if (!stripped) {
-      throw new Error(`Invalid HTTPFS path: ${relPath}`);
-    }
-    const parts = stripped.split('/');
-    for (let i = 0; i < parts.length; i += 1) {
-      const part = parts[i];
-      if (!part || part === '.' || part === '..') {
-        throw new Error(`Invalid HTTPFS path segment in: ${relPath}`);
+    const len = relPath.length;
+    for (let i = 0; i < len; i += 1) {
+      const c = relPath.charCodeAt(i);
+      if (c === 92 /* '\\' */ || c === 0) {
+        throw new Error(`Invalid HTTPFS path: ${relPath}`);
       }
     }
-    return stripped;
+    let start = 0;
+    while (start < len && relPath.charCodeAt(start) === 47 /* '/' */) {
+      start += 1;
+    }
+    if (start >= len) {
+      throw new Error(`Invalid HTTPFS path: ${relPath}`);
+    }
+    let segStart = start;
+    for (let i = start; i <= len; i += 1) {
+      if (i === len || relPath.charCodeAt(i) === 47 /* '/' */) {
+        const segLen = i - segStart;
+        if (
+          segLen === 0 ||
+          (segLen === 1 && relPath.charCodeAt(segStart) === 46 /* '.' */) ||
+          (segLen === 2 &&
+            relPath.charCodeAt(segStart) === 46 &&
+            relPath.charCodeAt(segStart + 1) === 46)
+        ) {
+          throw new Error(`Invalid HTTPFS path segment in: ${relPath}`);
+        }
+        segStart = i + 1;
+      }
+    }
+    return start === 0 ? relPath : relPath.slice(start);
   }
 
   function basenameOfPath(posixPath) {
@@ -597,7 +695,7 @@
     if (base === 'data-manifest.json' || base === 'bootset.json') {
       return true;
     }
-    return /\.rpf$/i.test(cleanPath);
+    return base.endsWith('.rpf');
   }
 
   function isManifestPinnedHttpfsPath(cleanPath) {
@@ -606,24 +704,33 @@
   }
 
   function isExplicitBootHttpfsPath(cleanPath) {
-    const lower = cleanPath.toLowerCase();
-    return lower === 'boot' || lower.startsWith('boot/');
+    const len = cleanPath.length;
+    if (len < 4) return false;
+    const c0 = cleanPath.charCodeAt(0);
+    if (c0 !== 98 /* 'b' */ && c0 !== 66 /* 'B' */) return false;
+    if (len === 4) {
+      return cleanPath.toLowerCase() === 'boot';
+    }
+    return cleanPath.charCodeAt(4) === 47 /* '/' */ && cleanPath.slice(0, 4).toLowerCase() === 'boot';
   }
 
   function isBootRoutedHttpfsPath(cleanPath) {
-    const lower = cleanPath.toLowerCase();
     if (isExplicitBootHttpfsPath(cleanPath)) {
       return true;
     }
-    if (basenameOfPath(lower) === 'program-manifest.json') {
-      return true;
-    }
-    return /\.pgim$/i.test(lower);
+    const baseLower = basenameOfPath(cleanPath).toLowerCase();
+    return baseLower === 'program-manifest.json' || baseLower.endsWith('.pgim');
   }
 
   function isGamePrefixedHttpfsPath(cleanPath) {
-    const lower = cleanPath.toLowerCase();
-    return lower === 'game' || lower.startsWith('game/');
+    const len = cleanPath.length;
+    if (len < 4) return false;
+    const c0 = cleanPath.charCodeAt(0);
+    if (c0 !== 103 /* 'g' */ && c0 !== 71 /* 'G' */) return false;
+    if (len === 4) {
+      return cleanPath.toLowerCase() === 'game';
+    }
+    return cleanPath.charCodeAt(4) === 47 /* '/' */ && cleanPath.slice(0, 4).toLowerCase() === 'game';
   }
 
   function isGamePackageHttpfsPath(cleanPath) {
@@ -631,35 +738,39 @@
     if (base === 'microsoftgame.config') {
       return true;
     }
-    return GAME_PACKAGE_HTTPFS_EXT_RE.test(cleanPath);
+    return GAME_PACKAGE_HTTPFS_EXT_RE.test(base);
   }
 
   function stripBootPrefix(cleanPath) {
-    const lower = cleanPath.toLowerCase();
-    if (lower === 'boot') {
-      return '';
+    if (!isExplicitBootHttpfsPath(cleanPath)) {
+      return cleanPath;
     }
-    if (lower.startsWith('boot/')) {
-      return cleanPath.slice('boot/'.length);
-    }
-    return cleanPath;
+    return cleanPath.length === 4 ? '' : cleanPath.slice(5);
   }
 
   function stripGamePrefix(cleanPath) {
-    const lower = cleanPath.toLowerCase();
-    if (lower === 'game') {
-      return '';
+    if (!isGamePrefixedHttpfsPath(cleanPath)) {
+      return cleanPath;
     }
-    if (lower.startsWith('game/')) {
-      return cleanPath.slice('game/'.length);
-    }
-    return cleanPath;
+    return cleanPath.length === 4 ? '' : cleanPath.slice(5);
   }
 
   function joinHttpfsBase(base, rel) {
     const prefix = ensureTrailingSlash(base) || '/data/';
-    const tail = String(rel || '').replace(/^\/+/, '');
-    return tail ? `${prefix}${tail}` : prefix;
+    if (!rel) {
+      return prefix;
+    }
+    const rawTail = typeof rel === 'string' ? rel : String(rel);
+    let start = 0;
+    const len = rawTail.length;
+    while (start < len && rawTail.charCodeAt(start) === 47 /* '/' */) {
+      start += 1;
+    }
+    if (start >= len) {
+      return prefix;
+    }
+    const tail = start === 0 ? rawTail : rawTail.slice(start);
+    return `${prefix}${tail}`;
   }
 
   /**
@@ -668,11 +779,11 @@
    * `*.rpf`, `*.dll`, `MicrosoftGame.Config`, etc.) go to `gameBase` when configured;
    * `data-manifest.json`, `bootset.json`, and fallback paths resolve on `dataBase`.
    */
-  function normalizeBootHttpfsPath(relPath, options = {}) {
+  function normalizeBootHttpfsPath(relPath, options = EMPTY_OPTS) {
     if (typeof relPath !== 'string' || relPath.length === 0) {
       throw new Error('HTTPFS path must be a non-empty string');
     }
-    if (relPath.includes('\0')) {
+    if (relPath.indexOf('\0') !== -1) {
       throw new Error(`Invalid HTTPFS path: ${relPath}`);
     }
 
@@ -684,7 +795,7 @@
 
     let hadDrivePrefix = false;
     let pathToSanitize = relPath;
-    if (gameBase) {
+    if (gameBase && relPath.indexOf(':') !== -1) {
       const driveMatch = WIN32_DRIVE_PATH_RE.exec(relPath);
       if (driveMatch) {
         hadDrivePrefix = true;
@@ -693,20 +804,29 @@
     }
 
     const clean = sanitizeHttpfsRelPath(pathToSanitize);
-
-    if (isManifestPinnedHttpfsPath(clean)) {
+    const baseLower = basenameOfPath(clean).toLowerCase();
+    const isManifestPinned = baseLower === 'data-manifest.json' || baseLower === 'bootset.json';
+    if (isManifestPinned) {
       return joinHttpfsBase(dataBase, clean);
     }
-    if (bootBase && isExplicitBootHttpfsPath(clean) && !isDataPinnedHttpfsPath(clean)) {
-      return joinHttpfsBase(bootBase, stripBootPrefix(clean));
+    const isDataPinned = baseLower.endsWith('.rpf');
+    if (bootBase && !isDataPinned && isExplicitBootHttpfsPath(clean)) {
+      return joinHttpfsBase(bootBase, clean.length === 4 ? '' : clean.slice(5));
     }
     if (gameBase && !hadDrivePrefix && isGamePrefixedHttpfsPath(clean)) {
-      return joinHttpfsBase(gameBase, stripGamePrefix(clean));
+      return joinHttpfsBase(gameBase, clean.length === 4 ? '' : clean.slice(5));
     }
-    if (bootBase && isBootRoutedHttpfsPath(clean) && !isDataPinnedHttpfsPath(clean)) {
-      return joinHttpfsBase(bootBase, stripBootPrefix(clean));
+    if (
+      bootBase &&
+      !isDataPinned &&
+      (baseLower === 'program-manifest.json' || baseLower.endsWith('.pgim'))
+    ) {
+      return joinHttpfsBase(bootBase, clean);
     }
-    if (gameBase && (hadDrivePrefix || isGamePackageHttpfsPath(clean))) {
+    if (
+      gameBase &&
+      (hadDrivePrefix || baseLower === 'microsoftgame.config' || GAME_PACKAGE_HTTPFS_EXT_RE.test(baseLower))
+    ) {
       return joinHttpfsBase(gameBase, clean);
     }
     return joinHttpfsBase(dataBase, clean);
@@ -987,77 +1107,21 @@
         ? topLevelManifest
         : null;
 
-    const srcTableSize = pickFirstDefined(src, [
-      'totalTableSize',
-      'total_table_size',
-      'tableSize',
-      'table_size',
-      'wasmTableSize',
-      'wasm_table_size',
-    ]);
+    const srcTableSize = pickFirstDefined(src, WASM_METRICS_TABLE_SIZE_KEYS);
     const totalTableSize = toOptionalNonNegativeInt(
       srcTableSize !== undefined
         ? srcTableSize
-        : pickFirstDefined(top, [
-            'totalTableSize',
-            'total_table_size',
-            'wasmTableSize',
-            'wasm_table_size',
-          ]),
+        : pickFirstDefined(top, WASM_METRICS_TOP_TABLE_SIZE_KEYS),
     );
-    const srcGotFunc = pickFirstDefined(src, [
-      'totalGotFuncImports',
-      'total_got_func_imports',
-      'gotFuncImports',
-      'got_func_imports',
-    ]);
+    const srcGotFunc = pickFirstDefined(src, WASM_METRICS_GOT_FUNC_KEYS);
     const totalGotFuncImports = toOptionalNonNegativeInt(
-      srcGotFunc !== undefined
-        ? srcGotFunc
-        : pickFirstDefined(top, [
-            'totalGotFuncImports',
-            'total_got_func_imports',
-            'gotFuncImports',
-            'got_func_imports',
-          ]),
+      srcGotFunc !== undefined ? srcGotFunc : pickFirstDefined(top, WASM_METRICS_GOT_FUNC_KEYS),
     );
     const explicitSideModuleCount = toOptionalNonNegativeInt(
-      pickFirstDefined(src, ['sideModuleCount', 'side_module_count']),
+      pickFirstDefined(src, WASM_METRICS_SIDE_COUNT_KEYS),
     );
 
-    const optionalSpecs = [
-      [
-        'totalGotMemImports',
-        ['totalGotMemImports', 'total_got_mem_imports', 'gotMemImports', 'got_mem_imports'],
-      ],
-      ['totalWasmBytes', ['totalWasmBytes', 'total_wasm_bytes', 'wasmBytes', 'wasm_bytes']],
-      [
-        'mainWasmBytes',
-        ['mainWasmBytes', 'main_wasm_bytes', 'runtimeWasmBytes', 'runtime_wasm_bytes'],
-      ],
-      ['sideModulesTotalBytes', ['sideModulesTotalBytes', 'side_modules_total_bytes']],
-      ['shardCount', ['shardCount', 'shard_count']],
-      ['dispatchShardCount', ['dispatchShardCount', 'dispatch_shard_count']],
-      ['functionCount', ['functionCount', 'function_count']],
-      ['exportedFunctionCount', ['exportedFunctionCount', 'exported_function_count']],
-    ];
-
-    const extras = {};
-    let hasAnyOptional = false;
-    if (src) {
-      for (let i = 0; i < optionalSpecs.length; i += 1) {
-        const [outKey, aliases] = optionalSpecs[i];
-        const val = toOptionalNonNegativeInt(pickFirstDefined(src, aliases));
-        if (val !== null) {
-          extras[outKey] = val;
-          hasAnyOptional = true;
-        }
-      }
-    }
-
-    const hasMetricsSource =
-      Boolean(src) || totalTableSize !== null || totalGotFuncImports !== null || hasAnyOptional;
-    if (!hasMetricsSource) {
+    if (!src && totalTableSize === null && totalGotFuncImports === null) {
       return null;
     }
 
@@ -1074,9 +1138,14 @@
     if (totalGotFuncImports !== null) {
       sanitized.totalGotFuncImports = totalGotFuncImports;
     }
-    const extraKeys = Object.keys(extras);
-    for (let i = 0; i < extraKeys.length; i += 1) {
-      sanitized[extraKeys[i]] = extras[extraKeys[i]];
+    if (src) {
+      for (let i = 0; i < WASM_METRICS_OPTIONAL_SPECS.length; i += 1) {
+        const spec = WASM_METRICS_OPTIONAL_SPECS[i];
+        const val = toOptionalNonNegativeInt(pickFirstDefined(src, spec[1]));
+        if (val !== null) {
+          sanitized[spec[0]] = val;
+        }
+      }
     }
     return sanitized;
   }
@@ -1114,7 +1183,7 @@
     const sideModules = sanitizeManifestSideModules(rawSideList);
 
     const explicitSideCount = toOptionalNonNegativeInt(
-      pickFirstDefined(manifest, ['sideModuleCount', 'side_module_count']),
+      pickFirstDefined(manifest, WASM_METRICS_SIDE_COUNT_KEYS),
     );
     const sideModuleCount =
       explicitSideCount !== null
@@ -1123,19 +1192,19 @@
 
     const rawMetrics =
       manifest.wasmMetrics !== undefined ? manifest.wasmMetrics : manifest.wasm_metrics;
-    const topDispatch = pickFirstDefined(manifest, ['indirectDispatch', 'indirect_dispatch']);
+    const topDispatch = pickFirstDefined(manifest, MANIFEST_INDIRECT_DISPATCH_KEYS);
     const rawDispatch =
       topDispatch !== undefined
         ? topDispatch
-        : pickFirstDefined(rawMetrics, ['indirectDispatch', 'indirect_dispatch']);
+        : pickFirstDefined(rawMetrics, MANIFEST_INDIRECT_DISPATCH_KEYS);
     const indirectDispatch = normalizeIndirectDispatchMode(rawDispatch);
 
     const wasmMetrics = sanitizeWasmMetrics(rawMetrics, sideModuleCount, manifest);
     const maxConcurrentPthreadLoads = toOptionalNonNegativeInt(
-      pickFirstDefined(manifest, ['maxConcurrentPthreadLoads', 'max_concurrent_pthread_loads']),
+      pickFirstDefined(manifest, MANIFEST_MAX_CONCURRENT_PTHREAD_KEYS),
     );
     const runtimeScriptUrl = sanitizeManifestScriptUrl(
-      pickFirstDefined(manifest, ['runtimeScriptUrl', 'runtimeJs', 'runtime_js']),
+      pickFirstDefined(manifest, MANIFEST_RUNTIME_SCRIPT_KEYS),
     );
 
     return {
@@ -1187,21 +1256,10 @@
       const name = extractWasmBasename(url) || url;
       const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
       const byteLength = obj
-        ? toOptionalNonNegativeInt(
-            pickFirstDefined(obj, [
-              'wasmBytes',
-              'wasm_bytes',
-              'byteLength',
-              'byte_length',
-              'sizeBytes',
-              'size_bytes',
-              'size',
-              'bytes',
-            ]),
-          )
+        ? toOptionalNonNegativeInt(pickFirstDefined(obj, SIDE_MODULE_ENTRY_BYTES_KEYS))
         : null;
       const shardCount = obj
-        ? toOptionalNonNegativeInt(pickFirstDefined(obj, ['shardCount', 'shard_count', 'shards']))
+        ? toOptionalNonNegativeInt(pickFirstDefined(obj, SIDE_MODULE_SHARD_KEYS))
         : null;
       entries.push({
         name,
@@ -1253,16 +1311,7 @@
           const rawName = item.name || item.url || item.path || item.file || `guest_part_${i}.wasm`;
           const base = extractWasmBasename(String(rawName)) || `guest_part_${i}.wasm`;
           const len = toOptionalNonNegativeInt(
-            pickFirstDefined(item, [
-              'byteLength',
-              'byte_length',
-              'wasmBytes',
-              'wasm_bytes',
-              'sizeBytes',
-              'size_bytes',
-              'size',
-              'bytes',
-            ]),
+            pickFirstDefined(item, SIDE_MODULE_BUDGET_BYTES_KEYS),
           );
           normalized.push({ name: base, byteLength: len });
         }
@@ -1274,8 +1323,8 @@
       }
       const rawMetrics = input.wasmMetrics || input.wasm_metrics || null;
       const explicitLargest = toOptionalNonNegativeInt(
-        pickFirstDefined(rawMetrics, ['largestSideModuleBytes', 'largest_side_module_bytes']) ??
-          pickFirstDefined(input, ['largestSideModuleBytes', 'largest_side_module_bytes']),
+        pickFirstDefined(rawMetrics, LARGEST_SIDE_MODULE_BYTES_KEYS) ??
+          pickFirstDefined(input, LARGEST_SIDE_MODULE_BYTES_KEYS),
       );
       if (explicitLargest !== null && normalized.every((e) => e.byteLength === null)) {
         if (normalized.length > 0) {

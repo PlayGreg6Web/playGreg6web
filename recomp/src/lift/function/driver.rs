@@ -148,7 +148,7 @@ pub(in crate::lift) fn lift(
         unwind_sites: 0,
         state_ptrs: BTreeMap::new(),
         flag_summaries,
-        block_live_out: flag_liveness::block_live_out(func, flag_summaries),
+        block_live_out: BTreeMap::new(),
         dead_flags: 0,
         carry_source: None,
         ymmh_zeroed: 0,
@@ -190,6 +190,20 @@ impl FunctionLifter<'_> {
         }
         let entry_gpr_facts =
             compute_block_entry_gpr_facts(func, self.flag_summaries, &self.faulting_calls);
+        let bursts_by_block: BTreeMap<u64, Vec<memory_access::WindowBurst>> = func
+            .blocks
+            .iter()
+            .map(|(&start, block)| {
+                let body = match block.instructions.split_last() {
+                    Some((_, rest)) if ends_in_transfer(block.terminator) => rest,
+                    _ => &block.instructions[..],
+                };
+                (start, self.find_window_bursts(body))
+            })
+            .collect();
+        let (live_out_map, entry_prods) =
+            flag_liveness::ebb_block_live_out(func, self.flag_summaries, &bursts_by_block);
+        self.block_live_out = live_out_map;
         for (&start, block) in &func.blocks {
             let label = block_label(start);
             self.start_block(&label);
@@ -239,14 +253,20 @@ impl FunctionLifter<'_> {
                 _ => (&block.instructions[..], None),
             };
             let mut trapped = false;
-            let bursts = self.find_window_bursts(body);
+            let bursts = bursts_by_block.get(&start).map_or(&[][..], Vec::as_slice);
             let live_out = self
                 .block_live_out
                 .get(&start)
                 .copied()
                 .unwrap_or(ALL_FLAGS);
-            let block_dead =
-                flag_liveness::dead_flags_for_block(block, live_out, self.flag_summaries, &bursts);
+            let entry_prod = entry_prods.get(&start).copied().flatten();
+            let block_dead = flag_liveness::dead_flags_for_block(
+                block,
+                live_out,
+                self.flag_summaries,
+                bursts,
+                entry_prod,
+            );
             let mut burst_cursor = 0usize;
             let mut idx = 0usize;
             while idx < body.len() {
@@ -322,8 +342,9 @@ impl FunctionLifter<'_> {
         for &target in &exits {
             let exit = exit_label(target);
             self.start_block(&exit);
+            let state = self.state_needed_by(target);
             let flags = self.flags_needed_by(target);
-            self.sync_out_parts(ALL_STATE, flags);
+            self.sync_out_parts(state, flags);
             self.emit(&format!(
                 "tail call void @{}(ptr %state)",
                 function_symbol(target)

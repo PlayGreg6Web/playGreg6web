@@ -3026,13 +3026,13 @@ void test_present_alternating_back_buffers() {
     CHECK(counter(dev, dg::xbox::Counter::PresentPlanesDrawn) == 4);
     CHECK(!object_of<dg::Resource>(scene.rt)->is_back_buffer() && !object_of<dg::Resource>(rt2)->is_back_buffer());
 
-    // Two planes (this title: a 1080p overlay as plane 0 over the 4K scene as plane 1): one canvas
-    // pass in the bottom plane's format, the scene drawn opaque, then the overlay blended
-    // (premultiplied alpha) on top.
+    // Two planes in Xbox GDK PresentX Z-order (base scene as plane 0 under premultiplied UI overlay
+    // as plane 1): one canvas pass in plane 0's format, the scene drawn opaque (RGB write mask 0x7
+    // keeping canvas alpha 1.0), then the overlay blended (premultiplied alpha) on top.
     {
         const uint64_t overlay = committed(fx, scene.device, 1, texture_desc(32, 32, 28, 1), 4);  // R8G8B8A8_UNORM
         const uint32_t overlay_id = object_of<dg::Resource>(overlay)->id();
-        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{overlay, scene.rt}.data(), 16);
+        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{scene.rt, overlay}.data(), 16);
         dg::xbox::GuestPresentPlaneX planes[2] = {};
         for (uint32_t i = 0; i < 2; ++i) {
             planes[i].Token = 7;
@@ -3056,14 +3056,14 @@ void test_present_alternating_back_buffers() {
             }
             return 0u;
         };
-        auto blended = [&](const Packet* set_pipeline) {
+        auto color_target_of = [&](const Packet* set_pipeline) {
             const uint32_t id = payload_as<GpuSetPipelinePayload>(*set_pipeline).pipeline_id;
             for (const Packet& c : all) {
                 if (c.opcode == GpuOpcode::CreateRenderPipeline2 && payload_as<GpuCreateRenderPipeline2Payload>(c).id == id) {
-                    return payload_as<GpuCreateRenderPipeline2Payload>(c).key.color_targets[0].blend_enabled != 0;
+                    return payload_as<GpuCreateRenderPipeline2Payload>(c).key.color_targets[0];
                 }
             }
-            return false;
+            return GpuColorTargetKey{};
         };
         const Packet* set0 = find_op(ps2, GpuOpcode::SetBindGroup2, 0);
         const Packet* set1 = find_op(ps2, GpuOpcode::SetBindGroup2, 1);
@@ -3072,7 +3072,10 @@ void test_present_alternating_back_buffers() {
         CHECK(set0 != nullptr && set1 != nullptr && pipe0 != nullptr && pipe1 != nullptr);
         if (set0 != nullptr && set1 != nullptr && pipe0 != nullptr && pipe1 != nullptr) {
             CHECK(texture_of(set0) == ids[0] && texture_of(set1) == overlay_id);
-            CHECK(!blended(pipe0) && blended(pipe1));
+            const GpuColorTargetKey ct0 = color_target_of(pipe0);
+            const GpuColorTargetKey ct1 = color_target_of(pipe1);
+            CHECK(ct0.blend_enabled == 0 && ct0.write_mask == 0x7);
+            CHECK(ct1.blend_enabled != 0 && ct1.write_mask == 0xF);
         }
         CHECK(counter(dev, dg::xbox::Counter::PresentPlanesDrawn) == 6);
         fx.vcall(overlay, Slot::Release);
@@ -6581,6 +6584,39 @@ void test_storage_relocation_upload_goes_with_next_submission() {
     scene.release_all();
 }
 
+// A storage relocation home (pooled or dedicated) is created with uniform usage too: the scene's
+// camera constants are read as uniforms through table slots the root signature declares as SRVs,
+// so they are relocated as SRVs, and a uniform entry over a buffer without the usage is bound to a
+// zero dummy by the consumer (the 3D visibility pass got no camera and no coverage).
+void test_storage_relocation_home_is_uniform_capable() {
+    Fixture fx;
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    std::vector<uint8_t> bytes(512, 0x5a);
+    const uint64_t va = put_aligned(bytes, 256) + 0x60;  // unaligned: a relocated range
+    const size_t mark = fx.captured.size();
+    uint32_t pooled = 0, dedicated = 0;
+    uint64_t offset = 0;
+    CHECK(dev->relocate_storage_buffer(va, 200, &pooled, &offset, false));
+    CHECK(dev->relocate_storage_buffer(va + 0x10, 160, &dedicated, &offset, true));
+    CHECK(pooled != 0 && dedicated != 0 && pooled != dedicated);
+    dev->submit(gpu::CommandEncoder{});
+    uint32_t seen = 0;
+    for (const Packet& p : packets_since(fx, mark)) {
+        if (p.opcode != GpuOpcode::CreateBuffer) {
+            continue;
+        }
+        const auto cb = payload_as<GpuCreateBufferPayload>(p);
+        if (cb.id == pooled || cb.id == dedicated) {
+            ++seen;
+            CHECK((cb.usage_flags & GpuBufferUsage::Storage) != 0);
+            CHECK((cb.usage_flags & GpuBufferUsage::Uniform) != 0);
+        }
+    }
+    CHECK(seen == 2);
+    scene.release_all();
+}
+
 // G58: the title's 2D/UI draws bind dynamic ring buffers in guest RAM by address only (no
 // ID3D12Resource) through IASetVertexBuffers / IASetIndexBuffer. They get runtime-owned
 // Vertex|Index|CopyDst mirrors uploaded at bind time; an advanced ring-buffer pointer inside a
@@ -9741,9 +9777,9 @@ void test_xbox_presentx_color_space_and_planes() {
         CHECK(counter(dev, xb::Counter::PresentPlanesDrawn) == 1);
     }
 
-    // 2b) Multi-plane mixed sRGB overlay (plane 0) over B8G8R8A8_UNORM scene (plane 1):
+    // 2b) Multi-plane B8G8R8A8_UNORM scene base (plane 0) under mixed sRGB overlay (plane 1):
     {
-        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{srgb_rt, scene.rt}.data(), 16);
+        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{scene.rt, srgb_rt}.data(), 16);
         xb::GuestPresentPlaneX planes[2] = {};
         for (uint32_t i = 0; i < 2; ++i) {
             planes[i].Token = 2;
@@ -9757,7 +9793,7 @@ void test_xbox_presentx_color_space_and_planes() {
         const Packet* pass = find_op(ps, GpuOpcode::BeginRenderPass);
         CHECK(pass != nullptr && count_op(ps, GpuOpcode::Draw) == 2);
         if (pass != nullptr) {
-            // Bottom plane (scene.rt, B8G8R8A8_UNORM) picks direct non-sRGB Bgra8Unorm canvas.
+            // Bottom plane (planes[0] = scene.rt, B8G8R8A8_UNORM) picks direct non-sRGB Bgra8Unorm canvas.
             CHECK(payload_as<GpuBeginRenderPassPayload>(*pass).color[0].view.format ==
                   static_cast<uint8_t>(F::Bgra8Unorm));
         }
@@ -9845,9 +9881,13 @@ void test_xbox_presentx_base_plane_opaque_alpha() {
     const uint64_t hdr10_rt = committed(fx, scene.device, 1, texture_desc(64, 64, 24, 1), 4);   // R10G10B10A2_UNORM
     const uint64_t rgba8_rt = committed(fx, scene.device, 1, texture_desc(64, 64, 28, 1), 4);   // R8G8B8A8_UNORM
     const uint64_t bgrx8_rt = committed(fx, scene.device, 1, texture_desc(64, 64, 88, 1), 4);   // B8G8R8X8_UNORM
+    const uint64_t calib_rt = committed(fx, scene.device, 1, texture_desc(128, 72, 28, 1), 4);  // 1080p-aspect calibration base
+    const uint64_t ui_4k_rt = committed(fx, scene.device, 1, texture_desc(256, 144, 28, 1), 4); // 4K-aspect Scaleform UI overlay
+    const uint64_t calib_srgb_rt = committed(fx, scene.device, 1, texture_desc(128, 72, 29, 1), 4);  // R8G8B8A8_UNORM_SRGB
 
     std::unordered_map<uint32_t, std::string> shaders;
     std::unordered_map<uint32_t, GpuCreateRenderPipeline2Payload> pipelines;
+    std::unordered_map<uint32_t, uint32_t> bind_group_textures;
     auto ingest_packets = [&](const std::vector<Packet>& ps) {
         for (const Packet& p : ps) {
             if (p.opcode == GpuOpcode::CreateShaderModule && p.payload.size() > sizeof(GpuCreateShaderModulePayload)) {
@@ -9859,6 +9899,11 @@ void test_xbox_presentx_base_plane_opaque_alpha() {
                        p.payload.size() >= sizeof(GpuCreateRenderPipeline2Payload)) {
                 const auto pl = payload_as<GpuCreateRenderPipeline2Payload>(p);
                 pipelines[pl.id] = pl;
+            } else if (p.opcode == GpuOpcode::CreateBindGroup2 &&
+                       p.payload.size() >= sizeof(GpuCreateBindGroup2Payload) + sizeof(GpuBindGroupEntry2)) {
+                const auto bg = payload_as<GpuCreateBindGroup2Payload>(p);
+                const auto entry0 = payload_as<GpuBindGroupEntry2>(p, sizeof(GpuCreateBindGroup2Payload));
+                bind_group_textures[bg.id] = entry0.resource_id;
             }
         }
     };
@@ -9874,10 +9919,23 @@ void test_xbox_presentx_base_plane_opaque_alpha() {
         }
         return out;
     };
+    auto draw_textures = [&](const std::vector<Packet>& ps) {
+        std::vector<uint32_t> out;
+        uint32_t current_bg = 0;
+        for (const Packet& p : ps) {
+            if (p.opcode == GpuOpcode::SetBindGroup2) {
+                current_bg = payload_as<GpuSetBindGroup2Payload>(p).bind_group_id;
+            } else if (p.opcode == GpuOpcode::Draw) {
+                const auto it = bind_group_textures.find(current_bg);
+                out.push_back(it != bind_group_textures.end() ? it->second : 0u);
+            }
+        }
+        return out;
+    };
 
-    // 1) Multi-plane: blended linear RGBA8 overlay (plane 0, k == 1) over scRGB FP16 base (plane 1, k == 0).
+    // 1) Multi-plane: scRGB FP16 base (plane 0, k == 0) under blended linear RGBA8 overlay (plane 1, k == 1).
     {
-        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{rgba8_rt, fp16_rt}.data(), 16);
+        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{fp16_rt, rgba8_rt}.data(), 16);
         xb::GuestPresentPlaneX planes[2] = {};
         planes[0].Token = 1;
         planes[0].ResourceCount = 1;
@@ -9894,38 +9952,41 @@ void test_xbox_presentx_base_plane_opaque_alpha() {
         const auto ps = packets_since(fx, mark);
         ingest_packets(ps);
         const auto draws = draw_pipelines(ps);
-        CHECK(draws.size() == 2);
-        if (draws.size() == 2) {
+        const auto texs = draw_textures(ps);
+        CHECK(draws.size() == 2 && texs.size() == 2);
+        if (draws.size() == 2 && texs.size() == 2) {
+            CHECK(texs[0] == object_of<dg::Resource>(fp16_rt)->id());
+            CHECK(texs[1] == object_of<dg::Resource>(rgba8_rt)->id());
             const auto& base_pl = pipelines.at(draws[0]);
             const auto& overlay_pl = pipelines.at(draws[1]);
             const std::string& base_fs = shaders.at(base_pl.fs_module_id);
             const std::string& overlay_fs = shaders.at(overlay_pl.fs_module_id);
 
-            // Base plane (k == 0): unblended, opaque_alpha=true (no a <= 1e-5 blackout).
+            // Base plane (planes[0], k == 0): unblended, opaque_alpha=true (no a <= 1e-5 blackout).
             CHECK(base_pl.key.color_targets[0].blend_enabled == 0);
             CHECK(base_fs.find("return vec4<f32>(convert_rgb(c.rgb), 1.0);") != std::string::npos);
             CHECK(base_fs.find("a <= 1e-5") == std::string::npos);
 
-            // Overlay plane (k == 1): blended, opaque_alpha=false (preserves alpha compositing).
+            // Overlay plane (planes[1], k == 1): blended, opaque_alpha=false (preserves alpha compositing).
             CHECK(overlay_pl.key.color_targets[0].blend_enabled == 1);
             CHECK(overlay_fs.find("a <= 1e-5") != std::string::npos);
             CHECK(overlay_fs.find("convert_rgb(c.rgb / a) * a") != std::string::npos);
         }
     }
 
-    // 2) Multi-plane: blended XRGB overlay (plane 0, k == 1) over HDR10 PQ base (plane 1, k == 0).
+    // 2) Multi-plane: HDR10 PQ base (plane 0, k == 0) under blended XRGB overlay (plane 1, k == 1).
     //    Both must use opaque_alpha=true (base because k == 0, overlay because B8G8R8X8 has no alpha).
     {
-        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{bgrx8_rt, hdr10_rt}.data(), 16);
+        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{hdr10_rt, bgrx8_rt}.data(), 16);
         xb::GuestPresentPlaneX planes[2] = {};
         planes[0].Token = 2;
         planes[0].ResourceCount = 1;
         planes[0].ppResources = slots;
-        planes[0].ColorSpace = static_cast<uint32_t>(CS::RgbFullG10NoneP709);
+        planes[0].ColorSpace = static_cast<uint32_t>(CS::RgbFullG2084NoneP2020);
         planes[1].Token = 2;
         planes[1].ResourceCount = 1;
         planes[1].ppResources = slots + 8;
-        planes[1].ColorSpace = static_cast<uint32_t>(CS::RgbFullG2084NoneP2020);
+        planes[1].ColorSpace = static_cast<uint32_t>(CS::RgbFullG10NoneP709);
 
         const size_t mark = fx.captured.size();
         CHECK(hr(fx.vcall(scene.queue, Slot::PresentX,
@@ -9933,8 +9994,11 @@ void test_xbox_presentx_base_plane_opaque_alpha() {
         const auto ps = packets_since(fx, mark);
         ingest_packets(ps);
         const auto draws = draw_pipelines(ps);
-        CHECK(draws.size() == 2);
-        if (draws.size() == 2) {
+        const auto texs = draw_textures(ps);
+        CHECK(draws.size() == 2 && texs.size() == 2);
+        if (draws.size() == 2 && texs.size() == 2) {
+            CHECK(texs[0] == object_of<dg::Resource>(hdr10_rt)->id());
+            CHECK(texs[1] == object_of<dg::Resource>(bgrx8_rt)->id());
             const auto& base_pl = pipelines.at(draws[0]);
             const auto& overlay_pl = pipelines.at(draws[1]);
             const std::string& base_fs = shaders.at(base_pl.fs_module_id);
@@ -9951,18 +10015,18 @@ void test_xbox_presentx_base_plane_opaque_alpha() {
         }
     }
 
-    // 3) Defensive guard when a lower guest plane is missing/skipped: plane 0 was classified with
-    //    is_overlay=true (plan.opaque_alpha == false), yet becomes order[0] (k == 0, !blended) in
-    //    emit_color_managed_present_planes and must still force opaque_alpha=true.
+    // 3) Defensive guard when the lower guest plane (plane 0) is missing/skipped: plane 1 was
+    //    classified with is_overlay=true (plan.opaque_alpha == false), yet becomes order[0]
+    //    (k == 0, !blended) in emit_color_managed_present_planes and must still force opaque_alpha=true.
     {
         const uint64_t slot = put<uint64_t>(rgba8_rt);
         xb::GuestPresentPlaneX planes[2] = {};
         planes[0].Token = 3;
-        planes[0].ResourceCount = 1;
-        planes[0].ppResources = slot;
-        planes[0].ColorSpace = static_cast<uint32_t>(CS::RgbFullG10NoneP709);
+        planes[0].ResourceCount = 0;  // skipped lower base plane
         planes[1].Token = 3;
-        planes[1].ResourceCount = 0;  // skipped lower plane
+        planes[1].ResourceCount = 1;
+        planes[1].ppResources = slot;
+        planes[1].ColorSpace = static_cast<uint32_t>(CS::RgbFullG10NoneP709);
 
         const size_t mark = fx.captured.size();
         CHECK(hr(fx.vcall(scene.queue, Slot::PresentX,
@@ -9980,8 +10044,71 @@ void test_xbox_presentx_base_plane_opaque_alpha() {
         }
     }
 
+    // 4) Brightness Calibration + Scaleform UI regression:
+    //    4a) Plain 2-plane PresentX: planes[0] = 1080p calibration scene (R8G8B8A8_UNORM),
+    //        planes[1] = 4K Scaleform UI overlay (R8G8B8A8_UNORM). Calibration base draws first
+    //        (unblended, write_mask 0x7), then UI overlay blends premultiplied alpha ON TOP.
+    {
+        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{calib_rt, ui_4k_rt}.data(), 16);
+        xb::GuestPresentPlaneX planes[2] = {};
+        for (uint32_t i = 0; i < 2; ++i) {
+            planes[i].Token = 4;
+            planes[i].ResourceCount = 1;
+            planes[i].ppResources = slots + 8 * i;
+        }
+        const size_t mark = fx.captured.size();
+        CHECK(hr(fx.vcall(scene.queue, Slot::PresentX,
+                          {I(2), I(put_bytes(planes, sizeof(planes))), I(immediate_params)})) == 0);
+        const auto ps = packets_since(fx, mark);
+        ingest_packets(ps);
+        const auto draws = draw_pipelines(ps);
+        const auto texs = draw_textures(ps);
+        CHECK(count_op(ps, GpuOpcode::BeginRenderPass) == 1 && draws.size() == 2 && texs.size() == 2);
+        if (draws.size() == 2 && texs.size() == 2) {
+            CHECK(texs[0] == object_of<dg::Resource>(calib_rt)->id());
+            CHECK(texs[1] == object_of<dg::Resource>(ui_4k_rt)->id());
+            const auto& base_ct = pipelines.at(draws[0]).key.color_targets[0];
+            const auto& ui_ct = pipelines.at(draws[1]).key.color_targets[0];
+            CHECK(base_ct.blend_enabled == 0 && base_ct.write_mask == 0x7);
+            CHECK(ui_ct.blend_enabled == 1 && ui_ct.write_mask == 0xF);
+            CHECK(ui_ct.color.src_factor == static_cast<uint8_t>(playgta6::gpu::pso::WgpuBlendFactor::One));
+            CHECK(ui_ct.color.dst_factor == static_cast<uint8_t>(playgta6::gpu::pso::WgpuBlendFactor::OneMinusSrcAlpha));
+        }
+    }
+
+    //    4b) Color-managed 2-plane PresentX: planes[0] = sRGB calibration base, planes[1] = RGBA8 UI overlay.
+    {
+        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{calib_srgb_rt, ui_4k_rt}.data(), 16);
+        xb::GuestPresentPlaneX planes[2] = {};
+        for (uint32_t i = 0; i < 2; ++i) {
+            planes[i].Token = 5;
+            planes[i].ResourceCount = 1;
+            planes[i].ppResources = slots + 8 * i;
+        }
+        const size_t mark = fx.captured.size();
+        CHECK(hr(fx.vcall(scene.queue, Slot::PresentX,
+                          {I(2), I(put_bytes(planes, sizeof(planes))), I(immediate_params)})) == 0);
+        const auto ps = packets_since(fx, mark);
+        ingest_packets(ps);
+        const auto draws = draw_pipelines(ps);
+        const auto texs = draw_textures(ps);
+        CHECK(count_op(ps, GpuOpcode::BeginRenderPass) == 1 && draws.size() == 2 && texs.size() == 2);
+        if (draws.size() == 2 && texs.size() == 2) {
+            CHECK(texs[0] == object_of<dg::Resource>(calib_srgb_rt)->id());
+            CHECK(texs[1] == object_of<dg::Resource>(ui_4k_rt)->id());
+            const auto& base_pl = pipelines.at(draws[0]);
+            const auto& ui_pl = pipelines.at(draws[1]);
+            const std::string& base_fs = shaders.at(base_pl.fs_module_id);
+            const std::string& ui_fs = shaders.at(ui_pl.fs_module_id);
+            CHECK(base_pl.key.color_targets[0].blend_enabled == 0);
+            CHECK(base_fs.find("return vec4<f32>(c.rgb, 1.0);") != std::string::npos);
+            CHECK(ui_pl.key.color_targets[0].blend_enabled == 1);
+            CHECK(ui_fs.find("return textureSampleLevel(src, smp, uv, 0.0);") != std::string::npos);
+        }
+    }
+
     CHECK(t_balanced);
-    scene.release_all({fp16_rt, hdr10_rt, rgba8_rt, bgrx8_rt});
+    scene.release_all({fp16_rt, hdr10_rt, rgba8_rt, bgrx8_rt, calib_rt, ui_4k_rt, calib_srgb_rt});
 }
 
 // #1963: native CPU-visible buffers and relocated uniform ranges are flushed from the OS write
@@ -10236,6 +10363,116 @@ void test_native_flush_page_index() {
         com::guest_free(mem);
     }
     dg::set_flush_mode(dg::FlushMode::Index);
+}
+
+// Relocated storage ranges written and bound (relocate_storage_buffer hits, plus misses placing new
+// ranges) on another thread while indexed flushes run: the flush takes the ranges' write tracking and
+// hashes them without storage_relocation_mutex_, yet every write still reaches its home. A shadow of
+// each home rebuilt from the flushes' uploads ends up equal to the guest bytes.
+void test_storage_flush_concurrent_relocate() {
+    constexpr uint64_t k64K = 64ull << 10;
+    constexpr size_t kRanges = 64, kSize = 256, kStride = 1024;
+    playgta6::os::set_write_tracking(true);
+    dg::set_flush_mode(dg::FlushMode::Index);
+    Fixture fx;
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    const uint64_t mem = com::guest_alloc(4 * k64K);
+    CHECK(mem != 0);
+    std::vector<uint64_t> vas(kRanges);
+    std::vector<std::pair<uint32_t, uint64_t>> homes(kRanges);
+    std::vector<std::vector<uint8_t>> shadow(kRanges);
+    for (size_t i = 0; i < kRanges; ++i) {
+        vas[i] = mem + i * kStride + 0x40;
+        std::vector<uint8_t> bytes(kSize);
+        for (size_t k = 0; k < kSize; ++k) {
+            bytes[k] = static_cast<uint8_t>(i * 7u + k);
+        }
+        CHECK(com::write_guest(vas[i], bytes.data(), bytes.size()));
+        CHECK(dev->relocate_storage_buffer(vas[i], kSize, &homes[i].first, &homes[i].second, false));
+        shadow[i] = bytes;  // uploaded when placed
+    }
+    for (size_t i = 0; i < kRanges; ++i) {
+        for (size_t j = i + 1; j < kRanges; ++j) {
+            CHECK(homes[i] != homes[j]);
+        }
+    }
+    dev->submit(gpu::CommandEncoder{});
+    const uint64_t misses0 = dg::work_total(dg::Work::FlushCrosscheckMisses);
+    auto flush = [&] {
+        gpu::CommandEncoder enc;
+        dev->begin_submission();
+        dev->flush_cpu_buffers(enc);
+        dev->end_submission();
+        size_t off = 0;
+        while (off + sizeof(GpuPacketHeader) <= enc.size()) {
+            GpuPacketHeader h{};
+            std::memcpy(&h, enc.data() + off, sizeof(h));
+            off += sizeof(h);
+            if (static_cast<GpuOpcode>(h.opcode) == GpuOpcode::WriteBuffer) {
+                GpuWriteBufferPayload w{};
+                std::memcpy(&w, enc.data() + off, sizeof(w));
+                for (size_t i = 0; i < kRanges; ++i) {
+                    if (w.id == homes[i].first && w.dst_offset == homes[i].second && w.data_len >= kSize) {
+                        const uint8_t* data = enc.data() + off + sizeof(w);
+                        shadow[i].assign(data, data + kSize);
+                    }
+                }
+            }
+            off += h.payload_bytes;
+        }
+    };
+    flush();  // index
+    flush();  // prime
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> hits{0}, hit_ns{0}, hit_max_ns{0};
+    std::thread writer([&] {
+        uint32_t rng = 12345;
+        size_t extra = 0;
+        while (!stop.load(std::memory_order_relaxed)) {
+            rng = rng * 1664525u + 1013904223u;
+            const size_t i = (rng >> 8) % kRanges;
+            const uint32_t value = rng;
+            CHECK(com::write_guest(vas[i] + ((rng >> 4) % (kSize / 4)) * 4, value));
+            uint32_t id = 0;
+            uint64_t offset = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            CHECK(dev->relocate_storage_buffer(vas[i], kSize, &id, &offset, false));
+            const uint64_t ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            CHECK(id == homes[i].first && offset == homes[i].second);
+            hits.fetch_add(1, std::memory_order_relaxed);
+            hit_ns.fetch_add(ns, std::memory_order_relaxed);
+            if (ns > hit_max_ns.load(std::memory_order_relaxed)) {
+                hit_max_ns.store(ns, std::memory_order_relaxed);
+            }
+            if ((rng & 63u) == 0 && extra < 128) {
+                // A miss: a new range in the last 64 KiB places a home while flushes run.
+                CHECK(dev->relocate_storage_buffer(mem + 3 * k64K + (extra++) * 384 + 0x20, 200, &id, &offset, false));
+            }
+        }
+    });
+    // At least 400 flushes, and long enough for the writer to bind ranges between them.
+    for (int n = 0; n < 400 || (hits.load() < 400 && n < 100000); ++n) {
+        flush();
+    }
+    stop.store(true);
+    writer.join();
+    flush();  // a write racing the last concurrent flush is reported to this one
+    flush();
+    for (size_t i = 0; i < kRanges; ++i) {
+        std::vector<uint8_t> live(kSize);
+        CHECK(com::read_guest(vas[i], live.data(), live.size()));
+        CHECK(shadow[i] == live);
+    }
+    CHECK(dg::work_total(dg::Work::FlushCrosscheckMisses) == misses0);
+    CHECK(hits.load() != 0);
+    std::printf("storage flush vs relocate: %llu hits, mean %.2f us, max %.1f us\n",
+                static_cast<unsigned long long>(hits.load()),
+                hits.load() != 0 ? static_cast<double>(hit_ns.load()) / static_cast<double>(hits.load()) / 1000.0 : 0.0,
+                static_cast<double>(hit_max_ns.load()) / 1000.0);
+    scene.release_all();
+    com::guest_free(mem);
 }
 
 // #1963 edge cases: a buffer destroyed and re-created at the same address, a vmem remap / decommit
@@ -10900,6 +11137,7 @@ int main() {
     test_shared_view_write_tracking_flush();
     test_native_flush_page_index();
     test_native_flush_edge_cases();
+    test_storage_flush_concurrent_relocate();
     test_flush_shadow_dirty_indices_and_ia_index();
     test_export_registration();
     test_create_device();
@@ -10964,6 +11202,7 @@ int main() {
     test_g58_relocate_ia_vb_ib();
     test_storage_relocation_reuse_waits_for_presents();
     test_storage_relocation_upload_goes_with_next_submission();
+    test_storage_relocation_home_is_uniform_capable();
     test_storage_relocation_keeps_large_frame_working_set();
     test_storage_relocation_evicted_chunks_are_released();
     test_g84_readback_ring_hardening();

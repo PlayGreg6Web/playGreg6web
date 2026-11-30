@@ -2098,7 +2098,9 @@ private:
 class DStorageQueueImpl final : public Pg6IDStorageQueue {
 public:
     explicit DStorageQueueImpl(const Pg6DStorageQueueDesc& desc)
-        : capacity_(desc.capacity == 0 ? 256u : desc.capacity) {}
+        : capacity_(desc.capacity == 0 ? 256u : desc.capacity) {
+        pending_.reserve(std::min<uint32_t>(capacity_, 64u));
+    }
 
     ~DStorageQueueImpl() override { Close(); }
 
@@ -2195,10 +2197,13 @@ public:
         std::vector<QueueItem> batch;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (closed_) {
+            if (closed_ || pending_.empty()) {
                 return;
             }
             batch.swap(pending_);
+            if (!recycled_batch_.empty() || recycled_batch_.capacity() > 0u) {
+                pending_.swap(recycled_batch_);
+            }
         }
 
         Pg6HResult batch_hr = S_OK_HR;
@@ -2246,6 +2251,19 @@ public:
                 }
             }
         }
+
+        // Recycle the drained batch vector capacity so subsequent Enqueue/Submit cycles stay zero-alloc.
+        batch.clear();
+        if (batch.capacity() <= 4096u) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!closed_) {
+                if (pending_.empty() && pending_.capacity() < batch.capacity()) {
+                    pending_.swap(batch);
+                } else if (recycled_batch_.capacity() < batch.capacity()) {
+                    recycled_batch_.swap(batch);
+                }
+            }
+        }
     }
 
     void CancelRequestsWithTag(uint64_t mask, uint64_t value) override {
@@ -2266,6 +2284,7 @@ public:
             }
             closed_ = true;
             leftover.swap(pending_);
+            std::vector<QueueItem>().swap(recycled_batch_);
         }
         for (auto& item : leftover) {
             if (item.file != nullptr) {
@@ -2330,6 +2349,7 @@ private:
     uint32_t capacity_ = 256;
     bool closed_ = false;
     std::vector<QueueItem> pending_;
+    std::vector<QueueItem> recycled_batch_;
     Pg6DStorageErrorRecord error_record_{};
 };
 

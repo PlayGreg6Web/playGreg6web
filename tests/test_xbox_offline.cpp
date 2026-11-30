@@ -975,6 +975,108 @@ void test_o52_offline_xbl_stress(Pg6XUserHandle user) {
     pg6_gdk_xtask_queue_close_handle(queue);
 }
 
+// Multi-threaded stress of lock-free hit counters, atomic WSAStartup/WSACleanup refcounting,
+// flat open-addressed DummyHandleTable rehash + backward-shift delete, and long WinHttpCrackUrl.
+void test_lockfree_hits_and_handle_table_stress(Pg6XUserHandle user) {
+    reset_offline_diagnostics();
+    const size_t base_handles = open_dummy_handle_count();
+
+    // Long URL (> 256 UTF-16 units) exercises the heap/split fallback in crack_component alongside
+    // the < 256 stack fast path.
+    {
+        std::u16string long_path = u"/";
+        long_path.append(300, u'p');
+        const std::u16string long_url = u"https://long.example.com:8443" + long_path + u"?k=v";
+        std::vector<char16_t> host_buf(64, 0);
+        std::vector<char16_t> path_buf(320, 0);
+        Pg6UrlComponentsW c{};
+        c.struct_size = sizeof(c);
+        c.host_name = gp(host_buf.data());
+        c.host_name_length = static_cast<uint32_t>(host_buf.size());
+        c.url_path = gp(path_buf.data());
+        c.url_path_length = static_cast<uint32_t>(path_buf.size());
+        CHECK(pg6_win32_winhttp_crack_url(long_url.c_str(), 0, 0, &c) == 1);
+        CHECK(std::u16string(host_buf.data()) == u"long.example.com" && c.host_name_length == 16);
+        CHECK(std::u16string(path_buf.data()) == long_path && c.url_path_length == long_path.size());
+    }
+
+    // Force DummyHandleTable rehash (> 128 live handles simultaneously) + backward-shift delete.
+    {
+        std::vector<Pg6HInternet> sessions;
+        sessions.reserve(160);
+        for (int i = 0; i < 160; ++i) {
+            const Pg6HInternet h = pg6_win32_winhttp_open(u"rehash", 0, nullptr, nullptr, 0);
+            CHECK(h != 0);
+            sessions.push_back(h);
+        }
+        CHECK(open_dummy_handle_count() == base_handles + 160);
+        // Delete even indices first, then verify odd indices remain valid (tests backward-shift).
+        for (size_t i = 0; i < sessions.size(); i += 2) {
+            CHECK(pg6_win32_winhttp_close_handle(sessions[i]) == 1);
+            CHECK(pg6_win32_winhttp_close_handle(sessions[i]) == 0);
+        }
+        for (size_t i = 1; i < sessions.size(); i += 2) {
+            CHECK(pg6_win32_winhttp_set_timeouts(sessions[i], 100, 100, 100, 100) == 1);
+            CHECK(pg6_win32_winhttp_close_handle(sessions[i]) == 1);
+        }
+        CHECK(open_dummy_handle_count() == base_handles);
+    }
+
+    // 8-thread stress: atomic WSAStartup/WSACleanup + concurrent DummyHandleTable create/lookup/release
+    // + lock-free ETW hit counters.
+    reset_offline_diagnostics();
+    constexpr int kThreads = 8;
+    constexpr int kIters = 500;
+    std::atomic<int> errs{0};
+    const unsigned char desc[16] = {};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&]() {
+            Pg6WsaData wsa{};
+            for (int i = 0; i < kIters; ++i) {
+                if (pg6_win32_wsa_startup(0x0202u, &wsa) != 0) errs.fetch_add(1);
+                if (pg6_win32_event_enabled(0, desc) != 0) errs.fetch_add(1);
+                if (pg6_win32_event_provider_enabled(0, 4, 1) != 0) errs.fetch_add(1);
+                if (pg6_win32_event_write_transfer(0, desc, nullptr, nullptr, 0, nullptr) !=
+                    ETW_ERROR_SUCCESS) {
+                    errs.fetch_add(1);
+                }
+                Pg6XblContextHandle ctx = nullptr;
+                if (pg6_gdk_xbl_context_create_handle(user, &ctx) != S_OK_HR || ctx == nullptr) {
+                    errs.fetch_add(1);
+                } else {
+                    uint64_t xuid = 0;
+                    if (pg6_gdk_xbl_context_get_xbox_user_id(ctx, &xuid) != S_OK_HR || xuid == 0) {
+                        errs.fetch_add(1);
+                    }
+                    pg6_gdk_xbl_context_close_handle(ctx);
+                }
+                if (pg6_win32_wsa_cleanup() != 0) errs.fetch_add(1);
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+
+    constexpr uint64_t kTotal = static_cast<uint64_t>(kThreads) * kIters;
+    CHECK(errs.load() == 0);
+    CHECK(open_dummy_handle_count() == base_handles);
+    CHECK(stub_hit_count("WSAStartup") == kTotal);
+    CHECK(stub_hit_count("WSACleanup") == kTotal);
+    CHECK(stub_hit_count("EventEnabled") == kTotal);
+    CHECK(stub_hit_count("EventProviderEnabled") == kTotal);
+    CHECK(stub_hit_count("EventWriteTransfer") == kTotal);
+    CHECK(stub_hit_count("XblContextCreateHandle") == kTotal);
+    CHECK(stub_hit_count("XblContextGetXboxUserId") == kTotal);
+    CHECK(stub_hit_count("XblContextCloseHandle") == kTotal);
+    CHECK(dropped_telemetry_event_count() == kTotal);
+    const auto snap = stub_hit_snapshot();
+    CHECK(snap.size() == 8);
+    for (size_t i = 1; i < snap.size(); ++i) {
+        CHECK(snap[i - 1].first < snap[i].first);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -992,6 +1094,7 @@ int main() {
     test_winhttp_extras();
     test_hit_counters();
     test_o52_offline_xbl_stress(user);
+    test_lockfree_hits_and_handle_table_stress(user);
 
     pg6_gdk_xuser_close_handle(user);
     gdk::XGameRuntimeUninitialize();

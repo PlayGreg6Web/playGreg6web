@@ -1,9 +1,11 @@
 // --audio-out: resampler, jitter buffer and underrun accounting (no device needed).
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "os/audio_out.h"
@@ -182,6 +184,88 @@ int main() {
         const std::string r = ao::report_json(true, 48000, ao::Stats{}, "", 2, 3, 0, ao::MmcssMode::Off, true);
         CHECK(r.find("\"mmcss_mode\": \"off\"") != std::string::npos);
         CHECK(r.find("\"mmcss_registered\": true") != std::string::npos);
+    }
+
+    {  // 48 kHz passthrough Feed::push + contiguous memcpy JitterBuffer wrap-around byte parity
+        ao::Feed f;
+        f.configure(48000, 30, 10);  // 1440-frame ring, 480-frame prebuffer
+        static std::atomic<uint64_t> present_counter{10};
+        f.set_present_source([]() -> uint64_t { return present_counter.load(std::memory_order_relaxed); });
+
+        // Prime with 2 periods (960 frames), then push/pop 400 periods of varying sizes so
+        // both push and pop wrap around the 1440-frame ring dozens of times.
+        std::vector<float> expected;
+        std::vector<float> actual;
+        uint32_t seq = 0;
+        auto push_block = [&](uint32_t frames) {
+            std::vector<float> block(static_cast<size_t>(frames) * 2);
+            for (uint32_t i = 0; i < frames; ++i) {
+                const float l = static_cast<float>(seq) * 0.0001f;
+                const float r = -static_cast<float>(seq) * 0.0002f;
+                block[2 * i] = l;
+                block[2 * i + 1] = r;
+                expected.push_back(l);
+                expected.push_back(r);
+                ++seq;
+            }
+            present_counter.fetch_add(1, std::memory_order_relaxed);
+            f.push(block.data(), frames, 48000);
+        };
+        push_block(480);
+        push_block(480);
+        std::vector<float> out(480 * 2);
+        for (uint32_t iter = 0; iter < 400; ++iter) {
+            const uint32_t n = 113 + (iter * 37) % 367;  // odd non-divisor sizes to hit every wrap offset
+            const uint32_t got = f.buffer().pop(out.data(), n);
+            CHECK(got == n);
+            actual.insert(actual.end(), out.begin(), out.begin() + static_cast<ptrdiff_t>(got * 2));
+            push_block(n);
+        }
+        // Drain remaining 960 frames.
+        const uint32_t rem = f.buffer().buffered();
+        CHECK(rem == 960);
+        out.resize(static_cast<size_t>(rem) * 2);
+        CHECK(f.buffer().pop(out.data(), rem) == rem);
+        actual.insert(actual.end(), out.begin(), out.end());
+        CHECK(actual.size() == expected.size());
+        bool exact = (actual.size() == expected.size());
+        for (size_t i = 0; exact && i < actual.size(); ++i) {
+            if (actual[i] != expected[i]) exact = false;
+        }
+        CHECK(exact);
+        CHECK(f.buffer().stats().underruns == 0);
+        CHECK(f.buffer().stats().overrun_frames == 0);
+    }
+
+    {  // concurrent producer (Feed::push) + consumer (JitterBuffer::pop) stress & clean teardown
+        ao::Feed f;
+        f.configure(48000, 100, 10);
+        std::atomic<bool> done{false};
+        constexpr uint32_t kPeriods = 300;
+        std::thread producer([&] {
+            std::vector<float> period(480 * 2, 0.25f);
+            for (uint32_t i = 0; i < kPeriods; ++i) {
+                f.push(period.data(), 480, 48000);
+                if ((i & 7u) == 0u) {
+                    std::this_thread::yield();
+                }
+            }
+            done.store(true, std::memory_order_release);
+        });
+        uint64_t total_popped = 0;
+        std::vector<float> out(256 * 2);
+        while (!done.load(std::memory_order_acquire) || f.buffer().buffered() > 0) {
+            const uint32_t got = f.buffer().pop(out.data(), 256);
+            total_popped += got;
+            if (got == 0) {
+                std::this_thread::yield();
+            }
+        }
+        producer.join();
+        const ao::Stats st = f.buffer().stats();
+        CHECK(st.frames_in + st.overrun_frames == uint64_t{kPeriods} * 480u);
+        CHECK(st.frames_played == total_popped);
+        CHECK(st.frames_played + f.buffer().buffered() == st.frames_in);
     }
 
     if (g_failures == 0) std::printf("test_audio_out: all passed\n");

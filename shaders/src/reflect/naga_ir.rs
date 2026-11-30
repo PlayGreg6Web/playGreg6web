@@ -2,23 +2,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use naga::front::spv;
-use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
+use naga::valid::ModuleInfo;
 use naga::{
     AddressSpace, ArraySize, Binding, ImageClass, ImageDimension, ScalarKind, StorageAccess,
     StorageFormat, TypeInner,
 };
 
-use crate::compat::sanitize_spirv_bytes;
-use crate::convert::{ConvertOptions, ShaderStage, convert_spirv_bytes_with_options};
-use crate::lower::{LoweringReport, lower_module_for_webgpu};
+use crate::convert::{ConvertOptions, ShaderStage, convert_spirv_bytes_with_ir};
+use crate::lower::LoweringReport;
 
 use super::types::{
-    BindingArraySize, BindingLayout, BindingSide, BufferBindingType, EntryPointReflection,
-    LoweringKind, LoweringNeed, MAX_REFLECTED_GROUPS, ReflectError, ReflectedBinding,
-    RegisterClass, RegisterConvention, ResourceKind, SamplerBindingType, ShaderIo,
-    ShaderReflection, SpirvBinding, StorageTextureAccess, TextureSampleType, TextureViewDimension,
-    binding_side_for,
+    BindingArraySize, BindingLayout, BufferBindingType, EntryPointReflection, LoweringKind,
+    LoweringNeed, MAX_REFLECTED_GROUPS, ReflectError, ReflectedBinding, RegisterClass,
+    RegisterConvention, ResourceKind, SamplerBindingType, ShaderIo, ShaderReflection, SpirvBinding,
+    StorageTextureAccess, TextureSampleType, TextureViewDimension, binding_side_for,
 };
 
 /// Reflect every entry point of a validated module.
@@ -275,18 +272,16 @@ pub fn reflect_entry_point(
 
     bindings.sort();
 
-    let mut seen_slots: BTreeMap<(u32, u32), BindingSide> = BTreeMap::new();
-    for b in &bindings {
-        let side = binding_side_for(stage, &ep.name, b);
-        if let Some(first) = seen_slots.get(&(b.group, b.binding)) {
+    // `bindings` is sorted by `(group, binding, ...)`, so any duplicate slot is adjacent.
+    for pair in bindings.windows(2) {
+        if pair[0].group == pair[1].group && pair[0].binding == pair[1].binding {
             return Err(ReflectError::BindingConflict {
-                group: b.group,
-                binding: b.binding,
-                first: Box::new(first.clone()),
-                second: Box::new(side),
+                group: pair[1].group,
+                binding: pair[1].binding,
+                first: Box::new(binding_side_for(stage, &ep.name, &pair[0])),
+                second: Box::new(binding_side_for(stage, &ep.name, &pair[1])),
             });
         }
-        seen_slots.insert((b.group, b.binding), side);
     }
 
     let mut vertex_inputs = Vec::new();
@@ -672,30 +667,11 @@ pub fn reflect_spirv_bytes(
     options: &ConvertOptions,
     convention: &RegisterConvention,
 ) -> Result<ShaderReflection, ReflectError> {
-    let converted =
-        convert_spirv_bytes_with_options(spirv_bytes, options).map_err(ReflectError::Conversion)?;
-
-    // `convert` only returns WGSL, so re-run its front end to obtain the validated Naga IR.
-    let (sanitized, _) = sanitize_spirv_bytes(spirv_bytes, &options.sanitize_options())
-        .map_err(|err| ReflectError::FrontEnd(err.to_string()))?;
-    let spv_options = spv::Options {
-        adjust_coordinate_space: true,
-        strict_capabilities: true,
-        block_ctx_dump_prefix: None,
-    };
-    let mut module = spv::parse_u8_slice(&sanitized, &spv_options)
-        .map_err(|err| ReflectError::FrontEnd(err.to_string()))?;
-    let lowering = if options.lower_for_webgpu {
-        lower_module_for_webgpu(&mut module)
-    } else {
-        LoweringReport::default()
-    };
-    let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
-        .validate(&module)
-        .map_err(|err| ReflectError::FrontEnd(err.emit_to_string("")))?;
+    let (converted, module, info) =
+        convert_spirv_bytes_with_ir(spirv_bytes, options).map_err(ReflectError::Conversion)?;
 
     // `convert` emits the first entry point.
-    let entry = reflect_entry_point(&module, &info, 0, Some(&lowering), convention)?;
+    let entry = reflect_entry_point(&module, &info, 0, Some(&converted.lowering), convention)?;
     debug_assert_eq!(entry.name, converted.entry_point);
     Ok(ShaderReflection {
         hash: converted.hash,

@@ -153,12 +153,6 @@ impl State {
     fn get_u32(&self, reg: Register) -> Known {
         slot(reg).map_or(Known::Unknown, |i| self.u32_ranges[i])
     }
-    fn set(&mut self, reg: Register, value: Known, u32_value: Known) {
-        if let Some(i) = slot(reg) {
-            self.ranges[i] = value;
-            self.u32_ranges[i] = u32_value;
-        }
-    }
     fn join(&self, other: &State) -> State {
         let mut out = *self;
         for (o, x) in out.ranges.iter_mut().zip(other.ranges.iter()) {
@@ -204,19 +198,6 @@ impl State {
 fn slot(reg: Register) -> Option<usize> {
     let full = reg.full_register();
     full.is_gpr64().then(|| full.number())
-}
-
-fn is_win64_volatile(reg: Register) -> bool {
-    matches!(
-        reg.full_register(),
-        Register::RAX
-            | Register::RCX
-            | Register::RDX
-            | Register::R8
-            | Register::R9
-            | Register::R10
-            | Register::R11
-    )
 }
 
 fn mask(bits: u32) -> u64 {
@@ -319,7 +300,13 @@ pub(crate) fn reaching_facts(
         MAX_REACH_DEPTH,
         MAX_WORKLIST_STEPS,
     )?;
-    let normalize = |k: Known| if k == Known::Unvisited { Known::Unknown } else { k };
+    let normalize = |k: Known| {
+        if k == Known::Unvisited {
+            Known::Unknown
+        } else {
+            k
+        }
+    };
     let values = regs.iter().map(|&r| (r, normalize(input.get(r)))).collect();
     let u32_values = regs
         .iter()
@@ -443,24 +430,79 @@ pub(crate) const MAX_CONSTANT_SET: usize = 4;
 
 /// What [`reaching_constant_sets`] knows about one register: the exact constants it holds on the
 /// incoming paths (one of them on each path), or nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConstSet {
     Unvisited,
-    /// Sorted, distinct, at most [`MAX_CONSTANT_SET`] values.
-    Set(Vec<u64>),
+    /// Sorted, distinct, at most [`MAX_CONSTANT_SET`] values (`vals[len..]` are always 0).
+    Set {
+        len: u8,
+        vals: [u64; MAX_CONSTANT_SET],
+    },
     Unknown,
 }
 
 impl ConstSet {
-    fn join(&self, other: &ConstSet) -> ConstSet {
+    #[inline]
+    fn singleton(v: u64) -> Self {
+        let mut vals = [0u64; MAX_CONSTANT_SET];
+        vals[0] = v;
+        Self::Set { len: 1, vals }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> Option<&[u64]> {
+        match self {
+            Self::Set { len, vals } => Some(&vals[..usize::from(*len)]),
+            _ => None,
+        }
+    }
+
+    fn join(self, other: ConstSet) -> ConstSet {
         match (self, other) {
-            (ConstSet::Unvisited, x) | (x, ConstSet::Unvisited) => x.clone(),
-            (ConstSet::Set(a), ConstSet::Set(b)) => {
-                let union: BTreeSet<u64> = a.iter().chain(b.iter()).copied().collect();
-                if union.len() > MAX_CONSTANT_SET {
-                    ConstSet::Unknown
-                } else {
-                    ConstSet::Set(union.into_iter().collect())
+            (ConstSet::Unvisited, x) | (x, ConstSet::Unvisited) => x,
+            (ConstSet::Set { len: alen, vals: a }, ConstSet::Set { len: blen, vals: b }) => {
+                let (alen, blen) = (usize::from(alen), usize::from(blen));
+                let mut out = [0u64; MAX_CONSTANT_SET];
+                let (mut i, mut j, mut k) = (0usize, 0usize, 0usize);
+                while i < alen || j < blen {
+                    let next = match (i < alen, j < blen) {
+                        (true, true) => {
+                            if a[i] < b[j] {
+                                let v = a[i];
+                                i += 1;
+                                v
+                            } else if b[j] < a[i] {
+                                let v = b[j];
+                                j += 1;
+                                v
+                            } else {
+                                let v = a[i];
+                                i += 1;
+                                j += 1;
+                                v
+                            }
+                        }
+                        (true, false) => {
+                            let v = a[i];
+                            i += 1;
+                            v
+                        }
+                        (false, true) => {
+                            let v = b[j];
+                            j += 1;
+                            v
+                        }
+                        (false, false) => unreachable!(),
+                    };
+                    if k >= MAX_CONSTANT_SET {
+                        return ConstSet::Unknown;
+                    }
+                    out[k] = next;
+                    k += 1;
+                }
+                ConstSet::Set {
+                    len: k as u8,
+                    vals: out,
                 }
             }
             _ => ConstSet::Unknown,
@@ -468,26 +510,31 @@ impl ConstSet {
     }
 }
 
+/// Bitmask of Win64 volatile GPR64 slots (`RAX, RCX, RDX, R8..R11`).
+const WIN64_VOLATILE_SLOTS: u16 =
+    (1 << 0) | (1 << 1) | (1 << 2) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11);
+
 /// Effect of `instr` on the constant sets: only definitions by a constant (`lea r64, [rip+X]`,
 /// `mov r, imm`, `xor r32, r32`) and full 64-bit register copies keep a set; every other write
 /// of a register (and a call, for the Win64-volatile registers) makes it unknown.
 fn transfer_constants(
     info: &mut InstructionInfoFactory,
     instr: &Instruction,
-    state: &mut [ConstSet],
+    state: &mut [ConstSet; GPR_COUNT],
 ) {
     if matches!(
         instr.flow_control(),
         FlowControl::Call | FlowControl::IndirectCall
     ) {
-        for (i, set) in state.iter_mut().enumerate() {
-            if is_win64_volatile(Register::RAX + i as u32) {
-                *set = ConstSet::Unknown;
-            }
+        let mut mask = WIN64_VOLATILE_SLOTS;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            state[i] = ConstSet::Unknown;
         }
         return;
     }
-    let mut written: Vec<usize> = Vec::new();
+    let mut written_mask: u16 = 0;
     for u in info.info(instr).used_registers() {
         let full = u.register().full_register();
         if full.is_gpr64()
@@ -499,12 +546,11 @@ fn transfer_constants(
                     | OpAccess::ReadCondWrite
             )
             && let Some(i) = slot(full)
-            && !written.contains(&i)
         {
-            written.push(i);
+            written_mask |= 1u16 << i;
         }
     }
-    if written.is_empty() {
+    if written_mask == 0 {
         return;
     }
     let dst = (instr.op_count() >= 1 && instr.op0_kind() == OpKind::Register)
@@ -520,20 +566,23 @@ fn transfer_constants(
             .then(|| instr.op1_register());
         let set = match instr.mnemonic() {
             Mnemonic::Lea if d64 && instr.is_ip_rel_memory_operand() => {
-                ConstSet::Set(vec![instr.ip_rel_memory_address()])
+                ConstSet::singleton(instr.ip_rel_memory_address())
             }
             Mnemonic::Mov if (d64 || d32) && imm.is_some() => {
-                ConstSet::Set(vec![imm? & mask(if d64 { 64 } else { 32 })])
+                ConstSet::singleton(imm? & mask(if d64 { 64 } else { 32 }))
             }
-            Mnemonic::Xor if d32 && src == Some(dst) => ConstSet::Set(vec![0]),
-            Mnemonic::Mov if d64 && src.is_some_and(|s| s.is_gpr64()) => state[slot(src?)?].clone(),
+            Mnemonic::Xor if d32 && src == Some(dst) => ConstSet::singleton(0),
+            Mnemonic::Mov if d64 && src.is_some_and(|s| s.is_gpr64()) => state[slot(src?)?],
             _ => return None,
         };
         Some((d, set))
     });
-    for i in written {
-        state[i] = match &value {
-            Some((d, set)) if *d == i => set.clone(),
+    let mut m = written_mask;
+    while m != 0 {
+        let i = m.trailing_zeros() as usize;
+        m &= m - 1;
+        state[i] = match value {
+            Some((d, set)) if d == i => set,
             _ => ConstSet::Unknown,
         };
     }
@@ -560,63 +609,82 @@ pub(crate) fn reaching_constant_sets(
         MAX_REACH_BLOCKS,
         MAX_REACH_DEPTH,
     )?;
-    let unvisited = || vec![ConstSet::Unvisited; GPR_COUNT];
+    let sub_vas: Vec<u64> = sub.into_iter().collect();
+    let n = sub_vas.len();
+    let mut sub_blocks: Vec<&BasicBlock> = Vec::with_capacity(n);
+    let mut sub_is_entry: Vec<bool> = Vec::with_capacity(n);
+    for &va in &sub_vas {
+        sub_blocks.push(blocks.get(&va)?);
+        sub_is_entry.push(is_entry(va));
+    }
+
     let mut info = InstructionInfoFactory::new();
-    let mut inputs: BTreeMap<u64, Vec<ConstSet>> = sub.iter().map(|&b| (b, unvisited())).collect();
-    let mut queue: VecDeque<u64> = VecDeque::new();
-    let mut queued: BTreeSet<u64> = BTreeSet::new();
+    let mut inputs: Vec<[ConstSet; GPR_COUNT]> = vec![[ConstSet::Unvisited; GPR_COUNT]; n];
+    let mut queue: VecDeque<usize> = VecDeque::with_capacity(roots.len());
+    let mut queued: Vec<bool> = vec![false; n];
     for b in roots {
-        inputs.insert(b, vec![ConstSet::Unknown; GPR_COUNT]);
-        if queued.insert(b) {
-            queue.push_back(b);
+        if let Ok(idx) = sub_vas.binary_search(&b) {
+            inputs[idx] = [ConstSet::Unknown; GPR_COUNT];
+            if !queued[idx] {
+                queued[idx] = true;
+                queue.push_back(idx);
+            }
         }
     }
     // Every input only grows (at most `MAX_CONSTANT_SET + 1` changes per register), so the
     // worklist terminates; the step bound is a defensive guard as in `reaching_state_bounded`.
     let mut steps: usize = 0;
-    while let Some(b) = queue.pop_front() {
-        queued.remove(&b);
+    let mut next_blocks: Vec<u64> = Vec::new();
+    while let Some(idx) = queue.pop_front() {
+        queued[idx] = false;
         if steps >= MAX_WORKLIST_STEPS {
             return None;
         }
         steps += 1;
-        let Some(block) = blocks.get(&b) else {
-            continue;
-        };
-        let mut state = inputs.get(&b).cloned().unwrap_or_else(unvisited);
+        let block = sub_blocks[idx];
+        let mut state = inputs[idx];
         for instr in &block.instructions {
             transfer_constants(&mut info, instr, &mut state);
         }
-        let mut next_blocks: Vec<u64> = block
-            .successors
-            .iter()
-            .filter_map(|edge| edge.intra_target())
-            .collect();
-        next_blocks.sort_unstable();
-        next_blocks.dedup();
-        for next in next_blocks {
-            if !sub.contains(&next) || is_entry(next) {
+        next_blocks.clear();
+        for edge in &block.successors {
+            if let Some(next) = edge.intra_target() {
+                next_blocks.push(next);
+            }
+        }
+        if next_blocks.len() > 1 {
+            next_blocks.sort_unstable();
+            next_blocks.dedup();
+        }
+        for &next in &next_blocks {
+            let Ok(next_idx) = sub_vas.binary_search(&next) else {
+                continue;
+            };
+            if sub_is_entry[next_idx] {
                 continue;
             }
-            let old = inputs.get(&next).cloned().unwrap_or_else(unvisited);
-            let new: Vec<ConstSet> = old.iter().zip(&state).map(|(a, b)| a.join(b)).collect();
+            let old = inputs[next_idx];
+            let mut new = old;
+            for (a, b) in new.iter_mut().zip(state) {
+                *a = a.join(b);
+            }
             if new == old {
                 continue;
             }
-            inputs.insert(next, new);
-            if queued.insert(next) {
-                queue.push_back(next);
+            inputs[next_idx] = new;
+            if !queued[next_idx] {
+                queued[next_idx] = true;
+                queue.push_back(next_idx);
             }
         }
     }
-    let input = inputs.get(&target)?;
+    let target_idx = sub_vas.binary_search(&target).ok()?;
+    let input = &inputs[target_idx];
     Some(
         regs.iter()
-            .filter_map(|&r| match &input[slot(r)?] {
-                ConstSet::Set(values) if values.len() >= 2 => {
-                    Some((r.full_register(), values.clone()))
-                }
-                _ => None,
+            .filter_map(|&r| {
+                let values = input[slot(r)?].as_slice()?;
+                (values.len() >= 2).then(|| (r.full_register(), values.to_vec()))
             })
             .collect(),
     )
@@ -633,65 +701,79 @@ fn reaching_state_bounded(
 ) -> Option<State> {
     let BackwardSubgraph { blocks: sub, roots } =
         collect_backward_subgraph_bounded(blocks, preds, is_entry, target, max_blocks, max_depth)?;
+    let sub_vas: Vec<u64> = sub.into_iter().collect();
+    let n = sub_vas.len();
+    let mut sub_blocks: Vec<&BasicBlock> = Vec::with_capacity(n);
+    let mut sub_is_entry: Vec<bool> = Vec::with_capacity(n);
+    for &va in &sub_vas {
+        sub_blocks.push(blocks.get(&va)?);
+        sub_is_entry.push(is_entry(va));
+    }
 
     let mut info = InstructionInfoFactory::new();
-    let mut inputs: BTreeMap<u64, State> = sub.iter().map(|&b| (b, State::unvisited())).collect();
-    let mut changes: BTreeMap<u64, u32> = BTreeMap::new();
-    let mut queue: VecDeque<u64> = VecDeque::new();
-    let mut queued: BTreeSet<u64> = BTreeSet::new();
+    let mut inputs: Vec<State> = vec![State::unvisited(); n];
+    let mut changes: Vec<u32> = vec![0; n];
+    let mut queue: VecDeque<usize> = VecDeque::with_capacity(roots.len());
+    let mut queued: Vec<bool> = vec![false; n];
 
     // Seed all root blocks in strictly ascending VA order (deterministic worklist start).
     for b in roots {
-        inputs.insert(b, State::unknown());
-        if queued.insert(b) {
-            queue.push_back(b);
+        if let Ok(idx) = sub_vas.binary_search(&b) {
+            inputs[idx] = State::unknown();
+            if !queued[idx] {
+                queued[idx] = true;
+                queue.push_back(idx);
+            }
         }
     }
 
     let mut steps: usize = 0;
-    while let Some(b) = queue.pop_front() {
-        queued.remove(&b);
+    let mut intra_edges: Vec<Edge> = Vec::new();
+    while let Some(idx) = queue.pop_front() {
+        queued[idx] = false;
         if steps >= max_worklist_steps {
             return None;
         }
         steps += 1;
-        let Some(block) = blocks.get(&b) else {
-            continue;
-        };
-        let mut state = inputs.get(&b).copied().unwrap_or_else(State::unvisited);
+        let block = sub_blocks[idx];
+        let mut state = inputs[idx];
         for instr in &block.instructions {
             transfer(&mut info, instr, &mut state);
         }
         // Sort and deduplicate outgoing intra-function edges so traversal and widening order
         // never depend on how a caller populated `block.successors`.
-        let mut intra_edges: Vec<Edge> = block
-            .successors
-            .iter()
-            .copied()
-            .filter(|edge| edge.intra_target().is_some())
-            .collect();
-        intra_edges.sort_unstable();
-        intra_edges.dedup();
+        intra_edges.clear();
+        for &edge in &block.successors {
+            if edge.intra_target().is_some() {
+                intra_edges.push(edge);
+            }
+        }
+        if intra_edges.len() > 1 {
+            intra_edges.sort_unstable();
+            intra_edges.dedup();
+        }
 
-        for edge in intra_edges {
+        for &edge in &intra_edges {
             let Some(next) = edge.intra_target() else {
                 continue;
             };
-            if !sub.contains(&next) || is_entry(next) {
+            let Ok(next_idx) = sub_vas.binary_search(&next) else {
+                continue;
+            };
+            if sub_is_entry[next_idx] {
                 continue;
             }
             let mut out = state;
             if block.terminator == Terminator::Branch {
                 refine_edge(&mut info, block, edge, &mut out);
             }
-            let old = inputs.get(&next).copied().unwrap_or_else(State::unvisited);
+            let old = inputs[next_idx];
             let mut new = old.join(&out);
             if new == old {
                 continue;
             }
-            let n = changes.entry(next).or_insert(0);
-            *n += 1;
-            if *n > WIDEN_AFTER {
+            changes[next_idx] += 1;
+            if changes[next_idx] > WIDEN_AFTER {
                 for (i, k) in new.ranges.iter_mut().enumerate() {
                     if *k != old.ranges[i] {
                         *k = Known::Unknown;
@@ -708,14 +790,16 @@ fn reaching_state_bounded(
                     }
                 }
             }
-            inputs.insert(next, new);
-            if queued.insert(next) {
-                queue.push_back(next);
+            inputs[next_idx] = new;
+            if !queued[next_idx] {
+                queued[next_idx] = true;
+                queue.push_back(next_idx);
             }
         }
     }
 
-    Some(inputs.get(&target).copied().unwrap_or_else(State::unvisited))
+    let target_idx = sub_vas.binary_search(&target).ok()?;
+    Some(inputs[target_idx])
 }
 
 fn writes(info: &mut InstructionInfoFactory, instr: &Instruction, reg: Register) -> bool {
@@ -812,46 +896,46 @@ fn transfer(info: &mut InstructionInfoFactory, instr: &Instruction, state: &mut 
         instr.flow_control(),
         FlowControl::Call | FlowControl::IndirectCall
     ) {
-        for i in 0..GPR_COUNT {
-            if is_win64_volatile(Register::RAX + i as u32) {
-                state.ranges[i] = Known::Unknown;
-                state.u32_ranges[i] = Known::Unknown;
-            }
+        let mut mask = WIN64_VOLATILE_SLOTS;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            state.ranges[i] = Known::Unknown;
+            state.u32_ranges[i] = Known::Unknown;
         }
-        for i in 0..GPR_COUNT {
-            if is_win64_volatile(Register::RAX + i as u32) {
-                unlink(state, i, &|j| !is_win64_volatile(Register::RAX + j as u32));
-            }
+        let mut mask = WIN64_VOLATILE_SLOTS;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            unlink(state, i, &|j| (WIN64_VOLATILE_SLOTS & (1u16 << j)) == 0);
         }
         return;
     }
-    let written: Vec<Register> = {
-        let used = info.info(instr).used_registers();
-        let mut out = Vec::new();
-        for u in used {
-            let full = u.register().full_register();
-            if full.is_gpr64()
-                && matches!(
-                    u.access(),
-                    OpAccess::Write
-                        | OpAccess::CondWrite
-                        | OpAccess::ReadWrite
-                        | OpAccess::ReadCondWrite
-                )
-                && !out.contains(&full)
-            {
-                out.push(full);
-            }
+    let mut written_mask: u16 = 0;
+    for u in info.info(instr).used_registers() {
+        let full = u.register().full_register();
+        if full.is_gpr64()
+            && matches!(
+                u.access(),
+                OpAccess::Write
+                    | OpAccess::CondWrite
+                    | OpAccess::ReadWrite
+                    | OpAccess::ReadCondWrite
+            )
+            && let Some(i) = slot(full)
+        {
+            written_mask |= 1u16 << i;
         }
-        out
-    };
-    if written.is_empty() {
+    }
+    if written_mask == 0 {
         return;
     }
     let copy = copy_relation(instr);
-    let written_slots: Vec<usize> = written.iter().filter_map(|r| slot(*r)).collect();
-    for &i in &written_slots {
-        unlink(state, i, &|j| !written_slots.contains(&j));
+    let mut m = written_mask;
+    while m != 0 {
+        let i = m.trailing_zeros() as usize;
+        m &= m - 1;
+        unlink(state, i, &|j| (written_mask & (1u16 << j)) == 0);
     }
     if let Some((dst, src, is_64)) = copy
         && let (Some(d), Some(sr)) = (slot(dst), slot(src))
@@ -864,12 +948,17 @@ fn transfer(info: &mut InstructionInfoFactory, instr: &Instruction, state: &mut 
     }
     // The one register an exactly modelled instruction writes (operand 0).
     let modelled = model(instr, state);
-    for reg in written {
-        let (full_v, u32_v) = match modelled {
-            Some((dst, fv, uv)) if dst == reg => (fv, uv),
+    let modelled_slot = modelled.and_then(|(dst, fv, uv)| Some((slot(dst)?, fv, uv)));
+    let mut m = written_mask;
+    while m != 0 {
+        let i = m.trailing_zeros() as usize;
+        m &= m - 1;
+        let (full_v, u32_v) = match modelled_slot {
+            Some((dst_slot, fv, uv)) if dst_slot == i => (fv, uv),
             _ => (Known::Unknown, Known::Unknown),
         };
-        state.set(reg, full_v, u32_v);
+        state.ranges[i] = full_v;
+        state.u32_ranges[i] = u32_v;
     }
 }
 
@@ -954,7 +1043,10 @@ fn model(instr: &Instruction, state: &State) -> Option<(Register, Known, Known)>
                 let uv = match state.get_u32(src) {
                     Known::Range { .. } => {
                         let s = shift_range(state.get_u32(src), i128::from(disp as i32), 32);
-                        if s == (Known::Range { lo: 0, hi: mask(32) }) {
+                        if s == (Known::Range {
+                            lo: 0,
+                            hi: mask(32),
+                        }) {
                             low32_of(fv)
                         } else {
                             s
@@ -1118,7 +1210,10 @@ fn model(instr: &Instruction, state: &State) -> Option<(Register, Known, Known)>
                         if (i128::from(i32::MIN)..=i128::from(i32::MAX)).contains(&delta) =>
                     {
                         let s = shift_range(cur_u32, delta, 32);
-                        if s == (Known::Range { lo: 0, hi: mask(32) }) {
+                        if s == (Known::Range {
+                            lo: 0,
+                            hi: mask(32),
+                        }) {
                             low32_of(fv)
                         } else {
                             s
@@ -1557,9 +1652,7 @@ mod tests {
         successors: Vec<Edge>,
     ) -> BasicBlock {
         let instructions = decode_seq(start, bytes);
-        let end = instructions
-            .last()
-            .map_or(start, Instruction::next_ip);
+        let end = instructions.last().map_or(start, Instruction::next_ip);
         BasicBlock {
             start,
             end,
@@ -1651,16 +1744,16 @@ mod tests {
     fn backward_subgraph_handles_self_loop_and_mutual_cycles_at_tight_bounds() {
         // Isolated self-loop on target: must succeed even at max_blocks=1, max_depth=0.
         let self_blocks = empty_blocks(&[0x2000]);
-        let self_preds = |b: u64| if b == 0x2000 { vec![0x2000, 0x2000] } else { Vec::new() };
-        let sub = collect_backward_subgraph_bounded(
-            &self_blocks,
-            &self_preds,
-            &|_| false,
-            0x2000,
-            1,
-            0,
-        )
-        .expect("self-loop must not exceed tight block/depth bounds");
+        let self_preds = |b: u64| {
+            if b == 0x2000 {
+                vec![0x2000, 0x2000]
+            } else {
+                Vec::new()
+            }
+        };
+        let sub =
+            collect_backward_subgraph_bounded(&self_blocks, &self_preds, &|_| false, 0x2000, 1, 0)
+                .expect("self-loop must not exceed tight block/depth bounds");
         assert_eq!(sub.blocks, BTreeSet::from([0x2000]));
         assert!(sub.roots.is_empty());
 
@@ -1720,7 +1813,13 @@ mod tests {
             collect_backward_subgraph_bounded(&blocks, &preds, &is_entry, 0xDEAD, 10, 10).is_none()
         );
         // Missing predecessor block returns None.
-        let broken_preds = |b: u64| if b == 0x1040 { vec![0xBEEF] } else { Vec::new() };
+        let broken_preds = |b: u64| {
+            if b == 0x1040 {
+                vec![0xBEEF]
+            } else {
+                Vec::new()
+            }
+        };
         assert!(
             collect_backward_subgraph_bounded(&blocks, &broken_preds, &is_entry, 0x1040, 10, 10)
                 .is_none()
@@ -1741,7 +1840,12 @@ mod tests {
         let mut blocks = BTreeMap::new();
         blocks.insert(
             entry_va,
-            make_block(entry_va, &entry_bytes, Terminator::Jump, vec![Edge::Jump(loop_va)]),
+            make_block(
+                entry_va,
+                &entry_bytes,
+                Terminator::Jump,
+                vec![Edge::Jump(loop_va)],
+            ),
         );
         blocks.insert(
             loop_va,
@@ -1793,7 +1897,12 @@ mod tests {
         let mut blocks = BTreeMap::new();
         blocks.insert(
             entry_va,
-            make_block(entry_va, &entry_bytes, Terminator::Jump, vec![Edge::Jump(merge_va)]),
+            make_block(
+                entry_va,
+                &entry_bytes,
+                Terminator::Jump,
+                vec![Edge::Jump(merge_va)],
+            ),
         );
         blocks.insert(
             merge_va,
@@ -1955,10 +2064,22 @@ mod tests {
         };
         let is_entry = |b: u64| b == 0x1000 || b == 0x2000;
 
-        let r1 = reaching_values(&build_blocks(false), &preds_a, &is_entry, 0x5000, &[Register::RAX])
-            .expect("canonical run");
-        let r2 = reaching_values(&build_blocks(true), &preds_b, &is_entry, 0x5000, &[Register::RAX])
-            .expect("permuted run");
+        let r1 = reaching_values(
+            &build_blocks(false),
+            &preds_a,
+            &is_entry,
+            0x5000,
+            &[Register::RAX],
+        )
+        .expect("canonical run");
+        let r2 = reaching_values(
+            &build_blocks(true),
+            &preds_b,
+            &is_entry,
+            0x5000,
+            &[Register::RAX],
+        )
+        .expect("permuted run");
 
         assert_eq!(r1, r2);
         // Entry paths yield 2 and 6; 0x3000 adds 1 -> [3, 7], 0x4000 subs 1 -> [1, 5]; hull is [1, 7].

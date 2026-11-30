@@ -726,6 +726,15 @@ export function createDiagnosticsSnapshotsController({
     if (Array.isArray(state.latestPanelMissingShaders)) {
       payload.missingShaders = state.latestPanelMissingShaders;
     }
+    if (state.latestPanelRenderStateStats && typeof state.latestPanelRenderStateStats === 'object') {
+      payload.renderStateStats = state.latestPanelRenderStateStats;
+    }
+    if (
+      state.latestPanelPipelineDiagnostics &&
+      typeof state.latestPanelPipelineDiagnostics === 'object'
+    ) {
+      payload.pipelineDiagnostics = state.latestPanelPipelineDiagnostics;
+    }
     return payload;
   }
 
@@ -930,6 +939,15 @@ export function createDiagnosticsSnapshotsController({
       subgroupMinSize: gpuTelemetry.subgroupMinSize,
       subgroupMaxSize: gpuTelemetry.subgroupMaxSize,
       gpuMemory: gpuTelemetry.gpuMemory ? Object.freeze({ ...gpuTelemetry.gpuMemory }) : null,
+      renderStateStats:
+        state.latestPanelRenderStateStats && typeof state.latestPanelRenderStateStats === 'object'
+          ? state.latestPanelRenderStateStats
+          : null,
+      pipelineDiagnostics:
+        state.latestPanelPipelineDiagnostics &&
+        typeof state.latestPanelPipelineDiagnostics === 'object'
+          ? state.latestPanelPipelineDiagnostics
+          : null,
       bootToStartScreenMs,
       bootToIntroVideoMs,
       bootToMainMenuMs,
@@ -1022,6 +1040,15 @@ export function createDiagnosticsSnapshotsController({
       subgroupMinSize: gpuTelemetry.subgroupMinSize,
       subgroupMaxSize: gpuTelemetry.subgroupMaxSize,
       gpuMemory: gpuTelemetry.gpuMemory ? Object.freeze({ ...gpuTelemetry.gpuMemory }) : null,
+      renderStateStats:
+        state.latestPanelRenderStateStats && typeof state.latestPanelRenderStateStats === 'object'
+          ? state.latestPanelRenderStateStats
+          : null,
+      pipelineDiagnostics:
+        state.latestPanelPipelineDiagnostics &&
+        typeof state.latestPanelPipelineDiagnostics === 'object'
+          ? state.latestPanelPipelineDiagnostics
+          : null,
     });
 
     const audio = Object.freeze({

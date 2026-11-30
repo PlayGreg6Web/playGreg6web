@@ -107,6 +107,8 @@ public:
             data_ = data;
             capacity_ = header->capacity_bytes;
             mask_ = capacity_ - 1u;
+            expected_write_pos_ = header->write_pos.load(std::memory_order_relaxed);
+            cached_read_pos_ = header->read_pos.load(std::memory_order_acquire);
         }
     }
 
@@ -186,24 +188,18 @@ public:
             return false;
         }
         if (len > capacity_) {
-            header_->dropped_packets.fetch_add(1u, std::memory_order_relaxed);
+            note_drop();
             return false;
         }
 
-        const uint32_t w = header_->write_pos.load(std::memory_order_relaxed);
-        const uint32_t r = header_->read_pos.load(std::memory_order_acquire);
-        const uint32_t used = static_cast<uint32_t>(w - r);
-        const uint32_t free = capacity_ - used;
-        if (len > free) {
-            header_->dropped_packets.fetch_add(1u, std::memory_order_relaxed);
+        uint32_t w = 0u;
+        if (!reserve_space(len, &w)) {
+            note_drop();
             return false;
         }
 
         copy_in(w, static_cast<const uint8_t*>(src), len);
-        header_->write_pos.store(
-            static_cast<uint32_t>(w + static_cast<uint32_t>(len)),
-            std::memory_order_release);
-        header_->notify_seq.fetch_add(1u, std::memory_order_release);
+        publish_write(static_cast<uint32_t>(w + static_cast<uint32_t>(len)));
         return true;
     }
 
@@ -223,17 +219,14 @@ public:
         const uint64_t total_len64 =
             static_cast<uint64_t>(sizeof(GpuPacketHeader)) + static_cast<uint64_t>(payload_bytes);
         if (total_len64 > capacity_) {
-            header_->dropped_packets.fetch_add(1u, std::memory_order_relaxed);
+            note_drop();
             return false;
         }
 
         const auto total_len = static_cast<uint32_t>(total_len64);
-        const uint32_t w = header_->write_pos.load(std::memory_order_relaxed);
-        const uint32_t r = header_->read_pos.load(std::memory_order_acquire);
-        const uint32_t used = static_cast<uint32_t>(w - r);
-        const uint32_t free = capacity_ - used;
-        if (total_len > free) {
-            header_->dropped_packets.fetch_add(1u, std::memory_order_relaxed);
+        uint32_t w = 0u;
+        if (!reserve_space(total_len, &w)) {
+            note_drop();
             return false;
         }
 
@@ -242,16 +235,23 @@ public:
             flags,
             payload_bytes,
         };
-        copy_in(w, reinterpret_cast<const uint8_t*>(&pkt_header), sizeof(pkt_header));
-        if (payload_bytes > 0u) {
-            copy_in(
-                static_cast<uint32_t>(w + static_cast<uint32_t>(sizeof(pkt_header))),
-                static_cast<const uint8_t*>(payload),
-                payload_bytes);
+        const uint32_t offset = w & mask_;
+        if (static_cast<size_t>(offset) + static_cast<size_t>(total_len) <= static_cast<size_t>(capacity_)) {
+            std::memcpy(data_ + offset, &pkt_header, sizeof(pkt_header));
+            if (payload_bytes > 0u) {
+                std::memcpy(data_ + offset + sizeof(pkt_header), payload, payload_bytes);
+            }
+        } else {
+            copy_in(w, reinterpret_cast<const uint8_t*>(&pkt_header), sizeof(pkt_header));
+            if (payload_bytes > 0u) {
+                copy_in(
+                    static_cast<uint32_t>(w + static_cast<uint32_t>(sizeof(pkt_header))),
+                    static_cast<const uint8_t*>(payload),
+                    payload_bytes);
+            }
         }
 
-        header_->write_pos.store(static_cast<uint32_t>(w + total_len), std::memory_order_release);
-        header_->notify_seq.fetch_add(1u, std::memory_order_release);
+        publish_write(static_cast<uint32_t>(w + total_len));
         return true;
     }
 
@@ -285,15 +285,43 @@ public:
     }
 
 private:
+    bool reserve_space(size_t len, uint32_t* out_w) noexcept {
+        const uint32_t w = header_->write_pos.load(std::memory_order_relaxed);
+        uint32_t used = static_cast<uint32_t>(w - cached_read_pos_);
+        if (w != expected_write_pos_ || used > capacity_ || len > static_cast<size_t>(capacity_ - used)) {
+            cached_read_pos_ = header_->read_pos.load(std::memory_order_acquire);
+            used = static_cast<uint32_t>(w - cached_read_pos_);
+            if (used > capacity_ || len > static_cast<size_t>(capacity_ - used)) {
+                return false;
+            }
+        }
+        *out_w = w;
+        return true;
+    }
+
+    void publish_write(uint32_t new_w) noexcept {
+        expected_write_pos_ = new_w;
+        const uint32_t next_seq = header_->notify_seq.load(std::memory_order_relaxed) + 1u;
+        header_->write_pos.store(new_w, std::memory_order_release);
+        header_->notify_seq.store(next_seq, std::memory_order_release);
+    }
+
+    void note_drop() noexcept {
+        const uint32_t dropped = header_->dropped_packets.load(std::memory_order_relaxed) + 1u;
+        header_->dropped_packets.store(dropped, std::memory_order_relaxed);
+    }
+
     void copy_in(uint32_t pos, const uint8_t* src, size_t len) noexcept {
         if (len == 0u) {
             return;
         }
         const uint32_t offset = pos & mask_;
-        const size_t first = std::min<size_t>(len, static_cast<size_t>(capacity_ - offset));
-        std::memcpy(data_ + offset, src, first);
-        if (len > first) {
-            std::memcpy(data_, src + first, len - first);
+        const size_t tail = static_cast<size_t>(capacity_ - offset);
+        if (len <= tail) {
+            std::memcpy(data_ + offset, src, len);
+        } else {
+            std::memcpy(data_ + offset, src, tail);
+            std::memcpy(data_, src + tail, len - tail);
         }
     }
 
@@ -301,6 +329,8 @@ private:
     uint8_t* data_ = nullptr;
     uint32_t capacity_ = 0u;
     uint32_t mask_ = 0u;
+    uint32_t expected_write_pos_ = 0u;
+    uint32_t cached_read_pos_ = 0u;
 };
 
 // Lock-free Single-Consumer side of the SPSC GPU command ring buffer.
@@ -314,6 +344,8 @@ public:
             data_ = data;
             capacity_ = header->capacity_bytes;
             mask_ = capacity_ - 1u;
+            expected_read_pos_ = header->read_pos.load(std::memory_order_relaxed);
+            cached_write_pos_ = header->write_pos.load(std::memory_order_acquire);
         }
     }
 
@@ -375,16 +407,14 @@ public:
             return 0u;
         }
         const uint32_t r = header_->read_pos.load(std::memory_order_relaxed);
-        const uint32_t w = header_->write_pos.load(std::memory_order_acquire);
-        const uint32_t avail = static_cast<uint32_t>(w - r);
+        cached_write_pos_ = header_->write_pos.load(std::memory_order_acquire);
+        const uint32_t avail = static_cast<uint32_t>(cached_write_pos_ - r);
         const size_t to_read = std::min<size_t>(avail, max_len);
         if (to_read == 0u) {
             return 0u;
         }
         copy_out(r, static_cast<uint8_t*>(dst), to_read);
-        header_->read_pos.store(
-            static_cast<uint32_t>(r + static_cast<uint32_t>(to_read)),
-            std::memory_order_release);
+        publish_read(static_cast<uint32_t>(r + static_cast<uint32_t>(to_read)));
         return to_read;
     }
 
@@ -399,15 +429,12 @@ public:
             return false;
         }
         const uint32_t r = header_->read_pos.load(std::memory_order_relaxed);
-        const uint32_t w = header_->write_pos.load(std::memory_order_acquire);
-        const uint32_t avail = static_cast<uint32_t>(w - r);
+        const uint32_t avail = ensure_available(r, static_cast<uint64_t>(len));
         if (len > avail) {
             return false;
         }
         copy_out(r, static_cast<uint8_t*>(dst), len);
-        header_->read_pos.store(
-            static_cast<uint32_t>(r + static_cast<uint32_t>(len)),
-            std::memory_order_release);
+        publish_read(static_cast<uint32_t>(r + static_cast<uint32_t>(len)));
         return true;
     }
 
@@ -418,33 +445,42 @@ public:
             return false;
         }
         const uint32_t r = header_->read_pos.load(std::memory_order_relaxed);
-        const uint32_t w = header_->write_pos.load(std::memory_order_acquire);
-        const uint32_t avail = static_cast<uint32_t>(w - r);
+        uint32_t avail = ensure_available(r, sizeof(GpuPacketHeader));
         if (avail < sizeof(GpuPacketHeader)) {
             return false;
         }
 
+        const uint32_t offset = r & mask_;
         GpuPacketHeader pkt_header{};
-        copy_out(r, reinterpret_cast<uint8_t*>(&pkt_header), sizeof(pkt_header));
+        if (static_cast<size_t>(offset) + sizeof(pkt_header) <= static_cast<size_t>(capacity_)) {
+            std::memcpy(&pkt_header, data_ + offset, sizeof(pkt_header));
+        } else {
+            copy_out(r, reinterpret_cast<uint8_t*>(&pkt_header), sizeof(pkt_header));
+        }
         const uint64_t total_len64 =
             static_cast<uint64_t>(sizeof(GpuPacketHeader)) +
             static_cast<uint64_t>(pkt_header.payload_bytes);
         if (total_len64 > avail) {
-            return false;
+            avail = ensure_available(r, total_len64);
+            if (total_len64 > avail) {
+                return false;
+            }
         }
 
         out_header = pkt_header;
         out_payload.resize(pkt_header.payload_bytes);
         if (pkt_header.payload_bytes > 0u) {
-            copy_out(
-                static_cast<uint32_t>(r + static_cast<uint32_t>(sizeof(pkt_header))),
-                out_payload.data(),
-                pkt_header.payload_bytes);
+            if (static_cast<size_t>(offset) + static_cast<size_t>(total_len64) <= static_cast<size_t>(capacity_)) {
+                std::memcpy(out_payload.data(), data_ + offset + sizeof(pkt_header), pkt_header.payload_bytes);
+            } else {
+                copy_out(
+                    static_cast<uint32_t>(r + static_cast<uint32_t>(sizeof(pkt_header))),
+                    out_payload.data(),
+                    pkt_header.payload_bytes);
+            }
         }
 
-        header_->read_pos.store(
-            static_cast<uint32_t>(r + static_cast<uint32_t>(total_len64)),
-            std::memory_order_release);
+        publish_read(static_cast<uint32_t>(r + static_cast<uint32_t>(total_len64)));
         return true;
     }
 
@@ -453,15 +489,15 @@ public:
             return 0u;
         }
         const uint32_t r = header_->read_pos.load(std::memory_order_relaxed);
-        const uint32_t w = header_->write_pos.load(std::memory_order_acquire);
-        const uint32_t avail = static_cast<uint32_t>(w - r);
+        cached_write_pos_ = header_->write_pos.load(std::memory_order_acquire);
+        const uint32_t avail = static_cast<uint32_t>(cached_write_pos_ - r);
         if (avail == 0u) {
             return 0u;
         }
         const size_t prev_size = out.size();
         out.resize(prev_size + avail);
         copy_out(r, out.data() + prev_size, avail);
-        header_->read_pos.store(static_cast<uint32_t>(r + avail), std::memory_order_release);
+        publish_read(static_cast<uint32_t>(r + avail));
         return avail;
     }
 
@@ -474,8 +510,8 @@ public:
             return 0u;
         }
         const uint32_t r = header_->read_pos.load(std::memory_order_relaxed);
-        const uint32_t w = header_->write_pos.load(std::memory_order_acquire);
-        const uint32_t avail = static_cast<uint32_t>(w - r);
+        cached_write_pos_ = header_->write_pos.load(std::memory_order_acquire);
+        const uint32_t avail = static_cast<uint32_t>(cached_write_pos_ - r);
         if (avail == 0u) {
             return 0u;
         }
@@ -491,20 +527,36 @@ public:
             cb(scratch_.data(), avail);
         }
 
-        header_->read_pos.store(static_cast<uint32_t>(r + avail), std::memory_order_release);
+        publish_read(static_cast<uint32_t>(r + avail));
         return avail;
     }
 
 private:
+    uint32_t ensure_available(uint32_t r, uint64_t min_needed) noexcept {
+        uint32_t avail = static_cast<uint32_t>(cached_write_pos_ - r);
+        if (r != expected_read_pos_ || avail > capacity_ || static_cast<uint64_t>(avail) < min_needed) {
+            cached_write_pos_ = header_->write_pos.load(std::memory_order_acquire);
+            avail = static_cast<uint32_t>(cached_write_pos_ - r);
+        }
+        return avail;
+    }
+
+    void publish_read(uint32_t new_r) noexcept {
+        expected_read_pos_ = new_r;
+        header_->read_pos.store(new_r, std::memory_order_release);
+    }
+
     void copy_out(uint32_t pos, uint8_t* dst, size_t len) const noexcept {
         if (len == 0u) {
             return;
         }
         const uint32_t offset = pos & mask_;
-        const size_t first = std::min<size_t>(len, static_cast<size_t>(capacity_ - offset));
-        std::memcpy(dst, data_ + offset, first);
-        if (len > first) {
-            std::memcpy(dst + first, data_, len - first);
+        const size_t tail = static_cast<size_t>(capacity_ - offset);
+        if (len <= tail) {
+            std::memcpy(dst, data_ + offset, len);
+        } else {
+            std::memcpy(dst, data_ + offset, tail);
+            std::memcpy(dst + tail, data_, len - tail);
         }
     }
 
@@ -512,6 +564,8 @@ private:
     const uint8_t* data_ = nullptr;
     uint32_t capacity_ = 0u;
     uint32_t mask_ = 0u;
+    uint32_t expected_read_pos_ = 0u;
+    uint32_t cached_write_pos_ = 0u;
     std::vector<uint8_t> scratch_;
 };
 

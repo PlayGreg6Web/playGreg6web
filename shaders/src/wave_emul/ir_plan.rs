@@ -13,7 +13,6 @@ use super::ir_analysis::{
     CallContext, FnRef, FunctionScan, GatherKind, Site, SiteKind, UniformityOracle,
     compute_call_contexts, scan_function, subgroup_builtin_of,
 };
-use super::ir_helpers::is_bool_type;
 use super::mesh_compute::WGSL_RESERVED;
 use super::types::{
     DEFAULT_HELPER_PREFIX, LoweredWaveOp, LoweringCondition, WaveBlocker, WaveIntrinsic,
@@ -49,22 +48,60 @@ pub(super) enum HelperKey {
 }
 
 impl HelperKey {
-    /// Element type of the `var<workgroup>` scratch array this helper exchanges values through.
-    pub(super) fn scratch_element(self) -> Option<ScratchElement> {
+    /// Unified 32-bit unsigned scratch bucket and whether per-lane storage is required (`false`
+    /// for `BroadcastFirst`, which only needs one slot per wave when no per-lane op shares the
+    /// bucket).
+    pub(super) fn scratch_requirement(self, types: &UniqueArena<Type>) -> Option<(ScratchBucket, bool)> {
         match self {
-            Self::EmuCollective { ty, .. } | Self::EmuGather { ty, .. } => {
-                Some(ScratchElement::Of(ty))
-            }
-            Self::EmuBallot => Some(ScratchElement::U32),
+            Self::EmuCollective { ty, .. } => Some((ScratchBucket::for_type(types, ty), true)),
+            Self::EmuGather { kind, ty, .. } => Some((
+                ScratchBucket::for_type(types, ty),
+                kind != GatherKind::BroadcastFirst,
+            )),
+            Self::EmuBallot => Some((ScratchBucket::U32, true)),
             _ => None,
         }
     }
 }
 
+/// Unified `u32` / `vecN<u32>` workgroup scratch storage bucket.
+///
+/// `bool`, `u32`, `i32`, `f32`, and ballot flags all share a single `array<u32>` via zero-cost,
+/// bit-exact `bitcast`; `vecN<u32|i32|f32>` share one `array<vecN<u32>>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum ScratchElement {
+pub(super) enum ScratchBucket {
     U32,
-    Of(Handle<Type>),
+    Vec2U32,
+    Vec3U32,
+    Vec4U32,
+}
+
+impl ScratchBucket {
+    pub(super) fn for_type(types: &UniqueArena<Type>, ty: Handle<Type>) -> Self {
+        match value_shape(types, ty).and_then(|s| s.size) {
+            None => Self::U32,
+            Some(VectorSize::Bi) => Self::Vec2U32,
+            Some(VectorSize::Tri) => Self::Vec3U32,
+            Some(VectorSize::Quad) => Self::Vec4U32,
+        }
+    }
+
+    pub(super) const fn stride(self) -> u32 {
+        match self {
+            Self::U32 => 4,
+            Self::Vec2U32 => 8,
+            Self::Vec3U32 | Self::Vec4U32 => 16,
+        }
+    }
+
+    pub(super) const fn tag(self) -> &'static str {
+        match self {
+            Self::U32 => "u32",
+            Self::Vec2U32 => "vec2u32",
+            Self::Vec3U32 => "vec3u32",
+            Self::Vec4U32 => "vec4u32",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -768,17 +805,21 @@ impl Planner<'_> {
     }
 
     fn check_emulation_budget(&mut self) {
-        let scratch: BTreeSet<ScratchElement> = self
-            .plan
-            .helpers
-            .iter()
-            .filter_map(|key| key.scratch_element())
-            .collect();
-        if scratch.is_empty() {
+        let mut buckets: BTreeMap<ScratchBucket, bool> = BTreeMap::new();
+        for key in &self.plan.helpers {
+            if let Some((bucket, per_lane)) = key.scratch_requirement(&self.module.types) {
+                buckets
+                    .entry(bucket)
+                    .and_modify(|existing| *existing |= per_lane)
+                    .or_insert(per_lane);
+            }
+        }
+        if buckets.is_empty() {
             return;
         }
         let module = self.module;
         let lanes = self.scratch_len();
+        let wave_lanes = self.options.wave_size.lane_count();
         let mut layouter = Layouter::default();
         if layouter.update(module.to_ctx()).is_err() {
             self.plan.report.blockers.push(WaveBlocker {
@@ -794,24 +835,15 @@ impl Planner<'_> {
             .filter(|(_, var)| var.space == AddressSpace::WorkGroup)
             .map(|(_, var)| round_up(16, layouter[var.ty].size))
             .sum();
-        // `bool`, `u32` and ballot scratch share one `array<u32>` (see `materialize`).
-        let arrays: BTreeSet<Option<Handle<Type>>> = scratch
+        let added: u32 = buckets
             .iter()
-            .map(|element| match *element {
-                ScratchElement::Of(ty)
-                    if !is_bool_type(&module.types, ty)
-                        && module.types[ty].inner != TypeInner::Scalar(Scalar::U32) =>
-                {
-                    Some(ty)
-                }
-                _ => None,
-            })
-            .collect();
-        let added: u32 = arrays
-            .iter()
-            .map(|array| {
-                let stride = array.map_or(4, |ty| scratch_stride(&module.types, ty));
-                round_up(16, stride * lanes)
+            .map(|(&bucket, &per_lane)| {
+                let count = if per_lane {
+                    lanes
+                } else {
+                    lanes.div_ceil(wave_lanes).max(1)
+                };
+                round_up(16, bucket.stride() * count)
             })
             .sum();
         self.plan.report.workgroup_scratch_bytes = added;
@@ -844,18 +876,6 @@ pub(super) fn scratch_lanes(module: &Module, entries: &BTreeSet<usize>) -> u32 {
 
 pub(super) const fn round_up(align: u32, value: u32) -> u32 {
     value.div_ceil(align) * align
-}
-
-/// Array stride of a scratch element (`bool` is stored as `u32`).
-pub(super) fn scratch_stride(types: &UniqueArena<Type>, ty: Handle<Type>) -> u32 {
-    match value_shape(types, ty) {
-        Some(ValueShape { size: None, .. }) => 4,
-        Some(ValueShape {
-            size: Some(VectorSize::Bi),
-            ..
-        }) => 8,
-        _ => 16,
-    }
 }
 
 pub(super) fn type_tag(types: &UniqueArena<Type>, ty: Handle<Type>) -> String {

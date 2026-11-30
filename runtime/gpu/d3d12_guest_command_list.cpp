@@ -9,12 +9,15 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <unordered_set>
 
 #include "gpu/d3d12_guest_resources.h"
 #include "gpu/binding_fallbacks.h"
 #include "gpu/drop_table.h"
 #include "gpu/gpu_va_watch.h"
 #include "os/guest_window.h"
+#include "os/os_shim.h"
 #include "os/thread_spans.h"
 
 namespace playgta6::gpu::d3d12_guest {
@@ -202,13 +205,25 @@ namespace {
 // skip paths).
 // Draws / dispatches that bound a null/dummy resource (BridgeStats::null_bound_*), per shader identity.
 // Runs only when the counters moved, so a clean draw pays two compares.
+// The first unresolved fallback of each identity is logged with the plan's unresolved entries.
 void note_binding_fallbacks(const std::vector<uint64_t>* identities, const bridge::BridgeStats& a,
-                            const bridge::BridgeStats& b, bool dispatch) {
+                            const bridge::BridgeStats& b, bool dispatch, const std::string* unresolved_detail) {
     if (identities == nullptr || (a.null_bound_unresolved == b.null_bound_unresolved &&
                                   a.null_bound_empty == b.null_bound_empty)) {
         return;
     }
     const bool unresolved = b.null_bound_unresolved != a.null_bound_unresolved;
+    if (unresolved && unresolved_detail != nullptr && !identities->empty()) {
+        static std::mutex mu;
+        static std::unordered_set<uint64_t> logged;
+        std::lock_guard<std::mutex> lock(mu);
+        if (logged.size() < 1024 && logged.insert(identities->front()).second) {
+            char id[24];
+            std::snprintf(id, sizeof(id), "0x%016" PRIx64, identities->front());
+            os::log("d3d12_xs: " + std::string(dispatch ? "dispatch" : "draw") + " of shader " + id +
+                    " binds null for unresolved entries: " + *unresolved_detail);
+        }
+    }
     for (uint64_t id : *identities) {
         if (id != 0) {
             binding_fallback_table().record(id, unresolved ? BindingFallbackTable::Reason::Unresolved
@@ -226,7 +241,7 @@ public:
     }
     ~DrawOutcome() {
         count_object_reuse(before_, bridge_.stats());
-        note_binding_fallbacks(identities, before_, bridge_.stats(), false);
+        note_binding_fallbacks(identities, before_, bridge_.stats(), false, bridge_.last_unresolved_detail());
         if (bridge_.stats().draws != drawn_) {
             count_work(Work::DrawsEmitted);
         } else if (bridge_.stats().draws_skipped != dropped_) {
@@ -2472,11 +2487,15 @@ void CommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
     });
     const uint64_t emitted = bridge_.stats().dispatches;
     const bridge::BridgeStats before = bridge_.stats();
-    bridge_.Dispatch(x, y, z);
+    {
+        const std::vector<uint64_t>* ids = compute_pso_ != nullptr ? &compute_pso_->shader_identities() : nullptr;
+        const va_watch::ScopedWork work("Dispatch", ids != nullptr && !ids->empty() ? ids->front() : 0);
+        bridge_.Dispatch(x, y, z);
+    }
     bridge_.take_written_textures(&compute_written_);
     count_object_reuse(before, bridge_.stats());
     note_binding_fallbacks(compute_pso_ != nullptr ? &compute_pso_->shader_identities() : nullptr, before,
-                           bridge_.stats(), true);
+                           bridge_.stats(), true, bridge_.last_unresolved_detail());
     if (bridge_.stats().dispatches != emitted) {
         count_work(Work::DispatchesEmitted);
     } else {

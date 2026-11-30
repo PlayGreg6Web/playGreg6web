@@ -2,12 +2,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <utility>
 
 #include "gpu/stage_reflection.h"
 #include "gpu/pipeline_prewarm.h"
 #include "gpu/prewarm_pipeline_desc.h"
+#include "gpu/descriptor_words.h"
+#include "gpu/gfx10_descriptors.h"
 
 namespace playgta6::gpu::bridge {
 
@@ -707,12 +710,25 @@ void StateBridgeDevice::register_buffer(uint32_t resource_id, uint64_t gpu_va, u
                                         uint64_t allocated_size) {
     std::unique_lock lock(resources_mutex_);
     if (auto it = buffer_va_.find(resource_id); it != buffer_va_.end()) {
-        buffers_by_va_.erase(it->second);
+        erase_buffer_va_locked(it->second, resource_id);
     }
-    buffers_by_va_[gpu_va] = {resource_id, byte_size};
+    buffers_by_va_[gpu_va].emplace_back(resource_id, byte_size);
     retired_resources_.erase(resource_id);
     buffer_va_[resource_id] = gpu_va;
     buffer_allocated_[resource_id] = std::max(byte_size, allocated_size);
+}
+
+void StateBridgeDevice::erase_buffer_va_locked(uint64_t gpu_va, uint32_t resource_id) {
+    auto it = buffers_by_va_.find(gpu_va);
+    if (it == buffers_by_va_.end()) {
+        return;
+    }
+    auto& live = it->second;
+    live.erase(std::remove_if(live.begin(), live.end(), [&](const auto& e) { return e.first == resource_id; }),
+               live.end());
+    if (live.empty()) {
+        buffers_by_va_.erase(it);
+    }
 }
 
 uint64_t StateBridgeDevice::buffer_allocated_size(uint32_t resource_id) const {
@@ -758,7 +774,7 @@ void StateBridgeDevice::unregister_resource_quiet(uint32_t resource_id, std::vec
             known = true;
         }
         if (auto it = buffer_va_.find(resource_id); it != buffer_va_.end()) {
-            buffers_by_va_.erase(it->second);
+            erase_buffer_va_locked(it->second, resource_id);
             buffer_va_.erase(it);
             known = true;
         }
@@ -1967,10 +1983,33 @@ bool StateBridgeDevice::describe_layout(const PipelineLayoutRecord* layout, Prew
     }
     std::lock_guard lock(objects_mutex_);
     desc->has_layout = true;
-    desc->layout.content_id = layout->content_id;
-    for (const GroupLayoutRecord* g : layout->groups) {
+    // A mesh layout is described by the layout it extends plus the output group's shape.
+    const PipelineLayoutRecord* base = layout;
+    if (layout->mesh_base != nullptr) {
+        base = layout->mesh_base;
+        if (base->rt_arena || base->mesh_base != nullptr) {
+            return false;
+        }
+        desc->layout.mesh = true;
+        desc->layout.mesh_visibility = layout->mesh_spec >> 8;
+        desc->layout.mesh_binding_type = static_cast<uint8_t>(layout->mesh_spec & 0xFFu);
+    }
+    desc->layout.content_id = base->content_id;
+    size_t group_count = base->groups.size();
+    if (base->rt_arena) {
+        // The last group is the runtime's arena group: replay interns it again from rt_arena (the groups
+        // before it, padding included, are recorded as they are).
+        if (group_count == 0 || !base->groups[group_count - 1]->runtime_owned) {
+            return false;
+        }
+        --group_count;
+        desc->layout.rt_arena = true;
+        desc->layout.rt_address_sources = base->rt_address_sources;
+    }
+    for (size_t i = 0; i < group_count; ++i) {
+        const GroupLayoutRecord* g = base->groups[i];
         if (g->runtime_owned) {
-            return false;  // bound by the runtime itself (mesh output): not replayable from a warm list
+            return false;  // bound by the runtime itself and not one of the two shapes replay rebuilds
         }
         GroupLayoutDesc gd;
         gd.content_id = g->header.content_id;
@@ -1987,6 +2026,23 @@ bool StateBridgeDevice::describe_layout(const PipelineLayoutRecord* layout, Prew
     return true;
 }
 
+void StateBridgeDevice::note_stage_without_pack_key(uint32_t module) {
+    PrewarmNoKey cause = PrewarmNoKey::NoModule;
+    uint64_t identity = 0;
+    if (module != 0) {
+        cause = PrewarmNoKey::Runtime;
+        std::shared_lock lock(resources_mutex_);
+        for (const auto& [id, m] : shader_modules_) {
+            if (m == module) {
+                identity = id;
+                if (mesh_draw_identities_.count(id) != 0) cause = PrewarmNoKey::MeshDraw;
+                break;
+            }
+        }
+    }
+    pipeline_prewarm().note_no_key(cause, identity);
+}
+
 void StateBridgeDevice::record_graphics_pipeline(const pso::GraphicsPipelineKey& key, uint32_t vs_module,
                                                  uint32_t fs_module, const PipelineLayoutRecord* layout) {
     if (!module_pack_key_) {
@@ -1996,8 +2052,13 @@ void StateBridgeDevice::record_graphics_pipeline(const pso::GraphicsPipelineKey&
     d.kind = kPrewarmKindGraphics;
     d.pack_key0 = module_pack_key_(vs_module);
     d.pack_key1 = fs_module != 0 ? module_pack_key_(fs_module) : 0;
-    if (d.pack_key0 == 0 || (fs_module != 0 && d.pack_key1 == 0) || !describe_layout(layout, &d)) {
+    if (d.pack_key0 == 0 || (fs_module != 0 && d.pack_key1 == 0)) {
+        note_stage_without_pack_key(d.pack_key0 == 0 ? vs_module : fs_module);
         return;  // a stage that is not a pack module cannot be rebuilt from the warm list
+    }
+    if (!describe_layout(layout, &d)) {
+        pipeline_prewarm().note_unrecorded(PrewarmUnrecorded::Layout, d.pack_key0, d.pack_key1);
+        return;
     }
     d.graphics = key;
     pipeline_prewarm().note_title_pipeline_full(d.kind, d.pack_key0, d.pack_key1, encode_prewarm_pipeline_desc(d));
@@ -2011,7 +2072,12 @@ void StateBridgeDevice::record_compute_pipeline(const pso::ComputePipelineKey& k
     PrewarmPipelineDesc d;
     d.kind = kPrewarmKindCompute;
     d.pack_key0 = module_pack_key_(cs_module);
-    if (d.pack_key0 == 0 || !describe_layout(layout, &d)) {
+    if (d.pack_key0 == 0) {
+        note_stage_without_pack_key(cs_module);
+        return;
+    }
+    if (!describe_layout(layout, &d)) {
+        pipeline_prewarm().note_unrecorded(PrewarmUnrecorded::Layout, d.pack_key0);
         return;
     }
     d.compute = key;
@@ -2031,11 +2097,17 @@ PrewarmPipelineResult StateBridgeDevice::prewarm_pipeline(const PrewarmPipelineD
     PipelineLayoutRecord* layout = nullptr;
     if (desc.has_layout) {
         PipelineLayoutDesc copy = desc.layout;
-        std::lock_guard lock(objects_mutex_);
-        layout = intern_pipeline_layout_locked(copy);
+        {
+            std::lock_guard lock(objects_mutex_);
+            layout = intern_pipeline_layout_locked(copy);
+        }
+        if (layout != nullptr && copy.mesh) {
+            layout = mesh_layout(layout, copy.mesh_visibility, copy.mesh_binding_type);  // takes the lock itself
+        }
         if (layout == nullptr) {
             return PrewarmPipelineResult::Failed;
         }
+        std::lock_guard lock(objects_mutex_);
         // A layout (or one of its groups) a title list already emitted may still sit unsubmitted in that
         // list: a pipeline creation submitted now could reach the worker before it. The title got there
         // first anyway.
@@ -3104,6 +3176,8 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::mesh_layout(Pipeline
     auto layout = std::make_unique<PipelineLayoutRecord>();
     layout->id = allocate_id();
     layout->groups = std::move(groups);
+    layout->mesh_base = base;
+    layout->mesh_spec = visibility << 8 | binding_type;
     found = layout.get();
     pipeline_layouts_.push_back(std::move(layout));
     return found;
@@ -3146,6 +3220,10 @@ std::unique_ptr<MeshPipelineState> StateBridgeDevice::create_mesh_pipeline_state
     pso::D3D12ComputePsoDesc stage_desc{};
     stage_desc.cs = mesh_shader;
     stage_desc.root_signature_id = draw_desc.root_signature_id;
+    {
+        std::unique_lock lock(resources_mutex_);
+        mesh_draw_identities_.insert(draw_desc.vs);
+    }
     state->stage_ = create_compute_pipeline_state(stage_desc, root_signature);
     state->draw_ = create_graphics_pipeline_state(draw_desc, root_signature);
     // Both pipelines get the runtime's output group after their own (bound from the graphics root
@@ -3584,7 +3662,7 @@ bool StateBridgeDevice::resolve_gpu_va(uint64_t gpu_address, d3d::GpuVaResolutio
     }
     --it;
     const uint64_t base = it->first;
-    const auto [resource_id, size] = it->second;
+    const auto [resource_id, size] = it->second.back();
     if (gpu_address - base >= size) {
         return false;
     }
@@ -4072,6 +4150,7 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
         memory_groups_.clear();
         memory_group_index_.clear();
         memory_filter_.clear();
+        slot_traces_.clear();
         if (device_.is_device_shared_mode()) {
             for (const uint32_t id : refresh_owned_ids_) {
                 if (release_bind_group_locked(id, true, &warm_evict_scratch_)) {
@@ -4952,8 +5031,269 @@ bool CommandListBridge::binds_relocation_home(const d3d::CachedBindGroup& cached
     return any;
 }
 
+bool CommandListBridge::slot_trace_wanted() {
+    const BridgeOptions& options = device_.options();
+    if (options.slot_trace_keys.empty() || graphics_pso_ == nullptr || !device_.module_pack_key_) {
+        return false;
+    }
+    const uint64_t vs = device_.module_pack_key_(graphics_pso_->vs_module_id_);
+    const uint64_t fs = graphics_pso_->fs_module_id_ != 0 ? device_.module_pack_key_(graphics_pso_->fs_module_id_) : 0;
+    uint64_t key = 0;
+    for (const uint64_t k : options.slot_trace_keys) {
+        if (k != 0 && (k == vs || k == fs)) {
+            key = k;
+        }
+    }
+    if (key == 0) {
+        return false;
+    }
+    // The present window: the listed present or the one before it (the frame drawn up to it); and,
+    // as the scene may start before or after them, every 100th present window from the pipeline's
+    // first draw on (at most 8).
+    const uint64_t now = options.present_count ? options.present_count() : 0;
+    uint64_t window = now / 100 * 100;
+    for (const uint64_t p : options.slot_trace_presents) {
+        if (now + 1 == p || now == p) {
+            window = p | (uint64_t{1} << 63);
+        }
+    }
+    constexpr uint32_t kDrawsPerWindow = 3;
+    constexpr size_t kWindows = 8;
+    std::lock_guard lock(device_.slot_trace_mutex_);
+    const auto it = device_.slot_trace_taken_.find({key, window});
+    if (it == device_.slot_trace_taken_.end() && (window >> 63) == 0 && device_.slot_trace_taken_.size() >= kWindows) {
+        return false;
+    }
+    return device_.slot_trace_taken_[{key, window}]++ < kDrawsPerWindow;
+}
+
+namespace {
+
+const char* range_name(d3d::DescriptorRangeType r) {
+    switch (r) {
+    case d3d::DescriptorRangeType::Cbv: return "cbv";
+    case d3d::DescriptorRangeType::Srv: return "srv";
+    case d3d::DescriptorRangeType::Uav: return "uav";
+    case d3d::DescriptorRangeType::Sampler: return "sampler";
+    }
+    return "?";
+}
+
+const char* slot_content_name(gfx10::SlotContent c) {
+    switch (c) {
+    case gfx10::SlotContent::Zero: return "zero";
+    case gfx10::SlotContent::Buffer: return "buffer";
+    case gfx10::SlotContent::Image: return "image";
+    case gfx10::SlotContent::Unknown: break;
+    }
+    return "unknown";
+}
+
+// The first user SGPR of root parameter `index` (graphics user data from s8, as the reflection join).
+uint32_t parameter_user_sgpr(const d3d::RootSignatureDesc& rs, uint32_t index) {
+    uint32_t sgpr = kGraphicsUserDataBase;
+    for (uint32_t i = 0; i < index && i < rs.parameters.size(); ++i) {
+        const d3d::RootParameterDesc& p = rs.parameters[i];
+        sgpr += p.parameter_type == d3d::RootParameterType::DescriptorTable  ? 1u
+                : p.parameter_type == d3d::RootParameterType::Constants32Bit ? p.num_32bit_values
+                                                                              : 2u;
+    }
+    return sgpr;
+}
+
+// Whether a range of table `p` declares descriptor `slot` (D3D12 numbering, as table_slot_register).
+bool table_declares_slot(const d3d::RootParameterDesc& p, uint32_t slot, d3d::DescriptorRangeType* cls) {
+    uint64_t next = 0;
+    for (const d3d::DescriptorRangeDesc& r : p.ranges) {
+        const uint64_t start = r.offset_in_descriptors_from_table_start == d3d::kDescriptorRangeOffsetAppend
+                                   ? next
+                                   : r.offset_in_descriptors_from_table_start;
+        const bool unbounded = r.num_descriptors == d3d::kUnboundedDescriptorCount;
+        if (slot >= start && (unbounded || slot < start + r.num_descriptors)) {
+            *cls = r.range_type;
+            return true;
+        }
+        next = unbounded ? UINT64_MAX / 2 : start + r.num_descriptors;
+    }
+    return false;
+}
+
+uint32_t nonzero_dwords(const std::vector<uint8_t>& bytes) {
+    uint32_t n = 0;
+    for (size_t i = 0; i + 4 <= bytes.size(); i += 4) {
+        uint32_t w = 0;
+        std::memcpy(&w, bytes.data() + i, 4);
+        n += w != 0 ? 1u : 0u;
+    }
+    return n;
+}
+
+}  // namespace
+
+void CommandListBridge::trace_slots(d3d::BindPoint bind_point, size_t group, const d3d::BindGroupPlan& plan,
+                                    const d3d::CachedBindGroup& built) {
+    const d3d::DescriptorSlotSource* source = device_.options().slot_source;
+    const d3d::RootSignature* signature = root_args_.root_signature(bind_point);
+    if (signature == nullptr) {
+        return;
+    }
+    const d3d::RootSignatureDesc& rs = signature->desc();
+    const uint64_t present = device_.options().present_count ? device_.options().present_count() : 0;
+    char buf[512];
+    std::snprintf(buf, sizeof buf, "[slot-trace] present %llu vs 0x%016llx fs 0x%016llx group %zu bind group %u:\n",
+                  static_cast<unsigned long long>(present),
+                  static_cast<unsigned long long>(device_.module_pack_key_(graphics_pso_->vs_module_id_)),
+                  static_cast<unsigned long long>(graphics_pso_->fs_module_id_ != 0
+                                                      ? device_.module_pack_key_(graphics_pso_->fs_module_id_)
+                                                      : 0),
+                  group, built.gpu_id);
+    std::string out = buf;
+    for (const d3d::PlanEntry& p : plan.entries()) {
+        const d3d::BindGroupEntry* e = nullptr;
+        for (const d3d::BindGroupEntry& be : built.entries) {
+            if (be.binding == p.binding) {
+                e = &be;
+            }
+        }
+        static constexpr const char* kSource[] = {"unresolved", "table", "root-descriptor", "root-constants",
+                                                  "static-sampler", "heap-indexed", "inline-sampler"};
+        std::snprintf(buf, sizeof buf, "  b%u %s %s", p.binding, range_name(p.register_class),
+                      kSource[static_cast<uint32_t>(p.source) % 7u]);
+        out += buf;
+        if (p.source == d3d::PlanSource::DescriptorTable && p.root_parameter_index < rs.parameters.size()) {
+            const d3d::RootArgument& arg = root_args_.argument(bind_point, p.root_parameter_index);
+            d3d::DescriptorRangeType declared_cls = p.register_class;
+            const bool declared =
+                table_declares_slot(rs.parameters[p.root_parameter_index], p.table_offset, &declared_cls);
+            std::snprintf(buf, sizeof buf, " param %u (s%u) slot %u (+%u)%s%s", p.root_parameter_index,
+                          parameter_user_sgpr(rs, p.root_parameter_index), p.table_offset,
+                          p.table_offset * kTableSlotBytes, declared ? "" : " outside-rs",
+                          declared && declared_cls != p.register_class ? " declared-as-other-class" : "");
+            out += buf;
+            if (!arg.is_set || arg.heap == nullptr) {
+                out += " table unset";
+            } else {
+                const uint64_t index = uint64_t{arg.base_index} + p.table_offset;
+                std::snprintf(buf, sizeof buf, " table base 0x%llx heap %s index %llu/%u",
+                              static_cast<unsigned long long>(arg.heap->gpu_handle(arg.base_index).ptr),
+                              source != nullptr && source->reads(*arg.heap) ? "memory" : "records",
+                              static_cast<unsigned long long>(index), arg.heap->capacity());
+                out += buf;
+                std::vector<uint8_t> words;
+                if (index >= arg.heap->capacity()) {
+                    out += " past-heap";
+                } else if (source == nullptr || !source->snapshot(*arg.heap, static_cast<uint32_t>(index), 1, &words) ||
+                           words.size() < kViewSlotBytes) {
+                    out += " unreadable";
+                } else {
+                    uint32_t w[kViewSlotBytes / 4] = {};
+                    std::memcpy(w, words.data(), kViewSlotBytes);
+                    const gfx10::SlotContent content = gfx10::classify_slot(w);
+                    out += std::string(" words ") + slot_content_name(content);
+                    for (int i = 0; i < 8; ++i) {
+                        std::snprintf(buf, sizeof buf, "%s%08x", i == 0 ? " [" : " ", w[i]);
+                        out += buf;
+                    }
+                    out += "]";
+                    SlotTrace t;
+                    t.heap = arg.heap;
+                    t.index = static_cast<uint32_t>(index);
+                    t.binding = p.binding;
+                    t.words = words;
+                    if (content == gfx10::SlotContent::Buffer) {
+                        const gfx10::BufferResource b = gfx10::decode_buffer(w);
+                        std::snprintf(buf, sizeof buf, " base 0x%llx records %u stride %u",
+                                      static_cast<unsigned long long>(b.base), b.num_records, b.stride);
+                        out += buf;
+                        d3d::GpuVaResolution res;
+                        if (device_.resolve_gpu_va(b.base, &res)) {
+                            std::snprintf(buf, sizeof buf, " in res %u +%llu of %llu", res.resource_id,
+                                          static_cast<unsigned long long>(res.offset),
+                                          static_cast<unsigned long long>(res.resource_size));
+                            out += buf;
+                        } else {
+                            out += " in no resource";
+                        }
+                        if (p.register_class == d3d::DescriptorRangeType::Cbv && b.base != 0) {
+                            t.cb_va = b.base;
+                            t.cb_bytes.resize(256);
+                            if (source->read_gpu_memory(b.base, t.cb_bytes.data(), t.cb_bytes.size())) {
+                                std::snprintf(buf, sizeof buf, " contents %u/64 dwords non-zero",
+                                              nonzero_dwords(t.cb_bytes));
+                                out += buf;
+                            } else {
+                                t.cb_bytes.clear();
+                                out += " contents unreadable";
+                            }
+                        }
+                    } else if (content == gfx10::SlotContent::Image) {
+                        const gfx10::ImageResource img = gfx10::decode_image(w);
+                        std::snprintf(buf, sizeof buf, " base 0x%llx %ux%u", static_cast<unsigned long long>(img.base),
+                                      img.width, img.height);
+                        out += buf;
+                    }
+                    d3d::ViewDescriptor v;
+                    out += std::string(" decode: ") +
+                           decode_status_name(decode_view_words(device_, w, p.register_class, &v));
+                    if (slot_traces_.size() < 256) {
+                        slot_traces_.push_back(std::move(t));
+                    }
+                }
+            }
+        } else if (p.source == d3d::PlanSource::RootDescriptor) {
+            const d3d::RootArgument& arg = root_args_.argument(bind_point, p.root_parameter_index);
+            std::snprintf(buf, sizeof buf, " param %u (s%u) va 0x%llx", p.root_parameter_index,
+                          parameter_user_sgpr(rs, p.root_parameter_index),
+                          static_cast<unsigned long long>(arg.gpu_address));
+            out += buf;
+        } else if (p.source == d3d::PlanSource::HeapIndexed) {
+            std::snprintf(buf, sizeof buf, " param %u shift %u", p.root_parameter_index, p.heap_shift);
+            out += buf;
+        }
+        static constexpr const char* kKind[] = {"null", "buffer", "texture", "sampler", "root-constants"};
+        if (e == nullptr) {
+            out += " -> (no entry)\n";
+        } else {
+            std::snprintf(buf, sizeof buf, " -> %s res %u +%llu size %llu\n",
+                          kKind[static_cast<uint32_t>(e->kind) % 5u], e->resource_id,
+                          static_cast<unsigned long long>(e->offset), static_cast<unsigned long long>(e->size));
+            out += buf;
+        }
+    }
+    std::fputs(out.c_str(), stderr);
+}
+
+void CommandListBridge::trace_slots_at_execute() {
+    if (slot_traces_.empty()) {
+        return;
+    }
+    const d3d::DescriptorSlotSource* source = device_.options().slot_source;
+    const uint64_t present = device_.options().present_count ? device_.options().present_count() : 0;
+    std::string out = "[slot-trace] at ExecuteCommandLists, present " + std::to_string(present) + ":";
+    char buf[160];
+    for (const SlotTrace& t : slot_traces_) {
+        std::vector<uint8_t> words;
+        const bool read = source != nullptr && source->snapshot(*t.heap, t.index, 1, &words);
+        std::snprintf(buf, sizeof buf, " b%u slot %u %s", t.binding, t.index,
+                      !read ? "unreadable" : words == t.words ? "same" : "changed");
+        out += buf;
+        if (t.cb_va != 0 && !t.cb_bytes.empty()) {
+            std::vector<uint8_t> bytes(t.cb_bytes.size());
+            if (source->read_gpu_memory(t.cb_va, bytes.data(), bytes.size())) {
+                std::snprintf(buf, sizeof buf, " (contents %s, %u/64 non-zero)",
+                              bytes == t.cb_bytes ? "same" : "changed", nonzero_dwords(bytes));
+                out += buf;
+            }
+        }
+    }
+    out += "\n";
+    std::fputs(out.c_str(), stderr);
+    slot_traces_.clear();
+}
+
 uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) {
     mark_executed_and_pin_in_frame();
+    trace_slots_at_execute();
     const d3d::DescriptorSlotSource* source = device_.options().slot_source;
     if (source == nullptr) {
         return 0;
@@ -5982,6 +6322,9 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                 return false;
             }
             cached = lookup.bind_group;
+            if (slot_trace_draw_ && bind_point == d3d::BindPoint::Graphics) {
+                trace_slots(bind_point, g, plans[g], *cached);
+            }
             if (lookup.rebuilt || cached->gpu_id == 0) {
                 device_.ensure_layout_emitted(layout, encoder_);
                 const bool emitted = emit_bind_group(bind_point, group, cached, &plans[g]);
@@ -6072,6 +6415,9 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
         }
         if (cached != nullptr && cached->null_entries != 0) {
             (plans[g].unresolved_count() != 0 ? null_unresolved : null_empty) = true;
+            if (plans[g].unresolved_count() != 0) {
+                last_unresolved_detail_ = &plans[g].unresolved_detail();
+            }
         }
         BoundGroup& b = (*bound)[g];
         b.null_write_entries = cached != nullptr ? cached->null_write_entries : 0u;
@@ -6130,6 +6476,7 @@ bool CommandListBridge::prepare_render_draw() {
     for (int attempt = 0; attempt < 2; ++attempt) {
         ok = tracker_.prepare_draw(&device_.pipeline_cache());
         drain_events();
+        slot_trace_draw_ = attempt == 0 && ok && slot_trace_wanted();
         if (ok && graphics_pso_ != nullptr && graphics_pso_->layout_ != nullptr &&
             graphics_pso_->plans_.size() == graphics_pso_->layout_->groups.size() &&
             !apply_bind_groups(d3d::BindPoint::Graphics, graphics_pso_->layout_, graphics_pso_->plans_,

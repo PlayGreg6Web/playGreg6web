@@ -447,6 +447,8 @@
       // Pre-allocated fixed-size per-channel sample history for zero-GC underrun fade-out & recovery fade-in.
       this._lastSamples = new Float32Array(MAX_TRACKED_CHANNELS);
       this._fadeInFrom = new Float32Array(MAX_TRACKED_CHANNELS);
+      this._lastTrackedChannels = 0;
+      this._lastFadeInTrackedChannels = 0;
       this._hasActiveAudio = false;
       this._inUnderrun = false;
       this._declickPos = 0;
@@ -892,6 +894,8 @@
     _resetDeclickState() {
       this._lastSamples.fill(0);
       this._fadeInFrom.fill(0);
+      this._lastTrackedChannels = 0;
+      this._lastFadeInTrackedChannels = 0;
       this._hasActiveAudio = false;
       this._inUnderrun = false;
       this._rebufferHold = this._prebufferOnStart && this._prebufferFrames > 0;
@@ -924,7 +928,8 @@
         );
       }
 
-      const ctrl = new Int32Array(sab, 0, RING_HEADER_INT32_COUNT);
+      const sameSab = sab === this._sab && this._ctrl !== null;
+      const ctrl = sameSab ? this._ctrl : new Int32Array(sab, 0, RING_HEADER_INT32_COUNT);
       const capacityFrames = Atomics.load(ctrl, HDR_CAPACITY_FRAMES);
       const channels = Atomics.load(ctrl, HDR_CHANNELS);
 
@@ -943,6 +948,15 @@
         throw new RangeError(
           `SharedArrayBuffer (${sab.byteLength} bytes) is smaller than header requires (${requiredBytes} bytes)`
         );
+      }
+
+      if (
+        sameSab &&
+        this._samples !== null &&
+        capacityFrames === this._capacityFrames &&
+        channels === this._channels
+      ) {
+        return;
       }
 
       this._sab = sab;
@@ -992,7 +1006,7 @@
       return used > this._capacityFrames ? this._capacityFrames : used;
     }
 
-    getStats() {
+    getStats(out = null) {
       const ctrl = this._ctrl;
       const overflows = ctrl ? Atomics.load(ctrl, HDR_OVERFLOWS) : 0;
       const bufferedFrames = this._computeBufferedFrames();
@@ -1000,56 +1014,56 @@
         ctrl && this._capacityFrames > 0
           ? clampFillRatio(bufferedFrames / this._capacityFrames)
           : 0.0;
-      return {
-        attached: ctrl !== null,
-        stopped: this._stopped,
-        gain: this._gain,
-        muted: this._muted,
-        currentGain: this._currentGain,
-        targetGain: this._targetGain,
-        declickFrames: this._declickFrames,
-        fadeCurve: this._fadeCurve,
-        fadeInFrames: this.fadeInFrames,
-        clampSamples: this._clampLimit > 0.0,
-        clampLimit: this._clampLimit,
-        softLimit: this._softLimitEnabled,
-        softLimitKnee: this._softLimitKnee,
-        capacityFrames: this._capacityFrames,
-        channels: this._channels,
-        bufferedFrames,
-        fillRatio,
-        peakFillRatio: this._peakFillRatio,
-        maxBufferedFrames: this._maxBufferedFrames,
-        targetWatermarkFrames: this.targetWatermarkFrames,
-        trimCrossfadeFrames: this._trimCrossfadeFrames,
-        prebufferFrames: this._prebufferFrames,
-        underrunRecoveryFrames: this._prebufferFrames,
-        inRebuffer: this._rebufferHold,
-        rebufferCount: this._rebufferCount,
-        rebufferQuanta: this._rebufferQuanta,
-        overrunTrimmedFrames: this._overrunTrimmedFrames,
-        overrunTrimCount: this._overrunTrimCount,
-        statsIntervalQuanta: this._statsIntervalQuanta,
-        underruns: ctrl ? Atomics.load(ctrl, HDR_UNDERRUNS) : this._underruns,
-        underrunQuanta: this._underrunQuanta,
-        underrunFrames: ctrl ? Atomics.load(ctrl, HDR_UNDERRUN_FRAMES) : this._underrunFrames,
-        inUnderrun: this._inUnderrun,
-        fadeOutCount: this._declickFadeOuts,
-        underrunFadeOuts: this._declickFadeOuts,
-        fadeInCount: this._fadeInCount,
-        recoveryFadeIns: this._fadeInCount,
-        overflows,
-        overruns: overflows,
-        droppedFrames: ctrl ? Atomics.load(ctrl, HDR_DROPPED_FRAMES) : 0,
-        quantaProcessed: this._processedQuanta,
-        processedQuanta: this._processedQuanta,
-        processedFrames: this._processedFrames,
-        framesProcessed: this._processedFrames,
-        sanitizedSamples: this._sanitizedSamples,
-        nonFiniteSanitized: this._sanitizedSamples,
-        clampedSamples: this._clampedSamples,
-        softClippedSamples: this._softClippedSamples,
-      };
+      const target = out && typeof out === 'object' ? out : {};
+      target.attached = ctrl !== null;
+      target.stopped = this._stopped;
+      target.gain = this._gain;
+      target.muted = this._muted;
+      target.currentGain = this._currentGain;
+      target.targetGain = this._targetGain;
+      target.declickFrames = this._declickFrames;
+      target.fadeCurve = this._fadeCurve;
+      target.fadeInFrames = this.fadeInFrames;
+      target.clampSamples = this._clampLimit > 0.0;
+      target.clampLimit = this._clampLimit;
+      target.softLimit = this._softLimitEnabled;
+      target.softLimitKnee = this._softLimitKnee;
+      target.capacityFrames = this._capacityFrames;
+      target.channels = this._channels;
+      target.bufferedFrames = bufferedFrames;
+      target.fillRatio = fillRatio;
+      target.peakFillRatio = this._peakFillRatio;
+      target.maxBufferedFrames = this._maxBufferedFrames;
+      target.targetWatermarkFrames = this.targetWatermarkFrames;
+      target.trimCrossfadeFrames = this._trimCrossfadeFrames;
+      target.prebufferFrames = this._prebufferFrames;
+      target.underrunRecoveryFrames = this._prebufferFrames;
+      target.inRebuffer = this._rebufferHold;
+      target.rebufferCount = this._rebufferCount;
+      target.rebufferQuanta = this._rebufferQuanta;
+      target.overrunTrimmedFrames = this._overrunTrimmedFrames;
+      target.overrunTrimCount = this._overrunTrimCount;
+      target.statsIntervalQuanta = this._statsIntervalQuanta;
+      target.underruns = ctrl ? Atomics.load(ctrl, HDR_UNDERRUNS) : this._underruns;
+      target.underrunQuanta = this._underrunQuanta;
+      target.underrunFrames = ctrl ? Atomics.load(ctrl, HDR_UNDERRUN_FRAMES) : this._underrunFrames;
+      target.inUnderrun = this._inUnderrun;
+      target.fadeOutCount = this._declickFadeOuts;
+      target.underrunFadeOuts = this._declickFadeOuts;
+      target.fadeInCount = this._fadeInCount;
+      target.recoveryFadeIns = this._fadeInCount;
+      target.overflows = overflows;
+      target.overruns = overflows;
+      target.droppedFrames = ctrl ? Atomics.load(ctrl, HDR_DROPPED_FRAMES) : 0;
+      target.quantaProcessed = this._processedQuanta;
+      target.processedQuanta = this._processedQuanta;
+      target.processedFrames = this._processedFrames;
+      target.framesProcessed = this._processedFrames;
+      target.sanitizedSamples = this._sanitizedSamples;
+      target.nonFiniteSanitized = this._sanitizedSamples;
+      target.clampedSamples = this._clampedSamples;
+      target.softClippedSamples = this._softClippedSamples;
+      return target;
     }
 
     _emitPeriodicStats(bufferedFrames, fillRatio) {
@@ -1339,7 +1353,7 @@
         }
 
         case 'stats': {
-          const reply = Object.assign({ type: 'stats' }, this.getStats());
+          const reply = this.getStats({ type: 'stats' });
           if (msg.id !== undefined) reply.id = msg.id;
           this._post(reply);
           break;
@@ -1700,9 +1714,10 @@
                   hasOffset = true;
                 }
               }
-              for (let c = trackedChannels; c < fadeInFrom.length; c++) {
+              for (let c = trackedChannels; c < this._lastFadeInTrackedChannels; c++) {
                 fadeInFrom[c] = 0.0;
               }
+              this._lastFadeInTrackedChannels = trackedChannels;
               this._fadeInHasOffset = hasOffset;
             } else {
               this._fadeInHasOffset = false;
@@ -2732,9 +2747,10 @@
             hasNonZero = true;
           }
         }
-        for (let c = trackedChannels; c < lastSamples.length; c++) {
+        for (let c = trackedChannels; c < this._lastTrackedChannels; c++) {
           lastSamples[c] = 0.0;
         }
+        this._lastTrackedChannels = trackedChannels;
         this._hasActiveAudio = hasNonZero;
       }
 
@@ -2788,7 +2804,10 @@
             if (this._declickPos >= total) {
               this._declickPos = 0;
               this._declickTotal = 0;
-              lastSamples.fill(0);
+              if (this._lastTrackedChannels > 0) {
+                lastSamples.fill(0, 0, this._lastTrackedChannels);
+                this._lastTrackedChannels = 0;
+              }
             }
 
             if (framesToRead + fadeCount < quantumFrames) {
@@ -2808,7 +2827,10 @@
           this._hasActiveAudio = false;
           this._declickPos = 0;
           this._declickTotal = 0;
-          lastSamples.fill(0);
+          if (this._lastTrackedChannels > 0) {
+            lastSamples.fill(0, 0, this._lastTrackedChannels);
+            this._lastTrackedChannels = 0;
+          }
         }
 
         // Advance any in-flight gain ramp across the silent underrun tail so it

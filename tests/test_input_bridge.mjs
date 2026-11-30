@@ -19,6 +19,8 @@ import {
   FIRST_VISIBLE_FRAME_ANCHOR_PRESETS,
   INPUT_SCRIPT_START_TRIGGERS,
   CHROME_LEGAL_TERMS_ACCEPT_OFFSETS,
+  CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS,
+  CHROME_LEGAL_TERMS_FULL_SCROLL_PERIOD_MS,
   applyDeadzone,
   applyRadialDeadzone as bridgeApplyRadialDeadzone,
   applyAxialDeadzone,
@@ -3727,8 +3729,8 @@ test('W364 chrome-menu-flow-5 preset schedule, FIRST_VISIBLE_FRAME anchor, and 1
   assert.equal(spec.events.length, 30, '3 Start Screen A + 3x9 LEGAL NOTICES cycle events = 30');
   assert.ok(spec.loop);
   assert.equal(spec.loop.startMs, 85000);
-  assert.equal(spec.loop.periodMs, 16000);
-  assert.equal(spec.loop.events, CHROME_LEGAL_TERMS_ACCEPT_OFFSETS);
+  assert.equal(spec.loop.periodMs, CHROME_LEGAL_TERMS_FULL_SCROLL_PERIOD_MS);
+  assert.equal(spec.loop.events, CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS);
 
   // Every event hold must be >= MIN_SCRIPT_HOLD_MS (180 ms) and B must never be pressed.
   for (const ev of spec.events) {
@@ -3771,21 +3773,24 @@ test('W364 chrome-menu-flow-5 preset schedule, FIRST_VISIBLE_FRAME anchor, and 1
   assert.equal(player.sampleAt(75000).buttonsMask, 0);
   assert.equal(player.sampleAt(84999).buttonsMask, 0);
 
-  // Phase 3 (85s+, looping every 16 s): CHROME_LEGAL_TERMS_ACCEPT_OFFSETS.
+  // Phase 3 (85s+, looping every 70 s): CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS.
   for (let cycle = 0; cycle < 3; cycle += 1) {
-    const base = 85000 + cycle * 16000;
+    const base = 85000 + cycle * CHROME_LEGAL_TERMS_FULL_SCROLL_PERIOD_MS;
     assert.equal(player.sampleAt(base).buttonsMask, INPUT_BUTTONS.DPAD_UP);
     const scroll1 = player.sampleAt(base + 2700);
     assert.equal(scroll1.buttonsMask, 0);
-    assert.ok(scroll1.sticks && scroll1.sticks.ry < -0.9, 'right-stick scroll down for Privacy Policy');
-    assert.equal(player.sampleAt(base + 4000).buttonsMask, INPUT_BUTTONS.A);
-    assert.equal(player.sampleAt(base + 5200).buttonsMask, INPUT_BUTTONS.DPAD_DOWN);
-    const scroll2 = player.sampleAt(base + 5800);
-    assert.ok(scroll2.sticks && scroll2.sticks.ry < -0.9, 'right-stick scroll down for Terms of Service');
-    assert.equal(player.sampleAt(base + 7100).buttonsMask, INPUT_BUTTONS.A);
-    assert.equal(player.sampleAt(base + 8300).buttonsMask, INPUT_BUTTONS.DPAD_DOWN);
-    assert.equal(player.sampleAt(base + 9500).buttonsMask, INPUT_BUTTONS.A);
-    assert.equal(player.sampleAt(base + 12000).buttonsMask, INPUT_BUTTONS.A);
+    assert.ok(scroll1.sticks && scroll1.sticks.ry === -1.0, 'full-deflection right-stick scroll down for Privacy Policy');
+    assert.ok(player.sampleAt(base + 11199).sticks?.ry === -1.0, 'Privacy Policy scroll held full 8.5 s');
+    assert.equal(player.sampleAt(base + 11600).buttonsMask, INPUT_BUTTONS.A);
+    assert.equal(player.sampleAt(base + 12400).buttonsMask, INPUT_BUTTONS.DPAD_DOWN);
+    const scroll2 = player.sampleAt(base + 13000);
+    assert.ok(scroll2.sticks && scroll2.sticks.ry === -1.0, 'full-deflection right-stick scroll down for Terms of Service');
+    assert.ok(player.sampleAt(base + 21499).sticks?.ry === -1.0, 'Terms of Service scroll held full 8.5 s');
+    assert.equal(player.sampleAt(base + 21900).buttonsMask, INPUT_BUTTONS.A);
+    assert.equal(player.sampleAt(base + 22700).buttonsMask, INPUT_BUTTONS.DPAD_DOWN);
+    assert.equal(player.sampleAt(base + 23500).buttonsMask, INPUT_BUTTONS.A);
+    assert.equal(player.sampleAt(base + 24500).buttonsMask, INPUT_BUTTONS.DPAD_DOWN);
+    assert.equal(player.sampleAt(base + 25200).buttonsMask, INPUT_BUTTONS.A);
   }
 
   // Re-anchoring on FIRST_VISIBLE_FRAME prepends 500 ms A without overlapping 2s/4s/6s presses.

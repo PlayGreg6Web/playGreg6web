@@ -54,6 +54,8 @@ export const DEFAULT_BOOT_RETRY_MAX_DELAY_MS = 500;
 export const DEFAULT_WATCHDOG_INTERVAL_MS = 0;
 export const DEFAULT_STALL_TIMEOUT_MS = 5000;
 
+const EMPTY_TRANSFER = [];
+
 /** Base class for all errors raised by the pool itself. */
 export class WorkerPoolError extends Error {
   constructor(message, code, options) {
@@ -537,6 +539,21 @@ export class WorkerPool {
     this._clearInterval = clearIntervalFn || ((t) => globalThis.clearInterval(t));
     this._watchdogTimer = null;
     this._nextPingId = 0;
+    this._stalledScratch = [];
+    this._slotOccupiedScratch = new Uint8Array(maxWorkers);
+    this._watchdogIntervalCb = () => {
+      this._onWatchdogTick();
+    };
+    this._watchdogTimeoutCb = () => {
+      this._watchdogTimer = null;
+      this._onWatchdogTick();
+      if (
+        this._watchdogIntervalMs > 0 &&
+        (!this._closed || (this._terminateState && this._terminateState.graceful))
+      ) {
+        this._watchdogTimer = this._setTimeout(this._watchdogTimeoutCb, this._watchdogIntervalMs);
+      }
+    };
 
     this._slots = new Set();
     this._slotRespawns = new Array(maxWorkers).fill(0);
@@ -1213,27 +1230,9 @@ export class WorkerPool {
   _startWatchdog() {
     if (this._watchdogIntervalMs <= 0 || this._watchdogTimer !== null || this._closed) return;
     if (this._useTimeoutForWatchdog) {
-      const scheduleNext = () => {
-        if (this._closed && !(this._terminateState && this._terminateState.graceful)) {
-          this._watchdogTimer = null;
-          return;
-        }
-        this._watchdogTimer = this._setTimeout(() => {
-          this._watchdogTimer = null;
-          this._onWatchdogTick();
-          if (
-            this._watchdogIntervalMs > 0 &&
-            (!this._closed || (this._terminateState && this._terminateState.graceful))
-          ) {
-            scheduleNext();
-          }
-        }, this._watchdogIntervalMs);
-      };
-      scheduleNext();
+      this._watchdogTimer = this._setTimeout(this._watchdogTimeoutCb, this._watchdogIntervalMs);
     } else {
-      this._watchdogTimer = this._setInterval(() => {
-        this._onWatchdogTick();
-      }, this._watchdogIntervalMs);
+      this._watchdogTimer = this._setInterval(this._watchdogIntervalCb, this._watchdogIntervalMs);
     }
   }
 
@@ -1254,15 +1253,20 @@ export class WorkerPool {
       this._stopWatchdog();
       return;
     }
+    if (this._slots.size === 0) {
+      return;
+    }
     const now = this._now();
-    for (const slot of [...this._slots]) {
+    const stalled = this._stalledScratch;
+    stalled.length = 0;
+    for (const slot of this._slots) {
       if (slot.dead || !slot.worker) continue;
       if (slot.pendingPingId !== null) {
         slot.consecutiveMissedPings++;
         const silentMs = Math.max(0, now - slot.lastActivityAt);
         const pingWaitMs = Math.max(0, now - slot.lastPingSentAt);
         if (silentMs >= this._stallTimeoutMs || pingWaitMs >= this._stallTimeoutMs) {
-          this._onWorkerStall(slot);
+          stalled.push(slot);
         }
       } else {
         const pingId = ++this._nextPingId;
@@ -1273,9 +1277,17 @@ export class WorkerPool {
           slot.worker.postMessage({ __watchdogPing: true, pingId });
         } catch (_) {
           slot.consecutiveMissedPings++;
-          this._onWorkerStall(slot);
+          stalled.push(slot);
         }
       }
+    }
+    if (stalled.length > 0) {
+      for (let i = 0; i < stalled.length; i++) {
+        const slot = stalled[i];
+        stalled[i] = null;
+        this._onWorkerStall(slot);
+      }
+      stalled.length = 0;
     }
   }
 
@@ -1463,12 +1475,13 @@ export class WorkerPool {
   }
 
   _scheduleAnyBackoffSlots() {
-    const occupied = new Set();
-    for (const slot of this._slots) occupied.add(slot.index);
+    const occupied = this._slotOccupiedScratch;
+    occupied.fill(0);
+    for (const slot of this._slots) occupied[slot.index] = 1;
     const now = this._now();
     let anyInBackoff = false;
     for (let i = 0; i < this._maxWorkers; i++) {
-      if (occupied.has(i) || this._slotBootRetryPending[i]) continue;
+      if (occupied[i] !== 0 || this._slotBootRetryPending[i]) continue;
       if (
         this._slotNeedsRespawn[i] &&
         this._slotRespawns[i] < this._maxRespawnsPerSlot &&
@@ -1482,13 +1495,14 @@ export class WorkerPool {
   }
 
   _pickFreeSlotIndex(preferredIndex = -1) {
-    const occupied = new Set();
-    for (const slot of this._slots) occupied.add(slot.index);
+    const occupied = this._slotOccupiedScratch;
+    occupied.fill(0);
+    for (const slot of this._slots) occupied[slot.index] = 1;
     const now = this._now();
     if (
       preferredIndex >= 0 &&
       preferredIndex < this._maxWorkers &&
-      !occupied.has(preferredIndex) &&
+      occupied[preferredIndex] === 0 &&
       !this._slotBootRetryPending[preferredIndex]
     ) {
       if (!this._slotNeedsRespawn[preferredIndex]) {
@@ -1503,7 +1517,7 @@ export class WorkerPool {
     }
     // Prioritize a slot resuming from a completed boot-retry backoff timer.
     for (let i = 0; i < this._maxWorkers; i++) {
-      if (occupied.has(i) || this._slotBootRetryPending[i]) continue;
+      if (occupied[i] !== 0 || this._slotBootRetryPending[i]) continue;
       if (this._slotBootRetries[i] > 0) {
         const isRespawn = this._slotNeedsRespawn[i];
         if (!isRespawn || (this._slotRespawns[i] < this._maxRespawnsPerSlot && !this._isSlotInBackoff(i, now))) {
@@ -1513,7 +1527,7 @@ export class WorkerPool {
     }
     let freshCandidate = null;
     for (let i = 0; i < this._maxWorkers; i++) {
-      if (occupied.has(i) || this._slotBootRetryPending[i]) continue;
+      if (occupied[i] !== 0 || this._slotBootRetryPending[i]) continue;
       if (this._slotNeedsRespawn[i]) {
         if (this._slotRespawns[i] < this._maxRespawnsPerSlot) {
           if (!this._isSlotInBackoff(i, now)) {
@@ -2019,6 +2033,9 @@ export class WorkerPool {
     for (const job of pending) this._settle(job, 'cancel', new PoolTerminatedError());
     for (const job of running) this._settle(job, 'cancel', new PoolTerminatedError());
     for (const slot of [...this._slots]) this._destroySlot(slot);
+    this._stalledScratch.length = 0;
+    this._crashTimes.length = 0;
+    this._lastCrash = null;
     const waiters = this._drainWaiters;
     this._drainWaiters = [];
     for (const resolve of waiters) resolve();
@@ -2080,12 +2097,12 @@ export function serveWorkerPool(handlers, options = {}) {
 
   function post(message, transfer) {
     try {
-      scope.postMessage(message, transfer && transfer.length ? transfer : []);
+      scope.postMessage(message, transfer && transfer.length ? transfer : EMPTY_TRANSFER);
     } catch (err) {
       // e.g. DataCloneError on the result: report it as a job error instead.
       if (message && message.id !== undefined) {
         try {
-          scope.postMessage({ id: message.id, ok: false, error: serializeError(err) }, []);
+          scope.postMessage({ id: message.id, ok: false, error: serializeError(err) }, EMPTY_TRANSFER);
         } catch (_) {
           // Nothing more can be done.
         }
@@ -2148,5 +2165,15 @@ export function serveWorkerPool(handlers, options = {}) {
   scope.addEventListener('message', onMessage);
   return () => {
     if (typeof scope.removeEventListener === 'function') scope.removeEventListener('message', onMessage);
+    if (active.size > 0) {
+      for (const controller of active.values()) {
+        try {
+          controller.abort();
+        } catch (_) {
+          // Ignore abort errors during worker teardown.
+        }
+      }
+      active.clear();
+    }
   };
 }

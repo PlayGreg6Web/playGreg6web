@@ -377,10 +377,170 @@
     'unorm8x4-bgra': 4,
   });
 
+  // ---- Pre-built constant fast-path lookup tables (built once at load time) ----
+
+  const CANONICAL_TEXTURE_FORMATS = new Set();
+  const INTEGER_TEXTURE_FORMATS = new Set();
+  const BC_COMPRESSED_FORMATS = new Set();
+  const SRGB_TEXTURE_FORMATS = new Set();
+  const DEPTH_OR_STENCIL_FORMATS = new Set(DEPTH_TEXTURE_FORMATS);
+  DEPTH_OR_STENCIL_FORMATS.add('stencil8');
+  const STATIC_TEXTURE_SAMPLE_TYPES = new Map();
+  const ALWAYS_RENDERABLE_CORE_FORMATS = new Set();
+  const ALWAYS_MULTISAMPLEABLE_CORE_FORMATS = new Set();
+
+  for (let i = 1; i < TEXTURE_FORMAT_NAMES.length; i += 1) {
+    const fmt = TEXTURE_FORMAT_NAMES[i];
+    CANONICAL_TEXTURE_FORMATS.add(fmt);
+    const isInt = fmt.endsWith('uint') || fmt.endsWith('sint');
+    const isBc = fmt.startsWith('bc');
+    const isSrgb = fmt.endsWith('-srgb');
+    if (isInt) INTEGER_TEXTURE_FORMATS.add(fmt);
+    if (isBc) BC_COMPRESSED_FORMATS.add(fmt);
+    if (isSrgb) SRGB_TEXTURE_FORMATS.add(fmt);
+
+    if (DEPTH_TEXTURE_FORMATS.has(fmt)) {
+      STATIC_TEXTURE_SAMPLE_TYPES.set(fmt, 'depth');
+    } else if (fmt === 'stencil8' || fmt.endsWith('uint')) {
+      STATIC_TEXTURE_SAMPLE_TYPES.set(fmt, 'uint');
+    } else if (fmt.endsWith('sint')) {
+      STATIC_TEXTURE_SAMPLE_TYPES.set(fmt, 'sint');
+    } else if (!FLOAT32_TEXTURE_FORMATS.has(fmt)) {
+      STATIC_TEXTURE_SAMPLE_TYPES.set(fmt, 'float');
+    }
+
+    if (
+      !isBc &&
+      !NON_RENDERABLE_CORE_FORMATS.has(fmt) &&
+      fmt !== 'rg11b10ufloat' &&
+      !TIER1_RENDERABLE_FORMATS.has(fmt)
+    ) {
+      ALWAYS_RENDERABLE_CORE_FORMATS.add(fmt);
+      if (!NON_MULTISAMPLEABLE_CORE_FORMATS.has(fmt)) {
+        ALWAYS_MULTISAMPLEABLE_CORE_FORMATS.add(fmt);
+      }
+    }
+  }
+
+  const SRGB_SIBLING_MAP = new Map(Object.entries(SRGB_SIBLING_FORMATS));
+  const NORM16_TO_FLOAT16_MAP = new Map(Object.entries(NORM16_TO_FLOAT16_FALLBACK));
+
+  const EMPTY_VIEW_FORMATS = Object.freeze([]);
+  const EMPTY_VIEW_FORMATS_RESULT = Object.freeze({
+    viewFormats: EMPTY_VIEW_FORMATS,
+    dropped: EMPTY_VIEW_FORMATS,
+  });
+  const SIBLING_ONLY_VIEW_FORMATS_RESULTS = new Map();
+  for (const sibling of SRGB_SIBLING_MAP.values()) {
+    if (!SIBLING_ONLY_VIEW_FORMATS_RESULTS.has(sibling)) {
+      SIBLING_ONLY_VIEW_FORMATS_RESULTS.set(
+        sibling,
+        Object.freeze({
+          viewFormats: Object.freeze([sibling]),
+          dropped: EMPTY_VIEW_FORMATS,
+        })
+      );
+    }
+  }
+
+  const STORAGE_RESULT_INVALID = Object.freeze({
+    storageFormat: null,
+    supportsStorageBinding: false,
+    needsLinearSiblingView: false,
+    reason: 'invalid-format',
+  });
+  const STORAGE_RESULT_DEPTH_STENCIL = Object.freeze({
+    storageFormat: null,
+    supportsStorageBinding: false,
+    needsLinearSiblingView: false,
+    reason: 'depth-stencil-not-storage-compatible',
+  });
+  const STORAGE_RESULT_COMPRESSED = Object.freeze({
+    storageFormat: null,
+    supportsStorageBinding: false,
+    needsLinearSiblingView: false,
+    reason: 'compressed-not-storage-compatible',
+  });
+  const STORAGE_RESULT_MISSING_BGRA = Object.freeze({
+    storageFormat: null,
+    supportsStorageBinding: false,
+    needsLinearSiblingView: false,
+    reason: 'missing-bgra8unorm-storage',
+  });
+  const STORAGE_RESULT_MISSING_TIER1 = Object.freeze({
+    storageFormat: null,
+    supportsStorageBinding: false,
+    needsLinearSiblingView: false,
+    reason: 'missing-texture-formats-tier1',
+  });
+  const STORAGE_RESULT_RGBA8_SRGB = Object.freeze({
+    storageFormat: 'rgba8unorm',
+    supportsStorageBinding: true,
+    needsLinearSiblingView: true,
+    reason: 'srgb-requires-linear-view',
+  });
+  const STORAGE_RESULT_BGRA8_SRGB = Object.freeze({
+    storageFormat: 'bgra8unorm',
+    supportsStorageBinding: true,
+    needsLinearSiblingView: true,
+    reason: 'srgb-requires-linear-view',
+  });
+  const STORAGE_RESULT_UNSUPPORTED = Object.freeze({
+    storageFormat: null,
+    supportsStorageBinding: false,
+    needsLinearSiblingView: false,
+    reason: 'unsupported-storage-format',
+  });
+  const STORAGE_OK_RESULTS = new Map();
+  for (const fmt of CORE_STORAGE_TEXTURE_FORMATS) {
+    STORAGE_OK_RESULTS.set(
+      fmt,
+      Object.freeze({
+        storageFormat: fmt,
+        supportsStorageBinding: true,
+        needsLinearSiblingView: false,
+        reason: null,
+      })
+    );
+  }
+  for (const fmt of TIER1_STORAGE_TEXTURE_FORMATS) {
+    STORAGE_OK_RESULTS.set(
+      fmt,
+      Object.freeze({
+        storageFormat: fmt,
+        supportsStorageBinding: true,
+        needsLinearSiblingView: false,
+        reason: null,
+      })
+    );
+  }
+  STORAGE_OK_RESULTS.set(
+    'bgra8unorm',
+    Object.freeze({
+      storageFormat: 'bgra8unorm',
+      supportsStorageBinding: true,
+      needsLinearSiblingView: false,
+      reason: null,
+    })
+  );
+
+  const _storageHelperOptsScratch = { deviceFeatures: null };
+
+  function normalizeFormatFast(format) {
+    if (CANONICAL_TEXTURE_FORMATS.has(format)) {
+      return format;
+    }
+    return format.trim().toLowerCase();
+  }
+
   // ---- Pure enum-decoding validators ----
 
   function nameOf(table, code) {
-    return Array.isArray(table) && Number.isInteger(code) && code >= 0 && code < table.length
+    return Array.isArray(table) &&
+      typeof code === 'number' &&
+      (code | 0) === code &&
+      code >= 0 &&
+      code < table.length
       ? table[code]
       : undefined;
   }
@@ -394,92 +554,159 @@
     return val;
   }
 
+  const TEXTURE_FORMAT_COUNT = TEXTURE_FORMAT_NAMES.length;
+  const VERTEX_FORMAT_COUNT = VERTEX_FORMAT_NAMES.length;
+  const BLEND_FACTOR_COUNT = BLEND_FACTOR_NAMES.length;
+  const BLEND_OPERATION_COUNT = BLEND_OPERATION_NAMES.length;
+  const COMPARE_FUNCTION_COUNT = COMPARE_FUNCTION_NAMES.length;
+  const STENCIL_OPERATION_COUNT = STENCIL_OPERATION_NAMES.length;
+  const CULL_MODE_COUNT = CULL_MODE_NAMES.length;
+  const FRONT_FACE_COUNT = FRONT_FACE_NAMES.length;
+  const PRIMITIVE_TOPOLOGY_COUNT = PRIMITIVE_TOPOLOGY_NAMES.length;
+  const INDEX_FORMAT_COUNT = INDEX_FORMAT_NAMES.length;
+  const VERTEX_STEP_MODE_COUNT = VERTEX_STEP_MODE_NAMES.length;
+  const LOAD_OP_COUNT = LOAD_OP_NAMES.length;
+  const STORE_OP_COUNT = STORE_OP_NAMES.length;
+  const TEXTURE_ASPECT_COUNT = TEXTURE_ASPECT_NAMES.length;
+  const VIEW_DIMENSION_COUNT = VIEW_DIMENSION_NAMES.length;
+  const TEXTURE_DIMENSION_COUNT = TEXTURE_DIMENSION_NAMES.length;
+  const ADDRESS_MODE_COUNT = ADDRESS_MODE_NAMES.length;
+  const FILTER_MODE_COUNT = FILTER_MODE_NAMES.length;
+  const BUFFER_BINDING_TYPE_COUNT = BUFFER_BINDING_TYPE_NAMES.length;
+  const SAMPLER_BINDING_TYPE_COUNT = SAMPLER_BINDING_TYPE_NAMES.length;
+  const TEXTURE_SAMPLE_TYPE_COUNT = TEXTURE_SAMPLE_TYPE_NAMES.length;
+  const STORAGE_TEXTURE_ACCESS_COUNT = STORAGE_TEXTURE_ACCESS_NAMES.length;
+
   function decodeTextureFormat(code) {
-    return decodeEnumName(TEXTURE_FORMAT_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 1 && code < TEXTURE_FORMAT_COUNT
+      ? TEXTURE_FORMAT_NAMES[code]
+      : undefined;
   }
 
   function decodeVertexFormat(code) {
-    return decodeEnumName(VERTEX_FORMAT_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 1 && code < VERTEX_FORMAT_COUNT
+      ? VERTEX_FORMAT_NAMES[code]
+      : undefined;
   }
 
   function decodeBlendFactor(code) {
-    return nameOf(BLEND_FACTOR_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 0 && code < BLEND_FACTOR_COUNT
+      ? BLEND_FACTOR_NAMES[code]
+      : undefined;
   }
 
   function decodeBlendOperation(code) {
-    return nameOf(BLEND_OPERATION_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 0 && code < BLEND_OPERATION_COUNT
+      ? BLEND_OPERATION_NAMES[code]
+      : undefined;
   }
 
   function decodeCompareFunction(code) {
-    return decodeEnumName(COMPARE_FUNCTION_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 1 && code < COMPARE_FUNCTION_COUNT
+      ? COMPARE_FUNCTION_NAMES[code]
+      : undefined;
   }
 
   function decodeStencilOperation(code) {
-    return nameOf(STENCIL_OPERATION_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 0 && code < STENCIL_OPERATION_COUNT
+      ? STENCIL_OPERATION_NAMES[code]
+      : undefined;
   }
 
   function decodeCullMode(code) {
-    return nameOf(CULL_MODE_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 0 && code < CULL_MODE_COUNT
+      ? CULL_MODE_NAMES[code]
+      : undefined;
   }
 
   function decodeFrontFace(code) {
-    return nameOf(FRONT_FACE_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 0 && code < FRONT_FACE_COUNT
+      ? FRONT_FACE_NAMES[code]
+      : undefined;
   }
 
   function decodePrimitiveTopology(code) {
-    return nameOf(PRIMITIVE_TOPOLOGY_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 0 && code < PRIMITIVE_TOPOLOGY_COUNT
+      ? PRIMITIVE_TOPOLOGY_NAMES[code]
+      : undefined;
   }
 
   function decodeIndexFormat(code) {
-    return decodeEnumName(INDEX_FORMAT_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 1 && code < INDEX_FORMAT_COUNT
+      ? INDEX_FORMAT_NAMES[code]
+      : undefined;
   }
 
   function decodeVertexStepMode(code) {
-    return nameOf(VERTEX_STEP_MODE_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 0 && code < VERTEX_STEP_MODE_COUNT
+      ? VERTEX_STEP_MODE_NAMES[code]
+      : undefined;
   }
 
   function decodeLoadOp(code) {
-    return decodeEnumName(LOAD_OP_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 1 && code < LOAD_OP_COUNT
+      ? LOAD_OP_NAMES[code]
+      : undefined;
   }
 
   function decodeStoreOp(code) {
-    return decodeEnumName(STORE_OP_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 1 && code < STORE_OP_COUNT
+      ? STORE_OP_NAMES[code]
+      : undefined;
   }
 
   function decodeTextureAspect(code) {
-    return nameOf(TEXTURE_ASPECT_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 0 && code < TEXTURE_ASPECT_COUNT
+      ? TEXTURE_ASPECT_NAMES[code]
+      : undefined;
   }
 
   function decodeViewDimension(code) {
-    return decodeEnumName(VIEW_DIMENSION_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 1 && code < VIEW_DIMENSION_COUNT
+      ? VIEW_DIMENSION_NAMES[code]
+      : undefined;
   }
 
   function decodeTextureDimension(code) {
-    return nameOf(TEXTURE_DIMENSION_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 0 && code < TEXTURE_DIMENSION_COUNT
+      ? TEXTURE_DIMENSION_NAMES[code]
+      : undefined;
   }
 
   function decodeAddressMode(code) {
-    return nameOf(ADDRESS_MODE_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 0 && code < ADDRESS_MODE_COUNT
+      ? ADDRESS_MODE_NAMES[code]
+      : undefined;
   }
 
   function decodeFilterMode(code) {
-    return nameOf(FILTER_MODE_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 0 && code < FILTER_MODE_COUNT
+      ? FILTER_MODE_NAMES[code]
+      : undefined;
   }
 
   function decodeBufferBindingType(code) {
-    return nameOf(BUFFER_BINDING_TYPE_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 0 && code < BUFFER_BINDING_TYPE_COUNT
+      ? BUFFER_BINDING_TYPE_NAMES[code]
+      : undefined;
   }
 
   function decodeSamplerBindingType(code) {
-    return nameOf(SAMPLER_BINDING_TYPE_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 0 && code < SAMPLER_BINDING_TYPE_COUNT
+      ? SAMPLER_BINDING_TYPE_NAMES[code]
+      : undefined;
   }
 
   function decodeTextureSampleType(code) {
-    return nameOf(TEXTURE_SAMPLE_TYPE_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 0 && code < TEXTURE_SAMPLE_TYPE_COUNT
+      ? TEXTURE_SAMPLE_TYPE_NAMES[code]
+      : undefined;
   }
 
   function decodeStorageTextureAccess(code) {
-    return nameOf(STORAGE_TEXTURE_ACCESS_NAMES, code);
+    return typeof code === 'number' && (code | 0) === code && code >= 0 && code < STORAGE_TEXTURE_ACCESS_COUNT
+      ? STORAGE_TEXTURE_ACCESS_NAMES[code]
+      : undefined;
   }
 
   // ---- Pure scalar / target dimension helpers ----
@@ -603,7 +830,7 @@
   }
 
   function isDepthOrStencilTextureFormat(format) {
-    return typeof format === 'string' && (DEPTH_TEXTURE_FORMATS.has(format) || format === 'stencil8');
+    return typeof format === 'string' && DEPTH_OR_STENCIL_FORMATS.has(format);
   }
 
   function hasDepthAspect(format) {
@@ -615,29 +842,39 @@
   }
 
   function isBcCompressedFormat(format) {
-    return typeof format === 'string' && format.startsWith('bc');
+    return (
+      typeof format === 'string' &&
+      (BC_COMPRESSED_FORMATS.has(format) ||
+        (format.length >= 2 && format.charCodeAt(0) === 98 && format.charCodeAt(1) === 99))
+    );
   }
 
   function isSrgbTextureFormat(format) {
-    return typeof format === 'string' && format.endsWith('-srgb');
+    if (typeof format !== 'string') return false;
+    if (SRGB_TEXTURE_FORMATS.has(format)) return true;
+    if (CANONICAL_TEXTURE_FORMATS.has(format)) return false;
+    return format.endsWith('-srgb');
   }
 
   function getSrgbSiblingFormat(format) {
     if (typeof format !== 'string' || format.length === 0) return null;
+    const direct = SRGB_SIBLING_MAP.get(format);
+    if (direct !== undefined) return direct;
+    if (CANONICAL_TEXTURE_FORMATS.has(format) || format === 'undefined') return null;
     const normalized = format.trim().toLowerCase();
-    return Object.prototype.hasOwnProperty.call(SRGB_SIBLING_FORMATS, normalized)
-      ? SRGB_SIBLING_FORMATS[normalized]
-      : null;
+    const mapped = SRGB_SIBLING_MAP.get(normalized);
+    return mapped !== undefined ? mapped : null;
   }
 
   function isViewFormatCompatible(textureFormat, viewFormat) {
     if (typeof textureFormat !== 'string' || typeof viewFormat !== 'string') return true;
-    const base = textureFormat.trim().toLowerCase();
-    const target = viewFormat.trim().toLowerCase();
+    if (textureFormat === viewFormat) return true;
+    const base = normalizeFormatFast(textureFormat);
+    const target = normalizeFormatFast(viewFormat);
     if (!base || !target || base === 'undefined' || target === 'undefined') return true;
     if (base === target) return true;
-    const sibling = getSrgbSiblingFormat(base);
-    return sibling !== null && target === sibling;
+    const sibling = SRGB_SIBLING_MAP.get(base);
+    return sibling !== undefined && target === sibling;
   }
 
   // Resolves Dawn-valid `viewFormats` for `effectiveFormat`, mapping any fallback formats, stripping
@@ -645,9 +882,6 @@
   // textures), and ensuring linear/sRGB siblings (#1896/#1904) are registered at texture creation time
   // when compatible with the texture's usage.
   function resolveCompatibleViewFormats(effectiveFormat, rawViewFormats, options = null) {
-    const bcFallback = Boolean(options && options.bcFallback);
-    const depthFallback = Boolean(options && options.depthFallback);
-    const norm16Fallback = Boolean(options && options.norm16Fallback);
     const hasStorageBinding = Boolean(
       options &&
         (options.hasStorageBinding === true ||
@@ -655,29 +889,45 @@
             (options.usage & GPU_TEXTURE_USAGE_STORAGE_BINDING) !== 0))
     );
     const sibling = getSrgbSiblingFormat(effectiveFormat);
+    const hasRaw = Array.isArray(rawViewFormats) && rawViewFormats.length > 0;
+    if (!hasRaw) {
+      if (sibling === null || (hasStorageBinding && isSrgbTextureFormat(sibling))) {
+        return EMPTY_VIEW_FORMATS_RESULT;
+      }
+      const cachedSiblingResult = SIBLING_ONLY_VIEW_FORMATS_RESULTS.get(sibling);
+      return cachedSiblingResult !== undefined
+        ? cachedSiblingResult
+        : { viewFormats: [sibling], dropped: EMPTY_VIEW_FORMATS };
+    }
+
+    const bcFallback = Boolean(options && options.bcFallback);
+    const depthFallback = Boolean(options && options.depthFallback);
+    const norm16Fallback = Boolean(options && options.norm16Fallback);
     const clean = [];
-    const dropped = [];
-    if (Array.isArray(rawViewFormats)) {
-      for (let i = 0; i < rawViewFormats.length; i += 1) {
-        let vf = rawViewFormats[i];
-        if (typeof vf !== 'string' || vf.length === 0 || vf === 'undefined') continue;
-        if (bcFallback && isBcCompressedFormat(vf)) {
-          vf = isSrgbTextureFormat(vf) ? 'rgba8unorm-srgb' : 'rgba8unorm';
-        } else if (depthFallback && vf === 'depth32float-stencil8' && effectiveFormat === 'depth24plus-stencil8') {
-          vf = 'depth24plus-stencil8';
-        } else if (norm16Fallback && Object.prototype.hasOwnProperty.call(NORM16_TO_FLOAT16_FALLBACK, vf)) {
-          vf = NORM16_TO_FLOAT16_FALLBACK[vf];
+    let dropped = null;
+    for (let i = 0; i < rawViewFormats.length; i += 1) {
+      let vf = rawViewFormats[i];
+      if (typeof vf !== 'string' || vf.length === 0 || vf === 'undefined') continue;
+      if (bcFallback && isBcCompressedFormat(vf)) {
+        vf = isSrgbTextureFormat(vf) ? 'rgba8unorm-srgb' : 'rgba8unorm';
+      } else if (depthFallback && vf === 'depth32float-stencil8' && effectiveFormat === 'depth24plus-stencil8') {
+        vf = 'depth24plus-stencil8';
+      } else if (norm16Fallback) {
+        const mapped = NORM16_TO_FLOAT16_MAP.get(vf);
+        if (mapped !== undefined) {
+          vf = mapped;
         }
-        if (
-          !isViewFormatCompatible(effectiveFormat, vf) ||
-          (hasStorageBinding && isSrgbTextureFormat(vf))
-        ) {
-          dropped.push(vf);
-          continue;
-        }
-        if (!clean.includes(vf)) {
-          clean.push(vf);
-        }
+      }
+      if (
+        !isViewFormatCompatible(effectiveFormat, vf) ||
+        (hasStorageBinding && isSrgbTextureFormat(vf))
+      ) {
+        if (dropped === null) dropped = [];
+        dropped.push(vf);
+        continue;
+      }
+      if (!clean.includes(vf)) {
+        clean.push(vf);
       }
     }
     if (
@@ -687,7 +937,10 @@
     ) {
       clean.push(sibling);
     }
-    return { viewFormats: clean, dropped };
+    return {
+      viewFormats: clean.length > 0 ? clean : EMPTY_VIEW_FORMATS,
+      dropped: dropped !== null ? dropped : EMPTY_VIEW_FORMATS,
+    };
   }
 
   function isFloat32TextureFormat(format) {
@@ -696,6 +949,8 @@
 
   function isIntegerTextureFormat(format) {
     if (typeof format !== 'string' || format.length === 0) return false;
+    if (INTEGER_TEXTURE_FORMATS.has(format)) return true;
+    if (CANONICAL_TEXTURE_FORMATS.has(format) || format === 'undefined') return false;
     const normalized = format.trim().toLowerCase();
     return normalized.endsWith('uint') || normalized.endsWith('sint');
   }
@@ -704,9 +959,8 @@
   // non-blendable float32 formats (r32float/rg32float/rgba32float without 'float32-blendable').
   function isBlendableTextureFormat(format, device) {
     if (typeof format !== 'string' || format.length === 0 || format === 'undefined') return false;
-    const normalized = format.trim().toLowerCase();
-    if (isIntegerTextureFormat(normalized)) return false;
-    if (isDepthOrStencilTextureFormat(normalized) || isBcCompressedFormat(normalized)) return false;
+    if (BLENDABLE_CORE_FORMATS.has(format)) return true;
+    const normalized = normalizeFormatFast(format);
     if (BLENDABLE_CORE_FORMATS.has(normalized)) return true;
     if (FLOAT32_TEXTURE_FORMATS.has(normalized)) {
       return deviceHasFeature(device, 'float32-blendable');
@@ -731,116 +985,76 @@
   // resolveStorageCompatibleFormat when loaded, falling back to built-in tables in isolated VMs.
   function resolveStorageTextureFormat(format, device, options) {
     if (typeof format !== 'string' || format.length === 0 || format === 'undefined') {
-      return {
-        storageFormat: null,
-        supportsStorageBinding: false,
-        needsLinearSiblingView: false,
-        reason: 'invalid-format',
-      };
+      return STORAGE_RESULT_INVALID;
     }
     const helper = getResolveStorageCompatibleFormatFn(options);
     if (helper) {
       try {
-        const resolved = helper(format, { deviceFeatures: device && device.features });
+        _storageHelperOptsScratch.deviceFeatures = device && device.features;
+        const resolved = helper(format, _storageHelperOptsScratch);
+        _storageHelperOptsScratch.deviceFeatures = null;
         if (resolved && typeof resolved === 'object') {
+          const storageFormat = typeof resolved.storageFormat === 'string' ? resolved.storageFormat : null;
+          const supportsStorageBinding = Boolean(resolved.supportsStorageBinding);
+          const needsLinearSiblingView = Boolean(resolved.needsLinearSiblingView);
+          const reason = typeof resolved.reason === 'string' ? resolved.reason : null;
+          if (supportsStorageBinding && !needsLinearSiblingView && reason === null && storageFormat !== null) {
+            const cachedOk = STORAGE_OK_RESULTS.get(storageFormat);
+            if (cachedOk !== undefined) return cachedOk;
+          }
+          if (!supportsStorageBinding && !needsLinearSiblingView && storageFormat === null) {
+            if (reason === 'invalid-format') return STORAGE_RESULT_INVALID;
+            if (reason === 'depth-stencil-not-storage-compatible') return STORAGE_RESULT_DEPTH_STENCIL;
+            if (reason === 'compressed-not-storage-compatible') return STORAGE_RESULT_COMPRESSED;
+            if (reason === 'missing-bgra8unorm-storage') return STORAGE_RESULT_MISSING_BGRA;
+            if (reason === 'missing-texture-formats-tier1') return STORAGE_RESULT_MISSING_TIER1;
+            if (reason === 'unsupported-storage-format') return STORAGE_RESULT_UNSUPPORTED;
+          }
+          if (supportsStorageBinding && needsLinearSiblingView && reason === 'srgb-requires-linear-view') {
+            if (storageFormat === 'rgba8unorm') return STORAGE_RESULT_RGBA8_SRGB;
+            if (storageFormat === 'bgra8unorm') return STORAGE_RESULT_BGRA8_SRGB;
+          }
           return {
-            storageFormat: typeof resolved.storageFormat === 'string' ? resolved.storageFormat : null,
-            supportsStorageBinding: Boolean(resolved.supportsStorageBinding),
-            needsLinearSiblingView: Boolean(resolved.needsLinearSiblingView),
-            reason: typeof resolved.reason === 'string' ? resolved.reason : null,
+            storageFormat,
+            supportsStorageBinding,
+            needsLinearSiblingView,
+            reason,
           };
         }
       } catch (_) {
+        _storageHelperOptsScratch.deviceFeatures = null;
         // Fall through to built-in format tables if an injected helper throws.
       }
     }
-    const normalized = format.trim().toLowerCase();
-    if (isDepthOrStencilTextureFormat(normalized)) {
-      return {
-        storageFormat: null,
-        supportsStorageBinding: false,
-        needsLinearSiblingView: false,
-        reason: 'depth-stencil-not-storage-compatible',
-      };
+    const normalized = normalizeFormatFast(format);
+    if (CORE_STORAGE_TEXTURE_FORMATS.has(normalized)) {
+      return STORAGE_OK_RESULTS.get(normalized);
+    }
+    if (DEPTH_OR_STENCIL_FORMATS.has(normalized)) {
+      return STORAGE_RESULT_DEPTH_STENCIL;
     }
     if (isBcCompressedFormat(normalized)) {
-      return {
-        storageFormat: null,
-        supportsStorageBinding: false,
-        needsLinearSiblingView: false,
-        reason: 'compressed-not-storage-compatible',
-      };
-    }
-    if (CORE_STORAGE_TEXTURE_FORMATS.has(normalized)) {
-      return {
-        storageFormat: normalized,
-        supportsStorageBinding: true,
-        needsLinearSiblingView: false,
-        reason: null,
-      };
+      return STORAGE_RESULT_COMPRESSED;
     }
     if (normalized === 'bgra8unorm') {
-      if (deviceHasFeature(device, 'bgra8unorm-storage')) {
-        return {
-          storageFormat: 'bgra8unorm',
-          supportsStorageBinding: true,
-          needsLinearSiblingView: false,
-          reason: null,
-        };
-      }
-      return {
-        storageFormat: null,
-        supportsStorageBinding: false,
-        needsLinearSiblingView: false,
-        reason: 'missing-bgra8unorm-storage',
-      };
+      return deviceHasFeature(device, 'bgra8unorm-storage')
+        ? STORAGE_OK_RESULTS.get('bgra8unorm')
+        : STORAGE_RESULT_MISSING_BGRA;
     }
     if (TIER1_STORAGE_TEXTURE_FORMATS.has(normalized)) {
-      if (deviceHasFeature(device, 'texture-formats-tier1')) {
-        return {
-          storageFormat: normalized,
-          supportsStorageBinding: true,
-          needsLinearSiblingView: false,
-          reason: null,
-        };
-      }
-      return {
-        storageFormat: null,
-        supportsStorageBinding: false,
-        needsLinearSiblingView: false,
-        reason: 'missing-texture-formats-tier1',
-      };
+      return deviceHasFeature(device, 'texture-formats-tier1')
+        ? STORAGE_OK_RESULTS.get(normalized)
+        : STORAGE_RESULT_MISSING_TIER1;
     }
     if (normalized === 'rgba8unorm-srgb') {
-      return {
-        storageFormat: 'rgba8unorm',
-        supportsStorageBinding: true,
-        needsLinearSiblingView: true,
-        reason: 'srgb-requires-linear-view',
-      };
+      return STORAGE_RESULT_RGBA8_SRGB;
     }
     if (normalized === 'bgra8unorm-srgb') {
-      if (deviceHasFeature(device, 'bgra8unorm-storage')) {
-        return {
-          storageFormat: 'bgra8unorm',
-          supportsStorageBinding: true,
-          needsLinearSiblingView: true,
-          reason: 'srgb-requires-linear-view',
-        };
-      }
-      return {
-        storageFormat: null,
-        supportsStorageBinding: false,
-        needsLinearSiblingView: false,
-        reason: 'missing-bgra8unorm-storage',
-      };
+      return deviceHasFeature(device, 'bgra8unorm-storage')
+        ? STORAGE_RESULT_BGRA8_SRGB
+        : STORAGE_RESULT_MISSING_BGRA;
     }
-    return {
-      storageFormat: null,
-      supportsStorageBinding: false,
-      needsLinearSiblingView: false,
-      reason: 'unsupported-storage-format',
-    };
+    return STORAGE_RESULT_UNSUPPORTED;
   }
 
   function isStorageBindingSupported(format, device, options) {
@@ -850,6 +1064,7 @@
 
   function isRenderAttachmentSupported(format, device) {
     if (typeof format !== 'string' || format.length === 0 || format === 'undefined') return false;
+    if (ALWAYS_RENDERABLE_CORE_FORMATS.has(format)) return true;
     if (isBcCompressedFormat(format) || NON_RENDERABLE_CORE_FORMATS.has(format)) return false;
     if (format === 'rg11b10ufloat') return deviceHasFeature(device, 'rg11b10ufloat-renderable');
     if (TIER1_RENDERABLE_FORMATS.has(format)) {
@@ -859,6 +1074,8 @@
   }
 
   function isMultisampleSupported(format, device) {
+    if (typeof format !== 'string' || format.length === 0 || format === 'undefined') return false;
+    if (ALWAYS_MULTISAMPLEABLE_CORE_FORMATS.has(format)) return true;
     if (!isRenderAttachmentSupported(format, device)) return false;
     if (NON_MULTISAMPLEABLE_CORE_FORMATS.has(format)) return false;
     return true;
@@ -868,12 +1085,13 @@
   // Notably maps rgba32float / rg32float / r32float to 'unfilterable-float' when 'float32-filterable' is absent.
   function resolveTextureSampleType(format, device) {
     if (typeof format !== 'string' || format.length === 0 || format === 'undefined') return 'float';
-    if (isDepthTextureFormat(format)) return 'depth';
-    if (format === 'stencil8' || format.endsWith('uint')) return 'uint';
-    if (format.endsWith('sint')) return 'sint';
-    if (isFloat32TextureFormat(format)) {
+    const staticType = STATIC_TEXTURE_SAMPLE_TYPES.get(format);
+    if (staticType !== undefined) return staticType;
+    if (FLOAT32_TEXTURE_FORMATS.has(format)) {
       return deviceHasFeature(device, 'float32-filterable') ? 'float' : 'unfilterable-float';
     }
+    if (format.endsWith('uint')) return 'uint';
+    if (format.endsWith('sint')) return 'sint';
     return 'float';
   }
 
@@ -901,7 +1119,7 @@
   function isStorageAccessCompatible(format, access, device) {
     if (access !== 'read-write') return true;
     if (typeof format !== 'string' || format.length === 0) return false;
-    const normalized = format.trim().toLowerCase();
+    const normalized = normalizeFormatFast(format);
     if (CORE_READ_WRITE_STORAGE_FORMATS.has(normalized)) return true;
     if (
       deviceHasFeature(device, 'texture-formats-tier2') ||

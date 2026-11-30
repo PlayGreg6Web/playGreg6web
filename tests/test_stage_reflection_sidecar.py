@@ -2867,5 +2867,55 @@ class V3SchemaAndGapBreakdownTests(unittest.TestCase):
             sidecar.build_interstage_sidecar({"schema": "playgta6-stage-reflection", "stages": []})
 
 
+class OptimizedPathParityTests(unittest.TestCase):
+    def test_json_equal_matches_canonical_json_edge_cases(self):
+        cases = [
+            ({"a": 1, "b": 2}, {"b": 2, "a": 1}, True),
+            ({"flag": 1}, {"flag": True}, False),
+            ({"num": 1}, {"num": 1.0}, False),
+            ({"zero": 0.0}, {"zero": -0.0}, False),
+            ({"nested": [{"x": [1, 2, None, False]}]}, {"nested": [{"x": [1, 2, None, False]}]}, True),
+            ({"nested": [{"x": [1, 2, None, 0]}]}, {"nested": [{"x": [1, 2, None, False]}]}, False),
+        ]
+        for left, right, expected in cases:
+            self.assertEqual(sidecar._json_equal(left, right), expected)
+            self.assertEqual(
+                sidecar._stage_canonical_json(left) == sidecar._stage_canonical_json(right),
+                expected,
+            )
+
+    def test_sample_smallest_hashes_matches_full_sort_including_redacted_collisions(self):
+        # >256 entries with multiple hostile keys that sanitize to "<redacted>"
+        keys = [f"0x{i:016x}" for i in range(10, 400)]
+        hostile = [f"bad/path/{i}" for i in range(20)]
+        combined = set(keys + hostile)
+        self.assertEqual(
+            sidecar._sample_smallest_hashes(combined, max_samples=5),
+            sidecar._sample_hashes(sorted(combined), max_samples=5),
+        )
+        # Pure valid hashes fast path (>256 keys, no redacted collisions)
+        valid_set = set(keys)
+        self.assertEqual(
+            sidecar._sample_smallest_hashes(valid_set, max_samples=5),
+            sidecar._sample_hashes(sorted(valid_set), max_samples=5),
+        )
+
+    def test_wgpk_streaming_readinto_parity_across_chunk_sizes(self):
+        raw_entries = [
+            (0x1000 + i, ("vertex", "fragment", "compute")[i % 3], f"// shader {i}".encode("ascii"))
+            for i in range(65)
+        ]
+        pack_bytes = build_synthetic_wgpk(raw_entries)
+        expected_entries, expected_meta = sidecar.parse_wgpk_toc_bytes_with_meta(pack_bytes)
+        for chunk_entries in (1, 7, 32, 4096):
+            got_entries, got_meta = sidecar.load_wgpk_toc_stream(
+                io.BytesIO(pack_bytes),
+                label="synthetic.wgsl.pack",
+                chunk_entries=chunk_entries,
+            )
+            self.assertEqual(got_entries, expected_entries)
+            self.assertEqual(got_meta, expected_meta)
+
+
 if __name__ == "__main__":
     unittest.main()

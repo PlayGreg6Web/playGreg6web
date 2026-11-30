@@ -44,6 +44,62 @@ const SAMPLE_FS_WGSL =
   '@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.25, 0.5, 1.0); }';
 const SAMPLE_CS_WGSL = '@compute @workgroup_size(1) fn main() {}';
 
+test('pack replacement and clear release stale telemetry references without changing live sources', () => {
+  const cache = new WgslPackCache();
+  const first = buildWgslPackBuffer([{ hash: 1n, stage: 'compute', wgsl: SAMPLE_CS_WGSL }]);
+  const secondSource = '@compute @workgroup_size(1) fn replacement() {}';
+  const second = buildWgslPackBuffer([{ hash: 1n, stage: 'compute', wgsl: secondSource }]);
+  const other = buildWgslPackBuffer([{ hash: 2n, stage: 'compute', wgsl: SAMPLE_CS_WGSL }]);
+  const oldPack = cache.loadPackBuffer(first, 'main');
+  const otherPack = cache.loadPackBuffer(other, 'other');
+  cache.pinHashes([1n, 2n]);
+  const mock = createMockGpuDevice();
+  const oldModule = cache.getOrCreateShaderModule(mock.device, 1n);
+  const otherModule = cache.getOrCreateShaderModule(mock.device, 2n);
+  assert.equal(cache.getStats().packCount, 2);
+  assert.ok(cache._cachedPackStamps.some((stamp) => stamp.pack === oldPack));
+  cache.loadPackBuffer(second, 'main');
+  assert.ok(!cache._cachedPackStamps?.some((stamp) => stamp.pack === oldPack));
+  assert.equal(cache.getWgsl(1n), secondSource);
+  assert.equal(cache.getWgsl(2n), SAMPLE_CS_WGSL);
+  // A caller that holds the old pack may continue to use it, while replacement
+  // invalidates its compiled module and preserves the unrelated pack's module.
+  assert.equal(oldPack.getWgsl(1n), SAMPLE_CS_WGSL);
+  assert.notEqual(cache.getOrCreateShaderModule(mock.device, 1n), oldModule);
+  assert.equal(cache.getOrCreateShaderModule(mock.device, 2n), otherModule);
+  const stats = cache.getStats();
+  assert.equal(stats.packCount, 2);
+  assert.equal(stats.cachedModules, 2);
+  assert.equal(stats.pinnedCount, 2);
+  assert.equal(stats.totalPackBytes, second.byteLength + other.byteLength);
+  assert.deepEqual(cache.getStats(), stats);
+  assert.ok(cache._cachedPackStamps.some((stamp) => stamp.pack === otherPack));
+  cache.clear();
+  assert.equal(cache._cachedPackStamps, null);
+  assert.equal(cache.getStats().packCount, 0);
+  assert.equal(cache.getWgsl(1n), undefined);
+  assert.equal(oldPack.getWgsl(1n), SAMPLE_CS_WGSL);
+});
+
+test('replacing a pack preserves dynamic overrides and restores new static fallback', () => {
+  const cache = new WgslPackCache({ maxCompiledModules: 1 });
+  const makePack = (text) => buildWgslPackBuffer([{ hash: 1n, stage: 'compute', wgsl: text }]);
+  const replacement = '@compute @workgroup_size(1) fn replacement() {}';
+  const override = '@compute @workgroup_size(1) fn dynamic() {}';
+  cache.loadPackBuffer(makePack(SAMPLE_CS_WGSL), 'main');
+  cache.registerDynamicShader(1n, 'compute', override, { override: true });
+  const mock = createMockGpuDevice();
+  const dynamicModule = cache.getOrCreateShaderModule(mock.device, 1n);
+  cache.getStats();
+  cache.loadPackBuffer(makePack(replacement), 'main');
+  assert.equal(cache.getWgsl(1n), override);
+  assert.equal(cache.getOrCreateShaderModule(mock.device, 1n), dynamicModule);
+  assert.equal(cache.unregisterDynamicShader(1n), true);
+  assert.equal(cache.getWgsl(1n), replacement);
+  assert.notEqual(cache.getOrCreateShaderModule(mock.device, 1n), dynamicModule);
+  assert.equal(cache.getStats().cachedModules, 1);
+});
+
 function createMockGpuDevice(options = {}) {
   const calls = [];
   let nextHandle = 1;

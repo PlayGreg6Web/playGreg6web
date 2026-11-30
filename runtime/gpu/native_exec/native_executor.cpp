@@ -38,6 +38,7 @@
 #include "abi/playgta6_abi.h"
 #include "gpu/drop_table.h"
 #include "gpu/gpu_time.h"
+#include "gpu/pipeline_pending_table.h"
 #include "gpu/present_pacing.h"
 #include "gpu/rt_bvh.h"
 #include "gpu/native_exec/adapter_model.h"
@@ -52,6 +53,7 @@
 #include "gpu/native_exec/error_scope_model.h"
 #include "gpu/native_exec/fragment_outputs_model.h"
 #include "gpu/native_exec/gpu_stall_model.h"
+#include "gpu/native_exec/inflight_model.h"
 #include "gpu/native_exec/layout_model.h"
 #include "gpu/native_exec/m1_model.h"
 #include "gpu/native_exec/memory_model.h"
@@ -59,6 +61,7 @@
 #include "gpu/native_exec/native_window.h"
 #include "gpu/native_exec/overlay_model.h"
 #include "gpu/native_exec/pipe_budget_model.h"
+#include "gpu/native_exec/recovery_replay_model.h"
 #include "gpu/native_exec/shader_text_model.h"
 #include "gpu/native_exec/present_model.h"
 #include "gpu/native_exec/reflection_model.h"
@@ -76,6 +79,10 @@
 namespace playgta6::gpu::native_exec {
 
 namespace {
+
+// Shader-worker jobs plus async pipeline compiles handed out and not finished (compile_idle()). Signed: a
+// late callback of a torn-down executor may land after the count was reset.
+std::atomic<int64_t> g_compile_pending{0};
 
 // Set on the shader worker threads: a device error raised there is queued for the executor thread
 // instead of touching the stats from a second thread.
@@ -378,6 +385,9 @@ struct BgInfo {
     std::vector<wgpu::BindGroupEntry> entries;
     std::vector<BgBufInfo> bufs;
     std::vector<BgTexInfo> texs;
+    // Entries bound to an executor dummy (--dump-inputs lists them): the binding and the stream's resource id
+    // (0: the stream bound nothing there, a null entry).
+    std::vector<std::pair<uint32_t, uint32_t>> dummies;
 };
 
 // A bind group's storage-capable resources (usage_scope_model.h) and what a snapshot of one needs: the
@@ -486,6 +496,11 @@ struct AsyncSlot {
     mutable bool deferred = false;
     uint32_t deferred_id = 0;
     bool deferred_compute = false;
+    // Use by the stream (draws / dispatches / bind groups that asked for it, also those skipped as pending):
+    // the present index + 1 of the last one (0 = never) and their number. A device-loss recovery queues the
+    // pipelines it rebuilds by it (recovery_replay_model.h).
+    mutable uint64_t use_last = 0;
+    mutable uint64_t use_count = 0;
 };
 
 // Attachment formats (format codes) and sample count of the render pass a draw goes into. A render
@@ -554,6 +569,9 @@ struct TextureEntry {
     uint32_t sample_count = 1;
     bool promoted_1d = false;
     bool bc3d_fallback = false;  // 3D BC texture created as rgba8unorm: uploads are skipped
+    // Why the texture may hold non-zero texels since it was created or last zeroed (kDirty*): a
+    // ClearTexture of a texture with none of these set is a no-op (clear_model.h).
+    uint8_t dirty_by = 0;
     std::vector<std::pair<uint64_t, wgpu::TextureView>> views;  // by texture_view key, oldest first (at most 64)
     // Views of the depth / norm16 twins as bind groups bind them (twin_view): by twin slot and descriptor.
     struct TwinView {
@@ -746,6 +764,7 @@ struct Impl_ReadbackEntry {
 
 struct NativeExecutor::Impl {
     ExecutorOptions options;
+    bool exiting = false;  // skip_host_teardown(): the destructor leaves the host-side state to the process exit
     BlobCache blob_cache;  // before the device: Dawn may call the hooks until the device is gone
     wgpu::Instance instance;
     std::unique_ptr<dawn::native::Instance> native_instance;  // --adapter warp: enumerates the CPU adapter
@@ -1014,6 +1033,7 @@ struct NativeExecutor::Impl {
         std::vector<uint8_t> payload;
         std::optional<PlEntry> layout;
         ShaderRef a, b;  // vertex + fragment, or compute
+        bool replay = false;  // queued by a device-loss recovery's replay: its build counts as a recompile
     };
     std::unordered_map<uint32_t, DeferredPipe> deferred_render, deferred_compute;
     uint64_t deferred_seen_completed = 0;
@@ -1557,6 +1577,7 @@ struct NativeExecutor::Impl {
                         if (self->worker_errors.size() < 64) self->worker_errors.push_back(to_string(msg));
                         return;
                     }
+                    if (self->replayed_error()) return;
                     ++self->stats.device_errors;
                     ++self->unattributed_errors;
                     self->last_unattributed_present = self->stats.present_packets;
@@ -1615,6 +1636,7 @@ struct NativeExecutor::Impl {
             return false;
         }
         device = dr.device;
+        stats.blob_cache_on_device = have_cache;
         queue = device.GetQueue();
         if (want_worker_sync && !shader_workers.running()) {
             const unsigned n = shader_worker_count(std::thread::hardware_concurrency(), std::getenv("PG6_SHADER_WORKERS"));
@@ -3229,9 +3251,90 @@ struct NativeExecutor::Impl {
         journal_dead = 0;
     }
 
-    // Re-dispatches the journal onto the new device: the creations and texture writes in order, then
-    // every buffer's pages. False: the device was lost again.
+    // The pipeline-creation counters of the stats (recovery_replay_model.h) and their recompile account.
+    PipeCounters pipe_counters() const {
+        PipeCounters c;
+        c.render = stats.render_pipelines;
+        c.compute = stats.compute_pipelines;
+        c.v1_render = stats.v1_render_pipelines;
+        c.v1_compute = stats.v1_compute_pipelines;
+        c.async = stats.async_pipelines;
+        c.deferred = stats.pipelines_deferred;
+        c.deferred_built = stats.pipelines_deferred_built;
+        c.auto_layout = stats.auto_layout_pipelines;
+        c.auto_layout_remap = stats.auto_layout_remap_pipelines;
+        return c;
+    }
+    RecoveryPipeAccount recovery_pipes;
+    // What a recovery's pipeline creations added to the counters since `before` is a recompile: moved out
+    // of the title-made counters into stats.recovery_*.
+    void settle_recompiles(const PipeCounters& before) {
+        const PipeCounters keep = recovery_pipes.settle(before, pipe_counters());
+        stats.render_pipelines = keep.render;
+        stats.compute_pipelines = keep.compute;
+        stats.v1_render_pipelines = keep.v1_render;
+        stats.v1_compute_pipelines = keep.v1_compute;
+        stats.async_pipelines = keep.async;
+        stats.pipelines_deferred = keep.deferred;
+        stats.pipelines_deferred_built = keep.deferred_built;
+        stats.auto_layout_pipelines = keep.auto_layout;
+        stats.auto_layout_remap_pipelines = keep.auto_layout_remap;
+        const PipeCounters& r = recovery_pipes.recompiled;
+        stats.recovery_render_pipelines = r.render;
+        stats.recovery_compute_pipelines = r.compute;
+        stats.recovery_v1_pipelines = r.v1_render + r.v1_compute;
+        stats.recovery_async_pipelines = r.async;
+        stats.recovery_pipelines_deferred = r.deferred;
+    }
+
+    // How the lost device used its pipelines: key = id | compute << 32. Taken before the objects are released.
+    std::unordered_map<uint64_t, PipeUseRec> recovery_pipe_use;
+    static uint64_t pipe_use_key(uint32_t id, bool compute) { return uint64_t{id} | (compute ? uint64_t{1} << 32 : 0); }
+    void capture_pipe_use() {
+        recovery_pipe_use.clear();
+        for (const auto& [id, e] : render_pipelines)
+            if (e.use_last) recovery_pipe_use[pipe_use_key(id, false)] = {e.use_last, e.use_count};
+        for (const auto& [id, e] : compute_pipelines)
+            if (e.use_last) recovery_pipe_use[pipe_use_key(id, true)] = {e.use_last, e.use_count};
+    }
+    // The rebuilt pipelines keep their history, so a second loss orders them by it as well.
+    void restore_pipe_use() {
+        for (auto& [id, e] : render_pipelines)
+            if (auto it = recovery_pipe_use.find(pipe_use_key(id, false)); it != recovery_pipe_use.end()) {
+                e.use_last = it->second.last_use;
+                e.use_count = it->second.uses;
+            }
+        for (auto& [id, e] : compute_pipelines)
+            if (auto it = recovery_pipe_use.find(pipe_use_key(id, true)); it != recovery_pipe_use.end()) {
+                e.use_last = it->second.last_use;
+                e.use_count = it->second.uses;
+            }
+    }
+
+    // The pipelines of the last replay that were hot at the loss, in queue order.
+    std::vector<std::pair<uint32_t, bool>> replay_hot;
+    PipeReplayPlan replay_plan;
+
+    // Re-dispatches the journal onto the new device in three phases (recovery_replay_model.h): the resources
+    // (creations and texture writes) in order, every buffer's pages, the pipelines by recent use (hot ones
+    // first: the compile queue is first-come, first-served), then the v1 bind groups (they take their layout
+    // from their pipeline). Everything a pipeline is built from precedes it, as in the stream. False: the
+    // device was lost again.
     bool journal_replay() {
+        auto dispatch_entry = [&](const JournalEntry& e) {
+            Packet p;
+            p.opcode = e.opcode;
+            p.flags = e.flags;
+            p.payload_bytes = static_cast<uint32_t>(e.payload.size());
+            p.payload = e.payload.data();
+            dispatch_op(p);
+            ++stats.recovery_replayed_packets;
+            return !lost;
+        };
+        std::vector<const JournalEntry*> pipelines, bind_groups;
+        std::vector<ReplayPipe> meta;
+        replay_plan = PipeReplayPlan{};
+        replay_hot.clear();
         for (const JournalEntry& e : journal) {
             if (!e.live) continue;
             // Bind groups come back when the stream binds them (recreate_bind_group, like a group evicted for
@@ -3241,14 +3344,24 @@ struct NativeExecutor::Impl {
                 if (bg_evicted.insert(e.id).second) ++stats.recovery_bind_groups_deferred;
                 continue;
             }
-            Packet p;
-            p.opcode = e.opcode;
-            p.flags = e.flags;
-            p.payload_bytes = static_cast<uint32_t>(e.payload.size());
-            p.payload = e.payload.data();
-            dispatch_op(p);
-            ++stats.recovery_replayed_packets;
-            if (lost) return false;
+            switch (replay_phase(e.opcode)) {
+                case ReplayPhase::Pipelines: {
+                    ReplayPipe rp;
+                    rp.id = e.id;
+                    rp.compute = is_compute_pipeline_opcode(e.opcode);
+                    if (auto it = recovery_pipe_use.find(pipe_use_key(rp.id, rp.compute)); it != recovery_pipe_use.end())
+                        rp.use = it->second;
+                    pipelines.push_back(&e);
+                    meta.push_back(rp);
+                    break;
+                }
+                case ReplayPhase::BindGroups:
+                    bind_groups.push_back(&e);
+                    break;
+                case ReplayPhase::Resources:
+                    if (!dispatch_entry(e)) return false;
+                    break;
+            }
         }
         std::vector<uint8_t> pkt;
         for (const auto& [id, jb] : journal_buffers) {
@@ -3271,7 +3384,49 @@ struct NativeExecutor::Impl {
                 if (lost) return false;
             }
         }
+        replay_plan = plan_pipeline_replay(meta, stats.present_packets, options.recovery_hot_frames);
+        for (size_t i : replay_plan.order) {
+            if (pipe_tier(meta[i].use, stats.present_packets, options.recovery_hot_frames) == PipeTier::Hot)
+                replay_hot.push_back({meta[i].id, meta[i].compute});
+            if (!dispatch_entry(*pipelines[i])) return false;
+        }
+        for (const JournalEntry* e : bind_groups)
+            if (!dispatch_entry(*e)) return false;
         return true;
+    }
+
+    // True once the pipeline is built and compiled; false when `timeout_ns` ran out first.
+    bool wait_pipe_for(const AsyncSlot& slot, uint64_t timeout_ns) {
+        if (slot.deferred && !settle(slot, timeout_ns)) return false;
+        if (!slot.pending || slot.pending->done) return true;
+        instance.ProcessEvents();
+        if (slot.pending->done) return true;
+        if (timeout_ns == 0) return false;
+        instance.WaitAny(slot.future, timeout_ns);
+        return slot.pending->done;
+    }
+
+    // The hot pipelines of the replay, in queue order: waits until they all compiled or `budget_ns` is spent.
+    // Returns how many were still compiling. The frames after a recovery then draw with them instead of
+    // dropping their draws as pipeline_pending while the (much larger) rest of the queue drains.
+    uint64_t wait_hot_pipelines(uint64_t budget_ns) {
+        std::vector<const AsyncSlot*> slots;
+        slots.reserve(replay_hot.size());
+        for (const auto& [id, compute] : replay_hot) {
+            const AsyncSlot* slot = nullptr;
+            if (compute) {
+                if (auto it = compute_pipelines.find(id); it != compute_pipelines.end()) slot = &it->second;
+            } else if (auto it = render_pipelines.find(id); it != render_pipelines.end()) {
+                slot = &it->second;
+            }
+            if (slot) slots.push_back(slot);
+        }
+        // All of them are handed to Dawn before the first is waited for (recovery_replay_model.h): its pool
+        // compiles them in parallel instead of one after the other.
+        return wait_hot_pipelines_parallel(
+            slots.size(), budget_ns,
+            [&](size_t i, uint64_t left) { return lost || !slots[i]->deferred || settle(*slots[i], left); },
+            [&](size_t i, uint64_t left) { return lost || wait_pipe_for(*slots[i], left); }, [] { return now_ns(); });
     }
 
     // Drops every object of the lost device (the executor's own state; the journal stays).
@@ -3279,7 +3434,11 @@ struct NativeExecutor::Impl {
         const uint64_t t0 = now_ns();
         // Queued shader-worker jobs each hold the lost device (adapter_model.h): dropped, running ones waited
         // for. Their entries go with `shaders` below; the new device materializes what it needs again.
-        if (shader_workers.running()) stats.recovery_shader_jobs_dropped += shader_workers.cancel_pending();
+        if (shader_workers.running()) {
+            const uint64_t dropped = shader_workers.cancel_pending();
+            g_compile_pending.fetch_sub(static_cast<int64_t>(dropped), std::memory_order_relaxed);
+            stats.recovery_shader_jobs_dropped += dropped;
+        }
         pass_cmds.clear();
         recorded_readbacks.clear();
         readback_flush_wanted = false;
@@ -3491,6 +3650,8 @@ struct NativeExecutor::Impl {
         const uint64_t replayed_before = stats.recovery_replayed_packets;
         std::string last_error = "no attempt";
         bool ok = false;
+        capture_pipe_use();  // before the objects are released
+        std::string pipes_json = "null";
         {
             const MemorySample m = memory_sample("device_lost");
             mem_timeline.push(m);
@@ -3556,10 +3717,35 @@ struct NativeExecutor::Impl {
                 const uint64_t errors_before = stats.packet_errors;
                 const uint64_t replayed0 = stats.recovery_replayed_packets;
                 const uint64_t tr = now_ns();
+                const PipeCounters counters_before = pipe_counters();
+                const BlobCacheStats blob_before = blob_cache.stats();
+                if (!options.blob_cache_root.empty() && !stats.blob_cache_on_device)
+                    std::fprintf(stderr, "[native_exec] the new device has no blob cache: its pipelines compile from scratch\n");
                 replaying = true;
                 journal_replay();
                 replaying = false;
                 replay_ms = ms_since(tr);
+                settle_recompiles(counters_before);
+                uint64_t hot_unfinished = 0;
+                const uint64_t tw = now_ns();
+                if (!lost && options.recovery_hot_wait_ms)
+                    hot_unfinished = wait_hot_pipelines(options.recovery_hot_wait_ms * 1000000ull);
+                const unsigned long long hot_wait_ms = ms_since(tw);
+                stats.recovery_hot_wait_ns += now_ns() - tw;
+                stats.recovery_hot_unfinished += hot_unfinished;
+                stats.recovery_pipelines_hot += replay_plan.hot;
+                stats.recovery_pipelines_warm += replay_plan.warm;
+                stats.recovery_pipelines_unused += replay_plan.unused;
+                const BlobCacheStats blob_after = blob_cache.stats();
+                const uint64_t blob_hits = blob_after.hits - blob_before.hits, blob_misses = blob_after.misses - blob_before.misses;
+                stats.recovery_blob_hits += blob_hits;
+                stats.recovery_blob_misses += blob_misses;
+                pipes_json = "{\"hot\": " + std::to_string(replay_plan.hot) + ", \"warm\": " + std::to_string(replay_plan.warm) +
+                             ", \"unused\": " + std::to_string(replay_plan.unused) + ", \"hot_wait_ms\": " +
+                             std::to_string(hot_wait_ms) + ", \"hot_unfinished\": " + std::to_string(hot_unfinished) +
+                             ", \"blob_cache_on_device\": " + (stats.blob_cache_on_device ? "true" : "false") +
+                             ", \"blob_hits\": " + std::to_string(blob_hits) + ", \"blob_misses\": " + std::to_string(blob_misses) +
+                             "}";
                 replayed = stats.recovery_replayed_packets - replayed0;
                 stats.recovery_replay_errors += stats.packet_errors - errors_before;
                 if (lost) last_error = "the device was lost again while the resources were rebuilt";
@@ -3576,7 +3762,7 @@ struct NativeExecutor::Impl {
                         ", \"ok\": " + (ok ? "true" : "false") +
                         (ok ? std::string() : ", \"error\": \"" + json_escape(last_error) + "\"") + "}";
         }
-        timeline += "], \"bind_groups_deferred\": " + std::to_string(stats.recovery_bind_groups_deferred) +
+        timeline += "], \"pipelines\": " + pipes_json + ", \"bind_groups_deferred\": " + std::to_string(stats.recovery_bind_groups_deferred) +
                     ", \"total_ms\": " + std::to_string(ms_since(t0)) + "}";
         stats.recovery_timeline = timeline;
         std::fprintf(stderr, "[native_exec] recovery timeline: %s\n", timeline.c_str());
@@ -3585,6 +3771,7 @@ struct NativeExecutor::Impl {
             return fail_fatal("could not create a new device: " + last_error);
         }
         sample_memory("recovered");
+        restore_pipe_use();
         clear_color = keep_clear;
         for (const auto& b : buffers)
             if (b.second.usage & 0x0080u) ++stats.recovery_gpu_resources_reset;  // Storage
@@ -3649,7 +3836,9 @@ struct NativeExecutor::Impl {
         sp.max_groups = std::max(sp.max_groups, groups);
         sp.groups += groups;
     }
-    // The shaders with indirect dispatches first, then by dispatch count; at most 12 (and how many more).
+    // Every compute shader of the submit: the ones with indirect dispatches first, then by dispatch count;
+    // at most kMaxSubPipesListed (and how many more, with their dispatches).
+    static constexpr size_t kMaxSubPipesListed = 96;
     std::string sub_pipes_json() const {
         std::vector<std::pair<uint64_t, SubPipe>> v(sub_pipes.begin(), sub_pipes.end());
         std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
@@ -3658,16 +3847,21 @@ struct NativeExecutor::Impl {
             return a.first < b.first;
         });
         std::string o = "[";
-        for (size_t i = 0; i < v.size() && i < 12; ++i) {
+        for (size_t i = 0; i < v.size() && i < kMaxSubPipesListed; ++i) {
             if (i) o += ", ";
             o += "{\"cs\": \"" + hash_hex(v[i].first) + "\", \"dispatches\": " + std::to_string(v[i].second.dispatches) +
                  ", \"indirect\": " + std::to_string(v[i].second.indirect) + ", \"direct_groups\": " +
                  std::to_string(v[i].second.groups) + ", \"max_groups\": " + std::to_string(v[i].second.max_groups) + "}";
         }
-        if (v.size() > 12) o += ", {\"more\": " + std::to_string(v.size() - 12) + "}";
+        if (v.size() > kMaxSubPipesListed) {
+            uint64_t rest = 0;
+            for (size_t i = kMaxSubPipesListed; i < v.size(); ++i) rest += v[i].second.dispatches;
+            o += ", {\"more\": " + std::to_string(v.size() - kMaxSubPipesListed) + ", \"more_dispatches\": " +
+                 std::to_string(rest) + "}";
+        }
         return o + "]";
     }
-    std::deque<InflightSubmit> inflight;
+    InflightRecord<InflightSubmit> inflight;  // inflight_model.h: oldest incomplete submits kept, newer ones summarised
     uint64_t submit_seq = 0, submits_done = 0, submit_epoch = 0;
     uint64_t sub_draws0 = 0, sub_dispatches0 = 0, sub_snap0 = 0;
     uint64_t sub_indirect = 0, sub_max_draw_work = 0, sub_max_groups = 0;
@@ -3715,8 +3909,7 @@ struct NativeExecutor::Impl {
         sub_indirect = sub_max_draw_work = sub_max_groups = 0;
         sub_passes = sub_est_ns = sub_top_hash = sub_top_ns = sub_top_max_ns = 0;
         sub_top_compute = false;
-        if (inflight.size() >= 64) inflight.pop_front();
-        inflight.push_back(f);
+        inflight.track(f);
         ++stats.submits_tracked;
         stall_signal();
         struct Done {
@@ -3738,27 +3931,28 @@ struct NativeExecutor::Impl {
         if (lost) return;
         const uint64_t seq = submits_done++;
         const uint64_t t = now_ns();
-        while (!inflight.empty() && inflight.front().seq <= seq) {
-            if (inflight.front().seq == seq) {
-                const uint64_t dt = t - inflight.front().t_ns;
-                if (dt > stats.submit_gpu_max_ns) {
-                    stats.submit_gpu_max_ns = dt;
-                    stats.submit_gpu_max_frame = inflight.front().frame;
-                }
+        if (const InflightSubmit* f = inflight.oldest(); f && f->seq == seq) {
+            const uint64_t dt = t - f->t_ns;
+            if (dt > stats.submit_gpu_max_ns) {
+                stats.submit_gpu_max_ns = dt;
+                stats.submit_gpu_max_frame = f->frame;
             }
-            inflight.pop_front();
         }
+        inflight.complete(seq);
     }
 
     // The submits the GPU had not finished (JSON, oldest first) into stats.device_lost_inflight; kept when
-    // nothing is in flight any more (a second call for the same loss).
+    // nothing is in flight any more (a second call for the same loss). The first entry is the oldest
+    // incomplete submit ("oldest_incomplete": true), the one a DEVICE_HUNG most likely is; submits beyond the
+    // record's capacity were newer and are summarised by a trailing {"dropped_newer": ...} entry.
     void note_lost_inflight() {
         if (inflight.empty()) return;
         const uint64_t t = now_ns();
         std::string o = "[";
-        for (const InflightSubmit& f : inflight) {
+        for (const InflightSubmit& f : inflight.kept()) {
             if (o.size() > 1) o += ", ";
-            o += "{\"age_ms\": " + std::to_string((t - f.t_ns) / 1000000ull) + ", \"frame\": " + std::to_string(f.frame) +
+            o += "{\"seq\": " + std::to_string(f.seq) + ", \"oldest_incomplete\": " +
+                 (&f == inflight.oldest() ? "true" : "false") + ", \"age_ms\": " + std::to_string((t - f.t_ns) / 1000000ull) + ", \"frame\": " + std::to_string(f.frame) +
                  ", \"command_buffers\": " + std::to_string(f.command_buffers) + ", \"draws\": " + std::to_string(f.draws) +
                  ", \"dispatches\": " + std::to_string(f.dispatches) + ", \"indirect\": " + std::to_string(f.indirect) +
                  ", \"snapshot_bytes\": " + std::to_string(f.snapshot_bytes) +
@@ -3769,6 +3963,13 @@ struct NativeExecutor::Impl {
                  hash_hex(f.top_hash) + "\", \"kind\": \"" + (f.top_compute ? "compute" : "render") +
                  "\", \"avg_ms\": " + std::to_string(f.top_ns / 1000000ull) + ", \"max_ms\": " +
                  std::to_string(f.top_max_ns / 1000000ull) + "}, \"compute_shaders\": " + f.pipes + "}";
+        }
+        if (const auto d = inflight.dropped_summary(); d.count) {
+            if (o.size() > 1) o += ", ";
+            o += "{\"dropped_newer\": " + std::to_string(d.count) + ", \"first_seq\": " + std::to_string(d.first_seq) +
+                 ", \"last_seq\": " + std::to_string(d.last_seq) + ", \"first_frame\": " + std::to_string(d.first_frame) +
+                 ", \"last_frame\": " + std::to_string(d.last_frame) + ", \"draws\": " + std::to_string(d.draws) +
+                 ", \"dispatches\": " + std::to_string(d.dispatches) + "}";
         }
         o += "]";
         stats.device_lost_inflight = o;
@@ -3816,6 +4017,15 @@ struct NativeExecutor::Impl {
     // invalid object is never hidden from the report; the caller marks the object invalid.
     // Dawn's error scopes are synchronous: the pop's callback runs inside PopErrorScope (AllowSpontaneous), so
     // no WaitAny round trip per created object; WaitAny only when it did not.
+    // A creation replayed onto a recovered device (journal_replay) raises the error it raised the first time
+    // (a title layout over a per-stage limit, ...): counted apart, not as a new device error.
+    bool replayed_error() {
+        if (!replaying) return false;
+        ++stats.recovery_replay_device_errors;
+        device_error_kinds.record_replayed();
+        return true;
+    }
+
     template <class F>
     bool created_valid(F&& create) {
         device.PushErrorScope(wgpu::ErrorFilter::Validation);
@@ -3838,6 +4048,7 @@ struct NativeExecutor::Impl {
             instance.WaitAny(fut, kWaitForever);
         }
         if (!sr.error) return true;
+        if (replayed_error()) return false;
         ++stats.device_errors;
         stats.last_device_error = sr.message;
         device_error_kinds.record(cur_opcode, sr.message);
@@ -5137,7 +5348,11 @@ struct NativeExecutor::Impl {
             e->pending = false;
             e->queued = true;
             ++stats.shader_async_queued;
-            shader_workers.submit([dev = device, pk = pack, e] { materialize_on_worker(dev, pk, *e); });
+            g_compile_pending.fetch_add(1, std::memory_order_relaxed);
+            shader_workers.submit([dev = device, pk = pack, e] {
+                materialize_on_worker(dev, pk, *e);
+                g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
+            });
             return true;
         }
         if (!e->queued) return false;
@@ -5511,10 +5726,13 @@ struct NativeExecutor::Impl {
         // this opcode instead of reaching the uncaptured callback as an unattributed error, which would arm the
         // per-packet diagnostic scopes (error_scope_active) for the next kErrorScopeAutoPresents presents.
         // The error texture is kept, as before (the worker keeps its invalid GPUTexture too).
+        const uint64_t create_t0 = now_ns();
         const bool valid = created_valid([&] {
             e.texture = device.CreateTexture(&td);
             if (e.texture) e.default_view = e.texture.CreateView();
         });
+        const uint64_t create_ns = now_ns() - create_t0;
+        stats.texture_create.note(create_ns);
         if (!e.texture) {
             packet_error(op, "CreateTexture " + std::to_string(id) + ": createTexture failed");
             return;
@@ -5588,6 +5806,7 @@ struct NativeExecutor::Impl {
         layout.bytesPerRow = plan.bytes_per_row ? plan.bytes_per_row : wgpu::kCopyStrideUndefined;
         layout.rowsPerImage = plan.rows_per_image ? plan.rows_per_image : wgpu::kCopyStrideUndefined;
         const wgpu::Extent3D size{plan.width, plan.height, plan.depth};
+        t.dirty_by |= kDirtyWrite;
         queue.WriteTexture(&dst, p.payload + 48, w.data_len, &layout, &size);
         ++t.depth_gen;
         ++stats.texture_uploads;
@@ -5597,6 +5816,8 @@ struct NativeExecutor::Impl {
     // ---- ClearTexture (opcode 63, clear_model.h) ----
 
     static constexpr uint64_t kZeroBufferBytes = 4ull << 20;
+    static constexpr uint8_t kDirtyWrite = 1;  // a WriteTexture landed
+    static constexpr uint8_t kDirtyCopy = 2;   // a CopyTexture (or its transcode) wrote it
 
     // Records the texture as pending: its zero copies go into the next submitted encoder.
     void clear_texture(uint32_t id) {
@@ -5606,13 +5827,17 @@ struct NativeExecutor::Impl {
             ++stats.clears_missing;  // never created here (a lazy create): it is created zero later
             return;
         }
-        const TextureEntry& t = it->second;
+        TextureEntry& t = it->second;
         const FormatInfo& fi = format_info(t.geom.format);
         if (format_is_depth_or_stencil(t.geom.format) || t.sample_count > 1 || fi.bytes == 0 ||
             (t.usage & GpuTextureUsage::CopyDst) == 0) {
             packet_error(op, "ClearTexture " + std::to_string(id) + ": not a single-sample color COPY_DST texture");
             return;
         }
+        // A texture only the GPU copy / write paths can fill, and none did since it was created or zeroed,
+        // reads zero already (Dawn zero-initializes a new texture): nothing to clear. Textures a pass or a
+        // dispatch can write (storage / render attachment) are never provably clean.
+        const bool gpu_writable = (t.usage & (GpuTextureUsage::StorageBinding | GpuTextureUsage::RenderAttachment)) != 0;
         ClearGeometry g;
         g.width = t.geom.width;
         g.height = t.geom.height;
@@ -5622,7 +5847,20 @@ struct NativeExecutor::Impl {
         g.block_w = fi.compressed ? fi.block_w : 1;
         g.block_h = fi.compressed ? fi.block_h : 1;
         g.block_bytes = fi.bytes;
-        pending_clears[id].reset(g);
+        PendingClear pc;
+        pc.reset(g);
+        const uint32_t reason = gpu_writable ? 2u : (t.dirty_by & kDirtyWrite) ? 0u : 1u;
+        if (!gpu_writable && t.dirty_by == 0) {
+            ++stats.clears_skipped_clean;
+            stats.clear_bytes_skipped += pc.total_bytes();
+            return;
+        }
+        ++stats.clear_reason_count[reason];
+        stats.clear_reason_bytes[reason] += pc.total_bytes();
+        const uint64_t tb = pc.total_bytes();
+        ++stats.clear_size_count[tb < (64u << 10) ? 0 : tb < (1u << 20) ? 1 : tb < (4u << 20) ? 2 : tb < (16u << 20) ? 3 : 4];
+        t.dirty_by = 0;
+        pending_clears[id] = std::move(pc);
         ++stats.textures_cleared;
     }
 
@@ -6459,6 +6697,7 @@ struct NativeExecutor::Impl {
         if (pl) d.layout = *pl;
         d.a = std::move(a);
         d.b = std::move(b);
+        d.replay = replaying;
         m[id] = std::move(d);
         ++stats.pipelines_deferred;
         stats.pipelines_deferred_max = std::max<uint64_t>(stats.pipelines_deferred_max, deferred_render.size() + deferred_compute.size());
@@ -6731,9 +6970,11 @@ struct NativeExecutor::Impl {
 
     void create_render_async(const wgpu::RenderPipelineDescriptor& rd, RenderPipelineEntry* e) {
         auto state = std::make_shared<PendingPipe>();
+        g_compile_pending.fetch_add(1, std::memory_order_relaxed);
         e->future = device.CreateRenderPipelineAsync(
             &rd, wgpu::CallbackMode::AllowProcessEvents,
             [state](wgpu::CreatePipelineAsyncStatus s, wgpu::RenderPipeline pl, wgpu::StringView msg) {
+                g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
                 state->done = true;
                 state->status = s;
                 if (s == wgpu::CreatePipelineAsyncStatus::Success) state->render = std::move(pl);
@@ -6745,9 +6986,11 @@ struct NativeExecutor::Impl {
 
     void create_compute_async(const wgpu::ComputePipelineDescriptor& cd, ComputePipelineEntry* e) {
         auto state = std::make_shared<PendingPipe>();
+        g_compile_pending.fetch_add(1, std::memory_order_relaxed);
         e->future = device.CreateComputePipelineAsync(
             &cd, wgpu::CallbackMode::AllowProcessEvents,
             [state](wgpu::CreatePipelineAsyncStatus s, wgpu::ComputePipeline pl, wgpu::StringView msg) {
+                g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
                 state->done = true;
                 state->status = s;
                 if (s == wgpu::CreatePipelineAsyncStatus::Success) state->compute = std::move(pl);
@@ -6808,6 +7051,13 @@ struct NativeExecutor::Impl {
         if (it == m.end()) return;
         DeferredPipe d = std::move(it->second);
         m.erase(it);
+        // A recovery's pipeline built after its replay (its shader was on a worker): a recompile too.
+        struct RecompileScope {
+            Impl* self;
+            bool on;
+            PipeCounters before;
+            ~RecompileScope() { if (on) self->settle_recompiles(before); }
+        } recompile_scope{this, d.replay && !replaying, pipe_counters()};
         account_worker_shader(*d.a);
         if (d.b) account_worker_shader(*d.b);
         const PlEntry* pl = d.layout ? &*d.layout : nullptr;
@@ -6925,6 +7175,7 @@ struct NativeExecutor::Impl {
 
     void note_pipeline_pending(uint64_t hash, bool dispatch) {
         ++stats.pipeline_pending_skips;
+        pipeline_pending_table().record(hash, dispatch, stats.present_packets);
         d3d12_guest::drop_table().record(hash, d3d12_guest::DropTable::Reason::PipelinePending, dispatch);
     }
 
@@ -6945,14 +7196,18 @@ struct NativeExecutor::Impl {
     }
 
     void pipe_failed(const PendingPipe& st, const char* what, const AsyncSlot& slot) {
-        ++stats.async_pipeline_failures;
         slot.failed = true;
+        const std::string kind = classify_pipeline_failure(st.message);
+        const std::string group = failure_group_key(kind, slot.vs_hash, slot.fs_hash);
+        if (replayed_pipeline_failure(stats.async_failure_groups, group, replaying || stats.recoveries != 0)) {
+            ++stats.recovery_replay_pipeline_failures;
+            return;
+        }
+        ++stats.async_pipeline_failures;
         const std::string msg = std::string("async ") + what + " pipeline [vs=" + hash_hex(slot.vs_hash) +
                                 " fs=" + hash_hex(slot.fs_hash) + "]: " + st.message;
         stats.last_device_error = msg;
-        const std::string kind = classify_pipeline_failure(st.message);
         ++stats.async_failure_kinds[kind];
-        const std::string group = failure_group_key(kind, slot.vs_hash, slot.fs_hash);
         if (++stats.async_failure_groups[group] == 1) stats.async_failure_samples[group] = failure_sample(st.message);
         if (stats.device_error_log.size() < 20) stats.device_error_log.push_back(msg);
         if (stats.async_pipeline_failures <= 16) std::fprintf(stderr, "[native_exec] %s\n", msg.substr(0, 600).c_str());
@@ -7015,12 +7270,18 @@ struct NativeExecutor::Impl {
     }
 
     // Budgeted: null while the compile is still running past the frame's wait budget.
+    void note_pipe_use(const AsyncSlot& e) {
+        e.use_last = stats.present_packets + 1;
+        ++e.use_count;
+    }
     const wgpu::RenderPipeline* resolve_budgeted(const RenderPipelineEntry& e) {
+        note_pipe_use(e);
         if (e.pending && !await_pipe(e)) return nullptr;
         const wgpu::RenderPipeline& p = resolve(e);
         return e.failed ? nullptr : &p;  // a failed compile is never handed to an encoder
     }
     const wgpu::ComputePipeline* resolve_budgeted(const ComputePipelineEntry& e) {
+        note_pipe_use(e);
         if (e.pending && !await_pipe(e)) return nullptr;
         const wgpu::ComputePipeline& p = resolve(e);
         return e.failed ? nullptr : &p;
@@ -7568,7 +7829,8 @@ struct NativeExecutor::Impl {
     template <class Pick>
     void register_bg_info(const wgpu::BindGroup& g, const wgpu::BindGroupLayout& layout,
                           std::vector<wgpu::BindGroupEntry> entries, Pick pick,
-                          const std::vector<uint8_t>& tex_writable = {}) {
+                          const std::vector<uint8_t>& tex_writable = {},
+                          std::vector<std::pair<uint32_t, uint32_t>> dummies = {}) {
         if (!g) return;
         auto info = std::make_shared<BgInfo>();
         info->group = g;
@@ -7604,7 +7866,8 @@ struct NativeExecutor::Impl {
             if (!pick(i, bi)) continue;
             info->bufs.push_back(std::move(bi));
         }
-        if (info->bufs.empty() && info->texs.empty()) return;
+        info->dummies = std::move(dummies);
+        if (info->bufs.empty() && info->texs.empty() && info->dummies.empty()) return;
         if (bg_infos.size() >= 16384) bg_infos.clear();  // only costs a missed fix for groups still live
         bg_infos[g.Get()] = std::move(info);
     }
@@ -7736,6 +7999,8 @@ struct NativeExecutor::Impl {
         bool real_buffer = false, writable = false;  // a real (non-dummy) buffer, bound to a read-write storage entry
         bool tex_writable = false;                   // a real texture view bound to a writable storage-texture entry
         int dyn_rank = -1;
+        bool dummy = false;        // bound to an executor dummy (BgInfo::dummies)
+        uint32_t resource_id = 0;  // the stream's resource id
     };
     struct BgScratch {
         std::vector<BgPending> entries;
@@ -7853,8 +8118,10 @@ struct NativeExecutor::Impl {
                 rs.copyable = !format_is_depth(t.geom.format) && !format_is_bc(t.geom.format) && t.sample_count == 1 &&
                               !t.bc3d_fallback && !(view_fmt && format_is_depth(view_fmt));
             };
+            pe.resource_id = e.resource_id;
             auto use_dummy = [&](const LayoutEntry& l) {
                 const Dummy d = dummy_resource(l, h.layout_id);
+                pe.dummy = true;
                 pe.buffer = d.buffer;
                 pe.offset = 0;
                 pe.size = wgpu::kWholeSize;
@@ -8184,12 +8451,16 @@ struct NativeExecutor::Impl {
             for (size_t i = 0; i < entries.size(); ++i) tex_w[i] = entries[i].tex_writable ? 1 : 0;
             // The usage record below keeps the entries too: a copy for it, else they move into the registry.
             const bool keep_wes = !uses.uses.empty();
+            std::vector<std::pair<uint32_t, uint32_t>> dummies;
+            if (!options.dump_inputs.empty())
+                for (const BgPending& pe : entries)
+                    if (pe.dummy) dummies.emplace_back(pe.binding, pe.resource_id);
             register_bg_info(bind_groups[h.id], rec.layout, keep_wes ? wes : std::move(wes), [&](size_t i, BgBufInfo& bi) {
                 if (!entries[i].real_buffer) return false;
                 bi.writable = entries[i].writable;
                 bi.dyn_rank = entries[i].dyn_rank;
                 return true;
-            }, tex_w);
+            }, tex_w, std::move(dummies));
         }
         bg_descs[h.id] = std::move(desc);
         if (view_dim_dummied) view_dim_dummy_bg_ids.insert(h.id);
@@ -10233,6 +10504,10 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                     "g" + std::to_string(g) + " b" + std::to_string(bi.binding) + (bi.dyn_rank >= 0 ? " dyn" : "") +
                         (bi.writable ? " rw" : ""));
             }
+            // Entries the stream left null (or bound to something unusable here): an executor dummy, all zeros.
+            for (const auto& [binding, res] : bit->second->dummies)
+                cap.head += "\n  g" + std::to_string(g) + " b" + std::to_string(binding) +
+                            (res == 0 ? " null (dummy)" : " dummy (stream resource " + std::to_string(res) + ")");
         }
         e.input_caps.push_back(std::move(cap));
     }
@@ -12247,6 +12522,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         dst.aspect = wgpu::TextureAspect::All;
         const wgpu::Extent3D dext{dw, dh, c.depth_or_layers};
         enc.CopyBufferToTexture(&mid, &dst, &dext);
+        dt.dirty_by |= kDirtyCopy;
         ++dt.depth_gen;
         ++stats.texture_copies;
     }
@@ -12319,6 +12595,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         dst.aspect = wgpu::TextureAspect::All;
         const wgpu::Extent3D extent{c.width, c.height, c.depth_or_layers};
         enc.CopyTextureToTexture(&src, &dst, &extent);
+        dt.dirty_by |= kDirtyCopy;
         ++dt.depth_gen;
         ++stats.texture_copies;
     }
@@ -12920,6 +13197,7 @@ std::unique_ptr<NativeExecutor> NativeExecutor::create(const ExecutorOptions& op
     if (!status) status = &local_status;
     if (!error) error = &local_error;
     auto impl = std::make_unique<Impl>();
+    g_compile_pending.store(0, std::memory_order_relaxed);
     impl->options = options;
     impl->journal_init_budget();
     {
@@ -12972,7 +13250,10 @@ NativeExecutor::~NativeExecutor() {
         // the producer's counter and their callback state is freed.
         for (int i = 0; i < 100 && impl_->pending_maps > 0; ++i) impl_->instance.ProcessEvents();
     }
+    if (impl_ && impl_->exiting) (void)impl_.release();  // freed by the process exit, not one object at a time
 }
+
+void NativeExecutor::skip_host_teardown() { impl_->exiting = true; }
 
 bool NativeExecutor::load_wgsl_pack(const std::string& path, std::string* error) {
     std::string local;
@@ -13202,6 +13483,8 @@ std::string NativeExecutor::stats_json() const {
     num("recovery_ms", st.recovery_ns_total / 1000000ull);
     num("recovery_replayed_packets", st.recovery_replayed_packets);
     num("recovery_replay_errors", st.recovery_replay_errors);
+    num("recovery_replay_device_errors", st.recovery_replay_device_errors);
+    num("recovery_replay_pipeline_failures", st.recovery_replay_pipeline_failures);
     num("recovery_frames_dropped", st.recovery_frames_dropped);
     num("recovery_gpu_resources_reset", st.recovery_gpu_resources_reset);
     num("journal_bytes", st.journal_bytes);
@@ -13221,6 +13504,18 @@ std::string NativeExecutor::stats_json() const {
     num("recovery_bind_groups_deferred", st.recovery_bind_groups_deferred);
     num("recovery_adapter_mismatches", st.recovery_adapter_mismatches);
     num("recovery_shader_jobs_dropped", st.recovery_shader_jobs_dropped);
+    num("recovery_render_pipelines", st.recovery_render_pipelines);
+    num("recovery_compute_pipelines", st.recovery_compute_pipelines);
+    num("recovery_v1_pipelines", st.recovery_v1_pipelines);
+    num("recovery_async_pipelines", st.recovery_async_pipelines);
+    num("recovery_pipelines_deferred", st.recovery_pipelines_deferred);
+    num("recovery_pipelines_hot", st.recovery_pipelines_hot);
+    num("recovery_pipelines_warm", st.recovery_pipelines_warm);
+    num("recovery_pipelines_unused", st.recovery_pipelines_unused);
+    num("recovery_hot_wait_ms", st.recovery_hot_wait_ns / 1000000ull);
+    num("recovery_hot_unfinished", st.recovery_hot_unfinished);
+    num("recovery_blob_hits", st.recovery_blob_hits);
+    num("recovery_blob_misses", st.recovery_blob_misses);
     num("debug_gpu_hangs", st.debug_gpu_hangs);
     num("gpu_stall_events", impl_->gpu_stall_events.load());
     num("gpu_stall_removals", impl_->gpu_stall_removals.load());
@@ -13309,6 +13604,9 @@ std::string NativeExecutor::stats_json() const {
     num("slow_packets", st.slow_packets);
     num("slow_packet_max_ms", st.slow_packet_max_ns / 1000000ull);
     num("textures_created", st.textures_created);
+    num("texture_create_ns", st.texture_create.total_ns);
+    num("texture_creates_slow", st.texture_create.slow);
+    num("texture_create_slow_ns", st.texture_create.slow_ns);
     num("texture_uploads", st.texture_uploads);
     num("texture_upload_bytes", st.texture_upload_bytes);
     num("textures_cleared", st.textures_cleared);
@@ -13317,6 +13615,19 @@ std::string NativeExecutor::stats_json() const {
     num("clear_flushes", st.clear_flushes);
     num("clears_covered", st.clears_covered);
     num("clears_missing", st.clears_missing);
+    num("clears_skipped_clean", st.clears_skipped_clean);
+    num("clear_bytes_skipped", st.clear_bytes_skipped);
+    num("clear_dirty_write_count", st.clear_reason_count[0]);
+    num("clear_dirty_write_bytes", st.clear_reason_bytes[0]);
+    num("clear_dirty_copy_count", st.clear_reason_count[1]);
+    num("clear_dirty_copy_bytes", st.clear_reason_bytes[1]);
+    num("clear_gpu_writable_count", st.clear_reason_count[2]);
+    num("clear_gpu_writable_bytes", st.clear_reason_bytes[2]);
+    num("clear_size_lt64k", st.clear_size_count[0]);
+    num("clear_size_lt1m", st.clear_size_count[1]);
+    num("clear_size_lt4m", st.clear_size_count[2]);
+    num("clear_size_lt16m", st.clear_size_count[3]);
+    num("clear_size_ge16m", st.clear_size_count[4]);
     num("texture_copies", st.texture_copies);
     num("samplers_created", st.samplers_created);
     num("bind_group_layouts", st.bind_group_layouts);
@@ -13625,7 +13936,6 @@ std::string NativeExecutor::stats_json() const {
         j += "}, ";
     }
     if (impl_->device_error_kinds.total() > 0) j += "\"device_error_kinds\": " + impl_->device_error_kinds.json() + ", ";
-    if (impl_->device_error_kinds.total() > 0) j += "\"device_error_kinds\": " + impl_->device_error_kinds.json() + ", ";
     if (impl_->options.gpu_error_scopes || impl_->error_scope_log.total() > 0) {
         j += "\"error_scopes\": " + impl_->error_scope_log.json() + ", ";
     }
@@ -13801,5 +14111,7 @@ bool NativeExecutor::read_buffer(uint32_t id, uint64_t offset, uint64_t size, st
     staging.Unmap();
     return true;
 }
+
+bool compile_idle() noexcept { return g_compile_pending.load(std::memory_order_relaxed) <= 0; }
 
 }  // namespace playgta6::gpu::native_exec

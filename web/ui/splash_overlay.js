@@ -75,6 +75,7 @@
     FIRST_PRESENT: 'First frame presented',
     FIRST_VISIBLE_FRAME: 'First frame presented',
   });
+  const BOOT_STAGE_LABEL_SET = new Set(Object.values(BOOT_STAGE_LABELS));
 
   const DEFAULT_FADE_MS = 400;
   const DEFAULT_FADE_OUT_MS = 220;
@@ -1135,6 +1136,26 @@
       this._badgeText = '';
       this._readyForSplash = false;
       this._lastSnapshot = null;
+      this._domCache = {
+        stageText: undefined,
+        pct: undefined,
+        barState: undefined,
+        streamPct: undefined,
+        badgeText: undefined,
+        scriptedInputPreset: undefined,
+        isBusy: undefined,
+        holdingForVisibleFrame: undefined,
+        elapsedMs: undefined,
+      };
+      this._spinnerCache = {
+        initialized: false,
+        reducedMotion: undefined,
+        activeGreg: undefined,
+        hideSpinner: undefined,
+        fading: undefined,
+        gregImageUrl: undefined,
+        usingGregBackdrop: undefined,
+      };
 
       this._styleEl = ensureSharedStyle(doc);
       this._root = opts.root && typeof opts.root === 'object' ? opts.root : this._buildDom();
@@ -1707,6 +1728,23 @@
       const reducedMotion = this._isReducedMotion();
       const activeGreg = Boolean(this._gregMode) && !this._gregBackdropFailed && !this._gregImageFailed;
       const hideSpinner = Boolean(this._dismissed) && !this._fading;
+      const fading = Boolean(this._fading);
+      const gregImageUrl = this._gregImageUrl;
+      const usingGregBackdrop = Boolean(this._usingGregBackdrop);
+
+      const sCache = this._spinnerCache;
+      if (
+        sCache &&
+        sCache.initialized &&
+        sCache.reducedMotion === reducedMotion &&
+        sCache.activeGreg === activeGreg &&
+        sCache.hideSpinner === hideSpinner &&
+        sCache.fading === fading &&
+        sCache.gregImageUrl === gregImageUrl &&
+        sCache.usingGregBackdrop === usingGregBackdrop
+      ) {
+        return;
+      }
 
       if (this._root) {
         try {
@@ -1719,7 +1757,7 @@
         }
       }
 
-      if (els.img && els.img.style && this._usingGregBackdrop) {
+      if (els.img && els.img.style && usingGregBackdrop) {
         try {
           els.img.style.animation = reducedMotion ? 'none' : '';
         } catch {
@@ -1755,7 +1793,7 @@
           spinnerRing.hidden = false;
           if (spinnerRing.style) {
             spinnerRing.style.display = '';
-            spinnerRing.style.animation = reducedMotion || this._fading ? 'none' : '';
+            spinnerRing.style.animation = reducedMotion || fading ? 'none' : '';
           }
         } catch {
           // ignore
@@ -1765,8 +1803,8 @@
       if (gregImg) {
         try {
           if (typeof gregImg.setAttribute === 'function') {
-            if (!gregImg.getAttribute || gregImg.getAttribute('src') !== this._gregImageUrl) {
-              gregImg.setAttribute('src', this._gregImageUrl);
+            if (!gregImg.getAttribute || gregImg.getAttribute('src') !== gregImageUrl) {
+              gregImg.setAttribute('src', gregImageUrl);
             }
             if (!gregImg.getAttribute || gregImg.getAttribute('alt') !== 'Greg Theft Auto') {
               gregImg.setAttribute('alt', 'Greg Theft Auto');
@@ -1777,8 +1815,8 @@
             if (!gregImg.getAttribute || gregImg.getAttribute('draggable') !== 'false') {
               gregImg.setAttribute('draggable', 'false');
             }
-          } else if (gregImg.src !== this._gregImageUrl) {
-            gregImg.src = this._gregImageUrl;
+          } else if (gregImg.src !== gregImageUrl) {
+            gregImg.src = gregImageUrl;
           }
           gregImg.hidden = true;
           if (gregImg.style) {
@@ -1788,6 +1826,16 @@
         } catch {
           // ignore
         }
+      }
+
+      if (sCache) {
+        sCache.initialized = true;
+        sCache.reducedMotion = reducedMotion;
+        sCache.activeGreg = activeGreg;
+        sCache.hideSpinner = hideSpinner;
+        sCache.fading = fading;
+        sCache.gregImageUrl = gregImageUrl;
+        sCache.usingGregBackdrop = usingGregBackdrop;
       }
     }
 
@@ -1806,18 +1854,28 @@
       const els = this._els || {};
       const liveMs = this._computeLiveElapsedMs();
       const formatted = formatElapsedClock(liveMs);
-      if (els.elapsed && (force || formatted !== this._lastElapsedText)) {
+      const cache = this._domCache;
+      const textChanged = formatted !== this._lastElapsedText;
+      const msChanged = !cache || liveMs !== cache.elapsedMs;
+      if (els.elapsed && (textChanged || (force && msChanged))) {
         try {
-          els.elapsed.textContent = formatted;
-          if (typeof els.elapsed.setAttribute === 'function') {
+          if (textChanged) {
+            els.elapsed.textContent = formatted;
+            if (typeof els.elapsed.setAttribute === 'function') {
+              els.elapsed.setAttribute('aria-label', `Elapsed: ${formatted}`);
+            }
+          }
+          if (msChanged && typeof els.elapsed.setAttribute === 'function') {
             els.elapsed.setAttribute('data-elapsed-ms', String(liveMs));
-            els.elapsed.setAttribute('aria-label', `Elapsed: ${formatted}`);
           }
         } catch {
           // ignore
         }
       }
       this._lastElapsedText = formatted;
+      if (cache) {
+        cache.elapsedMs = liveMs;
+      }
       return formatted;
     }
 
@@ -1863,109 +1921,143 @@
 
     _syncChrome() {
       const els = this._els || {};
+      const cache = this._domCache;
       const pct = Math.round(clampPct(this._progressPct));
       const stageText = this._statusText || this._stageLabel || labelForStage(this._stage);
 
-      if (els.stage) els.stage.textContent = stageText;
-      if (els.pct) els.pct.textContent = `${pct}%`;
-      this._syncElapsedDisplay(true);
+      const stageChanged = !cache || cache.stageText !== stageText;
+      if (stageChanged) {
+        if (els.stage) els.stage.textContent = stageText;
+        if (cache) cache.stageText = stageText;
+      }
+
+      const pctChanged = !cache || cache.pct !== pct;
+      if (pctChanged) {
+        const pctLabel = `${pct}%`;
+        if (els.pct) els.pct.textContent = pctLabel;
+        if (els.barFill && els.barFill.style) {
+          els.barFill.style.width = pctLabel;
+        }
+        if (els.bar) {
+          try {
+            els.bar.setAttribute('aria-valuenow', String(pct));
+            els.bar.setAttribute('aria-label', `Boot progress ${pctLabel}`);
+          } catch {
+            // ignore
+          }
+        }
+        if (cache) cache.pct = pct;
+      }
+
+      this._syncElapsedDisplay(false);
 
       if (els.barFill) {
-        if (els.barFill.style) {
-          els.barFill.style.width = `${pct}%`;
-        }
-        try {
-          const isComplete =
-            !this._holdingForVisibleFrame && (pct >= 100 || this._readyForSplash);
-          if (typeof els.barFill.setAttribute === 'function') {
-            els.barFill.setAttribute('data-state', isComplete ? 'ok' : 'active');
+        const barState =
+          !this._holdingForVisibleFrame && (pct >= 100 || this._readyForSplash) ? 'ok' : 'active';
+        if (!cache || cache.barState !== barState) {
+          try {
+            if (typeof els.barFill.setAttribute === 'function') {
+              els.barFill.setAttribute('data-state', barState);
+            }
+          } catch {
+            // ignore
           }
-        } catch {
-          // ignore
-        }
-      }
-      if (els.bar) {
-        try {
-          els.bar.setAttribute('aria-valuenow', String(pct));
-          els.bar.setAttribute('aria-label', `Boot progress ${pct}%`);
-        } catch {
-          // ignore
+          if (cache) cache.barState = barState;
         }
       }
 
-      const streamPct = this._streamPct;
-      if (els.stream) {
-        if (streamPct === null || streamPct === undefined) {
-          els.stream.hidden = true;
-        } else {
-          els.stream.hidden = false;
-          if (els.streamFill && els.streamFill.style) {
-            els.streamFill.style.width = `${Math.round(clampPct(streamPct))}%`;
-          }
-        }
-      }
-
-      if (els.badge) {
-        if (this._badgeText) {
-          els.badge.hidden = false;
-          els.badge.textContent = this._badgeText;
-        } else {
-          els.badge.hidden = true;
-          els.badge.textContent = '';
-        }
-      }
-
-      if (els.scripted) {
-        try {
-          if (this._scriptedInputPreset) {
-            els.scripted.hidden = false;
-            if (els.scripted.style) els.scripted.style.display = '';
-            els.scripted.textContent = `Scripted input: ${this._scriptedInputPreset}`;
-            els.scripted.setAttribute('aria-hidden', 'false');
-            els.scripted.setAttribute('data-active', 'true');
-            els.scripted.setAttribute('data-preset', this._scriptedInputPreset);
+      const rawStreamPct = this._streamPct;
+      const normStreamPct =
+        rawStreamPct === null || rawStreamPct === undefined
+          ? null
+          : Math.round(clampPct(rawStreamPct));
+      if (!cache || cache.streamPct !== normStreamPct) {
+        if (els.stream) {
+          if (normStreamPct === null) {
+            els.stream.hidden = true;
           } else {
-            els.scripted.hidden = true;
-            if (els.scripted.style) els.scripted.style.display = 'none';
-            els.scripted.textContent = '';
-            els.scripted.setAttribute('aria-hidden', 'true');
-            els.scripted.setAttribute('data-active', 'false');
-            if (typeof els.scripted.removeAttribute === 'function') {
-              els.scripted.removeAttribute('data-preset');
+            els.stream.hidden = false;
+            if (els.streamFill && els.streamFill.style) {
+              els.streamFill.style.width = `${normStreamPct}%`;
             }
           }
-        } catch {
-          // Scripted-input pill updates must never throw.
         }
+        if (cache) cache.streamPct = normStreamPct;
+      }
+
+      if (!cache || cache.badgeText !== this._badgeText) {
+        if (els.badge) {
+          if (this._badgeText) {
+            els.badge.hidden = false;
+            els.badge.textContent = this._badgeText;
+          } else {
+            els.badge.hidden = true;
+            els.badge.textContent = '';
+          }
+        }
+        if (cache) cache.badgeText = this._badgeText;
+      }
+
+      if (!cache || cache.scriptedInputPreset !== this._scriptedInputPreset) {
+        if (els.scripted) {
+          try {
+            if (this._scriptedInputPreset) {
+              els.scripted.hidden = false;
+              if (els.scripted.style) els.scripted.style.display = '';
+              els.scripted.textContent = `Scripted input: ${this._scriptedInputPreset}`;
+              els.scripted.setAttribute('aria-hidden', 'false');
+              els.scripted.setAttribute('data-active', 'true');
+              els.scripted.setAttribute('data-preset', this._scriptedInputPreset);
+            } else {
+              els.scripted.hidden = true;
+              if (els.scripted.style) els.scripted.style.display = 'none';
+              els.scripted.textContent = '';
+              els.scripted.setAttribute('aria-hidden', 'true');
+              els.scripted.setAttribute('data-active', 'false');
+              if (typeof els.scripted.removeAttribute === 'function') {
+                els.scripted.removeAttribute('data-preset');
+              }
+            }
+          } catch {
+            // Scripted-input pill updates must never throw.
+          }
+        }
+        if (cache) cache.scriptedInputPreset = this._scriptedInputPreset;
       }
 
       this._syncSpinner();
 
       if (this._root) {
+        const isBusy =
+          !this._dismissed && (this._holdingForVisibleFrame || !this._readyForSplash);
+        const holding = Boolean(this._holdingForVisibleFrame);
         try {
-          const isBusy =
-            !this._dismissed && (this._holdingForVisibleFrame || !this._readyForSplash);
-          this._root.setAttribute('aria-busy', isBusy ? 'true' : 'false');
-          this._root.setAttribute('aria-label', stageText);
-          this._root.setAttribute(
-            'data-holding-for-visible',
-            this._holdingForVisibleFrame ? 'true' : 'false'
-          );
-          const holdClass = `${ROOT_CLASS}--holding`;
-          if (
-            this._root.classList &&
-            typeof this._root.classList.add === 'function' &&
-            typeof this._root.classList.remove === 'function'
-          ) {
-            if (this._holdingForVisibleFrame) {
-              this._root.classList.add(holdClass);
-            } else {
-              this._root.classList.remove(holdClass);
+          if (!cache || cache.isBusy !== isBusy) {
+            this._root.setAttribute('aria-busy', isBusy ? 'true' : 'false');
+            if (cache) cache.isBusy = isBusy;
+          }
+          if (stageChanged) {
+            this._root.setAttribute('aria-label', stageText);
+          }
+          if (!cache || cache.holdingForVisibleFrame !== holding) {
+            this._root.setAttribute('data-holding-for-visible', holding ? 'true' : 'false');
+            const holdClass = `${ROOT_CLASS}--holding`;
+            if (
+              this._root.classList &&
+              typeof this._root.classList.add === 'function' &&
+              typeof this._root.classList.remove === 'function'
+            ) {
+              if (holding) {
+                this._root.classList.add(holdClass);
+              } else {
+                this._root.classList.remove(holdClass);
+              }
+            } else if (typeof this._root.className === 'string') {
+              const tokens = this._root.className.split(/\s+/).filter((c) => c && c !== holdClass);
+              if (holding) tokens.push(holdClass);
+              this._root.className = tokens.join(' ');
             }
-          } else if (typeof this._root.className === 'string') {
-            const tokens = this._root.className.split(/\s+/).filter((c) => c && c !== holdClass);
-            if (this._holdingForVisibleFrame) tokens.push(holdClass);
-            this._root.className = tokens.join(' ');
+            if (cache) cache.holdingForVisibleFrame = holding;
           }
         } catch {
           // ignore
@@ -2466,7 +2558,7 @@
           !this._statusText ||
           this._statusText === BOOT_STAGE_LABELS.NOT_STARTED ||
           this._statusText === this._stageLabel ||
-          Object.values(BOOT_STAGE_LABELS).includes(this._statusText)
+          BOOT_STAGE_LABEL_SET.has(this._statusText)
         ) {
           this._statusText = DEFAULT_LOADING_ASSETS_MESSAGE;
         }
@@ -2588,6 +2680,9 @@
               // ignore
             }
           }
+          if (this._domCache) {
+            this._domCache.isBusy = false;
+          }
           this._completeDismiss(0, this._safeNow(), upgradedReason);
         }
         return this.getState();
@@ -2631,6 +2726,10 @@
             }
           }
           this._root.setAttribute('aria-busy', 'false');
+          if (this._domCache) {
+            this._domCache.isBusy = false;
+            this._domCache.holdingForVisibleFrame = false;
+          }
         } catch {
           // ignore
         }
@@ -2995,6 +3094,11 @@
       this._visible = false;
       this._els = null;
       this._root = null;
+      this._parent = null;
+      this._styleEl = null;
+      this._lastSnapshot = null;
+      this._domCache = null;
+      this._spinnerCache = null;
       this._onDismiss = null;
     }
   }

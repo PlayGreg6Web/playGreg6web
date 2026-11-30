@@ -9,9 +9,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <list>
+#include <map>
+#include <set>
 #include <string>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace playgta6::gpu::rt_arena {
@@ -202,20 +203,77 @@ public:
     std::string json() const;
 
 private:
-    struct Info {
+    static constexpr uint32_t kNoSlot = 0xFFFFFFFFu;
+    static constexpr uint32_t kSmallScratchMaxPages = 64;
+
+    struct PageMeta {
+        uint64_t page = 0;
+        uint64_t last_frame = 0;
+        uint64_t epoch = 0;
         uint32_t entry = 0;
-        uint64_t last_frame = 0, epoch = 0;
         uint32_t pins = 0;
-        bool gpu_owned = false, dirty = false;
-        std::list<uint64_t>::iterator lru;
+        uint32_t evict_prev = kNoSlot;
+        uint32_t evict_next = kNoSlot;
+        bool gpu_owned = false;
+        bool dirty = false;
+        bool in_evict = false;
     };
     struct RecycledScratch {
         uint64_t first_page = 0;
         uint32_t page_count = 0;
         uint32_t pool_id = 0;
     };
+    struct ScratchNode {
+        uint64_t first_page = 0;
+        uint32_t page_count = 0;
+        uint32_t pool_id = 0;
+        uint32_t fifo_prev = kNoSlot;
+        uint32_t fifo_next = kNoSlot;
+        uint32_t size_prev = kNoSlot;
+        uint32_t size_next = kNoSlot;
+    };
+    struct StructureSlot {
+        uint64_t id = 0;
+        uint64_t first_page = 0;
+        uint32_t page_count = 0;  // 0 == empty slot
+    };
+    struct ActiveScratchSlot {
+        uint32_t pool_id = 0;  // 0 == empty slot
+        uint32_t page_count = 0;
+        uint64_t first_page = 0;
+    };
 
-    bool alloc_slot(uint32_t* arena, uint32_t* slot);
+    static size_t hash_u64(uint64_t x) noexcept {
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ull;
+        x ^= x >> 27;
+        x *= 0x94d049bb133111ebull;
+        x ^= x >> 31;
+        return static_cast<size_t>(x);
+    }
+
+    uint32_t find_linear_slot(uint64_t page) const noexcept;
+    void evict_unlink(uint32_t idx) noexcept;
+    void evict_push_front(uint32_t idx) noexcept;
+    void evict_push_back(uint32_t idx) noexcept;
+    void evict_move_front(uint32_t idx) noexcept;
+    void evict_move_back(uint32_t idx) noexcept;
+    void sync_evict_membership(uint32_t idx) noexcept;
+    void unpin_page_range(uint64_t first_page, uint32_t page_count) noexcept;
+
+    void insert_structure(uint64_t id, uint64_t first_page, uint32_t page_count);
+    bool erase_structure(uint64_t id, uint64_t* first_page, uint32_t* page_count) noexcept;
+    void rehash_structures(size_t new_cap);
+
+    void insert_active_scratch(const RecycledScratch& entry);
+    bool erase_active_scratch(uint32_t pool_id, RecycledScratch* out) noexcept;
+    void rehash_active_scratch(size_t new_cap);
+
+    void push_recycled_scratch(const RecycledScratch& entry);
+    void unlink_recycled_node(uint32_t idx);
+    bool pop_best_fit_recycled_scratch(uint32_t needed, RecycledScratch* out);
+
+    bool alloc_slot(uint32_t* linear_slot, uint32_t* arena, uint32_t* slot);
     bool evict_one();
     bool reclaim_oldest_recycled_scratch();
     Ensure ensure_page_impl(uint64_t page, bool pin, bool queue_upload);
@@ -224,18 +282,25 @@ private:
     void trim_recycled_scratch_to_budget(uint32_t reserve_for_new);
     void release_scratch_va_range(uint64_t first_page, uint32_t page_count);
     bool alloc_scratch_va_range(uint32_t page_count, uint64_t* out_first_page);
-    void unpin_pages(const std::vector<uint64_t>& pages);
 
     uint32_t arenas_, pages_per_arena_;
     uint64_t capacity_, frame_ = 1, epoch_ = 1, next_fresh_ = 0;
     std::vector<uint32_t> dir_;
     uint32_t l2_used_ = 0;
     uint32_t dirty_first_ = 0xffffffffu, dirty_last_ = 0;
-    std::unordered_map<uint64_t, Info> pages_;
-    std::list<uint64_t> lru_;           // front = most recent
-    std::vector<uint64_t> free_slots_;  // packed arena<<32|slot
-    std::unordered_map<uint64_t, std::vector<uint64_t>> structures_;
-    std::vector<std::vector<uint64_t>> recycled_page_lists_;
+
+    // Flat per-slot page metadata indexed by linear_slot = arena * pages_per_arena_ + slot.
+    std::vector<PageMeta> slot_meta_;
+    std::vector<uint32_t> free_slots_;
+    uint32_t evict_head_ = kNoSlot;
+    uint32_t evict_tail_ = kNoSlot;
+    uint64_t resident_count_ = 0;
+    uint64_t pinned_count_ = 0;
+    uint64_t gpu_owned_count_ = 0;
+
+    // Flat open-addressing map: structure_id -> contiguous page range.
+    std::vector<StructureSlot> structures_;
+    size_t structure_count_ = 0;
     std::vector<Upload> uploads_;
 
     // Bounded scratch page recycling state.
@@ -245,9 +310,20 @@ private:
     uint32_t scratch_next_id_ = 1;
     uint32_t scratch_live_pages_ = 0;
     uint32_t scratch_recycled_pages_ = 0;
-    std::vector<RecycledScratch> recycled_scratch_;
-    std::vector<std::pair<uint64_t, uint32_t>> free_scratch_va_;
-    std::unordered_map<uint32_t, RecycledScratch> active_scratch_;
+
+    std::vector<ScratchNode> scratch_nodes_;
+    std::vector<uint32_t> free_scratch_nodes_;
+    uint32_t recycled_fifo_head_ = kNoSlot;
+    uint32_t recycled_fifo_tail_ = kNoSlot;
+    uint32_t small_bucket_head_[kSmallScratchMaxPages];
+    uint64_t small_bucket_mask_ = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> large_recycled_;  // sorted (page_count, node_idx)
+
+    std::map<uint64_t, uint32_t> free_va_by_page_;
+    std::set<std::pair<uint32_t, uint64_t>> free_va_by_len_;
+
+    std::vector<ActiveScratchSlot> active_scratch_;
+    size_t active_scratch_count_ = 0;
 
     Stats stats_;
 };

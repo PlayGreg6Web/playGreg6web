@@ -62,6 +62,12 @@
     if (typeof format !== 'string') {
       return false;
     }
+    if (format === 'bgra8unorm' || format === 'rgba8unorm') {
+      return false;
+    }
+    if (format === 'bgra8unorm-srgb' || format === 'rgba8unorm-srgb' || format === 'rgba16float') {
+      return true;
+    }
     const normalized = format.trim().toLowerCase();
     return normalized.endsWith('-srgb') || normalized === 'rgba16float';
   }
@@ -619,16 +625,19 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
    *   usesScratch: boolean,
    * }}
    */
-  function prepareAlignedPlaneData(
+  function prepareAlignedPlaneDataInternal(
     src,
     tightRowBytes,
     height,
     srcStride,
     label,
-    scratchBuffer = null,
-    out = null
+    scratchBuffer,
+    out,
+    skipValidation
   ) {
-    validatePlaneBuffer(src, tightRowBytes, height, srcStride, label);
+    if (!skipValidation) {
+      validatePlaneBuffer(src, tightRowBytes, height, srcStride, label);
+    }
 
     const isSrcStrideAligned =
       srcStride % WEBGPU_BYTES_PER_ROW_ALIGNMENT === 0 && srcStride >= tightRowBytes;
@@ -690,6 +699,27 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       padded: true,
       usesScratch: canReuseScratch,
     };
+  }
+
+  function prepareAlignedPlaneData(
+    src,
+    tightRowBytes,
+    height,
+    srcStride,
+    label,
+    scratchBuffer = null,
+    out = null
+  ) {
+    return prepareAlignedPlaneDataInternal(
+      src,
+      tightRowBytes,
+      height,
+      srcStride,
+      label,
+      scratchBuffer,
+      out,
+      false
+    );
   }
 
   function createEmptySlot(slotIndex = 0) {
@@ -865,9 +895,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       this._pendingUploads = [];
       this._pendingUploadsDrain = [];
 
-      // Reusable scratch buffer for 256-byte row-pitch alignment.
+      // Reusable scratch buffer for 256-byte row-pitch alignment + 2-slot cached subarray views.
       this._uploadScratch = null;
+      this._uploadScratchView0 = null;
+      this._uploadScratchView0Len = 0;
+      this._uploadScratchView1 = null;
+      this._uploadScratchView1Len = 0;
       this._scratchAllocations = 0;
+
+      // WeakMap cache of GPUTextureView for caller-owned external textures (GC-safe, invalidated on device change/reset/destroy).
+      this._externalTextureViews = typeof WeakMap === 'function' ? new WeakMap() : null;
+      this._deviceLostGeneration = 0;
+      this._hookedDevice = null;
 
       // Bounded LRU GPUBindGroup cache keyed by (yView, uView, vView, aView, sampler, uniformBuffer)
       // object identity + slot generation/layout/device/chromaOrder.
@@ -895,7 +934,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       this._rgbaUploadOptionsScratch = {
         strideBytes: undefined,
         commandEncoder: null,
+        format: BINK_PIXEL_FORMAT.RGBA8,
       };
+      this._bgraUploadOptionsScratch = {
+        strideBytes: undefined,
+        commandEncoder: null,
+        format: BINK_PIXEL_FORMAT.BGRA8,
+      };
+      this._copyExtSourceScratch = { source: null };
+      this._copyExtDestScratch = { texture: null };
       this._rgbaUploadResultScratch = {
         format: BINK_PIXEL_FORMAT.RGBA8,
         width: 0,
@@ -1081,6 +1128,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       this._framesOver30FpsBudget = 0;
       this._peakPresentIntervalMs = 0;
       this._destroyed = false;
+
+      this._hookDeviceLost(device);
     }
 
     get presentationFormat() {
@@ -1433,18 +1482,89 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       return slot;
     }
 
+    _clearScratchRefs() {
+      this._preparedPlaneScratch.data = null;
+      this._uploadDestinationScratch.texture = null;
+      this._clearColorAttachmentScratch.view = null;
+      this._loadColorAttachmentScratch.view = null;
+      this._presentResultScratch.viewport = null;
+      this._rgbaUploadOptionsScratch.commandEncoder = null;
+      this._bgraUploadOptionsScratch.commandEncoder = null;
+      this._copyExtSourceScratch.source = null;
+      this._copyExtDestScratch.texture = null;
+    }
+
+    _resetExternalTextureViews() {
+      this._externalTextureViews = typeof WeakMap === 'function' ? new WeakMap() : null;
+    }
+
+    _hookDeviceLost(device) {
+      if (!device || device === this._hookedDevice) {
+        return;
+      }
+      if (!device.lost || typeof device.lost.then !== 'function') {
+        this._hookedDevice = device;
+        return;
+      }
+      this._hookedDevice = device;
+      const generation = this._deviceLostGeneration;
+      device.lost.then(
+        () => {
+          if (
+            this._destroyed ||
+            generation !== this._deviceLostGeneration ||
+            this._device !== device
+          ) {
+            return;
+          }
+          this._destroyAllSlots();
+          this._releasePipelineResources();
+          this._clearScratchRefs();
+          this._resetExternalTextureViews();
+          this._pixelFormat = null;
+          this._frameWidth = 0;
+          this._frameHeight = 0;
+          this._activeSlotIndex = 0;
+          this._activePlaneSlot = 0;
+          this._hasFrame = false;
+          this._unpresentedFrame = false;
+        },
+        () => {
+          // Ignore rejected device.lost promises cleanly.
+        }
+      );
+    }
+
     _ensureUploadScratch(totalBytes) {
       if (!this._uploadScratch || this._uploadScratch.byteLength < totalBytes) {
         this._uploadScratch = new Uint8Array(totalBytes);
+        this._uploadScratchView0 = null;
+        this._uploadScratchView0Len = 0;
+        this._uploadScratchView1 = null;
+        this._uploadScratchView1Len = 0;
         this._scratchAllocations += 1;
       }
-      return this._uploadScratch.byteLength === totalBytes
-        ? this._uploadScratch
-        : this._uploadScratch.subarray(0, totalBytes);
+      if (this._uploadScratch.byteLength === totalBytes) {
+        return this._uploadScratch;
+      }
+      if (this._uploadScratchView0Len === totalBytes && this._uploadScratchView0 !== null) {
+        return this._uploadScratchView0;
+      }
+      if (this._uploadScratchView1Len === totalBytes && this._uploadScratchView1 !== null) {
+        return this._uploadScratchView1;
+      }
+      const view = this._uploadScratch.subarray(0, totalBytes);
+      this._uploadScratchView1 = this._uploadScratchView0;
+      this._uploadScratchView1Len = this._uploadScratchView0Len;
+      this._uploadScratchView0 = view;
+      this._uploadScratchView0Len = totalBytes;
+      return view;
     }
 
-    _preparePlaneForUpload(src, tightRowBytes, height, srcStride, label) {
-      validatePlaneBuffer(src, tightRowBytes, height, srcStride, label);
+    _preparePlaneForUpload(src, tightRowBytes, height, srcStride, label, skipValidation = false) {
+      if (!skipValidation) {
+        validatePlaneBuffer(src, tightRowBytes, height, srcStride, label);
+      }
 
       const isSharedSrc = isSharedArrayBufferView(src);
 
@@ -1498,29 +1618,31 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
           out.usesScratch = true;
           return out;
         }
-        return prepareAlignedPlaneData(
+        return prepareAlignedPlaneDataInternal(
           src,
           tightRowBytes,
           height,
           srcStride,
           label,
           null,
-          this._preparedPlaneScratch
+          this._preparedPlaneScratch,
+          true
         );
       }
 
       const alignedBytesPerRow = alignUp(tightRowBytes, WEBGPU_BYTES_PER_ROW_ALIGNMENT);
       const totalBytes = alignedBytesPerRow * height;
-      this._ensureUploadScratch(totalBytes);
+      const scratchView = this._ensureUploadScratch(totalBytes);
 
-      return prepareAlignedPlaneData(
+      return prepareAlignedPlaneDataInternal(
         src,
         tightRowBytes,
         height,
         srcStride,
         label,
-        this._uploadScratch,
-        this._preparedPlaneScratch
+        scratchView,
+        this._preparedPlaneScratch,
+        true
       );
     }
 
@@ -1703,7 +1825,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       const slot = this._ensureSlotTextures(writeSlotIndex, pixelFormat, width, height);
       this._dropPendingUploadsForSlot(writeSlotIndex);
 
-      const prepared = this._preparePlaneForUpload(src, tightRowBytes, height, strideBytes, label);
+      const prepared = this._preparePlaneForUpload(
+        src,
+        tightRowBytes,
+        height,
+        strideBytes,
+        label,
+        true
+      );
       const bytesPerRow = prepared.bytesPerRow;
       const totalBytes = prepared.totalBytes;
       const padded = prepared.padded;
@@ -1744,8 +1873,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
      * Upload a BGRA8 video or splash frame without swapping R/B channels (uses native `bgra8unorm`).
      */
     uploadBgraFrame(bgraBytes, width, height, options = null) {
-      const opts = options && typeof options === 'object' ? { ...options, format: BINK_PIXEL_FORMAT.BGRA8 } : { format: BINK_PIXEL_FORMAT.BGRA8 };
-      return this.uploadRgbaFrame(bgraBytes, width, height, opts);
+      if (options !== undefined && options !== null && typeof options !== 'object') {
+        throw new TypeError('uploadRgbaFrame options must be an object');
+      }
+      const opts = this._bgraUploadOptionsScratch;
+      opts.strideBytes = options ? options.strideBytes : undefined;
+      opts.commandEncoder = options ? options.commandEncoder || options.encoder || null : null;
+      opts.format = BINK_PIXEL_FORMAT.BGRA8;
+      try {
+        return this.uploadRgbaFrame(bgraBytes, width, height, opts);
+      } finally {
+        opts.commandEncoder = null;
+      }
     }
 
     /**
@@ -1770,29 +1909,62 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
       const writeSlotIndex = this._selectWriteSlot(pixelFormat, width, height);
       const slot = this._slots[writeSlotIndex];
-      destroySlotResources(slot);
-      this._dropPendingUploadsForSlot(writeSlotIndex);
+      const texFormat = pixelFormat === BINK_PIXEL_FORMAT.BGRA8 ? 'bgra8unorm' : 'rgba8unorm';
+      const sameExternalSlot =
+        slot.rgba !== null &&
+        slot.rgba.external === true &&
+        slot.rgba.texture === texture &&
+        slot.format === pixelFormat &&
+        slot.width === width &&
+        slot.height === height;
 
-      const view =
-        typeof texture.createView === 'function' ? texture.createView() : null;
-      slot.rgba = {
-        texture,
-        view,
-        width,
-        height,
-        format: pixelFormat === BINK_PIXEL_FORMAT.BGRA8 ? 'bgra8unorm' : 'rgba8unorm',
-        usage: texture.usage || 0,
-        external: true,
-      };
-      this._textureGeneration += 1;
-      slot.generation = this._textureGeneration;
-      slot.format = pixelFormat;
-      slot.width = width;
-      slot.height = height;
-      slot.uvWidth = Math.ceil(width / 2);
-      slot.uvHeight = Math.ceil(height / 2);
-      slot.bindGroup = null;
-      slot.bindGroupGeneration = 0;
+      if (!sameExternalSlot) {
+        const reuseShell = slot.rgba && slot.rgba.external === true ? slot.rgba : null;
+        if (reuseShell) {
+          slot.rgba = null;
+        }
+        destroySlotResources(slot);
+        this._dropPendingUploadsForSlot(writeSlotIndex);
+
+        let view = this._externalTextureViews ? this._externalTextureViews.get(texture) : undefined;
+        if (view === undefined) {
+          view = typeof texture.createView === 'function' ? texture.createView() : null;
+          if (this._externalTextureViews && view !== null) {
+            this._externalTextureViews.set(texture, view);
+          }
+        }
+        if (reuseShell) {
+          reuseShell.texture = texture;
+          reuseShell.view = view;
+          reuseShell.width = width;
+          reuseShell.height = height;
+          reuseShell.format = texFormat;
+          reuseShell.usage = texture.usage || 0;
+          reuseShell.external = true;
+          slot.rgba = reuseShell;
+        } else {
+          slot.rgba = {
+            texture,
+            view,
+            width,
+            height,
+            format: texFormat,
+            usage: texture.usage || 0,
+            external: true,
+          };
+        }
+        this._textureGeneration += 1;
+        slot.generation = this._textureGeneration;
+        slot.format = pixelFormat;
+        slot.width = width;
+        slot.height = height;
+        slot.uvWidth = Math.ceil(width / 2);
+        slot.uvHeight = Math.ceil(height / 2);
+        slot.bindGroup = null;
+        slot.bindGroupGeneration = 0;
+      } else {
+        this._dropPendingUploadsForSlot(writeSlotIndex);
+      }
 
       this._bytesUploaded += width * height * 4;
       this._directZeroCopyUploads += 1;
@@ -1863,11 +2035,21 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       );
       this._dropPendingUploadsForSlot(writeSlotIndex);
 
-      this._device.queue.copyExternalImageToTexture(
-        { source },
-        { texture: slot.rgba.texture },
-        { width, height, depthOrArrayLayers: 1 }
-      );
+      this._copyExtSourceScratch.source = source;
+      this._copyExtDestScratch.texture = slot.rgba.texture;
+      this._uploadSizeScratch.width = width;
+      this._uploadSizeScratch.height = height;
+      this._uploadSizeScratch.depthOrArrayLayers = 1;
+      try {
+        this._device.queue.copyExternalImageToTexture(
+          this._copyExtSourceScratch,
+          this._copyExtDestScratch,
+          this._uploadSizeScratch
+        );
+      } finally {
+        this._copyExtSourceScratch.source = null;
+        this._copyExtDestScratch.texture = null;
+      }
       this._bytesUploaded += width * height * 4;
       this._directZeroCopyUploads += 1;
 
@@ -2000,7 +2182,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         width,
         height,
         resolvedYStride,
-        'Y plane'
+        'Y plane',
+        true
       );
       const yBytesPerRow = preparedY.bytesPerRow;
       const yTotalBytes = preparedY.totalBytes;
@@ -2020,7 +2203,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         uvWidth,
         uvHeight,
         resolvedUStride,
-        'U plane'
+        'U plane',
+        true
       );
       const uBytesPerRow = preparedU.bytesPerRow;
       const uTotalBytes = preparedU.totalBytes;
@@ -2040,7 +2224,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         uvWidth,
         uvHeight,
         resolvedVStride,
-        'V plane'
+        'V plane',
+        true
       );
       const vTotalBytes = preparedV.totalBytes;
       const vPadded = preparedV.padded;
@@ -2062,7 +2247,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
           width,
           height,
           resolvedAStride,
-          'A plane'
+          'A plane',
+          true
         );
         aBytesPerRow = preparedA.bytesPerRow;
         aTotalBytes = preparedA.totalBytes;
@@ -2209,7 +2395,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         width,
         height,
         resolvedYStride,
-        'Y plane'
+        'Y plane',
+        true
       );
       const yBytesPerRow = preparedY.bytesPerRow;
       const yTotalBytes = preparedY.totalBytes;
@@ -2229,7 +2416,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         uvTightRowBytes,
         uvHeight,
         resolvedUvStride,
-        'UV plane'
+        'UV plane',
+        true
       );
       const uvBytesPerRow = preparedUv.bytesPerRow;
       const uvTotalBytes = preparedUv.totalBytes;
@@ -2871,10 +3059,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       if (newDevice === this._device) {
         return;
       }
+      this._deviceLostGeneration += 1;
       this._destroyAllSlots();
       this._releasePipelineResources();
+      this._clearScratchRefs();
+      this._resetExternalTextureViews();
       this._device = newDevice;
       this._bindGroupCacheDevice = newDevice;
+      this._hookedDevice = null;
       this._pixelFormat = null;
       this._frameWidth = 0;
       this._frameHeight = 0;
@@ -2884,6 +3076,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       this._unpresentedFrame = false;
       this._lastAdvanceMs = null;
       this._lastPresentMs = null;
+      this._hookDeviceLost(newDevice);
     }
 
     /**
@@ -2897,16 +3090,21 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
           throw new TypeError('reset(newDevice) requires a WebGPU device with createTexture()');
         }
         if (newDevice !== this._device) {
+          this._deviceLostGeneration += 1;
           this._destroyAllSlots();
           this._releasePipelineResources();
           this._device = newDevice;
           this._bindGroupCacheDevice = newDevice;
+          this._hookedDevice = null;
+          this._hookDeviceLost(newDevice);
         } else {
           this._destroyAllSlots();
         }
       } else {
         this._destroyAllSlots();
       }
+      this._clearScratchRefs();
+      this._resetExternalTextureViews();
       this._pixelFormat = null;
       this._frameWidth = 0;
       this._frameHeight = 0;
@@ -3111,8 +3309,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     /**
      * Return sanitized frame-pacing and upload timing telemetry.
+     * Pass an optional reusable `out` object for zero-allocation reads.
      */
-    getPacingStats() {
+    getPacingStats(out = null) {
       const targetFps = sanitizeNonNegativeNumber(this._targetFps);
       const targetFrameIntervalMs = targetFps > 0 ? 1000 / targetFps : 0;
       const presentedFrames = sanitizeNonNegativeInteger(this._presentedFrames);
@@ -3128,18 +3327,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       const lastUploadMs = sanitizeNonNegativeNumber(this._lastUploadMs);
       const lastFrameIntervalMs = sanitizeNonNegativeNumber(this._lastFrameIntervalMs);
 
-      return {
-        targetFps,
-        targetFrameIntervalMs,
-        presentedFrames,
-        droppedFrames,
-        dropRate,
-        uploadSamples,
-        avgUploadMs,
-        maxUploadMs,
-        lastUploadMs,
-        lastFrameIntervalMs,
-      };
+      const target = out && typeof out === 'object' ? out : {};
+      target.targetFps = targetFps;
+      target.targetFrameIntervalMs = targetFrameIntervalMs;
+      target.presentedFrames = presentedFrames;
+      target.droppedFrames = droppedFrames;
+      target.dropRate = dropRate;
+      target.uploadSamples = uploadSamples;
+      target.avgUploadMs = avgUploadMs;
+      target.maxUploadMs = maxUploadMs;
+      target.lastUploadMs = lastUploadMs;
+      target.lastFrameIntervalMs = lastFrameIntervalMs;
+      return target;
     }
 
     /**
@@ -3176,63 +3375,78 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     /**
      * Return presenter state and frame/upload telemetry.
+     * Pass an optional reusable `out` object for zero-allocation reads.
      */
-    getStats() {
-      const pacing = this.getPacingStats();
-      return {
-        pixelFormat: this._pixelFormat,
-        colorSpace: this._colorSpace,
-        colorRange: this._colorRange,
-        chromaOrder: this._chromaOrder,
-        loadOp: this._loadOp,
-        presentationFormat: this._presentationFormat,
-        frameWidth: this._frameWidth,
-        frameHeight: this._frameHeight,
-        lastFrameWidth: this._frameWidth,
-        lastFrameHeight: this._frameHeight,
-        targetFps: pacing.targetFps,
-        frameIntervalMs: pacing.targetFrameIntervalMs,
-        targetFrameIntervalMs: pacing.targetFrameIntervalMs,
-        uploadedFrames: this._uploadedFrames,
-        presentedFrames: pacing.presentedFrames,
-        framesPresented: pacing.presentedFrames,
-        droppedFrames: pacing.droppedFrames,
-        dropRate: pacing.dropRate,
-        uploadSamples: pacing.uploadSamples,
-        avgUploadMs: pacing.avgUploadMs,
-        maxUploadMs: pacing.maxUploadMs,
-        lastUploadMs: pacing.lastUploadMs,
-        lastFrameIntervalMs: pacing.lastFrameIntervalMs,
-        targetFpsHitRate30: this.targetFpsHitRate30,
-        framesOver30FpsBudget: sanitizeNonNegativeInteger(this._framesOver30FpsBudget),
-        peakPresentIntervalMs: sanitizeNonNegativeNumber(this._peakPresentIntervalMs),
-        resizeCount: this._resizeCount,
-        planeReallocations: this._planeReallocations,
-        scratchAllocations: this._scratchAllocations,
-        directZeroCopyUploads: this._directZeroCopyUploads,
-        chromaRepackUploads: this._chromaRepackUploads,
-        reusedUploadDescriptors: sanitizeNonNegativeInteger(this._reusedUploadDescriptors),
-        bytesUploaded: this._bytesUploaded,
-        bindGroupCacheHits: this._bindGroupCacheHits,
-        bindGroupCacheMisses: this._bindGroupCacheMisses,
-        bindGroupHitRate: this.bindGroupHitRate,
-        bindGroupCacheSize: this._bindGroupCache.length,
-        bindGroupCacheCapacity: this._bindGroupCacheCapacity,
-        uniformWritesSkipped: this._uniformWritesSkipped,
-        slotCount: this._slots.length,
-        planeRingDepth: sanitizeNonNegativeInteger(this._planeRingDepth),
-        planeSlotRotations: sanitizeNonNegativeInteger(this._planeSlotRotations),
-        activeSlotIndex: this._activeSlotIndex,
-        hasFrame: this._hasFrame,
-        paused: this._paused,
-        looping: this._looping,
-        skipped: this._skipped,
-        pipelineReady: this._pipeline !== null,
-        usesStagingPool: this._stagingPool !== null,
-        allowUnalignedDirectUpload: this._allowUnalignedDirectUpload,
-        pendingUploads: this._pendingUploads.length,
-        destroyed: this._destroyed,
-      };
+    getStats(out = null) {
+      const targetFps = sanitizeNonNegativeNumber(this._targetFps);
+      const targetFrameIntervalMs = targetFps > 0 ? 1000 / targetFps : 0;
+      const presentedFrames = sanitizeNonNegativeInteger(this._presentedFrames);
+      const droppedFrames = sanitizeNonNegativeInteger(this._droppedFrames);
+      const totalFrames = presentedFrames + droppedFrames;
+      const dropRate = totalFrames > 0 ? droppedFrames / totalFrames : 0;
+      const uploadSamples = sanitizeNonNegativeInteger(this._uploadTimingCount);
+      const avgUploadMs =
+        uploadSamples > 0
+          ? sanitizeNonNegativeNumber(this._totalUploadMs / uploadSamples)
+          : 0;
+      const maxUploadMs = sanitizeNonNegativeNumber(this._maxUploadMs);
+      const lastUploadMs = sanitizeNonNegativeNumber(this._lastUploadMs);
+      const lastFrameIntervalMs = sanitizeNonNegativeNumber(this._lastFrameIntervalMs);
+
+      const target = out && typeof out === 'object' ? out : {};
+      target.pixelFormat = this._pixelFormat;
+      target.colorSpace = this._colorSpace;
+      target.colorRange = this._colorRange;
+      target.chromaOrder = this._chromaOrder;
+      target.loadOp = this._loadOp;
+      target.presentationFormat = this._presentationFormat;
+      target.frameWidth = this._frameWidth;
+      target.frameHeight = this._frameHeight;
+      target.lastFrameWidth = this._frameWidth;
+      target.lastFrameHeight = this._frameHeight;
+      target.targetFps = targetFps;
+      target.frameIntervalMs = targetFrameIntervalMs;
+      target.targetFrameIntervalMs = targetFrameIntervalMs;
+      target.uploadedFrames = this._uploadedFrames;
+      target.presentedFrames = presentedFrames;
+      target.framesPresented = presentedFrames;
+      target.droppedFrames = droppedFrames;
+      target.dropRate = dropRate;
+      target.uploadSamples = uploadSamples;
+      target.avgUploadMs = avgUploadMs;
+      target.maxUploadMs = maxUploadMs;
+      target.lastUploadMs = lastUploadMs;
+      target.lastFrameIntervalMs = lastFrameIntervalMs;
+      target.targetFpsHitRate30 = this.targetFpsHitRate30;
+      target.framesOver30FpsBudget = sanitizeNonNegativeInteger(this._framesOver30FpsBudget);
+      target.peakPresentIntervalMs = sanitizeNonNegativeNumber(this._peakPresentIntervalMs);
+      target.resizeCount = this._resizeCount;
+      target.planeReallocations = this._planeReallocations;
+      target.scratchAllocations = this._scratchAllocations;
+      target.directZeroCopyUploads = this._directZeroCopyUploads;
+      target.chromaRepackUploads = this._chromaRepackUploads;
+      target.reusedUploadDescriptors = sanitizeNonNegativeInteger(this._reusedUploadDescriptors);
+      target.bytesUploaded = this._bytesUploaded;
+      target.bindGroupCacheHits = this._bindGroupCacheHits;
+      target.bindGroupCacheMisses = this._bindGroupCacheMisses;
+      target.bindGroupHitRate = this.bindGroupHitRate;
+      target.bindGroupCacheSize = this._bindGroupCache.length;
+      target.bindGroupCacheCapacity = this._bindGroupCacheCapacity;
+      target.uniformWritesSkipped = this._uniformWritesSkipped;
+      target.slotCount = this._slots.length;
+      target.planeRingDepth = sanitizeNonNegativeInteger(this._planeRingDepth);
+      target.planeSlotRotations = sanitizeNonNegativeInteger(this._planeSlotRotations);
+      target.activeSlotIndex = this._activeSlotIndex;
+      target.hasFrame = this._hasFrame;
+      target.paused = this._paused;
+      target.looping = this._looping;
+      target.skipped = this._skipped;
+      target.pipelineReady = this._pipeline !== null;
+      target.usesStagingPool = this._stagingPool !== null;
+      target.allowUnalignedDirectUpload = this._allowUnalignedDirectUpload;
+      target.pendingUploads = this._pendingUploads.length;
+      target.destroyed = this._destroyed;
+      return target;
     }
 
     /**
@@ -3243,17 +3457,18 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return;
       }
       this._destroyed = true;
+      this._deviceLostGeneration += 1;
 
       this._destroyAllSlots();
       this._releasePipelineResources();
 
       this._uploadScratch = null;
-      this._preparedPlaneScratch.data = null;
-      this._uploadDestinationScratch.texture = null;
-      this._clearColorAttachmentScratch.view = null;
-      this._loadColorAttachmentScratch.view = null;
-      this._presentResultScratch.viewport = null;
-      this._rgbaUploadOptionsScratch.commandEncoder = null;
+      this._uploadScratchView0 = null;
+      this._uploadScratchView0Len = 0;
+      this._uploadScratchView1 = null;
+      this._uploadScratchView1Len = 0;
+      this._clearScratchRefs();
+      this._externalTextureViews = null;
       this._activeSlotIndex = 0;
       this._activePlaneSlot = 0;
       this._hasFrame = false;
@@ -3261,6 +3476,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       this._lastAdvanceMs = null;
       this._lastPresentMs = null;
       this._bindGroupCacheDevice = null;
+      this._hookedDevice = null;
       this._device = null;
       this._stagingPool = null;
     }

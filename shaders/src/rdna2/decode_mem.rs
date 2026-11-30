@@ -1,12 +1,10 @@
 //! Memory, image, LDS, and export RDNA2 decoders (`EXP`, `MUBUF`, `MTBUF`, `MIMG`, `FLAT`, `DS`).
 
-use std::fmt::Write as _;
-
 use super::classify::classify_buf_or_flat_atomic_op;
 use super::opcodes::{ds_mnemonic, flat_mnemonic, mimg_info, mtbuf_mnemonic, mubuf_mnemonic};
 use super::operands::{
-    MIN_RDNA2_INST_BYTES, format_sdst_pair, format_sgpr_range, format_src_operand, read_inst_word,
-    sign_extend_12,
+    MIN_RDNA2_INST_BYTES, push_hex_u16_04, push_i16, push_u8, push_u16, push_vgpr, read_inst_word,
+    sign_extend_12, write_sdst_pair, write_sgpr_range, write_src_operand,
 };
 use super::types::{Rdna2Detail, Rdna2Encoding, Rdna2ExportTarget, Rdna2Instruction};
 
@@ -30,27 +28,30 @@ pub(super) fn decode_exp(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instructi
         ((w1 >> 24) & 0xFF) as u8,
     ];
 
-    let mut operands = target.name();
+    let mut operands = String::with_capacity(if truncated { 10 } else { 36 });
+    target.write_name(&mut operands);
     if !truncated {
         if compr {
-            let s0 = if (en & 0b0001) != 0 {
-                format!("v{}", vsrc[0])
+            operands.push(' ');
+            if (en & 0b0001) != 0 {
+                push_vgpr(&mut operands, vsrc[0]);
             } else {
-                "off".to_string()
-            };
-            let s1 = if (en & 0b0100) != 0 {
-                format!("v{}", vsrc[1])
+                operands.push_str("off");
+            }
+            operands.push_str(", ");
+            if (en & 0b0100) != 0 {
+                push_vgpr(&mut operands, vsrc[1]);
             } else {
-                "off".to_string()
-            };
-            let _ = write!(operands, " {s0}, {s1}, off, off");
+                operands.push_str("off");
+            }
+            operands.push_str(", off, off");
         } else {
-            for i in 0..4 {
-                let sep = if i == 0 { " " } else { ", " };
+            for (i, &reg) in vsrc.iter().enumerate() {
+                operands.push_str(if i == 0 { " " } else { ", " });
                 if (en & (1 << i)) != 0 {
-                    let _ = write!(operands, "{sep}v{}", vsrc[i]);
+                    push_vgpr(&mut operands, reg);
                 } else {
-                    let _ = write!(operands, "{sep}off");
+                    operands.push_str("off");
                 }
             }
         }
@@ -105,45 +106,49 @@ pub(super) fn decode_mubuf(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instruc
     let vdata = ((w1 >> 8) & 0xFF) as u8;
     let vaddr = (w1 & 0xFF) as u8;
 
-    let mut operands = String::new();
-    if !truncated {
+    let operands = if truncated {
+        String::new()
+    } else {
+        let mut s = String::with_capacity(44);
         let srsrc_reg = srsrc.saturating_mul(4);
-        let addr_str = if offen || idxen {
-            format!("v{vaddr}")
+        push_vgpr(&mut s, vdata);
+        s.push_str(", ");
+        if offen || idxen {
+            push_vgpr(&mut s, vaddr);
         } else {
-            "off".to_string()
-        };
-        let _ = write!(
-            operands,
-            "v{vdata}, {addr_str}, {}, {}",
-            format_sgpr_range(srsrc_reg, 4),
-            format_src_operand(u16::from(soffset), None)
-        );
+            s.push_str("off");
+        }
+        s.push_str(", ");
+        write_sgpr_range(&mut s, srsrc_reg, 4);
+        s.push_str(", ");
+        write_src_operand(&mut s, u16::from(soffset), None);
         if offen {
-            operands.push_str(" offen");
+            s.push_str(" offen");
         }
         if idxen {
-            operands.push_str(" idxen");
+            s.push_str(" idxen");
         }
         if inst_offset != 0 {
-            let _ = write!(operands, " offset:{inst_offset}");
+            s.push_str(" offset:");
+            push_u16(&mut s, inst_offset);
         }
         if glc {
-            operands.push_str(" glc");
+            s.push_str(" glc");
         }
         if slc {
-            operands.push_str(" slc");
+            s.push_str(" slc");
         }
         if dlc {
-            operands.push_str(" dlc");
+            s.push_str(" dlc");
         }
         if lds {
-            operands.push_str(" lds");
+            s.push_str(" lds");
         }
         if tfe {
-            operands.push_str(" tfe");
+            s.push_str(" tfe");
         }
-    }
+        s
+    };
 
     Rdna2Instruction {
         offset,
@@ -194,42 +199,48 @@ pub(super) fn decode_mtbuf(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instruc
     let vaddr = (w1 & 0xFF) as u8;
     let mnemonic = mtbuf_mnemonic(op);
 
-    let mut operands = String::new();
-    if !truncated {
+    let operands = if truncated {
+        String::new()
+    } else {
+        let mut s = String::with_capacity(52);
         let srsrc_reg = srsrc.saturating_mul(4);
-        let addr_str = if offen || idxen {
-            format!("v{vaddr}")
+        push_vgpr(&mut s, vdata);
+        s.push_str(", ");
+        if offen || idxen {
+            push_vgpr(&mut s, vaddr);
         } else {
-            "off".to_string()
-        };
-        let _ = write!(
-            operands,
-            "v{vdata}, {addr_str}, {}, {} format:{format}",
-            format_sgpr_range(srsrc_reg, 4),
-            format_src_operand(u16::from(soffset), None)
-        );
+            s.push_str("off");
+        }
+        s.push_str(", ");
+        write_sgpr_range(&mut s, srsrc_reg, 4);
+        s.push_str(", ");
+        write_src_operand(&mut s, u16::from(soffset), None);
+        s.push_str(" format:");
+        push_u8(&mut s, format);
         if offen {
-            operands.push_str(" offen");
+            s.push_str(" offen");
         }
         if idxen {
-            operands.push_str(" idxen");
+            s.push_str(" idxen");
         }
         if inst_offset != 0 {
-            let _ = write!(operands, " offset:{inst_offset}");
+            s.push_str(" offset:");
+            push_u16(&mut s, inst_offset);
         }
         if glc {
-            operands.push_str(" glc");
+            s.push_str(" glc");
         }
         if slc {
-            operands.push_str(" slc");
+            s.push_str(" slc");
         }
         if dlc {
-            operands.push_str(" dlc");
+            s.push_str(" dlc");
         }
         if tfe {
-            operands.push_str(" tfe");
+            s.push_str(" tfe");
         }
-    }
+        s
+    };
 
     Rdna2Instruction {
         offset,
@@ -298,49 +309,57 @@ pub(super) fn decode_mimg(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instruct
     let vdata = ((w1 >> 8) & 0xFF) as u8;
     let vaddr = (w1 & 0xFF) as u8;
 
-    let mut operands = String::new();
-    if !truncated {
+    let operands = if truncated {
+        String::new()
+    } else {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut s = String::with_capacity(52);
         let srsrc_reg = srsrc.saturating_mul(4);
         let is_bvh = matches!(op, 0xE6 | 0xE7);
         let srsrc_count = if r128 || is_bvh { 4 } else { 8 };
-        let _ = write!(
-            operands,
-            "v{vdata}, v{vaddr}, {}",
-            format_sgpr_range(srsrc_reg, srsrc_count)
-        );
+        push_vgpr(&mut s, vdata);
+        s.push_str(", ");
+        push_vgpr(&mut s, vaddr);
+        s.push_str(", ");
+        write_sgpr_range(&mut s, srsrc_reg, srsrc_count);
         if uses_sampler {
             let ssamp_reg = ssamp.saturating_mul(4);
-            let _ = write!(operands, ", {}", format_sgpr_range(ssamp_reg, 4));
+            s.push_str(", ");
+            write_sgpr_range(&mut s, ssamp_reg, 4);
         }
-        let _ = write!(operands, " dmask:{dmask:#x} dim:{dim}");
+        s.push_str(" dmask:0x");
+        s.push(HEX[(dmask & 0xF) as usize] as char);
+        s.push_str(" dim:");
+        s.push((b'0' + (dim & 0x7)) as char);
         if unrm {
-            operands.push_str(" unorm");
+            s.push_str(" unorm");
         }
         if glc {
-            operands.push_str(" glc");
+            s.push_str(" glc");
         }
         if slc {
-            operands.push_str(" slc");
+            s.push_str(" slc");
         }
         if dlc {
-            operands.push_str(" dlc");
+            s.push_str(" dlc");
         }
         if r128 {
-            operands.push_str(" r128");
+            s.push_str(" r128");
         }
         if a16 {
-            operands.push_str(" a16");
+            s.push_str(" a16");
         }
         if d16 {
-            operands.push_str(" d16");
+            s.push_str(" d16");
         }
         if lwe {
-            operands.push_str(" lwe");
+            s.push_str(" lwe");
         }
         if tfe {
-            operands.push_str(" tfe");
+            s.push_str(" tfe");
         }
-    }
+        s
+    };
 
     Rdna2Instruction {
         offset,
@@ -397,44 +416,55 @@ pub(super) fn decode_flat(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instruct
     let data = ((w1 >> 8) & 0xFF) as u8;
     let addr = (w1 & 0xFF) as u8;
 
-    let mut operands = String::new();
-    if !truncated {
+    let operands = if truncated {
+        String::new()
+    } else {
+        let mut s = String::with_capacity(36);
         let is_store = matches!(op, 0x18..=0x1F);
         let is_atomic = classify_buf_or_flat_atomic_op(op).is_some();
         if is_store {
-            let _ = write!(operands, "v{addr}, v{data}");
+            push_vgpr(&mut s, addr);
+            s.push_str(", ");
+            push_vgpr(&mut s, data);
         } else if is_atomic {
             if glc {
-                let _ = write!(operands, "v{vdst}, v{addr}, v{data}");
-            } else {
-                let _ = write!(operands, "v{addr}, v{data}");
+                push_vgpr(&mut s, vdst);
+                s.push_str(", ");
             }
+            push_vgpr(&mut s, addr);
+            s.push_str(", ");
+            push_vgpr(&mut s, data);
         } else {
-            let _ = write!(operands, "v{vdst}, v{addr}");
+            push_vgpr(&mut s, vdst);
+            s.push_str(", ");
+            push_vgpr(&mut s, addr);
         }
         if seg != 0 {
             if saddr == 0x7F {
-                operands.push_str(", off");
+                s.push_str(", off");
             } else {
-                let _ = write!(operands, ", {}", format_sdst_pair(saddr));
+                s.push_str(", ");
+                write_sdst_pair(&mut s, saddr);
             }
         }
         if inst_offset != 0 {
-            let _ = write!(operands, " offset:{inst_offset}");
+            s.push_str(" offset:");
+            push_i16(&mut s, inst_offset);
         }
         if glc {
-            operands.push_str(" glc");
+            s.push_str(" glc");
         }
         if slc {
-            operands.push_str(" slc");
+            s.push_str(" slc");
         }
         if dlc {
-            operands.push_str(" dlc");
+            s.push_str(" dlc");
         }
         if lds {
-            operands.push_str(" lds");
+            s.push_str(" lds");
         }
-    }
+        s
+    };
 
     Rdna2Instruction {
         offset,
@@ -476,52 +506,89 @@ pub(super) fn decode_ds(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instructio
     let data0 = ((w1 >> 8) & 0xFF) as u8;
     let addr = (w1 & 0xFF) as u8;
 
-    let mut operands = String::new();
-    if !truncated {
+    let operands = if truncated {
+        String::new()
+    } else {
+        let mut s = String::with_capacity(32);
         let offset16 = u16::from(offset0) | (u16::from(offset1) << 8);
         if matches!(op, 0x0E | 0x0F) {
-            let _ = write!(operands, "v{vdst}, v{addr}, v{data0}, v{data1}");
+            push_vgpr(&mut s, vdst);
+            s.push_str(", ");
+            push_vgpr(&mut s, addr);
+            s.push_str(", ");
+            push_vgpr(&mut s, data0);
+            s.push_str(", ");
+            push_vgpr(&mut s, data1);
             if offset0 != 0 {
-                let _ = write!(operands, " offset0:{offset0}");
+                s.push_str(" offset0:");
+                push_u8(&mut s, offset0);
             }
             if offset1 != 0 {
-                let _ = write!(operands, " offset1:{offset1}");
+                s.push_str(" offset1:");
+                push_u8(&mut s, offset1);
             }
         } else if matches!(op, 0x35 | 0x3D) {
-            let _ = write!(operands, "v{vdst}, v{addr}");
+            push_vgpr(&mut s, vdst);
+            s.push_str(", ");
+            push_vgpr(&mut s, addr);
             if offset16 != 0 {
-                let _ = write!(operands, " offset:0x{offset16:04x}");
+                s.push_str(" offset:");
+                push_hex_u16_04(&mut s, offset16);
             }
         } else if matches!(op, 0xB2 | 0xB3 | 0xB5 | 0xB6) {
-            let _ = write!(operands, "v{vdst}, v{addr}, v{data0}");
+            push_vgpr(&mut s, vdst);
+            s.push_str(", ");
+            push_vgpr(&mut s, addr);
+            s.push_str(", ");
+            push_vgpr(&mut s, data0);
             if offset16 != 0 {
-                let _ = write!(operands, " offset:{offset16}");
+                s.push_str(" offset:");
+                push_u16(&mut s, offset16);
             }
         } else if matches!(op, 0xDE | 0xDF) {
             let hi = data0.saturating_add(if op == 0xDE { 2 } else { 3 });
-            let _ = write!(operands, "v{addr}, v[{data0}:{hi}]");
+            push_vgpr(&mut s, addr);
+            s.push_str(", v[");
+            push_u8(&mut s, data0);
+            s.push(':');
+            push_u8(&mut s, hi);
+            s.push(']');
             if offset16 != 0 {
-                let _ = write!(operands, " offset:{offset16}");
+                s.push_str(" offset:");
+                push_u16(&mut s, offset16);
             }
         } else if matches!(op, 0xFE | 0xFF) {
             let hi = vdst.saturating_add(if op == 0xFE { 2 } else { 3 });
-            let _ = write!(operands, "v[{vdst}:{hi}], v{addr}");
+            s.push_str("v[");
+            push_u8(&mut s, vdst);
+            s.push(':');
+            push_u8(&mut s, hi);
+            s.push_str("], ");
+            push_vgpr(&mut s, addr);
             if offset16 != 0 {
-                let _ = write!(operands, " offset:{offset16}");
+                s.push_str(" offset:");
+                push_u16(&mut s, offset16);
             }
         } else {
-            let _ = write!(operands, "v{vdst}, v{addr}, v{data0}");
+            push_vgpr(&mut s, vdst);
+            s.push_str(", ");
+            push_vgpr(&mut s, addr);
+            s.push_str(", ");
+            push_vgpr(&mut s, data0);
             if offset0 != 0 {
-                let _ = write!(operands, " offset0:{offset0}");
+                s.push_str(" offset0:");
+                push_u8(&mut s, offset0);
             }
             if offset1 != 0 {
-                let _ = write!(operands, " offset1:{offset1}");
+                s.push_str(" offset1:");
+                push_u8(&mut s, offset1);
             }
         }
         if gds {
-            operands.push_str(" gds");
+            s.push_str(" gds");
         }
-    }
+        s
+    };
 
     Rdna2Instruction {
         offset,
