@@ -988,6 +988,84 @@ const char* kHeavyCompute = R"(
 }
 )";
 
+// ExecutorOptions::defer_readback_flush_batches (#663): while the pump holds the next batch, a
+// batch's read-back submit is merged into a later one (at most N in a row); the bytes are the ones
+// recorded at the read-back's stream position, never a later write's.
+void test_deferred_readback_flush() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    opts.defer_readback_flush_batches = 2;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    if (!ex) {
+        std::fprintf(stderr, "FAIL: deferred-flush NativeExecutor::create: %s\n", error.c_str());
+        ++g_failures;
+        return;
+    }
+    std::vector<uint8_t> mem(4096, 0xEE);
+    std::memset(mem.data(), 0, 16);
+    GuestMemory gm;
+    gm.base = mem.data();
+    gm.size = mem.size();
+    ex->attach_guest_memory(gm);
+    const uint8_t v1[4] = {1, 2, 3, 4}, v2[4] = {5, 6, 7, 8}, v3[4] = {9, 10, 11, 12};
+    auto batch = [&](const uint8_t* value, uint64_t dst) {
+        gpu::CommandEncoder enc;
+        if (value) enc.write_buffer(200, 0, value, 4);
+        emit(enc, GpuOpcode::ReadbackBuffer, bytes_of(rb_buffer(200, 0, 4, dst, 0)));
+        return enc;
+    };
+    gpu::CommandEncoder setup;
+    setup.create_buffer(200, GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+    run(*ex, setup);
+
+    // The next batch is queued: the read-back's submit waits, nothing is delivered yet.
+    ex->set_backlog(true);
+    run(*ex, batch(v1, 256));
+    ex->poll();
+    CHECK(ex->stats().readback_flushes_deferred == 1);
+    CHECK(ex->stats().early_readback_flushes == 0);
+    CHECK(u32_at(mem, 0) == 0 && mem[256] == 0xEE);
+    // A write in a later batch submits the deferred read-back first: it still reads v1.
+    run(*ex, batch(v2, 512));
+    CHECK(ex->stats().readback_flushes_forced == 1);
+    CHECK(ex->stats().early_readback_flushes == 1);
+    // Recording-only batches merge, up to the cap (2 in a row): the third submits all three.
+    run(*ex, batch(nullptr, 768));
+    run(*ex, batch(nullptr, 1024));
+    ex->wait_idle();
+    ex->poll();
+    const ExecutorStats& a = ex->stats();
+    CHECK(a.readback_flushes_deferred == 3);
+    CHECK(a.readback_flushes_forced == 1);
+    CHECK(a.early_readback_flushes == 2);
+    CHECK(a.early_flush_readbacks == 4);
+    CHECK(a.early_flushes_backlogged == 2);
+    CHECK(a.readbacks_delivered == 4);
+    CHECK(u32_at(mem, 0) == 4);
+    CHECK(std::memcmp(mem.data() + 256, v1, 4) == 0);
+    CHECK(std::memcmp(mem.data() + 512, v2, 4) == 0);
+    CHECK(std::memcmp(mem.data() + 768, v2, 4) == 0);
+    CHECK(std::memcmp(mem.data() + 1024, v2, 4) == 0);
+
+    // No backlog: submitted at the end of the batch, as before.
+    ex->set_backlog(false);
+    run(*ex, batch(v3, 1280));
+    CHECK(ex->stats().early_readback_flushes == 3);
+    // A deferred read-back is submitted by wait_idle (the pump's stop) too.
+    ex->set_backlog(true);
+    run(*ex, batch(nullptr, 1536));
+    CHECK(ex->stats().early_readback_flushes == 3);
+    ex->wait_idle();
+    ex->poll();
+    CHECK(ex->stats().early_readback_flushes == 4);
+    CHECK(u32_at(mem, 0) == 6);
+    CHECK(std::memcmp(mem.data() + 1280, v3, 4) == 0);
+    CHECK(std::memcmp(mem.data() + 1536, v3, 4) == 0);
+}
+
 // GPU pass timestamps feed a GpuTimeTable with the pipeline's shader hash as the key.
 void test_timers() {
     gpu::d3d12_guest::GpuTimeTable table;
@@ -2053,6 +2131,7 @@ int main() {
     test_reflection();
     CHECK(ex->stats().device_lost == 0);
     test_timers();
+    test_deferred_readback_flush();
     test_timer_split();
     test_blit();
     test_depth_texture_float_layout(*ex);

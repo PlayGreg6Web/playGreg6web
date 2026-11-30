@@ -240,6 +240,11 @@ void ReadbackGate::notify() {
     cv_.notify_one();
 }
 
+bool ReadbackGate::holding_signals() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !parked_.empty();
+}
+
 bool ReadbackGate::park(std::function<void()> release) {
     poll();  // signals already due go first (keeps the order)
     std::lock_guard<std::mutex> lock(mutex_);
@@ -278,6 +283,8 @@ size_t ReadbackGate::poll() {
                 }
                 break;
             }
+            count_work(Work::ReadbackSignalHoldUs,
+                       static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - p.at).count()));
             ready.push_back(std::move(p.release));
             parked_.pop_front();
         }

@@ -14,7 +14,8 @@
 // deadlocks behind a dead consumer.
 //
 // Executor requirements: uint32_t execute(const uint8_t*, size_t); bool poll() (false = window
-// closed); void wait_idle(). Optional: bool window_focused() const, forwarded to on_focus on change.
+// closed); void wait_idle(). Optional: bool window_focused() const, forwarded to on_focus on change;
+// void set_backlog(bool), told before each execute() whether another batch is already queued.
 #pragma once
 
 #include <algorithm>
@@ -59,6 +60,10 @@ template <class E, class = void>
 struct HasFocus : std::false_type {};
 template <class E>
 struct HasFocus<E, std::void_t<decltype(std::declval<const E&>().window_focused())>> : std::true_type {};
+template <class E, class = void>
+struct HasBacklog : std::false_type {};
+template <class E>
+struct HasBacklog<E, std::void_t<decltype(std::declval<E&>().set_backlog(true))>> : std::true_type {};
 }  // namespace live_pump_detail
 
 template <class Executor>
@@ -235,6 +240,7 @@ private:
 
         bool open = poll_once();  // initial window messages and focus
         std::vector<uint8_t> batch;
+        bool more_queued = false;
         while (open) {
             {
                 std::unique_lock<std::mutex> lock(mutex_);
@@ -247,12 +253,14 @@ private:
                 } else {
                     batch = std::move(queue_.front());
                     queue_.pop_front();
+                    more_queued = !queue_.empty();
                     queued_bytes_ -= batch.size();
                     busy_ = true;
                     room_cv_.notify_all();
                 }
             }
             if (!batch.empty()) {
+                if constexpr (live_pump_detail::HasBacklog<Executor>::value) exec->set_backlog(more_queued);
                 const uint32_t presents = exec->execute(batch.data(), batch.size());
                 {
                     std::lock_guard<std::mutex> lock(mutex_);

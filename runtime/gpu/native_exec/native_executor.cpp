@@ -551,6 +551,8 @@ struct NativeExecutor::Impl {
     bool negotiated_limits_applied = false;  // the device was created with the raised limits
     std::vector<Impl_ReadbackEntry> recorded_readbacks;  // recorded into the encoder being built
     bool readback_flush_wanted = false;
+    bool backlog = false;              // set_backlog: the pump holds another batch
+    uint32_t readback_flush_deferred = 0;  // batches in a row whose read-back submit was deferred
     uint64_t pending_maps = 0;  // read-back / timer map callbacks not delivered yet
     bool early_flushed = false;  // a read-back flush already submitted work of this frame
     std::unordered_map<uint32_t, uint64_t> compute_hash;  // GPU-time key of a compute pipeline
@@ -1631,6 +1633,7 @@ struct NativeExecutor::Impl {
         pass_cmds.clear();
         recorded_readbacks.clear();
         readback_flush_wanted = false;
+        readback_flush_deferred = 0;
         frame_target.reset();
         early_flushed = false;
         remap = RemapState{};
@@ -1823,6 +1826,10 @@ struct NativeExecutor::Impl {
                 ++stats.dropped_while_lost;
                 return false;
             }
+        }
+        if (readback_flush_deferred > 0 && readback_flush_wanted && readback_flush_hazard(p)) {
+            flush_readbacks_now();  // the deferred read-backs see the stream as it was at their position
+            ++stats.readback_flushes_forced;
         }
         journal_record(p);
         if (p.opcode == static_cast<uint16_t>(GpuOpcode::DestroyResource) && p.payload_bytes >= 4) journal_prune(read_payload<uint32_t>(p));
@@ -4870,11 +4877,66 @@ struct NativeExecutor::Impl {
         }
     }
 
+    // A packet that acts on the queue or the object tables at once, so a deferred read-back (and the
+    // recorded work before it) would observe it if it ran first: writes, destroys, a frame reset, and
+    // a create that replaces an id the recorded commands may resolve later. Pass commands only record.
+    bool readback_flush_hazard(const Packet& p) const {
+        switch (static_cast<GpuOpcode>(p.opcode)) {
+            case GpuOpcode::Nop:
+            case GpuOpcode::ClearColor:
+            case GpuOpcode::Present:
+            case GpuOpcode::Draw:
+            case GpuOpcode::DrawIndexed:
+            case GpuOpcode::DrawIndirect:
+            case GpuOpcode::DrawIndexedIndirect:
+            case GpuOpcode::DispatchCompute:
+            case GpuOpcode::DispatchIndirect:
+            case GpuOpcode::SetPipeline:
+            case GpuOpcode::SetComputePipeline:
+            case GpuOpcode::SetVertexBuffer:
+            case GpuOpcode::SetIndexBuffer:
+            case GpuOpcode::SetBindGroup:
+            case GpuOpcode::SetBindGroup2:
+            case GpuOpcode::BeginRenderPass:
+            case GpuOpcode::EndRenderPass:
+            case GpuOpcode::SetViewport:
+            case GpuOpcode::SetScissorRect:
+            case GpuOpcode::SetBlendConstant:
+            case GpuOpcode::SetStencilReference:
+            case GpuOpcode::ReadbackBuffer:
+            case GpuOpcode::ReadbackTexture:
+                return false;
+            case GpuOpcode::CreateBuffer:
+            case GpuOpcode::CreateShaderModule:
+            case GpuOpcode::CreateRenderPipeline:
+            case GpuOpcode::CreateTexture:
+            case GpuOpcode::CreateSampler:
+            case GpuOpcode::CreateBindGroup:
+            case GpuOpcode::CreateComputePipeline:
+            case GpuOpcode::CreateBindGroupLayout:
+            case GpuOpcode::CreatePipelineLayout:
+            case GpuOpcode::CreateRenderPipeline2:
+            case GpuOpcode::CreateComputePipeline2:
+            case GpuOpcode::CreateBindGroup2:
+            case GpuOpcode::CreateSampler2:
+            case GpuOpcode::CreateTexture2: {
+                if (p.payload_bytes < 4) return false;  // rejected by the handler
+                const uint32_t id = read_payload<uint32_t>(p);
+                return buffers.count(id) || textures.count(id) || samplers.count(id) || shaders.count(id) ||
+                       bgls.count(id) || pipeline_layouts.count(id) || render_pipelines.count(id) ||
+                       compute_pipelines.count(id) || bind_groups.count(id);
+            }
+            default:
+                return true;
+        }
+    }
+
     // _flushReadbacksNow: submits everything recorded up to the last read-back (no present, no frame
     // accounting) so the maps can start while the title waits on the fence that guards the read-back.
     // The commands after it stay queued for the frame.
     void flush_readbacks_now() {
         readback_flush_wanted = false;
+        readback_flush_deferred = 0;
         if (lost) return;
         size_t last = pass_cmds.size();
         for (size_t i = pass_cmds.size(); i-- > 0;) {
@@ -4901,9 +4963,14 @@ struct NativeExecutor::Impl {
         }
         e.end_active();
         timer_resolve(e);
+        const uint64_t ts = now_ns();
         wgpu::CommandBuffer cb = e.enc.Finish();
         queue.Submit(1, &cb);
+        stats.ns_flush_submit += now_ns() - ts;
         timer_collect(e);
+        stats.early_flush_readbacks += recorded_readbacks.size();
+        stats.early_flush_cmds += head.size();
+        if (backlog) ++stats.early_flushes_backlogged;
         start_recorded_readbacks(true);
         ++stats.early_readback_flushes;
         early_flushed = true;
@@ -4931,6 +4998,9 @@ struct NativeExecutor::Impl {
     }
 
     void present() {
+        // The frame's submit (or its drop) takes every recorded read-back with it.
+        readback_flush_wanted = false;
+        readback_flush_deferred = 0;
         const uint64_t ta = now_ns();
         const bool recovery_drop = drop_next_present;  // the frame under construction when the device was lost
         drop_next_present = false;
@@ -5346,7 +5416,16 @@ uint32_t NativeExecutor::execute(const uint8_t* data, size_t len) {
     if (r.truncated) ++s.stats.truncated_batches;
     if (s.lost) s.ensure_device();  // lost during this batch: rebuild before the read-back flush
     const uint64_t t1 = Impl::now_ns();
-    if (s.readback_flush_wanted) s.flush_readbacks_now();  // at the end of every batch, like the worker
+    if (s.readback_flush_wanted) {
+        // At the end of every batch, like the worker - unless the next batch is already queued: its
+        // submit then carries these read-backs too (bounded, so a busy stream still starts them).
+        if (s.backlog && s.readback_flush_deferred < s.options.defer_readback_flush_batches) {
+            ++s.readback_flush_deferred;
+            ++s.stats.readback_flushes_deferred;
+        } else {
+            s.flush_readbacks_now();
+        }
+    }
     const uint64_t t2 = Impl::now_ns();
     s.instance.ProcessEvents();
     if (s.lost) s.ensure_device();  // the loss callback arrives here
@@ -5356,6 +5435,8 @@ uint32_t NativeExecutor::execute(const uint8_t* data, size_t len) {
     s.stats.ns_process_events += t3 - t2;
     return static_cast<uint32_t>(s.stats.present_packets - presents_before);
 }
+
+void NativeExecutor::set_backlog(bool more_queued) { impl_->backlog = more_queued; }
 
 bool NativeExecutor::poll() {
     const uint64_t t0 = Impl::now_ns();
@@ -5441,6 +5522,7 @@ bool NativeExecutor::window_focused() const { return impl_->window && impl_->win
 
 void NativeExecutor::wait_idle() {
     Impl& s = *impl_;
+    if (s.readback_flush_wanted) s.flush_readbacks_now();  // a deferred read-back submit
     s.instance.WaitAny(s.queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly,
                                                    [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {}),
                        kWaitForever);
@@ -5556,6 +5638,11 @@ std::string NativeExecutor::stats_json() const {
     num("readbacks_failed", st.readbacks_failed);
     num("readback_bytes", st.readback_bytes);
     num("early_readback_flushes", st.early_readback_flushes);
+    num("early_flush_readbacks", st.early_flush_readbacks);
+    num("early_flush_cmds", st.early_flush_cmds);
+    num("early_flushes_backlogged", st.early_flushes_backlogged);
+    num("readback_flushes_deferred", st.readback_flushes_deferred);
+    num("readback_flushes_forced", st.readback_flushes_forced);
     num("v1_render_pipelines", st.v1_render_pipelines);
     num("v1_compute_pipelines", st.v1_compute_pipelines);
     num("v1_bind_groups", st.v1_bind_groups);
@@ -5608,6 +5695,7 @@ std::string NativeExecutor::stats_json() const {
     num("ns_execute", st.ns_execute);
     num("ns_process_events", st.ns_process_events);
     num("ns_flush_readbacks", st.ns_flush_readbacks);
+    num("ns_flush_submit", st.ns_flush_submit);
     num("ns_poll", st.ns_poll);
     num("ns_present_acquire", st.ns_present_acquire);
     num("ns_present_encode", st.ns_present_encode);

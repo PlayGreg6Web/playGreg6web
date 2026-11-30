@@ -317,10 +317,50 @@ void test_headless_live_executor() {
     CHECK(sh.first_bytes.size() == 20);
     for (size_t i = 0; i < sh.first_bytes.size(); ++i) CHECK(sh.first_bytes[i] == i);
 }
+
+// set_backlog: before each execute() the executor learns whether another batch is already queued.
+struct BacklogExecutor : FakeExecutor {
+    using FakeExecutor::FakeExecutor;
+    void set_backlog(bool more) {
+        std::lock_guard<std::mutex> lock(sh->m);
+        backlog->push_back(more);
+    }
+    std::vector<bool>* backlog = nullptr;
+};
+
+void test_backlog_hint() {
+    Shared sh;
+    sh.gate = false;
+    std::vector<bool> backlog;
+    LivePump<BacklogExecutor> pump;
+    std::string error;
+    CHECK(pump.start(
+        [&](std::string*) {
+            auto e = std::make_unique<BacklogExecutor>(&sh);
+            e->backlog = &backlog;
+            return e;
+        },
+        {}, {}, &error));
+    submit_byte(pump, 0, 1);
+    for (int i = 0; i < 1000; ++i) {  // the first batch is taken with nothing behind it
+        {
+            std::lock_guard<std::mutex> lock(sh.m);
+            if (!backlog.empty()) break;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    submit_byte(pump, 1, 1);
+    submit_byte(pump, 2, 1);
+    sh.gate = true;
+    pump.flush();
+    pump.stop();
+    CHECK((backlog == std::vector<bool>{false, true, false}));
+}
 }  // namespace
 
 int main() {
     test_order_and_threads();
+    test_backlog_hint();
     test_backpressure_blocks_and_counts();
     test_byte_bound_and_oversized_batch();
     test_close_unblocks_and_requests_shutdown();

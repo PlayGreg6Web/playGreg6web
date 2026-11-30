@@ -133,6 +133,9 @@ public:
     // and the caller signals now.
     bool park(std::function<void()> release);
 
+    // A queue signal is parked now (behind an outstanding read-back). Never blocks for long.
+    bool holding_signals() const;
+
     // Releases the parked signals whose read-backs completed (or logs diagnostic timeouts); returns
     // how many signals were released. Never blocks.
     size_t poll();

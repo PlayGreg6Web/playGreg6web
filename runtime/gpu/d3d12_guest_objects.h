@@ -1635,6 +1635,15 @@ enum class Work : size_t {
     ReadbacksCompleted,
     ReadbackSignalsHeld,
     ReadbackTimeouts,
+    // Read-backs by the guest call that requested them (#663: what triggers the executor's early
+    // read-back flushes), the total time queue signals stayed parked behind them (us), and fence
+    // waits (SetEventOnCompletion) that asked for a value while a signal was parked: the guest
+    // waiting on a read-back's fence before it landed.
+    ReadbacksFromCopyBufferRegion,
+    ReadbacksFromCopyResource,
+    ReadbacksFromCopyTextureRegion,
+    ReadbackSignalHoldUs,
+    ReadbackFenceWaitsWhileHeld,
     // G66 partly-held mip chains: sampled texture bindings emitted with their base mip level raised
     // to the first level the title holds (streamed in / mapped) or to the view's min-LOD clamp.
     MipClampedBinds,

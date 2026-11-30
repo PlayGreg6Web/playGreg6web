@@ -59,6 +59,8 @@
 //   --screenshot-at N[,N...]  with --window: save those present indices (0-based) as PNG; F12 saves the current frame
 //                to %LOCALAPPDATA%\playgta6\screenshots
 //   --present-mode auto|fifo|mailbox|immediate / --max-fps N (0 = off)  with --window: surface present mode, host-side cap
+//   --defer-readback-flush N  (with --window / --live-executor) merge up to N read-back submits in a row into the next
+//                        queued batch's (ExecutorOptions::defer_readback_flush_batches; 0 = submit after every batch)
 //   --overlay            (with --window) start with the on-screen stats overlay on (F3 toggles it, rebindable [hotkeys] overlay; gpu/native_exec/overlay_model.h)
 //   --show-target <selector>  (with --window) present a render target / texture instead of the swapchain image (read-only; Ctrl+F7 mip, Ctrl+F8 layer, Ctrl+F9/F10 target, rebindable in keymap.ini [hotkeys]; gpu/native_exec/show_target_model.h)
 //   --window-script <script>  (with --window) timed resize / minimize / restore / fullscreen / probe actions (gpu/native_exec/window_script.h)
@@ -257,6 +259,7 @@ struct Options {
     uint32_t window_width = 1280, window_height = 720;  // --window-size WxH
     playgta6::gpu::native_exec::PresentChoice present_mode = playgta6::gpu::native_exec::PresentChoice::Auto;  // --present-mode
     uint32_t max_fps = 0;           // --max-fps: host-side present cap (0 = off)
+    uint32_t defer_readback_flush = 0;  // --defer-readback-flush N
     std::vector<uint64_t> screenshot_at;  // --screenshot-at: present indices saved as PNG (F12 always works)
     bool host_input = false;        // --host-input: real XInput pad + keyboard (guest/host_input.h)
     std::string keymap_file;        // --keymap: key/mouse rebinding file for --host-input (guest/keymap.h)
@@ -378,6 +381,11 @@ bool parse(int argc, char** argv, Options& o) {
                 std::fprintf(stderr, "%s\n", err.c_str());
                 return false;
             }
+        } else if (a == "--defer-readback-flush" && i + 1 < argc) {
+            char* end = nullptr;
+            const unsigned long v = std::strtoul(argv[++i], &end, 10);
+            if (!end || *end || v > 1000) return false;
+            o.defer_readback_flush = static_cast<uint32_t>(v);
         } else if (a == "--max-fps" && i + 1 < argc) {
             char* end = nullptr;
             const unsigned long v = std::strtoul(argv[++i], &end, 10);
@@ -926,6 +934,7 @@ bool start_live_window() {
     options.show_target = g_options.show_target;
     options.overlay = g_options.overlay;
     options.max_fps = g_options.max_fps;
+    options.defer_readback_flush_batches = g_options.defer_readback_flush;
     options.screenshot_at = g_options.screenshot_at;
     // Persistent Dawn blob cache per title / Dawn build / adapter (repeat runs skip the DXC and driver
     // compiles), and pipelines compiled on Dawn's worker threads while the pump keeps consuming packets.

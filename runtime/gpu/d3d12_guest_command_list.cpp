@@ -66,6 +66,11 @@ const char* work_name(Work w) {
     case Work::ReadbacksCompleted: return "readbacks_completed";
     case Work::ReadbackSignalsHeld: return "readback_signals_held";
     case Work::ReadbackTimeouts: return "readback_timeouts";
+    case Work::ReadbacksFromCopyBufferRegion: return "readbacks_from_copy_buffer_region";
+    case Work::ReadbacksFromCopyResource: return "readbacks_from_copy_resource";
+    case Work::ReadbacksFromCopyTextureRegion: return "readbacks_from_copy_texture_region";
+    case Work::ReadbackSignalHoldUs: return "readback_signal_hold_us";
+    case Work::ReadbackFenceWaitsWhileHeld: return "readback_fence_waits_while_held";
     case Work::MipClampedBinds: return "mip_clamped_binds";
     case Work::StorageViewsDepthUntwinned: return "storage_views_depth_untwinned";
     case Work::DepthTwinBindings: return "depth_twin_bindings";
@@ -1441,6 +1446,7 @@ void CommandList::CopyBufferRegion(InterfaceArg<IResourceHost> dst_arg, uint64_t
         p.size = bytes;
         if (readback_target(dst->cpu_address() + dst_offset, bytes, &p.dst_addr, &p.done_addr)) {
             record_readback(GpuOpcode::ReadbackBuffer, &p, sizeof(p), src->id(), dst->cpu_address() + dst_offset, bytes);
+            count_work(Work::ReadbacksFromCopyBufferRegion);
         }
         return;
     }
@@ -1542,6 +1548,7 @@ void CommandList::CopyResource(InterfaceArg<IResourceHost> dst_arg, InterfaceArg
         p.size = bytes;
         if (readback_target(dst->cpu_address(), bytes, &p.dst_addr, &p.done_addr)) {
             record_readback(GpuOpcode::ReadbackBuffer, &p, sizeof(p), src->id(), dst->cpu_address(), bytes);
+            count_work(Work::ReadbacksFromCopyResource);
         }
         return;
     }
@@ -1861,6 +1868,7 @@ void CommandList::copy_texture_to_footprint(com::CallContext& ctx, const GuestTe
     const uint64_t va = buf->cpu_address() + start;
     if (readback_target(va, len, &p.dst_addr, &p.done_addr)) {
         record_readback(GpuOpcode::ReadbackTexture, &p, sizeof(p), tex->id(), va, len);
+        count_work(Work::ReadbacksFromCopyTextureRegion);
     }
 }
 
