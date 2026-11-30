@@ -31,7 +31,8 @@
 //                        into the boot report plus <report>.guest-profile.collapsed.txt (flamegraph.pl input); with
 //                        --live-executor / --window the executor's pump thread is sampled too (thread_id 4294901761)
 //   --profile-split-ms <ms>[,<ms>]  with --profile-guest: also write one collapsed file per time window
-//                        (<report>.guest-profile.<from>-<to>ms.collapsed.txt, split at these run times)
+//                        (<report>.guest-profile.<from>-<to>ms.collapsed.txt, the last one <from>-endms), split at these run
+//                        times in ms since launch (window = [from, to); the first starts at --profile-start-ms; at most 64 points)
 //   --no-present-pacing  presents do not wait for the 60 Hz vblank (benchmarks; gpu/present_pacing.h)
 //   --flush-full         CPU-visible buffer flush compares every buffer / uniform range at every
 //                        submission (the pre-#1963 behaviour; A/B runs)
@@ -170,6 +171,7 @@
 #include "gpu/native_exec/native_executor.h"
 #endif
 #include "guest/input_script.h"
+#include "guest/profile_windows.h"
 #include "guest/keymap.h"
 #include "guest/stop_message.h"
 #include "gpu/gpu_va_watch.h"
@@ -388,6 +390,7 @@ void usage() {
                  "                     [--cmdline <text>] [--survey] [--max-calls N] [--max-ms N]\n"
                  "                     [--watchdog-ms N] [--stack BYTES] [--host-stack-mb N]\n"
                  "                     [--report <file>] [--summary <file>] [--no-tls-callbacks]\n"
+                 "                     [--profile-guest[=hz]] [--profile-start-ms N] [--profile-split-ms <ms>[,<ms>]]\n"
                  "                     [--no-entry] [--quiet] [--no-fault-record] [--dump-on-fault] [--no-dump-guest-memory] [--watch-guest-va <addr>[:len]] [--probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG+OFF,MIN][:caller=ADDR]] [--probe-file FILE] [--probe-out FILE] [--hw-watch [name=]ADDR[,OFF...][:LEN]] [--hw-watch-out FILE] [--record-indirect-targets <file>] [--no-present-pacing] [--no-xmem-shared-pages] [--flush-full|--flush-crosscheck [n]]\n"
                  "                     [--gpu-capture <file> [--gpu-capture-frames N] [--gpu-capture-payloads]\n"
                  "                      [--gpu-capture-start-ms N | --gpu-capture-start-at-script]]\n"
@@ -498,15 +501,11 @@ bool parse(int argc, char** argv, Options& o) {
                 if (!parse_u64(a.substr(16).c_str(), o.profile_guest_hz) || o.profile_guest_hz == 0) return false;
             }
         } else if (a == "--profile-split-ms" && i + 1 < argc) {
-            const std::string list = argv[++i];
-            for (size_t at = 0; at <= list.size();) {
-                const size_t comma = std::min(list.find(',', at), list.size());
-                uint64_t ms = 0;
-                if (!parse_u64(list.substr(at, comma - at).c_str(), ms)) return false;
-                o.profile_split_ms.push_back(ms);
-                at = comma + 1;
+            if (!playgta6::guest::parse_profile_splits(argv[++i], o.profile_split_ms)) {
+                std::fprintf(stderr, "--profile-split-ms: <ms>[,<ms>] (at most %zu points)\n",
+                             playgta6::guest::kMaxProfileSplits);
+                return false;
             }
-            std::sort(o.profile_split_ms.begin(), o.profile_split_ms.end());
         } else if (a == "--no-present-pacing") {
             o.present_pacing = false;
         } else if (a == "--flush-full") {
@@ -1050,7 +1049,7 @@ struct GuestProfileThread {
 };
 std::map<uint32_t, GuestProfileThread> g_gp_threads;
 std::map<std::string, uint64_t> g_gp_collapsed;
-std::vector<std::map<std::string, uint64_t>> g_gp_window_collapsed;  // --profile-split-ms, one per window
+playgta6::guest::ProfileWindows g_gp_windows;  // --profile-split-ms, one collapsed map per window
 size_t g_gp_window = 0;
 uint64_t g_gp_dropped_stacks = 0;
 uint64_t g_gp_rounds = 0;
@@ -1143,13 +1142,7 @@ void gp_record(uint32_t thread_id, const CONTEXT& ctx, uint64_t top) {
     if (!outer_guest.empty()) {
         ++t.entry[outer_guest];
     }
-    if (!g_options.profile_split_ms.empty()) {
-        if (g_gp_window_collapsed.size() <= g_options.profile_split_ms.size()) {
-            g_gp_window_collapsed.resize(g_options.profile_split_ms.size() + 1);
-        }
-        auto& window = g_gp_window_collapsed[g_gp_window];
-        if (window.size() < kGpMaxCollapsedKeys || window.count(stack) != 0) ++window[stack];
-    }
+    g_gp_windows.add(g_gp_window, stack);
     auto it = g_gp_collapsed.find(stack);
     if (it != g_gp_collapsed.end()) {
         ++it->second;
@@ -1217,17 +1210,17 @@ void gp_finish() {
     }
     const std::string path = g_options.report + ".guest-profile.collapsed.txt";
     write_text(path, collapsed);
-    for (size_t w = 0; w < g_gp_window_collapsed.size(); ++w) {
-        const uint64_t from = w == 0 ? g_options.profile_start_ms : g_options.profile_split_ms[w - 1];
-        const std::string to = w < g_options.profile_split_ms.size() ? std::to_string(g_options.profile_split_ms[w]) : "end";
-        std::string text;
-        for (const auto& [stack, n] : g_gp_window_collapsed[w]) text += stack + " " + std::to_string(n) + "\n";
-        write_text(g_options.report + ".guest-profile." + std::to_string(from) + "-" + to + "ms.collapsed.txt", text);
+    for (size_t w = 0; w < g_gp_windows.size(); ++w) {
+        write_text(g_options.report + ".guest-profile." +
+                       playgta6::guest::profile_window_label(g_options.profile_split_ms, g_options.profile_start_ms, w) +
+                       ".collapsed.txt",
+                   g_gp_windows.text(w));
     }
     std::fprintf(stderr, "[harness] guest profile: %" PRIu64 " samples, collapsed stacks in %s\n", total, path.c_str());
 }
 
 void profile_loop(uint64_t interval_us, uint64_t start_ms) {
+    g_gp_windows.configure(g_options.profile_split_ms.size(), kGpMaxCollapsedKeys);
     const auto begin = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point sampling_begin{};
     while (!g_profile_stop.load(std::memory_order_relaxed)) {
@@ -1242,9 +1235,7 @@ void profile_loop(uint64_t interval_us, uint64_t start_ms) {
         }
         const auto run_ms = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count());
-        g_gp_window = static_cast<size_t>(
-            std::upper_bound(g_options.profile_split_ms.begin(), g_options.profile_split_ms.end(), run_ms) -
-            g_options.profile_split_ms.begin());
+        g_gp_window = playgta6::guest::profile_window_index(g_options.profile_split_ms, run_ms);
         for (const SampledThread& t : threads) {
             if (SuspendThread(t.handle) == static_cast<DWORD>(-1)) {
                 continue;

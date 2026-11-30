@@ -192,5 +192,5 @@ phase's (and each 5 s window's) mean frame into the present thread's CPU (guest 
 its blocked spans (guest waits, condvars, contended locks, sleeps, frame events, pacer, executor backpressure), process CPU,
 executor time (split by phase, #2347, with per-command timers by kind, #2406) and upload / shadow-compare volume; `live_pump` adds the executor queue's totals; the report's top-K tables list the worst drops and fallbacks (#2493).
 `--profile-guest[=hz]` adds a sampling profiler (per-thread flat and inclusive counts in `guest_profile`, collapsed
-stacks for flamegraph tools; #1967); `--gpu-error-scopes` attributes Dawn errors (#1956); `streaming_drain` shows
+stacks for flamegraph tools; #1967; `--profile-split-ms 30000,60000` also writes one collapsed file per run-time window, `<report>.guest-profile.<from>-<to>ms.collapsed.txt`, max 64 split points); `--gpu-error-scopes` attributes Dawn errors (#1956); `streaming_drain` shows
 what the title's drain-all-streaming loop waits on (#1966); recomp `--timings` gives per-phase discovery times (#1971).
