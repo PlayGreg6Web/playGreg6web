@@ -539,6 +539,7 @@ pub(super) fn plan_program(
     let mut frag_attr_interp: BTreeMap<u8, FragAttrInterp> = BTreeMap::new();
     let mut frag_attr_f16_high_channels: BTreeSet<(u8, u8)> = BTreeSet::new();
     let mut vs_param_set: BTreeSet<u8> = BTreeSet::new();
+    let mut has_param15_export = false;
     let mut ps_mrt_set: BTreeSet<u8> = BTreeSet::new();
     let mut ps_exports_depth = false;
 
@@ -1854,6 +1855,7 @@ pub(super) fn plan_program(
                     Rdna2ExportTarget::Param(n) if stage == ShaderStage::Vertex || is_mesh => {
                         // Reserve @builtin(position) + up to 15 param locations.
                         vs_param_set.insert(*n % MAX_INTER_STAGE_LOCATIONS);
+                        has_param15_export |= *n == MAX_INTER_STAGE_LOCATIONS;
                     }
                     Rdna2ExportTarget::Mrt(n) if stage == ShaderStage::Fragment => {
                         if *n < MAX_WEBGPU_MRTS {
@@ -2208,6 +2210,12 @@ pub(super) fn plan_program(
             if extra < MAX_INTER_STAGE_LOCATIONS {
                 vs_param_set.insert(extra);
             }
+        }
+        // Preserve the legacy modulo outputs, and additionally retain PARAM15's
+        // actual value for FSSM remapping when the interface has a spare slot.
+        // Mesh output storage/layout and saturated interfaces stay unchanged.
+        if has_param15_export && vs_param_set.len() < usize::from(MAX_INTER_STAGE_LOCATIONS) {
+            vs_param_set.insert(MAX_INTER_STAGE_LOCATIONS);
         }
     }
     let ps_mrt_types: BTreeMap<u8, MrtOutputType> = if stage == ShaderStage::Fragment {

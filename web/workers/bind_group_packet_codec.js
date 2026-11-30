@@ -62,6 +62,11 @@
     './bind_group_layout_guards.js'
   );
 
+  const fastpath = resolveSiblingModule(
+    'PlayGta6BindGroupV2Fastpath',
+    './bind_group_v2_fastpath.js'
+  );
+
   function getLayoutGuards() {
     if (layoutGuards) return layoutGuards;
     if (typeof globalThis !== 'undefined' && globalThis.PlayGta6BindGroupLayoutGuards) {
@@ -108,6 +113,7 @@
   } = enums;
 
   const {
+    createMonomorphicTextureViewDesc,
     decodeSetBindGroup2Packet,
     decodeSampler2Packet,
     decodeTextureViewDesc,
@@ -117,6 +123,148 @@
     dynamicOffsetIndicesForLayoutEntries,
     buildTextureViewKey,
   } = passCodec;
+
+  const readU64Offset =
+    fastpath && typeof fastpath.readU64Offset === 'function'
+      ? fastpath.readU64Offset
+      : (view, offset) => {
+          const lo = view.getUint32(offset, true);
+          const hi = view.getUint32(offset + 4, true);
+          return hi === 0 ? lo : lo + hi * 4294967296;
+        };
+
+  const readU64SizeClamped =
+    fastpath && typeof fastpath.readU64SizeClamped === 'function'
+      ? fastpath.readU64SizeClamped
+      : (view, offset) => {
+          const lo = view.getUint32(offset, true);
+          const hi = view.getUint32(offset + 4, true);
+          if (hi === 0) return lo;
+          if (hi > 0x1fffff || (hi === 0x1fffff && lo === 0xffffffff)) return 0;
+          return lo + hi * 4294967296;
+        };
+
+  const internTextureViewDesc =
+    fastpath && typeof fastpath.internTextureViewDesc === 'function'
+      ? fastpath.internTextureViewDesc
+      : (vd) => (vd ? { ...vd } : EMPTY_TEXTURE_VIEW_DESC);
+
+  const cloneCleanViewDesc =
+    fastpath && typeof fastpath.cloneCleanViewDesc === 'function'
+      ? fastpath.cloneCleanViewDesc
+      : (vd) => (vd ? { ...vd } : {});
+
+  const createBindGroupDescEntry =
+    fastpath && typeof fastpath.createBindGroupDescEntry === 'function'
+      ? fastpath.createBindGroupDescEntry
+      : (binding, kind, resource, isDummy) => ({ binding, kind, resource, isDummy });
+
+  const BindGroupEntryPoolCtor =
+    fastpath && typeof fastpath.BindGroupEntryPool === 'function'
+      ? fastpath.BindGroupEntryPool
+      : null;
+
+  const getCachedDeviceBufferLimits =
+    fastpath && typeof fastpath.getCachedDeviceBufferLimits === 'function'
+      ? (handler) =>
+          fastpath.getCachedDeviceBufferLimits(
+            handler,
+            DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT,
+            DEFAULT_MIN_STORAGE_BUFFER_OFFSET_ALIGNMENT,
+            DEFAULT_MAX_UNIFORM_BUFFER_BINDING_SIZE,
+            DEFAULT_MAX_STORAGE_BUFFER_BINDING_SIZE
+          )
+      : (handler) => ({
+          minUniformAlign: getDeviceLimit(
+            handler.device,
+            'minUniformBufferOffsetAlignment',
+            DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT
+          ),
+          minStorageAlign: getDeviceLimit(
+            handler.device,
+            'minStorageBufferOffsetAlignment',
+            DEFAULT_MIN_STORAGE_BUFFER_OFFSET_ALIGNMENT
+          ),
+          explicitUniformAlign:
+            handler.device &&
+            handler.device.limits &&
+            typeof handler.device.limits.minUniformBufferOffsetAlignment === 'number' &&
+            handler.device.limits.minUniformBufferOffsetAlignment > 1
+              ? Math.floor(handler.device.limits.minUniformBufferOffsetAlignment)
+              : 0,
+          explicitStorageAlign:
+            handler.device &&
+            handler.device.limits &&
+            typeof handler.device.limits.minStorageBufferOffsetAlignment === 'number' &&
+            handler.device.limits.minStorageBufferOffsetAlignment > 1
+              ? Math.floor(handler.device.limits.minStorageBufferOffsetAlignment)
+              : 0,
+          maxUniformBindingSize: getDeviceLimit(
+            handler.device,
+            'maxUniformBufferBindingSize',
+            DEFAULT_MAX_UNIFORM_BUFFER_BINDING_SIZE
+          ),
+          maxStorageBindingSize: getDeviceLimit(
+            handler.device,
+            'maxStorageBufferBindingSize',
+            DEFAULT_MAX_STORAGE_BUFFER_BINDING_SIZE
+          ),
+        });
+
+  const extractStorageDummySlotOrdinal =
+    fastpath && typeof fastpath.extractStorageDummySlotOrdinal === 'function'
+      ? fastpath.extractStorageDummySlotOrdinal
+      : (ownerKey) => {
+          if (typeof ownerKey === 'number') return ownerKey >= 0 ? Math.floor(ownerKey) : 0;
+          if (typeof ownerKey === 'string' && ownerKey.length > 0) {
+            const idx = ownerKey.lastIndexOf(':');
+            return idx >= 0 ? ownerKey.slice(idx + 1) : ownerKey;
+          }
+          return 0;
+        };
+
+  const destroyDummyEntry =
+    fastpath && typeof fastpath.destroyDummyEntry === 'function'
+      ? fastpath.destroyDummyEntry
+      : (entry) => {
+          if (!entry || typeof entry !== 'object') return false;
+          if (entry.texture && typeof entry.texture.destroy === 'function') {
+            try {
+              entry.texture.destroy();
+            } catch (_) {}
+          }
+          if (entry.buffer && typeof entry.buffer.destroy === 'function') {
+            try {
+              entry.buffer.destroy();
+            } catch (_) {}
+          }
+          return true;
+        };
+
+  function copyViewDescWithOverrides(base, overrides) {
+    const out = {};
+    if (base && typeof base === 'object') {
+      if (typeof base.format === 'string' && base.format !== 'undefined') out.format = base.format;
+      if (typeof base.dimension === 'string' && base.dimension !== 'undefined') {
+        out.dimension = base.dimension;
+      }
+      if (typeof base.aspect === 'string' && base.aspect !== 'undefined') out.aspect = base.aspect;
+      if (typeof base.baseMipLevel === 'number') out.baseMipLevel = base.baseMipLevel;
+      if (typeof base.mipLevelCount === 'number') out.mipLevelCount = base.mipLevelCount;
+      if (typeof base.baseArrayLayer === 'number') out.baseArrayLayer = base.baseArrayLayer;
+      if (typeof base.arrayLayerCount === 'number') out.arrayLayerCount = base.arrayLayerCount;
+    }
+    if (overrides) {
+      if (overrides.format !== undefined) out.format = overrides.format;
+      if (overrides.dimension !== undefined) out.dimension = overrides.dimension;
+      if (overrides.aspect !== undefined) out.aspect = overrides.aspect;
+      if (overrides.baseMipLevel !== undefined) out.baseMipLevel = overrides.baseMipLevel;
+      if (overrides.mipLevelCount !== undefined) out.mipLevelCount = overrides.mipLevelCount;
+      if (overrides.baseArrayLayer !== undefined) out.baseArrayLayer = overrides.baseArrayLayer;
+      if (overrides.arrayLayerCount !== undefined) out.arrayLayerCount = overrides.arrayLayerCount;
+    }
+    return out;
+  }
 
   const CREATE_BIND_GROUP_LAYOUT_HEADER_BYTES = 24;
   const CREATE_BIND_GROUP_LAYOUT_ENTRY_BYTES = 24;
@@ -436,6 +584,9 @@
   }
 
   function invalidateRemappedBindGroupsForPipeline(handler, pipelineId, isCompute) {
+    if (handler._remapFastIndex) {
+      handler._remapFastIndex.deletePipeline(Boolean(isCompute), pipelineId);
+    }
     if (handler.remappedBindGroups.size === 0) return;
     const pipelineKey = `${isCompute ? 'c' : 'r'}:${pipelineId}`;
     const keys = handler._remappedBgByPipelineKey.get(pipelineKey);
@@ -453,10 +604,12 @@
     const keys = handler._remappedBgByBindGroupId.get(bindGroupId);
     if (!keys) return;
     handler._remappedBgByBindGroupId.delete(bindGroupId);
+    const fastIdx = handler._remapFastIndex || null;
     for (const key of keys) {
       if (handler._lastRemappedBgKey === key) handler._lastRemappedBgKey = null;
       handler.remappedBindGroups.delete(key);
       handler._removeRemappedBgFromPipelineIndex(key);
+      if (fastIdx) fastIdx.deleteByCacheKey(key);
     }
   }
 
@@ -478,12 +631,30 @@
     if (!existed) {
       handler._addRemappedBgIndexes(cacheKey, pipelineKey, bindGroupId);
     }
+    const fastIdx = handler._remapFastIndex || null;
+    if (fastIdx && typeof cacheKey === 'string' && cacheKey.indexOf('@') < 0) {
+      const c0 = cacheKey.charCodeAt(0);
+      if ((c0 === 114 || c0 === 99) && cacheKey.charCodeAt(1) === 58) {
+        const secondColon = cacheKey.indexOf(':', 2);
+        if (secondColon > 2) {
+          const pId = Number(cacheKey.slice(2, secondColon));
+          const bId =
+            typeof bindGroupId === 'number'
+              ? bindGroupId
+              : Number(cacheKey.slice(secondColon + 1));
+          if (Number.isFinite(pId) && Number.isFinite(bId)) {
+            fastIdx.set(c0 === 99, pId, bId, bindGroup, cacheKey);
+          }
+        }
+      }
+    }
     while (handler.remappedBindGroups.size > handler.remappedBindGroupCacheLimit) {
       const oldest = handler.remappedBindGroups.keys().next().value;
       if (handler._lastRemappedBgKey === oldest) handler._lastRemappedBgKey = null;
       handler.remappedBindGroups.delete(oldest);
       handler._removeRemappedBgFromBindGroupIndex(oldest);
       handler._removeRemappedBgFromPipelineIndex(oldest);
+      if (fastIdx) fastIdx.deleteByCacheKey(oldest);
       handler.telemetry.remappedBindGroupEvictions += 1;
     }
   }
@@ -903,6 +1074,9 @@
       sequentialBindings,
       dynamicOffsetIndices: dynamicOffsetIndicesForLayoutEntries(entries),
     });
+    if (handler._v2BindGroupDedupCache) {
+      handler._v2BindGroupDedupCache.invalidateResource(id);
+    }
     if (hasBindingArrays) handler.telemetry.bindingArrayLayouts += 1;
     return true;
   }
@@ -1285,6 +1459,40 @@
     const isLiveDesc =
       effectiveBgId === 0 ||
       (bindGroupDesc && handler.bindGroupDescriptors.get(effectiveBgId) === bindGroupDesc);
+
+    // #2419: Zero-string-alloc 2-level integer Map<pipelineId, Map<bindGroupId, entry>> hit path
+    // for zero-dynamic-offset auto-layout bind groups.
+    if (isLiveDesc && dynKey.length === 0 && handler._remapFastIndex) {
+      const fastHit = handler._remapFastIndex.get(Boolean(isCompute), pipelineId, effectiveBgId);
+      if (fastHit !== undefined) {
+        const cached = fastHit.value;
+        const storedKey = fastHit.cacheKey;
+        if (handler._lastRemappedBgKey !== storedKey && handler.remappedBindGroups.has(storedKey)) {
+          handler.remappedBindGroups.delete(storedKey);
+          handler.remappedBindGroups.set(storedKey, cached);
+          handler._lastRemappedBgKey = storedKey;
+        }
+        if (cached === OVER_LIMIT_REMAP_SENTINEL) {
+          if (handler.telemetry) {
+            handler.telemetry.remapOverLimitSkips =
+              (handler.telemetry.remapOverLimitSkips || 0) + 1;
+          }
+          if (out) {
+            out.status = 'over_limit';
+            out.bindGroup = null;
+            return out;
+          }
+          return { status: 'over_limit', bindGroup: null };
+        }
+        if (out) {
+          out.status = cached ? 'ok' : 'empty';
+          out.bindGroup = cached || null;
+          return out;
+        }
+        return cached ? { status: 'ok', bindGroup: cached } : { status: 'empty', bindGroup: null };
+      }
+    }
+
     const pipelineKey = `${isCompute ? 'c' : 'r'}:${pipelineId}`;
     const cacheKey =
       dynKey.length > 0
@@ -1386,19 +1594,45 @@
 
     handler._remapLastUsedDummy = false;
     handler._remapLastUsedZeroPad = false;
-    const entries = new Array(wgslBindings.length);
-    for (let i = 0; i < wgslBindings.length; i += 1) {
-      const b = wgslBindings[i];
-      entries[i] = {
-        binding: b.binding,
-        resource: handler._remapPickResourceForBinding(
+    const entryPool =
+      handler._remapEntryPool ||
+      (BindGroupEntryPoolCtor ? (handler._remapEntryPool = new BindGroupEntryPoolCtor()) : null);
+    let pooledBatch = null;
+    let entries;
+    let createDesc;
+    if (entryPool) {
+      pooledBatch = entryPool.acquire(wgslBindings.length);
+      entries = pooledBatch.entries;
+      createDesc = pooledBatch.desc;
+      createDesc.layout = autoBgl;
+      for (let i = 0; i < wgslBindings.length; i += 1) {
+        const b = wgslBindings[i];
+        const slot = entries[i];
+        slot.binding = b.binding;
+        slot.resource = handler._remapPickResourceForBinding(
           b,
           available,
           usedIndices,
           dynOffsets,
           effectiveBgId
-        ),
-      };
+        );
+      }
+    } else {
+      entries = new Array(wgslBindings.length);
+      for (let i = 0; i < wgslBindings.length; i += 1) {
+        const b = wgslBindings[i];
+        entries[i] = {
+          binding: b.binding,
+          resource: handler._remapPickResourceForBinding(
+            b,
+            available,
+            usedIndices,
+            dynOffsets,
+            effectiveBgId
+          ),
+        };
+      }
+      createDesc = { layout: autoBgl, entries };
     }
     usedIndices.clear();
     let usedDummy = Boolean(handler._remapLastUsedDummy);
@@ -1406,7 +1640,7 @@
 
     let remapped = null;
     try {
-      remapped = handler.device.createBindGroup({ layout: autoBgl, entries });
+      remapped = handler.device.createBindGroup(createDesc);
     } catch (err) {
       handler.telemetry.bindGroupValidationFallbacks += 1;
       usedDummy = true;
@@ -1433,7 +1667,7 @@
           }
           fallbackEntries[i] = {
             binding: b.binding,
-            resource: handler._dummyResource(synthLayoutEntryForWgslBinding(b)),
+            resource: handler._dummyResource(synthLayoutEntryForWgslBinding(b), b.binding),
           };
         }
         remapped = handler.device.createBindGroup({ layout: autoBgl, entries: fallbackEntries });
@@ -1447,6 +1681,10 @@
           `auto-layout remap: pipeline ${pipelineKey} bind group ${effectiveBgId} dummy fallback failed (${err2Detail})`
         );
         remapped = null;
+      }
+    } finally {
+      if (pooledBatch && entryPool) {
+        entryPool.release(pooledBatch, remapped);
       }
     }
 
@@ -1509,28 +1747,14 @@
           ? rawMinBinding
           : Math.ceil(rawMinBinding / 4) * 4
         : 0;
+    const cachedLimits = getCachedDeviceBufferLimits(handler);
     const maxBindingSize = isUniform
-      ? getDeviceLimit(
-          handler.device,
-          'maxUniformBufferBindingSize',
-          DEFAULT_MAX_UNIFORM_BUFFER_BINDING_SIZE
-        )
-      : getDeviceLimit(
-          handler.device,
-          'maxStorageBufferBindingSize',
-          DEFAULT_MAX_STORAGE_BUFFER_BINDING_SIZE
-        );
+      ? cachedLimits.maxUniformBindingSize
+      : cachedLimits.maxStorageBindingSize;
     const effectiveOffset = (Number(base.offset) || 0) + (dyn > 0 ? dyn : 0);
-    const explicitAlignKey = isUniform
-      ? 'minUniformBufferOffsetAlignment'
-      : 'minStorageBufferOffsetAlignment';
-    const explicitAlign =
-      handler.device &&
-      handler.device.limits &&
-      typeof handler.device.limits[explicitAlignKey] === 'number' &&
-      handler.device.limits[explicitAlignKey] > 1
-        ? Math.floor(handler.device.limits[explicitAlignKey])
-        : 0;
+    const explicitAlign = isUniform
+      ? cachedLimits.explicitUniformAlign
+      : cachedLimits.explicitStorageAlign;
     if (effectiveOffset > 0 && explicitAlign > 1 && effectiveOffset % explicitAlign !== 0) {
       handler.telemetry.dynamicOffsetClamps += 1;
       handler._recordTelemetryWarningOnce(
@@ -1848,10 +2072,26 @@
       guards.recordViewDimUnfixable(handler.telemetry, rejectedUnfixableViewDimKind);
     }
     handler._remapLastUsedDummy = true;
-    return handler._dummyResource(synthLayoutEntryForWgslBinding(b));
+    return handler._dummyResource(synthLayoutEntryForWgslBinding(b), b.binding);
   }
 
   // ---- Dummy / fallback resource synthesis ----
+
+  const DEFAULT_MAX_DUMMIES = 2048;
+
+  function evictOldestDummyIfFull(handler) {
+    const maxDummies =
+      Number.isInteger(handler._maxDummies) && handler._maxDummies > 0
+        ? handler._maxDummies
+        : DEFAULT_MAX_DUMMIES;
+    while (handler.dummies.size >= maxDummies) {
+      const oldestKey = handler.dummies.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldestEntry = handler.dummies.get(oldestKey);
+      handler.dummies.delete(oldestKey);
+      destroyDummyEntry(oldestEntry);
+    }
+  }
 
   function dummyResource(handler, layoutEntry, ownerKey = '') {
     if (layoutEntry.buffer) {
@@ -1864,39 +2104,39 @@
       const bufType = layoutEntry.buffer.type || 'uniform';
       const isUniform = bufType === 'uniform';
       const isWritableStorage = bufType === 'storage';
+      const cachedLimits = getCachedDeviceBufferLimits(handler);
       const maxBindingSize = isUniform
-        ? getDeviceLimit(
-            handler.device,
-            'maxUniformBufferBindingSize',
-            DEFAULT_MAX_UNIFORM_BUFFER_BINDING_SIZE
-          )
-        : getDeviceLimit(
-            handler.device,
-            'maxStorageBufferBindingSize',
-            DEFAULT_MAX_STORAGE_BUFFER_BINDING_SIZE
-          );
+        ? cachedLimits.maxUniformBindingSize
+        : cachedLimits.maxStorageBindingSize;
       const size = Math.min(maxBindingSize, Math.max(256, Math.ceil(rawMin / 4) * 4));
       // #1977/#1892 parity: split writable 'storage' dummy buffers from read-only/uniform dummy
       // buffers so null RT arena slots (17..19) or SM 6.6 UAVs never alias read-only/uniform
       // bindings in the same pass (which Dawn rejects as a buffer usage-scope conflict).
       const accessTag = isWritableStorage ? 'rw' : 'ro';
       const key = `buffer:${accessTag}:${size}`;
-      if (!handler.dummies.has(key)) {
-        handler.dummies.set(
-          key,
-          handler.device.createBuffer({ size, usage: GPU_BUFFER_USAGE_UNIFORM_STORAGE_COPY_DST })
-        );
+      let entry = handler.dummies.get(key);
+      if (!entry) {
+        evictOldestDummyIfFull(handler);
+        const buffer = handler.device.createBuffer({
+          size,
+          usage: GPU_BUFFER_USAGE_UNIFORM_STORAGE_COPY_DST,
+        });
+        entry = { buffer };
+        handler.dummies.set(key, entry);
       }
-      return { buffer: handler.dummies.get(key) };
+      return { buffer: entry.buffer };
     }
     if (layoutEntry.sampler) {
       const samplerType = layoutEntry.sampler.type || 'filtering';
       const key = `sampler:${samplerType}`;
-      if (!handler.dummies.has(key)) {
+      let entry = handler.dummies.get(key);
+      if (!entry) {
+        evictOldestDummyIfFull(handler);
         const desc = samplerType === 'comparison' ? { compare: 'always' } : {};
-        handler.dummies.set(key, handler.device.createSampler(desc));
+        entry = { sampler: handler.device.createSampler(desc) };
+        handler.dummies.set(key, entry);
       }
-      return handler.dummies.get(key);
+      return entry.sampler;
     }
     const tex = layoutEntry.texture || layoutEntry.storageTexture;
     let viewDimension = (tex && tex.viewDimension) || '2d';
@@ -1928,17 +2168,16 @@
         format = 'rgba8unorm';
       }
     }
-    // #1953/#1977/#1892 parity: give distinct storageTexture bindings separate dummy GPUTextures
-    // keyed by ownerKey (layoutId:binding) so 2+ null UAVs never trigger Dawn's "writable storage
-    // texture used twice" validation error.
+    // #1953/#1977/#1892/#2419: key storageTexture dummies by (format, viewDimension, slotOrdinal)
+    // instead of `${layoutId}:${effectiveBinding}` so distinct layouts share bounded dummy UAV
+    // textures without unbounded VRAM growth, while distinct slots in a pass never alias.
     const isStorage = Boolean(layoutEntry.storageTexture);
-    const storageSlotSuffix = isStorage && ownerKey ? `:${ownerKey}` : '';
-    const key = `texture:${format}:${viewDimension}:${multisampled}:${isStorage}${storageSlotSuffix}`;
-    if (!handler.dummies.has(key)) {
-      if (handler.dummies.size >= 2048) {
-        const oldestKey = handler.dummies.keys().next().value;
-        handler.dummies.delete(oldestKey);
-      }
+    const key = isStorage
+      ? `texture:${format}:${viewDimension}:${multisampled}:true:${extractStorageDummySlotOrdinal(ownerKey)}`
+      : `texture:${format}:${viewDimension}:${multisampled}:false`;
+    let entry = handler.dummies.get(key);
+    if (!entry) {
+      evictOldestDummyIfFull(handler);
       const layers = viewDimension === 'cube' || viewDimension === 'cube-array' ? 6 : 1;
       const requestedDim = viewDimension === '1d' ? '1d' : viewDimension === '3d' ? '3d' : '2d';
       const effectiveSampleCount = multisampled && requestedDim === '2d' && layers === 1 ? 4 : 1;
@@ -1962,9 +2201,11 @@
           : actualDummyDim === '1d' && viewDimension !== '1d'
             ? '1d'
             : viewDimension;
-      handler.dummies.set(key, texture.createView({ dimension: effectiveViewDim }));
+      const view = texture.createView({ dimension: effectiveViewDim });
+      entry = { view, texture };
+      handler.dummies.set(key, entry);
     }
-    return handler.dummies.get(key);
+    return entry.view;
   }
 
   function fallbackResourceForLayoutEntry(
@@ -1995,17 +2236,13 @@
           const slot = le.binding + ai;
           fallbackEntries.push({
             binding: slot,
-            resource: handler._fallbackResourceForLayoutEntry(le, false, `${layoutId}:${slot}`),
+            resource: handler._fallbackResourceForLayoutEntry(le, false, slot),
           });
         }
       } else {
         fallbackEntries.push({
           binding: le.binding,
-          resource: handler._fallbackResourceForLayoutEntry(
-            le,
-            false,
-            `${layoutId}:${le.binding}`
-          ),
+          resource: handler._fallbackResourceForLayoutEntry(le, false, le.binding),
         });
       }
     }
@@ -2238,15 +2475,39 @@
         : null;
     const seenBindings = handler._scratchSeenBindings;
     seenBindings.clear();
+    const scratchViewDesc =
+      handler._scratchBindGroupViewDesc ||
+      (handler._scratchBindGroupViewDesc =
+        typeof createMonomorphicTextureViewDesc === 'function'
+          ? createMonomorphicTextureViewDesc()
+          : {
+              format: undefined,
+              dimension: undefined,
+              aspect: undefined,
+              baseMipLevel: undefined,
+              mipLevelCount: undefined,
+              baseArrayLayer: undefined,
+              arrayLayerCount: undefined,
+            });
+    const dedupResIds = handler._scratchDedupResIds || (handler._scratchDedupResIds = []);
+    dedupResIds.length = 0;
+    if (layoutId > 0) dedupResIds.push(layoutId);
+    let cachedLimits = null;
+    let hasCbv = false;
+    let hasTexture = false;
+    let hasSampler = false;
     const entryByBinding = record.entryByBinding || null;
     for (let i = 0; i < count; i++) {
       const o = offset + CREATE_BIND_GROUP2_HEADER_BYTES + i * CREATE_BIND_GROUP2_ENTRY_BYTES;
       const binding = view.getUint32(o, true);
       const arrayIndex = isBindingArrayBg ? view.getUint16(o + 12, true) : 0;
       const effectiveBinding = isBindingArrayBg ? binding + arrayIndex : binding;
-      let dummyOwner = null;
       const type = view.getUint32(o + 4, true);
+      if (type === BIND_RESOURCE_TYPE.BUFFER) hasCbv = true;
+      else if (type === BIND_RESOURCE_TYPE.TEXTURE_VIEW) hasTexture = true;
+      else if (type === BIND_RESOURCE_TYPE.SAMPLER) hasSampler = true;
       const resourceId = view.getUint32(o + 8, true);
+      if (resourceId > 0) dedupResIds.push(resourceId);
       let layoutEntry = null;
       if (entryByBinding) {
         layoutEntry = entryByBinding.get(binding) || null;
@@ -2319,18 +2580,12 @@
             samplerComparison = samplerKind === 'comparison';
             handler.telemetry.fallbackSamplersBound += 1;
           } else if (layoutEntry) {
-            entryResource = handler._dummyResource(
-              layoutEntry,
-              dummyOwner || (dummyOwner = `${layoutId}:${effectiveBinding}`)
-            );
+            entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
             if (entryResource) entryUsedDummy = true;
           }
         } else {
           entryResource = layoutEntry
-            ? handler._dummyResource(
-                layoutEntry,
-                dummyOwner || (dummyOwner = `${layoutId}:${effectiveBinding}`)
-              )
+            ? handler._dummyResource(layoutEntry, effectiveBinding)
             : null;
           if (entryResource) entryUsedDummy = true;
         }
@@ -2354,13 +2609,8 @@
           if (bufMeta && typeof bufMeta.requestedUsage === 'number') {
             bufferRequestedUsage = bufMeta.requestedUsage;
           }
-          const bufOffset = Number(view.getBigUint64(o + 16, true));
-          const requestedSizeBig = view.getBigUint64(o + 24, true);
-          const requestedSize =
-            requestedSizeBig === 0xffffffffffffffffn ||
-            requestedSizeBig >= BigInt(Number.MAX_SAFE_INTEGER)
-              ? 0
-              : Number(requestedSizeBig);
+          const bufOffset = readU64Offset(view, o + 16);
+          const requestedSize = readU64SizeClamped(view, o + 24);
           const bufferSize =
             typeof buffer.size === 'number' && Number.isFinite(buffer.size) && buffer.size >= 0
               ? buffer.size
@@ -2397,33 +2647,20 @@
             layoutEntry.buffer.minBindingSize > 0
               ? layoutEntry.buffer.minBindingSize
               : 0;
+          if (cachedLimits === null && (bufLayoutType === 'uniform' || isStorageBufLayout)) {
+            cachedLimits = getCachedDeviceBufferLimits(handler);
+          }
           const offsetAlignment =
             bufLayoutType === 'uniform'
-              ? getDeviceLimit(
-                  handler.device,
-                  'minUniformBufferOffsetAlignment',
-                  DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT
-                )
+              ? cachedLimits.minUniformAlign
               : isStorageBufLayout
-                ? getDeviceLimit(
-                    handler.device,
-                    'minStorageBufferOffsetAlignment',
-                    DEFAULT_MIN_STORAGE_BUFFER_OFFSET_ALIGNMENT
-                  )
+                ? cachedLimits.minStorageAlign
                 : 1;
           const maxBindingSize =
             bufLayoutType === 'uniform'
-              ? getDeviceLimit(
-                  handler.device,
-                  'maxUniformBufferBindingSize',
-                  DEFAULT_MAX_UNIFORM_BUFFER_BINDING_SIZE
-                )
+              ? cachedLimits.maxUniformBindingSize
               : isStorageBufLayout
-                ? getDeviceLimit(
-                    handler.device,
-                    'maxStorageBufferBindingSize',
-                    DEFAULT_MAX_STORAGE_BUFFER_BINDING_SIZE
-                  )
+                ? cachedLimits.maxStorageBindingSize
                 : Infinity;
 
           if (
@@ -2586,7 +2823,7 @@
           entryResource = handler._fallbackResourceForLayoutEntry(
             layoutEntry,
             true,
-            dummyOwner || (dummyOwner = `${layoutId}:${effectiveBinding}`)
+            effectiveBinding
           );
           entryUsedDummy = true;
         }
@@ -2597,7 +2834,7 @@
             view.getUint32(o + 40, true) |
             view.getUint32(o + 44, true)) === 0
             ? EMPTY_TEXTURE_VIEW_DESC
-            : decodeTextureViewDesc(view, o + 32);
+            : decodeTextureViewDesc(view, o + 32, scratchViewDesc);
         const texFormat = handler._resolveTextureFormat(resourceId, viewDesc);
         const texMeta = handler.textureMeta.get(resourceId) || null;
         const texObj = handler.processor.textures.get(resourceId) || null;
@@ -2614,7 +2851,7 @@
             entryResource = handler._fallbackResourceForLayoutEntry(
               layoutEntry,
               true,
-              dummyOwner || (dummyOwner = `${layoutId}:${effectiveBinding}`)
+              effectiveBinding
             );
             entryUsedDummy = true;
           }
@@ -2696,10 +2933,7 @@
                   resolvedStorage.reason ? ` (${resolvedStorage.reason})` : ''
                 }; substituting dummy storage texture`
               );
-              entryResource = handler._dummyResource(
-                layoutEntry,
-                dummyOwner || (dummyOwner = `${layoutId}:${effectiveBinding}`)
-              );
+              entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
               entryUsedDummy = true;
             } else if (textureMultisampled === true) {
               handler.telemetry.bindGroupValidationFallbacks += 1;
@@ -2707,10 +2941,7 @@
                 `bg-storage-multisampled:${layoutId}:${effectiveBinding}`,
                 `bind group ${id}: binding ${effectiveBinding} multisampled texture cannot bind as storageTexture; substituting dummy storage texture`
               );
-              entryResource = handler._dummyResource(
-                layoutEntry,
-                dummyOwner || (dummyOwner = `${layoutId}:${effectiveBinding}`)
-              );
+              entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
               entryUsedDummy = true;
             } else if (
               textureUsage !== null &&
@@ -2721,10 +2952,7 @@
                 `bg-storage-usage-mismatch:${layoutId}:${effectiveBinding}`,
                 `bind group ${id}: binding ${effectiveBinding} texture usage 0x${textureUsage.toString(16)} lacks STORAGE_BINDING; substituting dummy storage texture`
               );
-              entryResource = handler._dummyResource(
-                layoutEntry,
-                dummyOwner || (dummyOwner = `${layoutId}:${effectiveBinding}`)
-              );
+              entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
               entryUsedDummy = true;
             } else {
               const effectiveStorageFormat = resolvedStorage
@@ -2740,10 +2968,7 @@
                   `bg-storage-format-mismatch:${layoutId}:${effectiveBinding}:${effectiveStorageFormat}:${expectedStorageFormat}`,
                   `bind group ${id}: binding ${effectiveBinding} storageTexture format ${effectiveStorageFormat} mismatches layout ${expectedStorageFormat}; substituting dummy storage texture`
                 );
-                entryResource = handler._dummyResource(
-                  layoutEntry,
-                  dummyOwner || (dummyOwner = `${layoutId}:${effectiveBinding}`)
-                );
+                entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
                 entryUsedDummy = true;
               } else if (
                 effectiveStorageFormat &&
@@ -2754,18 +2979,18 @@
                   `bg-storage-access-unsupported:${layoutId}:${effectiveBinding}:${effectiveStorageFormat}:${expectedStorageAccess}`,
                   `bind group ${id}: binding ${effectiveBinding} storageTexture format ${effectiveStorageFormat} unsupported for ${expectedStorageAccess}; substituting dummy storage texture`
                 );
-                entryResource = handler._dummyResource(
-                  layoutEntry,
-                  dummyOwner || (dummyOwner = `${layoutId}:${effectiveBinding}`)
-                );
+                entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
                 entryUsedDummy = true;
               } else {
                 let storageViewDesc =
                   resolvedStorage && resolvedStorage.needsLinearSiblingView
-                    ? { ...(viewDesc || {}), format: resolvedStorage.storageFormat, mipLevelCount: 1 }
+                    ? copyViewDescWithOverrides(viewDesc, {
+                        format: resolvedStorage.storageFormat,
+                        mipLevelCount: 1,
+                      })
                     : viewDesc && viewDesc.mipLevelCount === 1
                       ? viewDesc
-                      : { ...(viewDesc || {}), mipLevelCount: 1 };
+                      : copyViewDescWithOverrides(viewDesc, { mipLevelCount: 1 });
                 const texDimForCheck = actualTexDim || '2d';
                 const guards = getLayoutGuards();
                 let dimCompatible = true;
@@ -2797,16 +3022,13 @@
                     storageMismatchKind = vd.mismatchKind;
                     textureViewDimension = vd.sourceViewDim;
                   } else if (vd.fit === guards.VIEW_FIT.COERCED && vd.coercedDimension) {
-                    storageViewDesc = {
-                      ...storageViewDesc,
+                    storageViewDesc = copyViewDescWithOverrides(storageViewDesc, {
                       dimension: vd.coercedDimension,
-                    };
-                    if (vd.coercedBaseArrayLayer !== null) {
-                      storageViewDesc.baseArrayLayer = vd.coercedBaseArrayLayer;
-                    }
-                    if (vd.coercedArrayLayerCount !== null) {
-                      storageViewDesc.arrayLayerCount = vd.coercedArrayLayerCount;
-                    }
+                      baseArrayLayer:
+                        vd.coercedBaseArrayLayer !== null ? vd.coercedBaseArrayLayer : undefined,
+                      arrayLayerCount:
+                        vd.coercedArrayLayerCount !== null ? vd.coercedArrayLayerCount : undefined,
+                    });
                     textureViewDimension = vd.targetViewDim;
                     if (handler.telemetry) {
                       handler.telemetry.viewDimCoercions =
@@ -2828,10 +3050,15 @@
                     textureViewDimension !== expectedStorageDim
                   ) {
                     if (texDimForCheck === '2d' && expectedStorageDim === '2d') {
-                      storageViewDesc = { ...storageViewDesc, dimension: '2d', arrayLayerCount: 1 };
+                      storageViewDesc = copyViewDescWithOverrides(storageViewDesc, {
+                        dimension: '2d',
+                        arrayLayerCount: 1,
+                      });
                       textureViewDimension = '2d';
                     } else if (texDimForCheck === '2d' && expectedStorageDim === '2d-array') {
-                      storageViewDesc = { ...storageViewDesc, dimension: '2d-array' };
+                      storageViewDesc = copyViewDescWithOverrides(storageViewDesc, {
+                        dimension: '2d-array',
+                      });
                       textureViewDimension = '2d-array';
                     } else {
                       dimCompatible = false;
@@ -2850,10 +3077,7 @@
                     `bg-storage-dim-mismatch:${layoutId}:${effectiveBinding}:${textureViewDimension}:${expectedStorageDim}`,
                     `bind group ${id}: binding ${effectiveBinding} storageTexture dimension ${textureViewDimension} mismatches layout ${expectedStorageDim}; substituting dummy storage texture`
                   );
-                  entryResource = handler._dummyResource(
-                    layoutEntry,
-                    dummyOwner || (dummyOwner = `${layoutId}:${effectiveBinding}`)
-                  );
+                  entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
                   entryUsedDummy = true;
                 } else {
                   const resolvedView = handler._textureView(resourceId, storageViewDesc);
@@ -2875,10 +3099,7 @@
                         ? `bind group ${id}: binding ${binding} linear sibling view ${resolvedStorage.storageFormat} unavailable for ${texFormat}; substituting dummy storage texture`
                         : `bind group ${id}: binding ${effectiveBinding} storageTexture view unavailable for texture ${resourceId}; substituting dummy storage texture`
                     );
-                    entryResource = handler._dummyResource(
-                      layoutEntry,
-                      dummyOwner || (dummyOwner = `${layoutId}:${effectiveBinding}`)
-                    );
+                    entryResource = handler._dummyResource(layoutEntry, effectiveBinding);
                     entryUsedDummy = true;
                   }
                 }
@@ -2892,7 +3113,7 @@
             let effectiveAspect = (viewDesc && viewDesc.aspect) || 'all';
             if (texFormat && isCombinedDepthStencilFormat(texFormat) && effectiveAspect === 'all') {
               effectiveAspect = expectedSampleType === 'uint' ? 'stencil-only' : 'depth-only';
-              sampledViewDesc = { ...(sampledViewDesc || {}), aspect: effectiveAspect };
+              sampledViewDesc = copyViewDescWithOverrides(sampledViewDesc, { aspect: effectiveAspect });
             }
             const effectiveTexFormat = resolveEffectiveViewFormat(texFormat, effectiveAspect);
             if (effectiveTexFormat) textureFormat = effectiveTexFormat;
@@ -2997,16 +3218,13 @@
                   sampledMismatchKind = vd.mismatchKind;
                   textureViewDimension = vd.sourceViewDim;
                 } else if (vd.fit === guards.VIEW_FIT.COERCED && vd.coercedDimension) {
-                  sampledViewDesc = {
-                    ...(sampledViewDesc || {}),
+                  sampledViewDesc = copyViewDescWithOverrides(sampledViewDesc, {
                     dimension: vd.coercedDimension,
-                  };
-                  if (vd.coercedBaseArrayLayer !== null) {
-                    sampledViewDesc.baseArrayLayer = vd.coercedBaseArrayLayer;
-                  }
-                  if (vd.coercedArrayLayerCount !== null) {
-                    sampledViewDesc.arrayLayerCount = vd.coercedArrayLayerCount;
-                  }
+                    baseArrayLayer:
+                      vd.coercedBaseArrayLayer !== null ? vd.coercedBaseArrayLayer : undefined,
+                    arrayLayerCount:
+                      vd.coercedArrayLayerCount !== null ? vd.coercedArrayLayerCount : undefined,
+                  });
                   textureViewDimension = vd.targetViewDim;
                   if (handler.telemetry) {
                     handler.telemetry.viewDimCoercions =
@@ -3028,31 +3246,30 @@
                 if (dimCompatible && textureViewDimension && textureViewDimension !== expectedDim) {
                   if (texDimForCheck === '2d' && !expectedMultisampled) {
                     if (expectedDim === '2d' && textureViewDimension === '2d-array') {
-                      sampledViewDesc = {
-                        ...(sampledViewDesc || {}),
+                      sampledViewDesc = copyViewDescWithOverrides(sampledViewDesc, {
                         dimension: '2d',
                         arrayLayerCount: 1,
-                      };
+                      });
                       textureViewDimension = '2d';
                     } else if (expectedDim === '2d-array' && textureViewDimension === '2d') {
-                      sampledViewDesc = { ...(sampledViewDesc || {}), dimension: '2d-array' };
+                      sampledViewDesc = copyViewDescWithOverrides(sampledViewDesc, {
+                        dimension: '2d-array',
+                      });
                       textureViewDimension = '2d-array';
                     } else if (expectedDim === 'cube' && baseLayers >= 6) {
-                      sampledViewDesc = {
-                        ...(sampledViewDesc || {}),
+                      sampledViewDesc = copyViewDescWithOverrides(sampledViewDesc, {
                         dimension: 'cube',
                         baseArrayLayer: 0,
                         arrayLayerCount: 6,
-                      };
+                      });
                       textureViewDimension = 'cube';
                     } else if (expectedDim === 'cube-array' && baseLayers >= 6) {
                       const cubeLayers = Math.floor(baseLayers / 6) * 6;
-                      sampledViewDesc = {
-                        ...(sampledViewDesc || {}),
+                      sampledViewDesc = copyViewDescWithOverrides(sampledViewDesc, {
                         dimension: 'cube-array',
                         baseArrayLayer: 0,
                         arrayLayerCount: cubeLayers,
-                      };
+                      });
                       textureViewDimension = 'cube-array';
                     } else {
                       dimCompatible = false;
@@ -3234,7 +3451,7 @@
         entryResource = handler._fallbackResourceForLayoutEntry(
           layoutEntry,
           true,
-          dummyOwner || (dummyOwner = `${layoutId}:${effectiveBinding}`)
+          effectiveBinding
         );
         entryUsedDummy = true;
       }
@@ -3330,12 +3547,12 @@
       }
 
       if (resourceKind) {
-        const descEntry = {
-          binding: effectiveBinding,
-          kind: resourceKind,
-          resource: descResource,
-          isDummy: descIsDummy,
-        };
+        const descEntry = createBindGroupDescEntry(
+          effectiveBinding,
+          resourceKind,
+          descResource,
+          descIsDummy
+        );
         if (bufferUsage !== null) descEntry.bufferUsage = bufferUsage;
         if (textureUsage !== null) descEntry.textureUsage = textureUsage;
         if (textureFormat !== null && !descIsDummy) descEntry.textureFormat = textureFormat;
@@ -3353,7 +3570,12 @@
         }
         if (type === BIND_RESOURCE_TYPE.TEXTURE_VIEW && !descIsDummy && resourceId !== 0) {
           descEntry.planeTextureId = resourceId;
-          if (textureViewDescUsed) descEntry.viewDesc = textureViewDescUsed;
+          if (textureViewDescUsed) {
+            descEntry.viewDesc =
+              textureViewDescUsed === scratchViewDesc
+                ? internTextureViewDesc(textureViewDescUsed)
+                : textureViewDescUsed;
+          }
         }
         if (type === BIND_RESOURCE_TYPE.SAMPLER && !descIsDummy && resourceId !== 0) {
           descEntry.samplerId = resourceId;
@@ -3389,11 +3611,7 @@
             const slot = le.binding + ai;
             if (seenBindings.has(slot)) continue;
             seenBindings.add(slot);
-            const fallbackRes = handler._fallbackResourceForLayoutEntry(
-              le,
-              true,
-              `${layoutId}:${slot}`
-            );
+            const fallbackRes = handler._fallbackResourceForLayoutEntry(le, true, slot);
             entries.push({ binding: slot, resource: fallbackRes });
             const kind = le.buffer
               ? le.buffer.type || 'uniform'
@@ -3402,7 +3620,7 @@
                 : le.texture
                   ? 'texture'
                   : 'sampler';
-            const descObj = { binding: slot, kind, resource: fallbackRes, isDummy: true };
+            const descObj = createBindGroupDescEntry(slot, kind, fallbackRes, true);
             if (le.sampler) descObj.comparison = le.sampler.type === 'comparison';
             descriptorResources.push(descObj);
             handler.telemetry.bindGroupValidationFallbacks += 1;
@@ -3418,16 +3636,11 @@
         if (le.sampler) {
           const samplerKind = le.sampler.type || 'filtering';
           const fallbackSampler = handler._resolveDefaultSamplerFromCache(samplerKind);
-          const samplerRes =
-            fallbackSampler || handler._dummyResource(le, `${layoutId}:${le.binding}`);
+          const samplerRes = fallbackSampler || handler._dummyResource(le, le.binding);
           entries.push({ binding: le.binding, resource: samplerRes });
-          descriptorResources.push({
-            binding: le.binding,
-            kind: 'sampler',
-            resource: samplerRes,
-            isDummy: true,
-            comparison: samplerKind === 'comparison',
-          });
+          const descObj = createBindGroupDescEntry(le.binding, 'sampler', samplerRes, true);
+          descObj.comparison = samplerKind === 'comparison';
+          descriptorResources.push(descObj);
           if (fallbackSampler) {
             handler.telemetry.fallbackSamplersBound += 1;
           } else {
@@ -3438,7 +3651,7 @@
             `bind group ${id}: omitted sampler binding ${le.binding}; bound default ${samplerKind} sampler`
           );
         } else {
-          const fallbackRes = handler._dummyResource(le, `${layoutId}:${le.binding}`);
+          const fallbackRes = handler._dummyResource(le, le.binding);
           entries.push({ binding: le.binding, resource: fallbackRes });
           if (dynamicSlotMeta && le.buffer && record.dynamicOffsetIndices) {
             const dynIdx = record.dynamicOffsetIndices.get(le.binding);
@@ -3457,12 +3670,7 @@
             : le.storageTexture
               ? 'storage-texture'
               : 'texture';
-          descriptorResources.push({
-            binding: le.binding,
-            kind,
-            resource: fallbackRes,
-            isDummy: true,
-          });
+          descriptorResources.push(createBindGroupDescEntry(le.binding, kind, fallbackRes, true));
           handler.telemetry.bindGroupValidationFallbacks += 1;
           handler._recordTelemetryWarningOnce(
             `bg-omitted-binding:${layoutId}:${le.binding}`,
@@ -3471,6 +3679,21 @@
         }
       }
     }
+
+    const lastBgMeta =
+      handler._lastCreateBindGroup2Meta ||
+      (handler._lastCreateBindGroup2Meta = {
+        id: 0,
+        layoutId: 0,
+        hasCbv: false,
+        hasTexture: false,
+        hasSampler: false,
+      });
+    lastBgMeta.id = id;
+    lastBgMeta.layoutId = layoutId;
+    lastBgMeta.hasCbv = hasCbv;
+    lastBgMeta.hasTexture = hasTexture;
+    lastBgMeta.hasSampler = hasSampler;
 
     // #2331 parity: when the bind group layout exceeded device per-stage limits, never call
     // device.createBindGroup against a null/invalid layout; keep bindGroupDescriptors intact
@@ -3489,6 +3712,7 @@
       });
       if (isBindingArrayBg && handler.telemetry) handler.telemetry.bindingArrayBindGroups += 1;
       handler._invalidateRemappedBindGroupsForBindGroup(id);
+      dedupResIds.length = 0;
       return true;
     }
 
@@ -3589,12 +3813,29 @@
       }
     }
 
+    const dedupCache = !presentxCacheKey && !isBindingArrayBg ? handler._v2BindGroupDedupCache : null;
+    let dedupKey = null;
+    if (!bindGroup && dedupCache && entries.length > 0) {
+      dedupKey = dedupCache.buildKey(gpuObjectId(record.layout), entries, gpuObjectId);
+      if (dedupKey) {
+        bindGroup = dedupCache.get(
+          dedupKey,
+          handler.device,
+          handler._cachedDeviceGeneration,
+          record.layout
+        );
+      }
+    }
+
     if (!bindGroup) {
+      let fellBackToAllDummies = false;
       try {
         bindGroup = handler.device.createBindGroup({ layout: record.layout, entries });
       } catch (err) {
         if (Array.isArray(record.entries)) {
           presentxCacheKey = null;
+          dedupKey = null;
+          fellBackToAllDummies = true;
           try {
             const fallbackEntries = handler._buildAllDummyEntriesForLayout(
               record.entries,
@@ -3626,6 +3867,7 @@
             handler._packetError = `bind group ${id}: ${String(
               err2 && err2.message ? err2.message : err2
             )}`;
+            dedupResIds.length = 0;
             return false;
           }
         } else {
@@ -3638,6 +3880,7 @@
           handler._packetError = `bind group ${id}: ${String(
             err && err.message ? err.message : err
           )}`;
+          dedupResIds.length = 0;
           return false;
         }
       }
@@ -3660,8 +3903,19 @@
           deviceGeneration: handler._cachedDeviceGeneration,
           bindGroup,
         });
+      } else if (dedupKey && dedupCache && !fellBackToAllDummies) {
+        dedupCache.set(
+          dedupKey,
+          bindGroup,
+          handler.device,
+          handler._cachedDeviceGeneration,
+          record.layout,
+          entries,
+          dedupResIds
+        );
       }
     }
+    dedupResIds.length = 0;
     handler.processor.bindGroups.set(id, bindGroup);
     handler.bindGroupDescriptors.set(id, {
       id,
@@ -3692,16 +3946,9 @@
       bindGroupDesc && bindGroupDesc.dynamicSlotMeta ? bindGroupDesc.dynamicSlotMeta : null;
     if (!slotMetaList || !rawOffsets || rawOffsets.length === 0) return rawOffsets;
     const len = rawOffsets.length;
-    const uniformAlign = getDeviceLimit(
-      handler.device,
-      'minUniformBufferOffsetAlignment',
-      DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT
-    );
-    const storageAlign = getDeviceLimit(
-      handler.device,
-      'minStorageBufferOffsetAlignment',
-      DEFAULT_MIN_STORAGE_BUFFER_OFFSET_ALIGNMENT
-    );
+    const cachedLimits = getCachedDeviceBufferLimits(handler);
+    const uniformAlign = cachedLimits.minUniformAlign;
+    const storageAlign = cachedLimits.minStorageAlign;
     let out = null;
     for (let i = 0; i < len; i += 1) {
       const slot = i < slotMetaList.length ? slotMetaList[i] : null;
@@ -3839,6 +4086,9 @@
       filtering: isSamplerFilteringDesc(desc),
     });
     handler._invalidatePresentXCacheForResource(id);
+    if (handler._v2BindGroupDedupCache) {
+      handler._v2BindGroupDedupCache.invalidateResource(id);
+    }
     return true;
   }
 

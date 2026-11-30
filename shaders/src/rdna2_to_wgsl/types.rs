@@ -23,9 +23,10 @@ pub const MAX_CBV_VEC4_COUNT: u32 = 1024;
 /// Maximum inter-stage location count under WebGPU baseline limits.
 pub(super) const MAX_WEBGPU_LOCATIONS: u8 = 16;
 
-/// Maximum user inter-stage `@location(N)` slots shared by VS/Mesh outputs and PS inputs
-/// (`0..=14`, reserving 1 slot under `MAX_WEBGPU_LOCATIONS` for `@builtin(position)` / fragment
-/// built-ins, matching `MAX_MESH_ATTRIBUTES = 15`).
+/// Legacy modulo count and maximum user inter-stage output count, reserving one
+/// slot under `MAX_WEBGPU_LOCATIONS` for built-ins (`MAX_MESH_ATTRIBUTES = 15`).
+/// Mesh/PS retain locations `0..=14`. A VS with spare capacity may additionally
+/// preserve the real PARAM15 value at location 15, within the same output count.
 pub(super) const MAX_INTER_STAGE_LOCATIONS: u8 = MAX_WEBGPU_LOCATIONS - 1;
 
 /// Maximum color attachment count under WebGPU baseline limits.

@@ -2217,6 +2217,31 @@
     return dst;
   }
 
+  const MONOMORPHIC_VIEW_DESC_TAG = Symbol.for('PlayGta6.MonomorphicTextureViewDesc');
+
+  function createMonomorphicTextureViewDesc() {
+    const obj = {
+      format: undefined,
+      dimension: undefined,
+      aspect: undefined,
+      baseMipLevel: undefined,
+      mipLevelCount: undefined,
+      baseArrayLayer: undefined,
+      arrayLayerCount: undefined,
+    };
+    Object.defineProperty(obj, MONOMORPHIC_VIEW_DESC_TAG, {
+      value: true,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+    return obj;
+  }
+
+  function isMonomorphicTextureViewDesc(obj) {
+    return Boolean(obj && obj[MONOMORPHIC_VIEW_DESC_TAG] === true);
+  }
+
   function decodeTextureViewDesc(view, offset = 0, out = null) {
     if (!view || offset < 0 || offset + TEXTURE_VIEW_DESC_BYTES > view.byteLength) {
       return null;
@@ -2226,8 +2251,19 @@
     const w1 = view.getUint32(offset + 4, true);
     const w2 = view.getUint32(offset + 8, true);
     const w3 = view.getUint32(offset + 12, true);
+    const isMono = Boolean(out && out[MONOMORPHIC_VIEW_DESC_TAG] === true);
     if ((w0 | w1 | w2 | w3) === 0) {
       if (!out) return {};
+      if (isMono) {
+        out.format = undefined;
+        out.dimension = undefined;
+        out.aspect = undefined;
+        out.baseMipLevel = undefined;
+        out.mipLevelCount = undefined;
+        out.baseArrayLayer = undefined;
+        out.arrayLayerCount = undefined;
+        return out;
+      }
       if ('format' in out) delete out.format;
       if ('dimension' in out) delete out.dimension;
       if ('aspect' in out) delete out.aspect;
@@ -2245,6 +2281,16 @@
     const mipLevelCount = w1 >>> 16;
     const baseArrayLayer = w2;
     const arrayLayerCount = w3;
+    if (isMono) {
+      desc.format = format !== 0 ? nameOf(TEXTURE_FORMAT_NAMES, format) : undefined;
+      desc.dimension = dimension !== 0 ? nameOf(VIEW_DIMENSION_NAMES, dimension) : undefined;
+      desc.aspect = aspect !== 0 ? nameOf(TEXTURE_ASPECT_NAMES, aspect) : undefined;
+      desc.baseMipLevel = baseMipLevel !== 0 ? baseMipLevel : undefined;
+      desc.mipLevelCount = mipLevelCount !== 0 ? mipLevelCount : undefined;
+      desc.baseArrayLayer = baseArrayLayer !== 0 ? baseArrayLayer : undefined;
+      desc.arrayLayerCount = arrayLayerCount !== 0 ? arrayLayerCount : undefined;
+      return desc;
+    }
     if (format !== 0) desc.format = nameOf(TEXTURE_FORMAT_NAMES, format);
     else if (out && 'format' in desc) delete desc.format;
     if (dimension !== 0) desc.dimension = nameOf(VIEW_DIMENSION_NAMES, dimension);
@@ -2654,13 +2700,14 @@
     }
     let pool = out ? out._pool : null;
     if (out && !pool) {
+      const useMonoViews = Boolean(out._monomorphicViews === true);
       const pColors = new Array(8);
       for (let i = 0; i < 8; i += 1) {
         pColors[i] = {
           textureId: 0,
           loadOp: 'undefined',
           storeOp: 'undefined',
-          view: {},
+          view: useMonoViews ? createMonomorphicTextureViewDesc() : {},
           clearValue: { r: 0, g: 0, b: 0, a: 0 },
         };
       }
@@ -2672,7 +2719,7 @@
           depthStoreOp: 0,
           stencilLoadOp: 0,
           stencilStoreOp: 0,
-          view: {},
+          view: useMonoViews ? createMonomorphicTextureViewDesc() : {},
           depthClearValue: 1,
           stencilClearValue: 0,
           depthReadOnly: false,
@@ -2764,6 +2811,8 @@
   const exportedApi = Object.freeze({
     // Scratch factory & binary packet decoders
     createRenderStateScratch,
+    createMonomorphicTextureViewDesc,
+    isMonomorphicTextureViewDesc,
     decodeViewportPacket,
     decodeScissorPacket,
     decodeBlendConstantsPacket,

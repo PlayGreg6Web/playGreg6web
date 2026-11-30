@@ -1036,8 +1036,9 @@ test('#2076 real loopback HTTP Range server confirms zero duplicate PGIM transfe
       preloadedPgimEntries: claimed,
     });
 
-    const io = new IoWorkerController({ opfsL2Enabled: false });
-    await io.init({ ...workerInits.ioInit, manifest: { files: [] }, bootset: [] });
+    let liveClockMs = 1000;
+    const io = new IoWorkerController({ opfsL2Enabled: false, now: () => liveClockMs });
+    await io.init({ ...workerInits.ioInit, manifest: { files: [] }, bootset: [], pgimHandoffTtlMs: 50 });
 
     const pgimGetsBeforeOpen = httpLog.filter((r) => r.url === '/boot/guest.pgim' && r.method === 'GET').length;
     assert.equal(pgimGetsBeforeOpen, 4, 'preloader should make 4 x 1 MiB Range GETs');
@@ -1048,11 +1049,130 @@ test('#2076 real loopback HTTP Range server confirms zero duplicate PGIM transfe
     const lastChunk = await io.readHandle(fd, pgimSize - 65536, 65536);
     assert.deepEqual(firstChunk, pgimBytes.subarray(0, 65536));
     assert.deepEqual(lastChunk, pgimBytes.subarray(pgimSize - 65536, pgimSize));
+    liveClockMs += 51;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual(await io.readHandle(fd, 0, 65536), firstChunk, 'open handle retains consumed data beyond expiry');
     io.closeHandle(fd);
 
     const pgimGetsAfterOpen = httpLog.filter((r) => r.url === '/boot/guest.pgim' && r.method === 'GET').length;
     assert.equal(pgimGetsAfterOpen, 4, 'ZERO duplicate PGIM GETs over real loopback HTTP');
+
+    const expiredIo = new IoWorkerController({ opfsL2Enabled: false });
+    await expiredIo.init({
+      bootBase: `${baseUrl}/boot/`, manifest: { files: [] }, bootset: [], pgimHandoffTtlMs: 50,
+      preloadedPgimEntries: [{ url: `${baseUrl}/boot/guest.pgim`, buffer: pgimBytes.slice().buffer, versionVerified: true }],
+    });
+    const deadline = Date.now() + 2000;
+    while (expiredIo.getStats().pgimHandoff.activeBytes > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(expiredIo.getStats().pgimHandoff.activeBytes, 0, 'idle handoff expires without lookup');
+    const expiredFd = await expiredIo.openHandle('boot/guest.pgim');
+    assert.ok(expiredFd > 0);
+    assert.deepEqual(await expiredIo.readHandle(expiredFd, 0, pgimSize), pgimBytes);
+    expiredIo.closeHandle(expiredFd);
+    assert.equal(httpLog.filter((r) => r.url === '/boot/guest.pgim' && r.method === 'GET').length, 5,
+      'opening an expired handoff falls back to one real HTTP fetch');
+    await expiredIo.detachMailbox();
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('PGIM idle expiry releases only expired handoffs and preserves consumed buffers', async () => {
+  let clockMs = 1000;
+  const store = new PreloadedPgimHandoffStore({ ttlMs: 50, nowFn: () => clockMs });
+  const pgim = buildValidPgimContainer(8192, 17);
+  const add = (url) => store.seedEntries([{ url, buffer: pgim.slice().buffer, versionVerified: true }]);
+  const waitUntil = async (condition) => {
+    const deadline = Date.now() + 2000;
+    while (!condition() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(condition(), 'expiration timer did not run');
+  };
+  try {
+    assert.equal(add('/boot/used.pgim'), 1);
+    const firstTimer = store._expiryTimer;
+    assert.equal(add('/boot/replace.pgim'), 1);
+    assert.equal(add('/boot/old.pgim'), 1);
+    assert.strictEqual(store._expiryTimer, firstTimer, 'seeding later entries reuses the scheduled deadline');
+    const consumed = store.consume('/boot/used.pgim');
+    assert.deepEqual(consumed.bytes, pgim);
+    clockMs = 1025;
+    assert.equal(add('/boot/replace.pgim'), 1);
+    clockMs = 1051;
+    await waitUntil(() => store.getStats().expired === 1);
+    assert.equal(store.getStats().activeBytes, pgim.byteLength);
+    assert.equal(store.peekSize('/boot/replace.pgim'), pgim.byteLength);
+    assert.deepEqual(consumed.bytes, pgim, 'expiry must not invalidate a previously consumed buffer');
+    clockMs = 1076;
+    await waitUntil(() => store.getStats().activeBytes === 0);
+    assert.equal(store.getStats().expired, 2);
+    assert.deepEqual(consumed.bytes, pgim);
+
+    // Disabling TTL cancels the existing timer; enabling it later uses the new deadline.
+    clockMs = 2000;
+    assert.equal(add('/boot/disabled.pgim'), 1);
+    store.configure({ ttlMs: 0 });
+    clockMs = 2100;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(store.getStats().activeBytes, pgim.byteLength);
+    store.configure({ ttlMs: 200 });
+    assert.equal(store.peekSize('/boot/disabled.pgim'), pgim.byteLength);
+    store.clear();
+    assert.equal(store.getStats().activeBytes, 0);
+    assert.equal(store._expiryTimer, null);
+  } finally {
+    store.clear();
+  }
+});
+
+test('PGIM expiry backs off on a frozen deadline and resets on lifecycle changes', () => {
+  let now = 1000;
+  let nextId = 0;
+  const pending = new Map();
+  const sandbox = vm.createContext({
+    module: { exports: {} }, Uint8Array, ArrayBuffer, SharedArrayBuffer, DataView, URL,
+    setTimeout: (fn, delay) => { const id = ++nextId; pending.set(id, { fn, delay }); return id; },
+    clearTimeout: (id) => pending.delete(id),
+  });
+  vm.runInContext(fs.readFileSync(new URL('../web/workers/io_pgim_handoff.js', import.meta.url), 'utf8'), sandbox);
+  const Store = sandbox.module.exports.PreloadedPgimHandoffStore;
+  const store = new Store({ ttlMs: 50, nowFn: () => now });
+  const pgim = buildValidPgimContainer(8192, 3);
+  const add = (url) => store.seedEntries([{ url, buffer: pgim.slice().buffer, versionVerified: true }]);
+  const fire = () => {
+    assert.equal(pending.size, 1);
+    const [id, timer] = pending.entries().next().value;
+    pending.delete(id);
+    timer.fn();
+    return timer.delay;
+  };
+  add('/boot/a.pgim');
+  now = 1050; // Exact deadline must remain live under the existing strict > TTL rule.
+  assert.equal(fire(), 51);
+  assert.equal(store.getStats().activeBytes, pgim.byteLength);
+  assert.equal(fire(), 1);
+  assert.deepEqual(Array.from({ length: 8 }, fire), [16, 32, 64, 128, 256, 512, 1000, 1000]);
+  add('/boot/b.pgim');
+  assert.equal(fire(), 1000, 'a later seed must not reset backoff');
+  now = 1051;
+  assert.equal(fire(), 1000);
+  assert.equal(store.getStats().activeEntries, 1, 'strictly expired entry is removed');
+  assert.equal(store.peekSize('/boot/b.pgim'), pgim.byteLength);
+  store.configure({ ttlMs: 25 });
+  assert.equal(pending.size, 1);
+  assert.equal(pending.values().next().value.delay, 25, 'configuration resets backoff');
+  store.clear();
+  assert.equal(pending.size, 0);
+  now = 2000;
+  add('/boot/c.pgim');
+  assert.equal(pending.values().next().value.delay, 26, 'clear and reseed reset backoff');
+  now = 2025;
+  fire(); fire();
+  assert.equal(pending.values().next().value.delay, 16);
+  now = 1999;
+  add('/boot/c.pgim');
+  assert.equal(pending.values().next().value.delay, 26, 'earlier replacement resets backoff');
+  store.clear();
+  assert.equal(pending.size, 0);
 });

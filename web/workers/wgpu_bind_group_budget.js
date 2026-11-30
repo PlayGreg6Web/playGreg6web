@@ -607,11 +607,19 @@
             processor._deviceRecovery.hasReplayBindGroup(processor, id)
         ),
       onEvict: (id) => {
+        const evictedBg = processor.bindGroups.get(id);
         processor.bindGroups.delete(id);
         const rs = processor._getRenderStateExtension();
         if (rs) {
           if (rs.bindGroupDescriptors && typeof rs.bindGroupDescriptors.delete === 'function') {
             rs.bindGroupDescriptors.delete(id);
+          }
+          if (
+            evictedBg &&
+            rs._v2BindGroupDedupCache &&
+            typeof rs._v2BindGroupDedupCache.deleteByBindGroup === 'function'
+          ) {
+            rs._v2BindGroupDedupCache.deleteByBindGroup(evictedBg);
           }
           if (typeof rs._invalidateRemappedBindGroupsForBindGroup === 'function') {
             rs._invalidateRemappedBindGroupsForBindGroup(id);
@@ -766,6 +774,54 @@
     });
   }
 
+  function applyPerfProfileBindGroupBudget(processor) {
+    if (!processor._hasExplicitLiveBindGroupBudget && processor._bindGroupBudget) {
+      processor._bindGroupBudget.setBudget(
+        resolveLiveBindGroupBudget({
+          memoryProfile: processor._memoryProfile,
+          perfProfileName: processor._perfProfileName,
+        })
+      );
+    }
+  }
+
+  function dispatchBindGroupExtensionPacket(processor, opcode, view, payloadOffset, payloadBytes, opcodes) {
+    if (opcode === opcodes.SET_BIND_GROUP2 && payloadBytes >= 8) {
+      ensureBindGroupLiveForBind(processor, view.getUint32(payloadOffset + 4, true));
+    }
+    const handled = processor._passDispatch.dispatchExtensionPacket(
+      processor,
+      opcode,
+      view,
+      payloadOffset,
+      payloadBytes
+    );
+    if (handled && opcode === opcodes.CREATE_BIND_GROUP2 && payloadBytes >= 12) {
+      const bgId = view.getUint32(payloadOffset, true);
+      const layoutId = view.getUint32(payloadOffset + 4, true);
+      const rs = processor._getRenderStateExtension();
+      if (
+        processor.bindGroups.has(bgId) ||
+        (rs && rs.bindGroupDescriptors && rs.bindGroupDescriptors.has(bgId))
+      ) {
+        processor._onBindGroupCreated(bgId, layoutId);
+      }
+    }
+    return handled;
+  }
+
+  function destroyBindGroupAndClearTrackers(processor) {
+    if (processor._replayKeysById) processor._replayKeysById.clear();
+    processor._replayBindGroupTailId = undefined;
+    processor._replayBindGroupBytes = 0;
+    if (processor._bindGroupBudget && typeof processor._bindGroupBudget.destroy === 'function') {
+      processor._bindGroupBudget.destroy();
+    }
+    if (processor._textureClearTracker && typeof processor._textureClearTracker.destroy === 'function') {
+      processor._textureClearTracker.destroy();
+    }
+  }
+
   const exportedApi = Object.freeze({
     DEFAULT_LIVE_BIND_GROUP_BUDGET,
     BALANCED_LIVE_BIND_GROUP_BUDGET,
@@ -780,6 +836,9 @@
     attachBindGroupBudgetToProcessor,
     ensureBindGroupLiveForBind,
     registerBindGroupMemoryPressurePools,
+    applyPerfProfileBindGroupBudget,
+    dispatchBindGroupExtensionPacket,
+    destroyBindGroupAndClearTrackers,
   });
 
   if (typeof globalThis !== 'undefined') {

@@ -6,6 +6,66 @@ use super::*;
 use crate::rdna2::decode_program;
 use crate::rdna2_cfg::{ControlFlowGraph, StructuredNode, classify_exec_mask_op, structure_cfg};
 
+#[test]
+fn param15_mirror_preserves_export_values_and_legacy_write_order() {
+    use crate::wave_emul::interp::{Val, call_function};
+    for reverse in [false, true] {
+        let mut words = vec![enc_vop1(1, 4, 255), 0.25f32.to_bits(),
+                             enc_vop1(1, 5, 255), 0.75f32.to_bits()];
+        words.extend(enc_exp(12, 15, false, false, false, [4; 4]));
+        for (target, reg) in if reverse { [(47, 5), (32, 4)] } else { [(32, 4), (47, 5)] } {
+            words.extend(enc_exp(target, 15, false, false, false, [reg; 4]));
+        }
+        words.push(enc_sopp(1, 0));
+        let out = translate_as(&words, Rdna2StageOverride::Vertex);
+        assert_eq!(out.binding_summary.output_locations, vec![0, 15]);
+        let mut module = naga::front::wgsl::parse_str(&out.wgsl).unwrap();
+        let mut function = module.entry_points.remove(0).function;
+        let naga::TypeInner::Struct { members, .. } = &module.types[function.result.as_ref().unwrap().ty].inner else {
+            panic!("expected vertex output struct");
+        };
+        let fields: Vec<_> = members.iter().enumerate().filter_map(|(i, member)| {
+            match member.binding {
+                Some(naga::Binding::Location { location, .. }) => Some((location, i)),
+                _ => None,
+            }
+        }).collect();
+        let args = vec![Val::U(0); function.arguments.len()];
+        function.name = Some("param15_probe".into());
+        module.functions.append(function, naga::Span::UNDEFINED);
+        let result = call_function(&module, "param15_probe", args);
+        for (location, member) in fields {
+            let expected = if location == 0 && reverse { 0.25 } else { 0.75 };
+            assert_eq!(result.comps()[member].comps(), vec![Val::F(expected); 4].as_slice());
+        }
+    }
+}
+
+#[test]
+fn param15_mirror_does_not_exceed_existing_interface_budget() {
+    let mut words = vec![enc_vop1(1, 0, 242)];
+    words.extend(enc_exp(12, 15, false, false, false, [0; 4]));
+    for target in 32..=47 {
+        words.extend(enc_exp(target, 15, false, false, false, [0; 4]));
+    }
+    words.push(enc_sopp(1, 0));
+    let out = translate_as(&words, Rdna2StageOverride::Vertex);
+    assert_eq!(out.binding_summary.output_locations, (0..15).collect::<Vec<_>>());
+
+    // Manifest filler retranslation also consumes capacity before the mirror.
+    let mut words = vec![enc_vop1(1, 0, 242)];
+    words.extend(enc_exp(12, 15, false, false, false, [0; 4]));
+    words.extend(enc_exp(47, 15, false, true, false, [0; 4]));
+    words.push(enc_sopp(1, 0));
+    let options = Rdna2TranslateOptions {
+        stage: Rdna2StageOverride::Vertex,
+        extra_vs_output_params: (1..15).collect(),
+        ..Rdna2TranslateOptions::default()
+    };
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &options).unwrap();
+    assert_eq!(out.binding_summary.output_locations, (0..15).collect::<Vec<_>>());
+}
+
 // -----------------------------------------------------------------------
 // S28: GFX10 VOP2 slots, 64-bit SOP2/SOPC, mul_hi, 64-bit shifts, class, s_barrier
 // -----------------------------------------------------------------------

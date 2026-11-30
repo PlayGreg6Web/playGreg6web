@@ -1,0 +1,12 @@
+<!doctype html><script>
+window.result=null;
+(async()=>{
+ const bytes=new Uint8Array(8*1024*1024); for(let i=64;i<bytes.length;i++) bytes[i]=(i*31+7)&255;
+ bytes.set([80,71,73,77]);let v=new DataView(bytes.buffer);v.setUint32(4,1,true);v.setUint32(8,64,true);v.setUint32(12,64,true);v.setUint32(20,4096,true);v.setBigUint64(56,BigInt(bytes.length),true);
+ let w=new Worker('/workers/io_worker.js');let pending=new Map(),seq=0;let ready=new Promise((resolve,reject)=>{w.onerror=e=>reject(Error(e.message));w.onmessage=e=>{if(e.data.ready)resolve(e.data);else if(e.data.id){let p=pending.get(e.data.id);pending.delete(e.data.id);e.data.error?p.reject(Error(e.data.error)):p.resolve(e.data)}}});
+ function call(msg){return new Promise((resolve,reject)=>{let id=++seq;pending.set(id,{resolve,reject});w.postMessage({...msg,id})})}
+ const payload=bytes.buffer;w.postMessage({init:true,manifest:{files:[]},bootset:[],opfsL2Enabled:false,pgimHandoffTtlMs:2000,preloadedPgimEntries:[{url:'/boot/test.pgim',buffer:payload,size:payload.byteLength,versionVerified:true}]},[payload]);
+ const detached=payload.byteLength;await ready;const initial=(await call({stats:true})).stats.pgimHandoff;await new Promise(r=>setTimeout(r,3200));const idle=(await call({stats:true})).stats.pgimHandoff;
+ window.result={detached,initial,idle};w.terminate();
+})().catch(e=>window.result={error:String(e.stack||e)});
+</script>

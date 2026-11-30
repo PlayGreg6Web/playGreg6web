@@ -41,6 +41,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <string>
@@ -49,6 +50,7 @@
 #include <vector>
 
 #include "abi/playgta6_abi.h"
+#include "gpu/bind_group_budget.h"
 #include "gpu/cmd_encoder.h"
 #include "gpu/d3d12_xs.h"
 #include "gpu/depth_twin.h"
@@ -353,6 +355,10 @@ struct BridgeOptions {
     // out-of-order execution or resetting an unexecuted list never orphans an id while keeping
     // recording side-effect-free before ExecuteCommandLists.
     std::function<void(uint32_t, CommandEncoder&)> defer_device_object;
+    // Global guest-side cap on live bind groups across all command lists (#1077).
+    // Unset: uses gpu::default_bind_group_budget_from_env() (default 16384).
+    // 0: disables global budget eviction (tracking and telemetry remain active).
+    std::optional<size_t> max_live_bind_groups;
 };
 
 inline constexpr uint64_t kUniformOffsetAlignment = 256;
@@ -371,6 +377,9 @@ inline constexpr size_t kPressureCachedBindGroups = 256;
 // frames / command lists whose descriptor table ring bases moved to reuse identical GPU bind
 // groups without re-emitting CreateBindGroup2; entries are evicted immediately on resource retire.
 inline constexpr size_t kMaxWarmSharedBindGroups = 4096;
+// Bounded LRU caps on helper copy/conversion and ExecuteIndirect bind-group caches (#1077).
+inline constexpr size_t kMaxConversionBindGroups = 512;
+inline constexpr size_t kMaxIndirectBindGroups = 512;
 
 // O36 / backlog 28: process-wide gauges of live bridge-side objects (every StateBridgeDevice and
 // command list), for the boot report and the plateau check of a long run.
@@ -829,6 +838,24 @@ private:
             return static_cast<size_t>(splitmix64((uint64_t{k.first} << 32) | k.second));
         }
     };
+    struct IndirectConstantsKey {
+        uint32_t args = 0;
+        uint32_t count = 0;
+        uint32_t window_bytes = 0;
+        bool operator==(const IndirectConstantsKey& o) const noexcept {
+            return args == o.args && count == o.count && window_bytes == o.window_bytes;
+        }
+    };
+    struct IndirectConstantsKeyHash {
+        size_t operator()(const IndirectConstantsKey& k) const noexcept {
+            return static_cast<size_t>(
+                hash_combine64(splitmix64((uint64_t{k.args} << 32) | k.count), k.window_bytes));
+        }
+    };
+    struct BoundedGroupEntry {
+        uint32_t id = 0;
+        uint64_t tick = 0;
+    };
     struct MeshLayoutKey {
         PipelineLayoutRecord* base = nullptr;
         uint32_t spec = 0;
@@ -869,6 +896,14 @@ public:
     size_t device_shared_bind_group_count() const;
     size_t warm_shared_bind_group_count() const;
 
+    // Global guest-side bind-group budget across all command lists (#1077).
+    gpu::BindGroupBudget& bind_group_budget() noexcept { return bind_group_budget_; }
+    const gpu::BindGroupBudget& bind_group_budget() const noexcept { return bind_group_budget_; }
+    gpu::BindGroupBudgetStats bind_group_budget_stats() const { return bind_group_budget_.stats(); }
+    // Enforces the global cap across warm shared pools and all attached CommandListBridges.
+    // Never evicts pinned/in-flight bind groups. Caller must NOT hold any bridge's cache_mutex_.
+    size_t enforce_bind_group_budget(CommandEncoder* immediate_encoder = nullptr);
+
 private:
     // Device-wide immutable shared bind group pool (active when share_bind_groups and
     // defer_device_object are both set). Creation packets go through defer_device_object so any
@@ -876,13 +911,18 @@ private:
     bool is_device_shared_mode() const noexcept {
         return options_.share_bind_groups && static_cast<bool>(options_.defer_device_object);
     }
+    uint64_t allocate_budget_owner_id() noexcept {
+        return next_budget_owner_id_.fetch_add(1u, std::memory_order_relaxed);
+    }
     uint32_t create_or_acquire_shared_bind_group(uint64_t content_hash, uint32_t layout_id, uint32_t flags,
                                                  std::span<const GpuBindGroupEntry2> entries, bool allow_warm,
                                                  bool* out_shared, CommandEncoder& fallback);
-    bool release_shared_bind_group(uint32_t id, bool allow_warm_park, std::vector<uint32_t>* evicted_warm_ids);
+    bool release_shared_bind_group(uint32_t id, bool allow_warm_park, std::vector<uint32_t>* evicted_warm_ids,
+                                   bool count_budget_evict = false);
+    size_t evict_warm_shared_bind_groups(size_t max_count, std::vector<uint32_t>* evicted_ids);
     void invalidate_shared_bind_groups_for_resources(std::span<const uint32_t> resource_ids,
                                                      std::vector<uint32_t>* to_destroy);
-    void erase_device_shared_group_locked(uint32_t id);
+    void erase_device_shared_group_locked(uint32_t id, bool was_evicted = false);
     void compact_device_shared_links_locked();
     void compact_warm_shared_lru_locked();
     bool resolve_view_descriptor(uint64_t cpu_handle, d3d::DescriptorKind kind, d3d::ViewDescriptor* out) const;
@@ -1100,12 +1140,18 @@ private:
     std::unordered_map<uint32_t, DepthTwinPipelines, SplitMix32Hash> depth_twin_pipelines_;  // depth format << 8 | twin format
     std::unordered_map<uint32_t, StorageConversionPipeline, SplitMix32Hash> conversion_pipelines_;  // dst format << 8 | dimension
     std::unordered_map<uint32_t, StorageConversionPipeline, SplitMix32Hash> render_out_pipelines_;  // target format -> render copy-out
-    std::unordered_map<ConversionGroupKey, uint32_t, ConversionGroupKeyHash> conversion_groups_;  // (layout, src, dst, mip, layers)
+    std::unordered_map<ConversionGroupKey, BoundedGroupEntry, ConversionGroupKeyHash> conversion_groups_;  // (layout, src, dst, mip, layers)
+    std::deque<std::pair<uint64_t, ConversionGroupKey>> conversion_group_lru_;
+    uint64_t conversion_group_tick_ = 0;
     std::vector<uint32_t> retired_ids_;                                   // DestroyResource at next safe point
     IndirectClamp indirect_clamp_{};
     IndirectConstants indirect_constants_{};
-    std::unordered_map<uint64_t, uint32_t> indirect_constants_groups_;  // (args, count, window) -> bind group
-    std::unordered_map<ResourcePairKey, uint32_t, ResourcePairKeyHash> indirect_groups_;  // (args, count) -> bind group
+    std::unordered_map<IndirectConstantsKey, BoundedGroupEntry, IndirectConstantsKeyHash> indirect_constants_groups_;
+    std::deque<std::pair<uint64_t, IndirectConstantsKey>> indirect_constants_lru_;
+    uint64_t indirect_constants_tick_ = 0;
+    std::unordered_map<ResourcePairKey, BoundedGroupEntry, ResourcePairKeyHash> indirect_groups_;  // (args, count) -> bind group
+    std::deque<std::pair<uint64_t, ResourcePairKey>> indirect_group_lru_;
+    uint64_t indirect_group_tick_ = 0;
     uint32_t indirect_cursor_ = 0;
     std::unordered_map<MeshLayoutKey, PipelineLayoutRecord*, MeshLayoutKeyHash> mesh_layouts_;
     GroupLayoutRecord* empty_group_layout_ = nullptr;
@@ -1163,6 +1209,9 @@ private:
     std::vector<uint32_t> deferred_destroys_;
     std::unordered_set<uint32_t> deferred_destroy_set_;
     uint64_t synced_present_count_ = 0;
+
+    gpu::BindGroupBudget bind_group_budget_;
+    std::atomic<uint64_t> next_budget_owner_id_{1};
 };
 
 // Graphics PSO as seen by the bridge: the G7 GraphicsPso plus everything needed to emit its packets.
@@ -1590,7 +1639,8 @@ private:
     // last reference and not parked in the device warm pool). Any warm-pool victims evicted to make
     // room are appended to `warm_evicted` (when non-null).
     bool release_bind_group_locked(uint32_t id, bool allow_warm_park = true,
-                                   std::vector<uint32_t>* warm_evicted = nullptr);
+                                   std::vector<uint32_t>* warm_evicted = nullptr,
+                                   bool count_budget_evict = false);
     void invalidate_resources_locked(std::span<const uint32_t> resource_ids,
                                      std::span<const uint32_t> view_ids,
                                      std::vector<uint32_t>* retired_bgs);
@@ -1599,6 +1649,15 @@ private:
                                     std::vector<uint32_t>* retired_bgs);
     void queue_invalidation(std::span<const uint32_t> resource_ids, std::span<const uint32_t> view_ids);
     void drain_invalidations_locked();
+    uint64_t budget_owner_id() const noexcept { return budget_owner_id_; }
+    void pin_budget_bind_group_locked(uint32_t bg_id);
+    void unpin_all_budget_bind_groups_locked();
+    void try_unpin_if_executed();
+    void evict_budget_bind_groups_locked(std::span<const uint32_t> candidate_ids,
+                                         std::vector<uint32_t>* to_destroy);
+    bool try_evict_budget_bind_groups(std::span<const uint32_t> candidate_ids,
+                                      std::vector<uint32_t>* to_destroy);
+    void queue_budget_eviction(std::span<const uint32_t> candidate_ids);
     void note_recorded_resource(uint32_t resource_id);
     // note_recorded_resource for each id in order (zeros skipped), each lock taken once (#663).
     void note_recorded_resources(std::span<const uint32_t> resource_ids);
@@ -1736,10 +1795,14 @@ private:
     bool executed_ = false;
     std::vector<uint32_t> pending_invalidated_resources_;
     std::vector<uint32_t> pending_invalidated_views_;
+    std::vector<uint32_t> pending_budget_evictions_;
     std::unordered_set<uint64_t> invalidated_key_hashes_;
     std::vector<uint32_t> invalidated_bgs_to_retire_;
     std::atomic<uint64_t> pending_invalidation_epoch_{0};
     uint64_t seen_invalidation_epoch_ = 0;
+    uint64_t budget_owner_id_ = 0;
+    std::vector<uint32_t> pinned_budget_bgs_;
+    std::unordered_set<uint32_t> pinned_budget_set_;
     // Storage redirects the last gpu_entries call made, and those of each bind group (by gpu id).
     std::vector<StorageRedirect> pending_redirects_;
     uint32_t pending_null_writes_ = 0;  // null writable storage bindings of the last gpu_entries call

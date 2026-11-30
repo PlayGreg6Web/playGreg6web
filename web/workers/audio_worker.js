@@ -580,6 +580,8 @@
       this._directResampleLastFrame = new Float32Array(GUEST_PCM_RING_CHANNELS);
       this._directResampleHasActive = false;
       this._directResampleInUnderrun = false;
+      this._directResampleFadeOutPos = 0;
+      this._directResampleFadeOutTotal = 0;
       this._directResampleFadeInPos = 0;
       this._directResampleFadeInTotal = 0;
       this._inDrainTick = false;
@@ -951,6 +953,14 @@
       if (nextRate !== this.sampleRate) {
         this.sampleRate = nextRate;
         this._guestResamplerState.phase = 0.0;
+      this._directResampleFadeOutPos = 0;
+      this._directResampleFadeOutTotal = 0;
+      this._directResampleFadeInPos = 0;
+      this._directResampleFadeInTotal = 0;
+      this._directResampleHasActive = false;
+      this._directResampleInUnderrun = false;
+      this._directResampleLastFrame[0] = 0.0;
+      this._directResampleLastFrame[1] = 0.0;
         this._resamplerState.phase = 0.0;
         this._lastResampleSrcRate = null;
         if (this._guestRing && this._guestRing.sampleRate !== nextRate) {
@@ -1056,6 +1066,14 @@
         this._guestRing
       ) {
         this._guestResamplerState.phase = 0.0;
+      this._directResampleFadeOutPos = 0;
+      this._directResampleFadeOutTotal = 0;
+      this._directResampleFadeInPos = 0;
+      this._directResampleFadeInTotal = 0;
+      this._directResampleHasActive = false;
+      this._directResampleInUnderrun = false;
+      this._directResampleLastFrame[0] = 0.0;
+      this._directResampleLastFrame[1] = 0.0;
         this._trimGuestBacklog(
           this._guestResumeHighWatermarkFrames,
           this._guestResumeTargetWatermarkFrames,
@@ -1123,6 +1141,14 @@
         this._guestRing
       ) {
         this._guestResamplerState.phase = 0.0;
+      this._directResampleFadeOutPos = 0;
+      this._directResampleFadeOutTotal = 0;
+      this._directResampleFadeInPos = 0;
+      this._directResampleFadeInTotal = 0;
+      this._directResampleHasActive = false;
+      this._directResampleInUnderrun = false;
+      this._directResampleLastFrame[0] = 0.0;
+      this._directResampleLastFrame[1] = 0.0;
         this._trimGuestBacklog(
           this._guestResumeHighWatermarkFrames,
           this._guestResumeTargetWatermarkFrames,
@@ -1704,6 +1730,14 @@
         this._guestFadeCurve = sanitizeFadeCurve(descriptor.fadeCurve, this._guestFadeCurve);
       }
       this._guestResamplerState.phase = 0.0;
+      this._directResampleFadeOutPos = 0;
+      this._directResampleFadeOutTotal = 0;
+      this._directResampleFadeInPos = 0;
+      this._directResampleFadeInTotal = 0;
+      this._directResampleHasActive = false;
+      this._directResampleInUnderrun = false;
+      this._directResampleLastFrame[0] = 0.0;
+      this._directResampleLastFrame[1] = 0.0;
 
       if (descriptor.resetStats === true) {
         this._guestFramesDrained = 0;
@@ -1774,6 +1808,14 @@
       this._guestRingExplicitQuantum = false;
       this._guestRingAutoPump = false;
       this._guestResamplerState.phase = 0.0;
+      this._directResampleFadeOutPos = 0;
+      this._directResampleFadeOutTotal = 0;
+      this._directResampleFadeInPos = 0;
+      this._directResampleFadeInTotal = 0;
+      this._directResampleHasActive = false;
+      this._directResampleInUnderrun = false;
+      this._directResampleLastFrame[0] = 0.0;
+      this._directResampleLastFrame[1] = 0.0;
       if (!this._shouldRunTimer()) {
         this._stopDrainTimer();
       }
@@ -2082,6 +2124,8 @@
 
         const useCosine = drainFadeCurve !== 'linear';
         if (outFramesWritten > 0 && drainDeclickFrames > 0 && fillSilence) {
+          this._directResampleFadeOutPos = 0;
+          this._directResampleFadeOutTotal = 0;
           if (this._directResampleInUnderrun) {
             this._directResampleInUnderrun = false;
             this._directResampleFadeInPos = 0;
@@ -2128,48 +2172,102 @@
           if (drainDeclickFrames > 0 && fillSilence) {
             this._directResampleFadeInPos = 0;
             this._directResampleFadeInTotal = 0;
-            if (outFramesWritten > 0 || this._directResampleHasActive) {
+            if (
+              this._directResampleFadeOutTotal === 0 &&
+              (outFramesWritten > 0 || this._directResampleHasActive)
+            ) {
               if (outFramesWritten > 0) {
                 const lastBase = (outFramesWritten - 1) * GUEST_PCM_RING_CHANNELS;
                 this._directResampleLastFrame[0] = output[lastBase];
                 this._directResampleLastFrame[1] = output[lastBase + 1];
               }
-              const fadeFrames =
-                drainDeclickFrames < underrunFrames ? drainDeclickFrames : underrunFrames;
-              if (useCosine) {
-                if (
-                  applyHalfCosineTailFadeOut(
+              this._directResampleFadeOutPos = 0;
+              this._directResampleFadeOutTotal = drainDeclickFrames;
+              this._guestUnderrunFadeCount += 1;
+              this._directResampleHasActive = false;
+            }
+
+            if (this._directResampleFadeOutTotal > 0) {
+              const total = this._directResampleFadeOutTotal;
+              const startPos = this._directResampleFadeOutPos;
+              const remainingFade = total - startPos;
+              const fadeCount = underrunFrames < remainingFade ? underrunFrames : remainingFade;
+
+              if (startPos === 0 && fadeCount === total) {
+                if (useCosine) {
+                  if (
+                    applyHalfCosineTailFadeOut(
+                      output,
+                      GUEST_PCM_RING_CHANNELS,
+                      outFramesWritten,
+                      fadeCount,
+                      this._directResampleLastFrame,
+                      true
+                    )
+                  ) {
+                    this._fastCosineRamps += 1;
+                  }
+                } else {
+                  applyLinearTailFadeOut(
                     output,
                     GUEST_PCM_RING_CHANNELS,
                     outFramesWritten,
-                    fadeFrames,
+                    fadeCount,
                     this._directResampleLastFrame,
                     true
-                  )
-                ) {
-                  this._fastCosineRamps += 1;
+                  );
                 }
               } else {
-                applyLinearTailFadeOut(
-                  output,
-                  GUEST_PCM_RING_CHANNELS,
-                  outFramesWritten,
-                  fadeFrames,
-                  this._directResampleLastFrame,
-                  true
-                );
+                const lastL = this._directResampleLastFrame[0];
+                const lastR = this._directResampleLastFrame[1];
+                let cosVal = 1.0;
+                let cosDelta = 0.0;
+                let k = 0.0;
+                if (useCosine && fadeCount > 0) {
+                  const fadeStep = Math.PI / total;
+                  const sinHalf = Math.sin(0.5 * fadeStep);
+                  const twoSinHalfSq = 2.0 * sinHalf * sinHalf;
+                  k = 2.0 * twoSinHalfSq;
+                  if (startPos === 0) {
+                    cosVal = 1.0 - twoSinHalfSq;
+                    cosDelta = -twoSinHalfSq - k * cosVal;
+                  } else {
+                    cosVal = Math.cos((startPos + 1) * fadeStep);
+                    cosDelta = Math.cos((startPos + 2) * fadeStep) - cosVal;
+                  }
+                  this._fastCosineRamps += 1;
+                }
+                for (let i = 0; i < fadeCount; i++) {
+                  const stepIdx = startPos + i;
+                  const scale = useCosine
+                    ? stepIdx === total - 1
+                      ? 0.0
+                      : 0.5 * (1.0 + cosVal)
+                    : (total - 1 - stepIdx) / total;
+                  const base = (outFramesWritten + i) * GUEST_PCM_RING_CHANNELS;
+                  output[base] = scale === 0.0 ? 0.0 : lastL * scale;
+                  output[base + 1] = scale === 0.0 ? 0.0 : lastR * scale;
+                  if (useCosine && i + 1 < fadeCount) {
+                    cosVal += cosDelta;
+                    cosDelta -= k * cosVal;
+                  }
+                }
               }
-              if (outFramesWritten + fadeFrames < requestedFrames) {
+
+              this._directResampleFadeOutPos = startPos + fadeCount;
+              if (this._directResampleFadeOutPos >= total) {
+                this._directResampleFadeOutPos = 0;
+                this._directResampleFadeOutTotal = 0;
+                this._directResampleLastFrame[0] = 0.0;
+                this._directResampleLastFrame[1] = 0.0;
+              }
+              if (outFramesWritten + fadeCount < requestedFrames) {
                 output.fill(
                   0,
-                  (outFramesWritten + fadeFrames) * GUEST_PCM_RING_CHANNELS,
+                  (outFramesWritten + fadeCount) * GUEST_PCM_RING_CHANNELS,
                   requestedFrames * GUEST_PCM_RING_CHANNELS
                 );
               }
-              this._guestUnderrunFadeCount += 1;
-              this._directResampleHasActive = false;
-              this._directResampleLastFrame[0] = 0.0;
-              this._directResampleLastFrame[1] = 0.0;
             } else {
               output.fill(
                 0,
@@ -2418,6 +2516,14 @@
       this._stalledFullSinceMs = null;
       this._lastObservedReadCursor = null;
       this._guestResamplerState.phase = 0.0;
+      this._directResampleFadeOutPos = 0;
+      this._directResampleFadeOutTotal = 0;
+      this._directResampleFadeInPos = 0;
+      this._directResampleFadeInTotal = 0;
+      this._directResampleHasActive = false;
+      this._directResampleInUnderrun = false;
+      this._directResampleLastFrame[0] = 0.0;
+      this._directResampleLastFrame[1] = 0.0;
       this._guestFramesDrained = 0;
       this._guestUnderruns = 0;
       this._guestUnderrunFrames = 0;
@@ -2428,12 +2534,6 @@
       this._guestRecoveryFadeCount = 0;
       this._guestTrimmedFrames = 0;
       this._guestTrimCount = 0;
-      this._directResampleLastFrame[0] = 0.0;
-      this._directResampleLastFrame[1] = 0.0;
-      this._directResampleHasActive = false;
-      this._directResampleInUnderrun = false;
-      this._directResampleFadeInPos = 0;
-      this._directResampleFadeInTotal = 0;
       this._lastTelemetryBroadcastMs = null;
       this._lastBroadcastFramesDrained = -1;
       this._lastBroadcastGuestFramesDrained = -1;
@@ -3381,9 +3481,10 @@
           return;
         }
 
-        if (msg.setVolume) {
-          if (typeof msg.volume === 'number' && Number.isFinite(msg.volume)) {
-            this.volume = clampVolume(msg.volume);
+        if (msg.setVolume || msg.type === 'setVolume' || msg.type === 'setMasterGain') {
+          const rawVol = msg.volume !== undefined ? msg.volume : msg.gain;
+          if (typeof rawVol === 'number' && Number.isFinite(rawVol)) {
+            this.volume = clampVolume(rawVol);
           }
           if (typeof msg.muted === 'boolean') {
             this.muted = msg.muted;
@@ -3403,7 +3504,7 @@
           return;
         }
 
-        if (msg.setMute) {
+        if (msg.setMute || msg.type === 'setMuted' || msg.type === 'setMute') {
           this.muted = Boolean(msg.muted);
           if (this.ring) {
             this.ring.setMuted(this.muted);

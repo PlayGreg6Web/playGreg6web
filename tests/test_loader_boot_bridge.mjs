@@ -5101,3 +5101,70 @@ test('Wave-6 (#663, #1077): createMemfsPipelineDumpSyncer drains fetch response 
   assert.equal(textDrains, 1, 'text() fallback must drain when arrayBuffer() is absent');
   assert.equal(bodyCancels, 2, 'body.cancel() must run when only body exists or arrayBuffer() throws');
 });
+
+test('loader parses ?skipShaders and ?safeSkips query params and forwards them to wgpu_worker init', () => {
+  const loaderMod = require('../web/loader.js');
+  assert.equal(typeof loaderMod.parseSkipShadersQueryOptions, 'function');
+
+  const parsed = loaderMod.parseSkipShadersQueryOptions(
+    'http://127.0.0.1:8141/?safeSkips=1&skipShaders=0x1d5ef96dc60f41ea,0xFFFFFFFFFFFFFFFF,0xdeadbeef,not-hex,0x0'
+  );
+  assert.equal(parsed.safeSkips, true);
+  assert.deepEqual(parsed.skipShaders, [
+    '0x1d5ef96dc60f41ea',
+    '0xffffffffffffffff',
+    '0x00000000deadbeef',
+  ]);
+
+  const payloads = loaderMod.createWorkerBootInitPayloads({
+    dataBase: '/game',
+    width: 1280,
+    height: 720,
+  });
+  loaderMod.applySkipShadersToGpuInit(payloads.gpuInit, {
+    locationSearch: '?safeSkips=1&skipShaders=0x8000000000000001',
+    skipShaders: ['0xaaaa1111bbbb2222'],
+  });
+  assert.equal(payloads.gpuInit.safeSkips, true);
+  assert.deepEqual(payloads.gpuInit.skipShaders, [
+    '0x8000000000000001',
+    '0xaaaa1111bbbb2222',
+  ]);
+
+  const payloadsWithTransfers = loaderMod.createWorkerBootInitPayloadsWithTransfers({
+    dataBase: '/game',
+    width: 1280,
+    height: 720,
+  });
+  loaderMod.applySkipShadersToGpuInit(payloadsWithTransfers.gpuInit, {
+    locationSearch: '?safeSkips=1&skipShaders=0x1111222233334444',
+    safeSkips: false,
+  });
+  assert.equal(payloadsWithTransfers.gpuInit.safeSkips, false);
+  assert.deepEqual(payloadsWithTransfers.gpuInit.skipShaders, ['0x1111222233334444']);
+
+  const forwarded = [];
+  const sampleBreakdown = { frames: 5, avgPerFrameMs: { totalMs: 4.2 } };
+  const samplePassCmd = { totalMs: 2.1, totalCount: 15 };
+  const sampleTimeline = { capacity: 256, sampleCount: 3, peak: { vramBytes: 1024 } };
+  const sampleQuarantine = { enabled: true, quarantinedDrawsSkipped: 2 };
+  loaderMod.forwardGpuWorkerMessage(
+    {
+      type: 'gpu-telemetry',
+      framesPresented: 5,
+      pipelineDiagnostics: {
+        liveRenderPipelines: 1,
+        frame_breakdown: sampleBreakdown,
+        pass_cmd_ms: samplePassCmd,
+        memory_timeline: sampleTimeline,
+        shader_quarantine: sampleQuarantine,
+      },
+    },
+    (m) => forwarded.push(m)
+  );
+  assert.equal(forwarded.length, 1);
+  assert.deepEqual(forwarded[0].frame_breakdown, sampleBreakdown);
+  assert.deepEqual(forwarded[0].pass_cmd_ms, samplePassCmd);
+  assert.deepEqual(forwarded[0].memory_timeline, sampleTimeline);
+  assert.deepEqual(forwarded[0].shader_quarantine, sampleQuarantine);
+});

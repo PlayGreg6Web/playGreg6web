@@ -410,7 +410,7 @@ fn s72_interstage_location_wrap_parity_mod_15_between_vs_and_ps() {
     vs_words.push(enc_sopp(0x01, 0));
 
     let vs_out = translate_and_validate(&vs_words, Rdna2StageOverride::Vertex);
-    assert_eq!(vs_out.binding_summary.output_locations, vec![0, 1]);
+    assert_eq!(vs_out.binding_summary.output_locations, vec![0, 1, 15]);
 
     // PS reading attr15 (Vintrp f32) and attr16 (v_interp_p1ll_f16) -> MUST ALSO wrap modulo 15
     // to @location(0) and @location(1) so VS outputs and PS inputs match identically!
@@ -423,8 +423,8 @@ fn s72_interstage_location_wrap_parity_mod_15_between_vs_and_ps() {
     let ps_out = translate_and_validate(&ps_words, Rdna2StageOverride::Pixel);
     assert_eq!(
         ps_out.binding_summary.fragment_input_locations,
-        vs_out.binding_summary.output_locations,
-        "VS and PS inter-stage @location wrapping must match modulo 15:\nVS:\n{}\nPS:\n{}",
+        vec![0, 1],
+        "Legacy VS and PS locations must retain modulo-15 parity; the VS additionally preserves PARAM15:\nVS:\n{}\nPS:\n{}",
         vs_out.wgsl,
         ps_out.wgsl
     );

@@ -1,0 +1,655 @@
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <optional>
+#include <thread>
+#include <unordered_set>
+#include <vector>
+
+#include "abi/playgta6_abi.h"
+#include "gpu/bind_group_budget.h"
+#include "gpu/cmd_encoder.h"
+#include "gpu/d3d12_guest_objects.h"
+#include "gpu/descriptor_heap.h"
+#include "gpu/pso_cache.h"
+#include "gpu/state_bridge.h"
+#include "guest/com_bridge.h"
+#include "os/vmem.h"
+
+namespace {
+
+std::atomic<int> g_failures{0};
+
+void check_impl(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL [test_bind_group_budget.cpp:%d]: %s\n", line, expr);
+        g_failures.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+#define CHECK(expr) check_impl(static_cast<bool>(expr), #expr, __LINE__)
+
+using namespace playgta6;
+namespace bridge = playgta6::gpu::bridge;
+namespace d3d = playgta6::gpu::d3d12_state;
+namespace pso = playgta6::gpu::pso;
+
+struct Packet {
+    GpuOpcode opcode{};
+    std::vector<uint8_t> payload;
+};
+
+std::vector<Packet> decode(const gpu::CommandEncoder& enc, size_t from = 0) {
+    std::vector<Packet> out;
+    size_t off = from;
+    while (off + sizeof(GpuPacketHeader) <= enc.size()) {
+        GpuPacketHeader h{};
+        std::memcpy(&h, enc.data() + off, sizeof(h));
+        off += sizeof(h);
+        Packet p;
+        p.opcode = static_cast<GpuOpcode>(h.opcode);
+        p.payload.assign(enc.data() + off, enc.data() + off + h.payload_bytes);
+        off += h.payload_bytes;
+        out.push_back(std::move(p));
+    }
+    CHECK(off == enc.size());
+    return out;
+}
+
+template <typename T>
+T pod(const Packet& p, size_t offset = 0) {
+    T v{};
+    if (p.payload.size() >= offset + sizeof(T)) {
+        std::memcpy(&v, p.payload.data() + offset, sizeof(T));
+    }
+    return v;
+}
+
+d3d::DescriptorHeap* make_heap(d3d::DescriptorHeapRegistry& reg, d3d::DescriptorHeapType type, uint32_t n,
+                               bool visible) {
+    d3d::DescriptorHeapDesc desc;
+    desc.type = type;
+    desc.num_descriptors = n;
+    desc.flags = visible ? d3d::DescriptorHeapFlags::ShaderVisible : d3d::DescriptorHeapFlags::None;
+    d3d::DescriptorHeap* heap = nullptr;
+    CHECK(reg.create_heap(desc, &heap) == d3d::Status::Ok);
+    return heap;
+}
+
+GpuBindGroupLayoutEntry layout_entry(uint32_t binding, uint32_t visibility, GpuBindingLayoutType type,
+                                     uint8_t binding_type, uint8_t view_dimension = 0, uint8_t flags = 0) {
+    GpuBindGroupLayoutEntry e{};
+    e.binding = binding;
+    e.visibility = visibility;
+    e.type = static_cast<uint8_t>(type);
+    e.binding_type = binding_type;
+    e.view_dimension = view_dimension;
+    e.flags = flags;
+    return e;
+}
+
+d3d::ShaderBinding join(uint32_t binding, d3d::DescriptorRangeType cls, uint32_t reg, bool root_constants = false) {
+    d3d::ShaderBinding b;
+    b.binding = binding;
+    b.register_class = cls;
+    b.shader_register = reg;
+    b.root_constants = root_constants;
+    return b;
+}
+
+// Reusable multi-list fixture with many distinct textures in a shader-visible SRV heap so each
+// descriptor-table slot yields a distinct GPU bind group.
+struct BudgetScene {
+    static constexpr uint32_t kSwapchain = 100;
+    static constexpr uint32_t kVertexBuffer = 200;
+    static constexpr uint32_t kTexBase = 500;
+    static constexpr uint32_t kVsModule = 1;
+    static constexpr uint32_t kFsModule = 2;
+    static constexpr uint64_t kVs = 0xA101;
+    static constexpr uint64_t kPs = 0xB202;
+
+    d3d::DescriptorHeapRegistry heaps;
+    d3d::ResourceStateRegistry states;
+    std::atomic<uint32_t> deferred_creates{0};
+    bridge::StateBridgeDevice device;
+    d3d::DescriptorHeap* rtv_heap = nullptr;
+    d3d::DescriptorHeap* srv_heap = nullptr;
+    d3d::RootSignature root_signature;
+    std::unique_ptr<bridge::GraphicsPipelineState> pso;
+    uint32_t num_textures = 0;
+
+    static bridge::BridgeOptions make_options(size_t budget_limit, bool device_shared,
+                                              std::atomic<uint32_t>* deferred_counter) {
+        bridge::BridgeOptions o;
+        auto next = std::make_shared<std::atomic<uint32_t>>(10000u);
+        o.id_allocator = [next] { return next->fetch_add(1u, std::memory_order_relaxed); };
+        o.share_bind_groups = true;
+        o.max_live_bind_groups = budget_limit;
+        if (device_shared) {
+            o.defer_device_object = [deferred_counter](uint32_t, gpu::CommandEncoder&) {
+                if (deferred_counter != nullptr) {
+                    deferred_counter->fetch_add(1u, std::memory_order_relaxed);
+                }
+            };
+        }
+        return o;
+    }
+
+    BudgetScene(size_t budget_limit, uint32_t texture_count, bool device_shared)
+        : device(heaps, make_options(budget_limit, device_shared, &deferred_creates), &states),
+          num_textures(texture_count) {
+        rtv_heap = make_heap(heaps, d3d::DescriptorHeapType::Rtv, 2, false);
+        srv_heap = make_heap(heaps, d3d::DescriptorHeapType::CbvSrvUav, std::max(texture_count, 8u), true);
+
+        device.register_texture(kSwapchain, {pso::DxgiFormat::B8G8R8A8_UNORM, 640, 360, 1, 1, 1,
+                                             GpuTextureDimension::Dim2D, true});
+        CHECK(heaps.create_render_target_view(kSwapchain, nullptr, rtv_heap->cpu_handle(0)) == d3d::Status::Ok);
+
+        for (uint32_t i = 0; i < texture_count; ++i) {
+            const uint32_t tex_id = kTexBase + i;
+            device.register_texture(tex_id, {pso::DxgiFormat::R8G8B8A8_UNORM, 64, 64, 1, 1, 1,
+                                             GpuTextureDimension::Dim2D, false});
+            d3d::ViewDesc srv;
+            srv.format = 28;  // R8G8B8A8_UNORM
+            srv.dimension = d3d::ViewDimension::Texture2D;
+            srv.first_mip = 0;
+            srv.mip_levels = 1;
+            CHECK(heaps.create_shader_resource_view(tex_id, &srv, srv_heap->cpu_handle(i)) == d3d::Status::Ok);
+        }
+
+        device.register_shader_module(kVs, kVsModule);
+        device.register_shader_module(kPs, kFsModule);
+
+        d3d::RootSignatureDesc rs;
+        d3d::RootParameterDesc table;
+        table.parameter_type = d3d::RootParameterType::DescriptorTable;
+        d3d::DescriptorRangeDesc srv_range;
+        srv_range.range_type = d3d::DescriptorRangeType::Srv;
+        srv_range.num_descriptors = 1;
+        table.ranges.push_back(srv_range);
+        rs.parameters.push_back(table);
+        rs.static_samplers.push_back(d3d::StaticSamplerDesc{});
+        CHECK(d3d::RootSignature::build(rs, &root_signature).ok());
+
+        bridge::PipelineLayoutDesc layout;
+        layout.content_id = 0x1122334455667788ull;
+        bridge::GroupLayoutDesc group;
+        group.content_id = 0x472f25790659490full;
+        group.bindings.push_back({layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Texture,
+                                               static_cast<uint8_t>(GpuTextureSampleType::Float),
+                                               static_cast<uint8_t>(GpuTextureViewDimension::Dim2D)),
+                                  join(0, d3d::DescriptorRangeType::Srv, 0)});
+        group.bindings.push_back({layout_entry(1, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Sampler,
+                                               static_cast<uint8_t>(GpuSamplerBindingType::Filtering)),
+                                  join(1, d3d::DescriptorRangeType::Sampler, 0)});
+        layout.groups.push_back(group);
+        device.register_pipeline_layout(kVs, kPs, layout);
+
+        static const pso::D3D12InputElementDesc elements[] = {
+            {"POSITION", 0, pso::DxgiFormat::R32G32B32_FLOAT, 0, 0, pso::D3D12InputClassification::PerVertexData, 0},
+        };
+        pso::D3D12GraphicsPsoDesc desc{};
+        desc.root_signature_id = 7;
+        desc.vs = kVs;
+        desc.ps = kPs;
+        desc.pInputElementDescs = elements;
+        desc.NumInputElements = 1;
+        desc.NumRenderTargets = 1;
+        desc.RTVFormats[0] = pso::DxgiFormat::B8G8R8A8_UNORM;
+        pso = device.create_graphics_pipeline_state(desc, &root_signature);
+        CHECK(pso->diagnostics() == 0);
+    }
+
+    void begin_list(bridge::CommandListBridge& list) {
+        d3d::DescriptorHeap* visible[] = {srv_heap};
+        CHECK(list.SetDescriptorHeaps(1, visible) == d3d::Status::Ok);
+        CHECK(list.SetGraphicsRootSignature(&root_signature) == d3d::Status::Ok);
+        list.SetPipelineState(pso.get());
+        const d3d::CpuDescriptorHandle rtv0 = rtv_heap->cpu_handle(0);
+        list.OMSetRenderTargets(1, &rtv0, false, nullptr);
+        list.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
+        const gpu::d3d12_xs::D3D12VertexBufferView vb{kVertexBuffer, 0, 36, 12};
+        list.IASetVertexBuffers(0, 1, &vb);
+    }
+
+    void draw_slot(bridge::CommandListBridge& list, uint32_t slot) {
+        CHECK(list.SetGraphicsRootDescriptorTable(0, srv_heap->gpu_handle(slot)) == d3d::Status::Ok);
+        list.DrawInstanced(3, 1, 0, 0);
+    }
+};
+
+void test_env_value_parsing() {
+    using namespace playgta6::gpu;
+    CHECK(parse_bind_group_budget_value(nullptr, 16384) == 16384);
+    CHECK(parse_bind_group_budget_value("", 16384) == 16384);
+    CHECK(parse_bind_group_budget_value("0", 16384) == 0);
+    CHECK(parse_bind_group_budget_value("4096", 16384) == 4096);
+    CHECK(parse_bind_group_budget_value("-1", 16384) == 16384);
+    CHECK(parse_bind_group_budget_value(" 128", 16384) == 16384);
+    CHECK(parse_bind_group_budget_value("128abc", 16384) == 16384);
+    CHECK(parse_bind_group_budget_value("not_a_number", 16384) == 16384);
+    CHECK(parse_bind_group_budget_value("999999999999999999999999999999", 16384) == 16384);
+}
+
+void test_lru_and_pin_semantics() {
+    using namespace playgta6::gpu;
+    BindGroupBudget budget(4);
+    CHECK(budget.limit() == 4);
+    CHECK(budget.live() == 0);
+    CHECK(!budget.over_limit());
+
+    // Zero id is safely ignored.
+    CHECK(!budget.track(0, 1));
+    CHECK(!budget.pin(0));
+    CHECK(!budget.unpin(0));
+    CHECK(!budget.untrack(0));
+
+    // Insert 1..6 (exceeds limit=4).
+    for (uint32_t id = 1; id <= 6; ++id) {
+        CHECK(budget.track(id, id));
+    }
+    CHECK(budget.live() == 6);
+    CHECK(budget.over_limit());
+    // Touch 1 (oldest) so 2 becomes oldest.
+    CHECK(budget.touch(1));
+
+    // Pin 2 twice (refcounted pin): 2 must be skipped during eviction!
+    CHECK(budget.pin(2));
+    CHECK(budget.pin(2));
+    CHECK(budget.is_pinned(2));
+    CHECK(budget.stats().pinned == 1);
+
+    std::vector<BindGroupEvictCandidate> victims;
+    CHECK(budget.collect_eviction_candidates(&victims) == 2);
+    CHECK(victims.size() == 2);
+    // Oldest unpinned are 3 then 4 (1 was touched to MRU, 2 is pinned).
+    CHECK(victims[0].id == 3 && victims[0].owner_id == 3);
+    CHECK(victims[1].id == 4 && victims[1].owner_id == 4);
+
+    // Pop and untrack via evict_to_target.
+    CHECK(budget.evict_to_target(&victims) == 2);
+    CHECK(victims.size() == 2 && victims[0].id == 3 && victims[1].id == 4);
+    CHECK(!budget.contains(3) && !budget.contains(4));
+    CHECK(budget.live() == 4);
+    CHECK(!budget.over_limit());
+    CHECK(budget.stats().evicted == 2);
+    CHECK(budget.stats().peak_live == 6);
+
+    // First unpin on 2 keeps it pinned; second unpin moves it to MRU head of unpinned LRU.
+    CHECK(budget.unpin(2));
+    CHECK(budget.is_pinned(2));
+    const uint32_t batch_ids[] = {2, 99999u, 0u};
+    budget.unpin_batch(batch_ids);
+    CHECK(!budget.is_pinned(2));
+    CHECK(budget.stats().pinned == 0);
+
+    // Pin every remaining live entry (1, 2, 5, 6), shrink limit to 1: zero victims selectable.
+    for (uint32_t id : {1u, 2u, 5u, 6u}) {
+        CHECK(budget.pin(id));
+    }
+    budget.set_limit(1);
+    CHECK(budget.over_limit());
+    CHECK(budget.collect_eviction_candidates(&victims) == 0);
+    CHECK(budget.evict_to_target(&victims) == 0);
+    CHECK(budget.live() == 4);
+
+    // Copy telemetry counters + clear() preserves monotonic telemetry and limit.
+    budget.record_copy_reused(7);
+    budget.record_copy_destroyed(11);
+    budget.clear();
+    const BindGroupBudgetStats cleared = budget.stats();
+    CHECK(cleared.live == 0 && cleared.pinned == 0);
+    CHECK(cleared.limit == 1);
+    CHECK(cleared.peak_live == 6 && cleared.evicted == 2);
+    CHECK(cleared.copy_reused == 7 && cleared.copy_destroyed == 11);
+
+    // High-churn tombstone / free-list reuse test (12,000 insert+evict cycles at cap 64).
+    budget.set_limit(64);
+    for (uint32_t id = 100; id < 12100; ++id) {
+        CHECK(budget.track(id, 1));
+        if (budget.over_limit()) {
+            budget.evict_to_target(&victims);
+        }
+    }
+    CHECK(budget.live() == 64);
+    CHECK(budget.stats().evicted >= 11900);
+}
+
+void run_multi_list_cap_test(bool device_shared) {
+    constexpr size_t kCap = 128;
+    constexpr size_t kNumLists = 16;
+    constexpr uint32_t kDrawsPerList = 60;  // 16 * 60 = 960 distinct bind groups >> 128
+    constexpr uint32_t kTotalTextures = static_cast<uint32_t>(kNumLists * kDrawsPerList);
+
+    BudgetScene scene(kCap, kTotalTextures, device_shared);
+    std::vector<gpu::CommandEncoder> encoders(kNumLists);
+    std::vector<std::unique_ptr<bridge::CommandListBridge>> lists;
+    lists.reserve(kNumLists);
+    for (size_t i = 0; i < kNumLists; ++i) {
+        lists.push_back(std::make_unique<bridge::CommandListBridge>(scene.device, encoders[i]));
+    }
+
+    // Record distinct bind groups on all 16 command lists. Each list executes once and then sits
+    // IDLE (never calls Reset again!), mirroring the #1077 many-idle-lists blowup.
+    uint64_t present_frame = 0;
+    std::unordered_set<uint32_t> destroyed_ids;
+    for (size_t i = 0; i < kNumLists; ++i) {
+        scene.begin_list(*lists[i]);
+        const uint32_t base = static_cast<uint32_t>(i * kDrawsPerList);
+        for (uint32_t j = 0; j < kDrawsPerList; ++j) {
+            scene.draw_slot(*lists[i], base + j);
+        }
+        lists[i]->Close();
+        gpu::CommandEncoder prelude;
+        lists[i]->refresh_memory_bind_groups(prelude);
+
+        // Advance frame: executed idle lists unpin and global eviction reclaims older lists' groups.
+        gpu::CommandEncoder flush_enc;
+        scene.device.advance_present_frame(++present_frame, flush_enc);
+        for (const Packet& pk : decode(flush_enc)) {
+            if (pk.opcode == GpuOpcode::DestroyResource) {
+                destroyed_ids.insert(pod<GpuDestroyResourcePayload>(pk).id);
+            }
+        }
+        // Global live count must stay strictly within budget after frame advance!
+        CHECK(scene.device.bind_group_budget_stats().live <= kCap);
+    }
+
+    const gpu::BindGroupBudgetStats mid = scene.device.bind_group_budget_stats();
+    CHECK(mid.live <= kCap);
+    CHECK(mid.evicted >= kTotalTextures - kCap);
+    CHECK(!destroyed_ids.empty());
+    // Older idle list 0 must have had its cached bind groups evicted across lists without Reset().
+    CHECK(lists[0]->cached_bind_group_count() < kDrawsPerList);
+
+    // Subsequent draw on list 0 after Reset must cleanly recreate the evicted bind group and bind
+    // a fresh (non-destroyed) id!
+    const size_t enc0_before = encoders[0].size();
+    lists[0]->Reset();
+    scene.begin_list(*lists[0]);
+    scene.draw_slot(*lists[0], 0);
+    lists[0]->Close();
+
+    uint32_t rebound_id = 0;
+    std::unordered_set<uint32_t> created_after_reset;
+    for (const Packet& pk : decode(encoders[0], enc0_before)) {
+        if (pk.opcode == GpuOpcode::CreateBindGroup2) {
+            created_after_reset.insert(pod<GpuCreateBindGroup2Payload>(pk).id);
+        }
+        if (pk.opcode == GpuOpcode::SetBindGroup2) {
+            rebound_id = pod<GpuSetBindGroup2Payload>(pk).bind_group_id;
+        }
+    }
+    CHECK(rebound_id != 0);
+    CHECK(destroyed_ids.count(rebound_id) == 0);
+    if (!device_shared) {
+        CHECK(created_after_reset.count(rebound_id) == 1);
+    } else {
+        CHECK(scene.deferred_creates.load(std::memory_order_relaxed) > 0);
+    }
+
+    // Destroy all lists and flush deferred destroys: zero live bind groups remain in per-list mode,
+    // and warm pool stays bounded in device-shared mode.
+    lists.clear();
+    gpu::CommandEncoder final_flush;
+    scene.device.flush_deferred_destroys(final_flush);
+    if (!device_shared) {
+        CHECK(scene.device.bind_group_budget_stats().live == 0);
+    } else {
+        CHECK(scene.device.bind_group_budget_stats().live <= kCap);
+    }
+    CHECK(scene.device.bind_group_budget_stats().pinned == 0);
+}
+
+void test_global_cap_across_many_command_lists() {
+    run_multi_list_cap_test(/*device_shared=*/false);
+    run_multi_list_cap_test(/*device_shared=*/true);
+}
+
+void test_inflight_pinned_bind_groups_never_evicted() {
+    constexpr size_t kCap = 24;
+    constexpr uint32_t kProtectedCount = 20;
+    constexpr uint32_t kOtherDraws = 120;
+
+    BudgetScene scene(kCap, kProtectedCount + kOtherDraws, /*device_shared=*/false);
+    gpu::CommandEncoder enc_a, enc_b;
+    bridge::CommandListBridge list_a(scene.device, enc_a);
+    bridge::CommandListBridge list_b(scene.device, enc_b);
+
+    // List A records 20 bind groups and stays OPEN / UNSUBMITTED!
+    scene.begin_list(list_a);
+    for (uint32_t i = 0; i < kProtectedCount; ++i) {
+        scene.draw_slot(list_a, i);
+    }
+    std::unordered_set<uint32_t> protected_ids;
+    for (const Packet& pk : decode(enc_a)) {
+        if (pk.opcode == GpuOpcode::CreateBindGroup2) {
+            protected_ids.insert(pod<GpuCreateBindGroup2Payload>(pk).id);
+        }
+    }
+    CHECK(protected_ids.size() == kProtectedCount);
+    for (const uint32_t id : protected_ids) {
+        CHECK(scene.device.bind_group_budget().is_pinned(id));
+    }
+
+    // List B churns 120 bind groups across multiple Resets & Present advances, heavily exceeding kCap.
+    std::unordered_set<uint32_t> destroyed_during_inflight;
+    uint64_t frame = 0;
+    for (uint32_t batch = 0; batch < 6; ++batch) {
+        const size_t enc_b_mark = enc_b.size();
+        list_b.Reset();
+        scene.begin_list(list_b);
+        for (uint32_t j = 0; j < 20; ++j) {
+            scene.draw_slot(list_b, kProtectedCount + batch * 20u + j);
+        }
+        list_b.Close();
+        gpu::CommandEncoder prelude;
+        list_b.refresh_memory_bind_groups(prelude);
+
+        gpu::CommandEncoder flush_enc;
+        scene.device.advance_present_frame(++frame, flush_enc);
+        for (const Packet& pk : decode(enc_b, enc_b_mark)) {
+            if (pk.opcode == GpuOpcode::DestroyResource) {
+                destroyed_during_inflight.insert(pod<GpuDestroyResourcePayload>(pk).id);
+            }
+        }
+        for (const Packet& pk : decode(flush_enc)) {
+            if (pk.opcode == GpuOpcode::DestroyResource) {
+                destroyed_during_inflight.insert(pod<GpuDestroyResourcePayload>(pk).id);
+            }
+        }
+    }
+
+    // NONE of list A's in-flight bind groups may have been evicted or destroyed!
+    for (const uint32_t id : protected_ids) {
+        CHECK(destroyed_during_inflight.count(id) == 0);
+        CHECK(scene.device.bind_group_budget().contains(id));
+        CHECK(scene.device.bind_group_budget().is_pinned(id));
+    }
+    CHECK(list_a.cached_bind_group_count() == kProtectedCount);
+
+    // Now close, execute, and advance frame on list A: its pins release and eviction can reclaim them.
+    list_a.Close();
+    gpu::CommandEncoder prelude_a;
+    list_a.refresh_memory_bind_groups(prelude_a);
+    gpu::CommandEncoder flush_after_a;
+    scene.device.advance_present_frame(++frame, flush_after_a);
+    CHECK(scene.device.bind_group_budget_stats().pinned == 0);
+
+    // One more batch on list B pushes list A's now-unpinned bind groups out under the cap.
+    list_b.Reset();
+    scene.begin_list(list_b);
+    for (uint32_t j = 0; j < 24; ++j) {
+        scene.draw_slot(list_b, kProtectedCount + j);
+    }
+    list_b.Close();
+    gpu::CommandEncoder flush_final;
+    scene.device.advance_present_frame(++frame, flush_final);
+    CHECK(scene.device.bind_group_budget_stats().live <= kCap);
+    CHECK(list_a.cached_bind_group_count() < kProtectedCount);
+}
+
+void test_copy_path_cleanup_and_reuse() {
+    namespace com = playgta6::guest::com;
+    namespace dg = playgta6::gpu::d3d12_guest;
+
+    os::VirtualMemoryArena arena;
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+    {
+        dg::DeviceOptions opts;
+        opts.sink = [](const uint8_t*, size_t) {};
+        auto device = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        CHECK(device);
+        device->initialize_guest_payload();
+
+        bridge::StateBridgeDevice& sb = device->state_bridge();
+        constexpr uint32_t kMsaaSrc = 70001u;
+        constexpr uint32_t kMsaaDst = 70002u;
+        sb.register_texture(kMsaaSrc,
+                            {pso::DxgiFormat::R8G8B8A8_UNORM, 32, 32, 1, 1, 4, GpuTextureDimension::Dim2D, false});
+        sb.register_texture(kMsaaDst,
+                            {pso::DxgiFormat::R8G8B8A8_UNORM, 32, 32, 1, 1, 1, GpuTextureDimension::Dim2D, false});
+
+        // 200 MSAA resolve copy operations across frames: every transient bind group must be
+        // destroyed and counted in copy_destroyed with zero leaked live groups.
+        std::unordered_set<uint32_t> created_copy_bgs;
+        std::unordered_set<uint32_t> destroyed_copy_bgs;
+        for (uint32_t i = 0; i < 200; ++i) {
+            gpu::CommandEncoder enc;
+            CHECK(device->emit_msaa_resolve(kMsaaDst, 0, 0, kMsaaSrc, 0, 28, enc));
+            for (const Packet& pk : decode(enc)) {
+                if (pk.opcode == GpuOpcode::CreateBindGroup2) {
+                    created_copy_bgs.insert(pod<GpuCreateBindGroup2Payload>(pk).id);
+                }
+            }
+            gpu::CommandEncoder flush_enc;
+            CHECK(sb.advance_present_frame(i + 1u, flush_enc));
+            for (const Packet& pk : decode(flush_enc)) {
+                if (pk.opcode == GpuOpcode::DestroyResource) {
+                    destroyed_copy_bgs.insert(pod<GpuDestroyResourcePayload>(pk).id);
+                }
+            }
+        }
+        CHECK(created_copy_bgs.size() == 200);
+        for (const uint32_t id : created_copy_bgs) {
+            CHECK(destroyed_copy_bgs.count(id) == 1);
+        }
+        CHECK(sb.bind_group_budget_stats().copy_destroyed >= 200);
+        CHECK(sb.bind_group_budget_stats().live == 0);
+    }
+    com::reset_com_bridge();
+    com::set_guest_memory(nullptr);
+}
+
+void test_resource_destroy_reset_and_shutdown_cleanup() {
+    BudgetScene scene(/*budget_limit=*/64, /*texture_count=*/40, /*device_shared=*/false);
+    {
+        gpu::CommandEncoder enc1, enc2;
+        bridge::CommandListBridge list1(scene.device, enc1);
+        bridge::CommandListBridge list2(scene.device, enc2);
+
+        scene.begin_list(list1);
+        for (uint32_t i = 0; i < 20; ++i) {
+            scene.draw_slot(list1, i);
+        }
+        scene.begin_list(list2);
+        for (uint32_t i = 20; i < 40; ++i) {
+            scene.draw_slot(list2, i);
+        }
+        CHECK(scene.device.bind_group_budget_stats().live == 40);
+        CHECK(scene.device.bind_group_budget_stats().pinned == 40);
+
+        // Unregistering backing textures invalidates and untracks their bind groups.
+        for (uint32_t i = 0; i < 10; ++i) {
+            scene.device.unregister_resource(BudgetScene::kTexBase + i);
+        }
+        list1.flush_invalidations();
+        CHECK(scene.device.bind_group_budget_stats().live == 30);
+
+        // Reset unpins list1 and list2 cleanly.
+        list1.Reset();
+        list2.Reset();
+        CHECK(scene.device.bind_group_budget_stats().pinned == 0);
+    }
+    // Destroying both lists untracks all remaining bind groups cleanly.
+    CHECK(scene.device.bind_group_budget_stats().live == 0);
+    CHECK(scene.device.bind_group_budget_stats().pinned == 0);
+}
+
+void test_multithreaded_recording_safety() {
+    constexpr size_t kCap = 64;
+    constexpr uint32_t kThreads = 4;
+    constexpr uint32_t kSlotsPerThread = 40;
+    constexpr uint32_t kTotalTextures = kThreads * kSlotsPerThread;
+
+    BudgetScene scene(kCap, kTotalTextures, /*device_shared=*/true);
+    std::atomic<bool> stop_presenter{false};
+    std::thread presenter([&] {
+        uint64_t frame = 0;
+        while (!stop_presenter.load(std::memory_order_acquire)) {
+            gpu::CommandEncoder flush_enc;
+            scene.device.advance_present_frame(++frame, flush_enc);
+            scene.device.enforce_bind_group_budget(nullptr);
+            std::this_thread::yield();
+        }
+    });
+
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (uint32_t t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t] {
+            gpu::CommandEncoder enc;
+            bridge::CommandListBridge list(scene.device, enc);
+            const uint32_t base = t * kSlotsPerThread;
+            for (uint32_t iter = 0; iter < 15; ++iter) {
+                enc.clear();
+                list.Reset();
+                scene.begin_list(list);
+                for (uint32_t j = 0; j < 12; ++j) {
+                    scene.draw_slot(list, base + ((iter * 7u + j) % kSlotsPerThread));
+                }
+                list.Close();
+                gpu::CommandEncoder prelude;
+                list.refresh_memory_bind_groups(prelude);
+            }
+        });
+    }
+    for (std::thread& w : workers) {
+        w.join();
+    }
+    stop_presenter.store(true, std::memory_order_release);
+    presenter.join();
+
+    gpu::CommandEncoder final_flush;
+    scene.device.advance_present_frame(1000000u, final_flush);
+    scene.device.enforce_bind_group_budget(nullptr);
+    const gpu::BindGroupBudgetStats s = scene.device.bind_group_budget_stats();
+    CHECK(s.pinned == 0);
+    CHECK(s.live <= kCap);
+    CHECK(s.tracked_total > 0);
+}
+
+}  // namespace
+
+int main() {
+    test_env_value_parsing();
+    test_lru_and_pin_semantics();
+    test_global_cap_across_many_command_lists();
+    test_inflight_pinned_bind_groups_never_evicted();
+    test_copy_path_cleanup_and_reuse();
+    test_resource_destroy_reset_and_shutdown_cleanup();
+    test_multithreaded_recording_safety();
+
+    const int failures = g_failures.load(std::memory_order_relaxed);
+    if (failures != 0) {
+        std::fprintf(stderr, "FAILED: %d failure(s)\n", failures);
+        return 1;
+    }
+    std::printf("PASS: test_bind_group_budget\n");
+    return 0;
+}

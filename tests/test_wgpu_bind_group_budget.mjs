@@ -426,17 +426,21 @@ test('WgpuCommandProcessor: end-of-frame bind-group budget eviction + transparen
   });
   const rs = installRenderStatePackets(proc);
 
-  // Frame 0: create buffer, 2 layouts, and 5 v2 bind groups (IDs 101..105).
+  // Frame 0: create 5 distinct buffers, 2 layouts, and 5 v2 bind groups (IDs 101..105).
   const initStream = new StreamBuilder()
     .beginFrame()
     .createBuffer(1, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST, 256)
+    .createBuffer(2, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST, 256)
+    .createBuffer(3, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST, 256)
+    .createBuffer(4, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST, 256)
+    .createBuffer(5, BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_DST, 256)
     .createBindGroupLayout(10, 10n)
     .createBindGroupLayout(20, 20n)
     .createBindGroup2(101, 10, 1)
-    .createBindGroup2(102, 10, 1)
-    .createBindGroup2(103, 10, 1)
-    .createBindGroup2(104, 20, 1)
-    .createBindGroup2(105, 20, 1)
+    .createBindGroup2(102, 10, 2)
+    .createBindGroup2(103, 10, 3)
+    .createBindGroup2(104, 20, 4)
+    .createBindGroup2(105, 20, 5)
     .present()
     .finish();
   proc.executeCommandBuffer(initStream);

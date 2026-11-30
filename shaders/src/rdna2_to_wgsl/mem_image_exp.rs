@@ -1334,6 +1334,21 @@ impl IrEmitter {
                     },
                     Span::UNDEFINED,
                 );
+                if n == MAX_INTER_STAGE_LOCATIONS
+                    && let Some(&exact_member) = self.vs_param_member_index.get(&n)
+                {
+                    let exact_ptr = self.emit_expr(Expression::AccessIndex {
+                        base: base_ptr,
+                        index: exact_member,
+                    });
+                    self.func.body.push(
+                        Statement::Store {
+                            pointer: exact_ptr,
+                            value: val,
+                        },
+                        Span::UNDEFINED,
+                    );
+                }
                 true
             }
             (ShaderStage::Fragment, Rdna2ExportTarget::Mrt(n)) => {

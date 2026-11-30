@@ -10,6 +10,7 @@
         [--baseline NAME|DIR]
         [--input-script PRESET] [--shader-stage-dir DIR] [--stream-shaders | --no-stream-shaders]
         [--stream-threshold-mb MB] [--low-ram | --no-low-ram] [--pthread-pool-size N]
+        [--safe-skips] [--skip-shader HASH]
         [--boot-options JSON|FILE] [--report-to-log] [--max-wall-ms MS] [--dump-pipelines]
         [--quiet-server] [--warm-boot-check] [--warm-duration-s N]
 
@@ -146,6 +147,11 @@ LOW_RAM_V8_JS_FLAGS: tuple[str, ...] = (
 LOW_RAM_PTHREAD_POOL_SIZE = 4
 LOW_RAM_MAX_BUILD_JOBS = 2
 LOW_RAM_MAX_LINK_JOBS = 1
+
+# Known GPU-hang shader quarantine list matching tools/play_native.ps1 (-SafeSkips) and
+# web/workers/wgpu_frame_breakdown.js (SAFE_SKIP_SHADERS).
+SAFE_SKIP_SHADERS: tuple[str, ...] = ("0x1d5ef96dc60f41ea",)
+_SHADER_HASH_HEX_RE = re.compile(r"^(?:0[xX])?([0-9a-fA-F]{1,16})$")
 
 COPY_CHUNK_BYTES = 256 * 1024
 
@@ -1609,6 +1615,47 @@ def validate_hold_until_visible(raw: str | None) -> str | None:
     return cleaned
 
 
+def normalize_shader_hash(raw: str) -> str:
+    """Validate and normalize a 64-bit hex shader hash to canonical `0x` + 16 lower-hex digits."""
+    if not isinstance(raw, str):
+        raise RunnerError(
+            f"invalid --skip-shader {sanitize_text(str(raw))!r} (expected 0x plus 1..16 hex digits)"
+        )
+    cleaned = raw.strip()
+    match = _SHADER_HASH_HEX_RE.fullmatch(cleaned)
+    if not match:
+        raise RunnerError(
+            f"invalid --skip-shader {sanitize_text(raw)!r} (expected 0x plus 1..16 hex digits)"
+        )
+    val = int(match.group(1), 16)
+    return f"0x{val:016x}"
+
+
+def validate_skip_shaders(raw_values: Sequence[str] | str | None) -> list[str]:
+    """Validate repeatable / comma-separated `--skip-shader` values into deduplicated 64-bit hex hashes."""
+    if raw_values is None:
+        return []
+    items: Sequence[str] = [raw_values] if isinstance(raw_values, str) else raw_values
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in items:
+        if not isinstance(entry, str):
+            raise RunnerError(
+                f"invalid --skip-shader {sanitize_text(str(entry))!r} (expected 0x plus 1..16 hex digits)"
+            )
+        for token in entry.split(","):
+            tok = token.strip()
+            if not tok:
+                continue
+            norm = normalize_shader_hash(tok)
+            if norm == "0x0000000000000000":
+                continue
+            if norm not in seen:
+                seen.add(norm)
+                out.append(norm)
+    return out
+
+
 def build_target_url(
     host: str,
     port: int | str,
@@ -1622,6 +1669,8 @@ def build_target_url(
     dump_pipelines: bool = False,
     allow_dump_writes: bool = False,
     low_ram: bool = False,
+    safe_skips: bool = False,
+    skip_shaders: Sequence[str] | None = None,
 ) -> str:
     """Construct the local browser boot URL with sanitized query parameters."""
     params: list[tuple[str, str]] = []
@@ -1649,6 +1698,11 @@ def build_target_url(
         params.append(("allowDumpWrites", "1"))
     if low_ram:
         params.append(("ramProfile", "low"))
+    if safe_skips:
+        params.append(("safeSkips", "1"))
+    clean_skip_shaders = validate_skip_shaders(skip_shaders)
+    if clean_skip_shaders:
+        params.append(("skipShaders", ",".join(clean_skip_shaders)))
     base = f"http://{host}:{port}/"
     if not params:
         return base
@@ -2849,6 +2903,8 @@ class BrowserSessionResult:
     stream_shaders: bool = False
     stream_threshold_mb: float | None = None
     low_ram: bool = False
+    safe_skips: bool = False
+    skip_shaders: list[str] = field(default_factory=list)
     boot_options: dict[str, Any] | None = None
     gpu_adapter: str | None = None
     first_visible_frame_s: float | None = None
@@ -5370,6 +5426,8 @@ def run_browser_session(
     stream_shaders: bool = False,
     stream_threshold_mb: float | None = None,
     low_ram: bool = False,
+    safe_skips: bool = False,
+    skip_shaders: Sequence[str] | None = None,
     boot_options: Mapping[str, Any] | None = None,
     dump_pipelines: bool = False,
     allow_dump_dir: Path | None = None,
@@ -5394,6 +5452,8 @@ def run_browser_session(
     clean_threshold_mb = validate_stream_threshold_mb(stream_threshold_mb)
     clean_mp4_fps = validate_mp4_fps(mp4_fps)
     clean_hold_until_visible = validate_hold_until_visible(hold_until_visible)
+    clean_skip_shaders = validate_skip_shaders(skip_shaders)
+    effective_safe_skips = bool(safe_skips)
     effective_hide_hud = bool(hide_hud)
     effective_mp4_skip_black = bool(mp4_skip_black)
     effective_canvas_min_x = 0 if effective_hide_hud else CANVAS_MIN_X
@@ -5422,6 +5482,8 @@ def run_browser_session(
         hold_until_visible=clean_hold_until_visible,
         dump_pipelines=effective_dump_pipelines,
         low_ram=bool(low_ram),
+        safe_skips=effective_safe_skips,
+        skip_shaders=clean_skip_shaders,
     )
 
     if capture_frames_dir is not None:
@@ -5469,6 +5531,8 @@ def run_browser_session(
         stream_shaders=bool(stream_shaders or clean_threshold_mb is not None),
         stream_threshold_mb=clean_threshold_mb,
         low_ram=bool(low_ram),
+        safe_skips=effective_safe_skips,
+        skip_shaders=list(clean_skip_shaders),
         boot_options=dict(boot_options) if boot_options is not None else None,
         capture_frames_enabled=want_frames,
         capture_frames_dir=repo_relative_label(frames_dir, repo) if want_frames else None,
@@ -6094,6 +6158,59 @@ def extract_fault_record(lines: Sequence[str] | None, hard_stops: str | None = N
     return found
 
 
+def _extract_wgpu_breakdown_diagnostics(
+    probe: Mapping[str, Any],
+    *,
+    safe_skips: bool = False,
+    skip_shaders: Sequence[str] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Extract `frame_breakdown`, `pass_cmd_ms`, `memory_timeline`, and `shader_quarantine` from probe."""
+    boot_state = probe.get("bootState") if isinstance(probe.get("bootState"), Mapping) else {}
+    boot_gpu = boot_state.get("gpu") if isinstance(boot_state.get("gpu"), Mapping) else {}
+    diag_snap = probe.get("diagnostics") if isinstance(probe.get("diagnostics"), Mapping) else {}
+    pipeline_diag = boot_gpu.get("pipelineDiagnostics") or diag_snap.get("pipelineDiagnostics")
+    if not isinstance(pipeline_diag, Mapping):
+        pipeline_diag = {}
+
+    sources = (boot_gpu, diag_snap, pipeline_diag)
+
+    def pick_obj(key: str) -> dict[str, Any] | None:
+        for src in sources:
+            val = src.get(key)
+            if isinstance(val, Mapping) and val:
+                return dict(val)
+        return None
+
+    frame_breakdown = pick_obj("frame_breakdown")
+    pass_cmd_ms = pick_obj("pass_cmd_ms")
+    memory_timeline = pick_obj("memory_timeline")
+    shader_quarantine = pick_obj("shader_quarantine")
+
+    clean_skips = validate_skip_shaders(skip_shaders) if skip_shaders else []
+    if shader_quarantine is None and (safe_skips or clean_skips):
+        merged_hashes: list[str] = []
+        if safe_skips:
+            for h in SAFE_SKIP_SHADERS:
+                if h not in merged_hashes:
+                    merged_hashes.append(h)
+        for h in clean_skips:
+            if h not in merged_hashes:
+                merged_hashes.append(h)
+        shader_quarantine = {
+            "enabled": len(merged_hashes) > 0,
+            "safeSkipsEnabled": bool(safe_skips),
+            "quarantinedCount": len(merged_hashes),
+            "quarantinedHashes": merged_hashes,
+            "quarantinedDrawsSkipped": 0,
+            "quarantinedDispatchesSkipped": 0,
+            "totalSkipped": 0,
+            "perHashCounts": {
+                h: {"draws": 0, "dispatches": 0, "total": 0} for h in merged_hashes
+            },
+        }
+    return frame_breakdown, pass_cmd_ms, memory_timeline, shader_quarantine
+
+
 def build_boot_report(
     session: BrowserSessionResult,
     *,
@@ -6103,6 +6220,8 @@ def build_boot_report(
     stream_shaders: bool = False,
     stream_threshold_mb: float | None = None,
     low_ram: bool = False,
+    safe_skips: bool = False,
+    skip_shaders: Sequence[str] | None = None,
     boot_options: Mapping[str, Any] | None = None,
     warm_boot: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -6423,6 +6542,39 @@ def build_boot_report(
     pipeline_diag = boot_gpu.get("pipelineDiagnostics") or diag_snap.get("pipelineDiagnostics")
     if isinstance(pipeline_diag, Mapping):
         report["pipeline_diagnostics"] = dict(pipeline_diag)
+    effective_safe_skips = bool(safe_skips or session.safe_skips)
+    effective_skip_shaders = validate_skip_shaders(
+        skip_shaders if skip_shaders is not None else session.skip_shaders
+    )
+    frame_breakdown, pass_cmd_ms, memory_timeline, shader_quarantine = (
+        _extract_wgpu_breakdown_diagnostics(
+            probe,
+            safe_skips=effective_safe_skips,
+            skip_shaders=effective_skip_shaders,
+        )
+    )
+    if effective_safe_skips:
+        summary["safeSkips"] = True
+    if effective_skip_shaders:
+        summary["skipShaders"] = list(effective_skip_shaders)
+    if frame_breakdown is not None:
+        report["frame_breakdown"] = frame_breakdown
+        summary["frame_breakdown"] = frame_breakdown
+    if pass_cmd_ms is not None:
+        report["pass_cmd_ms"] = pass_cmd_ms
+    if memory_timeline is not None:
+        report["memory_timeline"] = memory_timeline
+        summary["memory_timeline"] = {
+            "capacity": memory_timeline.get("capacity"),
+            "sampleCount": memory_timeline.get("sampleCount"),
+            "totalSamplesRecorded": memory_timeline.get("totalSamplesRecorded"),
+            "thinnedCount": memory_timeline.get("thinnedCount"),
+            "peak": memory_timeline.get("peak"),
+            "latest": memory_timeline.get("latest"),
+        }
+    if shader_quarantine is not None:
+        report["shader_quarantine"] = shader_quarantine
+        summary["shader_quarantine"] = shader_quarantine
     return sanitize_value(report)
 
 
@@ -6436,6 +6588,8 @@ def build_telemetry_payload(
     stream_shaders: bool = False,
     stream_threshold_mb: float | None = None,
     low_ram: bool = False,
+    safe_skips: bool = False,
+    skip_shaders: Sequence[str] | None = None,
     boot_options: Mapping[str, Any] | None = None,
     hide_hud: bool = False,
     hold_until_visible: str | None = None,
@@ -6658,6 +6812,29 @@ def build_telemetry_payload(
     for ghr_key in GPU_HANG_RECOVERY_KEYS:
         if ghr_key in effective_gpu_hang_recovery:
             telemetry_payload[ghr_key] = effective_gpu_hang_recovery[ghr_key]
+    effective_safe_skips = bool(safe_skips or session.safe_skips)
+    effective_skip_shaders = validate_skip_shaders(
+        skip_shaders if skip_shaders is not None else session.skip_shaders
+    )
+    frame_breakdown, pass_cmd_ms, memory_timeline, shader_quarantine = (
+        _extract_wgpu_breakdown_diagnostics(
+            probe,
+            safe_skips=effective_safe_skips,
+            skip_shaders=effective_skip_shaders,
+        )
+    )
+    if effective_safe_skips:
+        telemetry_payload["safe_skips"] = True
+    if effective_skip_shaders:
+        telemetry_payload["skip_shaders"] = list(effective_skip_shaders)
+    if frame_breakdown is not None:
+        telemetry_payload["frame_breakdown"] = frame_breakdown
+    if pass_cmd_ms is not None:
+        telemetry_payload["pass_cmd_ms"] = pass_cmd_ms
+    if memory_timeline is not None:
+        telemetry_payload["memory_timeline"] = memory_timeline
+    if shader_quarantine is not None:
+        telemetry_payload["shader_quarantine"] = shader_quarantine
     return sanitize_value(telemetry_payload)
 
 
@@ -7053,6 +7230,94 @@ def digest(report: dict[str, Any], exit_code: int, max_counters: int = 12) -> st
     runtime_diagnostics = report.get("runtime_diagnostics")
     if isinstance(runtime_diagnostics, Mapping) and runtime_diagnostics:
         lines.extend(browser_boot_diagnostics.format_runtime_diagnostics_digest(runtime_diagnostics))
+
+    frame_breakdown = report.get("frame_breakdown") if isinstance(report.get("frame_breakdown"), Mapping) else (
+        summary.get("frame_breakdown") if isinstance(summary.get("frame_breakdown"), Mapping) else None
+    )
+    if isinstance(frame_breakdown, Mapping) and frame_breakdown:
+        fb_frames = _sanitize_optional_non_negative_int(frame_breakdown.get("frames")) or 0
+        fb_avg = frame_breakdown.get("avgPerFrameMs") if isinstance(frame_breakdown.get("avgPerFrameMs"), Mapping) else {}
+        fb_worst = frame_breakdown.get("worstFrame") if isinstance(frame_breakdown.get("worstFrame"), Mapping) else {}
+        fb_parts = [f"frames={fb_frames}"]
+        if isinstance(fb_avg.get("totalMs"), (int, float)):
+            fb_parts.append(f"avg_ms={float(fb_avg['totalMs']):.3f}")
+        if isinstance(fb_worst.get("totalMs"), (int, float)):
+            fb_parts.append(f"worst_ms={float(fb_worst['totalMs']):.3f}")
+        phase_bits: list[str] = []
+        for label, key in (
+            ("decode", "packetDecodeMs"),
+            ("bg", "bindGroupsMs"),
+            ("upload", "uploadsAndClearsMs"),
+            ("encode", "passEncodeMs"),
+            ("present", "presentAcquireMs"),
+            ("submit", "queueSubmitMs"),
+        ):
+            val = fb_avg.get(key)
+            if isinstance(val, (int, float)) and val > 0:
+                phase_bits.append(f"{label}={float(val):.3f}ms")
+        phase_suffix = f" ({', '.join(phase_bits)})" if phase_bits else ""
+        lines.append(f"frame_breakdown: {', '.join(fb_parts)}{phase_suffix}")
+
+    memory_timeline = report.get("memory_timeline") if isinstance(report.get("memory_timeline"), Mapping) else (
+        summary.get("memory_timeline") if isinstance(summary.get("memory_timeline"), Mapping) else None
+    )
+    if isinstance(memory_timeline, Mapping) and memory_timeline:
+        mt_count = _sanitize_optional_non_negative_int(memory_timeline.get("sampleCount"))
+        if mt_count is None and isinstance(memory_timeline.get("samples"), list):
+            mt_count = len(memory_timeline["samples"])
+        mt_cap = _sanitize_optional_non_negative_int(memory_timeline.get("capacity"))
+        mt_peak = memory_timeline.get("peak") if isinstance(memory_timeline.get("peak"), Mapping) else {}
+        mt_parts: list[str] = []
+        if mt_count is not None:
+            mt_parts.append(f"samples={mt_count}/{mt_cap}" if mt_cap else f"samples={mt_count}")
+        peak_vram = _sanitize_optional_non_negative_int(mt_peak.get("vramBytes"))
+        if peak_vram is not None:
+            mt_parts.append(f"peak_vram={round(peak_vram / (1024.0 * 1024.0), 1):.1f}MB")
+        peak_heap = _sanitize_optional_non_negative_int(mt_peak.get("jsHeapUsedBytes"))
+        if peak_heap is not None and peak_heap > 0:
+            mt_parts.append(f"peak_heap={round(peak_heap / (1024.0 * 1024.0), 1):.1f}MB")
+        mt_latest = memory_timeline.get("latest") if isinstance(memory_timeline.get("latest"), Mapping) else mt_peak
+        if isinstance(mt_latest, Mapping) and mt_latest:
+            live_bits: list[str] = []
+            for label, key in (
+                ("bg", "liveBindGroups"),
+                ("tex", "liveTextures"),
+                ("buf", "liveBuffers"),
+                ("views", "liveViews"),
+                ("dummies", "liveDummies"),
+            ):
+                val = _sanitize_optional_non_negative_int(mt_latest.get(key))
+                if val is not None:
+                    live_bits.append(f"{label}={val}")
+            if live_bits:
+                mt_parts.append(f"live({', '.join(live_bits)})")
+        if mt_parts:
+            lines.append(f"memory_timeline: {', '.join(mt_parts)}")
+
+    shader_quarantine = report.get("shader_quarantine") if isinstance(report.get("shader_quarantine"), Mapping) else (
+        summary.get("shader_quarantine") if isinstance(summary.get("shader_quarantine"), Mapping) else None
+    )
+    if isinstance(shader_quarantine, Mapping) and (
+        shader_quarantine.get("enabled")
+        or (_sanitize_optional_non_negative_int(shader_quarantine.get("totalSkipped")) or 0) > 0
+    ):
+        sq_count = _sanitize_optional_non_negative_int(shader_quarantine.get("quarantinedCount")) or 0
+        sq_draws = _sanitize_optional_non_negative_int(shader_quarantine.get("quarantinedDrawsSkipped")) or 0
+        sq_disp = _sanitize_optional_non_negative_int(shader_quarantine.get("quarantinedDispatchesSkipped")) or 0
+        sq_hashes = shader_quarantine.get("quarantinedHashes")
+        sq_parts = [
+            f"active={sq_count}",
+            f"draws_skipped={sq_draws}",
+            f"dispatches_skipped={sq_disp}",
+        ]
+        if shader_quarantine.get("safeSkipsEnabled"):
+            sq_parts.append("safe_skips=true")
+        if isinstance(sq_hashes, list) and sq_hashes:
+            shown = [str(h) for h in sq_hashes[:8]]
+            suffix = f" (+{len(sq_hashes) - 8} more)" if len(sq_hashes) > 8 else ""
+            sq_parts.append(f"hashes={','.join(shown)}{suffix}")
+        lines.append(f"shader_quarantine: {', '.join(sq_parts)}")
+
     fault = report.get("fault")
     if isinstance(fault, dict):
         lines.append(f"stop: {fault.get('kind')} at {fault.get('va')} ({fault.get('detail')})")
@@ -7263,6 +7528,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="positive finite MiB threshold appended as streamThresholdMb=<N> to the target URL",
     )
     p.add_argument(
+        "--safe-skips",
+        action="store_true",
+        help=(
+            "append safeSkips=1 to the target URL to quarantine known GPU-hang shaders "
+            f"(built-in: {', '.join(SAFE_SKIP_SHADERS)})"
+        ),
+    )
+    p.add_argument(
+        "--skip-shader",
+        action="append",
+        default=[],
+        metavar="HASH",
+        help=(
+            "repeatable 64-bit hex shader hash (or comma-separated list) appended as "
+            "skipShaders=... to quarantine draws/dispatches in wgpu_worker"
+        ),
+    )
+    p.add_argument(
         "--boot-options",
         default=None,
         metavar="JSON_OR_PATH",
@@ -7414,6 +7697,8 @@ def _run(
     stream_shaders = bool(args.stream_shaders)
     no_stream_shaders = bool(args.no_stream_shaders)
     stream_threshold_mb = validate_stream_threshold_mb(args.stream_threshold_mb)
+    safe_skips = bool(args.safe_skips)
+    skip_shaders = validate_skip_shaders(args.skip_shader)
     dump_pipelines = bool(args.dump_pipelines)
     resolved_boot_options = parse_and_validate_boot_options(
         boot_options=args.boot_options,
@@ -7605,6 +7890,8 @@ def _run(
             hold_until_visible=hold_until_visible,
             dump_pipelines=effective_dump_pipelines,
             low_ram=low_ram_enabled,
+            safe_skips=safe_skips,
+            skip_shaders=skip_shaders,
         )
         dry_payload = sanitize_value(
             {
@@ -7623,6 +7910,8 @@ def _run(
                 "inputScript": input_script,
                 "stream_shaders": stream_shaders,
                 "stream_threshold_mb": stream_threshold_mb,
+                "safe_skips": safe_skips,
+                "skip_shaders": list(skip_shaders),
                 "low_ram": low_ram_enabled,
                 "low_ram_reason": low_ram_reason,
                 "host_ram_gb": host_ram_gb,
@@ -7761,6 +8050,8 @@ def _run(
             "stream_shaders": stream_shaders,
             "stream_threshold_mb": stream_threshold_mb,
             "low_ram": low_ram_enabled,
+            "safe_skips": safe_skips,
+            "skip_shaders": list(skip_shaders),
             "boot_options": resolved_boot_options,
             "dump_pipelines": effective_dump_pipelines,
             "allow_dump_dir": dump_dir,
@@ -7793,6 +8084,8 @@ def _run(
                 input_script=input_script,
                 stream_shaders=stream_shaders,
                 stream_threshold_mb=stream_threshold_mb,
+                safe_skips=safe_skips,
+                skip_shaders=skip_shaders,
                 boot_options=resolved_boot_options,
             )
 
@@ -7828,6 +8121,8 @@ def _run(
                 "stream_shaders": stream_shaders,
                 "stream_threshold_mb": stream_threshold_mb,
                 "low_ram": low_ram_enabled,
+                "safe_skips": safe_skips,
+                "skip_shaders": list(skip_shaders),
                 "boot_options": resolved_boot_options,
                 "dump_pipelines": effective_dump_pipelines,
                 "allow_dump_dir": (run_dir / f"warm-{DEFAULT_DUMP_SUBDIR_NAME}") if effective_dump_pipelines else None,
@@ -7862,6 +8157,8 @@ def _run(
                 input_script=input_script,
                 stream_shaders=stream_shaders,
                 stream_threshold_mb=stream_threshold_mb,
+                safe_skips=safe_skips,
+                skip_shaders=skip_shaders,
                 boot_options=resolved_boot_options,
             )
             (run_dir / "warm-boot-report.json").write_text(
@@ -7894,6 +8191,8 @@ def _run(
         input_script=input_script,
         stream_shaders=stream_shaders,
         stream_threshold_mb=stream_threshold_mb,
+        safe_skips=safe_skips,
+        skip_shaders=skip_shaders,
         boot_options=resolved_boot_options,
         hide_hud=hide_hud,
         hold_until_visible=hold_until_visible,
@@ -7920,6 +8219,8 @@ def _run(
             "inputScript": input_script,
             "stream_shaders": stream_shaders,
             "stream_threshold_mb": stream_threshold_mb,
+            "safe_skips": safe_skips,
+            "skip_shaders": list(skip_shaders),
             "low_ram": low_ram_enabled,
             "low_ram_reason": low_ram_reason,
             "host_ram_gb": host_ram_gb,
