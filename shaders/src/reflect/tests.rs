@@ -1150,6 +1150,156 @@ fn parses_pipeline_lists_and_register_shift_arguments() {
     assert_eq!(convention.register_for(RegisterClass::T, 2, 5), None);
 }
 
+#[test]
+fn sidecar_unresolved_reason_fallback_and_validation() {
+    use crate::rdna2_to_wgsl::{WgslBindingInfo, WgslBindingSource};
+    use crate::reflect::sidecar::{
+        SidecarBinding, SidecarBindingKind, SidecarBindingSource, SidecarBuildOptions,
+        SidecarStageEntry, SidecarStageInput, StageReflectionSidecar,
+    };
+
+    let bindings = [
+        // 1) Valid per-binding diagnostic reason wins over options fallback.
+        WgslBindingInfo {
+            group: 0,
+            binding: 0,
+            kind: "uniform",
+            name: "cb0".into(),
+            view_dimension: None,
+            storage_format: None,
+            min_binding_size_bytes: Some(16),
+            highest_vec4_offset: None,
+            source: None,
+            unresolved_reason: Some("loaded_from_unknown_ptr"),
+        },
+        // 2) Unsafe per-binding label (contains host path separator) falls back to safe options label.
+        WgslBindingInfo {
+            group: 0,
+            binding: 1,
+            kind: "read_only_storage",
+            name: "srv0".into(),
+            view_dimension: None,
+            storage_format: None,
+            min_binding_size_bytes: Some(4),
+            highest_vec4_offset: None,
+            source: None,
+            unresolved_reason: Some("C:/secret/path"),
+        },
+        // 3) Missing per-binding label falls back to options label.
+        WgslBindingInfo {
+            group: 0,
+            binding: 2,
+            kind: "texture_2d",
+            name: "tex0".into(),
+            view_dimension: Some("2d"),
+            storage_format: None,
+            min_binding_size_bytes: None,
+            highest_vec4_offset: None,
+            source: None,
+            unresolved_reason: None,
+        },
+        // 4) Resolved writable binding keeps stage eligible.
+        WgslBindingInfo {
+            group: 0,
+            binding: 3,
+            kind: "storage",
+            name: "uav0".into(),
+            view_dimension: None,
+            storage_format: None,
+            min_binding_size_bytes: Some(4),
+            highest_vec4_offset: None,
+            source: Some(WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: 0x40,
+            }),
+            unresolved_reason: None,
+        },
+    ];
+
+    let input = SidecarStageInput {
+        hash: 0x1234_5678_9abc_def0,
+        stage: ShaderStage::Compute,
+        bindings: &bindings,
+        vertex_inputs: &[],
+        vertex_input_mode: "",
+        vs_outputs: &[],
+        ps_inputs: &[],
+        mesh_output: None,
+        rt_arena: false,
+    };
+
+    let opts = SidecarBuildOptions {
+        unresolved_reason: Some("fallback_unresolved_reason".into()),
+        ..SidecarBuildOptions::default()
+    };
+    let sidecar = StageReflectionSidecar::build(&[input], &opts);
+    assert!(
+        sidecar.validate().is_empty(),
+        "sanitized sidecar must pass validation: {:?}",
+        sidecar.validate()
+    );
+    let json = sidecar.render_json();
+    let root = parse_json(&json);
+    let stage_obj = root
+        .get("stages")
+        .and_then(|s| s.get("0x123456789abcdef0"))
+        .expect("stage must exist in sidecar");
+    let bs = stage_obj.get("bindings").unwrap().as_arr().unwrap();
+    assert_eq!(
+        bs[0].get("source").and_then(|s| s.get("unresolved")),
+        Some(&Json::Str("loaded_from_unknown_ptr".into()))
+    );
+    assert_eq!(
+        bs[1].get("source").and_then(|s| s.get("unresolved")),
+        Some(&Json::Str("fallback_unresolved_reason".into())),
+        "unsafe per-binding label must fall back to safe options label, never bare true"
+    );
+    assert_eq!(
+        bs[2].get("source").and_then(|s| s.get("unresolved")),
+        Some(&Json::Str("fallback_unresolved_reason".into()))
+    );
+    assert!(
+        !json.contains("\"unresolved\": true"),
+        "when a valid fallback reason is supplied, no bare `true` may be emitted:\n{json}"
+    );
+    assert!(
+        !json.contains("C:/secret/path"),
+        "unsafe host path must never leak into rendered JSON"
+    );
+
+    // Manually constructed SidecarBindingSource::Unresolved with an unsafe label must be rejected
+    // by `validate()` without echoing the unsafe label.
+    let mut bad_sidecar = StageReflectionSidecar::default();
+    bad_sidecar.insert_stage(SidecarStageEntry {
+        hash: 0xdead_beef,
+        stage: ShaderStage::Compute,
+        bindings: vec![SidecarBinding {
+            group: 0,
+            binding: 0,
+            kind: SidecarBindingKind::Uniform,
+            view_dimension: None,
+            sample_type: None,
+            multisampled: false,
+            storage_format: None,
+            min_binding_size_bytes: Some(16),
+            source: SidecarBindingSource::Unresolved {
+                reason: Some("C:/Users/leak/bad label".into()),
+            },
+        }],
+        vertex_inputs: Vec::new(),
+        vs_outputs: Vec::new(),
+        ps_inputs: Vec::new(),
+        mesh_output: None,
+        rt_arena: false,
+    });
+    let errs = bad_sidecar.validate();
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("invalid diagnostic label") && !e.contains("C:/Users/leak")),
+        "validate() must reject unsafe unresolved label without leaking it: {errs:?}"
+    );
+}
+
 // -- minimal JSON reader (the crate has no JSON dependency) -----------------
 
 #[derive(Debug, Clone, PartialEq)]

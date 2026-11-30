@@ -542,8 +542,15 @@ impl StageReflectionSidecar {
                         SidecarBindingSource::Unresolved {
                             reason: b
                                 .unresolved_reason
+                                .filter(|r| is_safe_sidecar_label(r))
                                 .map(str::to_string)
-                                .or_else(|| options.unresolved_reason.clone()),
+                                .or_else(|| {
+                                    options
+                                        .unresolved_reason
+                                        .as_deref()
+                                        .filter(|r| is_safe_sidecar_label(r))
+                                        .map(str::to_string)
+                                }),
                         }
                     }
                 };
@@ -797,6 +804,14 @@ impl StageReflectionSidecar {
                             shift: Some(h.shift),
                             max_count: Some(h.max_count),
                         });
+                    }
+                    SidecarBindingSource::Unresolved {
+                        reason: Some(reason),
+                    } if !is_safe_sidecar_label(reason) => {
+                        errors.push(format!(
+                            "stage {hash_hex}: unresolved binding @group({}) @binding({}) has invalid diagnostic label",
+                            b.group, b.binding
+                        ));
                     }
                     _ => {}
                 }
