@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
+#include <cstring>
 #include <utility>
 
 #include "guest/guest_exceptions.h"
@@ -48,17 +49,37 @@ struct ImageView {
         return arena.read(base + rva, &out, sizeof(T));
     }
 
+    bool read_bytes(uint64_t rva, void* dst, size_t len) const {
+        if (rva > size || len > size - rva) {
+            return false;
+        }
+        return len == 0 || arena.read(base + rva, dst, len);
+    }
+
     bool read_string(uint64_t rva, std::string& out) const {
         out.clear();
-        for (size_t i = 0; i < kMaxNameBytes; ++i) {
-            char c = 0;
-            if (!read(rva + i, c)) {
+        char buf[64];
+        size_t pos = 0;
+        while (pos < kMaxNameBytes) {
+            const uint64_t cur_rva = rva + pos;
+            if (cur_rva >= size) {
                 return false;
             }
-            if (c == '\0') {
+            const uint64_t va = base + cur_rva;
+            const size_t page_rem = static_cast<size_t>(os::kPageSize - (va & (os::kPageSize - 1)));
+            const uint64_t img_rem = size - cur_rva;
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(
+                std::min<uint64_t>(sizeof(buf), kMaxNameBytes - pos), std::min<uint64_t>(page_rem, img_rem)));
+            if (!arena.read(va, buf, want)) {
+                return false;
+            }
+            const void* nul = std::memchr(buf, '\0', want);
+            if (nul != nullptr) {
+                out.append(buf, static_cast<const char*>(nul) - buf);
                 return true;
             }
-            out.push_back(c);
+            out.append(buf, want);
+            pos += want;
         }
         return false;
     }
@@ -125,24 +146,30 @@ ProgramError register_exports(const ImageView& view,
     if (function_count > kMaxExports || name_count > kMaxExports) {
         return fail(ProgramErrorCode::BadHeaders, index, "export directory too large");
     }
+    std::vector<uint32_t> name_rvas(name_count);
+    std::vector<uint16_t> ordinal_slots(name_count);
+    if (name_count != 0 &&
+        (!view.read_bytes(names, name_rvas.data(), size_t{name_count} * sizeof(uint32_t)) ||
+         !view.read_bytes(ordinals, ordinal_slots.data(), size_t{name_count} * sizeof(uint16_t)))) {
+        return fail(ProgramErrorCode::BadHeaders, index, "export name table malformed");
+    }
     std::vector<std::vector<std::string>> names_by_index(function_count);
     for (uint32_t i = 0; i < name_count; ++i) {
-        uint32_t name_rva = 0;
-        uint16_t slot = 0;
+        const uint16_t slot = ordinal_slots[i];
         std::string name;
-        if (!view.read(uint64_t{names} + 4 * i, name_rva) ||
-            !view.read(uint64_t{ordinals} + 2 * i, slot) || !view.read_string(name_rva, name) ||
-            slot >= function_count) {
+        if (slot >= function_count || !view.read_string(name_rvas[i], name)) {
             return fail(ProgramErrorCode::BadHeaders, index, "export name table malformed");
         }
         names_by_index[slot].push_back(std::move(name));
     }
+    std::vector<uint32_t> func_rvas(function_count);
+    if (function_count != 0 &&
+        !view.read_bytes(functions, func_rvas.data(), size_t{function_count} * sizeof(uint32_t))) {
+        return fail(ProgramErrorCode::BadHeaders, index, "export address table unreadable");
+    }
     const uint64_t dir_end = uint64_t{dir.rva} + dir.size;
     for (uint32_t slot = 0; slot < function_count; ++slot) {
-        uint32_t rva = 0;
-        if (!view.read(uint64_t{functions} + 4 * slot, rva)) {
-            return fail(ProgramErrorCode::BadHeaders, index, "export address table unreadable");
-        }
+        const uint32_t rva = func_rvas[slot];
         if (rva == 0) {
             continue;
         }

@@ -38,12 +38,11 @@ struct State {
     uint64_t map_calls = 0;
     uint64_t unmap_calls = 0;
     // guest_address(): host page -> the (last) slot mapped onto it; reverse_entries mirrors its
-    // size so the common case (nothing mapped) needs no lock.
+    // size so the common case (nothing mapped) needs no lock. mapping_epoch is even when quiescent
+    // and odd while `reverse` is mutating under `mutex`, validating per-thread lookup caches.
     std::map<uint64_t, uint64_t> reverse;
     std::atomic<size_t> reverse_entries{0};
-    // Strictly monotonic generation bumped under `mutex` whenever slot mappings or enabled state
-    // change (never reset backwards, so thread-local host-pointer caches never alias across tests).
-    std::atomic<uint64_t> mapping_gen{1};
+    std::atomic<uint64_t> mapping_epoch{2};
     // Runtime-owned ranges handed out (va -> {bytes, host}), kept apart from the title's mappings.
     struct RuntimeRange {
         uint64_t bytes = 0;
@@ -115,7 +114,6 @@ void fill_unmapped_locked() {
     state().alias_groups.clear();
     state().alias_of.clear();
     state().alias_group_count.store(0, std::memory_order_release);
-    state().mapping_gen.fetch_add(1, std::memory_order_release);
 }
 
 // O36: `slot` stops showing `host` (it is remapped or unmapped): it leaves that page's alias group.
@@ -175,19 +173,76 @@ uint8_t* host_and_run(uint64_t va, size_t want, size_t* run) {
     return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va + delta));
 }
 
+struct ReverseWriteGuard {
+    explicit ReverseWriteGuard(State& st) : s(st) {
+        s.mapping_epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~ReverseWriteGuard() {
+        s.mapping_epoch.fetch_add(1, std::memory_order_release);
+    }
+    ReverseWriteGuard(const ReverseWriteGuard&) = delete;
+    ReverseWriteGuard& operator=(const ReverseWriteGuard&) = delete;
+    State& s;
+};
+
+struct ReverseCacheEntry {
+    uint64_t range_base = 0;
+    uint64_t range_end = 0;
+    uint64_t slot_va = 0;  // 0 = negative cache (known outside s.reverse)
+    uint64_t epoch = 0;
+};
+
+constexpr size_t kReverseCacheSize = 64;
+
+struct ReverseThreadCache {
+    ReverseCacheEntry entries[kReverseCacheSize]{};
+};
+
+thread_local ReverseThreadCache t_reverse_cache;
+thread_local Buffers* t_active_bounce_buffers = nullptr;
+
+uint64_t lookup_reverse_window_va(State& s, uint64_t h) {
+    if (s.reverse_entries.load(std::memory_order_acquire) == 0) {
+        return 0;
+    }
+    const size_t idx = static_cast<size_t>((h >> kSlotShift) & (kReverseCacheSize - 1));
+    const uint64_t ep = s.mapping_epoch.load(std::memory_order_acquire);
+    if ((ep & 1u) == 0u) [[likely]] {
+        const ReverseCacheEntry& e = t_reverse_cache.entries[idx];
+        if (e.epoch == ep && h >= e.range_base && h < e.range_end) [[likely]] {
+            return e.slot_va != 0 ? (e.slot_va + (h - e.range_base)) : 0;
+        }
+    }
+    std::lock_guard<std::mutex> lock(s.mutex);
+    const uint64_t locked_ep = s.mapping_epoch.load(std::memory_order_relaxed);
+    auto it = s.reverse.upper_bound(h);
+    const uint64_t gap_hi = (it != s.reverse.end()) ? it->first : ~uint64_t{0};
+    uint64_t gap_lo = 0;
+    if (it != s.reverse.begin()) {
+        auto prev = std::prev(it);
+        const uint64_t page_base = prev->first;
+        const uint64_t page_end = page_base + kSlotBytes;
+        if (h - page_base < kSlotBytes) {
+            const uint64_t sv = slot_va(prev->second);
+            t_reverse_cache.entries[idx] = ReverseCacheEntry{page_base, page_end, sv, locked_ep};
+            return sv + (h - page_base);
+        }
+        gap_lo = page_end;
+    }
+    t_reverse_cache.entries[idx] = ReverseCacheEntry{gap_lo, gap_hi, 0, locked_ep};
+    return 0;
+}
+
 }  // namespace
 
 void set_enabled(bool enabled) {
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    const bool prev = s.enabled.load(std::memory_order_relaxed);
-    if (enabled && !prev) {
+    if (enabled && !s.enabled.load(std::memory_order_relaxed)) {
+        ReverseWriteGuard rwg(s);
         fill_unmapped_locked();
     }
     s.enabled.store(enabled, std::memory_order_release);
-    if (enabled != prev) {
-        s.mapping_gen.fetch_add(1, std::memory_order_release);
-    }
 }
 
 bool enabled() {
@@ -649,6 +704,7 @@ uint64_t map_runtime_range(void* host, uint64_t bytes, bool map_slots_now) {
         }
         s.runtime_ranges[va] = {bytes, static_cast<uint8_t*>(host)};
         if (map_slots_now) {
+            ReverseWriteGuard rwg(s);
             for (uint64_t off = 0; off < bytes; off += kSlotBytes) {
                 const uint64_t slot = slot_of(va + off);
                 mark(slot).store(1, std::memory_order_release);
@@ -658,7 +714,6 @@ uint64_t map_runtime_range(void* host, uint64_t bytes, bool map_slots_now) {
                 s.reverse[host_addr] = slot;
             }
             s.reverse_entries.store(s.reverse.size(), std::memory_order_release);
-            s.mapping_gen.fetch_add(1, std::memory_order_release);
         }
     }
     return va;
@@ -685,6 +740,7 @@ void unmap_runtime_range(uint64_t va, uint64_t bytes) {
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
     if (in_window(va)) {
+        ReverseWriteGuard rwg(s);
         const uint64_t limit = std::min<uint64_t>(bytes, (kWindowBase + kWindowMaxSize) - va);
         for (uint64_t off = 0; off < limit; off += kSlotBytes) {
             const uint64_t slot = slot_of(va + off);
@@ -700,7 +756,6 @@ void unmap_runtime_range(uint64_t va, uint64_t bytes) {
             ++s.unmap_calls;
             entry(slot).store(static_cast<int64_t>(kTrapDelta), std::memory_order_release);
         }
-        s.mapping_gen.fetch_add(1, std::memory_order_release);
     }
     s.runtime_ranges.erase(va);
 }
@@ -1038,6 +1093,7 @@ bool map_slot(uint64_t window_va, void* host_page) {
     }
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
+    ReverseWriteGuard rwg(s);
     const uint64_t slot = slot_of(window_va);
     // Other bytes appear at the slot (or none): a reader's copy of it is stale.
     mark(slot).store(1, std::memory_order_release);
@@ -1048,7 +1104,6 @@ bool map_slot(uint64_t window_va, void* host_page) {
     if (host_page == nullptr) {
         ++s.unmap_calls;
         entry(slot).store(static_cast<int64_t>(kTrapDelta), std::memory_order_release);
-        s.mapping_gen.fetch_add(1, std::memory_order_release);
         return true;
     }
     ++s.map_calls;
@@ -1056,7 +1111,6 @@ bool map_slot(uint64_t window_va, void* host_page) {
     entry(slot).store(static_cast<int64_t>(host - slot_va(slot)), std::memory_order_release);
     s.reverse[host] = slot;
     s.reverse_entries.store(s.reverse.size(), std::memory_order_release);
-    s.mapping_gen.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -1070,6 +1124,7 @@ bool map_alias_slot(uint64_t window_va, void* host_page) {
     }
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
+    ReverseWriteGuard rwg(s);
     const uint64_t slot = slot_of(window_va);
     const uint64_t host = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host_page));
     mark(slot).store(1, std::memory_order_release);
@@ -1091,7 +1146,6 @@ bool map_alias_slot(uint64_t window_va, void* host_page) {
     }
     s.alias_of[slot] = host;
     s.alias_group_count.store(s.alias_groups.size(), std::memory_order_release);
-    s.mapping_gen.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -1101,6 +1155,7 @@ void map_slots_batch(const SlotMapping* mappings, size_t count) {
     }
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
+    ReverseWriteGuard rwg(s);
     std::atomic_thread_fence(std::memory_order_release);
     for (size_t i = 0; i < count; ++i) {
         const uint64_t window_va = mappings[i].window_va;
@@ -1139,7 +1194,6 @@ void map_slots_batch(const SlotMapping* mappings, size_t count) {
             s.reverse_entries.store(s.reverse.size(), std::memory_order_release);
         }
     }
-    s.mapping_gen.fetch_add(1, std::memory_order_release);
 }
 
 size_t alias_slot_count() {
@@ -1165,96 +1219,35 @@ void* translate_window(uint64_t va) {
     return host_and_run(va, 1, &run);
 }
 
+uint64_t resolve_window_va(const void* host, bool* out_is_bounce) {
+    if (out_is_bounce != nullptr) {
+        *out_is_bounce = false;
+    }
+    if (host == nullptr || !enabled()) {
+        return 0;
+    }
+    if (const uint64_t bounce_va = Buffers::active_bounce_guest_address(host); bounce_va != 0) [[unlikely]] {
+        if (out_is_bounce != nullptr) {
+            *out_is_bounce = true;
+        }
+        return bounce_va;
+    }
+    const uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host));
+    return lookup_reverse_window_va(state(), h);
+}
+
 uint64_t guest_address(const void* host) {
     if (host == nullptr) {
         return 0;
     }
-    if (Buffers::has_active_bounces()) {
-        uint64_t bounce_va = 0;
-        if (Buffers::resolve_active_bounce(host, &bounce_va)) {
-            return bounce_va;
-        }
+    if (const uint64_t bounce_va = Buffers::active_bounce_guest_address(host); bounce_va != 0) [[unlikely]] {
+        return bounce_va;
     }
     const uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host));
-    State& s = state();
-    if (s.reverse_entries.load(std::memory_order_acquire) != 0) {
-        std::lock_guard<std::mutex> lock(s.mutex);
-        auto it = s.reverse.upper_bound(h);
-        if (it != s.reverse.begin()) {
-            --it;
-            if (h - it->first < kSlotBytes) {
-                return slot_va(it->second) + (h - it->first);
-            }
-        }
+    if (const uint64_t va = lookup_reverse_window_va(state(), h); va != 0) {
+        return va;
     }
     return h - __playgta6_guest_base;
-}
-
-uint64_t mapping_generation() {
-    return state().mapping_gen.load(std::memory_order_acquire);
-}
-
-bool has_active_bounce_buffers() {
-    return Buffers::has_active_bounces();
-}
-
-bool is_active_bounce_pointer(const void* host, size_t disarm_exact_bytes) {
-    if (host == nullptr || !Buffers::has_active_bounces()) {
-        return false;
-    }
-    return Buffers::match_active_bounce(host, disarm_exact_bytes);
-}
-
-bool window_guest_address(const void* host, uint64_t* va_out, uint64_t* mapping_gen_out) {
-    State& s = state();
-    // Sample mapping_gen BEFORE checking enabled/reverse_entries so a concurrent map/enable can
-    // never let a caller cache a false result under a newer generation.
-    const uint64_t gen_before = s.mapping_gen.load(std::memory_order_acquire);
-    if (host == nullptr || !s.enabled.load(std::memory_order_acquire)) {
-        if (mapping_gen_out != nullptr) {
-            *mapping_gen_out = gen_before;
-        }
-        return false;
-    }
-    if (Buffers::has_active_bounces()) {
-        uint64_t bounce_va = 0;
-        if (Buffers::resolve_active_bounce(host, &bounce_va)) {
-            if (va_out != nullptr) {
-                *va_out = bounce_va;
-            }
-            // Thread-private bounce heap addresses can be freed and reused without changing
-            // mapping_gen; return 0 so TLS sync-pointer caches never pin a transient bounce address.
-            if (mapping_gen_out != nullptr) {
-                *mapping_gen_out = 0;
-            }
-            return true;
-        }
-    }
-    if (s.reverse_entries.load(std::memory_order_acquire) == 0) {
-        if (mapping_gen_out != nullptr) {
-            *mapping_gen_out = gen_before;
-        }
-        return false;
-    }
-    const uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host));
-    std::lock_guard<std::mutex> lock(s.mutex);
-    if (mapping_gen_out != nullptr) {
-        *mapping_gen_out = s.mapping_gen.load(std::memory_order_relaxed);
-    }
-    if (!s.enabled.load(std::memory_order_relaxed)) {
-        return false;
-    }
-    auto it = s.reverse.upper_bound(h);
-    if (it != s.reverse.begin()) {
-        --it;
-        if (h - it->first < kSlotBytes) {
-            if (va_out != nullptr) {
-                *va_out = slot_va(it->second) + (h - it->first);
-            }
-            return true;
-        }
-    }
-    return false;
 }
 
 void* contiguous(uint64_t va, size_t len) {
@@ -1349,72 +1342,7 @@ namespace {
 // more than this is not worth it, and no caller passes window buffers that large.
 constexpr uint64_t kMaxBounceBytes = uint64_t{256} << 20;
 
-// Thread-local intrusive singly-linked list of active Buffers instances that currently hold at
-// least one split-page bounce allocation. Zero overhead on the common (non-bounced) path.
-thread_local Buffers* t_active_bounce_buffers = nullptr;
-
 }  // namespace
-
-void Buffers::link_active_bounce() {
-    if (active_linked_) {
-        return;
-    }
-    active_next_ = t_active_bounce_buffers;
-    t_active_bounce_buffers = this;
-    active_linked_ = true;
-}
-
-void Buffers::unlink_active_bounce() {
-    if (!active_linked_) {
-        return;
-    }
-    Buffers** cur = &t_active_bounce_buffers;
-    while (*cur != nullptr) {
-        if (*cur == this) {
-            *cur = active_next_;
-            break;
-        }
-        cur = &(*cur)->active_next_;
-    }
-    active_next_ = nullptr;
-    active_linked_ = false;
-}
-
-bool Buffers::has_active_bounces() {
-    return t_active_bounce_buffers != nullptr;
-}
-
-bool Buffers::resolve_active_bounce(const void* host, uint64_t* va_out) {
-    const auto h = reinterpret_cast<uintptr_t>(host);
-    for (const Buffers* bufs = t_active_bounce_buffers; bufs != nullptr; bufs = bufs->active_next_) {
-        for (const Bounce& b : bufs->bounces_) {
-            const auto start = reinterpret_cast<uintptr_t>(b.data.get());
-            if (h >= start && static_cast<size_t>(h - start) < b.bytes) {
-                if (va_out != nullptr) {
-                    *va_out = b.va + static_cast<uint64_t>(h - start);
-                }
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-bool Buffers::match_active_bounce(const void* host, size_t disarm_exact_bytes) {
-    const auto h = reinterpret_cast<uintptr_t>(host);
-    for (Buffers* bufs = t_active_bounce_buffers; bufs != nullptr; bufs = bufs->active_next_) {
-        for (Bounce& b : bufs->bounces_) {
-            const auto start = reinterpret_cast<uintptr_t>(b.data.get());
-            if (h >= start && static_cast<size_t>(h - start) < b.bytes) {
-                if (disarm_exact_bytes != 0 && h == start && b.bytes == disarm_exact_bytes) {
-                    b.writable = false;
-                }
-                return true;
-            }
-        }
-    }
-    return false;
-}
 
 void* Buffers::range_window(uint64_t va, uint64_t bytes, bool writable) {
     if (!enabled() || bytes == 0 || bytes > kMaxBounceBytes) {
@@ -1447,7 +1375,9 @@ void* Buffers::range_window(uint64_t va, uint64_t bytes, bool writable) {
     }
     void* host = b.data.get();
     bounces_.push_back(std::move(b));
-    link_active_bounce();
+    if (!active_linked_) {
+        link_active_bounces();
+    }
     return host;
 }
 
@@ -1789,7 +1719,10 @@ void* Buffers::string_out_window(uint64_t dst, uint64_t src, size_t char_size) {
 }
 
 void Buffers::finish() {
-    unlink_active_bounce();
+    // The call is over: this call's bounce copies stop resolving as live sync identities.
+    if (active_linked_) [[unlikely]] {
+        unlink_active_bounces();
+    }
     for (Bounce& b : bounces_) {
         if (b.writable) {
             copy_to_guest(b.va, b.data.get(), b.bytes);  // marks the range
@@ -1812,6 +1745,74 @@ uint64_t Buffers::guest_address(const void* host) const {
         }
     }
     return guest_window::guest_address(host);
+}
+
+uint64_t Buffers::bounce_guest_address(uintptr_t h) const noexcept {
+    for (const Bounce& b : bounces_) {
+        const auto start = reinterpret_cast<uintptr_t>(b.data.get());
+        if (h >= start && h < start + b.bytes) {
+            return b.va + (h - start);
+        }
+    }
+    return 0;
+}
+
+void Buffers::link_active_bounces() noexcept {
+    prev_active_ = t_active_bounce_buffers;
+    next_active_ = nullptr;
+    if (prev_active_ != nullptr) {
+        prev_active_->next_active_ = this;
+    }
+    t_active_bounce_buffers = this;
+    active_linked_ = true;
+}
+
+void Buffers::unlink_active_bounces() noexcept {
+    if (prev_active_ != nullptr) {
+        prev_active_->next_active_ = next_active_;
+    }
+    if (next_active_ != nullptr) {
+        next_active_->prev_active_ = prev_active_;
+    } else if (t_active_bounce_buffers == this) {
+        t_active_bounce_buffers = prev_active_;
+    }
+    prev_active_ = nullptr;
+    next_active_ = nullptr;
+    active_linked_ = false;
+}
+
+uint64_t Buffers::active_bounce_guest_address(const void* host) noexcept {
+    Buffers* cur = t_active_bounce_buffers;
+    if (cur == nullptr) [[likely]] {
+        return 0;
+    }
+    const auto h = reinterpret_cast<uintptr_t>(host);
+    while (cur != nullptr) {
+        if (const uint64_t va = cur->bounce_guest_address(h); va != 0) {
+            return va;
+        }
+        cur = cur->prev_active_;
+    }
+    return 0;
+}
+
+bool Buffers::disarm_active_bounce(const void* host, size_t bytes) noexcept {
+    const auto h = reinterpret_cast<uintptr_t>(host);
+    for (Buffers* cur = t_active_bounce_buffers; cur != nullptr; cur = cur->prev_active_) {
+        for (Bounce& b : cur->bounces_) {
+            if (reinterpret_cast<uintptr_t>(b.data.get()) == h && b.bytes == bytes) {
+                b.writable = false;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void disarm_bounce_writeback(const void* host, size_t bytes) {
+    if (host != nullptr && bytes != 0) {
+        Buffers::disarm_active_bounce(host, bytes);
+    }
 }
 
 namespace {
@@ -1866,6 +1867,7 @@ Stats stats() {
 void reset_for_testing() {
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
+    ReverseWriteGuard rwg(s);
     fill_unmapped_locked();
     s.enabled.store(false, std::memory_order_release);
     s.map_calls = 0;

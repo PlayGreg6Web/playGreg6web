@@ -3275,6 +3275,170 @@ void test_interstage_location_remaps() {
     }
 }
 
+void test_large_sidecar_streaming_and_edge_cases() {
+    // 1. Large multi-thousand-stage synthetic sidecar (4,000 stages) covering all stage kinds,
+    //    binding sources, interstage params, mesh_output, rt_arena, address_sources, and unknown fields.
+    std::string big;
+    big.reserve(4 * 1024 * 1024);
+    big += R"({"schema":"playgta6-stage-reflection","version":3,"extra_meta":{"ignored":[1,2,{"k":"v"}]},"stages":{)";
+    constexpr uint32_t kNumStages = 4000;
+    for (uint32_t i = 0; i < kNumStages; ++i) {
+        if (i != 0) big += ',';
+        char key[32];
+        std::snprintf(key, sizeof(key), "\"0x%016llx\":", static_cast<unsigned long long>(0x100000000ull + i));
+        big += key;
+        const uint32_t kind = i % 4;
+        if (kind == 0) {
+            big += R"({"stage":"vertex","vertex_inputs":[)"
+                   R"({"location":0,"vb_slot":0,"byte_offset":0,"components":3,"component_type":"f32"},)"
+                   R"({"location":1,"vb_slot":0,"byte_offset":12,"components":4,"component_type":"f32","fetch_format":"unorm8x4-bgra"}],)"
+                   R"("vs_outputs":[{"semantic_reg":1,"location":0},{"semantic_reg":2,"location":1}],)"
+                   R"("bindings":[)"
+                   R"({"group":0,"binding":0,"kind":"uniform","min_binding_size_bytes":256,"source":{"user_sgpr":8,"table_byte_offset":0}},)"
+                   R"({"group":0,"binding":1,"kind":"read_only_storage","source":{"user_sgpr":11,"root_descriptor":true,"table_byte_offset":64}}]})";
+        } else if (kind == 1) {
+            big += R"({"stage":"fragment","ps_inputs":[{"semantic_reg":2,"location":0,"mask":15},{"semantic_reg":1,"location":1,"mask":3}],)"
+                   R"("bindings":[)"
+                   R"({"group":0,"binding":128,"kind":"texture","view_dimension":"2d-array","sample_type":"float","multisampled":false,"source":{"user_sgpr":8,"table_byte_offset":32}},)"
+                   R"({"group":0,"binding":129,"kind":"sampler","source":{"inline_sampler":{"sdwords":[146,15728640,0,0]}}},)"
+                   R"({"group":1,"binding":0,"kind":"texture","view_dimension":"cube","sample_type":"depth","source":{"unresolved":"dynamic_cb_index"}}]})";
+        } else if (kind == 2) {
+            big += R"({"stage":"compute","rt_arena":true,"address_sources":[{"kind":"root_param","index":0,"dword":0,"extent":4096,"bvh_root":true}],)"
+                   R"("bindings":[)"
+                   R"({"group":0,"binding":0,"kind":"storage","source":{"user_sgpr":4,"table_byte_offset":0}},)"
+                   R"({"group":0,"binding":1,"kind":"texture","source":{"cbv_indexed_resource_heap":{"cbv":{"user_sgpr":6,"root_descriptor":true},"byte_offset":16,"shift":5,"bit_offset":0,"mask":65535,"stride":32}}},)"
+                   R"({"group":0,"binding":2,"kind":"texture","source":{"lane_indexed_resource_heap":{"max_count":16,"shift":5,"window_base":{"cbv":{"user_sgpr":5,"root_constants":true},"byte_offset":0}}}}]})";
+        } else {
+            big += R"({"stage":"compute","mesh_output":{"max_vertices":64,"max_primitives":128,"vertex_words":12},)"
+                   R"("bindings":[)"
+                   R"({"group":0,"binding":0,"kind":"uniform","source":{"user_sgpr":16,"root_constants":true}},)"
+                   R"({"group":0,"binding":1,"kind":"sampler","source":{"sampler_heap":{"base_user_sgpr":18,"stride":16,"index":{"user_sgpr":17,"shift":4}}}}]})";
+        }
+    }
+    big += "}}";
+
+    StageReflectionIndex idx;
+    std::string error;
+    CHECK(parse_stage_reflection_json(big, &idx, &error));
+    CHECK(error.empty());
+    CHECK(idx.size() == kNumStages);
+    if (idx.size() == kNumStages) {
+        const StageReflection& s0 = idx.at(0x100000000ull);
+        CHECK(s0.stage == ReflectedStage::Vertex && s0.vertex_inputs.size() == 2 && s0.vs_outputs.size() == 2 &&
+              s0.bindings.size() == 2 && s0.bindings[1].root_table_offset_given &&
+              s0.bindings[1].table_byte_offset == 64);
+        const StageReflection& s1 = idx.at(0x100000001ull);
+        CHECK(s1.stage == ReflectedStage::Fragment && s1.ps_inputs.size() == 2 && s1.bindings.size() == 3 &&
+              s1.bindings[1].source == ReflectedSource::InlineSampler &&
+              s1.bindings[1].sampler_words[0] == 146u &&
+              s1.bindings[2].source == ReflectedSource::Unresolved);
+        const StageReflection& s2 = idx.at(0x100000002ull);
+        CHECK(s2.stage == ReflectedStage::Compute && s2.rt_arena_mask == 0x3fu && s2.address_sources.size() == 1 &&
+              s2.address_sources[0].bvh_root && s2.address_sources[0].extent == 4096 &&
+              s2.bindings.size() == 3 && s2.bindings[1].source == ReflectedSource::CbvIndexedResourceHeap &&
+              s2.bindings[2].source == ReflectedSource::LaneIndexedResourceHeap &&
+              s2.bindings[2].lane_has_window_base && s2.bindings[2].lane_max_count == 16);
+        const StageReflection& s3 = idx.at(0x100000003ull);
+        CHECK(s3.stage == ReflectedStage::Compute && s3.has_mesh_output && s3.mesh_output.max_vertices == 64 &&
+              s3.mesh_output.max_primitives == 128 && s3.mesh_output.vertex_words == 12 &&
+              s3.bindings.size() == 2 && s3.bindings[1].source == ReflectedSource::SamplerHeap);
+    }
+
+    // 2. Reordered root keys ("stages" BEFORE "version" and "schema") + escaped strings + scientific int.
+    {
+        const char* reordered = R"({
+            "stages": {
+                "0x000000000000beef": {
+                    "bindings": [{"source": {"user_sgpr": 8, "table_byte_offset": 1e2},
+                                  "kind": "uniform", "binding": 0, "group": 0}],
+                    "stage": "ver\u0074ex"
+                },
+                "0x000000000000cafe": {
+                    "bindings": [{"source": {"unresolved": "esc\"quote"},
+                                  "kind": "texture", "binding": 1, "group": 0}],
+                    "stage": "fragment"
+                }
+            },
+            "version": 3,
+            "schema": "playgta6-stage-reflection"
+        })";
+        // Note: \uXXXX maps to '?' (same as original Reader), so "ver\u0074ex" is rejected as unknown stage.
+        StageReflectionIndex re_idx;
+        error.clear();
+        CHECK(!parse_stage_reflection_json(reordered, &re_idx, &error));
+        CHECK(error.find("unknown stage") != std::string::npos);
+
+        const char* reordered_ok = R"({
+            "stages": {
+                "0x000000000000beef": {
+                    "bindings": [{"source": {"user_sgpr": 8, "table_byte_offset": 1e2},
+                                  "kind": "uniform", "binding": 0, "group": 0}],
+                    "stage": "vertex"
+                },
+                "0x000000000000cafe": {
+                    "bindings": [{"source": {"unresolved": "esc\"quote"},
+                                  "kind": "texture", "binding": 1, "group": 0}],
+                    "stage": "fragment"
+                }
+            },
+            "version": 3,
+            "schema": "playgta6-stage-reflection"
+        })";
+        re_idx.clear();
+        error.clear();
+        CHECK(parse_stage_reflection_json(reordered_ok, &re_idx, &error));
+        CHECK(re_idx.size() == 2);
+        CHECK(re_idx.at(0xbeefull).bindings[0].table_byte_offset == 100u);
+        CHECK(re_idx.at(0xcafeull).bindings[0].source == ReflectedSource::Unresolved);
+    }
+
+    // 3. Malformed JSON, depth > 32, bad stage keys, trailing data, and non-object root rejection.
+    {
+        std::string deep(40, '[');
+        deep.append(40, ']');
+        const char* bad_inputs[] = {
+            "",
+            "   ",
+            "[]",
+            "123",
+            R"({"schema":"playgta6-stage-reflection","version":1,"stages":{}} trailing)",
+            R"({"schema":"playgta6-stage-reflection","version":1,"stages":{"0x0":{"stage":"vertex"}}})",
+            R"({"schema":"playgta6-stage-reflection","version":1,"stages":{"0x":{"stage":"vertex"}}})",
+            R"({"schema":"playgta6-stage-reflection","version":1,"stages":{"0xzzzz":{"stage":"vertex"}}})",
+            R"({"schema":"playgta6-stage-reflection","version":1,"stages":{"0x10000000000000000":{"stage":"vertex"}}})",
+            R"({"schema":"playgta6-stage-reflection","version":1,"stages":{"0x1":{"stage":"vertex","bindings":[{"group":0,"binding":4294967296,"kind":"uniform","source":{"user_sgpr":8,"table_byte_offset":0}}]}}})",
+            R"({"schema":"playgta6-stage-reflection","version":1,"stages":{"0x1":{"stage":"vertex","bindings":[{"group":0,"binding":-1,"kind":"uniform","source":{"user_sgpr":8,"table_byte_offset":0}}]}}})",
+            R"({"schema":"playgta6-stage-reflection","version":1,"stages":{"0x1":{"stage":"vertex","vs_outputs":[{"semantic_reg":256,"location":0},{"semantic_reg":1,"location":1}]}}})",
+            R"({"schema":"playgta6-stage-reflection","version":1,"stages":{"0x1":{"stage":"vertex","extra":"\u12"}}})",
+        };
+        for (const char* bad : bad_inputs) {
+            StageReflectionIndex rejected;
+            error.clear();
+            CHECK(!parse_stage_reflection_json(bad, &rejected, &error));
+            CHECK(!error.empty());
+        }
+        StageReflectionIndex deep_rej;
+        error.clear();
+        CHECK(!parse_stage_reflection_json(deep, &deep_rej, &error));
+        CHECK(error.find("malformed JSON") != std::string::npos);
+    }
+
+    // 4. Interstage location remap with location >= 256 (bitset overflow path) and dedup.
+    {
+        StageReflection vs, ps;
+        vs.stage = ReflectedStage::Vertex;
+        ps.stage = ReflectedStage::Fragment;
+        vs.vs_outputs = {{1, 300, 0xf, true}, {2, 5, 0xf, true}};
+        ps.ps_inputs = {{1, 301, 0xf, true}, {1, 301, 0xf, true}, {2, 302, 0xf, true}};
+        const auto remaps = compute_interstage_location_remaps(vs, ps);
+        CHECK(remaps.size() == 2);
+        if (remaps.size() == 2) {
+            CHECK(remaps[0].ps_location == 301 && remaps[0].vs_location == 300);
+            CHECK(remaps[1].ps_location == 302 && remaps[1].vs_location == 5);
+        }
+    }
+}
+
 void test_fssm_positional_vertex_inputs() {
     const char* doc = R"({
       "schema": "playgta6-stage-reflection",
@@ -3400,6 +3564,7 @@ int main() {
     test_vertex_join_and_pso_completeness();
     test_sm66_implicit_heap_sgprs();
     test_interstage_location_remaps();
+    test_large_sidecar_streaming_and_edge_cases();
     test_fssm_positional_vertex_inputs();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_stage_reflection: %d failure(s)\n", g_failures);

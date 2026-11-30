@@ -838,7 +838,15 @@ uint64_t call_guest_tagged(os::VirtualMemoryArena& arena,
     const uint64_t entry_rsp = os::align_down(saved_rsp - (frame_bytes - 8), 16) - 8;
 
     bool written = false;
-    {
+    constexpr size_t kInlineStackArgs = 16;
+    if (stack_args <= kInlineStackArgs) [[likely]] {
+        uint64_t inline_frame[kGuestStackArgOffset / 8 + kInlineStackArgs] = {};
+        inline_frame[0] = kGuestReturnSentinel;
+        for (size_t i = 0; i < stack_args; ++i) {
+            inline_frame[kGuestStackArgOffset / 8 + i] = args[4 + i];
+        }
+        written = arena.write(entry_rsp, inline_frame, static_cast<size_t>(frame_bytes));
+    } else {
         // Scoped so nothing with a destructor is live while guest code (which may fault and
         // unwind through extern "C" frames) runs.
         std::vector<uint64_t> frame(static_cast<size_t>(frame_bytes / 8), 0);

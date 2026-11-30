@@ -7,6 +7,7 @@
 //
 // Compatible with classic Web Workers (importScripts) and Node CommonJS/ESM tests.
 // Zero external dependencies and zero embedded game keys.
+(function initPlayGta6Rpf9Vfs(globalScope) {
 
 const RPF9_MAGIC = 'RPF9';
 const RPF8_MAGIC = 'RPF8';
@@ -96,6 +97,34 @@ function normalizeCacheCapacity(value, defaultCapacity) {
     return Math.floor(value);
   }
   return defaultCapacity;
+}
+
+function joaatFinalize(hash) {
+  hash = (hash + (hash << 3)) | 0;
+  hash ^= hash >>> 11;
+  hash = (hash + (hash << 15)) | 0;
+  return hash >>> 0;
+}
+
+function joaatFeedByte(hash, b) {
+  hash = (hash + b) | 0;
+  hash = (hash + (hash << 10)) | 0;
+  hash ^= hash >>> 6;
+  return hash;
+}
+
+function joaatFeedAsciiLower(hash, str) {
+  const len = str.length;
+  for (let i = 0; i < len; i += 1) {
+    let c = str.charCodeAt(i);
+    if (c >= 0x41 && c <= 0x5a) {
+      c += 0x20;
+    }
+    hash = (hash + c) | 0;
+    hash = (hash + (hash << 10)) | 0;
+    hash ^= hash >>> 6;
+  }
+  return hash;
 }
 
 /**
@@ -352,6 +381,7 @@ class BoundedLruCache {
   constructor(capacity = DEFAULT_PATH_CACHE_CAPACITY) {
     this._capacity = normalizeCacheCapacity(capacity, DEFAULT_PATH_CACHE_CAPACITY);
     this._map = new Map();
+    this._mruKey = undefined;
     this._hits = 0;
     this._misses = 0;
     this._evictions = 0;
@@ -387,8 +417,11 @@ class BoundedLruCache {
       this._misses += 1;
       return undefined;
     }
-    this._map.delete(key);
-    this._map.set(key, val);
+    if (key !== this._mruKey) {
+      this._map.delete(key);
+      this._map.set(key, val);
+      this._mruKey = key;
+    }
     this._hits += 1;
     return val;
   }
@@ -401,8 +434,11 @@ class BoundedLruCache {
     if (val === undefined) {
       return undefined;
     }
-    this._map.delete(key);
-    this._map.set(key, val);
+    if (key !== this._mruKey) {
+      this._map.delete(key);
+      this._map.set(key, val);
+      this._mruKey = key;
+    }
     this._hits += 1;
     return val;
   }
@@ -415,14 +451,22 @@ class BoundedLruCache {
     if (this._capacity <= 0 || value === undefined) {
       return;
     }
+    if (key === this._mruKey && this._map.has(key)) {
+      this._map.set(key, value);
+      return;
+    }
     if (this._map.has(key)) {
       this._map.delete(key);
     } else if (this._map.size >= this._capacity) {
       const oldestKey = this._map.keys().next().value;
       this._map.delete(oldestKey);
+      if (this._mruKey === oldestKey) {
+        this._mruKey = undefined;
+      }
       this._evictions += 1;
     }
     this._map.set(key, value);
+    this._mruKey = key;
   }
 
   has(key) {
@@ -430,11 +474,15 @@ class BoundedLruCache {
   }
 
   delete(key) {
+    if (this._mruKey === key) {
+      this._mruKey = undefined;
+    }
     return this._map.delete(key);
   }
 
   clear() {
     this._map.clear();
+    this._mruKey = undefined;
   }
 
   resetStats() {
@@ -455,6 +503,7 @@ class BoundedNegativeLookupCache {
     this._capacity = normalizeCacheCapacity(capacity, DEFAULT_NEGATIVE_CACHE_CAPACITY);
     this._map = new Map();
     this._rawToNorm = new Map();
+    this._mruKey = undefined;
     this._hits = 0;
     this._misses = 0;
     this._evictions = 0;
@@ -518,10 +567,13 @@ class BoundedNegativeLookupCache {
     if (this._capacity <= 0) {
       return null;
     }
-    if (this._map.has(rawKey)) {
-      const aliases = this._map.get(rawKey);
-      this._map.delete(rawKey);
-      this._map.set(rawKey, aliases);
+    const directAliases = this._map.get(rawKey);
+    if (directAliases !== undefined) {
+      if (rawKey !== this._mruKey) {
+        this._map.delete(rawKey);
+        this._map.set(rawKey, directAliases);
+        this._mruKey = rawKey;
+      }
       this._hits += 1;
       return rawKey;
     }
@@ -529,8 +581,11 @@ class BoundedNegativeLookupCache {
     if (normKey !== undefined) {
       const aliases = this._map.get(normKey);
       if (aliases !== undefined) {
-        this._map.delete(normKey);
-        this._map.set(normKey, aliases);
+        if (normKey !== this._mruKey) {
+          this._map.delete(normKey);
+          this._map.set(normKey, aliases);
+          this._mruKey = normKey;
+        }
         this._hits += 1;
         return normKey;
       }
@@ -547,8 +602,11 @@ class BoundedNegativeLookupCache {
     if (aliases === undefined) {
       return false;
     }
-    this._map.delete(normKey);
-    this._map.set(normKey, aliases);
+    if (normKey !== this._mruKey) {
+      this._map.delete(normKey);
+      this._map.set(normKey, aliases);
+      this._mruKey = normKey;
+    }
     if (rawKey !== undefined && rawKey !== normKey) {
       this._attachRawAlias(normKey, rawKey);
     }
@@ -561,19 +619,26 @@ class BoundedNegativeLookupCache {
     if (this._capacity <= 0) {
       return;
     }
-    if (this._map.has(normKey)) {
-      const aliases = this._map.get(normKey);
-      this._map.delete(normKey);
-      this._map.set(normKey, aliases);
+    const existingAliases = this._map.get(normKey);
+    if (existingAliases !== undefined) {
+      if (normKey !== this._mruKey) {
+        this._map.delete(normKey);
+        this._map.set(normKey, existingAliases);
+        this._mruKey = normKey;
+      }
     } else {
       if (this._map.size >= this._capacity) {
         const oldestKey = this._map.keys().next().value;
         const oldestAliases = this._map.get(oldestKey);
         this._map.delete(oldestKey);
+        if (this._mruKey === oldestKey) {
+          this._mruKey = undefined;
+        }
         this._deleteRawAliases(oldestAliases);
         this._evictions += 1;
       }
       this._map.set(normKey, null);
+      this._mruKey = normKey;
     }
     if (rawKey !== undefined && rawKey !== normKey) {
       this._attachRawAlias(normKey, rawKey);
@@ -590,6 +655,9 @@ class BoundedNegativeLookupCache {
       return false;
     }
     this._map.delete(normKey);
+    if (this._mruKey === normKey) {
+      this._mruKey = undefined;
+    }
     this._deleteRawAliases(aliases);
     return true;
   }
@@ -597,6 +665,7 @@ class BoundedNegativeLookupCache {
   clear() {
     this._map.clear();
     this._rawToNorm.clear();
+    this._mruKey = undefined;
   }
 
   resetStats() {
@@ -798,7 +867,11 @@ function detectMagicVersion(u8) {
   );
 }
 
-function parseTotalSizeBigInt(totalSize) {
+function readU32LE(u8, off) {
+  return (u8[off] | (u8[off + 1] << 8) | (u8[off + 2] << 16) | (u8[off + 3] << 24)) >>> 0;
+}
+
+function parseTotalSizeSafeNumber(totalSize) {
   if (totalSize === undefined || totalSize === null) {
     return null;
   }
@@ -806,12 +879,12 @@ function parseTotalSizeBigInt(totalSize) {
     if (totalSize < 0n || totalSize > MAX_SAFE_BIGINT) {
       throw new RpfFormatError('SIZE_OVERFLOW', `Invalid RPF totalSize: ${totalSize}`);
     }
-    return totalSize;
+    return Number(totalSize);
   }
   if (typeof totalSize !== 'number' || !Number.isSafeInteger(totalSize) || totalSize < 0) {
     throw new RpfFormatError('SIZE_OVERFLOW', `Invalid RPF totalSize: ${totalSize}`);
   }
-  return BigInt(totalSize);
+  return totalSize;
 }
 
 /**
@@ -842,44 +915,43 @@ function parseRpfHeader(bytes, totalSize = null) {
     );
   }
 
-  const totalSizeBig = parseTotalSizeBigInt(totalSize);
-  const headerSizeBig = BigInt(RPF9_HEADER_SIZE);
+  const totalSizeNum = parseTotalSizeSafeNumber(totalSize);
 
-  if (totalSizeBig !== null && totalSizeBig < headerSizeBig) {
+  if (totalSizeNum !== null && totalSizeNum < RPF9_HEADER_SIZE) {
     throw new RpfFormatError(
       'TRUNCATED_ARCHIVE',
-      `Truncated ${magic} archive: header requires at least ${RPF9_HEADER_SIZE} bytes, but file is ${totalSizeBig} bytes`,
-      { requiredBytes: RPF9_HEADER_SIZE, actualBytes: Number(totalSizeBig) }
+      `Truncated ${magic} archive: header requires at least ${RPF9_HEADER_SIZE} bytes, but file is ${totalSizeNum} bytes`,
+      { requiredBytes: RPF9_HEADER_SIZE, actualBytes: totalSizeNum }
     );
   }
 
-  const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
-  const entryCount = view.getUint32(4, true);
-  const namesSize = view.getUint32(8, true);
-  const encryptionTag = view.getUint32(12, true);
-  const metadataSize = view.getUint32(16, true);
-  const flags = view.getUint32(20, true);
+  const entryCount = readU32LE(u8, 4);
+  const namesSize = readU32LE(u8, 8);
+  const encryptionTag = readU32LE(u8, 12);
+  const metadataSize = readU32LE(u8, 16);
+  const flags = readU32LE(u8, 20);
 
   const enc = classifyEncryption(encryptionTag);
 
-  const tocOffsetBig = headerSizeBig;
-  const tocBytesBig = BigInt(entryCount) * BigInt(RPF9_ENTRY_STRIDE);
-  const namesOffsetBig = tocOffsetBig + tocBytesBig;
-  const metadataOffsetBig = namesOffsetBig + BigInt(namesSize);
-  const minIndexBytesBig = metadataOffsetBig + BigInt(metadataSize);
+  // Max value of tocBytes + namesSize + metadataSize + 24 is ~77.3 GiB << Number.MAX_SAFE_INTEGER.
+  const tocOffset = RPF9_HEADER_SIZE;
+  const tocBytes = entryCount * RPF9_ENTRY_STRIDE;
+  const namesOffset = tocOffset + tocBytes;
+  const metadataOffset = namesOffset + namesSize;
+  const minIndexBytes = metadataOffset + metadataSize;
 
-  if (minIndexBytesBig > MAX_U64_BIGINT || minIndexBytesBig > MAX_SAFE_BIGINT) {
+  if (!Number.isSafeInteger(minIndexBytes)) {
     throw new RpfFormatError(
       'SIZE_OVERFLOW',
       `${magic} header metadata sizes overflow safe integer bounds`
     );
   }
 
-  if (totalSizeBig !== null && minIndexBytesBig > totalSizeBig) {
+  if (totalSizeNum !== null && minIndexBytes > totalSizeNum) {
     throw new RpfFormatError(
       'TRUNCATED_ARCHIVE',
-      `Truncated ${magic} archive: header requires at least ${minIndexBytesBig} bytes, but file is ${totalSizeBig} bytes`,
-      { requiredBytes: Number(minIndexBytesBig), actualBytes: Number(totalSizeBig) }
+      `Truncated ${magic} archive: header requires at least ${minIndexBytes} bytes, but file is ${totalSizeNum} bytes`,
+      { requiredBytes: minIndexBytes, actualBytes: totalSizeNum }
     );
   }
 
@@ -896,12 +968,12 @@ function parseRpfHeader(bytes, totalSize = null) {
     isEncrypted: enc.isEncrypted,
     metadataSize,
     flags,
-    totalSize: totalSizeBig === null ? null : Number(totalSizeBig),
-    tocOffset: Number(tocOffsetBig),
-    tocBytes: Number(tocBytesBig),
-    namesOffset: Number(namesOffsetBig),
-    metadataOffset: Number(metadataOffsetBig),
-    minIndexBytes: Number(minIndexBytesBig),
+    totalSize: totalSizeNum,
+    tocOffset,
+    tocBytes,
+    namesOffset,
+    metadataOffset,
+    minIndexBytes,
   };
 }
 
@@ -909,34 +981,52 @@ function readCString(namesBytes, nameOffset) {
   if (!Number.isInteger(nameOffset) || nameOffset < 0) {
     throw new RpfFormatError('INVALID_TOC', `Invalid TOC nameOffset: ${nameOffset}`);
   }
-  if (namesBytes.byteLength === 0) {
+  const tableLen = namesBytes.byteLength;
+  if (tableLen === 0) {
     if (nameOffset === 0) return '';
     throw new RpfFormatError(
       'INVALID_TOC',
       `TOC nameOffset ${nameOffset} out of bounds for empty names table`
     );
   }
-  if (nameOffset >= namesBytes.byteLength) {
+  if (nameOffset >= tableLen) {
     throw new RpfFormatError(
       'INVALID_TOC',
-      `TOC nameOffset ${nameOffset} exceeds names table size ${namesBytes.byteLength}`
+      `TOC nameOffset ${nameOffset} exceeds names table size ${tableLen}`
     );
   }
   let end = nameOffset;
-  while (end < namesBytes.byteLength && namesBytes[end] !== 0) {
+  let hiBit = 0;
+  while (end < tableLen) {
+    const b = namesBytes[end];
+    if (b === 0) {
+      break;
+    }
+    hiBit |= b;
     end += 1;
   }
-  if (end >= namesBytes.byteLength) {
+  if (end >= tableLen) {
     throw new RpfFormatError(
       'INVALID_TOC',
-      `Unterminated TOC name string at nameOffset ${nameOffset} (namesSize ${namesBytes.byteLength})`
+      `Unterminated TOC name string at nameOffset ${nameOffset} (namesSize ${tableLen})`
     );
+  }
+  const len = end - nameOffset;
+  if (len === 0) {
+    return '';
+  }
+  // Fast ASCII decode path: avoids TextDecoder WebIDL boundary overhead on 99.9%+ of TOC names.
+  if ((hiBit & 0x80) === 0 && len <= ASCII_NORM_SCRATCH_CAPACITY) {
+    for (let i = 0; i < len; i += 1) {
+      ASCII_NORM_SCRATCH[i] = namesBytes[nameOffset + i];
+    }
+    return String.fromCharCode.apply(null, ASCII_NORM_SCRATCH.subarray(0, len));
   }
   return utf8Decoder.decode(namesBytes.subarray(nameOffset, end));
 }
 
 function parseTocEntry(tocBytes, byteOffset, namesBytes, entryIndex = 0) {
-  const u8 = toUint8Array(tocBytes, 'tocBytes');
+  const u8 = tocBytes instanceof Uint8Array ? tocBytes : toUint8Array(tocBytes, 'tocBytes');
   if (
     !Number.isInteger(byteOffset) ||
     byteOffset < 0 ||
@@ -948,11 +1038,10 @@ function parseTocEntry(tocBytes, byteOffset, namesBytes, entryIndex = 0) {
     );
   }
 
-  const view = new DataView(u8.buffer, u8.byteOffset + byteOffset, RPF9_ENTRY_STRIDE);
-  const w0 = view.getUint32(0, true);
-  const w1 = view.getUint32(4, true);
-  const w2 = view.getUint32(8, true);
-  const w3 = view.getUint32(12, true);
+  const w0 = readU32LE(u8, byteOffset);
+  const w1 = readU32LE(u8, byteOffset + 4);
+  const w2 = readU32LE(u8, byteOffset + 8);
+  const w3 = readU32LE(u8, byteOffset + 12);
 
   const nameOffset = w0 & MAX_U24;
   const flags = (w0 >>> 24) & 0xff;
@@ -976,7 +1065,8 @@ function parseTocEntry(tocBytes, byteOffset, namesBytes, entryIndex = 0) {
   const isEncrypted = (flags & RPF_ENTRY_FLAG_ENCRYPTED) !== 0;
   const isSectorOffset = (flags & RPF_ENTRY_FLAG_OFFSET_SHIFT9) !== 0;
 
-  const dataOffsetBig = isSectorOffset ? BigInt(w1) * BigInt(RPF_SECTOR_SIZE) : BigInt(w1);
+  // Max value of (u32 * 512) + u32 is ~2.203 TiB << Number.MAX_SAFE_INTEGER (9,007 TiB).
+  const dataOffset = isSectorOffset ? w1 * RPF_SECTOR_SIZE : w1;
   const uncompressedSize = w2;
   const compressedSize = w3;
   const storedSize = isCompressed ? compressedSize : uncompressedSize;
@@ -989,17 +1079,15 @@ function parseTocEntry(tocBytes, byteOffset, namesBytes, entryIndex = 0) {
   }
 
   if (
-    dataOffsetBig > MAX_SAFE_BIGINT ||
-    dataOffsetBig + BigInt(storedSize) > MAX_SAFE_BIGINT ||
-    dataOffsetBig + BigInt(uncompressedSize) > MAX_SAFE_BIGINT
+    !Number.isSafeInteger(dataOffset) ||
+    !Number.isSafeInteger(dataOffset + storedSize) ||
+    !Number.isSafeInteger(dataOffset + uncompressedSize)
   ) {
     throw new RpfFormatError(
       'SIZE_OVERFLOW',
       `TOC entry ${entryIndex} byte range overflows safe integer bounds`
     );
   }
-
-  const dataOffset = Number(dataOffsetBig);
 
   return {
     kind: 'file',
@@ -1455,6 +1543,11 @@ class RpfArchiveVfs {
     this.resetStats();
   }
 
+  destroy() {
+    this.clearCaches();
+    this.resetStats();
+  }
+
   _insertHashIndex(hash, node) {
     const existing = this._nodesByHash.get(hash);
     if (existing === undefined) {
@@ -1499,7 +1592,8 @@ class RpfArchiveVfs {
       throw new RpfFormatError('INVALID_TOC', 'TOC entry 0 must be the root directory');
     }
 
-    const visited = new Uint8Array(entries.length);
+    const entryCount = entries.length;
+    const visited = new Uint8Array(entryCount);
     const rootHash = joaatHash('');
     const rootNode = {
       path: '',
@@ -1513,20 +1607,33 @@ class RpfArchiveVfs {
     visited[0] = 1;
 
     const stack = [rootNode];
-    const headerTocNamesEndBig = BigInt(this.header.namesOffset) + BigInt(this.header.namesSize);
-    const totalSizeBig = this.header.totalSize !== null ? BigInt(this.header.totalSize) : null;
+    // Parallel incremental JOAAT pre-hash stack (-1 sentinel when dir path contains non-ASCII).
+    const preHashStack = [0];
+    const headerTocNamesEnd = this.header.namesOffset + this.header.namesSize;
+    const totalSize = this.header.totalSize;
+    const maxSafe = Number.MAX_SAFE_INTEGER;
     while (stack.length > 0) {
       const dirNode = stack.pop();
+      const dirPreHash = preHashStack.pop();
       const dirEntry = dirNode.entry;
-      const children = [];
-      this._childrenByDirKey.set(dirNode.key, children);
+      const dirPath = dirNode.path;
+      const dirKey = dirNode.key;
+      const dirIsAsciiLower = dirPreHash !== -1 && dirKey === dirPath;
+      const dirChildBasePreHash =
+        dirPreHash !== -1
+          ? dirKey.length > 0
+            ? joaatFeedByte(dirPreHash, 0x2f)
+            : dirPreHash
+          : -1;
+      const childCount = dirEntry.childCount;
+      const children = childCount > 0 ? new Array(childCount) : [];
+      this._childrenByDirKey.set(dirKey, children);
 
-      if (dirEntry.childCount === 0) {
+      if (childCount === 0) {
         continue;
       }
 
       const start = dirEntry.firstChildIndex;
-      const childCount = dirEntry.childCount;
       if (
         !Number.isInteger(start) ||
         !Number.isInteger(childCount) ||
@@ -1538,14 +1645,13 @@ class RpfArchiveVfs {
           `Directory entry ${dirEntry.index} has invalid child bounds (${start}, ${childCount})`
         );
       }
-      const endBig = BigInt(start) + BigInt(childCount);
-      if (endBig > BigInt(entries.length)) {
+      const end = start + childCount;
+      if (!Number.isSafeInteger(end) || end > entryCount) {
         throw new RpfFormatError(
           'INVALID_TOC',
-          `Directory entry ${dirEntry.index} child range [${start}..${endBig}) exceeds entryCount ${entries.length}`
+          `Directory entry ${dirEntry.index} child range [${start}..${end}) exceeds entryCount ${entryCount}`
         );
       }
-      const end = Number(endBig);
 
       for (let idx = start; idx < end; idx += 1) {
         if (visited[idx]) {
@@ -1557,20 +1663,39 @@ class RpfArchiveVfs {
         visited[idx] = 1;
 
         const child = entries[idx];
-        const cleanName = child.name.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-        if (!cleanName || cleanName.includes('/') || cleanName === '.' || cleanName === '..') {
+        const rawName = child.name;
+        const nameLen = rawName.length;
+        let hasSlash = false;
+        let hasUpper = false;
+        let isAscii = true;
+        for (let k = 0; k < nameLen; k += 1) {
+          const c = rawName.charCodeAt(k);
+          if (c === 0x2f || c === 0x5c) {
+            hasSlash = true;
+          } else if (c >= 0x41 && c <= 0x5a) {
+            hasUpper = true;
+          } else if (c >= 0x80) {
+            isAscii = false;
+          }
+        }
+        const cleanName = hasSlash
+          ? rawName.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+          : rawName;
+        if (!cleanName || (hasSlash && cleanName.includes('/')) || cleanName === '.' || cleanName === '..') {
           throw new RpfFormatError(
             'INVALID_TOC',
-            `Invalid child entry name "${child.name}" at TOC entry ${idx}`
+            `Invalid child entry name "${rawName}" at TOC entry ${idx}`
           );
         }
 
         if (child.kind === 'file') {
+          const dataOffset = child.dataOffset;
+          const storedSize = child.storedSize;
           if (
-            !Number.isSafeInteger(child.dataOffset) ||
-            child.dataOffset < 0 ||
-            !Number.isSafeInteger(child.storedSize) ||
-            child.storedSize < 0 ||
+            !Number.isSafeInteger(dataOffset) ||
+            dataOffset < 0 ||
+            !Number.isSafeInteger(storedSize) ||
+            storedSize < 0 ||
             !Number.isSafeInteger(child.uncompressedSize) ||
             child.uncompressedSize < 0
           ) {
@@ -1579,38 +1704,50 @@ class RpfArchiveVfs {
               `File entry "${cleanName}" has invalid offset or size`
             );
           }
-          const dataOffsetBig = BigInt(child.dataOffset);
-          const storedSizeBig = BigInt(child.storedSize);
-          const endByteBig = dataOffsetBig + storedSizeBig;
-          if (endByteBig > MAX_SAFE_BIGINT) {
+          if (dataOffset > maxSafe - storedSize) {
             throw new RpfFormatError(
               'SIZE_OVERFLOW',
               `File entry "${cleanName}" range overflows safe integer bounds`
             );
           }
-          if (child.storedSize > 0 && dataOffsetBig < headerTocNamesEndBig) {
+          const endByte = dataOffset + storedSize;
+          if (storedSize > 0 && dataOffset < headerTocNamesEnd) {
             throw new RpfFormatError(
               'INVALID_TOC',
-              `File entry "${cleanName}" dataOffset ${child.dataOffset} overlaps archive header/TOC/names (${headerTocNamesEndBig})`
+              `File entry "${cleanName}" dataOffset ${dataOffset} overlaps archive header/TOC/names (${headerTocNamesEnd})`
             );
           }
-          if (totalSizeBig !== null && endByteBig > totalSizeBig) {
+          if (totalSize !== null && endByte > totalSize) {
             throw new RpfFormatError(
               'TRUNCATED_ARCHIVE',
-              `File entry "${cleanName}" range [${child.dataOffset}..${endByteBig}) exceeds archive size ${this.header.totalSize}`
+              `File entry "${cleanName}" range [${dataOffset}..${endByte}) exceeds archive size ${totalSize}`
             );
           }
         }
 
-        const childPath = dirNode.path ? `${dirNode.path}/${cleanName}` : cleanName;
-        const childKey = childPath.toLowerCase();
+        const childPath = dirPath ? `${dirPath}/${cleanName}` : cleanName;
+        const childKey =
+          isAscii && !hasUpper && dirIsAsciiLower
+            ? childPath
+            : dirKey
+              ? `${dirKey}/${hasUpper || !isAscii ? cleanName.toLowerCase() : cleanName}`
+              : hasUpper || !isAscii
+                ? cleanName.toLowerCase()
+                : cleanName;
         if (this._nodesByKey.has(childKey)) {
           throw new RpfFormatError(
             'INVALID_TOC',
             `Duplicate entry path "${childKey}" detected at TOC entry ${idx}`
           );
         }
-        const childHash = joaatHash(childKey);
+        let childPreHash = -1;
+        let childHash;
+        if (isAscii && dirChildBasePreHash !== -1) {
+          childPreHash = joaatFeedAsciiLower(dirChildBasePreHash, cleanName);
+          childHash = joaatFinalize(childPreHash);
+        } else {
+          childHash = joaatHash(childKey);
+        }
         const childNode = {
           path: childPath,
           key: childKey,
@@ -1621,10 +1758,11 @@ class RpfArchiveVfs {
 
         this._nodesByKey.set(childKey, childNode);
         this._insertHashIndex(childHash, childNode);
-        children.push(childNode);
+        children[idx - start] = childNode;
 
         if (child.kind === 'directory') {
           stack.push(childNode);
+          preHashStack.push(childPreHash);
         }
       }
     }
@@ -2226,21 +2364,27 @@ class RpfArchiveVfs {
       throw new EncryptedArchiveError(this.header.encryptionTag, this.header.encryptionLabel);
     }
 
-    const archiveOffsetBig = BigInt(entry.dataOffset) + BigInt(offset);
-    const archiveEndBig = archiveOffsetBig + BigInt(clampedLength);
-    if (archiveEndBig > MAX_SAFE_BIGINT) {
+    const maxSafe = Number.MAX_SAFE_INTEGER;
+    if (entry.dataOffset > maxSafe - offset) {
       throw new RpfFormatError(
         'SIZE_OVERFLOW',
-        `File range read [${archiveOffsetBig}..${archiveEndBig}) overflows safe integer bounds`
+        `File range read [${entry.dataOffset}+${offset}..+${clampedLength}) overflows safe integer bounds`
       );
     }
-    if (this.header.totalSize !== null && archiveEndBig > BigInt(this.header.totalSize)) {
+    const archiveOffset = entry.dataOffset + offset;
+    if (archiveOffset > maxSafe - clampedLength) {
+      throw new RpfFormatError(
+        'SIZE_OVERFLOW',
+        `File range read [${archiveOffset}..+${clampedLength}) overflows safe integer bounds`
+      );
+    }
+    const archiveEnd = archiveOffset + clampedLength;
+    if (this.header.totalSize !== null && archiveEnd > this.header.totalSize) {
       throw new RpfFormatError(
         'TRUNCATED_ARCHIVE',
-        `File range read [${archiveOffsetBig}..${archiveEndBig}) exceeds archive size ${this.header.totalSize}`
+        `File range read [${archiveOffset}..${archiveEnd}) exceeds archive size ${this.header.totalSize}`
       );
     }
-    const archiveOffset = Number(archiveOffsetBig);
     let bytes = await this._readRange(archiveOffset, clampedLength);
     if (bytes.byteLength > clampedLength) {
       bytes = bytes.subarray(0, clampedLength);
@@ -2505,6 +2649,13 @@ class RpfVfsMountTable {
     this.resetStats();
   }
 
+  destroy() {
+    this.reset();
+    if (this._tocCache && typeof this._tocCache.clear === 'function') {
+      this._tocCache.clear();
+    }
+  }
+
   _upsertHashIndex(pathHash, fullKey, record) {
     const existing = this._hashIndex.get(pathHash);
     if (existing === undefined) {
@@ -2550,28 +2701,61 @@ class RpfVfsMountTable {
   _indexMount(mount, overwrite = true) {
     const vfs = mount.vfs;
     if (vfs && vfs._nodesByKey instanceof Map) {
+      const prefixKey = mount.prefixKey;
+      const prefixKeySlash = mount.prefixKeySlash || (prefixKey ? `${prefixKey}/` : '');
+      const prefix = mount.prefix;
+      const prefixSlash = prefix ? `${prefix}/` : '';
+      let prefixBasePreHash = -1;
+      let prefixOnlyHash = 0;
+      if (prefixKey) {
+        let prefixAscii = true;
+        let h = 0;
+        for (let i = 0; i < prefixKey.length; i += 1) {
+          const c = prefixKey.charCodeAt(i);
+          if (c >= 0x80) {
+            prefixAscii = false;
+            break;
+          }
+          h = joaatFeedByte(h, c);
+        }
+        if (prefixAscii) {
+          prefixOnlyHash = joaatFinalize(h);
+          prefixBasePreHash = joaatFeedByte(h, 0x2f);
+        } else {
+          prefixOnlyHash = joaatHash(prefixKey);
+        }
+      }
+
       for (const [nodeKey, node] of vfs._nodesByKey.entries()) {
-        const fullKey = mount.prefixKey
-          ? nodeKey
-            ? `${mount.prefixKey}/${nodeKey}`
-            : mount.prefixKey
-          : nodeKey;
+        const fullKey = prefixKey ? (nodeKey ? `${prefixKeySlash}${nodeKey}` : prefixKey) : nodeKey;
         if (!overwrite && this._pathIndex.has(fullKey)) {
           continue;
         }
-        const fullPath = mount.prefix
-          ? node.path
-            ? `${mount.prefix}/${node.path}`
-            : mount.prefix
-          : node.path;
-        const pathHash =
-          !mount.prefixKey && typeof node.pathHash === 'number'
-            ? node.pathHash
-            : joaatHash(fullKey);
+        const fullPath = prefix ? (node.path ? `${prefixSlash}${node.path}` : prefix) : node.path;
+        let pathHash;
+        if (!prefixKey) {
+          pathHash = typeof node.pathHash === 'number' ? node.pathHash : joaatHash(fullKey);
+        } else if (!nodeKey) {
+          pathHash = prefixOnlyHash;
+        } else if (prefixBasePreHash !== -1) {
+          let h = prefixBasePreHash;
+          let nodeAscii = true;
+          for (let i = 0; i < nodeKey.length; i += 1) {
+            const c = nodeKey.charCodeAt(i);
+            if (c >= 0x80) {
+              nodeAscii = false;
+              break;
+            }
+            h = joaatFeedByte(h, c);
+          }
+          pathHash = nodeAscii ? joaatFinalize(h) : joaatHash(fullKey);
+        } else {
+          pathHash = joaatHash(fullKey);
+        }
         const entryRecord = {
           mount,
           mountId: mount.id,
-          mountPrefix: mount.prefix,
+          mountPrefix: prefix,
           vfs,
           archivePath: node.path,
           archiveKey: nodeKey,
@@ -2784,6 +2968,7 @@ class RpfVfsMountTable {
       id,
       prefix: norm.path,
       prefixKey: norm.key,
+      prefixKeySlash: norm.key ? `${norm.key}/` : '',
       prefixSegments: norm.segments,
       vfs,
       priority,
@@ -2873,7 +3058,7 @@ class RpfVfsMountTable {
     if (pathKey === mount.prefixKey) {
       return { matched: true, relPath: '', relKey: '' };
     }
-    if (pathKey.startsWith(`${mount.prefixKey}/`)) {
+    if (pathKey.startsWith(mount.prefixKeySlash)) {
       const relStart = mount.prefixKey.length + 1;
       return {
         matched: true,
@@ -3812,8 +3997,11 @@ const exportedApi = {
 
 if (typeof globalThis !== 'undefined') {
   globalThis.PlayGta6Rpf9Vfs = exportedApi;
+} else if (globalScope) {
+  globalScope.PlayGta6Rpf9Vfs = exportedApi;
 }
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = exportedApi;
 }
+})(typeof globalThis !== 'undefined' ? globalThis : typeof self !== 'undefined' ? self : this);

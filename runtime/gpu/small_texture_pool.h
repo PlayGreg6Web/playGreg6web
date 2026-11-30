@@ -26,7 +26,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
-#include <unordered_map>
 #include <vector>
 
 namespace playgta6::gpu {
@@ -169,6 +168,7 @@ public:
 
 private:
     static constexpr uint32_t kInvalidNode = UINT32_MAX;
+    static constexpr size_t kInvalidBucketSlot = ~size_t{0};
     struct Node {
         SmallTextureShape shape;
         uint32_t id = 0;
@@ -179,17 +179,27 @@ private:
         uint32_t bucket_next = kInvalidNode;
         bool active = false;
     };
+    struct BucketSlot {
+        SmallTextureShape key{};
+        uint32_t head = kInvalidNode;  // kInvalidNode == empty slot
+    };
 
     uint32_t alloc_node_locked();
     void unlink_lru_locked(uint32_t idx) noexcept;
     void unlink_and_free_locked(uint32_t idx) noexcept;
+    size_t bucket_find_slot_locked(const SmallTextureShape& shape) const noexcept;
+    void bucket_rehash_locked(size_t new_cap);
+    void bucket_erase_slot_locked(size_t slot) noexcept;
+    void bucket_push_locked(const SmallTextureShape& shape, uint32_t idx);
 
     mutable std::mutex mutex_;
     std::vector<Node> nodes_;
     std::vector<uint32_t> free_nodes_;
-    std::unordered_map<SmallTextureShape, uint32_t, SmallTextureShapeHash> buckets_;  // shape -> newest (LIFO head)
-    uint32_t lru_head_ = kInvalidNode;                                                 // oldest
-    uint32_t lru_tail_ = kInvalidNode;                                                 // newest
+    std::vector<BucketSlot> bucket_slots_;  // flat open-addressed table: shape -> newest (LIFO head)
+    size_t bucket_mask_ = 0;
+    size_t bucket_count_ = 0;
+    uint32_t lru_head_ = kInvalidNode;  // oldest
+    uint32_t lru_tail_ = kInvalidNode;  // newest
     uint64_t min_chain_ = 0;
     uint64_t max_chain_ = kSmallTextureMaxBytes;
     uint32_t default_max_count_ = kSmallTexturePoolMaxCount;
@@ -198,6 +208,13 @@ private:
     uint64_t max_bytes_ = kSmallTexturePoolMaxBytes;
     bool enabled_ = true;
     std::atomic<bool> enabled_atomic_{true};
+    // Lock-free hot telemetry counters (folded into stats()).
+    std::atomic<uint64_t> creates_atomic_{0};
+    std::atomic<uint64_t> bytes_created_atomic_{0};
+    std::atomic<uint64_t> create_ns_atomic_{0};
+    std::atomic<uint64_t> address_misses_atomic_{0};
+    std::atomic<uint64_t> address_evictions_atomic_{0};
+    std::atomic<uint64_t> address_recreates_atomic_{0};
     SmallTexturePoolStats stats_;
 };
 

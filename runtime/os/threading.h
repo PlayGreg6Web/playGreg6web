@@ -5,10 +5,8 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <mutex>
-#include <shared_mutex>
 #include <thread>
 #include <vector>
 
@@ -50,7 +48,19 @@ private:
     std::atomic<uint32_t> allocated_count_{0};
 };
 
-// Win32 / Xbox Slim Reader/Writer Lock (SRWLOCK) wrapping std::shared_mutex.
+// Low-level lock-free 64-bit atomic SRWLock primitives operating directly on an 8-byte-aligned
+// 64-bit state word (0 = unlocked). Shared by playgta6::os::SrwLock and in-place Win32 Pg6SrwLock.
+namespace srw_word {
+void lock_exclusive(uint64_t& word) noexcept;
+bool try_lock_exclusive(uint64_t& word) noexcept;
+void unlock_exclusive(uint64_t& word) noexcept;
+void lock_shared(uint64_t& word) noexcept;
+bool try_lock_shared(uint64_t& word) noexcept;
+void unlock_shared(uint64_t& word) noexcept;
+}  // namespace srw_word
+
+// Win32 / Xbox Slim Reader/Writer Lock (SRWLOCK) backed by a single 64-bit atomic word + C++20
+// atomic wait/notify (lock-free uncontended fast path, true parallel readers, writer-fair).
 // Also satisfies C++ Lockable and SharedLockable for std::unique_lock / std::shared_lock.
 class SrwLock {
 public:
@@ -60,21 +70,21 @@ public:
     SrwLock(const SrwLock&) = delete;
     SrwLock& operator=(const SrwLock&) = delete;
 
-    void lock_exclusive();
-    bool try_lock_exclusive();
-    void unlock_exclusive();
+    void lock_exclusive() noexcept;
+    bool try_lock_exclusive() noexcept;
+    void unlock_exclusive() noexcept;
 
-    void lock_shared();
-    bool try_lock_shared();
-    void unlock_shared();
+    void lock_shared() noexcept;
+    bool try_lock_shared() noexcept;
+    void unlock_shared() noexcept;
 
     // Standard Lockable interface aliases.
-    void lock() { lock_exclusive(); }
-    bool try_lock() { return try_lock_exclusive(); }
-    void unlock() { unlock_exclusive(); }
+    void lock() noexcept { lock_exclusive(); }
+    bool try_lock() noexcept { return try_lock_exclusive(); }
+    void unlock() noexcept { unlock_exclusive(); }
 
 private:
-    std::shared_mutex mutex_;
+    alignas(8) uint64_t state_ = 0;
 };
 
 // Xbox GDK XTaskQueue shim with separate Work and Completion ports.
@@ -89,6 +99,7 @@ public:
 
     using SimpleCallback = std::function<void()>;
     using TaskCallback = std::function<void(bool canceled)>;
+    using RawCallback = void (*)(void* context, bool canceled);
 
     explicit XTaskQueue(DispatchMode work_mode = DispatchMode::Manual,
                         DispatchMode completion_mode = DispatchMode::Manual,
@@ -102,9 +113,11 @@ public:
 
     bool submit_work(SimpleCallback cb);
     bool submit_work_cancellable(TaskCallback cb);
+    bool submit_work_raw(RawCallback cb, void* context, bool invoke_on_cancel = true);
 
     bool submit_completion(SimpleCallback cb);
     bool submit_completion_cancellable(TaskCallback cb);
+    bool submit_completion_raw(RawCallback cb, void* context, bool invoke_on_cancel = true);
 
     // Pops and executes at most one queued item from the respective port.
     // If timeout_ms > 0, waits up to timeout_ms milliseconds for an item to arrive.
@@ -126,16 +139,56 @@ public:
 
 private:
     struct TaskEntry {
-        TaskCallback callback;
+        RawCallback raw_cb = nullptr;
+        void* raw_ctx = nullptr;
+        SimpleCallback simple_cb;
+        TaskCallback task_cb;
         bool invoke_on_cancel = false;
+
+        bool empty() const noexcept {
+            return raw_cb == nullptr && !simple_cb && !task_cb;
+        }
+
+        void invoke(bool canceled) {
+            if (raw_cb != nullptr) {
+                raw_cb(raw_ctx, canceled);
+            } else if (task_cb) {
+                task_cb(canceled);
+            } else if (simple_cb && !canceled) {
+                simple_cb();
+            }
+        }
     };
 
-    struct Port {
+    // Growable power-of-two ring buffer: avoids per-push/pop heap allocations (especially on MSVC
+    // where std::deque allocates 1-element blocks for structs > 8 bytes).
+    class TaskRing {
+    public:
+        bool empty() const noexcept { return count_ == 0; }
+        size_t size() const noexcept { return count_; }
+
+        void push_back(TaskEntry&& entry);
+        TaskEntry pop_front();
+        void drain_into(std::vector<TaskEntry>& out);
+
+    private:
+        void grow();
+
+        std::vector<TaskEntry> buf_;
+        size_t head_ = 0;
+        size_t count_ = 0;
+    };
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)  // intentional cache-line alignment padding
+#endif
+    struct alignas(64) Port {
         DispatchMode mode = DispatchMode::Manual;
         mutable std::mutex mutex;
         std::condition_variable cv;
         std::condition_variable done_cv;
-        std::deque<TaskEntry> queue;
+        TaskRing queue;
         size_t active_callbacks = 0;
         bool terminated = false;
         std::mutex join_mutex;
@@ -146,6 +199,9 @@ private:
         size_t worker_count = 0;
         size_t max_workers = 1;
     };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
     static constexpr size_t kMaxPoolWorkers = 64;
     void grow_port(Port& port);

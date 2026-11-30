@@ -66,16 +66,6 @@ CommandEncoder& CommandEncoder::operator=(CommandEncoder&& other) noexcept {
     return *this;
 }
 
-void CommandEncoder::clear() noexcept {
-    size_ = 0;
-}
-
-void CommandEncoder::reserve(size_t byte_capacity) {
-    if (byte_capacity > capacity_) {
-        grow_for(byte_capacity);
-    }
-}
-
 void CommandEncoder::reset_and_shrink(size_t max_retain_bytes) {
     size_ = 0;
     if (max_retain_bytes == 0) {
@@ -177,10 +167,6 @@ void CommandEncoder::write_packet_with_tail(
     }
 }
 
-void CommandEncoder::nop() {
-    write_empty_packet(GpuOpcode::Nop);
-}
-
 void CommandEncoder::nop_padded(uint32_t payload_bytes) {
     if (static_cast<size_t>(payload_bytes) >
         std::numeric_limits<size_t>::max() - sizeof(GpuPacketHeader)) {
@@ -199,30 +185,6 @@ void CommandEncoder::nop_padded(uint32_t payload_bytes) {
     }
 }
 
-void CommandEncoder::begin_frame() {
-    write_empty_packet(GpuOpcode::BeginFrame);
-}
-
-void CommandEncoder::clear_color(float r, float g, float b, float a) {
-    const GpuClearColorPayload payload{r, g, b, a};
-    write_pod_packet(GpuOpcode::ClearColor, payload);
-}
-
-void CommandEncoder::create_buffer(uint32_t id, uint32_t usage_flags, uint64_t byte_size) {
-    const GpuCreateBufferPayload payload{id, usage_flags, byte_size};
-    write_pod_packet(GpuOpcode::CreateBuffer, payload);
-}
-
-void CommandEncoder::write_buffer(
-    uint32_t id,
-    uint32_t dst_offset,
-    const void* data,
-    uint32_t data_len) {
-    const uint32_t actual_len = (data != nullptr) ? data_len : 0u;
-    const GpuWriteBufferPayload payload{id, dst_offset, actual_len, 0u};
-    write_packet_with_tail(GpuOpcode::WriteBuffer, &payload, sizeof(payload), data, actual_len);
-}
-
 void CommandEncoder::create_shader_module(
     uint32_t id,
     GpuShaderStage stage,
@@ -237,12 +199,7 @@ void CommandEncoder::create_shader_module(
         code_len,
         0u,
     };
-    write_packet_with_tail(
-        GpuOpcode::CreateShaderModule,
-        &payload,
-        sizeof(payload),
-        wgsl_code.data(),
-        code_len);
+    emit_pod_with_tail(GpuOpcode::CreateShaderModule, payload, wgsl_code.data(), code_len);
 }
 
 void CommandEncoder::create_render_pipeline(
@@ -261,39 +218,6 @@ void CommandEncoder::create_render_pipeline(
         flags,
     };
     write_pod_packet(GpuOpcode::CreateRenderPipeline, payload);
-}
-
-void CommandEncoder::set_pipeline(uint32_t pipeline_id) {
-    const GpuSetPipelinePayload payload{pipeline_id};
-    write_pod_packet(GpuOpcode::SetPipeline, payload);
-}
-
-void CommandEncoder::set_vertex_buffer(uint32_t slot, uint32_t buffer_id, uint64_t offset) {
-    const GpuSetVertexBufferPayload payload{slot, buffer_id, offset};
-    write_pod_packet(GpuOpcode::SetVertexBuffer, payload);
-}
-
-void CommandEncoder::draw(
-    uint32_t vertex_count,
-    uint32_t instance_count,
-    uint32_t first_vertex,
-    uint32_t first_instance) {
-    const GpuDrawPayload payload{
-        vertex_count,
-        instance_count,
-        first_vertex,
-        first_instance,
-    };
-    write_pod_packet(GpuOpcode::Draw, payload);
-}
-
-void CommandEncoder::present() {
-    write_empty_packet(GpuOpcode::Present);
-}
-
-void CommandEncoder::destroy_resource(uint32_t id) {
-    const GpuDestroyResourcePayload payload{id};
-    write_pod_packet(GpuOpcode::DestroyResource, payload);
 }
 
 void CommandEncoder::create_texture(
@@ -346,7 +270,7 @@ void CommandEncoder::write_texture(
         actual_len,
         0u,
     };
-    write_packet_with_tail(GpuOpcode::WriteTexture, &payload, sizeof(payload), data, actual_len);
+    emit_pod_with_tail(GpuOpcode::WriteTexture, payload, data, actual_len);
 }
 
 void CommandEncoder::create_sampler(
@@ -388,76 +312,7 @@ void CommandEncoder::create_bind_group(
         actual_count,
     };
     const uint32_t tail_bytes = actual_count * static_cast<uint32_t>(sizeof(GpuBindGroupEntry));
-    write_packet_with_tail(GpuOpcode::CreateBindGroup, &payload, sizeof(payload), entries, tail_bytes);
-}
-
-void CommandEncoder::set_bind_group(uint32_t group_index, uint32_t bind_group_id) {
-    const GpuSetBindGroupPayload payload{group_index, bind_group_id};
-    write_pod_packet(GpuOpcode::SetBindGroup, payload);
-}
-
-void CommandEncoder::set_index_buffer(
-    uint32_t buffer_id,
-    GpuIndexFormat index_format,
-    uint64_t offset) {
-    const GpuSetIndexBufferPayload payload{
-        buffer_id,
-        static_cast<uint32_t>(index_format),
-        offset,
-    };
-    write_pod_packet(GpuOpcode::SetIndexBuffer, payload);
-}
-
-void CommandEncoder::draw_indexed(
-    uint32_t index_count,
-    uint32_t instance_count,
-    uint32_t first_index,
-    int32_t base_vertex,
-    uint32_t first_instance) {
-    const GpuDrawIndexedPayload payload{
-        index_count,
-        instance_count,
-        first_index,
-        base_vertex,
-        first_instance,
-    };
-    write_pod_packet(GpuOpcode::DrawIndexed, payload);
-}
-
-void CommandEncoder::create_compute_pipeline(uint32_t id, uint32_t cs_shader_id, uint32_t flags) {
-    const GpuCreateComputePipelinePayload payload{id, cs_shader_id, flags, 0u};
-    write_pod_packet(GpuOpcode::CreateComputePipeline, payload);
-}
-
-void CommandEncoder::set_compute_pipeline(uint32_t pipeline_id) {
-    const GpuSetComputePipelinePayload payload{pipeline_id};
-    write_pod_packet(GpuOpcode::SetComputePipeline, payload);
-}
-
-void CommandEncoder::dispatch_compute(
-    uint32_t workgroup_x,
-    uint32_t workgroup_y,
-    uint32_t workgroup_z) {
-    const GpuDispatchComputePayload payload{workgroup_x, workgroup_y, workgroup_z};
-    write_pod_packet(GpuOpcode::DispatchCompute, payload);
-}
-
-void CommandEncoder::indirect(GpuOpcode opcode, uint32_t buffer_id, uint64_t offset) {
-    const GpuIndirectPayload payload{buffer_id, 0u, offset};
-    write_pod_packet(opcode, payload);
-}
-
-bool CommandEncoder::patch(size_t offset, const void* bytes, size_t size) {
-    if (offset > size_ || size > size_ - offset) {
-        return false;
-    }
-    if (size != 0) {
-        if (bytes == nullptr) {
-            return false;
-        }
-        std::memcpy(data_ + offset, bytes, size);
-    }
-    return true;
+    emit_pod_with_tail(GpuOpcode::CreateBindGroup, payload, entries, tail_bytes);
 }
 
 void CommandEncoder::emit_packet(

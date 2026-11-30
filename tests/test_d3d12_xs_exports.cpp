@@ -11123,6 +11123,496 @@ void test_execute_indirect_skip_reasons_and_mesh_stream_parsing() {
     scene.release_all({list, buf, mesh_sig, t105_sig, draw_sig, vi_sig, rv_sig, unres_cs_pso, mpso_no_as, mpso_as});
 }
 
+// #2154 / #2153: Translated-window (browser / wasm64) indexed dirty flushes for relocated storage,
+// uniform, IA homes and tracked CPU buffers: repeated clean flush elision, partial writes, multi-slot
+// straddling, identical-byte elision, multi-buffer deterministic ordering, resource destroy/recreate,
+// storage home eviction/reuse invalidation, hybrid non-window entries, and mode/alias invalidation.
+void test_window_indexed_relocation_and_buffer_flushes() {
+    namespace gw = playgta6::os::guest_window;
+    namespace xw = playgta6::os::xmem_windows;
+    namespace sc = playgta6::os::scarlett;
+    constexpr uint64_t k64K = 64ull << 10, k16G = 16ull << 30;
+    constexpr uint32_t kType = 0x20402000u;
+    constexpr size_t kNumSlots = 16;
+
+    playgta6::os::set_write_tracking(false);
+    sc::xmem_reset_for_testing();
+    gw::reset_for_testing();
+    gw::set_enabled(true);
+    xw::set_policy(xw::PlacementPolicy::PhantomGpuTranslatedCpu);
+    void* cpu = pg6_xbox_XMemVirtualAlloc(nullptr, k16G, kType, 0x21u, 0x4u);
+    void* gpu = pg6_xbox_XMemVirtualAlloc(nullptr, k16G, kType, 0x3u, 0x801u);
+    const uint64_t C = playgta6::os::win32::get_vmem_arena()->guest_address(cpu);
+    const uint64_t G = playgta6::os::win32::get_vmem_arena()->guest_address(gpu);
+    CHECK(C == gw::kWindowBase && xw::is_phantom(G, k16G));
+    size_t count = kNumSlots;
+    uint64_t pfn[kNumSlots] = {};
+    CHECK(pg6_xbox_XMemAllocatePhysicalPages(0x380u, &count, pfn) == 1 && count == kNumSlots);
+    uint64_t slots[kNumSlots] = {};
+    for (size_t i = 0; i < kNumSlots; ++i) {
+        slots[i] = C + (4 + i) * k64K;
+    }
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(slots, kNumSlots, pfn) == 1);
+
+    struct WritePkt {
+        uint32_t id = 0;
+        uint32_t offset = 0;
+        std::vector<uint8_t> bytes;
+    };
+    auto decode_writes = [](const gpu::CommandEncoder& enc) {
+        std::vector<WritePkt> out;
+        size_t off = 0;
+        while (off + sizeof(GpuPacketHeader) <= enc.size()) {
+            GpuPacketHeader h{};
+            std::memcpy(&h, enc.data() + off, sizeof(h));
+            off += sizeof(h);
+            if (static_cast<GpuOpcode>(h.opcode) == GpuOpcode::WriteBuffer &&
+                h.payload_bytes >= sizeof(GpuWriteBufferPayload)) {
+                GpuWriteBufferPayload w{};
+                std::memcpy(&w, enc.data() + off, sizeof(w));
+                WritePkt pkt{w.id, w.dst_offset, {}};
+                pkt.bytes.assign(enc.data() + off + sizeof(w), enc.data() + off + h.payload_bytes);
+                out.push_back(std::move(pkt));
+            }
+            off += h.payload_bytes;
+        }
+        CHECK(off == enc.size());
+        return out;
+    };
+
+    {
+        Fixture fx;
+        Scene scene(fx);
+        dg::Device* dev = host_device(scene.device);
+        int32_t result = -1;
+
+        auto flush = [&] {
+            gpu::CommandEncoder enc;
+            dev->begin_submission();
+            dev->flush_cpu_buffers(enc);
+            dev->end_submission();
+            return decode_writes(enc);
+        };
+
+        // 64 relocated storage homes spread across slots 4..7 (16 per slot) + 1 straddling slots 7 & 8
+        // + 1 hybrid non-window arena storage home.
+        struct Home {
+            uint64_t gpu_va = 0;
+            uint64_t cpu_va = 0;
+            uint32_t id = 0;
+            uint64_t offset = 0;
+        };
+        constexpr size_t kStorageCount = 64;
+        std::vector<Home> sto(kStorageCount);
+        for (size_t i = 0; i < kStorageCount; ++i) {
+            const size_t slot = 4 + (i / 16);
+            const uint64_t rel = (i % 16) * 1024 + 64;
+            sto[i].gpu_va = G + slot * k64K + rel;
+            sto[i].cpu_va = C + slot * k64K + rel;
+            const uint32_t init_v = static_cast<uint32_t>(0x1000u + i);
+            CHECK(com::write_guest(sto[i].cpu_va, init_v));
+            CHECK(dev->relocate_storage_buffer(sto[i].gpu_va, 256, &sto[i].id, &sto[i].offset, false));
+        }
+        // Straddling storage home spanning the boundary between slot 7 and slot 8.
+        Home sto_straddle{G + 8 * k64K - 128, C + 8 * k64K - 128, 0, 0};
+        CHECK(com::write_guest(sto_straddle.cpu_va, uint32_t{0xA1A1A1A1u}));
+        CHECK(dev->relocate_storage_buffer(sto_straddle.gpu_va, 256, &sto_straddle.id, &sto_straddle.offset, false));
+
+        // Hybrid non-window arena storage home (outside translated window: must remain unindexed).
+        const uint64_t arena_sto_va = com::guest_alloc(4096);
+        CHECK(arena_sto_va != 0 && !gw::in_window(arena_sto_va));
+        Home sto_arena{arena_sto_va, arena_sto_va, 0, 0};
+        CHECK(com::write_guest(sto_arena.cpu_va, uint32_t{0x55550001u}));
+        CHECK(dev->relocate_storage_buffer(sto_arena.gpu_va, 256, &sto_arena.id, &sto_arena.offset, false));
+
+        // 16 relocated uniform homes in slots 9..10 + 1 straddling slots 10 & 11.
+        constexpr size_t kUniformCount = 16;
+        std::vector<Home> uni(kUniformCount);
+        for (size_t i = 0; i < kUniformCount; ++i) {
+            const size_t slot = 9 + (i / 8);
+            const uint64_t rel = (i % 8) * 512 + 32;
+            uni[i].gpu_va = G + slot * k64K + rel;
+            uni[i].cpu_va = C + slot * k64K + rel;
+            CHECK(com::write_guest(uni[i].cpu_va, static_cast<uint32_t>(0x2000u + i)));
+            CHECK(dev->relocate_uniform(uni[i].gpu_va, 64, 64, &uni[i].id, &uni[i].offset));
+        }
+        Home uni_straddle{G + 11 * k64K - 32, C + 11 * k64K - 32, 0, 0};
+        CHECK(com::write_guest(uni_straddle.cpu_va, uint32_t{0xB2B2B2B2u}));
+        CHECK(dev->relocate_uniform(uni_straddle.gpu_va, 64, 64, &uni_straddle.id, &uni_straddle.offset));
+
+        // 8 relocated IA homes in slot 12 + 1 straddling slots 12 & 13.
+        constexpr size_t kIaCount = 8;
+        std::vector<Home> ia(kIaCount);
+        for (size_t i = 0; i < kIaCount; ++i) {
+            ia[i].gpu_va = G + 12 * k64K + i * 1024 + 16;
+            ia[i].cpu_va = C + 12 * k64K + i * 1024 + 16;
+            CHECK(com::write_guest(ia[i].cpu_va, static_cast<uint32_t>(0x3000u + i)));
+            CHECK(dev->relocate_ia_buffer(ia[i].gpu_va, 256, &ia[i].id, &ia[i].offset));
+        }
+        Home ia_straddle{G + 13 * k64K - 64, C + 13 * k64K - 64, 0, 0};
+        CHECK(com::write_guest(ia_straddle.cpu_va, uint32_t{0xC3C3C3C3u}));
+        CHECK(dev->relocate_ia_buffer(ia_straddle.gpu_va, 128, &ia_straddle.id, &ia_straddle.offset));
+
+        // 4 tracked CPU-visible buffers across slots 14..17 (2 per slot).
+        uint64_t buf_objs[4] = {};
+        uint32_t buf_ids[4] = {};
+        uint64_t buf_cpus[4] = {};
+        for (size_t i = 0; i < 4; ++i) {
+            const uint64_t gpu_at = G + (14 + i) * k64K;
+            buf_cpus[i] = C + (14 + i) * k64K;
+            buf_objs[i] = fx.create(scene.device, Slot2::CreatePlacedResourceX,
+                                    {I(gpu_at), I(put(buffer_desc(4096))), I(0), I(0)},
+                                    dg::IID_ID3D12Resource, &result);
+            CHECK(result == 0);
+            buf_ids[i] = object_of<dg::Resource>(buf_objs[i])->id();
+        }
+
+        // Initial flush indexes everything (and uploads initial uniform shadows).
+        (void)flush();
+        CHECK(flush().empty());
+
+        // 1. Repeated clean flush elision: 0 window entries compared, all window entries skipped.
+        for (int iter = 0; iter < 3; ++iter) {
+            const uint64_t sc0 = dg::work_total(dg::Work::FlushStorageCompared);
+            const uint64_t ss0 = dg::work_total(dg::Work::FlushStorageSkipped);
+            const uint64_t uc0 = dg::work_total(dg::Work::FlushUniformsCompared);
+            const uint64_t us0 = dg::work_total(dg::Work::FlushUniformsSkipped);
+            const uint64_t ic0 = dg::work_total(dg::Work::FlushIaCompared);
+            const uint64_t is0 = dg::work_total(dg::Work::FlushIaSkipped);
+            const uint64_t bs0 = dg::work_total(dg::Work::FlushBuffersSkipped);
+            CHECK(flush().empty());
+            // Only the 1 non-window arena storage home is compared; all 65 window storage homes are skipped.
+            CHECK(dg::work_total(dg::Work::FlushStorageCompared) - sc0 == 1);
+            CHECK(dg::work_total(dg::Work::FlushStorageSkipped) - ss0 == kStorageCount + 1);
+            CHECK(dg::work_total(dg::Work::FlushUniformsCompared) - uc0 == 0);
+            CHECK(dg::work_total(dg::Work::FlushUniformsSkipped) - us0 == kUniformCount + 1);
+            CHECK(dg::work_total(dg::Work::FlushIaCompared) - ic0 == 0);
+            CHECK(dg::work_total(dg::Work::FlushIaSkipped) - is0 == kIaCount + 1);
+            CHECK(dg::work_total(dg::Work::FlushBuffersSkipped) - bs0 >= 4);
+        }
+
+        // 2. Partial write to 1 storage home (index 27 in slot 5): only slot 5's homes + arena home compared,
+        // and only home #27 emits a WriteBuffer packet with the updated bytes.
+        {
+            const uint32_t val = 0xDEADBEEFu;
+            CHECK(com::write_guest(sto[27].cpu_va + 12, val));
+            const uint64_t sc0 = dg::work_total(dg::Work::FlushStorageCompared);
+            const uint64_t ss0 = dg::work_total(dg::Work::FlushStorageSkipped);
+            const auto ws = flush();
+            CHECK(ws.size() == 1);
+            if (ws.size() == 1) {
+                CHECK(ws[0].id == sto[27].id && ws[0].offset == sto[27].offset && ws[0].bytes.size() == 256);
+                uint32_t got = 0;
+                std::memcpy(&got, ws[0].bytes.data() + 12, 4);
+                CHECK(got == val);
+            }
+            // Slot 5 holds 16 storage homes + 1 non-window home = 17 compared; remaining 49 skipped.
+            CHECK(dg::work_total(dg::Work::FlushStorageCompared) - sc0 == 17);
+            CHECK(dg::work_total(dg::Work::FlushStorageSkipped) - ss0 == (kStorageCount + 1) - 16);
+            // Writing identical bytes marks slot 5 dirty, hashes, but emits zero packets.
+            CHECK(com::write_guest(sto[27].cpu_va + 12, val));
+            CHECK(flush().empty());
+            // Next clean flush skips all 65 window storage homes again.
+            const uint64_t ss1 = dg::work_total(dg::Work::FlushStorageSkipped);
+            CHECK(flush().empty());
+            CHECK(dg::work_total(dg::Work::FlushStorageSkipped) - ss1 == kStorageCount + 1);
+        }
+
+        // 3. Hybrid non-window arena storage home still detects writes every flush.
+        {
+            const uint32_t v = 0x55559999u;
+            CHECK(com::write_guest(sto_arena.cpu_va + 8, v));
+            const auto ws = flush();
+            CHECK(ws.size() == 1 && ws[0].id == sto_arena.id && ws[0].offset == sto_arena.offset);
+            CHECK(flush().empty());
+        }
+
+        // 4. Multi-slot straddling storage, uniform, and IA homes: write to first slot, then second slot.
+        {
+            CHECK(com::write_guest(sto_straddle.cpu_va + 4, uint32_t{0x11112222u}));  // slot 7
+            auto ws = flush();
+            CHECK(ws.size() == 1 && ws[0].id == sto_straddle.id && ws[0].offset == sto_straddle.offset);
+            CHECK(com::write_guest(sto_straddle.cpu_va + 200, uint32_t{0x33334444u}));  // slot 8
+            ws = flush();
+            CHECK(ws.size() == 1 && ws[0].id == sto_straddle.id && ws[0].offset == sto_straddle.offset);
+
+            CHECK(com::write_guest(uni_straddle.cpu_va + 4, uint32_t{0x55556666u}));  // slot 10
+            ws = flush();
+            CHECK(ws.size() == 1 && ws[0].id == uni_straddle.id && ws[0].offset == uni_straddle.offset);
+            CHECK(com::write_guest(uni_straddle.cpu_va + 48, uint32_t{0x77778888u}));  // slot 11
+            ws = flush();
+            CHECK(ws.size() == 1 && ws[0].id == uni_straddle.id && ws[0].offset == uni_straddle.offset);
+
+            CHECK(com::write_guest(ia_straddle.cpu_va + 4, uint32_t{0x9999AAAAu}));  // slot 12
+            ws = flush();
+            CHECK(ws.size() == 1 && ws[0].id == ia_straddle.id && ws[0].offset == 0);
+            CHECK(com::write_guest(ia_straddle.cpu_va + 96, uint32_t{0xBBBBCCCCu}));  // slot 13
+            ws = flush();
+            CHECK(ws.size() == 1 && ws[0].id == ia_straddle.id && ws[0].offset == 0);
+        }
+
+        // 5. Multi-buffer deterministic ordering: mutate 4 buffers in reverse ID order, verify ascending emit order.
+        {
+            for (int i = 3; i >= 0; --i) {
+                CHECK(com::write_guest(buf_cpus[i] + 16, static_cast<uint32_t>(0x7000 + i)));
+            }
+            const auto ws = flush();
+            std::vector<uint32_t> emitted_ids;
+            for (const auto& w : ws) {
+                for (uint32_t id : buf_ids) {
+                    if (w.id == id) {
+                        emitted_ids.push_back(w.id);
+                    }
+                }
+            }
+            CHECK(emitted_ids.size() == 4);
+            CHECK(std::is_sorted(emitted_ids.begin(), emitted_ids.end()));
+            CHECK(flush().empty());
+        }
+
+        // 6. Resource destroy & recreate at the same VA: dead buffer ID is never emitted; new buffer uploads & indexes.
+        {
+            const uint32_t dead_id = buf_ids[2];
+            fx.vcall(buf_objs[2], Slot::Release);
+            buf_objs[2] = 0;
+            CHECK(com::write_guest(buf_cpus[2] + 32, uint32_t{0xFACEB00Cu}));
+            const auto ws_dead = flush();
+            for (const auto& w : ws_dead) {
+                CHECK(w.id != dead_id);
+            }
+            buf_objs[2] = fx.create(scene.device, Slot2::CreatePlacedResourceX,
+                                    {I(G + 16 * k64K), I(put(buffer_desc(4096))), I(0), I(0)},
+                                    dg::IID_ID3D12Resource, &result);
+            CHECK(result == 0);
+            buf_ids[2] = object_of<dg::Resource>(buf_objs[2])->id();
+            const auto ws_new = flush();
+            bool saw_new = false;
+            for (const auto& w : ws_new) {
+                CHECK(w.id != dead_id);
+                if (w.id == buf_ids[2]) {
+                    saw_new = true;
+                }
+            }
+            CHECK(saw_new);
+            CHECK(flush().empty());
+        }
+
+        // 7. Mode transition (write_marks_verified on -> off) and GPU alias registration invalidation.
+        {
+            auto* raw = static_cast<uint32_t*>(gw::translate(buf_cpus[0] + 64));
+            CHECK(raw != nullptr);
+            *raw = 0x13572468u;
+            // Unmarked write skipped while not verifying.
+            CHECK(flush().empty());
+            // Turning verify mode on invalidates window_indexed and catches the unmarked write.
+            gw::set_write_marks_verified(true);
+            const auto ws_v = flush();
+            CHECK(std::any_of(ws_v.begin(), ws_v.end(), [&](const WritePkt& w) { return w.id == buf_ids[0]; }));
+            gw::set_write_marks_verified(false);
+            // Back to window_indexed: first flush re-indexes, second skips cleanly.
+            CHECK(flush().empty());
+            const uint64_t ss0 = dg::work_total(dg::Work::FlushStorageSkipped);
+            CHECK(flush().empty());
+            CHECK(dg::work_total(dg::Work::FlushStorageSkipped) - ss0 == kStorageCount + 1);
+
+            // Adding a new GPU alias window bumps alias_gen_ and cleanly re-indexes window trackers.
+            dev->register_gpu_alias(G + 0x200000000ull, C + 0x10000000ull, k64K);
+            CHECK(flush().empty());  // re-indexes cleanly
+            const uint64_t ss1 = dg::work_total(dg::Work::FlushStorageSkipped);
+            CHECK(flush().empty());
+            CHECK(dg::work_total(dg::Work::FlushStorageSkipped) - ss1 == kStorageCount + 1);
+        }
+
+        // 8. Storage home eviction & reuse invalidation: fill past kStorageRelocationSoftEntries (512),
+        // advance presents so old homes settle and are reused, and verify writes to the new occupant
+        // upload while writes to an evicted VA do not touch the reused home.
+        {
+            constexpr size_t kSoft = dg::Device::kStorageRelocationSoftEntries;
+            constexpr size_t kExtra = kSoft + 32;
+            uint32_t reused_id = 0;
+            uint64_t reused_off = 0;
+            uint64_t reused_cpu = 0;
+            for (size_t i = 0; i < kSoft; ++i) {
+                const uint64_t off_in_win = 4 * k64K + (i * 256) % (12 * k64K);
+                const uint64_t gva = G + off_in_win + 16;  // distinct size (192) from earlier 256-byte homes
+                uint32_t tid = 0;
+                uint64_t toff = 0;
+                CHECK(dev->relocate_storage_buffer(gva, 192, &tid, &toff, false));
+            }
+            // Advance 4 presents so earlier entries settle (>= kReuseAfterPresents = 3).
+            for (int p = 0; p < 4; ++p) {
+                dev->on_frame_presented();
+            }
+            for (size_t i = kSoft; i < kExtra; ++i) {
+                const uint64_t off_in_win = 4 * k64K + ((i - kSoft) * 256) % (8 * k64K);
+                const uint64_t gva = G + off_in_win + 48;  // fresh VA key
+                reused_cpu = C + off_in_win + 48;
+                CHECK(com::write_guest(reused_cpu, static_cast<uint32_t>(0x9000u + i)));
+                CHECK(dev->relocate_storage_buffer(gva, 192, &reused_id, &reused_off, false));
+            }
+            (void)flush();
+            CHECK(flush().empty());
+            // Write to the newly placed home occupying a reused slot -> must upload cleanly.
+            const uint32_t sentinel = 0xCAFE1234u;
+            CHECK(com::write_guest(reused_cpu + 8, sentinel));
+            const auto ws = flush();
+            bool saw_reused = false;
+            for (const auto& w : ws) {
+                if (w.id == reused_id && w.offset == reused_off && w.bytes.size() == 192) {
+                    uint32_t got = 0;
+                    std::memcpy(&got, w.bytes.data() + 8, 4);
+                    if (got == sentinel) {
+                        saw_reused = true;
+                    }
+                }
+            }
+            CHECK(saw_reused);
+            CHECK(flush().empty());
+        }
+
+        for (uint64_t obj : buf_objs) {
+            if (obj != 0) {
+                fx.vcall(obj, Slot::Release);
+            }
+        }
+        scene.release_all();
+        com::guest_free(arena_sto_va);
+    }
+
+    sc::xmem_reset_for_testing();
+    gw::reset_for_testing();
+    xw::set_policy(xw::PlacementPolicy::Arena);
+    playgta6::os::set_write_tracking(true);
+}
+
+// #2154: Native storage/IA cursor advancement across multi-flush skips + mode switches, and
+// lock-free Device::cpu_address_for_gpu across 0..20 alias windows (including overflow fallback
+// and concurrent reads during registration).
+void test_native_storage_ia_cursor_advance_and_alias_fast_path() {
+    constexpr uint64_t kPage = 4096, k64K = 64ull << 10;
+    playgta6::os::set_write_tracking(true);
+    dg::set_flush_mode(dg::FlushMode::Index);
+    dg::set_flush_crosscheck_every(1);
+
+    Fixture fx;
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+
+    // Part A: Native storage + IA multi-flush skip -> mode switch Index -> Full -> Index.
+    {
+        const uint64_t mem = com::guest_alloc(4 * k64K);
+        CHECK(mem != 0);
+        const uint64_t sto_va = mem + k64K + 0x100;
+        const uint64_t ia_va = mem + 2 * k64K + 0x200;
+        uint32_t id_s = 0, id_ia = 0;
+        uint64_t off_s = 0, off_ia = 0;
+        CHECK(com::write_guest(sto_va, uint32_t{1}));
+        CHECK(com::write_guest(ia_va, uint32_t{2}));
+        CHECK(dev->relocate_storage_buffer(sto_va, 256, &id_s, &off_s, false));
+        CHECK(dev->relocate_ia_buffer(ia_va, 256, &id_ia, &off_ia));
+
+        auto flush_ids = [&] {
+            gpu::CommandEncoder enc;
+            dev->begin_submission();
+            dev->flush_cpu_buffers(enc);
+            dev->end_submission();
+            std::vector<uint32_t> ids;
+            size_t off = 0;
+            while (off + sizeof(GpuPacketHeader) <= enc.size()) {
+                GpuPacketHeader h{};
+                std::memcpy(&h, enc.data() + off, sizeof(h));
+                off += sizeof(h);
+                if (static_cast<GpuOpcode>(h.opcode) == GpuOpcode::WriteBuffer &&
+                    h.payload_bytes >= sizeof(GpuWriteBufferPayload)) {
+                    GpuWriteBufferPayload w{};
+                    std::memcpy(&w, enc.data() + off, sizeof(w));
+                    if (w.id == id_s || w.id == id_ia) {
+                        ids.push_back(w.id);
+                    }
+                }
+                off += h.payload_bytes;
+            }
+            return ids;
+        };
+
+        // Prime and skip 8 consecutive flushes.
+        for (int i = 0; i < 10; ++i) {
+            CHECK(flush_ids().empty());
+        }
+        // Switch Index -> Full after multi-flush skip: writes must still be detected immediately.
+        dg::set_flush_mode(dg::FlushMode::Full);
+        CHECK(com::write_guest(sto_va + 16, uint32_t{0xAA}));
+        CHECK(com::write_guest(ia_va + 16, uint32_t{0xBB}));
+        {
+            const auto ids = flush_ids();
+            CHECK(ids.size() == 2 && std::find(ids.begin(), ids.end(), id_s) != ids.end() &&
+                  std::find(ids.begin(), ids.end(), id_ia) != ids.end());
+        }
+        CHECK(flush_ids().empty());
+
+        // Switch Full -> CrossCheck, skip several flushes, then write again -> 0 misses.
+        const uint64_t misses0 = dg::work_total(dg::Work::FlushCrosscheckMisses);
+        dg::set_flush_mode(dg::FlushMode::CrossCheck);
+        dg::set_flush_crosscheck_every(3);
+        for (int i = 0; i < 6; ++i) {
+            CHECK(flush_ids().empty());
+        }
+        CHECK(com::write_guest(sto_va + 24, uint32_t{0xCC}));
+        CHECK(com::write_guest(ia_va + 24, uint32_t{0xDD}));
+        {
+            const auto ids = flush_ids();
+            CHECK(ids.size() == 2 && std::find(ids.begin(), ids.end(), id_s) != ids.end() &&
+                  std::find(ids.begin(), ids.end(), id_ia) != ids.end());
+        }
+        CHECK(flush_ids().empty());
+        CHECK(dg::work_total(dg::Work::FlushCrosscheckMisses) == misses0);
+        dg::set_flush_mode(dg::FlushMode::Index);
+        dg::set_flush_crosscheck_every(1);
+        com::guest_free(mem);
+    }
+
+    // Part B: Lock-free cpu_address_for_gpu across 0..20 alias windows + concurrent readers.
+    {
+        constexpr uint64_t kGpuBase = 0x0000'5000'0000'0000ull;
+        constexpr uint64_t kCpuBase = 0x0000'6000'0000'0000ull;
+        constexpr uint64_t kSpan = 0x0010'0000ull;  // 1 MiB per alias window
+        // Unregistered address returns itself.
+        CHECK(dev->cpu_address_for_gpu(kGpuBase + 0x1234) == kGpuBase + 0x1234);
+
+        // Register 16 windows (exact lock-free fast-array capacity) + duplicate idempotency.
+        for (size_t i = 0; i < 16; ++i) {
+            dev->register_gpu_alias(kGpuBase + i * kSpan, kCpuBase + i * kSpan, kSpan);
+            dev->register_gpu_alias(kGpuBase + i * kSpan, kCpuBase + i * kSpan, kSpan);  // duplicate no-op
+            CHECK(dev->cpu_address_for_gpu(kGpuBase + i * kSpan + 0x567) == kCpuBase + i * kSpan + 0x567);
+        }
+
+        // Concurrent readers while overflowing past kFastAliases (16 -> 20 windows).
+        std::atomic<bool> stop{false};
+        std::atomic<bool> ok{true};
+        std::thread reader([&] {
+            while (!stop.load(std::memory_order_acquire)) {
+                for (size_t i = 0; i < 16; ++i) {
+                    if (dev->cpu_address_for_gpu(kGpuBase + i * kSpan + kPage) != kCpuBase + i * kSpan + kPage) {
+                        ok.store(false, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+        for (size_t i = 16; i < 20; ++i) {
+            dev->register_gpu_alias(kGpuBase + i * kSpan, kCpuBase + i * kSpan, kSpan);
+        }
+        stop.store(true, std::memory_order_release);
+        reader.join();
+        CHECK(ok.load());
+        for (size_t i = 0; i < 20; ++i) {
+            CHECK(dev->cpu_address_for_gpu(kGpuBase + i * kSpan + 0x890) == kCpuBase + i * kSpan + 0x890);
+        }
+        CHECK(dev->cpu_address_for_gpu(kGpuBase + 25 * kSpan) == kGpuBase + 25 * kSpan);
+    }
+
+    scene.release_all();
+}
+
 int main() {
     // The flush of CPU-visible buffers uses the arena's write tracking where it exists (the boot
     // harness turns it on); exercise that path here too.
@@ -11139,6 +11629,8 @@ int main() {
     test_native_flush_edge_cases();
     test_storage_flush_concurrent_relocate();
     test_flush_shadow_dirty_indices_and_ia_index();
+    test_window_indexed_relocation_and_buffer_flushes();
+    test_native_storage_ia_cursor_advance_and_alias_fast_path();
     test_export_registration();
     test_create_device();
     test_queue_allocator_fence();

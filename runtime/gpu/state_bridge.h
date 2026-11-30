@@ -711,7 +711,7 @@ private:
         uint64_t content_id = 0;
         uint64_t content_hash = 0;
         std::vector<GroupLayoutRecord*> groups;
-        bool emitted = false;
+        std::atomic<bool> emitted{false};
         bool emitted_by_prewarm = false;
         bool rt_arena = false;  // group 3 is the runtime's arena group (rt_arena bindings 16-21)
         std::vector<rt_residency::AddressSource> rt_address_sources;
@@ -843,8 +843,16 @@ private:
     static ViewKey make_view_key(const ViewRecord& record) noexcept;
     static SamplerKey make_sampler_key(const GpuCreateSampler2Payload& payload) noexcept;
     bool is_depth_resource(uint32_t resource_id) const;
+    bool is_depth_texture_tracked(uint32_t resource_id) const;
+    bool has_any_mip_offset_or_floor() const noexcept {
+        return has_mip_offset_or_floor_.load(std::memory_order_acquire);
+    }
+    bool resolve_rtv_with_resource(uint64_t cpu_handle, pso::RenderTargetViewInfo* out,
+                                   uint32_t* out_resource_id) const;
+    bool resolve_dsv_with_resource(uint64_t cpu_handle, pso::DepthStencilViewInfo* out,
+                                   uint32_t* out_resource_id) const;
 
-    uint32_t intern_view(const ViewRecord& record) const;
+    uint32_t intern_view(const ViewRecord& record, bool mark_depth_texture = false) const;
     std::vector<uint32_t> retire_views(uint32_t texture_id);
     void attach_bridge(CommandListBridge* bridge);
     void detach_bridge(CommandListBridge* bridge);
@@ -1045,6 +1053,7 @@ private:
     std::unordered_set<uint32_t> retired_resources_;  // see retired(); an id registered again leaves it
     std::atomic<uint64_t> retire_epoch_{0};
     std::atomic<uint64_t> residency_epoch_{0};
+    std::atomic<bool> has_mip_offset_or_floor_{false};
     std::unordered_map<uint64_t, uint32_t> shader_modules_;
     std::unordered_set<uint64_t> mesh_draw_identities_;  // vertex stages generated for emulated mesh draws
 
@@ -1055,6 +1064,7 @@ private:
     mutable std::deque<uint8_t> view_live_;                                   // index = view_id - 1; 0 = free
     mutable std::unordered_map<uint32_t, std::vector<uint32_t>, SplitMix32Hash> views_by_texture_;
     mutable std::unordered_set<uint32_t, SplitMix32Hash> depth_textures_;     // typeless/depth resources used as DSV
+    mutable std::atomic<size_t> depth_textures_count_{0};
     mutable std::vector<uint32_t> free_views_;
     mutable size_t views_tracked_ = 0;     // under views_mutex_: this device's share of the live-view gauge
     size_t samplers_tracked_ = 0;          // under objects_mutex_: its share of the sampler gauge
@@ -1083,6 +1093,7 @@ private:
     uint32_t ring_buffer_id_ = 0;
     std::atomic<uint32_t> ring_buffer_id_cached_{0};
     uint32_t default_vertex_buffer_id_ = 0;
+    std::atomic<uint32_t> default_vertex_buffer_id_cached_{0};
     uint32_t ring_cursor_ = 0;
     std::unordered_map<IntermediateKey, uint32_t, IntermediateKeyHash> intermediates_;  // (texture, format) -> texture
     std::unordered_map<uint32_t, StencilTwinPipelines, SplitMix32Hash> stencil_twin_pipelines_;  // depth format << 8 | twin format
@@ -1478,14 +1489,41 @@ private:
     bool prepare_rt_dispatch(ComputePipelineState* state);
     std::vector<std::pair<uint64_t, uint64_t>> rt_ranges_;
     struct BoundGroup {
+        static constexpr size_t kInlineOffsets = 8;
         uint32_t bind_group_id = 0;
-        std::vector<uint32_t> dynamic_offsets;
+        std::array<uint32_t, kInlineOffsets> inline_offsets{};
+        uint32_t offset_count = 0;
+        std::vector<uint32_t> heap_offsets;
         uint32_t null_write_entries = 0;  // writable storage bindings of the group bound null
         std::vector<WrittenTexture> written;  // textures a writable storage view of the group names
         // #663: the cache entry bound (its key hash; 0 for an empty group). A group shared by several
         // entries is bound again when the entry changes, so each entry's draws follow a SetBindGroup2
         // of its own (MemoryBindGroup::set_offsets).
         uint64_t member = 0;
+
+        const uint32_t* offsets_data() const noexcept {
+            return offset_count <= kInlineOffsets ? inline_offsets.data() : heap_offsets.data();
+        }
+        uint32_t offsets_size() const noexcept { return offset_count; }
+        bool same_offsets(const uint32_t* ptr, uint32_t count) const noexcept {
+            return offset_count == count &&
+                   (count == 0 || std::memcmp(offsets_data(), ptr, count * sizeof(uint32_t)) == 0);
+        }
+        void assign_offsets(const uint32_t* ptr, uint32_t count) {
+            offset_count = count;
+            if (count <= kInlineOffsets) {
+                if (count != 0) {
+                    std::memcpy(inline_offsets.data(), ptr, count * sizeof(uint32_t));
+                }
+                heap_offsets.clear();
+            } else {
+                heap_offsets.assign(ptr, ptr + count);
+            }
+        }
+        void clear_offsets() noexcept {
+            offset_count = 0;
+            heap_offsets.clear();
+        }
     };
     struct VertexBinding {
         uint32_t buffer_id = 0;
@@ -1773,9 +1811,10 @@ private:
 
     // Input assembler state.
     std::array<VertexBinding, pso::kMaxVertexBuffers> vertex_buffers_{};
-    uint32_t vertex_dirty_ = 0;
+    std::array<VertexBinding, pso::kMaxVertexBuffers> pass_vertex_buffers_{};
+    uint32_t active_vertex_slots_ = 0;
     d3d12_xs::D3D12IndexBufferView index_buffer_{};
-    bool index_dirty_ = false;
+    d3d12_xs::D3D12IndexBufferView pass_index_buffer_{};
 
     // State applied in the open WebGPU pass.
     bool render_pass_open_ = false;
@@ -1795,9 +1834,34 @@ private:
         root_override_{};
     // Root constants last uploaded per (bind point, parameter): values + ring offset.
     struct RootConstantUpload {
-        std::vector<uint32_t> values;
+        static constexpr size_t kInlineValues = d3d::kMaxRootSignatureDwords;
+        std::array<uint32_t, kInlineValues> inline_values{};
+        uint32_t value_count = 0;
+        std::vector<uint32_t> heap_values;
         uint32_t offset = 0;
         bool valid = false;
+
+        bool matches(std::span<const uint32_t> values) const noexcept {
+            if (!valid || value_count != values.size()) {
+                return false;
+            }
+            if (value_count == 0) {
+                return true;
+            }
+            const uint32_t* stored = value_count <= kInlineValues ? inline_values.data() : heap_values.data();
+            return std::memcmp(stored, values.data(), value_count * sizeof(uint32_t)) == 0;
+        }
+        void assign(std::span<const uint32_t> values) {
+            value_count = static_cast<uint32_t>(values.size());
+            if (value_count <= kInlineValues) {
+                if (value_count != 0) {
+                    std::memcpy(inline_values.data(), values.data(), value_count * sizeof(uint32_t));
+                }
+                heap_values.clear();
+            } else {
+                heap_values.assign(values.begin(), values.end());
+            }
+        }
     };
     std::array<std::array<RootConstantUpload, d3d::kMaxRootParameters>, d3d::kBindPointCount> root_uploads_{};
 

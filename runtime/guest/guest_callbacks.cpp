@@ -1,14 +1,15 @@
 #include "guest/guest_callbacks.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cinttypes>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "guest/export_thunks.h"
@@ -24,9 +25,45 @@ namespace com = playgta6::guest::com;
 
 namespace {
 
+// Fixed-size slab pool for one-shot trampolines: eliminates per-callback new/delete and
+// unordered_set node allocations while preserving O(1) arbitrary-pointer validation.
+struct TrampolineSlot {
+    Trampoline trampoline{};
+    bool active = false;
+};
+static_assert(offsetof(TrampolineSlot, trampoline) == 0,
+              "Trampoline* must alias its enclosing TrampolineSlot");
+
+struct TrampolineSlab {
+    static constexpr size_t kCapacity = 256;
+    TrampolineSlot slots[kCapacity];
+};
+
 struct TrampolineRegistry {
     std::mutex mutex;
-    std::unordered_set<Trampoline*> live;
+    std::vector<std::unique_ptr<TrampolineSlab>> slabs;
+    std::vector<TrampolineSlot*> free_list;
+    uint64_t live_count = 0;
+
+    TrampolineSlot* find_live_locked(void* ptr) const noexcept {
+        if (ptr == nullptr) {
+            return nullptr;
+        }
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+        for (const auto& slab : slabs) {
+            const uintptr_t base = reinterpret_cast<uintptr_t>(slab->slots);
+            const uintptr_t end = base + sizeof(slab->slots);
+            if (addr >= base && addr < end) {
+                const uintptr_t diff = addr - base;
+                if (diff % sizeof(TrampolineSlot) != 0) {
+                    return nullptr;
+                }
+                TrampolineSlot* slot = &slab->slots[diff / sizeof(TrampolineSlot)];
+                return slot->active ? slot : nullptr;
+            }
+        }
+        return nullptr;
+    }
 };
 
 TrampolineRegistry& trampolines() {
@@ -37,17 +74,20 @@ TrampolineRegistry& trampolines() {
 // Takes a one-shot trampoline out of the registry and returns its fields (nullopt-like: function
 // 0 if the pointer is not a live trampoline, which is reported).
 Trampoline consume(void* context) {
-    auto* t = static_cast<Trampoline*>(context);
     TrampolineRegistry& reg = trampolines();
+    Trampoline copy{};
     {
         std::lock_guard<std::mutex> lock(reg.mutex);
-        if (reg.live.erase(t) == 0) {
+        TrampolineSlot* slot = reg.find_live_locked(context);
+        if (slot == nullptr) {
             com::detail::diagnostic("guest callbacks: host callback with an unknown trampoline");
             return Trampoline{};
         }
+        copy = slot->trampoline;
+        slot->active = false;
+        --reg.live_count;
+        reg.free_list.push_back(slot);
     }
-    const Trampoline copy = *t;
-    delete t;
     return copy;
 }
 
@@ -75,6 +115,7 @@ uint32_t thread_start_entry(void* parameter) {
     playgta6::GuestState& state = com::current_guest_state(t.stack_size);
     t_in_thread_start = true;
     uint32_t exit_code = 0;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND) || defined(__EXCEPTIONS)
     try {
         exit_code = com::GuestFunction<uint32_t(uint64_t)>(t.function).call_top_level(state, t.context);
     } catch (const GuestThreadExit& exit) {
@@ -83,6 +124,9 @@ uint32_t thread_start_entry(void* parameter) {
         t_in_thread_start = false;
         throw;
     }
+#else
+    exit_code = com::GuestFunction<uint32_t(uint64_t)>(t.function).call_top_level(state, t.context);
+#endif
     t_in_thread_start = false;
     return exit_code;
 }
@@ -141,11 +185,22 @@ std::string hex(uint64_t value) {
 }  // namespace
 
 Trampoline* create_trampoline(uint64_t function, uint64_t context, uint64_t stack_size) {
-    auto* t = new Trampoline{function, context, stack_size};
     TrampolineRegistry& reg = trampolines();
     std::lock_guard<std::mutex> lock(reg.mutex);
-    reg.live.insert(t);
-    return t;
+    if (reg.free_list.empty()) {
+        auto slab = std::make_unique<TrampolineSlab>();
+        reg.free_list.reserve(reg.free_list.size() + TrampolineSlab::kCapacity);
+        for (size_t i = TrampolineSlab::kCapacity; i-- > 0;) {
+            reg.free_list.push_back(&slab->slots[i]);
+        }
+        reg.slabs.push_back(std::move(slab));
+    }
+    TrampolineSlot* slot = reg.free_list.back();
+    reg.free_list.pop_back();
+    slot->trampoline = Trampoline{function, context, stack_size};
+    slot->active = true;
+    ++reg.live_count;
+    return &slot->trampoline;
 }
 
 void destroy_trampoline(Trampoline* trampoline) {
@@ -153,19 +208,20 @@ void destroy_trampoline(Trampoline* trampoline) {
         return;
     }
     TrampolineRegistry& reg = trampolines();
-    {
-        std::lock_guard<std::mutex> lock(reg.mutex);
-        if (reg.live.erase(trampoline) == 0) {
-            return;
-        }
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    TrampolineSlot* slot = reg.find_live_locked(trampoline);
+    if (slot == nullptr) {
+        return;
     }
-    delete trampoline;
+    slot->active = false;
+    --reg.live_count;
+    reg.free_list.push_back(slot);
 }
 
 uint64_t live_trampolines() {
     TrampolineRegistry& reg = trampolines();
     std::lock_guard<std::mutex> lock(reg.mutex);
-    return reg.live.size();
+    return reg.live_count;
 }
 
 HostCallback<Pg6XTaskQueueCallback> adapt_task_queue_callback(uint64_t guest_function, uint64_t guest_context) {
@@ -258,10 +314,9 @@ void reset_callbacks() {
     {
         TrampolineRegistry& reg = trampolines();
         std::lock_guard<std::mutex> lock(reg.mutex);
-        for (Trampoline* t : reg.live) {
-            delete t;
-        }
-        reg.live.clear();
+        reg.free_list.clear();
+        reg.slabs.clear();
+        reg.live_count = 0;
     }
     ShadowRegistry& reg = shadows();
     std::lock_guard<std::mutex> lock(reg.mutex);
@@ -331,8 +386,8 @@ int32_t terminate_impl(uint64_t queue, bool wait, uint64_t context, uint64_t cal
 
 // Merge sort of element indices with the guest comparator (no out-of-bounds access even if the
 // comparator is inconsistent).
-void merge_sort(std::vector<uint64_t>& idx,
-                std::vector<uint64_t>& tmp,
+void merge_sort(uint64_t* idx,
+                uint64_t* tmp,
                 size_t lo,
                 size_t hi,
                 const auto& less_or_equal) {
@@ -354,9 +409,7 @@ void merge_sort(std::vector<uint64_t>& idx,
     while (b < hi) {
         tmp[out++] = idx[b++];
     }
-    for (size_t i = lo; i < hi; ++i) {
-        idx[i] = tmp[i];
-    }
+    std::memcpy(idx + lo, tmp + lo, (hi - lo) * sizeof(uint64_t));
 }
 
 void qsort_impl(CallContext& ctx, uint64_t base, uint64_t count, uint64_t size, uint64_t compare) {
@@ -368,14 +421,29 @@ void qsort_impl(CallContext& ctx, uint64_t base, uint64_t count, uint64_t size, 
         com::detail::diagnostic("guest callbacks: qsort with invalid arguments ignored");
         return;
     }
+    const size_t n = static_cast<size_t>(count);
+    const size_t elem_size = static_cast<size_t>(size);
+    const size_t total_bytes = n * elem_size;
     const com::GuestFunction<int32_t(uint64_t, uint64_t)> cmp(compare);
-    std::vector<uint64_t> idx(static_cast<size_t>(count));
-    for (size_t i = 0; i < idx.size(); ++i) {
+
+    constexpr size_t kInlineCount = 64;
+    uint64_t inline_idx[kInlineCount];
+    uint64_t inline_tmp[kInlineCount];
+    std::vector<uint64_t> heap_idx;
+    std::vector<uint64_t> heap_tmp;
+    uint64_t* idx = inline_idx;
+    uint64_t* tmp = inline_tmp;
+    if (n > kInlineCount) {
+        heap_idx.resize(n);
+        heap_tmp.resize(n);
+        idx = heap_idx.data();
+        tmp = heap_tmp.data();
+    }
+    for (size_t i = 0; i < n; ++i) {
         idx[i] = i;
     }
-    std::vector<uint64_t> tmp(idx.size());
     bool abandoned = false;
-    merge_sort(idx, tmp, 0, idx.size(), [&](uint64_t a, uint64_t b) {
+    merge_sort(idx, tmp, 0, n, [&](uint64_t a, uint64_t b) {
         if (abandoned) {
             return true;  // no further guest calls; the order no longer matters
         }
@@ -388,16 +456,27 @@ void qsort_impl(CallContext& ctx, uint64_t base, uint64_t count, uint64_t size, 
         // CRT's qsort leaves it partially sorted; either is allowed after a throwing comparator).
         return;
     }
-    std::vector<uint8_t> original(static_cast<size_t>(count * size));
-    if (!com::read_guest(base, original.data(), original.size())) {
+    constexpr size_t kInlineBytes = 2048;
+    uint8_t inline_orig[kInlineBytes];
+    uint8_t inline_sorted[kInlineBytes];
+    std::vector<uint8_t> heap_orig;
+    std::vector<uint8_t> heap_sorted;
+    uint8_t* original = inline_orig;
+    uint8_t* sorted = inline_sorted;
+    if (total_bytes > kInlineBytes) {
+        heap_orig.resize(total_bytes);
+        heap_sorted.resize(total_bytes);
+        original = heap_orig.data();
+        sorted = heap_sorted.data();
+    }
+    if (!com::read_guest(base, original, total_bytes)) {
         com::detail::log_bad_pointer("qsort array", base);
         return;
     }
-    std::vector<uint8_t> sorted(original.size());
-    for (size_t i = 0; i < idx.size(); ++i) {
-        std::memcpy(sorted.data() + i * size, original.data() + idx[i] * size, static_cast<size_t>(size));
+    for (size_t i = 0; i < n; ++i) {
+        std::memcpy(sorted + i * elem_size, original + static_cast<size_t>(idx[i]) * elem_size, elem_size);
     }
-    if (!com::write_guest(base, sorted.data(), sorted.size())) {
+    if (!com::write_guest(base, sorted, total_bytes)) {
         com::detail::log_bad_pointer("qsort array", base);
     }
 }
@@ -477,18 +556,26 @@ uint64_t get_proc_address_impl(uint64_t module, uint64_t name_or_ordinal) {
         name = "#" + std::to_string(name_or_ordinal);
         found = win32::LookupExport(module, {}, static_cast<uint32_t>(name_or_ordinal));
     } else {
-        // Read the NUL-terminated ASCII name from guest memory (bounded).
-        for (uint64_t i = 0; i < 1024; ++i) {
-            char c = 0;
-            if (!com::read_guest(name_or_ordinal + i, &c, 1)) {
+        // Read the NUL-terminated ASCII name from guest memory in page-safe chunks (bounded).
+        constexpr size_t kMaxName = 1024;
+        char chunk_buf[64];
+        size_t pos = 0;
+        while (pos < kMaxName) {
+            const uint64_t va = name_or_ordinal + pos;
+            const size_t page_rem = static_cast<size_t>(os::kPageSize - (va & (os::kPageSize - 1)));
+            const size_t want = std::min<size_t>({sizeof(chunk_buf), kMaxName - pos, page_rem});
+            if (!com::read_guest(va, chunk_buf, want)) {
                 com::detail::log_bad_pointer("GetProcAddress name", name_or_ordinal);
                 win32::SetLastError(win32::ERROR_INVALID_PARAMETER);
                 return 0;
             }
-            if (c == 0) {
+            const void* nul = std::memchr(chunk_buf, '\0', want);
+            if (nul != nullptr) {
+                name.append(chunk_buf, static_cast<const char*>(nul) - chunk_buf);
                 break;
             }
-            name.push_back(c);
+            name.append(chunk_buf, want);
+            pos += want;
         }
         found = win32::LookupExport(module, name);
     }

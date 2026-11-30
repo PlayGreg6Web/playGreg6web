@@ -174,6 +174,11 @@ private:
         const size_t ring_capacity_;
         const bool hold_;
         alignas(8) std::atomic<uint32_t> done_{0};
+        // Lock-free mirrors of hot idle-check state (updated under mutex_, read on park/poll/is_complete).
+        std::atomic<uint64_t> fast_issued_{0};
+        std::atomic<uint64_t> fast_reconciled_{0};
+        std::atomic<uint64_t> fast_parked_or_releasing_{0};
+        std::atomic<uint32_t> fast_done_last_{0};
         mutable std::mutex mutex_;
         std::condition_variable cv_;
         bool stop_ = false;
@@ -193,14 +198,25 @@ private:
         std::array<uint64_t, kKindCount> issued_by_kind_{};
         std::array<uint64_t, kKindCount> completed_by_kind_{};
         std::array<uint64_t, kKindCount> bytes_by_kind_{};
-        std::vector<ReadbackSlot> ring_;          // fixed-size metadata ring indexed by seq % ring_capacity_
-        std::deque<PendingRange> ranges_;         // issued, not yet marked written
-        std::deque<ReadbackSlot> completed_ring_; // bounded FIFO of newly completed slots for drain_completed_slots
+        std::vector<ReadbackSlot> ring_;            // fixed-size metadata ring indexed by seq % ring_capacity_
+        std::deque<PendingRange> ranges_;           // issued, not yet marked written
+        std::vector<ReadbackSlot> completed_ring_;  // fixed-size circular FIFO for drain_completed_slots
+        size_t completed_head_ = 0;
+        size_t completed_count_ = 0;
         std::deque<Parked> parked_;
 
         State(bool hold, std::chrono::milliseconds timeout, size_t ring_capacity)
-            : timeout_(timeout), ring_capacity_(ring_capacity), hold_(hold), ring_(ring_capacity) {}
+            : timeout_(timeout),
+              ring_capacity_(ring_capacity),
+              hold_(hold),
+              ring_(ring_capacity),
+              completed_ring_(ring_capacity) {}
     };
+    static void sync_parked_atomic_locked(State& st) noexcept {
+        st.fast_parked_or_releasing_.store(
+            static_cast<uint64_t>(st.parked_.size()) + (st.releasing_ ? 1ull : 0ull),
+            std::memory_order_release);
+    }
     static uint64_t peek_completed_locked(const State& st);
     static uint64_t completed_locked(State& st);
     static size_t poll_state(State& st);

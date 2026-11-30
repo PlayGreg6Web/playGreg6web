@@ -1569,7 +1569,7 @@ void test_xmem_blocking_sync_waits_do_not_deadlock_relocation() {
 
 // Regression (overnight_diag_v8 audit): when a CRITICAL_SECTION, SRWLOCK, CONDITION_VARIABLE, or
 // INIT_ONCE straddles two non-contiguous 64 KiB guest_window slots, Buffers::range_window allocates
-// thread-private heap Bounce copies. window_guest_address() must resolve active thread-local bounce
+// thread-private heap Bounce copies. resolve_window_va() must resolve active thread-local bounce
 // pointers to their canonical guest window VA so cross-thread synchronization never hashes distinct
 // heap pointers or suffers lost wakeups / deadlocks.
 void test_split_page_bounce_buffers_sync_primitives_resolve_canonical_va() {
@@ -1617,7 +1617,7 @@ void test_split_page_bounce_buffers_sync_primitives_resolve_canonical_va() {
     CHECK(gw::contiguous(once_struct_va, 64) == nullptr);
 
     // 1. Two threads simultaneously holding thread-private Bounce copies must resolve to the exact
-    // same canonical guest window VA via window_guest_address() and guest_address().
+    // same canonical guest window VA via resolve_window_va() and guest_address().
     {
         std::atomic<bool> ready_a{false};
         std::atomic<bool> ready_b{false};
@@ -1630,12 +1630,12 @@ void test_split_page_bounce_buffers_sync_primitives_resolve_canonical_va() {
                          std::atomic<bool>& other_ready,
                          std::atomic<uintptr_t>& my_cs_ptr,
                          std::atomic<uintptr_t>& my_cv_ptr) {
-            CHECK(!gw::has_active_bounce_buffers());
             gw::Buffers bufs;
             void* cs_p = bufs.range(cs_va, sizeof(Pg6CriticalSection), true);
             void* cv_p = bufs.range(cv_va, sizeof(Pg6ConditionVariable), true);
             CHECK(cs_p != nullptr && cv_p != nullptr && bufs.bounce_count() == 2);
-            CHECK(gw::has_active_bounce_buffers());
+            bool is_bounce = false;
+            CHECK(gw::resolve_window_va(cs_p, &is_bounce) == cs_va && is_bounce);
             my_cs_ptr.store(reinterpret_cast<uintptr_t>(cs_p), std::memory_order_release);
             my_cv_ptr.store(reinterpret_cast<uintptr_t>(cv_p), std::memory_order_release);
             my_ready.store(true, std::memory_order_release);
@@ -1643,27 +1643,26 @@ void test_split_page_bounce_buffers_sync_primitives_resolve_canonical_va() {
                 std::this_thread::yield();
             }
 
-            uint64_t va = 0;
-            uint64_t gen = 999;
-            CHECK(gw::window_guest_address(cs_p, &va, &gen) && va == cs_va && gen == 0);
+            is_bounce = false;
+            CHECK(gw::resolve_window_va(cs_p, &is_bounce) == cs_va && is_bounce);
+            CHECK(gw::canonical_sync_key(cs_p) == (cs_va | gw::kSyncKeyWindowTag));
             CHECK(gw::guest_address(cs_p) == cs_va);
 
-            va = 0;
-            gen = 999;
-            CHECK(gw::window_guest_address(cv_p, &va, &gen) && va == cv_va && gen == 0);
+            is_bounce = false;
+            CHECK(gw::resolve_window_va(cv_p, &is_bounce) == cv_va && is_bounce);
+            CHECK(gw::canonical_sync_key(cv_p) == (cv_va | gw::kSyncKeyWindowTag));
             CHECK(gw::guest_address(cv_p) == cv_va);
 
             // Interior byte offset resolves accurately; one-past-end does not match.
             const uint8_t* cs_bytes = static_cast<const uint8_t*>(cs_p);
-            va = 0;
-            CHECK(gw::window_guest_address(cs_bytes + 16, &va) && va == cs_va + 16);
+            CHECK(gw::resolve_window_va(cs_bytes + 16) == cs_va + 16);
             CHECK(gw::guest_address(cs_bytes + 16) == cs_va + 16);
-            CHECK(!gw::window_guest_address(cs_bytes + sizeof(Pg6CriticalSection), &va));
+            CHECK(gw::resolve_window_va(cs_bytes + sizeof(Pg6CriticalSection)) == 0);
 
             bufs.finish();
-            CHECK(!gw::has_active_bounce_buffers());
-            CHECK(!gw::window_guest_address(cs_p, &va));
-            CHECK(!gw::window_guest_address(cv_p, &va));
+            CHECK(gw::Buffers::active_bounce_guest_address(cs_p) == 0);
+            CHECK(gw::resolve_window_va(cs_p) == 0);
+            CHECK(gw::resolve_window_va(cv_p) == 0);
         };
 
         std::thread ta(probe, std::ref(ready_a), std::ref(ready_b), std::ref(ptr_cs_a), std::ref(ptr_cv_a));
@@ -1911,7 +1910,6 @@ void test_split_page_bounce_buffers_sync_primitives_resolve_canonical_va() {
         CHECK(final_once.ptr == (0x56780u | 2u));
     }
 
-    CHECK(!gw::has_active_bounce_buffers());
     gw::reset_for_testing();
 }
 
@@ -2765,7 +2763,7 @@ void test_shared_view_unmap_never_faults_a_locked_reader() {
         readers.emplace_back([&] {
             uint64_t sink = 0;
             while (!stop.load()) {
-                std::unique_lock<std::mutex> hold;
+                VirtualMemoryArena::ReadHold hold;
                 const uint8_t* p = arena().host_ptr_const_held(va, k64K, hold);
                 if (p != nullptr) {
                     sink += *static_cast<const volatile uint8_t*>(p);  // the first byte: a read of an unmapped view faults
@@ -2788,7 +2786,7 @@ void test_shared_view_unmap_never_faults_a_locked_reader() {
     CHECK(reads.load() > 0);
     CHECK(arena().unmap_shared(va, k64K));
     {
-        std::unique_lock<std::mutex> hold;
+        VirtualMemoryArena::ReadHold hold;
         CHECK(arena().host_ptr_const_held(va, k64K, hold) == nullptr);
     }
     CHECK(arena().release(va));
@@ -2798,34 +2796,42 @@ void test_shared_view_unmap_never_faults_a_locked_reader() {
 
 // A host fault inside a held view (content_hash under a GuestRangeView hold) reports on the
 // faulting thread, which still holds the arena lock: under DiagnosticReads the report's guest reads
-// on that thread fail fast instead of self-deadlocking (MSVC: resource_deadlock_would_occur ->
-// terminate -> exit 9 with no report); other threads' reads are unaffected.
+// on that thread only try the lock (never a blocking self-wait: MSVC resource_deadlock_would_occur ->
+// terminate -> exit 9 with no report). The hold is shared, so they read the bytes, as do other
+// threads; while a thread waits to change the page metadata they fail fast instead.
 void test_diagnostic_reads_do_not_block_on_a_held_arena_lock() {
     Pages pages;
     CHECK(pages.host != nullptr);
     std::memcpy(pages.page(0), "diag", 4);
     uint32_t word = 0;
     {
-        std::unique_lock<std::mutex> hold;
+        VirtualMemoryArena::ReadHold hold;
         CHECK(arena().host_ptr_const_held(pages.va, 64, hold) == pages.page(0));
         CHECK(hold.owns_lock());
         const VirtualMemoryArena::DiagnosticReads diagnostic;
         CHECK(VirtualMemoryArena::DiagnosticReads::active());
-        const auto start = std::chrono::steady_clock::now();
-        CHECK(!arena().read(pages.va, &word, sizeof(word)));  // busy (this thread): not readable
-        CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
-        // Another thread (no scope) still waits for the lock as usual and reads after release.
+        CHECK(arena().read(pages.va, &word, sizeof(word)));  // shared with this thread's hold
+        CHECK(std::memcmp(&word, "diag", 4) == 0);
+        // Another thread (no scope) reads while the view is held.
         std::atomic<bool> other_read{false};
         std::thread other([&] {
             CHECK(!VirtualMemoryArena::DiagnosticReads::active());
             uint32_t w = 0;
             other_read.store(arena().read(pages.va, &w, sizeof(w)) && std::memcmp(&w, "diag", 4) == 0);
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        CHECK(!other_read.load());
-        hold.unlock();
         other.join();
         CHECK(other_read.load());
+        // A protection change waits for the hold; meanwhile this thread's diagnostic read fails fast.
+        std::atomic<bool> changed{false};
+        std::thread changer([&] { changed.store(arena().protect(pages.va, k64K, PageProtect::ReadWrite)); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK(!changed.load());
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(!arena().read(pages.va, &word, sizeof(word)));  // busy (a waiting writer): not readable
+        CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+        hold.unlock();
+        changer.join();
+        CHECK(changed.load());
         CHECK(arena().read(pages.va, &word, sizeof(word)));  // free again: the scope reads normally
         CHECK(std::memcmp(&word, "diag", 4) == 0);
     }

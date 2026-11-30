@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -5,6 +6,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "guest/guest_probe.h"
@@ -278,6 +280,148 @@ void test_frames_and_exit_lines() {
     std::remove(path.c_str());
 }
 
+void test_disabled_fast_path_and_bounds() {
+    ProbeSet set;
+    CHECK(!set.active() && set.size() == 0);
+    CHECK(set.find(0) == -1 && set.find(0x140001000ull) == -1 && set.find(UINT64_MAX) == -1);
+    CHECK(!set.count_hit(0, true) && !set.count_hit(0, false));
+    set.count_filtered(0, true);
+    set.count_exit_only(0);
+    FakeMem m;
+    ProbeHit h;
+    CHECK(set.log_hit(0, h, m.fn()) == 0);
+    const uint64_t xmm0[2] = {0, 0};
+    set.log_exit(0, 1, 0, 1, true, 0, xmm0);
+    CHECK(set.to_json().find("\"enabled\": false") != std::string::npos);
+
+    // Binary search path (> 8 probes) and kMaxProbes clamping.
+    std::vector<ProbeSpec> many;
+    std::string e;
+    for (size_t i = 0; i < ProbeSet::kMaxProbes + 10; ++i) {
+        ProbeSpec ps;
+        char spec_txt[64];
+        std::snprintf(spec_txt, sizeof(spec_txt), "0x%zx:p%zu", 0x10000 + (ProbeSet::kMaxProbes + 10 - i) * 0x100, i);
+        CHECK(parse_probe_spec(spec_txt, &ps, &e));
+        many.push_back(std::move(ps));
+    }
+    set.configure(many, "", 1000);
+    CHECK(set.active() && set.size() == ProbeSet::kMaxProbes);
+    CHECK(set.find(0x10000) == -1);  // below min
+    CHECK(set.find(0x10000 + 200 * 0x100) == -1);  // above max
+    for (size_t i = 0; i < set.size(); ++i) {
+        const uint64_t addr = set.address(i);
+        CHECK(set.find(addr) == static_cast<long>(i));
+        CHECK(set.find(addr + 1) == -1);
+    }
+    set.clear();
+    CHECK(!set.active() && set.size() == 0 && set.find(0x10100) == -1);
+}
+
+void test_ring_buffer_wrap_and_concurrency() {
+    // ProbeFrames O(1) ring buffer wrap-around and LIFO pop across wrap boundary.
+    ProbeFrames f;
+    ProbeFrames::Frame out;
+    constexpr uint64_t kTotal = ProbeFrames::kMaxDepth + 50;
+    for (uint64_t i = 0; i < kTotal; ++i) {
+        f.push(static_cast<long>(i % 7), 0x2000 + (i % 13), 0x1000000 - i * 16, i + 1);
+    }
+    CHECK(f.depth() == ProbeFrames::kMaxDepth);
+    CHECK(f.dropped() == 50);
+    // Pop newest 100 frames (crosses the ring buffer wrap boundary at 50).
+    for (uint64_t k = 0; k < 100; ++k) {
+        const uint64_t idx = kTotal - 1 - k;
+        const uint64_t rsp = 0x1000000 - idx * 16;
+        CHECK(f.pop(0x2000 + (idx % 13), rsp + 8, &out));
+        CHECK(out.entry_seq == idx + 1 && out.idx == static_cast<long>(idx % 7));
+    }
+    CHECK(f.depth() == ProbeFrames::kMaxDepth - 100);
+    // Push more frames while head_ != 0 and size_ < kMaxDepth, then pop them back.
+    const uint64_t base_rsp = 0x1000000 - (kTotal - 100) * 16;
+    for (uint64_t j = 1; j <= 20; ++j) {
+        f.push(3, 0x9999, base_rsp - j * 16, 90000 + j);
+    }
+    for (uint64_t j = 20; j >= 1; --j) {
+        CHECK(f.pop(0x9999, base_rsp - j * 16 + 8, &out) && out.entry_seq == 90000 + j);
+    }
+    // Evicted oldest frame (i = 0) must not match.
+    CHECK(!f.pop(0x2000, 0x1000000 + 8, &out));
+
+    // Format edge cases: partial read with ok_bytes + hex, 0 and UINT64_MAX values.
+    FakeMem m;
+    m.lo = 0x100000;
+    m.hi = 0x101000;
+    ProbeSpec ps;
+    std::string err;
+    CHECK(parse_probe_spec("0x1000:edge:args=2:mem=rcx,32", &ps, &err));
+    ProbeHit hit;
+    hit.seq = 1;
+    hit.t_ms = 0;
+    hit.thread = 0;
+    hit.regs[1] = 0x100ff8;  // 8 readable bytes, 24 unmapped -> Partial
+    hit.regs[2] = UINT64_MAX;
+    hit.regs[4] = 0;
+    const std::string edge_line = format_probe_line(ps, 0x1000, hit, m.fn());
+    CHECK(edge_line.find("\"args\":[\"0x100ff8\",\"0xffffffffffffffff\"]") != std::string::npos);
+    CHECK(edge_line.find("\"status\":\"partial\",\"ok_bytes\":8,\"hex\":\"f8f9fafbfcfdfeff\"") != std::string::npos);
+
+    // Multi-threaded ProbeSet concurrency and bounded budget check.
+    ProbeSet set;
+    std::vector<ProbeSpec> specs(4);
+    for (int i = 0; i < 4; ++i) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "0x%x:t%d:ret:max=100", 0x3000 + i * 0x100, i);
+        CHECK(parse_probe_spec(buf, &specs[i], &err));
+    }
+    const std::string path = "test_guest_probe_mt.jsonl";
+    constexpr uint64_t kBudget = 40;
+    set.configure(specs, path, kBudget);
+    std::vector<std::thread> workers;
+    constexpr int kThreads = 4;
+    constexpr int kIters = 100;
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t] {
+            FakeMem local_mem;
+            const ProbeReadFn reader = local_mem.fn();
+            const uint64_t xmm0[2] = {static_cast<uint64_t>(t), 0xdeadbeefull};
+            for (int i = 0; i < kIters; ++i) {
+                const uint64_t va = 0x3000 + static_cast<uint64_t>((t + i) % 4) * 0x100;
+                const long idx = set.find(va);
+                if (idx >= 0 && set.count_hit(static_cast<size_t>(idx), true)) {
+                    ProbeHit ph;
+                    ph.t_ms = static_cast<uint64_t>(i);
+                    ph.thread = static_cast<uint32_t>(t);
+                    ph.source = "entry";
+                    ph.regs[4] = 0x100100;
+                    const uint64_t seq = set.log_hit(static_cast<size_t>(idx), ph, reader);
+                    set.log_exit(static_cast<size_t>(idx), static_cast<uint32_t>(t), static_cast<uint64_t>(i), seq, true,
+                                 0x1234, xmm0);
+                }
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    uint64_t total_calls = 0, total_logged = 0, total_exits = 0;
+    for (size_t i = 0; i < set.size(); ++i) {
+        total_calls += set.calls(i);
+        total_logged += set.logged(i);
+        total_exits += set.exit_calls(i);
+    }
+    CHECK(total_calls == kThreads * kIters);
+    CHECK(total_logged <= kBudget && total_logged > 0);
+    CHECK(total_exits == total_logged);
+    set.clear();
+    std::ifstream in(path);
+    std::string line;
+    uint64_t file_lines = 0;
+    while (std::getline(in, line)) {
+        CHECK(!line.empty() && line.front() == '{' && line.back() == '}');
+        ++file_lines;
+    }
+    CHECK(file_lines == total_logged + total_exits);
+    in.close();
+    std::remove(path.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -288,6 +432,8 @@ int main() {
     test_format_line();
     test_probe_set();
     test_frames_and_exit_lines();
+    test_disabled_fast_path_and_bounds();
+    test_ring_buffer_wrap_and_concurrency();
     if (g_failures == 0) {
         std::puts("test_guest_probe: ok");
     }

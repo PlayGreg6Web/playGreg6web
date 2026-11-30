@@ -66,21 +66,167 @@ bool set_error(std::string* error, const std::string& msg) {
     return false;
 }
 
-std::string hex_u64(uint64_t v) {
-    char b[24];
-    std::snprintf(b, sizeof(b), "\"0x%" PRIx64 "\"", v);
-    return b;
+constexpr char kHexDigits[] = "0123456789abcdef";
+
+void append_hex_u64_quoted(std::string& o, uint64_t v) {
+    char tmp[22];
+    char* p = tmp + sizeof(tmp);
+    *--p = '"';
+    if (v == 0) {
+        *--p = '0';
+    } else {
+        while (v != 0) {
+            *--p = kHexDigits[v & 0xFu];
+            v >>= 4;
+        }
+    }
+    *--p = 'x';
+    *--p = '0';
+    *--p = '"';
+    o.append(p, static_cast<size_t>((tmp + sizeof(tmp)) - p));
 }
 
-std::string hex_bytes(const uint8_t* p, size_t n) {
-    static const char kDigits[] = "0123456789abcdef";
-    std::string s;
-    s.reserve(n * 2);
-    for (size_t i = 0; i < n; ++i) {
-        s.push_back(kDigits[p[i] >> 4]);
-        s.push_back(kDigits[p[i] & 15]);
+void append_dec_u64(std::string& o, uint64_t v) {
+    char tmp[24];
+    char* p = tmp + sizeof(tmp);
+    if (v == 0) {
+        *--p = '0';
+    } else {
+        while (v != 0) {
+            *--p = static_cast<char>('0' + (v % 10));
+            v /= 10;
+        }
     }
-    return s;
+    o.append(p, static_cast<size_t>((tmp + sizeof(tmp)) - p));
+}
+
+void append_hex_bytes(std::string& o, const uint8_t* p, size_t n) {
+    const size_t base = o.size();
+    o.resize(base + n * 2);
+    char* dst = o.data() + base;
+    for (size_t i = 0; i < n; ++i) {
+        dst[i * 2] = kHexDigits[p[i] >> 4];
+        dst[i * 2 + 1] = kHexDigits[p[i] & 15];
+    }
+}
+
+void format_probe_line_into(std::string& o, const ProbeSpec& spec, uint64_t addr, const ProbeHit& hit,
+                            const ProbeReadFn& read) {
+    o.clear();
+    const size_t est = 256 + static_cast<size_t>(spec.args) * 24 + spec.mem.size() * 144;
+    if (o.capacity() < est) {
+        o.reserve(est);
+    }
+    char head[192];
+    const int head_len =
+        std::snprintf(head, sizeof(head), "{\"seq\":%" PRIu64 ",\"t_ms\":%" PRIu64 ",\"thread\":%u,\"src\":\"%s\",\"name\":\"",
+                      hit.seq, hit.t_ms, hit.thread, hit.source);
+    if (head_len > 0) {
+        const size_t clamped = static_cast<size_t>(head_len) < sizeof(head) ? static_cast<size_t>(head_len) : sizeof(head) - 1;
+        o.append(head, clamped);
+    }
+    if (spec.name.empty()) {
+        o.append("probe", 5);
+    } else {
+        o.append(spec.name);
+    }
+    o.append("\",\"addr\":", 9);
+    append_hex_u64_quoted(o, addr);
+
+    const uint64_t rsp = hit.regs[4];
+    uint64_t caller = 0;
+    const SafeReadResult cr = safe_read(read, rsp, &caller, sizeof(caller));
+    o.append(",\"caller\":", 10);
+    if (cr.status == ReadStatus::Ok) {
+        append_hex_u64_quoted(o, caller);
+    } else {
+        o.append("null", 4);
+    }
+
+    if (spec.args != 0) {
+        o.append(",\"args\":[", 9);
+        static constexpr uint32_t kArgRegs[4] = {1, 2, 8, 9};  // rcx rdx r8 r9
+        for (uint32_t i = 0; i < spec.args; ++i) {
+            if (i != 0) {
+                o.push_back(',');
+            }
+            if (i < 4) {
+                append_hex_u64_quoted(o, hit.regs[kArgRegs[i]]);
+            } else {
+                // Return address at [rsp], then 0x20 bytes of shadow space, then the fifth argument.
+                uint64_t v = 0;
+                const SafeReadResult ar = safe_read(read, rsp + 0x28 + 8ull * (i - 4), &v, sizeof(v));
+                if (ar.status == ReadStatus::Ok) {
+                    append_hex_u64_quoted(o, v);
+                } else {
+                    o.append("null", 4);
+                }
+            }
+        }
+        o.push_back(']');
+    }
+    if (spec.ret) {
+        o.append(",\"ret\":\"pending\"", 16);
+    }
+    if (!spec.mem.empty()) {
+        static constexpr const char* kRegNames[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
+                                                      "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
+        o.append(",\"mem\":[", 8);
+        uint8_t buf[kProbeMaxMemLen];
+        for (size_t k = 0; k < spec.mem.size(); ++k) {
+            const ProbeMem& m = spec.mem[k];
+            const uint64_t at = hit.regs[m.reg] + static_cast<uint64_t>(m.off);
+            const SafeReadResult r = safe_read(read, at, buf, m.len);
+            char item[160];
+            const int item_len = std::snprintf(
+                item, sizeof(item), "%s{\"reg\":\"%s\",\"off\":%" PRId64 ",\"addr\":\"0x%" PRIx64 "\",\"len\":%u,\"status\":\"%s\"",
+                k == 0 ? "" : ",", kRegNames[m.reg], m.off, at, m.len, read_status_name(r.status));
+            if (item_len > 0) {
+                const size_t clamped =
+                    static_cast<size_t>(item_len) < sizeof(item) ? static_cast<size_t>(item_len) : sizeof(item) - 1;
+                o.append(item, clamped);
+            }
+            if (r.status == ReadStatus::Partial) {
+                o.append(",\"ok_bytes\":", 12);
+                append_dec_u64(o, static_cast<uint64_t>(r.bytes_ok));
+            }
+            if (r.bytes_ok != 0) {
+                o.append(",\"hex\":\"", 8);
+                append_hex_bytes(o, buf, r.bytes_ok);
+                o.push_back('"');
+            }
+            o.push_back('}');
+        }
+        o.push_back(']');
+    }
+    o.push_back('}');
+}
+
+// Formats an exit line into a caller-supplied stack buffer with zero heap allocations.
+// Returns the byte count written (excluding null terminator).
+size_t format_probe_exit_into(char* buf, size_t cap, const ProbeSpec& spec, uint64_t addr, uint64_t seq, uint64_t t_ms,
+                              uint32_t thread, uint64_t entry_seq, bool paired, uint64_t rax,
+                              const uint64_t xmm0[2]) noexcept {
+    const char* name = spec.name.empty() ? "probe" : spec.name.c_str();
+    int n = 0;
+    if (paired && entry_seq != 0) {
+        n = std::snprintf(buf, cap,
+                          "{\"seq\":%" PRIu64 ",\"t_ms\":%" PRIu64 ",\"thread\":%u,\"src\":\"exit\",\"name\":\"%s\","
+                          "\"addr\":\"0x%" PRIx64 "\",\"entry_seq\":%" PRIu64 ",\"paired\":true,\"rax\":\"0x%" PRIx64
+                          "\",\"xmm0\":[\"0x%" PRIx64 "\",\"0x%" PRIx64 "\"]}",
+                          seq, t_ms, thread, name, addr, entry_seq, rax, xmm0[0], xmm0[1]);
+    } else {
+        n = std::snprintf(buf, cap,
+                          "{\"seq\":%" PRIu64 ",\"t_ms\":%" PRIu64 ",\"thread\":%u,\"src\":\"exit\",\"name\":\"%s\","
+                          "\"addr\":\"0x%" PRIx64 "\",\"entry_seq\":null,\"paired\":%s,\"rax\":\"0x%" PRIx64
+                          "\",\"xmm0\":[\"0x%" PRIx64 "\",\"0x%" PRIx64 "\"]}",
+                          seq, t_ms, thread, name, addr, paired ? "true" : "false", rax, xmm0[0], xmm0[1]);
+    }
+    if (n <= 0) {
+        return 0;
+    }
+    const size_t u = static_cast<size_t>(n);
+    return u < cap ? u : cap - 1;
 }
 
 }  // namespace
@@ -233,10 +379,16 @@ bool parse_probe_spec(std::string_view text, ProbeSpec* out, std::string* error)
             if (comma == std::string_view::npos) {
                 return set_error(error, "when=REG+OFF,MIN needs a minimum");
             }
-            const std::string min_text(m.substr(comma + 1));
+            const std::string_view min_sv = m.substr(comma + 1);
+            char min_buf[64];
+            if (min_sv.empty() || min_sv.size() >= sizeof(min_buf)) {
+                return set_error(error, "when minimum must be a non-negative number");
+            }
+            std::memcpy(min_buf, min_sv.data(), min_sv.size());
+            min_buf[min_sv.size()] = '\0';
             char* end = nullptr;
-            const float min_abs = std::strtof(min_text.c_str(), &end);
-            if (min_text.empty() || end != min_text.c_str() + min_text.size() || !(min_abs >= 0.0f)) {
+            const float min_abs = std::strtof(min_buf, &end);
+            if (end != min_buf + min_sv.size() || !(min_abs >= 0.0f)) {
                 return set_error(error, "when minimum must be a non-negative number");
             }
             std::string_view reg = m.substr(0, comma);
@@ -314,227 +466,205 @@ bool probe_caller_matches(const ProbeSpec& spec, const uint64_t regs[16], const 
 }
 
 std::string format_probe_line(const ProbeSpec& spec, uint64_t addr, const ProbeHit& hit, const ProbeReadFn& read) {
-    char head[192];
-    std::snprintf(head, sizeof(head), "{\"seq\":%" PRIu64 ",\"t_ms\":%" PRIu64 ",\"thread\":%u,\"src\":\"%s\",\"name\":\"",
-                  hit.seq, hit.t_ms, hit.thread, hit.source);
-    std::string o = head;
-    o += spec.name.empty() ? "probe" : spec.name;
-    o += "\",\"addr\":" + hex_u64(addr);
-
-    const uint64_t rsp = hit.regs[4];
-    uint64_t caller = 0;
-    const SafeReadResult cr = safe_read(read, rsp, &caller, sizeof(caller));
-    o += ",\"caller\":" + (cr.status == ReadStatus::Ok ? hex_u64(caller) : std::string("null"));
-
-    if (spec.args != 0) {
-        o += ",\"args\":[";
-        static const uint32_t kArgRegs[4] = {1, 2, 8, 9};  // rcx rdx r8 r9
-        for (uint32_t i = 0; i < spec.args; ++i) {
-            if (i != 0) {
-                o += ",";
-            }
-            if (i < 4) {
-                o += hex_u64(hit.regs[kArgRegs[i]]);
-            } else {
-                // Return address at [rsp], then 0x20 bytes of shadow space, then the fifth argument.
-                uint64_t v = 0;
-                const SafeReadResult ar = safe_read(read, rsp + 0x28 + 8ull * (i - 4), &v, sizeof(v));
-                o += ar.status == ReadStatus::Ok ? hex_u64(v) : std::string("null");
-            }
-        }
-        o += "]";
-    }
-    if (spec.ret) {
-        o += ",\"ret\":\"pending\"";
-    }
-    if (!spec.mem.empty()) {
-        static const char* const kRegNames[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
-                                                  "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
-        o += ",\"mem\":[";
-        for (size_t k = 0; k < spec.mem.size(); ++k) {
-            const ProbeMem& m = spec.mem[k];
-            const uint64_t at = hit.regs[m.reg] + static_cast<uint64_t>(m.off);
-            uint8_t buf[kProbeMaxMemLen];
-            const SafeReadResult r = safe_read(read, at, buf, m.len);
-            char item[160];
-            std::snprintf(item, sizeof(item), "%s{\"reg\":\"%s\",\"off\":%" PRId64 ",\"addr\":\"0x%" PRIx64 "\",\"len\":%u,\"status\":\"%s\"",
-                          k == 0 ? "" : ",", kRegNames[m.reg], m.off, at, m.len, read_status_name(r.status));
-            o += item;
-            if (r.status == ReadStatus::Partial) {
-                o += ",\"ok_bytes\":" + std::to_string(r.bytes_ok);
-            }
-            if (r.bytes_ok != 0) {
-                o += ",\"hex\":\"" + hex_bytes(buf, r.bytes_ok) + "\"";
-            }
-            o += "}";
-        }
-        o += "]";
-    }
-    o += "}";
+    std::string o;
+    format_probe_line_into(o, spec, addr, hit, read);
     return o;
 }
 
 std::string format_probe_exit_line(const ProbeSpec& spec, uint64_t addr, uint64_t seq, uint64_t t_ms, uint32_t thread,
                                    uint64_t entry_seq, bool paired, uint64_t rax, const uint64_t xmm0[2]) {
-    char head[192];
-    std::snprintf(head, sizeof(head), "{\"seq\":%" PRIu64 ",\"t_ms\":%" PRIu64 ",\"thread\":%u,\"src\":\"exit\",\"name\":\"",
-                  seq, t_ms, thread);
-    std::string o = head;
-    o += spec.name.empty() ? "probe" : spec.name;
-    o += "\",\"addr\":" + hex_u64(addr);
-    o += ",\"entry_seq\":" + (paired && entry_seq != 0 ? std::to_string(entry_seq) : std::string("null"));
-    o += std::string(",\"paired\":") + (paired ? "true" : "false");
-    o += ",\"rax\":" + hex_u64(rax) + ",\"xmm0\":[" + hex_u64(xmm0[0]) + "," + hex_u64(xmm0[1]) + "]}";
-    return o;
+    char buf[512];
+    const size_t len = format_probe_exit_into(buf, sizeof(buf), spec, addr, seq, t_ms, thread, entry_seq, paired, rax, xmm0);
+    return std::string(buf, len);
 }
 
-void ProbeSet::clear() {
-    std::lock_guard<std::mutex> lock(file_mutex_);
+void ProbeSet::clear_locked() noexcept {
+    // Publish inactive first so lock-free readers stop immediately.
+    count_.store(0, std::memory_order_release);
     if (file_ != nullptr) {
         std::fclose(file_);
         file_ = nullptr;
     }
     file_failed_ = false;
     specs_.clear();
-    calls_.reset();
-    entry_calls_.reset();
-    logged_.reset();
-    exit_calls_.reset();
-    exit_unpaired_.reset();
-    count_ = 0;
-    min_ = max_ = 0;
+    addrs_.fill(0);
+    min_ = 0;
+    max_ = 0;
     lines_.store(0, std::memory_order_relaxed);
     seq_.store(0, std::memory_order_relaxed);
     out_path_.clear();
 }
 
+void ProbeSet::clear() {
+    std::lock_guard<std::mutex> lock(file_mutex_);
+    clear_locked();
+}
+
 void ProbeSet::configure(std::vector<ProbeSpec> specs, const std::string& out_path, uint64_t line_budget) {
-    clear();
+    std::lock_guard<std::mutex> lock(file_mutex_);
+    clear_locked();
     if (specs.size() > kMaxProbes) {
         specs.resize(kMaxProbes);
     }
     std::stable_sort(specs.begin(), specs.end(),
                      [](const ProbeSpec& a, const ProbeSpec& b) { return a.addr < b.addr; });
     specs_ = std::move(specs);
-    count_ = specs_.size();
+    const size_t n = specs_.size();
     budget_ = line_budget;
     out_path_ = out_path;
-    if (count_ == 0) {
+    if (n == 0) {
         return;
     }
     min_ = specs_.front().addr;
     max_ = specs_.back().addr;
-    calls_ = std::make_unique<std::atomic<uint64_t>[]>(count_);
-    entry_calls_ = std::make_unique<std::atomic<uint64_t>[]>(count_);
-    logged_ = std::make_unique<std::atomic<uint64_t>[]>(count_);
-    exit_calls_ = std::make_unique<std::atomic<uint64_t>[]>(count_);
-    exit_unpaired_ = std::make_unique<std::atomic<uint64_t>[]>(count_);
-    for (size_t i = 0; i < count_; ++i) {
-        calls_[i].store(0, std::memory_order_relaxed);
-        entry_calls_[i].store(0, std::memory_order_relaxed);
-        logged_[i].store(0, std::memory_order_relaxed);
-        exit_calls_[i].store(0, std::memory_order_relaxed);
-        exit_unpaired_[i].store(0, std::memory_order_relaxed);
+    for (size_t i = 0; i < n; ++i) {
+        addrs_[i] = specs_[i].addr;
+        counters_[i].calls.store(0, std::memory_order_relaxed);
+        counters_[i].entry_calls.store(0, std::memory_order_relaxed);
+        counters_[i].logged.store(0, std::memory_order_relaxed);
+        counters_[i].exit_calls.store(0, std::memory_order_relaxed);
+        counters_[i].exit_unpaired.store(0, std::memory_order_relaxed);
     }
     if (!out_path_.empty()) {
         file_ = std::fopen(out_path_.c_str(), "wb");
         file_failed_ = file_ == nullptr;
     }
+    // Publish count_ last with release ordering so concurrent find()/active() readers observe all state.
+    count_.store(n, std::memory_order_release);
 }
 
 long ProbeSet::find(uint64_t addr) const noexcept {
-    if (count_ == 0 || addr < min_ || addr > max_) {
+    const size_t n = count_.load(std::memory_order_acquire);
+    if (n == 0 || addr < min_ || addr > max_) {
         return -1;
     }
-    size_t lo = 0, hi = count_;
+    if (n <= 8) {
+        for (size_t i = 0; i < n; ++i) {
+            if (addrs_[i] >= addr) {
+                return addrs_[i] == addr ? static_cast<long>(i) : -1;
+            }
+        }
+        return -1;
+    }
+    size_t lo = 0, hi = n;
     while (lo < hi) {
         const size_t mid = lo + (hi - lo) / 2;
-        if (specs_[mid].addr < addr) {
+        if (addrs_[mid] < addr) {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
-    return lo < count_ && specs_[lo].addr == addr ? static_cast<long>(lo) : -1;
+    return lo < n && addrs_[lo] == addr ? static_cast<long>(lo) : -1;
 }
 
 bool ProbeSet::count_hit(size_t i, bool entry) noexcept {
-    if (i >= count_) {
+    const size_t count = count_.load(std::memory_order_acquire);
+    if (i >= count) {
         return false;
     }
-    const uint64_t n = calls_[i].fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t n = counters_[i].calls.fetch_add(1, std::memory_order_relaxed) + 1;
     if (entry) {
-        entry_calls_[i].fetch_add(1, std::memory_order_relaxed);
+        counters_[i].entry_calls.fetch_add(1, std::memory_order_relaxed);
     }
     if (n > specs_[i].max_lines) {
+        return false;
+    }
+    // Avoid global cache-line RMW contention once the budget is already exhausted.
+    if (lines_.load(std::memory_order_relaxed) >= budget_) {
         return false;
     }
     return lines_.fetch_add(1, std::memory_order_relaxed) < budget_;
 }
 
 uint64_t ProbeSet::log_hit(size_t i, ProbeHit hit, const ProbeReadFn& read) {
-    if (i >= count_) {
+    const size_t count = count_.load(std::memory_order_acquire);
+    if (i >= count) {
         return 0;
     }
     hit.seq = next_seq();
-    const std::string line = format_probe_line(specs_[i], specs_[i].addr, hit, read);
-    logged_[i].fetch_add(1, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lock(file_mutex_);
-    if (file_ != nullptr) {
-        std::fwrite(line.data(), 1, line.size(), file_);
-        std::fputc('\n', file_);
-        std::fflush(file_);  // a fault right after must not lose the last hits
+    // Bounded thread-local scratch buffer avoids per-hit heap allocations while staying thread-safe.
+    thread_local std::string line;
+    format_probe_line_into(line, specs_[i], addrs_[i], hit, read);
+    line.push_back('\n');
+    counters_[i].logged.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(file_mutex_);
+        if (file_ != nullptr) {
+            std::fwrite(line.data(), 1, line.size(), file_);
+            std::fflush(file_);  // a fault right after must not lose the last hits
+        }
+    }
+    if (line.capacity() > 8192) {
+        std::string().swap(line);
     }
     return hit.seq;
 }
 
 void ProbeSet::log_exit(size_t i, uint32_t thread, uint64_t t_ms, uint64_t entry_seq, bool paired, uint64_t rax,
                         const uint64_t xmm0[2]) noexcept {
-    if (i >= count_) {
+    const size_t count = count_.load(std::memory_order_acquire);
+    if (i >= count) {
         return;
     }
-    exit_calls_[i].fetch_add(1, std::memory_order_relaxed);
+    counters_[i].exit_calls.fetch_add(1, std::memory_order_relaxed);
     if (paired) {
         lines_.fetch_add(1, std::memory_order_relaxed);  // bounded by the logged entries
     } else {
-        const uint64_t n = exit_unpaired_[i].fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n > specs_[i].max_lines || lines_.fetch_add(1, std::memory_order_relaxed) >= budget_) {
+        const uint64_t n = counters_[i].exit_unpaired.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n > specs_[i].max_lines || lines_.load(std::memory_order_relaxed) >= budget_ ||
+            lines_.fetch_add(1, std::memory_order_relaxed) >= budget_) {
             return;
         }
     }
-    const std::string line = format_probe_exit_line(specs_[i], specs_[i].addr, next_seq(), t_ms, thread, entry_seq, paired,
-                                                    rax, xmm0);
+    char buf[512];
+    size_t len = format_probe_exit_into(buf, sizeof(buf) - 1, specs_[i], addrs_[i], next_seq(), t_ms, thread,
+                                        entry_seq, paired, rax, xmm0);
+    buf[len++] = '\n';
     std::lock_guard<std::mutex> lock(file_mutex_);
     if (file_ != nullptr) {
-        std::fwrite(line.data(), 1, line.size(), file_);
-        std::fputc('\n', file_);
+        std::fwrite(buf, 1, len, file_);
         std::fflush(file_);
     }
 }
 
 std::string ProbeSet::to_json() const {
-    std::string o = "{\"enabled\": ";
-    o += count_ != 0 ? "true" : "false";
-    o += ", \"out\": \"";
+    const size_t n = count_.load(std::memory_order_acquire);
+    std::string o;
+    o.reserve(128 + out_path_.size() + n * 240);
+    o.append("{\"enabled\": ");
+    o.append(n != 0 ? "true" : "false");
+    o.append(", \"out\": \"");
     for (char c : out_path_) {
         if (c == '\\' || c == '"') {
             o.push_back('\\');
         }
         o.push_back(c == '\n' ? ' ' : c);
     }
-    o += "\", \"line_budget\": " + std::to_string(budget_) + ", \"lines\": " +
-         std::to_string(std::min(lines_.load(std::memory_order_relaxed), budget_)) + ", \"probes\": [";
-    for (size_t i = 0; i < count_; ++i) {
+    o.append("\", \"line_budget\": ");
+    append_dec_u64(o, budget_);
+    o.append(", \"lines\": ");
+    append_dec_u64(o, std::min(lines_.load(std::memory_order_relaxed), budget_));
+    o.append(", \"probes\": [");
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t c = calls(i);
+        const uint64_t lg = logged(i);
         char buf[320];
-        std::snprintf(buf, sizeof(buf),
-                      "%s{\"name\": \"%s\", \"addr\": \"0x%" PRIx64 "\", \"calls\": %" PRIu64 ", \"entry_calls\": %" PRIu64
-                      ", \"exit_calls\": %" PRIu64 ", \"exit_unpaired\": %" PRIu64 ", \"logged\": %" PRIu64 ", \"rate_limited\": %" PRIu64 ", \"max_lines\": %" PRIu64 "}",
-                      i == 0 ? "" : ", ", specs_[i].name.empty() ? "probe" : specs_[i].name.c_str(), specs_[i].addr,
-                      calls(i), entry_calls(i), exit_calls(i), exit_unpaired(i), logged(i), calls(i) > logged(i) ? calls(i) - logged(i) : 0,
-                      specs_[i].max_lines);
-        o += buf;
+        const int wrote = std::snprintf(
+            buf, sizeof(buf),
+            "%s{\"name\": \"%s\", \"addr\": \"0x%" PRIx64 "\", \"calls\": %" PRIu64 ", \"entry_calls\": %" PRIu64
+            ", \"exit_calls\": %" PRIu64 ", \"exit_unpaired\": %" PRIu64 ", \"logged\": %" PRIu64
+            ", \"rate_limited\": %" PRIu64 ", \"max_lines\": %" PRIu64 "}",
+            i == 0 ? "" : ", ", specs_[i].name.empty() ? "probe" : specs_[i].name.c_str(), addrs_[i], c,
+            entry_calls(i), exit_calls(i), exit_unpaired(i), lg, c > lg ? c - lg : 0, specs_[i].max_lines);
+        if (wrote > 0) {
+            const size_t clamped =
+                static_cast<size_t>(wrote) < sizeof(buf) ? static_cast<size_t>(wrote) : sizeof(buf) - 1;
+            o.append(buf, clamped);
+        }
     }
-    return o + "]}";
+    o.append("]}");
+    return o;
 }
 
 }  // namespace playgta6::guest

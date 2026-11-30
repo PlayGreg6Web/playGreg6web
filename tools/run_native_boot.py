@@ -157,6 +157,44 @@ SHADER_PACK_DIR_ENV = "PLAYGTA6_SHADER_PACK_DIR"  # extra directory searched for
 SAVE_DIR_ENV = "PLAYGTA6_SAVE_DIR"
 
 
+def check_shader_pack_interstage_warning(shader_pack: Path) -> str | None:
+    """Warn early if a large shader pack lacks #2077/#2085 FSSM interstage reflection metadata."""
+    interstage_path = Path(str(shader_pack) + ".interstage.json")
+    reflect_path = Path(str(shader_pack) + ".reflect.json")
+    try:
+        reflect_size = reflect_path.stat().st_size if reflect_path.is_file() else 0
+    except OSError:
+        reflect_size = 0
+    if reflect_size < 100_000:
+        return None
+    if interstage_path.is_file():
+        try:
+            doc = json.loads(interstage_path.read_text(encoding="utf-8-sig"))
+            stages = doc.get("stages") if isinstance(doc, dict) else None
+            if isinstance(stages, dict) and len(stages) > 0:
+                return None
+        except (OSError, ValueError):
+            pass
+    try:
+        tail = b""
+        with reflect_path.open("rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                buf = tail + chunk
+                if b'"vs_outputs"' in buf or b'"ps_inputs"' in buf:
+                    return None
+                tail = buf[-32:]
+    except OSError:
+        return None
+    return (
+        f"[play] WARNING: {reflect_path.name} ({reflect_size // 1024} KiB) has 0 FSSM vs_outputs/ps_inputs "
+        "entries (pre-#2077/#2085). Brightness calibration and FSSM UI blits will not render properly "
+        "until the pack and .reflect.json are rebuilt or overlaid."
+    )
+
+
 BCPACK_TABLES_ENV = "PLAYGTA6_BCPACK_TABLES"
 
 
@@ -1150,6 +1188,10 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
                                   "without one nothing is drawn")
             args.shader_pack = found
             print(f"[play] shader pack: {found} ({why})", file=sys.stderr)
+        if args.shader_pack:
+            stale_warn = check_shader_pack_interstage_warning(Path(args.shader_pack))
+            if stale_warn:
+                print(stale_warn, file=sys.stderr)
         if args.record_input:
             rec = (default_recordings_dir(env) / f"{args.name or 'play'}.txt") if args.record_input == "auto" else Path(args.record_input)
             extra = ["--record-input", str(rec)] + list(extra)

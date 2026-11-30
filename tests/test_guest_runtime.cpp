@@ -1211,6 +1211,55 @@ void test_describe_synthetic_bounds_and_concurrency() {
     reset_guest_runtime();
 }
 
+VirtualMemoryArena* g_stack_args_arena = nullptr;
+size_t g_stack_args_expected = 0;
+
+void sum_many_args(GuestState* s) {
+    uint64_t sum = 0;
+    const uint32_t regs[4] = {GuestReg::Rcx, GuestReg::Rdx, GuestReg::R8, GuestReg::R9};
+    for (size_t i = 0; i < g_stack_args_expected && i < 4; ++i) {
+        sum += s->gpr[regs[i]];
+    }
+    const uint64_t rsp = s->gpr[GuestReg::Rsp];
+    for (size_t i = 4; i < g_stack_args_expected; ++i) {
+        uint64_t v = 0;
+        CHECK(g_stack_args_arena->read(rsp + kGuestStackArgOffset + 8 * (i - 4), &v, sizeof(v)));
+        sum += v;
+    }
+    s->gpr[GuestReg::Rax] = sum;
+    s->gpr[GuestReg::Rsp] = rsp + 8;
+}
+
+void test_call_guest_inline_and_overflow_stack_args() {
+    reset_guest_runtime();
+    set_fault_handler(throwing_handler);
+    VirtualMemoryArena arena;
+    GuestThread th{};
+    CHECK(create_guest_thread(arena, 64 * 1024, th));
+    constexpr uint64_t kSumMany = kImageBase + 0x7700;
+    static const LiftedFunctionEntry tbl[] = {{kSumMany, sum_many_args}};
+    CHECK(register_lifted_functions(tbl));
+    g_stack_args_arena = &arena;
+
+    // Covers 0, 4 (register-only), 8, 20 (exact inline 16-stack-arg boundary), and 24 (heap fallback).
+    for (size_t count : {size_t{0}, size_t{4}, size_t{8}, size_t{20}, size_t{24}}) {
+        std::vector<uint64_t> args(count);
+        uint64_t want = 0;
+        for (size_t i = 0; i < count; ++i) {
+            args[i] = 100 + i * 7;
+            want += args[i];
+        }
+        g_stack_args_expected = count;
+        const uint64_t rsp_before = th.state.gpr[GuestReg::Rsp];
+        const uint64_t got = call_guest(arena, th.state, kSumMany, args);
+        CHECK(got == want);
+        CHECK(th.state.gpr[GuestReg::Rsp] == rsp_before);
+    }
+    g_stack_args_arena = nullptr;
+    destroy_guest_thread(arena, th);
+    reset_guest_runtime();
+}
+
 }  // namespace
 
 int main() {
@@ -1231,6 +1280,7 @@ int main() {
     test_dispatch_cache_concurrent_invalidation();
     test_l1_dispatch_cache_and_observer();
     test_describe_synthetic_bounds_and_concurrency();
+    test_call_guest_inline_and_overflow_stack_args();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_guest_runtime failed with %d failure(s)\n", g_failures);

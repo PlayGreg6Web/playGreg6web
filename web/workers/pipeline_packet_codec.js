@@ -74,6 +74,12 @@
     validateVertexBufferLayouts,
   } = passCodec;
 
+  const wgslCompat = resolveSiblingModule(
+    'PlayGta6PipelineWgslCompat',
+    './pipeline_wgsl_compat.js'
+  );
+
+  const MAX_INTERSTAGE_FS_MODULES = 256;
   const CREATE_RENDER_PIPELINE2_MIN_BYTES = KEY_OFFSET + KEY_SIZE;
   const CREATE_COMPUTE_PIPELINE2_MIN_BYTES = 12;
   const EMPTY_FRAGMENT_WGSL = '@fragment fn fs_main() {}\n';
@@ -500,9 +506,26 @@
         case 'storage':
           if (!(e.buffer && e.buffer.type === 'storage')) return false;
           break;
-        case 'texture':
+        case 'texture': {
           if (!e.texture) return false;
+          // Mirror Native Dawn #2311: reject explicit layouts whose texture sampleType
+          // disagrees with the WGSL declaration (depth / uint / sint vs float).
+          const layoutSampleType = e.texture.sampleType || 'float';
+          if (b.sampleType === 'depth') {
+            if (layoutSampleType !== 'depth') return false;
+          } else if (b.sampleType === 'uint') {
+            if (layoutSampleType !== 'uint') return false;
+          } else if (b.sampleType === 'sint') {
+            if (layoutSampleType !== 'sint') return false;
+          } else if (
+            layoutSampleType === 'depth' ||
+            layoutSampleType === 'uint' ||
+            layoutSampleType === 'sint'
+          ) {
+            return false;
+          }
           break;
+        }
         case 'storage-texture':
           if (!e.storageTexture) return false;
           break;
@@ -552,6 +575,168 @@
       remapped: entryPoint !== defaultEntryPoint,
       reason,
     };
+  }
+
+  // ---- FSSM SPI_PS_INPUT_CNTL inter-stage @location remap for CreateRenderPipeline2 (#2085) ----
+
+  function resolveStageReflectionEntry(processor, shaderId, entry, stageName) {
+    if (!processor || !entry) return null;
+    if (typeof processor._resolveShaderReflection === 'function') {
+      try {
+        const direct = processor._resolveShaderReflection(shaderId, entry, stageName);
+        if (direct) return direct;
+      } catch (_) {
+        // Ignore custom mock errors.
+      }
+    }
+    const reg = processor.reflectionRegistry;
+    if (!reg || typeof reg !== 'object') return null;
+    const hashKey =
+      (typeof entry.resolvedHash === 'string' && entry.resolvedHash.length > 0 && entry.resolvedHash) ||
+      (typeof entry.requestedHash === 'string' && entry.requestedHash.length > 0 && entry.requestedHash) ||
+      (typeof entry.hashHex === 'string' && entry.hashHex.length > 0 && entry.hashHex) ||
+      null;
+    if (!hashKey) return null;
+    try {
+      if (typeof reg.getStageReflection === 'function') return reg.getStageReflection(hashKey) || null;
+      if (typeof reg.getStage === 'function') return reg.getStage(hashKey) || null;
+      if (typeof reg.getShaderReflection === 'function') return reg.getShaderReflection(hashKey) || null;
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
+  function resolveFullWgslForInterstageRemap(processor, fsEntry) {
+    if (!fsEntry) return null;
+    if (typeof fsEntry._interstageCode === 'string' && fsEntry._interstageCode.length > 0) {
+      return fsEntry._interstageCode;
+    }
+    if (
+      wgslCompat &&
+      typeof wgslCompat.getRegisteredShaderModuleSource === 'function' &&
+      fsEntry.module
+    ) {
+      const regSrc = wgslCompat.getRegisteredShaderModuleSource(fsEntry.module);
+      if (typeof regSrc === 'string' && regSrc.length > 0) return regSrc;
+    }
+    const hashKey =
+      (typeof fsEntry.resolvedHash === 'string' && fsEntry.resolvedHash.length > 0 && fsEntry.resolvedHash) ||
+      (typeof fsEntry.requestedHash === 'string' && fsEntry.requestedHash.length > 0 && fsEntry.requestedHash) ||
+      (typeof fsEntry.hashHex === 'string' && fsEntry.hashHex.length > 0 && fsEntry.hashHex) ||
+      null;
+    if (hashKey && processor && processor.wgslPackCache && typeof processor.wgslPackCache.getWgsl === 'function') {
+      try {
+        const packSrc = processor.wgslPackCache.getWgsl(hashKey, 'fragment') || processor.wgslPackCache.getWgsl(hashKey);
+        if (typeof packSrc === 'string' && packSrc.length > 0) return packSrc;
+      } catch (_) {
+        // Non-fatal: fall back to entry.code.
+      }
+    }
+    if (typeof fsEntry.code === 'string' && fsEntry.code.length > 0) {
+      return fsEntry.code;
+    }
+    return null;
+  }
+
+  function resolveInterstageRemappedFragmentModule(handler, vsId, vs, fsId, fs, fsEntryPoint) {
+    if (!fs || !fs.module || !vs || !handler || !handler.device) {
+      return fs ? fs.module : null;
+    }
+    if (
+      !wgslCompat ||
+      typeof wgslCompat.computeInterstageLocationRemaps !== 'function' ||
+      typeof wgslCompat.remapPsInputLocationsWgsl !== 'function' ||
+      typeof wgslCompat.extractStageParamArray !== 'function'
+    ) {
+      return fs.module;
+    }
+    const processor = handler.processor;
+    if (!processor || !processor.reflectionRegistry) {
+      return fs.module;
+    }
+    const vsRefl = resolveStageReflectionEntry(processor, vsId, vs, 'vertex');
+    const fsRefl = resolveStageReflectionEntry(processor, fsId, fs, 'fragment');
+    if (!vsRefl || !fsRefl) {
+      return fs.module;
+    }
+    const vsOutputs = wgslCompat.extractStageParamArray(vsRefl, 'vs_outputs', 'vsOutputs');
+    const psInputs = wgslCompat.extractStageParamArray(fsRefl, 'ps_inputs', 'psInputs');
+    if (!vsOutputs || vsOutputs.length === 0 || !psInputs || psInputs.length === 0) {
+      return fs.module;
+    }
+    const remaps = wgslCompat.computeInterstageLocationRemaps(vsOutputs, psInputs);
+    if (!Array.isArray(remaps) || remaps.length === 0) {
+      return fs.module;
+    }
+
+    const fsHash =
+      (typeof fs.resolvedHash === 'string' && fs.resolvedHash) ||
+      (typeof fs.requestedHash === 'string' && fs.requestedHash) ||
+      (typeof fs.hashHex === 'string' && fs.hashHex) ||
+      `fs:${fsId}`;
+    const ep = fsEntryPoint || DEFAULT_ENTRY_POINTS.fragment;
+    let sig = '';
+    for (let i = 0; i < remaps.length; i += 1) {
+      if (i > 0) sig += ',';
+      sig += `${remaps[i].psLocation}->${remaps[i].vsLocation}`;
+    }
+    const cacheKey = `${fsHash}|${ep}|${sig}`;
+
+    const cache = handler._interstageFsModules;
+    if (cache && cache.has(cacheKey)) {
+      const hit = cache.get(cacheKey);
+      cache.delete(cacheKey);
+      cache.set(cacheKey, hit);
+      if (handler.telemetry) {
+        handler.telemetry.interstageRemapCacheHits =
+          (handler.telemetry.interstageRemapCacheHits || 0) + 1;
+      }
+      return hit;
+    }
+
+    const fsCode = resolveFullWgslForInterstageRemap(processor, fs);
+    if (!fsCode) {
+      return fs.module;
+    }
+    const patched = wgslCompat.remapPsInputLocationsWgsl(fsCode, remaps, {
+      psEntryPoint: ep,
+      vsOutputs,
+    });
+    if (!patched || !patched.patched || typeof patched.psCode !== 'string') {
+      return fs.module;
+    }
+    if (typeof handler.device.createShaderModule !== 'function') {
+      return fs.module;
+    }
+    let remappedModule = null;
+    try {
+      remappedModule = handler.device.createShaderModule({
+        label: `${fsHash}:interstage-remap`,
+        code: patched.psCode,
+      });
+    } catch (_) {
+      return fs.module;
+    }
+    if (!remappedModule) {
+      return fs.module;
+    }
+    if (cache) {
+      cache.set(cacheKey, remappedModule);
+      while (cache.size > MAX_INTERSTAGE_FS_MODULES) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        cache.delete(oldestKey);
+      }
+    }
+    if (handler.telemetry) {
+      handler.telemetry.interstagePatchedPipelines =
+        (handler.telemetry.interstagePatchedPipelines || 0) + 1;
+      handler.telemetry.interstageLocationRemapFixes =
+        (handler.telemetry.interstageLocationRemapFixes || 0) +
+        (patched.locationRemapFixes || remaps.length);
+    }
+    return remappedModule;
   }
 
   // ---- Pure render pipeline state normalizers ----
@@ -728,6 +913,14 @@
       }
       fragmentModule = fs.module;
       resolvedFsEntryPoint = handler._resolveEntryPoint(fs, 'fragment');
+      fragmentModule = resolveInterstageRemappedFragmentModule(
+        handler,
+        vsId,
+        vs,
+        fsId,
+        fs,
+        resolvedFsEntryPoint
+      );
       if (Array.isArray(targets) && targets.length > 0) {
         const targetCount = targets.length;
         const sanitizedTargets = new Array(targetCount);

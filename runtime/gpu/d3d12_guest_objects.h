@@ -91,6 +91,7 @@
 #include "gpu/small_texture_pool.h"
 #include "gpu/stage_reflection.h"
 #include "gpu/state_bridge.h"
+#include "gpu/window_slot_tracker.h"
 #include "guest/com_bridge.h"
 #include "os/guest_window.h"
 #include "os/vmem.h"
@@ -1371,6 +1372,8 @@ private:
     // The storage_relocations_ entries with index_primed == false: with the ones a take reported, the
     // only storage ranges an indexed flush visits (as uniform_unprimed_).
     std::unordered_set<RelocatedStorage*> storage_unprimed_;
+    // #2154: translated-window slot index for relocated storage ranges (under storage_relocation_mutex_).
+    WindowSlotTracker<RelocatedStorage> storage_slot_tracker_;
     // Live homes by (buffer id << 32 | offset), for storage_homes_unmoved.
     std::unordered_map<uint64_t, std::map<RelocatedStorageKey, RelocatedStorage>::iterator> storage_home_index_;
     static uint64_t storage_home_key(uint32_t buffer_id, uint64_t offset) noexcept {
@@ -1421,6 +1424,8 @@ private:
     // The ia_relocations_ entries with index_primed == false: with the ones a take reported, the
     // only IA ranges an indexed flush visits (as uniform_unprimed_ / storage_unprimed_).
     std::unordered_set<RelocatedIa*> ia_unprimed_;
+    // #2154: translated-window slot index for relocated IA ranges (under ia_relocation_mutex_).
+    WindowSlotTracker<RelocatedIa> ia_slot_tracker_;
     uint64_t ia_relocation_bytes_ = 0;
     uint64_t ia_relocation_seq_ = 0;
     mutable std::mutex pack_mutex_;
@@ -1442,7 +1447,8 @@ private:
     uint64_t next_fake_va_ = kFakeGpuVaBase;
     std::mutex tracked_mutex_;
     std::vector<Resource*> tracked_;
-    os::guest_window::SlotIndex slot_index_;  // O36: window slot -> tracked buffers (under tracked_mutex_)
+    // O36 / #2154: translated-window slot -> tracked buffers (under tracked_mutex_).
+    WindowSlotTracker<Resource> tracked_slot_tracker_;
     // #1963: host pages -> tracked buffers (under tracked_mutex_) and relocated uniform ranges (under
     // relocation_mutex_), for native flushes driven by the OS write tracking (flush_cpu_buffers).
     HostPageIndex buffer_page_index_;
@@ -1456,10 +1462,14 @@ private:
     // The relocations_ entries with primed == false (under relocation_mutex_): with the ones a take
     // reported, the only uniform ranges an indexed flush visits.
     std::unordered_set<RelocatedUniform*> uniform_unprimed_;
+    // #2154: translated-window slot index for relocated uniform ranges (under relocation_mutex_).
+    WindowSlotTracker<RelocatedUniform> uniform_slot_tracker_;
     // Under flush_mutex_: the flush take's position, the flush sequence and whether the index is in use.
     os::WriteCursor flush_cursor_{};
     uint64_t flush_seq_ = 0;
     bool page_index_live_ = false;
+    bool window_index_live_ = false;
+    uint64_t window_index_alias_gen_ = 0;
     // Bumped when a flush begins and when it ends (odd while one runs; read without flush_mutex_):
     // relocate_storage_buffer reads a new range's bytes outside its lock and needs to know whether a
     // flush could have taken the write marks meanwhile.
@@ -1648,8 +1658,14 @@ private:
     struct AliasWindow {
         uint64_t gpu_base, cpu_base, size;
     };
+    static constexpr size_t kFastAliases = 16;
     mutable std::mutex alias_mutex_;
     std::vector<AliasWindow> aliases_;
+    // Lock-free read-mostly cache for append-only alias windows (<= kFastAliases entries);
+    // overflow (> kFastAliases) falls back to alias_mutex_.
+    std::array<AliasWindow, kFastAliases> fast_aliases_{};
+    std::atomic<size_t> fast_alias_count_{0};
+    std::atomic<uint64_t> alias_gen_{0};
     uint64_t alias_listener_ = 0;  // os::xmem_windows subscription (O27)
 };
 

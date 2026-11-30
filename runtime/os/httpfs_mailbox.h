@@ -74,16 +74,26 @@ static_assert(sizeof(HttpfsMailbox) == kHttpfsHeaderBytes + kHttpfsPayloadBytes,
 // FIFO (ticket) lock: waiters get the lock in arrival order. A thread that releases and at once
 // re-acquires it (a bulk reader looping over chunks) queues behind the threads already waiting,
 // where a plain mutex usually lets it barge in again and starve them.
+// Uncontended acquire/release is lock-free (single atomic ticket check); contended waiters sleep
+// on per-waiter condition variables so unlock wakes only the exact next ticket holder (no
+// thundering herd, zero heap allocations).
 class HttpfsFairMutex {
 public:
     void lock();
     void unlock();
 
 private:
+    struct WaiterNode;
+
+    void lock_slow(uint64_t ticket);
+    void unlock_slow(uint64_t next_ticket);
+
+    std::atomic<uint64_t> next_ticket_{0};
+    std::atomic<uint64_t> now_serving_{0};
+    std::atomic<uint32_t> waiters_{0};
     std::mutex mutex_;
-    std::condition_variable cv_;
-    uint64_t next_ticket_ = 0;
-    uint64_t now_serving_ = 0;
+    WaiterNode* head_ = nullptr;
+    WaiterNode* tail_ = nullptr;
 };
 
 // Host calls a client can forward requests to directly instead of staging them in a mailbox

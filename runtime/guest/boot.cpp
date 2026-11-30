@@ -1,6 +1,7 @@
 #include "guest/boot.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <atomic>
 #include <chrono>
@@ -462,6 +463,7 @@ struct BootState {
     std::unordered_map<uint64_t, uint64_t> pre_present_counts;  // guarded by `mutex`
     bool present_seen = false;                                  // guarded by `mutex`
     std::atomic<bool> present_seen_atomic{false};               // lock-free mirror of `present_seen`
+    std::atomic<uint64_t> present_count_atomic{0};              // lock-free mirror of `present_samples.total()`
     uint64_t present_import_seq = 0;
     uint64_t present_elapsed_ms = 0;
     gpu::PresentSampleRing present_samples;  // guarded by `mutex` (R40)
@@ -476,8 +478,26 @@ struct BootState {
         uint64_t first_import_seq = 0;  // import calls made before the first call
         size_t order = 0;
     };
+    static constexpr size_t kCallableChunkBits = 10;
+    static constexpr size_t kCallableChunkSize = size_t{1} << kCallableChunkBits;
+    static constexpr size_t kCallableChunkCount =
+        static_cast<size_t>(kMaxSyntheticTargets >> kCallableChunkBits);
+    struct CallableFastSlot {
+        std::atomic<const char*> name{nullptr};
+        std::atomic<uint64_t> calls{0};
+        uint64_t target = 0;
+        uint64_t first_import_seq = 0;
+        size_t order = 0;
+    };
+    struct CallableFastChunk {
+        std::array<CallableFastSlot, kCallableChunkSize> slots{};
+    };
     std::mutex callable_mutex;
-    std::unordered_map<uint64_t, CallableCalls> callable_calls;  // synthetic target -> calls
+    std::array<std::atomic<CallableFastChunk*>, kCallableChunkCount> callable_chunks{};
+    std::vector<std::unique_ptr<CallableFastChunk>> callable_chunk_storage;  // guarded by callable_mutex
+    std::vector<CallableFastSlot*> callable_fast_list;                       // guarded by callable_mutex
+    size_t callable_next_order = 0;                                          // guarded by callable_mutex
+    std::unordered_map<uint64_t, CallableCalls> callable_calls;  // fallback for non-aligned targets
     size_t trace_limit = 0;
     bool trace_truncated = false;
     std::unordered_map<const GuestThreadContext*, RecentImport> thread_last;  // guarded by `mutex`
@@ -562,10 +582,14 @@ struct ThreadLocalObserver {
 
     void flush_indirect_targets() noexcept {
         if (indirect_log && indirect_targets.has_pending()) {
+#if PG6_BOOT_HAS_EXCEPTIONS
             try {
                 indirect_log->merge(indirect_targets.take_pending());
             } catch (...) {
             }
+#else
+            indirect_log->merge(indirect_targets.take_pending());
+#endif
         }
     }
 
@@ -1690,19 +1714,31 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
         }
     }
     if (synthetic) {
-        // Fast O(1) lookup for statically bound IAT slots; only fall back to describe_synthetic
-        // once for host callables or dynamically bound slots.
+        // Fast O(1) lookup for statically bound IAT slots and already-seen host callables; only
+        // fall back to describe_synthetic on first call of a host callable or a dynamically bound
+        // import slot.
         long index = -1;
         SyntheticTarget info;
         bool has_info = false;
+        bool counted_fast_callable = false;
         const uint64_t synth_off = target - kSyntheticBase;
-        if ((synth_off & (kSyntheticStride - 1)) == 0) {
-            const size_t synth_idx = static_cast<size_t>(synth_off / kSyntheticStride);
-            if (synth_idx < b.synthetic_to_import.size()) {
-                index = b.synthetic_to_import[synth_idx];
+        const bool synth_aligned = (synth_off & (kSyntheticStride - 1)) == 0;
+        const size_t synth_idx = synth_aligned ? static_cast<size_t>(synth_off / kSyntheticStride) : SIZE_MAX;
+        if (synth_aligned && synth_idx < b.synthetic_to_import.size()) {
+            index = b.synthetic_to_import[synth_idx];
+        }
+        if (index < 0 && synth_aligned && synth_idx < kMaxSyntheticTargets) {
+            BootState::CallableFastChunk* chunk =
+                b.callable_chunks[synth_idx >> BootState::kCallableChunkBits].load(std::memory_order_acquire);
+            if (chunk != nullptr) {
+                BootState::CallableFastSlot& slot = chunk->slots[synth_idx & (BootState::kCallableChunkSize - 1)];
+                if (slot.name.load(std::memory_order_acquire) != nullptr) {
+                    slot.calls.fetch_add(1, std::memory_order_relaxed);
+                    counted_fast_callable = true;
+                }
             }
         }
-        if (index < 0 && describe_synthetic(target, &info)) {
+        if (!counted_fast_callable && index < 0 && describe_synthetic(target, &info)) {
             has_info = true;
             if (info.is_import) {
                 index = find_import(info.image_base, info.slot_rva);
@@ -1777,21 +1813,42 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
             if (first_call_milestone != nullptr) {
                 milestone(first_call_milestone, "first %s (import call #%" PRIu64 ")", imp.symbol, seq);
             }
-        } else if (has_info && !info.is_import && info.name != nullptr) {
-            // Host callables handed out by GetProcAddress / providers (QueryApiImpl, ...).
+        } else if (!counted_fast_callable && has_info && !info.is_import && info.name != nullptr) {
+            // Host callables handed out by GetProcAddress / providers (QueryApiImpl, COM slots).
+            // Register once into the lock-free 2-level table so every subsequent call is a single
+            // relaxed atomic increment with zero mutex contention or hash lookups.
             bool inserted = false;
             {
-                // Per-callable call counts with the import-call number of the first call
-                // (COM methods: D3D12 / xgameruntime milestones and slot statistics).
                 std::lock_guard<std::mutex> lock(b.callable_mutex);
-                auto [it, ins] = b.callable_calls.try_emplace(target);
-                inserted = ins;
-                if (inserted) {
-                    it->second.name = info.name;
-                    it->second.first_import_seq = b.import_calls.load(std::memory_order_relaxed);
-                    it->second.order = b.callable_calls.size();
+                if (synth_aligned && synth_idx < kMaxSyntheticTargets) {
+                    const size_t ci = synth_idx >> BootState::kCallableChunkBits;
+                    BootState::CallableFastChunk* chunk = b.callable_chunks[ci].load(std::memory_order_relaxed);
+                    if (chunk == nullptr) {
+                        auto owned = std::make_unique<BootState::CallableFastChunk>();
+                        chunk = owned.get();
+                        b.callable_chunk_storage.push_back(std::move(owned));
+                        b.callable_chunks[ci].store(chunk, std::memory_order_release);
+                    }
+                    BootState::CallableFastSlot& slot = chunk->slots[synth_idx & (BootState::kCallableChunkSize - 1)];
+                    if (slot.name.load(std::memory_order_relaxed) == nullptr) {
+                        slot.target = target;
+                        slot.first_import_seq = b.import_calls.load(std::memory_order_relaxed);
+                        slot.order = ++b.callable_next_order;
+                        b.callable_fast_list.push_back(&slot);
+                        slot.name.store(info.name, std::memory_order_release);
+                        inserted = true;
+                    }
+                    slot.calls.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    auto [it, ins] = b.callable_calls.try_emplace(target);
+                    inserted = ins;
+                    if (inserted) {
+                        it->second.name = info.name;
+                        it->second.first_import_seq = b.import_calls.load(std::memory_order_relaxed);
+                        it->second.order = ++b.callable_next_order;
+                    }
+                    ++it->second.calls;
                 }
-                ++it->second.calls;
             }
             if (inserted) {
                 for (const TimelineApi& api : kTimelineApis) {
@@ -2833,7 +2890,18 @@ std::string build_report() {
         std::vector<std::pair<uint64_t, BootState::CallableCalls>> rows;
         {
             std::lock_guard<std::mutex> lock(b.callable_mutex);
-            rows.assign(b.callable_calls.begin(), b.callable_calls.end());
+            rows.reserve(b.callable_fast_list.size() + b.callable_calls.size());
+            for (const BootState::CallableFastSlot* slot : b.callable_fast_list) {
+                rows.emplace_back(slot->target, BootState::CallableCalls{
+                                                    slot->name.load(std::memory_order_acquire),
+                                                    slot->calls.load(std::memory_order_relaxed),
+                                                    slot->first_import_seq,
+                                                    slot->order,
+                                                });
+            }
+            for (const auto& entry : b.callable_calls) {
+                rows.push_back(entry);
+            }
         }
         std::sort(rows.begin(), rows.end(),
                   [](const auto& a, const auto& c) { return a.second.order < c.second.order; });
@@ -2957,10 +3025,10 @@ std::string build_report() {
         std::lock_guard<std::mutex> lock(b.mutex);
         o += "  \"first_calls\": [";
         for (size_t k = 0; k < b.first_calls.size(); ++k) {
-            const FirstCall& f = b.first_calls[k];
-            o += (k == 0 ? "" : ", ") + std::string("{\"name\": ") + json_string(f.name) +
-                 ", \"import_seq\": " + std::to_string(f.seq) + ", \"elapsed_ms\": " +
-                 std::to_string(f.elapsed_ms) + ", \"thread\": " + std::to_string(f.thread) + "}";
+            const FirstCall& fc = b.first_calls[k];
+            o += (k == 0 ? "" : ", ") + std::string("{\"name\": ") + json_string(fc.name) +
+                 ", \"import_seq\": " + std::to_string(fc.seq) + ", \"elapsed_ms\": " +
+                 std::to_string(fc.elapsed_ms) + ", \"thread\": " + std::to_string(fc.thread) + "}";
         }
         o += "],\n  \"threads\": [";
         std::unordered_map<const GuestThreadContext*, RecentImport> merged_thread_last = b.thread_last;
@@ -3006,7 +3074,7 @@ std::string build_report() {
             scan_backtrace(scan, s.gpr[GuestReg::Rsp], t);
             if (drain_base_ok) {
                 std::vector<uint64_t> fns;
-                for (const auto& f : scan.frames) fns.push_back(f.function);
+                for (const auto& fr : scan.frames) fns.push_back(fr.function);
                 if (thread_in_drain(s.rip, fns, drain_base + (kDrainFunctionVa - kDrainLinkBase))) {
                     drain_threads.push_back(t->thread_id);
                 }
@@ -3442,8 +3510,8 @@ std::string build_summary() {
         }
         if (!b.first_calls.empty()) {
             s += "  first calls:";
-            for (const FirstCall& f : b.first_calls) {
-                std::snprintf(line, sizeof(line), " %s@#%" PRIu64, f.name.c_str(), f.seq);
+            for (const FirstCall& fc : b.first_calls) {
+                std::snprintf(line, sizeof(line), " %s@#%" PRIu64, fc.name.c_str(), fc.seq);
                 s += line;
             }
             s += "\n";
@@ -4049,14 +4117,25 @@ bool guest_address_space(uint64_t* guest_base, uint64_t* space_base, uint64_t* s
 
 namespace {
 
+size_t find_quoted_key(std::string_view json, std::string_view key, size_t from = 0) {
+    char stack_buf[64];
+    if (key.size() + 2 <= sizeof(stack_buf)) {
+        stack_buf[0] = '"';
+        std::memcpy(stack_buf + 1, key.data(), key.size());
+        stack_buf[key.size() + 1] = '"';
+        return json.find(std::string_view(stack_buf, key.size() + 2), from);
+    }
+    const std::string quoted = "\"" + std::string(key) + "\"";
+    return json.find(quoted, from);
+}
+
 // The value after `"key":` in a flat JSON object; empty if absent.
 std::string_view json_value(std::string_view json, std::string_view key) {
-    const std::string quoted = "\"" + std::string(key) + "\"";
-    size_t at = json.find(quoted);
+    size_t at = find_quoted_key(json, key);
     if (at == std::string_view::npos) {
         return {};
     }
-    at = json.find(':', at + quoted.size());
+    at = json.find(':', at + key.size() + 2);
     if (at == std::string_view::npos) {
         return {};
     }
@@ -4104,19 +4183,19 @@ bool json_uint32(std::string_view json, std::string_view key, uint32_t& out) {
 }
 
 bool json_string(std::string_view json, std::string_view key, std::string& out) {
-    const std::string quoted = "\"" + std::string(key) + "\"";
+    const size_t quoted_len = key.size() + 2;
     size_t search_from = 0;
     while (search_from < json.size()) {
-        const size_t key_pos = json.find(quoted, search_from);
+        const size_t key_pos = find_quoted_key(json, key, search_from);
         if (key_pos == std::string_view::npos) {
             return false;
         }
-        size_t at = key_pos + quoted.size();
+        size_t at = key_pos + quoted_len;
         while (at < json.size() && (json[at] == ' ' || json[at] == '\t' || json[at] == '\n' || json[at] == '\r')) {
             ++at;
         }
         if (at >= json.size() || json[at] != ':') {
-            search_from = key_pos + quoted.size();
+            search_from = key_pos + quoted_len;
             continue;
         }
         ++at;
@@ -4379,6 +4458,7 @@ static void record_present() {
         BootState& b = boot();
         std::lock_guard<std::mutex> lock(b.mutex);
         b.present_samples.record(elapsed_ms(), draws, resources);
+        b.present_count_atomic.store(b.present_samples.total(), std::memory_order_release);
         if (b.last_present_us >= 0 && now_us >= b.last_present_us) {
             b.frame_times.add(static_cast<uint64_t>(now_us - b.last_present_us), b.present_samples.last().draws, gap,
                               elapsed_ms());
@@ -4396,13 +4476,14 @@ static void record_present() {
 uint64_t boot_elapsed_ms() { return elapsed_ms(); }
 
 uint64_t boot_present_count() {
-    BootState& b = boot();
-    std::lock_guard<std::mutex> lock(b.mutex);
-    return b.present_samples.total();
+    return boot().present_count_atomic.load(std::memory_order_relaxed);
 }
 
 void mark_first_present() {
     BootState& b = boot();
+    if (b.present_seen_atomic.load(std::memory_order_acquire)) {
+        return;
+    }
     uint64_t seq = 0;
     {
         std::lock_guard<std::mutex> lock(b.mutex);
@@ -4565,6 +4646,7 @@ void reset_boot() {
     b.present_import_seq = 0;
     b.present_elapsed_ms = 0;
     b.present_samples.clear();
+    b.present_count_atomic.store(0, std::memory_order_release);
     b.frame_times.clear();
     b.frame_breakdown.clear();
     gpu::d3d12_guest::set_current_gpu_phase(0);
@@ -4574,6 +4656,14 @@ void reset_boot() {
     {
         std::lock_guard<std::mutex> lock(b.callable_mutex);
         b.callable_calls.clear();
+        b.callable_fast_list.clear();
+        b.callable_next_order = 0;
+        for (auto& chunk_ptr : b.callable_chunks) {
+            if (chunk_ptr.load(std::memory_order_relaxed) != nullptr) {
+                chunk_ptr.store(nullptr, std::memory_order_release);
+            }
+        }
+        b.callable_chunk_storage.clear();
     }
     b.trace_limit = 0;
     b.trace_truncated = false;
