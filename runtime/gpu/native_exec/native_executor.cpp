@@ -57,6 +57,7 @@
 #include "gpu/native_exec/interstage_compat.h"
 #include "gpu/native_exec/inflight_model.h"
 #include "gpu/native_exec/time_split_model.h"
+#include "gpu/native_exec/pass_gap_model.h"
 #include "gpu/native_exec/layout_limit_model.h"
 #include "gpu/native_exec/layout_model.h"
 #include "gpu/native_exec/m1_model.h"
@@ -9520,7 +9521,10 @@ struct NativeExecutor::Impl {
             occ_seg_close();
             const bool ended = rpass || cpass;
             if (rpass) {
+                const uint64_t t0 = now_ns();
                 rpass.End();
+                s.stats.rpass_end_ns += now_ns() - t0;
+                ++s.stats.rpass_ends;
                 rpass = nullptr;
                 proxies_out();
             }
@@ -9528,7 +9532,11 @@ struct NativeExecutor::Impl {
             reset_render_pass_state();
             reset_compute_pass_state();
             note_pass_timing(false, 0);
-            if (ended) cut();
+            if (ended) {
+                const uint64_t t0 = now_ns();
+                cut();
+                s.stats.pass_cut_ns += now_ns() - t0;
+            }
             if (!input_caps.empty()) s.inputs_copy(*this);
             proxies.clear();
             proxy_reload = false;
@@ -9687,9 +9695,13 @@ struct NativeExecutor::Impl {
             frame_passes.push_back(pt);
         }
         if (!options.dump_targets_at.empty()) dump_note_pass(b);
+        const uint64_t t_end = now_ns();
         e.end_active();
+        const uint64_t t_twins = now_ns();
         if (!options.dump_targets_at.empty()) dump_note_run_end(e.enc);
         refresh_depth_twins(e.enc, &e);
+        stats.begin_pass_split_ns[0] += t_twins - t_end;
+        stats.begin_pass_split_ns[1] += now_ns() - t_twins;
         for (uint32_t i = 0; i < b.color_count; ++i) {  // a norm16 color target: its float twin goes stale
             auto cit = b.colors[i].swapchain ? textures.end() : textures.find(b.colors[i].texture_id);
             if (cit != textures.end() && cit->second.norm_twin.tex) ++cit->second.depth_gen;
@@ -9824,7 +9836,9 @@ struct NativeExecutor::Impl {
         if (!occ_pool && probe_on()) ensure_occlusion_pool();
         rp.occlusionQuerySet = occ_pool;  // guest occlusion queries count this pass's draws (occ_before_draw)
         e.reset_render_pass_state();
+        const uint64_t t_begin = now_ns();
         e.rpass = e.enc.BeginRenderPass(&rp);
+        stats.begin_pass_split_ns[2] += now_ns() - t_begin;
         e.render_pass_opened = true;
         e.explicit_pass = true;
         e.set_continuation(colors.data(), b.color_count, rp.depthStencilAttachment);
@@ -9967,7 +9981,48 @@ struct NativeExecutor::Impl {
         return {base.variants.emplace(key, std::move(v)).first->second.get(), false};
     }
 
+    // The pass_gap census (pass_gap_model.h): explicit passes by what separates and fills them.
+    PassGapCensus pass_census;
+    void census_note(const Encoder& e, const PassCmd& cmd) {
+        if (const auto* bp = std::get_if<BeginPassBox>(&cmd)) {
+            const BeginPassCmd& b = **bp;
+            PassSig sig;
+            sig.color_count = std::min<uint32_t>(b.color_count, 8);
+            for (uint32_t i = 0; i < sig.color_count; ++i) {
+                const ColorAtt& c = b.colors[i];
+                sig.colors[i] = {c.texture_id, c.base_mip, c.base_layer, c.fmt, c.swapchain};
+                if (c.texture_id == 0 && !c.swapchain) continue;
+                sig.any_clear |= c.load == LoadOp::Clear;
+                sig.any_discard |= c.store == StoreOp::Discard;
+            }
+            if (b.has_ds && b.ds.texture_id != 0) {
+                const GpuRenderPassDepthStencilAttachment& d = b.ds;
+                sig.ds = {d.texture_id, d.view.base_mip_level, d.view.base_array_layer, b.ds_fmt, false};
+                sig.depth_read_only = d.depth_read_only != 0;
+                sig.stencil_read_only = d.stencil_read_only != 0;
+                sig.any_clear |= (!d.depth_read_only && d.depth_load_op == 2) || (!d.stencil_read_only && d.stencil_load_op == 2);
+                sig.any_discard |= (!d.depth_read_only && d.depth_store_op == 2) || (!d.stencil_read_only && d.stencil_store_op == 2);
+            }
+            pass_census.begin(sig, e.serial);
+        } else if (std::get_if<EndPassCmd>(&cmd)) {
+            pass_census.end(e.serial);
+        } else if (std::get_if<DrawCmd>(&cmd) || std::get_if<DrawIndexedCmd>(&cmd)) {
+            pass_census.draw();
+        } else if (const auto* ic = std::get_if<IndirectCmd>(&cmd)) {
+            if (ic->kind == 2) pass_census.compute();
+            else pass_census.draw();
+        } else if (std::get_if<SetPipelineCmd>(&cmd)) {
+            pass_census.render_state();
+        } else if (std::get_if<SetComputePipelineCmd>(&cmd) || std::get_if<DispatchCmd>(&cmd)) {
+            pass_census.compute();
+        } else if (std::get_if<ReadbackCmd>(&cmd) || std::get_if<CopyTextureCmd>(&cmd) ||
+                   std::get_if<ResolveQueryCmd>(&cmd)) {
+            pass_census.copy();
+        }
+    }
+
     void run_cmd(Encoder& e, const PassCmd& cmd) {
+        census_note(e, cmd);
         const uint64_t t0 = now_ns();
         run_cmd_body(e, cmd);
         const size_t k = cmd.index();
@@ -14157,6 +14212,20 @@ std::string NativeExecutor::stats_json() const {
     num("ns_flush_encode", st.ns_flush_encode);
     num("ns_flush_submit", st.ns_flush_submit);
     num("ns_flush_collect", st.ns_flush_collect);
+    j += "\"pass_gaps\": {";
+    for (size_t i = 0; i < impl_->pass_census.gaps.size(); ++i)
+        j += (i ? ", \"" : "\"") + std::string(kPassGapNames[i]) + "\": " + std::to_string(impl_->pass_census.gaps[i]);
+    j += "}, \"pass_bodies\": {";
+    for (size_t i = 0; i < impl_->pass_census.bodies.size(); ++i)
+        j += (i ? ", \"" : "\"") + std::string(kPassBodyNames[i]) + "\": " + std::to_string(impl_->pass_census.bodies[i]);
+    j += "}, ";
+    num("pass_compute_inside", impl_->pass_census.compute_inside);
+    num("begin_pass_end_active_ns", st.begin_pass_split_ns[0]);
+    num("begin_pass_twins_ns", st.begin_pass_split_ns[1]);
+    num("begin_pass_dawn_ns", st.begin_pass_split_ns[2]);
+    num("rpass_end_ns", st.rpass_end_ns);
+    num("rpass_ends", st.rpass_ends);
+    num("pass_cut_ns", st.pass_cut_ns);
     j += "\"pass_cmd_ns\": {";
     for (size_t i = 0, n = 0; i < kPassCmdKinds; ++i) {
         if (!st.pass_cmd_count[i]) continue;

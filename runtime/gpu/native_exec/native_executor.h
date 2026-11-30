@@ -569,6 +569,10 @@ struct ExecutorStats {
     // run_cmd's wall time and count by recorded command kind (both encode paths: early flush and Present).
     std::array<uint64_t, kPassCmdKinds> pass_cmd_ns{};
     std::array<uint64_t, kPassCmdKinds> pass_cmd_count{};
+    // begin_pass's parts (end_active of the open pass, depth / norm twin refresh, Dawn's BeginRenderPass), Dawn's
+    // RenderPassEncoder::End over every render pass end (and their count), and the split / budget cut after a pass.
+    std::array<uint64_t, 3> begin_pass_split_ns{};
+    uint64_t rpass_end_ns = 0, rpass_ends = 0, pass_cut_ns = 0;
     // Persistent blob cache (blob_cache.h; a snapshot taken when stats() is read).
     bool blob_cache_enabled = false;
     std::string blob_cache_dir;

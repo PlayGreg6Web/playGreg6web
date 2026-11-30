@@ -28,6 +28,7 @@
 #include "gpu/gpu_time.h"
 #include "gpu/native_exec/inflight_model.h"
 #include "gpu/native_exec/time_split_model.h"
+#include "gpu/native_exec/pass_gap_model.h"
 #include "gpu/native_exec/layout_limit_model.h"
 #include "gpu/native_exec/layout_model.h"
 #include "gpu/native_exec/m1_model.h"
@@ -2123,6 +2124,59 @@ void test_inflight_sub_pipes() {
 // Per-submit GPU-busy time: a submit queued behind a running one is charged only from the previous
 // completion, so a long submit does not make the ones behind it look long too.
 // --gpu-time-per-dispatch: when a pass is split, and that the pass-level timestamps then land on single shaders.
+void test_pass_gap() {
+    using G = PassGap;
+    using B = PassBody;
+    PassSig a;
+    a.color_count = 1;
+    a.colors[0] = {7, 0, 0, 1, false};
+    a.ds = {9, 0, 0, 2, false};
+    PassSig a_clear = a;
+    a_clear.any_clear = true;
+    PassSig b = a;
+    b.colors[0].texture_id = 8;
+    PassGapCensus c;
+    CHECK(c.begin(a_clear, 1) == G::First);
+    c.end(1);  // no draw, clears: a clear-only pass
+    CHECK(c.begin(a, 1) == G::Mergeable);
+    c.draw();
+    c.end(1);
+    c.render_state();  // a pipeline outside a pass is not state-only
+    CHECK(c.begin(a, 1) == G::ImplicitRender);
+    c.end(1);  // no draw, no clear: a no-op
+    CHECK(c.begin(a_clear, 1) == G::SameClear);
+    c.end(1);
+    CHECK(c.begin(b, 1) == G::AttachmentChange);
+    c.draw();
+    c.compute();  // a dispatch inside the pass breaks it, but is no gap
+    c.end(1);
+    c.compute();
+    c.copy();  // the copy wins over the compute
+    CHECK(c.begin(a, 1) == G::Copy);
+    c.end(1);
+    c.compute();
+    CHECK(c.begin(a, 1) == G::Compute);
+    c.end(1);
+    CHECK(c.begin(a, 2) == G::EncoderBreak);
+    c.draw();
+    c.end(2);
+    PassSig ro = a;  // a read-only depth is another attachment state
+    ro.depth_read_only = true;
+    CHECK(c.begin(ro, 2) == G::AttachmentChange);
+    CHECK(c.begin(ro, 2) == G::Mergeable);  // a begin with no end closes the open pass first
+    c.end(2);
+    c.end(2);  // an end without a pass is ignored
+    CHECK(c.gaps[size_t(G::Mergeable)] == 2 && c.gaps[size_t(G::SameClear)] == 1);
+    CHECK(c.gaps[size_t(G::AttachmentChange)] == 2 && c.gaps[size_t(G::First)] == 1);
+    CHECK(c.bodies[size_t(B::Draws)] == 3 && c.bodies[size_t(B::EmptyClear)] == 2);
+    CHECK(c.bodies[size_t(B::EmptyNoop)] == 5 && c.compute_inside == 1);
+    PassSig disc = a;
+    disc.any_discard = true;
+    c.begin(disc, 3);
+    c.end(3);
+    CHECK(c.bodies[size_t(B::EmptyDiscard)] == 1);
+}
+
 void test_time_split() {
     TimeSplitPass none;  // no open pass: the next op opens a fresh timed pass itself
     CHECK(!time_split_wanted(true, true, none, true, 0xa));
@@ -2988,6 +3042,7 @@ int main() {
     test_inflight_sub_pipes();
     test_submit_gpu_times();
     test_time_split();
+    test_pass_gap();
     test_inline_wgsl_signature();
     test_dispatch_watch();
     test_adapter_model();
