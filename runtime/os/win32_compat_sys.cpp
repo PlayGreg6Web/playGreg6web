@@ -652,6 +652,7 @@ void pg6_win32_sleep(uint32_t milliseconds) {
     const auto t0 = std::chrono::steady_clock::now();
     playgta6::os::host_sleep::sleep_for(requested);
     playgta6::os::host_sleep::record_guest_sleep(requested, std::chrono::steady_clock::now() - t0);
+    playgta6::os::win32::wait_profile_sleep(milliseconds, t0);
 }
 
 int32_t pg6_win32_initialize_critical_section_and_spin_count(Pg6CriticalSection* critical_section,
