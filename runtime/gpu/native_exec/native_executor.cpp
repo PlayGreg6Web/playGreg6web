@@ -5570,11 +5570,14 @@ struct NativeExecutor::Impl {
         return *e.group0_cache;
     }
 
-    const std::vector<std::vector<WgslBinding>>& groups_of(const ShaderEntry& e) {
+    // `counted` false: the layout-limit diagnosis (note_layout_fit) parses an auto-layout pipeline's WGSL,
+    // which nothing else needs there; the time is kept, the scan count (a measure of the pipeline path) is not.
+    const std::vector<std::vector<WgslBinding>>& groups_of(const ShaderEntry& e, bool counted = true) {
         if (!e.groups_cache) {
             const uint64_t t0 = now_ns();
             e.groups_cache = parse_wgsl_group_bindings(code_of(e));
-            note_scan(now_ns() - t0);
+            if (counted) note_scan(now_ns() - t0);
+            else stats.shader_scan_ns += now_ns() - t0;
         }
         return *e.groups_cache;
     }
@@ -7031,7 +7034,8 @@ struct NativeExecutor::Impl {
         auto_meta.gen = ++pipeline_gen_counter;
         FitDummies fit;
         wgpu::PipelineLayout fitted_pl;
-        note_layout_fit(false, vs, fs, pl, {{kFitVertex, &groups_of(vs)}, {kFitFragment, fs ? &groups_of(*fs) : nullptr}});
+        note_layout_fit(false, vs, fs, pl,
+                        {{kFitVertex, &groups_of(vs, !auto_layout)}, {kFitFragment, fs ? &groups_of(*fs, !auto_layout) : nullptr}});
         if (!auto_layout) {
             const std::vector<FitStage> st = {{kFitVertex, &groups_of(vs)}, {kFitFragment, fs ? &groups_of(*fs) : nullptr}};
             fitted_pl = fit_pipeline_layout(
@@ -7497,7 +7501,7 @@ struct NativeExecutor::Impl {
         wgpu::ComputePipelineDescriptor cd{};
         FitDummies fit;
         wgpu::PipelineLayout fitted_pl;
-        note_layout_fit(true, cs, nullptr, pl, {{kFitCompute, &groups_of(cs)}});
+        note_layout_fit(true, cs, nullptr, pl, {{kFitCompute, &groups_of(cs, !auto_layout)}});
         if (!auto_layout) fitted_pl = fit_pipeline_layout(*pl, {{kFitCompute, &groups_of(cs)}}, auto_meta, group0_of(cs), &fit);
         wgpu::PipelineLayout reflected_pl;
         if (!fitted_pl && auto_meta.remap && reflection.shader_count() != 0) {

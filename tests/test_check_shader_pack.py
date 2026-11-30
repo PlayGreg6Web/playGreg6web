@@ -14,8 +14,8 @@ import check_shader_pack as csp  # noqa: E402
 import inspect_wgsl_pack as wgpk  # noqa: E402
 
 GOOD = "@compute @workgroup_size(1) fn main() { var x: u32 = 1u; x = x << 2u; }"
-BAD_UNRESOLVED = "@compute @workgroup_size(1) fn main() { var x: u32 = 1u; x = x << tmp7; }"
-BAD_UNRESOLVED_OTHER = BAD_UNRESOLVED.replace("tmp7", "tmp42")
+BAD_UNRESOLVED = "@compute @workgroup_size(1) fn main() { var x: u32 = 1u; x = x << ident_7; }"
+BAD_UNRESOLVED_OTHER = BAD_UNRESOLVED.replace("ident_7", "ident_42")
 BAD_SYNTAX = "@compute @workgroup_size(1) fn main( { }"
 # Calls a runtime-owned RT helper without defining it: the runtime prepends the prelude at load time (a boot never sees
 # this as undefined), so the gate must not report it. The same module with a typo'd helper must still fail.
@@ -65,8 +65,8 @@ class CheckShaderPackTests(unittest.TestCase):
             self.assertEqual(len(c["samples"]), 1)
             self.assertRegex(c["samples"][0], r"^0x[0-9a-f]{16}$")
         dump = json.dumps(rep)
-        self.assertNotIn("tmp7", dump)
-        self.assertNotIn("tmp42", dump)
+        self.assertNotIn("ident_7", dump)
+        self.assertNotIn("ident_42", dump)
 
     def test_runtime_rt_helpers_are_not_reported_undefined(self):
         code, rep = self.run_check([(1, COMPUTE, CALLS_RT_HELPER)])
