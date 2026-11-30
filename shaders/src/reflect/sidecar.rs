@@ -540,7 +540,10 @@ impl StageReflectionSidecar {
                             break;
                         }
                         SidecarBindingSource::Unresolved {
-                            reason: options.unresolved_reason.clone(),
+                            reason: b
+                                .unresolved_reason
+                                .map(str::to_string)
+                                .or_else(|| options.unresolved_reason.clone()),
                         }
                     }
                 };

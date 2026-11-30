@@ -2525,6 +2525,7 @@ fn s68_validate_emitted_bindings_and_alloc_group_binding_invariants() {
         min_binding_size_bytes: Some(32),
         highest_vec4_offset: Some(1),
         source: None,
+        unresolved_reason: None,
     };
     assert!(validate_emitted_bindings(std::slice::from_ref(&good_cbv), ShaderStage::Vertex).is_ok());
 
@@ -2564,6 +2565,7 @@ fn s68_validate_emitted_bindings_and_alloc_group_binding_invariants() {
         min_binding_size_bytes: None,
         highest_vec4_offset: None,
         source: None,
+        unresolved_reason: None,
     };
     assert!(validate_emitted_bindings(std::slice::from_ref(&uav_buf), ShaderStage::Compute).is_ok());
     assert!(validate_emitted_bindings(&[uav_buf], ShaderStage::Vertex).is_err());

@@ -19,6 +19,37 @@ use super::origin_lattice::*;
 use super::types::{
     CbvDwordSource, CbvIndexedHeapSource, CbvRefSource, LaneIndexedHeapSource, WgslBindingSource,
 };
+use super::unresolved_reason::{
+    UnresolvedReason, classify_unresolved_descriptor, join_unresolved_reason,
+};
+
+#[inline]
+fn operand_reason(state: &OriginState, src: u8) -> UnresolvedReason {
+    if src <= MAX_TRACKED_SGPR {
+        state.sgpr_reason(src)
+    } else {
+        UnresolvedReason::UnwrittenSgpr
+    }
+}
+
+#[inline]
+fn salu_unknown_reason(
+    state: &OriginState,
+    src0: u8,
+    src1: Option<u8>,
+    default_reason: UnresolvedReason,
+) -> UnresolvedReason {
+    let r0 = operand_reason(state, src0);
+    let r = match src1 {
+        Some(s1) => join_unresolved_reason(r0, operand_reason(state, s1)),
+        None => r0,
+    };
+    if r.is_specific() && r != UnresolvedReason::SystemOrUnmappedSgpr {
+        r
+    } else {
+        default_reason
+    }
+}
 
 #[inline]
 const fn tighten_bound(a: u8, b: u8) -> u8 {
@@ -223,12 +254,50 @@ pub(super) fn step_origin_state(
                     }
                 }
             }
+            if *op == 0x21 && stage != ShaderStage::Vertex {
+                state.has_seen_shader_call = true;
+            }
+            if *sdst == 124 && !matches!(*op, 0x20 | 0x22) {
+                state.m0_const = match *op {
+                    0x03 => resolve_const_u32(*ssrc0, *literal, &state.origins),
+                    0x07 => resolve_const_u32(*ssrc0, *literal, &state.origins).map(|v| !v),
+                    0x0B => resolve_const_u32(*ssrc0, *literal, &state.origins)
+                        .map(u32::reverse_bits),
+                    0x19 => resolve_const_u32(*ssrc0, *literal, &state.origins)
+                        .map(|v| i32::from(v as i8) as u32),
+                    0x1A => resolve_const_u32(*ssrc0, *literal, &state.origins)
+                        .map(|v| i32::from(v as i16) as u32),
+                    0x34 => resolve_const_u32(*ssrc0, *literal, &state.origins)
+                        .map(|v| (v as i32).wrapping_abs() as u32),
+                    _ => None,
+                };
+            }
             if sop1_writes_pair(*op) {
                 if *sdst <= MAX_TRACKED_SGPR_PAIR {
+                    let prev_lo_r = state.sgpr_reason(*sdst);
+                    let prev_hi_r = state.sgpr_reason(sdst.saturating_add(1));
+                    let src_lo_r = operand_reason(state, *ssrc0);
+                    let src_hi_r = if *ssrc0 <= MAX_TRACKED_SGPR_PAIR {
+                        operand_reason(state, ssrc0.saturating_add(1))
+                    } else {
+                        UnresolvedReason::UnwrittenSgpr
+                    };
                     let (new_lo, new_hi) = match *op {
                         0x04 => {
                             // s_mov_b64
                             resolve_src_pair_origins(*ssrc0, *literal, inst_idx, &state.origins)
+                        }
+                        0x2F => {
+                            // s_movrels_b64: relative SGPR pair copy `s[ssrc0 + m0 .. +1]`
+                            if let Some(m0) = state.m0_const
+                                && let Some(base) =
+                                    u32::from(*ssrc0).checked_add(m0).and_then(|v| u8::try_from(v).ok())
+                                && base <= MAX_TRACKED_SGPR_PAIR
+                            {
+                                resolve_src_pair_origins(base, None, inst_idx, &state.origins)
+                            } else {
+                                (SgprOrigin::Unknown, SgprOrigin::Unknown)
+                            }
                         }
                         0x06 => {
                             // s_cmov_b64
@@ -368,22 +437,74 @@ pub(super) fn step_origin_state(
                         }
                         _ => (SgprOrigin::Unknown, SgprOrigin::Unknown),
                     };
-                    state.set_sgpr_origin(*sdst, new_lo);
+                    let (lo_reason, hi_reason) = match *op {
+                        0x04 => (src_lo_r, src_hi_r),
+                        0x06 => (
+                            if matches!(new_lo, SgprOrigin::DivergentDesc { .. }) {
+                                UnresolvedReason::CfgJoinConflict
+                            } else {
+                                join_unresolved_reason(prev_lo_r, src_lo_r)
+                            },
+                            if matches!(new_hi, SgprOrigin::DivergentDesc { .. }) {
+                                UnresolvedReason::CfgJoinConflict
+                            } else {
+                                join_unresolved_reason(prev_hi_r, src_hi_r)
+                            },
+                        ),
+                        0x21 => (
+                            UnresolvedReason::ShaderCallClobber,
+                            UnresolvedReason::ShaderCallClobber,
+                        ),
+                        _ => (
+                            salu_unknown_reason(
+                                state,
+                                *ssrc0,
+                                None,
+                                UnresolvedReason::UnsupportedSaluOp,
+                            ),
+                            salu_unknown_reason(
+                                state,
+                                ssrc0.saturating_add(1),
+                                None,
+                                UnresolvedReason::UnsupportedSaluOp,
+                            ),
+                        ),
+                    };
+                    state.set_sgpr_origin_with_reason(*sdst, new_lo, lo_reason);
                     if let Some(hi_reg) = checked_tracked_sgpr_reg(*sdst, 1) {
-                        state.set_sgpr_origin(hi_reg, new_hi);
+                        state.set_sgpr_origin_with_reason(hi_reg, new_hi, hi_reason);
                         clear_pending_xor_if(state, hi_reg);
                     }
                     clear_pending_xor_if(state, *sdst);
                 } else if *sdst == MAX_TRACKED_SGPR {
-                    state.set_sgpr_origin(MAX_TRACKED_SGPR, SgprOrigin::Unknown);
+                    let r = if *op == 0x21 {
+                        UnresolvedReason::ShaderCallClobber
+                    } else {
+                        UnresolvedReason::UnsupportedSaluOp
+                    };
+                    state.set_sgpr_origin_with_reason(MAX_TRACKED_SGPR, SgprOrigin::Unknown, r);
                     clear_pending_xor_if(state, MAX_TRACKED_SGPR);
                 }
             } else if !matches!(*op, 0x20 | 0x22) && *sdst <= MAX_TRACKED_SGPR {
                 let prev = state.sgpr_origin(*sdst);
+                let prev_r = state.sgpr_reason(*sdst);
+                let src_r = operand_reason(state, *ssrc0);
                 let next = match *op {
                     0x03 => {
                         // s_mov_b32
                         resolve_src_origin_u8(*ssrc0, *literal, inst_idx, &state.origins)
+                    }
+                    0x2E => {
+                        // s_movrels_b32: relative SGPR copy `s[ssrc0 + m0]`
+                        if let Some(m0) = state.m0_const
+                            && let Some(base) =
+                                u32::from(*ssrc0).checked_add(m0).and_then(|v| u8::try_from(v).ok())
+                            && base <= MAX_TRACKED_SGPR
+                        {
+                            resolve_src_origin_u8(base, None, inst_idx, &state.origins)
+                        } else {
+                            SgprOrigin::Unknown
+                        }
                     }
                     0x05 => {
                         // s_cmov_b32
@@ -501,7 +622,34 @@ pub(super) fn step_origin_state(
                     }
                     _ => 0,
                 };
-                state.set_sgpr_origin(*sdst, next);
+                let next_reason = match *op {
+                    0x03 => src_r,
+                    0x05 => {
+                        if matches!(next, SgprOrigin::DivergentDesc { .. }) {
+                            UnresolvedReason::CfgJoinConflict
+                        } else {
+                            join_unresolved_reason(prev_r, src_r)
+                        }
+                    }
+                    0x2E => {
+                        if let Some(m0) = state.m0_const
+                            && let Some(base) =
+                                u32::from(*ssrc0).checked_add(m0).and_then(|v| u8::try_from(v).ok())
+                            && base <= MAX_TRACKED_SGPR
+                        {
+                            state.sgpr_reason(base)
+                        } else {
+                            UnresolvedReason::UnsupportedSaluOp
+                        }
+                    }
+                    _ => salu_unknown_reason(
+                        state,
+                        *ssrc0,
+                        None,
+                        UnresolvedReason::UnsupportedSaluOp,
+                    ),
+                };
+                state.set_sgpr_origin_with_reason(*sdst, next, next_reason);
                 if propagated_bound > 0 {
                     state.set_sgpr_bound(*sdst, propagated_bound);
                 }
@@ -511,6 +659,9 @@ pub(super) fn step_origin_state(
         Rdna2Detail::Sopk {
             op, sdst, simm16, ..
         } => {
+            if *op == 0x16 {
+                state.has_seen_shader_call = true;
+            }
             if *op == 0x0F && *sdst <= MAX_TRACKED_SGPR_PAIR {
                 state.last_carry_lo_reg = Some(*sdst);
                 state.last_scc_bound = None;
@@ -564,10 +715,22 @@ pub(super) fn step_origin_state(
             if matches!(*op, 0x03..=0x0E | 0x10 | 0x12) {
                 taint_sgpr_if_loaded(&mut collector, &state.origins, u16::from(*sdst));
             }
-            if !matches!(*op, 0x01 | 0x03..=0x0E | 0x12 | 0x13 | 0x17..=0x1A)
+            if *sdst == 124 && !matches!(*op, 0x01 | 0x03..=0x0E | 0x12 | 0x13 | 0x15 | 0x17..=0x1A)
+            {
+                let imm = i32::from(*simm16 as i16) as u32;
+                state.m0_const = match *op {
+                    0x00 => Some(imm),
+                    0x0F => state.m0_const.map(|v| v.wrapping_add(imm)),
+                    0x10 => state.m0_const.map(|v| v.wrapping_mul(imm)),
+                    _ => None,
+                };
+            }
+            if !matches!(*op, 0x01 | 0x03..=0x0E | 0x12 | 0x13 | 0x15 | 0x17..=0x1A)
                 && *sdst <= MAX_TRACKED_SGPR
             {
                 let prev_origin = state.sgpr_origin(*sdst);
+                let prev_bound = state.sgpr_bound(*sdst);
+                let prev_r = state.sgpr_reason(*sdst);
                 let imm = i32::from(*simm16 as i16);
                 let next_sopk = match *op {
                     0x00 => {
@@ -613,13 +776,55 @@ pub(super) fn step_origin_state(
                                 value: value.map(|v| v.wrapping_mul(imm as u32)),
                             }
                         } else {
-                            scale_user_sgpr_by_mul(prev_origin, imm)
+                            let scaled = scale_user_sgpr_by_mul(prev_origin, imm);
+                            if imm == 4
+                                && matches!(scaled, SgprOrigin::Unknown)
+                                && prev_bound > 0
+                            {
+                                SgprOrigin::BoundedByteOffset {
+                                    idx_sgpr: *sdst,
+                                    base_byte_offset: 0,
+                                    max_elems: prev_bound,
+                                }
+                            } else {
+                                scaled
+                            }
                         }
                     }
                     _ => SgprOrigin::Unknown,
                 };
-                state.set_sgpr_origin(*sdst, next_sopk);
+                let sopk_reason = match *op {
+                    0x02 => {
+                        if matches!(next_sopk, SgprOrigin::DivergentDesc { .. }) {
+                            UnresolvedReason::CfgJoinConflict
+                        } else {
+                            prev_r
+                        }
+                    }
+                    0x0F | 0x10 => {
+                        if prev_r.is_specific() && prev_r != UnresolvedReason::SystemOrUnmappedSgpr
+                        {
+                            prev_r
+                        } else {
+                            UnresolvedReason::UnsupportedSaluOp
+                        }
+                    }
+                    0x16 => UnresolvedReason::ShaderCallClobber,
+                    _ => UnresolvedReason::UnsupportedSaluOp,
+                };
+                state.set_sgpr_origin_with_reason(*sdst, next_sopk, sopk_reason);
                 clear_pending_xor_if(state, *sdst);
+                // s_call_b64 writes the 64-bit return PC into s[sdst:sdst+1].
+                if *op == 0x16
+                    && let Some(hi_reg) = checked_tracked_sgpr_reg(*sdst, 1)
+                {
+                    state.set_sgpr_origin_with_reason(
+                        hi_reg,
+                        SgprOrigin::Unknown,
+                        UnresolvedReason::ShaderCallClobber,
+                    );
+                    clear_pending_xor_if(state, hi_reg);
+                }
             }
         }
         Rdna2Detail::Sop2 {
@@ -658,6 +863,22 @@ pub(super) fn step_origin_state(
                 if pair1 && *ssrc1 <= MAX_TRACKED_SGPR_PAIR {
                     taint_sgpr_if_loaded(&mut collector, &state.origins, u16::from(*ssrc1 + 1));
                 }
+            }
+            if *sdst == 124 && !pair0 && *op != 0x25 {
+                let c0 = resolve_const_u32(*ssrc0, *literal, &state.origins);
+                let c1 = resolve_const_u32(*ssrc1, *literal, &state.origins);
+                state.m0_const = c0.zip(c1).and_then(|(v0, v1)| match *op {
+                    0x00 | 0x02 => Some(v0.wrapping_add(v1)),
+                    0x01 | 0x03 => Some(v0.wrapping_sub(v1)),
+                    0x0E => Some(v0 & v1),
+                    0x10 => Some(v0 | v1),
+                    0x12 => Some(v0 ^ v1),
+                    0x1E => Some(v0.wrapping_shl(v1 & 31)),
+                    0x20 => Some(v0.wrapping_shr(v1 & 31)),
+                    0x26 => Some(v0.wrapping_mul(v1)),
+                    0x2E..=0x31 => Some(v0.wrapping_shl(u32::from(*op - 0x2D)).wrapping_add(v1)),
+                    _ => None,
+                });
             }
             if *op == 0x25 && *sdst <= MAX_TRACKED_SGPR_PAIR {
                 // s_bfm_b64 writes a 64-bit SGPR pair from two 32-bit operands (frequently
@@ -766,6 +987,69 @@ pub(super) fn step_origin_state(
                     }
                     0x11 => {
                         // s_or_b64
+                        let or_nonconst = |a: SgprOrigin, b: SgprOrigin| -> SgprOrigin {
+                            if let Some((def_inst_idx, base)) =
+                                patched_desc_word_of(a).or_else(|| patched_desc_word_of(b))
+                            {
+                                SgprOrigin::PatchedDescWord { def_inst_idx, base }
+                            } else if let SgprOrigin::UserTable { user_sgpr, .. }
+                            | SgprOrigin::MaskedUserSgpr { user_sgpr, .. }
+                            | SgprOrigin::CbvDword {
+                                cbv: CbvRefSource::RootConstants { user_sgpr },
+                                byte_offset: 0,
+                                bit_offset: 0,
+                                ..
+                            } = a
+                            {
+                                SgprOrigin::PatchedDescWord {
+                                    def_inst_idx: inst_idx,
+                                    base: PatchedDescBase::RootDescriptor { user_sgpr },
+                                }
+                            } else if let SgprOrigin::UserTable { user_sgpr, .. }
+                            | SgprOrigin::MaskedUserSgpr { user_sgpr, .. }
+                            | SgprOrigin::CbvDword {
+                                cbv: CbvRefSource::RootConstants { user_sgpr },
+                                byte_offset: 0,
+                                bit_offset: 0,
+                                ..
+                            } = b
+                            {
+                                SgprOrigin::PatchedDescWord {
+                                    def_inst_idx: inst_idx,
+                                    base: PatchedDescBase::RootDescriptor { user_sgpr },
+                                }
+                            } else if let SgprOrigin::CbvDword {
+                                cbv: CbvRefSource::RootDescriptor { user_sgpr },
+                                byte_offset,
+                                bit_offset: 0,
+                                ..
+                            } = a
+                            {
+                                SgprOrigin::PatchedDescWord {
+                                    def_inst_idx: inst_idx,
+                                    base: PatchedDescBase::Table {
+                                        user_sgpr,
+                                        table_byte_offset: byte_offset,
+                                    },
+                                }
+                            } else if let SgprOrigin::CbvDword {
+                                cbv: CbvRefSource::RootDescriptor { user_sgpr },
+                                byte_offset,
+                                bit_offset: 0,
+                                ..
+                            } = b
+                            {
+                                SgprOrigin::PatchedDescWord {
+                                    def_inst_idx: inst_idx,
+                                    base: PatchedDescBase::Table {
+                                        user_sgpr,
+                                        table_byte_offset: byte_offset,
+                                    },
+                                }
+                            } else {
+                                SgprOrigin::Unknown
+                            }
+                        };
                         if *ssrc0 == *ssrc1 && *ssrc0 <= MAX_TRACKED_SGPR_PAIR {
                             (s0_lo, s0_hi)
                         } else {
@@ -781,7 +1065,7 @@ pub(super) fn step_origin_state(
                                     def_inst_idx: inst_idx,
                                     value: None,
                                 },
-                                _ => SgprOrigin::Unknown,
+                                (a, b) => or_nonconst(a, b),
                             };
                             let hi = match (s0_hi, s1_hi) {
                                 (SgprOrigin::ConstImmediate { value: Some(m), .. }, other)
@@ -795,7 +1079,7 @@ pub(super) fn step_origin_state(
                                     def_inst_idx: inst_idx,
                                     value: None,
                                 },
-                                _ => SgprOrigin::Unknown,
+                                (a, b) => or_nonconst(a, b),
                             };
                             (lo, hi)
                         }
@@ -1066,9 +1350,35 @@ pub(super) fn step_origin_state(
                     }
                     _ => (SgprOrigin::Unknown, SgprOrigin::Unknown),
                 };
-                state.set_sgpr_origin(*sdst, new_lo);
+                let lo_reason = if *op == 0x0B && matches!(new_lo, SgprOrigin::DivergentDesc { .. })
+                {
+                    UnresolvedReason::CfgJoinConflict
+                } else {
+                    salu_unknown_reason(
+                        state,
+                        *ssrc0,
+                        Some(*ssrc1),
+                        UnresolvedReason::UnsupportedSaluOp,
+                    )
+                };
+                let hi_reason = if *op == 0x0B && matches!(new_hi, SgprOrigin::DivergentDesc { .. })
+                {
+                    UnresolvedReason::CfgJoinConflict
+                } else {
+                    salu_unknown_reason(
+                        state,
+                        ssrc0.saturating_add(1),
+                        if pair1 {
+                            Some(ssrc1.saturating_add(1))
+                        } else {
+                            None
+                        },
+                        UnresolvedReason::UnsupportedSaluOp,
+                    )
+                };
+                state.set_sgpr_origin_with_reason(*sdst, new_lo, lo_reason);
                 if let Some(hi_reg) = checked_tracked_sgpr_reg(*sdst, 1) {
-                    state.set_sgpr_origin(hi_reg, new_hi);
+                    state.set_sgpr_origin_with_reason(hi_reg, new_hi, hi_reason);
                     clear_pending_xor_if(state, hi_reg);
                 }
                 clear_pending_xor_if(state, *sdst);
@@ -1378,6 +1688,34 @@ pub(super) fn step_origin_state(
                                 def_inst_idx: inst_idx,
                                 base: PatchedDescBase::RootDescriptor { user_sgpr },
                             };
+                        } else if let SgprOrigin::CbvDword {
+                            cbv: CbvRefSource::RootDescriptor { user_sgpr },
+                            byte_offset,
+                            bit_offset: 0,
+                            ..
+                        } = src0_origin
+                        {
+                            next_origin = SgprOrigin::PatchedDescWord {
+                                def_inst_idx: inst_idx,
+                                base: PatchedDescBase::Table {
+                                    user_sgpr,
+                                    table_byte_offset: byte_offset,
+                                },
+                            };
+                        } else if let SgprOrigin::CbvDword {
+                            cbv: CbvRefSource::RootDescriptor { user_sgpr },
+                            byte_offset,
+                            bit_offset: 0,
+                            ..
+                        } = src1_origin
+                        {
+                            next_origin = SgprOrigin::PatchedDescWord {
+                                def_inst_idx: inst_idx,
+                                base: PatchedDescBase::Table {
+                                    user_sgpr,
+                                    table_byte_offset: byte_offset,
+                                },
+                            };
                         }
                     }
                     // Other bitwise ops on constants (inline static sampler construction).
@@ -1535,8 +1873,30 @@ pub(super) fn step_origin_state(
                             };
                         } else if let Some(imm) = c1 {
                             next_origin = scale_user_sgpr_by_mul(src0_origin, imm as i32);
+                            if imm == 4
+                                && matches!(next_origin, SgprOrigin::Unknown)
+                                && *ssrc0 <= MAX_TRACKED_SGPR
+                                && state.sgpr_bound(*ssrc0) > 0
+                            {
+                                next_origin = SgprOrigin::BoundedByteOffset {
+                                    idx_sgpr: *ssrc0,
+                                    base_byte_offset: 0,
+                                    max_elems: state.sgpr_bound(*ssrc0),
+                                };
+                            }
                         } else if let Some(imm) = c0 {
                             next_origin = scale_user_sgpr_by_mul(src1_origin, imm as i32);
+                            if imm == 4
+                                && matches!(next_origin, SgprOrigin::Unknown)
+                                && *ssrc1 <= MAX_TRACKED_SGPR
+                                && state.sgpr_bound(*ssrc1) > 0
+                            {
+                                next_origin = SgprOrigin::BoundedByteOffset {
+                                    idx_sgpr: *ssrc1,
+                                    base_byte_offset: 0,
+                                    max_elems: state.sgpr_bound(*ssrc1),
+                                };
+                            }
                         }
                     }
                     // s_lshl{1,2,3,4}_add_u32: `(ssrc0 << k) + ssrc1`.
@@ -1572,6 +1932,7 @@ pub(super) fn step_origin_state(
                                     SgprOrigin::ScaledUserSgpr { .. }
                                         | SgprOrigin::ScaledCbvDword(_)
                                         | SgprOrigin::ScaledLaneIndex(_)
+                                        | SgprOrigin::BoundedScaledCbvDword { .. }
                                 )
                             {
                                 next_origin = scaled;
@@ -1694,6 +2055,20 @@ pub(super) fn step_origin_state(
                                 def_inst_idx: inst_idx,
                                 base: PatchedDescBase::RootDescriptor { user_sgpr },
                             };
+                        } else if let SgprOrigin::CbvDword {
+                            cbv: CbvRefSource::RootDescriptor { user_sgpr },
+                            byte_offset,
+                            bit_offset: 0,
+                            ..
+                        } = src0_origin
+                        {
+                            next_origin = SgprOrigin::PatchedDescWord {
+                                def_inst_idx: inst_idx,
+                                base: PatchedDescBase::Table {
+                                    user_sgpr,
+                                    table_byte_offset: byte_offset,
+                                },
+                            };
                         }
                     }
                     0x33 => {
@@ -1715,6 +2090,20 @@ pub(super) fn step_origin_state(
                             next_origin = SgprOrigin::PatchedDescWord {
                                 def_inst_idx: inst_idx,
                                 base: PatchedDescBase::RootDescriptor { user_sgpr },
+                            };
+                        } else if let SgprOrigin::CbvDword {
+                            cbv: CbvRefSource::RootDescriptor { user_sgpr },
+                            byte_offset,
+                            bit_offset: 0,
+                            ..
+                        } = src0_origin
+                        {
+                            next_origin = SgprOrigin::PatchedDescWord {
+                                def_inst_idx: inst_idx,
+                                base: PatchedDescBase::Table {
+                                    user_sgpr,
+                                    table_byte_offset: byte_offset,
+                                },
                             };
                         }
                     }
@@ -1783,7 +2172,30 @@ pub(super) fn step_origin_state(
                     }
                     _ => 0,
                 };
-                state.set_sgpr_origin(*sdst, next_origin);
+                let sop2_reason = if *op == 0x0A
+                    && matches!(next_origin, SgprOrigin::DivergentDesc { .. })
+                {
+                    UnresolvedReason::CfgJoinConflict
+                } else if matches!(*op, 0x00..=0x03 | 0x2E..=0x31)
+                    && matches!(next_origin, SgprOrigin::Unknown)
+                    && (is_known_descriptor_or_table(src0_origin)
+                        || is_known_descriptor_or_table(src1_origin))
+                {
+                    salu_unknown_reason(
+                        state,
+                        *ssrc0,
+                        Some(*ssrc1),
+                        UnresolvedReason::DynamicOffsetUnbounded,
+                    )
+                } else {
+                    salu_unknown_reason(
+                        state,
+                        *ssrc0,
+                        Some(*ssrc1),
+                        UnresolvedReason::UnsupportedSaluOp,
+                    )
+                };
+                state.set_sgpr_origin_with_reason(*sdst, next_origin, sop2_reason);
                 if next_bound > 0 {
                     state.set_sgpr_bound(*sdst, next_bound);
                 }
@@ -1806,6 +2218,8 @@ pub(super) fn step_origin_state(
         } => {
             let const_soffset: Option<i32> = if *soffset == 0x7D {
                 Some(0)
+            } else if *soffset == 124 {
+                state.m0_const.map(|v| v as i32)
             } else if let Some(v) = decode_inline_u32_src(u16::from(*soffset), None) {
                 Some(v)
             } else if *soffset <= MAX_TRACKED_SGPR
@@ -1822,6 +2236,10 @@ pub(super) fn step_origin_state(
             // Snapshot base & dynamic-offset origins BEFORE overwriting sdata (since sdata can
             // alias sbase_sgpr and/or soffset, e.g. `s_load_dwordx4 s[8:11], s[8:9], s10`).
             let raw_base_w0 = sbase_sgpr.map_or(SgprOrigin::Unknown, |sgpr| state.sgpr_origin(sgpr));
+            let raw_base_w0_reason =
+                sbase_sgpr.map_or(UnresolvedReason::SystemOrUnmappedSgpr, |sgpr| {
+                    state.sgpr_reason(sgpr)
+                });
             let raw_base_w1 = sbase_sgpr
                 .and_then(|sgpr| checked_tracked_sgpr_reg(sgpr, 1))
                 .map_or(SgprOrigin::Unknown, |hi_reg| state.sgpr_origin(hi_reg));
@@ -1965,16 +2383,33 @@ pub(super) fn step_origin_state(
                                 cbv_key,
                                 source: None,
                             });
+                            let reason = classify_unresolved_descriptor(
+                                state,
+                                sbase_sgpr,
+                                4,
+                                base_origin,
+                                false,
+                            );
+                            col.out.inst_cbv_unresolved_reasons.insert(inst_idx, reason);
                         }
                         SgprOrigin::TableDescChoice { def_insts, .. } => {
                             col.raw_descriptor_defs.insert(def_insts[0]);
                             col.raw_descriptor_defs.insert(def_insts[1]);
+                            col.out
+                                .inst_cbv_unresolved_reasons
+                                .insert(inst_idx, UnresolvedReason::CfgJoinConflict);
                         }
                         SgprOrigin::BoundedCbvIndexedHeapDesc { def_inst_idx, .. } => {
                             col.direct_descriptor_defs.insert(def_inst_idx);
+                            col.out
+                                .inst_cbv_unresolved_reasons
+                                .insert(inst_idx, UnresolvedReason::DynamicOffsetUnbounded);
                         }
                         SgprOrigin::DivergentDesc { def_inst_idx } => {
                             col.divergent_descriptor_defs.insert(def_inst_idx);
+                            col.out
+                                .inst_cbv_unresolved_reasons
+                                .insert(inst_idx, UnresolvedReason::CfgJoinConflict);
                         }
                         SgprOrigin::UserTable {
                             user_sgpr,
@@ -1989,7 +2424,16 @@ pub(super) fn step_origin_state(
                                 load_dwords: 0,
                             });
                         }
-                        _ => {}
+                        _ => {
+                            let reason = classify_unresolved_descriptor(
+                                state,
+                                sbase_sgpr,
+                                4,
+                                base_origin,
+                                false,
+                            );
+                            col.out.inst_cbv_unresolved_reasons.insert(inst_idx, reason);
+                        }
                     }
                 }
                 if let Some(count) = smem_load_dword_count(*op) {
@@ -2021,14 +2465,27 @@ pub(super) fn step_origin_state(
                     } else {
                         None
                     };
-                    let bounded_cbv = if loaded_cbv.is_none()
-                        && count == 1
-                        && let Some((cbv, base_off)) = resolved_cbv_base
-                        && let SgprOrigin::BoundedByteOffset {
+                    let bounded_offset = match soffset_origin {
+                        SgprOrigin::BoundedByteOffset {
                             idx_sgpr,
                             base_byte_offset,
                             max_elems,
-                        } = soffset_origin
+                        } => Some((idx_sgpr, base_byte_offset, max_elems)),
+                        SgprOrigin::ScaledUserSgpr {
+                            user_sgpr,
+                            stride: 4,
+                            ..
+                        } if user_sgpr <= u32::from(MAX_TRACKED_SGPR)
+                            && state.sgpr_bound(user_sgpr as u8) > 0 =>
+                        {
+                            Some((user_sgpr as u8, 0, state.sgpr_bound(user_sgpr as u8)))
+                        }
+                        _ => None,
+                    };
+                    let bounded_cbv = if loaded_cbv.is_none()
+                        && count == 1
+                        && let Some((cbv, base_off)) = resolved_cbv_base
+                        && let Some((idx_sgpr, base_byte_offset, max_elems)) = bounded_offset
                     {
                         let eff_base = base_off.saturating_add(*offset);
                         if eff_base >= 0 && eff_base % 4 == 0 {
@@ -2066,7 +2523,11 @@ pub(super) fn step_origin_state(
                             } else {
                                 SgprOrigin::Unknown
                             };
-                            state.set_sgpr_origin(reg, next_orig);
+                            state.set_sgpr_origin_with_reason(
+                                reg,
+                                next_orig,
+                                UnresolvedReason::DescriptorLoadedFromCbvOrBuffer,
+                            );
                             clear_pending_xor_if(state, reg);
                         }
                     }
@@ -2318,6 +2779,14 @@ pub(super) fn step_origin_state(
                             def_inst_idx: ptr_def,
                         } => {
                             col.def_parents.insert(inst_idx, ptr_def);
+                            let reason = classify_unresolved_descriptor(
+                                state,
+                                sbase_sgpr,
+                                2,
+                                base_origin,
+                                true,
+                            );
+                            col.out.inst_cbv_unresolved_reasons.insert(inst_idx, reason);
                         }
                         SgprOrigin::TableDescChoice { def_insts, .. } => {
                             let rep = def_insts[0].min(def_insts[1]);
@@ -2327,6 +2796,9 @@ pub(super) fn step_origin_state(
                                 def_insts[1],
                             );
                             col.def_parents.insert(inst_idx, rep);
+                            col.out
+                                .inst_cbv_unresolved_reasons
+                                .insert(inst_idx, UnresolvedReason::CfgJoinConflict);
                         }
                         SgprOrigin::PatchedDescWord {
                             def_inst_idx: ptr_def,
@@ -2449,16 +2921,52 @@ pub(super) fn step_origin_state(
                                     source: WgslBindingSource::LaneIndexedResourceHeap(heap),
                                 });
                             }
-                            _ => {}
+                            _ => {
+                                let reason = classify_unresolved_descriptor(
+                                    state,
+                                    sbase_sgpr,
+                                    2,
+                                    base_origin,
+                                    true,
+                                );
+                                col.out.inst_cbv_unresolved_reasons.insert(inst_idx, reason);
+                            }
                         },
-                        _ => {}
+                        _ => {
+                            let reason = classify_unresolved_descriptor(
+                                state,
+                                sbase_sgpr,
+                                2,
+                                base_origin,
+                                true,
+                            );
+                            col.out.inst_cbv_unresolved_reasons.insert(inst_idx, reason);
+                        }
                     }
                 }
+
+                // Determine fallback unresolved reason for `s_load_dword*` outputs before clearing.
+                let smem_load_from_cbv = matches!(
+                    base_origin,
+                    SgprOrigin::CbvDword { .. } | SgprOrigin::BoundedCbvDword { .. }
+                ) || raw_base_w0_reason
+                    == UnresolvedReason::DescriptorLoadedFromCbvOrBuffer;
+                let default_sload_reason = if is_dynamic {
+                    UnresolvedReason::DynamicOffsetUnbounded
+                } else if smem_load_from_cbv {
+                    UnresolvedReason::DescriptorLoadedFromCbvOrBuffer
+                } else {
+                    UnresolvedReason::LoadedFromUnknownPtr
+                };
 
                 // Clear destination origins before populating derived descriptor/pointer origins.
                 for k in 0..count {
                     if let Some(reg) = checked_tracked_sgpr_reg(*sdata, k) {
-                        state.set_sgpr_origin(reg, SgprOrigin::Unknown);
+                        state.set_sgpr_origin_with_reason(
+                            reg,
+                            SgprOrigin::Unknown,
+                            default_sload_reason,
+                        );
                         clear_pending_xor_if(state, reg);
                     }
                 }
@@ -2690,11 +3198,12 @@ pub(super) fn step_origin_state(
                                 if matches!(*op, 0x02 | 0x03 | 0x04) && (*sdata % 2 == 0) {
                                     for k in 0..count {
                                         if let Some(reg) = checked_tracked_sgpr_reg(*sdata, k) {
-                                            state.set_sgpr_origin(
+                                            state.set_sgpr_origin_with_reason(
                                                 reg,
                                                 SgprOrigin::DivergentDesc {
                                                     def_inst_idx: inst_idx,
                                                 },
+                                                UnresolvedReason::CfgJoinConflict,
                                             );
                                         }
                                     }
@@ -2704,7 +3213,7 @@ pub(super) fn step_origin_state(
                                 if matches!(*op, 0x02 | 0x03 | 0x04) && (*sdata % 2 == 0) {
                                     for k in 0..count {
                                         if let Some(reg) = checked_tracked_sgpr_reg(*sdata, k) {
-                                            state.set_sgpr_origin(
+                                            state.set_sgpr_origin_with_reason(
                                                 reg,
                                                 SgprOrigin::RawTableDesc {
                                                     def_inst_idx: inst_idx,
@@ -2713,6 +3222,7 @@ pub(super) fn step_origin_state(
                                                         .saturating_add(i32::from(k) * 4),
                                                     is_dynamic: false,
                                                 },
+                                                default_sload_reason,
                                             );
                                         }
                                     }
@@ -2757,7 +3267,12 @@ pub(super) fn step_origin_state(
                         }
                     } else if matches!(*op, 0x02 | 0x03)
                         && offset_in_single_desc_slot
-                        && matches!(base_origin, SgprOrigin::UserTable { byte_offset: 0, .. })
+                        && matches!(
+                            base_origin,
+                            SgprOrigin::UserTable { byte_offset: 0, .. }
+                                | SgprOrigin::TableDesc { .. }
+                                | SgprOrigin::Unknown
+                        )
                         && let SgprOrigin::BoundedScaledCbvDword {
                             load_inst_idx,
                             idx_sgpr,
@@ -2766,6 +3281,7 @@ pub(super) fn step_origin_state(
                             max_elems,
                             shift,
                         } = soffset_origin
+                        && shift > 0
                     {
                         for k in 0..count {
                             if let Some(reg) = checked_tracked_sgpr_reg(*sdata, k) {
@@ -2786,7 +3302,7 @@ pub(super) fn step_origin_state(
                     } else if matches!(*op, 0x02 | 0x03 | 0x04) && (*sdata % 2 == 0) {
                         for k in 0..count {
                             if let Some(reg) = checked_tracked_sgpr_reg(*sdata, k) {
-                                state.set_sgpr_origin(
+                                state.set_sgpr_origin_with_reason(
                                     reg,
                                     SgprOrigin::RawTableDesc {
                                         def_inst_idx: inst_idx,
@@ -2794,6 +3310,7 @@ pub(super) fn step_origin_state(
                                         table_offset: 0,
                                         is_dynamic: true,
                                     },
+                                    UnresolvedReason::DynamicOffsetUnbounded,
                                 );
                             }
                         }
@@ -2845,7 +3362,11 @@ pub(super) fn step_origin_state(
                         let sd = *vdst & 0x7F;
                         if sd <= MAX_TRACKED_SGPR {
                             let restored = resolve_readfirstlane_origin(state, *src0);
-                            state.set_sgpr_origin(sd, restored);
+                            state.set_sgpr_origin_with_reason(
+                                sd,
+                                restored,
+                                UnresolvedReason::VgprSpillUntracked,
+                            );
                             clear_pending_xor_if(state, sd);
                         }
                     }
@@ -3031,7 +3552,11 @@ pub(super) fn step_origin_state(
                 let sd = *vdst & 0x7F;
                 if sd <= MAX_TRACKED_SGPR {
                     let restored = resolve_readfirstlane_origin(state, *src0);
-                    state.set_sgpr_origin(sd, restored);
+                    state.set_sgpr_origin_with_reason(
+                        sd,
+                        restored,
+                        UnresolvedReason::VgprSpillUntracked,
+                    );
                     clear_pending_xor_if(state, sd);
                 }
             } else if *op == 0x1E5 {
@@ -3043,7 +3568,9 @@ pub(super) fn step_origin_state(
                 }
             } else if *op == 0x361 {
                 // v_writelane_b32 vdst, ssrc0, lane: preserve spilled SGPR origin per (vgpr, lane)
-                if let Some(lane) = resolve_const_lane_index(*src1, *literal, &state.origins) {
+                if let Some(lane) =
+                    resolve_const_lane_index(*src1, *literal, &state.origins, state.m0_const)
+                {
                     let val_origin = if *src0 <= u16::from(MAX_TRACKED_SGPR) {
                         state.sgpr_origin(*src0 as u8)
                     } else if let Some(v) = decode_inline_u32_src(*src0, *literal) {
@@ -3071,27 +3598,53 @@ pub(super) fn step_origin_state(
                 }
             } else if *op == 0x360 {
                 // v_readlane_b32 sdst, vsrc0, lane: restore spilled SGPR origin from (vsrc0, lane)
-                // or from uniform VGPR spill.
+                // or from uniform VGPR spill; if reading an unspilled VGPR (WaveReadLaneAt), tag as
+                // a `LaneIndex` candidate just like `v_readfirstlane_b32`.
                 let sd = *vdst & 0x7F;
                 if sd <= MAX_TRACKED_SGPR {
-                    let restored = if (256..=511).contains(src0) {
+                    let (restored, reason) = if (256..=511).contains(src0) {
                         let vsrc = (*src0 - 256) as u8;
-                        let raw = if let Some(lane) =
-                            resolve_const_lane_index(*src1, *literal, &state.origins)
+                        let lane_opt = resolve_const_lane_index(
+                            *src1,
+                            *literal,
+                            &state.origins,
+                            state.m0_const,
+                        );
+                        if let Some(lane) = lane_opt
+                            && let Some(&spilled) = state.lane_origins.get(&(vsrc, lane))
                         {
-                            state
-                                .lane_origins
-                                .get(&(vsrc, lane))
-                                .copied()
-                                .unwrap_or_else(|| state.vgpr_origin(vsrc))
+                            (
+                                normalize_read_origin(spilled),
+                                UnresolvedReason::VgprSpillUntracked,
+                            )
                         } else {
-                            state.vgpr_origin(vsrc)
-                        };
-                        normalize_read_origin(raw)
+                            let uniform = normalize_read_origin(state.vgpr_origin(vsrc));
+                            if uniform == SgprOrigin::Unknown {
+                                if lane_opt.is_some()
+                                    && state
+                                        .lane_origins
+                                        .range((vsrc, 0)..=(vsrc, u8::MAX))
+                                        .next()
+                                        .is_none()
+                                {
+                                    (
+                                        SgprOrigin::LaneIndex {
+                                            max_count: None,
+                                            window_base: None,
+                                        },
+                                        UnresolvedReason::VgprSpillUntracked,
+                                    )
+                                } else {
+                                    (SgprOrigin::Unknown, UnresolvedReason::VgprSpillUntracked)
+                                }
+                            } else {
+                                (uniform, UnresolvedReason::VgprSpillUntracked)
+                            }
+                        }
                     } else {
-                        SgprOrigin::Unknown
+                        (SgprOrigin::Unknown, UnresolvedReason::VgprSpillUntracked)
                     };
-                    state.set_sgpr_origin(sd, restored);
+                    state.set_sgpr_origin_with_reason(sd, restored, reason);
                     clear_pending_xor_if(state, sd);
                 }
             } else {
@@ -3293,21 +3846,79 @@ pub(super) fn step_origin_state(
                         SgprOrigin::TableDescChoice { def_insts, .. } => {
                             col.raw_descriptor_defs.insert(def_insts[0]);
                             col.raw_descriptor_defs.insert(def_insts[1]);
+                            if layout.is_store {
+                                col.out
+                                    .inst_storage_tex_unresolved_reasons
+                                    .insert(inst_idx, UnresolvedReason::CfgJoinConflict);
+                            } else if !layout.is_get_lod {
+                                col.out
+                                    .inst_tex_unresolved_reasons
+                                    .insert(inst_idx, UnresolvedReason::CfgJoinConflict);
+                            }
                         }
                         SgprOrigin::BoundedCbvIndexedHeapDesc { def_inst_idx, .. } => {
                             col.direct_descriptor_defs.insert(def_inst_idx);
+                            if layout.is_store {
+                                col.out
+                                    .inst_storage_tex_unresolved_reasons
+                                    .insert(inst_idx, UnresolvedReason::DynamicOffsetUnbounded);
+                            } else if !layout.is_get_lod {
+                                col.out
+                                    .inst_tex_unresolved_reasons
+                                    .insert(inst_idx, UnresolvedReason::DynamicOffsetUnbounded);
+                            }
                         }
                         SgprOrigin::DivergentDesc { def_inst_idx } => {
                             col.divergent_descriptor_defs.insert(def_inst_idx);
+                            if layout.is_store {
+                                col.out
+                                    .inst_storage_tex_unresolved_reasons
+                                    .insert(inst_idx, UnresolvedReason::CfgJoinConflict);
+                            } else if !layout.is_get_lod {
+                                col.out
+                                    .inst_tex_unresolved_reasons
+                                    .insert(inst_idx, UnresolvedReason::CfgJoinConflict);
+                            }
                         }
                         SgprOrigin::RawTableDesc {
                             def_inst_idx,
-                            is_dynamic: true,
+                            is_dynamic,
                             ..
                         } => {
-                            col.raw_descriptor_defs.insert(def_inst_idx);
+                            if is_dynamic {
+                                col.raw_descriptor_defs.insert(def_inst_idx);
+                            }
+                            let reason = classify_unresolved_descriptor(
+                                state,
+                                tsharp_sgpr_opt,
+                                if *r128 { 4 } else { 8 },
+                                tsharp_origin,
+                                false,
+                            );
+                            if layout.is_store {
+                                col.out
+                                    .inst_storage_tex_unresolved_reasons
+                                    .insert(inst_idx, reason);
+                            } else if !layout.is_get_lod {
+                                col.out.inst_tex_unresolved_reasons.insert(inst_idx, reason);
+                            }
                         }
-                        _ => {}
+                        _ => {
+                            let reason = classify_unresolved_descriptor(
+                                state,
+                                tsharp_sgpr_opt,
+                                if *r128 { 4 } else { 8 },
+                                tsharp_origin,
+                                false,
+                            );
+                            if layout.is_store {
+                                col.out
+                                    .inst_storage_tex_unresolved_reasons
+                                    .insert(inst_idx, reason);
+                            } else if !layout.is_get_lod {
+                                col.out.inst_tex_unresolved_reasons.insert(inst_idx, reason);
+                            }
+                        }
                     }
                     if !layout.is_load && !layout.is_store {
                         let samp_sgpr_opt = checked_descriptor_sgpr(*ssamp, 4);
@@ -3385,12 +3996,27 @@ pub(super) fn step_origin_state(
                             SgprOrigin::TableDescChoice { def_insts, .. } => {
                                 col.raw_descriptor_defs.insert(def_insts[0]);
                                 col.raw_descriptor_defs.insert(def_insts[1]);
+                                if !layout.is_get_lod {
+                                    col.out
+                                        .inst_samp_unresolved_reasons
+                                        .insert(inst_idx, UnresolvedReason::CfgJoinConflict);
+                                }
                             }
                             SgprOrigin::BoundedCbvIndexedHeapDesc { def_inst_idx, .. } => {
                                 col.direct_descriptor_defs.insert(def_inst_idx);
+                                if !layout.is_get_lod {
+                                    col.out
+                                        .inst_samp_unresolved_reasons
+                                        .insert(inst_idx, UnresolvedReason::DynamicOffsetUnbounded);
+                                }
                             }
                             SgprOrigin::DivergentDesc { def_inst_idx } => {
                                 col.divergent_descriptor_defs.insert(def_inst_idx);
+                                if !layout.is_get_lod {
+                                    col.out
+                                        .inst_samp_unresolved_reasons
+                                        .insert(inst_idx, UnresolvedReason::CfgJoinConflict);
+                                }
                             }
                             SgprOrigin::ConstImmediate { def_inst_idx, .. } => {
                                 if !layout.is_get_lod {
@@ -3414,12 +4040,39 @@ pub(super) fn step_origin_state(
                             }
                             SgprOrigin::RawTableDesc {
                                 def_inst_idx,
-                                is_dynamic: true,
+                                is_dynamic,
                                 ..
                             } => {
-                                col.raw_descriptor_defs.insert(def_inst_idx);
+                                if is_dynamic {
+                                    col.raw_descriptor_defs.insert(def_inst_idx);
+                                }
+                                if !layout.is_get_lod {
+                                    let reason = classify_unresolved_descriptor(
+                                        state,
+                                        samp_sgpr_opt,
+                                        4,
+                                        samp_origin,
+                                        false,
+                                    );
+                                    col.out
+                                        .inst_samp_unresolved_reasons
+                                        .insert(inst_idx, reason);
+                                }
                             }
-                            _ => {}
+                            _ => {
+                                if !layout.is_get_lod {
+                                    let reason = classify_unresolved_descriptor(
+                                        state,
+                                        samp_sgpr_opt,
+                                        4,
+                                        samp_origin,
+                                        false,
+                                    );
+                                    col.out
+                                        .inst_samp_unresolved_reasons
+                                        .insert(inst_idx, reason);
+                                }
+                            }
                         }
                     }
                 }
@@ -3559,6 +4212,9 @@ pub(super) fn step_origin_state(
                     SgprOrigin::TableDescChoice { def_insts, .. } => {
                         col.raw_descriptor_defs.insert(def_insts[0]);
                         col.raw_descriptor_defs.insert(def_insts[1]);
+                        col.out
+                            .inst_storage_buf_unresolved_reasons
+                            .insert(inst_idx, UnresolvedReason::CfgJoinConflict);
                     }
                     SgprOrigin::BoundedCbvIndexedHeapDesc {
                         def_inst_idx,
@@ -3611,9 +4267,15 @@ pub(super) fn step_origin_state(
                     }
                     SgprOrigin::BoundedCbvIndexedHeapDesc { def_inst_idx, .. } => {
                         col.direct_descriptor_defs.insert(def_inst_idx);
+                        col.out
+                            .inst_storage_buf_unresolved_reasons
+                            .insert(inst_idx, UnresolvedReason::DynamicOffsetUnbounded);
                     }
                     SgprOrigin::DivergentDesc { def_inst_idx } => {
                         col.divergent_descriptor_defs.insert(def_inst_idx);
+                        col.out
+                            .inst_storage_buf_unresolved_reasons
+                            .insert(inst_idx, UnresolvedReason::CfgJoinConflict);
                     }
                     SgprOrigin::UserTable { user_sgpr, .. }
                         if (stage != ShaderStage::Vertex || !*idxen)
@@ -3634,8 +4296,29 @@ pub(super) fn step_origin_state(
                     }
                     SgprOrigin::RawTableDesc { def_inst_idx, .. } => {
                         col.raw_descriptor_defs.insert(def_inst_idx);
+                        let reason = classify_unresolved_descriptor(
+                            state,
+                            rsrc_sgpr_opt,
+                            4,
+                            origin,
+                            false,
+                        );
+                        col.out
+                            .inst_storage_buf_unresolved_reasons
+                            .insert(inst_idx, reason);
                     }
-                    _ => {}
+                    _ => {
+                        let reason = classify_unresolved_descriptor(
+                            state,
+                            rsrc_sgpr_opt,
+                            4,
+                            origin,
+                            false,
+                        );
+                        col.out
+                            .inst_storage_buf_unresolved_reasons
+                            .insert(inst_idx, reason);
+                    }
                 }
             }
         }
@@ -3769,6 +4452,9 @@ pub(super) fn step_origin_state(
                     SgprOrigin::TableDescChoice { def_insts, .. } => {
                         col.raw_descriptor_defs.insert(def_insts[0]);
                         col.raw_descriptor_defs.insert(def_insts[1]);
+                        col.out
+                            .inst_storage_buf_unresolved_reasons
+                            .insert(inst_idx, UnresolvedReason::CfgJoinConflict);
                     }
                     SgprOrigin::BoundedCbvIndexedHeapDesc {
                         def_inst_idx,
@@ -3820,9 +4506,15 @@ pub(super) fn step_origin_state(
                     }
                     SgprOrigin::BoundedCbvIndexedHeapDesc { def_inst_idx, .. } => {
                         col.direct_descriptor_defs.insert(def_inst_idx);
+                        col.out
+                            .inst_storage_buf_unresolved_reasons
+                            .insert(inst_idx, UnresolvedReason::DynamicOffsetUnbounded);
                     }
                     SgprOrigin::DivergentDesc { def_inst_idx } => {
                         col.divergent_descriptor_defs.insert(def_inst_idx);
+                        col.out
+                            .inst_storage_buf_unresolved_reasons
+                            .insert(inst_idx, UnresolvedReason::CfgJoinConflict);
                     }
                     SgprOrigin::UserTable { user_sgpr, .. }
                         if (stage != ShaderStage::Vertex || !*idxen)
@@ -3843,8 +4535,29 @@ pub(super) fn step_origin_state(
                     }
                     SgprOrigin::RawTableDesc { def_inst_idx, .. } => {
                         col.raw_descriptor_defs.insert(def_inst_idx);
+                        let reason = classify_unresolved_descriptor(
+                            state,
+                            rsrc_sgpr_opt,
+                            4,
+                            origin,
+                            false,
+                        );
+                        col.out
+                            .inst_storage_buf_unresolved_reasons
+                            .insert(inst_idx, reason);
                     }
-                    _ => {}
+                    _ => {
+                        let reason = classify_unresolved_descriptor(
+                            state,
+                            rsrc_sgpr_opt,
+                            4,
+                            origin,
+                            false,
+                        );
+                        col.out
+                            .inst_storage_buf_unresolved_reasons
+                            .insert(inst_idx, reason);
+                    }
                 }
             }
         }
@@ -4041,9 +4754,13 @@ pub(super) fn compute_unreferenced_initial_user_sgprs(
                 };
             }
             Rdna2Detail::Sopk { op, sdst, .. }
-                if !matches!(*op, 0x03..=0x0E | 0x12 | 0x13 | 0x17..=0x1A) =>
+                if !matches!(*op, 0x01 | 0x03..=0x0E | 0x12 | 0x13 | 0x15 | 0x17..=0x1A) =>
             {
-                non_smem_written_mask |= bit_u8(*sdst, user_limit);
+                non_smem_written_mask |= if *op == 0x16 {
+                    range_bits_u8(*sdst, 2, user_limit)
+                } else {
+                    bit_u8(*sdst, user_limit)
+                };
             }
             Rdna2Detail::Sop2 { op, sdst, .. } => {
                 let (p0, _) = sop2_src_pair_widths(*op);
@@ -4088,11 +4805,19 @@ pub(super) fn compute_unreferenced_initial_user_sgprs(
             Rdna2Detail::Sop1 {
                 op, sdst, ssrc0, ..
             } => {
-                reads |= if sop1_reads_pair(*op) {
-                    pair_bits_u16(u16::from(*ssrc0), user_limit)
+                if matches!(*op, 0x2E | 0x2F) {
+                    // s_movrels_b32/b64 reads `s[ssrc0 + m0]` indirectly; treat all user SGPRs
+                    // from `ssrc0..user_limit` as live-on-entry so they stay seeded as UserTable.
+                    for r in usize::from(*ssrc0)..user_limit {
+                        reads |= 1u64 << r;
+                    }
                 } else {
-                    bit_u16(u16::from(*ssrc0), user_limit)
-                };
+                    reads |= if sop1_reads_pair(*op) {
+                        pair_bits_u16(u16::from(*ssrc0), user_limit)
+                    } else {
+                        bit_u16(u16::from(*ssrc0), user_limit)
+                    };
+                }
                 if matches!(*op, 0x05 | 0x1B | 0x1D) {
                     reads |= bit_u16(u16::from(*sdst), user_limit);
                 } else if matches!(*op, 0x06 | 0x1C | 0x1E) {
@@ -4110,8 +4835,12 @@ pub(super) fn compute_unreferenced_initial_user_sgprs(
                 if matches!(*op, 0x02..=0x10 | 0x12) {
                     reads |= bit_u16(u16::from(*sdst), user_limit);
                 }
-                if !matches!(*op, 0x03..=0x0E | 0x12 | 0x13 | 0x17..=0x1A) {
-                    writes |= bit_u8(*sdst, user_limit);
+                if !matches!(*op, 0x01 | 0x03..=0x0E | 0x12 | 0x13 | 0x15 | 0x17..=0x1A) {
+                    writes |= if *op == 0x16 {
+                        range_bits_u8(*sdst, 2, user_limit)
+                    } else {
+                        bit_u8(*sdst, user_limit)
+                    };
                 }
             }
             Rdna2Detail::Sop2 {

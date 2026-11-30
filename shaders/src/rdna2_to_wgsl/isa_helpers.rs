@@ -12,6 +12,7 @@ use super::types::{
     CbvIndexedHeapSource, LaneIndexedHeapSource, MeshOutputLayout, MrtOutputType,
     Rdna2StageOverride, WgslBindingSource,
 };
+use super::unresolved_reason::UnresolvedReason;
 
 // ---------------------------------------------------------------------------
 // Pre-pass program planning
@@ -762,6 +763,11 @@ pub(super) struct ProgramPlan {
     pub(super) vsharp_fetch_insts: BTreeSet<usize>,
     pub(super) indirect_smem_cbv_keys: BTreeMap<usize, CbvKey>,
     pub(super) cbv_sources: BTreeMap<CbvKey, WgslBindingSource>,
+    pub(super) cbv_unresolved_reasons: BTreeMap<CbvKey, UnresolvedReason>,
+    pub(super) tex_unresolved_reasons: BTreeMap<ResourceKey, UnresolvedReason>,
+    pub(super) samp_unresolved_reasons: BTreeMap<ResourceKey, UnresolvedReason>,
+    pub(super) storage_buf_unresolved_reasons: BTreeMap<ResourceKey, UnresolvedReason>,
+    pub(super) storage_tex_unresolved_reasons: BTreeMap<ResourceKey, UnresolvedReason>,
     pub(super) inst_tex_keys: BTreeMap<usize, ResourceKey>,
     pub(super) inst_samp_keys: BTreeMap<usize, ResourceKey>,
     pub(super) inst_storage_buf_keys: BTreeMap<usize, ResourceKey>,
