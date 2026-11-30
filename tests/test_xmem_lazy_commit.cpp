@@ -517,11 +517,15 @@ void test_xmem_write_watch_on_lazy_virtual_alloc() {
         CHECK(take_written_pages(p, k512K, &cur, &dirty) && dirty.empty());
         CHECK(watched.host_committed_bytes() == 0);
 
-        // Raw read of page 5 faults in its 64 KiB granule, but must NOT mark any page written.
+        // Raw read of page 5 faults in its 64 KiB granule. On Windows MEM_WRITE_WATCH, resolving
+        // the demand-zero fault for page 5 may mark page 5 itself, but must NOT mark the other
+        // 15 pages in the 64 KiB granule or any untouched lazy granules.
         const volatile uint8_t* vp = p;
         CHECK(vp[5 * kWrittenPageSize] == 0);
         CHECK(watched.host_committed_bytes() == k64K);
-        CHECK(take_written_pages(p, k512K, &cur, &dirty) && dirty.empty());
+        CHECK(take_written_pages(p, k512K, &cur, &dirty));
+        CHECK(dirty.empty() || dirty == (std::vector<uint64_t>{5 * kWrittenPageSize}));
+        dirty.clear();
 
         // Raw write to page 20 faults in its 64 KiB granule; only page 20 is reported written.
         p[20 * kWrittenPageSize + 9] = 0x5Bu;
@@ -578,10 +582,12 @@ void test_xmem_concurrent_lazy_first_touch() {
                     errors.fetch_add(1, std::memory_order_relaxed);
                 }
                 raw[off] = tag;
-                VirtualMemoryArena::ReadHold hold;
-                const uint8_t* held = arena.host_ptr_const_held(base + idx * k64K, k64K, hold);
-                if (held == nullptr || held[static_cast<size_t>(t) * 64u] != tag) {
-                    errors.fetch_add(1, std::memory_order_relaxed);
+                {
+                    VirtualMemoryArena::ReadHold hold;
+                    const uint8_t* held = arena.host_ptr_const_held(base + idx * k64K, k64K, hold);
+                    if (held == nullptr || held[static_cast<size_t>(t) * 64u] != tag) {
+                        errors.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
                 w32::MemoryBasicInformation mbi{};
                 if (w32::VirtualQuery(base + idx * k64K, &mbi, sizeof(mbi)) != sizeof(mbi) ||
