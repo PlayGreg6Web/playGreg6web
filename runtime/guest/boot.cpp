@@ -4551,6 +4551,8 @@ static void record_present() {
         fs.executor_bind_groups_ns = fc.executor_bind_groups_ns;
         fs.executor_textures_ns = fc.executor_textures_ns;
         fs.executor_events_ns = fc.executor_events_ns;
+        fs.executor_bind_groups_dawn = fc.executor_bind_groups_dawn;
+        fs.executor_bind_groups_reused = fc.executor_bind_groups_reused;
     }
     gpu::d3d12_guest::gpu_time_table().measured_totals(&fs.gpu_frames, &fs.gpu_ns);
     fs.texture_uploads = d3d::work_total(d3d::Work::TextureUploads);
