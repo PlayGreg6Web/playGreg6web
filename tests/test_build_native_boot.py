@@ -501,6 +501,17 @@ class HarnessTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_cmake_args_env_extends_the_configure_step_only(self) -> None:
+        proj, build = Path("p"), Path("b")
+        plain = nb._harness_steps("cmake", proj, build, "Release", True, 4, "t")
+        with mock.patch.dict(os.environ, {nb.CMAKE_ARGS_ENV: "-DPLAYGTA6_DAWN_PATCHED=ON -DX=\"a b\""}):
+            extra = nb._harness_steps("cmake", proj, build, "Release", True, 4, "t")
+        self.assertEqual(extra[0][:len(plain[0])], plain[0])
+        self.assertEqual(extra[0][len(plain[0]):], ["-DPLAYGTA6_DAWN_PATCHED=ON", "-DX=a b"])
+        self.assertEqual(extra[1], plain[1])
+        with mock.patch.dict(os.environ, {nb.CMAKE_ARGS_ENV: ""}):
+            self.assertEqual(nb._harness_steps("cmake", proj, build, "Release", True, 4, "t"), plain)
+
     def test_cmakelists_links_objects_at_a_high_base(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

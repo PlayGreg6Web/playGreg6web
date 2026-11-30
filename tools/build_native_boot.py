@@ -65,6 +65,7 @@ import inspect
 import json
 import os
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
@@ -95,6 +96,8 @@ HARNESS_OUTPUT = "playgta6_boot"
 MANIFEST_FILE = "build-manifest.json"
 PROGRAM_MANIFEST_FILE = "program-manifest.json"
 WASM64_TRIPLE = "wasm64-unknown-unknown"
+# Extra arguments for the harness `cmake` configure (e.g. `-DPLAYGTA6_DAWN_PATCHED=ON`), shell-split.
+CMAKE_ARGS_ENV = "PLAYGTA6_CMAKE_ARGS"
 CMAKE_FALLBACKS = (Path(r"C:\Program Files\CMake\bin\cmake.exe"),)
 
 
@@ -897,7 +900,8 @@ def _harness_steps(
 ) -> list[list[str]]:
     return [
         [cmake, "-S", str(project), "-B", str(build), f"-DCMAKE_BUILD_TYPE={config}",
-         f"-DPLAYGTA6_NATIVE_EXECUTOR={'ON' if native_executor else 'OFF'}"],
+         f"-DPLAYGTA6_NATIVE_EXECUTOR={'ON' if native_executor else 'OFF'}",
+         *shlex.split(os.environ.get(CMAKE_ARGS_ENV, ""))],
         [cmake, "--build", str(build), "--config", config, "--target", *targets,
          "--parallel", str(max(1, jobs))],
     ]

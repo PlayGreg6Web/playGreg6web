@@ -373,6 +373,10 @@ Shards are cut at hash-chosen anchor functions, so a recompiler change recompile
 whose functions it changed ([BUILD_CACHING.md](BUILD_CACHING.md)).
 Caches hold only hashes, binaries and generated IR, never game bytes in git.
 
+Extra CMake options for the harness configure go through `PLAYGTA6_CMAKE_ARGS` (shell-split), e.g.
+`$env:PLAYGTA6_CMAKE_ARGS = "-DPLAYGTA6_DAWN_PATCHED=ON"` before `run_native_boot.py --native-executor`, `play_native.ps1`
+or `update_prebuilt.ps1`, to build against the opt-in patched Dawn ([NATIVE_EXECUTOR_DESIGN.md](NATIVE_EXECUTOR_DESIGN.md)).
+
 **Build-dir lock.** A run holds `<build-dir>/.build.lock` (heartbeat-kept, taken over after
 120 s without heartbeat when its process died) for the whole build and run. A second run on
 the same build dir fails immediately with `build directory ... is in use by another run` and
