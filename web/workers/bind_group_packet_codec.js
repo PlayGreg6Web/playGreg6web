@@ -3495,8 +3495,14 @@
     // W186: hot-path PresentX multi-plane bind-group cache for 2-entry (2D float texture + sampler)
     // plane-blit bind groups, keyed by (planeTextureId, viewFormat, sampler, layout) and invalidated
     // on texture/sampler/layout/device changes.
+    let bindGroup = null;
     let presentxCacheKey = null;
-    let presentxCacheMeta = null;
+    let presentxTexDesc = null;
+    let presentxLiveTexture = null;
+    let presentxTexGen = 0;
+    let presentxViewFormat = null;
+    let presentxViewDescKey = null;
+    let presentxSmpDesc = null;
     if (
       !isBindingArrayBg &&
       !record.hasBindingArrays &&
@@ -3549,54 +3555,37 @@
         if (texDesc && smpDesc) {
           const liveTexture = handler.processor.textures.get(texDesc.planeTextureId) || null;
           if (liveTexture) {
-            const texGen = handler._getTextureGeneration(texDesc.planeTextureId, liveTexture);
-            const viewFormat = texDesc.textureFormat || 'default';
-            const viewDescKey = buildTextureViewKey(texDesc.viewDesc);
-            presentxCacheKey = `px:${texDesc.planeTextureId}:${texGen}:${viewFormat}:${viewDescKey}:s=${gpuObjectId(
+            presentxTexGen = handler._getTextureGeneration(texDesc.planeTextureId, liveTexture);
+            presentxViewFormat = texDesc.textureFormat || 'default';
+            presentxViewDescKey = buildTextureViewKey(texDesc.viewDesc);
+            presentxCacheKey = `px:${texDesc.planeTextureId}:${presentxTexGen}:${presentxViewFormat}:${presentxViewDescKey}:s=${gpuObjectId(
               smpDesc.resource
             )}:p=0:l=${gpuObjectId(record.layout)}:b=${texDesc.binding},${smpDesc.binding}`;
-            presentxCacheMeta = {
-              view: texDesc.resource,
-              planeTextureId: texDesc.planeTextureId,
-              texture: liveTexture,
-              textureGen: texGen,
-              viewFormat,
-              viewDescKey,
-              samplerId: Number.isInteger(smpDesc.samplerId) ? smpDesc.samplerId : 0,
-              sampler: smpDesc.resource,
-              layoutId,
-              layout: record.layout,
-              pipelineId: 0,
-              pipeline: null,
-              device: handler.device,
-              deviceGeneration: handler._cachedDeviceGeneration,
-            };
+            presentxTexDesc = texDesc;
+            presentxLiveTexture = liveTexture;
+            presentxSmpDesc = smpDesc;
+            const cached = handler.presentxBindGroupCache.get(presentxCacheKey);
+            if (
+              cached &&
+              cached.device === handler.device &&
+              cached.deviceGeneration === handler._cachedDeviceGeneration &&
+              cached.texture === liveTexture &&
+              cached.texture.destroyed !== true &&
+              cached.view &&
+              cached.view.destroyed !== true &&
+              cached.bindGroup &&
+              cached.bindGroup.destroyed !== true &&
+              cached.textureGen === presentxTexGen &&
+              cached.sampler === smpDesc.resource &&
+              cached.sampler.destroyed !== true &&
+              cached.layout === record.layout
+            ) {
+              handler._cachePresentXBindGroup(presentxCacheKey, cached);
+              handler.telemetry.presentxBindGroupCacheHits += 1;
+              bindGroup = cached.bindGroup;
+            }
           }
         }
-      }
-    }
-
-    let bindGroup = null;
-    if (presentxCacheKey && presentxCacheMeta) {
-      const cached = handler.presentxBindGroupCache.get(presentxCacheKey);
-      if (
-        cached &&
-        cached.device === handler.device &&
-        cached.deviceGeneration === handler._cachedDeviceGeneration &&
-        cached.texture === presentxCacheMeta.texture &&
-        cached.texture.destroyed !== true &&
-        cached.view &&
-        cached.view.destroyed !== true &&
-        cached.bindGroup &&
-        cached.bindGroup.destroyed !== true &&
-        cached.textureGen === presentxCacheMeta.textureGen &&
-        cached.sampler === presentxCacheMeta.sampler &&
-        cached.sampler.destroyed !== true &&
-        cached.layout === presentxCacheMeta.layout
-      ) {
-        handler._cachePresentXBindGroup(presentxCacheKey, cached);
-        handler.telemetry.presentxBindGroupCacheHits += 1;
-        bindGroup = cached.bindGroup;
       }
     }
 
@@ -3652,10 +3641,23 @@
           return false;
         }
       }
-      if (presentxCacheKey && presentxCacheMeta) {
+      if (presentxCacheKey && presentxTexDesc && presentxLiveTexture && presentxSmpDesc) {
         handler.telemetry.presentxBindGroupCacheMisses += 1;
         handler._cachePresentXBindGroup(presentxCacheKey, {
-          ...presentxCacheMeta,
+          view: presentxTexDesc.resource,
+          planeTextureId: presentxTexDesc.planeTextureId,
+          texture: presentxLiveTexture,
+          textureGen: presentxTexGen,
+          viewFormat: presentxViewFormat,
+          viewDescKey: presentxViewDescKey,
+          samplerId: Number.isInteger(presentxSmpDesc.samplerId) ? presentxSmpDesc.samplerId : 0,
+          sampler: presentxSmpDesc.resource,
+          layoutId,
+          layout: record.layout,
+          pipelineId: 0,
+          pipeline: null,
+          device: handler.device,
+          deviceGeneration: handler._cachedDeviceGeneration,
           bindGroup,
         });
       }

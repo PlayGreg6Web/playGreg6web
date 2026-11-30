@@ -780,7 +780,93 @@
         depthOrArrayLayers: 1,
       };
       this._splashTargetSizeScratch = { width: 1280, height: 720 };
-      this._binkDirectPresentOptsScratch = {};
+      this._binkDirectPresentOptsScratch = {
+        loadOp: undefined,
+        clearColor: undefined,
+        opacity: undefined,
+      };
+      this._splashPlanesScratch = {
+        rgba: undefined,
+        y: undefined,
+        u: undefined,
+        v: undefined,
+        cr: undefined,
+        cb: undefined,
+        a: undefined,
+        uv: undefined,
+      };
+      this._splashRawFrameDescScratch = {
+        width: 0,
+        height: 0,
+        format: 'rgba8',
+        planes: this._splashPlanesScratch,
+        timestampMs: undefined,
+        colorSpace: undefined,
+        colorRange: undefined,
+        chromaOrder: undefined,
+        loadOp: undefined,
+        source: undefined,
+        frameIndex: undefined,
+        yStride: undefined,
+        uvStride: undefined,
+        uStride: undefined,
+        vStride: undefined,
+        aStride: undefined,
+        strideBytes: undefined,
+        zeroCopy: undefined,
+        out: null,
+      };
+      this._splashPushOutScratch = {
+        queueDepth: 0,
+        droppedFrames: 0,
+        droppedStaleFrames: 0,
+        frameIndex: 0,
+        chromaOrder: null,
+        loadOp: null,
+        zeroCopy: false,
+      };
+      this._splashExtOptsScratch = {
+        width: undefined,
+        height: undefined,
+        timestampMs: undefined,
+        frameIndex: undefined,
+        loadOp: undefined,
+      };
+      this._splashDiagOptsScratch = {
+        timestampMs: undefined,
+        loadOp: undefined,
+      };
+      this._splashRenderOutScratch = {};
+      this._splashRenderOptsScratch = {
+        out: this._splashRenderOutScratch,
+      };
+      this._binkNv12UploadScratch = {
+        y: null,
+        uv: null,
+        width: 0,
+        height: 0,
+        yStride: undefined,
+        uvStride: undefined,
+        colorSpace: undefined,
+        colorRange: undefined,
+        chromaOrder: undefined,
+      };
+      this._binkYuvUploadScratch = {
+        y: null,
+        u: null,
+        v: null,
+        a: undefined,
+        width: 0,
+        height: 0,
+        yStride: undefined,
+        uvStride: undefined,
+        uStride: undefined,
+        vStride: undefined,
+        aStride: undefined,
+        colorSpace: undefined,
+        colorRange: undefined,
+        chromaOrder: undefined,
+      };
       this._viewFormatDescScratch = { format: '' };
       this._probeOptsScratch = {
         minVisibleLuma: SWAPCHAIN_PROBE_DEFAULT_LUMA_THRESHOLD,
@@ -1534,6 +1620,8 @@
           return null;
         }
         host.binkPresenter = new BinkCtor({
+          allowSharedDirectUpload: true,
+          pacingJitterToleranceMs: 1.0,
           ...(host._binkPresenterOptions || {}),
           presentationFormat: host.format,
           device: host.device,
@@ -1872,12 +1960,12 @@
 
           let pushed;
           if (externalImage) {
-            const extOpts = {};
-            if (framePayload.width !== undefined) extOpts.width = framePayload.width;
-            if (framePayload.height !== undefined) extOpts.height = framePayload.height;
-            if (framePayload.timestampMs !== undefined) extOpts.timestampMs = framePayload.timestampMs;
-            if (framePayload.frameIndex !== undefined) extOpts.frameIndex = framePayload.frameIndex;
-            if (requestedLoadOp !== null) extOpts.loadOp = requestedLoadOp;
+            const extOpts = this._splashExtOptsScratch;
+            extOpts.width = framePayload.width;
+            extOpts.height = framePayload.height;
+            extOpts.timestampMs = framePayload.timestampMs;
+            extOpts.frameIndex = framePayload.frameIndex;
+            extOpts.loadOp = requestedLoadOp !== null ? requestedLoadOp : undefined;
             pushed = bridge.pushExternalImage(externalImage, extOpts);
           } else if (isDiagnostic) {
             const diagW =
@@ -1888,10 +1976,9 @@
               typeof framePayload.height === 'number' && framePayload.height > 0
                 ? Math.floor(framePayload.height)
                 : targetHeight;
-            const diagOpts = {
-              timestampMs: framePayload.timestampMs,
-            };
-            if (requestedLoadOp !== null) diagOpts.loadOp = requestedLoadOp;
+            const diagOpts = this._splashDiagOptsScratch;
+            diagOpts.timestampMs = framePayload.timestampMs;
+            diagOpts.loadOp = requestedLoadOp !== null ? requestedLoadOp : undefined;
             pushed = bridge.pushDiagnosticFrame(diagW, diagH, framePayload.frameIndex, diagOpts);
           } else {
             const format = normalizeSplashPixelFormat(framePayload.format, framePayload);
@@ -1899,43 +1986,45 @@
               framePayload.planes && typeof framePayload.planes === 'object'
                 ? framePayload.planes
                 : EMPTY_OBJ;
-            let planes;
+            const planes = this._splashPlanesScratch;
+            planes.rgba = undefined;
+            planes.y = undefined;
+            planes.u = undefined;
+            planes.v = undefined;
+            planes.cr = undefined;
+            planes.cb = undefined;
+            planes.a = undefined;
+            planes.uv = undefined;
             if (format === 'rgba8') {
-              planes = {
-                rgba:
-                  rawPlanes.rgba !== undefined
-                    ? rawPlanes.rgba
-                    : rawPlanes.data !== undefined
-                      ? rawPlanes.data
-                      : framePayload.rgba !== undefined
-                        ? framePayload.rgba
-                        : framePayload.data,
-              };
+              planes.rgba =
+                rawPlanes.rgba !== undefined
+                  ? rawPlanes.rgba
+                  : rawPlanes.data !== undefined
+                    ? rawPlanes.data
+                    : framePayload.rgba !== undefined
+                      ? framePayload.rgba
+                      : framePayload.data;
             } else if (format === 'nv12') {
-              planes = {
-                y:
-                  rawPlanes.y !== undefined
-                    ? rawPlanes.y
-                    : rawPlanes.yPlane !== undefined
-                      ? rawPlanes.yPlane
-                      : framePayload.y !== undefined
-                        ? framePayload.y
-                        : framePayload.yPlane,
-                uv:
-                  rawPlanes.uv !== undefined
-                    ? rawPlanes.uv
-                    : rawPlanes.uvPlane !== undefined
-                      ? rawPlanes.uvPlane
-                      : framePayload.uv !== undefined
-                        ? framePayload.uv
-                        : framePayload.uvPlane,
-              };
+              planes.y =
+                rawPlanes.y !== undefined
+                  ? rawPlanes.y
+                  : rawPlanes.yPlane !== undefined
+                    ? rawPlanes.yPlane
+                    : framePayload.y !== undefined
+                      ? framePayload.y
+                      : framePayload.yPlane;
+              planes.uv =
+                rawPlanes.uv !== undefined
+                  ? rawPlanes.uv
+                  : rawPlanes.uvPlane !== undefined
+                    ? rawPlanes.uvPlane
+                    : framePayload.uv !== undefined
+                      ? framePayload.uv
+                      : framePayload.uvPlane;
             } else {
-              planes = {
-                y: rawPlanes.y !== undefined ? rawPlanes.y : framePayload.y,
-                u: rawPlanes.u !== undefined ? rawPlanes.u : framePayload.u,
-                v: rawPlanes.v !== undefined ? rawPlanes.v : framePayload.v,
-              };
+              planes.y = rawPlanes.y !== undefined ? rawPlanes.y : framePayload.y;
+              planes.u = rawPlanes.u !== undefined ? rawPlanes.u : framePayload.u;
+              planes.v = rawPlanes.v !== undefined ? rawPlanes.v : framePayload.v;
               if (planes.u === undefined && (rawPlanes.cr !== undefined || framePayload.cr !== undefined)) {
                 planes.cr = rawPlanes.cr !== undefined ? rawPlanes.cr : framePayload.cr;
               }
@@ -1946,25 +2035,51 @@
                 planes.a = rawPlanes.a !== undefined ? rawPlanes.a : framePayload.a;
               }
             }
-            const rawFrameDesc = {
-              width: framePayload.width,
-              height: framePayload.height,
-              format,
-              planes,
-              timestampMs: framePayload.timestampMs,
-              colorSpace: framePayload.colorSpace,
-              source: framePayload.source,
-              frameIndex: framePayload.frameIndex,
-            };
-            if (requestedColorRange !== undefined) rawFrameDesc.colorRange = requestedColorRange;
-            if (requestedChromaOrder !== null) rawFrameDesc.chromaOrder = requestedChromaOrder;
-            if (requestedLoadOp !== null) rawFrameDesc.loadOp = requestedLoadOp;
-            if (framePayload.yStride !== undefined) rawFrameDesc.yStride = framePayload.yStride;
-            if (framePayload.uvStride !== undefined) rawFrameDesc.uvStride = framePayload.uvStride;
-            if (framePayload.aStride !== undefined) rawFrameDesc.aStride = framePayload.aStride;
-            if (framePayload.strideBytes !== undefined) rawFrameDesc.strideBytes = framePayload.strideBytes;
-            if (framePayload.zeroCopy !== undefined) rawFrameDesc.zeroCopy = framePayload.zeroCopy;
-            pushed = bridge.pushRawFrame(rawFrameDesc);
+            const rawFrameDesc = this._splashRawFrameDescScratch;
+            rawFrameDesc.width = framePayload.width;
+            rawFrameDesc.height = framePayload.height;
+            rawFrameDesc.format = format;
+            rawFrameDesc.planes = planes;
+            rawFrameDesc.timestampMs = framePayload.timestampMs;
+            rawFrameDesc.colorSpace = framePayload.colorSpace;
+            rawFrameDesc.colorRange = requestedColorRange;
+            rawFrameDesc.chromaOrder = requestedChromaOrder !== null ? requestedChromaOrder : undefined;
+            rawFrameDesc.loadOp = requestedLoadOp !== null ? requestedLoadOp : undefined;
+            rawFrameDesc.source = framePayload.source;
+            rawFrameDesc.frameIndex = framePayload.frameIndex;
+            rawFrameDesc.yStride = framePayload.yStride;
+            rawFrameDesc.uvStride = framePayload.uvStride;
+            rawFrameDesc.uStride = framePayload.uStride;
+            rawFrameDesc.vStride = framePayload.vStride;
+            rawFrameDesc.aStride = framePayload.aStride;
+            rawFrameDesc.strideBytes = framePayload.strideBytes;
+            // When presentSplashFrame is about to synchronously dequeue and upload the
+            // frame immediately (not pacing-gated and not paused/skipped), default to
+            // zeroCopy so 4K Bink2 YUV420P avoids 12.44 MB/frame redundant CPU cloning.
+            const canImmediateZeroCopy =
+              !respectPacing &&
+              !(activePresenter && (activePresenter.isPaused || activePresenter.isSkipped)) &&
+              !(bridge && (bridge.paused || bridge.skipped));
+            rawFrameDesc.zeroCopy =
+              framePayload.zeroCopy !== undefined
+                ? framePayload.zeroCopy
+                : canImmediateZeroCopy
+                  ? true
+                  : undefined;
+            rawFrameDesc.out = this._splashPushOutScratch;
+            try {
+              pushed = bridge.pushRawFrame(rawFrameDesc);
+            } finally {
+              planes.rgba = undefined;
+              planes.y = undefined;
+              planes.u = undefined;
+              planes.v = undefined;
+              planes.cr = undefined;
+              planes.cb = undefined;
+              planes.a = undefined;
+              planes.uv = undefined;
+              rawFrameDesc.out = null;
+            }
           }
 
           const renderResult = bridge.renderFrame(
@@ -1972,7 +2087,8 @@
             targetView,
             targetWidth,
             targetHeight,
-            renderNowMs !== null ? renderNowMs : undefined
+            renderNowMs !== null ? renderNowMs : undefined,
+            this._splashRenderOptsScratch
           );
 
           if (!host.binkPresenter && bridge.presenter) {
@@ -2177,52 +2293,65 @@
             presenter.uploadRgbaFrame(rgba, width, height);
           }
         } else if (format === 'nv12' && typeof presenter.uploadNv12Frame === 'function') {
-          const nv12 = {
-            y:
-              rawPlanes.y !== undefined
-                ? rawPlanes.y
-                : rawPlanes.yPlane !== undefined
-                  ? rawPlanes.yPlane
-                  : framePayload.y !== undefined
-                    ? framePayload.y
-                    : framePayload.yPlane,
-            uv:
-              rawPlanes.uv !== undefined
-                ? rawPlanes.uv
-                : rawPlanes.uvPlane !== undefined
-                  ? rawPlanes.uvPlane
-                  : framePayload.uv !== undefined
-                    ? framePayload.uv
-                    : framePayload.uvPlane,
-            width,
-            height,
-          };
-          if (framePayload.yStride !== undefined) nv12.yStride = framePayload.yStride;
-          if (framePayload.uvStride !== undefined) nv12.uvStride = framePayload.uvStride;
-          if (framePayload.colorSpace) nv12.colorSpace = framePayload.colorSpace;
-          if (requestedColorRange !== undefined) nv12.colorRange = requestedColorRange;
-          if (requestedChromaOrder !== null) nv12.chromaOrder = requestedChromaOrder;
-          presenter.uploadNv12Frame(nv12);
-        } else {
-          const yuv = {
-            y: rawPlanes.y !== undefined ? rawPlanes.y : framePayload.y,
-            u: rawPlanes.u !== undefined ? rawPlanes.u : framePayload.u,
-            v: rawPlanes.v !== undefined ? rawPlanes.v : framePayload.v,
-            width,
-            height,
-          };
-          if (format === 'yuva420p') {
-            yuv.a = rawPlanes.a !== undefined ? rawPlanes.a : framePayload.a;
+          const nv12 = this._binkNv12UploadScratch;
+          nv12.y =
+            rawPlanes.y !== undefined
+              ? rawPlanes.y
+              : rawPlanes.yPlane !== undefined
+                ? rawPlanes.yPlane
+                : framePayload.y !== undefined
+                  ? framePayload.y
+                  : framePayload.yPlane;
+          nv12.uv =
+            rawPlanes.uv !== undefined
+              ? rawPlanes.uv
+              : rawPlanes.uvPlane !== undefined
+                ? rawPlanes.uvPlane
+                : framePayload.uv !== undefined
+                  ? framePayload.uv
+                  : framePayload.uvPlane;
+          nv12.width = width;
+          nv12.height = height;
+          nv12.yStride = framePayload.yStride;
+          nv12.uvStride = framePayload.uvStride;
+          nv12.colorSpace = framePayload.colorSpace || undefined;
+          nv12.colorRange = requestedColorRange;
+          nv12.chromaOrder = requestedChromaOrder !== null ? requestedChromaOrder : undefined;
+          try {
+            presenter.uploadNv12Frame(nv12);
+          } finally {
+            nv12.y = null;
+            nv12.uv = null;
           }
-          if (framePayload.yStride !== undefined) yuv.yStride = framePayload.yStride;
-          if (framePayload.uvStride !== undefined) yuv.uvStride = framePayload.uvStride;
-          if (framePayload.uStride !== undefined) yuv.uStride = framePayload.uStride;
-          if (framePayload.vStride !== undefined) yuv.vStride = framePayload.vStride;
-          if (framePayload.aStride !== undefined) yuv.aStride = framePayload.aStride;
-          if (framePayload.colorSpace) yuv.colorSpace = framePayload.colorSpace;
-          if (requestedColorRange !== undefined) yuv.colorRange = requestedColorRange;
-          if (requestedChromaOrder !== null) yuv.chromaOrder = requestedChromaOrder;
-          presenter.uploadYuv420Frame(yuv);
+        } else {
+          const yuv = this._binkYuvUploadScratch;
+          yuv.y = rawPlanes.y !== undefined ? rawPlanes.y : framePayload.y;
+          yuv.u = rawPlanes.u !== undefined ? rawPlanes.u : framePayload.u;
+          yuv.v = rawPlanes.v !== undefined ? rawPlanes.v : framePayload.v;
+          yuv.a =
+            format === 'yuva420p'
+              ? rawPlanes.a !== undefined
+                ? rawPlanes.a
+                : framePayload.a
+              : undefined;
+          yuv.width = width;
+          yuv.height = height;
+          yuv.yStride = framePayload.yStride;
+          yuv.uvStride = framePayload.uvStride;
+          yuv.uStride = framePayload.uStride;
+          yuv.vStride = framePayload.vStride;
+          yuv.aStride = framePayload.aStride;
+          yuv.colorSpace = framePayload.colorSpace || undefined;
+          yuv.colorRange = requestedColorRange;
+          yuv.chromaOrder = requestedChromaOrder !== null ? requestedChromaOrder : undefined;
+          try {
+            presenter.uploadYuv420Frame(yuv);
+          } finally {
+            yuv.y = null;
+            yuv.u = null;
+            yuv.v = null;
+            yuv.a = undefined;
+          }
         }
 
         const encoder = host.device.createCommandEncoder(BINK_ENCODER_DESC);
@@ -2231,23 +2360,23 @@
         if (requestedLoadOp !== null) {
           directPresentOpts.loadOp = requestedLoadOp;
           hasDirectPresentOpts = true;
-        } else if (directPresentOpts.loadOp !== undefined) {
-          delete directPresentOpts.loadOp;
+        } else {
+          directPresentOpts.loadOp = undefined;
         }
         const clearColorOpt =
           opts.clearColor !== undefined ? opts.clearColor : framePayload.clearColor;
         if (clearColorOpt !== undefined) {
           directPresentOpts.clearColor = clearColorOpt;
           hasDirectPresentOpts = true;
-        } else if (directPresentOpts.clearColor !== undefined) {
-          delete directPresentOpts.clearColor;
+        } else {
+          directPresentOpts.clearColor = undefined;
         }
         const opacityOpt = opts.opacity !== undefined ? opts.opacity : framePayload.opacity;
         if (opacityOpt !== undefined) {
           directPresentOpts.opacity = opacityOpt;
           hasDirectPresentOpts = true;
-        } else if (directPresentOpts.opacity !== undefined) {
-          delete directPresentOpts.opacity;
+        } else {
+          directPresentOpts.opacity = undefined;
         }
         const presentResult = hasDirectPresentOpts
           ? presenter.presentFrame(encoder, targetView, targetWidth, targetHeight, directPresentOpts)
@@ -3292,6 +3421,21 @@
         this._binkDirectPresentOptsScratch.loadOp = undefined;
         this._binkDirectPresentOptsScratch.clearColor = undefined;
         this._binkDirectPresentOptsScratch.opacity = undefined;
+        this._splashPlanesScratch.rgba = undefined;
+        this._splashPlanesScratch.y = undefined;
+        this._splashPlanesScratch.u = undefined;
+        this._splashPlanesScratch.v = undefined;
+        this._splashPlanesScratch.cr = undefined;
+        this._splashPlanesScratch.cb = undefined;
+        this._splashPlanesScratch.a = undefined;
+        this._splashPlanesScratch.uv = undefined;
+        this._splashRawFrameDescScratch.out = null;
+        this._binkNv12UploadScratch.y = null;
+        this._binkNv12UploadScratch.uv = null;
+        this._binkYuvUploadScratch.y = null;
+        this._binkYuvUploadScratch.u = null;
+        this._binkYuvUploadScratch.v = null;
+        this._binkYuvUploadScratch.a = undefined;
       }
     }
 

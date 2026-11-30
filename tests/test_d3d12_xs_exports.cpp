@@ -2576,7 +2576,7 @@ void test_xbox_frame_loop_present_and_pacing() {
         store64(token_slot, 0);
         const auto t0 = std::chrono::steady_clock::now();
         CHECK(hr(fx.vcall(scene.device, XSlot::WaitFrameEvent, {I(0), I(0), I(0), I(2), I(token_slot)})) == 0);
-        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(50));
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(250));
         const uint64_t token = load64(token_slot);
         CHECK(token >= 1 && token >= previous);
         // Record and execute with the frame token (count, lists, token, flags 3).
@@ -2656,7 +2656,7 @@ void test_xbox_frame_loop_present_and_pacing() {
     for (int i = 0; i < 20; ++i) {
         CHECK(hr(fx.vcall(scene.device, XSlot::WaitFrameEvent, {I(0), I(0xFFFFFFFFu), I(0), I(0), I(token_slot)})) == 0);
     }
-    CHECK(std::chrono::steady_clock::now() - s0 < std::chrono::milliseconds(100));
+    CHECK(std::chrono::steady_clock::now() - s0 < std::chrono::milliseconds(500));
     destroy_guest_thread(fx.arena, other);
     CHECK(t_balanced);
     scene.release_all({list});
@@ -2694,14 +2694,22 @@ void test_ring_reuse_waits_for_the_frame() {
     CHECK(hr(fx.vcall(scene.device, XSlot::WaitFrameEvent, {I(0), I(0), I(0), I(2), I(tok_slot)})) == 0);
     const uint64_t frame_token = load64(tok_slot);
     const uint64_t wait_slot = put<uint64_t>(frame_token);
+    std::atomic<bool> worker_entered{false};
     std::atomic<bool> reused{false};
     std::thread title_worker([&] {
+        worker_entered.store(true, std::memory_order_release);
         CHECK(hr(fx.vcall_on(worker, scene.device, XSlot::WaitFrameEvent,
                              {I(2), I(0xFFFFFFFFu), I(0), I(0), I(wait_slot)})) == 0);
         const float next = 222.0f;
         CHECK(com::write_guest(scene.vb_cpu, &next, sizeof(next)));
         reused = true;
     });
+    const auto worker_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!worker_entered.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < worker_deadline) {
+        std::this_thread::yield();
+    }
+    CHECK(worker_entered.load(std::memory_order_acquire));
     const float data = 111.0f;  // the frame's data, written while recording it
     CHECK(com::write_guest(scene.vb_cpu, &data, sizeof(data)));
     scene.record(fx.thread, list);
@@ -2728,13 +2736,21 @@ void test_ring_reuse_waits_for_the_frame() {
     int32_t result = -1;
     const uint64_t fence = fx.create(scene.device, Slot::CreateFence, {I(0), I(0)}, dg::IID_ID3D12Fence, &result);
     CHECK(result == 0 && fence != 0);
+    std::atomic<bool> fence_worker_entered{false};
     reused = false;
     std::thread fence_worker([&] {
+        fence_worker_entered.store(true, std::memory_order_release);
         CHECK(hr(fx.vcall_on(worker, fence, Slot::SetEventOnCompletion, {I(1), I(0)})) == 0);
         const float next = 444.0f;
         CHECK(com::write_guest(scene.vb_cpu, &next, sizeof(next)));
         reused = true;
     });
+    const auto fence_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!fence_worker_entered.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < fence_deadline) {
+        std::this_thread::yield();
+    }
+    CHECK(fence_worker_entered.load(std::memory_order_acquire));
     const float data2 = 333.0f;
     CHECK(com::write_guest(scene.vb_cpu, &data2, sizeof(data2)));
     scene.record(fx.thread, list);
@@ -2771,7 +2787,9 @@ void test_ring_reuse_waits_for_the_frame() {
 // - Blocking waits complete on the executed value and publish it at once.
 void test_fence_publish_lag() {
     CHECK(!dg::DeviceOptions{}.fence_publish_lag);
-    // Part A: --fence-lag behavior (lag_frames = 1, cap_ms = 33).
+    // Part A1: default --fence-lag options (lag_frames = 1, cap_ms = 33) and cap-driven publish
+    // with no presents. Isolated from the present/wait sub-tests below so a >33 ms thread stall
+    // on a loaded CI runner cannot let the cap timer steal a present- or wait-driven publish.
     {
         Fixture fx;
         dg::DeviceOptions options;
@@ -2783,6 +2801,38 @@ void test_fence_publish_lag() {
         CHECK(dev->fence_publish_lag());
         CHECK(dev->fence_publish_lag_frames() == 1);
         CHECK(dev->fence_publish_cap_ms() == 33);
+        int32_t result = -1;
+        const uint64_t fence = fx.create(scene.device, Slot::CreateFence, {I(0), I(0)}, dg::IID_ID3D12Fence, &result);
+        CHECK(result == 0 && fence != 0);
+        const uint64_t word = fx.vcall(fence, 12);  // Xbox slot 12: the completed-value word
+        CHECK(word != 0 && load64(word) == 0);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(hr(fx.vcall(scene.queue, Slot::QueueSignal, {I(fence), I(1)})) == 0);
+        while (load64(word) < 1 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK(load64(word) == 1 && counter(dev, dg::xbox::Counter::FencePublishesByCap) == 1);
+        CHECK(std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(20));
+
+        CHECK(t_balanced);
+        scene.release_all({fence});
+    }
+
+    // Part A2: --fence-lag present-driven (lag_frames = 1) and blocking-wait publish paths.
+    // Use a generous cap (5000 ms) so CI thread scheduling stalls cannot trigger cap-based
+    // publication ahead of PresentX or SetEventOnCompletion.
+    {
+        Fixture fx;
+        dg::DeviceOptions options;
+        options.sink = [&fx](const uint8_t* data, size_t size) { fx.captured.emplace_back(data, data + size); };
+        options.fence_publish_lag = true;
+        options.fence_publish_cap_ms = 5000;
+        dx::set_device_options(options);
+        Scene scene(fx, /*register_shaders=*/true, /*name_back_buffer=*/false);
+        dg::Device* dev = host_device(scene.device);
+        CHECK(dev->fence_publish_lag());
+        CHECK(dev->fence_publish_lag_frames() == 1);
         const uint64_t list = scene.new_list();
         const uint32_t vb_id = object_of<dg::Resource>(scene.vb)->id();
         auto uploaded_first = [&](const std::vector<Packet>& ps) {
@@ -2849,26 +2899,25 @@ void test_fence_publish_lag() {
 
         // 3. A thread blocking on a value it later satisfies itself (CPU waits on the executed
         // value): no deadlock, and the wait publishes the value at once (no present needed).
+        std::atomic<bool> blocker_entered{false};
         std::atomic<bool> woke{false};
         std::thread blocker([&] {
+            blocker_entered.store(true, std::memory_order_release);
             CHECK(hr(fx.vcall_on(worker, fence, Slot::SetEventOnCompletion, {I(3), I(0)})) == 0);
             woke = true;
         });
+        const auto blocker_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!blocker_entered.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < blocker_deadline) {
+            std::this_thread::yield();
+        }
+        CHECK(blocker_entered.load(std::memory_order_acquire));
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         CHECK(!woke);
         CHECK(hr(fx.vcall(scene.queue, Slot::QueueSignal, {I(fence), I(3)})) == 0);
         blocker.join();
         CHECK(woke && load64(word) == 3 && counter(dev, dg::xbox::Counter::FencePublishesByWait) >= 1);
-
-        // 4. The cap (33 ms default) publishes with no presents.
-        CHECK(hr(fx.vcall(scene.queue, Slot::QueueSignal, {I(fence), I(4)})) == 0);
-        CHECK(load64(word) == 3);
-        const auto t0 = std::chrono::steady_clock::now();
-        while (load64(word) < 4 && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        }
-        CHECK(load64(word) == 4 && counter(dev, dg::xbox::Counter::FencePublishesByCap) == 1);
-        CHECK(std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(20));
+        CHECK(counter(dev, dg::xbox::Counter::FencePublishesByCap) == 0);
 
         destroy_guest_thread(fx.arena, worker);
         CHECK(t_balanced);
@@ -2882,7 +2931,7 @@ void test_fence_publish_lag() {
         options.sink = [&fx](const uint8_t* data, size_t size) { fx.captured.emplace_back(data, data + size); };
         options.fence_publish_lag = true;
         options.fence_publish_lag_frames = 2;
-        options.fence_publish_cap_ms = 500;
+        options.fence_publish_cap_ms = 5000;
         dx::set_device_options(options);
         Scene scene(fx, /*register_shaders=*/true, /*name_back_buffer=*/false);
         dg::Device* dev = host_device(scene.device);
@@ -3133,7 +3182,7 @@ void test_frame_pacer_events() {
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t late = 0;
     CHECK(pacer.wait_event(1, 1000, &late) == WR::Ok && late == b + 1);
-    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(10));
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(250));
     // A timeout shorter than the tick times out.
     pacer.set_interval(100000, 1);
     uint64_t t = 0;

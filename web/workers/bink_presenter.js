@@ -633,7 +633,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     label,
     scratchBuffer,
     out,
-    skipValidation
+    skipValidation,
+    scratchU32 = null
   ) {
     if (!skipValidation) {
       validatePlaneBuffer(src, tightRowBytes, height, srcStride, label);
@@ -674,12 +675,57 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       : new Uint8Array(totalBytes);
     const hasPaddingTail = alignedBytesPerRow > tightRowBytes;
 
-    for (let row = 0; row < height; row += 1) {
-      const srcOffset = row * srcStride;
-      const dstOffset = row * alignedBytesPerRow;
-      dst.set(src.subarray(srcOffset, srcOffset + tightRowBytes), dstOffset);
-      if (canReuseScratch && hasPaddingTail) {
-        dst.fill(0, dstOffset + tightRowBytes, dstOffset + alignedBytesPerRow);
+    // Zero-alloc 32-bit word copy fast path for 4-byte-aligned rows (e.g., 4K 1920->2048
+    // and 1080p 960->1024 chroma planes, and all RGBA8/BGRA8 planes): eliminates 1,080+
+    // temporary Uint8Array.subarray() allocations per chroma plane per frame.
+    const canWordCopy =
+      ((src.byteOffset | srcStride | tightRowBytes | dst.byteOffset | alignedBytesPerRow) & 3) === 0;
+    if (canWordCopy) {
+      const srcWordLen =
+        height > 0 ? ((height - 1) * srcStride + tightRowBytes) >>> 2 : 0;
+      const srcU32 = new Uint32Array(src.buffer, src.byteOffset, srcWordLen);
+      const dstWordLen = totalBytes >>> 2;
+      const dstU32 =
+        canReuseScratch &&
+        scratchU32 instanceof Uint32Array &&
+        scratchU32.buffer === dst.buffer &&
+        scratchU32.byteOffset === dst.byteOffset &&
+        scratchU32.length >= dstWordLen
+          ? scratchU32
+          : new Uint32Array(dst.buffer, dst.byteOffset, dstWordLen);
+      const srcStrideWords = srcStride >>> 2;
+      const tightWords = tightRowBytes >>> 2;
+      const alignedWords = alignedBytesPerRow >>> 2;
+      const zeroPad = canReuseScratch && hasPaddingTail;
+
+      for (let row = 0; row < height; row += 1) {
+        const srcBase = row * srcStrideWords;
+        const dstBase = row * alignedWords;
+        let i = 0;
+        const limit4 = tightWords & ~3;
+        for (; i < limit4; i += 4) {
+          dstU32[dstBase + i] = srcU32[srcBase + i];
+          dstU32[dstBase + i + 1] = srcU32[srcBase + i + 1];
+          dstU32[dstBase + i + 2] = srcU32[srcBase + i + 2];
+          dstU32[dstBase + i + 3] = srcU32[srcBase + i + 3];
+        }
+        for (; i < tightWords; i += 1) {
+          dstU32[dstBase + i] = srcU32[srcBase + i];
+        }
+        if (zeroPad) {
+          for (let p = tightWords; p < alignedWords; p += 1) {
+            dstU32[dstBase + p] = 0;
+          }
+        }
+      }
+    } else {
+      for (let row = 0; row < height; row += 1) {
+        const srcOffset = row * srcStride;
+        const dstOffset = row * alignedBytesPerRow;
+        dst.set(src.subarray(srcOffset, srcOffset + tightRowBytes), dstOffset);
+        if (canReuseScratch && hasPaddingTail) {
+          dst.fill(0, dstOffset + tightRowBytes, dstOffset + alignedBytesPerRow);
+        }
       }
     }
 
@@ -805,6 +851,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         doubleBuffer = true,
         enableTripleBuffering = false,
         allowUnalignedDirectUpload = false,
+        allowSharedDirectUpload = false,
+        pacingJitterToleranceMs = 0,
         planeRingDepth,
         slotCount,
         bindGroupCacheCapacity = DEFAULT_BIND_GROUP_CACHE_CAPACITY,
@@ -862,10 +910,24 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       assertPositiveInteger(resolvedSlotCount, 'slotCount');
       assertPositiveInteger(bindGroupCacheCapacity, 'bindGroupCacheCapacity');
 
+      if (
+        typeof pacingJitterToleranceMs !== 'number' ||
+        !Number.isFinite(pacingJitterToleranceMs) ||
+        pacingJitterToleranceMs < 0
+      ) {
+        throw new RangeError(
+          `pacingJitterToleranceMs must be a non-negative finite number, got ${pacingJitterToleranceMs}`
+        );
+      }
+
       this._device = device;
       this._presentationFormat = presentationFormat;
       this._stagingPool = stagingPool || null;
       this._allowUnalignedDirectUpload = Boolean(allowUnalignedDirectUpload);
+      this._allowSharedDirectUpload = Boolean(allowSharedDirectUpload);
+      this._pacingJitterToleranceMs = pacingJitterToleranceMs;
+      this._sharedDirectQueue = null;
+      this._sharedDirectSupported = null;
       this._colorSpace = colorSpace;
       this._colorRange = colorRange;
       this._chromaOrder = chromaOrder;
@@ -897,6 +959,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
       // Reusable scratch buffer for 256-byte row-pitch alignment + 2-slot cached subarray views.
       this._uploadScratch = null;
+      this._uploadScratchU32 = null;
       this._uploadScratchView0 = null;
       this._uploadScratchView0Len = 0;
       this._uploadScratchView1 = null;
@@ -1113,6 +1176,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       this._bytesUploaded = 0;
       this._directZeroCopyUploads = 0;
       this._chromaRepackUploads = 0;
+      this._sharedDirectUploads = 0;
+      this._sharedDirectFallbackCount = 0;
       this._bindGroupCacheHits = 0;
       this._bindGroupCacheMisses = 0;
       this._uniformWritesSkipped = 0;
@@ -1267,6 +1332,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     get allowUnalignedDirectUpload() {
       return this._allowUnalignedDirectUpload;
+    }
+
+    get allowSharedDirectUpload() {
+      return this._allowSharedDirectUpload;
+    }
+
+    get pacingJitterToleranceMs() {
+      return this._pacingJitterToleranceMs;
     }
 
     _recordUploadDuration(startMs, endMs) {
@@ -1521,6 +1594,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
           this._releasePipelineResources();
           this._clearScratchRefs();
           this._resetExternalTextureViews();
+          this._sharedDirectQueue = null;
+          this._sharedDirectSupported = null;
           this._pixelFormat = null;
           this._frameWidth = 0;
           this._frameHeight = 0;
@@ -1537,7 +1612,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     _ensureUploadScratch(totalBytes) {
       if (!this._uploadScratch || this._uploadScratch.byteLength < totalBytes) {
-        this._uploadScratch = new Uint8Array(totalBytes);
+        const allocBytes = (totalBytes + 3) & ~3;
+        this._uploadScratch = new Uint8Array(allocBytes);
+        this._uploadScratchU32 = new Uint32Array(
+          this._uploadScratch.buffer,
+          this._uploadScratch.byteOffset,
+          allocBytes >>> 2
+        );
         this._uploadScratchView0 = null;
         this._uploadScratchView0Len = 0;
         this._uploadScratchView1 = null;
@@ -1567,12 +1648,22 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       }
 
       const isSharedSrc = isSharedArrayBufferView(src);
+      const queue = this._device && this._device.queue ? this._device.queue : null;
+      if (queue !== this._sharedDirectQueue) {
+        this._sharedDirectQueue = queue;
+        this._sharedDirectSupported = null;
+      }
+      const canDirectShared =
+        !this._stagingPool &&
+        isSharedSrc &&
+        this._allowSharedDirectUpload &&
+        this._sharedDirectSupported !== false;
 
       // WebGPU `GPUQueue.writeTexture` does NOT require 256-byte `bytesPerRow` alignment —
       // only `copyBufferToTexture` (stagingPool) does. When `allowUnalignedDirectUpload` is
       // enabled and we are uploading via `queue.writeTexture`, skip the per-row CPU repack
-      // completely (zero-copy for plain ArrayBuffers, single bulk `TypedArray.set()` into the
-      // persistent scratch buffer for SharedArrayBuffers).
+      // completely (zero-copy for plain ArrayBuffers and modern SAB-capable queues, single
+      // bulk `TypedArray.set()` into the persistent scratch buffer when SAB copy is required).
       if (!this._stagingPool && this._allowUnalignedDirectUpload) {
         const minRequiredBytes =
           height > 1 ? srcStride * (height - 1) + tightRowBytes : tightRowBytes;
@@ -1582,7 +1673,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         const srcSlice =
           src.byteLength === directTotalBytes ? src : src.subarray(0, directTotalBytes);
         const out = this._preparedPlaneScratch;
-        if (isSharedSrc) {
+        if (isSharedSrc && !canDirectShared) {
           const dst = this._ensureUploadScratch(directTotalBytes);
           dst.set(srcSlice, 0);
           out.data = dst;
@@ -1605,7 +1696,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       const directTotalBytes = srcStride * height;
 
       if (isSrcStrideAligned && src.byteLength >= directTotalBytes) {
-        if (!this._stagingPool && isSharedSrc) {
+        if (!this._stagingPool && isSharedSrc && !canDirectShared) {
           const srcSlice =
             src.byteLength === directTotalBytes ? src : src.subarray(0, directTotalBytes);
           const dst = this._ensureUploadScratch(directTotalBytes);
@@ -1642,7 +1733,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         label,
         scratchView,
         this._preparedPlaneScratch,
-        true
+        true,
+        this._uploadScratchU32
       );
     }
 
@@ -1661,7 +1753,43 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       this._uploadSizeScratch.height = height;
       this._uploadSizeScratch.depthOrArrayLayers = 1;
 
-      this._device.queue.writeTexture(
+      const queue = this._device.queue;
+      if (isSharedArrayBufferView(data)) {
+        if (queue !== this._sharedDirectQueue) {
+          this._sharedDirectQueue = queue;
+          this._sharedDirectSupported = null;
+        }
+        if (this._allowSharedDirectUpload && this._sharedDirectSupported !== false) {
+          try {
+            queue.writeTexture(
+              this._uploadDestinationScratch,
+              data,
+              this._uploadDataLayoutScratch,
+              this._uploadSizeScratch
+            );
+            this._sharedDirectSupported = true;
+            this._sharedDirectUploads += 1;
+            return;
+          } catch (error) {
+            if (!(error instanceof TypeError) && (!error || error.name !== 'TypeError')) {
+              throw error;
+            }
+            this._sharedDirectSupported = false;
+            this._sharedDirectFallbackCount += 1;
+          }
+        }
+        const dst = this._ensureUploadScratch(data.byteLength);
+        dst.set(data, 0);
+        queue.writeTexture(
+          this._uploadDestinationScratch,
+          dst,
+          this._uploadDataLayoutScratch,
+          this._uploadSizeScratch
+        );
+        return;
+      }
+
+      queue.writeTexture(
         this._uploadDestinationScratch,
         data,
         this._uploadDataLayoutScratch,
@@ -3105,6 +3233,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       }
       this._clearScratchRefs();
       this._resetExternalTextureViews();
+      this._sharedDirectQueue = null;
+      this._sharedDirectSupported = null;
       this._pixelFormat = null;
       this._frameWidth = 0;
       this._frameHeight = 0;
@@ -3291,7 +3421,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       }
 
       const elapsed = nowMs - this._lastAdvanceMs;
-      if (elapsed + 1e-6 >= intervalMs) {
+      const jitterTol =
+        this._pacingJitterToleranceMs > 0
+          ? Math.min(this._pacingJitterToleranceMs, intervalMs * 0.25)
+          : 0;
+      if (elapsed + jitterTol + 1e-6 >= intervalMs) {
         if (elapsed >= intervalMs * 2) {
           const missedIntervals = Math.floor((elapsed + 1e-6) / intervalMs) - 1;
           if (missedIntervals > 0) {
@@ -3356,6 +3490,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       this._bytesUploaded = 0;
       this._directZeroCopyUploads = 0;
       this._chromaRepackUploads = 0;
+      this._sharedDirectUploads = 0;
+      this._sharedDirectFallbackCount = 0;
       this._bindGroupCacheHits = 0;
       this._bindGroupCacheMisses = 0;
       this._uniformWritesSkipped = 0;
@@ -3444,6 +3580,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       target.pipelineReady = this._pipeline !== null;
       target.usesStagingPool = this._stagingPool !== null;
       target.allowUnalignedDirectUpload = this._allowUnalignedDirectUpload;
+      target.allowSharedDirectUpload = this._allowSharedDirectUpload;
+      target.pacingJitterToleranceMs = this._pacingJitterToleranceMs;
+      target.sharedDirectUploads = sanitizeNonNegativeInteger(this._sharedDirectUploads);
+      target.sharedDirectFallbackCount = sanitizeNonNegativeInteger(this._sharedDirectFallbackCount);
       target.pendingUploads = this._pendingUploads.length;
       target.destroyed = this._destroyed;
       return target;
@@ -3463,10 +3603,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       this._releasePipelineResources();
 
       this._uploadScratch = null;
+      this._uploadScratchU32 = null;
       this._uploadScratchView0 = null;
       this._uploadScratchView0Len = 0;
       this._uploadScratchView1 = null;
       this._uploadScratchView1Len = 0;
+      this._sharedDirectQueue = null;
+      this._sharedDirectSupported = null;
       this._clearScratchRefs();
       this._externalTextureViews = null;
       this._activeSlotIndex = 0;

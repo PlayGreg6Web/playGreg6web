@@ -2108,6 +2108,12 @@
       if (processor._stagingHelper) {
         processor._stagingHelper.resetForDeviceLoss(safeDestroy);
       }
+      if (
+        processor._resourceOps &&
+        typeof processor._resourceOps.resetForDeviceLoss === 'function'
+      ) {
+        processor._resourceOps.resetForDeviceLoss();
+      }
       if (processor._transcodeScratchPool && typeof processor._transcodeScratchPool.reset === 'function') {
         processor._transcodeScratchPool.reset(safeDestroy);
       }
