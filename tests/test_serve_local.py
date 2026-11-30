@@ -2203,6 +2203,86 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
         self.assertEqual(hdr_static.get("Content-Type"), "application/json")
         self.assertEqual(body_static, static_bytes)
 
+    def _write_reflect_with_ps_location(self, path: Path, location: int) -> None:
+        path.write_text(
+            json.dumps({
+                "schema": "playgta6-stage-reflection",
+                "version": 1,
+                "stages": {
+                    "0x00000000000000f1": {
+                        "stage": "fragment",
+                        "bindings": [],
+                        "ps_inputs": [{"semantic_reg": 2, "location": location}],
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+
+    def test_interstage_cache_detects_same_size_same_mtime_replacement(self) -> None:
+        shaders_dir = self.data_root / "shaders"
+        shaders_dir.mkdir(exist_ok=True)
+        reflect_path = shaders_dir / "swap.wgsl.pack.reflect.json"
+        self._write_reflect_with_ps_location(reflect_path, 1)
+        url = "/shaders/swap.wgsl.pack.interstage.json"
+        st1, hdr1, body1 = self._request("GET", url)
+        self.assertEqual(st1, 200)
+        etag1 = hdr1.get("ETag")
+        self.assertEqual(json.loads(body1)["stages"]["0x00000000000000f1"]["ps_inputs"][0]["location"], 1)
+
+        # Atomically replace with equal-size content and the original timestamps restored.
+        prev = reflect_path.stat()
+        tmp_path = shaders_dir / "swap.tmp"
+        self._write_reflect_with_ps_location(tmp_path, 7)
+        self.assertEqual(tmp_path.stat().st_size, prev.st_size)
+        os.utime(tmp_path, ns=(prev.st_atime_ns, prev.st_mtime_ns))
+        os.replace(tmp_path, reflect_path)
+        self.assertEqual(reflect_path.stat().st_mtime_ns, prev.st_mtime_ns)
+
+        st_cond, _, _ = self._request("GET", url, headers={"If-None-Match": etag1})
+        self.assertEqual(st_cond, 200)
+        st2, hdr2, body2 = self._request("GET", url)
+        self.assertEqual(st2, 200)
+        self.assertNotEqual(hdr2.get("ETag"), etag1)
+        self.assertEqual(json.loads(body2)["stages"]["0x00000000000000f1"]["ps_inputs"][0]["location"], 7)
+        stats = self.httpd.interstage_sidecar_cache.stats()
+        self.assertEqual(stats["misses"], 2)
+        self.assertGreaterEqual(stats["hits"], 1)
+
+    def test_interstage_cache_does_not_publish_bytes_from_source_changed_during_parse(self) -> None:
+        reflect_path = Path(self.tmp.name) / "racy.wgsl.pack.reflect.json"
+        self._write_reflect_with_ps_location(reflect_path, 1)
+        cache = serve_local._InterstageSidecarCache(max_entries=4)
+        real_extract = serve_local.extract_interstage_sidecar_bytes
+        calls = {"n": 0}
+
+        def extract_then_touch(path, source=None):
+            data = real_extract(path, source)
+            calls["n"] += 1
+            if calls["n"] == 1:
+                st = path.stat()
+                os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 3_000_000_000))
+            return data
+
+        with mock.patch.object(serve_local, "extract_interstage_sidecar_bytes", extract_then_touch):
+            body, st = cache.get_or_build(reflect_path)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(st.st_mtime_ns, reflect_path.stat().st_mtime_ns)
+        self.assertEqual(cache.stats(), {"entries": 1, "hits": 0, "misses": 2})
+        self.assertEqual(cache.get_or_build(reflect_path)[0], body)
+        self.assertEqual(cache.stats()["hits"], 1)
+
+        def always_touch(path, source=None):
+            st = path.stat()
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+            return b"{}"
+
+        cache.clear()
+        with mock.patch.object(serve_local, "extract_interstage_sidecar_bytes", always_touch):
+            with self.assertRaises(OSError):
+                cache.get_or_build(reflect_path)
+        self.assertEqual(cache.stats()["entries"], 0)
+
     def test_stale_shader_pack_interstage_health_warning(self):
         """Large .reflect.json with 0 vs_outputs/ps_inputs surfaces a sanitized stale-pack warning."""
         import sys

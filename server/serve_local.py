@@ -368,14 +368,18 @@ def inspect_shader_pack_interstage_health(
     return None, None
 
 
-def extract_interstage_sidecar_bytes(reflect_path: Path) -> bytes:
+def extract_interstage_sidecar_bytes(reflect_path: Path, source: Any = None) -> bytes:
     """Extract a compact `playgta6-stage-reflection` v3 interstage JSON from a `.reflect.json` file.
 
     Retains only stages with non-empty `vs_outputs` (vertex) or `ps_inputs` (fragment) so the
     browser GPU worker can fetch ~20-40 KiB instead of parsing an 80+ MiB full sidecar.
+    `source`, when given, is an already-open binary handle for `reflect_path` to parse instead.
     """
-    with reflect_path.open(encoding="utf-8-sig") as f:
-        doc = json.load(f)
+    if source is not None:
+        doc = json.loads(source.read())
+    else:
+        with reflect_path.open(encoding="utf-8-sig") as f:
+            doc = json.load(f)
     if not isinstance(doc, dict) or doc.get("schema") != STAGE_REFLECTION_SCHEMA:
         raise ValueError("invalid stage reflection sidecar schema")
     stages = doc.get("stages")
@@ -424,30 +428,48 @@ def extract_interstage_sidecar_bytes(reflect_path: Path) -> bytes:
 class _InterstageSidecarCache:
     """Thread-safe bounded LRU cache for dynamically extracted `.interstage.json` UTF-8 bytes.
 
-    Keyed by `(realpath, mtime_ns, size)` so edits to `<name>.reflect.json` automatically
-    invalidate cached bytes, with per-key coalescing to avoid redundant parses of 80+ MiB files.
+    Keyed by `(realpath, file_identity)` of the opened `<name>.reflect.json` handle (dev/ino/
+    size/mtime_ns, plus ctime_ns off Windows), so edits and atomic replacements invalidate
+    cached bytes on every platform, with per-key coalescing to avoid redundant parses of 80+
+    MiB files. Bytes are parsed from the same handle whose identity forms the key, and are only
+    published if that identity is unchanged after the parse.
     """
+
+    _MAX_BUILD_ATTEMPTS = 3
 
     def __init__(self, max_entries: int = DEFAULT_INTERSTAGE_CACHE_SIZE) -> None:
         self._max_entries = max(0, max_entries)
         self._lock = threading.Lock()
-        self._entries: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
-        self._inflight: dict[tuple[str, int, int], threading.Event] = {}
+        self._entries: OrderedDict[tuple[str, tuple[int, ...]], bytes] = OrderedDict()
+        self._inflight: dict[tuple[str, tuple[int, ...]], threading.Event] = {}
         self._hits = 0
         self._misses = 0
 
     def get_or_build(
         self,
         reflect_path: Path,
-        st: os.stat_result,
         *,
         realpath: str | None = None,
-    ) -> bytes:
+    ) -> tuple[bytes, os.stat_result]:
+        """Return `(compact_bytes, stat)` where `stat` describes the source the bytes came from."""
         resolved_key_path = realpath if realpath is not None else os.path.realpath(reflect_path)
-        cache_key = (resolved_key_path, st.st_mtime_ns, st.st_size)
-        if self._max_entries <= 0:
-            return extract_interstage_sidecar_bytes(reflect_path)
+        for _ in range(self._MAX_BUILD_ATTEMPTS):
+            with reflect_path.open("rb") as f:
+                st = os.fstat(f.fileno())
+                result = self._get_or_build_from(reflect_path, f, st, resolved_key_path)
+            if result is not None:
+                return result, st
+        raise OSError("reflection sidecar kept changing while it was parsed")
 
+    def _get_or_build_from(
+        self, reflect_path: Path, f: Any, st: os.stat_result, resolved_key_path: str
+    ) -> bytes | None:
+        identity = _range_cache.file_identity(st)
+        if self._max_entries <= 0:
+            data = extract_interstage_sidecar_bytes(reflect_path, f)
+            return data if _range_cache.file_identity(os.fstat(f.fileno())) == identity else None
+
+        cache_key = (resolved_key_path, identity)
         while True:
             with self._lock:
                 cached = self._entries.get(cache_key)
@@ -466,7 +488,9 @@ class _InterstageSidecarCache:
                 inflight_ev.wait()
 
         try:
-            data = extract_interstage_sidecar_bytes(reflect_path)
+            data = extract_interstage_sidecar_bytes(reflect_path, f)
+            # An in-place rewrite during the parse may have mixed old and new bytes.
+            unchanged = _range_cache.file_identity(os.fstat(f.fileno())) == identity
         except Exception:
             with self._lock:
                 self._inflight.pop(cache_key, None)
@@ -475,13 +499,14 @@ class _InterstageSidecarCache:
 
         with self._lock:
             self._misses += 1
-            self._entries[cache_key] = data
-            self._entries.move_to_end(cache_key)
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
+            if unchanged:
+                self._entries[cache_key] = data
+                self._entries.move_to_end(cache_key)
+                while len(self._entries) > self._max_entries:
+                    self._entries.popitem(last=False)
             self._inflight.pop(cache_key, None)
             inflight_ev.set()
-        return data
+        return data if unchanged else None
 
     def clear(self) -> None:
         with self._lock:
@@ -1615,11 +1640,11 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
 
         cache = self._get_interstage_sidecar_cache()
         try:
-            body = cache.get_or_build(reflect_path, st, realpath=str(reflect_path))
+            body, st = cache.get_or_build(reflect_path, realpath=str(reflect_path))
         except (OSError, ValueError):
             return False
 
-        etag = f'"interstage-{st.st_size:x}-{st.st_mtime_ns:x}"'
+        etag = '"interstage-' + "-".join(f"{part:x}" for part in _range_cache.file_identity(st)) + '"'
         last_modified = _format_mtime_http_date(st.st_mtime)
         if_match = self._get_combined_header("If-Match")
         if if_match is not None and not etag_matches_if_match(if_match, etag):
