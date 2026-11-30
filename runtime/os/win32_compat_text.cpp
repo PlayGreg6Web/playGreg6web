@@ -160,12 +160,17 @@ const char16_t* const kDayNames[7] = {u"Sunday",   u"Monday", u"Tuesday", u"Wedn
                                       u"Thursday", u"Friday", u"Saturday"};
 
 void append_number(std::u16string& out, uint32_t value, int min_digits) {
-    std::string digits = std::to_string(value);
-    while (static_cast<int>(digits.size()) < min_digits) {
-        digits.insert(digits.begin(), '0');
+    char digits[16];
+    int n = 0;
+    do {
+        digits[n++] = static_cast<char>('0' + (value % 10u));
+        value /= 10u;
+    } while (value != 0);
+    for (int pad = n; pad < min_digits; ++pad) {
+        out.push_back(u'0');
     }
-    for (char c : digits) {
-        out.push_back(static_cast<char16_t>(c));
+    while (n > 0) {
+        out.push_back(static_cast<char16_t>(digits[--n]));
     }
 }
 
@@ -212,7 +217,11 @@ std::u16string format_pattern(const Pg6SystemTime& st, std::u16string_view patte
                     append_number(out, st.day, static_cast<int>(run));
                 } else {
                     const char16_t* name = kDayNames[weekday_of(st)];
-                    out.append(run == 3 ? std::u16string(name, 3) : std::u16string(name));
+                    if (run == 3) {
+                        out.append(name, 3);
+                    } else {
+                        out.append(name);
+                    }
                 }
                 break;
             case u'M':
@@ -220,7 +229,11 @@ std::u16string format_pattern(const Pg6SystemTime& st, std::u16string_view patte
                     append_number(out, st.month, static_cast<int>(run));
                 } else {
                     const char16_t* name = kMonthNames[st.month - 1];
-                    out.append(run == 3 ? std::u16string(name, 3) : std::u16string(name));
+                    if (run == 3) {
+                        out.append(name, 3);
+                    } else {
+                        out.append(name);
+                    }
                 }
                 break;
             case u'y':
@@ -263,7 +276,7 @@ std::u16string format_pattern(const Pg6SystemTime& st, std::u16string_view patte
 
 // The shared "write a string result" protocol of the date/time/locale APIs: cch == 0 queries the
 // size (including the NUL); too small a buffer is ERROR_INSUFFICIENT_BUFFER.
-int32_t return_u16(const std::u16string& text, char16_t* dst, int32_t cch) {
+int32_t return_u16(std::u16string_view text, char16_t* dst, int32_t cch) {
     if (cch < 0 || (cch > 0 && dst == nullptr)) {
         win32::SetLastError(win32::ERROR_INVALID_PARAMETER);
         return 0;
@@ -277,7 +290,9 @@ int32_t return_u16(const std::u16string& text, char16_t* dst, int32_t cch) {
         win32::SetLastError(win32::ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
-    std::memcpy(dst, text.data(), text.size() * sizeof(char16_t));
+    if (!text.empty()) {
+        std::memcpy(dst, text.data(), text.size() * sizeof(char16_t));
+    }
     dst[text.size()] = 0;
     win32::SetLastError(win32::ERROR_SUCCESS);
     return needed;
@@ -493,9 +508,68 @@ int32_t pg6_win32_multi_byte_to_wide_char(uint32_t code_page,
                                          : static_cast<size_t>(cb_multi_byte);
     const auto* s = reinterpret_cast<const uint8_t*>(multi_byte_str);
 
+    // Fast path for non-strict single-byte code pages: every input byte produces 1 UTF-16 unit.
+    if (codec != Codec::Utf8 && !(codec == Codec::Ascii && strict)) {
+        if (cch_wide_char == 0) {
+            win32::SetLastError(win32::ERROR_SUCCESS);
+            return static_cast<int32_t>(n);
+        }
+        const size_t cap = static_cast<size_t>(cch_wide_char);
+        const size_t limit = n < cap ? n : cap;
+        if (codec == Codec::Latin1) {
+            for (size_t i = 0; i < limit; ++i) {
+                wide_char_str[i] = static_cast<char16_t>(s[i]);
+            }
+        } else if (codec == Codec::Win1252) {
+            for (size_t i = 0; i < limit; ++i) {
+                const uint8_t b = s[i];
+                wide_char_str[i] = (b >= 0x80 && b < 0xA0) ? kCp1252High[b - 0x80]
+                                                           : static_cast<char16_t>(b);
+            }
+        } else {
+            // Non-strict ASCII
+            for (size_t i = 0; i < limit; ++i) {
+                const uint8_t b = s[i];
+                wide_char_str[i] = b < 0x80 ? static_cast<char16_t>(b) : char16_t{0xFFFD};
+            }
+        }
+        if (n > cap) {
+            win32::SetLastError(win32::ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        win32::SetLastError(win32::ERROR_SUCCESS);
+        return static_cast<int32_t>(n);
+    }
+
     WideSink sink{wide_char_str, cch_wide_char};
-    for (size_t i = 0; i < n;) {
-        if (codec == Codec::Utf8) {
+    if (codec == Codec::Utf8) {
+        size_t i = 0;
+        while (i < n) {
+            // SWAR 8-byte ASCII batch fast path (covers the vast majority of paths/asset names).
+            if (i + 8 <= n) {
+                uint64_t word = 0;
+                std::memcpy(&word, s + i, sizeof(word));
+                if ((word & 0x8080808080808080ULL) == 0) {
+                    if (cch_wide_char == 0) {
+                        sink.count += 8;
+                        i += 8;
+                        continue;
+                    }
+                    if (sink.count + 8 <= cch_wide_char) {
+                        char16_t* dst = wide_char_str + sink.count;
+                        for (size_t k = 0; k < 8; ++k) {
+                            dst[k] = static_cast<char16_t>(s[i + k]);
+                        }
+                        sink.count += 8;
+                        i += 8;
+                        continue;
+                    }
+                }
+            }
+            if (s[i] < 0x80) {
+                sink.put(s[i++]);
+                continue;
+            }
             const Utf8Scalar d = decode_utf8_at(s, n, i);
             i += d.length;
             if (!d.valid) {
@@ -511,21 +585,16 @@ int32_t pg6_win32_multi_byte_to_wide_char(uint32_t code_page,
             } else {
                 sink.put(static_cast<char16_t>(d.cp));
             }
-            continue;
         }
-        const uint8_t b = s[i++];
-        if (b < 0x80) {
-            sink.put(b);
-        } else if (codec == Codec::Ascii) {
-            if (strict) {
+    } else {
+        // Strict US-ASCII
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t b = s[i];
+            if (b >= 0x80) {
                 win32::SetLastError(win32::ERROR_NO_UNICODE_TRANSLATION);
                 return 0;
             }
-            sink.put(0xFFFD);
-        } else if (codec == Codec::Win1252 && b < 0xA0) {
-            sink.put(kCp1252High[b - 0x80]);
-        } else {
-            sink.put(b);  // Latin-1 range: byte value == code point
+            sink.put(b);
         }
     }
     if (sink.overflow) {
@@ -580,23 +649,27 @@ int32_t pg6_win32_wide_char_to_multi_byte(uint32_t code_page,
 
     ByteSink sink{multi_byte_str, cb_multi_byte};
     bool used_default = false;
-    for (size_t i = 0; i < n; ++i) {
-        const char16_t c = wide_char_str[i];
-        uint32_t cp = c;
-        bool paired = false;
-        bool lone = false;
-        if (is_high_surrogate(c)) {
-            if (i + 1 < n && is_low_surrogate(wide_char_str[i + 1])) {
-                cp = 0x10000u + ((static_cast<uint32_t>(c) - 0xD800u) << 10) +
-                     (static_cast<uint32_t>(wide_char_str[i + 1]) - 0xDC00u);
-                paired = true;
-            } else {
+    if (codec == Codec::Utf8) {
+        for (size_t i = 0; i < n; ++i) {
+            const char16_t c = wide_char_str[i];
+            if (c < 0x80) {
+                sink.put(static_cast<uint8_t>(c));
+                continue;
+            }
+            uint32_t cp = c;
+            bool paired = false;
+            bool lone = false;
+            if (is_high_surrogate(c)) {
+                if (i + 1 < n && is_low_surrogate(wide_char_str[i + 1])) {
+                    cp = 0x10000u + ((static_cast<uint32_t>(c) - 0xD800u) << 10) +
+                         (static_cast<uint32_t>(wide_char_str[i + 1]) - 0xDC00u);
+                    paired = true;
+                } else {
+                    lone = true;
+                }
+            } else if (is_low_surrogate(c)) {
                 lone = true;
             }
-        } else if (is_low_surrogate(c)) {
-            lone = true;
-        }
-        if (codec == Codec::Utf8) {
             if (lone) {
                 if (strict) {
                     win32::SetLastError(win32::ERROR_NO_UNICODE_TRANSLATION);
@@ -604,9 +677,7 @@ int32_t pg6_win32_wide_char_to_multi_byte(uint32_t code_page,
                 }
                 cp = 0xFFFD;
             }
-            if (cp < 0x80) {
-                sink.put(static_cast<uint8_t>(cp));
-            } else if (cp < 0x800) {
+            if (cp < 0x800) {
                 sink.put(static_cast<uint8_t>(0xC0 | (cp >> 6)));
                 sink.put(static_cast<uint8_t>(0x80 | (cp & 0x3F)));
             } else if (cp < 0x10000) {
@@ -622,37 +693,52 @@ int32_t pg6_win32_wide_char_to_multi_byte(uint32_t code_page,
             if (paired) {
                 ++i;
             }
-            continue;
         }
-
-        // Single-byte code pages.
-        int byte = -1;
-        if (!paired && !lone) {
-            if (cp < 0x80) {
-                byte = static_cast<int>(cp);
-            } else if (codec == Codec::Latin1 && cp < 0x100) {
-                byte = static_cast<int>(cp);
-            } else if (codec == Codec::Win1252) {
-                if (cp >= 0xA0 && cp <= 0xFF) {
-                    byte = static_cast<int>(cp);
+    } else {
+        // Single-byte code pages (Win1252, Latin1, Ascii).
+        for (size_t i = 0; i < n; ++i) {
+            const char16_t c = wide_char_str[i];
+            if (c < 0x80) {
+                sink.put(static_cast<uint8_t>(c));
+                continue;
+            }
+            bool paired = false;
+            bool lone = false;
+            if (is_high_surrogate(c)) {
+                if (i + 1 < n && is_low_surrogate(wide_char_str[i + 1])) {
+                    paired = true;
                 } else {
-                    for (int k = 0; k < 32; ++k) {
-                        if (kCp1252High[k] == cp) {
-                            byte = 0x80 + k;
-                            break;
+                    lone = true;
+                }
+            } else if (is_low_surrogate(c)) {
+                lone = true;
+            }
+            int byte = -1;
+            if (!paired && !lone) {
+                if (codec == Codec::Latin1 && c < 0x100) {
+                    byte = static_cast<int>(c);
+                } else if (codec == Codec::Win1252) {
+                    if (c >= 0xA0 && c <= 0xFF) {
+                        byte = static_cast<int>(c);
+                    } else {
+                        for (int k = 0; k < 32; ++k) {
+                            if (kCp1252High[k] == c) {
+                                byte = 0x80 + k;
+                                break;
+                            }
                         }
                     }
                 }
             }
-        }
-        if (byte >= 0) {
-            sink.put(static_cast<uint8_t>(byte));
-        } else {
-            sink.put(fallback);  // no best-fit mapping: every unmappable character is the default
-            used_default = true;
-        }
-        if (paired) {
-            ++i;
+            if (byte >= 0) {
+                sink.put(static_cast<uint8_t>(byte));
+            } else {
+                sink.put(fallback);  // no best-fit mapping: every unmappable character is the default
+                used_default = true;
+            }
+            if (paired) {
+                ++i;
+            }
         }
     }
     if (sink.overflow) {
