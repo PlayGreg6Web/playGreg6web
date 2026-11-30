@@ -817,7 +817,7 @@ void test_host_busy_build_rate_limit() {
         CHECK(gap >= 35);
     }
     CHECK(pipeline_prewarm().progress().done == 4);
-    CHECK(prewarm_host_report_json().find("\"busy_builds\": 4}") != std::string::npos);
+    CHECK(prewarm_host_report_json().find("\"busy_builds\": 4,") != std::string::npos);
     pipeline_prewarm().reset();
 
     // Without may_build_busy a busy pump never gets a build (the old behaviour).
