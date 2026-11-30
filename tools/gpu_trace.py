@@ -308,6 +308,53 @@ for _bit, _name in TEXTURE_USAGE_FLAGS:
     TEXTURE_USAGE_KNOWN_MASK |= _bit
 
 OPCODE_NAMES: dict[int, str] = {op.value: op.name for op in GpuOpcode}
+_MAX_KNOWN_OPCODE = max(op.value for op in GpuOpcode)
+_OPCODE_BY_ID: tuple[tuple[GpuOpcode, str] | None, ...] = tuple(
+    (GpuOpcode(i), GpuOpcode(i).name) if i in OPCODE_NAMES else None
+    for i in range(_MAX_KNOWN_OPCODE + 1)
+)
+_OPCODE_BY_ID_LEN = len(_OPCODE_BY_ID)
+
+_SHADER_STAGE_LOOKUP: dict[int, tuple[str, bool]] = {
+    e.value: (e.name, True) for e in GpuShaderStage
+}
+_TOPOLOGY_LOOKUP: dict[int, tuple[str, str | None, bool]] = {
+    e.value: (e.name, TOPOLOGY_WEBGPU_NAMES[e], True) for e in GpuPrimitiveTopology
+}
+_TEXTURE_FORMAT_LOOKUP: dict[int, tuple[str, str | None, bool]] = {
+    e.value: (e.name, TEXTURE_FORMAT_WEBGPU_NAMES[e], True) for e in GpuTextureFormat
+}
+_TEXTURE_DIM_LOOKUP: dict[int, tuple[str, str | None, bool]] = {
+    e.value: (e.name, TEXTURE_DIMENSION_WEBGPU_NAMES[e], True) for e in GpuTextureDimension
+}
+_ADDRESS_MODE_LOOKUP: dict[int, tuple[str, str | None, bool]] = {
+    e.value: (e.name, ADDRESS_MODE_WEBGPU_NAMES[e], True) for e in GpuAddressMode
+}
+_FILTER_MODE_LOOKUP: dict[int, tuple[str, str | None, bool]] = {
+    e.value: (e.name, FILTER_MODE_WEBGPU_NAMES[e], True) for e in GpuFilterMode
+}
+_BIND_RESOURCE_TYPE_LOOKUP: dict[int, tuple[str, bool]] = {
+    e.value: (e.name, True) for e in GpuBindResourceType
+}
+_INDEX_FORMAT_LOOKUP: dict[int, tuple[str, str | None, bool]] = {
+    e.value: (e.name, INDEX_FORMAT_WEBGPU_NAMES[e], True) for e in GpuIndexFormat
+}
+
+_TOPOLOGY_WEBGPU_TUPLE: tuple[str, ...] = tuple(TOPOLOGY_WEBGPU_NAMES.values())
+_ADDRESS_MODE_WEBGPU_TUPLE: tuple[str, ...] = tuple(ADDRESS_MODE_WEBGPU_NAMES.values())
+_FILTER_MODE_WEBGPU_TUPLE: tuple[str, ...] = tuple(FILTER_MODE_WEBGPU_NAMES.values())
+
+_U32_STRUCT = struct.Struct("<I")
+_F32_STRUCT = struct.Struct("<f")
+_U32_ARRAY_STRUCTS: tuple[struct.Struct, ...] = tuple(
+    struct.Struct(f"<{i}I") for i in range(17)
+)
+
+_TEXTURE_USAGE_CACHE: tuple[tuple[str, ...], ...] = tuple(
+    tuple(name for bit, name in TEXTURE_USAGE_FLAGS if mask & bit)
+    for mask in range(TEXTURE_USAGE_KNOWN_MASK + 1)
+)
+_BUFFER_USAGE_CACHE: dict[int, tuple[str, ...]] = {}
 
 # v2 "WebGPU enum codes" (docs/gpu_commands.md; numbering of pso::Wgpu* in runtime/gpu/pso_cache.h).
 WGPU_TEXTURE_FORMAT_NAMES: tuple[str, ...] = (
@@ -363,14 +410,29 @@ BINDING_SUBTYPE_NAMES: dict[int, tuple[str, ...]] = {
     3: ("write-only", "read-only", "read-write"),
 }
 SHADER_STAGE_BITS: tuple[tuple[int, str], ...] = ((0x1, "VERTEX"), (0x2, "FRAGMENT"), (0x4, "COMPUTE"))
+_SHADER_STAGE_VIS_CACHE: tuple[tuple[str, ...], ...] = tuple(
+    tuple(name for bit, name in SHADER_STAGE_BITS if mask & bit)
+    for mask in range(8)
+)
+
+_V2_SIMPLE_LAYOUTS: dict[int, tuple[struct.Struct, tuple[str, ...]]] = {
+    GpuOpcode.SetViewport: (
+        SET_VIEWPORT_STRUCT,
+        ("x", "y", "width", "height", "min_depth", "max_depth"),
+    ),
+    GpuOpcode.SetScissorRect: (SET_SCISSOR_RECT_STRUCT, ("x", "y", "width", "height")),
+    GpuOpcode.SetBlendConstant: (SET_BLEND_CONSTANT_STRUCT, ("r", "g", "b", "a")),
+    GpuOpcode.SetStencilReference: (SET_STENCIL_REFERENCE_STRUCT, ("reference",)),
+}
 
 
 def fnv1a_64(data: bytes | bytearray | memoryview) -> int:
     """Compute unsigned 64-bit FNV-1a hash over raw bytes."""
     h = FNV1A_64_OFFSET_BASIS
+    prime = FNV1A_64_PRIME
+    mask = FNV1A_64_MASK
     for byte in data:
-        h ^= byte
-        h = (h * FNV1A_64_PRIME) & FNV1A_64_MASK
+        h = ((h ^ byte) * prime) & mask
     return h
 
 
@@ -381,8 +443,13 @@ def crc32_hex(data: bytes | bytearray | memoryview) -> str:
 
 def decode_buffer_usage(usage_flags: int) -> tuple[list[str], int]:
     """Decode GPUBufferUsage bitmask into ordered flag names and unknown bits."""
-    names = [name for bit, name in BUFFER_USAGE_FLAGS if usage_flags & bit]
     unknown_bits = usage_flags & ~BUFFER_USAGE_KNOWN_MASK
+    known_bits = usage_flags & BUFFER_USAGE_KNOWN_MASK
+    cached = _BUFFER_USAGE_CACHE.get(known_bits)
+    if cached is None:
+        cached = tuple(name for bit, name in BUFFER_USAGE_FLAGS if known_bits & bit)
+        _BUFFER_USAGE_CACHE[known_bits] = cached
+    names = list(cached)
     if unknown_bits:
         names.append(f"UNKNOWN(0x{unknown_bits:x})")
     return names, unknown_bits
@@ -390,25 +457,24 @@ def decode_buffer_usage(usage_flags: int) -> tuple[list[str], int]:
 
 def decode_shader_stage(stage: int) -> tuple[str, bool]:
     """Return human-readable shader stage name and whether it is known."""
-    try:
-        return GpuShaderStage(stage).name, True
-    except ValueError:
-        return f"Unknown({stage})", False
+    hit = _SHADER_STAGE_LOOKUP.get(stage)
+    if hit is not None:
+        return hit
+    return f"Unknown({stage})", False
 
 
 def decode_primitive_topology(topology: int) -> tuple[str, str | None, bool]:
     """Return (enum_name, webgpu_name_or_none, is_known) for topology value."""
-    try:
-        enum_val = GpuPrimitiveTopology(topology)
-        return enum_val.name, TOPOLOGY_WEBGPU_NAMES[enum_val], True
-    except ValueError:
-        return f"Unknown({topology})", None, False
+    hit = _TOPOLOGY_LOOKUP.get(topology)
+    if hit is not None:
+        return hit
+    return f"Unknown({topology})", None, False
 
 
 def decode_texture_usage(usage_flags: int) -> tuple[list[str], int]:
     """Decode GPUTextureUsage bitmask into ordered flag names and unknown bits."""
-    names = [name for bit, name in TEXTURE_USAGE_FLAGS if usage_flags & bit]
     unknown_bits = usage_flags & ~TEXTURE_USAGE_KNOWN_MASK
+    names = list(_TEXTURE_USAGE_CACHE[usage_flags & TEXTURE_USAGE_KNOWN_MASK])
     if unknown_bits:
         names.append(f"UNKNOWN(0x{unknown_bits:x})")
     return names, unknown_bits
@@ -416,70 +482,64 @@ def decode_texture_usage(usage_flags: int) -> tuple[list[str], int]:
 
 def decode_texture_format(texture_format: int) -> tuple[str, str | None, bool]:
     """Return (enum_name, webgpu_name_or_none, is_known) for GpuTextureFormat."""
-    try:
-        enum_val = GpuTextureFormat(texture_format)
-        return enum_val.name, TEXTURE_FORMAT_WEBGPU_NAMES[enum_val], True
-    except ValueError:
-        return f"Unknown({texture_format})", None, False
+    hit = _TEXTURE_FORMAT_LOOKUP.get(texture_format)
+    if hit is not None:
+        return hit
+    return f"Unknown({texture_format})", None, False
 
 
 def decode_texture_dimension(dimension: int) -> tuple[str, str | None, bool]:
     """Return (enum_name, webgpu_name_or_none, is_known) for GpuTextureDimension."""
-    try:
-        enum_val = GpuTextureDimension(dimension)
-        return enum_val.name, TEXTURE_DIMENSION_WEBGPU_NAMES[enum_val], True
-    except ValueError:
-        return f"Unknown({dimension})", None, False
+    hit = _TEXTURE_DIM_LOOKUP.get(dimension)
+    if hit is not None:
+        return hit
+    return f"Unknown({dimension})", None, False
 
 
 def decode_address_mode(mode: int) -> tuple[str, str | None, bool]:
     """Return (enum_name, webgpu_name_or_none, is_known) for GpuAddressMode."""
-    try:
-        enum_val = GpuAddressMode(mode)
-        return enum_val.name, ADDRESS_MODE_WEBGPU_NAMES[enum_val], True
-    except ValueError:
-        return f"Unknown({mode})", None, False
+    hit = _ADDRESS_MODE_LOOKUP.get(mode)
+    if hit is not None:
+        return hit
+    return f"Unknown({mode})", None, False
 
 
 def decode_filter_mode(mode: int) -> tuple[str, str | None, bool]:
     """Return (enum_name, webgpu_name_or_none, is_known) for GpuFilterMode."""
-    try:
-        enum_val = GpuFilterMode(mode)
-        return enum_val.name, FILTER_MODE_WEBGPU_NAMES[enum_val], True
-    except ValueError:
-        return f"Unknown({mode})", None, False
+    hit = _FILTER_MODE_LOOKUP.get(mode)
+    if hit is not None:
+        return hit
+    return f"Unknown({mode})", None, False
 
 
 def decode_bind_resource_type(resource_type: int) -> tuple[str, bool]:
     """Return (enum_name, is_known) for GpuBindResourceType."""
-    try:
-        return GpuBindResourceType(resource_type).name, True
-    except ValueError:
-        return f"Unknown({resource_type})", False
+    hit = _BIND_RESOURCE_TYPE_LOOKUP.get(resource_type)
+    if hit is not None:
+        return hit
+    return f"Unknown({resource_type})", False
 
 
 def decode_index_format(index_format: int) -> tuple[str, str | None, bool]:
     """Return (enum_name, webgpu_name_or_none, is_known) for GpuIndexFormat."""
-    try:
-        enum_val = GpuIndexFormat(index_format)
-        return enum_val.name, INDEX_FORMAT_WEBGPU_NAMES[enum_val], True
-    except ValueError:
-        return f"Unknown({index_format})", None, False
+    hit = _INDEX_FORMAT_LOOKUP.get(index_format)
+    if hit is not None:
+        return hit
+    return f"Unknown({index_format})", None, False
 
 
-def _format_preview(data: bytes | memoryview, preview_bytes: int) -> dict[str, Any]:
-    raw = bytes(data)
-    limit = max(0, preview_bytes)
-    head = raw[:limit]
+def _format_preview(data: bytes | bytearray | memoryview, preview_bytes: int) -> dict[str, Any]:
+    limit = preview_bytes if preview_bytes > 0 else 0
+    head = data[:limit]
     return {
-        "crc32": crc32_hex(raw),
+        "crc32": f"0x{zlib.crc32(data) & 0xFFFFFFFF:08x}",
         "preview_hex": head.hex(),
         "preview_bytes": len(head),
-        "truncated_preview": len(raw) > len(head),
+        "truncated_preview": len(data) > len(head),
     }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TraceDiagnostic:
     """Structured warning or error emitted while decoding a GPU command stream."""
 
@@ -499,7 +559,7 @@ class TraceDiagnostic:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DecodedPacket:
     """Single decoded GPU command packet from a binary stream."""
 
@@ -529,7 +589,7 @@ class DecodedPacket:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BindGroupEntry:
     """Single resource binding entry for CreateBindGroup (32 bytes)."""
 
@@ -541,7 +601,7 @@ class BindGroupEntry:
     reserved: int = 0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FrameSummary:
     """Summary of packets grouped into a frame (BeginFrame..Present)."""
 
@@ -616,7 +676,7 @@ class FrameSummary:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DecodedTrace:
     """Complete decoded representation of a binary GPU command stream."""
 
@@ -629,6 +689,7 @@ class DecodedTrace:
     diagnostics: tuple[TraceDiagnostic, ...]
     strict: bool = False
     _shader_hash_refs: tuple[tuple[int, str], ...] = ()
+    _summary_counts: dict[str, int] | None = None
 
     @property
     def packet_count(self) -> int:
@@ -640,6 +701,8 @@ class DecodedTrace:
 
     @property
     def draw_calls(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["draw_calls"]
         return sum(
             1
             for p in self.packets
@@ -655,6 +718,8 @@ class DecodedTrace:
 
     @property
     def present_count(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["present_count"]
         return sum(1 for p in self.packets if p.opcode == GpuOpcode.Present and p.valid)
 
     def cadence_30fps(self) -> dict[str, Any]:
@@ -669,6 +734,8 @@ class DecodedTrace:
 
     @property
     def draw_indexed_calls(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["draw_indexed_calls"]
         return sum(
             1
             for p in self.packets
@@ -677,18 +744,26 @@ class DecodedTrace:
 
     @property
     def draw_indirect_calls(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["draw_indirect_calls"]
         return sum(1 for p in self.packets if p.opcode == GpuOpcode.DrawIndirect and p.valid)
 
     @property
     def draw_indexed_indirect_calls(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["draw_indexed_indirect_calls"]
         return sum(1 for p in self.packets if p.opcode == GpuOpcode.DrawIndexedIndirect and p.valid)
 
     @property
     def dispatch_indirect_calls(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["dispatch_indirect_calls"]
         return sum(1 for p in self.packets if p.opcode == GpuOpcode.DispatchIndirect and p.valid)
 
     @property
     def compute_dispatches(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["compute_dispatches"]
         return sum(
             1
             for p in self.packets
@@ -697,14 +772,20 @@ class DecodedTrace:
 
     @property
     def compute_passes(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["compute_passes"]
         return sum(f.compute_passes for f in self.frames)
 
     @property
     def textures_created(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["textures_created"]
         return sum(1 for p in self.packets if p.opcode == GpuOpcode.CreateTexture and p.valid)
 
     @property
     def bind_groups_created(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["bind_groups_created"]
         return sum(
             1
             for p in self.packets
@@ -713,50 +794,70 @@ class DecodedTrace:
 
     @property
     def begin_render_passes(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["begin_render_passes"]
         return sum(1 for p in self.packets if p.opcode == GpuOpcode.BeginRenderPass and p.valid)
 
     @property
     def end_render_passes(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["end_render_passes"]
         return sum(1 for p in self.packets if p.opcode == GpuOpcode.EndRenderPass and p.valid)
 
     @property
     def bind_group_layouts_created(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["bind_group_layouts_created"]
         return sum(
             1 for p in self.packets if p.opcode == GpuOpcode.CreateBindGroupLayout and p.valid
         )
 
     @property
     def pipeline_layouts_created(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["pipeline_layouts_created"]
         return sum(
             1 for p in self.packets if p.opcode == GpuOpcode.CreatePipelineLayout and p.valid
         )
 
     @property
     def render_pipelines2_created(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["render_pipelines2_created"]
         return sum(
             1 for p in self.packets if p.opcode == GpuOpcode.CreateRenderPipeline2 and p.valid
         )
 
     @property
     def compute_pipelines2_created(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["compute_pipelines2_created"]
         return sum(
             1 for p in self.packets if p.opcode == GpuOpcode.CreateComputePipeline2 and p.valid
         )
 
     @property
     def viewport_changes(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["viewport_changes"]
         return sum(1 for p in self.packets if p.opcode == GpuOpcode.SetViewport and p.valid)
 
     @property
     def scissor_changes(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["scissor_changes"]
         return sum(1 for p in self.packets if p.opcode == GpuOpcode.SetScissorRect and p.valid)
 
     @property
     def blend_constant_changes(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["blend_constant_changes"]
         return sum(1 for p in self.packets if p.opcode == GpuOpcode.SetBlendConstant and p.valid)
 
     @property
     def stencil_ref_changes(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["stencil_ref_changes"]
         return sum(
             1 for p in self.packets if p.opcode == GpuOpcode.SetStencilReference and p.valid
         )
@@ -779,6 +880,8 @@ class DecodedTrace:
 
     @property
     def malformed_v2_packets(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["malformed_v2_packets"]
         return sum(1 for p in self.packets if _is_v2_opcode(p.opcode) and not p.valid)
 
     @property
@@ -792,6 +895,8 @@ class DecodedTrace:
 
     @property
     def unknown_opcode_count(self) -> int:
+        if self._summary_counts is not None:
+            return self._summary_counts["unknown_opcode_count"]
         return sum(1 for p in self.packets if not p.known)
 
     @property
@@ -1642,6 +1747,42 @@ def _check_fixed_size(
     return True, True
 
 
+_EMPTY_PAYLOAD_OPCODES: frozenset[int] = frozenset(
+    {
+        GpuOpcode.Nop,
+        GpuOpcode.BeginFrame,
+        GpuOpcode.Present,
+        GpuOpcode.EndRenderPass,
+    }
+)
+
+_PURE_FIXED_OPCODES: dict[int, tuple[struct.Struct, tuple[str, ...]]] = {
+    GpuOpcode.Draw: (
+        DRAW_STRUCT,
+        ("vertex_count", "instance_count", "first_vertex", "first_instance"),
+    ),
+    GpuOpcode.SetPipeline: (SET_PIPELINE_STRUCT, ("pipeline_id",)),
+    GpuOpcode.SetVertexBuffer: (SET_VERTEX_BUFFER_STRUCT, ("slot", "buffer_id", "offset")),
+    GpuOpcode.DestroyResource: (DESTROY_RESOURCE_STRUCT, ("id",)),
+    GpuOpcode.SetBindGroup: (SET_BIND_GROUP_STRUCT, ("group_index", "bind_group_id")),
+    GpuOpcode.DrawIndexed: (
+        DRAW_INDEXED_STRUCT,
+        ("index_count", "instance_count", "first_index", "base_vertex", "first_instance"),
+    ),
+    GpuOpcode.CreateComputePipeline: (
+        CREATE_COMPUTE_PIPELINE_STRUCT,
+        ("id", "cs_shader_id", "flags", "reserved"),
+    ),
+    GpuOpcode.SetComputePipeline: (SET_COMPUTE_PIPELINE_STRUCT, ("pipeline_id",)),
+    GpuOpcode.DispatchCompute: (
+        DISPATCH_COMPUTE_STRUCT,
+        ("workgroup_x", "workgroup_y", "workgroup_z"),
+    ),
+    GpuOpcode.SetScissorRect: (SET_SCISSOR_RECT_STRUCT, ("x", "y", "width", "height")),
+    GpuOpcode.SetStencilReference: (SET_STENCIL_REFERENCE_STRUCT, ("reference",)),
+}
+
+
 def _decode_known_payload(
     *,
     opcode: GpuOpcode,
@@ -1651,12 +1792,37 @@ def _decode_known_payload(
     strict: bool,
     preview_bytes: int,
     diagnostics: list[TraceDiagnostic],
+    shader_hash_refs: list[tuple[int, str]] | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Decode payload for a known opcode (0..34). Returns (fields, valid)."""
+    """Decode payload for a known opcode (0..38). Returns (fields, valid)."""
     payload_len = len(payload)
     name = opcode.name
 
-    if opcode in (GpuOpcode.Nop, GpuOpcode.BeginFrame, GpuOpcode.Present):
+    fixed_spec = _PURE_FIXED_OPCODES.get(opcode)
+    if fixed_spec is not None:
+        layout, field_names = fixed_spec
+        expected = layout.size
+        if payload_len == expected:
+            return dict(zip(field_names, layout.unpack_from(payload, 0))), True
+        can_decode, exact = _check_fixed_size(
+            opcode_name=name,
+            expected_size=expected,
+            payload_bytes=payload_len,
+            offset=offset,
+            packet_index=packet_index,
+            strict=strict,
+            diagnostics=diagnostics,
+        )
+        if not can_decode:
+            return {"expected_bytes": expected, "actual_bytes": payload_len}, False
+        fields = dict(zip(field_names, layout.unpack_from(payload, 0)))
+        if not exact:
+            fields["trailing_bytes"] = payload_len - expected
+        return fields, True
+
+    if opcode in _EMPTY_PAYLOAD_OPCODES:
+        if payload_len == 0:
+            return {}, True
         can_decode, exact = _check_fixed_size(
             opcode_name=name,
             expected_size=0,
@@ -1666,10 +1832,20 @@ def _decode_known_payload(
             strict=strict,
             diagnostics=diagnostics,
         )
-        fields: dict[str, Any] = {}
+        fields = {}
         if not exact and payload_len > 0:
             fields["trailing_bytes"] = payload_len
         return fields, can_decode
+
+    if opcode >= GpuOpcode.CreateBindGroupLayout:
+        return _decode_v2_payload(
+            opcode=opcode,
+            payload=payload,
+            offset=offset,
+            packet_index=packet_index,
+            strict=strict,
+            diagnostics=diagnostics,
+        )
 
     if opcode == GpuOpcode.ClearColor:
         can_decode, exact = _check_fixed_size(
@@ -1887,6 +2063,10 @@ def _decode_known_payload(
         line_count = len(code_text.splitlines()) if code_text else 0
         char_count = len(code_text)
         hash_hex = f"0x{fnv1a_64(code_raw):016x}"
+        if shader_hash_refs is not None and valid and utf8_valid and code_len > 0:
+            hash_ref = _parse_hash_only_shader_payload(code_text)
+            if hash_ref is not None:
+                shader_hash_refs.append((packet_index, hash_ref))
         fields = {
             "id": res_id,
             "stage": stage,
@@ -1903,31 +2083,6 @@ def _decode_known_payload(
         elif expected_total < payload_len:
             fields["trailing_bytes"] = payload_len - expected_total
         return fields, valid
-
-    if opcode == GpuOpcode.Draw:
-        can_decode, exact = _check_fixed_size(
-            opcode_name=name,
-            expected_size=DRAW_STRUCT.size,
-            payload_bytes=payload_len,
-            offset=offset,
-            packet_index=packet_index,
-            strict=strict,
-            diagnostics=diagnostics,
-        )
-        if not can_decode:
-            return {"expected_bytes": DRAW_STRUCT.size, "actual_bytes": payload_len}, False
-        vertex_count, instance_count, first_vertex, first_instance = DRAW_STRUCT.unpack_from(
-            payload, 0
-        )
-        fields = {
-            "vertex_count": vertex_count,
-            "instance_count": instance_count,
-            "first_vertex": first_vertex,
-            "first_instance": first_instance,
-        }
-        if not exact:
-            fields["trailing_bytes"] = payload_len - DRAW_STRUCT.size
-        return fields, True
 
     if opcode == GpuOpcode.CreateRenderPipeline:
         can_decode, exact = _check_fixed_size(
@@ -1977,70 +2132,6 @@ def _decode_known_payload(
         }
         if not exact:
             fields["trailing_bytes"] = payload_len - CREATE_RENDER_PIPELINE_STRUCT.size
-        return fields, True
-
-    if opcode == GpuOpcode.SetPipeline:
-        can_decode, exact = _check_fixed_size(
-            opcode_name=name,
-            expected_size=SET_PIPELINE_STRUCT.size,
-            payload_bytes=payload_len,
-            offset=offset,
-            packet_index=packet_index,
-            strict=strict,
-            diagnostics=diagnostics,
-        )
-        if not can_decode:
-            return {"expected_bytes": SET_PIPELINE_STRUCT.size, "actual_bytes": payload_len}, False
-        (pipeline_id,) = SET_PIPELINE_STRUCT.unpack_from(payload, 0)
-        fields = {"pipeline_id": pipeline_id}
-        if not exact:
-            fields["trailing_bytes"] = payload_len - SET_PIPELINE_STRUCT.size
-        return fields, True
-
-    if opcode == GpuOpcode.SetVertexBuffer:
-        can_decode, exact = _check_fixed_size(
-            opcode_name=name,
-            expected_size=SET_VERTEX_BUFFER_STRUCT.size,
-            payload_bytes=payload_len,
-            offset=offset,
-            packet_index=packet_index,
-            strict=strict,
-            diagnostics=diagnostics,
-        )
-        if not can_decode:
-            return {
-                "expected_bytes": SET_VERTEX_BUFFER_STRUCT.size,
-                "actual_bytes": payload_len,
-            }, False
-        slot, buffer_id, vb_offset = SET_VERTEX_BUFFER_STRUCT.unpack_from(payload, 0)
-        fields = {
-            "slot": slot,
-            "buffer_id": buffer_id,
-            "offset": vb_offset,
-        }
-        if not exact:
-            fields["trailing_bytes"] = payload_len - SET_VERTEX_BUFFER_STRUCT.size
-        return fields, True
-
-    if opcode == GpuOpcode.DestroyResource:
-        can_decode, exact = _check_fixed_size(
-            opcode_name=name,
-            expected_size=DESTROY_RESOURCE_STRUCT.size,
-            payload_bytes=payload_len,
-            offset=offset,
-            packet_index=packet_index,
-            strict=strict,
-            diagnostics=diagnostics,
-        )
-        if not can_decode:
-            return {
-                "expected_bytes": DESTROY_RESOURCE_STRUCT.size,
-                "actual_bytes": payload_len,
-            }, False
-        (res_id,) = DESTROY_RESOURCE_STRUCT.unpack_from(payload, 0)
-        fields = {"id": res_id}
-        if not exact:
-            fields["trailing_bytes"] = payload_len - DESTROY_RESOURCE_STRUCT.size
         return fields, True
 
     if opcode == GpuOpcode.CreateTexture:
@@ -2410,30 +2501,6 @@ def _decode_known_payload(
             fields["trailing_bytes"] = payload_len - expected_total
         return fields, valid
 
-    if opcode == GpuOpcode.SetBindGroup:
-        can_decode, exact = _check_fixed_size(
-            opcode_name=name,
-            expected_size=SET_BIND_GROUP_STRUCT.size,
-            payload_bytes=payload_len,
-            offset=offset,
-            packet_index=packet_index,
-            strict=strict,
-            diagnostics=diagnostics,
-        )
-        if not can_decode:
-            return {
-                "expected_bytes": SET_BIND_GROUP_STRUCT.size,
-                "actual_bytes": payload_len,
-            }, False
-        group_index, bind_group_id = SET_BIND_GROUP_STRUCT.unpack_from(payload, 0)
-        fields = {
-            "group_index": group_index,
-            "bind_group_id": bind_group_id,
-        }
-        if not exact:
-            fields["trailing_bytes"] = payload_len - SET_BIND_GROUP_STRUCT.size
-        return fields, True
-
     if opcode == GpuOpcode.SetIndexBuffer:
         can_decode, exact = _check_fixed_size(
             opcode_name=name,
@@ -2475,123 +2542,6 @@ def _decode_known_payload(
             fields["trailing_bytes"] = payload_len - SET_INDEX_BUFFER_STRUCT.size
         return fields, True
 
-    if opcode == GpuOpcode.DrawIndexed:
-        can_decode, exact = _check_fixed_size(
-            opcode_name=name,
-            expected_size=DRAW_INDEXED_STRUCT.size,
-            payload_bytes=payload_len,
-            offset=offset,
-            packet_index=packet_index,
-            strict=strict,
-            diagnostics=diagnostics,
-        )
-        if not can_decode:
-            return {
-                "expected_bytes": DRAW_INDEXED_STRUCT.size,
-                "actual_bytes": payload_len,
-            }, False
-        (
-            index_count,
-            instance_count,
-            first_index,
-            base_vertex,
-            first_instance,
-        ) = DRAW_INDEXED_STRUCT.unpack_from(payload, 0)
-        fields = {
-            "index_count": index_count,
-            "instance_count": instance_count,
-            "first_index": first_index,
-            "base_vertex": base_vertex,
-            "first_instance": first_instance,
-        }
-        if not exact:
-            fields["trailing_bytes"] = payload_len - DRAW_INDEXED_STRUCT.size
-        return fields, True
-
-    if opcode == GpuOpcode.CreateComputePipeline:
-        can_decode, exact = _check_fixed_size(
-            opcode_name=name,
-            expected_size=CREATE_COMPUTE_PIPELINE_STRUCT.size,
-            payload_bytes=payload_len,
-            offset=offset,
-            packet_index=packet_index,
-            strict=strict,
-            diagnostics=diagnostics,
-        )
-        if not can_decode:
-            return {
-                "expected_bytes": CREATE_COMPUTE_PIPELINE_STRUCT.size,
-                "actual_bytes": payload_len,
-            }, False
-        res_id, cs_shader_id, pipeline_flags, reserved = (
-            CREATE_COMPUTE_PIPELINE_STRUCT.unpack_from(payload, 0)
-        )
-        fields = {
-            "id": res_id,
-            "cs_shader_id": cs_shader_id,
-            "flags": pipeline_flags,
-            "reserved": reserved,
-        }
-        if not exact:
-            fields["trailing_bytes"] = payload_len - CREATE_COMPUTE_PIPELINE_STRUCT.size
-        return fields, True
-
-    if opcode == GpuOpcode.SetComputePipeline:
-        can_decode, exact = _check_fixed_size(
-            opcode_name=name,
-            expected_size=SET_COMPUTE_PIPELINE_STRUCT.size,
-            payload_bytes=payload_len,
-            offset=offset,
-            packet_index=packet_index,
-            strict=strict,
-            diagnostics=diagnostics,
-        )
-        if not can_decode:
-            return {
-                "expected_bytes": SET_COMPUTE_PIPELINE_STRUCT.size,
-                "actual_bytes": payload_len,
-            }, False
-        (pipeline_id,) = SET_COMPUTE_PIPELINE_STRUCT.unpack_from(payload, 0)
-        fields = {"pipeline_id": pipeline_id}
-        if not exact:
-            fields["trailing_bytes"] = payload_len - SET_COMPUTE_PIPELINE_STRUCT.size
-        return fields, True
-
-    if opcode == GpuOpcode.DispatchCompute:
-        can_decode, exact = _check_fixed_size(
-            opcode_name=name,
-            expected_size=DISPATCH_COMPUTE_STRUCT.size,
-            payload_bytes=payload_len,
-            offset=offset,
-            packet_index=packet_index,
-            strict=strict,
-            diagnostics=diagnostics,
-        )
-        if not can_decode:
-            return {
-                "expected_bytes": DISPATCH_COMPUTE_STRUCT.size,
-                "actual_bytes": payload_len,
-            }, False
-        workgroup_x, workgroup_y, workgroup_z = DISPATCH_COMPUTE_STRUCT.unpack_from(payload, 0)
-        fields = {
-            "workgroup_x": workgroup_x,
-            "workgroup_y": workgroup_y,
-            "workgroup_z": workgroup_z,
-        }
-        if not exact:
-            fields["trailing_bytes"] = payload_len - DISPATCH_COMPUTE_STRUCT.size
-        return fields, True
-
-    if opcode >= GpuOpcode.CreateBindGroupLayout:
-        return _decode_v2_payload(
-            opcode=opcode,
-            payload=payload,
-            offset=offset,
-            packet_index=packet_index,
-            strict=strict,
-            diagnostics=diagnostics,
-        )
-
     raise AssertionError(f"Unhandled known opcode: {opcode}")
 
 
@@ -2602,6 +2552,8 @@ def _decode_known_payload(
 
 class _V2Context:
     """Shared diagnostics plumbing for one v2 packet."""
+
+    __slots__ = ("name", "offset", "packet_index", "strict", "diagnostics")
 
     def __init__(
         self,
@@ -2677,12 +2629,20 @@ class _V2Context:
 
 
 def _f32_from_bits(bits: int) -> float:
-    return struct.unpack("<f", struct.pack("<I", bits))[0]
+    return _F32_STRUCT.unpack(_U32_STRUCT.pack(bits))[0]
+
+
+def _unpack_u32_list(payload: memoryview, offset: int, count: int) -> list[int]:
+    if count <= 0:
+        return []
+    if count < len(_U32_ARRAY_STRUCTS):
+        return list(_U32_ARRAY_STRUCTS[count].unpack_from(payload, offset))
+    return list(struct.unpack_from(f"<{count}I", payload, offset))
 
 
 def _decode_view_desc(ctx: _V2Context, raw: bytes | memoryview) -> dict[str, Any]:
     fmt, dim, aspect, _reserved, base_mip, mip_count, base_layer, layer_count = (
-        TEXTURE_VIEW_DESC_STRUCT.unpack(bytes(raw))
+        TEXTURE_VIEW_DESC_STRUCT.unpack_from(raw, 0)
     )
     return {
         "format": ctx.code(WGPU_TEXTURE_FORMAT_NAMES, fmt, "texture format"),
@@ -2695,7 +2655,7 @@ def _decode_view_desc(ctx: _V2Context, raw: bytes | memoryview) -> dict[str, Any
     }
 
 
-def _decode_render_pipeline_key(ctx: _V2Context, key: bytes) -> dict[str, Any]:
+def _decode_render_pipeline_key(ctx: _V2Context, key: bytes | memoryview) -> dict[str, Any]:
     vs_shader, ps_shader, root_signature_id, color_target_count = KEY_HEAD_STRUCT.unpack_from(key, 0)
     if color_target_count > 8:
         ctx.error("invalid_count", f"color_target_count {color_target_count} > 8")
@@ -2801,7 +2761,7 @@ def _decode_render_pipeline_key(ctx: _V2Context, key: bytes) -> dict[str, Any]:
         "color_targets": color_targets,
         "depth_stencil": depth_stencil,
         "primitive": {
-            "topology": ctx.code(tuple(TOPOLOGY_WEBGPU_NAMES.values()), topology, "topology"),
+            "topology": ctx.code(_TOPOLOGY_WEBGPU_TUPLE, topology, "topology"),
             "strip_index_format": ctx.code(WGPU_INDEX_FORMAT_NAMES, strip_index_format, "index format"),
             "front_face": ctx.code(WGPU_FRONT_FACE_NAMES, front_face, "front face"),
             "cull_mode": ctx.code(WGPU_CULL_MODE_NAMES, cull_mode, "cull mode"),
@@ -2862,9 +2822,7 @@ def _decode_v2_payload(
         if opcode == GpuOpcode.CreatePipelineLayout:
             n, valid, trailing = ctx.tail(payload_len, head.size, count, 4)
             fields["bind_group_layout_count"] = count
-            fields["bind_group_layout_ids"] = list(
-                struct.unpack_from(f"<{n}I", payload, head.size)
-            )
+            fields["bind_group_layout_ids"] = _unpack_u32_list(payload, head.size, n)
         else:
             stride = BIND_GROUP_LAYOUT_ENTRY_STRUCT.size
             n, valid, trailing = ctx.tail(payload_len, head.size, count, stride)
@@ -2876,7 +2834,7 @@ def _decode_v2_payload(
                 entry: dict[str, Any] = {
                     "binding": binding,
                     "visibility": visibility,
-                    "visibility_names": [n_ for bit, n_ in SHADER_STAGE_BITS if visibility & bit],
+                    "visibility_names": list(_SHADER_STAGE_VIS_CACHE[visibility & 0x7]),
                     "type": ctx.code(BINDING_LAYOUT_TYPE_NAMES, ltype, "binding layout type"),
                     "binding_type": ctx.code(
                         BINDING_SUBTYPE_NAMES.get(ltype, ()), subtype, "binding type"
@@ -2907,13 +2865,13 @@ def _decode_v2_payload(
         if not can_decode:
             return extra, False
         res_id, vs_id, fs_id, layout_id = CREATE_RENDER_PIPELINE2_HEAD_STRUCT.unpack_from(payload, 0)
-        key = bytes(payload[16:CREATE_RENDER_PIPELINE2_SIZE])
+        key_view = payload[16:CREATE_RENDER_PIPELINE2_SIZE]
         return {
             "id": res_id,
             "vs_module_id": vs_id,
             "fs_module_id": fs_id,
             "pipeline_layout_id": layout_id,
-            "key": _decode_render_pipeline_key(ctx, key),
+            "key": _decode_render_pipeline_key(ctx, key_view),
             **extra,
         }, True
 
@@ -2989,17 +2947,9 @@ def _decode_v2_payload(
         can_decode, extra = fixed_fields(0)
         return extra, can_decode
 
-    simple: dict[GpuOpcode, tuple[struct.Struct, tuple[str, ...]]] = {
-        GpuOpcode.SetViewport: (
-            SET_VIEWPORT_STRUCT,
-            ("x", "y", "width", "height", "min_depth", "max_depth"),
-        ),
-        GpuOpcode.SetScissorRect: (SET_SCISSOR_RECT_STRUCT, ("x", "y", "width", "height")),
-        GpuOpcode.SetBlendConstant: (SET_BLEND_CONSTANT_STRUCT, ("r", "g", "b", "a")),
-        GpuOpcode.SetStencilReference: (SET_STENCIL_REFERENCE_STRUCT, ("reference",)),
-    }
-    if opcode in simple:
-        layout, names = simple[opcode]
+    simple_spec = _V2_SIMPLE_LAYOUTS.get(opcode)
+    if simple_spec is not None:
+        layout, names = simple_spec
         can_decode, extra = fixed_fields(layout.size)
         if not can_decode:
             return extra, False
@@ -3007,7 +2957,10 @@ def _decode_v2_payload(
         for field_name, value in zip(names, values):
             if isinstance(value, float) and not math.isfinite(value):
                 ctx.warn("non_finite_float", f"{field_name} is non-finite ({value})")
-        return {**dict(zip(names, values)), **extra}, True
+        result = dict(zip(names, values))
+        if extra:
+            result.update(extra)
+        return result, True
 
     if opcode == GpuOpcode.CreateBindGroup2:
         head = CREATE_BIND_GROUP2_STRUCT
@@ -3055,7 +3008,7 @@ def _decode_v2_payload(
         fields = {
             "group_index": group_index,
             "bind_group_id": bind_group_id,
-            "dynamic_offsets": list(struct.unpack_from(f"<{n}I", payload, head.size)),
+            "dynamic_offsets": _unpack_u32_list(payload, head.size, n),
         }
         if trailing:
             fields["trailing_bytes"] = trailing
@@ -3068,16 +3021,14 @@ def _decode_v2_payload(
         (res_id, au, av, aw, mag, min_f, mip, compare, aniso, lod_min, lod_max) = (
             CREATE_SAMPLER2_STRUCT.unpack_from(payload, 0)
         )
-        addr_names = tuple(ADDRESS_MODE_WEBGPU_NAMES.values())
-        filter_names = tuple(FILTER_MODE_WEBGPU_NAMES.values())
         return {
             "id": res_id,
-            "address_u": ctx.code(addr_names, au, "address mode"),
-            "address_v": ctx.code(addr_names, av, "address mode"),
-            "address_w": ctx.code(addr_names, aw, "address mode"),
-            "mag_filter": ctx.code(filter_names, mag, "filter mode"),
-            "min_filter": ctx.code(filter_names, min_f, "filter mode"),
-            "mipmap_filter": ctx.code(filter_names, mip, "filter mode"),
+            "address_u": ctx.code(_ADDRESS_MODE_WEBGPU_TUPLE, au, "address mode"),
+            "address_v": ctx.code(_ADDRESS_MODE_WEBGPU_TUPLE, av, "address mode"),
+            "address_w": ctx.code(_ADDRESS_MODE_WEBGPU_TUPLE, aw, "address mode"),
+            "mag_filter": ctx.code(_FILTER_MODE_WEBGPU_TUPLE, mag, "filter mode"),
+            "min_filter": ctx.code(_FILTER_MODE_WEBGPU_TUPLE, min_f, "filter mode"),
+            "mipmap_filter": ctx.code(_FILTER_MODE_WEBGPU_TUPLE, mip, "filter mode"),
             "compare": ctx.code(WGPU_COMPARE_FUNCTION_NAMES, compare, "compare function"),
             "max_anisotropy": aniso,
             "lod_min_clamp": lod_min,
@@ -3132,6 +3083,27 @@ def _decode_v2_payload(
     raise AssertionError(f"Unhandled v2 opcode: {opcode}")
 
 
+_RENDER_PASS_OPCODES: frozenset[int] = frozenset(
+    {
+        GpuOpcode.SetPipeline,
+        GpuOpcode.SetVertexBuffer,
+        GpuOpcode.SetIndexBuffer,
+        GpuOpcode.Draw,
+        GpuOpcode.DrawIndexed,
+        GpuOpcode.DrawIndirect,
+        GpuOpcode.DrawIndexedIndirect,
+        GpuOpcode.BeginRenderPass,
+    }
+)
+_COMPUTE_PASS_OPCODES: frozenset[int] = frozenset(
+    {
+        GpuOpcode.SetComputePipeline,
+        GpuOpcode.DispatchCompute,
+        GpuOpcode.DispatchIndirect,
+    }
+)
+
+
 def split_frames(packets: Sequence[DecodedPacket]) -> list[FrameSummary]:
     """Group packets by BeginFrame..Present into structured FrameSummary objects.
 
@@ -3146,26 +3118,13 @@ def split_frames(packets: Sequence[DecodedPacket]) -> list[FrameSummary]:
     frames: list[FrameSummary] = []
     current: list[DecodedPacket] = []
 
-    render_pass_opcodes = {
-        GpuOpcode.SetPipeline,
-        GpuOpcode.SetVertexBuffer,
-        GpuOpcode.SetIndexBuffer,
-        GpuOpcode.Draw,
-        GpuOpcode.DrawIndexed,
-        GpuOpcode.DrawIndirect,
-        GpuOpcode.DrawIndexedIndirect,
-        GpuOpcode.BeginRenderPass,
-    }
-    compute_pass_opcodes = {
-        GpuOpcode.SetComputePipeline,
-        GpuOpcode.DispatchCompute,
-        GpuOpcode.DispatchIndirect,
-    }
+    render_pass_opcodes = _RENDER_PASS_OPCODES
+    compute_pass_opcodes = _COMPUTE_PASS_OPCODES
 
     def _flush(*, complete: bool) -> None:
         if not current:
             return
-        histogram: Counter[str] = Counter()
+        histogram: dict[str, int] = {}
         draw_calls = 0
         draw_indexed_calls = 0
         draw_indirect_calls = 0
@@ -3177,10 +3136,10 @@ def split_frames(packets: Sequence[DecodedPacket]) -> list[FrameSummary]:
         bind_groups_created = 0
         begin_render_passes = 0
         end_render_passes = 0
-        color_load_ops: Counter[str] = Counter()
-        color_store_ops: Counter[str] = Counter()
-        depth_load_ops: Counter[str] = Counter()
-        depth_store_ops: Counter[str] = Counter()
+        color_load_ops: dict[str, int] = {}
+        color_store_ops: dict[str, int] = {}
+        depth_load_ops: dict[str, int] = {}
+        depth_store_ops: dict[str, int] = {}
         bind_group_layouts_created = 0
         pipeline_layouts_created = 0
         render_pipelines2_created = 0
@@ -3193,70 +3152,76 @@ def split_frames(packets: Sequence[DecodedPacket]) -> list[FrameSummary]:
         total_bytes = 0
         active_pass: str | None = None
         for pkt in current:
-            histogram[pkt.name] += 1
+            pkt_name = pkt.name
+            histogram[pkt_name] = histogram.get(pkt_name, 0) + 1
             total_bytes += pkt.total_bytes
-            if _is_v2_opcode(pkt.opcode) and not pkt.valid:
-                malformed_v2_packets += 1
+            op = pkt.opcode
             if not pkt.valid:
+                if 22 <= op <= 38:
+                    malformed_v2_packets += 1
                 continue
-            if pkt.opcode == GpuOpcode.Draw:
+            if op == 6:  # Draw
                 draw_calls += 1
-            elif pkt.opcode == GpuOpcode.DrawIndexed:
+            elif op == 18:  # DrawIndexed
                 draw_calls += 1
                 draw_indexed_calls += 1
-            elif pkt.opcode == GpuOpcode.DrawIndirect:
+            elif op == 36:  # DrawIndirect
                 draw_calls += 1
                 draw_indirect_calls += 1
-            elif pkt.opcode == GpuOpcode.DrawIndexedIndirect:
+            elif op == 37:  # DrawIndexedIndirect
                 draw_calls += 1
                 draw_indexed_calls += 1
                 draw_indexed_indirect_calls += 1
-            elif pkt.opcode == GpuOpcode.DispatchCompute:
+            elif op == 21:  # DispatchCompute
                 compute_dispatches += 1
-            elif pkt.opcode == GpuOpcode.DispatchIndirect:
+            elif op == 38:  # DispatchIndirect
                 compute_dispatches += 1
                 dispatch_indirect_calls += 1
-            elif pkt.opcode == GpuOpcode.CreateTexture:
+            elif op == 12:  # CreateTexture
                 textures_created += 1
-            elif pkt.opcode in (GpuOpcode.CreateBindGroup, GpuOpcode.CreateBindGroup2):
+            elif op == 15 or op == 32:  # CreateBindGroup / CreateBindGroup2
                 bind_groups_created += 1
-            elif pkt.opcode == GpuOpcode.BeginRenderPass:
+            elif op == 26:  # BeginRenderPass
                 begin_render_passes += 1
                 for color in pkt.fields.get("color_attachments") or ():
                     if color is None:
                         continue
-                    color_load_ops[str(color["load_op"])] += 1
-                    color_store_ops[str(color["store_op"])] += 1
+                    lop = str(color["load_op"])
+                    sop = str(color["store_op"])
+                    color_load_ops[lop] = color_load_ops.get(lop, 0) + 1
+                    color_store_ops[sop] = color_store_ops.get(sop, 0) + 1
                 ds = pkt.fields.get("depth_stencil")
                 if ds is not None:
-                    depth_load_ops[str(ds["depth_load_op"])] += 1
-                    depth_store_ops[str(ds["depth_store_op"])] += 1
-            elif pkt.opcode == GpuOpcode.EndRenderPass:
+                    dlop = str(ds["depth_load_op"])
+                    dsop = str(ds["depth_store_op"])
+                    depth_load_ops[dlop] = depth_load_ops.get(dlop, 0) + 1
+                    depth_store_ops[dsop] = depth_store_ops.get(dsop, 0) + 1
+            elif op == 27:  # EndRenderPass
                 end_render_passes += 1
-            elif pkt.opcode == GpuOpcode.CreateBindGroupLayout:
+            elif op == 22:  # CreateBindGroupLayout
                 bind_group_layouts_created += 1
-            elif pkt.opcode == GpuOpcode.CreatePipelineLayout:
+            elif op == 23:  # CreatePipelineLayout
                 pipeline_layouts_created += 1
-            elif pkt.opcode == GpuOpcode.CreateRenderPipeline2:
+            elif op == 24:  # CreateRenderPipeline2
                 render_pipelines2_created += 1
-            elif pkt.opcode == GpuOpcode.CreateComputePipeline2:
+            elif op == 25:  # CreateComputePipeline2
                 compute_pipelines2_created += 1
-            elif pkt.opcode == GpuOpcode.SetViewport:
+            elif op == 28:  # SetViewport
                 viewport_changes += 1
-            elif pkt.opcode == GpuOpcode.SetScissorRect:
+            elif op == 29:  # SetScissorRect
                 scissor_changes += 1
-            elif pkt.opcode == GpuOpcode.SetBlendConstant:
+            elif op == 30:  # SetBlendConstant
                 blend_constant_changes += 1
-            elif pkt.opcode == GpuOpcode.SetStencilReference:
+            elif op == 31:  # SetStencilReference
                 stencil_ref_changes += 1
 
-            if pkt.opcode in compute_pass_opcodes:
+            if op in compute_pass_opcodes:
                 if active_pass != "compute":
                     compute_passes += 1
                     active_pass = "compute"
-            elif pkt.opcode in render_pass_opcodes:
+            elif op in render_pass_opcodes:
                 active_pass = "render"
-            elif pkt.opcode == GpuOpcode.EndRenderPass:
+            elif op == 27:  # EndRenderPass
                 active_pass = None
         frames.append(
             FrameSummary(
@@ -3266,7 +3231,7 @@ def split_frames(packets: Sequence[DecodedPacket]) -> list[FrameSummary]:
                 packet_count=len(current),
                 draw_calls=draw_calls,
                 bytes=total_bytes,
-                opcode_histogram=dict(histogram),
+                opcode_histogram=histogram,
                 complete=complete,
                 has_begin_frame=(current[0].opcode == GpuOpcode.BeginFrame),
                 draw_indexed_calls=draw_indexed_calls,
@@ -3279,10 +3244,10 @@ def split_frames(packets: Sequence[DecodedPacket]) -> list[FrameSummary]:
                 bind_groups_created=bind_groups_created,
                 begin_render_passes=begin_render_passes,
                 end_render_passes=end_render_passes,
-                color_load_ops=dict(color_load_ops),
-                color_store_ops=dict(color_store_ops),
-                depth_load_ops=dict(depth_load_ops),
-                depth_store_ops=dict(depth_store_ops),
+                color_load_ops=color_load_ops,
+                color_store_ops=color_store_ops,
+                depth_load_ops=depth_load_ops,
+                depth_store_ops=depth_store_ops,
                 bind_group_layouts_created=bind_group_layouts_created,
                 pipeline_layouts_created=pipeline_layouts_created,
                 render_pipelines2_created=render_pipelines2_created,
@@ -3322,12 +3287,19 @@ def decode_stream(
     packet_index = 0
     packets: list[DecodedPacket] = []
     diagnostics: list[TraceDiagnostic] = []
-    histogram: Counter[str] = Counter()
+    histogram: dict[str, int] = {}
     shader_hash_refs: list[tuple[int, str]] = []
+    present_count = 0
+    unknown_opcode_count = 0
+
+    header_unpack = HEADER_STRUCT.unpack_from
+    header_size = HEADER_SIZE
+    opcode_by_id = _OPCODE_BY_ID
+    opcode_by_id_len = _OPCODE_BY_ID_LEN
 
     while offset < total_bytes:
         remaining = total_bytes - offset
-        if remaining < HEADER_SIZE:
+        if remaining < header_size:
             diagnostics.append(
                 TraceDiagnostic(
                     severity="error",
@@ -3336,20 +3308,21 @@ def decode_stream(
                     packet_index=packet_index,
                     message=(
                         f"Truncated packet header at byte {offset}: "
-                        f"need {HEADER_SIZE} bytes, only {remaining} byte(s) remaining"
+                        f"need {header_size} bytes, only {remaining} byte(s) remaining"
                     ),
                 )
             )
             break
 
-        raw_opcode, flags, payload_bytes = HEADER_STRUCT.unpack_from(view, offset)
-        payload_offset = offset + HEADER_SIZE
+        raw_opcode, flags, payload_bytes = header_unpack(view, offset)
+        payload_offset = offset + header_size
         packet_end = payload_offset + payload_bytes
 
-        try:
-            known_opcode: GpuOpcode | None = GpuOpcode(raw_opcode)
-            name = known_opcode.name
-        except ValueError:
+        op_entry = opcode_by_id[raw_opcode] if raw_opcode < opcode_by_id_len else None
+        if op_entry is not None:
+            known_opcode: GpuOpcode | None = op_entry[0]
+            name = op_entry[1]
+        else:
             known_opcode = None
             name = f"Unknown({raw_opcode})"
 
@@ -3379,7 +3352,10 @@ def decode_stream(
                 strict=strict,
                 preview_bytes=preview_bytes,
                 diagnostics=diagnostics,
+                shader_hash_refs=shader_hash_refs,
             )
+            if raw_opcode == 7 and valid:  # GpuOpcode.Present
+                present_count += 1
             pkt = DecodedPacket(
                 index=packet_index,
                 offset=offset,
@@ -3387,25 +3363,13 @@ def decode_stream(
                 name=name,
                 flags=flags,
                 payload_bytes=payload_bytes,
-                total_bytes=HEADER_SIZE + payload_bytes,
+                total_bytes=header_size + payload_bytes,
                 known=True,
                 fields=fields,
                 valid=valid,
             )
-            if (
-                known_opcode == GpuOpcode.CreateShaderModule
-                and valid
-                and fields.get("utf8_valid")
-                and fields.get("code_len", 0) > 0
-            ):
-                code_end = CREATE_SHADER_MODULE_STRUCT.size + int(fields["code_len"])
-                code_text = bytes(payload[CREATE_SHADER_MODULE_STRUCT.size : code_end]).decode(
-                    "utf-8", errors="ignore"
-                )
-                hash_ref = _parse_hash_only_shader_payload(code_text)
-                if hash_ref is not None:
-                    shader_hash_refs.append((packet_index, hash_ref))
         else:
+            unknown_opcode_count += 1
             if strict:
                 diagnostics.append(
                     TraceDiagnostic(
@@ -3427,7 +3391,7 @@ def decode_stream(
                 name=name,
                 flags=flags,
                 payload_bytes=payload_bytes,
-                total_bytes=HEADER_SIZE + payload_bytes,
+                total_bytes=header_size + payload_bytes,
                 known=False,
                 fields={
                     "payload_bytes": payload_bytes,
@@ -3437,21 +3401,46 @@ def decode_stream(
             )
 
         packets.append(pkt)
-        histogram[pkt.name] += 1
+        histogram[name] = histogram.get(name, 0) + 1
         offset = packet_end
         packet_index += 1
 
     frames = split_frames(packets)
+    summary_counts = {
+        "draw_calls": sum(f.draw_calls for f in frames),
+        "present_count": present_count,
+        "draw_indexed_calls": sum(f.draw_indexed_calls for f in frames),
+        "draw_indirect_calls": sum(f.draw_indirect_calls for f in frames),
+        "draw_indexed_indirect_calls": sum(f.draw_indexed_indirect_calls for f in frames),
+        "dispatch_indirect_calls": sum(f.dispatch_indirect_calls for f in frames),
+        "compute_dispatches": sum(f.compute_dispatches for f in frames),
+        "compute_passes": sum(f.compute_passes for f in frames),
+        "textures_created": sum(f.textures_created for f in frames),
+        "bind_groups_created": sum(f.bind_groups_created for f in frames),
+        "begin_render_passes": sum(f.begin_render_passes for f in frames),
+        "end_render_passes": sum(f.end_render_passes for f in frames),
+        "bind_group_layouts_created": sum(f.bind_group_layouts_created for f in frames),
+        "pipeline_layouts_created": sum(f.pipeline_layouts_created for f in frames),
+        "render_pipelines2_created": sum(f.render_pipelines2_created for f in frames),
+        "compute_pipelines2_created": sum(f.compute_pipelines2_created for f in frames),
+        "viewport_changes": sum(f.viewport_changes for f in frames),
+        "scissor_changes": sum(f.scissor_changes for f in frames),
+        "blend_constant_changes": sum(f.blend_constant_changes for f in frames),
+        "stencil_ref_changes": sum(f.stencil_ref_changes for f in frames),
+        "malformed_v2_packets": sum(f.malformed_v2_packets for f in frames),
+        "unknown_opcode_count": unknown_opcode_count,
+    }
     return DecodedTrace(
         abi_version=ABI_VERSION,
         total_bytes=total_bytes,
         consumed_bytes=offset,
         packets=tuple(packets),
         frames=tuple(frames),
-        opcode_histogram=dict(histogram),
+        opcode_histogram=histogram,
         diagnostics=tuple(diagnostics),
         strict=strict,
         _shader_hash_refs=tuple(shader_hash_refs),
+        _summary_counts=summary_counts,
     )
 
 
@@ -8594,25 +8583,28 @@ def _is_timing_log_input(raw_bytes: bytes | bytearray | memoryview, source_hint:
     if source_hint:
         if Path(source_hint).suffix.lower() in _TIMING_LOG_EXTENSIONS:
             return True
-    raw = bytes(raw_bytes)
-    if not raw:
+    view = memoryview(raw_bytes)
+    total_len = len(view)
+    if total_len == 0:
         return True
-    trimmed = raw.removeprefix(b"\xef\xbb\xbf").lstrip(b" \t\r\n")
-    if not trimmed:
+    pos = 3 if total_len >= 3 and view[:3] == b"\xef\xbb\xbf" else 0
+    while pos < total_len and view[pos] in (0x20, 0x09, 0x0D, 0x0A):
+        pos += 1
+    if pos >= total_len:
         return True
-    if trimmed[:1] in (b"{", b"["):
+    if view[pos] in (0x7B, 0x5B):  # '{' or '['
         return True
-    if len(raw) >= HEADER_SIZE:
-        opcode, _flags, payload_bytes = HEADER_STRUCT.unpack_from(raw, 0)
-        if opcode <= GpuOpcode.DispatchIndirect and (HEADER_SIZE + payload_bytes) <= len(raw):
+    if total_len >= HEADER_SIZE:
+        opcode, _flags, payload_bytes = HEADER_STRUCT.unpack_from(view, 0)
+        if opcode <= GpuOpcode.DispatchIndirect and (HEADER_SIZE + payload_bytes) <= total_len:
             return False
-        if (HEADER_SIZE + payload_bytes) <= len(raw):
+        if (HEADER_SIZE + payload_bytes) <= total_len:
             try:
-                raw.decode("utf-8")
+                bytes(view).decode("utf-8")
             except UnicodeDecodeError:
                 return False
     try:
-        raw.decode("utf-8")
+        bytes(view).decode("utf-8")
         return True
     except UnicodeDecodeError:
         return False
@@ -9346,15 +9338,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             or args.scene_pass_summary
         )
         is_timing_log = _is_timing_log_input(raw_bytes, source_hint=source_hint)
-        if is_timing_log or not has_binary_flags:
-            report = analyze_30fps_bytes(
+        if is_timing_log:
+            report = analyze_30fps_frames(
                 raw_bytes,
                 budget_ms=budget_ms,
                 top_n=top_n,
                 strict=args.strict,
-                preview_bytes=args.preview_bytes,
-                source_hint=source_hint,
             )
+            if args.as_json:
+                print(fps30_analysis_to_json(report))
+            else:
+                print(format_30fps_analysis_text(report))
+            if args.strict and not report["ok"]:
+                return 1
+            return 0
+        if not has_binary_flags:
+            trace = decode_stream(
+                raw_bytes,
+                strict=args.strict,
+                preview_bytes=args.preview_bytes,
+            )
+            report = analyze_30fps_trace(trace, budget_ms=budget_ms, top_n=top_n)
             if args.as_json:
                 print(fps30_analysis_to_json(report))
             else:

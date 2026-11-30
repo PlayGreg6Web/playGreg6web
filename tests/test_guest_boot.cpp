@@ -1774,6 +1774,43 @@ void test_host_fault_mapping() {
     CHECK(report["fault"]["function"]["entry"].hex() == kMid);
 }
 
+// A guest thread that outlives the boot (the title's frame watchdog trapping because the run bound
+// stopped the main thread while the harness tears the executor down) must not turn the finished
+// boot's outcome into a fault; the boot thread and plain host threads still report as usual.
+void test_late_guest_fault_keeps_outcome() {
+    Run run = boot_scenario(Scenario::ReturnCode);
+    CHECK(run.result.status == BootStatus::Exited);
+    const std::string before = last_report_json();
+    CHECK(!late_guest_fault("host_access_violation"));  // the boot's own thread
+    bool host_late = true;
+    std::thread host([&] { host_late = late_guest_fault("host_access_violation"); });
+    host.join();
+    CHECK(!host_late);  // no guest thread: a harness fault
+    GuestThreadContext worker{};
+    CHECK(prepare_guest_thread(0x10000, 91, worker));
+    bool guest_late = false;
+    std::thread guest([&] {
+        GuestThreadContext* previous = activate_guest_thread(&worker);
+        guest_late = late_guest_fault("host_access_violation");
+        activate_guest_thread(previous);
+    });
+    guest.join();
+    CHECK(guest_late);
+    CHECK(last_report_json() == before);
+    release_guest_thread(worker);
+
+    // Reset: no boot, no decided outcome (the fault goes the usual way again).
+    reset_boot();
+    bool after_reset = true;
+    std::thread again([&] {
+        GuestThreadContext* previous = activate_guest_thread(&worker);
+        after_reset = late_guest_fault("host_access_violation");
+        activate_guest_thread(previous);
+    });
+    again.join();
+    CHECK(!after_reset);
+}
+
 // ---------------------------------------------------------------------------
 // R37c: Shard-only dispatch boot tests (empty lifted_tables)
 // ---------------------------------------------------------------------------
@@ -2819,6 +2856,7 @@ int main() {
     test_no_tls_and_load_failure();
     test_two_modules();
     test_host_fault_mapping();
+    test_late_guest_fault_keeps_outcome();
     test_shard_dispatch_boot();
     test_boot_options_and_report_sink();
     test_fence_lag_and_present_max_interval();

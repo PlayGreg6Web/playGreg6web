@@ -233,6 +233,11 @@
 
   const _deviceClampPipelineCache = new WeakMap();
   const _deviceDefaultClampExecutors = new WeakMap();
+  const MAX_WGSL_CACHE_ENTRIES = 64;
+  const MAX_DEVICE_CLAMP_PIPELINES = 64;
+  const _wgslCache = new Map();
+  let _wgslCacheHits = 0;
+  let _wgslCacheMisses = 0;
 
   /**
    * Check whether a WebGPU device exposes the `indirect-first-instance` feature.
@@ -294,39 +299,41 @@
     throw new TypeError(`unknown indirect clamp kind '${kind}'`);
   }
 
+  const CLAMP_BIND_GROUP_LAYOUT_ENTRIES = Object.freeze([
+    Object.freeze({
+      binding: 0,
+      visibility: SHADER_STAGE_COMPUTE,
+      buffer: Object.freeze({
+        type: 'uniform',
+        hasDynamicOffset: true,
+        minBindingSize: CLAMP_PARAMS_UNIFORM_BYTES,
+      }),
+    }),
+    Object.freeze({
+      binding: 1,
+      visibility: SHADER_STAGE_COMPUTE,
+      buffer: Object.freeze({ type: 'read-only-storage' }),
+    }),
+    Object.freeze({
+      binding: 2,
+      visibility: SHADER_STAGE_COMPUTE,
+      buffer: Object.freeze({ type: 'read-only-storage' }),
+    }),
+    Object.freeze({
+      binding: 3,
+      visibility: SHADER_STAGE_COMPUTE,
+      buffer: Object.freeze({ type: 'storage' }),
+    }),
+  ]);
+
   /**
-   * Build the 4-entry `GPUBindGroupLayoutDescriptor.entries` array shared by all
-   * cross-GPU indirect-argument clamp compute pipelines.
+   * Return the immutable 4-entry `GPUBindGroupLayoutDescriptor.entries` array shared by all
+   * cross-GPU indirect-argument clamp compute pipelines (zero allocations per call).
    *
-   * @returns {object[]}
+   * @returns {readonly object[]}
    */
   function buildClampBindGroupLayoutEntries() {
-    return [
-      {
-        binding: 0,
-        visibility: SHADER_STAGE_COMPUTE,
-        buffer: {
-          type: 'uniform',
-          hasDynamicOffset: true,
-          minBindingSize: CLAMP_PARAMS_UNIFORM_BYTES,
-        },
-      },
-      {
-        binding: 1,
-        visibility: SHADER_STAGE_COMPUTE,
-        buffer: { type: 'read-only-storage' },
-      },
-      {
-        binding: 2,
-        visibility: SHADER_STAGE_COMPUTE,
-        buffer: { type: 'read-only-storage' },
-      },
-      {
-        binding: 3,
-        visibility: SHADER_STAGE_COMPUTE,
-        buffer: { type: 'storage' },
-      },
-    ];
+    return CLAMP_BIND_GROUP_LAYOUT_ENTRIES;
   }
 
   /**
@@ -390,149 +397,214 @@
     );
   }
 
+  const CLAMP_WGSL_PREFIX =
+    'struct ClampParams {\n' +
+    '  src_word: u32,\n' +
+    '  stride_words: u32,\n' +
+    '  dst_word: u32,\n' +
+    '  command_count: u32,\n' +
+    '  count_word: u32,\n' +
+    '  has_count_buffer: u32,\n' +
+    '  max_element_count: u32,\n' +
+    '  max_instance_count: u32,\n' +
+    '  max_group_x: u32,\n' +
+    '  max_group_y: u32,\n' +
+    '  max_group_z: u32,\n' +
+    '  flags: u32,\n' +
+    '}\n' +
+    '@group(0) @binding(0) var<uniform> params: ClampParams;\n' +
+    '@group(0) @binding(1) var<storage, read> src_args: array<u32>;\n' +
+    '@group(0) @binding(2) var<storage, read> count_buf: array<u32>;\n' +
+    '@group(0) @binding(3) var<storage, read_write> dst_args: array<u32>;\n' +
+    '\n' +
+    '@compute @workgroup_size(';
+
+  function buildClampWgslSuffix(inWords, outWords, bodyStr) {
+    return (
+      ')\n' +
+      'fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {\n' +
+      '  let i = gid.x;\n' +
+      '  if (i >= params.command_count) {\n' +
+      '    return;\n' +
+      '  }\n' +
+      `  let in_words = ${inWords}u;\n` +
+      `  let out_words = ${outWords}u;\n` +
+      '  let out_base = params.dst_word + i * out_words;\n' +
+      '  let dst_len = arrayLength(&dst_args);\n' +
+      '  if (out_base >= dst_len || out_words > dst_len - out_base) {\n' +
+      '    return;\n' +
+      '  }\n' +
+      '  var effective_count = params.command_count;\n' +
+      '  if (params.has_count_buffer != 0u) {\n' +
+      '    effective_count = 0u;\n' +
+      '    if (params.count_word < arrayLength(&count_buf)) {\n' +
+      '      effective_count = min(count_buf[params.count_word], params.command_count);\n' +
+      '    }\n' +
+      '  }\n' +
+      '  let src_base = params.src_word + i * params.stride_words;\n' +
+      '  let src_len = arrayLength(&src_args);\n' +
+      '  let live = i < effective_count && src_base < src_len && in_words <= src_len - src_base;\n' +
+      '  if (!live) {\n' +
+      '    for (var k = 0u; k < out_words; k = k + 1u) {\n' +
+      '      dst_args[out_base + k] = 0u;\n' +
+      '    }\n' +
+      '    return;\n' +
+      '  }\n' +
+      bodyStr +
+      '}\n'
+    );
+  }
+
+  const CLAMP_WGSL_SUFFIX_BY_KIND = Object.freeze({
+    [INDIRECT_CLAMP_KIND.DRAW]: buildClampWgslSuffix(
+      4,
+      4,
+      '  let first_vertex = src_args[src_base + 2u];\n' +
+        '  var vertex_count = 0u;\n' +
+        '  if (first_vertex < params.max_element_count) {\n' +
+        '    vertex_count = min(src_args[src_base + 0u], params.max_element_count - first_vertex);\n' +
+        '  }\n' +
+        '  let instance_count = min(src_args[src_base + 1u], params.max_instance_count);\n' +
+        '  var first_instance = src_args[src_base + 3u];\n' +
+        '  if ((params.flags & 1u) != 0u) {\n' +
+        '    first_instance = 0u;\n' +
+        '  }\n' +
+        '  dst_args[out_base + 0u] = vertex_count;\n' +
+        '  dst_args[out_base + 1u] = instance_count;\n' +
+        '  dst_args[out_base + 2u] = first_vertex;\n' +
+        '  dst_args[out_base + 3u] = first_instance;\n'
+    ),
+    [INDIRECT_CLAMP_KIND.DRAW_INDEXED]: buildClampWgslSuffix(
+      5,
+      5,
+      '  let first_index = src_args[src_base + 2u];\n' +
+        '  var index_count = 0u;\n' +
+        '  if (first_index < params.max_element_count) {\n' +
+        '    index_count = min(src_args[src_base + 0u], params.max_element_count - first_index);\n' +
+        '  }\n' +
+        '  let instance_count = min(src_args[src_base + 1u], params.max_instance_count);\n' +
+        '  let base_vertex_bits = src_args[src_base + 3u];\n' +
+        '  var first_instance = src_args[src_base + 4u];\n' +
+        '  if ((params.flags & 1u) != 0u) {\n' +
+        '    first_instance = 0u;\n' +
+        '  }\n' +
+        '  dst_args[out_base + 0u] = index_count;\n' +
+        '  dst_args[out_base + 1u] = instance_count;\n' +
+        '  dst_args[out_base + 2u] = first_index;\n' +
+        '  dst_args[out_base + 3u] = base_vertex_bits;\n' +
+        '  dst_args[out_base + 4u] = first_instance;\n'
+    ),
+    [INDIRECT_CLAMP_KIND.DISPATCH]: buildClampWgslSuffix(
+      3,
+      3,
+      '  dst_args[out_base + 0u] = min(src_args[src_base + 0u], params.max_group_x);\n' +
+        '  dst_args[out_base + 1u] = min(src_args[src_base + 1u], params.max_group_y);\n' +
+        '  dst_args[out_base + 2u] = min(src_args[src_base + 2u], params.max_group_z);\n'
+    ),
+    [INDIRECT_CLAMP_KIND.DISPATCH_MESH]: buildClampWgslSuffix(
+      3,
+      7,
+      '  let gx = min(src_args[src_base + 0u], params.max_group_x);\n' +
+        '  let gy = min(src_args[src_base + 1u], params.max_group_y);\n' +
+        '  let gz = min(src_args[src_base + 2u], params.max_group_z);\n' +
+        '  let total_groups = gx * gy * gz;\n' +
+        '  var vertex_count = 0u;\n' +
+        '  if (total_groups > 0u && params.max_element_count > 0u) {\n' +
+        '    let max_groups_before_cap = params.max_instance_count / params.max_element_count;\n' +
+        '    if (total_groups >= max_groups_before_cap) {\n' +
+        '      vertex_count = params.max_instance_count;\n' +
+        '    } else {\n' +
+        '      vertex_count = total_groups * params.max_element_count;\n' +
+        '    }\n' +
+        '  }\n' +
+        '  let inst_count = select(0u, 1u, vertex_count > 0u);\n' +
+        '  dst_args[out_base + 0u] = gx;\n' +
+        '  dst_args[out_base + 1u] = gy;\n' +
+        '  dst_args[out_base + 2u] = gz;\n' +
+        '  dst_args[out_base + 3u] = vertex_count;\n' +
+        '  dst_args[out_base + 4u] = inst_count;\n' +
+        '  dst_args[out_base + 5u] = 0u;\n' +
+        '  dst_args[out_base + 6u] = 0u;\n'
+    ),
+  });
+
+  function _getOrGenerateClampWgsl(kind, wgSize) {
+    const kindId = clampKindNumericId(kind);
+    const cacheKey = (kindId << 9) | wgSize;
+    const cached = _wgslCache.get(cacheKey);
+    if (cached !== undefined) {
+      _wgslCacheHits += 1;
+      // Refresh LRU order only when cache is near eviction.
+      if (_wgslCache.size >= MAX_WGSL_CACHE_ENTRIES) {
+        _wgslCache.delete(cacheKey);
+        _wgslCache.set(cacheKey, cached);
+      }
+      return cached;
+    }
+    _wgslCacheMisses += 1;
+    const wgsl = `${CLAMP_WGSL_PREFIX}${wgSize}${CLAMP_WGSL_SUFFIX_BY_KIND[kind]}`;
+    if (_wgslCache.size >= MAX_WGSL_CACHE_ENTRIES) {
+      const oldestKey = _wgslCache.keys().next().value;
+      _wgslCache.delete(oldestKey);
+    }
+    _wgslCache.set(cacheKey, wgsl);
+    return wgsl;
+  }
+
   /**
-   * Generate a WGSL compute shader that clamps GPU-written indirect argument records
-   * (`drawIndirect` 16B, `drawIndexedIndirect` 20B, `dispatchIndirect` 12B, or
-   * `dispatchMesh` 12B -> 28B dispatch+draw pair) into a validated output indirect buffer
-   * without CPU readbacks, mirroring the G66 (#1533 / #1537) compute clamp design.
+   * Generate (or retrieve from bounded LRU cache) a WGSL compute shader that clamps GPU-written
+   * indirect argument records (`drawIndirect` 16B, `drawIndexedIndirect` 20B,
+   * `dispatchIndirect` 12B, or `dispatchMesh` 12B -> 28B dispatch+draw pair) into a validated
+   * output indirect buffer without CPU readbacks, mirroring the G66 (#1533 / #1537) compute clamp design.
    *
    * @param {string} kind One of INDIRECT_CLAMP_KIND ('draw' | 'drawIndexed' | 'dispatch' | 'dispatchMesh').
    * @param {{ workgroupSize?: number }} [options]
    * @returns {string}
    */
   function generateIndirectClampWgsl(kind, options) {
-    const inWords = clampInputWordCount(kind);
-    const outWords = clampOutputWordCount(kind);
     const wgSize =
       options && options.workgroupSize !== undefined
         ? options.workgroupSize
         : DEFAULT_CLAMP_WORKGROUP_SIZE;
+    // Validate kind first (throws TypeError on unknown kind) to preserve exact validation order.
+    clampKindNumericId(kind);
     if (!Number.isInteger(wgSize) || wgSize < 1 || wgSize > 256) {
       throw new RangeError(`workgroupSize must be an integer in [1, 256], got ${wgSize}`);
     }
+    return _getOrGenerateClampWgsl(kind, wgSize);
+  }
 
-    const header = [
-      'struct ClampParams {',
-      '  src_word: u32,',
-      '  stride_words: u32,',
-      '  dst_word: u32,',
-      '  command_count: u32,',
-      '  count_word: u32,',
-      '  has_count_buffer: u32,',
-      '  max_element_count: u32,',
-      '  max_instance_count: u32,',
-      '  max_group_x: u32,',
-      '  max_group_y: u32,',
-      '  max_group_z: u32,',
-      '  flags: u32,',
-      '}',
-      '@group(0) @binding(0) var<uniform> params: ClampParams;',
-      '@group(0) @binding(1) var<storage, read> src_args: array<u32>;',
-      '@group(0) @binding(2) var<storage, read> count_buf: array<u32>;',
-      '@group(0) @binding(3) var<storage, read_write> dst_args: array<u32>;',
-      '',
-      `@compute @workgroup_size(${wgSize})`,
-      'fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {',
-      '  let i = gid.x;',
-      '  if (i >= params.command_count) {',
-      '    return;',
-      '  }',
-      `  let in_words = ${inWords}u;`,
-      `  let out_words = ${outWords}u;`,
-      '  let out_base = params.dst_word + i * out_words;',
-      '  let dst_len = arrayLength(&dst_args);',
-      '  if (out_base >= dst_len || out_words > dst_len - out_base) {',
-      '    return;',
-      '  }',
-      '  var effective_count = params.command_count;',
-      '  if (params.has_count_buffer != 0u) {',
-      '    effective_count = 0u;',
-      '    if (params.count_word < arrayLength(&count_buf)) {',
-      '      effective_count = min(count_buf[params.count_word], params.command_count);',
-      '    }',
-      '  }',
-      '  let src_base = params.src_word + i * params.stride_words;',
-      '  let src_len = arrayLength(&src_args);',
-      '  let live = i < effective_count && src_base < src_len && in_words <= src_len - src_base;',
-      '  if (!live) {',
-      '    for (var k = 0u; k < out_words; k = k + 1u) {',
-      '      dst_args[out_base + k] = 0u;',
-      '    }',
-      '    return;',
-      '  }',
-    ];
-
-    let body;
-    if (kind === INDIRECT_CLAMP_KIND.DRAW) {
-      body = [
-        '  let first_vertex = src_args[src_base + 2u];',
-        '  var vertex_count = 0u;',
-        '  if (first_vertex < params.max_element_count) {',
-        '    vertex_count = min(src_args[src_base + 0u], params.max_element_count - first_vertex);',
-        '  }',
-        '  let instance_count = min(src_args[src_base + 1u], params.max_instance_count);',
-        '  var first_instance = src_args[src_base + 3u];',
-        '  if ((params.flags & 1u) != 0u) {',
-        '    first_instance = 0u;',
-        '  }',
-        '  dst_args[out_base + 0u] = vertex_count;',
-        '  dst_args[out_base + 1u] = instance_count;',
-        '  dst_args[out_base + 2u] = first_vertex;',
-        '  dst_args[out_base + 3u] = first_instance;',
-      ];
-    } else if (kind === INDIRECT_CLAMP_KIND.DRAW_INDEXED) {
-      body = [
-        '  let first_index = src_args[src_base + 2u];',
-        '  var index_count = 0u;',
-        '  if (first_index < params.max_element_count) {',
-        '    index_count = min(src_args[src_base + 0u], params.max_element_count - first_index);',
-        '  }',
-        '  let instance_count = min(src_args[src_base + 1u], params.max_instance_count);',
-        '  let base_vertex_bits = src_args[src_base + 3u];',
-        '  var first_instance = src_args[src_base + 4u];',
-        '  if ((params.flags & 1u) != 0u) {',
-        '    first_instance = 0u;',
-        '  }',
-        '  dst_args[out_base + 0u] = index_count;',
-        '  dst_args[out_base + 1u] = instance_count;',
-        '  dst_args[out_base + 2u] = first_index;',
-        '  dst_args[out_base + 3u] = base_vertex_bits;',
-        '  dst_args[out_base + 4u] = first_instance;',
-      ];
-    } else if (kind === INDIRECT_CLAMP_KIND.DISPATCH) {
-      body = [
-        '  dst_args[out_base + 0u] = min(src_args[src_base + 0u], params.max_group_x);',
-        '  dst_args[out_base + 1u] = min(src_args[src_base + 1u], params.max_group_y);',
-        '  dst_args[out_base + 2u] = min(src_args[src_base + 2u], params.max_group_z);',
-      ];
-    } else {
-      // INDIRECT_CLAMP_KIND.DISPATCH_MESH: 12B mesh dispatch -> 28B (dispatch 12B + drawIndirect 16B).
-      body = [
-        '  let gx = min(src_args[src_base + 0u], params.max_group_x);',
-        '  let gy = min(src_args[src_base + 1u], params.max_group_y);',
-        '  let gz = min(src_args[src_base + 2u], params.max_group_z);',
-        '  let total_groups = gx * gy * gz;',
-        '  var vertex_count = 0u;',
-        '  if (total_groups > 0u && params.max_element_count > 0u) {',
-        '    let max_groups_before_cap = params.max_instance_count / params.max_element_count;',
-        '    if (total_groups >= max_groups_before_cap) {',
-        '      vertex_count = params.max_instance_count;',
-        '    } else {',
-        '      vertex_count = total_groups * params.max_element_count;',
-        '    }',
-        '  }',
-        '  let inst_count = select(0u, 1u, vertex_count > 0u);',
-        '  dst_args[out_base + 0u] = gx;',
-        '  dst_args[out_base + 1u] = gy;',
-        '  dst_args[out_base + 2u] = gz;',
-        '  dst_args[out_base + 3u] = vertex_count;',
-        '  dst_args[out_base + 4u] = inst_count;',
-        '  dst_args[out_base + 5u] = 0u;',
-        '  dst_args[out_base + 6u] = 0u;',
-      ];
+  /**
+   * Clear module-level WGSL memoization cache and (when `device` is supplied) evict
+   * device-scoped clamp pipelines and default clamp executor references cleanly.
+   *
+   * @param {object} [device]
+   */
+  function clearCaches(device) {
+    _wgslCache.clear();
+    _wgslCacheHits = 0;
+    _wgslCacheMisses = 0;
+    if (device && typeof device === 'object') {
+      const perDevice = _deviceClampPipelineCache.get(device);
+      if (perDevice) {
+        perDevice.clear();
+        _deviceClampPipelineCache.delete(device);
+      }
+      const defaultExec = _deviceDefaultClampExecutors.get(device);
+      if (defaultExec && typeof defaultExec.destroy === 'function') {
+        defaultExec.destroy();
+      }
+      _deviceDefaultClampExecutors.delete(device);
     }
+  }
 
-    return header.concat(body, ['}', '']).join('\n');
+  function getCacheStats() {
+    return {
+      wgslCacheSize: _wgslCache.size,
+      maxWgslCacheEntries: MAX_WGSL_CACHE_ENTRIES,
+      wgslCacheHits: _wgslCacheHits,
+      wgslCacheMisses: _wgslCacheMisses,
+    };
   }
 
   function _getOrCreateIndirectClampPipelineInternal(device, kind, wgSize, statsTarget, out) {
@@ -541,36 +613,44 @@
       perDevice = new Map();
       _deviceClampPipelineCache.set(device, perDevice);
     }
-    const key = `${kind}:${wgSize}`;
+    const kindId = clampKindNumericId(kind);
+    const key = (kindId << 9) | wgSize;
     const cached = perDevice.get(key);
-    if (cached && cached.pipeline && cached.pipeline.destroyed !== true) {
-      recordStat('gpuClampPipelineCacheHits', 1, statsTarget);
-      if (out !== null) {
-        out.kind = cached.kind;
-        out.workgroupSize = cached.workgroupSize;
-        out.wgsl = cached.wgsl;
-        out.module = cached.module;
-        out.bindGroupLayout = cached.bindGroupLayout;
-        out.pipelineLayout = cached.pipelineLayout;
-        out.pipeline = cached.pipeline;
-        out.hasDynamicParamsOffset = cached.hasDynamicParamsOffset;
-        out.cacheHit = true;
-        return out;
+    if (cached) {
+      if (cached.pipeline && cached.pipeline.destroyed !== true) {
+        if (perDevice.size >= MAX_DEVICE_CLAMP_PIPELINES) {
+          perDevice.delete(key);
+          perDevice.set(key, cached);
+        }
+        recordStat('gpuClampPipelineCacheHits', 1, statsTarget);
+        if (out !== null) {
+          out.kind = cached.kind;
+          out.workgroupSize = cached.workgroupSize;
+          out.wgsl = cached.wgsl;
+          out.module = cached.module;
+          out.bindGroupLayout = cached.bindGroupLayout;
+          out.pipelineLayout = cached.pipelineLayout;
+          out.pipeline = cached.pipeline;
+          out.hasDynamicParamsOffset = cached.hasDynamicParamsOffset;
+          out.cacheHit = true;
+          return out;
+        }
+        return {
+          kind: cached.kind,
+          workgroupSize: cached.workgroupSize,
+          wgsl: cached.wgsl,
+          module: cached.module,
+          bindGroupLayout: cached.bindGroupLayout,
+          pipelineLayout: cached.pipelineLayout,
+          pipeline: cached.pipeline,
+          hasDynamicParamsOffset: cached.hasDynamicParamsOffset,
+          cacheHit: true,
+        };
       }
-      return {
-        kind: cached.kind,
-        workgroupSize: cached.workgroupSize,
-        wgsl: cached.wgsl,
-        module: cached.module,
-        bindGroupLayout: cached.bindGroupLayout,
-        pipelineLayout: cached.pipelineLayout,
-        pipeline: cached.pipeline,
-        hasDynamicParamsOffset: cached.hasDynamicParamsOffset,
-        cacheHit: true,
-      };
+      perDevice.delete(key);
     }
 
-    const wgsl = generateIndirectClampWgsl(kind, { workgroupSize: wgSize });
+    const wgsl = _getOrGenerateClampWgsl(kind, wgSize);
     const module = device.createShaderModule({
       label: `playgta6:indirect_clamp:${kind}`,
       code: wgsl,
@@ -585,7 +665,7 @@
     ) {
       bindGroupLayout = device.createBindGroupLayout({
         label: `playgta6:indirect_clamp_bgl:${kind}`,
-        entries: buildClampBindGroupLayoutEntries(),
+        entries: CLAMP_BIND_GROUP_LAYOUT_ENTRIES,
       });
       pipelineLayout = device.createPipelineLayout({
         label: `playgta6:indirect_clamp_pl:${kind}`,
@@ -616,6 +696,10 @@
       pipeline,
       hasDynamicParamsOffset,
     };
+    if (perDevice.size >= MAX_DEVICE_CLAMP_PIPELINES) {
+      const oldestKey = perDevice.keys().next().value;
+      perDevice.delete(oldestKey);
+    }
     perDevice.set(key, entry);
     recordStat('gpuClampPipelinesCreated', 1, statsTarget);
     if (out !== null) {
@@ -1009,6 +1093,10 @@
         countBuffer.destroyed !== true &&
         dstBuffer.destroyed !== true
       ) {
+        if (this._bgCache.size >= this._maxBgCacheEntries) {
+          this._bgCache.delete(key);
+          this._bgCache.set(key, cached);
+        }
         this._bgCacheHits += 1;
         this._lastBgPipe = pipeInfo.pipeline;
         this._lastBgParams = paramsBuffer;
@@ -1090,10 +1178,19 @@
 
       let inWords;
       let outWords;
-      try {
-        inWords = clampInputWordCount(kind);
-        outWords = clampOutputWordCount(kind);
-      } catch (_err) {
+      if (kind === INDIRECT_CLAMP_KIND.DRAW) {
+        inWords = 4;
+        outWords = 4;
+      } else if (kind === INDIRECT_CLAMP_KIND.DRAW_INDEXED) {
+        inWords = 5;
+        outWords = 5;
+      } else if (kind === INDIRECT_CLAMP_KIND.DISPATCH) {
+        inWords = 3;
+        outWords = 3;
+      } else if (kind === INDIRECT_CLAMP_KIND.DISPATCH_MESH) {
+        inWords = 3;
+        outWords = 7;
+      } else {
         recordBoundsRejection(this._stats);
         return writeClampPassResult(
           outTarget,
@@ -1580,26 +1677,26 @@
       return this.encodeClamp(passOrEncoder, INDIRECT_CLAMP_KIND.DISPATCH_MESH, options, out);
     }
 
-    getStats() {
-      return {
-        gpuClampPassesEncoded: this._stats.gpuClampPassesEncoded,
-        gpuClampCommandsClamped: this._stats.gpuClampCommandsClamped,
-        gpuClampPipelinesCreated: this._stats.gpuClampPipelinesCreated,
-        gpuClampPipelineCacheHits: this._stats.gpuClampPipelineCacheHits,
-        gpuClampFirstInstanceZeroed: this._stats.gpuClampFirstInstanceZeroed,
-        gpuClampCountBuffersBound: this._stats.gpuClampCountBuffersBound,
-        boundsRejectedCount: this._stats.boundsRejectedCount,
-        batchClampedCount: this._stats.batchClampedCount,
-        batchLimitRejectedCount: this._stats.batchLimitRejectedCount,
-        zeroBatchSkips: this._stats.zeroBatchSkips,
-        zeroCountElided: this._stats.zeroCountElided,
-        bindGroupCacheHits: this._bgCacheHits,
-        bindGroupCacheMisses: this._bgCacheMisses,
-        bindGroupCacheSize: this._bgCache.size,
-        indirectFirstInstance: this.indirectFirstInstance,
-        maxComputeWorkgroupsPerDimension: this.maxComputeWorkgroupsPerDimension,
-        destroyed: this.destroyed,
-      };
+    getStats(out = null) {
+      const target = out && typeof out === 'object' ? out : {};
+      target.gpuClampPassesEncoded = this._stats.gpuClampPassesEncoded;
+      target.gpuClampCommandsClamped = this._stats.gpuClampCommandsClamped;
+      target.gpuClampPipelinesCreated = this._stats.gpuClampPipelinesCreated;
+      target.gpuClampPipelineCacheHits = this._stats.gpuClampPipelineCacheHits;
+      target.gpuClampFirstInstanceZeroed = this._stats.gpuClampFirstInstanceZeroed;
+      target.gpuClampCountBuffersBound = this._stats.gpuClampCountBuffersBound;
+      target.boundsRejectedCount = this._stats.boundsRejectedCount;
+      target.batchClampedCount = this._stats.batchClampedCount;
+      target.batchLimitRejectedCount = this._stats.batchLimitRejectedCount;
+      target.zeroBatchSkips = this._stats.zeroBatchSkips;
+      target.zeroCountElided = this._stats.zeroCountElided;
+      target.bindGroupCacheHits = this._bgCacheHits;
+      target.bindGroupCacheMisses = this._bgCacheMisses;
+      target.bindGroupCacheSize = this._bgCache.size;
+      target.indirectFirstInstance = this.indirectFirstInstance;
+      target.maxComputeWorkgroupsPerDimension = this.maxComputeWorkgroupsPerDimension;
+      target.destroyed = this.destroyed;
+      return target;
     }
 
     resetStats() {
@@ -1608,11 +1705,7 @@
       this._bgCacheMisses = 0;
     }
 
-    destroy() {
-      if (this.destroyed) {
-        return;
-      }
-      this.destroyed = true;
+    _releaseGpuResources() {
       if (this._paramsBuffer && typeof this._paramsBuffer.destroy === 'function') {
         try {
           this._paramsBuffer.destroy();
@@ -1629,6 +1722,8 @@
       }
       this._paramsBuffer = null;
       this._outputRingBuffer = null;
+      this._paramsSlotCursor = 0;
+      this._outputRingCursor = 0;
       this._bgCache.clear();
       this._clearLastBgFastPath();
       this._pipeCache[0] = null;
@@ -1639,6 +1734,33 @@
       this._pipeInfoScratch.bindGroupLayout = null;
       this._pipeInfoScratch.pipelineLayout = null;
       this._pipeInfoScratch.pipeline = null;
+      this._bgEntries[0].resource.buffer = null;
+      this._bgEntries[1].resource.buffer = null;
+      this._bgEntries[2].resource.buffer = null;
+      this._bgEntries[3].resource.buffer = null;
+      this._bgDescriptor.layout = null;
+      this._scratchResult.dstBuffer = null;
+    }
+
+    /**
+     * Reset device-bound buffers, bind-group cache, and pipeline slots without marking the
+     * executor destroyed (suitable for device-lost recovery / rebind).
+     */
+    reset(nextDevice) {
+      this._releaseGpuResources();
+      if (nextDevice && typeof nextDevice === 'object') {
+        this.device = nextDevice;
+        this.indirectFirstInstance = deviceSupportsIndirectFirstInstance(nextDevice);
+        this.maxComputeWorkgroupsPerDimension = resolveMaxComputeWorkgroups(nextDevice);
+      }
+    }
+
+    destroy() {
+      if (this.destroyed) {
+        return;
+      }
+      this.destroyed = true;
+      this._releaseGpuResources();
     }
   }
 
@@ -1683,6 +1805,9 @@
     DEFAULT_CLAMP_OUTPUT_BYTES,
     SHADER_STAGE_COMPUTE,
     INDIRECT_CLAMP_KIND,
+    CLAMP_BIND_GROUP_LAYOUT_ENTRIES,
+    MAX_WGSL_CACHE_ENTRIES,
+    MAX_DEVICE_CLAMP_PIPELINES,
     deviceSupportsIndirectFirstInstance,
     resolveMaxComputeWorkgroups,
     clampInputWordCount,
@@ -1695,6 +1820,9 @@
     getOrCreateIndirectClampPipeline,
     writeClampPassResult,
     encodeClampedIndirectPass,
+    clearCaches,
+    reset: clearCaches,
+    getCacheStats,
     GpuIndirectClampPass,
     IndirectClampExecutor: GpuIndirectClampPass,
     _attachTelemetry,

@@ -314,6 +314,8 @@ pub(in crate::lift) enum Intr {
     Bitselect,
     /// `llvm.wasm.q15mulr.sat.signed` (`i16x8.q15mulr_sat_s`): saturating Q15 rounding multiply.
     Q15MulrSatSigned,
+    /// `llvm.wasm.anytrue.v2i64` (`v128.any_true`): 1 if any bit in the 128-bit vector is set.
+    AnyTrue,
     /// Internal helper `@__playgta6_fma_f64` (double-precision FMA).
     FmaF64,
     /// Internal helper `@__playgta6_clmul` (carry-less multiplication).
@@ -395,6 +397,7 @@ impl Decl {
                 return format!("llvm.wasm.bitselect.{}", self.ty.suffix());
             }
             Intr::Q15MulrSatSigned => return "llvm.wasm.q15mulr.sat.signed".to_string(),
+            Intr::AnyTrue => return format!("llvm.wasm.anytrue.{}", self.ty.suffix()),
             Intr::FmaF64 => return "__playgta6_fma_f64".to_string(),
             Intr::Clmul => return "__playgta6_clmul".to_string(),
             Intr::AesTables => return "__playgta6_aes_sbox".to_string(),
@@ -412,7 +415,7 @@ impl Decl {
                 Ty::v(Elem::of_bits(self.ty.e.bits() / 2)).ir()
             }
             Intr::WasmDot => Ty::v(Elem::I32).ir(),
-            Intr::Bitmask => "i32".to_string(),
+            Intr::Bitmask | Intr::AnyTrue => "i32".to_string(),
             Intr::ExtAddPairwiseUnsigned => Ty::v(Elem::of_bits(self.ty.e.bits() * 2)).ir(),
             _ => self.ty.ir(),
         }
@@ -428,6 +431,7 @@ impl Decl {
             | Intr::Trunc
             | Intr::FpToSiSat(_)
             | Intr::Bitmask
+            | Intr::AnyTrue
             | Intr::ExtAddPairwiseUnsigned => t,
             Intr::Abs => format!("{t}, i1"),
             Intr::Bitselect => format!("{t}, {t}, {t}"),
@@ -1407,6 +1411,14 @@ impl FunctionLifter<'_> {
         if intr == Intr::PcmpStr {
             self.support
                 .insert(Support::BitIntrinsic(super::super::BitIntrinsic::Cttz, 32));
+            self.support.insert(Support::Simd(Decl {
+                intr: Intr::Bitmask,
+                ty: Ty::v(Elem::I8),
+            }));
+            self.support.insert(Support::Simd(Decl {
+                intr: Intr::Bitmask,
+                ty: Ty::v(Elem::I16),
+            }));
         }
         if intr == Intr::FmaF64 {
             self.support.insert(Support::Umul128);

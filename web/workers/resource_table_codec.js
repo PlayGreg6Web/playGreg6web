@@ -203,6 +203,20 @@
     generic: 'generic',
   });
 
+  const SLOT_KIND_LOOKUP = Object.create(null);
+  for (const _sk in SLOT_KIND_MAP) {
+    if (Object.prototype.hasOwnProperty.call(SLOT_KIND_MAP, _sk)) {
+      SLOT_KIND_LOOKUP[_sk] = SLOT_KIND_MAP[_sk];
+    }
+  }
+  SLOT_KIND_LOOKUP.textureView = 'textureView';
+  SLOT_KIND_LOOKUP.shaderModule = 'shaderModule';
+  SLOT_KIND_LOOKUP.GPUBuffer = 'buffer';
+  SLOT_KIND_LOOKUP.GPUTexture = 'texture';
+  SLOT_KIND_LOOKUP.GPUTextureView = 'textureView';
+  SLOT_KIND_LOOKUP.GPUSampler = 'sampler';
+  SLOT_KIND_LOOKUP.GPUShaderModule = 'shaderModule';
+
   const KNOWN_SLOT_DESCRIPTOR_KEYS = new Set([
     'kind',
     'handle',
@@ -264,16 +278,22 @@
 
   function normalizeSlotKind(rawKind, directResource) {
     if (typeof rawKind === 'string' && rawKind.length > 0) {
-      const mapped = SLOT_KIND_MAP[rawKind.toLowerCase()];
-      if (mapped) {
-        return mapped;
+      const direct = SLOT_KIND_LOOKUP[rawKind];
+      if (direct !== undefined) {
+        return direct;
       }
-      return rawKind.toLowerCase();
+      const lower = rawKind.toLowerCase();
+      const mapped = SLOT_KIND_LOOKUP[lower];
+      return mapped !== undefined ? mapped : lower;
     }
     if (directResource && typeof directResource === 'object') {
       if (typeof directResource.kind === 'string') {
-        const mapped = SLOT_KIND_MAP[directResource.kind.toLowerCase()];
-        if (mapped) {
+        const direct = SLOT_KIND_LOOKUP[directResource.kind];
+        if (direct !== undefined) {
+          return direct;
+        }
+        const mapped = SLOT_KIND_LOOKUP[directResource.kind.toLowerCase()];
+        if (mapped !== undefined) {
           return mapped;
         }
       }
@@ -407,17 +427,20 @@
         }
         return `o2{k${k0.length}:${k0}=${canonicalizeExtraValue(value[k0], depth + 1)},k${k1.length}:${k1}=${canonicalizeExtraValue(value[k1], depth + 1)}}`;
       }
-      sortStringKeysInPlace(keys, count);
-      let out = `o${count}{`;
-      for (let i = 0; i < count; i += 1) {
-        const k = keys[i];
-        if (i > 0) out += ',';
-        out += `k${k.length}:${k}=${canonicalizeExtraValue(value[k], depth + 1)}`;
+      try {
+        sortStringKeysInPlace(keys, count);
+        let out = `o${count}{`;
+        for (let i = 0; i < count; i += 1) {
+          const k = keys[i];
+          if (i > 0) out += ',';
+          out += `k${k.length}:${k}=${canonicalizeExtraValue(value[k], depth + 1)}`;
+        }
+        return `${out}}`;
+      } finally {
+        if (keys === CANONICAL_SCRATCH_KEYS) {
+          keys.length = 0;
+        }
       }
-      if (keys === CANONICAL_SCRATCH_KEYS) {
-        keys.length = 0;
-      }
-      return `${out}}`;
     }
     const str = String(value);
     return `x${t.length}:${t}:${str.length}:${str}`;
@@ -547,24 +570,36 @@
       hasKnown = true;
     }
 
-    // Scan for any unknown own keys without allocating Object.keys().
+    // Scan for any unknown own keys without allocating Object.keys() or extra maps for <= 2 extras.
     let extra = null;
     let extraCount = 0;
     let ek0 = '';
+    let ev0;
     let ek1 = '';
+    let ev1;
     for (const k in viewDesc) {
       if (!Object.prototype.hasOwnProperty.call(viewDesc, k)) continue;
       if (KNOWN_TEXTURE_VIEW_DESCRIPTOR_LOOKUP[k] === 1) continue;
       const v = viewDesc[k];
       if (v === undefined) continue;
-      if (extra === null) extra = Object.create(null);
-      if (extraCount === 0) ek0 = k;
-      else if (extraCount === 1) ek1 = k;
-      extra[k] = v;
+      if (extraCount === 0) {
+        ek0 = k;
+        ev0 = v;
+      } else if (extraCount === 1) {
+        ek1 = k;
+        ev1 = v;
+      } else {
+        if (extra === null) {
+          extra = Object.create(null);
+          extra[ek0] = ev0;
+          extra[ek1] = ev1;
+        }
+        extra[k] = v;
+      }
       extraCount += 1;
     }
 
-    if (!hasKnown && extra === null) {
+    if (!hasKnown && extraCount === 0) {
       return 'tv:default';
     }
 
@@ -581,19 +616,18 @@
         : 'u';
 
     const base = `tv|f=${fTok}|d=${dTok}|a=${aTok}|bm=${bmTok}|mc=${mcTok}|bl=${blTok}|lc=${lcTok}|u=${uTok}`;
-    if (extra === null) {
+    if (extraCount === 0) {
       return base;
     }
     let extraKey;
     if (extraCount === 1) {
-      extraKey = `o1{k${ek0.length}:${ek0}=${canonicalizeExtraValue(extra[ek0], 1)}}`;
+      extraKey = `o1{k${ek0.length}:${ek0}=${canonicalizeExtraValue(ev0, 1)}}`;
     } else if (extraCount === 2) {
       if (ek0 > ek1) {
-        const tmp = ek0;
-        ek0 = ek1;
-        ek1 = tmp;
+        extraKey = `o2{k${ek1.length}:${ek1}=${canonicalizeExtraValue(ev1, 1)},k${ek0.length}:${ek0}=${canonicalizeExtraValue(ev0, 1)}}`;
+      } else {
+        extraKey = `o2{k${ek0.length}:${ek0}=${canonicalizeExtraValue(ev0, 1)},k${ek1.length}:${ek1}=${canonicalizeExtraValue(ev1, 1)}}`;
       }
-      extraKey = `o2{k${ek0.length}:${ek0}=${canonicalizeExtraValue(extra[ek0], 1)},k${ek1.length}:${ek1}=${canonicalizeExtraValue(extra[ek1], 1)}}`;
     } else {
       extraKey = canonicalizeExtraValue(extra, 0);
     }
@@ -840,7 +874,10 @@
     }
     let texDim;
     if (typeof textureDimension === 'string') {
-      texDim = textureDimension.toLowerCase();
+      texDim =
+        textureDimension === '2d' || textureDimension === '1d' || textureDimension === '3d'
+          ? textureDimension
+          : textureDimension.toLowerCase();
     } else if (typeof textureDimension === 'number' && Number.isInteger(textureDimension)) {
       texDim = TEXTURE_DIMENSION_NAMES[textureDimension];
     } else {
@@ -849,6 +886,9 @@
     const allowed = VALID_VIEW_DIMENSIONS_BY_TEXTURE_DIMENSION[texDim];
     if (!allowed) {
       return false;
+    }
+    if (allowed.has(viewDimension)) {
+      return true;
     }
     return allowed.has(viewDimension.toLowerCase());
   }
@@ -873,8 +913,55 @@
 
   const BC_FORMAT_SET = new Set(BC_TEXTURE_FORMATS);
 
+  const TEXTURE_FORMAT_LOOKUP = Object.create(null);
+  const FORMAT_BLOCK_DIM_LOOKUP = Object.create(null);
+  const FORMAT_BYTES_PER_BLOCK_LOOKUP = Object.create(null);
+  for (let _fi = 1; _fi < TEXTURE_FORMAT_NAMES.length; _fi += 1) {
+    const _fn = TEXTURE_FORMAT_NAMES[_fi];
+    TEXTURE_FORMAT_LOOKUP[_fn] = _fn;
+    let _bd = 1;
+    let _bpb = 4;
+    if (_fn.startsWith('bc1-') || _fn.startsWith('bc4-')) {
+      _bd = 4;
+      _bpb = 8;
+    } else if (
+      _fn.startsWith('bc2-') ||
+      _fn.startsWith('bc3-') ||
+      _fn.startsWith('bc5-') ||
+      _fn.startsWith('bc6h-') ||
+      _fn.startsWith('bc7-')
+    ) {
+      _bd = 4;
+      _bpb = 16;
+    } else if (
+      _fn === 'r8unorm' ||
+      _fn === 'r8snorm' ||
+      _fn === 'r8uint' ||
+      _fn === 'r8sint' ||
+      _fn === 'stencil8'
+    ) {
+      _bpb = 1;
+    } else if (_fn.startsWith('r16') || _fn.startsWith('rg8') || _fn === 'depth16unorm') {
+      _bpb = 2;
+    } else if (_fn.startsWith('rg32') || _fn.startsWith('rgba16') || _fn === 'depth32float-stencil8') {
+      _bpb = 8;
+    } else if (_fn.startsWith('rgba32')) {
+      _bpb = 16;
+    }
+    FORMAT_BLOCK_DIM_LOOKUP[_fn] = _bd;
+    FORMAT_BYTES_PER_BLOCK_LOOKUP[_fn] = _bpb;
+  }
+
   function isBcFormat(format) {
-    return typeof format === 'string' && BC_FORMAT_SET.has(format.toLowerCase());
+    if (typeof format !== 'string' || format.length < 10) {
+      return false;
+    }
+    const c0 = format.charCodeAt(0);
+    const c1 = format.charCodeAt(1);
+    if ((c0 !== 98 && c0 !== 66) || (c1 !== 99 && c1 !== 67)) {
+      return false;
+    }
+    return BC_FORMAT_SET.has(format) || BC_FORMAT_SET.has(format.toLowerCase());
   }
 
   /**
@@ -890,53 +977,72 @@
     dimension = '2d',
     sampleCount = 1
   ) {
+    const is1D = dimension === '1d';
+    const is3D = dimension === '3d';
     const w0 = Math.max(1, Math.floor(Number(width) || 1));
-    const h0 = dimension === '1d' ? 1 : Math.max(1, Math.floor(Number(height) || 1));
-    const d0 = dimension === '1d' ? 1 : Math.max(1, Math.floor(Number(depthOrArrayLayers) || 1));
+    const h0 = is1D ? 1 : Math.max(1, Math.floor(Number(height) || 1));
+    const d0 = is1D ? 1 : Math.max(1, Math.floor(Number(depthOrArrayLayers) || 1));
     const mips = Math.max(1, Math.floor(Number(mipLevelCount) || 1));
     const samples = Math.max(1, Math.floor(Number(sampleCount) || 1));
-    const fmt = typeof format === 'string' ? format.toLowerCase() : BC_FALLBACK_FORMAT;
 
     let blockDim = 1;
     let bytesPerBlock = 4;
-    if (fmt.startsWith('bc1-') || fmt.startsWith('bc4-')) {
-      blockDim = 4;
-      bytesPerBlock = 8;
-    } else if (
-      fmt.startsWith('bc2-') ||
-      fmt.startsWith('bc3-') ||
-      fmt.startsWith('bc5-') ||
-      fmt.startsWith('bc6h-') ||
-      fmt.startsWith('bc7-')
-    ) {
-      blockDim = 4;
-      bytesPerBlock = 16;
-    } else if (fmt === 'r8unorm' || fmt === 'r8snorm' || fmt === 'r8uint' || fmt === 'r8sint' || fmt === 'stencil8') {
-      bytesPerBlock = 1;
-    } else if (
-      fmt.startsWith('r16') ||
-      fmt.startsWith('rg8') ||
-      fmt === 'depth16unorm'
-    ) {
-      bytesPerBlock = 2;
-    } else if (
-      fmt.startsWith('rg32') ||
-      fmt.startsWith('rgba16') ||
-      fmt === 'depth32float-stencil8'
-    ) {
-      bytesPerBlock = 8;
-    } else if (fmt.startsWith('rgba32')) {
-      bytesPerBlock = 16;
+    if (typeof format === 'string' && format.length > 0) {
+      let cachedBpb = FORMAT_BYTES_PER_BLOCK_LOOKUP[format];
+      if (cachedBpb !== undefined) {
+        blockDim = FORMAT_BLOCK_DIM_LOOKUP[format];
+        bytesPerBlock = cachedBpb;
+      } else {
+        const fmt = format.toLowerCase();
+        cachedBpb = FORMAT_BYTES_PER_BLOCK_LOOKUP[fmt];
+        if (cachedBpb !== undefined) {
+          blockDim = FORMAT_BLOCK_DIM_LOOKUP[fmt];
+          bytesPerBlock = cachedBpb;
+        } else if (fmt.startsWith('bc1-') || fmt.startsWith('bc4-')) {
+          blockDim = 4;
+          bytesPerBlock = 8;
+        } else if (
+          fmt.startsWith('bc2-') ||
+          fmt.startsWith('bc3-') ||
+          fmt.startsWith('bc5-') ||
+          fmt.startsWith('bc6h-') ||
+          fmt.startsWith('bc7-')
+        ) {
+          blockDim = 4;
+          bytesPerBlock = 16;
+        } else if (
+          fmt === 'r8unorm' ||
+          fmt === 'r8snorm' ||
+          fmt === 'r8uint' ||
+          fmt === 'r8sint' ||
+          fmt === 'stencil8'
+        ) {
+          bytesPerBlock = 1;
+        } else if (fmt.startsWith('r16') || fmt.startsWith('rg8') || fmt === 'depth16unorm') {
+          bytesPerBlock = 2;
+        } else if (
+          fmt.startsWith('rg32') ||
+          fmt.startsWith('rgba16') ||
+          fmt === 'depth32float-stencil8'
+        ) {
+          bytesPerBlock = 8;
+        } else if (fmt.startsWith('rgba32')) {
+          bytesPerBlock = 16;
+        }
+      }
     }
 
     let total = 0;
+    let mw = w0;
+    let mh = h0;
+    let md = d0;
     for (let mip = 0; mip < mips; mip += 1) {
-      const mw = Math.max(1, Math.floor(w0 / Math.pow(2, mip)));
-      const mh = dimension === '1d' ? 1 : Math.max(1, Math.floor(h0 / Math.pow(2, mip)));
-      const md = dimension === '3d' ? Math.max(1, Math.floor(d0 / Math.pow(2, mip))) : d0;
-      const bw = Math.ceil(mw / blockDim);
-      const bh = Math.ceil(mh / blockDim);
+      const bw = blockDim === 1 ? mw : Math.ceil(mw / blockDim);
+      const bh = blockDim === 1 ? mh : Math.ceil(mh / blockDim);
       total += bw * bh * md * bytesPerBlock * samples;
+      if (mw > 1) mw = Math.floor(mw / 2);
+      if (!is1D && mh > 1) mh = Math.floor(mh / 2);
+      if (is3D && md > 1) md = Math.floor(md / 2);
     }
     return total;
   }
@@ -976,7 +1082,7 @@
 
   function resolveTextureFormat(format, useV1Table = false) {
     if (typeof format === 'string' && format.length > 0 && format !== 'undefined') {
-      return format.toLowerCase();
+      return TEXTURE_FORMAT_LOOKUP[format] || format.toLowerCase();
     }
     if (typeof format === 'number' && Number.isInteger(format)) {
       if (useV1Table) {
@@ -992,6 +1098,9 @@
 
   function resolveTextureDimension(dimension) {
     if (typeof dimension === 'string') {
+      if (dimension === '2d' || dimension === '1d' || dimension === '3d') {
+        return dimension;
+      }
       const lower = dimension.toLowerCase();
       if (lower === '1d' || lower === '2d' || lower === '3d') {
         return lower;
@@ -1477,13 +1586,14 @@
     }
 
     if (Array.isArray(rawDescriptor.viewFormats) && rawDescriptor.viewFormats.length > 0) {
+      const rawLen = rawDescriptor.viewFormats.length;
       const normalizedViews = [];
-      const seen = new Set();
-      for (let i = 0; i < rawDescriptor.viewFormats.length; i += 1) {
+      const seen = rawLen > 1 ? new Set() : null;
+      for (let i = 0; i < rawLen; i += 1) {
         const rawVf = rawDescriptor.viewFormats[i];
         let vf =
           typeof rawVf === 'string'
-            ? rawVf.toLowerCase()
+            ? TEXTURE_FORMAT_LOOKUP[rawVf] || rawVf.toLowerCase()
             : typeof rawVf === 'number' && rawVf > 0
               ? TEXTURE_FORMAT_NAMES[rawVf]
               : undefined;
@@ -1493,7 +1603,9 @@
         if (bcFormatFallback && isBcFormat(vf)) {
           vf = vf.endsWith('-srgb') ? BC_FALLBACK_SRGB_FORMAT : BC_FALLBACK_FORMAT;
         }
-        if (!seen.has(vf)) {
+        if (seen === null) {
+          normalizedViews.push(vf);
+        } else if (!seen.has(vf)) {
           seen.add(vf);
           normalizedViews.push(vf);
         }
@@ -2078,7 +2190,7 @@
           ? arg2
           : arg2 && Array.isArray(arg2.resources)
             ? arg2.resources
-            : [];
+            : EMPTY_VIEW_FORMATS;
       } else if (arg1 && typeof arg1 === 'object' && Array.isArray(arg2)) {
         layout = arg1;
         entries = arg2;

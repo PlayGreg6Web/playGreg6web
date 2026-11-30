@@ -3681,6 +3681,153 @@ void test_device_wide_shared_bind_groups_warm_pool_and_invalidation() {
     CHECK(device.warm_shared_bind_group_count() <= br::kMaxWarmSharedBindGroups);
 }
 
+void test_flat_layout_hash_and_zero_copy_refresh_parity() {
+    // 1. Flat open-addressed last_hash_table_ growth (>64 layouts, forces multiple rehashes) +
+    //    exact miss_reasons classification across interleaved layout hits, table moves, and clear().
+    DescriptorHeapRegistry reg;
+    DescriptorHeap* heap = make_heap(reg, DescriptorHeapType::CbvSrvUav, 128, true);
+    fill_srvs(reg, heap, 0, 128, 1000);
+
+    RootSignatureDesc rsd;
+    rsd.parameters.push_back(table({range(DescriptorRangeType::Srv, 4, 0)}));
+    RootSignature rs;
+    CHECK(RootSignature::build(rsd, &rs).ok());
+
+    const ShaderBinding binds[2] = {
+        {0, DescriptorRangeType::Srv, 0, 0, false},
+        {1, DescriptorRangeType::Srv, 2, 0, false},
+    };
+    const BindGroupPlan plan = BindGroupPlan::build(rs, binds, WebGpuStage::Fragment);
+
+    RootArgumentState st;
+    DescriptorHeap* heaps[1] = {heap};
+    CHECK(st.set_descriptor_heaps(1, heaps) == Status::Ok);
+    CHECK(st.set_root_signature(BindPoint::Graphics, &rs) == Status::Ok);
+
+    BindGroupCache cache;
+    // Populate 80 distinct layout_keys (exceeding initial capacity 32 -> forces rehash to 128).
+    CHECK(st.set_descriptor_table(BindPoint::Graphics, 0, heap->gpu_handle(0)) == Status::Ok);
+    for (uint64_t lk = 1; lk <= 80; ++lk) {
+        BindGroupLookup lu = cache.get_or_build(st, BindPoint::Graphics, plan, lk, test_resolver, nullptr);
+        CHECK(lu.status == Status::Ok && lu.rebuilt);
+    }
+    CHECK(cache.miss_reasons().first == 80);
+    // Interleaved hits across all 80 layouts must incur 0 misses.
+    for (uint64_t lk = 80; lk >= 1; --lk) {
+        BindGroupLookup lu = cache.get_or_build(st, BindPoint::Graphics, plan, lk, test_resolver, nullptr);
+        CHECK(lu.status == Status::Ok && !lu.rebuilt);
+    }
+    CHECK(cache.misses() == 80 && cache.hits() == 80);
+    // Moving table base for layout 42 must classify strictly as `only_table`.
+    CHECK(st.set_descriptor_table(BindPoint::Graphics, 0, heap->gpu_handle(8)) == Status::Ok);
+    BindGroupLookup moved = cache.get_or_build(st, BindPoint::Graphics, plan, 42, test_resolver, nullptr);
+    CHECK(moved.status == Status::Ok && moved.rebuilt);
+    CHECK(cache.miss_reasons().only_table == 1 && cache.miss_reasons().first == 80);
+
+    // After clear(), last_hash_table_ must also be cleared so layout 42 counts as `first`.
+    cache.clear(nullptr);
+    BindGroupLookup after_clear = cache.get_or_build(st, BindPoint::Graphics, plan, 42, test_resolver, nullptr);
+    CHECK(after_clear.status == Status::Ok && after_clear.rebuilt);
+    CHECK(cache.miss_reasons().first == 81);
+
+    // 2. Multi-run memory_words() swap/assign fast path + refresh_table_entries() zero-copy
+    //    streaming memcmp (unchanged, second-run mismatch, and 64-entry bindless HeapIndexed).
+    struct SimpleMemSource : DescriptorSlotSource {
+        const DescriptorHeap* target = nullptr;
+        std::vector<uint32_t> slot_res;  // resource id per slot
+        std::vector<uint32_t> slot_pad;  // padding word per slot
+        explicit SimpleMemSource(const DescriptorHeap* h) : target(h), slot_res(h->capacity(), 0), slot_pad(h->capacity(), 0) {}
+        bool reads(const DescriptorHeap& h) const override { return &h == target; }
+        bool snapshot(const DescriptorHeap& h, uint32_t first, uint32_t count, std::vector<uint8_t>* out) const override {
+            out->clear();
+            if (&h != target || uint64_t{first} + count > slot_res.size()) return false;
+            out->resize(size_t{count} * 32u, 0u);
+            for (uint32_t i = 0; i < count; ++i) {
+                std::memcpy(out->data() + size_t{i} * 32u, &slot_res[first + i], 4);
+                std::memcpy(out->data() + size_t{i} * 32u + 4, &slot_pad[first + i], 4);
+            }
+            return true;
+        }
+        ViewDescriptor view(const DescriptorHeap& h, uint32_t index, DescriptorRangeType) const override {
+            ViewDescriptor v{};
+            if (&h == target && index < slot_res.size() && slot_res[index] != 0) {
+                v.kind = DescriptorKind::Srv;
+                v.dimension = static_cast<uint8_t>(ViewDimension::Texture2D);
+                v.resource_id = slot_res[index];
+            }
+            return v;
+        }
+        bool sampler(const DescriptorHeap&, uint32_t, SamplerDesc*) const override { return false; }
+    };
+
+    SimpleMemSource src(heap);
+    for (uint32_t i = 0; i < 128; ++i) {
+        src.slot_res[i] = 2000u + i;
+    }
+
+    // Multi-run sparse plan: slots 0 and 2 (two non-contiguous runs -> exercises multi-run memory_words)
+    // plus 48 HeapIndexed bindings (exercises O(N) monotonic heap_slot_cursor in refresh_table_entries).
+    RootSignatureDesc mrsd;
+    mrsd.flags = RootSignatureFlags::CbvSrvUavHeapDirectlyIndexed;
+    mrsd.parameters.push_back(table({range(DescriptorRangeType::Srv, 4, 0)}));
+    RootSignature mrs;
+    CHECK(RootSignature::build(mrsd, &mrs).ok());
+
+    std::vector<ShaderBinding> mbinds;
+    mbinds.push_back({0, DescriptorRangeType::Srv, 0, 0, false});
+    mbinds.push_back({1, DescriptorRangeType::Srv, 2, 0, false});
+    for (uint32_t k = 0; k < 48; ++k) {
+        ShaderBinding hb{};
+        hb.binding = 2u + k;
+        hb.register_class = DescriptorRangeType::Srv;
+        hb.heap = HeapAccess::Resource;
+        hb.heap_index_source = HeapIndexSource::Constant;
+        hb.heap_index_dword = 10u + k;
+        hb.heap_shift = 5u;  // * 32
+        mbinds.push_back(hb);
+    }
+    const BindGroupPlan mplan = BindGroupPlan::build(mrs, mbinds, WebGpuStage::Fragment);
+    CHECK(mplan.table_runs().size() == 2);
+
+    RootArgumentState mst;
+    CHECK(mst.set_descriptor_heaps(1, heaps) == Status::Ok);
+    CHECK(mst.set_root_signature(BindPoint::Graphics, &mrs) == Status::Ok);
+    CHECK(mst.set_descriptor_table(BindPoint::Graphics, 0, heap->gpu_handle(0)) == Status::Ok);
+
+    BindGroupCache mcache;
+    mcache.set_slot_source(&src);
+    BindGroupLookup m0 = mcache.get_or_build(mst, BindPoint::Graphics, mplan, 100, test_resolver, nullptr);
+    CHECK(m0.status == Status::Ok && m0.rebuilt && m0.bind_group->from_memory);
+    CHECK(m0.bind_group->entries.size() == 50);
+    CHECK(m0.bind_group->entries[0].resource_id == 2000u);
+    CHECK(m0.bind_group->entries[1].resource_id == 2002u);
+    CHECK(m0.bind_group->entries[49].resource_id == 2057u);
+
+    // Hit with unchanged multi-run memory words (exercises swap into scratch_words_).
+    BindGroupLookup m1 = mcache.get_or_build(mst, BindPoint::Graphics, mplan, 100, test_resolver, nullptr);
+    CHECK(m1.status == Status::Ok && !m1.rebuilt && m1.bind_group == m0.bind_group);
+
+    // Batched refresh_table_entries: unchanged -> false (zero-copy streaming memcmp).
+    SlotWindowBatch batch;
+    const size_t nreads = list_table_reads(reg, src, mplan, *m0.bind_group, &batch);
+    CHECK(nreads == 50);
+    src.snapshot_batch(&batch);
+    CHECK(!refresh_table_entries(reg, src, mplan, test_resolver, nullptr, m0.bind_group, false, &batch, 0, nreads));
+
+    // Mutate second table run (slot 2) AND last heap-indexed slot (slot 57): MUST detect & update both!
+    src.slot_res[2] = 9002u;
+    src.slot_res[57] = 9057u;
+    batch.clear();
+    const size_t nreads2 = list_table_reads(reg, src, mplan, *m0.bind_group, &batch);
+    src.snapshot_batch(&batch);
+    CHECK(refresh_table_entries(reg, src, mplan, test_resolver, nullptr, m0.bind_group, false, &batch, 0, nreads2));
+    CHECK(m0.bind_group->entries[0].resource_id == 2000u);
+    CHECK(m0.bind_group->entries[1].resource_id == 9002u);
+    CHECK(m0.bind_group->entries[49].resource_id == 9057u);
+    // Subsequent refresh with no further changes returns false again.
+    CHECK(!refresh_table_entries(reg, src, mplan, test_resolver, nullptr, m0.bind_group, false, &batch, 0, nreads2));
+}
+
 }  // namespace
 
 int main() {
@@ -3726,6 +3873,7 @@ int main() {
     test_cb_indexed_indirection_key_dedup();
     test_end_epoch_lru_partial_eviction_and_entry_recycling();
     test_device_wide_shared_bind_groups_warm_pool_and_invalidation();
+    test_flat_layout_hash_and_zero_copy_refresh_parity();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_descriptor_heap failed with %d failure(s)\n", g_failures);

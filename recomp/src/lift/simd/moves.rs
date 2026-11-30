@@ -209,12 +209,16 @@ impl FunctionLifter<'_> {
                         let vb = self.cast(&v, Ty::v(I32), Ty::v(Elem::I8));
                         let rb = self.intr(Intr::Swizzle, Ty::v(Elem::I8), &[&vb, &idx]);
                         self.cast(&rb, Ty::v(Elem::I8), Ty::v(I32))
+                    } else if ctl == "zeroinitializer" {
+                        self.shuffle(&v, "poison", I64, &[0, 0])
                     } else {
-                        let bit = self.val(&format!("and <2 x i64> {ctl}, <i64 2, i64 2>"));
-                        let sel = self.val(&format!("icmp ne <2 x i64> {bit}, zeroinitializer"));
+                        // Splat bit 1 across each i64 lane via `shl 62; ashr 63` + `v128.bitselect`:
+                        // zero `v128.const` materialization and no `i64x2.eq`.
+                        let sh = self.val(&format!("shl <2 x i64> {ctl}, <i64 62, i64 62>"));
+                        let mask = self.val(&format!("ashr <2 x i64> {sh}, <i64 63, i64 63>"));
                         let v0 = self.shuffle(&v, "poison", I64, &[0, 0]);
                         let v1 = self.shuffle(&v, "poison", I64, &[1, 1]);
-                        self.val(&format!("select <2 x i1> {sel}, <2 x i64> {v1}, <2 x i64> {v0}"))
+                        self.intr(Intr::Bitselect, Ty::v(I64), &[&v1, &v0, &mask])
                     }
                 };
                 self.xset(ins.op_register(0), &r, e)?;

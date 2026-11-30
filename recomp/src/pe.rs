@@ -4,6 +4,7 @@
 //! delay-load imports, exports, and TLS callbacks without external crates or
 //! retaining raw binary bytes.
 
+use std::cell::Cell;
 use std::fmt;
 
 pub const DOS_MAGIC: [u8; 2] = *b"MZ";
@@ -85,7 +86,11 @@ impl fmt::Display for PeError {
                 "truncated PE data while reading {context}: needed {needed} bytes, only {available} available"
             ),
             PeError::InvalidDosMagic(m) => {
-                write!(f, "invalid DOS magic: expected 'MZ', got 0x{:02X}{:02X}", m[0], m[1])
+                write!(
+                    f,
+                    "invalid DOS magic: expected 'MZ', got 0x{:02X}{:02X}",
+                    m[0], m[1]
+                )
             }
             PeError::InvalidPeSignature(sig) => write!(
                 f,
@@ -97,10 +102,16 @@ impl fmt::Display for PeError {
                 "unsupported PE optional header magic 0x{magic:04X} (expected PE32+ 0x{PE32_PLUS_MAGIC:04X})"
             ),
             PeError::InvalidOffset { context, offset } => {
-                write!(f, "invalid file offset 0x{offset:X} while reading {context}")
+                write!(
+                    f,
+                    "invalid file offset 0x{offset:X} while reading {context}"
+                )
             }
             PeError::UnmappedRva { context, rva } => {
-                write!(f, "RVA 0x{rva:08X} does not map to any file bytes ({context})")
+                write!(
+                    f,
+                    "RVA 0x{rva:08X} does not map to any file bytes ({context})"
+                )
             }
             PeError::InvalidVirtualAddress {
                 context,
@@ -391,23 +402,22 @@ impl Pe64 {
             return Err(PeError::InvalidPeSignature(sig));
         }
 
-        let coff_offset = pe_offset
-            .checked_add(4)
-            .ok_or(PeError::IntegerOverflow {
-                context: "COFF header offset",
-            })?;
+        let coff_offset = pe_offset.checked_add(4).ok_or(PeError::IntegerOverflow {
+            context: "COFF header offset",
+        })?;
         let coff = parse_coff_header(data, coff_offset)?;
 
-        let opt_offset_u32 = coff_offset_u32
-            .checked_add(COFF_HEADER_LEN as u32)
-            .ok_or(PeError::IntegerOverflow {
+        let opt_offset_u32 = coff_offset_u32.checked_add(COFF_HEADER_LEN as u32).ok_or(
+            PeError::IntegerOverflow {
                 context: "optional header offset",
-            })?;
-        let opt_offset = coff_offset
-            .checked_add(COFF_HEADER_LEN)
-            .ok_or(PeError::IntegerOverflow {
-                context: "optional header offset",
-            })?;
+            },
+        )?;
+        let opt_offset =
+            coff_offset
+                .checked_add(COFF_HEADER_LEN)
+                .ok_or(PeError::IntegerOverflow {
+                    context: "optional header offset",
+                })?;
         let optional = parse_optional_header(data, opt_offset, coff.size_of_optional_header)?;
 
         let sections_offset_u32 = opt_offset_u32
@@ -428,38 +438,28 @@ impl Pe64 {
             optional.image_base,
         )?;
 
+        let section_index = SectionIndex::new(&sections, optional.size_of_headers, data.len());
+
         let imports = if let Some(dir) = optional.data_directory(DIR_IMPORT) {
-            parse_imports(data, &sections, optional.size_of_headers, dir)?
+            parse_imports(data, &section_index, dir)?
         } else {
             Vec::new()
         };
 
         let delay_imports = if let Some(dir) = optional.data_directory(DIR_DELAY_IMPORT) {
-            parse_delay_imports(
-                data,
-                &sections,
-                optional.size_of_headers,
-                optional.image_base,
-                dir,
-            )?
+            parse_delay_imports(data, &section_index, optional.image_base, dir)?
         } else {
             Vec::new()
         };
 
         let exports = if let Some(dir) = optional.data_directory(DIR_EXPORT) {
-            Some(parse_exports(data, &sections, optional.size_of_headers, dir)?)
+            Some(parse_exports(data, &section_index, dir)?)
         } else {
             None
         };
 
         let tls = if let Some(dir) = optional.data_directory(DIR_TLS) {
-            Some(parse_tls(
-                data,
-                &sections,
-                optional.size_of_headers,
-                optional.image_base,
-                dir,
-            )?)
+            Some(parse_tls(data, &section_index, optional.image_base, dir)?)
         } else {
             None
         };
@@ -499,11 +499,7 @@ impl Pe64 {
             self.file_size,
             rva,
         )?;
-        if len <= avail {
-            Some(offset)
-        } else {
-            None
-        }
+        if len <= avail { Some(offset) } else { None }
     }
 
     /// Converts an RVA to a 64-bit virtual address using checked `u64` addition.
@@ -535,16 +531,9 @@ impl Pe64 {
     pub fn imports_sorted(&self) -> Vec<&ImportModule> {
         let mut out: Vec<&ImportModule> = self.imports.iter().collect();
         out.sort_by(|a, b| {
-            (
-                a.dll_name.to_ascii_lowercase(),
-                a.dll_name.as_str(),
-                a.iat_rva,
-            )
-                .cmp(&(
-                    b.dll_name.to_ascii_lowercase(),
-                    b.dll_name.as_str(),
-                    b.iat_rva,
-                ))
+            cmp_ascii_ignore_case(&a.dll_name, &b.dll_name)
+                .then_with(|| a.dll_name.cmp(&b.dll_name))
+                .then_with(|| a.iat_rva.cmp(&b.iat_rva))
         });
         out
     }
@@ -554,19 +543,19 @@ impl Pe64 {
     pub fn delay_imports_sorted(&self) -> Vec<&DelayImportModule> {
         let mut out: Vec<&DelayImportModule> = self.delay_imports.iter().collect();
         out.sort_by(|a, b| {
-            (
-                a.dll_name.to_ascii_lowercase(),
-                a.dll_name.as_str(),
-                a.iat_rva,
-            )
-                .cmp(&(
-                    b.dll_name.to_ascii_lowercase(),
-                    b.dll_name.as_str(),
-                    b.iat_rva,
-                ))
+            cmp_ascii_ignore_case(&a.dll_name, &b.dll_name)
+                .then_with(|| a.dll_name.cmp(&b.dll_name))
+                .then_with(|| a.iat_rva.cmp(&b.iat_rva))
         });
         out
     }
+}
+
+/// Allocation-free comparison identical to `a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())`.
+fn cmp_ascii_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
 }
 
 fn rva_to_file_offset_raw(
@@ -635,10 +624,133 @@ fn rva_to_file_span_raw(
     None
 }
 
+#[derive(Clone, Copy)]
+struct SectionSpan {
+    va: u32,
+    virt_extent: u32,
+    mapped_raw: u32,
+    raw_offset: u32,
+}
+
+impl SectionSpan {
+    #[inline]
+    fn contains(self, rva: u32) -> bool {
+        rva.checked_sub(self.va)
+            .is_some_and(|delta| delta < self.virt_extent)
+    }
+
+    #[inline]
+    fn resolve(self, rva: u32, file_size: usize) -> Option<(usize, usize)> {
+        let delta = rva - self.va;
+        if delta >= self.mapped_raw {
+            return None;
+        }
+        let raw_offset = usize::try_from(self.raw_offset).ok()?;
+        let delta_usize = usize::try_from(delta).ok()?;
+        let file_offset = raw_offset.checked_add(delta_usize)?;
+        if file_offset >= file_size {
+            return None;
+        }
+        let section_remaining = usize::try_from(self.mapped_raw - delta).ok()?;
+        let file_remaining = file_size - file_offset;
+        Some((file_offset, section_remaining.min(file_remaining)))
+    }
+}
+
+/// Fast RVA-to-file-span lookup table used during [`Pe64::parse`].
+///
+/// When sections are strictly non-overlapping (all normal PEs), lookups check the last-matched
+/// section first (`O(1)` for clustered import/export tables) and fall back to binary search
+/// (`O(log S)`). Overlapping sections fall back to the exact first-match linear scan.
+struct SectionIndex<'a> {
+    sections: &'a [SectionHeader],
+    spans: Vec<SectionSpan>,
+    disjoint: bool,
+    last_hit: Cell<usize>,
+    size_of_headers: u32,
+    file_size: usize,
+}
+
+impl<'a> SectionIndex<'a> {
+    fn new(sections: &'a [SectionHeader], size_of_headers: u32, file_size: usize) -> Self {
+        let mut spans = Vec::with_capacity(sections.len());
+        for s in sections {
+            let virt_extent = s.virtual_extent();
+            if virt_extent == 0
+                || s.checked_virtual_end().is_none()
+                || s.checked_raw_end().is_none()
+            {
+                continue;
+            }
+            spans.push(SectionSpan {
+                va: s.virtual_address,
+                virt_extent,
+                mapped_raw: s.mapped_raw_size(),
+                raw_offset: s.raw_offset,
+            });
+        }
+        spans.sort_unstable_by_key(|s| s.va);
+        let disjoint = spans
+            .windows(2)
+            .all(|w| w[0].va + w[0].virt_extent <= w[1].va);
+        Self {
+            sections,
+            spans,
+            disjoint,
+            last_hit: Cell::new(0),
+            size_of_headers,
+            file_size,
+        }
+    }
+
+    #[inline]
+    fn rva_to_file_span(&self, rva: u32) -> Option<(usize, usize)> {
+        if !self.disjoint {
+            return rva_to_file_span_raw(self.sections, self.size_of_headers, self.file_size, rva);
+        }
+        if let Some(&cached) = self.spans.get(self.last_hit.get())
+            && cached.contains(rva)
+        {
+            return cached.resolve(rva, self.file_size);
+        }
+        let idx = self.spans.partition_point(|s| s.va <= rva);
+        if let Some(hit_idx) = idx.checked_sub(1) {
+            let span = self.spans[hit_idx];
+            if span.contains(rva) {
+                self.last_hit.set(hit_idx);
+                return span.resolve(rva, self.file_size);
+            }
+        }
+        if rva < self.size_of_headers {
+            let rva_usize = usize::try_from(rva).ok()?;
+            if rva_usize < self.file_size {
+                let hdr_end = usize::try_from(self.size_of_headers)
+                    .unwrap_or(self.file_size)
+                    .min(self.file_size);
+                let avail = hdr_end.checked_sub(rva_usize)?;
+                if avail > 0 {
+                    return Some((rva_usize, avail));
+                }
+            }
+        }
+        None
+    }
+
+    /// True if `rva` lies strictly inside a disjoint section (not in the header fallback),
+    /// guaranteeing that any byte within its returned `avail` belongs to the same section.
+    #[inline]
+    fn in_disjoint_section(&self, rva: u32) -> bool {
+        self.disjoint
+            && self
+                .spans
+                .get(self.last_hit.get())
+                .is_some_and(|s| s.contains(rva))
+    }
+}
+
 fn read_rva_slice<'a>(
     data: &'a [u8],
-    sections: &[SectionHeader],
-    size_of_headers: u32,
+    index: &SectionIndex<'_>,
     rva: u32,
     len: usize,
     context: &'static str,
@@ -646,7 +758,8 @@ fn read_rva_slice<'a>(
     let len_u32 = u32::try_from(len).map_err(|_| PeError::IntegerOverflow { context })?;
     rva.checked_add(len_u32)
         .ok_or(PeError::IntegerOverflow { context })?;
-    let (offset, avail) = rva_to_file_span_raw(sections, size_of_headers, data.len(), rva)
+    let (offset, avail) = index
+        .rva_to_file_span(rva)
         .ok_or(PeError::UnmappedRva { context, rva })?;
     if len > avail {
         return Err(PeError::Truncated {
@@ -762,11 +875,12 @@ fn parse_sections(
     image_base: u64,
 ) -> Result<Vec<SectionHeader>, PeError> {
     let count = usize::from(coff.number_of_sections);
-    let table_bytes_len = count
-        .checked_mul(SECTION_HEADER_LEN)
-        .ok_or(PeError::IntegerOverflow {
-            context: "section table size",
-        })?;
+    let table_bytes_len =
+        count
+            .checked_mul(SECTION_HEADER_LEN)
+            .ok_or(PeError::IntegerOverflow {
+                context: "section table size",
+            })?;
     let table_bytes_len_u32 =
         u32::try_from(table_bytes_len).map_err(|_| PeError::IntegerOverflow {
             context: "section table size",
@@ -834,7 +948,8 @@ fn resolve_coff_string(data: &[u8], coff: &CoffHeader, string_offset: usize) -> 
     let ptr_symtab = usize::try_from(coff.pointer_to_symbol_table).ok()?;
     let sym_table_bytes = num_symbols.checked_mul(18)?;
     let str_table_start = ptr_symtab.checked_add(sym_table_bytes)?;
-    let table_len = usize::try_from(read_u32(data, str_table_start, "COFF string table size").ok()?).ok()?;
+    let table_len =
+        usize::try_from(read_u32(data, str_table_start, "COFF string table size").ok()?).ok()?;
     if table_len < 4 || string_offset >= table_len {
         return None;
     }
@@ -851,8 +966,7 @@ fn resolve_coff_string(data: &[u8], coff: &CoffHeader, string_offset: usize) -> 
 
 fn parse_imports(
     data: &[u8],
-    sections: &[SectionHeader],
-    size_of_headers: u32,
+    index: &SectionIndex<'_>,
     dir: DataDirectory,
 ) -> Result<Vec<ImportModule>, PeError> {
     dir.virtual_address
@@ -861,25 +975,25 @@ fn parse_imports(
             context: "import directory range",
         })?;
     let (base_offset, avail) =
-        rva_to_file_span_raw(sections, size_of_headers, data.len(), dir.virtual_address).ok_or(
-            PeError::UnmappedRva {
+        index
+            .rva_to_file_span(dir.virtual_address)
+            .ok_or(PeError::UnmappedRva {
                 context: "import directory",
                 rva: dir.virtual_address,
-            },
-        )?;
+            })?;
 
     let mut modules = Vec::new();
-    let mut index = 0usize;
+    let mut entry_idx = 0usize;
 
     loop {
-        if index >= MAX_IMPORT_MODULES {
+        if entry_idx >= MAX_IMPORT_MODULES {
             return Err(PeError::TableTooLarge {
                 context: "import descriptor table",
-                count: index,
+                count: entry_idx,
             });
         }
 
-        let rel = index
+        let rel = entry_idx
             .checked_mul(IMPORT_DESCRIPTOR_LEN)
             .ok_or(PeError::IntegerOverflow {
                 context: "import descriptor offset",
@@ -921,13 +1035,7 @@ fn parse_imports(
             break;
         }
 
-        let dll_name = read_c_string_rva(
-            data,
-            sections,
-            size_of_headers,
-            name_rva,
-            "import DLL name",
-        )?;
+        let dll_name = read_c_string_rva(data, index, name_rva, "import DLL name")?;
 
         let thunk_rva = if original_first_thunk != 0 {
             original_first_thunk
@@ -936,7 +1044,7 @@ fn parse_imports(
         };
 
         let symbols = if thunk_rva != 0 {
-            parse_thunk_table_rva(data, sections, size_of_headers, thunk_rva, "import thunk")?
+            parse_thunk_table_rva(data, index, thunk_rva, "import thunk")?
         } else {
             Vec::new()
         };
@@ -946,7 +1054,7 @@ fn parse_imports(
             iat_rva: first_thunk,
             symbols,
         });
-        index += 1;
+        entry_idx += 1;
     }
 
     Ok(modules)
@@ -954,8 +1062,7 @@ fn parse_imports(
 
 fn parse_delay_imports(
     data: &[u8],
-    sections: &[SectionHeader],
-    size_of_headers: u32,
+    index: &SectionIndex<'_>,
     image_base: u64,
     dir: DataDirectory,
 ) -> Result<Vec<DelayImportModule>, PeError> {
@@ -965,34 +1072,35 @@ fn parse_delay_imports(
             context: "delay-load import directory range",
         })?;
     let (base_offset, avail) =
-        rva_to_file_span_raw(sections, size_of_headers, data.len(), dir.virtual_address).ok_or(
-            PeError::UnmappedRva {
+        index
+            .rva_to_file_span(dir.virtual_address)
+            .ok_or(PeError::UnmappedRva {
                 context: "delay-load import directory",
                 rva: dir.virtual_address,
-            },
-        )?;
+            })?;
 
     let mut modules = Vec::new();
-    let mut index = 0usize;
+    let mut entry_idx = 0usize;
 
     loop {
-        if index >= MAX_IMPORT_MODULES {
+        if entry_idx >= MAX_IMPORT_MODULES {
             return Err(PeError::TableTooLarge {
                 context: "delay-load import descriptor table",
-                count: index,
+                count: entry_idx,
             });
         }
 
-        let rel = index
-            .checked_mul(DELAY_IMPORT_DESCRIPTOR_LEN)
-            .ok_or(PeError::IntegerOverflow {
-                context: "delay-load descriptor offset",
-            })?;
-        let rel_end = rel
-            .checked_add(DELAY_IMPORT_DESCRIPTOR_LEN)
-            .ok_or(PeError::IntegerOverflow {
-                context: "delay-load descriptor offset",
-            })?;
+        let rel =
+            entry_idx
+                .checked_mul(DELAY_IMPORT_DESCRIPTOR_LEN)
+                .ok_or(PeError::IntegerOverflow {
+                    context: "delay-load descriptor offset",
+                })?;
+        let rel_end =
+            rel.checked_add(DELAY_IMPORT_DESCRIPTOR_LEN)
+                .ok_or(PeError::IntegerOverflow {
+                    context: "delay-load descriptor offset",
+                })?;
         if rel_end > avail {
             return Err(PeError::Truncated {
                 context: "delay-load import descriptor",
@@ -1024,13 +1132,7 @@ fn parse_delay_imports(
         let uses_rva = (attributes & DELAY_ATTR_RVA) != 0;
         let dll_name_rva =
             delay_addr32_to_rva(dll_name_addr, uses_rva, image_base, "delay-load DLL name")?;
-        let dll_name = read_c_string_rva(
-            data,
-            sections,
-            size_of_headers,
-            dll_name_rva,
-            "delay-load DLL name",
-        )?;
+        let dll_name = read_c_string_rva(data, index, dll_name_rva, "delay-load DLL name")?;
 
         let iat_rva = if iat_addr != 0 {
             delay_addr32_to_rva(iat_addr, uses_rva, image_base, "delay-load IAT")?
@@ -1046,18 +1148,11 @@ fn parse_delay_imports(
                 "delay-load import thunk table",
             )?;
             if uses_rva {
-                parse_thunk_table_rva(
-                    data,
-                    sections,
-                    size_of_headers,
-                    thunk_rva,
-                    "delay-load import thunk",
-                )?
+                parse_thunk_table_rva(data, index, thunk_rva, "delay-load import thunk")?
             } else {
                 parse_thunk_table_va(
                     data,
-                    sections,
-                    size_of_headers,
+                    index,
                     image_base,
                     thunk_rva,
                     "delay-load import thunk (VA)",
@@ -1074,7 +1169,7 @@ fn parse_delay_imports(
             iat_rva,
             symbols,
         });
-        index += 1;
+        entry_idx += 1;
     }
 
     Ok(modules)
@@ -1110,18 +1205,16 @@ fn va_to_rva(va: u64, image_base: u64, context: &'static str) -> Result<u32, PeE
 
 fn parse_thunk_table_rva(
     data: &[u8],
-    sections: &[SectionHeader],
-    size_of_headers: u32,
+    index: &SectionIndex<'_>,
     thunk_rva: u32,
     context: &'static str,
 ) -> Result<Vec<ImportedSymbol>, PeError> {
-    let (base_offset, avail) =
-        rva_to_file_span_raw(sections, size_of_headers, data.len(), thunk_rva).ok_or(
-            PeError::UnmappedRva {
-                context,
-                rva: thunk_rva,
-            },
-        )?;
+    let (base_offset, avail) = index
+        .rva_to_file_span(thunk_rva)
+        .ok_or(PeError::UnmappedRva {
+            context,
+            rva: thunk_rva,
+        })?;
 
     let mut symbols = Vec::new();
     for i in 0..=MAX_THUNKS_PER_MODULE {
@@ -1157,13 +1250,7 @@ fn parse_thunk_table_rva(
                 context,
                 offset: usize::try_from(thunk).unwrap_or(usize::MAX),
             })?;
-            symbols.push(read_hint_name(
-                data,
-                sections,
-                size_of_headers,
-                hint_name_rva,
-                context,
-            )?);
+            symbols.push(read_hint_name(data, index, hint_name_rva, context)?);
         }
     }
     Ok(symbols)
@@ -1171,19 +1258,17 @@ fn parse_thunk_table_rva(
 
 fn parse_thunk_table_va(
     data: &[u8],
-    sections: &[SectionHeader],
-    size_of_headers: u32,
+    index: &SectionIndex<'_>,
     image_base: u64,
     thunk_rva: u32,
     context: &'static str,
 ) -> Result<Vec<ImportedSymbol>, PeError> {
-    let (base_offset, avail) =
-        rva_to_file_span_raw(sections, size_of_headers, data.len(), thunk_rva).ok_or(
-            PeError::UnmappedRva {
-                context,
-                rva: thunk_rva,
-            },
-        )?;
+    let (base_offset, avail) = index
+        .rva_to_file_span(thunk_rva)
+        .ok_or(PeError::UnmappedRva {
+            context,
+            rva: thunk_rva,
+        })?;
 
     let mut symbols = Vec::new();
     for i in 0..=MAX_THUNKS_PER_MODULE {
@@ -1216,13 +1301,7 @@ fn parse_thunk_table_va(
             });
         } else {
             let hint_name_rva = va_to_rva(thunk, image_base, context)?;
-            symbols.push(read_hint_name(
-                data,
-                sections,
-                size_of_headers,
-                hint_name_rva,
-                context,
-            )?);
+            symbols.push(read_hint_name(data, index, hint_name_rva, context)?);
         }
     }
     Ok(symbols)
@@ -1230,26 +1309,60 @@ fn parse_thunk_table_va(
 
 fn read_hint_name(
     data: &[u8],
-    sections: &[SectionHeader],
-    size_of_headers: u32,
+    index: &SectionIndex<'_>,
     hint_name_rva: u32,
     context: &'static str,
 ) -> Result<ImportedSymbol, PeError> {
-    let hint_bytes = read_rva_slice(data, sections, size_of_headers, hint_name_rva, 2, context)?;
-    let hint = le_u16(hint_bytes);
     let name_rva = hint_name_rva
         .checked_add(2)
-        .ok_or(PeError::IntegerOverflow {
-            context: "import symbol name RVA",
+        .ok_or(PeError::IntegerOverflow { context })?;
+    let (offset, avail) = index
+        .rva_to_file_span(hint_name_rva)
+        .ok_or(PeError::UnmappedRva {
+            context,
+            rva: hint_name_rva,
         })?;
-    let name = read_c_string_rva(data, sections, size_of_headers, name_rva, "import symbol name")?;
+    if avail < 2 {
+        return Err(PeError::Truncated {
+            context,
+            needed: 2,
+            available: avail,
+        });
+    }
+    let hint_bytes = read_slice(data, offset, 2, context)?;
+    let hint = le_u16(hint_bytes);
+    let name = if avail > 2 && index.in_disjoint_section(hint_name_rva) {
+        read_c_string_from_span(data, offset + 2, avail - 2, name_rva, "import symbol name")?
+    } else {
+        read_c_string_rva(data, index, name_rva, "import symbol name")?
+    };
     Ok(ImportedSymbol::ByName { hint, name })
+}
+
+enum ExportNames {
+    None,
+    One(String),
+    Many(Vec<String>),
+}
+
+impl ExportNames {
+    fn push(&mut self, name: String) {
+        match self {
+            Self::None => *self = Self::One(name),
+            Self::One(_) => {
+                let Self::One(first) = std::mem::replace(self, Self::None) else {
+                    unreachable!();
+                };
+                *self = Self::Many(vec![first, name]);
+            }
+            Self::Many(names) => names.push(name),
+        }
+    }
 }
 
 fn parse_exports(
     data: &[u8],
-    sections: &[SectionHeader],
-    size_of_headers: u32,
+    index: &SectionIndex<'_>,
     dir: DataDirectory,
 ) -> Result<ExportTable, PeError> {
     let dir_end = dir
@@ -1260,8 +1373,7 @@ fn parse_exports(
         })?;
     let hdr = read_rva_slice(
         data,
-        sections,
-        size_of_headers,
+        index,
         dir.virtual_address,
         EXPORT_DIRECTORY_LEN,
         "export directory",
@@ -1274,11 +1386,10 @@ fn parse_exports(
             context: "export address table",
             count: usize::MAX,
         })?;
-    let num_names =
-        usize::try_from(le_u32(&hdr[24..28])).map_err(|_| PeError::TableTooLarge {
-            context: "export name table",
-            count: usize::MAX,
-        })?;
+    let num_names = usize::try_from(le_u32(&hdr[24..28])).map_err(|_| PeError::TableTooLarge {
+        context: "export name table",
+        count: usize::MAX,
+    })?;
     let addr_functions_rva = le_u32(&hdr[28..32]);
     let addr_names_rva = le_u32(&hdr[32..36]);
     let addr_ordinals_rva = le_u32(&hdr[36..40]);
@@ -1299,8 +1410,7 @@ fn parse_exports(
     let module_name = if name_rva != 0 {
         Some(read_c_string_rva(
             data,
-            sections,
-            size_of_headers,
+            index,
             name_rva,
             "export module name",
         )?)
@@ -1323,14 +1433,14 @@ fn parse_exports(
         })?;
     let eat_bytes = read_rva_slice(
         data,
-        sections,
-        size_of_headers,
+        index,
         addr_functions_rva,
         eat_len,
         "export address table",
     )?;
 
-    let mut names_by_index: Vec<Vec<String>> = vec![Vec::new(); num_functions];
+    let mut names_by_index: Vec<ExportNames> =
+        (0..num_functions).map(|_| ExportNames::None).collect();
     if num_names > 0 {
         let name_ptrs_len = num_names.checked_mul(4).ok_or(PeError::IntegerOverflow {
             context: "export name pointer table size",
@@ -1341,16 +1451,14 @@ fn parse_exports(
 
         let name_ptrs = read_rva_slice(
             data,
-            sections,
-            size_of_headers,
+            index,
             addr_names_rva,
             name_ptrs_len,
             "export name pointer table",
         )?;
         let ord_bytes = read_rva_slice(
             data,
-            sections,
-            size_of_headers,
+            index,
             addr_ordinals_rva,
             ord_bytes_len,
             "export ordinal table",
@@ -1365,19 +1473,17 @@ fn parse_exports(
                     offset: eat_idx,
                 });
             }
-            let sym_name = read_c_string_rva(
-                data,
-                sections,
-                size_of_headers,
-                sym_name_rva,
-                "export symbol name",
-            )?;
+            let sym_name = read_c_string_rva(data, index, sym_name_rva, "export symbol name")?;
             names_by_index[eat_idx].push(sym_name);
         }
     }
 
-    let mut symbols = Vec::new();
-    for (eat_idx, func_chunk) in eat_bytes.chunks_exact(4).enumerate() {
+    let mut symbols = Vec::with_capacity(num_functions.max(num_names));
+    for (eat_idx, (func_chunk, names)) in eat_bytes
+        .chunks_exact(4)
+        .zip(names_by_index.into_iter())
+        .enumerate()
+    {
         let func_rva = le_u32(func_chunk);
         if func_rva == 0 {
             continue;
@@ -1393,8 +1499,7 @@ fn parse_exports(
         let forwarder = if func_rva >= dir.virtual_address && func_rva < dir_end {
             Some(read_c_string_rva(
                 data,
-                sections,
-                size_of_headers,
+                index,
                 func_rva,
                 "export forwarder",
             )?)
@@ -1402,22 +1507,40 @@ fn parse_exports(
             None
         };
 
-        if names_by_index[eat_idx].is_empty() {
-            symbols.push(ExportSymbol {
-                name: None,
-                ordinal,
-                rva: func_rva,
-                forwarder,
-            });
-        } else {
-            names_by_index[eat_idx].sort();
-            for sym_name in &names_by_index[eat_idx] {
+        match names {
+            ExportNames::None => {
                 symbols.push(ExportSymbol {
-                    name: Some(sym_name.clone()),
+                    name: None,
                     ordinal,
                     rva: func_rva,
-                    forwarder: forwarder.clone(),
+                    forwarder,
                 });
+            }
+            ExportNames::One(sym_name) => {
+                symbols.push(ExportSymbol {
+                    name: Some(sym_name),
+                    ordinal,
+                    rva: func_rva,
+                    forwarder,
+                });
+            }
+            ExportNames::Many(mut list) => {
+                list.sort_unstable();
+                let mut forwarder = forwarder;
+                let last = list.len() - 1;
+                for (idx, sym_name) in list.into_iter().enumerate() {
+                    let fwd = if idx == last {
+                        forwarder.take()
+                    } else {
+                        forwarder.clone()
+                    };
+                    symbols.push(ExportSymbol {
+                        name: Some(sym_name),
+                        ordinal,
+                        rva: func_rva,
+                        forwarder: fwd,
+                    });
+                }
             }
         }
     }
@@ -1431,8 +1554,7 @@ fn parse_exports(
 
 fn parse_tls(
     data: &[u8],
-    sections: &[SectionHeader],
-    size_of_headers: u32,
+    index: &SectionIndex<'_>,
     image_base: u64,
     dir: DataDirectory,
 ) -> Result<TlsDirectory, PeError> {
@@ -1443,8 +1565,7 @@ fn parse_tls(
         })?;
     let bytes = read_rva_slice(
         data,
-        sections,
-        size_of_headers,
+        index,
         dir.virtual_address,
         TLS_DIRECTORY64_LEN,
         "TLS directory",
@@ -1461,12 +1582,12 @@ fn parse_tls(
     if address_of_callbacks != 0 {
         let cb_array_rva = va_to_rva(address_of_callbacks, image_base, "TLS callbacks array")?;
         let (cb_array_off, avail) =
-            rva_to_file_span_raw(sections, size_of_headers, data.len(), cb_array_rva).ok_or(
-                PeError::UnmappedRva {
+            index
+                .rva_to_file_span(cb_array_rva)
+                .ok_or(PeError::UnmappedRva {
                     context: "TLS callbacks array",
                     rva: cb_array_rva,
-                },
-            )?;
+                })?;
 
         for i in 0..=MAX_TLS_CALLBACKS {
             if i == MAX_TLS_CALLBACKS {
@@ -1518,13 +1639,23 @@ fn parse_tls(
 
 fn read_c_string_rva(
     data: &[u8],
-    sections: &[SectionHeader],
-    size_of_headers: u32,
+    index: &SectionIndex<'_>,
     rva: u32,
     context: &'static str,
 ) -> Result<String, PeError> {
-    let (offset, avail) = rva_to_file_span_raw(sections, size_of_headers, data.len(), rva)
+    let (offset, avail) = index
+        .rva_to_file_span(rva)
         .ok_or(PeError::UnmappedRva { context, rva })?;
+    read_c_string_from_span(data, offset, avail, rva, context)
+}
+
+fn read_c_string_from_span(
+    data: &[u8],
+    offset: usize,
+    avail: usize,
+    rva: u32,
+    context: &'static str,
+) -> Result<String, PeError> {
     let scan_len = avail.min(MAX_CSTR_LEN);
     let slice = read_slice(data, offset, scan_len, context)?;
     let nul_pos = slice
@@ -1540,7 +1671,9 @@ fn read_slice<'a>(
     len: usize,
     context: &'static str,
 ) -> Result<&'a [u8], PeError> {
-    let end = offset.checked_add(len).ok_or(PeError::IntegerOverflow { context })?;
+    let end = offset
+        .checked_add(len)
+        .ok_or(PeError::IntegerOverflow { context })?;
     if end > data.len() {
         return Err(PeError::Truncated {
             context,
@@ -1690,7 +1823,12 @@ pub mod test_util {
 
         write_cstr(&mut buf, rdata_off_at(k32_name_rel), "KERNEL32.dll");
         write_cstr(&mut buf, rdata_off_at(xgr_name_rel), "xgameruntime.dll");
-        write_hint_name(&mut buf, rdata_off_at(hn_virtual_alloc_rel), 0x0123, "VirtualAlloc");
+        write_hint_name(
+            &mut buf,
+            rdata_off_at(hn_virtual_alloc_rel),
+            0x0123,
+            "VirtualAlloc",
+        );
         write_hint_name(
             &mut buf,
             rdata_off_at(hn_xtask_create_rel),
@@ -1720,7 +1858,11 @@ pub mod test_util {
         write_u64(&mut buf, rdata_off_at(xgr_ilt_rel + 8), 0);
 
         // Descriptor 0: KERNEL32.dll (uses OriginalFirstThunk)
-        write_u32(&mut buf, rdata_off_at(imp_dir_rel), rdata_rva_at(k32_ilt_rel));
+        write_u32(
+            &mut buf,
+            rdata_off_at(imp_dir_rel),
+            rdata_rva_at(k32_ilt_rel),
+        );
         write_u32(
             &mut buf,
             rdata_off_at(imp_dir_rel + 12),
@@ -1814,10 +1956,18 @@ pub mod test_util {
         let exp_fwd_str_rel = 0x340;
         let exp_dir_size: u32 = 0x100; // covers 0x280..0x380 so forwarder is inside export dir
 
-        write_cstr(&mut buf, rdata_off_at(exp_mod_name_rel), "SyntheticGame.exe");
+        write_cstr(
+            &mut buf,
+            rdata_off_at(exp_mod_name_rel),
+            "SyntheticGame.exe",
+        );
         write_cstr(&mut buf, rdata_off_at(exp_sym1_name_rel), "GameMain");
         write_cstr(&mut buf, rdata_off_at(exp_sym3_name_rel), "ForwardedLog");
-        write_cstr(&mut buf, rdata_off_at(exp_fwd_str_rel), "KERNEL32.OutputDebugStringA");
+        write_cstr(
+            &mut buf,
+            rdata_off_at(exp_fwd_str_rel),
+            "KERNEL32.OutputDebugStringA",
+        );
 
         // EAT: [0] = .text+0x10 (GameMain), [1] = .text+0x20 (ordinal-only), [2] = forwarder RVA
         write_u32(&mut buf, rdata_off_at(exp_eat_rel), text_rva + 0x10);
@@ -1869,7 +2019,12 @@ pub mod test_util {
             rdata_rva_at(exp_ords_rel),
         );
 
-        set_dir(&mut buf, DIR_EXPORT, rdata_rva_at(exp_dir_rel), exp_dir_size);
+        set_dir(
+            &mut buf,
+            DIR_EXPORT,
+            rdata_rva_at(exp_dir_rel),
+            exp_dir_size,
+        );
 
         // ============================================================
         // 4. TLS Directory 64 at .rdata + 0x400
@@ -2118,7 +2273,10 @@ mod tests {
     fn rejects_bad_magics_and_pe32() {
         let mut raw = build_synthetic_pe64(false);
         raw[0] = b'X';
-        assert_eq!(Pe64::parse(&raw), Err(PeError::InvalidDosMagic([b'X', b'Z'])));
+        assert_eq!(
+            Pe64::parse(&raw),
+            Err(PeError::InvalidDosMagic([b'X', b'Z']))
+        );
 
         let mut raw = build_synthetic_pe64(false);
         raw[0x80] = b'N';
@@ -2130,7 +2288,10 @@ mod tests {
         let mut raw = build_synthetic_pe64(false);
         // Optional header magic is at 0x80 + 4 + 20 = 0x98
         raw[0x98..0x9A].copy_from_slice(&0x010Bu16.to_le_bytes()); // PE32 (32-bit)
-        assert_eq!(Pe64::parse(&raw), Err(PeError::UnsupportedOptionalMagic(0x010B)));
+        assert_eq!(
+            Pe64::parse(&raw),
+            Err(PeError::UnsupportedOptionalMagic(0x010B))
+        );
     }
 
     #[test]
@@ -2315,7 +2476,14 @@ mod tests {
             0x1_4000_0000,
             0x3000,
             0x200,
-            &[(b".ovfva", 0x2000, 0xFFFF_F000, 0x200, 0x200, IMAGE_SCN_MEM_READ)],
+            &[(
+                b".ovfva",
+                0x2000,
+                0xFFFF_F000,
+                0x200,
+                0x200,
+                IMAGE_SCN_MEM_READ,
+            )],
             0x400,
         );
         assert!(matches!(
@@ -2330,7 +2498,14 @@ mod tests {
             0x1_4000_0000,
             0x3000,
             0x200,
-            &[(b".ovfraw", 0x200, 0x1000, 0x2000, 0xFFFF_F000, IMAGE_SCN_MEM_READ)],
+            &[(
+                b".ovfraw",
+                0x200,
+                0x1000,
+                0x2000,
+                0xFFFF_F000,
+                IMAGE_SCN_MEM_READ,
+            )],
             0x400,
         );
         assert!(matches!(
@@ -2360,8 +2535,7 @@ mod tests {
         let exp_dir_entry = 0x98 + OPT_HEADER_MIN_LEN + DIR_EXPORT * 8;
         bad_exp_dir[exp_dir_entry..exp_dir_entry + 4]
             .copy_from_slice(&0xFFFF_F000u32.to_le_bytes());
-        bad_exp_dir[exp_dir_entry + 4..exp_dir_entry + 8]
-            .copy_from_slice(&0x2000u32.to_le_bytes());
+        bad_exp_dir[exp_dir_entry + 4..exp_dir_entry + 8].copy_from_slice(&0x2000u32.to_le_bytes());
         assert!(matches!(
             Pe64::parse(&bad_exp_dir),
             Err(PeError::IntegerOverflow {
@@ -2398,9 +2572,23 @@ mod tests {
             0x1800,
             &[
                 (b".empty", 0, 0x0800, 0, 0, IMAGE_SCN_MEM_READ),
-                (b".bss", 0x1000, 0x1000, 0, 0, IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE),
+                (
+                    b".bss",
+                    0x1000,
+                    0x1000,
+                    0,
+                    0,
+                    IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+                ),
                 (b".rawonly", 0, 0x2000, 0x200, 0x200, IMAGE_SCN_MEM_READ),
-                (b".partial", 0x1000, 0x3000, 0x100, 0x400, IMAGE_SCN_MEM_READ),
+                (
+                    b".partial",
+                    0x1000,
+                    0x3000,
+                    0x100,
+                    0x400,
+                    IMAGE_SCN_MEM_READ,
+                ),
                 (b".oob", 0x200, 0x4000, 0x200, 0x9000, IMAGE_SCN_MEM_READ),
             ],
             0x600,
@@ -2543,7 +2731,8 @@ mod tests {
         let mut overflow_sym = raw.clone();
         overflow_sym[coff_off + 8..coff_off + 12].copy_from_slice(&u32::MAX.to_le_bytes());
         overflow_sym[coff_off + 12..coff_off + 16].copy_from_slice(&u32::MAX.to_le_bytes());
-        let pe_ovf = Pe64::parse(&overflow_sym).expect("overflowing COFF symtab falls back cleanly");
+        let pe_ovf =
+            Pe64::parse(&overflow_sym).expect("overflowing COFF symtab falls back cleanly");
         assert_eq!(pe_ovf.sections[0].name, "/4");
 
         // String offset past COFF string table length falls back cleanly
@@ -2583,9 +2772,23 @@ mod tests {
             0x4000,
             0x200,
             &[
-                (b".text", 0x100, 0x1000, 0x200, 0x200, IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE),
+                (
+                    b".text",
+                    0x100,
+                    0x1000,
+                    0x200,
+                    0x200,
+                    IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+                ),
                 (b".rdata", 0x100, 0x2000, 0x200, 0x400, IMAGE_SCN_MEM_READ),
-                (b".data", 0x100, 0x3000, 0x200, 0x600, IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE),
+                (
+                    b".data",
+                    0x100,
+                    0x3000,
+                    0x200,
+                    0x600,
+                    IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+                ),
             ],
             0x800,
         );
@@ -2594,8 +2797,22 @@ mod tests {
             0x4000,
             0x200,
             &[
-                (b".data", 0x100, 0x3000, 0x200, 0x600, IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE),
-                (b".text", 0x100, 0x1000, 0x200, 0x200, IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE),
+                (
+                    b".data",
+                    0x100,
+                    0x3000,
+                    0x200,
+                    0x600,
+                    IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+                ),
+                (
+                    b".text",
+                    0x100,
+                    0x1000,
+                    0x200,
+                    0x200,
+                    IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+                ),
                 (b".rdata", 0x100, 0x2000, 0x200, 0x400, IMAGE_SCN_MEM_READ),
             ],
             0x800,

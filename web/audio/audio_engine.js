@@ -77,7 +77,49 @@ function isDetachedArrayBuffer(buf) {
   }
 }
 
-function extractInterleavedFloat32(samples) {
+const EMPTY_FLOAT32 = new Float32Array(0);
+
+function getCachedFloat32View(cache, buf, byteOffset, count) {
+  if (
+    cache &&
+    cache._cachedInputBuf === buf &&
+    cache._cachedInputByteOffset === byteOffset &&
+    cache._cachedInputCount === count &&
+    cache._cachedInputView !== null
+  ) {
+    return cache._cachedInputView;
+  }
+  const view = new Float32Array(buf, byteOffset, count);
+  if (cache) {
+    cache._cachedInputBuf = buf;
+    cache._cachedInputByteOffset = byteOffset;
+    cache._cachedInputCount = count;
+    cache._cachedInputView = view;
+  }
+  return view;
+}
+
+function getCachedByteView(cache, buf, byteOffset, byteLen) {
+  if (
+    cache &&
+    cache._cachedByteBuf === buf &&
+    cache._cachedByteOffset === byteOffset &&
+    cache._cachedByteLen === byteLen &&
+    cache._cachedByteView !== null
+  ) {
+    return cache._cachedByteView;
+  }
+  const view = new Uint8Array(buf, byteOffset, byteLen);
+  if (cache) {
+    cache._cachedByteBuf = buf;
+    cache._cachedByteOffset = byteOffset;
+    cache._cachedByteLen = byteLen;
+    cache._cachedByteView = view;
+  }
+  return view;
+}
+
+function extractInterleavedFloat32(samples, cache = null) {
   if (samples === null || samples === undefined) {
     return null;
   }
@@ -94,14 +136,20 @@ function extractInterleavedFloat32(samples) {
   }
   if (isSharedArrayBufferValue(samples)) {
     const count = Math.floor(samples.byteLength / Float32Array.BYTES_PER_ELEMENT);
-    return new Float32Array(samples, 0, count);
+    if (count <= 0) {
+      return EMPTY_FLOAT32;
+    }
+    return getCachedFloat32View(cache, samples, 0, count);
   }
   if (samples instanceof ArrayBuffer) {
     if (isDetachedArrayBuffer(samples)) {
       return null;
     }
     const count = Math.floor(samples.byteLength / Float32Array.BYTES_PER_ELEMENT);
-    return new Float32Array(samples, 0, count);
+    if (count <= 0) {
+      return EMPTY_FLOAT32;
+    }
+    return getCachedFloat32View(cache, samples, 0, count);
   }
   if (ArrayBuffer.isView(samples)) {
     try {
@@ -112,13 +160,31 @@ function extractInterleavedFloat32(samples) {
       const byteLen = samples.byteLength;
       const count = Math.floor(byteLen / Float32Array.BYTES_PER_ELEMENT);
       if (count <= 0) {
-        return new Float32Array(0);
+        return EMPTY_FLOAT32;
       }
       if (samples.byteOffset % Float32Array.BYTES_PER_ELEMENT === 0) {
-        return new Float32Array(buf, samples.byteOffset, count);
+        return getCachedFloat32View(cache, buf, samples.byteOffset, count);
       }
-      const bytes = new Uint8Array(buf, samples.byteOffset, count * Float32Array.BYTES_PER_ELEMENT);
-      const aligned = new Uint8Array(bytes.byteLength);
+      const alignedBytesLen = count * Float32Array.BYTES_PER_ELEMENT;
+      const bytes = getCachedByteView(cache, buf, samples.byteOffset, alignedBytesLen);
+      if (cache) {
+        if (!cache._alignedInputBytes || cache._alignedInputBytes.byteLength < alignedBytesLen) {
+          cache._alignedInputBytes = new Uint8Array(alignedBytesLen);
+          cache._alignedInputFloats = new Float32Array(cache._alignedInputBytes.buffer);
+          cache._alignedInputSubarrayLen = count;
+          cache._alignedInputSubarray = cache._alignedInputFloats;
+        }
+        cache._alignedInputBytes.set(bytes, 0);
+        if (count === cache._alignedInputFloats.length) {
+          return cache._alignedInputFloats;
+        }
+        if (cache._alignedInputSubarrayLen !== count || !cache._alignedInputSubarray) {
+          cache._alignedInputSubarray = cache._alignedInputFloats.subarray(0, count);
+          cache._alignedInputSubarrayLen = count;
+        }
+        return cache._alignedInputSubarray;
+      }
+      const aligned = new Uint8Array(alignedBytesLen);
       aligned.set(bytes);
       return new Float32Array(aligned.buffer);
     } catch {
@@ -126,8 +192,30 @@ function extractInterleavedFloat32(samples) {
     }
   }
   if (Array.isArray(samples)) {
-    const out = new Float32Array(samples.length);
-    for (let i = 0; i < samples.length; i++) {
+    const len = samples.length;
+    if (len <= 0) {
+      return EMPTY_FLOAT32;
+    }
+    let out;
+    if (cache) {
+      if (!cache._arrayInputScratch || cache._arrayInputScratch.length < len) {
+        cache._arrayInputScratch = new Float32Array(len);
+        cache._arrayInputSubarrayLen = len;
+        cache._arrayInputSubarray = cache._arrayInputScratch;
+      }
+      if (len === cache._arrayInputScratch.length) {
+        out = cache._arrayInputScratch;
+      } else {
+        if (cache._arrayInputSubarrayLen !== len || !cache._arrayInputSubarray) {
+          cache._arrayInputSubarray = cache._arrayInputScratch.subarray(0, len);
+          cache._arrayInputSubarrayLen = len;
+        }
+        out = cache._arrayInputSubarray;
+      }
+    } else {
+      out = new Float32Array(len);
+    }
+    for (let i = 0; i < len; i++) {
       out[i] = Number(samples[i]);
     }
     return out;
@@ -462,6 +550,9 @@ function normalizeGuestPcmRingDescriptor(ringDescriptor, fallbackSampleRate, fal
 function sanitizeOutputState(state) {
   if (typeof state !== 'string') {
     return 'unknown';
+  }
+  if (KNOWN_OUTPUT_STATES.has(state)) {
+    return state;
   }
   const normalized = state.trim().toLowerCase();
   if (KNOWN_OUTPUT_STATES.has(normalized)) {
@@ -1065,7 +1156,7 @@ export class AudioEngine {
               typeof data === 'object' &&
               (data.type === 'audio-stats' || data.type === 'guest-audio-telemetry')
             ) {
-              this.updateGuestAudioTelemetry(data);
+              this._applyGuestAudioTelemetry(data);
             }
           };
           this._telemetryChannel = ch;
@@ -1089,6 +1180,44 @@ export class AudioEngine {
     this._submittedBatches = 0;
     this._consumedFrames = 0;
     this._sanitizedSamples = 0;
+
+    // Reusable view caches & scratch result shells for zero-allocation steady-state I/O & telemetry.
+    this._cachedInputBuf = null;
+    this._cachedInputByteOffset = 0;
+    this._cachedInputCount = 0;
+    this._cachedInputView = null;
+    this._cachedByteBuf = null;
+    this._cachedByteOffset = 0;
+    this._cachedByteLen = 0;
+    this._cachedByteView = null;
+    this._alignedInputBytes = null;
+    this._alignedInputFloats = null;
+    this._alignedInputSubarrayLen = 0;
+    this._alignedInputSubarray = null;
+    this._arrayInputScratch = null;
+    this._arrayInputSubarrayLen = 0;
+    this._arrayInputSubarray = null;
+    this._submitResultScratch = {
+      ok: true,
+      acceptedFrames: 0,
+      submittedFrames: 0,
+      droppedFrames: 0,
+      overrun: false,
+      bufferedFrames: 0,
+      capacityFrames: 0,
+      freeFrames: 0,
+    };
+    this._pullResultScratch = {
+      ok: true,
+      framesRead: 0,
+      requestedFrames: 0,
+      underrun: false,
+      underrunFrames: 0,
+      bufferedFrames: 0,
+    };
+    this._telemetryScratch = null;
+    this._statsScratch = null;
+    this._audioStatsScratch = null;
 
     const initialSab = opts.sab || (opts.ringBuffer && opts.ringBuffer.sab) || null;
     if (initialSab) {
@@ -1696,7 +1825,7 @@ export class AudioEngine {
           data &&
           (data.type === 'guest-audio-telemetry' || data.type === 'audio-stats')
         ) {
-          this.updateGuestAudioTelemetry(data.stats || data);
+          this._applyGuestAudioTelemetry(data.stats || data);
         }
         if (this._onWorkletMessage) {
           try {
@@ -2641,6 +2770,83 @@ export class AudioEngine {
     };
   }
 
+  _clearInputCaches() {
+    this._cachedInputBuf = null;
+    this._cachedInputByteOffset = 0;
+    this._cachedInputCount = 0;
+    this._cachedInputView = null;
+    this._cachedByteBuf = null;
+    this._cachedByteOffset = 0;
+    this._cachedByteLen = 0;
+    this._cachedByteView = null;
+    this._alignedInputBytes = null;
+    this._alignedInputFloats = null;
+    this._alignedInputSubarrayLen = 0;
+    this._alignedInputSubarray = null;
+    this._arrayInputScratch = null;
+    this._arrayInputSubarrayLen = 0;
+    this._arrayInputSubarray = null;
+  }
+
+  _applyGuestAudioTelemetry(stats) {
+    if (!stats || typeof stats !== 'object') {
+      return;
+    }
+    const src =
+      stats.stats && typeof stats.stats === 'object' ? stats.stats : stats;
+
+    try {
+      if (typeof src.guestRingAttached === 'boolean') {
+        this._guestRingAttached = src.guestRingAttached;
+        if (!src.guestRingAttached) {
+          this._guestPcmRing = null;
+        }
+      }
+    } catch {
+      // Ignore hostile getters.
+    }
+
+    try {
+      if (src.guestFramesDrained !== undefined) {
+        this._guestFramesDrained = sanitizeFiniteNonNegInt(
+          src.guestFramesDrained,
+          this._guestFramesDrained
+        );
+      }
+    } catch {
+      // Ignore hostile getters.
+    }
+
+    try {
+      if (src.guestUnderruns !== undefined) {
+        this._guestUnderruns = sanitizeFiniteNonNegInt(
+          src.guestUnderruns,
+          this._guestUnderruns
+        );
+      }
+    } catch {
+      // Ignore hostile getters.
+    }
+
+    try {
+      const rawOverruns =
+        src.guestOverruns !== undefined ? src.guestOverruns : src.guestOverflows;
+      if (rawOverruns !== undefined) {
+        this._guestOverruns = sanitizeFiniteNonNegInt(rawOverruns, this._guestOverruns);
+      }
+    } catch {
+      // Ignore hostile getters.
+    }
+
+    try {
+      if (src.guestPeakLevel !== undefined) {
+        this._guestPeakLevel = clampPeakLevel(src.guestPeakLevel, this._guestPeakLevel);
+      }
+    } catch {
+      // Ignore hostile getters.
+    }
+  }
+
   /**
    * Updates sanitized guest stereo PCM ring telemetry reported by the host
    * audio worker / bridge (`guestRingAttached`, `guestFramesDrained`,
@@ -2648,75 +2854,21 @@ export class AudioEngine {
    * Non-finite, negative, or hostile inputs are safely ignored/clamped.
    *
    * @param {object} stats
+   * @param {object} [out] Optional pre-allocated output object for zero-alloc callers.
    * @returns {{ guestRingAttached: boolean, guestFramesDrained: number, guestUnderruns: number, guestOverruns: number, guestPeakLevel: number, unlockedOnGesture: boolean, muted: boolean, masterGain: number }}
    */
-  updateGuestAudioTelemetry(stats) {
-    if (stats && typeof stats === 'object') {
-      const src =
-        stats.stats && typeof stats.stats === 'object' ? stats.stats : stats;
-
-      try {
-        if (typeof src.guestRingAttached === 'boolean') {
-          this._guestRingAttached = src.guestRingAttached;
-          if (!src.guestRingAttached) {
-            this._guestPcmRing = null;
-          }
-        }
-      } catch {
-        // Ignore hostile getters.
-      }
-
-      try {
-        if (src.guestFramesDrained !== undefined) {
-          this._guestFramesDrained = sanitizeFiniteNonNegInt(
-            src.guestFramesDrained,
-            this._guestFramesDrained
-          );
-        }
-      } catch {
-        // Ignore hostile getters.
-      }
-
-      try {
-        if (src.guestUnderruns !== undefined) {
-          this._guestUnderruns = sanitizeFiniteNonNegInt(
-            src.guestUnderruns,
-            this._guestUnderruns
-          );
-        }
-      } catch {
-        // Ignore hostile getters.
-      }
-
-      try {
-        const rawOverruns =
-          src.guestOverruns !== undefined ? src.guestOverruns : src.guestOverflows;
-        if (rawOverruns !== undefined) {
-          this._guestOverruns = sanitizeFiniteNonNegInt(rawOverruns, this._guestOverruns);
-        }
-      } catch {
-        // Ignore hostile getters.
-      }
-
-      try {
-        if (src.guestPeakLevel !== undefined) {
-          this._guestPeakLevel = clampPeakLevel(src.guestPeakLevel, this._guestPeakLevel);
-        }
-      } catch {
-        // Ignore hostile getters.
-      }
-    }
-
-    return {
-      guestRingAttached: Boolean(this._guestRingAttached),
-      guestFramesDrained: sanitizeFiniteNonNegInt(this._guestFramesDrained, 0),
-      guestUnderruns: sanitizeFiniteNonNegInt(this._guestUnderruns, 0),
-      guestOverruns: sanitizeFiniteNonNegInt(this._guestOverruns, 0),
-      guestPeakLevel: clampPeakLevel(this._guestPeakLevel, 0),
-      unlockedOnGesture: Boolean(this._unlockedOnGesture),
-      muted: Boolean(this._muted),
-      masterGain: clampVolume(this._volume, 1.0),
-    };
+  updateGuestAudioTelemetry(stats, out = null) {
+    this._applyGuestAudioTelemetry(stats);
+    const target = out && typeof out === 'object' ? out : {};
+    target.guestRingAttached = Boolean(this._guestRingAttached);
+    target.guestFramesDrained = sanitizeFiniteNonNegInt(this._guestFramesDrained, 0);
+    target.guestUnderruns = sanitizeFiniteNonNegInt(this._guestUnderruns, 0);
+    target.guestOverruns = sanitizeFiniteNonNegInt(this._guestOverruns, 0);
+    target.guestPeakLevel = clampPeakLevel(this._guestPeakLevel, 0);
+    target.unlockedOnGesture = Boolean(this._unlockedOnGesture);
+    target.muted = Boolean(this._muted);
+    target.masterGain = clampVolume(this._volume, 1.0);
+    return target;
   }
 
   /**
@@ -3220,75 +3372,82 @@ export class AudioEngine {
    * @param {'drop-newest'|'drop-oldest'} [options.overflowPolicy='drop-newest']
    * @returns {{ ok: boolean, acceptedFrames: number, submittedFrames: number, droppedFrames: number, overrun: boolean, bufferedFrames: number, capacityFrames: number, freeFrames: number, reason?: string }}
    */
-  submitPcm(samples, options = {}) {
+  submitPcm(samples, options) {
     const cap = this._capacityFrames;
     const channels = this._channels;
     const limit = Math.min(this._maxQueuedFrames, cap);
+    const opts = options && typeof options === 'object' ? options : null;
+    const outTarget =
+      opts && opts.out && typeof opts.out === 'object'
+        ? opts.out
+        : opts && opts.reuse === true
+          ? this._submitResultScratch
+          : null;
 
     if (this._destroyed) {
-      return {
-        ok: false,
-        acceptedFrames: 0,
-        submittedFrames: 0,
-        droppedFrames: 0,
-        overrun: false,
-        bufferedFrames: this._computeBufferedFrames(),
-        capacityFrames: cap,
-        freeFrames: this.freeFrames(),
-        reason: 'closed',
-      };
+      const res = outTarget || {};
+      res.ok = false;
+      res.acceptedFrames = 0;
+      res.submittedFrames = 0;
+      res.droppedFrames = 0;
+      res.overrun = false;
+      res.bufferedFrames = this._computeBufferedFrames();
+      res.capacityFrames = cap;
+      res.freeFrames = this.freeFrames();
+      res.reason = 'closed';
+      return res;
     }
 
     const ctrl = this._activeCtrl();
     const ringSamples = this._activeSamples();
     if (!ctrl || !ringSamples || cap <= 0 || channels <= 0) {
-      return {
-        ok: false,
-        acceptedFrames: 0,
-        submittedFrames: 0,
-        droppedFrames: 0,
-        overrun: false,
-        bufferedFrames: 0,
-        capacityFrames: cap,
-        freeFrames: 0,
-        reason: 'uninitialized',
-      };
+      const res = outTarget || {};
+      res.ok = false;
+      res.acceptedFrames = 0;
+      res.submittedFrames = 0;
+      res.droppedFrames = 0;
+      res.overrun = false;
+      res.bufferedFrames = 0;
+      res.capacityFrames = cap;
+      res.freeFrames = 0;
+      res.reason = 'uninitialized';
+      return res;
     }
 
-    const pcm = extractInterleavedFloat32(samples);
+    const pcm = extractInterleavedFloat32(samples, this);
     if (!pcm) {
-      return {
-        ok: false,
-        acceptedFrames: 0,
-        submittedFrames: 0,
-        droppedFrames: 0,
-        overrun: false,
-        bufferedFrames: this._computeBufferedFrames(),
-        capacityFrames: cap,
-        freeFrames: this.freeFrames(),
-        reason: 'invalid-input',
-      };
+      const res = outTarget || {};
+      res.ok = false;
+      res.acceptedFrames = 0;
+      res.submittedFrames = 0;
+      res.droppedFrames = 0;
+      res.overrun = false;
+      res.bufferedFrames = this._computeBufferedFrames();
+      res.capacityFrames = cap;
+      res.freeFrames = this.freeFrames();
+      res.reason = 'invalid-input';
+      return res;
     }
 
-    const opts = options && typeof options === 'object' ? options : {};
     const availableInputFrames = Math.floor(pcm.length / channels);
     const requestedFrameCount =
-      Number.isInteger(opts.frameCount) && opts.frameCount >= 0
+      opts !== null && Number.isInteger(opts.frameCount) && opts.frameCount >= 0
         ? Math.min(opts.frameCount, availableInputFrames)
         : availableInputFrames;
 
     if (requestedFrameCount <= 0) {
       const buffered = this._computeBufferedFrames();
-      return {
-        ok: true,
-        acceptedFrames: 0,
-        submittedFrames: 0,
-        droppedFrames: 0,
-        overrun: false,
-        bufferedFrames: buffered,
-        capacityFrames: cap,
-        freeFrames: Math.max(0, limit - buffered),
-      };
+      const res = outTarget || {};
+      res.ok = true;
+      res.acceptedFrames = 0;
+      res.submittedFrames = 0;
+      res.droppedFrames = 0;
+      res.overrun = false;
+      res.bufferedFrames = buffered;
+      res.capacityFrames = cap;
+      res.freeFrames = Math.max(0, limit - buffered);
+      if (outTarget && 'reason' in res) res.reason = undefined;
+      return res;
     }
 
     const modulus = cap * 2;
@@ -3304,7 +3463,7 @@ export class AudioEngine {
       used = cap;
     }
 
-    const policy = opts.overflowPolicy === 'drop-oldest' ? 'drop-oldest' : 'drop-newest';
+    const policy = opts !== null && opts.overflowPolicy === 'drop-oldest' ? 'drop-oldest' : 'drop-newest';
     let free = Math.max(0, limit - used);
     let srcFrameOffset = 0;
     let framesToWrite = requestedFrameCount;
@@ -3339,7 +3498,7 @@ export class AudioEngine {
       let sanitized = 0;
       for (let i = 0; i < firstSampleCount; i++) {
         let s = pcm[srcBase + i];
-        if (!Number.isFinite(s)) {
+        if (s - s !== 0) {
           s = 0.0;
           sanitized += 1;
         }
@@ -3351,7 +3510,7 @@ export class AudioEngine {
         const srcSecondBase = srcBase + firstSampleCount;
         for (let i = 0; i < secondSampleCount; i++) {
           let s = pcm[srcSecondBase + i];
-          if (!Number.isFinite(s)) {
+          if (s - s !== 0) {
             s = 0.0;
             sanitized += 1;
           }
@@ -3378,16 +3537,17 @@ export class AudioEngine {
     }
 
     const nextBuffered = Math.min(cap, used + framesToWrite);
-    return {
-      ok: true,
-      acceptedFrames: framesToWrite,
-      submittedFrames: framesToWrite,
-      droppedFrames: dropped,
-      overrun: dropped > 0,
-      bufferedFrames: nextBuffered,
-      capacityFrames: cap,
-      freeFrames: Math.max(0, limit - nextBuffered),
-    };
+    const res = outTarget || {};
+    res.ok = true;
+    res.acceptedFrames = framesToWrite;
+    res.submittedFrames = framesToWrite;
+    res.droppedFrames = dropped;
+    res.overrun = dropped > 0;
+    res.bufferedFrames = nextBuffered;
+    res.capacityFrames = cap;
+    res.freeFrames = Math.max(0, limit - nextBuffered);
+    if (outTarget && 'reason' in res) res.reason = undefined;
+    return res;
   }
 
   /**
@@ -3400,13 +3560,22 @@ export class AudioEngine {
    * @param {Float32Array|number} outputOrFrames
    * @param {object} [options]
    * @param {boolean} [options.applyGain=true]
+   * @param {boolean} [options.reuse=false]
+   * @param {object} [options.out]
    * @returns {{ ok: boolean, framesRead: number, requestedFrames: number, underrun: boolean, underrunFrames: number, bufferedFrames: number }}
    */
-  pullPcm(outputOrFrames, options = {}) {
+  pullPcm(outputOrFrames, options) {
     const cap = this._capacityFrames;
     const channels = this._channels;
     const ctrl = this._activeCtrl();
     const ringSamples = this._activeSamples();
+    const opts = options && typeof options === 'object' ? options : null;
+    const outTarget =
+      opts && opts.out && typeof opts.out === 'object'
+        ? opts.out
+        : opts && opts.reuse === true
+          ? this._pullResultScratch
+          : null;
 
     let output = null;
     let requestedFrames = 0;
@@ -3417,46 +3586,45 @@ export class AudioEngine {
         (!isSharedArrayBufferValue(outputOrFrames.buffer) &&
           isDetachedArrayBuffer(outputOrFrames.buffer))
       ) {
-        return {
-          ok: false,
-          framesRead: 0,
-          requestedFrames: 0,
-          underrun: false,
-          underrunFrames: 0,
-          bufferedFrames: this._computeBufferedFrames(),
-        };
+        const res = outTarget || {};
+        res.ok = false;
+        res.framesRead = 0;
+        res.requestedFrames = 0;
+        res.underrun = false;
+        res.underrunFrames = 0;
+        res.bufferedFrames = this._computeBufferedFrames();
+        return res;
       }
       output = outputOrFrames;
       requestedFrames = channels > 0 ? Math.floor(output.length / channels) : 0;
     } else if (typeof outputOrFrames === 'number' && Number.isFinite(outputOrFrames)) {
       requestedFrames = Math.max(0, Math.floor(outputOrFrames));
     } else {
-      return {
-        ok: false,
-        framesRead: 0,
-        requestedFrames: 0,
-        underrun: false,
-        underrunFrames: 0,
-        bufferedFrames: this._computeBufferedFrames(),
-      };
+      const res = outTarget || {};
+      res.ok = false;
+      res.framesRead = 0;
+      res.requestedFrames = 0;
+      res.underrun = false;
+      res.underrunFrames = 0;
+      res.bufferedFrames = this._computeBufferedFrames();
+      return res;
     }
 
     if (!ctrl || !ringSamples || cap <= 0 || channels <= 0 || requestedFrames <= 0) {
       if (output && requestedFrames > 0) {
         output.fill(0, 0, requestedFrames * channels);
       }
-      return {
-        ok: Boolean(ctrl && ringSamples && cap > 0 && channels > 0),
-        framesRead: 0,
-        requestedFrames,
-        underrun: false,
-        underrunFrames: 0,
-        bufferedFrames: this._computeBufferedFrames(),
-      };
+      const res = outTarget || {};
+      res.ok = Boolean(ctrl && ringSamples && cap > 0 && channels > 0);
+      res.framesRead = 0;
+      res.requestedFrames = requestedFrames;
+      res.underrun = false;
+      res.underrunFrames = 0;
+      res.bufferedFrames = this._computeBufferedFrames();
+      return res;
     }
 
-    const opts = options && typeof options === 'object' ? options : {};
-    const applyGain = opts.applyGain !== false;
+    const applyGain = opts === null || opts.applyGain !== false;
     const effectiveGain = applyGain ? (this._muted ? 0.0 : clampVolume(this._volume, 1.0)) : 1.0;
 
     const modulus = cap * 2;
@@ -3485,25 +3653,49 @@ export class AudioEngine {
 
         if (effectiveGain === 0.0) {
           output.fill(0, 0, framesToRead * channels);
-        } else {
+        } else if (effectiveGain === 1.0) {
           let sanitized = 0;
           for (let i = 0; i < firstSampleCount; i++) {
             let s = ringSamples[srcFirstBase + i];
-            if (!Number.isFinite(s)) {
+            if (s - s !== 0) {
               s = 0.0;
               sanitized += 1;
             }
-            output[i] = effectiveGain === 1.0 ? s : s * effectiveGain;
+            output[i] = s;
           }
           if (secondFrames > 0) {
             const secondSampleCount = secondFrames * channels;
             for (let i = 0; i < secondSampleCount; i++) {
               let s = ringSamples[i];
-              if (!Number.isFinite(s)) {
+              if (s - s !== 0) {
                 s = 0.0;
                 sanitized += 1;
               }
-              output[firstSampleCount + i] = effectiveGain === 1.0 ? s : s * effectiveGain;
+              output[firstSampleCount + i] = s;
+            }
+          }
+          if (sanitized > 0) {
+            this._sanitizedSamples += sanitized;
+          }
+        } else {
+          let sanitized = 0;
+          for (let i = 0; i < firstSampleCount; i++) {
+            let s = ringSamples[srcFirstBase + i];
+            if (s - s !== 0) {
+              s = 0.0;
+              sanitized += 1;
+            }
+            output[i] = s * effectiveGain;
+          }
+          if (secondFrames > 0) {
+            const secondSampleCount = secondFrames * channels;
+            for (let i = 0; i < secondSampleCount; i++) {
+              let s = ringSamples[i];
+              if (s - s !== 0) {
+                s = 0.0;
+                sanitized += 1;
+              }
+              output[firstSampleCount + i] = s * effectiveGain;
             }
           }
           if (sanitized > 0) {
@@ -3528,20 +3720,20 @@ export class AudioEngine {
       this._addHdr(HDR_UNDERRUN_FRAMES, missingFrames);
     }
 
-    return {
-      ok: true,
-      framesRead: framesToRead,
-      requestedFrames,
-      underrun: missingFrames > 0,
-      underrunFrames: missingFrames,
-      bufferedFrames: Math.max(0, used - framesToRead),
-    };
+    const res = outTarget || {};
+    res.ok = true;
+    res.framesRead = framesToRead;
+    res.requestedFrames = requestedFrames;
+    res.underrun = missingFrames > 0;
+    res.underrunFrames = missingFrames;
+    res.bufferedFrames = Math.max(0, used - framesToRead);
+    return res;
   }
 
   /**
    * Alias for `pullPcm(outputOrFrames, options)`.
    */
-  consumePcm(outputOrFrames, options = {}) {
+  consumePcm(outputOrFrames, options) {
     return this.pullPcm(outputOrFrames, options);
   }
 
@@ -3574,6 +3766,8 @@ export class AudioEngine {
     if (samples) {
       samples.fill(0);
     }
+
+    this._clearInputCaches();
 
     if (!opts.preserveStats) {
       this._submittedFrames = 0;
@@ -3612,11 +3806,26 @@ export class AudioEngine {
     return this.getAudioStats();
   }
 
-  /**
-   * Reads live WebAudio + SAB ring buffer telemetry without blocking or
-   * round-tripping to the audio thread.
-   */
-  getTelemetry() {
+  _resolveStatsTarget(optionsOrOut, scratchKey) {
+    if (optionsOrOut && typeof optionsOrOut === 'object') {
+      if (typeof optionsOrOut.reuse === 'boolean' || 'out' in optionsOrOut) {
+        if (optionsOrOut.out && typeof optionsOrOut.out === 'object') {
+          return optionsOrOut.out;
+        }
+        if (optionsOrOut.reuse === true) {
+          if (!this[scratchKey]) {
+            this[scratchKey] = {};
+          }
+          return this[scratchKey];
+        }
+        return {};
+      }
+      return optionsOrOut;
+    }
+    return {};
+  }
+
+  _populateTelemetry(out, mode) {
     let bufferedFrames = 0;
     let underruns = 0;
     let underrunFrames = 0;
@@ -3638,157 +3847,193 @@ export class AudioEngine {
     );
     const limit = Math.min(this._maxQueuedFrames, capacityFrames);
     const freeFrames = Math.max(0, limit - bufferedFrames);
-    const outputState = sanitizeOutputState(this.state);
+    const rawState = this.state;
+    const outputState = sanitizeOutputState(rawState);
+    const sampleRate = sanitizePositiveFiniteNumber(this.sampleRate, this._requestedSampleRate);
+    const channels = sanitizeFiniteNonNegInt(this._channels, this._requestedChannels);
+    const submittedFrames = sanitizeFiniteNonNegInt(this._submittedFrames, 0);
+    const consumedFrames = sanitizeFiniteNonNegInt(this._consumedFrames, 0);
+    const sanitizedSamples = sanitizeFiniteNonNegInt(this._sanitizedSamples, 0);
     const gain = clampVolume(this._volume, 1.0);
     const muted = Boolean(this._muted);
     const effectiveGain = muted ? 0.0 : gain;
+    const targetLatencyMs = clampTargetLatencyMs(
+      this._targetLatencyMs,
+      DEFAULT_TARGET_LATENCY_MS
+    );
+    const resumeAttempts = sanitizeFiniteNonNegInt(this._resumeAttempts, 0);
+    const resumeSuccesses = sanitizeFiniteNonNegInt(this._resumeSuccesses, 0);
+    const resumeFailures = sanitizeFiniteNonNegInt(this._resumeFailures, 0);
+    const interruptionCount = sanitizeFiniteNonNegInt(this._interruptionCount, 0);
+    const autoRecoveryCount = sanitizeFiniteNonNegInt(this._autoRecoveryCount, 0);
+    const pendingAutoRecovery = Boolean(this._pendingAutoRecovery);
     const guestRingAttached = Boolean(this._guestRingAttached);
     const guestFramesDrained = sanitizeFiniteNonNegInt(this._guestFramesDrained, 0);
     const guestUnderruns = sanitizeFiniteNonNegInt(this._guestUnderruns, 0);
     const guestOverruns = sanitizeFiniteNonNegInt(this._guestOverruns, 0);
     const guestPeakLevel = clampPeakLevel(this._guestPeakLevel, 0);
     const unlockedOnGesture = Boolean(this._unlockedOnGesture);
-    const targetLatencyMs = clampTargetLatencyMs(
-      this._targetLatencyMs,
-      DEFAULT_TARGET_LATENCY_MS
-    );
-    const interruptionCount = sanitizeFiniteNonNegInt(this._interruptionCount, 0);
-    const autoRecoveryCount = sanitizeFiniteNonNegInt(this._autoRecoveryCount, 0);
-    const pendingAutoRecovery = Boolean(this._pendingAutoRecovery);
 
-    return {
-      sampleRate: sanitizePositiveFiniteNumber(this.sampleRate, this._requestedSampleRate),
-      state: this.state,
-      outputState,
-      contextState: outputState,
-      channels: sanitizeFiniteNonNegInt(this._channels, this._requestedChannels),
-      capacityFrames,
-      bufferedFrames,
-      freeFrames,
-      submittedFrames: sanitizeFiniteNonNegInt(this._submittedFrames, 0),
-      consumedFrames: sanitizeFiniteNonNegInt(this._consumedFrames, 0),
-      sanitizedSamples: sanitizeFiniteNonNegInt(this._sanitizedSamples, 0),
-      underruns,
-      underrunFrames,
-      overflows,
-      overruns: overflows,
-      droppedFrames,
-      volume: gain,
-      gain,
-      masterGain: gain,
-      muted,
-      effectiveGain,
-      targetLatencyMs,
-      gainClamps: sanitizeFiniteNonNegInt(this._gainClamps, 0),
-      invalidGainInputs: sanitizeFiniteNonNegInt(this._invalidGainInputs, 0),
-      resumeAttempts: sanitizeFiniteNonNegInt(this._resumeAttempts, 0),
-      resumeSuccesses: sanitizeFiniteNonNegInt(this._resumeSuccesses, 0),
-      resumeFailures: sanitizeFiniteNonNegInt(this._resumeFailures, 0),
-      interruptionCount,
-      autoRecoveryCount,
-      pendingAutoRecovery,
-      stateTransitions: sanitizeFiniteNonNegInt(this._stateTransitions, 0),
-      lastResumeError: this._lastResumeError,
-      error: this._error ? sanitizeResumeError(this._error) : null,
-      guestRingAttached,
-      guestFramesDrained,
-      guestUnderruns,
-      guestOverruns,
-      guestPeakLevel,
-      unlockedOnGesture,
-    };
+    if (mode === 'audioStats') {
+      out.submittedFrames = submittedFrames;
+      out.droppedFrames = droppedFrames;
+      out.underruns = underruns;
+      out.underrunFrames = underrunFrames;
+      out.overruns = overflows;
+      out.contextState = outputState;
+      out.sampleRate = sampleRate;
+      out.muted = muted;
+      out.volume = gain;
+      out.masterGain = gain;
+      out.effectiveGain = effectiveGain;
+      out.targetLatencyMs = targetLatencyMs;
+      out.channels = channels;
+      out.capacityFrames = capacityFrames;
+      out.bufferedFrames = bufferedFrames;
+      out.freeFrames = freeFrames;
+      out.consumedFrames = consumedFrames;
+      out.sanitizedSamples = sanitizedSamples;
+      out.resumeAttempts = resumeAttempts;
+      out.resumeSuccesses = resumeSuccesses;
+      out.resumeFailures = resumeFailures;
+      out.interruptionCount = interruptionCount;
+      out.autoRecoveryCount = autoRecoveryCount;
+      out.pendingAutoRecovery = pendingAutoRecovery;
+      out.lastResumeError = this._lastResumeError;
+      out.guestRingAttached = guestRingAttached;
+      out.guestFramesDrained = guestFramesDrained;
+      out.guestUnderruns = guestUnderruns;
+      out.guestOverruns = guestOverruns;
+      out.guestPeakLevel = guestPeakLevel;
+      out.unlockedOnGesture = unlockedOnGesture;
+      return out;
+    }
+
+    const gainClamps = sanitizeFiniteNonNegInt(this._gainClamps, 0);
+    const invalidGainInputs = sanitizeFiniteNonNegInt(this._invalidGainInputs, 0);
+    const stateTransitions = sanitizeFiniteNonNegInt(this._stateTransitions, 0);
+    const error = this._error ? sanitizeResumeError(this._error) : null;
+
+    if (mode === 'stats') {
+      out.outputState = outputState;
+      out.contextState = outputState;
+      out.state = outputState;
+      out.sampleRate = sampleRate;
+      out.channels = channels;
+      out.capacityFrames = capacityFrames;
+      out.bufferedFrames = bufferedFrames;
+      out.freeFrames = freeFrames;
+      out.submittedFrames = submittedFrames;
+      out.consumedFrames = consumedFrames;
+      out.sanitizedSamples = sanitizedSamples;
+      out.underruns = underruns;
+      out.underrunFrames = underrunFrames;
+      out.overflows = overflows;
+      out.overruns = overflows;
+      out.droppedFrames = droppedFrames;
+      out.gain = gain;
+      out.volume = gain;
+      out.masterGain = gain;
+      out.muted = muted;
+      out.effectiveGain = effectiveGain;
+      out.targetLatencyMs = targetLatencyMs;
+      out.gainClamps = gainClamps;
+      out.invalidGainInputs = invalidGainInputs;
+      out.resumeAttempts = resumeAttempts;
+      out.resumeSuccesses = resumeSuccesses;
+      out.resumeFailures = resumeFailures;
+      out.interruptionCount = interruptionCount;
+      out.autoRecoveryCount = autoRecoveryCount;
+      out.pendingAutoRecovery = pendingAutoRecovery;
+      out.stateTransitions = stateTransitions;
+      out.lastResumeError = this._lastResumeError;
+      out.error = error;
+      out.guestRingAttached = guestRingAttached;
+      out.guestFramesDrained = guestFramesDrained;
+      out.guestUnderruns = guestUnderruns;
+      out.guestOverruns = guestOverruns;
+      out.guestPeakLevel = guestPeakLevel;
+      out.unlockedOnGesture = unlockedOnGesture;
+      return out;
+    }
+
+    out.sampleRate = sampleRate;
+    out.state = rawState;
+    out.outputState = outputState;
+    out.contextState = outputState;
+    out.channels = channels;
+    out.capacityFrames = capacityFrames;
+    out.bufferedFrames = bufferedFrames;
+    out.freeFrames = freeFrames;
+    out.submittedFrames = submittedFrames;
+    out.consumedFrames = consumedFrames;
+    out.sanitizedSamples = sanitizedSamples;
+    out.underruns = underruns;
+    out.underrunFrames = underrunFrames;
+    out.overflows = overflows;
+    out.overruns = overflows;
+    out.droppedFrames = droppedFrames;
+    out.volume = gain;
+    out.gain = gain;
+    out.masterGain = gain;
+    out.muted = muted;
+    out.effectiveGain = effectiveGain;
+    out.targetLatencyMs = targetLatencyMs;
+    out.gainClamps = gainClamps;
+    out.invalidGainInputs = invalidGainInputs;
+    out.resumeAttempts = resumeAttempts;
+    out.resumeSuccesses = resumeSuccesses;
+    out.resumeFailures = resumeFailures;
+    out.interruptionCount = interruptionCount;
+    out.autoRecoveryCount = autoRecoveryCount;
+    out.pendingAutoRecovery = pendingAutoRecovery;
+    out.stateTransitions = stateTransitions;
+    out.lastResumeError = this._lastResumeError;
+    out.error = error;
+    out.guestRingAttached = guestRingAttached;
+    out.guestFramesDrained = guestFramesDrained;
+    out.guestUnderruns = guestUnderruns;
+    out.guestOverruns = guestOverruns;
+    out.guestPeakLevel = guestPeakLevel;
+    out.unlockedOnGesture = unlockedOnGesture;
+    return out;
+  }
+
+  /**
+   * Reads live WebAudio + SAB ring buffer telemetry without blocking or
+   * round-tripping to the audio thread. Pass `{ reuse: true }` or a pre-allocated
+   * `out` object for zero-allocation reads.
+   */
+  getTelemetry(optionsOrOut = null) {
+    return this._populateTelemetry(
+      this._resolveStatsTarget(optionsOrOut, '_telemetryScratch'),
+      'telemetry'
+    );
   }
 
   /**
    * Returns a sanitized, finite diagnostic snapshot of AudioContext resume/state
    * telemetry, clamped gain/mute controls, live SAB ring counters, and #1027
-   * guest stereo PCM ring telemetry.
+   * guest stereo PCM ring telemetry. Pass `{ reuse: true }` or `out` for zero-alloc reads.
    */
-  getStats() {
-    const telemetry = this.getTelemetry();
-    return {
-      outputState: telemetry.outputState,
-      contextState: telemetry.contextState,
-      state: telemetry.outputState,
-      sampleRate: telemetry.sampleRate,
-      channels: telemetry.channels,
-      capacityFrames: telemetry.capacityFrames,
-      bufferedFrames: telemetry.bufferedFrames,
-      freeFrames: telemetry.freeFrames,
-      submittedFrames: telemetry.submittedFrames,
-      consumedFrames: telemetry.consumedFrames,
-      sanitizedSamples: telemetry.sanitizedSamples,
-      underruns: telemetry.underruns,
-      underrunFrames: telemetry.underrunFrames,
-      overflows: telemetry.overflows,
-      overruns: telemetry.overruns,
-      droppedFrames: telemetry.droppedFrames,
-      gain: telemetry.gain,
-      volume: telemetry.volume,
-      masterGain: telemetry.masterGain,
-      muted: telemetry.muted,
-      effectiveGain: telemetry.effectiveGain,
-      targetLatencyMs: telemetry.targetLatencyMs,
-      gainClamps: telemetry.gainClamps,
-      invalidGainInputs: telemetry.invalidGainInputs,
-      resumeAttempts: telemetry.resumeAttempts,
-      resumeSuccesses: telemetry.resumeSuccesses,
-      resumeFailures: telemetry.resumeFailures,
-      interruptionCount: telemetry.interruptionCount,
-      autoRecoveryCount: telemetry.autoRecoveryCount,
-      pendingAutoRecovery: telemetry.pendingAutoRecovery,
-      stateTransitions: telemetry.stateTransitions,
-      lastResumeError: telemetry.lastResumeError,
-      error: telemetry.error,
-      guestRingAttached: telemetry.guestRingAttached,
-      guestFramesDrained: telemetry.guestFramesDrained,
-      guestUnderruns: telemetry.guestUnderruns,
-      guestOverruns: telemetry.guestOverruns,
-      guestPeakLevel: telemetry.guestPeakLevel,
-      unlockedOnGesture: telemetry.unlockedOnGesture,
-    };
+  getStats(optionsOrOut = null) {
+    return this._populateTelemetry(
+      this._resolveStatsTarget(optionsOrOut, '_statsScratch'),
+      'stats'
+    );
   }
 
   /**
    * Returns a compact, sanitized PCM & AudioContext telemetry snapshot for
    * runtime dashboards and diagnostics:
    * `{ submittedFrames, droppedFrames, underruns, overruns, contextState, sampleRate, muted, ... }`.
+   * Pass `{ reuse: true }` or `out` for zero-alloc reads.
    */
-  getAudioStats() {
-    const telemetry = this.getTelemetry();
-    return {
-      submittedFrames: telemetry.submittedFrames,
-      droppedFrames: telemetry.droppedFrames,
-      underruns: telemetry.underruns,
-      underrunFrames: telemetry.underrunFrames,
-      overruns: telemetry.overruns,
-      contextState: telemetry.contextState,
-      sampleRate: telemetry.sampleRate,
-      muted: telemetry.muted,
-      volume: telemetry.volume,
-      masterGain: telemetry.masterGain,
-      effectiveGain: telemetry.effectiveGain,
-      targetLatencyMs: telemetry.targetLatencyMs,
-      channels: telemetry.channels,
-      capacityFrames: telemetry.capacityFrames,
-      bufferedFrames: telemetry.bufferedFrames,
-      freeFrames: telemetry.freeFrames,
-      consumedFrames: telemetry.consumedFrames,
-      sanitizedSamples: telemetry.sanitizedSamples,
-      resumeAttempts: telemetry.resumeAttempts,
-      resumeSuccesses: telemetry.resumeSuccesses,
-      resumeFailures: telemetry.resumeFailures,
-      interruptionCount: telemetry.interruptionCount,
-      autoRecoveryCount: telemetry.autoRecoveryCount,
-      pendingAutoRecovery: telemetry.pendingAutoRecovery,
-      lastResumeError: telemetry.lastResumeError,
-      guestRingAttached: telemetry.guestRingAttached,
-      guestFramesDrained: telemetry.guestFramesDrained,
-      guestUnderruns: telemetry.guestUnderruns,
-      guestOverruns: telemetry.guestOverruns,
-      guestPeakLevel: telemetry.guestPeakLevel,
-      unlockedOnGesture: telemetry.unlockedOnGesture,
-    };
+  getAudioStats(optionsOrOut = null) {
+    return this._populateTelemetry(
+      this._resolveStatsTarget(optionsOrOut, '_audioStatsScratch'),
+      'audioStats'
+    );
   }
 
   /**
@@ -3829,6 +4074,7 @@ export class AudioEngine {
     this._pendingAutoRecovery = false;
     this._wasPlaying = false;
     this._explicitlySuspended = false;
+    this._clearInputCaches();
 
     if (this._telemetryChannel) {
       try {

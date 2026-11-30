@@ -1,7 +1,10 @@
+use std::borrow::Cow;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use std::ffi::OsStr;
+use std::fmt::{self, Write as _};
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read};
 use std::path::Path;
 
 /// Big-endian / synthetic ASCII FourCC magics (`"RPF9"` / `"RPF8"` / `"RPF7"`).
@@ -165,13 +168,41 @@ impl RpfHeader {
 
     /// Formats a sanitized, metadata-only summary without ever dumping archive bytes.
     pub fn format_summary(&self) -> String {
-        let magic_ascii: String = self
-            .magic_bytes
-            .iter()
-            .map(|&b| if b.is_ascii_graphic() { b as char } else { '.' })
-            .collect();
+        let mut out = String::with_capacity(512);
+        let _ = write!(out, "{self}");
+        out
+    }
+}
+
+impl fmt::Display for RpfHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let magic_ascii_bytes = [
+            if self.magic_bytes[0].is_ascii_graphic() {
+                self.magic_bytes[0]
+            } else {
+                b'.'
+            },
+            if self.magic_bytes[1].is_ascii_graphic() {
+                self.magic_bytes[1]
+            } else {
+                b'.'
+            },
+            if self.magic_bytes[2].is_ascii_graphic() {
+                self.magic_bytes[2]
+            } else {
+                b'.'
+            },
+            if self.magic_bytes[3].is_ascii_graphic() {
+                self.magic_bytes[3]
+            } else {
+                b'.'
+            },
+        ];
+        // Every byte is guaranteed ASCII (graphic or '.'), so UTF-8 conversion is infallible.
+        let magic_ascii = std::str::from_utf8(&magic_ascii_bytes).unwrap_or("....");
         match self.header_layout {
-            Rpf9HeaderLayout::Classic => format!(
+            Rpf9HeaderLayout::Classic => write!(
+                f,
                 concat!(
                     "{} Archive Header\n",
                     "  Version:          {}\n",
@@ -203,7 +234,8 @@ impl RpfHeader {
                 self.encryption_tag,
                 self.encryption_label()
             ),
-            Rpf9HeaderLayout::XboxSeriesV9 => format!(
+            Rpf9HeaderLayout::XboxSeriesV9 => write!(
+                f,
                 concat!(
                     "{} Archive Header\n",
                     "  Version:             {}\n",
@@ -244,12 +276,6 @@ impl RpfHeader {
                 self.encryption_label()
             ),
         }
-    }
-}
-
-impl fmt::Display for RpfHeader {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.format_summary())
     }
 }
 
@@ -489,22 +515,6 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, RpfError> {
     let slice = bytes.get(offset..end).ok_or(RpfError::TruncatedHeader {
         actual: bytes.len(),
         expected: end,
-    })?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-#[allow(dead_code)]
-fn read_u32_le_section(
-    bytes: &[u8],
-    section: &'static str,
-    offset: usize,
-) -> Result<u32, RpfError> {
-    let end = offset.checked_add(4).ok_or(RpfError::SizeOverflow)?;
-    let slice = bytes.get(offset..end).ok_or(RpfError::SliceOutOfBounds {
-        section,
-        offset: offset as u64,
-        length: 4,
-        available: bytes.len() as u64,
     })?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
@@ -752,7 +762,6 @@ pub fn inspect_rpf_bytes(header_bytes: &[u8], total_size: u64) -> Result<RpfHead
 pub fn inspect_rpf_file(path: &Path) -> Result<RpfHeader, RpfError> {
     let mut file = fs::File::open(path)?;
     let total_size = file.metadata()?.len();
-    file.seek(SeekFrom::Start(0))?;
 
     let to_read =
         usize::try_from(total_size.min(RPF9_HEADER_SIZE as u64)).unwrap_or(RPF9_HEADER_SIZE);
@@ -811,18 +820,20 @@ pub struct RpfToc {
 impl RpfToc {
     /// Returns all non-root canonical virtual paths in deterministic ascending order.
     pub fn list_paths(&self) -> Vec<&str> {
-        self.entries_by_path
-            .keys()
-            .filter(|k| !k.is_empty())
-            .map(String::as_str)
-            .collect()
+        let mut out = Vec::with_capacity(self.entries_by_path.len());
+        for k in self.entries_by_path.keys() {
+            if !k.is_empty() {
+                out.push(k.as_str());
+            }
+        }
+        out
     }
 
     /// Returns direct child canonical paths for `dir_path` (normalized) in deterministic order.
     pub fn list_dir(&self, dir_path: &str) -> Vec<&str> {
         let key = normalize_canonical_lookup_path(dir_path);
         self.children_by_dir
-            .get(&key)
+            .get(key.as_ref())
             .map(|children| children.iter().map(String::as_str).collect())
             .unwrap_or_default()
     }
@@ -830,7 +841,7 @@ impl RpfToc {
     /// Looks up a TOC entry by virtual path (case-insensitive, normalized slashes).
     pub fn get(&self, path: &str) -> Option<&RpfTocEntry> {
         let key = normalize_canonical_lookup_path(path);
-        self.entries_by_path.get(&key)
+        self.entries_by_path.get(key.as_ref())
     }
 
     /// Number of indexed entries (including root if present).
@@ -840,13 +851,62 @@ impl RpfToc {
 }
 
 #[allow(dead_code)]
-fn normalize_canonical_lookup_path(path: &str) -> String {
-    path.replace('\\', "/")
-        .split('/')
-        .filter(|seg| !seg.is_empty() && *seg != ".")
-        .map(str::to_lowercase)
-        .collect::<Vec<_>>()
-        .join("/")
+fn is_already_canonical_lookup_path(path: &str) -> bool {
+    if path.is_empty() {
+        return true;
+    }
+    if !path
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase() && b != b'\\')
+    {
+        return false;
+    }
+    path.split('/').all(|seg| !seg.is_empty() && seg != ".")
+}
+
+#[allow(dead_code)]
+fn push_lowercased(out: &mut String, s: &str) {
+    if s.is_ascii() {
+        for &b in s.as_bytes() {
+            out.push(b.to_ascii_lowercase() as char);
+        }
+    } else {
+        for ch in s.chars() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn normalize_canonical_lookup_path(path: &str) -> Cow<'_, str> {
+    if is_already_canonical_lookup_path(path) {
+        return Cow::Borrowed(path);
+    }
+    let mut out = String::with_capacity(path.len());
+    for seg in path.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('/');
+        }
+        push_lowercased(&mut out, seg);
+    }
+    Cow::Owned(out)
+}
+
+#[allow(dead_code)]
+fn build_canonical_child_path(dir_path: &str, child_name: &str) -> String {
+    let extra = usize::from(!dir_path.is_empty());
+    let mut out = String::with_capacity(dir_path.len() + extra + child_name.len());
+    if !dir_path.is_empty() {
+        out.push_str(dir_path);
+        out.push('/');
+    }
+    push_lowercased(&mut out, child_name);
+    out
 }
 
 #[allow(dead_code)]
@@ -854,10 +914,10 @@ fn read_checked_name(
     names_bytes: &[u8],
     entry_index: usize,
     name_offset: u32,
-) -> Result<String, RpfError> {
+) -> Result<&str, RpfError> {
     if names_bytes.is_empty() {
         if name_offset == 0 {
-            return Ok(String::new());
+            return Ok("");
         }
         return Err(RpfError::NameOffsetOutOfBounds {
             entry_index,
@@ -895,11 +955,10 @@ fn read_checked_name(
     }
 
     let name_bytes = &tail[..nul_pos];
-    let name = std::str::from_utf8(name_bytes).map_err(|_| RpfError::InvalidEntryName {
+    std::str::from_utf8(name_bytes).map_err(|_| RpfError::InvalidEntryName {
         entry_index,
         reason: "name is not valid UTF-8",
-    })?;
-    Ok(name.to_string())
+    })
 }
 
 #[allow(dead_code)]
@@ -916,7 +975,7 @@ fn validate_child_entry_name(entry_index: usize, name: &str) -> Result<(), RpfEr
             reason: "path traversal segment is not allowed",
         });
     }
-    if name.contains('/') || name.contains('\\') {
+    if name.contains(['/', '\\']) {
         return Err(RpfError::InvalidEntryName {
             entry_index,
             reason: "entry name contains path separator",
@@ -932,9 +991,9 @@ fn validate_child_entry_name(entry_index: usize, name: &str) -> Result<(), RpfEr
 }
 
 #[allow(dead_code)]
-struct RawTocEntry {
+struct RawTocEntry<'a> {
     index: usize,
-    name: String,
+    name: &'a str,
     name_offset: u32,
     flags: u8,
     kind: RpfEntryKind,
@@ -964,28 +1023,16 @@ pub fn parse_rpf_toc(archive_bytes: &[u8], total_size: u64) -> Result<RpfToc, Rp
     )?;
 
     let entry_count = usize::try_from(header.entry_count).map_err(|_| RpfError::SizeOverflow)?;
-    let mut raw_entries = Vec::with_capacity(entry_count);
+    let mut raw_entries: Vec<RawTocEntry<'_>> = Vec::with_capacity(entry_count);
 
-    for idx in 0..entry_count {
-        let base = idx
-            .checked_mul(RPF9_ENTRY_STRIDE as usize)
-            .ok_or(RpfError::SizeOverflow)?;
-        let w0 = read_u32_le_section(entries_slice, "entry table", base)?;
-        let w1 = read_u32_le_section(
-            entries_slice,
-            "entry table",
-            base.checked_add(4).ok_or(RpfError::SizeOverflow)?,
-        )?;
-        let w2 = read_u32_le_section(
-            entries_slice,
-            "entry table",
-            base.checked_add(8).ok_or(RpfError::SizeOverflow)?,
-        )?;
-        let w3 = read_u32_le_section(
-            entries_slice,
-            "entry table",
-            base.checked_add(12).ok_or(RpfError::SizeOverflow)?,
-        )?;
+    for (idx, chunk) in entries_slice
+        .chunks_exact(RPF9_ENTRY_STRIDE as usize)
+        .enumerate()
+    {
+        let w0 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let w1 = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let w2 = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+        let w3 = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
 
         let name_offset = w0 & 0x00FF_FFFF;
         let flags = ((w0 >> 24) & 0xFF) as u8;
@@ -1100,10 +1147,10 @@ pub fn parse_rpf_toc(archive_bytes: &[u8], total_size: u64) -> Result<RpfToc, Rp
             kind: root_raw.kind,
         },
     );
-    children_by_dir.insert(String::new(), BTreeSet::new());
 
     // Iterative DFS traversal avoids recursion stack overflow on deeply nested archives.
-    let mut stack: Vec<(usize, String, usize)> = vec![(0, String::new(), 0)];
+    let mut stack: Vec<(usize, String, usize)> = Vec::with_capacity(16);
+    stack.push((0, String::new(), 0));
     while let Some((dir_idx, dir_path, depth)) = stack.pop() {
         let (first_child_index, child_count) = match raw_entries[dir_idx].kind {
             RpfEntryKind::Directory {
@@ -1118,6 +1165,7 @@ pub fn parse_rpf_toc(archive_bytes: &[u8], total_size: u64) -> Result<RpfToc, Rp
         let start = usize::try_from(first_child_index).map_err(|_| RpfError::SizeOverflow)?;
         let count = usize::try_from(child_count).map_err(|_| RpfError::SizeOverflow)?;
         let end = start.checked_add(count).ok_or(RpfError::SizeOverflow)?;
+        let mut dir_children: BTreeSet<String> = BTreeSet::new();
 
         for child_idx in start..end {
             if next_depth > RPF9_MAX_TREE_DEPTH {
@@ -1134,44 +1182,38 @@ pub fn parse_rpf_toc(archive_bytes: &[u8], total_size: u64) -> Result<RpfToc, Rp
             visited[child_idx] = true;
 
             let child = &raw_entries[child_idx];
-            validate_child_entry_name(child_idx, &child.name)?;
+            validate_child_entry_name(child_idx, child.name)?;
 
-            let segment = child.name.to_lowercase();
-            let canonical_path = if dir_path.is_empty() {
-                segment
-            } else {
-                format!("{dir_path}/{segment}")
-            };
+            let canonical_path = build_canonical_child_path(&dir_path, child.name);
 
-            if let Some(existing) = entries_by_path.get(&canonical_path) {
-                return Err(RpfError::DuplicateCanonicalPath {
-                    path: canonical_path,
-                    first_index: existing.index,
-                    duplicate_index: child_idx,
-                });
-            }
-
-            entries_by_path.insert(
-                canonical_path.clone(),
-                RpfTocEntry {
-                    index: child.index,
-                    name: child.name.clone(),
-                    canonical_path: canonical_path.clone(),
-                    name_offset: child.name_offset,
-                    flags: child.flags,
-                    kind: child.kind,
-                },
-            );
-            children_by_dir
-                .entry(dir_path.clone())
-                .or_default()
-                .insert(canonical_path.clone());
-
-            if matches!(child.kind, RpfEntryKind::Directory { .. }) {
-                children_by_dir.entry(canonical_path.clone()).or_default();
-                stack.push((child_idx, canonical_path, next_depth));
+            match entries_by_path.entry(canonical_path) {
+                Entry::Occupied(existing) => {
+                    return Err(RpfError::DuplicateCanonicalPath {
+                        path: existing.key().clone(),
+                        first_index: existing.get().index,
+                        duplicate_index: child_idx,
+                    });
+                }
+                Entry::Vacant(vacant) => {
+                    let canonical_path = vacant.key().clone();
+                    vacant.insert(RpfTocEntry {
+                        index: child.index,
+                        name: child.name.to_string(),
+                        canonical_path: canonical_path.clone(),
+                        name_offset: child.name_offset,
+                        flags: child.flags,
+                        kind: child.kind,
+                    });
+                    if matches!(child.kind, RpfEntryKind::Directory { .. }) {
+                        dir_children.insert(canonical_path.clone());
+                        stack.push((child_idx, canonical_path, next_depth));
+                    } else {
+                        dir_children.insert(canonical_path);
+                    }
+                }
             }
         }
+        children_by_dir.insert(dir_path, dir_children);
     }
 
     Ok(RpfToc {
@@ -1210,47 +1252,58 @@ pub struct BootsetEntry {
     pub length: u64,
 }
 
-fn is_bootset_candidate(path: &Path) -> bool {
-    path.extension()
+pub(crate) fn is_bootset_candidate_name(file_name: &OsStr) -> bool {
+    Path::new(file_name)
+        .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("rpf") || ext.eq_ignore_ascii_case("config"))
 }
 
+pub(crate) fn append_rel_component(rel_buf: &mut String, file_name: &OsStr) {
+    if !rel_buf.is_empty() {
+        rel_buf.push('/');
+    }
+    let lossy = file_name.to_string_lossy();
+    if lossy.contains('\\') {
+        for ch in lossy.chars() {
+            rel_buf.push(if ch == '\\' { '/' } else { ch });
+        }
+    } else {
+        rel_buf.push_str(&lossy);
+    }
+}
+
 fn collect_bootset_entries(
-    root: &Path,
     dir: &Path,
+    rel_buf: &mut String,
     max_header_bytes: u64,
-    out: &mut BTreeMap<String, BootsetEntry>,
+    out: &mut Vec<BootsetEntry>,
 ) -> io::Result<()> {
-    let mut subdirs = BTreeSet::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let path = entry.path();
         let meta = entry.metadata()?;
+        let file_name = entry.file_name();
         if meta.is_dir() {
-            subdirs.insert(path);
-        } else if meta.is_file() && is_bootset_candidate(&path) {
+            let prev_len = rel_buf.len();
+            append_rel_component(rel_buf, &file_name);
+            let path = entry.path();
+            let res = collect_bootset_entries(&path, rel_buf, max_header_bytes, out);
+            rel_buf.truncate(prev_len);
+            res?;
+        } else if meta.is_file() && is_bootset_candidate_name(&file_name) {
             let clamped_len = meta.len().min(max_header_bytes);
             if clamped_len == 0 {
                 continue;
             }
-            let rel = path
-                .strip_prefix(root)
-                .map_err(io::Error::other)?
-                .to_string_lossy()
-                .replace('\\', "/");
-            out.insert(
-                rel.clone(),
-                BootsetEntry {
-                    path: rel,
-                    offset: 0,
-                    length: clamped_len,
-                },
-            );
+            let prev_len = rel_buf.len();
+            append_rel_component(rel_buf, &file_name);
+            out.push(BootsetEntry {
+                path: rel_buf.clone(),
+                offset: 0,
+                length: clamped_len,
+            });
+            rel_buf.truncate(prev_len);
         }
-    }
-    for subdir in subdirs {
-        collect_bootset_entries(root, &subdir, max_header_bytes, out)?;
     }
     Ok(())
 }
@@ -1258,24 +1311,58 @@ fn collect_bootset_entries(
 /// Scans `game_dir` for `.rpf` and `.config` files (case-insensitive) and returns canonically
 /// ordered `bootset.json` range entries with each `length` clamped to the file's actual size.
 pub fn generate_bootset(game_dir: &Path, max_header_bytes: u64) -> io::Result<Vec<BootsetEntry>> {
-    let mut entries = BTreeMap::new();
-    collect_bootset_entries(game_dir, game_dir, max_header_bytes, &mut entries)?;
-    Ok(entries.into_values().collect())
+    let mut entries = Vec::new();
+    let mut rel_buf = String::with_capacity(128);
+    collect_bootset_entries(game_dir, &mut rel_buf, max_header_bytes, &mut entries)?;
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    entries.dedup_by(|a, b| a.path == b.path);
+    Ok(entries)
 }
 
+/// Appends JSON-escaped `s` directly into `out` without allocating an intermediate `String`.
+pub(crate) fn push_json_escaped(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = s.as_bytes();
+    let mut chunk_start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            continue;
+        }
+        if chunk_start < i {
+            out.push_str(&s[chunk_start..i]);
+        }
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
+                let esc = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0x0F) as usize],
+                ];
+                // All 6 bytes are ASCII.
+                if let Ok(esc_str) = std::str::from_utf8(&esc) {
+                    out.push_str(esc_str);
+                }
+            }
+        }
+        chunk_start = i + 1;
+    }
+    if chunk_start < bytes.len() {
+        out.push_str(&s[chunk_start..]);
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
+    push_json_escaped(&mut out, s);
     out
 }
 
@@ -1284,16 +1371,18 @@ pub fn render_bootset_json(entries: &[BootsetEntry]) -> String {
     if entries.is_empty() {
         return "[]\n".to_string();
     }
-    let mut out = String::from("[\n");
+    let estimated_cap = entries.iter().map(|e| e.path.len() + 52).sum::<usize>() + 4;
+    let mut out = String::with_capacity(estimated_cap);
+    out.push_str("[\n");
     for (idx, entry) in entries.iter().enumerate() {
+        out.push_str("  {\"path\": \"");
+        push_json_escaped(&mut out, &entry.path);
         let comma = if idx + 1 == entries.len() { "" } else { "," };
-        out.push_str(&format!(
-            "  {{\"path\": \"{}\", \"offset\": {}, \"length\": {}}}{}\n",
-            json_escape(&entry.path),
-            entry.offset,
-            entry.length,
-            comma
-        ));
+        let _ = writeln!(
+            out,
+            "\", \"offset\": {}, \"length\": {}}}{}",
+            entry.offset, entry.length, comma
+        );
     }
     out.push_str("]\n");
     out
@@ -2229,5 +2318,128 @@ mod tests {
                 layout: Rpf9HeaderLayout::XboxSeriesV9
             }
         ));
+    }
+
+    #[test]
+    fn json_escape_and_push_json_escaped_handle_all_control_and_special_chars() {
+        assert_eq!(json_escape("plain/path_123.rpf"), "plain/path_123.rpf");
+        assert_eq!(json_escape("a\"b\\c\nd\re\tf"), "a\\\"b\\\\c\\nd\\re\\tf");
+        assert_eq!(json_escape("utf8/café/日本語.bin"), "utf8/café/日本語.bin");
+
+        let mut all_ctrl = String::new();
+        for b in 0u8..0x20 {
+            all_ctrl.push(b as char);
+        }
+        let escaped = json_escape(&all_ctrl);
+        assert!(escaped.contains("\\u0000"));
+        assert!(escaped.contains("\\u0008"));
+        assert!(escaped.contains("\\t"));
+        assert!(escaped.contains("\\n"));
+        assert!(escaped.contains("\\r"));
+        assert!(escaped.contains("\\u001f"));
+
+        // Verify byte-exact render_bootset_json for empty, single, and escaped multi-entry lists.
+        assert_eq!(render_bootset_json(&[]), "[]\n");
+        let entries = vec![
+            BootsetEntry {
+                path: "a\"quoted\\file.rpf".to_string(),
+                offset: 0,
+                length: 128,
+            },
+            BootsetEntry {
+                path: "z/last.config".to_string(),
+                offset: 0,
+                length: 64,
+            },
+        ];
+        let expected = "[\n  {\"path\": \"a\\\"quoted\\\\file.rpf\", \"offset\": 0, \"length\": 128},\n  {\"path\": \"z/last.config\", \"offset\": 0, \"length\": 64}\n]\n";
+        assert_eq!(render_bootset_json(&entries), expected);
+    }
+
+    #[test]
+    fn normalize_canonical_lookup_path_fast_and_slow_paths_match() {
+        // Fast path returns borrowed slice without allocation.
+        assert!(matches!(
+            normalize_canonical_lookup_path(""),
+            Cow::Borrowed("")
+        ));
+        assert!(matches!(
+            normalize_canonical_lookup_path("a_dir/sub/file.bin"),
+            Cow::Borrowed("a_dir/sub/file.bin")
+        ));
+
+        // Slow path normalizes case, backslashes, repeated slashes, and `.` segments.
+        assert_eq!(
+            normalize_canonical_lookup_path("\\A_Dir//./Sub\\FILE.BIN/").as_ref(),
+            "a_dir/sub/file.bin"
+        );
+        assert_eq!(
+            normalize_canonical_lookup_path("././").as_ref(),
+            ""
+        );
+        assert_eq!(
+            normalize_canonical_lookup_path("Dir/CAFÉ.bin").as_ref(),
+            "dir/café.bin"
+        );
+    }
+
+    #[test]
+    fn parses_multi_directory_large_toc_with_empty_dirs_deterministically() {
+        // Build a synthetic TOC with root + 20 dirs (including an empty dir) + 200 files.
+        let mut names = vec![0u8];
+        let mut add_name = |s: &str| -> u32 {
+            let off = names.len() as u32;
+            names.extend_from_slice(s.as_bytes());
+            names.push(0);
+            off
+        };
+
+        let dir_count = 20u32;
+        let files_per_dir = 10u32;
+        let mut entries: Vec<[u8; 16]> = Vec::new();
+        // Root entry at index 0 -> children 1..=20
+        entries.push(encode_dir_entry(0, 1, dir_count, 0));
+
+        // Reserve indices 1..=20 for subdirectories.
+        let first_file_base = 1 + dir_count;
+        for d in 0..dir_count {
+            let dir_name = add_name(&format!("Dir_{:02}", dir_count - 1 - d));
+            if d == 0 {
+                // Empty directory.
+                entries.push(encode_dir_entry(dir_name, 0, 0, 0));
+            } else {
+                let first_child = first_file_base + (d - 1) * files_per_dir;
+                entries.push(encode_dir_entry(dir_name, first_child, files_per_dir, 0));
+            }
+        }
+
+        let mut file_name_offsets = Vec::new();
+        for d in 1..dir_count {
+            for f in 0..files_per_dir {
+                file_name_offsets.push(add_name(&format!("File_{:02}_{:02}.BIN", d, files_per_dir - 1 - f)));
+            }
+        }
+
+        let total_entries = 1 + dir_count + (dir_count - 1) * files_per_dir;
+        let table_end = RPF9_HEADER_SIZE + (total_entries as usize) * (RPF9_ENTRY_STRIDE as usize) + names.len();
+        let payload = vec![0x5Au8; ((dir_count - 1) * files_per_dir * 4) as usize];
+        for (i, &name_off) in file_name_offsets.iter().enumerate() {
+            let off = (table_end + i * 4) as u32;
+            entries.push(encode_file_entry(name_off, 0, off, 4, 0));
+        }
+
+        let archive = build_synthetic_rpf9_archive(RPF9_MAGIC_LE, &entries, &names, &[], &payload);
+        let toc = parse_rpf_toc(&archive, archive.len() as u64).unwrap();
+
+        assert_eq!(toc.entry_count(), total_entries as usize);
+        let paths = toc.list_paths();
+        assert_eq!(paths.len(), (total_entries - 1) as usize);
+        assert!(paths.windows(2).all(|w| w[0] < w[1]));
+        assert!(toc.list_dir("dir_19").is_empty());
+        assert_eq!(toc.list_dir("dir_18").len(), files_per_dir as usize);
+        assert_eq!(
+            read_rpf_entry_bytes(&archive, toc.get("DIR_18\\FILE_01_00.bin").unwrap()).unwrap(),
+            &[0x5A; 4]
+        );
     }
 }

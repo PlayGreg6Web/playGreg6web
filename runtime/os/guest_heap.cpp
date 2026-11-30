@@ -84,11 +84,15 @@ uint64_t bin_min_size(uint8_t bin) {
 }
 
 uint64_t arena_alloc(VirtualMemoryArena& arena, uint64_t addr, uint64_t size) {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     try {
         return arena.virtual_alloc(addr, size, kMemReserve | kMemCommit, PageProtect::ReadWrite);
     } catch (const std::bad_alloc&) {
         return 0;
     }
+#else
+    return arena.virtual_alloc(addr, size, kMemReserve | kMemCommit, PageProtect::ReadWrite);
+#endif
 }
 
 }  // namespace
@@ -197,28 +201,20 @@ GuestHeap::FreeAddrMap::iterator GuestHeap::erase_free_locked(FreeAddrMap::itera
     return free_by_addr_.erase(it);
 }
 
-std::map<uint64_t, uint64_t>::iterator GuestHeap::find_segment_locked(uint64_t addr) {
-    auto it = segments_.upper_bound(addr);
+std::vector<GuestHeap::Segment>::iterator GuestHeap::find_segment_locked(uint64_t addr) {
+    auto it = std::upper_bound(segments_.begin(), segments_.end(), addr,
+                               [](uint64_t a, const Segment& s) { return a < s.base; });
     if (it == segments_.begin()) {
         return segments_.end();
     }
     --it;
-    return addr < it->first + it->second ? it : segments_.end();
-}
-
-uint64_t GuestHeap::segment_base_locked(uint64_t addr) const {
-    auto it = segments_.upper_bound(addr);
-    if (it == segments_.begin()) {
-        return 0;
-    }
-    --it;
-    return addr < it->first + it->second ? it->first : 0;
+    return addr < it->base + it->size ? it : segments_.end();
 }
 
 void GuestHeap::add_free_locked(uint64_t addr, uint64_t size) {
     auto seg_it = find_segment_locked(addr);
-    const uint64_t seg_base = seg_it != segments_.end() ? seg_it->first : 0;
-    const uint64_t seg_size = seg_it != segments_.end() ? seg_it->second : 0;
+    const uint64_t seg_base = seg_it != segments_.end() ? seg_it->base : 0;
+    const uint64_t seg_size = seg_it != segments_.end() ? seg_it->size : 0;
     const uint64_t seg_end = seg_base + seg_size;
 
     // Bi-directional address coalescing within the same segment (single map lookup).
@@ -355,7 +351,9 @@ bool GuestHeap::grow_locked(uint64_t capacity, uint64_t alignment) {
     if (base == 0) {
         return false;
     }
-    segments_.emplace(base, seg);
+    auto pos = std::lower_bound(segments_.begin(), segments_.end(), base,
+                                [](const Segment& s, uint64_t a) { return s.base < a; });
+    segments_.insert(pos, Segment{base, seg});
     stats_.committed_bytes += seg;
     stats_.active_segments = segments_.size();
     insert_free_locked(base, seg);
@@ -378,7 +376,7 @@ uint64_t GuestHeap::alloc_small_locked(uint64_t size, uint64_t alignment, HeapFa
     block.alignment = alignment;
     block.family = family;
     block.large = false;
-    live_[addr] = block;
+    live_.insert(addr, block);
     return addr;
 }
 
@@ -449,6 +447,8 @@ uint64_t GuestHeap::alloc(uint64_t size,
                 fail_locked(status, HeapStatus::OutOfMemory);
                 return 0;
             }
+            // Zero outside the global heap mutex so other threads are not blocked during memset.
+            lock.unlock();
             if ((flags & kHeapZeroMemory) != 0) {
                 zero(va, size);
             }
@@ -472,7 +472,7 @@ uint64_t GuestHeap::alloc(uint64_t size,
     block.alignment = alignment;
     block.family = family;
     block.large = true;
-    live_[va] = block;
+    live_.insert(va, block);
     stats_.large_live_bytes += size;
     stats_.large_peak_bytes = std::max(stats_.large_peak_bytes, stats_.large_live_bytes);
     stats_.large_live_blocks += 1;
@@ -502,16 +502,14 @@ bool GuestHeap::free(uint64_t va, HeapStatus* status) {
         return true;
     }
     HeapLock lock(*this);
-    auto it = live_.find(va);
-    if (it == live_.end()) {
+    Block block;
+    if (!live_.erase(va, &block)) {
         note_invalid_free(va);
         if (status != nullptr) {
             *status = HeapStatus::InvalidPointer;
         }
         return false;
     }
-    const Block block = it->second;
-    live_.erase(it);
     uncharge_locked(block.size, block.family);
     stats_.total_frees += 1;
     if (block.large) {
@@ -527,7 +525,8 @@ bool GuestHeap::free(uint64_t va, HeapStatus* status) {
 }
 
 // 0 = resized in place, 1 = must move, 2 = soft limit.
-int GuestHeap::resize_in_place_locked(uint64_t va, Block& block, uint64_t size, uint32_t flags) {
+int GuestHeap::resize_in_place_locked(uint64_t va, Block& block, uint64_t size, uint32_t flags,
+                                      uint64_t* zero_va_out, uint64_t* zero_len_out) {
     if (size > block.size && soft_limit_ != 0 &&
         stats_.live_bytes + (size - block.size) > soft_limit_) {
         return 2;
@@ -570,9 +569,11 @@ int GuestHeap::resize_in_place_locked(uint64_t va, Block& block, uint64_t size, 
             }
         } else {
             auto nf = free_by_addr_.find(va + block.extent);
-            if (nf == free_by_addr_.end() ||
-                segment_base_locked(nf->first) != segment_base_locked(va) ||
-                block.extent + nf->second.size < cap) {
+            if (nf == free_by_addr_.end() || block.extent + nf->second.size < cap) {
+                return 1;
+            }
+            auto seg_it = find_segment_locked(va);
+            if (seg_it == segments_.end() || nf->first >= seg_it->base + seg_it->size) {
                 return 1;
             }
             const uint64_t remainder = block.extent + nf->second.size - cap;
@@ -587,7 +588,12 @@ int GuestHeap::resize_in_place_locked(uint64_t va, Block& block, uint64_t size, 
     resize_charge_locked(block, size);
     block.size = size;
     if ((flags & kHeapZeroMemory) != 0 && size > old_size) {
-        zero(va + old_size, size - old_size);
+        if (zero_va_out != nullptr && zero_len_out != nullptr) {
+            *zero_va_out = va + old_size;
+            *zero_len_out = size - old_size;
+        } else {
+            zero(va + old_size, size - old_size);
+        }
     }
     return 0;
 }
@@ -621,29 +627,37 @@ uint64_t GuestHeap::realloc(uint64_t va,
 
     Block old;
     uint64_t new_align = 0;
+    uint64_t zero_va = 0;
+    uint64_t zero_len = 0;
+    bool resized_in_place = false;
     {
         HeapLock lock(*this);
-        auto it = live_.find(va);
-        if (it == live_.end()) {
+        Block* live_block = live_.find(va);
+        if (live_block == nullptr) {
             note_invalid_free(va);
             if (status != nullptr) {
                 *status = HeapStatus::InvalidPointer;
             }
             return 0;
         }
-        old = it->second;
+        old = *live_block;
         new_align = std::max(alignment == 0 ? old.alignment : alignment, kMinAlignment);
         if ((va & (new_align - 1u)) == 0) {
-            const int r = resize_in_place_locked(va, it->second, size, flags);
+            const int r = resize_in_place_locked(va, *live_block, size, flags, &zero_va, &zero_len);
             if (r == 0) {
-                it->second.alignment = std::max(old.alignment, new_align);
-                return va;
-            }
-            if (r == 2) {
+                live_block->alignment = std::max(old.alignment, new_align);
+                resized_in_place = true;
+            } else if (r == 2) {
                 fail_locked(status, HeapStatus::OutOfMemory);
                 return 0;
             }
         }
+    }
+    if (resized_in_place) {
+        if (zero_len != 0) {
+            zero(zero_va, zero_len);
+        }
+        return va;
     }
 
     // Move: allocate, copy outside the lock, free the old block.
@@ -665,8 +679,8 @@ uint64_t GuestHeap::expand(uint64_t va, uint64_t size, HeapStatus* status) {
         *status = HeapStatus::Ok;
     }
     HeapLock lock(*this);
-    auto it = live_.find(va);
-    if (va == 0 || it == live_.end()) {
+    Block* live_block = live_.find(va);
+    if (va == 0 || live_block == nullptr) {
         if (va != 0) {
             note_invalid_free(va);
         }
@@ -679,7 +693,7 @@ uint64_t GuestHeap::expand(uint64_t va, uint64_t size, HeapStatus* status) {
         fail_locked(status, size == 0 ? HeapStatus::InvalidParameter : HeapStatus::OutOfMemory);
         return 0;
     }
-    if (resize_in_place_locked(va, it->second, size, 0) != 0) {
+    if (resize_in_place_locked(va, *live_block, size, 0) != 0) {
         fail_locked(status, HeapStatus::OutOfMemory);
         return 0;
     }
@@ -688,21 +702,21 @@ uint64_t GuestHeap::expand(uint64_t va, uint64_t size, HeapStatus* status) {
 
 uint64_t GuestHeap::usable_size(uint64_t va) const {
     HeapLock lock(*this);
-    auto it = live_.find(va);
-    return it == live_.end() ? kInvalidSize : it->second.size;
+    const Block* live_block = live_.find(va);
+    return live_block == nullptr ? kInvalidSize : live_block->size;
 }
 
 bool GuestHeap::block_info(uint64_t va, HeapBlockInfo* out) const {
     HeapLock lock(*this);
-    auto it = live_.find(va);
-    if (va == 0 || it == live_.end()) {
+    const Block* live_block = live_.find(va);
+    if (va == 0 || live_block == nullptr) {
         return false;
     }
     if (out != nullptr) {
-        out->size = it->second.size;
-        out->alignment = it->second.alignment;
-        out->family = it->second.family;
-        out->large = it->second.large;
+        out->size = live_block->size;
+        out->alignment = live_block->alignment;
+        out->family = live_block->family;
+        out->large = live_block->large;
     }
     return true;
 }
@@ -731,25 +745,29 @@ uint64_t GuestHeap::soft_limit() const {
 uint64_t GuestHeap::reclaim_empty_segments() {
     HeapLock lock(*this);
     uint64_t reclaimed = 0;
-    for (auto it = segments_.begin(); it != segments_.end();) {
-        const uint64_t base = it->first;
-        const uint64_t seg_size = it->second;
+    size_t write_idx = 0;
+    for (size_t i = 0; i < segments_.size(); ++i) {
+        const uint64_t base = segments_[i].base;
+        const uint64_t seg_size = segments_[i].size;
         auto free_it = free_by_addr_.find(base);
         if (free_it != free_by_addr_.end() && free_it->second.size == seg_size) {
             erase_free_locked(free_it);
             if (cached_empty_segment_ == base) {
                 cached_empty_segment_ = 0;
             }
-            it = segments_.erase(it);
             stats_.committed_bytes -= seg_size;
             stats_.segments_reclaimed += 1;
             stats_.reclaimed_bytes += seg_size;
             reclaimed += seg_size;
             arena_.release(base);
         } else {
-            ++it;
+            if (write_idx != i) {
+                segments_[write_idx] = segments_[i];
+            }
+            ++write_idx;
         }
     }
+    segments_.resize(write_idx);
     stats_.active_segments = segments_.size();
     return reclaimed;
 }
@@ -770,14 +788,13 @@ void GuestHeap::abandon() {
 
 void GuestHeap::release_all() {
     HeapLock lock(*this);
-    for (const auto& [va, block] : live_) {
+    live_.for_each([this](uint64_t va, const Block& block) {
         if (block.large) {
             arena_.release(va);
         }
-    }
-    for (const auto& [base, size] : segments_) {
-        (void)size;
-        arena_.release(base);
+    });
+    for (const Segment& seg : segments_) {
+        arena_.release(seg.base);
     }
     live_.clear();
     segments_.clear();

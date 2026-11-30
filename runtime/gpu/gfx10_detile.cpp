@@ -1,6 +1,7 @@
 #include "gpu/gfx10_detile.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstring>
 #include <limits>
@@ -23,43 +24,44 @@ struct SwizzleTraits {
     bool valid = false;
 };
 
-constexpr SwizzleTraits classify_mode(SwizzleMode mode) noexcept {
-    switch (mode) {
-        case SwizzleMode::Linear:
-            return {SwizzleFamily::Linear, 0, false, true};
-        case SwizzleMode::Sw256BS:
-            return {SwizzleFamily::Standard, 8, false, true};
-        case SwizzleMode::Sw256BD:
-            return {SwizzleFamily::Display, 8, false, true};
-        case SwizzleMode::Sw256BR:
-            return {SwizzleFamily::Rotated, 8, false, true};
-        case SwizzleMode::Sw4KBS:
-            return {SwizzleFamily::Standard, 12, false, true};
-        case SwizzleMode::Sw4KBD:
-            return {SwizzleFamily::Display, 12, false, true};
-        case SwizzleMode::Sw4KBR:
-            return {SwizzleFamily::Rotated, 12, false, true};
-        case SwizzleMode::Sw64KBS:
-        case SwizzleMode::SwVarS:
-            return {SwizzleFamily::Standard, 16, false, true};
-        case SwizzleMode::Sw64KBD:
-        case SwizzleMode::SwVarD:
-            return {SwizzleFamily::Display, 16, false, true};
-        case SwizzleMode::Sw64KBR:
-        case SwizzleMode::SwVarR:
-            return {SwizzleFamily::Rotated, 16, false, true};
-        case SwizzleMode::Sw64KBSX:
-        case SwizzleMode::SwVarSX:
-            return {SwizzleFamily::Standard, 16, true, true};
-        case SwizzleMode::Sw64KBDX:
-        case SwizzleMode::SwVarDX:
-            return {SwizzleFamily::Display, 16, true, true};
-        case SwizzleMode::Sw64KBRX:
-        case SwizzleMode::SwVarRX:
-            return {SwizzleFamily::Rotated, 16, true, true};
-        default:
-            return {SwizzleFamily::Linear, 0, false, false};
+constexpr std::array<SwizzleTraits, 32> build_swizzle_traits_table() noexcept {
+    std::array<SwizzleTraits, 32> t{};
+    t[0]  = {SwizzleFamily::Linear, 0, false, true};
+    t[1]  = {SwizzleFamily::Standard, 8, false, true};
+    t[2]  = {SwizzleFamily::Display, 8, false, true};
+    t[3]  = {SwizzleFamily::Rotated, 8, false, true};
+    t[5]  = {SwizzleFamily::Standard, 12, false, true};
+    t[6]  = {SwizzleFamily::Display, 12, false, true};
+    t[7]  = {SwizzleFamily::Rotated, 12, false, true};
+    t[9]  = {SwizzleFamily::Standard, 16, false, true};
+    t[10] = {SwizzleFamily::Display, 16, false, true};
+    t[11] = {SwizzleFamily::Rotated, 16, false, true};
+    t[13] = {SwizzleFamily::Standard, 16, false, true};
+    t[14] = {SwizzleFamily::Display, 16, false, true};
+    t[15] = {SwizzleFamily::Rotated, 16, false, true};
+    t[25] = {SwizzleFamily::Standard, 16, true, true};
+    t[26] = {SwizzleFamily::Display, 16, true, true};
+    t[27] = {SwizzleFamily::Rotated, 16, true, true};
+    t[29] = {SwizzleFamily::Standard, 16, true, true};
+    t[30] = {SwizzleFamily::Display, 16, true, true};
+    t[31] = {SwizzleFamily::Rotated, 16, true, true};
+    return t;
+}
+constexpr auto kSwizzleTraitsTable = build_swizzle_traits_table();
+
+constexpr std::array<SwizzleMode, 32> build_xbox_swizzle_table() noexcept {
+    std::array<SwizzleMode, 32> t{};
+    for (uint32_t i = 0; i < 32u; ++i) {
+        t[i] = kSwizzleTraitsTable[i].valid ? static_cast<SwizzleMode>(i) : SwizzleMode::Unsupported;
     }
+    return t;
+}
+constexpr auto kXboxSwizzleTable = build_xbox_swizzle_table();
+
+constexpr SwizzleTraits classify_mode(SwizzleMode mode) noexcept {
+    const uint32_t idx = static_cast<uint32_t>(mode);
+    return idx < kSwizzleTraitsTable.size() ? kSwizzleTraitsTable[idx]
+                                            : SwizzleTraits{SwizzleFamily::Linear, 0, false, false};
 }
 
 // Convert bytes_per_block in {1, 2, 4, 8, 16} to log2 in [0..4], or 0xFF if invalid.
@@ -73,6 +75,33 @@ constexpr uint32_t bpp_to_log2(uint32_t bytes_per_block) noexcept {
         default: return 0xFFu;
     }
 }
+
+constexpr std::array<FormatGeometry, 128> build_format_geometry_table() noexcept {
+    std::array<FormatGeometry, 128> t{};
+    auto set = [&](std::initializer_list<uint32_t> fmts, FormatGeometry g) {
+        for (uint32_t f : fmts) {
+            t[f] = g;
+        }
+    };
+    // 16 bytes per pixel (128-bit)
+    set({1, 2, 3, 4}, {1, 1, 16, false, true});
+    // 8 bytes per pixel (64-bit)
+    set({9, 10, 11, 12, 13, 14, 15, 16, 17, 18}, {1, 1, 8, false, true});
+    // 4 bytes per pixel (32-bit)
+    set({23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
+         39, 40, 41, 42, 43, 67, 87, 88, 90, 91, 92, 93, 116, 117},
+        {1, 1, 4, false, true});
+    // 2 bytes per pixel (16-bit)
+    set({48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 85, 86, 115}, {1, 1, 2, false, true});
+    // 1 byte per pixel (8-bit)
+    set({60, 61, 62, 63, 64, 65}, {1, 1, 1, false, true});
+    // Block-compressed 4x4, 8 bytes per block (BC1, BC4)
+    set({70, 71, 72, 79, 80, 81}, {4, 4, 8, true, true});
+    // Block-compressed 4x4, 16 bytes per block (BC2, BC3, BC5, BC6H, BC7)
+    set({73, 74, 75, 76, 77, 78, 82, 83, 84, 94, 95, 96, 97, 98, 99}, {4, 4, 16, true, true});
+    return t;
+}
+constexpr auto kFormatGeometryTable = build_format_geometry_table();
 
 // Portable software PDEP: deposits contiguous low bits of `value` into the bit positions set in `mask`.
 constexpr uint32_t deposit_bits(uint32_t value, uint32_t mask) noexcept {
@@ -215,6 +244,10 @@ struct TileShape {
     uint32_t h_log2 = 0;
     uint32_t d_log2 = 0;
     uint32_t blk_size_log2 = 0;
+    uint32_t run_log2 = 0;  // contiguous low-X element run (below XOR bit 8)
+    uint32_t b256w = 0;     // 256B sub-block log2 dimensions
+    uint32_t b256h = 0;
+    uint32_t b256d = 0;
     const BitEq* eq = nullptr;  // _S / _D / S3: addrlib equation (first blk_size_log2 entries)
     uint16_t x_mask = 0;        // _R only (eq == nullptr)
     uint16_t y_mask = 0;
@@ -222,38 +255,104 @@ struct TileShape {
     bool thick_3d = false;
 };
 
-constexpr TileShape compute_tile_shape(SwizzleTraits traits, uint32_t bpp_log2, bool is_3d) noexcept {
+constexpr TileShape compute_tile_shape_slow(SwizzleFamily family, uint32_t blk_size_log2, uint32_t bpp_log2,
+                                            bool is_3d) noexcept {
     TileShape s{};
-    s.blk_size_log2 = traits.blk_size_log2;
-    s.xor_mode = traits.xor_mode;
-    const uint16_t blk_mask = static_cast<uint16_t>((1u << traits.blk_size_log2) - 1u);
+    s.blk_size_log2 = blk_size_log2;
+    const uint16_t blk_mask = static_cast<uint16_t>((1u << blk_size_log2) - 1u);
 
     // addrlib (Gfx10Lib::GetSwizzlePatternInfo): 3D surfaces in 4KB_S / 64KB_S use the thick S3
     // patterns; 256B modes and _D / _R modes stack 2D tiled slices along Z.
-    const bool thick = is_3d && traits.family == SwizzleFamily::Standard && traits.blk_size_log2 >= 12u;
-    if (traits.family == SwizzleFamily::Standard || traits.family == SwizzleFamily::Display) {
+    const bool thick = is_3d && family == SwizzleFamily::Standard && blk_size_log2 >= 12u;
+    if (family == SwizzleFamily::Standard || family == SwizzleFamily::Display) {
         s.eq = thick ? kEqStandard3D[bpp_log2]
-                     : (traits.family == SwizzleFamily::Standard ? kEqStandard[bpp_log2] : kEqDisplay[bpp_log2]);
+                     : (family == SwizzleFamily::Standard ? kEqStandard[bpp_log2] : kEqDisplay[bpp_log2]);
         uint32_t extent[4] = {0, 0, 0, 0};
-        for (uint32_t i = 0; i < traits.blk_size_log2; ++i) {
+        for (uint32_t i = 0; i < blk_size_log2; ++i) {
             const uint32_t axis = s.eq[i] >> 4;
             if (axis != 0) {
-                extent[axis] = std::max(extent[axis], (s.eq[i] & 0xFu) + 1u);
+                const uint32_t bit = (s.eq[i] & 0xFu) + 1u;
+                extent[axis] = std::max(extent[axis], bit);
+                if (i < 8u) {
+                    if (axis == 1u) s.b256w = std::max(s.b256w, bit);
+                    if (axis == 2u) s.b256h = std::max(s.b256h, bit);
+                    if (axis == 3u) s.b256d = std::max(s.b256d, bit);
+                }
             }
         }
         s.w_log2 = extent[1];
         s.h_log2 = extent[2];
         s.d_log2 = extent[3];
         s.thick_3d = thick;
-    } else {
+    } else if (family == SwizzleFamily::Rotated) {
+        constexpr uint32_t kW256[5] = {4, 4, 3, 3, 2};
+        constexpr uint32_t kH256[5] = {4, 3, 3, 2, 2};
         const Masks2D m = kMasks2DRotated[bpp_log2];
         s.x_mask = static_cast<uint16_t>(m.x_bytes_mask & blk_mask);
         s.y_mask = static_cast<uint16_t>(m.y_mask & blk_mask);
         s.w_log2 = static_cast<uint32_t>(std::popcount(s.x_mask)) - bpp_log2;
         s.h_log2 = static_cast<uint32_t>(std::popcount(s.y_mask));
         s.d_log2 = 0;
+        s.b256w = kW256[bpp_log2];
+        s.b256h = kH256[bpp_log2];
+        s.b256d = 0;
         s.thick_3d = false;
     }
+    const uint32_t run_cap = std::min(blk_size_log2, 8u);
+    for (uint32_t bit = bpp_log2; bit < run_cap; ++bit) {
+        const bool x_bit = s.eq != nullptr ? s.eq[bit] == X(s.run_log2) : (s.x_mask & (1u << bit)) != 0u;
+        if (!x_bit) break;
+        ++s.run_log2;
+    }
+    return s;
+}
+
+struct TileShapeLut {
+    TileShape entry[3][3][5][2]{};  // [family - 1][blk_idx (8/12/16)][bpp_log2][is_3d]
+};
+
+constexpr TileShapeLut build_tile_shape_lut() noexcept {
+    TileShapeLut lut{};
+    constexpr SwizzleFamily kFams[3] = {SwizzleFamily::Standard, SwizzleFamily::Display, SwizzleFamily::Rotated};
+    constexpr uint32_t kBlks[3] = {8u, 12u, 16u};
+    for (uint32_t f = 0; f < 3u; ++f) {
+        for (uint32_t b = 0; b < 3u; ++b) {
+            for (uint32_t p = 0; p < 5u; ++p) {
+                for (uint32_t d = 0; d < 2u; ++d) {
+                    lut.entry[f][b][p][d] = compute_tile_shape_slow(kFams[f], kBlks[b], p, d != 0u);
+                }
+            }
+        }
+    }
+    return lut;
+}
+constexpr TileShapeLut kTileShapeLut = build_tile_shape_lut();
+
+constexpr bool verify_tile_shape_lut() noexcept {
+    for (uint32_t f = 0; f < 3u; ++f) {
+        for (uint32_t b = 0; b < 3u; ++b) {
+            for (uint32_t p = 0; p < 5u; ++p) {
+                for (uint32_t d = 0; d < 2u; ++d) {
+                    const TileShape& s = kTileShapeLut.entry[f][b][p][d];
+                    const uint32_t tile_w = 1u << s.w_log2;
+                    const uint32_t tile_h = 1u << s.h_log2;
+                    const uint32_t run_bytes = 1u << (s.run_log2 + p);
+                    if (tile_w > 256u || tile_h > 256u) return false;
+                    if (s.run_log2 > s.w_log2 || (tile_w >> s.run_log2) > 256u) return false;
+                    if (run_bytes != 4u && run_bytes != 8u && run_bytes != 16u && run_bytes != 32u) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+static_assert(verify_tile_shape_lut(), "GFX10 tile shape LUT invariant failed");
+
+constexpr TileShape compute_tile_shape(SwizzleTraits traits, uint32_t bpp_log2, bool is_3d) noexcept {
+    const uint32_t fam_idx = static_cast<uint32_t>(traits.family) - 1u;
+    const uint32_t blk_idx = (traits.blk_size_log2 - 8u) >> 2;
+    TileShape s = kTileShapeLut.entry[fam_idx][blk_idx][bpp_log2][is_3d ? 1u : 0u];
+    s.xor_mode = traits.xor_mode;
     return s;
 }
 
@@ -483,151 +582,284 @@ SubresourcePlan plan_subresource(const TextureLayoutDesc& desc, uint32_t mip) no
     return p;
 }
 
+// One element (or row/slice) copy; the element sizes of the supported formats get a fixed-size
+// copy the compiler inlines instead of a memcpy call per element.
+inline void copy_element(uint8_t* dst, const uint8_t* src, size_t n) noexcept {
+    switch (n) {
+        case 1: std::memcpy(dst, src, 1); break;
+        case 2: std::memcpy(dst, src, 2); break;
+        case 4: std::memcpy(dst, src, 4); break;
+        case 8: std::memcpy(dst, src, 8); break;
+        case 16: std::memcpy(dst, src, 16); break;
+        case 32: std::memcpy(dst, src, 32); break;
+        default: std::memcpy(dst, src, n); break;
+    }
+}
+
+struct TiledCopyParams {
+    TileShape shape{};
+    uint32_t bpp_log2 = 0;
+    uint32_t bpe = 0;
+    uint32_t pipe_bank_xor = 0;
+    uint32_t bx = 0;
+    uint32_t by = 0;
+    uint32_t z0 = 0;
+    uint32_t nz = 0;
+    uint32_t row_pitch = 0;
+    uint32_t tail_x = 0;
+    uint32_t tail_y = 0;
+    bool in_tail = false;
+    uint64_t slice_stride = 0;
+    uint64_t macro_offset = 0;
+    uint32_t tiles_per_row = 0;
+};
+
+// Proves upfront that every tile touched by `tp` lies completely within `surf_size`.
+bool tiled_copy_in_bounds(const TiledCopyParams& tp, size_t surf_size) noexcept {
+    if (tp.bx == 0u || tp.by == 0u || tp.nz == 0u) {
+        return true;
+    }
+    const TileShape& s = tp.shape;
+    const uint64_t tile_bytes = uint64_t{1} << s.blk_size_log2;
+    const uint32_t max_z = tp.z0 + tp.nz - 1u;
+    const uint64_t max_slice = s.thick_3d ? (max_z >> s.d_log2) : max_z;
+    const uint64_t max_blk_index =
+        tp.in_tail ? 0ull
+                   : (uint64_t{(tp.by - 1u) >> s.h_log2} * tp.tiles_per_row + ((tp.bx - 1u) >> s.w_log2));
+    uint64_t max_slice_off = 0, max_blk_off = 0, max_base = 0, max_end = 0;
+    return checked_mul_u64(tp.slice_stride, max_slice, &max_slice_off) &&
+           checked_mul_u64(max_blk_index, tile_bytes, &max_blk_off) &&
+           checked_add_u64(max_slice_off, tp.macro_offset, &max_base) &&
+           checked_add_u64(max_base, max_blk_off, &max_base) &&
+           checked_add_u64(max_base, tile_bytes, &max_end) &&
+           max_end <= surf_size;
+}
+
+template <bool kDetile, uint32_t kRunBytes>
+void run_tiled_copy_fast(const TiledCopyParams& tp,
+                         const uint32_t* x_intra_lut,
+                         const uint32_t* x_run_lut,
+                         const uint32_t* y_intra_lut,
+                         std::conditional_t<kDetile, uint8_t*, const uint8_t*> lin_base,
+                         std::conditional_t<kDetile, const uint8_t*, uint8_t*> surf_base) noexcept {
+    const TileShape& s = tp.shape;
+    const uint32_t tile_w = 1u << s.w_log2;
+    const uint32_t tile_w_mask = tile_w - 1u;
+    const uint32_t tile_h_mask = (1u << s.h_log2) - 1u;
+    const uint32_t run_log2 = s.run_log2;
+    const uint32_t run_elems = 1u << run_log2;
+    const uint32_t run_mask = run_elems - 1u;
+    const uint32_t runs_per_tile = tile_w >> run_log2;
+    const uint32_t full_tiles = tp.bx >> s.w_log2;
+    const uint32_t rem_x = tp.bx & tile_w_mask;
+    const uint32_t full_rem_runs = rem_x >> run_log2;
+    const uint32_t tail_elems = rem_x & run_mask;
+    const size_t tail_bytes = static_cast<size_t>(tail_elems) << tp.bpp_log2;
+    const size_t tile_bytes = size_t{1} << s.blk_size_log2;
+
+    for (uint32_t z = 0; z < tp.nz; ++z) {
+        const uint32_t zz = tp.z0 + z;
+        const uint64_t slice = s.thick_3d ? (zz >> s.d_log2) : zz;
+        uint32_t z_intra = (s.thick_3d && s.eq != nullptr) ? apply_equation(s.eq, s.blk_size_log2, 0u, 0u, zz) : 0u;
+        if (s.xor_mode) {
+            z_intra = apply_gfx10_xor_64k(z_intra, tp.pipe_bank_xor);
+        }
+        const uint64_t slice_base = tp.slice_stride * slice + tp.macro_offset;
+
+        if (!tp.in_tail) {
+            for (uint32_t y = 0; y < tp.by; ++y) {
+                const uint32_t row_intra = y_intra_lut[y & tile_h_mask] ^ z_intra;
+                const uint64_t row_blk =
+                    (static_cast<uint64_t>(y >> s.h_log2) * tp.tiles_per_row) << s.blk_size_log2;
+                auto* tile_ptr = surf_base + static_cast<size_t>(slice_base + row_blk);
+                auto* lin_ptr = lin_base + (static_cast<size_t>(z) * tp.by + y) * tp.row_pitch;
+
+                for (uint32_t tx = 0; tx < full_tiles; ++tx) {
+                    for (uint32_t r = 0; r < runs_per_tile; ++r) {
+                        const uint32_t off = x_run_lut[r] ^ row_intra;
+                        if constexpr (kDetile) {
+                            std::memcpy(lin_ptr, tile_ptr + off, kRunBytes);
+                        } else {
+                            std::memcpy(tile_ptr + off, lin_ptr, kRunBytes);
+                        }
+                        lin_ptr += kRunBytes;
+                    }
+                    tile_ptr += tile_bytes;
+                }
+                if (rem_x != 0u) {
+                    for (uint32_t r = 0; r < full_rem_runs; ++r) {
+                        const uint32_t off = x_run_lut[r] ^ row_intra;
+                        if constexpr (kDetile) {
+                            std::memcpy(lin_ptr, tile_ptr + off, kRunBytes);
+                        } else {
+                            std::memcpy(tile_ptr + off, lin_ptr, kRunBytes);
+                        }
+                        lin_ptr += kRunBytes;
+                    }
+                    if (tail_elems != 0u) {
+                        const uint32_t off = x_run_lut[full_rem_runs] ^ row_intra;
+                        if constexpr (kDetile) {
+                            copy_element(lin_ptr, tile_ptr + off, tail_bytes);
+                        } else {
+                            copy_element(tile_ptr + off, lin_ptr, tail_bytes);
+                        }
+                    }
+                }
+            }
+        } else {
+            auto* tile_ptr = surf_base + static_cast<size_t>(slice_base);
+            for (uint32_t y = 0; y < tp.by; ++y) {
+                const uint32_t row_intra = y_intra_lut[(y + tp.tail_y) & tile_h_mask] ^ z_intra;
+                auto* lin_ptr = lin_base + (static_cast<size_t>(z) * tp.by + y) * tp.row_pitch;
+                for (uint32_t x = 0; x < tp.bx;) {
+                    const uint32_t lx = (x + tp.tail_x) & tile_w_mask;
+                    const uint32_t n = std::min(run_elems - (lx & run_mask), tp.bx - x);
+                    const uint32_t off = x_intra_lut[lx] ^ row_intra;
+                    const size_t copy_bytes = static_cast<size_t>(n) << tp.bpp_log2;
+                    if constexpr (kDetile) {
+                        copy_element(lin_ptr, tile_ptr + off, copy_bytes);
+                    } else {
+                        copy_element(tile_ptr + off, lin_ptr, copy_bytes);
+                    }
+                    lin_ptr += copy_bytes;
+                    x += n;
+                }
+            }
+        }
+    }
+}
+
+// Zero-alloc tiled detile/tile kernel with XOR linearity folding and stack-resident axis LUTs.
+// Returns nullptr on success or an error message if any access falls outside `surf_size`.
+template <bool kDetile>
+const char* run_tiled_copy(const TiledCopyParams& tp,
+                           std::conditional_t<kDetile, uint8_t*, const uint8_t*> lin_base,
+                           std::conditional_t<kDetile, const uint8_t*, uint8_t*> surf_base,
+                           size_t surf_size,
+                           bool dry_run = false) noexcept {
+    if (tp.bx == 0u || tp.by == 0u || tp.nz == 0u) {
+        return nullptr;
+    }
+    const TileShape& s = tp.shape;
+    const uint32_t tile_w = 1u << s.w_log2;
+    const uint32_t tile_h = 1u << s.h_log2;
+    const uint32_t tile_w_mask = tile_w - 1u;
+    const uint32_t tile_h_mask = tile_h - 1u;
+    const uint32_t run_log2 = s.run_log2;
+    const uint32_t run_elems = 1u << run_log2;
+    const uint32_t run_mask = run_elems - 1u;
+    const uint32_t run_bytes = run_elems << tp.bpp_log2;
+
+    // Precompute per-axis intra-tile offsets once on the stack (at most 256 entries each).
+    // Because X, Y, Z address bits are disjoint and apply_gfx10_xor_64k is affine-linear over XOR,
+    // f(x | y | z) ^ seed == f(x) ^ f(y) ^ (f(z) ^ seed) holds bit-for-bit across all 64KB tiles.
+    const bool safe_fast = tiled_copy_in_bounds(tp, surf_size);
+    if (dry_run && safe_fast) {
+        return nullptr;
+    }
+
+    uint32_t x_intra_lut[256];
+    uint32_t x_run_lut[256];
+    uint32_t y_intra_lut[256];
+
+    if (tp.in_tail || !safe_fast) {
+        for (uint32_t lx = 0; lx < tile_w; ++lx) {
+            uint32_t v = s.eq != nullptr ? apply_equation(s.eq, s.blk_size_log2, lx, 0u, 0u)
+                                         : deposit_bits(lx << tp.bpp_log2, s.x_mask);
+            if (s.xor_mode) {
+                v = apply_gfx10_xor_64k(v, 0u);
+            }
+            x_intra_lut[lx] = v;
+        }
+    } else {
+        const uint32_t runs_per_tile = tile_w >> run_log2;
+        for (uint32_t r = 0; r < runs_per_tile; ++r) {
+            const uint32_t lx = r << run_log2;
+            uint32_t v = s.eq != nullptr ? apply_equation(s.eq, s.blk_size_log2, lx, 0u, 0u)
+                                         : deposit_bits(lx << tp.bpp_log2, s.x_mask);
+            if (s.xor_mode) {
+                v = apply_gfx10_xor_64k(v, 0u);
+            }
+            x_run_lut[r] = v;
+        }
+    }
+    for (uint32_t ly = 0; ly < tile_h; ++ly) {
+        uint32_t v = s.eq != nullptr ? apply_equation(s.eq, s.blk_size_log2, 0u, ly, 0u)
+                                     : deposit_bits(ly, s.y_mask);
+        if (s.xor_mode) {
+            v = apply_gfx10_xor_64k(v, 0u);
+        }
+        y_intra_lut[ly] = v;
+    }
+
+    if (safe_fast) {
+        const uint32_t* x_intra_ptr = tp.in_tail ? x_intra_lut : nullptr;
+        const uint32_t* x_run_ptr = tp.in_tail ? nullptr : x_run_lut;
+        switch (run_bytes) {
+            case 4:  run_tiled_copy_fast<kDetile, 4u>(tp, x_intra_ptr, x_run_ptr, y_intra_lut, lin_base, surf_base); break;
+            case 8:  run_tiled_copy_fast<kDetile, 8u>(tp, x_intra_ptr, x_run_ptr, y_intra_lut, lin_base, surf_base); break;
+            case 16: run_tiled_copy_fast<kDetile, 16u>(tp, x_intra_ptr, x_run_ptr, y_intra_lut, lin_base, surf_base); break;
+            case 32: run_tiled_copy_fast<kDetile, 32u>(tp, x_intra_ptr, x_run_ptr, y_intra_lut, lin_base, surf_base); break;
+            default: break;
+        }
+        return nullptr;
+    }
+
+    // Bounds-checked fallback (only reached if the whole-mip upper bound exceeded surf_size).
+    for (uint32_t z = 0; z < tp.nz; ++z) {
+        const uint32_t zz = tp.z0 + z;
+        const uint64_t slice = s.thick_3d ? (zz >> s.d_log2) : zz;
+        uint32_t z_intra = (s.thick_3d && s.eq != nullptr) ? apply_equation(s.eq, s.blk_size_log2, 0u, 0u, zz) : 0u;
+        if (s.xor_mode) {
+            z_intra = apply_gfx10_xor_64k(z_intra, tp.pipe_bank_xor);
+        }
+        const uint64_t slice_base = tp.slice_stride * slice + tp.macro_offset;
+        for (uint32_t y = 0; y < tp.by; ++y) {
+            const uint32_t row_intra = y_intra_lut[(y + tp.tail_y) & tile_h_mask] ^ z_intra;
+            const uint64_t row_blk =
+                tp.in_tail ? 0ull : (static_cast<uint64_t>(y >> s.h_log2) * tp.tiles_per_row) << s.blk_size_log2;
+            const uint64_t row_base = slice_base + row_blk;
+            const size_t lin_row = (static_cast<size_t>(z) * tp.by + y) * tp.row_pitch;
+            for (uint32_t x = 0; x < tp.bx;) {
+                const uint32_t lx = (x + tp.tail_x) & tile_w_mask;
+                const uint32_t n = std::min(run_elems - (lx & run_mask), tp.bx - x);
+                const uint64_t col_blk = tp.in_tail ? 0ull : (static_cast<uint64_t>(x >> s.w_log2) << s.blk_size_log2);
+                const uint64_t addr = row_base + col_blk + (x_intra_lut[lx] ^ row_intra);
+                const size_t copy_bytes = static_cast<size_t>(n) << tp.bpp_log2;
+                if (addr > surf_size || copy_bytes > surf_size - addr) {
+                    return "tiled source offset out of bounds";
+                }
+                if (!dry_run) {
+                    if constexpr (kDetile) {
+                        copy_element(lin_base + lin_row + (static_cast<size_t>(x) << tp.bpp_log2),
+                                     surf_base + static_cast<size_t>(addr), copy_bytes);
+                    } else {
+                        copy_element(surf_base + static_cast<size_t>(addr),
+                                     lin_base + lin_row + (static_cast<size_t>(x) << tp.bpp_log2), copy_bytes);
+                    }
+                }
+                x += n;
+            }
+        }
+    }
+    return nullptr;
+}
+
 }  // namespace
 
 SwizzleMode decode_d3d12_layout(uint32_t d3d12_layout) noexcept {
-    if (d3d12_layout == 0u || d3d12_layout == 1u) {
+    if (d3d12_layout <= 1u) {
         return SwizzleMode::Linear;
     }
     if (d3d12_layout >= 0x100u && d3d12_layout <= 0x11Fu) {
-        switch (d3d12_layout & 0x1Fu) {
-            case 0:  return SwizzleMode::Linear;
-            case 1:  return SwizzleMode::Sw256BS;
-            case 2:  return SwizzleMode::Sw256BD;
-            case 3:  return SwizzleMode::Sw256BR;
-            case 5:  return SwizzleMode::Sw4KBS;
-            case 6:  return SwizzleMode::Sw4KBD;
-            case 7:  return SwizzleMode::Sw4KBR;
-            case 9:  return SwizzleMode::Sw64KBS;
-            case 10: return SwizzleMode::Sw64KBD;
-            case 11: return SwizzleMode::Sw64KBR;
-            case 13: return SwizzleMode::SwVarS;
-            case 14: return SwizzleMode::SwVarD;
-            case 15: return SwizzleMode::SwVarR;
-            case 25: return SwizzleMode::Sw64KBSX;
-            case 26: return SwizzleMode::Sw64KBDX;
-            case 27: return SwizzleMode::Sw64KBRX;
-            case 29: return SwizzleMode::SwVarSX;
-            case 30: return SwizzleMode::SwVarDX;
-            case 31: return SwizzleMode::SwVarRX;
-            default: return SwizzleMode::Unsupported;
-        }
+        return kXboxSwizzleTable[d3d12_layout & 0x1Fu];
     }
     return SwizzleMode::Unsupported;
 }
 
 FormatGeometry format_geometry(uint32_t dxgi_format) noexcept {
-    switch (dxgi_format) {
-        // 16 bytes per pixel (128-bit)
-        case 1:   // DXGI_FORMAT_R32G32B32A32_TYPELESS
-        case 2:   // DXGI_FORMAT_R32G32B32A32_FLOAT
-        case 3:   // DXGI_FORMAT_R32G32B32A32_UINT
-        case 4:   // DXGI_FORMAT_R32G32B32A32_SINT
-            return {1, 1, 16, false, true};
-
-        // 8 bytes per pixel (64-bit)
-        case 9:   // DXGI_FORMAT_R16G16B16A16_TYPELESS
-        case 10:  // DXGI_FORMAT_R16G16B16A16_FLOAT
-        case 11:  // DXGI_FORMAT_R16G16B16A16_UNORM
-        case 12:  // DXGI_FORMAT_R16G16B16A16_UINT
-        case 13:  // DXGI_FORMAT_R16G16B16A16_SNORM
-        case 14:  // DXGI_FORMAT_R16G16B16A16_SINT
-        case 15:  // DXGI_FORMAT_R32G32_TYPELESS
-        case 16:  // DXGI_FORMAT_R32G32_FLOAT
-        case 17:  // DXGI_FORMAT_R32G32_UINT
-        case 18:  // DXGI_FORMAT_R32G32_SINT
-            return {1, 1, 8, false, true};
-
-        // 4 bytes per pixel (32-bit)
-        case 23:  // DXGI_FORMAT_R10G10B10A2_TYPELESS
-        case 24:  // DXGI_FORMAT_R10G10B10A2_UNORM
-        case 25:  // DXGI_FORMAT_R10G10B10A2_UINT
-        case 26:  // DXGI_FORMAT_R11G11B10_FLOAT
-        case 27:  // DXGI_FORMAT_R8G8B8A8_TYPELESS
-        case 28:  // DXGI_FORMAT_R8G8B8A8_UNORM
-        case 29:  // DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-        case 30:  // DXGI_FORMAT_R8G8B8A8_UINT
-        case 31:  // DXGI_FORMAT_R8G8B8A8_SNORM
-        case 32:  // DXGI_FORMAT_R8G8B8A8_SINT
-        case 33:  // DXGI_FORMAT_R16G16_TYPELESS
-        case 34:  // DXGI_FORMAT_R16G16_FLOAT
-        case 35:  // DXGI_FORMAT_R16G16_UNORM
-        case 36:  // DXGI_FORMAT_R16G16_UINT
-        case 37:  // DXGI_FORMAT_R16G16_SNORM
-        case 38:  // DXGI_FORMAT_R16G16_SINT
-        case 39:  // DXGI_FORMAT_R32_TYPELESS
-        case 40:  // DXGI_FORMAT_D32_FLOAT
-        case 41:  // DXGI_FORMAT_R32_FLOAT
-        case 42:  // DXGI_FORMAT_R32_UINT
-        case 43:  // DXGI_FORMAT_R32_SINT
-        case 67:  // DXGI_FORMAT_R9G9B9E5_SHAREDEXP
-        case 87:  // DXGI_FORMAT_B8G8R8A8_UNORM
-        case 88:  // DXGI_FORMAT_B8G8R8X8_UNORM
-        case 90:  // DXGI_FORMAT_B8G8R8A8_TYPELESS
-        case 91:  // DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-        case 92:  // DXGI_FORMAT_B8G8R8X8_TYPELESS
-        case 93:  // DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
-        case 116: // DXGI_FORMAT_R10G10B10_7E3_A2_FLOAT (Xbox HDR)
-        case 117: // DXGI_FORMAT_R10G10B10_6E4_A2_FLOAT (Xbox HDR)
-            return {1, 1, 4, false, true};
-
-        // 2 bytes per pixel (16-bit)
-        case 48:  // DXGI_FORMAT_R8G8_TYPELESS
-        case 49:  // DXGI_FORMAT_R8G8_UNORM
-        case 50:  // DXGI_FORMAT_R8G8_UINT
-        case 51:  // DXGI_FORMAT_R8G8_SNORM
-        case 52:  // DXGI_FORMAT_R8G8_SINT
-        case 53:  // DXGI_FORMAT_R16_TYPELESS
-        case 54:  // DXGI_FORMAT_R16_FLOAT
-        case 55:  // DXGI_FORMAT_D16_UNORM
-        case 56:  // DXGI_FORMAT_R16_UNORM
-        case 57:  // DXGI_FORMAT_R16_UINT
-        case 58:  // DXGI_FORMAT_R16_SNORM
-        case 59:  // DXGI_FORMAT_R16_SINT
-        case 85:  // DXGI_FORMAT_B5G6R5_UNORM
-        case 86:  // DXGI_FORMAT_B5G5R5A1_UNORM
-        case 115: // DXGI_FORMAT_B4G4R4A4_UNORM
-            return {1, 1, 2, false, true};
-
-        // 1 byte per pixel (8-bit)
-        case 60:  // DXGI_FORMAT_R8_TYPELESS
-        case 61:  // DXGI_FORMAT_R8_UNORM
-        case 62:  // DXGI_FORMAT_R8_UINT
-        case 63:  // DXGI_FORMAT_R8_SNORM
-        case 64:  // DXGI_FORMAT_R8_SINT
-        case 65:  // DXGI_FORMAT_A8_UNORM
-            return {1, 1, 1, false, true};
-
-        // Block-compressed 4x4, 8 bytes per block (BC1, BC4)
-        case 70:  // DXGI_FORMAT_BC1_TYPELESS
-        case 71:  // DXGI_FORMAT_BC1_UNORM
-        case 72:  // DXGI_FORMAT_BC1_UNORM_SRGB
-        case 79:  // DXGI_FORMAT_BC4_TYPELESS
-        case 80:  // DXGI_FORMAT_BC4_UNORM
-        case 81:  // DXGI_FORMAT_BC4_SNORM
-            return {4, 4, 8, true, true};
-
-        // Block-compressed 4x4, 16 bytes per block (BC2, BC3, BC5, BC6H, BC7)
-        case 73:  // DXGI_FORMAT_BC2_TYPELESS
-        case 74:  // DXGI_FORMAT_BC2_UNORM
-        case 75:  // DXGI_FORMAT_BC2_UNORM_SRGB
-        case 76:  // DXGI_FORMAT_BC3_TYPELESS
-        case 77:  // DXGI_FORMAT_BC3_UNORM
-        case 78:  // DXGI_FORMAT_BC3_UNORM_SRGB
-        case 82:  // DXGI_FORMAT_BC5_TYPELESS
-        case 83:  // DXGI_FORMAT_BC5_UNORM
-        case 84:  // DXGI_FORMAT_BC5_SNORM
-        case 94:  // DXGI_FORMAT_BC6H_TYPELESS
-        case 95:  // DXGI_FORMAT_BC6H_UF16
-        case 96:  // DXGI_FORMAT_BC6H_SF16
-        case 97:  // DXGI_FORMAT_BC7_TYPELESS
-        case 98:  // DXGI_FORMAT_BC7_UNORM
-        case 99:  // DXGI_FORMAT_BC7_UNORM_SRGB
-            return {4, 4, 16, true, true};
-
-        default:
-            return {0, 0, 0, false, false};
-    }
+    return dxgi_format < kFormatGeometryTable.size() ? kFormatGeometryTable[dxgi_format]
+                                                     : FormatGeometry{0, 0, 0, false, false};
 }
 
 bool is_swizzle_supported(SwizzleMode mode) noexcept {
@@ -706,23 +938,24 @@ DetileResult detile_subresource(const TextureLayoutDesc& desc, uint32_t mip, con
             }
         }
     } else {
-        const uint32_t bpp = plan.fmt.bytes_per_block;
-        const size_t dst_slice_bytes = static_cast<size_t>(plan.linear_row_pitch) * plan.blocks_y;
-        for (uint32_t bz = 0; bz < plan.slices; ++bz) {
-            uint8_t* dst_slice = linear_out.data() + static_cast<size_t>(bz) * dst_slice_bytes;
-            for (uint32_t by = 0; by < plan.blocks_y; ++by) {
-                uint8_t* dst_row = dst_slice + static_cast<size_t>(by) * plan.linear_row_pitch;
-                for (uint32_t bx = 0; bx < plan.blocks_x; ++bx) {
-                    const size_t src_off = tiled_byte_offset_shape(plan.tile_shape, plan.bpp_log2, bx, by, bz,
-                                                                   plan.tiles_x, plan.tiles_y, plan.pipe_bank_xor);
-                    if (src_off > src_bytes || bpp > src_bytes - src_off) {
-                        linear_out.clear();
-                        res.error = "tiled source offset out of bounds";
-                        return res;
-                    }
-                    std::memcpy(dst_row + static_cast<size_t>(bx) * bpp, src + src_off, bpp);
-                }
-            }
+        TiledCopyParams tp{};
+        tp.shape = plan.tile_shape;
+        tp.bpp_log2 = plan.bpp_log2;
+        tp.bpe = plan.fmt.bytes_per_block;
+        tp.pipe_bank_xor = plan.pipe_bank_xor;
+        tp.bx = plan.blocks_x;
+        tp.by = plan.blocks_y;
+        tp.z0 = 0u;
+        tp.nz = plan.slices;
+        tp.row_pitch = plan.linear_row_pitch;
+        tp.tiles_per_row = plan.tiles_x;
+        tp.slice_stride =
+            (static_cast<uint64_t>(plan.tiles_x) * static_cast<uint64_t>(plan.tiles_y)) << plan.tile_shape.blk_size_log2;
+        const char* err = run_tiled_copy<true>(tp, linear_out.data(), src, src_bytes);
+        if (err != nullptr) {
+            linear_out.clear();
+            res.error = err;
+            return res;
         }
     }
 
@@ -765,22 +998,22 @@ bool tile_subresource_for_test(const TextureLayoutDesc& desc, uint32_t mip, cons
             }
         }
     } else {
-        const uint32_t bpp = plan.fmt.bytes_per_block;
-        const size_t src_slice_bytes = static_cast<size_t>(plan.linear_row_pitch) * plan.blocks_y;
-        for (uint32_t bz = 0; bz < plan.slices; ++bz) {
-            const uint8_t* src_slice = linear_src + static_cast<size_t>(bz) * src_slice_bytes;
-            for (uint32_t by = 0; by < plan.blocks_y; ++by) {
-                const uint8_t* src_row = src_slice + static_cast<size_t>(by) * plan.linear_row_pitch;
-                for (uint32_t bx = 0; bx < plan.blocks_x; ++bx) {
-                    const size_t dst_off = tiled_byte_offset_shape(plan.tile_shape, plan.bpp_log2, bx, by, bz,
-                                                                   plan.tiles_x, plan.tiles_y, plan.pipe_bank_xor);
-                    if (dst_off > tiled_out.size() || bpp > tiled_out.size() - dst_off) {
-                        tiled_out.clear();
-                        return false;
-                    }
-                    std::memcpy(tiled_out.data() + dst_off, src_row + static_cast<size_t>(bx) * bpp, bpp);
-                }
-            }
+        TiledCopyParams tp{};
+        tp.shape = plan.tile_shape;
+        tp.bpp_log2 = plan.bpp_log2;
+        tp.bpe = plan.fmt.bytes_per_block;
+        tp.pipe_bank_xor = plan.pipe_bank_xor;
+        tp.bx = plan.blocks_x;
+        tp.by = plan.blocks_y;
+        tp.z0 = 0u;
+        tp.nz = plan.slices;
+        tp.row_pitch = plan.linear_row_pitch;
+        tp.tiles_per_row = plan.tiles_x;
+        tp.slice_stride =
+            (static_cast<uint64_t>(plan.tiles_x) * static_cast<uint64_t>(plan.tiles_y)) << plan.tile_shape.blk_size_log2;
+        if (run_tiled_copy<false>(tp, linear_src, tiled_out.data(), tiled_out.size()) != nullptr) {
+            tiled_out.clear();
+            return false;
         }
     }
 
@@ -1017,10 +1250,7 @@ ChainLayout build_chain(const TextureLayoutDesc& desc) noexcept {
             c.size_bytes[i] = size_b;
             mip_slice_size[i] = mss;
         }
-        uint32_t b256d = 0;
-        for (uint32_t i = 0; i < 8u && c.shape.eq != nullptr; ++i) {
-            if ((c.shape.eq[i] >> 4) == 3u) b256d = std::max(b256d, (c.shape.eq[i] & 0xFu) + 1u);
-        }
+        const uint32_t b256d = c.shape.b256d;
         uint32_t tail_depth_blocks = 1;
         uint64_t macro = 0;
         uint64_t offset = 0;
@@ -1053,19 +1283,8 @@ ChainLayout build_chain(const TextureLayoutDesc& desc) noexcept {
             }
         }
         // Tail mips: placed by coordinate inside the block (Gfx10Lib::ComputeSurfaceInfoMacroTiled).
-        uint32_t b256w = 0, b256h = 0;
-        for (uint32_t i = 0; i < 8u && c.shape.eq != nullptr; ++i) {
-            const uint32_t axis = c.shape.eq[i] >> 4;
-            const uint32_t bit = (c.shape.eq[i] & 0xFu) + 1u;
-            if (axis == 1u) b256w = std::max(b256w, bit);
-            if (axis == 2u) b256h = std::max(b256h, bit);
-        }
-        if (c.shape.eq == nullptr) {
-            constexpr uint32_t kW256[5] = {4, 4, 3, 3, 2};
-            constexpr uint32_t kH256[5] = {4, 3, 3, 2, 2};
-            b256w = kW256[c.bpp_log2];
-            b256h = kH256[c.bpp_log2];
-        }
+        const uint32_t b256w = c.shape.b256w;
+        const uint32_t b256h = c.shape.b256h;
         for (uint32_t i = first_tail; i < c.mips; ++i) {
             const uint32_t m = max_mips_in_tail - 1u - (i - first_tail);
             const uint32_t off = m > 6u ? (16u << m) : (m << 8);
@@ -1124,8 +1343,9 @@ uint64_t chain_address(const ChainLayout& c, uint32_t mip, uint32_t x, uint32_t 
     if (s.xor_mode) {
         intra = apply_gfx10_xor_64k(intra, c.pipe_bank_xor);
     }
-    const uint64_t slice = s.thick_3d ? z / c.bd : z;
-    const uint64_t blk_index = c.in_tail[mip] ? 0u : uint64_t{y / c.bh} * (c.pitch[mip] / c.bw) + x / c.bw;
+    const uint64_t slice = s.thick_3d ? (z >> s.d_log2) : z;
+    const uint64_t blk_index =
+        c.in_tail[mip] ? 0u : uint64_t{y >> s.h_log2} * (c.pitch[mip] >> s.w_log2) + (x >> s.w_log2);
     return c.slice_stride * slice + c.macro_offset[mip] + (blk_index << s.blk_size_log2) + intra;
 }
 
@@ -1330,106 +1550,63 @@ const char* prepare_surface_mip(const TextureLayoutDesc& desc, uint32_t mip, uin
     return nullptr;
 }
 
-// Shared walk for the surface detile/tile functions: calls fn(linear_offset, surface_offset,
-// bytes) for mip `mip` of a prepared surface walk. Console-linear surfaces (layout 0x100) copy
-// whole slices or rows instead of walking per element; tiled surfaces use the per-axis split of
-// chain_address so column/row contributions are computed once per column/row.
-template <typename Fn>
-const char* walk_surface_mip(const PreparedSurfaceMip& p, uint32_t mip, size_t surface_size, Fn&& fn) {
+// Shared zero-alloc copy for the surface detile/tile functions. Console-linear surfaces (layout
+// 0x100) copy whole slices or rows; tiled surfaces delegate to run_tiled_copy with stack-resident
+// axis LUTs, XOR linearity folding, and compile-time-sized run copies.
+template <bool kDetile>
+const char* copy_surface_mip(const PreparedSurfaceMip& p, uint32_t mip, size_t surface_size,
+                             std::conditional_t<kDetile, uint8_t*, const uint8_t*> lin_base,
+                             std::conditional_t<kDetile, const uint8_t*, uint8_t*> surf_base,
+                             bool dry_run = false) noexcept {
     const ChainLayout& c = p.c;
     if (c.linear) {
-        const uint64_t src_row_pitch = uint64_t{c.pitch[mip]} * p.bpe;
-        const size_t copy_row_bytes = p.row_pitch;
-        if (p.by == 0u || copy_row_bytes == 0u) {
+        if (dry_run || p.by == 0u || p.row_pitch == 0u) {
             return nullptr;
         }
-        const size_t slice_linear_bytes = size_t{p.by} * copy_row_bytes;
+        const uint64_t src_row_pitch = uint64_t{c.pitch[mip]} * p.bpe;
+        const size_t copy_row_bytes = p.row_pitch;
+        const size_t slice_linear_bytes = static_cast<size_t>(p.by) * copy_row_bytes;
         for (uint32_t z = 0; z < p.nz; ++z) {
             const uint64_t slice_base = c.slice_stride * (uint64_t{p.z0} + z) + c.offset[mip];
             if (src_row_pitch == copy_row_bytes) {
-                fn(size_t{z} * slice_linear_bytes, static_cast<size_t>(slice_base), slice_linear_bytes);
+                if constexpr (kDetile) {
+                    std::memcpy(lin_base + static_cast<size_t>(z) * slice_linear_bytes,
+                                surf_base + static_cast<size_t>(slice_base), slice_linear_bytes);
+                } else {
+                    std::memcpy(surf_base + static_cast<size_t>(slice_base),
+                                lin_base + static_cast<size_t>(z) * slice_linear_bytes, slice_linear_bytes);
+                }
             } else {
                 for (uint32_t y = 0; y < p.by; ++y) {
-                    fn((size_t{z} * p.by + y) * copy_row_bytes,
-                       static_cast<size_t>(slice_base + uint64_t{y} * src_row_pitch), copy_row_bytes);
+                    const size_t lin_off = (static_cast<size_t>(z) * p.by + y) * copy_row_bytes;
+                    const size_t surf_off = static_cast<size_t>(slice_base + uint64_t{y} * src_row_pitch);
+                    if constexpr (kDetile) {
+                        std::memcpy(lin_base + lin_off, surf_base + surf_off, copy_row_bytes);
+                    } else {
+                        std::memcpy(surf_base + surf_off, lin_base + lin_off, copy_row_bytes);
+                    }
                 }
             }
         }
         return nullptr;
     }
-    // chain_address, split by axis: every bit of the block equation (or _R mask) takes one
-    // coordinate bit, so the x part of the block-local address and of the block index is computed
-    // once per column and the y / z part once per row; the XOR swizzle is applied to their union
-    // per element as chain_address applies it. Same addresses, without the per-element equation.
-    const TileShape& s = c.shape;
-    // Consecutive low X bits name a contiguous byte run. Stop below the pipe XOR bits
-    // [8..15], so XOR changes only the run's base, never its byte order. Tail X offsets
-    // and partial rows below split runs at their natural alignment boundaries.
-    uint32_t run_log2 = 0;
-    for (uint32_t bit = c.bpp_log2; bit < std::min(s.blk_size_log2, 8u); ++bit) {
-        const bool x_bit = s.eq != nullptr ? s.eq[bit] == X(run_log2)
-                                           : (s.x_mask & (1u << bit)) != 0;
-        if (!x_bit) break;
-        ++run_log2;
-    }
-    const uint32_t run_elements = 1u << run_log2;
-    std::vector<uint32_t> col_intra(p.bx);
-    std::vector<uint64_t> col_block(p.bx);
-    for (uint32_t x = 0; x < p.bx; ++x) {
-        const uint32_t tx = x + c.tail_x[mip];
-        col_intra[x] = s.eq != nullptr ? apply_equation(s.eq, s.blk_size_log2, tx, 0u, 0u)
-                                       : deposit_bits((tx & (c.bw - 1u)) << c.bpp_log2, s.x_mask);
-        col_block[x] = c.in_tail[mip] ? 0u : uint64_t{x / c.bw} << s.blk_size_log2;
-    }
-    for (uint32_t z = 0; z < p.nz; ++z) {
-        const uint32_t zz = p.z0 + z;
-        for (uint32_t y = 0; y < p.by; ++y) {
-            const size_t lin_row = (size_t{z} * p.by + y) * p.row_pitch;
-            const uint32_t ty = y + c.tail_y[mip];
-            const uint32_t row_intra = s.eq != nullptr
-                                           ? apply_equation(s.eq, s.blk_size_log2, 0u, ty, s.thick_3d ? zz : 0u)
-                                           : deposit_bits(ty & (c.bh - 1u), s.y_mask);
-            const uint64_t slice = s.thick_3d ? zz / c.bd : zz;
-            const uint64_t row_block =
-                c.in_tail[mip] ? 0u : (uint64_t{y / c.bh} * (c.pitch[mip] / c.bw)) << s.blk_size_log2;
-            const uint64_t row = c.slice_stride * slice + c.macro_offset[mip] + row_block;
-            auto copy_run = [&](uint32_t x, size_t copy_bytes) {
-                uint32_t intra = col_intra[x] | row_intra;
-                if (s.xor_mode) intra = apply_gfx10_xor_64k(intra, c.pipe_bank_xor);
-                const uint64_t addr = row + col_block[x] + intra;
-                if (addr > surface_size || copy_bytes > surface_size - addr) return false;
-                fn(lin_row + size_t{x} * p.bpe, static_cast<size_t>(addr), copy_bytes);
-                return true;
-            };
-            if (run_elements == 1u) {
-                // Keep the scalar walk for equations with no contiguous X bits (e.g. 16B _S).
-                for (uint32_t x = 0; x < p.bx; ++x) {
-                    if (!copy_run(x, p.bpe)) return "tiled source offset out of bounds";
-                }
-            } else {
-                for (uint32_t x = 0; x < p.bx;) {
-                    const uint32_t n = std::min(run_elements - ((x + c.tail_x[mip]) & (run_elements - 1u)), p.bx - x);
-                    if (!copy_run(x, size_t{n} * p.bpe)) return "tiled source offset out of bounds";
-                    x += n;
-                }
-            }
-        }
-    }
-    return nullptr;
-}
-
-// One element (or row/slice) copy; the element sizes of the supported formats get a fixed-size
-// copy the compiler inlines instead of a memcpy call per element.
-inline void copy_element(uint8_t* dst, const uint8_t* src, size_t n) noexcept {
-    switch (n) {
-        case 1: std::memcpy(dst, src, 1); break;
-        case 2: std::memcpy(dst, src, 2); break;
-        case 4: std::memcpy(dst, src, 4); break;
-        case 8: std::memcpy(dst, src, 8); break;
-        case 16: std::memcpy(dst, src, 16); break;
-        case 32: std::memcpy(dst, src, 32); break;
-        default: std::memcpy(dst, src, n); break;
-    }
+    TiledCopyParams tp{};
+    tp.shape = c.shape;
+    tp.bpp_log2 = c.bpp_log2;
+    tp.bpe = p.bpe;
+    tp.pipe_bank_xor = c.pipe_bank_xor;
+    tp.bx = p.bx;
+    tp.by = p.by;
+    tp.z0 = p.z0;
+    tp.nz = p.nz;
+    tp.row_pitch = p.row_pitch;
+    tp.tail_x = c.tail_x[mip];
+    tp.tail_y = c.tail_y[mip];
+    tp.in_tail = c.in_tail[mip];
+    tp.slice_stride = c.slice_stride;
+    tp.macro_offset = c.macro_offset[mip];
+    tp.tiles_per_row = c.in_tail[mip] ? 0u : (c.pitch[mip] >> c.shape.w_log2);
+    return run_tiled_copy<kDetile>(tp, lin_base, surf_base, surface_size, dry_run);
 }
 
 // Linear layouts: mip 0 at the base. Array slices only where every candidate linear rule gives
@@ -1464,31 +1641,39 @@ DetileResult detile_linear(const TextureLayoutDesc& desc, uint32_t mip, uint32_t
     const size_t stride = plan.tiled_total_bytes;
     const uint32_t first = all ? 0u : array_slice;
     const uint32_t count = all ? layers : 1u;
-    std::vector<uint8_t> one;
-    for (uint32_t s = first; s < first + count; ++s) {
-        uint64_t off64 = 0;
-        if (!checked_mul_u64(stride, s, &off64) || surface == nullptr || off64 > surface_size) {
-            linear_out.clear();
-            res = DetileResult{};
-            res.error = "source buffer truncated for surface footprint";
-            return res;
-        }
-        const size_t off = static_cast<size_t>(off64);
-        res = detile_subresource(desc, 0u, surface + off, surface_size - off, one);
-        if (!res.ok) {
-            linear_out.clear();
-            return res;
-        }
-        linear_out.insert(linear_out.end(), one.begin(), one.end());
-    }
     uint64_t consumed64 = 0;
     if (!checked_mul_u64(stride, uint64_t{first} + count, &consumed64) ||
         consumed64 > std::numeric_limits<size_t>::max()) {
-        linear_out.clear();
-        res = DetileResult{};
         res.error = "linear source footprint overflow";
         return res;
     }
+    if (surface == nullptr || consumed64 > surface_size) {
+        res.error = "source buffer truncated for surface footprint";
+        return res;
+    }
+    uint64_t total_out64 = 0;
+    if (!checked_mul_u64(plan.linear_total_bytes, count, &total_out64) ||
+        total_out64 > std::numeric_limits<size_t>::max()) {
+        res.error = "linear output size overflow";
+        return res;
+    }
+    linear_out.resize(static_cast<size_t>(total_out64));
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t* src_slice = surface + static_cast<size_t>(stride) * (first + i);
+        uint8_t* dst_slice = linear_out.data() + static_cast<size_t>(plan.linear_total_bytes) * i;
+        if (plan.src_row_pitch == plan.linear_row_pitch) {
+            std::memcpy(dst_slice, src_slice, plan.linear_total_bytes);
+        } else {
+            for (uint32_t by = 0; by < plan.blocks_y; ++by) {
+                std::memcpy(dst_slice + static_cast<size_t>(by) * plan.linear_row_pitch,
+                            src_slice + static_cast<size_t>(by) * plan.src_row_pitch,
+                            plan.linear_row_pitch);
+            }
+        }
+    }
+    res.ok = true;
+    res.row_pitch_bytes = plan.linear_row_pitch;
+    res.rows = plan.blocks_y;
     res.slices = count;
     res.tiled_bytes_consumed = static_cast<size_t>(consumed64);
     return res;
@@ -1515,9 +1700,7 @@ DetileResult detile_surface_impl(const TextureLayoutDesc& desc, uint32_t mip, ui
     // One walk validates and copies (console-linear bounds are already checked per slice in
     // prepare_surface_mip; on a tiled out-of-bounds element, partial output is dropped).
     linear_out.resize(p.linear_size);
-    uint8_t* const out = linear_out.data();
-    err = walk_surface_mip(p, mip, surface_size,
-                           [&](size_t lin, size_t src, size_t n) { copy_element(out + lin, surface + src, n); });
+    err = copy_surface_mip<true>(p, mip, surface_size, linear_out.data(), surface);
     if (err != nullptr) {
         linear_out.clear();
         res.error = err;
@@ -1542,13 +1725,13 @@ bool tile_surface_impl(const TextureLayoutDesc& desc, uint32_t mip, uint32_t arr
         return false;
     }
     if (!p.c.linear) {
-        err = walk_surface_mip(p, mip, surface_size, [](size_t, size_t, size_t) {});
+        // O(1) when tiled_copy_in_bounds proves the whole mip fits; otherwise dry-runs before mutating.
+        err = copy_surface_mip<false>(p, mip, surface_size, linear_src, surface, /*dry_run=*/true);
         if (err != nullptr) {
             return false;
         }
     }
-    walk_surface_mip(p, mip, surface_size,
-                     [&](size_t lin, size_t dst, size_t n) { copy_element(surface + dst, linear_src + lin, n); });
+    copy_surface_mip<false>(p, mip, surface_size, linear_src, surface, /*dry_run=*/false);
     return true;
 }
 

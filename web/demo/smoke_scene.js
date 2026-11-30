@@ -300,87 +300,117 @@ function finiteOr(value, fallback) {
 
 /**
  * Binary packet encoder matching runtime/abi/playgta6_abi.h opcodes 0..21.
+ * Writes directly into a single growable ArrayBuffer to avoid per-packet
+ * ArrayBuffer/DataView/Uint8Array allocations during 60 FPS frame generation.
  */
 export class SmokeCommandBuilder {
-  constructor() {
-    this._chunks = [];
-    this._byteLength = 0;
+  constructor(initialCapacity = 512) {
+    const cap =
+      Number.isInteger(initialCapacity) && initialCapacity >= 64 ? initialCapacity : 512;
+    this._buf = new ArrayBuffer(cap);
+    this._u8 = new Uint8Array(this._buf);
+    this._view = new DataView(this._buf);
+    this._offset = 0;
+    this._packetCount = 0;
   }
 
   get byteLength() {
-    return this._byteLength;
+    return this._offset;
   }
 
   get packetCount() {
-    return this._chunks.length;
+    return this._packetCount;
   }
 
   reset() {
-    this._chunks = [];
-    this._byteLength = 0;
+    this._offset = 0;
+    this._packetCount = 0;
     return this;
+  }
+
+  _ensureCapacity(extraBytes) {
+    const needed = this._offset + extraBytes;
+    if (needed <= this._buf.byteLength) {
+      return;
+    }
+    let nextCap = this._buf.byteLength || 512;
+    while (nextCap < needed) {
+      nextCap *= 2;
+    }
+    const nextBuf = new ArrayBuffer(nextCap);
+    const nextU8 = new Uint8Array(nextBuf);
+    if (this._offset > 0) {
+      nextU8.set(this._u8.subarray(0, this._offset), 0);
+    }
+    this._buf = nextBuf;
+    this._u8 = nextU8;
+    this._view = new DataView(nextBuf);
+  }
+
+  _beginPacket(opcode, payloadLen, flags = 0) {
+    this._ensureCapacity(8 + payloadLen);
+    const off = this._offset;
+    this._view.setUint16(off, opcode, true);
+    this._view.setUint16(off + 2, flags, true);
+    this._view.setUint32(off + 4, payloadLen, true);
+    const payloadOffset = off + 8;
+    this._offset = payloadOffset + payloadLen;
+    this._packetCount += 1;
+    return payloadOffset;
   }
 
   _pushPacket(opcode, payloadBytes, flags = 0) {
     const payloadLen = payloadBytes ? payloadBytes.byteLength : 0;
-    const buf = new ArrayBuffer(8 + payloadLen);
-    const view = new DataView(buf);
-    view.setUint16(0, opcode, true);
-    view.setUint16(2, flags, true);
-    view.setUint32(4, payloadLen, true);
+    const payloadOffset = this._beginPacket(opcode, payloadLen, flags);
     if (payloadLen > 0) {
-      new Uint8Array(buf, 8).set(payloadBytes);
+      this._u8.set(payloadBytes, payloadOffset);
     }
-    const packet = new Uint8Array(buf);
-    this._chunks.push(packet);
-    this._byteLength += packet.byteLength;
     return this;
   }
 
   // Opcode 0: Nop (0 bytes)
   nop(flags = 0) {
-    return this._pushPacket(GPU_OPCODES.NOP, null, flags);
+    this._beginPacket(GPU_OPCODES.NOP, 0, flags);
+    return this;
   }
 
   // Opcode 1: BeginFrame (0 bytes)
   beginFrame(flags = 0) {
-    return this._pushPacket(GPU_OPCODES.BEGIN_FRAME, null, flags);
+    this._beginPacket(GPU_OPCODES.BEGIN_FRAME, 0, flags);
+    return this;
   }
 
   // Opcode 2: ClearColor (16 bytes: f32 r, g, b, a)
   clearColor(r, g, b, a = 1.0) {
-    const buf = new ArrayBuffer(16);
-    const view = new DataView(buf);
-    view.setFloat32(0, r, true);
-    view.setFloat32(4, g, true);
-    view.setFloat32(8, b, true);
-    view.setFloat32(12, a, true);
-    return this._pushPacket(GPU_OPCODES.CLEAR_COLOR, new Uint8Array(buf));
+    const off = this._beginPacket(GPU_OPCODES.CLEAR_COLOR, 16);
+    this._view.setFloat32(off, r, true);
+    this._view.setFloat32(off + 4, g, true);
+    this._view.setFloat32(off + 8, b, true);
+    this._view.setFloat32(off + 12, a, true);
+    return this;
   }
 
   // Opcode 3: CreateBuffer (16 bytes: u32 id, u32 usage_flags, u64 byte_size)
   createBuffer(id, usageFlags, byteSize) {
-    const buf = new ArrayBuffer(16);
-    const view = new DataView(buf);
-    view.setUint32(0, id, true);
-    view.setUint32(4, usageFlags, true);
-    view.setBigUint64(8, toBigUint64(byteSize), true);
-    return this._pushPacket(GPU_OPCODES.CREATE_BUFFER, new Uint8Array(buf));
+    const off = this._beginPacket(GPU_OPCODES.CREATE_BUFFER, 16);
+    this._view.setUint32(off, id, true);
+    this._view.setUint32(off + 4, usageFlags, true);
+    this._view.setBigUint64(off + 8, toBigUint64(byteSize), true);
+    return this;
   }
 
   // Opcode 4: WriteBuffer (16 + data_len bytes)
   writeBuffer(id, dstOffset, data) {
     const src = toUint8Array(data, 'writeBuffer data');
-    const buf = new ArrayBuffer(16 + src.byteLength);
-    const view = new DataView(buf);
-    view.setUint32(0, id, true);
-    view.setUint32(4, dstOffset, true);
-    view.setUint32(8, src.byteLength, true);
-    view.setUint32(12, 0, true);
+    const off = this._beginPacket(GPU_OPCODES.WRITE_BUFFER, 16 + src.byteLength);
+    this._view.setUint32(off, id, true);
+    this._view.setUint32(off + 4, dstOffset, true);
+    this._view.setUint32(off + 8, src.byteLength, true);
+    this._view.setUint32(off + 12, 0, true);
     if (src.byteLength > 0) {
-      new Uint8Array(buf, 16).set(src);
+      this._u8.set(src, off + 16);
     }
-    return this._pushPacket(GPU_OPCODES.WRITE_BUFFER, new Uint8Array(buf));
+    return this;
   }
 
   // Opcode 5: CreateShaderModule (16 + code_len bytes)
@@ -389,32 +419,31 @@ export class SmokeCommandBuilder {
       typeof wgslCode === 'string'
         ? textEncoder.encode(wgslCode)
         : toUint8Array(wgslCode, 'createShaderModule wgslCode');
-    const buf = new ArrayBuffer(16 + encoded.byteLength);
-    const view = new DataView(buf);
-    view.setUint32(0, id, true);
-    view.setUint32(4, stage, true);
-    view.setUint32(8, encoded.byteLength, true);
-    view.setUint32(12, 0, true);
+    const off = this._beginPacket(GPU_OPCODES.CREATE_SHADER_MODULE, 16 + encoded.byteLength);
+    this._view.setUint32(off, id, true);
+    this._view.setUint32(off + 4, stage, true);
+    this._view.setUint32(off + 8, encoded.byteLength, true);
+    this._view.setUint32(off + 12, 0, true);
     if (encoded.byteLength > 0) {
-      new Uint8Array(buf, 16).set(encoded);
+      this._u8.set(encoded, off + 16);
     }
-    return this._pushPacket(GPU_OPCODES.CREATE_SHADER_MODULE, new Uint8Array(buf));
+    return this;
   }
 
   // Opcode 6: Draw (16 bytes: u32 vertex_count, instance_count, first_vertex, first_instance)
   draw(vertexCount, instanceCount = 1, firstVertex = 0, firstInstance = 0) {
-    const buf = new ArrayBuffer(16);
-    const view = new DataView(buf);
-    view.setUint32(0, vertexCount, true);
-    view.setUint32(4, instanceCount, true);
-    view.setUint32(8, firstVertex, true);
-    view.setUint32(12, firstInstance, true);
-    return this._pushPacket(GPU_OPCODES.DRAW, new Uint8Array(buf));
+    const off = this._beginPacket(GPU_OPCODES.DRAW, 16);
+    this._view.setUint32(off, vertexCount, true);
+    this._view.setUint32(off + 4, instanceCount, true);
+    this._view.setUint32(off + 8, firstVertex, true);
+    this._view.setUint32(off + 12, firstInstance, true);
+    return this;
   }
 
   // Opcode 7: Present (0 bytes)
   present(flags = 0) {
-    return this._pushPacket(GPU_OPCODES.PRESENT, null, flags);
+    this._beginPacket(GPU_OPCODES.PRESENT, 0, flags);
+    return this;
   }
 
   // Opcode 8: CreateRenderPipeline (24 bytes)
@@ -426,39 +455,37 @@ export class SmokeCommandBuilder {
     topology = GPU_PRIMITIVE_TOPOLOGY.TRIANGLE_LIST,
     flags = 0
   ) {
-    const buf = new ArrayBuffer(24);
-    const view = new DataView(buf);
-    view.setUint32(0, id, true);
-    view.setUint32(4, vsShaderId, true);
-    view.setUint32(8, fsShaderId, true);
-    view.setUint32(12, vertexStride, true);
-    view.setUint32(16, topology, true);
-    view.setUint32(20, flags, true);
-    return this._pushPacket(GPU_OPCODES.CREATE_RENDER_PIPELINE, new Uint8Array(buf));
+    const off = this._beginPacket(GPU_OPCODES.CREATE_RENDER_PIPELINE, 24);
+    this._view.setUint32(off, id, true);
+    this._view.setUint32(off + 4, vsShaderId, true);
+    this._view.setUint32(off + 8, fsShaderId, true);
+    this._view.setUint32(off + 12, vertexStride, true);
+    this._view.setUint32(off + 16, topology, true);
+    this._view.setUint32(off + 20, flags, true);
+    return this;
   }
 
   // Opcode 9: SetPipeline (4 bytes: u32 pipeline_id)
   setPipeline(pipelineId) {
-    const buf = new ArrayBuffer(4);
-    new DataView(buf).setUint32(0, pipelineId, true);
-    return this._pushPacket(GPU_OPCODES.SET_PIPELINE, new Uint8Array(buf));
+    const off = this._beginPacket(GPU_OPCODES.SET_PIPELINE, 4);
+    this._view.setUint32(off, pipelineId, true);
+    return this;
   }
 
   // Opcode 10: SetVertexBuffer (16 bytes: u32 slot, u32 buffer_id, u64 offset)
   setVertexBuffer(slot, bufferId, offset = 0) {
-    const buf = new ArrayBuffer(16);
-    const view = new DataView(buf);
-    view.setUint32(0, slot, true);
-    view.setUint32(4, bufferId, true);
-    view.setBigUint64(8, toBigUint64(offset), true);
-    return this._pushPacket(GPU_OPCODES.SET_VERTEX_BUFFER, new Uint8Array(buf));
+    const off = this._beginPacket(GPU_OPCODES.SET_VERTEX_BUFFER, 16);
+    this._view.setUint32(off, slot, true);
+    this._view.setUint32(off + 4, bufferId, true);
+    this._view.setBigUint64(off + 8, toBigUint64(offset), true);
+    return this;
   }
 
   // Opcode 11: DestroyResource (4 bytes: u32 id)
   destroyResource(id) {
-    const buf = new ArrayBuffer(4);
-    new DataView(buf).setUint32(0, id, true);
-    return this._pushPacket(GPU_OPCODES.DESTROY_RESOURCE, new Uint8Array(buf));
+    const off = this._beginPacket(GPU_OPCODES.DESTROY_RESOURCE, 4);
+    this._view.setUint32(off, id, true);
+    return this;
   }
 
   // Opcode 12: CreateTexture (32 bytes)
@@ -472,17 +499,16 @@ export class SmokeCommandBuilder {
     usageFlags = GPU_TEXTURE_USAGE.TEXTURE_BINDING | GPU_TEXTURE_USAGE.COPY_DST,
     dimension = GPU_TEXTURE_DIMENSION.DIM_2D
   ) {
-    const buf = new ArrayBuffer(32);
-    const view = new DataView(buf);
-    view.setUint32(0, id, true);
-    view.setUint32(4, width, true);
-    view.setUint32(8, height, true);
-    view.setUint32(12, depthOrLayers, true);
-    view.setUint32(16, mipLevels, true);
-    view.setUint32(20, format, true);
-    view.setUint32(24, usageFlags, true);
-    view.setUint32(28, dimension, true);
-    return this._pushPacket(GPU_OPCODES.CREATE_TEXTURE, new Uint8Array(buf));
+    const off = this._beginPacket(GPU_OPCODES.CREATE_TEXTURE, 32);
+    this._view.setUint32(off, id, true);
+    this._view.setUint32(off + 4, width, true);
+    this._view.setUint32(off + 8, height, true);
+    this._view.setUint32(off + 12, depthOrLayers, true);
+    this._view.setUint32(off + 16, mipLevels, true);
+    this._view.setUint32(off + 20, format, true);
+    this._view.setUint32(off + 24, usageFlags, true);
+    this._view.setUint32(off + 28, dimension, true);
+    return this;
   }
 
   // Opcode 13: WriteTexture (48 + data_len bytes)
@@ -500,24 +526,23 @@ export class SmokeCommandBuilder {
     data
   ) {
     const src = toUint8Array(data, 'writeTexture data');
-    const buf = new ArrayBuffer(48 + src.byteLength);
-    const view = new DataView(buf);
-    view.setUint32(0, textureId, true);
-    view.setUint32(4, mipLevel, true);
-    view.setUint32(8, originX, true);
-    view.setUint32(12, originY, true);
-    view.setUint32(16, originZ, true);
-    view.setUint32(20, width, true);
-    view.setUint32(24, height, true);
-    view.setUint32(28, depthOrLayers, true);
-    view.setUint32(32, bytesPerRow, true);
-    view.setUint32(36, rowsPerImage, true);
-    view.setUint32(40, src.byteLength, true);
-    view.setUint32(44, 0, true);
+    const off = this._beginPacket(GPU_OPCODES.WRITE_TEXTURE, 48 + src.byteLength);
+    this._view.setUint32(off, textureId, true);
+    this._view.setUint32(off + 4, mipLevel, true);
+    this._view.setUint32(off + 8, originX, true);
+    this._view.setUint32(off + 12, originY, true);
+    this._view.setUint32(off + 16, originZ, true);
+    this._view.setUint32(off + 20, width, true);
+    this._view.setUint32(off + 24, height, true);
+    this._view.setUint32(off + 28, depthOrLayers, true);
+    this._view.setUint32(off + 32, bytesPerRow, true);
+    this._view.setUint32(off + 36, rowsPerImage, true);
+    this._view.setUint32(off + 40, src.byteLength, true);
+    this._view.setUint32(off + 44, 0, true);
     if (src.byteLength > 0) {
-      new Uint8Array(buf, 48).set(src);
+      this._u8.set(src, off + 48);
     }
-    return this._pushPacket(GPU_OPCODES.WRITE_TEXTURE, new Uint8Array(buf));
+    return this;
   }
 
   // Opcode 14: CreateSampler (32 bytes)
@@ -531,108 +556,94 @@ export class SmokeCommandBuilder {
     mipmapFilter = GPU_FILTER_MODE.LINEAR,
     maxAnisotropy = 1
   ) {
-    const buf = new ArrayBuffer(32);
-    const view = new DataView(buf);
-    view.setUint32(0, id, true);
-    view.setUint32(4, addressU, true);
-    view.setUint32(8, addressV, true);
-    view.setUint32(12, addressW, true);
-    view.setUint32(16, magFilter, true);
-    view.setUint32(20, minFilter, true);
-    view.setUint32(24, mipmapFilter, true);
-    view.setUint32(28, maxAnisotropy, true);
-    return this._pushPacket(GPU_OPCODES.CREATE_SAMPLER, new Uint8Array(buf));
+    const off = this._beginPacket(GPU_OPCODES.CREATE_SAMPLER, 32);
+    this._view.setUint32(off, id, true);
+    this._view.setUint32(off + 4, addressU, true);
+    this._view.setUint32(off + 8, addressV, true);
+    this._view.setUint32(off + 12, addressW, true);
+    this._view.setUint32(off + 16, magFilter, true);
+    this._view.setUint32(off + 20, minFilter, true);
+    this._view.setUint32(off + 24, mipmapFilter, true);
+    this._view.setUint32(off + 28, maxAnisotropy, true);
+    return this;
   }
 
   // Opcode 15: CreateBindGroup (16 + 32 * entry_count bytes)
   createBindGroup(id, pipelineId, groupIndex, entries = []) {
-    const buf = new ArrayBuffer(16 + entries.length * 32);
-    const view = new DataView(buf);
-    view.setUint32(0, id, true);
-    view.setUint32(4, pipelineId, true);
-    view.setUint32(8, groupIndex, true);
-    view.setUint32(12, entries.length, true);
+    const base = this._beginPacket(GPU_OPCODES.CREATE_BIND_GROUP, 16 + entries.length * 32);
+    this._view.setUint32(base, id, true);
+    this._view.setUint32(base + 4, pipelineId, true);
+    this._view.setUint32(base + 8, groupIndex, true);
+    this._view.setUint32(base + 12, entries.length, true);
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
-      const off = 16 + i * 32;
-      view.setUint32(off, entry.binding, true);
-      view.setUint32(off + 4, entry.resourceType, true);
-      view.setUint32(off + 8, entry.resourceId, true);
-      view.setUint32(off + 12, 0, true);
-      view.setBigUint64(off + 16, toBigUint64(entry.offset || 0), true);
-      view.setBigUint64(off + 24, toBigUint64(entry.size || 0), true);
+      const off = base + 16 + i * 32;
+      this._view.setUint32(off, entry.binding, true);
+      this._view.setUint32(off + 4, entry.resourceType, true);
+      this._view.setUint32(off + 8, entry.resourceId, true);
+      this._view.setUint32(off + 12, 0, true);
+      this._view.setBigUint64(off + 16, toBigUint64(entry.offset || 0), true);
+      this._view.setBigUint64(off + 24, toBigUint64(entry.size || 0), true);
     }
-    return this._pushPacket(GPU_OPCODES.CREATE_BIND_GROUP, new Uint8Array(buf));
+    return this;
   }
 
   // Opcode 16: SetBindGroup (8 bytes: u32 group_index, u32 bind_group_id)
   setBindGroup(groupIndex, bindGroupId) {
-    const buf = new ArrayBuffer(8);
-    const view = new DataView(buf);
-    view.setUint32(0, groupIndex, true);
-    view.setUint32(4, bindGroupId, true);
-    return this._pushPacket(GPU_OPCODES.SET_BIND_GROUP, new Uint8Array(buf));
+    const off = this._beginPacket(GPU_OPCODES.SET_BIND_GROUP, 8);
+    this._view.setUint32(off, groupIndex, true);
+    this._view.setUint32(off + 4, bindGroupId, true);
+    return this;
   }
 
   // Opcode 17: SetIndexBuffer (16 bytes: u32 buffer_id, u32 index_format, u64 offset)
   setIndexBuffer(bufferId, indexFormat = GPU_INDEX_FORMAT.UINT16, offset = 0) {
-    const buf = new ArrayBuffer(16);
-    const view = new DataView(buf);
-    view.setUint32(0, bufferId, true);
-    view.setUint32(4, indexFormat, true);
-    view.setBigUint64(8, toBigUint64(offset), true);
-    return this._pushPacket(GPU_OPCODES.SET_INDEX_BUFFER, new Uint8Array(buf));
+    const off = this._beginPacket(GPU_OPCODES.SET_INDEX_BUFFER, 16);
+    this._view.setUint32(off, bufferId, true);
+    this._view.setUint32(off + 4, indexFormat, true);
+    this._view.setBigUint64(off + 8, toBigUint64(offset), true);
+    return this;
   }
 
   // Opcode 18: DrawIndexed (20 bytes: u32 index_count, instance_count, first_index, i32 base_vertex, u32 first_instance)
   drawIndexed(indexCount, instanceCount = 1, firstIndex = 0, baseVertex = 0, firstInstance = 0) {
-    const buf = new ArrayBuffer(20);
-    const view = new DataView(buf);
-    view.setUint32(0, indexCount, true);
-    view.setUint32(4, instanceCount, true);
-    view.setUint32(8, firstIndex, true);
-    view.setInt32(12, baseVertex, true);
-    view.setUint32(16, firstInstance, true);
-    return this._pushPacket(GPU_OPCODES.DRAW_INDEXED, new Uint8Array(buf));
+    const off = this._beginPacket(GPU_OPCODES.DRAW_INDEXED, 20);
+    this._view.setUint32(off, indexCount, true);
+    this._view.setUint32(off + 4, instanceCount, true);
+    this._view.setUint32(off + 8, firstIndex, true);
+    this._view.setInt32(off + 12, baseVertex, true);
+    this._view.setUint32(off + 16, firstInstance, true);
+    return this;
   }
 
   // Opcode 19: CreateComputePipeline (16 bytes: u32 id, u32 cs_shader_id, u32 flags, u32 reserved)
   createComputePipeline(id, csShaderId, flags = 0) {
-    const buf = new ArrayBuffer(16);
-    const view = new DataView(buf);
-    view.setUint32(0, id, true);
-    view.setUint32(4, csShaderId, true);
-    view.setUint32(8, flags, true);
-    view.setUint32(12, 0, true);
-    return this._pushPacket(GPU_OPCODES.CREATE_COMPUTE_PIPELINE, new Uint8Array(buf));
+    const off = this._beginPacket(GPU_OPCODES.CREATE_COMPUTE_PIPELINE, 16);
+    this._view.setUint32(off, id, true);
+    this._view.setUint32(off + 4, csShaderId, true);
+    this._view.setUint32(off + 8, flags, true);
+    this._view.setUint32(off + 12, 0, true);
+    return this;
   }
 
   // Opcode 20: SetComputePipeline (4 bytes: u32 pipeline_id)
   setComputePipeline(pipelineId) {
-    const buf = new ArrayBuffer(4);
-    new DataView(buf).setUint32(0, pipelineId, true);
-    return this._pushPacket(GPU_OPCODES.SET_COMPUTE_PIPELINE, new Uint8Array(buf));
+    const off = this._beginPacket(GPU_OPCODES.SET_COMPUTE_PIPELINE, 4);
+    this._view.setUint32(off, pipelineId, true);
+    return this;
   }
 
   // Opcode 21: DispatchCompute (12 bytes: u32 workgroup_x, workgroup_y, workgroup_z)
   dispatchCompute(workgroupX, workgroupY = 1, workgroupZ = 1) {
-    const buf = new ArrayBuffer(12);
-    const view = new DataView(buf);
-    view.setUint32(0, workgroupX, true);
-    view.setUint32(4, workgroupY, true);
-    view.setUint32(8, workgroupZ, true);
-    return this._pushPacket(GPU_OPCODES.DISPATCH_COMPUTE, new Uint8Array(buf));
+    const off = this._beginPacket(GPU_OPCODES.DISPATCH_COMPUTE, 12);
+    this._view.setUint32(off, workgroupX, true);
+    this._view.setUint32(off + 4, workgroupY, true);
+    this._view.setUint32(off + 8, workgroupZ, true);
+    return this;
   }
 
   finish() {
-    const out = new Uint8Array(this._byteLength);
-    let offset = 0;
-    for (let i = 0; i < this._chunks.length; i++) {
-      const chunk = this._chunks[i];
-      out.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return out;
+    return this._u8.slice(0, this._offset);
   }
 
   toArrayBuffer() {
@@ -688,18 +699,17 @@ export function generateProceduralTexture(width = DEFAULT_TEXTURE_SIZE, height =
  * Normalize optional inputState (plain JS object with camelCase or snake_case fields,
  * or raw 40-byte playgta6::InputState buffer/SharedArrayBuffer).
  */
-export function normalizeInputState(inputState) {
-  const normalized = {
-    buttons: 0,
-    mouseDx: 0,
-    mouseDy: 0,
-    leftStickX: 0,
-    leftStickY: 0,
-    rightStickX: 0,
-    rightStickY: 0,
-    leftTrigger: 0,
-    rightTrigger: 0,
-  };
+export function normalizeInputState(inputState, out = null) {
+  const normalized = out && typeof out === 'object' ? out : {};
+  normalized.buttons = 0;
+  normalized.mouseDx = 0;
+  normalized.mouseDy = 0;
+  normalized.leftStickX = 0;
+  normalized.leftStickY = 0;
+  normalized.rightStickX = 0;
+  normalized.rightStickY = 0;
+  normalized.leftTrigger = 0;
+  normalized.rightTrigger = 0;
 
   if (!inputState) {
     return normalized;
@@ -875,7 +885,8 @@ export function evaluateFramePacing(frameTimesMs, budgetMs = DEFAULT_FRAME_BUDGE
     }
   }
 
-  const sorted = valid.slice().sort((a, b) => a - b);
+  valid.sort((a, b) => a - b);
+  const sorted = valid;
   const percentile = (p) => {
     const idx = Math.min(sampleCount - 1, Math.max(0, Math.ceil((p / 100) * sampleCount) - 1));
     return sorted[idx];
@@ -1133,12 +1144,17 @@ export class SmokeSceneController {
     this.initialized = false;
     this.frameCount = 0;
     this._lastBatchSummary = null;
+    this._frameBuilder = new SmokeCommandBuilder(512);
+    this._uniformF32 = new Float32Array(UNIFORM_BYTE_SIZE / 4);
+    this._uniformU8 = new Uint8Array(this._uniformF32.buffer);
+    this._inputScratch = normalizeInputState(null);
+    this._packResultScratch = { bytes: this._uniformU8, input: this._inputScratch };
   }
 
   _packUniforms(frameIndex, timeSec, inputState) {
     const t = finiteOr(timeSec, 0);
     const frame = finiteOr(frameIndex, 0);
-    const inp = normalizeInputState(inputState);
+    const inp = normalizeInputState(inputState, this._inputScratch);
 
     // Subtle hue shift + button/trigger response
     const boost = (inp.buttons & 0x100) !== 0 || (inp.buttons & 0x10) !== 0 ? 1.2 : 1.0;
@@ -1148,7 +1164,7 @@ export class SmokeSceneController {
     const baseScale = 1.0;
     const pulse = 0.5 + 0.5 * Math.sin(t * 2.0);
 
-    const uniforms = new Float32Array(UNIFORM_BYTE_SIZE / 4);
+    const uniforms = this._uniformF32;
     // time_and_frame
     uniforms[0] = t;
     uniforms[1] = frame;
@@ -1170,10 +1186,7 @@ export class SmokeSceneController {
     uniforms[14] = inp.mouseDy;
     uniforms[15] = this.aspect;
 
-    return {
-      bytes: new Uint8Array(uniforms.buffer),
-      input: inp,
-    };
+    return this._packResultScratch;
   }
 
   /**
@@ -1367,7 +1380,7 @@ export class SmokeSceneController {
     const clearG = 0.08 + 0.03 * Math.cos(t * 0.6);
     const clearB = 0.16 + 0.06 * Math.sin(t * 0.5 + 1.2);
 
-    const builder = new SmokeCommandBuilder();
+    const builder = this._frameBuilder.reset();
     builder
       .beginFrame()
       .writeBuffer(ids.UNIFORM_BUFFER, 0, uniformBytes)
@@ -1388,20 +1401,46 @@ export class SmokeSceneController {
 
     const bytes = builder.finish();
     this.frameCount += 1;
-    this._lastBatchSummary = {
-      frameIndex: finiteOr(frameIndex, 0),
-      timeSec: t,
-      packetCount: builder.packetCount,
-      byteLength: bytes.byteLength,
-      drawBatchCount,
-      drawCallCount: drawBatchCount,
-      instanceCount,
-      totalIndices: 6 * drawBatchCount * instanceCount,
-      totalInstances: drawBatchCount * instanceCount,
-      computeDispatchCount: 1,
-      presentCount: 1,
-    };
+    if (!this._lastBatchSummary) {
+      this._lastBatchSummary = {
+        frameIndex: finiteOr(frameIndex, 0),
+        timeSec: t,
+        packetCount: builder.packetCount,
+        byteLength: bytes.byteLength,
+        drawBatchCount,
+        drawCallCount: drawBatchCount,
+        instanceCount,
+        totalIndices: 6 * drawBatchCount * instanceCount,
+        totalInstances: drawBatchCount * instanceCount,
+        computeDispatchCount: 1,
+        presentCount: 1,
+      };
+    } else {
+      const s = this._lastBatchSummary;
+      s.frameIndex = finiteOr(frameIndex, 0);
+      s.timeSec = t;
+      s.packetCount = builder.packetCount;
+      s.byteLength = bytes.byteLength;
+      s.drawBatchCount = drawBatchCount;
+      s.drawCallCount = drawBatchCount;
+      s.instanceCount = instanceCount;
+      s.totalIndices = 6 * drawBatchCount * instanceCount;
+      s.totalInstances = drawBatchCount * instanceCount;
+      s.computeDispatchCount = 1;
+      s.presentCount = 1;
+    }
     return bytes;
+  }
+
+  /**
+   * Release scratch buffers and reset state cleanly on teardown.
+   */
+  destroy() {
+    this.initialized = false;
+    this._lastBatchSummary = null;
+    if (this._frameBuilder) {
+      this._frameBuilder.reset();
+    }
   }
 
   /**

@@ -1,6 +1,7 @@
 #include "guest/audio_probes.h"
 
 #include <algorithm>
+#include <iterator>
 #include <cinttypes>
 #include <cstdio>
 
@@ -22,11 +23,17 @@ void AudioProbes::configure(std::vector<AudioProbe> probes) {
     entry_small_.reset(count_ == 0 ? nullptr : new std::atomic<uint64_t>[count_ * kArgs * kSmall]());
     min_ = count_ == 0 ? 0 : probes_.front().address;
     max_ = count_ == 0 ? 0 : probes_.back().address;
+    std::fill(std::begin(bloom_), std::end(bloom_), uint64_t{0});
+    for (const AudioProbe& p : probes_) {
+        const size_t bit = bloom_bit(p.address);
+        bloom_[bit >> 6] |= uint64_t{1} << (bit & 63);
+    }
 }
 
 void AudioProbes::clear() {
     count_ = 0;
     min_ = max_ = 0;
+    std::fill(std::begin(bloom_), std::end(bloom_), uint64_t{0});
     probes_.clear();
     calls_.reset();
     small_.reset();
@@ -34,7 +41,7 @@ void AudioProbes::clear() {
     entry_small_.reset();
 }
 
-long AudioProbes::entry_hit(uint64_t target, const uint64_t args[kArgs], bool* first) noexcept {
+long AudioProbes::entry_hit_exact(uint64_t target, const uint64_t args[kArgs], bool* first) noexcept {
     if (count_ == 0 || target < min_ || target > max_) {
         return -1;
     }
@@ -57,7 +64,7 @@ long AudioProbes::entry_hit(uint64_t target, const uint64_t args[kArgs], bool* f
     return static_cast<long>(i);
 }
 
-long AudioProbes::hit(uint64_t target, const uint64_t args[kArgs], bool* first) noexcept {
+long AudioProbes::hit_exact(uint64_t target, const uint64_t args[kArgs], bool* first) noexcept {
     if (count_ == 0 || target < min_ || target > max_) {
         return -1;
     }
