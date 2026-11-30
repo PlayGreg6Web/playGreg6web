@@ -1,11 +1,11 @@
 //! DXIL fallback reflection (RDEF/STAT/PSV0/ISGN/OSGN) and external root-signature
 //! parameter matching into joinable v3 sidecar entries.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::compat::WEBGPU_MAX_BIND_GROUPS;
 use crate::convert::ShaderStage;
-use crate::dxbc::{DxilShaderKind, parse_dxbc, parse_dxbc_chunks};
+use crate::dxbc::{DxilShaderKind, parse_dxbc_with_chunks};
 use crate::rdna2_to_wgsl::{
     DEFAULT_LANE_INDEXED_WINDOW, LaneIndexedHeapSource, WgslVertexInputInfo,
 };
@@ -94,8 +94,7 @@ pub struct DxilFallbackReflection {
 pub fn extract_dxil_fallback_reflection(
     bytes: &[u8],
 ) -> Result<DxilFallbackReflection, DxilReflectError> {
-    let info = parse_dxbc(bytes)?;
-    let chunk_refs = parse_dxbc_chunks(bytes)?;
+    let (info, chunk_refs) = parse_dxbc_with_chunks(bytes)?;
 
     let mut root_signature: Option<RootSignature> = None;
     let mut isg1: Option<StageSignature> = None;
@@ -190,11 +189,10 @@ pub fn extract_dxil_fallback_reflection(
     let mut by_key: BTreeMap<(u32, RegisterClass, u32), DxilFallbackResource> = BTreeMap::new();
 
     if let Some(rdef_info) = &rdef {
-        let cb_sizes: BTreeMap<String, u32> = rdef_info
-            .cbuffers
-            .iter()
-            .map(|cb| (cb.name.clone(), cb.size_bytes))
-            .collect();
+        let mut cb_sizes: HashMap<&str, u32> = HashMap::with_capacity(rdef_info.cbuffers.len());
+        for cb in &rdef_info.cbuffers {
+            cb_sizes.insert(cb.name.as_str(), cb.size_bytes);
+        }
         for res in &rdef_info.resources {
             let Some(class) = res.input_type.register_class() else {
                 continue;
@@ -482,9 +480,15 @@ fn signature_to_sidecar_vertex_inputs(sig: Option<&StageSignature>) -> Vec<WgslV
         .iter()
         .filter(|e| !e.is_system_value() && e.component_count() > 0)
         .collect();
-    ordered.sort_by_key(|e| (e.register, e.semantic_index, e.semantic_name.clone()));
+    ordered.sort_by(|a, b| {
+        (a.register, a.semantic_index, a.semantic_name.as_str()).cmp(&(
+            b.register,
+            b.semantic_index,
+            b.semantic_name.as_str(),
+        ))
+    });
 
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(ordered.len());
     let mut byte_offset = 0u32;
     let mut seen = BTreeSet::new();
     for elem in ordered {
@@ -589,17 +593,18 @@ pub fn match_dxil_to_root_signature(
         lower_slots_to_webgpu(raw_slots, convention)?;
 
     // Build lookup from D3D register to assigned WebGPU (group, binding).
-    let mut reg_to_wgpu: BTreeMap<(u32, RegisterClass, u32), (u32, u32)> = BTreeMap::new();
+    let mut reg_to_wgpu: HashMap<(u32, RegisterClass, u32), (u32, u32)> =
+        HashMap::with_capacity(reflected_bindings.len());
     for b in &reflected_bindings {
         if let Some(reg) = b.register {
             reg_to_wgpu.insert((reg.space, reg.class, reg.index), (b.group, b.binding));
         }
     }
 
-    let mut matched = Vec::new();
+    let mut matched = Vec::with_capacity(fallback.resources.len());
     let mut unmatched_readonly = Vec::new();
     let mut unmatched_writable = Vec::new();
-    let mut sidecar_bindings = Vec::new();
+    let mut sidecar_bindings = Vec::with_capacity(fallback.resources.len());
 
     for res in &fallback.resources {
         let &(webgpu_group, webgpu_binding) = reg_to_wgpu

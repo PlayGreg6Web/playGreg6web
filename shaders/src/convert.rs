@@ -6,7 +6,7 @@ use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 use crate::compat::{
     CompatAudit, SanitizeOptions, ShaderAuditRecord, SpirvStreamError, audit_naga_module,
-    sanitize_spirv_bytes,
+    sanitize_spirv_bytes_to_words,
 };
 use crate::lower::{LoweringReport, lower_module_for_webgpu};
 
@@ -172,24 +172,94 @@ impl fmt::Display for ConversionError {
 
 impl std::error::Error for ConversionError {}
 
+/// Zero-allocation streaming 64-bit FNV-1a hasher (identical bit-for-bit to [`fnv1a_64`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Fnv1a64Hasher {
+    state: u64,
+}
+
+impl Fnv1a64Hasher {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: FNV1A_64_OFFSET_BASIS,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        let mut h = self.state;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(FNV1A_64_PRIME);
+        }
+        self.state = h;
+    }
+
+    #[inline]
+    pub(crate) fn update_byte(&mut self, b: u8) {
+        self.state ^= u64::from(b);
+        self.state = self.state.wrapping_mul(FNV1A_64_PRIME);
+    }
+
+    #[inline]
+    pub(crate) fn update_shader_hash(&mut self, hash: u64) {
+        let buf = format_shader_hash_buf(hash);
+        self.update(&buf);
+    }
+
+    #[inline]
+    pub(crate) const fn finish(self) -> u64 {
+        self.state
+    }
+}
+
+/// Format a 64-bit hash into a fixed 18-byte ASCII stack buffer `"0x{:016x}"`.
+#[inline]
+pub(crate) const fn format_shader_hash_buf(hash: u64) -> [u8; 18] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 18];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    let mut i = 0;
+    while i < 16 {
+        let shift = (15 - i) * 4;
+        buf[2 + i] = HEX[((hash >> shift) & 0xF) as usize];
+        i += 1;
+    }
+    buf
+}
+
+/// Append a canonical `"0x{:016x}"` shader hash directly into `out` without intermediate allocation.
+#[inline]
+pub(crate) fn write_shader_hash(out: &mut String, hash: u64) {
+    let buf = format_shader_hash_buf(hash);
+    // SAFETY: `format_shader_hash_buf` writes only ASCII `'0'..='9'`, `'a'..='f'`, and `'x'`.
+    let s = std::str::from_utf8(&buf).expect("ASCII hex digits");
+    out.push_str(s);
+}
+
 /// Compute a deterministic 64-bit FNV-1a hash over shader bytes.
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut hash = FNV1A_64_OFFSET_BASIS;
-    for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(FNV1A_64_PRIME);
-    }
-    hash
+    let mut hasher = Fnv1a64Hasher::new();
+    hasher.update(bytes);
+    hasher.finish()
 }
 
 /// Format a shader hash in canonical `0x` + 16 lowercase hex digits form.
 pub fn format_shader_hash(hash: u64) -> String {
-    format!("0x{hash:016x}")
+    let mut out = String::with_capacity(18);
+    write_shader_hash(&mut out, hash);
+    out
 }
 
 /// Format the deterministic WGSL file name for a shader hash.
 pub fn format_wgsl_filename(hash: u64) -> String {
-    format!("{hash:016x}.wgsl")
+    let buf = format_shader_hash_buf(hash);
+    let mut out = String::with_capacity(21);
+    out.push_str(std::str::from_utf8(&buf[2..]).expect("ASCII hex digits"));
+    out.push_str(".wgsl");
+    out
 }
 
 /// Convert raw SPIR-V binary bytes into validated WebGPU-baseline WGSL using default browser
@@ -203,12 +273,23 @@ pub fn convert_spirv_bytes_with_options(
     spirv_bytes: &[u8],
     options: &ConvertOptions,
 ) -> Result<ConvertedShader, ConversionError> {
+    let (converted, _, _) = convert_spirv_bytes_with_ir(spirv_bytes, options)?;
+    Ok(converted)
+}
+
+/// Single-pass SPIR-V -> Naga IR -> WebGPU lowering -> Validator -> WGSL conversion returning
+/// both the [`ConvertedShader`] and its validated [`naga::Module`] / [`naga::valid::ModuleInfo`]
+/// so reflection callers never re-parse or re-validate the same SPIR-V twice.
+pub(crate) fn convert_spirv_bytes_with_ir(
+    spirv_bytes: &[u8],
+    options: &ConvertOptions,
+) -> Result<(ConvertedShader, naga::Module, naga::valid::ModuleInfo), ConversionError> {
     validate_spirv_header(spirv_bytes)?;
 
     let hash = fnv1a_64(spirv_bytes);
-    let (sanitized_bytes, mut audit) =
-        sanitize_spirv_bytes(spirv_bytes, &options.sanitize_options())
-            .map_err(classify_stream_error)?;
+    let sanitized = sanitize_spirv_bytes_to_words(spirv_bytes, &options.sanitize_options())
+        .map_err(classify_stream_error)?;
+    let mut audit = sanitized.audit;
 
     let spv_options = spv::Options {
         adjust_coordinate_space: true,
@@ -216,8 +297,9 @@ pub fn convert_spirv_bytes_with_options(
         block_ctx_dump_prefix: None,
     };
 
-    let mut module =
-        spv::parse_u8_slice(&sanitized_bytes, &spv_options).map_err(classify_spv_error)?;
+    let mut module = spv::Frontend::new(sanitized.words.into_iter(), &spv_options)
+        .parse()
+        .map_err(classify_spv_error)?;
 
     let (stage, entry_point) = detect_entry_point(&module)?;
 
@@ -242,15 +324,19 @@ pub fn convert_spirv_bytes_with_options(
     );
     validate_emitted_wgsl(&wgsl_source)?;
 
-    Ok(ConvertedShader {
-        hash,
-        stage,
-        entry_point,
-        wgsl: wgsl_source,
-        spirv_bytes: spirv_bytes.len(),
-        audit,
-        lowering,
-    })
+    Ok((
+        ConvertedShader {
+            hash,
+            stage,
+            entry_point,
+            wgsl: wgsl_source,
+            spirv_bytes: spirv_bytes.len(),
+            audit,
+            lowering,
+        },
+        module,
+        info,
+    ))
 }
 
 /// Run the full SPIR-V pre-pass + Naga WebGPU limits audit + baseline lowering check for a shader.
@@ -260,20 +346,20 @@ pub fn audit_spirv_file(
     options: &ConvertOptions,
 ) -> ShaderAuditRecord {
     let safe_source_path = sanitize_audit_source_path(source_path);
-    let (sanitized_bytes, mut audit) =
-        match sanitize_spirv_bytes(spirv_bytes, &options.sanitize_options()) {
-            Ok(pair) => pair,
-            Err(err) => {
-                return ShaderAuditRecord {
-                    source_path: safe_source_path,
-                    stage: None,
-                    lowered_to_wgsl: false,
-                    stream_error: Some(sanitize_diagnostic_text(&err.to_string())),
-                    naga_error: None,
-                    audit: CompatAudit::default(),
-                };
-            }
-        };
+    let sanitized = match sanitize_spirv_bytes_to_words(spirv_bytes, &options.sanitize_options()) {
+        Ok(s) => s,
+        Err(err) => {
+            return ShaderAuditRecord {
+                source_path: safe_source_path,
+                stage: None,
+                lowered_to_wgsl: false,
+                stream_error: Some(sanitize_diagnostic_text(&err.to_string())),
+                naga_error: None,
+                audit: CompatAudit::default(),
+            };
+        }
+    };
+    let mut audit = sanitized.audit;
 
     let spv_options = spv::Options {
         adjust_coordinate_space: true,
@@ -281,7 +367,7 @@ pub fn audit_spirv_file(
         block_ctx_dump_prefix: None,
     };
 
-    let mut module = match spv::parse_u8_slice(&sanitized_bytes, &spv_options) {
+    let mut module = match spv::Frontend::new(sanitized.words.into_iter(), &spv_options).parse() {
         Ok(module) => module,
         Err(err) => {
             let conv_err = classify_spv_error(err);
