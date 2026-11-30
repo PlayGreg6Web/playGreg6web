@@ -586,7 +586,10 @@ d3d::SamplerDesc sampler_for_binding(const d3d::SamplerDesc& desc, uint8_t layou
 StateBridgeDevice::StateBridgeDevice(d3d::DescriptorHeapRegistry& heaps,
                                      BridgeOptions options,
                                      const d3d::ResourceStateRegistry* resource_states)
-    : heaps_(heaps), options_(std::move(options)), resource_states_(resource_states) {
+    : heaps_(heaps),
+      options_(std::move(options)),
+      resource_states_(resource_states),
+      bind_group_budget_(options_.max_live_bind_groups.value_or(gpu::default_bind_group_budget_from_env())) {
     if (!options_.id_allocator) {
         auto counter = std::make_shared<std::atomic<uint32_t>>(1u);
         options_.id_allocator = [counter] { return counter->fetch_add(1u, std::memory_order_relaxed); };
@@ -797,14 +800,22 @@ void StateBridgeDevice::unregister_resource_quiet(uint32_t resource_id, std::vec
     const std::vector<uint32_t> retired_views = retire_views(resource_id);
     const std::vector<uint32_t> retired_intermediates = retire_intermediates(resource_id);
     {
-        // G66: ExecuteIndirect clamp bind groups over the buffer.
+        // G66: ExecuteIndirect clamp & root-constant bind groups over the buffer.
         std::vector<uint32_t> stale;
         {
             std::lock_guard lock(objects_mutex_);
             for (auto it = indirect_groups_.begin(); it != indirect_groups_.end();) {
                 if (it->first.first == resource_id || it->first.second == resource_id) {
-                    stale.push_back(it->second);
+                    stale.push_back(it->second.id);
                     it = indirect_groups_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto it = indirect_constants_groups_.begin(); it != indirect_constants_groups_.end();) {
+                if (it->first.args == resource_id || it->first.count == resource_id) {
+                    stale.push_back(it->second.id);
+                    it = indirect_constants_groups_.erase(it);
                 } else {
                     ++it;
                 }
@@ -892,11 +903,12 @@ void StateBridgeDevice::compact_warm_shared_lru_locked() {
     warm_shared_lru_.swap(kept);
 }
 
-void StateBridgeDevice::erase_device_shared_group_locked(uint32_t id) {
+void StateBridgeDevice::erase_device_shared_group_locked(uint32_t id, bool was_evicted) {
     const auto it = device_shared_groups_.find(id);
     if (it == device_shared_groups_.end()) {
         return;
     }
+    bind_group_budget_.untrack(id, was_evicted);
     if (const auto c = device_shared_by_content_.find(it->second.hash);
         c != device_shared_by_content_.end() && c->second == id) {
         device_shared_by_content_.erase(c);
@@ -956,6 +968,7 @@ uint32_t StateBridgeDevice::create_or_acquire_shared_bind_group(uint64_t content
                 sit->second.allow_warm = false;
             }
             ++sit->second.refs;
+            bind_group_budget_.touch(it->second);
             if (out_shared != nullptr) {
                 *out_shared = true;
             }
@@ -995,6 +1008,7 @@ uint32_t StateBridgeDevice::create_or_acquire_shared_bind_group(uint64_t content
         }
     }
     device_shared_by_content_[content_hash] = header.id;
+    bind_group_budget_.track(header.id, gpu::kBindGroupOwnerDevice);
     if (out_shared != nullptr) {
         *out_shared = false;
     }
@@ -1002,7 +1016,8 @@ uint32_t StateBridgeDevice::create_or_acquire_shared_bind_group(uint64_t content
 }
 
 bool StateBridgeDevice::release_shared_bind_group(uint32_t id, bool allow_warm_park,
-                                                  std::vector<uint32_t>* evicted_warm_ids) {
+                                                  std::vector<uint32_t>* evicted_warm_ids,
+                                                  bool count_budget_evict) {
     std::lock_guard lock(shared_bg_mutex_);
     const auto it = device_shared_groups_.find(id);
     if (it == device_shared_groups_.end()) {
@@ -1015,7 +1030,7 @@ bool StateBridgeDevice::release_shared_bind_group(uint32_t id, bool allow_warm_p
         return false;
     }
     if (allow_warm_park && evicted_warm_ids != nullptr && it->second.allow_warm && !it->second.retired &&
-        kMaxWarmSharedBindGroups > 0) {
+        kMaxWarmSharedBindGroups > 0 && !bind_group_budget_.over_limit()) {
         it->second.in_warm = true;
         it->second.warm_tick = ++warm_shared_tick_;
         warm_shared_lru_.emplace_back(it->second.warm_tick, id);
@@ -1031,15 +1046,123 @@ bool StateBridgeDevice::release_shared_bind_group(uint32_t id, bool allow_warm_p
             vit->second.in_warm = false;
             --warm_shared_count_;
             evicted_warm_ids->push_back(victim_id);
-            erase_device_shared_group_locked(victim_id);
+            erase_device_shared_group_locked(victim_id, /*was_evicted=*/true);
         }
         if (warm_shared_lru_.size() > kMaxWarmSharedBindGroups * 4) {
             compact_warm_shared_lru_locked();
         }
         return false;
     }
-    erase_device_shared_group_locked(id);
+    erase_device_shared_group_locked(id, /*was_evicted=*/count_budget_evict);
     return true;
+}
+
+size_t StateBridgeDevice::evict_warm_shared_bind_groups(size_t max_count, std::vector<uint32_t>* evicted_ids) {
+    if (max_count == 0) {
+        return 0;
+    }
+    std::lock_guard lock(shared_bg_mutex_);
+    size_t dropped = 0;
+    while (dropped < max_count && warm_shared_count_ > 0 && !warm_shared_lru_.empty()) {
+        const auto [tick, victim_id] = warm_shared_lru_.front();
+        warm_shared_lru_.pop_front();
+        const auto vit = device_shared_groups_.find(victim_id);
+        if (vit == device_shared_groups_.end() || !vit->second.in_warm || vit->second.warm_tick != tick ||
+            vit->second.refs != 0) {
+            continue;
+        }
+        vit->second.in_warm = false;
+        --warm_shared_count_;
+        if (evicted_ids != nullptr) {
+            evicted_ids->push_back(victim_id);
+        }
+        erase_device_shared_group_locked(victim_id, /*was_evicted=*/true);
+        ++dropped;
+    }
+    if (warm_shared_lru_.size() > kMaxWarmSharedBindGroups * 4) {
+        compact_warm_shared_lru_locked();
+    }
+    return dropped;
+}
+
+size_t StateBridgeDevice::enforce_bind_group_budget(CommandEncoder* immediate_encoder) {
+    const size_t lim = bind_group_budget_.limit();
+    if (lim == 0 || bind_group_budget_.live() <= lim) {
+        return 0;
+    }
+    const size_t headroom = std::min<size_t>(lim / 16u, 256u);
+    const size_t target_live = lim - headroom;
+    size_t total_evicted = 0;
+
+    // Phase 1: in device-shared mode, drain unreferenced warm-pooled bind groups first (no bridge locks).
+    if (is_device_shared_mode()) {
+        const size_t cur_live = bind_group_budget_.live();
+        if (cur_live > target_live) {
+            std::vector<uint32_t> warm_victims;
+            evict_warm_shared_bind_groups(cur_live - target_live, &warm_victims);
+            for (const uint32_t id : warm_victims) {
+                defer_destroy_resource(id);
+            }
+            total_evicted += warm_victims.size();
+        }
+    }
+
+    // Phase 2: evict oldest unpinned bind groups across all attached command lists.
+    if (bind_group_budget_.live() <= target_live) {
+        return total_evicted;
+    }
+    std::vector<gpu::BindGroupEvictCandidate> candidates;
+    bind_group_budget_.collect_eviction_candidates(&candidates, target_live);
+    if (candidates.empty()) {
+        return total_evicted;
+    }
+
+    std::vector<uint32_t> shared_ids;
+    std::vector<std::pair<uint64_t, uint32_t>> owned_pairs;
+    for (const gpu::BindGroupEvictCandidate& c : candidates) {
+        if (c.owner_id == gpu::kBindGroupOwnerDevice) {
+            shared_ids.push_back(c.id);
+        } else {
+            owned_pairs.emplace_back(c.owner_id, c.id);
+        }
+    }
+    std::sort(owned_pairs.begin(), owned_pairs.end());
+
+    std::vector<uint32_t> to_destroy;
+    std::vector<uint32_t> bridge_ids;
+    {
+        std::lock_guard lock(bridges_mutex_);
+        for (CommandListBridge* b : bridges_) {
+            bridge_ids.clear();
+            if (!shared_ids.empty()) {
+                bridge_ids.insert(bridge_ids.end(), shared_ids.begin(), shared_ids.end());
+            }
+            if (!owned_pairs.empty()) {
+                const uint64_t oid = b->budget_owner_id();
+                auto it = std::lower_bound(
+                    owned_pairs.begin(), owned_pairs.end(), std::pair<uint64_t, uint32_t>{oid, 0u});
+                while (it != owned_pairs.end() && it->first == oid) {
+                    bridge_ids.push_back(it->second);
+                    ++it;
+                }
+            }
+            if (bridge_ids.empty()) {
+                continue;
+            }
+            if (!b->try_evict_budget_bind_groups(bridge_ids, &to_destroy)) {
+                b->queue_budget_eviction(bridge_ids);
+            }
+        }
+    }
+    for (const uint32_t id : to_destroy) {
+        if (immediate_encoder != nullptr && !is_device_shared_mode()) {
+            destroy_or_defer_resource(id, *immediate_encoder);
+        } else {
+            defer_destroy_resource(id);
+        }
+    }
+    total_evicted += to_destroy.size();
+    return total_evicted;
 }
 
 void StateBridgeDevice::invalidate_shared_bind_groups_for_resources(std::span<const uint32_t> resource_ids,
@@ -1275,6 +1398,15 @@ bool StateBridgeDevice::advance_present_frame(uint64_t present_count, CommandEnc
     }
     if (!advanced) {
         return false;
+    }
+    {
+        std::lock_guard lock(bridges_mutex_);
+        for (CommandListBridge* b : bridges_) {
+            b->try_unpin_if_executed();
+        }
+    }
+    if (bind_group_budget_.over_limit()) {
+        enforce_bind_group_budget(nullptr);
     }
     flush_deferred_destroys_impl(encoder, true);
     return true;
@@ -2334,9 +2466,46 @@ void StateBridgeDevice::flush_retired_locked(CommandEncoder& encoder) {
     retired_ids_.clear();
 }
 
+namespace {
+
+template <typename Map, typename Deque, typename Key>
+void touch_bounded_group_lru(Map& map, Deque& lru, uint64_t& tick, const Key& key, size_t max_entries,
+                             std::vector<uint32_t>* evicted) {
+    auto it = map.find(key);
+    if (it != map.end()) {
+        it->second.tick = ++tick;
+        lru.emplace_back(it->second.tick, key);
+    }
+    while (map.size() > max_entries && !lru.empty()) {
+        const auto [entry_tick, victim_key] = lru.front();
+        lru.pop_front();
+        const auto vit = map.find(victim_key);
+        if (vit == map.end() || vit->second.tick != entry_tick || victim_key == key) {
+            continue;
+        }
+        if (evicted != nullptr && vit->second.id != 0) {
+            evicted->push_back(vit->second.id);
+        }
+        map.erase(vit);
+    }
+    if (lru.size() > max_entries * 4u) {
+        Deque kept;
+        for (const auto& [entry_tick, k] : lru) {
+            const auto fit = map.find(k);
+            if (fit != map.end() && fit->second.tick == entry_tick) {
+                kept.emplace_back(entry_tick, k);
+            }
+        }
+        lru.swap(kept);
+    }
+}
+
+}  // namespace
+
 std::vector<uint32_t> StateBridgeDevice::retire_intermediates(uint32_t resource_id) {
     std::vector<uint32_t> retired_intermediates;
     std::vector<uint32_t> to_defer;
+    uint64_t conversion_retired = 0;
     {
         std::lock_guard lock(objects_mutex_);
         std::vector<uint32_t> gone{resource_id};
@@ -2354,12 +2523,16 @@ std::vector<uint32_t> StateBridgeDevice::retire_intermediates(uint32_t resource_
             const bool uses = std::find(gone.begin(), gone.end(), it->first.src) != gone.end() ||
                               std::find(gone.begin(), gone.end(), it->first.dst) != gone.end();
             if (uses) {
-                to_defer.push_back(it->second);
+                to_defer.push_back(it->second.id);
+                ++conversion_retired;
                 it = conversion_groups_.erase(it);
             } else {
                 ++it;
             }
         }
+    }
+    if (conversion_retired != 0) {
+        bind_group_budget_.record_copy_destroyed(conversion_retired);
     }
     for (const uint32_t id : to_defer) {
         defer_destroy_resource(id);
@@ -2439,31 +2612,48 @@ uint32_t StateBridgeDevice::storage_conversion_group(const StorageConversionPipe
                                                      uint32_t src, uint8_t src_format, uint32_t dst,
                                                      uint8_t dst_format, uint32_t mip, uint32_t base_layer,
                                                      uint32_t layer_count, CommandEncoder& encoder) {
-    std::lock_guard lock(objects_mutex_);
-    uint32_t& id = conversion_groups_[ConversionGroupKey{pipeline.group_layout, src, dst, mip, base_layer, layer_count}];
-    if (id == 0) {
-        id = allocate_id();
-        GpuBindGroupEntry2 e[2] = {};
-        const uint32_t ids[2] = {src, dst};
-        const uint8_t formats[2] = {src_format, dst_format};
-        for (uint32_t i = 0; i < 2; ++i) {
-            e[i].binding = i;
-            e[i].resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
-            e[i].resource_id = ids[i];
-            e[i].view.format = formats[i];
-            e[i].view.dimension = dimension;
-            e[i].view.base_mip_level = static_cast<uint16_t>(mip);
-            e[i].view.mip_level_count = 1;
-            e[i].view.base_array_layer = base_layer;
-            e[i].view.array_layer_count = layer_count;
+    uint32_t id = 0;
+    std::vector<uint32_t> evicted;
+    {
+        std::lock_guard lock(objects_mutex_);
+        const ConversionGroupKey key{pipeline.group_layout, src, dst, mip, base_layer, layer_count};
+        BoundedGroupEntry& slot = conversion_groups_[key];
+        const bool reused = slot.id != 0;
+        if (!reused) {
+            slot.id = allocate_id();
+            GpuBindGroupEntry2 e[2] = {};
+            const uint32_t ids[2] = {src, dst};
+            const uint8_t formats[2] = {src_format, dst_format};
+            for (uint32_t i = 0; i < 2; ++i) {
+                e[i].binding = i;
+                e[i].resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
+                e[i].resource_id = ids[i];
+                e[i].view.format = formats[i];
+                e[i].view.dimension = dimension;
+                e[i].view.base_mip_level = static_cast<uint16_t>(mip);
+                e[i].view.mip_level_count = 1;
+                e[i].view.base_array_layer = base_layer;
+                e[i].view.array_layer_count = layer_count;
+            }
+            GpuCreateBindGroup2Payload g{};
+            g.id = slot.id;
+            g.layout_id = pipeline.group_layout;
+            g.entry_count = 2;
+            emit_device_object(slot.id, encoder, [&](CommandEncoder& out) {
+                out.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e, sizeof(e));
+            });
+        } else {
+            bind_group_budget_.record_copy_reused();
         }
-        GpuCreateBindGroup2Payload g{};
-        g.id = id;
-        g.layout_id = pipeline.group_layout;
-        g.entry_count = 2;
-        emit_device_object(id, encoder, [&](CommandEncoder& out) {
-            out.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e, sizeof(e));
-        });
+        id = slot.id;
+        touch_bounded_group_lru(conversion_groups_, conversion_group_lru_, conversion_group_tick_, key,
+                                kMaxConversionBindGroups, &evicted);
+    }
+    if (!evicted.empty()) {
+        bind_group_budget_.record_copy_destroyed(evicted.size());
+        for (const uint32_t old_id : evicted) {
+            defer_destroy_resource(old_id);
+        }
     }
     return id;
 }
@@ -2520,27 +2710,44 @@ StateBridgeDevice::StorageConversionPipeline StateBridgeDevice::storage_render_o
 uint32_t StateBridgeDevice::storage_render_out_group(uint32_t layout, uint32_t intermediate,
                                                      uint8_t intermediate_format, uint32_t target_texture,
                                                      uint32_t mip, uint32_t layer, CommandEncoder& encoder) {
-    std::lock_guard lock(objects_mutex_);
-    uint32_t& id = conversion_groups_[ConversionGroupKey{layout, intermediate, target_texture, mip, layer, 1u}];
-    if (id == 0) {
-        id = allocate_id();
-        GpuBindGroupEntry2 e{};
-        e.binding = 0;
-        e.resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
-        e.resource_id = intermediate;
-        e.view.format = intermediate_format;
-        e.view.dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
-        e.view.base_mip_level = static_cast<uint16_t>(mip);
-        e.view.mip_level_count = 1;
-        e.view.base_array_layer = layer;
-        e.view.array_layer_count = 1;
-        GpuCreateBindGroup2Payload g{};
-        g.id = id;
-        g.layout_id = layout;
-        g.entry_count = 1;
-        emit_device_object(id, encoder, [&](CommandEncoder& dst) {
-            dst.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), &e, sizeof(e));
-        });
+    uint32_t id = 0;
+    std::vector<uint32_t> evicted;
+    {
+        std::lock_guard lock(objects_mutex_);
+        const ConversionGroupKey key{layout, intermediate, target_texture, mip, layer, 1u};
+        BoundedGroupEntry& slot = conversion_groups_[key];
+        const bool reused = slot.id != 0;
+        if (!reused) {
+            slot.id = allocate_id();
+            GpuBindGroupEntry2 e{};
+            e.binding = 0;
+            e.resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
+            e.resource_id = intermediate;
+            e.view.format = intermediate_format;
+            e.view.dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+            e.view.base_mip_level = static_cast<uint16_t>(mip);
+            e.view.mip_level_count = 1;
+            e.view.base_array_layer = layer;
+            e.view.array_layer_count = 1;
+            GpuCreateBindGroup2Payload g{};
+            g.id = slot.id;
+            g.layout_id = layout;
+            g.entry_count = 1;
+            emit_device_object(slot.id, encoder, [&](CommandEncoder& dst) {
+                dst.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), &e, sizeof(e));
+            });
+        } else {
+            bind_group_budget_.record_copy_reused();
+        }
+        id = slot.id;
+        touch_bounded_group_lru(conversion_groups_, conversion_group_lru_, conversion_group_tick_, key,
+                                kMaxConversionBindGroups, &evicted);
+    }
+    if (!evicted.empty()) {
+        bind_group_budget_.record_copy_destroyed(evicted.size());
+        for (const uint32_t old_id : evicted) {
+            defer_destroy_resource(old_id);
+        }
     }
     return id;
 }
@@ -2712,43 +2919,60 @@ StateBridgeDevice::DepthTwinPipelines StateBridgeDevice::depth_twin_pipelines(ui
 uint32_t StateBridgeDevice::depth_twin_group(uint32_t layout, uint32_t depth_texture, uint32_t twin,
                                              bool into_twin, uint8_t twin_format, uint32_t mip, uint32_t layer,
                                              CommandEncoder& encoder, bool stencil_plane) {
-    std::lock_guard lock(objects_mutex_);
-    // Shares the conversion groups' map (so retiring either texture drops it): the layout id tells
-    // the two directions apart, the key's mip / layer slots name the subresource.
-    uint32_t& id = conversion_groups_[ConversionGroupKey{
-        layout, into_twin ? depth_texture : twin, into_twin ? twin : depth_texture, mip, layer, 1}];
-    if (id == 0) {
-        id = allocate_id();
-        GpuBindGroupEntry2 e[2] = {};
-        uint32_t count = 1;
-        e[0].binding = 0;
-        e[0].resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
-        e[0].view.dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
-        e[0].view.base_mip_level = static_cast<uint16_t>(mip);
-        e[0].view.mip_level_count = 1;
-        e[0].view.base_array_layer = layer;
-        e[0].view.array_layer_count = 1;
-        if (into_twin) {
-            e[0].resource_id = depth_texture;
-            e[0].view.aspect = static_cast<uint8_t>(stencil_plane ? GpuTextureAspect::StencilOnly
-                                                                  : GpuTextureAspect::DepthOnly);
-            e[1] = e[0];
-            e[1].binding = 1;
-            e[1].resource_id = twin;
-            e[1].view.format = twin_format;
-            e[1].view.aspect = static_cast<uint8_t>(GpuTextureAspect::All);
-            count = 2;
+    uint32_t id = 0;
+    std::vector<uint32_t> evicted;
+    {
+        std::lock_guard lock(objects_mutex_);
+        // Shares the conversion groups' map (so retiring either texture drops it): the layout id tells
+        // the two directions apart, the key's mip / layer slots name the subresource.
+        const ConversionGroupKey key{
+            layout, into_twin ? depth_texture : twin, into_twin ? twin : depth_texture, mip, layer, 1};
+        BoundedGroupEntry& slot = conversion_groups_[key];
+        const bool reused = slot.id != 0;
+        if (!reused) {
+            slot.id = allocate_id();
+            GpuBindGroupEntry2 e[2] = {};
+            uint32_t count = 1;
+            e[0].binding = 0;
+            e[0].resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
+            e[0].view.dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+            e[0].view.base_mip_level = static_cast<uint16_t>(mip);
+            e[0].view.mip_level_count = 1;
+            e[0].view.base_array_layer = layer;
+            e[0].view.array_layer_count = 1;
+            if (into_twin) {
+                e[0].resource_id = depth_texture;
+                e[0].view.aspect = static_cast<uint8_t>(stencil_plane ? GpuTextureAspect::StencilOnly
+                                                                      : GpuTextureAspect::DepthOnly);
+                e[1] = e[0];
+                e[1].binding = 1;
+                e[1].resource_id = twin;
+                e[1].view.format = twin_format;
+                e[1].view.aspect = static_cast<uint8_t>(GpuTextureAspect::All);
+                count = 2;
+            } else {
+                e[0].resource_id = twin;
+                e[0].view.format = twin_format;
+            }
+            GpuCreateBindGroup2Payload g{};
+            g.id = slot.id;
+            g.layout_id = layout;
+            g.entry_count = count;
+            emit_device_object(slot.id, encoder, [&](CommandEncoder& dst) {
+                dst.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e, count * sizeof(GpuBindGroupEntry2));
+            });
         } else {
-            e[0].resource_id = twin;
-            e[0].view.format = twin_format;
+            bind_group_budget_.record_copy_reused();
         }
-        GpuCreateBindGroup2Payload g{};
-        g.id = id;
-        g.layout_id = layout;
-        g.entry_count = count;
-        emit_device_object(id, encoder, [&](CommandEncoder& dst) {
-            dst.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e, count * sizeof(GpuBindGroupEntry2));
-        });
+        id = slot.id;
+        touch_bounded_group_lru(conversion_groups_, conversion_group_lru_, conversion_group_tick_, key,
+                                kMaxConversionBindGroups, &evicted);
+    }
+    if (!evicted.empty()) {
+        bind_group_budget_.record_copy_destroyed(evicted.size());
+        for (const uint32_t old_id : evicted) {
+            defer_destroy_resource(old_id);
+        }
     }
     return id;
 }
@@ -3328,26 +3552,37 @@ StateBridgeDevice::IndirectClamp StateBridgeDevice::indirect_clamp(CommandEncode
 
 uint32_t StateBridgeDevice::indirect_clamp_group(const IndirectClamp& clamp, uint32_t params_ring, uint32_t args,
                                                  uint32_t count, CommandEncoder& encoder) {
-    std::lock_guard lock(objects_mutex_);
-    uint32_t& id = indirect_groups_[ResourcePairKey{args, count}];
-    if (id == 0) {
-        id = allocate_id();
-        GpuBindGroupEntry2 e[4] = {};
-        const uint32_t ids[4] = {params_ring, args, count != 0 ? count : args, clamp.ring};
-        const uint64_t sizes[4] = {32, 0, 0, kIndirectWindowBytes};
-        for (uint32_t i = 0; i < 4; ++i) {
-            e[i].binding = i;
-            e[i].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
-            e[i].resource_id = ids[i];
-            e[i].size = sizes[i];
+    uint32_t id = 0;
+    std::vector<uint32_t> evicted;
+    {
+        std::lock_guard lock(objects_mutex_);
+        const ResourcePairKey key{args, count};
+        BoundedGroupEntry& slot = indirect_groups_[key];
+        if (slot.id == 0) {
+            slot.id = allocate_id();
+            GpuBindGroupEntry2 e[4] = {};
+            const uint32_t ids[4] = {params_ring, args, count != 0 ? count : args, clamp.ring};
+            const uint64_t sizes[4] = {32, 0, 0, kIndirectWindowBytes};
+            for (uint32_t i = 0; i < 4; ++i) {
+                e[i].binding = i;
+                e[i].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+                e[i].resource_id = ids[i];
+                e[i].size = sizes[i];
+            }
+            GpuCreateBindGroup2Payload g{};
+            g.id = slot.id;
+            g.layout_id = clamp.group_layout;
+            g.entry_count = 4;
+            emit_device_object(slot.id, encoder, [&](CommandEncoder& dst) {
+                dst.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e, sizeof(e));
+            });
         }
-        GpuCreateBindGroup2Payload g{};
-        g.id = id;
-        g.layout_id = clamp.group_layout;
-        g.entry_count = 4;
-        emit_device_object(id, encoder, [&](CommandEncoder& dst) {
-            dst.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e, sizeof(e));
-        });
+        id = slot.id;
+        touch_bounded_group_lru(indirect_groups_, indirect_group_lru_, indirect_group_tick_, key,
+                                kMaxIndirectBindGroups, &evicted);
+    }
+    for (const uint32_t old_id : evicted) {
+        defer_destroy_resource(old_id);
     }
     return id;
 }
@@ -3394,27 +3629,37 @@ StateBridgeDevice::IndirectConstants StateBridgeDevice::indirect_constants(Comma
 
 uint32_t StateBridgeDevice::indirect_constants_group(const IndirectConstants& pass, uint32_t ring, uint32_t args,
                                                      uint32_t count, uint32_t window_bytes, CommandEncoder& encoder) {
-    std::lock_guard lock(objects_mutex_);
-    const uint64_t key = (uint64_t{args} << 40) ^ (uint64_t{count} << 16) ^ uint64_t{window_bytes >> 10};
-    uint32_t& id = indirect_constants_groups_[key];
-    if (id == 0) {
-        id = allocate_id();
-        GpuBindGroupEntry2 e[3] = {};
-        const uint32_t ids[3] = {ring, args, count != 0 ? count : args};
-        const uint64_t sizes[3] = {window_bytes, 0, 0};
-        for (uint32_t i = 0; i < 3; ++i) {
-            e[i].binding = i;
-            e[i].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
-            e[i].resource_id = ids[i];
-            e[i].size = sizes[i];
+    uint32_t id = 0;
+    std::vector<uint32_t> evicted;
+    {
+        std::lock_guard lock(objects_mutex_);
+        const IndirectConstantsKey key{args, count, window_bytes};
+        BoundedGroupEntry& slot = indirect_constants_groups_[key];
+        if (slot.id == 0) {
+            slot.id = allocate_id();
+            GpuBindGroupEntry2 e[3] = {};
+            const uint32_t ids[3] = {ring, args, count != 0 ? count : args};
+            const uint64_t sizes[3] = {window_bytes, 0, 0};
+            for (uint32_t i = 0; i < 3; ++i) {
+                e[i].binding = i;
+                e[i].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+                e[i].resource_id = ids[i];
+                e[i].size = sizes[i];
+            }
+            GpuCreateBindGroup2Payload g{};
+            g.id = slot.id;
+            g.layout_id = pass.group_layout;
+            g.entry_count = 3;
+            emit_device_object(slot.id, encoder, [&](CommandEncoder& dst) {
+                dst.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e, sizeof(e));
+            });
         }
-        GpuCreateBindGroup2Payload g{};
-        g.id = id;
-        g.layout_id = pass.group_layout;
-        g.entry_count = 3;
-        emit_device_object(id, encoder, [&](CommandEncoder& dst) {
-            dst.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e, sizeof(e));
-        });
+        id = slot.id;
+        touch_bounded_group_lru(indirect_constants_groups_, indirect_constants_lru_, indirect_constants_tick_, key,
+                                kMaxIndirectBindGroups, &evicted);
+    }
+    for (const uint32_t old_id : evicted) {
+        defer_destroy_resource(old_id);
     }
     return id;
 }
@@ -3422,7 +3667,7 @@ uint32_t StateBridgeDevice::indirect_constants_group(const IndirectConstants& pa
 bool StateBridgeDevice::indirect_clamp_group_known(uint32_t args, uint32_t count) {
     std::lock_guard lock(objects_mutex_);
     const auto it = indirect_groups_.find(ResourcePairKey{args, count});
-    return it != indirect_groups_.end() && it->second != 0;
+    return it != indirect_groups_.end() && it->second.id != 0;
 }
 
 uint32_t StateBridgeDevice::allocate_indirect_window() {
@@ -3849,7 +4094,8 @@ CommandListBridge::CommandListBridge(StateBridgeDevice& device, CommandEncoder& 
     : device_(device),
       encoder_(encoder),
       tracker_(tracker_options(device.options())),
-      resource_states_(device.resource_states_) {
+      resource_states_(device.resource_states_),
+      budget_owner_id_(device.allocate_budget_owner_id()) {
     bind_groups_.set_slot_source(device.options().slot_source);
     g_live_command_lists.fetch_add(1, std::memory_order_relaxed);
     device_.attach_bridge(this);
@@ -3862,6 +4108,7 @@ CommandListBridge::~CommandListBridge() {
     // Deferred, because a group may still be referenced by a recording submitted this frame.
     {
         std::lock_guard lock(cache_mutex_);
+        unpin_all_budget_bind_groups_locked();
         std::vector<uint32_t> ids;
         bind_groups_.clear(&ids);
         warm_evict_scratch_.clear();
@@ -3889,6 +4136,7 @@ CommandListBridge::~CommandListBridge() {
         }
         empty_bind_groups_.clear();
         for (const uint32_t id : ids) {
+            device_.bind_group_budget().untrack(id, /*was_evicted=*/false);
             device_.defer_destroy_resource(id);
         }
     }
@@ -3966,6 +4214,7 @@ void CommandListBridge::invalidate_resources_locked(std::span<const uint32_t> re
         if (!last_ref) {
             continue;  // Another command list still holds a ref to this device-shared group.
         }
+        device_.bind_group_budget().untrack(bg_id, /*was_evicted=*/false);
         ++stats_.bind_groups_invalidated;
         invalidated_bgs_to_retire_.push_back(bg_id);
         if (retired_bgs != nullptr) {
@@ -4051,17 +4300,162 @@ void CommandListBridge::drain_invalidations_locked() {
     }
     std::vector<uint32_t> resources;
     std::vector<uint32_t> views;
+    std::vector<uint32_t> budget_evictions;
     {
         std::lock_guard lock(pending_mutex_);
         resources.swap(pending_invalidated_resources_);
         views.swap(pending_invalidated_views_);
+        budget_evictions.swap(pending_budget_evictions_);
         seen_invalidation_epoch_ = pending_invalidation_epoch_.load(std::memory_order_relaxed);
     }
     std::vector<uint32_t> retired_bgs;
-    invalidate_resources_locked(resources, views, &retired_bgs);
+    if (!resources.empty() || !views.empty()) {
+        invalidate_resources_locked(resources, views, &retired_bgs);
+    }
+    if (!budget_evictions.empty()) {
+        evict_budget_bind_groups_locked(budget_evictions, &retired_bgs);
+    }
     for (const uint32_t bg_id : retired_bgs) {
         device_.defer_destroy_resource(bg_id);
     }
+}
+
+void CommandListBridge::pin_budget_bind_group_locked(uint32_t bg_id) {
+    if (bg_id == 0) {
+        return;
+    }
+    if (pinned_budget_set_.insert(bg_id).second) {
+        pinned_budget_bgs_.push_back(bg_id);
+        device_.bind_group_budget().pin(bg_id);
+    }
+}
+
+void CommandListBridge::unpin_all_budget_bind_groups_locked() {
+    if (pinned_budget_bgs_.empty()) {
+        return;
+    }
+    device_.bind_group_budget().unpin_batch(pinned_budget_bgs_);
+    pinned_budget_bgs_.clear();
+    pinned_budget_set_.clear();
+}
+
+void CommandListBridge::try_unpin_if_executed() {
+    if (t_building_bridge == this) {
+        return;
+    }
+    std::unique_lock cache_lock(cache_mutex_, std::try_to_lock);
+    if (!cache_lock.owns_lock()) {
+        return;
+    }
+    bool can_unpin = false;
+    {
+        std::lock_guard rec_lock(recorded_mutex_);
+        can_unpin = executed_;
+    }
+    if (can_unpin) {
+        unpin_all_budget_bind_groups_locked();
+    }
+}
+
+void CommandListBridge::evict_budget_bind_groups_locked(std::span<const uint32_t> candidate_ids,
+                                                        std::vector<uint32_t>* to_destroy) {
+    if (candidate_ids.empty()) {
+        return;
+    }
+    // Never evict a bind group pinned by this list's active or unsubmitted recording.
+    std::vector<uint32_t> evictable;
+    evictable.reserve(candidate_ids.size());
+    for (const uint32_t id : candidate_ids) {
+        if (id != 0 && pinned_budget_set_.count(id) == 0) {
+            evictable.push_back(id);
+        }
+    }
+    if (evictable.empty()) {
+        return;
+    }
+    std::vector<uint32_t> evicted_ids;
+    bind_groups_.evict_gpu_ids(evictable, &evicted_ids, nullptr);
+    for (const uint32_t bg_id : evicted_ids) {
+        for (MemoryBindGroup& m : memory_groups_) {
+            if (m.built.gpu_id == bg_id) {
+                m.invalidated = true;
+            }
+        }
+        const bool last_ref =
+            release_bind_group_locked(bg_id, /*allow_warm_park=*/false, nullptr, /*count_budget_evict=*/true);
+        if (!last_ref && !device_.is_device_shared_mode()) {
+            continue;
+        }
+        redirects_.erase(bg_id);
+        scoped_bind_groups_.erase(bg_id);
+        for (BoundGroup& b : render_groups_) {
+            if (b.bind_group_id == bg_id) {
+                b.bind_group_id = 0;
+                b.clear_offsets();
+            }
+        }
+        for (BoundGroup& b : compute_groups_) {
+            if (b.bind_group_id == bg_id) {
+                b.bind_group_id = 0;
+                b.clear_offsets();
+            }
+        }
+        if (!last_ref) {
+            continue;  // Another command list still references this device-shared group.
+        }
+        device_.bind_group_budget().untrack(bg_id, /*was_evicted=*/true);
+        if (to_destroy != nullptr) {
+            to_destroy->push_back(bg_id);
+        }
+    }
+    if (!empty_bind_groups_.empty()) {
+        for (auto it = empty_bind_groups_.begin(); it != empty_bind_groups_.end();) {
+            const uint32_t id = it->second;
+            if (std::find(evictable.begin(), evictable.end(), id) != evictable.end()) {
+                it = empty_bind_groups_.erase(it);
+                for (BoundGroup& b : render_groups_) {
+                    if (b.bind_group_id == id) {
+                        b.bind_group_id = 0;
+                        b.clear_offsets();
+                    }
+                }
+                for (BoundGroup& b : compute_groups_) {
+                    if (b.bind_group_id == id) {
+                        b.bind_group_id = 0;
+                        b.clear_offsets();
+                    }
+                }
+                device_.bind_group_budget().untrack(id, /*was_evicted=*/true);
+                if (to_destroy != nullptr) {
+                    to_destroy->push_back(id);
+                }
+            } else {
+                ++it;
+            }
+        }
+    }
+}
+
+bool CommandListBridge::try_evict_budget_bind_groups(std::span<const uint32_t> candidate_ids,
+                                                     std::vector<uint32_t>* to_destroy) {
+    if (t_building_bridge == this) {
+        return false;
+    }
+    std::unique_lock lock(cache_mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return false;
+    }
+    evict_budget_bind_groups_locked(candidate_ids, to_destroy);
+    return true;
+}
+
+void CommandListBridge::queue_budget_eviction(std::span<const uint32_t> candidate_ids) {
+    if (candidate_ids.empty()) {
+        return;
+    }
+    std::lock_guard lock(pending_mutex_);
+    pending_budget_evictions_.insert(pending_budget_evictions_.end(), candidate_ids.begin(), candidate_ids.end());
+    pending_invalidation_epoch_.fetch_add(1, std::memory_order_release);
 }
 
 void CommandListBridge::flush_invalidations() {
@@ -4174,6 +4568,7 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
     clear_recorded_resources(false);
     {
         std::lock_guard lock(cache_mutex_);
+        unpin_all_budget_bind_groups_locked();
         drain_invalidations_locked();
         std::vector<uint32_t> retired_bgs;
         retired_bgs.swap(invalidated_bgs_to_retire_);
@@ -4183,13 +4578,15 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
             }
         }
         std::vector<uint32_t> evicted;
-        const bool pressure = d3d::descriptor_live_counts().cached_bind_groups > kGlobalCachedBindGroups;
+        const bool pressure = d3d::descriptor_live_counts().cached_bind_groups > kGlobalCachedBindGroups ||
+                              device_.bind_group_budget().under_pressure();
         bind_groups_.end_epoch(kMaxCachedBindGroups, &evicted, pressure ? kPressureCachedBindGroups : kMaxCachedBindGroups);
         warm_evict_scratch_.clear();
         for (const uint32_t id : evicted) {
-            if (!release_bind_group_locked(id, true, &warm_evict_scratch_)) {
+            if (!release_bind_group_locked(id, true, &warm_evict_scratch_, /*count_budget_evict=*/true)) {
                 continue;  // #663: still named by another cache entry (or parked in device warm pool)
             }
+            device_.bind_group_budget().untrack(id, /*was_evicted=*/true);
             redirects_.erase(id);
             if (device_.is_device_shared_mode()) {
                 device_.defer_destroy_resource(id);
@@ -4207,11 +4604,13 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
         if (device_.is_device_shared_mode()) {
             for (const uint32_t id : refresh_owned_ids_) {
                 if (release_bind_group_locked(id, true, &warm_evict_scratch_)) {
+                    device_.bind_group_budget().untrack(id, /*was_evicted=*/false);
                     device_.defer_destroy_resource(id);
                 }
             }
         } else {
             for (const uint32_t id : refresh_owned_ids_) {
+                device_.bind_group_budget().untrack(id, /*was_evicted=*/false);
                 device_.destroy_or_defer_resource(id, encoder_);
             }
         }
@@ -4220,6 +4619,9 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
             device_.defer_destroy_resource(wid);
         }
         warm_evict_scratch_.clear();
+    }
+    if (device_.bind_group_budget().over_limit()) {
+        device_.enforce_bind_group_budget(device_.is_device_shared_mode() ? nullptr : &encoder_);
     }
     tracker_.reset();
     root_args_.reset();
@@ -4279,10 +4681,14 @@ void CommandListBridge::Present() {
     }
     {
         std::lock_guard lock(cache_mutex_);
+        unpin_all_budget_bind_groups_locked();
         drain_invalidations_locked();
         invalidated_bgs_to_retire_.clear();
     }
     clear_recorded_resources(true);
+    if (device_.bind_group_budget().over_limit()) {
+        device_.enforce_bind_group_budget(nullptr);
+    }
     device_.present(encoder_);
 }
 
@@ -4900,6 +5306,7 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint /*bind_point*/,
                 std::memcmp(sit->second.entries.data(), entries.data(), entry_bytes) == 0) {
                 ++sit->second.refs;
                 cached->gpu_id = it->second;
+                device_.bind_group_budget().touch(it->second);
                 ++stats_.bind_groups_shared;
                 if (cached->from_memory && plan != nullptr) {
                     note_memory_group(group, *plan, *cached, kNoPacket);
@@ -4915,6 +5322,7 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint /*bind_point*/,
     header.flags = flags;
     encoder_.emit_packet(GpuOpcode::CreateBindGroup2, &header, sizeof(header), entries.data(), entry_bytes);
     cached->gpu_id = header.id;
+    device_.bind_group_budget().track(header.id, budget_owner_id_);
     ++stats_.bind_groups_created;
     if (share) {
         SharedBindGroup& s = shared_groups_[header.id];
@@ -4973,9 +5381,10 @@ void CommandListBridge::note_created_entries(const StateBridgeDevice::GroupLayou
 }
 
 bool CommandListBridge::release_bind_group_locked(uint32_t id, bool allow_warm_park,
-                                                  std::vector<uint32_t>* warm_evicted) {
+                                                  std::vector<uint32_t>* warm_evicted,
+                                                  bool count_budget_evict) {
     if (device_.is_device_shared_mode()) {
-        return device_.release_shared_bind_group(id, allow_warm_park, warm_evicted);
+        return device_.release_shared_bind_group(id, allow_warm_park, warm_evicted, count_budget_evict);
     }
     const auto it = shared_groups_.find(id);
     if (it == shared_groups_.end()) {
@@ -5527,6 +5936,7 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
                     m.built.gpu_id = header.id;
                     m.entries_offset = kNoPacket;
                     refresh_owned_ids_.push_back(header.id);
+                    device_.bind_group_budget().track(header.id, budget_owner_id_);
                     ++stats_.bind_groups_refresh_created;
                     ++stats_.bind_groups_refresh_split;
                 } else {
@@ -5557,6 +5967,7 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
             ++stats_.memory_bind_groups_refreshed;
         }
         note_bind_group_used_locked(m.built, m.built.gpu_id);
+        pin_budget_bind_group_locked(m.built.gpu_id);
         sync_bound_textures(*m.group, m.built, prelude);
     }
     drain_invalidations_locked();
@@ -6334,7 +6745,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                                           const std::vector<d3d::BindGroupPlan>& plans,
                                           std::vector<BoundGroup>* bound,
                                           bool track_usage) {
-    std::lock_guard cache_lock(cache_mutex_);
+    std::unique_lock cache_lock(cache_mutex_);
     drain_invalidations_locked();
     bound->resize(layout->groups.size());
     bool null_unresolved = false, null_empty = false;  // fallback path accounting, see BridgeStats
@@ -6358,12 +6769,14 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                 header.id = device_.allocate_id();
                 header.layout_id = group.id;
                 encoder_.emit_packet(GpuOpcode::CreateBindGroup2, &header, sizeof(header));
+                device_.bind_group_budget().track(header.id, budget_owner_id_);
                 ++stats_.bind_groups_created;
                 ++stats_.bind_groups_empty_created;
                 it = empty_bind_groups_.emplace(group.id, header.id).first;
             }
             bind_group_id = it->second;
             note_recorded_resource(bind_group_id);
+            pin_budget_bind_group_locked(bind_group_id);
         } else {
             const uint64_t heap_misses_before = bind_groups_.heap_index_misses();
             const uint64_t cb_misses_before = bind_groups_.cb_index_misses();
@@ -6387,6 +6800,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                     if (lookup.retired_gpu_id == 0) {
                         lookup.retired_gpu_id = old_id;
                     } else if (old_id != 0 && release_bind_group_locked(old_id, false, nullptr)) {
+                        device_.bind_group_budget().untrack(old_id, /*was_evicted=*/false);
                         redirects_.erase(old_id);
                         if (device_.is_device_shared_mode()) {
                             device_.defer_destroy_resource(old_id);
@@ -6432,6 +6846,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                 if (lookup.retired_gpu_id != 0) {
                     warm_evict_scratch_.clear();
                     if (release_bind_group_locked(lookup.retired_gpu_id, !retired_was_stale, &warm_evict_scratch_)) {
+                        device_.bind_group_budget().untrack(lookup.retired_gpu_id, /*was_evicted=*/false);
                         redirects_.erase(lookup.retired_gpu_id);
                         if (device_.is_device_shared_mode()) {
                             device_.defer_destroy_resource(lookup.retired_gpu_id);
@@ -6459,6 +6874,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                     return false;
                 }
                 if (release_bind_group_locked(old_id, false, nullptr)) {
+                    device_.bind_group_budget().untrack(old_id, /*was_evicted=*/false);
                     redirects_.erase(old_id);
                     if (device_.is_device_shared_mode()) {
                         device_.defer_destroy_resource(old_id);
@@ -6477,6 +6893,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                     return false;
                 }
                 if (release_bind_group_locked(old_id, false, nullptr)) {
+                    device_.bind_group_budget().untrack(old_id, /*was_evicted=*/false);
                     redirects_.erase(old_id);
                     if (device_.is_device_shared_mode()) {
                         device_.defer_destroy_resource(old_id);
@@ -6495,6 +6912,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                 memory_index = note_memory_group(group, plans[g], *cached, kNoPacket);  // this entry's
             }
             note_bind_group_used_locked(*cached, bind_group_id);
+            pin_budget_bind_group_locked(bind_group_id);
             for (size_t i = 0; i < group.entries.size(); ++i) {
                 if ((group.entries[i].flags & GpuBindGroupLayoutEntryFlags::HasDynamicOffset) == 0) {
                     continue;
@@ -6565,6 +6983,10 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
     }
     stats_.null_bound_unresolved += null_unresolved ? 1u : 0u;
     stats_.null_bound_empty += null_empty ? 1u : 0u;
+    cache_lock.unlock();
+    if (device_.bind_group_budget().over_limit()) {
+        device_.enforce_bind_group_budget(nullptr);
+    }
     return true;
 }
 

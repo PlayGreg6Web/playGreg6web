@@ -3668,6 +3668,68 @@ size_t BindGroupCache::evict_resources_and_views(std::span<const uint32_t> resou
     return dropped;
 }
 
+size_t BindGroupCache::evict_gpu_ids(std::span<const uint32_t> gpu_ids,
+                                     std::vector<uint32_t>* retired,
+                                     std::vector<uint64_t>* evicted_key_hashes) {
+    if (size_ == 0 || gpu_ids.empty()) {
+        return 0;
+    }
+    const bool sort_ids = gpu_ids.size() > 8;
+    if (sort_ids) {
+        scratch_evict_res_.assign(gpu_ids.begin(), gpu_ids.end());
+        std::sort(scratch_evict_res_.begin(), scratch_evict_res_.end());
+    }
+    auto contains = [&](uint32_t id) noexcept -> bool {
+        if (id == 0) {
+            return false;
+        }
+        if (sort_ids) {
+            return std::binary_search(scratch_evict_res_.begin(), scratch_evict_res_.end(), id);
+        }
+        for (const uint32_t candidate : gpu_ids) {
+            if (candidate == id) {
+                return true;
+            }
+        }
+        return false;
+    };
+    size_t dropped = 0;
+    for (Slot& s : table_) {
+        if (s.state == kBindSlotOccupied && contains(s.entry->gpu_id)) {
+            if (retired != nullptr && s.entry->gpu_id != 0) {
+                retired->push_back(s.entry->gpu_id);
+            }
+            if (evicted_key_hashes != nullptr) {
+                evicted_key_hashes->push_back(s.hash);
+            }
+            if (last_entry_ == s.entry.get()) {
+                last_entry_ = nullptr;
+                last_hash_ = 0;
+                last_layout_key_ = 0;
+            }
+            recycle_entry(std::move(s.entry));
+            s.state = kBindSlotTombstone;
+            --size_;
+            ++tombstones_;
+            ++dropped;
+        }
+    }
+    if (size_ == 0 && tombstones_ > 0) {
+        for (Slot& s : table_) {
+            s.state = kBindSlotEmpty;
+            s.hash = 0;
+        }
+        tombstones_ = 0;
+    } else if (tombstones_ > size_ && !table_.empty() && (size_ + tombstones_) * 10 >= table_.size() * 7) {
+        rehash(table_.size());
+    }
+    if (dropped != 0 && filter_notes_ > 2 * size_ + 256) {
+        rebuild_id_filter();
+    }
+    track_size();
+    return dropped;
+}
+
 size_t BindGroupCache::end_epoch(size_t max_entries, std::vector<uint32_t>* retired, size_t trim_over) {
     size_t dropped = 0;
     if (trim_over > max_entries) {

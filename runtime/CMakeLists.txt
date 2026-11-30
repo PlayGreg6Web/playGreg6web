@@ -54,6 +54,7 @@ add_library(playgta6_core STATIC
     gpu/xbox_embedded_native.cpp
     gpu/present_pacing.cpp
     gpu/texture_budget.cpp
+    gpu/bind_group_budget.cpp
     gpu/small_texture_pool.cpp
     gpu/d3d12_xs_dump.cpp
     gpu/shader_pack_index.cpp
@@ -464,6 +465,9 @@ else()
     add_executable(test_texture_budget ../tests/test_texture_budget.cpp)
     target_link_libraries(test_texture_budget PRIVATE playgta6_core)
     add_test(NAME playgta6_texture_budget_tests COMMAND test_texture_budget)
+    add_executable(test_bind_group_budget ../tests/test_bind_group_budget.cpp)
+    target_link_libraries(test_bind_group_budget PRIVATE playgta6_core)
+    add_test(NAME playgta6_bind_group_budget_tests COMMAND test_bind_group_budget)
     add_executable(test_depth_twin ../tests/test_depth_twin.cpp)
     target_link_libraries(test_depth_twin PRIVATE playgta6_core)
     add_test(NAME playgta6_depth_twin_tests COMMAND test_depth_twin)
