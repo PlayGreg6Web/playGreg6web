@@ -96,6 +96,38 @@ inline PipeReplayPlan plan_pipeline_replay(const std::vector<ReplayPipe>& pipes,
     return plan;
 }
 
+// How the recovery waits for its hot pipelines. A pipeline whose shader is still on a shader worker is
+// only handed to Dawn once it is settled, so waiting for the hot ones one by one (settle, then wait for
+// the compile, then the next) built them serially: 1,198 hot pipelines, 329 compiled in the 3 s cap.
+// Now every hot pipeline is handed over first (a sweep of the ones whose shaders are ready, then the
+// rest in queue order, blocking on a shader only when nothing else is left to start), so Dawn's pool
+// compiles them side by side, and only then are they waited for in the same order.
+//   issue(i, left_ns)  true once the compile of hot pipeline i runs (or is done); left_ns = 0: no blocking
+//   finish(i, left_ns) true once that compile is done; false when left_ns ran out first
+//   now_ns()           monotonic clock
+// Returns how many pipelines were not finished when `budget_ns` ran out.
+template <class Issue, class Finish, class Clock>
+size_t wait_hot_pipelines_parallel(size_t count, uint64_t budget_ns, Issue issue, Finish finish, Clock now_ns) {
+    const uint64_t t0 = now_ns();
+    auto left = [&] {
+        const uint64_t spent = now_ns() - t0;
+        return spent >= budget_ns ? uint64_t{0} : budget_ns - spent;
+    };
+    std::vector<uint8_t> issued(count, 0);
+    for (size_t i = 0; i < count; ++i) issued[i] = issue(i, 0) ? 1 : 0;
+    for (size_t i = 0; i < count; ++i)
+        if (!issued[i]) issued[i] = issue(i, left()) ? 1 : 0;
+    size_t unfinished = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (!issued[i]) {
+            ++unfinished;
+            continue;
+        }
+        if (!finish(i, left())) ++unfinished;
+    }
+    return unfinished;
+}
+
 // The pipeline-creation counters of the executor's stats. A replay bumps every one of them again, so
 // a run with one recovery used to report its pipelines twice; the replay's share is split off.
 struct PipeCounters {

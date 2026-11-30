@@ -3407,21 +3407,23 @@ struct NativeExecutor::Impl {
     // Returns how many were still compiling. The frames after a recovery then draw with them instead of
     // dropping their draws as pipeline_pending while the (much larger) rest of the queue drains.
     uint64_t wait_hot_pipelines(uint64_t budget_ns) {
-        const uint64_t t0 = now_ns();
-        uint64_t unfinished = 0;
+        std::vector<const AsyncSlot*> slots;
+        slots.reserve(replay_hot.size());
         for (const auto& [id, compute] : replay_hot) {
-            if (lost) break;
-            const uint64_t spent = now_ns() - t0;
-            const uint64_t left = spent >= budget_ns ? 0 : budget_ns - spent;
             const AsyncSlot* slot = nullptr;
             if (compute) {
                 if (auto it = compute_pipelines.find(id); it != compute_pipelines.end()) slot = &it->second;
             } else if (auto it = render_pipelines.find(id); it != render_pipelines.end()) {
                 slot = &it->second;
             }
-            if (slot && !wait_pipe_for(*slot, left)) ++unfinished;
+            if (slot) slots.push_back(slot);
         }
-        return unfinished;
+        // All of them are handed to Dawn before the first is waited for (recovery_replay_model.h): its pool
+        // compiles them in parallel instead of one after the other.
+        return wait_hot_pipelines_parallel(
+            slots.size(), budget_ns,
+            [&](size_t i, uint64_t left) { return lost || !slots[i]->deferred || settle(*slots[i], left); },
+            [&](size_t i, uint64_t left) { return lost || wait_pipe_for(*slots[i], left); }, [] { return now_ns(); });
     }
 
     // Drops every object of the lost device (the executor's own state; the journal stays).

@@ -1412,6 +1412,64 @@ void test_fit_failure_classes() {
     CHECK(src[1] == FitSource::Empty && src[2] == FitSource::Explicit && src[0] == FitSource::Wgsl);
 }
 
+// Device-loss recovery: the hot pipelines are all handed to Dawn before the first is waited for.
+void test_recovery_hot_wait_parallel() {
+    using namespace playgta6::gpu::native_exec;
+    // A fake clock: every finish() that has to wait advances it by 10 ms (a compile Dawn had not started).
+    uint64_t clock = 0;
+    auto now = [&] { return clock; };
+    std::vector<std::string> log;
+    constexpr uint64_t kMs = 1000000ull;
+
+    // 6 pipelines; 1 and 4 have a shader still on a worker (issue fails unless it may block).
+    std::vector<bool> ready = {true, false, true, true, false, true};
+    std::vector<bool> compiled(6, false);
+    auto issue = [&](size_t i, uint64_t left) {
+        if (!ready[i] && left == 0) return false;
+        ready[i] = true;
+        compiled[i] = true;
+        log.push_back("i" + std::to_string(i));
+        return true;
+    };
+    auto finish = [&](size_t i, uint64_t left) {
+        log.push_back("f" + std::to_string(i));
+        if (left < 10 * kMs) return false;
+        clock += 10 * kMs;
+        return static_cast<bool>(compiled[i]);
+    };
+    size_t unfinished = wait_hot_pipelines_parallel(6, 1000 * kMs, issue, finish, now);
+    CHECK(unfinished == 0);
+    // Ready ones first (sweep), then the ones that had to wait for their shader, then the waits in order.
+    const std::vector<std::string> want = {"i0", "i2", "i3", "i5", "i1", "i4", "f0", "f1", "f2", "f3", "f4", "f5"};
+    CHECK(log == want);
+
+    // The budget runs out during the waits: the ones left count as unfinished (never waited for twice).
+    clock = 0;
+    log.clear();
+    ready.assign(6, true);
+    compiled.assign(6, false);
+    unfinished = wait_hot_pipelines_parallel(6, 35 * kMs, issue, finish, now);
+    CHECK(unfinished == 3);  // 10, 20, 30 ms spent; the 4th finish sees 5 ms left
+    size_t issues_before_first_finish = 0;
+    for (const auto& l : log) {
+        if (l[0] == 'f') break;
+        ++issues_before_first_finish;
+    }
+    CHECK(issues_before_first_finish == 6);
+
+    // A pipeline that never became issuable (budget gone before its shader) counts, without a finish call.
+    clock = 0;
+    log.clear();
+    ready.assign(6, true);
+    ready[3] = false;
+    auto never = [&](size_t i, uint64_t left) { return i == 3 ? false : issue(i, left); };
+    unfinished = wait_hot_pipelines_parallel(6, 1000 * kMs, never, finish, now);
+    CHECK(unfinished == 1);
+    CHECK(std::count(log.begin(), log.end(), std::string("f3")) == 0);
+
+    CHECK(wait_hot_pipelines_parallel(0, 10 * kMs, issue, finish, now) == 0);
+}
+
 // Device-loss recovery: the replay's phases, the pipelines queued by recent use, and the recompile account.
 void test_recovery_replay_model() {
     using namespace playgta6::gpu::native_exec;
@@ -2656,6 +2714,7 @@ int main() {
     test_target_dump_model();
     test_pipe_wait_budget();
     test_recovery_replay_model();
+    test_recovery_hot_wait_parallel();
     test_shader_workers();
     test_remap_bindings_match();
     test_raise_remap_min_sizes();
