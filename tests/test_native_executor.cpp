@@ -6650,6 +6650,22 @@ diagnostic(off, derivative_uniformity);
     }
 }
 
+// An executor the harness drops right before the process exits (skip_host_teardown) is destroyed
+// without freeing its host caches; the device is still destroyed, so another executor keeps working.
+void test_skip_host_teardown(const ExecutorOptions& opts) {
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto exiting = NativeExecutor::create(opts, &status, &error);
+    CHECK(exiting != nullptr);
+    if (!exiting) return;
+    test_clear_present(*exiting);
+    exiting->skip_host_teardown();
+    exiting.reset();
+    auto next = NativeExecutor::create(opts, &status, &error);
+    CHECK(next != nullptr);
+    if (next) test_clear_present(*next);
+}
+
 int main() {
     if (const char* v = std::getenv("PG6_TEST_REAL_TDR"); v && *v == '1') return test_real_tdr();
     ExecutorOptions opts;
@@ -6745,6 +6761,7 @@ int main() {
     test_usage_snapshots(*ex);
     test_usage_scope_skips(*ex);
     test_rt_bvh_prelude_compute();
+    test_skip_host_teardown(opts);
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

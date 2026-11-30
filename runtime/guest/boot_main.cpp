@@ -1451,6 +1451,7 @@ bool start_live_window() {
     options.fixed_stream_size = true;
     g_live.set_tick_hook(&live_title_tick, 250);
     g_live.set_finish_hook([](ne::NativeExecutor& exec) {
+        exec.skip_host_teardown();  // the harness exits after the pump: no object-by-object free
         std::lock_guard<std::mutex> lock(g_live_final_mutex);
         g_live_final_stats = exec.stats_json();
         if (exec.faulted()) {

@@ -714,6 +714,11 @@ public:
     // descriptor), each handle named by the stream id it belongs to; "none" for an unknown id.
     std::string debug_describe_bind_group(uint32_t id) const;
     bool faulted() const;
+    // The process exits right after this executor: its destructor still joins the screenshot writes,
+    // stops the shader workers and destroys the device, but leaves the host-side caches (shader modules
+    // with their Tint programs, pipelines, bind groups) to the process exit. Freeing them one by one
+    // took over 40 s after a long cold-cache run while the title's threads kept running.
+    void skip_host_teardown();
 
     uint64_t frame_count() const;
     const ExecutorStats& stats() const;

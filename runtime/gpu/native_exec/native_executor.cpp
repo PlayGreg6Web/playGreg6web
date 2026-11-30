@@ -750,6 +750,7 @@ struct Impl_ReadbackEntry {
 
 struct NativeExecutor::Impl {
     ExecutorOptions options;
+    bool exiting = false;  // skip_host_teardown(): the destructor leaves the host-side state to the process exit
     BlobCache blob_cache;  // before the device: Dawn may call the hooks until the device is gone
     wgpu::Instance instance;
     std::unique_ptr<dawn::native::Instance> native_instance;  // --adapter warp: enumerates the CPU adapter
@@ -13019,7 +13020,10 @@ NativeExecutor::~NativeExecutor() {
         // the producer's counter and their callback state is freed.
         for (int i = 0; i < 100 && impl_->pending_maps > 0; ++i) impl_->instance.ProcessEvents();
     }
+    if (impl_ && impl_->exiting) (void)impl_.release();  // freed by the process exit, not one object at a time
 }
+
+void NativeExecutor::skip_host_teardown() { impl_->exiting = true; }
 
 bool NativeExecutor::load_wgsl_pack(const std::string& path, std::string* error) {
     std::string local;
