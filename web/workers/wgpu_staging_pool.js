@@ -73,10 +73,16 @@
   });
 
   function resolveMemoryProfile(profile) {
-    if (typeof profile !== 'string' || profile.trim().length === 0) {
+    if (typeof profile !== 'string' || profile.length === 0) {
       return MEMORY_PROFILES.default;
     }
+    if (Object.prototype.hasOwnProperty.call(MEMORY_PROFILES, profile)) {
+      return MEMORY_PROFILES[profile];
+    }
     const key = profile.trim().toLowerCase();
+    if (key.length === 0) {
+      return MEMORY_PROFILES.default;
+    }
     return Object.prototype.hasOwnProperty.call(MEMORY_PROFILES, key)
       ? MEMORY_PROFILES[key]
       : MEMORY_PROFILES.default;
@@ -88,6 +94,9 @@
         `WgpuStagingPool pressure level must be 'normal', 'low', 'moderate', 'high', or 'critical', got ${String(level)}`
       );
     }
+    if (Object.prototype.hasOwnProperty.call(PRESSURE_BUDGET_RATIOS, level)) {
+      return level;
+    }
     const normalized = level.trim().toLowerCase();
     if (!Object.prototype.hasOwnProperty.call(PRESSURE_BUDGET_RATIOS, normalized)) {
       throw new RangeError(
@@ -95,6 +104,24 @@
       );
     }
     return normalized;
+  }
+
+  function roundUpToAlignment(v, a) {
+    return Math.ceil(v / a) * a;
+  }
+
+  function mipLevelDim(base, m) {
+    return m >= 31 ? 1 : Math.max(1, base >>> m);
+  }
+
+  function removeAtIndexInPlace(arr, idx) {
+    const item = arr[idx];
+    const lastIdx = arr.length - 1;
+    for (let i = idx; i < lastIdx; i += 1) {
+      arr[i] = arr[i + 1];
+    }
+    arr.pop();
+    return item;
   }
 
   function alignChunkCapDown(value, fallback) {
@@ -437,11 +464,9 @@
     const blockW = Math.max(1, Math.floor(Number(geom && geom.blockW) || 1));
     const blockH = Math.max(1, Math.floor(Number(geom && geom.blockH) || 1));
     const blockBytes = Math.max(1, Math.floor(Number(geom && geom.blockBytes) || 4));
-    const roundUp = (v, a) => Math.ceil(v / a) * a;
-    const level = (base, m) => (m >= 31 ? 1 : Math.max(1, base >>> m));
 
-    const widestBlocksX = roundUp(width, blockW) / blockW;
-    const widestRow = roundUp(widestBlocksX * blockBytes, CLEAR_TEXTURE_ROW_ALIGN);
+    const widestBlocksX = roundUpToAlignment(width, blockW) / blockW;
+    const widestRow = roundUpToAlignment(widestBlocksX * blockBytes, CLEAR_TEXTURE_ROW_ALIGN);
     const cap = Math.max(
       widestRow,
       Math.floor(Number(maxChunkBytes) || CLEAR_TEXTURE_ZERO_BUFFER_BYTES)
@@ -450,13 +475,13 @@
     const copies = [];
     let maxRequiredBytes = 0;
     for (let m = 0; m < mips; m += 1) {
-      const mw = roundUp(level(width, m), blockW);
-      const mh = is1D ? 1 : roundUp(level(height, m), blockH);
-      const md = is3D ? level(depthOrLayers, m) : depthOrLayers;
+      const mw = roundUpToAlignment(mipLevelDim(width, m), blockW);
+      const mh = is1D ? 1 : roundUpToAlignment(mipLevelDim(height, m), blockH);
+      const md = is3D ? mipLevelDim(depthOrLayers, m) : depthOrLayers;
       const blocksX = mw / blockW;
       const rowsFull = mh / blockH;
       const tightRow = blocksX * blockBytes;
-      const bytesPerRow = roundUp(tightRow, CLEAR_TEXTURE_ROW_ALIGN);
+      const bytesPerRow = roundUpToAlignment(tightRow, CLEAR_TEXTURE_ROW_ALIGN);
       const sliceBytes = rowsFull * bytesPerRow;
       if (sliceBytes <= cap) {
         const per = Math.max(1, Math.min(md, Math.floor(cap / sliceBytes)));
@@ -526,21 +551,34 @@
     const d0 = is1D ? 1 : Math.max(1, Math.floor(Number(depthOrArrayLayers) || 1));
     const mips = Math.max(1, Math.floor(Number(mipLevelCount) || 1));
     const samples = Math.max(1, Math.floor(Number(sampleCount) || 1));
-    const fmtKey = typeof format === 'string' ? format.trim().toLowerCase() : 'rgba8unorm';
-    const bcBlockBytes = TEXTURE_BLOCK_FORMAT_BYTES[fmtKey] || 0;
-    const bpp = bcBlockBytes > 0 ? 0 : TEXTURE_FORMAT_BPP[fmtKey] || 4;
+    let bcBlockBytes = 0;
+    let bpp = 4;
+    if (typeof format === 'string' && format.length > 0) {
+      if (Object.prototype.hasOwnProperty.call(TEXTURE_BLOCK_FORMAT_BYTES, format)) {
+        bcBlockBytes = TEXTURE_BLOCK_FORMAT_BYTES[format];
+        bpp = 0;
+      } else if (Object.prototype.hasOwnProperty.call(TEXTURE_FORMAT_BPP, format)) {
+        bpp = TEXTURE_FORMAT_BPP[format];
+      } else {
+        const fmtKey = format.trim().toLowerCase();
+        bcBlockBytes = TEXTURE_BLOCK_FORMAT_BYTES[fmtKey] || 0;
+        bpp = bcBlockBytes > 0 ? 0 : TEXTURE_FORMAT_BPP[fmtKey] || 4;
+      }
+    }
 
     let total = 0;
+    let mw = w0;
+    let mh = h0;
+    let md = d0;
     for (let mip = 0; mip < mips; mip += 1) {
-      const scale = mip >= 31 ? Infinity : Math.pow(2, mip);
-      const mw = scale === Infinity ? 1 : Math.max(1, Math.floor(w0 / scale));
-      const mh = is1D ? 1 : scale === Infinity ? 1 : Math.max(1, Math.floor(h0 / scale));
-      const md = is3D ? (scale === Infinity ? 1 : Math.max(1, Math.floor(d0 / scale))) : d0;
       if (bcBlockBytes > 0) {
         total += Math.ceil(mw / 4) * Math.ceil(mh / 4) * bcBlockBytes * md * samples;
       } else {
         total += mw * mh * md * bpp * samples;
       }
+      if (mw > 1) mw = Math.floor(mw / 2);
+      if (!is1D && mh > 1) mh = Math.floor(mh / 2);
+      if (is3D && md > 1) md = Math.floor(md / 2);
     }
     return total;
   }
@@ -779,6 +817,10 @@
       return this._maxDirectWriteChunkBytes;
     }
 
+    get maxDirectWriteTextureChunkBytes() {
+      return this._maxDirectWriteTextureChunkBytes;
+    }
+
     get effectiveMaxPoolBytes() {
       return this._effectiveMaxPoolBytes;
     }
@@ -911,29 +953,30 @@
 
       this._acquireCount += 1;
 
-      // Best-fit search across idle slabs with matching usage (avoids unbounded growth).
+      // Best-fit search across idle slabs with matching usage (purging externally destroyed slabs).
+      const idleSlabs = this._idleSlabs;
       let bestIdx = -1;
       let bestSize = Infinity;
-      for (let i = 0; i < this._idleSlabs.length; i += 1) {
-        const candidate = this._idleSlabs[i];
-        if (
-          candidate.usage === usage &&
-          candidate.size >= alignedSize &&
-          candidate.size < bestSize &&
-          candidate.buffer &&
-          candidate.buffer.destroyed !== true
-        ) {
+      for (let i = 0; i < idleSlabs.length; ) {
+        const candidate = idleSlabs[i];
+        if (!candidate.buffer || candidate.buffer.destroyed === true) {
+          removeAtIndexInPlace(idleSlabs, i);
+          this._idleBytes = Math.max(0, this._idleBytes - candidate.size);
+          continue;
+        }
+        if (candidate.usage === usage && candidate.size >= alignedSize && candidate.size < bestSize) {
           bestIdx = i;
           bestSize = candidate.size;
           if (bestSize === alignedSize) {
             break;
           }
         }
+        i += 1;
       }
 
       if (bestIdx !== -1) {
-        const slab = this._idleSlabs.splice(bestIdx, 1)[0];
-        this._idleBytes -= slab.size;
+        const slab = removeAtIndexInPlace(idleSlabs, bestIdx);
+        this._idleBytes = Math.max(0, this._idleBytes - slab.size);
         slab.inUse = true;
         slab.destroyOnRelease = this._effectiveMaxPoolBytes === 0;
         this._activeSlabs.add(slab);
@@ -945,11 +988,11 @@
       // Evict oldest idle slabs if adding this slab would exceed effective pool budget.
       const poolBudget = this._effectiveMaxPoolBytes;
       while (
-        this._idleSlabs.length > 0 &&
+        idleSlabs.length > 0 &&
         this._activeBytes + this._idleBytes + alignedSize > poolBudget
       ) {
-        const evicted = this._idleSlabs.shift();
-        this._idleBytes -= evicted.size;
+        const evicted = removeAtIndexInPlace(idleSlabs, 0);
+        this._idleBytes = Math.max(0, this._idleBytes - evicted.size);
         this._evictionCount += 1;
         this._reclaimedBytesTotal += evicted.size;
         defaultSafeDestroy(evicted.buffer);
@@ -1019,12 +1062,13 @@
       this._idleBytes += slab.size;
 
       // Enforce bounded idle slab count and effective pool byte cap (FIFO oldest eviction).
+      const idleSlabs = this._idleSlabs;
       while (
-        this._idleSlabs.length > this._maxIdleSlabs ||
-        (this._idleSlabs.length > 0 && this._activeBytes + this._idleBytes > budget)
+        idleSlabs.length > this._maxIdleSlabs ||
+        (idleSlabs.length > 0 && this._activeBytes + this._idleBytes > budget)
       ) {
-        const evicted = this._idleSlabs.shift();
-        this._idleBytes -= evicted.size;
+        const evicted = removeAtIndexInPlace(idleSlabs, 0);
+        this._idleBytes = Math.max(0, this._idleBytes - evicted.size);
         this._evictionCount += 1;
         this._reclaimedBytesTotal += evicted.size;
         defaultSafeDestroy(evicted.buffer);
@@ -1087,28 +1131,37 @@
       }
 
       // Evict idle slabs exceeding targetMaxBytes (largest first, FIFO tie-break).
-      while (
-        this._idleSlabs.length > 0 &&
-        (this._idleBytes > target || target === 0 || level === 'critical')
-      ) {
-        let evictIdx = 0;
-        if (target > 0 && level !== 'critical' && this._idleSlabs.length > 1) {
-          let maxSize = this._idleSlabs[0].size;
-          for (let i = 1; i < this._idleSlabs.length; i += 1) {
-            if (this._idleSlabs[i].size > maxSize) {
-              maxSize = this._idleSlabs[i].size;
-              evictIdx = i;
-            }
+      const idleSlabs = this._idleSlabs;
+      if (idleSlabs.length > 0) {
+        if (target === 0 || level === 'critical') {
+          for (let i = 0; i < idleSlabs.length; i += 1) {
+            const evicted = idleSlabs[i];
+            bytesReclaimed += evicted.size;
+            slabsTrimmed += 1;
+            this._evictionCount += 1;
+            defaultSafeDestroy(evicted.buffer);
           }
-        }
-        const evicted = this._idleSlabs.splice(evictIdx, 1)[0];
-        this._idleBytes = Math.max(0, this._idleBytes - evicted.size);
-        bytesReclaimed += evicted.size;
-        slabsTrimmed += 1;
-        this._evictionCount += 1;
-        defaultSafeDestroy(evicted.buffer);
-        if (target > 0 && level !== 'critical' && this._idleBytes <= target) {
-          break;
+          idleSlabs.length = 0;
+          this._idleBytes = 0;
+        } else {
+          while (idleSlabs.length > 0 && this._idleBytes > target) {
+            let evictIdx = 0;
+            if (idleSlabs.length > 1) {
+              let maxSize = idleSlabs[0].size;
+              for (let i = 1; i < idleSlabs.length; i += 1) {
+                if (idleSlabs[i].size > maxSize) {
+                  maxSize = idleSlabs[i].size;
+                  evictIdx = i;
+                }
+              }
+            }
+            const evicted = removeAtIndexInPlace(idleSlabs, evictIdx);
+            this._idleBytes = Math.max(0, this._idleBytes - evicted.size);
+            bytesReclaimed += evicted.size;
+            slabsTrimmed += 1;
+            this._evictionCount += 1;
+            defaultSafeDestroy(evicted.buffer);
+          }
         }
       }
 
@@ -1228,11 +1281,9 @@
             level: normalized,
             backingPool: opts ? opts.backingPool : undefined,
           });
-          return {
-            ...trimRes,
-            level: normalized,
-            maxWriteBufferChunkBytes: this._maxDirectWriteChunkBytes,
-          };
+          trimRes.level = normalized;
+          trimRes.maxWriteBufferChunkBytes = this._maxDirectWriteChunkBytes;
+          return trimRes;
         }
         return {
           level: normalized,
@@ -1293,11 +1344,9 @@
         trimRes.remainingIdleBytes = this.getTrimmableBytes(opts ? opts.backingPool : undefined);
       }
 
-      return {
-        ...trimRes,
-        level: normalized,
-        maxWriteBufferChunkBytes: this._maxDirectWriteChunkBytes,
-      };
+      trimRes.level = normalized;
+      trimRes.maxWriteBufferChunkBytes = this._maxDirectWriteChunkBytes;
+      return trimRes;
     }
 
     /**
@@ -1348,7 +1397,13 @@
       return released;
     }
 
-    acquireClearZeroBuffer(device, requiredBytes, minChunkBytes = CLEAR_TEXTURE_ROW_ALIGN, onRetire = null) {
+    acquireClearZeroBuffer(
+      device,
+      requiredBytes,
+      minChunkBytes = CLEAR_TEXTURE_ROW_ALIGN,
+      onRetire = null,
+      onRetireCtx = null
+    ) {
       const dev = device || this.device;
       if (!dev || typeof dev.createBuffer !== 'function') {
         return null;
@@ -1380,7 +1435,11 @@
       this._clearZeroBufferBytes = nextSize;
       if (prev) {
         if (typeof onRetire === 'function') {
-          onRetire(prev, prevBytes);
+          if (onRetireCtx !== null) {
+            onRetire.call(onRetireCtx, prev, prevBytes);
+          } else {
+            onRetire(prev, prevBytes);
+          }
         } else {
           defaultSafeDestroy(prev);
         }
@@ -1757,85 +1816,96 @@
         const fmtKey =
           texMeta && typeof texMeta.format === 'string'
             ? texMeta.format.trim().toLowerCase()
-            : '';
+            : texture && typeof texture.format === 'string' ? texture.format.trim().toLowerCase() : '';
         const blockH = TEXTURE_BLOCK_FORMAT_BYTES[fmtKey] > 0 ? 4 : 1;
 
-        // Chunk 2D uploads BEFORE copying SAB payloads so a huge SAB texture never allocates
-        // an unbounded full-size temporary Uint8Array; each strip reuses _directWriteScratch.
-        if (
-          dataLen > maxTexChunk &&
-          bytesPerRow > 0 &&
-          depthOrArrayLayers === 1 &&
-          height > 1 &&
-          originY % blockH === 0
-        ) {
-          const maxBlockRows = Math.max(1, Math.floor(maxTexChunk / bytesPerRow));
-          const chunkH = maxBlockRows * blockH;
-          if (chunkH < height) {
-            chunked = true;
-            for (let yOff = 0; yOff < height; yOff += chunkH) {
-              const sliceH = Math.min(chunkH, height - yOff);
-              const sliceBlockRows = Math.ceil(sliceH / blockH);
-              const byteStart = (yOff / blockH) * bytesPerRow;
-              const byteEnd = Math.min(dataLen, byteStart + sliceBlockRows * bytesPerRow);
-              if (byteStart >= byteEnd) {
-                break;
-              }
-              const rawSlice = data.subarray(byteStart, byteEnd);
-              let stripUpload = rawSlice;
+        // Split by layers, block rows and, when needed, block columns. A write
+        // must contain its last row but need not include trailing row/slice padding.
+        // Validate the complete source first: otherwise partial writes would turn
+        // an invalid upload into silently incomplete work.
+        const blockW = blockH;
+        const blockBytes = TEXTURE_BLOCK_FORMAT_BYTES[fmtKey] || TEXTURE_FORMAT_BPP[fmtKey] || 0;
+        const blocksWide = Math.ceil(width / blockW);
+        const blockRows = Math.ceil(height / blockH);
+        const rowBytes = blocksWide * blockBytes;
+        const rowsPerSlice = rowsPerImage > 0 ? rowsPerImage : blockRows;
+        const requiredBytes = (depthOrArrayLayers - 1) * rowsPerSlice * bytesPerRow +
+          (blockRows - 1) * bytesPerRow + rowBytes;
+        const texWidth = (texMeta && texMeta.width) || (texture && texture.width);
+        const texHeight = (texMeta && texMeta.height) || (texture && texture.height);
+        const texDepth = (texMeta && texMeta.depthOrArrayLayers) || (texture && texture.depthOrArrayLayers);
+        const texDimension = (texMeta && texMeta.dimension) || (texture && texture.dimension);
+        const mipCount = (texMeta && texMeta.mipLevelCount) || (texture && texture.mipLevelCount);
+        const usage = texture && Number.isInteger(texture.usage) ? texture.usage : texMeta && texMeta.usage;
+        const samples = texture && Number.isInteger(texture.sampleCount) ? texture.sampleCount : texMeta && texMeta.sampleCount;
+        const mipWidth = Math.max(1, Math.floor(texWidth / 2 ** mipLevel));
+        const mipHeight = Math.max(1, Math.floor(texHeight / 2 ** mipLevel));
+        const mipDepth = texDimension === '3d'
+          ? Math.max(1, Math.floor(texDepth / 2 ** mipLevel)) : texDepth;
+        const validBounds = Number.isInteger(texWidth) && Number.isInteger(texHeight) &&
+          Number.isInteger(texDepth) && Number.isInteger(mipLevel) && mipLevel >= 0 &&
+          (!mipCount || mipLevel < mipCount) &&
+          originX + width <= mipWidth && originY + height <= mipHeight &&
+          originZ + depthOrArrayLayers <= mipDepth;
+        if (dataLen > maxTexChunk && blockBytes > 0 && bytesPerRow > 0 && validBounds &&
+            Number.isInteger(usage) && (usage & 0x02) !== 0 && samples === 1 &&
+            !fmtKey.startsWith('depth') && fmtKey !== 'stencil8' &&
+            width > 0 && height > 0 && depthOrArrayLayers > 0 &&
+            originX % blockW === 0 && originY % blockH === 0 &&
+            width % blockW === 0 && height % blockH === 0 &&
+            (depthOrArrayLayers === 1 || rowsPerImage > 0) &&
+            bytesPerRow >= rowBytes && rowsPerSlice >= blockRows &&
+            Number.isSafeInteger(requiredBytes) && requiredBytes <= dataLen) {
+          chunked = true;
+          const blocksPerWrite = Math.max(1, Math.floor(maxTexChunk / blockBytes));
+          const sliceStride = rowsPerSlice * bytesPerRow;
+          const sliceDataBytes = (blockRows - 1) * bytesPerRow + rowBytes;
+          // Preserve batching for small array layers when each complete batch fits.
+          if (depthOrArrayLayers > 1 && sliceDataBytes <= maxTexChunk) {
+            const layersPerWrite = Math.max(1, Math.floor((maxTexChunk - sliceDataBytes) / sliceStride) + 1);
+            for (let z = 0; z < depthOrArrayLayers; z += layersPerWrite) {
+              const layers = Math.min(layersPerWrite, depthOrArrayLayers - z);
+              const byteStart = z * sliceStride;
+              const byteLength = (layers - 1) * sliceStride + sliceDataBytes;
+              const raw = data.subarray(byteStart, byteStart + byteLength);
+              let upload = raw;
               if (isShared) {
-                const stripLen = rawSlice.byteLength;
-                const scratch = this.acquireDirectWriteScratch(stripLen);
-                const copy = scratch
-                  ? scratch.byteLength === stripLen
-                    ? scratch
-                    : scratch.subarray(0, stripLen)
-                  : new Uint8Array(stripLen);
-                copy.set(rawSlice, 0);
-                stripUpload = copy;
+                const scratch = this.acquireDirectWriteScratch(byteLength);
+                upload = scratch ? scratch.subarray(0, byteLength) : new Uint8Array(byteLength);
+                upload.set(raw);
               }
-              origin.y = originY + yOff;
-              size.height = sliceH;
-              if (rowsPerImage > 0) {
-                dataLayout.rowsPerImage = Math.min(rowsPerImage, sliceBlockRows);
-              }
-              host.device.queue.writeTexture(dst, stripUpload, dataLayout, size);
+              origin.z = originZ + z;
+              size.depthOrArrayLayers = layers;
+              const layout = this._wtLayoutFullScratch;
+              layout.bytesPerRow = bytesPerRow;
+              layout.rowsPerImage = rowsPerSlice;
+              host.device.queue.writeTexture(dst, upload, layout, size);
             }
-          }
-        } else if (
-          dataLen > maxTexChunk &&
-          bytesPerRow > 0 &&
-          depthOrArrayLayers > 1
-        ) {
-          const sliceBlockRows = rowsPerImage > 0 ? rowsPerImage : Math.ceil(height / blockH);
-          const sliceBytes = bytesPerRow * sliceBlockRows;
-          if (sliceBytes > 0) {
-            const slicesPerChunk = Math.max(1, Math.floor(maxTexChunk / sliceBytes));
-            if (slicesPerChunk < depthOrArrayLayers) {
-              chunked = true;
-              for (let zOff = 0; zOff < depthOrArrayLayers; zOff += slicesPerChunk) {
-                const sliceCount = Math.min(slicesPerChunk, depthOrArrayLayers - zOff);
-                const byteStart = zOff * sliceBytes;
-                const byteEnd = Math.min(dataLen, byteStart + sliceCount * sliceBytes);
-                if (byteStart >= byteEnd) {
-                  break;
-                }
-                const rawSlice = data.subarray(byteStart, byteEnd);
-                let sliceUpload = rawSlice;
+          } else for (let z = 0; z < depthOrArrayLayers; ++z) {
+            origin.z = originZ + z;
+            size.depthOrArrayLayers = 1;
+            for (let x = 0; x < blocksWide; x += blocksPerWrite) {
+              const blocks = Math.min(blocksPerWrite, blocksWide - x);
+              const writeRowBytes = blocks * blockBytes;
+              const rowsPerWrite = Math.max(1, Math.floor((maxTexChunk - writeRowBytes) / bytesPerRow) + 1);
+              origin.x = originX + x * blockW;
+              size.width = Math.min(width - x * blockW, blocks * blockW);
+              for (let y = 0; y < blockRows; y += rowsPerWrite) {
+                const writeRows = Math.min(rowsPerWrite, blockRows - y);
+                const byteStart = (z * rowsPerSlice + y) * bytesPerRow + x * blockBytes;
+                const byteLength = (writeRows - 1) * bytesPerRow + writeRowBytes;
+                const rawSlice = data.subarray(byteStart, byteStart + byteLength);
+                let upload = rawSlice;
                 if (isShared) {
-                  const sliceLen = rawSlice.byteLength;
-                  const scratch = this.acquireDirectWriteScratch(sliceLen);
-                  const copy = scratch
-                    ? scratch.byteLength === sliceLen
-                      ? scratch
-                      : scratch.subarray(0, sliceLen)
-                    : new Uint8Array(sliceLen);
-                  copy.set(rawSlice, 0);
-                  sliceUpload = copy;
+                  const scratch = this.acquireDirectWriteScratch(byteLength);
+                  upload = scratch ? scratch.subarray(0, byteLength) : new Uint8Array(byteLength);
+                  upload.set(rawSlice);
                 }
-                origin.z = originZ + zOff;
-                size.depthOrArrayLayers = sliceCount;
-                host.device.queue.writeTexture(dst, sliceUpload, dataLayout, size);
+                origin.y = originY + y * blockH;
+                size.height = Math.min(height - y * blockH, writeRows * blockH);
+                const layout = writeRows === 1 ? this._wtLayoutOffsetOnlyScratch : this._wtLayoutBprScratch;
+                if (writeRows !== 1) layout.bytesPerRow = bytesPerRow;
+                host.device.queue.writeTexture(dst, upload, layout, size);
               }
             }
           }
@@ -2139,10 +2209,11 @@
         return { status: 'cleared', mode: 'noop', copies: 0 };
       }
 
-      const retire =
+      const retireFn =
         typeof host._retireOrDestroyGpuResource === 'function'
-          ? (res, bytes) => host._retireOrDestroyGpuResource(res, bytes)
+          ? host._retireOrDestroyGpuResource
           : null;
+      const retireCtx = retireFn !== null ? host : null;
 
       // Prefer GPU-side copyBufferToTexture from a reusable zero-initialized GPUBuffer (no CPU upload).
       if (
@@ -2168,7 +2239,8 @@
               host.device,
               plan.maxRequiredBytes,
               plan.widestRow,
-              retire
+              retireFn,
+              retireCtx
             );
             if (zeroBuffer) {
               for (let i = 0; i < plan.copies.length; i += 1) {
@@ -2317,6 +2389,7 @@
       this._idleBytes = 0;
       for (const slab of this._activeSlabs) {
         slab.inUse = false;
+        slab.destroyOnRelease = false;
         destroyFn(slab.buffer);
       }
       this._activeSlabs.clear();
@@ -2335,6 +2408,13 @@
       }
       this._directWriteScratch = null;
       this._wtDstScratch.texture = null;
+    }
+
+    /**
+     * Alias for `resetForDeviceLoss(safeDestroy)` for device-lost teardown.
+     */
+    reset(safeDestroy = defaultSafeDestroy) {
+      this.resetForDeviceLoss(safeDestroy);
     }
 
     /**

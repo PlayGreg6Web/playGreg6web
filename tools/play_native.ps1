@@ -11,7 +11,12 @@
   path); replay it with run_native_boot.py --input-script <file>. -FreshSetup uses a new empty save dir so the setup screens appear. F11 toggles fullscreen. -PresentMode auto|fifo|mailbox|immediate picks the window present mode (auto: mailbox, immediate, fifo; unsupported falls back, logged); -MaxFps N caps the host present rate (0 = off, guest pacing unchanged). -ConsoleTiming honors the title's sync interval (30 fps menus). Stop: close the window or Ctrl+C;
   without -MaxMs the run lasts 2 h. -Update: if the checkout has no uncommitted tracked changes, switch to main when detached and fast-forward to origin/main (never resets; otherwise prints why and continues); every start warns when behind origin/main. See docs/PLAY_LOCALLY.md. Game files stay outside the repo.
   -Prebuilt: play the ready-made build in $env:PLAYGTA6_PREBUILT_DIR (default %LOCALAPPDATA%\playgta6\prebuilt, made by tools/update_prebuilt.ps1) with -TrustBuild; never builds, prints its source commit and how far behind origin/main it is.
+  -InputScript <preset> (e.g. menu-to-ingame) plays that script first, then your real keyboard/pad takes over: at the end of the script or at your first key/pad press, whichever comes first (logged as "input: script finished, host input active"). Without it (-InputScript none, the default) only you play.
   -Keymap <file> rebinds keys/mouse (default %LOCALAPPDATA%\playgta6\keymap.ini, written on first run; see docs).
+  -BcpackTables <file>: your own BCPack table file (default $env:PLAYGTA6_BCPACK_TABLES); without it BCPack textures fail E_NOTIMPL. The layout is checked first (tools/check_bcpack_tables.py), the harness logs "BCPack tables: ..." at startup. The repo never ships or creates the file: docs/BCPACK.md "How to enable".
+  -SkipShader <hash[]>: each hash becomes its own --skip-shader (the native executor skips every draw/dispatch of that shader). -SafeSkips adds the built-in list of known GPU-hang shaders ($SafeSkipShaders in this script). -ExtraArgs <string[]>: further playgta6_boot options, appended verbatim after `--`.
+.EXAMPLE
+  .\tools\play_native.ps1 -Prebuilt -ShaderPack work\x.wgsl.pack -SafeSkips
 #>
 param(
     [string]$Exe = $env:PLAYGTA6_EXE,
@@ -33,14 +38,25 @@ param(
     [switch]$Record,
     [string]$RecordFile = "",
     [string]$Keymap = "",
+    [string]$BcpackTables = $env:PLAYGTA6_BCPACK_TABLES,
     [switch]$NoBuild,
     [switch]$TrustBuild,
     [switch]$Update,
     [switch]$Prebuilt,
+    [object[]]$SkipShader = @(),
+    [switch]$SafeSkips,
+    [string[]]$ExtraArgs = @(),
     [switch]$DryRun,
     [switch]$Help
 )
 $ErrorActionPreference = "Stop"
+# Shaders whose draws hang the GPU; -SafeSkips skips them. Temporary: delete this list once the translator fix
+# (#2435) lands. Kept in one place so the hashes are not copied into docs or shell history.
+# Minimal set (two 1200 s boots, same build and pack): skipping only 0x1d5ef96dc60f41ea ran the full 1200 s without a
+# device loss; with no skips the title hit DXGI_ERROR_DEVICE_HUNG and the in-flight record's oldest incomplete submit
+# held 0x1d5ef96dc60f41ea (and none of the other 3 formerly skipped hashes; they only sat in newer submits).
+# 0x694fe11e60e62233 launches 0 workgroups (clamped x=0), so skipping it did nothing.
+$SafeSkipShaders = @("0x1d5ef96dc60f41ea")
 if ($Help) {
     @"
 play_native.ps1: build (if stale) and play natively.
@@ -51,8 +67,13 @@ play_native.ps1: build (if stale) and play natively.
   -PresentMode   auto|fifo|mailbox|immediate     -MaxFps N  (0 = off)
   -AudioMmcss    pro-audio|audio|off  (WASAPI render thread MMCSS class; A/B for audio-on fps drops)
   -ConsoleTiming honor the title's sync interval (menus at the console's 30 fps instead of 60)
+  -InputScript   menu-to-ingame (and the other presets): scripted menus first, then your keyboard/pad takes over (default none)
   -Record        save real input to %LOCALAPPDATA%\playgta6\recordings   -Keymap <file>  rebind keys
+  -BcpackTables <file>  your own BCPack table file (default env PLAYGTA6_BCPACK_TABLES); without it BCPack textures fail E_NOTIMPL. Docs: docs/BCPACK.md
   -Prebuilt      play the ready-made build (no compile; refresh it with tools\update_prebuilt.ps1)
+  -SkipShader h1,h2  skip these shader hashes (one --skip-shader each; quote them: '0x...')
+  -SafeSkips     skip the known GPU-hang shader (until the translator fix #2435 lands)
+  -ExtraArgs a,b  further playgta6_boot options, appended after `--` (e.g. -ExtraArgs '--overlay'); with -File a lone "--opt,v1,v2" or "--opt v1" string is split into args
   -NoBuild / -TrustBuild / -DryRun / -Name <run>
   Keys: WASD stick, Enter/Space A, Backspace B, Tab View, Esc Menu, F11 fullscreen, F12 screenshot (PNG).
   Mouse look: keymap.ini [mouse] look = on; F8 releases/re-captures the cursor, a click re-captures.
@@ -77,8 +98,7 @@ if ($Prebuilt) {
         if ($LASTEXITCODE -eq 0 -and "$n" -match '^\d+$') { $behind = $n }
     } catch { }
     Write-Host "[prebuilt] $pdir built from $pc ($behind commits behind origin/main). Refresh: .\tools\update_prebuilt.ps1"
-    $RunsDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "playgta6
-uns\$(Split-Path -Leaf ([IO.Path]::GetFullPath($pdir)))" } else { "$([IO.Path]::GetFullPath($pdir).TrimEnd(''))-runs" }
+    $RunsDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "playgta6\runs\$(Split-Path -Leaf ([IO.Path]::GetFullPath($pdir)))" } else { "$([IO.Path]::GetFullPath($pdir).TrimEnd('\/'))-runs" }
     Write-Host "[prebuilt] runs go to $RunsDir (the prebuilt itself is never written)"
     if ($DryRun) { Write-Host "[dry-run] python tools/prebuilt_stale.py --prebuilt $pdir --repo $repo" }
     try { & python (Join-Path $PSScriptRoot "prebuilt_stale.py") --prebuilt $pdir --repo $repo } catch { }
@@ -87,6 +107,12 @@ if ($Update) { & python (Join-Path $PSScriptRoot "repo_update.py") update --repo
 if (-not $Prebuilt) { & python (Join-Path $PSScriptRoot "repo_update.py") check --repo $repo }
 if (-not $Exe -or -not $GameDir) { throw "Pass -Exe and -GameDir (or set PLAYGTA6_EXE / GTA6_GAME_DIR)." }
 if ($ShaderPack -and -not (Test-Path -LiteralPath $ShaderPack)) { throw "Shader pack not found: $ShaderPack" }
+if ($BcpackTables) {
+    if (-not (Test-Path -LiteralPath $BcpackTables -PathType Leaf)) { throw "BCPack tables file not found: $BcpackTables (-BcpackTables / PLAYGTA6_BCPACK_TABLES; see docs/BCPACK.md)" }
+    $BcpackTables = (Resolve-Path -LiteralPath $BcpackTables).Path
+    & python (Join-Path $PSScriptRoot "check_bcpack_tables.py") $BcpackTables
+    if ($LASTEXITCODE -ne 0) { throw "BCPack tables file $BcpackTables failed the layout check (see above and docs/BCPACK.md)." }
+}
 if (-not $Name) { $Name = "play-native-" + (Get-Date -Format "yyyyMMdd-HHmmss") }
 $preset = if ($InputScript -eq "none") { "long" } else { $InputScript }
 $argv = @("tools/run_native_boot.py", "--preset", $preset, "--name", $Name, "--play",
@@ -96,6 +122,7 @@ $argv = @("tools/run_native_boot.py", "--preset", $preset, "--name", $Name, "--p
 if ($ShaderPack) { $argv += @("--shader-pack", $ShaderPack) }
 if ($Record -or $RecordFile) { $argv += "--record-input"; if ($RecordFile) { $argv += $RecordFile } }
 if ($Keymap) { $argv += @("--keymap", $Keymap) }
+if ($BcpackTables) { $argv += @("--bcpack-tables", $BcpackTables) }
 if ($PresentMode -ne "auto") { $argv += @("--present-mode", $PresentMode) }
 if ($AudioMmcss) { $argv += @("--audio-mmcss", $AudioMmcss) }
 if ($ConsoleTiming) { $argv += @("--present-interval", "honor") }
@@ -104,6 +131,31 @@ if ($FreshSetup) { $argv += "--fresh-setup" }
 if ($NoBuild) { $argv += "--no-build" }
 if ($TrustBuild) { $argv += "--trust-build" }
 if ($SaveDir) { $argv += @("--save-dir", $SaveDir) }
+# An unquoted 0x... arrives as a number (negative when the high bit is set): format numbers back as 16 hex digits.
+$skips = @()
+foreach ($h in (@($SkipShader) + $(if ($SafeSkips) { $SafeSkipShaders } else { @() }))) {
+    $t = if ($h -is [long] -or $h -is [int] -or $h -is [uint64]) { "0x{0:x16}" -f $h } else { "$h".Trim().ToLowerInvariant() }
+    if ($t -notmatch '^(0x)?[0-9a-f]{1,16}$') { throw "-SkipShader: '$h' is not a shader hash (0x plus up to 16 hex digits)." }
+    if ($skips -notcontains $t) { $skips += $t }
+}
+$tail = @()
+foreach ($h in $skips) { $tail += @("--skip-shader", $h) }
+# `powershell -File ... -ExtraArgs 'a','b'` hands the script the single string "a,b" (only -Command builds the array):
+# a lone string is split at whitespace (quotes group) and at a comma after an option name or before the next --option,
+# so `--screenshot-at,600,1200` becomes `--screenshot-at` `600,1200`. A real array is passed through verbatim.
+if (@($ExtraArgs).Count -eq 1 -and "$($ExtraArgs[0])" -match '\s|["'']|^-{1,2}[A-Za-z][\w-]*,|,--') {
+    $split = @()
+    foreach ($m in [regex]::Matches("$($ExtraArgs[0])", '(?:"[^"]*"|''[^'']*''|[^\s"''])+')) {
+        $t = $m.Value -replace '"([^"]*)"', '$1' -replace "'([^']*)'", '$1'
+        while ($t -match '^(-{1,2}[A-Za-z][\w-]*),(.+)$') { $split += $Matches[1]; $t = $Matches[2] }
+        $split += @($t -split ',(?=--)')
+    }
+    $ExtraArgs = $split
+}
+$tail += $ExtraArgs
+if ($tail.Count) { $argv += "--"; $argv += $tail }
+$inputPlan = if ($InputScript -eq "none") { "host input (keyboard/pad) only" } else { "script $InputScript first, then host input (keyboard/pad) takes over at its end or at your first key/pad press" }
+Write-Host "[play] input: $inputPlan"
 if ($DryRun) {
     if ($Prebuilt) { Write-Host "[dry-run] run dir: $(Join-Path $RunsDir $Name)" }
     Write-Host "[dry-run] build dir: $BuildDir; run name: $Name; input script: $InputScript (preset $preset); shader pack: $(if ($ShaderPack) { $ShaderPack } else { '(auto-picked by run_native_boot.py)' })"

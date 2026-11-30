@@ -288,7 +288,11 @@ test('collectBootBridgeInitFields and worker payloads omit optional URLs when ab
     height: 720,
     dataBase: '/data/',
   });
-  assert.deepEqual(payloads.ioInit, { init: true, dataBase: '/data/' });
+  assert.deepEqual(payloads.ioInit, {
+    init: true,
+    dataBase: '/data/',
+    adaptiveSlabSizing: true,
+  });
   assert.deepEqual(payloads.gpuInit, {
     init: true,
     canvas: 'offscreen',

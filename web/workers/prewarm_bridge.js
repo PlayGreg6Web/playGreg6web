@@ -129,6 +129,56 @@
     return 0;
   }
 
+  function readU32LE(bytes, off) {
+    return (
+      (bytes[off] | (bytes[off + 1] << 8) | (bytes[off + 2] << 16) | (bytes[off + 3] << 24)) >>> 0
+    );
+  }
+
+  function readU64LEBigInt(bytes, off) {
+    const lo =
+      (bytes[off] | (bytes[off + 1] << 8) | (bytes[off + 2] << 16) | (bytes[off + 3] << 24)) >>> 0;
+    const hi =
+      (bytes[off + 4] |
+        (bytes[off + 5] << 8) |
+        (bytes[off + 6] << 16) |
+        (bytes[off + 7] << 24)) >>>
+      0;
+    return hi === 0 ? BigInt(lo) : BigInt(lo) | (BigInt(hi) << 32n);
+  }
+
+  function readU64LENumber(bytes, off) {
+    const lo =
+      (bytes[off] | (bytes[off + 1] << 8) | (bytes[off + 2] << 16) | (bytes[off + 3] << 24)) >>> 0;
+    const hi =
+      (bytes[off + 4] |
+        (bytes[off + 5] << 8) |
+        (bytes[off + 6] << 16) |
+        (bytes[off + 7] << 24)) >>>
+      0;
+    return hi < 0x200000 ? lo + hi * 4294967296 : Number(BigInt(lo) | (BigInt(hi) << 32n));
+  }
+
+  function writeU32LE(bytes, off, value) {
+    bytes[off] = value & 0xff;
+    bytes[off + 1] = (value >>> 8) & 0xff;
+    bytes[off + 2] = (value >>> 16) & 0xff;
+    bytes[off + 3] = (value >>> 24) & 0xff;
+  }
+
+  function writeU64LEBigInt(bytes, off, value) {
+    const lo = Number(value & 0xffffffffn);
+    const hi = Number((value >> 32n) & 0xffffffffn);
+    bytes[off] = lo & 0xff;
+    bytes[off + 1] = (lo >>> 8) & 0xff;
+    bytes[off + 2] = (lo >>> 16) & 0xff;
+    bytes[off + 3] = (lo >>> 24) & 0xff;
+    bytes[off + 4] = hi & 0xff;
+    bytes[off + 5] = (hi >>> 8) & 0xff;
+    bytes[off + 6] = (hi >>> 16) & 0xff;
+    bytes[off + 7] = (hi >>> 24) & 0xff;
+  }
+
   /**
    * Parse and validate a binary `'PG6W'` warm list (v1 module-only or v2 full pipelines).
    * Mirrors `PipelinePrewarm::load_warm_list` in `runtime/gpu/pipeline_prewarm.cpp`.
@@ -150,13 +200,12 @@
       return { ok: false, error: 'warm list bad magic' };
     }
 
-    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const version = dv.getUint32(4, true);
+    const version = readU32LE(bytes, 4);
     if (version !== PREWARM_LIST_VERSION_MODULES && version !== PREWARM_LIST_VERSION_PIPELINES) {
       return { ok: false, error: 'warm list unsupported version' };
     }
 
-    const count = dv.getUint32(8, true);
+    const count = readU32LE(bytes, 8);
     if (count > PREWARM_MAX_ENTRIES) {
       return { ok: false, error: 'warm list too many entries' };
     }
@@ -167,15 +216,16 @@
     }
 
     const entries = new Array(count);
+    const hasDetails = version === PREWARM_LIST_VERSION_PIPELINES;
     let pos = PREWARM_LIST_HEADER_BYTES;
     for (let i = 0; i < count; i += 1) {
       if (bytes.byteLength - pos < PREWARM_LIST_ENTRY_BYTES) {
         return { ok: false, error: 'warm list truncated' };
       }
       const kind = bytes[pos];
-      const detailLen = version === PREWARM_LIST_VERSION_PIPELINES ? dv.getUint32(pos + 4, true) : 0;
-      const key0 = dv.getBigUint64(pos + 8, true);
-      const key1 = dv.getBigUint64(pos + 16, true);
+      const detailLen = hasDetails ? readU32LE(bytes, pos + 4) : 0;
+      const key0 = readU64LEBigInt(bytes, pos + 8);
+      const key1 = readU64LEBigInt(bytes, pos + 16);
       pos += PREWARM_LIST_ENTRY_BYTES;
 
       if (kind > PREWARM_KIND_COMPUTE || key0 === 0n) {
@@ -183,7 +233,7 @@
       }
 
       let detail = null;
-      if (version === PREWARM_LIST_VERSION_PIPELINES) {
+      if (hasDetails) {
         if (detailLen > PREWARM_MAX_DETAIL_BYTES) {
           return { ok: false, error: 'warm list bad entry' };
         }
@@ -224,11 +274,15 @@
       throw new RangeError(`warm list entry count exceeds limit (${PREWARM_MAX_ENTRIES})`);
     }
 
-    const normalized = new Array(entries.length);
+    const entryCount = entries.length;
+    const kinds = new Uint8Array(entryCount);
+    const key0s = new Array(entryCount);
+    const key1s = new Array(entryCount);
+    const details = new Array(entryCount);
     let anyDetail = options && options.version === PREWARM_LIST_VERSION_PIPELINES;
     let totalDetailBytes = 0;
 
-    for (let i = 0; i < entries.length; i += 1) {
+    for (let i = 0; i < entryCount; i += 1) {
       const raw = entries[i];
       if (!raw || typeof raw !== 'object') {
         throw new TypeError(`warm list entry ${i} must be an object`);
@@ -262,39 +316,41 @@
         }
       }
 
-      normalized[i] = { kind, key0, key1, detail };
+      kinds[i] = kind;
+      key0s[i] = key0;
+      key1s[i] = key1;
+      details[i] = detail;
     }
 
     const version = anyDetail ? PREWARM_LIST_VERSION_PIPELINES : PREWARM_LIST_VERSION_MODULES;
     const totalBytes =
       PREWARM_LIST_HEADER_BYTES +
-      normalized.length * PREWARM_LIST_ENTRY_BYTES +
+      entryCount * PREWARM_LIST_ENTRY_BYTES +
       (anyDetail ? totalDetailBytes : 0);
 
     const out = new Uint8Array(totalBytes);
-    const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
 
     out[0] = PREWARM_MAGIC_BYTES[0];
     out[1] = PREWARM_MAGIC_BYTES[1];
     out[2] = PREWARM_MAGIC_BYTES[2];
     out[3] = PREWARM_MAGIC_BYTES[3];
-    dv.setUint32(4, version, true);
-    dv.setUint32(8, normalized.length, true);
-    dv.setUint32(12, 0, true);
+    writeU32LE(out, 4, version);
+    writeU32LE(out, 8, entryCount);
+    writeU32LE(out, 12, 0);
 
     let pos = PREWARM_LIST_HEADER_BYTES;
-    for (let i = 0; i < normalized.length; i += 1) {
-      const e = normalized[i];
-      out[pos] = e.kind;
+    for (let i = 0; i < entryCount; i += 1) {
+      out[pos] = kinds[i];
+      const detail = details[i];
       if (anyDetail) {
-        dv.setUint32(pos + 4, e.detail ? e.detail.byteLength : 0, true);
+        writeU32LE(out, pos + 4, detail ? detail.byteLength : 0);
       }
-      dv.setBigUint64(pos + 8, e.key0, true);
-      dv.setBigUint64(pos + 16, e.key1, true);
+      writeU64LEBigInt(out, pos + 8, key0s[i]);
+      writeU64LEBigInt(out, pos + 16, key1s[i]);
       pos += PREWARM_LIST_ENTRY_BYTES;
-      if (anyDetail && e.detail) {
-        out.set(e.detail, pos);
-        pos += e.detail.byteLength;
+      if (anyDetail && detail) {
+        out.set(detail, pos);
+        pos += detail.byteLength;
       }
     }
 
@@ -319,15 +375,14 @@
     if (!Number.isSafeInteger(base) || base < 0 || base + needed > view.byteLength) {
       throw new RangeError('PrewarmTask buffer out of bounds');
     }
-    const dv = new DataView(view.buffer, view.byteOffset + base, needed);
     const tasks = new Array(count);
     for (let i = 0; i < count; i += 1) {
-      const off = i * PREWARM_TASK_BYTES;
+      const off = base + i * PREWARM_TASK_BYTES;
       tasks[i] = {
-        id: dv.getUint32(off, true),
-        kind: dv.getUint32(off + 4, true),
-        key0: dv.getBigUint64(off + 8, true),
-        key1: dv.getBigUint64(off + 16, true),
+        id: readU32LE(view, off),
+        kind: readU32LE(view, off + 4),
+        key0: readU64LEBigInt(view, off + 8),
+        key1: readU64LEBigInt(view, off + 16),
       };
     }
     return tasks;
@@ -363,18 +418,17 @@
     ) {
       throw new RangeError('PrewarmProgress buffer out of bounds');
     }
-    const dv = new DataView(view.buffer, view.byteOffset + base, PREWARM_PROGRESS_BYTES);
     return {
-      total: dv.getUint32(0, true),
-      queued: dv.getUint32(4, true),
-      in_flight: dv.getUint32(8, true),
-      done: dv.getUint32(12, true),
-      failed: dv.getUint32(16, true),
-      skipped: dv.getUint32(20, true),
-      observed: dv.getUint32(24, true),
-      reserved: dv.getUint32(28, true),
-      longest_ns: safeBigIntToNumber(dv.getBigUint64(32, true)),
-      total_ns: safeBigIntToNumber(dv.getBigUint64(40, true)),
+      total: readU32LE(view, base),
+      queued: readU32LE(view, base + 4),
+      in_flight: readU32LE(view, base + 8),
+      done: readU32LE(view, base + 12),
+      failed: readU32LE(view, base + 16),
+      skipped: readU32LE(view, base + 20),
+      observed: readU32LE(view, base + 24),
+      reserved: readU32LE(view, base + 28),
+      longest_ns: readU64LENumber(view, base + 32),
+      total_ns: readU64LENumber(view, base + 40),
     };
   }
 
@@ -411,6 +465,15 @@
     return null;
   }
 
+  function extractLiveBuffer(candidate) {
+    if (!candidate) return null;
+    const buf = candidate.buffer || candidate;
+    if (buf && !buf.detached && typeof buf.byteLength === 'number' && buf.byteLength > 0) {
+      return buf;
+    }
+    return null;
+  }
+
   function resolveMemoryBuffer(mod, getMemory) {
     if (typeof getMemory === 'function') {
       try {
@@ -435,40 +498,50 @@
     if (!mod || typeof mod !== 'object') {
       return null;
     }
-    const candidates = [
-      mod.wasmMemory,
-      mod.memory,
-      mod.HEAPU8 && mod.HEAPU8.buffer,
-      mod.HEAP32 && mod.HEAP32.buffer,
-      mod.wasmExports && mod.wasmExports.memory,
-      mod.asm && mod.asm.memory,
-    ];
-    for (let i = 0; i < candidates.length; i += 1) {
-      const c = candidates[i];
-      if (!c) continue;
-      const buf = c.buffer || c;
-      if (
-        buf &&
-        !buf.detached &&
-        typeof buf.byteLength === 'number' &&
-        buf.byteLength > 0
-      ) {
-        return buf;
-      }
-    }
-    return null;
+    return (
+      extractLiveBuffer(mod.wasmMemory) ||
+      extractLiveBuffer(mod.memory) ||
+      extractLiveBuffer(mod.HEAPU8 && mod.HEAPU8.buffer) ||
+      extractLiveBuffer(mod.HEAP32 && mod.HEAP32.buffer) ||
+      extractLiveBuffer(mod.wasmExports && mod.wasmExports.memory) ||
+      extractLiveBuffer(mod.asm && mod.asm.memory) ||
+      null
+    );
   }
 
   /**
    * Call a Wasm export that accepts `uint64_t` arguments, preferring `BigInt` (Wasm64 / JS BigInt
    * integration) and falling back to `Number` if a lightweight JS test double rejects `BigInt`.
+   * Zero temporary array allocations across 1..3-argument hot calls.
    */
-  function callWithU64Fallback(fn, bigintArgs, numberArgs) {
+  function callU64_1(fn, b0, n0) {
     try {
-      return fn(...bigintArgs);
+      return fn(b0);
     } catch (err) {
       if (err instanceof TypeError) {
-        return fn(...numberArgs);
+        return fn(n0);
+      }
+      throw err;
+    }
+  }
+
+  function callU64_2(fn, b0, b1, n0, n1) {
+    try {
+      return fn(b0, b1);
+    } catch (err) {
+      if (err instanceof TypeError) {
+        return fn(n0, n1);
+      }
+      throw err;
+    }
+  }
+
+  function callU64_3(fn, b0, b1, b2, n0, n1, n2) {
+    try {
+      return fn(b0, b1, b2);
+    } catch (err) {
+      if (err instanceof TypeError) {
+        return fn(n0, n1, n2);
       }
       throw err;
     }
@@ -529,14 +602,31 @@
       return 0;
     }
 
+    let cachedMemBuf = null;
+    let cachedMemU8 = null;
+
+    function getMemoryU8() {
+      const buf = resolveMemoryBuffer(mod, opts.getMemory);
+      if (!buf) {
+        cachedMemBuf = null;
+        cachedMemU8 = null;
+        return null;
+      }
+      if (buf !== cachedMemBuf || cachedMemU8 === null) {
+        cachedMemBuf = buf;
+        cachedMemU8 = new Uint8Array(buf);
+      }
+      return cachedMemU8;
+    }
+
     function withScratch(byteLength, fn) {
       const size = Math.max(8, Math.ceil(byteLength / 8) * 8);
 
       if (mallocFn && freeFn) {
-        const rawPtr = callWithU64Fallback(
+        const rawPtr = callU64_1(
           mallocFn,
-          detectedBigIntPtr === false ? [size] : [BigInt(size)],
-          [size],
+          detectedBigIntPtr === false ? size : BigInt(size),
+          size,
         );
         const offset = ptrToOffset(rawPtr);
         if (!Number.isSafeInteger(offset) || offset <= 0) {
@@ -556,10 +646,10 @@
       if (stackSaveFn && stackAllocFn && stackRestoreFn) {
         const sp = stackSaveFn();
         try {
-          const rawPtr = callWithU64Fallback(
+          const rawPtr = callU64_1(
             stackAllocFn,
-            detectedBigIntPtr === false ? [size] : [BigInt(size)],
-            [size],
+            detectedBigIntPtr === false ? size : BigInt(size),
+            size,
           );
           const offset = ptrToOffset(rawPtr);
           if (!Number.isSafeInteger(offset) || offset <= 0) {
@@ -604,15 +694,17 @@
           return -1;
         }
         return withScratch(view.byteLength, (ptr, offset) => {
-          const buf = resolveMemoryBuffer(mod, opts.getMemory);
-          if (!buf || offset + view.byteLength > buf.byteLength) {
+          const memU8 = getMemoryU8();
+          if (!memU8 || offset + view.byteLength > memU8.byteLength) {
             throw new RangeError('Wasm memory too small for warm list');
           }
-          new Uint8Array(buf, offset, view.byteLength).set(view);
-          const raw = callWithU64Fallback(
+          memU8.set(view, offset);
+          const raw = callU64_2(
             loadListFn,
-            [toPtrArg(ptr), BigInt(view.byteLength)],
-            [offset, view.byteLength],
+            toPtrArg(ptr),
+            BigInt(view.byteLength),
+            offset,
+            view.byteLength,
           );
           return Number(raw);
         });
@@ -624,21 +716,23 @@
         const max = Math.max(1, Math.min(PREWARM_HARD_MAX_IN_FLIGHT, Math.floor(maxCount)));
         const outBytes = max * PREWARM_TASK_BYTES;
         return withScratch(outBytes, (ptr, offset) => {
-          const rawCount = callWithU64Fallback(
+          const rawCount = callU64_2(
             takeFn,
-            [toPtrArg(ptr), max],
-            [offset, max],
+            toPtrArg(ptr),
+            max,
+            offset,
+            max,
           );
           const count = Number(rawCount);
           if (!Number.isInteger(count) || count <= 0) {
             return [];
           }
           const clamped = Math.min(count, max);
-          const buf = resolveMemoryBuffer(mod, opts.getMemory);
-          if (!buf) {
+          const memU8 = getMemoryU8();
+          if (!memU8) {
             return [];
           }
-          return decodePrewarmTasks(buf, offset, clamped);
+          return decodePrewarmTasks(memU8, offset, clamped);
         });
       },
       complete(id, ok, buildNs) {
@@ -653,10 +747,14 @@
               ? 0n
               : buildNs
             : BigInt(Math.max(0, Math.round(Number.isFinite(buildNs) ? buildNs : 0)));
-        const raw = callWithU64Fallback(
+        const raw = callU64_3(
           completeFn,
-          [taskId, okInt, safeNs],
-          [taskId, okInt, Number(safeNs)],
+          taskId,
+          okInt,
+          safeNs,
+          taskId,
+          okInt,
+          Number(safeNs),
         );
         return Number(raw) !== 0;
       },
@@ -665,12 +763,12 @@
           return null;
         }
         return withScratch(PREWARM_PROGRESS_BYTES, (ptr, offset) => {
-          callWithU64Fallback(progressFn, [toPtrArg(ptr)], [offset]);
-          const buf = resolveMemoryBuffer(mod, opts.getMemory);
-          if (!buf) {
+          callU64_1(progressFn, toPtrArg(ptr), offset);
+          const memU8 = getMemoryU8();
+          if (!memU8) {
             return null;
           }
-          return decodePrewarmProgress(buf, offset);
+          return decodePrewarmProgress(memU8, offset);
         });
       },
       saveList() {
@@ -679,9 +777,7 @@
         }
         let required = 0;
         if (detectedBigIntPtr === false) {
-          required = safeBigIntToNumber(
-            callWithU64Fallback(saveListFn, [0, 0n], [0, 0]),
-          );
+          required = safeBigIntToNumber(callU64_2(saveListFn, 0, 0n, 0, 0));
         } else {
           try {
             required = safeBigIntToNumber(saveListFn(0n, 0n));
@@ -692,9 +788,7 @@
             if (!(err instanceof TypeError)) {
               throw err;
             }
-            required = safeBigIntToNumber(
-              callWithU64Fallback(saveListFn, [0, 0n], [0, 0]),
-            );
+            required = safeBigIntToNumber(callU64_2(saveListFn, 0, 0n, 0, 0));
             if (detectedBigIntPtr === null) {
               detectedBigIntPtr = false;
             }
@@ -708,7 +802,7 @@
           const cap = required;
           const result = withScratch(cap, (ptr, offset) => {
             const actual = safeBigIntToNumber(
-              callWithU64Fallback(saveListFn, [toPtrArg(ptr), BigInt(cap)], [offset, cap]),
+              callU64_2(saveListFn, toPtrArg(ptr), BigInt(cap), offset, cap),
             );
             if (!Number.isSafeInteger(actual) || actual <= 0) {
               return { done: true, bytes: null, needed: 0 };
@@ -716,13 +810,11 @@
             if (actual > cap) {
               return { done: false, bytes: null, needed: actual };
             }
-            const buf = resolveMemoryBuffer(mod, opts.getMemory);
-            if (!buf || offset + actual > buf.byteLength) {
+            const memU8 = getMemoryU8();
+            if (!memU8 || offset + actual > memU8.byteLength) {
               return { done: true, bytes: null, needed: 0 };
             }
-            const copy = new Uint8Array(actual);
-            copy.set(new Uint8Array(buf, offset, actual));
-            return { done: true, bytes: copy, needed: actual };
+            return { done: true, bytes: memU8.slice(offset, offset + actual), needed: actual };
           });
           if (result.done) {
             return result.bytes;
@@ -1357,7 +1449,52 @@
     let yieldMs = 0;
     let yieldStartedAtMs = null;
     let retryTimer = null;
-    const queue = [];
+    // O(1) circular ring queue (avoids O(N) Array.shift() on prewarm bursts).
+    let qBuf = new Array(16);
+    let qMask = 15;
+    let qHead = 0;
+    let qTail = 0;
+    let qSize = 0;
+
+    function queuePush(item) {
+      if (qSize === qBuf.length) {
+        const oldCap = qBuf.length;
+        const newCap = oldCap * 2;
+        const nextBuf = new Array(newCap);
+        for (let i = 0; i < qSize; i += 1) {
+          nextBuf[i] = qBuf[(qHead + i) & qMask];
+        }
+        qBuf = nextBuf;
+        qMask = newCap - 1;
+        qHead = 0;
+        qTail = qSize;
+      }
+      qBuf[qTail] = item;
+      qTail = (qTail + 1) & qMask;
+      qSize += 1;
+    }
+
+    function queueShift() {
+      if (qSize === 0) return null;
+      const item = qBuf[qHead];
+      qBuf[qHead] = null;
+      qHead = (qHead + 1) & qMask;
+      qSize -= 1;
+      if (qSize === 0) {
+        qHead = 0;
+        qTail = 0;
+      }
+      return item;
+    }
+
+    function queueClear() {
+      for (let i = 0; i < qSize; i += 1) {
+        qBuf[(qHead + i) & qMask] = null;
+      }
+      qHead = 0;
+      qTail = 0;
+      qSize = 0;
+    }
 
     function closeYieldWindow() {
       if (yieldStartedAtMs !== null) {
@@ -1394,7 +1531,7 @@
     }
 
     function drain() {
-      while (!detached && inFlight < maxInFlight && queue.length > 0) {
+      while (!detached && inFlight < maxInFlight && qSize > 0) {
         let idleNow = true;
         try {
           idleNow = Boolean(isIdle());
@@ -1411,7 +1548,7 @@
         }
         closeYieldWindow();
         clearRetryTimer();
-        const item = queue.shift();
+        const item = queueShift();
         inFlight += 1;
         if (inFlight > peakInFlight) {
           peakInFlight = inFlight;
@@ -1478,7 +1615,7 @@
         });
       }
       return new Promise((resolve) => {
-        queue.push({ task, replyFn, resolve });
+        queuePush({ task, replyFn, resolve });
         drain();
       });
     }
@@ -1505,7 +1642,7 @@
           detached,
           maxInFlight,
           inFlight,
-          queued: queue.length,
+          queued: qSize,
           peakInFlight,
           completed,
           failed,
@@ -1513,11 +1650,16 @@
           yieldMs: liveYieldMs,
         };
       },
+      reset() {
+        closeYieldWindow();
+        clearRetryTimer();
+        queueClear();
+      },
       detach() {
         detached = true;
         closeYieldWindow();
         clearRetryTimer();
-        queue.length = 0;
+        queueClear();
       },
     };
   }
@@ -2026,9 +2168,8 @@
       return null;
     }
 
-    destroy() {
+    reset() {
       this._active = false;
-      this._destroyed = true;
       if (this._yieldStartedAtMs !== null) {
         const delta = this._now() - this._yieldStartedAtMs;
         if (delta > 0) {
@@ -2045,6 +2186,14 @@
         this._pollTimer = null;
       }
       this._inFlight.clear();
+      this._lastError = null;
+    }
+
+    destroy() {
+      this.reset();
+      this._destroyed = true;
+      this._gpuWorker = null;
+      this._onProgress = null;
     }
 
     getDiagnostics() {

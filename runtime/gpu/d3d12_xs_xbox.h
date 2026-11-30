@@ -114,10 +114,11 @@
 // (Device::shutdown_frame_events) releases every waiter and makes later waits return at once.
 // Present emits Present (and BeginFrame before the next submission, G24); before it, every plane's
 // texture is drawn into the canvas by one fullscreen pass (Device::present), every frame, so titles
-// that alternate back buffers show each one. Planes are composed bottom-up from the last plane
-// (opaque) to plane 0 (premultiplied alpha over), full screen: this title presents a 4K scene as
-// plane 1 under a 1080p plane 0 it clears to transparent black every frame. Source rects and
-// destination placement are not applied (the title's are full-surface / (0,0,1,1)).
+// that alternate back buffers show each one. Planes are composed bottom-up in Xbox GDK PresentX
+// Z-order from plane 0 (base/primary plane, drawn opaque first) to planes[1..] (overlay planes,
+// blended premultiplied alpha over plane 0), full screen: e.g. a 1080p scene / calibration base
+// as plane 0 under a 4K Scaleform UI overlay as plane 1. Source rects are applied when non-full-
+// surface in the color-managed compositor.
 //
 // Command-list slots (Xbox order, from the two context-owned lists and the pools)
 // -------------------------------------------------------------------------------

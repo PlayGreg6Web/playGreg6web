@@ -848,6 +848,10 @@ target_link_libraries({HARNESS_TARGET} PRIVATE playgta6_core)
 if(WIN32)
     target_link_libraries({HARNESS_TARGET} PRIVATE ole32)
 endif()
+# mimalloc behind operator new / delete (runtime/CMakeLists.txt, PLAYGTA6_MIMALLOC).
+if(TARGET playgta6_host_alloc)
+    target_link_libraries({HARNESS_TARGET} PRIVATE playgta6_host_alloc)
+endif()
 # --window (live play through the Dawn-backed native executor): only with -DPLAYGTA6_NATIVE_EXECUTOR=ON.
 if(TARGET playgta6_native_exec)
     target_link_libraries({HARNESS_TARGET} PRIVATE playgta6_native_exec)

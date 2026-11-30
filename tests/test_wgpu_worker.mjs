@@ -1109,6 +1109,73 @@ function createMockOffscreenCanvas(ctx) {
   };
 }
 
+test('profile does not reset injected owners unless explicitly requested', () => {
+  const env = createMockWebGpu();
+  const calls = [];
+  const table = { setMemoryProfile(profile) { calls.push(['table', profile]); } };
+  const helper = { setMemoryProfile(profile) { calls.push(['helper', profile]); } };
+  new WgpuCommandProcessor(env.device, env.ctx, { resourceTable: table, wgpuStagingPool: helper });
+  assert.deepEqual(calls, []);
+  new WgpuCommandProcessor(env.device, env.ctx, { resourceTable: table, wgpuStagingPool: helper, memoryProfile: 'low' });
+  assert.deepEqual(calls, [['table', 'low'], ['helper', 'low']]);
+});
+
+test('owned staging pool retains low RAM limits after rebind', () => {
+  const env = createMockWebGpu();
+  const proc = new WgpuCommandProcessor(env.device, env.ctx, { memoryProfile: 'low', enableStagingPool: true });
+  assert.equal(proc.stagingPool.chunkSize, 1024 * 1024);
+  assert.equal(proc.stagingPool.maxPoolBytes, 16 * 1024 * 1024);
+  const next = createMockWebGpu();
+  proc.rebindDevice(next.device, next.ctx);
+  assert.equal(proc.stagingPool.chunkSize, 1024 * 1024);
+  assert.equal(proc.stagingPool.maxPoolBytes, 16 * 1024 * 1024);
+  proc.destroy();
+});
+
+test('GPU worker applies low RAM upload limits through init, recovery, and restart', async () => {
+  const mib = 1024 * 1024;
+  const { createWorkerBootInitPayloads } = require('../web/loader.js');
+  const source = new Uint8Array(2 * mib + 256);
+  for (let i = 0; i < source.length; i++) source[i] = i % 251;
+  const env = createMockWebGpu();
+  const { canvas } = createMockOffscreenCanvas(env.ctx);
+  const mockGpu = {
+    async requestAdapter() {
+      return { features: new Set(), async requestDevice() { return env.device; } };
+    },
+    getPreferredCanvasFormat() { return 'bgra8unorm'; },
+  };
+  const handler = createWgpuWorkerHandler({ postMessage() {}, enableSwapchain: false });
+  const init = createWorkerBootInitPayloads({ canvas, width: 640, height: 360, memoryProfile: 'low' }).gpuInit;
+  await withMockNavigatorGpu(mockGpu, async () => handler.handleMessage(init));
+  const proc = handler.processor;
+  assert.ok(proc);
+  const stats = proc._stagingHelper.getStats();
+  assert.equal(stats.memoryProfile, 'low');
+  assert.equal(stats.maxWriteBufferChunkBytes, mib);
+  assert.equal(stats.maxDirectWriteTextureChunkBytes, mib);
+  assert.equal(stats.maxPoolBytes, 16 * mib);
+  assert.equal(proc._getTexturePacketsExtension()._maxWriteChunkBytes, mib);
+  proc.executeCommandBuffer(new BinaryCommandBuilder()
+    .createBuffer(3, BUFFER_USAGE.COPY_DST, source.length)
+    .writeBuffer(3, 0, source).finish());
+  const writes = env.calls.filter((c) => c.op === 'writeBuffer');
+  assert.deepEqual(writes.map((c) => c.data.length), [mib, mib, 256]);
+  assert.deepEqual(Buffer.concat(writes.map((c) => Buffer.from(c.data))), Buffer.from(source));
+  assert.deepEqual(writes.map((c) => c.dstOffset), [0, mib, 2 * mib]);
+
+  const replacement = createMockWebGpu();
+  proc.rebindDevice(replacement.device, replacement.ctx);
+  assert.equal(proc._stagingHelper.getStats().maxPoolBytes, 16 * mib);
+  assert.equal(proc._stagingHelper.getStats().maxWriteBufferChunkBytes, mib);
+  proc.destroy();
+  const restarted = createWgpuWorkerHandler({ postMessage() {}, enableSwapchain: false });
+  await withMockNavigatorGpu(mockGpu, async () => restarted.handleMessage(init));
+  assert.equal(restarted.processor._stagingHelper.getStats().memoryProfile, 'low');
+  assert.equal(restarted.processor._getTexturePacketsExtension()._maxWriteChunkBytes, mib);
+  restarted.processor.destroy();
+});
+
 test('W92 defaultInitGpu requests supported optional adapter features and falls back cleanly if requestDevice rejects', async () => {
   // 1. Adapter supports optional features -> passes requiredFeatures to requestDevice.
   {
@@ -1366,7 +1433,10 @@ test('W96 selectSupportedAdapterLimits picks elevated limits clamped to caps and
         maxBufferSize: 256 * 1024 * 1024,
         maxStorageBufferBindingSize: 128 * 1024 * 1024,
         maxComputeWorkgroupStorageSize: 16384,
-        maxTextureDimension2D: 16384,
+        maxTextureDimension2D: 8192,
+        maxColorAttachmentBytesPerSample: 32,
+        maxColorAttachments: 8,
+        maxBindGroups: 4,
       },
     }),
     {}

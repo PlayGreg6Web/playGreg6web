@@ -472,12 +472,16 @@ function toError(err) {
   return new Error(String(err));
 }
 
-function createDeferred() {
-  let resolve;
-  const promise = new Promise((res) => {
-    resolve = res;
-  });
-  return { promise, resolve };
+function createEmptyLaneCounts() {
+  return { urgent: 0, high: 0, normal: 0, low: 0, background: 0 };
+}
+
+function createEmptyTierCounts() {
+  return { critical: 0, high: 0, normal: 0, background: 0 };
+}
+
+function jobHasHigherPriority(a, b) {
+  return a.priority > b.priority || (a.priority === b.priority && a.seq < b.seq);
 }
 
 class AsyncPipelineCache {
@@ -542,6 +546,7 @@ class AsyncPipelineCache {
       compileLatencyRingSize !== undefined ? compileLatencyRingSize : latencySampleCapacity,
     );
     this._latencyRing = new Float64Array(this._latencyRingSize);
+    this._latencySortScratch = new Float64Array(this._latencyRingSize);
     this._latencyRingHead = 0;
     this._latencyRingCount = 0;
     this._quarantineFailed = quarantineFailed !== undefined
@@ -557,7 +562,7 @@ class AsyncPipelineCache {
     this.logger = logger;
     this.generation = 0;
 
-    /** id -> { id, kind, state, pipeline, error, job, dedupeKey, deferred } */
+    /** id -> { id, kind, state, pipeline, error, job, dedupeKey, promise, resolve } */
     this._entries = new Map();
     /** `${kind}\0${dedupeKey}` -> pending job, or { kind, done: true, pipeline } once compiled */
     this._dedupe = new Map();
@@ -565,7 +570,13 @@ class AsyncPipelineCache {
     this._quarantine = new Set();
     this._quarantineIdIndex = new Map();
     this._quarantineDedupeIndex = new Map();
+    this._quarantinedByReason = createEmptyReasonCounts();
+    /** Indexed binary max-heap ordered by (priority DESC, seq ASC) with O(log N) ops */
     this._queue = [];
+    this._priorityCounts = new Map();
+    this._minPriorityHeap = [];
+    this._queuedLaneCounts = createEmptyLaneCounts();
+    this._queuedTierCounts = createEmptyTierCounts();
     this._nextSeq = 0;
     this._inFlight = 0;
     this._idleWaiters = [];
@@ -736,23 +747,15 @@ class AsyncPipelineCache {
    * @param {object} [options]
    */
   compileOnDraw(id, descriptor, options = {}) {
-    const opts = options && typeof options === 'object' ? options : {};
-    const kind = opts.kind === PIPELINE_KIND.COMPUTE
+    const opts = options && typeof options === 'object' ? options : null;
+    const kind = opts && opts.kind === PIPELINE_KIND.COMPUTE
       ? PIPELINE_KIND.COMPUTE
       : PIPELINE_KIND.RENDER;
-    const explicitScore = parsePriorityValue(opts.priority);
-    const compileOpts = {
-      ...opts,
-      drawn: true,
-      demand: true,
-      priority: explicitScore !== null && explicitScore > PIPELINE_PRIORITY_LANE.DEMAND
-        ? explicitScore
-        : PIPELINE_PRIORITY_LANE.DEMAND,
-    };
-    delete compileOpts.kind;
-    delete compileOpts.priorityTier;
-    delete compileOpts.tier;
-    return this._compile(kind, id, descriptor, compileOpts);
+    const explicitScore = opts ? parsePriorityValue(opts.priority) : null;
+    const priority = explicitScore !== null && explicitScore > PIPELINE_PRIORITY_LANE.DEMAND
+      ? explicitScore
+      : PIPELINE_PRIORITY_LANE.DEMAND;
+    return this._compile(kind, id, descriptor, opts, null, priority, true);
   }
 
   /**
@@ -793,27 +796,27 @@ class AsyncPipelineCache {
       this._quarantine.clear();
       this._quarantineIdIndex.clear();
       this._quarantineDedupeIndex.clear();
+      this._quarantinedByReason = createEmptyReasonCounts();
       return removed;
     }
-    const toRemove = new Set();
+    let removed = 0;
     const byId = this._quarantineIdIndex.get(idOrKey);
     if (byId && (kind === null || byId.kind === kind)) {
-      toRemove.add(byId);
+      if (this._deleteQuarantineRecord(byId)) removed += 1;
     }
     const canonicalKey = canonicalizePipelineKey(idOrKey);
     if (canonicalKey !== null) {
-      const kinds = kind === PIPELINE_KIND.RENDER || kind === PIPELINE_KIND.COMPUTE
-        ? [kind]
-        : [PIPELINE_KIND.RENDER, PIPELINE_KIND.COMPUTE];
-      for (const candidateKind of kinds) {
-        const rec = this._quarantineDedupeIndex.get(makeDedupeMapKey(candidateKind, canonicalKey));
-        if (rec) toRemove.add(rec);
+      if (kind === PIPELINE_KIND.RENDER || kind === PIPELINE_KIND.COMPUTE) {
+        const rec = this._quarantineDedupeIndex.get(makeDedupeMapKey(kind, canonicalKey));
+        if (rec && this._deleteQuarantineRecord(rec)) removed += 1;
+      } else {
+        const recR = this._quarantineDedupeIndex.get(makeDedupeMapKey(PIPELINE_KIND.RENDER, canonicalKey));
+        if (recR && this._deleteQuarantineRecord(recR)) removed += 1;
+        const recC = this._quarantineDedupeIndex.get(makeDedupeMapKey(PIPELINE_KIND.COMPUTE, canonicalKey));
+        if (recC && this._deleteQuarantineRecord(recC)) removed += 1;
       }
     }
-    for (const rec of toRemove) {
-      this._deleteQuarantineRecord(rec);
-    }
-    return toRemove.size;
+    return removed;
   }
 
   /**
@@ -848,7 +851,7 @@ class AsyncPipelineCache {
     if (Array.isArray(idOrRequests)) {
       const batchDefaults = descriptorOrOptions && typeof descriptorOrOptions === 'object'
         ? descriptorOrOptions
-        : {};
+        : null;
       const count = idOrRequests.length;
       const promises = new Array(count);
       const planned = [];
@@ -862,15 +865,19 @@ class AsyncPipelineCache {
           });
           continue;
         }
-        const merged = { ...batchDefaults, ...req };
-        const score = this._resolvePrewarmPriorityScore(merged);
-        planned.push({ index: i, req, merged, score });
+        const score = this._resolvePrewarmPriorityScore(req, batchDefaults);
+        planned.push({ index: i, req, score });
       }
       planned.sort((a, b) => (b.score - a.score) || (a.index - b.index));
       for (let i = 0; i < planned.length; i += 1) {
         const item = planned[i];
-        const reqId = item.req.id !== undefined ? item.req.id : item.req.key;
-        promises[item.index] = this._prewarmOne(reqId, item.req.descriptor, item.merged);
+        const req = item.req;
+        const reqId = req.id !== undefined ? req.id : req.key;
+        const rawKind = req.kind !== undefined ? req.kind : (batchDefaults ? batchDefaults.kind : undefined);
+        const kind = rawKind === PIPELINE_KIND.COMPUTE
+          ? PIPELINE_KIND.COMPUTE
+          : PIPELINE_KIND.RENDER;
+        promises[item.index] = this._compile(kind, reqId, req.descriptor, req, batchDefaults, item.score, false);
       }
       return Promise.all(promises);
     }
@@ -886,7 +893,7 @@ class AsyncPipelineCache {
    * @returns {Promise<{ id: unknown, status: string, pipeline?: GPURenderPipeline, error?: Error }>}
    */
   compileRenderPipeline(id, descriptor, options = {}) {
-    return this._compile(PIPELINE_KIND.RENDER, id, descriptor, options);
+    return this._compile(PIPELINE_KIND.RENDER, id, descriptor, options, null, null, false);
   }
 
   /**
@@ -898,7 +905,7 @@ class AsyncPipelineCache {
    * @returns {Promise<{ id: unknown, status: string, pipeline?: GPUComputePipeline, error?: Error }>}
    */
   compileComputePipeline(id, descriptor, options = {}) {
-    return this._compile(PIPELINE_KIND.COMPUTE, id, descriptor, options);
+    return this._compile(PIPELINE_KIND.COMPUTE, id, descriptor, options, null, null, false);
   }
 
   /** @returns {object | null} the ready pipeline for `id`, else null. */
@@ -929,7 +936,10 @@ class AsyncPipelineCache {
       this._quarantineIdIndex.delete(id);
       qRec.ids.delete(id);
       if (qRec.ids.size === 0 && qRec.dedupeMapKey === null) {
-        this._quarantine.delete(qRec);
+        if (this._quarantine.delete(qRec)) {
+          const prevCount = this._quarantinedByReason[qRec.reason] || 0;
+          this._quarantinedByReason[qRec.reason] = prevCount > 0 ? prevCount - 1 : 0;
+        }
       }
     }
     if (!entry) return false;
@@ -938,15 +948,14 @@ class AsyncPipelineCache {
     if (job) {
       job.ids.delete(id);
       if (job.ids.size === 0 && !job.started) {
-        const index = this._queue.indexOf(job);
-        if (index >= 0) this._queue.splice(index, 1);
+        this._removeQueuedJob(job);
         if (job.dedupeMapKey !== null && this._dedupe.get(job.dedupeMapKey) === job) {
           this._dedupe.delete(job.dedupeMapKey);
         }
         this._checkIdle();
       }
     }
-    if (entry.state === PIPELINE_STATUS.PENDING) entry.deferred.resolve({ id, status: PIPELINE_STATUS.DELETED });
+    if (entry.state === PIPELINE_STATUS.PENDING) entry.resolve({ id, status: PIPELINE_STATUS.DELETED });
     return true;
   }
 
@@ -967,13 +976,38 @@ class AsyncPipelineCache {
     this._quarantine.clear();
     this._quarantineIdIndex.clear();
     this._quarantineDedupeIndex.clear();
-    this._queue = [];
+    this._quarantinedByReason = createEmptyReasonCounts();
+    for (let i = 0; i < this._queue.length; i += 1) {
+      this._queue[i]._heapIndex = -1;
+    }
+    this._queue.length = 0;
+    this._priorityCounts.clear();
+    this._minPriorityHeap.length = 0;
+    this._queuedLaneCounts = createEmptyLaneCounts();
+    this._queuedTierCounts = createEmptyTierCounts();
     this._inFlight = 0;
     this.device = newDevice;
-    for (const entry of pending) {
-      entry.deferred.resolve({ id: entry.id, status: PIPELINE_STATUS.STALE });
+    for (let i = 0; i < pending.length; i += 1) {
+      const entry = pending[i];
+      entry.resolve({ id: entry.id, status: PIPELINE_STATUS.STALE });
     }
     this._checkIdle();
+  }
+
+  /**
+   * Full teardown for worker shutdown / unrecoverable device loss.
+   * Idempotent: clears all tables, queues, quarantine records, callbacks, and scratch rings.
+   */
+  destroy() {
+    this.reset(null);
+    this.onReady = null;
+    this.onError = null;
+    this.onStall = null;
+    this.logger = null;
+    this._latencyRing.fill(0);
+    this._latencySortScratch.fill(0);
+    this._latencyRingHead = 0;
+    this._latencyRingCount = 0;
   }
 
   /** @returns {Promise<void>} resolves once nothing is queued or in flight for this generation. */
@@ -1146,12 +1180,15 @@ class AsyncPipelineCache {
 
   // -------------------------------------------------------------------------------------------
 
-  _resolvePrewarmPriorityScore(opts) {
-    const rawTier = opts.priorityTier !== undefined
-      ? opts.priorityTier
-      : (opts.tier !== undefined
-        ? opts.tier
-        : (opts.priority !== undefined ? opts.priority : PIPELINE_PRIORITY_TIER.BACKGROUND));
+  _resolvePrewarmPriorityScore(opts, fallbackOpts = null) {
+    let rawTier;
+    if (opts && opts.priorityTier !== undefined) rawTier = opts.priorityTier;
+    else if (opts && opts.tier !== undefined) rawTier = opts.tier;
+    else if (opts && opts.priority !== undefined) rawTier = opts.priority;
+    else if (fallbackOpts && fallbackOpts.priorityTier !== undefined) rawTier = fallbackOpts.priorityTier;
+    else if (fallbackOpts && fallbackOpts.tier !== undefined) rawTier = fallbackOpts.tier;
+    else if (fallbackOpts && fallbackOpts.priority !== undefined) rawTier = fallbackOpts.priority;
+    else rawTier = PIPELINE_PRIORITY_TIER.BACKGROUND;
     const tierScore = parsePriorityTier(rawTier);
     if (tierScore !== null) return tierScore;
     const numeric = parsePriorityValue(rawTier);
@@ -1160,55 +1197,91 @@ class AsyncPipelineCache {
   }
 
   _prewarmOne(id, descriptor, options) {
-    const opts = options && typeof options === 'object' ? options : {};
-    const kind = opts.kind === PIPELINE_KIND.COMPUTE
+    const opts = options && typeof options === 'object' ? options : null;
+    const kind = opts && opts.kind === PIPELINE_KIND.COMPUTE
       ? PIPELINE_KIND.COMPUTE
       : PIPELINE_KIND.RENDER;
-    const priorityScore = this._resolvePrewarmPriorityScore(opts);
-    const compileOpts = {
-      ...opts,
-      priority: priorityScore,
-    };
-    delete compileOpts.priorityTier;
-    delete compileOpts.tier;
-    delete compileOpts.kind;
-    return this._compile(kind, id, descriptor, compileOpts);
+    const priorityScore = this._resolvePrewarmPriorityScore(opts, null);
+    return this._compile(kind, id, descriptor, opts, null, priorityScore, false);
   }
 
-  _compile(kind, id, descriptor, options) {
-    const opts = options && typeof options === 'object' ? options : {};
-    const rawKey = opts.dedupeKey !== undefined
-      ? opts.dedupeKey
-      : (opts.canonicalKey !== undefined ? opts.canonicalKey : opts.key);
+  _compile(kind, id, descriptor, options, fallbackOptions = null, priorityOverride = null, drawnOverride = false) {
+    const opts = options && typeof options === 'object' ? options : null;
+    const fb = fallbackOptions && typeof fallbackOptions === 'object' ? fallbackOptions : null;
+
+    let rawKey;
+    if (opts && opts.dedupeKey !== undefined) rawKey = opts.dedupeKey;
+    else if (opts && opts.canonicalKey !== undefined) rawKey = opts.canonicalKey;
+    else if (opts && opts.key !== undefined) rawKey = opts.key;
+    else if (fb && fb.dedupeKey !== undefined) rawKey = fb.dedupeKey;
+    else if (fb && fb.canonicalKey !== undefined) rawKey = fb.canonicalKey;
+    else if (fb && fb.key !== undefined) rawKey = fb.key;
+    else rawKey = undefined;
+
     let dedupeKey = canonicalizePipelineKey(rawKey);
-    const shouldCoalesceByDescriptor = opts.coalesceByDescriptor === true
-      || (opts.coalesceByDescriptor !== false && this.coalesceByDescriptor);
+    const optCoalesce = opts && opts.coalesceByDescriptor !== undefined
+      ? opts.coalesceByDescriptor
+      : (fb ? fb.coalesceByDescriptor : undefined);
+    const shouldCoalesceByDescriptor = optCoalesce === true
+      || (optCoalesce !== false && this.coalesceByDescriptor);
     if (dedupeKey === null && shouldCoalesceByDescriptor && descriptor && typeof descriptor === 'object') {
       dedupeKey = canonicalizePipelineKey(descriptor, { ignoreTopLevelLabel: true });
     }
     const dedupeMapKey = makeDedupeMapKey(kind, dedupeKey);
-    const parsedTier = opts.priorityTier !== undefined
-      ? parsePriorityTier(opts.priorityTier)
-      : (opts.tier !== undefined ? parsePriorityTier(opts.tier) : null);
-    const parsedPriority = parsedTier !== null ? parsedTier : parsePriorityValue(opts.priority);
-    const parsedLane = parsedPriority === null ? parsePriorityValue(opts.lane) : null;
-    const isDrawnDemand = opts.drawn === true || opts.demand === true;
-    const semanticPriority = (parsedPriority === null && parsedLane === null)
-      ? (isDrawnDemand
-        ? PIPELINE_PRIORITY_LANE.DEMAND
-        : ((opts.warmup === true || opts.isWarmup === true) ? PIPELINE_PRIORITY_LANE.WARMUP : null))
-      : null;
-    const hasExplicitPriority = parsedTier !== null
-      || parsedPriority !== null
-      || parsedLane !== null
-      || semanticPriority !== null;
-    const priority = resolvePipelinePriority(
-      kind,
-      parsedPriority !== null ? parsedPriority : (parsedLane !== null ? parsedLane : semanticPriority),
-      this.prioritizeGraphics,
-    );
-    const allowSyncFallback = opts.allowSyncFallback !== false;
-    const fallbackDescriptor = opts.fallbackDescriptor || null;
+
+    const optDrawn = opts && opts.drawn !== undefined ? opts.drawn : (fb ? fb.drawn : undefined);
+    const optDemand = opts && opts.demand !== undefined ? opts.demand : (fb ? fb.demand : undefined);
+    const isDrawnDemand = drawnOverride || optDrawn === true || optDemand === true;
+
+    let priority;
+    let hasExplicitPriority;
+    if (priorityOverride !== null) {
+      priority = priorityOverride;
+      hasExplicitPriority = true;
+    } else {
+      const rawTier = opts && opts.priorityTier !== undefined
+        ? opts.priorityTier
+        : (opts && opts.tier !== undefined
+          ? opts.tier
+          : (fb && fb.priorityTier !== undefined
+            ? fb.priorityTier
+            : (fb ? fb.tier : undefined)));
+      const parsedTier = rawTier !== undefined ? parsePriorityTier(rawTier) : null;
+      const rawPriority = opts && opts.priority !== undefined
+        ? opts.priority
+        : (fb ? fb.priority : undefined);
+      const parsedPriority = parsedTier !== null ? parsedTier : parsePriorityValue(rawPriority);
+      const rawLane = opts && opts.lane !== undefined
+        ? opts.lane
+        : (fb ? fb.lane : undefined);
+      const parsedLane = parsedPriority === null ? parsePriorityValue(rawLane) : null;
+      const optWarmup = (opts && (opts.warmup === true || opts.isWarmup === true))
+        || (fb && (fb.warmup === true || fb.isWarmup === true));
+      const semanticPriority = (parsedPriority === null && parsedLane === null)
+        ? (isDrawnDemand
+          ? PIPELINE_PRIORITY_LANE.DEMAND
+          : (optWarmup ? PIPELINE_PRIORITY_LANE.WARMUP : null))
+        : null;
+      hasExplicitPriority = parsedTier !== null
+        || parsedPriority !== null
+        || parsedLane !== null
+        || semanticPriority !== null;
+      priority = resolvePipelinePriority(
+        kind,
+        parsedPriority !== null ? parsedPriority : (parsedLane !== null ? parsedLane : semanticPriority),
+        this.prioritizeGraphics,
+      );
+    }
+
+    const optAllowSync = opts && opts.allowSyncFallback !== undefined
+      ? opts.allowSyncFallback
+      : (fb ? fb.allowSyncFallback : undefined);
+    const allowSyncFallback = optAllowSync !== false;
+    const fallbackDescriptor = (opts && opts.fallbackDescriptor)
+      || (fb && fb.fallbackDescriptor)
+      || null;
+    const bypassQuarantine = (opts && opts.bypassQuarantine === true)
+      || (fb && fb.bypassQuarantine === true);
 
     const existing = this._entries.get(id);
     if (existing && existing.state !== PIPELINE_STATUS.FAILED) {
@@ -1232,12 +1305,12 @@ class AsyncPipelineCache {
             }
           }
         }
-        return existing.deferred.promise;
+        return existing.promise;
       }
       return Promise.resolve({ id, status: PIPELINE_STATUS.READY, pipeline: existing.pipeline });
     }
 
-    if (this._quarantineFailed && this._maxQuarantined > 0 && opts.bypassQuarantine !== true) {
+    if (this._quarantineFailed && this._maxQuarantined > 0 && !bypassQuarantine) {
       const quarantined = this._findQuarantineRecord(kind, id, dedupeMapKey);
       if (quarantined) {
         this._touchQuarantineRecord(quarantined);
@@ -1257,6 +1330,10 @@ class AsyncPipelineCache {
       }
     }
 
+    let entryResolve;
+    const entryPromise = new Promise((res) => {
+      entryResolve = res;
+    });
     const entry = {
       id,
       kind,
@@ -1265,7 +1342,8 @@ class AsyncPipelineCache {
       error: null,
       job: null,
       dedupeKey,
-      deferred: createDeferred(),
+      promise: entryPromise,
+      resolve: entryResolve,
     };
     this._entries.set(id, entry);
 
@@ -1275,7 +1353,7 @@ class AsyncPipelineCache {
         this._stats.dedupeHits += 1;
         this._dedupedCount += 1;
         if (shared.done) {
-          this._finishReady(entry, shared.pipeline, { dedupe: true, syncFallback: false, retried: false });
+          this._finishReady(entry, shared.pipeline, true, false, false);
         } else {
           this._coalescedCompiles += 1;
           entry.job = shared;
@@ -1293,7 +1371,7 @@ class AsyncPipelineCache {
             }
           }
         }
-        return entry.deferred.promise;
+        return entryPromise;
       }
     }
 
@@ -1313,6 +1391,7 @@ class AsyncPipelineCache {
       enqueuedAtMs: this._now(),
       startedAtMs: 0,
       retried: false,
+      _heapIndex: -1,
     };
     entry.job = job;
 
@@ -1320,26 +1399,158 @@ class AsyncPipelineCache {
     const device = this.device;
     if (!device || typeof device[methods.async] !== 'function') {
       this._compileSync(job, device, methods, allowSyncFallback);
-      return entry.deferred.promise;
+      return entryPromise;
     }
 
     if (dedupeMapKey !== null) this._dedupe.set(dedupeMapKey, job);
     this._enqueueJob(job);
     this._pump();
-    return entry.deferred.promise;
+    return entryPromise;
+  }
+
+  _minPriorityHeapPush(priority) {
+    const heap = this._minPriorityHeap;
+    let idx = heap.length;
+    heap.push(priority);
+    while (idx > 0) {
+      const parent = (idx - 1) >>> 1;
+      if (heap[parent] <= priority) break;
+      heap[idx] = heap[parent];
+      idx = parent;
+    }
+    heap[idx] = priority;
+  }
+
+  _peekMinQueuedPriority() {
+    const heap = this._minPriorityHeap;
+    const counts = this._priorityCounts;
+    while (heap.length > 0) {
+      const top = heap[0];
+      if (counts.has(top)) return top;
+      const last = heap.pop();
+      if (heap.length > 0) {
+        let idx = 0;
+        const len = heap.length;
+        while (true) {
+          const left = (idx << 1) + 1;
+          if (left >= len) break;
+          const right = left + 1;
+          const smallest = right < len && heap[right] < heap[left] ? right : left;
+          if (last <= heap[smallest]) break;
+          heap[idx] = heap[smallest];
+          idx = smallest;
+        }
+        heap[idx] = last;
+      }
+    }
+    return Infinity;
+  }
+
+  _trackQueuedPriorityAdd(priority) {
+    const prev = this._priorityCounts.get(priority);
+    if (prev === undefined) {
+      this._priorityCounts.set(priority, 1);
+      this._minPriorityHeapPush(priority);
+    } else {
+      this._priorityCounts.set(priority, prev + 1);
+    }
+    this._queuedLaneCounts[classifyPriorityLane(priority)] += 1;
+    this._queuedTierCounts[classifyPriorityTier(priority)] += 1;
+  }
+
+  _trackQueuedPriorityRemove(priority) {
+    const prev = this._priorityCounts.get(priority);
+    if (prev !== undefined) {
+      if (prev <= 1) {
+        this._priorityCounts.delete(priority);
+      } else {
+        this._priorityCounts.set(priority, prev - 1);
+      }
+    }
+    this._queuedLaneCounts[classifyPriorityLane(priority)] -= 1;
+    this._queuedTierCounts[classifyPriorityTier(priority)] -= 1;
+  }
+
+  _heapSiftUp(idx) {
+    const heap = this._queue;
+    const job = heap[idx];
+    while (idx > 0) {
+      const parentIdx = (idx - 1) >>> 1;
+      const parent = heap[parentIdx];
+      if (!jobHasHigherPriority(job, parent)) break;
+      heap[idx] = parent;
+      parent._heapIndex = idx;
+      idx = parentIdx;
+    }
+    heap[idx] = job;
+    job._heapIndex = idx;
+  }
+
+  _heapSiftDown(idx) {
+    const heap = this._queue;
+    const len = heap.length;
+    const job = heap[idx];
+    while (true) {
+      const left = (idx << 1) + 1;
+      if (left >= len) break;
+      const right = left + 1;
+      let best = left;
+      if (right < len && jobHasHigherPriority(heap[right], heap[left])) {
+        best = right;
+      }
+      const bestJob = heap[best];
+      if (!jobHasHigherPriority(bestJob, job)) break;
+      heap[idx] = bestJob;
+      bestJob._heapIndex = idx;
+      idx = best;
+    }
+    heap[idx] = job;
+    job._heapIndex = idx;
+  }
+
+  _heapPop() {
+    const heap = this._queue;
+    const len = heap.length;
+    if (len === 0) return null;
+    const top = heap[0];
+    top._heapIndex = -1;
+    const last = heap.pop();
+    if (len > 1) {
+      heap[0] = last;
+      last._heapIndex = 0;
+      this._heapSiftDown(0);
+    }
+    this._trackQueuedPriorityRemove(top.priority);
+    return top;
+  }
+
+  _removeQueuedJob(job) {
+    const idx = job._heapIndex;
+    const heap = this._queue;
+    if (idx < 0 || idx >= heap.length || heap[idx] !== job) return false;
+    job._heapIndex = -1;
+    const last = heap.pop();
+    if (idx < heap.length) {
+      heap[idx] = last;
+      last._heapIndex = idx;
+      const parentIdx = (idx - 1) >>> 1;
+      if (idx > 0 && jobHasHigherPriority(last, heap[parentIdx])) {
+        this._heapSiftUp(idx);
+      } else {
+        this._heapSiftDown(idx);
+      }
+    }
+    this._trackQueuedPriorityRemove(job.priority);
+    return true;
   }
 
   _enqueueJob(job) {
-    let insertIndex = this._queue.length;
-    for (let i = 0; i < this._queue.length; i += 1) {
-      const queued = this._queue[i];
-      if (job.priority > queued.priority || (job.priority === queued.priority && job.seq < queued.seq)) {
-        insertIndex = i;
-        break;
-      }
-    }
-    const promotedAhead = insertIndex < this._queue.length;
-    this._queue.splice(insertIndex, 0, job);
+    const promotedAhead = this._queue.length > 0 && job.priority > this._peekMinQueuedPriority();
+    const idx = this._queue.length;
+    this._queue.push(job);
+    job._heapIndex = idx;
+    this._heapSiftUp(idx);
+    this._trackQueuedPriorityAdd(job.priority);
     if (promotedAhead) {
       this._priorityPromotions += 1;
       if (job.drawn) {
@@ -1353,38 +1564,36 @@ class AsyncPipelineCache {
 
   _promoteQueuedJob(job, newPriority) {
     if (!job || job.started || !hasFinitePriority(newPriority) || newPriority <= job.priority) return false;
-    const currentIndex = this._queue.indexOf(job);
-    if (currentIndex < 0) return false;
-    this._queue.splice(currentIndex, 1);
+    const currentIndex = job._heapIndex;
+    if (currentIndex < 0 || currentIndex >= this._queue.length || this._queue[currentIndex] !== job) return false;
+    this._trackQueuedPriorityRemove(job.priority);
     job.priority = newPriority;
-    let insertIndex = this._queue.length;
-    for (let i = 0; i < this._queue.length; i += 1) {
-      const queued = this._queue[i];
-      if (job.priority > queued.priority || (job.priority === queued.priority && job.seq < queued.seq)) {
-        insertIndex = i;
-        break;
-      }
-    }
-    this._queue.splice(insertIndex, 0, job);
+    this._trackQueuedPriorityAdd(newPriority);
+    this._heapSiftUp(currentIndex);
     this._priorityPromotions += 1;
     this._queuedPromotions += 1;
     return true;
   }
 
   _getQueuedLaneBreakdown() {
-    const lanes = { urgent: 0, high: 0, normal: 0, low: 0, background: 0 };
-    for (let i = 0; i < this._queue.length; i += 1) {
-      lanes[classifyPriorityLane(this._queue[i].priority)] += 1;
-    }
-    return lanes;
+    const c = this._queuedLaneCounts;
+    return {
+      urgent: c.urgent,
+      high: c.high,
+      normal: c.normal,
+      low: c.low,
+      background: c.background,
+    };
   }
 
   _getQueuedPriorityBreakdown() {
-    const tiers = { critical: 0, high: 0, normal: 0, background: 0 };
-    for (let i = 0; i < this._queue.length; i += 1) {
-      tiers[classifyPriorityTier(this._queue[i].priority)] += 1;
-    }
-    return tiers;
+    const c = this._queuedTierCounts;
+    return {
+      critical: c.critical,
+      high: c.high,
+      normal: c.normal,
+      background: c.background,
+    };
   }
 
   _compileSync(job, device, methods, allowSyncFallback) {
@@ -1425,7 +1634,7 @@ class AsyncPipelineCache {
 
   _pump() {
     while (this._inFlight < this._concurrencyLimit && this._queue.length > 0) {
-      const job = this._queue.shift();
+      const job = this._heapPop();
       job.started = true;
       job.startedAtMs = this._now();
       const queueWaitMs = Math.max(0, job.startedAtMs - job.enqueuedAtMs);
@@ -1456,9 +1665,12 @@ class AsyncPipelineCache {
     if (count <= 0) {
       return { p50CompileMs: 0, p95CompileMs: 0 };
     }
-    const sorted = count < this._latencyRingSize
-      ? this._latencyRing.slice(0, count)
-      : this._latencyRing.slice();
+    const ring = this._latencyRing;
+    const scratch = this._latencySortScratch;
+    for (let i = 0; i < count; i += 1) {
+      scratch[i] = ring[i];
+    }
+    const sorted = count === this._latencyRingSize ? scratch : scratch.subarray(0, count);
     sorted.sort();
     return {
       p50CompileMs: percentileFromSorted(sorted, count, 0.5),
@@ -1514,14 +1726,6 @@ class AsyncPipelineCache {
     }
 
     let slotReleased = false;
-    const releaseSlot = () => {
-      if (slotReleased) return;
-      slotReleased = true;
-      if (job.generation === this.generation && this._inFlight > 0) {
-        this._inFlight -= 1;
-      }
-    };
-
     try {
       const elapsedMs = Math.max(0, this._now() - job.startedAtMs);
       this._lastCompileMs = elapsedMs;
@@ -1551,7 +1755,10 @@ class AsyncPipelineCache {
           this._deviceLostRejections += 1;
         }
       }
-      releaseSlot();
+      slotReleased = true;
+      if (job.generation === this.generation && this._inFlight > 0) {
+        this._inFlight -= 1;
+      }
       if (job.dedupeMapKey !== null && this._dedupe.get(job.dedupeMapKey) === job) {
         if (error || job.ids.size === 0) this._dedupe.delete(job.dedupeMapKey);
         else this._dedupe.set(job.dedupeMapKey, { kind: job.kind, done: true, pipeline });
@@ -1560,7 +1767,9 @@ class AsyncPipelineCache {
     } catch (err) {
       this._log('warn', 'AsyncPipelineCache internal error', { message: toError(err).message });
     } finally {
-      releaseSlot();
+      if (!slotReleased && job.generation === this.generation && this._inFlight > 0) {
+        this._inFlight -= 1;
+      }
       if (job.generation === this.generation) {
         this._pump();
         this._checkIdle();
@@ -1588,18 +1797,14 @@ class AsyncPipelineCache {
     } else {
       this._stats.compiled += 1;
     }
+    const retried = job.retried;
+    const ownerId = job.ownerId;
     for (const id of job.ids) {
       const entry = this._entries.get(id);
       if (!entry || entry.job !== job) continue;
-      const meta = {
-        dedupe: id !== job.ownerId,
-        syncFallback,
-        retried: job.retried,
-        reason,
-        quarantined,
-      };
-      if (error) this._finishFailed(entry, error, meta);
-      else this._finishReady(entry, pipeline, meta);
+      const isDedupe = id !== ownerId;
+      if (error) this._finishFailed(entry, error, isDedupe, syncFallback, retried, reason, quarantined);
+      else this._finishReady(entry, pipeline, isDedupe, syncFallback, retried);
     }
   }
 
@@ -1631,6 +1836,8 @@ class AsyncPipelineCache {
   _deleteQuarantineRecord(record) {
     if (!record || !this._quarantine.has(record)) return false;
     this._quarantine.delete(record);
+    const prevCount = this._quarantinedByReason[record.reason] || 0;
+    this._quarantinedByReason[record.reason] = prevCount > 0 ? prevCount - 1 : 0;
     for (const id of record.ids) {
       if (this._quarantineIdIndex.get(id) === record) {
         this._quarantineIdIndex.delete(id);
@@ -1655,7 +1862,12 @@ class AsyncPipelineCache {
       }
     }
     if (record) {
-      record.reason = reason;
+      if (record.reason !== reason) {
+        const prevCount = this._quarantinedByReason[record.reason] || 0;
+        this._quarantinedByReason[record.reason] = prevCount > 0 ? prevCount - 1 : 0;
+        this._quarantinedByReason[reason] = (this._quarantinedByReason[reason] || 0) + 1;
+        record.reason = reason;
+      }
       record.failures += 1;
       for (const id of job.ids) {
         record.ids.add(id);
@@ -1684,12 +1896,16 @@ class AsyncPipelineCache {
       lastHitAtMs: null,
     };
     this._quarantine.add(fresh);
+    this._quarantinedByReason[reason] = (this._quarantinedByReason[reason] || 0) + 1;
     for (const id of ids) {
       const prev = this._quarantineIdIndex.get(id);
       if (prev && prev !== fresh) {
         prev.ids.delete(id);
         if (prev.ids.size === 0 && prev.dedupeMapKey === null) {
-          this._quarantine.delete(prev);
+          if (this._quarantine.delete(prev)) {
+            const prevCount = this._quarantinedByReason[prev.reason] || 0;
+            this._quarantinedByReason[prev.reason] = prevCount > 0 ? prevCount - 1 : 0;
+          }
         }
       }
       this._quarantineIdIndex.set(id, fresh);
@@ -1706,46 +1922,88 @@ class AsyncPipelineCache {
   }
 
   _getQuarantinedReasonBreakdown() {
-    const counts = createEmptyReasonCounts();
-    for (const rec of this._quarantine) {
-      counts[rec.reason] = (counts[rec.reason] || 0) + 1;
-    }
-    return counts;
+    const c = this._quarantinedByReason;
+    return {
+      validation: c.validation,
+      wgsl_compile: c.wgsl_compile,
+      layout_mismatch: c.layout_mismatch,
+      unsupported_feature: c.unsupported_feature,
+      device_lost: c.device_lost,
+      null_pipeline: c.null_pipeline,
+      other: c.other,
+    };
   }
 
-  _finishReady(entry, pipeline, meta) {
+  _finishReady(entry, pipeline, dedupe, syncFallback, retried) {
     entry.state = PIPELINE_STATUS.READY;
     entry.pipeline = pipeline;
     entry.job = null;
-    const fullMeta = this._meta(entry, meta);
-    entry.deferred.resolve({ id: entry.id, status: PIPELINE_STATUS.READY, pipeline, ...fullMeta });
-    this._invoke(this.onReady, 'onReady', entry.id, pipeline, fullMeta);
+    const generation = this.generation;
+    const kind = entry.kind;
+    const dedupeKey = entry.dedupeKey;
+    const isDedupe = !!dedupe;
+    const isSync = !!syncFallback;
+    const isRetried = !!retried;
+    entry.resolve({
+      id: entry.id,
+      status: PIPELINE_STATUS.READY,
+      pipeline,
+      kind,
+      generation,
+      dedupeKey,
+      dedupe: isDedupe,
+      syncFallback: isSync,
+      retried: isRetried,
+    });
+    if (this.onReady) {
+      this._invoke(this.onReady, 'onReady', entry.id, pipeline, {
+        kind,
+        generation,
+        dedupeKey,
+        dedupe: isDedupe,
+        syncFallback: isSync,
+        retried: isRetried,
+      });
+    }
   }
 
-  _finishFailed(entry, error, meta) {
+  _finishFailed(entry, error, dedupe, syncFallback, retried, reason, quarantined) {
     entry.state = PIPELINE_STATUS.FAILED;
     entry.error = error;
     entry.job = null;
-    const fullMeta = this._meta(entry, meta);
-    if (meta && meta.reason) {
-      fullMeta.reason = meta.reason;
-    }
-    if (meta && meta.quarantined) {
-      fullMeta.quarantined = true;
-    }
-    entry.deferred.resolve({ id: entry.id, status: PIPELINE_STATUS.FAILED, error, ...fullMeta });
-    this._invoke(this.onError, 'onError', entry.id, error, fullMeta);
-  }
-
-  _meta(entry, meta) {
-    return {
-      kind: entry.kind,
-      generation: this.generation,
-      dedupeKey: entry.dedupeKey,
-      dedupe: !!meta.dedupe,
-      syncFallback: !!meta.syncFallback,
-      retried: !!meta.retried,
+    const generation = this.generation;
+    const kind = entry.kind;
+    const dedupeKey = entry.dedupeKey;
+    const isDedupe = !!dedupe;
+    const isSync = !!syncFallback;
+    const isRetried = !!retried;
+    const result = {
+      id: entry.id,
+      status: PIPELINE_STATUS.FAILED,
+      error,
+      kind,
+      generation,
+      dedupeKey,
+      dedupe: isDedupe,
+      syncFallback: isSync,
+      retried: isRetried,
     };
+    if (reason) result.reason = reason;
+    if (quarantined) result.quarantined = true;
+    entry.resolve(result);
+    if (this.onError) {
+      const fullMeta = {
+        kind,
+        generation,
+        dedupeKey,
+        dedupe: isDedupe,
+        syncFallback: isSync,
+        retried: isRetried,
+      };
+      if (reason) fullMeta.reason = reason;
+      if (quarantined) fullMeta.quarantined = true;
+      this._invoke(this.onError, 'onError', entry.id, error, fullMeta);
+    }
   }
 
   _invoke(callback, name, id, value, meta) {

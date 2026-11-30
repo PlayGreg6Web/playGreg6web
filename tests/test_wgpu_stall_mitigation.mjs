@@ -160,6 +160,11 @@ function createMockDevice() {
         format: desc.format,
         width: desc.size.width,
         height: desc.size.height,
+        depthOrArrayLayers: desc.size.depthOrArrayLayers || 1,
+        mipLevelCount: desc.mipLevelCount || 1,
+        sampleCount: desc.sampleCount || 1,
+        usage: desc.usage,
+        dimension: desc.dimension || '2d',
         destroy() {},
       };
     },
@@ -343,9 +348,9 @@ test('_handleWriteTexture row-chunks >2 MiB uncompressed and BC-compressed 2D up
     enableStagingPool: false,
   });
 
-  // 1) Uncompressed 1080p r8unorm-like upload (bytesPerRow=2048, height=1080 => 2,211,840 B > 2 MiB)
+  // 1) Uncompressed 512x1080 RGBA8 upload (bytesPerRow=2048, height=1080 => 2,211,840 B > 2 MiB)
   // TEXTURE_FORMAT_NAMES[1] === 'rgba8unorm' (uncompressed, blockHeight=1)
-  processor.executeCommandBuffer(buildCreateTexturePacket(1, 1920, 1080, 1));
+  processor.executeCommandBuffer(buildCreateTexturePacket(1, 512, 1080, 1, 0x12));
   const bpr = 2048;
   const height = 1080;
   const fullData = new Uint8Array(bpr * height);
@@ -357,7 +362,7 @@ test('_handleWriteTexture row-chunks >2 MiB uncompressed and BC-compressed 2D up
     buildWriteTexturePacket({
       textureId: 1,
       originY: 0,
-      width: 1920,
+      width: 512,
       height,
       bytesPerRow: bpr,
       rowsPerImage: height,
@@ -395,14 +400,14 @@ test('_handleWriteTexture row-chunks >2 MiB uncompressed and BC-compressed 2D up
   writeTextures.length = 0;
   // Find bc1-rgba-unorm via CreateTexture2 or directly register texture meta + handle
   const bcTex = device.createTexture({
-    size: { width: 2048, height: 2048, depthOrArrayLayers: 1 },
+    size: { width: 2048, height: 2080, depthOrArrayLayers: 1 },
     format: 'bc1-rgba-unorm',
-    usage: 0x10,
+    usage: 0x12,
   });
   processor.textures.set(2, bcTex);
   processor._textureMeta.set(2, {
     width: 2048,
-    height: 2048,
+    height: 2080,
     depthOrArrayLayers: 1,
     format: 'bc1-rgba-unorm',
   });

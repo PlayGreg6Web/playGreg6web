@@ -2434,7 +2434,8 @@
       this.buffer = this._createBuffer(capacity);
       this.freeSlots = [];
       this.nextSlot = 0;
-      this.live = new Set();
+      this._liveFlags = new Uint8Array(capacity);
+      this._liveCount = 0;
       this.dirty = [];
       this._dirtyRangePool = [];
       this._dirtyUnsorted = false;
@@ -2494,14 +2495,14 @@
 
     _assertLive(slot) {
       assertNonNegativeInteger(slot, 'slot');
-      if (!this.live.has(slot)) {
+      if (slot >= this.capacity || this._liveFlags[slot] === 0) {
         throw new IndirectDrawError('BAD_SLOT', `slot ${slot} is not allocated`);
       }
     }
 
     /** Number of currently allocated slots. */
     get liveCount() {
-      return this.live.size;
+      return this._liveCount;
     }
 
     /**
@@ -2536,7 +2537,8 @@
         slot = this.nextSlot;
         this.nextSlot += 1;
       }
-      this.live.add(slot);
+      this._liveFlags[slot] = 1;
+      this._liveCount += 1;
       if (record) {
         this.setArgs(slot, record);
       } else {
@@ -2553,7 +2555,8 @@
     free(slot) {
       this._assertAlive();
       this._assertLive(slot);
-      this.live.delete(slot);
+      this._liveFlags[slot] = 0;
+      this._liveCount -= 1;
       this.freeSlots.push(slot);
       this.shadow.fill(0, slot * this.stride, (slot + 1) * this.stride);
       this._markDirty(slot * this.stride, this.stride);
@@ -2717,13 +2720,22 @@
         }
       }
       const mergedCount = writeIdx + 1;
+      const queue = this.device.queue;
+      const supportsOffsetWrite =
+        (typeof GPUQueue !== 'undefined' && queue instanceof GPUQueue) ||
+        queue.writeBuffer.length >= 5;
+      const shadowLen = this.shadow.byteLength;
       for (let i = 0; i < mergedCount; i += 1) {
         const range = dirty[i];
-        this.device.queue.writeBuffer(
-          this.buffer,
-          range.start,
-          this.shadow.subarray(range.start, range.end)
-        );
+        const start = range.start;
+        const end = range.end;
+        if (start === 0 && end === shadowLen) {
+          queue.writeBuffer(this.buffer, 0, this.shadow);
+        } else if (supportsOffsetWrite) {
+          queue.writeBuffer(this.buffer, start, this.shadow, start, end - start);
+        } else {
+          queue.writeBuffer(this.buffer, start, this.shadow.subarray(start, end));
+        }
         if (this._dirtyRangePool.length < MAX_DIRTY_RANGE_POOL_SIZE) {
           this._dirtyRangePool.push(range);
         }
@@ -2778,6 +2790,9 @@
       const shadow = new Uint8Array(minCapacity * this.stride);
       shadow.set(this.shadow);
       this.shadow = shadow;
+      const nextLiveFlags = new Uint8Array(minCapacity);
+      nextLiveFlags.set(this._liveFlags);
+      this._liveFlags = nextLiveFlags;
       this.buffer = newBuffer;
       this.capacity = minCapacity;
       oldBuffer.destroy();
@@ -2943,7 +2958,7 @@
         meshOrchestrationsEncoded: this._stats.meshOrchestrationsEncoded,
         meshIndirectDispatches: this._stats.meshIndirectDispatches,
         meshZeroCountElided: this._stats.meshZeroCountElided,
-        liveSlots: this.live.size,
+        liveSlots: this._liveCount,
         capacity: this.capacity,
         stride: this.stride,
         maxIndirectBatchCount: this.maxIndirectBatchCount,
@@ -2952,12 +2967,63 @@
     }
 
     /**
-     * Reset this buffer's indirect execution telemetry counters to zero.
+     * Reset this buffer's indirect execution telemetry counters to zero without allocating.
      */
     resetStats() {
-      this._stats = createEmptyStats();
-      this._encodeDrawsOpts._statsTarget = this._stats;
-      this._executeDrawsOpts._statsTarget = this._stats;
+      const s = this._stats;
+      s.indirectDrawsEncoded = 0;
+      s.indirectIndexedDrawsEncoded = 0;
+      s.indirectDispatchesEncoded = 0;
+      s.boundsRejectedCount = 0;
+      s.zeroBatchSkips = 0;
+      s.batchLimitRejectedCount = 0;
+      s.batchClampedCount = 0;
+      s.indirectDraws = 0;
+      s.indirectIndexedDraws = 0;
+      s.indirectDispatches = 0;
+      s.clampedOrSkippedInvalid = 0;
+      s.maxMultiDrawCount = 0;
+      s.validatedIndirectDraws = 0;
+      s.skippedOutOfBoundsDraws = 0;
+      s.skippedMisalignedDraws = 0;
+      s.skippedZeroCountDraws = 0;
+      s.batchesDispatched = 0;
+      s.commandsValidated = 0;
+      s.zeroCountElided = 0;
+      s.outOfBoundsElided = 0;
+      s.gpuClampPassesEncoded = 0;
+      s.gpuClampCommandsClamped = 0;
+      s.gpuClampPipelinesCreated = 0;
+      s.gpuClampPipelineCacheHits = 0;
+      s.gpuClampFirstInstanceZeroed = 0;
+      s.gpuClampCountBuffersBound = 0;
+      s.meshOrchestrationsEncoded = 0;
+      s.meshIndirectDispatches = 0;
+      s.meshZeroCountElided = 0;
+    }
+
+    /**
+     * Reset all slot allocations, pending dirty ranges, shadow bytes, and telemetry while
+     * keeping the underlying GPU buffer alive for reuse.
+     */
+    reset() {
+      this._assertAlive();
+      const prevUsed = this.nextSlot;
+      if (prevUsed > 0) {
+        this.shadow.fill(0, 0, prevUsed * this.stride);
+        this._liveFlags.fill(0, 0, prevUsed);
+      }
+      this._liveCount = 0;
+      this.freeSlots.length = 0;
+      this.nextSlot = 0;
+      for (let i = 0; i < this.dirty.length; i += 1) {
+        if (this._dirtyRangePool.length < MAX_DIRTY_RANGE_POOL_SIZE) {
+          this._dirtyRangePool.push(this.dirty[i]);
+        }
+      }
+      this.dirty.length = 0;
+      this._dirtyUnsorted = false;
+      this.resetStats();
     }
 
     /** Destroy the GPU buffer; further use throws. Idempotent. */
@@ -2966,12 +3032,23 @@
         return;
       }
       this.destroyed = true;
-      this.buffer.destroy();
+      if (this.buffer && typeof this.buffer.destroy === 'function') {
+        try {
+          this.buffer.destroy();
+        } catch (_err) {
+          // Ignore cleanup errors on already-lost GPU devices.
+        }
+      }
       this.dirty.length = 0;
       this._dirtyRangePool.length = 0;
       this._dirtyUnsorted = false;
-      this.live.clear();
+      this._liveFlags.fill(0);
+      this._liveCount = 0;
       this.freeSlots.length = 0;
+      this.nextSlot = 0;
+      this.onGrow = null;
+      this._encodeDrawsOpts._statsTarget = null;
+      this._executeDrawsOpts._statsTarget = null;
     }
   }
 
@@ -3065,6 +3142,15 @@
     stride: DRAW_INDIRECT_BYTES,
     useNative: false,
   };
+
+  function clearMeshClampScratchRefs() {
+    _meshClampOptsScratch.device = null;
+    _meshClampOptsScratch.clampExecutor = null;
+    _meshClampOptsScratch.srcBuffer = null;
+    _meshClampOptsScratch.dstBuffer = null;
+    _meshClampOptsScratch.countBuffer = null;
+    _meshClampScratch.dstBuffer = null;
+  }
 
   /**
    * Orchestrate a lowered mesh-shader compute-then-draw pipeline (#1537 / #1552):
@@ -3255,7 +3341,13 @@
           co,
           _meshClampScratch
         );
-        if (!clampRes.ok) {
+        const clampedDispatchOk = clampRes.ok;
+        const clampedDispatchBuf = clampRes.dstBuffer;
+        const clampedDispatchOff = clampRes.dstOffset;
+        const clampedDispatchEncoded = clampRes.encoded;
+        const clampedDispatchReason = clampRes.reason;
+        clearMeshClampScratchRefs();
+        if (!clampedDispatchOk) {
           return writeMeshOrchestrationResult(
             outTarget,
             false,
@@ -3268,36 +3360,36 @@
             0,
             null,
             0,
-            clampRes.reason || 'DISPATCH_CLAMP_FAILED'
+            clampedDispatchReason || 'DISPATCH_CLAMP_FAILED'
           );
         }
-        dispatchBuf = clampRes.dstBuffer;
-        dispatchOff = clampRes.dstOffset;
-        dispatchClamped = clampRes.encoded;
-      } else if (
-        fastCheckIndirectRange(dispatchBuf, dispatchOff, DISPATCH_INDIRECT_BYTES, undefined) !==
-        RANGE_OK
-      ) {
-        recordRangeRejection(
-          fastCheckIndirectRange(dispatchBuf, dispatchOff, DISPATCH_INDIRECT_BYTES, undefined),
-          null,
-          1,
-          true
+        dispatchBuf = clampedDispatchBuf;
+        dispatchOff = clampedDispatchOff;
+        dispatchClamped = clampedDispatchEncoded;
+      } else {
+        const dispatchStatus = fastCheckIndirectRange(
+          dispatchBuf,
+          dispatchOff,
+          DISPATCH_INDIRECT_BYTES,
+          undefined
         );
-        return writeMeshOrchestrationResult(
-          outTarget,
-          false,
-          false,
-          false,
-          true,
-          false,
-          false,
-          indexed,
-          0,
-          null,
-          0,
-          'INVALID_DISPATCH_BUFFER'
-        );
+        if (dispatchStatus !== RANGE_OK) {
+          recordRangeRejection(dispatchStatus, null, 1, true);
+          return writeMeshOrchestrationResult(
+            outTarget,
+            false,
+            false,
+            false,
+            true,
+            false,
+            false,
+            indexed,
+            0,
+            null,
+            0,
+            'INVALID_DISPATCH_BUFFER'
+          );
+        }
       }
     }
 
@@ -3385,7 +3477,14 @@
         co,
         _meshClampScratch
       );
-      if (!drawClampRes.ok) {
+      const drawClampOk = drawClampRes.ok;
+      const drawClampBuf = drawClampRes.dstBuffer;
+      const drawClampOff = drawClampRes.dstOffset;
+      const drawClampStride = drawClampRes.stride;
+      const drawClampEncoded = drawClampRes.encoded;
+      const drawClampReason = drawClampRes.reason;
+      clearMeshClampScratchRefs();
+      if (!drawClampOk) {
         return writeMeshOrchestrationResult(
           outTarget,
           false,
@@ -3398,13 +3497,13 @@
           0,
           null,
           0,
-          drawClampRes.reason || 'DRAW_CLAMP_FAILED'
+          drawClampReason || 'DRAW_CLAMP_FAILED'
         );
       }
-      finalDrawBuf = drawClampRes.dstBuffer;
-      finalDrawOff = drawClampRes.dstOffset;
-      finalDrawStride = drawClampRes.stride;
-      drawClamped = drawClampRes.encoded;
+      finalDrawBuf = drawClampBuf;
+      finalDrawOff = drawClampOff;
+      finalDrawStride = drawClampStride;
+      drawClamped = drawClampEncoded;
     }
 
     // 4. Render pass: bind generated mesh output buffers + pipeline and issue drawIndirect/drawIndexedIndirect.

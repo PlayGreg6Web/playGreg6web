@@ -233,6 +233,11 @@ struct PipelineLayoutDesc {
     // Reflection `address_sources` of the RT stage (rt_residency.h): which root params / constants hold
     // guest addresses; the bridge plans residency from them before each dispatch.
     std::vector<rt_residency::AddressSource> rt_address_sources;
+    // Warm-list replay only (interning ignores them): the layout is the G66 mesh extension of the
+    // pipeline layout `groups` describes (mesh_layout(base, mesh_visibility, mesh_binding_type)).
+    bool mesh = false;
+    uint32_t mesh_visibility = 0;
+    uint8_t mesh_binding_type = 0;
 };
 
 // =====================================================================================================
@@ -710,6 +715,10 @@ private:
         bool emitted_by_prewarm = false;
         bool rt_arena = false;  // group 3 is the runtime's arena group (rt_arena bindings 16-21)
         std::vector<rt_residency::AddressSource> rt_address_sources;
+        // G66 mesh layout (mesh_layout()): the layout it extends and the output group's visibility << 8 |
+        // binding type, so a warm-list entry can rebuild it from the base.
+        const PipelineLayoutRecord* mesh_base = nullptr;
+        uint32_t mesh_spec = 0;
     };
 
     // Zero-alloc deterministic POD keys for hot-path hash maps (G81).
@@ -890,6 +899,8 @@ private:
     // The title created a pipeline: describes it into the warm list.
     void record_graphics_pipeline(const pso::GraphicsPipelineKey& key, uint32_t vs_module, uint32_t fs_module,
                                   const PipelineLayoutRecord* layout);
+    // A stage of a title pipeline has no pack key: counts it with what the module is (prewarm report).
+    void note_stage_without_pack_key(uint32_t module);
     void record_compute_pipeline(const pso::ComputePipelineKey& key, uint32_t cs_module,
                                  const PipelineLayoutRecord* layout);
     bool describe_layout(const PipelineLayoutRecord* layout, PrewarmPipelineDesc* desc);
@@ -1016,6 +1027,7 @@ private:
             fn(fallback);
         }
     }
+    void erase_buffer_va_locked(uint64_t gpu_va, uint32_t resource_id);  // resources_mutex_ held
 
     d3d::DescriptorHeapRegistry& heaps_;
     BridgeOptions options_;
@@ -1024,7 +1036,9 @@ private:
 
     mutable std::shared_mutex resources_mutex_;
     std::unordered_map<uint32_t, TextureInfo> textures_;
-    std::map<uint64_t, std::pair<uint32_t, uint64_t>> buffers_by_va_;  // va -> (id, size)
+    // va -> (id, size) of every live buffer placed there, oldest first: placed buffers alias one heap
+    // range, the newest owns the address, and retiring one leaves the others' entries.
+    std::map<uint64_t, std::vector<std::pair<uint32_t, uint64_t>>> buffers_by_va_;
     std::unordered_map<uint32_t, uint64_t> buffer_va_;                  // id -> va
     std::unordered_map<uint32_t, uint64_t> buffer_allocated_;           // id -> WebGPU buffer size
     std::unordered_map<uint64_t, uint32_t> textures_by_va_;             // descriptor address -> id
@@ -1032,6 +1046,7 @@ private:
     std::atomic<uint64_t> retire_epoch_{0};
     std::atomic<uint64_t> residency_epoch_{0};
     std::unordered_map<uint64_t, uint32_t> shader_modules_;
+    std::unordered_set<uint64_t> mesh_draw_identities_;  // vertex stages generated for emulated mesh draws
 
     mutable std::mutex views_mutex_;
     mutable std::deque<ViewRecord> views_;  // index = view_id - 1 (stable addresses)
@@ -1453,6 +1468,8 @@ public:
     const std::vector<d3d::UsageConflict>& usage_conflicts() const noexcept { return usage_conflicts_; }
     const d3d::CommandListStateTracker& resource_states() const noexcept { return resource_states_; }
     const BridgeStats& stats() const noexcept { return stats_; }
+    // The unresolved entries of the last bind group bound with null_bound_unresolved (diagnostics).
+    const std::string* last_unresolved_detail() const noexcept { return last_unresolved_detail_; }
     const pso::TrackerStats& tracker_stats() const noexcept { return tracker_.stats(); }
 
 private:
@@ -1786,6 +1803,7 @@ private:
 
     uint64_t diagnostics_ = 0;
     BridgeStats stats_{};
+    const std::string* last_unresolved_detail_ = nullptr;
 };
 
 }  // namespace playgta6::gpu::bridge

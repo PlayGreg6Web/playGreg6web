@@ -21,12 +21,15 @@ impl FunctionLifter<'_> {
         }
         // Any instruction that can modify flags (or a call) invalidates the pending `FlagSource`
         // before it runs; fusable producers reinstall their own `FlagSource` after updating flags.
-        // Carry-consuming non-locked instructions (`adc`/`sbb`/`adcx`/`cmc`) preserve the prior
-        // `FlagSource` in `carry_source` so they can consume `CF` without touching `%cf`.
+        // Carry-consuming non-locked instructions (`adc`/`sbb`/`adcx`/`cmc`/`rcl`/`rcr`) preserve
+        // the prior `FlagSource` in `carry_source` so they can consume `CF` without touching `%cf`.
         if ins.rflags_modified() != 0 || ins.mnemonic() == M::Call {
             let prev = self.known.flag_source.take();
             if !ins.has_lock_prefix()
-                && matches!(ins.mnemonic(), M::Adc | M::Sbb | M::Adcx | M::Cmc)
+                && matches!(
+                    ins.mnemonic(),
+                    M::Adc | M::Sbb | M::Adcx | M::Cmc | M::Rcl | M::Rcr
+                )
             {
                 self.carry_source = prev;
             }

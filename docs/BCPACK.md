@@ -50,6 +50,48 @@ The boot report counters `dstorage_bcpack_requests` (all BCPack requests) and
 Keep the file outside the repository (for example under `local-data/`). `.gitignore` also
 ignores `*.pg6bcpak`.
 
+## How to enable
+
+You need one file that you supply: a table file in the format below. Nothing in this repository creates
+or contains it.
+
+1. Put the file outside the repository, e.g. `local-data\bcpack.pg6bcpak` (`*.pg6bcpak` is git-ignored;
+   the name is only a convention, any name works).
+2. Check its layout (reads the header, directory and section sizes only; prints no table contents):
+
+   ```
+   python tools/check_bcpack_tables.py local-data\bcpack.pg6bcpak
+   ```
+
+   Expected: `layout ok` and the formats the sections cover. The sizes it enforces: the file starts with
+   `PG6BCPAK` and version `1`; `MODL` is 2304 bytes, `RANK` 704, `BC7C` 1024, `DIC1` 5610, `DIC3` 10200,
+   `DIC4` 4590, `DIC5` 9180, `DIC6` 14790, `DIC7` 29580, `LANE` `4 + 20 × count`. `MODL` and `LANE` are
+   required; a format is only decoded if its sections are present (see "Section directory").
+3. Start the game with the file, one of:
+
+   ```powershell
+   .\tools\play_native.ps1 -BcpackTables local-data\bcpack.pg6bcpak
+   # or once: setx PLAYGTA6_BCPACK_TABLES C:\path\to\bcpack.pg6bcpak   (then a new PowerShell window)
+   # or directly: playgta6_boot ... --bcpack-tables <file>
+   ```
+
+   `play_native.ps1` stops before building or booting if the file is missing or fails the layout check.
+4. Look at the startup log, one line, from the harness:
+
+   | Log line | Meaning |
+   |----------|---------|
+   | `[harness] BCPack tables: loaded from <file> (formats: BC1, BC3, BC4, BC5, BC6H, BC7)` | on; BCPack requests of those formats are decoded |
+   | `[harness] BCPack tables: none loaded, BCPack texture requests fail E_NOTIMPL (...)` | off: no file given |
+   | `[harness] error: BCPack tables not loaded: <reason>` | `--bcpack-tables` named a bad file; exit code 64 |
+   | `[harness] warning: BCPack tables not loaded: <reason>` | the same for a bad `PLAYGTA6_BCPACK_TABLES` file; the run goes on without tables |
+
+   After the run, `dstorage_bcpack_decoded` in the boot report should rise toward `dstorage_bcpack_requests`,
+   and the `XCRDAPI: ... no BCPack tables are loaded` line is gone. Requests that fail with
+   `ERROR_INVALID_DATA` mean the stream did not decode with your tables.
+
+The browser build has no way to pass a table file yet: only the native path (`play_native.ps1`,
+`playgta6_boot`) supports it.
+
 ## Table file format (version 1)
 
 All integers are little-endian. There is no padding.

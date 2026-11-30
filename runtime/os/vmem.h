@@ -1,9 +1,9 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -398,6 +398,8 @@ private:
     struct PageMetaChunk {
         std::array<PageMeta, kMetaChunkPages> pages{};
         uint16_t committed_count = 0;
+        uint16_t readable_count = 0;
+        uint16_t writable_count = 0;
     };
 
     struct Reservation {
@@ -429,12 +431,19 @@ private:
                 if (page_chunks.empty() || !page_chunks[c]) {
                     return;
                 }
-                PageMeta& slot = page_chunks[c]->pages[off];
+                PageMetaChunk& chunk = *page_chunks[c];
+                PageMeta& slot = chunk.pages[off];
                 if (slot.state_raw != 0) {
-                    --page_chunks[c]->committed_count;
+                    --chunk.committed_count;
+                    if (is_readable(slot.protect())) {
+                        --chunk.readable_count;
+                    }
+                    if (is_writable(slot.protect())) {
+                        --chunk.writable_count;
+                    }
                 }
                 slot = meta;
-                if (page_chunks[c]->committed_count == 0) {
+                if (chunk.committed_count == 0) {
                     page_chunks[c].reset();
                 }
                 return;
@@ -445,25 +454,52 @@ private:
             if (!page_chunks[c]) {
                 page_chunks[c] = std::make_unique<PageMetaChunk>();
             }
-            PageMeta& slot = page_chunks[c]->pages[off];
-            if (slot.state_raw == 0) {
-                ++page_chunks[c]->committed_count;
+            PageMetaChunk& chunk = *page_chunks[c];
+            PageMeta& slot = chunk.pages[off];
+            if (slot.state_raw != 0) {
+                if (is_readable(slot.protect())) {
+                    --chunk.readable_count;
+                }
+                if (is_writable(slot.protect())) {
+                    --chunk.writable_count;
+                }
+            } else {
+                ++chunk.committed_count;
+            }
+            if (is_readable(meta.protect())) {
+                ++chunk.readable_count;
+            }
+            if (is_writable(meta.protect())) {
+                ++chunk.writable_count;
             }
             slot = meta;
         }
     };
+
+    struct SharedLockGuard;
+    struct ExclusiveLockGuard;
+
+    void rw_lock_shared() const;
+    bool rw_try_lock_shared_bounded() const;
+    void rw_unlock_shared() const;
+    void rw_lock_exclusive() const;
+    void rw_unlock_exclusive() const;
+    bool wait_for_held_lock_cleared(bool diagnostic) const;
 
     bool split_placeholder_locked(uint64_t addr, uint64_t size);
     bool coalesce_placeholders_locked(uint64_t addr, uint64_t size);
 
     uint64_t reserve_locked(uint64_t hint_addr,
                             uint64_t size,
-                            PageProtect allocation_protect);
+                            PageProtect allocation_protect,
+                            bool placeholder = false);
     bool commit_locked(uint64_t addr, uint64_t size, PageProtect protect, uint64_t* newly_committed = nullptr);
     bool decommit_locked(uint64_t addr, uint64_t size);
     bool release_locked(uint64_t base_addr);
 
     void invalidate_lookup_cache_locked() const;
+    void insert_reservation_locked(std::unique_ptr<Reservation> res);
+    size_t find_exact_reservation_index_locked(uint64_t base) const;
     void mark_decommitted_page_locked(uint64_t va, uint64_t& cached_key, DecommitChunk*& cached_chunk);
     bool consume_reclaimed_page_locked(uint64_t va, uint64_t& cached_key, DecommitChunk*& cached_chunk);
 
@@ -475,9 +511,10 @@ private:
 
     static bool is_valid_protect(PageProtect protect);
 
+    uint64_t arena_id_ = 0;
     uint64_t default_base_ = kDefaultArenaBase;  // == space_base_
     // Every allocation granule in [default_base_, occupied_prefix_end_) is reserved.
-    // Protected by mutex_; release rewinds it, placeholder splits keep occupancy unchanged.
+    // Protected by exclusive lock; release rewinds it, placeholder splits keep occupancy unchanged.
     uint64_t occupied_prefix_end_ = kDefaultArenaBase;
     uint64_t space_base_ = kDefaultArenaBase;
     uint64_t space_size_ = 0;
@@ -486,17 +523,25 @@ private:
     uint64_t backing_size_ = 0;
     uint64_t shared_zone_base_ = 0;  // O36: guest VA of the shared zone (top of the space)
     uint64_t shared_zone_size_ = 0;
+    // Lock hierarchy: mutex_ (Level 1: host_ptr_const_held & all mutators) -> rw_state_ (Level 2:
+    // starvation-free 32-bit atomic RW lock; shared for read/read_many/query/host_ptr*/is_shared/write,
+    // exclusive for mutators). held_lock_active_ stays false except while a host_ptr_const_held
+    // unique_lock<mutex_> is live, letting steady-state readers run concurrently without touching mutex_.
     mutable std::mutex mutex_;
-    std::map<uint64_t, Reservation> reservations_;
-    mutable const Reservation* last_res_ = nullptr;
-    mutable std::array<const Reservation*, kLookupCacheSize> lookup_cache_{};
+    mutable std::atomic<bool> held_lock_active_{false};
+    mutable std::atomic<uint32_t> rw_state_{0};
+    mutable std::atomic<uint64_t> topology_gen_{0};
+    // Sorted contiguous base-address index paired with address-stable Reservation objects.
+    std::vector<uint64_t> res_bases_;
+    std::vector<std::unique_ptr<Reservation>> reservations_;
     std::unordered_map<uint64_t, DecommitChunk> decommitted_chunks_;
-    uint64_t reserved_bytes_ = 0;
-    uint64_t committed_bytes_ = 0;
-    uint64_t deferred_noaccess_bytes_ = 0;
-    uint64_t peak_committed_bytes_ = 0;
-    uint64_t decommitted_bytes_total_ = 0;
-    uint64_t reclaimed_pages_reused_ = 0;
+    std::atomic<uint64_t> reserved_bytes_{0};
+    std::atomic<uint64_t> committed_bytes_{0};
+    std::atomic<uint64_t> deferred_noaccess_bytes_{0};
+    std::atomic<uint64_t> peak_committed_bytes_{0};
+    std::atomic<uint64_t> decommitted_bytes_total_{0};
+    std::atomic<uint64_t> reclaimed_pages_reused_{0};
+    std::atomic<size_t> reservation_count_{0};
 };
 
 // #1077: Windows lazy commit (commit-on-first-touch via leaf-locked VEH). Enabled by default on

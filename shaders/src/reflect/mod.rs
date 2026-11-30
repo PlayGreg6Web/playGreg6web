@@ -138,6 +138,9 @@ pub use self::bindless::{
     GFX10_SAMPLER_STRIDE_BYTES, is_valid_gfx10_descriptor_stride, validate_bindless_array_strides,
     validate_bindless_binding_strides,
 };
+pub(crate) use self::manifest::{
+    write_compact_array_with, write_hash_object, write_id_list, write_io_json,
+};
 pub use self::manifest::{
     LayoutManifest, PipelineLayoutRecord, ShaderLayoutRecord, build_layout_manifest,
     parse_pipeline_list,
@@ -156,6 +159,7 @@ pub use self::sidecar::{
     SidecarBindingSource, SidecarBuildOptions, SidecarStageCensus, SidecarStageEntry,
     SidecarStageInput, StageReflectionSidecar,
 };
+pub(crate) use self::types::pipeline_layout_hash;
 pub use self::types::{
     BindGroupLayoutDesc, BindingArraySize, BindingLayout, BindingSide, BufferBindingType,
     D3dRegister, EntryPointReflection, LAYOUT_MANIFEST_FILE_NAME, LAYOUT_MANIFEST_SCHEMA_VERSION,

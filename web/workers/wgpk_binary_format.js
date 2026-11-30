@@ -84,6 +84,11 @@
 
   const FNV1A_64_OFFSET_BASIS = 0xcbf29ce484222325n;
   const FNV1A_64_PRIME = 0x00000100000001b3n;
+  const FNV1A_64_INIT_HI = 0xcbf29ce4;
+  const FNV1A_64_INIT_LO = 0x84222325;
+  const FNV1A_64_PRIME_LO = 0x000001b3;
+  const TWO_POW_32 = 4294967296;
+  const MAX_SAFE_OFFSET_HI = 0x001fffff;
   const U64_MAX = 0xffffffffffffffffn;
   const U32_MAX = 0xffffffff;
   const U32_RANGE_LIMIT = 0x100000000;
@@ -91,6 +96,127 @@
 
   const textEncoder = new TextEncoder();
   const textDecoderStrict = new TextDecoder('utf-8', { fatal: true });
+
+  const hasOwn = Object.prototype.hasOwnProperty;
+
+  // Precomputed 128-entry ASCII hex lookup table (-1 for non-hex) for zero-regex hash parsing.
+  const HEX_CHAR_VALUES = new Int32Array(128);
+  HEX_CHAR_VALUES.fill(-1);
+  for (let i = 0; i < 10; i += 1) {
+    HEX_CHAR_VALUES[48 + i] = i;
+  }
+  for (let i = 0; i < 6; i += 1) {
+    HEX_CHAR_VALUES[97 + i] = 10 + i;
+    HEX_CHAR_VALUES[65 + i] = 10 + i;
+  }
+
+  // Precomputed 256-entry lowercase hex byte table ('00'..'ff') for fast u64 hash formatting.
+  const HEX_BYTES = new Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    HEX_BYTES[i] = i < 16 ? `0${i.toString(16)}` : i.toString(16);
+  }
+  Object.freeze(HEX_BYTES);
+
+  // Lookup table for module-scope invalid leading characters in looksLikeMidShaderCorruption:
+  // } ] ) , . : ? + - * / % & | ^ ! = < >
+  const MID_SHADER_BAD_FIRST_CHARS = new Uint8Array(128);
+  (function initBadFirstChars() {
+    const chars = '}]),.:?+-*/%&|^!=<>';
+    for (let i = 0; i < chars.length; i += 1) {
+      MID_SHADER_BAD_FIRST_CHARS[chars.charCodeAt(i)] = 1;
+    }
+  })();
+
+  const MID_SHADER_FORBIDDEN_KEYWORDS = Object.freeze([
+    'let',
+    'return',
+    'if',
+    'else',
+    'for',
+    'while',
+    'loop',
+    'switch',
+    'case',
+    'default',
+    'break',
+    'continue',
+    'discard',
+  ]);
+
+  function readU32LE(bytes, offset) {
+    return (
+      (bytes[offset] |
+        (bytes[offset + 1] << 8) |
+        (bytes[offset + 2] << 16) |
+        (bytes[offset + 3] << 24)) >>>
+      0
+    );
+  }
+
+  function formatHashPartsHex(hi, lo) {
+    return (
+      '0x' +
+      HEX_BYTES[(hi >>> 24) & 0xff] +
+      HEX_BYTES[(hi >>> 16) & 0xff] +
+      HEX_BYTES[(hi >>> 8) & 0xff] +
+      HEX_BYTES[hi & 0xff] +
+      HEX_BYTES[(lo >>> 24) & 0xff] +
+      HEX_BYTES[(lo >>> 16) & 0xff] +
+      HEX_BYTES[(lo >>> 8) & 0xff] +
+      HEX_BYTES[lo & 0xff]
+    );
+  }
+
+  function isWordCharCode(c) {
+    return (
+      (c >= 48 && c <= 57) ||
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      c === 95
+    );
+  }
+
+  function isCanonicalLowerHex18(str) {
+    if (typeof str !== 'string' || str.length !== 18) return false;
+    if (str.charCodeAt(0) !== 48 || str.charCodeAt(1) !== 120) return false;
+    for (let i = 2; i < 18; i += 1) {
+      const c = str.charCodeAt(i);
+      if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return false;
+    }
+    return true;
+  }
+
+  function parseHexSliceToBigInt(str, start, end) {
+    const len = end - start;
+    if (len < 1 || len > 16) return null;
+    let hi = 0;
+    let lo = 0;
+    if (len <= 8) {
+      for (let i = start; i < end; i += 1) {
+        const c = str.charCodeAt(i);
+        const d = c < 128 ? HEX_CHAR_VALUES[c] : -1;
+        if (d < 0) return null;
+        lo = (lo << 4) | d;
+      }
+      return BigInt(lo >>> 0);
+    }
+    const split = end - 8;
+    for (let i = start; i < split; i += 1) {
+      const c = str.charCodeAt(i);
+      const d = c < 128 ? HEX_CHAR_VALUES[c] : -1;
+      if (d < 0) return null;
+      hi = (hi << 4) | d;
+    }
+    for (let i = split; i < end; i += 1) {
+      const c = str.charCodeAt(i);
+      const d = c < 128 ? HEX_CHAR_VALUES[c] : -1;
+      if (d < 0) return null;
+      lo = (lo << 4) | d;
+    }
+    hi = hi >>> 0;
+    lo = lo >>> 0;
+    return hi === 0 ? BigInt(lo) : (BigInt(hi) << 32n) | BigInt(lo);
+  }
 
   /**
    * Return the TOC entry record byte size for a supported WGPK version (`20` for v1, `24` for v2),
@@ -371,33 +497,67 @@
     if (i >= len) {
       return false;
     }
-    const tail = wgsl.slice(i);
-    // Closing delimiters or binary operators cannot begin a valid WGSL module.
-    if (/^[}\]),.:?+\-*\/%&|^!=<>]/.test(tail)) {
+    // Zero-slice, zero-regex check: closing delimiters or binary operators cannot begin a WGSL module.
+    const firstCode = wgsl.charCodeAt(i);
+    if (firstCode < 128 && MID_SHADER_BAD_FIRST_CHARS[firstCode] === 1) {
       return true;
     }
     // Function-body-only statements at module scope (e.g. `let` causing WebGPU's
     // `CreateShaderModule: module-scope 'let' is invalid, use 'const'`).
-    if (/^(?:let|return|if|else|for|while|loop|switch|case|default|break|continue|discard)\b/.test(tail)) {
-      return true;
+    // Quick ASCII lowercase letter filter before keyword prefix checks.
+    if (firstCode >= 98 && firstCode <= 119) {
+      for (let k = 0; k < MID_SHADER_FORBIDDEN_KEYWORDS.length; k += 1) {
+        const kw = MID_SHADER_FORBIDDEN_KEYWORDS[k];
+        if (kw.charCodeAt(0) === firstCode && wgsl.startsWith(kw, i)) {
+          const endPos = i + kw.length;
+          if (endPos >= len || !isWordCharCode(wgsl.charCodeAt(endPos))) {
+            return true;
+          }
+        }
+      }
     }
     return false;
   }
 
+  function fnv1a64UpdateBytes(bytes, hi, lo) {
+    for (let i = 0; i < bytes.length; i += 1) {
+      lo = (lo ^ bytes[i]) >>> 0;
+      const pLo = lo * FNV1A_64_PRIME_LO;
+      const carry = Math.floor(pLo / TWO_POW_32);
+      hi = (hi * FNV1A_64_PRIME_LO + lo * 0x100 + carry) >>> 0;
+      lo = pLo >>> 0;
+    }
+    return hi === 0 ? BigInt(lo) : (BigInt(hi) << 32n) | BigInt(lo);
+  }
+
   /**
    * Compute deterministic 64-bit FNV-1a hash matching `fnv1a_64` in `shaders/src/convert.rs`.
+   * Uses exact dual-u32 arithmetic (zero per-byte BigInt allocations) and hashes ASCII strings
+   * directly without TextEncoder allocation.
    *
    * @param {Uint8Array | ArrayBuffer | ArrayBufferView | string} input
    * @returns {bigint} Unsigned 64-bit hash as BigInt
    */
   function fnv1a64(input) {
-    const bytes = toUint8Array(input, 'input');
-    let hash = FNV1A_64_OFFSET_BASIS;
-    for (let i = 0; i < bytes.length; i += 1) {
-      hash ^= BigInt(bytes[i]);
-      hash = (hash * FNV1A_64_PRIME) & U64_MAX;
+    if (typeof input === 'string') {
+      let hi = FNV1A_64_INIT_HI;
+      let lo = FNV1A_64_INIT_LO;
+      const len = input.length;
+      for (let i = 0; i < len; i += 1) {
+        const code = input.charCodeAt(i);
+        if (code >= 0x80) {
+          return fnv1a64UpdateBytes(textEncoder.encode(input.slice(i)), hi, lo);
+        }
+        lo = (lo ^ code) >>> 0;
+        const pLo = lo * FNV1A_64_PRIME_LO;
+        const carry = Math.floor(pLo / TWO_POW_32);
+        hi = (hi * FNV1A_64_PRIME_LO + lo * 0x100 + carry) >>> 0;
+        lo = pLo >>> 0;
+      }
+      return hi === 0 ? BigInt(lo) : (BigInt(hi) << 32n) | BigInt(lo);
     }
-    return hash;
+    const bytes = toUint8Array(input, 'input');
+    return fnv1a64UpdateBytes(bytes, FNV1A_64_INIT_HI, FNV1A_64_INIT_LO);
   }
 
   /**
@@ -423,12 +583,35 @@
     }
 
     if (typeof hash === 'string') {
+      const len = hash.length;
+      if (
+        len === 18 &&
+        hash.charCodeAt(0) === 48 &&
+        (hash.charCodeAt(1) === 120 || hash.charCodeAt(1) === 88)
+      ) {
+        const fast = parseHexSliceToBigInt(hash, 2, 18);
+        if (fast !== null) {
+          return fast;
+        }
+      } else if (len === 16) {
+        const fast = parseHexSliceToBigInt(hash, 0, 16);
+        if (fast !== null) {
+          return fast;
+        }
+      }
       const trimmed = hash.trim();
-      const rawHex = trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed.slice(2) : trimmed;
-      if (!/^[0-9a-fA-F]{1,16}$/.test(rawHex)) {
+      const tLen = trimmed.length;
+      const start =
+        tLen >= 2 &&
+        trimmed.charCodeAt(0) === 48 &&
+        (trimmed.charCodeAt(1) === 120 || trimmed.charCodeAt(1) === 88)
+          ? 2
+          : 0;
+      const parsed = parseHexSliceToBigInt(trimmed, start, tLen);
+      if (parsed === null) {
         throw new RangeError(`Invalid hex shader hash: ${JSON.stringify(hash)}`);
       }
-      return BigInt(`0x${rawHex}`);
+      return parsed;
     }
 
     throw new TypeError(`Shader hash must be a BigInt, hex string, or non-negative safe integer`);
@@ -442,6 +625,9 @@
    * @returns {string}
    */
   function formatHashHex(hash) {
+    if (isCanonicalLowerHex18(hash)) {
+      return hash;
+    }
     const value = normalizeHash(hash);
     return `0x${value.toString(16).padStart(16, '0')}`;
   }
@@ -467,13 +653,17 @@
 
   function resolveStageCode(stage) {
     if (typeof stage === 'number') {
-      if (Object.prototype.hasOwnProperty.call(STAGE_NAMES, stage)) {
+      if (hasOwn.call(STAGE_NAMES, stage)) {
         return stage;
       }
       throw new RangeError(`Invalid shader stage code: ${stage}`);
     }
     if (typeof stage === 'string') {
-      const code = STAGE_NAME_TO_CODE[stage.toLowerCase()];
+      let code = hasOwn.call(STAGE_NAME_TO_CODE, stage) ? STAGE_NAME_TO_CODE[stage] : undefined;
+      if (code === undefined) {
+        const lower = stage.toLowerCase();
+        code = hasOwn.call(STAGE_NAME_TO_CODE, lower) ? STAGE_NAME_TO_CODE[lower] : undefined;
+      }
       if (code !== undefined) {
         return code;
       }
@@ -609,8 +799,7 @@
       throw new Error(`Invalid WGPK pack magic [${actualHex}] (expected "${WGPK_MAGIC}")`);
     }
 
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const version = view.getUint32(4, true) >>> 0;
+    const version = readU32LE(bytes, 4);
     const entryBytes = wgpkEntryBytes(version);
     if (entryBytes === null) {
       throw new Error(
@@ -618,8 +807,8 @@
       );
     }
 
-    const entryCount = view.getUint32(8, true) >>> 0;
-    const flags = view.getUint32(12, true) >>> 0;
+    const entryCount = readU32LE(bytes, 8);
+    const flags = readU32LE(bytes, 12);
     const tableBytes = entryCount * entryBytes;
     const dataStart = WGPK_HEADER_BYTES + tableBytes;
     if (!Number.isSafeInteger(tableBytes) || !Number.isSafeInteger(dataStart)) {
@@ -633,8 +822,9 @@
 
   /**
    * Parse and validate the WGPK v1 (20-byte) or v2 (24-byte, 64-bit offsets for >4 GiB packs)
-   * TOC entry table, verifying stage codes, bounds, u64/safe-integer overflow, and non-overlapping
-   * payload ranges.
+   * TOC entry table using direct little-endian byte reads (zero DataView, zero per-entry
+   * BigInt offset arithmetic on safe-integer v2 offsets up to 8 PiB, and table-driven hex
+   * formatting), verifying stage codes, bounds, overflow, and non-overlapping payload ranges.
    *
    * @param {Uint8Array | ArrayBuffer | SharedArrayBuffer | ArrayBufferView} bufferOrBytes
    * @param {{ version: number, entryBytes?: number, entryCount: number, dataStart: number }} header
@@ -661,9 +851,9 @@
     }
 
     const isV2 = version === WGPK_VERSION_V2;
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const rawEntries = new Array(entryCount);
-    let ranges = null;
+    let outOfOrder = false;
+    let nonEmptyCount = 0;
     let prevNonEmptyEnd = dataStart;
     let prevNonEmptyStart = -1;
     let prevNonEmptyIndex = -1;
@@ -685,7 +875,9 @@
 
     for (let idx = 0; idx < entryCount; idx += 1) {
       const base = WGPK_HEADER_BYTES + idx * entryBytes;
-      const hash = view.getBigUint64(base, true);
+      const hashLo = readU32LE(bytes, base);
+      const hashHi = readU32LE(bytes, base + 4);
+      const hash = hashHi === 0 ? BigInt(hashLo) : (BigInt(hashHi) << 32n) | BigInt(hashLo);
       const stageCode = bytes[base + 8];
       const stage = STAGE_NAMES[stageCode];
       if (stage === undefined) {
@@ -696,24 +888,33 @@
       let length;
       let end;
       if (isV2) {
-        length = view.getUint32(base + 12, true) >>> 0;
-        const offsetBig = view.getBigUint64(base + 16, true);
-        const endBig = offsetBig + BigInt(length);
-        if (endBig > U64_MAX) {
-          throw new Error(
-            `WGPK v2 entry ${idx} payload [${offsetBig}..+${length}] overflows u64 bounds`
-          );
-        }
-        if (endBig > MAX_SAFE_INTEGER_BIGINT) {
+        length = readU32LE(bytes, base + 12);
+        const offLo = readU32LE(bytes, base + 16);
+        const offHi = readU32LE(bytes, base + 20);
+        if (offHi <= MAX_SAFE_OFFSET_HI) {
+          offset = offHi * TWO_POW_32 + offLo;
+          end = offset + length;
+          if (end > Number.MAX_SAFE_INTEGER) {
+            const offsetBig = (BigInt(offHi) << 32n) | BigInt(offLo);
+            throw new Error(
+              `WGPK v2 entry ${idx} payload [${offsetBig}..+${length}] exceeds safe integer offset limit (${Number.MAX_SAFE_INTEGER})`
+            );
+          }
+        } else {
+          const offsetBig = (BigInt(offHi) << 32n) | BigInt(offLo);
+          const endBig = offsetBig + BigInt(length);
+          if (endBig > U64_MAX) {
+            throw new Error(
+              `WGPK v2 entry ${idx} payload [${offsetBig}..+${length}] overflows u64 bounds`
+            );
+          }
           throw new Error(
             `WGPK v2 entry ${idx} payload [${offsetBig}..+${length}] exceeds safe integer offset limit (${Number.MAX_SAFE_INTEGER})`
           );
         }
-        offset = Number(offsetBig);
-        end = Number(endBig);
       } else {
-        offset = view.getUint32(base + 12, true) >>> 0;
-        length = view.getUint32(base + 16, true) >>> 0;
+        offset = readU32LE(bytes, base + 12);
+        length = readU32LE(bytes, base + 16);
         end = offset + length;
       }
 
@@ -724,27 +925,20 @@
       }
 
       if (length > 0) {
-        if (ranges !== null) {
-          ranges.push({ start: offset, end, index: idx });
-        } else if (offset < prevNonEmptyEnd) {
-          if (offset >= prevNonEmptyStart) {
-            throw new Error(
-              `WGPK overlapping payload ranges detected between entry ${prevNonEmptyIndex} [${prevNonEmptyStart}..${prevNonEmptyEnd}) and entry ${idx} [${offset}..${end})`
-            );
-          }
-          // Out-of-order TOC entries: materialize ranges array and fall back to O(N log N) sort check.
-          ranges = [];
-          for (let k = 0; k < idx; k += 1) {
-            const e = rawEntries[k];
-            if (e.length > 0) {
-              ranges.push({ start: e.offset, end: e.end, index: e.index });
+        nonEmptyCount += 1;
+        if (!outOfOrder) {
+          if (offset < prevNonEmptyEnd) {
+            if (offset >= prevNonEmptyStart) {
+              throw new Error(
+                `WGPK overlapping payload ranges detected between entry ${prevNonEmptyIndex} [${prevNonEmptyStart}..${prevNonEmptyEnd}) and entry ${idx} [${offset}..${end})`
+              );
             }
+            outOfOrder = true;
+          } else {
+            prevNonEmptyStart = offset;
+            prevNonEmptyEnd = end;
+            prevNonEmptyIndex = idx;
           }
-          ranges.push({ start: offset, end, index: idx });
-        } else {
-          prevNonEmptyStart = offset;
-          prevNonEmptyEnd = end;
-          prevNonEmptyIndex = idx;
         }
       }
 
@@ -758,7 +952,7 @@
       rawEntries[idx] = {
         index: idx,
         hash,
-        hashHex: formatHashHex(hash),
+        hashHex: formatHashPartsHex(hashHi, hashLo),
         stage,
         stageCode,
         offset,
@@ -767,23 +961,310 @@
       };
     }
 
-    // Reject overlapping non-empty payload ranges across out-of-order entries.
-    if (ranges !== null && ranges.length > 1) {
-      ranges.sort((a, b) =>
-        a.start < b.start ? -1 : a.start > b.start ? 1 : a.end < b.end ? -1 : a.end > b.end ? 1 : 0
-      );
-      for (let i = 1; i < ranges.length; i += 1) {
-        const prev = ranges[i - 1];
-        const curr = ranges[i];
-        if (curr.start < prev.end) {
+    // Reject overlapping non-empty payload ranges across out-of-order entries without
+    // allocating N temporary { start, end, index } wrapper objects.
+    if (outOfOrder && nonEmptyCount > 1) {
+      const sortedIndices = new Int32Array(nonEmptyCount);
+      let writeIdx = 0;
+      for (let k = 0; k < entryCount; k += 1) {
+        if (rawEntries[k].length > 0) {
+          sortedIndices[writeIdx] = k;
+          writeIdx += 1;
+        }
+      }
+      sortedIndices.sort((aIdx, bIdx) => {
+        const a = rawEntries[aIdx];
+        const b = rawEntries[bIdx];
+        return a.offset < b.offset
+          ? -1
+          : a.offset > b.offset
+            ? 1
+            : a.end < b.end
+              ? -1
+              : a.end > b.end
+                ? 1
+                : 0;
+      });
+      for (let i = 1; i < nonEmptyCount; i += 1) {
+        const prev = rawEntries[sortedIndices[i - 1]];
+        const curr = rawEntries[sortedIndices[i]];
+        if (curr.offset < prev.end) {
           throw new Error(
-            `WGPK overlapping payload ranges detected between entry ${prev.index} [${prev.start}..${prev.end}) and entry ${curr.index} [${curr.start}..${curr.end})`
+            `WGPK overlapping payload ranges detected between entry ${prev.index} [${prev.offset}..${prev.end}) and entry ${curr.index} [${curr.offset}..${curr.end})`
           );
         }
       }
     }
 
     return { rawEntries, stageCounts, totalPayloadBytes, maxEnd };
+  }
+
+  /**
+   * Parse a WGPK v1/v2 header + TOC into compact flat typed arrays (`Uint32Array` hashHi/hashLo,
+   * `Uint8Array` stages, `Float64Array` offsets, `Uint32Array` lengths) with O(log N) binary
+   * search when hashes are sorted ascending (or lazy Map index fallback when unsorted).
+   * Minimizes heap footprint on 5.2 GB WGPK v2 packs with 15,000+ entries.
+   *
+   * @param {Uint8Array | ArrayBuffer | SharedArrayBuffer | ArrayBufferView} bufferOrBytes
+   * @param {{ totalBytes?: number | null, totalSize?: number | null }} [options]
+   */
+  function parseWgpkTocCompact(bufferOrBytes, options = {}) {
+    const bytes = bufferOrBytes instanceof Uint8Array ? bufferOrBytes : toBinaryView(bufferOrBytes);
+    const rawTotal =
+      options && options.totalSize !== undefined && options.totalSize !== null
+        ? options.totalSize
+        : options && options.totalBytes !== undefined && options.totalBytes !== null
+          ? options.totalBytes
+          : null;
+    if (rawTotal !== null && (!Number.isSafeInteger(rawTotal) || rawTotal < 0)) {
+      throw new RangeError(`totalBytes must be a non-negative safe integer, got: ${rawTotal}`);
+    }
+
+    const header = parseWgpkHeader(bytes);
+    const { version, entryBytes, entryCount, dataStart } = header;
+    if (bytes.byteLength < dataStart) {
+      throw new Error(
+        `WGPK pack truncated: ${bytes.byteLength} bytes (header + ${entryCount} entry table records require at least ${dataStart} bytes)`
+      );
+    }
+    if (rawTotal !== null && rawTotal < dataStart) {
+      throw new Error(
+        `WGPK pack truncated: ${rawTotal} total bytes (header + ${entryCount} entry table records require at least ${dataStart} bytes)`
+      );
+    }
+
+    const isV2 = version === WGPK_VERSION_V2;
+    const upperBound =
+      rawTotal !== null
+        ? isV2
+          ? rawTotal
+          : Math.min(rawTotal, U32_RANGE_LIMIT)
+        : isV2
+          ? Number.MAX_SAFE_INTEGER
+          : U32_RANGE_LIMIT;
+
+    const hashHi = new Uint32Array(entryCount);
+    const hashLo = new Uint32Array(entryCount);
+    const stages = new Uint8Array(entryCount);
+    const offsets = new Float64Array(entryCount);
+    const lengths = new Uint32Array(entryCount);
+
+    let sortedByHash = true;
+    let prevHashHi = 0;
+    let prevHashLo = 0;
+    let outOfOrder = false;
+    let nonEmptyCount = 0;
+    let prevNonEmptyStart = -1;
+    let prevNonEmptyEnd = dataStart;
+    let prevNonEmptyIndex = -1;
+    const stageCounts = { vertex: 0, fragment: 0, compute: 0 };
+    let totalPayloadBytes = 0;
+    let maxEnd = dataStart;
+
+    for (let idx = 0; idx < entryCount; idx += 1) {
+      const base = WGPK_HEADER_BYTES + idx * entryBytes;
+      const hLo = readU32LE(bytes, base);
+      const hHi = readU32LE(bytes, base + 4);
+      const stageCode = bytes[base + 8];
+      const stage = STAGE_NAMES[stageCode];
+      if (stage === undefined) {
+        throw new Error(`Invalid WGPK shader stage value ${stageCode} at entry ${idx}`);
+      }
+
+      if (idx > 0 && sortedByHash) {
+        if (hHi < prevHashHi || (hHi === prevHashHi && hLo <= prevHashLo)) {
+          sortedByHash = false;
+        }
+      }
+      prevHashHi = hHi;
+      prevHashLo = hLo;
+
+      let offset;
+      let length;
+      let end;
+      if (isV2) {
+        length = readU32LE(bytes, base + 12);
+        const offLo = readU32LE(bytes, base + 16);
+        const offHi = readU32LE(bytes, base + 20);
+        if (offHi <= MAX_SAFE_OFFSET_HI) {
+          offset = offHi * TWO_POW_32 + offLo;
+          end = offset + length;
+          if (end > Number.MAX_SAFE_INTEGER) {
+            const offsetBig = (BigInt(offHi) << 32n) | BigInt(offLo);
+            throw new Error(
+              `WGPK v2 entry ${idx} payload [${offsetBig}..+${length}] exceeds safe integer offset limit (${Number.MAX_SAFE_INTEGER})`
+            );
+          }
+        } else {
+          const offsetBig = (BigInt(offHi) << 32n) | BigInt(offLo);
+          const endBig = offsetBig + BigInt(length);
+          if (endBig > U64_MAX) {
+            throw new Error(
+              `WGPK v2 entry ${idx} payload [${offsetBig}..+${length}] overflows u64 bounds`
+            );
+          }
+          throw new Error(
+            `WGPK v2 entry ${idx} payload [${offsetBig}..+${length}] exceeds safe integer offset limit (${Number.MAX_SAFE_INTEGER})`
+          );
+        }
+      } else {
+        offset = readU32LE(bytes, base + 12);
+        length = readU32LE(bytes, base + 16);
+        end = offset + length;
+      }
+
+      if (!Number.isSafeInteger(end) || offset < dataStart || end > upperBound) {
+        throw new Error(
+          `WGPK entry ${idx} payload [${offset}..+${length}] is out of bounds (valid payload range: [${dataStart}..${upperBound}])`
+        );
+      }
+
+      if (length > 0) {
+        nonEmptyCount += 1;
+        if (!outOfOrder) {
+          if (offset < prevNonEmptyEnd) {
+            if (offset >= prevNonEmptyStart) {
+              throw new Error(
+                `WGPK overlapping payload ranges detected between entry ${prevNonEmptyIndex} [${prevNonEmptyStart}..${prevNonEmptyEnd}) and entry ${idx} [${offset}..${end})`
+              );
+            }
+            outOfOrder = true;
+          } else {
+            prevNonEmptyStart = offset;
+            prevNonEmptyEnd = end;
+            prevNonEmptyIndex = idx;
+          }
+        }
+      }
+
+      if (end > maxEnd) {
+        maxEnd = end;
+      }
+      totalPayloadBytes += length;
+      stageCounts[stage] += 1;
+
+      hashHi[idx] = hHi;
+      hashLo[idx] = hLo;
+      stages[idx] = stageCode;
+      offsets[idx] = offset;
+      lengths[idx] = length;
+    }
+
+    if (outOfOrder && nonEmptyCount > 1) {
+      const sortedIndices = new Int32Array(nonEmptyCount);
+      let writeIdx = 0;
+      for (let k = 0; k < entryCount; k += 1) {
+        if (lengths[k] > 0) {
+          sortedIndices[writeIdx] = k;
+          writeIdx += 1;
+        }
+      }
+      sortedIndices.sort((aIdx, bIdx) => {
+        const ao = offsets[aIdx];
+        const bo = offsets[bIdx];
+        if (ao !== bo) return ao < bo ? -1 : 1;
+        const ae = ao + lengths[aIdx];
+        const be = bo + lengths[bIdx];
+        return ae < be ? -1 : ae > be ? 1 : 0;
+      });
+      for (let i = 1; i < nonEmptyCount; i += 1) {
+        const pIdx = sortedIndices[i - 1];
+        const cIdx = sortedIndices[i];
+        const pEnd = offsets[pIdx] + lengths[pIdx];
+        if (offsets[cIdx] < pEnd) {
+          throw new Error(
+            `WGPK overlapping payload ranges detected between entry ${pIdx} [${offsets[pIdx]}..${pEnd}) and entry ${cIdx} [${offsets[cIdx]}..${offsets[cIdx] + lengths[cIdx]})`
+          );
+        }
+      }
+    }
+
+    let unsortedIndexMap = null;
+
+    function findIndexByHashParts(targetHi, targetLo) {
+      if (sortedByHash) {
+        let lo = 0;
+        let hi = entryCount - 1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >>> 1;
+          const mHi = hashHi[mid];
+          if (mHi < targetHi) {
+            lo = mid + 1;
+          } else if (mHi > targetHi) {
+            hi = mid - 1;
+          } else {
+            const mLo = hashLo[mid];
+            if (mLo < targetLo) {
+              lo = mid + 1;
+            } else if (mLo > targetLo) {
+              hi = mid - 1;
+            } else {
+              return mid;
+            }
+          }
+        }
+        return -1;
+      }
+      if (unsortedIndexMap === null) {
+        unsortedIndexMap = new Map();
+        for (let i = 0; i < entryCount; i += 1) {
+          const h = hashHi[i] === 0 ? BigInt(hashLo[i]) : (BigInt(hashHi[i]) << 32n) | BigInt(hashLo[i]);
+          unsortedIndexMap.set(h, i);
+        }
+      }
+      const key = targetHi === 0 ? BigInt(targetLo) : (BigInt(targetHi) << 32n) | BigInt(targetLo);
+      const idx = unsortedIndexMap.get(key);
+      return idx !== undefined ? idx : -1;
+    }
+
+    function getEntryAt(idx) {
+      if (idx < 0 || idx >= entryCount) {
+        return null;
+      }
+      const hHi = hashHi[idx];
+      const hLo = hashLo[idx];
+      const stageCode = stages[idx];
+      const offset = offsets[idx];
+      const length = lengths[idx];
+      return {
+        index: idx,
+        hash: hHi === 0 ? BigInt(hLo) : (BigInt(hHi) << 32n) | BigInt(hLo),
+        hashHex: formatHashPartsHex(hHi, hLo),
+        stage: STAGE_NAMES[stageCode],
+        stageCode,
+        offset,
+        length,
+        end: offset + length,
+      };
+    }
+
+    function findIndexByHash(rawHash) {
+      const h = normalizeHash(rawHash);
+      const targetLo = Number(h & 0xffffffffn) >>> 0;
+      const targetHi = Number((h >> 32n) & 0xffffffffn) >>> 0;
+      return findIndexByHashParts(targetHi, targetLo);
+    }
+
+    return {
+      header,
+      entryCount,
+      hashHi,
+      hashLo,
+      stages,
+      offsets,
+      lengths,
+      stageCounts,
+      totalPayloadBytes,
+      maxEnd,
+      sortedByHash,
+      findIndexByHashParts,
+      findIndexByHash,
+      getEntryAt,
+      lookupByHash(rawHash) {
+        const idx = findIndexByHash(rawHash);
+        return idx >= 0 ? getEntryAt(idx) : null;
+      },
+    };
   }
 
   /**
@@ -1031,10 +1512,51 @@
     return buffer;
   }
 
+  // Shared zero-closure getter for buffer-mode WGPK entries.
+  function bufferEntryWgslGetter() {
+    const st = this._bufState;
+    const idx = this._index;
+    let cached = st.cachedWgsls[idx];
+    if (cached === null) {
+      const slice = st.bytes.subarray(this.offset, this.offset + this.length);
+      cached = decodeUtf8Strict(slice, idx);
+      st.cachedWgsls[idx] = cached;
+      st.bufferTextState.retainedBytes += this.length;
+      st.bufferTextState.retainedEntries += 1;
+      const flag = st.flags[idx];
+      if ((flag & 1) === 0) {
+        st.flags[idx] = flag | 1;
+        st.decodedCount += 1;
+      } else if ((flag & 2) !== 0) {
+        st.flags[idx] = flag & ~2;
+        st.bufferTextState.lazyRedecodes += 1;
+      }
+      if (typeof st.bufferTextState.onMutate === 'function') {
+        st.bufferTextState.onMutate();
+      }
+    }
+    return cached;
+  }
+
+  // Shared zero-closure getter for ranged-mode WGPK entries.
+  function rangedEntryWgslGetter() {
+    const ref = this._cacheRef;
+    const cached = ref.pinnedWgslCache.get(this.hash) ?? ref.wgslCache.get(this.hash);
+    if (cached !== undefined) {
+      return cached.wgsl;
+    }
+    if (this.length === 0) {
+      return '';
+    }
+    throw new Error(
+      `WGPK shader ${this.hashHex} is not loaded locally in ranged mode; call getWgslAsync(hash) first`
+    );
+  }
+
   /**
    * Parse and materialize a full in-memory WGPK buffer into compact entry records,
    * hash/hex lookup maps, and a zero-copy `bufferTextState` supporting post-compile
-   * WGSL string eviction and lazy UTF-8 re-decoding (#2162).
+   * WGSL string eviction and lazy UTF-8 re-decoding (#2162) with zero per-entry closures.
    *
    * @param {ArrayBuffer | SharedArrayBuffer | ArrayBufferView} buffer
    * @param {{ lazyDecode?: boolean }} [options]
@@ -1050,15 +1572,23 @@
       bytes.byteLength
     );
 
-    const entryList = new Array(header.entryCount);
+    const entryCount = header.entryCount;
+    const entryList = new Array(entryCount);
     const byHash = new Map();
     const byHex = new Map();
-    let decodedCount = 0;
+    const hashToIndex = new Map();
+    const cachedWgsls = new Array(entryCount);
+    const flags = new Uint8Array(entryCount); // bit 0 = hasDecoded, bit 1 = wasReleased
+    const lengths = new Uint32Array(entryCount);
 
-    // Compact buffer-mode decoded text tracker: retains zero-copy Uint8Array slices per entry
-    // so decoded JS UTF-16 WGSL strings can be released post-compile and lazily re-decoded on demand (#2162).
-    const releasers = new Map();
-    const cachedCheckers = new Map();
+    const bufState = {
+      bytes,
+      cachedWgsls,
+      flags,
+      decodedCount: 0,
+      bufferTextState: null,
+    };
+
     const bufferTextState = {
       retainedBytes: 0,
       retainedEntries: 0,
@@ -1067,37 +1597,58 @@
       lazyRedecodes: 0,
       onMutate: null,
       isCached(hashKey) {
-        const check = cachedCheckers.get(hashKey);
-        return check ? check() : false;
+        const idx = hashToIndex.get(hashKey);
+        return idx !== undefined && cachedWgsls[idx] !== null;
       },
       release(hashKey) {
-        const fn = releasers.get(hashKey);
-        return fn ? fn() : -1;
+        const idx = hashToIndex.get(hashKey);
+        if (idx === undefined || cachedWgsls[idx] === null) {
+          return -1;
+        }
+        const entryByteLength = lengths[idx];
+        cachedWgsls[idx] = null;
+        flags[idx] |= 2;
+        bufferTextState.retainedBytes = Math.max(0, bufferTextState.retainedBytes - entryByteLength);
+        bufferTextState.retainedEntries = Math.max(0, bufferTextState.retainedEntries - 1);
+        bufferTextState.bytesReleased += entryByteLength;
+        bufferTextState.releases += 1;
+        return entryByteLength;
       },
       releaseAll() {
         let releasedCount = 0;
         let bytesReleased = 0;
-        for (const fn of releasers.values()) {
-          const bytesFreed = fn();
-          if (bytesFreed >= 0) {
+        for (let idx = 0; idx < entryCount; idx += 1) {
+          if (cachedWgsls[idx] !== null) {
+            const entryByteLength = lengths[idx];
+            cachedWgsls[idx] = null;
+            flags[idx] |= 2;
+            bufferTextState.retainedBytes = Math.max(
+              0,
+              bufferTextState.retainedBytes - entryByteLength
+            );
+            bufferTextState.retainedEntries = Math.max(0, bufferTextState.retainedEntries - 1);
+            bufferTextState.bytesReleased += entryByteLength;
+            bufferTextState.releases += 1;
             releasedCount += 1;
-            bytesReleased += bytesFreed;
+            bytesReleased += entryByteLength;
           }
         }
         return { releasedCount, bytesReleased };
       },
     };
+    bufState.bufferTextState = bufferTextState;
 
-    for (let idx = 0; idx < rawEntries.length; idx += 1) {
+    for (let idx = 0; idx < entryCount; idx += 1) {
       const raw = rawEntries[idx];
-      const slice = bytes.subarray(raw.offset, raw.end);
       const entryByteLength = raw.length;
+      lengths[idx] = entryByteLength;
 
-      let cachedWgsl = lazyDecode ? null : decodeUtf8Strict(slice, idx);
-      let hasDecoded = !lazyDecode;
-      let wasReleased = false;
-      if (!lazyDecode) {
-        decodedCount += 1;
+      if (lazyDecode) {
+        cachedWgsls[idx] = null;
+      } else {
+        cachedWgsls[idx] = decodeUtf8Strict(bytes.subarray(raw.offset, raw.end), idx);
+        flags[idx] = 1;
+        bufState.decodedCount += 1;
         bufferTextState.retainedBytes += entryByteLength;
         bufferTextState.retainedEntries += 1;
       }
@@ -1110,43 +1661,13 @@
         offset: raw.offset,
         length: entryByteLength,
       };
-      Object.defineProperty(entry, 'wgsl', {
-        enumerable: true,
-        configurable: true,
-        get() {
-          if (cachedWgsl === null) {
-            cachedWgsl = decodeUtf8Strict(slice, idx);
-            bufferTextState.retainedBytes += entryByteLength;
-            bufferTextState.retainedEntries += 1;
-            if (!hasDecoded) {
-              hasDecoded = true;
-              decodedCount += 1;
-            } else if (wasReleased) {
-              wasReleased = false;
-              bufferTextState.lazyRedecodes += 1;
-            }
-            if (typeof bufferTextState.onMutate === 'function') {
-              bufferTextState.onMutate();
-            }
-          }
-          return cachedWgsl;
-        },
+      Object.defineProperties(entry, {
+        _index: { value: idx, enumerable: false, configurable: true },
+        _bufState: { value: bufState, enumerable: false, configurable: true },
+        wgsl: { enumerable: true, configurable: true, get: bufferEntryWgslGetter },
       });
 
-      cachedCheckers.set(raw.hash, () => cachedWgsl !== null);
-      releasers.set(raw.hash, () => {
-        if (cachedWgsl === null) {
-          return -1;
-        }
-        cachedWgsl = null;
-        wasReleased = true;
-        bufferTextState.retainedBytes = Math.max(0, bufferTextState.retainedBytes - entryByteLength);
-        bufferTextState.retainedEntries = Math.max(0, bufferTextState.retainedEntries - 1);
-        bufferTextState.bytesReleased += entryByteLength;
-        bufferTextState.releases += 1;
-        return entryByteLength;
-      });
-
+      hashToIndex.set(raw.hash, idx);
       entryList[idx] = entry;
       byHash.set(raw.hash, entry);
       byHex.set(raw.hashHex, entry);
@@ -1164,15 +1685,16 @@
       byHash,
       byHex,
       stageCounts,
-      getDecodedCount: () => decodedCount,
+      getDecodedCount: () => bufState.decodedCount,
       mode: 'buffer',
       bufferTextState,
     };
   }
 
   /**
-   * Populate ranged-mode entry descriptor objects whose `.wgsl` getter resolves directly
-   * from `pinnedWgslCache` / `wgslCache` without holding raw pack payload buffers in memory.
+   * Populate ranged-mode entry descriptor objects whose shared `.wgsl` getter resolves directly
+   * from `pinnedWgslCache` / `wgslCache` with zero per-entry closures and without holding raw
+   * pack payload buffers in memory.
    *
    * @param {Array<object>} rawEntries
    * @param {Map<bigint, { wgsl: string, byteLength: number }>} wgslCache
@@ -1182,11 +1704,13 @@
    * @returns {Array<object>}
    */
   function populateRangedIndexEntries(rawEntries, wgslCache, pinnedWgslCache, byHash, byHex) {
-    const entryList = new Array(rawEntries.length);
+    const len = rawEntries.length;
+    const entryList = new Array(len);
     byHash.clear();
     byHex.clear();
+    const cacheRef = { wgslCache, pinnedWgslCache };
 
-    for (let idx = 0; idx < rawEntries.length; idx += 1) {
+    for (let idx = 0; idx < len; idx += 1) {
       const raw = rawEntries[idx];
       const entry = {
         hash: raw.hash,
@@ -1196,26 +1720,10 @@
         offset: raw.offset,
         length: raw.length,
       };
-      Object.defineProperty(entry, '_index', {
-        value: idx,
-        enumerable: false,
-        configurable: true,
-      });
-      Object.defineProperty(entry, 'wgsl', {
-        enumerable: true,
-        configurable: true,
-        get() {
-          const cached = pinnedWgslCache.get(raw.hash) ?? wgslCache.get(raw.hash);
-          if (cached !== undefined) {
-            return cached.wgsl;
-          }
-          if (raw.length === 0) {
-            return '';
-          }
-          throw new Error(
-            `WGPK shader ${raw.hashHex} is not loaded locally in ranged mode; call getWgslAsync(hash) first`
-          );
-        },
+      Object.defineProperties(entry, {
+        _index: { value: idx, enumerable: false, configurable: true },
+        _cacheRef: { value: cacheRef, enumerable: false, configurable: true },
+        wgsl: { enumerable: true, configurable: true, get: rangedEntryWgslGetter },
       });
 
       entryList[idx] = entry;
@@ -1351,13 +1859,16 @@
     }
 
     const pack = typeof parsed.pack === 'string' ? parsed.pack : null;
+    const rawShaders = parsed.shaders;
     const entries = [];
-    for (const [hashKey, raw] of Object.entries(parsed.shaders)) {
+    for (const hashKey in rawShaders) {
+      if (!hasOwn.call(rawShaders, hashKey)) continue;
+      const raw = rawShaders[hashKey];
       if (!raw || typeof raw !== 'object') {
         throw new TypeError(`Invalid shader-index.json entry for "${hashKey}"`);
       }
       const hash = normalizeHash(hashKey);
-      const hashHex = formatHashHex(hash);
+      const hashHex = isCanonicalLowerHex18(hashKey) ? hashKey : formatHashHex(hash);
       entries.push({
         hash,
         hashHex,
@@ -1424,12 +1935,14 @@
     fnv1a64,
     normalizeHash,
     formatHashHex,
+    formatHashPartsHex,
     normalizeHashIterable,
     resolveStageCode,
     createDynamicShaderEntry,
     formatDynamicLookupRecord,
     parseWgpkHeader,
     parseWgpkEntryTable,
+    parseWgpkTocCompact,
     buildWgpkTocBuffer,
     buildWgslPackBuffer,
     parseWgpkBufferPayload,

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::compat::WEBGPU_MAX_BIND_GROUPS;
 use crate::convert::ShaderStage;
-use crate::dxbc::{DxbcChunkDetail, DxilShaderKind, parse_dxbc, parse_dxbc_chunks};
+use crate::dxbc::{DxbcChunkDetail, DxilShaderKind, parse_dxbc_with_chunks};
 use crate::lower::WEBGPU_MAX_BINDINGS_PER_GROUP;
 use crate::reflect::{
     BindGroupLayoutDesc, BindingArraySize, BindingLayout, BufferBindingType, D3dRegister,
@@ -65,8 +65,7 @@ pub fn reflect_dxil_bytes_with_options(
     source: Option<&str>,
     convention: &RegisterConvention,
 ) -> Result<DxilShaderReflection, DxilReflectError> {
-    let info = parse_dxbc(bytes)?;
-    let chunk_refs = parse_dxbc_chunks(bytes)?;
+    let (info, chunk_refs) = parse_dxbc_with_chunks(bytes)?;
 
     let mut root_signature: Option<RootSignature> = None;
     let mut isg1: Option<StageSignature> = None;
@@ -433,7 +432,7 @@ pub(super) fn extract_slots_from_rts0(
     shader_kind: Option<DxilShaderKind>,
     psv_resources: &[PsvResourceBinding],
 ) -> Result<Vec<ExtractedSlot>, DxilReflectError> {
-    let mut slots = Vec::new();
+    let mut slots = Vec::with_capacity(rs.parameters.len().saturating_add(rs.static_samplers.len()));
 
     for param in &rs.parameters {
         let vis = map_visibility(param.visibility, rs.flags, container_stage, shader_kind);
@@ -730,7 +729,7 @@ fn extract_slots_from_psv0(
         ShaderStage::Fragment => (VISIBILITY_FRAGMENT, D3dShaderVisibility::Pixel.d3d_stage_mask()),
         ShaderStage::Compute => (VISIBILITY_COMPUTE, D3dShaderVisibility::All.d3d_stage_mask()),
     };
-    let mut slots = Vec::new();
+    let mut slots = Vec::with_capacity(psv_resources.len());
     for (idx, res) in psv_resources.iter().enumerate() {
         if res.upper_bound < res.lower_bound {
             return Err(DxilReflectError::InvalidResourceBounds {
@@ -985,7 +984,7 @@ pub(super) fn lower_slots_to_webgpu(
     let mut used: [BTreeSet<u32>; WEBGPU_MAX_BIND_GROUPS as usize] = Default::default();
     let mut group_entries: [BTreeMap<u32, LayoutEntry>; WEBGPU_MAX_BIND_GROUPS as usize] =
         Default::default();
-    let mut bindings = Vec::new();
+    let mut bindings = Vec::with_capacity(native_slots.len());
     let mut remaps = Vec::new();
     let mut lowering_needs = Vec::new();
 

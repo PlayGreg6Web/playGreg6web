@@ -10,9 +10,13 @@
 //   * its pipeline layout: the bind group layouts (entries + register joins) the layout interns from.
 // No game bytes: only keys, state and layout shapes.
 //
-// Blob layout (little endian): u32 version (1), u32 kind, u64 pack_key0, u64 pack_key1,
+// Blob layout (little endian): u32 version (1 or 2), u32 kind, u64 pack_key0, u64 pack_key1,
 // u32 key_bytes + the key bytes, u32 has_layout, [layout: u64 content_id, u32 group_count, per group
 // {u64 content_id, u32 binding_count, per binding {GpuBindGroupLayoutEntry (24 bytes), ShaderBinding fields}}].
+// Version 2 (written only when the layout has a runtime-owned group; version 1 otherwise, so older lists and
+// builds stay readable) appends to the layout: u32 flags (1 = rt_arena, 2 = mesh), [mesh: u32 output group
+// visibility, u32 binding type], [rt_arena: u32 count, per address source {u32 kind, u32 index, u32 dword,
+// u64 extent, u8 bvh_root}]. The runtime-owned group itself is not stored: the replay interns it again.
 
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +29,7 @@
 namespace playgta6::gpu {
 
 inline constexpr uint32_t kPrewarmDescVersion = 1;
+inline constexpr uint32_t kPrewarmDescVersionRuntimeGroups = 2;
 
 struct PrewarmPipelineDesc {
     uint32_t kind = kPrewarmKindGraphics;

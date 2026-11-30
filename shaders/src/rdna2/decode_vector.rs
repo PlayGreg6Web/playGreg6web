@@ -1,15 +1,27 @@
 //! Vector ALU and interpolation RDNA2 decoders (`VOP1`, `VOPC`, `VOP2`, `VOP3`, `VOP3P`, `VINTRP`).
 
-use std::fmt::Write as _;
-
 use super::opcodes::{
     decode_vop3_interp_attr, vop1_mnemonic, vop2_info, vop2_is_co_ci, vop3_info,
     vop3_is_interp_f16, vop3p_mnemonic, vop3p_num_srcs, vopc_mnemonic,
 };
 use super::operands::{
-    format_sdst, format_src_operand, format_vop3_src, read_inst_word, src_uses_extra_word,
+    push_hex_u32_08, push_u8, push_vgpr, read_inst_word, src_uses_extra_word, write_sdst,
+    write_src_operand, write_vop3_src,
 };
 use super::types::{Rdna2Detail, Rdna2Encoding, Rdna2Instruction};
+
+#[inline]
+fn write_vop3p_bitmask(out: &mut String, label: &str, mask: u8, num_srcs: u8) {
+    out.push_str(label);
+    out.push((b'0' + (mask & 1)) as char);
+    out.push(',');
+    out.push((b'0' + ((mask >> 1) & 1)) as char);
+    if num_srcs >= 3 {
+        out.push(',');
+        out.push((b'0' + ((mask >> 2) & 1)) as char);
+    }
+    out.push(']');
+}
 
 pub(super) fn decode_vop1(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instruction {
     let vdst = ((w0 >> 17) & 0xFF) as u8;
@@ -28,11 +40,17 @@ pub(super) fn decode_vop1(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instruct
     let mnemonic = vop1_mnemonic(op);
     let operands = if op == 0x00 || op == 0x1B || op == 0x41 {
         String::new()
-    } else if op == 0x02 {
-        // v_readfirstlane_b32 sdst, vsrc0
-        format!("{}, {}", format_sdst(vdst & 0x7F), format_src_operand(src0, literal))
     } else {
-        format!("v{vdst}, {}", format_src_operand(src0, literal))
+        let mut s = String::with_capacity(20);
+        if op == 0x02 {
+            // v_readfirstlane_b32 sdst, vsrc0
+            write_sdst(&mut s, vdst & 0x7F);
+        } else {
+            push_vgpr(&mut s, vdst);
+        }
+        s.push_str(", ");
+        write_src_operand(&mut s, src0, literal);
+        s
     };
 
     Rdna2Instruction {
@@ -66,24 +84,27 @@ pub(super) fn decode_vopc(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instruct
     };
 
     let mnemonic = vopc_mnemonic(op);
-    let dst_str;
-    let dst: &str = if (op & 0x10) != 0 {
-        "exec"
+    let mut operands = String::with_capacity(24);
+    if (op & 0x10) != 0 {
+        operands.push_str("exec");
     } else if src0 == 0xF9
         && let Some(w1) = literal
         && ((w1 >> 15) & 1) != 0
     {
         let sdst = ((w1 >> 8) & 0x7F) as u8;
         if sdst == 106 {
-            "vcc"
+            operands.push_str("vcc");
         } else {
-            dst_str = format!("s{sdst}");
-            &dst_str
+            operands.push('s');
+            push_u8(&mut operands, sdst);
         }
     } else {
-        "vcc"
-    };
-    let operands = format!("{dst}, {}, v{vsrc1}", format_src_operand(src0, literal));
+        operands.push_str("vcc");
+    }
+    operands.push_str(", ");
+    write_src_operand(&mut operands, src0, literal);
+    operands.push_str(", ");
+    push_vgpr(&mut operands, vsrc1);
 
     Rdna2Instruction {
         offset,
@@ -118,39 +139,50 @@ pub(super) fn decode_vop2(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instruct
         (None, 4, false)
     };
 
-    let operands = if always_lit {
-        let lit_str = match literal {
-            Some(lit) => format!("0x{lit:08x}"),
-            None => "<lit>".to_string(),
-        };
+    let mut operands = String::with_capacity(if always_lit { 32 } else { 24 });
+    push_vgpr(&mut operands, vdst);
+    if always_lit {
+        operands.push_str(", ");
+        write_src_operand(&mut operands, src0, None);
         if matches!(op, 0x20 | 0x2C | 0x37) {
             // v_madmk_f32 / v_fmamk_f32 / v_fmamk_f16: vdst, src0, K, vsrc1
-            format!(
-                "v{vdst}, {}, {lit_str}, v{vsrc1}",
-                format_src_operand(src0, None)
-            )
+            operands.push_str(", ");
+            match literal {
+                Some(lit) => push_hex_u32_08(&mut operands, lit),
+                None => operands.push_str("<lit>"),
+            }
+            operands.push_str(", ");
+            push_vgpr(&mut operands, vsrc1);
         } else {
             // v_madak_f32 / v_fmaak_f32 / v_fmaak_f16: vdst, src0, vsrc1, K
-            format!(
-                "v{vdst}, {}, v{vsrc1}, {lit_str}",
-                format_src_operand(src0, None)
-            )
+            operands.push_str(", ");
+            push_vgpr(&mut operands, vsrc1);
+            operands.push_str(", ");
+            match literal {
+                Some(lit) => push_hex_u32_08(&mut operands, lit),
+                None => operands.push_str("<lit>"),
+            }
         }
     } else if matches!(op, 0x00 | 0x01) {
         // v_cndmask_b32 vdst, src0, vsrc1, vcc
-        format!(
-            "v{vdst}, {}, v{vsrc1}, vcc",
-            format_src_operand(src0, literal)
-        )
+        operands.push_str(", ");
+        write_src_operand(&mut operands, src0, literal);
+        operands.push_str(", ");
+        push_vgpr(&mut operands, vsrc1);
+        operands.push_str(", vcc");
     } else if vop2_is_co_ci(op) {
         // v_{add,sub,subrev}_co_ci_u32 vdst, vcc, src0, vsrc1, vcc (carry-out, carry-in)
-        format!(
-            "v{vdst}, vcc, {}, v{vsrc1}, vcc",
-            format_src_operand(src0, literal)
-        )
+        operands.push_str(", vcc, ");
+        write_src_operand(&mut operands, src0, literal);
+        operands.push_str(", ");
+        push_vgpr(&mut operands, vsrc1);
+        operands.push_str(", vcc");
     } else {
-        format!("v{vdst}, {}, v{vsrc1}", format_src_operand(src0, literal))
-    };
+        operands.push_str(", ");
+        write_src_operand(&mut operands, src0, literal);
+        operands.push_str(", ");
+        push_vgpr(&mut operands, vsrc1);
+    }
 
     Rdna2Instruction {
         offset,
@@ -218,17 +250,17 @@ pub(super) fn decode_vop3(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instruct
         None
     };
 
-    let mut operands = if op <= 0xFF {
-        // VOPC promoted to VOP3 writes SGPR mask in vdst[6:0]
-        format_sdst(vdst & 0x7F)
-    } else if op == 0x360 || op == 0x182 {
-        // v_readlane_b32 sdst, vsrc0, ssrc1 / v_readfirstlane_b32 (VOP3) sdst, vsrc0
-        format_sdst(vdst & 0x7F)
+    let mut operands = String::with_capacity(32);
+    if op <= 0xFF || op == 0x360 || op == 0x182 {
+        // VOPC promoted to VOP3 / v_readlane_b32 / v_readfirstlane_b32 write SGPR in vdst[6:0]
+        write_sdst(&mut operands, vdst & 0x7F);
     } else if let Some(sd) = sdst {
-        format!("v{vdst}, {}", format_sdst(sd))
+        push_vgpr(&mut operands, vdst);
+        operands.push_str(", ");
+        write_sdst(&mut operands, sd);
     } else {
-        format!("v{vdst}")
-    };
+        push_vgpr(&mut operands, vdst);
+    }
 
     if !truncated {
         if is_interp_f16 {
@@ -239,11 +271,15 @@ pub(super) fn decode_vop3(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instruct
                 2 => 'z',
                 _ => 'w',
             };
-            let s1 = format_vop3_src(src1, literal, (abs & 2) != 0, (neg & 2) != 0);
-            let _ = write!(operands, ", {s1}, attr{attr}.{chan}");
+            operands.push_str(", ");
+            write_vop3_src(&mut operands, src1, literal, (abs & 2) != 0, (neg & 2) != 0);
+            operands.push_str(", attr");
+            push_u8(&mut operands, attr);
+            operands.push('.');
+            operands.push(chan);
             if num_srcs >= 3 {
-                let s2 = format_vop3_src(src2, literal, (abs & 4) != 0, (neg & 4) != 0);
-                let _ = write!(operands, ", {s2}");
+                operands.push_str(", ");
+                write_vop3_src(&mut operands, src2, literal, (abs & 4) != 0, (neg & 4) != 0);
             }
             if high {
                 operands.push_str(" high");
@@ -252,15 +288,15 @@ pub(super) fn decode_vop3(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instruct
                 operands.push_str(" op_sel:[0,0,0,1]");
             }
         } else {
-            let s0 = format_vop3_src(src0, literal, (abs & 1) != 0, (neg & 1) != 0);
-            let _ = write!(operands, ", {s0}");
+            operands.push_str(", ");
+            write_vop3_src(&mut operands, src0, literal, (abs & 1) != 0, (neg & 1) != 0);
             if num_srcs >= 2 {
-                let s1 = format_vop3_src(src1, literal, (abs & 2) != 0, (neg & 2) != 0);
-                let _ = write!(operands, ", {s1}");
+                operands.push_str(", ");
+                write_vop3_src(&mut operands, src1, literal, (abs & 2) != 0, (neg & 2) != 0);
             }
             if num_srcs >= 3 {
-                let s2 = format_vop3_src(src2, literal, (abs & 4) != 0, (neg & 4) != 0);
-                let _ = write!(operands, ", {s2}");
+                operands.push_str(", ");
+                write_vop3_src(&mut operands, src2, literal, (abs & 4) != 0, (neg & 4) != 0);
             }
         }
         if clamp {
@@ -334,95 +370,35 @@ pub(super) fn decode_vop3p(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instruc
         None
     };
 
-    let mut operands = format!("v{vdst}");
+    let mut operands = String::with_capacity(40);
+    push_vgpr(&mut operands, vdst);
     if !truncated {
-        let _ = write!(
-            operands,
-            ", {}, {}",
-            format_src_operand(src0, literal),
-            format_src_operand(src1, literal),
-        );
+        operands.push_str(", ");
+        write_src_operand(&mut operands, src0, literal);
+        operands.push_str(", ");
+        write_src_operand(&mut operands, src1, literal);
         if num_srcs >= 3 {
-            let _ = write!(operands, ", {}", format_src_operand(src2, literal));
+            operands.push_str(", ");
+            write_src_operand(&mut operands, src2, literal);
         }
         let src_mask = if num_srcs >= 3 { 0x7u8 } else { 0x3u8 };
         let eff_op_sel = op_sel & src_mask;
         if eff_op_sel != 0 {
-            if num_srcs >= 3 {
-                let _ = write!(
-                    operands,
-                    " op_sel:[{},{},{}]",
-                    eff_op_sel & 1,
-                    (eff_op_sel >> 1) & 1,
-                    (eff_op_sel >> 2) & 1
-                );
-            } else {
-                let _ = write!(
-                    operands,
-                    " op_sel:[{},{}]",
-                    eff_op_sel & 1,
-                    (eff_op_sel >> 1) & 1
-                );
-            }
+            write_vop3p_bitmask(&mut operands, " op_sel:[", eff_op_sel, num_srcs);
         }
         let eff_op_sel_hi = op_sel_hi & src_mask;
         let is_fma_mix = matches!(op, 0x20..=0x22);
         let default_hi = if is_fma_mix { 0 } else { src_mask };
         if eff_op_sel_hi != default_hi {
-            if num_srcs >= 3 {
-                let _ = write!(
-                    operands,
-                    " op_sel_hi:[{},{},{}]",
-                    eff_op_sel_hi & 1,
-                    (eff_op_sel_hi >> 1) & 1,
-                    (eff_op_sel_hi >> 2) & 1
-                );
-            } else {
-                let _ = write!(
-                    operands,
-                    " op_sel_hi:[{},{}]",
-                    eff_op_sel_hi & 1,
-                    (eff_op_sel_hi >> 1) & 1
-                );
-            }
+            write_vop3p_bitmask(&mut operands, " op_sel_hi:[", eff_op_sel_hi, num_srcs);
         }
         let eff_neg_lo = neg_lo & src_mask;
         if eff_neg_lo != 0 {
-            if num_srcs >= 3 {
-                let _ = write!(
-                    operands,
-                    " neg_lo:[{},{},{}]",
-                    eff_neg_lo & 1,
-                    (eff_neg_lo >> 1) & 1,
-                    (eff_neg_lo >> 2) & 1
-                );
-            } else {
-                let _ = write!(
-                    operands,
-                    " neg_lo:[{},{}]",
-                    eff_neg_lo & 1,
-                    (eff_neg_lo >> 1) & 1
-                );
-            }
+            write_vop3p_bitmask(&mut operands, " neg_lo:[", eff_neg_lo, num_srcs);
         }
         let eff_neg_hi = neg_hi & src_mask;
         if eff_neg_hi != 0 {
-            if num_srcs >= 3 {
-                let _ = write!(
-                    operands,
-                    " neg_hi:[{},{},{}]",
-                    eff_neg_hi & 1,
-                    (eff_neg_hi >> 1) & 1,
-                    (eff_neg_hi >> 2) & 1
-                );
-            } else {
-                let _ = write!(
-                    operands,
-                    " neg_hi:[{},{}]",
-                    eff_neg_hi & 1,
-                    (eff_neg_hi >> 1) & 1
-                );
-            }
+            write_vop3p_bitmask(&mut operands, " neg_hi:[", eff_neg_hi, num_srcs);
         }
         if clamp {
             operands.push_str(" clamp");
@@ -465,32 +441,42 @@ pub(super) fn decode_vintrp(offset: usize, w0: u32) -> Rdna2Instruction {
         2 => 'z',
         _ => 'w',
     };
-    let (mnemonic, operands) = match op {
-        0 => (
-            "v_interp_p1_f32".to_string(),
-            format!("v{vdst}, v{vsrc}, attr{attr}.{chan}"),
-        ),
-        1 => (
-            "v_interp_p2_f32".to_string(),
-            format!("v{vdst}, v{vsrc}, attr{attr}.{chan}"),
-        ),
-        2 => {
-            let param = match vsrc {
-                0 => "p10".to_string(),
-                1 => "p20".to_string(),
-                2 => "p0".to_string(),
-                other => format!("p{other}"),
-            };
-            (
-                "v_interp_mov_f32".to_string(),
-                format!("v{vdst}, {param}, attr{attr}.{chan}"),
-            )
+    let mut operands = String::with_capacity(20);
+    push_vgpr(&mut operands, vdst);
+    operands.push_str(", ");
+    let mnemonic = match op {
+        0 => {
+            push_vgpr(&mut operands, vsrc);
+            "v_interp_p1_f32".to_string()
         }
-        other => (
-            format!("vintrp_op_{other}"),
-            format!("v{vdst}, v{vsrc}, attr{attr}.{chan}"),
-        ),
+        1 => {
+            push_vgpr(&mut operands, vsrc);
+            "v_interp_p2_f32".to_string()
+        }
+        2 => {
+            match vsrc {
+                0 => operands.push_str("p10"),
+                1 => operands.push_str("p20"),
+                2 => operands.push_str("p0"),
+                other => {
+                    operands.push('p');
+                    push_u8(&mut operands, other);
+                }
+            }
+            "v_interp_mov_f32".to_string()
+        }
+        other => {
+            push_vgpr(&mut operands, vsrc);
+            let mut m = String::with_capacity(12);
+            m.push_str("vintrp_op_");
+            push_u8(&mut m, other);
+            m
+        }
     };
+    operands.push_str(", attr");
+    push_u8(&mut operands, attr);
+    operands.push('.');
+    operands.push(chan);
 
     Rdna2Instruction {
         offset,

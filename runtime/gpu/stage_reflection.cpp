@@ -1692,6 +1692,14 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                             }
                                             return true;
                                         }
+                                        if (vkey == "positional" && (vseen & 64u) == 0) {
+                                            vseen |= 64u;
+                                            if (!rd.read_bool_field(depth + 3, &v.positional)) {
+                                                *s3 = true;
+                                                return false;
+                                            }
+                                            return true;
+                                        }
                                         if (!rd.skip_value(depth + 3)) {
                                             *s3 = true;
                                             return false;
@@ -3535,6 +3543,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
 bool join_vertex_inputs(const StageReflection& vs, const pso::D3D12InputElementDesc* elements, uint32_t count,
                         std::vector<pso::VertexInputFetch>* out, std::string* report, JoinStats* stats) {
     struct Element {
+        uint32_t element_index;
         uint32_t slot, offset, size;
         pso::WgpuVertexFormat format;
         const char* name;
@@ -3567,7 +3576,7 @@ bool join_vertex_inputs(const StageReflection& vs, const pso::D3D12InputElementD
         if (!vf.supported()) {
             continue;
         }
-        const Element el{e.InputSlot, offset, vf.byte_size, vf.format, e.SemanticName, e.SemanticIndex};
+        const Element el{i, e.InputSlot, offset, vf.byte_size, vf.format, e.SemanticName, e.SemanticIndex};
         if (use_stack) {
             placed_stack[placed_count++] = el;
         } else {
@@ -3582,19 +3591,31 @@ bool join_vertex_inputs(const StageReflection& vs, const pso::D3D12InputElementD
     fetches.reserve(vs.vertex_inputs.size());
     for (const ReflectedVertexInput& in : vs.vertex_inputs) {
         const auto make_key = [&in]() {
-            return "@location(" + std::to_string(in.location) + ") <- slot " + std::to_string(in.vb_slot) + " + " +
-                   std::to_string(in.byte_offset);
+            return in.positional ? "@location(" + std::to_string(in.location) + ") <- positional element " +
+                                       std::to_string(in.location)
+                                 : "@location(" + std::to_string(in.location) + ") <- slot " +
+                                       std::to_string(in.vb_slot) + " + " + std::to_string(in.byte_offset);
         };
         const Element* hit = nullptr;
-        for (size_t pi = 0; pi < placed_size; ++pi) {
-            const Element& el = placed_data[pi];
-            if (el.slot == in.vb_slot && in.byte_offset >= el.offset && in.byte_offset < el.offset + el.size) {
-                if (el.offset == in.byte_offset) {
+        if (in.positional) {
+            for (size_t pi = 0; pi < placed_size; ++pi) {
+                const Element& el = placed_data[pi];
+                if (el.element_index == in.location) {
                     hit = &el;
                     break;
                 }
-                if (hit == nullptr) {
-                    hit = &el;
+            }
+        } else {
+            for (size_t pi = 0; pi < placed_size; ++pi) {
+                const Element& el = placed_data[pi];
+                if (el.slot == in.vb_slot && in.byte_offset >= el.offset && in.byte_offset < el.offset + el.size) {
+                    if (el.offset == in.byte_offset) {
+                        hit = &el;
+                        break;
+                    }
+                    if (hit == nullptr) {
+                        hit = &el;
+                    }
                 }
             }
         }
@@ -3610,10 +3631,12 @@ bool join_vertex_inputs(const StageReflection& vs, const pso::D3D12InputElementD
             continue;
         }
         pso::VertexInputFetch f;
-        f.slot = in.vb_slot;
-        f.offset = in.byte_offset;
+        f.slot = in.positional ? hit->slot : in.vb_slot;
+        f.offset = in.positional ? hit->offset : in.byte_offset;
         f.location = in.location;
-        if (in.byte_offset == hit->offset && in.fetch_format == pso::WgpuVertexFormat::Undefined) {
+        if (in.positional) {
+            f.format = in.fetch_format != pso::WgpuVertexFormat::Undefined ? in.fetch_format : hit->format;
+        } else if (in.byte_offset == hit->offset && in.fetch_format == pso::WgpuVertexFormat::Undefined) {
             f.format = hit->format;
             // A dword fetch wider than its element (#691: one 4-dword load of TEXCOORD float2 @4 plus
             // POSITION float2 @12) spans the following 32-bit elements of the same class; widen the

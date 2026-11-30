@@ -275,6 +275,15 @@ public:
         }
         return string_window(va, char_size);
     }
+    // Host pointer for a numeric string parsed by strto*/atoi*/atof/wcstoul at va: scans only
+    // leading C-locale whitespace and the numeric token body so calls into multi-MB text
+    // buffers stay O(token_len) with zero bounce when the token stops inside the first slot.
+    void* numeric_string(uint64_t va, size_t char_size) {
+        if (!in_window(va)) [[likely]] {
+            return host_or_trap(va);
+        }
+        return numeric_string_window(va, char_size);
+    }
     // Host pointer for a writable NUL-terminated string at dst that the callee extends with the
     // string at src (strcpy / strcat shapes: no length parameter).
     void* string_out(uint64_t dst, uint64_t src, size_t char_size) {
@@ -304,7 +313,9 @@ private:
         std::unique_ptr<uint8_t[]> data;
     };
     void* range_window(uint64_t va, uint64_t bytes, bool writable);
+    void* range_window_nul_terminated(uint64_t va, uint64_t bytes, size_t nul_bytes);
     void* string_window(uint64_t va, size_t char_size);
+    void* numeric_string_window(uint64_t va, size_t char_size);
     void* string_out_window(uint64_t dst, uint64_t src, size_t char_size);
     std::vector<Bounce> bounces_;  // empty (no allocation) unless a window buffer is split
     struct Written {

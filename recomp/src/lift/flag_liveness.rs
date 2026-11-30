@@ -226,6 +226,11 @@ impl FlagSummaries {
         self.live_in_state.get(&entry).copied()
     }
 
+    /// Guest state a tail jump to `target` must store first (`live_in_state`).
+    pub(super) fn state_needed_by(&self, target: u64) -> StateMask {
+        self.live_in_state(target).unwrap_or(ALL_STATE)
+    }
+
     /// Guest state a direct call to `target` must store before it (`touched & live_in_state`).
     pub(super) fn sync_out_state_by(&self, target: u64) -> StateMask {
         let touched = self.touched(target).unwrap_or(ALL_STATE);
@@ -371,79 +376,65 @@ impl Model {
     }
 }
 
-/// Flags live at the exit of each basic block (keyed by block start address), BEFORE accounting
-/// for the block's own instructions or a `Terminator::Branch` condition.
-pub(super) fn block_live_out(
-    func: &cfg::Function,
-    summaries: Option<&FlagSummaries>,
-) -> BTreeMap<u64, FlagMask> {
-    let needed = |target: u64| summaries.map_or(ALL_FLAGS, |s| s.needed_by(target));
-    let touched = |target: u64| summaries.map_or(ALL_FLAGS, |s| s.touched_flags_by(target));
-    let model = Model::new(func);
-    let live_in = model.block_live_in(needed, touched);
-    let mut out = BTreeMap::new();
-    for (block, model_block) in func.blocks.values().zip(&model.blocks) {
-        let mut live = 0;
-        for exit in &model_block.exits {
-            live |= match *exit {
-                Exit::Block(j) => live_in[j],
-                Exit::Function(target) => needed(target),
-                Exit::Everything => ALL_FLAGS,
-            };
-        }
-        out.insert(block.start, live);
-    }
-    out
-}
-
-/// Same-block flag-producer shapes whose flags can be fused directly into `jcc`/`setcc`/`cmovcc`
-/// without materializing or reading individual flag allocas.
+/// Same-block or single-predecessor extended-basic-block (EBB) flag-producer shapes whose flags
+/// can be fused directly into `jcc`/`setcc`/`cmovcc` without materializing or reading individual
+/// flag allocas.
 ///
 /// Every `(ProducerKind, ConditionCode)` accepted by [`ProducerKind::supports`] MUST:
 /// 1. Be matched by `FunctionLifter::try_fused_condition` with identical semantics, and
 /// 2. Only read flags that the producer unconditionally kills in [`flag_effect`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProducerKind {
-    /// Same-register `cmp r, r` / `sub r, r` / `xor r, r`: constant zero flags (`CF=0, OF=0,
-    /// ZF=1, SF=0, PF=1`), so every x86 CC lowers to a boolean constant.
-    ConstZero,
-    /// `cmp` / `sub` / `neg`: `a - b`. All 10 relational CCs plus `s`/`ns` lower directly.
-    Compare,
-    /// `test` / `and` / `or` / `xor` / `andn` / `blsi` / `blsr`: `OF = 0` and all 14 non-parity
-    /// CCs lower directly to a constant or one `icmp`.
-    LogicZero,
-    /// `add a, b` or immediate `shl`/`shr`/`sar`/`shld`/`shrd` (`1 <= c < bits`): `e`/`ne`/`s`/`ns`
-    /// and `b`/`ae` lower directly without reading flag allocas.
+pub(super) enum ProducerKind {
+    /// Same-register `cmp r, r` / `sub r, r` / `xor r, r` / `sbb r, r`: every x86 CC lowers
+    /// directly without reading flag allocas.
+    AllCcs,
+    /// `cmp` / `sub` / `neg`: `a - b`. All 10 relational CCs plus `s`/`ns` lower directly; when
+    /// `has_of` is true (`cmp`/`sub` with immediate op1, or `neg`), `o`/`no` also lower to 1 `icmp`.
+    Compare { has_of: bool },
+    /// Logical result (`test`/`and`/`or`/`xor`/`andn`/`blsi`/`blsr`/`blsmsk`/`bzhi`) or
+    /// immediate `add`: all 14 non-parity CCs lower directly to a constant or `icmp`.
+    NonParityAll,
+    /// `add a, b` (register/memory rhs) or immediate `shl`/`shr`/`shld`/`shrd` (`1 <= c < bits`):
+    /// `e`/`ne`/`s`/`ns` and `b`/`ae` lower directly without reading flag allocas.
     AddOrShiftImm,
-    /// `bzhi` / `adc` / `sbb` / overshifted imm `shl`/`shr`/`sar` / 16-bit `shld`/`shrd`:
+    /// Immediate `sar` (`OF = 0`): `o`/`no`/`e`/`ne`/`s`/`ns`/`l`/`ge`/`le`/`g`, plus `b`/`ae`
+    /// when `has_cf` (`1 <= c < bits`).
+    SarImm { has_cf: bool },
+    /// `adc` / `sbb` (distinct operands) / overshifted imm `shl`/`shr` / 16-bit `shld`/`shrd`:
     /// `ZF`/`SF` from result.
     ResultZeroSign,
-    /// `dec a`: `ZF`/`SF`/`OF` from `a - 1` (`CF` preserved).
-    Dec,
-    /// `inc a`: `ZF`/`SF`/`OF` from `a + 1` (`CF` preserved).
-    Inc,
+    /// `dec a` / `inc a`: `ZF`/`SF`/`OF` from `a ± 1` (`CF` preserved).
+    IncDec,
     /// `bsf` / `bsr` / `bextr`: `ZF` from input/result.
     ZeroOnly,
-    /// `popcnt`: `ZF = (src == 0)` and `CF = OF = SF = AF = PF = 0`; all 16 CCs lower directly.
-    ZeroClearRest,
     /// `tzcnt` / `lzcnt`: `CF = (src == 0)`, `ZF = (result == 0)` (`lzcnt` also fuses `be`/`a`).
     BitCount { is_lzcnt: bool },
-    /// `bt` / `bts` / `btr` / `btc` and non-zero immediate `rol`/`ror`: `CF` only.
+    /// `bt` / `bts` / `btr` / `btc` and non-zero immediate `rol`/`ror`/`rcl`/`rcr`: `CF` only.
     CarryOnly,
-    /// `(v)(u)comis{s,d}`: all 16 x86 CCs fuse to a single `fcmp` or constant.
-    FloatCompare,
 }
 
 impl ProducerKind {
     fn supports(self, cc: ConditionCode) -> bool {
         use ConditionCode as C;
         match self {
-            Self::ConstZero | Self::ZeroClearRest | Self::FloatCompare => cc != C::None,
-            Self::Compare => matches!(
-                cc,
-                C::e | C::ne | C::b | C::ae | C::be | C::a | C::l | C::ge | C::le | C::g | C::s | C::ns
-            ),
-            Self::LogicZero => matches!(
+            Self::AllCcs => cc != C::None,
+            Self::Compare { has_of } => match cc {
+                C::e
+                | C::ne
+                | C::b
+                | C::ae
+                | C::be
+                | C::a
+                | C::l
+                | C::ge
+                | C::le
+                | C::g
+                | C::s
+                | C::ns => true,
+                C::o | C::no => has_of,
+                _ => false,
+            },
+            Self::NonParityAll => matches!(
                 cc,
                 C::o | C::no
                     | C::b
@@ -460,10 +451,16 @@ impl ProducerKind {
                     | C::g
             ),
             Self::AddOrShiftImm => matches!(cc, C::e | C::ne | C::s | C::ns | C::b | C::ae),
+            Self::SarImm { has_cf } => match cc {
+                C::o | C::no | C::e | C::ne | C::s | C::ns | C::l | C::ge | C::le | C::g => true,
+                C::b | C::ae => has_cf,
+                _ => false,
+            },
             Self::ResultZeroSign => matches!(cc, C::e | C::ne | C::s | C::ns),
-            Self::Dec | Self::Inc => {
-                matches!(cc, C::e | C::ne | C::s | C::ns | C::l | C::ge | C::le | C::g)
-            }
+            Self::IncDec => matches!(
+                cc,
+                C::o | C::no | C::e | C::ne | C::s | C::ns | C::l | C::ge | C::le | C::g
+            ),
             Self::ZeroOnly => matches!(cc, C::e | C::ne),
             Self::BitCount { is_lzcnt } => match cc {
                 C::e | C::ne | C::b | C::ae => true,
@@ -534,23 +531,40 @@ fn producer_kind(ins: &Instruction) -> Option<ProducerKind> {
     match ins.mnemonic() {
         M::Cmp | M::Sub => {
             if same_reg_operands(ins) {
-                Some(ProducerKind::ConstZero)
+                Some(ProducerKind::AllCcs)
             } else {
-                Some(ProducerKind::Compare)
+                Some(ProducerKind::Compare {
+                    has_of: is_immediate(ins.op_kind(1)),
+                })
             }
         }
-        M::Neg => Some(ProducerKind::Compare),
+        M::Neg => Some(ProducerKind::Compare { has_of: true }),
         M::Xor => {
             if same_reg_operands(ins) {
-                Some(ProducerKind::ConstZero)
+                Some(ProducerKind::AllCcs)
             } else {
-                Some(ProducerKind::LogicZero)
+                Some(ProducerKind::NonParityAll)
             }
         }
-        M::Test | M::And | M::Or | M::Andn | M::Blsi | M::Blsr => Some(ProducerKind::LogicZero),
-        M::Add => Some(ProducerKind::AddOrShiftImm),
-        M::Adc | M::Sbb | M::Bzhi => Some(ProducerKind::ResultZeroSign),
-        M::Rol | M::Ror => {
+        M::Sbb => {
+            if same_reg_operands(ins) {
+                Some(ProducerKind::AllCcs)
+            } else {
+                Some(ProducerKind::ResultZeroSign)
+            }
+        }
+        M::Test | M::And | M::Or | M::Andn | M::Blsi | M::Blsr | M::Blsmsk | M::Bzhi => {
+            Some(ProducerKind::NonParityAll)
+        }
+        M::Add => {
+            if is_immediate(ins.op_kind(1)) {
+                Some(ProducerKind::NonParityAll)
+            } else {
+                Some(ProducerKind::AddOrShiftImm)
+            }
+        }
+        M::Adc => Some(ProducerKind::ResultZeroSign),
+        M::Rol | M::Ror | M::Rcl | M::Rcr => {
             let bits = operand_bits(ins)?;
             let count_mask = if bits == 64 { 63 } else { 31 };
             if is_immediate(ins.op_kind(1))
@@ -573,6 +587,10 @@ fn producer_kind(ins: &Instruction) -> Option<ProducerKind> {
                 let c = v & count_mask;
                 if c == 0 {
                     None
+                } else if ins.mnemonic() == M::Sar {
+                    Some(ProducerKind::SarImm {
+                        has_cf: c < u64::from(bits),
+                    })
                 } else if c < u64::from(bits) {
                     Some(ProducerKind::AddOrShiftImm)
                 } else {
@@ -600,10 +618,12 @@ fn producer_kind(ins: &Instruction) -> Option<ProducerKind> {
                 None
             }
         }
-        M::Dec => Some(ProducerKind::Dec),
-        M::Inc => Some(ProducerKind::Inc),
+        M::Dec | M::Inc => Some(ProducerKind::IncDec),
+        M::Xadd => Some(ProducerKind::AddOrShiftImm),
+        M::Cmpxchg => Some(ProducerKind::Compare { has_of: false }),
+        M::Cmpxchg8b => Some(ProducerKind::ZeroOnly),
         M::Bsf | M::Bsr | M::Bextr => Some(ProducerKind::ZeroOnly),
-        M::Popcnt => Some(ProducerKind::ZeroClearRest),
+        M::Popcnt => Some(ProducerKind::AllCcs),
         M::Tzcnt => Some(ProducerKind::BitCount { is_lzcnt: false }),
         M::Lzcnt => Some(ProducerKind::BitCount { is_lzcnt: true }),
         M::Bt | M::Bts | M::Btr | M::Btc => Some(ProducerKind::CarryOnly),
@@ -614,22 +634,176 @@ fn producer_kind(ins: &Instruction) -> Option<ProducerKind> {
         | M::Comisd
         | M::Vcomisd
         | M::Ucomisd
-        | M::Vucomisd => Some(ProducerKind::FloatCompare),
+        | M::Vucomisd => Some(ProducerKind::AllCcs),
         _ => None,
     }
 }
 
+/// Forward scan of `block` starting with an EBB-inherited `entry_prod`, identifying every
+/// `setcc`/`cmovcc`/carry-consuming body instruction and `jcc` terminator that fuses directly
+/// against the active `FlagSource`, plus the `ProducerKind` surviving at the block exit.
+fn analyze_block_fusion(
+    block: &cfg::BasicBlock,
+    bursts: &[WindowBurst],
+    entry_prod: Option<ProducerKind>,
+) -> (Vec<bool>, bool, Option<ProducerKind>) {
+    let (body, transfer) = match block.instructions.split_last() {
+        Some((last, rest)) if ends_in_transfer(block.terminator) => (rest, Some(last)),
+        _ => (&block.instructions[..], None),
+    };
+    let burst_of = |idx: usize| -> Option<usize> {
+        bursts.iter().position(|b| idx >= b.start && idx <= b.end)
+    };
+    let mut fused_body = vec![false; body.len()];
+    let mut cur_prod: Option<(ProducerKind, Option<usize>)> = entry_prod.map(|k| (k, None));
+
+    for (idx, cur) in body.iter().enumerate() {
+        let cur_burst = burst_of(idx);
+        // A producer created inside a window burst cannot survive past the burst's join block.
+        if let Some((_, Some(pb))) = cur_prod
+            && Some(pb) != cur_burst
+        {
+            cur_prod = None;
+        }
+        let eff = flag_effect(cur);
+        if eff.is_some() && (is_setcc(cur.mnemonic()) || is_cmovcc(cur.mnemonic())) {
+            if let Some((kind, _)) = cur_prod
+                && kind.supports(cur.condition_code())
+            {
+                fused_body[idx] = true;
+            }
+            continue;
+        }
+        if let Some((gen_, _)) = eff
+            && matches!(
+                cur.mnemonic(),
+                Mnemonic::Sbb
+                    | Mnemonic::Adc
+                    | Mnemonic::Adcx
+                    | Mnemonic::Cmc
+                    | Mnemonic::Rcl
+                    | Mnemonic::Rcr
+            )
+        {
+            if gen_ != 0
+                && let Some((kind, _)) = cur_prod
+                && kind.supports(ConditionCode::b)
+            {
+                fused_body[idx] = true;
+            }
+            cur_prod = producer_kind(cur).map(|k| (k, cur_burst));
+            continue;
+        }
+        if cur.mnemonic() != Mnemonic::Call && cur.rflags_modified() == 0 && eff == Some((0, 0)) {
+            continue;
+        }
+        cur_prod = producer_kind(cur).map(|k| (k, cur_burst));
+    }
+
+    // Only a producer outside a burst survives to the block's terminator / outgoing edges.
+    let exit_prod = cur_prod.and_then(|(k, pb)| pb.is_none().then_some(k));
+    let fused_term = exit_prod.is_some_and(|kind| {
+        matches!((block.terminator, transfer), (Terminator::Branch, Some(term))
+            if term.is_jcc_short_or_near() && kind.supports(term.condition_code()))
+    });
+    let propagates = matches!(
+        (block.terminator, transfer),
+        (Terminator::Fallthrough | Terminator::Jump | Terminator::IndirectJump, _)
+    ) || matches!(
+        (block.terminator, transfer),
+        (Terminator::Branch, Some(term)) if term.is_jcc_short_or_near()
+    );
+    (fused_body, fused_term, propagates.then_some(exit_prod).flatten())
+}
+
+/// Computes per-block exit flag liveness (`live_out`) and EBB-inherited `ProducerKind` for `func`,
+/// accounting for both intra-block AND single-predecessor extended-basic-block (EBB) `FlagSource`
+/// fusion (matching `driver.rs::lift_blocks`'s `edge_known` inheritance in ascending block address
+/// order).
+pub(super) fn ebb_block_live_out(
+    func: &cfg::Function,
+    summaries: Option<&FlagSummaries>,
+    bursts_by_block: &BTreeMap<u64, Vec<WindowBurst>>,
+) -> (BTreeMap<u64, FlagMask>, BTreeMap<u64, Option<ProducerKind>>) {
+    let needed = |target: u64| summaries.map_or(ALL_FLAGS, |s| s.needed_by(target));
+    let touched = |target: u64| summaries.map_or(ALL_FLAGS, |s| s.touched_flags_by(target));
+
+    let index: BTreeMap<u64, usize> = func
+        .blocks
+        .keys()
+        .enumerate()
+        .map(|(i, &start)| (start, i))
+        .collect();
+
+    // Exact same incoming-edge count as `driver.rs::lift_blocks`.
+    let mut preds: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut first_pred: BTreeMap<u64, u64> = BTreeMap::new();
+    for (&start, block) in &func.blocks {
+        for target in block.successors.iter().filter_map(Edge::intra_target) {
+            *preds.entry(target).or_default() += 1;
+            first_pred.entry(target).or_insert(start);
+        }
+    }
+    for &target in std::iter::once(&func.entry).chain(&func.resume_targets) {
+        *preds.entry(target).or_default() += 1;
+    }
+
+    // Forward EBB pass in ascending block address order (identical to `driver.rs::lift_blocks`).
+    let mut exit_prod: BTreeMap<u64, Option<ProducerKind>> = BTreeMap::new();
+    let mut entry_prods: BTreeMap<u64, Option<ProducerKind>> = BTreeMap::new();
+    let mut model_blocks: Vec<BlockModel> = Vec::with_capacity(func.blocks.len());
+
+    for (&start, block) in &func.blocks {
+        let entry_prod = if preds.get(&start) == Some(&1)
+            && let Some(&pred_va) = first_pred.get(&start)
+            && pred_va < start
+        {
+            exit_prod.get(&pred_va).copied().flatten()
+        } else {
+            None
+        };
+        entry_prods.insert(start, entry_prod);
+        let bursts = bursts_by_block.get(&start).map_or(&[][..], Vec::as_slice);
+        let (fused_body, fused_term, out_prod) = analyze_block_fusion(block, bursts, entry_prod);
+        exit_prod.insert(start, out_prod);
+        model_blocks.push(block_model_with_fusion(
+            block,
+            &index,
+            &fused_body,
+            fused_term,
+        ));
+    }
+
+    let entry = index.get(&func.entry).copied().unwrap_or(usize::MAX);
+    let model = Model {
+        entry,
+        blocks: model_blocks,
+    };
+    let live_in = model.block_live_in(needed, touched);
+
+    let mut live_out = BTreeMap::new();
+    for (&start, model_block) in func.blocks.keys().zip(&model.blocks) {
+        let mut live = 0;
+        for exit in &model_block.exits {
+            live |= match *exit {
+                Exit::Block(j) => live_in[j],
+                Exit::Function(target) => needed(target),
+                Exit::Everything => ALL_FLAGS,
+            };
+        }
+        live_out.insert(start, live);
+    }
+    (live_out, entry_prods)
+}
+
 /// Per body instruction of `block`, the flags whose value is dead right after it, accounting for
-/// same-block producer -> `jcc`/`setcc`/`cmovcc` predicate fusion.
-///
-/// `bursts` are the coalesced window bursts in `block`: a producer inside a burst only elides
-/// flags for consumers inside the *same* burst (because `lift_window_burst` clears modified
-/// `known` entries at its `join` block).
+/// intra-block and EBB-inherited (`entry_prod`) `FlagSource` fusion.
 pub(super) fn dead_flags_for_block(
     block: &cfg::BasicBlock,
     live_out: FlagMask,
     summaries: Option<&FlagSummaries>,
     bursts: &[WindowBurst],
+    entry_prod: Option<ProducerKind>,
 ) -> Vec<FlagMask> {
     let needed = |target: u64| summaries.map_or(ALL_FLAGS, |s| s.needed_by(target));
     let touched = |target: u64| summaries.map_or(ALL_FLAGS, |s| s.touched_flags_by(target));
@@ -637,67 +811,7 @@ pub(super) fn dead_flags_for_block(
         Some((last, rest)) if ends_in_transfer(block.terminator) => (rest, Some(last)),
         _ => (&block.instructions[..], None),
     };
-    let burst_of = |idx: usize| -> Option<usize> {
-        bursts
-            .iter()
-            .position(|b| idx >= b.start && idx <= b.end)
-    };
-
-    // Identify same-block `setcc`/`cmovcc`/`jcc` and carry-consuming (`sbb`/`adc`/`adcx`/`cmc`)
-    // consumers that will be answered directly from an earlier producer's `FlagSource` without
-    // reading any flag alloca.
-    let mut fused_body = vec![false; body.len()];
-    let mut fused_term = false;
-    for (p, prod) in body.iter().enumerate() {
-        let Some(kind) = producer_kind(prod) else {
-            continue;
-        };
-        let p_burst = burst_of(p);
-        let mut reaches_end = true;
-        for j in (p + 1)..body.len() {
-            let cur = &body[j];
-            if flag_effect(cur).is_some() && (is_setcc(cur.mnemonic()) || is_cmovcc(cur.mnemonic()))
-            {
-                if kind.supports(cur.condition_code())
-                    && (p_burst.is_none() || p_burst == burst_of(j))
-                {
-                    fused_body[j] = true;
-                }
-                continue;
-            }
-            if flag_effect(cur).is_some()
-                && matches!(
-                    cur.mnemonic(),
-                    Mnemonic::Sbb | Mnemonic::Adc | Mnemonic::Adcx | Mnemonic::Cmc
-                )
-            {
-                if kind.supports(ConditionCode::b)
-                    && (p_burst.is_none() || p_burst == burst_of(j))
-                {
-                    fused_body[j] = true;
-                }
-                reaches_end = false;
-                break;
-            }
-            if cur.mnemonic() != Mnemonic::Call
-                && cur.rflags_modified() == 0
-                && flag_effect(cur) == Some((0, 0))
-            {
-                continue;
-            }
-            reaches_end = false;
-            break;
-        }
-        if reaches_end
-            && p_burst.is_none()
-            && let (Terminator::Branch, Some(term)) = (block.terminator, transfer)
-            && term.is_jcc_short_or_near()
-            && kind.supports(term.condition_code())
-        {
-            fused_term = true;
-        }
-    }
-
+    let (fused_body, fused_term, _) = analyze_block_fusion(block, bursts, entry_prod);
     let mut live = live_out;
     if !fused_term
         && let (Terminator::Branch, Some(term)) = (block.terminator, transfer)
@@ -721,6 +835,71 @@ pub(super) fn dead_flags_for_block(
         };
     }
     dead
+}
+
+/// Whole-function entry liveness `(live_in_state, live_in_flags)` for `func`, using interprocedural
+/// `summaries` when available and conservative intra-procedural liveness otherwise.
+pub(super) fn function_entry_live(
+    func: &cfg::Function,
+    summaries: Option<&FlagSummaries>,
+) -> (StateMask, FlagMask) {
+    let rsp_bit: StateMask = 1u64 << Register::RSP.number();
+    if let Some(s) = summaries {
+        let state = s.live_in_state(func.entry).unwrap_or(ALL_STATE) | rsp_bit;
+        let flags = s.live_in(func.entry).unwrap_or(ALL_FLAGS);
+        return (state, flags);
+    }
+    let mut factory = InstructionInfoFactory::new();
+    let empty_state = BTreeMap::new();
+    let state = StateModel::new(func, &mut factory).entry_live(&empty_state, &empty_state) | rsp_bit;
+    let empty_flags = BTreeMap::new();
+    let flags = Model::new(func).entry_live(&empty_flags, &empty_flags);
+    (state, flags)
+}
+
+fn block_model_with_fusion(
+    block: &cfg::BasicBlock,
+    index: &BTreeMap<u64, usize>,
+    fused_body: &[bool],
+    fused_term: bool,
+) -> BlockModel {
+    let (body, transfer) = match block.instructions.split_last() {
+        Some((last, rest)) if ends_in_transfer(block.terminator) => (rest, Some(last)),
+        _ => (&block.instructions[..], None),
+    };
+    let mut steps: Vec<Step> = Vec::with_capacity(body.len() + 1);
+    let mut push = |step: Step| {
+        if let (Some(Step::Effect { gen_: g1, kill: k1 }), Step::Effect { gen_: g2, kill: k2 }) =
+            (steps.last_mut(), step)
+        {
+            *g1 |= g2 & !*k1;
+            *k1 |= k2;
+        } else {
+            steps.push(step);
+        }
+    };
+    for (idx, ins) in body.iter().enumerate() {
+        let step = match instruction_step(block, ins) {
+            Step::Effect { gen_, kill } if fused_body[idx] => Step::Effect { gen_: 0, kill },
+            other => other,
+        };
+        push(step);
+    }
+    let everything = vec![Exit::Everything];
+    let exits = match (block.terminator, transfer) {
+        (Terminator::Fallthrough | Terminator::Jump, _) => successor_exits(block, index),
+        (Terminator::Branch, Some(ins)) => {
+            if !fused_term {
+                push(Step::Effect {
+                    gen_: read_mask(ins),
+                    kill: 0,
+                });
+            }
+            successor_exits(block, index)
+        }
+        _ => everything,
+    };
+    BlockModel { steps, exits }
 }
 
 fn block_model(block: &cfg::BasicBlock, index: &BTreeMap<u64, usize>) -> BlockModel {
@@ -894,6 +1073,9 @@ pub(super) fn flag_effect(ins: &Instruction) -> Option<(FlagMask, FlagMask)> {
         }
         M::Crc32 if operand_bits(ins).is_some_and(|b| matches!(b, 32 | 64)) => Some((0, 0)),
         M::Leave if ins.code() == Code::Leaveq => Some((0, 0)),
+        M::Enter if ins.code() == Code::Enterq_imm16_imm8 && (ins.immediate8_2nd() & 31) == 0 => {
+            Some((0, 0))
+        }
         M::Rorx
             if operand_bits(ins).is_some_and(|b| matches!(b, 32 | 64))
                 && is_immediate(ins.op_kind(2)) =>
@@ -904,8 +1086,12 @@ pub(super) fn flag_effect(ins: &Instruction) -> Option<(FlagMask, FlagMask)> {
         m if is_setcc(m) || is_cmovcc(m) => Some((read_mask(ins), 0)),
         M::Clc | M::Stc => Some((0, cf)),
         M::Cmc => Some((cf, cf)),
+        M::Lahf => Some((mask_of(&[0, 1, 2, 3, 4]), 0)),
+        M::Sahf => Some((0, mask_of(&[0, 1, 2, 3, 4]))),
         M::Adcx if operand_bits(ins).is_some_and(|b| matches!(b, 32 | 64)) => Some((cf, cf)),
         M::Adox if operand_bits(ins).is_some_and(|b| matches!(b, 32 | 64)) => Some((of, of)),
+        M::Xadd | M::Cmpxchg => Some((0, written_mask(ins))),
+        M::Cmpxchg8b if ins.code() == Code::Cmpxchg8b_m64 => Some((0, zf)),
         M::Bsf | M::Bsr
             if ins.op_kind(0) == OpKind::Register
                 && operand_bits(ins).is_some_and(|b| b >= 16) =>
@@ -938,6 +1124,23 @@ pub(super) fn flag_effect(ins: &Instruction) -> Option<(FlagMask, FlagMask)> {
         | M::Dec
         | M::Neg => Some((read_mask(ins), written_mask(ins))),
         M::Mul | M::Imul => Some((0, rotate_flags)),
+        M::Rcl | M::Rcr => match ins.op_kind(1) {
+            OpKind::Register if ins.op_register(1) == Register::CL => Some((cf, 0)),
+            OpKind::Register => None,
+            _ => {
+                let count_mask = if operand_bits(ins) == Some(64) {
+                    63
+                } else {
+                    31
+                };
+                let count = ins.try_immediate(1).ok()? & count_mask;
+                Some(if count == 0 {
+                    (0, 0)
+                } else {
+                    (cf, rotate_flags)
+                })
+            }
+        },
         M::Shl | M::Sal | M::Shr | M::Sar | M::Rol | M::Ror => {
             let flags = if matches!(ins.mnemonic(), M::Rol | M::Ror) {
                 rotate_flags
@@ -1026,7 +1229,7 @@ fn simd_flag_effect(ins: &Instruction) -> Option<(FlagMask, FlagMask)> {
 fn may_write_flags(ins: &Instruction, kill: FlagMask) -> FlagMask {
     use Mnemonic as M;
     match ins.mnemonic() {
-        M::Rol | M::Ror
+        M::Rol | M::Ror | M::Rcl | M::Rcr
             if ins.op_kind(1) == OpKind::Register && ins.op_register(1) == Register::CL =>
         {
             mask_of(&[0, 5])
@@ -1612,7 +1815,7 @@ fn state_live_in(
 /// (`flag_effect(ins).is_some()`). A bit is set in `full_writes` only when `ins` unconditionally
 /// overwrites the entire register (64/32-bit GPR, 128-bit XMM, or 128-bit YMMH) without reading
 /// it first; `rsp` is never killed.
-fn state_rw_masks(ins: &Instruction, info: &InstructionInfo) -> (StateMask, StateMask) {
+pub(super) fn state_rw_masks(ins: &Instruction, info: &InstructionInfo) -> (StateMask, StateMask) {
     match ins.mnemonic() {
         Mnemonic::Vzeroall => return (0, ALL_XMM_STATE | ALL_YMMH_STATE),
         Mnemonic::Vzeroupper => return (0, ALL_YMMH_STATE),
@@ -1753,6 +1956,7 @@ fn plain_operands(ins: &Instruction) -> bool {
             base_ok && index_ok && size_ok
         }
         OpKind::Immediate8
+        | OpKind::Immediate8_2nd
         | OpKind::Immediate16
         | OpKind::Immediate32
         | OpKind::Immediate64

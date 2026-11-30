@@ -373,14 +373,14 @@ pub(super) fn aes_sub_bytes_ir(inverse: bool) -> String {
 /// are the positions of the first zero element (or the element count); otherwise `len_a`/`len_b`
 /// are the signed register values, taken as absolute values and clamped to the element count.
 /// `result` is IntRes2 (one bit per element), `flags` holds CF (bit 0), ZF (1), SF (2), OF (3).
-/// Needs `@llvm.cttz.i32`.
+/// Vectorized with `@llvm.wasm.bitmask.v16i8` / `@llvm.wasm.bitmask.v8i16` (`O(la)` SIMD128 loops
+/// with early exit on `EqualOrdered` and a single 16-byte stack spill for `a` instead of 256
+/// scalar inner iterations). Needs `@llvm.cttz.i32` and `@llvm.wasm.bitmask.{v16i8,v8i16}`.
 pub(super) const PCMPSTR_IR: &str = "\
 define internal { i32, i32 } @__playgta6_pcmpstr(i32 %imm, <2 x i64> %a, <2 x i64> %b, i64 %la0, i64 %lb0, i1 %implicit) unnamed_addr noinline #0 {
 entry:
-  %A = alloca [16 x i32], align 4
-  %B = alloca [16 x i32], align 4
-  store [16 x i32] zeroinitializer, ptr %A, align 4
-  store [16 x i32] zeroinitializer, ptr %B, align 4
+  %abuf = alloca <2 x i64>, align 16
+  store <2 x i64> %a, ptr %abuf, align 16
   %w = and i32 %imm, 1
   %isword = icmp ne i32 %w, 0
   %sg = and i32 %imm, 2
@@ -391,28 +391,28 @@ entry:
   %agg = and i32 %aggs, 3
   %pols = lshr i32 %imm, 4
   %pol = and i32 %pols, 3
-  %acc0 = icmp eq i32 %agg, 3
   %a8 = bitcast <2 x i64> %a to <16 x i8>
   %a16 = bitcast <2 x i64> %a to <8 x i16>
   %b8 = bitcast <2 x i64> %b to <16 x i8>
   %b16 = bitcast <2 x i64> %b to <8 x i16>
   %nbit = shl i32 1, %n
+  %nm1 = sub i32 %nbit, 1
   %za = icmp eq <16 x i8> %a8, zeroinitializer
-  %zab = bitcast <16 x i1> %za to i16
-  %zab32 = zext i16 %zab to i32
+  %zam8 = sext <16 x i1> %za to <16 x i8>
+  %zab = call i32 @llvm.wasm.bitmask.v16i8(<16 x i8> %zam8)
   %zaw = icmp eq <8 x i16> %a16, zeroinitializer
-  %zawb = bitcast <8 x i1> %zaw to i8
-  %zawb32 = zext i8 %zawb to i32
-  %zam = select i1 %isword, i32 %zawb32, i32 %zab32
+  %zam16 = sext <8 x i1> %zaw to <8 x i16>
+  %zawb = call i32 @llvm.wasm.bitmask.v8i16(<8 x i16> %zam16)
+  %zam = select i1 %isword, i32 %zawb, i32 %zab
   %zal = or i32 %zam, %nbit
   %lai = call i32 @llvm.cttz.i32(i32 %zal, i1 true)
   %zb = icmp eq <16 x i8> %b8, zeroinitializer
-  %zbb = bitcast <16 x i1> %zb to i16
-  %zbb32 = zext i16 %zbb to i32
+  %zbm8 = sext <16 x i1> %zb to <16 x i8>
+  %zbb = call i32 @llvm.wasm.bitmask.v16i8(<16 x i8> %zbm8)
   %zbw = icmp eq <8 x i16> %b16, zeroinitializer
-  %zbwb = bitcast <8 x i1> %zbw to i8
-  %zbwb32 = zext i8 %zbwb to i32
-  %zbm = select i1 %isword, i32 %zbwb32, i32 %zbb32
+  %zbm16 = sext <8 x i1> %zbw to <8 x i16>
+  %zbwb = call i32 @llvm.wasm.bitmask.v8i16(<8 x i16> %zbm16)
+  %zbm = select i1 %isword, i32 %zbwb, i32 %zbb
   %zbl = or i32 %zbm, %nbit
   %lbi = call i32 @llvm.cttz.i32(i32 %zbl, i1 true)
   %lan = icmp slt i64 %la0, 0
@@ -429,121 +429,220 @@ entry:
   %lbc = select i1 %lbbig, i64 %n64, i64 %lbabs
   %lbe = trunc i64 %lbc to i32
   %lb = select i1 %implicit, i32 %lbi, i32 %lbe
-  br label %fill
-fill:
-  %fi = phi i32 [ 0, %entry ], [ %fi.n, %fill ]
-  %fi7 = and i32 %fi, 7
-  %fi15 = and i32 %fi, 15
-  %xa8 = extractelement <16 x i8> %a8, i32 %fi15
-  %xa16 = extractelement <8 x i16> %a16, i32 %fi7
-  %xa8z = zext i8 %xa8 to i32
-  %xa8s = sext i8 %xa8 to i32
-  %xa16z = zext i16 %xa16 to i32
-  %xa16s = sext i16 %xa16 to i32
-  %xa8v = select i1 %issigned, i32 %xa8s, i32 %xa8z
-  %xa16v = select i1 %issigned, i32 %xa16s, i32 %xa16z
-  %xav = select i1 %isword, i32 %xa16v, i32 %xa8v
-  %pxa = getelementptr [16 x i32], ptr %A, i32 0, i32 %fi15
-  store i32 %xav, ptr %pxa, align 4
-  %xb8 = extractelement <16 x i8> %b8, i32 %fi15
-  %xb16 = extractelement <8 x i16> %b16, i32 %fi7
-  %xb8z = zext i8 %xb8 to i32
-  %xb8s = sext i8 %xb8 to i32
-  %xb16z = zext i16 %xb16 to i32
-  %xb16s = sext i16 %xb16 to i32
-  %xb8v = select i1 %issigned, i32 %xb8s, i32 %xb8z
-  %xb16v = select i1 %issigned, i32 %xb16s, i32 %xb16z
-  %xbv = select i1 %isword, i32 %xb16v, i32 %xb8v
-  %pxb = getelementptr [16 x i32], ptr %B, i32 0, i32 %fi15
-  store i32 %xbv, ptr %pxb, align 4
-  %fi.n = add i32 %fi, 1
-  %fdone = icmp uge i32 %fi.n, %n
-  br i1 %fdone, label %outer, label %fill
-outer:
-  %j = phi i32 [ 0, %fill ], [ %j.n, %jend ]
-  %r1 = phi i32 [ 0, %fill ], [ %r1.n, %jend ]
-  %skip = icmp eq i32 %agg, 2
-  br i1 %skip, label %jend, label %inner
-inner:
-  %i = phi i32 [ 0, %outer ], [ %i.n, %inner ]
-  %acc = phi i1 [ %acc0, %outer ], [ %acc.n, %inner ]
-  %i15 = and i32 %i, 15
-  %i1 = add i32 %i, 1
-  %i1m = and i32 %i1, 15
-  %pai = getelementptr [16 x i32], ptr %A, i32 0, i32 %i15
-  %ai = load i32, ptr %pai, align 4
-  %pai1 = getelementptr [16 x i32], ptr %A, i32 0, i32 %i1m
-  %ai1 = load i32, ptr %pai1, align 4
-  %j15 = and i32 %j, 15
-  %pbj = getelementptr [16 x i32], ptr %B, i32 0, i32 %j15
-  %bj = load i32, ptr %pbj, align 4
-  %k = add i32 %j, %i
-  %kin = icmp ult i32 %k, %n
-  %k15 = and i32 %k, 15
-  %pbk = getelementptr [16 x i32], ptr %B, i32 0, i32 %k15
-  %bk = load i32, ptr %pbk, align 4
-  %iv = icmp ult i32 %i, %la
-  %i1v = icmp ult i32 %i1, %la
-  %jv = icmp ult i32 %j, %lb
-  %kv = icmp ult i32 %k, %lb
-  %eqij = icmp eq i32 %ai, %bj
-  %t0 = and i1 %iv, %jv
-  %anyt = and i1 %t0, %eqij
-  %par = and i32 %i, 1
-  %even = icmp eq i32 %par, 0
-  %ge = icmp sge i32 %bj, %ai
-  %le = icmp sle i32 %bj, %ai1
-  %rg0 = and i1 %t0, %i1v
-  %rg1 = and i1 %rg0, %even
-  %rg2 = and i1 %ge, %le
-  %rngt = and i1 %rg1, %rg2
-  %eqik = icmp eq i32 %ai, %bk
-  %o0 = and i1 %kv, %eqik
-  %niv = xor i1 %iv, true
-  %ordt = or i1 %niv, %o0
-  %ordacc = and i1 %acc, %ordt
-  %ordnext = select i1 %kin, i1 %ordacc, i1 %acc
-  %anyacc = or i1 %acc, %anyt
-  %rngacc = or i1 %acc, %rngt
-  %is0 = icmp eq i32 %agg, 0
-  %is1 = icmp eq i32 %agg, 1
-  %s1 = select i1 %is1, i1 %rngacc, i1 %ordnext
-  %acc.n = select i1 %is0, i1 %anyacc, i1 %s1
-  %i.n = add i32 %i, 1
-  %idone = icmp uge i32 %i.n, %n
-  br i1 %idone, label %jend, label %inner
-jend:
-  %accx = phi i1 [ false, %outer ], [ %acc.n, %inner ]
-  %jj15 = and i32 %j, 15
-  %pej = getelementptr [16 x i32], ptr %A, i32 0, i32 %jj15
-  %aj = load i32, ptr %pej, align 4
-  %pbj2 = getelementptr [16 x i32], ptr %B, i32 0, i32 %jj15
-  %bj2 = load i32, ptr %pbj2, align 4
-  %jva = icmp ult i32 %j, %la
-  %jvb = icmp ult i32 %j, %lb
-  %jeq = icmp eq i32 %aj, %bj2
-  %bothv = and i1 %jva, %jvb
-  %eqv = and i1 %bothv, %jeq
-  %nova = xor i1 %jva, true
-  %novb = xor i1 %jvb, true
-  %bothn = and i1 %nova, %novb
-  %each = or i1 %eqv, %bothn
-  %bit = select i1 %skip, i1 %each, i1 %accx
-  %bit32 = zext i1 %bit to i32
-  %bsh = shl i32 %bit32, %j
-  %r1.n = or i32 %r1, %bsh
-  %j.n = add i32 %j, 1
-  %jdone = icmp uge i32 %j.n, %n
-  br i1 %jdone, label %fin, label %outer
-fin:
-  %nm1 = sub i32 %nbit, 1
   %vb = shl i32 1, %lb
   %vm = sub i32 %vb, 1
+  br i1 %isword, label %w_disp, label %b_disp
+b_disp:
+  switch i32 %agg, label %b_ord [
+    i32 0, label %b_any
+    i32 1, label %b_rng
+    i32 2, label %b_each
+  ]
+b_any:
+  %ba.z1 = icmp eq i32 %la, 0
+  %ba.z2 = icmp eq i32 %vm, 0
+  %ba.skip = or i1 %ba.z1, %ba.z2
+  br i1 %ba.skip, label %fin, label %b_any_loop
+b_any_loop:
+  %ba.i = phi i32 [ 0, %b_any ], [ %ba.in, %b_any_loop ]
+  %ba.acc = phi i32 [ 0, %b_any ], [ %ba.accn, %b_any_loop ]
+  %ba.i64 = zext i32 %ba.i to i64
+  %ba.p = getelementptr inbounds i8, ptr %abuf, i64 %ba.i64
+  %ba.c = load i8, ptr %ba.p, align 1
+  %ba.v0 = insertelement <16 x i8> poison, i8 %ba.c, i32 0
+  %ba.vs = shufflevector <16 x i8> %ba.v0, <16 x i8> poison, <16 x i32> zeroinitializer
+  %ba.eq = icmp eq <16 x i8> %ba.vs, %b8
+  %ba.m = sext <16 x i1> %ba.eq to <16 x i8>
+  %ba.bm = call i32 @llvm.wasm.bitmask.v16i8(<16 x i8> %ba.m)
+  %ba.accn = or i32 %ba.acc, %ba.bm
+  %ba.in = add nuw nsw i32 %ba.i, 1
+  %ba.done = icmp eq i32 %ba.in, %la
+  br i1 %ba.done, label %b_any_done, label %b_any_loop
+b_any_done:
+  %ba.res = and i32 %ba.accn, %vm
+  br label %fin
+b_rng:
+  %br.pairs = and i32 %la, -2
+  %br.z1 = icmp eq i32 %br.pairs, 0
+  %br.z2 = icmp eq i32 %vm, 0
+  %br.skip = or i1 %br.z1, %br.z2
+  br i1 %br.skip, label %fin, label %b_rng_pre
+b_rng_pre:
+  %br.sb = select i1 %issigned, i8 -128, i8 0
+  %br.sv0 = insertelement <16 x i8> poison, i8 %br.sb, i32 0
+  %br.sv = shufflevector <16 x i8> %br.sv0, <16 x i8> poison, <16 x i32> zeroinitializer
+  %br.badj = xor <16 x i8> %b8, %br.sv
+  br label %b_rng_loop
+b_rng_loop:
+  %br.i = phi i32 [ 0, %b_rng_pre ], [ %br.in, %b_rng_loop ]
+  %br.acc = phi i32 [ 0, %b_rng_pre ], [ %br.accn, %b_rng_loop ]
+  %br.i64 = zext i32 %br.i to i64
+  %br.p0 = getelementptr inbounds i8, ptr %abuf, i64 %br.i64
+  %br.lo0 = load i8, ptr %br.p0, align 1
+  %br.p1 = getelementptr inbounds i8, ptr %br.p0, i64 1
+  %br.hi0 = load i8, ptr %br.p1, align 1
+  %br.lo = xor i8 %br.lo0, %br.sb
+  %br.hi = xor i8 %br.hi0, %br.sb
+  %br.lv0 = insertelement <16 x i8> poison, i8 %br.lo, i32 0
+  %br.lv = shufflevector <16 x i8> %br.lv0, <16 x i8> poison, <16 x i32> zeroinitializer
+  %br.hv0 = insertelement <16 x i8> poison, i8 %br.hi, i32 0
+  %br.hv = shufflevector <16 x i8> %br.hv0, <16 x i8> poison, <16 x i32> zeroinitializer
+  %br.ge = icmp uge <16 x i8> %br.badj, %br.lv
+  %br.le = icmp ule <16 x i8> %br.badj, %br.hv
+  %br.inr = and <16 x i1> %br.ge, %br.le
+  %br.m = sext <16 x i1> %br.inr to <16 x i8>
+  %br.bm = call i32 @llvm.wasm.bitmask.v16i8(<16 x i8> %br.m)
+  %br.accn = or i32 %br.acc, %br.bm
+  %br.in = add nuw nsw i32 %br.i, 2
+  %br.done = icmp eq i32 %br.in, %br.pairs
+  br i1 %br.done, label %b_rng_done, label %b_rng_loop
+b_rng_done:
+  %br.res = and i32 %br.accn, %vm
+  br label %fin
+b_each:
+  %be.eq = icmp eq <16 x i8> %a8, %b8
+  %be.m = sext <16 x i1> %be.eq to <16 x i8>
+  %be.bm = call i32 @llvm.wasm.bitmask.v16i8(<16 x i8> %be.m)
+  %be.va0 = shl i32 1, %la
+  %be.va = sub i32 %be.va0, 1
+  %be.bv = and i32 %be.va, %vm
+  %be.ev = and i32 %be.bm, %be.bv
+  %be.or = or i32 %be.va, %vm
+  %be.bi = xor i32 %be.or, 65535
+  %be.res = or i32 %be.ev, %be.bi
+  br label %fin
+b_ord:
+  %bo.skip = icmp eq i32 %la, 0
+  br i1 %bo.skip, label %fin, label %b_ord_loop
+b_ord_loop:
+  %bo.i = phi i32 [ 0, %b_ord ], [ %bo.in, %b_ord_loop ]
+  %bo.acc = phi i32 [ 65535, %b_ord ], [ %bo.accn, %b_ord_loop ]
+  %bo.i64 = zext i32 %bo.i to i64
+  %bo.p = getelementptr inbounds i8, ptr %abuf, i64 %bo.i64
+  %bo.c = load i8, ptr %bo.p, align 1
+  %bo.v0 = insertelement <16 x i8> poison, i8 %bo.c, i32 0
+  %bo.vs = shufflevector <16 x i8> %bo.v0, <16 x i8> poison, <16 x i32> zeroinitializer
+  %bo.eq = icmp eq <16 x i8> %bo.vs, %b8
+  %bo.m = sext <16 x i1> %bo.eq to <16 x i8>
+  %bo.bm = call i32 @llvm.wasm.bitmask.v16i8(<16 x i8> %bo.m)
+  %bo.bmv = and i32 %bo.bm, %vm
+  %bo.pad = or i32 %bo.bmv, -65536
+  %bo.sh = lshr i32 %bo.pad, %bo.i
+  %bo.accn = and i32 %bo.acc, %bo.sh
+  %bo.in = add nuw nsw i32 %bo.i, 1
+  %bo.zero = icmp eq i32 %bo.accn, 0
+  %bo.end = icmp eq i32 %bo.in, %la
+  %bo.done = or i1 %bo.zero, %bo.end
+  br i1 %bo.done, label %fin, label %b_ord_loop
+w_disp:
+  switch i32 %agg, label %w_ord [
+    i32 0, label %w_any
+    i32 1, label %w_rng
+    i32 2, label %w_each
+  ]
+w_any:
+  %wa.z1 = icmp eq i32 %la, 0
+  %wa.z2 = icmp eq i32 %vm, 0
+  %wa.skip = or i1 %wa.z1, %wa.z2
+  br i1 %wa.skip, label %fin, label %w_any_loop
+w_any_loop:
+  %wa.i = phi i32 [ 0, %w_any ], [ %wa.in, %w_any_loop ]
+  %wa.acc = phi i32 [ 0, %w_any ], [ %wa.accn, %w_any_loop ]
+  %wa.i64 = zext i32 %wa.i to i64
+  %wa.p = getelementptr inbounds i16, ptr %abuf, i64 %wa.i64
+  %wa.c = load i16, ptr %wa.p, align 2
+  %wa.v0 = insertelement <8 x i16> poison, i16 %wa.c, i32 0
+  %wa.vs = shufflevector <8 x i16> %wa.v0, <8 x i16> poison, <8 x i32> zeroinitializer
+  %wa.eq = icmp eq <8 x i16> %wa.vs, %b16
+  %wa.m = sext <8 x i1> %wa.eq to <8 x i16>
+  %wa.bm = call i32 @llvm.wasm.bitmask.v8i16(<8 x i16> %wa.m)
+  %wa.accn = or i32 %wa.acc, %wa.bm
+  %wa.in = add nuw nsw i32 %wa.i, 1
+  %wa.done = icmp eq i32 %wa.in, %la
+  br i1 %wa.done, label %w_any_done, label %w_any_loop
+w_any_done:
+  %wa.res = and i32 %wa.accn, %vm
+  br label %fin
+w_rng:
+  %wr.pairs = and i32 %la, -2
+  %wr.z1 = icmp eq i32 %wr.pairs, 0
+  %wr.z2 = icmp eq i32 %vm, 0
+  %wr.skip = or i1 %wr.z1, %wr.z2
+  br i1 %wr.skip, label %fin, label %w_rng_pre
+w_rng_pre:
+  %wr.sb = select i1 %issigned, i16 -32768, i16 0
+  %wr.sv0 = insertelement <8 x i16> poison, i16 %wr.sb, i32 0
+  %wr.sv = shufflevector <8 x i16> %wr.sv0, <8 x i16> poison, <8 x i32> zeroinitializer
+  %wr.badj = xor <8 x i16> %b16, %wr.sv
+  br label %w_rng_loop
+w_rng_loop:
+  %wr.i = phi i32 [ 0, %w_rng_pre ], [ %wr.in, %w_rng_loop ]
+  %wr.acc = phi i32 [ 0, %w_rng_pre ], [ %wr.accn, %w_rng_loop ]
+  %wr.i64 = zext i32 %wr.i to i64
+  %wr.p0 = getelementptr inbounds i16, ptr %abuf, i64 %wr.i64
+  %wr.lo0 = load i16, ptr %wr.p0, align 2
+  %wr.p1 = getelementptr inbounds i16, ptr %wr.p0, i64 1
+  %wr.hi0 = load i16, ptr %wr.p1, align 2
+  %wr.lo = xor i16 %wr.lo0, %wr.sb
+  %wr.hi = xor i16 %wr.hi0, %wr.sb
+  %wr.lv0 = insertelement <8 x i16> poison, i16 %wr.lo, i32 0
+  %wr.lv = shufflevector <8 x i16> %wr.lv0, <8 x i16> poison, <8 x i32> zeroinitializer
+  %wr.hv0 = insertelement <8 x i16> poison, i16 %wr.hi, i32 0
+  %wr.hv = shufflevector <8 x i16> %wr.hv0, <8 x i16> poison, <8 x i32> zeroinitializer
+  %wr.ge = icmp uge <8 x i16> %wr.badj, %wr.lv
+  %wr.le = icmp ule <8 x i16> %wr.badj, %wr.hv
+  %wr.inr = and <8 x i1> %wr.ge, %wr.le
+  %wr.m = sext <8 x i1> %wr.inr to <8 x i16>
+  %wr.bm = call i32 @llvm.wasm.bitmask.v8i16(<8 x i16> %wr.m)
+  %wr.accn = or i32 %wr.acc, %wr.bm
+  %wr.in = add nuw nsw i32 %wr.i, 2
+  %wr.done = icmp eq i32 %wr.in, %wr.pairs
+  br i1 %wr.done, label %w_rng_done, label %w_rng_loop
+w_rng_done:
+  %wr.res = and i32 %wr.accn, %vm
+  br label %fin
+w_each:
+  %we.eq = icmp eq <8 x i16> %a16, %b16
+  %we.m = sext <8 x i1> %we.eq to <8 x i16>
+  %we.bm = call i32 @llvm.wasm.bitmask.v8i16(<8 x i16> %we.m)
+  %we.va0 = shl i32 1, %la
+  %we.va = sub i32 %we.va0, 1
+  %we.bv = and i32 %we.va, %vm
+  %we.ev = and i32 %we.bm, %we.bv
+  %we.or = or i32 %we.va, %vm
+  %we.bi = xor i32 %we.or, 255
+  %we.res = or i32 %we.ev, %we.bi
+  br label %fin
+w_ord:
+  %wo.skip = icmp eq i32 %la, 0
+  br i1 %wo.skip, label %fin, label %w_ord_loop
+w_ord_loop:
+  %wo.i = phi i32 [ 0, %w_ord ], [ %wo.in, %w_ord_loop ]
+  %wo.acc = phi i32 [ 255, %w_ord ], [ %wo.accn, %w_ord_loop ]
+  %wo.i64 = zext i32 %wo.i to i64
+  %wo.p = getelementptr inbounds i16, ptr %abuf, i64 %wo.i64
+  %wo.c = load i16, ptr %wo.p, align 2
+  %wo.v0 = insertelement <8 x i16> poison, i16 %wo.c, i32 0
+  %wo.vs = shufflevector <8 x i16> %wo.v0, <8 x i16> poison, <8 x i32> zeroinitializer
+  %wo.eq = icmp eq <8 x i16> %wo.vs, %b16
+  %wo.m = sext <8 x i1> %wo.eq to <8 x i16>
+  %wo.bm = call i32 @llvm.wasm.bitmask.v8i16(<8 x i16> %wo.m)
+  %wo.bmv = and i32 %wo.bm, %vm
+  %wo.pad = or i32 %wo.bmv, 65280
+  %wo.sh = lshr i32 %wo.pad, %wo.i
+  %wo.accn = and i32 %wo.acc, %wo.sh
+  %wo.in = add nuw nsw i32 %wo.i, 1
+  %wo.zero = icmp eq i32 %wo.accn, 0
+  %wo.end = icmp eq i32 %wo.in, %la
+  %wo.done = or i1 %wo.zero, %wo.end
+  br i1 %wo.done, label %fin, label %w_ord_loop
+fin:
+  %r1 = phi i32 [ 0, %b_any ], [ %ba.res, %b_any_done ], [ 0, %b_rng ], [ %br.res, %b_rng_done ], [ %be.res, %b_each ], [ 65535, %b_ord ], [ %bo.accn, %b_ord_loop ], [ 0, %w_any ], [ %wa.res, %w_any_done ], [ 0, %w_rng ], [ %wr.res, %w_rng_done ], [ %we.res, %w_each ], [ 255, %w_ord ], [ %wo.accn, %w_ord_loop ]
   %p1 = icmp eq i32 %pol, 1
   %p3 = icmp eq i32 %pol, 3
   %x3 = select i1 %p3, i32 %vm, i32 0
   %x = select i1 %p1, i32 %nm1, i32 %x3
-  %res = xor i32 %r1.n, %x
+  %res = xor i32 %r1, %x
   %cfb = icmp ne i32 %res, 0
   %cf = zext i1 %cfb to i32
   %zfb = icmp ult i32 %lb, %n

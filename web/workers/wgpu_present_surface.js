@@ -60,10 +60,47 @@
 
   const SWAPCHAIN_LINEAR_HDR_FORMATS = new Set(['rgba16float', 'rg11b10ufloat', 'rgba32float']);
   const SWAPCHAIN_SDR_BASE_FORMATS = new Set(['bgra8unorm', 'rgba8unorm']);
+  const KNOWN_SWAPCHAIN_FORMAT_TOKENS = Object.freeze(
+    new Set([
+      'bgra8unorm',
+      'rgba8unorm',
+      'bgra8unorm-srgb',
+      'rgba8unorm-srgb',
+      'rgba16float',
+      'rg11b10ufloat',
+      'rgba32float',
+      'rgb10a2unorm',
+      'rgba16unorm',
+    ])
+  );
+  const SWAPCHAIN_VIEW_FORMAT_DESCS = Object.freeze({
+    'bgra8unorm-srgb': Object.freeze({ format: 'bgra8unorm-srgb' }),
+    'rgba8unorm-srgb': Object.freeze({ format: 'rgba8unorm-srgb' }),
+  });
+  const SWAPCHAIN_VIEW_FORMAT_ARRAYS = Object.freeze({
+    'bgra8unorm-srgb': Object.freeze(['bgra8unorm-srgb']),
+    'rgba8unorm-srgb': Object.freeze(['rgba8unorm-srgb']),
+  });
+  const EMPTY_OBJ = Object.freeze({});
+
+  const ERR_WS_RE = /[\r\n\t]+/g;
+  const ERR_CTRL_RE = /[\x00-\x1F\x7F]+/g;
+  const ERR_FILE_URL_RE = /\bfile:\/\/[^\s"'`<>)\]]+/gi;
+  const ERR_UNC_PATH_RE = /\\\\[^\s\\"'`<>)\]]+\\[^\s"'`<>)\]]+/g;
+  const ERR_QUOTED_WIN_PATH_RE = /(["'`])[A-Za-z]:[\\\/][^"'`\r\n]+\1/g;
+  const ERR_WIN_PATH_RE = /\b[A-Za-z]:[\\\/][^\s"'`<>)\],;]+/g;
+  const ERR_QUOTED_UNIX_PATH_RE =
+    /(["'`])\/(?:Users|home|var|tmp|private|etc|opt|usr|Volumes|mnt|root|Library|Applications|System)\/[^"'`\r\n]+\1/gi;
+  const ERR_UNIX_PATH_RE = /(^|[\s"'`(\[=,:])\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._~+-]+/g;
+  const ERR_MULTI_WS_RE = /\s{2,}/g;
+  const BLOCK_COMPRESSED_FORMAT_RE = /^(?:bc|etc2|eac|astc)/;
 
   const BINK_ENCODER_DESC = Object.freeze({
     label: 'playgta6-wgpu-worker-bink-encoder',
   });
+
+  let _cachedSplashPixelFn = null;
+  let _splashPixelFnLookupAttempted = false;
 
   function toNonNegativeInt(value, fallback = 0) {
     if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
@@ -99,20 +136,14 @@
         : err && typeof err.message === 'string'
           ? err.message
           : String(err);
-    let msg = raw.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1F\x7F]+/g, '');
-    msg = msg.replace(/\bfile:\/\/[^\s"'`<>)\]]+/gi, '<path>');
-    msg = msg.replace(/\\\\[^\s\\"'`<>)\]]+\\[^\s"'`<>)\]]+/g, '<path>');
-    msg = msg.replace(/(["'`])[A-Za-z]:[\\\/][^"'`\r\n]+\1/g, '$1<path>$1');
-    msg = msg.replace(/\b[A-Za-z]:[\\\/][^\s"'`<>)\],;]+/g, '<path>');
-    msg = msg.replace(
-      /(["'`])\/(?:Users|home|var|tmp|private|etc|opt|usr|Volumes|mnt|root|Library|Applications|System)\/[^"'`\r\n]+\1/gi,
-      '$1<path>$1'
-    );
-    msg = msg.replace(
-      /(^|[\s"'`(\[=,:])\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._~+-]+/g,
-      '$1<path>'
-    );
-    msg = msg.replace(/\s{2,}/g, ' ').trim();
+    let msg = raw.replace(ERR_WS_RE, ' ').replace(ERR_CTRL_RE, '');
+    msg = msg.replace(ERR_FILE_URL_RE, '<path>');
+    msg = msg.replace(ERR_UNC_PATH_RE, '<path>');
+    msg = msg.replace(ERR_QUOTED_WIN_PATH_RE, '$1<path>$1');
+    msg = msg.replace(ERR_WIN_PATH_RE, '<path>');
+    msg = msg.replace(ERR_QUOTED_UNIX_PATH_RE, '$1<path>$1');
+    msg = msg.replace(ERR_UNIX_PATH_RE, '$1<path>');
+    msg = msg.replace(ERR_MULTI_WS_RE, ' ').trim();
     if (msg.length > 512) {
       msg = `${msg.slice(0, 509)}...`;
     }
@@ -178,6 +209,9 @@
   function sanitizeSwapchainFormatToken(raw) {
     if (typeof raw !== 'string') {
       return null;
+    }
+    if (KNOWN_SWAPCHAIN_FORMAT_TOKENS.has(raw)) {
+      return raw;
     }
     const token = raw.trim().toLowerCase();
     if (token.length === 0 || !SWAPCHAIN_FORMAT_TOKEN_RE.test(token)) {
@@ -292,7 +326,9 @@
     const srgbSibling =
       !explicitViews && typeof cfg.format === 'string' ? SWAPCHAIN_BASE_TO_SRGB[cfg.format] : null;
     if (explicitViews || srgbSibling) {
-      const withViews = explicitViews ? cfg : { ...cfg, viewFormats: [srgbSibling] };
+      const withViews = explicitViews
+        ? cfg
+        : { ...cfg, viewFormats: SWAPCHAIN_VIEW_FORMAT_ARRAYS[srgbSibling] || [srgbSibling] };
       try {
         const res = configureCanvasContextWithCopySrc(ctx, withViews);
         return { ...res, viewFormatsApplied: true };
@@ -415,7 +451,7 @@
         merged.loadOp = norm;
       }
     }
-    return Object.keys(merged).length > 0 ? merged : null;
+    return merged;
   }
 
   function resolveHasVisibleNonBlackPixelsFn() {
@@ -426,11 +462,16 @@
     ) {
       return globalThis.PlayGta6SplashFrameBridge.hasVisibleNonBlackPixels;
     }
+    if (_splashPixelFnLookupAttempted) {
+      return _cachedSplashPixelFn;
+    }
+    _splashPixelFnLookupAttempted = true;
     if (typeof require === 'function') {
       try {
         const mod = require('./splash_frame_bridge.js');
         if (mod && typeof mod.hasVisibleNonBlackPixels === 'function') {
-          return mod.hasVisibleNonBlackPixels;
+          _cachedSplashPixelFn = mod.hasVisibleNonBlackPixels;
+          return _cachedSplashPixelFn;
         }
       } catch (_) {
         // Optional helper unavailable.
@@ -447,7 +488,8 @@
         globalThis.PlayGta6SplashFrameBridge &&
         typeof globalThis.PlayGta6SplashFrameBridge.hasVisibleNonBlackPixels === 'function'
       ) {
-        return globalThis.PlayGta6SplashFrameBridge.hasVisibleNonBlackPixels;
+        _cachedSplashPixelFn = globalThis.PlayGta6SplashFrameBridge.hasVisibleNonBlackPixels;
+        return _cachedSplashPixelFn;
       }
     }
     return null;
@@ -589,15 +631,19 @@
   }
 
   function textureFormatBlockHeight(format) {
-    return typeof format === 'string' && /^(bc|etc2|eac|astc)/.test(format) ? 4 : 1;
+    return typeof format === 'string' && BLOCK_COMPRESSED_FORMAT_RE.test(format) ? 4 : 1;
   }
 
   /**
    * W121: sanitized swapchain format and W112 offscreen blit-fallback counters.
+   * Pass an optional pre-allocated `out` object for zero-allocation 60 Hz telemetry ticks.
    *
+   * @param {object | null | undefined} processor
+   * @param {object | null | undefined} [stats]
+   * @param {object | null} [out]
    * @returns {{ swapchainFormat: string | null, canvasFormat: string | null, usesBlitFallback: boolean, blitCount: number }}
    */
-  function resolveSwapchainTelemetry(processor, stats) {
+  function resolveSwapchainTelemetry(processor, stats, out = null) {
     let raw = null;
     try {
       const swap =
@@ -619,7 +665,7 @@
         raw = stats.swapchain;
       }
     }
-    const src = raw && typeof raw === 'object' ? raw : {};
+    const src = raw && typeof raw === 'object' ? raw : EMPTY_OBJ;
     const swapchainFormat = sanitizeSwapchainFormatToken(
       (processor && processor._swapchainViewFormat && processor._streamSwapchainFormat) ||
         src.swapchainFormat ||
@@ -647,6 +693,13 @@
         : stats && stats.blitCount,
       0
     );
+    if (out && typeof out === 'object') {
+      out.swapchainFormat = swapchainFormat;
+      out.canvasFormat = canvasFormat;
+      out.usesBlitFallback = usesBlitFallback;
+      out.blitCount = blitCount;
+      return out;
+    }
     return {
       swapchainFormat,
       canvasFormat,
@@ -728,6 +781,13 @@
       };
       this._splashTargetSizeScratch = { width: 1280, height: 720 };
       this._binkDirectPresentOptsScratch = {};
+      this._viewFormatDescScratch = { format: '' };
+      this._probeOptsScratch = {
+        minVisibleLuma: SWAPCHAIN_PROBE_DEFAULT_LUMA_THRESHOLD,
+        minVisiblePixels: 4,
+        earlyExit: false,
+        out: this._lumaProbeScratch,
+      };
       this._swapchainProbeBuffer = null;
       this._swapchainProbeBufferDevice = null;
       this._swapchainProbeSupported = null;
@@ -970,12 +1030,22 @@
           typeof activeSwapchain.getRenderTargetView === 'function'
       );
       const canvasTexture = ctx.getCurrentTexture();
-      const canvasView =
-        canvasTexture && typeof canvasTexture.createView === 'function'
-          ? host._swapchainViewFormat && !useSwapchainBlitFallback
-            ? canvasTexture.createView({ format: host._swapchainViewFormat })
-            : canvasTexture.createView()
-          : canvasTexture;
+      let canvasView;
+      if (canvasTexture && typeof canvasTexture.createView === 'function') {
+        const viewFmt = host._swapchainViewFormat;
+        if (viewFmt && !useSwapchainBlitFallback) {
+          let viewDesc = SWAPCHAIN_VIEW_FORMAT_DESCS[viewFmt];
+          if (viewDesc === undefined) {
+            this._viewFormatDescScratch.format = viewFmt;
+            viewDesc = this._viewFormatDescScratch;
+          }
+          canvasView = canvasTexture.createView(viewDesc);
+        } else {
+          canvasView = canvasTexture.createView();
+        }
+      } else {
+        canvasView = canvasTexture;
+      }
       let swapchainTexture;
       let swapchainView;
       if (useSwapchainBlitFallback) {
@@ -1828,7 +1898,7 @@
             const rawPlanes =
               framePayload.planes && typeof framePayload.planes === 'object'
                 ? framePayload.planes
-                : {};
+                : EMPTY_OBJ;
             let planes;
             if (format === 'rgba8') {
               planes = {
@@ -2077,7 +2147,7 @@
 
         const format = normalizeSplashPixelFormat(framePayload.format, framePayload);
         const rawPlanes =
-          framePayload.planes && typeof framePayload.planes === 'object' ? framePayload.planes : {};
+          framePayload.planes && typeof framePayload.planes === 'object' ? framePayload.planes : EMPTY_OBJ;
         const width =
           framePayload.width !== undefined
             ? framePayload.width
@@ -2888,11 +2958,9 @@
       const { buffer, texWidth, texHeight } = probeCap;
       const stripWidth = Math.max(1, Math.min(SWAPCHAIN_PROBE_STRIP_MAX_WIDTH, texWidth));
       const maxOriginX = Math.max(0, texWidth - stripWidth);
-      const probeSummary = {
-        realPackDrawsThisFrame: summary ? summary.realPackDrawsThisFrame : 0,
-        fallbackDrawsThisFrame: summary ? summary.fallbackDrawsThisFrame : 0,
-        drawsThisFrame: summary ? summary.drawsThisFrame : 0,
-      };
+      const realPackDrawsThisFrame = summary ? summary.realPackDrawsThisFrame : 0;
+      const fallbackDrawsThisFrame = summary ? summary.fallbackDrawsThisFrame : 0;
+      const drawsThisFrame = summary ? summary.drawsThisFrame : 0;
       const copyOrigin = target._probeCopyOriginScratch || this._probeCopyOriginScratch;
       const copySrc = target._probeCopySrcScratch || this._probeCopySrcScratch;
       const copyDst = target._probeCopyDstScratch || this._probeCopyDstScratch;
@@ -2918,9 +2986,13 @@
           encoder.copyTextureToBuffer(copySrc, copyDst, copySize);
         }
       } catch (err) {
-        this.recordSwapchainProbeError(target, 'copyTextureToBuffer', err, probeSummary, {
-          allowImmediateFallback: false,
-        });
+        this.recordSwapchainProbeError(
+          target,
+          'copyTextureToBuffer',
+          err,
+          { realPackDrawsThisFrame, fallbackDrawsThisFrame, drawsThisFrame },
+          { allowImmediateFallback: false }
+        );
         return null;
       } finally {
         copySrc.texture = null;
@@ -2931,9 +3003,9 @@
         stripWidth,
         stripCount: SWAPCHAIN_PROBE_STRIPS.length,
         startMs,
-        realPackDrawsThisFrame: probeSummary.realPackDrawsThisFrame,
-        fallbackDrawsThisFrame: probeSummary.fallbackDrawsThisFrame,
-        drawsThisFrame: probeSummary.drawsThisFrame,
+        realPackDrawsThisFrame,
+        fallbackDrawsThisFrame,
+        drawsThisFrame,
       };
     }
 
@@ -3183,28 +3255,44 @@
       return true;
     }
 
-    getStats() {
-      return {
-        destroyed: this._destroyed,
-        configured: this._configured,
-        copySrcEnabled: this._copySrcEnabled,
-        width: this._viewportWidth,
-        height: this._viewportHeight,
-        format: this.format,
-        streamFormat: this._streamSwapchainFormat,
-        viewFormat: this._swapchainViewFormat,
-        alphaMode: this._alphaMode,
-        toneMapMode: this._activeToneMapMode,
-        exposure: this._swapchainExposure,
-        applySrgbEncode: this._activeApplySrgbEncode,
-        hdrMode: this._swapchainHdrMode,
-        usesBlitFallback: Boolean(this._swapchain && this._swapchain.usesBlitFallback === true),
-        resizeCount: this._resizeCount,
-        blitCount: this._blitCount,
-        probeCount: this._swapchainProbeCount,
-        probeInFlight: this._swapchainProbeInFlight,
-        probeErrorCount: this._swapchainProbeErrorCount,
-      };
+    getStats(out = null) {
+      const target = out && typeof out === 'object' ? out : {};
+      target.destroyed = this._destroyed;
+      target.configured = this._configured;
+      target.copySrcEnabled = this._copySrcEnabled;
+      target.width = this._viewportWidth;
+      target.height = this._viewportHeight;
+      target.format = this.format;
+      target.streamFormat = this._streamSwapchainFormat;
+      target.viewFormat = this._swapchainViewFormat;
+      target.alphaMode = this._alphaMode;
+      target.toneMapMode = this._activeToneMapMode;
+      target.exposure = this._swapchainExposure;
+      target.applySrgbEncode = this._activeApplySrgbEncode;
+      target.hdrMode = this._swapchainHdrMode;
+      target.usesBlitFallback = Boolean(this._swapchain && this._swapchain.usesBlitFallback === true);
+      target.resizeCount = this._resizeCount;
+      target.blitCount = this._blitCount;
+      target.probeCount = this._swapchainProbeCount;
+      target.probeInFlight = this._swapchainProbeInFlight;
+      target.probeErrorCount = this._swapchainProbeErrorCount;
+      return target;
+    }
+
+    _clearScratchGpuRefs(target) {
+      if (target._probeCopySrcScratch) {
+        target._probeCopySrcScratch.texture = null;
+      }
+      if (target._probeCopyDstScratch) {
+        target._probeCopyDstScratch.buffer = null;
+      }
+      if (target === this) {
+        this._probeCopySrcScratch.texture = null;
+        this._probeCopyDstScratch.buffer = null;
+        this._binkDirectPresentOptsScratch.loadOp = undefined;
+        this._binkDirectPresentOptsScratch.clearColor = undefined;
+        this._binkDirectPresentOptsScratch.opacity = undefined;
+      }
     }
 
     /**
@@ -3218,29 +3306,45 @@
       target._swapchainProbeConsecutiveErrors = 0;
       target._swapchainProbeFallbackWarned = false;
       this.destroyPendingReadbacks(target, safeDestroy);
+      this._clearScratchGpuRefs(target);
       if (target === this) {
         this._configured = false;
+        this._copySrcEnabled = false;
       }
     }
 
     /**
-     * Idempotently destroy all owned probe, readback, and swapchain surface resources.
+     * Reset surface device-bound state cleanly for re-initialization / device-lost recovery
+     * without permanently destroying the controller.
+     */
+    reset(host = null, safeDestroy = defaultSafeDestroy) {
+      this.resetForDeviceLoss(host, safeDestroy);
+    }
+
+    /**
+     * Idempotently destroy all owned probe, readback, and swapchain surface resources,
+     * leaving zero retained GPU object references.
      */
     destroy(host = null, safeDestroy = defaultSafeDestroy) {
       const target = host || this;
       const destroyFn = typeof safeDestroy === 'function' ? safeDestroy : defaultSafeDestroy;
       this.destroySwapchainProbeBuffer(target);
       this.destroyPendingReadbacks(target, destroyFn);
+      this._clearScratchGpuRefs(target);
       if (target === this) {
         if (this._destroyed) {
           return;
         }
         this._destroyed = true;
+        this._configured = false;
+        this._copySrcEnabled = false;
         if (this._swapchain && this._ownsSwapchain) {
           destroyFn(this._swapchain);
         }
         this._swapchain = null;
         this._ownsSwapchain = false;
+        this._displayBounds = null;
+        this._probeOptsScratch.out = null;
         this.device = null;
         this.ctx = null;
         this.canvas = null;
@@ -3267,6 +3371,7 @@
     SWAPCHAIN_BASE_TO_SRGB,
     SWAPCHAIN_LINEAR_HDR_FORMATS,
     SWAPCHAIN_SDR_BASE_FORMATS,
+    SWAPCHAIN_VIEW_FORMAT_DESCS,
     BINK_ENCODER_DESC,
     READBACK_BUFFER_BYTES,
     READBACK_TEXTURE_BYTES,

@@ -7,8 +7,8 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
-#include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -59,20 +59,33 @@ Query query_from_entry(const UserdataEntry& e) {
     return q;
 }
 
-// Thread-safe read-only HTTPFS stat cache keyed by normalized game-data path and tagged with
-// httpfs_client_generation(). Caches both positive existence (with optional size once queried) and
-// negative probes (e.g. ERROR_FILE_NOT_FOUND) to avoid redundant CreateFileA + CloseHandle HTTPFS
-// roundtrips on repeated attribute/find queries.
+// Thread-safe bounded read-only HTTPFS stat cache keyed by normalized game-data path and tagged
+// with httpfs_client_generation(). Caches both positive existence (with optional size once queried)
+// and negative probes (e.g. ERROR_FILE_NOT_FOUND) to avoid redundant CreateFileA + CloseHandle
+// HTTPFS roundtrips on repeated attribute/find/wstat64 queries.
 struct GameFileStatEntry {
     uint32_t err = ERROR_FILE_NOT_FOUND;
     bool has_size = false;
     uint64_t size = 0;
 };
 
+struct StatKeyHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+};
+
+struct StatKeyEq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+};
+
 struct GameFileStatCache {
-    std::shared_mutex mutex;
+    static constexpr size_t kMaxEntries = 16384;
+    compat_detail::AtomicRwLock lock;
     uint64_t generation = 0;
-    std::unordered_map<std::string, GameFileStatEntry> entries;
+    std::unordered_map<std::string, GameFileStatEntry, StatKeyHash, StatKeyEq> entries;
 };
 
 GameFileStatCache& game_file_stat_cache() {
@@ -80,28 +93,40 @@ GameFileStatCache& game_file_stat_cache() {
     return cache;
 }
 
+Handle open_game_file_sv(std::string_view key) {
+    char stack_buf[512];
+    if (key.size() < sizeof(stack_buf)) {
+        std::memcpy(stack_buf, key.data(), key.size());
+        stack_buf[key.size()] = '\0';
+        return CreateFileA(stack_buf, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, kNullHandle);
+    }
+    std::string owned(key);
+    return CreateFileA(owned.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                       FILE_ATTRIBUTE_NORMAL, kNullHandle);
+}
+
 // Probes a read-only game-data file through the file backend (CreateFileA, plus GetFileSizeEx when
-// `size` is non-null), keeping the caller's last error intact. Returns ERROR_SUCCESS or the open
-// error. Callers that only need existence/attributes pass null: on HTTPFS the size probe is a
-// series of range reads, far more than the open.
-uint32_t probe_game_file(const std::string& key, uint64_t* size) {
+// `size` is non-null), keeping the caller's last error intact on cache hits. Returns ERROR_SUCCESS
+// or the open error. Callers that only need existence/attributes pass null: on HTTPFS the size
+// probe is a series of range reads, far more than the open.
+uint32_t probe_game_file_impl(std::string_view key, uint64_t* size) {
     const uint64_t gen = httpfs_client_generation();
     const bool stable_client = (gen & 1u) == 0u && get_httpfs_client() != nullptr;
     if (!stable_client) {
         auto& cache = game_file_stat_cache();
         if ((gen & 1u) == 0u) {
-            std::shared_lock<std::shared_mutex> rlock(cache.mutex);
+            compat_detail::SharedRwGuard rlock(cache.lock);
             if (cache.generation != gen && !cache.entries.empty()) {
                 rlock.unlock();
-                std::unique_lock<std::shared_mutex> wlock(cache.mutex);
+                compat_detail::UniqueRwGuard wlock(cache.lock);
                 if (cache.generation != gen) {
                     cache.entries.clear();
                     cache.generation = gen;
                 }
             }
         }
-        const Handle h = CreateFileA(key.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, kNullHandle);
+        const Handle h = open_game_file_sv(key);
         if (h == INVALID_HANDLE_VALUE) {
             const uint32_t err = GetLastError();
             return err == ERROR_SUCCESS ? ERROR_FILE_NOT_FOUND : err;
@@ -120,7 +145,7 @@ uint32_t probe_game_file(const std::string& key, uint64_t* size) {
     auto& cache = game_file_stat_cache();
     bool need_clear = false;
     {
-        std::shared_lock<std::shared_mutex> rlock(cache.mutex);
+        compat_detail::SharedRwGuard rlock(cache.lock);
         if (cache.generation != gen) {
             need_clear = true;
         } else {
@@ -140,7 +165,7 @@ uint32_t probe_game_file(const std::string& key, uint64_t* size) {
         }
     }
     if (need_clear) {
-        std::unique_lock<std::shared_mutex> wlock(cache.mutex);
+        compat_detail::UniqueRwGuard wlock(cache.lock);
         if (cache.generation != gen) {
             cache.entries.clear();
             cache.generation = gen;
@@ -170,8 +195,7 @@ uint32_t probe_game_file(const std::string& key, uint64_t* size) {
     }
 
     if (!stat_resolved) {
-        const Handle h = CreateFileA(key.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, kNullHandle);
+        const Handle h = open_game_file_sv(key);
         if (h == INVALID_HANDLE_VALUE) {
             const uint32_t err = GetLastError();
             entry.err = err == ERROR_SUCCESS ? ERROR_FILE_NOT_FOUND : err;
@@ -195,14 +219,17 @@ uint32_t probe_game_file(const std::string& key, uint64_t* size) {
     }
 
     if (httpfs_client_generation() == gen) {
-        std::unique_lock<std::shared_mutex> wlock(cache.mutex);
+        compat_detail::UniqueRwGuard wlock(cache.lock);
         if (cache.generation != gen) {
             cache.entries.clear();
             cache.generation = gen;
         }
         auto it = cache.entries.find(key);
         if (it == cache.entries.end()) {
-            cache.entries.emplace(key, entry);
+            if (cache.entries.size() >= GameFileStatCache::kMaxEntries) {
+                cache.entries.clear();
+            }
+            cache.entries.emplace(std::string(key), entry);
         } else if (entry.err != ERROR_SUCCESS) {
             it->second = entry;
         } else {
@@ -235,7 +262,7 @@ uint32_t query_resolved(const ResolvedPath& rp, Query* q, bool need_size = true)
         return ERROR_SUCCESS;
     }
     uint64_t size = 0;
-    const uint32_t err = probe_game_file(rp.key, need_size ? &size : nullptr);
+    const uint32_t err = probe_game_file_impl(rp.key, need_size ? &size : nullptr);
     if (err != ERROR_SUCCESS) {
         return err;
     }
@@ -790,7 +817,25 @@ uint32_t resolve_path(const char16_t* path, ResolvedPath* out) {
     if (path == nullptr) {
         return ERROR_INVALID_PARAMETER;
     }
+    char stack_buf[512];
+    size_t len = 0;
+    bool ascii = true;
+    while (path[len] != 0) {
+        if (path[len] >= 0x80 || len >= sizeof(stack_buf)) {
+            ascii = false;
+            break;
+        }
+        stack_buf[len] = static_cast<char>(path[len]);
+        ++len;
+    }
+    if (ascii) {
+        return resolve_path_utf8(std::string_view(stack_buf, len), out);
+    }
     return resolve_path_utf8(utf16_to_utf8(path), out);
+}
+
+uint32_t probe_game_file(std::string_view key, uint64_t* size) {
+    return probe_game_file_impl(key, size);
 }
 
 }  // namespace playgta6::os::win32::compat_detail

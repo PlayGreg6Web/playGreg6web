@@ -1999,6 +1999,189 @@ static void test_virtual_flags_access_masks_and_overlapped_iocp_bit() {
     CHECK(CloseHandle(gate));
 }
 
+static void test_perf_hotpaths_and_concurrency() {
+    // 1. SWAR 8-byte ASCII + non-ASCII boundary matrix for MultiByteToWideChar & WideCharToMultiByte.
+    for (size_t len = 1; len <= 35; ++len) {
+        std::string ascii(len, '\0');
+        std::u16string expected_w(len, u'\0');
+        for (size_t i = 0; i < len; ++i) {
+            const char ch = static_cast<char>('A' + (i % 26));
+            ascii[i] = ch;
+            expected_w[i] = static_cast<char16_t>(static_cast<uint8_t>(ch));
+        }
+
+        // Exact size query & conversion (explicit length and NUL-terminated).
+        CHECK(mb2wc(CP_UTF8, 0, ascii, static_cast<int32_t>(len), nullptr, 0) == static_cast<int32_t>(len));
+        CHECK(mb2wc(CP_UTF8, 0, ascii, -1, nullptr, 0) == static_cast<int32_t>(len + 1));
+        std::u16string got_w;
+        CHECK(mb2wc(CP_UTF8, MB_ERR_INVALID_CHARS, ascii, static_cast<int32_t>(len), &got_w,
+                    static_cast<int32_t>(len)) == static_cast<int32_t>(len));
+        CHECK(got_w == expected_w);
+        // 1-short buffer fails with ERROR_INSUFFICIENT_BUFFER.
+        if (len > 1) {
+            CHECK(mb2wc(CP_UTF8, 0, ascii, static_cast<int32_t>(len), &got_w,
+                        static_cast<int32_t>(len - 1)) == 0);
+            CHECK(GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        }
+
+        // WideCharToMultiByte ASCII fast path + 1-short buffer failure.
+        std::string got_s;
+        CHECK(wc2mb(CP_UTF8, 0, expected_w, static_cast<int32_t>(len), nullptr, 0) ==
+              static_cast<int32_t>(len));
+        CHECK(wc2mb(CP_UTF8, WC_ERR_INVALID_CHARS, expected_w, static_cast<int32_t>(len), &got_s,
+                    static_cast<int32_t>(len)) == static_cast<int32_t>(len));
+        CHECK(got_s == ascii);
+        if (len > 1) {
+            CHECK(wc2mb(CP_UTF8, 0, expected_w, static_cast<int32_t>(len), &got_s,
+                        static_cast<int32_t>(len - 1)) == 0);
+            CHECK(GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        }
+
+        // Inject a non-ASCII UTF-8 sequence at every byte offset across the SWAR chunk boundaries.
+        for (size_t pos = 0; pos < len; pos += (len > 17 ? 5 : 1)) {
+            std::string mixed = ascii.substr(0, pos) + "\xC3\xA9" + ascii.substr(pos);
+            std::u16string exp = expected_w.substr(0, pos) + u"\u00E9" + expected_w.substr(pos);
+            CHECK(mb2wc(CP_UTF8, MB_ERR_INVALID_CHARS, mixed, static_cast<int32_t>(mixed.size()),
+                        &got_w) == static_cast<int32_t>(exp.size()));
+            CHECK(got_w == exp);
+            CHECK(wc2mb(CP_UTF8, WC_ERR_INVALID_CHARS, exp, static_cast<int32_t>(exp.size()),
+                        &got_s) == static_cast<int32_t>(mixed.size()));
+            CHECK(got_s == mixed);
+        }
+    }
+
+    // Strict CP_USASCII: invalid byte must return ERROR_NO_UNICODE_TRANSLATION even if dst is short.
+    {
+        char16_t tiny[1]{};
+        CHECK(pg6_win32_multi_byte_to_wide_char(CP_USASCII, MB_ERR_INVALID_CHARS, "ab\xE9", 3,
+                                                tiny, 1) == 0);
+        CHECK(GetLastError() == ERROR_NO_UNICODE_TRANSLATION);
+    }
+
+    // 2. Concurrent Registry AtomicRwLock readers + writer stress.
+    {
+        registry_clear();
+        const uint32_t v0 = 0xCAFEBABEu;
+        registry_set_value("HKLM\\Software\\PerfTest\\Sub", u"StaticVal", REG_DWORD, &v0, 4);
+        Pg6Handle hkey = 0;
+        CHECK(pg6_win32_reg_open_key_w(HKEY_LOCAL_MACHINE, u"SOFTWARE\\PERFTEST\\SUB", &hkey) == 0);
+
+        std::atomic<bool> stop{false};
+        std::atomic<int> errors{0};
+        std::vector<std::thread> readers;
+        for (int t = 0; t < 6; ++t) {
+            readers.emplace_back([&]() {
+                while (!stop.load(std::memory_order_acquire)) {
+                    uint32_t type = 0;
+                    uint32_t got = 0;
+                    uint32_t sz = sizeof(got);
+                    const uint32_t rc = pg6_win32_reg_query_value_ex_w(
+                        hkey, u"staticval", nullptr, &type, reinterpret_cast<uint8_t*>(&got), &sz);
+                    if (rc != 0 || type != REG_DWORD || sz != 4 || got != v0) {
+                        errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    Pg6Handle tmp = 0;
+                    if (pg6_win32_reg_open_key_w(HKEY_LOCAL_MACHINE, u"Software\\PerfTest\\Sub", &tmp) == 0) {
+                        pg6_win32_reg_close_key(tmp);
+                    } else {
+                        errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (uint32_t i = 0; i < 60; ++i) {
+            const std::u16string vname = u"Dyn" + std::u16string(1, static_cast<char16_t>(u'A' + (i % 26)));
+            registry_set_value("HKLM\\Software\\PerfTest\\Sub", vname.c_str(), REG_DWORD, &i, 4);
+        }
+        stop.store(true, std::memory_order_release);
+        for (auto& r : readers) {
+            r.join();
+        }
+        CHECK(errors.load() == 0);
+        CHECK(pg6_win32_reg_close_key(hkey) == 0);
+        registry_clear();
+    }
+
+    // 3. Concurrent GameFileStatCache (AtomicRwLock) reader + invalidation stress.
+    {
+        using playgta6::os::HttpfsMailbox;
+        using playgta6::os::HttpfsMailboxClient;
+        using playgta6::os::HttpfsOp;
+        using playgta6::os::HttpfsStatus;
+
+        HttpfsMailbox mb{};
+        HttpfsMailboxClient::init_mailbox(mb);
+        constexpr uint64_t kSz = 987654321ull;
+        HttpfsMailboxClient client(&mb, [&](HttpfsMailbox& m) {
+            if (m.op == static_cast<uint32_t>(HttpfsOp::Stat)) {
+                const std::string p(reinterpret_cast<const char*>(m.payload),
+                                    static_cast<size_t>(m.length));
+                if (p == "data/concurrent.rpf") {
+                    HttpfsMailboxClient::complete_response(m, static_cast<int64_t>(kSz));
+                } else {
+                    HttpfsMailboxClient::complete_response(m, -2, HttpfsStatus::Error);
+                }
+            } else {
+                HttpfsMailboxClient::complete_response(m, -38, HttpfsStatus::Error);
+            }
+        });
+        set_httpfs_client(&client);
+
+        std::atomic<int> errors{0};
+        std::vector<std::thread> readers;
+        for (int t = 0; t < 6; ++t) {
+            readers.emplace_back([&]() {
+                for (int i = 0; i < 150; ++i) {
+                    Pg6Win32FileAttributeData ad{};
+                    if (pg6_win32_get_file_attributes_ex_w(u"G:\\data\\concurrent.rpf", 0, &ad) != 1 ||
+                        ((static_cast<uint64_t>(ad.file_size_high) << 32) | ad.file_size_low) != kSz) {
+                        errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (pg6_win32_get_file_attributes_w(u"G:\\data\\nope_conc.rpf") != kInvalidAttrs) {
+                        errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto& r : readers) {
+            r.join();
+        }
+        CHECK(errors.load() == 0);
+        set_httpfs_client(nullptr);
+    }
+
+    // 4. CoCreateInstance repeat dedupe (GuidKey) + PeekMessageA lock-free empty fast path.
+    {
+        Pg6Guid clsid{0xAABBCCDD, 0x1122, 0x3344, {9, 8, 7, 6, 5, 4, 3, 2}};
+        std::atomic<int> errors{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&]() {
+                for (int i = 0; i < 50; ++i) {
+                    void* out = reinterpret_cast<void*>(0x1);
+                    if (pg6_win32_co_create_instance(&clsid, nullptr, 1, &clsid, &out) != REGDB_E_CLASSNOTREG ||
+                        out != nullptr) {
+                        errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) {
+            th.join();
+        }
+        CHECK(errors.load() == 0);
+
+        reset_window_state();
+        Pg6Msg msg{};
+        CHECK(pg6_win32_peek_message_a(&msg, 0, 0, 0, PM_REMOVE) == 0);
+        CHECK(post_window_message(0, 0x0401, 11, 22));
+        CHECK(pg6_win32_peek_message_a(&msg, 0, 0, 0, 0) == 1 && msg.message == 0x0401 && msg.wparam == 11);
+        CHECK(pg6_win32_peek_message_a(&msg, 0, 0, 0, PM_REMOVE) == 1 && msg.lparam == 22);
+        CHECK(pg6_win32_peek_message_a(&msg, 0, 0, 0, PM_REMOVE) == 0);
+        reset_window_state();
+    }
+}
+
 int main() {
     test_stall_compensation();
     test_httpfs_size_cache();
@@ -2021,6 +2204,7 @@ int main() {
     test_registry();
     test_bcrypt();
     test_windows();
+    test_perf_hotpaths_and_concurrency();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_win32_compat failed with %d failure(s)\n", g_failures);
