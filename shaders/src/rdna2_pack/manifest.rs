@@ -791,6 +791,7 @@ pub(super) fn translate_manifest_stage(
         preserve_fragment_interpolation: options.translate.preserve_fragment_interpolation,
         fssm_meta,
         wave_emul_mode: options.translate.wave_emul_mode,
+        strict_barrier_uniformity: options.translate.strict_barrier_uniformity,
         ps_mrt_types,
         extra_vs_output_params: vs_extra_params,
     };

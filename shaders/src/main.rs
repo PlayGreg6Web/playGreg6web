@@ -96,6 +96,7 @@ enum Command {
         pack_version: PackVersion,
         wave_mode: WaveEmulMode,
         best_effort: bool,
+        strict_barriers: bool,
         max_wgsl_bytes: Option<usize>,
         max_pack_bytes: Option<u64>,
         budget_order: BudgetOrder,
@@ -125,7 +126,7 @@ fn print_usage() {
         "  playgta6-shaders translate-rdna2 <file> [--out <file.wgsl>] [--stage auto|vertex|pixel|compute|mesh] [--wave-mode lds|subgroups] [--json]"
     );
     eprintln!(
-        "  playgta6-shaders pack-rdna2 [<input-dir>] [--manifest <manifest.json>] --out <out.wgsl.pack> [--pack-version auto|1|2] [--wave-mode lds|subgroups] [--best-effort] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--jobs <N>] [--json]"
+        "  playgta6-shaders pack-rdna2 [<input-dir>] [--manifest <manifest.json>] --out <out.wgsl.pack> [--pack-version auto|1|2] [--wave-mode lds|subgroups] [--best-effort] [--strict-barriers] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--jobs <N>] [--json]"
     );
     eprintln!();
     eprintln!(
@@ -486,6 +487,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             let mut pack_version = PackVersion::Auto;
             let mut wave_mode = WaveEmulMode::WorkgroupLds;
             let mut best_effort = false;
+            let mut strict_barriers = false;
             let mut max_wgsl_bytes: Option<usize> = None;
             let mut max_pack_bytes: Option<u64> = None;
             let mut budget_order = BudgetOrder::HashOrder;
@@ -528,6 +530,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                         wave_mode = WaveEmulMode::parse_str(val)?;
                     }
                     "--best-effort" => best_effort = true,
+                    "--strict-barriers" => strict_barriers = true,
                     "--max-wgsl-bytes" => {
                         i += 1;
                         let val = args
@@ -598,7 +601,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
 
             if input_dir.is_none() && manifest_path.is_none() {
                 return Err(
-                    "pack-rdna2 requires <input-dir> and/or --manifest <manifest.json> --out <out.wgsl.pack> [--pack-version auto|1|2] [--best-effort] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--jobs <N>] [--json]"
+                    "pack-rdna2 requires <input-dir> and/or --manifest <manifest.json> --out <out.wgsl.pack> [--pack-version auto|1|2] [--best-effort] [--strict-barriers] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--jobs <N>] [--json]"
                         .to_string(),
                 );
             }
@@ -613,6 +616,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 pack_version,
                 wave_mode,
                 best_effort,
+                strict_barriers,
                 max_wgsl_bytes,
                 max_pack_bytes,
                 budget_order,
@@ -1517,6 +1521,7 @@ fn main() -> ExitCode {
             pack_version,
             wave_mode,
             best_effort,
+            strict_barriers,
             max_wgsl_bytes,
             max_pack_bytes,
             budget_order,
@@ -1542,6 +1547,7 @@ fn main() -> ExitCode {
                 ..Rdna2PackOptions::default()
             };
             options.translate.wave_emul_mode = wave_mode;
+            options.translate.strict_barrier_uniformity = strict_barriers;
             match run_pack_rdna2(
                 input_dir.as_deref(),
                 manifest_path.as_deref(),
@@ -2362,6 +2368,7 @@ mod tests {
                 pack_version: PackVersion::Auto,
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
+                strict_barriers: false,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
@@ -2387,6 +2394,7 @@ mod tests {
                 pack_version: PackVersion::Auto,
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
+                strict_barriers: false,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
@@ -2428,6 +2436,7 @@ mod tests {
                 pack_version: PackVersion::V2,
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: true,
+                strict_barriers: false,
                 max_wgsl_bytes: Some(262_144),
                 max_pack_bytes: Some(536_870_912),
                 budget_order: BudgetOrder::SmallestFirst,
@@ -2457,6 +2466,7 @@ mod tests {
                 pack_version: PackVersion::Auto,
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
+                strict_barriers: false,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::ManifestOrder,
@@ -2484,6 +2494,7 @@ mod tests {
                 pack_version: PackVersion::Auto,
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
+                strict_barriers: false,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
@@ -2512,6 +2523,7 @@ mod tests {
                 pack_version: PackVersion::Auto,
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
+                strict_barriers: false,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
@@ -2539,6 +2551,7 @@ mod tests {
                 pack_version: PackVersion::Auto,
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
+                strict_barriers: false,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
@@ -2567,6 +2580,7 @@ mod tests {
                 pack_version: PackVersion::Auto,
                 wave_mode: WaveEmulMode::WorkgroupLds,
                 best_effort: false,
+                strict_barriers: false,
                 max_wgsl_bytes: None,
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
@@ -3157,6 +3171,7 @@ mod tests {
             pack_version,
             wave_mode: _,
             best_effort,
+            strict_barriers: _,
             max_wgsl_bytes,
             max_pack_bytes,
             budget_order,
@@ -3350,6 +3365,7 @@ mod tests {
             pack_version,
             wave_mode: _,
             best_effort,
+            strict_barriers: _,
             max_wgsl_bytes,
             max_pack_bytes,
             budget_order,
@@ -3468,6 +3484,7 @@ mod tests {
                 pack_version,
                 wave_mode: _,
                 best_effort,
+                strict_barriers: _,
                 max_wgsl_bytes,
                 max_pack_bytes,
                 budget_order,
@@ -3567,6 +3584,7 @@ mod tests {
             pack_version,
             wave_mode: _,
             best_effort,
+            strict_barriers: _,
             max_wgsl_bytes,
             max_pack_bytes,
             budget_order,
@@ -3693,6 +3711,7 @@ mod tests {
             pack_version,
             wave_mode: _,
             best_effort,
+            strict_barriers: _,
             max_wgsl_bytes,
             max_pack_bytes,
             budget_order,
@@ -3846,6 +3865,7 @@ mod tests {
             pack_version,
             wave_mode: _,
             best_effort,
+            strict_barriers: _,
             max_wgsl_bytes,
             max_pack_bytes,
             budget_order,

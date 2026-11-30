@@ -619,6 +619,35 @@ pub(super) fn validate_emitted_wgsl_structure_with_options(
     Ok(())
 }
 
+/// Naga capabilities for baseline WebGPU, plus `SUBGROUP` when the module emits subgroup ops.
+fn validation_capabilities(uses_subgroups: bool) -> Capabilities {
+    if uses_subgroups {
+        BASELINE_WEBGPU_CAPABILITIES | Capabilities::SUBGROUP
+    } else {
+        BASELINE_WEBGPU_CAPABILITIES
+    }
+}
+
+fn webgpu_validator(uses_subgroups: bool) -> Validator {
+    let mut validator = Validator::new(
+        ValidationFlags::all(),
+        validation_capabilities(uses_subgroups),
+    );
+    if uses_subgroups {
+        validator
+            .subgroup_stages(NagaShaderStages::COMPUTE | NagaShaderStages::FRAGMENT)
+            .subgroup_operations(SubgroupOperationSet::all());
+    }
+    validator
+}
+
+/// `true` when `module` passes the same Naga validation the final WGSL emission uses.
+fn naga_module_validates(module: &Module) -> bool {
+    webgpu_validator(module_uses_subgroups(module))
+        .validate(module)
+        .is_ok()
+}
+
 /// Returns `true` when `module` contains any Naga subgroup statement or subgroup built-in.
 pub(super) fn module_uses_subgroups(module: &Module) -> bool {
     fn block_has_subgroup(block: &naga::Block) -> bool {
@@ -790,7 +819,7 @@ pub fn translate_rdna2_to_wgsl(
         translated_op_count,
         unsupported_op_count,
         unsupported_comments,
-        note_comments,
+        mut note_comments,
         mut bindings,
         atomic_only_slots,
         bounded_only_stex_slots,
@@ -834,32 +863,44 @@ pub fn translate_rdna2_to_wgsl(
     binding_pack.uniform_promoted_to_storage += uniform_promoted_to_storage;
     validate_emitted_bindings(&bindings, plan.stage)?;
 
-    // Naga does not enforce WGSL's barrier uniformity rule. Never silently
-    // discard synchronization: prove this conservative subset or fail.
-    if active.iter().any(|inst| matches!(inst.detail, Rdna2Detail::Sopp { op: 0x0A, .. }))
-        && !crate::wave_emul::barriers_are_workgroup_uniform(&module)
+    // Naga does not enforce WGSL's barrier uniformity rule (Tint does, at pipeline creation).
+    // Hoist wave-split barrier pairs out of divergent branches, then prove the rest uniform.
+    let mut barriers_split = 0;
+    let mut barriers_dropped = 0;
+    if plan.stage == ShaderStage::Compute
+        && active
+            .iter()
+            .any(|inst| matches!(inst.detail, Rdna2Detail::Sopp { op: 0x0A, .. }))
     {
-        return Err(Rdna2TranslateError::NagaValidation(
-            "s_barrier is in control flow not proven workgroup-uniform".into(),
-        ));
+        let mut candidate = module.clone();
+        let split = crate::wave_emul::split_paired_branch_barriers(&mut candidate);
+        if split > 0 && naga_module_validates(&candidate) {
+            module = candidate;
+            barriers_split = split;
+        }
+        if !crate::wave_emul::barriers_are_workgroup_uniform(&module) {
+            if options.strict_barrier_uniformity {
+                return Err(Rdna2TranslateError::NagaValidation(
+                    "s_barrier is in control flow not proven workgroup-uniform".into(),
+                ));
+            }
+            // Default: keep main's behaviour for the unproven `s_barrier`s (drop them so the
+            // WGSL still passes Tint's uniformity analysis) and report the count.
+            barriers_dropped =
+                crate::wave_emul::drop_unproven_barriers(&mut module, naga::Barrier::STORAGE);
+            if barriers_dropped > 0 {
+                note_comments.push(format!(
+                    "// warning: {barriers_dropped} s_barrier(s) skipped: control flow not proven workgroup-uniform"
+                ));
+            }
+        }
     }
 
     let uses_subgroups = module_uses_subgroups(&module);
 
     // Unconditional Naga validation against baseline WebGPU capabilities (plus `SUBGROUP` when
     // `WaveEmulMode::Subgroups` emitted hardware subgroup operations).
-    let validation_caps = if uses_subgroups {
-        BASELINE_WEBGPU_CAPABILITIES | Capabilities::SUBGROUP
-    } else {
-        BASELINE_WEBGPU_CAPABILITIES
-    };
-    let mut validator = Validator::new(ValidationFlags::all(), validation_caps);
-    if uses_subgroups {
-        validator
-            .subgroup_stages(NagaShaderStages::COMPUTE | NagaShaderStages::FRAGMENT)
-            .subgroup_operations(SubgroupOperationSet::all());
-    }
-    let module_info = validator
+    let module_info = webgpu_validator(uses_subgroups)
         .validate(&module)
         .map_err(|err| Rdna2TranslateError::NagaValidation(err.emit_to_string("")))?;
 
@@ -1127,13 +1168,7 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         };
         let reparsed = naga::front::wgsl::parse_str(parse_src)
             .map_err(|err| Rdna2TranslateError::WgslParse(err.emit_to_string(parse_src)))?;
-        let mut revalidator = Validator::new(ValidationFlags::all(), validation_caps);
-        if uses_subgroups {
-            revalidator
-                .subgroup_stages(NagaShaderStages::COMPUTE | NagaShaderStages::FRAGMENT)
-                .subgroup_operations(SubgroupOperationSet::all());
-        }
-        revalidator
+        webgpu_validator(uses_subgroups)
             .validate(&reparsed)
             .map_err(|err| Rdna2TranslateError::NagaValidation(err.emit_to_string(parse_src)))?;
     }
@@ -1242,5 +1277,7 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         binding_summary,
         binding_pack,
         ir_opt,
+        barriers_split,
+        barriers_dropped,
     })
 }

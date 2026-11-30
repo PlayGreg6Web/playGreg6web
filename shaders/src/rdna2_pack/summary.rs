@@ -8,7 +8,20 @@ use crate::rdna2_to_wgsl::{
 };
 use crate::reflect::{SidecarBuildOptions, SidecarStageInput, StageReflectionSidecar};
 
-use super::types::Rdna2PackSummary;
+use super::types::{Rdna2PackEntrySummary, Rdna2PackSummary};
+
+/// `(stages with split barriers, stages with skipped unproven barriers, skipped barriers)`.
+pub(super) fn barrier_totals(entries: &[Rdna2PackEntrySummary]) -> (usize, usize, usize) {
+    entries
+        .iter()
+        .fold((0, 0, 0), |(split, unproven, dropped), e| {
+            (
+                split + usize::from(e.barriers_split > 0),
+                unproven + usize::from(e.barriers_dropped > 0),
+                dropped + e.barriers_dropped,
+            )
+        })
+}
 
 impl Rdna2PackSummary {
     fn resolved_pack_version(&self) -> u32 {
@@ -75,6 +88,17 @@ impl Rdna2PackSummary {
             "  \"mesh_compute_packed\": {},",
             self.mesh_compute_packed
         );
+        let _ = writeln!(
+            out,
+            "  \"barrier_split_stages\": {},",
+            self.barrier_split_stages
+        );
+        let _ = writeln!(
+            out,
+            "  \"barrier_unproven_stages\": {},",
+            self.barrier_unproven_stages
+        );
+        let _ = writeln!(out, "  \"barriers_dropped\": {},", self.barriers_dropped);
         let _ = writeln!(out, "  \"pack_bytes\": {},", self.pack_bytes);
         out.push_str("  \"binding_limits\": ");
         self.binding_limits.write_json(&mut out, "  ");
@@ -125,6 +149,13 @@ impl Rdna2PackSummary {
                 if let Some(mesh_output) = entry.mesh_output {
                     out.push_str(",\n      \"mesh_output\": ");
                     write_mesh_output_json(&mut out, mesh_output);
+                }
+                if entry.barriers_split > 0 || entry.barriers_dropped > 0 {
+                    let _ = write!(
+                        out,
+                        ",\n      \"barriers\": {{\"split\": {}, \"dropped_unproven\": {}}}",
+                        entry.barriers_split, entry.barriers_dropped
+                    );
                 }
                 if entry.rt_arena {
                     out.push_str(",\n      \"rt_arena\": true");
@@ -221,6 +252,13 @@ impl Rdna2PackSummary {
             "  mesh_compute_packed: {}",
             self.mesh_compute_packed
         );
+        if self.barrier_split_stages > 0 || self.barrier_unproven_stages > 0 {
+            let _ = writeln!(
+                out,
+                "  barriers: {} stage(s) split, {} stage(s) skipped {} unproven s_barrier(s)",
+                self.barrier_split_stages, self.barrier_unproven_stages, self.barriers_dropped
+            );
+        }
         let _ = writeln!(out, "  largest_wgsl_bytes: {}", self.largest_wgsl_bytes);
         let _ = writeln!(out, "  total_wgsl_bytes:  {}", self.total_wgsl_bytes);
         let _ = writeln!(out, "  pack_bytes:        {}", self.pack_bytes);

@@ -27,6 +27,7 @@ use super::manifest::{
 use super::scan::{
     collect_directory_blobs, override_to_stage, parse_filename_hint, stage_override_key,
 };
+use super::summary::barrier_totals;
 use super::types::{
     BudgetOrder, MIN_RDNA2_BLOB_BYTES, Rdna2BlobInput, Rdna2PackEntrySummary, Rdna2PackError,
     Rdna2PackFailureSummary, Rdna2PackOptions, Rdna2PackResult, Rdna2PackSummary,
@@ -350,6 +351,8 @@ fn build_pack_result(
         );
     }
 
+    let (barrier_split_stages, barrier_unproven_stages, barriers_dropped) =
+        barrier_totals(&entry_summaries);
     let summary = Rdna2PackSummary {
         pack_version: written.version,
         total_blobs: state.total_blobs,
@@ -372,6 +375,9 @@ fn build_pack_result(
         fragment_packed: pixel_count,
         compute_packed: compute_count,
         mesh_compute_packed,
+        barrier_split_stages,
+        barrier_unproven_stages,
+        barriers_dropped,
         pack_bytes: written.bytes.len(),
         binding_limits,
         entries: entry_summaries,
@@ -428,6 +434,8 @@ pub(super) struct TranslatedStageData {
     pub(super) raw_address: bool,
     pub(super) atomic64: bool,
     pub(super) binding_pack: BindingPackStats,
+    pub(super) barriers_split: usize,
+    pub(super) barriers_dropped: usize,
 }
 
 impl TranslatedStageData {
@@ -453,6 +461,8 @@ impl TranslatedStageData {
             raw_address: output.raw_address,
             atomic64: output.atomic64,
             binding_pack: output.binding_pack,
+            barriers_split: output.barriers_split,
+            barriers_dropped: output.barriers_dropped,
         }
     }
 
@@ -483,6 +493,8 @@ impl TranslatedStageData {
             raw_address: self.raw_address,
             atomic64: self.atomic64,
             binding_pack: self.binding_pack,
+            barriers_split: self.barriers_split,
+            barriers_dropped: self.barriers_dropped,
         };
         (entry, summary)
     }
@@ -638,6 +650,7 @@ pub(super) fn translate_blob_task(
             .cloned()
             .or_else(|| options.translate.fssm_meta.clone()),
         wave_emul_mode: options.translate.wave_emul_mode,
+        strict_barrier_uniformity: options.translate.strict_barrier_uniformity,
         ps_mrt_types,
         extra_vs_output_params,
     };

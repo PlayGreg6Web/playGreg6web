@@ -26,6 +26,7 @@ use super::manifest::{
 use super::scan::{
     collect_directory_blobs, override_to_stage, parse_filename_hint, stage_override_key,
 };
+use super::summary::barrier_totals;
 use super::types::{
     BudgetOrder, MIN_RDNA2_BLOB_BYTES, Rdna2BlobInput, Rdna2PackEntrySummary, Rdna2PackError,
     Rdna2PackFailureSummary, Rdna2PackOptions, Rdna2PackSummary,
@@ -403,6 +404,8 @@ fn finalize_streaming_pack(
         );
     }
 
+    let (barrier_split_stages, barrier_unproven_stages, barriers_dropped) =
+        barrier_totals(&entry_summaries);
     let summary = Rdna2PackSummary {
         pack_version: write_summary.version,
         total_blobs: state.total_blobs,
@@ -425,6 +428,9 @@ fn finalize_streaming_pack(
         fragment_packed: pixel_count,
         compute_packed: compute_count,
         mesh_compute_packed,
+        barrier_split_stages,
+        barrier_unproven_stages,
+        barriers_dropped,
         pack_bytes: usize::try_from(write_summary.total_bytes).unwrap_or(usize::MAX),
         binding_limits,
         entries: entry_summaries,

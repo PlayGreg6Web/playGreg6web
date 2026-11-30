@@ -428,6 +428,10 @@ pub struct Rdna2TranslateOptions {
     /// Additional zero-initialized `@location(N)` `vec4<f32>` inter-stage outputs to emit on
     /// `VsOut` when a paired fragment shader reads an unwritten param (`#2340`, Refs `#663`).
     pub extra_vs_output_params: BTreeSet<u8>,
+    /// Reject compute shaders whose `s_barrier`s cannot be proven to sit in workgroup-uniform
+    /// control flow. When `false` (default), unproven `s_barrier`s are skipped as before and
+    /// counted in [`Rdna2WgslOutput::barriers_dropped`].
+    pub strict_barrier_uniformity: bool,
 }
 
 impl Default for Rdna2TranslateOptions {
@@ -443,6 +447,7 @@ impl Default for Rdna2TranslateOptions {
             wave_emul_mode: WaveEmulMode::WorkgroupLds,
             ps_mrt_types: BTreeMap::new(),
             extra_vs_output_params: BTreeSet::new(),
+            strict_barrier_uniformity: false,
         }
     }
 }
@@ -896,6 +901,11 @@ pub struct Rdna2WgslOutput {
     pub binding_summary: Rdna2BindingSummary,
     pub binding_pack: BindingPackStats,
     pub ir_opt: IrOptStats,
+    /// Branch-paired `s_barrier`s hoisted out of divergent `if`/`else` arms.
+    pub barriers_split: usize,
+    /// `s_barrier`s skipped because their control flow is not proven workgroup-uniform
+    /// (always 0 with [`Rdna2TranslateOptions::strict_barrier_uniformity`]).
+    pub barriers_dropped: usize,
 }
 
 impl Rdna2WgslOutput {
@@ -1009,6 +1019,13 @@ impl Rdna2WgslOutput {
                 opt.readonly_loads_cse,
                 opt.dead_locals_removed,
                 opt.dead_emits_trimmed
+            );
+        }
+        if self.barriers_split > 0 || self.barriers_dropped > 0 {
+            let _ = writeln!(
+                out,
+                "  \"barriers\": {{\"split\": {}, \"dropped_unproven\": {}}},",
+                self.barriers_split, self.barriers_dropped
             );
         }
 

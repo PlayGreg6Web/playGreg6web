@@ -447,7 +447,7 @@ fn s68_multi_cbv_texture_sampler_uav_compute_and_fragment_unique_bindings() {
 }
 
 #[test]
-fn s68_post_loop_nonuniform_lowers_texture_sample_and_rejects_workgroup_barrier() {
+fn s68_post_loop_nonuniform_lowers_texture_sample_and_suppresses_workgroup_barrier() {
     // 1. Fragment shader with a structured loop followed by top-level `image_sample` and
     //    `image_sample_b`: WGSL §16.4 marks `CF_after` of a non-uniformly exited loop as
     //    non-uniform, so implicit-derivative `textureSample` / `textureSampleBias` MUST lower to
@@ -489,7 +489,7 @@ fn s68_post_loop_nonuniform_lowers_texture_sample_and_rejects_workgroup_barrier(
     );
 
     // 2. Compute shader with a structured loop followed by `s_barrier` (SOPP 0x0A):
-    //    The translator must reject unproven post-loop synchronization instead of dropping it.
+    //    `workgroupBarrier()` MUST NOT be emitted in non-uniform post-loop control flow.
     let mut cs_words = Vec::new();
     let cs_loop_idx = cs_words.len();
     cs_words.push(enc_vop2(0x03, 1, 256 + 1, 0)); // v1 += v0
@@ -501,9 +501,30 @@ fn s68_post_loop_nonuniform_lowers_texture_sample_and_rejects_workgroup_barrier(
     cs_words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 0, 1, 10, 0x80));
     cs_words.push(enc_sopp(0x01, 0));
 
-    let opts = Rdna2TranslateOptions { stage: Rdna2StageOverride::Compute, ..Default::default() };
-    let err = translate_rdna2_to_wgsl(&words_to_bytes(&cs_words), &opts).unwrap_err();
-    assert!(err.to_string().contains("not proven workgroup-uniform"), "{err}");
+    let cs_out = translate_and_validate(&cs_words, Rdna2StageOverride::Compute);
+    assert!(
+        cs_out.wgsl.contains("loop {"),
+        "expected structured loop in compute WGSL:\n{}",
+        cs_out.wgsl
+    );
+    assert!(
+        !cs_out.wgsl.contains("workgroupBarrier()"),
+        "post-loop s_barrier must not emit workgroupBarrier() in non-uniform CF:\n{}",
+        cs_out.wgsl
+    );
+    assert_eq!(cs_out.barriers_dropped, 1);
+
+    // Strict mode rejects the unproven post-loop barrier instead of skipping it.
+    let strict = Rdna2TranslateOptions {
+        stage: Rdna2StageOverride::Compute,
+        strict_barrier_uniformity: true,
+        ..Default::default()
+    };
+    let err = translate_rdna2_to_wgsl(&words_to_bytes(&cs_words), &strict).unwrap_err();
+    assert!(
+        err.to_string().contains("not proven workgroup-uniform"),
+        "{err}"
+    );
 }
 
 #[test]
