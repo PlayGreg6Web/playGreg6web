@@ -123,6 +123,62 @@
   const FNV1A_64_PRIME = 0x00000100000001b3n;
   const U64_MASK = 0xffffffffffffffffn;
 
+  const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+  const _f32ScratchBuf = new ArrayBuffer(4);
+  const _f32ScratchU8 = new Uint8Array(_f32ScratchBuf);
+  const _f32ScratchF32 = new Float32Array(_f32ScratchBuf);
+  const _emptyU8 = new Uint8Array(0);
+  const _scratchBgMeta = { hasCbv: false, hasTexture: false, hasSampler: false };
+
+  const RE_ENTRY_VERTEX = /@vertex\b[\s\S]*?\bfn\s+([A-Za-z_][A-Za-z0-9_]*)/;
+  const RE_ENTRY_FRAGMENT = /@fragment\b[\s\S]*?\bfn\s+([A-Za-z_][A-Za-z0-9_]*)/;
+  const RE_ENTRY_COMPUTE = /@compute\b[\s\S]*?\bfn\s+([A-Za-z_][A-Za-z0-9_]*)/;
+  const RE_ENTRY_FALLBACK = /\bfn\s+([A-Za-z_][A-Za-z0-9_]*)/;
+  const RE_SPLASH_VS =
+    /@location\(0\)[\s\S]*?vec3<f32>[\s\S]*?@location\(1\)[\s\S]*?vec4<f32>[\s\S]*?@location\(2\)[\s\S]*?vec2<f32>/;
+  const RE_UNIFORM_G0B0 = /@group\(0\)\s+@binding\(0\)\s+var<uniform>/;
+  const RE_TEX2D_G0B1 = /@group\(0\)\s+@binding\(1\)[\s\S]*?texture_2d<f32>/;
+  const RE_SAMPLER_G0B2 = /@group\(0\)\s+@binding\(2\)[\s\S]*?sampler/;
+  const RE_QUAD_VS = /@location\(0\)[\s\S]*?vec4<f32>[\s\S]*?@location\(1\)[\s\S]*?vec2<f32>/;
+  const RE_TEX2D_G0B0 = /@group\(0\)\s+@binding\(0\)[\s\S]*?texture_2d<f32>/;
+  const RE_SAMPLER_G0B1 = /@group\(0\)\s+@binding\(1\)[\s\S]*?sampler/;
+
+  function readF32LE(bytes, off) {
+    if (IS_LITTLE_ENDIAN) {
+      _f32ScratchU8[0] = bytes[off];
+      _f32ScratchU8[1] = bytes[off + 1];
+      _f32ScratchU8[2] = bytes[off + 2];
+      _f32ScratchU8[3] = bytes[off + 3];
+    } else {
+      _f32ScratchU8[3] = bytes[off];
+      _f32ScratchU8[2] = bytes[off + 1];
+      _f32ScratchU8[1] = bytes[off + 2];
+      _f32ScratchU8[0] = bytes[off + 3];
+    }
+    return _f32ScratchF32[0];
+  }
+
+  function writeF32LE(bytes, off, value) {
+    _f32ScratchF32[0] = value;
+    if (IS_LITTLE_ENDIAN) {
+      bytes[off] = _f32ScratchU8[0];
+      bytes[off + 1] = _f32ScratchU8[1];
+      bytes[off + 2] = _f32ScratchU8[2];
+      bytes[off + 3] = _f32ScratchU8[3];
+    } else {
+      bytes[off] = _f32ScratchU8[3];
+      bytes[off + 1] = _f32ScratchU8[2];
+      bytes[off + 2] = _f32ScratchU8[1];
+      bytes[off + 3] = _f32ScratchU8[0];
+    }
+  }
+
+  function copyVertex24B(dst, dstOff, src, srcOff) {
+    for (let k = 0; k < 24; k += 1) {
+      dst[dstOff + k] = src[srcOff + k];
+    }
+  }
+
   function buildCoercedViewDescriptor(
     viewDescriptor,
     formatCoerced,
@@ -196,12 +252,21 @@
     if (typeof wgsl !== 'string' || wgsl.length === 0) {
       return defaultName;
     }
-    const re = new RegExp(`@${stageName}\\b[\\s\\S]*?\\bfn\\s+([A-Za-z_][A-Za-z0-9_]*)`);
+    let re;
+    if (stageName === 'vertex') {
+      re = RE_ENTRY_VERTEX;
+    } else if (stageName === 'fragment') {
+      re = RE_ENTRY_FRAGMENT;
+    } else if (stageName === 'compute') {
+      re = RE_ENTRY_COMPUTE;
+    } else {
+      re = new RegExp(`@${stageName}\\b[\\s\\S]*?\\bfn\\s+([A-Za-z_][A-Za-z0-9_]*)`);
+    }
     const match = re.exec(wgsl);
     if (match) {
       return match[1];
     }
-    const fallback = /\bfn\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(wgsl);
+    const fallback = RE_ENTRY_FALLBACK.exec(wgsl);
     return fallback ? fallback[1] : defaultName;
   }
 
@@ -279,14 +344,42 @@
       if (!entry || typeof entry !== 'object') {
         continue;
       }
-      const type = typeof entry.type === 'string' ? entry.type.toLowerCase() : '';
-      const kind = typeof entry.kind === 'string' ? entry.kind.toLowerCase() : '';
+      const rawType = typeof entry.type === 'string' ? entry.type : '';
+      const rawKind = typeof entry.kind === 'string' ? entry.kind : '';
+      const type =
+        rawType === 'uniform' ||
+        rawType === 'cbv' ||
+        rawType === 'texture' ||
+        rawType === 'srv' ||
+        rawType === 'sampled-texture' ||
+        rawType === 'sampler' ||
+        rawType === ''
+          ? rawType
+          : rawType.toLowerCase();
+      const kind =
+        rawKind === 'cbv' ||
+        rawKind === 'uniform' ||
+        rawKind === 'srv' ||
+        rawKind === 'texture' ||
+        rawKind === 'sampler' ||
+        rawKind === 'gputextureview' ||
+        rawKind === 'gpusampler' ||
+        rawKind === ''
+          ? rawKind
+          : rawKind.toLowerCase();
       const resourceType = entry.resourceType;
       const resource = entry.resource;
-      const resKind =
+      const rawResKind =
         resource && typeof resource === 'object' && typeof resource.kind === 'string'
-          ? resource.kind.toLowerCase()
+          ? resource.kind
           : '';
+      const resKind =
+        rawResKind === '' ||
+        rawResKind === 'gputextureview' ||
+        rawResKind === 'gputexture' ||
+        rawResKind === 'gpusampler'
+          ? rawResKind
+          : rawResKind.toLowerCase();
 
       if (
         type === 'uniform' ||
@@ -333,8 +426,10 @@
     }
   }
 
-  function inspectBindGroupMeta(bindGroups) {
-    const out = { hasCbv: false, hasTexture: false, hasSampler: false };
+  function inspectBindGroupMetaInto(bindGroups, out) {
+    out.hasCbv = false;
+    out.hasTexture = false;
+    out.hasSampler = false;
     if (!bindGroups) {
       return out;
     }
@@ -354,6 +449,14 @@
       }
     }
     return out;
+  }
+
+  function inspectBindGroupMeta(bindGroups, out) {
+    const target =
+      out !== undefined && out !== null && typeof out === 'object'
+        ? out
+        : { hasCbv: false, hasTexture: false, hasSampler: false };
+    return inspectBindGroupMetaInto(bindGroups, target);
   }
 
   function collectionHasStride(collection, targetStride) {
@@ -436,11 +539,15 @@
    * `v0, v1, v2`) into WebGPU `triangle-list` vertices (6 vertices per quad:
    * `[v0, v1, v2, v1, v3, v2]`).
    *
+   * Zero per-quad `subarray` / `DataView` allocations. Pass an optional preallocated
+   * `outBytes` `Uint8Array` to avoid allocating the output buffer on hot paths.
+   *
    * @param {Uint8Array | ArrayBufferView | ArrayBuffer} srcBytes
    * @param {number} [vertexCount]
+   * @param {Uint8Array} [outBytes]
    * @returns {Uint8Array}
    */
-  function expandRectListVertices24B(srcBytes, vertexCount) {
+  function expandRectListVertices24B(srcBytes, vertexCount, outBytes) {
     let bytes;
     if (srcBytes instanceof Uint8Array) {
       bytes = srcBytes;
@@ -461,43 +568,36 @@
 
     const rectCount = Math.floor(effectiveVerts / 3);
     if (rectCount <= 0) {
-      return new Uint8Array(0);
+      return outBytes instanceof Uint8Array ? _emptyU8 : new Uint8Array(0);
     }
 
-    const out = new Uint8Array(rectCount * 6 * stride);
-    const srcView = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const dstView = new DataView(out.buffer, out.byteOffset, out.byteLength);
+    const neededBytes = rectCount * 6 * stride;
+    const out =
+      outBytes instanceof Uint8Array && outBytes.byteLength >= neededBytes
+        ? outBytes
+        : new Uint8Array(neededBytes);
 
     for (let r = 0; r < rectCount; r += 1) {
-      const v0Off = r * 3 * stride;
-      const v1Off = v0Off + stride;
-      const v2Off = v1Off + stride;
-      const dstBase = r * 6 * stride;
+      const v0Off = r * 72; // r * 3 * 24
+      const v1Off = v0Off + 24;
+      const v2Off = v1Off + 24;
+      const dstBase = r * 144; // r * 6 * 24
 
       // Triangle 1: [v0, v1, v2]
-      out.set(bytes.subarray(v0Off, v0Off + stride), dstBase);
-      out.set(bytes.subarray(v1Off, v1Off + stride), dstBase + stride);
-      out.set(bytes.subarray(v2Off, v2Off + stride), dstBase + 2 * stride);
+      copyVertex24B(out, dstBase, bytes, v0Off);
+      copyVertex24B(out, dstBase + 24, bytes, v1Off);
+      copyVertex24B(out, dstBase + 48, bytes, v2Off);
 
       // Triangle 2: [v1, v3, v2]
-      out.set(bytes.subarray(v1Off, v1Off + stride), dstBase + 3 * stride);
+      copyVertex24B(out, dstBase + 72, bytes, v1Off);
 
-      const v3DstOff = dstBase + 4 * stride;
-      const x3 =
-        srcView.getFloat32(v1Off + 0, true) +
-        srcView.getFloat32(v2Off + 0, true) -
-        srcView.getFloat32(v0Off + 0, true);
-      const y3 =
-        srcView.getFloat32(v1Off + 4, true) +
-        srcView.getFloat32(v2Off + 4, true) -
-        srcView.getFloat32(v0Off + 4, true);
-      const z3 =
-        srcView.getFloat32(v1Off + 8, true) +
-        srcView.getFloat32(v2Off + 8, true) -
-        srcView.getFloat32(v0Off + 8, true);
-      dstView.setFloat32(v3DstOff + 0, x3, true);
-      dstView.setFloat32(v3DstOff + 4, y3, true);
-      dstView.setFloat32(v3DstOff + 8, z3, true);
+      const v3DstOff = dstBase + 96;
+      const x3 = readF32LE(bytes, v1Off + 0) + readF32LE(bytes, v2Off + 0) - readF32LE(bytes, v0Off + 0);
+      const y3 = readF32LE(bytes, v1Off + 4) + readF32LE(bytes, v2Off + 4) - readF32LE(bytes, v0Off + 4);
+      const z3 = readF32LE(bytes, v1Off + 8) + readF32LE(bytes, v2Off + 8) - readF32LE(bytes, v0Off + 8);
+      writeF32LE(out, v3DstOff + 0, x3);
+      writeF32LE(out, v3DstOff + 4, y3);
+      writeF32LE(out, v3DstOff + 8, z3);
 
       // color3 = color2 (unorm8x4 bytes 12..15)
       out[v3DstOff + 12] = bytes[v2Off + 12];
@@ -506,20 +606,16 @@
       out[v3DstOff + 15] = bytes[v2Off + 15];
 
       const u3 =
-        srcView.getFloat32(v1Off + 16, true) +
-        srcView.getFloat32(v2Off + 16, true) -
-        srcView.getFloat32(v0Off + 16, true);
+        readF32LE(bytes, v1Off + 16) + readF32LE(bytes, v2Off + 16) - readF32LE(bytes, v0Off + 16);
       const v3 =
-        srcView.getFloat32(v1Off + 20, true) +
-        srcView.getFloat32(v2Off + 20, true) -
-        srcView.getFloat32(v0Off + 20, true);
-      dstView.setFloat32(v3DstOff + 16, u3, true);
-      dstView.setFloat32(v3DstOff + 20, v3, true);
+        readF32LE(bytes, v1Off + 20) + readF32LE(bytes, v2Off + 20) - readF32LE(bytes, v0Off + 20);
+      writeF32LE(out, v3DstOff + 16, u3);
+      writeF32LE(out, v3DstOff + 20, v3);
 
-      out.set(bytes.subarray(v2Off, v2Off + stride), dstBase + 5 * stride);
+      copyVertex24B(out, dstBase + 120, bytes, v2Off);
     }
 
-    return out;
+    return out.byteLength === neededBytes ? out : out.subarray(0, neededBytes);
   }
 
   /**
@@ -542,7 +638,7 @@
       return FALLBACK_PROFILE.SPLASH_RECT_24B;
     }
 
-    const bgInfo = inspectBindGroupMeta(drawState.bindGroups);
+    const bgInfo = inspectBindGroupMetaInto(drawState.bindGroups, _scratchBgMeta);
 
     const hasBoundCbv =
       drawState.hasBoundCbv === true ||
@@ -680,25 +776,20 @@
     const fsCode = fsResult && typeof fsResult.wgsl === 'string' ? fsResult.wgsl : '';
 
     if (
-      /@location\(0\)[\s\S]*?vec3<f32>[\s\S]*?@location\(1\)[\s\S]*?vec4<f32>[\s\S]*?@location\(2\)[\s\S]*?vec2<f32>/.test(
-        vsCode
-      ) &&
-      /@group\(0\)\s+@binding\(0\)\s+var<uniform>/.test(fsCode) &&
-      /@group\(0\)\s+@binding\(1\)[\s\S]*?texture_2d<f32>/.test(fsCode) &&
-      /@group\(0\)\s+@binding\(2\)[\s\S]*?sampler/.test(fsCode)
+      RE_SPLASH_VS.test(vsCode) &&
+      RE_UNIFORM_G0B0.test(fsCode) &&
+      RE_TEX2D_G0B1.test(fsCode) &&
+      RE_SAMPLER_G0B2.test(fsCode)
     ) {
       return FALLBACK_PROFILE.SPLASH_RECT_24B;
     }
-    if (
-      /@group\(0\)\s+@binding\(0\)\s+var<uniform>/.test(vsCode) ||
-      /@group\(0\)\s+@binding\(0\)\s+var<uniform>/.test(fsCode)
-    ) {
+    if (RE_UNIFORM_G0B0.test(vsCode) || RE_UNIFORM_G0B0.test(fsCode)) {
       return FALLBACK_PROFILE.FULLSCREEN_TRIANGLE_CBV;
     }
     if (
-      /@location\(0\)[\s\S]*?vec4<f32>[\s\S]*?@location\(1\)[\s\S]*?vec2<f32>/.test(vsCode) &&
-      /@group\(0\)\s+@binding\(0\)[\s\S]*?texture_2d<f32>/.test(fsCode) &&
-      /@group\(0\)\s+@binding\(1\)[\s\S]*?sampler/.test(fsCode)
+      RE_QUAD_VS.test(vsCode) &&
+      RE_TEX2D_G0B0.test(fsCode) &&
+      RE_SAMPLER_G0B1.test(fsCode)
     ) {
       return FALLBACK_PROFILE.TEXTURED_QUAD_24B;
     }
@@ -1082,6 +1173,36 @@
       reuseResult: true,
     };
     target._scratchReuseDrawOpts = { reuseResult: true };
+  }
+
+  /**
+   * Release all GPU buffer/pipeline/bind-group references retained on mesh/indirect scratch
+   * structs (call on executor `reset()` or `destroy()`).
+   */
+  function resetMeshIndirectScratch(target) {
+    if (!target || typeof target !== 'object') {
+      return;
+    }
+    if (target._scratchClampOptions) {
+      target._scratchClampOptions.srcBuffer = null;
+      target._scratchClampOptions.dstBuffer = null;
+      target._scratchClampOptions.countBuffer = null;
+    }
+    if (target._scratchClampResult) {
+      target._scratchClampResult.dstBuffer = null;
+    }
+    if (target._reusableMeshResult) {
+      target._reusableMeshResult.drawIndirectBuffer = null;
+    }
+    if (target._scratchMeshComputeArgs) {
+      target._scratchMeshComputeArgs.pipeline = null;
+      target._scratchMeshComputeArgs.bindGroups = null;
+      target._scratchMeshComputeArgs.indirectBuffer = null;
+    }
+    if (target._scratchMeshDrawArgs) {
+      target._scratchMeshDrawArgs.pipeline = null;
+      target._scratchMeshDrawArgs.indirectBuffer = null;
+    }
   }
 
   function supportsIndirectFirstInstance(exec) {
@@ -1483,6 +1604,9 @@
     opts.clampBatch = !options || options.clampBatch !== false;
 
     const res = clampExec.encodeClamp(passOrEncoder, kind, opts, target);
+    opts.srcBuffer = null;
+    opts.dstBuffer = null;
+    opts.countBuffer = null;
     if (res.ok && res.encoded) {
       exec._stats.indirectClampPasses += 1;
       if (res.zeroedFirstInstance) {
@@ -1706,6 +1830,9 @@
     cArgs.reuseResult = Boolean(exec._reuseDrawResult || (args !== null && args.reuseResult === true));
 
     const execRes = executeCompute(exec, targetPass, cArgs);
+    cArgs.pipeline = null;
+    cArgs.bindGroups = null;
+    cArgs.indirectBuffer = null;
     if (ownedPass && targetPass && typeof targetPass.end === 'function') {
       targetPass.end();
     }
@@ -1903,6 +2030,9 @@
           clampOpts,
           exec._scratchClampResult
         );
+        clampOpts.srcBuffer = null;
+        clampOpts.dstBuffer = null;
+        clampOpts.countBuffer = null;
         if (!cRes.ok) {
           exec._stats.skippedComputeDispatches += 1;
           exec._recordSkip('invalid-indirect-buffer', true);
@@ -1947,6 +2077,9 @@
     cArgs.reuseResult = true;
 
     const compRes = executeCompute(exec, computePass, cArgs);
+    cArgs.pipeline = null;
+    cArgs.bindGroups = null;
+    cArgs.indirectBuffer = null;
     if (ownedComputePass && typeof computePass.end === 'function') {
       computePass.end();
       exec._clearBoundPassState();
@@ -2002,6 +2135,9 @@
           clampOpts,
           exec._scratchClampResult
         );
+        clampOpts.srcBuffer = null;
+        clampOpts.dstBuffer = null;
+        clampOpts.countBuffer = null;
         if (!dClamp.ok) {
           exec._recordSkip('invalid-indirect-buffer', true);
           result.skipped = true;
@@ -2081,6 +2217,8 @@
         lastFailReason = dr.reason;
       }
     }
+    dArgs.pipeline = null;
+    dArgs.indirectBuffer = null;
 
     if (ownedRenderPass && typeof renderPass.end === 'function') {
       renderPass.end();
@@ -2330,6 +2468,8 @@
       dArgs.indirectOffset = drawOff;
       dArgs.reuseResult = true;
       const dr = executeDrawIndirectCore(exec, targetPass, dArgs, indexed, drawBuf, drawOff);
+      dArgs.pipeline = null;
+      dArgs.indirectBuffer = null;
       if (dr.executed) {
         result.executed += 1;
         if (entry.clamp === true || (needsFirstInstanceGate && entryClampTarget)) {
@@ -2645,6 +2785,7 @@
     buildTextureViewDescriptorKey,
     hasAlphaBlendDescriptor,
     initMeshIndirectScratch,
+    resetMeshIndirectScratch,
     supportsIndirectFirstInstance,
     getIndirectClampExecutor,
     executeCompute,

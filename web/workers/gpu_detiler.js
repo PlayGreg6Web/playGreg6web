@@ -13,6 +13,7 @@
   const DETILE_UNIFORM_BYTE_SIZE = DETILE_UNIFORM_U32_COUNT * 4; // 48 bytes (16-byte aligned)
   const DEFAULT_MAX_WORKGROUPS_PER_DIM = 65535;
   const DEFAULT_STAGING_GRANULARITY = 4096;
+  const DEFAULT_MAX_BIND_GROUP_CACHE_ENTRIES = 16;
 
   /**
    * Documented AMD GFX10 2D thin SWIZZLE_MODE_ENUM values matching runtime/gpu/gfx10_detile.h.
@@ -191,33 +192,161 @@
     return GFX10_SWIZZLE_MODE.UNSUPPORTED;
   }
 
+  const TRAITS_INVALID = Object.freeze({
+    valid: false,
+    isLinear: false,
+    isDisplay: false,
+    blkSizeLog2: 0,
+    isXor: false,
+  });
+  const TRAITS_LINEAR = Object.freeze({
+    valid: true,
+    isLinear: true,
+    isDisplay: false,
+    blkSizeLog2: 0,
+    isXor: false,
+  });
+  const TRAITS_256B_S = Object.freeze({
+    valid: true,
+    isLinear: false,
+    isDisplay: false,
+    blkSizeLog2: 8,
+    isXor: false,
+  });
+  const TRAITS_256B_D = Object.freeze({
+    valid: true,
+    isLinear: false,
+    isDisplay: true,
+    blkSizeLog2: 8,
+    isXor: false,
+  });
+  const TRAITS_4KB_S = Object.freeze({
+    valid: true,
+    isLinear: false,
+    isDisplay: false,
+    blkSizeLog2: 12,
+    isXor: false,
+  });
+  const TRAITS_4KB_D = Object.freeze({
+    valid: true,
+    isLinear: false,
+    isDisplay: true,
+    blkSizeLog2: 12,
+    isXor: false,
+  });
+  const TRAITS_64KB_S = Object.freeze({
+    valid: true,
+    isLinear: false,
+    isDisplay: false,
+    blkSizeLog2: 16,
+    isXor: false,
+  });
+  const TRAITS_64KB_D = Object.freeze({
+    valid: true,
+    isLinear: false,
+    isDisplay: true,
+    blkSizeLog2: 16,
+    isXor: false,
+  });
+  const TRAITS_64KB_S_X = Object.freeze({
+    valid: true,
+    isLinear: false,
+    isDisplay: false,
+    blkSizeLog2: 16,
+    isXor: true,
+  });
+  const TRAITS_64KB_D_X = Object.freeze({
+    valid: true,
+    isLinear: false,
+    isDisplay: true,
+    blkSizeLog2: 16,
+    isXor: true,
+  });
+
+  // O(1) zero-allocation lookup table indexed by swizzleMode in [0..31].
+  const SWIZZLE_TRAITS_LUT = new Array(32).fill(TRAITS_INVALID);
+  SWIZZLE_TRAITS_LUT[GFX10_SWIZZLE_MODE.LINEAR] = TRAITS_LINEAR;
+  SWIZZLE_TRAITS_LUT[GFX10_SWIZZLE_MODE.SW_256B_S] = TRAITS_256B_S;
+  SWIZZLE_TRAITS_LUT[GFX10_SWIZZLE_MODE.SW_256B_D] = TRAITS_256B_D;
+  SWIZZLE_TRAITS_LUT[GFX10_SWIZZLE_MODE.SW_4KB_S] = TRAITS_4KB_S;
+  SWIZZLE_TRAITS_LUT[GFX10_SWIZZLE_MODE.SW_4KB_D] = TRAITS_4KB_D;
+  SWIZZLE_TRAITS_LUT[GFX10_SWIZZLE_MODE.SW_64KB_S] = TRAITS_64KB_S;
+  SWIZZLE_TRAITS_LUT[GFX10_SWIZZLE_MODE.SW_VAR_S] = TRAITS_64KB_S;
+  SWIZZLE_TRAITS_LUT[GFX10_SWIZZLE_MODE.SW_64KB_D] = TRAITS_64KB_D;
+  SWIZZLE_TRAITS_LUT[GFX10_SWIZZLE_MODE.SW_VAR_D] = TRAITS_64KB_D;
+  SWIZZLE_TRAITS_LUT[GFX10_SWIZZLE_MODE.SW_64KB_S_X] = TRAITS_64KB_S_X;
+  SWIZZLE_TRAITS_LUT[GFX10_SWIZZLE_MODE.SW_VAR_S_X] = TRAITS_64KB_S_X;
+  SWIZZLE_TRAITS_LUT[GFX10_SWIZZLE_MODE.SW_64KB_D_X] = TRAITS_64KB_D_X;
+  SWIZZLE_TRAITS_LUT[GFX10_SWIZZLE_MODE.SW_VAR_D_X] = TRAITS_64KB_D_X;
+  Object.freeze(SWIZZLE_TRAITS_LUT);
+
   function classifySwizzleMode(mode) {
-    switch (mode) {
-      case GFX10_SWIZZLE_MODE.LINEAR:
-        return { valid: true, isLinear: true, isDisplay: false, blkSizeLog2: 0, isXor: false };
-      case GFX10_SWIZZLE_MODE.SW_256B_S:
-        return { valid: true, isLinear: false, isDisplay: false, blkSizeLog2: 8, isXor: false };
-      case GFX10_SWIZZLE_MODE.SW_256B_D:
-        return { valid: true, isLinear: false, isDisplay: true, blkSizeLog2: 8, isXor: false };
-      case GFX10_SWIZZLE_MODE.SW_4KB_S:
-        return { valid: true, isLinear: false, isDisplay: false, blkSizeLog2: 12, isXor: false };
-      case GFX10_SWIZZLE_MODE.SW_4KB_D:
-        return { valid: true, isLinear: false, isDisplay: true, blkSizeLog2: 12, isXor: false };
-      case GFX10_SWIZZLE_MODE.SW_64KB_S:
-      case GFX10_SWIZZLE_MODE.SW_VAR_S:
-        return { valid: true, isLinear: false, isDisplay: false, blkSizeLog2: 16, isXor: false };
-      case GFX10_SWIZZLE_MODE.SW_64KB_D:
-      case GFX10_SWIZZLE_MODE.SW_VAR_D:
-        return { valid: true, isLinear: false, isDisplay: true, blkSizeLog2: 16, isXor: false };
-      case GFX10_SWIZZLE_MODE.SW_64KB_S_X:
-      case GFX10_SWIZZLE_MODE.SW_VAR_S_X:
-        return { valid: true, isLinear: false, isDisplay: false, blkSizeLog2: 16, isXor: true };
-      case GFX10_SWIZZLE_MODE.SW_64KB_D_X:
-      case GFX10_SWIZZLE_MODE.SW_VAR_D_X:
-        return { valid: true, isLinear: false, isDisplay: true, blkSizeLog2: 16, isXor: true };
-      default:
-        return { valid: false, isLinear: false, isDisplay: false, blkSizeLog2: 0, isXor: false };
+    if (typeof mode === 'number' && mode >= 0 && mode <= 30 && (mode | 0) === mode) {
+      return SWIZZLE_TRAITS_LUT[mode];
     }
+    return TRAITS_INVALID;
+  }
+
+  const INVALID_TILE_SHAPE = Object.freeze({
+    valid: false,
+    isLinear: false,
+    isDisplay: false,
+    isXor: false,
+    blkSizeLog2: 0,
+    blockBytes: 0,
+    wLog2: 0,
+    hLog2: 0,
+    tileW: 0,
+    tileH: 0,
+  });
+
+  // Precomputed immutable tile-shape LUT indexed by (mode * 5 + bppLog2) for zero-alloc hot paths.
+  const TILE_SHAPE_LUT = new Array(32 * 5).fill(INVALID_TILE_SHAPE);
+  for (let m = 0; m < 32; m += 1) {
+    const tr = SWIZZLE_TRAITS_LUT[m];
+    if (!tr.valid) continue;
+    for (let bppLog2 = 0; bppLog2 < 5; bppLog2 += 1) {
+      const idx = m * 5 + bppLog2;
+      if (tr.isLinear) {
+        TILE_SHAPE_LUT[idx] = Object.freeze({
+          valid: true,
+          isLinear: true,
+          isDisplay: false,
+          isXor: false,
+          blkSizeLog2: 0,
+          blockBytes: 1 << bppLog2,
+          wLog2: 0,
+          hLog2: 0,
+          tileW: 1,
+          tileH: 1,
+        });
+      } else {
+        const extraLog2 = (tr.blkSizeLog2 - 8) >> 1;
+        const wLog2 = W256_LOG2[bppLog2] + extraLog2;
+        const hLog2 = H256_LOG2[bppLog2] + extraLog2;
+        TILE_SHAPE_LUT[idx] = Object.freeze({
+          valid: true,
+          isLinear: false,
+          isDisplay: tr.isDisplay,
+          isXor: tr.isXor,
+          blkSizeLog2: tr.blkSizeLog2,
+          blockBytes: 1 << tr.blkSizeLog2,
+          wLog2,
+          hLog2,
+          tileW: 1 << wLog2,
+          tileH: 1 << hLog2,
+        });
+      }
+    }
+  }
+  Object.freeze(TILE_SHAPE_LUT);
+
+  function getTileShapeFast(mode, bytesPerBlock) {
+    const bppLog2 = bppToLog2(bytesPerBlock);
+    if (bppLog2 < 0 || typeof mode !== 'number' || mode < 0 || mode > 30 || (mode | 0) !== mode) {
+      return INVALID_TILE_SHAPE;
+    }
+    return TILE_SHAPE_LUT[mode * 5 + bppLog2];
   }
 
   /**
@@ -227,7 +356,7 @@
    * @returns {boolean}
    */
   function isGfx10SwizzleSupported(mode) {
-    return Number.isInteger(mode) && classifySwizzleMode(mode).valid;
+    return classifySwizzleMode(mode).valid;
   }
 
   /**
@@ -237,50 +366,18 @@
    * @param {number} bytesPerBlock
    */
   function getGfx10TileShape2D(mode, bytesPerBlock) {
-    const traits = classifySwizzleMode(mode);
-    const bppLog2 = bppToLog2(bytesPerBlock);
-    if (!traits.valid || bppLog2 < 0) {
-      return {
-        valid: false,
-        isLinear: false,
-        isDisplay: false,
-        isXor: false,
-        blkSizeLog2: 0,
-        blockBytes: 0,
-        wLog2: 0,
-        hLog2: 0,
-        tileW: 0,
-        tileH: 0,
-      };
-    }
-    if (traits.isLinear) {
-      return {
-        valid: true,
-        isLinear: true,
-        isDisplay: false,
-        isXor: false,
-        blkSizeLog2: 0,
-        blockBytes: bytesPerBlock,
-        wLog2: 0,
-        hLog2: 0,
-        tileW: 1,
-        tileH: 1,
-      };
-    }
-    const extraLog2 = (traits.blkSizeLog2 - 8) >> 1; // 0 (256B), 2 (4KB), 4 (64KB/Var)
-    const wLog2 = W256_LOG2[bppLog2] + extraLog2;
-    const hLog2 = H256_LOG2[bppLog2] + extraLog2;
+    const s = getTileShapeFast(mode, bytesPerBlock);
     return {
-      valid: true,
-      isLinear: false,
-      isDisplay: traits.isDisplay,
-      isXor: traits.isXor,
-      blkSizeLog2: traits.blkSizeLog2,
-      blockBytes: 1 << traits.blkSizeLog2,
-      wLog2,
-      hLog2,
-      tileW: 1 << wLog2,
-      tileH: 1 << hLog2,
+      valid: s.valid,
+      isLinear: s.isLinear,
+      isDisplay: s.isDisplay,
+      isXor: s.isXor,
+      blkSizeLog2: s.blkSizeLog2,
+      blockBytes: s.blockBytes,
+      wLog2: s.wLog2,
+      hLog2: s.hLog2,
+      tileW: s.tileW,
+      tileH: s.tileH,
     };
   }
 
@@ -405,7 +502,7 @@
     ) {
       return 0;
     }
-    const shape = getGfx10TileShape2D(mode, bytesPerBlock);
+    const shape = getTileShapeFast(mode, bytesPerBlock);
     if (!shape.valid) {
       return 0;
     }
@@ -495,7 +592,7 @@
     const blocksX = params.blocksX;
     const blocksY = params.blocksY;
     const bytesPerBlock = params.bytesPerBlock;
-    const shape = getGfx10TileShape2D(mode, bytesPerBlock);
+    const shape = getTileShapeFast(mode, bytesPerBlock);
 
     if (!shape.valid) {
       return {
@@ -593,26 +690,69 @@
       };
     }
 
-    for (let by = 0; by < blocksY; by += 1) {
-      const dstRowBase = dstByteOffset + by * dstRowPitchBytes;
-      for (let bx = 0; bx < blocksX; bx += 1) {
-        const tiledOff = computeGfx10TiledByteOffset2D(
-          mode,
-          bx,
-          by,
-          bytesPerBlock,
-          pitchInBlocks,
-          pipeBankXor
-        );
-        const absSrcOff = srcByteOffset + tiledOff;
-        const dstOff = dstRowBase + bx * bytesPerBlock;
-        if (tiledOff >= 0 && absSrcOff + bytesPerBlock <= srcByteLimit) {
-          for (let b = 0; b < bytesPerBlock; b += 1) {
-            dst[dstOff + b] = src[absSrcOff + b];
+    if (shape.isLinear) {
+      for (let by = 0; by < blocksY; by += 1) {
+        const dstRowBase = dstByteOffset + by * dstRowPitchBytes;
+        const srcRowBase = srcByteOffset + by * pitchInBlocks * bytesPerBlock;
+        for (let bx = 0; bx < blocksX; bx += 1) {
+          const absSrcOff = srcRowBase + bx * bytesPerBlock;
+          const dstOff = dstRowBase + bx * bytesPerBlock;
+          if (absSrcOff + bytesPerBlock <= srcByteLimit) {
+            for (let b = 0; b < bytesPerBlock; b += 1) {
+              dst[dstOff + b] = src[absSrcOff + b];
+            }
+          } else {
+            for (let b = 0; b < bytesPerBlock; b += 1) {
+              dst[dstOff + b] = 0;
+            }
           }
-        } else {
-          for (let b = 0; b < bytesPerBlock; b += 1) {
-            dst[dstOff + b] = 0;
+        }
+      }
+    } else {
+      const bppLog2 = bppToLog2(bytesPerBlock);
+      const eq = shape.isDisplay ? EQ_DISPLAY[bppLog2] : EQ_STANDARD[bppLog2];
+      const blkSizeLog2 = shape.blkSizeLog2;
+      const blockBytes = shape.blockBytes;
+      const tileW = shape.tileW;
+      const tileH = shape.tileH;
+      const wLog2 = shape.wLog2;
+      const hLog2 = shape.hLog2;
+      const tileWMask = tileW - 1;
+      const tileHMask = tileH - 1;
+      const effPitch = pitchInBlocks > 0 ? pitchInBlocks : tileW;
+      const tilesPerRow = Math.floor((effPitch + tileW - 1) / tileW);
+      const isXor = shape.isXor;
+
+      for (let by = 0; by < blocksY; by += 1) {
+        const dstRowBase = dstByteOffset + by * dstRowPitchBytes;
+        const tileY = by >>> hLog2;
+        const localY = by & tileHMask;
+        const tileRowBase = tileY * tilesPerRow;
+        for (let bx = 0; bx < blocksX; bx += 1) {
+          const tileX = bx >>> wLog2;
+          const localX = bx & tileWMask;
+          let intra = 0;
+          for (let i = 0; i < blkSizeLog2; i += 1) {
+            const term = eq[i];
+            if (term === 0) continue;
+            const coord = (term >>> 4) === 1 ? localX : localY;
+            if (((coord >>> (term & 0xf)) & 1) !== 0) {
+              intra |= 1 << i;
+            }
+          }
+          if (isXor) {
+            intra = applyGfx10Xor64k(intra, pipeBankXor);
+          }
+          const absSrcOff = srcByteOffset + (tileRowBase + tileX) * blockBytes + intra;
+          const dstOff = dstRowBase + bx * bytesPerBlock;
+          if (absSrcOff + bytesPerBlock <= srcByteLimit) {
+            for (let b = 0; b < bytesPerBlock; b += 1) {
+              dst[dstOff + b] = src[absSrcOff + b];
+            }
+          } else {
+            for (let b = 0; b < bytesPerBlock; b += 1) {
+              dst[dstOff + b] = 0;
+            }
           }
         }
       }
@@ -691,7 +831,7 @@
       return { ok: false, error: 'linearBytes truncated', tiledBytes: null, footprintBytes: 0 };
     }
 
-    const shape = getGfx10TileShape2D(mode, bytesPerBlock);
+    const shape = getTileShapeFast(mode, bytesPerBlock);
     const pipeBankXor = shape.isXor ? (params.pipeBankXor || 0) & 0xff : 0;
     const requiredTiledSize = tiledByteOffset + footprintBytes;
     let out = tiledOutBytes !== undefined && tiledOutBytes !== null ? toUint8View(tiledOutBytes) : null;
@@ -701,21 +841,58 @@
       return { ok: false, error: 'tiledOutBytes too small', tiledBytes: null, footprintBytes: 0 };
     }
 
-    for (let by = 0; by < blocksY; by += 1) {
-      const linRow = linearByteOffset + by * linearRowPitchBytes;
-      for (let bx = 0; bx < blocksX; bx += 1) {
-        const tiledOff = computeGfx10TiledByteOffset2D(
-          mode,
-          bx,
-          by,
-          bytesPerBlock,
-          pitchInBlocks,
-          pipeBankXor
-        );
-        const dstOff = tiledByteOffset + tiledOff;
-        const srcOff = linRow + bx * bytesPerBlock;
-        for (let b = 0; b < bytesPerBlock; b += 1) {
-          out[dstOff + b] = lin[srcOff + b];
+    if (shape.isLinear) {
+      for (let by = 0; by < blocksY; by += 1) {
+        const linRow = linearByteOffset + by * linearRowPitchBytes;
+        const dstRow = tiledByteOffset + by * pitchInBlocks * bytesPerBlock;
+        for (let bx = 0; bx < blocksX; bx += 1) {
+          const dstOff = dstRow + bx * bytesPerBlock;
+          const srcOff = linRow + bx * bytesPerBlock;
+          for (let b = 0; b < bytesPerBlock; b += 1) {
+            out[dstOff + b] = lin[srcOff + b];
+          }
+        }
+      }
+    } else {
+      const bppLog2 = bppToLog2(bytesPerBlock);
+      const eq = shape.isDisplay ? EQ_DISPLAY[bppLog2] : EQ_STANDARD[bppLog2];
+      const blkSizeLog2 = shape.blkSizeLog2;
+      const blockBytes = shape.blockBytes;
+      const tileW = shape.tileW;
+      const tileH = shape.tileH;
+      const wLog2 = shape.wLog2;
+      const hLog2 = shape.hLog2;
+      const tileWMask = tileW - 1;
+      const tileHMask = tileH - 1;
+      const effPitch = pitchInBlocks > 0 ? pitchInBlocks : tileW;
+      const tilesPerRow = Math.floor((effPitch + tileW - 1) / tileW);
+      const isXor = shape.isXor;
+
+      for (let by = 0; by < blocksY; by += 1) {
+        const linRow = linearByteOffset + by * linearRowPitchBytes;
+        const tileY = by >>> hLog2;
+        const localY = by & tileHMask;
+        const tileRowBase = tileY * tilesPerRow;
+        for (let bx = 0; bx < blocksX; bx += 1) {
+          const tileX = bx >>> wLog2;
+          const localX = bx & tileWMask;
+          let intra = 0;
+          for (let i = 0; i < blkSizeLog2; i += 1) {
+            const term = eq[i];
+            if (term === 0) continue;
+            const coord = (term >>> 4) === 1 ? localX : localY;
+            if (((coord >>> (term & 0xf)) & 1) !== 0) {
+              intra |= 1 << i;
+            }
+          }
+          if (isXor) {
+            intra = applyGfx10Xor64k(intra, pipeBankXor);
+          }
+          const dstOff = tiledByteOffset + (tileRowBase + tileX) * blockBytes + intra;
+          const srcOff = linRow + bx * bytesPerBlock;
+          for (let b = 0; b < bytesPerBlock; b += 1) {
+            out[dstOff + b] = lin[srcOff + b];
+          }
         }
       }
     }
@@ -1064,6 +1241,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       let device = null;
       let labelPrefix = 'playgta6-gfx10-detile';
       let maxStagingBytes = 64 * 1024 * 1024; // 64 MiB safety cap for internal staging buffer
+      let maxBindGroupCacheEntries = DEFAULT_MAX_BIND_GROUP_CACHE_ENTRIES;
 
       if (deviceOrOptions && typeof deviceOrOptions === 'object') {
         if ('device' in deviceOrOptions) {
@@ -1077,6 +1255,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           ) {
             maxStagingBytes = deviceOrOptions.maxStagingBytes;
           }
+          if (
+            Number.isInteger(deviceOrOptions.maxBindGroupCacheEntries) &&
+            deviceOrOptions.maxBindGroupCacheEntries > 0
+          ) {
+            maxBindGroupCacheEntries = deviceOrOptions.maxBindGroupCacheEntries;
+          }
         } else {
           device = deviceOrOptions;
         }
@@ -1085,6 +1269,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       this._device = device;
       this._labelPrefix = labelPrefix;
       this._maxStagingBytes = maxStagingBytes;
+      this._maxBindGroupCacheEntries = maxBindGroupCacheEntries;
       this._destroyed = false;
 
       // Lazily created WebGPU pipeline & reusable uniform/staging resources.
@@ -1098,12 +1283,37 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       this._stagingBuffer = null;
       this._stagingBufferSize = 0;
 
-      // Single-slot bind group cache (avoids redundant createBindGroup calls on repeated buffer pairs).
-      this._lastSrcBuffer = null;
-      this._lastDstBuffer = null;
-      this._lastBindGroup = null;
+      // Bounded O(1)-touch/evict LRU bind-group cache (flat parallel arrays; zero allocations on hit).
+      this._bgCacheSrc = new Array(maxBindGroupCacheEntries).fill(null);
+      this._bgCacheDst = new Array(maxBindGroupCacheEntries).fill(null);
+      this._bgCacheGroup = new Array(maxBindGroupCacheEntries).fill(null);
+      this._bgCachePrev = new Int32Array(maxBindGroupCacheEntries).fill(-1);
+      this._bgCacheNext = new Int32Array(maxBindGroupCacheEntries).fill(-1);
+      this._bgCacheHead = -1;
+      this._bgCacheTail = -1;
+      this._bgCacheCount = 0;
 
       // Pre-allocated scratch & descriptor objects (zero allocations per dispatch in steady state).
+      this._checkedScratch = {
+        ok: false,
+        reason: null,
+        swizzleMode: 0,
+        bytesPerBlock: 0,
+        blocksX: 0,
+        blocksY: 0,
+        pitchInBlocks: 0,
+        pipeBankXor: 0,
+        srcByteOffset: 0,
+        dstByteOffset: 0,
+        dstRowPitchBytes: 0,
+        srcByteLimit: undefined,
+        tilesPerRow: 0,
+        workgroupsX: 0,
+        workgroupsY: 0,
+        tightRowBytes: 0,
+        srcFootprintBytes: 0,
+        dstFootprintBytes: 0,
+      };
       this._uniformScratch = new Uint32Array(DETILE_UNIFORM_U32_COUNT);
       this._computePassDesc = { label: `${this._labelPrefix}-pass` };
       this._bgEntry0 = { binding: 0, resource: { buffer: null } };
@@ -1132,20 +1342,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         height: 0,
         depthOrArrayLayers: 1,
       };
-      this._toTextureDispatchParams = {
-        srcBuffer: null,
-        dstBuffer: null,
-        swizzleMode: 0,
-        blocksX: 0,
-        blocksY: 0,
-        bytesPerBlock: 0,
-        pitchInBlocks: 0,
-        pipeBankXor: 0,
-        srcByteOffset: 0,
-        dstByteOffset: 0,
-        dstRowPitchBytes: 0,
-        srcByteLimit: undefined,
-      };
 
       // Sanitized telemetry counters.
       this._gpuDetileDispatches = 0;
@@ -1172,43 +1368,56 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       return lim;
     }
 
-    _validateDesc(desc, options) {
-      const requireBufferRowAlignment = Boolean(options && options.requireBufferRowAlignment);
-      const force256RowAlign = Boolean(options && options.force256RowAlign);
-
+    _validateDescInto(out, desc, requireBufferRowAlignment, force256RowAlign) {
+      out.ok = false;
       if (this._destroyed) {
-        return { ok: false, reason: 'detiler destroyed' };
+        out.reason = 'detiler destroyed';
+        return false;
       }
       if (!hasComputeDeviceCapabilities(this._device)) {
-        return { ok: false, reason: 'device lacks WebGPU compute capabilities' };
+        out.reason = 'device lacks WebGPU compute capabilities';
+        return false;
       }
       if (!desc || typeof desc !== 'object') {
-        return { ok: false, reason: 'missing descriptor' };
+        out.reason = 'missing descriptor';
+        return false;
       }
       if (desc.depth !== undefined && desc.depth !== 1) {
-        return { ok: false, reason: '3D textures are not supported by 2D thin GPU detiler' };
+        out.reason = '3D textures are not supported by 2D thin GPU detiler';
+        return false;
       }
       if (desc.dimension !== undefined && desc.dimension !== '2d' && desc.dimension !== 2) {
-        return { ok: false, reason: 'only 2D thin textures are supported' };
+        out.reason = 'only 2D thin textures are supported';
+        return false;
       }
 
       const swizzleMode = resolveSwizzleMode(desc);
       const bytesPerBlock = desc.bytesPerBlock;
-      const shape = getGfx10TileShape2D(swizzleMode, bytesPerBlock);
+      const shape = getTileShapeFast(swizzleMode, bytesPerBlock);
       if (!shape.valid) {
-        return { ok: false, reason: 'unsupported swizzleMode or bytesPerBlock' };
+        out.reason = 'unsupported swizzleMode or bytesPerBlock';
+        return false;
       }
 
       const blocksX = desc.blocksX;
       const blocksY = desc.blocksY;
       if (!Number.isInteger(blocksX) || !Number.isInteger(blocksY) || blocksX < 1 || blocksY < 1) {
-        return { ok: false, reason: 'blocksX and blocksY must be positive integers' };
+        out.reason = 'blocksX and blocksY must be positive integers';
+        return false;
       }
 
-      const grid = computeDetileDispatchGrid(blocksX, blocksY, bytesPerBlock);
+      const threadsX =
+        bytesPerBlock === 1
+          ? (blocksX + 3) >>> 2
+          : bytesPerBlock === 2
+            ? (blocksX + 1) >>> 1
+            : blocksX;
+      const workgroupsX = Math.ceil(threadsX / DETILE_WORKGROUP_SIZE_X);
+      const workgroupsY = Math.ceil(blocksY / DETILE_WORKGROUP_SIZE_Y);
       const maxWg = this._getMaxWorkgroupsPerDimension();
-      if (grid.workgroupsX > maxWg || grid.workgroupsY > maxWg) {
-        return { ok: false, reason: 'dispatch workgroup dimensions exceed device limit' };
+      if (workgroupsX > maxWg || workgroupsY > maxWg) {
+        out.reason = 'dispatch workgroup dimensions exceed device limit';
+        return false;
       }
 
       const pitchInBlocks =
@@ -1216,7 +1425,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
           ? desc.pitchInBlocks
           : blocksX;
       if (!Number.isInteger(pitchInBlocks) || pitchInBlocks < blocksX) {
-        return { ok: false, reason: 'pitchInBlocks must be an integer >= blocksX' };
+        out.reason = 'pitchInBlocks must be an integer >= blocksX';
+        return false;
       }
 
       const srcByteOffset = desc.srcByteOffset !== undefined ? desc.srcByteOffset : 0;
@@ -1227,10 +1437,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         !Number.isInteger(dstByteOffset) ||
         dstByteOffset < 0
       ) {
-        return { ok: false, reason: 'srcByteOffset and dstByteOffset must be non-negative integers' };
+        out.reason = 'srcByteOffset and dstByteOffset must be non-negative integers';
+        return false;
       }
       if ((dstByteOffset & 3) !== 0) {
-        return { ok: false, reason: 'dstByteOffset must be 4-byte aligned' };
+        out.reason = 'dstByteOffset must be 4-byte aligned';
+        return false;
       }
 
       const tightRowBytes = blocksX * bytesPerBlock;
@@ -1244,17 +1456,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
 
       if (!Number.isInteger(dstRowPitchBytes) || dstRowPitchBytes < tightRowBytes) {
-        return { ok: false, reason: 'dstRowPitchBytes must be an integer >= blocksX * bytesPerBlock' };
+        out.reason = 'dstRowPitchBytes must be an integer >= blocksX * bytesPerBlock';
+        return false;
       }
       if (force256RowAlign && (dstRowPitchBytes % WEBGPU_BYTES_PER_ROW_ALIGNMENT) !== 0) {
-        return { ok: false, reason: 'dstRowPitchBytes must be 256-byte aligned for texture copy' };
+        out.reason = 'dstRowPitchBytes must be 256-byte aligned for texture copy';
+        return false;
       }
       if (
         (requireBufferRowAlignment ||
           (desc.dstRowPitchBytes !== undefined && desc.dstRowPitchBytes !== 0)) &&
         (dstRowPitchBytes & 3) !== 0
       ) {
-        return { ok: false, reason: 'dstRowPitchBytes must be 4-byte aligned for race-free u32 writes' };
+        out.reason = 'dstRowPitchBytes must be 4-byte aligned for race-free u32 writes';
+        return false;
       }
 
       const pipeBankXor = shape.isXor ? (desc.pipeBankXor || 0) & 0xff : 0;
@@ -1262,48 +1477,46 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         ? 0
         : Math.floor((pitchInBlocks + shape.tileW - 1) / shape.tileW);
 
-      const srcFootprintBytes = computeGfx10TiledFootprint2D(
-        swizzleMode,
-        blocksX,
-        blocksY,
-        bytesPerBlock,
-        pitchInBlocks
-      );
+      const srcFootprintBytes = shape.isLinear
+        ? pitchInBlocks * bytesPerBlock * blocksY
+        : tilesPerRow * Math.floor((blocksY + shape.tileH - 1) / shape.tileH) * shape.blockBytes;
       const dstFootprintBytes = dstRowPitchBytes * blocksY;
       if (srcFootprintBytes <= 0 || dstFootprintBytes <= 0) {
-        return { ok: false, reason: 'invalid surface byte footprint' };
+        out.reason = 'invalid surface byte footprint';
+        return false;
       }
       if (srcByteOffset + srcFootprintBytes > 0xffffffff || dstByteOffset + dstFootprintBytes > 0xffffffff) {
-        return { ok: false, reason: 'buffer offset exceeds 32-bit WGSL storage address space' };
+        out.reason = 'buffer offset exceeds 32-bit WGSL storage address space';
+        return false;
       }
 
-      let srcByteLimit = desc.srcByteLimit;
+      const srcByteLimit = desc.srcByteLimit;
       if (srcByteLimit !== undefined) {
         if (!Number.isInteger(srcByteLimit) || srcByteLimit < 0 || srcByteLimit > 0xffffffff) {
-          return { ok: false, reason: 'srcByteLimit must be a valid uint32 byte count' };
+          out.reason = 'srcByteLimit must be a valid uint32 byte count';
+          return false;
         }
       }
 
-      return {
-        ok: true,
-        reason: null,
-        swizzleMode,
-        bytesPerBlock,
-        blocksX,
-        blocksY,
-        pitchInBlocks,
-        pipeBankXor,
-        srcByteOffset,
-        dstByteOffset,
-        dstRowPitchBytes,
-        srcByteLimit,
-        tilesPerRow,
-        workgroupsX: grid.workgroupsX,
-        workgroupsY: grid.workgroupsY,
-        tightRowBytes,
-        srcFootprintBytes,
-        dstFootprintBytes,
-      };
+      out.ok = true;
+      out.reason = null;
+      out.swizzleMode = swizzleMode;
+      out.bytesPerBlock = bytesPerBlock;
+      out.blocksX = blocksX;
+      out.blocksY = blocksY;
+      out.pitchInBlocks = pitchInBlocks;
+      out.pipeBankXor = pipeBankXor;
+      out.srcByteOffset = srcByteOffset;
+      out.dstByteOffset = dstByteOffset;
+      out.dstRowPitchBytes = dstRowPitchBytes;
+      out.srcByteLimit = srcByteLimit;
+      out.tilesPerRow = tilesPerRow;
+      out.workgroupsX = workgroupsX;
+      out.workgroupsY = workgroupsY;
+      out.tightRowBytes = tightRowBytes;
+      out.srcFootprintBytes = srcFootprintBytes;
+      out.dstFootprintBytes = dstFootprintBytes;
+      return true;
     }
 
     /**
@@ -1313,7 +1526,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
      * @returns {boolean}
      */
     canDetile(desc) {
-      return this._validateDesc(desc, { requireBufferRowAlignment: false }).ok;
+      return this._validateDescInto(this._checkedScratch, desc, false, false);
     }
 
     _ensurePipeline() {
@@ -1394,20 +1607,138 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
     }
 
-    _getOrCreateBindGroup(srcBuffer, dstBuffer) {
-      if (
-        this._lastBindGroup !== null &&
-        this._lastSrcBuffer === srcBuffer &&
-        this._lastDstBuffer === dstBuffer
-      ) {
-        return this._lastBindGroup;
+    _bgCachePromoteToHead(idx) {
+      if (this._bgCacheHead === idx) {
+        return;
       }
+      const prev = this._bgCachePrev[idx];
+      const next = this._bgCacheNext[idx];
+      if (prev !== -1) this._bgCacheNext[prev] = next;
+      if (next !== -1) this._bgCachePrev[next] = prev;
+      if (this._bgCacheTail === idx) this._bgCacheTail = prev;
+      this._bgCachePrev[idx] = -1;
+      this._bgCacheNext[idx] = this._bgCacheHead;
+      if (this._bgCacheHead !== -1) {
+        this._bgCachePrev[this._bgCacheHead] = idx;
+      } else {
+        this._bgCacheTail = idx;
+      }
+      this._bgCacheHead = idx;
+    }
+
+    _bgCacheUnlinkSlot(idx) {
+      const prev = this._bgCachePrev[idx];
+      const next = this._bgCacheNext[idx];
+      if (prev !== -1) this._bgCacheNext[prev] = next;
+      else if (this._bgCacheHead === idx) this._bgCacheHead = next;
+      if (next !== -1) this._bgCachePrev[next] = prev;
+      else if (this._bgCacheTail === idx) this._bgCacheTail = prev;
+      this._bgCachePrev[idx] = -1;
+      this._bgCacheNext[idx] = -1;
+      this._bgCacheSrc[idx] = null;
+      this._bgCacheDst[idx] = null;
+      this._bgCacheGroup[idx] = null;
+      this._bgCacheCount -= 1;
+    }
+
+    _clearBindGroupCache() {
+      this._bgCacheSrc.fill(null);
+      this._bgCacheDst.fill(null);
+      this._bgCacheGroup.fill(null);
+      this._bgCachePrev.fill(-1);
+      this._bgCacheNext.fill(-1);
+      this._bgCacheHead = -1;
+      this._bgCacheTail = -1;
+      this._bgCacheCount = 0;
+    }
+
+    /**
+     * Evict any cached bind group referencing `buffer` (call when a caller-owned or internal
+     * staging buffer is destroyed or reallocated).
+     *
+     * @param {object | null | undefined} buffer
+     * @returns {number} Number of evicted bind group cache entries.
+     */
+    invalidateBuffer(buffer) {
+      if (!buffer || this._bgCacheCount === 0) {
+        return 0;
+      }
+      let evicted = 0;
+      let idx = this._bgCacheHead;
+      while (idx !== -1) {
+        const next = this._bgCacheNext[idx];
+        if (this._bgCacheSrc[idx] === buffer || this._bgCacheDst[idx] === buffer) {
+          this._bgCacheUnlinkSlot(idx);
+          evicted += 1;
+        }
+        idx = next;
+      }
+      return evicted;
+    }
+
+    _getOrCreateBindGroup(srcBuffer, dstBuffer) {
+      const srcArr = this._bgCacheSrc;
+      const dstArr = this._bgCacheDst;
+      const grpArr = this._bgCacheGroup;
+      const nextArr = this._bgCacheNext;
+
+      // Walk MRU->LRU chain (O(1) hit for recently used pairs, zero allocations).
+      let idx = this._bgCacheHead;
+      while (idx !== -1) {
+        const next = nextArr[idx];
+        if (srcArr[idx] === srcBuffer && dstArr[idx] === dstBuffer) {
+          const cached = grpArr[idx];
+          if (cached !== null && cached.destroyed !== true) {
+            this._bgCachePromoteToHead(idx);
+            return cached;
+          }
+          this._bgCacheUnlinkSlot(idx);
+          break;
+        }
+        idx = next;
+      }
+
       this._bgEntry1.resource.buffer = srcBuffer;
       this._bgEntry2.resource.buffer = dstBuffer;
-      const bindGroup = this._device.createBindGroup(this._bgDesc);
-      this._lastSrcBuffer = srcBuffer;
-      this._lastDstBuffer = dstBuffer;
-      this._lastBindGroup = bindGroup;
+      let bindGroup;
+      try {
+        bindGroup = this._device.createBindGroup(this._bgDesc);
+      } finally {
+        this._bgEntry1.resource.buffer = null;
+        this._bgEntry2.resource.buffer = null;
+      }
+
+      // Select slot: reuse free slot if below capacity, else evict LRU tail in O(1).
+      const cap = this._maxBindGroupCacheEntries;
+      let slot = -1;
+      if (this._bgCacheCount < cap) {
+        for (let i = 0; i < cap; i += 1) {
+          if (grpArr[i] === null) {
+            slot = i;
+            break;
+          }
+        }
+      } else {
+        slot = this._bgCacheTail;
+        if (slot !== -1) {
+          this._bgCacheUnlinkSlot(slot);
+        }
+      }
+
+      if (slot !== -1 && bindGroup) {
+        srcArr[slot] = srcBuffer;
+        dstArr[slot] = dstBuffer;
+        grpArr[slot] = bindGroup;
+        this._bgCachePrev[slot] = -1;
+        this._bgCacheNext[slot] = this._bgCacheHead;
+        if (this._bgCacheHead !== -1) {
+          this._bgCachePrev[this._bgCacheHead] = slot;
+        } else {
+          this._bgCacheTail = slot;
+        }
+        this._bgCacheHead = slot;
+        this._bgCacheCount += 1;
+      }
       return bindGroup;
     }
 
@@ -1415,7 +1746,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (requiredBytes > this._maxStagingBytes) {
         return null;
       }
-      if (this._stagingBuffer !== null && this._stagingBufferSize >= requiredBytes) {
+      if (
+        this._stagingBuffer !== null &&
+        this._stagingBuffer.destroyed !== true &&
+        this._stagingBufferSize >= requiredBytes
+      ) {
         return this._stagingBuffer;
       }
       const nextSize = Math.min(
@@ -1433,16 +1768,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (!nextBuffer) {
         return null;
       }
-      if (this._stagingBuffer && typeof this._stagingBuffer.destroy === 'function') {
-        try {
-          this._stagingBuffer.destroy();
-        } catch (_) {
-          // ignore cleanup error
+      const prevStaging = this._stagingBuffer;
+      if (prevStaging) {
+        this.invalidateBuffer(prevStaging);
+        if (typeof prevStaging.destroy === 'function') {
+          try {
+            prevStaging.destroy();
+          } catch (_) {
+            // ignore cleanup error
+          }
         }
-      }
-      if (this._lastDstBuffer === this._stagingBuffer) {
-        this._lastDstBuffer = null;
-        this._lastBindGroup = null;
       }
       this._stagingBuffer = nextBuffer;
       this._stagingBufferSize = nextSize;
@@ -1458,26 +1793,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       };
     }
 
-    /**
-     * Encode a GPU compute pass that detiles a 2D GFX10 tiled source buffer into a linear
-     * destination buffer. Zero steady-state allocations.
-     *
-     * @param {GPUCommandEncoder} encoder
-     * @param {object} params
-     */
-    detileBufferToBuffer(encoder, params) {
-      if (!encoder || typeof encoder.beginComputePass !== 'function') {
-        return this._recordFallback('invalid GPUCommandEncoder');
-      }
-      const checked = this._validateDesc(params, { requireBufferRowAlignment: true });
-      if (!checked.ok) {
-        return this._recordFallback(checked.reason);
-      }
-
-      const srcBuffer = params.srcBuffer;
-      const dstBuffer = params.dstBuffer;
+    _detileBufferToBufferChecked(encoder, srcBuffer, dstBuffer, checked) {
       if (!srcBuffer || !dstBuffer) {
         return this._recordFallback('missing srcBuffer or dstBuffer');
+      }
+      if (srcBuffer.destroyed === true || dstBuffer.destroyed === true) {
+        this.invalidateBuffer(srcBuffer);
+        this.invalidateBuffer(dstBuffer);
+        return this._recordFallback('srcBuffer or dstBuffer is destroyed');
       }
 
       const dstRequiredSize = checked.dstByteOffset + checked.dstFootprintBytes;
@@ -1552,6 +1875,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     /**
+     * Encode a GPU compute pass that detiles a 2D GFX10 tiled source buffer into a linear
+     * destination buffer. Zero steady-state allocations.
+     *
+     * @param {GPUCommandEncoder} encoder
+     * @param {object} params
+     */
+    detileBufferToBuffer(encoder, params) {
+      if (!encoder || typeof encoder.beginComputePass !== 'function') {
+        return this._recordFallback('invalid GPUCommandEncoder');
+      }
+      const checked = this._checkedScratch;
+      if (!this._validateDescInto(checked, params, true, false)) {
+        return this._recordFallback(checked.reason);
+      }
+      return this._detileBufferToBufferChecked(encoder, params.srcBuffer, params.dstBuffer, checked);
+    }
+
+    /**
      * Dispatch compute detiling into a 256-byte-row-aligned linear staging buffer, and optionally
      * encode `copyBufferToTexture` into `params.dstTexture`.
      *
@@ -1562,11 +1903,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (!encoder || typeof encoder.beginComputePass !== 'function') {
         return this._recordFallback('invalid GPUCommandEncoder');
       }
-      const checked = this._validateDesc(params, {
-        requireBufferRowAlignment: true,
-        force256RowAlign: true,
-      });
-      if (!checked.ok) {
+      const checked = this._checkedScratch;
+      if (!this._validateDescInto(checked, params, true, true)) {
         return this._recordFallback(checked.reason);
       }
       if (!params.srcBuffer) {
@@ -1581,6 +1919,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       const requiredStagingBytes = checked.dstByteOffset + checked.dstFootprintBytes;
       let stagingBuffer = params.stagingBuffer || null;
       if (stagingBuffer) {
+        if (stagingBuffer.destroyed === true) {
+          this.invalidateBuffer(stagingBuffer);
+          return this._recordFallback('provided stagingBuffer is destroyed');
+        }
         if (typeof stagingBuffer.size === 'number' && stagingBuffer.size < requiredStagingBytes) {
           return this._recordFallback('provided stagingBuffer is too small');
         }
@@ -1591,24 +1933,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
       }
 
-      // Reuse pre-allocated dispatch params object (zero steady-state allocations).
-      const dp = this._toTextureDispatchParams;
-      dp.srcBuffer = params.srcBuffer;
-      dp.dstBuffer = stagingBuffer;
-      dp.swizzleMode = checked.swizzleMode;
-      dp.blocksX = checked.blocksX;
-      dp.blocksY = checked.blocksY;
-      dp.bytesPerBlock = checked.bytesPerBlock;
-      dp.pitchInBlocks = checked.pitchInBlocks;
-      dp.pipeBankXor = checked.pipeBankXor;
-      dp.srcByteOffset = checked.srcByteOffset;
-      dp.dstByteOffset = checked.dstByteOffset;
-      dp.dstRowPitchBytes = checked.dstRowPitchBytes;
-      dp.srcByteLimit = checked.srcByteLimit;
-
-      const dispatchRes = this.detileBufferToBuffer(encoder, dp);
-      dp.srcBuffer = null;
-      dp.dstBuffer = null;
+      const dispatchRes = this._detileBufferToBufferChecked(
+        encoder,
+        params.srcBuffer,
+        stagingBuffer,
+        checked
+      );
       if (!dispatchRes.ok) {
         return dispatchRes;
       }
@@ -1652,7 +1982,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         this._copyExtent.height = copyHeight;
         this._copyExtent.depthOrArrayLayers = 1;
 
-        encoder.copyBufferToTexture(this._copySrcDesc, this._copyDstDesc, this._copyExtent);
+        try {
+          encoder.copyBufferToTexture(this._copySrcDesc, this._copyDstDesc, this._copyExtent);
+        } finally {
+          this._copySrcDesc.buffer = null;
+          this._copyDstDesc.texture = null;
+        }
         copiedToTexture = true;
       }
 
@@ -1684,15 +2019,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     /**
-     * Idempotent GPU resource cleanup. Destroys owned uniform & staging buffers without touching
-     * caller-owned buffers.
+     * Reset telemetry counters to zero without releasing compiled pipeline or staging buffers.
      */
-    destroy() {
-      if (this._destroyed) {
-        return;
-      }
-      this._destroyed = true;
+    resetStats() {
+      this._gpuDetileDispatches = 0;
+      this._gpuDetileBytes = 0;
+      this._gpuDetileFallbackCount = 0;
+    }
 
+    _releaseGpuResources() {
       if (this._uniformBuffer && typeof this._uniformBuffer.destroy === 'function') {
         try {
           this._uniformBuffer.destroy();
@@ -1716,15 +2051,40 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       this._stagingBuffer = null;
       this._stagingBufferSize = 0;
       this._pipelineCompiled = false;
-      this._lastSrcBuffer = null;
-      this._lastDstBuffer = null;
-      this._lastBindGroup = null;
+      this._clearBindGroupCache();
       this._bgEntry0.resource.buffer = null;
       this._bgEntry1.resource.buffer = null;
       this._bgEntry2.resource.buffer = null;
       this._bgDesc.layout = null;
       this._copySrcDesc.buffer = null;
       this._copyDstDesc.texture = null;
+    }
+
+    /**
+     * Tear down device-scoped GPU resources & bind-group cache for device-lost recovery,
+     * optionally rebinding a replacement `GPUDevice` and keeping the detiler active.
+     *
+     * @param {GPUDevice | null} [newDevice]
+     */
+    reset(newDevice) {
+      this._releaseGpuResources();
+      this.resetStats();
+      if (arguments.length > 0) {
+        this._device = newDevice || null;
+        this._destroyed = false;
+      }
+    }
+
+    /**
+     * Idempotent GPU resource cleanup. Destroys owned uniform & staging buffers without touching
+     * caller-owned buffers.
+     */
+    destroy() {
+      if (this._destroyed) {
+        return;
+      }
+      this._destroyed = true;
+      this._releaseGpuResources();
       this._device = null;
     }
   }
@@ -1735,6 +2095,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     DETILE_WORKGROUP_SIZE_Y,
     DETILE_UNIFORM_U32_COUNT,
     DETILE_UNIFORM_BYTE_SIZE,
+    DEFAULT_MAX_BIND_GROUP_CACHE_ENTRIES,
     GFX10_SWIZZLE_MODE,
     BUFFER_USAGE,
     SHADER_STAGE,
