@@ -11,6 +11,7 @@
   path); replay it with run_native_boot.py --input-script <file>. -FreshSetup uses a new empty save dir so the setup screens appear. F11 toggles fullscreen. -PresentMode auto|fifo|mailbox|immediate picks the window present mode (auto: mailbox, immediate, fifo; unsupported falls back, logged); -MaxFps N caps the host present rate (0 = off, guest pacing unchanged). -ConsoleTiming honors the title's sync interval (30 fps menus). Stop: close the window or Ctrl+C;
   without -MaxMs the run lasts 2 h. -Update: if the checkout has no uncommitted tracked changes, switch to main when detached and fast-forward to origin/main (never resets; otherwise prints why and continues); every start warns when behind origin/main. See docs/PLAY_LOCALLY.md. Game files stay outside the repo.
   -Prebuilt: play the ready-made build in $env:PLAYGTA6_PREBUILT_DIR (default %LOCALAPPDATA%\playgta6\prebuilt, made by tools/update_prebuilt.ps1) with -TrustBuild; never builds, prints its source commit and how far behind origin/main it is.
+  -InputScript <preset> (e.g. menu-to-ingame) plays that script first, then your real keyboard/pad takes over: at the end of the script or at your first key/pad press, whichever comes first (logged as "input: script finished, host input active"). Without it (-InputScript none, the default) only you play.
   -Keymap <file> rebinds keys/mouse (default %LOCALAPPDATA%\playgta6\keymap.ini, written on first run; see docs).
   -SkipShader <hash[]>: each hash becomes its own --skip-shader (the native executor skips every draw/dispatch of that shader). -SafeSkips adds the built-in list of known GPU-hang shaders ($SafeSkipShaders in this script). -ExtraArgs <string[]>: further playgta6_boot options, appended verbatim after `--`.
 .EXAMPLE
@@ -60,6 +61,7 @@ play_native.ps1: build (if stale) and play natively.
   -PresentMode   auto|fifo|mailbox|immediate     -MaxFps N  (0 = off)
   -AudioMmcss    pro-audio|audio|off  (WASAPI render thread MMCSS class; A/B for audio-on fps drops)
   -ConsoleTiming honor the title's sync interval (menus at the console's 30 fps instead of 60)
+  -InputScript   menu-to-ingame (and the other presets): scripted menus first, then your keyboard/pad takes over (default none)
   -Record        save real input to %LOCALAPPDATA%\playgta6\recordings   -Keymap <file>  rebind keys
   -Prebuilt      play the ready-made build (no compile; refresh it with tools\update_prebuilt.ps1)
   -SkipShader h1,h2  skip these shader hashes (one --skip-shader each; quote them: '0x...')
@@ -138,6 +140,8 @@ if (@($ExtraArgs).Count -eq 1 -and "$($ExtraArgs[0])" -match '\s|["'']|^-{1,2}[A
 }
 $tail += $ExtraArgs
 if ($tail.Count) { $argv += "--"; $argv += $tail }
+$inputPlan = if ($InputScript -eq "none") { "host input (keyboard/pad) only" } else { "script $InputScript first, then host input (keyboard/pad) takes over at its end or at your first key/pad press" }
+Write-Host "[play] input: $inputPlan"
 if ($DryRun) {
     if ($Prebuilt) { Write-Host "[dry-run] run dir: $(Join-Path $RunsDir $Name)" }
     Write-Host "[dry-run] build dir: $BuildDir; run name: $Name; input script: $InputScript (preset $preset); shader pack: $(if ($ShaderPack) { $ShaderPack } else { '(auto-picked by run_native_boot.py)' })"

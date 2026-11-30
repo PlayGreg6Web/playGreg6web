@@ -63,7 +63,7 @@ error, and `lift_cache.clear_program`, `clean_build_dirs` and its `remove_tree` 
 | F3 | Stats overlay on / off (fps, frame-time graph, present mode, draws, GPU ms, audio underruns, fault text); `--overlay` starts with it on |
 | Ctrl+F7 / F8 / F9 / F10 | `--show-target` only: next mip / next layer / previous target / next target |
 
-Window focus loss releases every key, button, stick and the pad too (and stops rumble), so nothing sticks; F-key hotkeys are consumed by the window and never reach the game. Real input is never mixed with `--input-script` (the script wins). The most recently active XInput pad (any button, trigger or stick past the deadzone) drives the single local user and switches on activity, so a second controller or a pad that reconnects in another slot just works; empty slots are re-scanned about once a second. No extra users or sign-in.
+Window focus loss releases every key, button, stick and the pad too (and stops rumble), so nothing sticks; F-key hotkeys are consumed by the window and never reach the game. Real input is never mixed with `--input-script`: the script drives first, then host input takes over for good (see `--host-input` below). The most recently active XInput pad (any button, trigger or stick past the deadzone) drives the single local user and switches on activity, so a second controller or a pad that reconnects in another slot just works; empty slots are re-scanned about once a second. No extra users or sign-in.
 
 These window hotkeys live in one table (`runtime/os/window_hotkeys.h`) and are rebindable in `keymap.ini` `[hotkeys]`
 (see "Rebinding keys"); `play_native.ps1 -Help` lists them. Esc stays the pad Menu button.
@@ -217,7 +217,13 @@ First frame about 30 s after load; the intro follows later. The first build take
 `playgta6_boot --host-input` feeds the host's first connected XInput pad and the keyboard into GameInput. The harness has
 no window of its own, so the flag is opt-in and keys are read globally. It uses the table above plus I J K L (right
 stick), Shift / Ctrl (L3 / R3) and Z / C (LT / RT). Raw values pass through; the title's adapter applies the deadzones;
-the pad wins per axis when it is deflected more. `--input-script` takes precedence when both are given.
+the pad wins per axis when it is deflected more.
+
+With `--input-script` too, the script drives until it finishes or until your first real key/pad event (any button, a
+stick or trigger past a drift deadzone, window focused), whichever comes first; the script then releases what it holds,
+and from there on only your keyboard/pad is read. This happens once per run and is logged:
+`[harness] input: script finished, host input active` (or `input: host key/pad event, script stopped, host input active`).
+`play_native.ps1 -InputScript <preset>` does exactly this.
 
 ### Rebinding keys and mouse look: `keymap.ini`
 `--host-input` loads `%LOCALAPPDATA%\playgta6\keymap.ini` (written with the documented defaults on the first run) or the
@@ -285,6 +291,10 @@ Logic: `tools/repo_update.py` (tests: `tests/test_repo_update.py`).
   handled by the window: it reaches the title as Menu (see the keyboard table).
 - **Guest fault.** The window stays open on the last frame with the title `GUEST FAULT ...`; the console prints the
   `tools/fault_report.py` output right away. Close the window to exit (the report is then finalised as usual).
+
+Skip the menus, then play yourself: `.\tools\play_native.ps1 -InputScript menu-to-ingame` presses through the account
+picker and menus, and your keyboard/pad takes over when the script ends or at your first press (e.g. Enter on the picker
+if you are faster than the script). `-InputScript none` (the default) leaves everything to you.
 
 Other options: `-InputScript none|start-screen|menu-flow|menu-flow-2|menu-flow-3|menu-flow-4|menu-to-ingame|menu-to-ingame-setup`
 (scripted setup input instead of waiting for you; default `none`), `-MaxMs` (default 2 h; closes the window

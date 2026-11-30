@@ -2560,6 +2560,8 @@ int main(int argc, char** argv) {
     // the browser's input bridge writes (the title reads it through the GameInput adapter).
     static playgta6::InputState script_input{};
     static std::unique_ptr<playgta6::guest::InputScriptPlayer> script_player;
+    static playgta6::InputState host_state{};
+    static playgta6::guest::InputHandover input_handover;
     if (!g_options.watch_gpu_va.empty()) {
         std::string error;
         if (!gpu::va_watch::configure(g_options.watch_gpu_va, &error)) {
@@ -2634,9 +2636,21 @@ int main(int argc, char** argv) {
         // press edge so the title's next GameInput reading still sees it once, as with --host-input.
         script_player->set_on_write([] { playgta6::os::scarlett::sample_game_input_presses(); });
         script_player->set_log(true);
+        if (g_options.host_input) {
+            // Script first, then the real keyboard/pad: at the end of the script or at the first host event.
+            script_player->set_live_yield_probe([] { return playgta6::guest::host_input_active(host_state); });
+            script_player->set_on_done([](bool yielded) {
+                const auto reason = yielded ? playgta6::guest::HandoverReason::HostInput
+                                            : playgta6::guest::HandoverReason::ScriptFinished;
+                if (input_handover.engage(reason)) {
+                    playgta6::os::scarlett::set_game_input_state(&host_state);
+                    std::fprintf(stderr, "[harness] %s\n", playgta6::guest::InputHandover::message(reason));
+                }
+            });
+        }
         script_player->start();
-    } else if (g_options.host_input) {
-        static playgta6::InputState host_state{};
+    }
+    if (g_options.host_input) {
         static playgta6::guest::host_input::HostInputSource host_source(&host_state);
         {
             playgta6::guest::keymap::Keymap map;
@@ -2652,7 +2666,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[harness] keymap: %s%s\n", used.empty() ? "built-in table" : used.c_str(),
                          map.mouse_look ? " (mouse look on)" : "");
         }
-        playgta6::os::scarlett::set_game_input_state(&host_state);
+        if (!script_player) {
+            playgta6::os::scarlett::set_game_input_state(&host_state);
+        }
         playgta6::os::scarlett::set_game_input_press_sampler(true);
         static playgta6::guest::InputRecorder recorder;
         if (!g_options.record_input.empty()) {
@@ -2668,7 +2684,8 @@ int main(int argc, char** argv) {
         g_host_source.store(&host_source);
 #endif
         host_source.start();
-        std::fprintf(stderr, "[harness] host input: XInput pad + keyboard\n");
+        std::fprintf(stderr, "[harness] host input: XInput pad + keyboard%s\n",
+                     script_player ? " (after the input script)" : "");
     }
     if (!g_options.record_input.empty() && !g_options.host_input) {
         std::fprintf(stderr, "[harness] --record-input needs --host-input\n");

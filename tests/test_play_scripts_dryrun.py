@@ -42,6 +42,16 @@ class PlayScriptsDryRunTests(unittest.TestCase):
         self.assertIn(f"--build-dir {self.tmp}", out)
         self.assertIn(f"--shader-pack {self.pack}", out)
 
+    def test_play_native_input_script_then_host_input(self) -> None:
+        base = ("-Prebuilt", "-Name", "dry4", "-ShaderPack", str(self.pack))
+        out = self.run_script("play_native.ps1", *base, "-InputScript", "menu-to-ingame",
+                              PLAYGTA6_PREBUILT_DIR=str(self.tmp))
+        self.assertIn("--preset menu-to-ingame", out)
+        self.assertIn("script menu-to-ingame first, then host input (keyboard/pad) takes over", out)
+        out = self.run_script("play_native.ps1", *base, PLAYGTA6_PREBUILT_DIR=str(self.tmp))
+        self.assertIn("--preset long", out)
+        self.assertIn("host input (keyboard/pad) only", out)
+
     def test_play_native_extra_args_single_string(self) -> None:
         # `powershell -File ... -ExtraArgs 'a','b'` delivers one string "a,b"; it must still become two args.
         base = ("-Prebuilt", "-Name", "dry3", "-ShaderPack", str(self.pack))

@@ -5,7 +5,7 @@
 // Polls the host's XInput pads and the keyboard and writes the result into the same
 // playgta6::InputState the browser's input bridge fills, so the title reads it through the
 // unchanged GameInput adapter. Raw values are passed through: the adapter applies the deadzones.
-// Keyboard table: docs/PLAY_LOCALLY.md. Not used together with --input-script.
+// Keyboard table: docs/PLAY_LOCALLY.md. With --input-script the script goes first and this takes over (input_script.h, InputHandover).
 
 #include <array>
 #include <atomic>
