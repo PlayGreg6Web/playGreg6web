@@ -57,6 +57,7 @@
 #include "gpu/native_exec/interstage_compat.h"
 #include "gpu/native_exec/inflight_model.h"
 #include "gpu/native_exec/time_split_model.h"
+#include "gpu/native_exec/layout_limit_model.h"
 #include "gpu/native_exec/layout_model.h"
 #include "gpu/native_exec/m1_model.h"
 #include "gpu/native_exec/memory_model.h"
@@ -787,6 +788,7 @@ struct NativeExecutor::Impl {
     DeviceFeatures features;
     uint32_t max_workgroups_per_dim = 65535;
     StageLimits stage_limits;  // the device's per-stage binding limits (fit_pipeline_layout)
+    layout_limits::OverLimitTable layout_over_limit;  // pipelines over a limit, by shader hash (note_layout_fit)
     uint64_t fit_dummy_owner = 0;
     uint64_t frame_count = 0;
     std::atomic<bool> lost{false};  // set by Dawn's device-lost callback (any thread)
@@ -5045,6 +5047,32 @@ struct NativeExecutor::Impl {
         return device.CreateBindGroup(&bd);
     }
 
+    // Diagnosis only (layout_limit_model.h): Dawn's "exceeds the per-stage limit" errors name no shader, so
+    // a pipeline whose title layout, or whose WGSL alone (what layout:'auto' needs), has more bindings in a
+    // stage than the device allows is recorded under its shader hashes for the boot report. Nothing here
+    // changes what is created.
+    void note_layout_fit(bool compute, const ShaderEntry& first, const ShaderEntry* fragment, const PlEntry* pl,
+                         const std::vector<FitStage>& stages) {
+        auto hash_of = [](const ShaderEntry& e) { return e.hash ? e.hash : e.reflect_hash; };
+        const std::array<uint64_t, 2> hashes{hash_of(first), fragment ? hash_of(*fragment) : 0};
+        const uint32_t mask = compute ? 4u : fragment ? 3u : 1u;
+        size_t over = 0;
+        if (pl) {
+            layout_limits::StageCounts lc;
+            for (const auto& g : pl->entry_groups)
+                for (const LayoutEntry& le : g) lc.add({le.visibility, le.kind, le.subtype});
+            over += layout_over_limit.note(compute, hashes, mask, lc, stage_limits, layout_limits::OverLimitRow::Source::Layout);
+        }
+        size_t ng = 0;
+        for (const FitStage& st : stages)
+            if (st.groups) ng = std::max(ng, st.groups->size());
+        layout_limits::StageCounts wc;
+        for (size_t g = 0; g < ng; ++g)
+            for (const FitBinding& f : merge_fit_group(stages, g)) wc.add(limit_entry_of(f));
+        over += layout_over_limit.note(compute, hashes, mask, wc, stage_limits, layout_limits::OverLimitRow::Source::Wgsl);
+        if (over) ++stats.layout_over_limit_pipelines;
+    }
+
     // The title's explicit layout fitted to the pipeline's WGSL (layout_model.h): null when the layout
     // serves the WGSL as it is (or is a manifest layout, or would stay over the limits). A group 0 that
     // the remap binds (`meta.remap`, or the title's layout is over a per-stage limit: the remap then
@@ -7003,6 +7031,7 @@ struct NativeExecutor::Impl {
         auto_meta.gen = ++pipeline_gen_counter;
         FitDummies fit;
         wgpu::PipelineLayout fitted_pl;
+        note_layout_fit(false, vs, fs, pl, {{kFitVertex, &groups_of(vs)}, {kFitFragment, fs ? &groups_of(*fs) : nullptr}});
         if (!auto_layout) {
             const std::vector<FitStage> st = {{kFitVertex, &groups_of(vs)}, {kFitFragment, fs ? &groups_of(*fs) : nullptr}};
             fitted_pl = fit_pipeline_layout(
@@ -7468,6 +7497,7 @@ struct NativeExecutor::Impl {
         wgpu::ComputePipelineDescriptor cd{};
         FitDummies fit;
         wgpu::PipelineLayout fitted_pl;
+        note_layout_fit(true, cs, nullptr, pl, {{kFitCompute, &groups_of(cs)}});
         if (!auto_layout) fitted_pl = fit_pipeline_layout(*pl, {{kFitCompute, &groups_of(cs)}}, auto_meta, group0_of(cs), &fit);
         wgpu::PipelineLayout reflected_pl;
         if (!fitted_pl && auto_meta.remap && reflection.shader_count() != 0) {
@@ -13864,6 +13894,9 @@ std::string NativeExecutor::stats_json() const {
     num("auto_layout_pipelines", st.auto_layout_pipelines);
     num("manifest_layouts_unavailable", st.manifest_layouts_unavailable);
     num("auto_layout_remap_pipelines", st.auto_layout_remap_pipelines);
+    num("layout_over_limit_pipelines", st.layout_over_limit_pipelines);
+    num("layout_over_limit_rows", impl_->layout_over_limit.rows());
+    num("layout_over_limit_rows_dropped", impl_->layout_over_limit.dropped());
     num("remapped_bind_groups", st.remapped_bind_groups);
     num("remap_cache_hits", st.remap_cache_hits);
     num("remap_dynamic_offsets", st.remap_dynamic_offsets);
@@ -14201,6 +14234,7 @@ std::string NativeExecutor::stats_json() const {
         }
         j += "]}, ";
     }
+    j += "\"layout_over_limit\": " + impl_->layout_over_limit.json() + ", ";
     j += "\"adapter\": {\"backend\": \"" + impl_->adapter.backend + "\"}";
     j += ", \"device_error_log\": [";
     for (size_t i = 0; i < st.device_error_log.size(); ++i) {

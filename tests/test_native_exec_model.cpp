@@ -28,6 +28,7 @@
 #include "gpu/gpu_time.h"
 #include "gpu/native_exec/inflight_model.h"
 #include "gpu/native_exec/time_split_model.h"
+#include "gpu/native_exec/layout_limit_model.h"
 #include "gpu/native_exec/layout_model.h"
 #include "gpu/native_exec/m1_model.h"
 #include "gpu/native_exec/memory_model.h"
@@ -1298,6 +1299,83 @@ void test_fit_missing_groups() {
     // Only group 0 used and compatible: nothing to fit.
     const std::vector<std::vector<FitBinding>> only0 = {wg[0]};
     CHECK(!layout_needs_fit(fit_layout_groups({g0}, only0, false), 1, false));
+}
+
+// layout_limit_model.h: per-stage counts of a layout, and the deduplicated table of pipelines (by
+// shader hash) that exceed a limit, sorted by excess, as the boot report prints it.
+void test_layout_over_limit_table() {
+    namespace ll = playgta6::gpu::native_exec::layout_limits;
+    using playgta6::gpu::native_exec::LimitEntry;
+    using playgta6::gpu::native_exec::StageLimits;
+    StageLimits lim;
+    lim.uniform_buffers = 12;
+    lim.storage_buffers = 16;
+    lim.sampled_textures = 48;
+    lim.samplers = 16;
+    lim.storage_textures = 8;
+    constexpr uint32_t kV = 1, kF = 2, kC = 4;
+    std::vector<LimitEntry> es;
+    for (int i = 0; i < 18; ++i) es.push_back({kV | kF, 0, 0});  // 18 uniform buffers, vertex + fragment
+    for (int i = 0; i < 17; ++i) es.push_back({kF, 0, uint8_t(i % 2 ? 1 : 2)});  // 17 storage (rw / read-only), fragment
+    es.push_back({kC, 3, 0});  // a storage texture, compute
+    es.push_back({kF, 2, 0});  // a sampled texture
+    es.push_back({kF, 1, 0});  // a sampler
+    ll::StageCounts c;
+    for (const LimitEntry& e : es) c.add(e);
+    auto at = [&](size_t stage, ll::Cls k) { return c.n[stage][static_cast<size_t>(k)]; };
+    CHECK(at(0, ll::Cls::UniformBuffer) == 18 && at(1, ll::Cls::UniformBuffer) == 18 && at(2, ll::Cls::UniformBuffer) == 0);
+    CHECK(at(1, ll::Cls::StorageBuffer) == 17 && at(0, ll::Cls::StorageBuffer) == 0);
+    CHECK(at(2, ll::Cls::StorageTexture) == 1);
+    CHECK(at(1, ll::Cls::SampledTexture) == 1 && at(1, ll::Cls::Sampler) == 1);
+    CHECK(c.any_over(lim));
+    CHECK(!ll::StageCounts{}.any_over(lim));
+    CHECK(ll::limit_of(lim, ll::Cls::StorageTexture) == 8 && ll::limit_of(lim, ll::Cls::SampledTexture) == 48);
+
+    using Src = ll::OverLimitRow::Source;
+    ll::OverLimitTable t;
+    const std::array<uint64_t, 2> pa{0xa1, 0xa2};
+    // a compute-only stage mask ignores the vertex / fragment overflow
+    CHECK(t.note(true, {0xc1, 0}, kC, c, lim, Src::Layout) == 0);
+    CHECK(t.rows() == 0);
+    // vertex: 18 uniform > 12; fragment: 18 uniform and 17 storage > 16
+    CHECK(t.note(false, pa, kV | kF, c, lim, Src::Layout) == 3);
+    CHECK(t.rows() == 3);
+    // the same pipeline again dedupes into the same rows; a bigger need raises the row
+    ll::StageCounts more = c;
+    more.add({kV, 0, 0});
+    CHECK(t.note(false, pa, kV | kF, more, lim, Src::Layout) == 3);
+    CHECK(t.rows() == 3);
+    // another source or another pipeline is a row of its own
+    CHECK(t.note(false, pa, kV, c, lim, Src::Wgsl) == 1);
+    CHECK(t.note(false, {0xb1, 0xb2}, kF, c, lim, Src::Layout) == 2);
+    CHECK(t.rows() == 6);
+
+    const auto rows = t.sorted();
+    CHECK(rows.size() == 6);
+    // largest excess first: the raised vertex uniform row (19 > 12)
+    CHECK(rows[0].hashes[0] == 0xa1 && rows[0].stage == 0 && rows[0].cls == ll::Cls::UniformBuffer && rows[0].source == Src::Layout);
+    CHECK(rows[0].needed == 19 && rows[0].limit == 12 && rows[0].over() == 7 && rows[0].pipelines == 2);
+    for (size_t i = 1; i < rows.size(); ++i) CHECK(rows[i - 1].over() >= rows[i].over());
+    CHECK(rows.back().over() == 1 && rows.back().cls == ll::Cls::StorageBuffer && rows.back().needed == 17);
+    CHECK(rows.back().hashes[0] == 0xb1);  // equal excess and need: ordered by hash
+
+    const std::string j = t.json();
+    CHECK(j.find("{\"vs\": \"0x00000000000000a1\", \"fs\": \"0x00000000000000a2\", \"stage\": \"vertex\", \"type\": \"uniform_buffers\", "
+                 "\"needed\": 19, \"limit\": 12, \"over\": 7, \"source\": \"layout\", \"pipelines\": 2}") == 1);
+    CHECK(j.find("\"source\": \"wgsl\"") != std::string::npos);
+    CHECK(j.front() == '[' && j.back() == ']');
+
+    // a compute row names its cs only; a full table counts what it refuses
+    StageLimits zero;
+    zero.uniform_buffers = zero.storage_buffers = zero.sampled_textures = zero.samplers = zero.storage_textures = 0;
+    ll::OverLimitTable one;
+    one.note(true, {0xc1, 0}, kC, c, zero, Src::Layout);
+    CHECK(one.json().find("\"cs\": \"0x00000000000000c1\"") != std::string::npos && one.json().find("\"fs\"") == std::string::npos);
+    ll::OverLimitTable full;
+    for (uint64_t h = 1; h <= ll::OverLimitTable::kMaxRows + 5; ++h) full.note(true, {h, 0}, kC, c, zero, Src::Layout);
+    CHECK(full.rows() == ll::OverLimitTable::kMaxRows);
+    CHECK(full.dropped() >= 5);
+    CHECK(ll::OverLimitTable().json() == "[]");
 }
 
 // Per-stage limits: a root-signature layout visible to every stage counts its buffers in each stage;
@@ -2891,6 +2969,7 @@ int main() {
     test_wgsl_group_bindings();
     test_fit_missing_groups();
     test_fit_stage_limits();
+    test_layout_over_limit_table();
     test_reflected_remap_layout_limits();
     test_fit_failure_classes();
     test_fragment_outputs();

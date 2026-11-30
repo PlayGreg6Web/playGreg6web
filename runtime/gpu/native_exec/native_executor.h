@@ -401,6 +401,9 @@ struct ExecutorStats {
     uint64_t manifest_layouts_unavailable = 0;
     // layout:'auto' bind group remap (the worker's _getOrCreateRemappedBindGroup).
     uint64_t auto_layout_remap_pipelines = 0;  // an explicit layout that did not fit the WGSL @group(0) bindings
+    // Pipelines whose title layout or WGSL alone needs more bindings in a stage than the device allows
+    // (layout_limit_model.h); stats_json()'s "layout_over_limit" names them by shader hash.
+    uint64_t layout_over_limit_pipelines = 0;
     uint64_t remapped_bind_groups = 0;         // group 0 bind groups built for such pipelines
     uint64_t remap_cache_hits = 0;
     uint64_t remap_dynamic_offsets = 0;        // dynamic offsets folded into static buffer offsets

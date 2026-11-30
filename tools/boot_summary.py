@@ -618,6 +618,12 @@ def summarize(report: dict[str, Any], syms: "gs.PeSymbols | None" = None, hard_s
         L.append(f"native executor: {_i(ne.get('frames_submitted'))} frames, {_i(ne.get('draws'))} draws "
                  f"({_i(ne.get('draws_skipped'))} skipped), {_i(ne.get('dispatches'))} dispatches, "
                  f"{_i(ne.get('render_pipelines'))}+{_i(ne.get('compute_pipelines'))} pipelines")
+        lol = [r for r in (ne.get("layout_over_limit") or []) if isinstance(r, dict)]
+        if _n(ne.get("layout_over_limit_pipelines")):
+            worst = (f"; worst {lol[0].get('type')} {_i(lol[0].get('needed'))}>{_i(lol[0].get('limit'))} "
+                     f"({lol[0].get('stage')})" if lol else "")
+            L.append(f"layouts over a per-stage limit: {_i(ne.get('layout_over_limit_pipelines'))} pipelines, "
+                     f"{len(lol)} table rows{worst}")
     top = drops_top(report)
     if top:
         L.append("drops by program (top 5): " + ", ".join(f"{k}={_i(v)}" for k, v in top))
