@@ -62,6 +62,7 @@
 #include "gpu/native_exec/overlay_model.h"
 #include "gpu/native_exec/pipe_budget_model.h"
 #include "gpu/native_exec/recovery_replay_model.h"
+#include "gpu/native_exec/recovery_teardown_model.h"
 #include "gpu/native_exec/shader_text_model.h"
 #include "gpu/native_exec/present_model.h"
 #include "gpu/native_exec/reflection_model.h"
@@ -1567,7 +1568,8 @@ struct NativeExecutor::Impl {
             }
             if (attempt == kFeaturesAndLimits) ddesc.requiredLimits = &required_limits;
             ddesc.SetUncapturedErrorCallback(
-                [](const wgpu::Device&, wgpu::ErrorType, wgpu::StringView msg, Impl* self) {
+                [](const wgpu::Device& dev, wgpu::ErrorType, wgpu::StringView msg, Impl* self) {
+                    if (dev.Get() == self->retired_device.load(std::memory_order_acquire)) return;  // released in the background
                     if (tl_shader_worker) {  // drained by the executor thread (drain_worker_errors)
                         std::lock_guard<std::mutex> lock(self->worker_error_mu);
                         ++self->worker_error_count;
@@ -1587,8 +1589,9 @@ struct NativeExecutor::Impl {
                 this);
             ddesc.SetDeviceLostCallback(
                 wgpu::CallbackMode::AllowSpontaneous,
-                [](const wgpu::Device&, wgpu::DeviceLostReason reason, wgpu::StringView msg, Impl* self) {
+                [](const wgpu::Device& dev, wgpu::DeviceLostReason reason, wgpu::StringView msg, Impl* self) {
                     if (reason == wgpu::DeviceLostReason::Destroyed) return;  // our own teardown
+                    if (dev.Get() == self->retired_device.load(std::memory_order_acquire)) return;  // released in the background
                     if (reason == wgpu::DeviceLostReason::FailedCreation) {
                         // A RequestDevice that failed (RequestDevice reports it too): no device was lost, and the
                         // reason of the loss being recovered from (e.g. DXGI_ERROR_DEVICE_HUNG) stays reported.
@@ -3426,9 +3429,12 @@ struct NativeExecutor::Impl {
             [&](size_t i, uint64_t left) { return lost || wait_pipe_for(*slots[i], left); }, [] { return now_ns(); });
     }
 
-    // Drops every object of the lost device (the executor's own state; the journal stays).
-    void release_device_objects() {
+    // Drops every object of the lost device (the executor's own state; the journal stays). The objects and the
+    // device itself go to the teardown thread when `allow_background` (the first attempt of a recovery) and
+    // nothing of the old device can still call back into the executor; else they are released here.
+    void release_device_objects(bool allow_background) {
         const uint64_t t0 = now_ns();
+        auto grave = std::make_unique<Graveyard>();
         // Queued shader-worker jobs each hold the lost device (adapter_model.h): dropped, running ones waited
         // for. Their entries go with `shaders` below; the new device materializes what it needs again.
         if (shader_workers.running()) {
@@ -3436,109 +3442,40 @@ struct NativeExecutor::Impl {
             g_compile_pending.fetch_sub(static_cast<int64_t>(dropped), std::memory_order_relaxed);
             stats.recovery_shader_jobs_dropped += dropped;
         }
-        pass_cmds.clear();
-        recorded_readbacks.clear();
+        // Moved out, not destroyed: the teardown (below) releases them. This covers the handle-keyed caches, pools
+        // and helper objects too: every one holds a reference that keeps the old device's objects (and through
+        // them the old device) alive, and the D3D12 device is one per adapter, so whatever survived counted
+        // against the new device (#2199's confirm run: every new device failed in CreateDescriptorHeap with
+        // E_OUTOFMEMORY). The old objects are gone from the executor either way; only who frees them differs.
+        grave->bury_all(pass_cmds, recorded_readbacks, frame_target, buffers, textures, buffer_ids);
+        grave->bury_all(texture_ids, samplers, shaders, bgls, pipeline_layouts, render_pipelines);
+        grave->bury_all(compute_pipelines, deferred_render, deferred_compute, bind_groups, dummy_buffers, dummy_samplers);
+        grave->bury_all(dummy_views, dummy_textures, depth_twin_sources, depth_copy_pipelines, norm_twin_sources, norm_copy_pipelines);
+        grave->bury_all(empty_layout, empty_fragment, interstage_fs_cache, error_vertex_module, error_compute_module, error_render_pipe);
+        grave->bury_all(error_compute_pipe, reflected_render, reflected_compute, manifest_bgls, compute_bind_groups, bg_descs);
+        grave->bury_all(bg_usage, snap_buffers, snap_textures, compute_meta, comparison_samplers, remap_cache);
+        grave->bury_all(default_filtering_sampler, fallback_samplers, offscreen, intermediate, intermediate_view, blit_module);
+        grave->bury_all(blit_sampler, blit_pipeline, blit_bind_group, ov_tex, ov_view, ov_sampler);
+        grave->bury_all(ov_pipeline, ov_bg, timer_slots, time_ring, query_sets, occ_carry);
+        grave->bury_all(occ_pool, occ_pool_resolve, occ_fold_pipeline, zero_buffer, bg_infos, view_meta);
+        grave->bury_all(alias_scratch, alias_scratch_used, alias_tex_pool, alias_tex_used, alias_kernel_groups, ak);
+        grave->bury_all(snap_free, unref_dummy_w, unref_dummy_r, min_twins_render, min_twins_compute, att_proxies);
+        grave->bury_all(show_pipe, show_bgl, show_ub, retired_tex, retired_buf, retired_bg);
         readback_flush_wanted = false;
-        frame_target.reset();
         early_flushed = false;
         remap = RemapState{};
-        buffers.clear();
-        textures.clear();
-        buffer_ids.clear();
-        texture_ids.clear();
-        samplers.clear();
-        shaders.clear();
-        bgls.clear();
-        pipeline_layouts.clear();
         layouts_by_content.clear();
-        render_pipelines.clear();
-        compute_pipelines.clear();
-        deferred_render.clear();
-        deferred_compute.clear();
-        bind_groups.clear();
-        dummy_buffers.clear();
-        dummy_samplers.clear();
-        dummy_views.clear();
-        dummy_textures.clear();
-        depth_twin_sources.clear();
-        depth_copy_pipelines.clear();
-        norm_twin_sources.clear();
-        norm_copy_pipelines.clear();
-        empty_layout = nullptr;
-        empty_fragment = nullptr;
-        interstage_fs_cache.clear();
-        error_vertex_module = nullptr;
-        error_compute_module = nullptr;
-        error_render_pipe = nullptr;
-        error_compute_pipe = nullptr;
         invalid_bind_group_ids.clear();
         view_dim_dummy_bg_ids.clear();
-        reflected_render.clear();
-        reflected_compute.clear();
-        manifest_bgls.clear();
         compute_hash.clear();
-        compute_bind_groups.clear();
-        bg_descs.clear();
-        bg_usage.clear();
-        snap_buffers.clear();
-        snap_textures.clear();
         snap_texture_count = 0;
-        compute_meta.clear();
-        comparison_samplers.clear();
-        remap_cache.clear();
-        default_filtering_sampler = nullptr;
-        for (auto& s : fallback_samplers) s = nullptr;
-        offscreen = nullptr;
-        intermediate = nullptr;
-        intermediate_view = nullptr;
         intermediate_format = wgpu::TextureFormat::Undefined;
         intermediate_w = intermediate_h = 0;
-        blit_module = nullptr;
-        blit_sampler = nullptr;
-        blit_pipeline = nullptr;
         blit_pipeline_format = wgpu::TextureFormat::Undefined;
-        blit_bind_group = nullptr;
         have_last_frame = false;
-        ov_tex = nullptr;
-        ov_view = nullptr;
         ov_tex_w = ov_tex_h = 0;
-        ov_sampler = nullptr;
-        ov_pipeline = nullptr;
         ov_pipeline_format = wgpu::TextureFormat::Undefined;
-        ov_bg = nullptr;
-        timer_slots.clear();
-        time_ring.reset();
-        query_sets.clear();
-        occ_carry.clear();
-        occ_pool = nullptr;
-        occ_pool_resolve = nullptr;
-        occ_fold_pipeline = nullptr;
-        // The handle-keyed caches, pools and helper objects: every one holds a reference that keeps the old
-        // device's objects (and through them the old device) alive, and the D3D12 device is one per adapter,
-        // so whatever survived counted against the new device (#2199's confirm run: every new device failed
-        // in CreateDescriptorHeap with E_OUTOFMEMORY).
-        zero_buffer = nullptr;
-        bg_infos.clear();
-        view_meta.clear();
-        alias_scratch.clear();
-        alias_scratch_used.clear();
-        alias_tex_pool.clear();
-        alias_tex_used.clear();
-        alias_kernel_groups.clear();
-        ak = AliasKernels{};
-        snap_free.clear();
-        unref_dummy_w.clear();
-        unref_dummy_r.clear();
-        min_twins_render.clear();
-        min_twins_compute.clear();
-        att_proxies.clear();
-        for (auto& p : show_pipe) p = nullptr;
-        for (auto& b : show_bgl) b = nullptr;
-        show_ub = nullptr;
         show_pipe_format = wgpu::TextureFormat::Undefined;
-        retired_tex.clear();
-        retired_buf.clear();
-        retired_bg.clear();
         inflight.clear();
         sub_pipes.clear();
         ++submit_epoch;  // completions of the old device's submits are ignored
@@ -3548,20 +3485,87 @@ struct NativeExecutor::Impl {
         surface_configured = false;
         const uint64_t t2 = now_ns();
         stall_detach();
-        if (device) device.Destroy();
-        const uint64_t t3a = now_ns();
+        // Deliver what the lost device already has queued (map / work-done callbacks drop their references).
+        const uint64_t te0 = now_ns();
+        if (instance) instance.ProcessEvents();
+        const uint64_t te1 = now_ns();
+        // A teardown thread only for a device whose callbacks cannot reach the executor any more: every read-back
+        // map was delivered (their callbacks touch executor state), the loss itself is already reported.
+        const bool background = allow_background && options.recovery_background_teardown && device && pending_maps == 0;
+        auto retired = std::make_shared<RetiredDevice>();
+        retired->grave = std::move(grave);
+        retired->device = std::move(device);
+        retired->queue = std::move(queue);
+        retired->adapter = std::move(adapter_handle);
         device = nullptr;
         queue = nullptr;
         adapter_handle = nullptr;
-        const uint64_t t3 = now_ns();
-        // Deliver what the destroyed device still has queued (map / work-done callbacks drop their references)
-        // so it is released before a new one is requested.
-        if (instance) instance.ProcessEvents();
-        const uint64_t t4 = now_ns();
-        release_ns = {t1 - t0, t2 - t1, t3a - t2, t3 - t3a, t4 - t3};
+        if (background) retired_device.store(retired->device.Get(), std::memory_order_release);
+        retired->delay_ms = debug_teardown_delay;
+        teardown_retired = retired;
+        teardown_sample_pending = background;
+        if (background) ++stats.recovery_teardown_background;
+        teardown.submit(
+            [retired] {
+                if (retired->delay_ms) std::this_thread::sleep_for(std::chrono::milliseconds(retired->delay_ms));
+                const uint64_t a = now_ns();
+                retired->grave->clear();
+                const uint64_t b = now_ns();
+                if (retired->device) retired->device.Destroy();
+                const uint64_t c = now_ns();
+                retired->queue = nullptr;
+                retired->adapter = nullptr;
+                retired->device = nullptr;
+                retired->objects_ns = b - a;
+                retired->destroy_ns = c - b;
+                retired->drop_ns = now_ns() - c;
+            },
+            background);
+        // Inline: the destroyed device's callbacks are delivered now, so it is released before a new one is requested.
+        const uint64_t te2 = now_ns();
+        if (!background && instance) instance.ProcessEvents();
+        const uint64_t te3 = now_ns();
+        if (!background) teardown_retired.reset();
+        release_ns = {t1 - t0 + (background ? 0 : retired->objects_ns), t2 - t1, background ? 0 : retired->destroy_ns,
+                      background ? 0 : retired->drop_ns, (te1 - te0) + (te3 - te2)};
+    }
+    // The lost device on its way out: the objects of the executor that were made from it, then the device,
+    // its queue and its adapter, all released by the teardown job.
+    struct RetiredDevice {
+        std::unique_ptr<Graveyard> grave;
+        wgpu::Device device;
+        wgpu::Queue queue;
+        wgpu::Adapter adapter;
+        uint32_t delay_ms = 0;
+        uint64_t objects_ns = 0, destroy_ns = 0, drop_ns = 0;  // written by the job, read after it is done
+    };
+    BackgroundTeardown teardown;
+    std::shared_ptr<RetiredDevice> teardown_retired;
+    std::atomic<WGPUDevice> retired_device{nullptr};  // the callbacks of this device are ignored (it is being released)
+    uint32_t debug_teardown_delay = 0;
+    bool teardown_sample_pending = false;
+    // A teardown on the thread has finished: its memory is sampled (what the old device left behind is gone) and
+    // its times are added to the stats. Idempotent; cheap while nothing is pending.
+    void reap_teardown() {
+        if (!teardown_sample_pending || teardown.busy()) return;
+        teardown.wait();
+        teardown_sample_pending = false;
+        retired_device.store(nullptr, std::memory_order_release);
+        if (teardown_retired)
+            std::fprintf(stderr, "[native_exec] lost device released in the background: objects %llu ms, destroy %llu ms, handles %llu ms\n",
+                         static_cast<unsigned long long>(teardown_retired->objects_ns / 1000000ull),
+                         static_cast<unsigned long long>(teardown_retired->destroy_ns / 1000000ull),
+                         static_cast<unsigned long long>(teardown_retired->drop_ns / 1000000ull));
+        teardown_retired.reset();
+        sample_memory("teardown_done");
+    }
+    void snapshot_teardown_stats() {
+        stats.recovery_teardown_ns = teardown.total_ns();
+        stats.recovery_teardown_wait_ns = teardown.wait_ns();
     }
     // The last release_device_objects: objects dropped, surface unconfigured, Device::Destroy, the last
-    // device / queue / adapter references dropped, events delivered.
+    // device / queue / adapter references dropped, events delivered. The three of the device itself are 0
+    // when it went to the teardown thread.
     std::array<uint64_t, 5> release_ns{};
 
     static std::string json_escape(const std::string& s) {
@@ -3608,6 +3612,7 @@ struct NativeExecutor::Impl {
 
     // True: the device is usable (nothing was lost, or the recovery worked); false: fatal, the run is over.
     bool ensure_device() {
+        reap_teardown();
         if (fatal) return false;
         if (!lost) return true;
         return recover();
@@ -3678,8 +3683,11 @@ struct NativeExecutor::Impl {
         std::string timeline = "{\"prepare_ms\": " + std::to_string(ms_since(t0)) + ", \"attempts\": [";
         for (int attempt = 0; attempt < kAttempts && !ok; ++attempt) {
             const uint64_t ta = now_ns();
-            release_device_objects();
-            if (attempt == 0) sample_memory("released");  // what the old device left behind
+            // A retry waits for the first attempt's teardown: the old D3D12 device is released only with it, and
+            // D3D12 hands that (removed) device to a new D3D12CreateDevice until then.
+            if (attempt) teardown.wait();
+            release_device_objects(attempt == 0);
+            if (attempt == 0) sample_memory("released");  // the executor's tables are empty; with a teardown thread the old device may still hold its memory (teardown_done)
             const unsigned long long release_ms = ms_since(ta);
             const uint64_t tb = now_ns();
             if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(250ll << (attempt - 1)));
@@ -4270,6 +4278,7 @@ struct NativeExecutor::Impl {
     }
 
     bool dispatch(const Packet& p) {
+        if (teardown_sample_pending) reap_teardown();
         if (lost || fatal) {
             if (!ensure_device()) {
                 ++stats.dropped_while_lost;
@@ -13208,6 +13217,7 @@ ExecutorTimeSplit executor_time_split() {
 NativeExecutor::NativeExecutor(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 NativeExecutor::~NativeExecutor() {
+    if (impl_) impl_->teardown.wait();  // a lost device still being released: nothing of it outlives the executor
     if (impl_) impl_->shot_join();
     if (impl_) impl_->shader_workers.stop();  // before the device goes: a running compile finishes first
     if (impl_) impl_->stall_shutdown();       // the watcher must not remove a device that is being torn down
@@ -13368,6 +13378,13 @@ std::string NativeExecutor::present_mode_name() const { return impl_->present_mo
 
 void NativeExecutor::debug_fail_device_creations(int count) { impl_->debug_failed_acquires = count; }
 
+void NativeExecutor::debug_teardown_delay_ms(uint32_t ms) { impl_->debug_teardown_delay = ms; }
+bool NativeExecutor::debug_teardown_busy() const { return impl_->teardown.busy(); }
+void NativeExecutor::debug_wait_teardown() {
+    impl_->teardown.wait();
+    impl_->reap_teardown();
+}
+
 void NativeExecutor::debug_hang_gpu() { impl_->debug_hang_gpu(); }
 
 std::string NativeExecutor::debug_describe_bind_group(uint32_t id) const { return impl_->describe_bind_group(id); }
@@ -13425,12 +13442,14 @@ void NativeExecutor::Impl::snapshot_blob_stats() {
 
 const ExecutorStats& NativeExecutor::stats() const {
     impl_->snapshot_blob_stats();
+    impl_->snapshot_teardown_stats();
     return impl_->stats;
 }
 const AdapterDescription& NativeExecutor::adapter() const { return impl_->adapter; }
 
 std::string NativeExecutor::stats_json() const {
     impl_->snapshot_blob_stats();
+    impl_->snapshot_teardown_stats();
     const ExecutorStats& st = impl_->stats;
     std::string j = "{";
     auto num = [&](const char* k, uint64_t v) {
@@ -13486,6 +13505,9 @@ std::string NativeExecutor::stats_json() const {
     num("recovery_pipelines_unused", st.recovery_pipelines_unused);
     num("recovery_hot_wait_ms", st.recovery_hot_wait_ns / 1000000ull);
     num("recovery_hot_unfinished", st.recovery_hot_unfinished);
+    num("recovery_teardown_background", st.recovery_teardown_background);
+    num("recovery_teardown_ms", st.recovery_teardown_ns / 1000000ull);
+    num("recovery_teardown_wait_ms", st.recovery_teardown_wait_ns / 1000000ull);
     num("recovery_blob_hits", st.recovery_blob_hits);
     num("recovery_blob_misses", st.recovery_blob_misses);
     num("debug_gpu_hangs", st.debug_gpu_hangs);

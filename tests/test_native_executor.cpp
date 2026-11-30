@@ -4305,6 +4305,98 @@ void test_device_loss() {
     CHECK(ex4->stats_json().find("creations outgrew") != std::string::npos);
 }
 
+// The lost device's teardown runs on a thread of its own: the recovery returns while it is still releasing
+// the old device (a delay hook stands in for Dawn's 3.5 s Device::Destroy on a hung device), the new device
+// presents meanwhile, and the teardown is finished (and counted, and its memory sampled) before the executor
+// is gone.
+void test_device_loss_background_teardown() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    CHECK(ex != nullptr);
+    if (!ex) return;
+    const uint8_t bdata[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    gpu::CommandEncoder setup;
+    setup.create_buffer(21, GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+    setup.write_buffer(21, 0, bdata, 8);
+    run(*ex, setup);
+    gpu::CommandEncoder green;
+    green.begin_frame();
+    green.clear_color(0.f, 1.f, 0.f, 1.f);
+    green.present();
+    CHECK(run(*ex, green) == 1);
+
+    constexpr uint32_t kDelayMs = 1500;
+    ex->debug_teardown_delay_ms(kDelayMs);
+    const auto t0 = std::chrono::steady_clock::now();
+    ex->debug_force_device_lost("simulated hang");
+    CHECK(run(*ex, green) == 1);  // recovers first, then presents on the new device
+    const auto recovered_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(ex->stats().recoveries == 1 && ex->stats().recovery_failures == 0 && !ex->faulted());
+    CHECK(ex->stats().recovery_teardown_background == 1);
+    CHECK(recovered_ms < kDelayMs);   // the recovery did not wait for the teardown
+    CHECK(ex->debug_teardown_busy());  // ... which is still running
+    CHECK(frame_is(*ex, {0, 255, 0, 255}));
+    std::vector<uint8_t> got;
+    std::string err;
+    CHECK(ex->read_buffer(21, 0, 8, &got, &err) && got == std::vector<uint8_t>(bdata, bdata + 8));
+    gpu::CommandEncoder red;
+    red.begin_frame();
+    red.clear_color(1.f, 0.f, 0.f, 1.f);
+    red.present();
+    CHECK(run(*ex, red) == 1);  // the new device keeps working while the old one is released
+    CHECK(frame_is(*ex, {0, 0, 255, 255}));
+    CHECK(ex->debug_teardown_busy());
+
+    ex->debug_wait_teardown();
+    CHECK(!ex->debug_teardown_busy());
+    CHECK(ex->stats().recovery_teardown_ns >= uint64_t{kDelayMs} * 1000000ull * 9 / 10);
+    CHECK(ex->stats().recovery_teardown_wait_ns > 0);
+    const std::string js = ex->stats_json();
+    CHECK(js.find("\"recovery_teardown_background\": 1") != std::string::npos);
+    CHECK(js.find("{\"tag\": \"teardown_done\"") != std::string::npos);
+    CHECK(run(*ex, green) == 1);
+    CHECK(frame_is(*ex, {0, 255, 0, 255}));
+
+    // A second loss while a teardown is still running waits for it (one at a time) and recovers.
+    ex->debug_teardown_delay_ms(300);
+    ex->debug_force_device_lost("second hang");
+    CHECK(run(*ex, green) == 1);
+    CHECK(ex->stats().recoveries == 2 && ex->stats().recovery_teardown_background == 2);
+    ex->debug_force_device_lost("third hang");
+    CHECK(run(*ex, green) == 1);  // the second teardown (300 ms) is joined before the third one starts
+    CHECK(ex->stats().recoveries == 3 && ex->stats().recovery_teardown_background == 3);
+    CHECK(ex->read_buffer(21, 0, 8, &got, &err) && got == std::vector<uint8_t>(bdata, bdata + 8));
+
+    // The destructor waits for a teardown in flight: nothing of the old device outlives the executor.
+    ex->debug_teardown_delay_ms(400);
+    ex->debug_force_device_lost("last hang");
+    CHECK(run(*ex, green) == 1);
+    CHECK(ex->debug_teardown_busy());
+    const auto d0 = std::chrono::steady_clock::now();
+    ex.reset();
+    const auto destroy_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - d0).count();
+    CHECK(destroy_ms >= 100);  // it blocked on the rest of the teardown's 400 ms
+
+    // recovery_background_teardown = false: the old device is released inline, before the new one is made.
+    ExecutorOptions inl = opts;
+    inl.recovery_background_teardown = false;
+    auto ex2 = NativeExecutor::create(inl, &status, &error);
+    CHECK(ex2 != nullptr);
+    if (!ex2) return;
+    CHECK(run(*ex2, green) == 1);
+    ex2->debug_teardown_delay_ms(200);
+    ex2->debug_force_device_lost("simulated reset");
+    CHECK(run(*ex2, green) == 1);
+    CHECK(ex2->stats().recoveries == 1 && ex2->stats().recovery_teardown_background == 0);
+    CHECK(!ex2->debug_teardown_busy());
+    CHECK(ex2->stats().recovery_teardown_ns >= 200ull * 1000000ull * 9 / 10);
+    CHECK(frame_is(*ex2, {0, 255, 0, 255}));
+}
+
 // A destroyed texture leaves the handle-keyed caches at the next frame (view_meta held every texture with a
 // view until 8192 views had been made, so destroyed textures stayed alive in Dawn), and the memory timeline
 // reports the live objects per kind.
@@ -6816,6 +6908,7 @@ int main() {
     test_present_plane_composition();
     test_dispatch_clamp_and_removed_reason();
     test_device_loss();
+    test_device_loss_background_teardown();
     test_device_loss_lazy_bind_groups();
     test_device_loss_pipeline_replay();
     test_device_loss_journal();

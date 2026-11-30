@@ -143,6 +143,10 @@ struct ExecutorOptions {
     // loss do not drop their draws as pipeline_pending. 0 ms = no wait (the compiles still run first).
     uint64_t recovery_hot_frames = 120;
     uint64_t recovery_hot_wait_ms = 3000;
+    // The lost device's teardown (its objects, then Dawn's Device::Destroy, 4 s on a real hang) runs on a
+    // thread of its own while the new device is made and the journal replayed (recovery_teardown_model.h).
+    // False: inline, before the new device is requested.
+    bool recovery_background_teardown = true;
     // Live-vs-replay check (tools/live_vs_replay.py): when non-empty, every presented frame's stream image
     // (before the blit; 4-byte formats) is read back and a line `digest frame N: <16 hex> WxH <format>` is
     // appended here, N counting presents from 0 - the same digest pg6_native_exec --digest-at prints.
@@ -279,6 +283,9 @@ struct ExecutorStats {
     uint64_t recovery_pipelines_unused = 0;    // never used by the stream
     uint64_t recovery_hot_wait_ns = 0;         // waited for the hot pipelines to compile before the next frame
     uint64_t recovery_hot_unfinished = 0;      // hot pipelines still compiling when that wait ended
+    uint64_t recovery_teardown_background = 0;  // lost devices released on the teardown thread (the rest: inline)
+    uint64_t recovery_teardown_ns = 0;         // ... what those teardowns took (objects, Device::Destroy, handles)
+    uint64_t recovery_teardown_wait_ns = 0;    // the executor thread blocked on a teardown still running (a retry, the next loss, exit)
     uint64_t recovery_blob_hits = 0;           // Dawn blob cache hits / misses while the pipelines were rebuilt
     uint64_t recovery_blob_misses = 0;
     bool blob_cache_on_device = false;         // the current device was made with the blob cache hooks
@@ -726,6 +733,11 @@ public:
     // Test hook: loses the device now (wgpu Device::ForceLoss, reason Unknown) so the recovery runs on
     // the next packet / poll exactly as for a driver reset.
     void debug_force_device_lost(const std::string& message);
+    // Test hooks for the lost device's background teardown: the thread sleeps `ms` before it releases anything
+    // (the next recovery), whether one is still running, and a wait for it (the destructor does the same).
+    void debug_teardown_delay_ms(uint32_t ms);
+    bool debug_teardown_busy() const;
+    void debug_wait_teardown();
     // Test hook: the next `count` device creations fail, so a recovery ends fatal without a device.
     void debug_fail_device_creations(int count);
     // Test hook: submits a compute dispatch that never ends (a real GPU hang: on Windows the driver resets the

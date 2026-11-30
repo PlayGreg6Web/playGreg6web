@@ -31,6 +31,7 @@
 #include "gpu/native_exec/memory_model.h"
 #include "gpu/native_exec/pipe_budget_model.h"
 #include "gpu/native_exec/recovery_replay_model.h"
+#include "gpu/native_exec/recovery_teardown_model.h"
 #include "gpu/native_exec/shader_text_model.h"
 #include "gpu/native_exec/view_alias_model.h"
 #include "gpu/native_exec/m2_model.h"
@@ -1471,6 +1472,122 @@ void test_recovery_hot_wait_parallel() {
 }
 
 // Device-loss recovery: the replay's phases, the pipelines queued by recent use, and the recompile account.
+// The lost device's teardown (recovery_teardown_model.h): a job runs on its own thread while the caller goes on,
+// jobs run one at a time, and the destructor waits for the one in flight.
+void test_recovery_teardown_model() {
+    using namespace playgta6::gpu::native_exec;
+    // Everything buried is released by clear(), in the order buried, and the sources are left empty.
+    {
+        static std::vector<int> order;
+        order.clear();
+        struct Probe {
+            int id = 0;
+            Probe() = default;
+            explicit Probe(int i) : id(i) {}
+            Probe(Probe&& o) noexcept : id(o.id) { o.id = 0; }
+            Probe& operator=(Probe&& o) noexcept {
+                id = o.id;
+                o.id = 0;
+                return *this;
+            }
+            ~Probe() {
+                if (id) order.push_back(id);
+            }
+        };
+        Probe a(1), b(2);
+        std::vector<Probe> v;
+        v.emplace_back(3);
+        v.emplace_back(4);
+        auto sp = std::make_shared<int>(5);
+        const std::weak_ptr<int> weak = sp;
+        Graveyard g;
+        g.bury_all(a, b, v, sp);
+        CHECK(g.size() == 4);
+        CHECK(a.id == 0 && b.id == 0 && v.empty() && !sp);  // moved out, default-constructed
+        CHECK(order.empty() && !weak.expired());            // nothing released yet
+        g.clear();
+        CHECK(order == (std::vector<int>{1, 2, 3, 4}) && weak.expired() && g.size() == 0);
+    }
+    // A job does not block the caller; wait() joins it; the times add up.
+    {
+        BackgroundTeardown t;
+        std::atomic<bool> go{false}, done{false};
+        CHECK(t.submit([&] {
+            while (!go.load()) std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            done = true;
+        }));
+        CHECK(t.busy() && !done.load());  // submit returned while the job is still waiting for `go`
+        go = true;
+        t.wait();
+        CHECK(done.load() && !t.busy() && t.jobs() == 1);
+        CHECK(t.last_ns() >= 25ull * 1000000ull && t.total_ns() == t.last_ns());
+        CHECK(t.wait_ns() > 0);
+        t.wait();  // idempotent
+        CHECK(t.jobs() == 1);
+    }
+    // One job at a time: a second submit waits for the first (and counts the wait), they never overlap.
+    {
+        BackgroundTeardown t;
+        std::atomic<int> running{0}, max_running{0}, finished{0};
+        auto job = [&] {
+            const int n = ++running;
+            int m = max_running.load();
+            while (n > m && !max_running.compare_exchange_weak(m, n)) {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            --running;
+            ++finished;
+        };
+        t.submit(job);
+        t.submit(job);
+        CHECK(finished.load() >= 1);  // the first one was done before the second started
+        t.submit(job);
+        t.wait();
+        CHECK(finished.load() == 3 && max_running.load() == 1 && t.jobs() == 3);
+        CHECK(t.wait_ns() >= 60ull * 1000000ull);
+    }
+    // Inline (background off, or per submit): the job has run when submit returns, on the caller's thread.
+    {
+        BackgroundTeardown off(false);
+        std::thread::id ran_on;
+        CHECK(!off.submit([&] { ran_on = std::this_thread::get_id(); }));
+        CHECK(ran_on == std::this_thread::get_id() && !off.busy() && off.jobs() == 1);
+        BackgroundTeardown on;
+        bool ran = false;
+        CHECK(!on.submit([&] { ran = true; }, false));
+        CHECK(ran && !on.busy() && on.jobs() == 1);
+    }
+    // The destructor waits for the job in flight, so what it releases is gone before the owner is.
+    {
+        auto released = std::make_shared<std::atomic<bool>>(false);
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            struct Flag {
+                std::shared_ptr<std::atomic<bool>> f;
+                Flag() = default;
+                explicit Flag(std::shared_ptr<std::atomic<bool>> p) : f(std::move(p)) {}
+                Flag(Flag&&) = default;
+                Flag& operator=(Flag&&) = default;
+                ~Flag() {
+                    if (f) *f = true;
+                }
+            };
+            BackgroundTeardown t;
+            auto grave = std::make_shared<Graveyard>();
+            Flag flag(released);
+            grave->bury(flag);
+            t.submit([grave] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                grave->clear();
+            });
+            CHECK(!released->load());
+        }
+        CHECK(released->load());
+        CHECK(std::chrono::steady_clock::now() - t0 >= std::chrono::milliseconds(50));
+    }
+}
+
 void test_recovery_replay_model() {
     using namespace playgta6::gpu::native_exec;
     auto op = [](GpuOpcode o) { return static_cast<uint16_t>(o); };
@@ -2715,6 +2832,7 @@ int main() {
     test_pipe_wait_budget();
     test_recovery_replay_model();
     test_recovery_hot_wait_parallel();
+    test_recovery_teardown_model();
     test_shader_workers();
     test_remap_bindings_match();
     test_raise_remap_min_sizes();
