@@ -37,16 +37,52 @@ int main() {
     pp.record(0xfeed, DropTable::Reason::PipelinePending, false, 2);
     CHECK(has(pp.detail_json(), "\"pipeline_pending\":2"));
 
-    // Bounded: hashes past the cap land in "other", tracked ones keep counting.
+    // Bounded: the table never grows past the cap; evicted counts land in "other".
     DropTable b;
     for (uint64_t i = 1; i <= DropTable::kMaxHashes + 10; ++i) {
         b.record(i, DropTable::Reason::NoModule, false);
     }
-    b.record(1, DropTable::Reason::NoModule, false, 5);
     CHECK(b.tracked() == DropTable::kMaxHashes);
-    CHECK(has(b.detail_json(), "\"other\": {\"draws\": 10, \"dispatches\": 0"));
-    CHECK(has(b.by_program_json(), "\"0x0000000000000001\": 6"));
+    CHECK(has(b.detail_json(), "\"evicted\": 10, \"other\": {\"draws\": 10, \"dispatches\": 0"));
     CHECK(!has(b.by_program_json(), "other"));
+
+    // A heavy hitter that first shows up after the table is full still ends up on top, even when each of
+    // its records is interleaved with several one-off hashes.
+    DropTable h;
+    for (uint64_t i = 1; i <= DropTable::kMaxHashes; ++i) {
+        h.record(i, DropTable::Reason::NoModule, false, 3);
+    }
+    const uint64_t kHeavy = 0xbeef, kHits = 2000;
+    uint64_t next = 0x10000;
+    for (uint64_t i = 0; i < kHits; ++i) {
+        h.record(kHeavy, DropTable::Reason::PipelinePending, i % 2 == 0);
+        for (int k = 0; k < 3; ++k) {
+            h.record(next++, DropTable::Reason::NoModule, false);
+        }
+    }
+    CHECK(h.tracked() == DropTable::kMaxHashes);
+    const std::string hb = h.by_program_json();
+    CHECK(hb.rfind("{\"0x000000000000beef\": ", 0) == 0);  // first = heaviest
+    const std::string hd = h.detail_json();
+    CHECK(has(hd, "\"hash\": \"0x000000000000beef\", \"draws\": 1000, \"dispatches\": 1000"));
+    CHECK(has(hd, "\"pipeline_pending\":2000"));
+
+    // Every record is accounted for: tracked entries plus "other" add up to everything recorded.
+    using Bounded = playgta6::gpu::d3d12_guest::BoundedHashCounts<2>;
+    Bounded bc;
+    uint64_t recorded = 0;
+    for (uint64_t i = 0; i < 5000; ++i) {
+        const uint64_t hash = (i * 2654435761u) % 3000, n = 1 + i % 4;
+        bc.add(hash, i % 2, i % 3 == 0, n);
+        recorded += n;
+    }
+    uint64_t kept = bc.other().total();
+    for (const auto& e : bc.entries()) {
+        kept += e.second.counts.total();
+    }
+    CHECK(bc.tracked() == Bounded::kMaxHashes);
+    CHECK(kept == recorded);
+    CHECK(bc.evictions() > 0);
 
     b.reset();
     CHECK(b.tracked() == 0 && b.by_program_json() == "{}");

@@ -3652,7 +3652,9 @@ struct NativeExecutor::Impl {
         sp.max_groups = std::max(sp.max_groups, groups);
         sp.groups += groups;
     }
-    // The shaders with indirect dispatches first, then by dispatch count; at most 12 (and how many more).
+    // Every compute shader of the submit: the ones with indirect dispatches first, then by dispatch count;
+    // at most kMaxSubPipesListed (and how many more, with their dispatches).
+    static constexpr size_t kMaxSubPipesListed = 96;
     std::string sub_pipes_json() const {
         std::vector<std::pair<uint64_t, SubPipe>> v(sub_pipes.begin(), sub_pipes.end());
         std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
@@ -3661,13 +3663,18 @@ struct NativeExecutor::Impl {
             return a.first < b.first;
         });
         std::string o = "[";
-        for (size_t i = 0; i < v.size() && i < 12; ++i) {
+        for (size_t i = 0; i < v.size() && i < kMaxSubPipesListed; ++i) {
             if (i) o += ", ";
             o += "{\"cs\": \"" + hash_hex(v[i].first) + "\", \"dispatches\": " + std::to_string(v[i].second.dispatches) +
                  ", \"indirect\": " + std::to_string(v[i].second.indirect) + ", \"direct_groups\": " +
                  std::to_string(v[i].second.groups) + ", \"max_groups\": " + std::to_string(v[i].second.max_groups) + "}";
         }
-        if (v.size() > 12) o += ", {\"more\": " + std::to_string(v.size() - 12) + "}";
+        if (v.size() > kMaxSubPipesListed) {
+            uint64_t rest = 0;
+            for (size_t i = kMaxSubPipesListed; i < v.size(); ++i) rest += v[i].second.dispatches;
+            o += ", {\"more\": " + std::to_string(v.size() - kMaxSubPipesListed) + ", \"more_dispatches\": " +
+                 std::to_string(rest) + "}";
+        }
         return o + "]";
     }
     std::deque<InflightSubmit> inflight;
