@@ -1564,6 +1564,354 @@ void test_xmem_blocking_sync_waits_do_not_deadlock_relocation() {
     gw::reset_for_testing();
 }
 
+// Regression (overnight_diag_v8 audit): when a CRITICAL_SECTION, SRWLOCK, CONDITION_VARIABLE, or
+// INIT_ONCE straddles two non-contiguous 64 KiB guest_window slots, Buffers::range_window allocates
+// thread-private heap Bounce copies. window_guest_address() must resolve active thread-local bounce
+// pointers to their canonical guest window VA so cross-thread synchronization never hashes distinct
+// heap pointers or suffers lost wakeups / deadlocks.
+void test_split_page_bounce_buffers_sync_primitives_resolve_canonical_va() {
+    gw::reset_for_testing();
+    gw::set_enabled(true);
+
+    // Allocate 8 host 64 KiB pages and map pairs out of host order so every adjacent slot pair is
+    // guaranteed non-contiguous (forcing Buffers::range_window to allocate Bounce copies).
+    constexpr size_t kPages = 8;
+    std::vector<uint8_t> backing((kPages + 1) * k64K, 0);
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(backing.data());
+    uint8_t* aligned = reinterpret_cast<uint8_t*>((raw + k64K - 1) & ~(k64K - 1));
+    auto page = [&](size_t idx) { return aligned + idx * k64K; };
+
+    const uint64_t slot0 = W + 0 * k64K;
+    const uint64_t slot1 = W + 1 * k64K;
+    const uint64_t slot2 = W + 2 * k64K;
+    const uint64_t slot3 = W + 3 * k64K;
+    const uint64_t slot4 = W + 4 * k64K;
+    const uint64_t slot5 = W + 5 * k64K;
+    const uint64_t slot6 = W + 6 * k64K;
+    const uint64_t slot7 = W + 7 * k64K;
+    CHECK(gw::map_slot(slot0, page(2)));
+    CHECK(gw::map_slot(slot1, page(0)));
+    CHECK(gw::map_slot(slot2, page(3)));
+    CHECK(gw::map_slot(slot3, page(1)));
+    CHECK(gw::map_slot(slot4, page(6)));
+    CHECK(gw::map_slot(slot5, page(4)));
+    CHECK(gw::map_slot(slot6, page(7)));
+    CHECK(gw::map_slot(slot7, page(5)));
+
+    // 40-byte CRITICAL_SECTION (8-byte aligned) straddling slot0/slot1;
+    // 8-byte CONDITION_VARIABLE straddling slot2/slot3;
+    // 8-byte SRWLOCK straddling slot4/slot5;
+    // 64-byte struct containing an 8-byte-aligned INIT_ONCE straddling slot6/slot7.
+    const uint64_t cs_va = slot1 - 16;
+    const uint64_t cv_va = slot3 - 4;
+    const uint64_t srw_va = slot5 - 4;
+    const uint64_t once_struct_va = slot7 - 32;
+    const uint64_t once_va = once_struct_va + 8;  // 8-byte aligned inside split-page struct
+
+    CHECK(gw::contiguous(cs_va, sizeof(Pg6CriticalSection)) == nullptr);
+    CHECK(gw::contiguous(cv_va, sizeof(Pg6ConditionVariable)) == nullptr);
+    CHECK(gw::contiguous(srw_va, sizeof(Pg6SrwLock)) == nullptr);
+    CHECK(gw::contiguous(once_struct_va, 64) == nullptr);
+
+    // 1. Two threads simultaneously holding thread-private Bounce copies must resolve to the exact
+    // same canonical guest window VA via window_guest_address() and guest_address().
+    {
+        std::atomic<bool> ready_a{false};
+        std::atomic<bool> ready_b{false};
+        std::atomic<uintptr_t> ptr_cs_a{0};
+        std::atomic<uintptr_t> ptr_cs_b{0};
+        std::atomic<uintptr_t> ptr_cv_a{0};
+        std::atomic<uintptr_t> ptr_cv_b{0};
+
+        auto probe = [&](std::atomic<bool>& my_ready,
+                         std::atomic<bool>& other_ready,
+                         std::atomic<uintptr_t>& my_cs_ptr,
+                         std::atomic<uintptr_t>& my_cv_ptr) {
+            CHECK(!gw::has_active_bounce_buffers());
+            gw::Buffers bufs;
+            void* cs_p = bufs.range(cs_va, sizeof(Pg6CriticalSection), true);
+            void* cv_p = bufs.range(cv_va, sizeof(Pg6ConditionVariable), true);
+            CHECK(cs_p != nullptr && cv_p != nullptr && bufs.bounce_count() == 2);
+            CHECK(gw::has_active_bounce_buffers());
+            my_cs_ptr.store(reinterpret_cast<uintptr_t>(cs_p), std::memory_order_release);
+            my_cv_ptr.store(reinterpret_cast<uintptr_t>(cv_p), std::memory_order_release);
+            my_ready.store(true, std::memory_order_release);
+            while (!other_ready.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+
+            uint64_t va = 0;
+            uint64_t gen = 999;
+            CHECK(gw::window_guest_address(cs_p, &va, &gen) && va == cs_va && gen == 0);
+            CHECK(gw::guest_address(cs_p) == cs_va);
+
+            va = 0;
+            gen = 999;
+            CHECK(gw::window_guest_address(cv_p, &va, &gen) && va == cv_va && gen == 0);
+            CHECK(gw::guest_address(cv_p) == cv_va);
+
+            // Interior byte offset resolves accurately; one-past-end does not match.
+            const uint8_t* cs_bytes = static_cast<const uint8_t*>(cs_p);
+            va = 0;
+            CHECK(gw::window_guest_address(cs_bytes + 16, &va) && va == cs_va + 16);
+            CHECK(gw::guest_address(cs_bytes + 16) == cs_va + 16);
+            CHECK(!gw::window_guest_address(cs_bytes + sizeof(Pg6CriticalSection), &va));
+
+            bufs.finish();
+            CHECK(!gw::has_active_bounce_buffers());
+            CHECK(!gw::window_guest_address(cs_p, &va));
+            CHECK(!gw::window_guest_address(cv_p, &va));
+        };
+
+        std::thread ta(probe, std::ref(ready_a), std::ref(ready_b), std::ref(ptr_cs_a), std::ref(ptr_cv_a));
+        std::thread tb(probe, std::ref(ready_b), std::ref(ready_a), std::ref(ptr_cs_b), std::ref(ptr_cv_b));
+        ta.join();
+        tb.join();
+        CHECK(ptr_cs_a.load() != 0 && ptr_cs_b.load() != 0 && ptr_cs_a.load() != ptr_cs_b.load());
+        CHECK(ptr_cv_a.load() != 0 && ptr_cv_b.load() != 0 && ptr_cv_a.load() != ptr_cv_b.load());
+    }
+
+    // 2. Multi-threaded CRITICAL_SECTION + CONDITION_VARIABLE ping-pong where every Win32 call
+    // marshals split-page guest VAs through a fresh Buffers Bounce copy (0 deadlocks, 0 lost wakes).
+    {
+        {
+            gw::Buffers init_bufs;
+            auto* cs = static_cast<Pg6CriticalSection*>(
+                init_bufs.range(cs_va, sizeof(Pg6CriticalSection), true));
+            auto* cv = static_cast<Pg6ConditionVariable*>(
+                init_bufs.range(cv_va, sizeof(Pg6ConditionVariable), true));
+            CHECK(init_bufs.bounce_count() == 2);
+            pg6_win32_initialize_critical_section(cs);
+            pg6_win32_initialize_condition_variable(cv);
+            init_bufs.finish();
+        }
+
+        constexpr int kRounds = 200;
+        constexpr uint32_t kWaitTimeoutMs = 5000;
+        int turn = 0;
+        int completed = 0;
+        std::atomic<bool> in_cs{false};
+        std::atomic<int> failures{0};
+
+        auto enter_cs = [&]() {
+            gw::Buffers b;
+            auto* cs = static_cast<Pg6CriticalSection*>(b.range(cs_va, sizeof(Pg6CriticalSection), true));
+            CHECK(b.bounce_count() == 1);
+            pg6_win32_enter_critical_section(cs);
+            b.finish();
+        };
+        auto leave_cs = [&]() {
+            gw::Buffers b;
+            auto* cs = static_cast<Pg6CriticalSection*>(b.range(cs_va, sizeof(Pg6CriticalSection), true));
+            CHECK(b.bounce_count() == 1);
+            pg6_win32_leave_critical_section(cs);
+            b.finish();
+        };
+        auto sleep_cv = [&]() -> bool {
+            gw::Buffers b;
+            auto* cv = static_cast<Pg6ConditionVariable*>(
+                b.range(cv_va, sizeof(Pg6ConditionVariable), true));
+            auto* cs = static_cast<Pg6CriticalSection*>(b.range(cs_va, sizeof(Pg6CriticalSection), true));
+            CHECK(b.bounce_count() == 2);
+            const int32_t ok = pg6_win32_sleep_condition_variable_cs(cv, cs, kWaitTimeoutMs);
+            b.finish();
+            return ok == 1;
+        };
+        auto wake_cv = [&]() {
+            gw::Buffers b;
+            auto* cv = static_cast<Pg6ConditionVariable*>(
+                b.range(cv_va, sizeof(Pg6ConditionVariable), true));
+            CHECK(b.bounce_count() == 1);
+            pg6_win32_wake_condition_variable(cv);
+            b.finish();
+        };
+
+        std::thread consumer([&] {
+            for (int r = 0; r < kRounds; ++r) {
+                enter_cs();
+                if (in_cs.exchange(true, std::memory_order_acq_rel)) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                while (turn != r * 2 + 1) {
+                    in_cs.store(false, std::memory_order_release);
+                    if (!sleep_cv()) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        leave_cs();
+                        return;
+                    }
+                    if (in_cs.exchange(true, std::memory_order_acq_rel)) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                ++completed;
+                turn = r * 2 + 2;
+                in_cs.store(false, std::memory_order_release);
+                leave_cs();
+                wake_cv();
+            }
+        });
+
+        std::thread producer([&] {
+            for (int r = 0; r < kRounds; ++r) {
+                enter_cs();
+                if (in_cs.exchange(true, std::memory_order_acq_rel)) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                turn = r * 2 + 1;
+                in_cs.store(false, std::memory_order_release);
+                leave_cs();
+                wake_cv();
+
+                enter_cs();
+                if (in_cs.exchange(true, std::memory_order_acq_rel)) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                while (turn != r * 2 + 2) {
+                    in_cs.store(false, std::memory_order_release);
+                    if (!sleep_cv()) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        leave_cs();
+                        return;
+                    }
+                    if (in_cs.exchange(true, std::memory_order_acq_rel)) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                if (completed != r + 1) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                in_cs.store(false, std::memory_order_release);
+                leave_cs();
+            }
+        });
+
+        producer.join();
+        consumer.join();
+        CHECK(failures.load() == 0);
+        CHECK(completed == kRounds);
+
+        Pg6CriticalSection final_cs{};
+        CHECK(gw::copy_from_guest(&final_cs, cs_va, sizeof(final_cs)));
+        CHECK(final_cs.recursion_count == 0);
+        CHECK(final_cs.owning_thread == 0);
+
+        {
+            gw::Buffers del_bufs;
+            auto* cs = static_cast<Pg6CriticalSection*>(
+                del_bufs.range(cs_va, sizeof(Pg6CriticalSection), true));
+            pg6_win32_delete_critical_section(cs);
+            del_bufs.finish();
+        }
+    }
+
+    // 3. Split-page SRWLOCK + CONDITION_VARIABLE and split-page struct INIT_ONCE across two threads.
+    {
+        {
+            gw::Buffers init_bufs;
+            auto* srw = static_cast<Pg6SrwLock*>(init_bufs.range(srw_va, sizeof(Pg6SrwLock), true));
+            auto* cv = static_cast<Pg6ConditionVariable*>(
+                init_bufs.range(cv_va, sizeof(Pg6ConditionVariable), true));
+            CHECK(init_bufs.bounce_count() == 2);
+            pg6_win32_initialize_srw_lock(srw);
+            pg6_win32_initialize_condition_variable(cv);
+            init_bufs.finish();
+        }
+
+        constexpr int kSrwRounds = 60;
+        int srw_state = 0;
+        std::atomic<int> srw_failures{0};
+
+        std::thread waiter([&] {
+            for (int r = 0; r < kSrwRounds; ++r) {
+                gw::Buffers b;
+                auto* srw = static_cast<Pg6SrwLock*>(b.range(srw_va, sizeof(Pg6SrwLock), true));
+                auto* cv = static_cast<Pg6ConditionVariable*>(
+                    b.range(cv_va, sizeof(Pg6ConditionVariable), true));
+                CHECK(b.bounce_count() == 2);
+                pg6_win32_acquire_srw_lock_exclusive(srw);
+                while (srw_state != r * 2 + 1) {
+                    if (pg6_win32_sleep_condition_variable_srw(cv, srw, 5000, 0) != 1) {
+                        srw_failures.fetch_add(1, std::memory_order_relaxed);
+                        pg6_win32_release_srw_lock_exclusive(srw);
+                        b.finish();
+                        return;
+                    }
+                }
+                srw_state = r * 2 + 2;
+                pg6_win32_release_srw_lock_exclusive(srw);
+                pg6_win32_wake_condition_variable(cv);
+                b.finish();
+            }
+        });
+
+        std::thread waker([&] {
+            for (int r = 0; r < kSrwRounds; ++r) {
+                gw::Buffers b;
+                auto* srw = static_cast<Pg6SrwLock*>(b.range(srw_va, sizeof(Pg6SrwLock), true));
+                auto* cv = static_cast<Pg6ConditionVariable*>(
+                    b.range(cv_va, sizeof(Pg6ConditionVariable), true));
+                CHECK(b.bounce_count() == 2);
+                pg6_win32_acquire_srw_lock_exclusive(srw);
+                srw_state = r * 2 + 1;
+                pg6_win32_release_srw_lock_exclusive(srw);
+                pg6_win32_wake_condition_variable(cv);
+
+                pg6_win32_acquire_srw_lock_exclusive(srw);
+                while (srw_state != r * 2 + 2) {
+                    if (pg6_win32_sleep_condition_variable_srw(cv, srw, 5000, 0) != 1) {
+                        srw_failures.fetch_add(1, std::memory_order_relaxed);
+                        pg6_win32_release_srw_lock_exclusive(srw);
+                        b.finish();
+                        return;
+                    }
+                }
+                pg6_win32_release_srw_lock_exclusive(srw);
+                b.finish();
+            }
+        });
+
+        waiter.join();
+        waker.join();
+        CHECK(srw_failures.load() == 0);
+        CHECK(srw_state == kSrwRounds * 2);
+
+        // InitOnce inside a split-page 64-byte bounce buffer: callback runs exactly once across two threads.
+        std::atomic<int> init_calls{0};
+        auto init_fn = [](Pg6InitOnce*, void* p, void** ctx_out) -> int32_t {
+            auto* calls = static_cast<std::atomic<int>*>(p);
+            calls->fetch_add(1, std::memory_order_acq_rel);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            *ctx_out = reinterpret_cast<void*>(static_cast<uintptr_t>(0x56780u));
+            return 1;
+        };
+        std::atomic<uintptr_t> ctx_a{0};
+        std::atomic<uintptr_t> ctx_b{0};
+        auto run_once = [&](std::atomic<uintptr_t>& out_ctx) {
+            gw::Buffers b;
+            auto* raw_struct = static_cast<uint8_t*>(b.range(once_struct_va, 64, true));
+            CHECK(raw_struct != nullptr && b.bounce_count() == 1);
+            auto* once = reinterpret_cast<Pg6InitOnce*>(raw_struct + (once_va - once_struct_va));
+            void* ctx = nullptr;
+            CHECK(pg6_win32_init_once_execute_once(once, init_fn, &init_calls, &ctx) == 1);
+            out_ctx.store(reinterpret_cast<uintptr_t>(ctx), std::memory_order_release);
+            b.finish();
+        };
+        std::thread o1(run_once, std::ref(ctx_a));
+        std::thread o2(run_once, std::ref(ctx_b));
+        o1.join();
+        o2.join();
+        CHECK(init_calls.load() == 1);
+        CHECK(ctx_a.load() == 0x56780u);
+        CHECK(ctx_b.load() == 0x56780u);
+        Pg6InitOnce final_once{};
+        CHECK(gw::copy_from_guest(&final_once, once_va, sizeof(final_once)));
+        CHECK(final_once.ptr == (0x56780u | 2u));
+    }
+
+    CHECK(!gw::has_active_bounce_buffers());
+    gw::reset_for_testing();
+}
+
 // Regression: mirrored reservations (>= kRuntimeRangeBase) can legitimately mix primary mappings
 // with adjacent alias mappings (e.g. a page whose home lives in another reservation) under
 // --contiguous-runs. That must record run_breaks without triggering a fatal contiguity_violation.
@@ -2214,6 +2562,7 @@ int main() {
     test_xmem_concurrent_relocation_no_torn_reads();
     test_xmem_concurrent_write_pin_and_relocation();
     test_xmem_blocking_sync_waits_do_not_deadlock_relocation();
+    test_split_page_bounce_buffers_sync_primitives_resolve_canonical_va();
     test_xmem_mirrored_mixed_primary_and_alias_no_fatal_trap();
     test_range_view_holds_the_arena_lock_in_the_window();
     test_xmem_mirrored_2mb_page_maps_all_32_slots();

@@ -118,11 +118,22 @@ uint64_t guest_address(const void* host);
 // whenever any window slot changes backing frame.
 uint64_t mapping_generation();
 
-// If `host` points into a currently-mapped window slot, writes its window guest VA to `*va_out`
-// (and, if non-null, the exact mapping_generation() observed under the window table lock to
-// `*mapping_gen_out`) and returns true. Returns false for non-window host pointers (flat arena,
-// host stack/heap, bounce copies) or when the window is disabled.
+// If `host` points into a currently-mapped window slot or an active thread-local Buffers bounce
+// copy, writes its canonical window guest VA to `*va_out` and returns true. When `mapping_gen_out`
+// is non-null, writes the exact mapping_generation() observed under the window table lock (or 0 for
+// a thread-private bounce copy so TLS pointer caches never retain transient heap addresses).
+// Returns false for non-window host pointers (flat arena, host stack/heap) or when disabled.
 bool window_guest_address(const void* host, uint64_t* va_out, uint64_t* mapping_gen_out = nullptr);
+
+// Fast thread-local check: true iff the current thread currently has at least one active Buffers
+// instance with a split-page bounce allocation linked on t_active_bounce_buffers.
+bool has_active_bounce_buffers();
+
+// Returns true iff `host` lies within any active thread-local Buffers bounce allocation. When
+// `disarm_exact_bytes` is non-zero and `host` matches the exact start and byte length of a bounce
+// entry, clears that entry's writable flag so Buffers::finish() will not overwrite live guest
+// memory after a synchronization primitive has already synchronized directly with guest memory.
+bool is_active_bounce_pointer(const void* host, size_t disarm_exact_bytes = 0);
 
 // Host pointer for [va, va + len) when the range is host-contiguous (outside the window, or every
 // window slot it touches mapped onto adjacent host pages), else nullptr.
@@ -224,13 +235,22 @@ private:
 bool has_other_thread_write_pin(uint64_t first_va, uint64_t last_va_inclusive);
 void wait_other_thread_write_pins(uint64_t first_va, uint64_t last_va_inclusive);
 
+struct PinEntryDiag {
+    uint32_t tid = 0;
+    uint64_t first_va = 0;
+    uint64_t last_va = 0;
+};
+
 struct PinDiagnostics {
+    static constexpr size_t kMaxEntryDiag = 16;
     uint32_t active_write_pins = 0;
     uint32_t suspended_write_pins = 0;
     uint32_t pin_waiters = 0;
     uint64_t pin_wait_count = 0;
     double max_pin_wait_ms = 0.0;
     double current_max_pin_wait_ms = 0.0;
+    uint32_t suspended_pin_count = 0;
+    PinEntryDiag suspended_pins[kMaxEntryDiag] = {};
 };
 PinDiagnostics pin_diagnostics();
 
@@ -359,12 +379,22 @@ public:
     size_t bounce_count() const { return bounces_.size(); }
 
 private:
+    friend uint64_t guest_address(const void* host);
+    friend bool window_guest_address(const void* host, uint64_t* va_out, uint64_t* mapping_gen_out);
+    friend bool has_active_bounce_buffers();
+    friend bool is_active_bounce_pointer(const void* host, size_t disarm_exact_bytes);
+
     struct Bounce {
         uint64_t va = 0;
         size_t bytes = 0;
         bool writable = false;
         std::unique_ptr<uint8_t[]> data;
     };
+    void link_active_bounce();
+    void unlink_active_bounce();
+    static bool has_active_bounces();
+    static bool resolve_active_bounce(const void* host, uint64_t* va_out);
+    static bool match_active_bounce(const void* host, size_t disarm_exact_bytes);
     void* range_window(uint64_t va, uint64_t bytes, bool writable);
     void* string_window(uint64_t va, size_t char_size);
     void* string_out_window(uint64_t dst, uint64_t src, size_t char_size);
@@ -375,6 +405,8 @@ private:
     };
     std::vector<Written> written_;  // window ranges written in place (marked by finish())
     std::vector<WritePin> pins_;    // active writable in-place pins (released by finish())
+    Buffers* active_next_ = nullptr;
+    bool active_linked_ = false;
 };
 
 // Contiguous runs (O29): code lifted with the windowed model's `contiguous_runs` has no straddle

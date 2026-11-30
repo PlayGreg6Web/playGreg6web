@@ -455,9 +455,13 @@ bool InitOnceRun(InitOnce* once, const InitOnceBody& body, uint64_t* context_out
     }
     uint64_t once_window_va = 0;
     guest_window::window_guest_address(once, &once_window_va);
+    const bool once_is_bounce =
+        once_window_va != 0 && guest_window::has_active_bounce_buffers() &&
+        guest_window::is_active_bounce_pointer(once, sizeof(InitOnce));
     auto current_once = [&]() -> InitOnce* {
         if (once_window_va != 0) {
-            if (auto* p = static_cast<InitOnce*>(guest_window::translate(once_window_va))) {
+            if (auto* p = static_cast<InitOnce*>(
+                    guest_window::contiguous(once_window_va, sizeof(InitOnce)))) {
                 return p;
             }
         }
@@ -467,8 +471,15 @@ bool InitOnceRun(InitOnce* once, const InitOnceBody& body, uint64_t* context_out
         if (once_window_va != 0) {
             const guest_window::WritePin pin(once_window_va, sizeof(InitOnce));
             InitOnce* target = current_once();
-            std::atomic_ref<uint64_t>(target->ptr).store(value, std::memory_order_release);
-            guest_window::mark_written(once_window_va, sizeof(InitOnce));
+            if (target != once || !once_is_bounce) {
+                std::atomic_ref<uint64_t>(target->ptr).store(value, std::memory_order_release);
+                guest_window::mark_written(once_window_va, sizeof(InitOnce));
+            } else {
+                guest_window::copy_to_guest(once_window_va, &value, sizeof(value));
+            }
+            if (once_is_bounce) {
+                once->ptr = value;
+            }
         } else {
             std::atomic_ref<uint64_t>(once->ptr).store(value, std::memory_order_release);
         }
@@ -477,6 +488,9 @@ bool InitOnceRun(InitOnce* once, const InitOnceBody& body, uint64_t* context_out
         const uint64_t v =
             std::atomic_ref<uint64_t>(current_once()->ptr).load(std::memory_order_acquire);
         if ((v & 3u) == 2u) {
+            if (once_is_bounce) {
+                once->ptr = v;
+            }
             if (context_out != nullptr) {
                 *context_out = v & ~uint64_t{3};
             }
@@ -568,6 +582,10 @@ bool InitOnceExecuteOnce(InitOnce* once, Pg6InitOnceFn fn, void* parameter, void
                 guest_window::mark_written(context_window_va, sizeof(void*));
             } else {
                 guest_window::copy_to_guest(context_window_va, &out_val, sizeof(out_val));
+            }
+            if (guest_window::has_active_bounce_buffers() &&
+                guest_window::is_active_bounce_pointer(context, sizeof(void*))) {
+                *context = out_val;
             }
         } else {
             *context = out_val;

@@ -32,6 +32,7 @@
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
 #include "os/win32_loader.h"
+#include "os/win32_sync.h"
 #include "os/xbox_scarlett.h"
 #include "wasm_boot.h"
 
@@ -2351,9 +2352,22 @@ void test_runtime_diagnostics_json_windowed_streaming_drain_and_pins() {
         {
             const gw::ScopedSuspendWritePins suspend;
             waiter.join();
+            const gw::PinDiagnostics sdiag = gw::pin_diagnostics();
+            CHECK(sdiag.suspended_pin_count == 1);
+            CHECK(sdiag.suspended_pins[0].tid == playgta6::os::win32::GetCurrentThreadId());
+            CHECK(sdiag.suspended_pins[0].first_va == first_slot_va);
+            CHECK(sdiag.suspended_pins[0].last_va == first_slot_va + gw::kSlotBytes - 1);
             const std::string suspended_json = playgta6_runtime_diagnostics_json();
             CHECK(suspended_json.find("\"active_write_pins\":0,\"suspended_write_pins\":1,"
                                       "\"pin_waiters\":0,\"pin_wait_count\":1") != std::string::npos);
+            char expected_suspended[128];
+            std::snprintf(expected_suspended,
+                          sizeof(expected_suspended),
+                          "\"suspended_pins\":[{\"tid\":%u,\"first_va\":\"0x%llx\",\"last_va\":\"0x%llx\"}]",
+                          playgta6::os::win32::GetCurrentThreadId(),
+                          static_cast<unsigned long long>(first_slot_va),
+                          static_cast<unsigned long long>(first_slot_va + gw::kSlotBytes - 1));
+            CHECK(suspended_json.find(expected_suspended) != std::string::npos);
         }
         pin.release();
     }

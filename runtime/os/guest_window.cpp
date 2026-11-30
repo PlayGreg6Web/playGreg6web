@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "abi/playgta6_abi.h"
+#include "os/win32_sync.h"
 
 extern "C" {
 alignas(64) int64_t __playgta6_window_table[playgta6::os::guest_window::kWindowSlots];
@@ -60,6 +61,7 @@ struct State {
         uint64_t first_slot = 0;
         uint64_t last_slot = 0;
         std::thread::id owner{};
+        uint32_t win32_tid = 0;
         bool suspended = false;
     };
     struct ActiveRelocation {
@@ -735,13 +737,14 @@ WritePin::WritePin(uint64_t window_va, size_t bytes) {
     const uint64_t last_va = std::min<uint64_t>(window_va + (bytes - 1), kWindowBase + kWindowMaxSize - 1);
     const uint64_t last = slot_of(last_va);
     const std::thread::id self = std::this_thread::get_id();
+    const uint32_t win32_tid = win32::GetCurrentThreadId();
     State& s = state();
     std::unique_lock<std::mutex> lock(s.pin_mutex);
     if (!s.relocations.empty()) {
         s.pin_cv.wait(lock, [&] { return !overlaps_other_thread_relocation_locked(s, first, last, self); });
     }
     id_ = s.next_pin_id++;
-    s.pins.push_back(State::ActivePin{id_, first, last, self, false});
+    s.pins.push_back(State::ActivePin{id_, first, last, self, win32_tid, false});
     ++s.active_pin_count;
     s.active_pins.store(s.active_pin_count, std::memory_order_release);
 }
@@ -996,6 +999,15 @@ PinDiagnostics pin_diagnostics() {
     const uint64_t total_max_ns = std::max(s.max_pin_wait_ns, live_max_ns);
     out.max_pin_wait_ms = static_cast<double>(total_max_ns) / 1e6;
     out.current_max_pin_wait_ms = static_cast<double>(live_max_ns) / 1e6;
+    for (const auto& p : s.pins) {
+        if (p.suspended && out.suspended_pin_count < PinDiagnostics::kMaxEntryDiag) {
+            out.suspended_pins[out.suspended_pin_count++] = PinEntryDiag{
+                p.win32_tid,
+                slot_va(p.first_slot),
+                slot_va(p.last_slot) + (kSlotBytes - 1),
+            };
+        }
+    }
     return out;
 }
 
@@ -1156,6 +1168,12 @@ uint64_t guest_address(const void* host) {
     if (host == nullptr) {
         return 0;
     }
+    if (Buffers::has_active_bounces()) {
+        uint64_t bounce_va = 0;
+        if (Buffers::resolve_active_bounce(host, &bounce_va)) {
+            return bounce_va;
+        }
+    }
     const uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host));
     State& s = state();
     if (s.reverse_entries.load(std::memory_order_acquire) != 0) {
@@ -1175,13 +1193,43 @@ uint64_t mapping_generation() {
     return state().mapping_gen.load(std::memory_order_acquire);
 }
 
+bool has_active_bounce_buffers() {
+    return Buffers::has_active_bounces();
+}
+
+bool is_active_bounce_pointer(const void* host, size_t disarm_exact_bytes) {
+    if (host == nullptr || !Buffers::has_active_bounces()) {
+        return false;
+    }
+    return Buffers::match_active_bounce(host, disarm_exact_bytes);
+}
+
 bool window_guest_address(const void* host, uint64_t* va_out, uint64_t* mapping_gen_out) {
     State& s = state();
     // Sample mapping_gen BEFORE checking enabled/reverse_entries so a concurrent map/enable can
     // never let a caller cache a false result under a newer generation.
     const uint64_t gen_before = s.mapping_gen.load(std::memory_order_acquire);
-    if (host == nullptr || !s.enabled.load(std::memory_order_acquire) ||
-        s.reverse_entries.load(std::memory_order_acquire) == 0) {
+    if (host == nullptr || !s.enabled.load(std::memory_order_acquire)) {
+        if (mapping_gen_out != nullptr) {
+            *mapping_gen_out = gen_before;
+        }
+        return false;
+    }
+    if (Buffers::has_active_bounces()) {
+        uint64_t bounce_va = 0;
+        if (Buffers::resolve_active_bounce(host, &bounce_va)) {
+            if (va_out != nullptr) {
+                *va_out = bounce_va;
+            }
+            // Thread-private bounce heap addresses can be freed and reused without changing
+            // mapping_gen; return 0 so TLS sync-pointer caches never pin a transient bounce address.
+            if (mapping_gen_out != nullptr) {
+                *mapping_gen_out = 0;
+            }
+            return true;
+        }
+    }
+    if (s.reverse_entries.load(std::memory_order_acquire) == 0) {
         if (mapping_gen_out != nullptr) {
             *mapping_gen_out = gen_before;
         }
@@ -1300,7 +1348,72 @@ namespace {
 // more than this is not worth it, and no caller passes window buffers that large.
 constexpr uint64_t kMaxBounceBytes = uint64_t{256} << 20;
 
+// Thread-local intrusive singly-linked list of active Buffers instances that currently hold at
+// least one split-page bounce allocation. Zero overhead on the common (non-bounced) path.
+thread_local Buffers* t_active_bounce_buffers = nullptr;
+
 }  // namespace
+
+void Buffers::link_active_bounce() {
+    if (active_linked_) {
+        return;
+    }
+    active_next_ = t_active_bounce_buffers;
+    t_active_bounce_buffers = this;
+    active_linked_ = true;
+}
+
+void Buffers::unlink_active_bounce() {
+    if (!active_linked_) {
+        return;
+    }
+    Buffers** cur = &t_active_bounce_buffers;
+    while (*cur != nullptr) {
+        if (*cur == this) {
+            *cur = active_next_;
+            break;
+        }
+        cur = &(*cur)->active_next_;
+    }
+    active_next_ = nullptr;
+    active_linked_ = false;
+}
+
+bool Buffers::has_active_bounces() {
+    return t_active_bounce_buffers != nullptr;
+}
+
+bool Buffers::resolve_active_bounce(const void* host, uint64_t* va_out) {
+    const auto h = reinterpret_cast<uintptr_t>(host);
+    for (const Buffers* bufs = t_active_bounce_buffers; bufs != nullptr; bufs = bufs->active_next_) {
+        for (const Bounce& b : bufs->bounces_) {
+            const auto start = reinterpret_cast<uintptr_t>(b.data.get());
+            if (h >= start && static_cast<size_t>(h - start) < b.bytes) {
+                if (va_out != nullptr) {
+                    *va_out = b.va + static_cast<uint64_t>(h - start);
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool Buffers::match_active_bounce(const void* host, size_t disarm_exact_bytes) {
+    const auto h = reinterpret_cast<uintptr_t>(host);
+    for (Buffers* bufs = t_active_bounce_buffers; bufs != nullptr; bufs = bufs->active_next_) {
+        for (Bounce& b : bufs->bounces_) {
+            const auto start = reinterpret_cast<uintptr_t>(b.data.get());
+            if (h >= start && static_cast<size_t>(h - start) < b.bytes) {
+                if (disarm_exact_bytes != 0 && h == start && b.bytes == disarm_exact_bytes) {
+                    b.writable = false;
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 void* Buffers::range_window(uint64_t va, uint64_t bytes, bool writable) {
     if (!enabled() || bytes == 0 || bytes > kMaxBounceBytes) {
@@ -1333,6 +1446,7 @@ void* Buffers::range_window(uint64_t va, uint64_t bytes, bool writable) {
     }
     void* host = b.data.get();
     bounces_.push_back(std::move(b));
+    link_active_bounce();
     return host;
 }
 
@@ -1406,6 +1520,7 @@ void* Buffers::string_out_window(uint64_t dst, uint64_t src, size_t char_size) {
 }
 
 void Buffers::finish() {
+    unlink_active_bounce();
     for (Bounce& b : bounces_) {
         if (b.writable) {
             copy_to_guest(b.va, b.data.get(), b.bytes);  // marks the range

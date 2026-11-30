@@ -1617,15 +1617,22 @@ playgta6::os::SrwLock& srw_lock_for(const SrwLock* srw_lock) {
     const uint64_t wgen = guest_window::mapping_generation();
     const uintptr_t h = reinterpret_cast<uintptr_t>(srw_lock);
     SrwCacheSlot& slot = cache[(h >> 3) % kSrwCacheSlots];
-    if (slot.host == srw_lock && slot.window_gen == wgen) {
+    const bool has_bounces = guest_window::has_active_bounce_buffers();
+    if (!has_bounces && slot.host == srw_lock && slot.window_gen == wgen) {
         return *slot.lock;
     }
     uint64_t resolved_gen = wgen;
     const uint64_t key = canonical_sync_key(srw_lock, nullptr, &resolved_gen);
-    slot.lock = &srw_lock_for_slow(key);
-    slot.host = srw_lock;
-    slot.window_gen = resolved_gen;
-    return *slot.lock;
+    playgta6::os::SrwLock& lock = srw_lock_for_slow(key);
+    if (resolved_gen != 0) {
+        slot.lock = &lock;
+        slot.host = srw_lock;
+        slot.window_gen = resolved_gen;
+    } else if (has_bounces) {
+        // Acquire/Release never mutate SRWLOCK guest storage; skip a racy post-unlock bounce copy.
+        guest_window::is_active_bounce_pointer(srw_lock, sizeof(SrwLock));
+    }
+    return lock;
 }
 
 }  // namespace
@@ -1748,7 +1755,8 @@ std::recursive_mutex* critical_section_lock(const CriticalSection* cs,
     const uint64_t wgen = guest_window::mapping_generation();
     CriticalSectionCacheSlot& slot =
         cache[(reinterpret_cast<uintptr_t>(cs) >> 4) % kCriticalSectionCacheSlots];
-    if (slot.host == cs && slot.generation == generation && slot.window_gen == wgen) {
+    const bool has_bounces = guest_window::has_active_bounce_buffers();
+    if (!has_bounces && slot.host == cs && slot.generation == generation && slot.window_gen == wgen) {
         if (window_va_out != nullptr) {
             *window_va_out = slot.window_va;
         }
@@ -1761,7 +1769,7 @@ std::recursive_mutex* critical_section_lock(const CriticalSection* cs,
         *window_va_out = window_va;
     }
     std::recursive_mutex* lock = critical_section_lock_slow(key, create);
-    if (lock != nullptr) {
+    if (lock != nullptr && resolved_gen != 0) {
         slot.host = cs;
         slot.generation = generation;
         slot.window_gen = resolved_gen;
@@ -1789,6 +1797,41 @@ inline void cpu_pause_hint() {
 #endif
 }
 
+void update_critical_section_enter_locked(CriticalSection* critical_section,
+                                          uint64_t cs_window_va,
+                                          bool sync_guest,
+                                          bool is_bounce) {
+    if (cs_window_va != 0 && sync_guest) {
+        const guest_window::WritePin write_pin(cs_window_va, sizeof(CriticalSection));
+        CriticalSection updated{};
+        bool synced = false;
+        if (auto* current = static_cast<CriticalSection*>(
+                guest_window::contiguous(cs_window_va, sizeof(CriticalSection)))) {
+            ++current->recursion_count;
+            current->lock_count = current->recursion_count - 1;
+            current->owning_thread = current_thread_owner_id();
+            updated = *current;
+            guest_window::mark_written(cs_window_va, sizeof(CriticalSection));
+            synced = true;
+        } else if (guest_window::copy_from_guest(&updated, cs_window_va, sizeof(updated))) {
+            ++updated.recursion_count;
+            updated.lock_count = updated.recursion_count - 1;
+            updated.owning_thread = current_thread_owner_id();
+            guest_window::copy_to_guest(cs_window_va, &updated, sizeof(updated));
+            synced = true;
+        }
+        if (synced) {
+            if (is_bounce) {
+                *critical_section = updated;
+            }
+            return;
+        }
+    }
+    ++critical_section->recursion_count;
+    critical_section->lock_count = critical_section->recursion_count - 1;
+    critical_section->owning_thread = current_thread_owner_id();
+}
+
 }  // namespace
 
 void InitializeCriticalSectionWithSpinCount(CriticalSection* critical_section, uint32_t spin_count) {
@@ -1798,7 +1841,12 @@ void InitializeCriticalSectionWithSpinCount(CriticalSection* critical_section, u
     // Construct in place: never read what the guest storage held before (uninitialized memory,
     // or a section that was deleted and is now initialized again).
     *critical_section = CriticalSection{~uint64_t{0}, -1, 0, 0, 0, spin_count};
-    const uint64_t key = canonical_sync_key(critical_section, nullptr, nullptr);
+    uint64_t cs_window_va = 0;
+    const uint64_t key = canonical_sync_key(critical_section, &cs_window_va, nullptr);
+    if (cs_window_va != 0 && guest_window::has_active_bounce_buffers() &&
+        guest_window::is_active_bounce_pointer(critical_section, sizeof(CriticalSection))) {
+        guest_window::copy_to_guest(cs_window_va, critical_section, sizeof(CriticalSection));
+    }
     CriticalSectionShard& shard = critical_section_shard(key);
     std::lock_guard<std::mutex> guard(shard.mutex);
     auto& entry = shard.locks[key];
@@ -1831,11 +1879,12 @@ void EnterCriticalSection(CriticalSection* critical_section) {
     }
     uint64_t cs_window_va = 0;
     std::recursive_mutex* const lock = critical_section_lock(critical_section, true, &cs_window_va);
+    const bool is_bounce =
+        cs_window_va != 0 && guest_window::has_active_bounce_buffers() &&
+        guest_window::is_active_bounce_pointer(critical_section, sizeof(CriticalSection));
     const uint32_t spin = static_cast<uint32_t>(critical_section->spin_count & 0xFFFFFFu);
     if (lock->try_lock()) {
-        ++critical_section->recursion_count;
-        critical_section->lock_count = critical_section->recursion_count - 1;
-        critical_section->owning_thread = current_thread_owner_id();
+        update_critical_section_enter_locked(critical_section, cs_window_va, is_bounce, is_bounce);
         return;
     }
     {
@@ -1855,30 +1904,9 @@ void EnterCriticalSection(CriticalSection* critical_section) {
             lock->lock();
         }
     }
-    if (cs_window_va != 0) {
-        // The slot may have been relocated while our WritePin was suspended; re-translate under a
-        // fresh pin so we never write to a retired frame.
-        const guest_window::WritePin write_pin(cs_window_va, sizeof(CriticalSection));
-        if (auto* current = static_cast<CriticalSection*>(
-                guest_window::contiguous(cs_window_va, sizeof(CriticalSection)))) {
-            ++current->recursion_count;
-            current->lock_count = current->recursion_count - 1;
-            current->owning_thread = current_thread_owner_id();
-            guest_window::mark_written(cs_window_va, sizeof(CriticalSection));
-        } else {
-            CriticalSection tmp{};
-            if (guest_window::copy_from_guest(&tmp, cs_window_va, sizeof(tmp))) {
-                ++tmp.recursion_count;
-                tmp.lock_count = tmp.recursion_count - 1;
-                tmp.owning_thread = current_thread_owner_id();
-                guest_window::copy_to_guest(cs_window_va, &tmp, sizeof(tmp));
-            }
-        }
-        return;
-    }
-    ++critical_section->recursion_count;
-    critical_section->lock_count = critical_section->recursion_count - 1;
-    critical_section->owning_thread = current_thread_owner_id();
+    // The slot may have been relocated while our WritePin was suspended (or the pointer may be a
+    // split-page bounce copy); sync against live guest memory under a fresh WritePin.
+    update_critical_section_enter_locked(critical_section, cs_window_va, cs_window_va != 0, is_bounce);
 }
 
 bool TryEnterCriticalSection(CriticalSection* critical_section) {
@@ -1886,23 +1914,59 @@ bool TryEnterCriticalSection(CriticalSection* critical_section) {
         SetLastError(ERROR_INVALID_HANDLE);
         return false;
     }
-    if (!critical_section_lock(critical_section, true)->try_lock()) {
+    uint64_t cs_window_va = 0;
+    std::recursive_mutex* const lock = critical_section_lock(critical_section, true, &cs_window_va);
+    if (!lock->try_lock()) {
         return false;
     }
-    ++critical_section->recursion_count;
-    critical_section->lock_count = critical_section->recursion_count - 1;
-    critical_section->owning_thread = current_thread_owner_id();
+    const bool is_bounce =
+        cs_window_va != 0 && guest_window::has_active_bounce_buffers() &&
+        guest_window::is_active_bounce_pointer(critical_section, sizeof(CriticalSection));
+    update_critical_section_enter_locked(critical_section, cs_window_va, is_bounce, is_bounce);
     return true;
 }
 
 void LeaveCriticalSection(CriticalSection* critical_section) {
+    uint64_t cs_window_va = 0;
     std::recursive_mutex* const lock =
-        critical_section != nullptr ? critical_section_lock(critical_section, false) : nullptr;
+        critical_section != nullptr ? critical_section_lock(critical_section, false, &cs_window_va)
+                                    : nullptr;
     if (lock == nullptr) {
         SetLastError(ERROR_INVALID_HANDLE);
         return;
     }
-    if (critical_section->recursion_count > 0) {
+    const bool is_bounce =
+        cs_window_va != 0 && guest_window::has_active_bounce_buffers() &&
+        guest_window::is_active_bounce_pointer(critical_section, sizeof(CriticalSection));
+    if (is_bounce) {
+        // Flush updated ownership fields to live guest memory BEFORE unlocking (with bounce
+        // writeback disarmed) so Buffers::finish() cannot clobber the next lock owner.
+        const guest_window::WritePin write_pin(cs_window_va, sizeof(CriticalSection));
+        CriticalSection updated{};
+        if (auto* current = static_cast<CriticalSection*>(
+                guest_window::contiguous(cs_window_va, sizeof(CriticalSection)))) {
+            if (current->recursion_count > 0) {
+                --current->recursion_count;
+                current->lock_count = current->recursion_count - 1;
+                if (current->recursion_count == 0) {
+                    current->owning_thread = 0;
+                }
+            }
+            updated = *current;
+            guest_window::mark_written(cs_window_va, sizeof(CriticalSection));
+            *critical_section = updated;
+        } else if (guest_window::copy_from_guest(&updated, cs_window_va, sizeof(updated))) {
+            if (updated.recursion_count > 0) {
+                --updated.recursion_count;
+                updated.lock_count = updated.recursion_count - 1;
+                if (updated.recursion_count == 0) {
+                    updated.owning_thread = 0;
+                }
+            }
+            guest_window::copy_to_guest(cs_window_va, &updated, sizeof(updated));
+            *critical_section = updated;
+        }
+    } else if (critical_section->recursion_count > 0) {
         --critical_section->recursion_count;
         critical_section->lock_count = critical_section->recursion_count - 1;
         if (critical_section->recursion_count == 0) {

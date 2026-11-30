@@ -1084,6 +1084,10 @@ constexpr uint64_t kWindowCvKeyBit = uint64_t{1} << 63;
 uint64_t canonical_cv_key(const void* condition_variable) {
     uint64_t va = 0;
     if (guest_window::window_guest_address(condition_variable, &va)) {
+        if (guest_window::has_active_bounce_buffers()) {
+            // Sleep/Wake never mutate CONDITION_VARIABLE guest storage; skip any redundant bounce writeback.
+            guest_window::is_active_bounce_pointer(condition_variable, sizeof(ConditionVariable));
+        }
         return va | kWindowCvKeyBit;
     }
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(condition_variable));
