@@ -112,6 +112,7 @@ const char* work_name(Work w) {
     case Work::ReadbacksFromCopyTextureRegion: return "readbacks_from_copy_texture_region";
     case Work::ReadbackSignalHoldUs: return "readback_signal_hold_us";
     case Work::ReadbackFenceWaitsWhileHeld: return "readback_fence_waits_while_held";
+    case Work::ReadbackFenceWaitsWhilePending: return "readback_fence_waits_while_pending";
     case Work::MipClampedBinds: return "mip_clamped_binds";
     case Work::StorageViewsDepthUntwinned: return "storage_views_depth_untwinned";
     case Work::DepthTwinBindings: return "depth_twin_bindings";

@@ -2699,6 +2699,9 @@ HResult Fence::SetEventOnCompletion(uint64_t value, uint64_t event_handle) {
     if (value_.load(std::memory_order_acquire) < value && device_->readbacks().holding_signals()) {
         count_work(Work::ReadbackFenceWaitsWhileHeld);  // #663: the guest waits on a read-back now
     }
+    if (device_->readbacks().pending_count() > 0) {
+        count_work(Work::ReadbackFenceWaitsWhilePending);
+    }
     if (event_handle == 0) {
         // D3D12: a null event blocks synchronously until the fence reaches `value`.
         if (value_.load(std::memory_order_acquire) < value) {
