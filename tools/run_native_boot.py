@@ -100,6 +100,7 @@ import stop_message  # noqa: E402
 import clean_build_dirs  # noqa: E402
 import build_guard  # noqa: E402
 import boot_lock  # noqa: E402
+import host_load  # noqa: E402
 import prebuilt_guard  # noqa: E402
 from lift_cache import (  # noqa: E402,F401 (re-exported for the tests)
     LIFT_CACHE_ENV, LIFT_CACHE_KEEP, LIFT_CACHE_KEEP_ENV, LIFT_CACHE_VERSION, LIFT_STAMP, PROGRAM_KEEP,
@@ -962,6 +963,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="do not take the machine-wide boot lock (also PG6_NO_BOOT_LOCK=1); for intentional parallel runs")
     p.add_argument("--boot-lock-timeout-min", type=float, default=boot_lock.DEFAULT_TIMEOUT_MIN, metavar="MIN",
                    help="give up waiting for another boot after MIN minutes (default 60)")
+    p.add_argument("--host-load-tls-ref-ms", type=float, default=host_load.DEFAULT_TLS_INIT_MS, metavar="MS",
+                   help="reference TLS_INIT time for the host_loaded verdict (default 340)")
+    p.add_argument("--host-load-first-present-ref-s", type=float, default=host_load.DEFAULT_FIRST_PRESENT_MS / 1000, metavar="S",
+                   help="reference FIRST_PRESENT time for the host_loaded verdict (default 3)")
+    p.add_argument("--host-load-factor", type=float, default=host_load.DEFAULT_FACTOR, metavar="X",
+                   help="host_loaded when TLS_INIT or FIRST_PRESENT exceed X times the reference (default 2)")
+    p.add_argument("--host-load-overshoot-p90-ms", type=float, default=host_load.DEFAULT_OVERSHOOT_P90_MS, metavar="MS",
+                   help="host_loaded when the guest_sleep overshoot p90 exceeds MS (default 2)")
     p.add_argument("--name", help="run name (default <preset>-<timestamp>)")
     p.add_argument("--exe", type=Path, help="game executable (default $PLAYGTA6_EXE)")
     p.add_argument("--game-dir", type=Path, help="package directory (default $PLAYGTA6_GAME_DIR)")
@@ -1320,6 +1329,7 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
         lock_info = {"enabled": True, "waited_s": round(lock.waited_s, 1), "broke_stale": lock.broke_stale}
         if lock.inherited:
             lock_info["inherited"] = True  # a session holder (tools/boot_ab.py, boot_lock.py run) owns the lock
+    host_start = host_load.sampler_for(runner is run_command)()  # after the lock wait: the load the boot actually met
     try:
         code, report, relaunches = run_with_relaunch(cmd, repo, run_dir, runner, watchdog_ms / 1000 + 60)
     finally:
@@ -1338,6 +1348,10 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
         hs_md = None
     annotate_report(report, args.preset, run_dir.name, cmd[len(harness_command(harness)):], harness, hs_md)
     report["boot_lock"] = lock_info
+    host_load.annotate(
+        report, host_start, tls_ref_ms=args.host_load_tls_ref_ms, factor=args.host_load_factor,
+        first_present_ref_ms=args.host_load_first_present_ref_s * 1000,
+        overshoot_p90_ms=args.host_load_overshoot_p90_ms)
     presents = timeline_presents(report)
     log_text = ""
     try:
@@ -1374,6 +1388,9 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
         text += NL + NL.join(parity_lines)
     if parity_enforcement.failed:
         text += NL + parity_enforcement.banner.replace("\n", NL)
+    load_lines = host_load.warning_lines(report)
+    if load_lines:
+        text += NL + NL.join(load_lines)
     (run_dir / "digest.txt").write_text(text + "\n", encoding="utf-8")
     print(text)
     try:

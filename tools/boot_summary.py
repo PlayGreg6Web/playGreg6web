@@ -516,6 +516,11 @@ def _new_field_lines(report: dict[str, Any]) -> list[str]:
     bl = _d(report.get("boot_lock"))
     if bl:
         L.append(f"boot lock: {'on' if bl.get('enabled') else 'off'}, waited {_n(bl.get('waited_s')):.1f} s")
+    if "host_loaded" in report:
+        hl = _d(report.get("host_load"))
+        cpu = _d(hl.get("start")).get("cpu_pct")
+        L.append(("WARNING host loaded: " + "; ".join(str(r) for r in hl.get("reasons") or []) if report.get("host_loaded")
+                  else "host load: ok") + (f" (CPU {cpu:.0f}% at start)" if isinstance(cpu, (int, float)) else ""))
     gp = _d(report.get("guest_probes"))
     if gp.get("enabled"):
         probes = [p for p in gp.get("probes") or [] if isinstance(p, dict)]

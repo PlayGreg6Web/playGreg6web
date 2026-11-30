@@ -1620,6 +1620,11 @@ def compare(
     c.gpu_adapter, adapter_warning = compare_gpu_adapter(ra, rb)
     if adapter_warning is not None:
         c.warnings.append(adapter_warning)
+    for side, rep in (("A", ra), ("B", rb)):
+        if rep.get("host_loaded") is True:
+            reasons = _dict_or_empty(rep.get("host_load")).get("reasons") or []
+            c.warnings.append(f"run {side} ran on a loaded host ({'; '.join(map(str, reasons)) or 'no reason recorded'}); "
+                              "timing differences against it are unreliable, rerun on an idle machine")
     c.gpu_delta = compute_gpu_delta(ra, rb, pa, pb)
     c.telemetry_delta = compute_telemetry_delta(ra, rb)
     c.phase_delta = compute_phase_delta(ra, rb, pa, pb)

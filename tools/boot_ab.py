@@ -216,11 +216,11 @@ def busy_reasons(res: RunResult, entry: dict[str, Any], sleep: dict[str, float |
                  limit_ms: float) -> list[str]:
     reasons = []
     p90 = (sleep or {}).get("p90")
-    if p90 is not None and p90 > limit_ms:
+    if p90 is not None and p90 > limit_ms and not any("guest_sleep" in x for x in entry["suspect"]):  # host_loaded names it too
         reasons.append(f"guest_sleep overshoot p90 {p90:g} ms > {limit_ms:g} ms")
     if res.foreign:
         reasons.append("other heavy process running: " + ", ".join(res.foreign))
-    reasons += entry["suspect"]  # "boot lock off", "overlaps <run>"
+    reasons += entry["suspect"]  # "boot lock off", "overlaps <run>", "host loaded (...)" (tools/host_load.py)
     return reasons
 
 

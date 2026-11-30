@@ -379,6 +379,8 @@ Everything after `--` goes to `run_native_boot.py` for every run; `--control-bui
 `--control-args` / `--candidate-args` set per-side options. Use the same harness for both sides (A/A) to see the noise floor.
 `--control-run RUN` / `--candidate-run RUN` compare finished runs without booting; `--dry-run` prints the commands.
 
+A build running next to a boot (the lock does not cover builds) makes it 3.5-7x slower from the start. `run_native_boot.py` samples host CPU % and the cl/ninja/cargo/rustc process count at boot start and records `host_loaded` / `host_load` in `boot-report.json`: true when TLS_INIT or FIRST_PRESENT exceed 2x their reference (~340 ms / ~3 s) or the guest sleep overshoot p90 is above 2 ms (`--host-load-*` flags tune the limits). A loaded boot prints a WARNING, and `boot_ab.py` / `boot_compare.py` / `compare_boot_reports.py` mark comparisons that involve it as unreliable.
+
 ## Native boot: fast, safe repeat builds
 
 `python tools/run_native_boot.py --build-only ...` runs only the (timed) build stages

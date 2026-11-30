@@ -14,7 +14,8 @@ flush ms (d3d_flush span), GPU ms, device errors (root vs follow-on) and device 
 The executor / flush / GPU rows come from `frame_breakdown`: the phase of the same draw range when the
 report has one and no cutoff is set, else the 5 s windows inside the cutoff (all draws). The "basis" row
 says which; do not read rows of different bases against each other. `flush precollect` is a whole-run
-counter. A run is SUSPECT when the boot lock was off or when its time span (report mtime minus
+counter. A run is SUSPECT when the boot lock was off, when the host was loaded (`host_loaded` in the report: slow
+TLS_INIT / FIRST_PRESENT or guest sleep overshoot, see tools/host_load.py) or when its time span (report mtime minus
 elapsed_ms) overlaps another run in the list: a second playgta6 boot at the same time skews wall clock.
 Output holds counts and timings only.
 """
@@ -235,10 +236,13 @@ def analyze(runs: list[tuple[str, Path, dict[str, Any]]], lo: int, hi: int, firs
             "frames": frames, "bd": bd, "basis": basis, "root": root, "follow": follow, "lost": lost,
             "precollect": pc_ns / 1e6 / presents if pc_ns and presents else None,
             "lock": lock, "span": span_ms(path, rep), "suspect": [],
+            "host_loaded": (_d(rep.get("host_load")).get("reasons") or ["no reason recorded"]) if rep.get("host_loaded") else [],
         })
     for i, r in enumerate(out):
         if r["lock"].get("enabled") is False:
             r["suspect"].append("boot lock off")
+        if r["host_loaded"]:
+            r["suspect"].append("host loaded (" + "; ".join(r["host_loaded"]) + ")")
         r_span = r["span"]
         if r_span is None:
             continue
