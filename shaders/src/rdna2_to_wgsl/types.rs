@@ -894,6 +894,9 @@ pub struct Rdna2WgslOutput {
     /// `true` when hardware WebGPU `subgroups` (`enable subgroups;`) operations were emitted.
     pub uses_subgroups: bool,
     pub binding_summary: Rdna2BindingSummary,
+    /// Fragment locations statically accessed after IR optimization, for manifest pair checks.
+    /// Unlike the declared interface summary, this excludes unused or unreachable inputs.
+    pub active_fragment_input_locations: Vec<u32>,
     pub binding_pack: BindingPackStats,
     pub ir_opt: IrOptStats,
 }

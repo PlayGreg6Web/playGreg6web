@@ -4,7 +4,7 @@
 //!   (`R16Uint`/`UINT16_ABGR`/`SINT16_ABGR`).
 //! - Automatic inference of per-MRT output types from `playgta6-pipeline-dump` `manifest.json`
 //!   `pipelines[].rtv_formats` with DXIL `OSG1` `SV_TargetN` fallback (both in-memory and streaming).
-//! - Automatic emission of zero-initialized missing VS inter-stage `@location(N)` outputs when a
+//! - Explicit rejection of detected missing VS inter-stage `@location(N)` outputs when a
 //!   `manifest.json` graphics pipeline pairs a position-only VS with a PS reading `@location(0)`
 //!   (respecting FSSM `vs_outputs` <-> `ps_inputs` remapping, both in-memory and streaming).
 //! - Post-compaction uniform-to-storage spillover in `compact_module_bindings` once dead/duplicate
@@ -26,7 +26,7 @@ use naga::{
 use playgta6_shaders::binding_pack::{
     StageBindingCounts, StageBindingLimits, compact_module_bindings,
 };
-use playgta6_shaders::convert::{fnv1a_64, format_shader_hash};
+use playgta6_shaders::convert::{ShaderStage, fnv1a_64, format_shader_hash};
 use playgta6_shaders::pack::read_pack;
 use playgta6_shaders::rdna2_pack::{
     Rdna2PackOptions, Rdna2StreamingOptions, pack_rdna2_manifest,
@@ -246,7 +246,7 @@ fn compressed_16bit_uint_and_sint_mrt_exports_unpack_integer_lanes_without_f16()
 }
 
 #[test]
-fn manifest_pack_infers_uint_mrt_types_and_patches_missing_vs_output_params_in_memory_and_streaming()
+fn manifest_pack_infers_uint_mrt_types_and_preserves_matched_vs_output_params_in_memory_and_streaming()
 {
     let tmp = TempDirGuard::new("manifest_mrt_interstage");
     let native_dir = tmp.path.join("native");
@@ -254,10 +254,11 @@ fn manifest_pack_infers_uint_mrt_types_and_patches_missing_vs_output_params_in_m
     fs::create_dir_all(&native_dir).unwrap();
     fs::create_dir_all(&dxil_dir).unwrap();
 
-    // 1. Position-only VS (paired with a PS reading @location(0)) -> must gain zero-filled param_0.
+    // 1. VS explicitly exports param0 for its paired PS.
     let mut vs_paired_words = Vec::new();
     vs_paired_words.extend_from_slice(&enc_vop1_mov_imm(0, 0x3F80_0000));
-    vs_paired_words.extend_from_slice(&enc_exp(12, 0xF, false, true, false, [0, 0, 0, 0])); // pos0 only
+    vs_paired_words.extend_from_slice(&enc_exp(32, 0xF, false, false, false, [0, 0, 0, 0])); // param0
+    vs_paired_words.extend_from_slice(&enc_exp(12, 0xF, false, true, false, [0, 0, 0, 0])); // pos0
     vs_paired_words.push(enc_sopp(0x01, 0));
     let vs_paired_bytes = words_to_bytes(&vs_paired_words);
     let vs_paired_id = fnv1a_64(&vs_paired_bytes);
@@ -378,7 +379,7 @@ fn manifest_pack_infers_uint_mrt_types_and_patches_missing_vs_output_params_in_m
     let vs_p_wgsl = find_wgsl(&in_mem.entries, vs_paired_id);
     assert!(
         vs_p_wgsl.contains("@location(0) param_0_: vec4<f32>"),
-        "paired VS must emit zero-filled param_0:\n{vs_p_wgsl}"
+        "paired VS must preserve guest param_0:\n{vs_p_wgsl}"
     );
     assert_wgsl_valid(&vs_p_wgsl);
 
@@ -670,4 +671,373 @@ fn compact_module_bindings_spills_excess_uniforms_after_pruning_dead_storage_buf
     )
     .expect("emit compacted WGSL");
     assert_wgsl_valid(&wgsl);
+}
+
+// Construct original synthetic FSSM tables for pack interface checks.
+fn build_synthetic_fssm(
+    vs_inputs: &[(u8, u8, u8, u8)], // (semantic_reg, mask, base_vgpr, max_comp)
+    vs_outputs: &[(u8, u8)],        // (semantic_reg, param_idx)
+    ps_inputs: &[(u8, u8, u8)],     // (semantic_reg, mask, attr_idx)
+) -> Vec<u8> {
+    const ABSENT: u64 = 0xDEAD_BEEF_DEAD_BEEF;
+    let mut pl = vec![0u8; 0x600];
+    pl[0..8].copy_from_slice(&6u64.to_le_bytes());
+    for slot_off in [0x08usize, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48, 0x60] {
+        pl[slot_off..slot_off + 8].copy_from_slice(&ABSENT.to_le_bytes());
+    }
+
+    let mut cursor: usize = 0xb0;
+    if !vs_inputs.is_empty() || !vs_outputs.is_empty() {
+        let vs_rec = cursor;
+        pl[0x28..0x30].copy_from_slice(&(vs_rec as u64).to_le_bytes());
+        let ext = vs_rec + 0x54;
+        for (i, &(sem, mask, vgpr, max_c)) in vs_inputs.iter().enumerate() {
+            let off = ext + 0x24 + i * 5;
+            pl[off..off + 5].copy_from_slice(&[6, sem, mask, vgpr, max_c]);
+        }
+        pl[ext + 0xc4..ext + 0xc8].copy_from_slice(&(vs_inputs.len() as u32).to_le_bytes());
+        for (i, &(sem, param)) in vs_outputs.iter().enumerate() {
+            let off = ext + 0xc8 + i * 6;
+            pl[off..off + 6].copy_from_slice(&[6, sem, param, 0, 0, 0]);
+        }
+        pl[ext + 0x188..ext + 0x18c].copy_from_slice(&(vs_outputs.len() as u32).to_le_bytes());
+        cursor = ext + 0x1a0;
+    }
+
+    if !ps_inputs.is_empty() {
+        let ps_rec = cursor;
+        pl[0x30..0x38].copy_from_slice(&(ps_rec as u64).to_le_bytes());
+        let ext = ps_rec + 0x54;
+        for (i, &(sem, mask, attr)) in ps_inputs.iter().enumerate() {
+            let off = ext + 0x24 + i * 8;
+            pl[off..off + 8].copy_from_slice(&[6, sem, mask, attr, 0, 0, sem, 2]);
+        }
+        pl[ext + 0x124..ext + 0x128].copy_from_slice(&(ps_inputs.len() as u32).to_le_bytes());
+    }
+
+    let mut out = Vec::with_capacity(16 + pl.len());
+    out.extend_from_slice(b"FSSM");
+    out.extend_from_slice(&0x101u32.to_le_bytes());
+    out.extend_from_slice(&(pl.len() as u64).to_le_bytes());
+    out.extend_from_slice(&pl);
+    out
+}
+
+#[test]
+fn manifest_missing_varying_rejects_without_replacing_output_and_retains_valid_pairs() {
+    // (guest export, fragment input, semantic mapping target, expected missing output).
+    // The final case retains the legacy PARAM15 -> ATTR0 path; no exact-location rewrite.
+    for (export, attr, mapping, missing, bypass) in [
+        (None, 0, None, Some(0), 0),
+        (Some(0), 0, None, None, 0),
+        (Some(3), 0, Some(3), None, 0),
+        (Some(0), 0, Some(3), Some(3), 0),
+        (Some(15), 0, Some(15), None, 0),
+        (None, 0, None, None, 1),
+        (None, 0, None, None, 2),
+        (Some(0), 0, None, None, 3),
+    ] {
+        let tmp = TempDirGuard::new("manifest_missing_varying");
+        let mut vs = Vec::new();
+        vs.extend_from_slice(&enc_vop1_mov_imm(0, 0x3f40_0000));
+        if let Some(param) = export {
+            vs.extend_from_slice(&enc_exp(32 + param, 0xf, false, false, false, [0, 0, 0, 0]));
+        }
+        vs.extend_from_slice(&enc_exp(12, 0xf, false, true, false, [0, 0, 0, 0]));
+        vs.push(enc_sopp(1, 0));
+        let vs_bytes = words_to_bytes(&vs);
+        let vs_id = fnv1a_64(&vs_bytes);
+        fs::write(tmp.path.join("vs.bin"), &vs_bytes).unwrap();
+        let mut ps = Vec::new();
+        if bypass == 1 {
+            ps.extend_from_slice(&enc_vop1_mov_imm(4, 0x3f40_0000));
+            ps.push(enc_sopp(0x02, 2)); // branch over both interpolation instructions
+        }
+        ps.extend_from_slice(&[enc_vintrp(0, 4, attr, 0, 0), enc_vintrp(1, 4, attr, 0, 1)]);
+        if bypass == 2 {
+            ps.extend_from_slice(&enc_vop1_mov_imm(4, 0x3f40_0000)); // overwrite the interpolated value
+        } else if bypass == 3 {
+            ps.push(enc_sopp(0x02, 2));
+            ps.extend_from_slice(&[enc_vintrp(0, 5, 1, 0, 0), enc_vintrp(1, 5, 1, 0, 1)]);
+        }
+        ps.extend_from_slice(&enc_exp(0, 0xf, false, true, true, [4, 4, 4, 4]));
+        ps.push(enc_sopp(1, 0));
+        let ps_bytes = words_to_bytes(&ps);
+        if bypass != 0 {
+            let translated = translate_rdna2_to_wgsl(
+                &ps_bytes,
+                &Rdna2TranslateOptions {
+                    stage: Rdna2StageOverride::Pixel,
+                    ..Rdna2TranslateOptions::default()
+                },
+            )
+            .unwrap();
+            if bypass == 3 {
+                assert_eq!(
+                    translated.binding_summary.fragment_input_locations,
+                    vec![0, 1]
+                );
+                assert_eq!(translated.active_fragment_input_locations, vec![0]);
+            } else {
+                assert_eq!(translated.binding_summary.fragment_input_locations, vec![0]);
+                assert!(translated.active_fragment_input_locations.is_empty());
+                assert!(translated.wgsl.contains("0.75f"));
+            }
+        }
+        let ps_id = fnv1a_64(&ps_bytes);
+        fs::write(tmp.path.join("ps.bin"), &ps_bytes).unwrap();
+        let (vs_meta, ps_meta) = if let Some(target) = mapping {
+            fs::write(
+                tmp.path.join("vs.meta"),
+                build_synthetic_fssm(&[], &[(7, target)], &[]),
+            )
+            .unwrap();
+            fs::write(
+                tmp.path.join("ps.meta"),
+                build_synthetic_fssm(&[], &[], &[(7, 15, attr)]),
+            )
+            .unwrap();
+            (
+                ",\"metadata_file\":\"vs.meta\"",
+                ",\"metadata_file\":\"ps.meta\"",
+            )
+        } else {
+            ("", "")
+        };
+        let manifest = format!(
+            r#"{{
+          "schema":"playgta6-pipeline-dump", "schema_version":1,
+          "native_stages":[
+            {{"code_identity":"{vs_id:#018x}","stage":"vertex","code_file":"vs.bin"{vs_meta}}},
+            {{"code_identity":"{ps_id:#018x}","stage":"pixel","code_file":"ps.bin"{ps_meta}}}
+          ],
+          "pipelines":[{{"vs":{{"native_code_identity":"{vs_id:#018x}"}},
+                        "ps":{{"native_code_identity":"{ps_id:#018x}"}}}}]
+        }}"#
+        );
+        let manifest_path = tmp.path.join("manifest.json");
+        fs::write(&manifest_path, &manifest).unwrap();
+        for best_effort in [false, true] {
+            let options = Rdna2PackOptions {
+                best_effort,
+                ..Rdna2PackOptions::default()
+            };
+            let in_mem = pack_rdna2_manifest(&manifest_path, &options);
+            let stream_options = Rdna2StreamingOptions {
+                pack: options,
+                batch_size: 1,
+                ..Rdna2StreamingOptions::default()
+            };
+            let out = tmp.path.join(format!("output-{best_effort}.wgsl.pack"));
+            let previous = b"previous pack must survive failure";
+            fs::write(&out, previous).unwrap();
+            let streamed = pack_rdna2_sources_streaming_to_file(
+                None,
+                Some(&manifest_path),
+                &out,
+                &stream_options,
+            );
+            if let Some(location) = missing {
+                let reads = format!("reads locations {{{location}}}");
+                if best_effort {
+                    // The offending VS is recorded as a failed stage; the pack is still written.
+                    let memory = in_mem.unwrap();
+                    let streamed = streamed.unwrap();
+                    let disk = read_pack(&fs::read(&out).unwrap()).unwrap();
+                    for (summary, hashes) in [
+                        (
+                            &memory.summary,
+                            memory.entries.iter().map(|e| e.hash).collect::<Vec<_>>(),
+                        ),
+                        (
+                            &streamed.summary,
+                            disk.entries.iter().map(|e| e.hash).collect::<Vec<_>>(),
+                        ),
+                    ] {
+                        assert_eq!(hashes, vec![ps_id]);
+                        assert_eq!(summary.translated_ok, 1);
+                        assert_eq!(summary.failed, 1);
+                        assert_eq!(summary.failures.len(), 1);
+                        let failure = &summary.failures[0];
+                        assert_eq!(failure.code_identity, Some(vs_id));
+                        assert_eq!(failure.stage, Some(ShaderStage::Vertex));
+                        assert!(failure.reason.contains(&format_shader_hash(ps_id)));
+                        assert!(failure.reason.contains(&reads), "{}", failure.reason);
+                    }
+                } else {
+                    let expected = format!(
+                        "vs {} + ps {} missing locations {{{location}}}",
+                        format_shader_hash(vs_id),
+                        format_shader_hash(ps_id)
+                    );
+                    assert!(in_mem.unwrap_err().to_string().contains(&expected));
+                    assert!(streamed.unwrap_err().to_string().contains(&expected));
+                    assert_eq!(fs::read(&out).unwrap(), previous);
+                }
+            } else {
+                let memory = in_mem.unwrap();
+                assert_eq!(memory.entries.len(), 2);
+                if bypass != 0 {
+                    let vertex = memory
+                        .entries
+                        .iter()
+                        .find(|entry| entry.hash == vs_id)
+                        .unwrap();
+                    let filler = if bypass == 3 {
+                        "@location(1) param_1_"
+                    } else {
+                        "@location(0) param_0_"
+                    };
+                    assert!(
+                        vertex.wgsl.contains(filler),
+                        "unused declared input needs matching filler: {}",
+                        vertex.wgsl
+                    );
+                }
+                assert_eq!(streamed.unwrap().summary.translated_ok, 2);
+                let disk = read_pack(&fs::read(&out).unwrap()).unwrap();
+                for entry in &memory.entries {
+                    let matched = disk
+                        .entries
+                        .iter()
+                        .find(|other| other.hash == entry.hash)
+                        .unwrap();
+                    assert_eq!(matched.wgsl, entry.wgsl);
+                    assert_wgsl_valid(&entry.wgsl);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn manifest_missing_varying_lists_all_pairs_in_strict_and_records_each_vs_in_best_effort() {
+    let tmp = TempDirGuard::new("manifest_missing_varying_all");
+    // Two vertex shaders that export nothing for the fragment's input, one that does.
+    let vs_variant = |imm: u32, export: bool| {
+        let mut vs = Vec::new();
+        vs.extend_from_slice(&enc_vop1_mov_imm(0, imm));
+        if export {
+            vs.extend_from_slice(&enc_exp(32, 0xf, false, false, false, [0, 0, 0, 0]));
+        }
+        vs.extend_from_slice(&enc_exp(12, 0xf, false, true, false, [0, 0, 0, 0]));
+        vs.push(enc_sopp(1, 0));
+        words_to_bytes(&vs)
+    };
+    let bad_a = vs_variant(0x3f40_0000, false);
+    let bad_b = vs_variant(0x3f50_0000, false);
+    let good = vs_variant(0x3f60_0000, true);
+    let mut ps = Vec::new();
+    ps.extend_from_slice(&[enc_vintrp(0, 4, 0, 0, 0), enc_vintrp(1, 4, 0, 0, 1)]);
+    ps.extend_from_slice(&enc_exp(0, 0xf, false, true, true, [4, 4, 4, 4]));
+    ps.push(enc_sopp(1, 0));
+    let ps = words_to_bytes(&ps);
+    let (bad_a_id, bad_b_id, good_id, ps_id) = (
+        fnv1a_64(&bad_a),
+        fnv1a_64(&bad_b),
+        fnv1a_64(&good),
+        fnv1a_64(&ps),
+    );
+    for (name, bytes) in [("a", &bad_a), ("b", &bad_b), ("good", &good), ("ps", &ps)] {
+        fs::write(tmp.path.join(format!("{name}.bin")), bytes).unwrap();
+    }
+    let pipeline = |vs: u64| {
+        format!(
+            r#"{{"vs":{{"native_code_identity":"{vs:#018x}"}},"ps":{{"native_code_identity":"{ps_id:#018x}"}}}}"#
+        )
+    };
+    let manifest = format!(
+        r#"{{"schema":"playgta6-pipeline-dump","schema_version":1,
+        "native_stages":[
+          {{"code_identity":"{bad_a_id:#018x}","stage":"vertex","code_file":"a.bin"}},
+          {{"code_identity":"{bad_b_id:#018x}","stage":"vertex","code_file":"b.bin"}},
+          {{"code_identity":"{good_id:#018x}","stage":"vertex","code_file":"good.bin"}},
+          {{"code_identity":"{ps_id:#018x}","stage":"pixel","code_file":"ps.bin"}}],
+        "pipelines":[{},{},{}]}}"#,
+        pipeline(bad_a_id),
+        pipeline(bad_b_id),
+        pipeline(good_id)
+    );
+    let manifest_path = tmp.path.join("manifest.json");
+    fs::write(&manifest_path, manifest).unwrap();
+
+    let strict = Rdna2PackOptions::default();
+    let streaming = |pack: &Rdna2PackOptions| Rdna2StreamingOptions {
+        pack: pack.clone(),
+        batch_size: 1,
+        ..Rdna2StreamingOptions::default()
+    };
+    let out = tmp.path.join("strict.wgsl.pack");
+    let errors = [
+        pack_rdna2_manifest(&manifest_path, &strict)
+            .unwrap_err()
+            .to_string(),
+        pack_rdna2_sources_streaming_to_file(None, Some(&manifest_path), &out, &streaming(&strict))
+            .unwrap_err()
+            .to_string(),
+    ];
+    for err in &errors {
+        for vs_id in [bad_a_id, bad_b_id] {
+            assert!(
+                err.contains(&format!(
+                    "vs {} + ps {} missing locations {{0}}",
+                    format_shader_hash(vs_id),
+                    format_shader_hash(ps_id)
+                )),
+                "{err}"
+            );
+        }
+        assert!(
+            err.contains("2 vertex/fragment pair(s) across 2 vertex shader(s)"),
+            "{err}"
+        );
+        assert!(!err.contains(&format_shader_hash(good_id)), "{err}");
+    }
+
+    let best_effort = Rdna2PackOptions {
+        best_effort: true,
+        ..Rdna2PackOptions::default()
+    };
+    let out = tmp.path.join("best_effort.wgsl.pack");
+    let memory = pack_rdna2_manifest(&manifest_path, &best_effort).unwrap();
+    let streamed = pack_rdna2_sources_streaming_to_file(
+        None,
+        Some(&manifest_path),
+        &out,
+        &streaming(&best_effort),
+    )
+    .unwrap();
+    let disk = read_pack(&fs::read(&out).unwrap()).unwrap();
+    let mut expected_hashes = vec![good_id, ps_id];
+    expected_hashes.sort_unstable();
+    for (summary, hashes) in [
+        (
+            &memory.summary,
+            memory.entries.iter().map(|e| e.hash).collect::<Vec<_>>(),
+        ),
+        (
+            &streamed.summary,
+            disk.entries.iter().map(|e| e.hash).collect::<Vec<_>>(),
+        ),
+    ] {
+        assert_eq!(hashes, expected_hashes);
+        assert_eq!((summary.translated_ok, summary.failed), (2, 2));
+        let mut failed: Vec<u64> = summary
+            .failures
+            .iter()
+            .map(|f| {
+                assert_eq!(f.stage, Some(ShaderStage::Vertex));
+                assert!(
+                    f.reason.contains(&format_shader_hash(ps_id)),
+                    "{}",
+                    f.reason
+                );
+                f.code_identity.unwrap()
+            })
+            .collect();
+        failed.sort_unstable();
+        let mut want = vec![bad_a_id, bad_b_id];
+        want.sort_unstable();
+        assert_eq!(failed, want);
+    }
 }

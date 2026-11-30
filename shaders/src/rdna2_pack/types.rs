@@ -205,6 +205,8 @@ pub struct Rdna2PackOptions {
     pub pack_version: PackVersion,
     /// When `true`, skip individual shaders that fail I/O, hash verification, size checks, or
     /// translation/Naga validation and record them in `summary.failures` instead of aborting.
+    /// Missing outputs required by active fragment inputs reject the whole manifest.
+    /// Declared but unused inputs retain zero-filled interface compatibility outputs.
     pub best_effort: bool,
     /// Optional per-stage WGSL UTF-8 byte limit. When `Some(limit)`, any translated stage whose
     /// WGSL UTF-8 byte length exceeds `limit` is skipped cleanly instead of packed and counted in

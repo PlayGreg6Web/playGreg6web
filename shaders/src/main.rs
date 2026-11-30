@@ -127,6 +127,9 @@ fn print_usage() {
     eprintln!(
         "  playgta6-shaders pack-rdna2 [<input-dir>] [--manifest <manifest.json>] --out <out.wgsl.pack> [--pack-version auto|1|2] [--wave-mode lds|subgroups] [--best-effort] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--jobs <N>] [--json]"
     );
+    eprintln!(
+        "  --best-effort skips individual failed stages, including vertex shaders that lack outputs read by a paired fragment shader (recorded as failures); strict mode lists every such pair and fails."
+    );
     eprintln!();
     eprintln!(
         "Pipeline: RDNA2 -> SPIR-V (--mesh-compute, --wave64-emulate) -> compat sanitize -> Naga lower -> WGSL -> .wgsl.pack"

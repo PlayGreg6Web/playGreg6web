@@ -20,9 +20,10 @@ use crate::rdna2_to_wgsl::{
 };
 
 use super::manifest::{
-    collect_missing_vs_output_params, failure_stage_from_error, infer_manifest_ps_mrt_types,
+    collect_missing_vs_output_pairs, collect_missing_vs_output_params,
+    describe_missing_vs_output_pairs, failure_stage_from_error, infer_manifest_ps_mrt_types,
     manifest_stage_pack_key, parse_pipeline_dump_manifest, prepare_manifest_stages,
-    translate_manifest_stage,
+    reject_missing_vs_output_pairs, translate_manifest_stage,
 };
 use super::scan::{
     collect_directory_blobs, override_to_stage, parse_filename_hint, stage_override_key,
@@ -418,6 +419,7 @@ pub(super) struct TranslatedStageData {
     pub(super) bindings: Vec<WgslBindingInfo>,
     pub(super) vertex_inputs: Vec<WgslVertexInputInfo>,
     pub(super) input_locations: Vec<u32>,
+    pub(super) active_input_locations: Vec<u32>,
     pub(super) output_locations: Vec<u32>,
     pub(super) vs_outputs: Vec<WgslStageParamInfo>,
     pub(super) ps_inputs: Vec<WgslStageParamInfo>,
@@ -443,6 +445,7 @@ impl TranslatedStageData {
             bindings: output.bindings,
             vertex_inputs: output.vertex_inputs,
             input_locations: output.binding_summary.fragment_input_locations,
+            active_input_locations: output.active_fragment_input_locations,
             output_locations: output.binding_summary.output_locations,
             vs_outputs: output.vs_outputs,
             ps_inputs: output.ps_inputs,
@@ -941,9 +944,40 @@ fn pack_manifest_into_map(
         },
     );
 
-    // Re-translate only the VS stages that are missing an inter-stage `@location(N)` read by a
-    // paired PS in `manifest.pipelines`, emitting zero-initialized `param_N: vec4<f32>` outputs.
-    let missing_vs_params = collect_missing_vs_output_params(&manifest, &unique_stages, &outcomes);
+    // Live missing values cannot be reconstructed by synthesizing zero-filled outputs. Strict mode
+    // rejects the manifest listing every offending pair; best-effort records each offending VS as
+    // a failed stage and keeps packing.
+    let required_pairs =
+        collect_missing_vs_output_pairs(&manifest, &unique_stages, &outcomes, true);
+    if options.best_effort {
+        let reasons = describe_missing_vs_output_pairs(&required_pairs);
+        for (idx, prepared) in unique_stages.iter().enumerate() {
+            let Some(reason) = reasons.get(&prepared.entry.code_identity) else {
+                continue;
+            };
+            if matches!(
+                outcomes[idx].as_ref(),
+                Some(TranslatedStageOutcome::Translated(d))
+                    if d.stage == ShaderStage::Vertex && d.mesh_output.is_none()
+            ) {
+                outcomes[idx] = Some(TranslatedStageOutcome::Failed {
+                    error: Some(Rdna2PackError::ShaderFailed {
+                        code_identity: Some(prepared.entry.code_identity),
+                        stage: Some(ShaderStage::Vertex),
+                        reason: reason.clone(),
+                    }),
+                    reason: reason.clone(),
+                });
+            }
+        }
+    } else {
+        reject_missing_vs_output_pairs(&required_pairs)?;
+    }
+
+    // Keep the upstream interface-only filler path for declared but statically unused inputs.
+    // WebGPU still requires matching declarations even when the fragment never reads a member.
+    let missing_vs_params =
+        collect_missing_vs_output_params(&manifest, &unique_stages, &outcomes, false);
     if !missing_vs_params.is_empty() {
         let patch_targets: Vec<(usize, &super::manifest::PreparedManifestStage, &BTreeSet<u8>)> =
             unique_stages
@@ -1044,7 +1078,10 @@ fn pack_manifest_into_map(
 /// In strict mode (`options.best_effort == false`), any missing file, escaping symlink, FNV-1a
 /// mismatch, short blob, or translation/Naga failure returns an error. When
 /// `options.best_effort == true`, individual failing shaders are skipped and recorded in
-/// `summary.failures`.
+/// `summary.failures`. A vertex shader that lacks outputs read by a statically accessed input of a
+/// paired fragment shader fails the whole manifest in strict mode (the error lists every
+/// offending pair) and is recorded as a failed vertex stage in best-effort mode; unused interface
+/// declarations retain compatibility filler.
 pub fn pack_rdna2_manifest(
     manifest_path: &Path,
     options: &Rdna2PackOptions,

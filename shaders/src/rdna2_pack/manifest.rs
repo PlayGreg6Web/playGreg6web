@@ -432,20 +432,20 @@ pub(super) struct StageInterstageMeta {
     pub(super) params: Vec<WgslStageParamInfo>,
 }
 
-/// Inspect `(vs, ps)` pipeline pairs from `manifest.json` and collect any inter-stage
-/// `@location(N)` outputs that a PS reads but its paired VS did not export (accounting for FSSM
-/// `vs_outputs` <-> `ps_inputs` semantic remapping, `#2340`, Refs `#663`).
-pub(super) fn collect_missing_vs_output_params_from_meta(
+/// Inspect `(vs, ps)` pipeline pairs from `manifest.json` and collect, per `(vs, ps)` pair, any
+/// inter-stage `@location(N)` outputs that the PS reads but its paired VS did not export
+/// (accounting for FSSM `vs_outputs` <-> `ps_inputs` semantic remapping, `#2340`, Refs `#663`).
+pub(super) fn collect_missing_vs_output_pairs_from_meta(
     manifest: &PipelineDumpManifest,
     vs_by_id: &HashMap<u64, StageInterstageMeta>,
     ps_by_id: &HashMap<u64, StageInterstageMeta>,
-) -> BTreeMap<u64, BTreeSet<u8>> {
+) -> BTreeMap<(u64, u64), BTreeSet<u8>> {
     const MAX_INTER_STAGE_LOCATIONS: u32 = 15;
     if manifest.pipelines.is_empty() {
         return BTreeMap::new();
     }
 
-    let mut missing: BTreeMap<u64, BTreeSet<u8>> = BTreeMap::new();
+    let mut missing: BTreeMap<(u64, u64), BTreeSet<u8>> = BTreeMap::new();
     for pipe in &manifest.pipelines {
         let Some(vs_id) = pipe.vs.and_then(|s| s.native_code_identity) else {
             continue;
@@ -477,7 +477,7 @@ pub(super) fn collect_missing_vs_output_params_from_meta(
                 && !vs_meta.locations.contains(&required_vs_loc)
             {
                 missing
-                    .entry(vs_id)
+                    .entry((vs_id, ps_id))
                     .or_default()
                     .insert(required_vs_loc as u8);
             }
@@ -485,6 +485,81 @@ pub(super) fn collect_missing_vs_output_params_from_meta(
     }
 
     missing
+}
+
+/// Per-VS view of [`collect_missing_vs_output_pairs_from_meta`].
+pub(super) fn collect_missing_vs_output_params_from_meta(
+    manifest: &PipelineDumpManifest,
+    vs_by_id: &HashMap<u64, StageInterstageMeta>,
+    ps_by_id: &HashMap<u64, StageInterstageMeta>,
+) -> BTreeMap<u64, BTreeSet<u8>> {
+    let mut missing: BTreeMap<u64, BTreeSet<u8>> = BTreeMap::new();
+    for ((vs_id, _ps_id), locations) in
+        collect_missing_vs_output_pairs_from_meta(manifest, vs_by_id, ps_by_id)
+    {
+        missing.entry(vs_id).or_default().extend(locations);
+    }
+    missing
+}
+
+/// Describe every `(vs, ps)` pair whose PS reads a live input the VS does not write, grouped by
+/// VS. Hashes and location numbers only.
+pub(super) fn describe_missing_vs_output_pairs(
+    pairs: &BTreeMap<(u64, u64), BTreeSet<u8>>,
+) -> BTreeMap<u64, String> {
+    let mut by_vs: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    for (&(vs_id, ps_id), locations) in pairs {
+        by_vs.entry(vs_id).or_default().push(format!(
+            "ps {} reads locations {locations:?}",
+            format_shader_hash(ps_id)
+        ));
+    }
+    by_vs
+        .into_iter()
+        .map(|(vs_id, pairs)| {
+            (
+                vs_id,
+                format!(
+                    "vertex shader does not write inter-stage outputs read by {} paired fragment shader(s) ({}); exact values are unknown, so no zero-filled outputs are synthesized",
+                    pairs.len(),
+                    pairs.join("; ")
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Strict mode: reject the whole manifest, listing every offending `(vs, ps)` pair.
+pub(super) fn reject_missing_vs_output_pairs(
+    pairs: &BTreeMap<(u64, u64), BTreeSet<u8>>,
+) -> Result<(), Rdna2PackError> {
+    let Some(&(first_vs, _)) = pairs.keys().next() else {
+        return Ok(());
+    };
+    let vs_count = pairs
+        .keys()
+        .map(|&(vs, _)| vs)
+        .collect::<BTreeSet<_>>()
+        .len();
+    let listing = pairs
+        .iter()
+        .map(|(&(vs_id, ps_id), locations)| {
+            format!(
+                "vs {} + ps {} missing locations {locations:?}",
+                format_shader_hash(vs_id),
+                format_shader_hash(ps_id)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    Err(Rdna2PackError::ShaderFailed {
+        code_identity: Some(first_vs),
+        stage: Some(ShaderStage::Vertex),
+        reason: format!(
+            "{} vertex/fragment pair(s) across {vs_count} vertex shader(s) have fragment inputs with no matching vertex output; exact values are unknown ({listing}); re-run with --best-effort to record these vertex shaders as failures and keep packing",
+            pairs.len()
+        ),
+    })
 }
 
 /// Prepared unique stage extracted from `manifest.native_stages` and `manifest.pipelines`.
@@ -611,11 +686,12 @@ pub(super) fn prepare_manifest_stages(
     (unique_stages, duplicates_skipped)
 }
 
-pub(super) fn collect_missing_vs_output_params(
+pub(super) fn collect_missing_vs_output_pairs(
     manifest: &PipelineDumpManifest,
     unique_stages: &[PreparedManifestStage],
     outcomes: &[Option<TranslatedStageOutcome>],
-) -> BTreeMap<u64, BTreeSet<u8>> {
+    active_inputs_only: bool,
+) -> BTreeMap<(u64, u64), BTreeSet<u8>> {
     if manifest.pipelines.is_empty() {
         return BTreeMap::new();
     }
@@ -638,7 +714,11 @@ pub(super) fn collect_missing_vs_output_params(
                     ps_by_id.insert(
                         prepared.entry.code_identity,
                         StageInterstageMeta {
-                            locations: data.input_locations.clone(),
+                            locations: if active_inputs_only {
+                                data.active_input_locations.clone()
+                            } else {
+                                data.input_locations.clone()
+                            },
                             params: data.ps_inputs.clone(),
                         },
                     );
@@ -647,7 +727,23 @@ pub(super) fn collect_missing_vs_output_params(
             }
         }
     }
-    collect_missing_vs_output_params_from_meta(manifest, &vs_by_id, &ps_by_id)
+    collect_missing_vs_output_pairs_from_meta(manifest, &vs_by_id, &ps_by_id)
+}
+
+/// Per-VS view of [`collect_missing_vs_output_pairs`].
+pub(super) fn collect_missing_vs_output_params(
+    manifest: &PipelineDumpManifest,
+    unique_stages: &[PreparedManifestStage],
+    outcomes: &[Option<TranslatedStageOutcome>],
+    active_inputs_only: bool,
+) -> BTreeMap<u64, BTreeSet<u8>> {
+    let mut missing: BTreeMap<u64, BTreeSet<u8>> = BTreeMap::new();
+    for ((vs_id, _ps_id), locations) in
+        collect_missing_vs_output_pairs(manifest, unique_stages, outcomes, active_inputs_only)
+    {
+        missing.entry(vs_id).or_default().extend(locations);
+    }
+    missing
 }
 
 pub(super) fn translate_manifest_stage(

@@ -660,6 +660,56 @@ pub(super) fn module_uses_subgroups(module: &Module) -> bool {
             .any(|f| block_has_subgroup(&f.body))
 }
 
+/// Locations statically accessed by the optimized fragment entry point. Decoded interpolation
+/// instructions may be unreachable or their values may have been eliminated by optimization.
+fn used_fragment_input_locations(module: &Module, info: &naga::valid::ModuleInfo) -> Vec<u32> {
+    let mut locations = BTreeSet::new();
+    for (ep_index, ep) in module.entry_points.iter().enumerate() {
+        if ep.stage != naga::ShaderStage::Fragment {
+            continue;
+        }
+        let function_info = info.get_entry_point(ep_index);
+        for (handle, expression) in ep.function.expressions.iter() {
+            let naga::Expression::FunctionArgument(index) = *expression else {
+                continue;
+            };
+            if function_info[handle].ref_count == 0 {
+                continue;
+            }
+            let arg = &ep.function.arguments[index as usize];
+            if let Some(Binding::Location { location, .. }) = arg.binding {
+                locations.insert(location);
+            } else if let naga::TypeInner::Struct { ref members, .. } = module.types[arg.ty].inner {
+                let mut member_accesses = 0;
+                for (access, expression) in ep.function.expressions.iter() {
+                    if let naga::Expression::AccessIndex { base, index } = *expression
+                        && base == handle
+                    {
+                        member_accesses += 1;
+                        if function_info[access].ref_count > 0
+                            && let Some(Binding::Location { location, .. }) =
+                                members[index as usize].binding
+                        {
+                            locations.insert(location);
+                        }
+                    }
+                }
+                // A whole-struct use (for example, an argument to a helper) may consume any
+                // member. Retain every declared location unless member accesses account for
+                // all references to the entry-point argument.
+                if function_info[handle].ref_count > member_accesses {
+                    for member in members {
+                        if let Some(Binding::Location { location, .. }) = member.binding {
+                            locations.insert(location);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    locations.into_iter().collect()
+}
+
 /// Baseline WebGPU capabilities permitted during Naga validation.
 /// `SHADER_FLOAT16_IN_FLOAT32` enables core WGSL `pack2x16float`/`unpack2x16float`
 /// built-ins (no `enable f16;` extension required in WebGPU), and `CUBE_ARRAY_TEXTURES`
@@ -1230,6 +1280,7 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         atomic64: plan.atomic64,
         uses_subgroups,
         binding_summary,
+        active_fragment_input_locations: used_fragment_input_locations(&module, &module_info),
         binding_pack,
         ir_opt,
     })

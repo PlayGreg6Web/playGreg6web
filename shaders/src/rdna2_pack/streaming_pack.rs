@@ -19,9 +19,11 @@ use super::batch::{
     lookup_priority_rank, run_parallel_indexed, translate_blob_task,
 };
 use super::manifest::{
-    StageInterstageMeta, collect_missing_vs_output_params_from_meta, failure_stage_from_error,
-    infer_manifest_ps_mrt_types, manifest_stage_pack_key, parse_pipeline_dump_manifest,
-    prepare_manifest_stages, translate_manifest_stage,
+    StageInterstageMeta, collect_missing_vs_output_pairs_from_meta,
+    collect_missing_vs_output_params_from_meta, describe_missing_vs_output_pairs,
+    failure_stage_from_error, infer_manifest_ps_mrt_types, manifest_stage_pack_key,
+    parse_pipeline_dump_manifest, prepare_manifest_stages, reject_missing_vs_output_pairs,
+    translate_manifest_stage,
 };
 use super::scan::{
     collect_directory_blobs, override_to_stage, parse_filename_hint, stage_override_key,
@@ -122,6 +124,11 @@ impl StreamingSpillState {
             peak_batch_wgsl_bytes: 0,
             failures: Vec::new(),
         }
+    }
+
+    /// Drop a previously spilled candidate (its payload bytes stay unreferenced in the spill file).
+    fn discard_spilled(&mut self, hash: u64) -> bool {
+        self.candidates_by_hash.remove(&hash).is_some()
     }
 
     fn record_spilled(
@@ -683,6 +690,7 @@ fn stream_manifest_into_spill(
     let track_interstage = !manifest.pipelines.is_empty();
     let mut vs_interstage: HashMap<u64, StageInterstageMeta> = HashMap::new();
     let mut ps_interstage: HashMap<u64, StageInterstageMeta> = HashMap::new();
+    let mut active_ps_interstage: HashMap<u64, StageInterstageMeta> = HashMap::new();
 
     let chunk_size = batch_size.max(1);
     for chunk in unique_stages.chunks(chunk_size) {
@@ -759,6 +767,13 @@ fn stream_manifest_into_spill(
                                 );
                             }
                             ShaderStage::Fragment => {
+                                active_ps_interstage.insert(
+                                    entry.code_identity,
+                                    StageInterstageMeta {
+                                        locations: data.active_input_locations.clone(),
+                                        params: data.ps_inputs.clone(),
+                                    },
+                                );
                                 ps_interstage.insert(
                                     entry.code_identity,
                                     StageInterstageMeta {
@@ -783,6 +798,29 @@ fn stream_manifest_into_spill(
     }
 
     if track_interstage {
+        let required_pairs = collect_missing_vs_output_pairs_from_meta(
+            &manifest,
+            &vs_interstage,
+            &active_ps_interstage,
+        );
+        if options.best_effort {
+            // The offending VS were already spilled; drop them and record them as failed stages.
+            for (vs_id, reason) in describe_missing_vs_output_pairs(&required_pairs) {
+                if state.discard_spilled(vs_id) {
+                    state.skipped_or_failed += 1;
+                    state.failed += 1;
+                    state.failures.push(Rdna2PackFailureSummary {
+                        code_identity: Some(vs_id),
+                        stage: Some(ShaderStage::Vertex),
+                        reason,
+                    });
+                    vs_interstage.remove(&vs_id);
+                }
+            }
+        } else {
+            reject_missing_vs_output_pairs(&required_pairs)?;
+        }
+        // Only declared, statically unused inputs can need filler after the active check.
         let missing_vs_params =
             collect_missing_vs_output_params_from_meta(&manifest, &vs_interstage, &ps_interstage);
         if !missing_vs_params.is_empty() {
