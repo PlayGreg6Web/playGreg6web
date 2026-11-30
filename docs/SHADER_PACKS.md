@@ -1,0 +1,115 @@
+# Shader packs: lineage and how to rebuild
+
+A shader pack (`*.wgsl.pack` + `*.wgsl.pack.reflect.json` sidecar) is the translator's output for the title's shaders.
+It is derived from the game, so packs live outside git (`work/shader-packs/`, or a folder on another drive) and this page
+records them by path, command and count only. Playing with a pack: [PLAY_LOCALLY.md](PLAY_LOCALLY.md) (`-ShaderPack` /
+`PLAYGTA6_NATIVE_SHADER_PACK`).
+
+## Which pack to play today
+
+`H:\pg6b-pack4\stdpack4\merged.wgsl.pack` (stdpack4, built 2026-11-29). Every newer pack so far has been worse in a boot,
+for a different reason each time (table below): pack5 regressed, pack6 typed every fragment output as Float, pack7 fixed
+that but adds 238 WGSL parse errors from the newer translator, pack8 has the same shaders as pack7 plus unresolved reasons.
+stdpack4 is the reference: 41 async pipeline failures and 0 `invalid_module` in a boot, with the known hang shader
+skipped by `-SafeSkips`. **Switch only when a boot of the new pack beats stdpack4** on `async_pipeline_failures`, `invalid_module`,
+root device errors, skipped indirect dispatches and the hang point (see "Verify a pack"), and the 3D scene renders.
+
+## Rebuild (canonical command)
+
+```powershell
+git switch main; git pull --ff-only          # translator = current main
+.\tools\build_shader_pack.ps1 -Dump H:\pg6b-pack4\dump -MergeWith H:\pg6b-pack8\merged.wgsl.pack
+$env:PLAYGTA6_NATIVE_SHADER_PACK = "<printed merged.wgsl.pack>"; .\tools\play_native.ps1 -Prebuilt
+```
+
+It writes `work/shader-packs/<short commit>[-N]/` (never overwrites; `-OutDir` picks another) with `merged.wgsl.pack`
+(+ `.reflect.json`), `parts/` (the plain new pack, `pack.json`, `reasons.json`) and `build-info.json` (the lineage record,
+below). Cost: a release build of the translator, a few minutes of translation, ~4 GB of output. `-DryRun` prints the plan,
+the resolved manifest and the `build-info.json` it would write.
+
+**Which dump.** `-Dump` is a directory of stage blobs written by a native boot (`python tools/run_native_boot.py --preset
+long --dump-pipelines <dir> ...`) with its `manifest.json`; the translator only packs what the dump holds. The dump in use
+is `H:\pg6b-pack4\dump` (2026-11-29, 80,340 blobs -> 40,170 stages). It is the only dump so far, so every pack from
+stdpack4 to pack8 re-translates the same 40,170 stages; a pack is better than the last only because the translator is.
+A deeper or longer boot gives a dump with more stages: make a new one when the title reaches stages the old dump never saw.
+
+**Which pack to merge over.** The newest *good* merged pack, because it already carries the union of every stage seen so far
+(stdpack3's 31,829 merged with stdpack4's 40,170 gave 41,650; adding the pack6/7/8 translation gave 49,148 hashes). Stages missing from the dump (8,978 of the
+49,148) are kept from it unchanged and are the stale tail: they keep their old types and bare `unresolved: true` entries
+(5,325 "unspecified" bindings in pack8). Merging with nothing gives a pack of only the 40,170 dump stages. `--prefer-first`
+(always on in the script) makes the new translation win every hash it has, so an old entry with more resolved bindings never
+hides a translator fix. The old pack must have its `.reflect.json` next to it.
+
+## What the tools do
+
+| Step | Tool | Flags that matter |
+|---|---|---|
+| translate | `cargo run --release -p playgta6-shaders --example pack_rdna2_reasons` (= `pack-rdna2` + reasons) | `--manifest <dump>/manifest.json` pairs stages and gives the render-target formats (`rtv_formats`); without it every uint/sint fragment output is typed Float and the pipeline fails (pack6). `--best-effort` records a vertex shader that lacks outputs a paired fragment shader reads as a failure and packs the rest; without it one such pair fails the whole pack (16 failures in pack7/8). `--json-out` the ~145 MB per-stage summary, `--reasons-out` the per-binding unresolved reasons, `--jobs N` threads |
+| sidecar | `tools/stage_reflection_sidecar.py` | `--unresolved-sources` keeps stages with unresolved bindings (otherwise they get no entry), `--unresolved-reasons reasons.json` stores `{"unresolved": "<reason>"}` instead of `true` (#2572), `--verify-pack` checks TOC against sidecar |
+| merge | `tools/merge_wgsl_packs.py` | `--prefer-first` (above), `--verify` streams the written pack back (UTF-8, SHA-256, TOC vs sidecar), stage conflicts (same hash, different stage) are counted in the report; WGPK v1 while offsets fit in u32, else v2 |
+
+`-Manifest` overrides the dump's `manifest.json`, `-Jobs` limits threads. The script warns when the dump has no manifest.
+
+## Verify a pack
+
+Run these on the new `merged.wgsl.pack` and compare with the table (the numbers from stdpack4 are the baseline).
+
+1. **Entry and stage counts, no failures:** the script's `pack.json` (`translated_ok`, `failed`, `failures`) and the merge
+   report (`input_entries`, `merged_entries`, `stage_conflicts`; pack6 had 603 conflicts, pack7 2).
+2. **Uint fragment outputs** (the manifest/`rtv_formats` check; 0 means the manifest was lost):
+   The one-off script is below the list.
+3. **Unresolved bindings by reason** (`sidecar_unresolved_by_reason`; all `unspecified` means the reasons were not passed):
+   `python tools/program_census.py --pack <pack> --reflect <pack>.reflect.json --json-out census.json` (the markdown on stdout
+   has the table "Sidecar unresolved bindings by reason").
+4. **WGSL parse errors.** There is no offline gate: the translator's own `naga_validated` is true for every stage and the
+   errors only appear when Dawn builds the pipeline. Boot with the pack and read `boot-report.json`:
+   `async_failure_kinds.invalid_module` (stdpack4: 0, pack7: 238 more), `async_pipeline_failures` (stdpack4: 41) and
+   `failed_pipeline_hashes`. `python tools/inspect_wgsl_pack.py inspect <pack> --verify-wgsl-syntax` only catches known lexical
+   violations, not these.
+5. **A boot** (`python tools/boot_summary.py --compare A B`): async pipeline failures, device errors, skipped
+   draws/dispatches, hang point, screenshots.
+
+Counting uint fragment shaders (fragment `PsOut` structs with a `u32` render-target output; about 3 s per pack, it
+reads only the fragment stages; run from the repo root, pass the pack as the last argument):
+
+```powershell
+@'
+import re, struct, sys
+sys.path.insert(0, "tools"); import wgpk_io
+f = open(sys.argv[1], "rb"); _, ver, n, _ = struct.unpack("<4sIII", f.read(16))
+toc = list(wgpk_io.iter_toc_chunks(f, ver, n)); uint = 0
+for _, h, stage, off, ln in toc:
+    if stage != 2: continue
+    f.seek(off); m = re.search(r"struct PsOut \{[^}]*\}", f.read(ln).decode("utf8", "replace"))
+    uint += bool(m and re.search(r"@location\(\d+\) \w+: (vec\d<)?u32", m.group(0)))
+print("uint fragment shaders:", uint)
+'@ | python - H:\pg6b-pack8\merged.wgsl.pack
+```
+
+## Packs built so far
+
+Build commit is the translator's `main` commit; "inferred" means worked out from the build worktree or file times.
+Hashes of old-only stages are carried from the merge input. Sizes are `merged.wgsl.pack`.
+
+| Pack | Built | Build commit | Dump / merged over | Hashes (v/f/c), uint FS | Unresolved bindings | Status |
+|---|---|---|---|---|---|---|
+| stdpack2 | ~2026-11-28 | after #2118 | earlier dump | not recorded | not recorded | Not kept. Compute layouts still 32-42 storage buffers (limit 16) |
+| stdpack3 | ~2026-11-29 | main before #2345/#2349/#2363 | dump from `C:\pg6b`; merged 31,829 | 27,528 stages std; merged 31,829 | not recorded | Replaced; `C:\pg6b\stdpack3` may be gone |
+| **stdpack4** | 2026-11-29 | ~`917a0334` (inferred; includes #2345/#2349/#2363) | `H:\pg6b-pack4\dump`; std 40,170 over stdpack3 merged (no `--prefer-first`) | 41,650 (11,458/18,505/11,687), uint FS 381; v2, 9.4 GB | 74,859, all `unspecified` | **Play pack** |
+| pack5 (stdpack5) | 2026-11-29 | main + #2388/#2389 | fresh dump, `build_shader_pack.ps1` | not recorded | not recorded | Deleted: regressed (async fails 42 -> 242, root errors 320 -> 191,906, host access violation at 1234 s) |
+| pack6 | 2026-11-30 15:29 | `c2e4b489` | `H:\pg6b-pack4\dump` **without the manifest**; over stdpack4 (inferred) | 49,148 (11,458/17,902/19,788), uint FS **0**; v1, 4.05 GB | 73,518, all `unspecified` | Not used: every fragment output Float, visibility pipeline fails (RG32Uint target) |
+| pack7 | 2026-11-30 17:19 | `2922c47d` + #2567 (`d144f27b`) | `H:\pg6b-pack4\dump` with manifest + `--best-effort` | 49,148 (11,458/18,507/19,183), uint FS 645; 4.04 GB; std alone 40,170 stages, 16 failed | 73,510, all `unspecified` | Not used: +290 async fails (238 `invalid_module` parse errors: unresolved in shift/or, NaN literal). The visibility pass draws (18,787 draws) but no 3D content |
+| pack8 | 2026-11-30 19:24 | `6233b48b` + #2572 (`4a9656cd`) | `H:\pg6b-pack4\dump` with manifest; over pack6 | same shaders as pack7 (49,148, uint FS 645); sidecar 183 MB | 73,510: dynamic_offset_unbounded 64,276, unspecified 5,325, unsupported_salu_op 2,070, cfg_join_conflict 1,006, descriptor_loaded_from_cbv_or_buffer 809, vgpr_spill_untracked 22, loaded_from_unknown_ptr 2 | Analysis pack (reasons for the unresolved bindings that block the b6 writers); not played |
+
+Notes on the table: pack6, pack7 and pack8 have the same 49,148 hashes (new std over the stdpack4 union), so which of
+pack6 or stdpack4 each was merged over cannot be told from the files; pack8's merge input is as reported by its builder.
+Tool fixes that shaped the lineage: #2411 `build_shader_pack.ps1`, #2414 `--prefer-first`, #2567 manifest + best-effort,
+#2572 unresolved reasons. Before them packs were built by hand (`pack-rdna2`, sidecar, merge) and nothing recorded the inputs.
+
+## Record the lineage: `build-info.json`
+
+`build_shader_pack.ps1` writes `<OutDir>\build-info.json` (status `started` while building, `done` at the end) with the
+translator commit and whether the tree was dirty, the dump, the manifest, each merge input (path, bytes, mtime), the flags
+(`best_effort`, `prefer_first`, `unresolved_sources`, `unresolved_reasons`, `jobs`) and the output paths. Add one row to the
+table above for every pack worth keeping, then delete packs you will not use (4 GB each; `python tools/disk_report.py`).
+Packs built before this existed have no record: this page is it.

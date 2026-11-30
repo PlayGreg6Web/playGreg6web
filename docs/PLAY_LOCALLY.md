@@ -288,6 +288,8 @@ Logic: `tools/repo_update.py` (tests: `tests/test_repo_update.py`).
   Measured on a boot: a pack rebuilt from `main` with translator fixes #2345/#2349/#2363 (async pipeline failures
   81 -> 41, skipped indirect dispatches 68% -> 17.5%, GPU hang later) beat the older std pack. The outputs derive from
   the game's shaders: keep them outside git.
+  Which dump and which pack to merge over, how to verify the result, the packs built so far and why stdpack4 is still the play
+  pack: [SHADER_PACKS.md](SHADER_PACKS.md). The script records its inputs in `<OutDir>\build-info.json`.
 - **Saves.** Persistent by default in `%LOCALAPPDATA%\playgta6\saves` (`$env:PLAYGTA6_SAVE_DIR` overrides, `-SaveDir`
   wins). `-FreshSetup` uses a new empty `%LOCALAPPDATA%\playgta6resh-<timestamp>` so the setup screens appear; the
   persistent saves are left alone.

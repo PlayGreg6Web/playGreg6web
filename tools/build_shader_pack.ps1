@@ -21,6 +21,10 @@
                rtv_formats (uint/sint render targets then come out as Float and the pipeline fails to create), nor
                pair stages; a dump without a manifest warns.
   -DryRun      print the commands that would run (and the resolved manifest) without building or writing anything.
+  build-info.json  written next to the output (<OutDir>\build-info.json): the lineage of this pack (translator commit and
+               dirty flag, dump, manifest, merge inputs with size and mtime, flags, output paths). status is "started" until
+               the build finishes and "done" afterwards, so a failed build still says what it was. Paths only, no game bytes.
+  Lineage, verification and the table of packs built so far: docs/SHADER_PACKS.md.
   Output is derived from the game's shaders: it stays under work/ or another path outside the repository, never committed.
 #>
 param(
@@ -56,10 +60,31 @@ if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $parts | Out-Null 
 $pack = Join-Path $parts "std.wgsl.pack"
 $summary = Join-Path $parts "pack.json"
 $reasons = Join-Path $parts "reasons.json"
+$preferFirst = $MergeWith.Count -gt 0
 $jobArgs = if ($Jobs -gt 0) { @("--jobs", $Jobs) } else { @() }
 # Manifest mode is strict about vertex shaders missing outputs a paired fragment shader reads and then fails the whole
 # pack on one such pair; --best-effort records those stages as failures and packs the rest.
 $manifestArgs = if ($Manifest) { @("--manifest", "`"$Manifest`"", "--best-effort") } else { @() }
+
+function Get-BuildInfo([string]$Status, [string]$Final) {
+    $dirty = [bool](& git -C $repo status --porcelain --untracked-files=no)
+    [ordered]@{
+        schema = "playgta6-shader-pack-build-info"
+        version = 1
+        status = $Status
+        built_at_utc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        commit = (& git -C $repo rev-parse HEAD).Trim()
+        dirty = $dirty
+        dump = [IO.Path]::GetFullPath($Dump)
+        manifest = $(if ($Manifest) { [IO.Path]::GetFullPath($Manifest) } else { $null })
+        merge_with = @($MergeWith | ForEach-Object { $f = Get-Item -LiteralPath $_; [ordered]@{ path = $f.FullName; bytes = $f.Length; modified_utc = $f.LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ssZ") } })
+        flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $Jobs; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst }
+        pack = $pack
+        merged = $(if ($MergeWith.Count -gt 0) { Join-Path $OutDir "merged.wgsl.pack" } else { $null })
+        final = $(if ($Final) { $Final } else { $null })
+    } | ConvertTo-Json -Depth 5
+}
+$buildInfo = Join-Path $OutDir "build-info.json"
 
 Push-Location $repo
 try {
@@ -67,11 +92,14 @@ try {
     # The --json summary is ~160 MB: the example writes it straight to a file instead of piping it through PowerShell.
     $cargoArgs = @("run", "--release", "-p", "playgta6-shaders", "--example", "pack_rdna2_reasons", "--", "`"$Dump`"") + $manifestArgs + @("--out", "`"$pack`"", "--json-out", "`"$summary`"", "--reasons-out", "`"$reasons`"") + $jobArgs
     if ($DryRun) {
+        Write-Host "[dry-run] build-info.json -> $buildInfo"
+        Write-Host (Get-BuildInfo "dry-run" "")
         Write-Host "[dry-run] cargo $($cargoArgs -join ' ')"
         Write-Host "[dry-run] python tools/stage_reflection_sidecar.py $summary --out $pack.reflect.json --unresolved-sources --unresolved-reasons $reasons --verify-pack $pack"
         if ($MergeWith.Count -gt 0) { Write-Host "[dry-run] python tools/merge_wgsl_packs.py $pack $($MergeWith -join ' ') --out $(Join-Path $OutDir 'merged.wgsl.pack') --prefer-first --verify" }
         exit 0
     }
+    [IO.File]::WriteAllText($buildInfo, (Get-BuildInfo "started" ""))
     $p = Start-Process -FilePath "cargo" -ArgumentList $cargoArgs -NoNewWindow -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "pack_rdna2_reasons failed (exit $($p.ExitCode))" }
     & python tools/stage_reflection_sidecar.py $summary --out "$pack.reflect.json" --unresolved-sources --unresolved-reasons $reasons --verify-pack $pack
@@ -82,6 +110,7 @@ try {
         & python tools/merge_wgsl_packs.py $pack @MergeWith --out $final --prefer-first --verify
         if ($LASTEXITCODE -ne 0) { throw "merge_wgsl_packs failed (exit $LASTEXITCODE)" }
     }
+    [IO.File]::WriteAllText($buildInfo, (Get-BuildInfo "done" $final))
 } finally { Pop-Location }
 Write-Host "[pack] done: $final"
 Write-Host "[pack] use it:  `$env:PLAYGTA6_NATIVE_SHADER_PACK = '$final'; .\tools\play_native.ps1 -Prebuilt"
