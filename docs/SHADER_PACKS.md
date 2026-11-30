@@ -74,6 +74,10 @@ Run these on the new `merged.wgsl.pack` and compare with the table (the numbers 
    sample hash up with `inspect_wgsl_pack.py`), and confirm against `boot-report.json` (`async_failure_kinds.invalid_module`
    (stdpack4: 0, pack7: 238 more), `async_pipeline_failures` (stdpack4: 41), `failed_pipeline_hashes`).
    `inspect_wgsl_pack.py inspect <pack> --verify-wgsl-syntax` only catches known lexical violations, not these.
+   Measured 2026-11-30 (all naga parse errors; a boot only builds the pipelines the title asks for, so `invalid_module` there is a subset):
+   stdpack4 218 of 41,650 fail (178 call undefined `pg6_load32`, 40 undefined `pg6_bvh_intersect`; 200 compute, 18 fragment);
+   pack7 7,469 of 49,148 fail (7,196 use an identifier that is never declared, 219 `pg6_load32`, 52 `pg6_bvh_intersect`,
+   2 internal front-end errors). The `pg6_*` helper modules the translator calls are missing from those shaders.
 5. **A boot** (`python tools/boot_summary.py --compare A B`): async pipeline failures, device errors, skipped
    draws/dispatches, hang point, screenshots.
 

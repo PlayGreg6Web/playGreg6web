@@ -33,14 +33,13 @@ struct Failures {
     by_stage: BTreeMap<&'static str, u64>,
 }
 
-/// A quoted name that reads as a per-shader temporary (letters then digits, no `_`: `v123`, `r45`) is masked so one defect
-/// groups into one class; helper names (`pg6_load32`, `_dx`) are kept, they say which translator helper is missing.
-fn is_temporary_name(name: &str) -> bool {
-    let digits = name.trim_start_matches(|c: char| c.is_ascii_alphabetic());
-    !digits.is_empty() && digits.len() < name.len() && digits.chars().all(|c| c.is_ascii_digit())
+/// Quoted names are masked (`_`) so one defect groups into one class, except the translator's own helpers (`pg6_*`):
+/// those say which helper a module calls without defining it. Temporaries (`v123`, `_a0`) are shader-specific.
+fn is_helper_name(name: &str) -> bool {
+    name.starts_with("pg6_")
 }
 
-/// Mask quoted temporaries and numbers so one defect groups into one class.
+/// Mask quoted names (except `pg6_*` helpers) and numbers so one defect groups into one class.
 fn classify(kind: &str, message: &str) -> String {
     let first = message.lines().next().unwrap_or("").trim();
     let mut out = String::with_capacity(first.len() + kind.len() + 2);
@@ -53,10 +52,10 @@ fn classify(kind: &str, message: &str) -> String {
         if let Some(q) = quote {
             if c == q {
                 quote = None;
-                if is_temporary_name(&quoted) {
-                    out.push('_');
-                } else {
+                if is_helper_name(&quoted) {
                     out.push_str(&quoted);
+                } else {
+                    out.push('_');
                 }
                 out.push(c);
                 prev_word = false;
