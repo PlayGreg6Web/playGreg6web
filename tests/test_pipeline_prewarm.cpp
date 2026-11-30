@@ -666,6 +666,170 @@ void test_host_may_build_gate() {
     pipeline_prewarm().reset();
 }
 
+// The title reaching a list entry moves the entries right after it to the priority lane (it asks for
+// those next), ahead of the unreached head of the speculative queue.
+void test_lookahead_priority_ordering() {
+    std::vector<E> es;
+    for (uint64_t k = 1; k <= 100; ++k) es.push_back({kPrewarmKindGraphics, k, k + 1000});
+    const std::vector<uint8_t> bytes = make_list(es);
+
+    PipelinePrewarm q;
+    q.set_max_in_flight(200);
+    CHECK(q.load_warm_list(bytes.data(), bytes.size(), nullptr));
+    // A pipeline the list does not know promotes nothing.
+    CHECK(q.note_title_pipeline(kPrewarmKindGraphics, 5000, 6000));
+    CHECK(q.diagnostics().priority_queued == 0);
+
+    // The title reaches entry 10: the entries after it (up to kPrewarmLookahead of them) jump ahead of 1..9.
+    CHECK(q.note_title_pipeline(kPrewarmKindGraphics, 10, 1010));
+    CHECK(q.diagnostics().priority_queued == kPrewarmLookahead);
+    // Reaching it again promotes nothing; the next entry's window overlaps, so only one entry is new.
+    CHECK(!q.note_title_pipeline(kPrewarmKindGraphics, 10, 1010));
+    CHECK(q.note_title_pipeline(kPrewarmKindGraphics, 11, 1011));
+    CHECK(q.diagnostics().priority_queued == kPrewarmLookahead + 1);
+    PrewarmTask t[8];
+    CHECK(q.take(t, 3) == 3);
+    CHECK(t[0].key0 == 12 && t[1].key0 == 13 && t[2].key0 == 14);  // 10 and 11 were retired by the title
+    // The rest of the lane (15..59, list order), then the unreached head of the queue (1..9, 60..100).
+    PrewarmTask rest[160];
+    const size_t n = q.take(rest, 160);
+    CHECK(n == 100 - 2 - 3);
+    CHECK(rest[0].key0 == 15 && rest[44].key0 == 59);
+    CHECK(rest[45].key0 == 1 && rest[53].key0 == 9 && rest[54].key0 == 60 && rest[n - 1].key0 == 100);
+
+    // An entry built ahead and then used promotes the same way; the window never passes the list end.
+    PipelinePrewarm r;
+    r.set_max_in_flight(16);
+    CHECK(r.load_warm_list(bytes.data(), bytes.size(), nullptr));
+    PrewarmTask a[1];
+    CHECK(r.take(a, 1) == 1 && a[0].key0 == 1);
+    CHECK(r.complete(a[0].id, true, 5));
+    CHECK(r.note_task_used(a[0].id));
+    CHECK(r.diagnostics().priority_queued == kPrewarmLookahead);
+    CHECK(r.note_title_pipeline(kPrewarmKindGraphics, 100, 1100));
+    CHECK(r.diagnostics().priority_queued == kPrewarmLookahead);  // nothing after the last entry
+}
+
+// Layout record / replay: a layout with a runtime-owned group is described as the layout it extends plus
+// that group's shape. Plain layouts keep the version 1 blob (older lists and builds still read them).
+void test_desc_codec_runtime_groups() {
+    PrewarmPipelineDesc d;
+    d.kind = kPrewarmKindGraphics;
+    d.pack_key0 = 0x11;
+    d.pack_key1 = 0x22;
+    d.has_layout = true;
+    d.layout.content_id = 0x5A;
+    d.layout.groups.push_back(bridge::GroupLayoutDesc{0x1, {bridge::LayoutBinding{}}});
+    const std::vector<uint8_t> plain = encode_prewarm_pipeline_desc(d);
+    CHECK(plain[0] == kPrewarmDescVersion);
+
+    // Mesh extension.
+    d.layout.mesh = true;
+    d.layout.mesh_visibility = 1;
+    d.layout.mesh_binding_type = 3;
+    const std::vector<uint8_t> mesh = encode_prewarm_pipeline_desc(d);
+    CHECK(mesh[0] == kPrewarmDescVersionRuntimeGroups && mesh.size() > plain.size());
+    PrewarmPipelineDesc back;
+    CHECK(decode_prewarm_pipeline_desc(mesh.data(), mesh.size(), &back));
+    CHECK(back.layout.mesh && back.layout.mesh_visibility == 1 && back.layout.mesh_binding_type == 3);
+    CHECK(!back.layout.rt_arena && back.layout.rt_address_sources.empty() && back.layout.groups.size() == 1);
+    CHECK(encode_prewarm_pipeline_desc(back) == mesh);
+
+    // RT arena group with address sources.
+    d.layout.mesh = false;
+    d.layout.rt_arena = true;
+    rt_residency::AddressSource a;
+    a.kind = rt_residency::SourceKind::RootConstants;
+    a.index = 2;
+    a.dword = 5;
+    a.extent = 0x10000;
+    a.bvh_root = true;
+    d.layout.rt_address_sources = {rt_residency::AddressSource{}, a};
+    const std::vector<uint8_t> rt = encode_prewarm_pipeline_desc(d);
+    PrewarmPipelineDesc rt_back;
+    CHECK(decode_prewarm_pipeline_desc(rt.data(), rt.size(), &rt_back));
+    CHECK(rt_back.layout.rt_arena && !rt_back.layout.mesh && rt_back.layout.rt_address_sources.size() == 2);
+    const rt_residency::AddressSource& b = rt_back.layout.rt_address_sources[1];
+    CHECK(b.kind == a.kind && b.index == 2 && b.dword == 5 && b.extent == 0x10000 && b.bvh_root);
+    CHECK(encode_prewarm_pipeline_desc(rt_back) == rt);
+    CHECK(rt != mesh);  // distinct layouts are distinct warm-list entries
+
+    // Truncation anywhere, trailing bytes, a trailer with no flags or unknown flags, and a version 2 blob
+    // without a layout are refused.
+    for (size_t n = 0; n < rt.size(); ++n) {
+        PrewarmPipelineDesc x;
+        CHECK(!decode_prewarm_pipeline_desc(rt.data(), n, &x));
+    }
+    PrewarmPipelineDesc x;
+    std::vector<uint8_t> extra = rt;
+    extra.push_back(0);
+    CHECK(!decode_prewarm_pipeline_desc(extra.data(), extra.size(), &x));
+    const size_t flags_at = plain.size();  // the trailer starts where the version 1 blob ended
+    std::vector<uint8_t> no_flags = mesh;
+    no_flags[flags_at] = 0;
+    CHECK(!decode_prewarm_pipeline_desc(no_flags.data(), no_flags.size(), &x));
+    std::vector<uint8_t> bad_flags = mesh;
+    bad_flags[flags_at] = 4;
+    CHECK(!decode_prewarm_pipeline_desc(bad_flags.data(), bad_flags.size(), &x));
+    PrewarmPipelineDesc none;
+    none.kind = kPrewarmKindCompute;
+    none.pack_key0 = 1;
+    std::vector<uint8_t> v2 = encode_prewarm_pipeline_desc(none);
+    v2[0] = kPrewarmDescVersionRuntimeGroups;
+    CHECK(!decode_prewarm_pipeline_desc(v2.data(), v2.size(), &x));
+    // A source count the blob cannot hold.
+    std::vector<uint8_t> lie = rt;
+    lie[flags_at + 4] = 0xFF;
+    lie[flags_at + 5] = 0xFF;
+    CHECK(!decode_prewarm_pipeline_desc(lie.data(), lie.size(), &x));
+}
+
+// While the pump is busy (may_build false) the builder lets one build through per busy_interval_ms when
+// may_build_busy says the compile capacity is free; a build is never started while that says no.
+void test_host_busy_build_rate_limit() {
+    auto bytes = make_list({{1, 1, 0}, {1, 2, 0}, {1, 3, 0}, {1, 4, 0}});
+    pipeline_prewarm().reset();
+    CHECK(pipeline_prewarm().load_warm_list(bytes.data(), bytes.size(), nullptr));
+    std::atomic<bool> compile_idle{false};
+    std::mutex mu;
+    std::vector<std::chrono::steady_clock::time_point> at;
+    PrewarmBuilder b;
+    b.ready = [] { return true; };
+    b.build = [&](uint32_t, uint64_t, uint64_t) {
+        std::lock_guard<std::mutex> lock(mu);
+        at.push_back(std::chrono::steady_clock::now());
+        return true;
+    };
+    b.may_build = [] { return false; };  // the pump never idles
+    b.may_build_busy = [&] { return compile_idle.load(); };
+    b.busy_interval_ms = 40;
+    prewarm_host_start(b);
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        CHECK(at.empty());  // compile workers busy: nothing is built
+    }
+    compile_idle = true;
+    prewarm_host_wait();
+    CHECK(at.size() == 4);
+    for (size_t i = 1; i < at.size(); ++i) {
+        const auto gap = std::chrono::duration_cast<std::chrono::milliseconds>(at[i] - at[i - 1]).count();
+        CHECK(gap >= 35);
+    }
+    CHECK(pipeline_prewarm().progress().done == 4);
+    CHECK(prewarm_host_report_json().find("\"busy_builds\": 4}") != std::string::npos);
+    pipeline_prewarm().reset();
+
+    // Without may_build_busy a busy pump never gets a build (the old behaviour).
+    CHECK(pipeline_prewarm().load_warm_list(bytes.data(), bytes.size(), nullptr));
+    b.may_build_busy = nullptr;
+    prewarm_host_start(b);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    prewarm_host_stop();
+    CHECK(pipeline_prewarm().progress().queued == 4);
+    pipeline_prewarm().reset();
+}
+
 void test_v2_save_load_stress_256() {
     namespace fs = std::filesystem;
     PipelinePrewarm src;
@@ -889,6 +1053,9 @@ int main() {
     test_duplicate_note_title_pipeline_full();
     test_host_stop_mid_queue_leaves_queued();
     test_host_may_build_gate();
+    test_lookahead_priority_ordering();
+    test_desc_codec_runtime_groups();
+    test_host_busy_build_rate_limit();
     test_v2_save_load_stress_256();
     test_save_keeps_unreached_entries();
     test_provenance_of();

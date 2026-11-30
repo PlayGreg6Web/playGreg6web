@@ -55,6 +55,12 @@ struct PrewarmBuilder {
     // pushed while the title loads, 64 of them filled the live pump queue and the title's own submits
     // waited behind them for the whole load (the title's hang watchdog fired). Null = always build.
     std::function<bool()> may_build;
+    // Optional, only read while may_build says busy: true = the compile capacity (shader workers, Dawn's
+    // async pipeline compiles) is idle, so one build may still go ahead. Such builds are rate limited to one
+    // per busy_interval_ms, so the pump's queue never fills with them (the load hang above). Null = a busy
+    // pump always waits for idle.
+    std::function<bool()> may_build_busy;
+    uint32_t busy_interval_ms = 50;
 };
 void prewarm_host_start(PrewarmBuilder builder);
 void prewarm_host_wait();  // blocks until the queue is drained (then the thread has ended)
@@ -64,7 +70,8 @@ void prewarm_host_stop();  // asks the thread to end and joins it
 bool prewarm_host_save();
 
 // JSON object for the boot report (queued_total, prewarmed, hit_before_use, wasted, failed, ...,
-// yield_ms: time the builder waited on PrewarmBuilder::may_build).
+// yield_ms: time the builder waited on PrewarmBuilder::may_build, busy_builds: builds let through
+// while the pump was busy by PrewarmBuilder::may_build_busy).
 std::string prewarm_host_report_json();
 // The pipeline_pending skips per shader hash (first / last present) with how the warm list handled each
 // hash (pipeline_pending_table.h), as a JSON object for the boot report.

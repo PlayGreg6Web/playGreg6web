@@ -1983,10 +1983,33 @@ bool StateBridgeDevice::describe_layout(const PipelineLayoutRecord* layout, Prew
     }
     std::lock_guard lock(objects_mutex_);
     desc->has_layout = true;
-    desc->layout.content_id = layout->content_id;
-    for (const GroupLayoutRecord* g : layout->groups) {
+    // A mesh layout is described by the layout it extends plus the output group's shape.
+    const PipelineLayoutRecord* base = layout;
+    if (layout->mesh_base != nullptr) {
+        base = layout->mesh_base;
+        if (base->rt_arena || base->mesh_base != nullptr) {
+            return false;
+        }
+        desc->layout.mesh = true;
+        desc->layout.mesh_visibility = layout->mesh_spec >> 8;
+        desc->layout.mesh_binding_type = static_cast<uint8_t>(layout->mesh_spec & 0xFFu);
+    }
+    desc->layout.content_id = base->content_id;
+    size_t group_count = base->groups.size();
+    if (base->rt_arena) {
+        // The last group is the runtime's arena group: replay interns it again from rt_arena (the groups
+        // before it, padding included, are recorded as they are).
+        if (group_count == 0 || !base->groups[group_count - 1]->runtime_owned) {
+            return false;
+        }
+        --group_count;
+        desc->layout.rt_arena = true;
+        desc->layout.rt_address_sources = base->rt_address_sources;
+    }
+    for (size_t i = 0; i < group_count; ++i) {
+        const GroupLayoutRecord* g = base->groups[i];
         if (g->runtime_owned) {
-            return false;  // bound by the runtime itself (mesh output): not replayable from a warm list
+            return false;  // bound by the runtime itself and not one of the two shapes replay rebuilds
         }
         GroupLayoutDesc gd;
         gd.content_id = g->header.content_id;
@@ -2057,11 +2080,17 @@ PrewarmPipelineResult StateBridgeDevice::prewarm_pipeline(const PrewarmPipelineD
     PipelineLayoutRecord* layout = nullptr;
     if (desc.has_layout) {
         PipelineLayoutDesc copy = desc.layout;
-        std::lock_guard lock(objects_mutex_);
-        layout = intern_pipeline_layout_locked(copy);
+        {
+            std::lock_guard lock(objects_mutex_);
+            layout = intern_pipeline_layout_locked(copy);
+        }
+        if (layout != nullptr && copy.mesh) {
+            layout = mesh_layout(layout, copy.mesh_visibility, copy.mesh_binding_type);  // takes the lock itself
+        }
         if (layout == nullptr) {
             return PrewarmPipelineResult::Failed;
         }
+        std::lock_guard lock(objects_mutex_);
         // A layout (or one of its groups) a title list already emitted may still sit unsubmitted in that
         // list: a pipeline creation submitted now could reach the worker before it. The title got there
         // first anyway.
@@ -3130,6 +3159,8 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::mesh_layout(Pipeline
     auto layout = std::make_unique<PipelineLayoutRecord>();
     layout->id = allocate_id();
     layout->groups = std::move(groups);
+    layout->mesh_base = base;
+    layout->mesh_spec = visibility << 8 | binding_type;
     found = layout.get();
     pipeline_layouts_.push_back(std::move(layout));
     return found;

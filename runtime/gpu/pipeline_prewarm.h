@@ -50,6 +50,8 @@ inline constexpr uint32_t kPrewarmMaxDetailBytes = 1u << 20;  // per entry
 inline constexpr uint32_t kPrewarmListVersionModules = 1;
 inline constexpr uint32_t kPrewarmListVersionPipelines = 2;
 inline constexpr uint32_t kPrewarmDefaultMaxInFlight = 4;
+// List entries after the one the title reached that move into the priority lane (pipeline_prewarm.cpp).
+inline constexpr size_t kPrewarmLookahead = 48;
 
 // A unit of work handed to the host. Plain data: it is copied across the wasm boundary (24 bytes).
 struct PrewarmTask {
@@ -161,7 +163,8 @@ public:
     PrewarmDetail detail_of(uint32_t task_id) const;
 
     // Enqueues a pipeline in the high-priority lane (drained before the normal warm-list queue),
-    // or promotes an already-queued entry into the priority lane.
+    // or promotes an already-queued entry into the priority lane. The queue also does this itself: when the
+    // title reaches a list entry, the next kPrewarmLookahead entries of the list move into the lane.
     bool enqueue_priority(uint32_t kind, uint64_t key0, uint64_t key1, std::vector<uint8_t> detail = {});
 
     // Hands up to `max` tasks to the host in queue order, never exceeding the in-flight cap.
@@ -209,6 +212,8 @@ private:
     // A slot of the loaded list this run did not reach: save_warm_list() keeps it.
     bool keep_unreached(const Slot& s) const;
     bool note_locked(const Identity& id, PrewarmDetail detail);
+    // The title reached the list entry at slot `index`: the entries right after it move to the priority lane.
+    void promote_ahead_locked(size_t index);
     void adjust_state_counters(const Slot& s, State state, int32_t delta) noexcept;
     void set_slot_state(Slot& s, State next) noexcept;
 

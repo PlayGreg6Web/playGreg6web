@@ -2359,7 +2359,12 @@ int main(int argc, char** argv) {
 #ifdef PLAYGTA6_NATIVE_EXECUTOR
                      // --live-executor: build only while the pump is idle, so a prewarm compile never
                      // queues ahead of the title's own batches (it starved the menu-to-ingame load).
-                     []() { return !g_live_started || g_live.idle(); }
+                     []() { return !g_live_started || g_live.idle(); },
+                     // ... but a busy pump still takes one build per interval while no compile (shader
+                     // worker job, async pipeline) is outstanding: the build then neither queues behind
+                     // nor delays a compile of the title's, and the warm list is not starved by a
+                     // pump that is never idle during the load.
+                     []() { return g_live_started && ne::compile_idle(); }
 #else
                      {}
 #endif

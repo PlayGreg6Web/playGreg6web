@@ -763,4 +763,9 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// True when the executor has no shader-worker job and no async pipeline compile outstanding: the compile
+// capacity is free, so a pipeline prewarm submitted now does not wait behind (or slow down) the title's own
+// compiles. Readable from any thread (the prewarm builder polls it while the pump is busy).
+bool compile_idle() noexcept;
+
 }  // namespace playgta6::gpu::native_exec

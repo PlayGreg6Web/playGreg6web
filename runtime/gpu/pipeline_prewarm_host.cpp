@@ -21,6 +21,7 @@ std::string g_path;
 std::thread g_thread;
 std::atomic<bool> g_stop{false};
 std::atomic<uint64_t> g_yield_ns{0};  // builder time spent waiting on may_build
+std::atomic<uint32_t> g_busy_builds{0};  // builds let through while the pump was busy (may_build_busy)
 }  // namespace
 
 std::string default_warm_list_path(const std::string& title) {
@@ -115,16 +116,27 @@ void prewarm_host_start(PrewarmBuilder builder) {
     prewarm_host_stop();
     g_stop = false;
     g_yield_ns = 0;
+    g_busy_builds = 0;
     g_thread = std::thread([b = std::move(builder)]() {
         playgta6::os::name_this_thread(L"pg6-prewarm");
         while (!g_stop && !b.ready()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         PrewarmTask task{};
+        std::chrono::steady_clock::time_point last_busy_build{};
+        bool busy_build = false;
         while (!g_stop) {
+            busy_build = false;
             if (b.may_build && !b.may_build()) {
                 const auto y0 = std::chrono::steady_clock::now();
-                while (!g_stop && !b.may_build()) {
+                const auto interval = std::chrono::milliseconds(b.busy_interval_ms);
+                while (!g_stop) {
+                    if (b.may_build()) break;
+                    if (b.may_build_busy && std::chrono::steady_clock::now() - last_busy_build >= interval &&
+                        b.may_build_busy()) {
+                        busy_build = true;
+                        break;
+                    }
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 }
                 g_yield_ns += static_cast<uint64_t>(
@@ -143,6 +155,10 @@ void prewarm_host_start(PrewarmBuilder builder) {
             }
             const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now() - t0).count();
+            if (busy_build) {
+                last_busy_build = std::chrono::steady_clock::now();
+                ++g_busy_builds;
+            }
             if (result == PrewarmBuild::Lost) {
                 pipeline_prewarm().complete_lost(task.id);
             } else {
@@ -175,21 +191,21 @@ std::string prewarm_host_report_json() {
     const PrewarmProgress p = pipeline_prewarm().progress();
     const PrewarmUse u = pipeline_prewarm().use_stats();
     const PrewarmDiagnostics d = pipeline_prewarm().diagnostics();
-    char buf[1280];
+    char buf[1408];
     std::snprintf(buf, sizeof(buf),
                   "{\"queued_total\": %u, \"prewarmed\": %u, \"hit_before_use\": %u, \"wasted\": %u, \"failed\": %u, "
                   "\"skipped\": %u, \"observed\": %u, \"pipelines_prewarmed\": %u, "
                   "\"pipelines_hit_before_use\": %u, \"pipelines_wasted\": %u, \"build_ms\": %llu, "
                   "\"longest_build_ms\": %llu, \"races_lost\": %u, \"retired_queued\": %u, \"pack_skipped\": %u, "
                   "\"priority_queued\": %u, \"layout_rebuilds\": %u, \"yield_ms\": %llu, "
-                  "\"unrecorded_no_key\": %u, \"unrecorded_layout\": %u, \"kept_unreached\": %u}",
+                  "\"unrecorded_no_key\": %u, \"unrecorded_layout\": %u, \"kept_unreached\": %u, \"busy_builds\": %u}",
                   p.total, u.prewarmed, u.hit, u.wasted, p.failed, p.skipped, p.observed, u.pipelines_prewarmed,
                   u.pipelines_hit, u.pipelines_wasted,
                   static_cast<unsigned long long>(p.total_ns / 1000000),
                   static_cast<unsigned long long>(p.longest_ns / 1000000),
                   d.races_lost, d.retired_queued, d.pack_skipped, d.priority_queued, d.layout_rebuilds,
                   static_cast<unsigned long long>(g_yield_ns.load() / 1000000), d.unrecorded_no_key,
-                  d.unrecorded_layout, d.kept_unreached);
+                  d.unrecorded_layout, d.kept_unreached, g_busy_builds.load());
     return buf;
 }
 

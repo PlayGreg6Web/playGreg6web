@@ -8417,6 +8417,166 @@ void test_depth_only_mesh_pso_across_root_signatures() {
     com::set_guest_memory(nullptr);
 }
 
+// A mesh pipeline pair (G66) and an RT-class compute pipeline use a group the runtime owns (the mesh
+// output buffer, the rt arena). Their layouts are recorded as the layout they extend plus the runtime
+// group's shape, and a replay on a fresh device rebuilds the very layout records the title then finds.
+struct MeshRig {
+    static constexpr uint32_t kStageModule = 6;
+    static constexpr uint32_t kDrawModule = 7;
+    static uint64_t pack_key(uint32_t module) {
+        return module == kStageModule ? 0x6001ull
+               : module == kDrawModule ? 0x6002ull
+               : module == Scene::kFsModule ? 0x6003ull
+                                            : 0ull;
+    }
+    Scene scene;
+    bridge::MeshOutputLayout out{64, 32, 12};
+    std::unique_ptr<bridge::MeshPipelineState> mesh;
+    explicit MeshRig(bool sync) : scene(31000) {
+        scene.device.set_module_pack_key_resolver(pack_key);
+        scene.device.set_prewarm_sync(sync);
+        constexpr uint64_t kMs = 0xD7;
+        const uint64_t stage_identity = bridge::mesh_compute_pack_key(kMs);
+        scene.device.register_shader_module(stage_identity, kStageModule);
+        bridge::PipelineLayoutDesc stage_layout;
+        bridge::GroupLayoutDesc stage_group;
+        stage_group.bindings.push_back({layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer,
+                                                     static_cast<uint8_t>(GpuBufferBindingType::Uniform)),
+                                        join(0, d3d::DescriptorRangeType::Cbv, 0, true)});
+        stage_layout.groups.push_back(stage_group);
+        scene.device.register_pipeline_layout(stage_identity, 0, stage_layout);
+        const uint64_t draw_vs = bridge::mesh_draw_vertex_identity(out);
+        scene.device.register_shader_module(draw_vs, kDrawModule);
+        bridge::PipelineLayoutDesc draw_layout;
+        bridge::GroupLayoutDesc draw_group;
+        draw_group.bindings.push_back({layout_entry(0, GpuShaderStageBits::Vertex | GpuShaderStageBits::Fragment,
+                                                    GpuBindingLayoutType::Buffer,
+                                                    static_cast<uint8_t>(GpuBufferBindingType::Uniform)),
+                                       join(0, d3d::DescriptorRangeType::Cbv, 0, true)});
+        draw_layout.groups.push_back(draw_group);
+        scene.device.register_pipeline_layout(draw_vs, Scene::kPs, draw_layout);
+        pso::D3D12GraphicsPsoDesc desc = Scene::pso_desc();
+        desc.vs = draw_vs;
+        desc.pInputElementDescs = nullptr;
+        desc.NumInputElements = 0;
+        mesh = scene.device.create_mesh_pipeline_state(desc, stage_identity, out, &scene.root_signature);
+    }
+    std::vector<Packet> dispatch() {
+        gpu::CommandEncoder enc;
+        bridge::CommandListBridge list(scene.device, enc);
+        scene.bind_root(list);
+        const d3d::CpuDescriptorHandle rtv1 = scene.rtv(1);
+        list.OMSetRenderTargets(1, &rtv1, false, nullptr);
+        list.SetMeshPipelineState(mesh.get());
+        CHECK(list.DispatchMesh(5, 1, 1));
+        return decode(enc);
+    }
+};
+
+void test_prewarm_replays_mesh_layouts() {
+    using O = GpuOpcode;
+    gpu::pipeline_prewarm().reset();
+    {
+        MeshRig title(false);
+        CHECK(title.mesh != nullptr && title.mesh->diagnostics() == 0);
+        if (title.mesh == nullptr) return;
+        CHECK(PrewarmFixture::count(title.dispatch(), O::CreateRenderPipeline2) == 1);
+    }
+    // Neither pipeline is left out of the list for its runtime-owned output group.
+    CHECK(gpu::pipeline_prewarm().diagnostics().unrecorded_layout == 0);
+    const std::vector<uint8_t> warm = gpu::pipeline_prewarm().save_warm_list();
+    gpu::pipeline_prewarm().reset();
+    CHECK(gpu::pipeline_prewarm().load_warm_list(warm.data(), warm.size(), nullptr));
+    gpu::PrewarmTask task[4] = {};
+    CHECK(gpu::pipeline_prewarm().take(task, 4) == 2);
+
+    MeshRig rig(true);
+    CHECK(rig.mesh != nullptr && rig.mesh->diagnostics() == 0);
+    if (rig.mesh == nullptr) return;
+    size_t layouts_with_output_group = 0;
+    for (const gpu::PrewarmTask& t : task) {
+        if (t.id == 0) continue;
+        const gpu::PrewarmDetail detail = gpu::pipeline_prewarm().detail_of(t.id);
+        gpu::PrewarmPipelineDesc desc;
+        CHECK(detail != nullptr && gpu::decode_prewarm_pipeline_desc(detail->data(), detail->size(), &desc));
+        if (detail == nullptr) continue;
+        CHECK(desc.has_layout && desc.layout.mesh && desc.layout.groups.size() == 1);
+        const bool compute = desc.kind == gpu::kPrewarmKindCompute;
+        std::vector<Packet> built;
+        CHECK(rig.scene.device.prewarm_pipeline(desc, compute ? MeshRig::kStageModule : MeshRig::kDrawModule,
+                                                compute ? 0 : Scene::kFsModule, t.id,
+                                                [&](gpu::CommandEncoder& enc) { built = decode(enc); }) ==
+              bridge::PrewarmPipelineResult::Built);
+        for (const Packet& p : built) {
+            if (p.opcode == O::CreatePipelineLayout) {
+                layouts_with_output_group += pod<GpuCreatePipelineLayoutPayload>(p).bind_group_layout_count == 4;
+            }
+        }
+        CHECK(gpu::pipeline_prewarm().complete(t.id, true, 1));
+    }
+    CHECK(layouts_with_output_group == 2);
+    // The title's own dispatch finds both pipelines and both layouts ready: nothing is created again.
+    const std::vector<Packet> list = rig.dispatch();
+    CHECK(PrewarmFixture::count(list, O::CreateRenderPipeline2) == 0);
+    CHECK(PrewarmFixture::count(list, O::CreateComputePipeline2) == 0);
+    CHECK(PrewarmFixture::count(list, O::CreatePipelineLayout) == 0);
+    CHECK(PrewarmFixture::count(list, O::CreateBindGroupLayout) == 0);
+    CHECK(gpu::pipeline_prewarm().diagnostics().layout_rebuilds == 0);
+    const gpu::PrewarmUse use = gpu::pipeline_prewarm().use_stats();
+    CHECK(use.pipelines_prewarmed == 2 && use.pipelines_hit == 2);
+    gpu::pipeline_prewarm().reset();
+}
+
+void test_prewarm_replays_rt_arena_layout() {
+    using O = GpuOpcode;
+    constexpr uint32_t kCsModule = 8;
+    const auto resolver = [](uint32_t module) { return module == kCsModule ? 0x7001ull : 0ull; };
+    const auto dispatch = [](RtRig& rig) {
+        gpu::CommandEncoder enc;
+        bridge::CommandListBridge list(*rig.device, enc);
+        CHECK(list.SetComputeRootSignature(&rig.signature) == d3d::Status::Ok);
+        list.SetComputePipelineState(rig.pso.get());
+        list.RtRequireRange(0x1000, 1);
+        list.Dispatch(1, 1, 1);
+        return decode(enc);
+    };
+    gpu::pipeline_prewarm().reset();
+    {
+        RtRig title(true, 41000);
+        title.device->set_module_pack_key_resolver(resolver);
+        title.device->set_prewarm_sync(false);
+        CHECK(PrewarmFixture::count(dispatch(title), O::CreateComputePipeline2) == 1);
+    }
+    CHECK(gpu::pipeline_prewarm().diagnostics().unrecorded_layout == 0);
+    const std::vector<uint8_t> warm = gpu::pipeline_prewarm().save_warm_list();
+    gpu::pipeline_prewarm().reset();
+    CHECK(gpu::pipeline_prewarm().load_warm_list(warm.data(), warm.size(), nullptr));
+    gpu::PrewarmTask task[2] = {};
+    CHECK(gpu::pipeline_prewarm().take(task, 2) == 1);
+    const gpu::PrewarmDetail detail = gpu::pipeline_prewarm().detail_of(task[0].id);
+    gpu::PrewarmPipelineDesc desc;
+    CHECK(detail != nullptr && gpu::decode_prewarm_pipeline_desc(detail->data(), detail->size(), &desc));
+    if (detail == nullptr) return;
+    CHECK(desc.kind == gpu::kPrewarmKindCompute && desc.layout.rt_arena && !desc.layout.mesh);
+
+    RtRig rig(true, 41000);
+    rig.device->set_module_pack_key_resolver(resolver);
+    rig.device->set_prewarm_sync(true);
+    std::vector<Packet> built;
+    CHECK(rig.device->prewarm_pipeline(desc, kCsModule, 0, task[0].id,
+                                       [&](gpu::CommandEncoder& enc) { built = decode(enc); }) ==
+          bridge::PrewarmPipelineResult::Built);
+    CHECK(PrewarmFixture::count(built, O::CreateComputePipeline2) == 1);
+    CHECK(gpu::pipeline_prewarm().complete(task[0].id, true, 1));
+    const std::vector<Packet> list = dispatch(rig);
+    CHECK(PrewarmFixture::count(list, O::CreateComputePipeline2) == 0);
+    CHECK(PrewarmFixture::count(list, O::CreatePipelineLayout) == 0);
+    CHECK(gpu::pipeline_prewarm().diagnostics().layout_rebuilds == 0);
+    CHECK(gpu::pipeline_prewarm().use_stats().pipelines_hit == 1);
+    gpu::pipeline_prewarm().reset();
+}
+
+
 int main() {
     test_ui_a8_blend_fidelity();
     test_g81_depth_bias_and_shadow_map_parity();
@@ -8479,6 +8639,8 @@ int main() {
     test_fence_completion_and_ref_lifetime();
     test_prewarm_pipeline_matches_on_demand();
     test_prewarm_layout_mismatch_rebuilds();
+    test_prewarm_replays_mesh_layouts();
+    test_prewarm_replays_rt_arena_layout();
     test_prewarm_title_first_and_concurrent_single_build();
     test_mesh_pso_stall_fast_gate_and_packed_preservation();
     test_deferred_create_preserved_when_resource_released_before_execute();

@@ -80,6 +80,10 @@ namespace playgta6::gpu::native_exec {
 
 namespace {
 
+// Shader-worker jobs plus async pipeline compiles handed out and not finished (compile_idle()). Signed: a
+// late callback of a torn-down executor may land after the count was reset.
+std::atomic<int64_t> g_compile_pending{0};
+
 // Set on the shader worker threads: a device error raised there is queued for the executor thread
 // instead of touching the stats from a second thread.
 thread_local bool tl_shader_worker = false;
@@ -3425,7 +3429,11 @@ struct NativeExecutor::Impl {
         const uint64_t t0 = now_ns();
         // Queued shader-worker jobs each hold the lost device (adapter_model.h): dropped, running ones waited
         // for. Their entries go with `shaders` below; the new device materializes what it needs again.
-        if (shader_workers.running()) stats.recovery_shader_jobs_dropped += shader_workers.cancel_pending();
+        if (shader_workers.running()) {
+            const uint64_t dropped = shader_workers.cancel_pending();
+            g_compile_pending.fetch_sub(static_cast<int64_t>(dropped), std::memory_order_relaxed);
+            stats.recovery_shader_jobs_dropped += dropped;
+        }
         pass_cmds.clear();
         recorded_readbacks.clear();
         readback_flush_wanted = false;
@@ -5335,7 +5343,11 @@ struct NativeExecutor::Impl {
             e->pending = false;
             e->queued = true;
             ++stats.shader_async_queued;
-            shader_workers.submit([dev = device, pk = pack, e] { materialize_on_worker(dev, pk, *e); });
+            g_compile_pending.fetch_add(1, std::memory_order_relaxed);
+            shader_workers.submit([dev = device, pk = pack, e] {
+                materialize_on_worker(dev, pk, *e);
+                g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
+            });
             return true;
         }
         if (!e->queued) return false;
@@ -6930,9 +6942,11 @@ struct NativeExecutor::Impl {
 
     void create_render_async(const wgpu::RenderPipelineDescriptor& rd, RenderPipelineEntry* e) {
         auto state = std::make_shared<PendingPipe>();
+        g_compile_pending.fetch_add(1, std::memory_order_relaxed);
         e->future = device.CreateRenderPipelineAsync(
             &rd, wgpu::CallbackMode::AllowProcessEvents,
             [state](wgpu::CreatePipelineAsyncStatus s, wgpu::RenderPipeline pl, wgpu::StringView msg) {
+                g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
                 state->done = true;
                 state->status = s;
                 if (s == wgpu::CreatePipelineAsyncStatus::Success) state->render = std::move(pl);
@@ -6944,9 +6958,11 @@ struct NativeExecutor::Impl {
 
     void create_compute_async(const wgpu::ComputePipelineDescriptor& cd, ComputePipelineEntry* e) {
         auto state = std::make_shared<PendingPipe>();
+        g_compile_pending.fetch_add(1, std::memory_order_relaxed);
         e->future = device.CreateComputePipelineAsync(
             &cd, wgpu::CallbackMode::AllowProcessEvents,
             [state](wgpu::CreatePipelineAsyncStatus s, wgpu::ComputePipeline pl, wgpu::StringView msg) {
+                g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
                 state->done = true;
                 state->status = s;
                 if (s == wgpu::CreatePipelineAsyncStatus::Success) state->compute = std::move(pl);
@@ -13151,6 +13167,7 @@ std::unique_ptr<NativeExecutor> NativeExecutor::create(const ExecutorOptions& op
     if (!status) status = &local_status;
     if (!error) error = &local_error;
     auto impl = std::make_unique<Impl>();
+    g_compile_pending.store(0, std::memory_order_relaxed);
     impl->options = options;
     impl->journal_init_budget();
     {
@@ -14048,5 +14065,7 @@ bool NativeExecutor::read_buffer(uint32_t id, uint64_t offset, uint64_t size, st
     staging.Unmap();
     return true;
 }
+
+bool compile_idle() noexcept { return g_compile_pending.load(std::memory_order_relaxed) <= 0; }
 
 }  // namespace playgta6::gpu::native_exec

@@ -233,6 +233,11 @@ struct PipelineLayoutDesc {
     // Reflection `address_sources` of the RT stage (rt_residency.h): which root params / constants hold
     // guest addresses; the bridge plans residency from them before each dispatch.
     std::vector<rt_residency::AddressSource> rt_address_sources;
+    // Warm-list replay only (interning ignores them): the layout is the G66 mesh extension of the
+    // pipeline layout `groups` describes (mesh_layout(base, mesh_visibility, mesh_binding_type)).
+    bool mesh = false;
+    uint32_t mesh_visibility = 0;
+    uint8_t mesh_binding_type = 0;
 };
 
 // =====================================================================================================
@@ -710,6 +715,10 @@ private:
         bool emitted_by_prewarm = false;
         bool rt_arena = false;  // group 3 is the runtime's arena group (rt_arena bindings 16-21)
         std::vector<rt_residency::AddressSource> rt_address_sources;
+        // G66 mesh layout (mesh_layout()): the layout it extends and the output group's visibility << 8 |
+        // binding type, so a warm-list entry can rebuild it from the base.
+        const PipelineLayoutRecord* mesh_base = nullptr;
+        uint32_t mesh_spec = 0;
     };
 
     // Zero-alloc deterministic POD keys for hot-path hash maps (G81).
