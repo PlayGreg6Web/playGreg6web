@@ -142,7 +142,7 @@ impl FunctionLifter<'_> {
             let pre_fs_base = self.known.fs_base.clone();
             let pre_gs_base = self.known.gs_base.clone();
             let pre_sign_ext_rdx = self.known.sign_ext_rdx.clone();
-            let pre_ymmh_zeroed = self.ymmh_zeroed;
+            let pre_ymmh_zeroed = self.known.ymmh_zeroed;
             let pre_entry_facts = self.block_entry_facts;
             self.guest_call(&format!(
                 "call void @{}(ptr %state)",
@@ -180,7 +180,7 @@ impl FunctionLifter<'_> {
                     self.known.sign_ext_rdx = pre_sign_ext_rdx;
                 }
                 let written_ymmh = ((in_state >> flag_liveness::YMMH_STATE_SHIFT) & 0xFFFF) as u16;
-                self.ymmh_zeroed = pre_ymmh_zeroed & !written_ymmh;
+                self.known.ymmh_zeroed = pre_ymmh_zeroed & !written_ymmh;
             }
         } else {
             // The target is read before the return address is pushed (`call [rsp+8]`).

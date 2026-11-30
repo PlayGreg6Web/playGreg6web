@@ -24,6 +24,10 @@ pub(super) struct SsaInfo {
     mask_from: Option<(String, u32)>,
     /// `and i<bits> <src>, const_mask` (exact bitwise mask against a constant).
     and_const: Option<(String, u64, u32)>,
+    /// `or i<bits> <src>, const_mask` (exact bitwise OR with a constant).
+    or_const: Option<(String, u64, u32)>,
+    /// `xor i<bits> <src>, const_mask` (exact bitwise XOR with a constant).
+    xor_const: Option<(String, u64, u32)>,
     /// `shl`/`lshr`/`ashr i<bits> <src>, const_amt` (`const_amt < bits`).
     shift_const: Option<(&'static str, String, u32, u32)>,
     /// `bitcast <from_ty> <src> to <to_ty>`.
@@ -41,10 +45,30 @@ impl SsaInfo {
             trunc_from: None,
             mask_from: None,
             and_const: None,
+            or_const: None,
+            xor_const: None,
             shift_const: None,
             bitcast_from: None,
             affine: None,
         }
+    }
+}
+
+/// Smallest bitmask `(1 << k) - 1` covering `max_val` (`0 -> 0`, `1 -> 1`, `5 -> 7`).
+fn upper_bound_mask(max_val: u64) -> u64 {
+    if max_val == 0 {
+        0
+    } else {
+        u64::MAX >> max_val.leading_zeros()
+    }
+}
+
+/// Bitmask with the low `tz` bits cleared (`tz >= 64` -> `0`).
+fn low_zeros_mask(tz: u32) -> u64 {
+    if tz >= 64 {
+        0
+    } else {
+        !((1u64 << tz) - 1)
     }
 }
 
@@ -333,6 +357,19 @@ impl FunctionLifter<'_> {
                         if a == b {
                             return Some(a.to_string());
                         }
+                        if let Some(c2) = cb
+                            && let Some((inner, c1, ob)) =
+                                self.ssa_info(a).and_then(|i| i.or_const.clone())
+                            && ob == bits
+                        {
+                            if (c1 & c2) == c2 {
+                                return Some(a.to_string());
+                            }
+                            return Some(self.val(&format!(
+                                "or i{bits} {inner}, {}",
+                                format_const(c1 | c2, bits)
+                            )));
+                        }
                         None
                     }
                     "xor" => {
@@ -347,6 +384,16 @@ impl FunctionLifter<'_> {
                         }
                         if a == b {
                             return Some(format_const(0, bits));
+                        }
+                        if let Some(c2) = cb
+                            && let Some((inner, c1, xb)) =
+                                self.ssa_info(a).and_then(|i| i.xor_const.clone())
+                            && xb == bits
+                        {
+                            return Some(self.val(&format!(
+                                "xor i{bits} {inner}, {}",
+                                format_const(c1 ^ c2, bits)
+                            )));
                         }
                         None
                     }
@@ -479,6 +526,13 @@ impl FunctionLifter<'_> {
                                 );
                             }
                         }
+                        if let Some((inner, inner_bits, trunc_dst)) = info.trunc_from
+                            && trunc_dst == src_bits
+                        {
+                            return Some(
+                                self.val(&format!("trunc i{inner_bits} {inner} to i{dst_bits}")),
+                            );
+                        }
                         if let Some((inner, low_bits)) = info.mask_from
                             && low_bits >= dst_bits
                         {
@@ -497,6 +551,39 @@ impl FunctionLifter<'_> {
                         {
                             return Some(inner);
                         }
+                        if let Some((inner, inner_bits, ext_dst)) = info.zext_from
+                            && ext_dst == src_bits
+                        {
+                            return Some(
+                                self.val(&format!("zext i{inner_bits} {inner} to i{dst_bits}")),
+                            );
+                        }
+                        None
+                    }
+                    "sext" => {
+                        if src_bits > 1
+                            && (self.nonzero_bits(src, src_bits) & (1u64 << (src_bits - 1))) == 0
+                        {
+                            return Some(
+                                self.val(&format!("zext i{src_bits} {src} to i{dst_bits}")),
+                            );
+                        }
+                        let info = self.ssa_info(src)?.clone();
+                        if let Some((inner, inner_bits, ext_dst)) = info.sext_from
+                            && ext_dst == src_bits
+                        {
+                            return Some(
+                                self.val(&format!("sext i{inner_bits} {inner} to i{dst_bits}")),
+                            );
+                        }
+                        if let Some((inner, inner_bits, ext_dst)) = info.zext_from
+                            && ext_dst == src_bits
+                            && inner_bits < src_bits
+                        {
+                            return Some(
+                                self.val(&format!("zext i{inner_bits} {inner} to i{dst_bits}")),
+                            );
+                        }
                         None
                     }
                     _ => None,
@@ -508,12 +595,14 @@ impl FunctionLifter<'_> {
                 if from_ty == to_ty {
                     return Some(src.to_string());
                 }
-                if let Some(info) = self.ssa_info(src)
-                    && let Some((inner, orig_ty, cur_ty)) = &info.bitcast_from
+                if let Some((inner, orig_ty, cur_ty)) =
+                    self.ssa_info(src).and_then(|i| i.bitcast_from.clone())
                     && cur_ty == from_ty
-                    && orig_ty == to_ty
                 {
-                    return Some(inner.clone());
+                    if orig_ty == to_ty {
+                        return Some(inner);
+                    }
+                    return Some(self.val(&format!("bitcast {orig_ty} {inner} to {to_ty}")));
                 }
                 None
             }
@@ -552,6 +641,19 @@ impl FunctionLifter<'_> {
                         _ => return None,
                     };
                     return Some(if res { "true" } else { "false" }.to_string());
+                }
+                if bits == 1 {
+                    match (pred, ca, cb) {
+                        ("eq", None, Some(1)) | ("ne", None, Some(0)) => return Some(a.to_string()),
+                        ("eq", Some(1), None) | ("ne", Some(0), None) => return Some(b.to_string()),
+                        ("eq", None, Some(0)) | ("ne", None, Some(1)) => {
+                            return Some(self.val(&format!("xor i1 {a}, true")));
+                        }
+                        ("eq", Some(0), None) | ("ne", Some(1), None) => {
+                            return Some(self.val(&format!("xor i1 {b}, true")));
+                        }
+                        _ => {}
+                    }
                 }
                 let nz_a = self.nonzero_bits(a, bits);
                 let nz_b = self.nonzero_bits(b, bits);
@@ -612,6 +714,24 @@ impl FunctionLifter<'_> {
                 }
                 None
             }
+            "fcmp" => {
+                let (pred, after_pred) = rest.split_once(' ')?;
+                let (ty_s, ops) = after_pred.split_once(' ')?;
+                if !matches!(ty_s, "float" | "double") {
+                    return None;
+                }
+                let (a, b) = ops.split_once(", ")?;
+                if a.contains(' ') || b.contains(' ') || a != b {
+                    return None;
+                }
+                match pred {
+                    "false" | "olt" | "ogt" | "one" => Some("false".to_string()),
+                    "true" | "ueq" | "uge" | "ule" => Some("true".to_string()),
+                    "oeq" | "oge" | "ole" => Some(self.val_emit(&format!("fcmp ord {ty_s} {a}, {a}"))),
+                    "ult" | "ugt" | "une" => Some(self.val_emit(&format!("fcmp uno {ty_s} {a}, {a}"))),
+                    _ => None,
+                }
+            }
             "select" => {
                 let rest = rest.strip_prefix("i1 ")?;
                 let (cond, branches) = rest.split_once(", ")?;
@@ -622,11 +742,37 @@ impl FunctionLifter<'_> {
                     return None;
                 }
                 match cond {
-                    "true" => Some(a.to_string()),
-                    "false" => Some(b.to_string()),
-                    _ if a == b => Some(a.to_string()),
-                    _ => None,
+                    "true" => return Some(a.to_string()),
+                    "false" => return Some(b.to_string()),
+                    _ if a == b => return Some(a.to_string()),
+                    _ => {}
                 }
+                if let Some((inner, 1, 1)) =
+                    self.ssa_info(cond).and_then(|i| i.xor_const.clone())
+                {
+                    return Some(self.val(&format!("select i1 {inner}, {ty_l} {b}, {ty_r} {a}")));
+                }
+                if ty_l == "i1" {
+                    match (a, b) {
+                        ("true", "false") => return Some(cond.to_string()),
+                        ("false", "true") => return Some(self.val(&format!("xor i1 {cond}, true"))),
+                        ("true", _) => return Some(self.val(&format!("or i1 {cond}, {b}"))),
+                        (_, "false") => return Some(self.val(&format!("and i1 {cond}, {a}"))),
+                        _ => {}
+                    }
+                } else if let Some(bits) = parse_int_ty(ty_l)
+                    && bits > 1
+                    && parse_const(b, bits) == Some(0)
+                {
+                    let ca = parse_const(a, bits);
+                    if ca == Some(1) {
+                        return Some(self.val(&format!("zext i1 {cond} to {ty_l}")));
+                    }
+                    if ca == Some(mask(bits)) {
+                        return Some(self.val(&format!("sext i1 {cond} to {ty_l}")));
+                    }
+                }
+                None
             }
             _ => None,
         }
@@ -638,7 +784,8 @@ impl FunctionLifter<'_> {
             return info;
         };
         match op {
-            "add" | "sub" | "and" | "or" | "xor" | "shl" | "lshr" | "ashr" => {
+            "add" | "sub" | "mul" | "udiv" | "urem" | "and" | "or" | "xor" | "shl" | "lshr"
+            | "ashr" => {
                 let Some((ty_s, ops)) = rest.split_once(' ') else {
                     return info;
                 };
@@ -653,7 +800,16 @@ impl FunctionLifter<'_> {
                 let nz_b = self.nonzero_bits(b, bits);
                 match op {
                     "add" => {
-                        info.nonzero_bits = m;
+                        let tz = nz_a.trailing_zeros().min(nz_b.trailing_zeros());
+                        info.nonzero_bits = if (nz_a & nz_b) == 0 {
+                            (nz_a | nz_b) & m
+                        } else if let Some(sum) = nz_a.checked_add(nz_b)
+                            && sum <= m
+                        {
+                            (upper_bound_mask(sum) & low_zeros_mask(tz)) & m
+                        } else {
+                            low_zeros_mask(tz) & m
+                        };
                         if bits == 64 {
                             if let (None, Some(d)) = (parse_const(a, 64), parse_const(b, 64))
                                 && a.starts_with('%')
@@ -669,7 +825,8 @@ impl FunctionLifter<'_> {
                         }
                     }
                     "sub" => {
-                        info.nonzero_bits = m;
+                        let tz = nz_a.trailing_zeros().min(nz_b.trailing_zeros());
+                        info.nonzero_bits = low_zeros_mask(tz) & m;
                         if bits == 64
                             && let (None, Some(d)) = (parse_const(a, 64), parse_const(b, 64))
                             && a.starts_with('%')
@@ -677,6 +834,32 @@ impl FunctionLifter<'_> {
                             let (root, off) = self.affine_root(a);
                             info.affine = Some((root, off.wrapping_sub(d as i64)));
                         }
+                    }
+                    "mul" => {
+                        let tz = nz_a
+                            .trailing_zeros()
+                            .saturating_add(nz_b.trailing_zeros())
+                            .min(64);
+                        let prod = u128::from(nz_a) * u128::from(nz_b);
+                        info.nonzero_bits = if prod <= u128::from(m) {
+                            (upper_bound_mask(prod as u64) & low_zeros_mask(tz)) & m
+                        } else {
+                            low_zeros_mask(tz) & m
+                        };
+                    }
+                    "udiv" => {
+                        let max_q = match parse_const(b, bits) {
+                            Some(c) if c != 0 => nz_a / c,
+                            _ => nz_a,
+                        };
+                        info.nonzero_bits = upper_bound_mask(max_q) & m;
+                    }
+                    "urem" => {
+                        let max_r = match parse_const(b, bits) {
+                            Some(c) if c != 0 => nz_a.min(c - 1),
+                            _ => nz_a,
+                        };
+                        info.nonzero_bits = upper_bound_mask(max_r) & m;
                     }
                     "and" => {
                         info.nonzero_bits = (nz_a & nz_b) & m;
@@ -696,8 +879,29 @@ impl FunctionLifter<'_> {
                             }
                         }
                     }
-                    "or" | "xor" => {
+                    "or" => {
                         info.nonzero_bits = (nz_a | nz_b) & m;
+                        if let Some(cb) = parse_const(b, bits)
+                            && a.starts_with('%')
+                        {
+                            info.or_const = Some((a.to_string(), cb, bits));
+                        } else if let Some(ca) = parse_const(a, bits)
+                            && b.starts_with('%')
+                        {
+                            info.or_const = Some((b.to_string(), ca, bits));
+                        }
+                    }
+                    "xor" => {
+                        info.nonzero_bits = (nz_a | nz_b) & m;
+                        if let Some(cb) = parse_const(b, bits)
+                            && a.starts_with('%')
+                        {
+                            info.xor_const = Some((a.to_string(), cb, bits));
+                        } else if let Some(ca) = parse_const(a, bits)
+                            && b.starts_with('%')
+                        {
+                            info.xor_const = Some((b.to_string(), ca, bits));
+                        }
                     }
                     "shl" => {
                         if let Some(amt) = parse_const(b, bits)
@@ -822,12 +1026,24 @@ impl FunctionLifter<'_> {
             "call" => {
                 if let Some((ty_s, callee)) = rest.split_once(' ')
                     && let Some(bits) = parse_int_ty(ty_s)
-                    && (callee.starts_with("@llvm.cttz.")
-                        || callee.starts_with("@llvm.ctlz.")
-                        || callee.starts_with("@llvm.ctpop."))
                 {
-                    // Result is in `0..=bits` (power-of-two width: 8->0xF, 16->0x1F, 32->0x3F, 64->0x7F).
-                    info.nonzero_bits = ((u64::from(bits) << 1) - 1) & mask(bits);
+                    if callee.starts_with("@llvm.cttz.")
+                        || callee.starts_with("@llvm.ctlz.")
+                        || callee.starts_with("@llvm.ctpop.")
+                    {
+                        // Result is in `0..=bits` (power-of-two width: 8->0xF, 16->0x1F, 32->0x3F, 64->0x7F).
+                        info.nonzero_bits = ((u64::from(bits) << 1) - 1) & mask(bits);
+                    } else if callee.starts_with("@llvm.wasm.bitmask.v16i8(") {
+                        info.nonzero_bits = 0xFFFF;
+                    } else if callee.starts_with("@llvm.wasm.bitmask.v8i16(") {
+                        info.nonzero_bits = 0xFF;
+                    } else if callee.starts_with("@llvm.wasm.bitmask.v4i32(") {
+                        info.nonzero_bits = 0xF;
+                    } else if callee.starts_with("@llvm.wasm.bitmask.v2i64(") {
+                        info.nonzero_bits = 0x3;
+                    } else if callee.starts_with("@llvm.wasm.anytrue.") {
+                        info.nonzero_bits = 1;
+                    }
                 }
             }
             _ => {}
@@ -848,7 +1064,6 @@ impl FunctionLifter<'_> {
         self.block_entry_facts = [GprFact::Bottom; 16];
         self.clear_window_cache();
         self.mem_cache.clear();
-        self.ymmh_zeroed = 0;
         self.current_block.clear();
         self.current_block.push_str(label);
         let _ = writeln!(self.body, "{label}:");

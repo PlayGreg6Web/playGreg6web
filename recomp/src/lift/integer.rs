@@ -74,7 +74,7 @@ i32 -483350502, i32 291187481, i32 34330861, i32 -262120466, i32 615137029, i32 
 i32 1776939221, i32 -1685949482, i32 -1999470558, i32 2058945313, i32 -1368168502, i32 1545135305, i32 1330124605, i32 -1121741762, \
 i32 -210866315, i32 17165430, i32 307568514, i32 -532767615, i32 888469610, i32 -962626711, i32 -707819363, i32 665062302, \
 i32 2042050490, i32 -1948470087, i32 -1735637171, i32 1793573966, i32 -1104306011, i32 1279665062, i32 1595330642, i32 -1384295599], align 4
-define internal i32 @__playgta6_crc32c_u8(i32 %crc, i8 %byte) unnamed_addr #0 {
+define internal i32 @__playgta6_crc32c_u8(i32 %crc, i8 %byte) unnamed_addr nounwind readonly willreturn #0 {
 entry:
   %b = zext i8 %byte to i32
   %x = xor i32 %crc, %b
@@ -137,7 +137,7 @@ pub(in crate::lift) fn crc32c_wide_ir() -> String {
     }
     out.push_str(
         "\
-define internal i32 @__playgta6_crc32c_u16(i32 %crc, i16 %word) unnamed_addr #0 {
+define internal i32 @__playgta6_crc32c_u16(i32 %crc, i16 %word) unnamed_addr nounwind readonly willreturn #0 {
 entry:
   %w = zext i16 %word to i32
   %x = xor i32 %crc, %w
@@ -155,7 +155,7 @@ entry:
   %r = xor i32 %r0, %t1
   ret i32 %r
 }
-define internal i32 @__playgta6_crc32c_u32(i32 %crc, i32 %dword) unnamed_addr #0 {
+define internal i32 @__playgta6_crc32c_u32(i32 %crc, i32 %dword) unnamed_addr nounwind readonly willreturn #0 {
 entry:
   %x = xor i32 %crc, %dword
   %i0 = and i32 %x, 255
@@ -237,6 +237,7 @@ impl FunctionLifter<'_> {
                     }
                 };
                 self.set_flag(Flag::Cf, &v);
+                self.known.flag_source = Some(FlagSource::CarryBit { cf: v });
                 Ok(())
             }
             M::Cld | M::Std => {
@@ -358,6 +359,7 @@ impl FunctionLifter<'_> {
         let rsp = self.load_gpr(RSP)?;
         let v = self.load_mem(&rsp, 64);
         let new_rsp = self.val(&format!("add i64 {rsp}, 8"));
+        self.propagate_stack_offset(&rsp, &new_rsp, 8);
         self.store_gpr(RSP, &new_rsp)?;
         for (flag, bit) in RFLAGS_BITS {
             let b = self.extract_bit(&v, 64, bit);
@@ -423,6 +425,7 @@ impl FunctionLifter<'_> {
         self.push(&rbp, 64)?;
         let frame = self.load_gpr(RSP)?;
         let new_rsp = self.val(&format!("sub i64 {frame}, {size}"));
+        self.propagate_stack_offset(&frame, &new_rsp, -(size as i64));
         self.store_gpr(RBP, &frame)?;
         self.store_gpr(RSP, &new_rsp)
     }

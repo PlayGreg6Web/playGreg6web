@@ -55,6 +55,31 @@ impl FunctionLifter<'_> {
             M::Fnclex | M::Fclex | M::Fninit | M::Finit | M::Wait | M::Fnop => {}
             M::Mov => {
                 let bits = self.op_bits(ins, 0)?;
+                if ins.op_kind(0) == OpKind::Register && ins.op_kind(1) == OpKind::Register {
+                    let r0 = ins.op_register(0);
+                    let r1 = ins.op_register(1);
+                    if r0 == r1 {
+                        // 64/16/8-bit `mov r, r` is a pure no-op; 32-bit `mov r32, r32` is a no-op
+                        // when the upper 32 bits are already known zero.
+                        if bits != 32 {
+                            return Ok(());
+                        }
+                        if let Ok(RegRef::Low(idx, 32)) = reg_ref(r0) {
+                            let full = self.load_gpr(idx)?;
+                            if (self.nonzero_bits(&full, 64) >> 32) == 0 {
+                                return Ok(());
+                            }
+                        }
+                    } else if bits == 32
+                        && let (Ok(RegRef::Low(dst_idx, 32)), Ok(RegRef::Low(src_idx, 32))) =
+                            (reg_ref(r0), reg_ref(r1))
+                    {
+                        let full = self.load_gpr(src_idx)?;
+                        if (self.nonzero_bits(&full, 64) >> 32) == 0 {
+                            return self.store_gpr(dst_idx, &full);
+                        }
+                    }
+                }
                 let v = self.read_op(ins, 1, bits)?;
                 self.write_op(ins, 0, &v, bits)?;
             }
@@ -137,6 +162,22 @@ impl FunctionLifter<'_> {
             }
             M::Xchg => {
                 let bits = self.op_bits(ins, 0)?;
+                if ins.op_kind(0) == OpKind::Register
+                    && ins.op_kind(1) == OpKind::Register
+                    && ins.op_register(0) == ins.op_register(1)
+                {
+                    if bits != 32 {
+                        return Ok(());
+                    }
+                    if let Ok(RegRef::Low(idx, 32)) = reg_ref(ins.op_register(0)) {
+                        let full = self.load_gpr(idx)?;
+                        if (self.nonzero_bits(&full, 64) >> 32) == 0 {
+                            return Ok(());
+                        }
+                    }
+                    let v = self.read_op(ins, 0, 32)?;
+                    return self.write_op(ins, 0, &v, 32);
+                }
                 let a = self.read_op(ins, 0, bits)?;
                 let b = self.read_op(ins, 1, bits)?;
                 self.write_op(ins, 0, &b, bits)?;
@@ -240,6 +281,9 @@ impl FunctionLifter<'_> {
                             return unsupported("cmov destination");
                         };
                         let old64 = self.load_gpr(dst_idx)?;
+                        if (self.nonzero_bits(&old64, 64) >> 32) == 0 {
+                            return Ok(());
+                        }
                         let wide = if let Some(c) = memory_access::const_addr(&old64) {
                             imm(c & mask(32), 64)
                         } else {
@@ -269,7 +313,9 @@ impl FunctionLifter<'_> {
                         _ => self.val(&format!("select i1 {c}, i64 {src64}, i64 {old64}")),
                     };
                     // A 32-bit cmov zero-extends the destination even when the condition is false.
-                    let wide = if let Some(v) = memory_access::const_addr(&sel) {
+                    let wide = if (self.nonzero_bits(&sel, 64) >> 32) == 0 {
+                        sel
+                    } else if let Some(v) = memory_access::const_addr(&sel) {
                         imm(v & mask(32), 64)
                     } else {
                         self.val(&format!("and i64 {sel}, 4294967295"))
@@ -279,10 +325,16 @@ impl FunctionLifter<'_> {
                     let src = self.read_op(ins, 1, bits)?;
                     let old = self.read_op(ins, 0, bits)?;
                     let v = match c.as_str() {
-                        "true" => src,
-                        "false" => old,
-                        _ if src == old => old,
-                        _ => self.val(&format!("select i1 {c}, i{bits} {src}, i{bits} {old}")),
+                        "true" => src.clone(),
+                        "false" => old.clone(),
+                        _ if src == old => old.clone(),
+                        _ => {
+                            let s = self.val(&format!("select i1 {c}, i{bits} {src}, i{bits} {old}"));
+                            if bits == 64 {
+                                self.propagate_stack_join(&src, &old, &s);
+                            }
+                            s
+                        }
                     };
                     // A 32-bit cmov zero-extends the destination even when the condition is false.
                     self.write_op(ins, 0, &v, bits)?;
@@ -315,6 +367,7 @@ impl FunctionLifter<'_> {
                 let rsp = self.load_gpr(RSP)?;
                 let v = self.load_mem(&rsp, bits);
                 let new_rsp = self.val(&format!("add i64 {rsp}, {}", bits / 8));
+                self.propagate_stack_offset(&rsp, &new_rsp, i64::from(bits / 8));
                 self.store_gpr(RSP, &new_rsp)?;
                 // The destination is written (and a memory destination addressed) after the
                 // increment, so `pop rsp` and `pop [rsp+8]` behave like on hardware.
@@ -327,6 +380,7 @@ impl FunctionLifter<'_> {
                 let rbp = self.load_gpr(RBP)?;
                 let saved = self.load_mem(&rbp, 64);
                 let new_rsp = self.val(&format!("add i64 {rbp}, 8"));
+                self.propagate_stack_offset(&rbp, &new_rsp, 8);
                 self.store_gpr(RSP, &new_rsp)?;
                 self.store_gpr(RBP, &saved)?;
             }

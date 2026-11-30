@@ -153,6 +153,17 @@ fn keeps_memory(line: &str) -> bool {
         "@llvm.wasm.bitselect.",
         "@llvm.wasm.q15mulr.",
         "@llvm.wasm.anytrue.",
+        "@__playgta6_umul128(",
+        "@__playgta6_pdep(",
+        "@__playgta6_pext(",
+        "@__playgta6_crc32c_u8(",
+        "@__playgta6_crc32c_u16(",
+        "@__playgta6_crc32c_u32(",
+        "@__playgta6_clmul(",
+        "@__playgta6_fma_f64(",
+        "@__playgta6_aes_sub_bytes(",
+        "@__playgta6_aes_inv_sub_bytes(",
+        "@__playgta6_pcmpstr(",
     ];
     let Some(code) = line.strip_prefix("  ") else {
         return false;
@@ -882,6 +893,23 @@ impl FunctionLifter<'_> {
         !ty.is_empty() && ty != "ptr" && !ty.starts_with('{') && !ty.starts_with('[')
     }
 
+    /// Relative byte offset `sub_addr - base_addr` when both addresses are constants or share the
+    /// same canonical affine base SSA value.
+    fn relative_offset(&self, base_addr: &str, sub_addr: &str) -> Option<u64> {
+        if base_addr == sub_addr {
+            return Some(0);
+        }
+        match (const_addr(base_addr), const_addr(sub_addr)) {
+            (Some(c1), Some(c2)) => Some(c2.wrapping_sub(c1)),
+            (None, None) => {
+                let (b1, o1) = self.affine_root(base_addr);
+                let (b2, o2) = self.affine_root(sub_addr);
+                (b1 == b2).then(|| (o2 as u64).wrapping_sub(o1 as u64))
+            }
+            _ => None,
+        }
+    }
+
     /// Loads `ty` (`bytes` wide, `align 1`) from guest address `addr`.
     pub(super) fn guest_load(&mut self, addr: &str, ty: &str, bytes: u64) -> String {
         self.prune_mem_cache();
@@ -906,20 +934,94 @@ impl FunctionLifter<'_> {
             }
             return self.val(&format!("bitcast {src_ty} {src_val} to {ty}"));
         }
-        // Little-endian narrow scalar integer prefix match from a wider cached access at `addr`.
-        if let Some(dst_bits) = Self::scalar_int_bits(ty)
-            && let Some((src_ty, src_val)) = self
-                .mem_cache
-                .iter()
-                .rev()
-                .find_map(|e| {
-                    (e.addr == addr
-                        && e.bytes > bytes
-                        && Self::scalar_int_bits(&e.ty).is_some_and(|sb| sb > dst_bits))
-                    .then(|| (e.ty.clone(), e.value.clone()))
-                })
-        {
-            return self.val(&format!("trunc {src_ty} {src_val} to {ty}"));
+        // Sub-element little-endian forwarding from any wider cached access covering
+        // `[addr, addr + bytes)` at a statically known byte offset `delta`.
+        let sub_match = self.mem_cache.iter().rev().find_map(|e| {
+            if e.bytes <= bytes {
+                return None;
+            }
+            let delta = self.relative_offset(&e.addr, addr)?;
+            if delta >= e.bytes || !delta.checked_add(bytes).is_some_and(|end| end <= e.bytes) {
+                return None;
+            }
+            // 1. Wider scalar integer -> narrower scalar integer or 32-bit float at any byte offset.
+            if let Some(sb) = Self::scalar_int_bits(&e.ty) {
+                let db = Self::scalar_int_bits(ty).or_else(|| (ty == "float").then_some(32));
+                if let Some(db) = db
+                    && sb > db
+                {
+                    return Some((0u8, e.ty.clone(), e.value.clone(), delta, sb, db));
+                }
+            }
+            // 2. 16-byte SIMD vector -> aligned scalar lane (`i8`/`i16`/`i32`/`i64`/`float`/`double`).
+            if e.bytes == 16
+                && e.ty.starts_with('<')
+                && matches!(ty, "i8" | "i16" | "i32" | "i64" | "float" | "double")
+                && delta % bytes == 0
+            {
+                return Some((1u8, e.ty.clone(), e.value.clone(), delta, 0, 0));
+            }
+            // 3. 32-byte AVX `<4 x i64>` -> 16-byte half at offset 0 or 16.
+            if e.bytes == 32
+                && e.ty == "<4 x i64>"
+                && bytes == 16
+                && (delta == 0 || delta == 16)
+                && Self::is_bitcastable_val_ty(ty)
+            {
+                return Some((2u8, e.ty.clone(), e.value.clone(), delta, 0, 0));
+            }
+            None
+        });
+        if let Some((kind, src_ty, src_val, delta, _sb, db)) = sub_match {
+            match kind {
+                0 => {
+                    let shifted = if delta == 0 {
+                        src_val
+                    } else {
+                        self.val(&format!("lshr {src_ty} {src_val}, {}", delta * 8))
+                    };
+                    let narrow = self.val(&format!("trunc {src_ty} {shifted} to i{db}"));
+                    if ty == "float" {
+                        return self.val(&format!("bitcast i32 {narrow} to float"));
+                    }
+                    return narrow;
+                }
+                1 => {
+                    if src_val == "zeroinitializer" {
+                        return if matches!(ty, "float" | "double") {
+                            "0.0".to_string()
+                        } else {
+                            "0".to_string()
+                        };
+                    }
+                    let lanes = 16 / bytes;
+                    let lane_idx = delta / bytes;
+                    let vec_ty = format!("<{lanes} x {ty}>");
+                    let vec = if src_ty == vec_ty {
+                        src_val
+                    } else {
+                        self.val(&format!("bitcast {src_ty} {src_val} to {vec_ty}"))
+                    };
+                    return self.val(&format!("extractelement {vec_ty} {vec}, i32 {lane_idx}"));
+                }
+                _ => {
+                    if src_val == "zeroinitializer" && ty.starts_with('<') {
+                        return "zeroinitializer".to_string();
+                    }
+                    let mask = if delta == 0 {
+                        "<i32 0, i32 1>"
+                    } else {
+                        "<i32 2, i32 3>"
+                    };
+                    let half = self.val(&format!(
+                        "shufflevector <4 x i64> {src_val}, <4 x i64> poison, <2 x i32> {mask}"
+                    ));
+                    if ty == "<2 x i64>" {
+                        return half;
+                    }
+                    return self.val(&format!("bitcast <2 x i64> {half} to {ty}"));
+                }
+            }
         }
         let value = self
             .guest_access(addr, bytes, Access::Load { ty })
@@ -1786,6 +1888,50 @@ impl FunctionLifter<'_> {
         }
     }
 
+    /// Propagates bounded stack-pointer provenance across power-of-two downward alignment
+    /// `derived = base & align_mask` (`align_mask = -(1 << k)`, `1 <= k <= 12`, slack <= 4 KiB).
+    pub(super) fn propagate_stack_align(&mut self, base: &str, derived: &str, align_mask: u64) {
+        if self.stack_flat().is_none() || !derived.starts_with('%') {
+            return;
+        }
+        let slack = (!align_mask) as i64;
+        if !(slack > 0 && slack <= 4095 && ((slack as u64) & (slack as u64 + 1)) == 0) {
+            return;
+        }
+        let bound = match self.stack_values.get(base).copied() {
+            Some(StackDisp::Exact(d)) => d.abs().checked_add(slack),
+            Some(StackDisp::Bounded(b)) => b.checked_add(slack),
+            None => None,
+        };
+        if let Some(total) = bound
+            && total <= STACK_FRAME_MAX_DISP
+        {
+            self.stack_values
+                .insert(derived.to_string(), StackDisp::Bounded(total));
+        }
+    }
+
+    /// Propagates bounded stack-pointer provenance across a conditional select (`cmovcc`) when
+    /// both arms are stack-pointer-relative.
+    pub(super) fn propagate_stack_join(&mut self, a: &str, b: &str, derived: &str) {
+        if self.stack_flat().is_none() || !derived.starts_with('%') {
+            return;
+        }
+        let bound_of = |v: &str| -> Option<i64> {
+            match self.stack_values.get(v).copied()? {
+                StackDisp::Exact(d) => d.checked_abs(),
+                StackDisp::Bounded(b) => Some(b),
+            }
+        };
+        if let (Some(ba), Some(bb)) = (bound_of(a), bound_of(b)) {
+            let max_abs = ba.max(bb);
+            if max_abs <= STACK_FRAME_MAX_DISP {
+                self.stack_values
+                    .insert(derived.to_string(), StackDisp::Bounded(max_abs));
+            }
+        }
+    }
+
     /// R58/R63/R64: lifts a coalesced multi-base window burst (`insns = body[burst.start..=burst.end]`,
     /// up to [`MAX_BURST_BASES`] unmodified base GPRs) under `WindowCheck::Branch` with a single
     /// range/page check per active base for its span `[reg + min_d, reg + max_end)`:
@@ -1881,7 +2027,7 @@ impl FunctionLifter<'_> {
             }
             let entry_known = self.known.clone();
             let entry_facts = self.block_entry_facts;
-            let entry_ymmh_zeroed = self.ymmh_zeroed;
+            let entry_ymmh_zeroed = self.known.ymmh_zeroed;
             self.support.insert(Support::Memory(Decl::WindowTable));
             let flat_base = self.flat_base_val(w.flat);
             let fast = self.new_label("gbf");
@@ -1953,7 +2099,7 @@ impl FunctionLifter<'_> {
             // for every active base.
             self.known = entry_known.clone();
             self.block_entry_facts = entry_facts;
-            self.ymmh_zeroed = entry_ymmh_zeroed;
+            self.known.ymmh_zeroed = entry_ymmh_zeroed;
             self.clear_window_cache();
             let mut fast_override_bases = Vec::with_capacity(active_bases.len());
             for (idx, &b) in active_bases.iter().enumerate() {
@@ -1981,7 +2127,7 @@ impl FunctionLifter<'_> {
             }
             let fast_known = self.known.clone();
             let fast_facts = self.block_entry_facts;
-            let fast_ymmh_zeroed = self.ymmh_zeroed;
+            let fast_ymmh_zeroed = self.known.ymmh_zeroed;
             let done_fast = self.burst_override.take();
             let mut marks: Vec<(String, String)> = Vec::new();
             if let Some(done) = done_fast {
@@ -2021,7 +2167,7 @@ impl FunctionLifter<'_> {
             self.start_internal_block(&slow);
             self.known = entry_known.clone();
             self.block_entry_facts = entry_facts;
-            self.ymmh_zeroed = entry_ymmh_zeroed;
+            self.known.ymmh_zeroed = entry_ymmh_zeroed;
             self.clear_window_cache();
             let slow_override_bases = active_bases
                 .iter()
@@ -2048,7 +2194,7 @@ impl FunctionLifter<'_> {
             }
             let slow_known = self.known.clone();
             let slow_facts = self.block_entry_facts;
-            let slow_ymmh_zeroed = self.ymmh_zeroed;
+            let slow_ymmh_zeroed = self.known.ymmh_zeroed;
             self.burst_override = None;
             self.emit(&format!("br label %{join}"));
 
@@ -2058,7 +2204,7 @@ impl FunctionLifter<'_> {
             self.start_block(&join);
             self.restore_unchanged_known(&entry_known, &fast_known, &slow_known);
             self.restore_unchanged_block_entry_facts(&entry_facts, &fast_facts, &slow_facts);
-            self.ymmh_zeroed = fast_ymmh_zeroed & slow_ymmh_zeroed;
+            self.known.ymmh_zeroed = fast_ymmh_zeroed & slow_ymmh_zeroed;
             Ok(())
         })();
 

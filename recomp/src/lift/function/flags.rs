@@ -125,6 +125,17 @@ pub(in crate::lift) enum FlagSource {
         b: String,
         scalar_ty: &'static str,
     },
+    /// `(v)ptest` (`sign == None`) and `vtestp{s,d}` (`sign == Some(I32|I64)`):
+    /// `ZF = (a & b) == 0`, `CF = (~a & b) == 0` (`CF = 1` when `same`), `OF=SF=AF=PF=0`.
+    /// All 16 x86 CCs fuse directly without storing dead flag allocas or negating `icmp`.
+    VecTest {
+        a_lo: String,
+        a_hi: Option<String>,
+        b_lo: String,
+        b_hi: Option<String>,
+        sign: Option<super::simd::Elem>,
+        same: bool,
+    },
 }
 
 impl FunctionLifter<'_> {
@@ -843,6 +854,60 @@ impl FunctionLifter<'_> {
                 C::np => Some(self.val(&format!("fcmp ord {scalar_ty} {a}, {b}"))),
                 C::None => None,
             },
+            FlagSource::VecTest {
+                a_lo,
+                a_hi,
+                b_lo,
+                b_hi,
+                sign,
+                same,
+            } => {
+                let a_hi_ref = a_hi.as_deref();
+                let b_hi_ref = b_hi.as_deref();
+                match cc {
+                    C::o | C::s | C::l | C::p => Some("false".to_string()),
+                    C::no | C::ns | C::ge | C::np => Some("true".to_string()),
+                    C::e | C::le => Some(self.vec_test_cond(
+                        &a_lo, a_hi_ref, &b_lo, b_hi_ref, sign, same, false, false,
+                    )),
+                    C::ne | C::g => Some(self.vec_test_cond(
+                        &a_lo, a_hi_ref, &b_lo, b_hi_ref, sign, same, false, true,
+                    )),
+                    C::b => Some(self.vec_test_cond(
+                        &a_lo, a_hi_ref, &b_lo, b_hi_ref, sign, same, true, false,
+                    )),
+                    C::ae => Some(self.vec_test_cond(
+                        &a_lo, a_hi_ref, &b_lo, b_hi_ref, sign, same, true, true,
+                    )),
+                    C::be => {
+                        if same {
+                            Some("true".to_string())
+                        } else {
+                            let cf = self.vec_test_cond(
+                                &a_lo, a_hi_ref, &b_lo, b_hi_ref, sign, false, true, false,
+                            );
+                            let zf = self.vec_test_cond(
+                                &a_lo, a_hi_ref, &b_lo, b_hi_ref, sign, false, false, false,
+                            );
+                            Some(self.or_i1(&cf, &zf))
+                        }
+                    }
+                    C::a => {
+                        if same {
+                            Some("false".to_string())
+                        } else {
+                            let ncf = self.vec_test_cond(
+                                &a_lo, a_hi_ref, &b_lo, b_hi_ref, sign, false, true, true,
+                            );
+                            let nzf = self.vec_test_cond(
+                                &a_lo, a_hi_ref, &b_lo, b_hi_ref, sign, false, false, true,
+                            );
+                            Some(self.val(&format!("and i1 {ncf}, {nzf}")))
+                        }
+                    }
+                    C::None => None,
+                }
+            }
         }
     }
 

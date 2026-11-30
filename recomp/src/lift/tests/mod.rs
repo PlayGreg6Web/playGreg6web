@@ -41,6 +41,7 @@ mod ir_simd;
 mod low_overhead_opts;
 mod memory_bench;
 mod memory_models;
+mod opt_wasm64_hotpaths_and_codesize;
 mod perf_wasm64_hotpaths;
 #[cfg(target_arch = "x86_64")]
 mod simd_diff;

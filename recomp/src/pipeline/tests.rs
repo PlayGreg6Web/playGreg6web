@@ -1942,15 +1942,16 @@ fn shard_lift_cache_reuses_unchanged_shards_with_identical_outputs() {
         "warm run"
     );
 
-    // One function changes: only its shard is lifted again, the rest stays byte-identical.
-    let changed = chain_fixture_changed(600, 300, 0xdead);
+    // One function changes (the leaf at the end of the chain, whose eax write is live): only its
+    // shard is lifted again, the rest stays byte-identical.
+    let changed = chain_fixture_changed(600, 599, 0xdead);
     let mut edit = options_for(&tmp.path().join("changed"), &changed);
     edit.out_dir = tmp.path().join("edit");
     edit.shard_size = 64;
     edit.lift_cache = Some(cache.clone());
     let (report, line) = run_cached(&edit);
     assert!(
-        line.contains(" 9/10 shards reused, 64 of 600 functions lifted"),
+        line.contains(" 9/10 shards reused, 24 of 600 functions lifted"),
         "{line}"
     );
     let before = read_tree(&plain.module_dir());
@@ -1962,7 +1963,7 @@ fn shard_lift_cache_reuses_unchanged_shards_with_identical_outputs() {
         .map(|s| &s.ll.path)
         .filter(|p| before.get(*p) != after.get(*p))
         .collect();
-    assert_eq!(differing, [&"lift/shard-00004.ll".to_string()]);
+    assert_eq!(differing, [&"lift/shard-00009.ll".to_string()]);
 
     // A damaged entry (IR shorter than recorded) is a miss, never a wrong shard.
     for item in fs::read_dir(&cache).expect("list cache") {

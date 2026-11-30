@@ -46,7 +46,8 @@ fn constant_32_bit_register_writes_fold_the_zero_extension() {
     });
     assert!(!ir.contains("zext i32 0 to i64"), "{ir}");
     assert!(!ir.contains("zext i32 -1 to i64"), "{ir}");
-    assert!(ir.contains("store i64 4294967295, ptr %rax"), "{ir}");
+    assert!(ir.contains("store i64 4294967295, ptr %state.gpr0,"), "{ir}");
+    assert!(ir.contains("store i64 0, ptr %state.gpr9,"), "{ir}");
 }
 
 #[test]
@@ -824,10 +825,10 @@ fn r71_bit_ops_const_fast_paths_lzcnt_tzcnt_mulx_and_adcx_adox() {
         2,
         "equal-dst 32-bit mulx should skip low-half and redundant high-half trunc:\n{mulx_ir}"
     );
-    assert_eq!(
-        mulx_ir.matches(", ptr %r8\n").count(),
-        1,
-        "equal-dst mulx must write %r8 only once (high half):\n{mulx_ir}"
+    assert!(
+        !mulx_ir.contains("%r8 = alloca")
+            && mulx_ir.matches("ptr %state.gpr8,").count() == 1,
+        "equal-dst mulx must bypass unused %r8 alloca and write %state.gpr8 once (high half):\n{mulx_ir}"
     );
 
     // 6. `adcx`/`adox` chain: first limb folds constant CF=0 (no zext), trailing dead-flag limb
@@ -937,8 +938,8 @@ fn wasm64_batch2_scalar_carry_fusion_div_mul128_and_crc32_ir() {
     assert!(
         !merge_bb.contains("-256")
             && !merge_bb.contains(" = or i64 ")
-            && merge_bb.contains("zext i8 ")
+            && merge_bb.contains("zext i1 ")
             && merge_bb.contains(" to i64"),
-        "xor eax, eax; sete al must fold directly to zext i8->i64 without and/or in merge_gpr:\n{merge_bb}"
+        "xor eax, eax; sete al must fold directly to zext i1->i64 without and/or in merge_gpr:\n{merge_bb}"
     );
 }

@@ -115,6 +115,11 @@ impl FunctionLifter<'_> {
                     r
                 };
                 self.set_zsp(&r, bits);
+                if bits == 64
+                    && let Some(c) = b_const
+                {
+                    self.propagate_stack_offset(src_a, &r, c as i64);
+                }
                 self.known.flag_source = Some(FlagSource::Add {
                     a: src_a.to_string(),
                     b_const,
@@ -251,6 +256,12 @@ impl FunctionLifter<'_> {
                     r
                 };
                 self.set_zsp(&r, bits);
+                if bits == 64
+                    && let Some(c) = parse_const(b, 64)
+                    && let Some(neg) = (c as i64).checked_neg()
+                {
+                    self.propagate_stack_offset(a, &r, neg);
+                }
                 self.known.flag_source = Some(FlagSource::Compare {
                     a: a.to_string(),
                     b: b.to_string(),
@@ -318,6 +329,13 @@ impl FunctionLifter<'_> {
                 self.set_flag(Flag::Cf, "false");
                 self.set_flag(Flag::Of, "false");
                 self.set_zsp(&r, bits);
+                if matches!(op, Alu::And) && bits == 64 {
+                    if let Some(c) = parse_const(b, 64) {
+                        self.propagate_stack_align(a, &r, c);
+                    } else if let Some(c) = parse_const(a, 64) {
+                        self.propagate_stack_align(b, &r, c);
+                    }
+                }
                 self.known.flag_source = Some(FlagSource::LogicZero {
                     result: r.clone(),
                     bits,
@@ -347,6 +365,9 @@ impl FunctionLifter<'_> {
             Mnemonic::Inc => {
                 // CF is preserved by inc/dec.
                 let r = self.val(&format!("add {t} {a}, 1"));
+                if bits == 64 {
+                    self.propagate_stack_offset(a, &r, 1);
+                }
                 if self.flag_live(Flag::Of) {
                     let of = self.val(&format!("icmp eq {t} {r}, {min}"));
                     self.set_flag(Flag::Of, &of);
@@ -364,6 +385,9 @@ impl FunctionLifter<'_> {
             }
             Mnemonic::Dec => {
                 let r = self.val(&format!("sub {t} {a}, 1"));
+                if bits == 64 {
+                    self.propagate_stack_offset(a, &r, -1);
+                }
                 if self.flag_live(Flag::Of) {
                     let of = self.val(&format!("icmp eq {t} {a}, {min}"));
                     self.set_flag(Flag::Of, &of);

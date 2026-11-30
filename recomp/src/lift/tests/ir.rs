@@ -114,10 +114,13 @@ fn raw_bytes_function_lifts_to_a_complete_module() {
         ir.contains("define void @sub_1000(ptr noalias noundef %state) unnamed_addr #0 {\nentry:\n")
     );
     assert!(ir.contains("  br label %bb_1000\nbb_1000:\n"));
-    // Only the registers the function touches get a slot (rax, rcx, rdx + always rsp).
-    for reg in ["rax", "rcx", "rdx", "rsp"] {
+    // Only registers actually loaded from allocas keep a slot (rcx, rdx, rsp); write-only rax
+    // forwards straight to %state.gpr0 without an unused alloca.
+    for reg in ["rcx", "rdx", "rsp"] {
         assert!(ir.contains(&format!("  %{reg} = alloca i64\n")), "{reg}");
     }
+    assert!(ir.contains("ptr %state.gpr0, !tbaa !9002\n"), "{ir}");
+    assert!(!ir.contains("%rax = alloca"));
     assert!(!ir.contains("%rbx = alloca"));
     let body = block_text(ir, "bb_1000");
     assert!(body.contains("shl i64"), "index scaled by 4:\n{body}");
@@ -282,10 +285,24 @@ fn flags_are_written_only_by_instructions_that_define_them() {
     let count_stores = |func: &cfg::Function| -> BTreeMap<&'static str, usize> {
         let ir = lift_function(func).expect("lifts").ir;
         let body = block_text(&ir, &format!("bb_{:X}", func.entry));
-        ["cf", "pf", "af", "zf", "sf", "of"]
-            .into_iter()
-            .map(|f| (f, flag_stores(&body, f)))
-            .collect()
+        [
+            ("cf", 0),
+            ("pf", 1),
+            ("af", 2),
+            ("zf", 3),
+            ("sf", 4),
+            ("of", 5),
+        ]
+        .into_iter()
+        .map(|(f, idx)| {
+            let needle = format!("ptr %state.flag{idx},");
+            let n = body
+                .lines()
+                .filter(|l| l.trim_start().starts_with("store ") && l.contains(&needle))
+                .count();
+            (f, n)
+        })
+        .collect()
     };
     // add defines all six arithmetic flags.
     let add = count_stores(&asm_function(0x1000, |a| {
@@ -744,7 +761,7 @@ fn truncating_imul64_result_is_a_plain_mul() {
         .find(|l| l.contains(" = mul i64 "))
         .expect("plain mul");
     let r = mul.trim().split(' ').next().expect("name");
-    assert!(ir.contains(&format!("store i64 {r}, ptr %rax")), "{ir}");
+    assert!(ir.contains(&format!("store i64 {r}, ptr %state.gpr0,")), "{ir}");
     // CF/OF still use the high half.
     assert!(ir.contains("@__playgta6_umul128("), "{ir}");
 }
@@ -797,12 +814,14 @@ fn register_and_flag_allocas_are_forwarded_within_a_block() {
         assert!(loads(reg) <= 1, "{reg}:\n{ir}");
     }
     assert_eq!(body.matches(" = load i1, ptr %").count(), 0, "{ir}");
-    // Overwritten stores are gone: only the second add's rax and the ret's rsp remain.
-    assert_eq!(stores("rax"), 1, "{ir}");
-    assert_eq!(stores("rsp"), 1, "{ir}");
-    assert_eq!(flag_stores(&body, "cf"), 1, "{ir}");
+    // Dead local-alloca stores (overwritten or never reloaded before ret) are all eliminated.
+    assert_eq!(stores("rax"), 0, "{ir}");
+    assert_eq!(stores("rsp"), 0, "{ir}");
+    assert_eq!(flag_stores(&body, "cf"), 0, "{ir}");
     // The final values still reach the state.
     assert!(ir.contains("ptr %state.gpr0, !tbaa !9002\n"), "{ir}");
+    assert!(ir.contains("ptr %state.gpr4, !tbaa !9002\n"), "{ir}");
+    assert!(ir.contains("ptr %state.flag0, !tbaa !9002\n"), "{ir}");
 }
 
 #[test]

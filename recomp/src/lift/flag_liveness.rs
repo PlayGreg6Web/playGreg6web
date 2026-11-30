@@ -626,7 +626,9 @@ fn producer_kind(ins: &Instruction) -> Option<ProducerKind> {
         M::Popcnt => Some(ProducerKind::AllCcs),
         M::Tzcnt => Some(ProducerKind::BitCount { is_lzcnt: false }),
         M::Lzcnt => Some(ProducerKind::BitCount { is_lzcnt: true }),
-        M::Bt | M::Bts | M::Btr | M::Btc => Some(ProducerKind::CarryOnly),
+        M::Bt | M::Bts | M::Btr | M::Btc | M::Clc | M::Stc | M::Cmc => {
+            Some(ProducerKind::CarryOnly)
+        }
         M::Comiss
         | M::Vcomiss
         | M::Ucomiss
@@ -634,7 +636,11 @@ fn producer_kind(ins: &Instruction) -> Option<ProducerKind> {
         | M::Comisd
         | M::Vcomisd
         | M::Ucomisd
-        | M::Vucomisd => Some(ProducerKind::AllCcs),
+        | M::Vucomisd
+        | M::Ptest
+        | M::Vptest
+        | M::Vtestps
+        | M::Vtestpd => Some(ProducerKind::AllCcs),
         _ => None,
     }
 }
@@ -880,7 +886,7 @@ fn block_model_with_fusion(
     };
     for (idx, ins) in body.iter().enumerate() {
         let step = match instruction_step(block, ins) {
-            Step::Effect { gen_, kill } if fused_body[idx] => Step::Effect { gen_: 0, kill },
+            Step::Effect { gen_: _, kill } if fused_body[idx] => Step::Effect { gen_: 0, kill },
             other => other,
         };
         push(step);

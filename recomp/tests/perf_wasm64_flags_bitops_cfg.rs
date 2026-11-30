@@ -233,8 +233,8 @@ fn ebb_cross_block_flag_fusion_and_state_contract_ir() {
     });
     let bb0_p = block_ir(&ebb_parity, "bb_1000");
     assert!(
-        bb0_p.contains("@llvm.ctpop.i8") && bb0_p.contains(", ptr %pf"),
-        "unsupported EBB jp must keep PF materialized in bb_1000:\n{ebb_parity}"
+        bb0_p.contains("@llvm.ctpop.i8") && !bb0_p.contains(", ptr %pf"),
+        "unsupported EBB jp must materialize PF in bb_1000 (and forward it to bb_1007 without dead %pf store):\n{ebb_parity}"
     );
     assert!(
         !bb0_p.contains(", ptr %of") && !bb0_p.contains(", ptr %sf") && !bb0_p.contains(", ptr %cf"),
@@ -298,9 +298,15 @@ fn add_imm_compare_inc_dec_of_af_and_extended_fusion_ir() {
     });
     let ov_bb = block_ir(&ov_fused, "bb_1000");
     assert!(
-        !ov_bb.contains("load i1 ") && ov_bb.matches("store i1 ").count() == 6,
-        "fused o/no checks must emit zero flag loads and only the 6 constant stores from final sub eax, eax:\n{ov_fused}"
+        !ov_bb.contains("load i1 ") && !ov_bb.contains("store i1 "),
+        "fused o/no checks must emit zero flag alloca loads/stores (final sub eax, eax writes %state.flag0..5 directly):\n{ov_fused}"
     );
+    for f in 0..6 {
+        assert!(
+            ov_bb.contains(&format!("ptr %state.flag{f},")),
+            "final sub eax, eax must still write %state.flag{f}:\n{ov_fused}"
+        );
+    }
     assert!(
         !ov_bb.contains("sub i64 %t0, 42"),
         "cmp rax, 42 + seto must not compute sub:\n{ov_fused}"

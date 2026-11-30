@@ -670,90 +670,128 @@ impl FunctionLifter<'_> {
         self.set_halves(ins.op_register(0), &v, Some(&v), e)
     }
 
+    /// Evaluates `ZF` (`!is_cf`: `(a & b) == 0`) or `CF` (`is_cf`: `(~a & b) == 0`) — or their
+    /// logical negation when `invert` — for `(v)ptest` (`sign == None`) / `vtestp{s,d}`
+    /// (`sign == Some(I32|I64)`), using native `@llvm.wasm.anytrue.v2i64` / `@llvm.wasm.bitmask.*`.
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn vec_test_cond(
+        &mut self,
+        a_lo: &str,
+        a_hi: Option<&str>,
+        b_lo: &str,
+        b_hi: Option<&str>,
+        sign: Option<Elem>,
+        same: bool,
+        is_cf: bool,
+        invert: bool,
+    ) -> String {
+        if is_cf && same {
+            return if invert { "false" } else { "true" }.to_string();
+        }
+        let t = Ty::v(Elem::I64).ir();
+        let eval_half = |l: &mut Self, a: &str, b: &str| -> String {
+            if !is_cf {
+                if same {
+                    a.to_string()
+                } else if a == "zeroinitializer" || b == "zeroinitializer" {
+                    "zeroinitializer".to_string()
+                } else {
+                    l.val(&format!("and {t} {a}, {b}"))
+                }
+            } else if b == "zeroinitializer" {
+                "zeroinitializer".to_string()
+            } else if a == "zeroinitializer" {
+                b.to_string()
+            } else {
+                let na = l.val(&format!("xor {t} {a}, <i64 -1, i64 -1>"));
+                l.val(&format!("and {t} {na}, {b}"))
+            }
+        };
+        let mut acc = eval_half(self, a_lo, b_lo);
+        if let (Some(ah), Some(bh)) = (a_hi, b_hi) {
+            let v = eval_half(self, ah, bh);
+            if acc == "zeroinitializer" {
+                acc = v;
+            } else if v != "zeroinitializer" {
+                acc = self.val(&format!("or {t} {acc}, {v}"));
+            }
+        }
+        if acc == "zeroinitializer" {
+            return if invert { "false" } else { "true" }.to_string();
+        }
+        let pred = if invert { "ne" } else { "eq" };
+        if let Some(se) = sign {
+            let cast = self.cast(&acc, Ty::v(Elem::I64), Ty::v(se));
+            let bm = self.intr(Intr::Bitmask, Ty::v(se), &[&cast]);
+            self.val(&format!("icmp {pred} i32 {bm}, 0"))
+        } else {
+            let any = self.intr(Intr::AnyTrue, Ty::v(Elem::I64), &[&acc]);
+            self.val(&format!("icmp {pred} i32 {any}, 0"))
+        }
+    }
+
     /// `ptest/vptest` (`sign == None`) and `vtestps/vtestpd` (sign bits of `sign` lanes only):
     /// ZF = (a & b) == 0, CF = (!a & b) == 0, the other flags cleared.
-    /// Guards ZF/CF computation with `flag_live`, uses native `@llvm.wasm.anytrue.v2i64` for
-    /// `ptest`/`vptest` (`v128.any_true; i32.eqz`), and uses native `@llvm.wasm.bitmask.*` for
-    /// `vtestps`/`vtestpd` (eliminating 18-byte sign-mask constants and extra `v128.and`).
+    /// Guards ZF/CF computation with `flag_live`, installs `FlagSource::VecTest` for direct CC
+    /// fusion, uses native `@llvm.wasm.anytrue.v2i64` for `ptest`/`vptest` (`v128.any_true; i32.eqz`),
+    /// and uses native `@llvm.wasm.bitmask.*` for `vtestps`/`vtestpd`.
     fn test(&mut self, ins: &Instruction, sign: Option<Elem>) -> R<()> {
         let wide = is_256(ins);
-        let t = Ty::v(Elem::I64).ir();
         let same = same_reg(ins, 0, 1);
-        let want_zf = self.flag_live(Flag::Zf);
-        let want_cf = self.flag_live(Flag::Cf);
-        let mut acc_and = String::new();
-        let mut acc_andn = String::new();
-        let halves = if wide { 2 } else { 1 };
-        let or_acc = |l: &mut Self, acc: String, v: String, half: u32| {
-            if half == 0 || acc == "zeroinitializer" {
-                v
-            } else if v == "zeroinitializer" {
-                acc
-            } else {
-                l.val(&format!("or {t} {acc}, {v}"))
-            }
+        let a_lo = self.v_half(ins, 0, 0, Elem::I64)?;
+        let b_lo = if same {
+            a_lo.clone()
+        } else {
+            self.v_half(ins, 1, 0, Elem::I64)?
         };
-        if want_zf || (want_cf && !same) {
-            for half in 0..halves {
-                let a = self.v_half(ins, 0, half, Elem::I64)?;
-                if same {
-                    if want_zf {
-                        acc_and = or_acc(self, acc_and, a, half);
-                    }
-                    continue;
-                }
-                let b = self.v_half(ins, 1, half, Elem::I64)?;
-                if want_zf {
-                    let v_and = if a == "zeroinitializer" || b == "zeroinitializer" {
-                        "zeroinitializer".to_string()
-                    } else {
-                        self.val(&format!("and {t} {a}, {b}"))
-                    };
-                    acc_and = or_acc(self, acc_and, v_and, half);
-                }
-                if want_cf {
-                    let v_andn = if b == "zeroinitializer" {
-                        "zeroinitializer".to_string()
-                    } else if a == "zeroinitializer" {
-                        b
-                    } else {
-                        let na = self.val(&format!("xor {t} {a}, <i64 -1, i64 -1>"));
-                        self.val(&format!("and {t} {na}, {b}"))
-                    };
-                    acc_andn = or_acc(self, acc_andn, v_andn, half);
-                }
-            }
-        } else if ins.op_kind(1) == OpKind::Memory {
-            // Preserve memory access fault semantics even when both ZF and CF are dead.
-            let _ = self.v_half(ins, 1, 0, Elem::I64)?;
-        }
-        let is_all_zero = |l: &mut Self, v: String| {
-            if v == "zeroinitializer" {
-                "true".to_string()
-            } else if let Some(se) = sign {
-                let cast = l.cast(&v, Ty::v(Elem::I64), Ty::v(se));
-                let bm = l.intr(Intr::Bitmask, Ty::v(se), &[&cast]);
-                l.val(&format!("icmp eq i32 {bm}, 0"))
+        let (a_hi, b_hi) = if wide {
+            let ah = self.v_half(ins, 0, 1, Elem::I64)?;
+            let bh = if same {
+                ah.clone()
             } else {
-                let any = l.intr(Intr::AnyTrue, Ty::v(Elem::I64), &[&v]);
-                l.val(&format!("icmp eq i32 {any}, 0"))
-            }
+                self.v_half(ins, 1, 1, Elem::I64)?
+            };
+            (Some(ah), Some(bh))
+        } else {
+            (None, None)
         };
-        if want_zf {
-            let zf = is_all_zero(self, acc_and);
+        if self.flag_live(Flag::Zf) {
+            let zf = self.vec_test_cond(
+                &a_lo,
+                a_hi.as_deref(),
+                &b_lo,
+                b_hi.as_deref(),
+                sign,
+                same,
+                false,
+                false,
+            );
             self.set_flag(Flag::Zf, &zf);
         }
-        if want_cf {
-            let cf = if same {
-                "true".to_string()
-            } else {
-                is_all_zero(self, acc_andn)
-            };
+        if self.flag_live(Flag::Cf) {
+            let cf = self.vec_test_cond(
+                &a_lo,
+                a_hi.as_deref(),
+                &b_lo,
+                b_hi.as_deref(),
+                sign,
+                same,
+                true,
+                false,
+            );
             self.set_flag(Flag::Cf, &cf);
         }
         for flag in [Flag::Af, Flag::Of, Flag::Pf, Flag::Sf] {
             self.set_flag(flag, "false");
         }
+        self.known.flag_source = Some(super::super::FlagSource::VecTest {
+            a_lo,
+            a_hi,
+            b_lo,
+            b_hi,
+            sign,
+            same,
+        });
         Ok(())
     }
 

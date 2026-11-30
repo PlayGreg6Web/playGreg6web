@@ -423,7 +423,7 @@ impl FunctionLifter<'_> {
 /// `readnone`, so it folds away with the rest of the helper when a caller drops both halves
 /// (a truncating `imul` whose CF/OF are dead).
 pub(in crate::lift) const UMUL128_IR: &str = "\
-define internal { i64, i64 } @__playgta6_umul128(i64 %a, i64 %b) unnamed_addr #0 {
+define internal { i64, i64 } @__playgta6_umul128(i64 %a, i64 %b) unnamed_addr nounwind readnone willreturn #0 {
 entry:
   %a0 = and i64 %a, 4294967295
   %a1.raw = lshr i64 %a, 32
@@ -460,7 +460,7 @@ entry:
 /// correction steps per limb, zero 64-iteration restoring loop, zero `i128` libcalls, zero extra
 /// intrinsic declarations) when `0 < hi < d`.
 pub(in crate::lift) const UDIV128_IR: &str = "\
-define internal { i64, i64, i1 } @__playgta6_udiv128(i64 %hi, i64 %lo, i64 %d) unnamed_addr #0 {
+define internal { i64, i64, i1 } @__playgta6_udiv128(i64 %hi, i64 %lo, i64 %d) unnamed_addr nounwind readnone willreturn #0 {
 entry:
   %fault = icmp uge i64 %hi, %d
   br i1 %fault, label %fail, label %ok, !prof !{!\"branch_weights\", i32 1, i32 2000}
@@ -577,7 +577,7 @@ exit:
 /// `{q, r, fault} = (hi:lo) / d` (signed 128 / 64, truncating). The remainder has the sign of the
 /// dividend; `fault` is set for `d == 0` or a quotient outside the i64 range.
 pub(in crate::lift) const SDIV128_IR: &str = "\
-define internal { i64, i64, i1 } @__playgta6_sdiv128(i64 %hi, i64 %lo, i64 %d) unnamed_addr #0 {
+define internal { i64, i64, i1 } @__playgta6_sdiv128(i64 %hi, i64 %lo, i64 %d) unnamed_addr nounwind readnone willreturn #0 {
 entry:
   %sign = ashr i64 %lo, 63
   %narrow = icmp eq i64 %hi, %sign

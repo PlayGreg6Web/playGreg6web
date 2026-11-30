@@ -123,8 +123,10 @@ impl FunctionLifter<'_> {
             | M::Vmovntdq
             | M::Movntdqa
             | M::Vmovntdqa => {
-                let v = self.v128(ins, 1, I64)?;
-                self.set_v128(ins, 0, &v, I64)?;
+                if !same_reg(ins, 0, 1) {
+                    let v = self.v128(ins, 1, I64)?;
+                    self.set_v128(ins, 0, &v, I64)?;
+                }
             }
             M::Movss | M::Vmovss => self.move_scalar(ins, I32)?,
             M::Movsd | M::Vmovsd => self.move_scalar(ins, I64)?,

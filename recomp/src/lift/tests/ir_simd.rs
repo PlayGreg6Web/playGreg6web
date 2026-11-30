@@ -173,8 +173,8 @@ fn r62_unread_ymmh_elides_allocas_and_uses_memset_for_vzeroupper() {
         "vzeroupper with 1 local ymmh must bulk-zero state:\n{ir_one}"
     );
     assert!(
-        ir_one.contains("store <2 x i64> zeroinitializer, ptr %ymmh0"),
-        "vzeroupper must also zero local %ymmh0:\n{ir_one}"
+        ir_one.contains("store <2 x i64> zeroinitializer, ptr %state.ymmh0, align 8"),
+        "vzeroupper must also zero %state.ymmh0 for local ymmh0:\n{ir_one}"
     );
 
     // 3. Write-only 256-bit `vmovdqu ymm0, [rcx]` -> zero %ymmh allocas, direct store to %state.ymmh0.
@@ -304,8 +304,8 @@ fn r63a_elides_redundant_unread_ymmh_zero_stores() {
         ir_blocks
             .matches("store <2 x i64> zeroinitializer, ptr %state.ymmh0, align 8")
             .count(),
-        3,
-        "each of the 3 basic blocks emits exactly 1 ymmh0 zero store:\n{ir_blocks}"
+        2,
+        "entry block and 2-pred join emit 1 ymmh0 zero store each; single-pred EBB successor reuses entry zeroing:\n{ir_blocks}"
     );
 
     // 4. A 256-bit write to an unread `ymm0` clears bit 0 of `ymmh_zeroed`, so the next VEX-128
@@ -416,8 +416,8 @@ fn r64a_elides_dead_entry_xmm_loads_soundly() {
     assert!(lifted.unsupported.is_empty(), "{:?}", lifted.unsupported);
     for idx in [0, 1, 2, 3, 4, 5, 6, 7, 8, 11] {
         assert!(
-            ir.contains(&format!("  %xmm{idx} = alloca <2 x i64>\n")),
-            "alloca must remain for xmm{idx}:\n{ir}"
+            !ir.contains(&format!("  %xmm{idx} = alloca <2 x i64>\n")),
+            "unused write-only alloca must be eliminated for xmm{idx}:\n{ir}"
         );
         assert!(
             !has_entry_load(ir, idx),
@@ -452,10 +452,23 @@ fn r64a_elides_dead_entry_xmm_loads_soundly() {
     let ir_p = &lifted_p.ir;
     assert!(lifted_p.unsupported.is_empty(), "{:?}", lifted_p.unsupported);
     for idx in 0..16 {
-        assert!(
-            has_entry_load(ir_p, idx),
-            "partial/RMW xmm{idx} must preserve its entry load:\n{ir_p}"
-        );
+        if idx == 10 {
+            // `blendps xmm10, xmm11, 0xF` takes all 4 lanes from xmm11 without reading xmm10;
+            // CFG-wide local-alloca DSE + dead-def cleanup elides its unused entry load too.
+            assert!(
+                !has_entry_load(ir_p, idx),
+                "full-overwrite blendps 0xF xmm10 elides unused entry load:\n{ir_p}"
+            );
+            assert!(
+                ir_p.contains("ptr %state.xmm10, align 8"),
+                "blendps 0xF xmm10 must still store its result to %state.xmm10:\n{ir_p}"
+            );
+        } else {
+            assert!(
+                has_entry_load(ir_p, idx),
+                "partial/RMW xmm{idx} must preserve its entry load:\n{ir_p}"
+            );
+        }
     }
 
     // 3. FMA3 and legacy blendvps (implicit xmm0) MUST preserve entry loads; `pcmpeqd xmm6, xmm6`

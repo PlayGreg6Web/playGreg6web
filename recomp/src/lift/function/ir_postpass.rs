@@ -7,25 +7,20 @@ use crate::lift::{TBAA_GUEST_TAG, TBAA_STATE_TAG};
 
 use super::{FLAGS, GPR_NAMES};
 
-/// Removes stores to a GPR, flag, or vector (`%xmmN`/`%ymmhN`) alloca that a later store to the
-/// same alloca overwrites in the same LLVM block with no use of the alloca in between. The allocas
-/// never escape (only `load` and `store` name them), so nothing else can read the overwritten
-/// value; a terminator or label ends the block and counts as a use of every alloca, as a successor
-/// may load it. With the load forwarding of [`FunctionLifter::known`], a register written twice in
-/// a block (`push`/`pop` pairs, `rsp` updates, flags of consecutive ALU instructions, vector math
-/// chains) keeps only its last store.
+/// Removes provably dead stores to private GPR, flag, and vector (`%xmmN`/`%ymmhN`) allocas
+/// across the function's entire LLVM CFG, plus any local `alloca` that has zero remaining loads.
+///
+/// Soundness:
+/// - Only operates on the 54 private local allocas (`%rax..%r15`, `%cf..%of`, `%xmm0..15`,
+///   `%ymmh0..15`). Never removes or modifies any `%state.*` store or guest-memory access.
+/// - Verifies that every mention of a candidate alloca is a non-atomic, non-volatile `load` or
+///   `store` to `ptr %<slot>` (or its own `%<slot> = alloca` definition). Any slot referenced
+///   anywhere else is conservatively treated as escaped and kept unconditionally live.
+/// - Computes exact backward liveness over the LLVM CFG (`br`, `switch`, `ret`, `unreachable`;
+///   any unknown terminator or unresolved label conservatively marks all 54 slots live).
 pub(super) fn drop_overwritten_slot_stores(ir: &str) -> String {
-    const TERMINATORS: [&str; 8] = [
-        "br ",
-        "switch ",
-        "ret ",
-        "unreachable",
-        "indirectbr ",
-        "invoke ",
-        "resume ",
-        "callbr ",
-    ];
     const NUM_SLOTS: usize = 16 + 6 + 16 + 16;
+    const ALL_SLOTS: u64 = (1u64 << NUM_SLOTS) - 1;
     let slot_of = |name: &str| -> Option<usize> {
         if let Some(i) = GPR_NAMES.iter().position(|&g| g == name) {
             return Some(i);
@@ -47,40 +42,225 @@ pub(super) fn drop_overwritten_slot_stores(ir: &str) -> String {
         }
         None
     };
+
+    #[derive(Clone, Copy)]
+    enum SlotOp {
+        Load(usize),
+        Store(usize),
+    }
+
+    struct BlockInfo<'a> {
+        lines: Vec<(usize, SlotOp)>,
+        gen_: u64,
+        kill: u64,
+        succ_labels: Vec<&'a str>,
+        succs: Vec<usize>,
+        has_terminator: bool,
+        conservative_all: bool,
+    }
+
     let lines: Vec<&str> = ir.lines().collect();
-    let mut keep = vec![true; lines.len()];
-    let mut pending: [Option<usize>; NUM_SLOTS] = [None; NUM_SLOTS];
-    for (i, line) in lines.iter().enumerate() {
-        let code = line.trim();
-        if !line.starts_with(' ') || TERMINATORS.iter().any(|t| code.starts_with(t)) {
-            pending = [None; NUM_SLOTS];
+    let mut blocks: Vec<BlockInfo<'_>> = Vec::new();
+    let mut label_to_bb: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut alloca_line: [Option<usize>; NUM_SLOTS] = [None; NUM_SLOTS];
+    let mut escaped: u64 = 0;
+
+    for (i, &line) in lines.iter().enumerate() {
+        if !line.starts_with(' ') {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with(';') && let Some(lbl) = trimmed.strip_suffix(':') {
+                let bb_idx = blocks.len();
+                label_to_bb.insert(lbl, bb_idx);
+                blocks.push(BlockInfo {
+                    lines: Vec::new(),
+                    gen_: 0,
+                    kill: 0,
+                    succ_labels: Vec::new(),
+                    succs: Vec::new(),
+                    has_terminator: false,
+                    conservative_all: false,
+                });
+            }
             continue;
         }
-        let stored = code
-            .strip_prefix("store ")
-            .and_then(|rest| rest.rsplit_once(", ptr %"))
-            .and_then(|(_, slot)| slot_of(slot));
-        // Every alloca the line names (as a whole `%name` token) is read, except the stored one.
-        let mut rest = code;
-        while let Some(at) = rest.find('%') {
-            rest = &rest[at + 1..];
-            let end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
-                .unwrap_or(rest.len());
-            if let Some(slot) = slot_of(&rest[..end])
-                && Some(slot) != stored
-            {
-                pending[slot] = None;
-            }
-            rest = &rest[end..];
+        let code = line.trim();
+        if code.is_empty() || code.starts_with(';') {
+            continue;
         }
-        if let Some(slot) = stored {
-            if let Some(earlier) = pending[slot] {
-                keep[earlier] = false;
+        let Some(bb) = blocks.last_mut() else {
+            continue;
+        };
+
+        // `%slot = alloca ...`
+        if let Some((lhs, rhs)) = code.split_once(" = ")
+            && let Some(name) = lhs.strip_prefix('%')
+            && !name.contains(' ')
+            && rhs.starts_with("alloca ")
+            && let Some(slot) = slot_of(name)
+        {
+            alloca_line[slot] = Some(i);
+            for tok in value_tokens(rhs) {
+                if let Some(s) = slot_of(tok) {
+                    escaped |= 1u64 << s;
+                }
             }
-            pending[slot] = Some(i);
+            continue;
+        }
+
+        // Plain `store <ty> <val>, ptr %<slot>`
+        if let Some(rest) = code.strip_prefix("store ")
+            && !rest.starts_with("atomic ")
+            && !rest.starts_with("volatile ")
+            && let Some((val_part, ptr_part)) = rest.rsplit_once(", ptr %")
+            && let Some(slot) = slot_of(ptr_part)
+        {
+            for tok in value_tokens(val_part) {
+                if let Some(s) = slot_of(tok) {
+                    escaped |= 1u64 << s;
+                }
+            }
+            bb.lines.push((i, SlotOp::Store(slot)));
+            bb.kill |= 1u64 << slot;
+            continue;
+        }
+
+        // Plain `%dst = load <ty>, ptr %<slot>` (or `, ptr %<slot>, ...`)
+        if let Some((lhs, rhs)) = code.split_once(" = ")
+            && let Some(load) = rhs.strip_prefix("load ")
+            && !load.starts_with("atomic ")
+            && !load.starts_with("volatile ")
+            && let Some((before_ptr, after_ptr)) = load.split_once(", ptr %")
+        {
+            let ptr_end = after_ptr
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                .unwrap_or(after_ptr.len());
+            let ptr_name = &after_ptr[..ptr_end];
+            if let Some(slot) = slot_of(ptr_name) {
+                if let Some(s) = lhs.strip_prefix('%').and_then(slot_of) {
+                    escaped |= 1u64 << s;
+                }
+                for tok in value_tokens(before_ptr).chain(value_tokens(&after_ptr[ptr_end..])) {
+                    if let Some(s) = slot_of(tok) {
+                        escaped |= 1u64 << s;
+                    }
+                }
+                bb.lines.push((i, SlotOp::Load(slot)));
+                let bit = 1u64 << slot;
+                if bb.kill & bit == 0 {
+                    bb.gen_ |= bit;
+                }
+                continue;
+            }
+        }
+
+        // Any other line mentioning a local alloca name marks that slot conservatively escaped.
+        for tok in value_tokens(code) {
+            if let Some(s) = slot_of(tok) {
+                escaped |= 1u64 << s;
+            }
+        }
+
+        // Terminator classification for CFG edges.
+        if code.starts_with("ret ") || code == "ret" || code == "unreachable" {
+            // Exits function: no local allocas live out.
+            bb.has_terminator = true;
+        } else if code.starts_with("br ") || code.starts_with("switch ") {
+            bb.has_terminator = true;
+            let mut rest = code;
+            let mut found = false;
+            while let Some(at) = rest.find("label %") {
+                rest = &rest[at + "label %".len()..];
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                    .unwrap_or(rest.len());
+                bb.succ_labels.push(&rest[..end]);
+                found = true;
+                rest = &rest[end..];
+            }
+            if !found {
+                bb.conservative_all = true;
+            }
+        } else if code.starts_with("indirectbr ")
+            || code.starts_with("invoke ")
+            || code.starts_with("resume ")
+            || code.starts_with("callbr ")
+        {
+            bb.has_terminator = true;
+            bb.conservative_all = true;
         }
     }
+
+    for bb in &mut blocks {
+        if !bb.has_terminator {
+            bb.conservative_all = true;
+        }
+        for &lbl in &bb.succ_labels {
+            if let Some(&idx) = label_to_bb.get(lbl) {
+                bb.succs.push(idx);
+            } else {
+                bb.conservative_all = true;
+            }
+        }
+    }
+
+    // Exact backward liveness fixed point over the 54 local allocas.
+    let mut live_in = vec![0u64; blocks.len()];
+    let mut live_out = vec![0u64; blocks.len()];
+    loop {
+        let mut changed = false;
+        for b in (0..blocks.len()).rev() {
+            let mut out = if blocks[b].conservative_all {
+                ALL_SLOTS
+            } else {
+                0u64
+            };
+            for &succ in &blocks[b].succs {
+                out |= live_in[succ];
+            }
+            out |= escaped;
+            let in_ = blocks[b].gen_ | (out & !blocks[b].kill);
+            if out != live_out[b] || in_ != live_in[b] {
+                live_out[b] = out;
+                live_in[b] = in_;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut keep = vec![true; lines.len()];
+    let mut ever_loaded: u64 = escaped;
+    for (b, bb) in blocks.iter().enumerate() {
+        let mut live = live_out[b];
+        for &(line_idx, op) in bb.lines.iter().rev() {
+            match op {
+                SlotOp::Store(slot) => {
+                    let bit = 1u64 << slot;
+                    if live & bit == 0 {
+                        keep[line_idx] = false;
+                    } else {
+                        live &= !bit;
+                    }
+                }
+                SlotOp::Load(slot) => {
+                    let bit = 1u64 << slot;
+                    live |= bit;
+                    ever_loaded |= bit;
+                }
+            }
+        }
+    }
+
+    for (slot, line_opt) in alloca_line.iter().enumerate() {
+        if let Some(line_idx) = *line_opt
+            && (ever_loaded & (1u64 << slot)) == 0
+        {
+            keep[line_idx] = false;
+        }
+    }
+
     let mut out = String::with_capacity(ir.len());
     for (line, keep) in lines.iter().zip(keep) {
         if keep {

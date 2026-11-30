@@ -151,7 +151,6 @@ pub(in crate::lift) fn lift(
         block_live_out: BTreeMap::new(),
         dead_flags: 0,
         carry_source: None,
-        ymmh_zeroed: 0,
         known: Known::default(),
         block_entry_facts: [GprFact::Bottom; 16],
         edge_known: Vec::new(),
@@ -535,7 +534,6 @@ impl FunctionLifter<'_> {
             slot_delta_cache: self.slot_delta_cache.clone(),
             window_select_cache: self.window_select_cache.clone(),
             page_addr_cache: self.page_addr_cache.clone(),
-            ymmh_zeroed: self.ymmh_zeroed,
         }
     }
 
@@ -558,7 +556,6 @@ impl FunctionLifter<'_> {
         self.slot_delta_cache = checkpoint.slot_delta_cache;
         self.window_select_cache = checkpoint.window_select_cache;
         self.page_addr_cache = checkpoint.page_addr_cache;
-        self.ymmh_zeroed = checkpoint.ymmh_zeroed;
         self.simd.clear_mem32();
     }
 

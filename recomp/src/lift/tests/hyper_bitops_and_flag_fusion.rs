@@ -244,7 +244,8 @@ fn intra_block_cmp_test_and_bitop_flag_fusion_ir() {
     let test_bit_bb = block_ir(&test_bit_masks, "bb_1000");
     assert!(
         test_bit_bb.contains("icmp slt i32 ")
-            && test_bit_bb.contains("trunc i32 ")
+            && test_bit_bb.contains("trunc i64 ")
+            && test_bit_bb.contains(" to i1")
             && !test_bit_bb.contains("-2147483648")
             && !test_bit_bb.contains("store i1 "),
         "test SIGN_BIT and test 1 must fold directly without masking constants or flag stores:\n{test_bit_masks}"

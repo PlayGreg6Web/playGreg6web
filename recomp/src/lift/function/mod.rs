@@ -396,10 +396,6 @@ struct FunctionLifter<'a> {
     /// Pending `FlagSource` captured right before a carry-consuming instruction (`sbb`/`adc`/
     /// `adcx`/`cmc`) invalidates `known.flag_source`, enabling direct carry-flag fusion.
     carry_source: Option<FlagSource>,
-    /// R63a: bitmask of unread upper YMM halves (`!self.simd.ymmh[i]`) whose `%state.ymmh{i}`
-    /// slot is already known to hold `zeroinitializer` in the current straight-line region.
-    /// Cleared on every `start_block`, call, and non-zero 256-bit write to an unread `ymmh`.
-    pub(super) ymmh_zeroed: u16,
     /// Load forwarding: the value each GPR, flag, and vector alloca holds, as far as it is known
     /// in the current LLVM basic block (the last value stored or loaded there). The allocas are
     /// private to the function and never escape, so a later load in the same block reads exactly
@@ -435,6 +431,10 @@ struct Known {
     /// Tracks `(rdx64_ssa, rax64_ssa, bits)` immediately after `cdq` (32) or `cqo` (64) so a
     /// subsequent `idiv` lowers to native `sdiv`/`srem i32`/`i64` instead of widening/`sdiv128`.
     sign_ext_rdx: Option<(String, String, u32)>,
+    /// Bitmask of unread upper YMM halves (`!self.simd.ymmh[i]`) whose `%state.ymmh{i}` slot is
+    /// already known to hold `zeroinitializer` along the current dominating path (including across
+    /// single-predecessor EBB edges via `edge_known`).
+    ymmh_zeroed: u16,
 }
 
 struct Checkpoint {
@@ -453,5 +453,4 @@ struct Checkpoint {
     slot_delta_cache: Vec<memory_access::CachedSlotDelta>,
     window_select_cache: Vec<memory_access::CachedSelectDelta>,
     page_addr_cache: Vec<memory_access::CachedPageAddr>,
-    ymmh_zeroed: u16,
 }

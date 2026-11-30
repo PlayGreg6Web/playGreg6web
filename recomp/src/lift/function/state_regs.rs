@@ -128,6 +128,8 @@ impl FunctionLifter<'_> {
             }
         }
         if state & (ALL_XMM_STATE | ALL_YMMH_STATE) != 0 {
+            let reloaded_ymmh = ((state >> flag_liveness::YMMH_STATE_SHIFT) & 0xFFFF) as u16;
+            self.known.ymmh_zeroed &= !reloaded_ymmh;
             self.sync_xmm_in(state);
         }
     }
@@ -253,7 +255,7 @@ impl FunctionLifter<'_> {
                 v
             }
         };
-        if idx == RSP {
+        if idx == RSP && !self.stack_values.contains_key(&v) {
             self.note_stack_value(&v, 0);
         }
         Ok(v)
