@@ -369,6 +369,15 @@ struct ExecutorStats {
     uint64_t clear_flushes = 0;
     uint64_t clears_covered = 0;
     uint64_t clears_missing = 0;
+    // ... and the clears that were not encoded because nothing had written the texture since it was
+    // created or last zeroed (with the bytes they would have copied); of the clears that were, how many
+    // (and bytes) were due to a write / a copy / a texture the GPU can write (storage, render
+    // attachment) and how many were of a chain under 64 KiB, 1 MiB, 4 MiB, 16 MiB and bigger.
+    uint64_t clears_skipped_clean = 0;
+    uint64_t clear_bytes_skipped = 0;
+    uint64_t clear_reason_count[3] = {0, 0, 0};
+    uint64_t clear_reason_bytes[3] = {0, 0, 0};
+    uint64_t clear_size_count[5] = {0, 0, 0, 0, 0};
     uint64_t texture_copies = 0;  // CopyTexture (opcode 62) copies encoded
     uint64_t samplers_created = 0;
     uint64_t bind_group_layouts = 0;

@@ -569,6 +569,9 @@ struct TextureEntry {
     uint32_t sample_count = 1;
     bool promoted_1d = false;
     bool bc3d_fallback = false;  // 3D BC texture created as rgba8unorm: uploads are skipped
+    // Why the texture may hold non-zero texels since it was created or last zeroed (kDirty*): a
+    // ClearTexture of a texture with none of these set is a no-op (clear_model.h).
+    uint8_t dirty_by = 0;
     std::vector<std::pair<uint64_t, wgpu::TextureView>> views;  // by texture_view key, oldest first (at most 64)
     // Views of the depth / norm16 twins as bind groups bind them (twin_view): by twin slot and descriptor.
     struct TwinView {
@@ -5803,6 +5806,7 @@ struct NativeExecutor::Impl {
         layout.bytesPerRow = plan.bytes_per_row ? plan.bytes_per_row : wgpu::kCopyStrideUndefined;
         layout.rowsPerImage = plan.rows_per_image ? plan.rows_per_image : wgpu::kCopyStrideUndefined;
         const wgpu::Extent3D size{plan.width, plan.height, plan.depth};
+        t.dirty_by |= kDirtyWrite;
         queue.WriteTexture(&dst, p.payload + 48, w.data_len, &layout, &size);
         ++t.depth_gen;
         ++stats.texture_uploads;
@@ -5812,6 +5816,8 @@ struct NativeExecutor::Impl {
     // ---- ClearTexture (opcode 63, clear_model.h) ----
 
     static constexpr uint64_t kZeroBufferBytes = 4ull << 20;
+    static constexpr uint8_t kDirtyWrite = 1;  // a WriteTexture landed
+    static constexpr uint8_t kDirtyCopy = 2;   // a CopyTexture (or its transcode) wrote it
 
     // Records the texture as pending: its zero copies go into the next submitted encoder.
     void clear_texture(uint32_t id) {
@@ -5821,13 +5827,17 @@ struct NativeExecutor::Impl {
             ++stats.clears_missing;  // never created here (a lazy create): it is created zero later
             return;
         }
-        const TextureEntry& t = it->second;
+        TextureEntry& t = it->second;
         const FormatInfo& fi = format_info(t.geom.format);
         if (format_is_depth_or_stencil(t.geom.format) || t.sample_count > 1 || fi.bytes == 0 ||
             (t.usage & GpuTextureUsage::CopyDst) == 0) {
             packet_error(op, "ClearTexture " + std::to_string(id) + ": not a single-sample color COPY_DST texture");
             return;
         }
+        // A texture only the GPU copy / write paths can fill, and none did since it was created or zeroed,
+        // reads zero already (Dawn zero-initializes a new texture): nothing to clear. Textures a pass or a
+        // dispatch can write (storage / render attachment) are never provably clean.
+        const bool gpu_writable = (t.usage & (GpuTextureUsage::StorageBinding | GpuTextureUsage::RenderAttachment)) != 0;
         ClearGeometry g;
         g.width = t.geom.width;
         g.height = t.geom.height;
@@ -5837,7 +5847,20 @@ struct NativeExecutor::Impl {
         g.block_w = fi.compressed ? fi.block_w : 1;
         g.block_h = fi.compressed ? fi.block_h : 1;
         g.block_bytes = fi.bytes;
-        pending_clears[id].reset(g);
+        PendingClear pc;
+        pc.reset(g);
+        const uint32_t reason = gpu_writable ? 2u : (t.dirty_by & kDirtyWrite) ? 0u : 1u;
+        if (!gpu_writable && t.dirty_by == 0) {
+            ++stats.clears_skipped_clean;
+            stats.clear_bytes_skipped += pc.total_bytes();
+            return;
+        }
+        ++stats.clear_reason_count[reason];
+        stats.clear_reason_bytes[reason] += pc.total_bytes();
+        const uint64_t tb = pc.total_bytes();
+        ++stats.clear_size_count[tb < (64u << 10) ? 0 : tb < (1u << 20) ? 1 : tb < (4u << 20) ? 2 : tb < (16u << 20) ? 3 : 4];
+        t.dirty_by = 0;
+        pending_clears[id] = std::move(pc);
         ++stats.textures_cleared;
     }
 
@@ -12499,6 +12522,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         dst.aspect = wgpu::TextureAspect::All;
         const wgpu::Extent3D dext{dw, dh, c.depth_or_layers};
         enc.CopyBufferToTexture(&mid, &dst, &dext);
+        dt.dirty_by |= kDirtyCopy;
         ++dt.depth_gen;
         ++stats.texture_copies;
     }
@@ -12571,6 +12595,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         dst.aspect = wgpu::TextureAspect::All;
         const wgpu::Extent3D extent{c.width, c.height, c.depth_or_layers};
         enc.CopyTextureToTexture(&src, &dst, &extent);
+        dt.dirty_by |= kDirtyCopy;
         ++dt.depth_gen;
         ++stats.texture_copies;
     }
@@ -13590,6 +13615,19 @@ std::string NativeExecutor::stats_json() const {
     num("clear_flushes", st.clear_flushes);
     num("clears_covered", st.clears_covered);
     num("clears_missing", st.clears_missing);
+    num("clears_skipped_clean", st.clears_skipped_clean);
+    num("clear_bytes_skipped", st.clear_bytes_skipped);
+    num("clear_dirty_write_count", st.clear_reason_count[0]);
+    num("clear_dirty_write_bytes", st.clear_reason_bytes[0]);
+    num("clear_dirty_copy_count", st.clear_reason_count[1]);
+    num("clear_dirty_copy_bytes", st.clear_reason_bytes[1]);
+    num("clear_gpu_writable_count", st.clear_reason_count[2]);
+    num("clear_gpu_writable_bytes", st.clear_reason_bytes[2]);
+    num("clear_size_lt64k", st.clear_size_count[0]);
+    num("clear_size_lt1m", st.clear_size_count[1]);
+    num("clear_size_lt4m", st.clear_size_count[2]);
+    num("clear_size_lt16m", st.clear_size_count[3]);
+    num("clear_size_ge16m", st.clear_size_count[4]);
     num("texture_copies", st.texture_copies);
     num("samplers_created", st.samplers_created);
     num("bind_group_layouts", st.bind_group_layouts);

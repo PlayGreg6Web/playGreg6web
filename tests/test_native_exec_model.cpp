@@ -2052,6 +2052,7 @@ void test_clear_model() {
     pc.zero_copies(1u << 20, &copies);
     CHECK(copies.size() == 4);
     CHECK(copied_bytes(copies) == (64 + 16 + 4 + 1) * 4);
+    CHECK(pc.total_bytes() == (64 + 16 + 4 + 1) * 4);
     for (const ZeroCopy& c : copies) {
         CHECK(c.bytes_per_row == 256 && c.y == 0 && c.z == 0 && c.depth == 1);
         CHECK(c.width == (8u >> c.mip) && c.height == (8u >> c.mip) && c.rows_per_image == c.height);

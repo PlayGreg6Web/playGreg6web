@@ -1682,8 +1682,90 @@ void test_clear_texture(NativeExecutor& ex) {
     CHECK(ex.stats().clears_missing == before.clears_missing + 1);
     CHECK(mem[6144] == 0x11 && mem[6159] == 0x11);
     CHECK(ex.stats().device_errors == before.device_errors);
+
+    // A texture nothing wrote since it was created is zero already: its clear is skipped (counted, no
+    // copy) and it still reads back zero. The same texture after a write is cleared, and reads zero again.
+    std::memset(mem.data() + 16, 0, 16);
+    const ExecutorStats s0 = ex.stats();
+    GpuCreateTexture2Payload clean = texture2(121, 4, 4, GpuTextureUsage::CopySrc | GpuTextureUsage::CopyDst, 22);
+    gpu::CommandEncoder enc4;
+    emit(enc4, GpuOpcode::CreateTexture2, bytes_of(clean));
+    emit(enc4, kGpuOpcodeClearTexture, bytes_of(GpuClearTexturePayload{121, 0}));
+    readback(enc4, 121, 0, 4, 4, 7000, 16);
+    CHECK(run(ex, enc4) == 0);
+    ex.wait_idle();
+    ex.poll();
+    bool zero_clean = u32_at(mem, 16) == 1;
+    for (int i = 0; i < 64; ++i) zero_clean &= mem[7000 + i] == 0;
+    CHECK(zero_clean);
+    CHECK(ex.stats().clears_skipped_clean == s0.clears_skipped_clean + 1);
+    CHECK(ex.stats().clear_bytes_skipped == s0.clear_bytes_skipped + 64);
+    CHECK(ex.stats().textures_cleared == s0.textures_cleared);
+    CHECK(ex.stats().clear_copies == s0.clear_copies);
+    gpu::CommandEncoder enc5;
+    write(enc5, 121, 0, 0, 0, 4, 4, 0x66);
+    CHECK(run(ex, enc5) == 0);
+    gpu::CommandEncoder enc6;
+    emit(enc6, kGpuOpcodeClearTexture, bytes_of(GpuClearTexturePayload{121, 0}));
+    emit(enc6, kGpuOpcodeClearTexture, bytes_of(GpuClearTexturePayload{121, 0}));  // clean again: skipped
+    readback(enc6, 121, 0, 4, 4, 7200, 20);
+    CHECK(run(ex, enc6) == 0);
+    ex.wait_idle();
+    ex.poll();
+    zero_clean = u32_at(mem, 20) == 1;
+    for (int i = 0; i < 64; ++i) zero_clean &= mem[7200 + i] == 0;
+    CHECK(zero_clean);
+    CHECK(ex.stats().textures_cleared == s0.textures_cleared + 1);
+    CHECK(ex.stats().clear_reason_count[0] == s0.clear_reason_count[0] + 1);  // dirtied by a write
+    CHECK(ex.stats().clears_skipped_clean == s0.clears_skipped_clean + 2);
+
+    // A texture filled by CopyTexture (recorded at the readback flush) is dirty too.
+    std::memset(mem.data() + 24, 0, 8);
+    gpu::CommandEncoder enc7;
+    emit(enc7, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(122, 4, 4, GpuTextureUsage::CopySrc | GpuTextureUsage::CopyDst, 22)));
+    write(enc7, 121, 0, 0, 0, 4, 4, 0x44);
+    GpuCopyTexturePayload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.dst_id = 122;
+    cp.src_id = 121;
+    cp.width = 4;
+    cp.height = 4;
+    cp.depth_or_layers = 1;
+    emit(enc7, kGpuOpcodeCopyTexture, bytes_of(cp));
+    readback(enc7, 122, 0, 4, 4, 7400, 24);
+    CHECK(run(ex, enc7) == 0);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(u32_at(mem, 24) == 1 && mem[7400] == 0x44);
+    gpu::CommandEncoder enc8;
+    emit(enc8, kGpuOpcodeClearTexture, bytes_of(GpuClearTexturePayload{122, 0}));
+    readback(enc8, 122, 0, 4, 4, 7600, 28);
+    CHECK(run(ex, enc8) == 0);
+    ex.wait_idle();
+    ex.poll();
+    zero_clean = u32_at(mem, 28) == 1;
+    for (int i = 0; i < 64; ++i) zero_clean &= mem[7600 + i] == 0;
+    CHECK(zero_clean);
+    CHECK(ex.stats().clear_reason_count[1] == s0.clear_reason_count[1] + 1);  // dirtied by a copy
+
+    // A texture a pass or a dispatch can write is never provably clean: cleared even if never written here.
+    gpu::CommandEncoder enc9;
+    emit(enc9, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(123, 4, 4,
+                           GpuTextureUsage::CopySrc | GpuTextureUsage::CopyDst | GpuTextureUsage::StorageBinding, 22)));
+    emit(enc9, kGpuOpcodeClearTexture, bytes_of(GpuClearTexturePayload{123, 0}));
+    readback(enc9, 123, 0, 4, 4, 7800, 12);
+    CHECK(run(ex, enc9) == 0);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(ex.stats().clear_reason_count[2] == s0.clear_reason_count[2] + 1);
+    CHECK(ex.stats().device_errors == before.device_errors);
     gpu::CommandEncoder done;
     done.destroy_resource(120);
+    done.destroy_resource(121);
+    done.destroy_resource(122);
+    done.destroy_resource(123);
     run(ex, done);
 }
 
