@@ -7,9 +7,11 @@
 
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 #include "gpu/phase_hash_counts.h"
+#include "gpu/stage_reflection.h"
 
 namespace playgta6::gpu::d3d12_guest {
 
@@ -18,7 +20,9 @@ public:
     enum class Reason : uint8_t { Unresolved, EmptySlot, Count };
     static constexpr size_t kReasons = static_cast<size_t>(Reason::Count);
     static constexpr size_t kMaxHashes = BoundedHashCounts<kReasons>::kMaxHashes;
+    static constexpr size_t kUnresolvedReasonKinds = kUnresolvedReasonKindCount;
     using Counts = HashCounts<kReasons>;
+    using UnresolvedReasonCounts = HashCounts<kUnresolvedReasonKinds>;
 
     static const char* reason_name(size_t r) { return r == 0 ? "unresolved_entry" : r == 1 ? "empty_slot" : "?"; }
 
@@ -27,23 +31,45 @@ public:
         const size_t r = static_cast<size_t>(reason);
         map_.add(hash, r, dispatch, n);
         phases_.add(current_gpu_phase(), hash, r, dispatch, n);
+        if (reason == Reason::Unresolved) {
+            constexpr size_t u = static_cast<size_t>(UnresolvedReasonKind::Unspecified);
+            (dispatch ? unresolved_reasons_.dispatches : unresolved_reasons_.draws)[u] += n;
+        }
+    }
+    void record_unresolved(uint64_t hash, UnresolvedReasonKind unresolved_reason, bool dispatch, uint64_t n = 1) {
+        std::lock_guard<std::mutex> lock(mu_);
+        constexpr size_t r = static_cast<size_t>(Reason::Unresolved);
+        map_.add(hash, r, dispatch, n);
+        phases_.add(current_gpu_phase(), hash, r, dispatch, n);
+        const size_t idx = static_cast<size_t>(unresolved_reason);
+        const size_t slot = idx < kUnresolvedReasonKinds ? idx : static_cast<size_t>(UnresolvedReasonKind::Other);
+        (dispatch ? unresolved_reasons_.dispatches : unresolved_reasons_.draws)[slot] += n;
+    }
+    void record_unresolved(uint64_t hash, std::string_view unresolved_reason, bool dispatch, uint64_t n = 1) {
+        record_unresolved(hash, classify_unresolved_reason(unresolved_reason), dispatch, n);
     }
     void reset() {
         std::lock_guard<std::mutex> lock(mu_);
         map_.clear();
         phases_.clear();
+        unresolved_reasons_ = {};
     }
     size_t tracked() const {
         std::lock_guard<std::mutex> lock(mu_);
         return map_.tracked();
     }
-    // {"tracked","max_hashes","evicted","other":{...},"entries":[...],"phases":[...]}
+    UnresolvedReasonCounts unresolved_reason_counts() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return unresolved_reasons_;
+    }
+    // {"tracked","max_hashes","evicted","other":{...},"entries":[...],"phases":[...],"unresolved_reasons":{...}}
     std::string detail_json() const;
 
 private:
     mutable std::mutex mu_;
     BoundedHashCounts<kReasons> map_;
     PhaseHashMaps<kReasons> phases_;
+    UnresolvedReasonCounts unresolved_reasons_{};
 };
 
 BindingFallbackTable& binding_fallback_table();

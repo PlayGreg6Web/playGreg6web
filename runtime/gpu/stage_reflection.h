@@ -90,6 +90,8 @@
 // Stages without an entry keep the layer's conventions (layout_from_root_signature, input element i
 // -> @location(i)).
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -145,6 +147,40 @@ enum class ReflectedSource : uint8_t {
     Unresolved,  // origin not traced by the translator: bound as the default (version >= 3), G62
 };
 
+// Sanitized per-binding unresolved-reason categories emitted by `shaders/` (PR #2565, #663) in v3
+// sidecar `"source": {"unresolved": "<reason>"}` entries, plus `Unspecified` (legacy `"unresolved":
+// true`) and `Other` (any other non-empty reason string).
+enum class UnresolvedReasonKind : uint8_t {
+    Unspecified = 0,                       // legacy "unresolved": true (or programmatic default)
+    UnwrittenSgpr = 1,                     // "unwritten_sgpr"
+    UnknownOrigin = 2,                     // "unknown_origin"
+    SystemOrUnmappedSgpr = 3,              // "system_or_unmapped_sgpr"
+    UnsupportedSaluOp = 4,                 // "unsupported_salu_op"
+    VgprSpillUntracked = 5,                // "vgpr_spill_untracked"
+    DynamicOffsetUnbounded = 6,            // "dynamic_offset_unbounded"
+    LoadedFromUnknownPtr = 7,              // "loaded_from_unknown_ptr"
+    CfgJoinConflict = 8,                   // "cfg_join_conflict"
+    PartialDescriptorOverwrite = 9,        // "partial_descriptor_overwrite"
+    ShaderCallClobber = 10,                // "shader_call_clobber"
+    DescriptorLoadedFromCbvOrBuffer = 11,  // "descriptor_loaded_from_cbv_or_buffer"
+    Other = 12,                            // custom/future non-empty reason tag
+    Count = 13,
+};
+inline constexpr size_t kUnresolvedReasonKindCount = static_cast<size_t>(UnresolvedReasonKind::Count);
+inline constexpr size_t kMaxUnresolvedReasonBytes = 128;
+
+// Stable snake_case name for an UnresolvedReasonKind ("unspecified", "shader_call_clobber", ..., "other").
+const char* unresolved_reason_kind_name(UnresolvedReasonKind kind) noexcept;
+
+// Classify a raw reason string into UnresolvedReasonKind (empty -> Unspecified, canonical 11 PR #2565
+// tags -> exact enum, any other non-empty string -> Other).
+UnresolvedReasonKind classify_unresolved_reason(std::string_view reason) noexcept;
+
+// Bounded, thread-safe interning for unresolved reason strings (lock-free reads, zero heap allocs).
+// 0 = empty/unspecified; 1..11 = canonical PR #2565 tags; >= 12 = bounded custom string pool.
+uint16_t intern_unresolved_reason(std::string_view reason) noexcept;
+std::string_view unresolved_reason_string(uint16_t reason_id) noexcept;
+
 // Largest lane-indexed window a sidecar may ask for (WebGPU's per-stage sampled-texture limit we
 // request is at most 256).
 inline constexpr uint32_t kMaxLaneIndexedWindow = 256;
@@ -189,6 +225,26 @@ struct ReflectedBinding {
     // RootDescriptor: the sidecar gave table_byte_offset with it (version >= 2), used when the root
     // parameter at user_sgpr is a descriptor table; otherwise such a table joins at slot 0.
     bool root_table_offset_given = false;
+    // Unresolved (version >= 3, PR #2565): classified reason category and compact interned string
+    // handle (0 = legacy `"unresolved": true`, 1..11 = canonical tags, >= 12 = bounded custom pool).
+    UnresolvedReasonKind unresolved_reason_kind = UnresolvedReasonKind::Unspecified;
+    uint16_t unresolved_reason_id = 0;
+
+    std::string_view unresolved_reason() const noexcept {
+        if (unresolved_reason_id != 0) {
+            return unresolved_reason_string(unresolved_reason_id);
+        }
+        if (unresolved_reason_kind != UnresolvedReasonKind::Unspecified &&
+            unresolved_reason_kind != UnresolvedReasonKind::Other) {
+            return unresolved_reason_kind_name(unresolved_reason_kind);
+        }
+        return {};
+    }
+
+    void set_unresolved_reason(std::string_view reason) noexcept {
+        unresolved_reason_kind = classify_unresolved_reason(reason);
+        unresolved_reason_id = intern_unresolved_reason(reason);
+    }
 };
 
 enum class ReflectedStage : uint8_t { Vertex = 1, Fragment = 2, Compute = 3 };
@@ -308,6 +364,9 @@ struct JoinStats {
     uint64_t vertex_inputs_defaulted = 0;
     // Bindings with an unresolved source, bound as the worker's default (on success).
     uint64_t unresolved_bindings = 0;
+    // Per-reason breakdown of `unresolved_bindings` (indexed by UnresolvedReasonKind; sums to
+    // `unresolved_bindings`; on success).
+    std::array<uint64_t, kUnresolvedReasonKindCount> unresolved_by_reason{};
     // Non-compute stages whose user-data SGPRs resolved via GFX10.3 shifted-base fallback (e.g.
     // s16 for NGG/merged VS or s12 for 4-SGPR-shifted VS) instead of the default s8 (on success).
     uint64_t shifted_user_data_base_stages = 0;
@@ -315,6 +374,14 @@ struct JoinStats {
     // (`s_res` for CbvSrvUavHeapDirectlyIndexed, `s_smp` for SamplerHeapDirectlyIndexed; on success).
     uint64_t implicit_heap_bindings = 0;
 };
+
+// Aggregate unresolved-binding breakdown across a parsed StageReflectionIndex (zero allocations).
+struct UnresolvedReasonSummary {
+    uint64_t total_unresolved_bindings = 0;
+    uint64_t stages_with_unresolved = 0;
+    std::array<uint64_t, kUnresolvedReasonKindCount> by_reason{};
+};
+UnresolvedReasonSummary summarize_unresolved_reasons(const StageReflectionIndex& index) noexcept;
 struct JoinOptions {
     // The consumer binds binding arrays (GpuLayoutFlags::BindingArrays): lane-indexed heap windows
     // join as arrays instead of failing the join.

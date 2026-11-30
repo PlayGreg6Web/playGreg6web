@@ -23,17 +23,31 @@ std::string reasons_json(const BindingFallbackTable::Counts& c) {
     }
     return o + "}";
 }
+std::string unresolved_reasons_json(const BindingFallbackTable::UnresolvedReasonCounts& c) {
+    std::string o = "{";
+    bool first = true;
+    for (size_t i = 0; i < BindingFallbackTable::kUnresolvedReasonKinds; ++i) {
+        const uint64_t n = c.draws[i] + c.dispatches[i];
+        if (n == 0) continue;
+        o += std::string(first ? "" : ",") + "\"" +
+             unresolved_reason_kind_name(static_cast<UnresolvedReasonKind>(i)) + "\":" + std::to_string(n);
+        first = false;
+    }
+    return o + "}";
+}
 }  // namespace
 
 std::string BindingFallbackTable::detail_json() const {
     std::vector<std::pair<uint64_t, BoundedHashCounts<kReasons>::Entry>> v;
     Counts other;
+    UnresolvedReasonCounts unresolved_reasons;
     uint64_t evicted = 0;
     std::string phases;
     {
         std::lock_guard<std::mutex> lock(mu_);
         v = map_.sorted();
         other = map_.other();
+        unresolved_reasons = unresolved_reasons_;
         evicted = map_.evictions();
         phases = phases_.json(&BindingFallbackTable::reason_name);
     }
@@ -51,7 +65,8 @@ std::string BindingFallbackTable::detail_json() const {
              (e.second.floor ? ", \"undercount_max\": " + std::to_string(e.second.floor) : std::string()) + "}";
         first = false;
     }
-    return o + "], \"phases\": " + phases + "}";
+    return o + "], \"phases\": " + phases + ", \"unresolved_reasons\": " + unresolved_reasons_json(unresolved_reasons) +
+           "}";
 }
 
 }  // namespace playgta6::gpu::d3d12_guest

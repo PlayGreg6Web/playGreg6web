@@ -5,11 +5,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 
 namespace playgta6::gpu {
 
@@ -67,17 +70,28 @@ bool parse_hex_stage_key(std::string_view key, uint64_t* out) noexcept {
     return true;
 }
 
+inline bool is_valid_hex4(const char* p) noexcept {
+    return kHexLut[static_cast<unsigned char>(p[0])] != 0xFFu &&
+           kHexLut[static_cast<unsigned char>(p[1])] != 0xFFu &&
+           kHexLut[static_cast<unsigned char>(p[2])] != 0xFFu &&
+           kHexLut[static_cast<unsigned char>(p[3])] != 0xFFu;
+}
+
 bool parse_double_token(std::string_view tok, double* out) {
+    if (tok.empty()) {
+        return false;
+    }
     char stack_buf[64];
+    char* end = nullptr;
     if (tok.size() < sizeof(stack_buf)) {
         std::memcpy(stack_buf, tok.data(), tok.size());
         stack_buf[tok.size()] = '\0';
-        *out = std::strtod(stack_buf, nullptr);
-        return true;
+        *out = std::strtod(stack_buf, &end);
+        return end == stack_buf + tok.size() && std::isfinite(*out);
     }
     std::string tmp(tok);
-    *out = std::strtod(tmp.c_str(), nullptr);
-    return true;
+    *out = std::strtod(tmp.c_str(), &end);
+    return end == tmp.c_str() + tmp.size() && std::isfinite(*out);
 }
 
 bool parse_u32_token(std::string_view tok, uint32_t* out) {
@@ -110,7 +124,9 @@ bool parse_u32_token(std::string_view tok, uint32_t* out) {
         return true;
     }
     double d = 0.0;
-    parse_double_token(tok, &d);
+    if (!parse_double_token(tok, &d)) {
+        return false;
+    }
     if (d < 0.0 || d > 4294967295.0 || d != static_cast<double>(static_cast<uint32_t>(d))) {
         return false;
     }
@@ -176,29 +192,39 @@ public:
                 ++at_;
                 return true;
             }
+            if (static_cast<unsigned char>(c) < 0x20u) {
+                return false;
+            }
             if (c == '\\') {
                 scratch->assign(data_ + start, at_ - start);
                 while (at_ < size_ && data_[at_] != '"') {
                     char ch = data_[at_++];
+                    if (static_cast<unsigned char>(ch) < 0x20u) {
+                        return false;
+                    }
                     if (ch == '\\') {
                         if (at_ >= size_) {
                             return false;
                         }
                         const char e = data_[at_++];
                         switch (e) {
+                            case '"': ch = '"'; break;
+                            case '\\': ch = '\\'; break;
+                            case '/': ch = '/'; break;
                             case 'n': ch = '\n'; break;
                             case 't': ch = '\t'; break;
                             case 'r': ch = '\r'; break;
                             case 'b': ch = '\b'; break;
                             case 'f': ch = '\f'; break;
                             case 'u':
-                                if (at_ + 4 > size_) {
+                                if (at_ + 4 > size_ || !is_valid_hex4(data_ + at_)) {
                                     return false;
                                 }
                                 at_ += 4;
                                 ch = '?';
                                 break;
-                            default: ch = e; break;
+                            default:
+                                return false;
                         }
                     }
                     scratch->push_back(ch);
@@ -226,16 +252,32 @@ public:
             if (c == '"') {
                 return true;
             }
+            if (static_cast<unsigned char>(c) < 0x20u) {
+                return false;
+            }
             if (c == '\\') {
                 if (at_ >= size_) {
                     return false;
                 }
                 const char e = data_[at_++];
-                if (e == 'u') {
-                    if (at_ + 4 > size_) {
+                switch (e) {
+                    case '"':
+                    case '\\':
+                    case '/':
+                    case 'b':
+                    case 'f':
+                    case 'n':
+                    case 'r':
+                    case 't':
+                        break;
+                    case 'u':
+                        if (at_ + 4 > size_ || !is_valid_hex4(data_ + at_)) {
+                            return false;
+                        }
+                        at_ += 4;
+                        break;
+                    default:
                         return false;
-                    }
-                    at_ += 4;
                 }
             }
         }
@@ -929,6 +971,9 @@ struct ParsedSource {
 
     bool has_unresolved = false;
     bool unresolved_marked = false;
+    bool unresolved_has_reason_str = false;
+    uint16_t unresolved_reason_len = 0;
+    char unresolved_reason_buf[kMaxUnresolvedReasonBytes] = {};
 
     bool has_static_sampler = false;
     bool static_sampler_ok = false;
@@ -1333,6 +1378,8 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
                 const char c = rd.peek();
                 if (c == 't' && rd.literal("true")) {
                     src->unresolved_marked = true;
+                    src->unresolved_has_reason_str = false;
+                    src->unresolved_reason_len = 0;
                     return true;
                 }
                 if (c == 'f' && rd.literal("false")) {
@@ -1346,6 +1393,12 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
                         return false;
                     }
                     src->unresolved_marked = !reason.empty();
+                    if (!reason.empty()) {
+                        src->unresolved_has_reason_str = true;
+                        const size_t n = std::min(reason.size(), kMaxUnresolvedReasonBytes);
+                        std::memcpy(src->unresolved_reason_buf, reason.data(), n);
+                        src->unresolved_reason_len = static_cast<uint16_t>(n);
+                    }
                     return true;
                 }
                 if (!rd.skip_value(depth + 1)) {
@@ -1559,8 +1612,8 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                                     return false;
                                                 }
                                                 double d = 0.0;
-                                                parse_double_token(tok, &d);
-                                                if (d >= 1.0) {
+                                                if (parse_double_token(tok, &d) && d >= 1.0 &&
+                                                    d <= static_cast<double>(UINT64_MAX)) {
                                                     a.extent = static_cast<uint64_t>(d);
                                                 }
                                             } else if (!rd.skip_value(depth + 3)) {
@@ -1851,12 +1904,13 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                                 *s3 = true;
                                                 return false;
                                             }
-                                            r.sample_type = st == "unfilterable_float"
-                                                                ? GpuTextureSampleType::UnfilterableFloat
-                                                                : st == "depth" ? GpuTextureSampleType::Depth
-                                                                : st == "sint"  ? GpuTextureSampleType::Sint
-                                                                : st == "uint"  ? GpuTextureSampleType::Uint
-                                                                                : GpuTextureSampleType::Float;
+                                            r.sample_type =
+                                                (st == "unfilterable_float" || st == "unfilterable-float")
+                                                    ? GpuTextureSampleType::UnfilterableFloat
+                                                    : st == "depth" ? GpuTextureSampleType::Depth
+                                                    : st == "sint"  ? GpuTextureSampleType::Sint
+                                                    : st == "uint"  ? GpuTextureSampleType::Uint
+                                                                    : GpuTextureSampleType::Float;
                                             return true;
                                         }
                                         if (bkey == "multisampled" && (bseen & (1u << 7)) == 0) {
@@ -1892,7 +1946,7 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                 set_err("binding group " + std::to_string(r.group) + " out of range");
                                 return true;
                             }
-                            if (psrc.is_object && psrc.rt_arena) {
+                            if (psrc.is_object && psrc.rt_arena && !psrc.has_unresolved) {
                                 if (r.group != rt_arena::kBindGroup || r.binding < rt_arena::kBindArena0 ||
                                     r.binding > rt_arena::kBindStats) {
                                     set_err("an rt_arena binding must be group 3, binding 16..21");
@@ -1920,7 +1974,30 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                         " has no source");
                                 return true;
                             }
-                            if (psrc.has_sampler_heap || psrc.has_resource_heap) {
+                            if (psrc.has_unresolved) {
+                                if (version < kStageReflectionVersionUnresolved || !psrc.unresolved_marked ||
+                                    psrc.member_count != 1) {
+                                    set_err(
+                                        "unresolved source needs \"unresolved\": true or a reason string, and version "
+                                        ">= 3");
+                                    return true;
+                                }
+                                if (r.kind == ReflectedBindingKind::Storage ||
+                                    r.kind == ReflectedBindingKind::StorageTexture) {
+                                    set_err(std::string("a ") +
+                                            (r.kind == ReflectedBindingKind::Storage ? "storage" : "storage_texture") +
+                                            " binding cannot have an unresolved source");
+                                    return true;
+                                }
+                                r.source = ReflectedSource::Unresolved;
+                                if (psrc.unresolved_has_reason_str) {
+                                    r.set_unresolved_reason(
+                                        std::string_view(psrc.unresolved_reason_buf, psrc.unresolved_reason_len));
+                                } else {
+                                    r.unresolved_reason_kind = UnresolvedReasonKind::Unspecified;
+                                    r.unresolved_reason_id = 0;
+                                }
+                            } else if (psrc.has_sampler_heap || psrc.has_resource_heap) {
                                 const bool sampler_heap = psrc.has_sampler_heap;
                                 r.source = sampler_heap ? ReflectedSource::SamplerHeap : ReflectedSource::ResourceHeap;
                                 const bool ok = sampler_heap ? psrc.sampler_heap_ok : psrc.resource_heap_ok;
@@ -2004,22 +2081,6 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                     return true;
                                 }
                                 std::memcpy(r.sampler_words, psrc.sampler_words, sizeof(r.sampler_words));
-                            } else if (psrc.has_unresolved) {
-                                if (version < kStageReflectionVersionUnresolved || !psrc.unresolved_marked ||
-                                    psrc.member_count != 1) {
-                                    set_err(
-                                        "unresolved source needs \"unresolved\": true or a reason string, and version "
-                                        ">= 3");
-                                    return true;
-                                }
-                                if (r.kind == ReflectedBindingKind::Storage ||
-                                    r.kind == ReflectedBindingKind::StorageTexture) {
-                                    set_err(std::string("a ") +
-                                            (r.kind == ReflectedBindingKind::Storage ? "storage" : "storage_texture") +
-                                            " binding cannot have an unresolved source");
-                                    return true;
-                                }
-                                r.source = ReflectedSource::Unresolved;
                             } else if (psrc.has_static_sampler) {
                                 r.source = ReflectedSource::StaticSampler;
                                 if (!psrc.static_sampler_ok) {
@@ -2034,6 +2095,12 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                 }
                                 r.user_sgpr = psrc.user_sgpr;
                                 if (psrc.root_constants) {
+                                    if (psrc.root_descriptor || psrc.has_table_byte_offset) {
+                                        set_err(
+                                            "source cannot combine root_constants with root_descriptor or "
+                                            "table_byte_offset");
+                                        return true;
+                                    }
                                     r.source = ReflectedSource::RootConstants;
                                 } else if (psrc.root_descriptor) {
                                     r.source = ReflectedSource::RootDescriptor;
@@ -2191,6 +2258,11 @@ std::string binding_key(const ReflectedBinding& b) {
             break;
         case ReflectedSource::Unresolved:
             k += " <- unresolved";
+            if (const std::string_view reason = b.unresolved_reason(); !reason.empty()) {
+                k += " (";
+                k += reason;
+                k += ")";
+            }
             break;
     }
     return k;
@@ -2669,11 +2741,31 @@ bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const Reflect
     return true;
 }
 
+// Monotonic merge of two unresolved reasons when two stages share an unresolved binding:
+// Unspecified loses to everything; canonical specific PR #2565 reasons beat generic/other tags,
+// and higher-ranked canonical reasons win (matching shaders/src/rdna2_to_wgsl/unresolved_reason.rs).
+UnresolvedReasonKind merge_unresolved_reason_kind(UnresolvedReasonKind a, UnresolvedReasonKind b) noexcept {
+    if (a == UnresolvedReasonKind::Unspecified) return b;
+    if (b == UnresolvedReasonKind::Unspecified) return a;
+    if (a == b) return a;
+    auto rank = [](UnresolvedReasonKind k) noexcept -> uint8_t {
+        if (k == UnresolvedReasonKind::Other) {
+            return static_cast<uint8_t>(UnresolvedReasonKind::UnknownOrigin) + 1u;
+        }
+        const uint8_t raw = static_cast<uint8_t>(k);
+        return raw >= static_cast<uint8_t>(UnresolvedReasonKind::SystemOrUnmappedSgpr)
+                   ? static_cast<uint8_t>(raw + 1u)
+                   : raw;
+    };
+    return rank(a) >= rank(b) ? a : b;
+}
+
 struct StageJoinedBinding {
     std::pair<uint32_t, uint32_t> key{};
     const ReflectedBinding* src = nullptr;
     bridge::LayoutBinding lb{};
     bool unresolved = false;
+    UnresolvedReasonKind unresolved_reason = UnresolvedReasonKind::Unspecified;
     bool outside_rs = false;
     bool lane_array = false;
     bool lane_scalar = false;
@@ -2787,6 +2879,7 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
         lb.join.binding = b.binding;
         lb.entry.visibility = st.visibility;
         bool is_unresolved = false;
+        UnresolvedReasonKind unresolved_reason = UnresolvedReasonKind::Unspecified;
         bool is_outside_rs = false;
         bool is_lane_array = false;
         bool is_lane_scalar = false;
@@ -2978,6 +3071,7 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
                                                           : d3d::DescriptorRangeType::Srv;
             reg = space = d3d::kNoIndex;
             is_unresolved = true;
+            unresolved_reason = b.unresolved_reason_kind;
         } else if (b.source == ReflectedSource::StaticSampler) {
             cls = d3d::DescriptorRangeType::Sampler;
             if (b.static_sampler < rs.static_samplers.size()) {
@@ -3232,6 +3326,7 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
                                                    &b,
                                                    lb,
                                                    is_unresolved,
+                                                   unresolved_reason,
                                                    is_outside_rs,
                                                    is_lane_array,
                                                    is_lane_scalar,
@@ -3286,6 +3381,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
         uint64_t packed_key = 0;  // (uint64_t{group} << 32) | binding
         bridge::LayoutBinding lb{};
         bool unresolved = false;
+        UnresolvedReasonKind unresolved_reason = UnresolvedReasonKind::Unspecified;
         bool outside_rs = false;
         bool lane_array = false;
         bool lane_scalar = false;
@@ -3436,13 +3532,16 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
             }
             if (found_idx == SIZE_MAX) {
                 joined_keys.push_back(pk);
-                joined.push_back(JoinedBinding{pk, sb.lb, sb.unresolved, sb.outside_rs, sb.lane_array, sb.lane_scalar,
-                                               sb.root_table, sb.implicit_heap});
+                joined.push_back(JoinedBinding{pk, sb.lb, sb.unresolved, sb.unresolved_reason, sb.outside_rs,
+                                               sb.lane_array, sb.lane_scalar, sb.root_table, sb.implicit_heap});
             } else if (JoinedBinding& existing = joined[found_idx]; same_binding(existing.lb, sb.lb)) {
                 existing.lb.entry.visibility |= sb.lb.entry.visibility;
                 existing.lb.entry.min_binding_size =
                     std::max(existing.lb.entry.min_binding_size, sb.lb.entry.min_binding_size);
                 existing.unresolved = existing.unresolved && sb.unresolved;
+                existing.unresolved_reason =
+                    existing.unresolved ? merge_unresolved_reason_kind(existing.unresolved_reason, sb.unresolved_reason)
+                                        : UnresolvedReasonKind::Unspecified;
                 existing.outside_rs = existing.outside_rs || sb.outside_rs;
                 existing.lane_array = existing.lane_array || sb.lane_array;
                 existing.lane_scalar = existing.lane_scalar || sb.lane_scalar;
@@ -3459,6 +3558,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                     existing.lb.entry.visibility = vis;
                     existing.lb.entry.min_binding_size = min_sz;
                     existing.unresolved = false;
+                    existing.unresolved_reason = UnresolvedReasonKind::Unspecified;
                     existing.outside_rs = sb.outside_rs;
                     existing.lane_array = sb.lane_array;
                     existing.lane_scalar = sb.lane_scalar;
@@ -3493,6 +3593,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
     uint64_t lane_arrays = 0;
     uint64_t root_tables = 0;
     uint64_t unresolved = 0;
+    std::array<uint64_t, kUnresolvedReasonKindCount> unresolved_by_reason{};
     uint64_t implicit_heap = 0;
     for (const JoinedBinding& jb : joined) {
         const uint32_t grp = static_cast<uint32_t>(jb.packed_key >> 32);
@@ -3511,6 +3612,10 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
         }
         if (jb.unresolved) {
             ++unresolved;
+            const size_t ridx = static_cast<size_t>(jb.unresolved_reason);
+            if (ridx < unresolved_by_reason.size()) {
+                ++unresolved_by_reason[ridx];
+            }
         }
         if (jb.implicit_heap) {
             ++implicit_heap;
@@ -3534,6 +3639,9 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
         stats->lane_indexed_arrays += lane_arrays;
         stats->root_descriptor_tables += root_tables;
         stats->unresolved_bindings += unresolved;
+        for (size_t i = 0; i < unresolved_by_reason.size(); ++i) {
+            stats->unresolved_by_reason[i] += unresolved_by_reason[i];
+        }
         stats->shifted_user_data_base_stages += shifted_stages;
         stats->implicit_heap_bindings += implicit_heap;
     }
@@ -3860,6 +3968,166 @@ std::vector<InterstageLocationRemap> compute_interstage_location_remaps(const St
         return a.ps_location < b.ps_location;
     });
     return remaps;
+}
+
+namespace {
+
+inline constexpr const char* kUnresolvedReasonNames[kUnresolvedReasonKindCount] = {
+    "unspecified",
+    "unwritten_sgpr",
+    "unknown_origin",
+    "system_or_unmapped_sgpr",
+    "unsupported_salu_op",
+    "vgpr_spill_untracked",
+    "dynamic_offset_unbounded",
+    "loaded_from_unknown_ptr",
+    "cfg_join_conflict",
+    "partial_descriptor_overwrite",
+    "shader_call_clobber",
+    "descriptor_loaded_from_cbv_or_buffer",
+    "other",
+};
+
+inline constexpr uint16_t kFirstCustomReasonId = static_cast<uint16_t>(UnresolvedReasonKind::Other);
+inline constexpr size_t kMaxCustomUnresolvedReasons = 256;
+inline constexpr uint16_t kOverflowCustomReasonId = 0xFFFFu;
+
+struct CustomReasonSlot {
+    uint16_t len = 0;
+    char text[kMaxUnresolvedReasonBytes + 1] = {};
+};
+
+struct CustomReasonPool {
+    std::mutex write_mu;
+    std::atomic<uint32_t> count{0};
+    std::array<CustomReasonSlot, kMaxCustomUnresolvedReasons> slots{};
+};
+
+CustomReasonPool& custom_reason_pool() {
+    static CustomReasonPool pool;
+    return pool;
+}
+
+}  // namespace
+
+const char* unresolved_reason_kind_name(UnresolvedReasonKind kind) noexcept {
+    const size_t idx = static_cast<size_t>(kind);
+    return idx < kUnresolvedReasonKindCount ? kUnresolvedReasonNames[idx] : "other";
+}
+
+UnresolvedReasonKind classify_unresolved_reason(std::string_view reason) noexcept {
+    if (reason.empty()) {
+        return UnresolvedReasonKind::Unspecified;
+    }
+    switch (reason[0]) {
+        case 'u':
+            if (reason == "unwritten_sgpr") return UnresolvedReasonKind::UnwrittenSgpr;
+            if (reason == "unknown_origin") return UnresolvedReasonKind::UnknownOrigin;
+            if (reason == "unsupported_salu_op") return UnresolvedReasonKind::UnsupportedSaluOp;
+            return UnresolvedReasonKind::Other;
+        case 's':
+            if (reason == "system_or_unmapped_sgpr") return UnresolvedReasonKind::SystemOrUnmappedSgpr;
+            if (reason == "shader_call_clobber") return UnresolvedReasonKind::ShaderCallClobber;
+            return UnresolvedReasonKind::Other;
+        case 'v':
+            if (reason == "vgpr_spill_untracked") return UnresolvedReasonKind::VgprSpillUntracked;
+            return UnresolvedReasonKind::Other;
+        case 'd':
+            if (reason == "dynamic_offset_unbounded") return UnresolvedReasonKind::DynamicOffsetUnbounded;
+            if (reason == "descriptor_loaded_from_cbv_or_buffer") {
+                return UnresolvedReasonKind::DescriptorLoadedFromCbvOrBuffer;
+            }
+            return UnresolvedReasonKind::Other;
+        case 'l':
+            if (reason == "loaded_from_unknown_ptr") return UnresolvedReasonKind::LoadedFromUnknownPtr;
+            return UnresolvedReasonKind::Other;
+        case 'c':
+            if (reason == "cfg_join_conflict") return UnresolvedReasonKind::CfgJoinConflict;
+            return UnresolvedReasonKind::Other;
+        case 'p':
+            if (reason == "partial_descriptor_overwrite") return UnresolvedReasonKind::PartialDescriptorOverwrite;
+            return UnresolvedReasonKind::Other;
+        default:
+            return UnresolvedReasonKind::Other;
+    }
+}
+
+uint16_t intern_unresolved_reason(std::string_view reason) noexcept {
+    if (reason.empty()) {
+        return 0;
+    }
+    const UnresolvedReasonKind kind = classify_unresolved_reason(reason);
+    if (kind != UnresolvedReasonKind::Other) {
+        return static_cast<uint16_t>(kind);
+    }
+    const size_t n = std::min(reason.size(), kMaxUnresolvedReasonBytes);
+    CustomReasonPool& pool = custom_reason_pool();
+    const uint32_t observed = pool.count.load(std::memory_order_acquire);
+    for (uint32_t i = 0; i < observed; ++i) {
+        const CustomReasonSlot& s = pool.slots[i];
+        if (s.len == n && std::memcmp(s.text, reason.data(), n) == 0) {
+            return static_cast<uint16_t>(kFirstCustomReasonId + i);
+        }
+    }
+    std::lock_guard<std::mutex> lock(pool.write_mu);
+    const uint32_t current = pool.count.load(std::memory_order_relaxed);
+    for (uint32_t i = observed; i < current; ++i) {
+        const CustomReasonSlot& s = pool.slots[i];
+        if (s.len == n && std::memcmp(s.text, reason.data(), n) == 0) {
+            return static_cast<uint16_t>(kFirstCustomReasonId + i);
+        }
+    }
+    if (current >= kMaxCustomUnresolvedReasons) {
+        return kOverflowCustomReasonId;
+    }
+    CustomReasonSlot& dst = pool.slots[current];
+    std::memcpy(dst.text, reason.data(), n);
+    dst.text[n] = '\0';
+    dst.len = static_cast<uint16_t>(n);
+    pool.count.store(current + 1u, std::memory_order_release);
+    return static_cast<uint16_t>(kFirstCustomReasonId + current);
+}
+
+std::string_view unresolved_reason_string(uint16_t reason_id) noexcept {
+    if (reason_id == 0) {
+        return {};
+    }
+    if (reason_id < kFirstCustomReasonId) {
+        return kUnresolvedReasonNames[reason_id];
+    }
+    if (reason_id == kOverflowCustomReasonId) {
+        return "other";
+    }
+    const uint32_t idx = static_cast<uint32_t>(reason_id - kFirstCustomReasonId);
+    const CustomReasonPool& pool = custom_reason_pool();
+    if (idx < pool.count.load(std::memory_order_acquire)) {
+        const CustomReasonSlot& s = pool.slots[idx];
+        return std::string_view(s.text, s.len);
+    }
+    return {};
+}
+
+UnresolvedReasonSummary summarize_unresolved_reasons(const StageReflectionIndex& index) noexcept {
+    UnresolvedReasonSummary summary;
+    for (const auto& [hash, stage] : index) {
+        (void)hash;
+        bool stage_had_unresolved = false;
+        for (const ReflectedBinding& b : stage.bindings) {
+            if (b.source != ReflectedSource::Unresolved) {
+                continue;
+            }
+            stage_had_unresolved = true;
+            ++summary.total_unresolved_bindings;
+            const size_t ridx = static_cast<size_t>(b.unresolved_reason_kind);
+            if (ridx < summary.by_reason.size()) {
+                ++summary.by_reason[ridx];
+            }
+        }
+        if (stage_had_unresolved) {
+            ++summary.stages_with_unresolved;
+        }
+    }
+    return summary;
 }
 
 }  // namespace playgta6::gpu

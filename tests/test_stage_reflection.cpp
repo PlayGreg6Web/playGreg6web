@@ -1212,6 +1212,10 @@ void test_unresolved_source() {
     const StageReflection& ps = index.at(0xe1);
     CHECK(ps.bindings.size() == 3 && ps.bindings[1].source == ReflectedSource::Unresolved &&
           ps.bindings[2].source == ReflectedSource::Unresolved);
+    CHECK(ps.bindings[1].unresolved_reason_kind == UnresolvedReasonKind::Unspecified &&
+          ps.bindings[1].unresolved_reason().empty() && ps.bindings[1].unresolved_reason_id == 0);
+    CHECK(ps.bindings[2].unresolved_reason_kind == UnresolvedReasonKind::Other &&
+          ps.bindings[2].unresolved_reason() == "cb_dynamic_offset");
 
     d3d::RootSignatureDesc desc;
     d3d::RootParameterDesc constants;
@@ -3390,6 +3394,8 @@ void test_large_sidecar_streaming_and_edge_cases() {
         CHECK(re_idx.size() == 2);
         CHECK(re_idx.at(0xbeefull).bindings[0].table_byte_offset == 100u);
         CHECK(re_idx.at(0xcafeull).bindings[0].source == ReflectedSource::Unresolved);
+        CHECK(re_idx.at(0xcafeull).bindings[0].unresolved_reason_kind == UnresolvedReasonKind::Other);
+        CHECK(re_idx.at(0xcafeull).bindings[0].unresolved_reason() == "esc\"quote");
     }
 
     // 3. Malformed JSON, depth > 32, bad stage keys, trailing data, and non-object root rejection.
@@ -3533,6 +3539,238 @@ void test_fssm_positional_vertex_inputs() {
     }
 }
 
+// PR #2565 (#663, #651, #482): sanitized per-binding unresolved reason strings, preservation across
+// input buffer lifetime, malformed/escaped JSON hardening, JoinStats::unresolved_by_reason, and
+// StageReflectionIndex unresolved summaries.
+void test_unresolved_reason_preservation_and_tracking() {
+    struct CanonicalCase {
+        const char* tag;
+        UnresolvedReasonKind kind;
+    };
+    const CanonicalCase canonical[] = {
+        {"unwritten_sgpr", UnresolvedReasonKind::UnwrittenSgpr},
+        {"unknown_origin", UnresolvedReasonKind::UnknownOrigin},
+        {"system_or_unmapped_sgpr", UnresolvedReasonKind::SystemOrUnmappedSgpr},
+        {"unsupported_salu_op", UnresolvedReasonKind::UnsupportedSaluOp},
+        {"vgpr_spill_untracked", UnresolvedReasonKind::VgprSpillUntracked},
+        {"dynamic_offset_unbounded", UnresolvedReasonKind::DynamicOffsetUnbounded},
+        {"loaded_from_unknown_ptr", UnresolvedReasonKind::LoadedFromUnknownPtr},
+        {"cfg_join_conflict", UnresolvedReasonKind::CfgJoinConflict},
+        {"partial_descriptor_overwrite", UnresolvedReasonKind::PartialDescriptorOverwrite},
+        {"shader_call_clobber", UnresolvedReasonKind::ShaderCallClobber},
+        {"descriptor_loaded_from_cbv_or_buffer", UnresolvedReasonKind::DescriptorLoadedFromCbvOrBuffer},
+    };
+
+    // 1. Parse all 11 canonical PR #2565 tags, legacy boolean true, custom strings, and escaped
+    //    strings from a temporary buffer that is immediately overwritten to verify owned interning.
+    StageReflectionIndex idx;
+    std::string error;
+    {
+        std::string doc = R"({"schema":"playgta6-stage-reflection","version":3,"stages":{)";
+        doc += R"("0x0000000000002565":{"stage":"fragment","bindings":[)";
+        uint32_t bnum = 0;
+        for (const CanonicalCase& c : canonical) {
+            if (bnum != 0) doc += ',';
+            doc += R"({"group":0,"binding":)" + std::to_string(bnum) +
+                   R"(,"kind":"texture","view_dimension":"2d","sample_type":"unfilterable-float","source":{"unresolved":")" +
+                   c.tag + R"("}})";
+            ++bnum;
+        }
+        // Legacy boolean true
+        doc += R"(,{"group":0,"binding":)" + std::to_string(bnum++) +
+               R"(,"kind":"sampler","source":{"unresolved":true}})";
+        // Custom tag + escaped JSON string + repeated custom tag (dedup)
+        doc += R"(,{"group":0,"binding":)" + std::to_string(bnum++) +
+               R"(,"kind":"uniform","min_binding_size_bytes":32,"source":{"unresolved":"custom_tag_2565"}})";
+        doc += R"(,{"group":0,"binding":)" + std::to_string(bnum++) +
+               R"(,"kind":"read_only_storage","source":{"unresolved":"esc\"q\\b\/s\ttab"}})";
+        doc += R"(,{"group":0,"binding":)" + std::to_string(bnum++) +
+               R"(,"kind":"comparison_sampler","source":{"unresolved":"custom_tag_2565"}})";
+        // Overlong custom tag (> kMaxUnresolvedReasonBytes): safely clamped
+        const std::string long_tag(kMaxUnresolvedReasonBytes + 40, 'x');
+        doc += R"(,{"group":0,"binding":)" + std::to_string(bnum++) +
+               R"(,"kind":"texture","source":{"unresolved":")" + long_tag + R"("}})";
+        doc += R"(]},)";
+        // Second stage with zero unresolved bindings + third stage with 1 unresolved binding
+        doc += R"("0x0000000000002566":{"stage":"vertex","bindings":[)";
+        doc += R"({"group":0,"binding":0,"kind":"uniform","source":{"user_sgpr":8,"root_constants":true}}]},)";
+        doc += R"("0x0000000000002567":{"stage":"compute","bindings":[)";
+        doc += R"({"group":0,"binding":0,"kind":"texture","source":{"unresolved":"shader_call_clobber"}}]})";
+        doc += R"(}})";
+
+        CHECK(parse_stage_reflection_json(doc, &idx, &error));
+        CHECK(error.empty());
+        // Overwrite and destroy the input JSON buffer to prove zero dangling string_views.
+        std::fill(doc.begin(), doc.end(), 'Z');
+    }
+
+    CHECK(idx.size() == 3);
+    const StageReflection& ps = idx.at(0x2565ull);
+    CHECK(ps.bindings.size() == 16);
+    if (ps.bindings.size() == 16) {
+        for (size_t i = 0; i < 11; ++i) {
+            const ReflectedBinding& b = ps.bindings[i];
+            CHECK(b.source == ReflectedSource::Unresolved);
+            CHECK(b.sample_type == GpuTextureSampleType::UnfilterableFloat);
+            CHECK(b.unresolved_reason_kind == canonical[i].kind);
+            CHECK(b.unresolved_reason() == canonical[i].tag);
+            CHECK(std::string_view(unresolved_reason_kind_name(b.unresolved_reason_kind)) == canonical[i].tag);
+            CHECK(b.unresolved_reason_id == static_cast<uint16_t>(canonical[i].kind));
+        }
+        // Legacy boolean true
+        CHECK(ps.bindings[11].source == ReflectedSource::Unresolved);
+        CHECK(ps.bindings[11].unresolved_reason_kind == UnresolvedReasonKind::Unspecified);
+        CHECK(ps.bindings[11].unresolved_reason_id == 0);
+        CHECK(ps.bindings[11].unresolved_reason().empty());
+        // Custom & escaped tags
+        CHECK(ps.bindings[12].unresolved_reason_kind == UnresolvedReasonKind::Other);
+        CHECK(ps.bindings[12].unresolved_reason() == "custom_tag_2565");
+        CHECK(ps.bindings[13].unresolved_reason_kind == UnresolvedReasonKind::Other);
+        CHECK(ps.bindings[13].unresolved_reason() == "esc\"q\\b/s\ttab");
+        // Deduplicated custom tag ID
+        CHECK(ps.bindings[14].unresolved_reason_kind == UnresolvedReasonKind::Other);
+        CHECK(ps.bindings[14].unresolved_reason_id == ps.bindings[12].unresolved_reason_id);
+        // Clamped overlong custom tag
+        CHECK(ps.bindings[15].unresolved_reason_kind == UnresolvedReasonKind::Other);
+        CHECK(ps.bindings[15].unresolved_reason().size() == kMaxUnresolvedReasonBytes);
+        CHECK(ps.bindings[15].unresolved_reason() == std::string(kMaxUnresolvedReasonBytes, 'x'));
+    }
+
+    // 2. StageReflectionIndex summary helper matches parsed bindings exactly.
+    const UnresolvedReasonSummary summary = summarize_unresolved_reasons(idx);
+    CHECK(summary.total_unresolved_bindings == 17);
+    CHECK(summary.stages_with_unresolved == 2);
+    CHECK(summary.by_reason[static_cast<size_t>(UnresolvedReasonKind::Unspecified)] == 1);
+    CHECK(summary.by_reason[static_cast<size_t>(UnresolvedReasonKind::ShaderCallClobber)] == 2);
+    CHECK(summary.by_reason[static_cast<size_t>(UnresolvedReasonKind::CfgJoinConflict)] == 1);
+    CHECK(summary.by_reason[static_cast<size_t>(UnresolvedReasonKind::DescriptorLoadedFromCbvOrBuffer)] == 1);
+    CHECK(summary.by_reason[static_cast<size_t>(UnresolvedReasonKind::Other)] == 4);
+    uint64_t summary_sum = 0;
+    for (uint64_t c : summary.by_reason) summary_sum += c;
+    CHECK(summary_sum == summary.total_unresolved_bindings);
+
+    // 3. JoinStats::unresolved_by_reason on single-stage join.
+    const d3d::RootSignatureDesc rs = ui_root_signature();
+    bridge::PipelineLayoutDesc layout;
+    std::string report;
+    JoinStats stats;
+    CHECK(join_pipeline_layout(rs, false, {{GpuShaderStageBits::Fragment, &ps}}, &layout, &report, &stats));
+    CHECK(report.empty() && stats.unresolved_bindings == 16);
+    CHECK(stats.unresolved_by_reason[static_cast<size_t>(UnresolvedReasonKind::Unspecified)] == 1);
+    CHECK(stats.unresolved_by_reason[static_cast<size_t>(UnresolvedReasonKind::ShaderCallClobber)] == 1);
+    CHECK(stats.unresolved_by_reason[static_cast<size_t>(UnresolvedReasonKind::DescriptorLoadedFromCbvOrBuffer)] == 1);
+    CHECK(stats.unresolved_by_reason[static_cast<size_t>(UnresolvedReasonKind::Other)] == 4);
+    uint64_t join_sum = 0;
+    for (uint64_t c : stats.unresolved_by_reason) join_sum += c;
+    CHECK(join_sum == stats.unresolved_bindings);
+
+    // 4. Multi-stage merging of unresolved reasons:
+    //    - binding 0: VS Unspecified + PS ShaderCallClobber -> ShaderCallClobber (counted once)
+    //    - binding 1: VS UnwrittenSgpr + PS DescriptorLoadedFromCbvOrBuffer -> DescriptorLoadedFromCbvOrBuffer
+    //    - binding 2: VS resolved table + PS CfgJoinConflict -> resolved (0 unresolved)
+    StageReflection vs_m, ps_m;
+    vs_m.stage = ReflectedStage::Vertex;
+    ps_m.stage = ReflectedStage::Fragment;
+    {
+        ReflectedBinding v0, p0;
+        v0.group = p0.group = 0;
+        v0.binding = p0.binding = 0;
+        v0.kind = p0.kind = ReflectedBindingKind::Uniform;
+        v0.source = p0.source = ReflectedSource::Unresolved;
+        v0.unresolved_reason_kind = UnresolvedReasonKind::Unspecified;
+        p0.set_unresolved_reason("shader_call_clobber");
+
+        ReflectedBinding v1, p1;
+        v1.group = p1.group = 0;
+        v1.binding = p1.binding = 1;
+        v1.kind = p1.kind = ReflectedBindingKind::Texture;
+        v1.source = p1.source = ReflectedSource::Unresolved;
+        v1.set_unresolved_reason("unwritten_sgpr");
+        p1.set_unresolved_reason("descriptor_loaded_from_cbv_or_buffer");
+
+        ReflectedBinding v2, p2;
+        v2.group = p2.group = 0;
+        v2.binding = p2.binding = 2;
+        v2.kind = p2.kind = ReflectedBindingKind::Uniform;
+        v2.source = ReflectedSource::Table;
+        v2.user_sgpr = 8;
+        v2.table_byte_offset = 32;
+        p2.source = ReflectedSource::Unresolved;
+        p2.set_unresolved_reason("cfg_join_conflict");
+
+        vs_m.bindings = {v0, v1, v2};
+        ps_m.bindings = {p0, p1, p2};
+    }
+    stats = {};
+    report.clear();
+    CHECK(join_pipeline_layout(rs, false, {{GpuShaderStageBits::Vertex, &vs_m}, {GpuShaderStageBits::Fragment, &ps_m}},
+                               &layout, &report, &stats));
+    CHECK(report.empty() && stats.unresolved_bindings == 2);
+    CHECK(stats.unresolved_by_reason[static_cast<size_t>(UnresolvedReasonKind::Unspecified)] == 0);
+    CHECK(stats.unresolved_by_reason[static_cast<size_t>(UnresolvedReasonKind::UnwrittenSgpr)] == 0);
+    CHECK(stats.unresolved_by_reason[static_cast<size_t>(UnresolvedReasonKind::CfgJoinConflict)] == 0);
+    CHECK(stats.unresolved_by_reason[static_cast<size_t>(UnresolvedReasonKind::ShaderCallClobber)] == 1);
+    CHECK(stats.unresolved_by_reason[static_cast<size_t>(UnresolvedReasonKind::DescriptorLoadedFromCbvOrBuffer)] == 1);
+
+    // 5. Writable unresolved with reason string: rejected in join_pipeline_layout with reason in report,
+    //    and stats->unresolved_by_reason remains untouched.
+    {
+        StageReflection bad_w;
+        ReflectedBinding wb;
+        wb.group = 0;
+        wb.binding = 0;
+        wb.kind = ReflectedBindingKind::Storage;
+        wb.source = ReflectedSource::Unresolved;
+        wb.set_unresolved_reason("shader_call_clobber");
+        bad_w.bindings = {wb};
+        JoinStats fail_stats;
+        bridge::PipelineLayoutDesc untouched;
+        report.clear();
+        CHECK(!join_pipeline_layout(rs, false, {{GpuShaderStageBits::Fragment, &bad_w}}, &untouched, &report,
+                                    &fail_stats));
+        CHECK(report.find("<- unresolved (shader_call_clobber)") != std::string::npos);
+        CHECK(fail_stats.unresolved_bindings == 0);
+        for (uint64_t c : fail_stats.unresolved_by_reason) {
+            CHECK(c == 0);
+        }
+    }
+
+    // 6. Reject malformed JSON strings, false/empty/non-string unresolved values, writable string
+    //    reasons, duplicate unresolved keys, and mixed source combinations.
+    const char* bad_docs[] = {
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"unresolved":false}}]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"unresolved":""}}]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"unresolved":null}}]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"unresolved":42}}]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"unresolved":{}}}]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute","bindings":[{"group":0,"binding":0,"kind":"storage","source":{"unresolved":"shader_call_clobber"}}]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute","bindings":[{"group":0,"binding":0,"kind":"storage_texture","storage_format":18,"source":{"unresolved":"cfg_join_conflict"}}]}}})",
+        // Unterminated string
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"unresolved":"unterminated}}}]}}})",
+        // Invalid escape sequence (\x)
+        "{\"schema\":\"playgta6-stage-reflection\",\"version\":3,\"stages\":{\"0x1\":{\"stage\":\"fragment\",\"bindings\":[{\"group\":0,\"binding\":0,\"kind\":\"texture\",\"source\":{\"unresolved\":\"bad\\xescape\"}}]}}}",
+        // Unescaped control character (raw newline) inside string
+        "{\"schema\":\"playgta6-stage-reflection\",\"version\":3,\"stages\":{\"0x1\":{\"stage\":\"fragment\",\"bindings\":[{\"group\":0,\"binding\":0,\"kind\":\"texture\",\"source\":{\"unresolved\":\"raw\nnewline\"}}]}}}",
+        // Non-hex \uXXXX escape
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"unresolved":"\uZZZZ"}}]}}})",
+        // Duplicate unresolved key
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"unresolved":"shader_call_clobber","unresolved":"cfg_join_conflict"}}]}}})",
+        // Mixed unresolved with higher-priority source keys
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"sampler","source":{"inline_sampler":{"sdwords":[146,15728640,139460608,0]},"unresolved":"shader_call_clobber"}}]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"resource_heap":{"base_user_sgpr":11,"stride":32,"index":{"user_sgpr":9,"shift":5}},"unresolved":"cfg_join_conflict"}}]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute","bindings":[{"group":3,"binding":16,"kind":"read_only_storage","source":{"rt_arena":true,"unresolved":"shader_call_clobber"}}]}}})",
+        // Mixed root_constants + root_descriptor / table_byte_offset
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"uniform","source":{"user_sgpr":8,"root_constants":true,"root_descriptor":true}}]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"uniform","source":{"user_sgpr":8,"root_constants":true,"table_byte_offset":0}}]}}})",
+    };
+    for (const char* bad_doc : bad_docs) {
+        StageReflectionIndex rejected;
+        error.clear();
+        CHECK(!parse_stage_reflection_json(bad_doc, &rejected, &error));
+        CHECK(!error.empty());
+    }
+}
+
 int main() {
     test_rt_arena_bindings();
     test_mesh_output();
@@ -3566,6 +3804,7 @@ int main() {
     test_interstage_location_remaps();
     test_large_sidecar_streaming_and_edge_cases();
     test_fssm_positional_vertex_inputs();
+    test_unresolved_reason_preservation_and_tracking();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_stage_reflection: %d failure(s)\n", g_failures);
         return 1;

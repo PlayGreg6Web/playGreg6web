@@ -71,6 +71,44 @@ int main() {
     dt.reset();
     CHECK(has(dt.detail_json(), "\"phases\": []"));
 
+    // Per-reason unresolved tracking (PR #2565 / #663 / #482): legacy Reason::Unresolved maps to
+    // "unspecified", while record_unresolved() preserves canonical PR #2565 and custom tags.
+    BindingFallbackTable ur;
+    set_current_gpu_phase(2);
+    ur.record(0x111, BindingFallbackTable::Reason::Unresolved, false, 4);
+    ur.record(0x111, BindingFallbackTable::Reason::EmptySlot, false, 5);  // does not touch unresolved_reasons
+    ur.record_unresolved(0x222, playgta6::gpu::UnresolvedReasonKind::ShaderCallClobber, false, 3);
+    ur.record_unresolved(0x333, "descriptor_loaded_from_cbv_or_buffer", true, 2);
+    ur.record_unresolved(0x444, "cb_dynamic_offset", false, 1);
+    ur.record_unresolved(0x555, "", true, 2);  // empty reason -> unspecified
+    const auto urc = ur.unresolved_reason_counts();
+    using URK = playgta6::gpu::UnresolvedReasonKind;
+    CHECK(urc.draws[static_cast<size_t>(URK::Unspecified)] == 4);
+    CHECK(urc.dispatches[static_cast<size_t>(URK::Unspecified)] == 2);
+    CHECK(urc.draws[static_cast<size_t>(URK::ShaderCallClobber)] == 3);
+    CHECK(urc.dispatches[static_cast<size_t>(URK::DescriptorLoadedFromCbvOrBuffer)] == 2);
+    CHECK(urc.draws[static_cast<size_t>(URK::Other)] == 1);
+    CHECK(urc.total() == 12);
+    const std::string urj = ur.detail_json();
+    CHECK(has(urj, "\"unresolved_reasons\": {"));
+    CHECK(has(urj, "\"unspecified\":6"));
+    CHECK(has(urj, "\"shader_call_clobber\":3"));
+    CHECK(has(urj, "\"descriptor_loaded_from_cbv_or_buffer\":2"));
+    CHECK(has(urj, "\"other\":1"));
+    CHECK(!has(urj, "\"cfg_join_conflict\""));  // zero-count reasons omitted
+    // Eviction past kMaxHashes preserves exact aggregate unresolved_reasons counts.
+    for (uint64_t i = 1; i <= BindingFallbackTable::kMaxHashes + 15; ++i) {
+        ur.record_unresolved(0x10000 + i, URK::CfgJoinConflict, false, 1);
+    }
+    CHECK(ur.tracked() == BindingFallbackTable::kMaxHashes);
+    CHECK(ur.unresolved_reason_counts().draws[static_cast<size_t>(URK::CfgJoinConflict)] ==
+          BindingFallbackTable::kMaxHashes + 15);
+    CHECK(has(ur.detail_json(),
+              ("\"cfg_join_conflict\":" + std::to_string(BindingFallbackTable::kMaxHashes + 15)).c_str()));
+    ur.reset();
+    CHECK(ur.tracked() == 0 && ur.unresolved_reason_counts().total() == 0 &&
+          has(ur.detail_json(), "\"unresolved_reasons\": {}"));
+
     set_current_gpu_phase(0);
     if (g_failures == 0) {
         std::printf("test_binding_fallbacks: ok\n");
