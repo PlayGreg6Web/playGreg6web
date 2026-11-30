@@ -153,6 +153,30 @@ fn is_pure_definition(rhs: &str) -> bool {
         "@llvm.bswap.",
         "@llvm.fshl.",
         "@llvm.fshr.",
+        "@llvm.abs.",
+        "@llvm.smax.",
+        "@llvm.smin.",
+        "@llvm.umax.",
+        "@llvm.umin.",
+        "@llvm.sqrt.",
+        "@llvm.rint.",
+        "@llvm.floor.",
+        "@llvm.ceil.",
+        "@llvm.trunc.",
+        "@llvm.sadd.sat.",
+        "@llvm.uadd.sat.",
+        "@llvm.ssub.sat.",
+        "@llvm.usub.sat.",
+        "@llvm.fptosi.sat.",
+        "@llvm.wasm.swizzle",
+        "@llvm.wasm.narrow.",
+        "@llvm.wasm.dot",
+        "@llvm.wasm.avgr.",
+        "@llvm.wasm.bitmask.",
+        "@llvm.wasm.extadd.pairwise.",
+        "@llvm.wasm.bitselect.",
+        "@llvm.wasm.q15mulr.",
+        "@llvm.wasm.anytrue.",
     ];
     if PURE.iter().any(|op| rhs.starts_with(op)) {
         return true;
@@ -184,23 +208,102 @@ fn is_pure_definition(rhs: &str) -> bool {
 /// forwarding plus [`drop_overwritten_slot_stores`] then leave the reloads of values the caller
 /// overwrites before reading (typically the flags after a call) without a single use.
 /// Appends [`TBAA_STATE_TAG`] to every load/store of a `%state.*` field and [`TBAA_GUEST_TAG`]
-/// to every load/store through an `inttoptr` result (a guest pointer), see
-/// [`super::TBAA_METADATA`]. With both classes tagged LLVM drops state stores of values that are
-/// still in the state and keeps state values in registers across guest stores, which removes
-/// about 5% of the wasm code. Every other access stays untagged and aliases everything.
+/// to every load/store through a provably guest-memory pointer (`inttoptr`,
+/// `@__playgta6_guest_read`/`@__playgta6_guest_scratch`, or a `getelementptr`/`select`/`phi ptr`
+/// derived solely from guest pointers and null/poison/undef), see [`super::TBAA_METADATA`].
+/// With both classes tagged LLVM drops state stores of values that are still in the state and
+/// keeps state values in registers across guest stores (including multi-byte `WindowCheck::Branch`
+/// / `PageTable` loads whose pointer merges fast/slow paths through a `phi ptr`). Every other
+/// access stays untagged and aliases everything.
 pub(super) fn tag_state_and_guest_accesses(ir: &str) -> String {
+    let lines: Vec<&str> = ir.lines().collect();
     let mut guest_ptrs: BTreeSet<&str> = BTreeSet::new();
+    let mut derived: Vec<(&str, &str)> = Vec::new();
+    for &line in &lines {
+        let code = line.trim_start();
+        let Some((lhs, rhs)) = code.split_once(" = ") else {
+            continue;
+        };
+        if !lhs.starts_with('%') || lhs.contains(' ') {
+            continue;
+        }
+        let name = &lhs[1..];
+        if rhs.starts_with("inttoptr ")
+            || rhs.starts_with("call ptr @__playgta6_guest_read(")
+            || rhs.starts_with("call ptr @__playgta6_guest_scratch(")
+        {
+            guest_ptrs.insert(name);
+        } else if rhs.starts_with("getelementptr ")
+            || rhs.starts_with("phi ptr ")
+            || rhs.starts_with("select i1 ")
+        {
+            derived.push((name, rhs));
+        }
+    }
+    let is_guest_or_null = |tok: &str, set: &BTreeSet<&str>| -> (bool, bool) {
+        let t = tok.trim();
+        if matches!(t, "null" | "poison" | "undef") {
+            (true, false)
+        } else if let Some(n) = t.strip_prefix('%')
+            && set.contains(n)
+        {
+            (true, true)
+        } else {
+            (false, false)
+        }
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(name, rhs) in &derived {
+            if guest_ptrs.contains(name) {
+                continue;
+            }
+            let qualifies = if rhs.starts_with("getelementptr ") {
+                rhs.split_once(", ptr %").is_some_and(|(_, after)| {
+                    let base = after.split([',', ' ']).next().unwrap_or_default();
+                    guest_ptrs.contains(base)
+                })
+            } else if let Some(rest) = rhs.strip_prefix("phi ptr ") {
+                let mut any_guest = false;
+                let mut all_ok = true;
+                for chunk in rest.split('[').skip(1) {
+                    let Some((val, _)) = chunk.split_once(',') else {
+                        all_ok = false;
+                        break;
+                    };
+                    let (ok, is_guest) = is_guest_or_null(val, &guest_ptrs);
+                    if !ok {
+                        all_ok = false;
+                        break;
+                    }
+                    any_guest |= is_guest;
+                }
+                all_ok && any_guest
+            } else if let Some(after_cond) = rhs
+                .strip_prefix("select i1 ")
+                .and_then(|s| s.split_once(", ptr "))
+                .map(|(_, r)| r)
+                && let Some((a, b)) = after_cond.split_once(", ptr ")
+            {
+                let (ok_a, ga) = is_guest_or_null(a, &guest_ptrs);
+                let (ok_b, gb) = is_guest_or_null(b, &guest_ptrs);
+                ok_a && ok_b && (ga || gb)
+            } else {
+                false
+            };
+            if qualifies {
+                guest_ptrs.insert(name);
+                changed = true;
+            }
+        }
+    }
     let mut out = String::with_capacity(ir.len() + ir.len() / 16);
-    for line in ir.lines() {
+    for line in lines {
         out.push_str(line);
         let code = line.trim_start();
         let rhs = match code.split_once(" = ") {
-            Some((lhs, rhs)) if lhs.starts_with('%') && !lhs.contains(' ') => {
-                if rhs.starts_with("inttoptr ") {
-                    guest_ptrs.insert(&lhs[1..]);
-                }
-                rhs
-            }
+            Some((lhs, rhs)) if lhs.starts_with('%') && !lhs.contains(' ') => rhs,
             _ => code,
         };
         if (rhs.starts_with("load ") || rhs.starts_with("store "))

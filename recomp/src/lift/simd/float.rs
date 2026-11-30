@@ -299,14 +299,20 @@ impl FunctionLifter<'_> {
             M::Cvtps2dq | M::Vcvtps2dq | M::Cvttps2dq | M::Vcvttps2dq => {
                 let truncate = matches!(m, M::Cvttps2dq | M::Vcvttps2dq);
                 let v = self.v128(ins, 1, F32)?;
-                let r = self.float_to_int(&v, Ty::v(F32), 32, truncate);
-                self.xset(ins.op_register(0), &r, I32)?;
-            }
-            M::Cvtdq2pd | M::Vcvtdq2pd => {
-                let v = self.low(ins, 1, I32, 2)?;
                 let r = if v == "zeroinitializer" {
                     "zeroinitializer".to_string()
                 } else {
+                    self.float_to_int(&v, Ty::v(F32), 32, truncate)
+                };
+                self.xset(ins.op_register(0), &r, I32)?;
+            }
+            M::Cvtdq2pd | M::Vcvtdq2pd => {
+                let r = if ins.op_kind(1) == OpKind::Register
+                    && self.xget(ins.op_register(1), I32)? == "zeroinitializer"
+                {
+                    "zeroinitializer".to_string()
+                } else {
+                    let v = self.low(ins, 1, I32, 2)?;
                     self.val(&format!("sitofp <2 x i32> {v} to <2 x double>"))
                 };
                 self.xset(ins.op_register(0), &r, F64)?;
@@ -317,6 +323,10 @@ impl FunctionLifter<'_> {
                 // without legalizing `<4 x i1>` masks into `shl 31; shr_s 31`.
                 let truncate = matches!(m, M::Cvttpd2dq | M::Vcvttpd2dq);
                 let v = self.v128(ins, 1, F64)?;
+                if v == "zeroinitializer" {
+                    self.xset(ins.op_register(0), "zeroinitializer", I32)?;
+                    return Ok(true);
+                }
                 let x = if truncate {
                     v
                 } else {
@@ -341,14 +351,24 @@ impl FunctionLifter<'_> {
                 self.xset(ins.op_register(0), &r, I32)?;
             }
             M::Cvtps2pd | M::Vcvtps2pd => {
-                let v = self.low(ins, 1, F32, 2)?;
-                let r = self.val(&format!("fpext <2 x float> {v} to <2 x double>"));
+                let r = if ins.op_kind(1) == OpKind::Register
+                    && self.xget(ins.op_register(1), F32)? == "zeroinitializer"
+                {
+                    "zeroinitializer".to_string()
+                } else {
+                    let v = self.low(ins, 1, F32, 2)?;
+                    self.val(&format!("fpext <2 x float> {v} to <2 x double>"))
+                };
                 self.xset(ins.op_register(0), &r, F64)?;
             }
             M::Cvtpd2ps | M::Vcvtpd2ps => {
                 let v = self.v128(ins, 1, F64)?;
-                let r = self.val(&format!("fptrunc <2 x double> {v} to <2 x float>"));
-                let r = self.zext_lanes(&r, F32, 2);
+                let r = if v == "zeroinitializer" {
+                    "zeroinitializer".to_string()
+                } else {
+                    let r = self.val(&format!("fptrunc <2 x double> {v} to <2 x float>"));
+                    self.zext_lanes(&r, F32, 2)
+                };
                 self.xset(ins.op_register(0), &r, F32)?;
             }
             M::Haddps | M::Vhaddps => self.horizontal(ins, f, F32, "fadd")?,
@@ -410,7 +430,11 @@ impl FunctionLifter<'_> {
             // sqrtps xmm1, xmm2/m128 (both encodings)
             let src = ins.op_count() - 1;
             let b = self.v128(ins, src, e)?;
-            let r = self.fop1(op, &b, Ty::v(e));
+            let r = if op == FOp::Sqrt && b == "zeroinitializer" {
+                "zeroinitializer".to_string()
+            } else {
+                self.fop1(op, &b, Ty::v(e))
+            };
             self.xset(ins.op_register(0), &r, e)
         } else {
             let a = self.v128(ins, f.a, e)?;
@@ -681,6 +705,13 @@ impl FunctionLifter<'_> {
     fn horizontal(&mut self, ins: &Instruction, f: Form, e: Elem, op: &str) -> R<()> {
         let a = self.v128(ins, f.a, e)?;
         let n = e.lanes();
+        if same_reg(ins, f.a, f.b) && e == Elem::F64 && op == "fadd" {
+            // `haddpd(a, a) = [a0 + a1, a0 + a1]`: `fadd` is commutative so a single lane-swap
+            // shuffle suffices instead of two broadcasts.
+            let swap = self.shuffle(&a, "poison", e, &[1, 0]);
+            let r = self.val(&format!("fadd <2 x double> {a}, {swap}"));
+            return self.xset(ins.op_register(f.dst), &r, e);
+        }
         let (lo, hi) = if same_reg(ins, f.a, f.b) {
             let even: Vec<u32> = (0..n).map(|l| (2 * l) % n).collect();
             let odd: Vec<u32> = (0..n).map(|l| (2 * l + 1) % n).collect();
@@ -718,7 +749,11 @@ impl FunctionLifter<'_> {
             self.xset(ins.op_register(f.dst), &v, e)
         } else {
             let v = self.v128(ins, 1, e)?;
-            let r = self.intr(intr, Ty::v(e), &[&v]);
+            let r = if v == "zeroinitializer" {
+                "zeroinitializer".to_string()
+            } else {
+                self.intr(intr, Ty::v(e), &[&v])
+            };
             self.xset(ins.op_register(0), &r, e)
         }
     }
@@ -929,8 +964,12 @@ impl FunctionLifter<'_> {
     }
 
     /// Scalar (`n == 1`) or native 128-bit pair (`n == 2`) binary32 FMA via binary64 TwoSum
-    /// and branchless round-to-odd (zero `fcmp one`, zero double `select` chains, single `0.0`
-    /// constant).
+    /// and branchless round-to-odd (zero `fcmp one`, zero double `select` chains).
+    ///
+    /// XORing `err`'s sign bit with `s`'s sign bit (`adj_err = err ^ (bits & SIGN_BIT)`) folds
+    /// the sign-dependent step direction directly into `adj_err` before the ordered comparisons,
+    /// avoiding `ashr 63`/`lshr 63`/`xor`/`sub` sign negation on `ds` (-7 Wasm ops per
+    /// `vfmadd*ps`, -5 ops per `vfmadd*ss`).
     fn fma32_core(&mut self, x: &str, y: &str, z: &str, n: u32) -> String {
         let (ft, dt, it, bt) = if n == 1 {
             ("float", "double", "i64", "i1")
@@ -942,8 +981,12 @@ impl FunctionLifter<'_> {
         } else {
             "zeroinitializer".to_string()
         };
-        let zero_i = if n == 1 { "0" } else { "zeroinitializer" };
-        let sh63 = if n == 1 { "63" } else { "<i64 63, i64 63>" };
+        let sign_mask = if n == 1 {
+            "-9223372036854775808"
+        } else {
+            "<i64 -9223372036854775808, i64 -9223372036854775808>"
+        };
+        let sh63 = "<i64 63, i64 63>";
 
         let a = self.val(&format!("fpext {ft} {x} to {dt}"));
         let b = self.val(&format!("fpext {ft} {y} to {dt}"));
@@ -956,38 +999,42 @@ impl FunctionLifter<'_> {
         let e1 = self.val(&format!("fsub {dt} {p}, {t1}"));
         let e2 = self.val(&format!("fsub {dt} {c}, {bb}"));
         let err = self.val(&format!("fadd {dt} {e1}, {e2}"));
-        // Sign of TwoSum error: d in {-1, 0, +1} (0 when err == 0 or NaN).
-        let gt = self.val(&format!("fcmp ogt {dt} {err}, {zero_d}"));
-        let lt = self.val(&format!("fcmp olt {dt} {err}, {zero_d}"));
-        let d = if n == 1 {
-            let gti = self.val(&format!("zext i1 {gt} to i64"));
-            let lti = self.val(&format!("zext i1 {lt} to i64"));
-            self.val(&format!("sub i64 {gti}, {lti}"))
-        } else {
+        let bits = self.val(&format!("bitcast {dt} {s} to {it}"));
+        let odd = if n == 2 {
+            // Fold `sign(s)` into `err`: `adj_err > 0` iff `|exact| > |s|` (`bits + 1`),
+            // `adj_err < 0` iff `|exact| < |s|` (`bits - 1`), and `0` when `err == ±0.0` or `NaN`.
+            // Bitcasts between `<2 x double>` and `<2 x i64>` are zero-cost in Wasm SIMD128.
+            let s_sign = self.val(&format!("and {it} {bits}, {sign_mask}"));
+            let err_bits = self.val(&format!("bitcast {dt} {err} to {it}"));
+            let adj_bits = self.val(&format!("xor {it} {err_bits}, {s_sign}"));
+            let adj_err = self.val(&format!("bitcast {it} {adj_bits} to {dt}"));
+            let gt = self.val(&format!("fcmp ogt {dt} {adj_err}, {zero_d}"));
+            let lt = self.val(&format!("fcmp olt {dt} {adj_err}, {zero_d}"));
             // Vector comparisons produce all-ones (-1) for true, so `sext` is free on SIMD128.
             let gti = self.val(&format!("sext {bt} {gt} to {it}"));
             let lti = self.val(&format!("sext {bt} {lt} to {it}"));
-            self.val(&format!("sub {it} {lti}, {gti}"))
-        };
-        // Step to the odd neighbour on the side of the exact value:
-        // negate `d` when `s < 0`, and mask to 0 when `bits` is already odd.
-        let bits = self.val(&format!("bitcast {dt} {s} to {it}"));
-        let sneg_b = self.val(&format!("icmp slt {it} {bits}, {zero_i}"));
-        let sneg = self.val(&format!("sext {bt} {sneg_b} to {it}"));
-        let dx = self.val(&format!("xor {it} {d}, {sneg}"));
-        let ds = self.val(&format!("sub {it} {dx}, {sneg}"));
-        let lsb_top = self.val(&format!("shl {it} {bits}, {sh63}"));
-        let odd = if n == 2 {
+            let ds = self.val(&format!("sub {it} {lti}, {gti}"));
+            let stepped = self.val(&format!("add {it} {bits}, {ds}"));
             // Avoid InstCombine turning `icmp eq (shl bits, 63), 0` back into `v128.const 0` +
             // `v128.const 1` + `i64x2.eq`: `ashr(shl(bits, 63), 63)` is all-ones iff `bits` is odd.
-            let stepped = self.val(&format!("add {it} {bits}, {ds}"));
+            let lsb_top = self.val(&format!("shl {it} {bits}, {sh63}"));
             let odd_m = self.val(&format!("ashr {it} {lsb_top}, {sh63}"));
             self.intr(Intr::Bitselect, Ty::v(Elem::I64), &[&bits, &stepped, &odd_m])
         } else {
-            let even_b = self.val(&format!("icmp eq {it} {lsb_top}, {zero_i}"));
-            let even = self.val(&format!("sext {bt} {even_b} to {it}"));
-            let step = self.val(&format!("and {it} {ds}, {even}"));
-            self.val(&format!("add {it} {bits}, {step}"))
+            // For scalar `f64`, keep `err` in FP registers (avoiding two `reinterpret` ops) and
+            // select directly on `trunc i64 %bits to i1` (drops `i64.eqz`).
+            let gt = self.val(&format!("fcmp ogt double {err}, {zero_d}"));
+            let lt = self.val(&format!("fcmp olt double {err}, {zero_d}"));
+            let gti = self.val(&format!("zext i1 {gt} to i64"));
+            let lti = self.val(&format!("zext i1 {lt} to i64"));
+            let d = self.val(&format!("sub i64 {gti}, {lti}"));
+            let sneg_b = self.val(&format!("icmp slt i64 {bits}, 0"));
+            let sneg = self.val(&format!("sext i1 {sneg_b} to i64"));
+            let dx = self.val(&format!("xor i64 {d}, {sneg}"));
+            let ds = self.val(&format!("sub i64 {dx}, {sneg}"));
+            let stepped = self.val(&format!("add i64 {bits}, {ds}"));
+            let is_odd = self.val(&format!("trunc i64 {bits} to i1"));
+            self.val(&format!("select i1 {is_odd}, i64 {bits}, i64 {stepped}"))
         };
         let odd = self.val(&format!("bitcast {it} {odd} to {dt}"));
         self.val(&format!("fptrunc {dt} {odd} to {ft}"))

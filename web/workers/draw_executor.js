@@ -166,6 +166,32 @@
     ].join('\n'),
   });
 
+  const EMERGENCY_BUILTIN_RESULT_VS = Object.freeze({
+    wgsl: EMERGENCY_BUILTIN_WGSL.vertex,
+    source: 'builtin',
+    entryPoint: 'vs_main',
+    resolvedHash: null,
+    profile: FALLBACK_PROFILE.DEFAULT,
+  });
+
+  const EMERGENCY_BUILTIN_RESULT_FS = Object.freeze({
+    wgsl: EMERGENCY_BUILTIN_WGSL.fragment,
+    source: 'builtin',
+    entryPoint: 'fs_main',
+    resolvedHash: null,
+    profile: FALLBACK_PROFILE.DEFAULT,
+  });
+
+  function destroyResourceSafe(res) {
+    if (res && typeof res.destroy === 'function') {
+      try {
+        res.destroy();
+      } catch (_err) {
+        // Ignore cleanup errors on already-lost devices.
+      }
+    }
+  }
+
   // Direct monomorphic function bindings from extracted modules (with bare-VM fallbacks).
   const buildCoercedViewDescriptor = meshIndirectMod
     ? meshIndirectMod.buildCoercedViewDescriptor
@@ -177,6 +203,8 @@
     ? meshIndirectMod.toNonNegativeInt
     : (v, fb) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : fb);
   const fnv1a64Hex = meshIndirectMod ? meshIndirectMod.fnv1a64Hex : (t) => String(t || '');
+  const DEFAULT_MISSING_VS_HASH = fnv1a64Hex('missing:vertex:0');
+  const DEFAULT_MISSING_FS_HASH = fnv1a64Hex('missing:fragment:0');
   const isRectListTopology = meshIndirectMod
     ? meshIndirectMod.isRectListTopology
     : (t) => typeof t === 'string' && (t.trim().toLowerCase() === 'rect-list' || t.trim().toLowerCase() === 'rectlist');
@@ -544,6 +572,27 @@
         vertex: null,
         fragment: null,
       };
+      this._scratchComputeArgs = {
+        workgroupCountX: 0,
+        workgroupCountY: 1,
+        workgroupCountZ: 1,
+      };
+      this._scratchComputeIndirectArgs = {
+        indirect: true,
+        indirectBuffer: null,
+        indirectOffset: 0,
+      };
+      // 1-entry fast-hit caches for repeated draws sharing a pipeline or fallback profile.
+      this._lastMetaPipe = null;
+      this._lastMetaFlags = 0;
+      this._lastFbPipe = null;
+      this._lastFbProfile = null;
+      this._lastFbVsWgsl = null;
+      this._lastFbFsWgsl = null;
+      this._lastFbFormat = null;
+      this._lastFbTopology = null;
+      this._lastFbSampleCount = 0;
+      this._lastFbDepthFormat = null;
 
       // Device-scoped resource caches & object identity maps (WeakMap avoids retention leaks).
       this._fallbackPipelineCache = new Map();
@@ -686,43 +735,45 @@
         return texture;
       }
 
-      const hasDesc = Boolean(viewDescriptor && typeof viewDescriptor === 'object');
+      // Fast path: omitted/null default view descriptor skips all property extraction & coercion checks.
+      if (viewDescriptor === undefined || viewDescriptor === null || typeof viewDescriptor !== 'object') {
+        return this._getOrCreateDefaultTextureView(texture);
+      }
+
+      const hasDesc = true;
       let effFormat =
-        hasDesc && viewDescriptor.format !== undefined && viewDescriptor.format !== null
+        viewDescriptor.format !== undefined && viewDescriptor.format !== null
           ? viewDescriptor.format
           : '';
       let effDim =
-        hasDesc && viewDescriptor.dimension !== undefined && viewDescriptor.dimension !== null
+        viewDescriptor.dimension !== undefined && viewDescriptor.dimension !== null
           ? viewDescriptor.dimension
           : '';
       const rawAspect =
-        hasDesc && viewDescriptor.aspect !== undefined && viewDescriptor.aspect !== null
+        viewDescriptor.aspect !== undefined && viewDescriptor.aspect !== null
           ? viewDescriptor.aspect
           : '';
       let effBaseMip =
-        hasDesc && viewDescriptor.baseMipLevel !== undefined && viewDescriptor.baseMipLevel !== null
+        viewDescriptor.baseMipLevel !== undefined && viewDescriptor.baseMipLevel !== null
           ? viewDescriptor.baseMipLevel
           : '';
       let effMipCount =
-        hasDesc &&
         viewDescriptor.mipLevelCount !== undefined &&
         viewDescriptor.mipLevelCount !== null
           ? viewDescriptor.mipLevelCount
           : '';
       let effBaseLayer =
-        hasDesc &&
         viewDescriptor.baseArrayLayer !== undefined &&
         viewDescriptor.baseArrayLayer !== null
           ? viewDescriptor.baseArrayLayer
           : '';
       let effLayerCount =
-        hasDesc &&
         viewDescriptor.arrayLayerCount !== undefined &&
         viewDescriptor.arrayLayerCount !== null
           ? viewDescriptor.arrayLayerCount
           : '';
       const rawUsage =
-        hasDesc && viewDescriptor.usage !== undefined && viewDescriptor.usage !== null
+        viewDescriptor.usage !== undefined && viewDescriptor.usage !== null
           ? viewDescriptor.usage
           : '';
 
@@ -805,45 +856,11 @@
         effLayerCount === '' &&
         rawUsage === '';
 
-      let record = this._textureViewCache.get(texture);
-
       if (isDefaultKey) {
-        if (record && record.defaultView) {
-          if (record.defaultView.destroyed !== true) {
-            this._stats.textureViewCacheHits += 1;
-            return record.defaultView;
-          }
-          record.defaultView = null;
-          this._stats.textureViewCacheEvictions += 1;
-        }
-        this._stats.textureViewCacheMisses += 1;
-        try {
-          const view = texture.createView();
-          if (view && typeof view === 'object') {
-            if (!record) {
-              record = {
-                defaultView: view,
-                byKey: null,
-                lastView: null,
-                lastFormat: '',
-                lastDim: '',
-                lastAspect: '',
-                lastBaseMip: '',
-                lastMipCount: '',
-                lastBaseLayer: '',
-                lastLayerCount: '',
-                lastUsage: '',
-              };
-              this._textureViewCache.set(texture, record);
-            } else {
-              record.defaultView = view;
-            }
-          }
-          return view;
-        } catch (_err) {
-          return null;
-        }
+        return this._getOrCreateDefaultTextureView(texture);
       }
+
+      let record = this._textureViewCache.get(texture);
 
       if (
         record &&
@@ -949,6 +966,45 @@
       }
     }
 
+    _getOrCreateDefaultTextureView(texture) {
+      let record = this._textureViewCache.get(texture);
+      if (record && record.defaultView) {
+        if (record.defaultView.destroyed !== true) {
+          this._stats.textureViewCacheHits += 1;
+          return record.defaultView;
+        }
+        record.defaultView = null;
+        this._stats.textureViewCacheEvictions += 1;
+      }
+      this._stats.textureViewCacheMisses += 1;
+      try {
+        const view = texture.createView();
+        if (view && typeof view === 'object') {
+          if (!record) {
+            record = {
+              defaultView: view,
+              byKey: null,
+              lastView: null,
+              lastFormat: '',
+              lastDim: '',
+              lastAspect: '',
+              lastBaseMip: '',
+              lastMipCount: '',
+              lastBaseLayer: '',
+              lastLayerCount: '',
+              lastUsage: '',
+            };
+            this._textureViewCache.set(texture, record);
+          } else {
+            record.defaultView = view;
+          }
+        }
+        return view;
+      } catch (_err) {
+        return null;
+      }
+    }
+
     _resolveTextureViewCached(resource, viewDescriptor) {
       if (!isValidTextureOrView(resource)) {
         return null;
@@ -983,17 +1039,31 @@
     }
 
     _getPipelineBindGroupLayout(pipeline, groupIndex) {
-      let groupMap = this._bindGroupLayoutCache.get(pipeline);
-      if (groupMap && groupMap.has(groupIndex)) {
-        return groupMap.get(groupIndex);
+      let slots = this._bindGroupLayoutCache.get(pipeline);
+      if (slots !== undefined) {
+        if (groupIndex >= 0 && groupIndex < 4) {
+          const cached = slots[groupIndex];
+          if (cached !== null) {
+            return cached;
+          }
+        } else if (slots.length > 4 && slots[4] !== null && slots[4].has(groupIndex)) {
+          return slots[4].get(groupIndex);
+        }
       }
       const layout = pipeline.getBindGroupLayout(groupIndex);
       if (layout) {
-        if (!groupMap) {
-          groupMap = new Map();
-          this._bindGroupLayoutCache.set(pipeline, groupMap);
+        if (slots === undefined) {
+          slots = [null, null, null, null, null];
+          this._bindGroupLayoutCache.set(pipeline, slots);
         }
-        groupMap.set(groupIndex, layout);
+        if (groupIndex >= 0 && groupIndex < 4) {
+          slots[groupIndex] = layout;
+        } else {
+          if (slots[4] === null) {
+            slots[4] = new Map();
+          }
+          slots[4].set(groupIndex, layout);
+        }
       }
       return layout;
     }
@@ -1002,15 +1072,21 @@
       if (!pipe || typeof pipe !== 'object') {
         return 0;
       }
+      if (pipe === this._lastMetaPipe) {
+        return this._lastMetaFlags;
+      }
       const cached = this._pipelineMetaCache.get(pipe);
       if (cached !== undefined) {
+        this._lastMetaPipe = pipe;
+        this._lastMetaFlags = cached;
         return cached;
       }
       let flags = 0;
       if (hasAlphaBlendDescriptor(pipe)) {
         flags |= PIPE_FLAG_ALPHA_BLEND;
       }
-      const label = typeof pipe.label === 'string' ? pipe.label.toLowerCase() : '';
+      const label =
+        typeof pipe.label === 'string' && pipe.label.length > 0 ? pipe.label.toLowerCase() : '';
       const cat =
         typeof pipe.drawCategory === 'string'
           ? pipe.drawCategory
@@ -1021,8 +1097,7 @@
         pipe.isFontGlyph === true ||
         pipe.isGlyph === true ||
         cat === 'font-glyph' ||
-        label.includes('glyph') ||
-        label.includes('font')
+        (label.length > 0 && (label.includes('glyph') || label.includes('font')))
       ) {
         flags |= PIPE_FLAG_FONT_GLYPH;
       }
@@ -1030,9 +1105,8 @@
         pipe.isVideo === true ||
         pipe.isIntroVideo === true ||
         cat === 'video' ||
-        label.includes('video') ||
-        label.includes('bink') ||
-        label.includes('nv12')
+        (label.length > 0 &&
+          (label.includes('video') || label.includes('bink') || label.includes('nv12')))
       ) {
         flags |= PIPE_FLAG_VIDEO;
       }
@@ -1040,10 +1114,11 @@
         pipe.isUiQuad === true ||
         pipe.isUi === true ||
         cat === 'ui-quad' ||
-        label.includes('ui_quad') ||
-        label.includes('ui-quad') ||
-        label.includes('menu') ||
-        label.includes('hud')
+        (label.length > 0 &&
+          (label.includes('ui_quad') ||
+            label.includes('ui-quad') ||
+            label.includes('menu') ||
+            label.includes('hud')))
       ) {
         flags |= PIPE_FLAG_UI_QUAD;
       }
@@ -1057,11 +1132,18 @@
         flags |= PIPE_FLAG_CLEAR;
       }
       this._pipelineMetaCache.set(pipe, flags);
+      this._lastMetaPipe = pipe;
+      this._lastMetaFlags = flags;
       return flags;
     }
 
-    _recordExecutedDrawCategory(args, pipe, count, effectiveProfile) {
-      const pipeFlags = pipe && typeof pipe === 'object' ? this._getPipelineMetaFlags(pipe) : 0;
+    _recordExecutedDrawCategory(args, pipe, count, effectiveProfile, precomputedFlags) {
+      const pipeFlags =
+        precomputedFlags !== undefined
+          ? precomputedFlags
+          : pipe && typeof pipe === 'object'
+            ? this._getPipelineMetaFlags(pipe)
+            : 0;
       const cat =
         args && typeof args.drawCategory === 'string'
           ? args.drawCategory
@@ -1107,7 +1189,7 @@
       }
     }
 
-    _recordExecutedDrawVisibility(args, pipe, isFallback) {
+    _recordExecutedDrawVisibility(args, pipe, isFallback, precomputedFlags) {
       this._stats.totalDrawsExecuted += 1;
       this._frameDraws += 1;
       if (isFallback) {
@@ -1115,7 +1197,12 @@
       } else {
         this._frameRealPackDraws += 1;
       }
-      const pipeFlags = pipe && typeof pipe === 'object' ? this._getPipelineMetaFlags(pipe) : 0;
+      const pipeFlags =
+        precomputedFlags !== undefined
+          ? precomputedFlags
+          : pipe && typeof pipe === 'object'
+            ? this._getPipelineMetaFlags(pipe)
+            : 0;
       const isClearDraw =
         (pipeFlags & PIPE_FLAG_CLEAR) !== 0 ||
         (args !== null &&
@@ -1205,6 +1292,37 @@
       return this._bindGroupCache;
     }
 
+    _clearFallbackPipelineFastCache() {
+      this._lastFbPipe = null;
+      this._lastFbProfile = null;
+      this._lastFbVsWgsl = null;
+      this._lastFbFsWgsl = null;
+      this._lastFbFormat = null;
+      this._lastFbTopology = null;
+      this._lastFbSampleCount = 0;
+      this._lastFbDepthFormat = null;
+    }
+
+    _clearScratchRefs() {
+      this._lastMetaPipe = null;
+      this._lastMetaFlags = 0;
+      this._scratchCbvCandidate.buffer = null;
+      this._scratchCbvCandidate.offset = 0;
+      this._scratchCbvCandidate.size = null;
+      this._scratchResolvedFallback.selectedProfile = null;
+      this._scratchResolvedFallback.effectiveProfile = null;
+      this._scratchResolvedFallback.vertex = null;
+      this._scratchResolvedFallback.fragment = null;
+      this._scratchFallbackCbvRes.buffer = null;
+      this._scratchFallbackTexEntries[0].resource = null;
+      this._scratchFallbackTexEntries[1].resource = null;
+      this._scratchFallbackSplashCbvRes.buffer = null;
+      this._scratchFallbackSplashEntries[1].resource = null;
+      this._scratchFallbackSplashEntries[2].resource = null;
+      this._scratchExtraTracked1[0] = null;
+      this._scratchComputeIndirectArgs.indirectBuffer = null;
+    }
+
     /**
      * Clear the device-scoped bind-group reuse cache and derived view/layout caches.
      */
@@ -1212,6 +1330,8 @@
       this._clearBgCacheInternal();
       this._textureViewCache = new WeakMap();
       this._bindGroupLayoutCache = new WeakMap();
+      this._lastMetaPipe = null;
+      this._lastMetaFlags = 0;
       clearBoundBindGroupsFn(this);
     }
 
@@ -1474,6 +1594,7 @@
           this._ownsIndirectClampExecutor = false;
         }
         this._fallbackPipelineCache.clear();
+        this._clearFallbackPipelineFastCache();
         this._fallbackShaderModuleCache.clear();
         if (this._bindGroupCache !== null) {
           if (this._ownsBindGroupCache && typeof this._bindGroupCache.setDevice === 'function') {
@@ -1485,6 +1606,7 @@
         this._wgslHashCache.clear();
         this._textureViewCache = new WeakMap();
         this._bindGroupLayoutCache = new WeakMap();
+        this._clearScratchRefs();
         clearBoundPassStateFn(this);
       }
       this._device = next;
@@ -1506,11 +1628,13 @@
         this._ownsIndirectClampExecutor = false;
       }
       this._fallbackPipelineCache.clear();
+      this._clearFallbackPipelineFastCache();
       this._fallbackShaderModuleCache.clear();
       this._clearBgCacheInternal();
       this._wgslHashCache.clear();
       this._textureViewCache = new WeakMap();
       this._bindGroupLayoutCache = new WeakMap();
+      this._clearScratchRefs();
       clearBoundPassStateFn(this);
     }
 
@@ -1625,6 +1749,7 @@
      */
     resetState() {
       resetStateFn(this);
+      this._clearScratchRefs();
     }
 
     /**
@@ -1640,6 +1765,7 @@
         if (options.caches === true) {
           this.clearBindGroupCache();
           this._fallbackPipelineCache.clear();
+          this._clearFallbackPipelineFastCache();
           this._fallbackShaderModuleCache.clear();
           this._wgslHashCache.clear();
         }
@@ -1932,19 +2058,18 @@
         }
       }
       const pipeId = pipe && pipe.id !== undefined ? pipe.id : 0;
+      if (pipeId === 0) {
+        return stageName === 'fragment' ? DEFAULT_MISSING_FS_HASH : DEFAULT_MISSING_VS_HASH;
+      }
       return fnv1a64Hex(`missing:${stageName}:${pipeId}`);
     }
 
     _invokeRouterResolve(hash, stageName, profile) {
       const router = this._shaderFallbackRouter;
       if (!router || typeof router.resolve !== 'function') {
-        return {
-          wgsl: EMERGENCY_BUILTIN_WGSL[stageName],
-          source: 'builtin',
-          entryPoint: stageName === 'fragment' ? 'fs_main' : 'vs_main',
-          resolvedHash: null,
-          profile: FALLBACK_PROFILE.DEFAULT,
-        };
+        return stageName === 'fragment'
+          ? EMERGENCY_BUILTIN_RESULT_FS
+          : EMERGENCY_BUILTIN_RESULT_VS;
       }
 
       let raw = null;
@@ -2050,12 +2175,39 @@
             ? pipe.depthStencilFormat
             : this._depthStencilFormat;
 
-      const vsKey = this._hashWgsl(resolved.vertex.wgsl);
-      const fsKey = this._hashWgsl(resolved.fragment.wgsl);
-      const cacheKey = `${resolved.effectiveProfile}|${vsKey}|${fsKey}|${format}|${topology}|${sampleCount}|${depthStencilFormat || 'none'}`;
+      const vsWgsl = resolved.vertex.wgsl;
+      const fsWgsl = resolved.fragment.wgsl;
+      const effProfile = resolved.effectiveProfile;
+      const normDepthFmt = depthStencilFormat || null;
+
+      if (
+        this._lastFbPipe !== null &&
+        this._lastFbProfile === effProfile &&
+        this._lastFbVsWgsl === vsWgsl &&
+        this._lastFbFsWgsl === fsWgsl &&
+        this._lastFbFormat === format &&
+        this._lastFbTopology === topology &&
+        this._lastFbSampleCount === sampleCount &&
+        this._lastFbDepthFormat === normDepthFmt
+      ) {
+        this._stats.fallbackPipelineCacheHits += 1;
+        return this._lastFbPipe;
+      }
+
+      const vsKey = this._hashWgsl(vsWgsl);
+      const fsKey = this._hashWgsl(fsWgsl);
+      const cacheKey = `${effProfile}|${vsKey}|${fsKey}|${format}|${topology}|${sampleCount}|${normDepthFmt || 'none'}`;
 
       const cached = this._fallbackPipelineCache.get(cacheKey);
       if (cached) {
+        this._lastFbPipe = cached;
+        this._lastFbProfile = effProfile;
+        this._lastFbVsWgsl = vsWgsl;
+        this._lastFbFsWgsl = fsWgsl;
+        this._lastFbFormat = format;
+        this._lastFbTopology = topology;
+        this._lastFbSampleCount = sampleCount;
+        this._lastFbDepthFormat = normDepthFmt;
         this._stats.fallbackPipelineCacheHits += 1;
         return cached;
       }
@@ -2142,9 +2294,21 @@
 
         if (this._fallbackPipelineCache.size >= this._maxFallbackPipelines) {
           const oldestKey = this._fallbackPipelineCache.keys().next().value;
+          const evicted = this._fallbackPipelineCache.get(oldestKey);
           this._fallbackPipelineCache.delete(oldestKey);
+          if (evicted === this._lastFbPipe) {
+            this._clearFallbackPipelineFastCache();
+          }
         }
         this._fallbackPipelineCache.set(cacheKey, pipeline);
+        this._lastFbPipe = pipeline;
+        this._lastFbProfile = effProfile;
+        this._lastFbVsWgsl = vsWgsl;
+        this._lastFbFsWgsl = fsWgsl;
+        this._lastFbFormat = format;
+        this._lastFbTopology = topology;
+        this._lastFbSampleCount = sampleCount;
+        this._lastFbDepthFormat = normDepthFmt;
         return pipeline;
       } catch (err) {
         this._stats.pipelineErrors += 1;
@@ -2381,11 +2545,14 @@
         out.size = null;
         return out;
       }
-      if (this._cbvs.has(0)) {
-        return this._cbvs.get(0);
-      }
-      for (const entry of this._cbvs.values()) {
-        return entry;
+      if (this._cbvs.size > 0) {
+        const slot0 = this._cbvs.get(0);
+        if (slot0 !== undefined) {
+          return slot0;
+        }
+        for (const entry of this._cbvs.values()) {
+          return entry;
+        }
       }
       if ((this._stagedBgMask & 1) !== 0) {
         const meta = this._stagedBgMeta[0];
@@ -2417,9 +2584,14 @@
       if (drawState.textureView) return drawState.textureView;
       if (drawState.texture) return drawState.texture;
       if (drawState.srv) return drawState.srv;
-      if (this._textures.has(0)) return this._textures.get(0);
-      for (const tex of this._textures.values()) {
-        return tex;
+      if (this._textures.size > 0) {
+        const slot0 = this._textures.get(0);
+        if (slot0 !== undefined) {
+          return slot0;
+        }
+        for (const tex of this._textures.values()) {
+          return tex;
+        }
       }
       if ((this._stagedBgMask & 1) !== 0) {
         const meta = this._stagedBgMeta[0];
@@ -2452,9 +2624,14 @@
 
     _findBoundSamplerCandidate(drawState) {
       if (drawState.sampler) return drawState.sampler;
-      if (this._samplers.has(0)) return this._samplers.get(0);
-      for (const s of this._samplers.values()) {
-        return s;
+      if (this._samplers.size > 0) {
+        const slot0 = this._samplers.get(0);
+        if (slot0 !== undefined) {
+          return slot0;
+        }
+        for (const s of this._samplers.values()) {
+          return s;
+        }
       }
       if ((this._stagedBgMask & 1) !== 0) {
         const meta = this._stagedBgMeta[0];
@@ -2515,7 +2692,9 @@
         } else if (typeof buffer.size === 'number' && Number.isFinite(buffer.size)) {
           size = Math.max(FRAME1_CBV_MIN_BYTES, buffer.size - offset);
         }
+        this._scratchCbvCandidate.buffer = null;
       } else {
+        this._scratchCbvCandidate.buffer = null;
         this._stats.bindGroupGuards += 1;
         this._stats.invalidCbvSubstitutions += 1;
         substitutedCbv = true;
@@ -2774,7 +2953,9 @@
         } else if (typeof cbvBuffer.size === 'number' && Number.isFinite(cbvBuffer.size)) {
           cbvSize = Math.max(FRAME1_CBV_MIN_BYTES, cbvBuffer.size - cbvOffset);
         }
+        this._scratchCbvCandidate.buffer = null;
       } else {
+        this._scratchCbvCandidate.buffer = null;
         this._stats.bindGroupGuards += 1;
         this._stats.invalidCbvSubstitutions += 1;
         substitutedCbv = true;
@@ -2991,19 +3172,22 @@
     }
 
     dispatchWorkgroups(pass, workgroupCountX, workgroupCountY = 1, workgroupCountZ = 1) {
-      return this.executeCompute(pass, {
-        workgroupCountX,
-        workgroupCountY,
-        workgroupCountZ,
-      });
+      const args = this._scratchComputeArgs;
+      args.workgroupCountX = workgroupCountX;
+      args.workgroupCountY = workgroupCountY;
+      args.workgroupCountZ = workgroupCountZ;
+      return this.executeCompute(pass, args);
     }
 
     dispatchWorkgroupsIndirect(pass, indirectBuffer, indirectOffset = 0) {
-      return this.executeCompute(pass, {
-        indirect: true,
-        indirectBuffer,
-        indirectOffset,
-      });
+      const args = this._scratchComputeIndirectArgs;
+      args.indirectBuffer = indirectBuffer;
+      args.indirectOffset = indirectOffset;
+      try {
+        return this.executeCompute(pass, args);
+      } finally {
+        args.indirectBuffer = null;
+      }
     }
 
     clampIndirectArgs(passOrEncoder, kind, indirectBuffer, indirectOffset = 0, options, out) {
@@ -3288,8 +3472,10 @@
           }
           this._stats.totalDraws += 1;
           this._stats.normalDraws += 1;
-          this._recordExecutedDrawVisibility(args, activePipe, false);
-          this._recordExecutedDrawCategory(args, activePipe, count, null);
+          const pipeFlags =
+            activePipe && typeof activePipe === 'object' ? this._getPipelineMetaFlags(activePipe) : 0;
+          this._recordExecutedDrawVisibility(args, activePipe, false, pipeFlags);
+          this._recordExecutedDrawCategory(args, activePipe, count, null, pipeFlags);
           result.executed = true;
           return result;
         } catch (err) {
@@ -3470,8 +3656,10 @@
         ? resolved.selectedProfile
         : FALLBACK_PROFILE.DEFAULT;
       this._stats.fallbackProfileCounts[countedProfile] += 1;
-      this._recordExecutedDrawVisibility(args, activePipe, true);
-      this._recordExecutedDrawCategory(args, activePipe, effectiveCount, resolved.effectiveProfile);
+      const pipeFlags =
+        activePipe && typeof activePipe === 'object' ? this._getPipelineMetaFlags(activePipe) : 0;
+      this._recordExecutedDrawVisibility(args, activePipe, true, pipeFlags);
+      this._recordExecutedDrawCategory(args, activePipe, effectiveCount, resolved.effectiveProfile, pipeFlags);
 
       result.executed = true;
       result.vertexCount = indexed ? 0 : effectiveCount;
@@ -3486,10 +3674,11 @@
      */
     getStats() {
       const skippedByReason = {};
-      const reasonKeys = Object.keys(this._stats.skippedByReason);
-      for (let i = 0; i < reasonKeys.length; i += 1) {
-        const k = reasonKeys[i];
-        skippedByReason[k] = this._stats.skippedByReason[k];
+      const srcReasons = this._stats.skippedByReason;
+      for (const k in srcReasons) {
+        if (Object.prototype.hasOwnProperty.call(srcReasons, k)) {
+          skippedByReason[k] = srcReasons[k];
+        }
       }
       return {
         totalDraws: this._stats.totalDraws,
@@ -3598,19 +3787,10 @@
     }
 
     _destroySyntheticResources() {
-      const destroySafe = (res) => {
-        if (res && typeof res.destroy === 'function') {
-          try {
-            res.destroy();
-          } catch (_err) {
-            // Ignore cleanup errors on already-lost devices.
-          }
-        }
-      };
-      destroySafe(this._fallbackCbvBuffer);
-      destroySafe(this._fallbackTexture);
-      destroySafe(this._fallbackVertexBuffer24B);
-      destroySafe(this._fallbackSplashVertexBuffer24B);
+      destroyResourceSafe(this._fallbackCbvBuffer);
+      destroyResourceSafe(this._fallbackTexture);
+      destroyResourceSafe(this._fallbackVertexBuffer24B);
+      destroyResourceSafe(this._fallbackSplashVertexBuffer24B);
       this._fallbackCbvBuffer = null;
       this._fallbackTexture = null;
       this._fallbackTextureView = null;
@@ -3635,6 +3815,7 @@
         this._ownsIndirectClampExecutor = false;
       }
       this._fallbackPipelineCache.clear();
+      this._clearFallbackPipelineFastCache();
       this._fallbackShaderModuleCache.clear();
       if (this._bindGroupCache !== null) {
         if (this._ownsBindGroupCache && typeof this._bindGroupCache.destroy === 'function') {

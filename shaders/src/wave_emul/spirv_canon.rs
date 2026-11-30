@@ -409,10 +409,22 @@ fn ballot_count_scan(
 
     let mut counts = Vec::with_capacity(4);
     for component in 0..4u32 {
-        let low_lane = decls.uint_const(component * 32);
-        let ge = decls.ids.fresh();
-        let diff = decls.ids.fresh();
-        let bits = decls.ids.fresh();
+        let bits = if component == 0 {
+            // For word 0 (`low_lane == 0`), `k >= 0` is always true and `k - 0 == k`.
+            k
+        } else {
+            let low_lane = decls.uint_const(component * 32);
+            let ge = decls.ids.fresh();
+            let diff = decls.ids.fresh();
+            let bits = decls.ids.fresh();
+            sequence.push(make_inst(
+                OP_UGREATER_THAN_EQUAL,
+                &[bool_ty, ge, k, low_lane],
+            ));
+            sequence.push(make_inst(OP_ISUB, &[uint, diff, k, low_lane]));
+            sequence.push(make_inst(OP_SELECT, &[uint, bits, ge, diff, zero]));
+            bits
+        };
         let full = decls.ids.fresh();
         let shift_bits = decls.ids.fresh();
         let shifted = decls.ids.fresh();
@@ -423,12 +435,6 @@ fn ballot_count_scan(
         let count = decls.ids.fresh();
         // bits = clamp(k - 32c, 0, ..); mask = bits >= 32 ? ~0 : (1 << (bits & 31)) - 1
         // Masking shift_bits to 0..=31 avoids SPIR-V/WGSL out-of-range shift UB when bits >= 32.
-        sequence.push(make_inst(
-            OP_UGREATER_THAN_EQUAL,
-            &[bool_ty, ge, k, low_lane],
-        ));
-        sequence.push(make_inst(OP_ISUB, &[uint, diff, k, low_lane]));
-        sequence.push(make_inst(OP_SELECT, &[uint, bits, ge, diff, zero]));
         sequence.push(make_inst(
             OP_UGREATER_THAN_EQUAL,
             &[bool_ty, full, bits, thirty_two],

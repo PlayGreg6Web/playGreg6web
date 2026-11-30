@@ -1995,6 +1995,7 @@ pub(super) fn plan_program(
                         components,
                         component_type: fetch.component_type,
                         fetch_format: fetch.fetch_format,
+                        positional: false,
                     });
                 }
             }
@@ -2015,6 +2016,7 @@ pub(super) fn plan_program(
                     components: 2,
                     component_type: "f32",
                     fetch_format: None,
+                    positional: false,
                 });
             }
             if vertex_attrs.iter().any(|a| a.byte_offset.is_some()) {
@@ -2122,9 +2124,10 @@ pub(super) fn plan_program(
                     components,
                     component_type,
                     fetch_format: None,
+                    positional: true,
                 });
-                cur_byte_offset =
-                    cur_byte_offset.saturating_add(fssm_attr_packed_byte_stride(components));
+                cur_byte_offset = cur_byte_offset
+                    .saturating_add(fssm_attr_packed_byte_stride(location, components));
             }
 
             if !swappc_fetch_attrs.is_empty() {

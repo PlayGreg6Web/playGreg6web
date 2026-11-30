@@ -1,14 +1,15 @@
 #include "gpu/frame_capture.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
-#include <algorithm>
-#include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "abi/playgta6_abi.h"
@@ -18,6 +19,14 @@
 namespace playgta6::gpu {
 
 namespace {
+
+constexpr size_t kIoBufferBytes = 256u << 10;  // 256 KiB buffered trace I/O
+constexpr size_t kMaxFixedPayload =
+    sizeof(GpuWriteTexturePayload) > sizeof(GpuWriteBufferPayload)
+        ? (sizeof(GpuWriteTexturePayload) > sizeof(GpuCreateShaderModulePayload) ? sizeof(GpuWriteTexturePayload)
+                                                                                 : sizeof(GpuCreateShaderModulePayload))
+        : (sizeof(GpuWriteBufferPayload) > sizeof(GpuCreateShaderModulePayload) ? sizeof(GpuWriteBufferPayload)
+                                                                                : sizeof(GpuCreateShaderModulePayload));
 
 struct FrameRecord {
     uint64_t offset = 0;
@@ -53,16 +62,19 @@ struct HeldBuffer {
 
 struct CaptureState {
     std::mutex mutex;
-    bool prefix = false;                     // deferred and not started yet
+    std::atomic<bool> open_flag{false};       // lock-free fast-path gate for disabled capture
+    std::atomic<uint32_t> frames_complete{0}; // lock-free reader for frame_capture_frames()
+    bool prefix = false;                      // deferred and not started yet
     std::atomic<bool> begin_requested{false};
     uint64_t first_present = 0;
     uint64_t held_seq = 0;
-    std::map<uint32_t, HeldBuffer> held_buffers;
-    std::map<uint32_t, std::vector<HeldTextureWrite>> held_textures;
+    std::unordered_map<uint32_t, HeldBuffer> held_buffers;
+    std::unordered_map<uint32_t, std::vector<HeldTextureWrite>> held_textures;
     bool open = false;    // a capture runs (until finish)
     bool active = false;  // still writing packets
     FrameCaptureConfig config;
     std::FILE* file = nullptr;
+    std::vector<uint8_t> io_buf;
     uint64_t bytes = 0;
     uint64_t packets = 0;
     FrameRecord current;
@@ -72,7 +84,7 @@ struct CaptureState {
     uint64_t omitted_bytes = 0;
     uint64_t thinned_packets = 0;
     uint64_t thinned_bytes = 0;
-    std::map<uint64_t, uint64_t> big_writes;  // (opcode, id) -> large writes seen
+    std::unordered_map<uint64_t, uint64_t> big_writes;  // (opcode, id) -> large writes seen
     std::chrono::steady_clock::time_point start;
     std::atomic<FrameCaptureCounters> counters{nullptr};
 };
@@ -82,17 +94,30 @@ CaptureState& state() {
     return s;
 }
 
+std::FILE* open_file_wb(const char* path) {
+#ifdef _MSC_VER
+    std::FILE* f = nullptr;
+    if (fopen_s(&f, path, "wb") != 0) {
+        return nullptr;
+    }
+    return f;
+#else
+    return std::fopen(path, "wb");
+#endif
+}
+
 uint64_t fnv1a64(const uint8_t* p, size_t n) {
     uint64_t h = 0xcbf29ce484222325ull;
-    for (size_t i = 0; i < n; ++i) {
-        h ^= p[i];
+    const uint8_t* const end = p + n;
+    while (p < end) {
+        h ^= *p++;
         h *= 0x100000001b3ull;
     }
     return h;
 }
 
 // Offset of the u32 length of the trailing data in the payload, or -1.
-int data_length_offset(uint16_t opcode) {
+constexpr int data_length_offset(uint16_t opcode) {
     switch (static_cast<GpuOpcode>(opcode)) {
         case GpuOpcode::WriteBuffer:
             return static_cast<int>(offsetof(GpuWriteBufferPayload, data_len));
@@ -105,7 +130,7 @@ int data_length_offset(uint16_t opcode) {
     }
 }
 
-size_t fixed_payload_size(uint16_t opcode) {
+constexpr size_t fixed_payload_size(uint16_t opcode) {
     switch (static_cast<GpuOpcode>(opcode)) {
         case GpuOpcode::WriteBuffer:
             return sizeof(GpuWriteBufferPayload);
@@ -118,9 +143,38 @@ size_t fixed_payload_size(uint16_t opcode) {
     }
 }
 
+void flush_io(CaptureState& s) {
+    if (s.io_buf.empty()) {
+        return;
+    }
+    if (s.file != nullptr && s.active) {
+        if (std::fwrite(s.io_buf.data(), 1, s.io_buf.size(), s.file) != s.io_buf.size()) {
+            s.active = false;  // disk error: stop writing, the sidecar still reports what was written
+        }
+    }
+    s.io_buf.clear();
+}
+
 void write_bytes(CaptureState& s, const void* p, size_t n) {
-    if (n != 0 && std::fwrite(p, 1, n, s.file) != n) {
-        s.active = false;  // disk error: stop writing, the sidecar still reports what was written
+    if (n == 0) {
+        return;
+    }
+    if (s.active && s.file != nullptr) {
+        if (n >= kIoBufferBytes) {
+            flush_io(s);
+            if (s.active && std::fwrite(p, 1, n, s.file) != n) {
+                s.active = false;
+            }
+        } else {
+            if (s.io_buf.size() + n > kIoBufferBytes) {
+                flush_io(s);
+            }
+            if (s.active) {
+                const size_t prev = s.io_buf.size();
+                s.io_buf.resize(prev + n);
+                std::memcpy(s.io_buf.data() + prev, p, n);
+            }
+        }
     }
     s.bytes += n;
     s.current.bytes += n;
@@ -132,52 +186,70 @@ void sample_present(CaptureState& s) {
     if (FrameCaptureCounters c = s.counters.load(std::memory_order_acquire)) {
         c(&p.counters);
     }
-    s.presents.push_back(p);
+    s.presents.push_back(std::move(p));
+}
+
+void write_packet_parts(CaptureState& s, const GpuPacketHeader& h, const uint8_t* fixed_payload,
+                        const uint8_t* tail_payload, size_t tail_len, const uint8_t* full_contiguous) {
+    const int len_off = data_length_offset(h.opcode);
+    const size_t fixed = fixed_payload_size(h.opcode);
+    if (!s.config.keep_payloads && len_off >= 0 && tail_len > 0) {
+        uint32_t data_len = 0;
+        std::memcpy(&data_len, fixed_payload + len_off, sizeof(data_len));
+        s.omitted.push_back(Omitted{s.packets, h.opcode, data_len, fnv1a64(tail_payload, tail_len)});
+        s.omitted_bytes += tail_len;
+        GpuPacketHeader out = h;
+        out.payload_bytes = static_cast<uint32_t>(fixed);
+        alignas(8) uint8_t head[kMaxFixedPayload];
+        std::memcpy(head, fixed_payload, fixed);
+        const uint32_t zero = 0;
+        std::memcpy(head + len_off, &zero, sizeof(zero));
+        write_bytes(s, &out, sizeof(out));
+        write_bytes(s, head, fixed);
+    } else if (s.config.thin_uploads > 1 && len_off >= 0 && tail_len > 0 &&
+               (h.opcode == static_cast<uint16_t>(GpuOpcode::WriteBuffer) ||
+                h.opcode == static_cast<uint16_t>(GpuOpcode::WriteTexture)) &&
+               tail_len > s.config.thin_min_bytes) {
+        uint32_t id = 0;  // id / texture_id is the first field of both payloads
+        std::memcpy(&id, fixed_payload, sizeof(id));
+        const uint64_t n = s.big_writes[(static_cast<uint64_t>(h.opcode) << 32) | id]++;
+        if (n % s.config.thin_uploads == 0) {
+            if (full_contiguous != nullptr) {
+                write_bytes(s, full_contiguous, sizeof(h) + h.payload_bytes);
+            } else {
+                write_bytes(s, &h, sizeof(h));
+                write_bytes(s, fixed_payload, fixed);
+                write_bytes(s, tail_payload, tail_len);
+            }
+        } else {
+            s.thinned_packets++;
+            s.thinned_bytes += tail_len;
+            GpuPacketHeader out = h;
+            out.payload_bytes = static_cast<uint32_t>(fixed);
+            alignas(8) uint8_t head[kMaxFixedPayload];
+            std::memcpy(head, fixed_payload, fixed);
+            const uint32_t zero = 0;
+            std::memcpy(head + len_off, &zero, sizeof(zero));
+            std::memcpy(head + fixed - sizeof(uint32_t), &kThinUploadMarker, sizeof(uint32_t));  // reserved
+            write_bytes(s, &out, sizeof(out));
+            write_bytes(s, head, fixed);
+        }
+    } else if (full_contiguous != nullptr) {
+        write_bytes(s, full_contiguous, sizeof(h) + h.payload_bytes);
+    } else {
+        write_bytes(s, &h, sizeof(h));
+        write_bytes(s, fixed_payload, fixed);
+        write_bytes(s, tail_payload, tail_len);
+    }
+    ++s.packets;
+    ++s.current.packets;
 }
 
 void write_packet(CaptureState& s, const GpuPacketHeader& h, const uint8_t* packet) {
     const uint8_t* payload = packet + sizeof(h);
-    const int len_off = data_length_offset(h.opcode);
     const size_t fixed = fixed_payload_size(h.opcode);
-    if (!s.config.keep_payloads && len_off >= 0 && h.payload_bytes > fixed) {
-        uint32_t data_len = 0;
-        std::memcpy(&data_len, payload + len_off, sizeof(data_len));
-        const size_t tail = h.payload_bytes - fixed;
-        s.omitted.push_back(Omitted{s.packets, h.opcode, data_len, fnv1a64(payload + fixed, tail)});
-        s.omitted_bytes += tail;
-        GpuPacketHeader out = h;
-        out.payload_bytes = static_cast<uint32_t>(fixed);
-        std::vector<uint8_t> head(payload, payload + fixed);
-        const uint32_t zero = 0;
-        std::memcpy(head.data() + len_off, &zero, sizeof(zero));
-        write_bytes(s, &out, sizeof(out));
-        write_bytes(s, head.data(), head.size());
-    } else if (s.config.thin_uploads > 1 && len_off >= 0 && h.payload_bytes > fixed &&
-               (h.opcode == static_cast<uint16_t>(GpuOpcode::WriteBuffer) ||
-                h.opcode == static_cast<uint16_t>(GpuOpcode::WriteTexture)) &&
-               h.payload_bytes - fixed > s.config.thin_min_bytes) {
-        uint32_t id = 0;  // id / texture_id is the first field of both payloads
-        std::memcpy(&id, payload, sizeof(id));
-        const uint64_t n = s.big_writes[(static_cast<uint64_t>(h.opcode) << 32) | id]++;
-        if (n % s.config.thin_uploads == 0) {
-            write_bytes(s, packet, sizeof(h) + h.payload_bytes);
-        } else {
-            s.thinned_packets++;
-            s.thinned_bytes += h.payload_bytes - fixed;
-            GpuPacketHeader out = h;
-            out.payload_bytes = static_cast<uint32_t>(fixed);
-            std::vector<uint8_t> head(payload, payload + fixed);
-            const uint32_t zero = 0;
-            std::memcpy(head.data() + len_off, &zero, sizeof(zero));
-            std::memcpy(head.data() + fixed - sizeof(uint32_t), &kThinUploadMarker, sizeof(uint32_t));  // reserved
-            write_bytes(s, &out, sizeof(out));
-            write_bytes(s, head.data(), head.size());
-        }
-    } else {
-        write_bytes(s, packet, sizeof(h) + h.payload_bytes);
-    }
-    ++s.packets;
-    ++s.current.packets;
+    const size_t tail = (fixed > 0 && h.payload_bytes > fixed) ? (h.payload_bytes - fixed) : 0;
+    write_packet_parts(s, h, payload, payload + fixed, tail, packet);
 }
 
 bool box_contains(const GpuWriteTexturePayload& outer, const GpuWriteTexturePayload& inner) {
@@ -265,7 +337,13 @@ void flush_prefix(CaptureState& s) {
         uint32_t id;
         const HeldTextureWrite* texture;
     };
+    size_t item_count = s.held_buffers.size();
+    for (const auto& [id, list] : s.held_textures) {
+        (void)id;
+        item_count += list.size();
+    }
     std::vector<Item> items;
+    items.reserve(item_count);
     for (const auto& [id, b] : s.held_buffers) {
         if (b.hi > b.lo) {
             items.push_back(Item{b.seq, &b, id, nullptr});
@@ -277,7 +355,6 @@ void flush_prefix(CaptureState& s) {
         }
     }
     std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.seq < b.seq; });
-    std::vector<uint8_t> packet;
     for (const Item& it : items) {
         if (it.texture != nullptr) {
             GpuPacketHeader h{};
@@ -294,11 +371,8 @@ void flush_prefix(CaptureState& s) {
         GpuPacketHeader h{};
         h.opcode = static_cast<uint16_t>(GpuOpcode::WriteBuffer);
         h.payload_bytes = static_cast<uint32_t>(sizeof(w) + n);
-        packet.resize(sizeof(h) + sizeof(w) + n);
-        std::memcpy(packet.data(), &h, sizeof(h));
-        std::memcpy(packet.data() + sizeof(h), &w, sizeof(w));
-        std::memcpy(packet.data() + sizeof(h) + sizeof(w), b.image.data() + b.lo, n);
-        write_packet(s, h, packet.data());
+        write_packet_parts(s, h, reinterpret_cast<const uint8_t*>(&w), b.image.data() + b.lo, static_cast<size_t>(n),
+                           nullptr);
     }
     s.held_buffers.clear();
     s.held_textures.clear();
@@ -340,9 +414,11 @@ void observe_locked(CaptureState& s, const uint8_t* data, size_t len) {
         }
         if (s.active) {
             s.frames.push_back(s.current);
+            s.frames_complete.store(static_cast<uint32_t>(s.frames.size()), std::memory_order_release);
             s.current = FrameRecord{};
             s.current.offset = s.bytes;
             if (s.frames.size() >= s.config.frames) {
+                flush_io(s);
                 s.active = false;
                 std::fflush(s.file);
             }
@@ -354,41 +430,50 @@ void observer(const uint8_t* data, size_t len) {
     frame_capture_observe(data, len);
 }
 
-std::string json_escape(const std::string& in) {
-    std::string out;
+void append_json_escaped(std::string& out, std::string_view in) {
     for (char c : in) {
         if (c == '"' || c == '\\') {
-            out += '\\';
+            out.push_back('\\');
         }
         if (static_cast<unsigned char>(c) < 0x20) {
             continue;
         }
-        out += c;
+        out.push_back(c);
     }
-    return out;
 }
 
-// The per-Present samples as a JSON array (the sidecar's "presents" value and the boot report's).
-std::string presents_array_json(const CaptureState& s) {
-    std::string out = "[";
+// Appends the per-Present samples as a JSON array (the sidecar's "presents" value and the boot report's).
+void append_presents_array_json(std::string& out, const CaptureState& s) {
+    out.push_back('[');
     char buf[320];
     for (size_t i = 0; i < s.presents.size(); ++i) {
         const PresentSample& p = s.presents[i];
-        std::snprintf(buf, sizeof(buf),
-                      "%s\n    {\"index\": %zu, \"wall_ms\": %.3f, \"dispatches\": %" PRIu64 ", \"import_calls\": %" PRIu64
-                      ", \"reserved_bytes\": %" PRIu64 ", \"committed_bytes\": %" PRIu64 ", \"counters\": {",
-                      i == 0 ? "" : ",", i, p.wall_ms, p.counters.dispatches, p.counters.import_calls,
-                      p.counters.reserved_bytes, p.counters.committed_bytes);
-        out += buf;
-        for (size_t k = 0; k < p.counters.counters.size(); ++k) {
-            out += k == 0 ? "\"" : ", \"";
-            out += json_escape(p.counters.counters[k].first);
-            std::snprintf(buf, sizeof(buf), "\": %" PRIu64, p.counters.counters[k].second);
-            out += buf;
+        const int n = std::snprintf(
+            buf, sizeof(buf),
+            "%s\n    {\"index\": %zu, \"wall_ms\": %.3f, \"dispatches\": %" PRIu64 ", \"import_calls\": %" PRIu64
+            ", \"reserved_bytes\": %" PRIu64 ", \"committed_bytes\": %" PRIu64 ", \"counters\": {",
+            i == 0 ? "" : ",", i, p.wall_ms, p.counters.dispatches, p.counters.import_calls,
+            p.counters.reserved_bytes, p.counters.committed_bytes);
+        if (n > 0) {
+            out.append(buf, static_cast<size_t>(n));
         }
-        out += "}}";
+        for (size_t k = 0; k < p.counters.counters.size(); ++k) {
+            out.append(k == 0 ? "\"" : ", \"");
+            append_json_escaped(out, p.counters.counters[k].first);
+            const int cn = std::snprintf(buf, sizeof(buf), "\": %" PRIu64, p.counters.counters[k].second);
+            if (cn > 0) {
+                out.append(buf, static_cast<size_t>(cn));
+            }
+        }
+        out.append("}}");
     }
-    out += s.presents.empty() ? "]" : "\n  ]";
+    out.append(s.presents.empty() ? "]" : "\n  ]");
+}
+
+std::string presents_array_json(const CaptureState& s) {
+    std::string out;
+    out.reserve(s.presents.size() * 192u + 16u);
+    append_presents_array_json(out, s);
     return out;
 }
 
@@ -400,27 +485,36 @@ bool frame_capture_start(const FrameCaptureConfig& config) {
     if (s.open || config.path.empty() || config.frames == 0) {
         return false;
     }
-    s.file = std::fopen(config.path.c_str(), "wb");
+    s.file = open_file_wb(config.path.c_str());
     if (s.file == nullptr) {
         return false;
     }
     s.config = config;
     s.open = true;
     s.active = true;
+    s.io_buf.clear();
+    if (s.io_buf.capacity() < kIoBufferBytes) {
+        s.io_buf.reserve(kIoBufferBytes);
+    }
     s.bytes = s.packets = s.omitted_bytes = 0;
     s.thinned_packets = s.thinned_bytes = 0;
     s.big_writes.clear();
     s.current = FrameRecord{};
     s.frames.clear();
+    s.frames.reserve(config.frames);
+    s.frames_complete.store(0, std::memory_order_release);
     s.presents.clear();
+    s.presents.reserve(std::max<uint32_t>(config.frames, 16u));
     s.omitted.clear();
+    s.omitted.reserve(256u);
     s.prefix = config.deferred;
-    s.begin_requested.store(false);
+    s.begin_requested.store(false, std::memory_order_release);
     s.first_present = 0;
     s.held_seq = 0;
     s.held_buffers.clear();
     s.held_textures.clear();
     s.start = std::chrono::steady_clock::now();
+    s.open_flag.store(true, std::memory_order_release);
     if (config.attach) {
         os::set_wgpu_submit_observer(&observer);
     }
@@ -429,6 +523,9 @@ bool frame_capture_start(const FrameCaptureConfig& config) {
 
 void frame_capture_observe(const uint8_t* data, size_t len) {
     CaptureState& s = state();
+    if (!s.open_flag.load(std::memory_order_acquire) || data == nullptr || len == 0) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(s.mutex);
     if (s.open) {
         os::win32::HostStallScope stall;  // capture payload writes/flushes block the submitting guest thread
@@ -446,43 +543,66 @@ void frame_capture_finish() {
     if (s.config.attach) {
         os::set_wgpu_submit_observer(nullptr);
     }
+    flush_io(s);
     std::fclose(s.file);
     s.file = nullptr;
     s.open = false;
     s.active = false;
-    std::FILE* side = std::fopen((s.config.path + ".json").c_str(), "wb");
+    s.open_flag.store(false, std::memory_order_release);
+
+    std::FILE* side = open_file_wb((s.config.path + ".json").c_str());
     if (side == nullptr) {
         return;
     }
-    std::string name = s.config.path;
+    std::string_view name(s.config.path);
     const size_t slash = name.find_last_of("/\\");
-    if (slash != std::string::npos) {
-        name = name.substr(slash + 1);
+    if (slash != std::string_view::npos) {
+        name.remove_prefix(slash + 1);
     }
-    std::fprintf(side,
-                 "{\n  \"schema\": \"playgta6-frame-capture\",\n  \"schema_version\": 1,\n  \"trace\": \"%s\",\n"
-                 "  \"payloads\": \"%s\",\n  \"frames_requested\": %u,\n  \"frames_complete\": %zu,\n"
-                 "  \"presents_seen\": %zu,\n  \"packets\": %" PRIu64 ",\n  \"bytes\": %" PRIu64 ",\n"
-                 "  \"omitted_bytes\": %" PRIu64 ",\n  \"thinned_packets\": %" PRIu64 ",\n  \"thinned_bytes\": %" PRIu64
-                 ",\n  \"first_present\": %" PRIu64 ",\n  \"frames\": [",
-                 json_escape(name).c_str(), s.config.keep_payloads ? "kept" : "omitted", s.config.frames,
-                 s.frames.size(), s.presents.size(), s.packets, s.bytes, s.omitted_bytes, s.thinned_packets, s.thinned_bytes,
-                 s.prefix ? uint64_t(s.presents.size()) : s.first_present);
+    std::string json;
+    json.reserve(512u + s.frames.size() * 80u + s.presents.size() * 192u + s.omitted.size() * 96u);
+    json.append("{\n  \"schema\": \"playgta6-frame-capture\",\n  \"schema_version\": 1,\n  \"trace\": \"");
+    append_json_escaped(json, name);
+    char buf[384];
+    int n = std::snprintf(
+        buf, sizeof(buf),
+        "\",\n  \"payloads\": \"%s\",\n  \"frames_requested\": %u,\n  \"frames_complete\": %zu,\n"
+        "  \"presents_seen\": %zu,\n  \"packets\": %" PRIu64 ",\n  \"bytes\": %" PRIu64 ",\n"
+        "  \"omitted_bytes\": %" PRIu64 ",\n  \"thinned_packets\": %" PRIu64 ",\n  \"thinned_bytes\": %" PRIu64
+        ",\n  \"first_present\": %" PRIu64 ",\n  \"frames\": [",
+        s.config.keep_payloads ? "kept" : "omitted", s.config.frames, s.frames.size(), s.presents.size(), s.packets,
+        s.bytes, s.omitted_bytes, s.thinned_packets, s.thinned_bytes,
+        s.prefix ? uint64_t(s.presents.size()) : s.first_present);
+    if (n > 0) {
+        json.append(buf, static_cast<size_t>(n));
+    }
     for (size_t i = 0; i < s.frames.size(); ++i) {
         const FrameRecord& f = s.frames[i];
-        std::fprintf(side,
-                     "%s\n    {\"index\": %zu, \"offset\": %" PRIu64 ", \"bytes\": %" PRIu64 ", \"packets\": %" PRIu64 "}",
-                     i == 0 ? "" : ",", i, f.offset, f.bytes, f.packets);
+        n = std::snprintf(buf, sizeof(buf),
+                          "%s\n    {\"index\": %zu, \"offset\": %" PRIu64 ", \"bytes\": %" PRIu64 ", \"packets\": %" PRIu64
+                          "}",
+                          i == 0 ? "" : ",", i, f.offset, f.bytes, f.packets);
+        if (n > 0) {
+            json.append(buf, static_cast<size_t>(n));
+        }
     }
-    std::fprintf(side, "%s],\n  \"presents\": %s,\n  \"omitted\": [", s.frames.empty() ? "" : "\n  ",
-                 presents_array_json(s).c_str());
+    json.append(s.frames.empty() ? "],\n  \"presents\": " : "\n  ],\n  \"presents\": ");
+    append_presents_array_json(json, s);
+    json.append(",\n  \"omitted\": [");
     for (size_t i = 0; i < s.omitted.size(); ++i) {
         const Omitted& o = s.omitted[i];
-        std::fprintf(side,
-                     "%s\n    {\"packet\": %" PRIu64 ", \"opcode\": %u, \"length\": %u, \"fnv1a64\": \"0x%016" PRIx64 "\"}",
-                     i == 0 ? "" : ",", o.packet, static_cast<unsigned>(o.opcode), o.length, o.hash);
+        n = std::snprintf(buf, sizeof(buf),
+                          "%s\n    {\"packet\": %" PRIu64 ", \"opcode\": %u, \"length\": %u, \"fnv1a64\": \"0x%016" PRIx64
+                          "\"}",
+                          i == 0 ? "" : ",", o.packet, static_cast<unsigned>(o.opcode), o.length, o.hash);
+        if (n > 0) {
+            json.append(buf, static_cast<size_t>(n));
+        }
     }
-    std::fprintf(side, "%s]\n}\n", s.omitted.empty() ? "" : "\n  ");
+    json.append(s.omitted.empty() ? "]\n}\n" : "\n  ]\n}\n");
+    if (std::fwrite(json.data(), 1, json.size(), side) != json.size()) {
+        // Best-effort sidecar write; nothing else to recover at finish.
+    }
     std::fclose(side);
 }
 
@@ -501,9 +621,7 @@ void frame_capture_begin() {
 }
 
 uint32_t frame_capture_frames() {
-    CaptureState& s = state();
-    std::lock_guard<std::mutex> lock(s.mutex);
-    return static_cast<uint32_t>(s.frames.size());
+    return state().frames_complete.load(std::memory_order_acquire);
 }
 
 }  // namespace playgta6::gpu

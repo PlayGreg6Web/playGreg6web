@@ -1,0 +1,518 @@
+'use strict';
+
+// Bounded, exact-URL-keyed, one-shot preloaded PGIM handoff store for io_worker.js.
+// Accepts exclusively owned non-SAB ArrayBuffers validated against the PGIM v1 header
+// (and versionVerified provenance for sealed boot handoff entries), serves them once to
+// HTTPFS openHandle/statHandle without a duplicate network fetch, and releases memory on
+// consume, expiry, clear, or memory-pressure reclaim.
+// Dual compatibility: classic Web Worker (importScripts + globalThis.PlayGta6IoPgimHandoff)
+// and Node CommonJS (module.exports).
+(function initPlayGta6IoPgimHandoff(root) {
+  const PGIM_HEADER_BYTES = 64;
+  const PGIM_SECTION_ENTRY_BYTES = 64;
+  const PGIM_PAGE_SIZE = 4096;
+  const PGIM_VERSION = 1;
+
+  const DEFAULT_PGIM_HANDOFF_MAX_ENTRY_BYTES = 256 * 1024 * 1024; // 256 MiB
+  const DEFAULT_PGIM_HANDOFF_MAX_TOTAL_BYTES = 256 * 1024 * 1024; // 256 MiB
+  const DEFAULT_PGIM_HANDOFF_MAX_ENTRIES = 32;
+  const DEFAULT_PGIM_HANDOFF_TTL_MS = 60 * 1000; // 60 s bounded lifetime
+  const SENTINEL_ORIGIN = 'https://playgta6.invalid/';
+
+  function defaultNow() {
+    if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+      return performance.now();
+    }
+    return Date.now();
+  }
+
+  function readClock(nowFn) {
+    try {
+      const v = typeof nowFn === 'function' ? nowFn() : defaultNow();
+      return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  function sanitizeNonNegativeInt(value, fallback) {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0
+      ? Math.floor(value)
+      : fallback;
+  }
+
+  function isSharedArrayBuffer(buf) {
+    if (!buf || typeof buf !== 'object') return false;
+    if (typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer) {
+      return true;
+    }
+    return Object.prototype.toString.call(buf) === '[object SharedArrayBuffer]';
+  }
+
+  function isPlainArrayBuffer(buf) {
+    if (!buf || typeof buf !== 'object' || isSharedArrayBuffer(buf)) return false;
+    return (
+      buf instanceof ArrayBuffer ||
+      Object.prototype.toString.call(buf) === '[object ArrayBuffer]'
+    );
+  }
+
+  function isDetachedBuffer(buf) {
+    if (!isPlainArrayBuffer(buf)) return true;
+    if (typeof buf.detached === 'boolean') {
+      return buf.detached === true;
+    }
+    return false;
+  }
+
+  function resolveDefaultBaseHref(baseHrefOverride) {
+    if (typeof baseHrefOverride === 'string' && /^https?:\/\//i.test(baseHrefOverride.trim())) {
+      return baseHrefOverride.trim();
+    }
+    if (
+      typeof globalThis !== 'undefined' &&
+      globalThis.location &&
+      typeof globalThis.location.href === 'string' &&
+      /^https?:\/\//i.test(globalThis.location.href)
+    ) {
+      return globalThis.location.href;
+    }
+    return SENTINEL_ORIGIN;
+  }
+
+  function hasRawTraversalSegment(urlStr) {
+    if (urlStr.includes('\0') || urlStr.includes('\\') || /[\x00-\x1f\x7f]/.test(urlStr)) {
+      return true;
+    }
+    const withoutQuery = urlStr.split(/[?#]/, 1)[0];
+    const pathPart = withoutQuery.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]*/, '');
+    const parts = pathPart.split('/');
+    for (let i = 0; i < parts.length; i += 1) {
+      const seg = parts[i];
+      if (seg === '..') return true;
+      if (seg.includes('%')) {
+        try {
+          const decoded = decodeURIComponent(seg);
+          if (
+            decoded === '..' ||
+            decoded.includes('\0') ||
+            decoded.includes('/') ||
+            decoded.includes('\\')
+          ) {
+            return true;
+          }
+        } catch {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Canonicalize a PGIM URL for exact-identity matching between PgimPreloader and HTTPFS routes.
+   * Rejects empty strings, control chars, traversal segments, non-http(s) schemes, and non-`.pgim`
+   * paths. Preserves exact origin, pathname, and query string while stripping `#fragment`.
+   *
+   * @param {unknown} rawUrl
+   * @param {string | null} [baseHref]
+   * @returns {string | null}
+   */
+  function normalizePgimHandoffUrl(rawUrl, baseHref = null) {
+    if (typeof rawUrl !== 'string') return null;
+    const trimmed = rawUrl.trim();
+    if (!trimmed || hasRawTraversalSegment(trimmed)) return null;
+
+    // Reject explicit non-http(s) schemes (e.g. data:, blob:, javascript:, rpf:, file:).
+    const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(trimmed);
+    if (schemeMatch) {
+      const scheme = schemeMatch[1].toLowerCase();
+      if (scheme !== 'http' && scheme !== 'https') {
+        return null;
+      }
+    }
+
+    const base = resolveDefaultBaseHref(baseHref);
+    let parsed;
+    try {
+      parsed = new URL(trimmed, base);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (!/\.pgim$/i.test(parsed.pathname)) {
+      return null;
+    }
+    // Preserve exact origin + pathname + search; drop fragment.
+    return `${parsed.origin}${parsed.pathname}${parsed.search}`;
+  }
+
+  /**
+   * O(1) validation of a PGIM v1 container header against its exact buffer length.
+   *
+   * @param {Uint8Array} bytes
+   * @returns {boolean}
+   */
+  function isValidPgimHeaderPrefix(bytes) {
+    if (!(bytes instanceof Uint8Array)) return false;
+    const len = bytes.byteLength;
+    if (len < PGIM_HEADER_BYTES) return false;
+    if (
+      bytes[0] !== 0x50 || // 'P'
+      bytes[1] !== 0x47 || // 'G'
+      bytes[2] !== 0x49 || // 'I'
+      bytes[3] !== 0x4d // 'M'
+    ) {
+      return false;
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, PGIM_HEADER_BYTES);
+    if (view.getUint32(4, true) !== PGIM_VERSION) return false;
+    if (view.getUint32(8, true) !== PGIM_HEADER_BYTES) return false;
+    if (view.getUint32(12, true) !== PGIM_SECTION_ENTRY_BYTES) return false;
+    if (view.getUint32(20, true) !== PGIM_PAGE_SIZE) return false;
+    const sectionCount = view.getUint32(44, true);
+    const dir64Count = view.getUint32(48, true);
+    const highlowCount = view.getUint32(52, true);
+    const fileSizeBig = view.getBigUint64(56, true);
+    if (fileSizeBig !== BigInt(len)) return false;
+    const tablesEnd =
+      PGIM_HEADER_BYTES + sectionCount * PGIM_SECTION_ENTRY_BYTES + (dir64Count + highlowCount) * 4;
+    if (tablesEnd > len) return false;
+    return true;
+  }
+
+  /**
+   * Extract an owned, non-SAB, non-detached Uint8Array from an ArrayBuffer or Uint8Array.
+   * Rejects SharedArrayBuffer, detached buffers, empty buffers, and subviews that do not
+   * exclusively own their backing ArrayBuffer.
+   */
+  function extractExclusiveBytes(rawBuffer) {
+    if (!rawBuffer || typeof rawBuffer !== 'object') return null;
+    if (isPlainArrayBuffer(rawBuffer)) {
+      if (isDetachedBuffer(rawBuffer) || rawBuffer.byteLength <= 0) return null;
+      return new Uint8Array(rawBuffer);
+    }
+    if (rawBuffer instanceof Uint8Array) {
+      const buf = rawBuffer.buffer;
+      if (
+        !isPlainArrayBuffer(buf) ||
+        isDetachedBuffer(buf) ||
+        rawBuffer.byteLength <= 0 ||
+        rawBuffer.byteOffset !== 0 ||
+        rawBuffer.byteLength !== buf.byteLength
+      ) {
+        return null;
+      }
+      return rawBuffer;
+    }
+    return null;
+  }
+
+  class PreloadedPgimHandoffStore {
+    constructor(options = {}) {
+      const opts = options && typeof options === 'object' ? options : {};
+      this._maxEntryBytes = sanitizeNonNegativeInt(
+        opts.maxEntryBytes,
+        DEFAULT_PGIM_HANDOFF_MAX_ENTRY_BYTES,
+      );
+      this._maxTotalBytes = sanitizeNonNegativeInt(
+        opts.maxTotalBytes,
+        Math.max(this._maxEntryBytes, DEFAULT_PGIM_HANDOFF_MAX_TOTAL_BYTES),
+      );
+      this._maxEntries = Math.max(
+        1,
+        sanitizeNonNegativeInt(opts.maxEntries, DEFAULT_PGIM_HANDOFF_MAX_ENTRIES),
+      );
+      this._ttlMs = sanitizeNonNegativeInt(opts.ttlMs, DEFAULT_PGIM_HANDOFF_TTL_MS);
+      this._nowFn = typeof opts.nowFn === 'function' ? opts.nowFn : defaultNow;
+      this._entries = new Map(); // canonicalUrl -> { url, rawUrl, bytes, size, etag, lastModified, seededAtMs }
+      this._activeBytes = 0;
+      this._stats = {
+        seeded: 0,
+        hits: 0,
+        misses: 0,
+        rejected: 0,
+        expired: 0,
+        cleared: 0,
+        bytesSeeded: 0,
+        bytesServed: 0,
+      };
+    }
+
+    configure(options = {}) {
+      const opts = options && typeof options === 'object' ? options : {};
+      if (opts.maxEntryBytes !== undefined) {
+        this._maxEntryBytes = sanitizeNonNegativeInt(
+          opts.maxEntryBytes,
+          this._maxEntryBytes,
+        );
+      }
+      if (opts.maxTotalBytes !== undefined) {
+        this._maxTotalBytes = sanitizeNonNegativeInt(
+          opts.maxTotalBytes,
+          this._maxTotalBytes,
+        );
+      }
+      if (opts.maxEntries !== undefined) {
+        const parsed = sanitizeNonNegativeInt(opts.maxEntries, this._maxEntries);
+        if (parsed >= 1) this._maxEntries = parsed;
+      }
+      if (opts.ttlMs !== undefined) {
+        this._ttlMs = sanitizeNonNegativeInt(opts.ttlMs, this._ttlMs);
+      }
+      if (typeof opts.nowFn === 'function') {
+        this._nowFn = opts.nowFn;
+      }
+    }
+
+    _isExpired(rec, nowMs) {
+      if (!rec) return true;
+      if (this._ttlMs <= 0) return false;
+      const elapsed = nowMs - rec.seededAtMs;
+      return !Number.isFinite(elapsed) || elapsed < 0 || elapsed > this._ttlMs;
+    }
+
+    _pruneExpired(nowMs) {
+      if (this._entries.size === 0) return 0;
+      let removed = 0;
+      for (const [key, rec] of this._entries.entries()) {
+        const detached = !rec || !rec.bytes || isDetachedBuffer(rec.bytes.buffer);
+        if (detached || this._isExpired(rec, nowMs)) {
+          this._entries.delete(key);
+          if (rec && rec.size > 0) {
+            this._activeBytes = Math.max(0, this._activeBytes - rec.size);
+          }
+          if (rec) rec.bytes = null;
+          this._stats.expired += 1;
+          removed += 1;
+        }
+      }
+      return removed;
+    }
+
+    _seedOne(entry, { baseHref = null, requireVersionVerified = true } = {}) {
+      if (!entry || typeof entry !== 'object') {
+        this._stats.rejected += 1;
+        return false;
+      }
+      if (this._maxEntryBytes <= 0 || this._maxTotalBytes <= 0) {
+        this._stats.rejected += 1;
+        return false;
+      }
+      if (requireVersionVerified && entry.versionVerified !== true) {
+        this._stats.rejected += 1;
+        return false;
+      }
+      const canonicalUrl = normalizePgimHandoffUrl(entry.url, baseHref);
+      if (!canonicalUrl) {
+        this._stats.rejected += 1;
+        return false;
+      }
+      const bytes = extractExclusiveBytes(entry.buffer !== undefined ? entry.buffer : entry.bytes);
+      if (!bytes) {
+        this._stats.rejected += 1;
+        return false;
+      }
+      const size = bytes.byteLength;
+      if (
+        entry.size !== undefined &&
+        entry.size !== null &&
+        (!Number.isSafeInteger(entry.size) || entry.size !== size)
+      ) {
+        this._stats.rejected += 1;
+        return false;
+      }
+      if (!isValidPgimHeaderPrefix(bytes)) {
+        this._stats.rejected += 1;
+        return false;
+      }
+
+      const nowMs = readClock(this._nowFn);
+      this._pruneExpired(nowMs);
+
+      const existing = this._entries.get(canonicalUrl);
+      const existingSize = existing ? existing.size : 0;
+      if (!existing && this._entries.size >= this._maxEntries) {
+        this._stats.rejected += 1;
+        return false;
+      }
+      if (size > this._maxEntryBytes || this._activeBytes - existingSize + size > this._maxTotalBytes) {
+        this._stats.rejected += 1;
+        return false;
+      }
+
+      if (existing) {
+        existing.bytes = null;
+        this._activeBytes = Math.max(0, this._activeBytes - existingSize);
+      }
+
+      this._entries.set(canonicalUrl, {
+        url: canonicalUrl,
+        rawUrl: String(entry.url),
+        bytes,
+        size,
+        etag: typeof entry.etag === 'string' && entry.etag.length > 0 ? entry.etag : null,
+        lastModified:
+          typeof entry.lastModified === 'string' && entry.lastModified.length > 0
+            ? entry.lastModified
+            : null,
+        seededAtMs: nowMs,
+      });
+      this._activeBytes += size;
+      this._stats.seeded += 1;
+      this._stats.bytesSeeded += size;
+      return true;
+    }
+
+    seedEntries(entries, options = {}) {
+      if (!Array.isArray(entries) || entries.length === 0) {
+        return 0;
+      }
+      const opts = options && typeof options === 'object' ? options : {};
+      let seededCount = 0;
+      for (let i = 0; i < entries.length; i += 1) {
+        if (
+          this._seedOne(entries[i], {
+            baseHref: opts.baseHref || null,
+            requireVersionVerified: opts.requireVersionVerified !== false,
+          })
+        ) {
+          seededCount += 1;
+        }
+      }
+      return seededCount;
+    }
+
+    seedExplicitBuffer(descriptor, options = {}) {
+      if (!descriptor || typeof descriptor !== 'object') {
+        this._stats.rejected += 1;
+        return false;
+      }
+      const opts = options && typeof options === 'object' ? options : {};
+      return this._seedOne(descriptor, {
+        baseHref: opts.baseHref || null,
+        requireVersionVerified: false,
+      });
+    }
+
+    peekSize(rawUrl, options = {}) {
+      if (this._entries.size === 0) return null;
+      const opts = options && typeof options === 'object' ? options : {};
+      const canonicalUrl = normalizePgimHandoffUrl(rawUrl, opts.baseHref || null);
+      if (!canonicalUrl) return null;
+      const rec = this._entries.get(canonicalUrl);
+      if (!rec) return null;
+      const nowMs = readClock(this._nowFn);
+      if (!rec.bytes || isDetachedBuffer(rec.bytes.buffer) || this._isExpired(rec, nowMs)) {
+        this._entries.delete(canonicalUrl);
+        this._activeBytes = Math.max(0, this._activeBytes - rec.size);
+        rec.bytes = null;
+        this._stats.expired += 1;
+        return null;
+      }
+      return rec.size;
+    }
+
+    consume(rawUrl, options = {}) {
+      if (this._entries.size === 0) return null;
+      const opts = options && typeof options === 'object' ? options : {};
+      const canonicalUrl = normalizePgimHandoffUrl(rawUrl, opts.baseHref || null);
+      if (!canonicalUrl) {
+        this._stats.misses += 1;
+        return null;
+      }
+      const rec = this._entries.get(canonicalUrl);
+      if (!rec) {
+        this._stats.misses += 1;
+        return null;
+      }
+      this._entries.delete(canonicalUrl);
+      this._activeBytes = Math.max(0, this._activeBytes - rec.size);
+      const nowMs = readClock(this._nowFn);
+      if (!rec.bytes || isDetachedBuffer(rec.bytes.buffer) || this._isExpired(rec, nowMs)) {
+        rec.bytes = null;
+        this._stats.expired += 1;
+        return null;
+      }
+      const bytes = rec.bytes;
+      rec.bytes = null;
+      this._stats.hits += 1;
+      this._stats.bytesServed += rec.size;
+      return {
+        url: rec.url,
+        rawUrl: rec.rawUrl,
+        bytes,
+        size: rec.size,
+        etag: rec.etag,
+        lastModified: rec.lastModified,
+      };
+    }
+
+    clear() {
+      let bytesFreed = 0;
+      const hadEntries = this._entries.size;
+      for (const rec of this._entries.values()) {
+        if (rec) {
+          if (rec.size > 0) bytesFreed += rec.size;
+          rec.bytes = null;
+        }
+      }
+      this._entries.clear();
+      this._activeBytes = 0;
+      if (hadEntries > 0) {
+        this._stats.cleared += hadEntries;
+      }
+      return bytesFreed;
+    }
+
+    resetStats() {
+      this._stats = {
+        seeded: 0,
+        hits: 0,
+        misses: 0,
+        rejected: 0,
+        expired: 0,
+        cleared: 0,
+        bytesSeeded: 0,
+        bytesServed: 0,
+      };
+    }
+
+    getStats() {
+      return {
+        seeded: this._stats.seeded,
+        hits: this._stats.hits,
+        misses: this._stats.misses,
+        rejected: this._stats.rejected,
+        expired: this._stats.expired,
+        cleared: this._stats.cleared,
+        activeEntries: this._entries.size,
+        activeBytes: this._activeBytes,
+        bytesSeeded: this._stats.bytesSeeded,
+        bytesServed: this._stats.bytesServed,
+        maxEntryBytes: this._maxEntryBytes,
+        maxTotalBytes: this._maxTotalBytes,
+        ttlMs: this._ttlMs,
+      };
+    }
+  }
+
+  const exportedApi = {
+    DEFAULT_PGIM_HANDOFF_MAX_ENTRY_BYTES,
+    DEFAULT_PGIM_HANDOFF_MAX_TOTAL_BYTES,
+    DEFAULT_PGIM_HANDOFF_MAX_ENTRIES,
+    DEFAULT_PGIM_HANDOFF_TTL_MS,
+    normalizePgimHandoffUrl,
+    isValidPgimHeaderPrefix,
+    PreloadedPgimHandoffStore,
+  };
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = exportedApi;
+  }
+  if (root && typeof root === 'object') {
+    root.PlayGta6IoPgimHandoff = exportedApi;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : typeof self !== 'undefined' ? self : this);

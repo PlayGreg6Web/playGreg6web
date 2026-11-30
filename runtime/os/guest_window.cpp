@@ -3,6 +3,7 @@
 #include "os/guest_window.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <condition_variable>
@@ -1058,27 +1059,124 @@ void* Buffers::range_window(uint64_t va, uint64_t bytes, bool writable) {
     return host;
 }
 
+void* Buffers::range_window_nul_terminated(uint64_t va, uint64_t bytes, size_t nul_bytes) {
+    if (!enabled() || bytes == 0 || bytes > kMaxBounceBytes) {
+        return host_or_trap(va);
+    }
+    if (void* view = contiguous(va, static_cast<size_t>(bytes))) {
+        return view;
+    }
+    Bounce b;
+    b.va = va;
+    b.bytes = static_cast<size_t>(bytes);
+    b.writable = false;
+    b.data = std::make_unique<uint8_t[]>(b.bytes + nul_bytes);
+    if (!copy_from_guest(b.data.get(), va, b.bytes)) {
+        return host_or_trap(va);  // a slot of the range is unmapped: fault like the guest would
+    }
+    if (nul_bytes != 0) {
+        std::memset(b.data.get() + b.bytes, 0, nul_bytes);
+    }
+    void* host = b.data.get();
+    bounces_.push_back(std::move(b));
+    return host;
+}
+
 namespace {
 
+// C-locale whitespace (' ', '\t', '\n', '\v', '\f', '\r') skipped by strto*/atoi*/atof/wcstoul.
+inline constexpr bool is_numeric_ws(uint32_t c) {
+    return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+// 256-entry LUT for characters that may appear in a C-standard numeric token body:
+// '+', '-', '.', '0'..'9', 'A'..'Z', 'a'..'z', '(', ')', '_' (strictly NO whitespace, NO NUL).
+inline constexpr std::array<uint8_t, 256> make_numeric_body_lut() {
+    std::array<uint8_t, 256> lut{};
+    lut[static_cast<uint8_t>('+')] = 1;
+    lut[static_cast<uint8_t>('-')] = 1;
+    lut[static_cast<uint8_t>('.')] = 1;
+    lut[static_cast<uint8_t>('(')] = 1;
+    lut[static_cast<uint8_t>(')')] = 1;
+    lut[static_cast<uint8_t>('_')] = 1;
+    for (uint8_t c = '0'; c <= '9'; ++c) {
+        lut[c] = 1;
+    }
+    for (uint8_t c = 'A'; c <= 'Z'; ++c) {
+        lut[c] = 1;
+    }
+    for (uint8_t c = 'a'; c <= 'z'; ++c) {
+        lut[c] = 1;
+    }
+    return lut;
+}
+
+inline constexpr std::array<uint8_t, 256> kNumericBodyChar = make_numeric_body_lut();
+
+inline constexpr bool is_numeric_body(uint32_t c) {
+    return c < 256u && kNumericBodyChar[c] != 0;
+}
+
 // Bytes of the NUL-terminated string at guest `va` (terminator included), measured slot by slot
-// through the shared translation; 0 if it runs into an unmapped slot or past kMaxBounceBytes.
-uint64_t measure_string(uint64_t va, size_t char_size) {
-    uint64_t bytes = 0;
+// starting at `start_bytes` through the shared translation; 0 if it runs into an unmapped slot,
+// leaves the window, or exceeds kMaxBounceBytes.
+uint64_t measure_string_from(uint64_t va, size_t char_size, uint64_t start_bytes) {
+    const bool started_in_window = in_window(va);
+    uint64_t bytes = start_bytes;
     for (;;) {
         const uint64_t at = va + bytes;
+        if (started_in_window && !in_window(at)) {
+            return 0;
+        }
         const auto* p = static_cast<const uint8_t*>(translate(at));
         if (p == nullptr) {
             return 0;
         }
         const uint64_t left = kSlotBytes - (at & (kSlotBytes - 1));
-        uint64_t i = 0;
-        for (; i + char_size <= left; i += char_size) {
-            bool zero = true;
-            for (size_t k = 0; k < char_size; ++k) {
-                zero = zero && p[i + k] == 0;
+        if (char_size == 1) {
+            if (const void* nul = std::memchr(p, 0, static_cast<size_t>(left))) {
+                const auto off = static_cast<uint64_t>(static_cast<const uint8_t*>(nul) - p);
+                const uint64_t total = bytes + off + 1;
+                return total <= kMaxBounceBytes ? total : 0;
             }
-            if (zero) {
-                return bytes + i + char_size;
+            bytes += left;
+            if (bytes >= kMaxBounceBytes) {
+                return 0;
+            }
+            continue;
+        }
+        uint64_t i = 0;
+        if (char_size == 2) {
+            if ((reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+                const auto* u16 = reinterpret_cast<const uint16_t*>(p);
+                const size_t count = static_cast<size_t>(left >> 1);
+                for (size_t idx = 0; idx < count; ++idx) {
+                    if (u16[idx] == 0) {
+                        const uint64_t total = bytes + (static_cast<uint64_t>(idx) << 1) + 2;
+                        return total <= kMaxBounceBytes ? total : 0;
+                    }
+                }
+                i = static_cast<uint64_t>(count) << 1;
+            } else {
+                for (; i + 2 <= left; i += 2) {
+                    uint16_t u = 0;
+                    std::memcpy(&u, p + i, 2);
+                    if (u == 0) {
+                        const uint64_t total = bytes + i + 2;
+                        return total <= kMaxBounceBytes ? total : 0;
+                    }
+                }
+            }
+        } else {
+            for (; i + char_size <= left; i += char_size) {
+                bool zero = true;
+                for (size_t k = 0; k < char_size; ++k) {
+                    zero = zero && p[i + k] == 0;
+                }
+                if (zero) {
+                    const uint64_t total = bytes + i + char_size;
+                    return total <= kMaxBounceBytes ? total : 0;
+                }
             }
         }
         if (i != left) {
@@ -1092,15 +1190,20 @@ uint64_t measure_string(uint64_t va, size_t char_size) {
                 zero = zero && ch[k] == 0;
             }
             if (zero) {
-                return bytes + i + char_size;
+                const uint64_t total = bytes + i + char_size;
+                return total <= kMaxBounceBytes ? total : 0;
             }
             i += char_size;
         }
         bytes += i;
-        if (bytes > kMaxBounceBytes) {
+        if (bytes >= kMaxBounceBytes) {
             return 0;
         }
     }
+}
+
+uint64_t measure_string(uint64_t va, size_t char_size) {
+    return measure_string_from(va, char_size, 0);
 }
 
 }  // namespace
@@ -1109,8 +1212,174 @@ void* Buffers::string_window(uint64_t va, size_t char_size) {
     if (!enabled() || char_size == 0 || char_size > 4) {
         return host_or_trap(va);
     }
+    if (char_size == 1) {
+        const auto* p = static_cast<const uint8_t*>(translate(va));
+        if (p == nullptr) {
+            return host_or_trap(va);
+        }
+        const uint64_t left = kSlotBytes - (va & (kSlotBytes - 1));
+        if (std::memchr(p, 0, static_cast<size_t>(left)) != nullptr) {
+            return const_cast<uint8_t*>(p);
+        }
+        const uint64_t bytes = measure_string_from(va, 1, left);
+        return bytes == 0 ? host_or_trap(va) : range_window(va, bytes, false);
+    }
+    if (char_size == 2) {
+        const auto* p = static_cast<const uint8_t*>(translate(va));
+        if (p == nullptr) {
+            return host_or_trap(va);
+        }
+        const uint64_t left = kSlotBytes - (va & (kSlotBytes - 1));
+        uint64_t i = 0;
+        if ((reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+            const auto* u16 = reinterpret_cast<const uint16_t*>(p);
+            const size_t count = static_cast<size_t>(left >> 1);
+            for (size_t idx = 0; idx < count; ++idx) {
+                if (u16[idx] == 0) {
+                    return const_cast<uint8_t*>(p);
+                }
+            }
+            i = static_cast<uint64_t>(count) << 1;
+        } else {
+            for (; i + 2 <= left; i += 2) {
+                uint16_t u = 0;
+                std::memcpy(&u, p + i, 2);
+                if (u == 0) {
+                    return const_cast<uint8_t*>(p);
+                }
+            }
+        }
+        const uint64_t bytes = measure_string_from(va, 2, i);
+        return bytes == 0 ? host_or_trap(va) : range_window(va, bytes, false);
+    }
     const uint64_t bytes = measure_string(va, char_size);
     return bytes == 0 ? host_or_trap(va) : range_window(va, bytes, false);
+}
+
+void* Buffers::numeric_string_window(uint64_t va, size_t char_size) {
+    if (!enabled() || char_size == 0 || char_size > 4) {
+        return host_or_trap(va);
+    }
+    const auto* first_p = static_cast<const uint8_t*>(translate(va));
+    if (first_p == nullptr) {
+        return host_or_trap(va);
+    }
+
+    bool in_leading_ws = true;
+    uint64_t bytes = 0;
+
+    if (char_size == 1) {
+        // Fast path: scan slot 0 directly; return in place as soon as a stopping byte appears.
+        const uint64_t first_left = kSlotBytes - (va & (kSlotBytes - 1));
+        uint64_t i = 0;
+        while (i < first_left && is_numeric_ws(first_p[i])) {
+            ++i;
+        }
+        if (i < first_left) {
+            in_leading_ws = false;
+            while (i < first_left && kNumericBodyChar[first_p[i]] != 0) {
+                ++i;
+            }
+            if (i < first_left) {
+                return const_cast<uint8_t*>(first_p);
+            }
+        }
+        bytes = first_left;
+        // Slow path: leading whitespace or token body crossed the first 64 KiB slot boundary.
+        while (bytes < kMaxBounceBytes) {
+            const uint64_t at = va + bytes;
+            if (!in_window(at)) {
+                return host_or_trap(va);
+            }
+            const auto* p = static_cast<const uint8_t*>(translate(at));
+            if (p == nullptr) {
+                return host_or_trap(va);
+            }
+            const uint64_t left = kSlotBytes - (at & (kSlotBytes - 1));
+            uint64_t j = 0;
+            if (in_leading_ws) {
+                while (j < left && is_numeric_ws(p[j])) {
+                    ++j;
+                }
+                if (j < left) {
+                    in_leading_ws = false;
+                }
+            }
+            if (!in_leading_ws) {
+                while (j < left && kNumericBodyChar[p[j]] != 0) {
+                    ++j;
+                }
+                if (j < left) {
+                    return range_window_nul_terminated(va, bytes + j + 1, 1);
+                }
+            }
+            bytes += left;
+        }
+        return host_or_trap(va);
+    }
+
+    auto step_code_unit = [&](uint32_t u) -> bool {
+        if (in_leading_ws) {
+            if (is_numeric_ws(u)) {
+                return true;
+            }
+            in_leading_ws = false;
+        }
+        return is_numeric_body(u);
+    };
+
+    for (;;) {
+        const uint64_t at = va + bytes;
+        if (!in_window(at)) {
+            return host_or_trap(va);
+        }
+        const auto* p = (bytes == 0) ? first_p : static_cast<const uint8_t*>(translate(at));
+        if (p == nullptr) {
+            return host_or_trap(va);
+        }
+        const uint64_t left = kSlotBytes - (at & (kSlotBytes - 1));
+        uint64_t i = 0;
+        if (char_size == 2) {
+            for (; i + 2 <= left; i += 2) {
+                uint16_t u = 0;
+                std::memcpy(&u, p + i, 2);
+                if (!step_code_unit(u)) {
+                    if (bytes == 0) {
+                        return const_cast<uint8_t*>(first_p);
+                    }
+                    return range_window_nul_terminated(va, bytes + i + 2, 2);
+                }
+            }
+        } else {
+            for (; i + char_size <= left; i += char_size) {
+                uint32_t u = 0;
+                std::memcpy(&u, p + i, char_size);
+                if (!step_code_unit(u)) {
+                    if (bytes == 0) {
+                        return const_cast<uint8_t*>(first_p);
+                    }
+                    return range_window_nul_terminated(va, bytes + i + char_size, char_size);
+                }
+            }
+        }
+        if (i != left) {
+            // A wide character straddles the slot boundary (unaligned): read via segmented copy.
+            uint8_t ch[4] = {};
+            if (!copy_from_guest(ch, at + i, char_size)) {
+                return host_or_trap(va);
+            }
+            uint32_t u = 0;
+            std::memcpy(&u, ch, char_size);
+            if (!step_code_unit(u)) {
+                return range_window_nul_terminated(va, bytes + i + char_size, char_size);
+            }
+            i += char_size;
+        }
+        bytes += i;
+        if (bytes >= kMaxBounceBytes) {
+            return host_or_trap(va);
+        }
+    }
 }
 
 void* Buffers::string_out_window(uint64_t dst, uint64_t src, size_t char_size) {

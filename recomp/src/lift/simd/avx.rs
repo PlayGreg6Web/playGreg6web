@@ -672,7 +672,8 @@ impl FunctionLifter<'_> {
 
     /// `ptest/vptest` (`sign == None`) and `vtestps/vtestpd` (sign bits of `sign` lanes only):
     /// ZF = (a & b) == 0, CF = (!a & b) == 0, the other flags cleared.
-    /// Guards ZF/CF computation with `flag_live` and uses native `@llvm.wasm.bitmask.*` for
+    /// Guards ZF/CF computation with `flag_live`, uses native `@llvm.wasm.anytrue.v2i64` for
+    /// `ptest`/`vptest` (`v128.any_true; i32.eqz`), and uses native `@llvm.wasm.bitmask.*` for
     /// `vtestps`/`vtestpd` (eliminating 18-byte sign-mask constants and extra `v128.and`).
     fn test(&mut self, ins: &Instruction, sign: Option<Elem>) -> R<()> {
         let wide = is_256(ins);
@@ -683,36 +684,43 @@ impl FunctionLifter<'_> {
         let mut acc_and = String::new();
         let mut acc_andn = String::new();
         let halves = if wide { 2 } else { 1 };
+        let or_acc = |l: &mut Self, acc: String, v: String, half: u32| {
+            if half == 0 || acc == "zeroinitializer" {
+                v
+            } else if v == "zeroinitializer" {
+                acc
+            } else {
+                l.val(&format!("or {t} {acc}, {v}"))
+            }
+        };
         if want_zf || (want_cf && !same) {
             for half in 0..halves {
                 let a = self.v_half(ins, 0, half, Elem::I64)?;
                 if same {
                     if want_zf {
-                        acc_and = if half == 0 {
-                            a
-                        } else {
-                            self.val(&format!("or {t} {acc_and}, {a}"))
-                        };
+                        acc_and = or_acc(self, acc_and, a, half);
                     }
                     continue;
                 }
                 let b = self.v_half(ins, 1, half, Elem::I64)?;
                 if want_zf {
-                    let v_and = self.val(&format!("and {t} {a}, {b}"));
-                    acc_and = if half == 0 {
-                        v_and
+                    let v_and = if a == "zeroinitializer" || b == "zeroinitializer" {
+                        "zeroinitializer".to_string()
                     } else {
-                        self.val(&format!("or {t} {acc_and}, {v_and}"))
+                        self.val(&format!("and {t} {a}, {b}"))
                     };
+                    acc_and = or_acc(self, acc_and, v_and, half);
                 }
                 if want_cf {
-                    let na = self.val(&format!("xor {t} {a}, <i64 -1, i64 -1>"));
-                    let v_andn = self.val(&format!("and {t} {na}, {b}"));
-                    acc_andn = if half == 0 {
-                        v_andn
+                    let v_andn = if b == "zeroinitializer" {
+                        "zeroinitializer".to_string()
+                    } else if a == "zeroinitializer" {
+                        b
                     } else {
-                        self.val(&format!("or {t} {acc_andn}, {v_andn}"))
+                        let na = self.val(&format!("xor {t} {a}, <i64 -1, i64 -1>"));
+                        self.val(&format!("and {t} {na}, {b}"))
                     };
+                    acc_andn = or_acc(self, acc_andn, v_andn, half);
                 }
             }
         } else if ins.op_kind(1) == OpKind::Memory {
@@ -720,14 +728,15 @@ impl FunctionLifter<'_> {
             let _ = self.v_half(ins, 1, 0, Elem::I64)?;
         }
         let is_all_zero = |l: &mut Self, v: String| {
-            if let Some(se) = sign {
+            if v == "zeroinitializer" {
+                "true".to_string()
+            } else if let Some(se) = sign {
                 let cast = l.cast(&v, Ty::v(Elem::I64), Ty::v(se));
                 let bm = l.intr(Intr::Bitmask, Ty::v(se), &[&cast]);
                 l.val(&format!("icmp eq i32 {bm}, 0"))
             } else {
-                let nz = l.val(&format!("icmp ne {t} {v}, zeroinitializer"));
-                let bits = l.val(&format!("bitcast <2 x i1> {nz} to i2"));
-                l.val(&format!("icmp eq i2 {bits}, 0"))
+                let any = l.intr(Intr::AnyTrue, Ty::v(Elem::I64), &[&v]);
+                l.val(&format!("icmp eq i32 {any}, 0"))
             }
         };
         if want_zf {

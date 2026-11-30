@@ -17,7 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <unordered_map>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -32,11 +32,11 @@ public:
     // Indexes [lo, hi) under `key`; an earlier range of the key is replaced. An empty range removes it.
     void add(const void* key, uintptr_t lo, uintptr_t hi);
     void remove(const void* key);
-    bool contains(const void* key) const { return key_to_id_.count(key) != 0; }
+    bool contains(const void* key) const { return find_key(key) != kEmptyId; }
     // The indexed range of `key` (false when it is not indexed).
     bool range_of(const void* key, uintptr_t* lo, uintptr_t* hi) const;
     void clear();
-    size_t size() const { return key_to_id_.size(); }
+    size_t size() const { return key_count_; }
 
     // Appends once each key whose range overlaps any page [p, p + page_bytes) of `pages` (sorted,
     // unique, page-aligned host addresses).
@@ -50,6 +50,10 @@ public:
     const std::vector<Range>& hulls() const;
 
 private:
+    static constexpr uint32_t kEmptyId = 0xFFFFFFFFu;
+    static constexpr uintptr_t kMaxGranule = std::numeric_limits<uintptr_t>::max();
+    static constexpr uintptr_t kDirectProbeGranules = 64;
+
     struct Entry {
         const void* key = nullptr;
         uintptr_t lo = 0;
@@ -61,12 +65,80 @@ private:
         uintptr_t hi = 0;
         uint32_t id = 0;
     };
-    static constexpr uintptr_t kDirectProbeGranules = 64;
+    struct Bucket {
+        static constexpr uint32_t kInlineCap = 4;
+        uint32_t count = 0;
+        bool on_heap = false;
+        BucketItem inline_items[kInlineCap]{};
+        std::vector<BucketItem> heap_items;
 
-    std::unordered_map<const void*, uint32_t> key_to_id_;
+        const BucketItem* data() const { return on_heap ? heap_items.data() : inline_items; }
+        BucketItem* data() { return on_heap ? heap_items.data() : inline_items; }
+        void push(const BucketItem& item) {
+            if (!on_heap) {
+                if (count < kInlineCap) {
+                    inline_items[count++] = item;
+                    return;
+                }
+                heap_items.assign(inline_items, inline_items + count);
+                on_heap = true;
+            }
+            heap_items.push_back(item);
+            ++count;
+        }
+        void erase_at(uint32_t idx) {
+            --count;
+            if (on_heap) {
+                heap_items[idx] = heap_items[count];
+                heap_items.pop_back();
+            } else {
+                inline_items[idx] = inline_items[count];
+            }
+        }
+        void reset() {
+            count = 0;
+            on_heap = false;
+            heap_items.clear();
+        }
+    };
+    struct KeySlot {
+        const void* key = nullptr;
+        uint32_t id = kEmptyId;
+    };
+    struct GranuleSlot {
+        uintptr_t granule = 0;
+        uint32_t bucket_idx = kEmptyId;
+    };
+
+    static size_t hash_u64(uint64_t x) noexcept {
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ull;
+        x ^= x >> 27;
+        x *= 0x94d049bb133111ebull;
+        x ^= x >> 31;
+        return static_cast<size_t>(x);
+    }
+
+    uint32_t find_key(const void* key) const noexcept;
+    void insert_key(const void* key, uint32_t id);
+    uint32_t erase_key(const void* key) noexcept;
+    void rehash_keys(size_t new_cap);
+
+    uint32_t find_granule(uintptr_t g) const noexcept;
+    uint32_t get_or_create_granule(uintptr_t g);
+    void erase_granule(uintptr_t g) noexcept;
+    void rehash_granules(size_t new_cap);
+
+    std::vector<KeySlot> key_slots_;
+    size_t key_count_ = 0;
     std::vector<Entry> pool_;
     std::vector<uint32_t> free_ids_;
-    std::unordered_map<uintptr_t, std::vector<BucketItem>> by_granule_;  // granule number -> items touching it
+    std::vector<GranuleSlot> granule_slots_;
+    size_t granule_count_ = 0;
+    std::vector<Bucket> buckets_;
+    std::vector<uint32_t> free_buckets_;
+    mutable uintptr_t min_granule_ = kMaxGranule;
+    mutable uintptr_t max_granule_ = 0;
     mutable std::vector<Range> hulls_;
     mutable bool hulls_dirty_ = false;
     // #663: hulls() kept up to date by merging, not re-sorting every range at each flush. sorted_ is
@@ -83,7 +155,9 @@ private:
     uint64_t next_visit_gen() const;
     static Range aligned(uintptr_t lo, uintptr_t hi);
     void note_hull_change(const Range* removed, const Range* added);
-    void unlink(uint32_t id, uintptr_t lo, uintptr_t hi);
+    void link_granules(const BucketItem& item, uintptr_t g_lo, uintptr_t g_hi);
+    void unlink_granules(uint32_t id, uintptr_t g_lo, uintptr_t g_hi);
+    void update_granules_inplace(uint32_t id, uintptr_t lo, uintptr_t hi, uintptr_t g_lo, uintptr_t g_hi);
 };
 
 // Sorted disjoint ranges (HostPageIndex::hulls, merge_ranges) cover [lo, hi) as a whole.

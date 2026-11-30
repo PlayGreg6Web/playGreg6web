@@ -236,9 +236,19 @@ public:
             other_ += n;
         }
     }
+    // An error raised again by a creation replayed onto a recovered device (Impl::journal_replay): it was
+    // counted when the title first made the object, so it is no new root or cascade error and has no row.
+    void record_replayed(uint64_t n = 1) {
+        std::lock_guard<std::mutex> lock(mu_);
+        replayed_ += n;
+    }
     uint64_t total() const {
         std::lock_guard<std::mutex> lock(mu_);
         return total_;
+    }
+    uint64_t replayed_total() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return replayed_;
     }
     uint64_t count(uint16_t opcode, const std::string& message) const {
         std::lock_guard<std::mutex> lock(mu_);
@@ -253,7 +263,7 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         return root_;
     }
-    // {"total": N, "root_total": N, "cascade_total": N, "other": N, "kinds": [{"count", "opcode", "cascade", "text"}...]}
+    // {"total": N, "root_total": N, "cascade_total": N, "replayed_total": N, "other": N, "kinds": [{"count", "opcode", "cascade", "text"}...]}
     // sorted by count; cascade rows are consequences of an earlier root error (see is_cascade_device_error)
     std::string json() const {
         std::lock_guard<std::mutex> lock(mu_);
@@ -261,7 +271,7 @@ public:
         for (const auto& kv : rows_) rows.emplace_back(&kv.first, kv.second);
         std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
         std::string j = "{\"total\": " + std::to_string(total_) + ", \"root_total\": " + std::to_string(root_) +
-                        ", \"cascade_total\": " + std::to_string(cascade_) + ", \"other\": " + std::to_string(other_) + ", \"kinds\": [";
+                        ", \"cascade_total\": " + std::to_string(cascade_) + ", \"replayed_total\": " + std::to_string(replayed_) + ", \"other\": " + std::to_string(other_) + ", \"kinds\": [";
         for (size_t i = 0; i < rows.size(); ++i) {
             if (i) j += ", ";
             j += "{\"count\": " + std::to_string(rows[i].second) + ", \"opcode\": " + std::to_string(rows[i].first->first) +
@@ -273,7 +283,7 @@ public:
 private:
     mutable std::mutex mu_;
     std::map<std::pair<uint16_t, std::string>, uint64_t> rows_;
-    uint64_t total_ = 0, other_ = 0, root_ = 0, cascade_ = 0;
+    uint64_t total_ = 0, other_ = 0, root_ = 0, cascade_ = 0, replayed_ = 0;
 };
 
 }  // namespace playgta6::gpu::native_exec

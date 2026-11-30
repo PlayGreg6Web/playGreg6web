@@ -347,6 +347,25 @@
   }
 
   /**
+   * Normalize guest CreateBuffer usage flags to match Native Dawn parity
+   * (`native_executor.cpp:4349-4353` & `layout_model.h:472`).
+   *
+   * D3D12 root CBVs can address any buffer (including `STORAGE | COPY_DST = 0x88`)
+   * and aliasing read-only storage bindings can require copies, so any buffer with
+   * `STORAGE (0x80)` and neither `MAP_READ (0x01)` nor `MAP_WRITE (0x02)` also
+   * receives `UNIFORM (0x40)` and `COPY_SRC (0x04)`.
+   */
+  function normalizeGuestBufferUsage(usage) {
+    const raw = (Number(usage) || 0) >>> 0;
+    const hasStorage = (raw & BUFFER_USAGE.STORAGE) !== 0;
+    const hasMapAccess = (raw & (BUFFER_USAGE.MAP_READ | BUFFER_USAGE.MAP_WRITE)) !== 0;
+    if (hasStorage && !hasMapAccess) {
+      return (raw | BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_SRC) >>> 0;
+    }
+    return raw;
+  }
+
+  /**
    * Decode a v1 CreateBuffer packet payload (16 bytes).
    */
   function decodeCreateBufferPayload(view, payloadOffset) {
@@ -450,6 +469,46 @@
     };
   }
 
+  const COPY_TEXTURE_FLAG_TRANSCODE = 1;
+
+  function resolveTextureCopyTranscodeApi(injectedApi = null) {
+    if (injectedApi && typeof injectedApi.planTextureCopyTranscode === 'function') {
+      return injectedApi;
+    }
+    if (
+      root &&
+      root.PlayGta6TextureCopyTranscode &&
+      typeof root.PlayGta6TextureCopyTranscode.planTextureCopyTranscode === 'function'
+    ) {
+      return root.PlayGta6TextureCopyTranscode;
+    }
+    if (typeof importScripts === 'function') {
+      try {
+        importScripts('./texture_copy_transcode.js');
+        if (
+          root &&
+          root.PlayGta6TextureCopyTranscode &&
+          typeof root.PlayGta6TextureCopyTranscode.planTextureCopyTranscode === 'function'
+        ) {
+          return root.PlayGta6TextureCopyTranscode;
+        }
+      } catch (_) {
+        // Optional sibling unavailable in isolated worker mock.
+      }
+    }
+    if (typeof require === 'function') {
+      try {
+        const mod = require('./texture_copy_transcode.js');
+        if (mod && typeof mod.planTextureCopyTranscode === 'function') {
+          return mod;
+        }
+      } catch (_) {
+        // Optional sibling unavailable in Node context.
+      }
+    }
+    return null;
+  }
+
   /**
    * Decode a CopyTexture (opcode 62, 56 bytes) packet payload.
    */
@@ -468,6 +527,7 @@
       width: view.getUint32(payloadOffset + 40, true),
       height: view.getUint32(payloadOffset + 44, true),
       depthOrArrayLayers: view.getUint32(payloadOffset + 48, true),
+      reserved: view.getUint32(payloadOffset + 52, true),
     };
   }
 
@@ -571,6 +631,16 @@
    * block alignment, and whole-only depth/stencil/MSAA rules.
    */
   function validateCopyTextureRegion(dstInfo, srcInfo, params) {
+    if (params && typeof params.reserved === 'number' && ((params.reserved >>> 0) & COPY_TEXTURE_FLAG_TRANSCODE) !== 0) {
+      const transcodeApi = resolveTextureCopyTranscodeApi();
+      if (!transcodeApi) {
+        return {
+          status: 'invalid',
+          error: 'CopyTexture: transcode helper unavailable',
+        };
+      }
+      return transcodeApi.planTextureCopyTranscode(dstInfo, srcInfo, params);
+    }
     if (!dstInfo || !srcInfo) {
       return {
         status: 'missing',
@@ -726,6 +796,11 @@
           : (injected) => (typeof injected === 'function' ? injected : null);
       this._resolveGpuDetilerApi =
         typeof opts.resolveGpuDetilerApi === 'function' ? opts.resolveGpuDetilerApi : () => null;
+      this._textureCopyTranscodeApi =
+        opts.textureCopyTranscodeApi &&
+        typeof opts.textureCopyTranscodeApi.planTextureCopyTranscode === 'function'
+          ? opts.textureCopyTranscodeApi
+          : null;
       this._normalizeShaderHashBigInt =
         typeof opts.normalizeShaderHashBigInt === 'function'
           ? opts.normalizeShaderHashBigInt
@@ -2082,26 +2157,28 @@
 
     handleCreateBuffer(processor, view, payloadOffset) {
       const id = view.getUint32(payloadOffset, true);
-      let usage = view.getUint32(payloadOffset + 4, true);
+      const usage = view.getUint32(payloadOffset + 4, true);
+      let effectiveUsage = normalizeGuestBufferUsage(usage);
       const byteSize = Number(view.getBigUint64(payloadOffset + 8, true));
       const safeBytes = Number.isFinite(byteSize) && byteSize > 0 ? Math.trunc(byteSize) : 0;
       // Mirror Native Dawn #2227/#2226 when enabled on the live browser worker: non-mappable
       // STORAGE buffers gain UNIFORM|COPY_SRC and UNIFORM buffers gain COPY_SRC so storage-backed
       // CBVs bind cleanly and undersized CBVs can be zero-pad copied instead of all-zero dummies.
-      if (processor._promoteStorageBufferUniform === true && (usage & 0x03) === 0) {
-        if ((usage & 0x80) !== 0) {
-          usage |= 0x40 | 0x04;
-        } else if ((usage & 0x40) !== 0) {
-          usage |= 0x04;
-        }
+      // normalizeGuestBufferUsage already covers the STORAGE case unconditionally.
+      if (processor._promoteStorageBufferUniform === true && (usage & 0x03) === 0 && (usage & 0x40) !== 0) {
+        effectiveUsage = (effectiveUsage | 0x04) >>> 0;
       }
       processor._destroyBufferIfPresent(id);
       const buffer = processor.device.createBuffer({
         size: byteSize,
-        usage,
+        usage: effectiveUsage,
       });
       processor.buffers.set(id, buffer);
-      processor._bufferMeta.set(id, { usage, byteSize: safeBytes });
+      processor._bufferMeta.set(id, {
+        usage: effectiveUsage,
+        requestedUsage: usage,
+        byteSize: safeBytes,
+      });
       processor._liveBufferBytes += safeBytes;
       if (processor._liveBufferBytes > processor._peakBufferBytes) {
         processor._peakBufferBytes = processor._liveBufferBytes;
@@ -5037,7 +5114,73 @@
       };
     }
 
-    encodeCopyTextureOnEncoder(encoder, copyParams) {
+    _getTextureCopyTranscodeApi() {
+      if (this._textureCopyTranscodeApi) {
+        return this._textureCopyTranscodeApi;
+      }
+      const api = resolveTextureCopyTranscodeApi();
+      if (api) {
+        this._textureCopyTranscodeApi = api;
+      }
+      return api;
+    }
+
+    _deferTranscodeScratchDestroy(processor, buffer, byteSize) {
+      if (!buffer || typeof buffer.destroy !== 'function') {
+        return;
+      }
+      if (
+        processor &&
+        Array.isArray(processor._deferredGpuDestroys) &&
+        processor._deferredGpuDestroysSet &&
+        processor._inFlightDeferredDestroys
+      ) {
+        if (
+          !processor._inFlightDeferredDestroys.has(buffer) &&
+          !processor._deferredGpuDestroysSet.has(buffer)
+        ) {
+          processor._deferredGpuDestroysSet.add(buffer);
+          processor._deferredGpuDestroys.push(buffer);
+          if (byteSize > 0) {
+            if (processor._deferredResourceBytes !== null) {
+              processor._deferredResourceBytes.set(buffer, byteSize);
+            }
+            processor._pendingDeferredDestroyBytes += byteSize;
+          }
+        }
+        return;
+      }
+      try {
+        buffer.destroy();
+      } catch (_) {
+        // Ignore teardown errors on already-destroyed or lost-device resources.
+      }
+    }
+
+    encodeCopyTextureOnEncoder(encoder, copyParams, processor = null) {
+      if (copyParams && copyParams.transcode) {
+        const transcodeApi = this._getTextureCopyTranscodeApi();
+        if (!transcodeApi || typeof transcodeApi.encodeTextureCopyTranscodeOnEncoder !== 'function') {
+          throw new Error('transcode helper unavailable');
+        }
+        const device = processor && processor.device ? processor.device : copyParams.device || null;
+        let scratchPool = copyParams.scratchPool || null;
+        if (!scratchPool && processor) {
+          if (!processor._transcodeScratchPool && typeof transcodeApi.createTextureCopyTranscodeScratchPool === 'function') {
+            processor._transcodeScratchPool = transcodeApi.createTextureCopyTranscodeScratchPool();
+          }
+          scratchPool = processor._transcodeScratchPool || null;
+        }
+        return transcodeApi.encodeTextureCopyTranscodeOnEncoder(
+          encoder,
+          device,
+          copyParams,
+          scratchPool,
+          processor
+            ? (buf, bytes) => this._deferTranscodeScratchDestroy(processor, buf, bytes)
+            : null
+        );
+      }
       if (!encoder || typeof encoder.copyTextureToTexture !== 'function') {
         throw new Error('encoder lacks copyTextureToTexture');
       }
@@ -5064,8 +5207,10 @@
 
     /**
      * CopyTexture (opcode 62, kGpuOpcodeCopyTexture): validate against tracked texture geometry
-     * (mirroring native_executor.cpp record_texture_copy) and encode WebGPU copyTextureToTexture
-     * in stream order, ending any active render/compute pass and flushing pending staged uploads.
+     * (mirroring native_executor.cpp record_texture_copy / record_texture_transcode_copy) and
+     * encode WebGPU copyTextureToTexture (or scratch-buffer copyTextureToBuffer ->
+     * copyBufferToTexture when reserved & kCopyTextureTranscode) in stream order, ending any
+     * active render/compute pass and flushing pending staged uploads.
      */
     copyTextureFromView(processor, view, payloadOffset, extTextureMetaMap = null) {
       const dstId = view.getUint32(payloadOffset, true);
@@ -5081,7 +5226,8 @@
       const width = view.getUint32(payloadOffset + 40, true);
       const height = view.getUint32(payloadOffset + 44, true);
       const depthOrArrayLayers = view.getUint32(payloadOffset + 48, true);
-      // payloadOffset + 52 is u32 reserved.
+      const reserved = view.getUint32(payloadOffset + 52, true);
+      const isTranscode = ((reserved >>> 0) & COPY_TEXTURE_FLAG_TRANSCODE) !== 0;
 
       const dstInfo = processor._resolveCopyTextureInfo(dstId, extTextureMetaMap);
       const srcInfo = processor._resolveCopyTextureInfo(srcId, extTextureMetaMap);
@@ -5093,119 +5239,211 @@
         };
       }
 
-      if (
-        dstInfo.dimension !== srcInfo.dimension ||
-        (dstInfo.dimension !== '2d' && dstInfo.dimension !== '3d') ||
-        dstInfo.promoted1D ||
-        srcInfo.promoted1D ||
-        dstInfo.bc3dFallback ||
-        srcInfo.bc3dFallback
-      ) {
-        processor._copyTextureStats.invalid += 1;
-        return {
-          status: 'invalid',
-          error: 'CopyTexture: textures are not both 2D or both 3D',
+      let copyParams;
+      if (isTranscode) {
+        const transcodeApi = this._getTextureCopyTranscodeApi();
+        if (!transcodeApi || typeof transcodeApi.planTextureCopyTranscode !== 'function') {
+          processor._copyTextureStats.invalid += 1;
+          return {
+            status: 'invalid',
+            error: 'CopyTexture: transcode helper unavailable',
+          };
+        }
+        const maxBufferSize =
+          processor.device &&
+          processor.device.limits &&
+          typeof processor.device.limits.maxBufferSize === 'number'
+            ? processor.device.limits.maxBufferSize
+            : 0;
+        const planned = transcodeApi.planTextureCopyTranscode(
+          dstInfo,
+          srcInfo,
+          {
+            dstId,
+            srcId,
+            dstMip,
+            srcMip,
+            dstX,
+            dstY,
+            dstZ,
+            srcX,
+            srcY,
+            srcZ,
+            width,
+            height,
+            depthOrArrayLayers,
+            reserved,
+          },
+          maxBufferSize > 0 ? { maxBufferSize } : null
+        );
+        if (planned.status === 'noop') {
+          processor._copyTextureStats.noop += 1;
+          return { status: 'noop' };
+        }
+        if (planned.status !== 'valid' || !planned.plan) {
+          if (planned.status === 'missing') {
+            processor._copyTextureStats.missing += 1;
+          } else {
+            processor._copyTextureStats.invalid += 1;
+          }
+          return {
+            status: planned.status || 'invalid',
+            error: planned.error || 'CopyTexture: invalid block reinterpretation',
+          };
+        }
+        const p = planned.plan;
+        copyParams = {
+          transcode: true,
+          srcTexture: srcInfo.texture,
+          dstTexture: dstInfo.texture,
+          srcMip,
+          dstMip,
+          srcX,
+          srcY,
+          srcZ,
+          dstX,
+          dstY,
+          dstZ,
+          width: p.srcWidth,
+          height: p.srcHeight,
+          dstWidth: p.dstWidth,
+          dstHeight: p.dstHeight,
+          depthOrArrayLayers: p.depthOrArrayLayers,
+          bytesPerRow: p.bytesPerRow,
+          rowsPerImage: p.rowsPerImage,
+          requiredBytes: p.requiredBytes,
         };
-      }
+      } else {
+        if (
+          dstInfo.dimension !== srcInfo.dimension ||
+          (dstInfo.dimension !== '2d' && dstInfo.dimension !== '3d') ||
+          dstInfo.promoted1D ||
+          srcInfo.promoted1D ||
+          dstInfo.bc3dFallback ||
+          srcInfo.bc3dFallback
+        ) {
+          processor._copyTextureStats.invalid += 1;
+          return {
+            status: 'invalid',
+            error: 'CopyTexture: textures are not both 2D or both 3D',
+          };
+        }
 
-      const dstBaseFmt = TEXTURE_SRGB_TO_LINEAR[dstInfo.format] || dstInfo.format;
-      const srcBaseFmt = TEXTURE_SRGB_TO_LINEAR[srcInfo.format] || srcInfo.format;
-      if (!dstBaseFmt || dstBaseFmt !== srcBaseFmt || dstInfo.sampleCount !== srcInfo.sampleCount) {
-        processor._copyTextureStats.invalid += 1;
-        return {
-          status: 'invalid',
-          error: 'CopyTexture: formats or sample counts are not copy-compatible',
-        };
-      }
+        const dstBaseFmt = TEXTURE_SRGB_TO_LINEAR[dstInfo.format] || dstInfo.format;
+        const srcBaseFmt = TEXTURE_SRGB_TO_LINEAR[srcInfo.format] || srcInfo.format;
+        if (!dstBaseFmt || dstBaseFmt !== srcBaseFmt || dstInfo.sampleCount !== srcInfo.sampleCount) {
+          processor._copyTextureStats.invalid += 1;
+          return {
+            status: 'invalid',
+            error: 'CopyTexture: formats or sample counts are not copy-compatible',
+          };
+        }
 
-      if (typeof srcInfo.usage === 'number' && srcInfo.usage !== 0 && (srcInfo.usage & TEXTURE_USAGE.COPY_SRC) === 0) {
-        processor._copyTextureStats.invalid += 1;
-        return {
-          status: 'invalid',
-          error: `CopyTexture: source texture ${srcId} lacks COPY_SRC usage`,
-        };
-      }
-      if (typeof dstInfo.usage === 'number' && dstInfo.usage !== 0 && (dstInfo.usage & TEXTURE_USAGE.COPY_DST) === 0) {
-        processor._copyTextureStats.invalid += 1;
-        return {
-          status: 'invalid',
-          error: `CopyTexture: destination texture ${dstId} lacks COPY_DST usage`,
-        };
-      }
+        if (typeof srcInfo.usage === 'number' && srcInfo.usage !== 0 && (srcInfo.usage & TEXTURE_USAGE.COPY_SRC) === 0) {
+          processor._copyTextureStats.invalid += 1;
+          return {
+            status: 'invalid',
+            error: `CopyTexture: source texture ${srcId} lacks COPY_SRC usage`,
+          };
+        }
+        if (typeof dstInfo.usage === 'number' && dstInfo.usage !== 0 && (dstInfo.usage & TEXTURE_USAGE.COPY_DST) === 0) {
+          processor._copyTextureStats.invalid += 1;
+          return {
+            status: 'invalid',
+            error: `CopyTexture: destination texture ${dstId} lacks COPY_DST usage`,
+          };
+        }
 
-      if (srcMip >= srcInfo.mipLevelCount || dstMip >= dstInfo.mipLevelCount) {
-        processor._copyTextureStats.invalid += 1;
-        return {
-          status: 'invalid',
-          error: 'CopyTexture: mip level out of range',
-        };
-      }
+        if (srcMip >= srcInfo.mipLevelCount || dstMip >= dstInfo.mipLevelCount) {
+          processor._copyTextureStats.invalid += 1;
+          return {
+            status: 'invalid',
+            error: 'CopyTexture: mip level out of range',
+          };
+        }
 
-      if (width === 0 || height === 0 || depthOrArrayLayers === 0) {
-        processor._copyTextureStats.noop += 1;
-        return { status: 'noop' };
-      }
+        if (width === 0 || height === 0 || depthOrArrayLayers === 0) {
+          processor._copyTextureStats.noop += 1;
+          return { status: 'noop' };
+        }
 
-      const isCompressed = (this._textureBlockFormatBytes[dstInfo.format] || 0) > 0;
-      const bw = isCompressed ? 4 : 1;
-      const bh = isCompressed ? 4 : 1;
-      const is3D = dstInfo.dimension === '3d';
-      const mipDim = (v, m) => Math.max(1, v >>> m);
-      const roundUpBlock = (v, b) => (b <= 1 ? v : Math.ceil(v / b) * b);
+        const isCompressed = (this._textureBlockFormatBytes[dstInfo.format] || 0) > 0;
+        const bw = isCompressed ? 4 : 1;
+        const bh = isCompressed ? 4 : 1;
+        const is3D = dstInfo.dimension === '3d';
+        const mipDim = (v, m) => Math.max(1, v >>> m);
+        const roundUpBlock = (v, b) => (b <= 1 ? v : Math.ceil(v / b) * b);
 
-      const sw = roundUpBlock(mipDim(srcInfo.width, srcMip), bw);
-      const sh = roundUpBlock(mipDim(srcInfo.height, srcMip), bh);
-      const dw = roundUpBlock(mipDim(dstInfo.width, dstMip), bw);
-      const dh = roundUpBlock(mipDim(dstInfo.height, dstMip), bh);
-      const sd = is3D ? mipDim(srcInfo.depthOrArrayLayers, srcMip) : srcInfo.depthOrArrayLayers;
-      const dd = is3D ? mipDim(dstInfo.depthOrArrayLayers, dstMip) : dstInfo.depthOrArrayLayers;
+        const sw = roundUpBlock(mipDim(srcInfo.width, srcMip), bw);
+        const sh = roundUpBlock(mipDim(srcInfo.height, srcMip), bh);
+        const dw = roundUpBlock(mipDim(dstInfo.width, dstMip), bw);
+        const dh = roundUpBlock(mipDim(dstInfo.height, dstMip), bh);
+        const sd = is3D ? mipDim(srcInfo.depthOrArrayLayers, srcMip) : srcInfo.depthOrArrayLayers;
+        const dd = is3D ? mipDim(dstInfo.depthOrArrayLayers, dstMip) : dstInfo.depthOrArrayLayers;
 
-      if (
-        srcX + width > sw ||
-        srcY + height > sh ||
-        srcZ + depthOrArrayLayers > sd ||
-        dstX + width > dw ||
-        dstY + height > dh ||
-        dstZ + depthOrArrayLayers > dd
-      ) {
-        processor._copyTextureStats.invalid += 1;
-        return {
-          status: 'invalid',
-          error: 'CopyTexture: region out of range',
-        };
-      }
+        if (
+          srcX + width > sw ||
+          srcY + height > sh ||
+          srcZ + depthOrArrayLayers > sd ||
+          dstX + width > dw ||
+          dstY + height > dh ||
+          dstZ + depthOrArrayLayers > dd
+        ) {
+          processor._copyTextureStats.invalid += 1;
+          return {
+            status: 'invalid',
+            error: 'CopyTexture: region out of range',
+          };
+        }
 
-      if (
-        (bw > 1 && (srcX % bw !== 0 || dstX % bw !== 0 || width % bw !== 0)) ||
-        (bh > 1 && (srcY % bh !== 0 || dstY % bh !== 0 || height % bh !== 0))
-      ) {
-        processor._copyTextureStats.invalid += 1;
-        return {
-          status: 'invalid',
-          error: 'CopyTexture: compressed region is not block aligned',
-        };
-      }
+        if (
+          (bw > 1 && (srcX % bw !== 0 || dstX % bw !== 0 || width % bw !== 0)) ||
+          (bh > 1 && (srcY % bh !== 0 || dstY % bh !== 0 || height % bh !== 0))
+        ) {
+          processor._copyTextureStats.invalid += 1;
+          return {
+            status: 'invalid',
+            error: 'CopyTexture: compressed region is not block aligned',
+          };
+        }
 
-      const wholeOnly = this._clearTextureDepthStencilFormats.has(dstInfo.format) || dstInfo.sampleCount > 1;
-      if (
-        wholeOnly &&
-        (width !== sw ||
-          height !== sh ||
-          depthOrArrayLayers !== sd ||
-          sw !== dw ||
-          sh !== dh ||
-          sd !== dd ||
-          srcX !== 0 ||
-          srcY !== 0 ||
-          srcZ !== 0 ||
-          dstX !== 0 ||
-          dstY !== 0 ||
-          dstZ !== 0)
-      ) {
-        processor._copyTextureStats.invalid += 1;
-        return {
-          status: 'invalid',
-          error: 'CopyTexture: depth/stencil or multisampled textures are copied whole',
+        const wholeOnly = this._clearTextureDepthStencilFormats.has(dstInfo.format) || dstInfo.sampleCount > 1;
+        if (
+          wholeOnly &&
+          (width !== sw ||
+            height !== sh ||
+            depthOrArrayLayers !== sd ||
+            sw !== dw ||
+            sh !== dh ||
+            sd !== dd ||
+            srcX !== 0 ||
+            srcY !== 0 ||
+            srcZ !== 0 ||
+            dstX !== 0 ||
+            dstY !== 0 ||
+            dstZ !== 0)
+        ) {
+          processor._copyTextureStats.invalid += 1;
+          return {
+            status: 'invalid',
+            error: 'CopyTexture: depth/stencil or multisampled textures are copied whole',
+          };
+        }
+
+        copyParams = {
+          srcTexture: srcInfo.texture,
+          dstTexture: dstInfo.texture,
+          srcMip,
+          dstMip,
+          srcX,
+          srcY,
+          srcZ,
+          dstX,
+          dstY,
+          dstZ,
+          width,
+          height,
+          depthOrArrayLayers,
         };
       }
 
@@ -5214,29 +5452,13 @@
         processor._flushPendingUploads(false);
       }
 
-      const copyParams = {
-        srcTexture: srcInfo.texture,
-        dstTexture: dstInfo.texture,
-        srcMip,
-        dstMip,
-        srcX,
-        srcY,
-        srcZ,
-        dstX,
-        dstY,
-        dstZ,
-        width,
-        height,
-        depthOrArrayLayers,
-      };
-
       // If pass commands are already queued in this frame, enqueue the copy in stream order so any
-      // open render/compute pass finishes before copyTextureToTexture runs on the frame's encoder.
+      // open render/compute pass finishes before the copy runs on the frame's encoder.
       if (processor._passCommands.length > 0) {
         processor._passCommands.push({
           type: 'copyTexture',
           copyParams,
-          _wgpuMeta: { kind: 'CopyTexture' },
+          _wgpuMeta: { kind: isTranscode ? 'CopyTextureTranscode' : 'CopyTexture' },
           run: (pc) => {
             if (pc && typeof pc.endPass === 'function') {
               pc.endPass();
@@ -5245,7 +5467,10 @@
           },
         });
         processor._copyTextureStats.copied += 1;
-        return { status: 'copied', queued: true };
+        if (isTranscode) {
+          processor._copyTextureStats.transcoded = (processor._copyTextureStats.transcoded || 0) + 1;
+        }
+        return { status: 'copied', queued: true, transcoded: isTranscode };
       }
 
       // No prior pass commands in this frame: encode and submit immediately so copy-only streams
@@ -5266,8 +5491,14 @@
         const encoder = processor.device.createCommandEncoder();
         processor._encodeCopyTextureOnEncoder(encoder, copyParams);
         processor.device.queue.submit([encoder.finish()]);
+        if (isTranscode && Array.isArray(processor._deferredGpuDestroys) && processor._deferredGpuDestroys.length > 0) {
+          processor._drainDeferredGpuDestroys(null, this._drainDeferredOptsDeferred);
+        }
         processor._copyTextureStats.copied += 1;
-        return { status: 'copied', queued: false };
+        if (isTranscode) {
+          processor._copyTextureStats.transcoded = (processor._copyTextureStats.transcoded || 0) + 1;
+        }
+        return { status: 'copied', queued: false, transcoded: isTranscode };
       } catch (err) {
         processor._copyTextureStats.invalid += 1;
         return {
@@ -5823,6 +6054,7 @@
     MAX_OVERSIZED_SHADER_HASHES,
     deviceSupportsComputeDetile,
     toUint8ArrayView,
+    normalizeGuestBufferUsage,
     decodeCreateBufferPayload,
     decodeCreateTexturePayload,
     decodeCreateTexture2Payload,
@@ -5831,6 +6063,7 @@
     buildTextureViewCacheKey,
     normalizeTextureDescriptorStandalone,
     validateCopyTextureRegion,
+    COPY_TEXTURE_FLAG_TRANSCODE,
   };
 
   if (root && typeof root === 'object') {

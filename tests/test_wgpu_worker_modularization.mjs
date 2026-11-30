@@ -721,3 +721,62 @@ test('#2309 wgpu_worker.js: exact export identity parity and genuine line-count 
   assert.ok(stagingLines > 400, `expected cohesive wgpu_staging_pool.js module, got ${stagingLines} lines`);
   assert.ok(presentLines > 800, `expected cohesive wgpu_present_surface.js module, got ${presentLines} lines`);
 });
+
+test('main-window Browser ESM load of run_smoke_demo.js siblings + wgpu_worker.js never throws or hijacks window.onmessage', () => {
+  const existingOnMessage = () => 'window-handler';
+  const windowGlobal = {
+    console,
+    setTimeout,
+    clearTimeout,
+    performance,
+    Promise,
+    Uint8Array,
+    Uint16Array,
+    Uint32Array,
+    Int32Array,
+    Float32Array,
+    BigUint64Array,
+    DataView,
+    ArrayBuffer,
+    SharedArrayBuffer,
+    Atomics,
+    Map,
+    Set,
+    WeakMap,
+    Error,
+    TypeError,
+    TextEncoder,
+    TextDecoder,
+    postMessage() {},
+    onmessage: existingOnMessage,
+  };
+  windowGlobal.globalThis = windowGlobal;
+  windowGlobal.self = windowGlobal;
+  windowGlobal.window = windowGlobal;
+  const ctx = vm.createContext(windowGlobal);
+
+  // Even without sibling scripts loaded, loading wgpu_worker.js on a browser window must not throw
+  // or overwrite window.onmessage (previously threw `ensureRtBvhPreludeLoaded is not a function`).
+  const workerSrc = readWorkerSource('wgpu_worker.js');
+  assert.doesNotThrow(() => {
+    vm.runInContext(workerSrc, ctx, { filename: 'wgpu_worker.js' });
+  });
+  assert.strictEqual(ctx.onmessage, existingOnMessage, 'window.onmessage must not be overwritten');
+  assert.ok(ctx.PlayGta6Wgpu, 'globalThis.PlayGta6Wgpu must be registered');
+
+  // Verify run_smoke_demo.js side-effect-imports all 6 extracted wgpu sibling modules before wgpu_worker.js.
+  const smokeSrc = readFileSync(path.join(WORKERS_DIR, '..', 'demo', 'run_smoke_demo.js'), 'utf8');
+  const wgpuIdx = smokeSrc.indexOf("import '../workers/wgpu_worker.js'");
+  assert.ok(wgpuIdx > 0, 'run_smoke_demo.js must import wgpu_worker.js');
+  for (const sibling of [
+    'wgpu_staging_pool.js',
+    'wgpu_present_surface.js',
+    'wgpu_fallback_shaders.js',
+    'wgpu_device_recovery.js',
+    'wgpu_resource_ops.js',
+    'wgpu_pass_dispatch.js',
+  ]) {
+    const idx = smokeSrc.indexOf(`import '../workers/${sibling}'`);
+    assert.ok(idx > 0 && idx < wgpuIdx, `run_smoke_demo.js must import ${sibling} before wgpu_worker.js`);
+  }
+});

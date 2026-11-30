@@ -217,7 +217,24 @@ impl<'a> JsonParser<'a> {
             return Err(format!("expected '\"' at byte {}", self.pos));
         }
         self.pos += 1;
-        let mut out = String::new();
+        // Fast path for unescaped JSON strings (the overwhelming majority of keys, hashes, and paths).
+        let fast_start = self.pos;
+        while let Some(b) = self.peek() {
+            if b == b'"' {
+                let s = std::str::from_utf8(&self.bytes[fast_start..self.pos])
+                    .map_err(|_| "invalid UTF-8 inside JSON string".to_string())?
+                    .to_owned();
+                self.pos += 1;
+                return Ok(s);
+            }
+            if b == b'\\' || b < 0x20 {
+                break;
+            }
+            self.pos += 1;
+        }
+        let mut out = std::str::from_utf8(&self.bytes[fast_start..self.pos])
+            .map_err(|_| "invalid UTF-8 inside JSON string".to_string())?
+            .to_owned();
         while let Some(b) = self.peek() {
             if b == b'"' {
                 self.pos += 1;

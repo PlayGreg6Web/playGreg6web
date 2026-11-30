@@ -6,6 +6,18 @@
 // Zero external dependencies; UMD export for classic Web Workers
 // (globalThis.PlayGta6ReflectionLoader) and Node.js CommonJS (module.exports).
 (function (root) {
+  if (
+    root &&
+    typeof root === 'object' &&
+    root.PlayGta6ReflectionLoader &&
+    typeof root.PlayGta6ReflectionLoader.ReflectionRegistry === 'function'
+  ) {
+    if (typeof module !== 'undefined' && module.exports) {
+      module.exports = root.PlayGta6ReflectionLoader;
+    }
+    return;
+  }
+
   function resolveSiblingModule(globalKey, relPath) {
     if (typeof globalThis !== 'undefined' && globalThis[globalKey]) {
       return globalThis[globalKey];
@@ -168,6 +180,39 @@
   }
 
 
+  const ROOT_PARAM_TYPE_LOOKUP = Object.assign(Object.create(null), {
+    table: 'table',
+    descriptor_table: 'table',
+    descriptortable: 'table',
+    constants: 'constants',
+    root_constants: 'constants',
+    rootconstants: 'constants',
+    constants32bit: 'constants',
+    '32bit_constants': 'constants',
+    cbv: 'cbv',
+    root_cbv: 'cbv',
+    rootcbv: 'cbv',
+    srv: 'srv',
+    root_srv: 'srv',
+    rootsrv: 'srv',
+    uav: 'uav',
+    root_uav: 'uav',
+    rootuav: 'uav',
+  });
+
+  const DESCRIPTOR_RANGE_TYPE_LOOKUP = Object.assign(Object.create(null), {
+    srv: 'srv',
+    t: 'srv',
+    uav: 'uav',
+    u: 'uav',
+    cbv: 'cbv',
+    b: 'cbv',
+    sampler: 'sampler',
+    s: 'sampler',
+  });
+
+  const KIND_LOOKUP = Object.assign(Object.create(null), STAGE_REFLECTION_KIND_MAP);
+
   function normalizeRootParameterType(rawType) {
     if (typeof rawType === 'number' && Number.isInteger(rawType)) {
       if (rawType === 0) return 'table';
@@ -178,23 +223,10 @@
       return null;
     }
     if (typeof rawType !== 'string') return null;
-    const lower = rawType.trim().toLowerCase();
-    if (lower === 'table' || lower === 'descriptor_table' || lower === 'descriptortable') {
-      return 'table';
-    }
-    if (
-      lower === 'constants' ||
-      lower === 'root_constants' ||
-      lower === 'rootconstants' ||
-      lower === 'constants32bit' ||
-      lower === '32bit_constants'
-    ) {
-      return 'constants';
-    }
-    if (lower === 'cbv' || lower === 'root_cbv' || lower === 'rootcbv') return 'cbv';
-    if (lower === 'srv' || lower === 'root_srv' || lower === 'rootsrv') return 'srv';
-    if (lower === 'uav' || lower === 'root_uav' || lower === 'rootuav') return 'uav';
-    return null;
+    const direct = ROOT_PARAM_TYPE_LOOKUP[rawType];
+    if (direct !== undefined) return direct;
+    const lower = ROOT_PARAM_TYPE_LOOKUP[rawType.trim().toLowerCase()];
+    return lower !== undefined ? lower : null;
   }
 
   function normalizeDescriptorRangeType(rawType) {
@@ -206,12 +238,10 @@
       return null;
     }
     if (typeof rawType !== 'string') return null;
-    const lower = rawType.trim().toLowerCase();
-    if (lower === 'srv' || lower === 't') return 'srv';
-    if (lower === 'uav' || lower === 'u') return 'uav';
-    if (lower === 'cbv' || lower === 'b') return 'cbv';
-    if (lower === 'sampler' || lower === 's') return 'sampler';
-    return null;
+    const direct = DESCRIPTOR_RANGE_TYPE_LOOKUP[rawType];
+    if (direct !== undefined) return direct;
+    const lower = DESCRIPTOR_RANGE_TYPE_LOOKUP[rawType.trim().toLowerCase()];
+    return lower !== undefined ? lower : null;
   }
 
   function normalizeDescriptorRange(rawRange, path) {
@@ -615,7 +645,10 @@
   function resolveDiagnosticBindingKind(binding, layoutEntry) {
     if (binding.kind !== undefined && binding.kind !== null) {
       if (typeof binding.kind === 'string') {
-        const mapped = STAGE_REFLECTION_KIND_MAP[binding.kind.trim().toLowerCase()];
+        let mapped = KIND_LOOKUP[binding.kind];
+        if (mapped === undefined) {
+          mapped = KIND_LOOKUP[binding.kind.trim().toLowerCase()];
+        }
         if (mapped) {
           return { kind: mapped, rawKind: binding.kind };
         }
@@ -626,8 +659,12 @@
     const entry = layoutEntry || (isPlainObject(binding.layoutEntry) ? binding.layoutEntry : null);
     if (entry) {
       if (entry.buffer) {
-        const mapped = STAGE_REFLECTION_KIND_MAP[String(entry.buffer.type || 'uniform').toLowerCase()];
-        return { kind: mapped || 'uniform', rawKind: entry.buffer.type || 'uniform' };
+        const bType = entry.buffer.type || 'uniform';
+        const mapped =
+          typeof bType === 'string'
+            ? KIND_LOOKUP[bType] || KIND_LOOKUP[bType.toLowerCase()]
+            : KIND_LOOKUP[String(bType).toLowerCase()];
+        return { kind: mapped || 'uniform', rawKind: bType };
       }
       if (entry.texture) {
         return { kind: 'texture', rawKind: 'texture' };
@@ -644,8 +681,12 @@
     }
 
     if (binding.buffer) {
-      const mapped = STAGE_REFLECTION_KIND_MAP[String(binding.buffer.type || 'uniform').toLowerCase()];
-      return { kind: mapped || 'uniform', rawKind: binding.buffer.type || 'uniform' };
+      const bType = binding.buffer.type || 'uniform';
+      const mapped =
+        typeof bType === 'string'
+          ? KIND_LOOKUP[bType] || KIND_LOOKUP[bType.toLowerCase()]
+          : KIND_LOOKUP[String(bType).toLowerCase()];
+      return { kind: mapped || 'uniform', rawKind: bType };
     }
     if (binding.texture) {
       return { kind: 'texture', rawKind: 'texture' };
@@ -661,7 +702,14 @@
     }
 
     if (typeof binding.resource === 'string') {
-      const res = binding.resource.trim();
+      const rawRes = binding.resource;
+      const res =
+        rawRes === 'texture' ||
+        rawRes === 'storageTexture' ||
+        rawRes === 'sampler' ||
+        rawRes === 'buffer'
+          ? rawRes
+          : rawRes.trim();
       if (res === 'texture') return { kind: 'texture', rawKind: res };
       if (res === 'storageTexture') return { kind: 'storage_texture', rawKind: res };
       if (res === 'sampler') return { kind: 'sampler', rawKind: res };
@@ -759,7 +807,10 @@
       return staticSamplerDesc.isComparison;
     }
     if (typeof staticSamplerDesc.type === 'string') {
-      const lower = staticSamplerDesc.type.trim().toLowerCase();
+      const t = staticSamplerDesc.type;
+      if (t === 'comparison') return true;
+      if (t === 'filtering' || t === 'non-filtering') return false;
+      const lower = t.trim().toLowerCase();
       if (lower === 'comparison') return true;
       if (lower === 'filtering' || lower === 'non-filtering') return false;
     }
@@ -996,8 +1047,8 @@
 
     const includeMissingTableSamplers = Boolean(options.includeMissingTableSamplers);
     const includeExcludedBindings = Boolean(options.includeExcludedBindings);
-    const layoutLookup = buildGroupLayoutLookup(stageReflection);
-    const bindings = Array.isArray(stageReflection.bindings) ? stageReflection.bindings : [];
+    let layoutLookup = null;
+    const bindings = Array.isArray(stageReflection.bindings) ? stageReflection.bindings : EMPTY_ARRAY;
 
     const slots = [];
     const bySlot = new Map();
@@ -1015,12 +1066,15 @@
       const group = isNonNegativeInt(raw.group) ? raw.group : 0;
       const binding = isNonNegativeInt(raw.binding) ? raw.binding : i;
       const name = typeof raw.name === 'string' ? raw.name : null;
-      const slotLookupKey =
-        group < 65536 && binding < 65536 ? group * 65536 + binding : `${group}:${binding}`;
-      const layoutEntry =
-        (isPlainObject(raw.layoutEntry) ? raw.layoutEntry : null) ||
-        layoutLookup.get(slotLookupKey) ||
-        null;
+      let layoutEntry = isPlainObject(raw.layoutEntry) ? raw.layoutEntry : null;
+      if (layoutEntry === null) {
+        if (layoutLookup === null) {
+          layoutLookup = buildGroupLayoutLookup(stageReflection);
+        }
+        const slotLookupKey =
+          group < 65536 && binding < 65536 ? group * 65536 + binding : `${group}:${binding}`;
+        layoutEntry = layoutLookup.get(slotLookupKey) || null;
+      }
       const { kind } = resolveDiagnosticBindingKind(raw, layoutEntry);
       if (kind !== 'sampler' && kind !== 'comparison_sampler') {
         continue;
@@ -1175,8 +1229,8 @@
 
     const allowStaticSamplerFallback = Boolean(options.synthesizeMissingStaticSamplers);
     const includeExcludedBindings = Boolean(options.includeExcludedBindings);
-    const layoutLookup = buildGroupLayoutLookup(stageReflection);
-    const rawBindings = Array.isArray(stageReflection.bindings) ? stageReflection.bindings : [];
+    let layoutLookup = null;
+    const rawBindings = Array.isArray(stageReflection.bindings) ? stageReflection.bindings : EMPTY_ARRAY;
 
     const diagnostics = [];
     const resolvedBindings = [];
@@ -1228,12 +1282,15 @@
       const group = isNonNegativeInt(raw.group) ? raw.group : 0;
       const binding = isNonNegativeInt(raw.binding) ? raw.binding : i;
       const name = typeof raw.name === 'string' ? raw.name : null;
-      const slotLookupKey =
-        group < 65536 && binding < 65536 ? group * 65536 + binding : `${group}:${binding}`;
-      const layoutEntry =
-        (isPlainObject(raw.layoutEntry) ? raw.layoutEntry : null) ||
-        layoutLookup.get(slotLookupKey) ||
-        null;
+      let layoutEntry = isPlainObject(raw.layoutEntry) ? raw.layoutEntry : null;
+      if (layoutEntry === null) {
+        if (layoutLookup === null) {
+          layoutLookup = buildGroupLayoutLookup(stageReflection);
+        }
+        const slotLookupKey =
+          group < 65536 && binding < 65536 ? group * 65536 + binding : `${group}:${binding}`;
+        layoutEntry = layoutLookup.get(slotLookupKey) || null;
+      }
 
       const { kind, rawKind } = resolveDiagnosticBindingKind(raw, layoutEntry);
 
@@ -1309,7 +1366,13 @@
         );
       }
 
-      const key = formatBindingSourceKey(group, binding, source);
+      let cachedKey = null;
+      const getKey = () => {
+        if (cachedKey === null) {
+          cachedKey = formatBindingSourceKey(group, binding, source);
+        }
+        return cachedKey;
+      };
 
       let bindingFailed = !sourceOk;
       if (!kind) {
@@ -1321,7 +1384,7 @@
           DIAGNOSTIC_CODES.UNKNOWN_BINDING_KIND,
           ACCEPTED_BINDING_KINDS.slice(),
           rawKind,
-          `${key}: unrecognized binding kind ${JSON.stringify(rawKind)}`,
+          `${getKey()}: unrecognized binding kind ${JSON.stringify(rawKind)}`,
           name,
           source
         );
@@ -1348,7 +1411,7 @@
               alignment: kind === 'uniform' ? uniformAlign : storageAlign,
             },
             { minBindingSizeBytes },
-            `${key}: invalid min_binding_size_bytes ${JSON.stringify(minBindingSizeBytes)} (expected non-negative integer)`,
+            `${getKey()}: invalid min_binding_size_bytes ${JSON.stringify(minBindingSizeBytes)} (expected non-negative integer)`,
             name,
             source
           );
@@ -1372,7 +1435,7 @@
                 minBindingSizeBytes,
                 remainder,
               },
-              `${key}: ${kind} min_binding_size_bytes (${minBindingSizeBytes}) is not aligned to ${requiredAlign} bytes (next aligned size: ${alignedSizeBytes})`,
+              `${getKey()}: ${kind} min_binding_size_bytes (${minBindingSizeBytes}) is not aligned to ${requiredAlign} bytes (next aligned size: ${alignedSizeBytes})`,
               name,
               source
             );
@@ -1386,7 +1449,7 @@
             DIAGNOSTIC_CODES.MIN_BINDING_SIZE_UNEXPECTED,
             0,
             minBindingSizeBytes,
-            `${key}: non-buffer ${kind} binding should not specify non-zero min_binding_size_bytes (${minBindingSizeBytes})`,
+            `${getKey()}: non-buffer ${kind} binding should not specify non-zero min_binding_size_bytes (${minBindingSizeBytes})`,
             name,
             source
           );
@@ -1414,7 +1477,7 @@
             DIAGNOSTIC_CODES.MISSING_STORAGE_FORMAT,
             'non-empty WebGPU storage texture format',
             fmt,
-            `${key}: a storage texture needs its format`,
+            `${getKey()}: a storage texture needs its format`,
             name,
             source
           );
@@ -1450,7 +1513,7 @@
             DIAGNOSTIC_CODES.HEAP_KIND_MISMATCH,
             samplerKind ? 'sampler_heap' : 'resource_heap',
             source.kind,
-            `${key}: a ${kind} binding cannot come from the ${heapLabel} heap`,
+            `${getKey()}: a ${kind} binding cannot come from the ${heapLabel} heap`,
             name,
             source
           );
@@ -1493,7 +1556,7 @@
                     parameterType: covering.type,
                   }
                 : { userSgpr: source.indexUserSgpr, parameterIndex: null, parameterType: null },
-              `${key}: s${source.indexUserSgpr} is not inside a root-constants parameter`,
+              `${getKey()}: s${source.indexUserSgpr} is not inside a root-constants parameter`,
               name,
               source
             );
@@ -1533,7 +1596,7 @@
             DIAGNOSTIC_CODES.HEAP_KIND_MISMATCH,
             samplerKind ? 'cbv_indexed_sampler_heap' : 'cbv_indexed_resource_heap',
             source.kind,
-            `${key}: a ${kind} binding cannot come from the ${isSamplerHeap ? 'sampler' : 'resource'} heap`,
+            `${getKey()}: a ${kind} binding cannot come from the ${isSamplerHeap ? 'sampler' : 'resource'} heap`,
             name,
             source
           );
@@ -1541,7 +1604,7 @@
           const cbvJoin = validateCbvDwordAgainstRootSignature(
             rs,
             source,
-            key,
+            getKey(),
             group,
             binding,
             kind,
@@ -1589,7 +1652,7 @@
             DIAGNOSTIC_CODES.HEAP_KIND_MISMATCH,
             samplerKind ? 'lane_indexed_sampler_heap' : 'lane_indexed_resource_heap',
             source.kind,
-            `${key}: a ${kind} binding cannot come from the ${isSamplerHeap ? 'sampler' : 'resource'} heap`,
+            `${getKey()}: a ${kind} binding cannot come from the ${isSamplerHeap ? 'sampler' : 'resource'} heap`,
             name,
             source
           );
@@ -1599,7 +1662,7 @@
             wbJoin = validateCbvDwordAgainstRootSignature(
               rs,
               source.windowBase,
-              key,
+              getKey(),
               group,
               binding,
               kind,
@@ -1621,7 +1684,7 @@
               DIAGNOSTIC_CODES.BINDING_ARRAYS_UNSUPPORTED,
               { bindingArrays: true, maxCount: source.maxCount },
               { bindingArrays: false },
-              `${key}: lane-indexed heap window of ${source.maxCount} descriptors needs a binding array; consumer does not bind binding arrays`,
+              `${getKey()}: lane-indexed heap window of ${source.maxCount} descriptors needs a binding array; consumer does not bind binding arrays`,
               name,
               source
             );
@@ -1659,7 +1722,7 @@
             DIAGNOSTIC_CODES.UNRESOLVED_WRITABLE_BINDING,
             ['uniform', 'read_only_storage', 'texture', 'sampler', 'comparison_sampler'],
             kind,
-            `${key}: a ${kind} binding cannot have an unresolved source`,
+            `${getKey()}: a ${kind} binding cannot have an unresolved source`,
             name,
             source
           );
@@ -1680,7 +1743,7 @@
             DIAGNOSTIC_CODES.DESCRIPTOR_TYPE_MISMATCH,
             ACCEPTED_DESCRIPTOR_CLASS_LABELS[kind].slice(),
             formatDescriptorClass('sampler'),
-            `${key}: a ${kind} binding cannot take an inline sampler`,
+            `${getKey()}: a ${kind} binding cannot take an inline sampler`,
             name,
             source
           );
@@ -1705,7 +1768,7 @@
             DIAGNOSTIC_CODES.DESCRIPTOR_TYPE_MISMATCH,
             ACCEPTED_DESCRIPTOR_CLASS_LABELS[kind].slice(),
             formatDescriptorClass('sampler'),
-            `${key}: a ${kind} binding cannot take a sampler`,
+            `${getKey()}: a ${kind} binding cannot take a sampler`,
             name,
             source
           );
@@ -1715,7 +1778,7 @@
               { group, binding, name, kind },
               idx,
               DIAGNOSTIC_CODES.STATIC_SAMPLER_MISSING,
-              `${key}: missing static sampler ${idx} (root signature defines ${rs.staticSamplerCount}); synthesized default ${kind === 'comparison_sampler' ? 'comparison' : 'filtering'} sampler`
+              `${getKey()}: missing static sampler ${idx} (root signature defines ${rs.staticSamplerCount}); synthesized default ${kind === 'comparison_sampler' ? 'comparison' : 'filtering'} sampler`
             );
             staticSamplerFallbacks.push(synthesizedFallback);
             resolvedClass = 'sampler';
@@ -1733,7 +1796,7 @@
                 validRange: rs.staticSamplerCount > 0 ? [0, rs.staticSamplerCount - 1] : null,
               },
               { staticSamplerIndex: idx },
-              `${key}: no static sampler ${idx} (root signature defines ${rs.staticSamplerCount})`,
+              `${getKey()}: no static sampler ${idx} (root signature defines ${rs.staticSamplerCount})`,
               name,
               source
             );
@@ -1752,7 +1815,7 @@
                 DIAGNOSTIC_CODES.DESCRIPTOR_TYPE_MISMATCH,
                 wantsComparison ? 'comparison_sampler' : 'filtering_sampler',
                 explicitComparison ? 'comparison_sampler' : 'filtering_sampler',
-                `${key}: static sampler ${idx} is ${explicitComparison ? 'comparison' : 'filtering'} but binding expects ${kind}`,
+                `${getKey()}: static sampler ${idx} is ${explicitComparison ? 'comparison' : 'filtering'} but binding expects ${kind}`,
                 name,
                 source
               );
@@ -1810,7 +1873,7 @@
               coveringParameterType: covering ? covering.type : null,
               availableStartSgprs: rs.parameters.map((p) => p.startSgpr),
             },
-            `${key}: no root parameter starts at s${source.userSgpr}${insideDetail}`,
+            `${getKey()}: no root parameter starts at s${source.userSgpr}${insideDetail}`,
             name,
             source
           );
@@ -1828,7 +1891,7 @@
                 DIAGNOSTIC_CODES.ROOT_PARAMETER_TYPE_MISMATCH,
                 'table',
                 param.type,
-                `${key}: ${pname} is not a descriptor table (got ${param.type})`,
+                `${getKey()}: ${pname} is not a descriptor table (got ${param.type})`,
                 name,
                 source
               );
@@ -1844,7 +1907,7 @@
                   tableByteOffset: source.tableByteOffset,
                   remainder: source.tableByteOffset % rs.tableSlotBytes,
                 },
-                `${key}: ${pname} has no descriptor at byte offset ${source.tableByteOffset} (not a multiple of ${rs.tableSlotBytes} bytes)`,
+                `${getKey()}: ${pname} has no descriptor at byte offset ${source.tableByteOffset} (not a multiple of ${rs.tableSlotBytes} bytes)`,
                 name,
                 source
               );
@@ -1867,7 +1930,7 @@
                     parameterIndex: param.index,
                     rangeCount: param.ranges.length,
                   },
-                  `${key}: ${pname} has no descriptor at byte offset ${source.tableByteOffset}`,
+                  `${getKey()}: ${pname} has no descriptor at byte offset ${source.tableByteOffset}`,
                   name,
                   source
                 );
@@ -1887,7 +1950,7 @@
                 DIAGNOSTIC_CODES.ROOT_PARAMETER_TYPE_MISMATCH,
                 'constants',
                 param.type,
-                `${key}: ${pname} is not root constants (got ${param.type})`,
+                `${getKey()}: ${pname} is not root constants (got ${param.type})`,
                 name,
                 source
               );
@@ -1900,7 +1963,7 @@
                 DIAGNOSTIC_CODES.DESCRIPTOR_TYPE_MISMATCH,
                 'uniform',
                 kind,
-                `${key}: root constants bind as a uniform buffer only`,
+                `${getKey()}: root constants bind as a uniform buffer only`,
                 name,
                 source
               );
@@ -1925,7 +1988,7 @@
                     tableByteOffset: effOffset,
                     remainder: effOffset % rs.tableSlotBytes,
                   },
-                  `${key}: ${pname} has no descriptor at byte offset ${effOffset} (not a multiple of ${rs.tableSlotBytes} bytes)`,
+                  `${getKey()}: ${pname} has no descriptor at byte offset ${effOffset} (not a multiple of ${rs.tableSlotBytes} bytes)`,
                   name,
                   source
                 );
@@ -1941,7 +2004,7 @@
                     DIAGNOSTIC_CODES.TABLE_DESCRIPTOR_MISSING,
                     { parameterIndex: param.index, tableByteOffset: effOffset, slot },
                     { parameterIndex: param.index, rangeCount: param.ranges.length },
-                    `${key}: ${pname} has no descriptor at byte offset ${effOffset}`,
+                    `${getKey()}: ${pname} has no descriptor at byte offset ${effOffset}`,
                     name,
                     source
                   );
@@ -1961,7 +2024,7 @@
                 DIAGNOSTIC_CODES.ROOT_PARAMETER_TYPE_MISMATCH,
                 ['cbv', 'srv', 'uav'],
                 param.type,
-                `${key}: ${pname} is not a root descriptor (got ${param.type})`,
+                `${getKey()}: ${pname} is not a root descriptor (got ${param.type})`,
                 name,
                 source
               );
@@ -1975,7 +2038,7 @@
       }
 
       if (!joinFailed && !resolvedRootConstants && resolvedClass !== null) {
-        const accepted = ACCEPTED_DESCRIPTOR_CLASSES[kind] || [];
+        const accepted = ACCEPTED_DESCRIPTOR_CLASSES[kind] || EMPTY_ARRAY;
         if (!accepted.includes(resolvedClass)) {
           joinFailed = true;
           emit(
@@ -1985,7 +2048,7 @@
             DIAGNOSTIC_CODES.DESCRIPTOR_TYPE_MISMATCH,
             (ACCEPTED_DESCRIPTOR_CLASS_LABELS[kind] || EMPTY_ARRAY).slice(),
             formatDescriptorClass(resolvedClass),
-            `${key}: a ${kind} binding cannot take a ${formatDescriptorClass(resolvedClass)}`,
+            `${getKey()}: a ${kind} binding cannot take a ${formatDescriptorClass(resolvedClass)}`,
             name,
             source
           );
@@ -2166,8 +2229,10 @@
       }
     }
 
-    _registerShaderRecord(shader, indexEntryNames = true) {
-      this._invalidateLayoutCaches();
+    _registerShaderRecord(shader, indexEntryNames = true, skipCacheInvalidation = false) {
+      if (!skipCacheInvalidation) {
+        this._invalidateLayoutCaches();
+      }
 
       const previous = this._shadersByHash.get(shader.hash);
       if (previous) {
@@ -2272,6 +2337,7 @@
       input = null;
       this._registerConvention = parsed.registerConvention;
 
+      this._invalidateLayoutCaches();
       for (const [idHex, bgl] of parsed.bindGroupLayouts.entries()) {
         this._bindGroupLayouts.set(idHex, bgl);
       }
@@ -2279,7 +2345,7 @@
         this._pipelineLayouts.set(idHex, pl);
       }
       for (const shader of parsed.shaders.values()) {
-        this._registerShaderRecord(shader, true);
+        this._registerShaderRecord(shader, true, true);
       }
       if (this._negativeQueryCache.size > 0) {
         this._negativeQueryCache.clear();
@@ -2302,8 +2368,47 @@
       const parsed = parseStageReflectionSidecar(jsonOrObject, {
         maxNegativeLookupCacheSize: this._maxNegativeLookupCacheSize,
       });
-      for (const stage of parsed.stages.values()) {
-        this._registerShaderRecord(stage, false);
+      this._invalidateLayoutCaches();
+      if (this._shadersByHash.size === 0) {
+        // Fresh empty-registry fast path (99% boot path): all stage hashes within `parsed`
+        // are already guaranteed unique by `parseStageReflectionSidecar`, so skip per-stage
+        // overwrite probes and accumulate summary counters in O(1).
+        const byHash = this._shadersByHash;
+        const bySafeInt = this._byHashSafeInt;
+        const byHex = this._shadersByHex;
+        const byBareHex = this._shadersByBareHex;
+        const byName = this._shadersByName;
+        const hasNegHash = this._negativeHashCache.size > 0;
+        for (const stage of parsed.stages.values()) {
+          const h = stage.hash;
+          byHash.set(h, stage);
+          if (h <= MAX_SAFE_INTEGER_BIGINT) {
+            bySafeInt.set(Number(h), stage);
+          }
+          byHex.set(stage.hashHex, stage);
+          byBareHex.set(stage.bareHashHex || stage.hashHex.slice(2), stage);
+          if (stage.name) {
+            byName.set(stage.name, stage);
+          }
+        }
+        if (hasNegHash) {
+          this._negativeHashCache.clear();
+        }
+        this._samplerHeapBindings = parsed.samplerHeapBindings || 0;
+        this._resourceHeapStages = parsed.resourceHeapStages || 0;
+        this._resourceHeapBindings = parsed.resourceHeapBindings || 0;
+        this._inlineSamplerStages = parsed.inlineSamplerStages || 0;
+        this._inlineSamplerBindings = parsed.inlineSamplerBindings || 0;
+        this._vertexIndexStages = parsed.vertexIndexStages || 0;
+        this._unresolvedBindings = parsed.unresolvedBindings || 0;
+        this._cbvIndexedHeapBindings = parsed.cbvIndexedHeapBindings || 0;
+        this._laneIndexedHeapBindings = parsed.laneIndexedHeapBindings || 0;
+        this._meshOutputStages = parsed.meshOutputStages || 0;
+        this._rtArenaStages = parsed.rtArenaStages || 0;
+      } else {
+        for (const stage of parsed.stages.values()) {
+          this._registerShaderRecord(stage, false, true);
+        }
       }
       if (this._negativeQueryCache.size > 0) {
         this._negativeQueryCache.clear();
@@ -2486,8 +2591,10 @@
      */
     getPipelineReflection(hashesOrKey) {
       if (typeof hashesOrKey === 'string') {
+        const directRaw = this._pipelines.get(hashesOrKey);
+        if (directRaw) return directRaw;
         const trimmed = hashesOrKey.trim();
-        const direct = this._pipelines.get(trimmed);
+        const direct = trimmed !== hashesOrKey ? this._pipelines.get(trimmed) : undefined;
         if (direct) return direct;
         const rawParts = trimmed.split('+');
         const parts = [];
@@ -2615,13 +2722,13 @@
       }
 
       try {
-        const descriptors = buildBindGroupLayoutDescriptors(resolved, {
+        const freeze = cacheKey !== null;
+        const out = buildBindGroupLayoutDescriptors(resolved, {
           maxBindGroups,
           requireLayoutComplete,
+          freeze,
         });
-        const out =
-          cacheKey !== null ? deepFreezeBindGroupLayoutDescriptors(descriptors) : descriptors;
-        if (cacheKey !== null) {
+        if (freeze) {
           lruMapSet(this._layoutDescriptorCache, cacheKey, out, this._maxLayoutDescriptorCacheSize);
         }
         this._stats.layoutsBuilt += out.length;
@@ -2827,6 +2934,24 @@
       if (options && options.resetStats) {
         this.resetStats();
       }
+    }
+
+    /**
+     * Reset all loaded reflections, bounded caches, and telemetry counters cleanly.
+     *
+     * @param {{ resetStats?: boolean }} [options]
+     */
+    reset(options = {}) {
+      const resetStats = !options || options.resetStats !== false;
+      this.clear({ resetStats });
+    }
+
+    /**
+     * Tear down all loaded reflections, bounded caches, telemetry counters, and fetch handle.
+     */
+    destroy() {
+      this.clear({ resetStats: true });
+      this._fetch = null;
     }
 
     /**

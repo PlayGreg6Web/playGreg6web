@@ -285,6 +285,97 @@ void test_capture_deferred_start() {
     std::filesystem::remove(path + ".json");
 }
 
+void test_disabled_fast_path_buffered_io_and_deferred_omit() {
+    // 1. Disabled fast path: observing packets or null/empty buffers while closed is a safe no-op.
+    const uint32_t prev_frames = fc::frame_capture_frames();
+    CommandEncoder noop;
+    noop.begin_frame();
+    noop.draw(3);
+    noop.present();
+    fc::frame_capture_observe(noop.data(), noop.size());
+    fc::frame_capture_observe(nullptr, 128);
+    fc::frame_capture_observe(noop.data(), 0);
+    CHECK(fc::frame_capture_frames() == prev_frames);
+
+    // 2. Buffered I/O spanning > 256 KiB buffer flush + direct large-packet write (> 256 KiB).
+    const std::string path_big = (std::filesystem::temp_directory_path() / "pg6_test_capture_bufio.pg6trace").string();
+    fc::FrameCaptureConfig cfg;
+    cfg.path = path_big;
+    cfg.frames = 1;
+    cfg.keep_payloads = true;
+    CHECK(fc::frame_capture_start(cfg));
+    CHECK(fc::frame_capture_frames() == 0);
+
+    CommandEncoder e;
+    e.begin_frame();
+    // Emit enough small draw packets + medium writes to exceed the 256 KiB internal buffer.
+    const std::vector<uint8_t> med(8192, 0x3C);
+    for (int i = 0; i < 40; ++i) {
+        e.write_buffer(1, static_cast<uint32_t>(i * 8), med.data(), static_cast<uint32_t>(med.size()));
+        e.draw(3);
+    }
+    // Plus one large > 256 KiB packet written directly after flushing the I/O buffer.
+    const std::vector<uint8_t> huge(300u << 10, 0xA5);
+    e.write_buffer(2, 0, huge.data(), static_cast<uint32_t>(huge.size()));
+    e.present();
+    submit(e);
+    CHECK(fc::frame_capture_frames() == 1);
+    fc::frame_capture_finish();
+
+    bool ok = false;
+    const std::vector<uint8_t> trace = read_file(path_big);
+    const std::vector<Packet> ps = packets_of(trace, &ok);
+    CHECK(ok && ps.size() == 83);  // begin + 40*(write+draw) + huge write + present
+    if (ps.size() == 83) {
+        CHECK(ps[81].payload_bytes == sizeof(GpuWriteBufferPayload) + huge.size());
+        const uint8_t* huge_data = trace.data() + ps[81].offset + sizeof(GpuPacketHeader) + sizeof(GpuWriteBufferPayload);
+        CHECK(huge_data[0] == 0xA5 && huge_data[huge.size() - 1] == 0xA5);
+    }
+    std::filesystem::remove(path_big);
+    std::filesystem::remove(path_big + ".json");
+
+    // 3. Deferred capture with keep_payloads=false (exercises zero-copy write_packet_parts omit path)
+    //    and JSON counter escaping.
+    const std::string path_def = (std::filesystem::temp_directory_path() / "pg6_test_capture_def_omit.pg6trace").string();
+    fc::FrameCaptureConfig dcfg;
+    dcfg.path = path_def;
+    dcfg.frames = 1;
+    dcfg.keep_payloads = false;
+    dcfg.deferred = true;
+    fc::frame_capture_set_counters([](fc::FrameCaptureSample* s) {
+        s->counters = {{"a\"b\\c\n", 42}};
+    });
+    CHECK(fc::frame_capture_start(dcfg));
+    CommandEncoder d;
+    d.create_buffer(10, 0x28, 128);
+    const uint8_t payload[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    d.write_buffer(10, 4, payload, sizeof(payload));
+    d.present();
+    submit(d);
+    fc::frame_capture_begin();
+    d.clear();
+    d.present();  // triggers flush_prefix
+    d.begin_frame();
+    d.present();  // completes frame 0
+    submit(d);
+    fc::frame_capture_finish();
+    fc::frame_capture_set_counters(nullptr);
+
+    const std::vector<uint8_t> dtrace = read_file(path_def);
+    const std::vector<Packet> dps = packets_of(dtrace, &ok);
+    CHECK(ok && dps.size() == 4);  // create, omitted held write, begin, present
+    if (dps.size() == 4) {
+        CHECK(dps[1].opcode == static_cast<uint16_t>(GpuOpcode::WriteBuffer));
+        CHECK(dps[1].payload_bytes == sizeof(GpuWriteBufferPayload));
+    }
+    const std::vector<uint8_t> dside_bytes = read_file(path_def + ".json");
+    const std::string dside(dside_bytes.begin(), dside_bytes.end());
+    CHECK(dside.find("\"omitted_bytes\": 16") != std::string::npos);
+    CHECK(dside.find("\"a\\\"b\\\\c\": 42") != std::string::npos);
+    std::filesystem::remove(path_def);
+    std::filesystem::remove(path_def + ".json");
+}
+
 }  // namespace
 
 int main() {
@@ -292,6 +383,7 @@ int main() {
     test_capture_keeps_payloads_on_request();
     test_capture_thins_large_uploads();
     test_capture_deferred_start();
+    test_disabled_fast_path_buffered_io_and_deferred_omit();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_frame_capture: %d failure(s)\n", g_failures);
         return 1;

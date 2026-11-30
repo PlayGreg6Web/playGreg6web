@@ -2,11 +2,13 @@
 // sets, %n, suppression, literal and white-space matching, EOF vs. matching failure, the secure
 // size slots, the wide function, and the guest-state thunk end to end on guest memory.
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "abi/playgta6_abi.h"
@@ -211,6 +213,67 @@ void test_thunk_on_guest_memory() {
     CHECK(call(0, UINT64_MAX) == -1 && *pg6_crt_errno() == PG6_CRT_EINVAL);
 }
 
+void test_scanset_edge_cases_and_concurrency() {
+    // 1. Wide BMP scanset (>= 0x100 triggers lazy BMP fallback in ScanCharSet).
+    {
+        char16_t out1[16]{};
+        char16_t out2[16]{};
+        HostTarget target({addr(out1), addr(out2)});
+        const cs::Result r = cs::scan_wide(u"\u03B1\u03B2\u03B3!\u4E2D\u4E2E",
+                                           u"%[\u03B1-\u03B3]!%[^\u4E2E]",
+                                           cs::kLegacyWideSpecifiers, target);
+        CHECK(r.status == cs::Status::Ok && r.value == 2);
+        CHECK(std::u16string(out1) == u"\u03B1\u03B2\u03B3");
+        CHECK(std::u16string(out2) == u"\u4E2D");
+    }
+
+    // 2. Long float token (>64 chars triggers heap fallback) & long string (>256 chars fallback).
+    {
+        const std::string long_float = "0." + std::string(80, '0') + "125";
+        double d = -1.0;
+        CHECK(scan(long_float.c_str(), "%lf", {addr(&d)}) == 1);
+        CHECK(d > 0.0 && d < 1e-70);
+
+        const std::string long_word(400, 'k');
+        std::vector<char> out(405, '\0');
+        CHECK(scan(long_word.c_str(), "%s", {addr(out.data())}) == 1);
+        CHECK(std::strcmp(out.data(), long_word.c_str()) == 0);
+
+        // Exact 256-char boundary.
+        const std::string exact_256(256, 'm');
+        std::vector<char> out256(260, '\0');
+        CHECK(scan(exact_256.c_str(), "%s", {addr(out256.data())}) == 1);
+        CHECK(std::strcmp(out256.data(), exact_256.c_str()) == 0);
+    }
+
+    // 3. Multi-threaded scanning stress across 8 threads.
+    constexpr int kThreads = 8;
+    constexpr int kIters = 300;
+    std::atomic<int> errors{0};
+    auto worker = [&](int tid) {
+        for (int i = 0; i < kIters; ++i) {
+            const std::string line = "[TAG_" + std::to_string(tid) + "] " +
+                                     std::to_string(i * 3 - 50) + " 1.5";
+            char tag[32]{};
+            int32_t iv = 0;
+            float fv = 0.0f;
+            if (scan(line.c_str(), "[%[^]]] %d %f", {addr(tag), addr(&iv), addr(&fv)}) != 3 ||
+                std::string(tag) != "TAG_" + std::to_string(tid) || iv != i * 3 - 50 || fv != 1.5f) {
+                errors.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back(worker, t);
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    CHECK(errors.load() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -221,6 +284,7 @@ int main() {
     test_secure();
     test_wide();
     test_thunk_on_guest_memory();
+    test_scanset_edge_cases_and_concurrency();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_crt_scan failed with %d failure(s)\n", g_failures);
         return 1;

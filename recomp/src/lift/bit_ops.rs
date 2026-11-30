@@ -541,7 +541,13 @@ impl FunctionLifter<'_> {
                             bits,
                         });
                     }
-                    _ => {}
+                    _ => {
+                        self.known.flag_source = Some(FlagSource::Blsmsk {
+                            src: s,
+                            result: r.clone(),
+                            bits,
+                        });
+                    }
                 }
                 r
             }
@@ -601,19 +607,20 @@ impl FunctionLifter<'_> {
                 // n = idx[7:0]; n >= width: dst = src, CF = 1; else clear bits n.., CF = 0.
                 let s = self.read_op(ins, 1, bits)?;
                 let idx = self.read_op(ins, 2, bits)?;
-                let (r, always_zero) = if let Some(c) = Self::const_u64(&idx, bits) {
+                let (r, always_zero, dyn_n, cf_const) = if let Some(c) = Self::const_u64(&idx, bits)
+                {
                     let n = (c & 0xFF) as u32;
                     if n >= bits {
                         self.set_flag(Flag::Cf, "true");
-                        (s, false)
+                        (s, false, None, Some(true))
                     } else if n == 0 {
                         self.set_flag(Flag::Cf, "false");
-                        ("0".to_string(), true)
+                        ("0".to_string(), true, None, Some(false))
                     } else {
                         let m = imm(mask(n), bits);
                         let r = self.val(&format!("and {t} {s}, {m}"));
                         self.set_flag(Flag::Cf, "false");
-                        (r, false)
+                        (r, false, None, Some(false))
                     }
                 } else {
                     let n = self.val(&format!("and {t} {idx}, 255"));
@@ -623,7 +630,7 @@ impl FunctionLifter<'_> {
                         let big = self.val(&format!("icmp uge {t} {n}, {bits}"));
                         self.set_flag(Flag::Cf, &big);
                     }
-                    (r, false)
+                    (r, false, Some(n), None)
                 };
                 if always_zero {
                     self.set_flag(Flag::Zf, "true");
@@ -632,8 +639,10 @@ impl FunctionLifter<'_> {
                     self.set_sign_zero(&r, bits);
                 }
                 self.set_flag(Flag::Of, "false");
-                self.known.flag_source = Some(FlagSource::ResultZeroSign {
+                self.known.flag_source = Some(FlagSource::Bzhi {
                     result: r.clone(),
+                    n: dyn_n,
+                    cf_const,
                     bits,
                 });
                 r
@@ -713,7 +722,15 @@ impl FunctionLifter<'_> {
             M::Pdep | M::Pext => {
                 let s = self.read_op(ins, 1, bits)?;
                 let msk = self.read_op(ins, 2, bits)?;
-                if let Some(m_val) = Self::const_u64(&msk, bits)
+                let cs = Self::const_u64(&s, bits);
+                let cm = Self::const_u64(&msk, bits);
+                if cs == Some(0) {
+                    "0".to_string()
+                } else if m == M::Pdep && cs == Some(mask(bits)) {
+                    msk
+                } else if let (Some(vs), Some(vm)) = (cs, cm) {
+                    imm(eval_const_pdep_pext(m == M::Pdep, vs, vm, bits), bits)
+                } else if let Some(m_val) = cm
                     && let Some(fast) = self.try_const_pdep_pext(m == M::Pdep, &s, m_val, bits)
                 {
                     fast
@@ -908,50 +925,179 @@ impl FunctionLifter<'_> {
             (16, None) => (self.val(&format!("urem i64 {masked}, 17")), None),
             (_, imm_c) => (masked.clone(), imm_c),
         };
-        let cf_in = self.get_flag(Flag::Cf);
-        let cf_wide = self.val(&format!("zext i1 {cf_in} to i64"));
-        let (r, cf) = if bits < 64 {
-            if imm_mod == Some(0) {
-                // Rotation by a multiple of width + 1 leaves dst and CF unchanged (OF still set).
-                (a.clone(), cf_in.clone())
+        let cf_in = self.take_carry_flag();
+        let want_cf = self.flag_live(Flag::Cf);
+        let want_of = self.flag_live(Flag::Of);
+        let need_cf = want_cf || (left && want_of);
+
+        // Full constant folding when value, incoming CF, and count are lift-time constants.
+        if let (Some(va), Some(m)) = (Self::const_u64(&a, bits), imm_mod)
+            && matches!(cf_in.as_str(), "true" | "false")
+        {
+            let c_in = cf_in == "true";
+            let m = m as u32;
+            let v = (u128::from(c_in) << bits) | u128::from(va & mask(bits));
+            let rot_mask = (1u128 << (bits + 1)) - 1;
+            let rot = if m == 0 {
+                v
+            } else if left {
+                ((v << m) | (v >> (bits + 1 - m))) & rot_mask
             } else {
-                // (w+1)-bit rotation inside an i64; count <= w, so every shift amount is in range.
-                let a64 = self.val(&format!("zext {t} {a} to i64"));
-                let top = self.val(&format!("shl i64 {cf_wide}, {bits}"));
-                let v = self.val(&format!("or i64 {top}, {a64}"));
-                let back = match imm_mod {
-                    Some(c) => (u64::from(bits + 1) - c).to_string(),
-                    None => self.val(&format!("sub i64 {}, {count}", bits + 1)),
-                };
-                let (x, y) = if left {
-                    (
-                        self.val(&format!("shl i64 {v}, {count}")),
-                        self.val(&format!("lshr i64 {v}, {back}")),
-                    )
-                } else {
-                    (
-                        self.val(&format!("lshr i64 {v}, {count}")),
-                        self.val(&format!("shl i64 {v}, {back}")),
-                    )
-                };
-                let joined = self.val(&format!("or i64 {x}, {y}"));
-                let res = self.val(&format!("and i64 {joined}, {}", imm(mask(bits + 1), 64)));
-                let r = self.val(&format!("trunc i64 {res} to {t}"));
-                let cf = self.extract_bit(&res, 64, bits);
-                (r, cf)
-            }
-        } else {
-            // count in 0..=63; amounts are masked to stay defined, count 0 is selected away.
-            let (dec, inv) = match imm_count {
-                Some(c) => ((c - 1).to_string(), (64 - c).to_string()),
-                None => {
-                    let dec = self.val(&format!("add i64 {count}, 63"));
-                    let dec = self.val(&format!("and i64 {dec}, 63"));
-                    let inv = self.val(&format!("sub i64 64, {count}"));
-                    let inv = self.val(&format!("and i64 {inv}, 63"));
-                    (dec, inv)
-                }
+                ((v >> m) | (v << (bits + 1 - m))) & rot_mask
             };
+            let r_u = (rot as u64) & mask(bits);
+            let cf_out = ((rot >> bits) & 1) != 0;
+            let of_b = if left {
+                (((r_u >> (bits - 1)) & 1) != 0) ^ cf_out
+            } else {
+                (((va >> (bits - 1)) & 1) != 0) ^ c_in
+            };
+            let cf_s = if cf_out { "true" } else { "false" };
+            let of_s = if of_b { "true" } else { "false" };
+            self.set_flag(Flag::Of, of_s);
+            self.set_flag(Flag::Cf, cf_s);
+            self.known.flag_source = Some(FlagSource::CarryBit {
+                cf: cf_s.to_string(),
+            });
+            return self.write_op(ins, 0, &imm(r_u, bits), bits);
+        }
+
+        let (r, cf, lazy): (String, Option<String>, Option<FlagSource>) = if imm_mod == Some(0) {
+            // Rotation by a multiple of width + 1 leaves dst and CF unchanged (OF still set).
+            (
+                a.clone(),
+                need_cf.then(|| cf_in.clone()),
+                Some(FlagSource::CarryBit { cf: cf_in.clone() }),
+            )
+        } else if imm_mod == Some(1) {
+            // Native-width fast path for count == 1 (8/16/32/64-bit).
+            if left {
+                let sh = self.val(&format!("shl {t} {a}, 1"));
+                let r = match cf_in.as_str() {
+                    "false" => sh,
+                    "true" => self.val(&format!("or {t} {sh}, 1")),
+                    _ => {
+                        let cz = self.val(&format!("zext i1 {cf_in} to {t}"));
+                        self.val(&format!("or {t} {sh}, {cz}"))
+                    }
+                };
+                let cf = need_cf.then(|| self.msb(&a, bits));
+                let lazy = FlagSource::BitTestBit {
+                    val: a.clone(),
+                    bit: bits - 1,
+                    bits,
+                };
+                (r, cf, Some(lazy))
+            } else {
+                let sh = self.val(&format!("lshr {t} {a}, 1"));
+                let r = match cf_in.as_str() {
+                    "false" => sh,
+                    "true" => {
+                        let top = imm(1u64 << (bits - 1), bits);
+                        self.val(&format!("or {t} {sh}, {top}"))
+                    }
+                    _ => {
+                        let cz = self.val(&format!("zext i1 {cf_in} to {t}"));
+                        let top = self.val(&format!("shl {t} {cz}, {}", bits - 1));
+                        self.val(&format!("or {t} {sh}, {top}"))
+                    }
+                };
+                let cf = need_cf.then(|| self.val(&format!("trunc {t} {a} to i1")));
+                let lazy = FlagSource::BitTestBit {
+                    val: a.clone(),
+                    bit: 0,
+                    bits,
+                };
+                (r, cf, Some(lazy))
+            }
+        } else if bits < 64 {
+            // (w+1)-bit rotation inside an i64; count <= w, so every shift amount is in range.
+            let cf_wide = self.val(&format!("zext i1 {cf_in} to i64"));
+            let a64 = self.val(&format!("zext {t} {a} to i64"));
+            let top = self.val(&format!("shl i64 {cf_wide}, {bits}"));
+            let v = self.val(&format!("or i64 {top}, {a64}"));
+            let back = match imm_mod {
+                Some(c) => (u64::from(bits + 1) - c).to_string(),
+                None => self.val(&format!("sub i64 {}, {count}", bits + 1)),
+            };
+            let (x, y) = if left {
+                (
+                    self.val(&format!("shl i64 {v}, {count}")),
+                    self.val(&format!("lshr i64 {v}, {back}")),
+                )
+            } else {
+                (
+                    self.val(&format!("lshr i64 {v}, {count}")),
+                    self.val(&format!("shl i64 {v}, {back}")),
+                )
+            };
+            let joined = self.val(&format!("or i64 {x}, {y}"));
+            let res = self.val(&format!("and i64 {joined}, {}", imm(mask(bits + 1), 64)));
+            let r = self.val(&format!("trunc i64 {res} to {t}"));
+            let cf = need_cf.then(|| self.extract_bit(&res, 64, bits));
+            let lazy = imm_mod.map(|m| FlagSource::BitTestBit {
+                val: a.clone(),
+                bit: if left {
+                    bits - m as u32
+                } else {
+                    m as u32 - 1
+                },
+                bits,
+            });
+            (r, cf, lazy)
+        } else if let Some(c) = imm_count {
+            // 64-bit constant count `2 <= c <= 63`: `65 - c` is in `2..=63`, so a single shift
+            // replaces the dynamic two-shift sequence.
+            let c_u = c as u32;
+            let (r, cf_bit) = if left {
+                let x = self.val(&format!("shl i64 {a}, {c_u}"));
+                let z = self.val(&format!("lshr i64 {a}, {}", 65 - c_u));
+                let xz = self.val(&format!("or i64 {x}, {z}"));
+                let r = match cf_in.as_str() {
+                    "false" => xz,
+                    "true" => {
+                        let bit = imm(1u64 << (c_u - 1), 64);
+                        self.val(&format!("or i64 {xz}, {bit}"))
+                    }
+                    _ => {
+                        let cf_wide = self.val(&format!("zext i1 {cf_in} to i64"));
+                        let y = self.val(&format!("shl i64 {cf_wide}, {}", c_u - 1));
+                        self.val(&format!("or i64 {xz}, {y}"))
+                    }
+                };
+                (r, 64 - c_u)
+            } else {
+                let x = self.val(&format!("lshr i64 {a}, {c_u}"));
+                let z = self.val(&format!("shl i64 {a}, {}", 65 - c_u));
+                let xz = self.val(&format!("or i64 {x}, {z}"));
+                let r = match cf_in.as_str() {
+                    "false" => xz,
+                    "true" => {
+                        let bit = imm(1u64 << (64 - c_u), 64);
+                        self.val(&format!("or i64 {xz}, {bit}"))
+                    }
+                    _ => {
+                        let cf_wide = self.val(&format!("zext i1 {cf_in} to i64"));
+                        let y = self.val(&format!("shl i64 {cf_wide}, {}", 64 - c_u));
+                        self.val(&format!("or i64 {xz}, {y}"))
+                    }
+                };
+                (r, c_u - 1)
+            };
+            let cf = need_cf.then(|| self.bit_test_cf_imm(&a, cf_bit, 64));
+            let lazy = FlagSource::BitTestBit {
+                val: a.clone(),
+                bit: cf_bit,
+                bits: 64,
+            };
+            (r, cf, Some(lazy))
+        } else {
+            // Dynamic 64-bit count in 0..=63; amounts are masked to stay defined, count 0 selected away.
+            let cf_wide = self.val(&format!("zext i1 {cf_in} to i64"));
+            let dec = self.val(&format!("add i64 {count}, 63"));
+            let dec = self.val(&format!("and i64 {dec}, 63"));
+            let inv = self.val(&format!("sub i64 64, {count}"));
+            let inv = self.val(&format!("and i64 {inv}, 63"));
             let (r, out) = if left {
                 // (a << n) | (cf << (n - 1)) | (a >> (65 - n)); CF = bit 64 - n of a
                 let x = self.val(&format!("shl i64 {a}, {count}"));
@@ -960,7 +1106,10 @@ impl FunctionLifter<'_> {
                 let z = self.val(&format!("lshr i64 {z1}, {inv}"));
                 let xy = self.val(&format!("or i64 {x}, {y}"));
                 let r = self.val(&format!("or i64 {xy}, {z}"));
-                let out = self.val(&format!("lshr i64 {a}, {inv}"));
+                let out = need_cf.then(|| {
+                    let s = self.val(&format!("lshr i64 {a}, {inv}"));
+                    self.val(&format!("trunc i64 {s} to i1"))
+                });
                 (r, out)
             } else {
                 // (a >> n) | (cf << (64 - n)) | (a << (65 - n)); CF = bit n - 1 of a
@@ -970,23 +1119,21 @@ impl FunctionLifter<'_> {
                 let z = self.val(&format!("shl i64 {z1}, {inv}"));
                 let xy = self.val(&format!("or i64 {x}, {y}"));
                 let r = self.val(&format!("or i64 {xy}, {z}"));
-                let out = self.val(&format!("lshr i64 {a}, {dec}"));
+                let out = need_cf.then(|| {
+                    let s = self.val(&format!("lshr i64 {a}, {dec}"));
+                    self.val(&format!("trunc i64 {s} to i1"))
+                });
                 (r, out)
             };
-            let out = self.val(&format!("trunc i64 {out} to i1"));
-            if imm_count.is_some() {
-                (r, out)
-            } else {
-                let nonzero = self.val(&format!("icmp ne i64 {count}, 0"));
-                let r = self.val(&format!("select i1 {nonzero}, i64 {r}, i64 {a}"));
-                let cf = self.val(&format!("select i1 {nonzero}, i1 {out}, i1 {cf_in}"));
-                (r, cf)
-            }
+            let nonzero = self.val(&format!("icmp ne i64 {count}, 0"));
+            let r = self.val(&format!("select i1 {nonzero}, i64 {r}, i64 {a}"));
+            let cf = out.map(|o| self.val(&format!("select i1 {nonzero}, i1 {o}, i1 {cf_in}")));
+            (r, cf, None)
         };
-        if self.flag_live(Flag::Of) {
+        if want_of {
             let of = if left {
                 let msb = self.msb(&r, bits);
-                self.val(&format!("xor i1 {msb}, {cf}"))
+                self.val(&format!("xor i1 {msb}, {}", cf.as_ref().unwrap()))
             } else {
                 let msb = self.msb(&a, bits);
                 self.val(&format!("xor i1 {msb}, {cf_in}"))
@@ -1000,7 +1147,16 @@ impl FunctionLifter<'_> {
             };
             self.set_flag(Flag::Of, &of);
         }
-        self.set_flag(Flag::Cf, &cf);
+        if let Some(cf) = cf {
+            if want_cf {
+                self.set_flag(Flag::Cf, &cf);
+            }
+            if imm_count.is_some() {
+                self.known.flag_source = Some(FlagSource::CarryBit { cf });
+            }
+        } else if let Some(lazy) = lazy {
+            self.known.flag_source = Some(lazy);
+        }
         self.write_op(ins, 0, &r, bits)
     }
 
@@ -1167,15 +1323,46 @@ impl FunctionLifter<'_> {
                     result: r.clone(),
                     src: a,
                     cf_bit,
+                    of_zero: false,
                     bits,
                 });
             } else {
                 self.known.flag_source = Some(FlagSource::ResultZeroSign {
                     result: r.clone(),
+                    of_zero: false,
                     bits,
                 });
             }
         }
         self.write_op(ins, 0, &r, bits)
     }
+}
+
+/// Evaluates `pdep`/`pext` at lift time when both `src` and `m_val` are compile-time constants.
+fn eval_const_pdep_pext(is_pdep: bool, src: u64, m_val: u64, bits: u32) -> u64 {
+    let full = mask(bits);
+    let mut m = m_val & full;
+    let mut s = src & full;
+    let mut res = 0u64;
+    if is_pdep {
+        while m != 0 {
+            let low = m & m.wrapping_neg();
+            if (s & 1) != 0 {
+                res |= low;
+            }
+            m ^= low;
+            s >>= 1;
+        }
+    } else {
+        let mut k = 1u64;
+        while m != 0 {
+            let low = m & m.wrapping_neg();
+            if (s & low) != 0 {
+                res |= k;
+            }
+            m ^= low;
+            k <<= 1;
+        }
+    }
+    res & full
 }

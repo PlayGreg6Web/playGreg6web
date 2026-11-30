@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::convert::{ShaderStage, format_shader_hash};
+use crate::convert::{ShaderStage, write_shader_hash};
 use crate::pack::write_json_string;
 
 use super::pipeline::{LimitViolation, check_pipeline_limits, merge_pipeline, stage_layout};
@@ -83,7 +83,12 @@ impl LayoutManifest {
 
     /// Render the deterministic, pretty-printed manifest JSON (see module docs for the schema).
     pub fn render_json(&self) -> String {
-        let mut out = String::new();
+        let est = 256
+            + self.bind_group_layouts.len().saturating_mul(256)
+            + self.pipeline_layouts.len().saturating_mul(96)
+            + self.shaders.len().saturating_mul(512)
+            + self.pipelines.len().saturating_mul(256);
+        let mut out = String::with_capacity(est);
         out.push_str("{\n");
         let _ = writeln!(
             out,
@@ -96,158 +101,166 @@ impl LayoutManifest {
         );
 
         out.push_str("  \"bind_group_layouts\": ");
-        write_object(
-            &mut out,
-            "  ",
-            &hash_keyed(&self.bind_group_layouts),
-            |out, bgl| {
-                out.push_str("{\n      \"entries\": ");
+        write_hash_object(&mut out, "  ", &self.bind_group_layouts, |out, bgl| {
+            out.push_str("{\n      \"entries\": ");
+            if bgl.entries.is_sorted() {
+                write_compact_array_with(out, "      ", &bgl.entries, |out, e| e.write_json(out));
+            } else {
                 let mut sorted_entries: Vec<&LayoutEntry> = bgl.entries.iter().collect();
                 sorted_entries.sort();
-                let items: Vec<String> = sorted_entries.into_iter().map(LayoutEntry::to_json).collect();
-                write_compact_array(out, "      ", &items);
-                out.push_str("\n    }");
-            },
-        );
+                write_compact_array_with(out, "      ", &sorted_entries, |out, e| {
+                    e.write_json(out)
+                });
+            }
+            out.push_str("\n    }");
+        });
         out.push_str(",\n");
 
         out.push_str("  \"pipeline_layouts\": ");
-        write_object(
-            &mut out,
-            "  ",
-            &hash_keyed(&self.pipeline_layouts),
-            |out, ids| {
-                let _ = write!(out, "{{\"bindGroupLayouts\": {}}}", id_list(ids));
-            },
-        );
+        write_hash_object(&mut out, "  ", &self.pipeline_layouts, |out, ids| {
+            out.push_str("{\"bindGroupLayouts\": ");
+            write_id_list(out, ids);
+            out.push('}');
+        });
         out.push_str(",\n");
 
         out.push_str("  \"shaders\": ");
-        write_object(&mut out, "  ", &hash_keyed(&self.shaders), |out, record| {
+        write_hash_object(&mut out, "  ", &self.shaders, |out, record| {
             let ep = &record.entry;
-            let mut sorted_bindings: Vec<&ReflectedBinding> = ep.bindings.iter().collect();
-            sorted_bindings.sort();
-            let mut sorted_vertex_inputs: Vec<&ShaderIo> = ep.vertex_inputs.iter().collect();
-            sorted_vertex_inputs.sort();
-            let mut sorted_fragment_outputs: Vec<&ShaderIo> = ep.fragment_outputs.iter().collect();
-            sorted_fragment_outputs.sort();
-            let mut sorted_lowering: Vec<&LoweringNeed> = ep.requires_lowering.iter().collect();
-            sorted_lowering.sort();
-            sorted_lowering.dedup();
-            let mut sorted_violations: Vec<&LimitViolation> =
-                record.limit_violations.iter().collect();
-            sorted_violations.sort();
 
             out.push_str("{\n");
             let _ = writeln!(out, "      \"stage\": \"{}\",", ep.stage.as_str());
             out.push_str("      \"entry_point\": ");
             write_json_string(out, &ep.name);
+            out.push_str(",\n      \"pipeline_layout\": \"");
+            write_shader_hash(out, record.pipeline_layout);
+            out.push_str("\",\n      \"bind_group_layouts\": ");
+            write_id_list(out, &record.bind_group_layouts);
             out.push_str(",\n");
-            let _ = writeln!(
-                out,
-                "      \"pipeline_layout\": \"{}\",",
-                format_shader_hash(record.pipeline_layout)
-            );
-            let _ = writeln!(
-                out,
-                "      \"bind_group_layouts\": {},",
-                id_list(&record.bind_group_layouts)
-            );
             let _ = writeln!(out, "      \"layout_complete\": {},", ep.layout_complete());
-            let _ = writeln!(
-                out,
-                "      \"workgroup_size\": {},",
-                match ep.workgroup_size {
-                    Some([x, y, z]) => format!("[{x}, {y}, {z}]"),
-                    None => "null".to_string(),
+            out.push_str("      \"workgroup_size\": ");
+            match ep.workgroup_size {
+                Some([x, y, z]) => {
+                    let _ = writeln!(out, "[{x}, {y}, {z}],");
                 }
-            );
-            let sections: [(&str, Vec<String>); 5] = [
-                (
-                    "bindings",
-                    sorted_bindings
-                        .into_iter()
-                        .map(ReflectedBinding::to_json)
-                        .collect(),
-                ),
-                (
-                    "vertex_inputs",
-                    sorted_vertex_inputs
-                        .into_iter()
-                        .map(|io| io_json(io, true))
-                        .collect(),
-                ),
-                (
-                    "fragment_outputs",
-                    sorted_fragment_outputs
-                        .into_iter()
-                        .map(|io| io_json(io, false))
-                        .collect(),
-                ),
-                (
-                    "requires_lowering",
-                    sorted_lowering
-                        .into_iter()
-                        .map(LoweringNeed::to_json)
-                        .collect(),
-                ),
-                (
-                    "limit_violations",
-                    sorted_violations
-                        .into_iter()
-                        .map(LimitViolation::to_json)
-                        .collect(),
-                ),
-            ];
-            write_sections(out, &sections);
-            out.push_str("    }");
+                None => out.push_str("null,\n"),
+            }
+
+            out.push_str("      \"bindings\": ");
+            if ep.bindings.is_sorted() {
+                write_compact_array_with(out, "      ", &ep.bindings, |out, b| b.write_json(out));
+            } else {
+                let mut sorted_bindings: Vec<&ReflectedBinding> = ep.bindings.iter().collect();
+                sorted_bindings.sort();
+                write_compact_array_with(out, "      ", &sorted_bindings, |out, b| {
+                    b.write_json(out)
+                });
+            }
+            out.push_str(",\n");
+
+            out.push_str("      \"vertex_inputs\": ");
+            if ep.vertex_inputs.is_sorted() {
+                write_compact_array_with(out, "      ", &ep.vertex_inputs, |out, io| {
+                    write_io_json(out, io, true)
+                });
+            } else {
+                let mut sorted_vertex_inputs: Vec<&ShaderIo> = ep.vertex_inputs.iter().collect();
+                sorted_vertex_inputs.sort();
+                write_compact_array_with(out, "      ", &sorted_vertex_inputs, |out, io| {
+                    write_io_json(out, io, true)
+                });
+            }
+            out.push_str(",\n");
+
+            out.push_str("      \"fragment_outputs\": ");
+            if ep.fragment_outputs.is_sorted() {
+                write_compact_array_with(out, "      ", &ep.fragment_outputs, |out, io| {
+                    write_io_json(out, io, false)
+                });
+            } else {
+                let mut sorted_fragment_outputs: Vec<&ShaderIo> =
+                    ep.fragment_outputs.iter().collect();
+                sorted_fragment_outputs.sort();
+                write_compact_array_with(out, "      ", &sorted_fragment_outputs, |out, io| {
+                    write_io_json(out, io, false)
+                });
+            }
+            out.push_str(",\n");
+
+            out.push_str("      \"requires_lowering\": ");
+            let mut sorted_lowering: Vec<&LoweringNeed> = ep.requires_lowering.iter().collect();
+            if !sorted_lowering.is_sorted() {
+                sorted_lowering.sort();
+            }
+            sorted_lowering.dedup();
+            write_compact_array_with(out, "      ", &sorted_lowering, |out, need| {
+                need.write_json(out)
+            });
+            out.push_str(",\n");
+
+            out.push_str("      \"limit_violations\": ");
+            if record.limit_violations.is_sorted() {
+                write_compact_array_with(out, "      ", &record.limit_violations, |out, v| {
+                    v.write_json(out)
+                });
+            } else {
+                let mut sorted_violations: Vec<&LimitViolation> =
+                    record.limit_violations.iter().collect();
+                sorted_violations.sort();
+                write_compact_array_with(out, "      ", &sorted_violations, |out, v| {
+                    v.write_json(out)
+                });
+            }
+            out.push_str("\n    }");
         });
         out.push_str(",\n");
 
         out.push_str("  \"pipelines\": ");
-        let pipelines: Vec<(String, &PipelineLayoutRecord)> = self
-            .pipelines
-            .iter()
-            .map(|(key, record)| (key.clone(), record))
-            .collect();
-        write_object(&mut out, "  ", &pipelines, |out, record| {
-            out.push_str("{\n");
-            let mut sorted_stages = record.stages.clone();
-            sorted_stages.sort();
-            let stages: Vec<String> = sorted_stages
-                .iter()
-                .map(|(stage, hash)| {
-                    format!("\"{}\":\"{}\"", stage.as_str(), format_shader_hash(*hash))
-                })
-                .collect();
-            let _ = writeln!(out, "      \"stages\": {{{}}},", stages.join(","));
-            let _ = writeln!(
-                out,
-                "      \"pipeline_layout\": \"{}\",",
-                format_shader_hash(record.pipeline_layout)
-            );
-            let _ = writeln!(
-                out,
-                "      \"bind_group_layouts\": {},",
-                id_list(&record.bind_group_layouts)
-            );
+        write_str_object(&mut out, "  ", &self.pipelines, |out, record| {
+            out.push_str("{\n      \"stages\": {");
+            let write_stages = |out: &mut String, stages: &[(ShaderStage, u64)]| {
+                for (i, &(stage, hash)) in stages.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push('"');
+                    out.push_str(stage.as_str());
+                    out.push_str("\":\"");
+                    write_shader_hash(out, hash);
+                    out.push('"');
+                }
+            };
+            if record.stages.is_sorted() {
+                write_stages(out, &record.stages);
+            } else {
+                let mut sorted_stages = record.stages.clone();
+                sorted_stages.sort();
+                write_stages(out, &sorted_stages);
+            }
+            out.push_str("},\n      \"pipeline_layout\": \"");
+            write_shader_hash(out, record.pipeline_layout);
+            out.push_str("\",\n      \"bind_group_layouts\": ");
+            write_id_list(out, &record.bind_group_layouts);
+            out.push_str(",\n");
             let _ = writeln!(
                 out,
                 "      \"layout_complete\": {},",
                 record.layout_complete
             );
-            let mut sorted_violations: Vec<&LimitViolation> =
-                record.limit_violations.iter().collect();
-            sorted_violations.sort();
-            let sections: [(&str, Vec<String>); 1] = [(
-                "limit_violations",
-                sorted_violations
-                    .into_iter()
-                    .map(LimitViolation::to_json)
-                    .collect(),
-            )];
-            write_sections(out, &sections);
-            out.push_str("    }");
+            out.push_str("      \"limit_violations\": ");
+            if record.limit_violations.is_sorted() {
+                write_compact_array_with(out, "      ", &record.limit_violations, |out, v| {
+                    v.write_json(out)
+                });
+            } else {
+                let mut sorted_violations: Vec<&LimitViolation> =
+                    record.limit_violations.iter().collect();
+                sorted_violations.sort();
+                write_compact_array_with(out, "      ", &sorted_violations, |out, v| {
+                    v.write_json(out)
+                });
+            }
+            out.push_str("\n    }");
         });
         out.push_str("\n}\n");
         out
@@ -309,11 +322,13 @@ pub fn build_layout_manifest(
         let layout = merge_pipeline(&entries)?;
         let limit_violations = check_pipeline_limits(&layout, &entries);
         let (pipeline_layout, bind_group_layouts) = manifest.intern(&layout)?;
-        let key = members
-            .iter()
-            .map(|m| format_shader_hash(m.1))
-            .collect::<Vec<_>>()
-            .join("+");
+        let mut key = String::with_capacity(members.len().saturating_mul(19));
+        for (i, m) in members.iter().enumerate() {
+            if i > 0 {
+                key.push('+');
+            }
+            write_shader_hash(&mut key, m.1);
+        }
         manifest.pipelines.insert(
             key,
             PipelineLayoutRecord {
@@ -358,78 +373,100 @@ pub fn parse_pipeline_list(text: &str) -> Result<Vec<Vec<u64>>, String> {
     Ok(pipelines)
 }
 
-fn io_json(io: &ShaderIo, with_format: bool) -> String {
-    let mut out = format!("{{\"location\":{},\"type\":", io.location);
-    write_json_string(&mut out, &io.wgsl_type);
+pub(crate) fn write_io_json(out: &mut String, io: &ShaderIo, with_format: bool) {
+    let _ = write!(out, "{{\"location\":{},\"type\":", io.location);
+    write_json_string(out, &io.wgsl_type);
     if with_format {
         out.push_str(",\"format\":");
         match io.vertex_format {
             Some(format) => {
-                let _ = write!(out, "\"{format}\"");
+                out.push('"');
+                out.push_str(format);
+                out.push('"');
             }
             None => out.push_str("null"),
         }
     }
     out.push('}');
-    out
 }
 
-fn id_list(ids: &[u64]) -> String {
-    let items: Vec<String> = ids
-        .iter()
-        .map(|&id| format!("\"{}\"", format_shader_hash(id)))
-        .collect();
-    format!("[{}]", items.join(", "))
+pub(crate) fn write_id_list(out: &mut String, ids: &[u64]) {
+    out.push('[');
+    for (i, &id) in ids.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push('"');
+        write_shader_hash(out, id);
+        out.push('"');
+    }
+    out.push(']');
 }
 
-fn write_compact_array(out: &mut String, indent: &str, items: &[String]) {
+pub(crate) fn write_compact_array_with<T>(
+    out: &mut String,
+    indent: &str,
+    items: &[T],
+    mut write_item: impl FnMut(&mut String, &T),
+) {
     if items.is_empty() {
         out.push_str("[]");
         return;
     }
     out.push_str("[\n");
     for (i, item) in items.iter().enumerate() {
-        let _ = write!(out, "{indent}  {item}");
+        out.push_str(indent);
+        out.push_str("  ");
+        write_item(out, item);
         out.push_str(if i + 1 < items.len() { ",\n" } else { "\n" });
     }
     out.push_str(indent);
     out.push(']');
 }
 
-fn write_sections(out: &mut String, sections: &[(&str, Vec<String>)]) {
-    for (i, (key, items)) in sections.iter().enumerate() {
-        let _ = write!(out, "      \"{key}\": ");
-        write_compact_array(out, "      ", items);
-        out.push_str(if i + 1 < sections.len() { ",\n" } else { "\n" });
-    }
-}
-
-/// Write `{ "key": value, ... }` for entries already in canonical key order.
-pub(super) fn write_object<V>(
+/// Write `{ "0x...": value, ... }` directly from a `BTreeMap<u64, V>` without intermediate key `Vec`/`String`s.
+pub(crate) fn write_hash_object<V>(
     out: &mut String,
     indent: &str,
-    entries: &[(String, &V)],
+    map: &BTreeMap<u64, V>,
     mut write_value: impl FnMut(&mut String, &V),
 ) {
-    if entries.is_empty() {
+    if map.is_empty() {
         out.push_str("{}");
         return;
     }
     out.push_str("{\n");
-    for (i, (key, value)) in entries.iter().enumerate() {
-        let _ = write!(out, "{indent}  ");
-        write_json_string(out, key);
-        out.push_str(": ");
+    for (i, (&key, value)) in map.iter().enumerate() {
+        out.push_str(indent);
+        out.push_str("  \"");
+        write_shader_hash(out, key);
+        out.push_str("\": ");
         write_value(out, value);
-        out.push_str(if i + 1 < entries.len() { ",\n" } else { "\n" });
+        out.push_str(if i + 1 < map.len() { ",\n" } else { "\n" });
     }
     out.push_str(indent);
     out.push('}');
 }
 
-/// Hash-keyed map entries; fixed-width hex keys sort exactly like the numeric `BTreeMap` order.
-pub(super) fn hash_keyed<V>(map: &BTreeMap<u64, V>) -> Vec<(String, &V)> {
-    map.iter()
-        .map(|(&key, value)| (format_shader_hash(key), value))
-        .collect()
+fn write_str_object<V>(
+    out: &mut String,
+    indent: &str,
+    map: &BTreeMap<String, V>,
+    mut write_value: impl FnMut(&mut String, &V),
+) {
+    if map.is_empty() {
+        out.push_str("{}");
+        return;
+    }
+    out.push_str("{\n");
+    for (i, (key, value)) in map.iter().enumerate() {
+        out.push_str(indent);
+        out.push_str("  ");
+        write_json_string(out, key);
+        out.push_str(": ");
+        write_value(out, value);
+        out.push_str(if i + 1 < map.len() { ",\n" } else { "\n" });
+    }
+    out.push_str(indent);
+    out.push('}');
 }

@@ -637,6 +637,27 @@ impl IrEmitter {
         offset: Handle<Expression>,
         width: Handle<Expression>,
     ) -> Handle<Expression> {
+        if let (Expression::Literal(Literal::U32(off)), Expression::Literal(Literal::U32(w))) = (
+            &self.func.expressions[offset],
+            &self.func.expressions[width],
+        ) {
+            let (off, w) = (*off & 31, *w & 0x7F);
+            if w == 0 {
+                return self.lit_i32(0);
+            }
+            if off + w >= 32 {
+                return if off == 0 {
+                    src0_i
+                } else {
+                    let off_lit = self.lit_u32(off);
+                    self.emit_bin(BinaryOperator::ShiftRight, src0_i, off_lit)
+                };
+            }
+            let lsh = self.lit_u32(32 - (off + w));
+            let rsh = self.lit_u32(32 - w);
+            let shl = self.emit_bin(BinaryOperator::ShiftLeft, src0_i, lsh);
+            return self.emit_bin(BinaryOperator::ShiftRight, shl, rsh);
+        }
         let c32 = self.lit_u32(32);
         let mask31 = self.lit_u32(31);
         let zero_u = self.lit_u32(0);
@@ -1975,49 +1996,42 @@ impl IrEmitter {
                 let s0 = self.read_src_u32(src0, literal);
                 let s1 = self.read_src_u32(src1, literal);
                 let s2 = self.read_src_u32(src2, literal);
-                let mask31 = self.lit_u32(31);
-                let offset = self.emit_expr(Expression::Binary {
-                    op: BinaryOperator::And,
-                    left: s1,
-                    right: mask31,
-                });
-                let width = self.emit_expr(Expression::Binary {
-                    op: BinaryOperator::And,
-                    left: s2,
-                    right: mask31,
-                });
-                let shifted = self.emit_expr(Expression::Binary {
-                    op: BinaryOperator::ShiftRight,
-                    left: s0,
-                    right: offset,
-                });
-                let one = self.lit_u32(1);
-                let one_shl = self.emit_expr(Expression::Binary {
-                    op: BinaryOperator::ShiftLeft,
-                    left: one,
-                    right: width,
-                });
-                let bit_mask = self.emit_expr(Expression::Binary {
-                    op: BinaryOperator::Subtract,
-                    left: one_shl,
-                    right: one,
-                });
-                let extracted = self.emit_expr(Expression::Binary {
-                    op: BinaryOperator::And,
-                    left: shifted,
-                    right: bit_mask,
-                });
-                let zero = self.lit_u32(0);
-                let is_zero = self.emit_expr(Expression::Binary {
-                    op: BinaryOperator::Equal,
-                    left: width,
-                    right: zero,
-                });
-                let res = self.emit_expr(Expression::Select {
-                    condition: is_zero,
-                    accept: zero,
-                    reject: extracted,
-                });
+                let res = if let (
+                    Expression::Literal(Literal::U32(off_raw)),
+                    Expression::Literal(Literal::U32(w_raw)),
+                ) = (&self.func.expressions[s1], &self.func.expressions[s2])
+                {
+                    let off = *off_raw & 31;
+                    let w = *w_raw & 31;
+                    if w == 0 {
+                        self.lit_u32(0)
+                    } else {
+                        let shifted = if off == 0 {
+                            s0
+                        } else {
+                            let off_lit = self.lit_u32(off);
+                            self.emit_bin(BinaryOperator::ShiftRight, s0, off_lit)
+                        };
+                        if off + w >= 32 {
+                            shifted
+                        } else {
+                            let mask = self.lit_u32((1u32 << w) - 1);
+                            self.emit_bin(BinaryOperator::And, shifted, mask)
+                        }
+                    }
+                } else {
+                    let mask31 = self.lit_u32(31);
+                    let offset = self.emit_bin(BinaryOperator::And, s1, mask31);
+                    let width = self.emit_bin(BinaryOperator::And, s2, mask31);
+                    let shifted = self.emit_bin(BinaryOperator::ShiftRight, s0, offset);
+                    let one = self.lit_u32(1);
+                    let one_shl = self.emit_bin(BinaryOperator::ShiftLeft, one, width);
+                    let bit_mask = self.emit_bin(BinaryOperator::Subtract, one_shl, one);
+                    let extracted = self.emit_bin(BinaryOperator::And, shifted, bit_mask);
+                    let zero = self.lit_u32(0);
+                    let is_zero = self.emit_bin(BinaryOperator::Equal, width, zero);
+                    self.emit_select(is_zero, zero, extracted)
+                };
                 self.store_vgpr_u32(vdst, res);
                 true
             }
@@ -2067,43 +2081,50 @@ impl IrEmitter {
                 let c = self.read_src_u32(src2, literal);
                 let mask_ff = self.lit_u32(0xFF);
                 let one = self.lit_u32(1);
-                let mut res = self.lit_u32(0);
+                let mut res = None;
                 for k in 0..4u32 {
-                    let sh = self.lit_u32(k * 8);
-                    let a_k = if k == 0 {
-                        self.emit_bin(BinaryOperator::And, a, mask_ff)
-                    } else {
-                        let tmp = self.emit_bin(BinaryOperator::ShiftRight, a, sh);
-                        self.emit_bin(BinaryOperator::And, tmp, mask_ff)
+                    let sh = if k == 0 { None } else { Some(self.lit_u32(k * 8)) };
+                    let a_k = match (k, sh) {
+                        (0, _) => self.emit_bin(BinaryOperator::And, a, mask_ff),
+                        (3, Some(sh)) => self.emit_bin(BinaryOperator::ShiftRight, a, sh),
+                        (_, Some(sh)) => {
+                            let tmp = self.emit_bin(BinaryOperator::ShiftRight, a, sh);
+                            self.emit_bin(BinaryOperator::And, tmp, mask_ff)
+                        }
+                        _ => unreachable!(),
                     };
-                    let b_k = if k == 0 {
-                        self.emit_bin(BinaryOperator::And, b, mask_ff)
-                    } else {
-                        let tmp = self.emit_bin(BinaryOperator::ShiftRight, b, sh);
-                        self.emit_bin(BinaryOperator::And, tmp, mask_ff)
+                    let b_k = match (k, sh) {
+                        (0, _) => self.emit_bin(BinaryOperator::And, b, mask_ff),
+                        (3, Some(sh)) => self.emit_bin(BinaryOperator::ShiftRight, b, sh),
+                        (_, Some(sh)) => {
+                            let tmp = self.emit_bin(BinaryOperator::ShiftRight, b, sh);
+                            self.emit_bin(BinaryOperator::And, tmp, mask_ff)
+                        }
+                        _ => unreachable!(),
                     };
-                    let c_k = if k == 0 {
-                        self.emit_bin(BinaryOperator::And, c, one)
-                    } else {
-                        let tmp = self.emit_bin(BinaryOperator::ShiftRight, c, sh);
-                        self.emit_bin(BinaryOperator::And, tmp, one)
+                    let c_k = match sh {
+                        None => self.emit_bin(BinaryOperator::And, c, one),
+                        Some(sh) => {
+                            let tmp = self.emit_bin(BinaryOperator::ShiftRight, c, sh);
+                            self.emit_bin(BinaryOperator::And, tmp, one)
+                        }
                     };
                     let ab = self.emit_bin(BinaryOperator::Add, a_k, b_k);
                     let abc = self.emit_bin(BinaryOperator::Add, ab, c_k);
+                    // a_k <= 255, b_k <= 255, c_k <= 1 => (a_k + b_k + c_k) >> 1 <= 255 (no & 0xFF needed).
                     let avg = self.emit_bin(BinaryOperator::ShiftRight, abc, one);
-                    let byte_v = self.emit_bin(BinaryOperator::And, avg, mask_ff);
-                    let placed = if k == 0 {
-                        byte_v
-                    } else {
-                        self.emit_bin(BinaryOperator::ShiftLeft, byte_v, sh)
+                    let placed = match sh {
+                        None => avg,
+                        Some(sh) => self.emit_bin(BinaryOperator::ShiftLeft, avg, sh),
                     };
-                    res = if k == 0 {
-                        placed
-                    } else {
-                        self.emit_bin(BinaryOperator::InclusiveOr, res, placed)
-                    };
+                    res = Some(match res {
+                        None => placed,
+                        Some(acc) => self.emit_bin(BinaryOperator::InclusiveOr, acc, placed),
+                    });
                 }
-                self.store_vgpr_u32(vdst, res);
+                if let Some(out) = res {
+                    self.store_vgpr_u32(vdst, out);
+                }
                 true
             }
             // v_alignbit_b32 (0x14E) / v_alignbyte_b32 (0x14F):
@@ -2121,15 +2142,27 @@ impl IrEmitter {
                     let bytes = self.emit_bin(BinaryOperator::And, sh_raw, mask3);
                     self.emit_bin(BinaryOperator::ShiftLeft, bytes, sh3)
                 };
-                let zero = self.lit_u32(0);
-                let is_zero = self.emit_bin(BinaryOperator::Equal, sh, zero);
-                let c32 = self.lit_u32(32);
-                let inv_sh_raw = self.emit_bin(BinaryOperator::Subtract, c32, sh);
-                let inv_sh = self.emit_bin(BinaryOperator::And, inv_sh_raw, mask31);
-                let hi_part = self.emit_bin(BinaryOperator::ShiftLeft, hi, inv_sh);
-                let lo_part = self.emit_bin(BinaryOperator::ShiftRight, lo, sh);
-                let shifted = self.emit_bin(BinaryOperator::InclusiveOr, hi_part, lo_part);
-                let res = self.emit_select(is_zero, lo, shifted);
+                let res = if let Expression::Literal(Literal::U32(s)) = self.func.expressions[sh] {
+                    let s = s & 31;
+                    if s == 0 {
+                        lo
+                    } else {
+                        let inv_lit = self.lit_u32(32 - s);
+                        let hi_part = self.emit_bin(BinaryOperator::ShiftLeft, hi, inv_lit);
+                        let lo_part = self.emit_bin(BinaryOperator::ShiftRight, lo, sh);
+                        self.emit_bin(BinaryOperator::InclusiveOr, hi_part, lo_part)
+                    }
+                } else {
+                    let zero = self.lit_u32(0);
+                    let is_zero = self.emit_bin(BinaryOperator::Equal, sh, zero);
+                    let c32 = self.lit_u32(32);
+                    let inv_sh_raw = self.emit_bin(BinaryOperator::Subtract, c32, sh);
+                    let inv_sh = self.emit_bin(BinaryOperator::And, inv_sh_raw, mask31);
+                    let hi_part = self.emit_bin(BinaryOperator::ShiftLeft, hi, inv_sh);
+                    let lo_part = self.emit_bin(BinaryOperator::ShiftRight, lo, sh);
+                    let shifted = self.emit_bin(BinaryOperator::InclusiveOr, hi_part, lo_part);
+                    self.emit_select(is_zero, lo, shifted)
+                };
                 self.store_vgpr_u32(vdst, res);
                 true
             }
@@ -2300,38 +2333,48 @@ impl IrEmitter {
                 let b = self.read_src_u32(src1, literal);
                 let c = self.read_src_u32(src2, literal);
                 let mask_ff = self.lit_u32(0xFF);
-                let zero = self.lit_u32(0);
-                let mut acc = zero;
+                let zero = if op == 0x165 {
+                    Some(self.lit_u32(0))
+                } else {
+                    None
+                };
+                let mut acc = None;
                 for k in 0..4u32 {
-                    let sh = self.lit_u32(k * 8);
-                    let a_k = if k == 0 {
-                        self.emit_bin(BinaryOperator::And, a, mask_ff)
-                    } else {
-                        let tmp = self.emit_bin(BinaryOperator::ShiftRight, a, sh);
-                        self.emit_bin(BinaryOperator::And, tmp, mask_ff)
+                    let sh = if k == 0 { None } else { Some(self.lit_u32(k * 8)) };
+                    let a_k = match (k, sh) {
+                        (0, _) => self.emit_bin(BinaryOperator::And, a, mask_ff),
+                        (3, Some(sh)) => self.emit_bin(BinaryOperator::ShiftRight, a, sh),
+                        (_, Some(sh)) => {
+                            let tmp = self.emit_bin(BinaryOperator::ShiftRight, a, sh);
+                            self.emit_bin(BinaryOperator::And, tmp, mask_ff)
+                        }
+                        _ => unreachable!(),
                     };
-                    let b_k = if k == 0 {
-                        self.emit_bin(BinaryOperator::And, b, mask_ff)
-                    } else {
-                        let tmp = self.emit_bin(BinaryOperator::ShiftRight, b, sh);
-                        self.emit_bin(BinaryOperator::And, tmp, mask_ff)
+                    let b_k = match (k, sh) {
+                        (0, _) => self.emit_bin(BinaryOperator::And, b, mask_ff),
+                        (3, Some(sh)) => self.emit_bin(BinaryOperator::ShiftRight, b, sh),
+                        (_, Some(sh)) => {
+                            let tmp = self.emit_bin(BinaryOperator::ShiftRight, b, sh);
+                            self.emit_bin(BinaryOperator::And, tmp, mask_ff)
+                        }
+                        _ => unreachable!(),
                     };
                     let a_ge_b = self.emit_bin(BinaryOperator::GreaterEqual, a_k, b_k);
                     let ab = self.emit_bin(BinaryOperator::Subtract, a_k, b_k);
                     let ba = self.emit_bin(BinaryOperator::Subtract, b_k, a_k);
                     let diff = self.emit_select(a_ge_b, ab, ba);
-                    let term = if op == 0x165 {
-                        let b_zero = self.emit_bin(BinaryOperator::Equal, b_k, zero);
-                        self.emit_select(b_zero, zero, diff)
+                    let term = if let Some(z) = zero {
+                        let b_zero = self.emit_bin(BinaryOperator::Equal, b_k, z);
+                        self.emit_select(b_zero, z, diff)
                     } else {
                         diff
                     };
-                    acc = if k == 0 {
-                        term
-                    } else {
-                        self.emit_bin(BinaryOperator::Add, acc, term)
-                    };
+                    acc = Some(match acc {
+                        None => term,
+                        Some(prev) => self.emit_bin(BinaryOperator::Add, prev, term),
+                    });
                 }
+                let acc = acc.unwrap_or_else(|| self.lit_u32(0));
                 let sad = if op == 0x15B {
                     let sh16 = self.lit_u32(16);
                     self.emit_bin(BinaryOperator::ShiftLeft, acc, sh16)
@@ -2414,7 +2457,6 @@ impl IrEmitter {
             }
             // v_div_fixup_f32: IEEE-754 float division completion (src0 = pre-quotient, src1 = den, src2 = num)
             0x15F => {
-                let _q = self.read_src_f32(src0, literal, abs0, neg0);
                 let den = self.read_src_f32(src1, literal, abs1, neg1);
                 let num = self.read_src_f32(src2, literal, abs2, neg2);
                 let res = self.emit_bin(BinaryOperator::Divide, num, den);
@@ -2686,6 +2728,46 @@ impl IrEmitter {
                         folded |= byte_v << (k * 8);
                     }
                     self.lit_u32(folded)
+                } else if let Expression::Literal(Literal::U32(sel_word)) =
+                    self.func.expressions[s2]
+                {
+                    let b = [
+                        sel_word & 0xFF,
+                        (sel_word >> 8) & 0xFF,
+                        (sel_word >> 16) & 0xFF,
+                        (sel_word >> 24) & 0xFF,
+                    ];
+                    if b == [0, 1, 2, 3] {
+                        s1
+                    } else if b == [4, 5, 6, 7] {
+                        s0
+                    } else if b.iter().all(|&x| x >= 12) {
+                        let mut c = 0u32;
+                        for (k, &x) in b.iter().enumerate() {
+                            if x != 12 {
+                                c |= 0xFFu32 << (k * 8);
+                            }
+                        }
+                        self.lit_u32(c)
+                    } else if b[0] < 8 && b[1] == 12 && b[2] == 12 && b[3] == 12 {
+                        // Single zero-extended byte extract: `(word >> (lane * 8)) & 0xFFu`.
+                        let word = if (b[0] & 4) != 0 { s0 } else { s1 };
+                        let lane = b[0] & 3;
+                        let shifted = if lane == 0 {
+                            word
+                        } else {
+                            let sh = self.lit_u32(lane * 8);
+                            self.emit_bin(BinaryOperator::ShiftRight, word, sh)
+                        };
+                        if lane == 3 {
+                            shifted
+                        } else {
+                            let m = self.lit_u32(0xFF);
+                            self.emit_bin(BinaryOperator::And, shifted, m)
+                        }
+                    } else {
+                        self.call_pg6_byte_perm(s0, s1, s2)
+                    }
                 } else {
                     self.call_pg6_byte_perm(s0, s1, s2)
                 };
@@ -2834,12 +2916,18 @@ impl IrEmitter {
                         } else {
                             self.read_src_u32(src0, literal)
                         }
-                    } else if let Some(slots) = self.vgpr_lane_slots.get(&vsrc).cloned() {
+                    } else if let Some(slot_len) = self
+                        .vgpr_lane_slots
+                        .get(&vsrc)
+                        .map(Vec::len)
+                        .filter(|&len| len > 0)
+                    {
                         let mut acc = self.read_src_u32(src0, literal);
                         let raw_lane = self.read_src_u32(src1, literal);
                         let mask63 = self.lit_u32(63);
                         let lane_idx = self.emit_bin(BinaryOperator::And, raw_lane, mask63);
-                        for (slot_lane, slot_local) in slots {
+                        for i in 0..slot_len {
+                            let (slot_lane, slot_local) = self.vgpr_lane_slots[&vsrc][i];
                             let target = self.lit_u32(u32::from(slot_lane));
                             let is_match = self.emit_bin(BinaryOperator::Equal, lane_idx, target);
                             let slot_val = self.load_local(slot_local);
@@ -2930,8 +3018,8 @@ impl IrEmitter {
                     let lo_mask = self.emit_bin(BinaryOperator::Subtract, sh_bit, one);
                     self.emit_select(in_hi, all_ones, lo_mask)
                 } else {
-                    let hi_lane = self.emit_bin(BinaryOperator::Subtract, lane, c32);
-                    let sh = self.emit_bin(BinaryOperator::And, hi_lane, mask31);
+                    // `(lane - 32u) & 31u == lane & 31u` for all u32.
+                    let sh = self.emit_bin(BinaryOperator::And, lane, mask31);
                     let sh_bit = self.emit_bin(BinaryOperator::ShiftLeft, one, sh);
                     let hi_mask = self.emit_bin(BinaryOperator::Subtract, sh_bit, one);
                     self.emit_select(in_hi, hi_mask, zero)
@@ -3145,13 +3233,21 @@ impl IrEmitter {
         sel_hi: bool,
     ) -> (Handle<Expression>, Handle<Expression>) {
         let u = self.read_src_u32(src, literal);
-        let mask16 = self.lit_u32(0xFFFF);
-        let sh16 = self.lit_u32(16);
-        let lo_raw = self.emit_bin(BinaryOperator::And, u, mask16);
-        let hi_raw = self.emit_bin(BinaryOperator::ShiftRight, u, sh16);
+        let lo_raw = if !sel_lo || !sel_hi {
+            let mask16 = self.lit_u32(0xFFFF);
+            Some(self.emit_bin(BinaryOperator::And, u, mask16))
+        } else {
+            None
+        };
+        let hi_raw = if sel_lo || sel_hi {
+            let sh16 = self.lit_u32(16);
+            Some(self.emit_bin(BinaryOperator::ShiftRight, u, sh16))
+        } else {
+            None
+        };
         (
-            if sel_lo { hi_raw } else { lo_raw },
-            if sel_hi { hi_raw } else { lo_raw },
+            if sel_lo { hi_raw.unwrap() } else { lo_raw.unwrap() },
+            if sel_hi { hi_raw.unwrap() } else { lo_raw.unwrap() },
         )
     }
 
@@ -3165,12 +3261,20 @@ impl IrEmitter {
     ) -> (Handle<Expression>, Handle<Expression>) {
         let i = self.read_src_i32(src, literal);
         let sh16 = self.lit_u32(16);
-        let lo_shl = self.emit_bin(BinaryOperator::ShiftLeft, i, sh16);
-        let lo_raw = self.emit_bin(BinaryOperator::ShiftRight, lo_shl, sh16);
-        let hi_raw = self.emit_bin(BinaryOperator::ShiftRight, i, sh16);
+        let lo_raw = if !sel_lo || !sel_hi {
+            let lo_shl = self.emit_bin(BinaryOperator::ShiftLeft, i, sh16);
+            Some(self.emit_bin(BinaryOperator::ShiftRight, lo_shl, sh16))
+        } else {
+            None
+        };
+        let hi_raw = if sel_lo || sel_hi {
+            Some(self.emit_bin(BinaryOperator::ShiftRight, i, sh16))
+        } else {
+            None
+        };
         (
-            if sel_lo { hi_raw } else { lo_raw },
-            if sel_hi { hi_raw } else { lo_raw },
+            if sel_lo { hi_raw.unwrap() } else { lo_raw.unwrap() },
+            if sel_hi { hi_raw.unwrap() } else { lo_raw.unwrap() },
         )
     }
 
@@ -3230,8 +3334,7 @@ impl IrEmitter {
         let neg_ovf = self.emit_bin(BinaryOperator::LogicalAnd, ab_neg, sum_ge0);
 
         let max_i = self.lit_i32(i32::MAX);
-        let min_u = self.lit_u32(0x8000_0000);
-        let min_i = self.bitcast_u32_to_i32(min_u);
+        let min_i = self.lit_i32(i32::MIN);
         let clamped_neg = self.emit_select(neg_ovf, min_i, sum);
         self.emit_select(pos_ovf, max_i, clamped_neg)
     }
@@ -3247,30 +3350,30 @@ impl IrEmitter {
         let a_i = self.bitcast_u32_to_i32(a_u);
         let b_i = self.bitcast_u32_to_i32(b_u);
         let sh24 = self.lit_u32(24);
-        let mut dot = self.lit_i32(0);
+        let mut dot = None;
         for k in 0..4u32 {
             let lsh = 24 - k * 8;
-            let ak = if lsh == 0 {
-                self.emit_bin(BinaryOperator::ShiftRight, a_i, sh24)
+            let (ak, bk) = if lsh == 0 {
+                (
+                    self.emit_bin(BinaryOperator::ShiftRight, a_i, sh24),
+                    self.emit_bin(BinaryOperator::ShiftRight, b_i, sh24),
+                )
             } else {
                 let sh = self.lit_u32(lsh);
-                let tmp = self.emit_bin(BinaryOperator::ShiftLeft, a_i, sh);
-                self.emit_bin(BinaryOperator::ShiftRight, tmp, sh24)
-            };
-            let bk = if lsh == 0 {
-                self.emit_bin(BinaryOperator::ShiftRight, b_i, sh24)
-            } else {
-                let sh = self.lit_u32(lsh);
-                let tmp = self.emit_bin(BinaryOperator::ShiftLeft, b_i, sh);
-                self.emit_bin(BinaryOperator::ShiftRight, tmp, sh24)
+                let ta = self.emit_bin(BinaryOperator::ShiftLeft, a_i, sh);
+                let tb = self.emit_bin(BinaryOperator::ShiftLeft, b_i, sh);
+                (
+                    self.emit_bin(BinaryOperator::ShiftRight, ta, sh24),
+                    self.emit_bin(BinaryOperator::ShiftRight, tb, sh24),
+                )
             };
             let prod = self.emit_bin(BinaryOperator::Multiply, ak, bk);
-            dot = if k == 0 {
-                prod
-            } else {
-                self.emit_bin(BinaryOperator::Add, dot, prod)
-            };
+            dot = Some(match dot {
+                None => prod,
+                Some(prev) => self.emit_bin(BinaryOperator::Add, prev, prod),
+            });
         }
+        let dot = dot.unwrap_or_else(|| self.lit_i32(0));
         self.emit_add_sat_i32(dot, acc, clamp)
     }
 
@@ -3285,30 +3388,30 @@ impl IrEmitter {
         let a_i = self.bitcast_u32_to_i32(a_u);
         let b_i = self.bitcast_u32_to_i32(b_u);
         let sh28 = self.lit_u32(28);
-        let mut dot = self.lit_i32(0);
+        let mut dot = None;
         for k in 0..8u32 {
             let lsh = 28 - k * 4;
-            let ak = if lsh == 0 {
-                self.emit_bin(BinaryOperator::ShiftRight, a_i, sh28)
+            let (ak, bk) = if lsh == 0 {
+                (
+                    self.emit_bin(BinaryOperator::ShiftRight, a_i, sh28),
+                    self.emit_bin(BinaryOperator::ShiftRight, b_i, sh28),
+                )
             } else {
                 let sh = self.lit_u32(lsh);
-                let tmp = self.emit_bin(BinaryOperator::ShiftLeft, a_i, sh);
-                self.emit_bin(BinaryOperator::ShiftRight, tmp, sh28)
-            };
-            let bk = if lsh == 0 {
-                self.emit_bin(BinaryOperator::ShiftRight, b_i, sh28)
-            } else {
-                let sh = self.lit_u32(lsh);
-                let tmp = self.emit_bin(BinaryOperator::ShiftLeft, b_i, sh);
-                self.emit_bin(BinaryOperator::ShiftRight, tmp, sh28)
+                let ta = self.emit_bin(BinaryOperator::ShiftLeft, a_i, sh);
+                let tb = self.emit_bin(BinaryOperator::ShiftLeft, b_i, sh);
+                (
+                    self.emit_bin(BinaryOperator::ShiftRight, ta, sh28),
+                    self.emit_bin(BinaryOperator::ShiftRight, tb, sh28),
+                )
             };
             let prod = self.emit_bin(BinaryOperator::Multiply, ak, bk);
-            dot = if k == 0 {
-                prod
-            } else {
-                self.emit_bin(BinaryOperator::Add, dot, prod)
-            };
+            dot = Some(match dot {
+                None => prod,
+                Some(prev) => self.emit_bin(BinaryOperator::Add, prev, prod),
+            });
         }
+        let dot = dot.unwrap_or_else(|| self.lit_i32(0));
         self.emit_add_sat_i32(dot, acc, clamp)
     }
 
@@ -3733,28 +3836,35 @@ impl IrEmitter {
                 let b = self.read_src_u32(src1, literal);
                 let c = self.read_src_u32(src2, literal);
                 let mask_ff = self.lit_u32(0xFF);
-                let mut dot = self.lit_u32(0);
+                let mut dot = None;
                 for k in 0..4u32 {
-                    let sh = self.lit_u32(k * 8);
-                    let ak = if k == 0 {
-                        self.emit_bin(BinaryOperator::And, a, mask_ff)
-                    } else {
-                        let tmp = self.emit_bin(BinaryOperator::ShiftRight, a, sh);
-                        self.emit_bin(BinaryOperator::And, tmp, mask_ff)
-                    };
-                    let bk = if k == 0 {
-                        self.emit_bin(BinaryOperator::And, b, mask_ff)
-                    } else {
-                        let tmp = self.emit_bin(BinaryOperator::ShiftRight, b, sh);
-                        self.emit_bin(BinaryOperator::And, tmp, mask_ff)
+                    let sh = if k == 0 { None } else { Some(self.lit_u32(k * 8)) };
+                    let (ak, bk) = match (k, sh) {
+                        (0, _) => (
+                            self.emit_bin(BinaryOperator::And, a, mask_ff),
+                            self.emit_bin(BinaryOperator::And, b, mask_ff),
+                        ),
+                        (3, Some(sh)) => (
+                            self.emit_bin(BinaryOperator::ShiftRight, a, sh),
+                            self.emit_bin(BinaryOperator::ShiftRight, b, sh),
+                        ),
+                        (_, Some(sh)) => {
+                            let ta = self.emit_bin(BinaryOperator::ShiftRight, a, sh);
+                            let tb = self.emit_bin(BinaryOperator::ShiftRight, b, sh);
+                            (
+                                self.emit_bin(BinaryOperator::And, ta, mask_ff),
+                                self.emit_bin(BinaryOperator::And, tb, mask_ff),
+                            )
+                        }
+                        _ => unreachable!(),
                     };
                     let prod = self.emit_bin(BinaryOperator::Multiply, ak, bk);
-                    dot = if k == 0 {
-                        prod
-                    } else {
-                        self.emit_bin(BinaryOperator::Add, dot, prod)
-                    };
+                    dot = Some(match dot {
+                        None => prod,
+                        Some(prev) => self.emit_bin(BinaryOperator::Add, prev, prod),
+                    });
                 }
+                let dot = dot.unwrap_or_else(|| self.lit_u32(0));
                 let res = self.emit_add_sat_u32(dot, c, clamp);
                 self.store_vgpr_u32(vdst, res);
                 true
@@ -3774,28 +3884,35 @@ impl IrEmitter {
                 let b = self.read_src_u32(src1, literal);
                 let c = self.read_src_u32(src2, literal);
                 let mask_f = self.lit_u32(0xF);
-                let mut dot = self.lit_u32(0);
+                let mut dot = None;
                 for k in 0..8u32 {
-                    let sh = self.lit_u32(k * 4);
-                    let ak = if k == 0 {
-                        self.emit_bin(BinaryOperator::And, a, mask_f)
-                    } else {
-                        let tmp = self.emit_bin(BinaryOperator::ShiftRight, a, sh);
-                        self.emit_bin(BinaryOperator::And, tmp, mask_f)
-                    };
-                    let bk = if k == 0 {
-                        self.emit_bin(BinaryOperator::And, b, mask_f)
-                    } else {
-                        let tmp = self.emit_bin(BinaryOperator::ShiftRight, b, sh);
-                        self.emit_bin(BinaryOperator::And, tmp, mask_f)
+                    let sh = if k == 0 { None } else { Some(self.lit_u32(k * 4)) };
+                    let (ak, bk) = match (k, sh) {
+                        (0, _) => (
+                            self.emit_bin(BinaryOperator::And, a, mask_f),
+                            self.emit_bin(BinaryOperator::And, b, mask_f),
+                        ),
+                        (7, Some(sh)) => (
+                            self.emit_bin(BinaryOperator::ShiftRight, a, sh),
+                            self.emit_bin(BinaryOperator::ShiftRight, b, sh),
+                        ),
+                        (_, Some(sh)) => {
+                            let ta = self.emit_bin(BinaryOperator::ShiftRight, a, sh);
+                            let tb = self.emit_bin(BinaryOperator::ShiftRight, b, sh);
+                            (
+                                self.emit_bin(BinaryOperator::And, ta, mask_f),
+                                self.emit_bin(BinaryOperator::And, tb, mask_f),
+                            )
+                        }
+                        _ => unreachable!(),
                     };
                     let prod = self.emit_bin(BinaryOperator::Multiply, ak, bk);
-                    dot = if k == 0 {
-                        prod
-                    } else {
-                        self.emit_bin(BinaryOperator::Add, dot, prod)
-                    };
+                    dot = Some(match dot {
+                        None => prod,
+                        Some(prev) => self.emit_bin(BinaryOperator::Add, prev, prod),
+                    });
                 }
+                let dot = dot.unwrap_or_else(|| self.lit_u32(0));
                 let res = self.emit_add_sat_u32(dot, c, clamp);
                 self.store_vgpr_u32(vdst, res);
                 true

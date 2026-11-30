@@ -82,6 +82,14 @@
         : 0x10,
   });
 
+  const ENCODER_DESCRIPTOR = Object.freeze({
+    label: 'playgta6-splash-frame-bridge-encoder',
+  });
+  const PRESENT_OPTIONS_CLEAR = Object.freeze({ loadOp: LOAD_OP.CLEAR });
+  const PRESENT_OPTIONS_LOAD = Object.freeze({ loadOp: LOAD_OP.LOAD });
+  const RELEASE_KEEP_EXTERNAL_OPTS = Object.freeze({ closeExternalSource: false });
+  const EMPTY_OBJECT = Object.freeze({});
+
   // Original procedural color-bar palette (not derived from any copyrighted media).
   const DIAGNOSTIC_BARS = Object.freeze([
     Object.freeze([235, 235, 235]),
@@ -125,13 +133,19 @@
   }
 
   function normalizePixelFormat(format) {
-    if (typeof format === 'number') {
-      if (Object.prototype.hasOwnProperty.call(PIXEL_FORMAT_ID, format)) {
-        return PIXEL_FORMAT_ID[format];
-      }
-      throw new RangeError(`Unsupported pixel format "${format}"`);
-    }
     if (typeof format === 'string') {
+      if (
+        format === PIXEL_FORMAT.YUV420P ||
+        format === PIXEL_FORMAT.NV12 ||
+        format === PIXEL_FORMAT.RGBA8 ||
+        format === PIXEL_FORMAT.BGRA8 ||
+        format === PIXEL_FORMAT.YUVA420P
+      ) {
+        return format;
+      }
+      if (format === 'bgra8unorm') {
+        return PIXEL_FORMAT.BGRA8;
+      }
       const normalized = format.trim().toLowerCase();
       if (normalized === 'bgra8unorm') {
         return PIXEL_FORMAT.BGRA8;
@@ -145,6 +159,10 @@
       ) {
         return normalized;
       }
+    } else if (typeof format === 'number') {
+      if (Object.prototype.hasOwnProperty.call(PIXEL_FORMAT_ID, format)) {
+        return PIXEL_FORMAT_ID[format];
+      }
     }
     throw new RangeError(`Unsupported pixel format "${format}"`);
   }
@@ -154,6 +172,9 @@
       return null;
     }
     if (typeof colorSpace === 'string') {
+      if (colorSpace === COLOR_SPACE.BT709 || colorSpace === COLOR_SPACE.BT601) {
+        return colorSpace;
+      }
       const key = colorSpace.trim().toLowerCase();
       if (key === COLOR_SPACE.BT709 || key === '709' || key === 'rec709' || key === 'bt.709') {
         return COLOR_SPACE.BT709;
@@ -172,6 +193,9 @@
       return null;
     }
     if (typeof colorRange === 'string') {
+      if (colorRange === COLOR_RANGE.LIMITED || colorRange === COLOR_RANGE.FULL) {
+        return colorRange;
+      }
       const key = colorRange.trim().toLowerCase();
       if (key === COLOR_RANGE.LIMITED || key === 'tv' || key === 'studio' || key === 'mpeg') {
         return COLOR_RANGE.LIMITED;
@@ -190,6 +214,9 @@
       return null;
     }
     if (typeof chromaOrder === 'string') {
+      if (chromaOrder === CHROMA_ORDER.YUV || chromaOrder === CHROMA_ORDER.YVU) {
+        return chromaOrder;
+      }
       const key = chromaOrder.trim().toLowerCase();
       if (key === CHROMA_ORDER.YUV) {
         return CHROMA_ORDER.YUV;
@@ -208,6 +235,9 @@
       return null;
     }
     if (typeof loadOp === 'string') {
+      if (loadOp === LOAD_OP.CLEAR || loadOp === LOAD_OP.LOAD) {
+        return loadOp;
+      }
       const key = loadOp.trim().toLowerCase();
       if (key === LOAD_OP.CLEAR) {
         return LOAD_OP.CLEAR;
@@ -225,6 +255,9 @@
     if (typeof chromaOrder !== 'string') {
       return null;
     }
+    if (chromaOrder === CHROMA_ORDER.YUV || chromaOrder === CHROMA_ORDER.YVU) {
+      return chromaOrder;
+    }
     const token = chromaOrder.trim().toLowerCase();
     if (token === CHROMA_ORDER.YUV || token === CHROMA_ORDER.YVU) {
       return token;
@@ -235,6 +268,9 @@
   function sanitizeLoadOp(loadOp) {
     if (typeof loadOp !== 'string') {
       return null;
+    }
+    if (loadOp === LOAD_OP.CLEAR || loadOp === LOAD_OP.LOAD) {
+      return loadOp;
     }
     const token = loadOp.trim().toLowerCase();
     if (token === LOAD_OP.CLEAR || token === LOAD_OP.LOAD) {
@@ -300,34 +336,48 @@
     if (format === null || format === undefined) {
       return null;
     }
+    if (typeof format === 'string') {
+      if (
+        format === ALLOWED_FRAME_FORMATS.YUV420P ||
+        format === ALLOWED_FRAME_FORMATS.NV12 ||
+        format === ALLOWED_FRAME_FORMATS.RGBA8 ||
+        format === ALLOWED_FRAME_FORMATS.IMAGEBITMAP
+      ) {
+        return format;
+      }
+      if (format === PIXEL_FORMAT.YUVA420P) {
+        return ALLOWED_FRAME_FORMATS.YUV420P;
+      }
+      if (format === PIXEL_FORMAT.BGRA8) {
+        return ALLOWED_FRAME_FORMATS.RGBA8;
+      }
+      const token = format.trim().toLowerCase();
+      if (
+        token === 'rgba8' ||
+        token === 'rgba' ||
+        token === 'rgba8unorm' ||
+        token === 'bgra8' ||
+        token === 'bgra' ||
+        token === 'bgra8unorm'
+      ) {
+        return ALLOWED_FRAME_FORMATS.RGBA8;
+      }
+      if (token === 'yuv420p' || token === 'yuv420' || token === 'yuva420p' || token === 'yuva420') {
+        return ALLOWED_FRAME_FORMATS.YUV420P;
+      }
+      if (token === 'nv12') {
+        return ALLOWED_FRAME_FORMATS.NV12;
+      }
+      if (token === 'imagebitmap' || token === 'image_bitmap' || token === 'image-bitmap') {
+        return ALLOWED_FRAME_FORMATS.IMAGEBITMAP;
+      }
+      return null;
+    }
     if (typeof format === 'number') {
       if (format === 0) return ALLOWED_FRAME_FORMATS.RGBA8;
       if (format === 1 || format === 2) return ALLOWED_FRAME_FORMATS.YUV420P;
       if (format === 3) return ALLOWED_FRAME_FORMATS.NV12;
       return null;
-    }
-    if (typeof format !== 'string') {
-      return null;
-    }
-    const token = format.trim().toLowerCase();
-    if (
-      token === 'rgba8' ||
-      token === 'rgba' ||
-      token === 'rgba8unorm' ||
-      token === 'bgra8' ||
-      token === 'bgra' ||
-      token === 'bgra8unorm'
-    ) {
-      return ALLOWED_FRAME_FORMATS.RGBA8;
-    }
-    if (token === 'yuv420p' || token === 'yuv420' || token === 'yuva420p' || token === 'yuva420') {
-      return ALLOWED_FRAME_FORMATS.YUV420P;
-    }
-    if (token === 'nv12') {
-      return ALLOWED_FRAME_FORMATS.NV12;
-    }
-    if (token === 'imagebitmap' || token === 'image_bitmap' || token === 'image-bitmap') {
-      return ALLOWED_FRAME_FORMATS.IMAGEBITMAP;
     }
     return null;
   }
@@ -889,8 +939,69 @@
       this._destroyed = false;
       this._resourcesReleased = false;
       this._externalScratchTextures = [];
+      this._externalScratchMeta = { device: null, width: 0, height: 0 };
       this._retainedBitmaps = new Set();
       this._closedBitmaps = typeof WeakSet === 'function' ? new WeakSet() : new Set();
+
+      // Bounded object pools and pre-allocated scratch descriptors for zero-alloc steady-state frames.
+      this._poolCapacity = Math.max(4, this._maxQueueDepth + 2);
+      this._entryPool = [];
+      this._planesPool = [];
+      this._releaseScratch = { bitmapsClosed: 0, buffersReleased: 0 };
+      this._uploadStrideOptsScratch = { strideBytes: 0 };
+      this._uploadBgraDescScratch = {
+        format: PIXEL_FORMAT.BGRA8,
+        bgra: null,
+        width: 0,
+        height: 0,
+        strideBytes: undefined,
+      };
+      this._uploadRgbaDescScratch = {
+        format: PIXEL_FORMAT.RGBA8,
+        rgba: null,
+        width: 0,
+        height: 0,
+        strideBytes: undefined,
+      };
+      this._uploadNv12DescScratch = {
+        format: PIXEL_FORMAT.NV12,
+        y: null,
+        uv: null,
+        width: 0,
+        height: 0,
+        chromaOrder: null,
+        colorSpace: null,
+        colorRange: null,
+        yStride: undefined,
+        uvStride: undefined,
+      };
+      this._uploadYuvDescScratch = {
+        format: PIXEL_FORMAT.YUV420P,
+        y: null,
+        u: null,
+        v: null,
+        a: undefined,
+        width: 0,
+        height: 0,
+        chromaOrder: null,
+        colorSpace: null,
+        colorRange: null,
+        yStride: undefined,
+        uvStride: undefined,
+        uStride: undefined,
+        vStride: undefined,
+        aStride: undefined,
+      };
+      this._copyExtSourceScratch = { source: null };
+      this._copyExtDestScratch = { texture: null };
+      this._copyExtSizeScratch = { width: 0, height: 0, depthOrArrayLayers: 1 };
+      this._presentOptionsScratch = {
+        loadOp: LOAD_OP.CLEAR,
+        clearColor: undefined,
+        storeOp: undefined,
+        opacity: undefined,
+      };
+      this._submitBatchScratch = [null];
 
       if (opts.presenter) {
         if (
@@ -1092,7 +1203,13 @@
       return s;
     }
 
-    _configureLumaProbeOpts(overrideOpts, defaults) {
+    _configureLumaProbeOpts(
+      overrideOpts,
+      defaultBytesPerPixel = 4,
+      defaultStrideBytes = null,
+      defaultFormat = null,
+      defaultColorRange = null
+    ) {
       const p = this._lumaProbeOpts;
       p.minVisibleLuma =
         overrideOpts && overrideOpts.minVisibleLuma !== undefined
@@ -1117,20 +1234,12 @@
       p.strideBytes =
         overrideOpts && overrideOpts.strideBytes !== undefined
           ? overrideOpts.strideBytes
-          : defaults && defaults.strideBytes !== undefined
-            ? defaults.strideBytes
-            : null;
-      p.bytesPerPixel =
-        defaults && defaults.bytesPerPixel !== undefined ? defaults.bytesPerPixel : 4;
+          : defaultStrideBytes;
+      p.bytesPerPixel = defaultBytesPerPixel;
       p.format =
-        overrideOpts && overrideOpts.format !== undefined
-          ? overrideOpts.format
-          : defaults && defaults.format !== undefined
-            ? defaults.format
-            : null;
+        overrideOpts && overrideOpts.format !== undefined ? overrideOpts.format : defaultFormat;
       p.bgra = Boolean(overrideOpts && overrideOpts.bgra === true);
-      p.colorRange =
-        defaults && defaults.colorRange !== undefined ? defaults.colorRange : null;
+      p.colorRange = defaultColorRange;
       p.respectAlpha = Boolean(overrideOpts && overrideOpts.respectAlpha === true);
       p.earlyExit = false;
       p.out = this._lumaProbeScratch;
@@ -1176,16 +1285,20 @@
           result instanceof ArrayBuffer ||
           (typeof SharedArrayBuffer !== 'undefined' && result instanceof SharedArrayBuffer)
         ) {
-          const probeOpts = this._configureLumaProbeOpts(overrideOpts, null);
+          const probeOpts = this._configureLumaProbeOpts(overrideOpts, 4, null, null, null);
           hasVisibleNonBlackPixels(result, fallbackWidth, fallbackHeight, probeOpts);
           return scratch;
         }
         if (result.data !== undefined && result.data !== null) {
           const w = result.width !== undefined ? result.width : fallbackWidth;
           const h = result.height !== undefined ? result.height : fallbackHeight;
-          const probeOpts = this._configureLumaProbeOpts(overrideOpts, {
-            strideBytes: result.strideBytes !== undefined ? result.strideBytes : null,
-          });
+          const probeOpts = this._configureLumaProbeOpts(
+            overrideOpts,
+            4,
+            result.strideBytes !== undefined ? result.strideBytes : null,
+            null,
+            null
+          );
           hasVisibleNonBlackPixels(result.data, w, h, probeOpts);
           return scratch;
         }
@@ -1213,11 +1326,13 @@
         const rgba =
           (planes && (planes.bgra || planes.rgba)) || frame.bgra || frame.rgba || frame.data || null;
         if (rgba) {
-          const probeOpts = this._configureLumaProbeOpts(overrideOpts, {
-            bytesPerPixel: 4,
-            strideBytes: frame.strideBytes !== undefined ? frame.strideBytes : null,
-            format: isBgra ? 'bgra8' : 'rgba8',
-          });
+          const probeOpts = this._configureLumaProbeOpts(
+            overrideOpts,
+            4,
+            frame.strideBytes !== undefined ? frame.strideBytes : null,
+            isBgra ? 'bgra8' : 'rgba8',
+            null
+          );
           hasVisibleNonBlackPixels(rgba, w, h, probeOpts);
           return scratch;
         }
@@ -1233,11 +1348,13 @@
       ) {
         const yPlane = (planes && planes.y) || frame.yPlane || frame.y || null;
         if (yPlane) {
-          const probeOpts = this._configureLumaProbeOpts(overrideOpts, {
-            bytesPerPixel: 1,
-            strideBytes: frame.yStride !== undefined ? frame.yStride : null,
-            colorRange: frame.colorRange || this._colorRange,
-          });
+          const probeOpts = this._configureLumaProbeOpts(
+            overrideOpts,
+            1,
+            frame.yStride !== undefined ? frame.yStride : null,
+            null,
+            frame.colorRange || this._colorRange
+          );
           hasVisibleNonBlackPixels(yPlane, w, h, probeOpts);
           return scratch;
         }
@@ -1583,7 +1700,72 @@
       return closed;
     }
 
+    _acquirePlanesBag() {
+      if (this._planesPool.length > 0) {
+        return this._planesPool.pop();
+      }
+      return {
+        rgba: null,
+        bgra: null,
+        y: null,
+        u: null,
+        v: null,
+        uv: null,
+        a: null,
+      };
+    }
+
+    _acquireEntry() {
+      if (this._entryPool.length > 0) {
+        return this._entryPool.pop();
+      }
+      return {
+        source: null,
+        width: 0,
+        height: 0,
+        format: null,
+        telemetryFormat: null,
+        planes: null,
+        yStride: null,
+        uvStride: null,
+        uStride: null,
+        vStride: null,
+        aStride: null,
+        strideBytes: null,
+        timestampMs: null,
+        colorSpace: null,
+        colorRange: null,
+        chromaOrder: null,
+        loadOp: null,
+        zeroCopy: false,
+        frameIndex: 0,
+        image: null,
+        preferCopyExternal: false,
+        externalSource: null,
+      };
+    }
+
+    _clearUploadScratchRefs() {
+      this._uploadBgraDescScratch.bgra = null;
+      this._uploadRgbaDescScratch.rgba = null;
+      this._uploadNv12DescScratch.y = null;
+      this._uploadNv12DescScratch.uv = null;
+      this._uploadYuvDescScratch.y = null;
+      this._uploadYuvDescScratch.u = null;
+      this._uploadYuvDescScratch.v = null;
+      this._uploadYuvDescScratch.a = undefined;
+      this._copyExtSourceScratch.source = null;
+      this._copyExtDestScratch.texture = null;
+      this._presentOptionsScratch.clearColor = undefined;
+      this._presentOptionsScratch.storeOp = undefined;
+      this._presentOptionsScratch.opacity = undefined;
+      this._submitBatchScratch[0] = null;
+    }
+
     _destroyExternalScratchTextures() {
+      this._externalScratchMeta.device = null;
+      this._externalScratchMeta.width = 0;
+      this._externalScratchMeta.height = 0;
       if (this._externalScratchTextures.length === 0) {
         return 0;
       }
@@ -1605,9 +1787,12 @@
       return destroyed;
     }
 
-    _releaseEntryResources(entry, options = {}) {
+    _releaseEntryResources(entry, options = null, recycle = false) {
+      const result = this._releaseScratch;
+      result.bitmapsClosed = 0;
+      result.buffersReleased = 0;
       if (!entry || typeof entry !== 'object') {
-        return { bitmapsClosed: 0, buffersReleased: 0 };
+        return result;
       }
       const closeExternalSource =
         options && options.closeExternalSource !== undefined
@@ -1634,19 +1819,57 @@
         }
       }
 
-      if (entry.planes && typeof entry.planes === 'object') {
-        const keys = Object.keys(entry.planes);
-        for (let i = 0; i < keys.length; i += 1) {
-          const key = keys[i];
-          if (entry.planes[key] !== null && entry.planes[key] !== undefined) {
-            entry.planes[key] = null;
-            buffersReleased += 1;
-          }
+      const planes = entry.planes;
+      if (planes && typeof planes === 'object') {
+        if (planes.rgba !== null && planes.rgba !== undefined) {
+          planes.rgba = null;
+          buffersReleased += 1;
+        }
+        if (planes.bgra !== null && planes.bgra !== undefined) {
+          planes.bgra = null;
+          buffersReleased += 1;
+        }
+        if (planes.y !== null && planes.y !== undefined) {
+          planes.y = null;
+          buffersReleased += 1;
+        }
+        if (planes.u !== null && planes.u !== undefined) {
+          planes.u = null;
+          buffersReleased += 1;
+        }
+        if (planes.v !== null && planes.v !== undefined) {
+          planes.v = null;
+          buffersReleased += 1;
+        }
+        if (planes.uv !== null && planes.uv !== undefined) {
+          planes.uv = null;
+          buffersReleased += 1;
+        }
+        if (planes.a !== null && planes.a !== undefined) {
+          planes.a = null;
+          buffersReleased += 1;
         }
         entry.planes = null;
+        if (recycle && this._planesPool.length < this._poolCapacity) {
+          this._planesPool.push(planes);
+        }
       }
 
-      return { bitmapsClosed, buffersReleased };
+      if (recycle && this._entryPool.length < this._poolCapacity) {
+        entry.source = null;
+        entry.format = null;
+        entry.telemetryFormat = null;
+        entry.colorSpace = null;
+        entry.colorRange = null;
+        entry.chromaOrder = null;
+        entry.loadOp = null;
+        entry.preferCopyExternal = false;
+        this._entryPool.push(entry);
+      }
+
+      result.bitmapsClosed = bitmapsClosed;
+      result.buffersReleased = buffersReleased;
+      return result;
     }
 
     _releaseQueuedExternal(entry) {
@@ -1654,6 +1877,9 @@
     }
 
     _releaseSplashResourcesInternal() {
+      this._clearUploadScratchRefs();
+      this._entryPool.length = 0;
+      this._planesPool.length = 0;
       const hasPendingWork =
         this._queue.length > 0 ||
         this._retainedBitmaps.size > 0 ||
@@ -1676,7 +1902,7 @@
 
       while (this._queue.length > 0) {
         const entry = this._queue.shift();
-        const res = this._releaseEntryResources(entry);
+        const res = this._releaseEntryResources(entry, null, false);
         framesReleased += 1;
         bitmapsClosed += res.bitmapsClosed;
         buffersReleased += res.buffersReleased;
@@ -1771,6 +1997,10 @@
      * }} frame
      */
     pushRawFrame(frame) {
+      return this._pushRawFrameInternal(frame, null);
+    }
+
+    _pushRawFrameInternal(frame, forcedFormat) {
       this._assertNotDestroyed();
       if (!frame || typeof frame !== 'object') {
         throw new TypeError('pushRawFrame expects a frame descriptor object');
@@ -1779,7 +2009,7 @@
       const { width, height, timestampMs } = frame;
       assertPositiveInteger(width, 'width');
       assertPositiveInteger(height, 'height');
-      const format = normalizePixelFormat(frame.format);
+      const format = forcedFormat !== null ? forcedFormat : normalizePixelFormat(frame.format);
       const colorSpace = normalizeColorSpace(frame.colorSpace);
       const colorRange = normalizeColorRange(frame.colorRange);
       const explicitChromaOrder = normalizeChromaOrder(frame.chromaOrder);
@@ -1831,14 +2061,22 @@
             isBgra ? 'BGRA8 frames require planes.bgra or planes.rgba' : 'RGBA8 frames require planes.rgba'
           );
         }
-        ownedPlanes = isBgra
-          ? { bgra: acquirePlaneBytes(pixelInput, 'planes.bgra', zeroCopy) }
-          : { rgba: acquirePlaneBytes(pixelInput, 'planes.rgba', zeroCopy) };
+        const pixelBytes = acquirePlaneBytes(
+          pixelInput,
+          isBgra ? 'planes.bgra' : 'planes.rgba',
+          zeroCopy
+        );
         strideBytes = resolveOptionalStride(
           frame.strideBytes,
           planes && planes.strideBytes,
           'strideBytes'
         );
+        ownedPlanes = this._acquirePlanesBag();
+        if (isBgra) {
+          ownedPlanes.bgra = pixelBytes;
+        } else {
+          ownedPlanes.rgba = pixelBytes;
+        }
       } else if (format === PIXEL_FORMAT.NV12) {
         const yInput =
           planes && planes.y !== undefined
@@ -1859,12 +2097,13 @@
         if (yInput === undefined || yInput === null || uvInput === undefined || uvInput === null) {
           throw new TypeError('NV12 frames require yPlane/planes.y and uvPlane/planes.uv');
         }
-        ownedPlanes = {
-          y: acquirePlaneBytes(yInput, 'yPlane', zeroCopy),
-          uv: acquirePlaneBytes(uvInput, 'uvPlane', zeroCopy),
-        };
+        const yBytes = acquirePlaneBytes(yInput, 'yPlane', zeroCopy);
+        const uvBytes = acquirePlaneBytes(uvInput, 'uvPlane', zeroCopy);
         yStride = resolveOptionalStride(frame.yStride, planes && planes.yStride, 'yStride');
         uvStride = resolveOptionalStride(frame.uvStride, planes && planes.uvStride, 'uvStride');
+        ownedPlanes = this._acquirePlanesBag();
+        ownedPlanes.y = yBytes;
+        ownedPlanes.uv = uvBytes;
       } else {
         const yInput =
           planes && planes.y !== undefined
@@ -1938,11 +2177,10 @@
         ) {
           throw new TypeError('YUV frames require planes.y, planes.u, and planes.v');
         }
-        ownedPlanes = {
-          y: acquirePlaneBytes(yInput, 'planes.y', zeroCopy),
-          u: acquirePlaneBytes(uInput, 'planes.u', zeroCopy),
-          v: acquirePlaneBytes(vInput, 'planes.v', zeroCopy),
-        };
+        const yBytes = acquirePlaneBytes(yInput, 'planes.y', zeroCopy);
+        const uBytes = acquirePlaneBytes(uInput, 'planes.u', zeroCopy);
+        const vBytes = acquirePlaneBytes(vInput, 'planes.v', zeroCopy);
+        let aBytes = null;
         if (format === PIXEL_FORMAT.YUVA420P) {
           const aInput =
             planes && planes.a !== undefined
@@ -1955,7 +2193,7 @@
           if (aInput === undefined || aInput === null) {
             throw new TypeError('YUVA420P frames require planes.a');
           }
-          ownedPlanes.a = acquirePlaneBytes(aInput, 'planes.a', zeroCopy);
+          aBytes = acquirePlaneBytes(aInput, 'planes.a', zeroCopy);
           aStride = resolveOptionalStride(frame.aStride, planes && planes.aStride, 'aStride');
         }
         yStride = resolveOptionalStride(frame.yStride, planes && planes.yStride, 'yStride');
@@ -1980,31 +2218,41 @@
             vStride = chromaOrder === CHROMA_ORDER.YVU ? cbStride : crStride;
           }
         }
+        ownedPlanes = this._acquirePlanesBag();
+        ownedPlanes.y = yBytes;
+        ownedPlanes.u = uBytes;
+        ownedPlanes.v = vBytes;
+        if (aBytes !== null) {
+          ownedPlanes.a = aBytes;
+        }
       }
 
-      return this._enqueue({
-        source,
-        width,
-        height,
-        format,
-        telemetryFormat: sanitizeFrameFormat(format),
-        planes: ownedPlanes,
-        yStride,
-        uvStride,
-        uStride,
-        vStride,
-        aStride,
-        strideBytes,
-        timestampMs:
-          typeof timestampMs === 'number' && Number.isFinite(timestampMs) ? timestampMs : null,
-        colorSpace,
-        colorRange,
-        chromaOrder,
-        loadOp,
-        zeroCopy,
-        frameIndex,
-        image: null,
-      });
+      const entry = this._acquireEntry();
+      entry.source = source;
+      entry.width = width;
+      entry.height = height;
+      entry.format = format;
+      entry.telemetryFormat = sanitizeFrameFormat(format);
+      entry.planes = ownedPlanes;
+      entry.yStride = yStride;
+      entry.uvStride = uvStride;
+      entry.uStride = uStride;
+      entry.vStride = vStride;
+      entry.aStride = aStride;
+      entry.strideBytes = strideBytes;
+      entry.timestampMs =
+        typeof timestampMs === 'number' && Number.isFinite(timestampMs) ? timestampMs : null;
+      entry.colorSpace = colorSpace;
+      entry.colorRange = colorRange;
+      entry.chromaOrder = chromaOrder;
+      entry.loadOp = loadOp;
+      entry.zeroCopy = zeroCopy;
+      entry.frameIndex = frameIndex;
+      entry.image = null;
+      entry.preferCopyExternal = false;
+      entry.externalSource = null;
+
+      return this._enqueue(entry);
     }
 
     /**
@@ -2017,10 +2265,7 @@
       if (!frame || typeof frame !== 'object') {
         throw new TypeError('pushNv12Frame expects a frame descriptor object');
       }
-      return this.pushRawFrame({
-        ...frame,
-        format: PIXEL_FORMAT.NV12,
-      });
+      return this._pushRawFrameInternal(frame, PIXEL_FORMAT.NV12);
     }
 
     /**
@@ -2030,7 +2275,7 @@
      * @param {ImageBitmap|object} imageBitmap
      * @param {{ width?: number, height?: number, timestampMs?: number, frameIndex?: number }} [options]
      */
-    pushExternalImage(imageBitmap, options = {}) {
+    pushExternalImage(imageBitmap, options = EMPTY_OBJECT) {
       this._assertNotDestroyed();
       if (!imageBitmap || typeof imageBitmap !== 'object') {
         throw new TypeError('pushExternalImage expects an ImageBitmap-like object');
@@ -2079,30 +2324,31 @@
         options && (options.closeOnRelease === true || options.takeOwnership === true)
       );
       this._retainedBitmaps.add(imageBitmap);
-      const entry = {
-        source: SPLASH_FRAME_SOURCE.EXTERNAL,
-        width,
-        height,
-        format: PIXEL_FORMAT.RGBA8,
-        telemetryFormat: ALLOWED_FRAME_FORMATS.IMAGEBITMAP,
-        planes: extracted ? { rgba: extracted } : { rgba: null },
-        yStride: null,
-        uvStride: null,
-        uStride: null,
-        vStride: null,
-        aStride: null,
-        strideBytes: null,
-        timestampMs,
-        colorSpace: null,
-        colorRange: null,
-        chromaOrder: this._chromaOrder,
-        loadOp,
-        zeroCopy: false,
-        frameIndex,
-        image: extracted && !takeOwnership ? null : imageBitmap,
-        preferCopyExternal: true,
-        externalSource: imageBitmap,
-      };
+      const planesBag = this._acquirePlanesBag();
+      planesBag.rgba = extracted || null;
+      const entry = this._acquireEntry();
+      entry.source = SPLASH_FRAME_SOURCE.EXTERNAL;
+      entry.width = width;
+      entry.height = height;
+      entry.format = PIXEL_FORMAT.RGBA8;
+      entry.telemetryFormat = ALLOWED_FRAME_FORMATS.IMAGEBITMAP;
+      entry.planes = planesBag;
+      entry.yStride = null;
+      entry.uvStride = null;
+      entry.uStride = null;
+      entry.vStride = null;
+      entry.aStride = null;
+      entry.strideBytes = null;
+      entry.timestampMs = timestampMs;
+      entry.colorSpace = null;
+      entry.colorRange = null;
+      entry.chromaOrder = this._chromaOrder;
+      entry.loadOp = loadOp;
+      entry.zeroCopy = false;
+      entry.frameIndex = frameIndex;
+      entry.image = extracted && !takeOwnership ? null : imageBitmap;
+      entry.preferCopyExternal = true;
+      entry.externalSource = imageBitmap;
 
       return this._enqueue(entry);
     }
@@ -2188,25 +2434,50 @@
         return false;
       }
 
-      // Release prior external scratch textures before allocating a replacement.
-      this._destroyExternalScratchTextures();
+      const meta = this._externalScratchMeta;
+      let texture = null;
+      if (
+        this._externalScratchTextures.length === 1 &&
+        meta.device === device &&
+        meta.width === frame.width &&
+        meta.height === frame.height &&
+        this._externalScratchTextures[0]
+      ) {
+        texture = this._externalScratchTextures[0];
+      } else {
+        // Release prior external scratch textures before allocating a replacement.
+        this._destroyExternalScratchTextures();
+        texture = device.createTexture({
+          label: `playgta6-splash-external-${frame.frameIndex}`,
+          size: { width: frame.width, height: frame.height, depthOrArrayLayers: 1 },
+          format: 'rgba8unorm',
+          usage:
+            TEXTURE_USAGE.COPY_DST |
+            TEXTURE_USAGE.TEXTURE_BINDING |
+            TEXTURE_USAGE.RENDER_ATTACHMENT,
+        });
+        this._externalScratchTextures.push(texture);
+        meta.device = device;
+        meta.width = frame.width;
+        meta.height = frame.height;
+      }
 
-      const texture = device.createTexture({
-        label: `playgta6-splash-external-${frame.frameIndex}`,
-        size: { width: frame.width, height: frame.height, depthOrArrayLayers: 1 },
-        format: 'rgba8unorm',
-        usage:
-          TEXTURE_USAGE.COPY_DST |
-          TEXTURE_USAGE.TEXTURE_BINDING |
-          TEXTURE_USAGE.RENDER_ATTACHMENT,
-      });
-      device.queue.copyExternalImageToTexture(
-        { source: frame.externalSource },
-        { texture },
-        { width: frame.width, height: frame.height, depthOrArrayLayers: 1 }
-      );
+      this._copyExtSourceScratch.source = frame.externalSource;
+      this._copyExtDestScratch.texture = texture;
+      this._copyExtSizeScratch.width = frame.width;
+      this._copyExtSizeScratch.height = frame.height;
+      this._copyExtSizeScratch.depthOrArrayLayers = 1;
+      try {
+        device.queue.copyExternalImageToTexture(
+          this._copyExtSourceScratch,
+          this._copyExtDestScratch,
+          this._copyExtSizeScratch
+        );
+      } finally {
+        this._copyExtSourceScratch.source = null;
+        this._copyExtDestScratch.texture = null;
+      }
       this._resourcesReleased = false;
-      this._externalScratchTextures.push(texture);
       return texture;
     }
 
@@ -2215,22 +2486,26 @@
         const bgra = frame.planes && (frame.planes.bgra || frame.planes.rgba);
         if (typeof presenter.uploadBgraFrame === 'function') {
           if (frame.strideBytes !== null && frame.strideBytes !== undefined) {
-            return presenter.uploadBgraFrame(bgra, frame.width, frame.height, {
-              strideBytes: frame.strideBytes,
-            });
+            this._uploadStrideOptsScratch.strideBytes = frame.strideBytes;
+            return presenter.uploadBgraFrame(
+              bgra,
+              frame.width,
+              frame.height,
+              this._uploadStrideOptsScratch
+            );
           }
           return presenter.uploadBgraFrame(bgra, frame.width, frame.height);
         }
         if (typeof presenter.uploadFrame === 'function') {
-          const bgraDesc = {
-            format: PIXEL_FORMAT.BGRA8,
-            bgra,
-            width: frame.width,
-            height: frame.height,
-          };
-          if (frame.strideBytes !== null && frame.strideBytes !== undefined) {
-            bgraDesc.strideBytes = frame.strideBytes;
-          }
+          const bgraDesc = this._uploadBgraDescScratch;
+          bgraDesc.format = PIXEL_FORMAT.BGRA8;
+          bgraDesc.bgra = bgra;
+          bgraDesc.width = frame.width;
+          bgraDesc.height = frame.height;
+          bgraDesc.strideBytes =
+            frame.strideBytes !== null && frame.strideBytes !== undefined
+              ? frame.strideBytes
+              : undefined;
           return presenter.uploadFrame(bgraDesc);
         }
         throw new TypeError('presenter does not support BGRA8 uploads');
@@ -2257,44 +2532,45 @@
         }
         if (typeof presenter.uploadRgbaFrame === 'function') {
           if (frame.strideBytes !== null && frame.strideBytes !== undefined) {
-            return presenter.uploadRgbaFrame(rgba, frame.width, frame.height, {
-              strideBytes: frame.strideBytes,
-            });
+            this._uploadStrideOptsScratch.strideBytes = frame.strideBytes;
+            return presenter.uploadRgbaFrame(
+              rgba,
+              frame.width,
+              frame.height,
+              this._uploadStrideOptsScratch
+            );
           }
           return presenter.uploadRgbaFrame(rgba, frame.width, frame.height);
         }
         if (typeof presenter.uploadFrame === 'function') {
-          const rgbaDesc = {
-            format: PIXEL_FORMAT.RGBA8,
-            rgba,
-            width: frame.width,
-            height: frame.height,
-          };
-          if (frame.strideBytes !== null && frame.strideBytes !== undefined) {
-            rgbaDesc.strideBytes = frame.strideBytes;
-          }
+          const rgbaDesc = this._uploadRgbaDescScratch;
+          rgbaDesc.format = PIXEL_FORMAT.RGBA8;
+          rgbaDesc.rgba = rgba;
+          rgbaDesc.width = frame.width;
+          rgbaDesc.height = frame.height;
+          rgbaDesc.strideBytes =
+            frame.strideBytes !== null && frame.strideBytes !== undefined
+              ? frame.strideBytes
+              : undefined;
           return presenter.uploadFrame(rgbaDesc);
         }
         throw new TypeError('presenter does not support RGBA8 uploads');
       }
 
       if (frame.format === PIXEL_FORMAT.NV12) {
-        const nv12 = {
-          format: PIXEL_FORMAT.NV12,
-          y: frame.planes.y,
-          uv: frame.planes.uv,
-          width: frame.width,
-          height: frame.height,
-          chromaOrder: frame.chromaOrder || this._chromaOrder,
-          colorSpace: frame.colorSpace || this._colorSpace,
-          colorRange: frame.colorRange || this._colorRange,
-        };
-        if (frame.yStride !== null && frame.yStride !== undefined) {
-          nv12.yStride = frame.yStride;
-        }
-        if (frame.uvStride !== null && frame.uvStride !== undefined) {
-          nv12.uvStride = frame.uvStride;
-        }
+        const nv12 = this._uploadNv12DescScratch;
+        nv12.format = PIXEL_FORMAT.NV12;
+        nv12.y = frame.planes.y;
+        nv12.uv = frame.planes.uv;
+        nv12.width = frame.width;
+        nv12.height = frame.height;
+        nv12.chromaOrder = frame.chromaOrder || this._chromaOrder;
+        nv12.colorSpace = frame.colorSpace || this._colorSpace;
+        nv12.colorRange = frame.colorRange || this._colorRange;
+        nv12.yStride =
+          frame.yStride !== null && frame.yStride !== undefined ? frame.yStride : undefined;
+        nv12.uvStride =
+          frame.uvStride !== null && frame.uvStride !== undefined ? frame.uvStride : undefined;
         if (typeof presenter.uploadNv12Frame === 'function') {
           return presenter.uploadNv12Frame(nv12);
         }
@@ -2306,35 +2582,27 @@
         );
       }
 
-      const yuv = {
-        format: frame.format,
-        y: frame.planes.y,
-        u: frame.planes.u,
-        v: frame.planes.v,
-        width: frame.width,
-        height: frame.height,
-        chromaOrder: frame.chromaOrder || this._chromaOrder,
-        colorSpace: frame.colorSpace || this._colorSpace,
-        colorRange: frame.colorRange || this._colorRange,
-      };
-      if (frame.format === PIXEL_FORMAT.YUVA420P) {
-        yuv.a = frame.planes.a;
-      }
-      if (frame.yStride !== null && frame.yStride !== undefined) {
-        yuv.yStride = frame.yStride;
-      }
-      if (frame.uvStride !== null && frame.uvStride !== undefined) {
-        yuv.uvStride = frame.uvStride;
-      }
-      if (frame.uStride !== null && frame.uStride !== undefined) {
-        yuv.uStride = frame.uStride;
-      }
-      if (frame.vStride !== null && frame.vStride !== undefined) {
-        yuv.vStride = frame.vStride;
-      }
-      if (frame.aStride !== null && frame.aStride !== undefined) {
-        yuv.aStride = frame.aStride;
-      }
+      const yuv = this._uploadYuvDescScratch;
+      yuv.format = frame.format;
+      yuv.y = frame.planes.y;
+      yuv.u = frame.planes.u;
+      yuv.v = frame.planes.v;
+      yuv.a = frame.format === PIXEL_FORMAT.YUVA420P ? frame.planes.a : undefined;
+      yuv.width = frame.width;
+      yuv.height = frame.height;
+      yuv.chromaOrder = frame.chromaOrder || this._chromaOrder;
+      yuv.colorSpace = frame.colorSpace || this._colorSpace;
+      yuv.colorRange = frame.colorRange || this._colorRange;
+      yuv.yStride =
+        frame.yStride !== null && frame.yStride !== undefined ? frame.yStride : undefined;
+      yuv.uvStride =
+        frame.uvStride !== null && frame.uvStride !== undefined ? frame.uvStride : undefined;
+      yuv.uStride =
+        frame.uStride !== null && frame.uStride !== undefined ? frame.uStride : undefined;
+      yuv.vStride =
+        frame.vStride !== null && frame.vStride !== undefined ? frame.vStride : undefined;
+      yuv.aStride =
+        frame.aStride !== null && frame.aStride !== undefined ? frame.aStride : undefined;
       if (typeof presenter.uploadYuv420Frame === 'function') {
         return presenter.uploadYuv420Frame(yuv);
       }
@@ -2464,6 +2732,18 @@
           ? Boolean(opts.requireNonBlackPixels)
           : this._requireNonBlackPixels || hasExplicitProbe;
 
+      const frameIndex = frame.frameIndex;
+      const frameWidth = frame.width;
+      const frameHeight = frame.height;
+      const frameSource = frame.source;
+      const frameColorSpace = frame.colorSpace;
+      const frameColorRange = frame.colorRange;
+      const frameZeroCopy = Boolean(frame.zeroCopy);
+      const frameTimestampMs =
+        frame.timestampMs !== null && frame.timestampMs !== undefined
+          ? frame.timestampMs
+          : timestamp;
+
       let uploadResult;
       let presentResult;
       let sanitizedFormat;
@@ -2485,42 +2765,42 @@
         }
 
         uploadResult = this._uploadFrame(presenter, device, frame);
-        this._lastSource = frame.source;
+        this._lastSource = frameSource;
         sanitizedFormat = sanitizeFrameFormat(frame.telemetryFormat || frame.format);
         this._lastFrameFormat = sanitizedFormat;
         this._lastChromaOrder = effectiveChromaOrder;
         this._lastLoadOp = effectiveLoadOp;
-        this._lastFrameWidth = frame.width;
-        this._lastFrameHeight = frame.height;
+        this._lastFrameWidth = frameWidth;
+        this._lastFrameHeight = frameHeight;
         if (frame.format === PIXEL_FORMAT.NV12) {
           this._nv12FramesForwarded += 1;
         }
         if (effectiveChromaOrder === CHROMA_ORDER.YVU) {
           this._yvuFramesForwarded += 1;
         }
-        if (frame.zeroCopy) {
+        if (frameZeroCopy) {
           this._zeroCopyFramesForwarded += 1;
         }
 
         if (typeof device.createCommandEncoder !== 'function') {
           throw new TypeError('renderFrame requires device.createCommandEncoder()');
         }
-        const encoder = device.createCommandEncoder({
-          label: 'playgta6-splash-frame-bridge-encoder',
-        });
-        const presentOptions = {
-          loadOp: effectiveLoadOp,
-        };
-        if (opts) {
-          if (opts.clearColor !== undefined) {
-            presentOptions.clearColor = opts.clearColor;
-          }
-          if (opts.storeOp !== undefined) {
-            presentOptions.storeOp = opts.storeOp;
-          }
-          if (opts.opacity !== undefined) {
-            presentOptions.opacity = opts.opacity;
-          }
+        const encoder = device.createCommandEncoder(ENCODER_DESCRIPTOR);
+        let presentOptions;
+        if (
+          opts &&
+          (opts.clearColor !== undefined ||
+            opts.storeOp !== undefined ||
+            opts.opacity !== undefined)
+        ) {
+          presentOptions = this._presentOptionsScratch;
+          presentOptions.loadOp = effectiveLoadOp;
+          presentOptions.clearColor = opts.clearColor;
+          presentOptions.storeOp = opts.storeOp;
+          presentOptions.opacity = opts.opacity;
+        } else {
+          presentOptions =
+            effectiveLoadOp === LOAD_OP.LOAD ? PRESENT_OPTIONS_LOAD : PRESENT_OPTIONS_CLEAR;
         }
         presentResult = presenter.presentFrame(
           encoder,
@@ -2533,7 +2813,12 @@
         if (device.queue && typeof device.queue.submit === 'function') {
           const commandBuffer =
             encoder && typeof encoder.finish === 'function' ? encoder.finish() : encoder;
-          device.queue.submit([commandBuffer]);
+          this._submitBatchScratch[0] = commandBuffer;
+          try {
+            device.queue.submit(this._submitBatchScratch);
+          } finally {
+            this._submitBatchScratch[0] = null;
+          }
         }
 
         this._framesPresented += 1;
@@ -2545,7 +2830,7 @@
           this._framesBeforeFirstPresent += 1;
         }
       } finally {
-        this._releaseEntryResources(frame, { closeExternalSource: false });
+        this._releaseEntryResources(frame, RELEASE_KEEP_EXTERNAL_OPTS, true);
       }
 
       const resolvedChromaOrder =
@@ -2557,79 +2842,97 @@
         sanitizeLoadOp(effectiveLoadOp) ||
         (presentResult && sanitizeLoadOp(presentResult.loadOp)) ||
         LOAD_OP.CLEAR;
-
-      const presentInfo = {
-        frameIndex: frame.frameIndex,
-        width: frame.width,
-        height: frame.height,
-        source: frame.source,
-        format: sanitizedFormat,
-        colorSpace:
-          frame.colorSpace || (presentResult && presentResult.colorSpace) || null,
-        colorRange:
-          frame.colorRange || (presentResult && presentResult.colorRange) || null,
-        chromaOrder: resolvedChromaOrder,
-        loadOp: resolvedLoadOp,
-        zeroCopy: Boolean(frame.zeroCopy),
-        timestampMs:
-          frame.timestampMs !== null && frame.timestampMs !== undefined
-            ? frame.timestampMs
-            : timestamp,
-      };
-
-      if (!this._firstPresentSent) {
-        this._firstPresentSent = true;
-        if (typeof this._onFirstPresent === 'function') {
-          this._onFirstPresent(presentInfo);
-        }
-      }
+      const resolvedColorSpace =
+        frameColorSpace || (presentResult && presentResult.colorSpace) || null;
+      const resolvedColorRange =
+        frameColorRange || (presentResult && presentResult.colorRange) || null;
 
       let firstVisibleFrameEmitted = false;
       let suppressedBlackFrame = false;
-      if (!this._firstVisibleFrameSent) {
-        if (probeChecked && !frameVisible) {
-          this._suppressedBlackFrames += 1;
-          suppressedBlackFrame = true;
-        } else {
-          this._firstVisibleFrameSent = true;
-          firstVisibleFrameEmitted = true;
-          if (typeof this._onFirstVisibleFrame === 'function') {
-            this._onFirstVisibleFrame({
-              type: 'first-visible-frame',
-              ...presentInfo,
-              firstVisibleFrame: true,
-              suppressedBlackFrames: sanitizeCounter(this._suppressedBlackFrames),
-              lastSampledMaxLuma: sanitizeLuma(this._lastSampledMaxLuma),
-              sampledMaxLuma,
-              visiblePixels: sampledVisiblePixels,
-              sampledPixels: sampledTotalPixels,
-            });
+
+      if (!this._firstPresentSent || !this._firstVisibleFrameSent) {
+        let presentInfo = null;
+        const getPresentInfo = () => {
+          if (presentInfo === null) {
+            presentInfo = {
+              frameIndex,
+              width: frameWidth,
+              height: frameHeight,
+              source: frameSource,
+              format: sanitizedFormat,
+              colorSpace: resolvedColorSpace,
+              colorRange: resolvedColorRange,
+              chromaOrder: resolvedChromaOrder,
+              loadOp: resolvedLoadOp,
+              zeroCopy: frameZeroCopy,
+              timestampMs: frameTimestampMs,
+            };
+          }
+          return presentInfo;
+        };
+
+        if (!this._firstPresentSent) {
+          this._firstPresentSent = true;
+          if (typeof this._onFirstPresent === 'function') {
+            this._onFirstPresent(getPresentInfo());
+          }
+        }
+
+        if (!this._firstVisibleFrameSent) {
+          if (probeChecked && !frameVisible) {
+            this._suppressedBlackFrames += 1;
+            suppressedBlackFrame = true;
+          } else {
+            this._firstVisibleFrameSent = true;
+            firstVisibleFrameEmitted = true;
+            if (typeof this._onFirstVisibleFrame === 'function') {
+              this._onFirstVisibleFrame({
+                type: 'first-visible-frame',
+                ...getPresentInfo(),
+                firstVisibleFrame: true,
+                suppressedBlackFrames: sanitizeCounter(this._suppressedBlackFrames),
+                lastSampledMaxLuma: sanitizeLuma(this._lastSampledMaxLuma),
+                sampledMaxLuma,
+                visiblePixels: sampledVisiblePixels,
+                sampledPixels: sampledTotalPixels,
+              });
+            }
           }
         }
       }
 
-      return {
-        presented: Boolean(presentResult && presentResult.presented),
-        reason: 'ok',
-        ...presentInfo,
-        viewport: presentResult ? presentResult.viewport : null,
-        queueDepth: this._queue.length,
-        framesPresented: this._framesPresented,
-        framesBridged: this._framesBridged,
-        bitmapsClosed: this._bitmapsClosed,
-        framesBeforeFirstPresent: this._framesBeforeFirstPresent,
-        nv12FramesForwarded: this._nv12FramesForwarded,
-        yvuFramesForwarded: this._yvuFramesForwarded,
-        underlayLoadFramesPresented: this._underlayLoadFramesPresented,
-        zeroCopyFramesForwarded: this._zeroCopyFramesForwarded,
-        firstPresentSent: this._firstPresentSent,
-        firstVisibleFrame: this._firstVisibleFrameSent,
-        firstVisibleFrameEmitted,
-        firstVisibleFrameSent: this._firstVisibleFrameSent,
-        suppressedBlackFrame,
-        suppressedBlackFrames: sanitizeCounter(this._suppressedBlackFrames),
-        lastSampledMaxLuma: sanitizeLuma(this._lastSampledMaxLuma),
-      };
+      const out = opts && opts.out && typeof opts.out === 'object' ? opts.out : {};
+      out.presented = Boolean(presentResult && presentResult.presented);
+      out.reason = 'ok';
+      out.frameIndex = frameIndex;
+      out.width = frameWidth;
+      out.height = frameHeight;
+      out.source = frameSource;
+      out.format = sanitizedFormat;
+      out.colorSpace = resolvedColorSpace;
+      out.colorRange = resolvedColorRange;
+      out.chromaOrder = resolvedChromaOrder;
+      out.loadOp = resolvedLoadOp;
+      out.zeroCopy = frameZeroCopy;
+      out.timestampMs = frameTimestampMs;
+      out.viewport = presentResult ? presentResult.viewport : null;
+      out.queueDepth = this._queue.length;
+      out.framesPresented = this._framesPresented;
+      out.framesBridged = this._framesBridged;
+      out.bitmapsClosed = this._bitmapsClosed;
+      out.framesBeforeFirstPresent = this._framesBeforeFirstPresent;
+      out.nv12FramesForwarded = this._nv12FramesForwarded;
+      out.yvuFramesForwarded = this._yvuFramesForwarded;
+      out.underlayLoadFramesPresented = this._underlayLoadFramesPresented;
+      out.zeroCopyFramesForwarded = this._zeroCopyFramesForwarded;
+      out.firstPresentSent = this._firstPresentSent;
+      out.firstVisibleFrame = this._firstVisibleFrameSent;
+      out.firstVisibleFrameEmitted = firstVisibleFrameEmitted;
+      out.firstVisibleFrameSent = this._firstVisibleFrameSent;
+      out.suppressedBlackFrame = suppressedBlackFrame;
+      out.suppressedBlackFrames = sanitizeCounter(this._suppressedBlackFrames);
+      out.lastSampledMaxLuma = sanitizeLuma(this._lastSampledMaxLuma);
+      return out;
     }
 
     /**
@@ -2758,10 +3061,13 @@
     reset() {
       this._assertNotDestroyed();
       while (this._queue.length > 0) {
-        this._releaseEntryResources(this._queue.shift());
+        this._releaseEntryResources(this._queue.shift(), null, false);
       }
       this._closeRemainingRetainedBitmaps();
       this._destroyExternalScratchTextures();
+      this._clearUploadScratchRefs();
+      this._entryPool.length = 0;
+      this._planesPool.length = 0;
 
       this._framesPresented = 0;
       this._framesBridged = 0;

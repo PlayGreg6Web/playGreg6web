@@ -115,6 +115,27 @@ pub fn summary_targets(f: &Function) -> BTreeSet<u64> {
     out
 }
 
+/// Sorted unique addresses whose [`FlagSummaries`] entries the lifter may read for `f`
+/// (flat `Vec` version of [`summary_targets`] for [`function_key`]).
+fn summary_targets_sorted(f: &Function) -> Vec<u64> {
+    let mut out = Vec::with_capacity(1 + f.callees.len() + f.blocks.len() * 2);
+    out.push(f.entry);
+    out.extend(f.callees.iter().copied());
+    for block in f.blocks.values() {
+        for call in &block.calls {
+            if let CallTarget::Direct(t) = call.target {
+                out.push(t);
+            }
+        }
+        out.extend(block.successors.iter().filter_map(|e| e.target()));
+    }
+    if out.len() > 1 {
+        out.sort_unstable();
+        out.dedup();
+    }
+    out
+}
+
 /// Every [`FlagSummaries`] field the lifter reads is hashed (flag and state, touched, written and
 /// live-in); add any new summary field here too.
 /// Cache key of one function's lifted code apart from the lifter version and the shard context
@@ -122,7 +143,7 @@ pub fn summary_targets(f: &Function) -> BTreeSet<u64> {
 pub fn function_key(f: &Function, summaries: &FlagSummaries) -> u128 {
     let mut h = Fnv128::new();
     let _ = write!(h, "{f:?}");
-    for t in summary_targets(f) {
+    for t in summary_targets_sorted(f) {
         let _ = write!(
             h,
             "\n{t:x} {:?} {:?} {:?} {:?} {:?} {:?}",
@@ -242,7 +263,12 @@ impl CachedShard {
 
     fn parse(text: &str) -> Option<Self> {
         let mut lines = text.lines();
-        if lines.next()? != format!("playgta6-shard-lift-meta {SHARD_CACHE_VERSION}") {
+        let version: u32 = lines
+            .next()?
+            .strip_prefix("playgta6-shard-lift-meta ")?
+            .parse()
+            .ok()?;
+        if version != SHARD_CACHE_VERSION {
             return None;
         }
         let size = lines.next()?.strip_prefix("size ")?.parse().ok()?;

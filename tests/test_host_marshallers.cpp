@@ -6,9 +6,12 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "abi/playgta6_abi.h"
+#include "guest/streaming_drain_probe.h"
+#include "os/crt_guest.h"
 #include "os/guest_heap.h"
 #include "os/host_marshallers.h"
 #include "os/os_shim.h"
@@ -71,6 +74,23 @@ void test_inet_ntoa() {
     // Only ecx is the argument: garbage in the upper half of rcx is ignored.
     p = inet_ntoa_call(heap, 0xDEADBEEF0100007Full);
     CHECK(std::strcmp(reinterpret_cast<const char*>(heap.to_host(p)), "127.0.0.1") == 0);
+    // Boundary digit widths: 1-digit (9), 2-digit (10, 99), 3-digit (100, 199, 200, 255).
+    p = inet_ntoa_call(heap, 0xC8640A09u);  // 9.10.100.200
+    CHECK(std::strcmp(reinterpret_cast<const char*>(heap.to_host(p)), "9.10.100.200") == 0);
+    p = inet_ntoa_call(heap, 0xFFC76300u);  // 0.99.199.255
+    CHECK(std::strcmp(reinterpret_cast<const char*>(heap.to_host(p)), "0.99.199.255") == 0);
+    // Separate thread gets its own per-thread guest buffer.
+    uint64_t other_ptr = 0;
+    std::string other_text;
+    std::thread worker([&]() {
+        other_ptr = inet_ntoa_call(heap, 0x08080404u);
+        if (other_ptr != 0) {
+            other_text = reinterpret_cast<const char*>(heap.to_host(other_ptr));
+        }
+    });
+    worker.join();
+    CHECK(other_ptr != 0 && other_ptr != p && other_text == "4.4.8.8");
+    CHECK(std::strcmp(reinterpret_cast<const char*>(heap.to_host(p)), "0.99.199.255") == 0);
 }
 
 // HCTraceImplMessage(area, level, format, ...) with variadic slots 0 = r9, then the stack.
@@ -146,6 +166,105 @@ void test_trace() {
     const std::string longtext(kHcTraceMaxFormat + 100, 'x');
     const std::string cut = trace(heap, {area, 1, put_str(heap, longtext.c_str()), {}});
     CHECK(cut.size() < kHcTraceMaxMessage + 64 && cut.find("...") != std::string::npos);
+
+    // Exact kHcTraceMaxMessage boundary: no truncation at limit, truncated with "..." at limit + 1.
+    const std::string exact_limit(kHcTraceMaxMessage, 'a');
+    const std::string exact_out = trace(heap, {area, 0, put_str(heap, exact_limit.c_str()), {}});
+    CHECK(exact_out == "libHttpClient [HTTPCLIENT] Off: " + exact_limit);
+    const std::string over_limit(kHcTraceMaxMessage + 1, 'b');
+    const std::string over_out = trace(heap, {area, 3, put_str(heap, over_limit.c_str()), {}});
+    CHECK(over_out == "libHttpClient [HTTPCLIENT] Important: " + std::string(kHcTraceMaxMessage, 'b') + "...");
+
+    // Plain format (no '%') with CRLF stripping and empty string.
+    CHECK(trace(heap, {area, 1, put_str(heap, "plain\r\n\n"), {}}) ==
+          "libHttpClient [HTTPCLIENT] Error: plain");
+    CHECK(trace(heap, {area, 1, put_str(heap, ""), {}}) == "libHttpClient [HTTPCLIENT] Error: ");
+
+    // Area name with control characters and exact 64-char name.
+    const uint64_t ctrl_name = put_str(heap, "A\x01\t\x7f" "B");
+    const uint64_t ctrl_area = put(heap, &ctrl_name, sizeof(ctrl_name));
+    CHECK(trace(heap, {ctrl_area, 1, put_str(heap, "ok"), {}}) == "libHttpClient [A???B] Error: ok");
+
+    // Oversized formatted result (> 4096 bytes) triggers bounded scratch shrink without corrupting subsequent calls.
+    const std::string big_arg(5000, 'Z');
+    const uint64_t big_va = put_str(heap, big_arg.c_str());
+    const std::string big_out = trace(heap, {area, 4, put_str(heap, "%s"), {big_va}});
+    CHECK(big_out == "libHttpClient [HTTPCLIENT] Information: " + std::string(kHcTraceMaxMessage, 'Z') + "...");
+    CHECK(trace(heap, {area, 4, put_str(heap, "%d"), {42}}) == "libHttpClient [HTTPCLIENT] Information: 42");
+}
+
+void test_crt_guest_and_streaming_drain() {
+    // crt_guest atomic handler thunks + concurrency parity.
+    namespace cg = playgta6::os::crt_guest;
+    GuestHeap& heap = playgta6::os::default_guest_heap();
+    cg::reset_handlers();
+    CHECK(cg::user_matherr_handler() == 0 && cg::invalid_parameter_handler() == 0 && cg::new_handler() == 0);
+
+    auto invoke1 = [&](void (*thunk)(void*), uint64_t arg0) -> uint64_t {
+        GuestState state{};
+        const uint64_t stack = heap.alloc(64);
+        state.gpr[reg::Rcx] = arg0;
+        state.gpr[reg::Rsp] = stack;
+        thunk(&state);
+        CHECK(state.gpr[reg::Rsp] == stack + 8);
+        return state.gpr[reg::Rax];
+    };
+
+    invoke1(&pg6_gthunk_setusermatherr, 0x140010000ull);
+    CHECK(cg::user_matherr_handler() == 0x140010000ull);
+    CHECK(invoke1(&pg6_gthunk_set_invalid_parameter_handler, 0x140020000ull) == 0);
+    CHECK(invoke1(&pg6_gthunk_set_invalid_parameter_handler, 0x140030000ull) == 0x140020000ull);
+    CHECK(cg::invalid_parameter_handler() == 0x140030000ull);
+    // _callnewh fast path when no handler is installed returns 0.
+    CHECK(invoke1(&pg6_gthunk_callnewh, 4096) == 0);
+    CHECK(invoke1(&pg6_gthunk_set_new_handler, 0x140040000ull) == 0);
+    CHECK(cg::new_handler() == 0x140040000ull);
+    CHECK(invoke1(&pg6_gthunk_set_new_handler, 0) == 0x140040000ull);
+    cg::reset_handlers();
+
+    // streaming_drain_probe: direct lambda, DrainRead, empty DrainRead, wrap-safe thread_in_drain, exact JSON.
+    namespace g = playgta6::guest;
+    constexpr uint64_t kSingleton = 0x1000;
+    constexpr uint64_t kOwner = 0x20000;
+    std::vector<uint8_t> block(g::kDrainBlockBytes, 0);
+    auto put64_at = [&](size_t off, uint64_t v) { std::memcpy(block.data() + off, &v, 8); };
+    put64_at(g::kDrainEntriesOffset + 2 * g::kDrainEntryStride + 1 * g::kDrainCounterStride, 7);
+    put64_at(g::kDrainEntriesOffset + 0x30 * g::kDrainEntryStride + 4 * g::kDrainCounterStride, 99);
+    put64_at(g::kDrainAllOffset + 0 * g::kDrainCounterStride, 10);
+    put64_at(g::kDrainAllOffset + 4 * g::kDrainCounterStride, 96);
+
+    auto lambda_reader = [&](uint64_t va, void* dst, size_t len) -> bool {
+        if (va == kSingleton && len == 8) {
+            std::memcpy(dst, &kOwner, 8);
+            return true;
+        }
+        if (va == kOwner + g::kDrainBlockOffset && len == block.size()) {
+            std::memcpy(dst, block.data(), len);
+            return true;
+        }
+        return false;
+    };
+    const g::StreamingDrainState st = g::read_streaming_drain(lambda_reader, kSingleton);
+    CHECK(st.available && st.owner == kOwner && st.all_sum == 106);
+    CHECK(st.pending.size() == 2 && st.pending[0].index == 2 && st.pending[0].counters[1] == 7 &&
+          st.pending[1].index == 0x30 && st.pending[1].counters[4] == 99);
+    const std::string json = g::streaming_drain_json(st, {11, 22});
+    CHECK(json ==
+          "{\"available\": true, \"owner\": \"0x20000\", \"all_sum\": 106, \"all\": [10, 0, 0, 0, 96], "
+          "\"pending_categories\": [{\"index\": 2, \"counters\": [0, 7, 0, 0, 0]}, "
+          "{\"index\": 48, \"counters\": [0, 0, 0, 0, 99]}], \"threads_in_drain\": [11, 22]}");
+
+    // Empty DrainRead must not throw under -fno-exceptions.
+    const g::DrainRead empty_fn;
+    const g::StreamingDrainState empty_st = g::read_streaming_drain(empty_fn, kSingleton);
+    CHECK(!empty_st.available && empty_st.owner == 0);
+    CHECK(g::streaming_drain_json(empty_st, {}) ==
+          "{\"available\": false, \"owner\": \"0x0\", \"threads_in_drain\": []}");
+
+    // Wrap-safe thread_in_drain near UINT64_MAX.
+    constexpr uint64_t kHighFn = UINT64_MAX - 0x20;
+    CHECK(g::thread_in_drain(kHighFn + 0x10, {}, kHighFn));
+    CHECK(!g::thread_in_drain(0x10, {0x20}, kHighFn));
 }
 
 }  // namespace
@@ -154,6 +273,7 @@ int main() {
     playgta6::os::set_log_tap(&tap);
     test_inet_ntoa();
     test_trace();
+    test_crt_guest_and_streaming_drain();
     playgta6::os::set_log_tap(nullptr);
     if (g_failures != 0) {
         std::fprintf(stderr, "test_host_marshallers failed with %d failure(s)\n", g_failures);

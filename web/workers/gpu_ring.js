@@ -191,6 +191,7 @@
       }
 
       this._mask = (this._capacityBytes - 1) >>> 0;
+      this._destroyed = false;
       this._data = new Uint8Array(
         sab,
         byteOffset + GPU_RING_HEADER_BYTES,
@@ -201,10 +202,19 @@
         byteOffset + GPU_RING_HEADER_BYTES,
         this._capacityBytes
       );
+      this._dataU32 =
+        (this._capacityBytes & 3) === 0
+          ? new Uint32Array(
+              sab,
+              byteOffset + GPU_RING_HEADER_BYTES,
+              this._capacityBytes >>> 2
+            )
+          : null;
+      this._emptyDataSubarray = this._data.subarray(0, 0);
       this._headerScratch = new Uint8Array(GPU_PACKET_HEADER_BYTES);
       this._headerScratchView = new DataView(this._headerScratch.buffer);
-      // Pre-allocated reusable wrap scratch buffer + cached DataView so wrap-around spans
-      // avoid per-batch backing and DataView allocations.
+      // Pre-allocated reusable wrap scratch buffer + cached DataView/U32 views so wrap-around
+      // spans avoid per-batch backing, DataView, and subarray allocations.
       const initialWrapScratchBytes = Math.min(this._capacityBytes, DEFAULT_WRAP_SCRATCH_BYTES);
       this._wrapScratch = new Uint8Array(initialWrapScratchBytes);
       this._wrapScratchView = new DataView(
@@ -212,7 +222,21 @@
         this._wrapScratch.byteOffset,
         this._wrapScratch.byteLength
       );
+      this._wrapScratchU32 =
+        (initialWrapScratchBytes & 3) === 0
+          ? new Uint32Array(
+              this._wrapScratch.buffer,
+              this._wrapScratch.byteOffset,
+              initialWrapScratchBytes >>> 2
+            )
+          : null;
+      this._emptyWrapScratchSubarray = this._wrapScratch.subarray(0, 0);
       this._scratch = this._wrapScratch;
+      this._posSnapshot = {
+        readPos: 0,
+        writePos: 0,
+        avail: 0,
+      };
       // Reusable descriptor and result objects for zero-alloc consumer batch draining.
       this._spanDescriptor = {
         bytes: null,
@@ -232,6 +256,8 @@
         payloadBytes: 0,
         payload: null,
         bytes: null,
+        byteOffset: 0,
+        payloadOffset: 0,
         byteLength: 0,
         wrapped: false,
         dataView: null,
@@ -280,6 +306,21 @@
       this._corruptHeaders = 0;
     }
 
+    _assertNotDestroyed() {
+      if (this._destroyed) {
+        throw new Error('GpuRingBuffer has been destroyed');
+      }
+    }
+
+    _clearDescriptorRefs() {
+      this._spanDescriptor.bytes = null;
+      this._spanDescriptor.dataView = null;
+      this._packetDescriptor.bytes = null;
+      this._packetDescriptor.payload = null;
+      this._packetDescriptor.dataView = null;
+      this._drainIntoMeta.dataView = null;
+    }
+
     _ensureWrapScratch(requiredBytes) {
       if (this._wrapScratch && this._wrapScratch.byteLength >= requiredBytes) {
         return this._wrapScratch;
@@ -297,12 +338,24 @@
       if (nextSize < requiredBytes) {
         nextSize = requiredBytes;
       }
+      if (nextSize > this._capacityBytes) {
+        nextSize = this._capacityBytes;
+      }
       this._wrapScratch = new Uint8Array(nextSize);
       this._wrapScratchView = new DataView(
         this._wrapScratch.buffer,
         this._wrapScratch.byteOffset,
         this._wrapScratch.byteLength
       );
+      this._wrapScratchU32 =
+        (nextSize & 3) === 0
+          ? new Uint32Array(
+              this._wrapScratch.buffer,
+              this._wrapScratch.byteOffset,
+              nextSize >>> 2
+            )
+          : null;
+      this._emptyWrapScratchSubarray = this._wrapScratch.subarray(0, 0);
       this._scratch = this._wrapScratch;
       return this._wrapScratch;
     }
@@ -312,23 +365,86 @@
       const clampedLen = byteLength > cap ? cap : byteLength;
       const scratch = this._ensureWrapScratch(clampedLen);
       const data = this._data;
+      const dataU32 = this._dataU32;
+      const scratchU32 = this._wrapScratchU32;
       const firstLen = cap - startOffset;
       const secondLen = clampedLen - firstLen;
-      if (firstLen <= 128) {
+
+      if (firstLen <= 64) {
         for (let i = 0; i < firstLen; i++) {
           scratch[i] = data[startOffset + i];
         }
+      } else if (dataU32 !== null && scratchU32 !== null && (startOffset & 3) === 0) {
+        const srcWord = startOffset >>> 2;
+        const words = firstLen >>> 2;
+        for (let i = 0; i < words; i++) {
+          scratchU32[i] = dataU32[srcWord + i];
+        }
+        for (let i = words << 2; i < firstLen; i++) {
+          scratch[i] = data[startOffset + i];
+        }
       } else {
-        scratch.set(data.subarray(startOffset, cap), 0);
+        const dv = this._dataView;
+        const sv = this._wrapScratchView;
+        let i = 0;
+        const limit4 = firstLen - 3;
+        for (; i < limit4; i += 4) {
+          sv.setUint32(i, dv.getUint32(startOffset + i, true), true);
+        }
+        for (; i < firstLen; i++) {
+          scratch[i] = data[startOffset + i];
+        }
       }
-      if (secondLen <= 128) {
+
+      if (secondLen <= 64) {
         for (let i = 0; i < secondLen; i++) {
           scratch[firstLen + i] = data[i];
         }
+      } else if (dataU32 !== null && scratchU32 !== null && (firstLen & 3) === 0) {
+        const dstWord = firstLen >>> 2;
+        const words = secondLen >>> 2;
+        for (let i = 0; i < words; i++) {
+          scratchU32[dstWord + i] = dataU32[i];
+        }
+        for (let i = words << 2; i < secondLen; i++) {
+          scratch[firstLen + i] = data[i];
+        }
       } else {
-        scratch.set(data.subarray(0, secondLen), firstLen);
+        const dv = this._dataView;
+        const sv = this._wrapScratchView;
+        let i = 0;
+        const limit4 = secondLen - 3;
+        for (; i < limit4; i += 4) {
+          sv.setUint32(firstLen + i, dv.getUint32(i, true), true);
+        }
+        for (; i < secondLen; i++) {
+          scratch[firstLen + i] = data[i];
+        }
       }
+
       return scratch;
+    }
+
+    _copySrcWrappedToRing(offset, src, len) {
+      const cap = this._capacityBytes;
+      const data = this._data;
+      const firstLen = cap - offset;
+      const secondLen = len - firstLen;
+
+      if (firstLen <= 256) {
+        for (let i = 0; i < firstLen; i++) {
+          data[offset + i] = src[i];
+        }
+      } else {
+        data.set(src.subarray(0, firstLen), offset);
+      }
+      if (secondLen <= 256) {
+        for (let i = 0; i < secondLen; i++) {
+          data[i] = src[firstLen + i];
+        }
+      } else {
+        data.set(src.subarray(firstLen, len), 0);
+      }
     }
 
     _recordOccupancy(bytes) {
@@ -492,7 +608,11 @@
           avail = this._capacityBytes;
         }
       }
-      return { readPos, writePos, avail };
+      const snap = this._posSnapshot;
+      snap.readPos = readPos;
+      snap.writePos = writePos;
+      snap.avail = avail;
+      return snap;
     }
 
     availableBytes() {
@@ -624,7 +744,8 @@
      * @returns {boolean}
      */
     writeBytes(input, notify = true) {
-      const src = toUint8Array(input);
+      this._assertNotDestroyed();
+      const src = input instanceof Uint8Array ? input : toUint8Array(input);
       const len = src.byteLength;
       if (len === 0) {
         return true;
@@ -661,22 +782,7 @@
           data.set(src, offset);
         }
       } else {
-        const firstLen = cap - offset;
-        const secondLen = len - firstLen;
-        if (firstLen <= 128) {
-          for (let i = 0; i < firstLen; i++) {
-            data[offset + i] = src[i];
-          }
-        } else {
-          data.set(src.subarray(0, firstLen), offset);
-        }
-        if (secondLen <= 128) {
-          for (let i = 0; i < secondLen; i++) {
-            data[i] = src[firstLen + i];
-          }
-        } else {
-          data.set(src.subarray(firstLen, len), 0);
-        }
+        this._copySrcWrappedToRing(offset, src, len);
       }
 
       const nextWrite = (writePos + len) >>> 0;
@@ -704,7 +810,13 @@
      * @returns {boolean}
      */
     writePacket(opcode, flags = 0, payload = null, notify = true) {
-      const src = payload ? toUint8Array(payload) : null;
+      this._assertNotDestroyed();
+      const src =
+        payload === null || payload === undefined
+          ? null
+          : payload instanceof Uint8Array
+            ? payload
+            : toUint8Array(payload);
       const payloadLen = src ? src.byteLength : 0;
       const len = GPU_PACKET_HEADER_BYTES + payloadLen;
       const cap = this._capacityBytes;
@@ -762,22 +874,7 @@
             data.set(src, payloadOff);
           }
         } else {
-          const firstLen = cap - payloadOff;
-          const secondLen = payloadLen - firstLen;
-          if (firstLen <= 128) {
-            for (let i = 0; i < firstLen; i++) {
-              data[payloadOff + i] = src[i];
-            }
-          } else {
-            data.set(src.subarray(0, firstLen), payloadOff);
-          }
-          if (secondLen <= 128) {
-            for (let i = 0; i < secondLen; i++) {
-              data[i] = src[firstLen + i];
-            }
-          } else {
-            data.set(src.subarray(firstLen, payloadLen), 0);
-          }
+          this._copySrcWrappedToRing(payloadOff, src, payloadLen);
         }
       }
 
@@ -806,6 +903,7 @@
      * @returns {number} Number of bytes drained.
      */
     drainTo(callback) {
+      this._assertNotDestroyed();
       if (typeof callback !== 'function') {
         throw new TypeError('GpuRingBuffer.drainTo requires a callback function');
       }
@@ -820,16 +918,23 @@
         this._emptyDrains = curEmpty >= 0 && curEmpty < Infinity ? curEmpty + 1 : 1;
         return 0;
       }
-      const boundedAvail = avail > this._capacityBytes ? this._capacityBytes : avail;
+      const cap = this._capacityBytes;
+      const boundedAvail = avail > cap ? cap : avail;
       this._recordOccupancy(boundedAvail);
 
       const offset = (readPos & this._mask) >>> 0;
       let slice;
-      if (offset + boundedAvail <= this._capacityBytes) {
-        slice = this._data.subarray(offset, offset + boundedAvail);
+      if (offset + boundedAvail <= cap) {
+        slice =
+          offset === 0 && boundedAvail === cap
+            ? this._data
+            : this._data.subarray(offset, offset + boundedAvail);
       } else {
         const scratch = this._copyWrappedToScratch(offset, boundedAvail);
-        slice = scratch.subarray(0, boundedAvail);
+        slice =
+          boundedAvail === scratch.byteLength
+            ? scratch
+            : scratch.subarray(0, boundedAvail);
       }
 
       // Only advance READ_POS and telemetry if callback succeeds without throwing.
@@ -884,10 +989,12 @@
      * @returns {{packets: number, bytes: number, remainingBytes: number, wrapped: boolean}}
      */
     drainBatch(handlerOrMaxPackets, maxPacketsOrHandler) {
+      this._assertNotDestroyed();
       let handler;
       let maxPacketsArg;
       let reuseResult = false;
       let perPacketCommit = false;
+      let directView = false;
       if (typeof handlerOrMaxPackets === 'function') {
         handler = handlerOrMaxPackets;
         maxPacketsArg = maxPacketsOrHandler;
@@ -925,6 +1032,9 @@
         }
         if (maxPacketsArg.perPacketCommit !== undefined) {
           perPacketCommit = Boolean(maxPacketsArg.perPacketCommit);
+        }
+        if (maxPacketsArg.directView !== undefined) {
+          directView = Boolean(maxPacketsArg.directView);
         }
       } else if (
         typeof maxPacketsArg !== 'number' ||
@@ -966,6 +1076,7 @@
 
       const data = this._data;
       const dataView = this._dataView;
+      const emptyDataSubarray = this._emptyDataSubarray;
       const hdrScratch = this._headerScratch;
       const hdrScratchView = this._headerScratchView;
       const pktDesc = this._packetDescriptor;
@@ -982,7 +1093,7 @@
             break;
           }
 
-          const pktOffset = (readPos + cursor) & mask;
+          const pktOffset = (startOffset + cursor) & mask;
           let opcode;
           let flags;
           let payloadBytes;
@@ -1014,18 +1125,42 @@
 
           const packetLen = GPU_PACKET_HEADER_BYTES + payloadBytes;
           if (pktOffset + packetLen <= cap) {
-            pktDesc.bytes = data.subarray(pktOffset, pktOffset + packetLen);
-            pktDesc.payload = data.subarray(
-              pktOffset + GPU_PACKET_HEADER_BYTES,
-              pktOffset + packetLen
-            );
+            if (directView) {
+              pktDesc.bytes = data;
+              pktDesc.payload = payloadBytes === 0 ? emptyDataSubarray : data;
+              pktDesc.byteOffset = pktOffset;
+              pktDesc.payloadOffset = pktOffset + GPU_PACKET_HEADER_BYTES;
+            } else {
+              pktDesc.bytes =
+                pktOffset === 0 && packetLen === cap
+                  ? data
+                  : data.subarray(pktOffset, pktOffset + packetLen);
+              pktDesc.payload =
+                payloadBytes === 0
+                  ? emptyDataSubarray
+                  : data.subarray(pktOffset + GPU_PACKET_HEADER_BYTES, pktOffset + packetLen);
+              pktDesc.byteOffset = 0;
+              pktDesc.payloadOffset = GPU_PACKET_HEADER_BYTES;
+            }
             pktDesc.wrapped = false;
             pktDesc.dataView = dataView;
             pktDesc.viewOffset = pktOffset;
           } else {
             const scratch = this._copyWrappedToScratch(pktOffset, packetLen);
-            pktDesc.bytes = scratch.subarray(0, packetLen);
-            pktDesc.payload = scratch.subarray(GPU_PACKET_HEADER_BYTES, packetLen);
+            if (directView) {
+              pktDesc.bytes = scratch;
+              pktDesc.payload =
+                payloadBytes === 0 ? this._emptyWrapScratchSubarray : scratch;
+            } else {
+              pktDesc.bytes =
+                packetLen === scratch.byteLength ? scratch : scratch.subarray(0, packetLen);
+              pktDesc.payload =
+                payloadBytes === 0
+                  ? this._emptyWrapScratchSubarray
+                  : scratch.subarray(GPU_PACKET_HEADER_BYTES, packetLen);
+            }
+            pktDesc.byteOffset = 0;
+            pktDesc.payloadOffset = GPU_PACKET_HEADER_BYTES;
             pktDesc.wrapped = true;
             pktDesc.dataView = this._wrapScratchView;
             pktDesc.viewOffset = 0;
@@ -1131,6 +1266,7 @@
      * @returns {{packets: number, bytes: number, remainingBytes: number, wrapped: boolean, zeroCopy: boolean}}
      */
     drainInto(callback, options) {
+      this._assertNotDestroyed();
       if (typeof callback !== 'function') {
         throw new TypeError('GpuRingBuffer.drainInto requires a callback function');
       }
@@ -1237,7 +1373,7 @@
             break;
           }
 
-          const pktOffset = (readPos + cursor) & mask;
+          const pktOffset = (startOffset + cursor) & mask;
           let opcode;
           let flags;
           let payloadBytes;
@@ -1279,7 +1415,10 @@
               meta.byteOffset = pktOffset;
               meta.payloadOffset = pktOffset + GPU_PACKET_HEADER_BYTES;
             } else {
-              packetView = data.subarray(pktOffset, pktOffset + packetLen);
+              packetView =
+                pktOffset === 0 && packetLen === cap
+                  ? data
+                  : data.subarray(pktOffset, pktOffset + packetLen);
               meta.byteOffset = 0;
               meta.payloadOffset = GPU_PACKET_HEADER_BYTES;
             }
@@ -1290,7 +1429,10 @@
           } else {
             anyPacketWrapped = true;
             const scratch = this._copyWrappedToScratch(pktOffset, packetLen);
-            packetView = directView ? scratch : scratch.subarray(0, packetLen);
+            packetView =
+              directView || packetLen === scratch.byteLength
+                ? scratch
+                : scratch.subarray(0, packetLen);
             meta.byteOffset = 0;
             meta.payloadOffset = GPU_PACKET_HEADER_BYTES;
             meta.wrapped = true;
@@ -1407,6 +1549,7 @@
      * @returns {{packets: number, bytes: number, remainingBytes: number, wrapped: boolean, zeroCopy: boolean}}
      */
     drainBatchZeroAlloc(handler, options) {
+      this._assertNotDestroyed();
       if (typeof handler !== 'function') {
         throw new TypeError('GpuRingBuffer.drainBatchZeroAlloc requires a handler function');
       }
@@ -1510,7 +1653,7 @@
             break;
           }
 
-          const pktOffset = (readPos + spanBytes) & mask;
+          const pktOffset = (startOffset + spanBytes) & mask;
           let payloadBytes;
           if (pktOffset + GPU_PACKET_HEADER_BYTES <= cap) {
             payloadBytes = dataView.getUint32(pktOffset + 4, true);
@@ -1580,14 +1723,17 @@
           bytesView = this._data;
           viewOffset = startOffset;
         } else {
-          bytesView = this._data.subarray(startOffset, startOffset + spanBytes);
+          bytesView =
+            startOffset === 0 && spanBytes === this._capacityBytes
+              ? this._data
+              : this._data.subarray(startOffset, startOffset + spanBytes);
           viewOffset = 0;
         }
       } else {
         wrapped = true;
         const scratch = this._copyWrappedToScratch(startOffset, spanBytes);
         spanDataView = this._wrapScratchView;
-        if (directView) {
+        if (directView || spanBytes === scratch.byteLength) {
           bytesView = scratch;
           viewOffset = 0;
         } else {
@@ -1688,15 +1834,82 @@
     }
 
     reset() {
+      this._assertNotDestroyed();
       Atomics.store(this._headerU32, HEADER_INDEX.WRITE_POS, 0);
       Atomics.store(this._headerU32, HEADER_INDEX.READ_POS, 0);
       Atomics.store(this._headerU32, HEADER_INDEX.DROPPED_PACKETS, 0);
       Atomics.store(this._headerU32, HEADER_INDEX.NOTIFY_SEQ, 0);
+      this._clearDescriptorRefs();
       this.resetStats();
     }
 
+    /**
+     * Release or shrink the reusable wrap-around scratch buffer if it grew beyond `maxBytes`
+     * (default `DEFAULT_WRAP_SCRATCH_BYTES`). Pass `0` to release it completely until the next wrap.
+     *
+     * @param {number} [maxBytes=DEFAULT_WRAP_SCRATCH_BYTES]
+     * @returns {number} Bytes reclaimed from the wrap scratch buffer.
+     */
+    trimWrapScratch(maxBytes = DEFAULT_WRAP_SCRATCH_BYTES) {
+      const capLimit = sanitizeNonNegInt(maxBytes);
+      if (!this._wrapScratch || this._wrapScratch.byteLength <= capLimit) {
+        return 0;
+      }
+      const prevBytes = this._wrapScratch.byteLength;
+      this._clearDescriptorRefs();
+      if (capLimit === 0) {
+        this._wrapScratch = null;
+        this._wrapScratchView = null;
+        this._wrapScratchU32 = null;
+        this._emptyWrapScratchSubarray = null;
+        this._scratch = null;
+        return prevBytes;
+      }
+      const targetBytes = Math.min(this._capacityBytes, capLimit);
+      this._wrapScratch = new Uint8Array(targetBytes);
+      this._wrapScratchView = new DataView(
+        this._wrapScratch.buffer,
+        this._wrapScratch.byteOffset,
+        this._wrapScratch.byteLength
+      );
+      this._wrapScratchU32 =
+        (targetBytes & 3) === 0
+          ? new Uint32Array(
+              this._wrapScratch.buffer,
+              this._wrapScratch.byteOffset,
+              targetBytes >>> 2
+            )
+          : null;
+      this._emptyWrapScratchSubarray = this._wrapScratch.subarray(0, 0);
+      this._scratch = this._wrapScratch;
+      return Math.max(0, prevBytes - targetBytes);
+    }
+
+    /**
+     * Idempotently release internal wrap scratch buffers and descriptor references.
+     * Does not mutate the SharedArrayBuffer header so peer producer/consumer handles
+     * remain unaffected.
+     */
+    destroy() {
+      if (this._destroyed) {
+        return;
+      }
+      this._destroyed = true;
+      this._clearDescriptorRefs();
+      this._wrapScratch = null;
+      this._wrapScratchView = null;
+      this._wrapScratchU32 = null;
+      this._emptyWrapScratchSubarray = null;
+      this._scratch = null;
+      this._dataU32 = null;
+      this._emptyDataSubarray = null;
+    }
+
     getStats() {
-      const { readPos, writePos, avail: availableBytes } = this._snapshotPositions();
+      const pos = this._snapshotPositions();
+      const readPos = pos.readPos;
+      const writePos = pos.writePos;
+      const availableBytes = pos.avail;
       this._recordOccupancy(availableBytes);
       const freeBytes =
         availableBytes >= this._capacityBytes ? 0 : this._capacityBytes - availableBytes;
@@ -1774,6 +1987,8 @@
         highWatermarkBytes,
         peakUtilizationPct,
         utilizationPct,
+        wrapScratchBytes: this._wrapScratch ? this._wrapScratch.byteLength : 0,
+        destroyed: this._destroyed,
       };
     }
   }

@@ -2960,6 +2960,73 @@
     }
   }
 
+  const DIRTY_BOOT = 1 << 0;
+  const DIRTY_FRAMES = 1 << 1;
+  const DIRTY_FALLBACK = 1 << 2;
+  const DIRTY_COMPAT = 1 << 3;
+  const DIRTY_IO = 1 << 4;
+  const DIRTY_PERF = 1 << 5;
+  const DIRTY_ADAPTER = 1 << 6;
+  const DIRTY_VISIBILITY = 1 << 7;
+  const DIRTY_REFLECTION = 1 << 8;
+  const DIRTY_PACING = 1 << 9;
+  const DIRTY_MEMORY = 1 << 10;
+  const DIRTY_GPU_MEMORY = 1 << 11;
+  const DIRTY_SHADER_STREAMING = 1 << 12;
+  const DIRTY_SWAPCHAIN_COLOR = 1 << 13;
+  const DIRTY_MAILBOX = 1 << 14;
+  const DIRTY_AUDIO = 1 << 15;
+  const DIRTY_OPFS = 1 << 16;
+  const DIRTY_MISSING = 1 << 17;
+  const DIRTY_ALL = (1 << 18) - 1;
+
+  function shallowEqualSection(a, b) {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    for (const k in a) {
+      if (Object.prototype.hasOwnProperty.call(a, k) && a[k] !== b[k]) {
+        return false;
+      }
+    }
+    for (const k in b) {
+      if (Object.prototype.hasOwnProperty.call(b, k) && !Object.prototype.hasOwnProperty.call(a, k)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function missingShaderListsEqual(a, b) {
+    if (a === b) return true;
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i += 1) {
+      const ra = a[i];
+      const rb = b[i];
+      if (!ra || !rb || ra.hash !== rb.hash || ra.stage !== rb.stage || ra.hits !== rb.hits) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function perfStatsEqual(a, b) {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    if (
+      a.onePercentLowFps !== b.onePercentLowFps ||
+      a.p99FrameMs !== b.p99FrameMs ||
+      a.zeroCopyUploads !== b.zeroCopyUploads ||
+      a.totalElidedStateCalls !== b.totalElidedStateCalls ||
+      a.bindGroupCacheHits !== b.bindGroupCacheHits ||
+      a.topMissingShaderOverflow !== b.topMissingShaderOverflow
+    ) {
+      return false;
+    }
+    return missingShaderListsEqual(a.topMissingShaders, b.topMissingShaders);
+  }
+
   /**
    * Live Frame-1 GPU & Missing-Shader Diagnostics Panel controller.
    */
@@ -3061,6 +3128,7 @@
       this._opfsStats = createDefaultOpfsStats();
       this._missingShaders = [];
       this._renderedCache = Object.create(null);
+      this._dirtyMask = DIRTY_ALL;
       this._headerDirty = false;
       this._bodyDirty = false;
 
@@ -3862,10 +3930,8 @@
       const rootEl = this._root;
       if (!rootEl) return;
       try {
-        rootEl.hidden = !this._visible;
-        if (rootEl.style) {
-          rootEl.style.display = this._visible ? '' : 'none';
-        }
+        this._setHiddenIfChanged('root.hidden', rootEl, !this._visible);
+        this._setStylePropIfChanged('root.style.display', rootEl, 'display', this._visible ? '' : 'none');
       } catch {
         // Visibility updates must never throw.
       }
@@ -3875,24 +3941,38 @@
       this._collapsed = Boolean(collapsed);
       const els = this._els || {};
       try {
-        if (this._root && typeof this._root.setAttribute === 'function') {
-          this._root.setAttribute('data-collapsed', String(this._collapsed));
-        }
+        this._setAttrIfChanged('root.data-collapsed', this._root, 'data-collapsed', String(this._collapsed));
         if (els.body) {
-          els.body.hidden = this._collapsed;
-          if (els.body.style) {
-            els.body.style.display = this._collapsed ? 'none' : '';
-          }
+          this._setHiddenIfChanged('body.hidden', els.body, this._collapsed);
+          this._setStylePropIfChanged('body.style.display', els.body, 'display', this._collapsed ? 'none' : '');
         }
         if (els.toggleBtn) {
-          if (typeof els.toggleBtn.setAttribute === 'function') {
-            els.toggleBtn.setAttribute('aria-expanded', String(!this._collapsed));
-          }
-          els.toggleBtn.textContent = this._collapsed ? 'Expand' : 'Collapse';
+          this._setAttrIfChanged(
+            'toggleBtn.aria-expanded',
+            els.toggleBtn,
+            'aria-expanded',
+            String(!this._collapsed)
+          );
+          this._setTextIfChanged(
+            'toggleBtn.text',
+            els.toggleBtn,
+            this._collapsed ? 'Expand' : 'Collapse'
+          );
         }
       } catch {
         // Collapse updates must never throw.
       }
+    }
+
+    _setHiddenIfChanged(cacheKey, el, nextHidden) {
+      if (!el) return false;
+      const next = Boolean(nextHidden);
+      if (this._renderedCache[cacheKey] === next) {
+        return false;
+      }
+      el.hidden = next;
+      this._renderedCache[cacheKey] = next;
+      return true;
     }
 
     _setTextIfChanged(cacheKey, el, nextText) {
@@ -3957,306 +4037,366 @@
       const opfs = this._opfsStats;
 
       try {
-        this._setTextIfChanged('summaryBadge', els.summaryBadge, `${boot.stage} · ${boot.progressPct}%`);
-        this._headerDirty = false;
+        if ((this._dirtyMask & DIRTY_BOOT) !== 0 || this._headerDirty) {
+          this._setTextIfChanged('summaryBadge', els.summaryBadge, `${boot.stage} · ${boot.progressPct}%`);
+          this._headerDirty = false;
+        }
 
         if (this._collapsed) {
           this._bodyDirty = true;
           return;
         }
+
+        const mask = this._dirtyMask | (this._bodyDirty ? DIRTY_ALL : 0);
         this._bodyDirty = false;
-        this._setTextIfChanged('bootStage', els.bootStage, boot.stage);
-        this._setTextIfChanged(
-          'bootMilestones',
-          els.bootMilestones,
-          `${boot.milestonesReached}/${boot.totalMilestones}`
-        );
-        this._setTextIfChanged('bootProgress', els.bootProgress, `${boot.progressPct}%`);
-        this._setTextIfChanged('bootReady', els.bootReady, boot.readyForSplash ? 'Ready' : 'Pending');
-        this._setStylePropIfChanged('progressFill.width', els.progressFill, 'width', `${boot.progressPct}%`);
-        this._setAttrIfChanged(
-          'progressBar.aria-valuenow',
-          els.progressBar,
-          'aria-valuenow',
-          boot.progressPct
-        );
+        if (mask === 0) {
+          return;
+        }
 
-        this._setTextIfChanged('framesPresented', els.framesPresented, frames.framesPresented);
-        this._setTextIfChanged('droppedFrames', els.droppedFrames, frames.droppedFrames);
-        this._setTextIfChanged('packHits', els.packHits, fb.packHits);
-        this._setTextIfChanged('fallbackHits', els.fallbackHits, fb.fallbackHits);
-        this._setTextIfChanged('builtinHits', els.builtinHits, fb.builtinHits);
-        this._setTextIfChanged('hitRate', els.hitRate, formatHitRatePct(fb.hitRatePct));
-
-        this._setTextIfChanged(
-          'bindGroupKindMismatches',
-          els.bindGroupKindMismatches,
-          compat.bindGroupKindMismatches
-        );
-        this._setTextIfChanged(
-          'autoLayoutFallbacks',
-          els.autoLayoutFallbacks,
-          compat.autoLayoutFallbacks
-        );
-        this._setTextIfChanged('bc3dFallbacks', els.bc3dFallbacks, compat.bc3dFallbacks);
-        this._setTextIfChanged(
-          'bc3dFallbackUploadsSkipped',
-          els.bc3dFallbackUploadsSkipped,
-          compat.bc3dFallbackUploadsSkipped
-        );
-        this._setTextIfChanged(
-          'swapchainFormat',
-          els.swapchainFormat,
-          compat.swapchainFormat || PLACEHOLDER_DASH
-        );
-        if (els.blitFallback) {
+        if ((mask & DIRTY_BOOT) !== 0) {
+          this._setTextIfChanged('bootStage', els.bootStage, boot.stage);
           this._setTextIfChanged(
-            'blitFallback',
-            els.blitFallback,
-            formatBlitFallbackText(compat.usesBlitFallback, compat.blitCount)
+            'bootMilestones',
+            els.bootMilestones,
+            `${boot.milestonesReached}/${boot.totalMilestones}`
           );
+          this._setTextIfChanged('bootProgress', els.bootProgress, `${boot.progressPct}%`);
+          this._setTextIfChanged('bootReady', els.bootReady, boot.readyForSplash ? 'Ready' : 'Pending');
+          this._setStylePropIfChanged('progressFill.width', els.progressFill, 'width', `${boot.progressPct}%`);
           this._setAttrIfChanged(
-            'blitFallback.data-uses-blit',
-            els.blitFallback,
-            'data-uses-blit',
-            compat.usesBlitFallback
-          );
-          this._setAttrIfChanged(
-            'blitFallback.data-blit-count',
-            els.blitFallback,
-            'data-blit-count',
-            compat.blitCount
+            'progressBar.aria-valuenow',
+            els.progressBar,
+            'aria-valuenow',
+            boot.progressPct
           );
         }
-        this._setTextIfChanged(
-          'swapchainColorMode',
-          els.swapchainColorMode,
-          swapchainColor.swapchainColorMode || PLACEHOLDER_DASH
-        );
 
-        this._setTextIfChanged('pgimFullFetches', els.pgimFullFetches, io.pgimFullFetches);
-        this._setTextIfChanged('slabCacheHits', els.slabCacheHits, io.slabCacheHits);
-        this._setTextIfChanged('slabCacheMisses', els.slabCacheMisses, io.slabCacheMisses);
-        this._setTextIfChanged('syncFastPathHits', els.syncFastPathHits, io.syncFastPathHits);
+        if ((mask & DIRTY_FRAMES) !== 0) {
+          this._setTextIfChanged('framesPresented', els.framesPresented, frames.framesPresented);
+          this._setTextIfChanged('droppedFrames', els.droppedFrames, frames.droppedFrames);
+        }
+
+        if ((mask & DIRTY_FALLBACK) !== 0) {
+          this._setTextIfChanged('packHits', els.packHits, fb.packHits);
+          this._setTextIfChanged('fallbackHits', els.fallbackHits, fb.fallbackHits);
+          this._setTextIfChanged('builtinHits', els.builtinHits, fb.builtinHits);
+          this._setTextIfChanged('hitRate', els.hitRate, formatHitRatePct(fb.hitRatePct));
+        }
+
+        if ((mask & DIRTY_COMPAT) !== 0) {
+          this._setTextIfChanged(
+            'bindGroupKindMismatches',
+            els.bindGroupKindMismatches,
+            compat.bindGroupKindMismatches
+          );
+          this._setTextIfChanged(
+            'autoLayoutFallbacks',
+            els.autoLayoutFallbacks,
+            compat.autoLayoutFallbacks
+          );
+          this._setTextIfChanged('bc3dFallbacks', els.bc3dFallbacks, compat.bc3dFallbacks);
+          this._setTextIfChanged(
+            'bc3dFallbackUploadsSkipped',
+            els.bc3dFallbackUploadsSkipped,
+            compat.bc3dFallbackUploadsSkipped
+          );
+          this._setTextIfChanged(
+            'swapchainFormat',
+            els.swapchainFormat,
+            compat.swapchainFormat || PLACEHOLDER_DASH
+          );
+          if (els.blitFallback) {
+            this._setTextIfChanged(
+              'blitFallback',
+              els.blitFallback,
+              formatBlitFallbackText(compat.usesBlitFallback, compat.blitCount)
+            );
+            this._setAttrIfChanged(
+              'blitFallback.data-uses-blit',
+              els.blitFallback,
+              'data-uses-blit',
+              compat.usesBlitFallback
+            );
+            this._setAttrIfChanged(
+              'blitFallback.data-blit-count',
+              els.blitFallback,
+              'data-blit-count',
+              compat.blitCount
+            );
+          }
+        }
+
+        if ((mask & DIRTY_SWAPCHAIN_COLOR) !== 0) {
+          this._setTextIfChanged(
+            'swapchainColorMode',
+            els.swapchainColorMode,
+            swapchainColor.swapchainColorMode || PLACEHOLDER_DASH
+          );
+        }
+
+        if ((mask & DIRTY_IO) !== 0) {
+          this._setTextIfChanged('pgimFullFetches', els.pgimFullFetches, io.pgimFullFetches);
+          this._setTextIfChanged('slabCacheHits', els.slabCacheHits, io.slabCacheHits);
+          this._setTextIfChanged('slabCacheMisses', els.slabCacheMisses, io.slabCacheMisses);
+          this._setTextIfChanged('syncFastPathHits', els.syncFastPathHits, io.syncFastPathHits);
+        }
 
         // W212: Performance, 4K Bink2 zero-copy, state elision, and top missing shader hashes.
-        this._setTextIfChanged(
-          'onePercentLowFps',
-          els.onePercentLowFps,
-          formatOnePercentLowFps(perf.onePercentLowFps)
-        );
-        this._setTextIfChanged(
-          'p99FrameMs',
-          els.p99FrameMs,
-          formatP99FrameMs(perf.p99FrameMs)
-        );
-        this._setTextIfChanged('zeroCopyUploads', els.zeroCopyUploads, perf.zeroCopyUploads);
-        this._setTextIfChanged(
-          'totalElidedStateCalls',
-          els.totalElidedStateCalls,
-          perf.totalElidedStateCalls
-        );
-        this._setTextIfChanged(
-          'bindGroupCacheHits',
-          els.bindGroupCacheHits,
-          perf.bindGroupCacheHits
-        );
-        this._setTextIfChanged(
-          'topMissingCount',
-          els.topMissingCount,
-          perf.topMissingShaders.length
-        );
-        this._setTextIfChanged(
-          'topMissingShaders',
-          els.topMissingShaders,
-          formatTopMissingShaders(
-            perf.topMissingShaders,
-            perf.topMissingShaderOverflow,
-            this._maxTopMissingShaders
-          )
-        );
+        if ((mask & DIRTY_PERF) !== 0) {
+          this._setTextIfChanged(
+            'onePercentLowFps',
+            els.onePercentLowFps,
+            formatOnePercentLowFps(perf.onePercentLowFps)
+          );
+          this._setTextIfChanged(
+            'p99FrameMs',
+            els.p99FrameMs,
+            formatP99FrameMs(perf.p99FrameMs)
+          );
+          this._setTextIfChanged('zeroCopyUploads', els.zeroCopyUploads, perf.zeroCopyUploads);
+          this._setTextIfChanged(
+            'totalElidedStateCalls',
+            els.totalElidedStateCalls,
+            perf.totalElidedStateCalls
+          );
+          this._setTextIfChanged(
+            'bindGroupCacheHits',
+            els.bindGroupCacheHits,
+            perf.bindGroupCacheHits
+          );
+          this._setTextIfChanged(
+            'topMissingCount',
+            els.topMissingCount,
+            perf.topMissingShaders.length
+          );
+          this._setTextIfChanged(
+            'topMissingShaders',
+            els.topMissingShaders,
+            formatTopMissingShaders(
+              perf.topMissingShaders,
+              perf.topMissingShaderOverflow,
+              this._maxTopMissingShaders
+            )
+          );
+        }
 
         // W240: Active WebGPU adapter, visible-frame readiness & S44 shader reflection breakdown.
-        this._setTextIfChanged(
-          'gpuAdapter',
-          els.gpuAdapter,
-          adapter.gpuAdapter || PLACEHOLDER_DASH
-        );
-        this._setTextIfChanged(
-          'firstVisibleFrameMs',
-          els.firstVisibleFrameMs,
-          formatDurationMs(visibility.firstVisibleFrameMs)
-        );
-        this._setTextIfChanged(
-          'blackLoadingMs',
-          els.blackLoadingMs,
-          formatDurationMs(visibility.blackLoadingMs)
-        );
-        this._setTextIfChanged(
-          'blackPresentsTotal',
-          els.blackPresentsTotal,
-          visibility.blackPresentsTotal
-        );
-        this._setTextIfChanged(
-          'reflectedStages',
-          els.reflectedStages,
-          reflection.reflectedStages
-        );
-        this._setTextIfChanged(
-          'inlineSamplerStages',
-          els.inlineSamplerStages,
-          reflection.inlineSamplerStages
-        );
-        this._setTextIfChanged(
-          'resourceHeapBindings',
-          els.resourceHeapBindings,
-          reflection.resourceHeapBindings
-        );
-        this._setTextIfChanged(
-          'shaderStreaming',
-          els.shaderStreaming,
-          formatShaderStreamingText(shaderStreaming)
-        );
+        if ((mask & DIRTY_ADAPTER) !== 0) {
+          this._setTextIfChanged(
+            'gpuAdapter',
+            els.gpuAdapter,
+            adapter.gpuAdapter || PLACEHOLDER_DASH
+          );
+        }
+
+        if ((mask & DIRTY_VISIBILITY) !== 0) {
+          this._setTextIfChanged(
+            'firstVisibleFrameMs',
+            els.firstVisibleFrameMs,
+            formatDurationMs(visibility.firstVisibleFrameMs)
+          );
+          this._setTextIfChanged(
+            'blackLoadingMs',
+            els.blackLoadingMs,
+            formatDurationMs(visibility.blackLoadingMs)
+          );
+          this._setTextIfChanged(
+            'blackPresentsTotal',
+            els.blackPresentsTotal,
+            visibility.blackPresentsTotal
+          );
+        }
+
+        if ((mask & DIRTY_REFLECTION) !== 0) {
+          this._setTextIfChanged(
+            'reflectedStages',
+            els.reflectedStages,
+            reflection.reflectedStages
+          );
+          this._setTextIfChanged(
+            'inlineSamplerStages',
+            els.inlineSamplerStages,
+            reflection.inlineSamplerStages
+          );
+          this._setTextIfChanged(
+            'resourceHeapBindings',
+            els.resourceHeapBindings,
+            reflection.resourceHeapBindings
+          );
+        }
+
+        if ((mask & DIRTY_SHADER_STREAMING) !== 0) {
+          this._setTextIfChanged(
+            'shaderStreaming',
+            els.shaderStreaming,
+            formatShaderStreamingText(shaderStreaming)
+          );
+        }
 
         // W292: 30 FPS pacing, #1077 memory/VRAM telemetry & #1015 I/O mailbox lanes.
-        this._setTextIfChanged(
-          'fps30ComplianceRate',
-          els.fps30ComplianceRate,
-          formatRatioPct(pacing.fps30ComplianceRate)
-        );
-        this._setTextIfChanged(
-          'frameJitterMs',
-          els.frameJitterMs,
-          formatFrameJitterMs(pacing.frameJitterMs)
-        );
-        this._setTextIfChanged(
-          'jsHeapUsedMb',
-          els.jsHeapUsedMb,
-          formatMemoryMb(memory.jsHeapUsedMb)
-        );
-        this._setTextIfChanged(
-          'vramBudgetUtilization',
-          els.vramBudgetUtilization,
-          formatRatioPct(memory.vramBudgetUtilization)
-        );
-        this._setTextIfChanged(
-          'bindGroupHitRate',
-          els.bindGroupHitRate,
-          formatRatioPct(memory.bindGroupHitRate)
-        );
-        this._setTextIfChanged(
-          'mailboxLanes',
-          els.mailboxLanes,
-          formatMailboxLanes(mailbox.mailboxLanes, mailbox)
-        );
-        this._setTextIfChanged(
-          'gpuVramLive',
-          els.gpuVramLive,
-          formatMemoryBytes(gpuMemory.totalLiveGpuBytes)
-        );
-        const peakGpuBytes =
-          gpuMemory.peakBufferBytes !== null || gpuMemory.peakTextureBytes !== null
-            ? (gpuMemory.peakBufferBytes || 0) + (gpuMemory.peakTextureBytes || 0)
-            : null;
-        this._setTextIfChanged(
-          'gpuVramPeak',
-          els.gpuVramPeak,
-          formatMemoryBytes(peakGpuBytes)
-        );
-        this._setTextIfChanged(
-          'wasmLinearMemory',
-          els.wasmLinearMemory,
-          formatMemoryBytes(gpuMemory.wasmLinearMemoryBytes)
-        );
+        if ((mask & DIRTY_PACING) !== 0) {
+          this._setTextIfChanged(
+            'fps30ComplianceRate',
+            els.fps30ComplianceRate,
+            formatRatioPct(pacing.fps30ComplianceRate)
+          );
+          this._setTextIfChanged(
+            'frameJitterMs',
+            els.frameJitterMs,
+            formatFrameJitterMs(pacing.frameJitterMs)
+          );
+        }
+
+        if ((mask & DIRTY_MEMORY) !== 0) {
+          this._setTextIfChanged(
+            'jsHeapUsedMb',
+            els.jsHeapUsedMb,
+            formatMemoryMb(memory.jsHeapUsedMb)
+          );
+          this._setTextIfChanged(
+            'vramBudgetUtilization',
+            els.vramBudgetUtilization,
+            formatRatioPct(memory.vramBudgetUtilization)
+          );
+          this._setTextIfChanged(
+            'bindGroupHitRate',
+            els.bindGroupHitRate,
+            formatRatioPct(memory.bindGroupHitRate)
+          );
+        }
+
+        if ((mask & DIRTY_MAILBOX) !== 0) {
+          this._setTextIfChanged(
+            'mailboxLanes',
+            els.mailboxLanes,
+            formatMailboxLanes(mailbox.mailboxLanes, mailbox)
+          );
+        }
+
+        if ((mask & DIRTY_GPU_MEMORY) !== 0) {
+          this._setTextIfChanged(
+            'gpuVramLive',
+            els.gpuVramLive,
+            formatMemoryBytes(gpuMemory.totalLiveGpuBytes)
+          );
+          const peakGpuBytes =
+            gpuMemory.peakBufferBytes !== null || gpuMemory.peakTextureBytes !== null
+              ? (gpuMemory.peakBufferBytes || 0) + (gpuMemory.peakTextureBytes || 0)
+              : null;
+          this._setTextIfChanged(
+            'gpuVramPeak',
+            els.gpuVramPeak,
+            formatMemoryBytes(peakGpuBytes)
+          );
+          this._setTextIfChanged(
+            'wasmLinearMemory',
+            els.wasmLinearMemory,
+            formatMemoryBytes(gpuMemory.wasmLinearMemoryBytes)
+          );
+        }
 
         // W376: Live M4 audio ring & OPFS warm-boot diagnostics cards.
-        this._setTextIfChanged(
-          'audioRing',
-          els.audioRing,
-          audio.guestRingAttached ? 'Attached' : 'Detached'
-        );
-        this._setTextIfChanged(
-          'audioOutputState',
-          els.audioOutputState,
-          audio.audioOutputState || PLACEHOLDER_DASH
-        );
-        const effectiveDrained =
-          audio.guestFramesDrained > 0 ? audio.guestFramesDrained : audio.framesDrained;
-        this._setTextIfChanged(
-          'audioFramesDrained',
-          els.audioFramesDrained,
-          formatAudioFrameCount(effectiveDrained)
-        );
-        this._setTextIfChanged(
-          'opfsHitRate',
-          els.opfsHitRate,
-          formatOpfsHitRate(opfs.opfsHitRatePct)
-        );
-        this._setTextIfChanged(
-          'opfsHitsMisses',
-          els.opfsHitsMisses,
-          `${opfs.opfsHits} / ${opfs.opfsMisses}`
-        );
-        this._setTextIfChanged(
-          'opfsBytes',
-          els.opfsBytes,
-          formatOpfsBytes(opfs.bytesFromOpfs)
-        );
+        if ((mask & DIRTY_AUDIO) !== 0) {
+          this._setTextIfChanged(
+            'audioRing',
+            els.audioRing,
+            audio.guestRingAttached ? 'Attached' : 'Detached'
+          );
+          this._setTextIfChanged(
+            'audioOutputState',
+            els.audioOutputState,
+            audio.audioOutputState || PLACEHOLDER_DASH
+          );
+          const effectiveDrained =
+            audio.guestFramesDrained > 0 ? audio.guestFramesDrained : audio.framesDrained;
+          this._setTextIfChanged(
+            'audioFramesDrained',
+            els.audioFramesDrained,
+            formatAudioFrameCount(effectiveDrained)
+          );
+        }
 
-        const totalMissing = this._missingShaders.length;
-        const visibleRows = this._missingShaders.slice(0, this._maxRows);
-        const overflowCount = Math.max(0, totalMissing - visibleRows.length);
+        if ((mask & DIRTY_OPFS) !== 0) {
+          this._setTextIfChanged(
+            'opfsHitRate',
+            els.opfsHitRate,
+            formatOpfsHitRate(opfs.opfsHitRatePct)
+          );
+          this._setTextIfChanged(
+            'opfsHitsMisses',
+            els.opfsHitsMisses,
+            `${opfs.opfsHits} / ${opfs.opfsMisses}`
+          );
+          this._setTextIfChanged(
+            'opfsBytes',
+            els.opfsBytes,
+            formatOpfsBytes(opfs.bytesFromOpfs)
+          );
+        }
 
-        this._setTextIfChanged('missingHeader', els.missingHeader, `Missing Shaders (${totalMissing})`);
+        if ((mask & DIRTY_MISSING) !== 0) {
+          const totalMissing = this._missingShaders.length;
+          const visibleCount = Math.min(totalMissing, this._maxRows);
+          const overflowCount = Math.max(0, totalMissing - visibleCount);
 
-        if (els.tbody) {
-          const tableFingerprint =
-            visibleRows.length === 0
-              ? '__EMPTY__'
-              : visibleRows.map((row) => `${row.hash}|${row.stage}|${row.hits}`).join('\n');
-          if (this._renderedCache.tbodyFingerprint !== tableFingerprint) {
-            clearElementChildren(els.tbody);
-            const doc = this._document;
-            if (visibleRows.length === 0) {
-              const emptyRow = createEl(doc, 'tr', `${ROOT_CLASS}__empty-row`);
-              const emptyCell = createEl(doc, 'td', `${ROOT_CLASS}__empty-cell`, {
-                colspan: '3',
-                text: 'No missing shaders recorded',
-              });
-              emptyRow.appendChild(emptyCell);
-              els.tbody.appendChild(emptyRow);
-            } else {
-              for (let i = 0; i < visibleRows.length; i += 1) {
-                const row = visibleRows[i];
-                const tr = createEl(doc, 'tr', `${ROOT_CLASS}__shader-row`);
-                tr.appendChild(
-                  createEl(doc, 'td', `${ROOT_CLASS}__cell-hash`, { text: row.hash })
-                );
-                tr.appendChild(
-                  createEl(doc, 'td', `${ROOT_CLASS}__cell-stage`, { text: row.stage })
-                );
-                tr.appendChild(
-                  createEl(doc, 'td', `${ROOT_CLASS}__cell-hits`, { text: String(row.hits) })
-                );
-                els.tbody.appendChild(tr);
+          this._setTextIfChanged('missingHeader', els.missingHeader, `Missing Shaders (${totalMissing})`);
+
+          if (els.tbody) {
+            let tableFingerprint = '__EMPTY__';
+            if (visibleCount > 0) {
+              tableFingerprint = '';
+              for (let i = 0; i < visibleCount; i += 1) {
+                const row = this._missingShaders[i];
+                if (i > 0) tableFingerprint += '\n';
+                tableFingerprint += `${row.hash}|${row.stage}|${row.hits}`;
               }
             }
-            this._renderedCache.tbodyFingerprint = tableFingerprint;
+            if (this._renderedCache.tbodyFingerprint !== tableFingerprint) {
+              clearElementChildren(els.tbody);
+              const doc = this._document;
+              if (visibleCount === 0) {
+                const emptyRow = createEl(doc, 'tr', `${ROOT_CLASS}__empty-row`);
+                const emptyCell = createEl(doc, 'td', `${ROOT_CLASS}__empty-cell`, {
+                  colspan: '3',
+                  text: 'No missing shaders recorded',
+                });
+                emptyRow.appendChild(emptyCell);
+                els.tbody.appendChild(emptyRow);
+              } else {
+                for (let i = 0; i < visibleCount; i += 1) {
+                  const row = this._missingShaders[i];
+                  const tr = createEl(doc, 'tr', `${ROOT_CLASS}__shader-row`);
+                  tr.appendChild(
+                    createEl(doc, 'td', `${ROOT_CLASS}__cell-hash`, { text: row.hash })
+                  );
+                  tr.appendChild(
+                    createEl(doc, 'td', `${ROOT_CLASS}__cell-stage`, { text: row.stage })
+                  );
+                  tr.appendChild(
+                    createEl(doc, 'td', `${ROOT_CLASS}__cell-hits`, { text: String(row.hits) })
+                  );
+                  els.tbody.appendChild(tr);
+                }
+              }
+              this._renderedCache.tbodyFingerprint = tableFingerprint;
+            }
+          }
+
+          if (els.overflowEl && this._renderedCache.overflowCount !== overflowCount) {
+            if (overflowCount > 0) {
+              this._setHiddenIfChanged('overflowEl.hidden', els.overflowEl, false);
+              this._setStylePropIfChanged('overflowEl.style.display', els.overflowEl, 'display', '');
+              this._setTextIfChanged('overflowEl.text', els.overflowEl, `+${overflowCount} more`);
+            } else {
+              this._setHiddenIfChanged('overflowEl.hidden', els.overflowEl, true);
+              this._setStylePropIfChanged('overflowEl.style.display', els.overflowEl, 'display', 'none');
+              this._setTextIfChanged('overflowEl.text', els.overflowEl, '');
+            }
+            this._renderedCache.overflowCount = overflowCount;
           }
         }
 
-        if (els.overflowEl && this._renderedCache.overflowCount !== overflowCount) {
-          if (overflowCount > 0) {
-            els.overflowEl.hidden = false;
-            if (els.overflowEl.style) els.overflowEl.style.display = '';
-            els.overflowEl.textContent = `+${overflowCount} more`;
-          } else {
-            els.overflowEl.hidden = true;
-            if (els.overflowEl.style) els.overflowEl.style.display = 'none';
-            els.overflowEl.textContent = '';
-          }
-          this._renderedCache.overflowCount = overflowCount;
-        }
+        this._dirtyMask = 0;
       } catch {
         // Render errors on partial/failing DOM mocks must never escape.
       }
@@ -4297,49 +4437,139 @@
         return this.getState();
       }
 
+      let changedMask = 0;
+
       const bootSummary = safeRead(snapshot, 'bootSummary');
       if (bootSummary !== undefined) {
-        this._boot = normalizeBootSummary(bootSummary);
+        const nextBoot = normalizeBootSummary(bootSummary);
+        if (!shallowEqualSection(this._boot, nextBoot)) {
+          this._boot = nextBoot;
+          changedMask |= DIRTY_BOOT;
+        }
       }
 
       const missingShaders = safeRead(snapshot, 'missingShaders');
       if (missingShaders !== undefined) {
-        this._missingShaders = deduplicateMissingShaders(missingShaders);
+        const nextMissing = deduplicateMissingShaders(missingShaders);
+        if (!missingShaderListsEqual(this._missingShaders, nextMissing)) {
+          this._missingShaders = nextMissing;
+          changedMask |= DIRTY_MISSING;
+        }
       }
 
       const fallbackStats = safeRead(snapshot, 'fallbackStats');
       if (fallbackStats !== undefined) {
-        this._fallbackStats = normalizeFallbackStats(fallbackStats);
+        const nextFb = normalizeFallbackStats(fallbackStats);
+        if (!shallowEqualSection(this._fallbackStats, nextFb)) {
+          this._fallbackStats = nextFb;
+          changedMask |= DIRTY_FALLBACK;
+        }
       }
 
       const frameStats = safeRead(snapshot, 'frameStats');
       if (frameStats !== undefined) {
-        this._frameStats = normalizeFrameStats(frameStats);
+        const nextFrames = normalizeFrameStats(frameStats);
+        if (!shallowEqualSection(this._frameStats, nextFrames)) {
+          this._frameStats = nextFrames;
+          changedMask |= DIRTY_FRAMES;
+        }
       }
 
-      this._compatStats = extractCompatStats(snapshot, this._compatStats);
-      this._ioStats = extractIoStats(snapshot, this._ioStats);
-      this._perfStats = extractPerfStats(snapshot, this._perfStats, this._maxTopMissingShaders);
-      this._adapterStats = extractAdapterStats(snapshot, this._adapterStats);
-      this._visibilityStats = extractVisibilityStats(snapshot, this._visibilityStats);
-      this._reflectionStats = extractReflectionStats(snapshot, this._reflectionStats);
-      this._pacingStats = extractPacingStats(snapshot, this._pacingStats);
-      this._memoryStats = extractMemoryStats(snapshot, this._memoryStats);
-      this._gpuMemoryStats = extractGpuMemoryStats(snapshot, this._gpuMemoryStats);
-      this._shaderStreamingStats = extractShaderStreamingStats(
+      const nextCompat = extractCompatStats(snapshot, this._compatStats);
+      if (!shallowEqualSection(this._compatStats, nextCompat)) {
+        this._compatStats = nextCompat;
+        changedMask |= DIRTY_COMPAT;
+      }
+
+      const nextIo = extractIoStats(snapshot, this._ioStats);
+      if (!shallowEqualSection(this._ioStats, nextIo)) {
+        this._ioStats = nextIo;
+        changedMask |= DIRTY_IO;
+      }
+
+      const nextPerf = extractPerfStats(snapshot, this._perfStats, this._maxTopMissingShaders);
+      if (!perfStatsEqual(this._perfStats, nextPerf)) {
+        this._perfStats = nextPerf;
+        changedMask |= DIRTY_PERF;
+      }
+
+      const nextAdapter = extractAdapterStats(snapshot, this._adapterStats);
+      if (!shallowEqualSection(this._adapterStats, nextAdapter)) {
+        this._adapterStats = nextAdapter;
+        changedMask |= DIRTY_ADAPTER;
+      }
+
+      const nextVisibility = extractVisibilityStats(snapshot, this._visibilityStats);
+      if (!shallowEqualSection(this._visibilityStats, nextVisibility)) {
+        this._visibilityStats = nextVisibility;
+        changedMask |= DIRTY_VISIBILITY;
+      }
+
+      const nextReflection = extractReflectionStats(snapshot, this._reflectionStats);
+      if (!shallowEqualSection(this._reflectionStats, nextReflection)) {
+        this._reflectionStats = nextReflection;
+        changedMask |= DIRTY_REFLECTION;
+      }
+
+      const nextPacing = extractPacingStats(snapshot, this._pacingStats);
+      if (!shallowEqualSection(this._pacingStats, nextPacing)) {
+        this._pacingStats = nextPacing;
+        changedMask |= DIRTY_PACING;
+      }
+
+      const nextMemory = extractMemoryStats(snapshot, this._memoryStats);
+      if (!shallowEqualSection(this._memoryStats, nextMemory)) {
+        this._memoryStats = nextMemory;
+        changedMask |= DIRTY_MEMORY;
+      }
+
+      const nextGpuMemory = extractGpuMemoryStats(snapshot, this._gpuMemoryStats);
+      if (!shallowEqualSection(this._gpuMemoryStats, nextGpuMemory)) {
+        this._gpuMemoryStats = nextGpuMemory;
+        changedMask |= DIRTY_GPU_MEMORY;
+      }
+
+      const nextShaderStreaming = extractShaderStreamingStats(
         snapshot,
         this._shaderStreamingStats
       );
-      this._swapchainColorStats = extractSwapchainColorStats(
+      if (!shallowEqualSection(this._shaderStreamingStats, nextShaderStreaming)) {
+        this._shaderStreamingStats = nextShaderStreaming;
+        changedMask |= DIRTY_SHADER_STREAMING;
+      }
+
+      const nextSwapchainColor = extractSwapchainColorStats(
         snapshot,
         this._swapchainColorStats,
         this._compatStats
       );
-      this._mailboxStats = extractMailboxStats(snapshot, this._mailboxStats);
-      this._audioStats = extractAudioStats(snapshot, this._audioStats);
-      this._opfsStats = extractOpfsStats(snapshot, this._opfsStats);
+      if (!shallowEqualSection(this._swapchainColorStats, nextSwapchainColor)) {
+        this._swapchainColorStats = nextSwapchainColor;
+        changedMask |= DIRTY_SWAPCHAIN_COLOR;
+      }
 
-      this._render();
+      const nextMailbox = extractMailboxStats(snapshot, this._mailboxStats);
+      if (!shallowEqualSection(this._mailboxStats, nextMailbox)) {
+        this._mailboxStats = nextMailbox;
+        changedMask |= DIRTY_MAILBOX;
+      }
+
+      const nextAudio = extractAudioStats(snapshot, this._audioStats);
+      if (!shallowEqualSection(this._audioStats, nextAudio)) {
+        this._audioStats = nextAudio;
+        changedMask |= DIRTY_AUDIO;
+      }
+
+      const nextOpfs = extractOpfsStats(snapshot, this._opfsStats);
+      if (!shallowEqualSection(this._opfsStats, nextOpfs)) {
+        this._opfsStats = nextOpfs;
+        changedMask |= DIRTY_OPFS;
+      }
+
+      if (changedMask !== 0) {
+        this._dirtyMask |= changedMask;
+        this._render();
+      }
       return this.getState();
     }
 
@@ -4372,6 +4602,7 @@
       this._opfsStats = createDefaultOpfsStats();
       this._missingShaders = [];
       this._exportCount = 0;
+      this._dirtyMask = DIRTY_ALL;
 
       this._render();
       return this.getState();
@@ -4444,7 +4675,7 @@
       }
       const next = typeof forceCollapsed === 'boolean' ? forceCollapsed : !this._collapsed;
       this._applyCollapsed(next);
-      if (!this._collapsed && this._visible && this._bodyDirty) {
+      if (!this._collapsed && this._visible && (this._bodyDirty || this._dirtyMask !== 0)) {
         this._render();
       }
       return this.getState();
@@ -4456,7 +4687,7 @@
         return this.getState();
       }
       this._applyVisibility(true);
-      if (this._headerDirty || (!this._collapsed && this._bodyDirty)) {
+      if (this._headerDirty || (!this._collapsed && (this._bodyDirty || this._dirtyMask !== 0))) {
         this._render();
       }
       return this.getState();
@@ -4628,6 +4859,9 @@
       this._els = null;
       this._root = null;
       this._renderedCache = Object.create(null);
+      this._dirtyMask = 0;
+      this._headerDirty = false;
+      this._bodyDirty = false;
       this._onExportMissingShaders = null;
       this._onToggleClick = null;
       this._onExportClick = null;

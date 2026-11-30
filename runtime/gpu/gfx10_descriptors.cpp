@@ -24,30 +24,28 @@ Swizzle sel_from(uint32_t word3) noexcept {
                    static_cast<uint8_t>(bits(word3, 6, 3)), static_cast<uint8_t>(bits(word3, 9, 3))};
 }
 
-bool valid_sel(uint32_t s) noexcept {
-    return s == Sel::Zero || s == Sel::One || (s >= Sel::X && s <= Sel::W);
-}
-
-bool valid_sels(uint32_t word3) noexcept {
-    return valid_sel(bits(word3, 0, 3)) && valid_sel(bits(word3, 3, 3)) && valid_sel(bits(word3, 6, 3)) &&
-           valid_sel(bits(word3, 9, 3));
+constexpr bool valid_sels(uint32_t word3) noexcept {
+    // Valid SQ_SEL_XYZW01 values are 0, 1, 4, 5, 6, 7 (bitmask 0xF3).
+    return (((0xF3u >> (word3 & 7u)) & (0xF3u >> ((word3 >> 3) & 7u)) &
+             (0xF3u >> ((word3 >> 6) & 7u)) & (0xF3u >> ((word3 >> 9) & 7u))) &
+            1u) != 0u;
 }
 
 // IMG_FMT values that are reserved on gfx10 / gfx10.3 (gfx9_plus_merged_enum.h):
 // 0, 78..127, 155, 294..511. Formats 285..293 are valid GFX10.3 / NV2X formats
 // (285 = 7E3_FLOAT / Xbox R10G10B10_7E3_A2_FLOAT, 286..287 = YCBCR, 288..293 = MM_12_IN_16_*).
-bool valid_image_format(uint32_t f) noexcept {
-    if (f == 0 || f > 293) {
+constexpr bool valid_image_format(uint32_t f) noexcept {
+    if (f == 0u || f > 293u) {
         return false;
     }
-    if (f >= 78 && f <= 127) {
+    if (f >= 78u && f <= 127u) {
         return false;
     }
-    return f != 155;
+    return f != 155u;
 }
 
-bool valid_buffer_format(uint32_t f) noexcept {
-    return f != 0 && f < 78;
+constexpr bool valid_buffer_format(uint32_t f) noexcept {
+    return f != 0u && f < 78u;
 }
 
 // ---- DXGI <-> hardware format table ----
@@ -197,6 +195,122 @@ constexpr FormatEntry kFormats[] = {
     {41, 140, kX001},  // R32_FLOAT <- IMG_FMT_32_FLOAT_CLAMP
 };
 
+constexpr uint32_t kDxgiLutSize = 192u;
+struct DxgiLutEntry {
+    uint16_t hw = 0;
+    Swizzle sel = {};
+    uint8_t valid = 0;
+};
+
+constexpr std::array<DxgiLutEntry, kDxgiLutSize> build_dxgi_lut() noexcept {
+    std::array<DxgiLutEntry, kDxgiLutSize> lut{};
+    for (const FormatEntry& e : kFormats) {
+        if (e.dxgi < kDxgiLutSize && lut[e.dxgi].valid == 0u) {
+            lut[e.dxgi] = DxgiLutEntry{static_cast<uint16_t>(e.hw), e.sel, 1u};
+        }
+    }
+    return lut;
+}
+constexpr auto kDxgiToHw = build_dxgi_lut();
+
+constexpr uint32_t kHwLutSize = 294u;
+constexpr uint32_t kMaxHwAlts = 3u;
+struct HwLutEntry {
+    uint16_t default_dxgi = 0;
+    uint16_t default_sel = 0;
+    uint16_t alt_dxgi[kMaxHwAlts] = {};
+    uint16_t alt_sel[kMaxHwAlts] = {};
+    uint8_t alt_count = 0;
+};
+
+constexpr std::array<HwLutEntry, kHwLutSize> build_hw_lut() noexcept {
+    std::array<HwLutEntry, kHwLutSize> lut{};
+    for (const FormatEntry& e : kFormats) {
+        if (e.hw >= kHwLutSize) {
+            continue;
+        }
+        HwLutEntry& dst = lut[e.hw];
+        const uint16_t psel = static_cast<uint16_t>(sel_field(e.sel));
+        if (dst.default_dxgi == 0u) {
+            dst.default_dxgi = static_cast<uint16_t>(e.dxgi);
+            dst.default_sel = psel;
+        } else if (psel != dst.default_sel) {
+            bool dup = false;
+            for (uint8_t i = 0; i < dst.alt_count; ++i) {
+                if (dst.alt_sel[i] == psel) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup && dst.alt_count < kMaxHwAlts) {
+                dst.alt_dxgi[dst.alt_count] = static_cast<uint16_t>(e.dxgi);
+                dst.alt_sel[dst.alt_count] = psel;
+                ++dst.alt_count;
+            }
+        }
+    }
+    return lut;
+}
+constexpr auto kHwToDxgi = build_hw_lut();
+
+constexpr std::array<uint8_t, 78> build_buf_fmt_bytes() noexcept {
+    std::array<uint8_t, 78> t{};
+    for (uint32_t f = 1u; f <= 6u; ++f) t[f] = 1u;
+    for (uint32_t f = 7u; f <= 19u; ++f) t[f] = 2u;
+    for (uint32_t f = 20u; f <= 61u; ++f) t[f] = 4u;
+    for (uint32_t f = 62u; f <= 71u; ++f) t[f] = 8u;
+    for (uint32_t f = 72u; f <= 74u; ++f) t[f] = 12u;
+    for (uint32_t f = 75u; f <= 77u; ++f) t[f] = 16u;
+    return t;
+}
+constexpr auto kBufFmtBytes = build_buf_fmt_bytes();
+
+constexpr bool verify_format_luts() noexcept {
+    for (const FormatEntry& e : kFormats) {
+        if (e.dxgi >= kDxgiLutSize || e.hw >= kHwLutSize) {
+            return false;
+        }
+        if (kDxgiToHw[e.dxgi].valid == 0u) {
+            return false;
+        }
+        uint32_t first_dxgi = 0;
+        for (const FormatEntry& f : kFormats) {
+            if (f.dxgi == e.dxgi) {
+                first_dxgi = f.hw;
+                break;
+            }
+        }
+        if (kDxgiToHw[e.dxgi].hw != first_dxgi) {
+            return false;
+        }
+        uint32_t expected = 0;
+        for (const FormatEntry& f : kFormats) {
+            if (f.hw == e.hw && f.sel == e.sel) {
+                expected = f.dxgi;
+                break;
+            }
+        }
+        const HwLutEntry& h = kHwToDxgi[e.hw];
+        const uint16_t psel = static_cast<uint16_t>(sel_field(e.sel));
+        uint32_t got = 0;
+        if (h.default_sel == psel) {
+            got = h.default_dxgi;
+        } else {
+            for (uint8_t i = 0; i < h.alt_count; ++i) {
+                if (h.alt_sel[i] == psel) {
+                    got = h.alt_dxgi[i];
+                    break;
+                }
+            }
+        }
+        if (got != expected) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(verify_format_luts(), "GFX10 format LUT invariant failed");
+
 int32_t to_fixed(float v, float lo, float hi, float scale) noexcept {
     if (std::isnan(v)) {
         v = lo;
@@ -242,8 +356,8 @@ bool plausible_buffer(const uint32_t w[kBufferDwords]) noexcept {
     // Bits 26..27 are LLC_NOALLOC on GFX10.3 / Xbox Series and may be non-zero.
     // resource_level is not checked: open-source drivers set it on gfx10, while the console's own
     // constant-buffer words leave it 0 (scalar loads ignore format, selects and that bit).
-    return bits(w[3], 30, 2) == 0 && valid_sels(w[3]) && valid_buffer_format(bits(w[3], 12, 7)) &&
-           bits(w[3], 19, 2) == 0 && bits(w[3], 25, 1) == 0;
+    const uint32_t w3 = w[3];
+    return (w3 & 0xC2180000u) == 0u && valid_buffer_format((w3 >> 12) & 0x7Fu) && valid_sels(w3);
 }
 
 // ---- T# ----
@@ -312,23 +426,20 @@ ImageResource decode_image(const uint32_t in[kImageDwords]) noexcept {
 }
 
 bool plausible_image(const uint32_t w[kImageDwords]) noexcept {
-    const uint32_t type = bits(w[3], 28, 4);
-    const uint32_t base_level = bits(w[3], 12, 4);
-    const uint32_t last_level = bits(w[3], 16, 4);
-    return type >= ImageType::Tex1D && bits(w[2], 31, 1) == 1 && valid_sels(w[3]) &&
-           valid_image_format(bits(w[1], 20, 9)) && base_level <= last_level && bits(w[1], 29, 1) == 0 &&
-           bits(w[2], 30, 1) == 0;
+    const uint32_t w1 = w[1];
+    const uint32_t w2 = w[2];
+    const uint32_t w3 = w[3];
+    // type >= Tex1D (8) iff bit 31 of w3 is 1; resource_level == 1 && bit 30 == 0 iff (w2 >> 30) == 2.
+    return (w3 >> 31) != 0u && (w2 >> 30) == 2u && (w1 & 0x20000000u) == 0u &&
+           ((w3 >> 12) & 0xFu) <= ((w3 >> 16) & 0xFu) &&
+           valid_image_format((w1 >> 20) & 0x1FFu) && valid_sels(w3);
 }
 
 SlotContent classify_slot(const uint32_t w[8]) noexcept {
-    bool zero = true;
-    for (int i = 0; i < 8; ++i) {
-        zero = zero && w[i] == 0;
-    }
-    if (zero) {
+    if ((w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) == 0u) {
         return SlotContent::Zero;
     }
-    if ((w[3] >> 31) != 0) {
+    if ((w[3] >> 31) != 0u) {
         return plausible_image(w) ? SlotContent::Image : SlotContent::Unknown;
     }
     return plausible_buffer(w) ? SlotContent::Buffer : SlotContent::Unknown;
@@ -395,39 +506,53 @@ bool plausible_sampler(const uint32_t w[kSamplerDwords]) noexcept {
 // ---- Formats ----
 
 bool hardware_format(uint32_t dxgi, HardwareFormat* out) noexcept {
-    for (const FormatEntry& e : kFormats) {
-        if (e.dxgi == dxgi) {
-            if (out != nullptr) {
-                out->format = e.hw;
-                out->swizzle = e.sel;
-            }
-            return true;
-        }
+    if (dxgi >= kDxgiLutSize) {
+        return false;
     }
-    return false;
+    const DxgiLutEntry& e = kDxgiToHw[dxgi];
+    if (e.valid == 0u) {
+        return false;
+    }
+    if (out != nullptr) {
+        out->format = e.hw;
+        out->swizzle = e.sel;
+    }
+    return true;
 }
 
 uint32_t dxgi_format(uint32_t hw, const Swizzle& dst_sel, bool* exact) noexcept {
-    const FormatEntry* first = nullptr;
-    for (const FormatEntry& e : kFormats) {
-        if (e.hw != hw) {
-            continue;
+    if (hw >= kHwLutSize) {
+        if (exact != nullptr) {
+            *exact = false;
         }
-        if (e.sel == dst_sel) {
+        return 0u;
+    }
+    const HwLutEntry& e = kHwToDxgi[hw];
+    if (e.default_dxgi == 0u) {
+        if (exact != nullptr) {
+            *exact = false;
+        }
+        return 0u;
+    }
+    if (((dst_sel[0] | dst_sel[1] | dst_sel[2] | dst_sel[3]) & ~7u) == 0u) {
+        const uint16_t psel = static_cast<uint16_t>(sel_field(dst_sel));
+        if (psel == e.default_sel) {
             if (exact != nullptr) {
                 *exact = true;
             }
-            return e.dxgi;
+            return e.default_dxgi;
         }
-        if (first == nullptr) {
-            first = &e;
+        for (uint8_t i = 0; i < e.alt_count; ++i) {
+            if (e.alt_sel[i] == psel) {
+                if (exact != nullptr) {
+                    *exact = true;
+                }
+                return e.alt_dxgi[i];
+            }
         }
     }
     if (exact != nullptr) {
         *exact = false;
-    }
-    if (first == nullptr) {
-        return 0u;
     }
     // Preserve BGR channel order when alpha has a custom swizzle (e.g. {Z, Y, X, Zero}) so BGRA
     // textures do not fall back to RGBA8 and swap red/blue.
@@ -438,33 +563,11 @@ uint32_t dxgi_format(uint32_t hw, const Swizzle& dst_sel, bool* exact) noexcept 
     if (hw == 1u && dst_sel[3] == Sel::X && dst_sel[0] != Sel::X && dst_sel[1] != Sel::X && dst_sel[2] != Sel::X) {
         return 65u;  // A8_UNORM
     }
-    return first->dxgi;
+    return e.default_dxgi;
 }
 
 uint32_t buffer_format_bytes(uint32_t f) noexcept {
-    switch (f) {
-    case 1: case 2: case 3: case 4: case 5: case 6:
-        return 1;
-    case 7: case 8: case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16: case 17: case 18: case 19:
-        return 2;
-    case 20: case 21: case 22: case 23: case 24: case 25: case 26: case 27: case 28: case 29:
-        return 4;
-    default:
-        break;
-    }
-    if (f >= 30 && f <= 61) {
-        return 4;  // 10_11_11, 11_11_10, 10_10_10_2, 2_10_10_10, 8_8_8_8
-    }
-    if (f >= 62 && f <= 71) {
-        return 8;  // 32_32, 16_16_16_16
-    }
-    if (f >= 72 && f <= 74) {
-        return 12;
-    }
-    if (f >= 75 && f <= 77) {
-        return 16;
-    }
-    return 0;
+    return f < kBufFmtBytes.size() ? kBufFmtBytes[f] : 0u;
 }
 
 Swizzle compose_component_mapping(const Swizzle& format_swizzle, uint32_t mapping) noexcept {
@@ -552,25 +655,14 @@ float s6_8_to_bias(uint32_t v) noexcept {
 namespace {
 
 // D3D12_TEXTURE_ADDRESS_MODE (1 wrap, 2 mirror, 3 clamp, 4 border, 5 mirror once) <-> SQ_TEX_CLAMP.
-uint32_t clamp_from_d3d12(uint32_t mode) noexcept {
-    switch (mode) {
-    case 2: return 1;  // MIRROR
-    case 3: return 2;  // CLAMP_LAST_TEXEL
-    case 4: return 6;  // CLAMP_BORDER
-    case 5: return 3;  // MIRROR_ONCE_LAST_TEXEL
-    default: return 0; // WRAP
-    }
+constexpr uint32_t clamp_from_d3d12(uint32_t mode) noexcept {
+    constexpr uint8_t kTable[6] = {0u, 0u, 1u, 2u, 6u, 3u};
+    return mode < 6u ? kTable[mode] : 0u;
 }
 
-uint32_t d3d12_from_clamp(uint32_t clamp) noexcept {
-    switch (clamp) {
-    case 1: return 2;
-    case 2: return 3;
-    case 3: return 5;
-    case 4: case 6: return 4;
-    case 5: case 7: return 5;
-    default: return 1;
-    }
+constexpr uint32_t d3d12_from_clamp(uint32_t clamp) noexcept {
+    constexpr uint8_t kTable[8] = {1u, 2u, 3u, 5u, 4u, 5u, 4u, 5u};
+    return clamp < 8u ? kTable[clamp] : 1u;
 }
 
 uint32_t aniso_ratio(uint32_t max_anisotropy) noexcept {
@@ -635,8 +727,9 @@ DegammaOverride sampler_degamma_override(const SamplerState& s) noexcept {
 
 namespace {
 
-bool is_exact_clamp(uint32_t clamp) noexcept {
-    return clamp == 0u || clamp == 1u || clamp == 2u || clamp == 3u || clamp == 6u;
+constexpr bool is_exact_clamp(uint32_t clamp) noexcept {
+    // Exact SQ_TEX_CLAMP values: 0, 1, 2, 3, 6 (bitmask 0x4F).
+    return clamp <= 6u && ((0x4Fu >> clamp) & 1u) != 0u;
 }
 
 d3d12_state::SamplerDesc convert_sampler_to_d3d12(const SamplerState& s, bool has_comparison_hint,
@@ -673,10 +766,10 @@ d3d12_state::SamplerDesc convert_sampler_to_d3d12(const SamplerState& s, bool ha
         d.max_lod = u4_8_to_lod(s.max_lod);
     }
     d.mip_lod_bias = s6_8_to_bias(s.lod_bias);
-    const float colors[3][4] = {{0, 0, 0, 0}, {0, 0, 0, 1}, {1, 1, 1, 1}};
-    const uint32_t t = s.border_color_type < 3 ? s.border_color_type : 0u;
+    static constexpr float kBorderColors[3][4] = {{0, 0, 0, 0}, {0, 0, 0, 1}, {1, 1, 1, 1}};
+    const uint32_t t = s.border_color_type < 3u ? s.border_color_type : 0u;
     for (int i = 0; i < 4; ++i) {
-        d.border_color[i] = colors[t][i];
+        d.border_color[i] = kBorderColors[t][i];
     }
     if (exact != nullptr) {
         *exact = ok;
