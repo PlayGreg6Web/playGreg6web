@@ -112,6 +112,29 @@ uint32_t prewarm_host_configure(const std::string& path, std::string* message) {
     return queued;
 }
 
+namespace {
+bool parse_u32(const char* s, uint32_t* out) {
+    if (!s || !*s || *s == '-') return false;
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(s, &end, 10);
+    if (end == s || *end != '\0') return false;
+    *out = v > 1000000ul ? 1000000u : static_cast<uint32_t>(v);
+    return true;
+}
+}  // namespace
+
+uint32_t prewarm_backlog_limit(unsigned hw_threads, const char* env) {
+    uint32_t v = 0;
+    if (parse_u32(env, &v)) return v;
+    const unsigned n = hw_threads / 2;
+    return n < 2 ? 2u : n > 16 ? 16u : n;
+}
+
+uint32_t prewarm_busy_interval_ms(const char* env, uint32_t fallback) {
+    uint32_t v = 0;
+    return parse_u32(env, &v) ? v : fallback;
+}
+
 void prewarm_host_start(PrewarmBuilder builder) {
     prewarm_host_stop();
     g_stop = false;

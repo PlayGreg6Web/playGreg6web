@@ -795,5 +795,7 @@ private:
 // capacity is free, so a pipeline prewarm submitted now does not wait behind (or slow down) the title's own
 // compiles. Readable from any thread (the prewarm builder polls it while the pump is busy).
 bool compile_idle() noexcept;
+// The outstanding count itself (shader-worker jobs plus async pipeline compiles; may briefly read < 0).
+int64_t compile_pending() noexcept;
 
 }  // namespace playgta6::gpu::native_exec

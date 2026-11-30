@@ -175,6 +175,11 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return queue_.empty() && !busy_;
     }
+    // Batches waiting behind the one executing.
+    size_t queued() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return queue_.size();
+    }
     LivePumpStats stats() const {
         std::lock_guard<std::mutex> lock(mutex_);
         LivePumpStats s = stats_;

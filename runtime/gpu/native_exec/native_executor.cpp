@@ -14379,4 +14379,6 @@ bool NativeExecutor::read_buffer(uint32_t id, uint64_t offset, uint64_t size, st
 
 bool compile_idle() noexcept { return g_compile_pending.load(std::memory_order_relaxed) <= 0; }
 
+int64_t compile_pending() noexcept { return g_compile_pending.load(std::memory_order_relaxed); }
+
 }  // namespace playgta6::gpu::native_exec

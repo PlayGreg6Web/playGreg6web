@@ -62,6 +62,25 @@ struct PrewarmBuilder {
     std::function<bool()> may_build_busy;
     uint32_t busy_interval_ms = 50;
 };
+
+// Busy-pump gate of the live executor (PrewarmBuilder::may_build_busy): a build may go ahead while fewer
+// than `backlog_limit` compiles (shader-worker jobs plus Dawn async pipeline compiles, the title's and the
+// prewarm's) are outstanding and at most kPrewarmBusyMaxQueuedBatches batches wait in the pump. A cold Dawn
+// blob cache keeps some compile running all through the load, so "no compile outstanding" (backlog_limit 0,
+// the old gate) let only ~200 of 5,801 entries through and the title reached 2,898 of them first; a
+// bounded backlog keeps the compile threads fed without queueing a deep FIFO in front of the title's work.
+inline constexpr uint64_t kPrewarmBusyMaxQueuedBatches = 2;
+inline bool prewarm_busy_build_allowed(int64_t compile_pending, uint64_t queued_batches, uint32_t backlog_limit) {
+    if (queued_batches > kPrewarmBusyMaxQueuedBatches) return false;
+    if (backlog_limit == 0) return compile_pending <= 0;
+    return compile_pending < static_cast<int64_t>(backlog_limit);
+}
+// Backlog limit: `env` (PG6_PREWARM_BACKLOG, 0 = only while no compile is outstanding) when it is a
+// number, else half the hardware threads, clamped to [2, 16].
+uint32_t prewarm_backlog_limit(unsigned hw_threads, const char* env);
+// Rate limit of busy builds in ms: `env` (PG6_PREWARM_BUSY_MS) when it is a number, else `fallback`.
+uint32_t prewarm_busy_interval_ms(const char* env, uint32_t fallback);
+
 void prewarm_host_start(PrewarmBuilder builder);
 void prewarm_host_wait();  // blocks until the queue is drained (then the thread has ended)
 void prewarm_host_stop();  // asks the thread to end and joins it

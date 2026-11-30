@@ -1226,6 +1226,28 @@ void test_pending_table() {
     CHECK(t.json(1, [](uint64_t) { return std::string("x"); }).find("\"other\": 2") != std::string::npos);
 }
 
+// The live executor's busy-pump gate: a bounded compile backlog, not "no compile outstanding" (a cold
+// Dawn blob cache keeps one running all through the load and starved the warm list).
+void test_busy_build_backlog_gate() {
+    CHECK(prewarm_busy_build_allowed(0, 0, 0));
+    CHECK(!prewarm_busy_build_allowed(1, 0, 0));        // limit 0: the old compile-idle gate
+    CHECK(prewarm_busy_build_allowed(-1, 0, 0));        // a late callback may undercount
+    CHECK(prewarm_busy_build_allowed(11, 0, 12));
+    CHECK(!prewarm_busy_build_allowed(12, 0, 12));
+    CHECK(prewarm_busy_build_allowed(3, kPrewarmBusyMaxQueuedBatches, 12));
+    CHECK(!prewarm_busy_build_allowed(0, kPrewarmBusyMaxQueuedBatches + 1, 12));  // pump queue too deep
+    CHECK(prewarm_backlog_limit(24, nullptr) == 12);
+    CHECK(prewarm_backlog_limit(2, nullptr) == 2);
+    CHECK(prewarm_backlog_limit(64, "") == 16);
+    CHECK(prewarm_backlog_limit(24, "0") == 0);
+    CHECK(prewarm_backlog_limit(24, "40") == 40);
+    CHECK(prewarm_backlog_limit(24, "x") == 12);
+    CHECK(prewarm_backlog_limit(24, "-3") == 12);
+    CHECK(prewarm_busy_interval_ms(nullptr, 5) == 5);
+    CHECK(prewarm_busy_interval_ms("50", 5) == 50);
+    CHECK(prewarm_busy_interval_ms("5ms", 5) == 5);
+}
+
 int main() {
     test_roundtrip_and_order();
     test_in_flight_cap_and_progress();

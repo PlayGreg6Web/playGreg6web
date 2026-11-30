@@ -2665,8 +2665,8 @@ int main(int argc, char** argv) {
             const uint32_t queued = gpu::prewarm_host_configure(warm_path, &message);
             std::fprintf(stderr, "[harness] pipeline warm list %s: %s (%u queued)\n", warm_path.c_str(), message.c_str(), queued);
             if (queued != 0) {
-                gpu::prewarm_host_start(
-                    {[]() { return static_cast<bool>(gpu::d3d12_xs_exports::current_device()); },
+                gpu::PrewarmBuilder builder{
+                     []() { return static_cast<bool>(gpu::d3d12_xs_exports::current_device()); },
                      [](uint32_t kind, uint64_t k0, uint64_t k1) {
                          auto device = gpu::d3d12_xs_exports::current_device();
                          return device && device->prewarm_pack_modules(kind, k0, k1);
@@ -2684,15 +2684,24 @@ int main(int argc, char** argv) {
                      // --live-executor: build only while the pump is idle, so a prewarm compile never
                      // queues ahead of the title's own batches (it starved the menu-to-ingame load).
                      []() { return !g_live_started || g_live.idle(); },
-                     // ... but a busy pump still takes one build per interval while no compile (shader
-                     // worker job, async pipeline) is outstanding: the build then neither queues behind
-                     // nor delays a compile of the title's, and the warm list is not starved by a
-                     // pump that is never idle during the load.
-                     []() { return g_live_started && ne::compile_idle(); }
+                     // ... but a busy pump still takes one build per interval while the compile backlog
+                     // (shader worker jobs, async pipelines) is below a bound and the pump queue is short
+                     // (prewarm_busy_build_allowed): a cold Dawn blob cache keeps a compile running all
+                     // through the load, and "no compile outstanding" starved the warm list there.
+                     [limit = gpu::prewarm_backlog_limit(std::thread::hardware_concurrency(),
+                                                         std::getenv("PG6_PREWARM_BACKLOG"))]() {
+                         return g_live_started &&
+                                gpu::prewarm_busy_build_allowed(ne::compile_pending(), g_live.queued(), limit);
+                     }
 #else
                      {}
 #endif
-                    });
+                };
+                builder.busy_interval_ms = gpu::prewarm_busy_interval_ms(std::getenv("PG6_PREWARM_BUSY_MS"), 5);
+                std::fprintf(stderr, "[harness] pipeline prewarm busy gate: backlog %u, every %u ms\n",
+                             gpu::prewarm_backlog_limit(std::thread::hardware_concurrency(), std::getenv("PG6_PREWARM_BACKLOG")),
+                             builder.busy_interval_ms);
+                gpu::prewarm_host_start(std::move(builder));
             }
         }
         gpu::d3d12_xs_exports::set_device_options(std::move(device_options));
