@@ -41,6 +41,7 @@ param(
     [string]$BcpackTables = $env:PLAYGTA6_BCPACK_TABLES,
     [switch]$NoBuild,
     [switch]$TrustBuild,
+    [switch]$NoBootLock,
     [switch]$Update,
     [switch]$Prebuilt,
     [object[]]$SkipShader = @(),
@@ -75,6 +76,7 @@ play_native.ps1: build (if stale) and play natively.
   -SafeSkips     skip the known GPU-hang shader (until the translator fix #2435 lands)
   -ExtraArgs a,b  further playgta6_boot options, appended after `--` (e.g. -ExtraArgs '--overlay'); with -File a lone "--opt,v1,v2" or "--opt v1" string is split into args
   -NoBuild / -TrustBuild / -DryRun / -Name <run>
+  -NoBootLock    do not take the machine-wide boot lock (one boot at a time per PC; docs/PLAY_LOCALLY.md)
   Keys: WASD stick, Enter/Space A, Backspace B, Tab View, Esc Menu, F11 fullscreen, F12 screenshot (PNG).
   Mouse look: keymap.ini [mouse] look = on; F8 releases/re-captures the cursor, a click re-captures.
   Window hotkeys (rebind in keymap.ini [hotkeys]; duplicates are a load error): fullscreen F11, screenshot F12,
@@ -130,6 +132,7 @@ if ($MaxFps -gt 0) { $argv += @("--max-fps", $MaxFps) }
 if ($FreshSetup) { $argv += "--fresh-setup" }
 if ($NoBuild) { $argv += "--no-build" }
 if ($TrustBuild) { $argv += "--trust-build" }
+if ($NoBootLock) { $argv += "--no-boot-lock" }
 if ($SaveDir) { $argv += @("--save-dir", $SaveDir) }
 # An unquoted 0x... arrives as a number (negative when the high bit is set): format numbers back as 16 hex digits.
 $skips = @()

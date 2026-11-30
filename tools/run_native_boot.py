@@ -1310,13 +1310,16 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
     lock = None
     lock_info = {"enabled": False, "waited_s": 0.0}
     if not boot_lock.disabled(env, args.no_boot_lock) and (runner is run_command or env.get("PG6_BOOT_LOCK_DIR")):
-        lock = boot_lock.BootLock(boot_lock.lock_dir(env), run_dir.name, args.boot_lock_timeout_min * 60)
+        lock = boot_lock.BootLock(boot_lock.lock_dir(env), run_dir.name, args.boot_lock_timeout_min * 60,
+                                  inherit_pid=boot_lock.held_by_env(env))
         try:
             lock.acquire()
         except TimeoutError as exc:
             watch_done.set()
             raise RunnerError(str(exc)) from exc
         lock_info = {"enabled": True, "waited_s": round(lock.waited_s, 1), "broke_stale": lock.broke_stale}
+        if lock.inherited:
+            lock_info["inherited"] = True  # a session holder (tools/boot_ab.py, boot_lock.py run) owns the lock
     try:
         code, report, relaunches = run_with_relaunch(cmd, repo, run_dir, runner, watchdog_ms / 1000 + 60)
     finally:

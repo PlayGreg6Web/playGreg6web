@@ -345,12 +345,39 @@ to look. PNGs are scaled by the target's own max, so dim HDR targets stay visibl
 
 ## One boot at a time: the machine-wide boot lock
 
-`tools/run_native_boot.py` (and so `play_local.ps1` and the `update_prebuilt.ps1` smoke gate) takes a lock file,
-`%LOCALAPPDATA%\playgta6oot.lock` (PID, start time, run name), around the game launch only (not the build), so several agents
-or terminals on one PC do not skew each other's timings or trip watchdogs. A second boot prints who holds the lock and waits
-(`--boot-lock-timeout-min`, default 60, then it errors). A lock whose PID is dead (crash, kill) is detected and broken; it is
-released on exit. The wait is recorded in `boot-report.json` as `boot_lock.waited_s`. For intentional parallel runs pass
-`--no-boot-lock` or set `PG6_NO_BOOT_LOCK=1`. Note that an interactive `--play` session holds the lock while the window is open.
+`tools/run_native_boot.py` (and so `play_native.ps1`, `play_local.ps1`, `live_vs_replay.py` and the `update_prebuilt.ps1` smoke gate)
+takes a lock file, `%LOCALAPPDATA%\playgta6\boot.lock` (PID, start time, run name), around the game launch only (not the build), so
+several agents or terminals on one PC do not skew each other's timings or trip watchdogs: an overlapping boot stretches guest sleeps
+and frame times and ruins A/B comparisons. A second boot prints who holds the lock and waits (`--boot-lock-timeout-min`, default 60,
+then it errors). A lock whose PID is dead (crash, kill) or was reused by a newer process is broken; it is released on exit. The wait
+is recorded in `boot-report.json` as `boot_lock.waited_s`. For intentional parallel runs pass `--no-boot-lock` (`-NoBootLock` for
+`play_native.ps1`) or set `PG6_NO_BOOT_LOCK=1`. An interactive `--play` session holds the lock while the window is open.
+
+Anything that starts `playgta6_boot` by other means takes the same lock with the CLI:
+
+```
+python tools/boot_lock.py status                         # who holds it (exit 0 free, 1 held)
+python tools/boot_lock.py wait --timeout-min 30          # block until it is free
+python tools/boot_lock.py run --name mytest -- C:\path\playgta6_boot.exe ...   # hold it while the command runs
+```
+
+### A/B comparison of two harnesses
+
+`tools/boot_ab.py` boots a control and a candidate harness back to back (same flags, N repeats, `--alternate` flips the order each
+repeat), holding the boot lock for the whole session, then prints one table of the means per side with delta and delta %: heavy
+frame ms (mean / median / p90, as `tools/boot_compare.py`), executor / encode / flush / GPU ms, device errors, traps, guest_sleep
+overshoot p50 / p90 / p99 and the power state (execution-speed opt-out, OS throttling, timer resolution). A run is flagged
+`HOST BUSY` (exit code 1: do not trust its timings) when its guest_sleep overshoot p90 is above 2 ms, another heavy process
+(another boot, a compiler) ran right before or after it, the lock was off, or its time span overlaps another run's.
+
+```
+python tools/boot_ab.py --control-harness A\playgta6_boot.exe --candidate-harness B\playgta6_boot.exe --repeats 3 --alternate ^
+    --first-seconds 240 -- --preset long --trust-build --exe <game.exe> --game-dir <package> --max-ms 300000
+```
+
+Everything after `--` goes to `run_native_boot.py` for every run; `--control-build-dir` / `--candidate-build-dir` and
+`--control-args` / `--candidate-args` set per-side options. Use the same harness for both sides (A/A) to see the noise floor.
+`--control-run RUN` / `--candidate-run RUN` compare finished runs without booting; `--dry-run` prints the commands.
 
 ## Native boot: fast, safe repeat builds
 
