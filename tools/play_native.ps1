@@ -89,8 +89,7 @@ if ($Prebuilt) {
         if ($LASTEXITCODE -eq 0 -and "$n" -match '^\d+$') { $behind = $n }
     } catch { }
     Write-Host "[prebuilt] $pdir built from $pc ($behind commits behind origin/main). Refresh: .\tools\update_prebuilt.ps1"
-    $RunsDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "playgta6
-uns\$(Split-Path -Leaf ([IO.Path]::GetFullPath($pdir)))" } else { "$([IO.Path]::GetFullPath($pdir).TrimEnd(''))-runs" }
+    $RunsDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "playgta6\runs\$(Split-Path -Leaf ([IO.Path]::GetFullPath($pdir)))" } else { "$([IO.Path]::GetFullPath($pdir).TrimEnd('\/'))-runs" }
     Write-Host "[prebuilt] runs go to $RunsDir (the prebuilt itself is never written)"
     if ($DryRun) { Write-Host "[dry-run] python tools/prebuilt_stale.py --prebuilt $pdir --repo $repo" }
     try { & python (Join-Path $PSScriptRoot "prebuilt_stale.py") --prebuilt $pdir --repo $repo } catch { }

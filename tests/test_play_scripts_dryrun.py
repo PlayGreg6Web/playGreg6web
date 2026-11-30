@@ -54,6 +54,16 @@ class PlayScriptsDryRunTests(unittest.TestCase):
         out = self.run_script("play_native.ps1", *base, "-ExtraArgs", "--overlay", PLAYGTA6_PREBUILT_DIR=str(self.tmp))
         self.assertTrue(out.rstrip().endswith("-- --overlay"), out)
 
+    def test_play_native_prebuilt_run_dir_and_input_script(self) -> None:
+        la = self.tmp / "la"
+        out = self.run_script("play_native.ps1", "-Prebuilt", "-Name", "dry3", "-ShaderPack", str(self.pack),
+                              "-InputScript", "menu-to-ingame", "-SafeSkips", "-ExtraArgs", "--overlay",
+                              PLAYGTA6_PREBUILT_DIR=str(self.tmp), LOCALAPPDATA=str(la))
+        self.assertIn(f"[dry-run] run dir: {la / 'playgta6' / 'runs' / self.tmp.name / 'dry3'}", out)
+        self.assertIn("--preset menu-to-ingame --name dry3 --play", out)
+        self.assertIn("-- --skip-shader 0x694fe11e60e62233", out)
+        self.assertIn("--overlay", out)
+
     def test_play_local_prebuilt(self) -> None:
         out = self.run_script("play_local.ps1", "-Prebuilt", "-Name", "dry2", "-PrebuiltDir", str(self.tmp))
         self.assertIn("prebuilt_stale.py --prebuilt", out)
