@@ -2,6 +2,7 @@
 #include "os/xbox_scarlett_guest.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cctype>
@@ -10,6 +11,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -22,6 +24,7 @@
 #include "guest/guest_runtime.h"
 #include "os/bcpack.h"
 #include "os/os_shim.h"
+#include "os/vmem.h"
 #include "os/win32_kernel.h"
 #include "os/win32_loader.h"
 #include "os/xbox_scarlett.h"
@@ -183,7 +186,8 @@ Registry& registry() {
     static Registry* r = new Registry;  // never destroyed: objects may outlive static teardown
     return *r;
 }
-// Worker heartbeat: when the current batch started (0 = idle) and how many batches ran.
+// Worker heartbeat: active batch count, when the current busy period started (0 = idle), and total batches.
+std::atomic<uint32_t> g_active_batches{0};
 std::atomic<int64_t> g_worker_busy_since_ms{0};
 std::atomic<uint64_t> g_worker_batches{0};
 
@@ -201,14 +205,29 @@ constexpr uint8_t kDistExtra[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6,
                                     6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
 constexpr uint8_t kCodeLengthOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
 
-constexpr int kFastBits = 10;
+constexpr std::array<uint8_t, 256> kByteReverse = [] {
+    std::array<uint8_t, 256> t{};
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint8_t r = 0;
+        for (int b = 0; b < 8; ++b) {
+            r = static_cast<uint8_t>((r << 1) | ((i >> b) & 1u));
+        }
+        t[i] = r;
+    }
+    return t;
+}();
 
-struct Huffman {
-    uint16_t count[16]{};
-    uint16_t symbol[288]{};
+template <int FastBits, int MaxSyms>
+struct HuffmanTable {
+    static constexpr int kFastBits = FastBits;
+    static constexpr uint32_t kFastSize = 1u << FastBits;
+    static constexpr uint32_t kFastMask = kFastSize - 1u;
+
+    uint16_t count[16];
+    uint16_t symbol[MaxSyms];
     // Fast table indexed by the next kFastBits input bits (LSB first): (symbol << 4) | length,
-    // 0 for codes longer than kFastBits.
-    uint16_t fast[1u << kFastBits]{};
+    // 0 for codes longer than kFastBits or unused codes.
+    uint16_t fast[kFastSize];
 
     // false for an over-subscribed set of lengths (incomplete sets decode until an unused code).
     bool build(const uint8_t* lengths, int n) {
@@ -237,20 +256,19 @@ struct Huffman {
                 symbol[offs[lengths[i]]++] = static_cast<uint16_t>(i);
             }
         }
-        // Canonical codes, then the reversed (LSB-first) fast entries.
+        // Canonical codes, then the reversed (LSB-first) fast entries up to kFastBits.
         uint32_t code = 0;
         int index = 0;
-        for (int len = 1; len <= 15; ++len) {
+        const int fast_max = std::min(15, kFastBits);
+        for (int len = 1; len <= fast_max; ++len) {
+            const uint32_t step = 1u << len;
+            const int shift = 16 - len;
             for (int k = 0; k < count[len]; ++k, ++code, ++index) {
-                if (len > kFastBits) {
-                    continue;
-                }
-                uint32_t rev = 0;
-                for (int b = 0; b < len; ++b) {
-                    rev |= ((code >> b) & 1u) << (len - 1 - b);
-                }
+                const uint32_t rev16 = (static_cast<uint32_t>(kByteReverse[code & 0xFFu]) << 8) |
+                                       static_cast<uint32_t>(kByteReverse[(code >> 8) & 0xFFu]);
+                const uint32_t rev = rev16 >> shift;
                 const uint16_t entry = static_cast<uint16_t>((symbol[index] << 4) | len);
-                for (uint32_t fill = rev; fill < (1u << kFastBits); fill += (1u << len)) {
+                for (uint32_t fill = rev; fill < kFastSize; fill += step) {
                     fast[fill] = entry;
                 }
             }
@@ -260,10 +278,20 @@ struct Huffman {
     }
 };
 
+// Per-worker reusable inflate tables (~4 KiB, zero heap allocations, no per-block stack zeroing).
+struct InflateWorkspace {
+    HuffmanTable<7, 19> lencode;
+    HuffmanTable<10, 288> lit;
+    HuffmanTable<9, 32> dist;
+    uint8_t lengths[320];
+
+    void reset() noexcept { std::memset(lengths, 0, sizeof(lengths)); }
+};
+
 class Inflater {
 public:
-    Inflater(const uint8_t* src, size_t len, uint8_t* dst, size_t cap)
-        : src_(src), len_(len), dst_(dst), cap_(cap) {}
+    Inflater(const uint8_t* src, size_t len, uint8_t* dst, size_t cap, InflateWorkspace& ws)
+        : src_(src), len_(len), dst_(dst), cap_(cap), ws_(ws) {}
 
     InflateStatus run() {
         for (;;) {
@@ -352,18 +380,17 @@ private:
     }
 
     // Symbol or -1 (truncated) / -2 (invalid code).
-    int decode(const Huffman& h) {
-        if (bitcnt_ < kFastBits) {
-            need(kFastBits);  // may come up short at the end of the input
+    template <typename Table>
+    int decode(const Table& h) {
+        if (bitcnt_ < Table::kFastBits) {
+            need(Table::kFastBits);  // may come up short at the end of the input
         }
-        if (bitcnt_ >= kFastBits) {
-            const uint16_t e = h.fast[bitbuf_ & ((1u << kFastBits) - 1)];
-            if (e != 0) {
-                const int len = e & 15;
-                bitbuf_ >>= len;
-                bitcnt_ -= len;
-                return e >> 4;
-            }
+        const uint16_t e = h.fast[bitbuf_ & Table::kFastMask];
+        const int elen = e & 15;
+        if (e != 0 && elen <= bitcnt_) {
+            bitbuf_ >>= elen;
+            bitcnt_ -= elen;
+            return e >> 4;
         }
         int code = 0;
         int first = 0;
@@ -411,52 +438,179 @@ private:
         return InflateStatus::Ok;
     }
 
-    InflateStatus codes(const Huffman& lit, const Huffman& dist) {
-        for (;;) {
-            int sym = decode(lit);
-            if (sym < 0) {
-                return sym == -1 ? InflateStatus::Truncated : InflateStatus::BadData;
+    template <typename LitTable, typename DistTable>
+    InflateStatus codes(const LitTable& lit, const DistTable& dist) {
+        // Hoist bit-stream and output cursors into locals so writes through uint8_t* dst do not
+        // force strict-aliasing reloads of member fields on every decoded symbol.
+        const uint8_t* const src = src_;
+        const size_t len = len_;
+        uint8_t* const dst = dst_;
+        const size_t cap = cap_;
+        size_t pos = pos_;
+        size_t out = out_;
+        uint64_t bitbuf = bitbuf_;
+        int bitcnt = bitcnt_;
+
+        auto commit = [&] {
+            pos_ = pos;
+            out_ = out;
+            bitbuf_ = bitbuf;
+            bitcnt_ = bitcnt;
+        };
+
+        auto refill = [&] {
+            if constexpr (std::endian::native == std::endian::little) {
+                if (bitcnt < 56 && pos + 8 <= len) [[likely]] {
+                    uint64_t w = 0;
+                    std::memcpy(&w, src + pos, sizeof(w));
+                    const int bytes = (63 - bitcnt) >> 3;
+                    const uint64_t mask = (uint64_t{1} << (bytes * 8)) - 1u;
+                    bitbuf |= (w & mask) << bitcnt;
+                    pos += static_cast<size_t>(bytes);
+                    bitcnt += bytes * 8;
+                    return;
+                }
             }
-            if (sym < 256) {
-                if (out_ == cap_) {
+            while (bitcnt < 56 && pos < len) {
+                bitbuf |= static_cast<uint64_t>(src[pos++]) << bitcnt;
+                bitcnt += 8;
+            }
+        };
+
+        auto decode_slow = [&](const auto& h) -> int {
+            int code = 0;
+            int first = 0;
+            int index = 0;
+            for (int clen = 1; clen <= 15; ++clen) {
+                if (bitcnt == 0) {
+                    if (pos >= len) {
+                        return -1;
+                    }
+                    bitbuf = src[pos++];
+                    bitcnt = 8;
+                }
+                const int bit = static_cast<int>(bitbuf & 1u);
+                bitbuf >>= 1;
+                --bitcnt;
+                code |= bit;
+                const int count = h.count[clen];
+                if (code - count < first) {
+                    return h.symbol[index + (code - first)];
+                }
+                index += count;
+                first += count;
+                first <<= 1;
+                code <<= 1;
+            }
+            return -2;
+        };
+
+        for (;;) {
+            if (bitcnt < LitTable::kFastBits) {
+                refill();
+            }
+            int sym;
+            const uint16_t le = lit.fast[bitbuf & LitTable::kFastMask];
+            const int llen = le & 15;
+            if (le != 0 && llen <= bitcnt) [[likely]] {
+                bitbuf >>= llen;
+                bitcnt -= llen;
+                sym = le >> 4;
+            } else {
+                sym = decode_slow(lit);
+                if (sym < 0) {
+                    commit();
+                    return sym == -1 ? InflateStatus::Truncated : InflateStatus::BadData;
+                }
+            }
+
+            if (sym < 256) [[likely]] {
+                if (out == cap) [[unlikely]] {
+                    commit();
                     return InflateStatus::OutputTooSmall;
                 }
-                dst_[out_++] = static_cast<uint8_t>(sym);
+                dst[out++] = static_cast<uint8_t>(sym);
                 continue;
             }
-            if (sym == 256) {
+            if (sym == 256) [[unlikely]] {
+                commit();
                 return InflateStatus::Ok;
             }
             sym -= 257;
-            if (sym >= 29) {
+            if (sym >= 29) [[unlikely]] {
+                commit();
                 return InflateStatus::BadData;
             }
-            uint32_t extra = 0;
-            if (!bits(kLengthExtra[sym], &extra)) {
+
+            // One refill guarantees >= 56 bits when pos + 8 <= len, covering length extra (<=5),
+            // distance fast lookup (<=9), and distance extra (<=13) without another refill.
+            if (bitcnt < 27) {
+                refill();
+            }
+            const int lextra = kLengthExtra[sym];
+            if (bitcnt < lextra) [[unlikely]] {
+                commit();
                 return InflateStatus::Truncated;
             }
-            const size_t length = kLengthBase[sym] + extra;
-            const int dsym = decode(dist);
-            if (dsym < 0) {
-                return dsym == -1 ? InflateStatus::Truncated : InflateStatus::BadData;
+            const size_t length = kLengthBase[sym] + static_cast<size_t>(bitbuf & ((uint64_t{1} << lextra) - 1u));
+            bitbuf >>= lextra;
+            bitcnt -= lextra;
+
+            int dsym;
+            const uint16_t de = dist.fast[bitbuf & DistTable::kFastMask];
+            const int dlen = de & 15;
+            if (de != 0 && dlen <= bitcnt) [[likely]] {
+                bitbuf >>= dlen;
+                bitcnt -= dlen;
+                dsym = de >> 4;
+            } else {
+                dsym = decode_slow(dist);
+                if (dsym < 0) {
+                    commit();
+                    return dsym == -1 ? InflateStatus::Truncated : InflateStatus::BadData;
+                }
             }
-            if (dsym >= 30) {
+            if (dsym >= 30) [[unlikely]] {
+                commit();
                 return InflateStatus::BadData;
             }
-            if (!bits(kDistExtra[dsym], &extra)) {
-                return InflateStatus::Truncated;
+
+            const int dextra = kDistExtra[dsym];
+            if (bitcnt < dextra) {
+                refill();
+                if (bitcnt < dextra) [[unlikely]] {
+                    commit();
+                    return InflateStatus::Truncated;
+                }
             }
-            const size_t distance = kDistBase[dsym] + extra;
-            if (distance > out_) {
+            const size_t distance = kDistBase[dsym] + static_cast<size_t>(bitbuf & ((uint64_t{1} << dextra) - 1u));
+            bitbuf >>= dextra;
+            bitcnt -= dextra;
+
+            if (distance > out) [[unlikely]] {
+                commit();
                 return InflateStatus::BadData;
             }
-            if (cap_ - out_ < length) {
+            if (cap - out < length) [[unlikely]] {
+                commit();
                 return InflateStatus::OutputTooSmall;
             }
-            uint8_t* d = dst_ + out_;
-            const uint8_t* s = d - distance;
+            uint8_t* const d = dst + out;
+            const uint8_t* const s = d - distance;
             if (distance >= length) {
-                std::memcpy(d, s, length);
+                if (length == 3) {
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
+                } else if (length <= 7) {
+                    std::memcpy(d, s, 4);
+                    std::memcpy(d + length - 4, s + length - 4, 4);
+                } else if (length <= 16) {
+                    std::memcpy(d, s, 8);
+                    std::memcpy(d + length - 8, s + length - 8, 8);
+                } else {
+                    std::memcpy(d, s, length);
+                }
             } else if (distance == 1) {
                 std::memset(d, s[0], length);
             } else {
@@ -468,13 +622,13 @@ private:
                     copied += chunk;
                 }
             }
-            out_ += length;
+            out += length;
         }
     }
 
     InflateStatus fixed() {
         static const auto tables = [] {
-            std::pair<Huffman, Huffman> t;
+            std::pair<HuffmanTable<10, 288>, HuffmanTable<9, 32>> t{};
             uint8_t lengths[288];
             int i = 0;
             for (; i < 144; ++i) lengths[i] = 8;
@@ -502,7 +656,8 @@ private:
         if (nlen > 286 || ndist > 30) {
             return InflateStatus::BadData;
         }
-        uint8_t lengths[320]{};
+        uint8_t* const lengths = ws_.lengths;
+        std::memset(lengths, 0, 19);
         for (uint32_t i = 0; i < ncode; ++i) {
             uint32_t v = 0;
             if (!bits(3, &v)) {
@@ -510,13 +665,12 @@ private:
             }
             lengths[kCodeLengthOrder[i]] = static_cast<uint8_t>(v);
         }
-        Huffman lencode;
-        if (!lencode.build(lengths, 19)) {
+        if (!ws_.lencode.build(lengths, 19)) {
             return InflateStatus::BadData;
         }
         uint32_t index = 0;
         while (index < nlen + ndist) {
-            const int sym = decode(lencode);
+            const int sym = decode(ws_.lencode);
             if (sym < 0) {
                 return sym == -1 ? InflateStatus::Truncated : InflateStatus::BadData;
             }
@@ -549,25 +703,24 @@ private:
             if (index + repeat > nlen + ndist) {
                 return InflateStatus::BadData;
             }
-            while (repeat-- != 0) {
-                lengths[index++] = value;
-            }
+            std::memset(lengths + index, value, repeat);
+            index += repeat;
         }
         if (lengths[256] == 0) {
             return InflateStatus::BadData;  // no end-of-block code
         }
-        Huffman lit;
-        Huffman dist;
-        if (!lit.build(lengths, static_cast<int>(nlen)) || !dist.build(lengths + nlen, static_cast<int>(ndist))) {
+        if (!ws_.lit.build(lengths, static_cast<int>(nlen)) ||
+            !ws_.dist.build(lengths + nlen, static_cast<int>(ndist))) {
             return InflateStatus::BadData;
         }
-        return codes(lit, dist);
+        return codes(ws_.lit, ws_.dist);
     }
 
     const uint8_t* src_;
     size_t len_;
     uint8_t* dst_;
     size_t cap_;
+    InflateWorkspace& ws_;
     size_t pos_ = 0;
     size_t out_ = 0;
     uint64_t bitbuf_ = 0;
@@ -611,6 +764,35 @@ uint32_t adler32(const uint8_t* data, size_t len) {
     return (b << 16) | a;
 }
 
+InflateStatus inflate_stream_with_workspace(InflateWorkspace& ws,
+                                            const uint8_t* src,
+                                            size_t src_len,
+                                            uint8_t* dst,
+                                            size_t dst_cap,
+                                            size_t* out_len) {
+    *out_len = 0;
+    ws.reset();
+    const bool zlib = src_len >= 2 && (src[0] & 0x0F) == 8 && (src[0] >> 4) <= 7 &&
+                      ((static_cast<uint32_t>(src[0]) << 8) | src[1]) % 31 == 0;
+    if (zlib && (src[1] & 0x20) != 0) {
+        return InflateStatus::BadHeader;  // preset dictionary
+    }
+    const size_t skip = zlib ? 2 : 0;
+    Inflater inf(src + skip, src_len - skip, dst, dst_cap, ws);
+    const InflateStatus st = inf.run();
+    *out_len = inf.produced();
+    if (st != InflateStatus::Ok || !zlib) {
+        return st;
+    }
+    const size_t p = skip + inf.byte_position();
+    if (src_len - p < 4) {
+        return InflateStatus::Truncated;
+    }
+    const uint32_t expected = (static_cast<uint32_t>(src[p]) << 24) | (static_cast<uint32_t>(src[p + 1]) << 16) |
+                              (static_cast<uint32_t>(src[p + 2]) << 8) | src[p + 3];
+    return adler32(dst, *out_len) == expected ? InflateStatus::Ok : InflateStatus::ChecksumMismatch;
+}
+
 // ---------------------------------------------------------------------------
 // Host file access (O12 objects)
 // ---------------------------------------------------------------------------
@@ -625,7 +807,8 @@ Pg6IDStorageFactory* acquire_host_factory() {
 
 // Reusable uninitialized byte buffer for DirectStorage I/O staging and decompression scratch.
 // Avoids std::vector<uint8_t>::resize() zero-filling megabytes right before file reads or inflate
-// overwrite every byte. Retains capacity across batches up to kMaxRetainedBufferBytes.
+// overwrite every byte. Retains capacity across batches up to a per-buffer cap and releases all
+// memory once the worker goes idle (#1077).
 class UninitByteBuffer {
 public:
     bool resize(size_t n) {
@@ -663,6 +846,12 @@ public:
             buf_.reset();
             cap_ = 0u;
         }
+    }
+
+    void release() {
+        buf_.reset();
+        size_ = 0u;
+        cap_ = 0u;
     }
 
 private:
@@ -730,9 +919,17 @@ private:
     size_t count_ = 0u;
 };
 
-// Synchronous reads directly through the O12 host file object, plus per-worker scratch buffers.
+// Synchronous reads directly through the O12 host file object, plus bounded per-worker scratch
+// buffers and reusable inflate workspace.
 class HostReader {
 public:
+    struct ReadSpan {
+        size_t begin = 0;     // start index in file_reads
+        size_t end = 0;       // exclusive end index in file_reads
+        uint64_t start = 0;   // file byte offset
+        uint64_t length = 0;  // total coalesced byte span
+    };
+
     HostReader() = default;
     ~HostReader() = default;
     HostReader(const HostReader&) = delete;
@@ -743,26 +940,72 @@ public:
         return scarlett::dstorage_file_read_at(file, offset, dst, size);
     }
 
-    // Per-worker reusable scratch buffers (trimmed if capacity ever exceeds 8 MiB).
-    static constexpr size_t kMaxRetainedBufferBytes = 8u * 1024u * 1024u;
+    // Per-worker retained scratch caps during active streaming bursts (#1077 memory budget):
+    // staging covers the default 4 MiB coalesced span; scratch covers typical 64 KiB..1 MiB chunks;
+    // intermediate is allocated only for combined zlib+BCPack requests.
+    static constexpr size_t kMaxRetainedStagingBytes = 4u * 1024u * 1024u;
+    static constexpr size_t kMaxRetainedScratchBytes = 1u * 1024u * 1024u;
+    static constexpr size_t kMaxRetainedIntermediateBytes = 512u * 1024u;
+    static constexpr size_t kMaxRetainedVectorBytes = 1u * 1024u * 1024u;
+
     UninitByteBuffer staging;
     UninitByteBuffer scratch;
     UninitByteBuffer intermediate;
+    InflateWorkspace inflate_ws;
+
+    // Batch-planning vectors (owned exclusively by the queue's owning worker during run_batch).
+    std::vector<size_t> mem_reads;
     std::vector<size_t> file_reads;
+    std::vector<ReadSpan> spans;
     std::vector<HResult> results;
 
-    void trim_buffers() {
-        staging.trim(kMaxRetainedBufferBytes);
-        scratch.trim(kMaxRetainedBufferBytes);
-        intermediate.trim(kMaxRetainedBufferBytes);
+    // Trims only decompression scratch (safe for leaf helpers without touching staging or plan vectors).
+    void trim_deliver_buffers() {
+        scratch.trim(kMaxRetainedScratchBytes);
+        intermediate.trim(kMaxRetainedIntermediateBytes);
+    }
+
+    // Trims staging + decompression scratch (safe for span helpers without touching plan vectors).
+    void trim_scratch_buffers() {
+        staging.trim(kMaxRetainedStagingBytes);
+        trim_deliver_buffers();
+    }
+
+    // Clears and trims batch-planning vectors at the end of run_batch().
+    void trim_batch_vectors() {
+        mem_reads.clear();
+        if (mem_reads.capacity() * sizeof(size_t) > kMaxRetainedVectorBytes) {
+            std::vector<size_t>().swap(mem_reads);
+        }
         file_reads.clear();
-        if (file_reads.capacity() * sizeof(size_t) > kMaxRetainedBufferBytes) {
+        if (file_reads.capacity() * sizeof(size_t) > kMaxRetainedVectorBytes) {
             std::vector<size_t>().swap(file_reads);
         }
+        spans.clear();
+        if (spans.capacity() * sizeof(ReadSpan) > kMaxRetainedVectorBytes) {
+            std::vector<ReadSpan>().swap(spans);
+        }
         results.clear();
-        if (results.capacity() * sizeof(HResult) > kMaxRetainedBufferBytes) {
+        if (results.capacity() * sizeof(HResult) > kMaxRetainedVectorBytes) {
             std::vector<HResult>().swap(results);
         }
+    }
+
+    bool has_retained_buffers() const {
+        return staging.capacity() > 0u || scratch.capacity() > 0u || intermediate.capacity() > 0u ||
+               mem_reads.capacity() > 0u || file_reads.capacity() > 0u || spans.capacity() > 0u ||
+               results.capacity() > 0u;
+    }
+
+    // Releases all retained buffers when a worker goes idle so streaming RAM returns to the OS (#1077).
+    void release_all_buffers() {
+        staging.release();
+        scratch.release();
+        intermediate.release();
+        std::vector<size_t>().swap(mem_reads);
+        std::vector<size_t>().swap(file_reads);
+        std::vector<ReadSpan>().swap(spans);
+        std::vector<HResult>().swap(results);
     }
 };
 
@@ -902,20 +1145,71 @@ private:
 class DStorageQueue;
 
 
-// Worker pool executing submitted queue work (one queue is never run by two workers at once).
+// Worker pool executing submitted queue batches and intra-batch parallel work (one queue's fence
+// order is owned by one worker at a time, while independent spans and compressed chunks within a
+// batch fan out across idle workers on the same pool).
 class Scheduler {
 public:
     void post(com::Ref<DStorageQueue> queue);
     void shutdown();
+
+    // Runs `fn(index, worker_reader)` for every index in [0, count) across the worker pool.
+    // The calling worker participates directly so progress is guaranteed even when all other
+    // workers are busy (or worker_threads == 1).
+    // Two-level DAG: `is_leaf == false` (Level 1: spans) may invoke nested `is_leaf == true`
+    // (Level 2: per-chunk deliver); leaf tasks must never invoke `run_parallel`.
+    template <typename Fn>
+    void run_parallel(size_t count, HostReader& caller_reader, bool is_leaf, Fn&& fn) {
+        if (count == 0u) {
+            return;
+        }
+        if (count == 1u || active_worker_count_.load(std::memory_order_relaxed) <= 1u) {
+            for (size_t i = 0; i < count; ++i) {
+                fn(i, caller_reader);
+            }
+            return;
+        }
+        struct Thunk {
+            std::remove_reference_t<Fn>* fn;
+            static void call(void* ctx, size_t idx, HostReader& r) {
+                (*static_cast<Thunk*>(ctx)->fn)(idx, r);
+            }
+        } thunk{&fn};
+        run_parallel_impl(count, caller_reader, is_leaf, &Thunk::call, &thunk);
+    }
+
     ~Scheduler();
 
 private:
+    struct ParallelJob {
+        using Fn = void (*)(void* ctx, size_t index, HostReader& reader);
+        Fn fn = nullptr;
+        void* ctx = nullptr;
+        size_t count = 0;
+        bool is_leaf = false;
+        std::atomic<size_t> next{0};
+        std::atomic<uint32_t> active_helpers{0};
+    };
+
     void worker();
+    void run_parallel_impl(size_t count,
+                           HostReader& caller_reader,
+                           bool is_leaf,
+                           ParallelJob::Fn fn,
+                           void* ctx);
+    ParallelJob* claim_job_locked(bool leaf_only);
+    void run_helper_job(ParallelJob* job, HostReader& reader, const ParallelJob* stop_when_idle);
+
+    static constexpr auto kIdleTrimTimeout = std::chrono::milliseconds(250);
 
     std::mutex mutex_;
     std::condition_variable cv_;
+    std::condition_variable done_cv_;
     CircularRing<com::Ref<DStorageQueue>> ready_;
+    std::vector<ParallelJob*> active_jobs_;
     std::vector<std::thread> threads_;
+    std::atomic<uint32_t> active_worker_count_{0};
+    std::atomic<bool> has_ready_queue_{false};
     bool stop_ = false;
 };
 
@@ -1185,13 +1479,12 @@ private:
         }
     }
 
-    // Executes the requests of one batch (worker thread); returns per-request results.
+    // Executes the requests of one batch (worker thread, fanning out across the pool); returns per-request results.
     void execute(HostReader& reader, std::vector<Item>& items, std::vector<HResult>& results);
     HResult deliver(const Item& item,
                     const uint8_t* data,
                     size_t len,
-                    UninitByteBuffer& scratch,
-                    UninitByteBuffer& intermediate,
+                    HostReader& reader,
                     const bcpack::Tables* bcpack_tables);
     HResult write_destination(const DStorageRequest& r, const uint8_t* data, size_t len);
 
@@ -1222,31 +1515,150 @@ Scheduler::~Scheduler() {
 void Scheduler::post(com::Ref<DStorageQueue> queue) {
     std::lock_guard<std::mutex> lock(mutex_);
     ready_.push_back(std::move(queue));
+    has_ready_queue_.store(true, std::memory_order_relaxed);
     const uint32_t want = std::clamp<uint32_t>(counters().worker_threads.load(std::memory_order_relaxed), 1, 16);
     while (threads_.size() < want) {
         threads_.emplace_back([this] { worker(); });
     }
+    active_worker_count_.store(static_cast<uint32_t>(threads_.size()), std::memory_order_relaxed);
     cv_.notify_one();
+}
+
+Scheduler::ParallelJob* Scheduler::claim_job_locked(bool leaf_only) {
+    for (ParallelJob* j : active_jobs_) {
+        if (leaf_only && !j->is_leaf) {
+            continue;
+        }
+        if (j->next.load(std::memory_order_relaxed) < j->count) {
+            j->active_helpers.fetch_add(1, std::memory_order_relaxed);
+            return j;
+        }
+    }
+    return nullptr;
+}
+
+void Scheduler::run_helper_job(ParallelJob* job, HostReader& reader, const ParallelJob* stop_when_idle) {
+    for (;;) {
+        if (stop_when_idle != nullptr &&
+            stop_when_idle->active_helpers.load(std::memory_order_acquire) == 0u) {
+            break;
+        }
+        if (stop_when_idle == nullptr && has_ready_queue_.load(std::memory_order_relaxed)) {
+            break;  // yield back to a newly submitted queue batch
+        }
+        const size_t idx = job->next.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= job->count) {
+            break;
+        }
+        job->fn(job->ctx, idx, reader);
+    }
+    reader.trim_scratch_buffers();
+    // Never dereference `job` after decrementing active_helpers: the owner may destroy it on the
+    // stack as soon as it observes 0.
+    if (job->active_helpers.fetch_sub(1, std::memory_order_acq_rel) == 1u) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        done_cv_.notify_all();
+    }
+}
+
+void Scheduler::run_parallel_impl(size_t count,
+                                  HostReader& caller_reader,
+                                  bool is_leaf,
+                                  ParallelJob::Fn fn,
+                                  void* ctx) {
+    ParallelJob job;
+    job.fn = fn;
+    job.ctx = ctx;
+    job.count = count;
+    job.is_leaf = is_leaf;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (active_jobs_.capacity() < 16u) {
+            active_jobs_.reserve(16u);
+        }
+        active_jobs_.push_back(&job);
+    }
+    cv_.notify_all();
+    if (is_leaf) {
+        done_cv_.notify_all();
+    }
+
+    for (;;) {
+        const size_t idx = job.next.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= count) {
+            break;
+        }
+        fn(ctx, idx, caller_reader);
+    }
+
+    std::unique_lock<std::mutex> lock(mutex_);
+    auto it = std::find(active_jobs_.begin(), active_jobs_.end(), &job);
+    if (it != active_jobs_.end()) {
+        active_jobs_.erase(it);
+    }
+    while (job.active_helpers.load(std::memory_order_acquire) != 0u) {
+        if (!is_leaf) {
+            if (ParallelJob* leaf = claim_job_locked(/*leaf_only=*/true)) {
+                lock.unlock();
+                run_helper_job(leaf, caller_reader, &job);
+                lock.lock();
+                continue;
+            }
+        }
+        done_cv_.wait(lock);
+    }
 }
 
 void Scheduler::worker() {
     HostReader reader;
     for (;;) {
         com::Ref<DStorageQueue> queue;
+        ParallelJob* helper_job = nullptr;
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            cv_.wait(lock, [&] { return stop_ || !ready_.empty(); });
-            if (ready_.empty()) {
-                return;  // stopping, nothing left
+            auto has_work = [&] {
+                if (stop_ || !ready_.empty()) {
+                    return true;
+                }
+                for (ParallelJob* j : active_jobs_) {
+                    if (j->next.load(std::memory_order_relaxed) < j->count) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (!has_work()) {
+                if (reader.has_retained_buffers()) {
+                    if (!cv_.wait_for(lock, kIdleTrimTimeout, has_work)) {
+                        lock.unlock();
+                        reader.release_all_buffers();
+                        continue;
+                    }
+                } else {
+                    cv_.wait(lock, has_work);
+                }
             }
-            queue = ready_.pop_front();
+            if (!ready_.empty()) {
+                queue = ready_.pop_front();
+                has_ready_queue_.store(!ready_.empty(), std::memory_order_relaxed);
+            } else if (stop_) {
+                return;  // stopping, nothing left
+            } else {
+                helper_job = claim_job_locked(/*leaf_only=*/false);
+            }
         }
-        if (queue->run_batch(reader)) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            ready_.push_back(std::move(queue));
-            cv_.notify_one();
+        if (queue) {
+            if (queue->run_batch(reader)) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ready_.push_back(std::move(queue));
+                has_ready_queue_.store(true, std::memory_order_relaxed);
+                cv_.notify_one();
+            }
+            // Dropping the reference here may destroy the queue (outside the scheduler lock).
+        } else if (helper_job != nullptr) {
+            run_helper_job(helper_job, reader, nullptr);
         }
-        // Dropping the reference here may destroy the queue (outside the scheduler lock).
     }
 }
 
@@ -1256,8 +1668,10 @@ void Scheduler::shutdown() {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_ = true;
         threads.swap(threads_);
+        active_worker_count_.store(0u, std::memory_order_relaxed);
     }
     cv_.notify_all();
+    done_cv_.notify_all();
     for (std::thread& t : threads) {
         t.join();  // workers drain the ready list first
     }
@@ -1265,6 +1679,7 @@ void Scheduler::shutdown() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         left.swap(ready_);
+        has_ready_queue_.store(false, std::memory_order_relaxed);
         stop_ = false;
     }
 }
@@ -1287,7 +1702,9 @@ bool DStorageQueue::run_batch(HostReader& reader) {
     }
 
     const size_t batch_count = batch.size();
-    g_worker_busy_since_ms.store(trace_now_ms(), std::memory_order_relaxed);
+    if (g_active_batches.fetch_add(1u, std::memory_order_acq_rel) == 0u) {
+        g_worker_busy_since_ms.store(trace_now_ms(), std::memory_order_relaxed);
+    }
     g_worker_batches.fetch_add(1, std::memory_order_relaxed);
     std::vector<HResult>& results = reader.results;
     results.assign(batch_count, kOk);
@@ -1323,8 +1740,11 @@ bool DStorageQueue::run_batch(HostReader& reader) {
         }
     }
     batch.clear();  // drop file / status references while keeping vector capacity
-    reader.trim_buffers();
-    g_worker_busy_since_ms.store(0, std::memory_order_relaxed);
+    reader.trim_scratch_buffers();
+    reader.trim_batch_vectors();
+    if (g_active_batches.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+        g_worker_busy_since_ms.store(0, std::memory_order_relaxed);
+    }
 
     std::lock_guard<std::mutex> lock(mutex_);
     in_flight_ -= batch_count;
@@ -1358,8 +1778,7 @@ HResult DStorageQueue::write_destination(const DStorageRequest& r, const uint8_t
 HResult DStorageQueue::deliver(const Item& item,
                                const uint8_t* data,
                                size_t len,
-                               UninitByteBuffer& scratch,
-                               UninitByteBuffer& intermediate,
+                               HostReader& reader,
                                const bcpack::Tables* bcpack_tables) {
     const DStorageRequest& r = item.req;
     const DStorageOptions opts = parse_dstorage_options(r.options);
@@ -1375,32 +1794,45 @@ HResult DStorageQueue::deliver(const Item& item,
     // intermediate size), then unpacks the BC blocks into the destination.
     if (unpack_bc && opts.zlib) {
         size_t produced = 0;
-        if (!intermediate.resize(r.uncompressed_size)) {
+        if (!reader.intermediate.resize(r.uncompressed_size)) {
             return com::E_OUTOFMEMORY_HR;
         }
         const InflateStatus st = r.uncompressed_size == 0
                                      ? InflateStatus::OutputTooSmall
-                                     : inflate_stream(data, len, intermediate.data(), intermediate.size(), &produced);
+                                     : inflate_stream_with_workspace(reader.inflate_ws, data, len,
+                                                                     reader.intermediate.data(),
+                                                                     reader.intermediate.size(), &produced);
         if (st != InflateStatus::Ok) {
             diag_once(once().inflate_failed, "XCRDAPI: zlib stage of a zlib+BCPack request failed (status " +
                                                  std::to_string(static_cast<int>(st)) + ", intermediate size " +
                                                  std::to_string(r.uncompressed_size) + ")");
             return kHrInvalidData;
         }
-        intermediate.resize(produced);
-        data = intermediate.data();
-        len = intermediate.size();
+        reader.intermediate.resize(produced);
+        data = reader.intermediate.data();
+        len = reader.intermediate.size();
     }
     const size_t expected =
         unpack_bc ? r.destination_size : (r.uncompressed_size != 0 ? r.uncompressed_size : r.destination_size);
-    uint8_t* out = opts.physical_pages ? nullptr : static_cast<uint8_t*>(com::guest_to_host(r.destination, expected));
+    guest_window::WritePin window_pin;
+    uint8_t* out = nullptr;
+    if (!opts.physical_pages) {
+        if (guest_window::translated(r.destination)) {
+            window_pin = guest_window::WritePin(r.destination, expected);
+        }
+        out = static_cast<uint8_t*>(com::guest_to_host(r.destination, expected));
+        if (out == nullptr) {
+            window_pin.release();
+        }
+    }
     const bool used_scratch = (out == nullptr);
     if (used_scratch) {
-        if (!scratch.resize(expected)) {
+        if (!reader.scratch.resize(expected)) {
             return com::E_OUTOFMEMORY_HR;
         }
-        out = scratch.data();
+        out = reader.scratch.data();
     }
+    const os::HostWriteScope host_write(used_scratch ? nullptr : out, used_scratch ? 0u : expected);
     if (unpack_bc) {
         const bcpack::DecodeStatus st = bcpack_tables != nullptr
                                             ? bcpack::decode(*bcpack_tables, opts.bcpack_mode, data, len, out, expected)
@@ -1414,7 +1846,7 @@ HResult DStorageQueue::deliver(const Item& item,
         counters().bcpack_decoded.fetch_add(1, std::memory_order_relaxed);
     } else {
         size_t produced = 0;
-        const InflateStatus st = inflate_stream(data, len, out, expected, &produced);
+        const InflateStatus st = inflate_stream_with_workspace(reader.inflate_ws, data, len, out, expected, &produced);
         if (st != InflateStatus::Ok || produced != expected) {
             diag_once(once().inflate_failed, "XCRDAPI: zlib request failed (status " +
                                                  std::to_string(static_cast<int>(st)) + ", produced " +
@@ -1436,11 +1868,12 @@ HResult DStorageQueue::deliver(const Item& item,
 }
 
 void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::vector<HResult>& results) {
+    std::vector<size_t>& mem_reads = reader.mem_reads;
     std::vector<size_t>& file_reads = reader.file_reads;
-    UninitByteBuffer& staging = reader.staging;
-    UninitByteBuffer& scratch = reader.scratch;
-    UninitByteBuffer& intermediate = reader.intermediate;
+    std::vector<HostReader::ReadSpan>& spans = reader.spans;
+    mem_reads.clear();
     file_reads.clear();
+    spans.clear();
 
     // Fetch active BCPack tables at most once per batch instead of twice per BCPack request.
     std::shared_ptr<const bcpack::Tables> batch_bcpack_tables;
@@ -1510,6 +1943,25 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             continue;  // nothing to transfer
         }
         if (opts.source_memory) {
+            mem_reads.push_back(i);
+        } else {
+            file_reads.push_back(i);
+        }
+    }
+
+    const bcpack::Tables* const tables = batch_bcpack_tables.get();
+
+    // Memory-source requests: execute in parallel across the worker pool when a batch has multiple.
+    if (!mem_reads.empty()) {
+        auto run_mem = [&](size_t idx, HostReader& worker_reader) {
+            const size_t i = mem_reads[idx];
+            const Item& item = items[i];
+            const DStorageRequest& r = item.req;
+            const DStorageOptions opts = parse_dstorage_options(r.options);
+            const size_t out_size = opts.bcpack_mode != 0 ? r.destination_size
+                                    : !opts.zlib
+                                        ? r.source_size
+                                        : (r.uncompressed_size != 0 ? r.uncompressed_size : r.destination_size);
             // Fast path: read directly from contiguous guest memory when source and destination
             // ranges do not overlap (avoids copying megabytes into staging before inflate/copy).
             const bool disjoint =
@@ -1519,108 +1971,149 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             const auto* direct_src =
                 disjoint ? static_cast<const uint8_t*>(com::guest_to_host(r.source, r.source_size)) : nullptr;
             if (direct_src != nullptr) {
-                results[i] = deliver(item, direct_src, r.source_size, scratch, intermediate,
-                                     batch_bcpack_tables.get());
-                continue;
+                results[i] = deliver(item, direct_src, r.source_size, worker_reader, tables);
+                return;
             }
-            if (!staging.resize(r.source_size)) {
+            if (!worker_reader.staging.resize(r.source_size)) {
                 results[i] = com::E_OUTOFMEMORY_HR;
-                continue;
+                return;
             }
-            if (!com::read_guest(r.source, staging.data(), staging.size())) {
+            if (!com::read_guest(r.source, worker_reader.staging.data(), worker_reader.staging.size())) {
                 results[i] = com::E_INVALIDARG_HR;
-                continue;
+                return;
             }
-            results[i] = deliver(item, staging.data(), staging.size(), scratch, intermediate,
-                                 batch_bcpack_tables.get());
-            continue;
-        }
-        file_reads.push_back(i);
-    }
-
-    // File reads: sorted by (file, offset), nearby ranges of one file read together.
-    std::sort(file_reads.begin(), file_reads.end(), [&](size_t a, size_t b) {
-        const Item& x = items[a];
-        const Item& y = items[b];
-        if (x.file.get() != y.file.get()) {
-            return x.file.get() < y.file.get();
-        }
-        return x.req.source_offset < y.req.source_offset;
-    });
-    const uint64_t max_gap = counters().max_gap.load(std::memory_order_relaxed);
-    const uint64_t max_span = std::min(counters().max_span.load(std::memory_order_relaxed),
-                                       counters().staging_size.load(std::memory_order_relaxed));
-
-    auto read_single = [&](size_t i) {
-        const Item& item = items[i];
-        const DStorageRequest& r = item.req;
-        const DStorageOptions opts = parse_dstorage_options(r.options);
-        const bool plain = !opts.compressed() && !opts.physical_pages;
-        void* direct = plain ? com::guest_to_host(r.destination, r.source_size) : nullptr;
-        if (direct != nullptr) {
-            const HResult hr = reader.read(item.file->host(), r.source_offset, direct, r.source_size);
-            guest_window::mark_written(r.destination, static_cast<size_t>(r.source_size));  // O37
-            if (gdk::succeeded(hr)) {
-                counters().bytes_delivered.fetch_add(r.source_size, std::memory_order_relaxed);
-            }
-            return hr;
-        }
-        if (!staging.resize(r.source_size)) {
-            return com::E_OUTOFMEMORY_HR;
-        }
-        const HResult hr = reader.read(item.file->host(), r.source_offset, staging.data(), r.source_size);
-        return gdk::failed(hr) ? hr
-                               : deliver(item, staging.data(), r.source_size, scratch, intermediate,
-                                         batch_bcpack_tables.get());
-    };
-
-    size_t g = 0;
-    while (g < file_reads.size()) {
-        const Item& head = items[file_reads[g]];
-        uint64_t start = head.req.source_offset;
-        uint64_t end = start + head.req.source_size;
-        size_t h = g + 1;
-        while (h < file_reads.size() && max_span != 0) {
-            const Item& next = items[file_reads[h]];
-            if (next.file.get() != head.file.get() || next.req.source_offset > end + max_gap) {
-                break;
-            }
-            const uint64_t new_end = std::max(end, next.req.source_offset + next.req.source_size);
-            if (new_end - start > max_span) {
-                break;
-            }
-            end = new_end;
-            ++h;
-        }
-        if (h - g == 1) {
-            results[file_reads[g]] = read_single(file_reads[g]);
-            g = h;
-            continue;
-        }
-        if (!staging.resize(static_cast<size_t>(end - start))) {
-            for (size_t k = g; k < h; ++k) {
-                results[file_reads[k]] = read_single(file_reads[k]);
-            }
-            g = h;
-            continue;
-        }
-        const HResult hr = reader.read(head.file->host(), start, staging.data(), static_cast<uint32_t>(end - start));
-        if (gdk::failed(hr)) {
-            // One of the ranges is bad (e.g. past the end): attribute errors request by request.
-            for (size_t k = g; k < h; ++k) {
-                results[file_reads[k]] = read_single(file_reads[k]);
-            }
+            results[i] = deliver(item, worker_reader.staging.data(), worker_reader.staging.size(),
+                                 worker_reader, tables);
+        };
+        if (mem_reads.size() >= 2u) {
+            scheduler().run_parallel(mem_reads.size(), reader, /*is_leaf=*/true, run_mem);
         } else {
-            counters().coalesced_requests.fetch_add(h - g, std::memory_order_relaxed);
-            for (size_t k = g; k < h; ++k) {
-                const Item& item = items[file_reads[k]];
-                results[file_reads[k]] = deliver(item, staging.data() + (item.req.source_offset - start),
-                                                 item.req.source_size, scratch, intermediate,
-                                                 batch_bcpack_tables.get());
-            }
+            run_mem(0u, reader);
         }
-        g = h;
     }
+
+    // File reads: sorted by (file, offset), nearby ranges of one file coalesced into spans.
+    if (!file_reads.empty()) {
+        std::sort(file_reads.begin(), file_reads.end(), [&](size_t a, size_t b) {
+            const Item& x = items[a];
+            const Item& y = items[b];
+            if (x.file.get() != y.file.get()) {
+                return x.file.get() < y.file.get();
+            }
+            return x.req.source_offset < y.req.source_offset;
+        });
+        const uint64_t max_gap = counters().max_gap.load(std::memory_order_relaxed);
+        const uint64_t max_span = std::min(counters().max_span.load(std::memory_order_relaxed),
+                                           counters().staging_size.load(std::memory_order_relaxed));
+
+        size_t g = 0;
+        while (g < file_reads.size()) {
+            const Item& head = items[file_reads[g]];
+            const uint64_t start = head.req.source_offset;
+            uint64_t end = start + head.req.source_size;
+            size_t h = g + 1;
+            while (h < file_reads.size() && max_span != 0) {
+                const Item& next = items[file_reads[h]];
+                if (next.file.get() != head.file.get() ||
+                    (next.req.source_offset > end && (next.req.source_offset - end) > max_gap)) {
+                    break;
+                }
+                const uint64_t new_end = std::max(end, next.req.source_offset + next.req.source_size);
+                if (new_end - start > max_span) {
+                    break;
+                }
+                end = new_end;
+                ++h;
+            }
+            spans.push_back(HostReader::ReadSpan{g, h, start, end - start});
+            g = h;
+        }
+
+        auto read_single = [&](HostReader& worker_reader, size_t i) -> HResult {
+            const Item& item = items[i];
+            const DStorageRequest& r = item.req;
+            const DStorageOptions opts = parse_dstorage_options(r.options);
+            const bool plain = !opts.compressed() && !opts.physical_pages;
+            if (plain) {
+                guest_window::WritePin window_pin;
+                if (guest_window::translated(r.destination)) {
+                    window_pin = guest_window::WritePin(r.destination, r.source_size);
+                }
+                void* direct = com::guest_to_host(r.destination, r.source_size);
+                if (direct != nullptr) {
+                    const HResult hr = worker_reader.read(item.file->host(), r.source_offset, direct, r.source_size);
+                    guest_window::mark_written(r.destination, static_cast<size_t>(r.source_size));  // O37
+                    if (gdk::succeeded(hr)) {
+                        counters().bytes_delivered.fetch_add(r.source_size, std::memory_order_relaxed);
+                    }
+                    return hr;
+                }
+            }
+            if (!worker_reader.staging.resize(r.source_size)) {
+                return com::E_OUTOFMEMORY_HR;
+            }
+            const HResult hr =
+                worker_reader.read(item.file->host(), r.source_offset, worker_reader.staging.data(), r.source_size);
+            return gdk::failed(hr) ? hr
+                                   : deliver(item, worker_reader.staging.data(), r.source_size, worker_reader, tables);
+        };
+
+        // Level-1 parallel span execution: each span reads into its worker's own staging buffer
+        // (overlapping HTTPFS lanes concurrently across workers) and fans out Level-2 leaf
+        // decompression/delivery across idle workers while keeping staging immutable.
+        auto run_span = [&](size_t span_idx, HostReader& worker_reader) {
+            const HostReader::ReadSpan& span = spans[span_idx];
+            const size_t span_count = span.end - span.begin;
+            if (span_count == 1u) {
+                results[file_reads[span.begin]] = read_single(worker_reader, file_reads[span.begin]);
+                return;
+            }
+            const Item& head = items[file_reads[span.begin]];
+            if (!worker_reader.staging.resize(static_cast<size_t>(span.length))) {
+                for (size_t k = span.begin; k < span.end; ++k) {
+                    results[file_reads[k]] = read_single(worker_reader, file_reads[k]);
+                }
+                return;
+            }
+            const HResult hr = worker_reader.read(head.file->host(), span.start, worker_reader.staging.data(),
+                                                  static_cast<uint32_t>(span.length));
+            if (gdk::failed(hr)) {
+                // One of the ranges is bad (e.g. past the end): attribute errors request by request.
+                for (size_t k = span.begin; k < span.end; ++k) {
+                    results[file_reads[k]] = read_single(worker_reader, file_reads[k]);
+                }
+                return;
+            }
+            counters().coalesced_requests.fetch_add(span_count, std::memory_order_relaxed);
+            size_t compressed_in_span = 0;
+            for (size_t k = span.begin; k < span.end; ++k) {
+                if (parse_dstorage_options(items[file_reads[k]].req.options).compressed()) {
+                    ++compressed_in_span;
+                }
+            }
+            const uint8_t* const span_bytes = worker_reader.staging.data();
+            auto deliver_one = [&](size_t offset_in_span, HostReader& deliver_reader) {
+                const size_t req_idx = file_reads[span.begin + offset_in_span];
+                const Item& item = items[req_idx];
+                results[req_idx] = deliver(item, span_bytes + (item.req.source_offset - span.start),
+                                           item.req.source_size, deliver_reader, tables);
+            };
+            if (compressed_in_span >= 2u || (span_count >= 8u && span.length >= 256u * 1024u)) {
+                scheduler().run_parallel(span_count, worker_reader, /*is_leaf=*/true, deliver_one);
+            } else {
+                for (size_t k = 0; k < span_count; ++k) {
+                    deliver_one(k, worker_reader);
+                }
+            }
+        };
+
+        if (spans.size() >= 2u) {
+            scheduler().run_parallel(spans.size(), reader, /*is_leaf=*/false, run_span);
+        } else {
+            run_span(0u, reader);
+        }
+    }
+
     for (size_t i = 0; i < results.size(); ++i) {
         if (gdk::failed(results[i]) && items[i].kind == Item::Request && !items[i].cancelled) {
             diag_once(once().read_failed, "XCRDAPI: request failed with " + hr_text(results[i]));
@@ -1851,26 +2344,8 @@ struct GuestExport {
 // ---------------------------------------------------------------------------
 
 InflateStatus inflate_stream(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_cap, size_t* out_len) {
-    *out_len = 0;
-    const bool zlib = src_len >= 2 && (src[0] & 0x0F) == 8 && (src[0] >> 4) <= 7 &&
-                      ((static_cast<uint32_t>(src[0]) << 8) | src[1]) % 31 == 0;
-    if (zlib && (src[1] & 0x20) != 0) {
-        return InflateStatus::BadHeader;  // preset dictionary
-    }
-    const size_t skip = zlib ? 2 : 0;
-    Inflater inf(src + skip, src_len - skip, dst, dst_cap);
-    const InflateStatus st = inf.run();
-    *out_len = inf.produced();
-    if (st != InflateStatus::Ok || !zlib) {
-        return st;
-    }
-    const size_t p = skip + inf.byte_position();
-    if (src_len - p < 4) {
-        return InflateStatus::Truncated;
-    }
-    const uint32_t expected = (static_cast<uint32_t>(src[p]) << 24) | (static_cast<uint32_t>(src[p + 1]) << 16) |
-                              (static_cast<uint32_t>(src[p + 2]) << 8) | src[p + 3];
-    return adler32(dst, *out_len) == expected ? InflateStatus::Ok : InflateStatus::ChecksumMismatch;
+    thread_local InflateWorkspace ws;
+    return inflate_stream_with_workspace(ws, src, src_len, dst, dst_cap, out_len);
 }
 
 DStorageStats dstorage_stats() {
@@ -1893,7 +2368,8 @@ DStorageStats dstorage_stats() {
 
 std::string dstorage_debug_state() {
     const int64_t now = trace_now_ms();
-    const int64_t busy = g_worker_busy_since_ms.load(std::memory_order_relaxed);
+    const uint32_t active = g_active_batches.load(std::memory_order_acquire);
+    const int64_t busy = active == 0u ? 0 : g_worker_busy_since_ms.load(std::memory_order_relaxed);
     std::string o = "worker " + (busy == 0 ? std::string("idle") : "busy " + std::to_string(now - busy) + " ms") +
                     " after " + std::to_string(g_worker_batches.load(std::memory_order_relaxed)) + " batches";
     std::unique_lock<std::mutex> lock(registry().mutex, std::try_to_lock);
@@ -1963,6 +2439,8 @@ void register_xbox_scarlett_guest_exports() {
 
 void reset_xbox_scarlett_guest() {
     scheduler().shutdown();
+    g_active_batches.store(0u, std::memory_order_relaxed);
+    g_worker_busy_since_ms.store(0, std::memory_order_relaxed);
     detail::reset_input_guest();
     reset_audio_endpoint();
     {

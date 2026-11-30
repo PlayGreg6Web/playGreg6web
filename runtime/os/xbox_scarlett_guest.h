@@ -77,15 +77,17 @@
 // of the file / status array objects (no COM reference: a guest Release while a request is
 // pending does not cut the read short, and no bridge object ever holds a COM reference to
 // another, so reset_com_bridge() can drop them in any order). Submit (or the automatic submit at half capacity) hands
-// the batch to a small pool of runtime worker threads (one by default, set_dstorage_worker_threads)
+// the batch to a bounded pool of runtime worker threads (one by default, set_dstorage_worker_threads)
 // that execute each queue in FIFO order; a queue's status and signal entries are fences: they
 // complete after every request enqueued before them, with the first failure HRESULT of the
 // requests since the previous status entry. Between two fences the requests are sorted by file
 // and offset, and requests of one file whose ranges are at most `max_gap` bytes apart are read
 // with one call into the file layer (at most `max_span` bytes, and never more than the staging
-// buffer size) and scattered from a host staging buffer; a lone uncompressed request is read
-// straight into guest memory. Reads go through the O12 host file objects (virtual file table,
-// host read callback, HTTPFS mailbox, /userdata overlay) by way of a per-worker host queue.
+// buffer size) and scattered from a per-worker host staging buffer; a lone uncompressed request
+// is read straight into guest memory. When multiple worker threads are configured, independent
+// spans and compressed chunks within a batch execute in parallel across the pool while keeping
+// fence/status completion and first-error reporting strictly ordered. Reads go through the O12
+// host file objects (virtual file table, host read callback, HTTPFS mailbox, /userdata overlay).
 // The queue is bounded by its capacity: an enqueue on a full queue submits what is pending and
 // blocks until a worker has made room. Close() drops unsubmitted entries (their status entries
 // complete with E_ABORT) and waits for submitted work; workers stop in shutdown/reset.

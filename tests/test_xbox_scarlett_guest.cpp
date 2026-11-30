@@ -3618,6 +3618,693 @@ void test_dstorage_same_file_parallel_reads_and_buffer_reuse() {
     win32::set_httpfs_client(nullptr);
 }
 
+// Reusable InflateWorkspace: alternating zlib (dynamic/fixed/stored/skewed/64K), raw DEFLATE,
+// and error streams on the same thread (and across concurrent threads) must never leak stale
+// Huffman tables or overwrite bytes past `produced`.
+void test_inflate_workspace_reuse_across_raw_zlib_and_errors() {
+    const std::vector<uint8_t> want_4k = pattern_data(4096);
+    const std::vector<uint8_t> want_300 = pattern_data(300);
+    const std::vector<uint8_t> want_skew = skewed_data(2000);
+    const std::vector<uint8_t> want_64k = pattern_data(65536);
+
+    std::vector<uint8_t> bad_adler(std::begin(kZlibDynamic), std::end(kZlibDynamic));
+    bad_adler.back() ^= 0x55u;
+    const uint8_t bad_dict[] = {0x78, 0xBB, 0, 0, 0, 0};
+    const uint8_t bad_block[] = {0x07, 0x00};
+
+    auto run_sequence = [&](int rounds) -> bool {
+        std::vector<uint8_t> out(65536 + 32);
+        auto check_ok = [&](const uint8_t* src, size_t src_len, const std::vector<uint8_t>& want) -> bool {
+            std::fill(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(want.size() + 32), uint8_t{0xA5});
+            size_t produced = 0;
+            const ga::InflateStatus st = ga::inflate_stream(src, src_len, out.data(), want.size() + 32, &produced);
+            if (st != ga::InflateStatus::Ok || produced != want.size()) {
+                return false;
+            }
+            if (std::memcmp(out.data(), want.data(), want.size()) != 0) {
+                return false;
+            }
+            // Tail sentinel past `produced` must remain completely untouched.
+            for (size_t i = want.size(); i < want.size() + 32; ++i) {
+                if (out[i] != 0xA5u) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        for (int r = 0; r < rounds; ++r) {
+            size_t n = 0;
+            if (!check_ok(kZlibDynamic, sizeof(kZlibDynamic), want_4k)) return false;
+            if (!check_ok(kRawDeflate, sizeof(kRawDeflate), want_4k)) return false;
+            if (ga::inflate_stream(bad_adler.data(), bad_adler.size(), out.data(), out.size(), &n) !=
+                ga::InflateStatus::ChecksumMismatch) {
+                return false;
+            }
+            if (!check_ok(kZlibSkewed, sizeof(kZlibSkewed), want_skew)) return false;
+            if (ga::inflate_stream(kZlibDynamic, sizeof(kZlibDynamic) - 12, out.data(), out.size(), &n) !=
+                ga::InflateStatus::Truncated) {
+                return false;
+            }
+            if (!check_ok(kZlibStored, sizeof(kZlibStored), want_300)) return false;
+            if (ga::inflate_stream(bad_block, sizeof(bad_block), out.data(), out.size(), &n) !=
+                ga::InflateStatus::BadData) {
+                return false;
+            }
+            if (!check_ok(kZlibPage64k, sizeof(kZlibPage64k), want_64k)) return false;
+            if (!check_ok(kZlibFixed, sizeof(kZlibFixed), want_4k)) return false;
+            if (ga::inflate_stream(bad_dict, sizeof(bad_dict), out.data(), out.size(), &n) !=
+                ga::InflateStatus::BadHeader) {
+                return false;
+            }
+            if (!check_ok(kRawDeflate, sizeof(kRawDeflate), want_4k)) return false;
+            if (ga::inflate_stream(kZlibDynamic, sizeof(kZlibDynamic), out.data(), 4095, &n) !=
+                ga::InflateStatus::OutputTooSmall) {
+                return false;
+            }
+            if (!check_ok(kZlibDynamic, sizeof(kZlibDynamic), want_4k)) return false;
+        }
+        return true;
+    };
+
+    CHECK(run_sequence(16));
+
+    constexpr int kThreads = 4;
+    std::atomic<int> passed{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&] {
+            if (run_sequence(12)) {
+                passed.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (std::thread& th : threads) {
+        th.join();
+    }
+    CHECK(passed.load() == kThreads);
+}
+
+// Parallel intra-batch execution on ONE DirectStorage queue:
+// - Multiple non-adjacent spans from a single batch genuinely overlap in-flight reads (>= 3 lanes).
+// - Coalesced multi-chunk compressed spans decompress in parallel from an immutable staging buffer.
+// - Contiguous guest destinations, physical-page scatter (with non-zero first-page offset), and
+//   multi-request memory-source zlib decompression all complete bit-exact BEFORE EnqueueSignal
+//   and EnqueueStatus fire.
+void test_dstorage_single_queue_parallel_batch_and_fence_order() {
+    Fixture fx;
+    const std::vector<uint8_t> want_4k = pattern_data(4096);
+    const std::vector<uint8_t> want_skew = skewed_data(2000);
+    const std::vector<uint8_t> want_64k = pattern_data(65536);
+
+    // Build a synthetic archive with:
+    // - 4 well-separated spans (> 64 KiB max_gap apart, 128 KiB stride) for Level-1 span parallelism
+    // - 1 dense coalesced region of 16 adjacent compressed chunks (256-byte aligned) for Level-2
+    //   parallel decompression inside a single coalesced read.
+    constexpr uint64_t kSpanStride = 128 * 1024;
+    constexpr uint64_t kCoalescedBase = 5 * kSpanStride;
+    std::vector<uint8_t> archive(kCoalescedBase + 64 * 1024, 0xCC);
+
+    // Span 0..3: kZlibPage64k, kRawDeflate, kZlibSkewed, uncompressed 8192 B
+    std::memcpy(archive.data() + 0 * kSpanStride, kZlibPage64k, sizeof(kZlibPage64k));
+    std::memcpy(archive.data() + 1 * kSpanStride, kRawDeflate, sizeof(kRawDeflate));
+    std::memcpy(archive.data() + 2 * kSpanStride, kZlibSkewed, sizeof(kZlibSkewed));
+    const std::vector<uint8_t> plain_8k = pattern_data(8192);
+    std::memcpy(archive.data() + 3 * kSpanStride, plain_8k.data(), plain_8k.size());
+
+    struct ChunkEntry {
+        uint64_t offset;
+        uint32_t src_size;
+        uint32_t dst_size;
+        const std::vector<uint8_t>* expected;
+    };
+    std::vector<ChunkEntry> coalesced_chunks;
+    uint64_t cursor = kCoalescedBase;
+    for (int i = 0; i < 16; ++i) {
+        const uint8_t* bytes = nullptr;
+        uint32_t sz = 0;
+        uint32_t out_sz = 0;
+        const std::vector<uint8_t>* exp = nullptr;
+        if (i % 3 == 0) {
+            bytes = kZlibDynamic;
+            sz = static_cast<uint32_t>(sizeof(kZlibDynamic));
+            out_sz = 4096;
+            exp = &want_4k;
+        } else if (i % 3 == 1) {
+            bytes = kRawDeflate;
+            sz = static_cast<uint32_t>(sizeof(kRawDeflate));
+            out_sz = 4096;
+            exp = &want_4k;
+        } else {
+            bytes = kZlibPage64k;
+            sz = static_cast<uint32_t>(sizeof(kZlibPage64k));
+            out_sz = 65536;
+            exp = &want_64k;
+        }
+        std::memcpy(archive.data() + cursor, bytes, sz);
+        coalesced_chunks.push_back({cursor, sz, out_sz, exp});
+        cursor = (cursor + sz + 255u) & ~uint64_t{255};
+    }
+
+    std::mutex barrier_mu;
+    std::condition_variable barrier_cv;
+    int in_flight = 0;
+    int max_in_flight = 0;
+    int arrived = 0;
+
+    os::HttpfsDirectBackend backend;
+    backend.concurrent = true;
+    backend.max_chunk_bytes = 256 * 1024;
+    backend.open = [&](std::string_view rel_path) -> int32_t {
+        return rel_path == "data/single_queue_batch.ttpf" ? 77 : -2;
+    };
+    backend.read = [&](int32_t handle, uint64_t offset, void* dst, size_t len) -> int64_t {
+        if (handle != 77) {
+            return -1;
+        }
+        {
+            std::unique_lock<std::mutex> lock(barrier_mu);
+            ++in_flight;
+            ++arrived;
+            if (in_flight > max_in_flight) {
+                max_in_flight = in_flight;
+            }
+            barrier_cv.notify_all();
+            // Hold briefly so >= 3 concurrent span reads from this single queue overlap.
+            barrier_cv.wait_for(lock, std::chrono::milliseconds(500), [&] { return arrived >= 3; });
+        }
+        const size_t n = offset >= archive.size() ? 0 : std::min<size_t>(len, archive.size() - offset);
+        if (n > 0) {
+            std::memcpy(dst, archive.data() + offset, n);
+        }
+        {
+            std::lock_guard<std::mutex> lock(barrier_mu);
+            --in_flight;
+        }
+        return static_cast<int64_t>(n);
+    };
+    backend.close = [&](int32_t handle) -> bool { return handle == 77; };
+
+    os::HttpfsMailboxClient client(std::move(backend));
+    win32::set_httpfs_client(&client);
+
+    ga::set_dstorage_worker_threads(4);
+    const uint64_t factory = fx.factory();
+    const uint64_t file = fx.open_file(factory, u"G:\\data\\single_queue_batch.ttpf");
+    const uint64_t queue = fx.create_queue(factory, 128);
+    const uint64_t status = fx.create_status(factory, 2);
+    CHECK(file != 0 && queue != 0 && status != 0);
+
+    // Destinations for the 4 separated spans (span 0 uses physical pages with a first-page offset).
+    size_t pp_count = 2;
+    uint64_t pfn[2] = {};
+    CHECK(pg6_xbox_XMemAllocatePhysicalPages(0, &pp_count, pfn) == 1);
+    const uint64_t pp_array = com::guest_alloc(16);
+    const uint64_t pp_entries[2] = {pfn[1] << 12, pfn[0] << 12};
+    CHECK(com::write_guest(pp_array, pp_entries, sizeof(pp_entries)));
+    constexpr uint64_t kFirstPageSkip = 0x1000;
+
+    const uint64_t dst_span1 = com::guest_alloc(4096);
+    const uint64_t dst_span2 = com::guest_alloc(2000);
+    const uint64_t dst_span3 = com::guest_alloc(8192);
+
+    // Destinations for the 16 coalesced compressed chunks.
+    std::vector<uint64_t> coalesced_dsts;
+    for (const ChunkEntry& ce : coalesced_chunks) {
+        coalesced_dsts.push_back(com::guest_alloc(ce.dst_size));
+    }
+
+    // 4 memory-source zlib requests in the same batch.
+    const uint64_t mem_src = com::guest_alloc(sizeof(kZlibDynamic));
+    CHECK(com::write_guest(mem_src, kZlibDynamic, sizeof(kZlibDynamic)));
+    uint64_t mem_dsts[4] = {};
+    for (int i = 0; i < 4; ++i) {
+        mem_dsts[i] = com::guest_alloc(4096);
+    }
+
+    // Enqueue everything in ONE batch before a fence + status.
+    {
+        ga::DStorageRequest r = file_request(file, 0 * kSpanStride, sizeof(kZlibPage64k), pp_array, 65536);
+        r.options = ga::kDStorageOptionZlib | ga::kDStorageOptionDestinationIsPhysicalPages;
+        r.destination_reserved = kFirstPageSkip;
+        fx.enqueue(queue, r);
+    }
+    {
+        ga::DStorageRequest r = file_request(file, 1 * kSpanStride, sizeof(kRawDeflate), dst_span1, 4096);
+        r.options = ga::kDStorageOptionZlib;
+        fx.enqueue(queue, r);
+    }
+    {
+        ga::DStorageRequest r = file_request(file, 2 * kSpanStride, sizeof(kZlibSkewed), dst_span2, 2000);
+        r.options = ga::kDStorageOptionZlib;
+        fx.enqueue(queue, r);
+    }
+    fx.enqueue(queue, file_request(file, 3 * kSpanStride, 8192, dst_span3, 8192));
+
+    for (size_t i = 0; i < coalesced_chunks.size(); ++i) {
+        ga::DStorageRequest r = file_request(file, coalesced_chunks[i].offset, coalesced_chunks[i].src_size,
+                                             coalesced_dsts[i], coalesced_chunks[i].dst_size);
+        r.options = ga::kDStorageOptionZlib;
+        fx.enqueue(queue, r);
+    }
+    for (int i = 0; i < 4; ++i) {
+        ga::DStorageRequest mr{};
+        mr.options = ga::kDStorageOptionSourceMemory | ga::kDStorageOptionZlib;
+        mr.source = mem_src;
+        mr.source_size = sizeof(kZlibDynamic);
+        mr.destination = mem_dsts[i];
+        mr.destination_size = 4096;
+        mr.uncompressed_size = 4096;
+        fx.enqueue(queue, mr);
+    }
+
+    // Verify inside the fence signal hook that EVERY destination is already populated BEFORE the
+    // fence value advances and BEFORE the status entry completes.
+    struct FenceVerifyCtx {
+        uint64_t dst_span1 = 0;
+        uint64_t dst_span2 = 0;
+        uint64_t dst_span3 = 0;
+        const std::vector<uint64_t>* coalesced_dsts = nullptr;
+        const std::vector<ChunkEntry>* coalesced_chunks = nullptr;
+        const uint64_t* mem_dsts = nullptr;
+        const std::vector<uint8_t>* want_4k = nullptr;
+        const std::vector<uint8_t>* want_skew = nullptr;
+        const std::vector<uint8_t>* plain_8k = nullptr;
+        std::atomic<bool> all_ready_at_fence{false};
+        std::atomic<uint64_t> observed_value{0};
+    };
+    static FenceVerifyCtx* s_fctx = nullptr;
+    FenceVerifyCtx fctx;
+    fctx.dst_span1 = dst_span1;
+    fctx.dst_span2 = dst_span2;
+    fctx.dst_span3 = dst_span3;
+    fctx.coalesced_dsts = &coalesced_dsts;
+    fctx.coalesced_chunks = &coalesced_chunks;
+    fctx.mem_dsts = mem_dsts;
+    fctx.want_4k = &want_4k;
+    fctx.want_skew = &want_skew;
+    fctx.plain_8k = &plain_8k;
+    s_fctx = &fctx;
+
+    ga::set_dstorage_fence_signal_hook([](uint64_t fence_va, uint64_t value) -> bool {
+        if (fence_va != 0xABCDEF0000ULL || s_fctx == nullptr) {
+            return false;
+        }
+        bool ok = guest_bytes(s_fctx->dst_span1, 4096) == *s_fctx->want_4k &&
+                  guest_bytes(s_fctx->dst_span2, 2000) == *s_fctx->want_skew &&
+                  guest_bytes(s_fctx->dst_span3, 8192) == *s_fctx->plain_8k;
+        for (size_t i = 0; ok && i < s_fctx->coalesced_dsts->size(); ++i) {
+            const ChunkEntry& ce = (*s_fctx->coalesced_chunks)[i];
+            ok = guest_bytes((*s_fctx->coalesced_dsts)[i], ce.dst_size) == *ce.expected;
+        }
+        for (int i = 0; ok && i < 4; ++i) {
+            ok = guest_bytes(s_fctx->mem_dsts[i], 4096) == *s_fctx->want_4k;
+        }
+        s_fctx->all_ready_at_fence.store(ok, std::memory_order_release);
+        s_fctx->observed_value.store(value, std::memory_order_release);
+        return true;
+    });
+
+    const win32::Handle ev = win32::CreateEventW(nullptr, true, false, nullptr);
+    fx.vcall(queue, 5, {I(0xABCDEF0000ULL), I(99)});  // EnqueueSignal (fence hook)
+    fx.vcall(queue, 5, {I(ev), I(1)});                 // EnqueueSignal (Win32 event)
+    fx.vcall(queue, 4, {I(status), I(0)});             // EnqueueStatus
+    fx.vcall(queue, 6);                                // Submit
+
+    CHECK(fx.wait_complete(status, 0));
+    CHECK(as_hr(fx.vcall(status, 4, {I(0)})) == 0);
+    CHECK(win32::WaitForSingleObject(ev, 5000) == 0);
+    CHECK(fctx.observed_value.load(std::memory_order_acquire) == 99u);
+    CHECK(fctx.all_ready_at_fence.load(std::memory_order_acquire));
+    CHECK(max_in_flight >= 3);  // single-queue batch genuinely ran >= 3 file reads concurrently!
+
+    // Verify physical-page scatter with first-page offset.
+    {
+        auto* p1 = static_cast<uint8_t*>(pg6_xbox_XMemMapPhysicalPages(nullptr, 1, &pfn[1]));
+        auto* p0 = static_cast<uint8_t*>(pg6_xbox_XMemMapPhysicalPages(nullptr, 1, &pfn[0]));
+        CHECK(p1 != nullptr && p0 != nullptr);
+        if (p1 != nullptr && p0 != nullptr) {
+            CHECK(std::all_of(p1, p1 + kFirstPageSkip, [](uint8_t b) { return b == 0; }));
+            CHECK(std::memcmp(p1 + kFirstPageSkip, want_64k.data(), 65536 - kFirstPageSkip) == 0);
+            CHECK(std::memcmp(p0, want_64k.data() + (65536 - kFirstPageSkip), kFirstPageSkip) == 0);
+            CHECK(os::scarlett::xmem_unmap_physical_pages(p1));
+            CHECK(os::scarlett::xmem_unmap_physical_pages(p0));
+        }
+    }
+    CHECK(pg6_xbox_XMemFreePhysicalPages(2, pfn) == 1);
+
+    const ga::DStorageStats st = ga::dstorage_stats();
+    CHECK(st.requests_completed == 24u);
+    CHECK(st.requests_failed == 0u);
+    CHECK(st.decompressed_requests == 23u);
+    CHECK(st.coalesced_requests == 16u);
+    CHECK(st.physical_page_requests == 1u);
+    CHECK(st.file_reads == 5u);  // 4 separated spans + 1 coalesced 16-chunk span
+
+    s_fctx = nullptr;
+    ga::set_dstorage_fence_signal_hook(nullptr);
+    win32::CloseHandle(ev);
+    fx.vcall(queue, 8);
+    fx.vcall(status, 2);
+    fx.vcall(queue, 2);
+    fx.vcall(file, 3);
+    fx.vcall(file, 2);
+    fx.vcall(factory, 2);
+    win32::set_httpfs_client(nullptr);
+}
+
+// Parallel batch error propagation:
+// - First failure in original enqueue order wins status HRESULT and DStorageErrorRecord even when
+//   requests run in parallel out of order across 4 workers.
+// - Corrupt zlib -> ERROR_INVALID_DATA, EOF -> ERROR_HANDLE_EOF, BCPack without tables -> E_NOTIMPL.
+// - Subsequent good batches do not inherit stale errors, and parallel BCPack batches with tables
+//   decode bit-exact.
+void test_dstorage_parallel_batch_error_propagation_and_bcpack() {
+    namespace bp = playgta6::os::bcpack;
+    namespace sy = bcpack_synthetic;
+    bp::set_active_tables(nullptr);
+
+    Fixture fx;
+    ga::set_dstorage_worker_threads(4);
+
+    // File layout: 12 valid chunks (256-byte aligned) + 1 corrupt zlib chunk in the middle.
+    std::vector<uint8_t> archive(16384, 0x00);
+    std::vector<uint64_t> offsets(12);
+    uint64_t pos = 0;
+    for (int i = 0; i < 12; ++i) {
+        offsets[static_cast<size_t>(i)] = pos;
+        std::memcpy(archive.data() + pos, kZlibDynamic, sizeof(kZlibDynamic));
+        if (i == 5) {
+            // Corrupt Adler-32 of chunk 5 so it deterministically fails with ERROR_INVALID_DATA.
+            archive[pos + sizeof(kZlibDynamic) - 1] ^= 0xFFu;
+        }
+        pos = (pos + sizeof(kZlibDynamic) + 255u) & ~uint64_t{255};
+    }
+    archive.resize(pos);
+    os::scarlett::register_dstorage_virtual_file("G:\\data\\err_parallel.ttpf", archive);
+
+    const uint64_t factory = fx.factory();
+    const uint64_t file = fx.open_file(factory, u"G:\\data\\err_parallel.ttpf");
+    const uint64_t queue = fx.create_queue(factory, 128);
+    const uint64_t status = fx.create_status(factory, 4);
+    const std::vector<uint8_t> want_4k = pattern_data(4096);
+
+    // Batch 1: valid chunks, corrupt zlib at index 5 (ERROR_INVALID_DATA), then EOF at index 9.
+    std::vector<uint64_t> dsts(12);
+    for (int i = 0; i < 12; ++i) {
+        dsts[static_cast<size_t>(i)] = com::guest_alloc(4096);
+        if (i == 9) {
+            // Past EOF -> kHrEof (enqueued AFTER index 5, so index 5 must win first-error).
+            fx.enqueue(queue, file_request(file, archive.size() + 64, 128, dsts[9], 4096));
+        } else {
+            ga::DStorageRequest r =
+                file_request(file, offsets[static_cast<size_t>(i)], sizeof(kZlibDynamic), dsts[static_cast<size_t>(i)], 4096);
+            r.options = ga::kDStorageOptionZlib;
+            fx.enqueue(queue, r);
+        }
+    }
+    fx.vcall(queue, 4, {I(status), I(0)});
+
+    // Batch 2: valid chunk + BCPack without tables -> E_NOTIMPL.
+    const uint64_t dst_b2_ok = com::guest_alloc(4096);
+    const uint64_t dst_b2_bc = com::guest_alloc(4096);
+    {
+        ga::DStorageRequest ok_r = file_request(file, offsets[0], sizeof(kZlibDynamic), dst_b2_ok, 4096);
+        ok_r.options = ga::kDStorageOptionZlib;
+        fx.enqueue(queue, ok_r);
+        ga::DStorageRequest bc_r = file_request(file, offsets[1], 16, dst_b2_bc, 4096);
+        bc_r.options = 4ull << 1;
+        fx.enqueue(queue, bc_r);
+    }
+    fx.vcall(queue, 4, {I(status), I(1)});
+
+    // Batch 3: 6 valid chunks -> S_OK (no error leaked from Batch 1/2).
+    uint64_t dst_b3[6] = {};
+    for (int i = 0; i < 6; ++i) {
+        dst_b3[i] = com::guest_alloc(4096);
+        ga::DStorageRequest r = file_request(file, offsets[static_cast<size_t>(i == 5 ? 0 : i)], sizeof(kZlibDynamic),
+                                             dst_b3[i], 4096);
+        r.options = ga::kDStorageOptionZlib;
+        fx.enqueue(queue, r);
+    }
+    fx.vcall(queue, 4, {I(status), I(2)});
+    fx.vcall(queue, 6);
+
+    CHECK(fx.wait_complete(status, 2));
+    CHECK(as_hr(fx.vcall(status, 4, {I(0)})) == ga::kHrInvalidData);
+    CHECK(as_hr(fx.vcall(status, 4, {I(1)})) == com::E_NOTIMPL_HR);
+    CHECK(as_hr(fx.vcall(status, 4, {I(2)})) == 0);
+
+    // Every non-failing chunk across all 3 batches must have delivered exact output.
+    for (int i = 0; i < 12; ++i) {
+        if (i == 5 || i == 9) continue;
+        CHECK(guest_bytes(dsts[static_cast<size_t>(i)], 4096) == want_4k);
+    }
+    CHECK(guest_bytes(dst_b2_ok, 4096) == want_4k);
+    for (int i = 0; i < 6; ++i) {
+        CHECK(guest_bytes(dst_b3[i], 4096) == want_4k);
+    }
+
+    // RetrieveErrorRecord must attribute first failure to enqueue index 5 (offset offsets[5]).
+    const uint64_t rec_va = com::guest_alloc(sizeof(ga::DStorageErrorRecord));
+    fx.vcall(queue, 10, {I(rec_va)});
+    ga::DStorageErrorRecord rec{};
+    CHECK(com::read_guest(rec_va, rec));
+    CHECK(rec.failure_count == 3u);
+    CHECK(rec.hresult == ga::kHrInvalidData);
+    CHECK(rec.request.source_offset == offsets[5]);
+
+    // Batch 4: parallel BCPack + zlib-then-BCPack with synthetic tables active across 4 workers.
+    const std::shared_ptr<const bp::Tables> tables = sy::Builder::full().tables();
+    CHECK(tables != nullptr);
+    if (tables) {
+        constexpr uint32_t kBlocks = 512;
+        std::vector<std::vector<uint8_t>> records;
+        for (uint32_t i = 0; i < kBlocks; ++i) {
+            std::vector<uint8_t> r(12, 0);
+            r[1] = static_cast<uint8_t>(i % 3);
+            r[2] = static_cast<uint8_t>(i * 9 + 1);
+            r[3] = static_cast<uint8_t>(i * 17 + 3);
+            for (uint32_t k = 4; k < 12; ++k) {
+                r[k] = static_cast<uint8_t>((i + k * 3) % 64);
+            }
+            records.push_back(r);
+        }
+        const std::vector<uint8_t> packed = sy::stream(*tables, sy::default_layouts()[2], records);
+        std::vector<uint8_t> want_bc(kBlocks * 8);
+        CHECK(bp::decode(*tables, 4, packed.data(), packed.size(), want_bc.data(), want_bc.size()) ==
+              bp::DecodeStatus::Ok);
+        const std::vector<uint8_t> zpacked = zlib_stored(packed);
+        std::vector<uint8_t> bc_blob = packed;
+        const uint64_t z_off = (bc_blob.size() + 255u) & ~uint64_t{255};
+        bc_blob.resize(z_off + zpacked.size(), 0);
+        std::memcpy(bc_blob.data() + z_off, zpacked.data(), zpacked.size());
+        os::scarlett::register_dstorage_virtual_file("G:\\data\\bc_par.ttpf", bc_blob);
+
+        bp::set_active_tables(tables);
+        const uint64_t bc_file = fx.open_file(factory, u"G:\\data\\bc_par.ttpf");
+        const uint64_t decoded_before = ga::dstorage_stats().bcpack_decoded;
+        uint64_t bc_dsts[8] = {};
+        for (int i = 0; i < 8; ++i) {
+            bc_dsts[i] = com::guest_alloc(want_bc.size());
+            if ((i & 1) == 0) {
+                ga::DStorageRequest r = file_request(bc_file, 0, static_cast<uint32_t>(packed.size()), bc_dsts[i],
+                                                     static_cast<uint32_t>(want_bc.size()));
+                r.options = 4ull << 1;
+                fx.enqueue(queue, r);
+            } else {
+                ga::DStorageRequest r = file_request(bc_file, z_off, static_cast<uint32_t>(zpacked.size()), bc_dsts[i],
+                                                     static_cast<uint32_t>(want_bc.size()));
+                r.options = ga::kDStorageOptionZlib | (4ull << 1);
+                r.uncompressed_size = static_cast<uint32_t>(packed.size());
+                fx.enqueue(queue, r);
+            }
+        }
+        fx.vcall(queue, 4, {I(status), I(3)});
+        fx.vcall(queue, 6);
+        CHECK(fx.wait_complete(status, 3));
+        CHECK(as_hr(fx.vcall(status, 4, {I(3)})) == 0);
+        for (int i = 0; i < 8; ++i) {
+            CHECK(guest_bytes(bc_dsts[i], want_bc.size()) == want_bc);
+        }
+        CHECK(ga::dstorage_stats().bcpack_decoded == decoded_before + 8u);
+        fx.vcall(bc_file, 3);
+        fx.vcall(bc_file, 2);
+        bp::set_active_tables(nullptr);
+    }
+
+    fx.vcall(queue, 8);
+    fx.vcall(status, 2);
+    fx.vcall(queue, 2);
+    fx.vcall(file, 3);
+    fx.vcall(file, 2);
+    fx.vcall(factory, 2);
+}
+
+// Clean shutdown, zero COM leaks, and idle scratch-buffer release under concurrency (6 workers).
+void test_dstorage_parallel_shutdown_and_idle_trim_under_concurrency() {
+    Fixture fx;
+    const com::BridgeStats before = com::bridge_stats();
+    const std::vector<uint8_t> want_4k = pattern_data(4096);
+
+    // 32 compressed chunks back to back.
+    std::vector<uint8_t> archive;
+    std::vector<uint64_t> offsets;
+    for (int i = 0; i < 32; ++i) {
+        const uint64_t off = (archive.size() + 255u) & ~uint64_t{255};
+        archive.resize(off + sizeof(kZlibDynamic), 0);
+        std::memcpy(archive.data() + off, kZlibDynamic, sizeof(kZlibDynamic));
+        offsets.push_back(off);
+    }
+    os::scarlett::register_dstorage_virtual_file("G:\\data\\stress_pool.ttpf", archive);
+
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        ga::set_dstorage_worker_threads(6);
+        const uint64_t factory = fx.factory();
+        const uint64_t file = fx.open_file(factory, u"G:\\data\\stress_pool.ttpf");
+        constexpr int kQueues = 3;
+        uint64_t queues[kQueues];
+        uint64_t statuses[kQueues];
+        uint64_t dests[kQueues];
+        for (int q = 0; q < kQueues; ++q) {
+            queues[q] = fx.create_queue(factory, 128);
+            statuses[q] = fx.create_status(factory, 2);
+            dests[q] = com::guest_alloc(32 * 4096);
+        }
+
+        // Concurrent guest submitters feeding all 3 queues simultaneously.
+        std::vector<std::thread> submitters;
+        std::atomic<int> completed_queues{0};
+        for (int q = 0; q < kQueues; ++q) {
+            submitters.emplace_back([&, q] {
+                GuestThread gt{};
+                if (!create_guest_thread(fx.arena, 256 * 1024, gt)) {
+                    return;
+                }
+                for (int i = 0; i < 32; ++i) {
+                    ga::DStorageRequest r = file_request(file, offsets[static_cast<size_t>(i)], sizeof(kZlibDynamic),
+                                                         dests[q] + static_cast<uint64_t>(i) * 4096, 4096);
+                    r.options = ga::kDStorageOptionZlib;
+                    const uint64_t va = com::guest_alloc(sizeof(r));
+                    com::write_guest(va, r);
+                    fx.vcall_on(gt, queues[q], 3, {I(va)});
+                    com::guest_free(va);
+                }
+                fx.vcall_on(gt, queues[q], 4, {I(statuses[q]), I(0)});
+                fx.vcall_on(gt, queues[q], 6, {});
+                for (int spin = 0; spin < 20000; ++spin) {
+                    if ((fx.vcall_on(gt, statuses[q], 3, {I(0)}) & 0xFF) != 0) {
+                        if (as_hr(fx.vcall_on(gt, statuses[q], 4, {I(0)})) == 0) {
+                            completed_queues.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                destroy_guest_thread(fx.arena, gt);
+            });
+        }
+        for (std::thread& th : submitters) {
+            th.join();
+        }
+        CHECK(completed_queues.load() == kQueues);
+        for (int q = 0; q < kQueues; ++q) {
+            for (int i = 0; i < 32; ++i) {
+                CHECK(guest_bytes(dests[q] + static_cast<uint64_t>(i) * 4096, 4096) == want_4k);
+            }
+        }
+
+        // On cycle 0, sleep past the 250 ms idle-trim window so workers release all retained
+        // scratch buffers (#1077), then run one more batch to verify clean buffer re-allocation.
+        if (cycle == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(320));
+            CHECK(ga::dstorage_debug_state().find("worker idle") != std::string::npos);
+            ga::DStorageRequest r = file_request(file, offsets[0], sizeof(kZlibDynamic), dests[0], 4096);
+            r.options = ga::kDStorageOptionZlib;
+            fx.enqueue(queues[0], r);
+            fx.vcall(queues[0], 4, {I(statuses[0]), I(1)});
+            fx.vcall(queues[0], 6);
+            CHECK(fx.wait_complete(statuses[0], 1));
+            CHECK(as_hr(fx.vcall(statuses[0], 4, {I(1)})) == 0);
+            CHECK(guest_bytes(dests[0], 4096) == want_4k);
+        }
+
+        // Close queues, release COM objects, and shut down the worker pool cleanly.
+        for (int q = 0; q < kQueues; ++q) {
+            fx.vcall(queues[q], 8);
+            CHECK(fx.vcall(statuses[q], 2) == 0);
+            CHECK(fx.vcall(queues[q], 2) == 0);
+            com::guest_free(dests[q]);
+        }
+        CHECK(fx.vcall(file, 2) == 0);
+        CHECK(fx.vcall(factory, 2) == 1);
+        ga::reset_xbox_scarlett_guest();
+        CHECK(ga::dstorage_stats().live_queues == 0u);
+        CHECK(ga::dstorage_debug_state().find("worker idle") != std::string::npos);
+    }
+
+    const com::BridgeStats after = com::bridge_stats();
+    CHECK(after.live_objects == before.live_objects);
+}
+
+// Explicit worker_threads == 1 inline path: multi-span + coalesced zlib + memory-source requests
+// execute cleanly on a single worker thread without deadlocks or data corruption.
+void test_dstorage_single_worker_mode_compatibility() {
+    Fixture fx;
+    ga::set_dstorage_worker_threads(1);
+    const std::vector<uint8_t> want_4k = pattern_data(4096);
+    std::vector<uint8_t> archive(256 * 1024, 0);
+    std::memcpy(archive.data(), kZlibDynamic, sizeof(kZlibDynamic));
+    std::memcpy(archive.data() + 256, kRawDeflate, sizeof(kRawDeflate));
+    std::memcpy(archive.data() + 128 * 1024, kZlibFixed, sizeof(kZlibFixed));
+    os::scarlett::register_dstorage_virtual_file("G:\\data\\single_w.ttpf", archive);
+
+    const uint64_t factory = fx.factory();
+    const uint64_t file = fx.open_file(factory, u"G:\\data\\single_w.ttpf");
+    const uint64_t queue = fx.create_queue(factory, 32);
+    const uint64_t status = fx.create_status(factory, 1);
+    const uint64_t d0 = com::guest_alloc(4096);
+    const uint64_t d1 = com::guest_alloc(4096);
+    const uint64_t d2 = com::guest_alloc(4096);
+    const uint64_t d3 = com::guest_alloc(4096);
+    const uint64_t msrc = com::guest_alloc(sizeof(kZlibDynamic));
+    CHECK(com::write_guest(msrc, kZlibDynamic, sizeof(kZlibDynamic)));
+
+    ga::DStorageRequest r0 = file_request(file, 0, sizeof(kZlibDynamic), d0, 4096);
+    r0.options = ga::kDStorageOptionZlib;
+    ga::DStorageRequest r1 = file_request(file, 256, sizeof(kRawDeflate), d1, 4096);
+    r1.options = ga::kDStorageOptionZlib;
+    ga::DStorageRequest r2 = file_request(file, 128 * 1024, sizeof(kZlibFixed), d2, 4096);
+    r2.options = ga::kDStorageOptionZlib;
+    ga::DStorageRequest r3{};
+    r3.options = ga::kDStorageOptionSourceMemory | ga::kDStorageOptionZlib;
+    r3.source = msrc;
+    r3.source_size = sizeof(kZlibDynamic);
+    r3.destination = d3;
+    r3.destination_size = 4096;
+    r3.uncompressed_size = 4096;
+
+    fx.enqueue(queue, r0);
+    fx.enqueue(queue, r1);
+    fx.enqueue(queue, r2);
+    fx.enqueue(queue, r3);
+    fx.vcall(queue, 4, {I(status), I(0)});
+    fx.vcall(queue, 6);
+    CHECK(fx.wait_complete(status, 0));
+    CHECK(as_hr(fx.vcall(status, 4, {I(0)})) == 0);
+    CHECK(guest_bytes(d0, 4096) == want_4k);
+    CHECK(guest_bytes(d1, 4096) == want_4k);
+    CHECK(guest_bytes(d2, 4096) == want_4k);
+    CHECK(guest_bytes(d3, 4096) == want_4k);
+
+    fx.vcall(queue, 8);
+    fx.vcall(status, 2);
+    fx.vcall(queue, 2);
+    fx.vcall(file, 3);
+    fx.vcall(file, 2);
+    fx.vcall(factory, 2);
+}
+
 }  // namespace
 
 // dstorage_debug_state(): an enqueued status that was not submitted shows as pending in its queue
@@ -4338,6 +5025,7 @@ int main(int argc, char** argv) {
 
     test_inflate();
     test_inflate_lz77_fast_paths();
+    test_inflate_workspace_reuse_across_raw_zlib_and_errors();
     test_factory_identity_and_stubs();
     test_open_file_and_information();
     test_requests_round_trip();
@@ -4353,6 +5041,10 @@ int main(int argc, char** argv) {
     test_backpressure_and_leaks();
     test_concurrent_queues();
     test_dstorage_same_file_parallel_reads_and_buffer_reuse();
+    test_dstorage_single_queue_parallel_batch_and_fence_order();
+    test_dstorage_parallel_batch_error_propagation_and_bcpack();
+    test_dstorage_parallel_shutdown_and_idle_trim_under_concurrency();
+    test_dstorage_single_worker_mode_compatibility();
     test_game_input_readings();
     test_game_input_devices();
     test_game_input_stable_pad();
