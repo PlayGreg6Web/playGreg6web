@@ -35,6 +35,178 @@
   const DEFAULT_AGING_INTERVAL_MS = 0;
   const DEFAULT_AGING_WINDOW_MS = 2000;
   const DEFAULT_DEDUPE_IN_FLIGHT = true;
+  const MAX_PATH_INFO_CACHE = 2048;
+
+  // Intrusive O(1) doubly-linked queue for scheduled I/O tasks.
+  // Eliminates O(N) Array.shift()/indexOf()/splice() churn under 100k+ queued reads
+  // while exposing `.length` for O(1) contention checks (e.g. io_worker.js).
+  class TaskQueue {
+    constructor() {
+      this.head = null;
+      this.tail = null;
+      this.length = 0;
+      this.hasOutOfOrderSeq = false;
+    }
+
+    peek() {
+      return this.head;
+    }
+
+    push(task) {
+      const prevTail = this.tail;
+      if (prevTail !== null && task.seq < prevTail.seq) {
+        this.hasOutOfOrderSeq = true;
+      }
+      task._prev = prevTail;
+      task._next = null;
+      task._queue = this;
+      if (prevTail !== null) {
+        prevTail._next = task;
+      } else {
+        this.head = task;
+      }
+      this.tail = task;
+      this.length += 1;
+    }
+
+    shift() {
+      const node = this.head;
+      if (node === null) {
+        return undefined;
+      }
+      const next = node._next;
+      this.head = next;
+      if (next !== null) {
+        next._prev = null;
+      } else {
+        this.tail = null;
+      }
+      node._prev = null;
+      node._next = null;
+      node._queue = null;
+      this.length -= 1;
+      if (this.length <= 1) {
+        this.hasOutOfOrderSeq = false;
+      }
+      return node;
+    }
+
+    remove(task) {
+      if (!task || task._queue !== this) {
+        return false;
+      }
+      const prev = task._prev;
+      const next = task._next;
+      if (prev !== null) {
+        prev._next = next;
+      } else {
+        this.head = next;
+      }
+      if (next !== null) {
+        next._prev = prev;
+      } else {
+        this.tail = prev;
+      }
+      task._prev = null;
+      task._next = null;
+      task._queue = null;
+      this.length -= 1;
+      if (this.length <= 1) {
+        this.hasOutOfOrderSeq = false;
+      }
+      return true;
+    }
+
+    // Insert preserving (enqueuedAtMs, seq) ascending order so head stays the oldest task.
+    insertOrdered(task) {
+      if (this.tail === null) {
+        this.push(task);
+        return;
+      }
+      const enq = task.enqueuedAtMs;
+      const seq = task.seq;
+      const tail = this.tail;
+      if (tail.enqueuedAtMs < enq || (tail.enqueuedAtMs === enq && tail.seq < seq)) {
+        this.push(task);
+        return;
+      }
+      const head = this.head;
+      if (enq < head.enqueuedAtMs || (enq === head.enqueuedAtMs && seq < head.seq)) {
+        if (seq > head.seq) {
+          this.hasOutOfOrderSeq = true;
+        }
+        task._prev = null;
+        task._next = head;
+        task._queue = this;
+        head._prev = task;
+        this.head = task;
+        this.length += 1;
+        return;
+      }
+      let cursor = tail._prev;
+      while (cursor !== null) {
+        if (cursor.enqueuedAtMs < enq || (cursor.enqueuedAtMs === enq && cursor.seq < seq)) {
+          break;
+        }
+        cursor = cursor._prev;
+      }
+      const next = cursor !== null ? cursor._next : this.head;
+      if ((cursor !== null && seq < cursor.seq) || (next !== null && seq > next.seq)) {
+        this.hasOutOfOrderSeq = true;
+      }
+      task._prev = cursor;
+      task._next = next;
+      task._queue = this;
+      if (cursor !== null) {
+        cursor._next = task;
+      } else {
+        this.head = task;
+      }
+      if (next !== null) {
+        next._prev = task;
+      } else {
+        this.tail = task;
+      }
+      this.length += 1;
+    }
+
+    hasEarlierSeq(seq) {
+      const head = this.head;
+      if (head === null) {
+        return false;
+      }
+      if (head.state === 'queued' && head.seq < seq) {
+        return true;
+      }
+      if (!this.hasOutOfOrderSeq) {
+        return false;
+      }
+      let node = head._next;
+      while (node !== null) {
+        if (node.state === 'queued' && node.seq < seq) {
+          return true;
+        }
+        node = node._next;
+      }
+      return false;
+    }
+
+    drainAll(visitor) {
+      let node = this.head;
+      this.head = null;
+      this.tail = null;
+      this.length = 0;
+      this.hasOutOfOrderSeq = false;
+      while (node !== null) {
+        const next = node._next;
+        node._prev = null;
+        node._next = null;
+        node._queue = null;
+        visitor(node);
+        node = next;
+      }
+    }
+  }
 
   const RETRYABLE_ERROR_CODES = new Set([
     'ECONNRESET',
@@ -120,26 +292,36 @@
     return s;
   }
 
-  function isBootCriticalRpfPath(pathOrUrl) {
-    const norm = normalizePathForClassification(pathOrUrl);
+  function isBootCriticalRpfPathNormalized(norm) {
     if (!norm) {
       return false;
     }
-    const parts = norm.split('/');
     const hasNestedRpf = norm.includes('.rpf/');
-    for (let i = parts.length - 1; i >= 0; i -= 1) {
-      const seg = parts[i];
-      if (!seg) {
-        continue;
+    let end = norm.length;
+    let isLastPart = true;
+    while (end >= 0) {
+      const slash = end > 0 ? norm.lastIndexOf('/', end - 1) : -1;
+      const start = slash + 1;
+      if (end > start) {
+        const seg = start === 0 && end === norm.length ? norm : norm.slice(start, end);
+        if (BOOT_CRITICAL_RPF_NAMES.has(seg)) {
+          return true;
+        }
+        if (isLastPart && !hasNestedRpf) {
+          return false;
+        }
       }
-      if (BOOT_CRITICAL_RPF_NAMES.has(seg)) {
-        return true;
+      isLastPart = false;
+      if (slash === -1) {
+        break;
       }
-      if (i === parts.length - 1 && !hasNestedRpf) {
-        return false;
-      }
+      end = slash;
     }
     return false;
+  }
+
+  function isBootCriticalRpfPath(pathOrUrl) {
+    return isBootCriticalRpfPathNormalized(normalizePathForClassification(pathOrUrl));
   }
 
   function classifyBootArchivePriority(pathOrUrl) {
@@ -151,7 +333,7 @@
       return IO_PRIORITY.PREFETCH;
     }
     if (
-      isBootCriticalRpfPath(norm) ||
+      isBootCriticalRpfPathNormalized(norm) ||
       norm.endsWith('.wgsl.pack') ||
       norm.endsWith('.pgim')
     ) {
@@ -160,18 +342,23 @@
     return IO_PRIORITY.NORMAL;
   }
 
-  function isBinkVideoPath(pathOrRelPath) {
-    const norm = normalizePathForClassification(pathOrRelPath);
+  function isBinkVideoPathNormalized(norm) {
     return norm.endsWith('.bk2') || norm.endsWith('.bik');
   }
 
-  function isShaderPackPath(pathOrRelPath) {
-    const norm = normalizePathForClassification(pathOrRelPath);
+  function isBinkVideoPath(pathOrRelPath) {
+    return isBinkVideoPathNormalized(normalizePathForClassification(pathOrRelPath));
+  }
+
+  function isShaderPackPathNormalized(norm) {
     return norm.endsWith('.wgsl.pack');
   }
 
-  function isUiFontRpfPath(pathOrRelPath) {
-    const norm = normalizePathForClassification(pathOrRelPath);
+  function isShaderPackPath(pathOrRelPath) {
+    return isShaderPackPathNormalized(normalizePathForClassification(pathOrRelPath));
+  }
+
+  function isUiFontRpfPathNormalized(norm) {
     if (!norm) {
       return false;
     }
@@ -179,6 +366,10 @@
       return UI_FONT_PATH_RE.test(norm);
     }
     return false;
+  }
+
+  function isUiFontRpfPath(pathOrRelPath) {
+    return isUiFontRpfPathNormalized(normalizePathForClassification(pathOrRelPath));
   }
 
   function isDirectFontOrUiAssetPath(norm) {
@@ -199,20 +390,18 @@
     return WORLD_STRUCTURE_EXT_RE.test(norm);
   }
 
-  function isWorldStreamingAssetPath(pathOrRelPath) {
-    const norm = normalizePathForClassification(pathOrRelPath);
+  function isWorldStreamingAssetPathNormalized(norm) {
     if (!norm) {
       return false;
     }
     return WORLD_STREAMING_EXT_RE.test(norm);
   }
 
-  function classifyIoPriority(pathOrRelPath, explicitPriority) {
-    if (isValidPriority(explicitPriority)) {
-      return explicitPriority;
-    }
+  function isWorldStreamingAssetPath(pathOrRelPath) {
+    return isWorldStreamingAssetPathNormalized(normalizePathForClassification(pathOrRelPath));
+  }
 
-    const norm = normalizePathForClassification(pathOrRelPath);
+  function classifyIoPriorityNormalized(norm) {
     if (!norm) {
       return IO_PRIORITY.NORMAL;
     }
@@ -234,10 +423,9 @@
     }
 
     if (
-      norm.endsWith('.bk2') ||
-      norm.endsWith('.bik') ||
-      isBootCriticalRpfPath(norm) ||
-      isUiFontRpfPath(norm) ||
+      isBinkVideoPathNormalized(norm) ||
+      isBootCriticalRpfPathNormalized(norm) ||
+      isUiFontRpfPathNormalized(norm) ||
       isDirectFontOrUiAssetPath(norm) ||
       WORLD_STRUCTURE_EXT_RE.test(norm)
     ) {
@@ -245,6 +433,13 @@
     }
 
     return IO_PRIORITY.NORMAL;
+  }
+
+  function classifyIoPriority(pathOrRelPath, explicitPriority) {
+    if (isValidPriority(explicitPriority)) {
+      return explicitPriority;
+    }
+    return classifyIoPriorityNormalized(normalizePathForClassification(pathOrRelPath));
   }
 
   function isAbortError(err) {
@@ -357,23 +552,52 @@
     );
   }
 
-  function validateReadArgs(path, offset, length) {
+  function validateAndStripPath(path) {
     if (typeof path !== 'string' || path.length === 0) {
       throw new TypeError('IoPriorityScheduler path must be a non-empty string');
     }
-    if (path.includes('\\') || path.includes('\0')) {
+    const len = path.length;
+    let start = 0;
+    while (start < len && path.charCodeAt(start) === 0x2f) {
+      start += 1;
+    }
+    if (start >= len) {
       throw new RangeError(`Invalid IoPriorityScheduler path: ${path}`);
     }
-    const stripped = path.replace(/^\/+/, '');
-    if (!stripped) {
-      throw new RangeError(`Invalid IoPriorityScheduler path: ${path}`);
-    }
-    const parts = stripped.split('/');
-    for (let i = 0; i < parts.length; i += 1) {
-      if (!parts[i] || parts[i] === '.' || parts[i] === '..') {
-        throw new RangeError(`Invalid IoPriorityScheduler path segment in: ${path}`);
+    let segStart = start;
+    for (let i = start; i < len; i += 1) {
+      const c = path.charCodeAt(i);
+      if (c === 0x5c || c === 0) {
+        throw new RangeError(`Invalid IoPriorityScheduler path: ${path}`);
+      }
+      if (c === 0x2f) {
+        const segLen = i - segStart;
+        if (
+          segLen === 0 ||
+          (segLen === 1 && path.charCodeAt(segStart) === 0x2e) ||
+          (segLen === 2 &&
+            path.charCodeAt(segStart) === 0x2e &&
+            path.charCodeAt(segStart + 1) === 0x2e)
+        ) {
+          throw new RangeError(`Invalid IoPriorityScheduler path segment in: ${path}`);
+        }
+        segStart = i + 1;
       }
     }
+    const tailLen = len - segStart;
+    if (
+      tailLen === 0 ||
+      (tailLen === 1 && path.charCodeAt(segStart) === 0x2e) ||
+      (tailLen === 2 &&
+        path.charCodeAt(segStart) === 0x2e &&
+        path.charCodeAt(segStart + 1) === 0x2e)
+    ) {
+      throw new RangeError(`Invalid IoPriorityScheduler path segment in: ${path}`);
+    }
+    return start === 0 ? path : path.slice(start);
+  }
+
+  function validateOffsetLength(offset, length) {
     if (!Number.isInteger(offset) || offset < 0) {
       throw new RangeError(`Invalid read offset: ${offset}`);
     }
@@ -382,8 +606,22 @@
     }
   }
 
+  function validateReadArgs(path, offset, length) {
+    validateAndStripPath(path);
+    validateOffsetLength(offset, length);
+  }
+
+  function stripLeadingSlashes(path) {
+    let start = 0;
+    const len = path.length;
+    while (start < len && path.charCodeAt(start) === 0x2f) {
+      start += 1;
+    }
+    return start === 0 ? path : path.slice(start);
+  }
+
   function makeReadKey(path, offset, length) {
-    return `${path.replace(/^\/+/, '')}\0${offset}\0${length}`;
+    return `${stripLeadingSlashes(path)}\0${offset}\0${length}`;
   }
 
   class IoPriorityScheduler {
@@ -479,8 +717,10 @@
             ? options.nowFn
             : defaultNow;
 
-      this._queues = PRIORITY_LEVELS.map(() => []);
+      this._queues = PRIORITY_LEVELS.map(() => new TaskQueue());
       this._activeByKey = new Map();
+      this._pathInfoCache = new Map();
+      this._lastDequeuedPromoted = false;
       this._inFlight = 0;
       this._nextSeq = 1;
 
@@ -522,25 +762,62 @@
       }));
     }
 
+    _getPathInfo(path) {
+      let info = this._pathInfoCache.get(path);
+      if (info !== undefined) {
+        return info;
+      }
+      const stripped = validateAndStripPath(path);
+      const norm = normalizePathForClassification(path);
+      const defaultPriority = classifyIoPriorityNormalized(norm);
+      let telemetryKind = 0;
+      if (isBinkVideoPathNormalized(norm)) {
+        telemetryKind = 1;
+      } else if (isShaderPackPathNormalized(norm)) {
+        telemetryKind = 2;
+      } else if (isUiFontRpfPathNormalized(norm)) {
+        telemetryKind = 3;
+      }
+      const isWorldStreaming = isWorldStreamingAssetPathNormalized(norm);
+      info = { stripped, defaultPriority, telemetryKind, isWorldStreaming };
+      if (this._pathInfoCache.size >= MAX_PATH_INFO_CACHE) {
+        const oldest = this._pathInfoCache.keys().next().value;
+        if (oldest !== undefined) {
+          this._pathInfoCache.delete(oldest);
+        }
+      }
+      this._pathInfoCache.set(path, info);
+      return info;
+    }
+
     scheduleRead(path, offset, length, options = {}) {
-      const opts = options && typeof options === 'object' ? options : {};
-      const hasExplicitPriority = opts.priority !== undefined;
-      const signal = opts.signal || null;
+      const opts = options && typeof options === 'object' ? options : null;
+      const hasExplicitPriority = opts !== null && opts.priority !== undefined;
+      const signal = opts !== null && opts.signal ? opts.signal : null;
 
       if (hasExplicitPriority && !isValidPriority(opts.priority)) {
         this._stats.failed += 1;
         return Promise.reject(new RangeError(`Invalid IO priority: ${opts.priority}`));
       }
 
-      const priority = hasExplicitPriority
-        ? opts.priority
-        : opts.prefetch === true
-          ? IO_PRIORITY.PREFETCH
-          : classifyIoPriority(path);
-
+      let pathInfo;
+      let priority;
       try {
-        validateReadArgs(path, offset, length);
+        pathInfo = this._getPathInfo(path);
+        priority = hasExplicitPriority
+          ? opts.priority
+          : opts !== null && opts.prefetch === true
+            ? IO_PRIORITY.PREFETCH
+            : pathInfo.defaultPriority;
+        validateOffsetLength(offset, length);
       } catch (err) {
+        if (priority === undefined) {
+          priority = hasExplicitPriority
+            ? opts.priority
+            : opts !== null && opts.prefetch === true
+              ? IO_PRIORITY.PREFETCH
+              : classifyIoPriority(path);
+        }
         this._stats.failed += 1;
         this._byPriority[priority].failed += 1;
         return Promise.reject(err);
@@ -556,18 +833,18 @@
       if (priority <= IO_PRIORITY.HIGH) {
         this._stats.highPriorityCount += 1;
       }
-      if (isBinkVideoPath(path)) {
+      if (pathInfo.telemetryKind === 1) {
         this._stats.binkVideoReads += 1;
-      } else if (isShaderPackPath(path)) {
+      } else if (pathInfo.telemetryKind === 2) {
         this._stats.shaderPackReads += 1;
-      } else if (isUiFontRpfPath(path)) {
+      } else if (pathInfo.telemetryKind === 3) {
         this._stats.uiFontReads += 1;
       }
-      if (isWorldStreamingAssetPath(path)) {
+      if (pathInfo.isWorldStreaming) {
         this._stats.worldAssetReads += 1;
       }
 
-      const key = makeReadKey(path, offset, length);
+      const key = `${pathInfo.stripped}\0${offset}\0${length}`;
 
       if (this.dedupeInFlight) {
         const existingTask = this._activeByKey.get(key);
@@ -586,6 +863,9 @@
               onAbort: null,
             };
             this._attachWaiterAbortListener(existingTask, waiter);
+            if (signal !== null) {
+              existingTask.hasSignal = true;
+            }
             existingTask.waiters.push(waiter);
 
             // Prevent priority inversion when a higher-priority caller joins a queued read.
@@ -611,9 +891,14 @@
           enqueuedAtMs: this._now(),
           state: 'queued',
           waiters: [],
+          hasSignal: signal !== null,
           allWaitersCancelled: false,
           cancelError: null,
           onAllCancelled: null,
+          _countedCapDeferral: false,
+          _prev: null,
+          _next: null,
+          _queue: null,
         };
 
         const waiter = {
@@ -696,44 +981,47 @@
       if (queue.length === 0) {
         return 0;
       }
-      const queuedTasks = queue.splice(0, queue.length);
       let count = 0;
-      for (let i = 0; i < queuedTasks.length; i += 1) {
-        const task = queuedTasks[i];
+      const err = createAbortError('Prefetch cancelled');
+      queue.drainAll((task) => {
         if (task.state === 'settled') {
-          continue;
+          return;
         }
-        count += this._cancelAllWaiters(task, createAbortError('Prefetch cancelled'));
-      }
+        count += this._cancelAllWaiters(task, err);
+      });
       return count;
     }
 
     clear(reason = 'Scheduler cleared') {
       let cancelledCount = 0;
+      let clearErr = null;
       for (let i = 0; i < PRIORITY_LEVELS.length; i += 1) {
         const queue = this._queues[PRIORITY_LEVELS[i]];
         if (queue.length === 0) {
           continue;
         }
-        const queuedTasks = queue.splice(0, queue.length);
-        for (let j = 0; j < queuedTasks.length; j += 1) {
-          const task = queuedTasks[j];
+        queue.drainAll((task) => {
           this._deleteActiveKey(task);
           if (task.state === 'settled') {
-            continue;
+            return;
           }
           task.state = 'settled';
-          const waiters = task.waiters.splice(0, task.waiters.length);
-          for (let k = 0; k < waiters.length; k += 1) {
+          const waiters = task.waiters;
+          const waiterCount = waiters.length;
+          for (let k = 0; k < waiterCount; k += 1) {
             const waiter = waiters[k];
             this._detachWaiterAbortListener(waiter);
             if (!waiter.settled) {
               waiter.settled = true;
-              waiter.reject(createAbortError(reason));
+              if (clearErr === null) {
+                clearErr = createAbortError(reason);
+              }
+              waiter.reject(clearErr);
               cancelledCount += 1;
             }
           }
-        }
+          waiters.length = 0;
+        });
       }
       this._activeByKey.clear();
       this._resetCounters();
@@ -745,6 +1033,12 @@
 
     reset() {
       return this.clear('Scheduler reset');
+    }
+
+    destroy(reason = 'Scheduler destroyed') {
+      const cancelled = this.clear(reason);
+      this._pathInfoCache.clear();
+      return cancelled;
     }
 
     resetStats() {
@@ -857,17 +1151,15 @@
     }
 
     _hasEarlierLowerPriorityQueued(task) {
+      const seq = task.seq;
+      const taskPrio = task.priority;
       for (let i = 0; i < PRIORITY_LEVELS.length; i += 1) {
         const level = PRIORITY_LEVELS[i];
-        if (level <= task.priority) {
+        if (level <= taskPrio) {
           continue;
         }
-        const queue = this._queues[level];
-        for (let j = 0; j < queue.length; j += 1) {
-          const other = queue[j];
-          if (other.state === 'queued' && other.seq < task.seq) {
-            return true;
-          }
+        if (this._queues[level].hasEarlierSeq(seq)) {
+          return true;
         }
       }
       return false;
@@ -939,34 +1231,18 @@
     }
 
     _removeQueuedTask(task) {
-      const queue = this._queues[task.priority];
-      const idx = queue.indexOf(task);
-      if (idx !== -1) {
-        queue.splice(idx, 1);
-      }
+      this._queues[task.priority].remove(task);
     }
 
     _moveQueuedTask(task, newPriority) {
       if (task.state !== 'queued' || task.priority === newPriority) {
         return;
       }
-      this._removeQueuedTask(task);
-      const targetQueue = this._queues[newPriority];
+      this._queues[task.priority].remove(task);
       task.priority = newPriority;
-      // Preserve (enqueuedAtMs, seq) order so targetQueue[0] stays the oldest task
+      // Preserve (enqueuedAtMs, seq) order so targetQueue.head stays the oldest task
       // for accurate priority-aging checks.
-      let insertIdx = targetQueue.length;
-      while (insertIdx > 0) {
-        const prev = targetQueue[insertIdx - 1];
-        if (
-          prev.enqueuedAtMs < task.enqueuedAtMs ||
-          (prev.enqueuedAtMs === task.enqueuedAtMs && prev.seq < task.seq)
-        ) {
-          break;
-        }
-        insertIdx -= 1;
-      }
-      targetQueue.splice(insertIdx, 0, task);
+      this._queues[newPriority].insertOrdered(task);
     }
 
     _abortWaiter(task, waiter, abortErr) {
@@ -1106,14 +1382,15 @@
     }
 
     _recordPrefetchCapDeferral() {
-      const prefQueue = this._queues[IO_PRIORITY.PREFETCH];
-      if (prefQueue.length > 0 && !prefQueue[0]._countedCapDeferral) {
-        prefQueue[0]._countedCapDeferral = true;
+      const head = this._queues[IO_PRIORITY.PREFETCH].head;
+      if (head !== null && !head._countedCapDeferral) {
+        head._countedCapDeferral = true;
         this._stats.prefetchDeferredByCap += 1;
       }
     }
 
     _dequeueNext(nowMs) {
+      this._lastDequeuedPromoted = false;
       const prefetchAllowed = this._canDispatchPrefetch(false);
       let rawStrictLevel = -1;
       let eligibleStrictLevel = -1;
@@ -1139,11 +1416,10 @@
 
         for (let i = 0; i < PRIORITY_LEVELS.length; i += 1) {
           const level = PRIORITY_LEVELS[i];
-          const queue = this._queues[level];
-          if (queue.length === 0) {
+          const head = this._queues[level].head;
+          if (head === null) {
             continue;
           }
-          const head = queue[0];
           const waitMs = nowMs - head.enqueuedAtMs;
           if (waitMs >= this.agingThresholdMs) {
             if (
@@ -1161,10 +1437,8 @@
         }
 
         if (bestStarvedLevel !== -1) {
-          return {
-            task: this._queues[bestStarvedLevel].shift(),
-            promoted: bestStarvedLevel > rawStrictLevel,
-          };
+          this._lastDequeuedPromoted = bestStarvedLevel > rawStrictLevel;
+          return this._queues[bestStarvedLevel].shift();
         }
       }
 
@@ -1176,11 +1450,10 @@
 
         for (let i = 0; i < PRIORITY_LEVELS.length; i += 1) {
           const level = PRIORITY_LEVELS[i];
-          const queue = this._queues[level];
-          if (queue.length === 0) {
+          const head = this._queues[level].head;
+          if (head === null) {
             continue;
           }
-          const head = queue[0];
           const waitMs = Math.max(0, nowMs - head.enqueuedAtMs);
           const steps = Math.floor(waitMs / this.agingIntervalMs);
           const effectivePriority = Math.max(IO_PRIORITY.CRITICAL, level - steps);
@@ -1205,10 +1478,8 @@
         }
 
         if (bestLevel !== -1) {
-          return {
-            task: this._queues[bestLevel].shift(),
-            promoted: bestLevel > rawStrictLevel,
-          };
+          this._lastDequeuedPromoted = bestLevel > rawStrictLevel;
+          return this._queues[bestLevel].shift();
         }
         if (!prefetchAllowed && this._queues[IO_PRIORITY.PREFETCH].length > 0) {
           this._recordPrefetchCapDeferral();
@@ -1219,10 +1490,7 @@
       if (this.agingWindowMs > 0) {
         // CRITICAL stays strictly highest so boot-critical shaders/metadata are never delayed.
         if (rawStrictLevel === IO_PRIORITY.CRITICAL) {
-          return {
-            task: this._queues[IO_PRIORITY.CRITICAL].shift(),
-            promoted: false,
-          };
+          return this._queues[IO_PRIORITY.CRITICAL].shift();
         }
 
         let bestLevel = -1;
@@ -1235,11 +1503,10 @@
           if (level === IO_PRIORITY.CRITICAL) {
             continue;
           }
-          const queue = this._queues[level];
-          if (queue.length === 0) {
+          const head = this._queues[level].head;
+          if (head === null) {
             continue;
           }
-          const head = queue[0];
           const waitMs = Math.max(0, nowMs - head.enqueuedAtMs);
           const steps = Math.floor(waitMs / this.agingWindowMs);
           // Promote one priority tier per aging window, capped at HIGH (below CRITICAL).
@@ -1265,10 +1532,8 @@
         }
 
         if (bestLevel !== -1) {
-          return {
-            task: this._queues[bestLevel].shift(),
-            promoted: bestLevel > rawStrictLevel,
-          };
+          this._lastDequeuedPromoted = bestLevel > rawStrictLevel;
+          return this._queues[bestLevel].shift();
         }
         if (!prefetchAllowed && this._queues[IO_PRIORITY.PREFETCH].length > 0) {
           this._recordPrefetchCapDeferral();
@@ -1283,42 +1548,41 @@
         return null;
       }
 
-      return {
-        task: this._queues[eligibleStrictLevel].shift(),
-        promoted: false,
-      };
+      return this._queues[eligibleStrictLevel].shift();
     }
 
     _drain() {
       while (this._inFlight < this.maxConcurrency) {
         const nowMs = this._now();
-        const dequeued = this._dequeueNext(nowMs);
-        if (!dequeued) {
+        const task = this._dequeueNext(nowMs);
+        if (!task) {
           return;
         }
-        const { task, promoted } = dequeued;
+        const promoted = this._lastDequeuedPromoted;
         if (task.state === 'settled') {
           continue;
         }
 
         // Guard against signals marked aborted without firing an event.
-        for (let i = task.waiters.length - 1; i >= 0; i -= 1) {
-          const waiter = task.waiters[i];
-          if (waiter.signal && waiter.signal.aborted) {
-            task.waiters.splice(i, 1);
-            this._detachWaiterAbortListener(waiter);
-            if (!waiter.settled) {
-              waiter.settled = true;
-              this._stats.cancelled += 1;
-              this._byPriority[waiter.priority].cancelled += 1;
-              waiter.reject(createAbortError(waiter.signal.reason));
+        if (task.hasSignal) {
+          for (let i = task.waiters.length - 1; i >= 0; i -= 1) {
+            const waiter = task.waiters[i];
+            if (waiter.signal && waiter.signal.aborted) {
+              task.waiters.splice(i, 1);
+              this._detachWaiterAbortListener(waiter);
+              if (!waiter.settled) {
+                waiter.settled = true;
+                this._stats.cancelled += 1;
+                this._byPriority[waiter.priority].cancelled += 1;
+                waiter.reject(createAbortError(waiter.signal.reason));
+              }
             }
           }
-        }
-        if (task.waiters.length === 0) {
-          this._deleteActiveKey(task);
-          task.state = 'settled';
-          continue;
+          if (task.waiters.length === 0) {
+            this._deleteActiveKey(task);
+            task.state = 'settled';
+            continue;
+          }
         }
 
         task.state = 'in_flight';
@@ -1419,19 +1683,27 @@
           }
 
           let readSettled = false;
-          const trackedRead = readPromise.then(
-            (val) => {
-              readSettled = true;
-              return val;
-            },
-            (err) => {
-              readSettled = true;
-              throw err;
-            }
-          );
+          let awaitTarget;
+          if (task.hasSignal) {
+            const trackedRead = readPromise.then(
+              (val) => {
+                readSettled = true;
+                return val;
+              },
+              (err) => {
+                readSettled = true;
+                throw err;
+              }
+            );
+            awaitTarget = this._awaitTaskOrAbort(trackedRead, task);
+            pendingReadPromise = trackedRead;
+          } else {
+            awaitTarget = readPromise;
+          }
 
           try {
-            const bytes = await this._awaitTaskOrAbort(trackedRead, task);
+            const bytes = await awaitTarget;
+            pendingReadPromise = null;
             if (task.allWaitersCancelled || task.waiters.length === 0) {
               this._deleteActiveKey(task);
               task.state = 'settled';
@@ -1440,15 +1712,15 @@
             this._completeTask(task, bytes);
             return;
           } catch (err) {
-            if (!readSettled) {
+            if (task.hasSignal && !readSettled) {
               // All waiters aborted while underlying rangeCache.read() is still running.
               // Waiters were already rejected immediately; hold the concurrency slot until
               // the underlying read actually settles so maxConcurrency is preserved.
-              pendingReadPromise = trackedRead;
               this._deleteActiveKey(task);
               task.state = 'settled';
               return;
             }
+            pendingReadPromise = null;
 
             if (task.allWaitersCancelled || task.waiters.length === 0) {
               this._deleteActiveKey(task);
@@ -1477,7 +1749,9 @@
             }
 
             try {
-              await this._awaitTaskOrAbort(sleepPromise, task);
+              await (task.hasSignal
+                ? this._awaitTaskOrAbort(sleepPromise, task)
+                : sleepPromise);
             } catch (sleepErr) {
               if (task.allWaitersCancelled || task.waiters.length === 0) {
                 this._deleteActiveKey(task);
