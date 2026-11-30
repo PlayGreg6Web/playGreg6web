@@ -1,5 +1,6 @@
 #include "gpu/d3d12_guest_resources.h"
 #include "gpu/gpu_va_watch.h"
+#include "gpu/pipeline_draw_table.h"
 #include "gpu/pipeline_prewarm.h"
 #include "gpu/prewarm_pipeline_desc.h"
 #include "gpu/small_texture_pool.h"
@@ -6248,8 +6249,10 @@ bool Device::resolve_with_pack(GraphicsPsoSource& src, uint64_t* vs_key, uint64_
     auto module_for = [&](uint64_t key, GpuShaderStage stage) { return pack_module_locked(key, stage); };
     pipeline_prewarm().note_title_pipeline(kPrewarmKindGraphics, *vs_key, d.ps != 0 ? *ps_key : 0);
     register_shader_module(d.vs, module_for(*vs_key, GpuShaderStage::Vertex));
+    pipeline_draw_table().note_alias(d.vs, *vs_key);  // --watch-pipeline takes either identity
     if (d.ps != 0) {
         register_shader_module(d.ps, module_for(*ps_key, GpuShaderStage::Fragment));
+        pipeline_draw_table().note_alias(d.ps, *ps_key);
     }
     if (src.root_signature && pack_layouts_.insert({d.vs, d.ps}).second) {
         bridge_->register_pipeline_layout(d.vs, d.ps,
@@ -6417,10 +6420,12 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
             return module_locked(key, stage, code);
         };
         register_shader_module(stage_identity, module_for(ms_key, GpuShaderStage::Compute, pack_key_code(ms_key)));
+        pipeline_draw_table().note_alias(ms_id, ms_key);
         register_shader_module(draw_vs, module_for(draw_vs, GpuShaderStage::Vertex, bridge::mesh_draw_vertex_wgsl(output)));
         if (ps_id != 0) {
             register_shader_module(ps_id, module_for(ps_key, GpuShaderStage::Fragment,
                                                      pack_key_code(ps_key, pack_binding_shift(ps_key))));
+            pipeline_draw_table().note_alias(ps_id, ps_key);
         }
         if (pack_layouts_.insert({stage_identity, 0}).second) {
             bridge_->register_pipeline_layout(stage_identity, 0, std::move(stage_layout));
@@ -6670,6 +6675,7 @@ HResult Device::create_compute_pso(const GuestComputePipelineStateDesc& g, const
             const uint32_t module_id = pack_module_locked(pack_key, GpuShaderStage::Compute);
             pipeline_prewarm().note_title_pipeline(kPrewarmKindCompute, pack_key, 0);
             register_shader_module(d.cs, module_id);
+            pipeline_draw_table().note_alias(d.cs, pack_key);
             if (rs && pack_layouts_.insert({d.cs, 0}).second) {
                 bridge::PipelineLayoutDesc layout =
                     reflected ? std::move(reflected_layout) : layout_from_root_signature(rs->signature().desc());

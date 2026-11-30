@@ -80,7 +80,7 @@ int main() {
     CHECK(r.watched && r.executed_draws() == 2 && r.first_present == 3 && r.last_present == 5);
     CHECK(r.skipped(static_cast<size_t>(Outcome::PipelinePending)) == 1);
     wj = w.json();
-    CHECK(has(wj, "\"watched\": [{\"hash\": \"0x5ee5cc8022e7958a\", \"draws\": 2, \"dispatches\": 0, \"skipped\": {\"pipeline_pending\": 1}, \"first_present\": 3, \"last_present\": 5}"));
+    CHECK(has(wj, "\"watched\": [{\"hash\": \"0x5ee5cc8022e7958a\", \"draws\": 2, \"dispatches\": 0, \"skipped\": {\"pipeline_pending\": 1}, \"first_present\": 3, \"last_present\": 5, \"dxil_ids\": []}"));
     CHECK(has(wj, "\"hash\": \"0x96ad4e188e3b83cd\", \"draws\": 0, \"dispatches\": 1"));
 
     // reset forgets the counts, keeps the watch list (and re-announces the first execution).
@@ -88,6 +88,49 @@ int main() {
     CHECK(w.tracked() == 0 && w.has_watch());
     CHECK(w.find(0x5ee5cc8022e7958a, &r) && r.executed_draws() == 0);
     CHECK(w.record(0x5ee5cc8022e7958a, Outcome::Executed, false, 1) == true);
+
+    // Two identities per shader: a watch given as a DXIL id matches a pipeline keyed by its native hash,
+    // and one given as the native hash matches a record made under the DXIL id.
+    constexpr uint64_t kNative = 0x1111222233334444ull, kDxil = 0xaaaabbbbccccddddull;
+    constexpr uint64_t kNative2 = 0x5555666677778888ull, kDxil2 = 0x9999eeeeffff0001ull;
+    PipelineDrawTable a;
+    a.watch(kDxil);       // before the link is known: held under its own value
+    a.watch(kNative2);    // native-hash watch whose DXIL id is linked below
+    a.note_alias(kDxil, kNative);
+    a.note_alias(kDxil2, kNative2);
+    a.note_alias(kDxil2, kNative2);  // idempotent
+    a.note_alias(kNative, kNative);  // same value: no-op
+    CHECK(a.record(kNative, Outcome::Executed, true, 4) == true);   // keyed by the native hash
+    CHECK(a.record(kNative, Outcome::Executed, true, 6) == false);
+    CHECK(a.record(kDxil2, Outcome::Executed, false, 5) == true);   // keyed by the DXIL id
+    CHECK(a.find(kDxil, &r) && r.watched && r.hash == kNative && r.executed_dispatches() == 2);
+    CHECK(a.find(kNative, &r) && r.executed_dispatches() == 2 && r.first_present == 4 && r.last_present == 6);
+    CHECK(r.dxil_ids.size() == 1 && r.dxil_ids[0] == kDxil && r.watch_ids.size() == 1 && r.watch_ids[0] == kDxil);
+    CHECK(a.find(kNative2, &r) && r.watched && r.executed_draws() == 1 && r.dxil_ids.size() == 1 && r.dxil_ids[0] == kDxil2);
+    CHECK(a.tracked() == 0);
+    const std::string aj = a.json();
+    CHECK(has(aj, "\"hash\": \"0x1111222233334444\", \"draws\": 0, \"dispatches\": 2"));
+    CHECK(has(aj, "\"dxil_ids\": [\"0xaaaabbbbccccdddd\"], \"watch\": [\"0xaaaabbbbccccdddd\"]"));
+    CHECK(!has(aj, "\"hash\": \"0xaaaabbbbccccdddd\""));  // no separate row for the DXIL id
+    // A watch added after the link, and a pipeline already counted in the top-K table before it is watched.
+    PipelineDrawTable c;
+    c.note_alias(kDxil, kNative);
+    c.record(kNative, Outcome::Executed, true, 3);
+    CHECK(c.tracked() == 1);
+    CHECK(c.find(kDxil, &r) && !r.watched && r.hash == kNative && r.executed_dispatches() == 1);  // DXIL id finds a tracked row
+    CHECK(has(c.json(), "\"dxil_ids\": [\"0xaaaabbbbccccdddd\"]"));  // every row lists both ids
+    c.watch(kDxil);
+    CHECK(c.tracked() == 0 && c.find(kNative, &r) && r.watched && r.executed_dispatches() == 1 && r.first_present == 3);
+    CHECK(c.record(kNative, Outcome::Executed, true, 8) == true);  // not announced before: first watched execution
+    // An id that is never linked stays a row of its own (counts zero), still listed.
+    PipelineDrawTable u;
+    u.watch(kDxil);
+    CHECK(u.find(kDxil, &r) && r.hash == kDxil && r.watched && r.executed_draws() == 0);
+    u.reset();
+    u.note_alias(kDxil, kNative);
+    CHECK(u.find(kNative, &r) && r.watched && r.watch_ids.size() == 1);  // watch survives reset and joins at link time
+    u.reset();
+    CHECK(u.find(kNative, &r) && r.watch_ids.size() == 1);
 
     // --watch-pipeline values.
     std::vector<uint64_t> h;

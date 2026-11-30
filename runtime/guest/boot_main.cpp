@@ -24,7 +24,7 @@
 //   --present-interval honor|min1  title-driven present gap: honor = the title's sync interval (30 fps menus like the console), min1 = 1 vblank (default)
 //   --timer-resolution 1ms|default  host timer: 1ms (default) raises the OS tick + high-resolution sleeps; default = OS tick (A/B baseline)
 //   --skip-shader <hash>[,<hash>]  native executor: skip every draw / dispatch of these shaders (diagnostic; counted as `quarantined` in the drop table)
-//   --watch-pipeline <hash>[,<hash>]  repeatable: always track these shader hashes (VS / FS / CS) in the boot report's `pipeline_draws` table, even outside its top-K, and log each one's first executed draw / dispatch; the table lists per hash the draws / dispatches executed, skipped by reason (pipeline_failed / pipeline_pending / quarantined / invalid_bind_group) and the first / last present index
+//   --watch-pipeline <hash>[,<hash>]  repeatable: always track these shaders (VS / FS / CS; each value is the pack / native hash or the DXIL id) in the boot report's `pipeline_draws` table, even outside its top-K, and log each one's first executed draw / dispatch; the table lists per hash the draws / dispatches executed, skipped by reason (pipeline_failed / pipeline_pending / quarantined / invalid_bind_group) and the first / last present index; every row lists its `dxil_ids`
 //   --auto-quarantine <path>  native executor: load <path> as a skip list and append every shader whose pipeline creation failed (pipeline_failed) to it, so later runs of the title skip it; delete the file to reset
 //   --skip-shader-file <path>  same, one `<hash> [reason] [issue]` per line; the repo list runtime/gpu/native_exec/shader_quarantine.txt is loaded too when present (--no-quarantine-list skips it)
 //   --profile-guest[=hz] opt-in sampling profiler (Windows, default 1000 Hz): suspends each guest thread, maps the host RIP and stack to
@@ -346,7 +346,7 @@ struct Options {
     std::string record_input;       // --record-input: write the real --host-input readings (guest/input_record.h)
     std::string input_script;      // --input-script: timed controller buttons (guest/input_script.h)
     std::string watch_gpu_va;       // --watch-gpu-va: GPU address ranges to report references to (gpu/gpu_va_watch.h)
-    std::vector<uint64_t> watch_pipeline;  // --watch-pipeline <hash>[,<hash>] (repeatable): always tracked in `pipeline_draws`
+    std::vector<uint64_t> watch_pipeline;  // --watch-pipeline <hash|dxil id>[,...] (repeatable): always tracked in `pipeline_draws`
     std::vector<uint64_t> watch_dispatch;  // its cs:0x<hash> entries: dispatches to log (native_exec/dispatch_watch_model.h)
     // --wgpu-features: pso::WgpuFeature bits of the WebGPU device that replays the run. The bridge
     // picks texture formats (and whether guest texels can be uploaded as they are) by them; the
@@ -397,7 +397,7 @@ void usage() {
                  "                      [--gpu-capture-start-ms N | --gpu-capture-start-at-script]]\n"
                  "                     [--native-pipelines] [--fence-lag] [--eager-gpu-objects]\n"
                  "                     [--dump-pipelines <dir outside the repo, or under work/>]\n"
-                 "                     [--pipeline-warm-list <file|off>] [--watch-pipeline <hash>[,<hash>]]...\n"
+                 "                     [--pipeline-warm-list <file|off>] [--watch-pipeline <hash|dxil-id>[,...]]...\n"
                  "                     [--dawn-cache <dir|off>] [--dawn-cache-max-mb N] [--no-async-pipelines]\n"
                  "                     [--pipeline-wait-ms N|inf] [--pipeline-wait-fullscreen-ms N|inf] [--submit-budget-ms N]\n"
                  "                     [--shader-pack <file.wgsl.pack>] [--input-script <file>] [--host-input]\n"

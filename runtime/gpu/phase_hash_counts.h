@@ -98,6 +98,14 @@ public:
         other_ = {};
         evictions_ = 0;
     }
+    // Removes `hash` and hands over its entry (false: not tracked). Not counted as an eviction.
+    bool take(uint64_t hash, Entry* out) {
+        const auto it = map_.find(hash);
+        if (it == map_.end()) return false;
+        *out = it->second;
+        map_.erase(it);
+        return true;
+    }
     size_t tracked() const { return map_.size(); }
     uint64_t evictions() const { return evictions_; }
     const Counts& other() const { return other_; }

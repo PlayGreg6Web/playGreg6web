@@ -8,6 +8,10 @@
 // accumulate in "other". Hashes named with --watch-pipeline are held outside that table, so they are
 // always tracked (and always listed, zeros included), and the first executed draw of each is reported
 // to the caller of record() once.
+// A shader has two identities: the pack / native key the executor sees (what record() is keyed by) and the
+// DXIL id the sidecar / pack tables and #663 lists use. note_alias() (called when the guest resolves a DXIL
+// stage to its pack key) links them, so a watch given as either one follows the same pipeline, and every
+// row of the report lists the DXIL ids that resolve to its hash.
 #pragma once
 
 #include <algorithm>
@@ -72,10 +76,43 @@ public:
         return true;
     }
 
-    // Always tracks `hash` from now on (idempotent).
+    // Always tracks `hash` from now on (idempotent): a pack / native key or a DXIL id. A DXIL id not yet
+    // linked by note_alias() is held under its own value and joins its pack key once linked.
     void watch(uint64_t hash) {
+        if (hash == 0) return;
         std::lock_guard<std::mutex> lock(mu_);
-        watched_.try_emplace(hash);
+        Watched& w = watched_entry_locked(canonical_locked(hash));
+        if (std::find(w.requested.begin(), w.requested.end(), hash) == w.requested.end()) w.requested.push_back(hash);
+    }
+
+    // Links a DXIL id to the pack / native key its stage resolved to (idempotent; no-op when they are the
+    // same value). A watch held under the DXIL id moves to the key, with its counts.
+    void note_alias(uint64_t dxil, uint64_t key) {
+        if (dxil == 0 || key == 0 || dxil == key) return;
+        std::lock_guard<std::mutex> lock(mu_);
+        auto [it, fresh] = dxil_to_key_.try_emplace(dxil, key);
+        if (!fresh) {
+            if (it->second == key) return;
+            auto& old = key_to_dxil_[it->second];
+            old.erase(std::remove(old.begin(), old.end(), dxil), old.end());
+            it->second = key;
+        }
+        key_to_dxil_[key].push_back(dxil);
+        auto moved = watched_.find(dxil);
+        if (moved == watched_.end()) return;
+        Watched src = std::move(moved->second);
+        watched_.erase(moved);
+        Watched& dst = watched_entry_locked(key);
+        for (size_t o = 0; o < kOutcomes; ++o) {
+            dst.counts.draws[o] += src.counts.draws[o];
+            dst.counts.dispatches[o] += src.counts.dispatches[o];
+        }
+        if (src.first != Table::kNoTick) dst.first = dst.first == Table::kNoTick ? src.first : std::min(dst.first, src.first);
+        if (src.last != Table::kNoTick) dst.last = dst.last == Table::kNoTick ? src.last : std::max(dst.last, src.last);
+        dst.announced = dst.announced || src.announced;
+        for (uint64_t r : src.requested) {
+            if (std::find(dst.requested.begin(), dst.requested.end(), r) == dst.requested.end()) dst.requested.push_back(r);
+        }
     }
     bool has_watch() const {
         std::lock_guard<std::mutex> lock(mu_);
@@ -90,6 +127,10 @@ public:
         const size_t o = static_cast<size_t>(outcome);
         if (!watched_.empty()) {
             auto it = watched_.find(hash);
+            if (it == watched_.end()) {
+                // A DXIL id with a known pack key counts against that key's watch.
+                if (auto a = dxil_to_key_.find(hash); a != dxil_to_key_.end()) it = watched_.find(a->second);
+            }
             if (it != watched_.end()) {
                 Watched& w = it->second;
                 ++(dispatch ? w.counts.dispatches : w.counts.draws)[o];
@@ -110,7 +151,11 @@ public:
     void reset() {
         std::lock_guard<std::mutex> lock(mu_);
         table_.clear();
-        for (auto& w : watched_) w.second = Watched{};
+        for (auto& w : watched_) {
+            Watched fresh;
+            fresh.requested = std::move(w.second.requested);
+            w.second = std::move(fresh);
+        }
     }
 
     size_t tracked() const {
@@ -125,20 +170,23 @@ public:
         uint64_t first_present = Table::kNoTick, last_present = Table::kNoTick;
         uint64_t floor = 0;
         bool watched = false;
+        std::vector<uint64_t> dxil_ids;   // the DXIL ids that resolve to `hash` (note_alias)
+        std::vector<uint64_t> watch_ids;  // the --watch-pipeline values that landed on this row, when not just `hash`
         uint64_t executed_draws() const { return counts.draws[0]; }
         uint64_t executed_dispatches() const { return counts.dispatches[0]; }
         uint64_t skipped(size_t o) const { return counts.draws[o] + counts.dispatches[o]; }
     };
-    // The row of a hash (watched or tracked); false = not tracked.
+    // The row of a hash or DXIL id (watched or tracked); false = not tracked.
     bool find(uint64_t hash, Row* out) const {
         std::lock_guard<std::mutex> lock(mu_);
-        if (auto w = watched_.find(hash); w != watched_.end()) {
-            *out = Row{hash, w->second.counts, w->second.first, w->second.last, 0, true};
+        const uint64_t key = canonical_locked(hash);
+        if (auto w = watched_.find(key); w != watched_.end()) {
+            *out = watched_row_locked(key, w->second);
             return true;
         }
         const auto& m = table_.entries();
-        if (auto it = m.find(hash); it != m.end()) {
-            *out = Row{hash, it->second.counts, it->second.first_tick, it->second.last_tick, it->second.floor, false};
+        if (auto it = m.find(key); it != m.end()) {
+            *out = tracked_row_locked(key, it->second);
             return true;
         }
         return false;
@@ -151,11 +199,12 @@ public:
     // {"tracked","max_hashes","evicted","other":{draws,dispatches},
     //  "watched":[row...] (every --watch-pipeline hash, zeros included),
     //  "entries":[row...] (top kReportEntries by total)}; row = {hash,draws,dispatches (executed),
-    //  skipped:{reason:count},first_present,last_present,undercount_max?}.
+    //  skipped:{reason:count},first_present,last_present,dxil_ids:[the DXIL ids resolving to hash],
+    //  watch?:[the --watch-pipeline values that landed here, when not just hash],undercount_max?}.
     std::string json() const {
         std::lock_guard<std::mutex> lock(mu_);
         std::vector<Row> watched;
-        for (const auto& w : watched_) watched.push_back({w.first, w.second.counts, w.second.first, w.second.last, 0, true});
+        for (const auto& w : watched_) watched.push_back(watched_row_locked(w.first, w.second));
         std::sort(watched.begin(), watched.end(), [](const Row& a, const Row& b) { return a.hash < b.hash; });
         std::string o = "{\"tracked\": " + std::to_string(table_.tracked()) + ", \"max_hashes\": " +
                         std::to_string(kMaxHashes) + ", \"evicted\": " + std::to_string(table_.evictions()) +
@@ -166,8 +215,7 @@ public:
         const auto v = table_.sorted();
         for (size_t i = 0; i < v.size() && i < kReportEntries; ++i) {
             o += (i ? ", " : "") +
-                 row_json({v[i].first, v[i].second.counts, v[i].second.first_tick, v[i].second.last_tick,
-                           v[i].second.floor, false});
+                 row_json(tracked_row_locked(v[i].first, v[i].second));
         }
         return o + "]}";
     }
@@ -177,7 +225,53 @@ private:
         Counts counts;
         uint64_t first = Table::kNoTick, last = Table::kNoTick;
         bool announced = false;
+        std::vector<uint64_t> requested;  // the --watch-pipeline values that resolve to this entry
     };
+
+    // `hash` as the executor keys it: a DXIL id with a known pack key maps to that key.
+    uint64_t canonical_locked(uint64_t hash) const {
+        const auto it = dxil_to_key_.find(hash);
+        return it != dxil_to_key_.end() ? it->second : hash;
+    }
+    // The watch entry of `key`, created on first use; counts the table already holds for it move in.
+    Watched& watched_entry_locked(uint64_t key) {
+        auto [it, fresh] = watched_.try_emplace(key);
+        if (fresh) {
+            Table::Entry e;
+            if (table_.take(key, &e)) {
+                it->second.counts = e.counts;
+                it->second.first = e.first_tick;
+                it->second.last = e.last_tick;
+            }
+        }
+        return it->second;
+    }
+    std::vector<uint64_t> dxil_ids_locked(uint64_t key) const {
+        const auto it = key_to_dxil_.find(key);
+        return it != key_to_dxil_.end() ? it->second : std::vector<uint64_t>{};
+    }
+    Row watched_row_locked(uint64_t key, const Watched& w) const {
+        Row r{key, w.counts, w.first, w.last, 0, true};
+        r.dxil_ids = dxil_ids_locked(key);
+        for (uint64_t id : w.requested) {
+            if (id != key) r.watch_ids.push_back(id);
+        }
+        return r;
+    }
+    Row tracked_row_locked(uint64_t key, const Table::Entry& e) const {
+        Row r{key, e.counts, e.first_tick, e.last_tick, e.floor, false};
+        r.dxil_ids = dxil_ids_locked(key);
+        return r;
+    }
+    static void ids_json(std::string& o, const std::vector<uint64_t>& ids) {
+        o += "[";
+        for (size_t i = 0; i < ids.size(); ++i) {
+            char b[32];
+            std::snprintf(b, sizeof b, "%s\"0x%016" PRIx64 "\"", i ? ", " : "", ids[i]);
+            o += b;
+        }
+        o += "]";
+    }
 
     static std::string row_json(const Row& r) {
         char b[160];
@@ -195,13 +289,21 @@ private:
              (r.first_present == Table::kNoTick ? std::string("null") : std::to_string(r.first_present)) +
              ", \"last_present\": " +
              (r.last_present == Table::kNoTick ? std::string("null") : std::to_string(r.last_present));
+        o += ", \"dxil_ids\": ";
+        ids_json(o, r.dxil_ids);
+        if (!r.watch_ids.empty()) {
+            o += ", \"watch\": ";
+            ids_json(o, r.watch_ids);
+        }
         if (r.floor) o += ", \"undercount_max\": " + std::to_string(r.floor);
         return o + "}";
     }
 
     mutable std::mutex mu_;
     Table table_;
-    std::unordered_map<uint64_t, Watched> watched_;
+    std::unordered_map<uint64_t, Watched> watched_;  // by pack / native key (an unlinked DXIL id: by itself)
+    std::unordered_map<uint64_t, uint64_t> dxil_to_key_;
+    std::unordered_map<uint64_t, std::vector<uint64_t>> key_to_dxil_;
 };
 
 inline PipelineDrawTable& pipeline_draw_table() {
