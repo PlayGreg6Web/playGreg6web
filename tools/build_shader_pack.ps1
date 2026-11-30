@@ -23,6 +23,9 @@
                validates every module; counts by error class + sample hashes, no source) and write the report to
                <OutDir>\wgsl-check.json. Failing modules do not delete the pack; the script exits 1 so it is not mistaken for
                a clean one. Adds a release build of the check_wgsl_pack example and a few minutes on a multi-GiB pack.
+  -Tint        with -Verify: path to Dawn's tint.exe (from a Dawn build tree). Every module is also validated with Tint, the
+               compiler the native runtime uses; naga-vs-Tint disagreements are reported as their own classes and the per-module
+               table goes to <OutDir>\wgsl-check.tsv. Optional: without it only naga runs.
   -DryRun      print the commands that would run (and the resolved manifest) without building or writing anything.
   build-info.json  written next to the output (<OutDir>\build-info.json): the lineage of this pack (translator commit and
                dirty flag, dump, manifest, merge inputs with size and mtime, flags, output paths). status is "started" until
@@ -37,6 +40,7 @@ param(
     [string]$Manifest = "",
     [int]$Jobs = 0,
     [switch]$Verify,
+    [string]$Tint = "",
     [switch]$DryRun,
     [switch]$Help
 )
@@ -90,6 +94,7 @@ function Get-BuildInfo([string]$Status, [string]$Final) {
 }
 $buildInfo = Join-Path $OutDir "build-info.json"
 $wgslCheck = Join-Path $OutDir "wgsl-check.json"
+$wgslDetail = Join-Path $OutDir "wgsl-check.tsv"
 
 Push-Location $repo
 try {
@@ -108,7 +113,7 @@ try {
             Write-Host "[dry-run] python tools/merge_wgsl_packs.py $pack $($MergeWith -join ' ') --out $dryMerged --prefer-first --verify"
             Write-Host "[dry-run] python tools/artifact_stamps.py write-shader-stamp --pack $dryMerged --repo $repo --emit-interstage$stampFlag"
         }
-        if ($Verify) { Write-Host "[dry-run] python tools/check_shader_pack.py <final pack> --json-out $wgslCheck" }
+        if ($Verify) { Write-Host "[dry-run] python tools/check_shader_pack.py <final pack> --json-out $wgslCheck$(if ($Tint) { " --tint $Tint --detail-out $wgslDetail" })" }
         exit 0
     }
     [IO.File]::WriteAllText($buildInfo, (Get-BuildInfo "started" ""))
@@ -133,7 +138,9 @@ try {
     [IO.File]::WriteAllText($buildInfo, (Get-BuildInfo "done" $final))
     if ($Verify) {
         Write-Host "[pack] verify: naga parse + validate of every module in $final"
-        & python tools/check_shader_pack.py $final --json-out $wgslCheck
+        $checkArgs = @($final, "--json-out", $wgslCheck)
+        if ($Tint) { $checkArgs += @("--tint", $Tint, "--detail-out", $wgslDetail) }
+        & python tools/check_shader_pack.py @checkArgs
         $verifyExit = $LASTEXITCODE
     }
 } finally { Pop-Location }

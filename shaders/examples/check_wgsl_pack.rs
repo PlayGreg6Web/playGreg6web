@@ -3,6 +3,7 @@
 //! Usage: check_wgsl_pack <pack> [--samples <N>] [--jobs <N>] [--json-out <report.json>]
 //!        check_wgsl_pack <pack> --explain <0xhash>   (one module: its unmasked front-end message, no source)
 //!        check_wgsl_pack <pack> --detail-out <file.tsv>   (every failing module: hash, stage, unmasked first message line)
+//!        check_wgsl_pack <pack> --tint <tint.exe> [--tint-timeout <secs>]   (also run every module through Dawn's Tint)
 //!
 //! Streams the pack (multi-GiB packs are fine: only the TOC and one module per worker are in memory). Prints counts by
 //! stage and by error class with up to N sample hashes per class (default 5). Shader source is never printed; a class is
@@ -12,15 +13,21 @@
 //! Why: the translator's own `naga_validated` checks the IR before it writes WGSL, so text the WGSL parser (and Dawn/Tint)
 //! rejects only showed up as `invalid_module` async pipeline failures in a boot. naga is not Tint, so counts can differ
 //! slightly, but a module naga rejects is a strong lead.
+//!
+//! `--tint <tint.exe>` (Dawn's CLI, found in a Dawn build tree) additionally runs every module through Tint, the
+//! compiler the native runtime really uses, in parallel with a per-module timeout (`--tint-timeout`, default 30 s).
+//! Tint is then authoritative: the built-in nesting-depth gate (a stand-in for Tint's parser limit) is off, and
+//! modules the two disagree on get their own classes (Tint rejects what naga accepts, and the reverse).
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use playgta6_shaders::convert::format_shader_hash;
@@ -164,7 +171,7 @@ fn with_rt_prelude(wgsl: &str) -> Cow<'_, str> {
 
 /// `Ok(())` or the failure class; never panics out. The module is checked as the runtime loads it.
 fn check_module(wgsl: &str) -> Result<(), String> {
-    check_module_detail(wgsl).map_err(|(class, _)| class)
+    check_module_detail(wgsl, true).map_err(|(class, _)| class)
 }
 
 /// naga's front-end message. An internal error (parser recursion limit, stray rule stack) carries its cause only in a
@@ -203,8 +210,9 @@ fn nesting_depth(wgsl: &str) -> usize {
 }
 
 /// Like `check_module`, plus the unmasked first line of the front-end message (identifier names, no source) on a parse
-/// failure, for `--detail-out`. Other failures repeat the class.
-fn check_module_detail(wgsl: &str) -> Result<(), (String, String)> {
+/// failure, for `--detail-out`. Other failures repeat the class. `nesting_gate` stands in for Tint's parser limit; it is
+/// off when the real Tint runs (`--tint`).
+fn check_module_detail(wgsl: &str, nesting_gate: bool) -> Result<(), (String, String)> {
     let wgsl = with_rt_prelude(wgsl);
     let run = || -> Result<(), (String, String)> {
         let nesting = nesting_depth(&wgsl);
@@ -226,7 +234,7 @@ fn check_module_detail(wgsl: &str) -> Result<(), (String, String)> {
                 let class = format!("validate: {}", head.join("::"));
                 (class.clone(), class)
             })?;
-        if nesting >= TINT_MAX_NESTING {
+        if nesting_gate && nesting >= TINT_MAX_NESTING {
             let class = format!(
                 "tint: nesting depth >= {TINT_MAX_NESTING} (Dawn's parser rejects it, naga does not)"
             );
@@ -243,6 +251,152 @@ fn check_module_detail(wgsl: &str) -> Result<(), (String, String)> {
     }
 }
 
+/// What Tint (Dawn's compiler) made of one module.
+#[derive(Debug, PartialEq)]
+enum TintOutcome {
+    Ok,
+    /// Masked class and the unmasked first message line (identifier names, never source).
+    Reject(String, String),
+    /// Tint gave no verdict (timeout, cannot start); excluded from the naga comparison.
+    Unavailable(String),
+}
+
+/// Tint's first error message without the `file:line:col` prefix and without the echoed source line, which carries
+/// shader text. Falls back to the first non-empty line, then to the exit code.
+fn tint_message(stderr: &str, code: Option<i32>) -> String {
+    let msg = stderr
+        .lines()
+        .find_map(|l| l.split_once(" error: ").map(|(_, m)| m))
+        .or_else(|| stderr.lines().map(str::trim).find(|l| !l.is_empty()));
+    match msg {
+        Some(m) => m.trim().chars().take(200).collect(),
+        None => format!(
+            "exit code {}",
+            code.map_or("none".into(), |c| c.to_string())
+        ),
+    }
+}
+
+/// Run `tint --format wgsl <input>` (parse, resolve, validate, lower, emit; stdout discarded, diagnostics read back
+/// from `err_path`) with a timeout.
+fn run_tint(tint: &PathBuf, input: &PathBuf, err_path: &PathBuf, timeout: Duration) -> TintOutcome {
+    let unavailable = |what: String| TintOutcome::Unavailable(format!("tint: {what}"));
+    let err_file = match File::create(err_path) {
+        Ok(f) => f,
+        Err(e) => return unavailable(format!("cannot write temp file: {}", e.kind())),
+    };
+    let mut child = match Command::new(tint)
+        .args(["--format", "wgsl"])
+        .arg(input)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(err_file)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return unavailable(format!("cannot run: {}", e.kind())),
+    };
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return unavailable(format!("timeout after {} s", timeout.as_secs_f64()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+            Err(e) => return unavailable(format!("wait failed: {}", e.kind())),
+        }
+    };
+    if status.success() {
+        return TintOutcome::Ok;
+    }
+    let mut text = Vec::new();
+    if let Ok(f) = File::open(err_path) {
+        let _ = f.take(64 << 10).read_to_end(&mut text);
+    }
+    let msg = tint_message(&String::from_utf8_lossy(&text), status.code());
+    let detail = msg.lines().next().unwrap_or("").replace('\t', " ");
+    TintOutcome::Reject(classify("tint", &msg), detail)
+}
+
+/// How naga and Tint relate on one module (`None` when Tint gave no verdict).
+fn agreement(naga_failed: bool, tint: &TintOutcome) -> Option<&'static str> {
+    match (naga_failed, tint) {
+        (_, TintOutcome::Unavailable(_)) => None,
+        (false, TintOutcome::Ok) => Some("both-accept"),
+        (true, TintOutcome::Ok) => Some("naga-only"),
+        (false, TintOutcome::Reject(..)) => Some("tint-only"),
+        (true, TintOutcome::Reject(..)) => Some("both-reject"),
+    }
+}
+
+type Classes = BTreeMap<String, (u64, Vec<u64>)>;
+
+fn note_class(classes: &mut Classes, class: String, hash: u64, samples: usize) {
+    let slot = classes.entry(class).or_default();
+    slot.0 += 1;
+    if slot.1.len() < samples {
+        slot.1.push(hash);
+    }
+}
+
+fn class_total(c: &Classes) -> u64 {
+    c.values().map(|(n, _)| n).sum()
+}
+
+fn sorted_classes(classes: &Classes) -> Vec<(&String, &(u64, Vec<u64>))> {
+    let mut v: Vec<_> = classes.iter().collect();
+    v.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(b.0)));
+    v
+}
+
+/// Results of the Tint pass (`--tint`).
+#[derive(Default)]
+struct TintStats {
+    ok: u64,
+    // Every Tint rejection, by Tint class.
+    rejected: Classes,
+    // Tint gave no verdict (timeout, cannot start).
+    unavailable: Classes,
+    // Disagreements: Tint rejects what naga accepts (by Tint class); naga rejects what Tint accepts (by naga class).
+    tint_only: Classes,
+    naga_only: Classes,
+    both_reject: u64,
+}
+
+fn print_classes(title: &str, classes: &Classes) {
+    if classes.is_empty() {
+        return;
+    }
+    println!("{title}");
+    for (class, (count, hashes)) in sorted_classes(classes) {
+        let hs: Vec<String> = hashes.iter().map(|h| format_shader_hash(*h)).collect();
+        println!("{count:>7}  {class}\n         e.g. {}", hs.join(" "));
+    }
+}
+
+fn json_classes(classes: &Classes) -> String {
+    let items: Vec<String> = sorted_classes(classes)
+        .into_iter()
+        .map(|(class, (count, hashes))| {
+            let hs: Vec<String> = hashes
+                .iter()
+                .map(|h| json_str(&format_shader_hash(*h)))
+                .collect();
+            format!(
+                "{{\"class\":{},\"count\":{count},\"samples\":[{}]}}",
+                json_str(class),
+                hs.join(",")
+            )
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+const PROBE_WGSL: &str = "@compute @workgroup_size(1) fn main() {}";
+
 fn main() -> ExitCode {
     let mut pack: Option<PathBuf> = None;
     let mut samples = 5usize;
@@ -252,6 +406,8 @@ fn main() -> ExitCode {
     let mut json_out: Option<PathBuf> = None;
     let mut explain: Option<u64> = None;
     let mut detail_out: Option<PathBuf> = None;
+    let mut tint: Option<PathBuf> = None;
+    let mut tint_timeout = Duration::from_secs(30);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| {
@@ -278,6 +434,15 @@ fn main() -> ExitCode {
             }
             "--json-out" => json_out = Some(value("--json-out").into()),
             "--detail-out" => detail_out = Some(value("--detail-out").into()),
+            "--tint" => tint = Some(value("--tint").into()),
+            "--tint-timeout" => {
+                tint_timeout = value("--tint-timeout")
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .map(Duration::from_secs_f64)
+                    .unwrap_or_else(|| usage("--tint-timeout <seconds>"))
+            }
             other if !other.starts_with("--") && pack.is_none() => pack = Some(other.into()),
             other => usage(&format!("unknown argument {other}")),
         }
@@ -286,6 +451,28 @@ fn main() -> ExitCode {
         usage("pack path required")
     };
     let jobs = jobs.max(1);
+    let tmp = std::env::temp_dir();
+    let tmp_name = |tag: &str, ext: &str| {
+        tmp.join(format!(
+            "check_wgsl_pack-{}-{tag}.{ext}",
+            std::process::id()
+        ))
+    };
+    if let Some(exe) = &tint {
+        // Fail fast on a wrong path instead of reporting every module as "cannot run".
+        let (probe, probe_err) = (tmp_name("probe", "wgsl"), tmp_name("probe", "err"));
+        let ok = std::fs::write(&probe, PROBE_WGSL).is_ok()
+            && run_tint(exe, &probe, &probe_err, tint_timeout) == TintOutcome::Ok;
+        let _ = std::fs::remove_file(&probe);
+        let _ = std::fs::remove_file(&probe_err);
+        if !ok {
+            eprintln!(
+                "check_wgsl_pack: --tint {}: cannot run Tint on a trivial module",
+                exe.display()
+            );
+            return ExitCode::from(2);
+        }
+    }
 
     let toc = match read_toc(&pack) {
         Ok(t) => t,
@@ -341,10 +528,16 @@ fn main() -> ExitCode {
     let failed = AtomicUsize::new(0);
     // hash, stage, unmasked first message line per failing module (only with --detail-out).
     let details = Mutex::new(Vec::<(u64, &'static str, String)>::new());
+    // Tint pass (--tint): stats, and per module hash, stage, naga message, Tint verdict, agreement for --detail-out.
+    let tint_stats = Mutex::new(TintStats::default());
+    let tags: Vec<String> = (0..jobs).map(|w| format!("w{w}")).collect();
+    let tint_rows = Mutex::new(Vec::<(u64, &'static str, String, String, &'static str)>::new());
     // naga panics are caught and counted; keep their default stderr noise out of the report.
     panic::set_hook(Box::new(|_| {}));
     std::thread::scope(|scope| {
-        for _ in 0..jobs {
+        for tag in &tags {
+            let (tint, tint_stats, tint_rows, tmp_name) =
+                (&tint, &tint_stats, &tint_rows, &tmp_name);
             // naga's parser recurses on expression depth; give workers room.
             std::thread::Builder::new()
                 .stack_size(64 << 20)
@@ -352,6 +545,8 @@ fn main() -> ExitCode {
                     let Ok(mut file) = File::open(&pack) else {
                         return;
                     };
+                    let tint_in = tmp_name(tag, "wgsl");
+                    let tint_err = tmp_name(tag, "err");
                     let mut buf = Vec::new();
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
@@ -365,15 +560,89 @@ fn main() -> ExitCode {
                         let result =
                             read.map_err(|c| (c.clone(), c)).and_then(
                                 |_| match std::str::from_utf8(&buf) {
-                                    Ok(text) => check_module_detail(text),
+                                    Ok(text) => check_module_detail(text, tint.is_none()),
                                     Err(_) => {
                                         let c = "io: not UTF-8".to_string();
                                         Err((c.clone(), c))
                                     }
                                 },
                             );
+                        if let Some(exe) = tint {
+                            let outcome = match std::str::from_utf8(&buf) {
+                                Err(_) => None,
+                                Ok(text) => Some(
+                                    match std::fs::write(&tint_in, with_rt_prelude(text).as_bytes())
+                                    {
+                                        Ok(()) => run_tint(exe, &tint_in, &tint_err, tint_timeout),
+                                        Err(e) => TintOutcome::Unavailable(format!(
+                                            "tint: cannot write temp file: {}",
+                                            e.kind()
+                                        )),
+                                    },
+                                ),
+                            };
+                            if let Some(outcome) = outcome {
+                                let naga_class = result.as_ref().err().map(|(c, _)| c.clone());
+                                let verdict = agreement(naga_class.is_some(), &outcome);
+                                let mut st = tint_stats.lock().unwrap();
+                                let tint_cell = match &outcome {
+                                    TintOutcome::Ok => {
+                                        st.ok += 1;
+                                        "ok".to_string()
+                                    }
+                                    TintOutcome::Reject(class, detail) => {
+                                        note_class(
+                                            &mut st.rejected,
+                                            class.clone(),
+                                            e.hash,
+                                            samples,
+                                        );
+                                        detail.clone()
+                                    }
+                                    TintOutcome::Unavailable(why) => {
+                                        note_class(
+                                            &mut st.unavailable,
+                                            why.clone(),
+                                            e.hash,
+                                            samples,
+                                        );
+                                        why.clone()
+                                    }
+                                };
+                                match (verdict, &outcome, naga_class) {
+                                    (Some("tint-only"), TintOutcome::Reject(class, _), _) => {
+                                        note_class(
+                                            &mut st.tint_only,
+                                            class.clone(),
+                                            e.hash,
+                                            samples,
+                                        )
+                                    }
+                                    (Some("naga-only"), _, Some(class)) => {
+                                        note_class(&mut st.naga_only, class, e.hash, samples)
+                                    }
+                                    (Some("both-reject"), _, _) => st.both_reject += 1,
+                                    _ => {}
+                                }
+                                drop(st);
+                                if detail_out.is_some() && verdict != Some("both-accept") {
+                                    let naga_detail = result
+                                        .as_ref()
+                                        .err()
+                                        .map(|(_, d)| d.clone())
+                                        .unwrap_or_default();
+                                    tint_rows.lock().unwrap().push((
+                                        e.hash,
+                                        e.stage.as_str(),
+                                        naga_detail,
+                                        tint_cell,
+                                        verdict.unwrap_or("tint-unavailable"),
+                                    ));
+                                }
+                            }
+                        }
                         if let Err((class, detail)) = result {
-                            if detail_out.is_some() {
+                            if detail_out.is_some() && tint.is_none() {
                                 details
                                     .lock()
                                     .unwrap()
@@ -394,20 +663,34 @@ fn main() -> ExitCode {
         }
     });
     let _ = panic::take_hook();
+    for tag in &tags {
+        let _ = std::fs::remove_file(tmp_name(tag, "wgsl"));
+        let _ = std::fs::remove_file(tmp_name(tag, "err"));
+    }
 
     if let Some(path) = &detail_out {
-        let mut rows = details.into_inner().unwrap();
-        rows.sort();
-        let mut tsv = String::from(
-            "hash	stage	message
-",
-        );
-        for (hash, stage, detail) in rows {
-            tsv.push_str(&format!(
-                "{}	{stage}	{detail}
-",
-                format_shader_hash(hash)
-            ));
+        let mut tsv = String::new();
+        if tint.is_some() {
+            // Every module naga rejects or Tint did not accept, with how the two compare.
+            let mut rows = tint_rows.into_inner().unwrap();
+            rows.sort();
+            tsv.push_str("hash\tstage\tmessage\ttint\tagreement\n");
+            for (hash, stage, naga, tint_cell, agree) in rows {
+                tsv.push_str(&format!(
+                    "{}\t{stage}\t{naga}\t{tint_cell}\t{agree}\n",
+                    format_shader_hash(hash)
+                ));
+            }
+        } else {
+            let mut rows = details.into_inner().unwrap();
+            rows.sort();
+            tsv.push_str("hash\tstage\tmessage\n");
+            for (hash, stage, detail) in rows {
+                tsv.push_str(&format!(
+                    "{}\t{stage}\t{detail}\n",
+                    format_shader_hash(hash)
+                ));
+            }
         }
         if let Err(e) = std::fs::write(path, tsv) {
             eprintln!("check_wgsl_pack: --detail-out {}: {e}", path.display());
@@ -437,6 +720,31 @@ fn main() -> ExitCode {
         let hs: Vec<String> = hashes.iter().map(|h| format_shader_hash(*h)).collect();
         println!("{count:>7}  {class}\n         e.g. {}", hs.join(" "));
     }
+    let tint_stats = tint_stats.into_inner().unwrap();
+    let tint_rejected = class_total(&tint_stats.rejected);
+    let tint_unavailable = class_total(&tint_stats.unavailable);
+    if tint.is_some() {
+        println!(
+            "tint: {} ok, {} rejected, {} no verdict (timeout / cannot run)",
+            tint_stats.ok, tint_rejected, tint_unavailable
+        );
+        println!(
+            "naga vs tint: {} reject only in Tint, {} reject only in naga, {} reject in both",
+            class_total(&tint_stats.tint_only),
+            class_total(&tint_stats.naga_only),
+            tint_stats.both_reject
+        );
+        print_classes("tint rejects, by Tint class:", &tint_stats.rejected);
+        print_classes(
+            "tint rejects, naga accepts (naga false negatives), by Tint class:",
+            &tint_stats.tint_only,
+        );
+        print_classes(
+            "naga rejects, tint accepts (naga false positives), by naga class:",
+            &tint_stats.naga_only,
+        );
+        print_classes("tint gave no verdict:", &tint_stats.unavailable);
+    }
     if let Some(path) = json_out {
         let mut j = format!(
             "{{\"pack\":{},\"version\":{},\"total\":{total},\"failed\":{failed},\"classes\":[",
@@ -457,13 +765,25 @@ fn main() -> ExitCode {
                 hs.join(",")
             ));
         }
-        j.push_str("]}\n");
+        j.push(']');
+        if tint.is_some() {
+            j.push_str(&format!(
+                ",\"tint\":{{\"ok\":{},\"rejected\":{tint_rejected},\"unavailable\":{tint_unavailable},\"both_reject\":{},\"rejected_classes\":{},\"tint_only\":{},\"naga_only\":{},\"unavailable_classes\":{}}}",
+                tint_stats.ok,
+                tint_stats.both_reject,
+                json_classes(&tint_stats.rejected),
+                json_classes(&tint_stats.tint_only),
+                json_classes(&tint_stats.naga_only),
+                json_classes(&tint_stats.unavailable)
+            ));
+        }
+        j.push_str("}\n");
         if let Err(e) = std::fs::write(&path, j) {
             eprintln!("check_wgsl_pack: --json-out {}: {e}", path.display());
             return ExitCode::from(2);
         }
     }
-    if failed == 0 {
+    if failed == 0 && tint_rejected == 0 && tint_unavailable == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
@@ -486,7 +806,7 @@ fn json_str(s: &str) -> String {
 
 fn usage(msg: &str) -> ! {
     eprintln!(
-        "check_wgsl_pack: {msg}\nusage: check_wgsl_pack <pack> [--samples <N>] [--jobs <N>] [--json-out <report.json>] [--detail-out <file.tsv>]"
+        "check_wgsl_pack: {msg}\nusage: check_wgsl_pack <pack> [--samples <N>] [--jobs <N>] [--json-out <report.json>] [--detail-out <file.tsv>] [--tint <tint.exe>] [--tint-timeout <secs>]"
     );
     std::process::exit(2);
 }
@@ -582,13 +902,13 @@ mod tests {
 
     #[test]
     fn detail_keeps_the_identifier_the_class_masks() {
-        let (class, detail) = check_module_detail(BAD_UNRESOLVED).unwrap_err();
+        let (class, detail) = check_module_detail(BAD_UNRESOLVED, true).unwrap_err();
         assert!(!class.contains("tmp7"), "{class}");
         assert!(
             detail.contains("tmp7") && !detail.contains('\n'),
             "{detail}"
         );
-        assert!(check_module_detail(GOOD).is_ok());
+        assert!(check_module_detail(GOOD, true).is_ok());
     }
 
     // Nesting past the front end's recursion limit (the translator folds a long single-use v_min3/v_max3 chain into one
@@ -631,7 +951,7 @@ mod tests {
         // 125 nested calls pass Tint, 126 do not (measured with tint.exe); naga accepts both.
         assert_eq!(on_big_stack(|| check_module(&deeply_nested(100))), Ok(()));
         let (class, detail) =
-            on_big_stack(|| check_module_detail(&deeply_nested_calls(130))).unwrap_err();
+            on_big_stack(|| check_module_detail(&deeply_nested_calls(130), true)).unwrap_err();
         assert!(class.starts_with("tint: nesting depth >= 128"), "{class}");
         assert!(detail.starts_with("nesting depth 13"), "{detail}");
         assert_eq!(nesting_depth("fn f() { x[(a + (b))]; } // ((((("), 4);
@@ -640,7 +960,8 @@ mod tests {
     #[test]
     fn internal_front_end_error_names_its_cause() {
         assert_eq!(on_big_stack(|| check_module(&deeply_nested(20))), Ok(()));
-        let (class, detail) = on_big_stack(|| check_module_detail(&deeply_nested(400))).unwrap_err();
+        let (class, detail) =
+            on_big_stack(|| check_module_detail(&deeply_nested(400), true)).unwrap_err();
         assert_eq!(
             class,
             "parse: internal WGSL front end error: Parser recursion limit exceeded"
@@ -665,6 +986,48 @@ mod tests {
             classify("parse", "expected 5 got 12\nsecond line"),
             "parse: expected # got #"
         );
+    }
+
+    #[test]
+    fn nesting_gate_is_off_when_tint_runs() {
+        // Without the stand-in gate naga accepts the 130-deep module; the real Tint is then the judge.
+        let src = deeply_nested_calls(130);
+        assert_eq!(on_big_stack(|| check_module_detail(&src, false)), Ok(()));
+    }
+
+    #[test]
+    fn tint_message_drops_location_and_echoed_source() {
+        let stderr = "m.wgsl:1:67 error: unresolved value 'ident_7'\n@compute fn main() { secret }\n    ^^^\n";
+        let msg = tint_message(stderr, Some(1));
+        assert_eq!(msg, "unresolved value 'ident_7'");
+        assert!(!classify("tint", &msg).contains("ident_7"));
+        assert_eq!(tint_message("", Some(3)), "exit code 3");
+        assert_eq!(tint_message("boom\nmore", Some(1)), "boom");
+    }
+
+    #[test]
+    fn agreement_classes() {
+        let rej = TintOutcome::Reject("c".into(), "d".into());
+        let un = TintOutcome::Unavailable("u".into());
+        assert_eq!(agreement(false, &TintOutcome::Ok), Some("both-accept"));
+        assert_eq!(agreement(false, &rej), Some("tint-only"));
+        assert_eq!(agreement(true, &TintOutcome::Ok), Some("naga-only"));
+        assert_eq!(agreement(true, &rej), Some("both-reject"));
+        assert_eq!(agreement(true, &un), None);
+    }
+
+    #[test]
+    fn missing_tint_exe_is_unavailable_not_a_verdict() {
+        let tmp = std::env::temp_dir();
+        let out = run_tint(
+            &tmp.join("no_such_tint_exe"),
+            &tmp.join("x.wgsl"),
+            &tmp.join(format!("check_wgsl_pack_{}_t.err", std::process::id())),
+            Duration::from_secs(5),
+        );
+        let _ =
+            std::fs::remove_file(tmp.join(format!("check_wgsl_pack_{}_t.err", std::process::id())));
+        assert!(matches!(out, TintOutcome::Unavailable(_)), "{out:?}");
     }
 
     #[test]
