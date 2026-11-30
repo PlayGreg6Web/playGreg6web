@@ -718,7 +718,15 @@ class RenderStatePackets {
       bgOverflow: null,
     };
     this._scratchSwapchainFormatDesc = { format: '' };
-    this._scratchAttViewDesc = {};
+    this._scratchAttViewDesc = {
+      format: undefined,
+      dimension: undefined,
+      aspect: undefined,
+      baseMipLevel: undefined,
+      mipLevelCount: undefined,
+      baseArrayLayer: undefined,
+      arrayLayerCount: undefined,
+    };
     this._scratchBoundComputeGroupBglIds = new Int32Array(8);
     this._scratchFilteredCmds = [];
     this._scratchTexMeta = {
@@ -1622,6 +1630,24 @@ class RenderStatePackets {
     this.textureMeta.clear();
     this._textureGenerations.clear();
     this._reportedMissingTextures.clear();
+    this._vpCmdPool.length = 0;
+    this._scCmdPool.length = 0;
+    this._bcCmdPool.length = 0;
+    this._srCmdPool.length = 0;
+    this._sbg2CmdPool.length = 0;
+    this._remappedSbgCmdPool.length = 0;
+    this._noopGroup0CmdPool.length = 0;
+    this._brpCmdPool.length = 0;
+    this._dynOffsetsPool.length = 0;
+    this._scratchFilteredCmds.length = 0;
+    this._scratchSeenBindings.clear();
+    this._scratchRemapUsedIndices.clear();
+    this._warningRing.fill(undefined);
+    this._warningHead = 0;
+    this._warningCount = 0;
+    if (this._seenWarningKeys && typeof this._seenWarningKeys.clear === 'function') {
+      this._seenWarningKeys.clear();
+    }
     this._destroyed = true;
   }
 
@@ -2741,13 +2767,44 @@ class RenderStatePackets {
     if (typeof texture.createView !== 'function') return null;
 
     const hasDesc = Boolean(desc && typeof desc === 'object');
-    let effFormat = hasDesc && typeof desc.format === 'string' && desc.format !== '' ? desc.format : '';
-    let effDim = hasDesc && typeof desc.dimension === 'string' && desc.dimension !== '' ? desc.dimension : '';
-    let effAspect = hasDesc && typeof desc.aspect === 'string' && desc.aspect !== '' ? desc.aspect : '';
-    let effBaseMip = hasDesc && desc.baseMipLevel !== undefined ? desc.baseMipLevel : undefined;
-    let effMipCount = hasDesc && desc.mipLevelCount !== undefined ? desc.mipLevelCount : undefined;
-    let effBaseLayer = hasDesc && desc.baseArrayLayer !== undefined ? desc.baseArrayLayer : undefined;
-    let effLayerCount = hasDesc && desc.arrayLayerCount !== undefined ? desc.arrayLayerCount : undefined;
+    if (!hasDesc || desc === EMPTY_TEXTURE_VIEW_DESC) {
+      let defaultRecord = this._textureViewWeakCache.get(texture);
+      if (defaultRecord && defaultRecord.defaultView) {
+        if (defaultRecord.defaultView.destroyed !== true) {
+          this.telemetry.textureViewCacheHits += 1;
+          return defaultRecord.defaultView;
+        }
+        defaultRecord.defaultView = null;
+      }
+      this.telemetry.textureViewCacheMisses += 1;
+      let defaultView;
+      try {
+        defaultView = hasDesc ? texture.createView(desc) : texture.createView();
+      } catch (err) {
+        if (textureIdForError) {
+          this._packetError = `texture ${textureIdForError} createView: ${String(
+            err && err.message ? err.message : err
+          )}`;
+        }
+        return null;
+      }
+      if (defaultView && typeof defaultView === 'object') {
+        if (!defaultRecord) {
+          this._textureViewWeakCache.set(texture, { defaultView, byKey: null });
+        } else {
+          defaultRecord.defaultView = defaultView;
+        }
+      }
+      return defaultView;
+    }
+
+    let effFormat = typeof desc.format === 'string' && desc.format !== '' ? desc.format : '';
+    let effDim = typeof desc.dimension === 'string' && desc.dimension !== '' ? desc.dimension : '';
+    let effAspect = typeof desc.aspect === 'string' && desc.aspect !== '' ? desc.aspect : '';
+    let effBaseMip = desc.baseMipLevel !== undefined ? desc.baseMipLevel : undefined;
+    let effMipCount = desc.mipLevelCount !== undefined ? desc.mipLevelCount : undefined;
+    let effBaseLayer = desc.baseArrayLayer !== undefined ? desc.baseArrayLayer : undefined;
+    let effLayerCount = desc.arrayLayerCount !== undefined ? desc.arrayLayerCount : undefined;
     let modified = false;
 
     const actualTexFormat =
@@ -3030,24 +3087,20 @@ class RenderStatePackets {
 
     this.telemetry.textureViewCacheMisses += 1;
     let createDesc;
-    if (!modified && hasDesc) {
-      createDesc =
-        desc === this._scratchAttViewDesc || desc === this._scratchSwapchainFormatDesc
-          ? { ...desc }
-          : desc;
+    if (!modified && hasDesc && desc !== this._scratchAttViewDesc && desc !== this._scratchSwapchainFormatDesc) {
+      createDesc = desc;
+    } else if (!modified && desc === this._scratchSwapchainFormatDesc) {
+      createDesc = { format: desc.format };
     } else {
-      createDesc = hasDesc ? { ...desc } : {};
+      createDesc = {};
+      if (hasDesc && desc.label !== undefined) createDesc.label = desc.label;
       if (effFormat) createDesc.format = effFormat;
       if (effDim) createDesc.dimension = effDim;
       if (effAspect) createDesc.aspect = effAspect;
       if (effBaseMip !== undefined) createDesc.baseMipLevel = effBaseMip;
-      else if ('baseMipLevel' in createDesc) delete createDesc.baseMipLevel;
       if (effMipCount !== undefined) createDesc.mipLevelCount = effMipCount;
-      else if ('mipLevelCount' in createDesc) delete createDesc.mipLevelCount;
       if (effBaseLayer !== undefined) createDesc.baseArrayLayer = effBaseLayer;
-      else if ('baseArrayLayer' in createDesc) delete createDesc.baseArrayLayer;
       if (effLayerCount !== undefined) createDesc.arrayLayerCount = effLayerCount;
-      else if ('arrayLayerCount' in createDesc) delete createDesc.arrayLayerCount;
     }
 
     let textureView;
@@ -3155,36 +3208,28 @@ class RenderStatePackets {
 
     if (isMultiMip || isLayered || is3d || badAspect || badMipCount || badLayerCount || badDim) {
       const attDesc = this._scratchAttViewDesc;
-      if (hasDesc && desc.format !== undefined) attDesc.format = desc.format;
-      else if ('format' in attDesc) delete attDesc.format;
-      if (hasDesc && desc.dimension !== undefined) attDesc.dimension = desc.dimension;
-      else if ('dimension' in attDesc) delete attDesc.dimension;
-      if (hasDesc && desc.aspect !== undefined) attDesc.aspect = desc.aspect;
-      else if ('aspect' in attDesc) delete attDesc.aspect;
-      if (hasDesc && desc.baseMipLevel !== undefined) attDesc.baseMipLevel = desc.baseMipLevel;
-      else if ('baseMipLevel' in attDesc) delete attDesc.baseMipLevel;
-      if (hasDesc && desc.mipLevelCount !== undefined) attDesc.mipLevelCount = desc.mipLevelCount;
-      else if ('mipLevelCount' in attDesc) delete attDesc.mipLevelCount;
-      if (hasDesc && desc.baseArrayLayer !== undefined) attDesc.baseArrayLayer = desc.baseArrayLayer;
-      else if ('baseArrayLayer' in attDesc) delete attDesc.baseArrayLayer;
-      if (hasDesc && desc.arrayLayerCount !== undefined) attDesc.arrayLayerCount = desc.arrayLayerCount;
-      else if ('arrayLayerCount' in attDesc) delete attDesc.arrayLayerCount;
+      attDesc.format = hasDesc ? desc.format : undefined;
+      attDesc.dimension = hasDesc ? desc.dimension : undefined;
+      attDesc.aspect = hasDesc ? desc.aspect : undefined;
+      attDesc.baseMipLevel = hasDesc ? desc.baseMipLevel : undefined;
+      attDesc.mipLevelCount = hasDesc ? desc.mipLevelCount : undefined;
+      attDesc.baseArrayLayer = hasDesc ? desc.baseArrayLayer : undefined;
+      attDesc.arrayLayerCount = hasDesc ? desc.arrayLayerCount : undefined;
       if (badAspect) {
         attDesc.aspect = 'all';
         if (full.format && attDesc.format && attDesc.format !== full.format) {
-          delete attDesc.format;
+          attDesc.format = undefined;
         }
       }
       const rawBaseMip = typeof attDesc.baseMipLevel === 'number' && attDesc.baseMipLevel > 0 ? Math.floor(attDesc.baseMipLevel) : 0;
       const clampedMip =
         full.mipLevelCount !== null ? Math.min(full.mipLevelCount - 1, rawBaseMip) : rawBaseMip;
-      if (clampedMip > 0) attDesc.baseMipLevel = clampedMip;
-      else if ('baseMipLevel' in attDesc) delete attDesc.baseMipLevel;
+      attDesc.baseMipLevel = clampedMip > 0 ? clampedMip : undefined;
       attDesc.mipLevelCount = 1;
       if (is3d) {
         attDesc.dimension = '3d';
-        delete attDesc.baseArrayLayer;
-        delete attDesc.arrayLayerCount;
+        attDesc.baseArrayLayer = undefined;
+        attDesc.arrayLayerCount = undefined;
       } else {
         attDesc.dimension = '2d';
         const rawBaseLayer =
@@ -3192,8 +3237,7 @@ class RenderStatePackets {
             ? Math.floor(attDesc.baseArrayLayer)
             : 0;
         const clampedLayer = Math.min(Math.max(0, full.depthOrArrayLayers - 1), rawBaseLayer);
-        if (clampedLayer > 0) attDesc.baseArrayLayer = clampedLayer;
-        else if ('baseArrayLayer' in attDesc) delete attDesc.baseArrayLayer;
+        attDesc.baseArrayLayer = clampedLayer > 0 ? clampedLayer : undefined;
         attDesc.arrayLayerCount = 1;
       }
       return this._textureView(textureId, attDesc);
