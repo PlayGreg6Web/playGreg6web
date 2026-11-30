@@ -1366,7 +1366,10 @@ test('W96 selectSupportedAdapterLimits picks elevated limits clamped to caps and
         maxBufferSize: 256 * 1024 * 1024,
         maxStorageBufferBindingSize: 128 * 1024 * 1024,
         maxComputeWorkgroupStorageSize: 16384,
-        maxTextureDimension2D: 16384,
+        maxTextureDimension2D: 8192,
+        maxColorAttachmentBytesPerSample: 32,
+        maxColorAttachments: 8,
+        maxBindGroups: 4,
       },
     }),
     {}

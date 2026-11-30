@@ -26,7 +26,10 @@ impl Rdna2PackSummary {
         } else {
             "wgpk_v1"
         };
-        let mut out = String::with_capacity(512);
+        let estimated_cap = 512usize
+            .saturating_add(self.entries.len().saturating_mul(384))
+            .saturating_add(self.failures.len().saturating_mul(128));
+        let mut out = String::with_capacity(estimated_cap);
         out.push_str("{\n");
         let _ = writeln!(out, "  \"format\": \"{format_tag}\",");
         out.push_str("  \"isa\": \"rdna2_gfx10_3\",\n");
@@ -82,9 +85,7 @@ impl Rdna2PackSummary {
             out.push_str("  \"entries\": [\n");
             for (i, entry) in self.entries.iter().enumerate() {
                 out.push_str("    {\n");
-                out.push_str("      \"hash_fnv1a64\": ");
-                write_json_string(&mut out, &format_shader_hash(entry.hash_fnv1a64));
-                out.push_str(",\n");
+                let _ = writeln!(out, "      \"hash_fnv1a64\": \"0x{:016x}\",", entry.hash_fnv1a64);
                 out.push_str("      \"stage\": ");
                 write_json_string(&mut out, entry.stage.as_str());
                 out.push_str(",\n");
@@ -108,7 +109,7 @@ impl Rdna2PackSummary {
                 out.push_str(",\n");
                 out.push_str("      \"binding_summary\": {\"vertex_input_mode\": ");
                 write_json_string(&mut out, &entry.vertex_input_mode);
-                out.push_str("}");
+                out.push('}');
                 if !entry.vertex_inputs.is_empty() {
                     out.push_str(",\n      \"vertex_inputs\": ");
                     write_wgsl_vertex_inputs_json(&mut out, &entry.vertex_inputs, "      ");
@@ -156,9 +157,7 @@ impl Rdna2PackSummary {
             for (i, failure) in self.failures.iter().enumerate() {
                 out.push_str("    {");
                 if let Some(id) = failure.code_identity {
-                    out.push_str("\"code_identity\": ");
-                    write_json_string(&mut out, &format_shader_hash(id));
-                    out.push_str(", ");
+                    let _ = write!(out, "\"code_identity\": \"0x{id:016x}\", ");
                 }
                 if let Some(stage) = failure.stage {
                     out.push_str("\"stage\": ");

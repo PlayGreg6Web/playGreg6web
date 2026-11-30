@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "gpu/native_exec/m1_model.h"
@@ -744,6 +745,19 @@ inline bool remap_bindings_match(std::vector<uint32_t> layout_bindings, const st
     return layout_bindings == w;
 }
 
+// A by-binding group 0 (fit_pipeline_layout, a title layout over the per-stage limits) keeps the title's
+// buffer entries and their minBindingSize: the remap's minimum size per WGSL binding (`min_sizes`, from
+// the reflection) is raised to the entry's, else Dawn rejects every group whose range only covers the
+// WGSL's block ("Binding size ... is smaller than the minimum binding size").
+inline void raise_remap_min_sizes(const std::vector<WgslBinding>& bindings,
+                                  const std::vector<std::pair<uint32_t, uint64_t>>& entry_min_sizes,
+                                  std::vector<uint64_t>* min_sizes) {
+    if (min_sizes->size() < bindings.size()) min_sizes->resize(bindings.size(), 0);
+    for (size_t i = 0; i < bindings.size(); ++i)
+        for (const auto& [binding, min_size] : entry_min_sizes)
+            if (binding == bindings[i].binding) (*min_sizes)[i] = std::max((*min_sizes)[i], min_size);
+}
+
 // synthLayoutEntryForWgslBinding -> the executor's LayoutEntry fields (kind / subtype / format / dim)
 // so the existing dummy resource builder can serve it. Buffers use minBindingSize 4096.
 struct SynthLayoutEntry {
@@ -1037,6 +1051,11 @@ inline std::string failure_group_key(const std::string& kind, uint64_t vs, uint6
     char b[48];
     std::snprintf(b, sizeof b, "|%016llx|%016llx", static_cast<unsigned long long>(vs), static_cast<unsigned long long>(fs));
     return kind + b;
+}
+// After a device recovery the journal replay builds every pipeline again: one that fails with a group that
+// already failed is that failure again (recovery_replay_pipeline_failures), not a new one.
+inline bool replayed_pipeline_failure(const std::map<std::string, uint64_t>& groups, const std::string& group, bool recovered) {
+    return recovered && groups.count(group) != 0;
 }
 struct FailureGroup {
     std::string kind;

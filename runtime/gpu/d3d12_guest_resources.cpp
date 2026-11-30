@@ -2534,13 +2534,10 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
     // written since this range's previous take. The take re-arms the tracking before the caller hashes,
     // so a write racing with the hash is seen next time. The first take (or one the platform cannot
     // answer) reports "possibly written" and only primes the cursor.
-    // native_proved_written: the last take proved pages of the range were written since the previous one.
-    bool native_proved_written = false;
     auto native_unwritten = [&](os::WriteCursor& cursor, bool& primed, const void* host, uint64_t size) {
         flush_native_written_.clear();
         const bool ok = os::take_written_pages(host, size, &cursor, &flush_native_written_);
         const bool skip = ok && primed && flush_native_written_.empty();
-        native_proved_written = ok && primed && !flush_native_written_.empty();
         primed = ok;
         return skip;
     };
@@ -3206,7 +3203,10 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                 storage_unprimed_.insert(&r);
             }
         };
-        const auto enqueue_storage_job = [&](RelocatedStorage& r, uint64_t cpu, uintptr_t seen_host, bool tracked_written) {
+        // The write tracking take and the hash both run without the lock (StorageHashJob): the take is
+        // made on a copy of the entry's cursor, committed back only if the entry is still this one when
+        // the jobs are applied.
+        const auto enqueue_storage_job = [&](RelocatedStorage& r, uint64_t cpu, bool marks_vouch) {
             if (flush_storage_job_count_ == flush_storage_jobs_.size()) {
                 flush_storage_jobs_.emplace_back();
             }
@@ -3217,10 +3217,12 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             job.dedicated = r.dedicated;
             job.created_epoch = r.created_epoch;
             job.cpu = cpu;
-            job.taken_host = seen_host;
+            job.write_cursor = r.write_cursor;
+            job.write_primed = r.write_primed;
+            job.marks_vouch = marks_vouch;
             job.ever_uploaded = r.ever_uploaded;
             job.last_hash = r.last_hash;
-            job.tracked_written = tracked_written;
+            job.tracked_written = false;
             job.buffer_id = r.buffer_id;
             job.offset = r.offset;
             job.packets_begin = job.packets_end = 0;
@@ -3261,7 +3263,11 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             }
             if (window_indexed) {
                 ++storage_compared;
-                enqueue_storage_job(r, cpu, 0, false);
+                enqueue_storage_job(r, cpu, marks_vouch);
+                return;
+            }
+            if (defer_hashes) {
+                enqueue_storage_job(r, cpu, marks_vouch);
                 return;
             }
             // R40: hash the live bytes in place where they are mapped in one piece and copy them
@@ -3269,8 +3275,6 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             uint64_t hash = 0;
             bool mapped = false;
             bool unchanged = false;
-            bool defer = false;
-            native_proved_written = false;
             {
                 const com::GuestRangeView view(cpu, static_cast<size_t>(r.size));  // holds the arena lock
                 if (view.data() != nullptr) {
@@ -3278,8 +3282,6 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                     seen_host = reinterpret_cast<uintptr_t>(view.data());
                     if (native_unwritten(r.write_cursor, r.write_primed, view.data(), r.size) && marks_vouch) {
                         unchanged = true;  // no page written since the last hash: same bytes
-                    } else if (defer_hashes) {
-                        defer = true;
                     } else {
                         hash = content_hash(view.data(), static_cast<size_t>(r.size));
                         if (r.ever_uploaded && hash == r.last_hash) {
@@ -3292,12 +3294,6 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             }
             if (unchanged) {
                 reindex();
-                return;
-            }
-            if (defer || (!mapped && defer_hashes)) {
-                // Pages of the range were written since its last upload (proved by the tracking): counted
-                // as hashed-identical / changed, to tell whether skipping the hash there would pay.
-                enqueue_storage_job(r, cpu, seen_host, native_proved_written && marks_vouch && r.ever_uploaded);
                 return;
             }
             if (!mapped) {
@@ -3361,10 +3357,11 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
             }
             storage_skipped += static_cast<uint64_t>(storage_relocations_.size() - flush_storage_candidates_.size());
             if (flush_storage_job_count_ != 0) {
-                // The hashes (and copies of changed ranges) run without the lock, so recording threads
-                // binding storage ranges and relocation misses are not held behind them. The write marks
-                // and cursors were taken above, before the bytes are read, as on the locked path: a write
-                // racing the hash is reported to the next flush.
+                // The write tracking takes, the hashes and the copies of changed ranges run without the
+                // lock, so recording threads binding storage ranges and relocation misses are not held
+                // behind them. The window marks were taken above and each range's cursor is taken right
+                // before its bytes are read, as on the locked path: a write racing the hash is reported to
+                // the next flush.
                 lock.unlock();
                 // A changed range is encoded straight from the bytes it was hashed from (one copy, while
                 // they are still in cache) to the home taken under the lock; the packets of an entry found
@@ -3388,6 +3385,17 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                 const auto hash_job = [&](StorageHashJob& job, const uint8_t* host) {
                     job.host = reinterpret_cast<uintptr_t>(host);
                     job.read_ok = true;
+                    // (native_unwritten on the job's copy of the cursor.)
+                    flush_native_written_.clear();
+                    const bool ok = os::take_written_pages(host, job.size, &job.write_cursor, &flush_native_written_);
+                    const bool primed = job.write_primed;
+                    job.write_primed = ok;
+                    if (ok && primed && flush_native_written_.empty() && job.marks_vouch) {
+                        return;  // no page written since the last hash: same bytes
+                    }
+                    // Pages of the range were written since its last upload (proved by the tracking): counted
+                    // as hashed-identical / changed, to tell whether skipping the hash there would pay.
+                    job.tracked_written = ok && primed && job.marks_vouch && job.ever_uploaded;
                     job.hash = content_hash(host, static_cast<size_t>(job.size));
                     job.changed = !job.ever_uploaded || job.hash != job.last_hash;
                     if (job.changed) {
@@ -3471,9 +3479,8 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                         continue;
                     }
                     RelocatedStorage& r = it->second;
-                    if (job.host != job.taken_host) {
-                        r.write_primed = false;  // remapped since the cursor was taken: take it again
-                    }
+                    r.write_cursor = job.write_cursor;
+                    r.write_primed = job.write_primed;
                     if (job.tracked_written && job.read_ok) {
                         count_work(job.changed ? Work::FlushStorageTrackedChanged : Work::FlushStorageTrackedIdentical);
                     }
@@ -3952,19 +3959,23 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             storage_relocation_free_.erase(fit);
         }
     }
+    // A home is bound as a uniform buffer too: a stage reads constants through a table slot its root
+    // signature declares as an SRV (the slot is decoded and relocated as one), and the consumer binds
+    // a uniform entry over a buffer without uniform usage as a dummy (zeros: the 3D scene's cameras).
+    constexpr uint32_t kHomeUsage = GpuBufferUsage::Storage | GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst;
     if (target_buf == 0) {
         if (dedicated) {
             target_buf = allocate_id();
             target_off = 0;
             target_cap = need;
-            enc.create_buffer(target_buf, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, target_cap);
+            enc.create_buffer(target_buf, kHomeUsage, target_cap);
             bridge_->register_buffer(target_buf, allocate_gpu_va(target_cap), target_cap);
             storage_relocation_buffers_.push_back(target_buf);
             note_storage_home_buffer(target_buf, true);
         } else {
             if (storage_relocation_buffer_ == 0 || storage_relocation_used_ + need > kChunk) {
                 storage_relocation_buffer_ = allocate_id();
-                enc.create_buffer(storage_relocation_buffer_, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, kChunk);
+                enc.create_buffer(storage_relocation_buffer_, kHomeUsage, kChunk);
                 bridge_->register_buffer(storage_relocation_buffer_, allocate_gpu_va(kChunk), kChunk);
                 storage_relocation_buffers_.push_back(storage_relocation_buffer_);
                 note_storage_home_buffer(storage_relocation_buffer_, true);

@@ -1,16 +1,17 @@
 #include "os/xbox_middleware.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cctype>
 #include <chrono>
 #include <cstring>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -223,11 +224,13 @@ bool parse_bink2_header(const char* image, BinkHeader* out) {
 }
 
 // Real-time pacing of a movie that is not decoded: frame n is due (n - 1) frame periods after
-// `start`, not counting paused time.
-struct BinkClock {
-    std::chrono::steady_clock::time_point start;
-    std::chrono::steady_clock::time_point paused_at;
-    bool paused = false;
+// `start`, not counting paused time. Stored inline with the live handle in a compact flat table
+// so BinkWait / BinkDoFrame / BinkNextFrame avoid dual hash lookups and node allocations.
+struct BinkEntry {
+    Pg6HBink handle = nullptr;
+    std::chrono::steady_clock::time_point start{};
+    std::chrono::steady_clock::time_point paused_at{};
+    double period_sec = 0.0;
 };
 
 struct BinkGlobals {
@@ -238,12 +241,11 @@ struct BinkGlobals {
     void* sound_open_fn = nullptr;
     uintptr_t sound_param = 0;
     std::unordered_set<int32_t> active_threads;
-    std::unordered_set<Pg6HBink> live_handles;
-    uint64_t open_calls = 0;     // every BinkOpenWithOptions call that reached this shim
-    uint64_t refused_opens = 0;  // BinkOpenWithOptions calls answered with no movie
-    std::unordered_map<Pg6HBink, BinkClock> clocks;  // playback clock per open movie
-    uint64_t lookup_null = 0;                        // A4(a): Bink* export lookups that returned null
-    std::vector<std::string> lookup_null_names;      // first distinct names
+    std::vector<BinkEntry> live;  // live open handles + clocks (typically 0..4 entries)
+    uint64_t open_calls = 0;      // every BinkOpenWithOptions call that reached this shim
+    uint64_t refused_opens = 0;   // BinkOpenWithOptions calls answered with no movie
+    uint64_t lookup_null = 0;     // A4(a): Bink* export lookups that returned null
+    std::vector<std::string> lookup_null_names;  // first distinct names
     struct OpenRecord {
         std::string path;
         uint32_t flags = 0;
@@ -281,23 +283,32 @@ BinkGlobals& bink_globals() {
     return g;
 }
 
-// Frame `frame_num` of `bink` becomes due now (after a goto or a loop back to the first frame).
-void restart_clock_locked(BinkGlobals& g, Pg6HBink bink) {
-    const auto it = g.clocks.find(bink);
-    if (it == g.clocks.end() || bink->frame_rate == 0) {
-        return;
+BinkEntry* find_bink_locked(BinkGlobals& g, Pg6HBink bink) {
+    if (bink == nullptr) {
+        return nullptr;
     }
-    const double period = static_cast<double>(bink->frame_rate_div) / static_cast<double>(bink->frame_rate);
-    const auto back = std::chrono::duration<double>(static_cast<double>(bink->frame_num - 1u) * period);
-    it->second.start = std::chrono::steady_clock::now() -
-                       std::chrono::duration_cast<std::chrono::steady_clock::duration>(back);
-    if (bink->paused != 0) {
-        it->second.paused_at = std::chrono::steady_clock::now();
+    for (auto& entry : g.live) {
+        if (entry.handle == bink) {
+            return &entry;
+        }
     }
+    return nullptr;
 }
 
-bool is_live_bink_locked(const BinkGlobals& g, Pg6HBink bink) {
-    return bink != nullptr && g.live_handles.find(bink) != g.live_handles.end();
+// Frame `frame_num` of `bink` becomes due now (after a goto or a loop back to the first frame).
+void restart_clock_locked(BinkEntry& entry, Pg6HBink bink) {
+    if (bink->frame_rate == 0u) {
+        return;
+    }
+    const double period = entry.period_sec > 0.0
+                              ? entry.period_sec
+                              : (static_cast<double>(bink->frame_rate_div) / static_cast<double>(bink->frame_rate));
+    const auto now = std::chrono::steady_clock::now();
+    const auto back = std::chrono::duration<double>(static_cast<double>(bink->frame_num - 1u) * period);
+    entry.start = now - std::chrono::duration_cast<std::chrono::steady_clock::duration>(back);
+    if (bink->paused != 0) {
+        entry.paused_at = now;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -331,7 +342,7 @@ constexpr Pg6ApuAddress kApuBaseAddr = 0x10000000u;
 constexpr uint64_t kApuLimitAddr = 0xFFFF0000ULL;
 
 struct ApuGlobals {
-    std::mutex mutex;
+    std::shared_mutex mutex;
     bool heap_created = false;
     uint32_t cached_heap_size = 0;
     uint32_t non_cached_heap_size = 0;
@@ -405,9 +416,78 @@ uint32_t normalize_alignment(uint32_t align) {
 // ---------------------------------------------------------------------------
 
 constexpr size_t kXApuMaxLoopbackResults = 4096u;
+constexpr size_t kXApuInlineBytes = 128u;
+
+struct XApuLoopbackSlot {
+    uint32_t size = 0u;
+    std::array<uint8_t, kXApuInlineBytes> small_buf{};
+    std::vector<uint8_t> large_buf;
+
+    void assign(const uint8_t* src, uint32_t n) {
+        size = n;
+        if (n == 0u || src == nullptr) {
+            return;
+        }
+        if (n <= kXApuInlineBytes) {
+            std::memcpy(small_buf.data(), src, n);
+        } else {
+            large_buf.resize(n);
+            std::memcpy(large_buf.data(), src, n);
+        }
+    }
+
+    const uint8_t* data() const {
+        return size <= kXApuInlineBytes ? small_buf.data() : large_buf.data();
+    }
+};
 
 struct XApuSessionState {
-    std::deque<std::vector<uint8_t>> results;
+    // Power-of-two growable ring (capped at kXApuMaxLoopbackResults) so steady-state
+    // enqueue/dequeue reuses slot buffers with zero heap allocations.
+    std::vector<XApuLoopbackSlot> ring;
+    size_t head = 0u;
+    size_t count = 0u;
+
+    void push(const uint8_t* src, uint32_t n) {
+        if (ring.empty()) {
+            ring.resize(16u);
+        }
+        if (count == ring.size()) {
+            if (ring.size() < kXApuMaxLoopbackResults) {
+                const size_t new_cap = std::min(ring.size() * 2u, kXApuMaxLoopbackResults);
+                std::vector<XApuLoopbackSlot> grown(new_cap);
+                for (size_t i = 0; i < count; ++i) {
+                    grown[i] = std::move(ring[(head + i) & (ring.size() - 1u)]);
+                }
+                ring.swap(grown);
+                head = 0u;
+            } else {
+                // Full at cap: overwrite oldest slot.
+                head = (head + 1u) & (ring.size() - 1u);
+                --count;
+            }
+        }
+        const size_t tail = (head + count) & (ring.size() - 1u);
+        ring[tail].assign(src, n);
+        ++count;
+    }
+
+    bool pop_into(void* dst, uint32_t dst_cap, uint32_t* out_written) {
+        if (count == 0u) {
+            return false;
+        }
+        const XApuLoopbackSlot& slot = ring[head];
+        const uint32_t to_copy = std::min(slot.size, dst_cap);
+        if (to_copy > 0u && dst != nullptr) {
+            std::memcpy(dst, slot.data(), to_copy);
+        }
+        head = (head + 1u) & (ring.size() - 1u);
+        --count;
+        if (out_written != nullptr) {
+            *out_written = to_copy;
+        }
+        return true;
+    }
 };
 
 struct XApuGlobals {
@@ -709,17 +789,18 @@ void pg6_bink_note_lookup_null(const char* name) {
     auto& g = mw::bink_globals();
     std::lock_guard<std::mutex> lock(g.mutex);
     ++g.lookup_null;
-    const std::string n = name != nullptr ? std::string(name, strnlen(name, 128)) : std::string("<null>");
+    const std::string_view sv =
+        name != nullptr ? std::string_view(name, strnlen(name, 128)) : std::string_view("<null>");
     for (const std::string& s : g.lookup_null_names) {
-        if (s == n) {
+        if (s == sv) {
             return;
         }
     }
     if (g.lookup_null_names.size() < mw::kBinkLogKeep) {
-        if (g.lookup_null_names.size() < mw::kBinkLogPrint) {
-            std::fprintf(stderr, "Bink2: export lookup returned null: %s\n", n.c_str());
+        g.lookup_null_names.emplace_back(sv);
+        if (g.lookup_null_names.size() <= mw::kBinkLogPrint) {
+            std::fprintf(stderr, "Bink2: export lookup returned null: %s\n", g.lookup_null_names.back().c_str());
         }
-        g.lookup_null_names.push_back(n);
     }
 }
 
@@ -1401,15 +1482,12 @@ Pg6HBink pg6_mw_bink_open_with_options(const char* name,
     // file name, or memory without a valid Bink 2 header, is refused as Bink refuses a file it
     // cannot open: no handle (the title checks it).
     mw::BinkHeader h{};
-    {
+    const bool from_memory = (flags & mw::kBinkFromMemory) != 0;
+    const bool valid_header = name != nullptr && from_memory && mw::parse_bink2_header(name, &h);
+    if (!valid_header) {
         auto& g = mw::bink_globals();
         std::lock_guard<std::mutex> lock(g.mutex);
         ++g.open_calls;
-    }
-    const bool from_memory = (flags & mw::kBinkFromMemory) != 0;
-    if (name == nullptr || !from_memory || !mw::parse_bink2_header(name, &h)) {
-        auto& g = mw::bink_globals();
-        std::lock_guard<std::mutex> lock(g.mutex);
         ++g.refused_opens;
         mw::record_open_locked(g, name, flags, from_memory, false);
         if (g.refused_opens <= 4) {
@@ -1421,6 +1499,9 @@ Pg6HBink pg6_mw_bink_open_with_options(const char* name,
     }
     auto* bink = new (std::nothrow) Pg6Bink{};
     if (bink == nullptr) {
+        auto& g = mw::bink_globals();
+        std::lock_guard<std::mutex> lock(g.mutex);
+        ++g.open_calls;
         return nullptr;
     }
     bink->width = h.width;
@@ -1445,11 +1526,15 @@ Pg6HBink pg6_mw_bink_open_with_options(const char* name,
     bink->frame_buffers.crcb_buffer_height = bink->height / 2u;
     bink->frame_buffers.frame_num = 0u;
 
-    auto& g = mw::bink_globals();
-    std::lock_guard<std::mutex> lock(g.mutex);
-    g.live_handles.insert(bink);
-    mw::record_open_locked(g, name, flags, from_memory, true);
-    g.clocks[bink] = mw::BinkClock{std::chrono::steady_clock::now(), {}, false};
+    const double period_sec =
+        h.frame_rate != 0u ? (static_cast<double>(h.frame_rate_div) / static_cast<double>(h.frame_rate)) : 0.0;
+    {
+        auto& g = mw::bink_globals();
+        std::lock_guard<std::mutex> lock(g.mutex);
+        ++g.open_calls;
+        g.live.push_back(mw::BinkEntry{bink, std::chrono::steady_clock::now(), {}, period_sec});
+        mw::record_open_locked(g, name, flags, from_memory, true);
+    }
     std::fprintf(stderr, "Bink2: opened an in-memory movie: %ux%u, %u frames at %u/%u fps (not decoded)\n",
                  h.width, h.height, h.frames, h.frame_rate, h.frame_rate_div);
     return bink;
@@ -1459,12 +1544,20 @@ void pg6_mw_bink_close(Pg6HBink bink) {
     if (bink == nullptr) {
         return;
     }
-    auto& g = mw::bink_globals();
-    std::lock_guard<std::mutex> lock(g.mutex);
-    auto it = g.live_handles.find(bink);
-    if (it != g.live_handles.end()) {
-        g.live_handles.erase(it);
-        g.clocks.erase(bink);
+    bool found = false;
+    {
+        auto& g = mw::bink_globals();
+        std::lock_guard<std::mutex> lock(g.mutex);
+        for (size_t i = 0; i < g.live.size(); ++i) {
+            if (g.live[i].handle == bink) {
+                g.live[i] = g.live.back();
+                g.live.pop_back();
+                found = true;
+                break;
+            }
+        }
+    }
+    if (found) {
         delete bink;
     }
 }
@@ -1472,7 +1565,7 @@ void pg6_mw_bink_close(Pg6HBink bink) {
 int32_t pg6_mw_bink_do_frame(Pg6HBink bink) {
     auto& g = mw::bink_globals();
     std::lock_guard<std::mutex> lock(g.mutex);
-    if (!mw::is_live_bink_locked(g, bink)) {
+    if (mw::find_bink_locked(g, bink) == nullptr) {
         return 0;
     }
     if (bink->paused != 0) {
@@ -1487,7 +1580,7 @@ int32_t pg6_mw_bink_do_frame(Pg6HBink bink) {
 int32_t pg6_mw_bink_do_frame_async_multi(Pg6HBink bink, uint32_t*, int32_t) {
     auto& g = mw::bink_globals();
     std::lock_guard<std::mutex> lock(g.mutex);
-    if (!mw::is_live_bink_locked(g, bink)) {
+    if (mw::find_bink_locked(g, bink) == nullptr) {
         return 0;
     }
     if (bink->paused == 0) {
@@ -1502,7 +1595,7 @@ int32_t pg6_mw_bink_do_frame_async_multi(Pg6HBink bink, uint32_t*, int32_t) {
 int32_t pg6_mw_bink_do_frame_async_wait(Pg6HBink bink, int64_t) {
     auto& g = mw::bink_globals();
     std::lock_guard<std::mutex> lock(g.mutex);
-    if (!mw::is_live_bink_locked(g, bink)) {
+    if (mw::find_bink_locked(g, bink) == nullptr) {
         return 1;
     }
     bink->async_in_progress = 0;
@@ -1512,14 +1605,15 @@ int32_t pg6_mw_bink_do_frame_async_wait(Pg6HBink bink, int64_t) {
 void pg6_mw_bink_next_frame(Pg6HBink bink) {
     auto& g = mw::bink_globals();
     std::lock_guard<std::mutex> lock(g.mutex);
-    if (!mw::is_live_bink_locked(g, bink) || bink->paused != 0) {
+    mw::BinkEntry* entry = mw::find_bink_locked(g, bink);
+    if (entry == nullptr || bink->paused != 0) {
         return;
     }
     if (bink->frame_num < bink->frames) {
         ++bink->frame_num;
     } else if (bink->will_loop != 0) {
         bink->frame_num = 1u;
-        mw::restart_clock_locked(g, bink);
+        mw::restart_clock_locked(*entry, bink);
     } else {
         bink->frame_num = bink->frames;
         bink->finished = 1;
@@ -1529,19 +1623,21 @@ void pg6_mw_bink_next_frame(Pg6HBink bink) {
 int32_t pg6_mw_bink_wait(Pg6HBink bink) {
     auto& g = mw::bink_globals();
     std::lock_guard<std::mutex> lock(g.mutex);
-    if (!mw::is_live_bink_locked(g, bink)) {
+    mw::BinkEntry* entry = mw::find_bink_locked(g, bink);
+    if (entry == nullptr) {
         return 0;
     }
     if (bink->paused != 0) {
         return 1;
     }
     // The next frame is due once its time has come (real time at the movie's frame rate).
-    const auto it = g.clocks.find(bink);
-    if (it == g.clocks.end() || bink->frame_rate == 0) {
+    if (bink->frame_rate == 0) {
         return 0;
     }
-    const double period = static_cast<double>(bink->frame_rate_div) / static_cast<double>(bink->frame_rate);
-    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - it->second.start).count();
+    const double period = entry->period_sec > 0.0
+                              ? entry->period_sec
+                              : (static_cast<double>(bink->frame_rate_div) / static_cast<double>(bink->frame_rate));
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - entry->start).count();
     const double due = static_cast<double>(bink->frame_num > 0 ? bink->frame_num - 1 : 0) * period;
     return elapsed >= due ? 0 : 1;
 }
@@ -1549,16 +1645,17 @@ int32_t pg6_mw_bink_wait(Pg6HBink bink) {
 int32_t pg6_mw_bink_pause(Pg6HBink bink, int32_t pause) {
     auto& g = mw::bink_globals();
     std::lock_guard<std::mutex> lock(g.mutex);
-    if (!mw::is_live_bink_locked(g, bink)) {
+    mw::BinkEntry* entry = mw::find_bink_locked(g, bink);
+    if (entry == nullptr) {
         return 0;
     }
     const int32_t now_paused = (pause != 0) ? 1 : 0;
-    if (const auto it = g.clocks.find(bink); it != g.clocks.end() && now_paused != bink->paused) {
+    if (now_paused != bink->paused) {
         const auto now = std::chrono::steady_clock::now();
         if (now_paused != 0) {
-            it->second.paused_at = now;
+            entry->paused_at = now;
         } else {
-            it->second.start += now - it->second.paused_at;
+            entry->start += now - entry->paused_at;
         }
     }
     bink->paused = now_paused;
@@ -1568,7 +1665,8 @@ int32_t pg6_mw_bink_pause(Pg6HBink bink, int32_t pause) {
 void pg6_mw_bink_goto(Pg6HBink bink, uint32_t frame, int32_t) {
     auto& g = mw::bink_globals();
     std::lock_guard<std::mutex> lock(g.mutex);
-    if (!mw::is_live_bink_locked(g, bink)) {
+    mw::BinkEntry* entry = mw::find_bink_locked(g, bink);
+    if (entry == nullptr) {
         return;
     }
     if (frame < 1u) {
@@ -1578,13 +1676,13 @@ void pg6_mw_bink_goto(Pg6HBink bink, uint32_t frame, int32_t) {
     }
     bink->frame_num = frame;
     bink->finished = 0;
-    mw::restart_clock_locked(g, bink);
+    mw::restart_clock_locked(*entry, bink);
 }
 
 uint32_t pg6_mw_bink_get_key_frame(Pg6HBink bink, uint32_t frame, int32_t) {
     auto& g = mw::bink_globals();
     std::lock_guard<std::mutex> lock(g.mutex);
-    if (!mw::is_live_bink_locked(g, bink)) {
+    if (mw::find_bink_locked(g, bink) == nullptr) {
         return 1u;
     }
     if (frame < 1u) {
@@ -1603,7 +1701,7 @@ int32_t pg6_mw_bink_should_skip(Pg6HBink) {
 void pg6_mw_bink_set_will_loop(Pg6HBink bink, int32_t onoff) {
     auto& g = mw::bink_globals();
     std::lock_guard<std::mutex> lock(g.mutex);
-    if (!mw::is_live_bink_locked(g, bink)) {
+    if (mw::find_bink_locked(g, bink) == nullptr) {
         return;
     }
     bink->will_loop = (onoff != 0) ? 1 : 0;
@@ -1612,7 +1710,7 @@ void pg6_mw_bink_set_will_loop(Pg6HBink bink, int32_t onoff) {
 void pg6_mw_bink_set_volume(Pg6HBink bink, uint32_t, int32_t volume) {
     auto& g = mw::bink_globals();
     std::lock_guard<std::mutex> lock(g.mutex);
-    if (!mw::is_live_bink_locked(g, bink)) {
+    if (mw::find_bink_locked(g, bink) == nullptr) {
         return;
     }
     bink->volume = volume;
@@ -1624,7 +1722,7 @@ void pg6_mw_bink_get_frame_buffers_info(Pg6HBink bink, Pg6BinkFrameBuffers* set)
     }
     auto& g = mw::bink_globals();
     std::lock_guard<std::mutex> lock(g.mutex);
-    if (!mw::is_live_bink_locked(g, bink)) {
+    if (mw::find_bink_locked(g, bink) == nullptr) {
         *set = Pg6BinkFrameBuffers{};
         return;
     }
@@ -1637,7 +1735,7 @@ void pg6_mw_bink_register_frame_buffers(Pg6HBink bink, const Pg6BinkFrameBuffers
     }
     auto& g = mw::bink_globals();
     std::lock_guard<std::mutex> lock(g.mutex);
-    if (!mw::is_live_bink_locked(g, bink)) {
+    if (mw::find_bink_locked(g, bink) == nullptr) {
         return;
     }
     bink->frame_buffers = *set;
@@ -1768,7 +1866,7 @@ Pg6HResult pg6_mw_acp_hal_allocate_shape_contexts(void* contexts) {
         }
     }
     auto& g = mw::apu_globals();
-    std::lock_guard<std::mutex> lock(g.mutex);
+    std::unique_lock<std::shared_mutex> lock(g.mutex);
     playgta6::os::GuestHeap& heap = playgta6::os::default_guest_heap();
     const uint64_t prev_xma_contexts = g.xma_contexts;
     const uint32_t prev_xma_count = g.xma_context_count;
@@ -1816,7 +1914,7 @@ Pg6HResult pg6_mw_acp_hal_release_shape_contexts(void) {
     std::vector<uint64_t> to_free;
     {
         auto& g = mw::apu_globals();
-        std::lock_guard<std::mutex> lock(g.mutex);
+        std::unique_lock<std::shared_mutex> lock(g.mutex);
         to_free.swap(g.shape_context_arrays);
         g.xma_contexts = 0;
         g.xma_context_count = 0;
@@ -1836,7 +1934,7 @@ Pg6HResult pg6_mw_acp_hal_release_shape_contexts(void) {
 
 uint64_t pg6_mw_xma_contexts(uint32_t* count) {
     auto& g = mw::apu_globals();
-    std::lock_guard<std::mutex> lock(g.mutex);
+    std::shared_lock<std::shared_mutex> lock(g.mutex);
     if (count != nullptr) {
         *count = g.xma_context_count;
     }
@@ -1846,7 +1944,7 @@ uint64_t pg6_mw_xma_contexts(uint32_t* count) {
 Pg6XmaContextCensus pg6_mw_xma_context_census(void) {
     Pg6XmaContextCensus c;
     auto& g = mw::apu_globals();
-    std::lock_guard<std::mutex> lock(g.mutex);
+    std::shared_lock<std::shared_mutex> lock(g.mutex);
     if (g.xma_contexts == 0) {
         return c;
     }
@@ -1890,7 +1988,7 @@ Pg6XmaContextCensus pg6_mw_xma_context_census(void) {
 Pg6HResult pg6_mw_apu_create_heap(uint32_t cached_size_in_bytes,
                                   uint32_t non_cached_size_in_bytes) {
     auto& g = mw::apu_globals();
-    std::lock_guard<std::mutex> lock(g.mutex);
+    std::unique_lock<std::shared_mutex> lock(g.mutex);
     g.heap_created = true;
     g.cached_heap_size = cached_size_in_bytes;
     g.non_cached_heap_size = non_cached_size_in_bytes;
@@ -1917,7 +2015,7 @@ Pg6HResult pg6_mw_apu_alloc(void** virtual_address,
     }
 
     auto& g = mw::apu_globals();
-    std::lock_guard<std::mutex> lock(g.mutex);
+    std::unique_lock<std::shared_mutex> lock(g.mutex);
 
     // Prefer reusing a coalesced freed APU interval before advancing next_apu_addr.
     size_t free_idx = g.free_ranges.size();
@@ -2021,7 +2119,7 @@ Pg6HResult pg6_mw_apu_free(void* virtual_address) {
     }
     const uintptr_t query = reinterpret_cast<uintptr_t>(virtual_address);
     auto& g = mw::apu_globals();
-    std::lock_guard<std::mutex> lock(g.mutex);
+    std::unique_lock<std::shared_mutex> lock(g.mutex);
     auto host_it = std::lower_bound(
         g.blocks_by_host.begin(), g.blocks_by_host.end(), query,
         [](const mw::ApuHostEntry& e, uintptr_t s) { return e.host_start < s; });
@@ -2052,7 +2150,7 @@ int32_t pg6_mw_apu_is_virtual_address_valid(const void* virtual_address,
     }
     const uintptr_t query = reinterpret_cast<uintptr_t>(virtual_address);
     auto& g = mw::apu_globals();
-    std::lock_guard<std::mutex> lock(g.mutex);
+    std::shared_lock<std::shared_mutex> lock(g.mutex);
     auto it = std::upper_bound(
         g.blocks_by_host.begin(), g.blocks_by_host.end(), query,
         [](uintptr_t q, const mw::ApuHostEntry& e) { return q < e.host_start; });
@@ -2078,7 +2176,7 @@ void* pg6_mw_apu_map_apu_range(Pg6ApuAddress apu_address, size_t bytes) {
         return nullptr;
     }
     auto& g = mw::apu_globals();
-    std::lock_guard<std::mutex> lock(g.mutex);
+    std::shared_lock<std::shared_mutex> lock(g.mutex);
     auto it = std::upper_bound(
         g.blocks_by_apu.begin(), g.blocks_by_apu.end(), apu_address,
         [](Pg6ApuAddress q, const mw::ApuBlock& b) { return q < b.apu_addr; });
@@ -2099,7 +2197,7 @@ Pg6ApuAddress pg6_mw_apu_map_virtual_address(const void* virtual_address) {
     }
     const uintptr_t query = reinterpret_cast<uintptr_t>(virtual_address);
     auto& g = mw::apu_globals();
-    std::lock_guard<std::mutex> lock(g.mutex);
+    std::shared_lock<std::shared_mutex> lock(g.mutex);
     auto it = std::upper_bound(
         g.blocks_by_host.begin(), g.blocks_by_host.end(), query,
         [](uintptr_t q, const mw::ApuHostEntry& e) { return q < e.host_start; });
@@ -2118,7 +2216,7 @@ Pg6ApuAddress pg6_mw_apu_map_virtual_address(const void* virtual_address) {
 // 4. xapu.dll (5 symbols)
 // ---------------------------------------------------------------------------
 
-Pg6HResult pg6_mw_xapu_connect(const void* params, Pg6XApuHandle* handle) {
+Pg6HResult pg6_mw_xapu_connect(const void*, Pg6XApuHandle* handle) {
     if (handle == nullptr) {
         return gdk::E_INVALIDARG_HR;
     }
@@ -2154,15 +2252,7 @@ Pg6HResult pg6_mw_xapu_enqueue_command(Pg6XApuHandle handle,
     if (it == g.sessions.end()) {
         return gdk::E_INVALIDARG_HR;
     }
-    std::vector<uint8_t> result;
-    if (command_size > 0) {
-        const auto* bytes = static_cast<const uint8_t*>(command);
-        result.assign(bytes, bytes + command_size);
-    }
-    it->second->results.push_back(std::move(result));
-    while (it->second->results.size() > mw::kXApuMaxLoopbackResults) {
-        it->second->results.pop_front();
-    }
+    it->second->push(static_cast<const uint8_t*>(command), command_size);
     return gdk::S_OK_HR;
 }
 
@@ -2179,18 +2269,8 @@ Pg6HResult pg6_mw_xapu_dequeue_result(Pg6XApuHandle handle,
     if (it == g.sessions.end()) {
         return gdk::E_INVALIDARG_HR;
     }
-    if (it->second->results.empty()) {
+    if (!it->second->pop_into(result_buffer, result_buffer_size, bytes_written)) {
         return mw::kMwSFalseHResult;
-    }
-    const std::vector<uint8_t> front = std::move(it->second->results.front());
-    it->second->results.pop_front();
-    const uint32_t to_copy = static_cast<uint32_t>(
-        std::min<size_t>(front.size(), static_cast<size_t>(result_buffer_size)));
-    if (to_copy > 0 && result_buffer != nullptr) {
-        std::memcpy(result_buffer, front.data(), to_copy);
-    }
-    if (bytes_written != nullptr) {
-        *bytes_written = to_copy;
     }
     return gdk::S_OK_HR;
 }
@@ -2206,7 +2286,7 @@ Pg6HResult pg6_mw_xapu_get_result_count(Pg6XApuHandle handle, uint32_t* result_c
         *result_count = 0u;
         return gdk::E_INVALIDARG_HR;
     }
-    *result_count = static_cast<uint32_t>(it->second->results.size());
+    *result_count = static_cast<uint32_t>(it->second->count);
     return gdk::S_OK_HR;
 }
 

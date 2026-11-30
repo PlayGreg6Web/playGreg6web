@@ -44,6 +44,7 @@ import re
 import sys
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, BinaryIO, Mapping, Sequence
 
@@ -115,6 +116,9 @@ _POSIX_PATH_RE = re.compile(
 )
 _TILDE_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])~[A-Za-z0-9._-]*/[^\s\"'<>|,;()\[\]]*")
 _REPORT_MNEMONIC_RE = re.compile(r"^\s{2,}([A-Za-z][A-Za-z0-9./]+)\s+(\d+)\s*$")
+_PATH_SEP_RE = re.compile(r"[/\\]+")
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_NATURAL_SPLIT_RE = re.compile(r"(\d+)")
 
 
 class AuditError(ValueError):
@@ -144,7 +148,7 @@ def _current_usernames() -> list[str]:
         raw_home = os.environ.get(env_path_var, "").strip().rstrip("/\\")
         if not raw_home:
             continue
-        parts = [p for p in re.split(r"[/\\]+", raw_home) if p]
+        parts = [p for p in _PATH_SEP_RE.split(raw_home) if p]
         if len(parts) >= 2 and parts[-2].lower() in ("users", "home"):
             leaf = parts[-1].strip()
             if len(leaf) >= 3 and leaf not in names:
@@ -158,8 +162,24 @@ def _current_usernames() -> list[str]:
     return names
 
 
-def sanitize_text(raw: str | None) -> str:
-    """Strip host absolute paths (both `\\` and `/`) and active usernames."""
+@lru_cache(maxsize=32)
+def _compile_username_patterns_cached(
+    usernames: tuple[str, ...],
+) -> tuple[re.Pattern[str], ...]:
+    return tuple(
+        re.compile(rf"(?<![A-Za-z0-9_]){re.escape(username)}(?![A-Za-z0-9_])", re.IGNORECASE)
+        for username in usernames
+    )
+
+
+def _compile_username_patterns() -> tuple[re.Pattern[str], ...]:
+    return _compile_username_patterns_cached(tuple(_current_usernames()))
+
+
+def _sanitize_text_with_patterns(
+    raw: str | None,
+    username_patterns: Sequence[re.Pattern[str]],
+) -> str:
     if raw is None:
         return ""
     text = _FILE_URI_RE.sub("<path>", str(raw))
@@ -170,13 +190,16 @@ def sanitize_text(raw: str | None) -> str:
     sanitized = _MSYS_PATH_RE.sub("<path>", sanitized)
     sanitized = _POSIX_PATH_RE.sub("<path>", sanitized)
     sanitized = _TILDE_HOME_RE.sub("<path>", sanitized)
-    for username in _current_usernames():
-        pattern = re.compile(
-            rf"(?<![A-Za-z0-9_]){re.escape(username)}(?![A-Za-z0-9_])",
-            re.IGNORECASE,
-        )
+    for pattern in username_patterns:
         sanitized = pattern.sub("<user>", sanitized)
     return sanitized
+
+
+def sanitize_text(raw: str | None) -> str:
+    """Strip host absolute paths (both `\\` and `/`) and active usernames."""
+    if raw is None:
+        return ""
+    return _sanitize_text_with_patterns(raw, _compile_username_patterns())
 
 
 def _is_user_home_leaf(parts: Sequence[str]) -> bool:
@@ -192,8 +215,10 @@ def _is_user_home_leaf(parts: Sequence[str]) -> bool:
     return len(first) == 2 and first[1] == ":" and first[0].isalpha()
 
 
-def basename_label(source: str | Path | None) -> str:
-    """Basename-only label; splits on both `/` and `\\` regardless of host OS."""
+def _basename_label_with_patterns(
+    source: str | Path | None,
+    username_patterns: Sequence[re.Pattern[str]],
+) -> str:
     if source is None:
         return "<unknown>"
     raw = str(source).strip()
@@ -202,32 +227,51 @@ def basename_label(source: str | Path | None) -> str:
     stripped = raw.rstrip("/\\")
     if not stripped:
         return "<unknown>"
-    parts = re.split(r"[/\\]+", stripped)
+    parts = _PATH_SEP_RE.split(stripped)
     base = parts[-1]
     if not base or (len(base) == 2 and base[1] == ":"):
         return "<unknown>"
     if _is_user_home_leaf(parts):
         return "<user>"
-    return sanitize_text(base)
+    return _sanitize_text_with_patterns(base, username_patterns)
 
 
-def sanitize_value(value: Any) -> Any:
-    """Recursively sanitize strings; drop raw bytes and host Path objects from reports."""
+def basename_label(source: str | Path | None) -> str:
+    """Basename-only label; splits on both `/` and `\\` regardless of host OS."""
+    if source is None:
+        return "<unknown>"
+    return _basename_label_with_patterns(source, _compile_username_patterns())
+
+
+def _sanitize_value_with_patterns(
+    value: Any,
+    username_patterns: Sequence[re.Pattern[str]],
+) -> Any:
     if isinstance(value, bytes):
         return f"<bytes:{len(value)}>"
     if isinstance(value, bytearray):
         return f"<bytes:{len(value)}>"
     if isinstance(value, os.PathLike):
-        return basename_label(os.fspath(value))
+        return _basename_label_with_patterns(os.fspath(value), username_patterns)
     if isinstance(value, str):
-        return sanitize_text(value)
+        return _sanitize_text_with_patterns(value, username_patterns)
     if isinstance(value, Mapping):
-        return {sanitize_text(str(k)): sanitize_value(v) for k, v in value.items()}
+        return {
+            _sanitize_text_with_patterns(str(k), username_patterns): _sanitize_value_with_patterns(
+                v, username_patterns
+            )
+            for k, v in value.items()
+        }
     if isinstance(value, list):
-        return [sanitize_value(v) for v in value]
+        return [_sanitize_value_with_patterns(v, username_patterns) for v in value]
     if isinstance(value, tuple):
-        return [sanitize_value(v) for v in value]
+        return [_sanitize_value_with_patterns(v, username_patterns) for v in value]
     return value
+
+
+def sanitize_value(value: Any) -> Any:
+    """Recursively sanitize strings; drop raw bytes and host Path objects from reports."""
+    return _sanitize_value_with_patterns(value, _compile_username_patterns())
 
 
 # ---------------------------------------------------------------------------
@@ -395,39 +439,45 @@ def _read_json_file(path: Path) -> Any:
 
 def _iter_json_files_in_dir(directory: Path) -> list[Path]:
     found: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            found.append(p)
+
+    child_dirs: list[Path] = []
+    try:
+        child_dirs = [child for child in sorted(directory.iterdir()) if child.is_dir()]
+    except OSError:
+        child_dirs = []
+
     direct = directory / MANIFEST_FILE
     if direct.is_file():
-        found.append(direct)
+        _add(direct)
     else:
-        try:
-            for child in sorted(directory.iterdir()):
-                if child.is_dir() and (child / MANIFEST_FILE).is_file():
-                    found.append(child / MANIFEST_FILE)
-        except OSError:
-            pass
+        for child in child_dirs:
+            cand = child / MANIFEST_FILE
+            if cand.is_file():
+                _add(cand)
+
     for name in DISCOVER_JSON_NAMES:
         candidate = directory / name
         if candidate.is_file():
-            found.append(candidate)
-        try:
-            for child in sorted(directory.iterdir()):
-                nested = child / name
-                if child.is_dir() and nested.is_file() and nested not in found:
-                    found.append(nested)
-        except OSError:
-            pass
-    # Deduplicate while preserving order.
-    unique: list[Path] = []
-    seen: set[str] = set()
-    for path in found:
-        key = str(path)
-        if key not in seen:
-            seen.add(key)
-            unique.append(path)
-    return unique
+            _add(candidate)
+        for child in child_dirs:
+            nested = child / name
+            if nested.is_file():
+                _add(nested)
+    return found
 
 
-def load_inputs(path: str | Path) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str, str | None]:
+def load_inputs(
+    path: str | Path,
+    *,
+    _preloaded_file_doc: tuple[Path, dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str, str | None]:
     """Load a build-manifest and/or discover JSON from a file or directory.
 
     Returns `(manifest, discover, source_label, report_text)`.
@@ -460,16 +510,19 @@ def load_inputs(path: str | Path) -> tuple[dict[str, Any] | None, dict[str, Any]
         labels.append(basename_label(target))
     elif target.is_file():
         files = [target]
+        seen_files: set[Path] = {target}
         labels.append(basename_label(target))
         sibling_dir = target.parent
         if target.name != MANIFEST_FILE:
             sibling_manifest = sibling_dir / MANIFEST_FILE
-            if sibling_manifest.is_file() and sibling_manifest != target:
+            if sibling_manifest.is_file() and sibling_manifest not in seen_files:
                 files.append(sibling_manifest)
+                seen_files.add(sibling_manifest)
         for name in DISCOVER_JSON_NAMES:
             sibling = sibling_dir / name
-            if sibling.is_file() and sibling not in files:
+            if sibling.is_file() and sibling not in seen_files:
                 files.append(sibling)
+                seen_files.add(sibling)
         report_path = sibling_dir / REPORT_FILE
         if report_path.is_file():
             try:
@@ -479,8 +532,14 @@ def load_inputs(path: str | Path) -> tuple[dict[str, Any] | None, dict[str, Any]
     else:
         raise AuditError(f"input not found: {basename_label(path)}")
 
+    preloaded_path, preloaded_doc = (
+        _preloaded_file_doc if _preloaded_file_doc is not None else (None, None)
+    )
     for file_path in files:
-        doc = _read_json_file(file_path)
+        if preloaded_path is not None and file_path == preloaded_path:
+            doc: Any = preloaded_doc
+        else:
+            doc = _read_json_file(file_path)
         if _looks_like_bytes(doc):
             continue
         if not isinstance(doc, dict):
@@ -532,7 +591,7 @@ def _safe_resolve_under(base_dir: Path, raw_rel: Any) -> Path | None:
     cleaned = raw_rel.strip().replace("\\", "/")
     if not cleaned:
         return None
-    if cleaned.startswith("/") or re.match(r"^[A-Za-z]:", cleaned):
+    if cleaned.startswith("/") or _DRIVE_PREFIX_RE.match(cleaned):
         return None
     parts = [part for part in cleaned.split("/") if part]
     if not parts or any(part == ".." for part in parts):
@@ -582,7 +641,7 @@ def _load_module_artifacts(base_dir: Path, entry: Mapping[str, Any]) -> ModuleAr
         mod_name = entry.get("module")
         if isinstance(mod_name, str) and mod_name.strip():
             cleaned = mod_name.strip().replace("\\", "/")
-            if not cleaned.startswith("/") and not re.match(r"^[A-Za-z]:", cleaned) and ".." not in cleaned.split("/"):
+            if not cleaned.startswith("/") and not _DRIVE_PREFIX_RE.match(cleaned) and ".." not in cleaned.split("/"):
                 try:
                     root = base_dir.resolve()
                     cand_dir = (root / cleaned).resolve()
@@ -756,7 +815,9 @@ def load_audit_inputs(path: str | Path) -> AuditInputs:
                 guest_manifest=doc,
             )
 
-        manifest, discover, source, report_text = load_inputs(target)
+        manifest, discover, source, report_text = load_inputs(
+            target, _preloaded_file_doc=(target, doc)
+        )
         return AuditInputs(
             source=source,
             manifest=manifest,
@@ -796,16 +857,20 @@ def parse_report_mnemonics(report_text: str | None) -> dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
-def _name_matches_target(name: str, target: str) -> bool:
-    left = name.strip()
-    right = target.strip()
-    if not left or not right:
+def _name_matches_target_lower(name: str, target_lower: str, bang_suffix: str) -> bool:
+    left = name.strip().lower()
+    if not left or not target_lower:
         return False
-    if left.lower() == right.lower():
+    if left == target_lower or left.endswith(bang_suffix):
         return True
-    if left.lower().endswith("!" + right.lower()):
-        return True
-    return right.lower() in left.lower().split("::")[-1].lower()
+    return target_lower in left.rsplit("::", 1)[-1]
+
+
+def _name_matches_target(name: str, target: str) -> bool:
+    target_lower = target.strip().lower()
+    if not target_lower:
+        return False
+    return _name_matches_target_lower(name, target_lower, "!" + target_lower)
 
 
 class FunctionNode:
@@ -815,6 +880,8 @@ class FunctionNode:
         "instructions",
         "callees",
         "named_callees",
+        "_callee_set",
+        "_named_callee_set",
         "indirect_calls",
         "unsupported",
         "lifted",
@@ -827,25 +894,40 @@ class FunctionNode:
         self.instructions = 0
         self.callees: list[str] = []
         self.named_callees: list[str] = []
+        self._callee_set: set[str] = set()
+        self._named_callee_set: set[str] = set()
         self.indirect_calls = 0
         self.unsupported: dict[str, int] = {}
         self.lifted = True
         self.name: str | None = None
 
 
-def _add_callee(node: FunctionNode, raw: Any) -> None:
+def _add_callee(
+    node: FunctionNode,
+    raw: Any,
+    *,
+    _username_patterns: Sequence[re.Pattern[str]] | None = None,
+) -> None:
     if raw is None:
         return
     va = parse_va(raw)
     if va is not None:
-        label = format_va(va)
-        if label not in node.callees:
+        label = f"0x{va:x}"
+        if label not in node._callee_set:
+            node._callee_set.add(label)
             node.callees.append(label)
         return
-    if isinstance(raw, str) and raw.strip():
-        name = sanitize_text(raw.strip())
-        if name not in node.named_callees:
-            node.named_callees.append(name)
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped:
+            name = (
+                _sanitize_text_with_patterns(stripped, _username_patterns)
+                if _username_patterns is not None
+                else sanitize_text(stripped)
+            )
+            if name not in node._named_callee_set:
+                node._named_callee_set.add(name)
+                node.named_callees.append(name)
 
 
 def _parse_unsupported(raw: Any) -> dict[str, int]:
@@ -872,6 +954,7 @@ def ingest_discover_functions(discover: Mapping[str, Any] | None) -> dict[str, F
     nodes: dict[str, FunctionNode] = {}
     if not discover:
         return nodes
+    username_patterns = _compile_username_patterns()
     for item in discover.get("functions") or []:
         if not isinstance(item, Mapping):
             continue
@@ -879,22 +962,25 @@ def ingest_discover_functions(discover: Mapping[str, Any] | None) -> dict[str, F
         va = parse_va(entry_raw)
         if va is None:
             continue
-        entry = format_va(va)
-        node = nodes.get(entry) or FunctionNode(entry)
+        entry = f"0x{va:x}"
+        node = nodes.get(entry)
+        if node is None:
+            node = FunctionNode(entry)
+            nodes[entry] = node
         node.blocks = as_int(item.get("blocks"), node.blocks)
         node.instructions = as_int(item.get("instructions"), node.instructions)
         node.indirect_calls = as_int(item.get("indirect_calls"), node.indirect_calls)
         if item.get("name"):
-            node.name = sanitize_text(str(item["name"]))
+            node.name = _sanitize_text_with_patterns(str(item["name"]), username_patterns)
         for field in ("callees", "tail_calls", "calls"):
-            values = item.get(field) or []
-            if isinstance(values, list):
+            values = item.get(field)
+            if isinstance(values, list) and values:
                 for callee in values:
-                    _add_callee(node, callee)
-        imports = item.get("imports") or item.get("import_callees") or []
-        if isinstance(imports, list):
+                    _add_callee(node, callee, _username_patterns=username_patterns)
+        imports = item.get("imports") or item.get("import_callees")
+        if isinstance(imports, list) and imports:
             for imported in imports:
-                _add_callee(node, imported)
+                _add_callee(node, imported, _username_patterns=username_patterns)
         unsupported = _parse_unsupported(
             item.get("unsupported_mnemonics")
             or item.get("unsupported_by_mnemonic")
@@ -906,7 +992,6 @@ def ingest_discover_functions(discover: Mapping[str, Any] | None) -> dict[str, F
             node.lifted = bool(item["lifted"])
         elif node.unsupported:
             node.lifted = False
-        nodes[entry] = node
     return nodes
 
 
@@ -915,13 +1000,15 @@ def ingest_tls_and_roots(
     discover: Mapping[str, Any] | None,
 ) -> list[str]:
     roots: list[str] = []
+    seen_roots: set[str] = set()
 
     def push(raw: Any) -> None:
         va = parse_va(raw)
         if va is None:
             return
-        label = format_va(va)
-        if label not in roots:
+        label = f"0x{va:x}"
+        if label not in seen_roots:
+            seen_roots.add(label)
             roots.append(label)
 
     if manifest:
@@ -1115,26 +1202,22 @@ def _jump_tables(
     }
 
 
-def boot_bfs(
+def _boot_bfs_parents(
     nodes: Mapping[str, FunctionNode],
     roots: Sequence[str],
     boot_depth: int | None,
-) -> tuple[list[str], dict[str, list[str]], int]:
-    """BFS over direct/tail callees. `boot_depth` is max edge distance from a root."""
+) -> tuple[list[str], dict[str, str | None], int]:
+    """O(V + E) BFS storing parent pointers only (no O(V * D) path list copies)."""
     reachable: list[str] = []
     parents: dict[str, str | None] = {}
-    paths: dict[str, list[str]] = {}
     indirect = 0
     queue: deque[tuple[str, int]] = deque()
-    seen: set[str] = set()
 
     for root in roots:
-        if root in seen:
+        if root in parents:
             continue
-        seen.add(root)
-        queue.append((root, 0))
         parents[root] = None
-        paths[root] = [root]
+        queue.append((root, 0))
 
     while queue:
         current, depth = queue.popleft()
@@ -1145,22 +1228,86 @@ def boot_bfs(
         indirect += node.indirect_calls
         if boot_depth is not None and depth >= boot_depth:
             continue
+        next_depth = depth + 1
         for callee in node.callees:
-            if callee in seen:
-                continue
-            seen.add(callee)
-            parents[callee] = current
-            paths[callee] = paths[current] + [callee]
-            queue.append((callee, depth + 1))
+            if callee not in parents:
+                parents[callee] = current
+                queue.append((callee, next_depth))
         for name in node.named_callees:
-            if name in seen:
-                continue
-            seen.add(name)
-            parents[name] = current
-            paths[name] = paths[current] + [name]
-            queue.append((name, depth + 1))
+            if name not in parents:
+                parents[name] = current
+                queue.append((name, next_depth))
 
+    return reachable, parents, indirect
+
+
+def _reconstruct_path(parents: Mapping[str, str | None], target: str) -> list[str]:
+    path: list[str] = []
+    cursor: str | None = target
+    while cursor is not None:
+        path.append(cursor)
+        cursor = parents.get(cursor)
+    path.reverse()
+    return path
+
+
+def boot_bfs(
+    nodes: Mapping[str, FunctionNode],
+    roots: Sequence[str],
+    boot_depth: int | None,
+) -> tuple[list[str], dict[str, list[str]], int]:
+    """BFS over direct/tail callees. `boot_depth` is max edge distance from a root."""
+    reachable, parents, indirect = _boot_bfs_parents(nodes, roots, boot_depth)
+    paths: dict[str, list[str]] = {}
+    for entry in reachable:
+        parent = parents[entry]
+        paths[entry] = [entry] if parent is None else paths[parent] + [entry]
     return reachable, paths, indirect
+
+
+def _shortest_boot_targets_from_parents(
+    nodes: Mapping[str, FunctionNode],
+    parents: Mapping[str, str | None],
+) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for target in BOOT_TARGETS:
+        target_lower = target.strip().lower()
+        bang_suffix = "!" + target_lower
+        match: str | None = None
+        if target in parents:
+            match = target
+        else:
+            for key in parents:
+                if _name_matches_target_lower(key, target_lower, bang_suffix):
+                    match = key
+                    break
+            if match is None:
+                for node in nodes.values():
+                    if node.entry not in parents:
+                        continue
+                    for name in node.named_callees:
+                        if _name_matches_target_lower(name, target_lower, bang_suffix):
+                            path = _reconstruct_path(parents, node.entry)
+                            path.append(name)
+                            result[target] = {
+                                "reachable": True,
+                                "via": name,
+                                "shortest_path": path,
+                            }
+                            break
+                    if target in result:
+                        break
+                if target in result:
+                    continue
+        if match is not None and match in parents:
+            result[target] = {
+                "reachable": True,
+                "via": match,
+                "shortest_path": _reconstruct_path(parents, match),
+            }
+        else:
+            result[target] = {"reachable": False, "via": None, "shortest_path": []}
+    return result
 
 
 def _shortest_boot_targets(
@@ -1168,21 +1315,23 @@ def _shortest_boot_targets(
     paths: Mapping[str, list[str]],
 ) -> dict[str, Any]:
     result: dict[str, Any] = {}
-    named_nodes = list(paths.keys())
     for target in BOOT_TARGETS:
+        target_lower = target.strip().lower()
+        bang_suffix = "!" + target_lower
         match: str | None = None
         if target in paths:
             match = target
         else:
-            for key in named_nodes:
-                if _name_matches_target(key, target):
+            for key in paths:
+                if _name_matches_target_lower(key, target_lower, bang_suffix):
                     match = key
                     break
             if match is None:
                 for node in nodes.values():
+                    if node.entry not in paths:
+                        continue
                     for name in node.named_callees:
-                        if _name_matches_target(name, target) and node.entry in paths:
-                            match = name
+                        if _name_matches_target_lower(name, target_lower, bang_suffix):
                             path = list(paths[node.entry]) + [name]
                             result[target] = {
                                 "reachable": True,
@@ -1307,6 +1456,7 @@ def _recommendations(
 
 def _unresolved_import_names(manifest: Mapping[str, Any] | None) -> list[str]:
     names: list[str] = []
+    seen: set[str] = set()
     if not manifest:
         return names
     refinements = manifest.get("refinements") or {}
@@ -1315,19 +1465,23 @@ def _unresolved_import_names(manifest: Mapping[str, Any] | None) -> list[str]:
     slots = refinements.get("import_slots") or {}
     if not isinstance(slots, Mapping):
         return names
+    username_patterns = _compile_username_patterns()
     for item in slots.get("referenced_unresolved") or []:
         if isinstance(item, Mapping):
-            imported = sanitize_text(str(item.get("import") or "").strip())
+            imported = _sanitize_text_with_patterns(
+                str(item.get("import") or "").strip(), username_patterns
+            )
             raw_dll = str(item.get("dll") or "").strip()
-            dll = basename_label(raw_dll) if raw_dll else ""
+            dll = _basename_label_with_patterns(raw_dll, username_patterns) if raw_dll else ""
             if dll == "<unknown>":
                 dll = ""
             if imported and dll:
                 label = f"{dll}!{imported}"
             else:
                 label = imported or dll
-            if label and label not in names:
-                names.append(sanitize_text(label))
+            if label and label not in seen:
+                seen.add(label)
+                names.append(_sanitize_text_with_patterns(label, username_patterns))
     return names
 
 
@@ -1448,12 +1602,14 @@ def _summarize_wasm_footprint(
     split_modules = as_int(_pick(guest_manifest, "splitModules", "split_modules"), 0)
 
     guest_dll_modules: list[str] = []
+    seen_guest_dlls: set[str] = set()
     raw_guest_dlls = _pick(guest_manifest, "guest_dll_modules", "guestDllModules") or []
     if isinstance(raw_guest_dlls, list):
         for item in raw_guest_dlls:
             if isinstance(item, str) and item.strip():
                 label = basename_label(item)
-                if label != "<unknown>" and label not in guest_dll_modules:
+                if label != "<unknown>" and label not in seen_guest_dlls:
+                    seen_guest_dlls.add(label)
                     guest_dll_modules.append(label)
 
     side_modules: list[dict[str, Any]] = []
@@ -1798,7 +1954,7 @@ def _audit_single_module_core(
     if not roots and nodes:
         roots = list(nodes.keys())[:1]
 
-    reachable, paths, boot_indirect = boot_bfs(nodes, roots, boot_depth)
+    reachable, parents, boot_indirect = _boot_bfs_parents(nodes, roots, boot_depth)
     boot_nodes = [nodes[e] for e in reachable if e in nodes]
     if boot_nodes:
         boot_unlifted = sum(1 for n in boot_nodes if not n.lifted)
@@ -1820,7 +1976,7 @@ def _audit_single_module_core(
             boot_mnem_counts[mnemonic] = boot_mnem_counts.get(mnemonic, 0) + count
             boot_mnem_funcs[mnemonic].add(node.entry)
 
-    boot_targets = _shortest_boot_targets(nodes, paths)
+    boot_targets = _shortest_boot_targets_from_parents(nodes, parents)
     boot = {
         "roots": roots,
         "boot_depth": boot_depth,
@@ -1850,7 +2006,7 @@ def _audit_single_module_core(
         if raw_module:
             module = (
                 basename_label(raw_module)
-                if ("/" in raw_module or "\\" in raw_module or re.match(r"^[A-Za-z]:", raw_module))
+                if ("/" in raw_module or "\\" in raw_module or _DRIVE_PREFIX_RE.match(raw_module))
                 else sanitize_text(raw_module)
             )
 
@@ -1883,9 +2039,12 @@ def _audit_program_inputs(
     # and collect program-wide unresolved import breakdown.
     program_imports = program_manifest.get("imports") or []
     unresolved_by_importer: dict[str, list[str]] = defaultdict(list)
+    unresolved_by_importer_seen: dict[str, set[str]] = defaultdict(set)
     unresolved_by_dll_map: dict[str, list[str]] = defaultdict(list)
+    unresolved_by_dll_seen: dict[str, set[str]] = defaultdict(set)
     unresolved_by_dll_counts: dict[str, int] = defaultdict(int)
     program_unresolved_labels: list[str] = []
+    program_unresolved_seen: set[str] = set()
     program_import_entries_unresolved = 0
     unresolved_recorded = 0
     unresolved_unrecorded = 0
@@ -1905,20 +2064,26 @@ def _audit_program_inputs(
         dll_label = basename_label(item.get("dll")) if item.get("dll") else "<unknown>"
         unresolved_by_dll_counts[dll_label] += 1
         if label:
-            if label not in program_unresolved_labels:
+            if label not in program_unresolved_seen:
+                program_unresolved_seen.add(label)
                 program_unresolved_labels.append(label)
-            if label not in unresolved_by_dll_map[dll_label]:
+            dll_seen = unresolved_by_dll_seen[dll_label]
+            if label not in dll_seen:
+                dll_seen.add(label)
                 unresolved_by_dll_map[dll_label].append(label)
             importer_raw = item.get("importer")
             if isinstance(importer_raw, str) and importer_raw.strip():
                 imp_key = basename_label(importer_raw).lower()
-                if label not in unresolved_by_importer[imp_key]:
+                imp_seen = unresolved_by_importer_seen[imp_key]
+                if label not in imp_seen:
+                    imp_seen.add(label)
                     unresolved_by_importer[imp_key].append(label)
 
     # Aggregate across every module listed in program-manifest.json.
     module_rows: list[dict[str, Any]] = []
     all_nodes: dict[str, FunctionNode] = {}
     all_roots: list[str] = []
+    seen_all_roots: set[str] = set()
     all_shard_sizes: list[int] = []
     total_discovered_fns = 0
     total_lifted_fns = 0
@@ -1945,13 +2110,15 @@ def _audit_program_inputs(
     exe_count = 0
     guest_dll_count = 0
     guest_dlls: list[str] = []
+    seen_guest_dlls: set[str] = set()
 
     def push_root(raw: Any) -> None:
         va = parse_va(raw)
         if va is None:
             return
-        label = format_va(va)
-        if label not in all_roots:
+        label = f"0x{va:x}"
+        if label not in seen_all_roots:
+            seen_all_roots.add(label)
             all_roots.append(label)
 
     for artifact in inputs.module_artifacts:
@@ -1966,7 +2133,7 @@ def _audit_program_inputs(
         if raw_mod_name:
             mod_name = (
                 basename_label(raw_mod_name)
-                if ("/" in raw_mod_name or "\\" in raw_mod_name or re.match(r"^[A-Za-z]:", raw_mod_name))
+                if ("/" in raw_mod_name or "\\" in raw_mod_name or _DRIVE_PREFIX_RE.match(raw_mod_name))
                 else sanitize_text(raw_mod_name)
             )
         else:
@@ -1983,7 +2150,8 @@ def _audit_program_inputs(
                 exe_module_name = mod_name
         else:
             guest_dll_count += 1
-            if dll_name not in guest_dlls:
+            if dll_name not in seen_guest_dlls:
+                seen_guest_dlls.add(dll_name)
                 guest_dlls.append(dll_name)
 
         # Roots from program entry + TLS callbacks + per-module manifest/discover.
@@ -2119,19 +2287,23 @@ def _audit_program_inputs(
 
         # Match per-module unresolved labels from program imports[] + build-manifest referenced_unresolved.
         mod_unresolved_labels: list[str] = []
+        mod_unresolved_seen: set[str] = set()
         for key_cand in (
             dll_name.lower(),
             basename_label(entry.get("file")).lower(),
             mod_name.lower(),
         ):
             for lbl in unresolved_by_importer.get(key_cand, ()):
-                if lbl not in mod_unresolved_labels:
+                if lbl not in mod_unresolved_seen:
+                    mod_unresolved_seen.add(lbl)
                     mod_unresolved_labels.append(lbl)
         bm_ref_unresolved = _unresolved_import_names(mod_manifest)
         for lbl in bm_ref_unresolved:
-            if lbl not in mod_unresolved_labels:
+            if lbl not in mod_unresolved_seen:
+                mod_unresolved_seen.add(lbl)
                 mod_unresolved_labels.append(lbl)
-            if lbl not in program_unresolved_labels:
+            if lbl not in program_unresolved_seen:
+                program_unresolved_seen.add(lbl)
                 program_unresolved_labels.append(lbl)
 
         imp_host_unresolved = max(imp_host_unresolved, len(mod_unresolved_labels))
@@ -2218,7 +2390,9 @@ def _audit_program_inputs(
         for lbl in program_unresolved_labels:
             dll_part = lbl.split("!", 1)[0] if "!" in lbl else "<unknown>"
             unresolved_by_dll_counts[dll_part] += 1
-            if lbl not in unresolved_by_dll_map[dll_part]:
+            dll_seen = unresolved_by_dll_seen[dll_part]
+            if lbl not in dll_seen:
+                dll_seen.add(lbl)
                 unresolved_by_dll_map[dll_part].append(lbl)
 
     unresolved_by_dll = [
@@ -2300,7 +2474,7 @@ def _audit_program_inputs(
 
     if not all_roots and all_nodes:
         all_roots = list(all_nodes.keys())[:1]
-    reachable, paths, boot_indirect = boot_bfs(all_nodes, all_roots, boot_depth)
+    reachable, parents, boot_indirect = _boot_bfs_parents(all_nodes, all_roots, boot_depth)
     boot_nodes = [all_nodes[e] for e in reachable if e in all_nodes]
     if boot_nodes:
         boot_unlifted = sum(1 for n in boot_nodes if not n.lifted)
@@ -2318,7 +2492,7 @@ def _audit_program_inputs(
             boot_mnem_counts[mnemonic] = boot_mnem_counts.get(mnemonic, 0) + count
             boot_mnem_funcs[mnemonic].add(node.entry)
 
-    boot_targets = _shortest_boot_targets(all_nodes, paths)
+    boot_targets = _shortest_boot_targets_from_parents(all_nodes, parents)
     boot = {
         "roots": all_roots,
         "boot_depth": boot_depth,
@@ -2419,7 +2593,7 @@ def _audit_program_inputs(
         "wasm_footprint": wasm_footprint,
         "recommendations": recs,
     }
-    return sanitize_value(report)
+    return report
 
 
 def _program_summary_from_guest_manifest(
@@ -2607,6 +2781,23 @@ def _read_uleb128_u32(fh: BinaryIO, pos: int, end: int) -> tuple[int, int]:
     raise _WasmBinaryError("overlong ULEB128 u32")
 
 
+def _read_uleb128_u32_mem(buf: bytes | memoryview, pos: int, end: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    for idx in range(5):
+        if pos >= end:
+            raise _WasmBinaryError("unexpected EOF in Wasm binary")
+        byte = buf[pos]
+        pos += 1
+        if idx == 4 and ((byte & 0x80) != 0 or (byte & 0xF0) != 0):
+            raise _WasmBinaryError("invalid ULEB128 u32")
+        result |= (byte & 0x7F) << shift
+        if (byte & 0x80) == 0:
+            return result, pos
+        shift += 7
+    raise _WasmBinaryError("overlong ULEB128 u32")
+
+
 def inspect_wasm_header(path: Path) -> bool:
     """Return True iff `path` begins with valid WebAssembly 1.0 magic + version."""
     try:
@@ -2675,27 +2866,33 @@ def inspect_wasm_exports(path: Path) -> dict[str, Any]:
                     if has_export_section:
                         raise _WasmBinaryError("duplicate Wasm export section")
                     has_export_section = True
-                    export_count, pos = _read_uleb128_u32(fh, pos, sec_end)
+                    sec_bytes, pos = _read_exact(fh, sec_size, pos, file_size)
+                    sec_pos = 0
+                    export_count, sec_pos = _read_uleb128_u32_mem(sec_bytes, sec_pos, sec_size)
                     for _ in range(export_count):
-                        name_len, pos = _read_uleb128_u32(fh, pos, sec_end)
-                        raw_name, pos = _read_exact(fh, name_len, pos, sec_end)
+                        name_len, sec_pos = _read_uleb128_u32_mem(sec_bytes, sec_pos, sec_size)
+                        name_end = sec_pos + name_len
+                        if name_end > sec_size:
+                            raise _WasmBinaryError("unexpected EOF in Wasm binary")
                         try:
-                            name = raw_name.decode("utf-8")
+                            name = sec_bytes[sec_pos:name_end].decode("utf-8")
                         except UnicodeDecodeError as exc:
                             raise _WasmBinaryError("invalid UTF-8 export name") from exc
-                        kind_bytes, pos = _read_exact(fh, 1, pos, sec_end)
-                        kind_code = kind_bytes[0]
+                        sec_pos = name_end
+                        if sec_pos >= sec_size:
+                            raise _WasmBinaryError("unexpected EOF in Wasm binary")
+                        kind_code = sec_bytes[sec_pos]
+                        sec_pos += 1
                         if kind_code not in WASM_EXPORT_KINDS:
                             raise _WasmBinaryError("unknown Wasm export kind")
-                        _index, pos = _read_uleb128_u32(fh, pos, sec_end)
+                        _index, sec_pos = _read_uleb128_u32_mem(sec_bytes, sec_pos, sec_size)
                         total_exports += 1
-                        kind_name = WASM_EXPORT_KINDS[kind_code]
-                        if kind_name == "func":
+                        if kind_code == 0x00:
                             func_exports += 1
                             func_export_names.add(name)
-                        elif kind_name == "memory":
+                        elif kind_code == 0x02:
                             memory_exported = True
-                    if pos != sec_end:
+                    if sec_pos != sec_size:
                         raise _WasmBinaryError("trailing bytes in Wasm export section")
                 else:
                     pos = sec_end
@@ -2728,7 +2925,7 @@ def inspect_wasm_exports(path: Path) -> dict[str, Any]:
 
 
 def _natural_part_sort_key(name: str) -> tuple[Any, ...]:
-    parts = re.split(r"(\d+)", name.lower())
+    parts = _NATURAL_SPLIT_RE.split(name.lower())
     return tuple(int(part) if part.isdigit() else part for part in parts)
 
 
@@ -2751,7 +2948,7 @@ def _validate_manifest_relpath(raw: Any) -> tuple[str, ...] | None:
         return None
     if _ENCODED_TRAVERSAL_RE.search(cleaned):
         return None
-    if cleaned.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:", cleaned):
+    if cleaned.startswith(("/", "\\")) or _DRIVE_PREFIX_RE.match(cleaned):
         return None
     if _SCHEME_PREFIX_RE.match(cleaned):
         return None
@@ -2762,10 +2959,15 @@ def _validate_manifest_relpath(raw: Any) -> tuple[str, ...] | None:
     return tuple(segments)
 
 
-def _resolve_manifest_artifact(base_dirs: Sequence[Path], segments: tuple[str, ...]) -> Path | None:
+def _resolve_manifest_artifact(
+    base_dirs: Sequence[Path],
+    segments: tuple[str, ...],
+    *,
+    already_resolved: bool = False,
+) -> Path | None:
     for base in base_dirs:
         try:
-            root = base.resolve()
+            root = base if already_resolved else base.resolve()
             candidate = (root / Path(*segments)).resolve()
             if candidate.is_relative_to(root) and candidate.is_file():
                 return candidate
@@ -2954,9 +3156,13 @@ def _audit_boot_manifest_consistency(
     ):
         manifest_kind = "guest_manifest"
 
-    base_dirs: list[Path] = [dist_dir]
-    if manifest_path.parent.resolve() != dist_resolved:
-        base_dirs.append(manifest_path.parent)
+    resolved_dist_dirs: tuple[Path, ...] = (dist_resolved,)
+    manifest_parent_resolved = manifest_path.parent.resolve()
+    base_dirs: tuple[Path, ...] = (
+        resolved_dist_dirs
+        if manifest_parent_resolved == dist_resolved
+        else (dist_resolved, manifest_parent_resolved)
+    )
 
     unsafe_entry_count = 0
     missing_keys: set[str] = set()
@@ -2967,7 +3173,7 @@ def _audit_boot_manifest_consistency(
         raw_rel: Any,
         *,
         expected_bytes: int | None = None,
-        search_dirs: Sequence[Path] = (dist_dir,),
+        search_dirs: Sequence[Path] = resolved_dist_dirs,
     ) -> tuple[str | None, int | None]:
         nonlocal unsafe_entry_count
         segs = _validate_manifest_relpath(raw_rel)
@@ -2976,7 +3182,7 @@ def _audit_boot_manifest_consistency(
             return None, None
         key = "/".join(segs).lower()
         checked_keys.add(key)
-        resolved = _resolve_manifest_artifact(search_dirs, segs)
+        resolved = _resolve_manifest_artifact(search_dirs, segs, already_resolved=True)
         if resolved is None:
             missing_keys.add(key)
             return key, None
@@ -2993,13 +3199,13 @@ def _audit_boot_manifest_consistency(
     runtime_wasm_matches: bool | None = None
     raw_runtime_wasm = _pick(doc, "runtimeWasm", "runtime_wasm")
     if raw_runtime_wasm is not None:
-        key, actual = _check_artifact(raw_runtime_wasm, search_dirs=(dist_dir,))
+        key, actual = _check_artifact(raw_runtime_wasm, search_dirs=resolved_dist_dirs)
         runtime_wasm_matches = bool(key is not None and actual is not None and runtime_wasm_present)
 
     runtime_js_matches: bool | None = None
     raw_runtime_js = _pick(doc, "runtimeJs", "runtime_js")
     if raw_runtime_js is not None:
-        key, actual = _check_artifact(raw_runtime_js, search_dirs=(dist_dir,))
+        key, actual = _check_artifact(raw_runtime_js, search_dirs=resolved_dist_dirs)
         runtime_js_matches = bool(key is not None and actual is not None and runtime_js_present)
 
     # 2. Side modules & declared byte sizes.
@@ -3022,7 +3228,9 @@ def _audit_boot_manifest_consistency(
             )
             if expected is not None and expected < 0:
                 expected = None
-            key, actual = _check_artifact(raw_name, expected_bytes=expected, search_dirs=(dist_dir,))
+            key, actual = _check_artifact(
+                raw_name, expected_bytes=expected, search_dirs=resolved_dist_dirs
+            )
             if key is not None:
                 if key not in declared_side_keys:
                     declared_side_keys.add(key)
@@ -3033,7 +3241,7 @@ def _audit_boot_manifest_consistency(
     raw_side_names = _pick(doc, "sideModules", "side_modules")
     if isinstance(raw_side_names, list):
         for item in raw_side_names:
-            key, actual = _check_artifact(item, search_dirs=(dist_dir,))
+            key, actual = _check_artifact(item, search_dirs=resolved_dist_dirs)
             if key is not None:
                 if key not in declared_side_keys:
                     declared_side_keys.add(key)
@@ -3063,7 +3271,7 @@ def _audit_boot_manifest_consistency(
                 key, actual = _check_artifact(
                     raw_name,
                     expected_bytes=expected,
-                    search_dirs=(dist_dir,),
+                    search_dirs=resolved_dist_dirs,
                 )
                 if key is not None and actual is not None:
                     wasm_metrics_actual_by_key[key] = actual
@@ -4222,7 +4430,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     if args.json:
-        sys.stdout.write(format_json_report(report))
+        sys.stdout.write(json.dumps(report, indent=2, sort_keys=False) + "\n")
     elif args.markdown:
         sys.stdout.write(format_markdown_report(report))
     else:

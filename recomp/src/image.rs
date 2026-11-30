@@ -1249,13 +1249,15 @@ pub fn build_guest_image<'a>(
 
 /// Parse the raw bytes of a base relocation directory into a sorted, deduplicated table.
 pub fn parse_base_relocations(dir: &[u8]) -> Result<RelocParse, ImageError> {
-    let mut relocations = Vec::new();
+    let mut relocations = Vec::with_capacity(dir.len() / 4);
     let mut diagnostics = Vec::new();
     let mut offset = 0usize;
 
     while offset < dir.len() {
         let rest = &dir[offset..];
-        if rest.iter().all(|&b| b == 0) {
+        if (rest.len() < RELOC_BLOCK_HEADER_BYTES || rest[..RELOC_BLOCK_HEADER_BYTES] == [0; 8])
+            && rest.iter().all(|&b| b == 0)
+        {
             break; // zero padding after the last block
         }
         if rest.len() < RELOC_BLOCK_HEADER_BYTES {
@@ -1273,8 +1275,8 @@ pub fn parse_base_relocations(dir: &[u8]) -> Result<RelocParse, ImageError> {
             block_size,
             reason,
         };
-        let size = usize::try_from(block_size)
-            .map_err(|_| malformed("block size overflows usize"))?;
+        let size =
+            usize::try_from(block_size).map_err(|_| malformed("block size overflows usize"))?;
         if size < RELOC_BLOCK_HEADER_BYTES {
             return Err(malformed("block size smaller than its 8-byte header"));
         }
@@ -1322,27 +1324,32 @@ pub fn parse_base_relocations(dir: &[u8]) -> Result<RelocParse, ImageError> {
     }
 
     relocations.sort_unstable();
-    let mut unique: Vec<BaseRelocation> = Vec::with_capacity(relocations.len());
-    for reloc in relocations {
-        match unique.last() {
-            Some(&prev) if prev == reloc => {
+    let mut write_idx = 0usize;
+    for read_idx in 0..relocations.len() {
+        let reloc = relocations[read_idx];
+        if write_idx > 0 {
+            let prev = relocations[write_idx - 1];
+            if prev == reloc {
                 if diagnostics.last()
                     != Some(&ImageDiagnostic::DuplicateRelocation { rva: reloc.rva })
                 {
                     diagnostics.push(ImageDiagnostic::DuplicateRelocation { rva: reloc.rva });
                 }
+                continue;
             }
-            Some(&prev) if prev.end() > u64::from(reloc.rva) => {
+            if prev.end() > u64::from(reloc.rva) {
                 return Err(ImageError::OverlappingRelocations {
                     first: prev.rva,
                     second: reloc.rva,
                 });
             }
-            _ => unique.push(reloc),
         }
+        relocations[write_idx] = reloc;
+        write_idx += 1;
     }
+    relocations.truncate(write_idx);
     Ok(RelocParse {
-        relocations: unique,
+        relocations,
         diagnostics,
     })
 }
@@ -3005,11 +3012,15 @@ mod tests {
         hdr_file.truncate(0x280); // size_of_headers is 0x400
         let hdr_built =
             build_guest_image(&hdr_pe, &hdr_file, ImageOptions::default()).expect("builds");
-        assert!(hdr_built.diagnostics.contains(&ImageDiagnostic::RawDataTruncated {
-            section: HEADERS_SECTION_NAME.to_string(),
-            expected: 0x400,
-            available: 0x280,
-        }));
+        assert!(
+            hdr_built
+                .diagnostics
+                .contains(&ImageDiagnostic::RawDataTruncated {
+                    section: HEADERS_SECTION_NAME.to_string(),
+                    expected: 0x400,
+                    available: 0x280,
+                })
+        );
         let headers = hdr_built.image.section_at(0).expect("headers mapped");
         assert_eq!(headers.read_byte(0), Some(b'M'));
         assert_eq!(headers.read_byte(0x3FF), Some(0));
@@ -3059,7 +3070,10 @@ mod tests {
         let bss = image.section_at(0x2000).expect(".bss");
         assert_eq!(bss.initialized_len(), 0);
         assert_eq!(bss.bss_tail_len(), 0x1000);
-        assert_eq!(image.read_bytes_rva(0x2000, 0x1000), Some(vec![0u8; 0x1000]));
+        assert_eq!(
+            image.read_bytes_rva(0x2000, 0x1000),
+            Some(vec![0u8; 0x1000])
+        );
         let mut bss_over = [0x5Au8; 2];
         assert!(!bss.read_into(0x2FFF, &mut bss_over));
         assert_eq!(bss_over, [0x5A; 2]);
@@ -3133,7 +3147,10 @@ mod tests {
         assert_eq!(image.read_bytes_va(u64::MAX - 1, 1), Some(vec![0u8]));
         assert_eq!(image.read_bytes_va(u64::MAX - 1, 2), None);
         assert_eq!(image.read_bytes_va(u64::MAX, 1), None);
-        assert_eq!(image.read_bytes_va(max_valid_base + 0x1000, usize::MAX), None);
+        assert_eq!(
+            image.read_bytes_va(max_valid_base + 0x1000, usize::MAX),
+            None
+        );
         assert_eq!(image.read_bytes_rva(u64::MAX, 1), None);
         assert_eq!(image.read_bytes_rva(0x1000, usize::MAX), None);
         let mut tiny = [0u8; 4];
@@ -3153,7 +3170,12 @@ mod tests {
         assert_eq!(file_slice(&[1, 2, 3], 1, u64::MAX), &[2, 3]);
         let mut buf = [0u8; 16];
         assert!(matches!(
-            apply_relocations(&mut buf, &[reloc(u32::MAX, BaseRelocKind::Dir64)], BASE, BASE),
+            apply_relocations(
+                &mut buf,
+                &[reloc(u32::MAX, BaseRelocKind::Dir64)],
+                BASE,
+                BASE
+            ),
             Err(ImageError::RelocSiteOutOfRange {
                 rva: u32::MAX,
                 width: 8,
@@ -3281,15 +3303,14 @@ mod tests {
         let baseline_manifest =
             render_manifest_json(&baseline.image, &baseline.diagnostics).expect("manifest");
 
-        for perm in [
-            [4, 3, 2, 1, 0],
-            [2, 0, 4, 1, 3],
-            [3, 1, 4, 0, 2],
-        ] {
+        for perm in [[4, 3, 2, 1, 0], [2, 0, 4, 1, 3], [3, 1, 4, 0, 2]] {
             let file = build_pe(&Spec::new(0x6000, mk_sections(&perm)));
             let built = build(&file, opts).expect("perm builds");
             assert_eq!(built.diagnostics, baseline.diagnostics);
-            assert_eq!(built.image.page_protections(), baseline.image.page_protections());
+            assert_eq!(
+                built.image.page_protections(),
+                baseline.image.page_protections()
+            );
             assert_eq!(write_image(&built.image).expect("writes"), baseline_bytes);
             assert_eq!(
                 render_manifest_json(&built.image, &built.diagnostics).expect("manifest"),

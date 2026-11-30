@@ -3436,6 +3436,16 @@ pub(super) fn mark_untainted_def_and_parents(
     tainted_defs: &BTreeSet<usize>,
     vsharp_fetch_insts: &mut BTreeSet<usize>,
 ) {
+    // Fast path: when `start_def` has no aliases or parent chain, skip BTreeSet/Vec allocations.
+    if !def_aliases.contains_key(&start_def)
+        && divergent_def_aliases.is_none_or(|m| !m.contains_key(&start_def))
+        && !def_parents.contains_key(&start_def)
+    {
+        if force_start || !tainted_defs.contains(&start_def) {
+            vsharp_fetch_insts.insert(start_def);
+        }
+        return;
+    }
     let mut visited: BTreeSet<usize> = BTreeSet::new();
     let mut stack: Vec<(usize, bool)> = vec![(start_def, force_start)];
     while let Some((cur, forced)) = stack.pop() {
@@ -3927,6 +3937,7 @@ pub(super) fn analyze_vsharp_indirections(
         worklist.insert(entry);
     }
 
+    let mut state = entry_state.clone();
     while let Some(bid) = worklist.pop_first() {
         let Some(visit_count) = visits.get_mut(bid) else {
             continue;
@@ -3941,9 +3952,10 @@ pub(super) fn analyze_vsharp_indirections(
         if block.synthetic_exit {
             continue;
         }
-        let Some(mut state) = block_in.get(bid).and_then(Option::as_ref).cloned() else {
+        let Some(in_state) = block_in.get(bid).and_then(Option::as_ref) else {
             continue;
         };
+        state.clone_from(in_state);
         for inst_idx in block.instr_range.clone() {
             let Some(inst) = active.get(inst_idx) else {
                 continue;
@@ -3995,40 +4007,49 @@ pub(super) fn analyze_vsharp_indirections(
             let bound_override = scc_bound_edge
                 .filter(|&(in_succ, _, _)| in_succ == succ)
                 .map(|(_, reg, max_e)| (reg, max_e));
-            let edge_state_owned;
-            let edge_state = if is_execz_merge || bound_override.is_some() {
-                edge_state_owned = {
-                    let mut s = state.clone();
-                    if is_execz_merge {
-                        for orig in &mut s.origins {
-                            if matches!(orig, SgprOrigin::Unknown | SgprOrigin::CbvDword { .. }) {
-                                *orig = SgprOrigin::ExeczScratch;
-                            }
+            if is_execz_merge || bound_override.is_some() {
+                let mut edge_state = state.clone();
+                if is_execz_merge {
+                    for orig in &mut edge_state.origins {
+                        if matches!(orig, SgprOrigin::Unknown | SgprOrigin::CbvDword { .. }) {
+                            *orig = SgprOrigin::ExeczScratch;
                         }
                     }
-                    if let Some((reg, max_e)) = bound_override {
-                        let prev = s.sgpr_bound(reg);
-                        let tight = if prev == 0 { max_e } else { prev.min(max_e) };
-                        s.set_sgpr_bound(reg, tight);
-                    }
-                    s
-                };
-                &edge_state_owned
-            } else {
-                &state
-            };
-            match succ_in {
-                None => {
-                    *succ_in = Some(edge_state.clone());
-                    worklist.insert(succ);
                 }
-                Some(existing) => {
-                    if existing.join_from(
-                        edge_state,
-                        &mut pass1_def_aliases,
-                        &mut pass1_divergent_def_aliases,
-                    ) {
+                if let Some((reg, max_e)) = bound_override {
+                    let prev = edge_state.sgpr_bound(reg);
+                    let tight = if prev == 0 { max_e } else { prev.min(max_e) };
+                    edge_state.set_sgpr_bound(reg, tight);
+                }
+                match succ_in {
+                    None => {
+                        *succ_in = Some(edge_state);
                         worklist.insert(succ);
+                    }
+                    Some(existing) => {
+                        if existing.join_from(
+                            &edge_state,
+                            &mut pass1_def_aliases,
+                            &mut pass1_divergent_def_aliases,
+                        ) {
+                            worklist.insert(succ);
+                        }
+                    }
+                }
+            } else {
+                match succ_in {
+                    None => {
+                        *succ_in = Some(state.clone());
+                        worklist.insert(succ);
+                    }
+                    Some(existing) => {
+                        if existing.join_from(
+                            &state,
+                            &mut pass1_def_aliases,
+                            &mut pass1_divergent_def_aliases,
+                        ) {
+                            worklist.insert(succ);
+                        }
                     }
                 }
             }
@@ -4047,9 +4068,8 @@ pub(super) fn analyze_vsharp_indirections(
             continue;
         }
         let mut state = block_in
-            .get(bid)
-            .and_then(Option::as_ref)
-            .cloned()
+            .get_mut(bid)
+            .and_then(Option::take)
             .unwrap_or_else(|| entry_state.clone());
         for inst_idx in block.instr_range.clone() {
             let Some(inst) = active.get(inst_idx) else {

@@ -42,12 +42,14 @@ The sidecar is derived from the title's shaders: write it under work/, never int
 from __future__ import annotations
 
 import argparse
+import heapq
 import json
+import math
 import re
 import struct
 import sys
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Iterable
 
 SCHEMA = "playgta6-stage-reflection"
 VERSION = 1
@@ -89,6 +91,39 @@ _SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9_.$<>\[\]-]{1,64}$")
 _SAFE_CAUSE_RE = re.compile(r"^[A-Za-z0-9_ .<>'-]{1,96}$")
 _SAFE_HASH_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+_LOWER_HEX_16_RE = re.compile(r"[0-9a-f]{16}\Z")
+_PATH_SEP_RE = re.compile(r"[/\\]+")
+
+_STAGE_NAME_MAP: dict[str, str] = {
+    "vertex": "vertex",
+    "fragment": "fragment",
+    "pixel": "fragment",
+    "compute": "compute",
+}
+
+_OPTIONAL_BINDING_FIELDS: tuple[str, ...] = (
+    "view_dimension",
+    "sample_type",
+    "multisampled",
+    "storage_format",
+    "min_binding_size_bytes",
+)
+
+_VALIDATED_SOURCE_KEYS: frozenset[str] = frozenset(
+    {
+        "rt_arena",
+        "unresolved",
+        "root_descriptor",
+        "sampler_heap",
+        "resource_heap",
+        "inline_sampler",
+        "cbv_indexed_resource_heap",
+        "cbv_indexed_sampler_heap",
+        "lane_indexed_resource_heap",
+        "lane_indexed_sampler_heap",
+        "static_sampler",
+    }
+)
 
 KIND_MAP = {
     "uniform": "uniform",
@@ -108,11 +143,12 @@ KIND_MAP = {
 # Kinds that may join with an unresolved source (bound as the worker's default): read-only ones.
 # A writable binding without a source stays skipped, its writes would go nowhere.
 UNRESOLVABLE_KINDS = ("uniform", "read_only_storage", "texture", "sampler", "comparison_sampler")
+_UNRESOLVABLE_KIND_SET: frozenset[str] = frozenset(UNRESOLVABLE_KINDS)
 UNRESOLVED_SOURCE = {"unresolved": True}
 
 
 def stage_name(stage: str) -> str | None:
-    return {"vertex": "vertex", "fragment": "fragment", "pixel": "fragment", "compute": "compute"}.get(stage)
+    return _STAGE_NAME_MAP.get(stage)
 
 
 def heap_source_ok(source: dict[str, Any]) -> bool | None:
@@ -120,13 +156,24 @@ def heap_source_ok(source: dict[str, Any]) -> bool | None:
     heap = source.get("sampler_heap", source.get("resource_heap"))
     if heap is None:
         return None
-    if not isinstance(heap, dict) or not isinstance(heap.get("index"), dict):
+    if not isinstance(heap, dict):
         return False
-    ints = (heap.get("base_user_sgpr"), heap.get("stride"), heap["index"].get("user_sgpr"), heap["index"].get("shift"))
-    return all(_u32(v) for v in ints) and ints[3] < 32
+    index = heap.get("index")
+    if not isinstance(index, dict):
+        return False
+    shift = index.get("shift")
+    return (
+        _u32(heap.get("base_user_sgpr"))
+        and _u32(heap.get("stride"))
+        and _u32(index.get("user_sgpr"))
+        and _u32(shift)
+        and shift < 32
+    )
 
 
 def _u32(value: Any) -> bool:
+    if type(value) is int:
+        return 0 <= value <= 0xFFFFFFFF
     return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 0xFFFFFFFF
 
 
@@ -268,7 +315,8 @@ def unresolved_source_ok(source: dict[str, Any], kind: Any) -> bool | None:
     """None: not an unresolved source; else whether it is {unresolved: true | "<reason>"} on a read-only kind."""
     if "unresolved" not in source:
         return None
-    if len(source) != 1 or KIND_MAP.get(str(kind)) not in UNRESOLVABLE_KINDS:
+    mapped_kind = KIND_MAP.get(kind) if type(kind) is str else KIND_MAP.get(str(kind))
+    if len(source) != 1 or mapped_kind not in _UNRESOLVABLE_KIND_SET:
         return False
     mark = source["unresolved"]
     return mark is True or (isinstance(mark, str) and _SAFE_LABEL_RE.match(mark) is not None)
@@ -323,29 +371,39 @@ def _validate_binding_source(
 ) -> str:
     """Validate one binding `source` dict consistently for both `convert()` and `_load_sidecar()`.
     Returns an empty string when valid, otherwise a sanitized reason string."""
-    rt_ok = rt_arena_source_ok(source, group, binding)
-    if rt_ok is False:
-        return "malformed rt_arena source"
-    if rt_ok is True:
+    if source.keys().isdisjoint(_VALIDATED_SOURCE_KEYS):
         return ""
-    unres_ok = unresolved_source_ok(source, kind)
-    if unres_ok is False:
-        return "malformed unresolved source"
-    if unres_ok is True:
-        if sidecar_version is not None and sidecar_version < VERSION_UNRESOLVED:
+    if "rt_arena" in source:
+        rt_ok = rt_arena_source_ok(source, group, binding)
+        if rt_ok is False:
+            return "malformed rt_arena source"
+        if rt_ok is True:
+            return ""
+    if "unresolved" in source:
+        unres_ok = unresolved_source_ok(source, kind)
+        if unres_ok is False:
             return "malformed unresolved source"
-        return ""
-    if root_descriptor_source_ok(source) is False:
+        if unres_ok is True:
+            if sidecar_version is not None and sidecar_version < VERSION_UNRESOLVED:
+                return "malformed unresolved source"
+            return ""
+    if "root_descriptor" in source and root_descriptor_source_ok(source) is False:
         if sidecar_version is not None:
             return f"malformed v{sidecar_version} root_descriptor source"
         return "malformed root_descriptor source"
-    if heap_source_ok(source) is False:
+    if ("sampler_heap" in source or "resource_heap" in source) and heap_source_ok(source) is False:
         return "malformed heap source"
-    if inline_sampler_ok(source) is False:
+    if "inline_sampler" in source and inline_sampler_ok(source) is False:
         return "malformed inline sampler"
-    if cbv_heap_source_ok(source) is False:
+    if (
+        ("cbv_indexed_resource_heap" in source or "cbv_indexed_sampler_heap" in source)
+        and cbv_heap_source_ok(source) is False
+    ):
         return "malformed CB-indexed heap source"
-    if lane_heap_source_ok(source) is False:
+    if (
+        ("lane_indexed_resource_heap" in source or "lane_indexed_sampler_heap" in source)
+        and lane_heap_source_ok(source) is False
+    ):
         return "malformed lane-indexed heap source"
     if "static_sampler" in source and not _u32(source["static_sampler"]):
         return "malformed static_sampler source"
@@ -356,14 +414,17 @@ def convert(entry: dict[str, Any], *, unresolved: bool = False) -> tuple[str | N
     """(key, sidecar stage, reason it was skipped). With `unresolved`, a read-only binding without a
     source is kept with {"unresolved": true} instead of skipping the stage."""
     key = entry.get("hash_fnv1a64")
-    stage = stage_name(str(entry.get("stage", "")))
+    raw_stage = entry.get("stage", "")
+    stage = _STAGE_NAME_MAP.get(raw_stage) if type(raw_stage) is str else _STAGE_NAME_MAP.get(str(raw_stage))
     if not key or stage is None:
         return None, None, "no hash or stage"
-    out: dict[str, Any] = {"stage": stage, "bindings": []}
+    out_bindings: list[dict[str, Any]] = []
+    out: dict[str, Any] = {"stage": stage, "bindings": out_bindings}
     if "rt_arena" in entry:
-        if not isinstance(entry["rt_arena"], bool):
+        rt_flag = entry["rt_arena"]
+        if not isinstance(rt_flag, bool):
             return key, None, "malformed rt_arena flag"
-        if entry["rt_arena"] is True:
+        if rt_flag is True:
             out["rt_arena"] = True
     raw_bindings = entry.get("bindings", [])
     if not isinstance(raw_bindings, list):
@@ -375,41 +436,45 @@ def convert(entry: dict[str, Any], *, unresolved: bool = False) -> tuple[str | N
         binding_num = b.get("binding")
         if not (_u32(group) and _u32(binding_num)):
             return key, None, "malformed binding"
+        raw_kind = b.get("kind")
+        kind_mapped = (
+            KIND_MAP.get(raw_kind)
+            if type(raw_kind) is str
+            else (KIND_MAP.get(str(raw_kind)) if raw_kind is not None else None)
+        )
         source = b.get("source")
         if not isinstance(source, dict):
             if not unresolved:
                 return key, None, "binding without source"
-            if KIND_MAP.get(str(b.get("kind", ""))) not in UNRESOLVABLE_KINDS:
+            if kind_mapped not in _UNRESOLVABLE_KIND_SET:
                 return key, None, "writable binding without source"
             source = dict(UNRESOLVED_SOURCE)
         source_err = _validate_binding_source(
             source,
-            kind=b.get("kind"),
+            kind=raw_kind,
             group=group,
             binding=binding_num,
         )
         if source_err:
             return key, None, source_err
-        if is_rt_arena_source(source):
+        if "rt_arena" in source:
             item: dict[str, Any] = {"group": group, "binding": binding_num, "source": {"rt_arena": True}}
-            if "kind" in b and b["kind"] is not None:
-                kind = KIND_MAP.get(str(b["kind"]))
-                if kind is None:
-                    return key, None, f"unknown binding kind {_sanitize_label(b.get('kind'), fallback='<invalid>')!r}"
-                item["kind"] = kind
-            for field in ("view_dimension", "sample_type", "multisampled", "storage_format", "min_binding_size_bytes"):
+            if raw_kind is not None:
+                if kind_mapped is None:
+                    return key, None, f"unknown binding kind {_sanitize_label(raw_kind, fallback='<invalid>')!r}"
+                item["kind"] = kind_mapped
+            for field in _OPTIONAL_BINDING_FIELDS:
                 if field in b:
                     item[field] = b[field]
-            out["bindings"].append(item)
+            out_bindings.append(item)
             continue
-        kind = KIND_MAP.get(str(b.get("kind", "")))
-        if kind is None:
-            return key, None, f"unknown binding kind {_sanitize_label(b.get('kind'), fallback='<invalid>')!r}"
-        item = {"group": group, "binding": binding_num, "kind": kind, "source": source}
-        for field in ("view_dimension", "sample_type", "multisampled", "storage_format", "min_binding_size_bytes"):
+        if kind_mapped is None:
+            return key, None, f"unknown binding kind {_sanitize_label(raw_kind, fallback='<invalid>')!r}"
+        item = {"group": group, "binding": binding_num, "kind": kind_mapped, "source": source}
+        for field in _OPTIONAL_BINDING_FIELDS:
             if field in b:
                 item[field] = b[field]
-        out["bindings"].append(item)
+        out_bindings.append(item)
     summary = entry.get("binding_summary") or {}
     fetches_attributes = summary.get("vertex_input_mode") == "attributes"
     if stage == "vertex" and fetches_attributes:
@@ -490,7 +555,7 @@ def _sanitize_path_label(path: Path | str | None) -> str:
     stripped = raw.rstrip("/\\")
     if not stripped:
         return "<unknown>"
-    parts = re.split(r"[/\\]+", stripped)
+    parts = _PATH_SEP_RE.split(stripped)
     base = parts[-1]
     if not base or base in (".", "..") or (len(base) == 2 and base[1] == ":"):
         return "<unknown>"
@@ -499,8 +564,10 @@ def _sanitize_path_label(path: Path | str | None) -> str:
 
 def _normalize_hash_key(key: str) -> str:
     """Canonicalize valid 64-bit hex shader hashes to 0x + 16 lowercase hex digits."""
+    if len(key) == 18 and key.startswith("0x") and _LOWER_HEX_16_RE.match(key, 2) is not None:
+        return key
     trimmed = key.strip()
-    raw_hex = trimmed[2:] if trimmed.lower().startswith("0x") else trimmed
+    raw_hex = trimmed[2:] if trimmed[:2] in ("0x", "0X") else trimmed
     if raw_hex and len(raw_hex) <= 16 and _HEX_RE.fullmatch(raw_hex):
         return f"0x{int(raw_hex, 16):016x}"
     return key
@@ -527,6 +594,32 @@ def _read_exact(stream: BinaryIO, size: int) -> bytes:
     if len(chunks) == 1:
         return chunks[0]
     return b"".join(chunks)
+
+
+def _read_exact_into(stream: BinaryIO, target: memoryview) -> int:
+    """Fill `target` from `stream` across short reads, returning total bytes read."""
+    total = len(target)
+    if total <= 0:
+        return 0
+    readinto = getattr(stream, "readinto", None)
+    if readinto is not None:
+        filled = 0
+        while filled < total:
+            n = readinto(target[filled:])
+            if n is None:
+                break
+            if n == 0:
+                return filled
+            filled += n
+        if filled == total:
+            return filled
+        # Fall through for non-blocking/None readinto on remaining bytes
+        rest = _read_exact(stream, total - filled)
+        target[filled : filled + len(rest)] = rest
+        return filled + len(rest)
+    data = _read_exact(stream, total)
+    target[: len(data)] = data
+    return len(data)
 
 
 def _validate_wgpk_header(
@@ -575,64 +668,109 @@ class _WgpkTocValidator:
         self._idx = 0
 
     def feed_chunk(self, chunk: bytes | bytearray | memoryview, count: int) -> None:
+        if count <= 0:
+            return
         entry_bytes = self.entry_bytes
+        byte_len = count * entry_bytes
+        chunk_view = memoryview(chunk)
+        if len(chunk_view) != byte_len:
+            chunk_view = chunk_view[:byte_len]
         is_v2 = self.version == WGPK_VERSION_V2
-        unpack = WGPK_ENTRY_STRUCT_V2.unpack_from if is_v2 else WGPK_ENTRY_STRUCT.unpack_from
         limit = self.limit
         data_start = self.data_start
         total_len = self.total_len
         seen_hashes = self._seen_hashes
         spans = self._spans
+        append_span = spans.append
         entries = self.entries
+        append_entry = entries.append
+        stage_get = WGPK_STAGE_NAMES.get
+        idx = self._idx
 
-        for local_i in range(count):
-            idx = self._idx
-            base = local_i * entry_bytes
-            if is_v2:
-                hash_int, stage_code, _reserved, length, offset = unpack(chunk, base)
-            else:
-                hash_int, stage_code, _reserved, offset, length = unpack(chunk, base)
-            stage = WGPK_STAGE_NAMES.get(stage_code)
-            if stage is None:
-                raise ValueError(f"invalid WGPK shader stage code {stage_code} at entry {idx} (expected 1..3)")
-            end = offset + length
-            if end > limit:
-                raise ValueError(
-                    f"WGPK entry {idx} payload [{offset}..+{length}] overflows u{64 if limit == WGPK_U64_MAX else 32}"
-                )
-            if offset < data_start:
-                raise ValueError(
-                    f"WGPK entry {idx} payload offset {offset} overlaps header/TOC (data_start={data_start})"
-                )
-            if end > total_len:
-                raise ValueError(
-                    f"WGPK entry {idx} payload [{offset}..+{length}] exceeds pack bounds ({total_len} bytes)"
-                )
-            if hash_int in seen_hashes:
-                raise ValueError(
-                    f"WGPK pack contains duplicate shader hash 0x{hash_int:016x} "
-                    f"at entries {seen_hashes[hash_int]} and {idx}"
-                )
-            seen_hashes[hash_int] = idx
-            if length > 0:
-                spans.append((offset, end, idx))
-            entries.append({
-                "hash": f"0x{hash_int:016x}",
-                "stage": stage,
-                "offset": offset,
-                "length": length,
-            })
-            self._idx += 1
+        if is_v2:
+            for hash_int, stage_code, _reserved, length, offset in WGPK_ENTRY_STRUCT_V2.iter_unpack(chunk_view):
+                stage = stage_get(stage_code)
+                if stage is None:
+                    raise ValueError(f"invalid WGPK shader stage code {stage_code} at entry {idx} (expected 1..3)")
+                end = offset + length
+                if end > limit:
+                    raise ValueError(
+                        f"WGPK entry {idx} payload [{offset}..+{length}] overflows u64"
+                    )
+                if offset < data_start:
+                    raise ValueError(
+                        f"WGPK entry {idx} payload offset {offset} overlaps header/TOC (data_start={data_start})"
+                    )
+                if end > total_len:
+                    raise ValueError(
+                        f"WGPK entry {idx} payload [{offset}..+{length}] exceeds pack bounds ({total_len} bytes)"
+                    )
+                if hash_int in seen_hashes:
+                    raise ValueError(
+                        f"WGPK pack contains duplicate shader hash 0x{hash_int:016x} "
+                        f"at entries {seen_hashes[hash_int]} and {idx}"
+                    )
+                seen_hashes[hash_int] = idx
+                if length > 0:
+                    append_span((offset, end, idx))
+                append_entry({
+                    "hash": f"0x{hash_int:016x}",
+                    "stage": stage,
+                    "offset": offset,
+                    "length": length,
+                })
+                idx += 1
+        else:
+            for hash_int, stage_code, _reserved, offset, length in WGPK_ENTRY_STRUCT.iter_unpack(chunk_view):
+                stage = stage_get(stage_code)
+                if stage is None:
+                    raise ValueError(f"invalid WGPK shader stage code {stage_code} at entry {idx} (expected 1..3)")
+                end = offset + length
+                if end > limit:
+                    raise ValueError(
+                        f"WGPK entry {idx} payload [{offset}..+{length}] overflows u32"
+                    )
+                if offset < data_start:
+                    raise ValueError(
+                        f"WGPK entry {idx} payload offset {offset} overlaps header/TOC (data_start={data_start})"
+                    )
+                if end > total_len:
+                    raise ValueError(
+                        f"WGPK entry {idx} payload [{offset}..+{length}] exceeds pack bounds ({total_len} bytes)"
+                    )
+                if hash_int in seen_hashes:
+                    raise ValueError(
+                        f"WGPK pack contains duplicate shader hash 0x{hash_int:016x} "
+                        f"at entries {seen_hashes[hash_int]} and {idx}"
+                    )
+                seen_hashes[hash_int] = idx
+                if length > 0:
+                    append_span((offset, end, idx))
+                append_entry({
+                    "hash": f"0x{hash_int:016x}",
+                    "stage": stage,
+                    "offset": offset,
+                    "length": length,
+                })
+                idx += 1
+        self._idx = idx
 
     def finalize(self) -> list[dict[str, Any]]:
-        if len(self._spans) > 1:
-            self._spans.sort(key=lambda item: (item[0], item[1]))
-            for prev, curr in zip(self._spans, self._spans[1:]):
-                if curr[0] < prev[1]:
+        spans = self._spans
+        n_spans = len(spans)
+        if n_spans > 1:
+            # Entries were appended in increasing idx order, so native tuple sort
+            # matches stable sort on (offset, end) while running entirely in C.
+            spans.sort()
+            prev_start, prev_end, prev_idx = spans[0]
+            for i in range(1, n_spans):
+                curr_start, curr_end, curr_idx = spans[i]
+                if curr_start < prev_end:
                     raise ValueError(
-                        f"WGPK entry {prev[2]} payload [{prev[0]}..{prev[1]}) "
-                        f"overlaps entry {curr[2]} payload [{curr[0]}..{curr[1]})"
+                        f"WGPK entry {prev_idx} payload [{prev_start}..{prev_end}) "
+                        f"overlaps entry {curr_idx} payload [{curr_start}..{curr_end})"
                     )
+                prev_start, prev_end, prev_idx = curr_start, curr_end, curr_idx
         return self.entries
 
 
@@ -732,17 +870,21 @@ def load_wgpk_toc_stream(
         )
         remaining = entry_count
         bytes_read = 0
-        while remaining > 0:
-            batch = min(chunk_entries, remaining)
-            want_bytes = batch * entry_bytes
-            chunk = _read_exact(stream, want_bytes)
-            if len(chunk) < want_bytes:
-                raise ValueError(
-                    f"WGPK pack truncated while reading TOC: got {bytes_read + len(chunk)} of {table_bytes} bytes"
-                )
-            validator.feed_chunk(chunk, batch)
-            bytes_read += len(chunk)
-            remaining -= batch
+        if remaining > 0:
+            buf = bytearray(min(chunk_entries, remaining) * entry_bytes)
+            buf_view = memoryview(buf)
+            while remaining > 0:
+                batch = min(chunk_entries, remaining)
+                want_bytes = batch * entry_bytes
+                target_view = buf_view[:want_bytes]
+                got_bytes = _read_exact_into(stream, target_view)
+                if got_bytes < want_bytes:
+                    raise ValueError(
+                        f"WGPK pack truncated while reading TOC: got {bytes_read + got_bytes} of {table_bytes} bytes"
+                    )
+                validator.feed_chunk(target_view, batch)
+                bytes_read += got_bytes
+                remaining -= batch
     except OSError as exc:
         reason = exc.strerror or type(exc).__name__
         raise ValueError(f"failed to read WGPK pack {safe_label}: {reason}") from None
@@ -822,12 +964,12 @@ def verify_sidecar_against_pack(
         reflection_by_hash[norm_key] = stage_val if isinstance(stage_val, str) else None
         reflection_obj_by_hash[norm_key] = stage_obj
 
-    pack_keys = set(pack_by_hash.keys())
-    reflection_keys = set(reflection_by_hash.keys())
+    pack_keys = pack_by_hash.keys()
+    reflection_keys = reflection_by_hash.keys()
 
-    matched_keys = sorted(pack_keys & reflection_keys)
-    missing_keys = sorted(pack_keys - reflection_keys)
-    extra_keys = sorted(reflection_keys - pack_keys)
+    matched_keys = pack_keys & reflection_keys
+    missing_keys = pack_keys - reflection_keys
+    extra_keys = reflection_keys - pack_keys
 
     missing_by_stage: dict[str, int] = {stage: 0 for stage in STAGES}
     for key in missing_keys:
@@ -835,15 +977,15 @@ def verify_sidecar_against_pack(
         if stage in missing_by_stage:
             missing_by_stage[stage] += 1
 
-    mismatch_keys = [
-        key
-        for key in matched_keys
-        if reflection_by_hash.get(key) is not None and reflection_by_hash[key] != pack_by_hash[key]
-    ]
+    mismatch_keys: list[str] = []
+    unresolved_matched_stages = 0
+    for key in matched_keys:
+        refl_stage = reflection_by_hash[key]
+        if refl_stage is not None and refl_stage != pack_by_hash[key]:
+            mismatch_keys.append(key)
+        if _unresolved_count(reflection_obj_by_hash[key]) > 0:
+            unresolved_matched_stages += 1
     stage_mismatches = len(mismatch_keys)
-    unresolved_matched_stages = sum(
-        1 for key in matched_keys if _unresolved_count(reflection_obj_by_hash.get(key)) > 0
-    )
 
     pack_entry_count = len(pack_entries)
     reflection_stage_count = len(stages)
@@ -861,17 +1003,17 @@ def verify_sidecar_against_pack(
         "matched_hashes": matched_count,
         "missing_reflection_hashes": {
             "count": len(missing_keys),
-            "samples": _sample_hashes(missing_keys, max_samples=max_samples),
+            "samples": _sample_smallest_hashes(missing_keys, max_samples=max_samples),
         },
         "extra_reflection_hashes": {
             "count": len(extra_keys),
-            "samples": _sample_hashes(extra_keys, max_samples=max_samples),
+            "samples": _sample_smallest_hashes(extra_keys, max_samples=max_samples),
         },
         "coverage_pct": coverage_pct,
         "pack_by_stage": pack_by_stage,
         "missing_by_stage": missing_by_stage,
         "stage_mismatches": stage_mismatches,
-        "stage_mismatch_samples": _sample_hashes(mismatch_keys, max_samples=max_samples),
+        "stage_mismatch_samples": _sample_smallest_hashes(mismatch_keys, max_samples=max_samples),
         "gap_counts": {
             "missing_reflection": len(missing_keys),
             "stage_mismatches": stage_mismatches,
@@ -904,29 +1046,30 @@ def _load_sidecar_doc(path: Path, *, label: str, allow_missing: bool) -> tuple[i
     stages = doc.get("stages")
     if not isinstance(stages, dict):
         raise ValueError(f"{label} 'stages' must be an object")
+    valid_stages = frozenset(STAGES)
     validated: dict[str, Any] = {}
     for k, v in stages.items():
         if not isinstance(k, str) or not k:
             raise ValueError(f"{label} stage keys must be non-empty strings")
-        safe_k = _sanitize_hash(k)
         if not isinstance(v, dict):
-            raise ValueError(f"{label} stage {safe_k!r} must be an object")
-        if v.get("stage") not in STAGES:
+            raise ValueError(f"{label} stage {_sanitize_hash(k)!r} must be an object")
+        stage_val = v.get("stage")
+        if stage_val not in valid_stages:
             raise ValueError(
-                f"{label} stage {safe_k!r} has invalid stage "
-                f"{_sanitize_label(v.get('stage'), fallback='<invalid>')!r}"
+                f"{label} stage {_sanitize_hash(k)!r} has invalid stage "
+                f"{_sanitize_label(stage_val, fallback='<invalid>')!r}"
             )
         if "rt_arena" in v and not isinstance(v["rt_arena"], bool):
-            raise ValueError(f"{label} stage {safe_k!r} has malformed rt_arena flag")
+            raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has malformed rt_arena flag")
         bindings = v.get("bindings")
         if not isinstance(bindings, list):
-            raise ValueError(f"{label} stage {safe_k!r} must have a 'bindings' list")
+            raise ValueError(f"{label} stage {_sanitize_hash(k)!r} must have a 'bindings' list")
         for b in bindings:
             if not isinstance(b, dict):
-                raise ValueError(f"{label} stage {safe_k!r} binding must be an object")
+                raise ValueError(f"{label} stage {_sanitize_hash(k)!r} binding must be an object")
             source = b.get("source")
             if not isinstance(source, dict):
-                raise ValueError(f"{label} stage {safe_k!r} binding has missing or malformed source")
+                raise ValueError(f"{label} stage {_sanitize_hash(k)!r} binding has missing or malformed source")
             source_err = _validate_binding_source(
                 source,
                 kind=b.get("kind"),
@@ -935,24 +1078,27 @@ def _load_sidecar_doc(path: Path, *, label: str, allow_missing: bool) -> tuple[i
                 sidecar_version=version,
             )
             if source_err:
-                raise ValueError(f"{label} stage {safe_k!r} has {source_err}")
-            if is_rt_arena_source(source):
-                if "kind" in b and b["kind"] is not None and KIND_MAP.get(str(b["kind"])) is None:
-                    raise ValueError(
-                        f"{label} stage {safe_k!r} has unknown binding kind "
-                        f"{_sanitize_label(b.get('kind'), fallback='<invalid>')!r}"
-                    )
+                raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has {source_err}")
+            if "rt_arena" in source:
+                raw_k = b.get("kind")
+                if raw_k is not None:
+                    mapped_k = KIND_MAP.get(raw_k) if type(raw_k) is str else KIND_MAP.get(str(raw_k))
+                    if mapped_k is None:
+                        raise ValueError(
+                            f"{label} stage {_sanitize_hash(k)!r} has unknown binding kind "
+                            f"{_sanitize_label(raw_k, fallback='<invalid>')!r}"
+                        )
         if "mesh_output" in v:
-            if v.get("stage") != "compute" or not mesh_output_ok(v["mesh_output"]):
-                raise ValueError(f"{label} stage {safe_k!r} has malformed mesh_output")
+            if stage_val != "compute" or not mesh_output_ok(v["mesh_output"]):
+                raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has malformed mesh_output")
         if "vs_outputs" in v and v["vs_outputs"] is not None:
             vs_outputs = _normalize_stage_params(v["vs_outputs"])
-            if vs_outputs is None or (vs_outputs and v.get("stage") != "vertex"):
-                raise ValueError(f"{label} stage {safe_k!r} has malformed vs_outputs")
+            if vs_outputs is None or (vs_outputs and stage_val != "vertex"):
+                raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has malformed vs_outputs")
         if "ps_inputs" in v and v["ps_inputs"] is not None:
             ps_inputs = _normalize_stage_params(v["ps_inputs"])
-            if ps_inputs is None or (ps_inputs and v.get("stage") != "fragment"):
-                raise ValueError(f"{label} stage {safe_k!r} has malformed ps_inputs")
+            if ps_inputs is None or (ps_inputs and stage_val != "fragment"):
+                raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has malformed ps_inputs")
         validated[k] = v
     return version, validated
 
@@ -1157,15 +1303,72 @@ def _stage_canonical_json(stage_obj: dict[str, Any]) -> str:
     return json.dumps(stage_obj, sort_keys=True, separators=(",", ":"))
 
 
-def _sample_hashes(keys: list[str], *, max_samples: int = DEFAULT_MAX_SAMPLE_HASHES) -> list[str]:
+def _json_equal(a: Any, b: Any) -> bool:
+    """Exact structural equality matching canonical sorted JSON without serialization overhead."""
+    ta = type(a)
+    if ta is not type(b):
+        return False
+    if a is b:
+        if ta is float:
+            return not math.isnan(a)
+        return True
+    if ta is dict:
+        if len(a) != len(b):
+            return False
+        for k, va in a.items():
+            if k not in b or not _json_equal(va, b[k]):
+                return False
+        return True
+    if ta is list:
+        if len(a) != len(b):
+            return False
+        for xa, xb in zip(a, b):
+            if not _json_equal(xa, xb):
+                return False
+        return True
+    if ta is float:
+        return a == b and math.copysign(1.0, a) == math.copysign(1.0, b)
+    if ta in (str, int, bool, type(None)):
+        return a == b
+    return _stage_canonical_json(a) == _stage_canonical_json(b)
+
+
+def _sample_hashes(keys: Iterable[str], *, max_samples: int = DEFAULT_MAX_SAMPLE_HASHES) -> list[str]:
+    if max_samples <= 0:
+        return []
     seen: set[str] = set()
     samples: list[str] = []
     for key in keys:
         safe_hash = _sanitize_hash(key)
-        if safe_hash not in seen and len(samples) < max_samples:
+        if safe_hash not in seen:
             seen.add(safe_hash)
             samples.append(safe_hash)
+            if len(samples) >= max_samples:
+                break
     return samples
+
+
+def _sample_smallest_hashes(
+    keys: Iterable[str],
+    *,
+    max_samples: int = DEFAULT_MAX_SAMPLE_HASHES,
+) -> list[str]:
+    """Return up to `max_samples` deduplicated sanitized hashes in ascending key order in O(N)."""
+    if max_samples <= 0:
+        return []
+    if not isinstance(keys, (set, frozenset, list, tuple)):
+        keys = list(keys)
+    n = len(keys)
+    if n == 0:
+        return []
+    if n <= 256:
+        return _sample_hashes(sorted(keys), max_samples=max_samples)
+    candidates = heapq.nsmallest(max_samples, keys)
+    samples = _sample_hashes(candidates, max_samples=max_samples)
+    if len(samples) >= min(max_samples, n):
+        return samples
+    # Duplicate sanitized values (e.g. multiple hostile keys mapping to <redacted>): exact fallback.
+    return _sample_hashes(sorted(keys), max_samples=max_samples)
 
 
 def diff_sidecars(
@@ -1175,16 +1378,16 @@ def diff_sidecars(
     max_samples: int = DEFAULT_MAX_SAMPLE_HASHES,
 ) -> dict[str, Any]:
     """Compare baseline and current sidecar stage maps and return a sanitized diff summary."""
-    baseline_keys = set(baseline_stages.keys())
-    current_keys = set(current_stages.keys())
-    added_keys = sorted(current_keys - baseline_keys)
-    removed_keys = sorted(baseline_keys - current_keys)
-    common_keys = sorted(baseline_keys & current_keys)
+    baseline_keys = baseline_stages.keys()
+    current_keys = current_stages.keys()
+    added_keys = current_keys - baseline_keys
+    removed_keys = baseline_keys - current_keys
+    common_keys = baseline_keys & current_keys
 
     changed_keys: list[str] = []
     unchanged_count = 0
     for key in common_keys:
-        if _stage_canonical_json(baseline_stages[key]) == _stage_canonical_json(current_stages[key]):
+        if _json_equal(baseline_stages[key], current_stages[key]):
             unchanged_count += 1
         else:
             changed_keys.append(key)
@@ -1213,9 +1416,9 @@ def diff_sidecars(
         "unchanged_count": unchanged_count,
         "added_by_stage": added_by_stage,
         "removed_by_stage": removed_by_stage,
-        "added_sample_hashes": _sample_hashes(added_keys, max_samples=max_samples),
-        "removed_sample_hashes": _sample_hashes(removed_keys, max_samples=max_samples),
-        "changed_sample_hashes": _sample_hashes(changed_keys, max_samples=max_samples),
+        "added_sample_hashes": _sample_smallest_hashes(added_keys, max_samples=max_samples),
+        "removed_sample_hashes": _sample_smallest_hashes(removed_keys, max_samples=max_samples),
+        "changed_sample_hashes": _sample_smallest_hashes(changed_keys, max_samples=max_samples),
     }
 
 
@@ -1290,6 +1493,24 @@ def build_interstage_sidecar(sidecar_doc: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _stage_version_flags(stage_obj: dict[str, Any]) -> tuple[bool, bool, int]:
+    """Return `(has_v2_root_tbo, has_v3_unresolved, unresolved_count)` in a single bindings pass."""
+    has_v2 = False
+    unres = 0
+    bindings = stage_obj.get("bindings")
+    if isinstance(bindings, list):
+        for b in bindings:
+            if not isinstance(b, dict):
+                continue
+            src = b.get("source")
+            if isinstance(src, dict):
+                if "unresolved" in src:
+                    unres += 1
+                elif not has_v2 and src.get("root_descriptor") is True and "table_byte_offset" in src:
+                    has_v2 = True
+    return has_v2, unres > 0, unres
+
+
 def build(
     docs: list[Any],
     existing_stages: dict[str, Any] | None = None,
@@ -1298,19 +1519,37 @@ def build(
 ) -> tuple[dict[str, Any], dict[str, int]]:
     stages: dict[str, Any] = dict(existing_stages) if existing_stages else {}
     skipped: dict[str, int] = {}
+    had_existing = bool(existing_stages)
+    has_v2 = False
+    has_v3 = False
+    overwrote_existing_v2_or_v3 = False
+
     for doc in docs:
         for entry in entries_of(doc):
             key, stage, why = convert(entry, unresolved=unresolved)
             if stage is None:
                 skipped[why] = skipped.get(why, 0) + 1
                 continue
+            stage_v2, stage_v3, stage_unres = _stage_version_flags(stage)
             old = stages.get(key)
-            if old is not None and _unresolved_count(old) < _unresolved_count(stage):
-                continue  # never trade a fully traced entry for one with unresolved bindings
+            if old is not None:
+                if stage_unres > 0 and _unresolved_count(old) < stage_unres:
+                    continue  # never trade a fully traced entry for one with unresolved bindings
+                overwrote_existing_v2_or_v3 = True
+            if stage_v3:
+                has_v3 = True
+            elif stage_v2:
+                has_v2 = True
             stages[key] = stage
-    if _stages_require_v3(stages):
+
+    if not has_v3 and (had_existing or overwrote_existing_v2_or_v3):
+        has_v3 = _stages_require_v3(stages)
+    if not has_v3 and not has_v2 and (had_existing or overwrote_existing_v2_or_v3):
+        has_v2 = _stages_require_v2(stages)
+
+    if has_v3:
         out_version = VERSION_UNRESOLVED
-    elif _stages_require_v2(stages):
+    elif has_v2:
         out_version = VERSION_ROOT_TABLE_OFFSET
     else:
         out_version = VERSION
@@ -1337,12 +1576,14 @@ def build_missing_sources_report(
     for doc in docs:
         for entry in entries_of(doc):
             # Per-cause skip/unresolved breakdown under active conversion mode
-            _k_active, active_stage_obj, active_why = convert(entry, unresolved=unresolved)
+            k_active, active_stage_obj, active_why = convert(entry, unresolved=unresolved)
+            entry_had_unresolved = False
             if active_stage_obj is None:
                 skipped_causes[active_why] = skipped_causes.get(active_why, 0) + 1
             else:
                 for b in active_stage_obj.get("bindings", []):
                     if isinstance(b, dict) and is_unresolved_source(b.get("source")):
+                        entry_had_unresolved = True
                         raw_k = b.get("kind")
                         mapped_k = KIND_MAP.get(raw_k) if isinstance(raw_k, str) else None
                         k_label = mapped_k if mapped_k is not None else _sanitize_label(raw_k, fallback="unknown")
@@ -1350,11 +1591,21 @@ def build_missing_sources_report(
                         r_label = _unresolved_reason_label(b["source"])
                         unresolved_by_reason_raw[r_label] = unresolved_by_reason_raw.get(r_label, 0) + 1
 
-            # Missing-source breakdown always reflects what the translator left untraceable
-            key, stage_obj, why = convert(entry)
+            # Missing-source breakdown always reflects what the translator left untraceable.
+            # When unresolved=False, the active conversion result IS already convert(entry).
+            if not unresolved:
+                key, stage_obj, why = k_active, active_stage_obj, active_why
+            elif active_stage_obj is not None and not entry_had_unresolved:
+                continue
+            elif active_stage_obj is None and active_why != "writable binding without source":
+                continue
+            else:
+                key, stage_obj, why = convert(entry)
+
             if stage_obj is not None or why != "binding without source":
                 continue
-            stage = stage_name(str(entry.get("stage", "")))
+            raw_stage = entry.get("stage", "")
+            stage = _STAGE_NAME_MAP.get(raw_stage) if type(raw_stage) is str else _STAGE_NAME_MAP.get(str(raw_stage))
             if stage is None:
                 continue
             total_skipped += 1
@@ -1570,12 +1821,17 @@ def main(argv: list[str] | None = None) -> int:
             unresolved=args.unresolved_sources,
         )
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(json.dumps(sidecar, indent=1) + "\n", encoding="utf-8")
+        with args.out.open("w", encoding="utf-8") as f:
+            json.dump(sidecar, f, indent=1)
+            f.write("\n")
 
         if args.report_missing_sources is not None:
             report = build_missing_sources_report(docs, unresolved=args.unresolved_sources)
             args.report_missing_sources.parent.mkdir(parents=True, exist_ok=True)
-            args.report_missing_sources.write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
+            with args.report_missing_sources.open("w", encoding="utf-8") as f:
+                json.dump(report, f, indent=1)
+                f.write("\n")
+        docs.clear()
 
         stages_written = len(sidecar["stages"])
     else:
@@ -1603,10 +1859,9 @@ def main(argv: list[str] | None = None) -> int:
     if interstage_target is not None:
         interstage_doc = build_interstage_sidecar(sidecar)
         interstage_target.parent.mkdir(parents=True, exist_ok=True)
-        interstage_target.write_text(
-            json.dumps(interstage_doc, separators=(",", ":")) + "\n",
-            encoding="utf-8",
-        )
+        with interstage_target.open("w", encoding="utf-8") as f:
+            json.dump(interstage_doc, f, separators=(",", ":"))
+            f.write("\n")
         interstage_stages_written = len(interstage_doc["stages"])
 
     stage_summary = summarize_stages(sidecar["stages"])

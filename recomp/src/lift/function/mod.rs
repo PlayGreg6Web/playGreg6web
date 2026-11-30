@@ -55,7 +55,7 @@ pub(super) use self::flags::FlagSource;
 pub(super) use self::mul_div::{SDIV128_IR, UDIV128_IR, UMUL128_IR};
 pub(super) use atomics::CMPXCHG16B_IR;
 pub(super) use bit_ops::{PDEP_IR, PEXT_IR};
-pub(super) use integer::CRC32C_IR;
+pub(super) use integer::{CRC32C_IR, crc32c_wide_ir};
 
 const GPR_NAMES: [&str; 16] = [
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",

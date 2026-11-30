@@ -104,6 +104,7 @@ const PREVENT_DEFAULT_KEYS = new Set([
 ]);
 
 const EMPTY_ARRAY = Object.freeze([]);
+const PASSIVE_LISTENER_OPTS = Object.freeze({ passive: true });
 
 const EDITABLE_TAG_NAMES = new Set(['INPUT', 'TEXTAREA', 'SELECT']);
 
@@ -334,6 +335,104 @@ export const CHROME_LEGAL_TERMS_ACCEPT_OFFSETS = Object.freeze([
   Object.freeze({ offsetMs: 12000, holdMs: 220, button: INPUT_BUTTONS.A }),
 ]);
 
+// Full-scroll + parity-breaking ROCKSTAR GAMES LEGAL TERMS & POLICIES accept sequence (Refs #663, #2419).
+// Live Chrome (45-60 FPS) findings:
+//   1. Holding ry: -0.95 for 900 ms only scrolled ~15% down Terms of Service (~6.0 s for 100% at -0.95,
+//      ~5.8 s at full -1.0 matching native RDown = -1.0f), leaving the document un-scrolled and blocking
+//      Confirm >. Holding ry: -1.0 for 8500 ms (Stage 1) / 7500 ms (recovery stages) scrolls both Privacy
+//      Policy and Terms of Service 100% to the bottom with generous frame-rate headroom.
+//   2. Repeating (toggle Row 0 + toggle Row 1 + Confirm >) unchecks already-checked boxes on repeat loops
+//      and livelocks forever on out-of-phase states (1, 0) <-> (0, 1) because (r0^1)^(r1^1) == r0^r1.
+//      This 4-stage Gray-code sequence advances fresh (0, 0) on Stage 1 (with a safe Row-2 Down+A retry
+//      that never touches Row 0/1 checkboxes), then breaks XOR parity across Stages 2-4 (single-row toggles
+//      with full scrolls + Confirm >) so EVERY initial checkbox state {(0,0), (1,0), (0,1), (1,1)} reaches
+//      (1, 1) + Confirm > inside a single 70 s cycle with >= 200 ms holds, >= 250 ms gaps, and zero B.
+export const CHROME_LEGAL_TERMS_SCROLL_HOLD_MS = 8500;
+export const CHROME_LEGAL_TERMS_RECOVERY_SCROLL_HOLD_MS = 7500;
+export const CHROME_LEGAL_TERMS_FULL_SCROLL_PERIOD_MS = 70000;
+
+export const CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS = Object.freeze([
+  // Stage 1 (Primary pass, 0..25420 ms): fresh (0, 0) -> full 8.5 s scroll + A on Row 0 (Privacy Policy) ->
+  // full 8.5 s scroll + A on Row 1 (Terms of Service) -> Row 2 (Confirm >) A + safe Row 2 Down clamp + A retry.
+  Object.freeze({ offsetMs: 0, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 450, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 900, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 1350, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 1800, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 2250, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({
+    offsetMs: 2700,
+    holdMs: CHROME_LEGAL_TERMS_SCROLL_HOLD_MS,
+    sticks: Object.freeze({ ry: -1.0 }),
+  }),
+  Object.freeze({ offsetMs: 11600, holdMs: 220, button: INPUT_BUTTONS.A }),
+  Object.freeze({ offsetMs: 12400, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_DOWN }),
+  Object.freeze({
+    offsetMs: 13000,
+    holdMs: CHROME_LEGAL_TERMS_SCROLL_HOLD_MS,
+    sticks: Object.freeze({ ry: -1.0 }),
+  }),
+  Object.freeze({ offsetMs: 21900, holdMs: 220, button: INPUT_BUTTONS.A }),
+  Object.freeze({ offsetMs: 22700, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_DOWN }),
+  Object.freeze({ offsetMs: 23500, holdMs: 220, button: INPUT_BUTTONS.A }),
+  Object.freeze({ offsetMs: 24500, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_DOWN }),
+  Object.freeze({ offsetMs: 25200, holdMs: 220, button: INPUT_BUTTONS.A }),
+
+  // Stage 2 (Gray-code recovery A, 26400..39420 ms): Row 0 ONLY + full 7.5 s scroll -> Confirm >.
+  // Resolves initial (1, 0) [now (0, 1) after Stage 1] -> (1, 1) -> Confirm >.
+  Object.freeze({ offsetMs: 26400, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 26850, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 27300, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 27750, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 28200, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 28650, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({
+    offsetMs: 29100,
+    holdMs: CHROME_LEGAL_TERMS_RECOVERY_SCROLL_HOLD_MS,
+    sticks: Object.freeze({ ry: -1.0 }),
+  }),
+  Object.freeze({ offsetMs: 37000, holdMs: 220, button: INPUT_BUTTONS.A }),
+  Object.freeze({ offsetMs: 37800, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_DOWN }),
+  Object.freeze({ offsetMs: 38400, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_DOWN }),
+  Object.freeze({ offsetMs: 39200, holdMs: 220, button: INPUT_BUTTONS.A }),
+
+  // Stage 3 (Gray-code recovery B, 40400..53420 ms): Row 1 ONLY + full 7.5 s scroll -> Confirm >.
+  // Resolves initial (1, 1) [now (1, 0) after Stages 1-2] -> (1, 1) -> Confirm >.
+  Object.freeze({ offsetMs: 40400, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 40850, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 41300, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 41750, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 42200, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 42650, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 43100, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_DOWN }),
+  Object.freeze({
+    offsetMs: 43700,
+    holdMs: CHROME_LEGAL_TERMS_RECOVERY_SCROLL_HOLD_MS,
+    sticks: Object.freeze({ ry: -1.0 }),
+  }),
+  Object.freeze({ offsetMs: 51600, holdMs: 220, button: INPUT_BUTTONS.A }),
+  Object.freeze({ offsetMs: 52400, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_DOWN }),
+  Object.freeze({ offsetMs: 53200, holdMs: 220, button: INPUT_BUTTONS.A }),
+
+  // Stage 4 (Gray-code recovery C, 54400..67420 ms): Row 0 ONLY + full 7.5 s scroll -> Confirm >.
+  // Resolves initial (0, 1) [now (0, 1) after Stages 1-3] -> (1, 1) -> Confirm >.
+  Object.freeze({ offsetMs: 54400, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 54850, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 55300, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 55750, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 56200, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({ offsetMs: 56650, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_UP }),
+  Object.freeze({
+    offsetMs: 57100,
+    holdMs: CHROME_LEGAL_TERMS_RECOVERY_SCROLL_HOLD_MS,
+    sticks: Object.freeze({ ry: -1.0 }),
+  }),
+  Object.freeze({ offsetMs: 65000, holdMs: 220, button: INPUT_BUTTONS.A }),
+  Object.freeze({ offsetMs: 65800, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_DOWN }),
+  Object.freeze({ offsetMs: 66400, holdMs: CHROME_MENU_FLOW_4_HOLD_MS, button: INPUT_BUTTONS.DPAD_DOWN }),
+  Object.freeze({ offsetMs: 67200, holdMs: 220, button: INPUT_BUTTONS.A }),
+]);
+
 function expandOffsetCycle(events, baseMs, offsets) {
   for (let i = 0; i < offsets.length; i++) {
     const step = offsets[i];
@@ -411,8 +510,9 @@ function buildChromeMenuFlow4Events() {
 // - Phase 1 (0s..10s): Start Screen A presses at 2s, 4s, 6s to start 4K Bink2 intro.
 // - Phase 2 (35s..80s): 3x 15 s-spaced _menu_cycle rounds (Up x6, Down, Down, A at 35s, 50s, 65s)
 //   to pass LEGAL NOTICES right after Bink2 settles and reach ROCKSTAR GAMES LEGAL TERMS & POLICIES.
-// - Phase 3 (85s+, looping every 16 s): CHROME_LEGAL_TERMS_ACCEPT_OFFSETS to check Privacy Policy
-//   + Terms of Service, click Confirm >, and enter Main Menu / Story (never presses B).
+// - Phase 3 (85s+, looping every 70 s): CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS (full 8.5 s
+//   ry: -1.0 right-stick scroll on Privacy Policy & Terms of Service + 4-stage Gray-code recovery)
+//   to check both boxes, click Confirm > without toggle-off livelock, and enter Main Menu / Story (never B).
 function buildChromeMenuFlow5Events() {
   const events = [];
   for (const atMs of [2000, 4000, 6000]) {
@@ -441,12 +541,11 @@ function buildChromeToIngameEvents() {
   for (let round = 0; round < 9; round++) {
     expandOffsetCycle(events, 80000 + round * 14000, CHROME_MENU_FLOW_4_CYCLE_OFFSETS);
   }
-  // Phase 3 (210s..274s): 4 rounds of 16 s CHROME_LEGAL_TERMS_ACCEPT_OFFSETS to check BOTH
-  // Privacy Policy & Terms of Service checkboxes and click "Confirm >" ("Confirm setup and
-  // start the game.").
-  for (let round = 0; round < 4; round++) {
-    expandOffsetCycle(events, 210000 + round * 16000, CHROME_LEGAL_TERMS_ACCEPT_OFFSETS);
-  }
+  // Phase 3 (210s..277.42s): Single 4-stage full-scroll + Gray-code CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS
+  // pass (8.5 s ry: -1.0 full scroll on Privacy Policy & Terms of Service + safe Row-2 Confirm > retry +
+  // parity-breaking single-row recovery stages) so every initial checkbox state advances cleanly past
+  // "Confirm >" into Loading Screen -> Main Menu without partial-scroll stalls or repeat-loop toggle-off.
+  expandOffsetCycle(events, 210000, CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS);
   // Phase 4a (280s..340s): Main Menu -> Story Mode / New Game selection (spaced A every 4000 ms,
   // holdMs: 220, 16 presses: 280000..340000 ms, never pressing B).
   for (let atMs = 280000; atMs <= 340000; atMs += 4000) {
@@ -574,10 +673,11 @@ function buildChromeMenuFlow2Events() {
 //   Experience / Finish Setup (Phase 1: spaced A every 3000 ms from 5000 ms through 74000 ms, stopping
 //   before warm LEGAL NOTICES so plain A never opens Row 0 Copyright) -> LEGAL NOTICES "Next >"
 //   (Phase 2: 9 rounds of 14 s _menu_cycle from 80000 ms through 206000 ms covering both warm and cold
-//   boots) -> ROCKSTAR GAMES LEGAL TERMS & POLICIES 2-checkbox + "Confirm >" accept (Phase 3: 4 rounds
-//   of 16 s CHROME_LEGAL_TERMS_ACCEPT_OFFSETS from 210000 ms through 274000 ms) -> Main Menu / Story
-//   Mode selection & gentle in-game movement/camera probes (Phase 4: spaced A every 4000 ms through
-//   340000 ms, then A + left-stick forward / right-stick look sweeps through 420000 ms; bounded, never B).
+//   boots) -> ROCKSTAR GAMES LEGAL TERMS & POLICIES 2-checkbox + "Confirm >" accept (Phase 3: 4-stage
+//   full-scroll Gray-code CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS from 210000 ms through 277420 ms)
+//   -> Main Menu / Story Mode selection & gentle in-game movement/camera probes (Phase 4: spaced A every
+//   4000 ms through 340000 ms, then A + left-stick forward / right-stick look sweeps through 420000 ms;
+//   bounded, never B).
 export const INPUT_SCRIPT_PRESETS = Object.freeze({
   'start-screen': Object.freeze({
     name: 'start-screen',
@@ -774,13 +874,14 @@ export const INPUT_SCRIPT_PRESETS = Object.freeze({
   'chrome-menu-flow-5': Object.freeze({
     name: 'chrome-menu-flow-5',
     events: buildChromeMenuFlow5Events(),
-    // Phase 3 (W364): Looping 16 s CHROME_LEGAL_TERMS_ACCEPT_OFFSETS from 85000 ms
-    // (Up x6, right-stick scroll, A [Privacy Policy], Down, right-stick scroll,
-    // A [Terms of Service], Down, A [Confirm >], A; >= 200 ms holds, never presses B).
+    // Phase 3 (W364 + #663/#2419 full-scroll Gray-code fix): Looping 70 s
+    // CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS from 85000 ms (full 8.5 s ry: -1.0 right-stick
+    // scroll on Privacy Policy & Terms of Service, safe Row-2 Confirm > retry, and parity-breaking
+    // single-row recovery stages; >= 200 ms holds, never presses B).
     loop: Object.freeze({
       startMs: 85000,
-      periodMs: 16000,
-      events: CHROME_LEGAL_TERMS_ACCEPT_OFFSETS,
+      periodMs: CHROME_LEGAL_TERMS_FULL_SCROLL_PERIOD_MS,
+      events: CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS,
     }),
   }),
   'chrome-menu-flow-6': Object.freeze({
@@ -794,8 +895,8 @@ export const INPUT_SCRIPT_PRESETS = Object.freeze({
     events: buildChromeMenuFlow5Events(),
     loop: Object.freeze({
       startMs: 85000,
-      periodMs: 16000,
-      events: CHROME_LEGAL_TERMS_ACCEPT_OFFSETS,
+      periodMs: CHROME_LEGAL_TERMS_FULL_SCROLL_PERIOD_MS,
+      events: CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS,
     }),
   }),
   'chrome-to-ingame': Object.freeze({
@@ -1193,6 +1294,13 @@ export class ScriptedInputPlayer {
       this._mode = 'events';
       this._rule = null;
       this._events = Object.freeze(normalized);
+      let maxEventEndMs = 0;
+      for (let i = 0; i < normalized.length; i++) {
+        if (normalized[i].endMs > maxEventEndMs) {
+          maxEventEndMs = normalized[i].endMs;
+        }
+      }
+      this._maxEventEndMs = maxEventEndMs;
       this._loop = normalizedLoop;
       this._endMs = endMs;
       this._maxPresses = maxPresses;
@@ -1234,6 +1342,7 @@ export class ScriptedInputPlayer {
         triggers,
       });
       this._events = EMPTY_ARRAY;
+      this._maxEventEndMs = 0;
       this._loop = null;
       this._endMs = endMs;
       this._maxPresses = maxPresses;
@@ -1295,35 +1404,80 @@ export class ScriptedInputPlayer {
     this._scriptedPressesSent = 0;
     this._lastScriptedButton = null;
     this._currentMask = 0;
+    this._currentActiveEventCount = 0;
+    this._currentHasSticks = false;
+    this._currentLx = 0;
+    this._currentLy = 0;
+    this._currentRx = 0;
+    this._currentRy = 0;
+    this._currentHasTriggers = false;
+    this._currentLt = 0;
+    this._currentRt = 0;
     this._currentSticks = null;
     this._currentTriggers = null;
     this._timerId = null;
     this._intervalId = null;
     this._runToken = 0;
+    this._timerToken = 0;
     this._reanchoredInitialEventsApplied = false;
+
+    // Pre-allocated monomorphic scratch objects for zero-allocation steady-state _tick()/step().
+    this._tickSticksScratch = { lx: 0, ly: 0, rx: 0, ry: 0 };
+    this._tickTriggersScratch = { lt: 0, rt: 0 };
+    this._tickSamplePlain = { buttonsMask: 0, activeEventCount: 0 };
+    this._tickSampleSticks = {
+      buttonsMask: 0,
+      activeEventCount: 0,
+      sticks: this._tickSticksScratch,
+    };
+    this._tickSampleTriggers = {
+      buttonsMask: 0,
+      activeEventCount: 0,
+      triggers: this._tickTriggersScratch,
+    };
+    this._tickSampleBoth = {
+      buttonsMask: 0,
+      activeEventCount: 0,
+      sticks: this._tickSticksScratch,
+      triggers: this._tickTriggersScratch,
+    };
+    this._stateScratch = {
+      active: false,
+      preset: presetName,
+      activePreset: null,
+      elapsedMs: 0,
+      elapsedScriptMs: 0,
+      pressCount: 0,
+      scriptedPressesSent: 0,
+      lastScriptedButton: null,
+      currentMask: 0,
+    };
+    this._boundOnTimeout = () => {
+      this._timerId = null;
+      this._tick(this._timerToken);
+    };
+    this._boundOnInterval = () => {
+      this._tick(this._timerToken);
+    };
   }
 
   _setBridgeSink(sinkFn) {
     this._bridgeSink = typeof sinkFn === 'function' ? sinkFn : null;
   }
 
-  /**
-   * Pure deterministic evaluation at `elapsedMs` (ms since playback start).
-   * Returns `{ buttonsMask, activeEventCount }` (plus `sticks` / `triggers` when set by an active event).
-   */
-  sampleAt(elapsedMs, reuseIdle = false) {
+  _sampleInternal(elapsedMs, reuseIdle, useScratch) {
     if (!Number.isFinite(elapsedMs) || elapsedMs < 0) {
-      return reuseIdle ? EMPTY_SCRIPT_SAMPLE : { buttonsMask: 0, activeEventCount: 0 };
+      return reuseIdle || useScratch ? EMPTY_SCRIPT_SAMPLE : { buttonsMask: 0, activeEventCount: 0 };
     }
 
     if (this._mode === 'repeating') {
       const { startMs, holdMs, periodMs, endMs, maxPresses, buttonsMask, sticks, triggers } =
         this._rule;
       if (maxPresses === 0 || elapsedMs < startMs) {
-        return reuseIdle ? EMPTY_SCRIPT_SAMPLE : { buttonsMask: 0, activeEventCount: 0 };
+        return reuseIdle || useScratch ? EMPTY_SCRIPT_SAMPLE : { buttonsMask: 0, activeEventCount: 0 };
       }
       if (endMs !== null && (endMs <= startMs || elapsedMs >= endMs)) {
-        return reuseIdle ? EMPTY_SCRIPT_SAMPLE : { buttonsMask: 0, activeEventCount: 0 };
+        return reuseIdle || useScratch ? EMPTY_SCRIPT_SAMPLE : { buttonsMask: 0, activeEventCount: 0 };
       }
 
       let maxK = Math.floor((elapsedMs - startMs) / periodMs);
@@ -1334,12 +1488,12 @@ export class ScriptedInputPlayer {
         maxK = Math.min(maxK, Math.ceil((endMs - startMs) / periodMs) - 1);
       }
       if (maxK < 0) {
-        return reuseIdle ? EMPTY_SCRIPT_SAMPLE : { buttonsMask: 0, activeEventCount: 0 };
+        return reuseIdle || useScratch ? EMPTY_SCRIPT_SAMPLE : { buttonsMask: 0, activeEventCount: 0 };
       }
 
       const latestEnd = startMs + maxK * periodMs + holdMs;
       if (elapsedMs >= latestEnd) {
-        return reuseIdle ? EMPTY_SCRIPT_SAMPLE : { buttonsMask: 0, activeEventCount: 0 };
+        return reuseIdle || useScratch ? EMPTY_SCRIPT_SAMPLE : { buttonsMask: 0, activeEventCount: 0 };
       }
 
       let activeEventCount = 1;
@@ -1352,6 +1506,31 @@ export class ScriptedInputPlayer {
           lowK -= 1;
         }
         activeEventCount = Math.max(1, maxK - lowK + 1);
+      }
+
+      if (useScratch) {
+        if (sticks) {
+          const s = this._tickSticksScratch;
+          s.lx = sticks.lx ?? 0;
+          s.ly = sticks.ly ?? 0;
+          s.rx = sticks.rx ?? 0;
+          s.ry = sticks.ry ?? 0;
+        }
+        if (triggers) {
+          const t = this._tickTriggersScratch;
+          t.lt = triggers.lt ?? 0;
+          t.rt = triggers.rt ?? 0;
+        }
+        const target = sticks
+          ? triggers
+            ? this._tickSampleBoth
+            : this._tickSampleSticks
+          : triggers
+            ? this._tickSampleTriggers
+            : this._tickSamplePlain;
+        target.buttonsMask = buttonsMask;
+        target.activeEventCount = activeEventCount;
+        return target;
       }
 
       const result = { buttonsMask, activeEventCount };
@@ -1383,23 +1562,26 @@ export class ScriptedInputPlayer {
     let lt = 0;
     let rt = 0;
 
-    for (let i = 0; i < this._events.length; i++) {
-      const ev = this._events[i];
-      if (ev.atMs > elapsedMs) break;
-      if (elapsedMs < ev.endMs) {
-        buttonsMask = (buttonsMask | ev.buttonsMask) >>> 0;
-        activeEventCount += 1;
-        if (ev.sticks) {
-          hasSticks = true;
-          if (ev.sticks.lx !== null) lx = ev.sticks.lx;
-          if (ev.sticks.ly !== null) ly = ev.sticks.ly;
-          if (ev.sticks.rx !== null) rx = ev.sticks.rx;
-          if (ev.sticks.ry !== null) ry = ev.sticks.ry;
-        }
-        if (ev.triggers) {
-          hasTriggers = true;
-          if (ev.triggers.lt !== null) lt = ev.triggers.lt;
-          if (ev.triggers.rt !== null) rt = ev.triggers.rt;
+    if (elapsedMs < this._maxEventEndMs) {
+      const events = this._events;
+      for (let i = 0; i < events.length; i++) {
+        const ev = events[i];
+        if (ev.atMs > elapsedMs) break;
+        if (elapsedMs < ev.endMs) {
+          buttonsMask = (buttonsMask | ev.buttonsMask) >>> 0;
+          activeEventCount += 1;
+          if (ev.sticks) {
+            hasSticks = true;
+            if (ev.sticks.lx !== null) lx = ev.sticks.lx;
+            if (ev.sticks.ly !== null) ly = ev.sticks.ly;
+            if (ev.sticks.rx !== null) rx = ev.sticks.rx;
+            if (ev.sticks.ry !== null) ry = ev.sticks.ry;
+          }
+          if (ev.triggers) {
+            hasTriggers = true;
+            if (ev.triggers.lt !== null) lt = ev.triggers.lt;
+            if (ev.triggers.rt !== null) rt = ev.triggers.rt;
+          }
         }
       }
     }
@@ -1459,8 +1641,33 @@ export class ScriptedInputPlayer {
       }
     }
 
-    if (reuseIdle && buttonsMask === 0 && activeEventCount === 0 && !hasSticks && !hasTriggers) {
+    if ((reuseIdle || useScratch) && buttonsMask === 0 && activeEventCount === 0 && !hasSticks && !hasTriggers) {
       return EMPTY_SCRIPT_SAMPLE;
+    }
+
+    if (useScratch) {
+      if (hasSticks) {
+        const s = this._tickSticksScratch;
+        s.lx = lx;
+        s.ly = ly;
+        s.rx = rx;
+        s.ry = ry;
+      }
+      if (hasTriggers) {
+        const t = this._tickTriggersScratch;
+        t.lt = lt;
+        t.rt = rt;
+      }
+      const target = hasSticks
+        ? hasTriggers
+          ? this._tickSampleBoth
+          : this._tickSampleSticks
+        : hasTriggers
+          ? this._tickSampleTriggers
+          : this._tickSamplePlain;
+      target.buttonsMask = buttonsMask;
+      target.activeEventCount = activeEventCount;
+      return target;
     }
 
     const result = { buttonsMask, activeEventCount };
@@ -1471,6 +1678,14 @@ export class ScriptedInputPlayer {
       result.triggers = { lt, rt };
     }
     return result;
+  }
+
+  /**
+   * Pure deterministic evaluation at `elapsedMs` (ms since playback start).
+   * Returns `{ buttonsMask, activeEventCount }` (plus `sticks` / `triggers` when set by an active event).
+   */
+  sampleAt(elapsedMs, reuseIdle = false) {
+    return this._sampleInternal(elapsedMs, reuseIdle, false);
   }
 
   /**
@@ -1568,13 +1783,16 @@ export class ScriptedInputPlayer {
     }
 
     let nextMs = Infinity;
-    for (let i = 0; i < this._events.length; i++) {
-      const ev = this._events[i];
-      if (ev.atMs > t && ev.atMs < nextMs) {
-        nextMs = ev.atMs;
-      }
-      if (ev.endMs > t && ev.endMs < nextMs) {
-        nextMs = ev.endMs;
+    if (t < this._maxEventEndMs) {
+      const events = this._events;
+      for (let i = 0; i < events.length; i++) {
+        const ev = events[i];
+        if (ev.atMs > t && ev.atMs < nextMs) {
+          nextMs = ev.atMs;
+        }
+        if (ev.endMs > t && ev.endMs < nextMs) {
+          nextMs = ev.endMs;
+        }
       }
     }
 
@@ -1651,8 +1869,49 @@ export class ScriptedInputPlayer {
       this._bridgeSink(sample);
     }
     if (this._onSample) {
-      this._onSample(sample, this.getState());
+      let emitted = sample;
+      if (
+        sample === this._tickSamplePlain ||
+        sample === this._tickSampleSticks ||
+        sample === this._tickSampleTriggers ||
+        sample === this._tickSampleBoth
+      ) {
+        emitted = {
+          buttonsMask: sample.buttonsMask,
+          activeEventCount: sample.activeEventCount,
+        };
+        if (sample.sticks) {
+          emitted.sticks = {
+            lx: sample.sticks.lx,
+            ly: sample.sticks.ly,
+            rx: sample.sticks.rx,
+            ry: sample.sticks.ry,
+          };
+        }
+        if (sample.triggers) {
+          emitted.triggers = {
+            lt: sample.triggers.lt,
+            rt: sample.triggers.rt,
+          };
+        }
+      }
+      this._onSample(emitted, this.getState());
     }
+  }
+
+  _clearCurrentSampleState() {
+    this._currentMask = 0;
+    this._currentActiveEventCount = 0;
+    this._currentHasSticks = false;
+    this._currentLx = 0;
+    this._currentLy = 0;
+    this._currentRx = 0;
+    this._currentRy = 0;
+    this._currentHasTriggers = false;
+    this._currentLt = 0;
+    this._currentRt = 0;
+    this._currentSticks = null;
+    this._currentTriggers = null;
   }
 
   _tick(expectedToken, elapsedOverride) {
@@ -1664,22 +1923,42 @@ export class ScriptedInputPlayer {
         : Math.max(0, this._nowFn() - this._startedAt);
 
     const prevMask = this._currentMask;
-    const sample = this.sampleAt(elapsedMs, true);
+    const sample = this._sampleInternal(elapsedMs, true, true);
     const nextMask = sample.buttonsMask >>> 0;
     const nextSticks = sample.sticks || null;
     const nextTriggers = sample.triggers || null;
+    const nextLx = nextSticks ? nextSticks.lx : 0;
+    const nextLy = nextSticks ? nextSticks.ly : 0;
+    const nextRx = nextSticks ? nextSticks.rx : 0;
+    const nextRy = nextSticks ? nextSticks.ry : 0;
+    const nextLt = nextTriggers ? nextTriggers.lt : 0;
+    const nextRt = nextTriggers ? nextTriggers.rt : 0;
+
+    this._currentActiveEventCount = sample.activeEventCount;
     const changed =
       nextMask !== prevMask ||
-      !scriptSticksEqual(nextSticks, this._currentSticks) ||
-      !scriptTriggersEqual(nextTriggers, this._currentTriggers);
+      nextLx !== this._currentLx ||
+      nextLy !== this._currentLy ||
+      nextRx !== this._currentRx ||
+      nextRy !== this._currentRy ||
+      nextLt !== this._currentLt ||
+      nextRt !== this._currentRt;
 
     if (changed) {
       const prevPressCount = this._pressCount;
       const newPressCount = Math.max(prevPressCount, this.pressCountAt(elapsedMs));
       this._pressCount = newPressCount;
       this._currentMask = nextMask;
-      this._currentSticks = nextSticks;
-      this._currentTriggers = nextTriggers;
+      this._currentHasSticks = nextSticks !== null;
+      this._currentLx = nextLx;
+      this._currentLy = nextLy;
+      this._currentRx = nextRx;
+      this._currentRy = nextRy;
+      this._currentHasTriggers = nextTriggers !== null;
+      this._currentLt = nextLt;
+      this._currentRt = nextRt;
+      this._currentSticks = nextSticks ? this._tickSticksScratch : null;
+      this._currentTriggers = nextTriggers ? this._tickTriggersScratch : null;
       if (nextMask !== 0) {
         const newlyPressed = (nextMask & ~prevMask) >>> 0;
         if (newlyPressed !== 0) {
@@ -1693,6 +1972,19 @@ export class ScriptedInputPlayer {
       }
       this._emitSample(sample);
       if (!this._active || expectedToken !== this._runToken) return;
+    }
+
+    const canNeverComplete =
+      this._useInterval &&
+      this._endMs === null &&
+      ((this._mode === 'events' &&
+        this._loop !== null &&
+        this._loop.maxLoopPresses === null) ||
+        (this._mode === 'repeating' &&
+          this._rule !== null &&
+          this._rule.maxPresses === null));
+    if (canNeverComplete) {
+      return;
     }
 
     const nextMs = this.nextTransitionMs(elapsedMs);
@@ -1713,10 +2005,8 @@ export class ScriptedInputPlayer {
         this._timerId = null;
       }
       const delay = Math.max(0, Math.ceil(nextMs - elapsedMs));
-      this._timerId = this._setTimeoutFn(() => {
-        this._timerId = null;
-        this._tick(expectedToken);
-      }, delay);
+      this._timerToken = expectedToken;
+      this._timerId = this._setTimeoutFn(this._boundOnTimeout, delay);
     }
   }
 
@@ -1726,8 +2016,8 @@ export class ScriptedInputPlayer {
   start() {
     const hadHeldState =
       this._currentMask !== 0 ||
-      this._currentSticks !== null ||
-      this._currentTriggers !== null;
+      this._currentHasSticks ||
+      this._currentHasTriggers;
     this._clearTimers();
     this._runToken += 1;
     const token = this._runToken;
@@ -1737,9 +2027,7 @@ export class ScriptedInputPlayer {
     this._pressCount = 0;
     this._scriptedPressesSent = 0;
     this._lastScriptedButton = null;
-    this._currentMask = 0;
-    this._currentSticks = null;
-    this._currentTriggers = null;
+    this._clearCurrentSampleState();
     this._active = true;
 
     this._tick(token, 0);
@@ -1747,11 +2035,11 @@ export class ScriptedInputPlayer {
     if (
       hadHeldState &&
       this._currentMask === 0 &&
-      this._currentSticks === null &&
-      this._currentTriggers === null &&
+      !this._currentHasSticks &&
+      !this._currentHasTriggers &&
       token === this._runToken
     ) {
-      this._emitSample({ buttonsMask: 0, activeEventCount: 0 });
+      this._emitSample(EMPTY_SCRIPT_SAMPLE);
     }
 
     if (
@@ -1760,9 +2048,8 @@ export class ScriptedInputPlayer {
       this._useInterval &&
       typeof this._setIntervalFn === 'function'
     ) {
-      this._intervalId = this._setIntervalFn(() => {
-        this._tick(token);
-      }, this._tickMs);
+      this._timerToken = token;
+      this._intervalId = this._setIntervalFn(this._boundOnInterval, this._tickMs);
     }
 
     return this;
@@ -1831,14 +2118,21 @@ export class ScriptedInputPlayer {
         const finalEvents =
           this._maxPresses !== null ? merged.slice(0, this._maxPresses) : merged;
         this._events = Object.freeze(finalEvents);
+        let maxEventEndMs = 0;
+        for (let i = 0; i < finalEvents.length; i++) {
+          if (finalEvents[i].endMs > maxEventEndMs) {
+            maxEventEndMs = finalEvents[i].endMs;
+          }
+        }
+        this._maxEventEndMs = maxEventEndMs;
       }
       this._reanchoredInitialEventsApplied = true;
     }
 
     const hadHeldState =
       this._currentMask !== 0 ||
-      this._currentSticks !== null ||
-      this._currentTriggers !== null;
+      this._currentHasSticks ||
+      this._currentHasTriggers;
     this._clearTimers();
     this._runToken += 1;
     const token = this._runToken;
@@ -1850,9 +2144,7 @@ export class ScriptedInputPlayer {
       this._scriptedPressesSent = 0;
       this._lastScriptedButton = null;
     }
-    this._currentMask = 0;
-    this._currentSticks = null;
-    this._currentTriggers = null;
+    this._clearCurrentSampleState();
     this._active = true;
 
     this._tick(token, 0);
@@ -1860,11 +2152,11 @@ export class ScriptedInputPlayer {
     if (
       hadHeldState &&
       this._currentMask === 0 &&
-      this._currentSticks === null &&
-      this._currentTriggers === null &&
+      !this._currentHasSticks &&
+      !this._currentHasTriggers &&
       token === this._runToken
     ) {
-      this._emitSample({ buttonsMask: 0, activeEventCount: 0 });
+      this._emitSample(EMPTY_SCRIPT_SAMPLE);
     }
 
     if (
@@ -1873,9 +2165,8 @@ export class ScriptedInputPlayer {
       this._useInterval &&
       typeof this._setIntervalFn === 'function'
     ) {
-      this._intervalId = this._setIntervalFn(() => {
-        this._tick(token);
-      }, this._tickMs);
+      this._timerToken = token;
+      this._intervalId = this._setIntervalFn(this._boundOnInterval, this._tickMs);
     }
 
     return this;
@@ -1883,18 +2174,57 @@ export class ScriptedInputPlayer {
 
   /**
    * Manually advances playback to `elapsedMs` (or `nowFn() - startedAt` when omitted).
+   * Pass `{ reuse: true }` for zero-allocation stepping.
    */
-  step(elapsedMs) {
-    if (!this._active) return this.sampleAt(elapsedMs ?? this._stoppedElapsedMs);
+  step(elapsedMs, options = null) {
+    const reuse = Boolean(options && typeof options === 'object' && options.reuse === true);
+    if (!this._active) {
+      return this._sampleInternal(elapsedMs ?? this._stoppedElapsedMs, reuse, reuse);
+    }
     this._tick(this._runToken, elapsedMs);
-    return {
+    if (reuse) {
+      if (this._currentHasSticks) {
+        const s = this._tickSticksScratch;
+        s.lx = this._currentLx;
+        s.ly = this._currentLy;
+        s.rx = this._currentRx;
+        s.ry = this._currentRy;
+      }
+      if (this._currentHasTriggers) {
+        const t = this._tickTriggersScratch;
+        t.lt = this._currentLt;
+        t.rt = this._currentRt;
+      }
+      const target = this._currentHasSticks
+        ? this._currentHasTriggers
+          ? this._tickSampleBoth
+          : this._tickSampleSticks
+        : this._currentHasTriggers
+          ? this._tickSampleTriggers
+          : this._tickSamplePlain;
+      target.buttonsMask = this._currentMask;
+      target.activeEventCount = this._currentActiveEventCount;
+      return target;
+    }
+    const result = {
       buttonsMask: this._currentMask,
-      activeEventCount: this.sampleAt(
-        elapsedMs !== undefined ? elapsedMs : Math.max(0, this._nowFn() - this._startedAt)
-      ).activeEventCount,
-      ...(this._currentSticks ? { sticks: { ...this._currentSticks } } : null),
-      ...(this._currentTriggers ? { triggers: { ...this._currentTriggers } } : null),
+      activeEventCount: this._currentActiveEventCount,
     };
+    if (this._currentHasSticks) {
+      result.sticks = {
+        lx: this._currentLx,
+        ly: this._currentLy,
+        rx: this._currentRx,
+        ry: this._currentRy,
+      };
+    }
+    if (this._currentHasTriggers) {
+      result.triggers = {
+        lt: this._currentLt,
+        rt: this._currentRt,
+      };
+    }
+    return result;
   }
 
   _stopWithoutSink() {
@@ -1904,9 +2234,7 @@ export class ScriptedInputPlayer {
       this._stoppedElapsedMs = Math.max(0, this._nowFn() - this._startedAt);
       this._active = false;
     }
-    this._currentMask = 0;
-    this._currentSticks = null;
-    this._currentTriggers = null;
+    this._clearCurrentSampleState();
   }
 
   /**
@@ -1915,11 +2243,11 @@ export class ScriptedInputPlayer {
   stop() {
     const hadHeldState =
       this._currentMask !== 0 ||
-      this._currentSticks !== null ||
-      this._currentTriggers !== null;
+      this._currentHasSticks ||
+      this._currentHasTriggers;
     this._stopWithoutSink();
     if (hadHeldState) {
-      this._emitSample({ buttonsMask: 0, activeEventCount: 0 });
+      this._emitSample(EMPTY_SCRIPT_SAMPLE);
     }
     return this;
   }
@@ -1939,9 +2267,7 @@ export class ScriptedInputPlayer {
         ? this._stoppedElapsedMs
         : 0;
     this._startedAt = this._nowFn() - resumeElapsedMs;
-    this._currentMask = 0;
-    this._currentSticks = null;
-    this._currentTriggers = null;
+    this._clearCurrentSampleState();
     this._active = true;
 
     this._tick(token, resumeElapsedMs);
@@ -1952,32 +2278,46 @@ export class ScriptedInputPlayer {
       this._useInterval &&
       typeof this._setIntervalFn === 'function'
     ) {
-      this._intervalId = this._setIntervalFn(() => {
-        this._tick(token);
-      }, this._tickMs);
+      this._timerToken = token;
+      this._intervalId = this._setIntervalFn(this._boundOnInterval, this._tickMs);
     }
 
     return this;
   }
 
-  getState() {
+  _fillStateInto(target) {
     const elapsedMs = this._active
       ? Math.max(0, this._nowFn() - this._startedAt)
       : this._stoppedElapsedMs;
     const pressCount = this._active
       ? Math.max(this._pressCount, this.pressCountAt(elapsedMs))
       : this._pressCount;
-    return {
-      active: this._active,
-      preset: this.preset,
-      activePreset: this._active ? this.preset : null,
-      elapsedMs,
-      elapsedScriptMs: elapsedMs,
-      pressCount,
-      scriptedPressesSent: this._scriptedPressesSent,
-      lastScriptedButton: this._lastScriptedButton,
-      currentMask: this._currentMask,
-    };
+    target.active = this._active;
+    target.preset = this.preset;
+    target.activePreset = this._active ? this.preset : null;
+    target.elapsedMs = elapsedMs;
+    target.elapsedScriptMs = elapsedMs;
+    target.pressCount = pressCount;
+    target.scriptedPressesSent = this._scriptedPressesSent;
+    target.lastScriptedButton = this._lastScriptedButton;
+    target.currentMask = this._currentMask;
+    return target;
+  }
+
+  getState(optionsOrOut = null) {
+    let target = null;
+    if (optionsOrOut && typeof optionsOrOut === 'object') {
+      if (typeof optionsOrOut.reuse === 'boolean' || 'out' in optionsOrOut) {
+        if (optionsOrOut.out && typeof optionsOrOut.out === 'object') {
+          target = optionsOrOut.out;
+        } else if (optionsOrOut.reuse === true) {
+          target = this._stateScratch;
+        }
+      } else {
+        target = optionsOrOut;
+      }
+    }
+    return this._fillStateInto(target || {});
   }
 }
 
@@ -2181,6 +2521,10 @@ export class InputBridge {
     this._latchExpireAtByBit = new Float64Array(32);
     this._latchTimerId = null;
     this._tapLatchesTriggered = 0;
+    this._boundFlushExpiredLatches = () => {
+      this._latchTimerId = null;
+      this._flushExpiredLatches();
+    };
 
     this._rightStickKeys =
       opts.rightStickKeys === false
@@ -2217,6 +2561,7 @@ export class InputBridge {
 
     // Input source state
     this._pressedKeys = new Set();
+    this._pressedKeysList = [];
     this._pressedRightStickKeys = new Set();
     this._keyButtons = 0;
     this._keyLx = 0;
@@ -2305,6 +2650,18 @@ export class InputBridge {
       yieldReason: null,
       userInputCount: 0,
     };
+    this._scriptStateScratch = {
+      active: false,
+      preset: null,
+      activePreset: null,
+      elapsedMs: 0,
+      elapsedScriptMs: 0,
+      pressCount: 0,
+      scriptedPressesSent: 0,
+      lastScriptedButton: null,
+      currentMask: 0,
+    };
+    this._statsScratch = null;
 
     // Last committed merged state (stored as IEEE-754 int32 bits for fast change detection).
     this.buttons = 0;
@@ -2524,6 +2881,7 @@ export class InputBridge {
         if (hadInputs || hadMouseDelta || hadLookStick || hadLatched) {
           this._clearMouseButtons();
           this._pressedKeys.clear();
+          this._pressedKeysList.length = 0;
           this._pressedRightStickKeys.clear();
           this._recomputeKeyboardState();
           this._recomputeRightStickKeyboardState();
@@ -2533,7 +2891,7 @@ export class InputBridge {
       if (changed && this._onPointerLockChangeCallback) {
         this._onPointerLockChangeCallback(nowLocked);
       }
-    });
+    }, PASSIVE_LISTENER_OPTS);
 
     this._addListener(this._window, 'mousemove', (e) => {
       if (this.disposed || !this.isPointerLocked()) return;
@@ -2587,7 +2945,7 @@ export class InputBridge {
         this._mouseLookRy = ry === 0 ? 0 : ry;
         this._commitMergedState(false);
       }
-    });
+    }, PASSIVE_LISTENER_OPTS);
 
     this._addListener(this._window, 'mousedown', (e) => {
       if (this.disposed) return;
@@ -2601,7 +2959,7 @@ export class InputBridge {
       this._syncLiveButtonLatches();
       this._recordLiveUserInput('mouse', false);
       this._commitMergedState(false);
-    });
+    }, PASSIVE_LISTENER_OPTS);
 
     this._addListener(this._window, 'mouseup', (e) => {
       if (this.disposed) return;
@@ -2613,7 +2971,7 @@ export class InputBridge {
       this._recomputeMouseButtons();
       this._syncLiveButtonLatches();
       this._commitMergedState(false);
-    });
+    }, PASSIVE_LISTENER_OPTS);
 
     this._addListener(this._window, 'wheel', (e) => {
       if (this.disposed || !this.isPointerLocked()) return;
@@ -2662,6 +3020,7 @@ export class InputBridge {
       if (this._pressedKeys.has(code)) return;
 
       this._pressedKeys.add(code);
+      this._pressedKeysList.push(code);
       this._recomputeKeyboardState();
       this._syncLiveButtonLatches();
       this._recordLiveUserInput('keyboard', false);
@@ -2671,6 +3030,17 @@ export class InputBridge {
     this._addListener(this._window, 'keyup', (e) => {
       if (this.disposed || !e || !e.code) return;
       const removedKey = this._pressedKeys.delete(e.code);
+      if (removedKey) {
+        const list = this._pressedKeysList;
+        const idx = list.indexOf(e.code);
+        if (idx !== -1) {
+          const lastIdx = list.length - 1;
+          if (idx !== lastIdx) {
+            list[idx] = list[lastIdx];
+          }
+          list.length = lastIdx;
+        }
+      }
       const removedRsKey = this._pressedRightStickKeys.delete(e.code);
       if (!removedKey && !removedRsKey) return;
       if (removedKey) {
@@ -2685,11 +3055,11 @@ export class InputBridge {
 
     this._addListener(this._window, 'blur', () => {
       this._clearTransientInputs();
-    });
+    }, PASSIVE_LISTENER_OPTS);
 
     this._addListener(this._window, 'pagehide', () => {
       this._clearTransientInputs();
-    });
+    }, PASSIVE_LISTENER_OPTS);
 
     this._addListener(this._document, 'visibilitychange', () => {
       const hidden =
@@ -2697,7 +3067,7 @@ export class InputBridge {
       if (hidden) {
         this._clearTransientInputs();
       }
-    });
+    }, PASSIVE_LISTENER_OPTS);
 
     this._addListener(this._window, 'gamepadconnected', (e) => {
       if (this.disposed) return;
@@ -2735,7 +3105,7 @@ export class InputBridge {
       if (this._autoStartOnGamepad && !this.running) {
         this._startLoop(false);
       }
-    });
+    }, PASSIVE_LISTENER_OPTS);
 
     this._addListener(this._window, 'gamepaddisconnected', (e) => {
       if (this.disposed) return;
@@ -2774,7 +3144,7 @@ export class InputBridge {
           this.stop();
         }
       }
-    });
+    }, PASSIVE_LISTENER_OPTS);
   }
 
   isPointerLocked() {
@@ -2897,8 +3267,10 @@ export class InputBridge {
 
   _recomputeKeyboardState() {
     let mask = 0;
-    for (const code of this._pressedKeys) {
-      mask |= this._keyBindings[code] || 0;
+    const keys = this._pressedKeysList;
+    const bindings = this._keyBindings;
+    for (let i = 0; i < keys.length; i++) {
+      mask |= bindings[keys[i]] || 0;
     }
     this._keyButtons = mask >>> 0;
 
@@ -2978,35 +3350,42 @@ export class InputBridge {
 
   _scheduleLatchFlush(nowMs) {
     this._clearLatchTimer();
-    if (this._latchedButtons === 0 || typeof this._setTimeoutFn !== 'function') return;
+    let active = this._latchedButtons >>> 0;
+    if (active === 0 || typeof this._setTimeoutFn !== 'function') return;
     let earliest = Infinity;
-    for (let bit = 0; bit < 32; bit++) {
-      const exp = this._latchExpireAtByBit[bit];
+    const expireByBit = this._latchExpireAtByBit;
+    while (active !== 0) {
+      const lsb = (active & -active) >>> 0;
+      const bit = 31 - Math.clz32(lsb);
+      const exp = expireByBit[bit];
       if (exp > 0 && exp < earliest) {
         earliest = exp;
       }
+      active = (active ^ lsb) >>> 0;
     }
     if (!Number.isFinite(earliest)) return;
     const delay = Math.max(0, Math.ceil(earliest - nowMs));
-    this._latchTimerId = this._setTimeoutFn(() => {
-      this._latchTimerId = null;
-      this._flushExpiredLatches();
-    }, delay);
+    this._latchTimerId = this._setTimeoutFn(this._boundFlushExpiredLatches, delay);
   }
 
   _flushExpiredLatches() {
-    if (this.disposed || this._latchedButtons === 0) return;
+    let active = this._latchedButtons >>> 0;
+    if (this.disposed || active === 0) return;
     const now = this._nowFn();
     let remaining = 0;
-    for (let bit = 0; bit < 32; bit++) {
-      const exp = this._latchExpireAtByBit[bit];
+    const expireByBit = this._latchExpireAtByBit;
+    while (active !== 0) {
+      const lsb = (active & -active) >>> 0;
+      const bit = 31 - Math.clz32(lsb);
+      const exp = expireByBit[bit];
       if (exp > 0) {
         if (now >= exp) {
-          this._latchExpireAtByBit[bit] = 0;
+          expireByBit[bit] = 0;
         } else {
-          remaining = (remaining | (1 << bit)) >>> 0;
+          remaining = (remaining | lsb) >>> 0;
         }
       }
+      active = (active ^ lsb) >>> 0;
     }
     this._latchedButtons = remaining;
     this._scheduleLatchFlush(now);
@@ -3022,39 +3401,55 @@ export class InputBridge {
       }
       return;
     }
+    if (rawLive === this._prevLiveButtons && this._latchedButtons === 0) {
+      return;
+    }
     const latchMask = this._latchMovementKeys ? 0xffffffff : LIVE_TAP_LATCH_BUTTON_MASK;
     const prevMasked = (this._prevLiveButtons & latchMask) >>> 0;
     const nextMasked = (rawLive & latchMask) >>> 0;
+    let activeBits = ((prevMasked | nextMasked | this._latchedButtons) & latchMask) >>> 0;
+    if (activeBits === 0) {
+      this._prevLiveButtons = rawLive;
+      if (this._latchedButtons !== 0) {
+        this._latchedButtons = 0;
+        this._clearLatchTimer();
+      }
+      return;
+    }
     const now = this._nowFn();
+    const pressedAtByBit = this._pressedAtByBit;
+    const expireByBit = this._latchExpireAtByBit;
+    const minHoldMs = this._minPressHoldMs;
     let latched = 0;
 
-    for (let bit = 0; bit < 32; bit++) {
-      const bitMask = (1 << bit) >>> 0;
-      if ((latchMask & bitMask) === 0) continue;
+    while (activeBits !== 0) {
+      const bitMask = (activeBits & -activeBits) >>> 0;
+      const bit = 31 - Math.clz32(bitMask);
       const isDown = (nextMasked & bitMask) !== 0;
       const wasDown = (prevMasked & bitMask) !== 0;
       if (isDown) {
         if (!wasDown) {
-          this._pressedAtByBit[bit] = now;
+          pressedAtByBit[bit] = now;
         }
-        this._latchExpireAtByBit[bit] = 0;
+        expireByBit[bit] = 0;
       } else {
         if (wasDown) {
-          const heldMs = now - this._pressedAtByBit[bit];
-          if (heldMs >= 0 && heldMs < this._minPressHoldMs) {
-            this._latchExpireAtByBit[bit] = this._pressedAtByBit[bit] + this._minPressHoldMs;
+          const heldMs = now - pressedAtByBit[bit];
+          if (heldMs >= 0 && heldMs < minHoldMs) {
+            expireByBit[bit] = pressedAtByBit[bit] + minHoldMs;
             this._tapLatchesTriggered += 1;
           }
         }
-        const exp = this._latchExpireAtByBit[bit];
+        const exp = expireByBit[bit];
         if (exp > 0) {
           if (now < exp) {
             latched = (latched | bitMask) >>> 0;
           } else {
-            this._latchExpireAtByBit[bit] = 0;
+            expireByBit[bit] = 0;
           }
         }
       }
+      activeBits = (activeBits ^ bitMask) >>> 0;
     }
 
     this._prevLiveButtons = rawLive;
@@ -3122,6 +3517,7 @@ export class InputBridge {
     this._stuckResetCount += 1;
 
     this._pressedKeys.clear();
+    this._pressedKeysList.length = 0;
     this._pressedRightStickKeys.clear();
     this._recomputeKeyboardState();
     this._recomputeRightStickKeyboardState();
@@ -4046,89 +4442,121 @@ export class InputBridge {
     return true;
   }
 
+  _fillScriptStateInto(target) {
+    if (!this._scriptPlayer) {
+      target.active = false;
+      target.preset = null;
+      target.activePreset = null;
+      target.elapsedMs = 0;
+      target.elapsedScriptMs = 0;
+      target.pressCount = 0;
+      target.scriptedPressesSent = 0;
+      target.lastScriptedButton = null;
+      target.currentMask = 0;
+      return target;
+    }
+    return this._scriptPlayer._fillStateInto(target);
+  }
+
   /**
    * Returns current scripted playback status and active-preset telemetry:
    * `{ active, preset, activePreset, elapsedMs, elapsedScriptMs, pressCount,
    *    scriptedPressesSent, lastScriptedButton, currentMask }`.
+   * Pass `{ reuse: true }` or a pre-allocated `out` object for zero-allocation reads.
    */
-  getScriptState() {
-    if (!this._scriptPlayer) {
-      return {
-        active: false,
-        preset: null,
-        activePreset: null,
-        elapsedMs: 0,
-        elapsedScriptMs: 0,
-        pressCount: 0,
-        scriptedPressesSent: 0,
-        lastScriptedButton: null,
-        currentMask: 0,
-      };
+  getScriptState(optionsOrOut = null) {
+    let target = null;
+    if (optionsOrOut && typeof optionsOrOut === 'object') {
+      if (typeof optionsOrOut.reuse === 'boolean' || 'out' in optionsOrOut) {
+        if (optionsOrOut.out && typeof optionsOrOut.out === 'object') {
+          target = optionsOrOut.out;
+        } else if (optionsOrOut.reuse === true) {
+          target = this._scriptStateScratch;
+        }
+      } else {
+        target = optionsOrOut;
+      }
     }
-    return this._scriptPlayer.getState();
+    return this._fillScriptStateInto(target || {});
   }
 
   /**
    * Returns a sanitized bridge & scripted-input telemetry snapshot for HUD/diagnostics.
+   * Pass `{ reuse: true }` or a pre-allocated `out` object for zero-allocation reads.
    */
-  getStats() {
-    const script = this.getScriptState();
-    return {
-      running: this.running,
-      disposed: this.disposed,
-      pointerLocked: this.isPointerLocked(),
-      isSharedBuffer: this.isSharedBuffer,
-      usesAtomics: this.usesAtomics,
-      buttons: this.buttons,
-      scriptActive: script.active,
-      scriptPending: Boolean(this._pendingScript),
-      scriptStartedOn: this._scriptStartedOn,
-      scriptReanchoredCount: this._scriptReanchoredCount,
-      scriptYieldedByUser: this._scriptYieldedByUser,
-      yieldReason: this._scriptYieldReason,
-      yieldScriptOnUserInput: this._scriptYieldOnUserInput,
-      userInputCount: this._userInputCount,
-      firstPresentNotified: this._firstPresentNotified,
-      firstVisibleFrameNotified: this._firstVisibleFrameNotified,
-      swapchainProbeSupported: this._swapchainProbeSupported,
-      activePreset: script.activePreset,
-      preset: script.preset,
-      scriptedPressesSent: script.scriptedPressesSent,
-      lastScriptedButton: script.lastScriptedButton,
-      elapsedScriptMs: script.elapsedScriptMs,
-      currentScriptMask: script.currentMask,
-      availablePresets: INPUT_SCRIPT_PRESET_NAMES,
-      blurResets: this._blurResets,
-      stuckResetCount: this._stuckResetCount,
-      pollsCount: this._pollsCount,
-      writesCount: this._writesCount,
-      notifyCount: this._notifyCount,
-      scriptedEventsDispatched: this._scriptedEventsDispatched,
-      gamepadConnects: this._gamepadConnects,
-      gamepadDisconnects: this._gamepadDisconnects,
-      activeGamepadIndex: this._activeGamepadIndex,
-      hasConnectedGamepad: this._hasConnectedGamepad,
-      idleGamepadPollsSkipped: this._idleGamepadPollsSkipped,
-      profileId: this._profileId,
-      mouseSensitivityX: this._mouseSensitivityX,
-      mouseSensitivityY: this._mouseSensitivityY,
-      invertLookY: this._invertLookY,
-      mouseDeadzone: this._mouseDeadzone,
-      maxMouseDelta: this._maxMouseDelta,
-      stickCurve: this._stickCurve,
-      swapSticks: this._swapSticks,
-      swapTriggersAndBumpers: this._swapTriggersAndBumpers,
-      minPressHoldMs: this._minPressHoldMs,
-      latchedButtons: this._latchedButtons,
-      tapLatchesTriggered: this._tapLatchesTriggered,
-    };
+  getStats(optionsOrOut = null) {
+    let target = null;
+    if (optionsOrOut && typeof optionsOrOut === 'object') {
+      if (typeof optionsOrOut.reuse === 'boolean' || 'out' in optionsOrOut) {
+        if (optionsOrOut.out && typeof optionsOrOut.out === 'object') {
+          target = optionsOrOut.out;
+        } else if (optionsOrOut.reuse === true) {
+          if (!this._statsScratch) {
+            this._statsScratch = {};
+          }
+          target = this._statsScratch;
+        }
+      } else {
+        target = optionsOrOut;
+      }
+    }
+    const script = this._fillScriptStateInto(this._scriptStateScratch);
+    const out = target || {};
+    out.running = this.running;
+    out.disposed = this.disposed;
+    out.pointerLocked = this.isPointerLocked();
+    out.isSharedBuffer = this.isSharedBuffer;
+    out.usesAtomics = this.usesAtomics;
+    out.buttons = this.buttons;
+    out.scriptActive = script.active;
+    out.scriptPending = Boolean(this._pendingScript);
+    out.scriptStartedOn = this._scriptStartedOn;
+    out.scriptReanchoredCount = this._scriptReanchoredCount;
+    out.scriptYieldedByUser = this._scriptYieldedByUser;
+    out.yieldReason = this._scriptYieldReason;
+    out.yieldScriptOnUserInput = this._scriptYieldOnUserInput;
+    out.userInputCount = this._userInputCount;
+    out.firstPresentNotified = this._firstPresentNotified;
+    out.firstVisibleFrameNotified = this._firstVisibleFrameNotified;
+    out.swapchainProbeSupported = this._swapchainProbeSupported;
+    out.activePreset = script.activePreset;
+    out.preset = script.preset;
+    out.scriptedPressesSent = script.scriptedPressesSent;
+    out.lastScriptedButton = script.lastScriptedButton;
+    out.elapsedScriptMs = script.elapsedScriptMs;
+    out.currentScriptMask = script.currentMask;
+    out.availablePresets = INPUT_SCRIPT_PRESET_NAMES;
+    out.blurResets = this._blurResets;
+    out.stuckResetCount = this._stuckResetCount;
+    out.pollsCount = this._pollsCount;
+    out.writesCount = this._writesCount;
+    out.notifyCount = this._notifyCount;
+    out.scriptedEventsDispatched = this._scriptedEventsDispatched;
+    out.gamepadConnects = this._gamepadConnects;
+    out.gamepadDisconnects = this._gamepadDisconnects;
+    out.activeGamepadIndex = this._activeGamepadIndex;
+    out.hasConnectedGamepad = this._hasConnectedGamepad;
+    out.idleGamepadPollsSkipped = this._idleGamepadPollsSkipped;
+    out.profileId = this._profileId;
+    out.mouseSensitivityX = this._mouseSensitivityX;
+    out.mouseSensitivityY = this._mouseSensitivityY;
+    out.invertLookY = this._invertLookY;
+    out.mouseDeadzone = this._mouseDeadzone;
+    out.maxMouseDelta = this._maxMouseDelta;
+    out.stickCurve = this._stickCurve;
+    out.swapSticks = this._swapSticks;
+    out.swapTriggersAndBumpers = this._swapTriggersAndBumpers;
+    out.minPressHoldMs = this._minPressHoldMs;
+    out.latchedButtons = this._latchedButtons;
+    out.tapLatchesTriggered = this._tapLatchesTriggered;
+    return out;
   }
 
   /**
    * Alias for `getStats()`, returning a sanitized bridge & scripted-input status snapshot.
    */
-  getStatus() {
-    return this.getStats();
+  getStatus(optionsOrOut = null) {
+    return this.getStats(optionsOrOut);
   }
 
   /**
@@ -4204,6 +4632,7 @@ export class InputBridge {
     this._scriptRt = 0;
 
     this._pressedKeys.clear();
+    this._pressedKeysList.length = 0;
     this._pressedRightStickKeys.clear();
     this._recomputeKeyboardState();
     this._recomputeRightStickKeyboardState();
@@ -4213,6 +4642,8 @@ export class InputBridge {
 
     this._clearGamepadState();
     this._clearLatchedButtons();
+    this._selectedGamepadScratch.pad = null;
+    this._selectedGamepadScratch.index = -1;
     this._activeGamepadIndex = null;
     this._hasConnectedGamepad = false;
     this._lastIdleGamepadPollMs = null;

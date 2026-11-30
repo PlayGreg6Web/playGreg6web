@@ -140,6 +140,9 @@ pub struct StreamingWgpkWriter<W: Write + Seek> {
     total_payload_bytes: u64,
     prev_hash: Option<u64>,
     toc_entries: Vec<TocEntry>,
+    /// Lazily allocated reusable streaming copy buffer (avoids re-zeroing 64 KiB on the stack
+    /// per entry across 30,000+ shaders).
+    copy_buf: Vec<u8>,
 }
 
 impl<W: Write + Seek> StreamingWgpkWriter<W> {
@@ -186,6 +189,7 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
             total_payload_bytes: 0,
             prev_hash: None,
             toc_entries: Vec::with_capacity(expected_entries),
+            copy_buf: Vec::new(),
         })
     }
 
@@ -345,22 +349,28 @@ impl<W: Write + Seek> StreamingWgpkWriter<W> {
             ))));
         }
 
-        let mut copy_buf = [0u8; STREAMING_COPY_BUF_BYTES];
+        if self.copy_buf.is_empty() {
+            self.copy_buf.resize(STREAMING_COPY_BUF_BYTES, 0);
+        }
         let mut remaining = length as usize;
         while remaining > 0 {
-            let chunk_len = remaining.min(copy_buf.len());
-            reader.read_exact(&mut copy_buf[..chunk_len]).map_err(|e| {
-                Rdna2PackError::Io(format!(
-                    "failed to read spilled payload for entry {entry_index}: {}",
-                    e.kind()
-                ))
-            })?;
-            self.writer.write_all(&copy_buf[..chunk_len]).map_err(|e| {
-                Rdna2PackError::Io(format!(
-                    "failed to stream payload for entry {entry_index}: {}",
-                    e.kind()
-                ))
-            })?;
+            let chunk_len = remaining.min(self.copy_buf.len());
+            reader
+                .read_exact(&mut self.copy_buf[..chunk_len])
+                .map_err(|e| {
+                    Rdna2PackError::Io(format!(
+                        "failed to read spilled payload for entry {entry_index}: {}",
+                        e.kind()
+                    ))
+                })?;
+            self.writer
+                .write_all(&self.copy_buf[..chunk_len])
+                .map_err(|e| {
+                    Rdna2PackError::Io(format!(
+                        "failed to stream payload for entry {entry_index}: {}",
+                        e.kind()
+                    ))
+                })?;
             remaining -= chunk_len;
         }
 

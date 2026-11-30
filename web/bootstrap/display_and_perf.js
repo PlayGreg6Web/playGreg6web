@@ -583,12 +583,14 @@ export function createDisplayAndPerfController({
     }
     const prevKey = displayBoundsKey(state.activeDisplayBounds);
     const nextKey = displayBoundsKey(nextBounds);
-    state.activeDisplayBounds = nextBounds;
-    if (state.activePerfProfile) {
-      state.activePerfProfile = toCloneablePerfProfile(
-        state.activePerfProfile,
-        state.activeDisplayBounds
-      );
+    if (nextKey !== prevKey) {
+      state.activeDisplayBounds = nextBounds;
+      if (state.activePerfProfile) {
+        state.activePerfProfile = toCloneablePerfProfile(
+          state.activePerfProfile,
+          state.activeDisplayBounds
+        );
+      }
     }
     if (nextKey !== prevKey || nextKey !== state.lastSentDisplayBoundsKey) {
       return notifyWorkersDisplayBounds(state.activeDisplayBounds);
@@ -624,13 +626,25 @@ export function createDisplayAndPerfController({
       typeof state.activeWasmHandle.worker.postMessage === 'function'
         ? state.activeWasmHandle.worker
         : null;
-    for (const target of [loaderWorker, externalIoWorker, externalGpuWorker]) {
-      if (target && typeof target.postMessage === 'function') {
-        try {
-          target.postMessage(msg);
-        } catch {
-          // Non-fatal perf profile forwarding error.
-        }
+    if (loaderWorker) {
+      try {
+        loaderWorker.postMessage(msg);
+      } catch {
+        // Non-fatal perf profile forwarding error.
+      }
+    }
+    if (externalIoWorker && typeof externalIoWorker.postMessage === 'function') {
+      try {
+        externalIoWorker.postMessage(msg);
+      } catch {
+        // Non-fatal perf profile forwarding error.
+      }
+    }
+    if (externalGpuWorker && typeof externalGpuWorker.postMessage === 'function') {
+      try {
+        externalGpuWorker.postMessage(msg);
+      } catch {
+        // Non-fatal perf profile forwarding error.
       }
     }
     return state.activePerfProfile;
@@ -725,8 +739,12 @@ export function createDisplayAndPerfController({
   };
 
   function attachResizeListeners() {
+    if (state.destroyed) {
+      return;
+    }
+    detachResizeListeners();
     if (options.autoResize !== false && isEventTargetLike(windowObj)) {
-      windowObj.addEventListener('resize', onWindowResize);
+      windowObj.addEventListener('resize', onWindowResize, { passive: true });
       resizeListenerAttached = true;
     }
 
@@ -742,9 +760,7 @@ export function createDisplayAndPerfController({
       typeof state.canvas === 'object'
     ) {
       try {
-        canvasResizeObserver = new ResizeObserverCtor(() => {
-          onWindowResize();
-        });
+        canvasResizeObserver = new ResizeObserverCtor(onWindowResize);
         if (typeof canvasResizeObserver.observe === 'function') {
           canvasResizeObserver.observe(state.canvas);
         }

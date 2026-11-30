@@ -48,6 +48,9 @@ pub(super) struct VertexInputAttr {
     pub(super) component_type: &'static str,
     /// Explicit WebGPU vertex format name when decoded from GFX10.3 `MTBUF` `format`.
     pub(super) fetch_format: Option<&'static str>,
+    /// `true` for unlinked Xbox Series `FSSM` `s_swappc_b64` attributes whose actual
+    /// vertex-buffer slot/offset/format come positionally from the PSO's `D3D12_INPUT_ELEMENT_DESC[location]`.
+    pub(super) positional: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,15 +71,18 @@ pub(super) struct SwappcFetchAttr {
     pub(super) component_type: &'static str,
 }
 
-/// Packed byte stride for conventional RAGE / Scaleform `FSSM` vertex attributes:
+/// Packed byte stride fallback for conventional RAGE / Scaleform `FSSM` vertex attributes
+/// (used only by legacy runtimes that do not yet honor `"positional": true`):
 /// 1-comp (`u32`/`f32`/`R8G8B8A8_UINT` batch idx) = 4B, 2-comp (`float2`) = 8B,
-/// 3-comp (`float3`) = 12B, 4-comp (`R8G8B8A8_UNORM` color) = 4B.
+/// 3-comp (`float3`) = 12B, 4-comp at `@location(0)` (`float4` `POSITION`) = 16B,
+/// later 4-comp (`R8G8B8A8_UNORM` color) = 4B.
 #[inline]
-pub(super) const fn fssm_attr_packed_byte_stride(components: u8) -> u16 {
+pub(super) const fn fssm_attr_packed_byte_stride(location: u32, components: u8) -> u16 {
     match components {
         1 => 4,
         2 => 8,
         3 => 12,
+        4 if location == 0 => 16,
         _ => 4,
     }
 }

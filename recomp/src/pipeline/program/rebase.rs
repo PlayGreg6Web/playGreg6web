@@ -127,19 +127,64 @@ pub fn rebase_pe(file: &[u8], pe: &Pe64, new_base: u64) -> Result<Vec<u8>, Strin
         None => Vec::new(),
     };
     let delta = new_base.wrapping_sub(preferred);
+    // Pre-index non-overlapping sections once so sorted relocations resolve in O(1) amortized.
+    let mut spans: Vec<(u32, u32, u32, usize)> = Vec::with_capacity(pe.sections.len());
+    let mut all_valid = true;
+    for s in &pe.sections {
+        let virt = s.virtual_extent();
+        if virt == 0 {
+            continue;
+        }
+        if s.checked_virtual_end().is_none() || s.checked_raw_end().is_none() {
+            all_valid = false;
+            break;
+        }
+        let Ok(raw_off) = usize::try_from(s.raw_offset) else {
+            all_valid = false;
+            break;
+        };
+        spans.push((s.virtual_address, virt, s.mapped_raw_size(), raw_off));
+    }
+    spans.sort_unstable_by_key(|s| s.0);
+    let fast = all_valid && spans.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0);
+    let mut span_idx = 0usize;
+    let file_len = bytes.len();
     for reloc in &relocations {
         let width = reloc.kind.width();
-        let offset = pe
-            .rva_to_file_offset(reloc.rva)
-            .filter(|&o| {
-                pe.rva_to_file_offset(reloc.rva + width - 1) == Some(o + width as usize - 1)
-            })
-            .ok_or_else(|| {
-                format!(
-                    "base relocation at RVA 0x{:x} lies outside file-backed bytes",
-                    reloc.rva
-                )
-            })?;
+        let width_usize = width as usize;
+        let fast_offset = if fast {
+            while span_idx < spans.len() && reloc.rva >= spans[span_idx].0 + spans[span_idx].1 {
+                span_idx += 1;
+            }
+            spans
+                .get(span_idx)
+                .and_then(|&(va, _virt, mapped_raw, raw_off)| {
+                    let delta_rva = reloc.rva.checked_sub(va)?;
+                    let end_delta = delta_rva.checked_add(width)?;
+                    if end_delta <= mapped_raw {
+                        let off = raw_off.checked_add(usize::try_from(delta_rva).ok()?)?;
+                        (off.checked_add(width_usize)? <= file_len).then_some(off)
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+        let offset = match fast_offset {
+            Some(o) => o,
+            None => pe
+                .rva_to_file_offset(reloc.rva)
+                .filter(|&o| {
+                    pe.rva_to_file_offset(reloc.rva + width - 1) == Some(o + width_usize - 1)
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "base relocation at RVA 0x{:x} lies outside file-backed bytes",
+                        reloc.rva
+                    )
+                })?,
+        };
         match reloc.kind {
             BaseRelocKind::Dir64 => {
                 let slot = &mut bytes[offset..offset + 8];

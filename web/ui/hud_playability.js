@@ -84,6 +84,311 @@ import {
   toUnitIntervalNumber,
 } from './hud_formatters.js';
 
+const WS_OR_HYPHEN_RE = /[\s-]+/g;
+
+// Hoisted telemetry field-key tables (zero per-frame array allocations across 60 Hz HUD reducers).
+const MEM_USED_MB_KEYS = Object.freeze([
+  'jsHeapUsedMb',
+  'js_heap_used_mb',
+  'heapUsedMb',
+  'heap_used_mb',
+]);
+const MEM_USED_BYTES_KEYS = Object.freeze([
+  'usedJSHeapSize',
+  'jsHeapUsedBytes',
+  'js_heap_used_bytes',
+]);
+const MEM_TOTAL_MB_KEYS = Object.freeze([
+  'jsHeapTotalMb',
+  'js_heap_total_mb',
+  'heapTotalMb',
+  'heap_total_mb',
+]);
+const MEM_TOTAL_BYTES_KEYS = Object.freeze([
+  'totalJSHeapSize',
+  'jsHeapTotalBytes',
+  'js_heap_total_bytes',
+]);
+const MEM_TOTAL_LIVE_GPU_KEYS = Object.freeze(['totalLiveGpuBytes', 'total_live_gpu_bytes']);
+const GPU_MEMORY_BYTE_FIELDS = Object.freeze([
+  ['liveBufferBytes', Object.freeze(['liveBufferBytes', 'live_buffer_bytes'])],
+  ['liveTextureBytes', Object.freeze(['liveTextureBytes', 'live_texture_bytes'])],
+  ['peakBufferBytes', Object.freeze(['peakBufferBytes', 'peak_buffer_bytes'])],
+  ['peakTextureBytes', Object.freeze(['peakTextureBytes', 'peak_texture_bytes'])],
+  ['stagingPoolBytes', Object.freeze(['stagingPoolBytes', 'staging_pool_bytes'])],
+  ['totalLiveGpuBytes', MEM_TOTAL_LIVE_GPU_KEYS],
+  ['vramBytes', Object.freeze(['vramBytes', 'vram_bytes'])],
+  ['wasmLinearMemoryBytes', Object.freeze(['wasmLinearMemoryBytes', 'wasm_linear_memory_bytes'])],
+]);
+
+const GPU_REAL_PACK_KEYS = Object.freeze([
+  'realPackDrawCount',
+  'real_pack_draw_count',
+  'realDrawCount',
+  'packDrawCount',
+]);
+const GPU_FALLBACK_KEYS = Object.freeze(['fallbackDrawCount', 'fallback_draw_count']);
+const GPU_PRESENT_KEYS = Object.freeze([
+  'presentCount',
+  'present_count',
+  'presents',
+  'framesPresented',
+  'frames_presented',
+]);
+const GPU_FPS_KEYS = Object.freeze(['fps']);
+const GPU_TIMESTAMP_KEYS = Object.freeze(['timestampMs', 'timestamp']);
+const GPU_UNBOUND_KEYS = Object.freeze(['unboundBindGroupCount', 'unbound_bind_group_count']);
+const GPU_SKIPPED_KEYS = Object.freeze(['skippedDrawCount', 'skipped_draw_count']);
+const GPU_VALIDATION_ERR_KEYS = Object.freeze(['validationErrorCount', 'validation_error_count']);
+const GPU_ONE_PCT_LOW_KEYS = Object.freeze([
+  'onePercentLowFps',
+  'one_percent_low_fps',
+  'fps1PercentLow',
+  'low1PercentFps',
+]);
+const GPU_DIRECT_P99_KEYS = Object.freeze(['p99FrameMs', 'p99_frame_ms']);
+const GPU_PERF_P99_KEYS = Object.freeze(['p99FrameTimeMs', 'p99_frame_time_ms']);
+const GPU_ZERO_COPY_KEYS = Object.freeze([
+  'zeroCopyUploads',
+  'zero_copy_uploads',
+  'binkZeroCopyUploads',
+  'bink_zero_copy_uploads',
+  'zeroCopyFramesForwarded',
+  'zero_copy_frames_forwarded',
+  'zeroCopyFrames',
+  'binkZeroCopyFrames',
+]);
+const GPU_SHADER_READY_KEYS = Object.freeze(['rangedShaderReady', 'ranged_shader_ready']);
+const GPU_SHADER_FETCHES_KEYS = Object.freeze(['rangedShaderFetches', 'ranged_shader_fetches']);
+const GPU_SHADER_ERRORS_KEYS = Object.freeze(['rangedShaderErrors', 'ranged_shader_errors']);
+const GPU_SHADER_PENDING_KEYS = Object.freeze([
+  'asyncShaderPendingCount',
+  'async_shader_pending_count',
+]);
+const GPU_RANGED_ACTIVE_KEYS = Object.freeze(['rangedPackActive', 'ranged_pack_active']);
+const GPU_SWAP_FORMAT_KEYS = Object.freeze(['swapchainFormat', 'swapchain_format', 'streamFormat']);
+const GPU_TONE_MAP_KEYS = Object.freeze(['toneMapMode', 'tone_map_mode']);
+const GPU_IS_HDR_KEYS = Object.freeze(['isHdrStream', 'is_hdr_stream']);
+const GPU_TONE_ACTIVE_KEYS = Object.freeze(['toneMapActive', 'tone_map_active']);
+const GPU_APPLY_SRGB_KEYS = Object.freeze(['applySrgbEncode', 'apply_srgb_encode']);
+const GPU_COLOR_MODE_KEYS = Object.freeze(['swapchainColorMode', 'swapchain_color_mode']);
+const GPU_ADAPTER_KEYS = Object.freeze([
+  'gpuAdapter',
+  'gpu_adapter',
+  'adapterLabel',
+  'adapter_label',
+  'adapterInfo',
+  'adapter_info',
+]);
+const GPU_BLACK_LOADING_KEYS = Object.freeze([
+  'blackLoadingMs',
+  'black_loading_ms',
+  'blackScreenMs',
+  'black_screen_ms',
+]);
+const GPU_FIRST_VISIBLE_KEYS = Object.freeze([
+  'firstVisibleFrameMs',
+  'first_visible_frame_ms',
+  'firstVisibleMs',
+  'first_visible_ms',
+  'timeToFirstVisibleFrameMs',
+  'time_to_first_visible_frame_ms',
+]);
+const GPU_LOADING_ASSETS_KEYS = Object.freeze([
+  'loadingAssets',
+  'loading_assets',
+  'isLoadingAssets',
+  'is_loading_assets',
+]);
+
+const AUDIO_OUTPUT_KEYS = Object.freeze([
+  'outputState',
+  'output_state',
+  'state',
+  'contextState',
+]);
+const AUDIO_DRAINED_KEYS = Object.freeze([
+  'framesDrained',
+  'frames_drained',
+  'drainedFrames',
+  'totalPulledFrames',
+]);
+const AUDIO_UNDERRUNS_KEYS = Object.freeze(['underruns', 'underrunCount', 'underrun_count']);
+const AUDIO_OVERRUNS_KEYS = Object.freeze([
+  'overruns',
+  'overrunCount',
+  'overrun_count',
+  'overflows',
+]);
+const AUDIO_GUEST_RING_KEYS = Object.freeze([
+  'guestRingAttached',
+  'guest_ring_attached',
+  'ringAttached',
+  'pcmRingAttached',
+]);
+const AUDIO_GUEST_DRAINED_KEYS = Object.freeze([
+  'guestFramesDrained',
+  'guest_frames_drained',
+  'guestDrainedFrames',
+  'guest_drained_frames',
+]);
+const AUDIO_GUEST_UNDERRUNS_KEYS = Object.freeze([
+  'guestUnderruns',
+  'guest_underruns',
+  'guestUnderrunCount',
+  'guest_underrun_count',
+]);
+const AUDIO_GUEST_PEAK_KEYS = Object.freeze([
+  'guestPeakLevel',
+  'guest_peak_level',
+  'guestPeak',
+  'guest_peak',
+]);
+
+const PTHREAD_SPAWNED_KEYS = Object.freeze([
+  'pthreadSpawnedCount',
+  'pthread_spawned_count',
+  'spawnedCount',
+  'spawned',
+]);
+const PTHREAD_ACTIVE_KEYS = Object.freeze([
+  'pthreadActiveCount',
+  'pthread_active_count',
+  'activeCount',
+  'active',
+]);
+const PTHREAD_PEAK_KEYS = Object.freeze([
+  'pthreadPeakCount',
+  'pthread_peak_count',
+  'peakCount',
+  'peak',
+]);
+const PTHREAD_QUEUE_KEYS = Object.freeze([
+  'pthreadLoadQueueDepth',
+  'pthread_load_queue_depth',
+  'loadQueueDepth',
+  'queueDepth',
+]);
+const PTHREAD_DISPATCH_KEYS = Object.freeze([
+  'indirectDispatch',
+  'indirect_dispatch',
+  'dispatchMode',
+  'dispatch_mode',
+]);
+
+const FB_RATE_KEYS = Object.freeze([
+  'fps30ComplianceRate',
+  'fps30_compliance_rate',
+  'complianceRate30Fps',
+  'compliance_rate_30fps',
+  'fps30Compliance',
+  'fps30_compliance',
+]);
+const FB_BOTTLENECK_KEYS = Object.freeze([
+  'dominantBottleneck',
+  'dominant_bottleneck',
+  'bottleneck',
+]);
+const FB_JITTER_KEYS = Object.freeze(['frameJitterMs', 'frame_jitter_ms']);
+
+const IO_LANE_KEYS = Object.freeze([
+  'mailboxLanes',
+  'mailbox_lanes',
+  'ioMailboxLanes',
+  'io_mailbox_lanes',
+]);
+const IO_LANE_ALIAS_KEYS = Object.freeze([...IO_LANE_KEYS, 'lanes']);
+const IO_ACTIVE_KEYS = Object.freeze([
+  'activeMailboxLanes',
+  'active_mailbox_lanes',
+  'httpfsActiveConcurrency',
+  'httpfs_active_concurrency',
+]);
+const IO_ACTIVE_ALIAS_KEYS = Object.freeze([
+  'activeMailboxLanes',
+  'active_mailbox_lanes',
+  'activeLanes',
+  'active_lanes',
+  'httpfsActiveConcurrency',
+  'httpfs_active_concurrency',
+]);
+const IO_PEAK_KEYS = Object.freeze([
+  'peakMailboxLanes',
+  'peak_mailbox_lanes',
+  'httpfsPeakConcurrency',
+  'httpfs_peak_concurrency',
+  'maxMailboxLanes',
+  'max_mailbox_lanes',
+]);
+const IO_PEAK_ALIAS_KEYS = Object.freeze([
+  'peakMailboxLanes',
+  'peak_mailbox_lanes',
+  'peakLanes',
+  'peak_lanes',
+  'httpfsPeakConcurrency',
+  'httpfs_peak_concurrency',
+  'maxMailboxLanes',
+  'max_mailbox_lanes',
+]);
+const IO_HIT_PCT_KEYS = Object.freeze([
+  'rangeCacheHitRatePct',
+  'range_cache_hit_rate_pct',
+  'slabHitRatePct',
+  'slab_hit_rate_pct',
+  'httpfsHitRatePct',
+  'httpfs_hit_rate_pct',
+]);
+const IO_HIT_RATIO_KEYS = Object.freeze([
+  'rangeCacheHitRate',
+  'range_cache_hit_rate',
+  'slabHitRate',
+  'slab_hit_rate',
+]);
+
+const OPFS_HITS_KEYS = Object.freeze([
+  'opfsHits',
+  'opfs_hits',
+  'opfsCacheHits',
+  'opfs_cache_hits',
+]);
+const OPFS_MISSES_KEYS = Object.freeze([
+  'opfsMisses',
+  'opfs_misses',
+  'opfsCacheMisses',
+  'opfs_cache_misses',
+]);
+const OPFS_WRITES_KEYS = Object.freeze(['opfsWrites', 'opfs_writes']);
+const OPFS_INVALIDATIONS_KEYS = Object.freeze(['opfsInvalidations', 'opfs_invalidations']);
+const OPFS_BYTES_KEYS = Object.freeze(['bytesFromOpfs', 'bytes_from_opfs']);
+const OPFS_NET_BYTES_KEYS = Object.freeze(['bytesFromNetwork', 'bytes_from_network']);
+const OPFS_HIT_PCT_KEYS = Object.freeze([
+  'opfsHitRatePct',
+  'opfs_hit_rate_pct',
+  'warmBootHitRatePct',
+  'warm_boot_hit_rate_pct',
+]);
+const OPFS_HIT_RATIO_KEYS = Object.freeze(['opfsHitRate', 'opfs_hit_rate']);
+const FRAME_STATS_PRESENT_KEYS = Object.freeze([
+  'presentCount',
+  'present_count',
+  'framesPresented',
+  'frames_presented',
+]);
+const SPLASH_PRESENT_KEYS = Object.freeze([
+  'framesPresented',
+  'frames_presented',
+  'presentCount',
+  'present_count',
+  'frameCount',
+]);
+const SPLASH_ZERO_COPY_KEYS = Object.freeze([
+  'zeroCopyUploads',
+  'zero_copy_uploads',
+  'binkZeroCopyUploads',
+  'zeroCopyFramesForwarded',
+  'zero_copy_frames_forwarded',
+]);
+
 function getSafeNowMs(state) {
   if (state && typeof state._safeNowMs === 'function') {
     return state._safeNowMs();
@@ -125,6 +430,9 @@ export function normalizeBootMode(raw) {
   if (typeof raw !== 'string') {
     return BOOT_MODE.IDLE;
   }
+  if (Object.prototype.hasOwnProperty.call(BOOT_MODE_ALIASES, raw)) {
+    return BOOT_MODE_ALIASES[raw];
+  }
   const normalized = raw.trim().toLowerCase();
   if (!normalized) {
     return BOOT_MODE.IDLE;
@@ -146,7 +454,10 @@ export function normalizeDominantBottleneck(raw) {
   if (typeof raw !== 'string') {
     return null;
   }
-  const normalized = raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (DOMINANT_BOTTLENECK_SET.has(raw)) {
+    return raw;
+  }
+  const normalized = raw.trim().toLowerCase().replace(WS_OR_HYPHEN_RE, '_');
   if (!normalized || !DOMINANT_BOTTLENECK_SET.has(normalized)) {
     return null;
   }
@@ -164,6 +475,9 @@ export function normalizeDominantBottleneck(raw) {
 export function normalizeAudioOutputState(raw) {
   if (typeof raw !== 'string') {
     return AUDIO_OUTPUT_STATE.SUSPENDED;
+  }
+  if (Object.prototype.hasOwnProperty.call(AUDIO_OUTPUT_STATE_ALIASES, raw)) {
+    return AUDIO_OUTPUT_STATE_ALIASES[raw];
   }
   const normalized = raw.trim().toLowerCase();
   if (!normalized) {
@@ -185,6 +499,9 @@ export function normalizeAudioOutputState(raw) {
 export function normalizeIndirectDispatchMode(raw) {
   if (typeof raw !== 'string') {
     return INDIRECT_DISPATCH_MODE.UNKNOWN;
+  }
+  if (Object.prototype.hasOwnProperty.call(INDIRECT_DISPATCH_MODE_ALIASES, raw)) {
+    return INDIRECT_DISPATCH_MODE_ALIASES[raw];
   }
   const normalized = raw.trim().toLowerCase();
   if (!normalized) {
@@ -247,6 +564,9 @@ export function normalizeBootMilestone(raw) {
   if (typeof raw !== 'string') {
     return null;
   }
+  if (BOOT_MILESTONE_INDEX.has(raw)) {
+    return raw;
+  }
   const normalized = raw.trim().toUpperCase();
   if (!normalized || !BOOT_MILESTONE_INDEX.has(normalized)) {
     return null;
@@ -274,7 +594,7 @@ export function resolvePlayabilityState(bootStage) {
 }
 
 export function extractBootMilestoneFromText(raw) {
-  if (typeof raw !== 'string') {
+  if (typeof raw !== 'string' || raw.indexOf('_') === -1) {
     return null;
   }
   const text = raw.trim();
@@ -405,23 +725,18 @@ export function normalizeValidationErrorType(record) {
     return 'validation';
   }
   const errObj = record.error && typeof record.error === 'object' ? record.error : null;
-  const candidates = [
-    record.type,
-    record.errorType,
-    record.category,
-    record.name,
-    record.constructor && record.constructor.name,
-    errObj && errObj.type,
-    errObj && errObj.name,
-    errObj && errObj.constructor && errObj.constructor.name,
-  ];
-  for (const candidate of candidates) {
-    const classified = classifyGpuValidationErrorType(candidate);
-    if (classified) {
-      return classified;
-    }
-  }
-  return 'validation';
+  return (
+    classifyGpuValidationErrorType(record.type) ||
+    classifyGpuValidationErrorType(record.errorType) ||
+    classifyGpuValidationErrorType(record.category) ||
+    classifyGpuValidationErrorType(record.name) ||
+    classifyGpuValidationErrorType(record.constructor && record.constructor.name) ||
+    (errObj &&
+      (classifyGpuValidationErrorType(errObj.type) ||
+        classifyGpuValidationErrorType(errObj.name) ||
+        classifyGpuValidationErrorType(errObj.constructor && errObj.constructor.name))) ||
+    'validation'
+  );
 }
 
 export function normalizeValidationErrorRecord(
@@ -972,21 +1287,12 @@ export function applyMemoryTelemetryState(state, input, outer = null) {
 
   let touched = false;
 
-  const rawUsedMb = pickTelemetryField(primary, secondary, [
-    'jsHeapUsedMb',
-    'js_heap_used_mb',
-    'heapUsedMb',
-    'heap_used_mb',
-  ]);
+  const rawUsedMb = pickTelemetryField(primary, secondary, MEM_USED_MB_KEYS);
   if (rawUsedMb !== undefined) {
     state._memoryTelemetry.jsHeapUsedMb = toNonNegativeFiniteNumber(rawUsedMb, null);
     touched = true;
   } else {
-    const rawUsedBytes = pickTelemetryField(primary, secondary, [
-      'usedJSHeapSize',
-      'jsHeapUsedBytes',
-      'js_heap_used_bytes',
-    ]);
+    const rawUsedBytes = pickTelemetryField(primary, secondary, MEM_USED_BYTES_KEYS);
     if (rawUsedBytes !== undefined) {
       const bytes = toNonNegativeFiniteNumber(rawUsedBytes, null);
       state._memoryTelemetry.jsHeapUsedMb =
@@ -995,21 +1301,12 @@ export function applyMemoryTelemetryState(state, input, outer = null) {
     }
   }
 
-  const rawTotalMb = pickTelemetryField(primary, secondary, [
-    'jsHeapTotalMb',
-    'js_heap_total_mb',
-    'heapTotalMb',
-    'heap_total_mb',
-  ]);
+  const rawTotalMb = pickTelemetryField(primary, secondary, MEM_TOTAL_MB_KEYS);
   if (rawTotalMb !== undefined) {
     state._memoryTelemetry.jsHeapTotalMb = toNonNegativeFiniteNumber(rawTotalMb, null);
     touched = true;
   } else {
-    const rawTotalBytes = pickTelemetryField(primary, secondary, [
-      'totalJSHeapSize',
-      'jsHeapTotalBytes',
-      'js_heap_total_bytes',
-    ]);
+    const rawTotalBytes = pickTelemetryField(primary, secondary, MEM_TOTAL_BYTES_KEYS);
     if (rawTotalBytes !== undefined) {
       const bytes = toNonNegativeFiniteNumber(rawTotalBytes, null);
       state._memoryTelemetry.jsHeapTotalMb =
@@ -1026,36 +1323,28 @@ export function applyMemoryTelemetryState(state, input, outer = null) {
   const memPrimary = gpuMemSub || primary;
   const memSecondary = gpuMemSub ? primary : secondary;
 
-  const applyMemBytes = (prop, keys) => {
+  let sawExplicitTotalLive = false;
+  for (let i = 0; i < GPU_MEMORY_BYTE_FIELDS.length; i += 1) {
+    const prop = GPU_MEMORY_BYTE_FIELDS[i][0];
+    const keys = GPU_MEMORY_BYTE_FIELDS[i][1];
     const raw = pickTelemetryField(memPrimary, memSecondary, keys);
     if (raw !== undefined) {
       state._memoryTelemetry[prop] = raw === null ? null : toNonNegativeInt(raw, null);
+      if (prop === 'totalLiveGpuBytes') {
+        sawExplicitTotalLive = true;
+      }
       touched = true;
     }
-  };
-
-  applyMemBytes('liveBufferBytes', ['liveBufferBytes', 'live_buffer_bytes']);
-  applyMemBytes('liveTextureBytes', ['liveTextureBytes', 'live_texture_bytes']);
-  applyMemBytes('peakBufferBytes', ['peakBufferBytes', 'peak_buffer_bytes']);
-  applyMemBytes('peakTextureBytes', ['peakTextureBytes', 'peak_texture_bytes']);
-  applyMemBytes('stagingPoolBytes', ['stagingPoolBytes', 'staging_pool_bytes']);
-  applyMemBytes('totalLiveGpuBytes', ['totalLiveGpuBytes', 'total_live_gpu_bytes']);
-  applyMemBytes('vramBytes', ['vramBytes', 'vram_bytes']);
-  applyMemBytes('wasmLinearMemoryBytes', ['wasmLinearMemoryBytes', 'wasm_linear_memory_bytes']);
+  }
 
   if (
-    state._memoryTelemetry.liveBufferBytes !== null ||
-    state._memoryTelemetry.liveTextureBytes !== null
+    !sawExplicitTotalLive &&
+    (state._memoryTelemetry.liveBufferBytes !== null ||
+      state._memoryTelemetry.liveTextureBytes !== null)
   ) {
-    const sumLive =
+    state._memoryTelemetry.totalLiveGpuBytes =
       (state._memoryTelemetry.liveBufferBytes || 0) +
       (state._memoryTelemetry.liveTextureBytes || 0);
-    if (
-      pickTelemetryField(memPrimary, memSecondary, ['totalLiveGpuBytes', 'total_live_gpu_bytes']) ===
-      undefined
-    ) {
-      state._memoryTelemetry.totalLiveGpuBytes = sumLive;
-    }
   }
 
   if (touched) {
@@ -1084,35 +1373,21 @@ export function applyGpuTelemetryState(state, input, outer = null) {
 
   let touched = false;
 
-  const realPack = pickTelemetryField(primary, secondary, [
-    'realPackDrawCount',
-    'real_pack_draw_count',
-    'realDrawCount',
-    'packDrawCount',
-  ]);
+  const realPack = pickTelemetryField(primary, secondary, GPU_REAL_PACK_KEYS);
   if (realPack !== undefined) {
     state._gpuTelemetry.realPackDrawCount = toNonNegativeInt(realPack, 0);
     touched = true;
   }
 
-  const fallback = pickTelemetryField(primary, secondary, [
-    'fallbackDrawCount',
-    'fallback_draw_count',
-  ]);
+  const fallback = pickTelemetryField(primary, secondary, GPU_FALLBACK_KEYS);
   if (fallback !== undefined) {
     state._gpuTelemetry.fallbackDrawCount = toNonNegativeInt(fallback, 0);
     touched = true;
   }
 
-  const present = pickTelemetryField(primary, secondary, [
-    'presentCount',
-    'present_count',
-    'presents',
-    'framesPresented',
-    'frames_presented',
-  ]);
-  const explicitFps = pickTelemetryField(primary, secondary, ['fps']);
-  const explicitTs = pickTelemetryField(primary, secondary, ['timestampMs', 'timestamp']);
+  const present = pickTelemetryField(primary, secondary, GPU_PRESENT_KEYS);
+  const explicitFps = pickTelemetryField(primary, secondary, GPU_FPS_KEYS);
+  const explicitTs = pickTelemetryField(primary, secondary, GPU_TIMESTAMP_KEYS);
   if (present !== undefined) {
     const parsedPresent = toNonNegativeInt(present, 0);
     state._gpuTelemetry.presentCount = parsedPresent;
@@ -1128,28 +1403,19 @@ export function applyGpuTelemetryState(state, input, outer = null) {
     }
   }
 
-  const unbound = pickTelemetryField(primary, secondary, [
-    'unboundBindGroupCount',
-    'unbound_bind_group_count',
-  ]);
+  const unbound = pickTelemetryField(primary, secondary, GPU_UNBOUND_KEYS);
   if (unbound !== undefined) {
     state._gpuTelemetry.unboundBindGroupCount = toNonNegativeInt(unbound, 0);
     touched = true;
   }
 
-  const skipped = pickTelemetryField(primary, secondary, [
-    'skippedDrawCount',
-    'skipped_draw_count',
-  ]);
+  const skipped = pickTelemetryField(primary, secondary, GPU_SKIPPED_KEYS);
   if (skipped !== undefined) {
     state._gpuTelemetry.skippedDrawCount = toNonNegativeInt(skipped, 0);
     touched = true;
   }
 
-  const validationErrs = pickTelemetryField(primary, secondary, [
-    'validationErrorCount',
-    'validation_error_count',
-  ]);
+  const validationErrs = pickTelemetryField(primary, secondary, GPU_VALIDATION_ERR_KEYS);
   if (validationErrs !== undefined) {
     const sanitizedValErrs = toNonNegativeInt(validationErrs, 0);
     state._gpuTelemetry.validationErrorCount = sanitizedValErrs;
@@ -1166,26 +1432,18 @@ export function applyGpuTelemetryState(state, input, outer = null) {
     touched = true;
   }
 
-  const rawOnePercentLow = pickTelemetryField(primary, secondary, [
-    'onePercentLowFps',
-    'one_percent_low_fps',
-    'fps1PercentLow',
-    'low1PercentFps',
-  ]);
+  const rawOnePercentLow = pickTelemetryField(primary, secondary, GPU_ONE_PCT_LOW_KEYS);
   if (rawOnePercentLow !== undefined) {
     state._gpuTelemetry.onePercentLowFps = toNonNegativeFiniteNumber(rawOnePercentLow, null);
     touched = true;
   }
 
-  const rawDirectP99 = pickTelemetryField(primary, secondary, ['p99FrameMs', 'p99_frame_ms']);
+  const rawDirectP99 = pickTelemetryField(primary, secondary, GPU_DIRECT_P99_KEYS);
   if (rawDirectP99 !== undefined) {
     state._gpuTelemetry.p99FrameMs = toNonNegativeFiniteNumber(rawDirectP99, null);
     touched = true;
   } else {
-    const rawPerfP99 = pickTelemetryField(primary, secondary, [
-      'p99FrameTimeMs',
-      'p99_frame_time_ms',
-    ]);
+    const rawPerfP99 = pickTelemetryField(primary, secondary, GPU_PERF_P99_KEYS);
     if (rawPerfP99 !== undefined) {
       const parsedPerfP99 = toNonNegativeFiniteNumber(rawPerfP99, null);
       if (parsedPerfP99 !== null && parsedPerfP99 > 0) {
@@ -1195,116 +1453,79 @@ export function applyGpuTelemetryState(state, input, outer = null) {
     }
   }
 
-  const rawZeroCopy = pickTelemetryField(primary, secondary, [
-    'zeroCopyUploads',
-    'zero_copy_uploads',
-    'binkZeroCopyUploads',
-    'bink_zero_copy_uploads',
-    'zeroCopyFramesForwarded',
-    'zero_copy_frames_forwarded',
-    'zeroCopyFrames',
-    'binkZeroCopyFrames',
-  ]);
+  const rawZeroCopy = pickTelemetryField(primary, secondary, GPU_ZERO_COPY_KEYS);
   if (rawZeroCopy !== undefined) {
     state._gpuTelemetry.zeroCopyUploads = toNonNegativeInt(rawZeroCopy, null);
     touched = true;
   }
 
-  const rawShaderReady = pickTelemetryField(primary, secondary, [
-    'rangedShaderReady',
-    'ranged_shader_ready',
-  ]);
+  const rawShaderReady = pickTelemetryField(primary, secondary, GPU_SHADER_READY_KEYS);
   if (rawShaderReady !== undefined) {
     state._gpuTelemetry.rangedShaderReady =
       rawShaderReady === null ? null : toNonNegativeInt(rawShaderReady, null);
     touched = true;
   }
 
-  const rawShaderFetches = pickTelemetryField(primary, secondary, [
-    'rangedShaderFetches',
-    'ranged_shader_fetches',
-  ]);
+  const rawShaderFetches = pickTelemetryField(primary, secondary, GPU_SHADER_FETCHES_KEYS);
   if (rawShaderFetches !== undefined) {
     state._gpuTelemetry.rangedShaderFetches =
       rawShaderFetches === null ? null : toNonNegativeInt(rawShaderFetches, null);
     touched = true;
   }
 
-  const rawShaderErrors = pickTelemetryField(primary, secondary, [
-    'rangedShaderErrors',
-    'ranged_shader_errors',
-  ]);
+  const rawShaderErrors = pickTelemetryField(primary, secondary, GPU_SHADER_ERRORS_KEYS);
   if (rawShaderErrors !== undefined) {
     state._gpuTelemetry.rangedShaderErrors =
       rawShaderErrors === null ? null : toNonNegativeInt(rawShaderErrors, null);
     touched = true;
   }
 
-  const rawShaderPending = pickTelemetryField(primary, secondary, [
-    'asyncShaderPendingCount',
-    'async_shader_pending_count',
-  ]);
+  const rawShaderPending = pickTelemetryField(primary, secondary, GPU_SHADER_PENDING_KEYS);
   if (rawShaderPending !== undefined) {
     state._gpuTelemetry.asyncShaderPendingCount =
       rawShaderPending === null ? null : toNonNegativeInt(rawShaderPending, null);
     touched = true;
   }
 
-  const rawRangedActive = pickTelemetryField(primary, secondary, [
-    'rangedPackActive',
-    'ranged_pack_active',
-  ]);
+  const rawRangedActive = pickTelemetryField(primary, secondary, GPU_RANGED_ACTIVE_KEYS);
   if (rawRangedActive !== undefined) {
     state._gpuTelemetry.rangedPackActive =
       rawRangedActive === null ? null : Boolean(rawRangedActive);
     touched = true;
   }
 
-  const rawSwapFormat = pickTelemetryField(primary, secondary, [
-    'swapchainFormat',
-    'swapchain_format',
-    'streamFormat',
-  ]);
+  const rawSwapFormat = pickTelemetryField(primary, secondary, GPU_SWAP_FORMAT_KEYS);
   if (rawSwapFormat !== undefined) {
     state._gpuTelemetry.swapchainFormat = sanitizeSwapchainFormatToken(rawSwapFormat);
     touched = true;
   }
 
-  const rawToneMap = pickTelemetryField(primary, secondary, ['toneMapMode', 'tone_map_mode']);
+  const rawToneMap = pickTelemetryField(primary, secondary, GPU_TONE_MAP_KEYS);
   if (rawToneMap !== undefined) {
     state._gpuTelemetry.toneMapMode = sanitizeToneMapModeToken(rawToneMap);
     touched = true;
   }
 
-  const rawIsHdr = pickTelemetryField(primary, secondary, ['isHdrStream', 'is_hdr_stream']);
+  const rawIsHdr = pickTelemetryField(primary, secondary, GPU_IS_HDR_KEYS);
   if (rawIsHdr !== undefined) {
     state._gpuTelemetry.isHdrStream = Boolean(rawIsHdr);
     touched = true;
   }
 
-  const rawToneActive = pickTelemetryField(primary, secondary, [
-    'toneMapActive',
-    'tone_map_active',
-  ]);
+  const rawToneActive = pickTelemetryField(primary, secondary, GPU_TONE_ACTIVE_KEYS);
   if (rawToneActive !== undefined) {
     state._gpuTelemetry.toneMapActive = Boolean(rawToneActive);
     touched = true;
   }
 
-  const rawApplySrgb = pickTelemetryField(primary, secondary, [
-    'applySrgbEncode',
-    'apply_srgb_encode',
-  ]);
+  const rawApplySrgb = pickTelemetryField(primary, secondary, GPU_APPLY_SRGB_KEYS);
   if (rawApplySrgb !== undefined) {
     state._gpuTelemetry.applySrgbEncode =
       typeof rawApplySrgb === 'boolean' ? rawApplySrgb : null;
     touched = true;
   }
 
-  const rawColorMode = pickTelemetryField(primary, secondary, [
-    'swapchainColorMode',
-    'swapchain_color_mode',
-  ]);
+  const rawColorMode = pickTelemetryField(primary, secondary, GPU_COLOR_MODE_KEYS);
   if (rawColorMode !== undefined) {
     state._gpuTelemetry.swapchainColorMode =
       rawColorMode === null
@@ -1338,14 +1559,7 @@ export function applyGpuTelemetryState(state, input, outer = null) {
     }
   }
 
-  const rawGpuAdapter = pickTelemetryField(primary, secondary, [
-    'gpuAdapter',
-    'gpu_adapter',
-    'adapterLabel',
-    'adapter_label',
-    'adapterInfo',
-    'adapter_info',
-  ]);
+  const rawGpuAdapter = pickTelemetryField(primary, secondary, GPU_ADAPTER_KEYS);
   if (rawGpuAdapter !== undefined) {
     if (typeof rawGpuAdapter !== 'string' || rawGpuAdapter !== state._lastRawGpuAdapter) {
       state._gpuTelemetry.gpuAdapter = sanitizeGpuAdapterLabel(rawGpuAdapter);
@@ -1354,25 +1568,13 @@ export function applyGpuTelemetryState(state, input, outer = null) {
     touched = true;
   }
 
-  const rawBlackLoadingMs = pickTelemetryField(primary, secondary, [
-    'blackLoadingMs',
-    'black_loading_ms',
-    'blackScreenMs',
-    'black_screen_ms',
-  ]);
+  const rawBlackLoadingMs = pickTelemetryField(primary, secondary, GPU_BLACK_LOADING_KEYS);
   if (rawBlackLoadingMs !== undefined) {
     state._gpuTelemetry.blackLoadingMs = toNonNegativeFiniteNumber(rawBlackLoadingMs, null);
     touched = true;
   }
 
-  const rawFirstVisibleFrameMs = pickTelemetryField(primary, secondary, [
-    'firstVisibleFrameMs',
-    'first_visible_frame_ms',
-    'firstVisibleMs',
-    'first_visible_ms',
-    'timeToFirstVisibleFrameMs',
-    'time_to_first_visible_frame_ms',
-  ]);
+  const rawFirstVisibleFrameMs = pickTelemetryField(primary, secondary, GPU_FIRST_VISIBLE_KEYS);
   if (rawFirstVisibleFrameMs !== undefined) {
     state._gpuTelemetry.firstVisibleFrameMs = toNonNegativeFiniteNumber(
       rawFirstVisibleFrameMs,
@@ -1381,12 +1583,7 @@ export function applyGpuTelemetryState(state, input, outer = null) {
     touched = true;
   }
 
-  const rawLoadingAssets = pickTelemetryField(primary, secondary, [
-    'loadingAssets',
-    'loading_assets',
-    'isLoadingAssets',
-    'is_loading_assets',
-  ]);
+  const rawLoadingAssets = pickTelemetryField(primary, secondary, GPU_LOADING_ASSETS_KEYS);
   if (rawLoadingAssets !== undefined) {
     state._gpuTelemetry.loadingAssets = rawLoadingAssets === true;
     touched = true;
@@ -1415,91 +1612,52 @@ export function applyAudioTelemetryState(state, input, outer = null) {
   let touched = false;
   let guestTouched = false;
 
-  const outputState = pickTelemetryField(primary, secondary, [
-    'outputState',
-    'output_state',
-    'state',
-    'contextState',
-  ]);
+  const outputState = pickTelemetryField(primary, secondary, AUDIO_OUTPUT_KEYS);
   if (outputState !== undefined) {
     state._audioTelemetry.outputState = normalizeAudioOutputState(outputState);
     touched = true;
   }
 
-  const framesDrained = pickTelemetryField(primary, secondary, [
-    'framesDrained',
-    'frames_drained',
-    'drainedFrames',
-    'totalPulledFrames',
-  ]);
+  const framesDrained = pickTelemetryField(primary, secondary, AUDIO_DRAINED_KEYS);
   if (framesDrained !== undefined) {
     state._audioTelemetry.framesDrained = toNonNegativeInt(framesDrained, 0);
     touched = true;
   }
 
-  const underruns = pickTelemetryField(primary, secondary, [
-    'underruns',
-    'underrunCount',
-    'underrun_count',
-  ]);
+  const underruns = pickTelemetryField(primary, secondary, AUDIO_UNDERRUNS_KEYS);
   if (underruns !== undefined) {
     state._audioTelemetry.underruns = toNonNegativeInt(underruns, 0);
     touched = true;
   }
 
-  const overruns = pickTelemetryField(primary, secondary, [
-    'overruns',
-    'overrunCount',
-    'overrun_count',
-    'overflows',
-  ]);
+  const overruns = pickTelemetryField(primary, secondary, AUDIO_OVERRUNS_KEYS);
   if (overruns !== undefined) {
     state._audioTelemetry.overruns = toNonNegativeInt(overruns, 0);
     touched = true;
   }
 
-  const guestRingAttached = pickTelemetryField(primary, secondary, [
-    'guestRingAttached',
-    'guest_ring_attached',
-    'ringAttached',
-    'pcmRingAttached',
-  ]);
+  const guestRingAttached = pickTelemetryField(primary, secondary, AUDIO_GUEST_RING_KEYS);
   if (guestRingAttached !== undefined) {
     state._audioTelemetry.guestRingAttached = guestRingAttached === true;
     guestTouched = true;
     touched = true;
   }
 
-  const guestFramesDrained = pickTelemetryField(primary, secondary, [
-    'guestFramesDrained',
-    'guest_frames_drained',
-    'guestDrainedFrames',
-    'guest_drained_frames',
-  ]);
+  const guestFramesDrained = pickTelemetryField(primary, secondary, AUDIO_GUEST_DRAINED_KEYS);
   if (guestFramesDrained !== undefined) {
     state._audioTelemetry.guestFramesDrained = toNonNegativeInt(guestFramesDrained, 0);
     guestTouched = true;
     touched = true;
   }
 
-  const guestUnderruns = pickTelemetryField(primary, secondary, [
-    'guestUnderruns',
-    'guest_underruns',
-    'guestUnderrunCount',
-    'guest_underrun_count',
-  ]);
+  const guestUnderruns = pickTelemetryField(primary, secondary, AUDIO_GUEST_UNDERRUNS_KEYS);
   if (guestUnderruns !== undefined) {
     state._audioTelemetry.guestUnderruns = toNonNegativeInt(guestUnderruns, 0);
     guestTouched = true;
     touched = true;
   }
 
-  const guestPeakLevel = pickTelemetryField(primary, secondary, [
-    'guestPeakLevel',
-    'guest_peak_level',
-    'guestPeak',
-    'guest_peak',
-  ]);
+  const guestPeakLevel = pickTelemetryField(primary, secondary, AUDIO_GUEST_PEAK_KEYS);
   if (guestPeakLevel !== undefined) {
     state._audioTelemetry.guestPeakLevel = toUnitIntervalNumber(guestPeakLevel, 0);
     guestTouched = true;
@@ -1526,34 +1684,19 @@ export function applyPthreadTelemetryState(state, input, outer = null) {
 
   let touched = false;
 
-  const spawned = pickTelemetryField(primary, secondary, [
-    'pthreadSpawnedCount',
-    'pthread_spawned_count',
-    'spawnedCount',
-    'spawned',
-  ]);
+  const spawned = pickTelemetryField(primary, secondary, PTHREAD_SPAWNED_KEYS);
   if (spawned !== undefined) {
     state._pthreadTelemetry.pthreadSpawnedCount = toNonNegativeInt(spawned, 0);
     touched = true;
   }
 
-  const active = pickTelemetryField(primary, secondary, [
-    'pthreadActiveCount',
-    'pthread_active_count',
-    'activeCount',
-    'active',
-  ]);
+  const active = pickTelemetryField(primary, secondary, PTHREAD_ACTIVE_KEYS);
   if (active !== undefined) {
     state._pthreadTelemetry.pthreadActiveCount = toNonNegativeInt(active, 0);
     touched = true;
   }
 
-  const peak = pickTelemetryField(primary, secondary, [
-    'pthreadPeakCount',
-    'pthread_peak_count',
-    'peakCount',
-    'peak',
-  ]);
+  const peak = pickTelemetryField(primary, secondary, PTHREAD_PEAK_KEYS);
   if (peak !== undefined) {
     const sanitizedPeak = toNonNegativeInt(peak, 0);
     state._pthreadTelemetry.pthreadPeakCount = Math.max(
@@ -1569,23 +1712,13 @@ export function applyPthreadTelemetryState(state, input, outer = null) {
     );
   }
 
-  const queueDepth = pickTelemetryField(primary, secondary, [
-    'pthreadLoadQueueDepth',
-    'pthread_load_queue_depth',
-    'loadQueueDepth',
-    'queueDepth',
-  ]);
+  const queueDepth = pickTelemetryField(primary, secondary, PTHREAD_QUEUE_KEYS);
   if (queueDepth !== undefined) {
     state._pthreadTelemetry.pthreadLoadQueueDepth = toNonNegativeInt(queueDepth, 0);
     touched = true;
   }
 
-  const dispatch = pickTelemetryField(primary, secondary, [
-    'indirectDispatch',
-    'indirect_dispatch',
-    'dispatchMode',
-    'dispatch_mode',
-  ]);
+  const dispatch = pickTelemetryField(primary, secondary, PTHREAD_DISPATCH_KEYS);
   if (dispatch !== undefined) {
     state._pthreadTelemetry.indirectDispatch = normalizeIndirectDispatchMode(dispatch);
     touched = true;
@@ -1608,30 +1741,19 @@ export function applyFrameBudgetTelemetryState(state, input, outer = null) {
 
   let touched = false;
 
-  const rawRate = pickTelemetryField(primary, secondary, [
-    'fps30ComplianceRate',
-    'fps30_compliance_rate',
-    'complianceRate30Fps',
-    'compliance_rate_30fps',
-    'fps30Compliance',
-    'fps30_compliance',
-  ]);
+  const rawRate = pickTelemetryField(primary, secondary, FB_RATE_KEYS);
   if (rawRate !== undefined) {
     state._frameBudgetTelemetry.fps30ComplianceRate = sanitizeFps30ComplianceRate(rawRate);
     touched = true;
   }
 
-  const rawBottleneck = pickTelemetryField(primary, secondary, [
-    'dominantBottleneck',
-    'dominant_bottleneck',
-    'bottleneck',
-  ]);
+  const rawBottleneck = pickTelemetryField(primary, secondary, FB_BOTTLENECK_KEYS);
   if (rawBottleneck !== undefined) {
     state._frameBudgetTelemetry.dominantBottleneck = normalizeDominantBottleneck(rawBottleneck);
     touched = true;
   }
 
-  const rawJitter = pickTelemetryField(primary, secondary, ['frameJitterMs', 'frame_jitter_ms']);
+  const rawJitter = pickTelemetryField(primary, secondary, FB_JITTER_KEYS);
   if (rawJitter !== undefined) {
     state._frameBudgetTelemetry.frameJitterMs = toNonNegativeFiniteNumber(rawJitter, null);
     touched = true;
@@ -1657,9 +1779,7 @@ export function applyIoTelemetryState(state, input, outer = null, opts = {}) {
 
   let touched = false;
 
-  const laneKeys = opts.allowLanesAlias
-    ? ['mailboxLanes', 'mailbox_lanes', 'ioMailboxLanes', 'io_mailbox_lanes', 'lanes']
-    : ['mailboxLanes', 'mailbox_lanes', 'ioMailboxLanes', 'io_mailbox_lanes'];
+  const laneKeys = opts.allowLanesAlias ? IO_LANE_ALIAS_KEYS : IO_LANE_KEYS;
 
   const rawLanes = pickTelemetryField(primary, secondary, laneKeys);
   if (rawLanes !== undefined) {
@@ -1667,46 +1787,14 @@ export function applyIoTelemetryState(state, input, outer = null, opts = {}) {
     touched = true;
   }
 
-  const activeKeys = opts.allowLanesAlias
-    ? [
-        'activeMailboxLanes',
-        'active_mailbox_lanes',
-        'activeLanes',
-        'active_lanes',
-        'httpfsActiveConcurrency',
-        'httpfs_active_concurrency',
-      ]
-    : [
-        'activeMailboxLanes',
-        'active_mailbox_lanes',
-        'httpfsActiveConcurrency',
-        'httpfs_active_concurrency',
-      ];
+  const activeKeys = opts.allowLanesAlias ? IO_ACTIVE_ALIAS_KEYS : IO_ACTIVE_KEYS;
   const rawActive = pickTelemetryField(primary, secondary, activeKeys);
   if (rawActive !== undefined) {
     state._ioTelemetry.activeMailboxLanes = toNonNegativeInt(rawActive, null);
     touched = true;
   }
 
-  const peakKeys = opts.allowLanesAlias
-    ? [
-        'peakMailboxLanes',
-        'peak_mailbox_lanes',
-        'peakLanes',
-        'peak_lanes',
-        'httpfsPeakConcurrency',
-        'httpfs_peak_concurrency',
-        'maxMailboxLanes',
-        'max_mailbox_lanes',
-      ]
-    : [
-        'peakMailboxLanes',
-        'peak_mailbox_lanes',
-        'httpfsPeakConcurrency',
-        'httpfs_peak_concurrency',
-        'maxMailboxLanes',
-        'max_mailbox_lanes',
-      ];
+  const peakKeys = opts.allowLanesAlias ? IO_PEAK_ALIAS_KEYS : IO_PEAK_KEYS;
   const rawPeak = pickTelemetryField(primary, secondary, peakKeys);
   if (rawPeak !== undefined) {
     state._ioTelemetry.peakMailboxLanes = toNonNegativeInt(rawPeak, null);
@@ -1718,24 +1806,12 @@ export function applyIoTelemetryState(state, input, outer = null, opts = {}) {
     );
   }
 
-  const rawHitPct = pickTelemetryField(primary, secondary, [
-    'rangeCacheHitRatePct',
-    'range_cache_hit_rate_pct',
-    'slabHitRatePct',
-    'slab_hit_rate_pct',
-    'httpfsHitRatePct',
-    'httpfs_hit_rate_pct',
-  ]);
+  const rawHitPct = pickTelemetryField(primary, secondary, IO_HIT_PCT_KEYS);
   if (rawHitPct !== undefined) {
     state._ioTelemetry.rangeCacheHitRatePct = sanitizePercentage(rawHitPct, false);
     touched = true;
   } else {
-    const rawHitRatio = pickTelemetryField(primary, secondary, [
-      'rangeCacheHitRate',
-      'range_cache_hit_rate',
-      'slabHitRate',
-      'slab_hit_rate',
-    ]);
+    const rawHitRatio = pickTelemetryField(primary, secondary, IO_HIT_RATIO_KEYS);
     if (rawHitRatio !== undefined) {
       state._ioTelemetry.rangeCacheHitRatePct = sanitizePercentage(rawHitRatio, true);
       touched = true;
@@ -1765,59 +1841,40 @@ export function applyOpfsTelemetryState(state, input, outer = null) {
   let touched = false;
   let countsTouched = false;
 
-  const rawHits = pickTelemetryField(primary, secondary, [
-    'opfsHits',
-    'opfs_hits',
-    'opfsCacheHits',
-    'opfs_cache_hits',
-  ]);
+  const rawHits = pickTelemetryField(primary, secondary, OPFS_HITS_KEYS);
   if (rawHits !== undefined) {
     state._opfsTelemetry.opfsHits = toNonNegativeInt(rawHits, 0);
     countsTouched = true;
     touched = true;
   }
 
-  const rawMisses = pickTelemetryField(primary, secondary, [
-    'opfsMisses',
-    'opfs_misses',
-    'opfsCacheMisses',
-    'opfs_cache_misses',
-  ]);
+  const rawMisses = pickTelemetryField(primary, secondary, OPFS_MISSES_KEYS);
   if (rawMisses !== undefined) {
     state._opfsTelemetry.opfsMisses = toNonNegativeInt(rawMisses, 0);
     countsTouched = true;
     touched = true;
   }
 
-  const rawWrites = pickTelemetryField(primary, secondary, ['opfsWrites', 'opfs_writes']);
+  const rawWrites = pickTelemetryField(primary, secondary, OPFS_WRITES_KEYS);
   if (rawWrites !== undefined) {
     state._opfsTelemetry.opfsWrites = toNonNegativeInt(rawWrites, 0);
     touched = true;
   }
 
-  const rawInvalidations = pickTelemetryField(primary, secondary, [
-    'opfsInvalidations',
-    'opfs_invalidations',
-  ]);
+  const rawInvalidations = pickTelemetryField(primary, secondary, OPFS_INVALIDATIONS_KEYS);
   if (rawInvalidations !== undefined) {
     state._opfsTelemetry.opfsInvalidations = toNonNegativeInt(rawInvalidations, 0);
     touched = true;
   }
 
-  const rawBytesOpfs = pickTelemetryField(primary, secondary, [
-    'bytesFromOpfs',
-    'bytes_from_opfs',
-  ]);
+  const rawBytesOpfs = pickTelemetryField(primary, secondary, OPFS_BYTES_KEYS);
   if (rawBytesOpfs !== undefined) {
     state._opfsTelemetry.bytesFromOpfs = toNonNegativeInt(rawBytesOpfs, 0);
     countsTouched = true;
     touched = true;
   }
 
-  const rawBytesNet = pickTelemetryField(primary, secondary, [
-    'bytesFromNetwork',
-    'bytes_from_network',
-  ]);
+  const rawBytesNet = pickTelemetryField(primary, secondary, OPFS_NET_BYTES_KEYS);
   if (rawBytesNet !== undefined) {
     state._opfsTelemetry.bytesFromNetwork = toNonNegativeInt(rawBytesNet, 0);
     countsTouched = true;
@@ -1825,16 +1882,8 @@ export function applyOpfsTelemetryState(state, input, outer = null) {
   }
 
   let hasExplicitRate = false;
-  const rawExplicitPct = pickTelemetryField(primary, secondary, [
-    'opfsHitRatePct',
-    'opfs_hit_rate_pct',
-    'warmBootHitRatePct',
-    'warm_boot_hit_rate_pct',
-  ]);
-  const rawExplicitRatio = pickTelemetryField(primary, secondary, [
-    'opfsHitRate',
-    'opfs_hit_rate',
-  ]);
+  const rawExplicitPct = pickTelemetryField(primary, secondary, OPFS_HIT_PCT_KEYS);
+  const rawExplicitRatio = pickTelemetryField(primary, secondary, OPFS_HIT_RATIO_KEYS);
   if (rawExplicitPct !== undefined) {
     state._explicitOpfsHitRatePct = sanitizePercentage(rawExplicitPct, false);
     hasExplicitRate = true;
@@ -1903,14 +1952,9 @@ export function applyStructuredTelemetryState(state, payload, opts = {}) {
   } else if (opts.includeFrameStatsPresent === true) {
     const frameStats = safeGet(payload, 'frameStats');
     if (isPlainObject(frameStats)) {
-      const framePresent = pickFirstDefined(frameStats, [
-        'presentCount',
-        'present_count',
-        'framesPresented',
-        'frames_presented',
-      ]);
-      const frameFps = pickFirstDefined(frameStats, ['fps']);
-      const frameTs = pickFirstDefined(frameStats, ['timestampMs', 'timestamp']);
+      const framePresent = pickFirstDefined(frameStats, FRAME_STATS_PRESENT_KEYS);
+      const frameFps = pickFirstDefined(frameStats, GPU_FPS_KEYS);
+      const frameTs = pickFirstDefined(frameStats, GPU_TIMESTAMP_KEYS);
       if (framePresent !== undefined) {
         const parsedPresent = toNonNegativeInt(framePresent, 0);
         state._gpuTelemetry.presentCount = parsedPresent;
@@ -1930,29 +1974,21 @@ export function applyStructuredTelemetryState(state, payload, opts = {}) {
     (isPlainObject(safeGet(payload, 'perf')) && safeGet(payload, 'perf')) ||
     null;
   if (framesNested) {
-    const nestedLow = pickFirstDefined(framesNested, [
-      'onePercentLowFps',
-      'one_percent_low_fps',
-      'fps1PercentLow',
-      'low1PercentFps',
-    ]);
+    const nestedLow = pickFirstDefined(framesNested, GPU_ONE_PCT_LOW_KEYS);
     if (nestedLow !== undefined) {
       state._gpuTelemetry.onePercentLowFps = toNonNegativeFiniteNumber(nestedLow, null);
       state._hasGpuTelemetry = true;
       state._gpuTelemetry.updatedAtMs = getSafeNowMs(state);
       changed = true;
     }
-    const nestedDirectP99 = pickFirstDefined(framesNested, ['p99FrameMs', 'p99_frame_ms']);
+    const nestedDirectP99 = pickFirstDefined(framesNested, GPU_DIRECT_P99_KEYS);
     if (nestedDirectP99 !== undefined) {
       state._gpuTelemetry.p99FrameMs = toNonNegativeFiniteNumber(nestedDirectP99, null);
       state._hasGpuTelemetry = true;
       state._gpuTelemetry.updatedAtMs = getSafeNowMs(state);
       changed = true;
     } else {
-      const nestedPerfP99 = pickFirstDefined(framesNested, [
-        'p99FrameTimeMs',
-        'p99_frame_time_ms',
-      ]);
+      const nestedPerfP99 = pickFirstDefined(framesNested, GPU_PERF_P99_KEYS);
       if (nestedPerfP99 !== undefined) {
         const parsed = toNonNegativeFiniteNumber(nestedPerfP99, null);
         if (parsed !== null && parsed > 0) {
@@ -1971,16 +2007,7 @@ export function applyStructuredTelemetryState(state, payload, opts = {}) {
     (isPlainObject(safeGet(payload, 'binkPresenter')) && safeGet(payload, 'binkPresenter')) ||
     null;
   if (binkNested) {
-    const nestedZeroCopy = pickFirstDefined(binkNested, [
-      'zeroCopyUploads',
-      'zero_copy_uploads',
-      'binkZeroCopyUploads',
-      'bink_zero_copy_uploads',
-      'zeroCopyFramesForwarded',
-      'zero_copy_frames_forwarded',
-      'zeroCopyFrames',
-      'binkZeroCopyFrames',
-    ]);
+    const nestedZeroCopy = pickFirstDefined(binkNested, GPU_ZERO_COPY_KEYS);
     if (nestedZeroCopy !== undefined) {
       state._gpuTelemetry.zeroCopyUploads = toNonNegativeInt(nestedZeroCopy, null);
       state._hasGpuTelemetry = true;
@@ -2298,16 +2325,7 @@ export function applySideModuleProgressState(state, progress) {
 }
 
 export function applySplashFramePresentedState(state, event) {
-  const reportedFrames = toNonNegativeInt(
-    pickFirstDefined(event, [
-      'framesPresented',
-      'frames_presented',
-      'presentCount',
-      'present_count',
-      'frameCount',
-    ]),
-    null
-  );
+  const reportedFrames = toNonNegativeInt(pickFirstDefined(event, SPLASH_PRESENT_KEYS), null);
   const nextFrames =
     reportedFrames !== null
       ? Math.max(state._liveFramesPresented, reportedFrames)
@@ -2317,25 +2335,12 @@ export function applySplashFramePresentedState(state, event) {
     safeGet(event, 'timestampMs') ?? safeGet(event, 'timestamp'),
     null
   );
-  const rawZeroCopy = pickFirstDefined(event, [
-    'zeroCopyUploads',
-    'zero_copy_uploads',
-    'binkZeroCopyUploads',
-    'zeroCopyFramesForwarded',
-    'zero_copy_frames_forwarded',
-  ]);
+  const rawZeroCopy = pickFirstDefined(event, SPLASH_ZERO_COPY_KEYS);
   if (rawZeroCopy !== undefined) {
     state._gpuTelemetry.zeroCopyUploads = toNonNegativeInt(rawZeroCopy, null);
   }
 
-  const rawGpuAdapter = pickFirstDefined(event, [
-    'gpuAdapter',
-    'gpu_adapter',
-    'adapterLabel',
-    'adapter_label',
-    'adapterInfo',
-    'adapter_info',
-  ]);
+  const rawGpuAdapter = pickFirstDefined(event, GPU_ADAPTER_KEYS);
   if (rawGpuAdapter !== undefined) {
     if (typeof rawGpuAdapter !== 'string' || rawGpuAdapter !== state._lastRawGpuAdapter) {
       state._gpuTelemetry.gpuAdapter = sanitizeGpuAdapterLabel(rawGpuAdapter);
@@ -2343,24 +2348,12 @@ export function applySplashFramePresentedState(state, event) {
     }
   }
 
-  const rawBlackLoadingMs = pickFirstDefined(event, [
-    'blackLoadingMs',
-    'black_loading_ms',
-    'blackScreenMs',
-    'black_screen_ms',
-  ]);
+  const rawBlackLoadingMs = pickFirstDefined(event, GPU_BLACK_LOADING_KEYS);
   if (rawBlackLoadingMs !== undefined) {
     state._gpuTelemetry.blackLoadingMs = toNonNegativeFiniteNumber(rawBlackLoadingMs, null);
   }
 
-  const rawFirstVisibleFrameMs = pickFirstDefined(event, [
-    'firstVisibleFrameMs',
-    'first_visible_frame_ms',
-    'firstVisibleMs',
-    'first_visible_ms',
-    'timeToFirstVisibleFrameMs',
-    'time_to_first_visible_frame_ms',
-  ]);
+  const rawFirstVisibleFrameMs = pickFirstDefined(event, GPU_FIRST_VISIBLE_KEYS);
   if (rawFirstVisibleFrameMs !== undefined) {
     state._gpuTelemetry.firstVisibleFrameMs = toNonNegativeFiniteNumber(
       rawFirstVisibleFrameMs,
@@ -2368,12 +2361,7 @@ export function applySplashFramePresentedState(state, event) {
     );
   }
 
-  const rawLoadingAssets = pickFirstDefined(event, [
-    'loadingAssets',
-    'loading_assets',
-    'isLoadingAssets',
-    'is_loading_assets',
-  ]);
+  const rawLoadingAssets = pickFirstDefined(event, GPU_LOADING_ASSETS_KEYS);
   if (rawLoadingAssets !== undefined) {
     state._gpuTelemetry.loadingAssets = rawLoadingAssets === true;
   } else if (

@@ -78,6 +78,24 @@ function sanitizeErrorCode(err) {
   return 'Error';
 }
 
+const TEXT_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+const TEXT_DECODER = typeof TextDecoder !== 'undefined' ? new TextDecoder() : null;
+const HEX_BYTE_LUT = (() => {
+  const lut = new Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    lut[i] = i < 16 ? `0${i.toString(16)}` : i.toString(16);
+  }
+  return lut;
+})();
+
+function encodeUtf8(str) {
+  return TEXT_ENCODER ? TEXT_ENCODER.encode(str) : new TextEncoder().encode(str);
+}
+
+function decodeUtf8(bytes) {
+  return TEXT_DECODER ? TEXT_DECODER.decode(bytes) : new TextDecoder().decode(bytes);
+}
+
 function toUint8Array(data) {
   if (data instanceof Uint8Array) {
     return data.slice();
@@ -89,23 +107,23 @@ function toUint8Array(data) {
     return new Uint8Array(data.slice(0));
   }
   if (typeof data === 'string') {
-    return new TextEncoder().encode(data);
+    return encodeUtf8(data);
   }
   throw new TypeError('Chunk payload must be a Uint8Array, ArrayBufferView, ArrayBuffer, or string');
 }
 
 function utf8ToHex(str) {
-  const bytes = new TextEncoder().encode(str);
+  const bytes = encodeUtf8(str);
   let hex = '';
   for (let i = 0; i < bytes.length; i += 1) {
-    hex += bytes[i].toString(16).padStart(2, '0');
+    hex += HEX_BYTE_LUT[bytes[i]];
   }
   return hex;
 }
 
 function fnv1a128Hex(str) {
   // Deterministic 128-bit four-lane FNV-1a hash matching web/workers/range_cache.js.
-  const bytes = new TextEncoder().encode(str);
+  const bytes = encodeUtf8(str);
   let h1 = 0x811c9dc5;
   let h2 = 0x811c9dc5 ^ 0x9e3779b9;
   let h3 = 0x811c9dc5 ^ 0x85ebca6b;
@@ -389,7 +407,7 @@ async function readFileHandleBytes(handle) {
     return new Uint8Array(buf);
   }
   if (typeof file.text === 'function') {
-    return new TextEncoder().encode(await file.text());
+    return encodeUtf8(await file.text());
   }
   return new Uint8Array(0);
 }
@@ -487,6 +505,14 @@ export class OpfsChunkCache {
       this.maxBytes = DEFAULT_MAX_BYTES;
     }
 
+    if (opts.maxEntries === null || opts.maxEntries === undefined) {
+      this.maxEntries = null;
+    } else if (typeof opts.maxEntries === 'number' && Number.isFinite(opts.maxEntries) && opts.maxEntries >= 0) {
+      this.maxEntries = Math.floor(opts.maxEntries);
+    } else {
+      this.maxEntries = null;
+    }
+
     this.indexFlushDelayMs = sanitizeNonNegativeInt(
       opts.indexFlushDelayMs,
       DEFAULT_INDEX_FLUSH_DELAY_MS
@@ -543,9 +569,16 @@ export class OpfsChunkCache {
     this._indexDirty = false;
     this._flushTimer = null;
     this._activeFlushPromise = null;
+    this._cachedDir = null;
+    this._cachedDirRoot = null;
 
     // In-flight prefetch deduplication map: Map<key, Promise<{ok, bytes, error}>>.
     this._inFlightPrefetches = new Map();
+    this._activePrefetchControllers = new Set();
+
+    // Concurrent read coalescing & per-key write serialization.
+    this._inFlightReads = new Map();
+    this._inFlightKeyWrites = new Map();
 
     // Bounded non-blocking background write-through queue.
     this._bgWriteQueue = new Map();
@@ -572,6 +605,7 @@ export class OpfsChunkCache {
     this._staleInvalidations = 0;
     this._indexFlushes = 0;
     this._coalescedFlushes = 0;
+    this._coalescedReads = 0;
     this._flushErrors = 0;
     this._prefetchRequested = 0;
     this._prefetchHits = 0;
@@ -777,13 +811,22 @@ export class OpfsChunkCache {
       this._supported = true;
       return { supported: true, dir: this._directCacheDir };
     }
+    const rootKey = this.opfsRoot || this.storageObj || null;
+    if (!this._opfsRootExplicitlyNull && this._cachedDir !== null && this._cachedDirRoot === rootKey) {
+      this._supported = true;
+      return { supported: true, dir: this._cachedDir };
+    }
     const root = await this._resolveOpfsRoot();
     if (!root) {
+      this._cachedDir = null;
+      this._cachedDirRoot = null;
       this._supported = false;
       return { supported: false, dir: null };
     }
     try {
       const dir = await root.getDirectoryHandle(this.dirName, { create });
+      this._cachedDir = dir;
+      this._cachedDirRoot = rootKey;
       this._supported = true;
       return { supported: true, dir };
     } catch (err) {
@@ -791,6 +834,8 @@ export class OpfsChunkCache {
         this._supported = true;
         return { supported: true, dir: null };
       }
+      this._cachedDir = null;
+      this._cachedDirRoot = null;
       this._supported = false;
       return { supported: false, dir: null };
     }
@@ -848,9 +893,14 @@ export class OpfsChunkCache {
 
   async _acquireSyncHandle(key, fileHandle) {
     if (this.maxOpenSyncHandles === 0) {
+      const gen = this._syncPoolGeneration;
       const syncHandle = await fileHandle.createSyncAccessHandle();
       if (!syncHandle || typeof syncHandle !== 'object') {
         throw new Error('createSyncAccessHandle() returned an invalid handle');
+      }
+      if (gen !== this._syncPoolGeneration) {
+        closeSyncHandleSafe(syncHandle);
+        return { syncHandle: null, pooled: false, cancelled: true };
       }
       this._activeTransientSyncHandles += 1;
       return { syncHandle, pooled: false, cancelled: false };
@@ -1030,6 +1080,45 @@ export class OpfsChunkCache {
     }
   }
 
+  async _withKeyWriteLock(key, fn) {
+    const prev = this._inFlightKeyWrites.get(key) || Promise.resolve();
+    const run = prev.then(fn, fn);
+    const tail = run.then(
+      () => {},
+      () => {}
+    );
+    this._inFlightKeyWrites.set(key, tail);
+    try {
+      return await run;
+    } finally {
+      if (this._inFlightKeyWrites.get(key) === tail) {
+        this._inFlightKeyWrites.delete(key);
+      }
+    }
+  }
+
+  async _readFileCoalesced(cacheDir, key) {
+    const activeWrite = this._inFlightKeyWrites.get(key);
+    if (activeWrite) {
+      await activeWrite;
+    }
+    const existingRead = this._inFlightReads.get(key);
+    if (existingRead && !this._inFlightKeyWrites.has(key)) {
+      this._coalescedReads += 1;
+      const shared = await existingRead;
+      return shared ? shared.slice() : null;
+    }
+    const promise = this._readFile(cacheDir, key);
+    this._inFlightReads.set(key, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this._inFlightReads.get(key) === promise) {
+        this._inFlightReads.delete(key);
+      }
+    }
+  }
+
   async _readFile(cacheDir, key) {
     if (this.useSyncAccessHandle && this._syncHandles.has(key)) {
       const existingHandle = this._syncHandles.get(key);
@@ -1206,7 +1295,7 @@ export class OpfsChunkCache {
       if (!bytes || bytes.byteLength === 0) {
         return null;
       }
-      const parsed = JSON.parse(new TextDecoder().decode(bytes));
+      const parsed = JSON.parse(decodeUtf8(bytes));
       if (
         !parsed ||
         typeof parsed !== 'object' ||
@@ -1237,7 +1326,7 @@ export class OpfsChunkCache {
         accessOrder: node.accessOrder,
       });
     }
-    return new TextEncoder().encode(
+    return encodeUtf8(
       JSON.stringify({
         version: OPFS_CACHE_INDEX_VERSION,
         entries,
@@ -1673,135 +1762,150 @@ export class OpfsChunkCache {
       };
     }
 
-    const existing = this._entries.get(key) || null;
-    const replaced = existing !== null;
-    const etag = normalizeOptionalTag(
-      opts.etag !== undefined
-        ? opts.etag
-        : typeof keyOrDescriptor === 'object' && keyOrDescriptor
-          ? keyOrDescriptor.etag
-          : null
-    );
-    const versionKey = normalizeOptionalTag(
-      opts.versionKey !== undefined
-        ? opts.versionKey
-        : typeof keyOrDescriptor === 'object' && keyOrDescriptor
-          ? keyOrDescriptor.versionKey
-          : null
-    );
-    const fileFingerprint =
-      opts.fileFingerprint !== undefined
-        ? buildFileFingerprint(opts.fileFingerprint)
-        : opts.fileSize !== undefined
-          ? buildFileFingerprint(opts.fileSize, etag)
+    return this._withKeyWriteLock(key, async () => {
+      const existing = this._entries.get(key) || null;
+      const replaced = existing !== null;
+      const etag = normalizeOptionalTag(
+        opts.etag !== undefined
+          ? opts.etag
           : typeof keyOrDescriptor === 'object' && keyOrDescriptor
-            ? keyOrDescriptor.fileFingerprint !== undefined
-              ? buildFileFingerprint(keyOrDescriptor.fileFingerprint)
-              : keyOrDescriptor.fileSize !== undefined
-                ? buildFileFingerprint(keyOrDescriptor.fileSize, etag)
-                : null
-            : null;
-    const pinned =
-      opts.pinned !== undefined
-        ? Boolean(opts.pinned)
-        : typeof keyOrDescriptor === 'object' && keyOrDescriptor && keyOrDescriptor.pinned !== undefined
-          ? Boolean(keyOrDescriptor.pinned)
-          : false;
-    const kind = normalizeChunkKind(
-      opts.kind !== undefined
-        ? opts.kind
-        : typeof keyOrDescriptor === 'object' && keyOrDescriptor
-          ? keyOrDescriptor.kind
-          : undefined,
-      key
-    );
+            ? keyOrDescriptor.etag
+            : null
+      );
+      const versionKey = normalizeOptionalTag(
+        opts.versionKey !== undefined
+          ? opts.versionKey
+          : typeof keyOrDescriptor === 'object' && keyOrDescriptor
+            ? keyOrDescriptor.versionKey
+            : null
+      );
+      const fileFingerprint =
+        opts.fileFingerprint !== undefined
+          ? buildFileFingerprint(opts.fileFingerprint)
+          : opts.fileSize !== undefined
+            ? buildFileFingerprint(opts.fileSize, etag)
+            : typeof keyOrDescriptor === 'object' && keyOrDescriptor
+              ? keyOrDescriptor.fileFingerprint !== undefined
+                ? buildFileFingerprint(keyOrDescriptor.fileFingerprint)
+                : keyOrDescriptor.fileSize !== undefined
+                  ? buildFileFingerprint(keyOrDescriptor.fileSize, etag)
+                  : null
+              : null;
+      const pinned =
+        opts.pinned !== undefined
+          ? Boolean(opts.pinned)
+          : typeof keyOrDescriptor === 'object' && keyOrDescriptor && keyOrDescriptor.pinned !== undefined
+            ? Boolean(keyOrDescriptor.pinned)
+            : false;
+      const kind = normalizeChunkKind(
+        opts.kind !== undefined
+          ? opts.kind
+          : typeof keyOrDescriptor === 'object' && keyOrDescriptor
+            ? keyOrDescriptor.kind
+            : undefined,
+        key
+      );
 
-    const versionChanged =
-      replaced &&
-      ((existing.etag !== etag && (existing.etag !== null || etag !== null)) ||
-        (existing.versionKey !== versionKey &&
-          (existing.versionKey !== null || versionKey !== null)) ||
-        (existing.fileFingerprint !== fileFingerprint &&
-          (existing.fileFingerprint !== null || fileFingerprint !== null)));
+      const versionChanged =
+        replaced &&
+        ((existing.etag !== etag && (existing.etag !== null || etag !== null)) ||
+          (existing.versionKey !== versionKey &&
+            (existing.versionKey !== null || versionKey !== null)) ||
+          (existing.fileFingerprint !== fileFingerprint &&
+            (existing.fileFingerprint !== null || fileFingerprint !== null)));
 
-    let evictedEntries = 0;
-    let evictedBytes = 0;
-    let quotaRecovered = false;
+      let evictedEntries = 0;
+      let evictedBytes = 0;
+      let quotaRecovered = false;
 
-    try {
-      await this._writeFile(cacheDir, key, bytes);
-    } catch (err) {
-      if (!isQuotaExceededError(err)) {
-        this._writeErrors += 1;
-        throw err;
-      }
-      const targetBudget = Math.max(0, this._totalBytes - Math.max(bytes.byteLength, 1));
-      const recovery = await this.evictToBudget(targetBudget, {
-        excludeKeys: [key],
-        deferFlush: true,
-      });
-      evictedEntries += recovery.evictedEntries;
-      evictedBytes += recovery.evictedBytes;
       try {
         await this._writeFile(cacheDir, key, bytes);
-      } catch (retryErr) {
-        this._writeErrors += 1;
-        throw retryErr;
-      }
-      quotaRecovered = true;
-    }
-
-    if (versionChanged) {
-      this._invalidations += 1;
-      this._staleInvalidations += 1;
-    }
-
-    const nowMs = this._readNowMs();
-    const node = this._upsertNode({
-      key,
-      sizeBytes: bytes.byteLength,
-      lastAccessedMs: nowMs,
-      createdAtMs: existing && !versionChanged ? existing.createdAtMs : nowMs,
-      etag,
-      versionKey,
-      fileFingerprint,
-      pinned,
-      kind,
-      accessOrder: this._nextAccessOrder(),
-    });
-    this._puts += 1;
-
-    if (opts.autoEvict !== false) {
-      const effectiveBudget =
-        opts.maxBytes === null
-          ? null
-          : typeof opts.maxBytes === 'number' && Number.isFinite(opts.maxBytes) && opts.maxBytes >= 0
-            ? Math.floor(opts.maxBytes)
-            : this.maxBytes;
-
-      if (effectiveBudget !== null && this._totalBytes > effectiveBudget) {
-        const ev = await this.evictToBudget(effectiveBudget, {
+      } catch (err) {
+        if (!isQuotaExceededError(err)) {
+          this._writeErrors += 1;
+          throw err;
+        }
+        const targetBudget = Math.max(0, this._totalBytes - Math.max(bytes.byteLength, 1));
+        const recovery = await this.evictToBudget(targetBudget, {
           excludeKeys: [key],
           deferFlush: true,
         });
-        evictedEntries += ev.evictedEntries;
-        evictedBytes += ev.evictedBytes;
+        evictedEntries += recovery.evictedEntries;
+        evictedBytes += recovery.evictedBytes;
+        try {
+          await this._writeFile(cacheDir, key, bytes);
+        } catch (retryErr) {
+          this._writeErrors += 1;
+          throw retryErr;
+        }
+        quotaRecovered = true;
       }
-    }
 
-    await this._markIndexDirty();
+      if (versionChanged) {
+        this._invalidations += 1;
+        this._staleInvalidations += 1;
+      }
 
-    return {
-      supported: true,
-      stored: true,
-      key,
-      sizeBytes: bytes.byteLength,
-      replaced,
-      quotaRecovered,
-      evictedEntries,
-      evictedBytes,
-      meta: cloneNodeMeta(node),
-    };
+      const nowMs = this._readNowMs();
+      const node = this._upsertNode({
+        key,
+        sizeBytes: bytes.byteLength,
+        lastAccessedMs: nowMs,
+        createdAtMs: existing && !versionChanged ? existing.createdAtMs : nowMs,
+        etag,
+        versionKey,
+        fileFingerprint,
+        pinned,
+        kind,
+        accessOrder: this._nextAccessOrder(),
+      });
+      this._puts += 1;
+
+      if (opts.autoEvict !== false) {
+        const effectiveBudget =
+          opts.maxBytes === null
+            ? null
+            : typeof opts.maxBytes === 'number' && Number.isFinite(opts.maxBytes) && opts.maxBytes >= 0
+              ? Math.floor(opts.maxBytes)
+              : this.maxBytes;
+        const effectiveMaxEntries =
+          opts.maxEntries === null
+            ? null
+            : typeof opts.maxEntries === 'number' && Number.isFinite(opts.maxEntries) && opts.maxEntries >= 0
+              ? Math.floor(opts.maxEntries)
+              : this.maxEntries;
+
+        const exceedsBytes = effectiveBudget !== null && this._totalBytes > effectiveBudget;
+        const exceedsEntries =
+          effectiveMaxEntries !== null && this._entries.size > effectiveMaxEntries;
+        if (exceedsBytes || exceedsEntries) {
+          const ev = await this.evictToBudget(
+            effectiveBudget !== null ? effectiveBudget : Number.MAX_SAFE_INTEGER,
+            {
+              excludeKeys: [key],
+              deferFlush: true,
+              maxEntries: effectiveMaxEntries,
+            }
+          );
+          evictedEntries += ev.evictedEntries;
+          evictedBytes += ev.evictedBytes;
+        }
+      }
+
+      await this._markIndexDirty();
+
+      return {
+        supported: true,
+        stored: true,
+        key,
+        sizeBytes: bytes.byteLength,
+        replaced,
+        quotaRecovered,
+        evictedEntries,
+        evictedBytes,
+        meta: cloneNodeMeta(node),
+      };
+    });
   }
 
   /**
@@ -2064,7 +2168,7 @@ export class OpfsChunkCache {
       }
     }
 
-    const bytes = await this._readFile(cacheDir, key);
+    const bytes = await this._readFileCoalesced(cacheDir, key);
     if (bytes === null) {
       if (existing) {
         this._deleteNode(existing);
@@ -2254,14 +2358,20 @@ export class OpfsChunkCache {
   async _evictToBudgetInternal(targetBytes, options = {}) {
     const budget = sanitizeNonNegativeInt(targetBytes, 0);
     const opts = options && typeof options === 'object' ? options : {};
-    const excludeSet = new Set(opts.excludeKeys || []);
+    const excludeSet = opts.excludeKeys ? new Set(opts.excludeKeys) : null;
+    const maxEntries =
+      typeof opts.maxEntries === 'number' && Number.isFinite(opts.maxEntries) && opts.maxEntries >= 0
+        ? Math.floor(opts.maxEntries)
+        : null;
 
     if (!this._initialized) {
       await this.init();
     }
 
     const { supported, dir: cacheDir } = await this._ensureCacheDir({ create: false });
-    if (!supported || !cacheDir || this._totalBytes <= budget) {
+    const overBytes = this._totalBytes > budget;
+    const overEntries = maxEntries !== null && this._entries.size > maxEntries;
+    if (!supported || !cacheDir || (!overBytes && !overEntries)) {
       return {
         evictedEntries: 0,
         evictedBytes: 0,
@@ -2273,9 +2383,9 @@ export class OpfsChunkCache {
     let evictedEntries = 0;
     let evictedBytes = 0;
 
-    while (this._totalBytes > budget) {
+    while (this._totalBytes > budget || (maxEntries !== null && this._entries.size > maxEntries)) {
       let victim = this._head;
-      while (victim !== null && (victim.pinned || excludeSet.has(victim.key))) {
+      while (victim !== null && (victim.pinned || (excludeSet !== null && excludeSet.has(victim.key)))) {
         victim = victim.next;
       }
       if (victim === null) {
@@ -2311,6 +2421,8 @@ export class OpfsChunkCache {
   async clear() {
     this._cancelFlushTimer();
     this.closeAllHandles();
+    this._cachedDir = null;
+    this._cachedDirRoot = null;
     const { supported, dir: cacheDir } = await this._ensureCacheDir({ create: false });
     if (!supported) {
       return { supported: false, removedCount: 0, freedBytes: 0 };
@@ -2418,13 +2530,28 @@ export class OpfsChunkCache {
 
     this._prefetchRequested += list.length;
 
+    const batchController = typeof AbortController === 'function' ? new AbortController() : null;
+    const batchSignal = batchController ? batchController.signal : signal;
+    let onCallerAbort = null;
+    if (batchController) {
+      this._activePrefetchControllers.add(batchController);
+      if (signal) {
+        if (signal.aborted) {
+          batchController.abort(signal.reason);
+        } else if (typeof signal.addEventListener === 'function') {
+          onCallerAbort = () => batchController.abort(signal.reason);
+          signal.addEventListener('abort', onCallerAbort, { once: true });
+        }
+      }
+    }
+
     let nextIndex = 0;
     let hits = 0;
     let fetched = 0;
     let deduplicatedInFlight = 0;
     let failed = 0;
     let bytesFetched = 0;
-    let aborted = false;
+    let aborted = Boolean(batchSignal && batchSignal.aborted);
     const results = new Array(list.length);
 
     const runOne = async (idx) => {
@@ -2461,11 +2588,14 @@ export class OpfsChunkCache {
           expectedFileFingerprint === null ||
           existing.fileFingerprint === expectedFileFingerprint;
         if (etagOk && versionOk && fpOk) {
+          const wasAlreadyMru = existing === this._tail;
           this._touchNode(existing, this._readNowMs());
           this._hits += 1;
           this._prefetchHits += 1;
           hits += 1;
-          await this._markIndexDirty();
+          if (!wasAlreadyMru) {
+            await this._markIndexDirty();
+          }
           results[idx] = { key, status: 'hit', bytes: existing.sizeBytes, error: null };
           return;
         }
@@ -2490,7 +2620,11 @@ export class OpfsChunkCache {
       const fetchAndStore = (async () => {
         this._misses += 1;
         try {
-          const response = await fetcher(desc, { key, signal });
+          const response = await fetcher(desc, { key, signal: batchSignal });
+          if (batchSignal && batchSignal.aborted) {
+            aborted = true;
+            return { ok: false, bytes: 0, error: 'AbortError', aborted: true };
+          }
           if (response === null || response === undefined) {
             this._prefetchFailed += 1;
             return { ok: false, bytes: 0, error: 'EmptyFetchResult' };
@@ -2526,6 +2660,7 @@ export class OpfsChunkCache {
                   : desc && typeof desc === 'object'
                     ? desc.kind
                     : undefined,
+              _ownedBytes: true,
             };
           } else {
             putOpts = {
@@ -2534,6 +2669,7 @@ export class OpfsChunkCache {
               fileFingerprint: expectedFileFingerprint,
               pinned: desc && typeof desc === 'object' ? desc.pinned : undefined,
               kind: desc && typeof desc === 'object' ? desc.kind : undefined,
+              _ownedBytes: true,
             };
           }
 
@@ -2547,6 +2683,10 @@ export class OpfsChunkCache {
           this._prefetchBytes += bytes.byteLength;
           return { ok: true, bytes: bytes.byteLength, error: null };
         } catch (err) {
+          if (batchSignal && batchSignal.aborted) {
+            aborted = true;
+            return { ok: false, bytes: 0, error: sanitizeErrorCode(err), aborted: true };
+          }
           this._prefetchFailed += 1;
           return { ok: false, bytes: 0, error: sanitizeErrorCode(err) };
         } finally {
@@ -2556,6 +2696,10 @@ export class OpfsChunkCache {
 
       this._inFlightPrefetches.set(key, fetchAndStore);
       const outcome = await fetchAndStore;
+      if (outcome.aborted) {
+        aborted = true;
+        return;
+      }
       if (outcome.ok) {
         fetched += 1;
         bytesFetched += outcome.bytes;
@@ -2572,7 +2716,7 @@ export class OpfsChunkCache {
       workers.push(
         (async () => {
           while (true) {
-            if (signal && signal.aborted) {
+            if (batchSignal && batchSignal.aborted) {
               aborted = true;
               return;
             }
@@ -2587,9 +2731,22 @@ export class OpfsChunkCache {
       );
     }
 
-    await Promise.all(workers);
+    try {
+      await Promise.all(workers);
+    } finally {
+      if (batchController) {
+        this._activePrefetchControllers.delete(batchController);
+      }
+      if (signal && onCallerAbort && typeof signal.removeEventListener === 'function') {
+        try {
+          signal.removeEventListener('abort', onCallerAbort);
+        } catch {
+          // Ignore listener cleanup errors.
+        }
+      }
+    }
 
-    if (flushOnComplete) {
+    if (flushOnComplete && !aborted) {
       await this.flushIndex();
     }
 
@@ -2683,6 +2840,7 @@ export class OpfsChunkCache {
       initialized: this._initialized,
       supported: this._supported,
       entryCount: this._entries.size,
+      maxEntries: this.maxEntries,
       totalBytes: this._totalBytes,
       maxBytes: this.maxBytes,
       pinnedCount: this._pinnedCount,
@@ -2705,6 +2863,7 @@ export class OpfsChunkCache {
       invalidations: this._invalidations,
       indexFlushes: this._indexFlushes,
       coalescedFlushes: this._coalescedFlushes,
+      coalescedReads: this._coalescedReads,
       flushErrors: this._flushErrors,
       indexDirty: this._indexDirty,
       indexFlushDelayMs: this.indexFlushDelayMs,
@@ -2737,6 +2896,7 @@ export class OpfsChunkCache {
     this._staleInvalidations = 0;
     this._indexFlushes = 0;
     this._coalescedFlushes = 0;
+    this._coalescedReads = 0;
     this._flushErrors = 0;
     this._prefetchRequested = 0;
     this._prefetchHits = 0;
@@ -2750,25 +2910,52 @@ export class OpfsChunkCache {
     return this.getStats();
   }
 
+  _abortActivePrefetches(reason = 'OpfsChunkCache closed') {
+    if (this._activePrefetchControllers.size === 0) {
+      return;
+    }
+    const controllers = Array.from(this._activePrefetchControllers);
+    this._activePrefetchControllers.clear();
+    for (let i = 0; i < controllers.length; i += 1) {
+      try {
+        controllers[i].abort(reason);
+      } catch {
+        // Ignore abort errors during teardown.
+      }
+    }
+  }
+
   /**
-   * Flushes any pending background writes and batched index metadata, clears pending timers,
-   * and closes all open `FileSystemSyncAccessHandle` instances.
+   * Aborts any active prefetch batches, flushes pending background writes and
+   * batched index metadata, clears pending timers, and closes all open
+   * `FileSystemSyncAccessHandle` instances.
+   *
+   * @param {object} [options]
+   * @param {boolean} [options.abort=false] Drop queued (not-yet-started) background writes immediately.
    */
-  async close() {
+  async close(options = {}) {
+    this._abortActivePrefetches('OpfsChunkCache closed');
+    if (options && options.abort === true) {
+      this._bgWriteQueue.clear();
+      this._bgWriteQueuedBytes = 0;
+    }
     await this.flushBackgroundWrites();
     this._cancelFlushTimer();
     try {
       return await this.flushIndex();
     } finally {
+      this._cachedDir = null;
+      this._cachedDirRoot = null;
       this.closeAllHandles();
     }
   }
 
   /**
-   * Alias for `close()` that flushes pending writes/index and releases all sync handles.
+   * Alias for `close()` that aborts prefetches, flushes pending writes/index,
+   * and releases all sync handles.
    */
-  async destroy() {
-    return this.close();
+  async destroy(options = {}) {
+    return this.close(options);
   }
 }
 

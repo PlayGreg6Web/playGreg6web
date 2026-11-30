@@ -26,21 +26,19 @@ std::string reasons_json(const BindingFallbackTable::Counts& c) {
 }  // namespace
 
 std::string BindingFallbackTable::detail_json() const {
-    std::vector<std::pair<uint64_t, Counts>> v;
+    std::vector<std::pair<uint64_t, BoundedHashCounts<kReasons>::Entry>> v;
     Counts other;
+    uint64_t evicted = 0;
     std::string phases;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        v.assign(map_.begin(), map_.end());
-        other = other_;
+        v = map_.sorted();
+        other = map_.other();
+        evicted = map_.evictions();
         phases = phases_.json(&BindingFallbackTable::reason_name);
     }
-    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
-        const uint64_t ta = a.second.total(), tb = b.second.total();
-        return ta != tb ? ta > tb : a.first < b.first;
-    });
     std::string o = "{\"tracked\": " + std::to_string(v.size()) + ", \"max_hashes\": " + std::to_string(kMaxHashes) +
-                    ", \"other\": {\"draws\": " + std::to_string(other.sum_draws()) +
+                    ", \"evicted\": " + std::to_string(evicted) + ", \"other\": {\"draws\": " + std::to_string(other.sum_draws()) +
                     ", \"dispatches\": " + std::to_string(other.sum_dispatches()) +
                     ", \"reasons\": " + reasons_json(other) + "}, \"entries\": [";
     bool first = true;
@@ -48,8 +46,9 @@ std::string BindingFallbackTable::detail_json() const {
         char h[24];
         std::snprintf(h, sizeof h, "0x%016" PRIx64, e.first);
         o += std::string(first ? "" : ", ") + "{\"hash\": \"" + h + "\", \"draws\": " +
-             std::to_string(e.second.sum_draws()) + ", \"dispatches\": " + std::to_string(e.second.sum_dispatches()) +
-             ", \"reasons\": " + reasons_json(e.second) + "}";
+             std::to_string(e.second.counts.sum_draws()) + ", \"dispatches\": " +
+             std::to_string(e.second.counts.sum_dispatches()) + ", \"reasons\": " + reasons_json(e.second.counts) +
+             (e.second.floor ? ", \"undercount_max\": " + std::to_string(e.second.floor) : std::string()) + "}";
         first = false;
     }
     return o + "], \"phases\": " + phases + "}";

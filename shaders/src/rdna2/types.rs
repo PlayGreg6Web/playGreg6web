@@ -34,6 +34,35 @@ pub enum Rdna2Encoding {
 }
 
 impl Rdna2Encoding {
+    pub(super) const COUNT: usize = 19;
+
+    pub(super) const ALL: [Self; Self::COUNT] = [
+        Self::Sopp,
+        Self::Sopc,
+        Self::Sop1,
+        Self::Sopk,
+        Self::Sop2,
+        Self::Smem,
+        Self::Vop1,
+        Self::Vopc,
+        Self::Vop2,
+        Self::Vop3,
+        Self::Vop3P,
+        Self::Vintrp,
+        Self::Exp,
+        Self::Mubuf,
+        Self::Mtbuf,
+        Self::Mimg,
+        Self::Flat,
+        Self::Ds,
+        Self::Unknown,
+    ];
+
+    #[inline]
+    pub(super) const fn index(self) -> usize {
+        self as usize
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Sopp => "SOPP",
@@ -127,22 +156,49 @@ impl Rdna2ExportTarget {
         matches!(self, Self::Pos(_) | Self::Param(_) | Self::Prim)
     }
 
-    pub fn name(self) -> String {
+    pub(super) fn write_name(self, out: &mut String) {
+        use super::operands::push_u8;
         match self {
-            Self::Mrt(idx) => format!("mrt{idx}"),
-            Self::MrtZ => "mrtz".to_string(),
-            Self::Null => "null".to_string(),
-            Self::Pos(idx) => format!("pos{idx}"),
-            Self::Prim => "prim".to_string(),
-            Self::Param(idx) => format!("param{idx}"),
-            Self::Unknown(raw) => format!("target_{raw}"),
+            Self::Mrt(idx) => {
+                out.push_str("mrt");
+                push_u8(out, idx);
+            }
+            Self::MrtZ => out.push_str("mrtz"),
+            Self::Null => out.push_str("null"),
+            Self::Pos(idx) => {
+                out.push_str("pos");
+                push_u8(out, idx);
+            }
+            Self::Prim => out.push_str("prim"),
+            Self::Param(idx) => {
+                out.push_str("param");
+                push_u8(out, idx);
+            }
+            Self::Unknown(raw) => {
+                out.push_str("target_");
+                push_u8(out, raw);
+            }
         }
+    }
+
+    pub fn name(self) -> String {
+        let mut out = String::with_capacity(10);
+        self.write_name(&mut out);
+        out
     }
 }
 
 impl fmt::Display for Rdna2ExportTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.name())
+        match *self {
+            Self::Mrt(idx) => write!(f, "mrt{idx}"),
+            Self::MrtZ => f.write_str("mrtz"),
+            Self::Null => f.write_str("null"),
+            Self::Pos(idx) => write!(f, "pos{idx}"),
+            Self::Prim => f.write_str("prim"),
+            Self::Param(idx) => write!(f, "param{idx}"),
+            Self::Unknown(raw) => write!(f, "target_{raw}"),
+        }
     }
 }
 
@@ -341,16 +397,24 @@ pub struct Rdna2Instruction {
 }
 
 impl Rdna2Instruction {
-    /// Format this instruction as sanitized assembly text (`mnemonic operands`).
-    pub fn format_text(&self) -> String {
-        let mut out = if self.operands.is_empty() {
-            self.mnemonic.clone()
-        } else {
-            format!("{} {}", self.mnemonic, self.operands)
-        };
+    /// Append sanitized assembly text (`mnemonic operands`) directly into `out`.
+    pub(super) fn write_text(&self, out: &mut String) {
+        out.push_str(&self.mnemonic);
+        if !self.operands.is_empty() {
+            out.push(' ');
+            out.push_str(&self.operands);
+        }
         if self.truncated {
             out.push_str(" ; <truncated>");
         }
+    }
+
+    /// Format this instruction as sanitized assembly text (`mnemonic operands`).
+    pub fn format_text(&self) -> String {
+        let extra = if self.operands.is_empty() { 0 } else { 1 + self.operands.len() }
+            + if self.truncated { 14 } else { 0 };
+        let mut out = String::with_capacity(self.mnemonic.len() + extra);
+        self.write_text(&mut out);
         out
     }
 

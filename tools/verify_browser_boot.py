@@ -28,12 +28,13 @@ import http.client
 import importlib.util
 import json
 import math
+import mmap
 import os
 import re
 import sys
 import threading
 from dataclasses import dataclass, field
-from functools import partial
+from functools import lru_cache, partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -75,6 +76,8 @@ _POSIX_PATH_RE = re.compile(
     r"/(?:Users|home|tmp|var|opt|root|mnt|private|etc|usr|Library|Volumes)/[^\s\"'<>|,;()\[\]]*"
 )
 _DRIVE_SLASH_RE = re.compile(r"[A-Za-z]:/(?:[^\s\"'<>|,;()\[\]]+)")
+_PATH_SEP_RE = re.compile(r"[/\\]+")
+_NON_IDENT_RE = re.compile(r"[^A-Za-z0-9_]")
 
 
 # ---------------------------------------------------------------------------
@@ -101,8 +104,24 @@ def _current_usernames() -> list[str]:
     return names
 
 
-def sanitize_text(raw: str | None) -> str:
-    """Strip host absolute paths (both `\\` and `/`) and active usernames."""
+@lru_cache(maxsize=32)
+def _compile_username_patterns_cached(
+    usernames: tuple[str, ...],
+) -> tuple[re.Pattern[str], ...]:
+    return tuple(
+        re.compile(rf"(?<![A-Za-z0-9_]){re.escape(username)}(?![A-Za-z0-9_])", re.IGNORECASE)
+        for username in usernames
+    )
+
+
+def _compile_username_patterns() -> tuple[re.Pattern[str], ...]:
+    return _compile_username_patterns_cached(tuple(_current_usernames()))
+
+
+def _sanitize_text_with_patterns(
+    raw: str | None,
+    username_patterns: Sequence[re.Pattern[str]],
+) -> str:
     if raw is None:
         return ""
     text = str(raw).replace("\\", "/")
@@ -111,17 +130,22 @@ def sanitize_text(raw: str | None) -> str:
     sanitized = _UNC_SLASH_PATH_RE.sub("<path>", sanitized)
     sanitized = _POSIX_PATH_RE.sub("<path>", sanitized)
     sanitized = _DRIVE_SLASH_RE.sub("<path>", sanitized)
-    for username in _current_usernames():
-        pattern = re.compile(
-            rf"(?<![A-Za-z0-9_]){re.escape(username)}(?![A-Za-z0-9_])",
-            re.IGNORECASE,
-        )
+    for pattern in username_patterns:
         sanitized = pattern.sub("<user>", sanitized)
     return sanitized
 
 
-def basename_label(source: str | Path | None) -> str:
-    """Basename-only label; splits on both `/` and `\\` regardless of host OS."""
+def sanitize_text(raw: str | None) -> str:
+    """Strip host absolute paths (both `\\` and `/`) and active usernames."""
+    if raw is None:
+        return ""
+    return _sanitize_text_with_patterns(raw, _compile_username_patterns())
+
+
+def _basename_label_with_patterns(
+    source: str | Path | None,
+    username_patterns: Sequence[re.Pattern[str]],
+) -> str:
     if source is None:
         return "<unknown>"
     raw = str(source).strip()
@@ -130,11 +154,18 @@ def basename_label(source: str | Path | None) -> str:
     stripped = raw.rstrip("/\\")
     if not stripped:
         return "<unknown>"
-    parts = re.split(r"[/\\]+", stripped)
+    parts = _PATH_SEP_RE.split(stripped)
     base = parts[-1]
     if not base or (len(base) == 2 and base[1] == ":"):
         return "<unknown>"
-    return sanitize_text(base)
+    return _sanitize_text_with_patterns(base, username_patterns)
+
+
+def basename_label(source: str | Path | None) -> str:
+    """Basename-only label; splits on both `/` and `\\` regardless of host OS."""
+    if source is None:
+        return "<unknown>"
+    return _basename_label_with_patterns(source, _compile_username_patterns())
 
 
 def repo_relative_label(path: Path, repo_root: Path) -> str:
@@ -146,19 +177,31 @@ def repo_relative_label(path: Path, repo_root: Path) -> str:
         return basename_label(path)
 
 
-def sanitize_value(value: Any) -> Any:
-    """Recursively sanitize strings; replace raw bytes with size placeholders."""
+def _sanitize_value_with_patterns(
+    value: Any,
+    username_patterns: Sequence[re.Pattern[str]],
+) -> Any:
     if isinstance(value, (bytes, bytearray, memoryview)):
         return f"<bytes:{len(value)}>"
     if isinstance(value, str):
-        return sanitize_text(value)
+        return _sanitize_text_with_patterns(value, username_patterns)
     if isinstance(value, Mapping):
-        return {sanitize_text(str(k)): sanitize_value(v) for k, v in value.items()}
+        return {
+            _sanitize_text_with_patterns(str(k), username_patterns): _sanitize_value_with_patterns(
+                v, username_patterns
+            )
+            for k, v in value.items()
+        }
     if isinstance(value, (list, tuple)):
-        return [sanitize_value(v) for v in value]
+        return [_sanitize_value_with_patterns(v, username_patterns) for v in value]
     if isinstance(value, Path):
-        return basename_label(value)
+        return _basename_label_with_patterns(value, username_patterns)
     return value
+
+
+def sanitize_value(value: Any) -> Any:
+    """Recursively sanitize strings; replace raw bytes with size placeholders."""
+    return _sanitize_value_with_patterns(value, _compile_username_patterns())
 
 
 # ---------------------------------------------------------------------------
@@ -176,13 +219,27 @@ class GateResult:
     details: dict[str, Any] = field(default_factory=dict)
     next_action: str | None = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def _to_raw_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "status": self.status,
-            "summary": sanitize_text(self.summary),
-            "details": sanitize_value(self.details),
-            "next_action": sanitize_text(self.next_action) if self.next_action else None,
+            "summary": self.summary,
+            "details": self.details,
+            "next_action": self.next_action if self.next_action else None,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        patterns = _compile_username_patterns()
+        return {
+            "name": self.name,
+            "status": self.status,
+            "summary": _sanitize_text_with_patterns(self.summary, patterns),
+            "details": _sanitize_value_with_patterns(self.details, patterns),
+            "next_action": (
+                _sanitize_text_with_patterns(self.next_action, patterns)
+                if self.next_action
+                else None
+            ),
         }
 
 
@@ -226,7 +283,7 @@ def _load_server_module(repo_root: Path) -> Any:
     if not path.is_file():
         raise FileNotFoundError("missing server/serve_local.py")
     # Unique module name per path so temp-repo tests cannot reuse another checkout's server.
-    safe = re.sub(r"[^A-Za-z0-9_]", "_", str(path))
+    safe = _NON_IDENT_RE.sub("_", str(path))
     module_name = f"_playgta6_verify_serve_local_{safe}"
     existing = sys.modules.get(module_name)
     if existing is not None:
@@ -286,10 +343,11 @@ def check_game_assets_gate(
     repo_root: Path,
     *,
     env: Mapping[str, str] | None = None,
+    _resolved_env: Mapping[str, Any] | None = None,
 ) -> GateResult:
     """Gate 1: local Xbox package readiness via inspect_game_assets."""
     iga = _load_tools_module("inspect_game_assets.py", "_playgta6_verify_iga")
-    resolved = _resolve_env_paths(repo_root, env=env)
+    resolved = _resolved_env if _resolved_env is not None else _resolve_env_paths(repo_root, env=env)
     raw_game = resolved["raw_game"]
     game_path: Path | None = resolved["game_path"]
 
@@ -889,9 +947,10 @@ def check_shader_pack_gate(
         else (repo_root / DEFAULT_SHADERS_DIR_REL)
     )
 
+    shaders_dir_exists = shaders_dir.is_dir()
     details: dict[str, Any] = {
         "shadersDirLabel": "local-data/shaders",
-        "dirExists": shaders_dir.is_dir(),
+        "dirExists": shaders_dir_exists,
         "packCount": 0,
         "packNames": [],
         "validPackCount": 0,
@@ -904,7 +963,7 @@ def check_shader_pack_gate(
         "sidecar_stage_count": 0,
     }
 
-    if not shaders_dir.is_dir():
+    if not shaders_dir_exists:
         return GateResult(
             name="shader_pack",
             status="fail",
@@ -973,9 +1032,10 @@ def check_shader_pack_gate(
         )
 
     reflection_path = shaders_dir / "reflection-manifest.json"
-    details["reflectionPresent"] = reflection_path.is_file()
+    reflection_present = reflection_path.is_file()
+    details["reflectionPresent"] = reflection_present
     reflection_hashes: set[str] = set()
-    if reflection_path.is_file():
+    if reflection_present:
         try:
             reflection = json.loads(reflection_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -1097,7 +1157,7 @@ def check_wasm64_runtime_gate(repo_root: Path) -> GateResult:
 
     details["present"] = True
     try:
-        raw = wasm_path.read_bytes()
+        file_size = wasm_path.stat().st_size
     except OSError as exc:
         return GateResult(
             name="wasm64_runtime",
@@ -1107,15 +1167,49 @@ def check_wasm64_runtime_gate(repo_root: Path) -> GateResult:
             next_action="pwsh runtime/build_wasm.ps1",
         )
 
-    details["byteSize"] = len(raw)
+    details["byteSize"] = file_size
     try:
-        module = wasm_mod.parse_wasm_module(raw)
+        with wasm_path.open("rb") as fh:
+            if file_size == 0:
+                module = wasm_mod.parse_wasm_module(b"")
+            else:
+                mm: mmap.mmap | None = None
+                mv: memoryview | None = None
+                try:
+                    try:
+                        mm = mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ)
+                        mv = memoryview(mm)
+                    except (OSError, ValueError):
+                        if mv is not None:
+                            mv.release()
+                            mv = None
+                        if mm is not None:
+                            mm.close()
+                            mm = None
+                    if mv is not None:
+                        module = wasm_mod.parse_wasm_module(mv)
+                    else:
+                        fh.seek(0)
+                        module = wasm_mod.parse_wasm_module(fh.read())
+                finally:
+                    if mv is not None:
+                        mv.release()
+                    if mm is not None:
+                        mm.close()
         report = wasm_mod.validate_runtime_wasm(
             module,
             require_memory64=True,
             require_shared_memory=True,
             require_host_imports=True,
             path="web/dist/runtime.wasm",
+        )
+    except OSError as exc:
+        return GateResult(
+            name="wasm64_runtime",
+            status="fail",
+            summary=f"unable to read runtime.wasm ({sanitize_text(exc.strerror or type(exc).__name__)})",
+            details=details,
+            next_action="pwsh runtime/build_wasm.ps1",
         )
     except Exception as exc:  # noqa: BLE001
         return GateResult(
@@ -1621,6 +1715,14 @@ def _first_non_negative_int(*values: Any) -> int | None:
     return None
 
 
+def _sample_wall_ms(sample: Mapping[str, Any]) -> float | None:
+    for key in ("wall_ms", "wallMs", "elapsed_ms", "elapsedMs"):
+        val = _finite_non_negative_float(sample.get(key))
+        if val is not None:
+            return val
+    return None
+
+
 def extract_boot_report_metrics(doc: Mapping[str, Any]) -> dict[str, Any]:
     """Extract sanitized FPS and non-black canvas metrics from a boot report dict."""
     summary = doc.get("summary") if isinstance(doc.get("summary"), Mapping) else {}
@@ -1631,27 +1733,22 @@ def extract_boot_report_metrics(doc: Mapping[str, Any]) -> dict[str, Any]:
     milestones = doc.get("milestones") if isinstance(doc.get("milestones"), list) else []
 
     raw_presents = doc.get("presents")
-    presents_list: list[Mapping[str, Any]] = (
-        [item for item in raw_presents if isinstance(item, Mapping)]
-        if isinstance(raw_presents, list)
-        else []
-    )
-    wall_times: list[float] = []
-    for sample in presents_list:
-        for key in ("wall_ms", "wallMs", "elapsed_ms", "elapsedMs"):
-            val = _finite_non_negative_float(sample.get(key))
-            if val is not None:
-                wall_times.append(val)
-                break
+    presents_is_list = isinstance(raw_presents, list)
 
     presents_count = _first_non_negative_int(
         counters.get("presents"),
         summary.get("presents"),
         summary.get("presentCount"),
-        raw_presents if not isinstance(raw_presents, list) else None,
-        len(presents_list) if presents_list else None,
-        doc.get("presents_sampled"),
+        raw_presents if not presents_is_list else None,
     )
+    if presents_count is None:
+        if presents_is_list:
+            mapping_count = sum(1 for item in raw_presents if isinstance(item, Mapping))
+            presents_count = mapping_count if mapping_count > 0 else _non_negative_int(
+                doc.get("presents_sampled")
+            )
+        else:
+            presents_count = _non_negative_int(doc.get("presents_sampled"))
 
     milestone_first_present_ms: float | None = None
     milestone_first_visible_ms: float | None = None
@@ -1667,6 +1764,24 @@ def extract_boot_report_metrics(doc: Mapping[str, Any]) -> dict[str, Any]:
         elif name == "FIRST_VISIBLE_FRAME" and milestone_first_visible_ms is None:
             milestone_first_visible_ms = elapsed
 
+    first_wall_idx: int | None = None
+    first_wall_val: float | None = None
+    first_wall_searched = False
+
+    def _find_first_wall() -> tuple[int | None, float | None]:
+        nonlocal first_wall_idx, first_wall_val, first_wall_searched
+        if not first_wall_searched:
+            first_wall_searched = True
+            if presents_is_list:
+                for idx, item in enumerate(raw_presents):
+                    if isinstance(item, Mapping):
+                        val = _sample_wall_ms(item)
+                        if val is not None:
+                            first_wall_idx = idx
+                            first_wall_val = val
+                            break
+        return first_wall_idx, first_wall_val
+
     first_present_ms = _first_non_negative_float(
         doc.get("first_present_ms"),
         doc.get("firstPresentMs"),
@@ -1676,8 +1791,9 @@ def extract_boot_report_metrics(doc: Mapping[str, Any]) -> dict[str, Any]:
         first_present_obj.get("elapsed_ms"),
         first_present_obj.get("elapsedMs"),
         milestone_first_present_ms,
-        wall_times[0] if wall_times else None,
     )
+    if first_present_ms is None and presents_is_list:
+        _, first_present_ms = _find_first_wall()
 
     last_present_ms = _first_non_negative_float(
         doc.get("last_present_ms"),
@@ -1685,8 +1801,17 @@ def extract_boot_report_metrics(doc: Mapping[str, Any]) -> dict[str, Any]:
         summary.get("last_present_ms"),
         summary.get("lastPresentMs"),
         counters.get("last_present_ms"),
-        wall_times[-1] if len(wall_times) >= 2 else None,
     )
+    if last_present_ms is None and presents_is_list:
+        f_idx, _ = _find_first_wall()
+        if f_idx is not None:
+            for idx in range(len(raw_presents) - 1, f_idx, -1):
+                item = raw_presents[idx]
+                if isinstance(item, Mapping):
+                    val = _sample_wall_ms(item)
+                    if val is not None:
+                        last_present_ms = val
+                        break
 
     present_span_ms: float | None = None
     if (
@@ -2113,32 +2238,31 @@ def compute_readiness(gates: Mapping[str, GateResult]) -> dict[str, Any]:
     )
 
     next_steps: list[str] = []
+    seen_steps: set[str] = set()
+
+    def _add_step(step: str) -> None:
+        if step not in seen_steps:
+            seen_steps.add(step)
+            next_steps.append(step)
+
     for name in GATE_NAMES:
         gate = gates[name]
         if gate.status in ("fail", "warn", "skip") and gate.next_action:
-            if gate.next_action not in next_steps:
-                next_steps.append(gate.next_action)
+            _add_step(gate.next_action)
 
     boot_report_gate = gates.get("boot_report")
     if boot_report_gate is not None:
         if boot_report_gate.status in ("fail", "warn", "skip") and boot_report_gate.next_action:
-            if boot_report_gate.next_action not in next_steps:
-                next_steps.append(boot_report_gate.next_action)
+            _add_step(boot_report_gate.next_action)
 
     if splash_ready and not real_boot_ready:
         if wasm_kind == "smoke_shell":
-            cmd = "python tools/build_guest_wasm.py work/recomp_build --verify"
-            if cmd not in next_steps:
-                next_steps.append(cmd)
+            _add_step("python tools/build_guest_wasm.py work/recomp_build --verify")
         if not _gate_passed(recomp, allow_warn=True):
-            cmd = "cargo run -p playgta6-recomp -- build-program --help"
-            if cmd not in next_steps:
-                next_steps.append(cmd)
+            _add_step("cargo run -p playgta6-recomp -- build-program --help")
 
     if real_boot_ready and (boot_report_gate is None or boot_report_gate.status == "pass"):
-        cmd = "python server/serve_local.py"
-        if cmd not in next_steps:
-            next_steps.append(cmd)
+        _add_step("python server/serve_local.py")
 
     return {
         "ready_for_browser_splash": splash_ready,
@@ -2174,7 +2298,7 @@ def run_verification(
         recomp_path = work_path / "recomp_build"
 
     gates_list = [
-        check_game_assets_gate(root, env=env),
+        check_game_assets_gate(root, env=env, _resolved_env=resolved_env),
         check_import_coverage_gate(root, audit_fn=import_coverage_fn),
         check_recomp_artifacts_gate(root, recomp_dir=recomp_path),
         check_shader_pack_gate(root, data_dir=data_path),
@@ -2204,7 +2328,7 @@ def run_verification(
 
     gates = {gate.name: gate for gate in gates_list}
     readiness = compute_readiness(gates)
-    gates_payload = {name: gates[name].to_dict() for name in GATE_NAMES}
+    gates_payload = {name: gates[name]._to_raw_dict() for name in GATE_NAMES}
     overall_ok = bool(readiness["ready_for_browser_splash"])
 
     payload: dict[str, Any] = {
@@ -2218,7 +2342,7 @@ def run_verification(
     if boot_report_requested:
         br_gate = gates["boot_report"]
         br_ok = br_gate.status == "pass"
-        gates_payload["boot_report"] = br_gate.to_dict()
+        gates_payload["boot_report"] = br_gate._to_raw_dict()
         payload["boot_report_ok"] = br_ok
         payload["ok"] = bool(overall_ok and br_ok)
 

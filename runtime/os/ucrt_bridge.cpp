@@ -23,10 +23,10 @@
 #include <new>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <vector>
 
 #include "os/guest_heap.h"
+#include "os/win32_compat_internal.h"
 #include "os/win32_kernel.h"
 #include "os/win32_loader.h"
 
@@ -258,15 +258,38 @@ std::vector<uint16_t> format_utf16_va(const uint16_t* fmt, va_list ap_in) {
     va_copy(ap, ap_in);
 
     auto append_ascii = [&out](std::string_view sv) {
-        for (char c : sv) {
-            out.push_back(static_cast<uint16_t>(static_cast<uint8_t>(c)));
+        const size_t base = out.size();
+        out.resize(base + sv.size());
+        for (size_t i = 0; i < sv.size(); ++i) {
+            out[base + i] = static_cast<uint16_t>(static_cast<uint8_t>(sv[i]));
+        }
+    };
+
+    auto append_padded_u16 = [&out](const uint16_t* data, size_t len, int width, int precision,
+                                    bool left_align) {
+        const size_t n =
+            (precision >= 0 && static_cast<size_t>(precision) < len) ? static_cast<size_t>(precision) : len;
+        const size_t pad =
+            (width > 0 && static_cast<size_t>(width) > n) ? static_cast<size_t>(width) - n : 0;
+        if (!left_align && pad > 0) {
+            out.insert(out.end(), pad, static_cast<uint16_t>(' '));
+        }
+        if (n > 0) {
+            out.insert(out.end(), data, data + n);
+        }
+        if (left_align && pad > 0) {
+            out.insert(out.end(), pad, static_cast<uint16_t>(' '));
         }
     };
 
     const uint16_t* p = fmt;
     while (*p != 0) {
         if (*p != '%') {
-            out.push_back(*p++);
+            const uint16_t* start = p;
+            while (*p != 0 && *p != '%') {
+                ++p;
+            }
+            out.insert(out.end(), start, p);
             continue;
         }
         ++p;
@@ -276,14 +299,33 @@ std::vector<uint16_t> format_utf16_va(const uint16_t* fmt, va_list ap_in) {
             continue;
         }
 
-        // Capture specifier string in narrow ASCII for delegating numeric formats to snprintf.
-        std::string spec = "%";
+        // Capture specifier string in narrow stack buffer for delegating numeric formats to snprintf.
+        char spec_buf[64];
+        size_t spec_len = 0;
+        auto spec_push = [&](char c) {
+            if (spec_len + 1 < sizeof(spec_buf)) {
+                spec_buf[spec_len++] = c;
+            }
+        };
+        auto spec_append_uint = [&](unsigned v) {
+            char tmp[16];
+            size_t n = 0;
+            do {
+                tmp[n++] = static_cast<char>('0' + (v % 10u));
+                v /= 10u;
+            } while (v != 0);
+            while (n > 0) {
+                spec_push(tmp[--n]);
+            }
+        };
+        spec_push('%');
+
         bool left_align = false;
         while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0') {
             if (*p == '-') {
                 left_align = true;
             }
-            spec.push_back(static_cast<char>(*p++));
+            spec_push(static_cast<char>(*p++));
         }
 
         // Field width.
@@ -291,40 +333,45 @@ std::vector<uint16_t> format_utf16_va(const uint16_t* fmt, va_list ap_in) {
         if (*p == '*') {
             width = va_arg(ap, int);
             if (width < 0) {
-                left_align = true;
-                width = -width;
-                if (spec.find('-') == std::string::npos) {
-                    spec.push_back('-');
+                if (!left_align) {
+                    left_align = true;
+                    spec_push('-');
                 }
+                const unsigned mag =
+                    width == INT_MIN ? static_cast<unsigned>(INT_MAX) + 1u : static_cast<unsigned>(-width);
+                width = width == INT_MIN ? INT_MAX : -width;
+                spec_append_uint(mag);
+            } else {
+                spec_append_uint(static_cast<unsigned>(width));
             }
-            spec += std::to_string(width);
             ++p;
         } else if (*p >= '0' && *p <= '9') {
             width = 0;
             while (*p >= '0' && *p <= '9') {
                 width = width * 10 + static_cast<int>(*p - '0');
-                spec.push_back(static_cast<char>(*p++));
+                spec_push(static_cast<char>(*p++));
             }
         }
 
         // Precision.
         int precision = -1;
         if (*p == '.') {
-            spec.push_back('.');
+            const size_t dot_pos = spec_len;
+            spec_push('.');
             ++p;
             if (*p == '*') {
                 precision = va_arg(ap, int);
                 if (precision < 0) {
-                    spec.pop_back();
+                    spec_len = dot_pos;
                 } else {
-                    spec += std::to_string(precision);
+                    spec_append_uint(static_cast<unsigned>(precision));
                 }
                 ++p;
             } else {
                 precision = 0;
                 while (*p >= '0' && *p <= '9') {
                     precision = precision * 10 + static_cast<int>(*p - '0');
-                    spec.push_back(static_cast<char>(*p++));
+                    spec_push(static_cast<char>(*p++));
                 }
             }
         }
@@ -372,45 +419,31 @@ std::vector<uint16_t> format_utf16_va(const uint16_t* fmt, va_list ap_in) {
         ++p;
 
         char num_buf[256];
-        auto format_padded_u16 = [&](const std::vector<uint16_t>& text) {
-            const size_t n = (precision >= 0 && static_cast<size_t>(precision) < text.size())
-                                 ? static_cast<size_t>(precision)
-                                 : text.size();
-            const size_t pad = (width > 0 && static_cast<size_t>(width) > n)
-                                   ? static_cast<size_t>(width) - n
-                                   : 0;
-            if (!left_align) {
-                for (size_t i = 0; i < pad; ++i) {
-                    out.push_back(static_cast<uint16_t>(' '));
-                }
-            }
-            out.insert(out.end(), text.begin(), text.begin() + static_cast<ptrdiff_t>(n));
-            if (left_align) {
-                for (size_t i = 0; i < pad; ++i) {
-                    out.push_back(static_cast<uint16_t>(' '));
-                }
-            }
-        };
+        static constexpr uint16_t kNullU16[6] = {'(', 'n', 'u', 'l', 'l', ')'};
 
         switch (conv) {
             case 's': {
                 if (len_mod == LenMod::Short) {
                     const char* s = va_arg(ap, const char*);
                     if (s == nullptr) {
-                        s = "(null)";
+                        append_padded_u16(kNullU16, 6, width, precision, left_align);
+                    } else {
+                        const std::vector<uint16_t> tmp = utf8_to_utf16_vec(s);
+                        append_padded_u16(tmp.data(), tmp.size(), width, precision, left_align);
                     }
-                    format_padded_u16(utf8_to_utf16_vec(s));
                 } else {
                     const uint16_t* ws = va_arg(ap, const uint16_t*);
-                    std::vector<uint16_t> tmp;
                     if (ws == nullptr) {
-                        tmp = utf8_to_utf16_vec("(null)");
+                        append_padded_u16(kNullU16, 6, width, precision, left_align);
                     } else {
-                        while (*ws != 0) {
-                            tmp.push_back(*ws++);
+                        size_t len = 0;
+                        const size_t max_scan =
+                            precision >= 0 ? static_cast<size_t>(precision) : static_cast<size_t>(-1);
+                        while (len < max_scan && ws[len] != 0) {
+                            ++len;
                         }
+                        append_padded_u16(ws, len, width, precision, left_align);
                     }
-                    format_padded_u16(tmp);
                 }
                 break;
             }
@@ -418,34 +451,40 @@ std::vector<uint16_t> format_utf16_va(const uint16_t* fmt, va_list ap_in) {
                 // MSVC wide-printf `%S` prints a narrow `const char*`.
                 const char* s = va_arg(ap, const char*);
                 if (s == nullptr) {
-                    s = "(null)";
+                    append_padded_u16(kNullU16, 6, width, precision, left_align);
+                } else {
+                    const std::vector<uint16_t> tmp = utf8_to_utf16_vec(s);
+                    append_padded_u16(tmp.data(), tmp.size(), width, precision, left_align);
                 }
-                format_padded_u16(utf8_to_utf16_vec(s));
                 break;
             }
             case 'c':
             case 'C': {
-                const int val = va_arg(ap, int);
-                std::vector<uint16_t> tmp{static_cast<uint16_t>(val & 0xFFFF)};
-                precision = -1;
-                format_padded_u16(tmp);
+                const uint16_t ch = static_cast<uint16_t>(va_arg(ap, int) & 0xFFFF);
+                append_padded_u16(&ch, 1, width, -1, left_align);
                 break;
             }
             case 'd':
             case 'i': {
                 int written = 0;
                 if (len_mod == LenMod::LongLong) {
-                    spec += "lld";
-                    written = std::snprintf(num_buf, sizeof(num_buf), spec.c_str(),
+                    spec_push('l');
+                    spec_push('l');
+                    spec_push('d');
+                    spec_buf[spec_len] = '\0';
+                    written = std::snprintf(num_buf, sizeof(num_buf), spec_buf,
                                             va_arg(ap, long long));
                 } else if (len_mod == LenMod::SizeT) {
-                    spec += "td";
-                    written = std::snprintf(num_buf, sizeof(num_buf), spec.c_str(),
+                    spec_push('t');
+                    spec_push('d');
+                    spec_buf[spec_len] = '\0';
+                    written = std::snprintf(num_buf, sizeof(num_buf), spec_buf,
                                             va_arg(ap, ptrdiff_t));
                 } else {
                     // Win64 `long` is 32-bit; both `int` and `long` pass as 32-bit signed.
-                    spec += "d";
-                    written = std::snprintf(num_buf, sizeof(num_buf), spec.c_str(),
+                    spec_push('d');
+                    spec_buf[spec_len] = '\0';
+                    written = std::snprintf(num_buf, sizeof(num_buf), spec_buf,
                                             va_arg(ap, int));
                 }
                 if (written > 0) {
@@ -461,18 +500,22 @@ std::vector<uint16_t> format_utf16_va(const uint16_t* fmt, va_list ap_in) {
             case 'o': {
                 int written = 0;
                 if (len_mod == LenMod::LongLong) {
-                    spec += "ll";
-                    spec.push_back(static_cast<char>(conv));
-                    written = std::snprintf(num_buf, sizeof(num_buf), spec.c_str(),
+                    spec_push('l');
+                    spec_push('l');
+                    spec_push(static_cast<char>(conv));
+                    spec_buf[spec_len] = '\0';
+                    written = std::snprintf(num_buf, sizeof(num_buf), spec_buf,
                                             va_arg(ap, unsigned long long));
                 } else if (len_mod == LenMod::SizeT) {
-                    spec += "z";
-                    spec.push_back(static_cast<char>(conv));
-                    written = std::snprintf(num_buf, sizeof(num_buf), spec.c_str(),
+                    spec_push('z');
+                    spec_push(static_cast<char>(conv));
+                    spec_buf[spec_len] = '\0';
+                    written = std::snprintf(num_buf, sizeof(num_buf), spec_buf,
                                             va_arg(ap, size_t));
                 } else {
-                    spec.push_back(static_cast<char>(conv));
-                    written = std::snprintf(num_buf, sizeof(num_buf), spec.c_str(),
+                    spec_push(static_cast<char>(conv));
+                    spec_buf[spec_len] = '\0';
+                    written = std::snprintf(num_buf, sizeof(num_buf), spec_buf,
                                             va_arg(ap, unsigned int));
                 }
                 if (written > 0) {
@@ -490,9 +533,10 @@ std::vector<uint16_t> format_utf16_va(const uint16_t* fmt, va_list ap_in) {
             case 'G':
             case 'a':
             case 'A': {
-                spec.push_back(static_cast<char>(conv));
+                spec_push(static_cast<char>(conv));
+                spec_buf[spec_len] = '\0';
                 const int written =
-                    std::snprintf(num_buf, sizeof(num_buf), spec.c_str(), va_arg(ap, double));
+                    std::snprintf(num_buf, sizeof(num_buf), spec_buf, va_arg(ap, double));
                 if (written > 0) {
                     append_ascii(
                         std::string_view(num_buf, std::min(static_cast<size_t>(written),
@@ -501,9 +545,10 @@ std::vector<uint16_t> format_utf16_va(const uint16_t* fmt, va_list ap_in) {
                 break;
             }
             case 'p': {
-                spec.push_back('p');
+                spec_push('p');
+                spec_buf[spec_len] = '\0';
                 const int written =
-                    std::snprintf(num_buf, sizeof(num_buf), spec.c_str(), va_arg(ap, void*));
+                    std::snprintf(num_buf, sizeof(num_buf), spec_buf, va_arg(ap, void*));
                 if (written > 0) {
                     append_ascii(
                         std::string_view(num_buf, std::min(static_cast<size_t>(written),
@@ -597,24 +642,156 @@ void from_std_tm(const std::tm& src, Pg6CrtTm& dst) {
 // Host std::fopen / std::remove / _stat64 are never invoked on guest paths.
 
 struct VirtualFile {
+    static constexpr size_t kReadBufSize = 4096;
+
     std::recursive_mutex mutex;
     playgta6::os::win32::Handle handle = playgta6::os::win32::INVALID_HANDLE_VALUE;
+    uint64_t stream_buf_record = 0;  // guest VA for _get_stream_buffer_pointers
     bool readable = false;
     bool writable = false;
     bool append = false;
     bool eof = false;
     bool error = false;
     bool has_pushback = false;
+    bool unbuffered = false;  // set via setvbuf(..., _IONBF, ...)
     uint8_t pushback = 0;
+    size_t buf_pos = 0;
+    size_t buf_len = 0;
+    uint8_t read_buf[kReadBufSize];
 };
 
-std::mutex g_virtual_files_mutex;
-std::unordered_set<VirtualFile*> g_virtual_files;
+// Starvation-free reader-lock + flat open-addressed pointer set for active VirtualFile* handles.
+// Eliminates global std::mutex contention on every fgetc/fread/fwrite/fseek/ftell across pthreads.
+class VirtualFileTable {
+public:
+    static constexpr size_t kInitialCapacity = 64;
+
+    void insert(VirtualFile* vf) {
+        if (vf == nullptr) {
+            return;
+        }
+        playgta6::os::win32::compat_detail::UniqueRwGuard guard(lock_);
+        if (slots_.empty()) {
+            rehash(kInitialCapacity);
+        } else if ((size_ + 1) * 3 > slots_.size() * 2) {
+            rehash(slots_.size() * 2);
+        }
+        const size_t mask = mask_;
+        size_t idx = hash_ptr(vf, mask);
+        for (;;) {
+            if (slots_[idx] == nullptr) {
+                slots_[idx] = vf;
+                ++size_;
+                count_.store(size_, std::memory_order_release);
+                return;
+            }
+            if (slots_[idx] == vf) {
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    bool contains(VirtualFile* vf) const noexcept {
+        if (vf == nullptr || count_.load(std::memory_order_acquire) == 0) {
+            return false;
+        }
+        playgta6::os::win32::compat_detail::SharedRwGuard guard(lock_);
+        if (slots_.empty()) {
+            return false;
+        }
+        const size_t mask = mask_;
+        size_t idx = hash_ptr(vf, mask);
+        for (;;) {
+            VirtualFile* cur = slots_[idx];
+            if (cur == vf) {
+                return true;
+            }
+            if (cur == nullptr) {
+                return false;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    bool erase(VirtualFile* vf) noexcept {
+        if (vf == nullptr || count_.load(std::memory_order_acquire) == 0) {
+            return false;
+        }
+        playgta6::os::win32::compat_detail::UniqueRwGuard guard(lock_);
+        if (slots_.empty()) {
+            return false;
+        }
+        const size_t mask = mask_;
+        size_t idx = hash_ptr(vf, mask);
+        for (;;) {
+            VirtualFile* cur = slots_[idx];
+            if (cur == nullptr) {
+                return false;
+            }
+            if (cur == vf) {
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+        size_t hole = idx;
+        size_t cur = (hole + 1) & mask;
+        while (slots_[cur] != nullptr) {
+            const size_t home = hash_ptr(slots_[cur], mask);
+            if (((hole - home) & mask) < ((cur - home) & mask)) {
+                slots_[hole] = slots_[cur];
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        slots_[hole] = nullptr;
+        --size_;
+        count_.store(size_, std::memory_order_release);
+        return true;
+    }
+
+private:
+    static inline size_t hash_ptr(const VirtualFile* p, size_t mask) noexcept {
+        uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)) >> 4;
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ULL;
+        x ^= x >> 27;
+        x *= 0x94d049bb133111ebULL;
+        x ^= x >> 31;
+        return static_cast<size_t>(x) & mask;
+    }
+
+    void rehash(size_t new_cap) {
+        std::vector<VirtualFile*> next(new_cap, nullptr);
+        const size_t new_mask = new_cap - 1;
+        for (VirtualFile* p : slots_) {
+            if (p == nullptr) {
+                continue;
+            }
+            size_t idx = hash_ptr(p, new_mask);
+            while (next[idx] != nullptr) {
+                idx = (idx + 1) & new_mask;
+            }
+            next[idx] = p;
+        }
+        slots_.swap(next);
+        mask_ = new_mask;
+    }
+
+    mutable playgta6::os::win32::compat_detail::AtomicRwLock lock_;
+    std::atomic<size_t> count_{0};
+    std::vector<VirtualFile*> slots_;
+    size_t mask_ = 0;
+    size_t size_ = 0;
+};
+
+VirtualFileTable g_virtual_files;
 
 std::mutex g_stream_buf_mutex;
 std::vector<std::pair<FILE*, uint64_t>> g_stream_buf_records;
 
 std::mutex g_virtual_cwd_mutex;
+std::atomic<bool> g_virtual_cwd_nonempty{false};
 std::vector<std::string> g_virtual_cwd_segments;
 
 VirtualFile* lookup_virtual_file(FILE* stream) {
@@ -622,8 +799,73 @@ VirtualFile* lookup_virtual_file(FILE* stream) {
         return nullptr;
     }
     auto* candidate = reinterpret_cast<VirtualFile*>(stream);
-    std::lock_guard<std::mutex> lock(g_virtual_files_mutex);
-    return g_virtual_files.find(candidate) != g_virtual_files.end() ? candidate : nullptr;
+    return g_virtual_files.contains(candidate) ? candidate : nullptr;
+}
+
+// Rewinds the underlying Win32 handle by any unread buffered bytes and clears the read buffer.
+void vf_sync_read_buf_locked(VirtualFile* vf) {
+    if (vf->buf_pos < vf->buf_len) {
+        const int64_t unread = static_cast<int64_t>(vf->buf_len - vf->buf_pos);
+        playgta6::os::win32::SetFilePointerEx(vf->handle, -unread, nullptr,
+                                              playgta6::os::win32::FILE_CURRENT);
+    }
+    vf->buf_pos = 0;
+    vf->buf_len = 0;
+}
+
+int32_t vf_fseeki64_locked(VirtualFile* vf, int64_t offset, int32_t origin) {
+    namespace w32 = playgta6::os::win32;
+    uint32_t method = w32::FILE_BEGIN;
+    if (origin == SEEK_SET) {
+        method = w32::FILE_BEGIN;
+    } else if (origin == SEEK_CUR) {
+        // Fast path: relative seek inside the already-buffered read window needs no handle call.
+        if (!vf->has_pushback && vf->buf_len > 0) {
+            const int64_t pos_in_buf = static_cast<int64_t>(vf->buf_pos);
+            if (offset >= -pos_in_buf &&
+                offset <= static_cast<int64_t>(vf->buf_len) - pos_in_buf) {
+                vf->buf_pos = static_cast<size_t>(pos_in_buf + offset);
+                vf->eof = false;
+                return 0;
+            }
+        }
+        method = w32::FILE_CURRENT;
+        const int64_t unread =
+            static_cast<int64_t>(vf->buf_len - vf->buf_pos) + (vf->has_pushback ? 1 : 0);
+        offset -= unread;
+    } else if (origin == SEEK_END) {
+        method = w32::FILE_END;
+    } else {
+        g_crt_errno = PG6_CRT_EINVAL;
+        return -1;
+    }
+    int64_t new_pos = 0;
+    if (!w32::SetFilePointerEx(vf->handle, offset, &new_pos, method)) {
+        g_crt_errno = playgta6::os::ucrt_detail::errno_from_win32(w32::GetLastError());
+        return -1;
+    }
+    vf->buf_pos = 0;
+    vf->buf_len = 0;
+    vf->has_pushback = false;
+    vf->eof = false;
+    return 0;
+}
+
+int32_t vf_fgetpos_locked(VirtualFile* vf, int64_t* pos) {
+    int64_t cur = 0;
+    if (!playgta6::os::win32::SetFilePointerEx(vf->handle, 0, &cur,
+                                               playgta6::os::win32::FILE_CURRENT)) {
+        g_crt_errno =
+            playgta6::os::ucrt_detail::errno_from_win32(playgta6::os::win32::GetLastError());
+        return -1;
+    }
+    const int64_t buffered = static_cast<int64_t>(vf->buf_len - vf->buf_pos);
+    cur = cur >= buffered ? (cur - buffered) : 0;
+    if (vf->has_pushback && cur > 0) {
+        cur -= 1;
+    }
+    *pos = cur;
+    return 0;
 }
 
 void release_stream_buffer_record(FILE* stream) {
@@ -1046,10 +1288,44 @@ int32_t resolve_sandbox_path(std::string_view raw_path, SandboxPath* out) {
         }
     }
 
-    std::vector<std::string> segs;
-    if (!rooted) {
-        std::lock_guard<std::mutex> lock(g_virtual_cwd_mutex);
-        segs = g_virtual_cwd_segments;
+    constexpr size_t kStackSegs = 32;
+    std::string_view stack_segs[kStackSegs];
+    size_t seg_count = 0;
+    std::vector<std::string_view> heap_segs;
+    std::vector<std::string> cwd_snapshot;
+
+    auto push_seg = [&](std::string_view seg) {
+        if (!heap_segs.empty()) {
+            heap_segs.push_back(seg);
+            return;
+        }
+        if (seg_count < kStackSegs) {
+            stack_segs[seg_count++] = seg;
+            return;
+        }
+        heap_segs.reserve(kStackSegs * 2);
+        heap_segs.assign(stack_segs, stack_segs + seg_count);
+        heap_segs.push_back(seg);
+    };
+    auto seg_empty = [&]() -> bool {
+        return heap_segs.empty() ? (seg_count == 0) : heap_segs.empty();
+    };
+    auto pop_seg = [&]() {
+        if (!heap_segs.empty()) {
+            heap_segs.pop_back();
+        } else if (seg_count > 0) {
+            --seg_count;
+        }
+    };
+
+    if (!rooted && g_virtual_cwd_nonempty.load(std::memory_order_acquire)) {
+        {
+            std::lock_guard<std::mutex> lock(g_virtual_cwd_mutex);
+            cwd_snapshot = g_virtual_cwd_segments;
+        }
+        for (const std::string& seg : cwd_snapshot) {
+            push_seg(seg);
+        }
     }
 
     while (pos < raw_path.size()) {
@@ -1068,40 +1344,53 @@ int32_t resolve_sandbox_path(std::string_view raw_path, SandboxPath* out) {
             continue;
         }
         if (seg == "..") {
-            if (segs.empty()) {
+            if (seg_empty()) {
                 // Reject traversal attempts above the sandbox root.
                 return PG6_CRT_EACCES;
             }
-            segs.pop_back();
+            pop_seg();
             continue;
         }
         if (seg.find(':') != std::string_view::npos) {
             return PG6_CRT_EINVAL;
         }
-        segs.emplace_back(seg);
+        push_seg(seg);
     }
 
-    if (segs.empty()) {
+    const std::string_view* segs_data = heap_segs.empty() ? stack_segs : heap_segs.data();
+    const size_t segs_len = heap_segs.empty() ? seg_count : heap_segs.size();
+
+    if (segs_len == 0) {
         out->is_root = true;
         return 0;
     }
 
-    if (equals_ascii_ci(segs[0], "userdata")) {
+    if (equals_ascii_ci(segs_data[0], "userdata")) {
         out->is_userdata = true;
-        out->key = "/userdata";
-        for (size_t i = 1; i < segs.size(); ++i) {
+        size_t total = 9;  // "/userdata"
+        for (size_t i = 1; i < segs_len; ++i) {
+            total += 1 + segs_data[i].size();
+        }
+        out->key.reserve(total);
+        out->key.assign("/userdata", 9);
+        for (size_t i = 1; i < segs_len; ++i) {
             out->key.push_back('/');
-            out->key.append(segs[i]);
+            out->key.append(segs_data[i]);
         }
         return 0;
     }
 
     out->is_userdata = false;
-    for (size_t i = 0; i < segs.size(); ++i) {
+    size_t total = segs_len > 0 ? (segs_len - 1) : 0;
+    for (size_t i = 0; i < segs_len; ++i) {
+        total += segs_data[i].size();
+    }
+    out->key.reserve(total);
+    for (size_t i = 0; i < segs_len; ++i) {
         if (i != 0) {
             out->key.push_back('/');
         }
-        out->key.append(segs[i]);
+        out->key.append(segs_data[i]);
     }
     return 0;
 }
@@ -1167,10 +1456,7 @@ FILE* sandbox_fopen(const char* filename, const char* mode) {
     vf->readable = parsed.readable;
     vf->writable = parsed.writable;
     vf->append = parsed.append;
-    {
-        std::lock_guard<std::mutex> lock(g_virtual_files_mutex);
-        g_virtual_files.insert(vf);
-    }
+    g_virtual_files.insert(vf);
     return reinterpret_cast<FILE*>(vf);
 }
 
@@ -1259,6 +1545,7 @@ int32_t sandbox_chdir(std::string_view raw_path) {
     if (sp.is_root) {
         std::lock_guard<std::mutex> lock(g_virtual_cwd_mutex);
         g_virtual_cwd_segments.clear();
+        g_virtual_cwd_nonempty.store(false, std::memory_order_release);
         return 0;
     }
     if (!sp.is_userdata) {
@@ -1295,6 +1582,7 @@ int32_t sandbox_chdir(std::string_view raw_path) {
     {
         std::lock_guard<std::mutex> lock(g_virtual_cwd_mutex);
         g_virtual_cwd_segments = std::move(next_segs);
+        g_virtual_cwd_nonempty.store(!g_virtual_cwd_segments.empty(), std::memory_order_release);
     }
     return 0;
 }
@@ -1316,6 +1604,7 @@ std::vector<uint16_t> sandbox_getcwd_utf16() {
 void reset_sandbox_state() {
     std::lock_guard<std::mutex> lock(g_virtual_cwd_mutex);
     g_virtual_cwd_segments.clear();
+    g_virtual_cwd_nonempty.store(false, std::memory_order_release);
 }
 
 }  // namespace playgta6::os::ucrt_detail
@@ -1580,23 +1869,15 @@ int32_t pg6_crt_wstat64(const uint16_t* path, Pg6CrtStat64* buffer) {
         return 0;
     }
 
-    const w32::Handle h = w32::CreateFileA(
-        sp.key.c_str(), w32::GENERIC_READ, w32::FILE_SHARE_READ, nullptr, w32::OPEN_EXISTING,
-        w32::FILE_ATTRIBUTE_NORMAL);
-    if (h == w32::INVALID_HANDLE_VALUE) {
-        g_crt_errno = playgta6::os::ucrt_detail::errno_from_win32(w32::GetLastError());
-        return -1;
-    }
-    int64_t sz = 0;
-    const bool ok = w32::GetFileSizeEx(h, &sz);
-    w32::CloseHandle(h);
-    if (!ok) {
-        g_crt_errno = playgta6::os::ucrt_detail::errno_from_win32(w32::GetLastError());
+    uint64_t sz = 0;
+    const uint32_t err = w32::compat_detail::probe_game_file(sp.key, &sz);
+    if (err != w32::ERROR_SUCCESS) {
+        g_crt_errno = playgta6::os::ucrt_detail::errno_from_win32(err);
         return -1;
     }
     buffer->st_mode = kModeFileRO;
     buffer->st_nlink = 1;
-    buffer->st_size = sz;
+    buffer->st_size = static_cast<int64_t>(sz);
     return 0;
 }
 
@@ -2005,17 +2286,24 @@ int32_t pg6_crt_stdio_common_vfprintf(uint64_t options,
         g_crt_errno = PG6_CRT_EINVAL;
         return -1;
     }
-    if (lookup_virtual_file(stream) != nullptr) {
+    if (VirtualFile* vf = lookup_virtual_file(stream)) {
+        char stack_buf[512];
         va_list ap_copy;
         va_copy(ap_copy, arglist);
-        const int needed = std::vsnprintf(nullptr, 0, format, ap_copy);
+        const int needed = std::vsnprintf(stack_buf, sizeof(stack_buf), format, ap_copy);
         va_end(ap_copy);
         if (needed < 0) {
             return -1;
         }
+        if (static_cast<size_t>(needed) < sizeof(stack_buf)) {
+            const size_t written = pg6_crt_fwrite(stack_buf, 1, static_cast<size_t>(needed),
+                                                  reinterpret_cast<FILE*>(vf));
+            return written == static_cast<size_t>(needed) ? needed : -1;
+        }
         std::string buf(static_cast<size_t>(needed) + 1, '\0');
         std::vsnprintf(buf.data(), buf.size(), format, arglist);
-        const size_t written = pg6_crt_fwrite(buf.data(), 1, static_cast<size_t>(needed), stream);
+        const size_t written = pg6_crt_fwrite(buf.data(), 1, static_cast<size_t>(needed),
+                                              reinterpret_cast<FILE*>(vf));
         return written == static_cast<size_t>(needed) ? needed : -1;
     }
     return static_cast<int32_t>(std::vfprintf(stream, format, arglist));
@@ -2150,6 +2438,12 @@ int32_t pg6_crt_stdio_common_vsscanf(uint64_t options,
     while (len < buffer_count && buffer[len] != '\0') {
         ++len;
     }
+    char stack_buf[512];
+    if (len < sizeof(stack_buf)) {
+        std::memcpy(stack_buf, buffer, len);
+        stack_buf[len] = '\0';
+        return static_cast<int32_t>(std::vsscanf(stack_buf, format, arglist));
+    }
     std::string bounded(buffer, len);
     return static_cast<int32_t>(std::vsscanf(bounded.c_str(), format, arglist));
 }
@@ -2223,29 +2517,7 @@ int32_t pg6_crt_fseeki64(FILE* stream, int64_t offset, int32_t origin) {
     }
     if (VirtualFile* vf = lookup_virtual_file(stream)) {
         std::lock_guard<std::recursive_mutex> lock(vf->mutex);
-        namespace w32 = playgta6::os::win32;
-        uint32_t method = w32::FILE_BEGIN;
-        if (origin == SEEK_SET) {
-            method = w32::FILE_BEGIN;
-        } else if (origin == SEEK_CUR) {
-            method = w32::FILE_CURRENT;
-            if (vf->has_pushback) {
-                offset -= 1;
-            }
-        } else if (origin == SEEK_END) {
-            method = w32::FILE_END;
-        } else {
-            g_crt_errno = PG6_CRT_EINVAL;
-            return -1;
-        }
-        int64_t new_pos = 0;
-        if (!w32::SetFilePointerEx(vf->handle, offset, &new_pos, method)) {
-            g_crt_errno = playgta6::os::ucrt_detail::errno_from_win32(w32::GetLastError());
-            return -1;
-        }
-        vf->has_pushback = false;
-        vf->eof = false;
-        return 0;
+        return vf_fseeki64_locked(vf, offset, origin);
     }
     errno = 0;
 #if defined(_MSC_VER)
@@ -2273,7 +2545,20 @@ int32_t pg6_crt_get_stream_buffer_pointers(FILE* stream,
     // buffered characters and does every transfer through the stdio functions (fgetc/fputc/fwrite).
     // The out-pointers are guest addresses (stored into guest memory).
     uint64_t record = 0;
-    {
+    if (VirtualFile* vf = lookup_virtual_file(stream)) {
+        std::lock_guard<std::recursive_mutex> lock(vf->mutex);
+        playgta6::os::GuestHeap& heap = playgta6::os::default_guest_heap();
+        if (vf->stream_buf_record != 0 && heap.owns(vf->stream_buf_record)) {
+            record = vf->stream_buf_record;
+        } else {
+            record = heap.alloc(24, 16, playgta6::os::HeapFamily::Crt, playgta6::os::kHeapZeroMemory);
+            if (record == 0) {
+                g_crt_errno = PG6_CRT_ENOMEM;
+                return PG6_CRT_ENOMEM;
+            }
+            vf->stream_buf_record = record;
+        }
+    } else {
         std::lock_guard<std::mutex> lock(g_stream_buf_mutex);
         playgta6::os::GuestHeap& heap = playgta6::os::default_guest_heap();
         for (const auto& r : g_stream_buf_records) {
@@ -2325,19 +2610,23 @@ int32_t pg6_crt_fclose(FILE* stream) {
     VirtualFile* vf = nullptr;
     if (stream != stdin && stream != stdout && stream != stderr) {
         auto* candidate = reinterpret_cast<VirtualFile*>(stream);
-        std::lock_guard<std::mutex> lock(g_virtual_files_mutex);
-        auto it = g_virtual_files.find(candidate);
-        if (it != g_virtual_files.end()) {
-            vf = *it;
-            g_virtual_files.erase(it);
+        if (g_virtual_files.erase(candidate)) {
+            vf = candidate;
         }
     }
     if (vf != nullptr) {
-        release_stream_buffer_record(stream);
+        if (vf->stream_buf_record != 0) {
+            playgta6::os::GuestHeap& heap = playgta6::os::default_guest_heap();
+            if (heap.owns(vf->stream_buf_record)) {
+                heap.free(vf->stream_buf_record);
+            }
+            vf->stream_buf_record = 0;
+        }
         playgta6::os::win32::CloseHandle(vf->handle);
         delete vf;
         return 0;
     }
+    release_stream_buffer_record(stream);
     return std::fclose(stream);
 }
 
@@ -2345,7 +2634,9 @@ int32_t pg6_crt_fflush(FILE* stream) {
     if (stream == nullptr) {
         return std::fflush(nullptr);
     }
-    if (lookup_virtual_file(stream) != nullptr) {
+    if (VirtualFile* vf = lookup_virtual_file(stream)) {
+        std::lock_guard<std::recursive_mutex> lock(vf->mutex);
+        vf_sync_read_buf_locked(vf);
         return 0;
     }
     return std::fflush(stream);
@@ -2367,9 +2658,28 @@ int32_t pg6_crt_fgetc(FILE* stream) {
             vf->has_pushback = false;
             return static_cast<int32_t>(vf->pushback);
         }
-        uint8_t byte = 0;
+        if (vf->buf_pos < vf->buf_len) {
+            return static_cast<int32_t>(vf->read_buf[vf->buf_pos++]);
+        }
+        if (vf->unbuffered) {
+            uint8_t byte = 0;
+            uint32_t nread = 0;
+            if (!playgta6::os::win32::ReadFile(vf->handle, &byte, 1, &nread)) {
+                vf->error = true;
+                g_crt_errno = playgta6::os::ucrt_detail::errno_from_win32(
+                    playgta6::os::win32::GetLastError());
+                return EOF;
+            }
+            if (nread == 0) {
+                vf->eof = true;
+                return EOF;
+            }
+            return static_cast<int32_t>(byte);
+        }
         uint32_t nread = 0;
-        if (!playgta6::os::win32::ReadFile(vf->handle, &byte, 1, &nread)) {
+        if (!playgta6::os::win32::ReadFile(vf->handle, vf->read_buf,
+                                           static_cast<uint32_t>(VirtualFile::kReadBufSize),
+                                           &nread)) {
             vf->error = true;
             g_crt_errno =
                 playgta6::os::ucrt_detail::errno_from_win32(playgta6::os::win32::GetLastError());
@@ -2379,7 +2689,9 @@ int32_t pg6_crt_fgetc(FILE* stream) {
             vf->eof = true;
             return EOF;
         }
-        return static_cast<int32_t>(byte);
+        vf->buf_len = nread;
+        vf->buf_pos = 1;
+        return static_cast<int32_t>(vf->read_buf[0]);
     }
     return std::fgetc(stream);
 }
@@ -2391,18 +2703,7 @@ int32_t pg6_crt_fgetpos(FILE* stream, int64_t* pos) {
     }
     if (VirtualFile* vf = lookup_virtual_file(stream)) {
         std::lock_guard<std::recursive_mutex> lock(vf->mutex);
-        int64_t cur = 0;
-        if (!playgta6::os::win32::SetFilePointerEx(vf->handle, 0, &cur,
-                                                   playgta6::os::win32::FILE_CURRENT)) {
-            g_crt_errno =
-                playgta6::os::ucrt_detail::errno_from_win32(playgta6::os::win32::GetLastError());
-            return -1;
-        }
-        if (vf->has_pushback && cur > 0) {
-            cur -= 1;
-        }
-        *pos = cur;
-        return 0;
+        return vf_fgetpos_locked(vf, pos);
     }
     errno = 0;
 #if defined(_MSC_VER)
@@ -2438,8 +2739,12 @@ int32_t pg6_crt_fputc(int32_t ch, FILE* stream) {
         }
         vf->has_pushback = false;
         if (vf->append) {
+            vf->buf_pos = 0;
+            vf->buf_len = 0;
             playgta6::os::win32::SetFilePointerEx(vf->handle, 0, nullptr,
                                                   playgta6::os::win32::FILE_END);
+        } else {
+            vf_sync_read_buf_locked(vf);
         }
         const uint8_t byte = static_cast<uint8_t>(ch);
         uint32_t written = 0;
@@ -2481,8 +2786,36 @@ size_t pg6_crt_fread(void* buffer, size_t size, size_t count, FILE* stream) {
             dst[done++] = vf->pushback;
             vf->has_pushback = false;
         }
+        if (vf->buf_pos < vf->buf_len && done < total) {
+            const size_t avail = vf->buf_len - vf->buf_pos;
+            const size_t take = std::min(avail, total - done);
+            std::memcpy(dst + done, vf->read_buf + vf->buf_pos, take);
+            vf->buf_pos += take;
+            done += take;
+        }
         while (done < total) {
             const size_t rem = total - done;
+            if (!vf->unbuffered && rem < VirtualFile::kReadBufSize) {
+                uint32_t nread = 0;
+                if (!playgta6::os::win32::ReadFile(vf->handle, vf->read_buf,
+                                                   static_cast<uint32_t>(VirtualFile::kReadBufSize),
+                                                   &nread)) {
+                    vf->error = true;
+                    g_crt_errno = playgta6::os::ucrt_detail::errno_from_win32(
+                        playgta6::os::win32::GetLastError());
+                    break;
+                }
+                if (nread == 0) {
+                    vf->eof = true;
+                    break;
+                }
+                const size_t take = std::min<size_t>(rem, nread);
+                std::memcpy(dst + done, vf->read_buf, take);
+                vf->buf_pos = take;
+                vf->buf_len = nread;
+                done += take;
+                continue;
+            }
             const uint32_t chunk =
                 static_cast<uint32_t>(std::min<size_t>(rem, 0x40000000u));
             uint32_t nread = 0;
@@ -2508,8 +2841,9 @@ int32_t pg6_crt_fseek(FILE* stream, int32_t offset, int32_t origin) {
         g_crt_errno = PG6_CRT_EINVAL;
         return -1;
     }
-    if (lookup_virtual_file(stream) != nullptr) {
-        return pg6_crt_fseeki64(stream, static_cast<int64_t>(offset), origin);
+    if (VirtualFile* vf = lookup_virtual_file(stream)) {
+        std::lock_guard<std::recursive_mutex> lock(vf->mutex);
+        return vf_fseeki64_locked(vf, static_cast<int64_t>(offset), origin);
     }
     return std::fseek(stream, static_cast<long>(offset), origin);
 }
@@ -2531,9 +2865,10 @@ int32_t pg6_crt_ftell(FILE* stream) {
         g_crt_errno = PG6_CRT_EINVAL;
         return -1;
     }
-    if (lookup_virtual_file(stream) != nullptr) {
+    if (VirtualFile* vf = lookup_virtual_file(stream)) {
+        std::lock_guard<std::recursive_mutex> lock(vf->mutex);
         int64_t pos = 0;
-        if (pg6_crt_fgetpos(stream, &pos) != 0) {
+        if (vf_fgetpos_locked(vf, &pos) != 0) {
             return -1;
         }
         if (pos > INT32_MAX) {
@@ -2566,8 +2901,12 @@ size_t pg6_crt_fwrite(const void* buffer, size_t size, size_t count, FILE* strea
         }
         vf->has_pushback = false;
         if (vf->append) {
+            vf->buf_pos = 0;
+            vf->buf_len = 0;
             playgta6::os::win32::SetFilePointerEx(vf->handle, 0, nullptr,
                                                   playgta6::os::win32::FILE_END);
+        } else {
+            vf_sync_read_buf_locked(vf);
         }
         const auto* src = static_cast<const uint8_t*>(buffer);
         const size_t total = size * count;
@@ -2602,7 +2941,7 @@ void pg6_crt_rewind(FILE* stream) {
     }
     if (VirtualFile* vf = lookup_virtual_file(stream)) {
         std::lock_guard<std::recursive_mutex> lock(vf->mutex);
-        pg6_crt_fseeki64(stream, 0, SEEK_SET);
+        vf_fseeki64_locked(vf, 0, SEEK_SET);
         vf->eof = false;
         vf->error = false;
         return;
@@ -2615,12 +2954,19 @@ int32_t pg6_crt_setvbuf(FILE* stream, char* buffer, int32_t mode, size_t size) {
         g_crt_errno = PG6_CRT_EINVAL;
         return -1;
     }
-    if (lookup_virtual_file(stream) != nullptr) {
+    if (VirtualFile* vf = lookup_virtual_file(stream)) {
         (void)buffer;
         (void)size;
         if (mode != _IOFBF && mode != _IOLBF && mode != _IONBF) {
             g_crt_errno = PG6_CRT_EINVAL;
             return -1;
+        }
+        std::lock_guard<std::recursive_mutex> lock(vf->mutex);
+        if (mode == _IONBF) {
+            vf_sync_read_buf_locked(vf);
+            vf->unbuffered = true;
+        } else {
+            vf->unbuffered = false;
         }
         return 0;
     }

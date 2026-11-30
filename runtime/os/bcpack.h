@@ -54,6 +54,11 @@ const char* decode_status_name(DecodeStatus status);
 DecodeStatus decode(const Tables& tables, uint32_t bc, const uint8_t* src, size_t src_size, uint8_t* dst,
                     size_t dst_size);
 
+// One log line (no newline) saying whether BCPack tables are active, for the harness startup:
+// "BCPack tables: none loaded, ...", or "BCPack tables: loaded from <source> (formats: BC1, BC7)".
+// `source` names where they came from (a path), empty if unknown.
+std::string tables_status_line(const Tables* tables, const std::string& source);
+
 // Bytes per block of BC format `bc` (8 or 16), 0 for an unknown format.
 size_t block_bytes(uint32_t bc);
 

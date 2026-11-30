@@ -292,6 +292,9 @@ export class WgslPack {
 
   /** Number of distinct resolvable shader entries (static + non-overriding dynamic). */
   get size() {
+    if (this._dynamicEntries.size === 0) {
+      return this._entryList.length;
+    }
     let extraDynamic = 0;
     for (const key of this._dynamicEntries.keys()) {
       if (!this.entries.has(key)) {
@@ -302,7 +305,7 @@ export class WgslPack {
   }
 
   registerDynamicShader(hash, stage, wgslSource, meta) {
-    const key = normalizeHash(hash);
+    const key = this._resolveHashKey(hash);
     const hasStatic = this.entries.has(key);
     const prevDynamic = this._dynamicEntries.get(key);
     const entry = createDynamicShaderEntry(hash, stage, wgslSource, meta, prevDynamic);
@@ -319,7 +322,7 @@ export class WgslPack {
   }
 
   hasDynamicShader(hash, stage) {
-    const key = normalizeHash(hash);
+    const key = this._resolveHashKey(hash);
     const entry = this._dynamicEntries.get(key);
     if (!entry) {
       return false;
@@ -331,7 +334,7 @@ export class WgslPack {
   }
 
   unregisterDynamicShader(hash) {
-    const key = normalizeHash(hash);
+    const key = this._resolveHashKey(hash);
     const removed = this._dynamicEntries.delete(key);
     if (removed) {
       this._statsVersion += 1;
@@ -349,18 +352,20 @@ export class WgslPack {
   }
 
   lookup(hash, stage) {
-    const key = normalizeHash(hash);
+    const key = this._resolveHashKey(hash);
     const expectedStage =
       stage !== undefined && stage !== null ? resolveStageCode(stage) : null;
 
-    const dynamicEntry = this._dynamicEntries.get(key);
-    if (dynamicEntry) {
-      if (expectedStage !== null && dynamicEntry.stageCode !== expectedStage) {
-        return undefined;
+    if (this._dynamicEntries.size > 0) {
+      const dynamicEntry = this._dynamicEntries.get(key);
+      if (dynamicEntry) {
+        if (expectedStage !== null && dynamicEntry.stageCode !== expectedStage) {
+          return undefined;
+        }
+        this._dynamicHits += 1;
+        this._statsVersion += 1;
+        return formatDynamicLookupRecord(dynamicEntry, this.entries.has(key));
       }
-      this._dynamicHits += 1;
-      this._statsVersion += 1;
-      return formatDynamicLookupRecord(dynamicEntry, this.entries.has(key));
     }
 
     const staticEntry = this.entries.get(key);
@@ -396,7 +401,7 @@ export class WgslPack {
 
   getByHash(hash) {
     if (this._dynamicEntries.size > 0) {
-      const key = normalizeHash(hash);
+      const key = this._resolveHashKey(hash);
       const dynamicEntry = this._dynamicEntries.get(key);
       if (dynamicEntry) {
         this._dynamicHits += 1;
@@ -411,7 +416,7 @@ export class WgslPack {
         return fast;
       }
     }
-    const key = normalizeHash(hash);
+    const key = this._resolveHashKey(hash);
     return this.entries.get(key);
   }
 
@@ -540,7 +545,7 @@ export class WgslPack {
 
   has(hash) {
     if (this._dynamicEntries.size > 0) {
-      const key = normalizeHash(hash);
+      const key = this._resolveHashKey(hash);
       if (this._dynamicEntries.has(key)) {
         return true;
       }
@@ -551,8 +556,32 @@ export class WgslPack {
         return true;
       }
     }
-    const key = normalizeHash(hash);
+    const key = this._resolveHashKey(hash);
     return this.entries.has(key);
+  }
+
+  reset(options = {}) {
+    this.clearWgslCache({ includePinned: !(options && options.keepPinned === true) });
+    this._dynamicEntries.clear();
+    this._inFlightFetches.clear();
+    this._indexReloadPromise = null;
+    this._cachedStats = null;
+    this._cachedStatsVersion = -1;
+    this._cachedStatsDecodedCount = -1;
+    if (!(options && options.keepPinned === true)) {
+      this._pinnedHashes.clear();
+    }
+    this._statsVersion += 1;
+  }
+
+  destroy(options = {}) {
+    this._onIndexReloaded = null;
+    this.reset(options);
+    if (this._bufferTextState) {
+      this.releaseAllWgslText({ includePinned: true });
+    }
+    this._fetch = null;
+    this._fetchInit = undefined;
   }
 
   listEntries() {
@@ -807,13 +836,16 @@ export class WgslPackCache {
 
     this._packs = new Map();
     this._shaderEntries = new Map();
+    this._shaderEntriesByHex = new Map();
     this._dynamicEntries = new Map();
     this._deviceModules = new Map();
+    this._deviceMruKeys = new WeakMap();
     this._indexMeta = new Map();
     this._pinnedHashes = new Set();
     this._shaderIndexAbiVersion = null;
     this._shaderIndexPackPath = null;
     this._nextPackId = 0;
+    this._generation = 0;
 
     this._stats = {
       hits: 0,
@@ -833,6 +865,22 @@ export class WgslPackCache {
     this._cachedPackStamps = null;
   }
 
+  _resolveHashKey(hash) {
+    if (typeof hash === 'bigint') {
+      if (hash < 0n || hash > U64_MAX) {
+        throw new RangeError(`Shader hash out of u64 range: ${hash.toString()}`);
+      }
+      return hash;
+    }
+    if (typeof hash === 'string') {
+      const fast = this._shaderEntriesByHex.get(hash);
+      if (fast !== undefined) {
+        return fast;
+      }
+    }
+    return normalizeHash(hash);
+  }
+
   _syncReloadedPack(pack, name) {
     if (this._packs.get(name) !== pack) {
       return;
@@ -841,16 +889,24 @@ export class WgslPackCache {
       if (record.packName === name) {
         this._shaderEntries.delete(hash);
         if (!this._dynamicEntries.has(hash)) {
+          if (record.entry && typeof record.entry.hashHex === 'string') {
+            this._shaderEntriesByHex.delete(record.entry.hashHex);
+          }
           this._evictModuleOnly(hash);
         }
       }
     }
     const toPinOnPack = [];
-    for (const entry of pack.listEntries()) {
+    const entries = Array.isArray(pack._entryList) ? pack._entryList : pack.listEntries();
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
       if (this._shaderEntries.has(entry.hash) && !this._dynamicEntries.has(entry.hash)) {
         this._evictModuleOnly(entry.hash);
       }
       this._shaderEntries.set(entry.hash, { entry, pack, packName: name });
+      if (typeof entry.hashHex === 'string') {
+        this._shaderEntriesByHex.set(entry.hashHex, entry.hash);
+      }
       if (this._pinnedHashes.has(entry.hash)) {
         toPinOnPack.push(entry.hash);
       }
@@ -858,6 +914,9 @@ export class WgslPackCache {
     if (toPinOnPack.length > 0 && typeof pack.pinHashes === 'function') {
       pack.pinHashes(toPinOnPack);
     }
+    this._cachedPackStamps = null;
+    this._cachedStats = null;
+    this._cachedStatsVersion = -1;
     this._entriesVersion += 1;
     this._statsVersion += 1;
   }
@@ -871,11 +930,17 @@ export class WgslPackCache {
     // If replacing an existing pack with the same name, detach its old entries first.
     const previousPack = this._packs.get(name);
     if (previousPack) {
+      this._cachedPackStamps = null;
+      this._cachedStats = null;
+      this._cachedStatsVersion = -1;
       previousPack._onIndexReloaded = null;
       for (const [hash, record] of this._shaderEntries.entries()) {
         if (record.packName === name) {
           this._shaderEntries.delete(hash);
           if (!this._dynamicEntries.has(hash)) {
+            if (record.entry && typeof record.entry.hashHex === 'string') {
+              this._shaderEntriesByHex.delete(record.entry.hashHex);
+            }
             this._evictModuleOnly(hash);
           }
         }
@@ -885,11 +950,16 @@ export class WgslPackCache {
     this._packs.set(name, pack);
     pack._onIndexReloaded = () => this._syncReloadedPack(pack, name);
     const toPinOnPack = [];
-    for (const entry of pack.listEntries()) {
+    const entries = Array.isArray(pack._entryList) ? pack._entryList : pack.listEntries();
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
       if (this._shaderEntries.has(entry.hash) && !this._dynamicEntries.has(entry.hash)) {
         this._evictModuleOnly(entry.hash);
       }
       this._shaderEntries.set(entry.hash, { entry, pack, packName: name });
+      if (typeof entry.hashHex === 'string') {
+        this._shaderEntriesByHex.set(entry.hashHex, entry.hash);
+      }
       if (this._pinnedHashes.has(entry.hash)) {
         toPinOnPack.push(entry.hash);
       }
@@ -1268,7 +1338,7 @@ export class WgslPackCache {
    * @param {{ override?: boolean, label?: string, entryPoint?: string, source?: string, tags?: string[] }} [meta]
    */
   registerDynamicShader(hash, stage, wgslSource, meta) {
-    const key = normalizeHash(hash);
+    const key = this._resolveHashKey(hash);
     const staticRecord = this._shaderEntries.get(key);
     const prevDynamic = this._dynamicEntries.get(key);
     const entry = createDynamicShaderEntry(hash, stage, wgslSource, meta, prevDynamic);
@@ -1280,6 +1350,9 @@ export class WgslPackCache {
     }
 
     this._dynamicEntries.set(key, entry);
+    if (typeof entry.hashHex === 'string') {
+      this._shaderEntriesByHex.set(entry.hashHex, key);
+    }
     this._evictModuleOnly(key);
     this._entriesVersion += 1;
     this._statsVersion += 1;
@@ -1294,7 +1367,7 @@ export class WgslPackCache {
    * @returns {boolean}
    */
   hasDynamicShader(hash, stage) {
-    const key = normalizeHash(hash);
+    const key = this._resolveHashKey(hash);
     const entry = this._dynamicEntries.get(key);
     if (!entry) {
       return false;
@@ -1313,9 +1386,13 @@ export class WgslPackCache {
    * @returns {boolean}
    */
   unregisterDynamicShader(hash) {
-    const key = normalizeHash(hash);
+    const key = this._resolveHashKey(hash);
+    const existing = this._dynamicEntries.get(key);
     const removed = this._dynamicEntries.delete(key);
     if (removed) {
+      if (existing && typeof existing.hashHex === 'string' && !this._shaderEntries.has(key)) {
+        this._shaderEntriesByHex.delete(existing.hashHex);
+      }
       this._evictModuleOnly(key);
       this._entriesVersion += 1;
       this._statsVersion += 1;
@@ -1332,7 +1409,10 @@ export class WgslPackCache {
   clearDynamicShaders() {
     const count = this._dynamicEntries.size;
     if (count > 0) {
-      for (const key of this._dynamicEntries.keys()) {
+      for (const [key, entry] of this._dynamicEntries.entries()) {
+        if (entry && typeof entry.hashHex === 'string' && !this._shaderEntries.has(key)) {
+          this._shaderEntriesByHex.delete(entry.hashHex);
+        }
         this._evictModuleOnly(key);
       }
       this._dynamicEntries.clear();
@@ -1350,18 +1430,20 @@ export class WgslPackCache {
    * @param {number | string} [stage]
    */
   lookup(hash, stage) {
-    const key = normalizeHash(hash);
+    const key = this._resolveHashKey(hash);
     const expectedStage =
       stage !== undefined && stage !== null ? resolveStageCode(stage) : null;
 
-    const dynamicEntry = this._dynamicEntries.get(key);
-    if (dynamicEntry) {
-      if (expectedStage !== null && dynamicEntry.stageCode !== expectedStage) {
-        return undefined;
+    if (this._dynamicEntries.size > 0) {
+      const dynamicEntry = this._dynamicEntries.get(key);
+      if (dynamicEntry) {
+        if (expectedStage !== null && dynamicEntry.stageCode !== expectedStage) {
+          return undefined;
+        }
+        this._stats.dynamicHits += 1;
+        this._statsVersion += 1;
+        return formatDynamicLookupRecord(dynamicEntry, this._shaderEntries.has(key));
       }
-      this._stats.dynamicHits += 1;
-      this._statsVersion += 1;
-      return formatDynamicLookupRecord(dynamicEntry, this._shaderEntries.has(key));
     }
 
     const record = this._shaderEntries.get(key);
@@ -1371,7 +1453,7 @@ export class WgslPackCache {
     if (expectedStage !== null && record.entry.stageCode !== expectedStage) {
       return undefined;
     }
-    const indexMeta = this._indexMeta.get(key);
+    const indexMeta = this._indexMeta.size > 0 ? this._indexMeta.get(key) : undefined;
     return {
       hash: record.entry.hash,
       hashHex: record.entry.hashHex,
@@ -1420,8 +1502,8 @@ export class WgslPackCache {
    * @returns {boolean}
    */
   hasCachedWgslText(hash) {
-    const key = normalizeHash(hash);
-    if (this._dynamicEntries.has(key)) {
+    const key = this._resolveHashKey(hash);
+    if (this._dynamicEntries.size > 0 && this._dynamicEntries.has(key)) {
       return true;
     }
     const record = this._shaderEntries.get(key);
@@ -1441,7 +1523,7 @@ export class WgslPackCache {
    * @returns {boolean}
    */
   releaseWgslText(hash, options = {}) {
-    const key = normalizeHash(hash);
+    const key = this._resolveHashKey(hash);
     const record = this._shaderEntries.get(key);
     if (!record || !record.pack || typeof record.pack.releaseWgslText !== 'function') {
       return false;
@@ -1485,13 +1567,15 @@ export class WgslPackCache {
    * @returns {boolean}
    */
   hasShader(hash, stage) {
-    const key = normalizeHash(hash);
+    const key = this._resolveHashKey(hash);
     const expectedStage =
       stage !== undefined && stage !== null ? resolveStageCode(stage) : null;
 
-    const dynamicEntry = this._dynamicEntries.get(key);
-    if (dynamicEntry) {
-      return expectedStage === null || dynamicEntry.stageCode === expectedStage;
+    if (this._dynamicEntries.size > 0) {
+      const dynamicEntry = this._dynamicEntries.get(key);
+      if (dynamicEntry) {
+        return expectedStage === null || dynamicEntry.stageCode === expectedStage;
+      }
     }
 
     const record = this._shaderEntries.get(key);
@@ -1521,8 +1605,30 @@ export class WgslPackCache {
    * @returns {string | undefined}
    */
   getShaderSource(hash, stage) {
-    const found = this.lookup(hash, stage);
-    return found ? found.wgsl : undefined;
+    const key = this._resolveHashKey(hash);
+    const expectedStage =
+      stage !== undefined && stage !== null ? resolveStageCode(stage) : null;
+
+    if (this._dynamicEntries.size > 0) {
+      const dynamicEntry = this._dynamicEntries.get(key);
+      if (dynamicEntry) {
+        if (expectedStage !== null && dynamicEntry.stageCode !== expectedStage) {
+          return undefined;
+        }
+        this._stats.dynamicHits += 1;
+        this._statsVersion += 1;
+        return dynamicEntry.wgsl;
+      }
+    }
+
+    const record = this._shaderEntries.get(key);
+    if (!record) {
+      return undefined;
+    }
+    if (expectedStage !== null && record.entry.stageCode !== expectedStage) {
+      return undefined;
+    }
+    return record.entry.wgsl;
   }
 
   /**
@@ -1545,18 +1651,20 @@ export class WgslPackCache {
    * @returns {Promise<string | null>}
    */
   async getWgslAsync(hash, stage) {
-    const key = normalizeHash(hash);
+    const key = this._resolveHashKey(hash);
     const expectedStage =
       stage !== undefined && stage !== null ? resolveStageCode(stage) : null;
 
-    const dynamicEntry = this._dynamicEntries.get(key);
-    if (dynamicEntry) {
-      if (expectedStage !== null && dynamicEntry.stageCode !== expectedStage) {
-        return null;
+    if (this._dynamicEntries.size > 0) {
+      const dynamicEntry = this._dynamicEntries.get(key);
+      if (dynamicEntry) {
+        if (expectedStage !== null && dynamicEntry.stageCode !== expectedStage) {
+          return null;
+        }
+        this._stats.dynamicHits += 1;
+        this._statsVersion += 1;
+        return dynamicEntry.wgsl;
       }
-      this._stats.dynamicHits += 1;
-      this._statsVersion += 1;
-      return dynamicEntry.wgsl;
     }
 
     const record = this._shaderEntries.get(key);
@@ -1590,6 +1698,7 @@ export class WgslPackCache {
   pinHashes(hashes) {
     const keys = normalizeHashIterable(hashes);
     let added = 0;
+    let byPack = null;
     for (let i = 0; i < keys.length; i += 1) {
       const key = keys[i];
       if (!this._pinnedHashes.has(key)) {
@@ -1598,7 +1707,20 @@ export class WgslPackCache {
       }
       const record = this._shaderEntries.get(key);
       if (record && record.pack && typeof record.pack.pinHashes === 'function') {
-        record.pack.pinHashes([key]);
+        if (byPack === null) {
+          byPack = new Map();
+        }
+        let list = byPack.get(record.pack);
+        if (!list) {
+          list = [];
+          byPack.set(record.pack, list);
+        }
+        list.push(key);
+      }
+    }
+    if (byPack !== null) {
+      for (const [pack, list] of byPack.entries()) {
+        pack.pinHashes(list);
       }
     }
     if (added > 0) {
@@ -1616,19 +1738,29 @@ export class WgslPackCache {
    */
   unpinHashes(hashes) {
     const keys = normalizeHashIterable(hashes);
-    let removed = 0;
+    if (keys.length === 0) {
+      return 0;
+    }
+    const newlyUnpinned = new Set();
     for (let i = 0; i < keys.length; i += 1) {
       const key = keys[i];
-      let wasPinned = this._pinnedHashes.delete(key);
-      for (const pack of this._packs.values()) {
-        if (typeof pack.unpinHashes === 'function' && pack.unpinHashes([key]) > 0) {
-          wasPinned = true;
-        }
-      }
-      if (wasPinned) {
-        removed += 1;
+      if (this._pinnedHashes.delete(key)) {
+        newlyUnpinned.add(key);
       }
     }
+    for (const pack of this._packs.values()) {
+      if (typeof pack.unpinHashes === 'function') {
+        if (pack._pinnedHashes && pack._pinnedHashes.size > 0) {
+          for (let i = 0; i < keys.length; i += 1) {
+            if (pack._pinnedHashes.has(keys[i])) {
+              newlyUnpinned.add(keys[i]);
+            }
+          }
+        }
+        pack.unpinHashes(keys);
+      }
+    }
+    const removed = newlyUnpinned.size;
     if (removed > 0) {
       this._statsVersion += 1;
     }
@@ -1642,7 +1774,7 @@ export class WgslPackCache {
    * @returns {boolean}
    */
   isPinned(hash) {
-    const key = normalizeHash(hash);
+    const key = this._resolveHashKey(hash);
     if (this._pinnedHashes.has(key)) {
       return true;
     }
@@ -1814,7 +1946,7 @@ export class WgslPackCache {
    * @param {bigint | string | number} hash
    */
   getShaderMetadata(hash) {
-    const key = normalizeHash(hash);
+    const key = this._resolveHashKey(hash);
     const dynamicEntry = this._dynamicEntries.get(key);
     const record = this._shaderEntries.get(key);
     const indexMeta = this._indexMeta.get(key);
@@ -1880,15 +2012,27 @@ export class WgslPackCache {
       deviceMap.delete(key);
     }
     deviceMap.set(key, shaderModule);
+    this._deviceMruKeys.set(deviceMap, key);
     const cap = this._maxCompiledModules;
     if (cap !== null && cap > 0) {
       while (deviceMap.size > cap) {
         const oldestKey = deviceMap.keys().next().value;
         deviceMap.delete(oldestKey);
+        if (this._deviceMruKeys.get(deviceMap) === oldestKey) {
+          this._deviceMruKeys.delete(deviceMap);
+        }
         this._stats.evictions += 1;
         this._stats.moduleLruEvictions += 1;
       }
     }
+  }
+
+  _touchDeviceModule(deviceMap, key, shaderModule) {
+    if (deviceMap.size > 1 && this._deviceMruKeys.get(deviceMap) !== key) {
+      deviceMap.delete(key);
+      deviceMap.set(key, shaderModule);
+    }
+    this._deviceMruKeys.set(deviceMap, key);
   }
 
   _shouldReleaseSourceAfterCompile(pack) {
@@ -1918,16 +2062,13 @@ export class WgslPackCache {
       throw new TypeError('device must provide a createShaderModule(descriptor) method');
     }
 
-    const key = normalizeHash(hash);
+    const key = this._resolveHashKey(hash);
     const deviceMap = this._getDeviceMap(device, true);
     const cached = deviceMap.get(key);
     if (cached !== undefined) {
-      if (deviceMap.size > 1) {
-        deviceMap.delete(key);
-        deviceMap.set(key, cached);
-      }
+      this._touchDeviceModule(deviceMap, key, cached);
       this._stats.hits += 1;
-      if (this._dynamicEntries.has(key)) {
+      if (this._dynamicEntries.size > 0 && this._dynamicEntries.has(key)) {
         this._stats.dynamicHits += 1;
       }
       this._statsVersion += 1;
@@ -1936,7 +2077,7 @@ export class WgslPackCache {
 
     this._stats.misses += 1;
     this._statsVersion += 1;
-    const dynamicEntry = this._dynamicEntries.get(key);
+    const dynamicEntry = this._dynamicEntries.size > 0 ? this._dynamicEntries.get(key) : undefined;
     let entry;
     let staticPack = null;
     if (dynamicEntry) {
@@ -1997,23 +2138,20 @@ export class WgslPackCache {
       throw new TypeError('device must provide a createShaderModule(descriptor) method');
     }
 
-    const key = normalizeHash(hash);
+    const key = this._resolveHashKey(hash);
     const deviceMap = this._getDeviceMap(device, true);
     const cached = deviceMap.get(key);
     if (cached !== undefined) {
-      if (deviceMap.size > 1) {
-        deviceMap.delete(key);
-        deviceMap.set(key, cached);
-      }
+      this._touchDeviceModule(deviceMap, key, cached);
       this._stats.hits += 1;
-      if (this._dynamicEntries.has(key)) {
+      if (this._dynamicEntries.size > 0 && this._dynamicEntries.has(key)) {
         this._stats.dynamicHits += 1;
       }
       this._statsVersion += 1;
       return cached;
     }
 
-    const dynamicEntry = this._dynamicEntries.get(key);
+    const dynamicEntry = this._dynamicEntries.size > 0 ? this._dynamicEntries.get(key) : undefined;
     if (dynamicEntry) {
       return this.getOrCreateShaderModule(device, key, labelPrefix);
     }
@@ -2029,6 +2167,7 @@ export class WgslPackCache {
       return this.getOrCreateShaderModule(device, key, labelPrefix);
     }
 
+    const observedGen = this._generation;
     const code = await record.pack.getWgslAsync(key);
     if (code === null) {
       this._stats.misses += 1;
@@ -2037,15 +2176,15 @@ export class WgslPackCache {
     }
 
     // Re-check device cache in case a concurrent caller compiled while we awaited.
-    const cachedAfterFetch = deviceMap.get(key);
-    if (cachedAfterFetch !== undefined) {
-      if (deviceMap.size > 1) {
-        deviceMap.delete(key);
-        deviceMap.set(key, cachedAfterFetch);
+    const liveDeviceMap = this._deviceModules.get(device);
+    if (observedGen === this._generation && liveDeviceMap !== undefined) {
+      const cachedAfterFetch = liveDeviceMap.get(key);
+      if (cachedAfterFetch !== undefined) {
+        this._touchDeviceModule(liveDeviceMap, key, cachedAfterFetch);
+        this._stats.hits += 1;
+        this._statsVersion += 1;
+        return cachedAfterFetch;
       }
-      this._stats.hits += 1;
-      this._statsVersion += 1;
-      return cachedAfterFetch;
     }
 
     this._stats.misses += 1;
@@ -2061,7 +2200,9 @@ export class WgslPackCache {
       code: applyRtBvhPrelude(code),
     });
 
-    this._setCachedDeviceModule(deviceMap, key, shaderModule);
+    if (observedGen === this._generation && this._deviceModules.get(device) === deviceMap) {
+      this._setCachedDeviceModule(deviceMap, key, shaderModule);
+    }
     this._stats.compiles += 1;
     if (latestRecord.pack && this._shouldReleaseSourceAfterCompile(latestRecord.pack)) {
       latestRecord.pack.releaseWgslText(key);
@@ -2193,12 +2334,20 @@ export class WgslPackCache {
    * @returns {boolean} True if a cached module (or source, when requested) was evicted
    */
   evict(hash, options = {}) {
-    const key = normalizeHash(hash);
+    const key = this._resolveHashKey(hash);
     const evictedModule = this._evictModuleOnly(key);
     let evictedSource = false;
     if (options && options.removeSource) {
+      const staticRec = this._shaderEntries.get(key);
+      const dynRec = this._dynamicEntries.get(key);
       const removedStatic = this._shaderEntries.delete(key);
       const removedDynamic = this._dynamicEntries.delete(key);
+      if (staticRec && staticRec.entry && typeof staticRec.entry.hashHex === 'string') {
+        this._shaderEntriesByHex.delete(staticRec.entry.hashHex);
+      }
+      if (dynRec && typeof dynRec.hashHex === 'string') {
+        this._shaderEntriesByHex.delete(dynRec.hashHex);
+      }
       evictedSource = removedStatic || removedDynamic;
       if (evictedSource) {
         this._entriesVersion += 1;
@@ -2209,17 +2358,61 @@ export class WgslPackCache {
   }
 
   /**
+   * Drop all compiled `GPUShaderModule`s for a lost `GPUDevice` (or all devices when omitted)
+   * while preserving loaded packs and shader indices for seamless device recovery.
+   *
+   * @param {GPUDevice | null} [device]
+   * @returns {number} Number of compiled modules evicted
+   */
+  onDeviceLost(device = null) {
+    this._generation += 1;
+    let evicted = 0;
+    if (device !== null && device !== undefined) {
+      const map = this._deviceModules.get(device);
+      if (map) {
+        evicted = map.size;
+        this._deviceMruKeys.delete(map);
+        map.clear();
+        this._deviceModules.delete(device);
+      }
+    } else {
+      for (const map of this._deviceModules.values()) {
+        evicted += map.size;
+        this._deviceMruKeys.delete(map);
+        map.clear();
+      }
+      this._deviceModules.clear();
+    }
+    if (evicted > 0) {
+      this._stats.evictions += evicted;
+      this._statsVersion += 1;
+    }
+    return evicted;
+  }
+
+  /**
    * Clear all loaded packs, dynamic shaders, cached shader modules, and index metadata.
    *
    * @param {{ resetStats?: boolean }} [options]
    */
   clear(options = {}) {
+    this._generation += 1;
+    this._cachedPackStamps = null;
+    this._cachedStats = null;
+    this._cachedStatsVersion = -1;
+    this._cachedEntryCounts = null;
+    this._cachedEntryCountsVersion = -1;
     for (const pack of this._packs.values()) {
       pack._onIndexReloaded = null;
     }
     this._packs.clear();
     this._shaderEntries.clear();
+    this._shaderEntriesByHex.clear();
     this._dynamicEntries.clear();
+    for (const map of this._deviceModules.values()) {
+      this._deviceMruKeys.delete(map);
+      map.clear();
+    }
     this._deviceModules.clear();
     this._indexMeta.clear();
     this._pinnedHashes.clear();
@@ -2235,6 +2428,38 @@ export class WgslPackCache {
     }
     this._entriesVersion += 1;
     this._statsVersion += 1;
+  }
+
+  /**
+   * Reset all loaded packs, cached modules, and ranged WGSL LRU caches cleanly.
+   *
+   * @param {{ resetStats?: boolean }} [options]
+   */
+  reset(options = {}) {
+    for (const pack of this._packs.values()) {
+      if (typeof pack.reset === 'function') {
+        pack.reset();
+      } else if (typeof pack.clearWgslCache === 'function') {
+        pack.clearWgslCache({ includePinned: true });
+      }
+    }
+    this.clear(options);
+  }
+
+  /**
+   * Destroy all owned packs, caches, and compiled shader module references. Idempotent.
+   *
+   * @param {{ resetStats?: boolean }} [options]
+   */
+  destroy(options = {}) {
+    for (const pack of this._packs.values()) {
+      if (typeof pack.destroy === 'function') {
+        pack.destroy();
+      } else if (typeof pack.clearWgslCache === 'function') {
+        pack.clearWgslCache({ includePinned: true });
+      }
+    }
+    this.clear(options);
   }
 
   /**

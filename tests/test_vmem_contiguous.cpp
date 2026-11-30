@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -1334,6 +1335,238 @@ void test_first_fit_prefix() {
     CHECK(arena.reserve(0, slots * gran) == kDefaultArenaBase);
 }
 
+// Verifies RW-lock concurrent reader/writer/mutator safety, uniform-chunk permission counters
+// (readable_count / writable_count) across single-page holes, thread-local lookup cache arena_id
+// isolation across stack-address reuse, and >16 lazy backing segment overflow.
+void test_rw_lock_chunk_counters_and_arena_reuse() {
+    constexpr uint64_t k4M = 4ull << 20;
+    constexpr uint64_t k64K = 64ull << 10;
+
+    // 1. Uniform-chunk fast path vs single-page RO/NoAccess/Uncommitted hole inside a 4 MiB chunk.
+    {
+        VirtualMemoryArena arena;
+        CHECK(arena.valid());
+        const uint64_t va = arena.virtual_alloc(0, 2 * k4M, kMemReserve | kMemCommit, PageProtect::ReadWrite);
+        CHECK(va != 0);
+        // Entire 8 MiB (2 full 4 MiB PageMetaChunks) is uniformly RW.
+        CHECK(arena.host_ptr(va, 2 * k4M) == arena.translate(va));
+        CHECK(arena.host_ptr_const(va, 2 * k4M) == arena.translate(va));
+
+        // Punch a single ReadOnly page in the middle of chunk 0: readable_count stays 1024,
+        // writable_count drops to 1023 -> read succeeds across whole 8 MiB, write fails!
+        const uint64_t ro_page = va + 511 * kPageSize;
+        CHECK(arena.protect(ro_page, kPageSize, PageProtect::ReadOnly));
+        CHECK(arena.host_ptr_const(va, 2 * k4M) == arena.translate(va));
+        CHECK(arena.host_ptr(va, 2 * k4M) == nullptr);
+        CHECK(arena.host_ptr(va, 511 * kPageSize) == arena.translate(va));
+        CHECK(arena.host_ptr(ro_page + kPageSize, k4M) == arena.translate(ro_page + kPageSize));
+
+        // Punch a single NoAccess page in chunk 1: both read and write fail across chunk 1.
+        const uint64_t na_page = va + k4M + 100 * kPageSize;
+        CHECK(arena.protect(na_page, kPageSize, PageProtect::NoAccess));
+        CHECK(arena.host_ptr_const(va, 2 * k4M) == nullptr);
+        CHECK(arena.host_ptr_const(va, k4M) == arena.translate(va));
+
+        // Restore both pages back to ReadWrite: uniform fast path restored!
+        CHECK(arena.protect(ro_page, kPageSize, PageProtect::ReadWrite));
+        CHECK(arena.protect(na_page, kPageSize, PageProtect::ReadWrite));
+        CHECK(arena.host_ptr(va, 2 * k4M) == arena.translate(va));
+
+        // Decommit 1 page -> readable & writable both drop; recommit restores both.
+        CHECK(arena.decommit(ro_page, kPageSize));
+        CHECK(arena.host_ptr_const(va, k4M) == nullptr);
+        CHECK(arena.commit(ro_page, kPageSize, PageProtect::ReadWrite));
+        CHECK(arena.host_ptr(va, 2 * k4M) == arena.translate(va));
+        CHECK(arena.release(va));
+    }
+
+    // 2. Stack-address reuse: thread-local lookup cache must never return stale pointers from a
+    //    destroyed arena that occupied the same storage address.
+    {
+        alignas(VirtualMemoryArena) unsigned char storage[sizeof(VirtualMemoryArena)];
+        uint64_t va1 = 0;
+        {
+            auto* a1 = new (storage) VirtualMemoryArena(kDefaultArenaBase, 16 * k64K);
+            CHECK(a1->valid());
+            va1 = a1->virtual_alloc(0, 2 * k64K, kMemReserve | kMemCommit, PageProtect::ReadWrite);
+            CHECK(va1 != 0);
+            uint32_t v = 0x11223344u;
+            CHECK(a1->write(va1, &v, sizeof(v)));
+            CHECK(a1->read(va1, &v, sizeof(v)) && v == 0x11223344u);  // populates thread_local cache
+            a1->~VirtualMemoryArena();
+        }
+        {
+            auto* a2 = new (storage) VirtualMemoryArena(kDefaultArenaBase, 16 * k64K);
+            CHECK(a2->valid());
+            // Before any reservation in a2, reading va1 MUST fail (not hit stale a1 cache!).
+            uint32_t v = 0;
+            CHECK(!a2->read(va1, &v, sizeof(v)));
+            CHECK(a2->query(va1).state == MemState::Free);
+            const uint64_t va2 = a2->virtual_alloc(0, k64K, kMemReserve | kMemCommit, PageProtect::ReadWrite);
+            CHECK(va2 == va1);
+            CHECK(a2->read(va2, &v, sizeof(v)) && v == 0);
+            a2->~VirtualMemoryArena();
+        }
+    }
+
+    // 3. BackingSegmentList >16 overflow test (Windows lazy commit alternating materialized granules).
+    {
+        VirtualMemoryArena arena;
+        CHECK(arena.valid());
+        constexpr uint64_t kGranules = 40;  // 20 materialized + 20 unmaterialized = 40 segments > 16
+        const uint64_t va = arena.virtual_alloc(0, kGranules * k64K, kMemReserve | kMemCommit, PageProtect::ReadWrite);
+        CHECK(va != 0);
+        for (uint64_t g = 0; g < kGranules; g += 2) {
+            const uint8_t tag = static_cast<uint8_t>(0x30u + g);
+            CHECK(arena.write(va + g * k64K, &tag, 1));
+        }
+        std::vector<uint8_t> buf(kGranules * k64K, 0xFF);
+        CHECK(arena.read(va, buf.data(), buf.size()));
+        for (uint64_t g = 0; g < kGranules; ++g) {
+            const uint8_t expected = (g % 2 == 0) ? static_cast<uint8_t>(0x30u + g) : 0u;
+            CHECK(buf[g * k64K] == expected);
+            CHECK(buf[g * k64K + k64K - 1] == 0u);
+        }
+        CHECK(arena.fill_committed(va, nullptr, kGranules * k64K));
+        CHECK(arena.read(va, buf.data(), buf.size()));
+        CHECK(all_zero(buf.data(), buf.size()));
+        CHECK(arena.release(va));
+    }
+
+    // 4. Multi-threaded RW-lock stress: 8 concurrent readers (read, read_many, query, host_ptr,
+    //    host_ptr_const, is_shared, stats) + 2 concurrent writers + 2 reserve/protect/release/held
+    //    mutators running simultaneously.
+    {
+        VirtualMemoryArena arena;
+        CHECK(arena.valid());
+        const uint64_t stable_va = arena.virtual_alloc(0, 2 * k4M, kMemReserve | kMemCommit, PageProtect::ReadWrite);
+        CHECK(stable_va != 0);
+        std::vector<uint8_t> page_fill(kPageSize, 0xA5);
+        for (uint64_t p = 0; p < 32; ++p) {
+            CHECK(arena.write(stable_va + p * kPageSize, page_fill.data(), page_fill.size()));
+        }
+
+        std::atomic<bool> stop{false};
+        std::atomic<int> err{0};
+        std::vector<std::thread> readers;
+        for (int r = 0; r < 8; ++r) {
+            readers.emplace_back([&, r] {
+                uint64_t s = 0x55AA1234ull + static_cast<uint64_t>(r) * 7919ull;
+                uint8_t tmp[4][kPageSize];
+                while (!stop.load(std::memory_order_relaxed)) {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    const uint64_t p = s % 32;
+                    const uint64_t addr = stable_va + p * kPageSize;
+                    switch (s % 5) {
+                        case 0: {
+                            if (!arena.read(addr, tmp[0], kPageSize)) {
+                                err.fetch_add(1);
+                            } else {
+                                const uint8_t b0 = tmp[0][0];
+                                if ((b0 != 0xA5 && b0 != 0x5A) || tmp[0][kPageSize - 1] != b0) {
+                                    err.fetch_add(1);
+                                }
+                            }
+                            break;
+                        }
+                        case 1: {
+                            VirtualMemoryArena::ReadRequest reqs[4]{};
+                            for (int i = 0; i < 4; ++i) {
+                                reqs[i] = {stable_va + ((p + i) % 32) * kPageSize, tmp[i], kPageSize, false};
+                            }
+                            arena.read_many(reqs, 4);
+                            for (int i = 0; i < 4; ++i) {
+                                if (!reqs[i].ok) {
+                                    err.fetch_add(1);
+                                } else {
+                                    const uint8_t b0 = tmp[i][0];
+                                    if ((b0 != 0xA5 && b0 != 0x5A) || tmp[i][kPageSize - 1] != b0) {
+                                        err.fetch_add(1);
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        case 2: {
+                            const MemoryBasicInfo mbi = arena.query(addr);
+                            if (mbi.state != MemState::Commit || mbi.allocation_base != stable_va) {
+                                err.fetch_add(1);
+                            }
+                            break;
+                        }
+                        case 3: {
+                            if (arena.host_ptr_const(addr, kPageSize) != arena.translate(addr) ||
+                                arena.is_shared(addr)) {
+                                err.fetch_add(1);
+                            }
+                            break;
+                        }
+                        default: {
+                            if (arena.reserved_bytes() < 2 * k4M || arena.committed_bytes() < 2 * k4M ||
+                                arena.reservation_count() < 1) {
+                                err.fetch_add(1);
+                            }
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+
+        std::vector<std::thread> writers;
+        for (int w = 0; w < 2; ++w) {
+            writers.emplace_back([&, w] {
+                std::vector<uint8_t> buf(kPageSize, w == 0 ? 0xA5 : 0x5A);
+                for (int i = 0; i < 600; ++i) {
+                    const uint64_t addr = stable_va + (static_cast<uint64_t>(i * 7 + w) % 32) * kPageSize;
+                    if (!arena.write(addr, buf.data(), buf.size())) {
+                        err.fetch_add(1);
+                    }
+                }
+            });
+        }
+
+        std::vector<std::thread> mutators;
+        for (int m = 0; m < 2; ++m) {
+            mutators.emplace_back([&, m] {
+                for (int i = 0; i < 150; ++i) {
+                    const uint64_t v = arena.virtual_alloc(0, 2 * k64K, kMemReserve | kMemCommit,
+                                                           PageProtect::ReadWrite);
+                    if (v == 0) {
+                        err.fetch_add(1);
+                        continue;
+                    }
+                    if (!arena.protect(v, k64K, PageProtect::ReadOnly)) {
+                        err.fetch_add(1);
+                    }
+                    if ((i & 7) == 0) {
+                        std::unique_lock<std::mutex> hold;
+                        if (arena.host_ptr_const_held(v, k64K, hold) != arena.translate(v)) {
+                            err.fetch_add(1);
+                        }
+                    }
+                    if (!arena.release(v)) {
+                        err.fetch_add(1);
+                    }
+                }
+            });
+        }
+
+        for (auto& t : writers) t.join();
+        for (auto& t : mutators) t.join();
+        stop.store(true, std::memory_order_relaxed);
+        for (auto& t : readers) t.join();
+
+        CHECK(err.load() == 0);
+        CHECK(arena.release(stable_va));
+        CHECK(arena.reservation_count() == 0);
+        CHECK(arena.reserved_bytes() == 0);
+        CHECK(arena.committed_bytes() == 0);
+    }
+}
+
 int main() {
     std::printf("test_vmem_contiguous\n");
     test_translation_and_contiguity();
@@ -1356,6 +1589,7 @@ int main() {
     test_held_pointer_blocks_decommit();
     test_lazy_commit_savings_and_first_touch();
     test_lazy_commit_concurrent_stress();
+    test_rw_lock_chunk_counters_and_arena_reuse();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_vmem_contiguous: %d failure(s)\n", g_failures);
         return 1;

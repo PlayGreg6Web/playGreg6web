@@ -221,33 +221,67 @@ function validateEventTarget(el, label) {
   }
 }
 
+const DOM_CACHE_UNSET = Symbol('domCacheUnset');
+
+function getDomElementCache(cache, el, stats = null) {
+  const resolved = cache || (stats && stats._cache) || null;
+  if (!resolved || !el || typeof el !== 'object') return null;
+  let entry = resolved.get(el);
+  if (!entry) {
+    entry = {
+      text: DOM_CACHE_UNSET,
+      title: DOM_CACHE_UNSET,
+      hidden: DOM_CACHE_UNSET,
+      styleWidth: DOM_CACHE_UNSET,
+      styleProps: null,
+      attrs: null,
+      dataset: null,
+      classes: null,
+    };
+    resolved.set(el, entry);
+  }
+  return entry;
+}
+
 /**
  * Dirty-checked DOM text write helper. Skips writing `el.textContent` when the
  * element already holds the exact target string, preventing unnecessary browser
- * style/layout invalidation churn. Optionally updates `{ domWrites, domWritesElided }`.
+ * style/layout invalidation churn. When a per-controller WeakMap `cache` is
+ * supplied, repeated identical writes also skip reading live `el.textContent`
+ * across the V8<->Blink bridge. Optionally updates `{ domWrites, domWritesElided }`.
  *
  * @param {object|null|undefined} el
  * @param {unknown} text
  * @param {{ domWrites: number, domWritesElided: number }|null} [stats=null]
+ * @param {WeakMap<object, object>|null} [cache=null]
  * @returns {boolean} `true` if a DOM write occurred, `false` if elided or unavailable.
  */
-export function setTextIfChanged(el, text, stats = null) {
+export function setTextIfChanged(el, text, stats = null, cache = null) {
   if (!el || typeof el !== 'object') return false;
   const next = String(text ?? '');
-  let hasCurrent = false;
-  let current;
-  try {
-    current = el.textContent;
-    hasCurrent = typeof current === 'string';
-  } catch {
-    hasCurrent = false;
-  }
-  if (hasCurrent && current === next) {
+  const entry = getDomElementCache(cache, el, stats);
+  if (entry && entry.text === next) {
     if (stats) stats.domWritesElided += 1;
     return false;
+  }
+  if (!entry || entry.text === DOM_CACHE_UNSET) {
+    let hasCurrent = false;
+    let current;
+    try {
+      current = el.textContent;
+      hasCurrent = typeof current === 'string';
+    } catch {
+      hasCurrent = false;
+    }
+    if (hasCurrent && current === next) {
+      if (entry) entry.text = next;
+      if (stats) stats.domWritesElided += 1;
+      return false;
+    }
   }
   try {
     el.textContent = next;
+    if (entry) entry.text = next;
     if (stats) stats.domWrites += 1;
     return true;
   } catch {
@@ -256,27 +290,36 @@ export function setTextIfChanged(el, text, stats = null) {
   }
 }
 
-function safeSetText(el, text, stats = null) {
-  return setTextIfChanged(el, text, stats);
+function safeSetText(el, text, stats = null, cache = null) {
+  return setTextIfChanged(el, text, stats, cache);
 }
 
-function safeSetTitle(el, title, stats = null) {
+function safeSetTitle(el, title, stats = null, cache = null) {
   if (!el || typeof el !== 'object') return false;
   const next = String(title ?? '');
-  let hasCurrent = false;
-  let current;
-  try {
-    current = el.title;
-    hasCurrent = typeof current === 'string';
-  } catch {
-    hasCurrent = false;
-  }
-  if (hasCurrent && current === next) {
+  const entry = getDomElementCache(cache, el, stats);
+  if (entry && entry.title === next) {
     if (stats) stats.domWritesElided += 1;
     return false;
+  }
+  if (!entry || entry.title === DOM_CACHE_UNSET) {
+    let hasCurrent = false;
+    let current;
+    try {
+      current = el.title;
+      hasCurrent = typeof current === 'string';
+    } catch {
+      hasCurrent = false;
+    }
+    if (hasCurrent && current === next) {
+      if (entry) entry.title = next;
+      if (stats) stats.domWritesElided += 1;
+      return false;
+    }
   }
   try {
     el.title = next;
+    if (entry) entry.title = next;
     if (stats) stats.domWrites += 1;
     return true;
   } catch {
@@ -285,23 +328,32 @@ function safeSetTitle(el, title, stats = null) {
   }
 }
 
-function safeSetHidden(el, hidden, stats = null) {
+function safeSetHidden(el, hidden, stats = null, cache = null) {
   if (!el || typeof el !== 'object') return false;
   const next = Boolean(hidden);
-  let hasCurrent = false;
-  let current;
-  try {
-    current = el.hidden;
-    hasCurrent = typeof current === 'boolean';
-  } catch {
-    hasCurrent = false;
-  }
-  if (hasCurrent && current === next) {
+  const entry = getDomElementCache(cache, el, stats);
+  if (entry && entry.hidden === next) {
     if (stats) stats.domWritesElided += 1;
     return false;
   }
+  if (!entry || entry.hidden === DOM_CACHE_UNSET) {
+    let hasCurrent = false;
+    let current;
+    try {
+      current = el.hidden;
+      hasCurrent = typeof current === 'boolean';
+    } catch {
+      hasCurrent = false;
+    }
+    if (hasCurrent && current === next) {
+      if (entry) entry.hidden = next;
+      if (stats) stats.domWritesElided += 1;
+      return false;
+    }
+  }
   try {
     el.hidden = next;
+    if (entry) entry.hidden = next;
     if (stats) stats.domWrites += 1;
     return true;
   } catch {
@@ -310,8 +362,14 @@ function safeSetHidden(el, hidden, stats = null) {
   }
 }
 
-function hasDatasetKey(el, key) {
+function hasDatasetKey(el, key, cache = null) {
   if (!el || typeof el !== 'object') return false;
+  if (cache) {
+    const entry = cache.get(el);
+    if (entry && entry.dataset && key in entry.dataset) {
+      return entry.dataset[key] !== '';
+    }
+  }
   try {
     return Boolean(
       el.dataset &&
@@ -324,28 +382,50 @@ function hasDatasetKey(el, key) {
   }
 }
 
-function safeSetDataset(el, key, value, stats = null) {
+function safeSetDataset(el, key, value, stats = null, cache = null) {
   if (!el || typeof el !== 'object') return false;
+  const isClear = value === '' || value === null || value === undefined;
+  const next = isClear ? '' : String(value);
+  const entry = getDomElementCache(cache, el, stats);
+  if (entry && entry.dataset && entry.dataset[key] === next) {
+    if (stats) stats.domWritesElided += 1;
+    return false;
+  }
   try {
     if (el.dataset && typeof el.dataset === 'object') {
-      if (value === '' || value === null || value === undefined) {
+      if (isClear) {
         if (
           !Object.prototype.hasOwnProperty.call(el.dataset, key) ||
           el.dataset[key] === undefined
         ) {
+          if (entry) {
+            if (!entry.dataset) entry.dataset = Object.create(null);
+            entry.dataset[key] = '';
+          }
           if (stats) stats.domWritesElided += 1;
           return false;
         }
         delete el.dataset[key];
+        if (entry) {
+          if (!entry.dataset) entry.dataset = Object.create(null);
+          entry.dataset[key] = '';
+        }
         if (stats) stats.domWrites += 1;
         return true;
       }
-      const next = String(value);
-      if (el.dataset[key] === next) {
+      if ((!entry || !entry.dataset || !(key in entry.dataset)) && el.dataset[key] === next) {
+        if (entry) {
+          if (!entry.dataset) entry.dataset = Object.create(null);
+          entry.dataset[key] = next;
+        }
         if (stats) stats.domWritesElided += 1;
         return false;
       }
       el.dataset[key] = next;
+      if (entry) {
+        if (!entry.dataset) entry.dataset = Object.create(null);
+        entry.dataset[key] = next;
+      }
       if (stats) stats.domWrites += 1;
       return true;
     }
@@ -355,13 +435,22 @@ function safeSetDataset(el, key, value, stats = null) {
   return false;
 }
 
-function safeSetAttribute(el, name, value, stats = null) {
+function safeSetAttribute(el, name, value, stats = null, cache = null) {
   if (!el || typeof el !== 'object' || typeof el.setAttribute !== 'function') return false;
   const next = String(value);
-  if (typeof el.getAttribute === 'function') {
+  const entry = getDomElementCache(cache, el, stats);
+  if (entry && entry.attrs && entry.attrs[name] === next) {
+    if (stats) stats.domWritesElided += 1;
+    return false;
+  }
+  if ((!entry || !entry.attrs || !(name in entry.attrs)) && typeof el.getAttribute === 'function') {
     try {
       const current = el.getAttribute(name);
       if (current === next) {
+        if (entry) {
+          if (!entry.attrs) entry.attrs = Object.create(null);
+          entry.attrs[name] = next;
+        }
         if (stats) stats.domWritesElided += 1;
         return false;
       }
@@ -371,6 +460,10 @@ function safeSetAttribute(el, name, value, stats = null) {
   }
   try {
     el.setAttribute(name, next);
+    if (entry) {
+      if (!entry.attrs) entry.attrs = Object.create(null);
+      entry.attrs[name] = next;
+    }
     if (stats) stats.domWrites += 1;
     return true;
   } catch {
@@ -379,16 +472,23 @@ function safeSetAttribute(el, name, value, stats = null) {
   }
 }
 
-function safeSetStyleWidth(el, width, stats = null) {
+function safeSetStyleWidth(el, width, stats = null, cache = null) {
   if (!el || typeof el !== 'object') return false;
   const next = String(width);
+  const entry = getDomElementCache(cache, el, stats);
+  if (entry && entry.styleWidth === next) {
+    if (stats) stats.domWritesElided += 1;
+    return false;
+  }
   try {
     if (el.style && typeof el.style === 'object') {
-      if (el.style.width === next) {
+      if ((!entry || entry.styleWidth === DOM_CACHE_UNSET) && el.style.width === next) {
+        if (entry) entry.styleWidth = next;
         if (stats) stats.domWritesElided += 1;
         return false;
       }
       el.style.width = next;
+      if (entry) entry.styleWidth = next;
       if (stats) stats.domWrites += 1;
       return true;
     }
@@ -660,12 +760,22 @@ export class HudController {
     this._lastRenderTimestampMs = null;
     this._renderDirty = false;
     this._hiddenRenderDeferred = false;
+    this._diagnosticsRenderDeferred = false;
     this._renderCount = 0;
     this._throttledRenders = 0;
+    this._domWriteCache = new WeakMap();
+    this._diagTargetCache = null;
+    this._diagDisclosureToggleBinding = null;
     this._domWriteStats = {
       domWrites: 0,
       domWritesElided: 0,
     };
+    Object.defineProperty(this._domWriteStats, '_cache', {
+      value: this._domWriteCache,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
 
     const initialDisplayEls = isPlainObject(displayElements)
       ? displayElements
@@ -1071,11 +1181,12 @@ export class HudController {
 
   _syncBoundControlState() {
     const domStats = this._domWriteStats;
+    const domCache = this._domWriteCache;
     const recordBtn = this._boundElements.recordTraceBtn;
     if (recordBtn) {
       const recording = this._isRecording();
-      safeSetDataset(recordBtn, 'recording', recording ? 'true' : 'false', domStats);
-      safeSetAttribute(recordBtn, 'aria-pressed', recording ? 'true' : 'false', domStats);
+      safeSetDataset(recordBtn, 'recording', recording ? 'true' : 'false', domStats, domCache);
+      safeSetAttribute(recordBtn, 'aria-pressed', recording ? 'true' : 'false', domStats, domCache);
     }
 
     const profileSelect = this._boundElements.profileSelect;
@@ -2082,16 +2193,19 @@ export class HudController {
     if (this._destroyed) {
       return;
     }
-    const payload = {};
+    let payload = null;
     if (opts.includeFrames !== false && (this._liveFramesPresented > 0 || opts.forceFrames === true)) {
-      payload.framesPresented = this._liveFramesPresented;
-      payload.fps = this._liveFps;
+      payload = {
+        framesPresented: this._liveFramesPresented,
+        fps: this._liveFps,
+      };
     }
     const bootSummary = this._buildBootSummaryPayload(opts.forceBootSummary === true);
     if (bootSummary) {
+      if (!payload) payload = {};
       payload.bootSummary = bootSummary;
     }
-    if (Object.keys(payload).length > 0) {
+    if (payload !== null) {
       this._pushHudMetrics(payload);
     }
 
@@ -2122,15 +2236,16 @@ export class HudController {
       this._renderBootDiagnostics({ updateHudStatus: false });
       const bootSummary = this._buildBootSummaryPayload(false);
       if (bootSummary || appSync.telemetryChanged) {
-        const metricsPatch = {};
+        let metricsPatch = null;
         if (bootSummary) {
-          metricsPatch.bootSummary = bootSummary;
+          metricsPatch = { bootSummary };
         }
         if (appSync.telemetryChanged && this._liveFramesPresented > 0) {
+          if (!metricsPatch) metricsPatch = {};
           metricsPatch.framesPresented = this._liveFramesPresented;
           metricsPatch.fps = this._liveFps;
         }
-        if (Object.keys(metricsPatch).length > 0) {
+        if (metricsPatch !== null) {
           this._pushHudMetrics(metricsPatch);
         }
       }
@@ -3323,11 +3438,22 @@ export class HudController {
    * }} [elementMap]
    * @returns {() => void} Idempotent unbind function.
    */
+  _resetDomWriteCache() {
+    this._domWriteCache = new WeakMap();
+    if (this._domWriteStats) {
+      this._domWriteStats._cache = this._domWriteCache;
+    }
+  }
+
   bindDisplayElements(elementMap = {}) {
     if (elementMap !== undefined && (elementMap === null || typeof elementMap !== 'object')) {
       throw new TypeError('bindDisplayElements expects an object mapping display keys to elements');
     }
 
+    this._unbindDiagnosticsDisclosureToggle();
+    this._diagTargetCache = null;
+    this._resetDomWriteCache();
+    this._diagnosticsRenderDeferred = false;
     this._unmountDiagnosticsSection();
     this._displayElements = {};
     const map = elementMap || {};
@@ -3356,8 +3482,63 @@ export class HudController {
    * Detaches all bound display elements. Idempotent.
    */
   unbindDisplayElements() {
+    this._unbindDiagnosticsDisclosureToggle();
+    this._diagTargetCache = null;
+    this._resetDomWriteCache();
+    this._diagnosticsRenderDeferred = false;
     this._unmountDiagnosticsSection();
     this._displayElements = {};
+  }
+
+  _unbindDiagnosticsDisclosureToggle() {
+    const binding = this._diagDisclosureToggleBinding;
+    this._diagDisclosureToggleBinding = null;
+    if (!binding || !binding.el) {
+      return;
+    }
+    try {
+      if (typeof binding.el.removeEventListener === 'function') {
+        binding.el.removeEventListener('toggle', binding.handler);
+      }
+    } catch {
+      // Ignore teardown errors on lightweight mock elements.
+    }
+  }
+
+  _bindDiagnosticsDisclosureToggle(disclosureEl) {
+    if (!disclosureEl || typeof disclosureEl !== 'object') {
+      this._unbindDiagnosticsDisclosureToggle();
+      return;
+    }
+    if (
+      this._diagDisclosureToggleBinding &&
+      this._diagDisclosureToggleBinding.el === disclosureEl
+    ) {
+      return;
+    }
+    this._unbindDiagnosticsDisclosureToggle();
+    if (typeof disclosureEl.addEventListener !== 'function') {
+      return;
+    }
+    const handler = () => {
+      if (this._destroyed || !this._visible) {
+        return;
+      }
+      if (disclosureEl.open !== false && this._diagnosticsRenderDeferred) {
+        this._diagnosticsRenderDeferred = false;
+        this._renderBootDiagnostics({
+          updateHudStatus: false,
+          force: true,
+          skipStatusReturn: true,
+        });
+      }
+    };
+    try {
+      disclosureEl.addEventListener('toggle', handler);
+      this._diagDisclosureToggleBinding = { el: disclosureEl, handler };
+    } catch {
+      this._diagDisclosureToggleBinding = null;
+    }
   }
 
   _unmountDiagnosticsSection() {
@@ -3378,23 +3559,92 @@ export class HudController {
   _resolveDiagnosticsPanelTarget() {
     const els = this._displayElements;
     const explicit = els.diagnosticsPanelEl || els.diagnosticsContainerEl || null;
-    if (explicit) {
-      return { container: explicit, explicit: true };
-    }
     const rootEl = this._getHudRootElement();
-    if (rootEl && typeof rootEl.querySelector === 'function') {
+    const cached = this._diagTargetCache;
+    if (
+      cached &&
+      cached.rootEl === rootEl &&
+      cached.explicitContainer === explicit
+    ) {
+      return cached;
+    }
+
+    let container = null;
+    let disclosureEl = null;
+    let isExplicit = false;
+
+    if (explicit) {
+      container = explicit;
+      isExplicit = true;
+      if (
+        explicit.tagName &&
+        String(explicit.tagName).toUpperCase() === 'DETAILS'
+      ) {
+        disclosureEl = explicit;
+      } else if (
+        explicit.parentNode &&
+        typeof explicit.parentNode === 'object' &&
+        (explicit.parentNode.open !== undefined ||
+          (explicit.parentNode.tagName &&
+            String(explicit.parentNode.tagName).toUpperCase() === 'DETAILS'))
+      ) {
+        disclosureEl = explicit.parentNode;
+      }
+    } else if (rootEl && typeof rootEl.querySelector === 'function') {
       try {
+        const foundDisclosure = rootEl.querySelector('#hud-diagnostics-disclosure');
         const collapsibleContent =
           rootEl.querySelector('#hud-diagnostics-disclosure .astryx-collapsible-content') ||
-          rootEl.querySelector('#hud-diagnostics-disclosure');
+          foundDisclosure;
+        if (foundDisclosure && typeof foundDisclosure === 'object') {
+          disclosureEl = foundDisclosure;
+        } else if (
+          collapsibleContent &&
+          collapsibleContent.parentNode &&
+          typeof collapsibleContent.parentNode === 'object' &&
+          (collapsibleContent.parentNode.open !== undefined ||
+            (collapsibleContent.parentNode.tagName &&
+              String(collapsibleContent.parentNode.tagName).toUpperCase() === 'DETAILS'))
+        ) {
+          disclosureEl = collapsibleContent.parentNode;
+        }
         if (collapsibleContent && typeof collapsibleContent === 'object') {
-          return { container: collapsibleContent, explicit: false };
+          container = collapsibleContent;
         }
       } catch {
         // Ignore querySelector errors on synthetic mocks.
       }
     }
-    return { container: null, explicit: false };
+
+    this._bindDiagnosticsDisclosureToggle(disclosureEl);
+    const resolved = {
+      rootEl,
+      explicitContainer: explicit,
+      container,
+      disclosureEl,
+      explicit: isExplicit,
+    };
+    this._diagTargetCache = resolved;
+    return resolved;
+  }
+
+  _isDiagnosticsDrawerCollapsed(diagTarget) {
+    if (!diagTarget || !diagTarget.container) {
+      return false;
+    }
+    const disclosure = diagTarget.disclosureEl;
+    if (disclosure && (disclosure.open === false || disclosure.hidden === true)) {
+      return true;
+    }
+    const container = diagTarget.container;
+    if (container.hidden === true || container.open === false) {
+      return true;
+    }
+    const parent = container.parentNode;
+    if (parent && typeof parent === 'object' && (parent.open === false || parent.hidden === true)) {
+      return true;
+    }
+    return false;
   }
 
   _ensureDiagnosticsSection(container) {
@@ -4271,8 +4521,12 @@ export class HudController {
         this._hasIoTelemetry ||
         this._hasOpfsTelemetry;
       if (diagTarget.explicit || hasW289Data || this._mountedDiagnosticsSection) {
-        const mounted = this._ensureDiagnosticsSection(diagTarget.container);
-        if (mounted) {
+        if (this._isDiagnosticsDrawerCollapsed(diagTarget)) {
+          this._diagnosticsRenderDeferred = true;
+        } else {
+          this._diagnosticsRenderDeferred = false;
+          const mounted = this._ensureDiagnosticsSection(diagTarget.container);
+          if (mounted) {
           safeSetText(
             mounted.budgetValueEl,
             frameBudgetTelemetry.valueText || '--',
@@ -4468,6 +4722,7 @@ export class HudController {
           );
           safeSetTitle(diagTarget.container, diagSummaryText, domStats);
         }
+        }
       }
     }
 
@@ -4529,6 +4784,7 @@ export class HudController {
     } else if (rootEl.style && rootEl.style.display === 'none') {
       try {
         rootEl.style.display = '';
+        domStats.domWrites += 1;
       } catch {
         // Ignore style errors on frozen mocks.
       }
@@ -5205,9 +5461,16 @@ export class HudController {
     this.unbindToggleKey();
     this.unbindButtons();
     this.unbindDisplayElements();
+    this._unbindDiagnosticsDisclosureToggle();
+    this._diagTargetCache = null;
+    this._resetDomWriteCache();
+    this._fpsSamples.length = 0;
     this._hudRootEl = null;
     this._scriptedInputBadgeEl = null;
     this._renderDirty = false;
+    this._hiddenRenderDeferred = false;
+    this._diagnosticsRenderDeferred = false;
+    this._lastRenderTimestampMs = null;
     this._destroyed = true;
   }
 

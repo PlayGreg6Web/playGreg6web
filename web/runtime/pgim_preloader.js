@@ -71,6 +71,184 @@
   /** Default auto-stream threshold for plain URLs without `?streamShaders` (matches web/workers/wgpu_worker.js). */
   const DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES = 128 * 1024 * 1024;
 
+  // Exclusive immutable PGIM preload -> HTTPFS handoff channel (#2076).
+  // The WeakMap lives strictly inside this IIFE closure so NO external caller or public
+  // preloader wrapper can read, forge, or mutate a sealed ArrayBuffer before Worker transfer.
+  const DEFAULT_PGIM_HANDOFF_MAX_ENTRY_BYTES = 256 * 1024 * 1024;
+  const DEFAULT_PGIM_HANDOFF_MAX_TOTAL_BYTES = 256 * 1024 * 1024;
+  const DEFAULT_PGIM_HANDOFF_MAX_ENTRIES = 32;
+  const DEFAULT_PGIM_HANDOFF_TTL_MS = 60 * 1000;
+  const sealedPgimHandoffs = new WeakMap();
+
+  function defaultHandoffClock() {
+    if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+      return performance.now();
+    }
+    return Date.now();
+  }
+
+  function readHandoffClock(nowFn) {
+    try {
+      const v = typeof nowFn === 'function' ? nowFn() : defaultHandoffClock();
+      return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  function createPgimHandoffChannel(options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const maxEntryBytes =
+      typeof opts.maxEntryBytes === 'number' && Number.isFinite(opts.maxEntryBytes) && opts.maxEntryBytes >= 0
+        ? Math.floor(opts.maxEntryBytes)
+        : DEFAULT_PGIM_HANDOFF_MAX_ENTRY_BYTES;
+    const maxTotalBytes =
+      typeof opts.maxTotalBytes === 'number' && Number.isFinite(opts.maxTotalBytes) && opts.maxTotalBytes >= 0
+        ? Math.floor(opts.maxTotalBytes)
+        : Math.max(maxEntryBytes, DEFAULT_PGIM_HANDOFF_MAX_TOTAL_BYTES);
+    const maxEntries =
+      typeof opts.maxEntries === 'number' && Number.isInteger(opts.maxEntries) && opts.maxEntries >= 1
+        ? opts.maxEntries
+        : DEFAULT_PGIM_HANDOFF_MAX_ENTRIES;
+    const ttlMs =
+      typeof opts.ttlMs === 'number' && Number.isFinite(opts.ttlMs) && opts.ttlMs >= 0
+        ? Math.floor(opts.ttlMs)
+        : DEFAULT_PGIM_HANDOFF_TTL_MS;
+    const nowFn = typeof opts.nowFn === 'function' ? opts.nowFn : defaultHandoffClock;
+
+    const depositToken = Object.freeze({ kind: 'pgim-handoff-deposit' });
+    const vault = {
+      entries: new Map(),
+      totalBytes: 0,
+      maxEntryBytes,
+      maxTotalBytes,
+      maxEntries,
+      ttlMs,
+      nowFn,
+      createdAtMs: readHandoffClock(nowFn),
+      consumed: false,
+    };
+    sealedPgimHandoffs.set(depositToken, vault);
+
+    const discard = () => {
+      if (!vault.consumed) {
+        vault.consumed = true;
+      }
+      sealedPgimHandoffs.delete(depositToken);
+      for (const rec of vault.entries.values()) {
+        if (rec) rec.buffer = null;
+      }
+      vault.entries.clear();
+      vault.totalBytes = 0;
+    };
+
+    const claim = () => {
+      if (vault.consumed) {
+        return null;
+      }
+      vault.consumed = true;
+      sealedPgimHandoffs.delete(depositToken);
+      const nowMs = readHandoffClock(vault.nowFn);
+      const elapsed = nowMs - vault.createdAtMs;
+      if (vault.ttlMs > 0 && (!Number.isFinite(elapsed) || elapsed < 0 || elapsed > vault.ttlMs)) {
+        for (const rec of vault.entries.values()) {
+          if (rec) rec.buffer = null;
+        }
+        vault.entries.clear();
+        vault.totalBytes = 0;
+        return null;
+      }
+      const out = [];
+      for (const rec of vault.entries.values()) {
+        if (
+          rec &&
+          isTransferableArrayBuffer(rec.buffer) &&
+          !rec.buffer.detached &&
+          rec.buffer.byteLength > 0 &&
+          rec.buffer.byteLength === rec.size &&
+          rec.versionVerified === true
+        ) {
+          out.push(rec);
+        } else if (rec) {
+          rec.buffer = null;
+        }
+      }
+      vault.entries.clear();
+      vault.totalBytes = 0;
+      return out.length > 0 ? out : null;
+    };
+
+    const peekSummary = () => ({
+      consumed: vault.consumed,
+      entryCount: vault.entries.size,
+      totalBytes: vault.totalBytes,
+      urls: Array.from(vault.entries.keys()),
+    });
+
+    return Object.freeze({
+      depositToken,
+      claim,
+      discard,
+      peekSummary,
+    });
+  }
+
+  function sealPgimHandoffEntry(handoffToken, entry) {
+    if (!handoffToken || typeof handoffToken !== 'object') return false;
+    const vault = sealedPgimHandoffs.get(handoffToken);
+    if (!vault || vault.consumed) return false;
+    if (!entry || typeof entry !== 'object') return false;
+    if (entry.versionVerified !== true || entry.shared === true || entry.callerTargetBuffer === true) {
+      return false;
+    }
+    if (typeof entry.url !== 'string' || entry.url.length === 0) return false;
+    const bytes = entry.bytes;
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength <= 0) return false;
+    const buf = bytes.buffer;
+    if (
+      !isTransferableArrayBuffer(buf) ||
+      buf.detached ||
+      bytes.byteOffset !== 0 ||
+      bytes.byteLength !== buf.byteLength
+    ) {
+      return false;
+    }
+    const nowMs = readHandoffClock(vault.nowFn);
+    const elapsed = nowMs - vault.createdAtMs;
+    if (vault.ttlMs > 0 && (!Number.isFinite(elapsed) || elapsed < 0 || elapsed > vault.ttlMs)) {
+      return false;
+    }
+    const size = bytes.byteLength;
+    const prev = vault.entries.get(entry.url);
+    const prevSize = prev ? prev.size : 0;
+    if (!prev && vault.entries.size >= vault.maxEntries) {
+      return false;
+    }
+    if (size > vault.maxEntryBytes || vault.totalBytes - prevSize + size > vault.maxTotalBytes) {
+      return false;
+    }
+    if (prev) {
+      prev.buffer = null;
+      vault.totalBytes = Math.max(0, vault.totalBytes - prevSize);
+    }
+    vault.entries.set(entry.url, {
+      url: entry.url,
+      buffer: buf,
+      size,
+      etag: typeof entry.etag === 'string' && entry.etag.length > 0 ? entry.etag : null,
+      lastModified:
+        typeof entry.lastModified === 'string' && entry.lastModified.length > 0
+          ? entry.lastModified
+          : null,
+      versionVerified: true,
+      validatorStrength: entry.validatorStrength || null,
+      versionProvenance: entry.versionProvenance || null,
+      createdAtMs: nowMs,
+    });
+    vault.totalBytes += size;
+    return true;
+  }
+
   function resolveShaderPackPreloadPolicy({ streamShaders, streamThresholdBytes } = {}) {
     const validThreshold =
       typeof streamThresholdBytes === 'number' &&
@@ -3184,6 +3362,7 @@
       validateWithHead,
       expectedEtag = null,
       expectedBytes = null,
+      handoffToken = null,
     } = {}
   ) {
     if (typeof url !== 'string' || url.length === 0) throw new TypeError('PGIM url must be a non-empty string');
@@ -3210,6 +3389,7 @@
         opfsValidateWithHead: effectiveValidateWithHead,
         expectedEtag,
         expectedBytes,
+        handoffToken,
       });
       run.complete(result.totalBytes);
       const stats = run.snapshot();
@@ -3225,7 +3405,7 @@
           retryCount: stats.retryCount,
           abortedCount: stats.abortedCount,
         },
-        result.totalBytes,
+        result.handoffSealed ? 0 : result.totalBytes,
       );
     } catch (err) {
       this._finishTelemetryError(run, err, signal);
@@ -3945,6 +4125,7 @@
       opfsValidateWithHead = this.opfsValidateWithHead,
       expectedEtag = null,
       expectedBytes = null,
+      handoffToken = null,
     } = {}
   ) {
     if (typeof url !== 'string' || url.length === 0) throw new TypeError('PGIM url must be a non-empty string');
@@ -4096,13 +4277,30 @@
       });
     }
 
+    const handoffSealed =
+      handoffToken !== null &&
+      handoffToken !== undefined &&
+      sealPgimHandoffEntry(handoffToken, {
+        url,
+        bytes: loaded.bytes,
+        shared: Boolean(loaded.shared),
+        callerTargetBuffer: this.targetBuffer !== null,
+        etag: effectiveEtag,
+        lastModified: effectiveLastModified,
+        versionVerified,
+        validatorStrength,
+        versionProvenance,
+      });
+
     const durationMs = this._elapsedSince(started);
     if (emitComplete) {
       emit('complete', totalBytes, totalBytes, opfsCacheHit ? { opfsCacheHit: true } : null);
     }
     return {
-      bytes: loaded.bytes,
-      buffer: loaded.bytes.buffer,
+      url,
+      bytes: handoffSealed ? null : loaded.bytes,
+      buffer: handoffSealed ? null : loaded.bytes.buffer,
+      handoffSealed,
       header: layout.header,
       layout,
       shared: loaded.shared,
@@ -4156,6 +4354,9 @@
       );
       run.complete(result.totalBytes);
       const stats = run.snapshot();
+      const unsealedBytes = Array.isArray(result.modules)
+        ? result.modules.reduce((acc, m) => acc + (m && m.handoffSealed ? 0 : m.totalBytes || 0), 0)
+        : result.totalBytes;
       return this._trackResultBuffer(
         {
           ...result,
@@ -4168,7 +4369,7 @@
           retryCount: stats.retryCount,
           abortedCount: stats.abortedCount,
         },
-        result.totalBytes,
+        unsealedBytes,
       );
     } catch (err) {
       this._finishTelemetryError(run, err, opts && opts.signal);
@@ -4187,6 +4388,7 @@
       concurrency = this.concurrency,
       opfsValidateWithHead,
       validateWithHead,
+      handoffToken = null,
     } = opts || {};
 
     const effectiveValidateWithHead =
@@ -4519,6 +4721,7 @@
         telemetryRun,
         ownsTotalBytes: false,
         opfsValidateWithHead: effectiveValidateWithHead,
+        handoffToken,
         onProgress: (evt) => {
           if (typeof evt.loadedBytes === 'number' && evt.loadedBytes > moduleLoaded[i]) {
             moduleLoaded[i] = evt.loadedBytes;
@@ -4546,10 +4749,14 @@
         layout: modResult.layout,
         bytes: modResult.bytes,
         buffer: modResult.buffer,
+        handoffSealed: Boolean(modResult.handoffSealed),
         shared: modResult.shared,
         transport: modResult.transport,
         opfsCacheHit: modResult.opfsCacheHit,
         etag: modResult.etag,
+        versionVerified: Boolean(modResult.versionVerified),
+        validatorStrength: modResult.validatorStrength || null,
+        versionProvenance: modResult.versionProvenance || null,
         requests: modResult.requests,
         chunksFetched: modResult.chunksFetched,
         parallelMode: modResult.parallelMode,
@@ -4624,8 +4831,10 @@
     const result = await this.preloadGuestImage(url, options);
     return this._trackResultBuffer(
       {
+        url: result.url,
         header: result.header,
         buffer: result.buffer,
+        handoffSealed: Boolean(result.handoffSealed),
         bytesLoaded: result.bytesLoaded,
         totalBytes: result.totalBytes,
         durationMs: result.durationMs,
@@ -4650,7 +4859,7 @@
         retryCount: result.retryCount,
         abortedCount: result.abortedCount,
       },
-      result.totalBytes,
+      result.handoffSealed ? 0 : result.totalBytes,
     );
   }
 
@@ -4850,6 +5059,7 @@
     validateWithHead,
     streamShaders,
     streamThresholdBytes,
+    handoffToken = null,
   } = {}) {
     const hasProgramManifest = typeof programManifestUrl === 'string' && programManifestUrl.length > 0;
     const hasPgimUrl = typeof pgimUrl === 'string' && pgimUrl.length > 0;
@@ -4978,6 +5188,7 @@
                   chunkSize: transfer.chunkSize,
                   concurrency: transfer.concurrency,
                   opfsValidateWithHead: effectiveValidateWithHead,
+                  handoffToken,
                 },
                 run
               )
@@ -4993,6 +5204,7 @@
                 telemetryRun: run,
                 ownsTotalBytes: false,
                 opfsValidateWithHead: effectiveValidateWithHead,
+                handoffToken,
               })
         ),
         shaderPackTask,
@@ -5036,6 +5248,9 @@
             ...(allOpfsHits ? { opfsCacheHit: true } : {}),
           });
         }
+        const unsealedProgramBytes = Array.isArray(pgimResult.modules)
+          ? pgimResult.modules.reduce((acc, m) => acc + (m && m.handoffSealed ? 0 : m.totalBytes || 0), 0)
+          : pgimResult.bytesLoaded;
         return this._trackResultBuffer(
           {
             pgim: primary,
@@ -5043,6 +5258,7 @@
             pgimHeader: primary.header,
             pgimLayout: primary.layout,
             buffer: primary.buffer,
+            handoffSealed: Boolean(primary && primary.handoffSealed),
             header: primary.header,
             shared: primary.shared,
             opfsCacheHit: allOpfsHits,
@@ -5073,7 +5289,7 @@
             retryCount: stats.retryCount,
             abortedCount: stats.abortedCount,
           },
-          pgimResult.bytesLoaded + (shaderPackBytes ? shaderPackBytes.byteLength : 0),
+          unsealedProgramBytes + (shaderPackBytes ? shaderPackBytes.byteLength : 0),
         );
       }
 
@@ -5098,6 +5314,7 @@
           pgimHeader: image.header,
           pgimLayout: image.layout,
           buffer: image.buffer,
+          handoffSealed: Boolean(image.handoffSealed),
           header: image.header,
           shared: image.shared,
           opfsCacheHit: Boolean(image.opfsCacheHit),
@@ -5124,7 +5341,7 @@
           retryCount: stats.retryCount,
           abortedCount: stats.abortedCount,
         },
-        image.bytesLoaded + (shaderPackBytes ? shaderPackBytes.byteLength : 0),
+        (image.handoffSealed ? 0 : image.bytesLoaded) + (shaderPackBytes ? shaderPackBytes.byteLength : 0),
       );
     } catch (err) {
       this._finishTelemetryError(run, err, signal);
@@ -6448,6 +6665,10 @@
     DEFAULT_OPFS_CACHE_MODE,
     DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES,
     DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES,
+    DEFAULT_PGIM_HANDOFF_MAX_ENTRY_BYTES,
+    DEFAULT_PGIM_HANDOFF_MAX_TOTAL_BYTES,
+    DEFAULT_PGIM_HANDOFF_MAX_ENTRIES,
+    DEFAULT_PGIM_HANDOFF_TTL_MS,
     PROGRAM_MANIFEST_SCHEMA,
     PROGRAM_MANIFEST_SCHEMA_VERSION,
     PgimPreloadError,
@@ -6464,6 +6685,7 @@
     parseProgramManifest,
     parseBootManifest,
     preloadProgramModules,
+    createPgimHandoffChannel,
     collectTransferableBuffers,
     isDetachedArrayBuffer,
     releaseBootBundleBytes,

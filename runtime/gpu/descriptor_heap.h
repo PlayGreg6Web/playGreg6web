@@ -54,6 +54,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -343,7 +344,7 @@ struct ViewDescriptor {
     uint32_t resource_id = 0;
     uint32_t counter_resource_id = 0;
     uint64_t first_element_or_address = 0;  // buffer views: FirstElement; CBV: GPU VA
-    uint64_t counter_offset_in_bytes = 0;
+    uint64_t counter_offset_in_bytes = 0;  // CBV with resource_id != 0: offset of its relocated home
     uint32_t num_elements_or_size = 0;  // buffer views: NumElements; CBV: SizeInBytes
     uint32_t structure_byte_stride = 0;
     uint32_t component_mapping = 0;
@@ -970,6 +971,8 @@ public:
     uint64_t bound_parameter_mask() const noexcept { return bound_parameter_mask_; }
     bool has_heap_indexed() const noexcept { return has_heap_indexed_; }
     uint32_t unresolved_count() const noexcept { return unresolved_; }
+    // The unresolved entries, e.g. "b3 UAV space 0 u5 (no root slot); " (diagnostics; empty when none).
+    const std::string& unresolved_detail() const noexcept { return unresolved_detail_; }
     uint64_t signature_hash() const noexcept { return signature_hash_; }
     // Content hash of the join (signature hash + entries).
     uint64_t hash() const noexcept { return hash_; }
@@ -981,6 +984,7 @@ private:
     uint64_t parameter_mask_ = 0;
     uint64_t bound_parameter_mask_ = 0;
     uint32_t unresolved_ = 0;
+    std::string unresolved_detail_;
     uint64_t signature_hash_ = 0;
     uint64_t hash_ = 0;
     bool has_heap_indexed_ = false;
@@ -1237,8 +1241,15 @@ private:
     // Counts a miss under a new key (scratch_key_) against the key hashed `prev_hash` (has_prev false: none).
     void classify_new_key_miss(const RootSignature& signature, const BindGroupPlan& plan, bool has_prev,
                                uint64_t prev_hash);
+    bool update_last_hash_for_layout(uint64_t layout_key, uint64_t new_hash, uint64_t* prev_hash);
     MissReasons miss_reasons_;
-    std::unordered_map<uint64_t, uint64_t> last_hash_by_layout_;  // layout_key -> key hash of its last lookup
+    struct LayoutHashSlot {
+        uint64_t layout_key = 0;
+        uint64_t last_hash = 0;
+        bool occupied = false;
+    };
+    std::vector<LayoutHashSlot> last_hash_table_;  // flat open-addressed map: layout_key -> last lookup hash
+    size_t last_hash_size_ = 0;
     struct Slot {
         uint64_t hash = 0;
         std::unique_ptr<CachedBindGroup> entry;

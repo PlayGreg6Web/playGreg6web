@@ -16,7 +16,10 @@
 //
 // Flags are small: thread info + every thread's stack + module list, never indirectly referenced
 // memory (the guest's huge reserved address space made the writer crash and produce empty dumps)
-// and never full memory.
+// and never full memory. Guest memory (stacks, heap objects near the registers) is added
+// explicitly: set_memory_provider() fills a bounded range list into the request block (host
+// addresses), and the helper hands the committed readable parts of it to MiniDumpWriteDump's
+// MemoryCallback.
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -64,6 +67,18 @@ public:
         s.ready.store(true);
         return true;
     }
+
+    // Extra memory for the dump: called by the requesting thread (fault handler or watchdog; it must
+    // not allocate or block) before each dump request. Fills up to `max` HOST address ranges (page
+    // aligned) and returns the count. The helper keeps only the parts that are committed and
+    // readable, so a provider may over-approximate. nullptr removes it.
+    struct MemoryRange {
+        uint64_t base;
+        uint64_t size;
+    };
+    static constexpr size_t kMaxMemoryRanges = 1024;
+    using MemoryProvider = size_t (*)(MemoryRange* out, size_t max);
+    static void set_memory_provider(MemoryProvider provider) { state().provider.store(provider); }
 
     // Called from the faulting thread (handler context, or normal code with info == nullptr).
     // Blocks until the helper finished or timeout_ms elapsed. Returns true when a dump was
@@ -118,7 +133,8 @@ private:
         uint64_t user;       // user stream bytes in the requester
         uint64_t user_size;
         uint32_t ok;         // helper: 1 = done (dump non-empty when asked for)
-        uint32_t reserved;
+        uint32_t range_count;  // entries of `ranges` in use
+        MemoryRange ranges[kMaxMemoryRanges];  // extra memory of the requester (set_memory_provider)
         char reason[128];
         char path[MAX_PATH * 2];
     };
@@ -128,6 +144,7 @@ private:
         std::atomic<bool> failed{false};
         std::atomic<bool> dumped{false};
         std::atomic<bool> busy{false};
+        std::atomic<MemoryProvider> provider{nullptr};
         HANDLE mapping = nullptr, request = nullptr, done = nullptr, helper = nullptr;
         Shared* shared = nullptr;
     };
@@ -153,6 +170,11 @@ private:
         r.user = reinterpret_cast<uint64_t>(user);
         r.user_size = user != nullptr ? user_size : 0;
         r.ok = 0;
+        r.range_count = 0;
+        if (MemoryProvider provider = s.provider.load(); provider != nullptr && (what & kDoDump) != 0) {
+            const size_t n = provider(r.ranges, kMaxMemoryRanges);
+            r.range_count = static_cast<uint32_t>(n < kMaxMemoryRanges ? n : kMaxMemoryRanges);
+        }
         copy_text(r.reason, sizeof(r.reason), reason);
         copy_text(r.path, sizeof(r.path), path);
         ResetEvent(s.done);
@@ -327,6 +349,44 @@ private:
         std::fflush(stderr);
     }
 
+    // The committed, readable parts of the requester's ranges (VirtualQueryEx: the dumped process
+    // may be frozen or mid-fault, so nothing it owns is consulted), fed to the MemoryCallback.
+    struct Pieces {
+        std::vector<MemoryRange> list;
+        size_t next = 0;
+        uint64_t bytes = 0;
+    };
+
+    static void collect_pieces(HANDLE process, const Shared& r, Pieces& out) {
+        for (uint32_t i = 0; i < r.range_count && i < kMaxMemoryRanges; ++i) {
+            uint64_t base = r.ranges[i].base;
+            const uint64_t end = base + r.ranges[i].size;
+            while (base < end) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(static_cast<uintptr_t>(base)), &mbi, sizeof(mbi)) == 0) break;
+                const uint64_t region_end = reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
+                const bool readable = mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
+                if (readable) {
+                    const uint64_t piece_end = region_end < end ? region_end : end;
+                    out.list.push_back({base, piece_end - base});
+                    out.bytes += piece_end - base;
+                }
+                if (region_end <= base) break;
+                base = region_end;
+            }
+        }
+    }
+
+    static BOOL CALLBACK memory_callback(PVOID param, PMINIDUMP_CALLBACK_INPUT input, PMINIDUMP_CALLBACK_OUTPUT output) {
+        auto* pieces = static_cast<Pieces*>(param);
+        if (input->CallbackType != MemoryCallback) return TRUE;  // everything else: default behaviour
+        if (pieces->next >= pieces->list.size()) return FALSE;  // no more regions
+        const MemoryRange& piece = pieces->list[pieces->next++];
+        output->MemoryBase = piece.base;
+        output->MemorySize = static_cast<ULONG>(piece.size);
+        return TRUE;
+    }
+
     static bool write_dump(HANDLE process, DWORD pid, const Shared& r) {
         HMODULE dbg = LoadLibraryA("dbghelp.dll");
         using WriteFn = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, DWORD, void*, void*, void*);
@@ -358,9 +418,18 @@ private:
                 usi.UserStreamArray = &us;
             }
         }
+        Pieces pieces;
+        collect_pieces(process, r, pieces);
+        MINIDUMP_CALLBACK_INFORMATION callback{};
+        callback.CallbackRoutine = &memory_callback;
+        callback.CallbackParam = &pieces;
         const bool ok = fn(process, pid, file, kWithThreadInfo | kWithUnloadedModules, r.info != 0 ? &ex : nullptr,
-                           usi.UserStreamCount != 0 ? &usi : nullptr, nullptr) != FALSE;
+                           usi.UserStreamCount != 0 ? &usi : nullptr, pieces.list.empty() ? nullptr : &callback) != FALSE;
         if (!ok) std::fprintf(stderr, "[minidump] MiniDumpWriteDump failed: 0x%08lx\n", GetLastError());
+        else if (!pieces.list.empty()) {
+            std::fprintf(stderr, "[minidump] guest memory: %zu region(s), %llu KiB\n", pieces.list.size(),
+                         static_cast<unsigned long long>(pieces.bytes >> 10));
+        }
         LARGE_INTEGER size{};
         const bool nonempty = GetFileSizeEx(file, &size) && size.QuadPart > 0;
         CloseHandle(file);

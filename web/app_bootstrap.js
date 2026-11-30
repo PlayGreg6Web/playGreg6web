@@ -374,6 +374,7 @@ export function bootstrapPlayGta6App(options = {}) {
     activeSmokeRunner: null,
     activeWasmHandle: null,
     activeWasmWorker: null,
+    pendingPgimHandoff: null,
     canvasTransferredToOffscreen: false,
     transferredOffscreenCanvas: null,
     viewportWidth: initialViewport.width,
@@ -644,6 +645,18 @@ export function bootstrapPlayGta6App(options = {}) {
     }
     if (typeof actions.ingestLoaderTelemetry === 'function') {
       actions.ingestLoaderTelemetry(payload, { notify: false, parseLabel: false });
+    }
+  }
+
+  function clearPendingPgimHandoff() {
+    const pending = state.pendingPgimHandoff;
+    state.pendingPgimHandoff = null;
+    if (Array.isArray(pending)) {
+      for (let i = 0; i < pending.length; i += 1) {
+        if (pending[i] && typeof pending[i] === 'object') {
+          pending[i].buffer = null;
+        }
+      }
     }
   }
 
@@ -1961,6 +1974,15 @@ export function bootstrapPlayGta6App(options = {}) {
       ...(options.onPhaseChange !== undefined ? { onPhaseChange: options.onPhaseChange } : {}),
       ...(options.onFirstPresent !== undefined ? { onFirstPresent: options.onFirstPresent } : {}),
       ...(options.onStageStall !== undefined ? { onStageStall: options.onStageStall } : {}),
+      pgimHandoff:
+        options.pgimHandoff !== undefined
+          ? options.pgimHandoff !== false
+          : bootOrchestratorOptions.pgimHandoff !== undefined
+            ? bootOrchestratorOptions.pgimHandoff !== false
+            : true,
+      ...(options.pgimHandoffOptions !== undefined
+        ? { pgimHandoffOptions: options.pgimHandoffOptions }
+        : {}),
       fetchImpl,
       statusUrl,
       splashOverlay: splashAdapter,
@@ -1978,10 +2000,21 @@ export function bootstrapPlayGta6App(options = {}) {
         : {}),
       onLaunchRuntime: async (bootPayload) => {
         recordDiscoveredBootAssets(bootPayload);
-        lastBootSessionResult = await state.session.start(pendingStartOpts);
+        clearPendingPgimHandoff();
+        const claimed =
+          bootPayload && typeof bootPayload.claimPgimHandoff === 'function'
+            ? bootPayload.claimPgimHandoff()
+            : null;
+        state.pendingPgimHandoff = Array.isArray(claimed) && claimed.length > 0 ? claimed : null;
+        try {
+          lastBootSessionResult = await state.session.start(pendingStartOpts);
+        } finally {
+          clearPendingPgimHandoff();
+        }
       },
       onFallbackSmokeDemo: async (bootPayload) => {
         recordDiscoveredBootAssets(bootPayload);
+        clearPendingPgimHandoff();
         const fallbackOpts =
           pendingStartOpts && typeof pendingStartOpts === 'object'
             ? { preferSmoke: true, ...pendingStartOpts }
@@ -2253,6 +2286,7 @@ export function bootstrapPlayGta6App(options = {}) {
 
   async function stop() {
     stopActiveInputScript();
+    clearPendingPgimHandoff();
     audioLifecycleCtrl.stopGamepadAudioUnlockPoll();
     state.firstPresentNotified = false;
     state.firstVisibleFrameNotified = false;
@@ -2299,6 +2333,7 @@ export function bootstrapPlayGta6App(options = {}) {
       displayPerfCtrl.detachResizeListeners();
       audioLifecycleCtrl.destroy();
       stopActiveInputScript();
+      clearPendingPgimHandoff();
 
       try {
         await state.session.stop();

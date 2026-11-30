@@ -4,6 +4,109 @@
 // Opcode mnemonic lookup tables (AMD RDNA2 / GFX10.3 ISA)
 // ---------------------------------------------------------------------------
 
+/// Zero-allocation SOPP metadata: `(is_branch, is_conditional_branch)`.
+#[inline]
+pub(super) const fn sopp_meta(op: u8) -> (bool, bool) {
+    match op {
+        0x02 => (true, false),
+        0x04..=0x09 | 0x17..=0x1A => (true, true),
+        _ => (false, false),
+    }
+}
+
+/// Zero-allocation SOP1 64-bit destination check.
+#[inline]
+pub(super) const fn sop1_is_64_dst(op: u8) -> bool {
+    matches!(
+        op,
+        0x04 | 0x06
+            | 0x08
+            | 0x0A
+            | 0x0C
+            | 0x1C
+            | 0x1E
+            | 0x1F
+            | 0x21
+            | 0x24..=0x2B
+            | 0x2D
+            | 0x2F
+            | 0x31
+            | 0x37..=0x3B
+    )
+}
+
+/// Zero-allocation SOP2 64-bit destination check.
+#[inline]
+pub(super) const fn sop2_is_64_dst(op: u8) -> bool {
+    matches!(
+        op,
+        0x0B | 0x0F
+            | 0x11
+            | 0x13
+            | 0x15
+            | 0x17
+            | 0x19
+            | 0x1B
+            | 0x1D
+            | 0x1F
+            | 0x21
+            | 0x23
+            | 0x25
+            | 0x29
+            | 0x2A
+    )
+}
+
+/// Zero-allocation SMEM metadata: `(sdata_reg_count, is_buffer)`.
+#[inline]
+pub(super) const fn smem_meta(op: u8) -> (u8, bool) {
+    match op {
+        0x00 | 0x28 => (1, false),
+        0x01 | 0x24 | 0x25 => (2, false),
+        0x02 => (4, false),
+        0x03 => (8, false),
+        0x04 => (16, false),
+        0x08 => (1, true),
+        0x09 => (2, true),
+        0x0A => (4, true),
+        0x0B => (8, true),
+        0x0C => (16, true),
+        0x20 | 0x21 | 0x26 => (0, false),
+        0x27 => (0, true),
+        _ => (1, false),
+    }
+}
+
+/// Zero-allocation VOP3 metadata: `(num_srcs, is_vop3b)`.
+#[inline]
+pub(super) const fn vop3_meta(op: u16) -> (u8, bool) {
+    match op {
+        0x000..=0x0FF => (2, false),
+        0x100..=0x13F => {
+            let v2_op = (op - 0x100) as u8;
+            let srcs = if matches!(v2_op, 0x00 | 0x01) || vop2_is_co_ci(v2_op) {
+                3
+            } else {
+                2
+            };
+            (srcs, vop2_is_co_ci(v2_op))
+        }
+        0x169 | 0x16A | 0x16C => (2, false),
+        0x16D | 0x16E | 0x170 | 0x171 => (3, true),
+        0x180..=0x1FF => (1, false),
+        0x2FF..=0x301 => (2, false),
+        0x30F | 0x310 | 0x319 => (2, true),
+        0x342 | 0x360 | 0x361 | 0x364..=0x368 => (2, false),
+        _ => (3, false),
+    }
+}
+
+/// Zero-allocation MIMG sampler usage check.
+#[inline]
+pub(super) const fn mimg_uses_sampler(op: u8) -> bool {
+    matches!(op, 0x20..=0x6F)
+}
+
 pub(super) fn sopp_mnemonic(op: u8) -> (String, bool, bool) {
     // Returns (mnemonic, is_branch, is_conditional_branch)
     match op {
@@ -361,39 +464,48 @@ pub(super) fn vopc_mnemonic(op: u8) -> String {
     ];
     const INT_CC: [&str; 8] = ["f", "lt", "eq", "le", "gt", "ne", "ge", "t"];
 
+    #[inline]
+    fn build(prefix: &str, cc: &str, suffix: &str) -> String {
+        let mut s = String::with_capacity(prefix.len() + cc.len() + suffix.len());
+        s.push_str(prefix);
+        s.push_str(cc);
+        s.push_str(suffix);
+        s
+    }
+
     match op {
-        0x00..=0x0F => format!("v_cmp_{}_f32", FLOAT_CC[(op & 0xF) as usize]),
-        0x10..=0x1F => format!("v_cmpx_{}_f32", FLOAT_CC[(op & 0xF) as usize]),
-        0x20..=0x2F => format!("v_cmp_{}_f64", FLOAT_CC[(op & 0xF) as usize]),
-        0x30..=0x3F => format!("v_cmpx_{}_f64", FLOAT_CC[(op & 0xF) as usize]),
-        0x40..=0x4F => format!("v_cmp_{}_f16", FLOAT_CC[(op & 0xF) as usize]),
-        0x50..=0x5F => format!("v_cmpx_{}_f16", FLOAT_CC[(op & 0xF) as usize]),
-        0x60..=0x67 => format!("v_cmp_{}_i16", INT_CC[(op & 0x7) as usize]),
-        0x68..=0x6F => format!("v_cmp_{}_u16", INT_CC[(op & 0x7) as usize]),
-        0x70..=0x77 => format!("v_cmpx_{}_i16", INT_CC[(op & 0x7) as usize]),
-        0x78..=0x7F => format!("v_cmpx_{}_u16", INT_CC[(op & 0x7) as usize]),
-        0x80..=0x87 => format!("v_cmp_{}_i32", INT_CC[(op & 0x7) as usize]),
+        0x00..=0x0F => build("v_cmp_", FLOAT_CC[(op & 0xF) as usize], "_f32"),
+        0x10..=0x1F => build("v_cmpx_", FLOAT_CC[(op & 0xF) as usize], "_f32"),
+        0x20..=0x2F => build("v_cmp_", FLOAT_CC[(op & 0xF) as usize], "_f64"),
+        0x30..=0x3F => build("v_cmpx_", FLOAT_CC[(op & 0xF) as usize], "_f64"),
+        0x40..=0x4F => build("v_cmp_", FLOAT_CC[(op & 0xF) as usize], "_f16"),
+        0x50..=0x5F => build("v_cmpx_", FLOAT_CC[(op & 0xF) as usize], "_f16"),
+        0x60..=0x67 => build("v_cmp_", INT_CC[(op & 0x7) as usize], "_i16"),
+        0x68..=0x6F => build("v_cmp_", INT_CC[(op & 0x7) as usize], "_u16"),
+        0x70..=0x77 => build("v_cmpx_", INT_CC[(op & 0x7) as usize], "_i16"),
+        0x78..=0x7F => build("v_cmpx_", INT_CC[(op & 0x7) as usize], "_u16"),
+        0x80..=0x87 => build("v_cmp_", INT_CC[(op & 0x7) as usize], "_i32"),
         0x88 => "v_cmp_class_f32".to_string(),
-        0x89..=0x8E => format!("v_cmp_{}_i16", INT_CC[(op & 0x7) as usize]),
+        0x89..=0x8E => build("v_cmp_", INT_CC[(op & 0x7) as usize], "_i16"),
         0x8F => "v_cmp_class_f16".to_string(),
-        0x90..=0x97 => format!("v_cmpx_{}_i32", INT_CC[(op & 0x7) as usize]),
+        0x90..=0x97 => build("v_cmpx_", INT_CC[(op & 0x7) as usize], "_i32"),
         0x98 => "v_cmpx_class_f32".to_string(),
-        0x99..=0x9E => format!("v_cmpx_{}_i16", INT_CC[(op & 0x7) as usize]),
+        0x99..=0x9E => build("v_cmpx_", INT_CC[(op & 0x7) as usize], "_i16"),
         0x9F => "v_cmpx_class_f16".to_string(),
-        0xA0..=0xA7 => format!("v_cmp_{}_i64", INT_CC[(op & 0x7) as usize]),
+        0xA0..=0xA7 => build("v_cmp_", INT_CC[(op & 0x7) as usize], "_i64"),
         0xA8 => "v_cmp_class_f64".to_string(),
-        0xA9..=0xAE => format!("v_cmp_{}_u16", INT_CC[(op & 0x7) as usize]),
-        0xB0..=0xB7 => format!("v_cmpx_{}_i64", INT_CC[(op & 0x7) as usize]),
+        0xA9..=0xAE => build("v_cmp_", INT_CC[(op & 0x7) as usize], "_u16"),
+        0xB0..=0xB7 => build("v_cmpx_", INT_CC[(op & 0x7) as usize], "_i64"),
         0xB8 => "v_cmpx_class_f64".to_string(),
-        0xB9..=0xBE => format!("v_cmpx_{}_u16", INT_CC[(op & 0x7) as usize]),
-        0xC0..=0xC7 => format!("v_cmp_{}_u32", INT_CC[(op & 0x7) as usize]),
-        0xC8..=0xCF => format!("v_cmp_{}_f16", FLOAT_CC[(op & 0x7) as usize]),
-        0xD0..=0xD7 => format!("v_cmpx_{}_u32", INT_CC[(op & 0x7) as usize]),
-        0xD8..=0xDF => format!("v_cmpx_{}_f16", FLOAT_CC[(op & 0x7) as usize]),
-        0xE0..=0xE7 => format!("v_cmp_{}_u64", INT_CC[(op & 0x7) as usize]),
-        0xE8..=0xEF => format!("v_cmp_{}_f16", FLOAT_CC[8 + (op & 0x7) as usize]),
-        0xF0..=0xF7 => format!("v_cmpx_{}_u64", INT_CC[(op & 0x7) as usize]),
-        0xF8..=0xFF => format!("v_cmpx_{}_f16", FLOAT_CC[8 + (op & 0x7) as usize]),
+        0xB9..=0xBE => build("v_cmpx_", INT_CC[(op & 0x7) as usize], "_u16"),
+        0xC0..=0xC7 => build("v_cmp_", INT_CC[(op & 0x7) as usize], "_u32"),
+        0xC8..=0xCF => build("v_cmp_", FLOAT_CC[(op & 0x7) as usize], "_f16"),
+        0xD0..=0xD7 => build("v_cmpx_", INT_CC[(op & 0x7) as usize], "_u32"),
+        0xD8..=0xDF => build("v_cmpx_", FLOAT_CC[(op & 0x7) as usize], "_f16"),
+        0xE0..=0xE7 => build("v_cmp_", INT_CC[(op & 0x7) as usize], "_u64"),
+        0xE8..=0xEF => build("v_cmp_", FLOAT_CC[8 + (op & 0x7) as usize], "_f16"),
+        0xF0..=0xF7 => build("v_cmpx_", INT_CC[(op & 0x7) as usize], "_u64"),
+        0xF8..=0xFF => build("v_cmpx_", FLOAT_CC[8 + (op & 0x7) as usize], "_f16"),
         other => format!("vopc_op_{other:#04x}"),
     }
 }
@@ -864,7 +976,11 @@ pub(super) fn flat_mnemonic(seg: u8, op: u8) -> String {
         0x60 => "atomic_fmax_x2",
         other => return format!("{prefix}_op_{other:#04x}"),
     };
-    format!("{prefix}_{suffix}")
+    let mut out = String::with_capacity(prefix.len() + 1 + suffix.len());
+    out.push_str(prefix);
+    out.push('_');
+    out.push_str(suffix);
+    out
 }
 
 pub(super) fn ds_mnemonic(op: u8) -> String {

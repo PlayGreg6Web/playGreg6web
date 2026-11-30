@@ -18,7 +18,7 @@
 //! 3. Post-lowering Naga IR dead/unreferenced binding pruning and duplicate binding deduplication
 //!    with full `Handle<GlobalVariable>` remapping across entry points and helper functions.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 
 use naga::{
@@ -434,6 +434,7 @@ impl PackBindingLimitSummary {
 
     /// Render a strictly sanitized deterministic JSON object (no paths, no raw bytes).
     pub fn write_json(&self, out: &mut String, indent: &str) {
+        out.reserve(512);
         let _ = writeln!(out, "{{");
         let _ = writeln!(
             out,
@@ -512,6 +513,7 @@ impl PackBindingLimitSummary {
 
     /// Append strictly sanitized plain-text binding-limit diagnostics to `out`.
     pub fn write_text(&self, out: &mut String) {
+        out.reserve(160);
         let _ = writeln!(
             out,
             "  d3d12_limits_ok:   {} (over: {}, ub: {}, sb: {}, st: {}, tex: {}, smp: {})",
@@ -568,13 +570,125 @@ pub const fn canonicalize_lane_indexed_heap(mut h: LaneIndexedHeapSource) -> Lan
     h
 }
 
-fn canonicalize_cbv_ref(cbv: CbvRefSource, known_table_sgprs: &BTreeSet<u32>) -> CbvRefSource {
+/// Fast bitset for user-data SGPRs proven to hold descriptor-table pointers.
+/// SGPRs `0..64` (all RDNA2 user SGPRs) are tracked in a stack `u64` with zero heap allocations.
+#[derive(Default)]
+struct KnownTableSgprs {
+    low_mask: u64,
+    high: Vec<u32>,
+}
+
+impl KnownTableSgprs {
+    #[inline]
+    fn insert_sgpr(&mut self, sgpr: u32) {
+        if sgpr < 64 {
+            self.low_mask |= 1u64 << sgpr;
+        } else if !self.high.contains(&sgpr) {
+            self.high.push(sgpr);
+        }
+    }
+
+    #[inline]
+    fn insert_source(&mut self, src: WgslBindingSource) {
+        match src {
+            WgslBindingSource::Table { user_sgpr, .. } => self.insert_sgpr(user_sgpr),
+            WgslBindingSource::CbvIndexedResourceHeap(h)
+            | WgslBindingSource::CbvIndexedSamplerHeap(h) => {
+                if let CbvRefSource::Table { user_sgpr, .. } = h.cbv {
+                    self.insert_sgpr(user_sgpr);
+                }
+            }
+            WgslBindingSource::LaneIndexedResourceHeap(h)
+            | WgslBindingSource::LaneIndexedSamplerHeap(h) => {
+                if let Some(wb) = h.window_base
+                    && let CbvRefSource::Table { user_sgpr, .. } = wb.cbv
+                {
+                    self.insert_sgpr(user_sgpr);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn from_bindings(bindings: &[WgslBindingInfo]) -> Self {
+        let mut set = Self::default();
+        for b in bindings {
+            if let Some(src) = b.source {
+                set.insert_source(src);
+            }
+        }
+        set
+    }
+
+    #[inline]
+    fn contains(&self, sgpr: u32) -> bool {
+        if sgpr < 64 {
+            (self.low_mask & (1u64 << sgpr)) != 0
+        } else {
+            self.high.contains(&sgpr)
+        }
+    }
+}
+
+#[inline]
+fn canonicalize_cbv_ref_with(cbv: CbvRefSource, is_table_sgpr: &impl Fn(u32) -> bool) -> CbvRefSource {
     match cbv {
-        CbvRefSource::RootDescriptor { user_sgpr } if known_table_sgprs.contains(&user_sgpr) => {
+        CbvRefSource::RootDescriptor { user_sgpr } if is_table_sgpr(user_sgpr) => {
             CbvRefSource::Table {
                 user_sgpr,
                 table_byte_offset: 0,
             }
+        }
+        other => other,
+    }
+}
+
+#[inline]
+fn canonicalize_binding_source_with(
+    src: WgslBindingSource,
+    is_table_sgpr: &impl Fn(u32) -> bool,
+) -> WgslBindingSource {
+    match src {
+        WgslBindingSource::RootDescriptor {
+            user_sgpr,
+            table_byte_offset,
+        } => {
+            if is_table_sgpr(user_sgpr) {
+                WgslBindingSource::Table {
+                    user_sgpr,
+                    table_byte_offset: table_byte_offset.unwrap_or(0),
+                }
+            } else {
+                let norm_off = table_byte_offset.filter(|&off| off != 0);
+                WgslBindingSource::RootDescriptor {
+                    user_sgpr,
+                    table_byte_offset: norm_off,
+                }
+            }
+        }
+        WgslBindingSource::CbvIndexedResourceHeap(h) => {
+            let mut h = canonicalize_cbv_indexed_heap(h);
+            h.cbv = canonicalize_cbv_ref_with(h.cbv, is_table_sgpr);
+            WgslBindingSource::CbvIndexedResourceHeap(h)
+        }
+        WgslBindingSource::CbvIndexedSamplerHeap(h) => {
+            let mut h = canonicalize_cbv_indexed_heap(h);
+            h.cbv = canonicalize_cbv_ref_with(h.cbv, is_table_sgpr);
+            WgslBindingSource::CbvIndexedSamplerHeap(h)
+        }
+        WgslBindingSource::LaneIndexedResourceHeap(h) => {
+            let mut h = canonicalize_lane_indexed_heap(h);
+            if let Some(ref mut wb) = h.window_base {
+                wb.cbv = canonicalize_cbv_ref_with(wb.cbv, is_table_sgpr);
+            }
+            WgslBindingSource::LaneIndexedResourceHeap(h)
+        }
+        WgslBindingSource::LaneIndexedSamplerHeap(h) => {
+            let mut h = canonicalize_lane_indexed_heap(h);
+            if let Some(ref mut wb) = h.window_base {
+                wb.cbv = canonicalize_cbv_ref_with(wb.cbv, is_table_sgpr);
+            }
+            WgslBindingSource::LaneIndexedSamplerHeap(h)
         }
         other => other,
     }
@@ -594,50 +708,7 @@ pub fn canonicalize_binding_source(
     src: WgslBindingSource,
     known_table_sgprs: &BTreeSet<u32>,
 ) -> WgslBindingSource {
-    match src {
-        WgslBindingSource::RootDescriptor {
-            user_sgpr,
-            table_byte_offset,
-        } => {
-            if known_table_sgprs.contains(&user_sgpr) {
-                WgslBindingSource::Table {
-                    user_sgpr,
-                    table_byte_offset: table_byte_offset.unwrap_or(0),
-                }
-            } else {
-                let norm_off = table_byte_offset.filter(|&off| off != 0);
-                WgslBindingSource::RootDescriptor {
-                    user_sgpr,
-                    table_byte_offset: norm_off,
-                }
-            }
-        }
-        WgslBindingSource::CbvIndexedResourceHeap(h) => {
-            let mut h = canonicalize_cbv_indexed_heap(h);
-            h.cbv = canonicalize_cbv_ref(h.cbv, known_table_sgprs);
-            WgslBindingSource::CbvIndexedResourceHeap(h)
-        }
-        WgslBindingSource::CbvIndexedSamplerHeap(h) => {
-            let mut h = canonicalize_cbv_indexed_heap(h);
-            h.cbv = canonicalize_cbv_ref(h.cbv, known_table_sgprs);
-            WgslBindingSource::CbvIndexedSamplerHeap(h)
-        }
-        WgslBindingSource::LaneIndexedResourceHeap(h) => {
-            let mut h = canonicalize_lane_indexed_heap(h);
-            if let Some(ref mut wb) = h.window_base {
-                wb.cbv = canonicalize_cbv_ref(wb.cbv, known_table_sgprs);
-            }
-            WgslBindingSource::LaneIndexedResourceHeap(h)
-        }
-        WgslBindingSource::LaneIndexedSamplerHeap(h) => {
-            let mut h = canonicalize_lane_indexed_heap(h);
-            if let Some(ref mut wb) = h.window_base {
-                wb.cbv = canonicalize_cbv_ref(wb.cbv, known_table_sgprs);
-            }
-            WgslBindingSource::LaneIndexedSamplerHeap(h)
-        }
-        other => other,
-    }
+    canonicalize_binding_source_with(src, &|sgpr| known_table_sgprs.contains(&sgpr))
 }
 
 /// Record any user-data SGPR proven to hold a descriptor-table pointer in `src` (both top-level
@@ -680,23 +751,98 @@ pub fn collect_known_table_sgprs(bindings: &[WgslBindingInfo]) -> BTreeSet<u32> 
 // Naga IR reachability, dead-binding pruning & duplicate-binding folding
 // ---------------------------------------------------------------------------
 
+#[inline]
+const fn pack_slot(group: u32, binding: u32) -> u64 {
+    ((group as u64) << 32) | (binding as u64)
+}
+
+/// Fast `(group, binding) -> index` lookup over a `WgslBindingInfo` slice with last-wins semantics.
+/// Zero allocations when `bindings` is already in strictly ascending `(group, binding)` order.
+enum SlotIndex<'a> {
+    SortedRef(&'a [WgslBindingInfo]),
+    Indexed(Vec<(u64, usize)>),
+}
+
+impl<'a> SlotIndex<'a> {
+    fn new(bindings: &'a [WgslBindingInfo]) -> Self {
+        let mut strictly_sorted = true;
+        let mut prev = 0u64;
+        for (i, b) in bindings.iter().enumerate() {
+            let key = pack_slot(b.group, b.binding);
+            if i > 0 && key <= prev {
+                strictly_sorted = false;
+                break;
+            }
+            prev = key;
+        }
+        if strictly_sorted {
+            return Self::SortedRef(bindings);
+        }
+        let mut pairs: Vec<(u64, usize)> = bindings
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (pack_slot(b.group, b.binding), i))
+            .collect();
+        // Stable sort preserves last-wins order for duplicate `(group, binding)` slots.
+        pairs.sort_by_key(|&(k, _)| k);
+        Self::Indexed(pairs)
+    }
+
+    #[inline]
+    fn get(&self, group: u32, binding: u32) -> Option<usize> {
+        let key = pack_slot(group, binding);
+        match self {
+            Self::SortedRef(bindings) => bindings
+                .binary_search_by_key(&key, |b| pack_slot(b.group, b.binding))
+                .ok(),
+            Self::Indexed(pairs) => {
+                let pos = pairs.partition_point(|&(k, _)| k <= key);
+                if pos > 0 && pairs[pos - 1].0 == key {
+                    Some(pairs[pos - 1].1)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GlobalAction {
+    Keep,
+    Prune,
+    Redirect(Handle<GlobalVariable>),
+}
+
+#[inline]
 fn mark_expr_globals(
     expr_handle: Handle<Expression>,
     func: &Function,
-    visited_exprs: &mut HashSet<Handle<Expression>>,
-    referenced_globals: &mut HashSet<Handle<GlobalVariable>>,
+    visited_exprs: &mut [bool],
+    referenced_globals: &mut [bool],
+    stack: &mut Vec<Handle<Expression>>,
 ) {
-    let mut stack = vec![expr_handle];
+    let root_idx = expr_handle.index();
+    if root_idx >= visited_exprs.len() || visited_exprs[root_idx] {
+        return;
+    }
+    stack.clear();
+    stack.push(expr_handle);
     while let Some(h) = stack.pop() {
-        if !visited_exprs.insert(h) {
+        let idx = h.index();
+        if idx >= visited_exprs.len() || visited_exprs[idx] {
             continue;
         }
-        let Some(expr) = func.expressions.try_get(h).ok() else {
+        visited_exprs[idx] = true;
+        let Ok(expr) = func.expressions.try_get(h) else {
             continue;
         };
         match expr {
             Expression::GlobalVariable(g) => {
-                referenced_globals.insert(*g);
+                let gi = g.index();
+                if gi < referenced_globals.len() {
+                    referenced_globals[gi] = true;
+                }
             }
             Expression::Access { base, index } => {
                 stack.push(*base);
@@ -807,6 +953,15 @@ fn mark_expr_globals(
                     stack.push(*a3);
                 }
             }
+            Expression::CooperativeLoad { data, .. } => {
+                stack.push(data.pointer);
+                stack.push(data.stride);
+            }
+            Expression::CooperativeMultiplyAdd { a, b, c } => {
+                stack.push(*a);
+                stack.push(*b);
+                stack.push(*c);
+            }
             Expression::Literal(_)
             | Expression::Constant(_)
             | Expression::Override(_)
@@ -818,254 +973,377 @@ fn mark_expr_globals(
             | Expression::WorkGroupUniformLoadResult { .. }
             | Expression::SubgroupBallotResult
             | Expression::SubgroupOperationResult { .. }
-            | Expression::RayQueryProceedResult
-            | Expression::CooperativeLoad { .. }
-            | Expression::CooperativeMultiplyAdd { .. } => {}
+            | Expression::RayQueryProceedResult => {}
         }
     }
 }
 
-fn mark_block_globals(
-    block: &Block,
-    func: &Function,
-    visited_exprs: &mut HashSet<Handle<Expression>>,
-    referenced_globals: &mut HashSet<Handle<GlobalVariable>>,
+fn mark_block_globals<'a>(
+    root_block: &'a Block,
+    func: &'a Function,
+    visited_exprs: &mut [bool],
+    referenced_globals: &mut [bool],
     called_functions: &mut Vec<Handle<Function>>,
+    expr_stack: &mut Vec<Handle<Expression>>,
+    block_stack: &mut Vec<&'a Block>,
 ) {
-    for stmt in block.iter() {
-        match stmt {
-            Statement::Emit(range) => {
-                for h in range.clone() {
-                    mark_expr_globals(h, func, visited_exprs, referenced_globals);
+    block_stack.clear();
+    let mut current = root_block;
+    loop {
+        for stmt in current.iter() {
+            match stmt {
+                Statement::Emit(range) => {
+                    for h in range.clone() {
+                        mark_expr_globals(h, func, visited_exprs, referenced_globals, expr_stack);
+                    }
                 }
-            }
-            Statement::Block(inner) => {
-                mark_block_globals(
-                    inner,
-                    func,
-                    visited_exprs,
-                    referenced_globals,
-                    called_functions,
-                );
-            }
-            Statement::If {
-                condition,
-                accept,
-                reject,
-            } => {
-                mark_expr_globals(*condition, func, visited_exprs, referenced_globals);
-                mark_block_globals(
+                Statement::Block(inner) => {
+                    if !inner.is_empty() {
+                        block_stack.push(inner);
+                    }
+                }
+                Statement::If {
+                    condition,
                     accept,
-                    func,
-                    visited_exprs,
-                    referenced_globals,
-                    called_functions,
-                );
-                mark_block_globals(
                     reject,
-                    func,
-                    visited_exprs,
-                    referenced_globals,
-                    called_functions,
-                );
-            }
-            Statement::Switch { selector, cases } => {
-                mark_expr_globals(*selector, func, visited_exprs, referenced_globals);
-                for case in cases {
-                    mark_block_globals(
-                        &case.body,
+                } => {
+                    mark_expr_globals(
+                        *condition,
                         func,
                         visited_exprs,
                         referenced_globals,
-                        called_functions,
+                        expr_stack,
+                    );
+                    if !reject.is_empty() {
+                        block_stack.push(reject);
+                    }
+                    if !accept.is_empty() {
+                        block_stack.push(accept);
+                    }
+                }
+                Statement::Switch { selector, cases } => {
+                    mark_expr_globals(
+                        *selector,
+                        func,
+                        visited_exprs,
+                        referenced_globals,
+                        expr_stack,
+                    );
+                    for case in cases.iter().rev() {
+                        if !case.body.is_empty() {
+                            block_stack.push(&case.body);
+                        }
+                    }
+                }
+                Statement::Loop {
+                    body,
+                    continuing,
+                    break_if,
+                } => {
+                    if let Some(cond) = break_if {
+                        mark_expr_globals(
+                            *cond,
+                            func,
+                            visited_exprs,
+                            referenced_globals,
+                            expr_stack,
+                        );
+                    }
+                    if !continuing.is_empty() {
+                        block_stack.push(continuing);
+                    }
+                    if !body.is_empty() {
+                        block_stack.push(body);
+                    }
+                }
+                Statement::Return { value } => {
+                    if let Some(v) = value {
+                        mark_expr_globals(*v, func, visited_exprs, referenced_globals, expr_stack);
+                    }
+                }
+                Statement::Store { pointer, value } => {
+                    mark_expr_globals(
+                        *pointer,
+                        func,
+                        visited_exprs,
+                        referenced_globals,
+                        expr_stack,
+                    );
+                    mark_expr_globals(*value, func, visited_exprs, referenced_globals, expr_stack);
+                }
+                Statement::ImageStore {
+                    image,
+                    coordinate,
+                    array_index,
+                    value,
+                } => {
+                    mark_expr_globals(*image, func, visited_exprs, referenced_globals, expr_stack);
+                    mark_expr_globals(
+                        *coordinate,
+                        func,
+                        visited_exprs,
+                        referenced_globals,
+                        expr_stack,
+                    );
+                    if let Some(a) = array_index {
+                        mark_expr_globals(*a, func, visited_exprs, referenced_globals, expr_stack);
+                    }
+                    mark_expr_globals(*value, func, visited_exprs, referenced_globals, expr_stack);
+                }
+                Statement::ImageAtomic {
+                    image,
+                    coordinate,
+                    array_index,
+                    value,
+                    ..
+                } => {
+                    mark_expr_globals(*image, func, visited_exprs, referenced_globals, expr_stack);
+                    mark_expr_globals(
+                        *coordinate,
+                        func,
+                        visited_exprs,
+                        referenced_globals,
+                        expr_stack,
+                    );
+                    if let Some(a) = array_index {
+                        mark_expr_globals(*a, func, visited_exprs, referenced_globals, expr_stack);
+                    }
+                    mark_expr_globals(*value, func, visited_exprs, referenced_globals, expr_stack);
+                }
+                Statement::Atomic {
+                    pointer,
+                    fun,
+                    value,
+                    ..
+                } => {
+                    mark_expr_globals(
+                        *pointer,
+                        func,
+                        visited_exprs,
+                        referenced_globals,
+                        expr_stack,
+                    );
+                    mark_expr_globals(*value, func, visited_exprs, referenced_globals, expr_stack);
+                    if let naga::AtomicFunction::Exchange {
+                        compare: Some(cmp),
+                    } = fun
+                    {
+                        mark_expr_globals(
+                            *cmp,
+                            func,
+                            visited_exprs,
+                            referenced_globals,
+                            expr_stack,
+                        );
+                    }
+                }
+                Statement::WorkGroupUniformLoad { pointer, .. } => {
+                    mark_expr_globals(
+                        *pointer,
+                        func,
+                        visited_exprs,
+                        referenced_globals,
+                        expr_stack,
                     );
                 }
-            }
-            Statement::Loop {
-                body,
-                continuing,
-                break_if,
-            } => {
-                mark_block_globals(
-                    body,
-                    func,
-                    visited_exprs,
-                    referenced_globals,
-                    called_functions,
-                );
-                mark_block_globals(
-                    continuing,
-                    func,
-                    visited_exprs,
-                    referenced_globals,
-                    called_functions,
-                );
-                if let Some(cond) = break_if {
-                    mark_expr_globals(*cond, func, visited_exprs, referenced_globals);
+                Statement::Call {
+                    function,
+                    arguments,
+                    ..
+                } => {
+                    called_functions.push(*function);
+                    for arg in arguments {
+                        mark_expr_globals(
+                            *arg,
+                            func,
+                            visited_exprs,
+                            referenced_globals,
+                            expr_stack,
+                        );
+                    }
                 }
-            }
-            Statement::Return { value } => {
-                if let Some(v) = value {
-                    mark_expr_globals(*v, func, visited_exprs, referenced_globals);
+                Statement::RayQuery { query, fun } => {
+                    mark_expr_globals(*query, func, visited_exprs, referenced_globals, expr_stack);
+                    match fun {
+                        naga::RayQueryFunction::Initialize {
+                            acceleration_structure,
+                            descriptor,
+                        } => {
+                            mark_expr_globals(
+                                *acceleration_structure,
+                                func,
+                                visited_exprs,
+                                referenced_globals,
+                                expr_stack,
+                            );
+                            mark_expr_globals(
+                                *descriptor,
+                                func,
+                                visited_exprs,
+                                referenced_globals,
+                                expr_stack,
+                            );
+                        }
+                        naga::RayQueryFunction::GenerateIntersection { hit_t } => {
+                            mark_expr_globals(
+                                *hit_t,
+                                func,
+                                visited_exprs,
+                                referenced_globals,
+                                expr_stack,
+                            );
+                        }
+                        naga::RayQueryFunction::Proceed { .. }
+                        | naga::RayQueryFunction::ConfirmIntersection
+                        | naga::RayQueryFunction::Terminate => {}
+                    }
                 }
-            }
-            Statement::Store { pointer, value } => {
-                mark_expr_globals(*pointer, func, visited_exprs, referenced_globals);
-                mark_expr_globals(*value, func, visited_exprs, referenced_globals);
-            }
-            Statement::ImageStore {
-                image,
-                coordinate,
-                array_index,
-                value,
-            } => {
-                mark_expr_globals(*image, func, visited_exprs, referenced_globals);
-                mark_expr_globals(*coordinate, func, visited_exprs, referenced_globals);
-                if let Some(a) = array_index {
-                    mark_expr_globals(*a, func, visited_exprs, referenced_globals);
+                Statement::SubgroupBallot { predicate, .. } => {
+                    if let Some(p) = predicate {
+                        mark_expr_globals(*p, func, visited_exprs, referenced_globals, expr_stack);
+                    }
                 }
-                mark_expr_globals(*value, func, visited_exprs, referenced_globals);
-            }
-            Statement::ImageAtomic {
-                image,
-                coordinate,
-                array_index,
-                value,
-                ..
-            } => {
-                mark_expr_globals(*image, func, visited_exprs, referenced_globals);
-                mark_expr_globals(*coordinate, func, visited_exprs, referenced_globals);
-                if let Some(a) = array_index {
-                    mark_expr_globals(*a, func, visited_exprs, referenced_globals);
+                Statement::SubgroupCollectiveOperation { argument, .. } => {
+                    mark_expr_globals(
+                        *argument,
+                        func,
+                        visited_exprs,
+                        referenced_globals,
+                        expr_stack,
+                    );
                 }
-                mark_expr_globals(*value, func, visited_exprs, referenced_globals);
-            }
-            Statement::Atomic {
-                pointer,
-                fun,
-                value,
-                ..
-            } => {
-                mark_expr_globals(*pointer, func, visited_exprs, referenced_globals);
-                mark_expr_globals(*value, func, visited_exprs, referenced_globals);
-                if let naga::AtomicFunction::Exchange {
-                    compare: Some(cmp),
-                } = fun
-                {
-                    mark_expr_globals(*cmp, func, visited_exprs, referenced_globals);
+                Statement::SubgroupGather { mode, argument, .. } => {
+                    mark_expr_globals(
+                        *argument,
+                        func,
+                        visited_exprs,
+                        referenced_globals,
+                        expr_stack,
+                    );
+                    match mode {
+                        naga::GatherMode::Broadcast(idx)
+                        | naga::GatherMode::Shuffle(idx)
+                        | naga::GatherMode::ShuffleDown(idx)
+                        | naga::GatherMode::ShuffleUp(idx)
+                        | naga::GatherMode::ShuffleXor(idx)
+                        | naga::GatherMode::QuadBroadcast(idx) => {
+                            mark_expr_globals(
+                                *idx,
+                                func,
+                                visited_exprs,
+                                referenced_globals,
+                                expr_stack,
+                            );
+                        }
+                        naga::GatherMode::BroadcastFirst | naga::GatherMode::QuadSwap(_) => {}
+                    }
                 }
-            }
-            Statement::WorkGroupUniformLoad { pointer, .. } => {
-                mark_expr_globals(*pointer, func, visited_exprs, referenced_globals);
-            }
-            Statement::Call {
-                function,
-                arguments,
-                ..
-            } => {
-                called_functions.push(*function);
-                for arg in arguments {
-                    mark_expr_globals(*arg, func, visited_exprs, referenced_globals);
+                Statement::CooperativeStore { target, data } => {
+                    mark_expr_globals(
+                        *target,
+                        func,
+                        visited_exprs,
+                        referenced_globals,
+                        expr_stack,
+                    );
+                    mark_expr_globals(
+                        data.pointer,
+                        func,
+                        visited_exprs,
+                        referenced_globals,
+                        expr_stack,
+                    );
+                    mark_expr_globals(
+                        data.stride,
+                        func,
+                        visited_exprs,
+                        referenced_globals,
+                        expr_stack,
+                    );
                 }
-            }
-            Statement::RayQuery { query, fun } => {
-                mark_expr_globals(*query, func, visited_exprs, referenced_globals);
-                if let naga::RayQueryFunction::Initialize {
+                Statement::RayPipelineFunction(naga::RayPipelineFunction::TraceRay {
                     acceleration_structure,
                     descriptor,
-                } = fun
-                {
+                    payload,
+                }) => {
                     mark_expr_globals(
                         *acceleration_structure,
                         func,
                         visited_exprs,
                         referenced_globals,
+                        expr_stack,
                     );
-                    mark_expr_globals(*descriptor, func, visited_exprs, referenced_globals);
+                    mark_expr_globals(
+                        *descriptor,
+                        func,
+                        visited_exprs,
+                        referenced_globals,
+                        expr_stack,
+                    );
+                    mark_expr_globals(
+                        *payload,
+                        func,
+                        visited_exprs,
+                        referenced_globals,
+                        expr_stack,
+                    );
                 }
+                Statement::Break
+                | Statement::Continue
+                | Statement::Kill
+                | Statement::ControlBarrier(_)
+                | Statement::MemoryBarrier(_) => {}
             }
-            Statement::SubgroupBallot { predicate, .. } => {
-                if let Some(p) = predicate {
-                    mark_expr_globals(*p, func, visited_exprs, referenced_globals);
-                }
-            }
-            Statement::SubgroupCollectiveOperation { argument, .. } => {
-                mark_expr_globals(*argument, func, visited_exprs, referenced_globals);
-            }
-            Statement::SubgroupGather {
-                mode, argument, ..
-            } => {
-                mark_expr_globals(*argument, func, visited_exprs, referenced_globals);
-                match mode {
-                    naga::GatherMode::Broadcast(idx)
-                    | naga::GatherMode::Shuffle(idx)
-                    | naga::GatherMode::ShuffleDown(idx)
-                    | naga::GatherMode::ShuffleUp(idx)
-                    | naga::GatherMode::ShuffleXor(idx)
-                    | naga::GatherMode::QuadBroadcast(idx) => {
-                        mark_expr_globals(*idx, func, visited_exprs, referenced_globals);
-                    }
-                    naga::GatherMode::BroadcastFirst | naga::GatherMode::QuadSwap(_) => {}
-                }
-            }
-            Statement::CooperativeStore { target, data } => {
-                mark_expr_globals(*target, func, visited_exprs, referenced_globals);
-                mark_expr_globals(data.pointer, func, visited_exprs, referenced_globals);
-                mark_expr_globals(data.stride, func, visited_exprs, referenced_globals);
-            }
-            Statement::RayPipelineFunction(naga::RayPipelineFunction::TraceRay {
-                acceleration_structure,
-                descriptor,
-                payload,
-            }) => {
-                mark_expr_globals(
-                    *acceleration_structure,
-                    func,
-                    visited_exprs,
-                    referenced_globals,
-                );
-                mark_expr_globals(*descriptor, func, visited_exprs, referenced_globals);
-                mark_expr_globals(*payload, func, visited_exprs, referenced_globals);
-            }
-            Statement::Break
-            | Statement::Continue
-            | Statement::Kill
-            | Statement::ControlBarrier(_)
-            | Statement::MemoryBarrier(_) => {}
         }
+        let Some(next) = block_stack.pop() else {
+            break;
+        };
+        current = next;
     }
 }
 
-/// Collect the exact set of [`GlobalVariable`] handles transitively referenced by all entry points
-/// and their reachable callee functions in `module`.
-pub fn collect_referenced_globals(module: &Module) -> HashSet<Handle<GlobalVariable>> {
-    let mut referenced = HashSet::new();
-    let mut visited_funcs: HashSet<Handle<Function>> = HashSet::new();
+fn collect_referenced_globals_bits(module: &Module) -> Vec<bool> {
+    let mut referenced = vec![false; module.global_variables.len()];
+    if referenced.is_empty() {
+        return referenced;
+    }
+    let mut visited_funcs = vec![false; module.functions.len()];
     let mut worklist: Vec<Handle<Function>> = Vec::new();
+    let mut visited_exprs: Vec<bool> = Vec::new();
+    let mut expr_stack: Vec<Handle<Expression>> = Vec::new();
+    let mut block_stack: Vec<&Block> = Vec::new();
 
     for ep in &module.entry_points {
-        let mut visited_exprs = HashSet::new();
+        visited_exprs.clear();
+        visited_exprs.resize(ep.function.expressions.len(), false);
         mark_block_globals(
             &ep.function.body,
             &ep.function,
             &mut visited_exprs,
             &mut referenced,
             &mut worklist,
+            &mut expr_stack,
+            &mut block_stack,
         );
     }
 
     while let Some(fh) = worklist.pop() {
-        if !visited_funcs.insert(fh) {
+        let fi = fh.index();
+        if fi >= visited_funcs.len() || visited_funcs[fi] {
             continue;
         }
+        visited_funcs[fi] = true;
         if let Ok(func) = module.functions.try_get(fh) {
-            let mut visited_exprs = HashSet::new();
+            visited_exprs.clear();
+            visited_exprs.resize(func.expressions.len(), false);
             mark_block_globals(
                 &func.body,
                 func,
                 &mut visited_exprs,
                 &mut referenced,
                 &mut worklist,
+                &mut expr_stack,
+                &mut block_stack,
             );
         }
     }
@@ -1073,48 +1351,49 @@ pub fn collect_referenced_globals(module: &Module) -> HashSet<Handle<GlobalVaria
     referenced
 }
 
-/// Rebuild `module.global_variables`, retaining only globals mapped to `Some(target_handle)` (or
+/// Collect the exact set of [`GlobalVariable`] handles transitively referenced by all entry points
+/// and their reachable callee functions in `module`.
+pub fn collect_referenced_globals(module: &Module) -> HashSet<Handle<GlobalVariable>> {
+    let bits = collect_referenced_globals_bits(module);
+    let count = bits.iter().filter(|&&b| b).count();
+    let mut referenced = HashSet::with_capacity(count);
+    for (h, _) in module.global_variables.iter() {
+        if bits[h.index()] {
+            referenced.insert(h);
+        }
+    }
+    referenced
+}
+
+/// Rebuild `module.global_variables`, retaining only globals marked [`GlobalAction::Keep`] (or
 /// redirecting aliases to another surviving handle) and remapping every
 /// `Expression::GlobalVariable` across all entry points and functions.
-fn rebuild_globals_with_remap(
-    module: &mut Module,
-    keep_or_redirect: &HashMap<Handle<GlobalVariable>, Option<Handle<GlobalVariable>>>,
-) {
+fn rebuild_globals_with_remap(module: &mut Module, actions: &[GlobalAction]) {
     let mut new_globals: Arena<GlobalVariable> = Arena::new();
-    let mut direct_map: HashMap<Handle<GlobalVariable>, Handle<GlobalVariable>> = HashMap::new();
+    let mut full_map: Vec<Option<Handle<GlobalVariable>>> = vec![None; actions.len()];
 
     // Pass 1: append every kept (non-redirected, non-removed) global variable.
     for (old_handle, var) in module.global_variables.iter() {
-        match keep_or_redirect.get(&old_handle) {
-            Some(Some(target)) if *target != old_handle => {
-                // Redirected to another surviving handle; resolved in Pass 2.
-            }
-            Some(None) => {
-                // Pruned.
-            }
-            _ => {
-                let new_h = new_globals.append(var.clone(), Span::UNDEFINED);
-                direct_map.insert(old_handle, new_h);
-            }
+        if matches!(actions[old_handle.index()], GlobalAction::Keep) {
+            let new_h = new_globals.append(var.clone(), Span::UNDEFINED);
+            full_map[old_handle.index()] = Some(new_h);
         }
     }
 
-    // Pass 2: build full old_handle -> new_handle map including aliases.
-    let mut full_map = direct_map.clone();
-    for (&old_handle, mapping) in keep_or_redirect {
-        if let Some(target) = mapping {
-            if let Some(&new_target) = direct_map.get(target) {
-                full_map.insert(old_handle, new_target);
-            }
+    // Pass 2: resolve redirected aliases into `full_map`.
+    for (idx, &action) in actions.iter().enumerate() {
+        if let GlobalAction::Redirect(target) = action {
+            full_map[idx] = full_map[target.index()];
         }
     }
 
     let remap_expr_arena = |exprs: &mut Arena<Expression>| {
         for (_, expr) in exprs.iter_mut() {
             if let Expression::GlobalVariable(ref mut h) = *expr {
-                if let Some(&mapped) = full_map.get(h) {
+                let idx = h.index();
+                if let Some(&Some(mapped)) = full_map.get(idx) {
                     *h = mapped;
-                } else if matches!(keep_or_redirect.get(h), Some(None)) {
+                } else if matches!(actions.get(idx), Some(GlobalAction::Prune)) {
                     // Replace unreferenced expressions pointing at a pruned global with a benign
                     // pre-emitted literal so `naga::valid::Validator` never sees a dangling handle.
                     *expr = Expression::Literal(naga::Literal::U32(0));
@@ -1136,12 +1415,18 @@ fn rebuild_globals_with_remap(
 
 /// Synchronize `bindings` to contain only `(group, binding)` pairs still declared in `module`.
 fn sync_bindings_with_module(module: &Module, bindings: &mut Vec<WgslBindingInfo>) {
-    let live_slots: BTreeSet<(u32, u32)> = module
-        .global_variables
-        .iter()
-        .filter_map(|(_, var)| var.binding.map(|rb| (rb.group, rb.binding)))
-        .collect();
-    bindings.retain(|b| live_slots.contains(&(b.group, b.binding)));
+    let mut live_slots: Vec<u64> = Vec::with_capacity(module.global_variables.len());
+    for (_, var) in module.global_variables.iter() {
+        if let Some(rb) = var.binding {
+            live_slots.push(pack_slot(rb.group, rb.binding));
+        }
+    }
+    if live_slots.len() <= 16 {
+        bindings.retain(|b| live_slots.contains(&pack_slot(b.group, b.binding)));
+    } else {
+        live_slots.sort_unstable();
+        bindings.retain(|b| live_slots.binary_search(&pack_slot(b.group, b.binding)).is_ok());
+    }
 }
 
 /// Prune unreferenced `@group/@binding` resource declarations from `module` and `bindings`.
@@ -1157,9 +1442,11 @@ pub fn prune_unused_module_bindings(
     bindings: &mut Vec<WgslBindingInfo>,
     preserve_slots: &BTreeSet<(u32, u32)>,
 ) -> usize {
-    let referenced = collect_referenced_globals(module);
-    let mut keep_or_redirect: HashMap<Handle<GlobalVariable>, Option<Handle<GlobalVariable>>> =
-        HashMap::new();
+    if module.global_variables.is_empty() {
+        return 0;
+    }
+    let referenced = collect_referenced_globals_bits(module);
+    let mut actions: Vec<GlobalAction> = Vec::new();
     let mut pruned = 0usize;
 
     for (h, var) in module.global_variables.iter() {
@@ -1169,14 +1456,17 @@ pub fn prune_unused_module_bindings(
         if rb.group == RUNTIME_OWNED_GROUP || preserve_slots.contains(&(rb.group, rb.binding)) {
             continue;
         }
-        if !referenced.contains(&h) {
-            keep_or_redirect.insert(h, None);
+        if !referenced[h.index()] {
+            if actions.is_empty() {
+                actions.resize(module.global_variables.len(), GlobalAction::Keep);
+            }
+            actions[h.index()] = GlobalAction::Prune;
             pruned += 1;
         }
     }
 
     if pruned > 0 {
-        rebuild_globals_with_remap(module, &keep_or_redirect);
+        rebuild_globals_with_remap(module, &actions);
         sync_bindings_with_module(module, bindings);
     }
     pruned
@@ -1192,7 +1482,7 @@ enum StorageElemKey {
 }
 
 /// Deduplication key for compatible bound [`GlobalVariable`] declarations in a [`naga::Module`].
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum ModuleDedupKey {
     Uniform {
         source: WgslBindingSource,
@@ -1244,6 +1534,16 @@ fn is_rdna2_cbv_vec4_u32_struct(module: &Module, ty: Handle<naga::Type>) -> Opti
     }
 }
 
+struct DedupEntry {
+    key: ModuleDedupKey,
+    slot: (u32, u32),
+    handle: Handle<GlobalVariable>,
+    b_idx: usize,
+    storage_access: StorageAccess,
+    ty: Handle<naga::Type>,
+    cbv_vec4_count: u32,
+}
+
 /// Deduplicate bound `@group/@binding` globals in `module` (and matching `bindings`) that refer
 /// to the exact same canonical [`WgslBindingSource`] and have compatible WGSL resource types.
 ///
@@ -1259,175 +1559,180 @@ pub fn deduplicate_module_bindings(
     module: &mut Module,
     bindings: &mut Vec<WgslBindingInfo>,
 ) -> usize {
-    let known_table_sgprs = collect_known_table_sgprs(bindings);
-    let mut binding_idx_by_slot: HashMap<(u32, u32), usize> = HashMap::new();
-    for (idx, b) in bindings.iter().enumerate() {
-        binding_idx_by_slot.insert((b.group, b.binding), idx);
+    if bindings.len() < 2 || module.global_variables.len() < 2 {
+        return 0;
     }
 
-    // Canonicalize order by ascending `(group, binding)` so primary selection is deterministic.
-    let mut bound_globals: Vec<((u32, u32), Handle<GlobalVariable>)> = module
-        .global_variables
-        .iter()
-        .filter_map(|(h, var)| {
-            let rb = var.binding?;
+    let known_table_sgprs = KnownTableSgprs::from_bindings(bindings);
+    let mut entries: Vec<DedupEntry> = Vec::with_capacity(module.global_variables.len());
+    {
+        let slot_index = SlotIndex::new(bindings);
+        for (handle, var) in module.global_variables.iter() {
+            let Some(rb) = var.binding else {
+                continue;
+            };
             if rb.group == RUNTIME_OWNED_GROUP {
-                return None;
+                continue;
             }
-            Some(((rb.group, rb.binding), h))
-        })
-        .collect();
-    bound_globals.sort_by_key(|&(slot, _)| slot);
-
-    let mut primary_by_key: BTreeMap<ModuleDedupKey, (Handle<GlobalVariable>, usize)> =
-        BTreeMap::new();
-    let mut keep_or_redirect: HashMap<Handle<GlobalVariable>, Option<Handle<GlobalVariable>>> =
-        HashMap::new();
-    let mut upgrade_storage_access: HashMap<Handle<GlobalVariable>, StorageAccess> = HashMap::new();
-    let mut upgrade_uniform_type: HashMap<Handle<GlobalVariable>, Handle<naga::Type>> =
-        HashMap::new();
-    let mut folded = 0usize;
-
-    for (slot, handle) in bound_globals {
-        let Some(&b_idx) = binding_idx_by_slot.get(&slot) else {
-            continue;
-        };
-        let Some(raw_src) = bindings[b_idx].source else {
-            continue;
-        };
-        let canon_src = canonicalize_binding_source(raw_src, &known_table_sgprs);
-        let var = &module.global_variables[handle];
-        let dedup_key = match var.space {
-            AddressSpace::Uniform => {
-                if is_rdna2_cbv_vec4_u32_struct(module, var.ty).is_some() {
-                    Some(ModuleDedupKey::Uniform {
-                        source: canon_src,
-                        elem_is_vec4_u32_struct: true,
-                    })
-                } else {
-                    None
+            let Some(b_idx) = slot_index.get(rb.group, rb.binding) else {
+                continue;
+            };
+            let Some(raw_src) = bindings[b_idx].source else {
+                continue;
+            };
+            let canon_src =
+                canonicalize_binding_source_with(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
+            let (dedup_key, storage_access, cbv_vec4_count) = match var.space {
+                AddressSpace::Uniform => {
+                    if let Some(cnt) = is_rdna2_cbv_vec4_u32_struct(module, var.ty) {
+                        (
+                            Some(ModuleDedupKey::Uniform {
+                                source: canon_src,
+                                elem_is_vec4_u32_struct: true,
+                            }),
+                            StorageAccess::empty(),
+                            cnt,
+                        )
+                    } else {
+                        (None, StorageAccess::empty(), 0)
+                    }
                 }
-            }
-            AddressSpace::Storage { .. } => {
-                let elem_key = if is_rdna2_cbv_vec4_u32_struct(module, var.ty).is_some() {
-                    StorageElemKey::CbvVec4U32Struct
-                } else {
-                    StorageElemKey::TypeHandle(var.ty)
-                };
-                Some(ModuleDedupKey::Storage {
-                    source: canon_src,
-                    elem_key,
-                })
-            }
-            AddressSpace::Handle => match module.types[var.ty].inner {
-                TypeInner::Image {
-                    dim,
-                    arrayed,
-                    class: ImageClass::Storage { format, .. },
-                } => Some(ModuleDedupKey::StorageImage {
-                    source: canon_src,
-                    dim,
-                    arrayed,
-                    format,
-                }),
-                TypeInner::Image {
-                    dim,
-                    arrayed,
-                    class,
-                } => Some(ModuleDedupKey::SampledImage {
-                    source: canon_src,
-                    dim,
-                    arrayed,
-                    class,
-                }),
-                TypeInner::Sampler { comparison } => Some(ModuleDedupKey::Sampler {
-                    source: canon_src,
-                    comparison,
-                }),
-                _ => None,
-            },
-            _ => None,
-        };
-
-        let Some(key) = dedup_key else {
-            continue;
-        };
-
-        if let Some(&(primary_h, primary_b_idx)) = primary_by_key.get(&key) {
-            keep_or_redirect.insert(handle, Some(primary_h));
-            folded += 1;
-
-            // Merge metadata & type/access requirements onto the surviving primary binding.
-            match key {
-                ModuleDedupKey::Storage { elem_key, .. } => {
-                    let dup_access = match module.global_variables[handle].space {
-                        AddressSpace::Storage { access } => access,
-                        _ => StorageAccess::LOAD,
+                AddressSpace::Storage { access } => {
+                    let (elem_key, cnt) =
+                        if let Some(cnt) = is_rdna2_cbv_vec4_u32_struct(module, var.ty) {
+                            (StorageElemKey::CbvVec4U32Struct, cnt)
+                        } else {
+                            (StorageElemKey::TypeHandle(var.ty), 0)
+                        };
+                    (
+                        Some(ModuleDedupKey::Storage {
+                            source: canon_src,
+                            elem_key,
+                        }),
+                        access,
+                        cnt,
+                    )
+                }
+                AddressSpace::Handle => {
+                    let key = match module.types[var.ty].inner {
+                        TypeInner::Image {
+                            dim,
+                            arrayed,
+                            class: ImageClass::Storage { format, .. },
+                        } => Some(ModuleDedupKey::StorageImage {
+                            source: canon_src,
+                            dim,
+                            arrayed,
+                            format,
+                        }),
+                        TypeInner::Image {
+                            dim,
+                            arrayed,
+                            class,
+                        } => Some(ModuleDedupKey::SampledImage {
+                            source: canon_src,
+                            dim,
+                            arrayed,
+                            class,
+                        }),
+                        TypeInner::Sampler { comparison } => Some(ModuleDedupKey::Sampler {
+                            source: canon_src,
+                            comparison,
+                        }),
+                        _ => None,
                     };
-                    let cur_access = *upgrade_storage_access.entry(primary_h).or_insert_with(|| {
-                        match module.global_variables[primary_h].space {
-                            AddressSpace::Storage { access } => access,
-                            _ => StorageAccess::LOAD,
-                        }
-                    });
-                    let merged = cur_access | dup_access;
-                    upgrade_storage_access.insert(primary_h, merged);
-                    if merged.contains(StorageAccess::STORE) {
-                        bindings[primary_b_idx].kind = "storage";
-                    }
-                    if elem_key == StorageElemKey::CbvVec4U32Struct {
-                        let cur_ty = *upgrade_uniform_type
-                            .get(&primary_h)
-                            .unwrap_or(&module.global_variables[primary_h].ty);
-                        let cur_cnt = is_rdna2_cbv_vec4_u32_struct(module, cur_ty).unwrap_or(0);
-                        let dup_ty = module.global_variables[handle].ty;
-                        let dup_cnt = is_rdna2_cbv_vec4_u32_struct(module, dup_ty).unwrap_or(0);
-                        if dup_cnt > cur_cnt {
-                            upgrade_uniform_type.insert(primary_h, dup_ty);
-                        }
+                    (key, StorageAccess::empty(), 0)
+                }
+                _ => (None, StorageAccess::empty(), 0),
+            };
+            let Some(key) = dedup_key else {
+                continue;
+            };
+            entries.push(DedupEntry {
+                key,
+                slot: (rb.group, rb.binding),
+                handle,
+                b_idx,
+                storage_access,
+                ty: var.ty,
+                cbv_vec4_count,
+            });
+        }
+    }
+
+    if entries.len() < 2 {
+        return 0;
+    }
+
+    // Group identical keys with ascending `(group, binding)` so the first entry of each run is
+    // deterministically the lowest-slot primary.
+    entries.sort_unstable_by(|a, b| a.key.cmp(&b.key).then_with(|| a.slot.cmp(&b.slot)));
+
+    let mut actions: Vec<GlobalAction> = Vec::new();
+    let mut folded = 0usize;
+    let mut primary_idx = 0usize;
+
+    for i in 1..entries.len() {
+        let (left, right) = entries.split_at_mut(i);
+        let primary = &mut left[primary_idx];
+        let dup = &right[0];
+        if dup.key != primary.key {
+            primary_idx = i;
+            continue;
+        }
+
+        if actions.is_empty() {
+            actions.resize(module.global_variables.len(), GlobalAction::Keep);
+        }
+        actions[dup.handle.index()] = GlobalAction::Redirect(primary.handle);
+        folded += 1;
+
+        match primary.key {
+            ModuleDedupKey::Storage { elem_key, .. } => {
+                let merged = primary.storage_access | dup.storage_access;
+                if merged != primary.storage_access {
+                    primary.storage_access = merged;
+                    if let AddressSpace::Storage {
+                        access: ref mut cur,
+                    } = module.global_variables[primary.handle].space
+                    {
+                        *cur = merged;
                     }
                 }
-                ModuleDedupKey::Uniform { .. } => {
-                    let cur_ty = *upgrade_uniform_type
-                        .get(&primary_h)
-                        .unwrap_or(&module.global_variables[primary_h].ty);
-                    let cur_cnt = is_rdna2_cbv_vec4_u32_struct(module, cur_ty).unwrap_or(0);
-                    let dup_ty = module.global_variables[handle].ty;
-                    let dup_cnt = is_rdna2_cbv_vec4_u32_struct(module, dup_ty).unwrap_or(0);
-                    if dup_cnt > cur_cnt {
-                        upgrade_uniform_type.insert(primary_h, dup_ty);
-                    }
-                    let dup_min = bindings[b_idx].min_binding_size_bytes;
-                    let dup_high = bindings[b_idx].highest_vec4_offset;
-                    if let Some(d_min) = dup_min {
-                        let p_min = bindings[primary_b_idx].min_binding_size_bytes.unwrap_or(0);
-                        bindings[primary_b_idx].min_binding_size_bytes = Some(p_min.max(d_min));
-                    }
-                    if let Some(d_hi) = dup_high {
-                        let p_hi = bindings[primary_b_idx].highest_vec4_offset.unwrap_or(0);
-                        bindings[primary_b_idx].highest_vec4_offset = Some(p_hi.max(d_hi));
-                    }
+                if merged.contains(StorageAccess::STORE) {
+                    bindings[primary.b_idx].kind = "storage";
                 }
-                _ => {}
+                if elem_key == StorageElemKey::CbvVec4U32Struct
+                    && dup.cbv_vec4_count > primary.cbv_vec4_count
+                {
+                    primary.cbv_vec4_count = dup.cbv_vec4_count;
+                    primary.ty = dup.ty;
+                    module.global_variables[primary.handle].ty = dup.ty;
+                }
             }
-        } else {
-            primary_by_key.insert(key, (handle, b_idx));
+            ModuleDedupKey::Uniform { .. } => {
+                if dup.cbv_vec4_count > primary.cbv_vec4_count {
+                    primary.cbv_vec4_count = dup.cbv_vec4_count;
+                    primary.ty = dup.ty;
+                    module.global_variables[primary.handle].ty = dup.ty;
+                }
+                let dup_min = bindings[dup.b_idx].min_binding_size_bytes;
+                let dup_high = bindings[dup.b_idx].highest_vec4_offset;
+                if let Some(d_min) = dup_min {
+                    let p_min = bindings[primary.b_idx].min_binding_size_bytes.unwrap_or(0);
+                    bindings[primary.b_idx].min_binding_size_bytes = Some(p_min.max(d_min));
+                }
+                if let Some(d_hi) = dup_high {
+                    let p_hi = bindings[primary.b_idx].highest_vec4_offset.unwrap_or(0);
+                    bindings[primary.b_idx].highest_vec4_offset = Some(p_hi.max(d_hi));
+                }
+            }
+            _ => {}
         }
     }
 
     if folded > 0 {
-        for (h, access) in upgrade_storage_access {
-            if let AddressSpace::Storage {
-                access: ref mut cur,
-            } = module.global_variables[h].space
-            {
-                *cur = access;
-            }
-        }
-        for (h, ty) in upgrade_uniform_type {
-            module.global_variables[h].ty = ty;
-        }
-        rebuild_globals_with_remap(module, &keep_or_redirect);
+        rebuild_globals_with_remap(module, &actions);
         sync_bindings_with_module(module, bindings);
     }
 
@@ -1455,64 +1760,150 @@ pub fn compact_module_bindings(
 ) -> BindingPackStats {
     let mut stats = BindingPackStats::default();
     stats.duplicate_bindings_folded += deduplicate_module_bindings(module, bindings);
-    stats.dead_bindings_pruned +=
-        prune_unused_module_bindings(module, bindings, preserve_when_within_limits);
 
-    if !preserve_when_within_limits.is_empty() {
-        let counts = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
-        let excess_sb = counts
-            .storage_buffers
-            .saturating_sub(limits.max_storage_buffers);
-        let promotable_excess_ub = if counts.uniform_buffers > limits.max_uniform_buffers {
-            let promotable_ub = bindings
-                .iter()
-                .filter(|b| {
-                    b.group != RUNTIME_OWNED_GROUP
-                        && b.kind == "uniform"
-                        && !matches!(b.source, Some(WgslBindingSource::RootConstants { .. }))
-                })
-                .count();
-            (counts.uniform_buffers - limits.max_uniform_buffers).min(promotable_ub)
-        } else {
-            0
-        };
-        let needed_for_spill = counts
-            .storage_buffers
-            .saturating_add(promotable_excess_ub)
-            .saturating_sub(limits.max_storage_buffers);
-        let needed_prune = excess_sb.max(needed_for_spill);
-        if needed_prune > 0 {
-            let referenced = collect_referenced_globals(module);
-            let mut candidates: Vec<((u32, u32), Handle<GlobalVariable>)> = module
-                .global_variables
-                .iter()
-                .filter_map(|(h, var)| {
-                    if !matches!(var.space, AddressSpace::Storage { .. }) {
-                        return None;
+    // Steps 2 & 3 share a single IR reachability pass and at most one global arena rebuild.
+    if !module.global_variables.is_empty() {
+        let referenced = collect_referenced_globals_bits(module);
+        let mut actions: Vec<GlobalAction> = Vec::new();
+        let mut pruned_step2 = 0usize;
+
+        for (h, var) in module.global_variables.iter() {
+            let Some(rb) = var.binding else {
+                continue;
+            };
+            if rb.group == RUNTIME_OWNED_GROUP
+                || preserve_when_within_limits.contains(&(rb.group, rb.binding))
+            {
+                continue;
+            }
+            if !referenced[h.index()] {
+                if actions.is_empty() {
+                    actions.resize(module.global_variables.len(), GlobalAction::Keep);
+                }
+                actions[h.index()] = GlobalAction::Prune;
+                pruned_step2 += 1;
+            }
+        }
+        stats.dead_bindings_pruned += pruned_step2;
+
+        if !preserve_when_within_limits.is_empty() {
+            // Compute exact post-Step-2 counts without rebuilding the module twice.
+            let (counts, promotable_ub) = if pruned_step2 == 0 {
+                let c = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
+                let p = if c.uniform_buffers > limits.max_uniform_buffers {
+                    bindings
+                        .iter()
+                        .filter(|b| {
+                            b.group != RUNTIME_OWNED_GROUP
+                                && b.kind == "uniform"
+                                && !matches!(b.source, Some(WgslBindingSource::RootConstants { .. }))
+                        })
+                        .count()
+                } else {
+                    0
+                };
+                (c, p)
+            } else {
+                let mut surviving_slots: Vec<u64> =
+                    Vec::with_capacity(module.global_variables.len() - pruned_step2);
+                for (h, var) in module.global_variables.iter() {
+                    if actions[h.index()] == GlobalAction::Keep
+                        && let Some(rb) = var.binding
+                    {
+                        surviving_slots.push(pack_slot(rb.group, rb.binding));
                     }
-                    let rb = var.binding?;
-                    let slot = (rb.group, rb.binding);
-                    if preserve_when_within_limits.contains(&slot) && !referenced.contains(&h) {
-                        Some((slot, h))
+                }
+                let use_binary = surviving_slots.len() > 16;
+                if use_binary {
+                    surviving_slots.sort_unstable();
+                }
+                let mut c = StageBindingCounts::default();
+                let mut p = 0usize;
+                for b in bindings.iter() {
+                    let key = pack_slot(b.group, b.binding);
+                    let live = if use_binary {
+                        surviving_slots.binary_search(&key).is_ok()
                     } else {
-                        None
+                        surviving_slots.contains(&key)
+                    };
+                    if !live {
+                        continue;
                     }
-                })
-                .collect();
-            // Prune highest binding indices first for determinism.
-            candidates.sort_by(|a, b| b.0.cmp(&a.0));
-            let mut keep_or_redirect: HashMap<
-                Handle<GlobalVariable>,
-                Option<Handle<GlobalVariable>>,
-            > = HashMap::new();
-            for (_, h) in candidates.into_iter().take(needed_prune) {
-                keep_or_redirect.insert(h, None);
-                stats.dead_bindings_pruned += 1;
+                    match b.kind {
+                        "uniform" => {
+                            c.uniform_buffers += 1;
+                            if b.group != RUNTIME_OWNED_GROUP
+                                && !matches!(b.source, Some(WgslBindingSource::RootConstants { .. }))
+                            {
+                                p += 1;
+                            }
+                        }
+                        "storage" | "read-only-storage" => c.storage_buffers += 1,
+                        "storage-texture" => c.storage_textures += 1,
+                        "texture_2d" | "texture_2d_array" | "texture_3d" | "texture_cube"
+                        | "texture_cube_array" | "texture_depth_2d" | "texture_depth_2d_array"
+                        | "texture_depth_cube" | "texture_depth_cube_array" | "texture" => {
+                            c.sampled_textures += 1;
+                        }
+                        "sampler" | "sampler_comparison" => c.samplers += 1,
+                        _ => {}
+                    }
+                }
+                if rt_arena {
+                    c.storage_buffers += RT_ARENA_STORAGE_BUFFER_COUNT;
+                }
+                if has_mesh_output {
+                    c.storage_buffers += MESH_OUTPUT_STORAGE_BUFFER_COUNT;
+                }
+                (c, p)
+            };
+
+            let excess_sb = counts
+                .storage_buffers
+                .saturating_sub(limits.max_storage_buffers);
+            let promotable_excess_ub = if counts.uniform_buffers > limits.max_uniform_buffers {
+                (counts.uniform_buffers - limits.max_uniform_buffers).min(promotable_ub)
+            } else {
+                0
+            };
+            let needed_for_spill = counts
+                .storage_buffers
+                .saturating_add(promotable_excess_ub)
+                .saturating_sub(limits.max_storage_buffers);
+            let needed_prune = excess_sb.max(needed_for_spill);
+
+            if needed_prune > 0 {
+                let mut candidates: Vec<((u32, u32), Handle<GlobalVariable>)> = module
+                    .global_variables
+                    .iter()
+                    .filter_map(|(h, var)| {
+                        if !matches!(var.space, AddressSpace::Storage { .. }) {
+                            return None;
+                        }
+                        let rb = var.binding?;
+                        let slot = (rb.group, rb.binding);
+                        if preserve_when_within_limits.contains(&slot) && !referenced[h.index()] {
+                            Some((slot, h))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                // Prune highest binding indices first for determinism.
+                candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                for (_, h) in candidates.into_iter().take(needed_prune) {
+                    if actions.is_empty() {
+                        actions.resize(module.global_variables.len(), GlobalAction::Keep);
+                    }
+                    actions[h.index()] = GlobalAction::Prune;
+                    stats.dead_bindings_pruned += 1;
+                }
             }
-            if !keep_or_redirect.is_empty() {
-                rebuild_globals_with_remap(module, &keep_or_redirect);
-                sync_bindings_with_module(module, bindings);
-            }
+        }
+
+        if !actions.is_empty() {
+            rebuild_globals_with_remap(module, &actions);
+            sync_bindings_with_module(module, bindings);
         }
     }
 
@@ -1525,37 +1916,34 @@ pub fn compact_module_bindings(
     {
         let promote_budget = (post_counts.uniform_buffers - limits.max_uniform_buffers)
             .min(limits.max_storage_buffers - post_counts.storage_buffers);
-        let mut binding_idx_by_slot: HashMap<(u32, u32), usize> =
-            HashMap::with_capacity(bindings.len());
-        for (idx, b) in bindings.iter().enumerate() {
-            binding_idx_by_slot.insert((b.group, b.binding), idx);
-        }
-        let mut candidates: Vec<((u32, u32), Handle<GlobalVariable>, usize)> = module
-            .global_variables
-            .iter()
-            .filter_map(|(h, var)| {
-                if var.space != AddressSpace::Uniform {
-                    return None;
-                }
-                let rb = var.binding?;
-                if rb.group == RUNTIME_OWNED_GROUP {
-                    return None;
-                }
-                let slot = (rb.group, rb.binding);
-                let &b_idx = binding_idx_by_slot.get(&slot)?;
-                if bindings[b_idx].kind != "uniform"
-                    || matches!(
-                        bindings[b_idx].source,
-                        Some(WgslBindingSource::RootConstants { .. })
-                    )
-                {
-                    return None;
-                }
-                Some((slot, h, b_idx))
-            })
-            .collect();
+        let mut candidates: Vec<((u32, u32), Handle<GlobalVariable>, usize)> = {
+            let slot_index = SlotIndex::new(bindings);
+            module
+                .global_variables
+                .iter()
+                .filter_map(|(h, var)| {
+                    if var.space != AddressSpace::Uniform {
+                        return None;
+                    }
+                    let rb = var.binding?;
+                    if rb.group == RUNTIME_OWNED_GROUP {
+                        return None;
+                    }
+                    let b_idx = slot_index.get(rb.group, rb.binding)?;
+                    if bindings[b_idx].kind != "uniform"
+                        || matches!(
+                            bindings[b_idx].source,
+                            Some(WgslBindingSource::RootConstants { .. })
+                        )
+                    {
+                        return None;
+                    }
+                    Some(((rb.group, rb.binding), h, b_idx))
+                })
+                .collect()
+        };
         // Promote highest binding indices first for deterministic layout.
-        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         for (_, h, b_idx) in candidates.into_iter().take(promote_budget) {
             module.global_variables[h].space = AddressSpace::Storage {
                 access: StorageAccess::LOAD,
@@ -1570,263 +1958,466 @@ pub fn compact_module_bindings(
     stats
 }
 
-fn mark_non_switch_image_store_globals(
-    block: &Block,
-    func: &Function,
-    inside_switch_case: bool,
-    visited_exprs: &mut HashSet<Handle<Expression>>,
-    non_switch_globals: &mut HashSet<Handle<GlobalVariable>>,
+fn mark_non_switch_image_store_globals<'a>(
+    root_block: &'a Block,
+    func: &'a Function,
+    visited_exprs: &mut [bool],
+    non_switch_globals: &mut [bool],
+    expr_stack: &mut Vec<Handle<Expression>>,
+    block_stack: &mut Vec<(&'a Block, bool)>,
 ) {
-    for stmt in block.iter() {
-        match stmt {
-            Statement::ImageStore {
-                image,
-                coordinate,
-                array_index,
-                value,
-            } if inside_switch_case
-                && matches!(
-                    func.expressions.try_get(*image).ok(),
-                    Some(Expression::GlobalVariable(_))
-                ) =>
-            {
-                mark_expr_globals(*coordinate, func, visited_exprs, non_switch_globals);
-                if let Some(a) = array_index {
-                    mark_expr_globals(*a, func, visited_exprs, non_switch_globals);
-                }
-                mark_expr_globals(*value, func, visited_exprs, non_switch_globals);
-            }
-            Statement::Switch { selector, cases } => {
-                mark_expr_globals(*selector, func, visited_exprs, non_switch_globals);
-                for case in cases {
-                    mark_non_switch_image_store_globals(
-                        &case.body,
+    block_stack.clear();
+    let mut current = (root_block, false);
+    loop {
+        let (block, inside_switch_case) = current;
+        for stmt in block.iter() {
+            match stmt {
+                Statement::ImageStore {
+                    image,
+                    coordinate,
+                    array_index,
+                    value,
+                } if inside_switch_case
+                    && matches!(
+                        func.expressions.try_get(*image).ok(),
+                        Some(Expression::GlobalVariable(_))
+                    ) =>
+                {
+                    mark_expr_globals(
+                        *coordinate,
                         func,
-                        true,
                         visited_exprs,
                         non_switch_globals,
+                        expr_stack,
+                    );
+                    if let Some(a) = array_index {
+                        mark_expr_globals(*a, func, visited_exprs, non_switch_globals, expr_stack);
+                    }
+                    mark_expr_globals(*value, func, visited_exprs, non_switch_globals, expr_stack);
+                }
+                Statement::Switch { selector, cases } => {
+                    mark_expr_globals(
+                        *selector,
+                        func,
+                        visited_exprs,
+                        non_switch_globals,
+                        expr_stack,
+                    );
+                    for case in cases.iter().rev() {
+                        if !case.body.is_empty() {
+                            block_stack.push((&case.body, true));
+                        }
+                    }
+                }
+                Statement::Block(inner) => {
+                    if !inner.is_empty() {
+                        block_stack.push((inner, inside_switch_case));
+                    }
+                }
+                Statement::If {
+                    condition,
+                    accept,
+                    reject,
+                } => {
+                    mark_expr_globals(
+                        *condition,
+                        func,
+                        visited_exprs,
+                        non_switch_globals,
+                        expr_stack,
+                    );
+                    if !reject.is_empty() {
+                        block_stack.push((reject, inside_switch_case));
+                    }
+                    if !accept.is_empty() {
+                        block_stack.push((accept, inside_switch_case));
+                    }
+                }
+                Statement::Loop {
+                    body,
+                    continuing,
+                    break_if,
+                } => {
+                    if let Some(cond) = break_if {
+                        mark_expr_globals(
+                            *cond,
+                            func,
+                            visited_exprs,
+                            non_switch_globals,
+                            expr_stack,
+                        );
+                    }
+                    if !continuing.is_empty() {
+                        block_stack.push((continuing, inside_switch_case));
+                    }
+                    if !body.is_empty() {
+                        block_stack.push((body, inside_switch_case));
+                    }
+                }
+                Statement::Emit(range) => {
+                    for h in range.clone() {
+                        mark_expr_globals(h, func, visited_exprs, non_switch_globals, expr_stack);
+                    }
+                }
+                Statement::Return { value } => {
+                    if let Some(v) = value {
+                        mark_expr_globals(*v, func, visited_exprs, non_switch_globals, expr_stack);
+                    }
+                }
+                Statement::Store { pointer, value } => {
+                    mark_expr_globals(
+                        *pointer,
+                        func,
+                        visited_exprs,
+                        non_switch_globals,
+                        expr_stack,
+                    );
+                    mark_expr_globals(*value, func, visited_exprs, non_switch_globals, expr_stack);
+                }
+                Statement::ImageStore {
+                    image,
+                    coordinate,
+                    array_index,
+                    value,
+                } => {
+                    mark_expr_globals(*image, func, visited_exprs, non_switch_globals, expr_stack);
+                    mark_expr_globals(
+                        *coordinate,
+                        func,
+                        visited_exprs,
+                        non_switch_globals,
+                        expr_stack,
+                    );
+                    if let Some(a) = array_index {
+                        mark_expr_globals(*a, func, visited_exprs, non_switch_globals, expr_stack);
+                    }
+                    mark_expr_globals(*value, func, visited_exprs, non_switch_globals, expr_stack);
+                }
+                Statement::ImageAtomic {
+                    image,
+                    coordinate,
+                    array_index,
+                    value,
+                    ..
+                } => {
+                    mark_expr_globals(*image, func, visited_exprs, non_switch_globals, expr_stack);
+                    mark_expr_globals(
+                        *coordinate,
+                        func,
+                        visited_exprs,
+                        non_switch_globals,
+                        expr_stack,
+                    );
+                    if let Some(a) = array_index {
+                        mark_expr_globals(*a, func, visited_exprs, non_switch_globals, expr_stack);
+                    }
+                    mark_expr_globals(*value, func, visited_exprs, non_switch_globals, expr_stack);
+                }
+                Statement::Atomic {
+                    pointer,
+                    fun,
+                    value,
+                    ..
+                } => {
+                    mark_expr_globals(
+                        *pointer,
+                        func,
+                        visited_exprs,
+                        non_switch_globals,
+                        expr_stack,
+                    );
+                    mark_expr_globals(*value, func, visited_exprs, non_switch_globals, expr_stack);
+                    if let naga::AtomicFunction::Exchange {
+                        compare: Some(cmp),
+                    } = fun
+                    {
+                        mark_expr_globals(
+                            *cmp,
+                            func,
+                            visited_exprs,
+                            non_switch_globals,
+                            expr_stack,
+                        );
+                    }
+                }
+                Statement::WorkGroupUniformLoad { pointer, .. } => {
+                    mark_expr_globals(
+                        *pointer,
+                        func,
+                        visited_exprs,
+                        non_switch_globals,
+                        expr_stack,
                     );
                 }
-            }
-            Statement::Block(inner) => {
-                mark_non_switch_image_store_globals(
-                    inner,
-                    func,
-                    inside_switch_case,
-                    visited_exprs,
-                    non_switch_globals,
-                );
-            }
-            Statement::If {
-                condition,
-                accept,
-                reject,
-            } => {
-                mark_expr_globals(*condition, func, visited_exprs, non_switch_globals);
-                mark_non_switch_image_store_globals(
-                    accept,
-                    func,
-                    inside_switch_case,
-                    visited_exprs,
-                    non_switch_globals,
-                );
-                mark_non_switch_image_store_globals(
-                    reject,
-                    func,
-                    inside_switch_case,
-                    visited_exprs,
-                    non_switch_globals,
-                );
-            }
-            Statement::Loop {
-                body,
-                continuing,
-                break_if,
-            } => {
-                mark_non_switch_image_store_globals(
-                    body,
-                    func,
-                    inside_switch_case,
-                    visited_exprs,
-                    non_switch_globals,
-                );
-                mark_non_switch_image_store_globals(
-                    continuing,
-                    func,
-                    inside_switch_case,
-                    visited_exprs,
-                    non_switch_globals,
-                );
-                if let Some(cond) = break_if {
-                    mark_expr_globals(*cond, func, visited_exprs, non_switch_globals);
+                Statement::Call { arguments, .. } => {
+                    for arg in arguments {
+                        mark_expr_globals(
+                            *arg,
+                            func,
+                            visited_exprs,
+                            non_switch_globals,
+                            expr_stack,
+                        );
+                    }
                 }
-            }
-            other => {
-                // Delegate every other statement variant to `mark_block_globals` via a single-stmt
-                // check without allocating a new Block.
-                let mut ignored_calls = Vec::new();
-                match other {
-                    Statement::Emit(range) => {
-                        for h in range.clone() {
-                            mark_expr_globals(h, func, visited_exprs, non_switch_globals);
-                        }
-                    }
-                    Statement::Return { value } => {
-                        if let Some(v) = value {
-                            mark_expr_globals(*v, func, visited_exprs, non_switch_globals);
-                        }
-                    }
-                    Statement::Store { pointer, value } => {
-                        mark_expr_globals(*pointer, func, visited_exprs, non_switch_globals);
-                        mark_expr_globals(*value, func, visited_exprs, non_switch_globals);
-                    }
-                    Statement::ImageStore {
-                        image,
-                        coordinate,
-                        array_index,
-                        value,
-                    } => {
-                        mark_expr_globals(*image, func, visited_exprs, non_switch_globals);
-                        mark_expr_globals(*coordinate, func, visited_exprs, non_switch_globals);
-                        if let Some(a) = array_index {
-                            mark_expr_globals(*a, func, visited_exprs, non_switch_globals);
-                        }
-                        mark_expr_globals(*value, func, visited_exprs, non_switch_globals);
-                    }
-                    Statement::ImageAtomic {
-                        image,
-                        coordinate,
-                        array_index,
-                        value,
-                        ..
-                    } => {
-                        mark_expr_globals(*image, func, visited_exprs, non_switch_globals);
-                        mark_expr_globals(*coordinate, func, visited_exprs, non_switch_globals);
-                        if let Some(a) = array_index {
-                            mark_expr_globals(*a, func, visited_exprs, non_switch_globals);
-                        }
-                        mark_expr_globals(*value, func, visited_exprs, non_switch_globals);
-                    }
-                    Statement::Atomic {
-                        pointer,
-                        fun,
-                        value,
-                        ..
-                    } => {
-                        mark_expr_globals(*pointer, func, visited_exprs, non_switch_globals);
-                        mark_expr_globals(*value, func, visited_exprs, non_switch_globals);
-                        if let naga::AtomicFunction::Exchange {
-                            compare: Some(cmp),
-                        } = fun
-                        {
-                            mark_expr_globals(*cmp, func, visited_exprs, non_switch_globals);
-                        }
-                    }
-                    Statement::WorkGroupUniformLoad { pointer, .. } => {
-                        mark_expr_globals(*pointer, func, visited_exprs, non_switch_globals);
-                    }
-                    Statement::Call {
-                        function,
-                        arguments,
-                        ..
-                    } => {
-                        ignored_calls.push(*function);
-                        for arg in arguments {
-                            mark_expr_globals(*arg, func, visited_exprs, non_switch_globals);
-                        }
-                    }
-                    Statement::RayQuery { query, fun } => {
-                        mark_expr_globals(*query, func, visited_exprs, non_switch_globals);
-                        if let naga::RayQueryFunction::Initialize {
+                Statement::RayQuery { query, fun } => {
+                    mark_expr_globals(*query, func, visited_exprs, non_switch_globals, expr_stack);
+                    match fun {
+                        naga::RayQueryFunction::Initialize {
                             acceleration_structure,
                             descriptor,
-                        } = fun
-                        {
+                        } => {
                             mark_expr_globals(
                                 *acceleration_structure,
                                 func,
                                 visited_exprs,
                                 non_switch_globals,
+                                expr_stack,
                             );
-                            mark_expr_globals(*descriptor, func, visited_exprs, non_switch_globals);
+                            mark_expr_globals(
+                                *descriptor,
+                                func,
+                                visited_exprs,
+                                non_switch_globals,
+                                expr_stack,
+                            );
                         }
-                    }
-                    Statement::SubgroupBallot { predicate, .. } => {
-                        if let Some(p) = predicate {
-                            mark_expr_globals(*p, func, visited_exprs, non_switch_globals);
+                        naga::RayQueryFunction::GenerateIntersection { hit_t } => {
+                            mark_expr_globals(
+                                *hit_t,
+                                func,
+                                visited_exprs,
+                                non_switch_globals,
+                                expr_stack,
+                            );
                         }
+                        naga::RayQueryFunction::Proceed { .. }
+                        | naga::RayQueryFunction::ConfirmIntersection
+                        | naga::RayQueryFunction::Terminate => {}
                     }
-                    Statement::SubgroupCollectiveOperation { argument, .. } => {
-                        mark_expr_globals(*argument, func, visited_exprs, non_switch_globals);
-                    }
-                    Statement::SubgroupGather { mode, argument, .. } => {
-                        mark_expr_globals(*argument, func, visited_exprs, non_switch_globals);
-                        match mode {
-                            naga::GatherMode::Broadcast(idx)
-                            | naga::GatherMode::Shuffle(idx)
-                            | naga::GatherMode::ShuffleDown(idx)
-                            | naga::GatherMode::ShuffleUp(idx)
-                            | naga::GatherMode::ShuffleXor(idx)
-                            | naga::GatherMode::QuadBroadcast(idx) => {
-                                mark_expr_globals(*idx, func, visited_exprs, non_switch_globals);
-                            }
-                            naga::GatherMode::BroadcastFirst | naga::GatherMode::QuadSwap(_) => {}
-                        }
-                    }
-                    Statement::CooperativeStore { target, data } => {
-                        mark_expr_globals(*target, func, visited_exprs, non_switch_globals);
-                        mark_expr_globals(data.pointer, func, visited_exprs, non_switch_globals);
-                        mark_expr_globals(data.stride, func, visited_exprs, non_switch_globals);
-                    }
-                    Statement::RayPipelineFunction(naga::RayPipelineFunction::TraceRay {
-                        acceleration_structure,
-                        descriptor,
-                        payload,
-                    }) => {
-                        mark_expr_globals(
-                            *acceleration_structure,
-                            func,
-                            visited_exprs,
-                            non_switch_globals,
-                        );
-                        mark_expr_globals(*descriptor, func, visited_exprs, non_switch_globals);
-                        mark_expr_globals(*payload, func, visited_exprs, non_switch_globals);
-                    }
-                    _ => {}
                 }
+                Statement::SubgroupBallot { predicate, .. } => {
+                    if let Some(p) = predicate {
+                        mark_expr_globals(*p, func, visited_exprs, non_switch_globals, expr_stack);
+                    }
+                }
+                Statement::SubgroupCollectiveOperation { argument, .. } => {
+                    mark_expr_globals(
+                        *argument,
+                        func,
+                        visited_exprs,
+                        non_switch_globals,
+                        expr_stack,
+                    );
+                }
+                Statement::SubgroupGather { mode, argument, .. } => {
+                    mark_expr_globals(
+                        *argument,
+                        func,
+                        visited_exprs,
+                        non_switch_globals,
+                        expr_stack,
+                    );
+                    match mode {
+                        naga::GatherMode::Broadcast(idx)
+                        | naga::GatherMode::Shuffle(idx)
+                        | naga::GatherMode::ShuffleDown(idx)
+                        | naga::GatherMode::ShuffleUp(idx)
+                        | naga::GatherMode::ShuffleXor(idx)
+                        | naga::GatherMode::QuadBroadcast(idx) => {
+                            mark_expr_globals(
+                                *idx,
+                                func,
+                                visited_exprs,
+                                non_switch_globals,
+                                expr_stack,
+                            );
+                        }
+                        naga::GatherMode::BroadcastFirst | naga::GatherMode::QuadSwap(_) => {}
+                    }
+                }
+                Statement::CooperativeStore { target, data } => {
+                    mark_expr_globals(
+                        *target,
+                        func,
+                        visited_exprs,
+                        non_switch_globals,
+                        expr_stack,
+                    );
+                    mark_expr_globals(
+                        data.pointer,
+                        func,
+                        visited_exprs,
+                        non_switch_globals,
+                        expr_stack,
+                    );
+                    mark_expr_globals(
+                        data.stride,
+                        func,
+                        visited_exprs,
+                        non_switch_globals,
+                        expr_stack,
+                    );
+                }
+                Statement::RayPipelineFunction(naga::RayPipelineFunction::TraceRay {
+                    acceleration_structure,
+                    descriptor,
+                    payload,
+                }) => {
+                    mark_expr_globals(
+                        *acceleration_structure,
+                        func,
+                        visited_exprs,
+                        non_switch_globals,
+                        expr_stack,
+                    );
+                    mark_expr_globals(
+                        *descriptor,
+                        func,
+                        visited_exprs,
+                        non_switch_globals,
+                        expr_stack,
+                    );
+                    mark_expr_globals(
+                        *payload,
+                        func,
+                        visited_exprs,
+                        non_switch_globals,
+                        expr_stack,
+                    );
+                }
+                Statement::Break
+                | Statement::Continue
+                | Statement::Kill
+                | Statement::ControlBarrier(_)
+                | Statement::MemoryBarrier(_) => {}
             }
         }
+        let Some(next) = block_stack.pop() else {
+            break;
+        };
+        current = next;
     }
+}
+
+#[inline]
+fn is_trimmed_image_store(
+    stmt: &Statement,
+    exprs: &Arena<Expression>,
+    trim_handles: &[bool],
+) -> bool {
+    matches!(
+        stmt,
+        Statement::ImageStore { image, .. }
+            if matches!(
+                exprs.try_get(*image).ok(),
+                Some(Expression::GlobalVariable(g)) if trim_handles.get(g.index()).copied().unwrap_or(false)
+            )
+    )
 }
 
 fn prune_switch_image_stores_in_block(
     block: &mut Block,
     exprs: &Arena<Expression>,
     inside_switch_case: bool,
-    trim_handles: &HashSet<Handle<GlobalVariable>>,
+    trim_handles: &[bool],
 ) -> bool {
+    let has_direct_removal = inside_switch_case
+        && block
+            .iter()
+            .any(|s| is_trimmed_image_store(s, exprs, trim_handles));
+
+    if !has_direct_removal {
+        let mut removed_any = false;
+        for stmt in block.iter_mut() {
+            match stmt {
+                Statement::Switch { cases, .. } => {
+                    let has_default = cases
+                        .iter()
+                        .any(|c| matches!(c.value, naga::SwitchValue::Default));
+                    cases.retain_mut(|case| {
+                        let removed_here = prune_switch_image_stores_in_block(
+                            &mut case.body,
+                            exprs,
+                            true,
+                            trim_handles,
+                        );
+                        if has_default
+                            && removed_here
+                            && !case.fall_through
+                            && !matches!(case.value, naga::SwitchValue::Default)
+                            && case.body.is_empty()
+                        {
+                            removed_any = true;
+                            return false;
+                        }
+                        removed_any |= removed_here;
+                        true
+                    });
+                }
+                Statement::Block(inner) => {
+                    removed_any |= prune_switch_image_stores_in_block(
+                        inner,
+                        exprs,
+                        inside_switch_case,
+                        trim_handles,
+                    );
+                }
+                Statement::If { accept, reject, .. } => {
+                    removed_any |= prune_switch_image_stores_in_block(
+                        accept,
+                        exprs,
+                        inside_switch_case,
+                        trim_handles,
+                    );
+                    removed_any |= prune_switch_image_stores_in_block(
+                        reject,
+                        exprs,
+                        inside_switch_case,
+                        trim_handles,
+                    );
+                }
+                Statement::Loop {
+                    body, continuing, ..
+                } => {
+                    removed_any |= prune_switch_image_stores_in_block(
+                        body,
+                        exprs,
+                        inside_switch_case,
+                        trim_handles,
+                    );
+                    removed_any |= prune_switch_image_stores_in_block(
+                        continuing,
+                        exprs,
+                        inside_switch_case,
+                        trim_handles,
+                    );
+                }
+                _ => {}
+            }
+        }
+        return removed_any;
+    }
+
     let old = std::mem::replace(block, Block::new());
     let mut removed_any = false;
     for (mut stmt, span) in old.span_into_iter() {
+        if is_trimmed_image_store(&stmt, exprs, trim_handles) {
+            removed_any = true;
+            continue;
+        }
         match &mut stmt {
-            Statement::ImageStore { image, .. }
-                if inside_switch_case
-                    && matches!(
-                        exprs.try_get(*image).ok(),
-                        Some(Expression::GlobalVariable(g)) if trim_handles.contains(g)
-                    ) =>
-            {
-                removed_any = true;
-                continue;
-            }
             Statement::Switch { cases, .. } => {
                 let has_default = cases
                     .iter()
                     .any(|c| matches!(c.value, naga::SwitchValue::Default));
-                let mut new_cases = Vec::with_capacity(cases.len());
-                for mut case in cases.drain(..) {
-                    let removed_here =
-                        prune_switch_image_stores_in_block(&mut case.body, exprs, true, trim_handles);
+                cases.retain_mut(|case| {
+                    let removed_here = prune_switch_image_stores_in_block(
+                        &mut case.body,
+                        exprs,
+                        true,
+                        trim_handles,
+                    );
                     if has_default
                         && removed_here
                         && !case.fall_through
@@ -1834,28 +2425,43 @@ fn prune_switch_image_stores_in_block(
                         && case.body.is_empty()
                     {
                         removed_any = true;
-                        continue;
+                        return false;
                     }
                     removed_any |= removed_here;
-                    new_cases.push(case);
-                }
-                *cases = new_cases;
+                    true
+                });
             }
             Statement::Block(inner) => {
-                removed_any |=
-                    prune_switch_image_stores_in_block(inner, exprs, inside_switch_case, trim_handles);
+                removed_any |= prune_switch_image_stores_in_block(
+                    inner,
+                    exprs,
+                    inside_switch_case,
+                    trim_handles,
+                );
             }
             Statement::If { accept, reject, .. } => {
-                removed_any |=
-                    prune_switch_image_stores_in_block(accept, exprs, inside_switch_case, trim_handles);
-                removed_any |=
-                    prune_switch_image_stores_in_block(reject, exprs, inside_switch_case, trim_handles);
+                removed_any |= prune_switch_image_stores_in_block(
+                    accept,
+                    exprs,
+                    inside_switch_case,
+                    trim_handles,
+                );
+                removed_any |= prune_switch_image_stores_in_block(
+                    reject,
+                    exprs,
+                    inside_switch_case,
+                    trim_handles,
+                );
             }
             Statement::Loop {
                 body, continuing, ..
             } => {
-                removed_any |=
-                    prune_switch_image_stores_in_block(body, exprs, inside_switch_case, trim_handles);
+                removed_any |= prune_switch_image_stores_in_block(
+                    body,
+                    exprs,
+                    inside_switch_case,
+                    trim_handles,
+                );
                 removed_any |= prune_switch_image_stores_in_block(
                     continuing,
                     exprs,
@@ -1891,26 +2497,35 @@ pub fn trim_speculative_bounded_storage_textures(
         return 0;
     }
     let excess = counts.storage_textures - limits.max_storage_textures;
+    let num_globals = module.global_variables.len();
 
-    let mut non_switch_globals: HashSet<Handle<GlobalVariable>> = HashSet::new();
+    let mut non_switch_globals = vec![false; num_globals];
+    let mut visited_exprs: Vec<bool> = Vec::new();
+    let mut expr_stack: Vec<Handle<Expression>> = Vec::new();
+    let mut block_stack: Vec<(&Block, bool)> = Vec::new();
+
     for ep in &module.entry_points {
-        let mut visited_exprs = HashSet::new();
+        visited_exprs.clear();
+        visited_exprs.resize(ep.function.expressions.len(), false);
         mark_non_switch_image_store_globals(
             &ep.function.body,
             &ep.function,
-            false,
             &mut visited_exprs,
             &mut non_switch_globals,
+            &mut expr_stack,
+            &mut block_stack,
         );
     }
     for (_, func) in module.functions.iter() {
-        let mut visited_exprs = HashSet::new();
+        visited_exprs.clear();
+        visited_exprs.resize(func.expressions.len(), false);
         mark_non_switch_image_store_globals(
             &func.body,
             func,
-            false,
             &mut visited_exprs,
             &mut non_switch_globals,
+            &mut expr_stack,
+            &mut block_stack,
         );
     }
 
@@ -1932,7 +2547,7 @@ pub fn trim_speculative_bounded_storage_textures(
                 return None;
             }
             let slot = (rb.group, rb.binding);
-            if bounded_only_slots.contains(&slot) && !non_switch_globals.contains(&h) {
+            if bounded_only_slots.contains(&slot) && !non_switch_globals[h.index()] {
                 Some((slot, h))
             } else {
                 None
@@ -1944,12 +2559,11 @@ pub fn trim_speculative_bounded_storage_textures(
     }
 
     // Trim highest binding indices first (highest `BoundedIndexed` array indices) for determinism.
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
-    let trim_handles: HashSet<Handle<GlobalVariable>> = candidates
-        .into_iter()
-        .take(excess)
-        .map(|(_, h)| h)
-        .collect();
+    candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut trim_handles = vec![false; num_globals];
+    for &(_, h) in candidates.iter().take(excess) {
+        trim_handles[h.index()] = true;
+    }
 
     for ep in &mut module.entry_points {
         prune_switch_image_stores_in_block(
@@ -1960,26 +2574,23 @@ pub fn trim_speculative_bounded_storage_textures(
         );
     }
     for (_, func) in module.functions.iter_mut() {
-        prune_switch_image_stores_in_block(
-            &mut func.body,
-            &func.expressions,
-            false,
-            &trim_handles,
-        );
+        prune_switch_image_stores_in_block(&mut func.body, &func.expressions, false, &trim_handles);
     }
 
-    let referenced = collect_referenced_globals(module);
-    let mut keep_or_redirect: HashMap<Handle<GlobalVariable>, Option<Handle<GlobalVariable>>> =
-        HashMap::new();
+    let referenced = collect_referenced_globals_bits(module);
+    let mut actions: Vec<GlobalAction> = Vec::new();
     let mut trimmed = 0usize;
-    for h in trim_handles {
-        if !referenced.contains(&h) {
-            keep_or_redirect.insert(h, None);
+    for &(_, h) in candidates.iter().take(excess) {
+        if !referenced[h.index()] {
+            if actions.is_empty() {
+                actions.resize(num_globals, GlobalAction::Keep);
+            }
+            actions[h.index()] = GlobalAction::Prune;
             trimmed += 1;
         }
     }
     if trimmed > 0 {
-        rebuild_globals_with_remap(module, &keep_or_redirect);
+        rebuild_globals_with_remap(module, &actions);
         sync_bindings_with_module(module, bindings);
     }
     trimmed
@@ -2475,5 +3086,162 @@ mod tests {
         assert!(!b_over.iter().any(|b| b.name == "bnd_tex6"));
         assert!(!b_over.iter().any(|b| b.name == "bnd_tex7"));
         validate_and_roundtrip(&m_over);
+    }
+
+    #[test]
+    fn deduplicates_unsorted_bindings_and_upgrades_uniform_struct_size_deterministically() {
+        let wgsl = r#"
+struct Rdna2CbvSmall { data: array<vec4<u32>, 2> }
+struct Rdna2CbvLarge { data: array<vec4<u32>, 8> }
+@group(0) @binding(1) var<uniform> cb_small: Rdna2CbvSmall;
+@group(0) @binding(5) var<uniform> cb_large: Rdna2CbvLarge;
+@group(0) @binding(9) var<storage, read_write> out_buf: array<u32>;
+
+@compute @workgroup_size(1, 1, 1)
+fn main() {
+    out_buf[0] = cb_small.data[1].x + cb_large.data[7].y;
+}
+"#;
+        let mut module = naga::front::wgsl::parse_str(wgsl).expect("parse wgsl");
+        // Intentionally supply unsorted bindings + SGPR >= 64 overflow test.
+        let mut bindings = vec![
+            WgslBindingInfo {
+                group: 0,
+                binding: 9,
+                kind: "storage",
+                name: "out_buf".to_string(),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: None,
+                highest_vec4_offset: None,
+                source: Some(WgslBindingSource::Table {
+                    user_sgpr: 72,
+                    table_byte_offset: 64,
+                }),
+            },
+            WgslBindingInfo {
+                group: 0,
+                binding: 5,
+                kind: "uniform",
+                name: "cb_large".to_string(),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: Some(128),
+                highest_vec4_offset: Some(7),
+                source: Some(WgslBindingSource::Table {
+                    user_sgpr: 72,
+                    table_byte_offset: 0,
+                }),
+            },
+            WgslBindingInfo {
+                group: 0,
+                binding: 1,
+                kind: "uniform",
+                name: "cb_small".to_string(),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: Some(32),
+                highest_vec4_offset: Some(1),
+                source: Some(WgslBindingSource::RootDescriptor {
+                    user_sgpr: 72,
+                    table_byte_offset: None,
+                }),
+            },
+        ];
+
+        let folded = deduplicate_module_bindings(&mut module, &mut bindings);
+        assert_eq!(folded, 1);
+        assert_eq!(bindings.len(), 2);
+        let survivor = bindings
+            .iter()
+            .find(|b| b.group == 0 && b.binding == 1)
+            .expect("lowest-slot primary (0, 1) must survive");
+        assert_eq!(survivor.min_binding_size_bytes, Some(128));
+        assert_eq!(survivor.highest_vec4_offset, Some(7));
+        // Validate + WGSL round-trip ensures `cb_small` was upgraded to `Rdna2CbvLarge` so index 7 is valid!
+        validate_and_roundtrip(&module);
+    }
+
+    #[test]
+    fn compact_combines_dead_prune_preserved_prune_and_uniform_spillover_in_single_pass() {
+        let mut wgsl = String::from("struct Rdna2Cbv { data: array<vec4<u32>, 2> }\n");
+        let mut bindings = Vec::new();
+        let mut preserve = BTreeSet::new();
+
+        // 13 live uniforms + 1 dead uniform (binding 13) -> Step 2 prunes binding 13, leaving 13? Wait:
+        // 13 live uniforms (0..13) + 1 dead uniform (13) = 14 declared; Step 2 prunes 13 -> 13 live (1 over limit).
+        for i in 0..14u32 {
+            let _ = writeln!(wgsl, "@group(0) @binding({i}) var<uniform> cb{i}: Rdna2Cbv;");
+            bindings.push(WgslBindingInfo {
+                group: 0,
+                binding: i,
+                kind: "uniform",
+                name: format!("cb{i}"),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: Some(32),
+                highest_vec4_offset: Some(0),
+                source: Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: i * 32,
+                }),
+            });
+        }
+        // 15 live storage buffers (20..35) + 1 dead unpreserved (35) + 1 dead preserved (36).
+        // Step 2 prunes 35; Step 3 sees 15 live + 1 preserved = 16 SB and 13 UB -> needs 1 SB headroom -> prunes 36!
+        // Step 4 promotes cb12 to read-only-storage -> 12 UB, 16 SB!
+        for i in 0..17u32 {
+            let b = 20 + i;
+            let _ = writeln!(
+                wgsl,
+                "@group(0) @binding({b}) var<storage, read_write> sb{i}: array<u32>;"
+            );
+            bindings.push(WgslBindingInfo {
+                group: 0,
+                binding: b,
+                kind: "storage",
+                name: format!("sb{i}"),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: None,
+                highest_vec4_offset: None,
+                source: Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x400 + i * 32,
+                }),
+            });
+            if i == 16 {
+                preserve.insert((0, b));
+            }
+        }
+        wgsl.push_str(
+            "fn helper() -> u32 { return sb14[0]; }\n\
+             @compute @workgroup_size(1, 1, 1)\nfn main() {\n  var acc: u32 = helper();\n",
+        );
+        for i in 0..13u32 {
+            let _ = writeln!(wgsl, "  acc = acc + cb{i}.data[0].x;");
+        }
+        for i in 0..14u32 {
+            let _ = writeln!(wgsl, "  sb{i}[0] = acc;");
+        }
+        wgsl.push_str("}\n");
+
+        let mut module = naga::front::wgsl::parse_str(&wgsl).expect("parse wgsl");
+        let limits = StageBindingLimits::webgpu_d3d12();
+        let stats =
+            compact_module_bindings(&mut module, &mut bindings, false, false, &preserve, limits);
+
+        assert_eq!(stats.dead_bindings_pruned, 3); // cb13, sb15, preserved sb16
+        assert_eq!(stats.uniform_promoted_to_storage, 1); // cb12
+        let audit = StageBindingLimitAudit::audit_wgsl_bindings(&bindings, false, false, limits);
+        assert!(audit.within_limits(), "audit must pass: {audit:?}");
+        assert_eq!(audit.counts.uniform_buffers, 12);
+        assert_eq!(audit.counts.storage_buffers, 16);
+        // sb14 is referenced ONLY via `helper()`, so it MUST survive!
+        assert!(bindings.iter().any(|b| b.name == "sb14"));
+        assert!(!bindings.iter().any(|b| b.name == "cb13"));
+        assert!(!bindings.iter().any(|b| b.name == "sb15"));
+        assert!(!bindings.iter().any(|b| b.name == "sb16"));
+        validate_and_roundtrip(&module);
     }
 }

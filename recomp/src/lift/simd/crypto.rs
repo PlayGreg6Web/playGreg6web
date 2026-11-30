@@ -94,6 +94,10 @@ impl FunctionLifter<'_> {
                 let i = Self::imm8(ins)?;
                 let a = self.v128(ins, f.a, I64)?;
                 let b = self.v128(ins, f.b, I64)?;
+                if a == "zeroinitializer" || b == "zeroinitializer" {
+                    self.xset(ins.op_register(f.dst), "zeroinitializer", I64)?;
+                    return Ok(true);
+                }
                 let x = self.extract(&a, I64, i & 1);
                 let y = self.extract(&b, I64, (i >> 4) & 1);
                 self.use_helper(Intr::Clmul);
@@ -216,12 +220,12 @@ impl FunctionLifter<'_> {
         self.val(&format!("call <16 x i8> {name}(<16 x i8> {s})"))
     }
 
-    /// Multiplication by x in GF(2^8) of every byte.
+    /// Multiplication by x in GF(2^8) of every byte (`add v, v` avoids `i32.const 1; i8x16.shl`).
     fn xtime(&mut self, v: &str) -> String {
         let t = Ty::v(Elem::I8);
         let hi = self.val(&format!("ashr <16 x i8> {v}, {}", t.splat("7")));
         let red = self.val(&format!("and <16 x i8> {hi}, {}", t.splat("27")));
-        let sh = self.val(&format!("shl <16 x i8> {v}, {}", t.splat("1")));
+        let sh = self.val(&format!("add <16 x i8> {v}, {v}"));
         self.val(&format!("xor <16 x i8> {sh}, {red}"))
     }
 
@@ -234,34 +238,25 @@ impl FunctionLifter<'_> {
         ))
     }
 
-    /// MixColumns: `s'[r] = 2 s[r] ^ 3 s[r+1] ^ s[r+2] ^ s[r+3]` per column.
+    /// MixColumns: `s'[r] = 2 s[r] ^ 3 s[r+1] ^ s[r+2] ^ s[r+3]` per column, factored via
+    /// `t = s ^ rot1(s)` as `xtime(t) ^ rot1(s) ^ rot2(t)` (2 shuffles + 3 xors vs 3 + 4).
     fn mix_columns(&mut self, s: &str) -> String {
-        let x2 = self.xtime(s);
-        let x3 = self.val(&format!("xor <16 x i8> {x2}, {s}"));
-        let r1 = self.rotate_columns(&x3, 1);
-        let r2 = self.rotate_columns(s, 2);
-        let r3 = self.rotate_columns(s, 3);
-        let a = self.val(&format!("xor <16 x i8> {x2}, {r1}"));
-        let b = self.val(&format!("xor <16 x i8> {r2}, {r3}"));
-        self.val(&format!("xor <16 x i8> {a}, {b}"))
+        let r1 = self.rotate_columns(s, 1);
+        let t = self.val(&format!("xor <16 x i8> {s}, {r1}"));
+        let x2t = self.xtime(&t);
+        let r2t = self.rotate_columns(&t, 2);
+        let a = self.val(&format!("xor <16 x i8> {x2t}, {r1}"));
+        self.val(&format!("xor <16 x i8> {a}, {r2t}"))
     }
 
-    /// InvMixColumns: `s'[r] = 14 s[r] ^ 11 s[r+1] ^ 13 s[r+2] ^ 9 s[r+3]` per column.
+    /// InvMixColumns: `M^-1(s) = M^3(s) = MixColumns(s ^ 4 * (s ^ rot2(s)))` in GF(2^8)[x]/(x^4+1),
+    /// eliminating 4 vector xors and 3 shift-count immediates vs the direct `{14,11,13,9}` form.
     fn inv_mix_columns(&mut self, s: &str) -> String {
-        let x2 = self.xtime(s);
-        let x4 = self.xtime(&x2);
-        let x8 = self.xtime(&x4);
-        let x8s = self.val(&format!("xor <16 x i8> {x8}, {s}"));
-        let m9 = x8s.clone();
-        let m11 = self.val(&format!("xor <16 x i8> {x8s}, {x2}"));
-        let m13 = self.val(&format!("xor <16 x i8> {x8s}, {x4}"));
-        let x84 = self.val(&format!("xor <16 x i8> {x8}, {x4}"));
-        let m14 = self.val(&format!("xor <16 x i8> {x84}, {x2}"));
-        let r1 = self.rotate_columns(&m11, 1);
-        let r2 = self.rotate_columns(&m13, 2);
-        let r3 = self.rotate_columns(&m9, 3);
-        let a = self.val(&format!("xor <16 x i8> {m14}, {r1}"));
-        let b = self.val(&format!("xor <16 x i8> {r2}, {r3}"));
-        self.val(&format!("xor <16 x i8> {a}, {b}"))
+        let r2 = self.rotate_columns(s, 2);
+        let d = self.val(&format!("xor <16 x i8> {s}, {r2}"));
+        let x2d = self.xtime(&d);
+        let x4d = self.xtime(&x2d);
+        let u = self.val(&format!("xor <16 x i8> {s}, {x4d}"));
+        self.mix_columns(&u)
     }
 }

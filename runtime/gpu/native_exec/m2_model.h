@@ -241,6 +241,18 @@ inline constexpr LimitSpec kOptionalLimitSpecs[] = {
     {"maxTextureDimension2D", 8192, 16384},
     {"maxTextureDimension3D", 2048, 16384},
     {"maxTextureArrayLayers", 256, 2048},
+    // Per-pass limits a title can exceed (wide MRT sets, many interpolants / vertex streams). The 40 B/sample
+    // case (5 x RGBA8Unorm + RGBA16F-class targets) is over the 32 B default; D3D12 allows 64.
+    {"maxColorAttachments", 8, 16},
+    {"maxColorAttachmentBytesPerSample", 32, 128},
+    {"maxBindGroups", 4, 8},
+    {"maxInterStageShaderVariables", 16, 32},
+    {"maxVertexBuffers", 8, 16},
+    {"maxVertexAttributes", 16, 32},
+    {"maxDynamicUniformBuffersPerPipelineLayout", 8, 16},
+    {"maxComputeInvocationsPerWorkgroup", 256, 1024},
+    {"maxComputeWorkgroupSizeX", 256, 1024},
+    {"maxComputeWorkgroupSizeY", 256, 1024},
 };
 inline constexpr size_t kOptionalLimitCount = sizeof(kOptionalLimitSpecs) / sizeof(kOptionalLimitSpecs[0]);
 

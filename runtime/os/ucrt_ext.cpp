@@ -1,12 +1,14 @@
 #include "os/ucrt_ext.h"
 
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
-#include <random>
 #include <string>
 #include <string_view>
 
@@ -20,42 +22,106 @@ std::recursive_mutex g_locale_lock;
 // MSVC "C" locale ctype table; entry 0 is EOF (-1), __pctype_func() returns &table[1].
 struct CtypeTable {
     uint16_t entries[257]{};
-    CtypeTable() {
-        for (int c = 0; c < 256; ++c) {
-            uint16_t bits = 0;
-            if (c < 0x20 || c == 0x7F) {
-                bits |= PG6_CRT_CT_CONTROL;
-            }
-            if (c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r' || c == ' ') {
-                bits |= PG6_CRT_CT_SPACE;
-            }
-            if (c == '\t' || c == ' ') {
-                bits |= PG6_CRT_CT_BLANK;
-            }
-            if (c >= '0' && c <= '9') {
-                bits |= PG6_CRT_CT_DIGIT | PG6_CRT_CT_HEX;
-            }
-            if (c >= 'A' && c <= 'Z') {
-                bits |= PG6_CRT_CT_UPPER | 0x0100;
-            }
-            if (c >= 'a' && c <= 'z') {
-                bits |= PG6_CRT_CT_LOWER | 0x0100;
-            }
-            if ((c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')) {
-                bits |= PG6_CRT_CT_HEX;
-            }
-            if (c > 0x20 && c < 0x7F && bits == 0) {
-                bits = PG6_CRT_CT_PUNCT;
-            }
-            entries[c + 1] = bits;
-        }
-    }
 };
 
-const CtypeTable& ctype_table() {
-    static const CtypeTable table;
-    return table;
+constexpr CtypeTable make_ctype_table() {
+    CtypeTable t{};
+    for (int c = 0; c < 256; ++c) {
+        uint16_t bits = 0;
+        if (c < 0x20 || c == 0x7F) {
+            bits |= PG6_CRT_CT_CONTROL;
+        }
+        if (c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r' || c == ' ') {
+            bits |= PG6_CRT_CT_SPACE;
+        }
+        if (c == '\t' || c == ' ') {
+            bits |= PG6_CRT_CT_BLANK;
+        }
+        if (c >= '0' && c <= '9') {
+            bits |= PG6_CRT_CT_DIGIT | PG6_CRT_CT_HEX;
+        }
+        if (c >= 'A' && c <= 'Z') {
+            bits |= PG6_CRT_CT_UPPER | 0x0100;
+        }
+        if (c >= 'a' && c <= 'z') {
+            bits |= PG6_CRT_CT_LOWER | 0x0100;
+        }
+        if ((c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f')) {
+            bits |= PG6_CRT_CT_HEX;
+        }
+        if (c > 0x20 && c < 0x7F && bits == 0) {
+            bits = PG6_CRT_CT_PUNCT;
+        }
+        t.entries[c + 1] = bits;
+    }
+    return t;
 }
+
+inline constexpr CtypeTable kCtypeTable = make_ctype_table();
+
+// Fast ASCII UTF-16 -> UTF-8 into stack buffer; returns false on non-ASCII or overflow.
+bool try_utf16_ascii_to_buf(const uint16_t* src, char* dst, size_t cap) {
+    size_t i = 0;
+    for (;;) {
+        const uint16_t u = src[i];
+        if (u == 0) {
+            if (i >= cap) {
+                return false;
+            }
+            dst[i] = '\0';
+            return true;
+        }
+        if (u >= 0x80u || i + 1 >= cap) {
+            return false;
+        }
+        dst[i] = static_cast<char>(u);
+        ++i;
+    }
+}
+
+uint64_t splitmix64_next(uint64_t& x) {
+    uint64_t z = (x += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+std::atomic<uint64_t> g_rand_seed_counter{0x243F6A8885A308D3ULL};
+
+struct FastPrng {
+    uint64_t s[4]{};
+    bool seeded = false;
+
+    void ensure_seeded() {
+        if (seeded) [[likely]] {
+            return;
+        }
+        const uint64_t now = static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        const uint64_t tid_mix = reinterpret_cast<uintptr_t>(this);
+        uint64_t seed = g_rand_seed_counter.fetch_add(0x9E3779B97F4A7C15ULL,
+                                                      std::memory_order_relaxed) ^
+                        now ^ (tid_mix << 17);
+        for (uint64_t& w : s) {
+            w = splitmix64_next(seed);
+        }
+        seeded = true;
+    }
+
+    uint32_t next_u32() {
+        ensure_seeded();
+        const uint64_t r = s[1] * 5ULL;
+        const uint64_t result = ((r << 7) | (r >> 57)) * 9ULL;
+        const uint64_t t = s[1] << 17;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= t;
+        s[3] = (s[3] << 45) | (s[3] >> 19);
+        return static_cast<uint32_t>(result >> 32);
+    }
+};
 
 // ___lc_locale_name_func(): LC_ALL .. LC_TIME names, all null in the "C" locale.
 uint16_t* g_locale_names[6] = {};
@@ -236,7 +302,7 @@ int32_t pg6_crt_mb_cur_max_func(void) {
 }
 
 const uint16_t* pg6_crt_pctype_func(void) {
-    return ctype_table().entries + 1;
+    return kCtypeTable.entries + 1;
 }
 
 char* pg6_crt_setlocale(int32_t category, const char* locale) {
@@ -343,11 +409,11 @@ uint16_t* pg6_crt_wcsdup(const uint16_t* str) {
 }
 
 size_t pg6_crt_strncnt(const char* str, size_t max_count) {
-    size_t len = 0;
-    while (len < max_count && str[len] != '\0') {
-        ++len;
+    if (str == nullptr || max_count == 0) {
+        return 0;
     }
-    return len;
+    const void* nul = std::memchr(str, '\0', max_count);
+    return nul != nullptr ? static_cast<size_t>(static_cast<const char*>(nul) - str) : max_count;
 }
 
 // --- heap ------------------------------------------------------------------
@@ -368,8 +434,8 @@ int32_t pg6_crt_rand_s(uint32_t* value) {
         *pg6_crt_errno() = PG6_CRT_EINVAL;
         return PG6_CRT_EINVAL;
     }
-    thread_local std::mt19937_64 engine{std::random_device{}()};
-    *value = static_cast<uint32_t>(engine());
+    thread_local FastPrng t_prng;
+    *value = t_prng.next_u32();
     return 0;
 }
 
@@ -432,6 +498,12 @@ FILE* pg6_crt_wfsopen(const uint16_t* filename, const uint16_t* mode, int32_t sh
     if (filename == nullptr || mode == nullptr) {
         *pg6_crt_errno() = PG6_CRT_EINVAL;
         return nullptr;
+    }
+    char fname_buf[512];
+    char mode_buf[32];
+    if (try_utf16_ascii_to_buf(filename, fname_buf, sizeof(fname_buf)) &&
+        try_utf16_ascii_to_buf(mode, mode_buf, sizeof(mode_buf))) {
+        return playgta6::os::ucrt_detail::sandbox_fopen(fname_buf, mode_buf);
     }
     const std::string fname_utf8 = playgta6::os::ucrt_detail::utf16_to_utf8(filename);
     const std::string mode_utf8 = playgta6::os::ucrt_detail::utf16_to_utf8(mode);
@@ -562,17 +634,36 @@ size_t pg6_crt_wcsftime_lc(uint16_t* buffer,
         return 0;
     }
     // Literal units are copied as they are; each %-specification is formatted narrow (its
-    // output is ASCII in the "C" locale) and widened.
-    std::u16string out;
+    // output is ASCII in the "C" locale) and widened. Use a 256-unit stack buffer first to
+    // avoid heap allocation for typical timestamp formats while preserving EINVAL precedence.
+    uint16_t stack_out[256];
+    size_t out_len = 0;
+    std::u16string overflow;
+    auto append_unit = [&](uint16_t u) {
+        if (overflow.empty() && out_len < sizeof(stack_out) / sizeof(stack_out[0])) {
+            stack_out[out_len++] = u;
+            return;
+        }
+        if (overflow.empty()) {
+            overflow.reserve(512);
+            for (size_t k = 0; k < out_len; ++k) {
+                overflow.push_back(static_cast<char16_t>(stack_out[k]));
+            }
+        }
+        overflow.push_back(static_cast<char16_t>(u));
+        ++out_len;
+    };
     for (size_t i = 0; format[i] != 0;) {
         if (format[i] != '%') {
-            out.push_back(static_cast<char16_t>(format[i++]));
+            append_unit(format[i++]);
             continue;
         }
-        std::string spec = "%";
+        char spec[4];
+        size_t slen = 0;
+        spec[slen++] = '%';
         ++i;
         if (format[i] == '#') {
-            spec.push_back('#');
+            spec[slen++] = '#';
             ++i;
         }
         if (format[i] == 0 || format[i] > 0x7F) {
@@ -580,23 +671,30 @@ size_t pg6_crt_wcsftime_lc(uint16_t* buffer,
             buffer[0] = 0;
             return 0;
         }
-        spec.push_back(static_cast<char>(format[i++]));
+        spec[slen++] = static_cast<char>(format[i++]);
+        spec[slen] = '\0';
         char piece[256];
-        const size_t n = pg6_crt_strftime(piece, sizeof(piece), spec.c_str(), tm_ptr);
+        const size_t n = pg6_crt_strftime(piece, sizeof(piece), spec, tm_ptr);
         for (size_t k = 0; k < n; ++k) {
-            out.push_back(static_cast<char16_t>(static_cast<uint8_t>(piece[k])));
+            append_unit(static_cast<uint8_t>(piece[k]));
         }
     }
-    if (out.size() + 1 > max_size) {
+    if (out_len + 1 > max_size) {
         buffer[0] = 0;
         *pg6_crt_errno() = PG6_CRT_ERANGE;
         return 0;
     }
-    for (size_t k = 0; k < out.size(); ++k) {
-        buffer[k] = static_cast<uint16_t>(out[k]);
+    if (overflow.empty()) {
+        if (out_len != 0) {
+            std::memcpy(buffer, stack_out, out_len * sizeof(uint16_t));
+        }
+    } else {
+        for (size_t k = 0; k < out_len; ++k) {
+            buffer[k] = static_cast<uint16_t>(overflow[k]);
+        }
     }
-    buffer[out.size()] = 0;
-    return out.size();
+    buffer[out_len] = 0;
+    return out_len;
 }
 
 // --- the other redistributables --------------------------------------------
@@ -687,8 +785,23 @@ uint32_t pg6_crt_wcstoul(const uint16_t* str, uint16_t** end, int32_t base) {
         return 0;
     }
     // Digits, signs, prefixes and white space are ASCII; any other unit ends the number.
-    std::string narrow;
-    for (size_t i = 0; str[i] != 0; ++i) {
+    char stack_narrow[128];
+    size_t len = 0;
+    while (len < sizeof(stack_narrow) - 1 && str[len] != 0) {
+        stack_narrow[len] = str[len] < 0x80 ? static_cast<char>(str[len]) : '\x01';
+        ++len;
+    }
+    if (str[len] == 0) {
+        stack_narrow[len] = '\0';
+        char* narrow_end = nullptr;
+        const uint32_t value = pg6_crt_strtoul(stack_narrow, &narrow_end, base);
+        if (end != nullptr) {
+            *end = const_cast<uint16_t*>(str) + (narrow_end - stack_narrow);
+        }
+        return value;
+    }
+    std::string narrow(stack_narrow, len);
+    for (size_t i = len; str[i] != 0; ++i) {
         narrow.push_back(str[i] < 0x80 ? static_cast<char>(str[i]) : '\x01');
     }
     char* narrow_end = nullptr;
