@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import browser_parity_guard as bpg  # noqa: E402
 import guest_symbols as gs  # noqa: E402
 import screen_flow as sf  # noqa: E402
 
@@ -715,6 +716,12 @@ def summarize(report: dict[str, Any], syms: "gs.PeSymbols | None" = None, hard_s
     if pw:
         L.append(f"prewarm: {_i(pw.get('prewarmed'))} built, {_i(pw.get('hit_before_use'))} hit before use, "
                  f"{_i(pw.get('wasted'))} wasted, {_i(pw.get('failed'))} failed")
+    parity_findings = bpg.evaluate_browser_parity(report)
+    if parity_findings:
+        L += bpg.format_browser_parity_lines(parity_findings)
+        enforcement = bpg.enforce_browser_parity(report, findings=parity_findings)
+        if enforcement.failed:
+            L.append(enforcement.banner)
     return "\n".join(L)
 
 
@@ -920,6 +927,7 @@ def compare(a: dict[str, Any], b: dict[str, Any]) -> str:
     if ta or tb:
         L.append("binding fallbacks top: A " + (", ".join(f"{k} x{v}" for k, v in ta.items()) or "none")
                  + "  |  B " + (", ".join(f"{k} x{v}" for k, v in tb.items()) or "none"))
+    L += bpg.format_browser_parity_diff_lines(bpg.evaluate_browser_parity(a), bpg.evaluate_browser_parity(b))
     L.append(f"{regress} regression(s), {improve} improvement(s)")
     return "\n".join(L)
 
@@ -957,16 +965,60 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--root", default="H:/", help="build-dir root for --compare-last (see tools/run_history.py)")
     ap.add_argument("--no-feed", action="store_true", help="do not record the stop in <run root>/stops_seen.json")
     ap.add_argument("--pe", help="game PE (read-only) to name fault addresses")
+    ap.add_argument("--json", action="store_true", dest="json_output",
+                    help="emit structured JSON including browser_parity findings")
     args = ap.parse_args(argv)
     try:
         if args.compare_last is not None:
             runs = last_runs(args.root, args.compare_last)
-            print(f"A {runs[0].parent}\nB {runs[-1].parent}")
-            print(compare(load(runs[0]), load(runs[-1])))
+            rep_a, rep_b = load(runs[0]), load(runs[-1])
+            enforcement = bpg.enforce_browser_parity(rep_b)
+            if args.json_output:
+                print(json.dumps({
+                    "a": str(runs[0].parent),
+                    "b": str(runs[-1].parent),
+                    "compare": compare(rep_a, rep_b),
+                    "browser_parity_findings_a": [f.to_dict() for f in bpg.evaluate_browser_parity(rep_a)],
+                    "browser_parity_findings_b": [f.to_dict() for f in enforcement.findings],
+                    "browser_parity_failed": enforcement.failed,
+                }, indent=2))
+            else:
+                print(f"A {runs[0].parent}\nB {runs[-1].parent}")
+                print(compare(rep_a, rep_b))
+            if enforcement.failed:
+                print(enforcement.banner, file=sys.stderr)
+                return enforcement.exit_code
         elif args.compare:
-            print(compare(load(args.compare[0]), load(args.compare[1])))
+            rep_a, rep_b = load(args.compare[0]), load(args.compare[1])
+            enforcement = bpg.enforce_browser_parity(rep_b)
+            if args.json_output:
+                print(json.dumps({
+                    "compare": compare(rep_a, rep_b),
+                    "browser_parity_findings_a": [f.to_dict() for f in bpg.evaluate_browser_parity(rep_a)],
+                    "browser_parity_findings_b": [f.to_dict() for f in enforcement.findings],
+                    "browser_parity_failed": enforcement.failed,
+                }, indent=2))
+            else:
+                print(compare(rep_a, rep_b))
+            if enforcement.failed:
+                print(enforcement.banner, file=sys.stderr)
+                return enforcement.exit_code
         elif args.report:
-            print(render_path(args.report, args.pe, not args.no_feed))
+            rep = load(args.report)
+            enforcement = bpg.enforce_browser_parity(rep)
+            if args.json_output:
+                print(json.dumps({
+                    "summary": render_path(args.report, args.pe, not args.no_feed),
+                    "facts": numeric_facts(rep),
+                    "browser_parity_findings": [f.to_dict() for f in enforcement.findings],
+                    "browser_parity_failed": enforcement.failed,
+                }, indent=2))
+                if enforcement.failed:
+                    print(enforcement.banner, file=sys.stderr)
+            else:
+                print(render_path(args.report, args.pe, not args.no_feed))
+            if enforcement.failed:
+                return enforcement.exit_code
         else:
             ap.error("give a report or --compare A B")
     except (OSError, ValueError) as exc:

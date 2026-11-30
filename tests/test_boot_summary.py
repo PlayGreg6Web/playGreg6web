@@ -201,8 +201,10 @@ class BootSummaryTest(unittest.TestCase):
         self.assertIn("-2", text)
         self.assertIn("+10,000", text)
         with tempfile.TemporaryDirectory() as d:
-            (Path(d) / "boot-report.json").write_text(json.dumps(a), encoding="utf-8")
+            (Path(d) / "boot-report.json").write_text(json.dumps(b), encoding="utf-8")
             self.assertEqual(bs.main([d]), 0)
+            (Path(d) / "boot-report.json").write_text(json.dumps(a), encoding="utf-8")
+            self.assertEqual(bs.main([d]), 2)
             self.assertEqual(bs.main([str(Path(d) / "missing.json")]), 2)
 
     def test_compare_marks_regressions_and_improvements(self):
@@ -237,6 +239,7 @@ class BootSummaryTest(unittest.TestCase):
                 rd = Path(d) / "pg6x" / "runs" / name
                 rd.mkdir(parents=True)
                 rep = base()
+                rep["native_executor"]["device_errors"] = 0
                 rep["elapsed_ms"] = 1000 * (i + 1)
                 (rd / "boot-report.json").write_text(json.dumps(rep), encoding="utf-8")
                 os.utime(rd / "boot-report.json", (1000 + i, 1000 + i))

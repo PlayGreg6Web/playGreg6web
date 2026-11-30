@@ -90,6 +90,7 @@ from typing import Callable, Mapping, Sequence
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boot_summary  # noqa: E402
+import browser_parity_guard  # noqa: E402
 import compare_boot_reports  # noqa: E402
 import find_chrome  # noqa: E402
 import guest_symbols  # noqa: E402
@@ -1334,7 +1335,6 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
         hs_md = None
     annotate_report(report, args.preset, run_dir.name, cmd[len(harness_command(harness)):], harness, hs_md)
     report["boot_lock"] = lock_info
-    (run_dir / "boot-report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     presents = timeline_presents(report)
     log_text = ""
     try:
@@ -1347,7 +1347,10 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
         if not times and ipath.is_file():
             times = screen_timeline.parse_input_times(ipath.read_text(encoding="utf-8"))
         report["screen_timeline"] = screen_timeline.build_timeline(presents, times)
-        (run_dir / "boot-report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    parity_enforcement = browser_parity_guard.enforce_browser_parity(report)
+    report["browser_parity_findings"] = [f.to_dict() for f in parity_enforcement.findings]
+    report["browser_parity_failed"] = parity_enforcement.failed
+    (run_dir / "boot-report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     text = digest(report, code)
     waits = input_wait_line(log_text)
     if waits:
@@ -1363,6 +1366,11 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
             text += NL + NL.join(missed)
     if report.get("present_samples"):
         text += NL + screen_flow.render(screen_flow.detect_from_report(report)).replace("\n", NL)
+    parity_lines = browser_parity_guard.format_browser_parity_lines(parity_enforcement.findings)
+    if parity_lines:
+        text += NL + NL.join(parity_lines)
+    if parity_enforcement.failed:
+        text += NL + parity_enforcement.banner.replace("\n", NL)
     (run_dir / "digest.txt").write_text(text + "\n", encoding="utf-8")
     print(text)
     try:
@@ -1380,9 +1388,11 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
         with (run_dir / "digest.txt").open("a", encoding="utf-8") as f:
             f.write(NL.join(tlines) + NL)
         print(NL.join(tlines))
-    if args.baseline:
-        return compare_with_baseline(args, run_dir, runs_dir)
-    return 0
+    baseline_code = compare_with_baseline(args, run_dir, runs_dir) if args.baseline else 0
+    if parity_enforcement.failed:
+        print(parity_enforcement.banner, file=sys.stderr)
+        return parity_enforcement.exit_code
+    return baseline_code
 
 
 def compare_with_baseline(args, run_dir: Path, runs_dir: Path) -> int:
