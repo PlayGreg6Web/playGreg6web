@@ -86,8 +86,9 @@ How to run it: [quick start](PLAY_LOCALLY.md#quick-start-play-natively-windows).
 
 Native gets through the account picker and the setup screens; the intro video and the loading art render; the title
 then streams its world and reaches the **3D phase at about 35 to 80 s, where it runs at about 3 fps**. Std shader
-pack reflection covers 31,777 of 31,822 shaders (#1735). Music has not started yet; the audio probe counters in the
-boot report (#1737) are the way to diagnose that. The page-table crash is fixed (#2101).
+pack reflection covers 31,777 of 31,822 shaders (#1735). Music has not started yet: the XMA decoder cannot decode real
+frames and the way forward is an owner decision ([XMA_AUDIO_DECISION.md](XMA_AUDIO_DECISION.md)); the audio probe counters in the
+boot report (#1737) show it. The page-table crash is fixed (#2101).
 
 - **The 3D scene layer is black.** Its b6 per-instance buffer writers have `unresolved` sidecar bindings (translator
   side, tracked on #663); the runtime logs the unresolved binding entries per shader (#2485) and
@@ -110,7 +111,7 @@ Pending owner decisions for the native runtime (agents implement none of them):
 
 - The patched Dawn build (#2408): caches the indirect-dispatch validation params buffer so each
   `DispatchWorkgroupsIndirect` stops creating two resources; two patches under `third_party/dawn/`, built once into a per-user cache.
-- The XMA codebooks licence: where the decoder's codebook data may come from.
+- The XMA codebooks licence: where the decoder's codebook data may come from (options and recommendation: [XMA_AUDIO_DECISION.md](XMA_AUDIO_DECISION.md)).
 - The BCPack tables file: none is created or committed here, you supply it at run time (`--bcpack-tables`, [BCPACK.md](BCPACK.md)).
 
 Also open: `XUserGetTokenAndSignatureResult` (slot 25) offline HRESULT. `XNetworking` slots 3/4/5/8/9/10/14 already
