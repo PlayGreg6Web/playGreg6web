@@ -2008,6 +2008,51 @@ void test_inflight_sub_pipes() {
     CHECK(t.json().find("{\"more\": 2, \"more_dispatches\": 2}]") != std::string::npos);
 }
 
+// Per-submit GPU-busy time: a submit queued behind a running one is charged only from the previous
+// completion, so a long submit does not make the ones behind it look long too.
+void test_submit_gpu_times() {
+    using namespace playgta6::gpu::native_exec;
+    constexpr uint64_t ms = 1000000ull;
+    SubmitGpuTimes t;
+    CHECK(t.note(0, 3 * ms) == 3 * ms);              // < 4 ms
+    CHECK(t.note(1 * ms, 2203 * ms) == 2200 * ms);   // queued behind the first: busy from 3 ms, >= 2000 ms
+    CHECK(t.note(10 * ms, 2263 * ms) == 60 * ms);    // submitted while the second ran
+    CHECK(t.note(5000 * ms, 5000 * ms) == 0);        // idle GPU, done at once: < 1 ms
+    CHECK(t.total() == 4 && t.max_ns() == 2200 * ms);
+    CHECK(t.count(0) == 1 && t.count(1) == 1 && t.count(4) == 1 && t.count(SubmitGpuTimes::kBuckets - 1) == 1);
+    CHECK(t.json() == "{\"submits\": 4, \"busy_ms\": 2263, \"max_ms\": 2200, \"buckets\": {\"<1ms\": 1, \"<4ms\": 1, "
+                      "\"<16ms\": 0, \"<50ms\": 0, \"<100ms\": 1, \"<250ms\": 0, \"<500ms\": 0, \"<1000ms\": 0, "
+                      "\"<2000ms\": 0, \">=2000ms\": 1}}");
+    // A new device: completions restart from its own submits.
+    t.reset_timeline();
+    CHECK(t.note(100 * ms, 120 * ms) == 20 * ms);
+}
+
+// A runtime helper's text in one line: declarations, the @compute line, the entry point and its first statement.
+void test_inline_wgsl_signature() {
+    using namespace playgta6::gpu::native_exec;
+    const std::string copy =
+        "@group(0) @binding(0) var src: texture_2d<f32>;\n"
+        "@group(0) @binding(1) var dst: texture_storage_2d<rgba8unorm, write>;\n"
+        "@compute @workgroup_size(8, 8, 1)\n"
+        "fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {\n"
+        "  if (any(id.xy >= textureDimensions(dst))) { return; }\n"
+        "  textureStore(dst, id.xy, textureLoad(src, id.xy, 0));\n"
+        "}\n";
+    CHECK(inline_wgsl_signature(copy) ==
+          "@group(0) @binding(0) var src: texture_2d<f32>; | @group(0) @binding(1) var dst: "
+          "texture_storage_2d<rgba8unorm, write>; | @compute @workgroup_size(8, 8, 1) | fn cs_main(@builtin("
+          "global_invocation_id) id: vec3<u32>) { | if (any(id.xy >= textureDimensions(dst))) { return; }");
+    // The entry point on the @compute line; other functions are skipped.
+    const std::string one = "const N: u32 = 4u;\nfn helper() -> u32 { return 1u; }\n"
+                            "@compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>) {\n"
+                            "    let i = g.x;\n    x[i] = 0u;\n}\n";
+    CHECK(inline_wgsl_signature(one) ==
+          "const N: u32 = 4u; | @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) g: vec3<u32>) { | let i = g.x;");
+    CHECK(inline_wgsl_signature(copy, 20).size() == 20);
+    CHECK(inline_wgsl_signature("").empty());
+}
+
 void test_gpu_stall_watch() {
     constexpr uint64_t ms = 1000000ull;
     GpuStallWatch w(8000 * ms);
@@ -2758,6 +2803,8 @@ int main() {
     test_gpu_stall_watch();
     test_inflight_record();
     test_inflight_sub_pipes();
+    test_submit_gpu_times();
+    test_inline_wgsl_signature();
     test_dispatch_watch();
     test_adapter_model();
     test_usage_scope_model();

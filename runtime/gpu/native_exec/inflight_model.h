@@ -124,6 +124,13 @@ public:
         p.groups += groups;
     }
     void clear() { pipes_.clear(); }
+    // The inline modules (text hashes) the submit dispatched.
+    std::vector<uint64_t> inline_hashes() const {
+        std::vector<uint64_t> v;
+        for (const auto& [k, p] : pipes_)
+            if (!k.hash && k.inline_hash) v.push_back(k.inline_hash);
+        return v;
+    }
 
     // Every compute shader of the submit: the ones with indirect dispatches first, then by dispatch count.
     // An inline module's entry has "cs": 0 plus "inline": the hash of its WGSL text.
@@ -154,6 +161,89 @@ public:
 
 private:
     std::map<SubPipeKey, Pipe> pipes_;  // ordered: equal counts list by hash, then inline hash
+};
+
+// A runtime helper's WGSL (an inline module) in one line, so a loss record's "inline" text hash can be told
+// apart without the text: its declarations (@group / const / struct lines), the @compute line and the first
+// statement of the entry point, joined by " | " and cut to max_chars.
+inline std::string inline_wgsl_signature(const std::string& text, size_t max_chars = 360) {
+    std::string o;
+    bool in_entry = false;
+    size_t at = 0;
+    while (at < text.size() && o.size() < max_chars) {
+        size_t nl = text.find('\n', at);
+        if (nl == std::string::npos) nl = text.size();
+        size_t b = at, e = nl;
+        while (b < e && (text[b] == ' ' || text[b] == '\t')) ++b;
+        while (e > b && (text[e - 1] == ' ' || text[e - 1] == '\t' || text[e - 1] == '\r')) --e;
+        const std::string line = text.substr(b, e - b);
+        at = nl + 1;
+        if (line.empty()) continue;
+        bool keep = false;
+        if (in_entry) {
+            keep = true;  // the entry point's first statement
+            in_entry = false;
+        } else if (line.rfind("@group", 0) == 0 || line.rfind("const ", 0) == 0 || line.rfind("struct ", 0) == 0 ||
+                   line.rfind("@compute", 0) == 0) {
+            keep = true;
+            in_entry = line.rfind("@compute", 0) == 0 && line.find("fn ") != std::string::npos;
+        } else if (line.rfind("fn cs_main(", 0) == 0 || line.rfind("fn main(", 0) == 0) {
+            keep = true;
+            in_entry = true;
+        }
+        if (!keep) continue;
+        if (!o.empty()) o += " | ";
+        o += line;
+    }
+    if (o.size() > max_chars) o.resize(max_chars);
+    return o;
+}
+
+// The GPU-busy time of each completed submit and their distribution. Submits run in order, so submit i keeps
+// the GPU busy from max(its submit time, the previous completion) to its completion; time spent waiting behind
+// an earlier submit is not its own. (Measured on the CPU from OnSubmittedWorkDone: an upper bound that also
+// holds the callback's latency.) Pure logic.
+class SubmitGpuTimes {
+public:
+    // Bucket upper edges (ms); the last bucket is ">= the last edge".
+    static constexpr uint64_t kEdgesMs[] = {1, 4, 16, 50, 100, 250, 500, 1000, 2000};
+    static constexpr size_t kBuckets = sizeof(kEdgesMs) / sizeof(kEdgesMs[0]) + 1;
+
+    // Submit made at submit_ns finished at done_ns; returns its busy time.
+    uint64_t note(uint64_t submit_ns, uint64_t done_ns) {
+        const uint64_t from = std::max(submit_ns, last_done_ns_);
+        const uint64_t busy = done_ns > from ? done_ns - from : 0;
+        last_done_ns_ = std::max(last_done_ns_, done_ns);
+        size_t b = 0;
+        while (b + 1 < kBuckets && busy >= kEdgesMs[b] * 1000000ull) ++b;
+        ++counts_[b];
+        ++total_;
+        busy_ns_ += busy;
+        max_ns_ = std::max(max_ns_, busy);
+        return busy;
+    }
+    // A lost device / recovery: the next completion starts a new timeline.
+    void reset_timeline() { last_done_ns_ = 0; }
+    uint64_t max_ns() const { return max_ns_; }
+    uint64_t count(size_t bucket) const { return bucket < kBuckets ? counts_[bucket] : 0; }
+    uint64_t total() const { return total_; }
+
+    // {"submits": n, "busy_ms": t, "max_ms": m, "buckets": {"<1ms": a, "<4ms": b, ..., ">=2000ms": z}}
+    std::string json() const {
+        std::string o = "{\"submits\": " + std::to_string(total_) + ", \"busy_ms\": " + std::to_string(busy_ns_ / 1000000ull) +
+                        ", \"max_ms\": " + std::to_string(max_ns_ / 1000000ull) + ", \"buckets\": {";
+        for (size_t b = 0; b < kBuckets; ++b) {
+            if (b) o += ", ";
+            o += b + 1 < kBuckets ? "\"<" + std::to_string(kEdgesMs[b]) + "ms\": "
+                                  : "\">=" + std::to_string(kEdgesMs[kBuckets - 2]) + "ms\": ";
+            o += std::to_string(counts_[b]);
+        }
+        return o + "}}";
+    }
+
+private:
+    uint64_t counts_[kBuckets] = {};
+    uint64_t total_ = 0, busy_ns_ = 0, max_ns_ = 0, last_done_ns_ = 0;
 };
 
 }  // namespace playgta6::gpu::native_exec

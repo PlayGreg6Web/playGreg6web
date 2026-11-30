@@ -3567,6 +3567,7 @@ struct NativeExecutor::Impl {
         sub_pipes.clear();
         ++submit_epoch;  // completions of the old device's submits are ignored
         submits_done = submit_seq = 0;
+        submit_gpu_times.reset_timeline();
         const uint64_t t1 = now_ns();
         if (surface && surface_configured) surface.Unconfigure();
         surface_configured = false;
@@ -3821,6 +3822,7 @@ struct NativeExecutor::Impl {
         if (!time_table->lookup(hash, kind, &st)) return;
         const uint64_t avg = st.total_ns / st.passes;
         sub_est_ns += avg;
+        sub_est_max_ns += st.max_ns;
         if (avg > sub_top_ns) {
             sub_top_ns = avg;
             sub_top_max_ns = st.max_ns;
@@ -3838,9 +3840,11 @@ struct NativeExecutor::Impl {
         uint64_t draws = 0, dispatches = 0, indirect = 0, snapshot_bytes = 0, max_draw_work = 0, max_groups = 0;
         // Passes, their estimated GPU time and the heaviest one (timing key, average / max measured ns).
         uint64_t passes = 0, est_ns = 0, top_hash = 0, top_ns = 0, top_max_ns = 0, max_groups_hash = 0;
+        uint64_t est_max_ns = 0;  // the passes' summed measured maxima: the submit's worst case seen so far
         uint64_t max_groups_inline = 0;  // max_groups_hash 0: the inline module's text hash (SubPipeKey)
         bool top_compute = false;
         std::string pipes;  // JSON: the compute shaders it dispatched (SubPipeTally::json)
+        std::vector<uint64_t> inlines;  // the inline modules among them (text hashes; named at a loss)
     };
     // The compute shaders of the submit being built (inflight_model.h).
     SubPipeTally sub_pipes;
@@ -3859,8 +3863,12 @@ struct NativeExecutor::Impl {
     uint64_t sub_draws0 = 0, sub_dispatches0 = 0, sub_snap0 = 0;
     uint64_t sub_indirect = 0, sub_max_draw_work = 0, sub_max_groups = 0;
     SubPipeKey sub_max_groups_key;
-    uint64_t sub_passes = 0, sub_est_ns = 0, sub_top_hash = 0, sub_top_ns = 0, sub_top_max_ns = 0;
+    uint64_t sub_passes = 0, sub_est_ns = 0, sub_est_max_ns = 0, sub_top_hash = 0, sub_top_ns = 0, sub_top_max_ns = 0;
     bool sub_top_compute = false;
+    SubmitGpuTimes submit_gpu_times;  // per-submit GPU-busy time (inflight_model.h)
+    // Inline compute modules (runtime helpers) by text hash: their one-line signature for the loss record.
+    std::unordered_map<uint64_t, std::string> inline_sigs;
+    static constexpr size_t kMaxInlineSigs = 4096;
 
     // A direct draw's vertex (index) x instance count above kMaxDrawWork: the instances are cut so the draw
     // stays within it (a garbage count would keep the GPU busy for seconds: a TDR).
@@ -3893,15 +3901,17 @@ struct NativeExecutor::Impl {
         sub_snap0 = stats.usage_snapshot_bytes;
         f.passes = sub_passes;
         f.est_ns = sub_est_ns;
+        f.est_max_ns = sub_est_max_ns;
         f.top_hash = sub_top_hash;
         f.top_ns = sub_top_ns;
         f.top_max_ns = sub_top_max_ns;
         f.top_compute = sub_top_compute;
         f.pipes = sub_pipes.json();
+        f.inlines = sub_pipes.inline_hashes();
         sub_pipes.clear();
         stats.submit_est_max_ns = std::max(stats.submit_est_max_ns, sub_est_ns);
         sub_indirect = sub_max_draw_work = sub_max_groups = 0;
-        sub_passes = sub_est_ns = sub_top_hash = sub_top_ns = sub_top_max_ns = 0;
+        sub_passes = sub_est_ns = sub_est_max_ns = sub_top_hash = sub_top_ns = sub_top_max_ns = 0;
         sub_top_compute = false;
         inflight.track(f);
         ++stats.submits_tracked;
@@ -3931,6 +3941,7 @@ struct NativeExecutor::Impl {
                 stats.submit_gpu_max_ns = dt;
                 stats.submit_gpu_max_frame = f->frame;
             }
+            submit_gpu_times.note(f->t_ns, t);
         }
         inflight.complete(seq);
     }
@@ -3955,7 +3966,8 @@ struct NativeExecutor::Impl {
                  hash_hex(f.max_groups_hash) + "\"" +
                  (f.max_groups_inline ? ", \"max_groups_inline\": \"" + hash_hex(f.max_groups_inline) + "\"" : std::string()) +
                  ", \"passes\": " + std::to_string(f.passes) +
-                 ", \"est_gpu_ms\": " + std::to_string(f.est_ns / 1000000ull) + ", \"top_pass\": {\"hash\": \"" +
+                 ", \"est_gpu_ms\": " + std::to_string(f.est_ns / 1000000ull) +
+                 ", \"est_gpu_max_ms\": " + std::to_string(f.est_max_ns / 1000000ull) + ", \"top_pass\": {\"hash\": \"" +
                  hash_hex(f.top_hash) + "\", \"kind\": \"" + (f.top_compute ? "compute" : "render") +
                  "\", \"avg_ms\": " + std::to_string(f.top_ns / 1000000ull) + ", \"max_ms\": " +
                  std::to_string(f.top_max_ns / 1000000ull) + "}, \"compute_shaders\": " + f.pipes + "}";
@@ -3969,6 +3981,13 @@ struct NativeExecutor::Impl {
         }
         o += "]";
         stats.device_lost_inflight = o;
+        // The runtime helpers (inline modules) the record names, so their text hashes can be read.
+        std::set<uint64_t> named;
+        for (const InflightSubmit& f : inflight.kept())
+            for (uint64_t h : f.inlines)
+                if (named.insert(h).second)
+                    if (auto it = inline_sigs.find(h); it != inline_sigs.end())
+                        std::fprintf(stderr, "[native_exec] in-flight inline cs %s: %s\n", hash_hex(h).c_str(), it->second.c_str());
         inflight.clear();
     }
 
@@ -5250,6 +5269,8 @@ struct NativeExecutor::Impl {
         e->stage = h.stage;
         e->hash = shader_hash;
         e->reflect_hash = text_hash;
+        if (h.stage == 2 && !shader_hash && !trimmed.empty() && inline_sigs.size() < kMaxInlineSigs)
+            inline_sigs.try_emplace(text_hash, inline_wgsl_signature(raw));
         maybe_inject_rt_bvh_prelude(code, playgta6::gpu::rt_bvh::prelude_wgsl(), false, &code);
         e->explicit_ep = extract_wgsl_entry_point(code, stage_name);
         e->module = make_module(code);
@@ -12443,7 +12464,10 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             if (compute) {
                 if (const auto* sc = std::get_if<SetComputePipelineCmd>(&c)) {
                     auto it = compute_hash.find(sc->id);
-                    return it != compute_hash.end() ? it->second : 0;
+                    if (it != compute_hash.end() && it->second) return it->second;
+                    // An inline module (a runtime helper) is timed under its text hash, not lumped under 0.
+                    auto in = compute_inline_hash.find(sc->id);
+                    return in != compute_inline_hash.end() ? in->second : 0;
                 }
             } else if (const auto* sp = std::get_if<SetPipelineCmd>(&c)) {
                 auto it = render_pipelines.find(sp->id);
@@ -13606,6 +13630,7 @@ std::string NativeExecutor::stats_json() const {
     num("gpu_stall_threshold_ms", impl_->gpu_stall_threshold / 1000000ull);
     if (!st.recovery_timeline.empty()) j += "\"recovery_timeline\": " + st.recovery_timeline + ", ";
     num("submit_gpu_max_frame", st.submit_gpu_max_frame);
+    j += "\"submit_gpu_hist\": " + impl_->submit_gpu_times.json() + ", ";
     num("draws_clamped", st.draws_clamped);
     num("textures_destroyed", st.textures_destroyed);
     num("buffers_destroyed", st.buffers_destroyed);
