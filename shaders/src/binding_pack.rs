@@ -35,6 +35,9 @@ use crate::rdna2_to_wgsl::{
 };
 use crate::reflect::{SidecarBinding, SidecarBindingKind};
 
+#[path = "binding_pack_unresolved.rs"]
+mod unresolved;
+
 /// WebGPU/D3D12 hardware ceiling for `maxUniformBuffersPerShaderStage`.
 pub const WEBGPU_D3D12_MAX_UNIFORM_BUFFERS_PER_STAGE: usize = 12;
 
@@ -788,12 +791,38 @@ fn canonicalize_binding_source_with(
     }
 }
 
+/// Preserve the larger `max_count` window when folding a duplicate `LaneIndexed*Heap` binding
+/// into a surviving primary binding (lossless in both scalar and `binding_arrays` modes).
+#[inline]
+fn merge_lane_max_count(
+    target: &mut Option<WgslBindingSource>,
+    source: Option<WgslBindingSource>,
+) {
+    match (target, source) {
+        (
+            Some(WgslBindingSource::LaneIndexedResourceHeap(p)),
+            Some(WgslBindingSource::LaneIndexedResourceHeap(d)),
+        )
+        | (
+            Some(WgslBindingSource::LaneIndexedSamplerHeap(p)),
+            Some(WgslBindingSource::LaneIndexedSamplerHeap(d)),
+        ) => {
+            p.max_count = p.max_count.max(d.max_count);
+        }
+        _ => {}
+    }
+}
+
 /// Canonical alias key for module-level binding deduplication and cross-kind CBV/storage folding.
 ///
-/// Extends [`canonicalize_binding_source_with`] by equating `ResourceHeap` / `SamplerHeap` with
-/// `CbvIndexed*Heap { cbv: RootConstants { index_user_sgpr }, byte_offset: 0, bit_offset: 0,
-/// mask: u32::MAX, stride, shift: index_shift, index_offset: None }` (both read the exact same
-/// root-constant dword and index the single active D3D12 resource/sampler descriptor heap).
+/// Extends [`canonicalize_binding_source_with`] by:
+/// * Equating `ResourceHeap` / `SamplerHeap` with `CbvIndexed*Heap { cbv: RootConstants {
+///   index_user_sgpr }, byte_offset: 0, bit_offset: 0, mask: u32::MAX, stride, shift: index_shift,
+///   index_offset: None }` (both read the exact same root-constant dword and index the single
+///   active D3D12 resource/sampler descriptor heap).
+/// * Ignoring `LaneIndexedHeapSource.max_count` during alias comparison (callers merge the larger
+///   `max_count` onto the surviving primary via [`merge_lane_max_count`], which is lossless in
+///   both scalar and `binding_arrays` modes).
 #[inline]
 fn dedup_alias_source(
     src: WgslBindingSource,
@@ -832,6 +861,14 @@ fn dedup_alias_source(
             stride,
             index_offset: None,
         }),
+        WgslBindingSource::LaneIndexedResourceHeap(mut h) => {
+            h.max_count = 0;
+            WgslBindingSource::LaneIndexedResourceHeap(h)
+        }
+        WgslBindingSource::LaneIndexedSamplerHeap(mut h) => {
+            h.max_count = 0;
+            WgslBindingSource::LaneIndexedSamplerHeap(h)
+        }
         other => other,
     }
 }
@@ -1864,6 +1901,8 @@ pub fn deduplicate_module_bindings(
         }
         actions[dup.handle.index()] = GlobalAction::Redirect(primary.handle);
         folded += 1;
+        let dup_src = bindings[dup.b_idx].source;
+        merge_lane_max_count(&mut bindings[primary.b_idx].source, dup_src);
 
         match primary.key {
             ModuleDedupKey::Storage { elem_key, .. } => {
@@ -3024,76 +3063,82 @@ fn fold_cbv_into_existing_storage_buffers(
         return (0, 0);
     }
     let known_table_sgprs = KnownTableSgprs::from_bindings(bindings);
-    let slot_index = SlotIndex::new(bindings);
     let counts = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
-    let need_uniform_fold = counts.uniform_buffers > limits.max_uniform_buffers;
-
-    // Collect lowest-slot non-atomic dynamic `array<u32>` storage buffer per canonical source.
-    let mut sbuf_by_src: BTreeMap<WgslBindingSource, ((u32, u32), Handle<GlobalVariable>)> =
-        BTreeMap::new();
-    for (h, var) in module.global_variables.iter() {
-        if !matches!(var.space, AddressSpace::Storage { .. }) {
-            continue;
-        }
-        let Some(rb) = var.binding else {
-            continue;
-        };
-        if rb.group == RUNTIME_OWNED_GROUP || !is_runtime_u32_storage_array(module, var.ty) {
-            continue;
-        }
-        let Some(b_idx) = slot_index.get(rb.group, rb.binding) else {
-            continue;
-        };
-        let Some(raw_src) = bindings[b_idx].source else {
-            continue;
-        };
-        let canon = dedup_alias_source(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
-        let slot = (rb.group, rb.binding);
-        sbuf_by_src
-            .entry(canon)
-            .and_modify(|cur| {
-                if slot < cur.0 {
-                    *cur = (slot, h);
-                }
-            })
-            .or_insert((slot, h));
-    }
-    if sbuf_by_src.is_empty() {
-        return (0, 0);
-    }
+    let need_uniform_fold = counts.uniform_buffers > limits.max_uniform_buffers
+        || counts.storage_buffers > limits.max_storage_buffers;
 
     let num_globals = module.global_variables.len();
-    let mut candidate_targets: Vec<Option<(Handle<GlobalVariable>, bool)>> = vec![None; num_globals];
+    let mut candidate_targets: Vec<Option<(Handle<GlobalVariable>, usize, usize, bool)>> =
+        vec![None; num_globals];
     let mut any_candidate = false;
+    {
+        let slot_index = SlotIndex::new(bindings);
+        // Collect lowest-slot non-atomic dynamic `array<u32>` storage buffer per canonical source.
+        let mut sbuf_by_src: BTreeMap<
+            WgslBindingSource,
+            ((u32, u32), Handle<GlobalVariable>, usize),
+        > = BTreeMap::new();
+        for (h, var) in module.global_variables.iter() {
+            if !matches!(var.space, AddressSpace::Storage { .. }) {
+                continue;
+            }
+            let Some(rb) = var.binding else {
+                continue;
+            };
+            if rb.group == RUNTIME_OWNED_GROUP || !is_runtime_u32_storage_array(module, var.ty) {
+                continue;
+            }
+            let Some(b_idx) = slot_index.get(rb.group, rb.binding) else {
+                continue;
+            };
+            let Some(raw_src) = bindings[b_idx].source else {
+                continue;
+            };
+            let canon = dedup_alias_source(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
+            let slot = (rb.group, rb.binding);
+            sbuf_by_src
+                .entry(canon)
+                .and_modify(|cur| {
+                    if slot < cur.0 {
+                        *cur = (slot, h, b_idx);
+                    }
+                })
+                .or_insert((slot, h, b_idx));
+        }
+        if sbuf_by_src.is_empty() {
+            return (0, 0);
+        }
 
-    for (h, var) in module.global_variables.iter() {
-        let Some(rb) = var.binding else {
-            continue;
-        };
-        if rb.group == RUNTIME_OWNED_GROUP || is_rdna2_cbv_vec4_u32_struct(module, var.ty).is_none()
-        {
-            continue;
-        }
-        let is_uniform = match var.space {
-            AddressSpace::Uniform if need_uniform_fold => true,
-            AddressSpace::Storage { access } if !access.contains(StorageAccess::STORE) => false,
-            _ => continue,
-        };
-        let Some(b_idx) = slot_index.get(rb.group, rb.binding) else {
-            continue;
-        };
-        let Some(raw_src) = bindings[b_idx].source else {
-            continue;
-        };
-        if is_uniform && matches!(raw_src, WgslBindingSource::RootConstants { .. }) {
-            continue;
-        }
-        let canon = dedup_alias_source(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
-        if let Some(&(_, target_sbuf)) = sbuf_by_src.get(&canon)
-            && target_sbuf != h
-        {
-            candidate_targets[h.index()] = Some((target_sbuf, is_uniform));
-            any_candidate = true;
+        for (h, var) in module.global_variables.iter() {
+            let Some(rb) = var.binding else {
+                continue;
+            };
+            if rb.group == RUNTIME_OWNED_GROUP
+                || is_rdna2_cbv_vec4_u32_struct(module, var.ty).is_none()
+            {
+                continue;
+            }
+            let is_uniform = match var.space {
+                AddressSpace::Uniform if need_uniform_fold => true,
+                AddressSpace::Storage { access } if !access.contains(StorageAccess::STORE) => false,
+                _ => continue,
+            };
+            let Some(b_idx) = slot_index.get(rb.group, rb.binding) else {
+                continue;
+            };
+            let Some(raw_src) = bindings[b_idx].source else {
+                continue;
+            };
+            if is_uniform && matches!(raw_src, WgslBindingSource::RootConstants { .. }) {
+                continue;
+            }
+            let canon = dedup_alias_source(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
+            if let Some(&(_, target_sbuf, target_bidx)) = sbuf_by_src.get(&canon)
+                && target_sbuf != h
+            {
+                candidate_targets[h.index()] = Some((target_sbuf, target_bidx, b_idx, is_uniform));
+                any_candidate = true;
+            }
         }
     }
     if !any_candidate {
@@ -3115,7 +3160,7 @@ fn fold_cbv_into_existing_storage_buffers(
     let mut uniform_merged = 0usize;
 
     for (idx, target) in candidate_targets.into_iter().enumerate() {
-        let Some((sbuf_h, is_uniform)) = target else {
+        let Some((sbuf_h, target_bidx, src_bidx, is_uniform)) = target else {
             continue;
         };
         if disqualified[idx] {
@@ -3124,6 +3169,8 @@ fn fold_cbv_into_existing_storage_buffers(
         if actions.is_empty() {
             actions.resize(num_globals, GlobalAction::Keep);
         }
+        let src = bindings[src_bidx].source;
+        merge_lane_max_count(&mut bindings[target_bidx].source, src);
         cb_to_sbuf[idx] = Some((sbuf_h, 0));
         actions[idx] = GlobalAction::Prune;
         if is_uniform {
@@ -3261,7 +3308,7 @@ fn fold_same_source_cbv_across_address_spaces(
     let mut rem_sb = counts.storage_buffers;
 
     for (src, &(_, u_h, u_bidx, u_cnt, u_ty)) in &uniform_by_src {
-        let Some(&(_, s_h, _s_bidx, s_cnt, s_ty)) = storage_by_src.get(src) else {
+        let Some(&(_, s_h, s_bidx, s_cnt, s_ty)) = storage_by_src.get(src) else {
             continue;
         };
         if u_h == s_h {
@@ -3277,6 +3324,8 @@ fn fold_same_source_cbv_across_address_spaces(
             if u_cnt > s_cnt {
                 module.global_variables[s_h].ty = u_ty;
             }
+            let u_src = bindings[u_bidx].source;
+            merge_lane_max_count(&mut bindings[s_bidx].source, u_src);
             actions[u_h.index()] = GlobalAction::Redirect(s_h);
             uniform_merged += 1;
             rem_ub -= 1;
@@ -3289,6 +3338,8 @@ fn fold_same_source_cbv_across_address_spaces(
                 bindings[u_bidx].min_binding_size_bytes = Some(s_cnt * 16);
                 bindings[u_bidx].highest_vec4_offset = Some(s_cnt - 1);
             }
+            let s_src = bindings[s_bidx].source;
+            merge_lane_max_count(&mut bindings[u_bidx].source, s_src);
             actions[s_h.index()] = GlobalAction::Redirect(u_h);
             storage_folded += 1;
             rem_sb -= 1;
@@ -5958,63 +6009,18 @@ fn demote_readonly_storage_textures(
         let counts = StageBindingCounts::from_wgsl_bindings(bvec, false, false);
         if counts.storage_textures > limits.max_storage_textures {
             let known_table_sgprs = KnownTableSgprs::from_bindings(bvec);
-            let slot_index = SlotIndex::new(bvec);
             let mut sampled_by_key: BTreeMap<
                 (WgslBindingSource, ImageDimension, bool, ScalarKind),
-                ((u32, u32), Handle<GlobalVariable>),
+                ((u32, u32), Handle<GlobalVariable>, usize),
             > = BTreeMap::new();
-            for (h, var) in module.global_variables.iter() {
-                if var.space != AddressSpace::Handle {
-                    continue;
-                }
-                let Some(rb) = var.binding else {
-                    continue;
-                };
-                if skip_runtime_group && rb.group == RUNTIME_OWNED_GROUP {
-                    continue;
-                }
-                let TypeInner::Image {
-                    dim,
-                    arrayed,
-                    class:
-                        ImageClass::Sampled {
-                            kind: scalar_kind,
-                            multi: false,
-                        },
-                } = module.types[var.ty].inner
-                else {
-                    continue;
-                };
-                let Some(b_idx) = slot_index.get(rb.group, rb.binding) else {
-                    continue;
-                };
-                let Some(raw_src) = bvec[b_idx].source else {
-                    continue;
-                };
-                let canon =
-                    dedup_alias_source(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
-                let slot = (rb.group, rb.binding);
-                sampled_by_key
-                    .entry((canon, dim, arrayed, scalar_kind))
-                    .and_modify(|cur| {
-                        if slot < cur.0 {
-                            *cur = (slot, h);
-                        }
-                    })
-                    .or_insert((slot, h));
-            }
-            if !sampled_by_key.is_empty() {
-                let written = collect_written_image_globals(module);
-                let call_args = collect_call_arg_globals(module);
-                let num_globals = module.global_variables.len();
-                let mut actions: Vec<GlobalAction> = Vec::new();
-                let mut patched_bits = vec![false; num_globals];
-                let mut folded_here = 0usize;
+            let mut lane_merges: Vec<(usize, WgslBindingSource)> = Vec::new();
+            let mut actions: Vec<GlobalAction> = Vec::new();
+            let mut patched_bits: Vec<bool> = Vec::new();
+            let mut folded_here = 0usize;
+            {
+                let slot_index = SlotIndex::new(bvec);
                 for (h, var) in module.global_variables.iter() {
-                    if var.space != AddressSpace::Handle
-                        || written[h.index()]
-                        || call_args[h.index()]
-                    {
+                    if var.space != AddressSpace::Handle {
                         continue;
                     }
                     let Some(rb) = var.binding else {
@@ -6026,15 +6032,13 @@ fn demote_readonly_storage_textures(
                     let TypeInner::Image {
                         dim,
                         arrayed,
-                        class: ImageClass::Storage { format, access },
+                        class:
+                            ImageClass::Sampled {
+                                kind: scalar_kind,
+                                multi: false,
+                            },
                     } = module.types[var.ty].inner
                     else {
-                        continue;
-                    };
-                    if access.contains(StorageAccess::ATOMIC) || dim == ImageDimension::Cube {
-                        continue;
-                    }
-                    let Some(scalar_kind) = storage_format_to_sampled_scalar_kind(format) else {
                         continue;
                     };
                     let Some(b_idx) = slot_index.get(rb.group, rb.binding) else {
@@ -6045,24 +6049,79 @@ fn demote_readonly_storage_textures(
                     };
                     let canon =
                         dedup_alias_source(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
-                    if let Some(&(_, target_h)) =
-                        sampled_by_key.get(&(canon, dim, arrayed, scalar_kind))
-                        && target_h != h
-                    {
-                        if actions.is_empty() {
-                            actions.resize(num_globals, GlobalAction::Keep);
+                    let slot = (rb.group, rb.binding);
+                    sampled_by_key
+                        .entry((canon, dim, arrayed, scalar_kind))
+                        .and_modify(|cur| {
+                            if slot < cur.0 {
+                                *cur = (slot, h, b_idx);
+                            }
+                        })
+                        .or_insert((slot, h, b_idx));
+                }
+                if !sampled_by_key.is_empty() {
+                    let written = collect_written_image_globals(module);
+                    let call_args = collect_call_arg_globals(module);
+                    let num_globals = module.global_variables.len();
+                    patched_bits.resize(num_globals, false);
+                    for (h, var) in module.global_variables.iter() {
+                        if var.space != AddressSpace::Handle
+                            || written[h.index()]
+                            || call_args[h.index()]
+                        {
+                            continue;
                         }
-                        actions[h.index()] = GlobalAction::Redirect(target_h);
-                        patched_bits[h.index()] = true;
-                        folded_here += 1;
+                        let Some(rb) = var.binding else {
+                            continue;
+                        };
+                        if skip_runtime_group && rb.group == RUNTIME_OWNED_GROUP {
+                            continue;
+                        }
+                        let TypeInner::Image {
+                            dim,
+                            arrayed,
+                            class: ImageClass::Storage { format, access },
+                        } = module.types[var.ty].inner
+                        else {
+                            continue;
+                        };
+                        if access.contains(StorageAccess::ATOMIC) || dim == ImageDimension::Cube {
+                            continue;
+                        }
+                        let Some(scalar_kind) = storage_format_to_sampled_scalar_kind(format) else {
+                            continue;
+                        };
+                        let Some(b_idx) = slot_index.get(rb.group, rb.binding) else {
+                            continue;
+                        };
+                        let Some(raw_src) = bvec[b_idx].source else {
+                            continue;
+                        };
+                        let canon =
+                            dedup_alias_source(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
+                        if let Some(&(_, target_h, target_bidx)) =
+                            sampled_by_key.get(&(canon, dim, arrayed, scalar_kind))
+                            && target_h != h
+                        {
+                            if actions.is_empty() {
+                                actions.resize(num_globals, GlobalAction::Keep);
+                            }
+                            actions[h.index()] = GlobalAction::Redirect(target_h);
+                            patched_bits[h.index()] = true;
+                            lane_merges.push((target_bidx, raw_src));
+                            folded_here += 1;
+                        }
                     }
                 }
-                if folded_here > 0 {
-                    patch_image_load_level_zero(module, &patched_bits);
-                    rebuild_globals_with_remap(module, &actions);
-                    sync_bindings_with_module(module, bvec);
-                    total_reduced += folded_here;
+            }
+            if folded_here > 0 {
+                for (target_bidx, src) in lane_merges {
+                    merge_lane_max_count(&mut bvec[target_bidx].source, Some(src));
                 }
+                patch_image_load_level_zero(module, &patched_bits);
+                rebuild_globals_with_remap(module, &actions);
+                sync_bindings_with_module(module, bvec);
+                total_reduced += folded_here;
             }
         }
     }
@@ -6536,6 +6595,21 @@ pub fn compact_module_bindings(
         has_mesh_output,
         limits,
     );
+
+    // Step 4b: When still over limit (or needing storage/uniform/sampled headroom for spillover
+    // or storage-texture demotion), collapse duplicate `source: None` (unresolved) read-only
+    // bindings of compatible types onto one shared unresolved primary and cross-fold unresolved
+    // `Rdna2Cbv` <-> `read-only-storage` bindings. Runs BEFORE Step 5/6/7 so freed slots
+    // immediately unlock uniform spillover, reverse spillover, and storage-texture demotion.
+    let (unres_folded, unres_cbv_merged) = unresolved::collapse_unresolved_readonly_bindings(
+        module,
+        bindings,
+        rt_arena,
+        has_mesh_output,
+        limits,
+    );
+    stats.duplicate_bindings_folded += unres_folded;
+    stats.cbv_merged_into_storage += unres_cbv_merged;
 
     // Step 5: Post-compaction uniform -> read-only-storage spillover (#2340) across vertex,
     // fragment, and compute stages. Iterates when post-promotion deduplication frees more storage
