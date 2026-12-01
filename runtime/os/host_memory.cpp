@@ -28,6 +28,7 @@ namespace {
 std::atomic<HostAllocStatsFn> g_alloc_stats{nullptr};
 std::atomic<HostAllocCollectFn> g_alloc_collect{nullptr};
 std::atomic<HostAllocTagsFn> g_alloc_tags{nullptr};
+std::atomic<HostAllocPurgeFn> g_alloc_purge{nullptr};
 std::atomic<HostMemoryNamedFn> g_named{nullptr};
 std::atomic<HostMemoryExtraFn> g_extra{nullptr};
 std::atomic<uint64_t> g_arena_lo{0}, g_arena_hi{0};
@@ -50,7 +51,7 @@ bool g_periodic_collect_in_flight = false;
 // The private-commit time series (#2419): one row per periodic sample, to read the memory outside mimalloc
 // against the GPU memory and the shader / pipeline counts. Capped; the oldest rows are kept.
 struct SeriesRow {
-    uint64_t t_ms, priv, working_set, mimalloc, heaps, gpu_local, gpu_nonlocal;
+    uint64_t t_ms, priv, working_set, mimalloc, mimalloc_live, heaps, gpu_local, gpu_nonlocal;
     uint64_t span_committed[ProcessCommitMap::kSpanClasses];
     uint64_t counters[static_cast<size_t>(HostCounter::kCount)];
 };
@@ -86,6 +87,16 @@ bool host_alloc_collect(bool force) {
     if (fn == nullptr) return false;
     fn(force);
     return true;
+}
+void set_host_alloc_purge_provider(HostAllocPurgeFn fn) { g_alloc_purge.store(fn, std::memory_order_release); }
+void host_alloc_purge_enter() {
+    if (const HostAllocPurgeFn fn = g_alloc_purge.load(std::memory_order_acquire)) fn(0);
+}
+void host_alloc_purge_leave() {
+    if (const HostAllocPurgeFn fn = g_alloc_purge.load(std::memory_order_acquire)) fn(1);
+}
+void host_alloc_purge_reset() {
+    if (const HostAllocPurgeFn fn = g_alloc_purge.load(std::memory_order_acquire)) fn(2);
 }
 void set_host_alloc_tags_provider(HostAllocTagsFn fn) { g_alloc_tags.store(fn, std::memory_order_release); }
 void set_host_memory_named_provider(HostMemoryNamedFn fn) { g_named.store(fn, std::memory_order_relaxed); }
@@ -475,6 +486,7 @@ void host_memory_sample_periodic() {
             row.priv = s.private_bytes;
             row.working_set = s.working_set;
             row.mimalloc = s.mi.valid ? s.mi.committed : 0;
+            row.mimalloc_live = s.mi.valid ? s.mi.live_estimate : 0;
             row.heaps = s.heaps.committed;
             row.gpu_local = s.gpu_local_usage;
             row.gpu_nonlocal = s.gpu_nonlocal_usage;
@@ -568,7 +580,7 @@ std::string host_memory_report_json_now() {
     std::string json = host_memory_report_json(g_peak, end, g_compile);
     if (json.size() > 1 && json.back() == '}' && !g_series.empty()) {
         std::string series =
-            ", \"series\": {\"columns\": [\"t_ms\", \"private\", \"working_set\", \"mimalloc\", \"heaps\", "
+            ", \"series\": {\"columns\": [\"t_ms\", \"private\", \"working_set\", \"mimalloc\", \"mimalloc_live\", \"heaps\", "
             "\"gpu_local\", \"gpu_nonlocal\"";
         for (int i = 0; i < ProcessCommitMap::kSpanClasses; ++i) {
             series += std::string(", \"span_") + span_class_name(i) + "\"";
@@ -581,6 +593,7 @@ std::string host_memory_report_json_now() {
             const SeriesRow& row = g_series[r];
             series += std::string(r ? ", [" : "[") + std::to_string(row.t_ms) + ", " + std::to_string(row.priv) + ", " +
                       std::to_string(row.working_set) + ", " + std::to_string(row.mimalloc) + ", " +
+                      std::to_string(row.mimalloc_live) + ", " +
                       std::to_string(row.heaps) + ", " + std::to_string(row.gpu_local) + ", " +
                       std::to_string(row.gpu_nonlocal);
             for (int i = 0; i < ProcessCommitMap::kSpanClasses; ++i) {

@@ -57,6 +57,7 @@ Parsed in `runtime/guest/boot_main.cpp` (`parse`) and `runtime/gpu/native_exec/p
 |---|---|---|---|---|
 | `PLAYGTA6_COLD_PARK=N` | 64 | idle precollects before a cold write-watched granule parks; 0 = never | host private > 12 GiB; #2410 | no |
 | `PG6_HOST_ALLOC_TAGS=0` | tags on | turn the mimalloc per-subsystem attribution (`mimalloc_tags`, 8192 sites) off | host private > 12 GiB; #2663, #2680 | n/a |
+| `PG6_MI_PURGE=burst\|always` | off | mimalloc purge delay 0 while a compile runs (`burst`, the compile gate) or for the whole run (`always`); otherwise 10 ms. mimalloc purges a freed span only when its owner thread next touches the segment, so threads that go quiet after a compile keep the commit | host private > 12 GiB; #2419 | no |
 | `PG6_HOST_ALLOC_TAG_INTERVAL_KB=N` | 128 | byte-sampling gap of the tag scopes | #2663 | n/a |
 | `-DPLAYGTA6_MIMALLOC=ON\|OFF` (CMake) | ON | route the native harness's `operator new/delete` through mimalloc (2.5.5) | #2518, #2618 | n/a |
 | `--recovery-journal-cap-mb N` / `PG6_RECOVERY_JOURNAL_CAP_MB` | 0 = off | opt-in cap of the device-loss journal; dropped content comes back empty after a loss (owner decision pending) | host private > 12 GiB (journal ~1.1 GiB); #2679 | **no** (deliberately) |

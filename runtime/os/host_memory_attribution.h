@@ -33,6 +33,9 @@ struct HostAllocStats {
     bool valid = false;
     uint64_t committed = 0, peak_committed = 0;  // current / peak committed bytes of mimalloc's arenas
     uint64_t reserved = 0, peak_reserved = 0;
+    uint64_t live_estimate = 0;      // the tag tracker's sampled live bytes (0: tracking off)
+    const char* purge_mode = "off";  // PG6_MI_PURGE (os/host_alloc_purge.h)
+    uint64_t purge_transitions = 0;  // times the purge delay was switched
     char reserved_line[160] = {};   // the raw "reserved:" line ("" when not captured)
     char committed_line[160] = {};  // the raw "committed:" line
 };
@@ -368,7 +371,8 @@ inline std::string host_memory_sample_json(const HostMemorySample& s) {
     if (s.mi.valid) {
         o += "{\"committed\": " + n(s.mi.committed) + ", \"peak_committed\": " + n(s.mi.peak_committed) +
              ", \"reserved\": " + n(s.mi.reserved) + ", \"peak_reserved\": " + n(s.mi.peak_reserved) +
-             ", \"reserved_line\": \"" +
+             ", \"live_estimate\": " + n(s.mi.live_estimate) + ", \"purge_mode\": \"" + esc(s.mi.purge_mode) +
+             "\", \"purge_transitions\": " + n(s.mi.purge_transitions) + ", \"reserved_line\": \"" +
              esc(s.mi.reserved_line) + "\", \"committed_line\": \"" + esc(s.mi.committed_line) + "\"}";
     } else {
         o += "null";

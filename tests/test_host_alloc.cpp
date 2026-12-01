@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -24,9 +25,11 @@
 namespace playgta6::os {
 namespace {
 std::atomic<HostAllocCollectFn> g_registered_collect{nullptr};
+std::atomic<HostAllocPurgeFn> g_registered_purge{nullptr};
 }  // namespace
 void set_host_alloc_stats_provider(HostAllocStatsFn) {}
 void set_host_alloc_tags_provider(HostAllocTagsFn) {}
+void set_host_alloc_purge_provider(HostAllocPurgeFn fn) { g_registered_purge.store(fn, std::memory_order_release); }
 void set_host_alloc_collect_provider(HostAllocCollectFn fn) {
     g_registered_collect.store(fn, std::memory_order_release);
 }
@@ -127,6 +130,29 @@ int main() {
         }
         check(playgta6::os::host_alloc_collect(true), "host_alloc_collect(true) is registered and runs");
         check(playgta6::os::host_alloc_collect(false), "host_alloc_collect(false) is registered and runs");
+    }
+
+    // PG6_MI_PURGE=burst (the playgta6_host_alloc_purge_burst test sets it): the governor is registered, the delay
+    // is 0 while a compile is in flight and back to the normal one when the last compile ends. Otherwise no
+    // governor is registered and the delay is never touched.
+    {
+        const char* mode = std::getenv("PG6_MI_PURGE");
+        const bool burst = mode != nullptr && std::strcmp(mode, "burst") == 0;
+        const auto fn = playgta6::os::g_registered_purge.load();
+        check(burst == (fn != nullptr), "the purge governor is registered exactly in burst mode");
+        check(mi_option_get(mi_option_purge_delay) == 10, "normal purge delay is 10 ms");
+        if (fn != nullptr) {
+            fn(0);
+            check(mi_option_get(mi_option_purge_delay) == 0, "purge delay is 0 while a compile runs");
+            fn(0);
+            fn(1);
+            check(mi_option_get(mi_option_purge_delay) == 0, "purge delay stays 0 until the last compile ends");
+            fn(1);
+            check(mi_option_get(mi_option_purge_delay) == 10, "purge delay returns to 10 ms after the last compile");
+            fn(0);
+            fn(2);
+            check(mi_option_get(mi_option_purge_delay) == 10, "a device reset returns the delay to normal");
+        }
     }
 
     // The tag attribution sees a block allocated inside a tag scope and forgets it when it is freed.

@@ -16,6 +16,7 @@
 #define NOMINMAX
 #include <windows.h>
 
+#include "os/host_alloc_purge.h"
 #include "os/host_alloc_tags.h"
 
 namespace {
@@ -68,6 +69,28 @@ void copy_line(const char* text, const char* key, char* dst, size_t cap) {
     }
 }
 
+constexpr long kNormalPurgeDelayMs = 10;
+
+void apply_purge_delay(long ms) { mi_option_set(mi_option_purge_delay, ms); }
+
+// PG6_MI_PURGE=burst|always (default off): see os/host_alloc_purge.h. Function-local so it exists before the
+// first compile and is never destroyed under a late callback.
+playgta6::os::PurgeDelayGovernor& purge_governor() {
+    static playgta6::os::PurgeDelayGovernor* g = new (mi_malloc(sizeof(playgta6::os::PurgeDelayGovernor)))
+        playgta6::os::PurgeDelayGovernor(playgta6::os::parse_purge_mode(std::getenv("PG6_MI_PURGE")),
+                                         mi_option_get(mi_option_purge_delay) > 0 ? mi_option_get(mi_option_purge_delay)
+                                                                                  : kNormalPurgeDelayMs,
+                                         &apply_purge_delay);
+    return *g;
+}
+
+void purge_event(int event) {
+    playgta6::os::PurgeDelayGovernor& g = purge_governor();
+    if (event == 0) g.enter();
+    else if (event == 1) g.leave();
+    else g.reset();
+}
+
 bool provider(playgta6::os::HostAllocStats* out, bool /*with_text*/) {
     // mi_process_info's commit is the process-wide private commit on Windows, so the heap's own numbers come
     // from the stats text (a few KiB of formatting per call).
@@ -81,6 +104,12 @@ bool provider(playgta6::os::HostAllocStats* out, bool /*with_text*/) {
     const bool r = playgta6::os::parse_mi_stat_line(out->reserved_line, &out->peak_reserved, &total, &out->reserved);
     const bool c = playgta6::os::parse_mi_stat_line(out->committed_line, &out->peak_committed, &total, &out->committed);
     out->valid = r && c;
+    if (const playgta6::os::HostAllocTracker* t = playgta6::os::g_host_alloc_tracker.load(std::memory_order_acquire)) {
+        out->live_estimate = t->total_live();
+    }
+    const playgta6::os::PurgeDelayGovernor& g = purge_governor();
+    out->purge_mode = playgta6::os::purge_mode_name(g.mode());
+    out->purge_transitions = g.transitions();
     return out->valid;
 }
 
@@ -148,6 +177,10 @@ std::string tags_provider(uint64_t mi_committed) {
     mi_option_set_default(mi_option_abandoned_page_purge, 1);
     mi_option_set_default(mi_option_arena_purge_mult, 1);
     enable_tags();
+    purge_governor().start();
+    if (purge_governor().mode() == playgta6::os::PurgeMode::kBurst) {
+        playgta6::os::set_host_alloc_purge_provider(&purge_event);
+    }
     playgta6::os::set_host_alloc_stats_provider(&provider);
     playgta6::os::set_host_alloc_collect_provider(&collect_provider);
     playgta6::os::set_host_alloc_tags_provider(&tags_provider);

@@ -131,7 +131,32 @@ std::atomic<int64_t> g_compile_pending{0};
 // the parity guard reads (host_memory.compile.max_in_flight); a queued shader job costs no compile memory and is
 // not in it (g_compile_pending, which compile_idle() reads, has them). Process-wide like g_compile_pending: a late
 // callback of a torn-down executor must find it alive.
-CompileGate g_gate;
+// The gate also tells the allocator's purge-delay governor (PG6_MI_PURGE=burst, os/host_alloc_purge.h) when
+// compiles run: their Tint / DXC / Dawn temporaries are freed on threads that then go quiet.
+struct PurgeAwareGate : CompileGate {
+    void begin() noexcept {
+        CompileGate::begin();
+        playgta6::os::host_alloc_purge_enter();
+    }
+    bool try_begin() noexcept {
+        if (!CompileGate::try_begin()) return false;
+        playgta6::os::host_alloc_purge_enter();
+        return true;
+    }
+    void end() noexcept {
+        CompileGate::end();
+        playgta6::os::host_alloc_purge_leave();
+    }
+    void reset() noexcept {
+        CompileGate::reset();
+        playgta6::os::host_alloc_purge_reset();
+    }
+    void clear() noexcept {
+        CompileGate::clear();
+        playgta6::os::host_alloc_purge_reset();
+    }
+};
+PurgeAwareGate g_gate;
 std::atomic<bool> g_shader_jobs_stop{false};  // a shader job waiting for a compile slot gives up when set
 std::atomic<uint64_t> g_slot_timeouts{0};     // shader jobs that started past the cap (no slot freed in time)
 // Slots are freed when the executor thread delivers a pipeline's callback (ProcessEvents).

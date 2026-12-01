@@ -8,11 +8,13 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <vector>
 
 
 #include "gpu/cmd_encoder.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/guest_resource_kinds.h"
+#include "os/host_alloc_purge.h"
 #include "os/host_memory.h"
 #include "os/host_memory_attribution.h"
 #include "os/thread_name.h"
@@ -639,7 +641,77 @@ void test_span_classes_and_report_fields() {
 }
 
 
+std::atomic<long> g_delay_ms{-1};
+std::atomic<int> g_applies{0};
+void record_delay(long ms) {
+    g_delay_ms = ms;
+    ++g_applies;
+}
+
+void test_purge_governor() {
+    CHECK(parse_purge_mode(nullptr) == PurgeMode::kOff);
+    CHECK(parse_purge_mode("") == PurgeMode::kOff);
+    CHECK(parse_purge_mode("0") == PurgeMode::kOff);
+    CHECK(parse_purge_mode("1") == PurgeMode::kBurst);
+    CHECK(parse_purge_mode("burst") == PurgeMode::kBurst);
+    CHECK(parse_purge_mode("always") == PurgeMode::kAlways);
+    CHECK(parse_purge_mode("bogus") == PurgeMode::kOff);
+    CHECK(std::strcmp(purge_mode_name(PurgeMode::kBurst), "burst") == 0);
+
+    // off: never touches the delay
+    g_delay_ms = -1;
+    g_applies = 0;
+    PurgeDelayGovernor off(PurgeMode::kOff, 10, &record_delay);
+    off.start();
+    off.enter();
+    off.leave();
+    CHECK(g_applies == 0 && g_delay_ms == -1);
+
+    // always: 0 from the start, compiles do not change it
+    PurgeDelayGovernor always(PurgeMode::kAlways, 10, &record_delay);
+    always.start();
+    CHECK(g_delay_ms == 0 && g_applies == 1);
+    always.enter();
+    always.leave();
+    CHECK(g_delay_ms == 0 && g_applies == 1);
+
+    // burst: 0 from the first compile to the last one, normal delay in between bursts
+    g_delay_ms = -1;
+    g_applies = 0;
+    PurgeDelayGovernor burst(PurgeMode::kBurst, 10, &record_delay);
+    burst.start();
+    CHECK(g_applies == 0);
+    burst.enter();
+    CHECK(g_delay_ms == 0 && g_applies == 1 && burst.active() == 1);
+    burst.enter();  // overlapping compile: no switch
+    burst.leave();
+    CHECK(g_delay_ms == 0 && g_applies == 1 && burst.active() == 1);
+    burst.leave();
+    CHECK(g_delay_ms == 10 && g_applies == 2 && burst.active() == 0);
+    burst.leave();  // an unbalanced end is ignored (a late callback after a reset)
+    CHECK(g_delay_ms == 10 && g_applies == 2 && burst.active() == 0);
+    burst.enter();
+    burst.reset();  // the device is gone: back to the normal delay
+    CHECK(g_delay_ms == 10 && burst.active() == 0);
+    CHECK(burst.transitions() == static_cast<uint64_t>(g_applies.load()));
+
+    // concurrent compiles end balanced: the delay is back to normal and the count is zero
+    PurgeDelayGovernor conc(PurgeMode::kBurst, 10, [](long ms) { g_delay_ms = ms; });
+    std::vector<std::thread> ts;
+    for (int t = 0; t < 4; ++t) {
+        ts.emplace_back([&conc] {
+            for (int i = 0; i < 20000; ++i) {
+                conc.enter();
+                conc.leave();
+            }
+        });
+    }
+    for (auto& t : ts) t.join();
+    CHECK(conc.active() == 0 && g_delay_ms == 10);
+}
+
 int main() {
+    test_purge_governor();
     test_owners();
     test_guest_resources();
     test_breakdown();

@@ -24,6 +24,14 @@ using HostAllocCollectFn = void (*)(bool force);
 void set_host_alloc_collect_provider(HostAllocCollectFn fn);
 bool host_alloc_collect(bool force);
 
+// Compile gate events for the allocator's purge-delay governor (os/host_alloc_purge.h): a compile starts,
+// ends, or the device they belonged to is gone. No-ops unless the harness registered a governor (PG6_MI_PURGE).
+using HostAllocPurgeFn = void (*)(int event);  // 0 enter, 1 leave, 2 reset
+void set_host_alloc_purge_provider(HostAllocPurgeFn fn);
+void host_alloc_purge_enter();
+void host_alloc_purge_leave();
+void host_alloc_purge_reset();
+
 // Per-subsystem attribution of the mimalloc heap (os/host_alloc_tags.h), reported as
 // `host_memory.mimalloc_tags`. `mi_committed`: mimalloc's committed bytes at the report (0: unknown).
 // Returns the JSON object, "" when the attribution is off.
