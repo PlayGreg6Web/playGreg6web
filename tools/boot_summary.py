@@ -223,15 +223,21 @@ def screen_segments(report: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def fault_info(report: dict[str, Any]) -> dict[str, Any] | None:
-    """The fault: a native fault_record, or a browser `fault` block (WASM_TRAP ...); None if the run did not fault."""
+    """The fault: a native fault_record, a live browser_parity_limit outcome, or a browser `fault` block
+    (WASM_TRAP ...); None if the run did not fault."""
     rec = report.get("fault_record")
     if isinstance(rec, dict):
         return rec
     f = _d(report.get("fault"))
-    if f and (report.get("status") == "fault" or f.get("trap_kind") or f.get("exception_code")):
+    if f and (report.get("status") == "fault" or f.get("trap_kind") or f.get("exception_code")
+              or str(f.get("kind") or "").strip().lower() == "browser_parity_limit"):
         return {"kind": f.get("trap_kind") or f.get("kind"), "elapsed_ms": report.get("elapsed_ms"),
                 "rip": f.get("va"), "target": f.get("va"), "function": f.get("function"),
+                "detail": f.get("detail"),
                 "code_miss": "INDIRECT_CALL_MISS" in str(f.get("detail") or report.get("message") or "")}
+    if str(report.get("outcome") or "").strip().lower() == "browser_parity_limit":
+        return {"kind": "browser_parity_limit", "elapsed_ms": report.get("elapsed_ms"),
+                "detail": report.get("detail") or report.get("message")}
     return None
 
 
@@ -257,6 +263,12 @@ def _ending(report: dict[str, Any], syms: "gs.PeSymbols | None", hard_stops: str
     rec = fault_info(report)
     if rec is not None and rec.get("kind") in LIMIT_KINDS:
         out.append(f"ended: stopped at limit ({rec['kind']}, status {status}), at {_dur(rec.get('elapsed_ms'))}, no fault")
+    elif rec is not None and str(rec.get("kind") or "").strip().lower() == "browser_parity_limit":
+        out.append(f"ended: FAULT browser_parity_limit (live browser-parity hard stop), status {status}, "
+                   f"at {_dur(rec.get('elapsed_ms'))}")
+        detail = rec.get("detail") or rec.get("message")
+        if isinstance(detail, str) and detail.strip() and detail.strip() != str(report.get("message") or "").strip():
+            out.append(f"  detail: {detail.strip()}")
     elif rec is not None:
         def named(v: Any) -> str:
             try:
@@ -303,6 +315,10 @@ def stop_info(report: dict[str, Any], hard_stops: str | None = None) -> dict[str
         key = f"{short}[{slot['slot']}]"
         name = slot.get("name") or key
         st = gs.slot_hard_stop(hard_stops, slot) or "unlisted"
+    elif str(rec.get("kind") or "").strip().lower() == "browser_parity_limit":
+        target = rec.get("target") or rec.get("rip") or "live"
+        key = f"browser_parity_limit@{target}"
+        name, st = key, ""
     else:
         target = rec.get("target") or rec.get("rip") or "?"
         key = f"{rec.get('kind')}@{target}"
@@ -328,8 +344,8 @@ def feed_stop(run_dir: Path, info: dict[str, Any] | None, hard_stops: str | None
     parent), append it and return the one command that refreshes the stop survey; None otherwise."""
     if info is None or info["hard_stop"] not in ("", "unlisted"):
         return None  # no stop, or a listed hard stop (never ranked by the survey)
-    if info.get("kind") == "stop_requested":
-        return None  # harness-requested stop (--max-ms deadline / window close): a run bound, not a game stop
+    if info.get("kind") in ("stop_requested", "browser_parity_limit"):
+        return None  # harness/parity stop: not a game COM slot or indirect-call gap
     f = run_dir.parent / STOPS_SEEN
     try:
         seen = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else []
@@ -922,6 +938,11 @@ def _fault_site(report: dict[str, Any]) -> str:
     rec = fault_info(report)
     if rec is None:
         return "no fault"
+    if str(rec.get("kind") or "").strip().lower() == "browser_parity_limit":
+        detail = rec.get("detail") or rec.get("message")
+        if isinstance(detail, str) and detail.strip():
+            return f"FAULT browser_parity_limit ({detail.strip()})"
+        return "FAULT browser_parity_limit"
     fn = rec.get("function")
     site = f"rip {rec.get('rip')}"
     if isinstance(fn, dict) and fn.get("entry"):

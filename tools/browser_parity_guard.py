@@ -2,9 +2,14 @@
 """Browser-parity guardrail checks for native and browser boot/diagnostic reports.
 
 Detects regressions that silently pass on native Windows (OS threads, local disk,
-unbounded VRAM) but crash or stall under Chrome + Wasm64 + WebGPU:
-  - Excessive thread / pthread counts (>48 warn, >64 critical)
-  - Peak GPU / VRAM memory (>2.0 GiB warn, >3.0 GiB critical) and texture churn (>2.0x warn)
+unbounded VRAM/RAM) but crash or stall under Chrome + Wasm64 + WebGPU:
+  - Excessive thread / pthread counts (>48 warn, >64 critical), including host_memory.peak/end.threads.count
+  - Peak GPU / VRAM memory (>2.0 GiB warn, >3.0 GiB critical, including host_memory.peak/end.gpu.local_usage)
+    and texture churn (>2.0x warn)
+  - Peak host private RAM (>8.0 GiB warn, >12.0 GiB critical via host_memory.peak/end.process.private
+    and memory_budget.host_private_bytes)
+  - Concurrent pipeline compile bursts (>8 in-flight warn via host_memory.compile.max_in_flight)
+  - Live runtime browser_parity_limit hard-stop faults (critical)
   - DirectStorage worker stalls (>30 s critical, matching sub_142215A60 hang watchdog)
   - HTTPFS read amplification (>2.0x when >=64 MiB transferred, warn)
   - WebGPU per-stage binding-limit overflows (critical), validation/device errors (critical),
@@ -51,6 +56,9 @@ class BrowserParityThresholds:
     watchdog_fault_va: int = 0x142215C40
     watchdog_function_va: int = 0x142215A60
     max_long_blocked_wait_ms_warn: float = 30_000.0
+    max_host_private_bytes_warn: int = 8 * _GIB
+    max_host_private_bytes_crit: int = 12 * _GIB
+    max_compile_in_flight_warn: int = 8
 
 
 @dataclass(frozen=True)
@@ -244,6 +252,18 @@ def _extract_thread_peak(report: Mapping[str, Any]) -> tuple[int | None, str]:
         elif isinstance(lt, Mapping):
             consider(_whole_int(lt.get("total")), "live_threads.total")
 
+    # Native host_memory attribution (#2622): host_memory.{peak,end}.threads.count
+    hm = _d(report.get("host_memory"))
+    if hm:
+        for sample_key in ("peak", "end"):
+            sample = _d(hm.get(sample_key))
+            hm_threads = _d(sample.get("threads"))
+            if hm_threads:
+                consider(_whole_int(hm_threads.get("count")), f"host_memory.{sample_key}.threads.count")
+            hm_stacks = _d(sample.get("thread_stacks"))
+            if hm_stacks:
+                consider(_whole_int(hm_stacks.get("count")), f"host_memory.{sample_key}.thread_stacks.count")
+
     # Fallback when explicit thread counts are absent: blocked_waits + active threads.
     if best is None:
         _, blocked_total = _extract_blocked_waits(report)
@@ -360,7 +380,106 @@ def _extract_gpu_memory_metrics(
             if val is not None:
                 consider_peak(val * _MIB, f"native_executor.{k}")
 
+    # Native host_memory DXGI GPU local usage (#2622): host_memory.{peak,end}.gpu.local_usage
+    hm = _d(report.get("host_memory"))
+    if hm:
+        for sample_key in ("peak", "end"):
+            sample = _d(hm.get(sample_key))
+            gpu = _d(sample.get("gpu"))
+            if gpu:
+                consider_peak(_num(gpu.get("local_usage")), f"host_memory.{sample_key}.gpu.local_usage")
+
     return peak_bytes, peak_metric, peak_tex, live_tex
+
+
+def _extract_host_private_bytes(report: Mapping[str, Any]) -> tuple[float | None, str]:
+    """Return (peak_host_private_bytes, metric) from host_memory.{peak,end}.process and memory_budget."""
+    best: float | None = None
+    best_metric = ""
+
+    def consider(val: float | None, metric: str) -> None:
+        nonlocal best, best_metric
+        if val is None or val <= 0.0:
+            return
+        if best is None or val > best:
+            best = val
+            best_metric = metric
+
+    hm = _d(report.get("host_memory"))
+    if hm:
+        for sample_key in ("peak", "end"):
+            sample = _d(hm.get(sample_key))
+            proc = _d(sample.get("process"))
+            if proc:
+                consider(_num(proc.get("private")), f"host_memory.{sample_key}.process.private")
+                consider(_num(proc.get("peak_private")), f"host_memory.{sample_key}.process.peak_private")
+
+    mb = _d(report.get("memory_budget"))
+    if mb:
+        consider(_num(mb.get("host_private_bytes")), "memory_budget.host_private_bytes")
+
+    return best, best_metric
+
+
+def _extract_compile_burst(report: Mapping[str, Any]) -> tuple[int | None, float | None, str]:
+    """Return (max_in_flight, max_peak_delta_bytes, metric) from host_memory.compile (#2622)."""
+    hm = _d(report.get("host_memory"))
+    cf = _d(hm.get("compile"))
+    if not cf:
+        return None, None, ""
+    max_in_flight = _whole_int(cf.get("max_in_flight"))
+    if max_in_flight is None or max_in_flight <= 0:
+        return None, None, ""
+    return max_in_flight, _num(cf.get("max_peak_delta")), "host_memory.compile.max_in_flight"
+
+
+def _first_nonempty_str(*vals: Any) -> str:
+    for v in vals:
+        if isinstance(v, str):
+            s = v.strip()
+            if s:
+                return s
+    return ""
+
+
+def _extract_live_browser_parity_stop(report: Mapping[str, Any]) -> tuple[bool, str, str]:
+    """Detect a live runtime `browser_parity_limit` hard stop and preserve its detail message."""
+    boot_diag = _d(report.get("bootDiagnostics"))
+    boot_snap = _d(boot_diag.get("bootSnapshot"))
+
+    for metric, rec in (
+        ("fault_record.kind", _d(report.get("fault_record"))),
+        ("fault.kind", _d(report.get("fault"))),
+        ("bootDiagnostics.bootSnapshot.fault.kind", _d(boot_snap.get("fault"))),
+    ):
+        if not rec:
+            continue
+        kind = str(rec.get("kind") or rec.get("trap_kind") or "").strip().lower()
+        if kind == "browser_parity_limit":
+            detail = _first_nonempty_str(
+                rec.get("detail"),
+                rec.get("message"),
+                rec.get("reason"),
+                rec.get("summary"),
+                report.get("detail"),
+                report.get("message"),
+            )
+            return True, detail, metric
+
+    for key in ("outcome", "status"):
+        val = str(report.get(key) or "").strip().lower()
+        if val == "browser_parity_limit":
+            rec = _d(report.get("fault_record"))
+            detail = _first_nonempty_str(
+                rec.get("detail"),
+                rec.get("message"),
+                report.get("detail"),
+                report.get("message"),
+                report.get("reason"),
+            )
+            return True, detail, key
+
+    return False, "", ""
 
 
 def _extract_dstorage_busy_ms(report: Mapping[str, Any]) -> tuple[float | None, str]:
@@ -651,6 +770,29 @@ def evaluate_browser_parity(
     th = thresholds or BrowserParityThresholds()
     findings: list[BrowserParityFinding] = []
 
+    # 0. Live runtime browser_parity_limit hard stop
+    live_stopped, live_detail, live_metric = _extract_live_browser_parity_stop(report)
+    if live_stopped:
+        summary = (
+            f"live browser-parity hard stop triggered: {live_detail}"
+            if live_detail
+            else "live browser-parity hard stop triggered (browser_parity_limit)"
+        )
+        findings.append(
+            BrowserParityFinding(
+                code="LIVE_BROWSER_PARITY_HARD_STOP",
+                severity="critical",
+                metric=live_metric,
+                value="browser_parity_limit",
+                threshold="none",
+                summary=summary,
+                hint=(
+                    "Runtime aborted because a live Chrome/Wasm64/WebGPU parity limit was exceeded; "
+                    "fix this browser limit first before continuing native-only work."
+                ),
+            )
+        )
+
     # 1. Thread / pthread budget
     peak_threads, thread_metric = _extract_thread_peak(report)
     if peak_threads is not None:
@@ -738,6 +880,72 @@ def evaluate_browser_parity(
                     hint="Check texture pool reuse and deferred destruction so transient uploads do not spike VRAM.",
                 )
             )
+
+    # 2b. Peak host private RAM (host_memory.{peak,end}.process.private & memory_budget.host_private_bytes)
+    host_private, host_private_metric = _extract_host_private_bytes(report)
+    if host_private is not None:
+        if host_private > th.max_host_private_bytes_crit:
+            findings.append(
+                BrowserParityFinding(
+                    code="HOST_PRIVATE_MEMORY_EXCEEDED",
+                    severity="critical",
+                    metric=host_private_metric,
+                    value=int(host_private),
+                    threshold=th.max_host_private_bytes_crit,
+                    summary=(
+                        f"peak host private RAM {_fmt_bytes_gib(host_private)} exceeds Chrome/Wasm64 limit "
+                        f"(> {_fmt_bytes_gib(th.max_host_private_bytes_crit)})"
+                    ),
+                    hint=(
+                        "Cut host private memory (Dawn/DXC compile bursts, mimalloc heap, unattributed buffers, "
+                        "guest arena) before continuing native-only work; Chrome renderer/GPU processes OOM well below native RAM."
+                    ),
+                )
+            )
+        elif host_private > th.max_host_private_bytes_warn:
+            findings.append(
+                BrowserParityFinding(
+                    code="HOST_PRIVATE_MEMORY_EXCEEDED",
+                    severity="warn",
+                    metric=host_private_metric,
+                    value=int(host_private),
+                    threshold=th.max_host_private_bytes_warn,
+                    summary=(
+                        f"peak host private RAM {_fmt_bytes_gib(host_private)} exceeds browser budget "
+                        f"(> {_fmt_bytes_gib(th.max_host_private_bytes_warn)})"
+                    ),
+                    hint=(
+                        "Audit host_memory breakdown (guest_arena, mimalloc, thread_stacks, remaining_unattributed) "
+                        "before private RAM crosses the 12.0 GiB critical Chrome/Wasm64 limit."
+                    ),
+                )
+            )
+
+    # 2c. Concurrent pipeline compile bursts (host_memory.compile.max_in_flight)
+    max_in_flight, max_peak_delta, compile_metric = _extract_compile_burst(report)
+    if max_in_flight is not None and max_in_flight > th.max_compile_in_flight_warn:
+        delta_note = (
+            f", peak compile RAM delta +{_fmt_bytes_gib(max_peak_delta)}"
+            if max_peak_delta is not None and max_peak_delta > 0.0
+            else ""
+        )
+        findings.append(
+            BrowserParityFinding(
+                code="PIPELINE_COMPILE_BURST_HIGH",
+                severity="warn",
+                metric=compile_metric,
+                value=max_in_flight,
+                threshold=th.max_compile_in_flight_warn,
+                summary=(
+                    f"concurrent pipeline compiles {max_in_flight} exceeds browser burst budget "
+                    f"(> {th.max_compile_in_flight_warn}{delta_note})"
+                ),
+                hint=(
+                    "Cap concurrent pipeline compiles (see #2629); unbounded compile bursts spike Chrome GPU "
+                    "process RAM and trigger OOM/device-lost."
+                ),
+            )
+        )
 
     # 3. DirectStorage worker stall (> 30 s matches sub_142215A60 hang watchdog)
     ds_busy_ms, ds_metric = _extract_dstorage_busy_ms(report)
@@ -972,7 +1180,8 @@ def format_browser_parity_failure_banner(breached: Sequence[BrowserParityFinding
     bar = "=" * 72
     lines = [
         bar,
-        f"BROWSER PARITY LIMIT EXCEEDED ({', '.join(counts)})",
+        "BROWSER PARITY LIMIT EXCEEDED — fix these Chrome/Wasm64 limits first before continuing native-only work (always-on, no opt-out).",
+        f"Breached limits ({', '.join(counts)}):",
         bar,
     ]
     for f in breached:

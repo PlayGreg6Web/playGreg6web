@@ -491,6 +491,32 @@ class StopRowTests(unittest.TestCase):
             self.assertIsNone(bs.feed_stop(run, info))
             self.assertFalse((Path(t) / "stops_seen.json").exists())
 
+    def test_browser_parity_limit_fault_summary_and_feed_skip(self):
+        r = base()
+        r["native_executor"]["device_errors"] = 0
+        r["status"] = "fault"
+        r["message"] = "browser parity limit hit"
+        r["fault_record"] = {
+            "kind": "browser_parity_limit",
+            "elapsed_ms": 18_500,
+            "detail": "host private RAM 12.6 GiB > 12.0 GiB",
+        }
+        out = bs.summarize(r)
+        self.assertIn("ended: FAULT browser_parity_limit (live browser-parity hard stop)", out)
+        self.assertIn("detail: host private RAM 12.6 GiB > 12.0 GiB", out)
+        self.assertIn("LIVE_BROWSER_PARITY_HARD_STOP", out)
+        self.assertIn(
+            "BROWSER PARITY LIMIT EXCEEDED — fix these Chrome/Wasm64 limits first before continuing native-only work (always-on, no opt-out).",
+            out,
+        )
+        info = bs.stop_info(r)
+        self.assertEqual(info["key"], "browser_parity_limit@live")
+        with tempfile.TemporaryDirectory() as t:
+            run = Path(t) / "run1"
+            run.mkdir()
+            self.assertIsNone(bs.feed_stop(run, info))
+            self.assertFalse((Path(t) / "stops_seen.json").exists())
+
 
 class TimingFieldsTests(unittest.TestCase):
     @staticmethod

@@ -159,6 +159,15 @@ class CleanAndMalformedReportTests(unittest.TestCase):
                 "native_executor": {"device_errors": False, "layout_over_limit_pipelines": "nope"},
                 "blocked_waits": ["garbage", None, {"blocked_ms": float("nan"), "objects": "bad"}],
                 "fault_record": {"kind": "stop_requested", "rip": "0x142215c40"},
+                "host_memory": {
+                    "peak": {
+                        "process": {"private": float("nan"), "peak_private": -1},
+                        "gpu": {"local_usage": True},
+                        "threads": {"count": "bad"},
+                    },
+                    "end": None,
+                    "compile": {"max_in_flight": False, "max_peak_delta": float("inf")},
+                },
             },
         ):
             with self.subTest(payload=payload):
@@ -359,6 +368,252 @@ class GuardrailThresholdTests(unittest.TestCase):
 
         enf_inc = bpg.enforce_browser_parity(rep, include_warnings=True)
         self.assertEqual(enf_inc.exit_code, 2)
+
+    def test_host_memory_2622_300s_native_peak_fails_with_clear_banner(self) -> None:
+        """Realistic #2622 host_memory block matching Timon's 300 s native boot peaks."""
+        rep: dict[str, Any] = {
+            "schema": "playgta6-boot-report",
+            "status": "limit_reached",
+            "elapsed_ms": 300_000,
+            "host_memory": {
+                "peak": {
+                    "t_ms": 245_000,
+                    "process": {
+                        "private": int(21.8 * GIB),
+                        "working_set": int(19.4 * GIB),
+                        "peak_private": int(21.8 * GIB),
+                    },
+                    "breakdown": {
+                        "guest_arena": int(10.0 * GIB),
+                        "outside_arena": int(11.8 * GIB),
+                        "mimalloc": int(3.1 * GIB),
+                        "mimalloc_journal": int(0.8 * GIB),
+                        "mimalloc_host_shadow": int(0.4 * GIB),
+                        "mimalloc_shader_pack_index": int(0.1 * GIB),
+                        "mimalloc_stage_reflection": int(0.1 * GIB),
+                        "mimalloc_other": int(1.7 * GIB),
+                        "thread_stacks": 95 * MIB,
+                        "remaining_unattributed": int(8.6 * GIB),
+                    },
+                    "commit_map": {
+                        "arena_private": int(10.0 * GIB),
+                        "arena_mapped": 0,
+                        "other_private": int(11.8 * GIB),
+                        "other_mapped": 0,
+                        "image": 128 * MIB,
+                        "other_private_resident": int(10.2 * GIB),
+                    },
+                    "mimalloc": {"committed": int(3.1 * GIB), "peak_committed": int(3.4 * GIB)},
+                    "threads": {
+                        "count": 95,
+                        "stack_reserved": 95 * 2 * MIB,
+                        "stack_committed": 95 * MIB,
+                        "largest_stack_reserved": 4 * MIB,
+                    },
+                    "gpu": {
+                        "local_usage": int(7.9 * GIB),
+                        "local_budget": int(15.0 * GIB),
+                        "nonlocal_usage": int(2.4 * GIB),
+                        "nonlocal_budget": int(16.0 * GIB),
+                    },
+                },
+                "end": {
+                    "t_ms": 300_000,
+                    "process": {
+                        "private": int(18.2 * GIB),
+                        "working_set": int(16.0 * GIB),
+                        "peak_private": int(21.8 * GIB),
+                    },
+                    "breakdown": {"guest_arena": int(10.0 * GIB), "outside_arena": int(8.2 * GIB)},
+                    "threads": {"count": 78, "stack_reserved": 78 * 2 * MIB, "stack_committed": 78 * MIB},
+                    "gpu": {"local_usage": int(6.5 * GIB), "local_budget": int(15.0 * GIB)},
+                },
+                "compile": {
+                    "bursts": 14,
+                    "open": False,
+                    "total_ms": 42_000,
+                    "max_in_flight": 59,
+                    "max_peak_delta": int(9.2 * GIB),
+                    "max_retained_delta": int(1.4 * GIB),
+                },
+            },
+        }
+
+        enf = bpg.enforce_browser_parity(rep)
+        self.assertEqual(enf.exit_code, 2)
+        self.assertTrue(enf.failed)
+
+        by_code = _codes(enf.findings)
+        self.assertEqual(by_code["HOST_PRIVATE_MEMORY_EXCEEDED"].severity, "critical")
+        self.assertEqual(by_code["HOST_PRIVATE_MEMORY_EXCEEDED"].metric, "host_memory.peak.process.private")
+        self.assertEqual(by_code["HOST_PRIVATE_MEMORY_EXCEEDED"].value, int(21.8 * GIB))
+
+        self.assertEqual(by_code["peak_vram"].severity, "critical")
+        self.assertEqual(by_code["peak_vram"].metric, "host_memory.peak.gpu.local_usage")
+        self.assertEqual(by_code["peak_vram"].value, int(7.9 * GIB))
+
+        self.assertEqual(by_code["thread_budget"].severity, "critical")
+        self.assertEqual(by_code["thread_budget"].metric, "host_memory.peak.threads.count")
+        self.assertEqual(by_code["thread_budget"].value, 95)
+
+        self.assertEqual(by_code["PIPELINE_COMPILE_BURST_HIGH"].severity, "warn")
+        self.assertEqual(by_code["PIPELINE_COMPILE_BURST_HIGH"].metric, "host_memory.compile.max_in_flight")
+        self.assertEqual(by_code["PIPELINE_COMPILE_BURST_HIGH"].value, 59)
+        self.assertIn("#2629", by_code["PIPELINE_COMPILE_BURST_HIGH"].hint)
+        self.assertIn("Chrome GPU", by_code["PIPELINE_COMPILE_BURST_HIGH"].hint)
+
+        # Banner must explicitly tell the developer to fix these Chrome/Wasm64 limits first (always-on, no opt-out)
+        self.assertIn(
+            "BROWSER PARITY LIMIT EXCEEDED — fix these Chrome/Wasm64 limits first before continuing native-only work (always-on, no opt-out).",
+            enf.banner,
+        )
+        self.assertIn("HOST_PRIVATE_MEMORY_EXCEEDED", enf.banner)
+        self.assertIn("peak_vram", enf.banner)
+        self.assertIn("thread_budget", enf.banner)
+
+        # Criticals are ordered before warnings
+        severities = [f.severity for f in enf.findings]
+        self.assertEqual(severities, sorted(severities, key=lambda s: 0 if s == "critical" else 1))
+
+    def test_host_memory_2622_clean_report_passes_with_zero_findings(self) -> None:
+        rep: dict[str, Any] = {
+            "schema": "playgta6-boot-report",
+            "status": "limit_reached",
+            "elapsed_ms": 60_000,
+            "host_memory": {
+                "peak": {
+                    "t_ms": 48_000,
+                    "process": {
+                        "private": 4 * GIB,
+                        "working_set": int(3.5 * GIB),
+                        "peak_private": 4 * GIB,
+                    },
+                    "breakdown": {
+                        "guest_arena": int(2.5 * GIB),
+                        "outside_arena": int(1.5 * GIB),
+                        "mimalloc": 512 * MIB,
+                        "mimalloc_journal": 128 * MIB,
+                        "thread_stacks": 24 * MIB,
+                        "remaining_unattributed": int(1.0 * GIB),
+                    },
+                    "threads": {
+                        "count": 24,
+                        "stack_reserved": 48 * MIB,
+                        "stack_committed": 24 * MIB,
+                        "largest_stack_reserved": 2 * MIB,
+                    },
+                    "gpu": {
+                        "local_usage": int(1.2 * GIB),
+                        "local_budget": int(12.0 * GIB),
+                        "nonlocal_usage": 256 * MIB,
+                        "nonlocal_budget": int(16.0 * GIB),
+                    },
+                },
+                "end": {
+                    "t_ms": 60_000,
+                    "process": {"private": int(3.8 * GIB), "peak_private": 4 * GIB},
+                    "threads": {"count": 22},
+                    "gpu": {"local_usage": int(1.1 * GIB)},
+                },
+                "compile": {
+                    "bursts": 2,
+                    "open": False,
+                    "max_in_flight": 4,
+                    "max_peak_delta": 256 * MIB,
+                    "max_retained_delta": 64 * MIB,
+                },
+            },
+        }
+
+        findings = bpg.evaluate_browser_parity(rep)
+        self.assertEqual(findings, [])
+        enf = bpg.enforce_browser_parity(rep)
+        self.assertEqual(enf.exit_code, 0)
+        self.assertFalse(enf.failed)
+        self.assertEqual(enf.banner, "")
+
+    def test_host_memory_thresholds_end_fallback_and_memory_budget_private(self) -> None:
+        # Exact 8.0 GiB passes, exact 8 compiles passes
+        self.assertEqual(
+            bpg.evaluate_browser_parity(
+                {
+                    "host_memory": {
+                        "peak": {"process": {"private": 8 * GIB}},
+                        "compile": {"max_in_flight": 8},
+                    }
+                }
+            ),
+            [],
+        )
+
+        # > 8.0 GiB up to 12.0 GiB warns; 9 compiles warns
+        by_code = _codes(
+            bpg.evaluate_browser_parity(
+                {
+                    "host_memory": {
+                        "peak": None,
+                        "end": {
+                            "process": {"private": 12 * GIB},
+                            "gpu": {"local_usage": int(2.4 * GIB)},
+                            "threads": {"count": 50},
+                        },
+                        "compile": {"max_in_flight": 9},
+                    }
+                }
+            )
+        )
+        self.assertEqual(by_code["HOST_PRIVATE_MEMORY_EXCEEDED"].severity, "warn")
+        self.assertEqual(by_code["HOST_PRIVATE_MEMORY_EXCEEDED"].metric, "host_memory.end.process.private")
+        self.assertEqual(by_code["peak_vram"].severity, "warn")
+        self.assertEqual(by_code["peak_vram"].metric, "host_memory.end.gpu.local_usage")
+        self.assertEqual(by_code["thread_budget"].severity, "warn")
+        self.assertEqual(by_code["thread_budget"].metric, "host_memory.end.threads.count")
+        self.assertEqual(by_code["PIPELINE_COMPILE_BURST_HIGH"].severity, "warn")
+
+        # memory_budget.host_private_bytes also enforces > 8 GiB warn / > 12 GiB critical
+        by_code_mb = _codes(
+            bpg.evaluate_browser_parity({"memory_budget": {"host_private_bytes": int(13.5 * GIB)}})
+        )
+        self.assertEqual(by_code_mb["HOST_PRIVATE_MEMORY_EXCEEDED"].severity, "critical")
+        self.assertEqual(by_code_mb["HOST_PRIVATE_MEMORY_EXCEEDED"].metric, "memory_budget.host_private_bytes")
+
+    def test_live_browser_parity_limit_fault_and_outcome_produce_critical_failure(self) -> None:
+        detail_msg = "live hard stop: host private RAM 12.40 GiB exceeded 12.00 GiB browser limit"
+        rep_fault = {
+            "status": "fault",
+            "elapsed_ms": 42_000,
+            "fault_record": {
+                "kind": "browser_parity_limit",
+                "elapsed_ms": 42_000,
+                "detail": detail_msg,
+            },
+        }
+        enf = bpg.enforce_browser_parity(rep_fault)
+        self.assertEqual(enf.exit_code, 2)
+        self.assertTrue(enf.failed)
+        by_code = _codes(enf.findings)
+        self.assertEqual(by_code["LIVE_BROWSER_PARITY_HARD_STOP"].severity, "critical")
+        self.assertEqual(by_code["LIVE_BROWSER_PARITY_HARD_STOP"].metric, "fault_record.kind")
+        self.assertIn(detail_msg, by_code["LIVE_BROWSER_PARITY_HARD_STOP"].summary)
+        self.assertIn(detail_msg, enf.banner)
+        self.assertIn(
+            "BROWSER PARITY LIMIT EXCEEDED — fix these Chrome/Wasm64 limits first before continuing native-only work (always-on, no opt-out).",
+            enf.banner,
+        )
+
+        # Also recognize outcome == "browser_parity_limit" when fault_record is absent
+        outcome_msg = "GPU local usage 3.20 GiB exceeded 3.00 GiB Chrome WebGPU cap"
+        rep_outcome = {
+            "status": "fault",
+            "outcome": "browser_parity_limit",
+            "message": outcome_msg,
+        }
+        enf_outcome = bpg.enforce_browser_parity(rep_outcome)
+        self.assertEqual(enf_outcome.exit_code, 2)
+        by_code_outcome = _codes(enf_outcome.findings)
+        self.assertEqual(by_code_outcome["LIVE_BROWSER_PARITY_HARD_STOP"].severity, "critical")
+        self.assertEqual(by_code_outcome["LIVE_BROWSER_PARITY_HARD_STOP"].metric, "outcome")
+        self.assertIn(outcome_msg, by_code_outcome["LIVE_BROWSER_PARITY_HARD_STOP"].summary)
 
 
 class BootSummaryIntegrationTests(unittest.TestCase):
