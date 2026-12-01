@@ -3560,10 +3560,14 @@ void test_shader_workers(const char* wait_ms) {
     CHECK(ex.load_wgsl_pack(path, &err));
     const ExecutorStats before = ex.stats();
 
+    // The executor's first batch pays a fixed first-use cost of its own (~160 ms on WARP, comparable to the
+    // worker's compile), so the resources go in an untimed batch and only the pipeline creation is timed.
+    gpu::CommandEncoder prep;
+    prep.create_buffer(110, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    prep.create_shader_module(111, GpuShaderStage::Compute, "0x00b16b00b5c0ffee");
+    create_layouts(prep, 112, 113, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    run(ex, prep);
     gpu::CommandEncoder setup;
-    setup.create_buffer(110, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
-    setup.create_shader_module(111, GpuShaderStage::Compute, "0x00b16b00b5c0ffee");
-    create_layouts(setup, 112, 113, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
     GpuCreateComputePipeline2Payload cp;
     std::memset(&cp, 0, sizeof cp);
     cp.id = 114;
