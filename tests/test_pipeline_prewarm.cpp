@@ -784,6 +784,39 @@ void test_desc_codec_runtime_groups() {
     lie[flags_at + 4] = 0xFF;
     lie[flags_at + 5] = 0xFF;
     CHECK(!decode_prewarm_pipeline_desc(lie.data(), lie.size(), &x));
+
+    // Version 3: bindings with CB root-constant index_offset roundtrip with and without runtime groups.
+    PrewarmPipelineDesc cb_idx = d;
+    cb_idx.layout.mesh = false;
+    cb_idx.layout.rt_arena = false;
+    cb_idx.layout.rt_address_sources.clear();
+    cb_idx.layout.groups[0].bindings[0].join.heap = d3d12_state::HeapAccess::Resource;
+    cb_idx.layout.groups[0].bindings[0].join.heap_index_source = d3d12_state::HeapIndexSource::CbTable;
+    cb_idx.layout.groups[0].bindings[0].join.cb_index_parameter = 2;
+    cb_idx.layout.groups[0].bindings[0].join.cb_index_dword = 1;
+    cb_idx.layout.groups[0].bindings[0].join.cb_index_stride = 336;
+    const std::vector<uint8_t> v3 = encode_prewarm_pipeline_desc(cb_idx);
+    CHECK(v3[0] == kPrewarmDescVersionCbIndexOffset);
+    PrewarmPipelineDesc v3_back;
+    CHECK(decode_prewarm_pipeline_desc(v3.data(), v3.size(), &v3_back));
+    const auto& j3 = v3_back.layout.groups[0].bindings[0].join;
+    CHECK(j3.cb_index_parameter == 2 && j3.cb_index_dword == 1 && j3.cb_index_stride == 336);
+    CHECK(!v3_back.layout.mesh && !v3_back.layout.rt_arena);
+    CHECK(encode_prewarm_pipeline_desc(v3_back) == v3);
+    for (size_t n = 0; n < v3.size(); ++n) {
+        PrewarmPipelineDesc trunc;
+        CHECK(!decode_prewarm_pipeline_desc(v3.data(), n, &trunc));
+    }
+    // Version 3 combined with runtime groups (rt_arena) also roundtrips cleanly.
+    cb_idx.layout.rt_arena = true;
+    cb_idx.layout.rt_address_sources = {a};
+    const std::vector<uint8_t> v3_rt = encode_prewarm_pipeline_desc(cb_idx);
+    CHECK(v3_rt[0] == kPrewarmDescVersionCbIndexOffset);
+    PrewarmPipelineDesc v3_rt_back;
+    CHECK(decode_prewarm_pipeline_desc(v3_rt.data(), v3_rt.size(), &v3_rt_back));
+    CHECK(v3_rt_back.layout.rt_arena && v3_rt_back.layout.rt_address_sources.size() == 1);
+    CHECK(v3_rt_back.layout.groups[0].bindings[0].join.cb_index_stride == 336);
+    CHECK(encode_prewarm_pipeline_desc(v3_rt_back) == v3_rt);
 }
 
 // While the pump is busy (may_build false) the builder lets one build through per busy_interval_ms when

@@ -18,6 +18,11 @@
 // visibility, u32 binding type], [rt_arena: u32 count, per address source {u32 kind, u32 index, u32 dword,
 // u64 extent, u8 bvh_root}]. The runtime-owned group itself is not stored: the replay interns it again.
 
+// Version 3 (written only when a binding carries a CB root-constant index_offset; version 1/2
+// otherwise, so older lists and builds stay readable) appends {u32 cb_index_parameter, u32
+// cb_index_dword, u32 cb_index_stride} to each binding and always writes the trailing runtime-group
+// flags word (0 when neither rt_arena nor mesh is present).
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -30,6 +35,7 @@ namespace playgta6::gpu {
 
 inline constexpr uint32_t kPrewarmDescVersion = 1;
 inline constexpr uint32_t kPrewarmDescVersionRuntimeGroups = 2;
+inline constexpr uint32_t kPrewarmDescVersionCbIndexOffset = 3;
 
 struct PrewarmPipelineDesc {
     uint32_t kind = kPrewarmKindGraphics;

@@ -670,10 +670,24 @@ struct ParsedCbDword {
     bool mask_present = false;
     bool mask_ok = true;
     uint32_t mask = 0xffffffffu;
+    bool index_offset_present = false;
+    bool index_offset_obj = false;
+    bool index_offset_sgpr_ok = false;
+    uint32_t index_offset_user_sgpr = 0;
+    bool index_offset_stride_ok = false;
+    uint32_t index_offset_stride = 0;
 
     bool apply(uint32_t version, ReflectedBinding* r) const noexcept {
         if (!has_cbv_obj || !cbv_user_sgpr_ok || !byte_offset_ok || !bit_offset_ok || !mask_ok) {
             return false;
+        }
+        if (index_offset_present) {
+            if (!index_offset_obj || !index_offset_sgpr_ok || !index_offset_stride_ok ||
+                index_offset_stride == 0 || (index_offset_stride % 4u) != 0) {
+                return false;
+            }
+            r->cb_index_user_sgpr = index_offset_user_sgpr;
+            r->cb_index_stride = index_offset_stride;
         }
         r->user_sgpr = user_sgpr;
         r->cb_byte_offset = byte_offset;
@@ -703,6 +717,46 @@ struct ParsedCbDword {
         return ok && r->cb_bit_offset < 32 && r->cb_mask != 0 && r->cb_byte_offset % 4 == 0;
     }
 };
+
+bool parse_cb_index_offset_subobject(StreamReader& rd, int depth, ParsedCbDword* cb, bool* syntax_err) {
+    rd.skip_ws();
+    if (rd.peek() != '{') {
+        cb->index_offset_obj = false;
+        if (!rd.skip_value(depth)) {
+            *syntax_err = true;
+            return false;
+        }
+        return true;
+    }
+    cb->index_offset_obj = true;
+    uint32_t seen = 0;
+    return rd.for_each_object_member(
+        depth,
+        [&](std::string_view key, bool* syn) -> bool {
+            if (key == "user_sgpr" && (seen & 1u) == 0) {
+                seen |= 1u;
+                if (!rd.read_u32_field(depth + 1, &cb->index_offset_user_sgpr, &cb->index_offset_sgpr_ok)) {
+                    *syn = true;
+                    return false;
+                }
+                return true;
+            }
+            if (key == "stride" && (seen & 2u) == 0) {
+                seen |= 2u;
+                if (!rd.read_u32_field(depth + 1, &cb->index_offset_stride, &cb->index_offset_stride_ok)) {
+                    *syn = true;
+                    return false;
+                }
+                return true;
+            }
+            if (!rd.skip_value(depth + 1)) {
+                *syn = true;
+                return false;
+            }
+            return true;
+        },
+        syntax_err);
+}
 
 bool parse_cbv_subobject(StreamReader& rd, int depth, ParsedCbDword* cb, bool* syntax_err) {
     rd.skip_ws();
@@ -799,6 +853,12 @@ bool try_parse_cb_dword_member(StreamReader& rd, int depth, std::string_view key
         } else {
             *out_ok = true;
         }
+        return true;
+    }
+    if (key == "index_offset" && (cb_seen & 16u) == 0) {
+        cb_seen |= 16u;
+        cb->index_offset_present = true;
+        *out_ok = parse_cb_index_offset_subobject(rd, depth + 1, cb, syntax_err);
         return true;
     }
     return false;
@@ -2029,7 +2089,7 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                     set_err(std::string(name) +
                                             " needs cbv {user_sgpr, root_descriptor | table_byte_offset | "
                                             "root_constants}, a dword-aligned byte_offset, shift < 32 and (optional) "
-                                            "bit_offset < 32, non-zero mask, stride");
+                                            "bit_offset < 32, non-zero mask, stride, index_offset {user_sgpr, stride}");
                                     return true;
                                 }
                                 r.heap_shift = shift;
@@ -2068,7 +2128,8 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                             std::to_string(kMaxLaneIndexedWindow) +
                                             ", shift < 32, (optional) stride and (optional) window_base {cbv "
                                             "{user_sgpr, root_descriptor | table_byte_offset | root_constants}, a "
-                                            "dword-aligned byte_offset, bit_offset < 32, non-zero mask}");
+                                            "dword-aligned byte_offset, bit_offset < 32, non-zero mask, "
+                                            "(optional) index_offset {user_sgpr, stride}}");
                                     return true;
                                 }
                                 r.lane_max_count = max_c;
@@ -2235,27 +2296,39 @@ std::string binding_key(const ReflectedBinding& b) {
                  " heap[s" + std::to_string(b.heap_index_sgpr) + heap_scale_str(b) + "]";
             break;
         case ReflectedSource::CbvIndexedSamplerHeap:
-        case ReflectedSource::CbvIndexedResourceHeap:
+        case ReflectedSource::CbvIndexedResourceHeap: {
+            std::string off = "[" + std::to_string(b.cb_byte_offset);
+            if (b.cb_index_stride != 0) {
+                off += " + s" + std::to_string(b.cb_index_user_sgpr) + " * " + std::to_string(b.cb_index_stride);
+            }
+            off += "]";
             k += std::string(" <- ") + (b.source == ReflectedSource::CbvIndexedSamplerHeap ? "sampler" : "resource") +
                  " heap[cb(" +
                  (b.cbv == ReflectedCbv::RootDescriptor ? "root CBV"
                   : b.cbv == ReflectedCbv::RootConstants ? "root constants"
                                                           : "table + " + std::to_string(b.table_byte_offset)) +
-                 " at s" + std::to_string(b.user_sgpr) + ")[" + std::to_string(b.cb_byte_offset) + "]" +
-                 heap_scale_str(b) + "]";
+                 " at s" + std::to_string(b.user_sgpr) + ")" + off + heap_scale_str(b) + "]";
             break;
+        }
         case ReflectedSource::LaneIndexedSamplerHeap:
-        case ReflectedSource::LaneIndexedResourceHeap:
+        case ReflectedSource::LaneIndexedResourceHeap: {
+            std::string base_str = "0";
+            if (b.lane_has_window_base) {
+                base_str = "cb(" +
+                           (b.cbv == ReflectedCbv::RootDescriptor ? std::string("root CBV")
+                            : b.cbv == ReflectedCbv::RootConstants ? std::string("root constants")
+                                                                   : "table + " + std::to_string(b.table_byte_offset)) +
+                           " at s" + std::to_string(b.user_sgpr) + ")[" + std::to_string(b.cb_byte_offset);
+                if (b.cb_index_stride != 0) {
+                    base_str +=
+                        " + s" + std::to_string(b.cb_index_user_sgpr) + " * " + std::to_string(b.cb_index_stride);
+                }
+                base_str += "]";
+            }
             k += std::string(" <- ") + (b.source == ReflectedSource::LaneIndexedSamplerHeap ? "sampler" : "resource") +
-                 " heap[(" +
-                 (!b.lane_has_window_base ? std::string("0")
-                  : "cb(" +
-                        (b.cbv == ReflectedCbv::RootDescriptor ? std::string("root CBV")
-                         : b.cbv == ReflectedCbv::RootConstants ? std::string("root constants")
-                                                                 : "table + " + std::to_string(b.table_byte_offset)) +
-                        " at s" + std::to_string(b.user_sgpr) + ")[" + std::to_string(b.cb_byte_offset) + "]") +
-                 " + lane)" + heap_scale_str(b) + "] x " + std::to_string(b.lane_max_count);
+                 " heap[(" + base_str + " + lane)" + heap_scale_str(b) + "] x " + std::to_string(b.lane_max_count);
             break;
+        }
         case ReflectedSource::Unresolved:
             k += " <- unresolved";
             if (const std::string_view reason = b.unresolved_reason(); !reason.empty()) {
@@ -2632,8 +2705,12 @@ ImplicitHeapSgpr implicit_heap_for_user_sgpr(const d3d::RootSignatureDesc& rs, b
 // set), checked against b.cbv. False with the reason when it does not fit.
 bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const ReflectedBinding& b, int* pi_out,
                    d3d::HeapIndexSource* from, uint32_t* cb_table_slot, uint32_t* cb_byte_offset_out,
+                   uint32_t* cb_index_param_out, uint32_t* cb_index_dword_out, uint32_t* cb_index_stride_out,
                    bool* is_root_table_out, bool* is_implicit_heap_out, uint64_t* root_table_coercions,
                    std::string* why, uint32_t base) {
+    *cb_index_param_out = d3d::kNoIndex;
+    *cb_index_dword_out = 0;
+    *cb_index_stride_out = 0;
     if (b.cb_byte_offset % 4 != 0) {
         *why = "byte offset " + std::to_string(b.cb_byte_offset) + " is not dword-aligned";
         return false;
@@ -2641,6 +2718,21 @@ bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const Reflect
     if (b.cb_bit_offset >= 32 || b.cb_mask == 0) {
         *why = "bit_offset must be < 32 and mask must be non-zero";
         return false;
+    }
+    uint32_t idx_param = d3d::kNoIndex;
+    uint32_t idx_dword = 0;
+    if (b.cb_index_stride != 0) {
+        if (b.cb_index_stride % 4 != 0) {
+            *why = "index_offset stride " + std::to_string(b.cb_index_stride) + " is not dword-aligned";
+            return false;
+        }
+        const int idx_pi = root_constant_for_user_sgpr(rs, compute, b.cb_index_user_sgpr, &idx_dword, base);
+        if (idx_pi < 0) {
+            *why = "index_offset s" + std::to_string(b.cb_index_user_sgpr) +
+                   " is not inside a root-constants parameter";
+            return false;
+        }
+        idx_param = static_cast<uint32_t>(idx_pi);
     }
     uint32_t into = 0;
     const int pi = b.cbv == ReflectedCbv::RootConstants
@@ -2671,6 +2763,9 @@ bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const Reflect
             *from = d3d::HeapIndexSource::CbTable;
             *cb_table_slot = table_off / kTableSlotBytes;
             *cb_byte_offset_out = b.cb_byte_offset;
+            *cb_index_param_out = idx_param;
+            *cb_index_dword_out = idx_dword;
+            *cb_index_stride_out = b.cb_index_stride;
             *is_implicit_heap_out = true;
             return true;
         }
@@ -2738,6 +2833,9 @@ bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const Reflect
     }
     *pi_out = pi;
     *cb_byte_offset_out = eff_byte_offset;
+    *cb_index_param_out = idx_param;
+    *cb_index_dword_out = idx_dword;
+    *cb_index_stride_out = b.cb_index_stride;
     return true;
 }
 
@@ -2788,11 +2886,17 @@ std::vector<uint32_t> collect_shifted_user_data_bases(const d3d::RootSignatureDe
             case ReflectedSource::CbvIndexedSamplerHeap:
             case ReflectedSource::CbvIndexedResourceHeap:
                 min_sgpr = std::min(min_sgpr, b.user_sgpr);
+                if (b.cb_index_stride != 0) {
+                    min_sgpr = std::min(min_sgpr, b.cb_index_user_sgpr);
+                }
                 break;
             case ReflectedSource::LaneIndexedSamplerHeap:
             case ReflectedSource::LaneIndexedResourceHeap:
                 if (b.lane_has_window_base) {
                     min_sgpr = std::min(min_sgpr, b.user_sgpr);
+                    if (b.cb_index_stride != 0) {
+                        min_sgpr = std::min(min_sgpr, b.cb_index_user_sgpr);
+                    }
                 }
                 break;
             case ReflectedSource::SamplerHeap:
@@ -2945,10 +3049,16 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
             int pi = -1;
             d3d::HeapIndexSource from = d3d::HeapIndexSource::CbRootDescriptor;
             uint32_t eff_cb_byte_offset = b.cb_byte_offset;
+            uint32_t cb_idx_param = d3d::kNoIndex;
+            uint32_t cb_idx_dword = 0;
+            uint32_t cb_idx_stride = 0;
             std::string why;
-            if (!join_cb_dword(rs, compute, b, &pi, &from, &lb.join.cb_table_slot, &eff_cb_byte_offset, &is_root_table,
-                               &is_implicit_heap, root_table_coercions, &why, stage_base)) {
-                if (root_parameter_containing_user_sgpr(rs, compute, b.user_sgpr, nullptr, stage_base) < 0) {
+            if (!join_cb_dword(rs, compute, b, &pi, &from, &lb.join.cb_table_slot, &eff_cb_byte_offset, &cb_idx_param,
+                               &cb_idx_dword, &cb_idx_stride, &is_root_table, &is_implicit_heap, root_table_coercions,
+                               &why, stage_base)) {
+                if (root_parameter_containing_user_sgpr(rs, compute, b.user_sgpr, nullptr, stage_base) < 0 ||
+                    (b.cb_index_stride != 0 &&
+                     root_parameter_containing_user_sgpr(rs, compute, b.cb_index_user_sgpr, nullptr, stage_base) < 0)) {
                     *had_uncovered_user_sgpr = true;
                 }
                 fail(b, why);
@@ -2976,6 +3086,9 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
             lb.join.cb_byte_offset = eff_cb_byte_offset;
             lb.join.cb_bit_offset = b.cb_bit_offset;
             lb.join.cb_mask = b.cb_mask;
+            lb.join.cb_index_parameter = cb_idx_param;
+            lb.join.cb_index_dword = cb_idx_dword;
+            lb.join.cb_index_stride = cb_idx_stride;
         } else if (b.source == ReflectedSource::LaneIndexedSamplerHeap ||
                    b.source == ReflectedSource::LaneIndexedResourceHeap) {
             if (b.lane_max_count == 0 || b.lane_max_count > kMaxLaneIndexedWindow || b.heap_shift >= 32) {
@@ -3000,11 +3113,18 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
             d3d::HeapIndexSource from = d3d::HeapIndexSource::Constant;
             uint32_t slot = 0;
             uint32_t eff_cb_byte_offset = b.cb_byte_offset;
+            uint32_t cb_idx_param = d3d::kNoIndex;
+            uint32_t cb_idx_dword = 0;
+            uint32_t cb_idx_stride = 0;
             if (b.lane_has_window_base) {
                 std::string why;
-                if (!join_cb_dword(rs, compute, b, &pi, &from, &slot, &eff_cb_byte_offset, &is_root_table,
-                                   &is_implicit_heap, root_table_coercions, &why, stage_base)) {
-                    if (root_parameter_containing_user_sgpr(rs, compute, b.user_sgpr, nullptr, stage_base) < 0) {
+                if (!join_cb_dword(rs, compute, b, &pi, &from, &slot, &eff_cb_byte_offset, &cb_idx_param, &cb_idx_dword,
+                                   &cb_idx_stride, &is_root_table, &is_implicit_heap, root_table_coercions, &why,
+                                   stage_base)) {
+                    if (root_parameter_containing_user_sgpr(rs, compute, b.user_sgpr, nullptr, stage_base) < 0 ||
+                        (b.cb_index_stride != 0 &&
+                         root_parameter_containing_user_sgpr(rs, compute, b.cb_index_user_sgpr, nullptr, stage_base) <
+                             0)) {
                         *had_uncovered_user_sgpr = true;
                     }
                     fail(b, "window base: " + why);
@@ -3030,6 +3150,9 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
                 lb.join.cb_byte_offset = eff_cb_byte_offset;
                 lb.join.cb_bit_offset = b.cb_bit_offset;
                 lb.join.cb_mask = b.cb_mask;
+                lb.join.cb_index_parameter = cb_idx_param;
+                lb.join.cb_index_dword = cb_idx_dword;
+                lb.join.cb_index_stride = cb_idx_stride;
             }
             if (options.binding_arrays) {
                 lb.join.array_size = b.lane_max_count;
@@ -3459,11 +3582,17 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                     case ReflectedSource::CbvIndexedSamplerHeap:
                     case ReflectedSource::CbvIndexedResourceHeap:
                         note_sgpr(b.user_sgpr);
+                        if (b.cb_index_stride != 0) {
+                            note_sgpr(b.cb_index_user_sgpr);
+                        }
                         break;
                     case ReflectedSource::LaneIndexedSamplerHeap:
                     case ReflectedSource::LaneIndexedResourceHeap:
                         if (b.lane_has_window_base) {
                             note_sgpr(b.user_sgpr);
+                            if (b.cb_index_stride != 0) {
+                                note_sgpr(b.cb_index_user_sgpr);
+                            }
                         }
                         break;
                     case ReflectedSource::SamplerHeap:

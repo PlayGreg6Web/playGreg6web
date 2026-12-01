@@ -44,11 +44,13 @@
 //                           {"cbv_indexed_resource_heap" | "cbv_indexed_sampler_heap": {
 //                               "cbv": {"user_sgpr", "root_descriptor": true} | {"user_sgpr", "table_byte_offset"} |
 //                                      {"user_sgpr", "root_constants": true},
-//                               "byte_offset", "shift", "bit_offset" (0), "mask" (0xffffffff), "stride" (opt.)}} |
+//                               "byte_offset", "shift", "bit_offset" (0), "mask" (0xffffffff), "stride" (opt.),
+//                               "index_offset" (opt.): {"user_sgpr", "stride"}}} |
 //                           {"lane_indexed_resource_heap" | "lane_indexed_sampler_heap": {
 //                               "max_count", "shift", "stride" (opt.),
 //                               "window_base" (opt.): {"cbv": <as above>, "byte_offset", "bit_offset" (0),
-//                                                      "mask" (0xffffffff)}}} |
+//                                                      "mask" (0xffffffff),
+//                                                      "index_offset" (opt.): {"user_sgpr", "stride"}}}} |
 //                           {"unresolved": true | "<reason>"} (version >= 3)}]}}}
 // An unresolved source (G62, #482; version >= 3): the translator reflected the binding but could
 // not trace where the stage loads its descriptor from (mostly SM 6.6 bindless textures whose heap
@@ -211,12 +213,16 @@ struct ReflectedBinding {
     // InlineSampler: the four GFX10 S# dwords the stage builds in SGPRs (decoded at the join).
     uint32_t sampler_words[4] = {0, 0, 0, 0};
     // CbvIndexed*Heap: the CB is the root parameter at user_sgpr (a Table CB: the CBV at
-    // table_byte_offset); index = (dword at cb_byte_offset >> cb_bit_offset) & cb_mask, byte offset in
-    // the heap index << heap_shift; heap_stride as given (0 when not).
+    // table_byte_offset); index = (dword at eff_byte_offset >> cb_bit_offset) & cb_mask, byte
+    // offset in the heap index << heap_shift; heap_stride as given (0 when not). When
+    // cb_index_stride != 0 (optional "index_offset": {"user_sgpr", "stride"}, PR #2638),
+    // eff_byte_offset = cb_byte_offset + root_constant(cb_index_user_sgpr) * cb_index_stride.
     ReflectedCbv cbv = ReflectedCbv::RootDescriptor;
     uint32_t cb_byte_offset = 0;
     uint32_t cb_bit_offset = 0;
     uint32_t cb_mask = 0xffffffffu;
+    uint32_t cb_index_user_sgpr = 0;
+    uint32_t cb_index_stride = 0;  // 0 = absent; otherwise positive multiple of 4
     // LaneIndexed*Heap: a window of lane_max_count descriptors starting at heap index window_base
     // (heap_shift, heap_stride as for the heap sources). lane_has_window_base: the base is read like
     // a CB-indexed index (cbv, user_sgpr, table_byte_offset, cb_*); otherwise it is 0.

@@ -2200,6 +2200,14 @@ BindGroupPlan BindGroupPlan::build(
                 index_ok = index_ok && (b.heap_index_source == HeapIndexSource::RootConstantIndex ||
                                         (b.cb_bit_offset < 32 && b.cb_mask != 0));
             }
+            if (index_ok && b.cb_index_stride != 0) {
+                index_ok = b.heap_index_source != HeapIndexSource::RootConstantIndex &&
+                           b.heap_index_source != HeapIndexSource::Constant &&
+                           (b.cb_index_stride % 4u) == 0 &&
+                           b.cb_index_parameter < signature.parameter_count() &&
+                           signature.parameter(b.cb_index_parameter).type == RootParameterType::Constants32Bit &&
+                           b.cb_index_dword < signature.parameter(b.cb_index_parameter).num_32bit_values;
+            }
             if (index_ok && b.heap_shift < 32 &&
                 (b.heap == HeapAccess::Sampler) == (b.register_class == DescriptorRangeType::Sampler)) {
                 e.source = PlanSource::HeapIndexed;
@@ -2220,6 +2228,11 @@ BindGroupPlan BindGroupPlan::build(
                     e.cb_byte_offset = b.cb_byte_offset;
                     e.cb_bit_offset = b.cb_bit_offset;
                     e.cb_mask = b.cb_mask;
+                    if (b.cb_index_stride != 0) {
+                        e.cb_index_parameter = b.cb_index_parameter;
+                        e.cb_index_dword = b.cb_index_dword;
+                        e.cb_index_stride = b.cb_index_stride;
+                    }
                 }
                 if (e.root_parameter_index != kNoIndex) {
                     plan.parameter_mask_ |= 1ull << e.root_parameter_index;
@@ -2344,6 +2357,9 @@ BindGroupPlan BindGroupPlan::build(
         h.u32(e.cb_byte_offset);
         h.u32(e.cb_bit_offset);
         h.u32(e.cb_mask);
+        h.u32(e.cb_index_parameter);
+        h.u32(e.cb_index_dword);
+        h.u32(e.cb_index_stride);
         h.u32(e.heap_index_bias);
         h.u32(e.heap_stride);
         if (e.source == PlanSource::InlineSampler) {
@@ -2365,6 +2381,25 @@ namespace {
 // through `source`. False when there is no such dword (no CBV, unreadable, offset outside the CBV).
 bool cb_index_dword(const RootArgumentState& state, BindPoint bind_point, const PlanEntry& p,
                     const DescriptorSlotSource* source, uint32_t* dword) {
+    uint64_t eff_byte_offset = p.cb_byte_offset;
+    if (p.cb_index_stride != 0) {
+        const RootArgument& idx_arg = state.argument(bind_point, p.cb_index_parameter);
+        if (!idx_arg.is_set) {
+            return false;
+        }
+        const std::span<const uint32_t> idx_values = state.root_constants(bind_point, p.cb_index_parameter);
+        if (p.cb_index_dword >= idx_values.size()) {
+            return false;
+        }
+        const uint64_t scaled = uint64_t{idx_values[p.cb_index_dword]} * uint64_t{p.cb_index_stride};
+        if (scaled > UINT64_MAX - eff_byte_offset) {
+            return false;
+        }
+        eff_byte_offset += scaled;
+        if (eff_byte_offset > UINT64_MAX - 4u) {
+            return false;
+        }
+    }
     switch (p.heap_index_source) {
     case HeapIndexSource::RootConstantIndex:
         return false;
@@ -2373,16 +2408,18 @@ bool cb_index_dword(const RootArgumentState& state, BindPoint bind_point, const 
         return true;
     case HeapIndexSource::CbRootConstants: {
         const std::span<const uint32_t> values = state.root_constants(bind_point, p.root_parameter_index);
-        if (p.cb_byte_offset / 4 >= values.size()) {
+        const uint64_t dword_idx = eff_byte_offset / 4u;
+        if (dword_idx >= values.size()) {
             return false;
         }
-        *dword = values[p.cb_byte_offset / 4];
+        *dword = values[static_cast<size_t>(dword_idx)];
         return true;
     }
     case HeapIndexSource::CbRootDescriptor: {
         const RootArgument& arg = state.argument(bind_point, p.root_parameter_index);
         return arg.is_set && arg.gpu_address != 0 && source != nullptr &&
-               source->read_gpu_memory(arg.gpu_address + p.cb_byte_offset, dword, 4);
+               eff_byte_offset <= UINT64_MAX - arg.gpu_address &&
+               source->read_gpu_memory(arg.gpu_address + eff_byte_offset, dword, 4);
     }
     case HeapIndexSource::CbTable: {
         const DescriptorHeap* heap = nullptr;
@@ -2410,10 +2447,11 @@ bool cb_index_dword(const RootArgumentState& state, BindPoint bind_point, const 
             v = *r;
         }
         if (v.kind != DescriptorKind::Cbv || v.first_element_or_address == 0 ||
-            (v.num_elements_or_size != 0 && uint64_t{p.cb_byte_offset} + 4 > v.num_elements_or_size)) {
+            (v.num_elements_or_size != 0 && eff_byte_offset + 4u > v.num_elements_or_size) ||
+            eff_byte_offset > UINT64_MAX - v.first_element_or_address) {
             return false;
         }
-        return source != nullptr && source->read_gpu_memory(v.first_element_or_address + p.cb_byte_offset, dword, 4);
+        return source != nullptr && source->read_gpu_memory(v.first_element_or_address + eff_byte_offset, dword, 4);
     }
     }
     return false;

@@ -3828,6 +3828,139 @@ void test_flat_layout_hash_and_zero_copy_refresh_parity() {
     CHECK(!refresh_table_entries(reg, src, mplan, test_resolver, nullptr, m0.bind_group, false, &batch, 0, nreads2));
 }
 
+// PR #2638 (#663): CB-indexed heap entries with root-constant struct-array index_offset
+// (eff_byte_offset = cb_byte_offset + root_const * cb_index_stride) across CbRootDescriptor,
+// CbTable, and CbRootConstants, including plan validation, hash distinction, and u64 wrap guards.
+void test_cb_indexed_root_index_offset() {
+    DescriptorHeapRegistry reg;
+    DescriptorHeap* heap = make_heap(reg, DescriptorHeapType::CbvSrvUav, 64, true);
+    DescriptorHeap* smp = make_heap(reg, DescriptorHeapType::Sampler, 16, true);
+
+    RootSignatureDesc d;
+    d.flags = RootSignatureFlags::CbvSrvUavHeapDirectlyIndexed | RootSignatureFlags::SamplerHeapDirectlyIndexed;
+    d.parameters.push_back(root_view(RootParameterType::Cbv, 0));              // p0: root CBV
+    d.parameters.push_back(table({range(DescriptorRangeType::Cbv, 1, 1)}));   // p1: CBV table
+    d.parameters.push_back(constants(2, 8));                                   // p2: 8 root constants
+    RootSignature rs;
+    CHECK(RootSignature::build(d, &rs).ok());
+
+    fill_srvs(reg, heap, 5, 1, 505);
+    fill_srvs(reg, heap, 6, 1, 606);
+    fill_srvs(reg, heap, 7, 1, 707);
+    SamplerDesc sa;
+    sa.max_anisotropy = 2;
+    CHECK(reg.create_sampler(sa, cpu_at(smp, 1)) == Status::Ok);
+    SamplerDesc sb;
+    sb.max_anisotropy = 8;
+    CHECK(reg.create_sampler(sb, cpu_at(smp, 2)) == Status::Ok);
+
+    ConstantBufferViewDesc cbv{0x5000, 1024};
+    CHECK(reg.create_constant_buffer_view(&cbv, cpu_at(heap, 40)) == Status::Ok);
+
+    ShaderBinding root_cb;
+    root_cb.binding = 0;
+    root_cb.register_class = DescriptorRangeType::Srv;
+    root_cb.heap = HeapAccess::Resource;
+    root_cb.heap_index_source = HeapIndexSource::CbRootDescriptor;
+    root_cb.heap_index_parameter = 0;
+    root_cb.cb_byte_offset = 16;
+    root_cb.heap_shift = 5;
+    root_cb.cb_index_parameter = 2;
+    root_cb.cb_index_dword = 0;
+    root_cb.cb_index_stride = 336;
+
+    ShaderBinding tbl_cb = root_cb;
+    tbl_cb.binding = 1;
+    tbl_cb.heap_index_source = HeapIndexSource::CbTable;
+    tbl_cb.heap_index_parameter = 1;
+    tbl_cb.cb_table_slot = 0;
+    tbl_cb.cb_byte_offset = 32;
+    tbl_cb.cb_index_dword = 1;
+
+    ShaderBinding rc_smp;
+    rc_smp.binding = 2;
+    rc_smp.register_class = DescriptorRangeType::Sampler;
+    rc_smp.heap = HeapAccess::Sampler;
+    rc_smp.heap_index_source = HeapIndexSource::CbRootConstants;
+    rc_smp.heap_index_parameter = 2;
+    rc_smp.cb_byte_offset = 8;  // starts at p2 dword 2
+    rc_smp.heap_shift = 4;
+    rc_smp.cb_index_parameter = 2;
+    rc_smp.cb_index_dword = 7;  // index in p2 dword 7
+    rc_smp.cb_index_stride = 8;
+
+    // Plan validation rejects bad cb_index_stride / parameter / dword / source combinations.
+    ShaderBinding bad_unaligned = root_cb;
+    bad_unaligned.cb_index_stride = 338;
+    ShaderBinding bad_param_type = root_cb;
+    bad_param_type.cb_index_parameter = 0;  // Cbv, not Constants32Bit
+    ShaderBinding bad_param_oob = root_cb;
+    bad_param_oob.cb_index_parameter = 9;
+    ShaderBinding bad_dword = root_cb;
+    bad_dword.cb_index_dword = 8;  // num_32bit_values == 8
+    ShaderBinding bad_on_const = root_cb;
+    bad_on_const.heap_index_source = HeapIndexSource::Constant;
+    const ShaderBinding bad_all[] = {bad_unaligned, bad_param_type, bad_param_oob, bad_dword, bad_on_const};
+    CHECK(BindGroupPlan::build(rs, bad_all, WebGpuStage::Compute).unresolved_count() == 5);
+
+    // Plan hash and same_join distinguish different index_offset parameters / dwords / strides.
+    ShaderBinding diff_stride = root_cb;
+    diff_stride.cb_index_stride = 352;
+    ShaderBinding diff_dword = root_cb;
+    diff_dword.cb_index_dword = 1;
+    CHECK(!same_join(root_cb, diff_stride) && !same_join(root_cb, diff_dword));
+    const ShaderBinding one_a[] = {root_cb};
+    const ShaderBinding one_b[] = {diff_stride};
+    const ShaderBinding one_c[] = {diff_dword};
+    CHECK(BindGroupPlan::build(rs, one_a, WebGpuStage::Compute).hash() !=
+          BindGroupPlan::build(rs, one_b, WebGpuStage::Compute).hash());
+    CHECK(BindGroupPlan::build(rs, one_a, WebGpuStage::Compute).hash() !=
+          BindGroupPlan::build(rs, one_c, WebGpuStage::Compute).hash());
+
+    const ShaderBinding good[] = {root_cb, tbl_cb, rc_smp};
+    const BindGroupPlan plan = BindGroupPlan::build(rs, good, WebGpuStage::Compute);
+    CHECK(plan.unresolved_count() == 0);
+
+    CbMemory mem;
+    mem.dwords[0x8000 + 16 + 0 * 336] = 5;
+    mem.dwords[0x8000 + 16 + 1 * 336] = 6;
+    mem.dwords[0x5000 + 32 + 2 * 336] = 7;
+
+    RootArgumentState st;
+    BindGroupCache cache;
+    cache.set_slot_source(&mem);
+    DescriptorHeap* heaps[2] = {heap, smp};
+    CHECK(st.set_descriptor_heaps(2, heaps) == Status::Ok);
+    CHECK(st.set_root_signature(BindPoint::Compute, &rs) == Status::Ok);
+    CHECK(st.set_root_view(BindPoint::Compute, 0, RootParameterType::Cbv, 0x8000) == Status::Ok);
+    CHECK(st.set_descriptor_table(BindPoint::Compute, 1, gpu_at(heap, 40)) == Status::Ok);
+    // p2: [0]=root_cb idx, [1]=tbl_cb idx, [2]=smp(idx 0), [3]=0, [4]=smp(idx 1), [5]=0, [6]=0, [7]=rc_smp idx
+    uint32_t k[8] = {1, 2, 1, 0, 2, 0, 0, 1};
+    CHECK(st.set_root_constants(BindPoint::Compute, 2, 8, k, 0) == Status::Ok);
+
+    BindGroupLookup g = cache.get_or_build(st, BindPoint::Compute, plan, 1, test_resolver, nullptr);
+    CHECK(g.status == Status::Ok && g.bind_group != nullptr);
+    CHECK(g.bind_group->entries[0].resource_id == 606);  // root CBV at 16 + 1*336 -> slot 6
+    CHECK(g.bind_group->entries[1].resource_id == 707);  // table CBV at 32 + 2*336 -> slot 7
+    CHECK(g.bind_group->entries[2].kind == BindResourceKind::Sampler &&
+          g.bind_group->entries[2].sampler.max_anisotropy == 8);  // root constants byte 8 + 1*8 = 16 -> dword 4 = 2
+
+    // CbRootConstants OOB (idx=3 -> byte 8 + 24 = 32 -> dword 8 >= 8) resolves cleanly to null.
+    k[7] = 3;
+    CHECK(st.set_root_constants(BindPoint::Compute, 2, 8, k, 0) == Status::Ok);
+    BindGroupLookup oob_rc = cache.get_or_build(st, BindPoint::Compute, plan, 1, test_resolver, nullptr);
+    CHECK(oob_rc.status == Status::Ok && oob_rc.bind_group->entries[2].kind == BindResourceKind::Null);
+
+    // Address wraparound guard on CbRootDescriptor (gpu_address near UINT64_MAX): must not wrap to low VA.
+    mem.dwords[0] = 5;
+    k[0] = 1;
+    k[7] = 0;
+    CHECK(st.set_root_constants(BindPoint::Compute, 2, 8, k, 0) == Status::Ok);
+    CHECK(st.set_root_view(BindPoint::Compute, 0, RootParameterType::Cbv, UINT64_MAX - 16) == Status::Ok);
+    BindGroupLookup wrap = cache.get_or_build(st, BindPoint::Compute, plan, 1, test_resolver, nullptr);
+    CHECK(wrap.status == Status::Ok && wrap.bind_group->entries[0].kind == BindResourceKind::Null);
+}
+
 }  // namespace
 
 int main() {
@@ -3874,6 +4007,7 @@ int main() {
     test_end_epoch_lru_partial_eviction_and_entry_recycling();
     test_device_wide_shared_bind_groups_warm_pool_and_invalidation();
     test_flat_layout_hash_and_zero_copy_refresh_parity();
+    test_cb_indexed_root_index_offset();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_descriptor_heap failed with %d failure(s)\n", g_failures);

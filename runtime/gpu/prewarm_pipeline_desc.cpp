@@ -18,6 +18,7 @@ static_assert(std::is_trivially_copyable_v<d3d12_state::SamplerDesc>);
 
 constexpr size_t kEncodedBindingBytes =
     sizeof(GpuBindGroupLayoutEntry) + 16 * sizeof(uint32_t) + 4 * sizeof(uint8_t) + sizeof(d3d12_state::SamplerDesc);
+constexpr size_t kEncodedBindingCbIndexBytes = 3 * sizeof(uint32_t);
 
 class Writer {
 public:
@@ -76,7 +77,7 @@ private:
     size_t pos_ = 0;
 };
 
-void write_binding(Writer& w, const bridge::LayoutBinding& b) {
+void write_binding(Writer& w, const bridge::LayoutBinding& b, bool write_cb_index) {
     w.raw(&b.entry, sizeof(b.entry));
     const d3d12_state::ShaderBinding& j = b.join;
     w.u32(j.binding);
@@ -100,9 +101,14 @@ void write_binding(Writer& w, const bridge::LayoutBinding& b) {
     w.u32(j.table_slot);
     w.u8(j.inline_sampler ? 1 : 0);
     w.raw(&j.sampler, sizeof(j.sampler));
+    if (write_cb_index) {
+        w.u32(j.cb_index_parameter);
+        w.u32(j.cb_index_dword);
+        w.u32(j.cb_index_stride);
+    }
 }
 
-bool read_binding(Reader& r, bridge::LayoutBinding* b) {
+bool read_binding(Reader& r, bridge::LayoutBinding* b, bool read_cb_index) {
     namespace d3d = d3d12_state;
     d3d::ShaderBinding& j = b->join;
     uint32_t v = 0;
@@ -125,7 +131,13 @@ bool read_binding(Reader& r, bridge::LayoutBinding* b) {
     }
     if (!r.u8(&v)) return false;
     j.inline_sampler = v != 0;
-    return r.raw(&j.sampler, sizeof(j.sampler));
+    if (!r.raw(&j.sampler, sizeof(j.sampler))) return false;
+    if (read_cb_index) {
+        if (!r.u32(&j.cb_index_parameter) || !r.u32(&j.cb_index_dword) || !r.u32(&j.cb_index_stride)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -133,13 +145,29 @@ bool read_binding(Reader& r, bridge::LayoutBinding* b) {
 std::vector<uint8_t> encode_prewarm_pipeline_desc(const PrewarmPipelineDesc& d) {
     const size_t key_size = (d.kind == kPrewarmKindCompute) ? sizeof(d.compute) : sizeof(d.graphics);
     const bool runtime_groups = d.has_layout && (d.layout.rt_arena || d.layout.mesh);
+    bool has_cb_index_offset = false;
+    if (d.has_layout) {
+        for (const bridge::GroupLayoutDesc& g : d.layout.groups) {
+            for (const bridge::LayoutBinding& b : g.bindings) {
+                if (b.join.cb_index_stride != 0) {
+                    has_cb_index_offset = true;
+                    break;
+                }
+            }
+            if (has_cb_index_offset) break;
+        }
+    }
+    const uint32_t version = has_cb_index_offset ? kPrewarmDescVersionCbIndexOffset
+                             : runtime_groups    ? kPrewarmDescVersionRuntimeGroups
+                                                 : kPrewarmDescVersion;
+    const size_t binding_bytes = kEncodedBindingBytes + (has_cb_index_offset ? kEncodedBindingCbIndexBytes : 0);
     size_t total_bytes = 4 + 4 + 8 + 8 + 4 + key_size + 4;
     if (d.has_layout) {
         total_bytes += 8 + 4;
         for (const bridge::GroupLayoutDesc& g : d.layout.groups) {
-            total_bytes += 8 + 4 + g.bindings.size() * kEncodedBindingBytes;
+            total_bytes += 8 + 4 + g.bindings.size() * binding_bytes;
         }
-        if (runtime_groups) {
+        if (version >= kPrewarmDescVersionRuntimeGroups) {
             total_bytes += 4;
             if (d.layout.mesh) total_bytes += 4 + 4;
             if (d.layout.rt_arena) total_bytes += 4 + d.layout.rt_address_sources.size() * (4 + 4 + 4 + 8 + 1);
@@ -147,7 +175,7 @@ std::vector<uint8_t> encode_prewarm_pipeline_desc(const PrewarmPipelineDesc& d) 
     }
     std::vector<uint8_t> out(total_bytes);
     Writer w(out.data());
-    w.u32(runtime_groups ? kPrewarmDescVersionRuntimeGroups : kPrewarmDescVersion);
+    w.u32(version);
     w.u32(d.kind);
     w.u64(d.pack_key0);
     w.u64(d.pack_key1);
@@ -165,9 +193,9 @@ std::vector<uint8_t> encode_prewarm_pipeline_desc(const PrewarmPipelineDesc& d) 
         for (const bridge::GroupLayoutDesc& g : d.layout.groups) {
             w.u64(g.content_id);
             w.u32(static_cast<uint32_t>(g.bindings.size()));
-            for (const bridge::LayoutBinding& b : g.bindings) write_binding(w, b);
+            for (const bridge::LayoutBinding& b : g.bindings) write_binding(w, b, has_cb_index_offset);
         }
-        if (runtime_groups) {
+        if (version >= kPrewarmDescVersionRuntimeGroups) {
             w.u32((d.layout.rt_arena ? kLayoutFlagRtArena : 0) | (d.layout.mesh ? kLayoutFlagMesh : 0));
             if (d.layout.mesh) {
                 w.u32(d.layout.mesh_visibility);
@@ -195,7 +223,11 @@ bool decode_prewarm_pipeline_desc(const uint8_t* data, size_t size, PrewarmPipel
     uint32_t version = 0;
     uint32_t key_bytes = 0;
     uint32_t has_layout = 0;
-    if (!r.u32(&version) || (version != kPrewarmDescVersion && version != kPrewarmDescVersionRuntimeGroups)) return false;
+    if (!r.u32(&version) || (version != kPrewarmDescVersion && version != kPrewarmDescVersionRuntimeGroups &&
+                             version != kPrewarmDescVersionCbIndexOffset)) {
+        return false;
+    }
+    const bool read_cb_index = version >= kPrewarmDescVersionCbIndexOffset;
     if (!r.u32(&d.kind) || d.kind > kPrewarmKindCompute) return false;
     if (!r.u64(&d.pack_key0) || !r.u64(&d.pack_key1) || !r.u32(&key_bytes)) return false;
     if (d.kind == kPrewarmKindCompute) {
@@ -216,12 +248,15 @@ bool decode_prewarm_pipeline_desc(const uint8_t* data, size_t size, PrewarmPipel
             if (bindings > r.remaining() / 64) return false;
             g.bindings.resize(bindings);
             for (bridge::LayoutBinding& b : g.bindings) {
-                if (!read_binding(r, &b)) return false;
+                if (!read_binding(r, &b, read_cb_index)) return false;
             }
         }
-        if (version == kPrewarmDescVersionRuntimeGroups) {
+        if (version >= kPrewarmDescVersionRuntimeGroups) {
             uint32_t flags = 0;
-            if (!r.u32(&flags) || (flags & ~(kLayoutFlagRtArena | kLayoutFlagMesh)) != 0 || flags == 0) return false;
+            if (!r.u32(&flags) || (flags & ~(kLayoutFlagRtArena | kLayoutFlagMesh)) != 0 ||
+                (version == kPrewarmDescVersionRuntimeGroups && flags == 0)) {
+                return false;
+            }
             d.layout.rt_arena = (flags & kLayoutFlagRtArena) != 0;
             d.layout.mesh = (flags & kLayoutFlagMesh) != 0;
             if (d.layout.mesh) {
@@ -246,7 +281,7 @@ bool decode_prewarm_pipeline_desc(const uint8_t* data, size_t size, PrewarmPipel
             }
         }
     } else if (version != kPrewarmDescVersion) {
-        return false;  // version 2 only exists to carry a layout's runtime-owned group
+        return false;  // versions 2 and 3 only exist to carry layout extensions
     }
     if (r.remaining() != 0) return false;
     *out = std::move(d);

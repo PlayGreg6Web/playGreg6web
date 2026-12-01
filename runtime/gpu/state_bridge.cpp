@@ -121,6 +121,10 @@ uint64_t hash_shader_binding(uint64_t seed, const d3d::ShaderBinding& b) noexcep
     h = hash_combine64(h, (uint64_t{b.heap_shift} << 32) | b.cb_table_slot);
     h = hash_combine64(h, (uint64_t{b.cb_byte_offset} << 32) | b.cb_bit_offset);
     h = hash_combine64(h, (uint64_t{b.cb_mask} << 32) | b.heap_stride);
+    if (b.cb_index_stride != 0) {
+        h = hash_combine64(h, (uint64_t{b.cb_index_parameter} << 32) | b.cb_index_dword);
+        h = hash_combine64(h, b.cb_index_stride);
+    }
     h = hash_combine64(h, (uint64_t{b.array_size} << 32) | b.array_index);
     h = hash_combine64(h, (uint64_t{b.table_parameter} << 32) | b.table_slot);
     if (b.inline_sampler) {
