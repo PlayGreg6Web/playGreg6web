@@ -165,6 +165,13 @@ class DominanceTests(unittest.TestCase):
         self.assertTrue(why and "0xccc" in why[0], res.reasons)
         self.assertIn("0xccc", "\n".join(st.render(res)))
 
+    def test_a_large_effect_from_the_targeted_pass_stays_conclusive(self):
+        ctl = rep(self.jitter(100, 1), passes={"0xaaa": 5000.0, "0xbbb": 2000.0, "0xccc": 1000.0})
+        cand = rep(self.jitter(390, 2), passes={"0xaaa": 5000.0, "0xbbb": 2000.0, "0xccc": 290000.0})
+        res = robust([ctl], [cand])
+        self.assertGreater(res.passes["share"], 0.9)
+        self.assertEqual(res.reasons, [])
+
     def test_spread_over_many_passes_is_not_dominated(self):
         names = [f"0x{i:03x}" for i in range(10)]
         ctl = rep(self.jitter(100, 1), passes={n: 1000.0 for n in names})

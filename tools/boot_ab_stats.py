@@ -8,7 +8,8 @@ control gets a 95% CI from a block bootstrap (blocks of consecutive frames, so o
 independent frames). A result is INCONCLUSIVE when
   - the CI of the median difference crosses 0,
   - one frame range (a tenth of the window) carries more than --dominance-share of the difference,
-  - one GPU pass (gpu_time.top, ms per frame per shader hash) carries more than that share of the GPU difference, or
+  - one GPU pass (gpu_time.top, ms per frame per shader hash) carries more than that share of the GPU difference
+    (these two only while the median moved by less than LARGE_EFFECT of the control median), or
   - the run-to-run spread of a side's per-run medians (repeats >= 2) is as large as the difference.
 Only report fields that exist today are read; nothing runs. n=1 per side cannot see run-to-run noise (the CI only covers
 the frames of that run): the table says so.
@@ -27,6 +28,7 @@ WARMUP_FRAMES = 120
 BLOCK_FRAMES = 60
 RESAMPLES = 2000
 DOMINANCE_SHARE = 0.5
+LARGE_EFFECT = 0.25  # median moved by at least this share of the control median, CI clear of 0: dominance rules off
 MIN_FRAMES = 30  # heavy frames per side in the window below which no verdict is given
 RANGES = 10
 MIN_PASS_DELTA_MS = 0.05  # GPU ms/present difference below which a "dominating" pass means nothing
@@ -202,10 +204,13 @@ def robust(reports: Mapping[str, Sequence[tuple[str, Mapping[str, Any]]]], lo: i
     med = res.stats[0]
     if med["crosses_zero"]:
         res.reasons.append(f"95% CI of the median difference [{med['ci'][0]:+.1f}, {med['ci'][1]:+.1f}] ms crosses 0")
-    if res.ranges and res.ranges["share"] > share:
+    # A change that targets one pass moves that pass; when the median moved by a large share and the CI is clear of 0,
+    # a dominating range or pass explains the effect rather than casting doubt on it.
+    large = not med["crosses_zero"] and med["ctl"] > 0 and abs(med["diff"]) >= LARGE_EFFECT * med["ctl"]
+    if res.ranges and res.ranges["share"] > share and not large:
         r = res.ranges
         res.reasons.append(f"one frame range dominates: frames {r['from']}-{r['to']} carry {r['share'] * 100:.0f}% of the per-range differences")
-    if res.passes and res.passes["share"] > share and abs(res.passes["total_ms"]) >= MIN_PASS_DELTA_MS:
+    if res.passes and res.passes["share"] > share and abs(res.passes["total_ms"]) >= MIN_PASS_DELTA_MS and not large:
         p = res.passes
         res.reasons.append(f"one pass dominates the GPU difference: {p['pass']} carries {p['share'] * 100:.0f}% of the pass movement ({p['delta_ms']:+.2f} of {p['total_ms']:+.2f} ms/present)")
     for side, sp in res.spread.items():
