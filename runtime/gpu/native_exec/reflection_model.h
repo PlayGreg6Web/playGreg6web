@@ -13,13 +13,16 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -536,21 +539,133 @@ inline uint64_t fnv1a64(std::string_view bytes) {
 
 // ---- layout entries (GPUBindGroupLayoutEntry) ----
 
+// Compact 2-byte interned WebGPU storage-texture format name.
+// Avoids a 32-byte `std::string` on every `LayoutEntryDesc` (most entries are buffers/samplers/textures
+// with an empty storage format) while staying 100% source-compatible with callers expecting
+// `const std::string&` (e.g. `format_code_by_name(le.storage_format)`) or string comparisons.
+class StorageFormatRef {
+public:
+    StorageFormatRef() = default;
+    StorageFormatRef(std::string_view s) : id_(intern(s)) {}
+    StorageFormatRef(const std::string& s) : id_(intern(s)) {}
+    StorageFormatRef(const char* s) : id_(s ? intern(std::string_view(s)) : 0) {}
+
+    StorageFormatRef& operator=(std::string_view s) {
+        id_ = intern(s);
+        return *this;
+    }
+    StorageFormatRef& operator=(const std::string& s) {
+        id_ = intern(s);
+        return *this;
+    }
+    StorageFormatRef& operator=(const char* s) {
+        id_ = s ? intern(std::string_view(s)) : 0;
+        return *this;
+    }
+
+    operator const std::string&() const { return str(); }
+    const std::string& str() const {
+        const auto& builtins = builtin_table();
+        if (id_ < builtins.size()) return builtins[id_];
+        auto& custom = custom_pool();
+        std::lock_guard<std::mutex> lock(custom.mu);
+        const size_t idx = static_cast<size_t>(id_) - builtins.size();
+        return idx < custom.strings.size() ? custom.strings[idx] : builtins[0];
+    }
+    std::string_view view() const { return str(); }
+    bool empty() const { return id_ == 0; }
+    size_t size() const { return str().size(); }
+    const char* c_str() const { return str().c_str(); }
+    const char* data() const { return str().data(); }
+    uint16_t raw_id() const { return id_; }
+    static StorageFormatRef from_raw_id(uint16_t id) {
+        StorageFormatRef r;
+        r.id_ = id;
+        return r;
+    }
+
+    friend bool operator==(StorageFormatRef a, StorageFormatRef b) { return a.id_ == b.id_; }
+    friend bool operator==(StorageFormatRef a, std::string_view b) { return a.str() == b; }
+    friend bool operator==(StorageFormatRef a, const char* b) { return b != nullptr && a.str() == b; }
+    friend bool operator==(StorageFormatRef a, const std::string& b) { return a.str() == b; }
+
+private:
+    uint16_t id_ = 0;
+
+    static const std::array<std::string, 64>& builtin_table() {
+        static const std::array<std::string, 64> kTable = {
+            "",
+            "r8unorm", "r8snorm", "r8uint", "r8sint",
+            "r16unorm", "r16snorm", "r16uint", "r16sint", "r16float",
+            "rg8unorm", "rg8snorm", "rg8uint", "rg8sint",
+            "r32uint", "r32sint", "r32float",
+            "rg16unorm", "rg16snorm", "rg16uint", "rg16sint", "rg16float",
+            "rgba8unorm", "rgba8unorm-srgb", "rgba8snorm", "rgba8uint", "rgba8sint",
+            "bgra8unorm", "bgra8unorm-srgb",
+            "rgb9e5ufloat", "rgb10a2uint", "rgb10a2unorm", "rg11b10ufloat",
+            "rg32uint", "rg32sint", "rg32float",
+            "rgba16unorm", "rgba16snorm", "rgba16uint", "rgba16sint", "rgba16float",
+            "rgba32uint", "rgba32sint", "rgba32float",
+            "stencil8", "depth16unorm", "depth24plus", "depth24plus-stencil8",
+            "depth32float", "depth32float-stencil8",
+            "bc1-rgba-unorm", "bc1-rgba-unorm-srgb",
+            "bc2-rgba-unorm", "bc2-rgba-unorm-srgb",
+            "bc3-rgba-unorm", "bc3-rgba-unorm-srgb",
+            "bc4-r-unorm", "bc4-r-snorm",
+            "bc5-rg-unorm", "bc5-rg-snorm",
+            "bc6h-rgb-ufloat", "bc6h-rgb-float",
+            "bc7-rgba-unorm", "bc7-rgba-unorm-srgb",
+        };
+        return kTable;
+    }
+
+    struct CustomPool {
+        std::mutex mu;
+        std::deque<std::string> strings;
+        std::unordered_map<std::string_view, uint16_t> by_name;
+    };
+    static CustomPool& custom_pool() {
+        static CustomPool pool;
+        return pool;
+    }
+
+    static uint16_t intern(std::string_view s) {
+        if (s.empty()) return 0;
+        const auto& builtins = builtin_table();
+        for (size_t i = 1; i < builtins.size(); ++i) {
+            if (builtins[i].size() == s.size() && builtins[i] == s) {
+                return static_cast<uint16_t>(i);
+            }
+        }
+        auto& custom = custom_pool();
+        std::lock_guard<std::mutex> lock(custom.mu);
+        auto it = custom.by_name.find(s);
+        if (it != custom.by_name.end()) return it->second;
+        const size_t next_id = builtins.size() + custom.strings.size();
+        if (next_id > 65535u) fail("storage_format interner capacity exceeded");
+        custom.strings.emplace_back(s);
+        const uint16_t id = static_cast<uint16_t>(next_id);
+        custom.by_name.emplace(std::string_view(custom.strings.back()), id);
+        return id;
+    }
+};
+
 struct LayoutEntryDesc {
     enum class Kind : uint8_t { Buffer, Sampler, Texture, StorageTexture, ExternalTexture };
+    uint64_t min_binding_size = 0;
     uint32_t binding = 0;
     uint32_t visibility = 0;
+    StorageFormatRef storage_format;  // WebGPU name, as the document wrote it (interned, 2 B)
     Kind kind = Kind::Buffer;
-    uint8_t buffer_type = 0;   // 0 uniform, 1 storage, 2 read-only-storage
+    uint8_t view_dim = 2;             // GPU enum code: 1 1d, 2 2d, 3 2d-array, 4 cube, 5 cube-array, 6 3d
+    uint8_t buffer_type : 4 = 0;      // 0 uniform, 1 storage, 2 read-only-storage
+    uint8_t sampler_type : 4 = 0;     // 0 filtering, 1 non-filtering, 2 comparison
+    uint8_t sample_type : 4 = 0;      // 0 float, 1 unfilterable-float, 2 depth, 3 sint, 4 uint
+    uint8_t access : 4 = 0;           // storage texture: 0 write-only, 1 read-only, 2 read-write
     bool has_dynamic_offset = false;
-    uint64_t min_binding_size = 0;
-    uint8_t sampler_type = 0;  // 0 filtering, 1 non-filtering, 2 comparison
-    uint8_t sample_type = 0;   // 0 float, 1 unfilterable-float, 2 depth, 3 sint, 4 uint
-    uint8_t view_dim = 2;      // GPU enum code: 1 1d, 2 2d, 3 2d-array, 4 cube, 5 cube-array, 6 3d
     bool multisampled = false;
-    uint8_t access = 0;        // storage texture: 0 write-only, 1 read-only, 2 read-write
-    std::string storage_format;  // WebGPU name, as the document wrote it
 };
+static_assert(sizeof(LayoutEntryDesc) == 24, "LayoutEntryDesc should stay compact (24 bytes)");
 
 inline const char* view_dim_name(uint8_t c) {
     static const char* k[7] = {"", "1d", "2d", "2d-array", "cube", "cube-array", "3d"};
@@ -581,8 +696,8 @@ struct VertexFormatName {
     uint8_t code;
     uint32_t bytes;
 };
-inline const VertexFormatName* vertex_format_by_name(std::string_view n) {
-    static const VertexFormatName k[] = {
+inline const std::array<VertexFormatName, 41>& vertex_format_table() {
+    static const std::array<VertexFormatName, 41> k = {{
         {"uint8", 1, 1},     {"uint8x2", 2, 2},     {"uint8x4", 3, 4},     {"sint8", 4, 1},      {"sint8x2", 5, 2},
         {"sint8x4", 6, 4},   {"unorm8", 7, 1},      {"unorm8x2", 8, 2},    {"unorm8x4", 9, 4},   {"snorm8", 10, 1},
         {"snorm8x2", 11, 2}, {"snorm8x4", 12, 4},   {"uint16", 13, 2},     {"uint16x2", 14, 4},  {"uint16x4", 15, 8},
@@ -591,10 +706,17 @@ inline const VertexFormatName* vertex_format_by_name(std::string_view n) {
         {"float16x2", 26, 4}, {"float16x4", 27, 8}, {"float32", 28, 4},    {"float32x2", 29, 8}, {"float32x3", 30, 12},
         {"float32x4", 31, 16}, {"uint32", 32, 4},   {"uint32x2", 33, 8},   {"uint32x3", 34, 12}, {"uint32x4", 35, 16},
         {"sint32", 36, 4},   {"sint32x2", 37, 8},   {"sint32x3", 38, 12},  {"sint32x4", 39, 16}, {"unorm10-10-10-2", 40, 4},
-        {"unorm8x4-bgra", 41, 4}};
-    for (const auto& e : k)
+        {"unorm8x4-bgra", 41, 4}}};
+    return k;
+}
+inline const VertexFormatName* vertex_format_by_name(std::string_view n) {
+    for (const auto& e : vertex_format_table())
         if (n == e.name) return &e;
     return nullptr;
+}
+inline const char* vertex_format_name_by_code(uint8_t code) {
+    const auto& k = vertex_format_table();
+    return (code >= 1 && code <= k.size()) ? k[code - 1].name : "";
 }
 
 // ---- stage / shader records ----
@@ -1116,8 +1238,29 @@ inline void parse_ps_inputs(const Json* raw, const std::string& stage, const std
     }
 }
 
-inline std::shared_ptr<StageRecord> parse_single_sidecar_stage(
-    const std::string& hash_key, uint64_t hash, const Json& rs, uint32_t version) {
+inline void shrink_stage_record(StageRecord& rec) {
+    rec.group_layouts.shrink_to_fit();
+    for (auto& g : rec.group_layouts) g.shrink_to_fit();
+    rec.vertex_inputs.shrink_to_fit();
+    rec.vs_outputs.shrink_to_fit();
+    rec.ps_inputs.shrink_to_fit();
+}
+
+inline uint8_t stage_name_to_code(std::string_view stage) {
+    return stage == "vertex" ? 0u : stage == "fragment" ? 1u : 2u;
+}
+inline const char* stage_code_to_name(uint8_t code) {
+    return code == 0u ? "vertex" : code == 1u ? "fragment" : "compute";
+}
+inline const char* stage_code_default_entry(uint8_t code) {
+    return code == 0u ? "vs_main" : code == 1u ? "fs_main" : "cs_main";
+}
+inline uint32_t stage_code_visibility(uint8_t code) {
+    return code == 0u ? kVisVertex : code == 1u ? kVisFragment : kVisCompute;
+}
+
+inline void parse_single_sidecar_stage_into(
+    const std::string& hash_key, uint64_t hash, const Json& rs, uint32_t version, StageRecord* rec) {
     const std::string st_path = "stages[\"" + hash_key + "\"]";
     if (!rs.is_obj()) fail("stage record must be an object", st_path);
 
@@ -1157,26 +1300,26 @@ inline std::shared_ptr<StageRecord> parse_single_sidecar_stage(
         if (name && !name->is_null() && !is_str(name)) fail("name must be a string or null", bp + ".name");
         const Json* kind_j = b.get("kind");
         if (!is_str(kind_j)) fail("kind must be a string", bp + ".kind");
-        SidecarBinding rec;
-        rec.group = group;
-        rec.binding = binding;
-        rec.kind = sidecar_kind(kind_j->s);
-        if (rec.kind.empty()) fail("unknown binding kind \"" + kind_j->s + "\"", bp + ".kind");
+        SidecarBinding sb;
+        sb.group = group;
+        sb.binding = binding;
+        sb.kind = sidecar_kind(kind_j->s);
+        if (sb.kind.empty()) fail("unknown binding kind \"" + kind_j->s + "\"", bp + ".kind");
         if (!bsrc || bsrc->is_null()) fail("binding source is required in stage reflection sidecar", bp + ".source");
-        parse_binding_source(*bsrc, bp + ".source", version, rec.kind);
+        parse_binding_source(*bsrc, bp + ".source", version, sb.kind);
 
         const Json* mbs = first_defined(b.get("min_binding_size_bytes"), b.get("minBindingSizeBytes"));
         if (mbs && !mbs->is_null()) {
             if (!is_u32_int(mbs)) fail("min_binding_size_bytes must be a non-negative uint32 safe integer", bp + ".min_binding_size_bytes");
-            rec.min_binding_size = as_u32(mbs);
+            sb.min_binding_size = as_u32(mbs);
         }
         const Json* sf = first_defined(b.get("storage_format"), b.get("storageFormat"));
         if (sf && !sf->is_null()) {
             if ((!is_str(sf) || sf->s.empty()) && !is_u32_int(sf))
                 fail("storage_format must be a non-empty string or non-negative integer", bp + ".storage_format");
-            if (is_str(sf)) rec.storage_format = sf->s;  // an integer code leaves the layout entry out (typeof !== 'string')
+            if (is_str(sf)) sb.storage_format = sf->s;  // an integer code leaves the layout entry out (typeof !== 'string')
         }
-        const bool is_tex = rec.kind == "texture", is_stex = rec.kind == "storage_texture";
+        const bool is_tex = sb.kind == "texture", is_stex = sb.kind == "storage_texture";
         const Json* vd = first_defined(b.get("view_dimension"), b.get("viewDimension"));
         if (is_tex || is_stex) {
             uint8_t code = 2;
@@ -1186,7 +1329,7 @@ inline std::shared_ptr<StageRecord> parse_single_sidecar_stage(
                 if (!c) fail("invalid view_dimension \"" + vd->s + "\"", bp + ".view_dimension");
                 code = *c;
             }
-            rec.view_dim = code;
+            sb.view_dim = code;
         }
         const Json* stj = first_defined(b.get("sample_type"), b.get("sampleType"));
         if (is_tex) {
@@ -1197,14 +1340,14 @@ inline std::shared_ptr<StageRecord> parse_single_sidecar_stage(
                 if (!c) fail("invalid sample_type \"" + stj->s + "\"", bp + ".sample_type");
                 code = *c;
             }
-            rec.sample_type = code;
+            sb.sample_type = code;
         }
         const Json* msj = b.get("multisampled");
         if (msj && !is_bool(msj)) fail("multisampled must be a boolean", bp + ".multisampled");
-        rec.multisampled = msj && msj->b;
-        if (is_tex && rec.multisampled && rec.view_dim != 2) fail("multisampled texture must have view_dimension \"2d\"", bp + ".view_dimension");
+        sb.multisampled = msj && msj->b;
+        if (is_tex && sb.multisampled && sb.view_dim != 2) fail("multisampled texture must have view_dimension \"2d\"", bp + ".view_dimension");
 
-        if (auto entry = sidecar_layout_entry(rec, visibility)) {
+        if (auto entry = sidecar_layout_entry(sb, visibility)) {
             max_group = std::max<int64_t>(max_group, group);
             group_entries[group].push_back(std::move(*entry));
         } else {
@@ -1212,7 +1355,11 @@ inline std::shared_ptr<StageRecord> parse_single_sidecar_stage(
         }
     }
 
-    auto rec = std::make_shared<StageRecord>();
+    rec->group_layouts.clear();
+    rec->vertex_inputs.clear();
+    rec->vs_outputs.clear();
+    rec->ps_inputs.clear();
+    rec->name.clear();
     rec->from_sidecar = true;
     if (max_group >= 0) {
         if (max_group >= static_cast<int64_t>(kMaxReflectedGroups))
@@ -1228,6 +1375,7 @@ inline std::shared_ptr<StageRecord> parse_single_sidecar_stage(
     const Json* vi = first_defined(rs.get("vertex_inputs"), rs.get("vertexInputs"));
     if (vi && !vi->is_null()) {
         if (!vi->is_arr()) fail("vertex_inputs must be an array", st_path + ".vertex_inputs");
+        rec->vertex_inputs.reserve(vi->a.size());
         for (size_t i = 0; i < vi->a.size(); ++i)
             rec->vertex_inputs.push_back(parse_sidecar_vertex_input(vi->a[i], st_path + ".vertex_inputs[" + std::to_string(i) + "]"));
         std::stable_sort(rec->vertex_inputs.begin(), rec->vertex_inputs.end(),
@@ -1249,17 +1397,231 @@ inline std::shared_ptr<StageRecord> parse_single_sidecar_stage(
     rec->stage = *stage;
     rec->visibility = visibility;
     rec->layout_complete = layout_complete;
+}
+
+inline std::shared_ptr<StageRecord> parse_single_sidecar_stage(
+    const std::string& hash_key, uint64_t hash, const Json& rs, uint32_t version) {
+    auto rec = std::make_shared<StageRecord>();
+    parse_single_sidecar_stage_into(hash_key, hash, rs, version, rec.get());
+    shrink_stage_record(*rec);
     return rec;
 }
+
+// ---- compact flat-arena representation for in-memory sidecars ----
+
+inline constexpr uint32_t kCompactNoString = UINT32_MAX;
+inline constexpr uint8_t kCompactFlagLayoutComplete = 1u << 2;
+inline constexpr uint8_t kCompactFlagExplicitEp = 1u << 3;
+inline constexpr uint8_t kCompactFlagHasVsOutputs = 1u << 4;
+inline constexpr uint8_t kCompactFlagHasPsInputs = 1u << 5;
+
+struct CompactLayoutEntry {
+    uint32_t binding = 0;
+    uint32_t min_binding_size = 0;  // sidecars validate min_binding_size_bytes as uint32
+    uint16_t storage_format_id = 0;
+    // bits 0..5: group (0..63), bits 6..8: kind (0..4), bits 9..11: subtype (0..4),
+    // bits 12..14: view_dim (0..6), bit 15: multisampled (0..1)
+    uint16_t packed = 0;
+
+    static CompactLayoutEntry pack(uint32_t group, const LayoutEntryDesc& e) {
+        CompactLayoutEntry out;
+        out.binding = e.binding;
+        out.min_binding_size = static_cast<uint32_t>(e.min_binding_size);
+        out.storage_format_id = e.storage_format.raw_id();
+        uint8_t sub = 0;
+        switch (e.kind) {
+            case LayoutEntryDesc::Kind::Buffer: sub = e.buffer_type; break;
+            case LayoutEntryDesc::Kind::Sampler: sub = e.sampler_type; break;
+            case LayoutEntryDesc::Kind::Texture: sub = e.sample_type; break;
+            case LayoutEntryDesc::Kind::StorageTexture: sub = e.access; break;
+            case LayoutEntryDesc::Kind::ExternalTexture: sub = 0; break;
+        }
+        out.packed = static_cast<uint16_t>((group & 0x3Fu) |
+                                           ((static_cast<uint32_t>(e.kind) & 0x7u) << 6) |
+                                           ((static_cast<uint32_t>(sub) & 0x7u) << 9) |
+                                           ((static_cast<uint32_t>(e.view_dim) & 0x7u) << 12) |
+                                           (e.multisampled ? (1u << 15) : 0u));
+        return out;
+    }
+
+    uint32_t group() const { return static_cast<uint32_t>(packed & 0x3Fu); }
+    LayoutEntryDesc unpack(uint32_t visibility) const {
+        LayoutEntryDesc e;
+        e.binding = binding;
+        e.visibility = visibility;
+        e.kind = static_cast<LayoutEntryDesc::Kind>((packed >> 6) & 0x7u);
+        const uint8_t sub = static_cast<uint8_t>((packed >> 9) & 0x7u);
+        const uint8_t vd = static_cast<uint8_t>((packed >> 12) & 0x7u);
+        const bool ms = (packed & (1u << 15)) != 0;
+        switch (e.kind) {
+            case LayoutEntryDesc::Kind::Buffer:
+                e.buffer_type = sub;
+                e.min_binding_size = min_binding_size;
+                break;
+            case LayoutEntryDesc::Kind::Sampler:
+                e.sampler_type = sub;
+                break;
+            case LayoutEntryDesc::Kind::Texture:
+                e.sample_type = sub;
+                e.view_dim = vd;
+                e.multisampled = ms;
+                break;
+            case LayoutEntryDesc::Kind::StorageTexture:
+                e.access = sub;
+                e.storage_format = StorageFormatRef::from_raw_id(storage_format_id);
+                e.view_dim = vd;
+                break;
+            case LayoutEntryDesc::Kind::ExternalTexture:
+                break;
+        }
+        return e;
+    }
+};
+static_assert(sizeof(CompactLayoutEntry) == 12, "CompactLayoutEntry must stay 12 bytes");
+
+struct CompactVertexInput {
+    uint32_t location = 0;
+    // 0 = empty, 1..41 = builtin vertex format code, >= 42 = offset (format_ref - 42) in null-terminated string pool
+    uint32_t format_ref = 0;
+};
+static_assert(sizeof(CompactVertexInput) == 8, "CompactVertexInput must stay 8 bytes");
+
+struct CompactVsOutput {
+    uint32_t location = 0;
+    uint16_t semantic_reg = 0;
+    uint16_t pad = 0;
+};
+static_assert(sizeof(CompactVsOutput) == 8, "CompactVsOutput must stay 8 bytes");
+
+struct CompactPsInput {
+    uint32_t location = 0;
+    uint8_t semantic_reg = 0;
+    uint8_t mask = 0;
+    uint8_t has_mask = 0;
+    uint8_t pad = 0;
+};
+static_assert(sizeof(CompactPsInput) == 8, "CompactPsInput must stay 8 bytes");
+
+struct CompactStageMeta {
+    uint64_t hash = 0;
+    uint32_t entry_off = 0;
+    uint32_t entry_count = 0;
+    uint32_t vi_off = 0;
+    uint32_t io_off = 0;
+    uint32_t entry_point_off = kCompactNoString;
+    uint32_t name_off = kCompactNoString;
+    uint16_t vi_count = 0;
+    uint16_t io_count = 0;
+    uint8_t group_count = 0;
+    uint8_t flags = 0;  // bits 0..1: stage_code (0=vs, 1=fs, 2=cs), bits 2..5: kCompactFlag*
+    uint16_t pad = 0;
+
+    uint8_t stage_code() const { return static_cast<uint8_t>(flags & 0x3u); }
+    bool layout_complete() const { return (flags & kCompactFlagLayoutComplete) != 0; }
+    bool has_explicit_ep() const { return (flags & kCompactFlagExplicitEp) != 0; }
+    bool has_vs_outputs() const { return (flags & kCompactFlagHasVsOutputs) != 0; }
+    bool has_ps_inputs() const { return (flags & kCompactFlagHasPsInputs) != 0; }
+    bool has_interstage() const { return has_vs_outputs() || has_ps_inputs(); }
+    bool is_interstage_only() const {
+        return group_count == 0 && entry_count == 0 && vi_count == 0 &&
+               name_off == kCompactNoString && !has_explicit_ep() && has_interstage();
+    }
+};
+static_assert(sizeof(CompactStageMeta) == 40, "CompactStageMeta must stay 40 bytes");
+
+struct CompactSidecarBatch {
+    std::vector<CompactStageMeta> stages;
+    std::vector<CompactLayoutEntry> entries;
+    std::vector<CompactVertexInput> vertex_inputs;
+    std::vector<CompactVsOutput> vs_outputs;
+    std::vector<CompactPsInput> ps_inputs;
+    std::string strings;  // null-terminated strings
+
+    void clear() {
+        stages.clear();
+        entries.clear();
+        vertex_inputs.clear();
+        vs_outputs.clear();
+        ps_inputs.clear();
+        strings.clear();
+    }
+
+    uint32_t add_string(std::string_view s) {
+        if (s.empty()) return kCompactNoString;
+        const uint32_t off = static_cast<uint32_t>(strings.size());
+        strings.append(s.data(), s.size());
+        strings.push_back('\0');
+        return off;
+    }
+
+    CompactStageMeta pack_stage(const StageRecord& rec) {
+        CompactStageMeta m;
+        m.hash = rec.hash;
+        const uint8_t sc = stage_name_to_code(rec.stage);
+        m.flags = sc;
+        if (rec.layout_complete) m.flags |= kCompactFlagLayoutComplete;
+        if (rec.has_explicit_entry_point) m.flags |= kCompactFlagExplicitEp;
+        m.group_count = static_cast<uint8_t>(rec.group_layouts.size());
+
+        m.entry_off = static_cast<uint32_t>(entries.size());
+        for (size_t g = 0; g < rec.group_layouts.size(); ++g) {
+            for (const LayoutEntryDesc& e : rec.group_layouts[g]) {
+                entries.push_back(CompactLayoutEntry::pack(static_cast<uint32_t>(g), e));
+            }
+        }
+        m.entry_count = static_cast<uint32_t>(entries.size()) - m.entry_off;
+
+        m.vi_off = static_cast<uint32_t>(vertex_inputs.size());
+        for (const VertexInputRec& v : rec.vertex_inputs) {
+            CompactVertexInput cv;
+            cv.location = v.location;
+            if (!v.format.empty()) {
+                if (const VertexFormatName* vf = vertex_format_by_name(v.format)) {
+                    cv.format_ref = vf->code;
+                } else {
+                    cv.format_ref = 42u + add_string(v.format);
+                }
+            }
+            vertex_inputs.push_back(cv);
+        }
+        m.vi_count = static_cast<uint16_t>(vertex_inputs.size() - m.vi_off);
+
+        if (!rec.vs_outputs.empty()) {
+            m.flags |= kCompactFlagHasVsOutputs;
+            m.io_off = static_cast<uint32_t>(vs_outputs.size());
+            for (const VsOutputRef& o : rec.vs_outputs) {
+                vs_outputs.push_back(CompactVsOutput{o.location, static_cast<uint16_t>(o.semantic_reg), 0});
+            }
+            m.io_count = static_cast<uint16_t>(vs_outputs.size() - m.io_off);
+        } else if (!rec.ps_inputs.empty()) {
+            m.flags |= kCompactFlagHasPsInputs;
+            m.io_off = static_cast<uint32_t>(ps_inputs.size());
+            for (const PsInputRef& in : rec.ps_inputs) {
+                ps_inputs.push_back(CompactPsInput{
+                    in.location, static_cast<uint8_t>(in.semantic_reg),
+                    static_cast<uint8_t>(in.mask), static_cast<uint8_t>(in.has_mask ? 1u : 0u), 0});
+            }
+            m.io_count = static_cast<uint16_t>(ps_inputs.size() - m.io_off);
+        }
+
+        if (rec.entry_point != stage_code_default_entry(sc)) {
+            m.entry_point_off = add_string(rec.entry_point);
+        }
+        if (!rec.name.empty()) {
+            m.name_off = add_string(rec.name);
+        }
+        return m;
+    }
+};
 
 enum class StreamSidecarOutcome : uint8_t {
     ParsedSidecar,
     FallbackToManifest,
 };
 
-inline void stream_sidecar_stages_object(
+inline void stream_sidecar_stages_object_compact(
     JsonParser& parser, int obj_depth, uint32_t version,
-    std::vector<std::shared_ptr<StageRecord>>* records, std::string* first_semantic_err) {
+    CompactSidecarBatch* batch, std::string* first_semantic_err) {
     struct SeenStageKey {
         size_t key_off = 0;
         size_t key_len = 0;
@@ -1267,9 +1629,10 @@ inline void stream_sidecar_stages_object(
     };
     std::string key_arena;
     std::unordered_map<uint64_t, SeenStageKey> seen_by_hash;
-    records->clear();
+    batch->clear();
     first_semantic_err->clear();
 
+    StageRecord scratch;
     parser.stream_object(obj_depth, [&](const std::string& hash_key) -> bool {
         if (!first_semantic_err->empty()) {
             // A semantic validation error was already recorded; finish validating JSON syntax
@@ -1292,28 +1655,31 @@ inline void stream_sidecar_stages_object(
                     fail("duplicate stage hash " + format_hash(*hash), st_path);
                 }
                 // Exact duplicate JSON object key: last value wins (matches JSON.parse / DOM).
-                (*records)[it->second.record_idx] = parse_single_sidecar_stage(hash_key, *hash, rs, version);
+                parse_single_sidecar_stage_into(hash_key, *hash, rs, version, &scratch);
+                batch->stages[it->second.record_idx] = batch->pack_stage(scratch);
             } else {
-                auto rec = parse_single_sidecar_stage(hash_key, *hash, rs, version);
+                parse_single_sidecar_stage_into(hash_key, *hash, rs, version, &scratch);
+                CompactStageMeta meta = batch->pack_stage(scratch);
                 const size_t key_off = key_arena.size();
                 key_arena.append(hash_key);
-                seen_by_hash.emplace(*hash, SeenStageKey{key_off, hash_key.size(), records->size()});
-                records->push_back(std::move(rec));
+                seen_by_hash.emplace(*hash, SeenStageKey{key_off, hash_key.size(), batch->stages.size()});
+                batch->stages.push_back(meta);
             }
         } catch (const ReflectError& e) {
             *first_semantic_err = e.what();
-            records->clear();
+            batch->clear();
         }
         return true;
     });
 }
 
-// Stream-parse a `playgta6-stage-reflection` sidecar one stage at a time so multi-100MB sidecars
-// never materialize a full-document `Json` DOM tree. Returns `FallbackToManifest` when the
-// document is not a sidecar (non-object root, `schema_version` present, or `schema` differs);
-// throws `ReflectError` on malformed JSON or sidecar validation errors.
-inline StreamSidecarOutcome try_stream_stage_reflection_sidecar(
-    std::string_view json_text, std::vector<std::shared_ptr<StageRecord>>* out) {
+// Stream-parse a `playgta6-stage-reflection` sidecar one stage at a time into a flat compact arena
+// so multi-100MB sidecars neither materialize a full-document `Json` DOM tree nor allocate tens of
+// thousands of heap `StageRecord`s. Returns `FallbackToManifest` when the document is not a sidecar
+// (non-object root, `schema_version` present, or `schema` differs); throws `ReflectError` on
+// malformed JSON or sidecar validation errors.
+inline StreamSidecarOutcome try_stream_stage_reflection_sidecar_compact(
+    std::string_view json_text, CompactSidecarBatch* out) {
     JsonParser p(json_text);
     p.consume_ws();
     if (p.eof() || p.peek() != '{') return StreamSidecarOutcome::FallbackToManifest;
@@ -1332,7 +1698,7 @@ inline StreamSidecarOutcome try_stream_stage_reflection_sidecar(
     size_t stages_end = 0;
     uint32_t streamed_version = 0;
     std::string inline_stage_error;
-    std::vector<std::shared_ptr<StageRecord>> staged;
+    CompactSidecarBatch staged;
 
     const bool finished_root = p.stream_object(0, [&](const std::string& key) -> bool {
         if (key == "schema_version") {
@@ -1376,7 +1742,7 @@ inline StreamSidecarOutcome try_stream_stage_reflection_sidecar(
                                    version_val.n <= kStageReflectionMaxVersion;
             if (is_obj && schema_ready && ver_ready) {
                 streamed_version = static_cast<uint32_t>(version_val.n);
-                stream_sidecar_stages_object(p, 1, streamed_version, &staged, &inline_stage_error);
+                stream_sidecar_stages_object_compact(p, 1, streamed_version, &staged, &inline_stage_error);
                 stages_end = p.pos();
                 stages_streamed_inline = true;
             } else {
@@ -1407,13 +1773,634 @@ inline StreamSidecarOutcome try_stream_stage_reflection_sidecar(
     }
     if (!stages_streamed_inline || need_restream_stages) {
         JsonParser stages_parser(json_text.substr(stages_start, stages_end - stages_start));
-        stream_sidecar_stages_object(stages_parser, 1, version, &staged, &inline_stage_error);
+        stream_sidecar_stages_object_compact(stages_parser, 1, version, &staged, &inline_stage_error);
         stages_parser.expect_eof();
     }
     if (!inline_stage_error.empty()) {
         throw ReflectError(inline_stage_error);
     }
     *out = std::move(staged);
+    return StreamSidecarOutcome::ParsedSidecar;
+}
+
+// ---- streaming file-backed sidecar indexer (lazy on-demand stage parsing) ----
+
+inline bool seek_file_u64(FILE* fp, uint64_t offset) {
+#if defined(_WIN32)
+    return _fseeki64(fp, static_cast<long long>(offset), SEEK_SET) == 0;
+#else
+    return std::fseek(fp, static_cast<long>(offset), SEEK_SET) == 0;
+#endif
+}
+
+struct LazyIndexedStage {
+    uint64_t hash = 0;
+    uint64_t file_offset = 0;
+    uint32_t byte_len = 0;
+    uint8_t stage_code = 0;
+    bool has_interstage = false;
+    bool interstage_only = false;
+    std::string name;  // non-empty only for named sidecar stages (rare)
+};
+
+struct LazyFileIndexBatch {
+    uint32_t version = 0;
+    std::vector<LazyIndexedStage> entries;
+
+    void clear() { entries.clear(); }
+};
+
+class FileJsonScanner {
+public:
+    explicit FileJsonScanner(FILE* fp, size_t chunk_bytes = 65536) : fp_(fp), buf_(chunk_bytes) {}
+
+    uint64_t pos() const { return buf_file_off_ + static_cast<uint64_t>(buf_pos_); }
+    bool eof() { return peek() < 0; }
+    int peek() {
+        if (buf_pos_ >= buf_len_ && !fill()) return -1;
+        return static_cast<unsigned char>(buf_[buf_pos_]);
+    }
+    void consume_ws() { skip_ws(); }
+    void expect_eof() {
+        skip_ws();
+        if (!eof()) err("unexpected trailing characters");
+    }
+
+    template <class Fn>
+    bool stream_object(int depth, Fn&& on_member) {
+        if (depth > 256) err("nesting too deep");
+        if (peek() != '{') err("expected '{'");
+        (void)get();
+        skip_ws();
+        if (peek() == '}') {
+            (void)get();
+            return true;
+        }
+        std::string key;
+        for (;;) {
+            skip_ws();
+            if (peek() != '"') err("expected a key");
+            key.clear();
+            read_string(&key);
+            skip_ws();
+            if (peek() != ':') err("expected ':'");
+            (void)get();
+            skip_ws();
+            if (!on_member(key)) return false;
+            skip_ws();
+            const int c = peek();
+            if (c == ',') {
+                (void)get();
+                continue;
+            }
+            if (c == '}') {
+                (void)get();
+                return true;
+            }
+            err("expected ',' or '}'");
+        }
+    }
+
+    void read_scalar_or_skip(Json* out, int depth) {
+        if (depth > 256) err("nesting too deep");
+        const int c = peek();
+        if (c < 0) err("unexpected end");
+        if (c == '"') {
+            out->t = Json::T::Str;
+            out->s.clear();
+            read_string(&out->s);
+        } else if (c == 't') {
+            expect_lit("true");
+            out->t = Json::T::Bool;
+            out->b = true;
+        } else if (c == 'f') {
+            expect_lit("false");
+            out->t = Json::T::Bool;
+            out->b = false;
+        } else if (c == 'n') {
+            expect_lit("null");
+            out->t = Json::T::Null;
+        } else if (c == '-' || (c >= '0' && c <= '9')) {
+            std::string tok;
+            read_number_token(&tok);
+            out->t = Json::T::Num;
+            out->n = std::strtod(tok.c_str(), nullptr);
+        } else if (c == '{' || c == '[') {
+            skip_value(depth);
+            out->t = (c == '{') ? Json::T::Obj : Json::T::Arr;
+        } else {
+            err("bad value");
+        }
+    }
+
+    void skip(int depth) { skip_value(depth); }
+
+    struct StageScanHints {
+        bool is_object = false;
+        bool stage_valid = false;
+        uint8_t stage_code = 0;
+        bool has_bindings_arr = false;
+        bool bindings_nonempty = false;
+        bool has_vi_snake = false, vi_snake_nonempty = false;
+        bool has_vi_camel = false, vi_camel_nonempty = false;
+        bool has_vs_out_snake = false, vs_out_snake_nonempty = false, vs_out_snake_bad = false;
+        bool has_vs_out_camel = false, vs_out_camel_nonempty = false, vs_out_camel_bad = false;
+        bool has_ps_in_snake = false, ps_in_snake_nonempty = false, ps_in_snake_bad = false;
+        bool has_ps_in_camel = false, ps_in_camel_nonempty = false, ps_in_camel_bad = false;
+        bool ep_snake_nonempty = false;
+        bool ep_camel_nonempty = false;
+        std::string name;
+
+        bool vi_nonempty() const { return has_vi_snake ? vi_snake_nonempty : vi_camel_nonempty; }
+        bool vs_out_nonempty() const { return has_vs_out_snake ? vs_out_snake_nonempty : vs_out_camel_nonempty; }
+        bool vs_out_bad() const { return has_vs_out_snake ? vs_out_snake_bad : vs_out_camel_bad; }
+        bool ps_in_nonempty() const { return has_ps_in_snake ? ps_in_snake_nonempty : ps_in_camel_nonempty; }
+        bool ps_in_bad() const { return has_ps_in_snake ? ps_in_snake_bad : ps_in_camel_bad; }
+        bool has_explicit_ep() const { return ep_snake_nonempty || ep_camel_nonempty; }
+    };
+
+    void scan_stage_value(int depth, StageScanHints* h) {
+        *h = StageScanHints{};
+        if (peek() != '{') {
+            skip_value(depth);
+            return;
+        }
+        h->is_object = true;
+        std::string tmp;
+        auto scan_opt_array = [&](int d, bool* seen, bool* nonempty, bool* bad_type) {
+            *seen = true;
+            *nonempty = false;
+            *bad_type = false;
+            const int c = peek();
+            if (c == '[') {
+                *nonempty = scan_array_nonempty(d);
+            } else if (c == 'n') {
+                expect_lit("null");
+            } else {
+                *bad_type = true;
+                skip_value(d);
+            }
+        };
+        stream_object(depth, [&](const std::string& k) -> bool {
+            if (k == "stage") {
+                if (peek() == '"') {
+                    tmp.clear();
+                    read_string(&tmp);
+                    const std::string l = js_lower(js_trim(tmp));
+                    if (l == "vertex") {
+                        h->stage_valid = true;
+                        h->stage_code = 0;
+                    } else if (l == "fragment" || l == "pixel") {
+                        h->stage_valid = true;
+                        h->stage_code = 1;
+                    } else if (l == "compute") {
+                        h->stage_valid = true;
+                        h->stage_code = 2;
+                    } else {
+                        h->stage_valid = false;
+                    }
+                } else {
+                    h->stage_valid = false;
+                    skip_value(depth + 1);
+                }
+            } else if (k == "bindings") {
+                if (peek() == '[') {
+                    h->has_bindings_arr = true;
+                    h->bindings_nonempty = scan_array_nonempty(depth + 1);
+                } else {
+                    h->has_bindings_arr = false;
+                    h->bindings_nonempty = false;
+                    skip_value(depth + 1);
+                }
+            } else if (k == "name") {
+                h->name.clear();
+                if (peek() == '"') {
+                    read_string(&h->name);
+                } else {
+                    skip_value(depth + 1);
+                }
+            } else if (k == "entry_point") {
+                if (peek() == '"') {
+                    tmp.clear();
+                    read_string(&tmp);
+                    h->ep_snake_nonempty = !tmp.empty();
+                } else {
+                    h->ep_snake_nonempty = false;
+                    skip_value(depth + 1);
+                }
+            } else if (k == "entryPoint") {
+                if (peek() == '"') {
+                    tmp.clear();
+                    read_string(&tmp);
+                    h->ep_camel_nonempty = !tmp.empty();
+                } else {
+                    h->ep_camel_nonempty = false;
+                    skip_value(depth + 1);
+                }
+            } else if (k == "vertex_inputs") {
+                bool dummy_bad = false;
+                scan_opt_array(depth + 1, &h->has_vi_snake, &h->vi_snake_nonempty, &dummy_bad);
+            } else if (k == "vertexInputs") {
+                bool dummy_bad = false;
+                scan_opt_array(depth + 1, &h->has_vi_camel, &h->vi_camel_nonempty, &dummy_bad);
+            } else if (k == "vs_outputs") {
+                scan_opt_array(depth + 1, &h->has_vs_out_snake, &h->vs_out_snake_nonempty, &h->vs_out_snake_bad);
+            } else if (k == "vsOutputs") {
+                scan_opt_array(depth + 1, &h->has_vs_out_camel, &h->vs_out_camel_nonempty, &h->vs_out_camel_bad);
+            } else if (k == "ps_inputs") {
+                scan_opt_array(depth + 1, &h->has_ps_in_snake, &h->ps_in_snake_nonempty, &h->ps_in_snake_bad);
+            } else if (k == "psInputs") {
+                scan_opt_array(depth + 1, &h->has_ps_in_camel, &h->ps_in_camel_nonempty, &h->ps_in_camel_bad);
+            } else {
+                skip_value(depth + 1);
+            }
+            return true;
+        });
+    }
+
+private:
+    FILE* fp_ = nullptr;
+    uint64_t buf_file_off_ = 0;
+    size_t buf_pos_ = 0;
+    size_t buf_len_ = 0;
+    std::vector<char> buf_;
+
+    bool fill() {
+        buf_file_off_ += static_cast<uint64_t>(buf_len_);
+        buf_pos_ = 0;
+        buf_len_ = std::fread(buf_.data(), 1, buf_.size(), fp_);
+        return buf_len_ > 0;
+    }
+    int get() {
+        if (buf_pos_ >= buf_len_ && !fill()) return -1;
+        return static_cast<unsigned char>(buf_[buf_pos_++]);
+    }
+    [[noreturn]] void err(const char* m) const {
+        fail(std::string("malformed JSON: ") + m + " at offset " + std::to_string(pos()));
+    }
+    void skip_ws() {
+        for (;;) {
+            while (buf_pos_ < buf_len_) {
+                const char c = buf_[buf_pos_];
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r') ++buf_pos_;
+                else return;
+            }
+            if (!fill()) return;
+        }
+    }
+    void expect_lit(const char* w) {
+        for (; *w; ++w) {
+            if (get() != static_cast<unsigned char>(*w)) err("bad literal");
+        }
+    }
+    static void put_utf8(std::string& o, uint32_t cp) {
+        if (cp < 0x80) {
+            o += static_cast<char>(cp);
+        } else if (cp < 0x800) {
+            o += static_cast<char>(0xC0 | (cp >> 6));
+            o += static_cast<char>(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            o += static_cast<char>(0xE0 | (cp >> 12));
+            o += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            o += static_cast<char>(0x80 | (cp & 0x3F));
+        } else {
+            o += static_cast<char>(0xF0 | (cp >> 18));
+            o += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+            o += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+            o += static_cast<char>(0x80 | (cp & 0x3F));
+        }
+    }
+    uint32_t hex4() {
+        uint32_t v = 0;
+        for (int k = 0; k < 4; ++k) {
+            const int c = get();
+            if (c < 0) err("bad unicode escape");
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= static_cast<uint32_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= static_cast<uint32_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= static_cast<uint32_t>(c - 'A' + 10);
+            else err("bad unicode escape");
+        }
+        return v;
+    }
+    void read_string(std::string* out) {
+        if (get() != '"') err("expected '\"'");
+        for (;;) {
+            const int c = get();
+            if (c < 0) err("unterminated string");
+            if (c == '"') return;
+            if (c < 0x20) err("control character in string");
+            if (c != '\\') {
+                out->push_back(static_cast<char>(c));
+                continue;
+            }
+            const int e = get();
+            if (e < 0) err("unterminated escape");
+            switch (e) {
+                case '"': out->push_back('"'); break;
+                case '\\': out->push_back('\\'); break;
+                case '/': out->push_back('/'); break;
+                case 'b': out->push_back('\b'); break;
+                case 'f': out->push_back('\f'); break;
+                case 'n': out->push_back('\n'); break;
+                case 'r': out->push_back('\r'); break;
+                case 't': out->push_back('\t'); break;
+                case 'u': {
+                    uint32_t cp = hex4();
+                    if (cp >= 0xD800 && cp < 0xDC00 && peek() == '\\') {
+                        // Look ahead for a low surrogate `\uXXXX`.
+                        (void)get();  // consume '\\'
+                        const int next_e = get();
+                        if (next_e < 0) err("unterminated escape");
+                        if (next_e == 'u') {
+                            const uint32_t lo = hex4();
+                            if (lo >= 0xDC00 && lo < 0xE000) {
+                                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                put_utf8(*out, cp);
+                            } else {
+                                put_utf8(*out, cp);
+                                put_utf8(*out, lo);
+                            }
+                        } else {
+                            put_utf8(*out, cp);
+                            switch (next_e) {
+                                case '"': out->push_back('"'); break;
+                                case '\\': out->push_back('\\'); break;
+                                case '/': out->push_back('/'); break;
+                                case 'b': out->push_back('\b'); break;
+                                case 'f': out->push_back('\f'); break;
+                                case 'n': out->push_back('\n'); break;
+                                case 'r': out->push_back('\r'); break;
+                                case 't': out->push_back('\t'); break;
+                                default: err("bad escape");
+                            }
+                        }
+                    } else {
+                        put_utf8(*out, cp);
+                    }
+                    break;
+                }
+                default: err("bad escape");
+            }
+        }
+    }
+    void skip_string() {
+        if (get() != '"') err("expected '\"'");
+        for (;;) {
+            // Fast scan inside current buffer for unescaped ASCII chars.
+            while (buf_pos_ < buf_len_) {
+                const unsigned char ch = static_cast<unsigned char>(buf_[buf_pos_++]);
+                if (ch == '"') return;
+                if (ch < 0x20) err("control character in string");
+                if (ch == '\\') {
+                    const int e = get();
+                    if (e < 0) err("unterminated escape");
+                    switch (e) {
+                        case '"': case '\\': case '/': case 'b':
+                        case 'f': case 'n': case 'r': case 't':
+                            break;
+                        case 'u':
+                            (void)hex4();
+                            break;
+                        default:
+                            err("bad escape");
+                    }
+                }
+            }
+            if (!fill()) err("unterminated string");
+        }
+    }
+    void read_number_token(std::string* tok) {
+        auto take = [&]() {
+            const int c = get();
+            if (tok) tok->push_back(static_cast<char>(c));
+        };
+        if (peek() == '-') take();
+        const int first = peek();
+        if (first < 0) err("bad number");
+        if (first == '0') {
+            take();
+        } else if (first >= '1' && first <= '9') {
+            while (peek() >= '0' && peek() <= '9') take();
+        } else {
+            err("bad number");
+        }
+        if (peek() == '.') {
+            take();
+            if (peek() < '0' || peek() > '9') err("bad number");
+            while (peek() >= '0' && peek() <= '9') take();
+        }
+        if (peek() == 'e' || peek() == 'E') {
+            take();
+            if (peek() == '+' || peek() == '-') take();
+            if (peek() < '0' || peek() > '9') err("bad number");
+            while (peek() >= '0' && peek() <= '9') take();
+        }
+    }
+    bool scan_array_nonempty(int depth) {
+        if (depth > 256) err("nesting too deep");
+        if (get() != '[') err("expected '['");
+        skip_ws();
+        if (peek() == ']') {
+            (void)get();
+            return false;
+        }
+        for (;;) {
+            skip_ws();
+            skip_value(depth + 1);
+            skip_ws();
+            const int c = peek();
+            if (c == ',') {
+                (void)get();
+                continue;
+            }
+            if (c == ']') {
+                (void)get();
+                return true;
+            }
+            err("expected ',' or ']'");
+        }
+    }
+    void skip_value(int depth) {
+        if (depth > 256) err("nesting too deep");
+        const int c = peek();
+        if (c < 0) err("unexpected end");
+        if (c == '{') {
+            (void)get();
+            skip_ws();
+            if (peek() == '}') {
+                (void)get();
+                return;
+            }
+            for (;;) {
+                skip_ws();
+                if (peek() != '"') err("expected a key");
+                skip_string();
+                skip_ws();
+                if (peek() != ':') err("expected ':'");
+                (void)get();
+                skip_ws();
+                skip_value(depth + 1);
+                skip_ws();
+                const int n = peek();
+                if (n == ',') {
+                    (void)get();
+                    continue;
+                }
+                if (n == '}') {
+                    (void)get();
+                    return;
+                }
+                err("expected ',' or '}'");
+            }
+        } else if (c == '[') {
+            (void)scan_array_nonempty(depth);
+        } else if (c == '"') {
+            skip_string();
+        } else if (c == 't') {
+            expect_lit("true");
+        } else if (c == 'f') {
+            expect_lit("false");
+        } else if (c == 'n') {
+            expect_lit("null");
+        } else {
+            read_number_token(nullptr);
+        }
+    }
+};
+
+// Stream-scan a `playgta6-stage-reflection` sidecar directly from disk without loading the file
+// into RAM or constructing `StageRecord`s. Records only `(hash -> file_offset, byte_len, hints)`
+// so stages are parsed on demand on first lookup.
+inline StreamSidecarOutcome try_index_sidecar_file(FILE* fp, LazyFileIndexBatch* out) {
+    FileJsonScanner sc(fp);
+    sc.consume_ws();
+    if (sc.eof() || sc.peek() != '{') return StreamSidecarOutcome::FallbackToManifest;
+
+    bool has_schema = false;
+    Json schema_val;
+    bool has_version = false;
+    Json version_val;
+    bool has_schema_version = false;
+    bool has_stages = false;
+    bool stages_is_obj = false;
+    std::string first_semantic_err;
+    LazyFileIndexBatch batch;
+
+    const bool finished_root = sc.stream_object(0, [&](const std::string& key) -> bool {
+        if (key == "schema_version") {
+            has_schema_version = true;
+            return false;
+        }
+        if (key == "schema") {
+            schema_val = Json{};
+            sc.read_scalar_or_skip(&schema_val, 1);
+            has_schema = true;
+            return true;
+        }
+        if (key == "version") {
+            version_val = Json{};
+            sc.read_scalar_or_skip(&version_val, 1);
+            has_version = true;
+            return true;
+        }
+        if (key == "stages") {
+            has_stages = true;
+            batch.clear();
+            first_semantic_err.clear();
+            stages_is_obj = (sc.peek() == '{');
+            if (!stages_is_obj) {
+                sc.skip(1);
+                return true;
+            }
+            struct SeenKey {
+                size_t key_off = 0;
+                size_t key_len = 0;
+                size_t entry_idx = 0;
+            };
+            std::string key_arena;
+            std::unordered_map<uint64_t, SeenKey> seen_by_hash;
+            sc.stream_object(1, [&](const std::string& hash_key) -> bool {
+                if (!first_semantic_err.empty()) {
+                    sc.skip(2);
+                    return true;
+                }
+                const uint64_t val_start = sc.pos();
+                FileJsonScanner::StageScanHints hints;
+                sc.scan_stage_value(2, &hints);
+                const uint64_t val_end = sc.pos();
+                try {
+                    const std::string st_path = "stages[\"" + hash_key + "\"]";
+                    const auto hash = parse_hash_string(hash_key);
+                    if (!hash) fail("invalid 64-bit hex hash \"" + hash_key + "\"", st_path);
+                    if (!hints.is_object) fail("stage record must be an object", st_path);
+                    if (!hints.stage_valid)
+                        fail("unsupported shader stage (expected \"vertex\", \"fragment\", \"pixel\", or \"compute\")", st_path + ".stage");
+                    if (!hints.has_bindings_arr) fail("bindings must be an array", st_path + ".bindings");
+                    if (hints.vs_out_bad()) fail("vs_outputs must be an array", st_path + ".vs_outputs");
+                    if (hints.ps_in_bad()) fail("ps_inputs must be an array", st_path + ".ps_inputs");
+                    if (hints.vs_out_nonempty() && hints.stage_code != 0)
+                        fail("vs_outputs is only valid on vertex stages", st_path + ".vs_outputs");
+                    if (hints.ps_in_nonempty() && hints.stage_code != 1)
+                        fail("ps_inputs is only valid on fragment stages", st_path + ".ps_inputs");
+                    const uint64_t len = val_end - val_start;
+                    if (len > UINT32_MAX) fail("stage record exceeds 4 GiB", st_path);
+
+                    LazyIndexedStage entry;
+                    entry.hash = *hash;
+                    entry.file_offset = val_start;
+                    entry.byte_len = static_cast<uint32_t>(len);
+                    entry.stage_code = hints.stage_code;
+                    entry.has_interstage = hints.vs_out_nonempty() || hints.ps_in_nonempty();
+                    entry.interstage_only = !hints.bindings_nonempty && !hints.vi_nonempty() &&
+                                            hints.name.empty() && !hints.has_explicit_ep() &&
+                                            entry.has_interstage;
+                    entry.name = std::move(hints.name);
+
+                    auto it = seen_by_hash.find(*hash);
+                    if (it != seen_by_hash.end()) {
+                        const bool exact_dup = it->second.key_len == hash_key.size() &&
+                                               key_arena.compare(it->second.key_off, it->second.key_len, hash_key) == 0;
+                        if (!exact_dup) fail("duplicate stage hash " + format_hash(*hash), st_path);
+                        batch.entries[it->second.entry_idx] = std::move(entry);
+                    } else {
+                        const size_t key_off = key_arena.size();
+                        key_arena.append(hash_key);
+                        seen_by_hash.emplace(*hash, SeenKey{key_off, hash_key.size(), batch.entries.size()});
+                        batch.entries.push_back(std::move(entry));
+                    }
+                } catch (const ReflectError& e) {
+                    first_semantic_err = e.what();
+                    batch.clear();
+                }
+                return true;
+            });
+            return true;
+        }
+        sc.skip(1);
+        return true;
+    });
+
+    if (!finished_root || has_schema_version) {
+        return StreamSidecarOutcome::FallbackToManifest;
+    }
+    sc.expect_eof();
+
+    if (!(has_schema && is_str(&schema_val) && schema_val.s == "playgta6-stage-reflection")) {
+        return StreamSidecarOutcome::FallbackToManifest;
+    }
+    if (!has_version || !is_js_int(&version_val) || version_val.n < kStageReflectionMinVersion ||
+        version_val.n > kStageReflectionMaxVersion) {
+        fail("unsupported stage reflection version (expected 1..3)", "version");
+    }
+    if (!has_stages || !stages_is_obj) {
+        fail("stages must be an object", "stages");
+    }
+    if (!first_semantic_err.empty()) {
+        throw ReflectError(first_semantic_err);
+    }
+    batch.version = static_cast<uint32_t>(version_val.n);
+    *out = std::move(batch);
     return StreamSidecarOutcome::ParsedSidecar;
 }
 
@@ -2311,15 +3298,20 @@ public:
         uint64_t layouts_built = 0, pipeline_layouts_built = 0, vertex_layouts_built = 0, binding_conflicts = 0;
     };
 
+    ReflectionRegistry() = default;
+    ReflectionRegistry(const ReflectionRegistry&) = delete;
+    ReflectionRegistry& operator=(const ReflectionRegistry&) = delete;
+
     // loadManifest: a `playgta6-stage-reflection` document (without `schema_version`) is a sidecar,
-    // everything else is parsed as a layout manifest. Returns "" on success, else the error.
+    // everything else is parsed as a layout manifest. Sidecars are stored in a flat compact arena
+    // and materialized into `StageRecord`s on demand. Returns "" on success, else the error.
     std::string load(std::string_view json_text) {
+        std::lock_guard<std::mutex> lock(mu_);
         try {
-            std::vector<std::shared_ptr<StageRecord>> streamed_stages;
-            if (detail::try_stream_stage_reflection_sidecar(json_text, &streamed_stages) ==
+            detail::CompactSidecarBatch batch;
+            if (detail::try_stream_stage_reflection_sidecar_compact(json_text, &batch) ==
                 detail::StreamSidecarOutcome::ParsedSidecar) {
-                by_hash_.reserve(by_hash_.size() + streamed_stages.size());
-                for (auto& s : streamed_stages) register_record(s, false);
+                commit_compact_batch_locked(std::move(batch));
                 ++stats_.manifests_loaded;
                 ++stats_.sidecars_loaded;
                 return std::string();
@@ -2329,8 +3321,10 @@ public:
             if (root.is_obj() && root.get("schema") && is_str(root.get("schema")) && root.get("schema")->s == "playgta6-stage-reflection" &&
                 !root.get("schema_version")) {
                 auto stages = parse_stage_reflection_sidecar(root);
-                by_hash_.reserve(by_hash_.size() + stages.size());
-                for (auto& s : stages) register_record(s, false);
+                detail::CompactSidecarBatch dom_batch;
+                dom_batch.stages.reserve(stages.size());
+                for (const auto& s : stages) dom_batch.stages.push_back(dom_batch.pack_stage(*s));
+                commit_compact_batch_locked(std::move(dom_batch));
                 ++stats_.manifests_loaded;
                 ++stats_.sidecars_loaded;
                 return std::string();
@@ -2338,7 +3332,7 @@ public:
             ManifestTables t = parse_reflection_manifest(root);
             for (auto& kv : t.bind_group_layouts) bgls_[kv.first] = std::move(kv.second);
             for (auto& kv : t.pipeline_layouts) pls_[kv.first] = std::move(kv.second);
-            for (auto& s : t.shaders) register_record(s, true);
+            commit_manifest_shaders_locked(std::move(t.shaders));
             ++stats_.manifests_loaded;
             return std::string();
         } catch (const ReflectError& e) {
@@ -2347,84 +3341,550 @@ public:
         }
     }
 
-    size_t shader_count() const { return by_hash_.size(); }
+    // Stream-index a `playgta6-stage-reflection` sidecar directly from disk without loading the file
+    // into RAM or eagerly parsing individual stage records. Stages are read and parsed on demand on
+    // first lookup and cached with pointer stability. Non-sidecar documents (e.g. S6 layout
+    // manifests) fall back cleanly to `load(...)`. Returns "" on success, else the error.
+    std::string load_file(const std::string& path) {
+        auto lf = std::make_shared<LazyFile>();
+        lf->path = path;
+        lf->fp = std::fopen(path.c_str(), "rb");
+        if (!lf->fp) {
+            std::lock_guard<std::mutex> lock(mu_);
+            ++stats_.load_errors;
+            return "cannot open reflection file: " + path;
+        }
+        try {
+            detail::LazyFileIndexBatch batch;
+            const auto outcome = detail::try_index_sidecar_file(lf->fp, &batch);
+            if (outcome == detail::StreamSidecarOutcome::FallbackToManifest) {
+                std::string text;
+                if (!detail::seek_file_u64(lf->fp, 0)) {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    ++stats_.load_errors;
+                    return "failed to rewind reflection file: " + path;
+                }
+                char buf[65536];
+                for (;;) {
+                    const size_t n = std::fread(buf, 1, sizeof buf, lf->fp);
+                    if (n == 0) break;
+                    text.append(buf, n);
+                }
+                lf.reset();  // close file before parsing in memory
+                return load(text);
+            }
+            std::lock_guard<std::mutex> lock(mu_);
+            if (lazy_files_.size() >= 65535u) fail("too many lazy reflection files");
+            lf->version = batch.version;
+            const uint16_t file_index = static_cast<uint16_t>(lazy_files_.size());
+            lazy_files_.push_back(std::move(lf));
+            commit_lazy_batch_locked(file_index, std::move(batch));
+            ++stats_.manifests_loaded;
+            ++stats_.sidecars_loaded;
+            return std::string();
+        } catch (const ReflectError& e) {
+            std::lock_guard<std::mutex> lock(mu_);
+            ++stats_.load_errors;
+            return e.what();
+        }
+    }
+
+    std::string load_sidecar_file(const std::string& path) { return load_file(path); }
+
+    size_t shader_count() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return index_.size();
+    }
     size_t interstage_stage_count() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return interstage_count_;
+    }
+    size_t bind_group_layout_count() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return bgls_.size();
+    }
+    size_t pipeline_layout_count() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return pls_.size();
+    }
+    size_t materialized_stage_count() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return materialized_.size();
+    }
+    size_t lazy_file_stage_count() const {
+        std::lock_guard<std::mutex> lock(mu_);
         size_t n = 0;
-        for (const auto& [_, rec] : by_hash_) {
-            if (rec && (!rec->vs_outputs.empty() || !rec->ps_inputs.empty())) ++n;
+        for (const StageIndexEntry& e : index_) {
+            if (e.kind == StageSourceKind::LazyFile) ++n;
         }
         return n;
     }
-    size_t bind_group_layout_count() const { return bgls_.size(); }
-    size_t pipeline_layout_count() const { return pls_.size(); }
+    size_t compact_stage_count() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        size_t n = 0;
+        for (const StageIndexEntry& e : index_) {
+            if (e.kind == StageSourceKind::Compact) ++n;
+        }
+        return n;
+    }
     const Stats& stats() const { return stats_; }
     Stats& mutable_stats() { return stats_; }
 
     // getShaderReflection(bigint | hex string | name)
     const StageRecord* by_hash(uint64_t h) const {
-        auto it = by_hash_.find(h);
-        return it == by_hash_.end() ? nullptr : it->second.get();
+        std::lock_guard<std::mutex> lock(mu_);
+        return by_hash_locked(h);
     }
     // The worker's lookups by name: `"<stage>:<entryPoint>"` (manifest shaders) and shader names.
     const StageRecord* by_name(const std::string& n) const {
-        auto it = by_name_.find(n);
-        return it == by_name_.end() ? nullptr : it->second.get();
+        std::lock_guard<std::mutex> lock(mu_);
+        return by_name_locked(n);
     }
-    const StageRecord* lookup_hash(uint64_t h) { return count(by_hash(h)); }
-    const StageRecord* lookup_name(const std::string& n) { return count(by_name(n)); }
+    const StageRecord* lookup_hash(uint64_t h) {
+        std::lock_guard<std::mutex> lock(mu_);
+        return count_locked(by_hash_locked(h));
+    }
+    const StageRecord* lookup_name(const std::string& n) {
+        std::lock_guard<std::mutex> lock(mu_);
+        return count_locked(by_name_locked(n));
+    }
 
     // Manifest tables for ManifestReference layouts: nullptr when not loaded.
     const std::vector<LayoutEntryDesc>* manifest_bind_group_layout(uint64_t id) const {
+        std::lock_guard<std::mutex> lock(mu_);
         auto it = bgls_.find(format_hash(id));
         return it == bgls_.end() ? nullptr : &it->second;
     }
     const std::vector<std::string>* manifest_pipeline_layout(uint64_t id) const {
+        std::lock_guard<std::mutex> lock(mu_);
         auto it = pls_.find(format_hash(id));
         return it == pls_.end() ? nullptr : &it->second;
     }
     const std::vector<LayoutEntryDesc>* manifest_bind_group_layout_hex(const std::string& hex) const {
+        std::lock_guard<std::mutex> lock(mu_);
         auto it = bgls_.find(hex);
         return it == bgls_.end() ? nullptr : &it->second;
     }
 
 private:
-    std::unordered_map<uint64_t, std::shared_ptr<StageRecord>> by_hash_;
-    std::unordered_map<std::string, std::shared_ptr<StageRecord>> by_name_;
+    static constexpr uint32_t kNoInterstage = UINT32_MAX;
+    static constexpr uint8_t kIndexFlagHasInterstage = 1u << 0;
+
+    enum class StageSourceKind : uint8_t {
+        Eager = 0,
+        Compact = 1,
+        LazyFile = 2,
+    };
+
+    struct LazyFile {
+        std::string path;
+        uint32_t version = kStageReflectionMaxVersion;
+        FILE* fp = nullptr;
+        ~LazyFile() {
+            if (fp) std::fclose(fp);
+        }
+    };
+
+    struct LazyStageSlot {
+        uint64_t hash = 0;
+        uint64_t file_offset = 0;
+        uint32_t byte_len = 0;
+        uint16_t file_index = 0;
+        uint8_t stage_code = 0;
+        uint8_t pad = 0;
+    };
+    static_assert(sizeof(LazyStageSlot) == 24, "LazyStageSlot must stay 24 bytes");
+
+    struct InterstageOverlay {
+        StageSourceKind source = StageSourceKind::Compact;
+        uint8_t stage_code = 0;
+        uint16_t pad = 0;
+        uint32_t idx = 0;  // index into eager_records_ / compact_stages_ / lazy_stages_
+    };
+
+    struct StageIndexEntry {
+        uint64_t hash = 0;
+        uint32_t primary_idx = 0;
+        uint32_t interstage_idx = kNoInterstage;
+        StageSourceKind kind = StageSourceKind::Eager;
+        uint8_t stage_code = 0;
+        uint8_t flags = 0;
+        uint8_t pad = 0;
+    };
+    static_assert(sizeof(StageIndexEntry) == 24, "StageIndexEntry must stay 24 bytes");
+
+    struct NameTarget {
+        std::shared_ptr<StageRecord> eager;  // non-null for manifest records or detached prior named sidecars
+        uint64_t hash = 0;                   // resolved via `by_hash_locked(hash)` when `eager == nullptr`
+    };
+
+    mutable std::mutex mu_;
+
+    // Sorted flat index by `hash` (24 bytes/stage, zero per-stage hash-map nodes).
+    std::vector<StageIndexEntry> index_;
+    size_t interstage_count_ = 0;
+
+    // Eager records (layout manifests only; small).
+    std::vector<std::shared_ptr<StageRecord>> eager_records_;
+
+    // Compact flat arena for in-memory `load(...)` sidecars.
+    std::vector<detail::CompactStageMeta> compact_stages_;
+    std::vector<detail::CompactLayoutEntry> compact_entries_;
+    std::vector<detail::CompactVertexInput> compact_vertex_inputs_;
+    std::vector<detail::CompactVsOutput> compact_vs_outputs_;
+    std::vector<detail::CompactPsInput> compact_ps_inputs_;
+    std::string compact_strings_;
+
+    // Lazy file-backed index for `load_file(...)` sidecars.
+    std::vector<std::shared_ptr<LazyFile>> lazy_files_;
+    std::vector<LazyStageSlot> lazy_stages_;
+
+    // Optional interstage overlays when `.interstage.json` merges onto a stage (either load order).
+    std::vector<InterstageOverlay> interstage_overlays_;
+
+    // On-demand materialized `StageRecord` cache (pointer-stable via `shared_ptr`).
+    mutable std::unordered_map<uint64_t, std::shared_ptr<StageRecord>> materialized_;
+
+    std::unordered_map<std::string, NameTarget> by_name_;
     std::unordered_map<std::string, std::vector<LayoutEntryDesc>> bgls_;
     std::unordered_map<std::string, std::vector<std::string>> pls_;
     Stats stats_;
 
-    const StageRecord* count(const StageRecord* r) {
+    const StageRecord* count_locked(const StageRecord* r) {
         r ? ++stats_.lookup_hits : ++stats_.lookup_misses;
         return r;
     }
-    // _registerShaderRecord: a later record with the same hash replaces the earlier one; manifest
-    // shaders are also indexed by entry point, "<stage>:<entry>" and name, sidecar stages by name only.
-    // Compact interstage-only sidecars (`*.interstage.json`, carrying only `vs_outputs`/`ps_inputs` with
-    // empty bindings/vertex_inputs) merge onto an existing stage record without discarding its bindings.
-    void register_record(const std::shared_ptr<StageRecord>& s, bool index_entry_names) {
-        auto existing = by_hash_.find(s->hash);
-        if (existing != by_hash_.end() && existing->second && existing->second->stage == s->stage) {
-            const std::shared_ptr<StageRecord>& prev = existing->second;
-            const bool interstage_only = s->from_sidecar && s->group_layouts.empty() && s->vertex_inputs.empty() &&
-                                         s->name.empty() && !s->has_explicit_entry_point &&
-                                         (!s->vs_outputs.empty() || !s->ps_inputs.empty());
-            if (interstage_only) {
-                if (!s->vs_outputs.empty()) prev->vs_outputs = s->vs_outputs;
-                if (!s->ps_inputs.empty()) prev->ps_inputs = s->ps_inputs;
-                return;
+
+    StageIndexEntry* find_index_locked(uint64_t h) {
+        auto it = std::lower_bound(index_.begin(), index_.end(), h,
+                                   [](const StageIndexEntry& e, uint64_t key) { return e.hash < key; });
+        return (it != index_.end() && it->hash == h) ? &(*it) : nullptr;
+    }
+    const StageIndexEntry* find_index_locked(uint64_t h) const {
+        auto it = std::lower_bound(index_.begin(), index_.end(), h,
+                                   [](const StageIndexEntry& e, uint64_t key) { return e.hash < key; });
+        return (it != index_.end() && it->hash == h) ? &(*it) : nullptr;
+    }
+
+    const char* compact_cstr_locked(uint32_t off) const {
+        return (off == detail::kCompactNoString || off >= compact_strings_.size()) ? "" : (compact_strings_.c_str() + off);
+    }
+
+    std::shared_ptr<StageRecord> materialize_compact_locked(const detail::CompactStageMeta& meta) const {
+        auto rec = std::make_shared<StageRecord>();
+        const uint8_t sc = meta.stage_code();
+        const uint32_t vis = detail::stage_code_visibility(sc);
+        rec->hash = meta.hash;
+        rec->hash_hex = format_hash(meta.hash);
+        rec->stage = detail::stage_code_to_name(sc);
+        rec->visibility = vis;
+        rec->entry_point = (meta.entry_point_off == detail::kCompactNoString)
+                               ? std::string(detail::stage_code_default_entry(sc))
+                               : std::string(compact_cstr_locked(meta.entry_point_off));
+        if (meta.name_off != detail::kCompactNoString) {
+            rec->name = compact_cstr_locked(meta.name_off);
+        }
+        rec->layout_complete = meta.layout_complete();
+        rec->has_explicit_entry_point = meta.has_explicit_ep();
+        rec->from_sidecar = true;
+
+        if (meta.group_count > 0) {
+            rec->group_layouts.resize(meta.group_count);
+            uint16_t counts[kMaxReflectedGroups] = {};
+            const size_t end = static_cast<size_t>(meta.entry_off) + meta.entry_count;
+            for (size_t i = meta.entry_off; i < end; ++i) {
+                const uint32_t g = compact_entries_[i].group();
+                if (g < meta.group_count) ++counts[g];
             }
-            if (s->vs_outputs.empty() && !prev->vs_outputs.empty()) s->vs_outputs = prev->vs_outputs;
-            if (s->ps_inputs.empty() && !prev->ps_inputs.empty()) s->ps_inputs = prev->ps_inputs;
+            for (size_t g = 0; g < meta.group_count; ++g) {
+                if (counts[g] > 0) rec->group_layouts[g].reserve(counts[g]);
+            }
+            for (size_t i = meta.entry_off; i < end; ++i) {
+                const auto& ce = compact_entries_[i];
+                const uint32_t g = ce.group();
+                if (g < meta.group_count) rec->group_layouts[g].push_back(ce.unpack(vis));
+            }
         }
-        by_hash_[s->hash] = s;
-        if (index_entry_names) {
-            by_name_[s->entry_point] = s;
-            by_name_[s->stage + ":" + s->entry_point] = s;
-            if (!s->name.empty() && s->name != s->entry_point) by_name_[s->name] = s;
-        } else if (!s->name.empty()) {
-            by_name_[s->name] = s;
+        if (meta.vi_count > 0) {
+            rec->vertex_inputs.reserve(meta.vi_count);
+            const size_t end = static_cast<size_t>(meta.vi_off) + meta.vi_count;
+            for (size_t i = meta.vi_off; i < end; ++i) {
+                const auto& cv = compact_vertex_inputs_[i];
+                VertexInputRec v;
+                v.location = cv.location;
+                if (cv.format_ref >= 1 && cv.format_ref <= 41) {
+                    v.format = vertex_format_name_by_code(static_cast<uint8_t>(cv.format_ref));
+                } else if (cv.format_ref >= 42) {
+                    v.format = compact_cstr_locked(cv.format_ref - 42u);
+                }
+                rec->vertex_inputs.push_back(std::move(v));
+            }
         }
+        if (meta.has_vs_outputs() && meta.io_count > 0) {
+            rec->vs_outputs.reserve(meta.io_count);
+            const size_t end = static_cast<size_t>(meta.io_off) + meta.io_count;
+            for (size_t i = meta.io_off; i < end; ++i) {
+                const auto& o = compact_vs_outputs_[i];
+                rec->vs_outputs.push_back(VsOutputRef{o.semantic_reg, o.location});
+            }
+        } else if (meta.has_ps_inputs() && meta.io_count > 0) {
+            rec->ps_inputs.reserve(meta.io_count);
+            const size_t end = static_cast<size_t>(meta.io_off) + meta.io_count;
+            for (size_t i = meta.io_off; i < end; ++i) {
+                const auto& in = compact_ps_inputs_[i];
+                rec->ps_inputs.push_back(PsInputRef{in.semantic_reg, in.location, in.mask, in.has_mask != 0});
+            }
+        }
+        return rec;
+    }
+
+    std::shared_ptr<StageRecord> materialize_lazy_slot_locked(const LazyStageSlot& slot) const {
+        if (slot.file_index >= lazy_files_.size()) return nullptr;
+        const auto& lf = lazy_files_[slot.file_index];
+        if (!lf || !lf->fp) return nullptr;
+        if (!detail::seek_file_u64(lf->fp, slot.file_offset)) return nullptr;
+        std::string slice(slot.byte_len, '\0');
+        if (slot.byte_len > 0 && std::fread(slice.data(), 1, slot.byte_len, lf->fp) != slot.byte_len) {
+            return nullptr;
+        }
+        try {
+            Json rs;
+            parse_json(slice, &rs);
+            return detail::parse_single_sidecar_stage(format_hash(slot.hash), slot.hash, rs, lf->version);
+        } catch (const ReflectError&) {
+            return nullptr;
+        }
+    }
+
+    void apply_interstage_overlay_locked(const InterstageOverlay& ov, StageRecord* dst) const {
+        if (ov.source == StageSourceKind::Compact) {
+            const auto& meta = compact_stages_[ov.idx];
+            if (meta.has_vs_outputs() && meta.io_count > 0) {
+                dst->vs_outputs.clear();
+                dst->vs_outputs.reserve(meta.io_count);
+                const size_t end = static_cast<size_t>(meta.io_off) + meta.io_count;
+                for (size_t i = meta.io_off; i < end; ++i) {
+                    const auto& o = compact_vs_outputs_[i];
+                    dst->vs_outputs.push_back(VsOutputRef{o.semantic_reg, o.location});
+                }
+            } else if (meta.has_ps_inputs() && meta.io_count > 0) {
+                dst->ps_inputs.clear();
+                dst->ps_inputs.reserve(meta.io_count);
+                const size_t end = static_cast<size_t>(meta.io_off) + meta.io_count;
+                for (size_t i = meta.io_off; i < end; ++i) {
+                    const auto& in = compact_ps_inputs_[i];
+                    dst->ps_inputs.push_back(PsInputRef{in.semantic_reg, in.location, in.mask, in.has_mask != 0});
+                }
+            }
+        } else if (ov.source == StageSourceKind::LazyFile) {
+            auto ov_rec = materialize_lazy_slot_locked(lazy_stages_[ov.idx]);
+            if (ov_rec) {
+                if (!ov_rec->vs_outputs.empty()) dst->vs_outputs = std::move(ov_rec->vs_outputs);
+                if (!ov_rec->ps_inputs.empty()) dst->ps_inputs = std::move(ov_rec->ps_inputs);
+            }
+        } else if (ov.source == StageSourceKind::Eager) {
+            const auto& ov_rec = eager_records_[ov.idx];
+            if (ov_rec) {
+                if (!ov_rec->vs_outputs.empty()) dst->vs_outputs = ov_rec->vs_outputs;
+                if (!ov_rec->ps_inputs.empty()) dst->ps_inputs = ov_rec->ps_inputs;
+            }
+        }
+    }
+
+    std::shared_ptr<StageRecord> by_hash_shared_locked(uint64_t h) const {
+        auto mit = materialized_.find(h);
+        if (mit != materialized_.end()) return mit->second;
+        const StageIndexEntry* entry = find_index_locked(h);
+        if (!entry) return nullptr;
+        if (entry->kind == StageSourceKind::Eager && entry->interstage_idx == kNoInterstage) {
+            return eager_records_[entry->primary_idx];
+        }
+        std::shared_ptr<StageRecord> rec;
+        if (entry->kind == StageSourceKind::Compact) {
+            rec = materialize_compact_locked(compact_stages_[entry->primary_idx]);
+        } else if (entry->kind == StageSourceKind::LazyFile) {
+            rec = materialize_lazy_slot_locked(lazy_stages_[entry->primary_idx]);
+        } else {
+            rec = std::make_shared<StageRecord>(*eager_records_[entry->primary_idx]);
+        }
+        if (rec && entry->interstage_idx != kNoInterstage) {
+            apply_interstage_overlay_locked(interstage_overlays_[entry->interstage_idx], rec.get());
+        }
+        if (rec) detail::shrink_stage_record(*rec);
+        auto [it, _] = materialized_.emplace(h, std::move(rec));
+        return it->second;
+    }
+
+    const StageRecord* by_hash_locked(uint64_t h) const {
+        auto mit = materialized_.find(h);
+        if (mit != materialized_.end()) return mit->second.get();
+        const StageIndexEntry* entry = find_index_locked(h);
+        if (!entry) return nullptr;
+        if (entry->kind == StageSourceKind::Eager && entry->interstage_idx == kNoInterstage) {
+            return eager_records_[entry->primary_idx].get();
+        }
+        return by_hash_shared_locked(h).get();
+    }
+
+    const StageRecord* by_name_locked(const std::string& n) const {
+        auto it = by_name_.find(n);
+        if (it == by_name_.end()) return nullptr;
+        if (it->second.eager) return it->second.eager.get();
+        return by_hash_locked(it->second.hash);
+    }
+
+    void detach_names_for_hash_locked(uint64_t h) {
+        if (by_name_.empty()) return;
+        std::shared_ptr<StageRecord> detached;
+        for (auto& kv : by_name_) {
+            if (!kv.second.eager && kv.second.hash == h) {
+                if (!detached) detached = by_hash_shared_locked(h);
+                kv.second.eager = detached;
+            }
+        }
+    }
+
+    void merge_index_entry_locked(
+        uint64_t hash, StageSourceKind kind, uint32_t primary_idx, uint8_t stage_code,
+        bool has_interstage, bool interstage_only, std::vector<StageIndexEntry>* new_entries) {
+        StageIndexEntry* existing = find_index_locked(hash);
+        if (!existing) {
+            StageIndexEntry e;
+            e.hash = hash;
+            e.primary_idx = primary_idx;
+            e.interstage_idx = kNoInterstage;
+            e.kind = kind;
+            e.stage_code = stage_code;
+            e.flags = has_interstage ? kIndexFlagHasInterstage : 0u;
+            new_entries->push_back(e);
+            return;
+        }
+        if (existing->stage_code == stage_code && interstage_only) {
+            // Compact interstage-only sidecar merges vs_outputs/ps_inputs onto existing stage without
+            // discarding its bindings/vertex_inputs/name/entry_point.
+            const uint32_t ov_idx = static_cast<uint32_t>(interstage_overlays_.size());
+            interstage_overlays_.push_back(InterstageOverlay{kind, stage_code, 0, primary_idx});
+            existing->interstage_idx = ov_idx;
+            existing->flags |= kIndexFlagHasInterstage;
+            materialized_.erase(hash);
+            return;
+        }
+        // Primary replacement: detach any name index pointing to the old hash record first.
+        detach_names_for_hash_locked(hash);
+        uint32_t preserved_interstage = kNoInterstage;
+        bool final_has_interstage = has_interstage;
+        if (existing->stage_code == stage_code && !has_interstage &&
+            (existing->flags & kIndexFlagHasInterstage) != 0) {
+            if (existing->interstage_idx != kNoInterstage) {
+                preserved_interstage = existing->interstage_idx;
+            } else {
+                preserved_interstage = static_cast<uint32_t>(interstage_overlays_.size());
+                interstage_overlays_.push_back(InterstageOverlay{existing->kind, existing->stage_code, 0, existing->primary_idx});
+            }
+            final_has_interstage = true;
+        }
+        existing->kind = kind;
+        existing->primary_idx = primary_idx;
+        existing->stage_code = stage_code;
+        existing->interstage_idx = preserved_interstage;
+        existing->flags = final_has_interstage ? kIndexFlagHasInterstage : 0u;
+        materialized_.erase(hash);
+    }
+
+    void finalize_index_locked(std::vector<StageIndexEntry>& new_entries) {
+        if (!new_entries.empty()) {
+            index_.reserve(index_.size() + new_entries.size());
+            index_.insert(index_.end(), new_entries.begin(), new_entries.end());
+            std::sort(index_.begin(), index_.end(),
+                      [](const StageIndexEntry& a, const StageIndexEntry& b) { return a.hash < b.hash; });
+            index_.shrink_to_fit();
+        }
+        size_t inter = 0;
+        for (const StageIndexEntry& e : index_) {
+            if ((e.flags & kIndexFlagHasInterstage) != 0) ++inter;
+        }
+        interstage_count_ = inter;
+    }
+
+    void commit_compact_batch_locked(detail::CompactSidecarBatch batch) {
+        const uint32_t base_entry = static_cast<uint32_t>(compact_entries_.size());
+        const uint32_t base_vi = static_cast<uint32_t>(compact_vertex_inputs_.size());
+        const uint32_t base_vso = static_cast<uint32_t>(compact_vs_outputs_.size());
+        const uint32_t base_psi = static_cast<uint32_t>(compact_ps_inputs_.size());
+        const uint32_t base_str = static_cast<uint32_t>(compact_strings_.size());
+
+        compact_entries_.insert(compact_entries_.end(), batch.entries.begin(), batch.entries.end());
+        compact_vertex_inputs_.reserve(compact_vertex_inputs_.size() + batch.vertex_inputs.size());
+        for (auto cv : batch.vertex_inputs) {
+            if (cv.format_ref >= 42u) cv.format_ref += base_str;
+            compact_vertex_inputs_.push_back(cv);
+        }
+        compact_vs_outputs_.insert(compact_vs_outputs_.end(), batch.vs_outputs.begin(), batch.vs_outputs.end());
+        compact_ps_inputs_.insert(compact_ps_inputs_.end(), batch.ps_inputs.begin(), batch.ps_inputs.end());
+        compact_strings_.append(batch.strings);
+
+        compact_stages_.reserve(compact_stages_.size() + batch.stages.size());
+        std::vector<StageIndexEntry> new_entries;
+        new_entries.reserve(batch.stages.size());
+        for (auto meta : batch.stages) {
+            meta.entry_off += base_entry;
+            meta.vi_off += base_vi;
+            if (meta.has_vs_outputs()) meta.io_off += base_vso;
+            else if (meta.has_ps_inputs()) meta.io_off += base_psi;
+            if (meta.entry_point_off != detail::kCompactNoString) meta.entry_point_off += base_str;
+            if (meta.name_off != detail::kCompactNoString) meta.name_off += base_str;
+
+            const uint32_t compact_idx = static_cast<uint32_t>(compact_stages_.size());
+            compact_stages_.push_back(meta);
+            merge_index_entry_locked(meta.hash, StageSourceKind::Compact, compact_idx, meta.stage_code(),
+                                     meta.has_interstage(), meta.is_interstage_only(), &new_entries);
+            if (meta.name_off != detail::kCompactNoString) {
+                by_name_[compact_cstr_locked(meta.name_off)] = NameTarget{nullptr, meta.hash};
+            }
+        }
+        finalize_index_locked(new_entries);
+        compact_stages_.shrink_to_fit();
+        compact_entries_.shrink_to_fit();
+        compact_vertex_inputs_.shrink_to_fit();
+        compact_vs_outputs_.shrink_to_fit();
+        compact_ps_inputs_.shrink_to_fit();
+        compact_strings_.shrink_to_fit();
+    }
+
+    void commit_lazy_batch_locked(uint16_t file_index, detail::LazyFileIndexBatch batch) {
+        lazy_stages_.reserve(lazy_stages_.size() + batch.entries.size());
+        std::vector<StageIndexEntry> new_entries;
+        new_entries.reserve(batch.entries.size());
+        for (auto& item : batch.entries) {
+            const uint32_t lazy_idx = static_cast<uint32_t>(lazy_stages_.size());
+            lazy_stages_.push_back(LazyStageSlot{
+                item.hash, item.file_offset, item.byte_len, file_index, item.stage_code, 0});
+            merge_index_entry_locked(item.hash, StageSourceKind::LazyFile, lazy_idx, item.stage_code,
+                                     item.has_interstage, item.interstage_only, &new_entries);
+            if (!item.name.empty()) {
+                by_name_[item.name] = NameTarget{nullptr, item.hash};
+            }
+        }
+        finalize_index_locked(new_entries);
+        lazy_stages_.shrink_to_fit();
+    }
+
+    void commit_manifest_shaders_locked(std::vector<std::shared_ptr<StageRecord>> shaders) {
+        eager_records_.reserve(eager_records_.size() + shaders.size());
+        std::vector<StageIndexEntry> new_entries;
+        new_entries.reserve(shaders.size());
+        for (auto& s : shaders) {
+            detail::shrink_stage_record(*s);
+            const uint32_t eager_idx = static_cast<uint32_t>(eager_records_.size());
+            const uint8_t sc = detail::stage_name_to_code(s->stage);
+            const bool has_inter = !s->vs_outputs.empty() || !s->ps_inputs.empty();
+            eager_records_.push_back(s);
+            merge_index_entry_locked(s->hash, StageSourceKind::Eager, eager_idx, sc, has_inter, false, &new_entries);
+            by_name_[s->entry_point] = NameTarget{s, 0};
+            by_name_[s->stage + ":" + s->entry_point] = NameTarget{s, 0};
+            if (!s->name.empty() && s->name != s->entry_point) by_name_[s->name] = NameTarget{s, 0};
+        }
+        finalize_index_locked(new_entries);
     }
 };
 

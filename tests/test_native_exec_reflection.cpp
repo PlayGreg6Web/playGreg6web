@@ -2,9 +2,11 @@
 // web/workers/reflection_loader.js: the `playgta6-stage-reflection` sidecar (v1..v3), the S6
 // layout-manifest.json, the registry lookups, the merged bind group layout descriptors and the
 // reflected vertex buffer layout. No GPU involved.
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gpu/native_exec/m1_model.h"
@@ -1048,6 +1050,367 @@ void test_streaming_sidecar_parser() {
     }
 }
 
+bool write_text_file(const std::string& path, const std::string& content) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const size_t n = content.empty() ? 0 : std::fwrite(content.data(), 1, content.size(), f);
+    std::fclose(f);
+    return n == content.size();
+}
+
+void test_compact_layout_entry_and_storage_format() {
+    static_assert(sizeof(LayoutEntryDesc) == 24, "LayoutEntryDesc must stay 24 bytes");
+
+    LayoutEntryDesc e;
+    CHECK(e.storage_format.empty());
+    CHECK(e.storage_format == "");
+    CHECK(e.storage_format.size() == 0);
+    CHECK(std::strcmp(e.storage_format.c_str(), "") == 0);
+
+    // Built-in WebGPU format interning and `const std::string&` implicit conversion (as used by
+    // `native_executor.cpp`'s `format_code_by_name(le.storage_format)`).
+    e.storage_format = "rgba16float";
+    CHECK(!e.storage_format.empty());
+    CHECK(e.storage_format == "rgba16float");
+    CHECK(std::string("rgba16float") == e.storage_format);
+    CHECK(e.storage_format == std::string_view("rgba16float"));
+    CHECK(e.storage_format != "rgba8unorm");
+    auto accept_const_string_ref = [](const std::string& s) { return s == "rgba16float"; };
+    CHECK(accept_const_string_ref(e.storage_format));
+
+    // Custom / non-builtin format name interning (preserves exact spelling).
+    LayoutEntryDesc c1, c2;
+    c1.storage_format = "rgba16float_custom_test_format_long";
+    c2.storage_format = std::string("rgba16float_custom_test_format_long");
+    CHECK(c1.storage_format == c2.storage_format);
+    CHECK(c1.storage_format == "rgba16float_custom_test_format_long");
+    CHECK(c1.storage_format != e.storage_format);
+
+    // In-memory `load(...)` stores sidecar stages in the compact flat arena without eagerly
+    // materializing `StageRecord`s until queried.
+    ReflectionRegistry reg;
+    CHECK(reg.load(sidecar(3, std::string(kVs) + "," + kFs)).empty());
+    CHECK(reg.shader_count() == 2);
+    CHECK(reg.compact_stage_count() == 2);
+    CHECK(reg.materialized_stage_count() == 0);
+
+    const StageRecord* vs1 = reg.by_hash(0xa1);
+    CHECK(vs1 != nullptr);
+    CHECK(reg.materialized_stage_count() == 1);
+    const StageRecord* vs2 = reg.by_hash(0xa1);
+    CHECK(vs2 == vs1);  // pointer stability across repeated lookups
+    CHECK(reg.by_hash(0xa2) != nullptr);
+    CHECK(reg.materialized_stage_count() == 2);
+}
+
+void test_lazy_file_sidecar_indexing() {
+    const std::string stages_body =
+        R"("0x0000000000001001":{)"
+        R"("stage":"vertex","entry_point":"vs_world","name":"world_vs","rt_arena":true,)"
+        R"("mesh_output":{"max_vertices":64,"max_primitives":126,"vertex_words":12},)"
+        R"("vertex_input_mode":"attributes",)"
+        R"("vertex_inputs":[)"
+        R"({"location":3,"vb_slot":1,"byte_offset":16,"components":4,"component_type":"f32","fetch_format":"float32x4"},)"
+        R"({"location":0,"vb_slot":0,"byte_offset":0,"components":2,"component_type":"f32","format":"float32x2","fetch_format":"unorm8x4"}],)"
+        R"("vs_outputs":[{"semantic_reg":1,"location":0},{"semantic_reg":4,"location":2}],)"
+        R"("bindings":[)"
+        R"({"group":0,"binding":2,"kind":"texture","view_dimension":"2d_array","sample_type":"unfilterable_float",)"
+        R"("source":{"cbv_indexed_resource_heap":{"cbv":{"user_sgpr":8,"root_descriptor":true},"byte_offset":16,"shift":5,"index_offset":{"user_sgpr":10,"stride":336}}}},)"
+        R"({"group":0,"binding":0,"kind":"uniform","min_binding_size_bytes":256,"source":{"user_sgpr":6,"root_descriptor":true,"table_byte_offset":32}},)"
+        R"({"group":2,"binding":1,"kind":"sampler","source":{"inline_sampler":{"sdwords":[10,20,30,40]}}}]})"
+        ","
+        R"("0x1002":{)"
+        R"("stage":"pixel","name":"world_ps",)"
+        R"("ps_inputs":[{"semantic_reg":1,"location":0,"mask":15},{"semantic_reg":4,"location":1}],)"
+        R"("bindings":[)"
+        R"({"group":0,"binding":0,"kind":"texture","view_dimension":"2d","sample_type":"float","source":{"unresolved":"bindless_tex"}},)"
+        R"({"group":1,"binding":0,"kind":"storage_texture","storage_format":"rgba16float","view_dimension":"2d","source":{"user_sgpr":8,"table_byte_offset":0}},)"
+        R"({"group":1,"binding":1,"kind":"storage_texture","storage_format":7,"source":{"user_sgpr":8,"table_byte_offset":32}}]})"
+        ","
+        R"("0x0000000000001003":{)"
+        R"("stage":"compute","entry_point":"cs_cull",)"
+        R"("bindings":[)"
+        R"({"group":3,"binding":18,"kind":"storage","source":{"rt_arena":true}},)"
+        R"({"group":0,"binding":0,"kind":"read-only-storage","min_binding_size_bytes":64,"source":{"resource_heap":true,"user_sgpr":4}}]})";
+
+    // 1. Lazy indexing matches eager `load(doc)` byte-for-byte across key-order variants,
+    //    without eagerly materializing StageRecords.
+    const std::string doc_variants[] = {
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{)" + stages_body + "}}",
+        R"({"stages":{)" + stages_body + R"(},"version":3,"schema":"playgta6-stage-reflection"})",
+    };
+    for (size_t vi = 0; vi < 2; ++vi) {
+        const std::string path = pg6_test::scratch_path("test_lazy_sidecar_v" + std::to_string(vi) + ".reflect.json");
+        CHECK(write_text_file(path, doc_variants[vi]));
+        {
+            ReflectionRegistry eager;
+            CHECK(eager.load(doc_variants[vi]).empty());
+
+            ReflectionRegistry lazy;
+            CHECK(lazy.load_file(path).empty());
+            CHECK(lazy.shader_count() == 3);
+            CHECK(lazy.lazy_file_stage_count() == 3);
+            CHECK(lazy.materialized_stage_count() == 0);
+            CHECK(lazy.interstage_stage_count() == 2);
+            CHECK(lazy.stats().manifests_loaded == 1 && lazy.stats().sidecars_loaded == 1 && lazy.stats().load_errors == 0);
+
+            // First lookup materializes only that stage and caches it with pointer stability.
+            const StageRecord* p1 = lazy.lookup_hash(0x1001);
+            CHECK(p1 != nullptr);
+            CHECK(lazy.materialized_stage_count() == 1);
+            CHECK(lazy.by_hash(0x1001) == p1);
+            CHECK(lazy.by_name("world_vs") == p1);
+            CHECK(stage_record_equal(*p1, *eager.by_hash(0x1001)));
+
+            // Query remaining stages and confirm exact field-for-field match with eager `load`.
+            for (uint64_t h : {uint64_t{0x1002}, uint64_t{0x1003}}) {
+                const StageRecord* lr = lazy.lookup_hash(h);
+                const StageRecord* er = eager.by_hash(h);
+                CHECK(lr != nullptr && er != nullptr);
+                if (lr && er) CHECK(stage_record_equal(*lr, *er));
+            }
+            CHECK(lazy.materialized_stage_count() == 3);
+            CHECK(lazy.lookup_hash(0xdeadbeef) == nullptr);
+            CHECK(lazy.stats().lookup_hits == 3 && lazy.stats().lookup_misses == 1);
+        }
+        std::remove(path.c_str());
+    }
+
+    // 2. Last-file-wins overwrite semantics (including invalidating previously cached StageRecords,
+    //    preserving interstage IO on same-stage overwrite, and clearing it on stage-kind change).
+    {
+        const std::string p1 = pg6_test::scratch_path("test_lazy_overwrite_1.reflect.json");
+        const std::string p2 = pg6_test::scratch_path("test_lazy_overwrite_2.reflect.json");
+        const std::string p3 = pg6_test::scratch_path("test_lazy_overwrite_3.reflect.json");
+        const std::string doc1 = sidecar(
+            3,
+            R"("0x2001":{"stage":"vertex","entry_point":"vs_old","vs_outputs":[{"semantic_reg":2,"location":1}],)"
+            R"("bindings":[{"group":0,"binding":0,"kind":"uniform","min_binding_size_bytes":16,"source":{"user_sgpr":8,"table_byte_offset":0}}]},)"
+            R"("0x2002":{"stage":"compute","entry_point":"cs_keep","bindings":[]})");
+        const std::string doc2 = sidecar(
+            3,
+            R"("0x2001":{"stage":"vertex","entry_point":"vs_new",)"
+            R"("bindings":[{"group":0,"binding":1,"kind":"storage","min_binding_size_bytes":64,"source":{"user_sgpr":8,"table_byte_offset":0}}]},)"
+            R"("0x2003":{"stage":"fragment","entry_point":"fs_added","bindings":[]})");
+        const std::string doc3 = sidecar(
+            3,
+            R"("0x2001":{"stage":"compute","entry_point":"cs_override","bindings":[]})");
+        CHECK(write_text_file(p1, doc1));
+        CHECK(write_text_file(p2, doc2));
+        CHECK(write_text_file(p3, doc3));
+        {
+            ReflectionRegistry reg;
+            CHECK(reg.load_file(p1).empty());
+            CHECK(reg.shader_count() == 2 && reg.interstage_stage_count() == 1);
+            const StageRecord* old_r = reg.by_hash(0x2001);
+            CHECK(old_r && old_r->entry_point == "vs_old" && old_r->vs_outputs.size() == 1);
+            CHECK(reg.materialized_stage_count() == 1);
+
+            // File 2 overwrites 0x2001 (same stage: vertex) and adds 0x2003 without materializing it.
+            CHECK(reg.load_file(p2).empty());
+            CHECK(reg.shader_count() == 3 && reg.interstage_stage_count() == 1);
+            CHECK(reg.materialized_stage_count() == 0);  // 0x2001 cache invalidated!
+            const StageRecord* new_r = reg.by_hash(0x2001);
+            CHECK(new_r && new_r->entry_point == "vs_new");
+            CHECK(new_r->group_layouts.size() == 1 && new_r->group_layouts[0].size() == 1 &&
+                  new_r->group_layouts[0][0].binding == 1 && new_r->group_layouts[0][0].min_binding_size == 64);
+            // Preserves vs_outputs from file 1 on same-stage overwrite!
+            CHECK(new_r->vs_outputs.size() == 1 && new_r->vs_outputs[0].semantic_reg == 2 && new_r->vs_outputs[0].location == 1);
+            CHECK(reg.by_hash(0x2002) && reg.by_hash(0x2002)->entry_point == "cs_keep");
+            CHECK(reg.by_hash(0x2003) && reg.by_hash(0x2003)->entry_point == "fs_added");
+
+            // File 3 overwrites 0x2001 with a different stage ("compute"): clears vs_outputs.
+            CHECK(reg.load_file(p3).empty());
+            CHECK(reg.shader_count() == 3 && reg.interstage_stage_count() == 0);
+            const StageRecord* cs_r = reg.by_hash(0x2001);
+            CHECK(cs_r && cs_r->stage == "compute" && cs_r->entry_point == "cs_override" && cs_r->vs_outputs.empty());
+            CHECK(reg.stats().sidecars_loaded == 3 && reg.stats().manifests_loaded == 3);
+        }
+        std::remove(p1.c_str());
+        std::remove(p2.c_str());
+        std::remove(p3.c_str());
+    }
+
+    // 3. Interstage sidecar merge via `load_file` in both orders (reflect -> interstage AND interstage -> reflect).
+    {
+        const std::string p_refl = pg6_test::scratch_path("test_lazy_merge.reflect.json");
+        const std::string p_inter = pg6_test::scratch_path("test_lazy_merge.interstage.json");
+        const std::string refl_doc = sidecar(3, std::string(kVs) + "," + kFs);
+        const std::string inter_doc = sidecar(
+            3,
+            R"("0xa1":{"stage":"vertex","bindings":[],"vs_outputs":[{"semantic_reg":1,"location":0},{"semantic_reg":2,"location":1}]},)"
+            R"("0xa2":{"stage":"fragment","bindings":[],"ps_inputs":[{"semantic_reg":2,"location":0,"mask":3}]},)"
+            R"("0xbeef":{"stage":"fragment","bindings":[],"ps_inputs":[{"semantic_reg":5,"location":2}]})");
+        CHECK(write_text_file(p_refl, refl_doc));
+        CHECK(write_text_file(p_inter, inter_doc));
+        {
+            ReflectionRegistry eager;
+            CHECK(eager.load(refl_doc).empty());
+            CHECK(eager.load(inter_doc).empty());
+
+            // Forward order: .reflect.json then .interstage.json
+            ReflectionRegistry fwd;
+            CHECK(fwd.load_file(p_refl).empty());
+            CHECK(fwd.load_file(p_inter).empty());
+            CHECK(fwd.shader_count() == 3 && fwd.interstage_stage_count() == 3);
+            CHECK(fwd.materialized_stage_count() == 0);
+            for (uint64_t h : {uint64_t{0xa1}, uint64_t{0xa2}, uint64_t{0xbeef}}) {
+                CHECK(fwd.by_hash(h) && eager.by_hash(h) && stage_record_equal(*fwd.by_hash(h), *eager.by_hash(h)));
+            }
+
+            // Reverse order: .interstage.json then .reflect.json
+            ReflectionRegistry rev;
+            CHECK(rev.load_file(p_inter).empty());
+            CHECK(rev.load_file(p_refl).empty());
+            CHECK(rev.shader_count() == 3 && rev.interstage_stage_count() == 3);
+            CHECK(rev.materialized_stage_count() == 0);
+            for (uint64_t h : {uint64_t{0xa1}, uint64_t{0xa2}, uint64_t{0xbeef}}) {
+                CHECK(rev.by_hash(h) && eager.by_hash(h) && stage_record_equal(*rev.by_hash(h), *eager.by_hash(h)));
+            }
+        }
+        std::remove(p_refl.c_str());
+        std::remove(p_inter.c_str());
+    }
+
+    // 4. Layout manifest fallback and error / atomic rollback handling in `load_file`.
+    {
+        const std::string p_man = pg6_test::scratch_path("test_lazy_manifest.json");
+        const std::string p_bad = pg6_test::scratch_path("test_lazy_bad.reflect.json");
+        CHECK(write_text_file(p_man, kManifest));
+        CHECK(write_text_file(p_bad, sidecar(3, R"("0x1":{"stage":"compute","bindings":[]},"0x0000000000000001":{"stage":"compute","bindings":[]})")));
+        {
+            ReflectionRegistry reg;
+            CHECK(!reg.load_file(pg6_test::scratch_path("nonexistent_reflection_file_12345.json")).empty());
+            CHECK(reg.stats().load_errors == 1 && reg.shader_count() == 0);
+
+            CHECK(reg.load_file(p_man).empty());
+            CHECK(reg.shader_count() == 3 && reg.bind_group_layout_count() == 2 && reg.pipeline_layout_count() == 1);
+            CHECK(reg.stats().manifests_loaded == 1 && reg.stats().sidecars_loaded == 0);
+            CHECK(reg.by_name("vertex:vs_main") == reg.by_hash(0xc1));
+
+            // Failed sidecar load preserves prior manifest records atomically.
+            CHECK(!reg.load_file(p_bad).empty());
+            CHECK(reg.shader_count() == 3 && reg.by_hash(0x1) == nullptr);
+            CHECK(reg.stats().load_errors == 2);
+        }
+        std::remove(p_man.c_str());
+        std::remove(p_bad.c_str());
+    }
+
+    // 5. Multi-chunk sidecar (> 128 KiB, spanning multiple 64 KiB scanner buffers):
+    //    600 stages indexed lazily, only 20 queried -> only 20 materialized, byte-for-byte match with eager.
+    {
+        std::string stages;
+        stages.reserve(200000);
+        constexpr uint64_t kCount = 600;
+        for (uint64_t i = 0; i < kCount; ++i) {
+            if (i) stages += ",";
+            const uint64_t h = 0x100000ull + i;
+            const char* stg = (i % 3 == 0) ? "vertex" : (i % 3 == 1) ? "fragment" : "compute";
+            stages += "\"" + format_hash(h) + "\":{\"stage\":\"" + stg + "\",\"bindings\":["
+                      "{\"group\":0,\"binding\":0,\"kind\":\"uniform\",\"min_binding_size_bytes\":" +
+                      std::to_string(64 + (i % 16) * 16) +
+                      ",\"source\":{\"user_sgpr\":8,\"table_byte_offset\":0}},"
+                      "{\"group\":0,\"binding\":1,\"kind\":\"texture\",\"view_dimension\":\"2d\",\"sample_type\":\"float\","
+                      "\"source\":{\"user_sgpr\":8,\"table_byte_offset\":32}},"
+                      "{\"group\":1,\"binding\":0,\"kind\":\"storage_texture\",\"storage_format\":\"rgba16float\",\"view_dimension\":\"2d\","
+                      "\"source\":{\"user_sgpr\":9,\"table_byte_offset\":0}}]}";
+        }
+        const std::string doc = sidecar(3, stages);
+        CHECK(doc.size() > 131072);  // spans multiple 64 KiB scanner chunks
+        const std::string path = pg6_test::scratch_path("test_lazy_multichunk.reflect.json");
+        CHECK(write_text_file(path, doc));
+        {
+            ReflectionRegistry eager;
+            CHECK(eager.load(doc).empty());
+            ReflectionRegistry lazy;
+            CHECK(lazy.load_file(path).empty());
+            CHECK(lazy.shader_count() == kCount);
+            CHECK(lazy.lazy_file_stage_count() == kCount);
+            CHECK(lazy.materialized_stage_count() == 0);
+
+            for (uint64_t i = 0; i < kCount; i += 30) {
+                const uint64_t h = 0x100000ull + i;
+                const StageRecord* lr = lazy.by_hash(h);
+                const StageRecord* er = eager.by_hash(h);
+                CHECK(lr != nullptr && er != nullptr);
+                if (lr && er) CHECK(stage_record_equal(*lr, *er));
+            }
+            CHECK(lazy.materialized_stage_count() == 20);
+        }
+        std::remove(path.c_str());
+    }
+}
+
+void test_concurrent_lazy_lookups() {
+    constexpr uint64_t kCount = 200;
+    std::string stages;
+    stages.reserve(80000);
+    for (uint64_t i = 0; i < kCount; ++i) {
+        if (i) stages += ",";
+        const uint64_t h = 0x500000ull + i;
+        stages += "\"" + format_hash(h) + "\":{\"stage\":\"compute\",\"entry_point\":\"cs_" + std::to_string(i) +
+                  "\",\"bindings\":[{\"group\":0,\"binding\":0,\"kind\":\"uniform\",\"min_binding_size_bytes\":" +
+                  std::to_string(16 * (i + 1)) + ",\"source\":{\"user_sgpr\":8,\"table_byte_offset\":0}}]}";
+    }
+    const std::string doc = sidecar(3, stages);
+    const std::string path = pg6_test::scratch_path("test_lazy_concurrent.reflect.json");
+    CHECK(write_text_file(path, doc));
+    {
+        ReflectionRegistry lazy;
+        CHECK(lazy.load_file(path).empty());
+        CHECK(lazy.materialized_stage_count() == 0);
+
+        ReflectionRegistry compact;
+        CHECK(compact.load(doc).empty());
+        CHECK(compact.materialized_stage_count() == 0);
+
+        constexpr int kThreads = 8;
+        std::vector<std::vector<const StageRecord*>> lazy_ptrs(kThreads, std::vector<const StageRecord*>(kCount, nullptr));
+        std::vector<std::vector<const StageRecord*>> compact_ptrs(kThreads, std::vector<const StageRecord*>(kCount, nullptr));
+        std::atomic<int> bad_fields{0};
+
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t]() {
+                for (uint64_t step = 0; step < kCount; ++step) {
+                    const uint64_t i = (step * 17 + static_cast<uint64_t>(t) * 13) % kCount;
+                    const uint64_t h = 0x500000ull + i;
+                    const StageRecord* lr = lazy.lookup_hash(h);
+                    const StageRecord* cr = compact.lookup_hash(h);
+                    lazy_ptrs[t][i] = lr;
+                    compact_ptrs[t][i] = cr;
+                    if (!lr || !cr || !stage_record_equal(*lr, *cr) ||
+                        lr->group_layouts.size() != 1 || lr->group_layouts[0].size() != 1 ||
+                        lr->group_layouts[0][0].min_binding_size != 16 * (i + 1)) {
+                        bad_fields.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                if (lazy.lookup_hash(0x99999999ull) != nullptr) bad_fields.fetch_add(1, std::memory_order_relaxed);
+                if (compact.lookup_hash(0x99999999ull) != nullptr) bad_fields.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+        for (auto& th : threads) th.join();
+
+        CHECK(bad_fields.load() == 0);
+        CHECK(lazy.materialized_stage_count() == kCount);
+        CHECK(compact.materialized_stage_count() == kCount);
+        CHECK(lazy.stats().lookup_hits == kThreads * kCount);
+        CHECK(lazy.stats().lookup_misses == kThreads);
+        CHECK(compact.stats().lookup_hits == kThreads * kCount);
+        CHECK(compact.stats().lookup_misses == kThreads);
+        // Every thread observed the exact same pointer for each hash (pointer stability).
+        for (uint64_t i = 0; i < kCount; ++i) {
+            for (int t = 1; t < kThreads; ++t) {
+                CHECK(lazy_ptrs[t][i] == lazy_ptrs[0][i]);
+                CHECK(compact_ptrs[t][i] == compact_ptrs[0][i]);
+            }
+        }
+    }
+    std::remove(path.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -1065,6 +1428,9 @@ int main() {
     test_remap_wgsl_fragment_input_locations();
     test_cbv_index_offset_validation();
     test_streaming_sidecar_parser();
+    test_compact_layout_entry_and_storage_format();
+    test_lazy_file_sidecar_indexing();
+    test_concurrent_lazy_lookups();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
