@@ -4022,6 +4022,13 @@ struct NativeExecutor::Impl {
     size_t reorder_dummy_count = SIZE_MAX;
     std::vector<RwAccess> reorder_scratch;
     int reorder_swapchain = 0;  // the swapchain's identity in access sets
+    // Why a set binding / draw / dispatch was unknown (stats "reorder_unknown"), per occurrence.
+    enum ReorderUnknown : size_t { kRuInvalid, kRuNoDesc, kRuNoGroup, kRuViewUntraced, kRuTwinTexMissing, kRuNoInfo,
+                                   kRuEntryView, kRuV1Group, kRuIndirectMissing, kRuCount };
+    static constexpr const char* kReorderUnknownNames[kRuCount] = {
+        "invalid_group", "no_descriptor", "no_created_group", "view_untraced", "twin_texture_missing",
+        "no_group_info", "entry_view_untraced", "v1_group", "indirect_buffer_missing"};
+    std::array<uint64_t, kRuCount> reorder_unknown{};
 
     template <typename F>
     void reorder_each(F f) {
@@ -4101,6 +4108,7 @@ struct NativeExecutor::Impl {
     ReorderBind reorder_resolve(const SetBindGroup2Cmd& c) {
         ReorderBind r;
         if (c.invalid || !c.desc || !c.bind_group) {
+            ++reorder_unknown[c.invalid ? kRuInvalid : !c.desc ? kRuNoDesc : kRuNoGroup];
             r.known = false;
             return r;
         }
@@ -4123,6 +4131,7 @@ struct NativeExecutor::Impl {
             } else if (h.view) {
                 auto it = view_meta.find(h.view.Get());
                 if (it == view_meta.end() || !it->second.tex) {
+                    ++reorder_unknown[kRuViewUntraced];
                     r.known = false;
                     continue;
                 }
@@ -4134,12 +4143,19 @@ struct NativeExecutor::Impl {
         }
         for (uint32_t id : d.twin_texs) {
             auto it = textures.find(id);
-            if (it == textures.end() || !it->second.texture) r.known = false;
-            else r.acc.push_back(reorder_texture(it->second.texture.Get(), 0, UINT32_MAX, 0, UINT32_MAX, 3, false, false));
+            if (it == textures.end() || !it->second.texture) {
+                ++reorder_unknown[kRuTwinTexMissing];
+                r.known = false;
+            } else {
+                r.acc.push_back(reorder_texture(it->second.texture.Get(), 0, UINT32_MAX, 0, UINT32_MAX, 3, false, false));
+            }
         }
         auto bit = bg_infos.find(c.bind_group.Get());
         if (bit == bg_infos.end() || !bit->second) {
-            if (!r.acc.empty()) r.known = false;  // the created group's entries cannot be checked
+            if (!r.acc.empty()) {  // the created group's entries cannot be checked
+                ++reorder_unknown[kRuNoInfo];
+                r.known = false;
+            }
             return r;
         }
         const BgInfo& info = *bit->second;
@@ -4156,7 +4172,10 @@ struct NativeExecutor::Impl {
             auto it = view_meta.find(e.textureView.Get());
             if (it != view_meta.end() && it->second.tex) continue;  // a real view: in the descriptor or `texs`
             if (reorder_dummy_views.count(e.textureView.Get())) continue;
-            if (d.twin_texs.empty()) r.known = false;
+            if (d.twin_texs.empty()) {
+                ++reorder_unknown[kRuEntryView];
+                r.known = false;
+            }
         }
         for (const BgTexInfo& t : info.texs)
             r.acc.push_back(reorder_texture(t.meta.tex.Get(), t.meta.base_mip, t.meta.mip_count, t.meta.base_layer,
@@ -4179,7 +4198,10 @@ struct NativeExecutor::Impl {
         }
         if (indirect) {
             if (auto a = reorder_buffer_id(indirect->first, indirect->second)) reorder_scratch.push_back(*a);
-            else known = false;
+            else {
+                ++reorder_unknown[kRuIndirectMissing];
+                known = false;
+            }
         }
         return known;
     }
@@ -4255,6 +4277,7 @@ struct NativeExecutor::Impl {
         } else if (const auto* b1 = std::get_if<SetBindGroup1Cmd>(&c)) {
             if (b1->group >= 32) return;
             if (reorder_binds.size() <= b1->group) reorder_binds.resize(b1->group + 1);
+            ++reorder_unknown[kRuV1Group];
             reorder_binds[b1->group] = ReorderBind{{}, false};
         } else if (const auto* vb = std::get_if<SetVertexBufferCmd>(&c)) {
             if (vb->slot < reorder_vbs.size()) reorder_vbs[vb->slot] = reorder_buffer_id(vb->id, vb->offset);
@@ -14468,7 +14491,11 @@ std::string NativeExecutor::stats_json() const {
                  ", \"ignore_hazards\": " + (m.ignore_hazards() ? "1" : "0") + ", \"total\": " + rs(m.total()) +
                  ", \"heavy\": " + rs(m.heavy()) + "}";
         }
-        j += "], ";
+        j += "], \"reorder_unknown\": {";
+        for (size_t i = 0; i < Impl::kRuCount; ++i)
+            j += (i ? ", \"" : "\"") + std::string(Impl::kReorderUnknownNames[i]) + "\": " +
+                 std::to_string(impl_->reorder_unknown[i]);
+        j += "}, ";
     }
     j += "\"pass_cmd_ns\": {";
     for (size_t i = 0, n = 0; i < kPassCmdKinds; ++i) {
