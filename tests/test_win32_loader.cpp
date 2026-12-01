@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -404,6 +405,43 @@ void test_heap_stress() {
         errors.fetch_add(1);
     };
 
+    // A mismatch is described where it happens (first few only): host_ptr null (arena says the
+    // pages are not accessible) vs. wrong bytes, the first bad byte and what it holds (0: pages
+    // read as fresh / decommitted; another odd value: another block's tag, i.e. an overlap), and a
+    // re-read right after (same result: the bytes are really wrong; clean: a transient view).
+    struct Mismatch {
+        int site, tid, op;
+        bool private_heap, moved, null_ptr, null_ptr_again, recheck_clean;
+        uint64_t addr, old_addr, size, old_size, heap_size, heap_size_again, bad_off, bad_bytes, lazy_faults;
+        uint8_t want, got;
+    };
+    std::mutex mismatch_mutex;
+    std::vector<Mismatch> mismatches;
+    auto describe = [&](Mismatch m, Handle heap, uint64_t check_len) {
+        const uint8_t* p = check_len != 0 ? host(m.addr, check_len) : nullptr;
+        m.null_ptr = check_len != 0 && p == nullptr;
+        m.bad_off = ~uint64_t{0};
+        m.bad_bytes = 0;
+        for (uint64_t i = 0; p != nullptr && i < check_len; ++i) {
+            if (p[i] != m.want) {
+                if (m.bad_bytes++ == 0) {
+                    m.bad_off = i;
+                    m.got = p[i];
+                }
+            }
+        }
+        std::this_thread::yield();
+        m.heap_size_again = HeapSize(heap, 0, m.addr);
+        const uint8_t* p2 = check_len != 0 ? host(m.addr, check_len) : nullptr;
+        m.null_ptr_again = check_len != 0 && p2 == nullptr;
+        m.recheck_clean = p2 != nullptr && all_equal(m.addr, check_len, m.want);
+        m.lazy_faults = lazy_commit_faults();
+        std::lock_guard<std::mutex> lock(mismatch_mutex);
+        if (mismatches.size() < 4) {
+            mismatches.push_back(m);
+        }
+    };
+
     auto worker = [&](int tid) {
         struct Live {
             Handle heap;
@@ -414,13 +452,18 @@ void test_heap_stress() {
         std::vector<Live> live;
         XorShift rng{0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(tid + 1) * 0x1000193ULL)};
 
+        int op = 0;
         auto verify = [&](const Live& b) {
-            if (HeapSize(b.heap, 0, b.addr) != b.size || !all_equal(b.addr, b.size, b.tag)) {
+            const uint64_t heap_size = HeapSize(b.heap, 0, b.addr);
+            if (heap_size != b.size || !all_equal(b.addr, b.size, b.tag)) {
                 bad(0);
+                describe(Mismatch{0, tid, op, b.heap == shared_private, false, false, false, false, b.addr, b.addr,
+                                  b.size, b.size, heap_size, 0, 0, 0, 0, b.tag, 0},
+                         b.heap, std::min(b.size, heap_size));
             }
         };
 
-        for (int op = 0; op < kOps; ++op) {
+        for (; op < kOps; ++op) {
             const uint64_t r = rng.next();
             const int kind = static_cast<int>(r % 10);
             if (live.empty() || kind < 5) {
@@ -452,6 +495,9 @@ void test_heap_stress() {
                 }
                 if (!all_equal(q, std::min(b.size, new_size), b.tag)) {
                     bad(4);
+                    describe(Mismatch{4, tid, op, b.heap == shared_private, q != b.addr, false, false, false, q, b.addr,
+                                      new_size, b.size, HeapSize(b.heap, 0, q), 0, 0, 0, 0, b.tag, 0},
+                             b.heap, std::min(b.size, new_size));
                 }
                 fill(q, new_size, b.tag);
                 b.addr = q;
@@ -487,6 +533,24 @@ void test_heap_stress() {
             if (by_site[i].load() != 0) {
                 std::printf("heap stress: %d x %s\n", by_site[i].load(), kSites[i]);
             }
+        }
+        for (const Mismatch& m : mismatches) {
+            std::printf("heap stress: site %d tid %d op %d %s heap addr 0x%llx (64K off 0x%llx) size %llu HeapSize %llu/%llu",
+                        m.site, m.tid, m.op, m.private_heap ? "private" : "process",
+                        static_cast<unsigned long long>(m.addr), static_cast<unsigned long long>(m.addr & 0xFFFF),
+                        static_cast<unsigned long long>(m.size), static_cast<unsigned long long>(m.heap_size),
+                        static_cast<unsigned long long>(m.heap_size_again));
+            if (m.site == 4) {
+                std::printf(" realloc %s from 0x%llx old size %llu", m.moved ? "moved" : "in place",
+                            static_cast<unsigned long long>(m.old_addr), static_cast<unsigned long long>(m.old_size));
+            }
+            std::printf(" | host_ptr %s/%s, %llu bad bytes, first at +0x%llx (page off 0x%llx) want 0x%02x got 0x%02x,"
+                        " re-read %s, lazy faults %llu\n",
+                        m.null_ptr ? "NULL" : "ok", m.null_ptr_again ? "NULL" : "ok",
+                        static_cast<unsigned long long>(m.bad_bytes), static_cast<unsigned long long>(m.bad_off),
+                        static_cast<unsigned long long>((m.addr + m.bad_off) & 0xFFF), m.want, m.got,
+                        m.recheck_clean ? "clean (transient)" : "still bad",
+                        static_cast<unsigned long long>(m.lazy_faults));
         }
     }
     CHECK(errors.load() == 0);
