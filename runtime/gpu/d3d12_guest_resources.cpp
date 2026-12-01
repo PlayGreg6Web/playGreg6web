@@ -2522,6 +2522,13 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
     // G70 (#691): emit deferred DestroyResource packets from the previous frame once Present has
     // advanced (strictly after that frame's Present and before any draw in the new frame).
     bridge_->advance_present_frame(presents(), encoder);
+    // #2419 / #663: once per Present, reclaim cold dedicated storage-relocation homes when live
+    // dedicated bytes exceed the soft budget (zero-alloc O(1) no-op when under budget).
+    const uint64_t cur_present = present_epoch();
+    if (cur_present > storage_reclaim_last_present_) {
+        storage_reclaim_last_present_ = cur_present;
+        reclaim_cold_storage_homes(cur_present, encoder);
+    }
     // O36: one pass over the translated window's write marks for the buffers and the relocated
     // ranges below. A relocated range in the window whose slots are unmarked has not been written
     // since its bytes were last read (the same protocol as the buffers: marks taken before the
@@ -3886,6 +3893,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     CommandEncoder released;               // their destroys
     const auto erase_entry = [&](std::map<RelocatedStorageKey, RelocatedStorage>::iterator it) {
         storage_relocation_lru_.erase(&it->second.lru_node);
+        storage_dedicated_bytes_.store(storage_relocation_lru_.dedicated_bytes(), std::memory_order_relaxed);
         storage_relocation_bytes_ -= std::min(storage_relocation_bytes_, it->second.slot_capacity);
         if (!it->second.dedicated) {
             const uint32_t chunk = it->second.buffer_id;
@@ -4021,6 +4029,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
     storage_unprimed_.insert(&placed->second);  // new: compared at the next flush
     storage_slot_tracker_.note_new(&placed->second);
     storage_relocation_lru_.push_back(&placed->second.lru_node, &placed->second, present, target_cap, dedicated);
+    storage_dedicated_bytes_.store(storage_relocation_lru_.dedicated_bytes(), std::memory_order_relaxed);
     storage_relocation_bytes_ += target_cap;
     if (!dedicated) {
         ++storage_relocation_chunk_live_[target_buf];
@@ -4080,12 +4089,83 @@ uint64_t Device::relocated_storage_bytes() const {
     return storage_relocation_bytes_;
 }
 
+uint64_t Device::relocated_storage_dedicated_bytes() const {
+    std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
+    return storage_relocation_lru_.dedicated_bytes();
+}
+
+size_t Device::reclaim_cold_storage_homes(uint64_t cur_present, CommandEncoder& out) {
+    if (cur_present < kStorageColdIdlePresents ||
+        storage_dedicated_bytes_.load(std::memory_order_relaxed) <= kStorageColdSoftBudgetBytes) {
+        return 0;
+    }
+
+    bridge_->advance_present_frame(presents(), out);
+
+    std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
+    if (storage_relocation_lru_.dedicated_bytes() <= kStorageColdSoftBudgetBytes) {
+        storage_dedicated_bytes_.store(storage_relocation_lru_.dedicated_bytes(), std::memory_order_relaxed);
+        return 0;
+    }
+
+    std::array<StorageLru::Node*, kStorageColdMaxVictimsPerPresent> victims{};
+    const size_t victim_count = storage_relocation_lru_.select_cold_dedicated(
+        cur_present, kStorageColdIdlePresents, kStorageColdSoftBudgetBytes, kStorageColdTargetBudgetBytes,
+        victims.data(), victims.size(),
+        [this](const StorageLru::Node& n) {
+            const uint32_t id = n.entry->buffer_id;
+            return !bridge_->is_resource_used_in_frame(id) && !bridge_->is_resource_recorded(id);
+        });
+    if (victim_count == 0) {
+        return 0;
+    }
+
+    std::array<uint32_t, kStorageColdMaxVictimsPerPresent> victim_ids{};
+    size_t erased_count = 0;
+    for (size_t i = 0; i < victim_count; ++i) {
+        RelocatedStorage* entry = victims[i]->entry;
+        const auto it = storage_relocations_.find(RelocatedStorageKey{entry->va, entry->size, entry->dedicated});
+        if (it == storage_relocations_.end() || !it->second.dedicated) {
+            continue;
+        }
+        const uint32_t old_id = it->second.buffer_id;
+        victim_ids[erased_count++] = old_id;
+        storage_relocation_lru_.erase(&it->second.lru_node);
+        storage_relocation_bytes_ -= std::min(storage_relocation_bytes_, it->second.slot_capacity);
+        storage_home_index_.erase(storage_home_key(old_id, it->second.offset));
+        storage_page_index_.remove(&it->second);
+        crosscheck_storage_.erase(&it->second);
+        storage_unprimed_.erase(&it->second);
+        storage_slot_tracker_.erase(&it->second);
+        storage_relocations_.erase(it);
+        relocation_evictions_.fetch_add(1, std::memory_order_relaxed);
+    }
+    storage_dedicated_bytes_.store(storage_relocation_lru_.dedicated_bytes(), std::memory_order_relaxed);
+    if (erased_count == 0) {
+        return 0;
+    }
+
+    const std::span<const uint32_t> ids(victim_ids.data(), erased_count);
+    storage_relocation_buffers_.erase(
+        std::remove_if(storage_relocation_buffers_.begin(), storage_relocation_buffers_.end(),
+                       [ids](uint32_t id) { return std::find(ids.begin(), ids.end(), id) != ids.end(); }),
+        storage_relocation_buffers_.end());
+    {
+        std::lock_guard<std::mutex> id_lock(storage_home_ids_mutex_);
+        for (const uint32_t id : ids) {
+            storage_home_ids_.erase(id);
+        }
+    }
+    bridge_->unregister_resources(ids);
+    for (const uint32_t id : ids) {
+        bridge_->destroy_or_defer_resource(id, out);
+    }
+    return erased_count;
+}
+
 size_t Device::relocated_storage_chunk_count() const {
     std::lock_guard<std::mutex> lock(storage_relocation_mutex_);
-    size_t dedicated = 0;
-    for (const auto& [key, r] : storage_relocations_) {
-        dedicated += r.dedicated ? 1 : 0;
-    }
+    const size_t dedicated = storage_relocation_lru_.dedicated_size();
     return storage_relocation_buffers_.size() >= dedicated ? storage_relocation_buffers_.size() - dedicated : 0;
 }
 

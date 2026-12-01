@@ -1006,7 +1006,18 @@ public:
     static constexpr uint64_t kStorageRelocationHardBytes = uint64_t{1} << 30;
     // Settled homes a miss looks at for reuse, oldest first, before the least recently used one is dropped.
     static constexpr size_t kStorageReuseScan = 1024;
+    // Idle reclamation policy for cold dedicated storage-relocation homes (#2419, #663): when live
+    // dedicated storage homes exceed kStorageColdSoftBudgetBytes, evict oldest homes idle for at
+    // least kStorageColdIdlePresents (and not referenced in the current frame or an unexecuted
+    // command list) down to kStorageColdTargetBudgetBytes, capped at kStorageColdMaxVictimsPerPresent
+    // per Present so frame times stay smooth. Lossless: canonical bytes remain in guest memory.
+    static constexpr uint64_t kStorageColdSoftBudgetBytes = uint64_t{128u} << 20;
+    static constexpr uint64_t kStorageColdTargetBudgetBytes = uint64_t{96u} << 20;
+    static constexpr uint64_t kStorageColdIdlePresents = 60;
+    static constexpr size_t kStorageColdMaxVictimsPerPresent = 16;
     uint64_t relocated_storage_bytes() const;
+    uint64_t relocated_storage_dedicated_bytes() const;
+    size_t reclaim_cold_storage_homes(uint64_t cur_present, CommandEncoder& out);
     // Shared (non-dedicated) 4 MiB chunks allocated for small storage relocations (test hook, #2093).
     size_t relocated_storage_chunk_count() const;
     // #663: true for a buffer that holds storage relocation homes (BridgeOptions::relocation_home).
@@ -1407,6 +1418,8 @@ private:
     // A bind of `r` (under storage_relocation_mutex_): its node goes to the back with this present.
     void touch_storage_lru(RelocatedStorage& r, uint64_t present);
     uint64_t storage_relocation_bytes_ = 0;
+    // Mirror of storage_relocation_lru_.dedicated_bytes() for lock-free fast-path budget checks.
+    std::atomic<uint64_t> storage_dedicated_bytes_{0};
     // G66 (#691): uniform / storage relocation homes handed to another range (BridgeOptions::relocation_epoch).
     std::atomic<uint64_t> relocation_evictions_{0};
     struct RelocatedIa {
@@ -1475,6 +1488,7 @@ private:
     // Under flush_mutex_: the flush take's position, the flush sequence and whether the index is in use.
     os::WriteCursor flush_cursor_{};
     uint64_t flush_seq_ = 0;
+    uint64_t storage_reclaim_last_present_ = 0;
     bool page_index_live_ = false;
     bool window_index_live_ = false;
     uint64_t window_index_alias_gen_ = 0;

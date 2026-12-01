@@ -15,6 +15,9 @@
 //   bucket above need's bucket is large enough, so its front is its oldest candidate; need's own bucket
 //   is walked from the front until a large enough node or a node past the best one so far.
 // The answer is the oldest candidate if it is before both the boundary and the first unsettled node.
+// Dedicated homes are also linked in their own oldest-first intrusive list (`dedicated_front()` /
+// `dedicated_bytes()`) so idle cold-home reclamation (`select_cold_dedicated()`, #2419 / #663) runs
+// in O(k) without scanning shared-chunk nodes.
 // Nodes are owned by the caller (embedded in its entries) and linked in place: no allocation per bind.
 // Not thread-safe: the owner locks.
 #pragma once
@@ -47,6 +50,8 @@ public:
         Node* next_ = nullptr;
         Node* bprev_ = nullptr;  // capacity bucket
         Node* bnext_ = nullptr;
+        Node* dprev_ = nullptr;  // dedicated-only order (when dedicated == true)
+        Node* dnext_ = nullptr;
         Node* gprev_ = nullptr;  // present group
         Node* gnext_ = nullptr;
         PresentGroup* group_ = nullptr;
@@ -64,6 +69,10 @@ public:
     size_t size() const noexcept { return size_; }
     Node* front() const noexcept { return head_; }
     static Node* next(const Node* n) noexcept { return n->next_; }
+    Node* dedicated_front() const noexcept { return dedicated_head_; }
+    static Node* dedicated_next(const Node* n) noexcept { return n->dnext_; }
+    size_t dedicated_size() const noexcept { return dedicated_size_; }
+    uint64_t dedicated_bytes() const noexcept { return dedicated_bytes_; }
 
     // Links `n` (not linked) at the back as bound at `present`.
     void push_back(Node* n, Entry* entry, uint64_t present, uint64_t slot_capacity, bool dedicated) {
@@ -106,6 +115,14 @@ public:
             bl.tail->bnext_ = n;
             bl.tail = n;
         }
+        if (n->dedicated && n->dnext_ != nullptr) {
+            (n->dprev_ != nullptr ? n->dprev_->dnext_ : dedicated_head_) = n->dnext_;
+            n->dnext_->dprev_ = n->dprev_;
+            n->dprev_ = dedicated_tail_;
+            n->dnext_ = nullptr;
+            dedicated_tail_->dnext_ = n;
+            dedicated_tail_ = n;
+        }
 
         // Same-present bind (the common per-frame case): keep `n` in its existing PresentGroup
         // without erasing/re-allocating a std::map node.
@@ -143,10 +160,49 @@ public:
     // Forgets every node (their memory is the caller's).
     void clear() noexcept {
         head_ = tail_ = boundary_ = nullptr;
+        dedicated_head_ = dedicated_tail_ = nullptr;
         size_ = 0;
+        dedicated_size_ = 0;
+        dedicated_bytes_ = 0;
         groups_.clear();
         buckets_ = {};
         nonempty_ = {};
+    }
+
+    // Selects up to `max_victims` oldest cold dedicated nodes when live dedicated bytes exceed
+    // `soft_budget_bytes`, stopping once remaining dedicated bytes <= `target_budget_bytes`, at the
+    // first warm dedicated node (not idle for at least `cold_presents` presents), or after scanning
+    // at most `max_scan` nodes (defaults to 4 * max_victims when 0). `can_evict(const Node&)` filters
+    // out nodes still referenced by the current frame or an unexecuted command list. Writes selected
+    // nodes into `out[0..returned)` (caller-owned buffer: zero allocations) without unlinking them.
+    template <class CanEvict>
+    size_t select_cold_dedicated(uint64_t cur_present, uint64_t cold_presents, uint64_t soft_budget_bytes,
+                                 uint64_t target_budget_bytes, Node** out, size_t max_victims,
+                                 CanEvict&& can_evict, size_t max_scan = 0) const {
+        if (dedicated_bytes_ <= soft_budget_bytes || max_victims == 0 || out == nullptr ||
+            cur_present < cold_presents) {
+            return 0;
+        }
+        const uint64_t cold_cutoff = cur_present - cold_presents;
+        const uint64_t target = std::min(target_budget_bytes, soft_budget_bytes);
+        const size_t kMaxSize = std::numeric_limits<size_t>::max();
+        const size_t scan_limit = max_scan != 0 ? max_scan : (max_victims <= kMaxSize / 4 ? max_victims * 4 : kMaxSize);
+        uint64_t projected_bytes = dedicated_bytes_;
+        size_t count = 0;
+        size_t scanned = 0;
+        for (Node* n = dedicated_head_;
+             n != nullptr && count < max_victims && scanned < scan_limit && projected_bytes > target;
+             n = n->dnext_, ++scanned) {
+            if (n->last_used_present > cold_cutoff) {
+                break;
+            }
+            if (!can_evict(*n)) {
+                continue;
+            }
+            out[count++] = n;
+            projected_bytes -= std::min(projected_bytes, n->slot_capacity);
+        }
+        return count;
     }
 
     // The reference walk (see the file comment). *steps = nodes looked at.
@@ -257,6 +313,17 @@ private:
         bl.tail = n;
         nonempty_[kind][b / 64] |= uint64_t{1} << (b % 64);
 
+        if (n->dedicated) {
+            n->dnext_ = nullptr;
+            n->dprev_ = dedicated_tail_;
+            (dedicated_tail_ != nullptr ? dedicated_tail_->dnext_ : dedicated_head_) = n;
+            dedicated_tail_ = n;
+            ++dedicated_size_;
+            dedicated_bytes_ += n->slot_capacity;
+        } else {
+            n->dprev_ = n->dnext_ = nullptr;
+        }
+
         // Presents only grow, so the group is nearly always the last one.
         auto g = groups_.empty() || groups_.rbegin()->first != present ? groups_.try_emplace(present).first
                                                                        : std::prev(groups_.end());
@@ -287,6 +354,14 @@ private:
             nonempty_[kind][b / 64] &= ~(uint64_t{1} << (b % 64));
         }
 
+        if (n->dedicated) {
+            (n->dprev_ != nullptr ? n->dprev_->dnext_ : dedicated_head_) = n->dnext_;
+            (n->dnext_ != nullptr ? n->dnext_->dprev_ : dedicated_tail_) = n->dprev_;
+            n->dprev_ = n->dnext_ = nullptr;
+            --dedicated_size_;
+            dedicated_bytes_ -= std::min(dedicated_bytes_, n->slot_capacity);
+        }
+
         typename Node::PresentGroup& pg = *n->group_;
         (n->gprev_ != nullptr ? n->gprev_->gnext_ : pg.head) = n->gnext_;
         (n->gnext_ != nullptr ? n->gnext_->gprev_ : pg.tail) = n->gprev_;
@@ -301,7 +376,11 @@ private:
     Node* head_ = nullptr;
     Node* tail_ = nullptr;
     Node* boundary_ = nullptr;  // node at rank window_, or null while size_ <= window_
+    Node* dedicated_head_ = nullptr;
+    Node* dedicated_tail_ = nullptr;
     size_t size_ = 0;
+    size_t dedicated_size_ = 0;
+    uint64_t dedicated_bytes_ = 0;
     uint64_t seq_ = 0;
     std::map<uint64_t, typename Node::PresentGroup> groups_;  // present -> its nodes, oldest first
     std::array<std::array<List, kBuckets>, 2> buckets_{};     // [dedicated][capacity bucket]
