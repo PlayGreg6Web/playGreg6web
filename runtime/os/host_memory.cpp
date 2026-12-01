@@ -3,8 +3,10 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <string_view>
 
 #include "os/process_memory.h"
+#include "os/win32_sync.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -62,10 +64,14 @@ void set_host_memory_arena_range(uint64_t lo, uint64_t hi) {
 
 bool thread_stack_summary(ThreadStackSummary* out) {
 #if defined(_WIN64)
+    if (out == nullptr) return false;
     using QueryThread = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
     static const QueryThread query = reinterpret_cast<QueryThread>(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll"), "NtQueryInformationThread")));
     if (query == nullptr) return false;
+    using GetThreadDescFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
+    static const GetThreadDescFn get_thread_desc = reinterpret_cast<GetThreadDescFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32"), "GetThreadDescription")));
     const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap == INVALID_HANDLE_VALUE) return false;
     // THREAD_BASIC_INFORMATION: ExitStatus, TebBaseAddress, ClientId, AffinityMask, Priority, BasePriority.
@@ -77,21 +83,29 @@ bool thread_stack_summary(ThreadStackSummary* out) {
         LONG priority, base_priority;
     };
     constexpr uintptr_t kStackBase = 0x08, kStackLimit = 0x10, kDeallocationStack = 0x1478;  // x64 TEB
+    constexpr ULONG kThreadQuerySetWin32StartAddress = 9;
+    constexpr uint32_t kModuleTableCap = 32;
     const DWORD pid = GetCurrentProcessId();
+    const HANDLE self = GetCurrentProcess();
+    const HMODULE main_exe_mod = GetModuleHandleW(nullptr);
     ThreadStackSummary s;
+    ThreadModuleCount modules[kModuleTableCap] = {};
+    uint32_t module_count = 0;
     THREADENTRY32 te{};
     te.dwSize = sizeof(te);
     for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
         if (te.th32OwnerProcessID != pid) continue;
         ++s.threads;
-        const HANDLE th = OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+        HANDLE th = OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+        if (th == nullptr) {
+            th = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+        }
         if (th == nullptr) continue;
         ThreadBasic tbi{};
         uint64_t base = 0, limit = 0, dealloc = 0;
         SIZE_T got = 0;
         if (query(th, 0, &tbi, sizeof(tbi), nullptr) >= 0 && tbi.teb != nullptr) {
             const auto teb = reinterpret_cast<uintptr_t>(tbi.teb);
-            const HANDLE self = GetCurrentProcess();
             if (ReadProcessMemory(self, reinterpret_cast<void*>(teb + kStackBase), &base, 8, &got) &&
                 ReadProcessMemory(self, reinterpret_cast<void*>(teb + kStackLimit), &limit, 8, &got) &&
                 ReadProcessMemory(self, reinterpret_cast<void*>(teb + kDeallocationStack), &dealloc, 8, &got) &&
@@ -104,9 +118,72 @@ bool thread_stack_summary(ThreadStackSummary* out) {
                 if (reserve > s.largest_reserved) s.largest_reserved = reserve;
             }
         }
+        char desc_buf[64] = {};
+        if (get_thread_desc != nullptr) {
+            PWSTR wdesc = nullptr;
+            if (SUCCEEDED(get_thread_desc(th, &wdesc)) && wdesc != nullptr) {
+                size_t di = 0;
+                for (const wchar_t* p = wdesc; *p != L'\0' && di + 1 < sizeof(desc_buf); ++p) {
+                    const unsigned int ch = static_cast<unsigned int>(*p);
+                    desc_buf[di++] = (ch >= 0x20u && ch < 0x7Fu) ? static_cast<char>(ch) : '?';
+                }
+                desc_buf[di] = '\0';
+                LocalFree(wdesc);
+            }
+        }
+        PVOID start_addr = nullptr;
+        HMODULE start_mod = nullptr;
+        char mod_name[sizeof(ThreadModuleCount::name)] = {};
+        if (query(th, kThreadQuerySetWin32StartAddress, &start_addr, sizeof(start_addr), nullptr) >= 0 &&
+            start_addr != nullptr &&
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(start_addr), &start_mod) &&
+            start_mod != nullptr) {
+            wchar_t path_buf[512] = {};
+            const DWORD path_len = GetModuleFileNameW(start_mod, path_buf, 511);
+            if (path_len > 0) {
+                path_buf[path_len < 512 ? path_len : 511] = L'\0';
+                const wchar_t* base_name = path_buf;
+                for (const wchar_t* p = path_buf; *p != L'\0'; ++p) {
+                    if (*p == L'\\' || *p == L'/') base_name = p + 1;
+                }
+                size_t mi = 0;
+                for (const wchar_t* p = base_name; *p != L'\0' && mi + 1 < sizeof(mod_name); ++p) {
+                    const unsigned int ch = static_cast<unsigned int>(*p);
+                    const char ascii = (ch >= 0x20u && ch < 0x7Fu) ? static_cast<char>(ch) : '?';
+                    mod_name[mi++] = detail::ascii_tolower(ascii);
+                }
+                mod_name[mi] = '\0';
+            }
+            record_thread_module(modules, module_count, kModuleTableCap, mod_name);
+            const bool is_exe_or_crt = (start_mod == main_exe_mod) ||
+                                       is_crt_thread_trampoline_module(mod_name) ||
+                                       is_pg6_thread_name(desc_buf);
+            if (is_exe_or_crt) {
+                ++s.exe_threads;
+                if (is_native_only_thread_name(desc_buf)) {
+                    ++s.native_only_threads;
+                }
+            } else {
+                ++s.external_dll_threads;
+            }
+        } else if (is_pg6_thread_name(desc_buf)) {
+            ++s.exe_threads;
+            if (is_native_only_thread_name(desc_buf)) {
+                ++s.native_only_threads;
+            }
+        }
         CloseHandle(th);
     }
     CloseHandle(snap);
+    finalize_top_thread_modules(modules, module_count, s);
+    const uint32_t spawned_guest = win32::live_guest_thread_count();
+    const bool in_guest_boot =
+        g_arena_hi.load(std::memory_order_relaxed) > g_arena_lo.load(std::memory_order_relaxed);
+    s.guest_threads = (in_guest_boot ? 1u : 0u) + spawned_guest;
+    s.wasm_equivalent_threads = compute_wasm_equivalent_threads(
+        s.threads, s.exe_threads, s.native_only_threads, s.guest_threads);
     s.valid = true;
     *out = s;
     return true;

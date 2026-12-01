@@ -596,6 +596,36 @@ _SCOPE_KEYS = ("usage_scope_splits", "usage_buffer_snapshots", "usage_texture_sn
 _SCOPE_SKIP_KEYS = ("skip_usage_rw_buffer", "skip_usage_rw_texture", "skip_usage_alias_buffer", "skip_usage_alias_texture")
 
 
+def _host_threads_line(tag: str, th: dict[str, Any]) -> str | None:
+    if not th:
+        return None
+    total = _first_num(th.get("count"))
+    wasm_eq = _first_num(th.get("wasm_equivalent"))
+    if total is None and wasm_eq is None:
+        return None
+    parts: list[str] = []
+    if wasm_eq is not None:
+        detail: list[str] = []
+        for k in ("guest", "exe", "native_only", "external_dll"):
+            v = _first_num(th.get(k))
+            if v is not None:
+                detail.append(f"{k} {_i(v)}")
+        if total is not None:
+            detail.append(f"total {_i(total)}")
+        parts.append(f"wasm_eq {_i(wasm_eq)}" + (f" ({', '.join(detail)})" if detail else ""))
+    elif total is not None:
+        parts.append(f"total {_i(total)}")
+    by_mod = _d(th.get("by_module"))
+    if by_mod:
+        ranked = sorted(
+            ((str(k), int(_n(v))) for k, v in by_mod.items() if _is_num(v) and _n(v) > 0),
+            key=lambda kv: (-kv[1], kv[0]),
+        )[:5]
+        if ranked:
+            parts.append("top modules: " + ", ".join(f"{name}={cnt}" for name, cnt in ranked))
+    return f"host threads {tag}: " + "; ".join(parts)
+
+
 def summarize(report: dict[str, Any], syms: "gs.PeSymbols | None" = None, hard_stops: str | None = None) -> str:
     L: list[str] = []
     L += _identity(report)
@@ -744,6 +774,9 @@ def summarize(report: dict[str, Any], syms: "gs.PeSymbols | None" = None, hard_s
                      f"{_bytes(bd.get('remaining_unattributed'))}"
                      + (f"; gpu local {_bytes(gp.get('local_usage'))}, non-local {_bytes(gp.get('nonlocal_usage'))}"
                         if gp else ""))
+        th_line = _host_threads_line(tag, _d(hs.get("threads")))
+        if th_line:
+            L.append(th_line)
     cf = _d(hm.get("compile"))
     if _n(cf.get("bursts")):
         L.append(f"compile bursts: {_i(cf.get('bursts'))}, peak +{_bytes(cf.get('max_peak_delta'))} "

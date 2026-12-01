@@ -199,6 +199,9 @@ uint32_t GetCurrentThreadId();
 Handle OpenThreadById(uint32_t thread_id);
 uint64_t SetThreadAffinityMask(Handle thread, uint64_t affinity_mask);
 bool GetThreadAffinityMask(Handle thread, uint64_t* out_mask);
+// Live OS/pthread threads currently spawned via CreateThread (excluding CREATE_SUSPENDED
+// threads that have never been resumed, and decremented before a thread handle signals exit).
+uint32_t live_guest_thread_count();
 
 // ---------------------------------------------------------------------------
 // Vista thread pool (work objects + simple callbacks). Callback environments are accepted and

@@ -231,6 +231,54 @@ void test_unavailable_platform_fields_guarded() {
     CHECK(std::strcmp(breach.metric, "thread_count") == 0);
 }
 
+void test_wasm_equivalent_thread_attribution_enforces_chrome_limit() {
+    // Realistic native boot (iter2-threads-vram-f5f89913): 51 spawned guest + 1 main + 2 runtime
+    // + 3 native-only + 33 external NVIDIA/D3D12/Windows DLL threads = 90 OS threads total,
+    // but only 54 Chrome Wasm64 em-pthread-equivalent threads (<= 64). Must NOT false-trigger.
+    HostMemorySample mem;
+    mem.stacks.valid = true;
+    mem.stacks.threads = 90;
+    mem.stacks.guest_threads = 52;
+    mem.stacks.exe_threads = 57;
+    mem.stacks.native_only_threads = 3;
+    mem.stacks.external_dll_threads = 33;
+    mem.stacks.wasm_equivalent_threads = 54;
+    const BrowserParityLiveSample clean = make_browser_parity_sample(mem, "worker idle");
+    CHECK(clean.thread_count == 54);
+    CHECK(!check_browser_parity_limits(clean).exceeded);
+
+    // True Wasm-equivalent overflow (65 > 64) ALWAYS triggers the hard stop (no opt-out).
+    mem.stacks.threads = 98;
+    mem.stacks.guest_threads = 64;
+    mem.stacks.exe_threads = 68;
+    mem.stacks.native_only_threads = 3;
+    mem.stacks.external_dll_threads = 30;
+    mem.stacks.wasm_equivalent_threads = 65;
+    const BrowserParityLiveSample overflow = make_browser_parity_sample(mem, "worker idle");
+    CHECK(overflow.thread_count == 65);
+    const BrowserParityBreach breach = check_browser_parity_limits(overflow);
+    CHECK(breach.exceeded);
+    CHECK(std::strcmp(breach.metric, "thread_count") == 0);
+    CHECK(breach.value == 65);
+    CHECK(breach.limit == 64);
+
+    // Floor at guest_threads even if wasm_equivalent_threads was not precomputed.
+    HostMemorySample floor_mem;
+    floor_mem.stacks.valid = true;
+    floor_mem.stacks.threads = 90;
+    floor_mem.stacks.exe_threads = 60;
+    floor_mem.stacks.native_only_threads = 5;
+    floor_mem.stacks.guest_threads = 66;
+    const BrowserParityLiveSample floored = make_browser_parity_sample(floor_mem, "");
+    CHECK(floored.thread_count == 66);
+    CHECK(check_browser_parity_limits(floored).exceeded);
+
+    // Invalid stacks flag still zeros wasm_equivalent_threads so unsupported platforms never false-trigger.
+    floor_mem.stacks.valid = false;
+    floor_mem.stacks.wasm_equivalent_threads = 99;
+    CHECK(make_browser_parity_sample(floor_mem, "").thread_count == 0);
+}
+
 // ---------------------------------------------------------------------------
 // Minimal synthetic boot to verify `browser_parity_limit` fault_record JSON
 // ---------------------------------------------------------------------------
@@ -402,6 +450,7 @@ int main() {
     test_first_breach_precedence();
     test_parse_dstorage_busy_ms();
     test_unavailable_platform_fields_guarded();
+    test_wasm_equivalent_thread_attribution_enforces_chrome_limit();
     test_peaks_track_running_maximum();
     test_peak_tracker_reset_and_phase_escaping();
     test_boot_fault_record_emission();

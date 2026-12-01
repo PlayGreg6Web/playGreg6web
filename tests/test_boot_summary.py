@@ -82,6 +82,52 @@ class BootSummaryTest(unittest.TestCase):
         self.assertNotIn("host memory", bs.summarize(base()))
         self.assertNotIn("compile bursts", bs.summarize(base() | {"host_memory": {"peak": None, "compile": {"bursts": 0}}}))
 
+    def test_host_threads_attribution_summary_lines(self):
+        b = base()
+        b["native_executor"]["device_errors"] = 0
+        b["host_memory"] = {
+            "peak": {
+                "threads": {
+                    "count": 90,
+                    "wasm_equivalent": 54,
+                    "guest": 52,
+                    "exe": 57,
+                    "native_only": 3,
+                    "external_dll": 33,
+                    "by_module": {
+                        "ucrtbase.dll": 55,
+                        "nvwgf2umx.dll": 18,
+                        "ntdll.dll": 7,
+                        "d3d12core.dll": 6,
+                        "mmdevapi.dll": 2,
+                    },
+                }
+            },
+            "end": {
+                "threads": {
+                    "count": 76,
+                    "wasm_equivalent": 46,
+                    "guest": 44,
+                    "exe": 49,
+                    "native_only": 3,
+                    "external_dll": 27,
+                    "by_module": {"ucrtbase.dll": 47, "nvwgf2umx.dll": 15},
+                }
+            },
+        }
+        out = bs.summarize(b)
+        self.assertIn(
+            "host threads peak: wasm_eq 54 (guest 52, exe 57, native_only 3, external_dll 33, total 90); "
+            "top modules: ucrtbase.dll=55, nvwgf2umx.dll=18, ntdll.dll=7, d3d12core.dll=6, mmdevapi.dll=2",
+            out,
+        )
+        self.assertIn(
+            "host threads end: wasm_eq 46 (guest 44, exe 49, native_only 3, external_dll 27, total 76); "
+            "top modules: ucrtbase.dll=47, nvwgf2umx.dll=15",
+            out,
+        )
+        self.assertNotIn("BROWSER PARITY LIMIT EXCEEDED", out)
+
     def test_parity_margin_line(self):
         gib = 1024 ** 3
         peaks = {"sample_interval_ms": 1000, "samples": 12,

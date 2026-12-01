@@ -2,14 +2,19 @@
 // "remaining unattributed" line, the peak tracker, the compile-burst footprint and the report JSON, all
 // with fake numbers.
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 
 #include "gpu/guest_resource_kinds.h"
 #include "os/host_memory.h"
 #include "os/host_memory_attribution.h"
+#include "os/thread_name.h"
+#include "os/win32_kernel.h"
+#include "os/win32_sync.h"
 
 namespace {
 
@@ -358,6 +363,169 @@ void test_guest_resources() {
     set_host_memory_extra_provider(nullptr);
 }
 
+void test_thread_attribution_helpers() {
+    // Native-only tag classification: only explicit harness/prewarm/executor/Dawn tags are excluded.
+    CHECK(is_native_only_thread_name("pg6-native-parity"));
+    CHECK(is_native_only_thread_name("pg6-native-watchdog"));
+    CHECK(is_native_only_thread_name("pg6-native-input"));
+    CHECK(is_native_only_thread_name("pg6-native-profiler"));
+    CHECK(is_native_only_thread_name("pg6-prewarm"));
+    CHECK(is_native_only_thread_name("pg6-shader-worker"));
+    CHECK(is_native_only_thread_name("pg6-live-pump"));
+    CHECK(is_native_only_thread_name("pg6-host-input"));
+    CHECK(is_native_only_thread_name("pg6-input-script"));
+    CHECK(is_native_only_thread_name("pg6-audio-out"));
+    CHECK(is_native_only_thread_name("PG6-NATIVE-CUSTOM"));
+    CHECK(is_native_only_thread_name("DawnWorker"));
+
+    // Unnamed threads and all guest / runtime/os / runtime/gpu threads must NEVER be excluded.
+    CHECK(!is_native_only_thread_name(""));
+    CHECK(!is_native_only_thread_name("pg6-guest-thread"));
+    CHECK(!is_native_only_thread_name("pg6-xtask-pool"));
+    CHECK(!is_native_only_thread_name("pg6-xtask-worker"));
+    CHECK(!is_native_only_thread_name("pg6-delay-timer"));
+    CHECK(!is_native_only_thread_name("pg6-xma"));
+    CHECK(!is_native_only_thread_name("pg6-mmdevice"));
+    CHECK(!is_native_only_thread_name("pg6-gameinput"));
+    CHECK(!is_native_only_thread_name("pg6-lag-publisher"));
+    CHECK(!is_native_only_thread_name("pg6-readback-poller"));
+    CHECK(!is_native_only_thread_name("pg6-frame-events"));
+
+    // MSVC dynamic CRT trampoline DLLs vs external OS / GPU driver DLLs.
+    CHECK(is_crt_thread_trampoline_module("ucrtbase.dll"));
+    CHECK(is_crt_thread_trampoline_module("UCRTBASED.DLL"));
+    CHECK(is_crt_thread_trampoline_module("msvcp140.dll"));
+    CHECK(is_crt_thread_trampoline_module("vcruntime140.dll"));
+    CHECK(!is_crt_thread_trampoline_module("nvwgf2umx.dll"));
+    CHECK(!is_crt_thread_trampoline_module("d3d12core.dll"));
+    CHECK(!is_crt_thread_trampoline_module("dxgi.dll"));
+    CHECK(!is_crt_thread_trampoline_module("ntdll.dll"));
+    CHECK(!is_crt_thread_trampoline_module("mmdevapi.dll"));
+    CHECK(!is_crt_thread_trampoline_module("msvcrt.dll"));
+
+    // Wasm-equivalent calculation: (exe - native_only) floored at guest_threads; fallback to total when exe == 0.
+    CHECK(compute_wasm_equivalent_threads(90, 57, 3, 52) == 54);
+    CHECK(compute_wasm_equivalent_threads(90, 50, 3, 66) == 66);
+    CHECK(compute_wasm_equivalent_threads(10, 2, 5, 1) == 1);
+    CHECK(compute_wasm_equivalent_threads(10, 2, 5, 0) == 0);
+    CHECK(compute_wasm_equivalent_threads(70, 0, 0, 0) == 70);
+    CHECK(compute_wasm_equivalent_threads(50, 0, 0, 65) == 65);
+
+    // Zero-alloc per-module accumulation, lowercasing, sorting, and top-8 truncation.
+    ThreadModuleCount mods[16] = {};
+    uint32_t mod_count = 0;
+    for (int i = 0; i < 18; ++i) record_thread_module(mods, mod_count, 16, "NVWGF2UMX.DLL");
+    for (int i = 0; i < 6; ++i) record_thread_module(mods, mod_count, 16, "d3d12core.dll");
+    for (int i = 0; i < 7; ++i) record_thread_module(mods, mod_count, 16, "ntdll.dll");
+    for (int i = 0; i < 2; ++i) record_thread_module(mods, mod_count, 16, "MMDevApi.dll");
+    for (int i = 0; i < 2; ++i) record_thread_module(mods, mod_count, 16, "combase.dll");
+    record_thread_module(mods, mod_count, 16, "dxgi.dll");
+    record_thread_module(mods, mod_count, 16, "rpcrt4.dll");
+    record_thread_module(mods, mod_count, 16, "sechost.dll");
+    record_thread_module(mods, mod_count, 16, "winmm.dll");
+    record_thread_module(mods, mod_count, 16, "ucrtbase.dll");
+
+    ThreadStackSummary summary;
+    summary.valid = true;
+    summary.threads = 90;
+    summary.guest_threads = 52;
+    summary.exe_threads = 57;
+    summary.native_only_threads = 3;
+    summary.external_dll_threads = 33;
+    summary.wasm_equivalent_threads = 54;
+    finalize_top_thread_modules(mods, mod_count, summary);
+    CHECK(summary.top_module_count == kMaxThreadModules);
+    CHECK(std::strcmp(summary.top_modules[0].name, "nvwgf2umx.dll") == 0 && summary.top_modules[0].count == 18);
+    CHECK(std::strcmp(summary.top_modules[1].name, "ntdll.dll") == 0 && summary.top_modules[1].count == 7);
+    CHECK(std::strcmp(summary.top_modules[2].name, "d3d12core.dll") == 0 && summary.top_modules[2].count == 6);
+    // Tie-break at count == 2: combase.dll < mmdevapi.dll
+    CHECK(std::strcmp(summary.top_modules[3].name, "combase.dll") == 0 && summary.top_modules[3].count == 2);
+    CHECK(std::strcmp(summary.top_modules[4].name, "mmdevapi.dll") == 0 && summary.top_modules[4].count == 2);
+
+    HostMemorySample sample = fake_boot();
+    sample.stacks = summary;
+    const std::string j = host_memory_sample_json(sample);
+    CHECK(j.find("\"count\": 90, \"wasm_equivalent\": 54, \"guest\": 52, \"exe\": 57, "
+                 "\"native_only\": 3, \"external_dll\": 33") != std::string::npos);
+    CHECK(j.find("\"by_module\": {\"nvwgf2umx.dll\": 18, \"ntdll.dll\": 7, \"d3d12core.dll\": 6") != std::string::npos);
+}
+
+struct GuestWaitArg {
+    win32::Handle gate = win32::kNullHandle;
+    std::atomic<uint32_t>* ready = nullptr;
+};
+
+uint32_t guest_wait_proc(void* raw) {
+    auto* arg = static_cast<GuestWaitArg*>(raw);
+    arg->ready->fetch_add(1, std::memory_order_release);
+    win32::WaitForSingleObject(arg->gate, 5000u);
+    return 0;
+}
+
+void test_live_guest_thread_counter_and_snapshot() {
+    CHECK(win32::live_guest_thread_count() == 0);
+    const win32::Handle gate = win32::CreateEventA(nullptr, true, false, nullptr);
+    CHECK(gate != win32::kNullHandle);
+
+    std::atomic<uint32_t> ready{0};
+    GuestWaitArg arg{gate, &ready};
+
+    // CREATE_SUSPENDED thread must NOT increment live_guest_thread_count until resumed.
+    const win32::Handle suspended =
+        win32::CreateThread(nullptr, 0, &guest_wait_proc, &arg, win32::CREATE_SUSPENDED, nullptr);
+    CHECK(suspended != win32::kNullHandle);
+    CHECK(win32::live_guest_thread_count() == 0);
+
+    const win32::Handle active = win32::CreateThread(nullptr, 0, &guest_wait_proc, &arg, 0, nullptr);
+    CHECK(active != win32::kNullHandle);
+    CHECK(win32::live_guest_thread_count() == 1);
+
+    CHECK(win32::ResumeThread(suspended) == 1);
+    CHECK(win32::live_guest_thread_count() == 2);
+
+    while (ready.load(std::memory_order_acquire) < 2) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    // Spawn a tagged native-only thread alongside the 2 guest threads and verify live Windows attribution.
+    std::atomic<bool> native_ready{false};
+    std::atomic<bool> native_stop{false};
+    std::thread native_helper([&] {
+        name_this_thread(L"pg6-native-watchdog");
+        native_ready.store(true, std::memory_order_release);
+        while (!native_stop.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+    while (!native_ready.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+#if defined(_WIN64)
+    ThreadStackSummary live{};
+    CHECK(thread_stack_summary(&live));
+    CHECK(live.valid);
+    CHECK(live.threads >= 4);
+    CHECK(live.guest_threads == 2);
+    CHECK(live.exe_threads >= 4);
+    CHECK(live.native_only_threads >= 1);
+    CHECK(live.wasm_equivalent_threads >= 2);
+    CHECK(live.wasm_equivalent_threads < live.exe_threads);
+    CHECK(live.top_module_count >= 1);
+#endif
+
+    native_stop.store(true, std::memory_order_release);
+    native_helper.join();
+
+    CHECK(win32::SetEvent(gate));
+    CHECK(win32::WaitForSingleObject(active, 5000) == win32::WAIT_OBJECT_0);
+    CHECK(win32::WaitForSingleObject(suspended, 5000) == win32::WAIT_OBJECT_0);
+    CHECK(win32::live_guest_thread_count() == 0);
+    CHECK(win32::CloseHandle(active));
+    CHECK(win32::CloseHandle(suspended));
+    CHECK(win32::CloseHandle(gate));
+}
+
 }  // namespace
 
 int main() {
@@ -372,6 +540,8 @@ int main() {
     test_collect_trigger_policy();
     test_compile_footprint_note_collect();
     test_host_memory_compile_observe_collect();
+    test_thread_attribution_helpers();
+    test_live_guest_thread_counter_and_snapshot();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

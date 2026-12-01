@@ -192,24 +192,70 @@ def _extract_blocked_waits(report: Mapping[str, Any]) -> tuple[list[Mapping[str,
     return [], 0
 
 
-def _extract_thread_peak(report: Mapping[str, Any]) -> tuple[int | None, str]:
+def _thread_meta(src: Mapping[str, Any], wasm_eq: int) -> dict[str, Any]:
+    meta: dict[str, Any] = {"wasm_eq": wasm_eq}
+    for dst, key in (
+        ("guest", "guest"),
+        ("exe", "exe"),
+        ("native_only", "native_only"),
+        ("external_dll", "external_dll"),
+        ("total", "count"),
+    ):
+        val = _whole_int(src.get(key))
+        if val is not None:
+            meta[dst] = val
+    by_mod = _d(src.get("by_module"))
+    if by_mod:
+        ranked_items: list[tuple[str, int]] = []
+        for mod_name, raw_cnt in by_mod.items():
+            cnt = _whole_int(raw_cnt)
+            if cnt is not None and cnt > 0:
+                ranked_items.append((str(mod_name), cnt))
+        ranked_items.sort(key=lambda kv: (-kv[1], kv[0]))
+        if ranked_items:
+            meta["top_modules"] = ranked_items[:4]
+    return meta
+
+
+def _format_thread_breakdown_detail(meta: Mapping[str, Any]) -> str:
+    if not meta:
+        return ""
+    parts: list[str] = []
+    for key in ("wasm_eq", "guest", "external_dll", "total"):
+        val = meta.get(key)
+        if isinstance(val, int):
+            parts.append(f"{key}={val}")
+    top = meta.get("top_modules")
+    if isinstance(top, list) and top:
+        mod_str = ", ".join(f"{name}={cnt}" for name, cnt in top)
+        parts.append(f"top: {mod_str}")
+    return f" ({', '.join(parts)})" if parts else ""
+
+
+def _extract_thread_peak(report: Mapping[str, Any]) -> tuple[int | None, str, dict[str, Any]]:
     best: int | None = None
     best_metric = ""
+    best_meta: dict[str, Any] = {}
 
-    def consider(val: int | None, metric: str) -> None:
-        nonlocal best, best_metric
+    def consider(val: int | None, metric: str, meta: dict[str, Any] | None = None) -> None:
+        nonlocal best, best_metric, best_meta
         if val is None or val <= 0:
             return
         if best is None or val > best:
             best = val
             best_metric = metric
+            best_meta = dict(meta) if meta else {}
 
     threads = report.get("threads")
     if isinstance(threads, list) and threads:
         consider(len(threads), "threads.count")
     elif isinstance(threads, Mapping):
-        for k in ("peak", "created", "active", "live", "count", "total"):
-            consider(_whole_int(threads.get(k)), f"threads.{k}")
+        wasm_eq = _whole_int(threads.get("wasm_equivalent"))
+        if wasm_eq is not None and wasm_eq > 0:
+            consider(wasm_eq, "threads.wasm_equivalent", _thread_meta(threads, wasm_eq))
+        else:
+            for k in ("peak", "created", "active", "live", "count", "total"):
+                consider(_whole_int(threads.get(k)), f"threads.{k}")
 
     summary = _d(report.get("summary"))
     extra = _d(report.get("extra"))
@@ -252,17 +298,35 @@ def _extract_thread_peak(report: Mapping[str, Any]) -> tuple[int | None, str]:
         elif isinstance(lt, Mapping):
             consider(_whole_int(lt.get("total")), "live_threads.total")
 
-    # Native host_memory attribution (#2622): host_memory.{peak,end}.threads.count
+    # Native host_memory attribution (#2622 / #2419): prefer threads.wasm_equivalent when present
+    # (guest + runtime/os + runtime/gpu, excluding external Windows/GPU driver DLL threads),
+    # falling back to raw threads.count on older reports.
     hm = _d(report.get("host_memory"))
     if hm:
         for sample_key in ("peak", "end"):
             sample = _d(hm.get(sample_key))
             hm_threads = _d(sample.get("threads"))
             if hm_threads:
-                consider(_whole_int(hm_threads.get("count")), f"host_memory.{sample_key}.threads.count")
+                wasm_eq = _whole_int(hm_threads.get("wasm_equivalent"))
+                if wasm_eq is not None and wasm_eq > 0:
+                    consider(
+                        wasm_eq,
+                        f"host_memory.{sample_key}.threads.wasm_equivalent",
+                        _thread_meta(hm_threads, wasm_eq),
+                    )
+                else:
+                    consider(_whole_int(hm_threads.get("count")), f"host_memory.{sample_key}.threads.count")
             hm_stacks = _d(sample.get("thread_stacks"))
             if hm_stacks:
-                consider(_whole_int(hm_stacks.get("count")), f"host_memory.{sample_key}.thread_stacks.count")
+                wasm_eq = _whole_int(hm_stacks.get("wasm_equivalent"))
+                if wasm_eq is not None and wasm_eq > 0:
+                    consider(
+                        wasm_eq,
+                        f"host_memory.{sample_key}.thread_stacks.wasm_equivalent",
+                        _thread_meta(hm_stacks, wasm_eq),
+                    )
+                else:
+                    consider(_whole_int(hm_stacks.get("count")), f"host_memory.{sample_key}.thread_stacks.count")
 
     # Fallback when explicit thread counts are absent: blocked_waits + active threads.
     if best is None:
@@ -278,7 +342,7 @@ def _extract_thread_peak(report: Mapping[str, Any]) -> tuple[int | None, str]:
         if blocked_total + active_extra > 0:
             consider(blocked_total + active_extra, "blocked_waits+active_threads")
 
-    return best, best_metric
+    return best, best_metric, best_meta
 
 
 def _gpu_memory_sources(report: Mapping[str, Any]) -> list[tuple[str, Mapping[str, Any]]]:
@@ -794,8 +858,9 @@ def evaluate_browser_parity(
         )
 
     # 1. Thread / pthread budget
-    peak_threads, thread_metric = _extract_thread_peak(report)
+    peak_threads, thread_metric, thread_meta = _extract_thread_peak(report)
     if peak_threads is not None:
+        thread_detail = _format_thread_breakdown_detail(thread_meta)
         if peak_threads > th.max_threads_crit:
             findings.append(
                 BrowserParityFinding(
@@ -804,7 +869,10 @@ def evaluate_browser_parity(
                     metric=thread_metric,
                     value=peak_threads,
                     threshold=th.max_threads_crit,
-                    summary=f"peak threads {peak_threads} exceeds Chrome Wasm64 limit (> {th.max_threads_crit})",
+                    summary=(
+                        f"peak threads {peak_threads} exceeds Chrome Wasm64 limit "
+                        f"(> {th.max_threads_crit}){thread_detail}"
+                    ),
                     hint=(
                         "Cap guest/worker thread pools; Chrome exhausts Web Worker / ArrayBuffer Isolate "
                         "memory above ~64 pthreads."
@@ -819,7 +887,10 @@ def evaluate_browser_parity(
                     metric=thread_metric,
                     value=peak_threads,
                     threshold=th.max_threads_warn,
-                    summary=f"peak threads {peak_threads} approaching Chrome Wasm64 limit (> {th.max_threads_warn})",
+                    summary=(
+                        f"peak threads {peak_threads} approaching Chrome Wasm64 limit "
+                        f"(> {th.max_threads_warn}){thread_detail}"
+                    ),
                     hint="Keep peak threads <= 48 so Chrome pthreads stay safely below the 64-worker cliff.",
                 )
             )

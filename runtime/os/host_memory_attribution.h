@@ -19,7 +19,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <string>
+#include <string_view>
 
 namespace playgta6::os {
 
@@ -69,14 +71,166 @@ inline bool parse_mi_stat_line(const char* line, uint64_t* peak, uint64_t* total
     return true;
 }
 
-// Threads of the process and their stacks (Windows: TEB StackBase / StackLimit / DeallocationStack).
+// Per-module OS thread count (zero-alloc fixed entry for ThreadStackSummary).
+struct ThreadModuleCount {
+    char name[48] = {};
+    uint32_t count = 0;
+};
+
+inline constexpr size_t kMaxThreadModules = 8;
+
+// Threads of the process and their stacks (Windows: TEB StackBase / StackLimit / DeallocationStack),
+// plus per-owner & per-module thread attribution (#2419, #663).
 struct ThreadStackSummary {
     bool valid = false;
     uint32_t threads = 0;
     uint64_t reserved = 0;   // sum of the stack reservations
     uint64_t committed = 0;  // sum of the committed stack bytes (incl. the guard page)
     uint64_t largest_reserved = 0;
+    uint32_t guest_threads = 0;            // 1 main guest thread + win32::live_guest_thread_count() (0 outside guest boot)
+    uint32_t exe_threads = 0;              // OS threads starting inside the main executable (or CRT std::thread trampoline)
+    uint32_t native_only_threads = 0;      // exe threads tagged as native-only harness / prewarm / executor threads
+    uint32_t external_dll_threads = 0;     // OS threads starting inside an external Windows/GPU driver DLL
+    uint32_t wasm_equivalent_threads = 0;  // exe_threads - native_only_threads, floored at guest_threads (fallback: threads)
+    uint32_t top_module_count = 0;
+    ThreadModuleCount top_modules[kMaxThreadModules] = {};
 };
+
+namespace detail {
+
+inline char ascii_tolower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+inline bool starts_with_ascii_ci(std::string_view text, std::string_view prefix) noexcept {
+    if (text.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (ascii_tolower(text[i]) != ascii_tolower(prefix[i])) return false;
+    }
+    return true;
+}
+
+inline bool equals_ascii_ci(std::string_view a, std::string_view b) noexcept {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (ascii_tolower(a[i]) != ascii_tolower(b[i])) return false;
+    }
+    return true;
+}
+
+}  // namespace detail
+
+// True if a Windows thread description carries a playgta6 (`pg6-` / `pg6_`) tag.
+inline bool is_pg6_thread_name(std::string_view name) noexcept {
+    return detail::starts_with_ascii_ci(name, "pg6-") || detail::starts_with_ascii_ci(name, "pg6_");
+}
+
+// True for MSVC dynamic CRT/STL thread-start trampoline DLLs used by std::thread / _beginthreadex
+// under /MD (these threads are owned by the executable, not by an external OS/GPU driver).
+inline bool is_crt_thread_trampoline_module(std::string_view basename) noexcept {
+    return detail::equals_ascii_ci(basename, "ucrtbase.dll") ||
+           detail::equals_ascii_ci(basename, "ucrtbased.dll") ||
+           detail::equals_ascii_ci(basename, "msvcp140.dll") ||
+           detail::equals_ascii_ci(basename, "msvcp140d.dll") ||
+           detail::equals_ascii_ci(basename, "vcruntime140.dll") ||
+           detail::equals_ascii_ci(basename, "vcruntime140d.dll");
+}
+
+// True for explicitly tagged native-only harness / prewarm / Dawn threads that do NOT exist in
+// Chrome's Wasm64 em-pthread Web Worker pool. Unnamed threads and all guest / runtime/os /
+// runtime/gpu threads always return false so they are counted toward the 64-thread parity ceiling.
+inline bool is_native_only_thread_name(std::string_view name) noexcept {
+    if (name.empty()) return false;
+    return detail::starts_with_ascii_ci(name, "pg6-native-") ||
+           detail::starts_with_ascii_ci(name, "pg6-prewarm") ||
+           detail::starts_with_ascii_ci(name, "pg6-shader-worker") ||
+           detail::starts_with_ascii_ci(name, "pg6-live-pump") ||
+           detail::starts_with_ascii_ci(name, "pg6-host-input") ||
+           detail::starts_with_ascii_ci(name, "pg6-input-script") ||
+           detail::starts_with_ascii_ci(name, "pg6-audio-out") ||
+           detail::starts_with_ascii_ci(name, "pg6_browser_parity") ||
+           detail::starts_with_ascii_ci(name, "dawn");
+}
+
+// Chrome Wasm64 em-pthread-equivalent thread count:
+//   - When exe attribution is available (exe_threads > 0): (exe_threads - native_only_threads)
+//     floored at guest_threads, so every guest + runtime/os + runtime/gpu thread is counted and
+//     only external Windows/GPU driver DLL threads + explicitly tagged native-only threads are excluded.
+//   - When exe attribution is unavailable (exe_threads == 0, e.g. non-Windows or synthetic test):
+//     falls back to total_threads (floored at guest_threads).
+inline uint32_t compute_wasm_equivalent_threads(uint32_t total_threads,
+                                                uint32_t exe_threads,
+                                                uint32_t native_only_threads,
+                                                uint32_t guest_threads) noexcept {
+    if (exe_threads == 0) {
+        return std::max(total_threads, guest_threads);
+    }
+    const uint32_t non_native_exe =
+        exe_threads > native_only_threads ? (exe_threads - native_only_threads) : 0u;
+    return std::max(non_native_exe, guest_threads);
+}
+
+inline uint32_t effective_wasm_equivalent_threads(const ThreadStackSummary& stacks) noexcept {
+    if (!stacks.valid) return 0u;
+    if (stacks.wasm_equivalent_threads != 0) return stacks.wasm_equivalent_threads;
+    return compute_wasm_equivalent_threads(stacks.threads, stacks.exe_threads,
+                                           stacks.native_only_threads, stacks.guest_threads);
+}
+
+// Zero-alloc accumulator for per-module thread counts during a thread snapshot walk.
+inline void record_thread_module(ThreadModuleCount* entries,
+                                 uint32_t& count,
+                                 uint32_t capacity,
+                                 std::string_view raw_name) noexcept {
+    if (entries == nullptr || capacity == 0) return;
+    char norm[sizeof(ThreadModuleCount::name)] = {};
+    const std::string_view src = raw_name.empty() ? std::string_view("<unknown>") : raw_name;
+    const size_t n = std::min(src.size(), sizeof(norm) - 1);
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(src[i]);
+        norm[i] = (ch >= 0x20u && ch < 0x7Fu) ? detail::ascii_tolower(static_cast<char>(ch)) : '?';
+    }
+    norm[n] = '\0';
+    for (uint32_t i = 0; i < count; ++i) {
+        if (std::strcmp(entries[i].name, norm) == 0) {
+            ++entries[i].count;
+            return;
+        }
+    }
+    if (count < capacity) {
+        std::memcpy(entries[count].name, norm, n + 1);
+        entries[count].count = 1;
+        ++count;
+        return;
+    }
+    // Table full: fold overflow into "<other>" in the final slot.
+    static constexpr char kOther[] = "<other>";
+    for (uint32_t i = 0; i < count; ++i) {
+        if (std::strcmp(entries[i].name, kOther) == 0) {
+            ++entries[i].count;
+            return;
+        }
+    }
+    std::memcpy(entries[capacity - 1].name, kOther, sizeof(kOther));
+    ++entries[capacity - 1].count;
+}
+
+// Sorts accumulated module entries descending by count (lexicographic tie-break) and stores top 8.
+inline void finalize_top_thread_modules(ThreadModuleCount* entries,
+                                        uint32_t count,
+                                        ThreadStackSummary& out) noexcept {
+    out.top_module_count = 0;
+    if (entries == nullptr || count == 0) return;
+    std::sort(entries, entries + count, [](const ThreadModuleCount& a, const ThreadModuleCount& b) {
+        if (a.count != b.count) return a.count > b.count;
+        return std::strcmp(a.name, b.name) < 0;
+    });
+    const uint32_t keep = std::min<uint32_t>(count, static_cast<uint32_t>(kMaxThreadModules));
+    for (uint32_t i = 0; i < keep; ++i) {
+        out.top_modules[i] = entries[i];
+    }
+    out.top_module_count = keep;
+}
 
 struct HostMemorySample {
     uint64_t t_ms = 0;
@@ -168,9 +322,21 @@ inline std::string host_memory_sample_json(const HostMemorySample& s) {
     }
     o += ", \"threads\": ";
     if (s.stacks.valid) {
-        o += "{\"count\": " + n(s.stacks.threads) + ", \"stack_reserved\": " + n(s.stacks.reserved) +
+        const uint32_t wasm_eq = effective_wasm_equivalent_threads(s.stacks);
+        o += "{\"count\": " + n(s.stacks.threads) + ", \"wasm_equivalent\": " + n(wasm_eq) +
+             ", \"guest\": " + n(s.stacks.guest_threads) + ", \"exe\": " + n(s.stacks.exe_threads) +
+             ", \"native_only\": " + n(s.stacks.native_only_threads) +
+             ", \"external_dll\": " + n(s.stacks.external_dll_threads) +
+             ", \"stack_reserved\": " + n(s.stacks.reserved) +
              ", \"stack_committed\": " + n(s.stacks.committed) +
-             ", \"largest_stack_reserved\": " + n(s.stacks.largest_reserved) + "}";
+             ", \"largest_stack_reserved\": " + n(s.stacks.largest_reserved) + ", \"by_module\": {";
+        const uint32_t mod_count =
+            std::min<uint32_t>(s.stacks.top_module_count, static_cast<uint32_t>(kMaxThreadModules));
+        for (uint32_t i = 0; i < mod_count; ++i) {
+            if (i > 0) o += ", ";
+            o += "\"" + esc(s.stacks.top_modules[i].name) + "\": " + n(s.stacks.top_modules[i].count);
+        }
+        o += "}}";
     } else {
         o += "null";
     }

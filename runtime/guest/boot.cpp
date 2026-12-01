@@ -3933,7 +3933,7 @@ public:
 
 private:
     void run() {
-        os::name_this_thread(L"pg6_browser_parity");
+        os::name_this_thread(L"pg6-native-parity");
         std::unique_lock<std::mutex> lock(mutex_);
         while (!cv_.wait_for(lock, std::chrono::seconds(1), [this] { return stopped_; })) {
             lock.unlock();
@@ -3947,6 +3947,17 @@ private:
             const BrowserParityBreach breach = check_browser_parity_limits(sample);
             if (breach.exceeded) {
                 os::log(breach.message);
+                if (std::strcmp(breach.metric, "thread_count") == 0 && mem.stacks.valid) {
+                    char detail[256];
+                    std::snprintf(detail, sizeof(detail),
+                                  "[browser-parity] threads breakdown: wasm_eq=%u guest=%u (spawned=%u) "
+                                  "exe=%u native_only=%u external_dll=%u total=%u",
+                                  os::effective_wasm_equivalent_threads(mem.stacks),
+                                  mem.stacks.guest_threads, os::win32::live_guest_thread_count(),
+                                  mem.stacks.exe_threads, mem.stacks.native_only_threads,
+                                  mem.stacks.external_dll_threads, mem.stacks.threads);
+                    os::log(detail);
+                }
                 std::fflush(stderr);
                 request_boot_stop_fault("browser_parity_limit", breach.message);
                 return;
@@ -4843,6 +4854,7 @@ void reset_boot() {
     crt_exit::reset_crt_exit();
     reset_guest_exceptions();
     com::set_guest_memory(nullptr);
+    os::set_host_memory_arena_range(0, 0);
     b.active = false;
     b.running.store(false, std::memory_order_release);
     b.arena = nullptr;

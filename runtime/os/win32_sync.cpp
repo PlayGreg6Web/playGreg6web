@@ -229,6 +229,7 @@ struct ThreadInfo {
 };
 
 std::atomic<uint32_t> g_next_thread_index{1};
+std::atomic<uint32_t> g_live_guest_threads{0};
 std::atomic<uint64_t> g_process_affinity_mask{kDefaultProcessAffinityMask};
 
 uint32_t allocate_thread_id() {
@@ -1732,7 +1733,19 @@ void wake_by_address(void* address, bool wake_all) {
 // Threads
 // ---------------------------------------------------------------------------
 
+struct LiveGuestThreadGuard {
+    bool active = true;
+    void release() noexcept {
+        if (active) {
+            active = false;
+            g_live_guest_threads.fetch_sub(1, std::memory_order_release);
+        }
+    }
+    ~LiveGuestThreadGuard() { release(); }
+};
+
 void thread_trampoline(std::shared_ptr<ThreadObject> self) {
+    LiveGuestThreadGuard live_guard;
     playgta6::os::name_this_thread(L"pg6-guest-thread");
     t_thread.info = self->info;
     t_thread_id = self->info->id;
@@ -1746,6 +1759,9 @@ void thread_trampoline(std::shared_ptr<ThreadObject> self) {
     // Abandon owned mutexes before the thread handle becomes signaled, so a thread that waited
     // on the handle observes WAIT_ABANDONED on those mutexes.
     abandon_owned_mutexes(t_thread);
+    // Decrement live guest count before waking waiters on the thread handle so WaitForSingleObject
+    // callers immediately observe the exited count.
+    live_guard.release();
     std::lock_guard<std::mutex> lock(self->lock);
     self->exit_code = exit_code;
     self->exited = true;
@@ -2360,9 +2376,11 @@ Handle CreateThread(void* security_attributes,
     // closed without ever being resumed.
     if ((creation_flags & CREATE_SUSPENDED) == 0) {
         thread->host_started = true;
+        g_live_guest_threads.fetch_add(1, std::memory_order_relaxed);
         try {
             std::thread(thread_trampoline, std::move(thread)).detach();
         } catch (...) {
+            g_live_guest_threads.fetch_sub(1, std::memory_order_release);
             {
                 auto& lt = live_threads();
                 std::lock_guard<std::mutex> lock(lt.mutex);
@@ -2397,9 +2415,11 @@ uint32_t ResumeThread(Handle thread) {
         }
     }
     if (need_spawn) {
+        g_live_guest_threads.fetch_add(1, std::memory_order_relaxed);
         try {
             std::thread(thread_trampoline, std::move(object)).detach();
         } catch (...) {
+            g_live_guest_threads.fetch_sub(1, std::memory_order_release);
             std::lock_guard<std::mutex> lock(object->lock);
             object->host_started = false;
             object->suspend_count = 1;
@@ -2497,6 +2517,10 @@ bool GetThreadAffinityMask(Handle thread, uint64_t* out_mask) {
     const uint64_t proc = get_process_affinity_mask();
     *out_mask = (mask & proc) != 0 ? (mask & proc) : proc;
     return true;
+}
+
+uint32_t live_guest_thread_count() {
+    return g_live_guest_threads.load(std::memory_order_acquire);
 }
 
 // ---------------------------------------------------------------------------

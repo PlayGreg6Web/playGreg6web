@@ -615,6 +615,86 @@ class GuardrailThresholdTests(unittest.TestCase):
         self.assertEqual(by_code_outcome["LIVE_BROWSER_PARITY_HARD_STOP"].metric, "outcome")
         self.assertIn(outcome_msg, by_code_outcome["LIVE_BROWSER_PARITY_HARD_STOP"].summary)
 
+    def test_host_memory_wasm_equivalent_threads_preferred_over_raw_os_count(self) -> None:
+        # 90 total OS threads (33 external NVIDIA/D3D12/Windows DLL + 3 native-only) with 54 Wasm-eq:
+        # warns (> 48) and does NOT critical-fail (> 64); summary includes full breakdown + top DLLs.
+        rep_warn: dict[str, Any] = {
+            "host_memory": {
+                "peak": {
+                    "threads": {
+                        "count": 90,
+                        "wasm_equivalent": 54,
+                        "guest": 52,
+                        "exe": 57,
+                        "native_only": 3,
+                        "external_dll": 33,
+                        "by_module": {
+                            "ucrtbase.dll": 55,
+                            "nvwgf2umx.dll": 18,
+                            "ntdll.dll": 7,
+                            "d3d12core.dll": 6,
+                        },
+                    }
+                }
+            }
+        }
+        enf_warn = bpg.enforce_browser_parity(rep_warn)
+        self.assertEqual(enf_warn.exit_code, 0)
+        self.assertFalse(enf_warn.failed)
+        by_code = _codes(enf_warn.findings)
+        self.assertEqual(by_code["thread_budget"].severity, "warn")
+        self.assertEqual(by_code["thread_budget"].metric, "host_memory.peak.threads.wasm_equivalent")
+        self.assertEqual(by_code["thread_budget"].value, 54)
+        self.assertIn("wasm_eq=54", by_code["thread_budget"].summary)
+        self.assertIn("guest=52", by_code["thread_budget"].summary)
+        self.assertIn("external_dll=33", by_code["thread_budget"].summary)
+        self.assertIn("total=90", by_code["thread_budget"].summary)
+        self.assertIn("nvwgf2umx.dll=18", by_code["thread_budget"].summary)
+
+        # Clean when wasm_equivalent <= 48 even if raw OS threads > 64 due to driver DLLs.
+        rep_clean = {
+            "host_memory": {
+                "peak": {
+                    "threads": {
+                        "count": 82,
+                        "wasm_equivalent": 44,
+                        "guest": 42,
+                        "exe": 47,
+                        "native_only": 3,
+                        "external_dll": 35,
+                    }
+                }
+            }
+        }
+        self.assertEqual(bpg.evaluate_browser_parity(rep_clean), [])
+
+        # Critical failure when wasm_equivalent > 64 (always-on, no opt-out).
+        rep_crit = {
+            "host_memory": {
+                "peak": {
+                    "threads": {
+                        "count": 98,
+                        "wasm_equivalent": 66,
+                        "guest": 65,
+                        "exe": 69,
+                        "native_only": 3,
+                        "external_dll": 29,
+                        "by_module": {"ucrtbase.dll": 67, "nvwgf2umx.dll": 19},
+                    }
+                }
+            }
+        }
+        enf_crit = bpg.enforce_browser_parity(rep_crit)
+        self.assertEqual(enf_crit.exit_code, 2)
+        self.assertTrue(enf_crit.failed)
+        crit_by_code = _codes(enf_crit.findings)
+        self.assertEqual(crit_by_code["thread_budget"].severity, "critical")
+        self.assertEqual(crit_by_code["thread_budget"].metric, "host_memory.peak.threads.wasm_equivalent")
+        self.assertEqual(crit_by_code["thread_budget"].value, 66)
+        self.assertIn("wasm_eq=66", crit_by_code["thread_budget"].summary)
+        self.assertIn("total=98", crit_by_code["thread_budget"].summary)
+        self.assertIn("nvwgf2umx.dll=19", crit_by_code["thread_budget"].summary)
+
 
 class BootSummaryIntegrationTests(unittest.TestCase):
     def test_clean_report_has_zero_browser_parity_lines_and_exit_0(self) -> None:
