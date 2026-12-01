@@ -5068,11 +5068,14 @@ BootResult run_boot(const BootConfig& config) {
     gpu::present_pacer().set_enabled(config.present_pacing);
     gpu::present_pacer().set_honor_interval(config.present_honor_interval);
     {
-        // No budget configured: cap at 2 GiB (browser-parity GPU local VRAM guardrail is 3.0 GiB,
-        // shared with buffers, render targets, Dawn's descriptor heaps and the desktop) or 60% of
-        // dedicated video memory on smaller GPUs. When VRAM is unknown, fall back to 2 GiB so
-        // lossless LRU reclamation is always bounded (#2419, #663).
-        constexpr uint64_t kDefaultMaxTextureBudgetBytes = 2048ull << 20;
+        // No budget configured: cap at 1.5 GiB (1536 MiB) within Chrome WebGPU's 3.0 GiB local
+        // VRAM ceiling (shared with buffers, render targets, Dawn allocator overhead, descriptor
+        // heaps, and the desktop) or 60% of dedicated video memory on smaller GPUs. Starting
+        // lossless LRU reclamation at 80% (~1229 MiB -> 68% ~1044 MiB) reclaims cold off-screen
+        // textures earlier during 3D world streaming with zero mip capping or downscaling. When
+        // VRAM is unknown, fall back to 1.5 GiB so lossless LRU reclamation is always bounded
+        // (#2419, #663).
+        constexpr uint64_t kDefaultMaxTextureBudgetBytes = 1536ull << 20;
         uint64_t budget = uint64_t{config.gpu_memory_budget_mb} << 20;
         if (budget == 0) {
             const uint64_t vram = os::dedicated_video_memory_bytes();

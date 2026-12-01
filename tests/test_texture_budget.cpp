@@ -428,6 +428,43 @@ void test_lossless_pressure_mip_cap_disabled() {
     CHECK(t.current_cap() == kTextureCapHigh);
     CHECK(t.cap_with_extra(0) == kTextureCapHigh);
 }
+
+void test_lossless_1536mib_default_budget_reclaim_headroom() {
+    // Verify the 1536 MiB (1.5 GiB) browser-parity default lossless texture budget (#2419, #663):
+    // 80% reclaim trigger fires at ~1229 MiB and reclaims cold textures down to 68% (~1044 MiB)
+    // with zero mip capping (pressure_mip_cap_enabled == false, base_cap == 0).
+    constexpr uint64_t kBudget = 1536ull << 20;
+    TextureBudget t;
+    t.set_budget_bytes(kBudget);
+    t.set_base_cap(0);
+    t.set_pressure_mip_cap_enabled(false);
+
+    // Pinned render targets (256 MiB) + cold off-screen textures (972 MiB) = 1228 MiB (< 80% of 1536 MiB).
+    t.register_texture(1, 256ull << 20, /*frame=*/1, /*pinned=*/true, /*evictable=*/false);
+    t.register_texture(2, 512ull << 20, /*frame=*/1, /*pinned=*/false, /*evictable=*/true);
+    t.register_texture(3, 460ull << 20, /*frame=*/1, /*pinned=*/false, /*evictable=*/true);
+    t.note_created(1228ull << 20);
+    CHECK(t.current_pressure_tier() == BudgetPressureTier::Medium);
+    CHECK(t.bytes_to_reclaim() == 0u);
+    CHECK(t.current_cap() == 0u);
+
+    // Streaming another 238 MiB (total 1466 MiB, matching Iter 7 3D streaming) crosses Critical (>= 92%)
+    // while staying 100% lossless (cap == 0) and triggering cold LRU eviction down to ~1044 MiB (68%).
+    t.register_texture(4, 238ull << 20, /*frame=*/5, /*pinned=*/false, /*evictable=*/true);
+    t.note_created(238ull << 20);
+    CHECK(t.current_pressure_tier() == BudgetPressureTier::Critical);
+    CHECK(t.current_cap() == 0u);
+    const uint64_t goal = t.bytes_to_reclaim();
+    CHECK(goal > (421ull << 20) && goal < (422ull << 20));  // 1466 - 1044.48 MiB
+    const auto cands = t.select_eviction_candidates(/*current_frame=*/5);
+    CHECK(cands.size() == 1u && cands[0].resource_id == 2u && cands[0].bytes == (512ull << 20));
+    t.note_destroyed(cands[0].bytes);
+    t.note_lru_evicted(cands[0].resource_id, cands[0].bytes);
+    CHECK(!t.is_reclaim_active());  // 954 MiB <= 1044.48 MiB low watermark
+    CHECK(t.bytes_to_reclaim() == 0u);
+    CHECK(t.current_cap() == 0u);
+    CHECK(t.stats().cap_changes == 0u);
+}
 }  // namespace
 
 int main() {
@@ -443,6 +480,7 @@ int main() {
     test_pending_textures_stay_out_of_host_use();
     test_cap_floor_bitwidth_oracle_and_exact_pct_boundaries();
     test_lossless_pressure_mip_cap_disabled();
+    test_lossless_1536mib_default_budget_reclaim_headroom();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
