@@ -135,7 +135,7 @@ fn assert_wgsl_and_reflection_in_sync(out: &Rdna2WgslOutput) -> naga::Module {
         .iter()
         .filter_map(|(_, var)| {
             let rb = var.binding?;
-            if rb.group == 3 && rb.binding != 5 {
+            if rb.group == 3 && rb.binding != 5 && rb.binding != 6 {
                 None
             } else {
                 Some((rb.group, rb.binding))
@@ -166,6 +166,7 @@ fn assert_wgsl_and_reflection_in_sync(out: &Rdna2WgslOutput) -> naga::Module {
             rt_arena: out.rt_arena,
             rect_list_expanded: out.rect_list_expanded,
             ro_pack: out.ro_pack.as_ref(),
+            st_spill: out.st_spill.as_ref(),
         }],
         &SidecarBuildOptions::default(),
     );
@@ -970,10 +971,23 @@ fn s74_pack_summary_sidecar_and_compat_audit_report_d3d12_limits_cleanly() {
     }
     cs_promoted.push(enc_sopp(0x01, 0));
 
-    // Shader 2: 10 distinct storage textures (> 8 D3D12 limit -> legitimately over-limit)
+    // Shader 2: 16 writable storage buffers (0 free SB headroom for `st_spill`) + 10 distinct
+    // storage textures (> 8 D3D12 limit -> legitimately over-limit).
     let mut cs_over_stex = Vec::new();
     cs_over_stex.push(enc_sop1(0x03, 20, 4));
     cs_over_stex.push(enc_sop1(0x03, 21, 0x80));
+    for i in 0u32..16 {
+        cs_over_stex.extend_from_slice(&enc_smem(
+            0x02,
+            24,
+            10,
+            0x7D,
+            ((10 + i) * 32) as i32,
+            false,
+            false,
+        ));
+        cs_over_stex.extend_from_slice(&enc_mubuf(0x1C, 0, true, false, 0, 1, 6, 0x7D));
+    }
     for i in 0u32..10 {
         cs_over_stex.extend_from_slice(&enc_smem(0x03, 24, 10, 0x7D, (i * 32) as i32, false, false));
         cs_over_stex.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 4, 6, 0));

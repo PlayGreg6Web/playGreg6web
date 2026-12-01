@@ -250,8 +250,9 @@ fn tighter_bitmask_min_and_eq_zero_bound_inference_prevents_overbroad_storage_te
 fn bounded_indexed_storage_texture_fanout_over_8_trims_to_d3d12_limit_preserving_direct_uavs() {
     // 2 live direct Table `image_store` UAVs + 1 live `BoundedIndexed` (`s_cmp_lt_u32 s0, 8`)
     // = 10 raw storage textures (> 8 D3D12 limit).
-    // Post-ir_opt speculative bounded trimming caps total storage textures to 8 while preserving
-    // both direct Table UAVs and the first 6 CbvIndexedResourceHeap slots, all 100% reflected.
+    // Step 9 (`st_spill`, `@group(3) @binding(6)`) losslessly spills the 2 highest-slot UAVs
+    // while keeping both direct Table UAVs and the first 6 CbvIndexedResourceHeap slots direct,
+    // all 100% reflected with zero dropped writes.
     let mut words = Vec::new();
     words.push(enc_sop1(0x03, 32, 4)); // Table s4
     words.push(enc_sop1(0x03, 33, 0x80));
@@ -290,12 +291,19 @@ fn bounded_indexed_storage_texture_fanout_over_8_trims_to_d3d12_limit_preserving
         "every surviving binding must stay reflected: {:?}",
         out.bindings
     );
-    // Both direct Table UAVs must survive intact.
+    // Both direct Table UAVs must survive intact, and the 2 overflow UAVs must be losslessly
+    // spilled into `@group(3) @binding(6)` (`st_spill`) with zero dropped writes.
     assert!(out.bindings.iter().any(|b| b.kind == "storage-texture"
         && b.source == Some(WgslBindingSource::Table { user_sgpr: 4, table_byte_offset: 0x40 })));
     assert!(out.bindings.iter().any(|b| b.kind == "storage-texture"
         && b.source == Some(WgslBindingSource::Table { user_sgpr: 4, table_byte_offset: 0x60 })));
-    assert!(out.binding_pack.dead_bindings_pruned >= 2);
+    let sp = out
+        .st_spill
+        .as_ref()
+        .expect("st_spill must losslessly spill the 2 overflow UAVs into @group(3) @binding(6)");
+    assert_eq!((sp.group, sp.binding), (3, 6));
+    assert_eq!(sp.entries.len(), 2);
+    assert!(sp.entries.iter().all(|e| e.source.is_some()));
 }
 
 #[test]
@@ -719,6 +727,7 @@ fn sidecar_input_from_output<'a>(
         rt_arena: out.rt_arena,
         rect_list_expanded: out.rect_list_expanded,
         ro_pack: out.ro_pack.as_ref(),
+        st_spill: out.st_spill.as_ref(),
     }
 }
 
@@ -1097,6 +1106,7 @@ fn assert_module_wgsl_and_sidecar_parity(
             rt_arena,
             rect_list_expanded: false,
             ro_pack: None,
+            st_spill: None,
         }],
         &SidecarBuildOptions::default(),
     );

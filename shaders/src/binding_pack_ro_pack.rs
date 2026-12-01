@@ -2364,6 +2364,7 @@ mod tests {
                 rt_arena: false,
                 rect_list_expanded: false,
                 ro_pack: Some(&ro_pack),
+                st_spill: None,
             }],
             &SidecarBuildOptions::default(),
         );

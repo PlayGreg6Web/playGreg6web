@@ -267,6 +267,7 @@ pub struct Rdna2PackEntrySummary {
     pub mesh_output: Option<MeshOutputLayout>,
     pub rt_arena: bool,
     pub ro_pack: Option<crate::reflect::StageRoPack>,
+    pub st_spill: Option<crate::reflect::StageStSpill>,
     pub rt_prelude_version: Option<u32>,
     pub bvh_ops: u32,
     pub raw_address: bool,

@@ -305,6 +305,7 @@ impl Rdna2PackSummary {
                 rt_arena: e.rt_arena,
                 rect_list_expanded: e.rect_list_expanded,
                 ro_pack: e.ro_pack.as_ref(),
+                st_spill: e.st_spill.as_ref(),
             })
             .collect();
         StageReflectionSidecar::build(&inputs, options)

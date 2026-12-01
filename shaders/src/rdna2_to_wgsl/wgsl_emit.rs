@@ -9,7 +9,7 @@ use naga::valid::{
 use naga::{Binding, BuiltIn, Module, Statement};
 
 use crate::binding_pack::{
-    StageBindingLimits, compact_module_bindings_with_ro_pack, deduplicate_module_bindings,
+    StageBindingLimits, compact_module_bindings_with_packs, deduplicate_module_bindings,
     trim_speculative_bounded_storage_textures,
 };
 use crate::convert::{ShaderStage, format_shader_hash};
@@ -929,7 +929,7 @@ pub fn translate_rdna2_to_wgsl(
     // spillover using any freed storage-buffer headroom, and trim excess speculative
     // `BoundedIndexed` storage-texture dispatch arms only if live storage textures still > 8.
     let limits = StageBindingLimits::webgpu_d3d12();
-    let (mut binding_pack, ro_pack) = compact_module_bindings_with_ro_pack(
+    let (mut binding_pack, ro_pack, st_spill) = compact_module_bindings_with_packs(
         &mut module,
         &mut bindings,
         plan.rt_arena,
@@ -1370,6 +1370,7 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         mesh_output: plan.mesh_output,
         rt_arena: plan.rt_arena,
         ro_pack,
+        st_spill,
         rt_prelude_version: if plan.rt_arena {
             Some(RT_PRELUDE_VERSION)
         } else {

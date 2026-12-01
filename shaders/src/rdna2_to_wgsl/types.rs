@@ -594,6 +594,8 @@ pub enum WgslBindingSource {
     LaneIndexedSamplerHeap(LaneIndexedHeapSource),
     /// Runtime-managed read-only buffer compaction arena (`@group(3) @binding(5)` `pg6_ro_pack`).
     RoPack,
+    /// Runtime-managed over-limit storage-texture spill arena (`@group(3) @binding(6)` `pg6_st_spill`).
+    StSpill,
 }
 
 /// Reflected vertex input attribute fetched by a vertex stage (`stage_reflection.h`).
@@ -831,6 +833,9 @@ pub(crate) fn write_wgsl_bindings_json(
                 WgslBindingSource::RoPack => {
                     out.push_str("{\"ro_pack\": true}");
                 }
+                WgslBindingSource::StSpill => {
+                    out.push_str("{\"st_spill\": true}");
+                }
             }
         } else if let Some(reason) = b.unresolved_reason
             && !reason.is_empty()
@@ -953,6 +958,8 @@ pub struct Rdna2WgslOutput {
     pub rt_arena: bool,
     /// Optional read-only buffer pack descriptor (`@group(3) @binding(5)` `pg6_ro_pack`).
     pub ro_pack: Option<crate::reflect::StageRoPack>,
+    /// Optional storage-texture spill descriptor (`@group(3) @binding(6)` `pg6_st_spill`).
+    pub st_spill: Option<crate::reflect::StageStSpill>,
     pub rt_prelude_version: Option<u32>,
     pub bvh_ops: u32,
     pub raw_address: bool,
@@ -1047,6 +1054,13 @@ impl Rdna2WgslOutput {
         {
             out.push_str("  \"ro_pack\": ");
             rp.write_json(&mut out, "  ");
+            out.push_str(",\n");
+        }
+        if let Some(ref sp) = self.st_spill
+            && !sp.entries.is_empty()
+        {
+            out.push_str("  \"st_spill\": ");
+            sp.write_json(&mut out, "  ");
             out.push_str(",\n");
         }
         if let Some(ver) = self.rt_prelude_version {

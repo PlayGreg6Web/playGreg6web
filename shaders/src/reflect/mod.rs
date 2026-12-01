@@ -156,9 +156,10 @@ pub use self::pipeline::{LimitViolation, check_pipeline_limits, merge_pipeline, 
 pub use self::sidecar::{
     RO_PACK_BIND_GROUP, RO_PACK_BINDING, RoPackEntry, STAGE_REFLECTION_SCHEMA,
     STAGE_REFLECTION_VERSION_V1, STAGE_REFLECTION_VERSION_V2, STAGE_REFLECTION_VERSION_V3,
-    SidecarBinding, SidecarBindingKind, SidecarBindingLimitAudit, SidecarBindingSource,
-    SidecarBuildOptions, SidecarStageCensus, SidecarStageEntry, SidecarStageInput,
-    StageReflectionSidecar, StageRoPack,
+    ST_SPILL_BIND_GROUP, ST_SPILL_BINDING, SidecarBinding, SidecarBindingKind,
+    SidecarBindingLimitAudit, SidecarBindingSource, SidecarBuildOptions, SidecarStageCensus,
+    SidecarStageEntry, SidecarStageInput, StSpillEntry, StageReflectionSidecar, StageRoPack,
+    StageStSpill,
 };
 pub(crate) use self::types::pipeline_layout_hash;
 pub use self::types::{

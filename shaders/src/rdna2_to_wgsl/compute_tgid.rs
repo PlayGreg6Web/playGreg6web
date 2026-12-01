@@ -133,7 +133,8 @@ fn record_binding_source_user_sgprs(src: WgslBindingSource, smem_rbw_mask: u32, 
         }
         WgslBindingSource::StaticSampler { .. }
         | WgslBindingSource::InlineSampler { .. }
-        | WgslBindingSource::RoPack => {}
+        | WgslBindingSource::RoPack
+        | WgslBindingSource::StSpill => {}
     }
 }
 

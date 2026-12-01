@@ -1228,6 +1228,7 @@ fn sidecar_unresolved_reason_fallback_and_validation() {
         rt_arena: false,
         rect_list_expanded: false,
         ro_pack: None,
+        st_spill: None,
     };
 
     let opts = SidecarBuildOptions {
@@ -1295,6 +1296,7 @@ fn sidecar_unresolved_reason_fallback_and_validation() {
         rt_arena: false,
         rect_list_expanded: false,
         ro_pack: None,
+        st_spill: None,
     });
     let errs = bad_sidecar.validate();
     assert!(
@@ -1601,6 +1603,7 @@ fn sidecar_all_binding_kinds_and_indexed_heap_sources_roundtrip_and_validate() {
         rt_arena: true,
         rect_list_expanded: false,
         ro_pack: None,
+        st_spill: None,
     };
 
     let mut sidecar = StageReflectionSidecar::build(&[input], &SidecarBuildOptions::default());
@@ -1743,6 +1746,7 @@ fn sidecar_writable_without_source_skips_stage_and_validate_rejects_schema_viola
             rt_arena: false,
             rect_list_expanded: false,
             ro_pack: None,
+        st_spill: None,
         },
         SidecarStageInput {
             hash: 0x1234_5678_9ABC_DEF0,
@@ -1756,6 +1760,7 @@ fn sidecar_writable_without_source_skips_stage_and_validate_rejects_schema_viola
             rt_arena: false,
             rect_list_expanded: false,
             ro_pack: None,
+        st_spill: None,
         },
     ];
     for allow_ro in [true, false] {
@@ -1786,6 +1791,7 @@ fn sidecar_writable_without_source_skips_stage_and_validate_rejects_schema_viola
             rt_arena: false,
             rect_list_expanded: false,
             ro_pack: None,
+        st_spill: None,
         });
         sc
     };
@@ -1969,6 +1975,7 @@ fn sidecar_cbv_root_index_offset_serializes_and_validates() {
             rt_arena: false,
             rect_list_expanded: false,
             ro_pack: None,
+        st_spill: None,
         });
         sc
     };

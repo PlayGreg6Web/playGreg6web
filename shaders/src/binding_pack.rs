@@ -33,14 +33,17 @@ use crate::rdna2_to_wgsl::{
     CbvIndexedHeapSource, CbvRefSource, LaneIndexedHeapSource, MAX_CBV_VEC4_COUNT, WgslBindingInfo,
     WgslBindingSource,
 };
-use crate::reflect::{SidecarBinding, SidecarBindingKind, StageRoPack};
+use crate::reflect::{SidecarBinding, SidecarBindingKind, StageRoPack, StageStSpill};
 
 #[path = "binding_pack_ro_pack.rs"]
 mod ro_pack;
+#[path = "binding_pack_st_spill.rs"]
+mod st_spill;
 #[path = "binding_pack_unresolved.rs"]
 mod unresolved;
 
 pub use self::ro_pack::{RO_PACK_FN_LEN, RO_PACK_FN_U32, RO_PACK_FN_VEC4, RO_PACK_GLOBAL_NAME};
+pub use self::st_spill::{ST_SPILL_FN_STORE_RAW, ST_SPILL_GLOBAL_NAME};
 
 /// WebGPU/D3D12 hardware ceiling for `maxUniformBuffersPerShaderStage`.
 pub const WEBGPU_D3D12_MAX_UNIFORM_BUFFERS_PER_STAGE: usize = 12;
@@ -6539,6 +6542,10 @@ fn prune_unreferenced_and_preserved_bindings(
 /// 8. If the stage still exceeds `limits.max_uniform_buffers` or `limits.max_storage_buffers`,
 ///    losslessly pack excess read-only buffers (`var<uniform> Rdna2Cbv` and `var<storage, read>`)
 ///    into `@group(3) @binding(5)` (`pg6_ro_pack`, `#2419`, `#663`).
+/// 9. If the stage still exceeds `limits.max_storage_textures` and has at least one free storage
+///    buffer slot (`counts.storage_buffers + 1 <= limits.max_storage_buffers`), losslessly spill
+///    excess write-only `2d`/`3d` storage textures into `@group(3) @binding(6)` (`pg6_st_spill`,
+///    `#2419`, `#663`).
 pub fn compact_module_bindings(
     module: &mut Module,
     bindings: &mut Vec<WgslBindingInfo>,
@@ -6547,7 +6554,7 @@ pub fn compact_module_bindings(
     preserve_when_within_limits: &BTreeSet<(u32, u32)>,
     limits: StageBindingLimits,
 ) -> BindingPackStats {
-    compact_module_bindings_with_ro_pack(
+    compact_module_bindings_with_packs(
         module,
         bindings,
         rt_arena,
@@ -6568,6 +6575,27 @@ pub fn compact_module_bindings_with_ro_pack(
     preserve_when_within_limits: &BTreeSet<(u32, u32)>,
     limits: StageBindingLimits,
 ) -> (BindingPackStats, Option<StageRoPack>) {
+    let (stats, ro_pack, _st_spill) = compact_module_bindings_with_packs(
+        module,
+        bindings,
+        rt_arena,
+        has_mesh_output,
+        preserve_when_within_limits,
+        limits,
+    );
+    (stats, ro_pack)
+}
+
+/// Same as [`compact_module_bindings`], additionally returning both optional [`StageRoPack`]
+/// (Step 8, `@group(3) @binding(5)`) and [`StageStSpill`] (Step 9, `@group(3) @binding(6)`) tables.
+pub fn compact_module_bindings_with_packs(
+    module: &mut Module,
+    bindings: &mut Vec<WgslBindingInfo>,
+    rt_arena: bool,
+    has_mesh_output: bool,
+    preserve_when_within_limits: &BTreeSet<(u32, u32)>,
+    limits: StageBindingLimits,
+) -> (BindingPackStats, Option<StageRoPack>, Option<StageStSpill>) {
     let mut stats = BindingPackStats::default();
     stats.duplicate_bindings_folded += deduplicate_module_bindings(module, bindings);
 
@@ -6786,7 +6814,16 @@ pub fn compact_module_bindings_with_ro_pack(
     let ro_pack =
         ro_pack::pack_over_limit_readonly_buffers(module, bindings, rt_arena, has_mesh_output, limits);
 
-    (stats, ro_pack)
+    // Step 9: Lossless over-limit write-only storage-texture spill (`st_spill`, `@group(3) @binding(6)`).
+    let st_spill = st_spill::spill_over_limit_storage_textures(
+        module,
+        bindings,
+        rt_arena,
+        has_mesh_output,
+        limits,
+    );
+
+    (stats, ro_pack, st_spill)
 }
 
 fn mark_non_switch_image_store_globals<'a>(

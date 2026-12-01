@@ -1204,6 +1204,7 @@ fn s89_compute_root_vsharp_lshl_add_pack_ll_dynamic_or_and_setreg_resolve_zero_u
             rt_arena: out.rt_arena,
             rect_list_expanded: out.rect_list_expanded,
             ro_pack: out.ro_pack.as_ref(),
+            st_spill: out.st_spill.as_ref(),
         }],
         &SidecarBuildOptions::default(),
     );

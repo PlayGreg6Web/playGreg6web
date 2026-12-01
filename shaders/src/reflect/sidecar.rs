@@ -35,6 +35,12 @@ pub const RO_PACK_BIND_GROUP: u32 = 3;
 /// Reserved WebGPU binding index for the read-only buffer compaction arena (`@group(3) @binding(5)`).
 pub const RO_PACK_BINDING: u32 = 5;
 
+/// Reserved WebGPU bind group for the over-limit storage-texture spill arena (`@group(3) @binding(6)`).
+pub const ST_SPILL_BIND_GROUP: u32 = 3;
+
+/// Reserved WebGPU binding index for the over-limit storage-texture spill arena (`@group(3) @binding(6)`).
+pub const ST_SPILL_BINDING: u32 = 6;
+
 /// Binding kind vocabulary for `playgta6-stage-reflection` sidecars (`stage_reflection.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SidecarBindingKind {
@@ -153,6 +159,8 @@ pub enum SidecarBindingSource {
     RtArena,
     /// Runtime-managed read-only buffer compaction arena (`@group(3) @binding(5)` `pg6_ro_pack`).
     RoPack,
+    /// Runtime-managed over-limit storage-texture spill arena (`@group(3) @binding(6)` `pg6_st_spill`).
+    StSpill,
     /// Sidecar v3 (`version >= 3`) unresolved read-only binding source.
     Unresolved {
         reason: Option<String>,
@@ -206,6 +214,7 @@ impl From<WgslBindingSource> for SidecarBindingSource {
             WgslBindingSource::LaneIndexedResourceHeap(h) => Self::LaneIndexedResourceHeap(h),
             WgslBindingSource::LaneIndexedSamplerHeap(h) => Self::LaneIndexedSamplerHeap(h),
             WgslBindingSource::RoPack => Self::RoPack,
+            WgslBindingSource::StSpill => Self::StSpill,
         }
     }
 }
@@ -364,6 +373,9 @@ impl SidecarBindingSource {
             Self::RoPack => {
                 out.push_str("{\"ro_pack\": true}");
             }
+            Self::StSpill => {
+                out.push_str("{\"st_spill\": true}");
+            }
             Self::Unresolved { reason } => {
                 if let Some(label) = reason.as_deref().filter(|r| is_safe_sidecar_label(r)) {
                     out.push_str("{\"unresolved\": ");
@@ -518,6 +530,70 @@ impl StageRoPack {
     }
 }
 
+/// One write-only storage texture spilled into a stage's `@group(3) @binding(6)` `pg6_st_spill`
+/// atomic storage buffer (`#2419`, `#663`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StSpillEntry {
+    /// Contiguous 0-based slot index (`0..M`).
+    pub slot: u32,
+    /// Original storage texture view dimension (`"2d"` or `"3d"`).
+    pub view_dimension: &'static str,
+    /// Numeric WebGPU storage format code from the original `SidecarBinding` (e.g. `22` for `rgba8unorm`).
+    pub storage_format: u8,
+    /// Original descriptor origin (`None` serializes as `null`).
+    pub source: Option<SidecarBindingSource>,
+}
+
+impl StSpillEntry {
+    fn write_json(&self, out: &mut String) {
+        let _ = write!(out, "{{\"slot\": {}, \"view_dimension\": ", self.slot);
+        write_json_string(out, self.view_dimension);
+        let _ = write!(
+            out,
+            ", \"storage_format\": {}, \"source\": ",
+            self.storage_format
+        );
+        match &self.source {
+            Some(src) => src.write_json(out),
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
+}
+
+/// Optional stage-level storage-texture spill table (`"st_spill"` in `playgta6-stage-reflection`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageStSpill {
+    pub group: u32,
+    pub binding: u32,
+    pub entries: Vec<StSpillEntry>,
+}
+
+impl StageStSpill {
+    /// Render `"st_spill"` JSON object body with the given leading indentation.
+    pub(crate) fn write_json(&self, out: &mut String, indent: &str) {
+        out.push_str("{\n");
+        let _ = writeln!(out, "{indent}  \"group\": {},", self.group);
+        let _ = writeln!(out, "{indent}  \"binding\": {},", self.binding);
+        if self.entries.is_empty() {
+            let _ = writeln!(out, "{indent}  \"entries\": []");
+        } else {
+            let _ = writeln!(out, "{indent}  \"entries\": [");
+            for (i, entry) in self.entries.iter().enumerate() {
+                let _ = write!(out, "{indent}    ");
+                entry.write_json(out);
+                out.push_str(if i + 1 < self.entries.len() {
+                    ",\n"
+                } else {
+                    "\n"
+                });
+            }
+            let _ = writeln!(out, "{indent}  ]");
+        }
+        let _ = write!(out, "{indent}}}");
+    }
+}
+
 /// One stage record inside a `playgta6-stage-reflection` sidecar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidecarStageEntry {
@@ -536,6 +612,8 @@ pub struct SidecarStageEntry {
     pub rect_list_expanded: bool,
     /// Optional read-only buffer pack descriptor (`@group(3) @binding(5)` `pg6_ro_pack`).
     pub ro_pack: Option<StageRoPack>,
+    /// Optional storage-texture spill descriptor (`@group(3) @binding(6)` `pg6_st_spill`).
+    pub st_spill: Option<StageStSpill>,
 }
 
 /// Borrowed input for building a `StageReflectionSidecar` from translated stages.
@@ -552,6 +630,7 @@ pub struct SidecarStageInput<'a> {
     pub rt_arena: bool,
     pub rect_list_expanded: bool,
     pub ro_pack: Option<&'a StageRoPack>,
+    pub st_spill: Option<&'a StageStSpill>,
 }
 
 /// Options controlling `StageReflectionSidecar::build`.
@@ -745,6 +824,40 @@ impl StageReflectionSidecar {
                 }
             }
 
+            let mut st_spill_out: Option<StageStSpill> = None;
+            if !stage_skipped
+                && let Some(sp) = input.st_spill
+                && !sp.entries.is_empty()
+            {
+                let mut entries = Vec::with_capacity(sp.entries.len());
+                for se in &sp.entries {
+                    match &se.source {
+                        None | Some(SidecarBindingSource::Unresolved { .. }) => {
+                            // Soundness invariant: spilled writable storage textures MUST have a
+                            // resolved descriptor source, matching direct `storage_texture` bindings.
+                            sidecar.census.skipped_writable_without_source += 1;
+                            stage_skipped = true;
+                            break;
+                        }
+                        Some(src) => {
+                            entries.push(StSpillEntry {
+                                slot: se.slot,
+                                view_dimension: se.view_dimension,
+                                storage_format: se.storage_format,
+                                source: Some(src.clone()),
+                            });
+                        }
+                    }
+                }
+                if !stage_skipped {
+                    st_spill_out = Some(StageStSpill {
+                        group: sp.group,
+                        binding: sp.binding,
+                        entries,
+                    });
+                }
+            }
+
             if stage_skipped {
                 sidecar.census.skipped_stages += 1;
                 if input.stage == ShaderStage::Compute {
@@ -779,6 +892,7 @@ impl StageReflectionSidecar {
                 rt_arena: input.rt_arena,
                 rect_list_expanded: input.stage == ShaderStage::Vertex && input.rect_list_expanded,
                 ro_pack: ro_pack_out,
+                st_spill: st_spill_out,
             };
             sidecar.stages.insert(entry.hash, entry);
         }
@@ -848,6 +962,13 @@ impl StageReflectionSidecar {
             if let Some(ref rp) = entry.ro_pack {
                 for re in &rp.entries {
                     ver = ver.max(re.source.min_sidecar_version());
+                }
+            }
+            if let Some(ref sp) = entry.st_spill {
+                for se in &sp.entries {
+                    if let Some(ref src) = se.source {
+                        ver = ver.max(src.min_sidecar_version());
+                    }
                 }
             }
         }
@@ -976,6 +1097,22 @@ impl StageReflectionSidecar {
                         if b.kind != SidecarBindingKind::ReadOnlyStorage {
                             errors.push(format!(
                                 "stage {hash_hex}: ro_pack binding @group({}) @binding({}) must have kind read_only_storage, got {}",
+                                b.group,
+                                b.binding,
+                                b.kind.as_str()
+                            ));
+                        }
+                    }
+                    SidecarBindingSource::StSpill => {
+                        if b.group != ST_SPILL_BIND_GROUP || b.binding != ST_SPILL_BINDING {
+                            errors.push(format!(
+                                "stage {hash_hex}: st_spill binding @group({}) @binding({}) must be @group({ST_SPILL_BIND_GROUP}) @binding({ST_SPILL_BINDING})",
+                                b.group, b.binding
+                            ));
+                        }
+                        if b.kind != SidecarBindingKind::Storage {
+                            errors.push(format!(
+                                "stage {hash_hex}: st_spill binding @group({}) @binding({}) must have kind storage, got {}",
                                 b.group,
                                 b.binding,
                                 b.kind.as_str()
@@ -1258,6 +1395,7 @@ impl StageReflectionSidecar {
                     }
                     match &re.source {
                         SidecarBindingSource::RoPack
+                        | SidecarBindingSource::StSpill
                         | SidecarBindingSource::RtArena
                         | SidecarBindingSource::StaticSampler { .. }
                         | SidecarBindingSource::InlineSampler { .. }
@@ -1340,6 +1478,121 @@ impl StageReflectionSidecar {
                     "stage {hash_hex}: ro_pack binding declared without stage ro_pack entries"
                 ));
             }
+
+            let has_st_spill_binding = entry
+                .bindings
+                .iter()
+                .any(|b| b.source == SidecarBindingSource::StSpill);
+            if let Some(ref sp) = entry.st_spill {
+                if sp.group != ST_SPILL_BIND_GROUP || sp.binding != ST_SPILL_BINDING {
+                    errors.push(format!(
+                        "stage {hash_hex}: st_spill table @group({}) @binding({}) must be @group({ST_SPILL_BIND_GROUP}) @binding({ST_SPILL_BINDING})",
+                        sp.group, sp.binding
+                    ));
+                }
+                if sp.entries.is_empty() {
+                    errors.push(format!(
+                        "stage {hash_hex}: st_spill table must contain at least one entry"
+                    ));
+                }
+                if !has_st_spill_binding {
+                    errors.push(format!(
+                        "stage {hash_hex}: st_spill table present without matching @group({ST_SPILL_BIND_GROUP}) @binding({ST_SPILL_BINDING}) st_spill binding"
+                    ));
+                }
+                for (idx, se) in sp.entries.iter().enumerate() {
+                    if se.slot != idx as u32 {
+                        errors.push(format!(
+                            "stage {hash_hex}: st_spill entry {idx} has non-contiguous slot {} (expected {idx})",
+                            se.slot
+                        ));
+                    }
+                    if !matches!(se.view_dimension, "2d" | "3d") {
+                        errors.push(format!(
+                            "stage {hash_hex}: st_spill slot {} has invalid view_dimension '{}' (must be \"2d\" or \"3d\")",
+                            se.slot, se.view_dimension
+                        ));
+                    }
+                    if let Some(ref src) = se.source {
+                        match src {
+                            SidecarBindingSource::StSpill
+                            | SidecarBindingSource::RoPack
+                            | SidecarBindingSource::RtArena
+                            | SidecarBindingSource::Unresolved { .. }
+                            | SidecarBindingSource::StaticSampler { .. }
+                            | SidecarBindingSource::InlineSampler { .. }
+                            | SidecarBindingSource::SamplerHeap { .. }
+                            | SidecarBindingSource::CbvIndexedSamplerHeap(_)
+                            | SidecarBindingSource::LaneIndexedSamplerHeap(_) => {
+                                errors.push(format!(
+                                    "stage {hash_hex}: st_spill slot {} has disallowed source {:?}",
+                                    se.slot, src
+                                ));
+                            }
+                            SidecarBindingSource::RootDescriptor {
+                                table_byte_offset: Some(tbo),
+                                ..
+                            } if tbo % 32 != 0 => {
+                                errors.push(format!(
+                                    "stage {hash_hex}: st_spill slot {} root_descriptor table_byte_offset {tbo} is not 32-byte aligned",
+                                    se.slot
+                                ));
+                            }
+                            SidecarBindingSource::ResourceHeap { index_shift, .. }
+                                if *index_shift >= 32 =>
+                            {
+                                errors.push(format!(
+                                    "stage {hash_hex}: st_spill slot {} resource_heap shift {index_shift} must be < 32",
+                                    se.slot
+                                ));
+                            }
+                            SidecarBindingSource::CbvIndexedResourceHeap(h) => {
+                                if h.shift >= 32 {
+                                    errors.push(format!(
+                                        "stage {hash_hex}: st_spill slot {} cbv_indexed_resource_heap shift {} must be < 32",
+                                        se.slot, h.shift
+                                    ));
+                                }
+                                validate_cbv_dword(
+                                    &mut errors,
+                                    "st_spill.cbv_indexed_resource_heap",
+                                    sp.group,
+                                    sp.binding,
+                                    h.byte_offset,
+                                    h.bit_offset,
+                                    h.mask,
+                                    h.index_offset,
+                                );
+                            }
+                            SidecarBindingSource::LaneIndexedResourceHeap(h) => {
+                                if h.shift >= 32 {
+                                    errors.push(format!(
+                                        "stage {hash_hex}: st_spill slot {} lane_indexed_resource_heap shift {} must be < 32",
+                                        se.slot, h.shift
+                                    ));
+                                }
+                                if let Some(wb) = h.window_base {
+                                    validate_cbv_dword(
+                                        &mut errors,
+                                        "st_spill.lane_indexed_resource_heap.window_base",
+                                        sp.group,
+                                        sp.binding,
+                                        wb.byte_offset,
+                                        wb.bit_offset,
+                                        wb.mask,
+                                        wb.index_offset,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            } else if has_st_spill_binding {
+                errors.push(format!(
+                    "stage {hash_hex}: st_spill binding declared without stage st_spill entries"
+                ));
+            }
         }
 
         errors
@@ -1400,6 +1653,12 @@ impl StageReflectionSidecar {
             {
                 out.push_str(",\n      \"ro_pack\": ");
                 rp.write_json(out, "      ");
+            }
+            if let Some(ref sp) = entry.st_spill
+                && !sp.entries.is_empty()
+            {
+                out.push_str(",\n      \"st_spill\": ");
+                sp.write_json(out, "      ");
             }
             out.push_str("\n    }");
         });
@@ -1502,6 +1761,18 @@ impl StageReflectionSidecar {
                     }
                 }
             };
+            let st_spill = match stage_val.get("st_spill") {
+                Some(SidecarJson::Null) | None => None,
+                Some(v) => {
+                    let sp = parse_sidecar_st_spill(v)
+                        .map_err(|e| format!("stage {hash_key}: st_spill: {e}"))?;
+                    if sp.entries.is_empty() {
+                        None
+                    } else {
+                        Some(sp)
+                    }
+                }
+            };
 
             stages.insert(
                 hash,
@@ -1516,6 +1787,7 @@ impl StageReflectionSidecar {
                     rt_arena,
                     rect_list_expanded,
                     ro_pack,
+                    st_spill,
                 },
             );
         }
@@ -2081,6 +2353,9 @@ fn parse_sidecar_source(val: &SidecarJson, allow_null: bool) -> Result<SidecarBi
     if val.get("ro_pack").and_then(SidecarJson::as_bool) == Some(true) {
         return Ok(SidecarBindingSource::RoPack);
     }
+    if val.get("st_spill").and_then(SidecarJson::as_bool) == Some(true) {
+        return Ok(SidecarBindingSource::StSpill);
+    }
     if val.get("rt_arena").and_then(SidecarJson::as_bool) == Some(true) {
         return Ok(SidecarBindingSource::RtArena);
     }
@@ -2294,6 +2569,56 @@ fn parse_sidecar_ro_pack(val: &SidecarJson) -> Result<StageRoPack, String> {
         });
     }
     Ok(StageRoPack {
+        group,
+        binding,
+        entries,
+    })
+}
+
+fn parse_sidecar_st_spill(val: &SidecarJson) -> Result<StageStSpill, String> {
+    let group = val
+        .get("group")
+        .and_then(SidecarJson::as_u32)
+        .ok_or_else(|| "missing \"group\"".to_string())?;
+    let binding = val
+        .get("binding")
+        .and_then(SidecarJson::as_u32)
+        .ok_or_else(|| "missing \"binding\"".to_string())?;
+    let arr = val
+        .get("entries")
+        .and_then(SidecarJson::as_array)
+        .ok_or_else(|| "missing array \"entries\"".to_string())?;
+    let mut entries = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let slot = item
+            .get("slot")
+            .and_then(SidecarJson::as_u32)
+            .ok_or_else(|| format!("entries[{idx}]: missing \"slot\""))?;
+        let dim_str = item
+            .get("view_dimension")
+            .and_then(SidecarJson::as_str)
+            .ok_or_else(|| format!("entries[{idx}]: missing \"view_dimension\""))?;
+        let view_dimension = intern_view_dimension(dim_str)
+            .ok_or_else(|| format!("entries[{idx}]: unknown view_dimension '{dim_str}'"))?;
+        let storage_format = item
+            .get("storage_format")
+            .and_then(SidecarJson::as_u8)
+            .ok_or_else(|| format!("entries[{idx}]: missing \"storage_format\""))?;
+        let source = match item.get("source") {
+            Some(SidecarJson::Null) | None => None,
+            Some(s) => Some(
+                parse_sidecar_source(s, false)
+                    .map_err(|e| format!("entries[{idx}]: source: {e}"))?,
+            ),
+        };
+        entries.push(StSpillEntry {
+            slot,
+            view_dimension,
+            storage_format,
+            source,
+        });
+    }
+    Ok(StageStSpill {
         group,
         binding,
         entries,

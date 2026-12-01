@@ -190,6 +190,7 @@ fn build_single_stage_sidecar(
             rt_arena: out.rt_arena,
             rect_list_expanded: out.rect_list_expanded,
             ro_pack: out.ro_pack.as_ref(),
+            st_spill: out.st_spill.as_ref(),
         }],
         options,
     );
@@ -541,6 +542,7 @@ fn s90_unresolved_reason_descriptor_loaded_from_cbv_or_buffer_and_sidecar_preced
             rt_arena: false,
             rect_list_expanded: false,
             ro_pack: None,
+            st_spill: None,
         }],
         &SidecarBuildOptions {
             allow_unresolved_readonly: true,
@@ -563,6 +565,7 @@ fn s90_unresolved_reason_descriptor_loaded_from_cbv_or_buffer_and_sidecar_preced
             rt_arena: false,
             rect_list_expanded: false,
             ro_pack: None,
+            st_spill: None,
         }],
         &SidecarBuildOptions::default(),
     );
