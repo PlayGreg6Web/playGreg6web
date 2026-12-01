@@ -25,6 +25,7 @@
 #include "gpu/d3d12_xs_exports.h"
 #include "guest/audio_probes.h"
 #include "guest/browser_parity_limit.h"
+#include "guest/browser_parity_peaks.h"
 #include "guest/fault_gate.h"
 #include "guest/guest_probe.h"
 #include "guest/hash_registry_scan.h"
@@ -112,6 +113,7 @@ std::atomic<bool> g_stop_requested{false};  // request_boot_stop
 std::atomic<const char*> g_stop_fault_kind{nullptr};  // request_boot_stop_fault (string literal)
 std::mutex g_stop_fault_mutex;
 std::string g_stop_fault_message;  // under g_stop_fault_mutex
+BrowserParityPeakTracker g_parity_peaks;  // browser-parity running peaks (reporting only)
 
 using os::PageProtect;
 using os::VirtualMemoryArena;
@@ -721,6 +723,13 @@ uint64_t elapsed_ms() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                      std::chrono::steady_clock::now() - boot().start)
                                      .count());
+}
+
+// The last recorded boot milestone: the boot phase a background sampler attributes a reading to.
+const char* current_milestone_name() {
+    BootState& b = boot();
+    std::lock_guard<std::mutex> lock(b.mutex);
+    return b.milestones.empty() ? "start" : b.milestones.back().name;
 }
 
 // Records a W40 boot milestone and logs it as `[boot] <NAME> <text>`.
@@ -2857,6 +2866,7 @@ std::string fault_record_json(const FaultRecord& f) {
         if (!stop_msg.empty()) {
             o += ", \"message\": " + json_string(stop_msg);
         }
+        o += ", \"browser_parity_peaks\": " + g_parity_peaks.json();
     }
     o += ", \"registers\": ";
     if (regs != nullptr) {
@@ -3442,6 +3452,9 @@ std::string build_report() {
         }
         o += "],\n";
     }
+#ifndef __EMSCRIPTEN__
+    o += "  \"browser_parity\": {\"peaks\": " + g_parity_peaks.json() + "},\n";
+#endif
     if (!build_info_json().empty()) {
         o += "  \"build\": " + build_info_json() + ",\n";
     }
@@ -3720,6 +3733,7 @@ void log_fault_brief() {
         if (!stop_msg.empty()) {
             o += ", \"message\": " + json_string(stop_msg);
         }
+        o += ", \"browser_parity_peaks\": " + g_parity_peaks.json();
     }
     o += ", \"callers\": [";
     const size_t callers = std::min<size_t>(f.frames.size(), 4);
@@ -3896,6 +3910,7 @@ void run_guest(const BootConfig& config) {
 class BrowserParityMonitor {
 public:
     BrowserParityMonitor() {
+        g_parity_peaks.reset();
         thread_ = std::thread([this] { run(); });
     }
     ~BrowserParityMonitor() { stop(); }
@@ -3928,6 +3943,7 @@ private:
             const os::HostMemorySample mem = os::host_memory_sample(false);
             const std::string dstorage = os::scarlett::guest_api::dstorage_debug_state();
             const BrowserParityLiveSample sample = make_browser_parity_sample(mem, dstorage);
+            g_parity_peaks.observe(sample, elapsed_ms(), current_milestone_name());
             const BrowserParityBreach breach = check_browser_parity_limits(sample);
             if (breach.exceeded) {
                 os::log(breach.message);

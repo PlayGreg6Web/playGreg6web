@@ -78,6 +78,34 @@ def _bytes(v: Any) -> str:
     return str(v)
 
 
+# Live browser-parity ceilings the native guard samples (runtime/guest/browser_parity_peaks.h):
+# report key -> (label, unit).
+_PARITY_PEAK_METRICS = (("thread_count", "threads", "count"), ("host_private_bytes", "host private", "bytes"),
+                        ("gpu_local_bytes", "gpu local", "bytes"), ("dstorage_busy_ms", "dstorage busy", "ms"))
+
+
+def parity_margin_line(report: dict[str, Any]) -> str | None:
+    """One line of the running peak of each browser-parity ceiling: peak/ceiling (percent) at time [phase],
+    e.g. "threads 99/64 (155%) at 3.6 s [entry]". Read from `browser_parity.peaks` (every native boot report) or,
+    failing that, the `browser_parity_peaks` of a browser_parity_limit fault record; None without samples."""
+    peaks = _d(_d(report.get("browser_parity")).get("peaks")) or _d(_d(report.get("fault_record")).get("browser_parity_peaks"))
+    if not _n(peaks.get("samples")):
+        return None
+    parts = []
+    for key, label, unit in _PARITY_PEAK_METRICS:
+        m = _d(peaks.get(key))
+        value, limit = _n(m.get("peak")), _n(m.get("limit"))
+        if value <= 0 or limit <= 0:
+            parts.append(f"{label} n/a")
+            continue
+        fmt = (lambda v: f"{v / 1000:.1f} s") if unit == "ms" else _bytes if unit == "bytes" else (lambda v: f"{int(v)}")
+        percent = _n(m.get("percent")) or value * 100 / limit
+        phase = m.get("phase")
+        parts.append(f"{label} {fmt(value)}/{fmt(limit)} ({percent:.0f}%) at {_n(m.get('at_ms')) / 1000:.1f} s"
+                     + (f" [{phase}]" if isinstance(phase, str) and phase else ""))
+    return f"parity margins ({_i(peaks.get('sample_interval_ms'))} ms samples): " + "; ".join(parts)
+
+
 def _dur(ms: Any) -> str:
     s = _n(ms) / 1000
     return f"{int(s // 60)}m{s % 60:04.1f}s" if s >= 60 else f"{s:.1f}s"
@@ -769,6 +797,9 @@ def summarize(report: dict[str, Any], syms: "gs.PeSymbols | None" = None, hard_s
     if pw:
         L.append(f"prewarm: {_i(pw.get('prewarmed'))} built, {_i(pw.get('hit_before_use'))} hit before use, "
                  f"{_i(pw.get('wasted'))} wasted, {_i(pw.get('failed'))} failed")
+    margins = parity_margin_line(report)
+    if margins:
+        L.append(margins)
     parity_findings = bpg.evaluate_browser_parity(report)
     if parity_findings:
         L += bpg.format_browser_parity_lines(parity_findings)

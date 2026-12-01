@@ -82,6 +82,25 @@ class BootSummaryTest(unittest.TestCase):
         self.assertNotIn("host memory", bs.summarize(base()))
         self.assertNotIn("compile bursts", bs.summarize(base() | {"host_memory": {"peak": None, "compile": {"bursts": 0}}}))
 
+    def test_parity_margin_line(self):
+        gib = 1024 ** 3
+        peaks = {"sample_interval_ms": 1000, "samples": 12,
+                 "thread_count": {"peak": 99, "limit": 64, "percent": 154.7, "at_ms": 3600, "phase": "entry"},
+                 "host_private_bytes": {"peak": 5 * gib, "limit": 12 * gib, "percent": 41.7, "at_ms": 9000, "phase": "title"},
+                 "gpu_local_bytes": {"peak": 0, "limit": 3 * gib, "percent": 0.0, "at_ms": None, "phase": None},
+                 "dstorage_busy_ms": {"peak": 1280, "limit": 30000, "percent": 4.3, "at_ms": 7500, "phase": "title"}}
+        b = base()
+        b["browser_parity"] = {"peaks": peaks}
+        out = bs.summarize(b)
+        self.assertIn("parity margins (1,000 ms samples): threads 99/64 (155%) at 3.6 s [entry]; "
+                      "host private 5.0 GiB/12.0 GiB (42%) at 9.0 s [title]; gpu local n/a; "
+                      "dstorage busy 1.3 s/30.0 s (4%) at 7.5 s [title]", out)
+        # Fault record fallback (a browser_parity_limit stop carries the peaks too); nothing without samples.
+        fault = base() | {"fault_record": {"kind": "browser_parity_limit", "browser_parity_peaks": peaks}}
+        self.assertIn("threads 99/64 (155%)", bs.summarize(fault))
+        self.assertNotIn("parity margins", bs.summarize(base()))
+        self.assertNotIn("parity margins", bs.summarize(base() | {"browser_parity": {"peaks": None}}))
+
     def test_folded_screen_segment(self):
         b = base()
         b["screen_timeline"].append({"start_time": 27904, "end_time": 888918, "presents": 1169,

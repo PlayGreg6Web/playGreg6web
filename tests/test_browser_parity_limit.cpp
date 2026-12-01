@@ -1,15 +1,18 @@
 // Always-on live Chrome Wasm64 browser-parity ceiling checks (guest/browser_parity_limit.h) and
 // `browser_parity_limit` fault-record emission in `guest/boot.cpp` (#2419, #663).
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "guest/boot.h"
 #include "guest/browser_parity_limit.h"
+#include "guest/browser_parity_peaks.h"
 #include "guest/guest_runtime.h"
 #include "os/host_memory_attribution.h"
 #include "os/image_loader.h"
@@ -287,6 +290,8 @@ void guest_callee(GuestState* state) {
 }
 
 void guest_entry_trigger_parity_stop(GuestState* state) {
+    // Outlive one monitor interval so the guard samples (and records peaks) before the stop.
+    std::this_thread::sleep_for(std::chrono::milliseconds(kBrowserParitySampleIntervalMs + 300));
     request_boot_stop_fault("browser_parity_limit", g_expected_parity_message);
     // Any indirect dispatch checks `g_stop_requested` -> `g_stop_fault_kind` and halts as Fault.
     __playgta6_indirect_call(state, kTestCallee);
@@ -332,8 +337,60 @@ void test_boot_fault_record_emission() {
         const std::string_view fr_tail = std::string_view(result.report_json).substr(fr_pos);
         CHECK(fr_tail.find("\"kind\": \"browser_parity_limit\"") != std::string_view::npos);
         CHECK(fr_tail.find("\"message\": \"" + breach.message + "\"") != std::string_view::npos);
+        CHECK(fr_tail.find("\"browser_parity_peaks\": {\"sample_interval_ms\": 1000") != std::string_view::npos);
     }
+    CHECK(result.report_json.find("\"browser_parity\": {\"peaks\": {\"sample_interval_ms\": 1000") != std::string::npos);
     reset_boot();
+}
+
+void test_peaks_track_running_maximum() {
+    BrowserParityPeaks peaks;
+    CHECK(browser_parity_peaks_json(peaks) == "null");  // no sample yet: no peaks claimed
+
+    BrowserParityLiveSample s;
+    s.thread_count = 40;
+    s.host_private_bytes = 4 * kGiB;
+    s.dstorage_busy_ms = 1280;
+    observe_browser_parity_peaks(peaks, s, 1000, "dll_main");
+    s.thread_count = 99;  // a new peak, over the ceiling
+    s.host_private_bytes = 2 * kGiB;  // lower: keeps the earlier peak
+    s.dstorage_busy_ms = 0;
+    observe_browser_parity_peaks(peaks, s, 3600, "entry");
+    s.thread_count = 99;  // a tie keeps the first time and phase
+    observe_browser_parity_peaks(peaks, s, 4600, "title");
+
+    CHECK(peaks.samples == 3);
+    CHECK(peaks.metrics[0].value == 99 && peaks.metrics[0].at_ms == 3600 && peaks.metrics[0].phase == "entry");
+    CHECK(peaks.metrics[1].value == 4 * kGiB && peaks.metrics[1].at_ms == 1000 && peaks.metrics[1].phase == "dll_main");
+    CHECK(peaks.metrics[2].value == 0);
+    CHECK(peaks.metrics[3].value == 1280 && peaks.metrics[3].at_ms == 1000);
+    CHECK(browser_parity_percent(99, BrowserParityLimits::kMaxThreads) > 154.6);
+    CHECK(browser_parity_percent(99, BrowserParityLimits::kMaxThreads) < 154.8);
+    CHECK(browser_parity_percent(5, 0) == 0.0);  // never divides by a zero limit
+
+    const std::string json = browser_parity_peaks_json(peaks);
+    CHECK(json.find("{\"sample_interval_ms\": 1000, \"samples\": 3, ") == 0);
+    CHECK(json.find("\"thread_count\": {\"peak\": 99, \"limit\": 64, \"percent\": 154.7, \"at_ms\": 3600, \"phase\": \"entry\"}") != std::string::npos);
+    CHECK(json.find("\"host_private_bytes\": {\"peak\": 4294967296, \"limit\": 12884901888, \"percent\": 33.3, ") != std::string::npos);
+    CHECK(json.find("\"gpu_local_bytes\": {\"peak\": 0, \"limit\": 3221225472, \"percent\": 0.0, \"at_ms\": null, \"phase\": null}") != std::string::npos);
+    CHECK(json.find("\"dstorage_busy_ms\": {\"peak\": 1280, \"limit\": 30000, \"percent\": 4.3, ") != std::string::npos);
+
+    // The peaks never decide a stop: observing an over-ceiling sample leaves the guard's verdict to it.
+    BrowserParityLiveSample over;
+    over.thread_count = 99;
+    CHECK(check_browser_parity_limits(over).exceeded);
+}
+
+void test_peak_tracker_reset_and_phase_escaping() {
+    BrowserParityPeakTracker tracker;
+    BrowserParityLiveSample s;
+    s.thread_count = 7;
+    tracker.observe(s, 250, "a\"b");
+    CHECK(tracker.snapshot().samples == 1);
+    CHECK(tracker.json().find("\"phase\": \"a\\\"b\"") != std::string::npos);
+    tracker.reset();
+    CHECK(tracker.snapshot().samples == 0);
+    CHECK(tracker.json() == "null");
 }
 
 }  // namespace
@@ -345,6 +402,8 @@ int main() {
     test_first_breach_precedence();
     test_parse_dstorage_busy_ms();
     test_unavailable_platform_fields_guarded();
+    test_peaks_track_running_maximum();
+    test_peak_tracker_reset_and_phase_escaping();
     test_boot_fault_record_emission();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
