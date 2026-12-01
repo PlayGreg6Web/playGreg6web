@@ -25,6 +25,16 @@ use super::unresolved_reason::{
     UnresolvedReason, classify_unresolved_descriptor, join_unresolved_reason,
 };
 
+#[path = "origin_analysis_lane.rs"]
+mod origin_analysis_lane;
+use origin_analysis_lane::{
+    LaneAuxState, collect_writelane_vgpr_mask, eval_distinct_lane_add_vop2_like,
+    eval_distinct_lane_add_vop3, eval_sop1_lane_bitscan, eval_unknown_plus_lane_sop2,
+    is_const_plus_scc_carry_hi, is_distinct_lane_add_sop2, is_lane_derived_sgpr, is_writelane_vgpr,
+    resolve_waterfall_lane_base_sload, update_sop1_pair_lane_aux, update_sop1_u32_lane_aux,
+    update_sop2_pair_lane_aux, update_sop2_u32_lane_aux, update_sopk_lane_aux,
+};
+
 #[inline]
 fn operand_reason(state: &OriginState, src: u8) -> UnresolvedReason {
     if src <= MAX_TRACKED_SGPR {
@@ -189,9 +199,12 @@ fn resolve_src_origin_with_m0(
     }
 }
 
-pub(super) fn step_origin_state(
+#[allow(clippy::too_many_arguments)]
+fn step_origin_state(
     shader_bytes: &[u8],
     state: &mut OriginState,
+    aux: &mut LaneAuxState,
+    writelane_vgpr_mask: &[u64; 4],
     inst_idx: usize,
     inst: &Rdna2Instruction,
     stage: ShaderStage,
@@ -377,20 +390,28 @@ pub(super) fn step_origin_state(
                         .and_then(|v| u8::try_from(v).ok())
                     && dst_reg <= MAX_TRACKED_SGPR
                 {
-                    let (next, src_r, propagated_bound) = if let Some(src_reg) = u32::from(*ssrc0)
-                        .checked_add(m0 >> 16)
-                        .and_then(|v| u8::try_from(v).ok())
+                    let (next, src_r, propagated_bound, src_lane) = if let Some(src_reg) =
+                        u32::from(*ssrc0)
+                            .checked_add(m0 >> 16)
+                            .and_then(|v| u8::try_from(v).ok())
                         && src_reg <= MAX_TRACKED_SGPR
                     {
                         (
                             resolve_src_origin_u8(src_reg, None, inst_idx, &state.origins),
                             state.sgpr_reason(src_reg),
                             state.sgpr_bound(src_reg),
+                            is_lane_derived_sgpr(state, aux, src_reg),
                         )
                     } else {
-                        (SgprOrigin::Unknown, UnresolvedReason::UnsupportedSaluOp, 0)
+                        (
+                            SgprOrigin::Unknown,
+                            UnresolvedReason::UnsupportedSaluOp,
+                            0,
+                            false,
+                        )
                     };
                     state.set_sgpr_origin_with_reason(dst_reg, next, src_r);
+                    aux.sync(dst_reg, next, src_lane);
                     if propagated_bound > 0 {
                         state.set_sgpr_bound(dst_reg, propagated_bound);
                     }
@@ -406,7 +427,9 @@ pub(super) fn step_origin_state(
                         let next = resolve_src_origin_with_m0(*ssrc0, *literal, inst_idx, state);
                         let src_r = operand_reason(state, *ssrc0);
                         let propagated_bound = operand_u32_bound(state, *ssrc0, *literal);
+                        let src_lane = is_lane_derived_sgpr(state, aux, *ssrc0);
                         state.set_sgpr_origin_with_reason(dst_base, next, src_r);
+                        aux.sync(dst_base, next, src_lane);
                         if propagated_bound > 0 {
                             state.set_sgpr_bound(dst_base, propagated_bound);
                         }
@@ -420,16 +443,58 @@ pub(super) fn step_origin_state(
                         } else {
                             UnresolvedReason::UnwrittenSgpr
                         };
+                        let src_lo_lane = is_lane_derived_sgpr(state, aux, *ssrc0);
+                        let src_hi_lane = *ssrc0 <= MAX_TRACKED_SGPR_PAIR
+                            && is_lane_derived_sgpr(state, aux, ssrc0.saturating_add(1));
                         state.set_sgpr_origin_with_reason(dst_base, new_lo, src_lo_r);
+                        aux.sync(dst_base, new_lo, src_lo_lane);
                         clear_pending_xor_if(state, dst_base);
                         if let Some(hi_reg) = checked_tracked_sgpr_reg(dst_base, 1) {
                             state.set_sgpr_origin_with_reason(hi_reg, new_hi, src_hi_r);
+                            aux.sync(hi_reg, new_hi, src_hi_lane);
                             clear_pending_xor_if(state, hi_reg);
                         }
                     }
                 }
             } else if sop1_writes_pair(*op) {
                 if *sdst <= MAX_TRACKED_SGPR_PAIR {
+                    let prev_lo_orig = state.sgpr_origin(*sdst);
+                    let prev_hi_orig = state.sgpr_origin(sdst.saturating_add(1));
+                    let prev_lo_lane = is_lane_derived_sgpr(state, aux, *sdst);
+                    let prev_hi_lane = is_lane_derived_sgpr(state, aux, sdst.saturating_add(1));
+                    let (src_lo_orig, src_hi_orig) = if *op == 0x2F {
+                        if let Some(m0) = state.m0_const
+                            && let Some(base) =
+                                u32::from(*ssrc0).checked_add(m0).and_then(|v| u8::try_from(v).ok())
+                            && base <= MAX_TRACKED_SGPR_PAIR
+                        {
+                            resolve_src_pair_origins(base, None, inst_idx, &state.origins)
+                        } else {
+                            (SgprOrigin::Unknown, SgprOrigin::Unknown)
+                        }
+                    } else {
+                        resolve_src_pair_origins(*ssrc0, *literal, inst_idx, &state.origins)
+                    };
+                    let (src_lo_lane, src_hi_lane) = if *op == 0x2F {
+                        if let Some(m0) = state.m0_const
+                            && let Some(base) =
+                                u32::from(*ssrc0).checked_add(m0).and_then(|v| u8::try_from(v).ok())
+                            && base <= MAX_TRACKED_SGPR_PAIR
+                        {
+                            (
+                                is_lane_derived_sgpr(state, aux, base),
+                                is_lane_derived_sgpr(state, aux, base.saturating_add(1)),
+                            )
+                        } else {
+                            (false, false)
+                        }
+                    } else {
+                        (
+                            is_lane_derived_sgpr(state, aux, *ssrc0),
+                            *ssrc0 <= MAX_TRACKED_SGPR_PAIR
+                                && is_lane_derived_sgpr(state, aux, ssrc0.saturating_add(1)),
+                        )
+                    };
                     let prev_lo_r = state.sgpr_reason(*sdst);
                     let prev_hi_r = state.sgpr_reason(sdst.saturating_add(1));
                     let src_lo_r = operand_reason(state, *ssrc0);
@@ -659,6 +724,21 @@ pub(super) fn step_origin_state(
                         state.set_sgpr_origin_with_reason(hi_reg, new_hi, hi_reason);
                         clear_pending_xor_if(state, hi_reg);
                     }
+                    update_sop1_pair_lane_aux(
+                        aux,
+                        *op,
+                        *sdst,
+                        prev_lo_orig,
+                        prev_hi_orig,
+                        src_lo_orig,
+                        src_hi_orig,
+                        new_lo,
+                        new_hi,
+                        prev_lo_lane,
+                        prev_hi_lane,
+                        src_lo_lane,
+                        src_hi_lane,
+                    );
                     clear_pending_xor_if(state, *sdst);
                 } else if *sdst == MAX_TRACKED_SGPR {
                     let r = if *op == 0x21 {
@@ -667,10 +747,39 @@ pub(super) fn step_origin_state(
                         UnresolvedReason::UnsupportedSaluOp
                     };
                     state.set_sgpr_origin_with_reason(MAX_TRACKED_SGPR, SgprOrigin::Unknown, r);
+                    aux.clear(MAX_TRACKED_SGPR);
                     clear_pending_xor_if(state, MAX_TRACKED_SGPR);
                 }
             } else if !matches!(*op, 0x20 | 0x22) && *sdst <= MAX_TRACKED_SGPR {
                 let prev = state.sgpr_origin(*sdst);
+                let prev_lane = is_lane_derived_sgpr(state, aux, *sdst);
+                let src_origin_for_aux = if *op == 0x2E {
+                    if let Some(m0) = state.m0_const
+                        && let Some(base) =
+                            u32::from(*ssrc0).checked_add(m0).and_then(|v| u8::try_from(v).ok())
+                        && base <= MAX_TRACKED_SGPR
+                    {
+                        resolve_src_origin_u8(base, None, inst_idx, &state.origins)
+                    } else {
+                        SgprOrigin::Unknown
+                    }
+                } else {
+                    resolve_src_origin_with_m0(*ssrc0, *literal, inst_idx, state)
+                };
+                let src_lane = if *op == 0x2E {
+                    state
+                        .m0_const
+                        .and_then(|m0| {
+                            u32::from(*ssrc0)
+                                .checked_add(m0)
+                                .and_then(|v| u8::try_from(v).ok())
+                        })
+                        .is_some_and(|base| is_lane_derived_sgpr(state, aux, base))
+                } else {
+                    is_lane_derived_sgpr(state, aux, *ssrc0)
+                };
+                let src_hi_lane = *ssrc0 <= MAX_TRACKED_SGPR_PAIR
+                    && is_lane_derived_sgpr(state, aux, ssrc0.saturating_add(1));
                 let prev_r = state.sgpr_reason(*sdst);
                 let src_r = operand_reason(state, *ssrc0);
                 let next = match *op {
@@ -727,12 +836,15 @@ pub(super) fn step_origin_state(
                     }
                     0x0D..=0x18 => {
                         // s_bcnt0/1_i32_b32/b64, s_ff0/1_i32_b32/b64, s_flbit_i32_*
-                        eval_sop1_bitcount_const(state, *op).map_or(SgprOrigin::Unknown, |v| {
+                        if let Some(v) = eval_sop1_bitcount_const(state, *op) {
                             SgprOrigin::ConstImmediate {
                                 def_inst_idx: inst_idx,
                                 value: Some(v),
                             }
-                        })
+                        } else {
+                            eval_sop1_lane_bitscan(*op, *ssrc0, state, aux)
+                                .unwrap_or(SgprOrigin::Unknown)
+                        }
                     }
                     0x19 => {
                         // s_sext_i32_i8
@@ -859,6 +971,17 @@ pub(super) fn step_origin_state(
                     ),
                 };
                 state.set_sgpr_origin_with_reason(*sdst, next, next_reason);
+                update_sop1_u32_lane_aux(
+                    aux,
+                    *op,
+                    *sdst,
+                    prev,
+                    src_origin_for_aux,
+                    next,
+                    prev_lane,
+                    src_lane,
+                    src_hi_lane,
+                );
                 if propagated_bound > 0 {
                     state.set_sgpr_bound(*sdst, propagated_bound);
                 }
@@ -944,6 +1067,7 @@ pub(super) fn step_origin_state(
                 && *sdst <= MAX_TRACKED_SGPR
             {
                 let prev_origin = state.sgpr_origin(*sdst);
+                let prev_lane = is_lane_derived_sgpr(state, aux, *sdst);
                 let prev_bound = state.sgpr_bound(*sdst);
                 let prev_r = state.sgpr_reason(*sdst);
                 let imm = i32::from(*simm16 as i16);
@@ -1028,6 +1152,7 @@ pub(super) fn step_origin_state(
                     _ => UnresolvedReason::UnsupportedSaluOp,
                 };
                 state.set_sgpr_origin_with_reason(*sdst, next_sopk, sopk_reason);
+                update_sopk_lane_aux(aux, *op, *sdst, next_sopk, prev_lane);
                 clear_pending_xor_if(state, *sdst);
                 // s_call_b64 writes the 64-bit return PC into s[sdst:sdst+1].
                 if *op == 0x16
@@ -1038,6 +1163,7 @@ pub(super) fn step_origin_state(
                         SgprOrigin::Unknown,
                         UnresolvedReason::ShaderCallClobber,
                     );
+                    aux.clear(hi_reg);
                     clear_pending_xor_if(state, hi_reg);
                 }
             }
@@ -1130,8 +1256,10 @@ pub(super) fn step_origin_state(
                     (SgprOrigin::Unknown, SgprOrigin::Unknown)
                 };
                 state.set_sgpr_origin(*sdst, lo_orig);
+                aux.clear(*sdst);
                 if let Some(hi_reg) = checked_tracked_sgpr_reg(*sdst, 1) {
                     state.set_sgpr_origin(hi_reg, hi_orig);
+                    aux.clear(hi_reg);
                     clear_pending_xor_if(state, hi_reg);
                 }
                 clear_pending_xor_if(state, *sdst);
@@ -1144,6 +1272,13 @@ pub(super) fn step_origin_state(
                     let s1 = resolve_src_origin_u8(*ssrc1, *literal, inst_idx, &state.origins);
                     (s1, SgprOrigin::Unknown)
                 };
+                let s0_lo_lane = is_lane_derived_sgpr(state, aux, *ssrc0);
+                let s0_hi_lane = *ssrc0 <= MAX_TRACKED_SGPR_PAIR
+                    && is_lane_derived_sgpr(state, aux, ssrc0.saturating_add(1));
+                let s1_lo_lane = is_lane_derived_sgpr(state, aux, *ssrc1);
+                let s1_hi_lane = pair1
+                    && *ssrc1 <= MAX_TRACKED_SGPR_PAIR
+                    && is_lane_derived_sgpr(state, aux, ssrc1.saturating_add(1));
                 let mut next_pending_xor_pair = state.pending_xor_pair;
                 if let Some((r, _, _)) = next_pending_xor_pair
                     && (*sdst == r
@@ -1756,6 +1891,21 @@ pub(super) fn step_origin_state(
                     state.set_sgpr_origin_with_reason(hi_reg, new_hi, hi_reason);
                     clear_pending_xor_if(state, hi_reg);
                 }
+                update_sop2_pair_lane_aux(
+                    aux,
+                    *op,
+                    *sdst,
+                    s0_lo,
+                    s0_hi,
+                    s1_lo,
+                    s1_hi,
+                    new_lo,
+                    new_hi,
+                    s0_lo_lane,
+                    s0_hi_lane,
+                    s1_lo_lane,
+                    s1_hi_lane,
+                );
                 clear_pending_xor_if(state, *sdst);
                 if let Some(mask_b) = next_scc_mask_bound {
                     state.last_scc_mask_bound = Some(mask_b);
@@ -1767,6 +1917,8 @@ pub(super) fn step_origin_state(
             } else if *sdst <= MAX_TRACKED_SGPR {
                 let src0_origin = state.sgpr_origin(*ssrc0);
                 let src1_origin = state.sgpr_origin(*ssrc1);
+                let src0_lane = is_lane_derived_sgpr(state, aux, *ssrc0);
+                let src1_lane = is_lane_derived_sgpr(state, aux, *ssrc1);
                 let c0 = resolve_const_u32_with_m0(*ssrc0, *literal, state);
                 let c1 = resolve_const_u32_with_m0(*ssrc1, *literal, state);
                 let mut next_origin = SgprOrigin::Unknown;
@@ -1801,6 +1953,17 @@ pub(super) fn step_origin_state(
                                 def_inst_idx: inst_idx,
                                 value: None,
                             };
+                        } else if is_const_plus_scc_carry_hi(
+                            *sdst,
+                            *ssrc0,
+                            *ssrc1,
+                            &state.origins,
+                            prev_carry_lo,
+                        ) {
+                            next_origin = SgprOrigin::ConstImmediate {
+                                def_inst_idx: inst_idx,
+                                value: None,
+                            };
                         } else if let Some(imm) = c1 {
                             next_origin = apply_const_offset(src0_origin, imm as i32);
                         } else if let Some(imm) = c0 {
@@ -1813,6 +1976,16 @@ pub(super) fn step_origin_state(
                             && is_valid_carry_hi(*sdst, src1_origin, prev_carry_lo)
                         {
                             next_origin = src1_origin;
+                        } else if is_distinct_lane_add_sop2(
+                            *ssrc0,
+                            *ssrc1,
+                            src0_origin,
+                            src1_origin,
+                        ) {
+                            next_origin = SgprOrigin::LaneIndex {
+                                max_count: None,
+                                window_base: None,
+                            };
                         } else if let Some(combined) = combine_add_origins(src0_origin, src1_origin)
                         {
                             next_origin = combined;
@@ -1831,6 +2004,10 @@ pub(super) fn step_origin_state(
                                 def_inst_idx: inst_idx,
                                 base: PatchedDescBase::RootDescriptor { user_sgpr },
                             };
+                        } else if let Some(lane_sum) =
+                            eval_unknown_plus_lane_sop2(src0_origin, src1_origin)
+                        {
+                            next_origin = lane_sum;
                         }
                     }
                     // s_sub_u32 / s_sub_i32: constant fold, self-sub zero, table pointer - offset,
@@ -2680,6 +2857,16 @@ pub(super) fn step_origin_state(
                     )
                 };
                 state.set_sgpr_origin_with_reason(*sdst, next_origin, sop2_reason);
+                update_sop2_u32_lane_aux(
+                    aux,
+                    *op,
+                    *sdst,
+                    src0_origin,
+                    src1_origin,
+                    next_origin,
+                    src0_lane,
+                    src1_lane,
+                );
                 if next_bound > 0 {
                     state.set_sgpr_bound(*sdst, next_bound);
                 }
@@ -2754,6 +2941,7 @@ pub(super) fn step_origin_state(
             } else {
                 SgprOrigin::Unknown
             };
+            let soffset_is_lane = is_dynamic && is_lane_derived_sgpr(state, aux, *soffset);
 
             if matches!(*op, 0x08..=0x0C) {
                 // s_buffer_load_* consuming a V# in s[sbase_sgpr .. sbase_sgpr+3]
@@ -2789,6 +2977,7 @@ pub(super) fn step_origin_state(
                                         value: Some(val),
                                     },
                                 );
+                                aux.clear(reg);
                                 clear_pending_xor_if(state, reg);
                             }
                         }
@@ -2806,6 +2995,7 @@ pub(super) fn step_origin_state(
                                     SgprOrigin::Unknown,
                                     UnresolvedReason::DescriptorLoadedFromCbvOrBuffer,
                                 );
+                                aux.clear(reg);
                                 clear_pending_xor_if(state, reg);
                             }
                         }
@@ -3232,6 +3422,9 @@ pub(super) fn step_origin_state(
                     } else {
                         None
                     };
+                    let is_lane_cbv_read = soffset_is_lane
+                        && (resolved_cbv_base.is_some()
+                            || matches!(base_origin, SgprOrigin::LaneIndexedHeapDesc { .. }));
                     for k in 0..count {
                         if let Some(reg) = checked_tracked_sgpr_reg(*sdata, k) {
                             let next_orig = if let Some((cbv, base_off)) = loaded_cbv {
@@ -3259,6 +3452,11 @@ pub(super) fn step_origin_state(
                                     mask: u32::MAX,
                                     index_offset: Some(index_offset),
                                 }
+                            } else if is_lane_cbv_read {
+                                SgprOrigin::LaneIndex {
+                                    max_count: None,
+                                    window_base: None,
+                                }
                             } else {
                                 SgprOrigin::Unknown
                             };
@@ -3267,6 +3465,7 @@ pub(super) fn step_origin_state(
                                 next_orig,
                                 UnresolvedReason::DescriptorLoadedFromCbvOrBuffer,
                             );
+                            aux.sync(reg, next_orig, false);
                             clear_pending_xor_if(state, reg);
                         }
                     }
@@ -3296,6 +3495,7 @@ pub(super) fn step_origin_state(
                                             value: Some(word),
                                         },
                                     );
+                                    aux.clear(reg);
                                     clear_pending_xor_if(state, reg);
                                 }
                             }
@@ -3314,6 +3514,7 @@ pub(super) fn step_origin_state(
                                     SgprOrigin::Unknown,
                                     UnresolvedReason::DescriptorLoadedFromCbvOrBuffer,
                                 );
+                                aux.clear(reg);
                                 clear_pending_xor_if(state, reg);
                             }
                         }
@@ -3980,6 +4181,7 @@ pub(super) fn step_origin_state(
                             SgprOrigin::Unknown,
                             default_sload_reason,
                         );
+                        aux.clear(reg);
                         clear_pending_xor_if(state, reg);
                     }
                 }
@@ -4139,6 +4341,34 @@ pub(super) fn step_origin_state(
                                                 origin: heap,
                                             },
                                         );
+                                    }
+                                }
+                            }
+                            other
+                                if resolve_waterfall_lane_base_sload(
+                                    other,
+                                    count,
+                                    base_hi_is_const,
+                                    raw_in_single_desc_slot,
+                                )
+                                .is_some() =>
+                            {
+                                if let Some(heap) = resolve_waterfall_lane_base_sload(
+                                    other,
+                                    count,
+                                    base_hi_is_const,
+                                    raw_in_single_desc_slot,
+                                ) {
+                                    for k in 0..count {
+                                        if let Some(reg) = checked_tracked_sgpr_reg(*sdata, k) {
+                                            state.set_sgpr_origin(
+                                                reg,
+                                                SgprOrigin::LaneIndexedHeapDesc {
+                                                    def_inst_idx: inst_idx,
+                                                    origin: heap,
+                                                },
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -4479,6 +4709,29 @@ pub(super) fn step_origin_state(
                                 }
                             }
                         }
+                    } else if count <= 2
+                        && soffset_is_lane
+                        && matches!(
+                            base_origin,
+                            SgprOrigin::UserTable { .. }
+                                | SgprOrigin::TableDesc { .. }
+                                | SgprOrigin::LaneIndexedHeapDesc { .. }
+                        )
+                    {
+                        for k in 0..count {
+                            if let Some(reg) = checked_tracked_sgpr_reg(*sdata, k) {
+                                let lane_orig = SgprOrigin::LaneIndex {
+                                    max_count: None,
+                                    window_base: None,
+                                };
+                                state.set_sgpr_origin_with_reason(
+                                    reg,
+                                    lane_orig,
+                                    default_sload_reason,
+                                );
+                                aux.set(reg, true);
+                            }
+                        }
                     } else if matches!(*op, 0x02 | 0x03 | 0x04) && (*sdata % 2 == 0) {
                         for k in 0..count {
                             if let Some(reg) = checked_tracked_sgpr_reg(*sdata, k) {
@@ -4547,6 +4800,7 @@ pub(super) fn step_origin_state(
                                 restored,
                                 UnresolvedReason::VgprSpillUntracked,
                             );
+                            aux.sync(sd, restored, false);
                             clear_pending_xor_if(state, sd);
                         }
                     }
@@ -4580,6 +4834,7 @@ pub(super) fn step_origin_state(
                 let dst = vopc_sdwab_sdst(*op, *src0, *literal).unwrap_or(106);
                 if dst <= MAX_TRACKED_SGPR {
                     state.set_sgpr_origin(dst, SgprOrigin::Unknown);
+                    aux.clear(dst);
                     clear_pending_xor_if(state, dst);
                     if !is_wave32
                         && dst <= MAX_TRACKED_SGPR_PAIR
@@ -4587,6 +4842,7 @@ pub(super) fn step_origin_state(
                         && let Some(hi) = checked_tracked_sgpr_reg(dst, 1)
                     {
                         state.set_sgpr_origin(hi, SgprOrigin::Unknown);
+                        aux.clear(hi);
                         clear_pending_xor_if(state, hi);
                     }
                 }
@@ -4600,23 +4856,35 @@ pub(super) fn step_origin_state(
             literal,
         } => {
             taint_sgpr_if_loaded(&mut collector, &state.origins, *src0);
-            let next_lane_origin = eval_valu_lane_origin_vop2_like(
+            let next_lane_origin = eval_distinct_lane_add_vop2_like(
                 state,
                 *op,
                 *src0,
                 256 + u16::from(*vsrc1),
                 *literal,
                 inst_idx,
-            );
+            )
+            .unwrap_or_else(|| {
+                eval_valu_lane_origin_vop2_like(
+                    state,
+                    *op,
+                    *src0,
+                    256 + u16::from(*vsrc1),
+                    *literal,
+                    inst_idx,
+                )
+            });
             clear_vgpr_origins(state, *vdst);
             if let Some(orig) = next_lane_origin {
                 state.set_vgpr_origin(*vdst, orig);
             }
             if vop2_is_co_ci(*op) {
                 state.set_sgpr_origin(106, SgprOrigin::Unknown);
+                aux.clear(106);
                 clear_pending_xor_if(state, 106);
                 if !is_wave32 {
                     state.set_sgpr_origin(107, SgprOrigin::Unknown);
+                    aux.clear(107);
                     clear_pending_xor_if(state, 107);
                 }
             }
@@ -4673,12 +4941,14 @@ pub(super) fn step_origin_state(
                 let sd7 = *sd & 0x7F;
                 if sd7 <= MAX_TRACKED_SGPR {
                     state.set_sgpr_origin(sd7, SgprOrigin::Unknown);
+                    aux.clear(sd7);
                     clear_pending_xor_if(state, sd7);
                     if !is_wave32
                         && sd7 % 2 == 0
                         && let Some(hi) = checked_tracked_sgpr_reg(sd7, 1)
                     {
                         state.set_sgpr_origin(hi, SgprOrigin::Unknown);
+                        aux.clear(hi);
                         clear_pending_xor_if(state, hi);
                     }
                 }
@@ -4688,12 +4958,14 @@ pub(super) fn step_origin_state(
                     let sd = *vdst & 0x7F;
                     if sd <= MAX_TRACKED_SGPR {
                         state.set_sgpr_origin(sd, SgprOrigin::Unknown);
+                        aux.clear(sd);
                         clear_pending_xor_if(state, sd);
                         if !is_wave32
                             && sd % 2 == 0
                             && let Some(hi) = checked_tracked_sgpr_reg(sd, 1)
                         {
                             state.set_sgpr_origin(hi, SgprOrigin::Unknown);
+                            aux.clear(hi);
                             clear_pending_xor_if(state, hi);
                         }
                     }
@@ -4737,6 +5009,7 @@ pub(super) fn step_origin_state(
                         restored,
                         UnresolvedReason::VgprSpillUntracked,
                     );
+                    aux.sync(sd, restored, false);
                     clear_pending_xor_if(state, sd);
                 }
             } else if *op == 0x1E5 {
@@ -4806,7 +5079,8 @@ pub(super) fn step_origin_state(
                         } else {
                             let uniform = normalize_read_origin(state.vgpr_origin(vsrc));
                             if uniform == SgprOrigin::Unknown {
-                                if lane_opt.is_some()
+                                if (lane_opt.is_some()
+                                    || !is_writelane_vgpr(writelane_vgpr_mask, vsrc))
                                     && state
                                         .lane_origins
                                         .range((vsrc, 0)..=(vsrc, u8::MAX))
@@ -4831,12 +5105,16 @@ pub(super) fn step_origin_state(
                         (SgprOrigin::Unknown, UnresolvedReason::VgprSpillUntracked)
                     };
                     state.set_sgpr_origin_with_reason(sd, restored, reason);
+                    aux.sync(sd, restored, false);
                     clear_pending_xor_if(state, sd);
                 }
             } else {
-                let next_lane_origin = eval_valu_lane_origin_vop3(
+                let next_lane_origin = eval_distinct_lane_add_vop3(
                     state, *op, *src0, *src1, *src2, *literal, inst_idx,
-                );
+                )
+                .unwrap_or_else(|| {
+                    eval_valu_lane_origin_vop3(state, *op, *src0, *src1, *src2, *literal, inst_idx)
+                });
                 clear_vgpr_origins(state, *vdst);
                 if let Some(orig) = next_lane_origin {
                     state.set_vgpr_origin(*vdst, orig);
@@ -6482,6 +6760,7 @@ pub(super) fn analyze_vsharp_indirections(
     }
 
     let is_wave32 = detect_wave32_program(active);
+    let writelane_vgpr_mask = collect_writelane_vgpr_mask(active);
     let cfg = ControlFlowGraph::from_instructions(active);
     let unreferenced_user_sgprs =
         compute_unreferenced_initial_user_sgprs(active, &cfg, stage, is_mesh, is_wave32);
@@ -6503,6 +6782,7 @@ pub(super) fn analyze_vsharp_indirections(
     // Use an ordered `BTreeSet` worklist (lowest block ID first = near-RPO, deduplicated) so
     // chained `if/else` diamonds converge linearly without burning the per-block visit budget.
     let mut block_in: Vec<Option<OriginState>> = vec![None; num_blocks];
+    let mut block_aux_in: Vec<LaneAuxState> = vec![LaneAuxState::default(); num_blocks];
     let mut visits: Vec<u8> = vec![0; num_blocks];
     let mut worklist: BTreeSet<BlockId> = BTreeSet::new();
     let mut pass1_def_aliases: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
@@ -6535,6 +6815,7 @@ pub(super) fn analyze_vsharp_indirections(
             continue;
         };
         state.clone_from(in_state);
+        let mut aux = block_aux_in.get(bid).copied().unwrap_or_default();
         for inst_idx in block.instr_range.clone() {
             let Some(inst) = active.get(inst_idx) else {
                 continue;
@@ -6542,6 +6823,8 @@ pub(super) fn analyze_vsharp_indirections(
             step_origin_state(
                 shader_bytes,
                 &mut state,
+                &mut aux,
+                &writelane_vgpr_mask,
                 inst_idx,
                 inst,
                 stage,
@@ -6633,14 +6916,23 @@ pub(super) fn analyze_vsharp_indirections(
                 match succ_in {
                     None => {
                         *succ_in = Some(edge_state);
+                        if let Some(succ_aux) = block_aux_in.get_mut(succ) {
+                            *succ_aux = aux;
+                        }
                         worklist.insert(succ);
                     }
                     Some(existing) => {
-                        if existing.join_from(
+                        let aux_changed = block_aux_in
+                            .get_mut(succ)
+                            .is_some_and(|succ_aux| {
+                                succ_aux.join_from(&existing.origins, &aux, &edge_state.origins)
+                            });
+                        let state_changed = existing.join_from(
                             &edge_state,
                             &mut pass1_def_aliases,
                             &mut pass1_divergent_def_aliases,
-                        ) {
+                        );
+                        if aux_changed || state_changed {
                             worklist.insert(succ);
                         }
                     }
@@ -6649,14 +6941,23 @@ pub(super) fn analyze_vsharp_indirections(
                 match succ_in {
                     None => {
                         *succ_in = Some(state.clone());
+                        if let Some(succ_aux) = block_aux_in.get_mut(succ) {
+                            *succ_aux = aux;
+                        }
                         worklist.insert(succ);
                     }
                     Some(existing) => {
-                        if existing.join_from(
+                        let aux_changed = block_aux_in
+                            .get_mut(succ)
+                            .is_some_and(|succ_aux| {
+                                succ_aux.join_from(&existing.origins, &aux, &state.origins)
+                            });
+                        let state_changed = existing.join_from(
                             &state,
                             &mut pass1_def_aliases,
                             &mut pass1_divergent_def_aliases,
-                        ) {
+                        );
+                        if aux_changed || state_changed {
                             worklist.insert(succ);
                         }
                     }
@@ -6680,6 +6981,7 @@ pub(super) fn analyze_vsharp_indirections(
             .get_mut(bid)
             .and_then(Option::take)
             .unwrap_or_else(|| entry_state.clone());
+        let mut aux = block_aux_in.get(bid).copied().unwrap_or_default();
         for inst_idx in block.instr_range.clone() {
             let Some(inst) = active.get(inst_idx) else {
                 continue;
@@ -6687,6 +6989,8 @@ pub(super) fn analyze_vsharp_indirections(
             step_origin_state(
                 shader_bytes,
                 &mut state,
+                &mut aux,
+                &writelane_vgpr_mask,
                 inst_idx,
                 inst,
                 stage,
