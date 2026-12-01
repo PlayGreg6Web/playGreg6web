@@ -98,6 +98,10 @@ are silent**: the decoder's codebooks are not the real ones (0 of 530k frames de
   `dynamic_offset_unbounded`, 13 `unsupported_salu_op`). No runtime-side link is left; the fix is in the translator
   (tracked on #663). The runtime logs the unresolved binding entries per shader (#2485) and `tools/program_census.py`
   counts them. Chain and numbers: [NATIVE_PERF_NOTES.md](NATIVE_PERF_NOTES.md#4-the-3d-scene-is-still-black-translator-side).
+  **Root cause is translator-side, confirmed on the visibility VS itself** (2026-12-01, #663 comment 7313011320): the generated WGSL has no
+  `instance_index` (the native VS reads InstanceID from v3, so every instance reads instance 0) and the user SGPRs s10-s13 it reads as
+  scalars have no `root_constants` binding (they fold to 0), so every draw reads record 0 and is culled. The runtime-side checks found nothing.
+  The slot-trace labels that made buffers look like `null res` were a runtime logging bug, fixed in #2696.
 - **Known GPU hang.** One compute shader hangs the GPU (`0x1d5ef96dc60f41ea`: its loop bound comes from a wrapped 256 B dynamic-offset view;
   `0x15610435fedb6f03`, `0xc44a01d3b461347b` and `0x07e8dcfdd420edb4` load the same way but did not hang in a 1200 s boot
   with only the first skipped); the hang ends in a device loss and the title's 30 s watchdog. `-SafeSkips`
@@ -131,8 +135,16 @@ are silent**: the decoder's codebooks are not the real ones (0 of 530k frames de
   ceiling: threads > 64, host private > 12 GiB, GPU local > 3 GiB, DirectStorage stall > 30 s (owner decision, #2419). Threads now pass
   (62 / 64, #2650 / #2656 / #2657 / #2666); the run stops on GPU local ~4.84 GiB at ~53 s, before 3D, with host private at ~92 % (11.1 GiB)
   and DirectStorage no risk (max 1.28 s). Owner decisions pending: mip drops, recovery journal cap (#2679), a display resolution option.
-  Builds from before #2633 still run past the guard. Per-ceiling owners, peaks line (#2655), `--browser-profile`, how to measure:
+  Builds from before #2633 still run past the guard. `tools/boot_trend.py` (#2698, merged) now tabulates these runs; its medians for
+  2026-12-01, first half of the runs against the second half: frame time 29 to 19 ms, time to 3D 84 to 60 s, threads ~92 % of the limit, GPU memory ~83 %
+  (the Chrome percents come from `browser_parity.peaks`; runs on a busy host are left out). Per-ceiling owners, peaks line (#2655), `--browser-profile`, how to measure:
   [NATIVE_PERF_NOTES.md](NATIVE_PERF_NOTES.md#10-browser-parity-the-ceilings-native-boots-now-stop-at).
+- **Runtime ASan (#2699, open).** `PLAYGTA6_ASAN=ON` builds the native tree with AddressSanitizer (mimalloc and STL container annotations off;
+  recipe in `docs/RUNTIME_ASAN.md` once the PR merges). Its first run over the ctest suite found two defects, both fixed in the same PR: a
+  heap-use-after-free in `reset_com_bridge()` (host objects destroyed in hash order) and a stack-use-after-scope read of padding in `CompileCap`.
+- **Open flake: `win32_loader` heap stress (#2700, open).** It failed 4 times in 24 h on CI (2 on main, 2 on PR branches): a live 90-210 KB block
+  reads back mostly zero from +0, `HeapSize` intact. It never reproduces locally (1800 pinned runs). #2700 only adds checks to the test
+  (a refused fill is counted; each block is read back right after its own fill) to tell "never written" from "clobbered later"; no runtime change, cause unknown.
 - **Perf numbers need a quiet host.** A build or test run next to a boot makes it 3.5-7x slower from process start and also
   triggers the title's own pool-exhausted `int3` in a long loading window. The boot lock only serialises boots; `host_loaded` in
   the boot report (#2605) and `HOST BUSY` in `boot_ab.py` flag loaded runs ([PLAY_LOCALLY.md](PLAY_LOCALLY.md#one-boot-at-a-time-the-machine-wide-boot-lock)).
@@ -223,6 +235,7 @@ A run stopped or crashed? Start with [WHEN_IT_CRASHES.md](WHEN_IT_CRASHES.md).
 | `tools/boot_compare.py RUN RUN [RUN ...] [--draws 100-999] [--first-seconds N]` | One fixed table over a matched span for perf comparisons of long boots: frames, mean / median / p90 ms per frame (presents with the given draw count, in the first N seconds), executor ms and its split, render-thread flush, GPU ms, device errors root vs follow-on, device lost. Marks a run SUSPECT when the boot lock was off or its time span overlaps another listed run; warns when run lengths differ and no cutoff is set. Executor / flush / GPU rows are the whole-run draw-bucket phase, or all-draw 5 s windows when `--first-seconds` is set (the `basis` row says which) |
 | `tools/boot_ab.py [--control-harness A] [--candidate-harness B] [--repeats N] [--alternate] -- <run_native_boot args>` | Boots a control and a candidate back to back, each pair under one boot lock (released and re-queued between pairs; `--hold-lock session` for the whole session), and prints one table of per-side means (heavy-frame ms mean / median / p90, executor / encode / flush / GPU ms, device errors, traps, guest_sleep overshoot p50 / p90 / p99, power state) with delta and delta %. Flags a run HOST BUSY (exit 1) on guest_sleep overshoot p90 > 2 ms, another heavy process around the run, the lock off, or overlapping spans. `tools/boot_lock.py status\|wait\|run -- CMD` takes the same machine-wide lock for any other launcher |
 | `tools/run_history.py --root H:/ [--pattern 'pg6*'] [--since 3d] [--group-by commit] [--fail-on-regression]` | Read-only time-sorted table of past boot runs (commit from report/prebuilt.json, preset, duration, ending + hard-stop status, max screen, fps p50/p5, GPU errors, pack misses, underruns, private peak); `--group-by commit` compares commits per preset, `--fail-on-regression` exits 1 for scripted use |
+| `tools/make_save_template.py [--out DIR]` + `run_native_boot.py --preset world-direct --save-template DIR` | Boot straight into the world without the Legal / Terms setup screens, from a byte-for-byte copy of a save the game wrote itself (#2697, not yet boot-verified end to end; [PLAY_LOCALLY.md](PLAY_LOCALLY.md#straight-into-the-world---preset-world-direct)) |
 | `tools/boot_trend.py --root H:/ [--pattern 'pg6*'] [--since 3d] [--include-busy-in-summary] [--out FILE]` | Read-only Markdown trend over many boot reports: a five-line summary (first half of the runs against the second half: frame time, time to 3D, threads / host RAM / GPU memory as a percent of the Chrome limits), then one row per run (commit, settings without paths, host busy or ok, furthest screen, time to 3D, fps p50, GPU errors, the three Chrome percents). Built on `run_history.py` discovery; a run's own stop limit counts as ended, not as a fault |
 | `--dump-inputs`, `--dump-probe`, target dumps (`pg6_native_exec`) | Bound inputs per draw with the slot trace (#2455, #2471), coverage probe and raw integer target dumps with per-draw pipeline state (#2447), `--dump-targets-at` (#2212), `--screenshot-dir` (#2428) |
 | `--watch-gpu-va cs:0x<hash>` | Dispatch watch for GPU-hang diagnosis; names the dispatch and the resolved resource (#2418, #2485) |

@@ -192,6 +192,14 @@ Every in-world frame since stdpack4 is fully black even though 220-320 draws are
    CBV (b4/b5) of the 17 writers, which likely carry the instance counts and offsets, is the first lever. Those entries carry a
    register/space of `0xFFFFFFFF`, so the runtime has no location to resolve them from.
 
+Update 2026-12-01 (#663 comment 7313011320): static analysis of the visibility VS itself (pack10) adds a second translator-side cause that
+applies before any b6 data matters. The generated WGSL has no `@builtin(instance_index)`, so the native VS's InstanceID (v3) is 0 and
+every instance of a draw reads the same b6 range; and the user SGPRs s10-s13, which the VS reads as scalars (b4 record index, LOD
+branch, width terms), have no `root_constants` binding in the sidecar and fold to 0, so every draw reads b4 record 0. The VS culls a
+ribbon unless a per-instance b6 value is above 1e-4, which gives the observed zero coverage. Runtime-side checks (b6 binds the whole
+resource at +0, no alias offset, b3/b4/b5 decode to real ranges) found nothing. Translator asks, in order: `instance_index` into v3,
+then `root_constants` bindings for scalar-read user SGPRs. The earlier `[slot-trace]` `null res` labels were a runtime logging bug (#2696).
+
 Secondary: ~550 pipelines have a layout over a per-stage binding limit (worst 45 storage buffers vs the 16 the adapter allows),
 which shows up as ~380 root device errors per run (storage buffers in compute, uniform buffers in fragment) and ~35-90 async
 pipeline failures. They are the same families in every run; the boot report lists them per shader hash
