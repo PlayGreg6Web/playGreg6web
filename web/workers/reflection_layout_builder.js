@@ -225,6 +225,10 @@
 
   const MAX_WEBGPU_BIND_GROUPS = parser ? parser.MAX_WEBGPU_BIND_GROUPS : 4;
   const MAX_REFLECTED_GROUPS = parser ? parser.MAX_REFLECTED_GROUPS : 64;
+  const RO_PACK_BIND_GROUP = parser ? parser.RO_PACK_BIND_GROUP : 3;
+  const RO_PACK_BINDING = parser ? parser.RO_PACK_BINDING : 5;
+  const ST_SPILL_BIND_GROUP = parser ? parser.ST_SPILL_BIND_GROUP : 3;
+  const ST_SPILL_BINDING = parser ? parser.ST_SPILL_BINDING : 6;
   const U32_MAX = parser ? parser.U32_MAX : 0xffffffff;
   const SHADER_STAGE_BITS = parser
     ? parser.SHADER_STAGE_BITS
@@ -436,6 +440,46 @@
 
   const EMPTY_GROUP_DESCRIPTOR = Object.freeze({ entries: EMPTY_ARRAY });
   const FAST_BINDING_SLOTS = 32;
+
+  function reflectionHasRoPack(refl) {
+    if (!refl) return false;
+    if (refl.hasRoPack === true || refl.has_ro_pack === true) return true;
+    const rp = refl.roPack !== undefined ? refl.roPack : refl.ro_pack;
+    return isPlainObject(rp) && Array.isArray(rp.entries) && rp.entries.length > 0;
+  }
+
+  function reflectionHasStSpill(refl) {
+    if (!refl) return false;
+    if (refl.hasStSpill === true || refl.has_st_spill === true) return true;
+    const sp = refl.stSpill !== undefined ? refl.stSpill : refl.st_spill;
+    return isPlainObject(sp) && Array.isArray(sp.entries) && sp.entries.length > 0;
+  }
+
+  function isRawRoPackBinding(raw) {
+    return (
+      isPlainObject(raw) &&
+      isPlainObject(raw.source) &&
+      (raw.source.ro_pack === true || raw.source.kind === 'ro_pack')
+    );
+  }
+
+  function isRawStSpillBinding(raw) {
+    return (
+      isPlainObject(raw) &&
+      isPlainObject(raw.source) &&
+      (raw.source.st_spill === true || raw.source.kind === 'st_spill')
+    );
+  }
+
+  function groupEntriesHasBufferBinding(entries, binding, bufferType) {
+    for (let i = 0; i < entries.length; i += 1) {
+      const e = entries[i];
+      if (e && e.binding === binding && e.buffer && e.buffer.type === bufferType) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   function deepFreezeBindGroupLayoutDescriptors(descriptors) {
     if (descriptors.length === 0) {
@@ -861,6 +905,24 @@
           }
         }
         if (canFastPath) {
+          const needsRoPack = reflectionHasRoPack(refl);
+          const needsStSpill = reflectionHasStSpill(refl);
+          if (needsRoPack) {
+            const g3 = bgls[RO_PACK_BIND_GROUP];
+            const g3Entries = g3 && Array.isArray(g3.entries) ? g3.entries : EMPTY_ARRAY;
+            if (!groupEntriesHasBufferBinding(g3Entries, RO_PACK_BINDING, 'read-only-storage')) {
+              canFastPath = false;
+            }
+          }
+          if (canFastPath && needsStSpill) {
+            const g3 = bgls[ST_SPILL_BIND_GROUP];
+            const g3Entries = g3 && Array.isArray(g3.entries) ? g3.entries : EMPTY_ARRAY;
+            if (!groupEntriesHasBufferBinding(g3Entries, ST_SPILL_BINDING, 'storage')) {
+              canFastPath = false;
+            }
+          }
+        }
+        if (canFastPath) {
           if (maxGroupSeen < 0) {
             return freezeMode ? EMPTY_ARRAY : [];
           }
@@ -1023,13 +1085,47 @@
           }
           const source = isPlainObject(raw.layoutEntry) ? raw.layoutEntry : raw;
           const isTrusted = TRUSTED_LAYOUT_ENTRIES.has(source);
-          const entry = isTrusted
-            ? source
-            : normalizeLayoutEntry(
-                source,
-                `reflection(${entryPoint}).bindings[${bIdx}]`,
-                defaultVisibility
-              );
+          let entry;
+          if (isTrusted) {
+            entry = source;
+          } else if (
+            source === raw &&
+            source.buffer === undefined &&
+            source.sampler === undefined &&
+            source.texture === undefined &&
+            source.storageTexture === undefined &&
+            source.storage_texture === undefined &&
+            source.externalTexture === undefined &&
+            source.external_texture === undefined &&
+            (isRawRoPackBinding(raw) || isRawStSpillBinding(raw))
+          ) {
+            const isRoPack = isRawRoPackBinding(raw);
+            const rawVis = raw.visibility !== undefined ? raw.visibility : defaultVisibility;
+            const minSize =
+              raw.min_binding_size_bytes !== undefined && raw.min_binding_size_bytes !== null
+                ? raw.min_binding_size_bytes
+                : raw.minBindingSizeBytes !== undefined && raw.minBindingSizeBytes !== null
+                  ? raw.minBindingSizeBytes
+                  : 0;
+            entry = {
+              binding: raw.binding !== undefined ? raw.binding : isRoPack ? RO_PACK_BINDING : ST_SPILL_BINDING,
+              visibility:
+                rawVis !== undefined
+                  ? rawVis
+                  : SHADER_STAGE_BITS.VERTEX | SHADER_STAGE_BITS.FRAGMENT | SHADER_STAGE_BITS.COMPUTE,
+              buffer: {
+                type: isRoPack ? 'read-only-storage' : 'storage',
+                hasDynamicOffset: false,
+                minBindingSize: minSize,
+              },
+            };
+          } else {
+            entry = normalizeLayoutEntry(
+              source,
+              `reflection(${entryPoint}).bindings[${bIdx}]`,
+              defaultVisibility
+            );
+          }
           if (group >= maxBindGroups) {
             throw new ReflectionError(
               `Bind group index ${group} exceeds WebGPU maxBindGroups limit (${maxBindGroups}, valid range 0..${maxBindGroups - 1})`,
@@ -1095,6 +1191,76 @@
         throw new ManifestValidationError(
           `shader reflection '${entryPoint}' has neither bindGroupLayouts nor bindings`
         );
+      }
+
+      // Include runtime-owned group 3 ro_pack (@binding(5) read-only-storage) and
+      // st_spill (@binding(6) storage) buffer entries whenever declared on the stage,
+      // coexisting cleanly with rt_arena bindings 16..21 and multi-stage visibility OR-ing.
+      const synthHasRoPack = reflectionHasRoPack(refl);
+      const synthHasStSpill = reflectionHasStSpill(refl);
+      if (synthHasRoPack || synthHasStSpill) {
+        const synthVis =
+          defaultVisibility !== undefined
+            ? defaultVisibility
+            : SHADER_STAGE_BITS.VERTEX | SHADER_STAGE_BITS.FRAGMENT | SHADER_STAGE_BITS.COMPUTE;
+        for (let pass = 0; pass < 2; pass += 1) {
+          const isRoPass = pass === 0;
+          if (isRoPass ? !synthHasRoPack : !synthHasStSpill) continue;
+          const g = isRoPass ? RO_PACK_BIND_GROUP : ST_SPILL_BIND_GROUP;
+          const bSlot = isRoPass ? RO_PACK_BINDING : ST_SPILL_BINDING;
+          const bufType = isRoPass ? 'read-only-storage' : 'storage';
+          if (g >= maxBindGroups) {
+            throw new ReflectionError(
+              `Bind group index ${g} exceeds WebGPU maxBindGroups limit (${maxBindGroups}, valid range 0..${maxBindGroups - 1})`,
+              'GROUP_INDEX_OUT_OF_RANGE',
+              { group: g, maxBindGroups }
+            );
+          }
+          if (g > maxGroupSeen) {
+            maxGroupSeen = g;
+          }
+          let slots = denseSlots[g];
+          if (slots === undefined) {
+            slots = new Array(FAST_BINDING_SLOTS);
+            denseSlots[g] = slots;
+          }
+          const synthEntry = {
+            binding: bSlot,
+            visibility: synthVis,
+            buffer: {
+              type: bufType,
+              hasDynamicOffset: false,
+              minBindingSize: 0,
+            },
+          };
+          let existing = slots[bSlot];
+          if (existing === undefined) {
+            slots[bSlot] = synthEntry;
+            denseCounts[g] += 1;
+            if (bSlot > denseMaxBinding[g]) {
+              denseMaxBinding[g] = bSlot;
+            }
+          } else {
+            if (freezeMode && TRUSTED_LAYOUT_ENTRIES.has(existing)) {
+              existing = cloneLayoutEntry(existing);
+              slots[bSlot] = existing;
+            }
+            const reason = mergeLayoutEntriesInto(existing, synthEntry);
+            if (reason !== null) {
+              const firstSide = findFirstBindingConflictSide(list, i, g, bSlot, -1, -1, -1);
+              const secondSide = buildBindingConflictSide(
+                refl,
+                stage,
+                entryPoint,
+                g,
+                synthEntry,
+                isRoPass ? 'pg6_ro_pack' : 'pg6_st_spill',
+                true
+              );
+              throw new BindingConflictError(g, bSlot, firstSide, secondSide, reason);
+            }
+          }
+        }
       }
     }
 

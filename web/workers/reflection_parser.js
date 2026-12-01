@@ -52,6 +52,16 @@
   const RT_ARENA_LAST_BINDING = 21;
   const RT_ARENA_FULL_MASK = 0x3f;
 
+  /** Runtime-owned read-only buffer compaction arena (@group(3) @binding(5), #2419 / #663). */
+  const RO_PACK_BIND_GROUP = 3;
+  const RO_PACK_BINDING = 5;
+  const RO_PACK_MAX_ENTRIES = 256;
+
+  /** Runtime-owned over-limit storage-texture spill arena (@group(3) @binding(6), #2419 / #663). */
+  const ST_SPILL_BIND_GROUP = 3;
+  const ST_SPILL_BINDING = 6;
+  const ST_SPILL_MAX_ENTRIES = 256;
+
   /** Exact GFX10 S# dword count for #950 / S43 inline sampler sources. */
   const INLINE_SAMPLER_SDWORD_COUNT = 4;
 
@@ -86,6 +96,8 @@
     UNRESOLVED_WRITABLE_BINDING: 'UNRESOLVED_WRITABLE_BINDING',
     BINDING_ARRAYS_UNSUPPORTED: 'BINDING_ARRAYS_UNSUPPORTED',
     RT_ARENA_GROUP_CONFLICT: 'RT_ARENA_GROUP_CONFLICT',
+    RO_PACK_GROUP_CONFLICT: 'RO_PACK_GROUP_CONFLICT',
+    ST_SPILL_GROUP_CONFLICT: 'ST_SPILL_GROUP_CONFLICT',
   });
 
   /** WebGPU GPUShaderStage bitmask constants with headless/Node fallbacks. */
@@ -364,6 +376,8 @@
   const BIT_TABLE_BYTE_OFFSET = 1 << 11;
   const BIT_ROOT_CONSTANTS = 1 << 12;
   const BIT_ROOT_DESCRIPTOR = 1 << 13;
+  const BIT_RO_PACK = 1 << 14;
+  const BIT_ST_SPILL = 1 << 15;
 
   const SOURCE_KEY_BITS = Object.assign(Object.create(null), {
     sampler_heap: BIT_SAMPLER_HEAP,
@@ -375,6 +389,8 @@
     inline_sampler: BIT_INLINE_SAMPLER,
     unresolved: BIT_UNRESOLVED,
     rt_arena: BIT_RT_ARENA,
+    ro_pack: BIT_RO_PACK,
+    st_spill: BIT_ST_SPILL,
     static_sampler: BIT_STATIC_SAMPLER,
     user_sgpr: BIT_USER_SGPR,
     table_byte_offset: BIT_TABLE_BYTE_OFFSET,
@@ -383,7 +399,20 @@
   });
 
   const FROZEN_RT_ARENA_SOURCE = Object.freeze({ kind: 'rt_arena', rtArena: true });
+  const FROZEN_RO_PACK_SOURCE = Object.freeze({ kind: 'ro_pack', roPack: true });
+  const FROZEN_ST_SPILL_SOURCE = Object.freeze({ kind: 'st_spill', stSpill: true });
   const FROZEN_RESOURCE_HEAP_BARE_SOURCE = Object.freeze({ kind: 'resource_heap', resourceHeap: true });
+
+  const DISALLOWED_PACK_ENTRY_SOURCE_KINDS = Object.assign(Object.create(null), {
+    ro_pack: true,
+    st_spill: true,
+    rt_arena: true,
+    static_sampler: true,
+    inline_sampler: true,
+    sampler_heap: true,
+    cbv_indexed_sampler_heap: true,
+    lane_indexed_sampler_heap: true,
+  });
 
   function passthroughOrNull(value) {
     return value === undefined || value === null ? null : value;
@@ -766,6 +795,12 @@
         break;
       case 'rt_arena':
         key = 'rt:1';
+        break;
+      case 'ro_pack':
+        key = 'rp:1';
+        break;
+      case 'st_spill':
+        key = 'sp:1';
         break;
       default:
         return source;
@@ -2216,6 +2251,16 @@
         return FROZEN_RT_ARENA_SOURCE;
       }
       return { kind: 'rt_arena', rtArena: true };
+    } else if (mask === BIT_RO_PACK && rawSource.ro_pack === true) {
+      if (intSourcePool !== null) {
+        return FROZEN_RO_PACK_SOURCE;
+      }
+      return { kind: 'ro_pack', roPack: true };
+    } else if (mask === BIT_ST_SPILL && rawSource.st_spill === true) {
+      if (intSourcePool !== null) {
+        return FROZEN_ST_SPILL_SOURCE;
+      }
+      return { kind: 'st_spill', stSpill: true };
     }
 
     const hasSamplerHeap = (mask & BIT_SAMPLER_HEAP) !== 0;
@@ -2227,6 +2272,8 @@
     const hasInlineSampler = (mask & BIT_INLINE_SAMPLER) !== 0;
     const hasUnresolved = (mask & BIT_UNRESOLVED) !== 0;
     const hasRtArena = (mask & BIT_RT_ARENA) !== 0;
+    const hasRoPack = (mask & BIT_RO_PACK) !== 0;
+    const hasStSpill = (mask & BIT_ST_SPILL) !== 0;
     const hasStaticSampler = (mask & BIT_STATIC_SAMPLER) !== 0;
     const hasUserSgpr = (mask & BIT_USER_SGPR) !== 0;
     const hasTableByteOffset = (mask & BIT_TABLE_BYTE_OFFSET) !== 0;
@@ -2246,7 +2293,9 @@
       hasLaneSamplerHeap ||
       hasLaneResourceHeap ||
       hasUnresolved ||
-      hasRtArena;
+      hasRtArena ||
+      hasRoPack ||
+      hasStSpill;
 
     let parsed;
     if (hasResourceHeap && rawSource.resource_heap === true) {
@@ -2317,6 +2366,8 @@
         hasInlineSampler ||
         hasUnresolved ||
         hasRtArena ||
+        hasRoPack ||
+        hasStSpill ||
         hasStaticSampler ||
         hasUserSgpr ||
         hasTableByteOffset ||
@@ -2346,6 +2397,8 @@
         hasInlineSampler ||
         hasUnresolved ||
         hasRtArena ||
+        hasRoPack ||
+        hasStSpill ||
         hasStaticSampler ||
         hasUserSgpr ||
         hasTableByteOffset ||
@@ -2367,6 +2420,8 @@
       if (
         hasUnresolved ||
         hasRtArena ||
+        hasRoPack ||
+        hasStSpill ||
         hasStaticSampler ||
         hasUserSgpr ||
         hasTableByteOffset ||
@@ -2381,6 +2436,8 @@
       parsed = parseInlineSamplerBindingSource(rawSource.inline_sampler, path, '.inline_sampler');
     } else if (hasRtArena) {
       if (
+        hasRoPack ||
+        hasStSpill ||
         hasUnresolved ||
         hasStaticSampler ||
         hasUserSgpr ||
@@ -2399,6 +2456,49 @@
       parsed = {
         kind: 'rt_arena',
         rtArena: true,
+      };
+    } else if (hasRoPack) {
+      if (
+        hasStSpill ||
+        hasUnresolved ||
+        hasStaticSampler ||
+        hasUserSgpr ||
+        hasTableByteOffset ||
+        hasRootConstants ||
+        hasRootDescriptor
+      ) {
+        throw new ManifestValidationError(
+          'ro_pack source cannot be combined with other binding source fields',
+          resolveErrPath(path)
+        );
+      }
+      if (rawSource.ro_pack !== true) {
+        throw new ManifestValidationError('ro_pack source must be true', resolveErrPath(path, '.ro_pack'));
+      }
+      parsed = {
+        kind: 'ro_pack',
+        roPack: true,
+      };
+    } else if (hasStSpill) {
+      if (
+        hasUnresolved ||
+        hasStaticSampler ||
+        hasUserSgpr ||
+        hasTableByteOffset ||
+        hasRootConstants ||
+        hasRootDescriptor
+      ) {
+        throw new ManifestValidationError(
+          'st_spill source cannot be combined with other binding source fields',
+          resolveErrPath(path)
+        );
+      }
+      if (rawSource.st_spill !== true) {
+        throw new ManifestValidationError('st_spill source must be true', resolveErrPath(path, '.st_spill'));
+      }
+      parsed = {
+        kind: 'st_spill',
+        stSpill: true,
       };
     } else if (hasUnresolved) {
       if (
@@ -2531,7 +2631,7 @@
       );
     } else {
       throw new ManifestValidationError(
-        'unrecognized binding source (expected sampler_heap, resource_heap, cbv_indexed_*_heap, lane_indexed_*_heap, inline_sampler, unresolved, rt_arena, static_sampler, or user_sgpr)',
+        'unrecognized binding source (expected sampler_heap, resource_heap, cbv_indexed_*_heap, lane_indexed_*_heap, inline_sampler, unresolved, rt_arena, ro_pack, st_spill, static_sampler, or user_sgpr)',
         resolveErrPath(path)
       );
     }
@@ -2541,6 +2641,319 @@
 
   function parseBindingSource(rawSource, path = 'source', options = null) {
     return parseBindingSourceInternal(rawSource, path, options, null, null);
+  }
+
+  /**
+   * Parse and validate a stage-level `"ro_pack"` compaction descriptor
+   * (`{ group: 3, binding: 5, entries: [{ slot, kind ('uniform'|'read_only_storage'), min_binding_size_bytes?, source }] }`)
+   * matching `shaders/src/reflect/sidecar.rs` and `runtime/gpu/stage_reflection.cpp`.
+   *
+   * @param {unknown} rawRoPack
+   * @param {string | object} [path]
+   * @param {{ version?: number }} [options]
+   * @param {Map<number, object> | null} [intSourcePool]
+   * @param {Map<string, object> | null} [sourcePool]
+   * @returns {object}
+   */
+  function parseRoPackLayoutInternal(rawRoPack, path, options, intSourcePool, sourcePool) {
+    if (!isPlainObject(rawRoPack)) {
+      throw new ManifestValidationError('ro_pack must be an object', resolveErrPath(path));
+    }
+    if (!isNonNegativeInt(rawRoPack.group) || rawRoPack.group !== RO_PACK_BIND_GROUP) {
+      throw new ManifestValidationError(
+        `ro_pack.group must be ${RO_PACK_BIND_GROUP}, got ${JSON.stringify(rawRoPack.group)}`,
+        resolveErrPath(path, '.group')
+      );
+    }
+    if (!isNonNegativeInt(rawRoPack.binding) || rawRoPack.binding !== RO_PACK_BINDING) {
+      throw new ManifestValidationError(
+        `ro_pack.binding must be ${RO_PACK_BINDING}, got ${JSON.stringify(rawRoPack.binding)}`,
+        resolveErrPath(path, '.binding')
+      );
+    }
+    const rawEntries = rawRoPack.entries;
+    if (!Array.isArray(rawEntries) || rawEntries.length === 0 || rawEntries.length > RO_PACK_MAX_ENTRIES) {
+      throw new ManifestValidationError(
+        `ro_pack.entries must be a non-empty array with at most ${RO_PACK_MAX_ENTRIES} entries`,
+        resolveErrPath(path, '.entries')
+      );
+    }
+    const version =
+      options && typeof options.version === 'number'
+        ? options.version
+        : STAGE_REFLECTION_MAX_VERSION;
+    const entrySourceOpts = { version, bindingKind: null };
+    const len = rawEntries.length;
+    const entries = new Array(len);
+    for (let idx = 0; idx < len; idx += 1) {
+      const item = rawEntries[idx];
+      if (!isPlainObject(item)) {
+        throw new ManifestValidationError(
+          'ro_pack entry must be an object',
+          resolveErrPath(path, `.entries[${idx}]`)
+        );
+      }
+      if (!isNonNegativeInt(item.slot) || item.slot !== idx || item.slot >= RO_PACK_MAX_ENTRIES) {
+        throw new ManifestValidationError(
+          `ro_pack entry slot must be contiguous ${idx} (0..${RO_PACK_MAX_ENTRIES - 1}), got ${JSON.stringify(item.slot)}`,
+          resolveErrPath(path, `.entries[${idx}].slot`)
+        );
+      }
+      if (typeof item.kind !== 'string') {
+        throw new ManifestValidationError(
+          `ro_pack entry kind must be "uniform" or "read_only_storage", got ${JSON.stringify(item.kind)}`,
+          resolveErrPath(path, `.entries[${idx}].kind`)
+        );
+      }
+      let kind = KIND_LOOKUP[item.kind];
+      if (kind === undefined) {
+        kind = KIND_LOOKUP[item.kind.trim().toLowerCase()];
+      }
+      if (kind !== 'uniform' && kind !== 'read_only_storage') {
+        throw new ManifestValidationError(
+          `ro_pack entry kind must be "uniform" or "read_only_storage", got ${JSON.stringify(item.kind)}`,
+          resolveErrPath(path, `.entries[${idx}].kind`)
+        );
+      }
+      const rawMinSize =
+        item.min_binding_size_bytes !== undefined
+          ? item.min_binding_size_bytes
+          : item.minBindingSizeBytes;
+      let minBindingSizeBytes = 0;
+      if (rawMinSize !== undefined) {
+        if (!isNonNegativeInt(rawMinSize)) {
+          throw new ManifestValidationError(
+            `ro_pack entry min_binding_size_bytes must be a non-negative uint32 integer, got ${JSON.stringify(rawMinSize)}`,
+            resolveErrPath(path, `.entries[${idx}].min_binding_size_bytes`)
+          );
+        }
+        minBindingSizeBytes = rawMinSize;
+      }
+      if (!isPlainObject(item.source)) {
+        throw new ManifestValidationError(
+          'ro_pack entry source must be an object',
+          resolveErrPath(path, `.entries[${idx}].source`)
+        );
+      }
+      entrySourceOpts.bindingKind = kind;
+      let sourcePath;
+      if (path && typeof path === 'object') {
+        const prevField = path.field;
+        const prevIndex = path.index;
+        const prevSub = path.sub;
+        path.field = 'ro_pack.entries';
+        path.index = idx;
+        path.sub = 'source';
+        let source;
+        try {
+          source = parseBindingSourceInternal(
+            item.source,
+            path,
+            entrySourceOpts,
+            intSourcePool,
+            sourcePool
+          );
+        } finally {
+          path.field = prevField;
+          path.index = prevIndex;
+          path.sub = prevSub;
+        }
+        if (DISALLOWED_PACK_ENTRY_SOURCE_KINDS[source.kind]) {
+          throw new ManifestValidationError(
+            `ro_pack entry source kind "${source.kind}" is not allowed inside ro_pack`,
+            resolveErrPath(path, `.entries[${idx}].source`)
+          );
+        }
+        entries[idx] = Object.freeze({
+          slot: idx,
+          kind,
+          minBindingSizeBytes,
+          min_binding_size_bytes: minBindingSizeBytes,
+          source,
+        });
+        continue;
+      }
+      sourcePath = typeof path === 'string' ? `${path}.entries[${idx}].source` : `ro_pack.entries[${idx}].source`;
+      const source = parseBindingSourceInternal(
+        item.source,
+        sourcePath,
+        entrySourceOpts,
+        intSourcePool,
+        sourcePool
+      );
+      if (DISALLOWED_PACK_ENTRY_SOURCE_KINDS[source.kind]) {
+        throw new ManifestValidationError(
+          `ro_pack entry source kind "${source.kind}" is not allowed inside ro_pack`,
+          resolveErrPath(path, `.entries[${idx}].source`)
+        );
+      }
+      entries[idx] = Object.freeze({
+        slot: idx,
+        kind,
+        minBindingSizeBytes,
+        min_binding_size_bytes: minBindingSizeBytes,
+        source,
+      });
+    }
+    return Object.freeze({
+      group: RO_PACK_BIND_GROUP,
+      binding: RO_PACK_BINDING,
+      entries: Object.freeze(entries),
+    });
+  }
+
+  function parseRoPackLayout(rawRoPack, path = 'ro_pack', options = null) {
+    return parseRoPackLayoutInternal(rawRoPack, path, options, null, null);
+  }
+
+  /**
+   * Parse and validate a stage-level `"st_spill"` storage-texture spillover descriptor
+   * (`{ group: 3, binding: 6, entries: [{ slot, view_dimension ('2d'|'3d'), storage_format (0..255), source }] }`)
+   * matching `shaders/src/reflect/sidecar.rs` and `runtime/gpu/stage_reflection.cpp`.
+   *
+   * @param {unknown} rawStSpill
+   * @param {string | object} [path]
+   * @param {{ version?: number }} [options]
+   * @param {Map<number, object> | null} [intSourcePool]
+   * @param {Map<string, object> | null} [sourcePool]
+   * @returns {object}
+   */
+  function parseStSpillLayoutInternal(rawStSpill, path, options, intSourcePool, sourcePool) {
+    if (!isPlainObject(rawStSpill)) {
+      throw new ManifestValidationError('st_spill must be an object', resolveErrPath(path));
+    }
+    if (!isNonNegativeInt(rawStSpill.group) || rawStSpill.group !== ST_SPILL_BIND_GROUP) {
+      throw new ManifestValidationError(
+        `st_spill.group must be ${ST_SPILL_BIND_GROUP}, got ${JSON.stringify(rawStSpill.group)}`,
+        resolveErrPath(path, '.group')
+      );
+    }
+    if (!isNonNegativeInt(rawStSpill.binding) || rawStSpill.binding !== ST_SPILL_BINDING) {
+      throw new ManifestValidationError(
+        `st_spill.binding must be ${ST_SPILL_BINDING}, got ${JSON.stringify(rawStSpill.binding)}`,
+        resolveErrPath(path, '.binding')
+      );
+    }
+    const rawEntries = rawStSpill.entries;
+    if (!Array.isArray(rawEntries) || rawEntries.length === 0 || rawEntries.length > ST_SPILL_MAX_ENTRIES) {
+      throw new ManifestValidationError(
+        `st_spill.entries must be a non-empty array with at most ${ST_SPILL_MAX_ENTRIES} entries`,
+        resolveErrPath(path, '.entries')
+      );
+    }
+    const version =
+      options && typeof options.version === 'number'
+        ? options.version
+        : STAGE_REFLECTION_MAX_VERSION;
+    const entrySourceOpts = { version, bindingKind: 'storage_texture' };
+    const len = rawEntries.length;
+    const entries = new Array(len);
+    for (let idx = 0; idx < len; idx += 1) {
+      const item = rawEntries[idx];
+      if (!isPlainObject(item)) {
+        throw new ManifestValidationError(
+          'st_spill entry must be an object',
+          resolveErrPath(path, `.entries[${idx}]`)
+        );
+      }
+      if (!isNonNegativeInt(item.slot) || item.slot !== idx || item.slot >= ST_SPILL_MAX_ENTRIES) {
+        throw new ManifestValidationError(
+          `st_spill entry slot must be contiguous ${idx} (0..${ST_SPILL_MAX_ENTRIES - 1}), got ${JSON.stringify(item.slot)}`,
+          resolveErrPath(path, `.entries[${idx}].slot`)
+        );
+      }
+      const rawViewDim =
+        item.view_dimension !== undefined ? item.view_dimension : item.viewDimension;
+      if (rawViewDim !== '2d' && rawViewDim !== '3d') {
+        throw new ManifestValidationError(
+          `st_spill entry view_dimension must be "2d" or "3d", got ${JSON.stringify(rawViewDim)}`,
+          resolveErrPath(path, `.entries[${idx}].view_dimension`)
+        );
+      }
+      const rawStorageFormat =
+        item.storage_format !== undefined ? item.storage_format : item.storageFormat;
+      if (!isNonNegativeInt(rawStorageFormat) || rawStorageFormat > 0xff) {
+        throw new ManifestValidationError(
+          `st_spill entry storage_format must be an integer in 0..255, got ${JSON.stringify(rawStorageFormat)}`,
+          resolveErrPath(path, `.entries[${idx}].storage_format`)
+        );
+      }
+      if (!isPlainObject(item.source)) {
+        throw new ManifestValidationError(
+          'st_spill entry source must be a resolved source object (cannot be null or missing)',
+          resolveErrPath(path, `.entries[${idx}].source`)
+        );
+      }
+      if (path && typeof path === 'object') {
+        const prevField = path.field;
+        const prevIndex = path.index;
+        const prevSub = path.sub;
+        path.field = 'st_spill.entries';
+        path.index = idx;
+        path.sub = 'source';
+        let source;
+        try {
+          source = parseBindingSourceInternal(
+            item.source,
+            path,
+            entrySourceOpts,
+            intSourcePool,
+            sourcePool
+          );
+        } finally {
+          path.field = prevField;
+          path.index = prevIndex;
+          path.sub = prevSub;
+        }
+        if (source.kind === 'unresolved' || DISALLOWED_PACK_ENTRY_SOURCE_KINDS[source.kind]) {
+          throw new ManifestValidationError(
+            `st_spill entry source kind "${source.kind}" is not allowed inside st_spill`,
+            resolveErrPath(path, `.entries[${idx}].source`)
+          );
+        }
+        entries[idx] = Object.freeze({
+          slot: idx,
+          viewDimension: rawViewDim,
+          view_dimension: rawViewDim,
+          storageFormat: rawStorageFormat,
+          storage_format: rawStorageFormat,
+          source,
+        });
+        continue;
+      }
+      const sourcePath =
+        typeof path === 'string' ? `${path}.entries[${idx}].source` : `st_spill.entries[${idx}].source`;
+      const source = parseBindingSourceInternal(
+        item.source,
+        sourcePath,
+        entrySourceOpts,
+        intSourcePool,
+        sourcePool
+      );
+      if (source.kind === 'unresolved' || DISALLOWED_PACK_ENTRY_SOURCE_KINDS[source.kind]) {
+        throw new ManifestValidationError(
+          `st_spill entry source kind "${source.kind}" is not allowed inside st_spill`,
+          resolveErrPath(path, `.entries[${idx}].source`)
+        );
+      }
+      entries[idx] = Object.freeze({
+        slot: idx,
+        viewDimension: rawViewDim,
+        view_dimension: rawViewDim,
+        storageFormat: rawStorageFormat,
+        storage_format: rawStorageFormat,
+        source,
+      });
+    }
+    return Object.freeze({
+      group: ST_SPILL_BIND_GROUP,
+      binding: ST_SPILL_BINDING,
+      entries: Object.freeze(entries),
+    });
+  }
+
+  function parseStSpillLayout(rawStSpill, path = 'st_spill', options = null) {
+    return parseStSpillLayoutInternal(rawStSpill, path, options, null, null);
   }
 
   function parseBindingRecord(raw, path) {
@@ -3272,6 +3685,50 @@
         pathCtx
       );
 
+      // Parse optional rect_list_expanded (vertex-only), ro_pack, and st_spill (#2419, #663)
+      let rectListExpanded = false;
+      const rawRectListExpanded =
+        rawShader.rect_list_expanded !== undefined
+          ? rawShader.rect_list_expanded
+          : rawShader.rectListExpanded;
+      if (rawRectListExpanded !== undefined) {
+        if (typeof rawRectListExpanded !== 'boolean') {
+          pathCtx.field = 'rect_list_expanded';
+          pathCtx.index = -1;
+          throw new ManifestValidationError(
+            'rect_list_expanded must be a boolean',
+            resolveErrPath(pathCtx)
+          );
+        }
+        if (rawRectListExpanded === true && stage !== 'vertex') {
+          pathCtx.field = 'rect_list_expanded';
+          pathCtx.index = -1;
+          throw new ManifestValidationError(
+            'rect_list_expanded is only valid on vertex stages',
+            resolveErrPath(pathCtx)
+          );
+        }
+        rectListExpanded = rawRectListExpanded;
+      }
+
+      let roPack = null;
+      const rawRoPack =
+        rawShader.ro_pack !== undefined ? rawShader.ro_pack : rawShader.roPack;
+      if (rawRoPack !== undefined && rawRoPack !== null) {
+        pathCtx.field = 'ro_pack';
+        pathCtx.index = -1;
+        roPack = parseRoPackLayoutInternal(rawRoPack, pathCtx, null, null, null);
+      }
+
+      let stSpill = null;
+      const rawStSpill =
+        rawShader.st_spill !== undefined ? rawShader.st_spill : rawShader.stSpill;
+      if (rawStSpill !== undefined && rawStSpill !== null) {
+        pathCtx.field = 'st_spill';
+        pathCtx.index = -1;
+        stSpill = parseStSpillLayoutInternal(rawStSpill, pathCtx, null, null, null);
+      }
+
       // Parse requires_lowering
       let requiresLowering = [];
       if (rawShader.requires_lowering !== undefined) {
@@ -3356,6 +3813,14 @@
         inlineSamplerBindings: shaderInlineSamplerBindings,
         hasInlineSampler,
         hasResourceHeap,
+        hasRoPack: roPack !== null,
+        roPack,
+        ro_pack: roPack,
+        hasStSpill: stSpill !== null,
+        stSpill,
+        st_spill: stSpill,
+        rectListExpanded,
+        rect_list_expanded: rectListExpanded,
       };
 
       shaders.set(hashHex, shaderRecord);
@@ -3981,6 +4446,9 @@
     const laneIndexedHeapBindings = totals.laneIndexedHeapBindings || 0;
     const meshOutputStages = totals.meshOutputStages || 0;
     const rtArenaStages = totals.rtArenaStages || 0;
+    const roPackStages = totals.roPackStages || 0;
+    const stSpillStages = totals.stSpillStages || 0;
+    const rectListExpandedStages = totals.rectListExpandedStages || 0;
 
     const negativeHashCache = new Set();
     const negativeQueryCache = new Set();
@@ -4009,6 +4477,9 @@
       laneIndexedHeapBindings: { value: laneIndexedHeapBindings, enumerable: false, configurable: true },
       meshOutputStages: { value: meshOutputStages, enumerable: false, configurable: true },
       rtArenaStages: { value: rtArenaStages, enumerable: false, configurable: true },
+      roPackStages: { value: roPackStages, enumerable: false, configurable: true },
+      stSpillStages: { value: stSpillStages, enumerable: false, configurable: true },
+      rectListExpandedStages: { value: rectListExpandedStages, enumerable: false, configurable: true },
     });
 
     return {
@@ -4032,6 +4503,9 @@
       laneIndexedHeapBindings,
       meshOutputStages,
       rtArenaStages,
+      roPackStages,
+      stSpillStages,
+      rectListExpandedStages,
       summary,
       getStageByHashFast(hashBigIntOrNum, stage) {
         return lookupFastHash(
@@ -4165,6 +4639,9 @@
           laneIndexedHeapBindings: { value: laneIndexedHeapBindings, enumerable: false, configurable: true },
           meshOutputStages: { value: meshOutputStages, enumerable: false, configurable: true },
           rtArenaStages: { value: rtArenaStages, enumerable: false, configurable: true },
+          roPackStages: { value: roPackStages, enumerable: false, configurable: true },
+          stSpillStages: { value: stSpillStages, enumerable: false, configurable: true },
+          rectListExpandedStages: { value: rectListExpandedStages, enumerable: false, configurable: true },
         });
         return stats;
       },
@@ -4270,6 +4747,9 @@
     let totalLaneIndexedHeapBindings = 0;
     let totalMeshOutputStages = 0;
     let totalRtArenaStages = 0;
+    let totalRoPackStages = 0;
+    let totalStSpillStages = 0;
+    let totalRectListExpandedStages = 0;
 
     let rawStages = raw.stages;
     const slotBitmasks = new Int32Array(4);
@@ -4281,6 +4761,7 @@
     const pathCtx = { section: 'stages', key: '', field: null, index: -1, sub: null };
     const sourceOpts = { version: sidecarVersion, bindingKind: null };
     const hashScratch = { hash: 0n, hashHex: '', bareHashHex: '' };
+    const packLayoutRecScratch = { kind: 'read_only_storage', binding: RO_PACK_BINDING, minBindingSizeBytes: 0 };
 
     for (const rawHash in rawStages) {
       if (!hasOwn(rawStages, rawHash)) continue;
@@ -4329,6 +4810,49 @@
         }
       }
 
+      let rectListExpanded = false;
+      const rawRectListExpanded =
+        rawStage.rect_list_expanded !== undefined
+          ? rawStage.rect_list_expanded
+          : rawStage.rectListExpanded;
+      if (rawRectListExpanded !== undefined) {
+        if (typeof rawRectListExpanded !== 'boolean') {
+          pathCtx.field = 'rect_list_expanded';
+          throw new ManifestValidationError(
+            'rect_list_expanded must be a boolean',
+            resolveErrPath(pathCtx)
+          );
+        }
+        if (rawRectListExpanded === true && stage !== 'vertex') {
+          pathCtx.field = 'rect_list_expanded';
+          throw new ManifestValidationError(
+            'rect_list_expanded is only valid on vertex stages',
+            resolveErrPath(pathCtx)
+          );
+        }
+        rectListExpanded = rawRectListExpanded;
+      }
+
+      let roPack = null;
+      const rawRoPack =
+        rawStage.ro_pack !== undefined ? rawStage.ro_pack : rawStage.roPack;
+      if (rawRoPack !== undefined && rawRoPack !== null) {
+        pathCtx.field = 'ro_pack';
+        pathCtx.index = -1;
+        pathCtx.sub = null;
+        roPack = parseRoPackLayoutInternal(rawRoPack, pathCtx, sourceOpts, intSourcePool, sourcePool);
+      }
+
+      let stSpill = null;
+      const rawStSpill =
+        rawStage.st_spill !== undefined ? rawStage.st_spill : rawStage.stSpill;
+      if (rawStSpill !== undefined && rawStSpill !== null) {
+        pathCtx.field = 'st_spill';
+        pathCtx.index = -1;
+        pathCtx.sub = null;
+        stSpill = parseStSpillLayoutInternal(rawStSpill, pathCtx, sourceOpts, intSourcePool, sourcePool);
+      }
+
       if (!Array.isArray(rawStage.bindings)) {
         pathCtx.field = 'bindings';
         throw new ManifestValidationError('bindings must be an array', resolveErrPath(pathCtx));
@@ -4362,6 +4886,8 @@
       let stageUnresolvedBindings = 0;
       let stageCbvIndexedHeapBindings = 0;
       let stageLaneIndexedHeapBindings = 0;
+      let hasRoPackBinding = false;
+      let hasStSpillBinding = false;
       let layoutComplete = true;
 
       pathCtx.field = 'bindings';
@@ -4480,6 +5006,77 @@
             );
           }
           minBindingSizeBytes = rawMinSize;
+        }
+
+        // Runtime-owned group 3 ro_pack (@group(3) @binding(5)) & st_spill (@group(3) @binding(6)):
+        // validated strictly, included in group 3 BGL, and excluded from user-joined bindings.
+        if (source.kind === 'ro_pack') {
+          if (bGroup !== RO_PACK_BIND_GROUP || bBinding !== RO_PACK_BINDING) {
+            throw new ManifestValidationError(
+              `an ro_pack binding must be group ${RO_PACK_BIND_GROUP}, binding ${RO_PACK_BINDING}`,
+              resolveErrPath(pathCtx)
+            );
+          }
+          if (kind !== 'read_only_storage') {
+            throw new ManifestValidationError(
+              `an ro_pack binding must have kind "read_only_storage", got ${JSON.stringify(b.kind)}`,
+              resolveErrPath(pathCtx, '.kind')
+            );
+          }
+          hasRoPackBinding = true;
+          packLayoutRecScratch.kind = 'read_only_storage';
+          packLayoutRecScratch.binding = RO_PACK_BINDING;
+          packLayoutRecScratch.minBindingSizeBytes = minBindingSizeBytes || 0;
+          const packLayoutEntry = getOrCreateCompactSidecarLayoutEntry(
+            packLayoutRecScratch,
+            visibility,
+            layoutEntryIntPool,
+            layoutEntryPool,
+            layoutEntryJsonMap,
+            layoutEntryIdMap,
+            entryIdCounter
+          );
+          if (packLayoutEntry) {
+            if (RO_PACK_BIND_GROUP > maxGroupSeen) {
+              maxGroupSeen = RO_PACK_BIND_GROUP;
+            }
+            groupBuckets[RO_PACK_BIND_GROUP].push(packLayoutEntry);
+          }
+          continue;
+        }
+        if (source.kind === 'st_spill') {
+          if (bGroup !== ST_SPILL_BIND_GROUP || bBinding !== ST_SPILL_BINDING) {
+            throw new ManifestValidationError(
+              `an st_spill binding must be group ${ST_SPILL_BIND_GROUP}, binding ${ST_SPILL_BINDING}`,
+              resolveErrPath(pathCtx)
+            );
+          }
+          if (kind !== 'storage') {
+            throw new ManifestValidationError(
+              `an st_spill binding must have kind "storage", got ${JSON.stringify(b.kind)}`,
+              resolveErrPath(pathCtx, '.kind')
+            );
+          }
+          hasStSpillBinding = true;
+          packLayoutRecScratch.kind = 'storage';
+          packLayoutRecScratch.binding = ST_SPILL_BINDING;
+          packLayoutRecScratch.minBindingSizeBytes = minBindingSizeBytes || 0;
+          const spillLayoutEntry = getOrCreateCompactSidecarLayoutEntry(
+            packLayoutRecScratch,
+            visibility,
+            layoutEntryIntPool,
+            layoutEntryPool,
+            layoutEntryJsonMap,
+            layoutEntryIdMap,
+            entryIdCounter
+          );
+          if (spillLayoutEntry) {
+            if (ST_SPILL_BIND_GROUP > maxGroupSeen) {
+              maxGroupSeen = ST_SPILL_BIND_GROUP;
+            }
+            groupBuckets[ST_SPILL_BIND_GROUP].push(spillLayoutEntry);
+          }
+          continue;
         }
 
         let storageFormat = null;
@@ -4619,6 +5216,72 @@
         bindings.length = bindingsWriteIdx;
       }
       const finalBindings = bindingsWriteIdx > 0 ? bindings : EMPTY_ARRAY;
+
+      // Bidirectional consistency for ro_pack and st_spill (#2419, #663)
+      if (hasRoPackBinding && roPack === null) {
+        pathCtx.field = 'ro_pack';
+        pathCtx.index = -1;
+        pathCtx.sub = null;
+        throw new ManifestValidationError(
+          `ro_pack binding at @group(${RO_PACK_BIND_GROUP}) @binding(${RO_PACK_BINDING}) requires a non-empty stage-level ro_pack table`,
+          resolveErrPath(pathCtx)
+        );
+      }
+      if (roPack !== null && !hasRoPackBinding) {
+        pathCtx.field = 'ro_pack';
+        pathCtx.index = -1;
+        pathCtx.sub = null;
+        throw new ManifestValidationError(
+          `stage-level ro_pack table requires an ro_pack binding at @group(${RO_PACK_BIND_GROUP}) @binding(${RO_PACK_BINDING})`,
+          resolveErrPath(pathCtx)
+        );
+      }
+      if (hasStSpillBinding && stSpill === null) {
+        pathCtx.field = 'st_spill';
+        pathCtx.index = -1;
+        pathCtx.sub = null;
+        throw new ManifestValidationError(
+          `st_spill binding at @group(${ST_SPILL_BIND_GROUP}) @binding(${ST_SPILL_BINDING}) requires a non-empty stage-level st_spill table`,
+          resolveErrPath(pathCtx)
+        );
+      }
+      if (stSpill !== null && !hasStSpillBinding) {
+        pathCtx.field = 'st_spill';
+        pathCtx.index = -1;
+        pathCtx.sub = null;
+        throw new ManifestValidationError(
+          `stage-level st_spill table requires an st_spill binding at @group(${ST_SPILL_BIND_GROUP}) @binding(${ST_SPILL_BINDING})`,
+          resolveErrPath(pathCtx)
+        );
+      }
+      if (roPack !== null) {
+        const rpEntries = roPack.entries;
+        for (let ri = 0; ri < rpEntries.length; ri += 1) {
+          const rk = rpEntries[ri].source.kind;
+          if (rk === 'unresolved') {
+            stageUnresolvedBindings += 1;
+          } else if (rk === 'resource_heap') {
+            stageResourceHeapBindings += 1;
+          } else if (rk === 'cbv_indexed_resource_heap') {
+            stageCbvIndexedHeapBindings += 1;
+          } else if (rk === 'lane_indexed_resource_heap') {
+            stageLaneIndexedHeapBindings += 1;
+          }
+        }
+      }
+      if (stSpill !== null) {
+        const spEntries = stSpill.entries;
+        for (let si = 0; si < spEntries.length; si += 1) {
+          const sk = spEntries[si].source.kind;
+          if (sk === 'resource_heap') {
+            stageResourceHeapBindings += 1;
+          } else if (sk === 'cbv_indexed_resource_heap') {
+            stageCbvIndexedHeapBindings += 1;
+          } else if (sk === 'lane_indexed_resource_heap') {
+            stageLaneIndexedHeapBindings += 1;
+          }
+        }
+      }
 
       let resolvedGroupLayouts = EMPTY_ARRAY;
       let bindGroupLayoutIds = EMPTY_ARRAY;
@@ -4813,6 +5476,8 @@
       const hasResourceHeap = stageResourceHeapBindings > 0;
       const hasMeshOutput = meshOutput !== null;
       const hasRtArena = rtArenaMask !== 0;
+      const hasRoPack = roPack !== null;
+      const hasStSpill = stSpill !== null;
 
       totalSamplerHeapBindings += stageSamplerHeapBindings;
       totalResourceHeapBindings += stageResourceHeapBindings;
@@ -4834,6 +5499,15 @@
       }
       if (hasRtArena) {
         totalRtArenaStages += 1;
+      }
+      if (hasRoPack) {
+        totalRoPackStages += 1;
+      }
+      if (hasStSpill) {
+        totalStSpillStages += 1;
+      }
+      if (rectListExpanded) {
+        totalRectListExpandedStages += 1;
       }
 
       const entryPoint =
@@ -4900,6 +5574,14 @@
         hasRtArena,
         rtArenaMask,
         rt_arena_mask: rtArenaMask,
+        hasRoPack,
+        roPack,
+        ro_pack: roPack,
+        hasStSpill,
+        stSpill,
+        st_spill: stSpill,
+        rectListExpanded,
+        rect_list_expanded: rectListExpanded,
       };
 
       stages.set(hashHex, stageRecord);
@@ -4950,6 +5632,9 @@
         laneIndexedHeapBindings: totalLaneIndexedHeapBindings,
         meshOutputStages: totalMeshOutputStages,
         rtArenaStages: totalRtArenaStages,
+        roPackStages: totalRoPackStages,
+        stSpillStages: totalStSpillStages,
+        rectListExpandedStages: totalRectListExpandedStages,
       },
       maxNegativeCacheSize
     );
@@ -4975,6 +5660,12 @@
     RT_ARENA_FIRST_BINDING,
     RT_ARENA_LAST_BINDING,
     RT_ARENA_FULL_MASK,
+    RO_PACK_BIND_GROUP,
+    RO_PACK_BINDING,
+    RO_PACK_MAX_ENTRIES,
+    ST_SPILL_BIND_GROUP,
+    ST_SPILL_BINDING,
+    ST_SPILL_MAX_ENTRIES,
     INLINE_SAMPLER_SDWORD_COUNT,
     GRAPHICS_USER_DATA_BASE,
     COMPUTE_USER_DATA_BASE,
@@ -5039,6 +5730,8 @@
     // Manifest & sidecar parsers
     parseBindingSource,
     parseMeshOutputLayout,
+    parseRoPackLayout,
+    parseStSpillLayout,
     parseReflectionManifest,
     parseStageReflectionSidecar,
   };

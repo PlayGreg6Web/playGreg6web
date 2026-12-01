@@ -78,6 +78,12 @@
     RT_ARENA_FIRST_BINDING,
     RT_ARENA_LAST_BINDING,
     RT_ARENA_FULL_MASK,
+    RO_PACK_BIND_GROUP,
+    RO_PACK_BINDING,
+    RO_PACK_MAX_ENTRIES,
+    ST_SPILL_BIND_GROUP,
+    ST_SPILL_BINDING,
+    ST_SPILL_MAX_ENTRIES,
     INLINE_SAMPLER_SDWORD_COUNT,
     GRAPHICS_USER_DATA_BASE,
     COMPUTE_USER_DATA_BASE,
@@ -116,6 +122,8 @@
     computePipelineLayoutHash,
     parseBindingSource,
     parseMeshOutputLayout,
+    parseRoPackLayout,
+    parseStSpillLayout,
     parseReflectionManifest,
     parseStageReflectionSidecar,
   } = parser;
@@ -653,6 +661,10 @@
         return rawSource.unresolved === true;
       case 'rt_arena':
         return rawSource.rtArena === true;
+      case 'ro_pack':
+        return rawSource.roPack === true;
+      case 'st_spill':
+        return rawSource.stSpill === true;
       default:
         return false;
     }
@@ -822,6 +834,10 @@
         return source.reason ? `${base} <- unresolved (${source.reason})` : `${base} <- unresolved`;
       case 'rt_arena':
         return `${base} <- rt_arena`;
+      case 'ro_pack':
+        return `${base} <- ro_pack`;
+      case 'st_spill':
+        return `${base} <- st_spill`;
       default:
         return base;
     }
@@ -1291,6 +1307,20 @@
           : stageReflection.rt_arena === true
             ? RT_ARENA_FULL_MASK
             : 0;
+    const stageRoPack = isPlainObject(stageReflection.roPack)
+      ? stageReflection.roPack
+      : isPlainObject(stageReflection.ro_pack)
+        ? stageReflection.ro_pack
+        : null;
+    const stageHasRoPack = stageReflection.hasRoPack === true || stageRoPack !== null;
+    const stageStSpill = isPlainObject(stageReflection.stSpill)
+      ? stageReflection.stSpill
+      : isPlainObject(stageReflection.st_spill)
+        ? stageReflection.st_spill
+        : null;
+    const stageHasStSpill = stageReflection.hasStSpill === true || stageStSpill !== null;
+    const stageRectListExpanded =
+      stageReflection.rectListExpanded === true || stageReflection.rect_list_expanded === true;
 
     const uniformAlign =
       options.uniformMinBindingSizeAlignment !== undefined
@@ -1436,6 +1466,48 @@
         continue;
       }
 
+      if (source && source.kind === 'ro_pack') {
+        if (
+          group !== RO_PACK_BIND_GROUP ||
+          binding !== RO_PACK_BINDING ||
+          kind !== 'read_only_storage'
+        ) {
+          emit(
+            group,
+            binding,
+            kind || 'unknown',
+            DIAGNOSTIC_CODES.RO_PACK_GROUP_CONFLICT,
+            { group: RO_PACK_BIND_GROUP, binding: RO_PACK_BINDING, kind: 'read_only_storage' },
+            { group, binding, kind: kind || 'unknown' },
+            `@group(${group}) @binding(${binding}): an ro_pack binding must be group ${RO_PACK_BIND_GROUP}, binding ${RO_PACK_BINDING}, kind "read_only_storage"`,
+            name,
+            source
+          );
+        }
+        continue;
+      }
+
+      if (source && source.kind === 'st_spill') {
+        if (
+          group !== ST_SPILL_BIND_GROUP ||
+          binding !== ST_SPILL_BINDING ||
+          kind !== 'storage'
+        ) {
+          emit(
+            group,
+            binding,
+            kind || 'unknown',
+            DIAGNOSTIC_CODES.ST_SPILL_GROUP_CONFLICT,
+            { group: ST_SPILL_BIND_GROUP, binding: ST_SPILL_BINDING, kind: 'storage' },
+            { group, binding, kind: kind || 'unknown' },
+            `@group(${group}) @binding(${binding}): an st_spill binding must be group ${ST_SPILL_BIND_GROUP}, binding ${ST_SPILL_BINDING}, kind "storage"`,
+            name,
+            source
+          );
+        }
+        continue;
+      }
+
       if (stageRtArenaMask !== 0 && group >= RT_ARENA_BIND_GROUP) {
         emit(
           group,
@@ -1445,6 +1517,32 @@
           { maxGroup: RT_ARENA_BIND_GROUP - 1 },
           { group, rtArenaMask: stageRtArenaMask },
           `@group(${group}) @binding(${binding}): rt_arena stage cannot join bindings in group ${group} (runtime owns group ${RT_ARENA_BIND_GROUP})`,
+          name,
+          source
+        );
+      }
+      if (stageHasRoPack && group >= RO_PACK_BIND_GROUP) {
+        emit(
+          group,
+          binding,
+          kind || 'unknown',
+          DIAGNOSTIC_CODES.RO_PACK_GROUP_CONFLICT,
+          { maxGroup: RO_PACK_BIND_GROUP - 1 },
+          { group, hasRoPack: true },
+          `@group(${group}) @binding(${binding}): ro_pack stage cannot join user bindings in group ${group} (runtime owns group ${RO_PACK_BIND_GROUP})`,
+          name,
+          source
+        );
+      }
+      if (stageHasStSpill && group >= ST_SPILL_BIND_GROUP) {
+        emit(
+          group,
+          binding,
+          kind || 'unknown',
+          DIAGNOSTIC_CODES.ST_SPILL_GROUP_CONFLICT,
+          { maxGroup: ST_SPILL_BIND_GROUP - 1 },
+          { group, hasStSpill: true },
+          `@group(${group}) @binding(${binding}): st_spill stage cannot join user bindings in group ${group} (runtime owns group ${ST_SPILL_BIND_GROUP})`,
           name,
           source
         );
@@ -2178,6 +2276,9 @@
       userDataBase: rs.userDataBase,
       tableSlotBytes: rs.tableSlotBytes,
       rtArenaMask: stageRtArenaMask,
+      hasRoPack: stageHasRoPack,
+      hasStSpill: stageHasStSpill,
+      rectListExpanded: stageRectListExpanded,
       bindingCount: checkedCount,
       resolvedBindings,
       diagnostics,
@@ -2294,6 +2395,9 @@
       this._laneIndexedHeapBindings = 0;
       this._meshOutputStages = 0;
       this._rtArenaStages = 0;
+      this._roPackStages = 0;
+      this._stSpillStages = 0;
+      this._rectListExpandedStages = 0;
 
       this._stats = {
         manifestsLoaded: 0,
@@ -2350,6 +2454,15 @@
         if (previous.hasRtArena || (previous.rtArenaMask || 0) !== 0) {
           this._rtArenaStages -= 1;
         }
+        if (previous.hasRoPack || isPlainObject(previous.roPack) || isPlainObject(previous.ro_pack)) {
+          this._roPackStages -= 1;
+        }
+        if (previous.hasStSpill || isPlainObject(previous.stSpill) || isPlainObject(previous.st_spill)) {
+          this._stSpillStages -= 1;
+        }
+        if (previous.rectListExpanded === true || previous.rect_list_expanded === true) {
+          this._rectListExpandedStages -= 1;
+        }
       }
 
       this._samplerHeapBindings += shader.samplerHeapBindings || 0;
@@ -2372,6 +2485,15 @@
       }
       if (shader.hasRtArena || (shader.rtArenaMask || 0) !== 0) {
         this._rtArenaStages += 1;
+      }
+      if (shader.hasRoPack || isPlainObject(shader.roPack) || isPlainObject(shader.ro_pack)) {
+        this._roPackStages += 1;
+      }
+      if (shader.hasStSpill || isPlainObject(shader.stSpill) || isPlainObject(shader.st_spill)) {
+        this._stSpillStages += 1;
+      }
+      if (shader.rectListExpanded === true || shader.rect_list_expanded === true) {
+        this._rectListExpandedStages += 1;
       }
 
       const bareHex = shader.bareHashHex || shader.hashHex.slice(2);
@@ -2498,6 +2620,9 @@
         this._laneIndexedHeapBindings = parsed.laneIndexedHeapBindings || 0;
         this._meshOutputStages = parsed.meshOutputStages || 0;
         this._rtArenaStages = parsed.rtArenaStages || 0;
+        this._roPackStages = parsed.roPackStages || 0;
+        this._stSpillStages = parsed.stSpillStages || 0;
+        this._rectListExpandedStages = parsed.rectListExpandedStages || 0;
       } else {
         for (const stage of parsed.stages.values()) {
           this._registerShaderRecord(stage, false, true);
@@ -3044,6 +3169,9 @@
       this._laneIndexedHeapBindings = 0;
       this._meshOutputStages = 0;
       this._rtArenaStages = 0;
+      this._roPackStages = 0;
+      this._stSpillStages = 0;
+      this._rectListExpandedStages = 0;
 
       if (options && options.resetStats) {
         this.resetStats();
@@ -3121,6 +3249,9 @@
         laneIndexedHeapBindings: this._laneIndexedHeapBindings,
         meshOutputStages: this._meshOutputStages,
         rtArenaStages: this._rtArenaStages,
+        roPackStages: this._roPackStages,
+        stSpillStages: this._stSpillStages,
+        rectListExpandedStages: this._rectListExpandedStages,
       };
     }
   }
@@ -3143,6 +3274,12 @@
     RT_ARENA_FIRST_BINDING,
     RT_ARENA_LAST_BINDING,
     RT_ARENA_FULL_MASK,
+    RO_PACK_BIND_GROUP,
+    RO_PACK_BINDING,
+    RO_PACK_MAX_ENTRIES,
+    ST_SPILL_BIND_GROUP,
+    ST_SPILL_BINDING,
+    ST_SPILL_MAX_ENTRIES,
     INLINE_SAMPLER_SDWORD_COUNT,
     GRAPHICS_USER_DATA_BASE,
     COMPUTE_USER_DATA_BASE,
@@ -3168,6 +3305,8 @@
     computePipelineLayoutHash,
     parseBindingSource,
     parseMeshOutputLayout,
+    parseRoPackLayout,
+    parseStSpillLayout,
     parseReflectionManifest,
     parseStageReflectionSidecar,
     buildBindGroupLayoutDescriptors,

@@ -2956,6 +2956,26 @@
     return Boolean(src && typeof src === 'object' && (src.rt_arena === true || src.kind === 'rt_arena'));
   }
 
+  function isRoPackReflectionBinding(raw) {
+    if (!raw || typeof raw !== 'object') return false;
+    const src = raw.source;
+    return Boolean(src && typeof src === 'object' && (src.ro_pack === true || src.kind === 'ro_pack'));
+  }
+
+  function isStSpillReflectionBinding(raw) {
+    if (!raw || typeof raw !== 'object') return false;
+    const src = raw.source;
+    return Boolean(src && typeof src === 'object' && (src.st_spill === true || src.kind === 'st_spill'));
+  }
+
+  function isRuntimeGroup3ReflectionBinding(raw) {
+    return (
+      isRtArenaReflectionBinding(raw) ||
+      isRoPackReflectionBinding(raw) ||
+      isStSpillReflectionBinding(raw)
+    );
+  }
+
   function normalizeReflectionBinding(raw, idx, options = null) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       throw new TypeError(`Reflection binding at index ${idx} must be an object`);
@@ -3044,6 +3064,32 @@
         : sourceEntry.external_texture;
     if (rawExternalTex && typeof rawExternalTex === 'object') {
       entry.externalTexture = {};
+    }
+
+    // Raw sidecar ro_pack (@group(3) @binding(5) read-only-storage) and
+    // st_spill (@group(3) @binding(6) storage) bindings carry `source` + `kind` without `buffer`.
+    if (
+      entry.buffer === undefined &&
+      entry.sampler === undefined &&
+      entry.texture === undefined &&
+      entry.storageTexture === undefined &&
+      entry.externalTexture === undefined
+    ) {
+      const isRoPack = isRoPackReflectionBinding(raw);
+      const isStSpill = !isRoPack && isStSpillReflectionBinding(raw);
+      if (isRoPack || isStSpill) {
+        const minSize =
+          raw.min_binding_size_bytes !== undefined && raw.min_binding_size_bytes !== null
+            ? Number(raw.min_binding_size_bytes)
+            : raw.minBindingSizeBytes !== undefined && raw.minBindingSizeBytes !== null
+              ? Number(raw.minBindingSizeBytes)
+              : 0;
+        entry.buffer = {
+          type: isRoPack ? 'read-only-storage' : 'storage',
+          hasDynamicOffset: false,
+          minBindingSize: Number.isFinite(minSize) && minSize >= 0 ? minSize : 0,
+        };
+      }
     }
 
     // W379: Support v3 lane-indexed heap binding arrays when explicitly opted in.
@@ -4531,7 +4577,13 @@
       Object.prototype.hasOwnProperty.call(descriptor, 'vsOutputs') ||
       Object.prototype.hasOwnProperty.call(descriptor, 'vs_outputs') ||
       Object.prototype.hasOwnProperty.call(descriptor, 'psInputs') ||
-      Object.prototype.hasOwnProperty.call(descriptor, 'ps_inputs');
+      Object.prototype.hasOwnProperty.call(descriptor, 'ps_inputs') ||
+      Object.prototype.hasOwnProperty.call(descriptor, 'rectListExpanded') ||
+      Object.prototype.hasOwnProperty.call(descriptor, 'rect_list_expanded') ||
+      Object.prototype.hasOwnProperty.call(descriptor, 'roPack') ||
+      Object.prototype.hasOwnProperty.call(descriptor, 'ro_pack') ||
+      Object.prototype.hasOwnProperty.call(descriptor, 'stSpill') ||
+      Object.prototype.hasOwnProperty.call(descriptor, 'st_spill');
 
     // 1. Pipeline layout normalization
     const rawLayout = descriptor.layout;
@@ -4620,7 +4672,13 @@
         Object.prototype.hasOwnProperty.call(descriptor.vertex, 'wgsl') ||
         Object.prototype.hasOwnProperty.call(descriptor.vertex, 'reflection') ||
         Object.prototype.hasOwnProperty.call(descriptor.vertex, 'vsOutputs') ||
-        Object.prototype.hasOwnProperty.call(descriptor.vertex, 'vs_outputs');
+        Object.prototype.hasOwnProperty.call(descriptor.vertex, 'vs_outputs') ||
+        Object.prototype.hasOwnProperty.call(descriptor.vertex, 'rectListExpanded') ||
+        Object.prototype.hasOwnProperty.call(descriptor.vertex, 'rect_list_expanded') ||
+        Object.prototype.hasOwnProperty.call(descriptor.vertex, 'roPack') ||
+        Object.prototype.hasOwnProperty.call(descriptor.vertex, 'ro_pack') ||
+        Object.prototype.hasOwnProperty.call(descriptor.vertex, 'stSpill') ||
+        Object.prototype.hasOwnProperty.call(descriptor.vertex, 'st_spill');
 
       if (vertexLayoutNormalized || nextVsEntryPoint !== descriptor.vertex.entryPoint || hasVertexCodeMeta) {
         nextVertex = {
@@ -4633,6 +4691,12 @@
           delete nextVertex.reflection;
           delete nextVertex.vsOutputs;
           delete nextVertex.vs_outputs;
+          delete nextVertex.rectListExpanded;
+          delete nextVertex.rect_list_expanded;
+          delete nextVertex.roPack;
+          delete nextVertex.ro_pack;
+          delete nextVertex.stSpill;
+          delete nextVertex.st_spill;
         }
         if (shouldInspectBuffers && vertexLayoutNormalized) {
           nextVertex.buffers = nextBuffers;
@@ -4649,7 +4713,11 @@
         Object.prototype.hasOwnProperty.call(descriptor.fragment, 'wgsl') ||
         Object.prototype.hasOwnProperty.call(descriptor.fragment, 'reflection') ||
         Object.prototype.hasOwnProperty.call(descriptor.fragment, 'psInputs') ||
-        Object.prototype.hasOwnProperty.call(descriptor.fragment, 'ps_inputs');
+        Object.prototype.hasOwnProperty.call(descriptor.fragment, 'ps_inputs') ||
+        Object.prototype.hasOwnProperty.call(descriptor.fragment, 'roPack') ||
+        Object.prototype.hasOwnProperty.call(descriptor.fragment, 'ro_pack') ||
+        Object.prototype.hasOwnProperty.call(descriptor.fragment, 'stSpill') ||
+        Object.prototype.hasOwnProperty.call(descriptor.fragment, 'st_spill');
       let nextFsEntryPoint = descriptor.fragment.entryPoint;
       if (
         fallbackProfile !== null &&
@@ -4690,6 +4758,10 @@
           delete nextFragment.reflection;
           delete nextFragment.psInputs;
           delete nextFragment.ps_inputs;
+          delete nextFragment.roPack;
+          delete nextFragment.ro_pack;
+          delete nextFragment.stSpill;
+          delete nextFragment.st_spill;
         }
       }
     }
@@ -4818,6 +4890,12 @@
       delete nextDescriptor.vs_outputs;
       delete nextDescriptor.psInputs;
       delete nextDescriptor.ps_inputs;
+      delete nextDescriptor.rectListExpanded;
+      delete nextDescriptor.rect_list_expanded;
+      delete nextDescriptor.roPack;
+      delete nextDescriptor.ro_pack;
+      delete nextDescriptor.stSpill;
+      delete nextDescriptor.st_spill;
     }
     if (stripDepthStencil) {
       delete nextDescriptor.depthStencil;
@@ -4861,7 +4939,20 @@
     const rawLayout = descriptor.layout;
     const hasValidRawLayout =
       rawLayout === 'auto' || (rawLayout !== null && typeof rawLayout === 'object');
-    if (hasValidRawLayout) {
+    const hasTopMeta =
+      Object.prototype.hasOwnProperty.call(descriptor, 'roPack') ||
+      Object.prototype.hasOwnProperty.call(descriptor, 'ro_pack') ||
+      Object.prototype.hasOwnProperty.call(descriptor, 'stSpill') ||
+      Object.prototype.hasOwnProperty.call(descriptor, 'st_spill') ||
+      Object.prototype.hasOwnProperty.call(descriptor, 'csReflection');
+    const hasComputeMeta =
+      Boolean(descriptor.compute && typeof descriptor.compute === 'object') &&
+      (Object.prototype.hasOwnProperty.call(descriptor.compute, 'reflection') ||
+        Object.prototype.hasOwnProperty.call(descriptor.compute, 'roPack') ||
+        Object.prototype.hasOwnProperty.call(descriptor.compute, 'ro_pack') ||
+        Object.prototype.hasOwnProperty.call(descriptor.compute, 'stSpill') ||
+        Object.prototype.hasOwnProperty.call(descriptor.compute, 'st_spill'));
+    if (hasValidRawLayout && !hasTopMeta && !hasComputeMeta) {
       if (out !== null) {
         out.descriptor = descriptor;
         out.normalized = false;
@@ -4874,20 +4965,38 @@
         layoutNormalized: false,
       };
     }
-    const nextDesc = {
-      ...descriptor,
-      layout: 'auto',
-    };
+    const nextDesc = { ...descriptor };
+    if (!hasValidRawLayout) {
+      nextDesc.layout = 'auto';
+    }
+    if (hasTopMeta) {
+      delete nextDesc.roPack;
+      delete nextDesc.ro_pack;
+      delete nextDesc.stSpill;
+      delete nextDesc.st_spill;
+      delete nextDesc.csReflection;
+    }
+    if (hasComputeMeta) {
+      const nextCompute = { ...descriptor.compute };
+      delete nextCompute.reflection;
+      delete nextCompute.roPack;
+      delete nextCompute.ro_pack;
+      delete nextCompute.stSpill;
+      delete nextCompute.st_spill;
+      nextDesc.compute = nextCompute;
+    }
+    const layoutNormalized = !hasValidRawLayout;
+    const normalized = layoutNormalized;
     if (out !== null) {
       out.descriptor = nextDesc;
-      out.normalized = true;
-      out.layoutNormalized = true;
+      out.normalized = normalized;
+      out.layoutNormalized = layoutNormalized;
       return out;
     }
     return {
       descriptor: nextDesc,
-      normalized: true,
-      layoutNormalized: true,
+      normalized,
+      layoutNormalized,
     };
   }
 
@@ -4968,6 +5077,9 @@
     matchesComputeSnapshot,
     normalizeVisibility,
     isRtArenaReflectionBinding,
+    isRoPackReflectionBinding,
+    isStSpillReflectionBinding,
+    isRuntimeGroup3ReflectionBinding,
     normalizeReflectionBinding,
     normalizeDefaultSamplerKind,
     buildDefaultSamplerDescriptor,
