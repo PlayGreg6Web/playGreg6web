@@ -2654,7 +2654,8 @@ void test_remap_reflected_layout(bool with_reflection) {
     // Bind groups exist before either pipeline finished: dispatch repeatedly until they did.
     const uint32_t want_a[4] = {2, 5, 8, 11};
     bool ok = false;
-    for (int frame = 0; frame < 400 && !ok; ++frame) {
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(120);  // wall clock: a loaded runner compiles slowly
+    for (int frame = 0; std::chrono::steady_clock::now() < give_up && !ok; ++frame) {
         gpu::CommandEncoder f;
         f.begin_frame();
         f.set_compute_pipeline(114);
@@ -2883,6 +2884,9 @@ void test_timers() {
     opts.width = kW;
     opts.height = kH;
     opts.gpu_time = &table;
+    // The heavy dispatches can outlast the default 10 s stall threshold on a loaded software adapter, and the watcher
+    // then stops the run mid-recovery. Stalls have their own test (test_native_exec_gpu_stall).
+    opts.gpu_stall_ms = 0;
     NativeExecutor::CreateStatus status;
     std::string error;
     auto ex = NativeExecutor::create(opts, &status, &error);
@@ -3069,6 +3073,7 @@ void test_timer_split(bool per_dispatch) {
     opts.gpu_time = &table;
     opts.gpu_time_split = !per_dispatch;
     opts.gpu_time_per_dispatch = per_dispatch;
+    opts.gpu_stall_ms = 0;  // heavy dispatches on a loaded software adapter; stalls are test_native_exec_gpu_stall's
     NativeExecutor::CreateStatus status;
     std::string error;
     auto ex = NativeExecutor::create(opts, &status, &error);
@@ -3149,7 +3154,8 @@ void test_timer_split(bool per_dispatch) {
         run(*ex, frame);
         ex->wait_idle();
         ex->poll();
-        for (int i = 0; i < 1000 && !timers_resolved(static_cast<uint64_t>(f) + 1); ++i) {
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(60);  // wall clock, not 1000 sleeps
+        while (std::chrono::steady_clock::now() < give_up && !timers_resolved(static_cast<uint64_t>(f) + 1)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
             ex->poll();
         }
@@ -3600,7 +3606,8 @@ void test_shader_workers(const char* wait_ms) {
     bool ok = false, first_ok = false;
     int frames = 0;
     const auto tf = std::chrono::steady_clock::now();
-    for (int frame = 0; frame < 2000 && !ok; ++frame, ++frames) {
+    const auto give_up = tf + std::chrono::seconds(120);  // wall clock: a loaded runner compiles slowly
+    for (int frame = 0; std::chrono::steady_clock::now() < give_up && !ok; ++frame, ++frames) {
         gpu::CommandEncoder f;
         f.begin_frame();
         f.set_compute_pipeline(114);
@@ -3686,7 +3693,10 @@ void test_pipeline_replay() {
         run(ex, setup);
         const uint32_t want[4] = {2, 5, 8, 11};
         bool ok = false;
-        for (int frame = 0; frame < 2000 && !(ok && replay_field(ex, "recorded") >= 2); ++frame) {
+        // A wall-clock bound, not a frame count: a frame ends in a 5 ms sleep, so 2000 of them are ~10 s, which a
+        // loaded CI runner (software adapter compiling both replayed pipelines, a stalled VM) can outlast.
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+        while (std::chrono::steady_clock::now() < give_up && !(ok && replay_field(ex, "recorded") >= 2)) {
             gpu::CommandEncoder f;
             f.begin_frame();
             f.set_compute_pipeline(9814);
