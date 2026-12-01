@@ -5524,6 +5524,16 @@ async function tryBootWasmRuntime() {
     }
 
     report('Loading Emscripten Wasm64 runtime (dist/runtime.js)...');
+    // Boot timing marks from the post-link `runtime.js` patch (tools/build_guest_wasm.py
+    // `optimize_split_runtime_boot_js`): printed relative to the `createRuntimeModule` call.
+    let runtimeBootT0 = null;
+    self.__pg6BootMarkHook = (name, t, detail) => {
+      const rel = runtimeBootT0 === null ? 'pre' : `${Math.round(t - runtimeBootT0)}ms`;
+      const line = `[wasm] boot-mark ${name}${detail === undefined ? '' : ` ${detail}`} t=${rel}`;
+      report(line);
+      // The HUD log keeps only the newest lines; the browser log (console.log in run reports) keeps all.
+      console.info(line);
+    };
     importScripts('./dist/runtime.js');
     if (typeof self.createRuntimeModule === 'function') {
       if (pendingPreloadedGuestBuffers) {
@@ -5809,7 +5819,14 @@ async function tryBootWasmRuntime() {
         }
         activeCoordinatorInputBridge = null;
       }
+      runtimeBootT0 = typeof performance !== 'undefined' ? performance.now() : null;
+      if (typeof self.__pg6Mark === 'function') {
+        self.__pg6Mark('runtime-start');
+      }
       const runtimeMod = await self.createRuntimeModule(moduleConfig);
+      if (typeof self.__pg6Mark === 'function') {
+        self.__pg6Mark('runtime-created');
+      }
       activeCoordinatorRuntimeModule = runtimeMod;
       if (preloadedBcpackBytes) {
         const bytes = preloadedBcpackBytes;

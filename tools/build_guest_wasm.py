@@ -199,9 +199,12 @@ MAIN_MODULE_FLAG = "-sMAIN_MODULE=1"
 SIDE_MODULE_FLAG = "-sSIDE_MODULE=1"
 SIDE_MODULE_PRUNED_FLAG = "-sSIDE_MODULE=2"
 SPLIT_DEFAULT_INITIAL_MEMORY = "64MB"
-# Pre-warm enough em-pthread workers for the game's 43+ guest threads so split-module
-# browser builds avoid cold worker spawns and side-module re-instantiation boot timeouts.
-SPLIT_DEFAULT_PTHREAD_POOL_SIZE = 48
+# Split-module browser builds keep up to 48 em-pthread workers warm for the game's 43+ guest
+# threads, but only the first SPLIT_DEFAULT_PTHREAD_POOL_SIZE are created and instantiated
+# before main() (each one instantiates all side modules, ~0.3-0.6 s apiece); the rest are
+# topped up in the background after the pool is ready (SPLIT_PTHREAD_POOL_TARGET).
+SPLIT_DEFAULT_PTHREAD_POOL_SIZE = 8
+SPLIT_PTHREAD_POOL_TARGET = 48
 SPLIT_RUNTIME_ARCHIVE_EXCLUDES: tuple[str, ...] = ("wasm_boot.cpp.o", "main.cpp.o")
 SIDE_MODULE_CTOR_EXPORT_FLAG = "-Wl,--export-if-defined=__wasm_call_ctors"
 SIDE_MODULE_LINK_FLAGS: tuple[str, ...] = (
@@ -245,6 +248,7 @@ PROXY_TO_PTHREAD_FLAG = "-sPROXY_TO_PTHREAD=1"
 DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS = 2
 DEFAULT_MAX_IDLE_PTHREAD_WORKERS = 4
 SPLIT_PTHREAD_OPT_MARKER = "/* __playgta6_split_pthread_opt_v1__ */"
+SPLIT_BOOT_OPT_MARKER = "/* __playgta6_split_boot_opt_v1__ */"
 
 # Shard-level indirect-call dispatch (R37: Pg6ShardDispatchTable).
 INDIRECT_DISPATCH_MODES: frozenset[str] = frozenset({"table", "shard"})
@@ -4255,11 +4259,208 @@ def optimize_split_runtime_js(
     return updated, status
 
 
+_BOOT_MARK_HELPER_JS = (
+    "globalThis.__pg6Mark ||= (name, detail) => { try {"
+    " var t = performance.now();"
+    " (globalThis.__pg6BootMarks ||= []).push([name, t, detail]);"
+    " try { performance.mark('pg6:' + name + (detail === undefined ? '' : ':' + detail)); } catch (_e) {}"
+    " if (typeof globalThis.__pg6BootMarkHook === 'function') globalThis.__pg6BootMarkHook(name, t, detail);"
+    " } catch (_e) {} };"
+)
+
+# Starts fetch + compileStreaming for every side module at once; loadDynamicLibrary then finds the
+# compiled module in `sharedModules` and only instantiates it.
+_DYLIB_HELPERS_JS = (
+    "var __pg6DylibCompiles = {};"
+    " var __pg6PrecompileDylibs = () => {"
+    " if (ENVIRONMENT_IS_PTHREAD || typeof fetch !== 'function'"
+    " || typeof WebAssembly.compileStreaming !== 'function') return;"
+    " for (var _lib of dynamicLibraries) {"
+    " if (sharedModules[_lib] || __pg6DylibCompiles[_lib]) continue;"
+    " __pg6DylibCompiles[_lib] = (async (_name) => {"
+    " __pg6Mark('dylib-compile-start', _name);"
+    " try {"
+    " var _resp = await fetch(locateFile(_name), { credentials: 'same-origin' });"
+    " if (!_resp.ok) throw new Error('HTTP ' + _resp.status);"
+    " var _mod = await WebAssembly.compileStreaming(_resp);"
+    " __pg6Mark('dylib-compile-end', _name);"
+    " return _mod;"
+    " } catch (_e) {"
+    " __pg6Mark('dylib-compile-failed', _name + ' ' + _e);"
+    " return null;"
+    " }"
+    " })(_lib);"
+    " }"
+    " };"
+    " var __pg6LoadDylib = async (lib, flags) => {"
+    " __pg6PrecompileDylibs();"
+    " var _pending = __pg6DylibCompiles[lib];"
+    " if (_pending) {"
+    " var _mod = await _pending;"
+    " delete __pg6DylibCompiles[lib];"
+    " if (_mod) sharedModules[lib] = _mod;"
+    " }"
+    " __pg6Mark('dylib-instantiate-start', lib);"
+    " try { return await loadDynamicLibrary(lib, flags); }"
+    " finally { __pg6Mark('dylib-instantiate-end', lib); }"
+    " };\n"
+)
+
+
+def _pool_helpers_js(pool_target: int) -> str:
+    return (
+        f"var __pg6PoolTarget = {pool_target};"
+        " var __pg6PoolLoaded = 0;"
+        " var __pg6TrackedLoad = (w) => PThread.loadWasmModuleToWorker(w).then((r) => {"
+        " __pg6PoolLoaded++;"
+        " if (__pg6PoolLoaded === 1 || __pg6PoolLoaded % 8 === 0)"
+        " __pg6Mark('pool-worker-loaded', __pg6PoolLoaded);"
+        " return r;"
+        " });"
+        " var __pg6PoolTopUp = () => {"
+        " if (ENVIRONMENT_IS_PTHREAD) return;"
+        " setTimeout(() => {"
+        " var _extra = __pg6PoolTarget - PThread.unusedWorkers.length"
+        " - Object.keys(PThread.pthreads).length;"
+        " if (!(_extra > 0)) return;"
+        " __pg6Mark('pool-topup-start', _extra);"
+        " var _loads = [];"
+        # allocateUnusedWorker() pushes to the end and getNewWorker() pops from the end: park the
+        # still-loading top-up workers in front so guest threads take the ready ones first.
+        " for (var _i = 0; _i < _extra; _i++) {"
+        " var _w = PThread.allocateUnusedWorker();"
+        " PThread.unusedWorkers.pop();"
+        " PThread.unusedWorkers.unshift(_w);"
+        " _loads.push(__pg6TrackedLoad(_w));"
+        " }"
+        " Promise.all(_loads).then(() => __pg6Mark('pool-topup-ready', _extra));"
+        " }, 0);"
+        " };\n"
+    )
+
+
+def optimize_split_runtime_boot_js(
+    js_text: str,
+    *,
+    pthread_pool_target: int | None = None,
+) -> tuple[str, dict[str, bool]]:
+    """Apply idempotent boot-time patches to a split `runtime.js`.
+
+    Patch 1 (concurrent side-module compile): `loadDylibs` loads side modules one after another
+    (fetch the whole 477 MiB file, then compile, then instantiate). The first `loadDylibs` call now
+    starts `fetch` + `WebAssembly.compileStreaming` for every side module at once, and each
+    `loadDynamicLibrary` receives the already compiled module through `sharedModules`
+    (instantiation stays in manifest order; a failed streaming compile falls back to the stock path).
+
+    Patch 2 (pre-main pool size + background top-up): the `-sPTHREAD_POOL_SIZE` workers block
+    start-up (each instantiates every side module). When `pthread_pool_target` exceeds the
+    link-time pool size the remaining workers are created in the background once the blocking pool
+    is ready.
+
+    Patch 3 (timing marks): `__pg6Mark(name, detail)` around pool allocation/load, per-module
+    compile/instantiate and main-module instantiation; recorded in `globalThis.__pg6BootMarks`, as
+    `performance.mark('pg6:...')`, and through `globalThis.__pg6BootMarkHook` when set.
+    """
+    status: dict[str, bool] = {
+        "already_patched": False,
+        "boot_marks": False,
+        "concurrent_dylib_compile": False,
+        "pool_topup": False,
+    }
+    if SPLIT_BOOT_OPT_MARKER in js_text:
+        status["already_patched"] = True
+        return js_text, status
+
+    updated = js_text
+
+    load_dylibs_match = re.search(r"\bvar\s+loadDylibs\s*=\s*async\s*\(\s*\)\s*=>\s*\{", updated)
+    if load_dylibs_match is not None:
+        tail = updated[load_dylibs_match.end() : load_dylibs_match.end() + 800]
+        call_match = re.search(r"\bawait\s+loadDynamicLibrary\s*\(\s*lib\s*,", tail)
+        if call_match is not None:
+            call_start = load_dylibs_match.end() + call_match.start()
+            call_end = load_dylibs_match.end() + call_match.end()
+            updated = (
+                updated[: load_dylibs_match.start()]
+                + _DYLIB_HELPERS_JS
+                + updated[load_dylibs_match.start() : call_start]
+                + "await __pg6LoadDylib(lib,"
+                + updated[call_end:]
+            )
+            status["concurrent_dylib_compile"] = True
+
+    pool_match = re.search(r"\bvar\s+pthreadPoolSize\s*=\s*(\d+)\s*;", updated)
+    pre_run_match = re.search(
+        r"\bvar\s+pthreadPoolReady\s*=\s*PThread\.loadWasmModuleToAllWorkers\(\)\s*;", updated
+    )
+    remove_dep_match = re.search(r"\bremoveRunDependency\(\s*([\"'])loading-workers\1\s*\)\s*;", updated)
+    load_all_match = re.search(
+        r"Promise\.all\(\s*PThread\.unusedWorkers\.map\(\s*PThread\.loadWasmModuleToWorker\s*\)\s*\)",
+        updated,
+    )
+    pthread_decl = re.search(r"^var\s+PThread\s*=\s*\{", updated, flags=re.MULTILINE)
+    if (
+        pool_match is not None
+        and pre_run_match is not None
+        and remove_dep_match is not None
+        and load_all_match is not None
+        and pthread_decl is not None
+    ):
+        initial_pool = int(pool_match.group(1))
+        target = pthread_pool_target if pthread_pool_target is not None else initial_pool
+        topup = target > initial_pool
+        edits: list[tuple[int, int, str]] = [
+            (pool_match.start(), pool_match.start(), f"__pg6Mark('pool-alloc-start', {initial_pool}); "),
+            (pre_run_match.start(), pre_run_match.start(), "__pg6Mark('pool-load-start'); "),
+            (
+                remove_dep_match.end(),
+                remove_dep_match.end(),
+                " __pg6Mark('pool-ready'); " + ("__pg6PoolTopUp();" if topup else ""),
+            ),
+            (pthread_decl.start(), pthread_decl.start(), _pool_helpers_js(target)),
+            (
+                load_all_match.start(),
+                load_all_match.end(),
+                "Promise.all(PThread.unusedWorkers.map(__pg6TrackedLoad))",
+            ),
+        ]
+        # Apply from the end of the file towards the start so earlier offsets stay valid.
+        for start, end, text in sorted(edits, key=lambda e: e[0], reverse=True):
+            updated = updated[:start] + text + updated[end:]
+        status["pool_topup"] = topup
+        status["boot_marks"] = True
+
+    updated, create_count = re.subn(
+        r"(\basync\s+function\s+createWasm\s*\(\s*\)\s*\{)",
+        r"\1 __pg6Mark('wasm-create-start');",
+        updated,
+        count=1,
+    )
+    updated, receive_count = re.subn(
+        r"(\basync\s+function\s+receiveInstance\s*\(\s*instance\s*,\s*module\s*\)\s*\{)",
+        r"\1 __pg6Mark('main-module-instantiated');",
+        updated,
+        count=1,
+    )
+    updated, dylibs_count = _AWAIT_LOAD_DYLIBS_RE.subn(
+        lambda m: m.group(0) + " __pg6Mark('dylibs-ready');",
+        updated,
+        count=1,
+    )
+    if create_count or receive_count or dylibs_count:
+        status["boot_marks"] = True
+
+    if status["boot_marks"] or status["concurrent_dylib_compile"]:
+        updated = f"{SPLIT_BOOT_OPT_MARKER}\n{_BOOT_MARK_HELPER_JS}\n{updated}"
+    return updated, status
+
+
 def patch_split_runtime_js_file(
     runtime_js_path: Path,
     *,
     max_concurrent_pthread_loads: int = DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS,
     max_idle_pthread_workers: int = DEFAULT_MAX_IDLE_PTHREAD_WORKERS,
+    pthread_pool_target: int | None = None,
 ) -> dict[str, bool]:
     """Read, optimize in-place, and return patch status for a split-module `runtime.js` file."""
     max_loads = parse_max_concurrent_pthread_loads(max_concurrent_pthread_loads)
@@ -4279,6 +4480,10 @@ def patch_split_runtime_js_file(
         original,
         max_concurrent_pthread_loads=max_loads,
         max_idle_pthread_workers=max_idle,
+    )
+    patched, _boot_status = optimize_split_runtime_boot_js(
+        patched,
+        pthread_pool_target=pthread_pool_target,
     )
     if patched != original:
         runtime_js_path.write_text(patched, encoding="utf-8")
@@ -6787,6 +6992,11 @@ def run_build(
         report.split_runtime_js_patches = patch_split_runtime_js_file(
             output_js,
             max_concurrent_pthread_loads=max_pthread_loads,
+            pthread_pool_target=(
+                (pthread_pool_size if pthread_pool_size is not None else SPLIT_PTHREAD_POOL_TARGET)
+                if use_split
+                else None
+            ),
         )
 
         report.wasm_bytes = _object_bytes(output_wasm)
@@ -7348,7 +7558,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="N",
         help=(
             "Override -sPTHREAD_POOL_SIZE=N on the link line (must be >= 1; "
-            f"default: 4 monolithic, {SPLIT_DEFAULT_PTHREAD_POOL_SIZE} when --split-modules > 1)."
+            f"default: 4 monolithic, {SPLIT_DEFAULT_PTHREAD_POOL_SIZE} when --split-modules > 1; "
+            f"split builds top the pool up to {SPLIT_PTHREAD_POOL_TARGET} workers in the background)."
         ),
     )
     parser.add_argument(

@@ -2746,7 +2746,7 @@ class TestSplitModules(unittest.TestCase):
             self.assertIn("-fPIC", report.compile_flags)
             self.assertIn("-sMAIN_MODULE=1", report.link_flags)
             self.assertNotIn("-sMAIN_MODULE=2", report.link_flags)
-            self.assertIn("-sPTHREAD_POOL_SIZE=48", report.link_flags)
+            self.assertIn("-sPTHREAD_POOL_SIZE=8", report.link_flags)
             self.assertNotIn("-sPTHREAD_POOL_SIZE=4", report.link_flags)
             self.assertIn("-sALLOW_MEMORY_GROWTH=1", report.link_flags)
             self.assertIn("-sMAXIMUM_MEMORY=16GB", report.link_flags)
@@ -2850,7 +2850,7 @@ class TestSplitModules(unittest.TestCase):
             self.assertNotIn("-sMAIN_MODULE=2", main_call)
             self.assertIn("-sMEMORY64=1", main_call)
             self.assertIn("-pthread", main_call)
-            self.assertIn("-sPTHREAD_POOL_SIZE=48", main_call)
+            self.assertIn("-sPTHREAD_POOL_SIZE=8", main_call)
             self.assertIn("-sALLOW_MEMORY_GROWTH=1", main_call)
             self.assertIn("-sMAXIMUM_MEMORY=16GB", main_call)
             self.assertIn("-sINITIAL_MEMORY=64MB", main_call)
@@ -3240,7 +3240,7 @@ class TestSplitModules(unittest.TestCase):
             self.assertIn("-sMAIN_MODULE=1", payload["link_flags"])
             self.assertNotIn("-sMAIN_MODULE=2", payload["link_flags"])
             self.assertIn("-sMAIN_MODULE=1", payload["link_argv"])
-            self.assertIn("-sPTHREAD_POOL_SIZE=48", payload["link_flags"])
+            self.assertIn("-sPTHREAD_POOL_SIZE=8", payload["link_flags"])
             self.assertIn("-sALLOW_MEMORY_GROWTH=1", payload["link_flags"])
             self.assertIn("-sMAXIMUM_MEMORY=16GB", payload["link_flags"])
             self.assertIn("-sINITIAL_MEMORY=64MB", payload["link_flags"])
@@ -3393,7 +3393,7 @@ class TestSplitModules(unittest.TestCase):
             self.assertIn("-sALLOW_MEMORY_GROWTH=1", main_call)
             self.assertIn("-sMAXIMUM_MEMORY=16GB", main_call)
             self.assertIn("-sINITIAL_MEMORY=64MB", main_call)
-            self.assertIn("-sPTHREAD_POOL_SIZE=48", main_call)
+            self.assertIn("-sPTHREAD_POOL_SIZE=8", main_call)
             self.assertNotIn("-sPTHREAD_POOL_SIZE=4", main_call)
 
             # Explicit --initial-memory and --pthread-pool-size override split defaults.
@@ -7455,15 +7455,16 @@ class TestRuntimeHeaderCacheKeys(unittest.TestCase):
 
 
 class TestSplitDefaultPthreadPoolSize(unittest.TestCase):
-    """W158 (#852): Split-module builds default to -sPTHREAD_POOL_SIZE=48."""
+    """W158 (#852): Split-module builds default to -sPTHREAD_POOL_SIZE=8 (48 workers after top-up)."""
 
     def test_split_default_constant_and_resolve_link_flags(self) -> None:
-        self.assertEqual(bgw.SPLIT_DEFAULT_PTHREAD_POOL_SIZE, 48)
+        self.assertEqual(bgw.SPLIT_DEFAULT_PTHREAD_POOL_SIZE, 8)
 
         split_flags = bgw.resolve_link_flags(main_module=True)
-        self.assertIn("-sPTHREAD_POOL_SIZE=48", split_flags)
+        self.assertIn("-sPTHREAD_POOL_SIZE=8", split_flags)
         self.assertNotIn("-sPTHREAD_POOL_SIZE=4", split_flags)
-        self.assertNotIn("-sPTHREAD_POOL_SIZE=8", split_flags)
+        self.assertNotIn("-sPTHREAD_POOL_SIZE=48", split_flags)
+        self.assertEqual(bgw.SPLIT_PTHREAD_POOL_TARGET, 48)
 
         mono_flags = bgw.resolve_link_flags(main_module=False)
         self.assertIn("-sPTHREAD_POOL_SIZE=4", mono_flags)
@@ -7502,12 +7503,12 @@ class TestSplitDefaultPthreadPoolSize(unittest.TestCase):
             )
             self.assertEqual(code, 0, err)
             payload = json.loads(out)
-            self.assertIn("-sPTHREAD_POOL_SIZE=48", payload["link_flags"])
-            self.assertIn("-sPTHREAD_POOL_SIZE=48", payload["link_argv"])
-            self.assertNotIn("-sPTHREAD_POOL_SIZE=8", payload["link_flags"])
+            self.assertIn("-sPTHREAD_POOL_SIZE=8", payload["link_flags"])
+            self.assertIn("-sPTHREAD_POOL_SIZE=8", payload["link_argv"])
+            self.assertNotIn("-sPTHREAD_POOL_SIZE=48", payload["link_flags"])
             self.assertNotIn("-sPTHREAD_POOL_SIZE=4", payload["link_flags"])
 
-            # Explicit CLI --pthread-pool-size overrides split default 48.
+            # Explicit CLI --pthread-pool-size overrides split default 8.
             code_ov, out_ov, err_ov = _run_cli(
                 [
                     str(src),
@@ -7532,15 +7533,107 @@ class TestSplitDefaultPthreadPoolSize(unittest.TestCase):
             self.assertNotIn("-sPTHREAD_POOL_SIZE=48", ov_payload["link_flags"])
             self.assertNotIn("-sPTHREAD_POOL_SIZE=48", ov_payload["link_argv"])
 
-    def test_cli_help_documents_split_default_48(self) -> None:
+    def test_cli_help_documents_split_default_pool(self) -> None:
         parser = bgw.build_arg_parser()
         pool_action = next(
             a for a in parser._actions if "--pthread-pool-size" in a.option_strings
         )
         self.assertIn(
-            "default: 4 monolithic, 48 when --split-modules > 1",
+            "default: 4 monolithic, 8 when --split-modules > 1",
             pool_action.help or "",
         )
+
+
+class TestSplitRuntimeBootPatch(unittest.TestCase):
+    """Boot-time `runtime.js` patch: concurrent side-module compile, pool top-up, timing marks."""
+
+    RUNTIME_JS = """
+var ENVIRONMENT_IS_PTHREAD = false;
+var sharedModules = {};
+var dynamicLibraries = ["guest_part_0.wasm"];
+async function createWasm() {
+  async function receiveInstance(instance, module) {
+    { await loadDylibs(); (() => {})(); }
+  }
+}
+var loadDylibs = async () => {
+  if (!dynamicLibraries.length) { return; }
+  for (var lib of dynamicLibraries) {
+    await loadDynamicLibrary(lib, {
+      loadAsync: true
+    });
+  }
+};
+var PThread = {
+  unusedWorkers: [],
+  pthreads: {},
+  initMainThread() {
+    var pthreadPoolSize = 8;
+    while (pthreadPoolSize--) {
+      PThread.allocateUnusedWorker();
+    }
+    addOnPreRun(async () => {
+      var pthreadPoolReady = PThread.loadWasmModuleToAllWorkers();
+      addRunDependency("loading-workers");
+      await pthreadPoolReady;
+      removeRunDependency("loading-workers");
+    });
+  },
+  async loadWasmModuleToAllWorkers() {
+    let pthreadPoolReady = Promise.all(PThread.unusedWorkers.map(PThread.loadWasmModuleToWorker));
+    return pthreadPoolReady;
+  },
+};
+"""
+
+    def test_patches_dylib_compile_pool_topup_and_marks(self) -> None:
+        patched, status = bgw.optimize_split_runtime_boot_js(self.RUNTIME_JS, pthread_pool_target=48)
+        self.assertEqual(
+            status,
+            {
+                "already_patched": False,
+                "boot_marks": True,
+                "concurrent_dylib_compile": True,
+                "pool_topup": True,
+            },
+        )
+        self.assertTrue(patched.startswith(bgw.SPLIT_BOOT_OPT_MARKER))
+        self.assertIn("var __pg6PoolTarget = 48;", patched)
+        self.assertIn("await __pg6LoadDylib(lib, {", patched)
+        self.assertNotIn("await loadDynamicLibrary(lib, {", patched)
+        self.assertIn("WebAssembly.compileStreaming(_resp)", patched)
+        self.assertIn("Promise.all(PThread.unusedWorkers.map(__pg6TrackedLoad))", patched)
+        self.assertIn("__pg6Mark('pool-ready'); __pg6PoolTopUp();", patched)
+        for mark in (
+            "pool-alloc-start",
+            "pool-load-start",
+            "wasm-create-start",
+            "main-module-instantiated",
+            "dylibs-ready",
+        ):
+            self.assertIn(f"__pg6Mark('{mark}'", patched)
+
+    def test_idempotent_and_no_topup_when_target_not_larger(self) -> None:
+        once, _ = bgw.optimize_split_runtime_boot_js(self.RUNTIME_JS, pthread_pool_target=8)
+        self.assertNotIn("__pg6PoolTopUp();", once.split("var PThread")[1])
+        twice, status = bgw.optimize_split_runtime_boot_js(once, pthread_pool_target=8)
+        self.assertEqual(twice, once)
+        self.assertTrue(status["already_patched"])
+
+    def test_missing_anchors_leave_runtime_untouched(self) -> None:
+        plain = "var x = 1;\n"
+        patched, status = bgw.optimize_split_runtime_boot_js(plain, pthread_pool_target=48)
+        self.assertEqual(patched, plain)
+        self.assertFalse(any(status.values()))
+
+    @unittest.skipUnless(shutil.which("node"), "node not available")
+    def test_patched_runtime_is_valid_javascript(self) -> None:
+        patched, _ = bgw.optimize_split_runtime_boot_js(self.RUNTIME_JS, pthread_pool_target=48)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "runtime.js"
+            path.write_text(patched, encoding="utf-8")
+            result = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
 
 def _multimodule_bink2_program_layout(root: Path) -> Path:
