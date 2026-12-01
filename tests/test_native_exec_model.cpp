@@ -3150,6 +3150,78 @@ void test_reorder_window_model() {
         w.end_frame();
         CHECK(w.total().unknown_units == 2 && w.total().render_units == 2 && w.total().compute_units == 1);
     }
+    // Tight ranges: the descriptor's bound range instead of "to the end of the buffer". A dispatch that writes
+    // [0, 256) of a buffer and a later draw reading [512, 768) are independent only under the tight estimate.
+    {
+        auto run = [&](ReorderWindow& w) {
+            auto ranged = [&](bool wr, uint64_t lo, uint64_t hi) {
+                RwAccess a = buf(2, wr, lo, 4096);
+                a.hi_tight = hi;
+                return a;
+            };
+            w.begin_render(7, false, true, {att(0)});
+            w.draw({}, true);
+            w.end_render();
+            w.dispatch({ranged(true, 0, 256)}, true);
+            w.begin_render(7, true, true, {att(0)});
+            w.draw({ranged(false, 512, 768)}, true);
+            w.end_render();
+            w.end_frame();
+        };
+        ReorderWindow whole(16), tight(16, false, true);
+        run(whole);
+        run(tight);
+        CHECK(whole.total().render_joined == 0 && whole.total().stop_dependency == 1);
+        CHECK(tight.total().render_joined == 1 && tight.total().stop_dependency == 0 && tight.tight_ranges());
+    }
+    // rw_refine: what the pipeline's shader does with a binding narrows the layout's declaration.
+    {
+        RwAccess w = buf(0, true), r = buf(0, false);
+        CHECK(!rw_refine(w, BindingAccess::Unreferenced));
+        RwAccess w2 = w;
+        CHECK(rw_refine(w2, BindingAccess::Read) && !w2.write);
+        RwAccess w3 = w;
+        CHECK(rw_refine(w3, BindingAccess::Written) && w3.write);
+        RwAccess r2 = r;
+        CHECK(rw_refine(r2, BindingAccess::Written) && !r2.write);  // never widens a declared read
+        // A dispatch that declares read_write but only reads no longer blocks the pass reading the same buffer.
+        RwAccess narrowed_w = w;
+        rw_refine(narrowed_w, BindingAccess::Read);
+        ReorderWindow wr(16);
+        wr.begin_render(7, false, true, {att(0)});
+        wr.draw({}, true);
+        wr.end_render();
+        wr.dispatch({w}, true);
+        wr.begin_render(7, true, true, {att(0)});
+        wr.draw({buf(0, false)}, true);
+        wr.end_render();
+        wr.end_frame();
+        CHECK(wr.total().render_joined == 0 && wr.total().stop_dependency == 1);
+        ReorderWindow ro(16);
+        ro.begin_render(7, false, true, {att(0)});
+        ro.draw({}, true);
+        ro.end_render();
+        ro.dispatch({narrowed_w}, true);
+        ro.begin_render(7, true, true, {att(0)});
+        ro.draw({buf(0, false)}, true);
+        ro.end_render();
+        ro.end_frame();
+        CHECK(ro.total().render_joined == 1 && ro.total().stop_dependency == 0);
+    }
+    // reorder_group_gap: the descriptor is the group's resource list. No Dawn object / no created-group record
+    // is not a gap; an invalid group, a missing descriptor, or a traced-to-nothing view the descriptor does not
+    // account for is.
+    {
+        using G = ReorderGroupGap;
+        CHECK(reorder_group_gap(false, true, true, 0, false) == G::None);
+        CHECK(reorder_group_gap(false, true, false, 0, false) == G::None);  // record purged / capped
+        CHECK(reorder_group_gap(false, true, false, 3, false) == G::None);  // nothing to cross-check
+        CHECK(reorder_group_gap(false, true, true, 2, true) == G::None);    // twins / stencil views account for them
+        CHECK(reorder_group_gap(false, true, true, 2, false) == G::EntryViewUntraced);
+        CHECK(reorder_group_gap(false, false, false, 0, false) == G::NoDescriptor);
+        CHECK(reorder_group_gap(true, true, true, 0, true) == G::Invalid);
+        CHECK(reorder_group_gap(true, false, false, 0, false) == G::Invalid);
+    }
 }
 
 int main() {

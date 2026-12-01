@@ -356,6 +356,7 @@ struct BgDesc {
     std::vector<RemapResource> model;
     std::vector<BgHandles> handles;  // parallel to `model`
     std::vector<uint32_t> twin_texs;  // textures whose depth twin the group binds (refresh_depth_twins' look-ahead)
+    std::vector<uint32_t> read_texs;  // textures the group reads through another view (norm16 twin, stencil plane): no model entry
 };
 
 // What a created bind group binds, kept to resolve buffer aliasing at dispatch (a writable storage binding
@@ -4013,8 +4014,12 @@ struct NativeExecutor::Impl {
     // execute(), so the commands are seen before either encode path (present / early read-back flush) runs.
     struct ReorderBind {
         std::vector<RwAccess> acc;
+        std::vector<uint32_t> binding;  // parallel to `acc`: the descriptor's binding number (kNoBinding: not a binding)
         bool known = true;
+        bool refinable = false;  // a created group in the pipeline's own numbering: the shader's access can narrow its bindings
     };
+    static constexpr uint32_t kNoBinding = UINT32_MAX;
+    std::shared_ptr<const ShaderBindingAccess> reorder_sa;  // the active pipeline's binding access (null: unknown / remapped)
     std::vector<ReorderWindow> reorder_models;
     std::vector<ReorderBind> reorder_binds;  // by group index, as set since the pass began
     std::array<std::optional<RwAccess>, kGpuMaxVertexBuffers> reorder_vbs;
@@ -4027,12 +4032,19 @@ struct NativeExecutor::Impl {
     std::vector<RwAccess> reorder_scratch;
     int reorder_swapchain = 0;  // the swapchain's identity in access sets
     // Why a set binding / draw / dispatch was unknown (stats "reorder_unknown"), per occurrence.
-    enum ReorderUnknown : size_t { kRuInvalid, kRuNoDesc, kRuNoGroup, kRuViewUntraced, kRuTwinTexMissing, kRuNoInfo,
-                                   kRuEntryView, kRuV1Group, kRuIndirectMissing, kRuCount };
+    enum ReorderUnknown : size_t { kRuInvalid, kRuNoDesc, kRuViewUntraced, kRuTwinTexMissing, kRuEntryView, kRuV1Group,
+                                   kRuIndirectMissing, kRuCount };
     static constexpr const char* kReorderUnknownNames[kRuCount] = {
-        "invalid_group", "no_descriptor", "no_created_group", "view_untraced", "twin_texture_missing",
-        "no_group_info", "entry_view_untraced", "v1_group", "indirect_buffer_missing"};
+        "invalid_group", "no_descriptor", "view_untraced", "twin_texture_missing", "entry_view_untraced", "v1_group",
+        "indirect_buffer_missing"};
     std::array<uint64_t, kRuCount> reorder_unknown{};
+    // How the access sets were resolved (stats "reorder_resolved"), per occurrence: a group read from its
+    // descriptor alone (no Dawn object / no created-group record), and the bindings the pipeline's shader access
+    // took out (never named) or turned into reads (declared read_write, never stored through).
+    enum ReorderResolved : size_t { kRrDescOnly, kRrNoInfo, kRrUnreferenced, kRrReadOnly, kRrKept, kRrCount };
+    static constexpr const char* kReorderResolvedNames[kRrCount] = {
+        "group_no_dawn_object", "group_no_record", "binding_unreferenced", "binding_read_only", "binding_kept"};
+    std::array<uint64_t, kRrCount> reorder_resolved{};
 
     template <typename F>
     void reorder_each(F f) {
@@ -4040,6 +4052,7 @@ struct NativeExecutor::Impl {
     }
     void reorder_clear_binds() {
         reorder_binds.clear();
+        reorder_sa.reset();
         for (auto& v : reorder_vbs) v.reset();
         reorder_ib.reset();
     }
@@ -4050,6 +4063,7 @@ struct NativeExecutor::Impl {
             reorder_models.emplace_back(0, true);  // upper bound: attachments / load ops only, whole segment
             reorder_models.emplace_back(8);
             reorder_models.emplace_back(64);
+            reorder_models.emplace_back(64, false, true);  // W=64 with the descriptor's buffer ranges (an estimate)
         }
         if (stats.early_readback_flushes != reorder_seen_flushes || pass_cmds.size() < reorder_scanned) {
             reorder_seen_flushes = stats.early_readback_flushes;
@@ -4074,13 +4088,15 @@ struct NativeExecutor::Impl {
         for (; reorder_scanned < pass_cmds.size(); ++reorder_scanned) reorder_cmd(pass_cmds[reorder_scanned]);
     }
 
-    static RwAccess reorder_buffer(const wgpu::Buffer& b, uint64_t offset, bool write) {
+    // size: the bound range the descriptor names (0: to the end of the buffer), for the tight-range estimate.
+    static RwAccess reorder_buffer(const wgpu::Buffer& b, uint64_t offset, bool write, uint64_t size = 0) {
         RwAccess a;
         a.res = b.Get();
         a.write = write;
         // to the end of the buffer: covers every size fix the executor applies (min-size extension, the remap)
         a.lo = offset;
         a.hi = b.GetSize();
+        a.hi_tight = size && size < a.hi - std::min(a.hi, offset) ? offset + size : a.hi;
         return a;
     }
     std::optional<RwAccess> reorder_buffer_id(uint32_t id, uint64_t offset) {
@@ -4106,32 +4122,62 @@ struct NativeExecutor::Impl {
         return a == wgpu::TextureAspect::StencilOnly ? 2 : a == wgpu::TextureAspect::DepthOnly ? 1 : 3;
     }
 
-    // Everything a group set by the stream can reach: the descriptor's real resources (the remap binds from
-    // them too), the created group's buffers / views, the textures behind its depth twins. A view the executor
-    // cannot trace to a texture (another twin, a copy) makes the group unknown.
+    // Everything a group set by the stream can reach, from the packet-time descriptor alone: its real resources
+    // (the remap binds from them too; a group over a per-stage limit has no Dawn object and is only this), the
+    // textures behind its depth / norm16 / stencil views. The access of each binding follows the layout entry
+    // (uniform, read-only storage, texture: reads; storage, storage texture: writes) and is narrowed to what the
+    // pipeline's shader does with it at the draw / dispatch (reorder_gather). The created group's record
+    // (BgInfo) only serves as a cross-check: it is capped and purged, so a group without one is not unknown.
+    // A bound view the executor cannot trace to a texture and no twin accounts for makes the group unknown.
     ReorderBind reorder_resolve(const SetBindGroup2Cmd& c) {
         ReorderBind r;
-        if (c.invalid || !c.desc || !c.bind_group) {
-            ++reorder_unknown[c.invalid ? kRuInvalid : !c.desc ? kRuNoDesc : kRuNoGroup];
-            r.known = false;
-            return r;
-        }
+        auto bit = c.bind_group ? bg_infos.find(c.bind_group.Get()) : bg_infos.end();
+        const BgInfo* info = bit != bg_infos.end() && bit->second ? bit->second.get() : nullptr;
         if (dummy_views.size() != reorder_dummy_count) {
             reorder_dummy_count = dummy_views.size();
             reorder_dummy_views.clear();
             for (const auto& kv : dummy_views) reorder_dummy_views.insert(kv.second.Get());
         }
-        const BgDesc& d = *c.desc;
-        for (size_t i = 0; i < d.model.size() && i < d.handles.size(); ++i) {
-            const RemapResource& m = d.model[i];
-            const BgHandles& h = d.handles[i];
+        const BgDesc* d = c.desc.get();
+        uint32_t untraced = 0;
+        if (info)
+            for (const wgpu::BindGroupEntry& e : info->entries) {
+                if (!e.textureView) continue;
+                auto it = view_meta.find(e.textureView.Get());
+                if ((it != view_meta.end() && it->second.tex) || reorder_dummy_views.count(e.textureView.Get())) continue;
+                ++untraced;
+            }
+        switch (reorder_group_gap(c.invalid, d != nullptr, info != nullptr, untraced,
+                                  d && (!d->twin_texs.empty() || !d->read_texs.empty()))) {
+        case ReorderGroupGap::Invalid:
+            ++reorder_unknown[kRuInvalid];
+            r.known = false;
+            return r;
+        case ReorderGroupGap::NoDescriptor:
+            ++reorder_unknown[kRuNoDesc];
+            r.known = false;
+            return r;
+        case ReorderGroupGap::EntryViewUntraced:
+            ++reorder_unknown[kRuEntryView];
+            r.known = false;
+            break;
+        case ReorderGroupGap::None:
+            break;
+        }
+        if (!c.bind_group) ++reorder_resolved[kRrDescOnly];
+        else if (!info) ++reorder_resolved[kRrNoInfo];
+        r.refinable = static_cast<bool>(c.bind_group);
+        for (size_t i = 0; i < d->model.size() && i < d->handles.size(); ++i) {
+            const RemapResource& m = d->model[i];
+            const BgHandles& h = d->handles[i];
             if (h.buffer) {
                 uint64_t off = m.buffer_offset;
                 if (m.has_dynamic_offset) {
                     if (m.dynamic_offset_index < c.offsets.size()) off += c.offsets[m.dynamic_offset_index];
                     else off = 0;
                 }
-                r.acc.push_back(reorder_buffer(h.buffer, off, m.kind == WgslBindingKind::Storage));
+                r.acc.push_back(reorder_buffer(h.buffer, off, m.kind == WgslBindingKind::Storage, m.buffer_size));
+                r.binding.push_back(m.binding);
             } else if (h.view) {
                 auto it = view_meta.find(h.view.Get());
                 if (it == view_meta.end() || !it->second.tex) {
@@ -4143,47 +4189,20 @@ struct NativeExecutor::Impl {
                 r.acc.push_back(reorder_texture(vm.tex.Get(), vm.base_mip, vm.mip_count, vm.base_layer, vm.layer_count,
                                                 reorder_aspects(vm.aspect), m.kind == WgslBindingKind::StorageTexture,
                                                 false));
+                r.binding.push_back(m.binding);
             }
         }
-        for (uint32_t id : d.twin_texs) {
-            auto it = textures.find(id);
-            if (it == textures.end() || !it->second.texture) {
-                ++reorder_unknown[kRuTwinTexMissing];
-                r.known = false;
-            } else {
-                r.acc.push_back(reorder_texture(it->second.texture.Get(), 0, UINT32_MAX, 0, UINT32_MAX, 3, false, false));
+        for (const std::vector<uint32_t>* ids : {&d->twin_texs, &d->read_texs})
+            for (uint32_t id : *ids) {
+                auto it = textures.find(id);
+                if (it == textures.end() || !it->second.texture) {
+                    ++reorder_unknown[kRuTwinTexMissing];
+                    r.known = false;
+                } else {
+                    r.acc.push_back(reorder_texture(it->second.texture.Get(), 0, UINT32_MAX, 0, UINT32_MAX, 3, false, false));
+                    r.binding.push_back(kNoBinding);
+                }
             }
-        }
-        auto bit = bg_infos.find(c.bind_group.Get());
-        if (bit == bg_infos.end() || !bit->second) {
-            if (!r.acc.empty()) {  // the created group's entries cannot be checked
-                ++reorder_unknown[kRuNoInfo];
-                r.known = false;
-            }
-            return r;
-        }
-        const BgInfo& info = *bit->second;
-        for (const BgBufInfo& b : info.bufs) {
-            uint64_t off = b.offset;
-            if (b.dyn_rank >= 0) {
-                if (static_cast<size_t>(b.dyn_rank) < c.offsets.size()) off += c.offsets[static_cast<size_t>(b.dyn_rank)];
-                else off = 0;
-            }
-            r.acc.push_back(reorder_buffer(b.buffer, off, b.writable));
-        }
-        for (const wgpu::BindGroupEntry& e : info.entries) {
-            if (!e.textureView) continue;
-            auto it = view_meta.find(e.textureView.Get());
-            if (it != view_meta.end() && it->second.tex) continue;  // a real view: in the descriptor or `texs`
-            if (reorder_dummy_views.count(e.textureView.Get())) continue;
-            if (d.twin_texs.empty()) {
-                ++reorder_unknown[kRuEntryView];
-                r.known = false;
-            }
-        }
-        for (const BgTexInfo& t : info.texs)
-            r.acc.push_back(reorder_texture(t.meta.tex.Get(), t.meta.base_mip, t.meta.mip_count, t.meta.base_layer,
-                                            t.meta.layer_count, reorder_aspects(t.meta.aspect), t.writable, false));
         return r;
     }
 
@@ -4191,9 +4210,21 @@ struct NativeExecutor::Impl {
     bool reorder_gather(std::optional<std::pair<uint32_t, uint64_t>> indirect, bool draw) {
         reorder_scratch.clear();
         bool known = true;
-        for (const ReorderBind& b : reorder_binds) {
+        for (size_t g = 0; g < reorder_binds.size(); ++g) {
+            const ReorderBind& b = reorder_binds[g];
             known = known && b.known;
-            reorder_scratch.insert(reorder_scratch.end(), b.acc.begin(), b.acc.end());
+            for (size_t k = 0; k < b.acc.size(); ++k) {
+                RwAccess a = b.acc[k];
+                if (reorder_sa && b.refinable && b.binding[k] != kNoBinding) {
+                    const bool was_write = a.write;
+                    if (!rw_refine(a, reorder_sa->of(static_cast<uint32_t>(g), b.binding[k]))) {
+                        ++reorder_resolved[kRrUnreferenced];
+                        continue;
+                    }
+                    ++reorder_resolved[was_write && !a.write ? kRrReadOnly : kRrKept];
+                }
+                reorder_scratch.push_back(a);
+            }
         }
         if (draw) {
             for (const auto& v : reorder_vbs)
@@ -4269,11 +4300,21 @@ struct NativeExecutor::Impl {
                 reorder_clear_binds();
                 reorder_mode = ReorderMode::None;
             }
-        } else if (std::get_if<SetComputePipelineCmd>(&c)) {
+        } else if (const auto* sp = std::get_if<SetPipelineCmd>(&c)) {
+            reorder_sa.reset();  // the remapped group 0 is numbered by the shader, not by the stream
+            if (auto it = render_pipelines.find(sp->id); it != render_pipelines.end() && !it->second.auto_meta.remap)
+                if (it->second.access && it->second.access->known) reorder_sa = it->second.access;
+        } else if (const auto* cp = std::get_if<SetComputePipelineCmd>(&c)) {
             if (reorder_mode != ReorderMode::Compute) {
                 reorder_clear_binds();
                 reorder_mode = ReorderMode::Compute;
             }
+            reorder_sa.reset();
+            auto it = compute_pipelines.find(cp->id);
+            auto mit = compute_meta.find(cp->id);
+            if (it != compute_pipelines.end() && mit != compute_meta.end() && !mit->second.remap && it->second.access &&
+                it->second.access->known)
+                reorder_sa = it->second.access;
         } else if (const auto* bg = std::get_if<SetBindGroup2Cmd>(&c)) {
             if (bg->group >= 32) return;
             if (reorder_binds.size() <= bg->group) reorder_binds.resize(bg->group + 1);
@@ -4282,7 +4323,8 @@ struct NativeExecutor::Impl {
             if (b1->group >= 32) return;
             if (reorder_binds.size() <= b1->group) reorder_binds.resize(b1->group + 1);
             ++reorder_unknown[kRuV1Group];
-            reorder_binds[b1->group] = ReorderBind{{}, false};
+            reorder_binds[b1->group] = ReorderBind{};
+            reorder_binds[b1->group].known = false;
         } else if (const auto* vb = std::get_if<SetVertexBufferCmd>(&c)) {
             if (vb->slot < reorder_vbs.size()) reorder_vbs[vb->slot] = reorder_buffer_id(vb->id, vb->offset);
         } else if (const auto* ib = std::get_if<SetIndexBufferCmd>(&c)) {
@@ -8768,7 +8810,10 @@ struct NativeExecutor::Impl {
                                 twin_view_desc(t, norm_twin_format(nc), ev, "norm16 twin view");
                             pe.view = twin_view(t, static_cast<uint32_t>(kDepthReadCount), t.norm_twin.tex, vd2);
                             have = static_cast<bool>(pe.view);
-                            if (have) ++stats.norm16_twin_binds;
+                            if (have) {
+                                ++stats.norm16_twin_binds;
+                                desc->read_texs.push_back(e.resource_id);
+                            }
                         }
                         if (!have) {
                             ++stats.bind_group_unfilterable_dummies;
@@ -8794,7 +8839,10 @@ struct NativeExecutor::Impl {
                             sv.aspect = 2;  // the stencil plane (a uint entry); Dawn rejects an all-aspect view
                             pe.view = texture_view(t, &sv);
                             have = static_cast<bool>(pe.view);
-                            if (have) ++stats.depth_stencil_direct_binds;
+                            if (have) {
+                                ++stats.depth_stencil_direct_binds;
+                                desc->read_texs.push_back(e.resource_id);
+                            }
                         } else if (dr != DepthRead::Dummy && depth_twin(e.resource_id, t, dr)) {
                             pe.view = depth_twin_view(t, dr, ev);
                             have = static_cast<bool>(pe.view);
@@ -14498,13 +14546,18 @@ std::string NativeExecutor::stats_json() const {
         for (size_t i = 0; i < impl_->reorder_models.size(); ++i) {
             const ReorderWindow& m = impl_->reorder_models[i];
             j += (i ? ", " : "") + std::string("{\"window\": ") + std::to_string(m.window()) +
-                 ", \"ignore_hazards\": " + (m.ignore_hazards() ? "1" : "0") + ", \"total\": " + rs(m.total()) +
+                 ", \"ignore_hazards\": " + (m.ignore_hazards() ? "1" : "0") +
+                 ", \"tight_ranges\": " + (m.tight_ranges() ? "1" : "0") + ", \"total\": " + rs(m.total()) +
                  ", \"heavy\": " + rs(m.heavy()) + "}";
         }
         j += "], \"reorder_unknown\": {";
         for (size_t i = 0; i < Impl::kRuCount; ++i)
             j += (i ? ", \"" : "\"") + std::string(Impl::kReorderUnknownNames[i]) + "\": " +
                  std::to_string(impl_->reorder_unknown[i]);
+        j += "}, \"reorder_resolved\": {";
+        for (size_t i = 0; i < Impl::kRrCount; ++i)
+            j += (i ? ", \"" : "\"") + std::string(Impl::kReorderResolvedNames[i]) + "\": " +
+                 std::to_string(impl_->reorder_resolved[i]);
         j += "}, ";
     }
     j += "\"pass_cmd_ns\": {";

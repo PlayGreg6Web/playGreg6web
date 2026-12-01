@@ -27,6 +27,8 @@
 #include <utility>
 #include <vector>
 
+#include "gpu/native_exec/binding_access_model.h"
+
 namespace playgta6::gpu::native_exec {
 
 // One resource a draw / dispatch can touch. Buffers: the byte range [lo, hi). Textures: the subresources.
@@ -36,6 +38,7 @@ struct RwAccess {
     bool write = false;
     bool attachment = false;  // a render attachment of the unit's pass (not a binding)
     uint64_t lo = 0, hi = UINT64_MAX;
+    uint64_t hi_tight = UINT64_MAX;  // buffers: the end of the bound range the descriptor names (a tighter guess than `hi`)
     uint32_t mip_base = 0, mip_count = UINT32_MAX, layer_base = 0, layer_count = UINT32_MAX;
     uint8_t aspects = 3;  // bit 0 colour / depth, bit 1 stencil
 };
@@ -49,9 +52,32 @@ inline bool rw_tex_touch(const RwAccess& a, const RwAccess& b) {
            rw_spans(a.layer_base, a.layer_count, b.layer_base, b.layer_count);
 }
 // A data hazard (read-after-write, write-after-read, write-after-write) on overlapping bytes / subresources.
-inline bool rw_hazard(const RwAccess& a, const RwAccess& b) {
+// tight: buffers compare their descriptor ranges (hi_tight) instead of running to the end of the buffer.
+inline bool rw_hazard(const RwAccess& a, const RwAccess& b, bool tight = false) {
     if (a.res != b.res || a.texture != b.texture || !a.res || !(a.write || b.write)) return false;
-    return a.texture ? rw_tex_touch(a, b) : a.lo < b.hi && b.lo < a.hi;
+    if (a.texture) return rw_tex_touch(a, b);
+    return tight ? a.lo < b.hi_tight && b.lo < a.hi_tight : a.lo < b.hi && b.lo < a.hi;
+}
+// What a binding really does under the pipeline that runs (binding_access_model.h): a binding the shader never
+// names is no access at all (false), one it only reads is a read even where the layout declares read_write;
+// anything else stays as the layout declares it.
+inline bool rw_refine(RwAccess& a, BindingAccess how) {
+    if (how == BindingAccess::Unreferenced) return false;
+    if (how == BindingAccess::Read) a.write = false;
+    return true;
+}
+// Why a bind group set by the stream has no usable access set. The recorded descriptor (`desc`) is the group's
+// resource list: it also covers a group that has no Dawn object (over a per-stage limit: the remap binds from
+// the descriptor) and one whose created-group record is gone (BgInfo is capped / purged), so neither of those
+// is a gap. Only a view the created group binds that is traced to no texture is, unless the descriptor names
+// the textures behind its derived views (depth / norm16 twins, a stencil view: `derived_reads`).
+enum class ReorderGroupGap : uint8_t { None, Invalid, NoDescriptor, EntryViewUntraced };
+inline ReorderGroupGap reorder_group_gap(bool invalid, bool has_desc, bool has_info, uint32_t untraced_entry_views,
+                                         bool derived_reads) {
+    if (invalid) return ReorderGroupGap::Invalid;
+    if (!has_desc) return ReorderGroupGap::NoDescriptor;
+    if (has_info && untraced_entry_views && !derived_reads) return ReorderGroupGap::EntryViewUntraced;
+    return ReorderGroupGap::None;
 }
 // Two uses one render pass cannot hold (Dawn's usage scope: a buffer is tracked whole, a texture per
 // subresource): a writable binding against any other use, or an attachment against a binding.
@@ -92,8 +118,9 @@ class ReorderWindow {
 public:
     // window: groups scanned back per unit (0 = the whole segment). ignore_hazards: the upper bound
     // (attachment keys, load / store ops and segments still apply; dependencies do not).
-    explicit ReorderWindow(uint32_t window = 16, bool ignore_hazards = false)
-        : window_(window), ignore_hazards_(ignore_hazards) {}
+    // tight_ranges: hazards compare the descriptor's buffer ranges, not "to the end of the buffer".
+    explicit ReorderWindow(uint32_t window = 16, bool ignore_hazards = false, bool tight_ranges = false)
+        : window_(window), ignore_hazards_(ignore_hazards), tight_(tight_ranges) {}
 
     // A guest render pass. key: its attachments (views, formats, read-only flags); loads_all: no attachment
     // is cleared / discarded on load; stores_all: every attachment is stored.
@@ -163,6 +190,7 @@ public:
     const ReorderStats& frame() const { return frame_; }  // the frame in progress
     uint32_t window() const { return window_; }
     bool ignore_hazards() const { return ignore_hazards_; }
+    bool tight_ranges() const { return tight_; }
 
 private:
     struct Unit {
@@ -173,7 +201,7 @@ private:
         void add(const RwAccess& a) {
             for (const RwAccess& o : acc)  // the same use again (a draw rebinding the same group)
                 if (o.res == a.res && o.write == a.write && o.attachment == a.attachment && o.lo == a.lo &&
-                    o.hi == a.hi && o.mip_base == a.mip_base && o.mip_count == a.mip_count &&
+                    o.hi == a.hi && o.hi_tight == a.hi_tight && o.mip_base == a.mip_base && o.mip_count == a.mip_count &&
                     o.layer_base == a.layer_base && o.layer_count == a.layer_count && o.aspects == a.aspects)
                     return;
             acc.push_back(a);
@@ -247,7 +275,7 @@ private:
                 append(std::move(u));
                 return;
             }
-            if (!ignore_hazards_ && g.any(u, rw_hazard)) {
+            if (!ignore_hazards_ && g.any(u, [&](const RwAccess& a, const RwAccess& b) { return rw_hazard(a, b, tight_); })) {
                 ++frame_.stop_dependency;
                 append(std::move(u));
                 return;
@@ -268,6 +296,7 @@ private:
 
     uint32_t window_;
     bool ignore_hazards_;
+    bool tight_;
     Unit cur_;
     std::vector<Group> groups_;  // the open segment, in the order the reordered stream would encode them
     uint64_t seg_units_ = 0;
