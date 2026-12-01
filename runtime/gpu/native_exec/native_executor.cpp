@@ -4057,6 +4057,7 @@ struct NativeExecutor::Impl {
         pending_queue_write_bytes = 0;
         created_tex_bytes_since_trim_check = 0;
         slack_trimmer = SlackTrimmer{};
+        trim_credit = TrimCredit{};
         {
             std::lock_guard<std::mutex> lock(inflight_mu);
             inflight.clear();
@@ -5160,6 +5161,10 @@ struct NativeExecutor::Impl {
     }
     void sample_memory(const char* tag = "") {
         playgta6::os::host_memory_compile_observe(compiles_in_flight());  // every frame: bursts are short
+        if (trim_credit.open() && device && !lost) {  // a trim's heaps leave the counter within a few ticks
+            const dawn::native::AllocatorMemoryInfo am = dawn::native::GetAllocatorMemoryInfo(device.Get());
+            credit_dawn_trim(am.totalAllocatedMemory, am.totalUsedMemory);
+        }
         if (!*tag && !mem_timeline.due((now_ns() - mem_t0_ns) / 1000000ull)) return;
         playgta6::os::host_memory_set_journal_bytes(journal_bytes_now());
         note_host_owners();
@@ -5178,12 +5183,18 @@ struct NativeExecutor::Impl {
     // Hands back Dawn's pooled-but-unused allocator heaps when they are a large part of the video memory the
     // device holds (SlackTrimmer, memory_model.h). Runs after a periodic sample, on the executor thread.
     SlackTrimmer slack_trimmer;
-    uint64_t dawn_trim_freed_bytes = 0;
+    TrimCredit trim_credit;  // the heaps a trim frees leave the allocator counter later (a device tick), see TrimCredit
+    // Credits the allocator counter's fall since the last read to the trim that queued the release.
+    void credit_dawn_trim(uint64_t allocated, uint64_t used) {
+        trim_credit.on_sample((now_ns() - mem_t0_ns) / 1000000ull, allocated, used);
+        stats.dawn_trim_freed_mb = trim_credit.freed_bytes() >> 20;
+    }
     uint64_t last_slack_check_ms = 0;
     void trim_dawn_slack_values(uint64_t now_ms, uint64_t allocated, uint64_t used,
                                 bool force_check = false, bool urgent_eviction = false) {
         created_tex_bytes_since_trim_check = 0;
         if (!device || lost || !options.dawn_trim) return;
+        credit_dawn_trim(allocated, used);
         if (!urgent_eviction && !slack_trimmer.due(now_ms, allocated, used)) return;
         bool more = dawn::native::ReduceMemoryUsage(device.Get());
         dawn::native::AllocatorMemoryInfo am_after = dawn::native::GetAllocatorMemoryInfo(device.Get());
@@ -5215,10 +5226,8 @@ struct NativeExecutor::Impl {
             more = dawn::native::ReduceMemoryUsage(device.Get());
             am_after = dawn::native::GetAllocatorMemoryInfo(device.Get());
         }
-        if (am_after.totalAllocatedMemory < allocated) {
-            dawn_trim_freed_bytes += (allocated - am_after.totalAllocatedMemory);
-            stats.dawn_trim_freed_mb = dawn_trim_freed_bytes >> 20;
-        }
+        trim_credit.on_trim(now_ms, allocated, used, am_after.totalAllocatedMemory, am_after.totalUsedMemory);
+        stats.dawn_trim_freed_mb = trim_credit.freed_bytes() >> 20;
         slack_trimmer.note_run(now_ms, more);
         ++stats.dawn_trims;
     }

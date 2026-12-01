@@ -3121,6 +3121,35 @@ void test_memory_model() {
         CHECK(!ttrim.due(1249, 2500 * MiB, 2436 * MiB) && ttrim.due(1250, 2500 * MiB, 2436 * MiB));
     }
 
+    // Trim credit: D3D12 queues the pooled heaps and the allocator counter falls in a later tick (#2419), so a
+    // read right after the trim sees nothing; a fall of allocated that also lowers the slack counts, in the window.
+    {
+        TrimCredit tc(3000);
+        CHECK(!tc.open() && tc.freed_bytes() == 0);
+        tc.on_sample(500, 100 * MiB, 50 * MiB);                    // no trim yet: ignored
+        CHECK(tc.freed_bytes() == 0);
+        tc.on_trim(1000, 2000 * MiB, 1000 * MiB, 2000 * MiB, 1000 * MiB);  // 0004: nothing dropped yet
+        CHECK(tc.open() && tc.freed_bytes() == 0);
+        tc.on_sample(1100, 2000 * MiB, 1000 * MiB);                // still pending
+        tc.on_sample(1300, 1200 * MiB, 1000 * MiB);                // the pooled heaps leave: 800 MiB
+        CHECK(tc.freed_bytes() == 800 * MiB);
+        tc.on_sample(1500, 1100 * MiB, 900 * MiB);                 // a committed resource is destroyed: slack unchanged
+        CHECK(tc.freed_bytes() == 800 * MiB);
+        tc.on_sample(1600, 1100 * MiB, 1000 * MiB);                // a new resource fills slack, allocated unchanged
+        CHECK(tc.freed_bytes() == 800 * MiB);
+        tc.on_sample(1700, 1500 * MiB, 1000 * MiB);                // growth is not negative credit...
+        tc.on_sample(1800, 1400 * MiB, 1000 * MiB);                // ...and falls count from the new level: 100 MiB
+        CHECK(tc.freed_bytes() == 900 * MiB);
+        tc.on_sample(4000, 1300 * MiB, 1000 * MiB);                // past the window (1000 + 3000): last credit, closes
+        CHECK(tc.freed_bytes() == 1000 * MiB && !tc.open());
+        tc.on_sample(4100, 100 * MiB, 0);                          // closed: ignored
+        CHECK(tc.freed_bytes() == 1000 * MiB);
+        tc.on_trim(5000, 1000 * MiB, 500 * MiB, 900 * MiB, 500 * MiB);  // a drop visible at once counts too
+        CHECK(tc.freed_bytes() == 1100 * MiB && tc.open());
+        tc.on_trim(5100, 500 * MiB, 400 * MiB, 600 * MiB, 400 * MiB);   // allocation grew across the call: no negative
+        CHECK(tc.freed_bytes() == 1100 * MiB);
+    }
+
     MemoryTimeline tl(8, 1000);
     CHECK(tl.due(0));
     for (uint64_t t = 0; t < 8; ++t) {

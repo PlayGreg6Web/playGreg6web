@@ -240,6 +240,53 @@ private:
     uint64_t runs_ = 0;
 };
 
+// What a Dawn trim gave back. On D3D12 ReduceMemoryUsage (patch 0004) only queues the pooled heaps for release:
+// each ID3D12Heap is kept until the serial pending at the call completes, and the allocator's
+// totalAllocatedMemory drops later, in a device tick. Reading the counter right after the call sees no drop
+// (dawn_trim_freed_mb stayed 0 with 0004 built in, #2419), so the drop is credited when the counter is next
+// sampled: for `window_ms` after a trim, each step counts min(fall of allocated, fall of allocated - used).
+// A heap leaving the pool lowers both; a committed resource destroyed meanwhile lowers allocated and used
+// alike (slack unchanged), and a new resource placed in a partly used heap lowers slack only (allocated
+// unchanged), so neither is credited. A diagnostic, not an input to any decision.
+class TrimCredit {
+public:
+    explicit TrimCredit(uint64_t window_ms = 3000) : window_ms_(window_ms) {}
+    // A trim ran at `now_ms`; the allocator's allocated / used bytes before and after the call.
+    void on_trim(uint64_t now_ms, uint64_t alloc_before, uint64_t used_before, uint64_t alloc_after,
+                 uint64_t used_after) {
+        freed_ += step(alloc_before, slack(alloc_before, used_before), alloc_after, slack(alloc_after, used_after));
+        last_alloc_ = alloc_after;
+        last_slack_ = slack(alloc_after, used_after);
+        until_ms_ = now_ms + window_ms_;
+        open_ = true;
+    }
+    // A read of the allocator's bytes at `now_ms` (any time; a no-op once the window of the last trim is over).
+    void on_sample(uint64_t now_ms, uint64_t allocated, uint64_t used) {
+        if (!open_) return;
+        const uint64_t sl = slack(allocated, used);
+        freed_ += step(last_alloc_, last_slack_, allocated, sl);
+        last_alloc_ = allocated;
+        last_slack_ = sl;
+        if (now_ms >= until_ms_) open_ = false;
+    }
+    bool open() const { return open_; }
+    uint64_t freed_bytes() const { return freed_; }
+
+private:
+    static uint64_t slack(uint64_t allocated, uint64_t used) { return allocated > used ? allocated - used : 0; }
+    static uint64_t step(uint64_t a0, uint64_t s0, uint64_t a1, uint64_t s1) {
+        const uint64_t da = a1 < a0 ? a0 - a1 : 0;
+        const uint64_t ds = s1 < s0 ? s0 - s1 : 0;
+        return da < ds ? da : ds;
+    }
+    uint64_t window_ms_;
+    uint64_t freed_ = 0;
+    uint64_t last_alloc_ = 0;
+    uint64_t last_slack_ = 0;
+    uint64_t until_ms_ = 0;
+    bool open_ = false;
+};
+
 // Handles DestroyResource dropped from the id tables, kept until the caches are purged of them. `H` is
 // any handle type with Get() (the wgpu C++ wrappers); the set is keyed by the raw pointer and the handle
 // is held so the address cannot be reused by a new object before the purge. Optional byte tracking
