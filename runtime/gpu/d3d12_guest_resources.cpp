@@ -27,6 +27,8 @@
 #include "gpu/gfx10_detile.h"
 #include "os/guest_window.h"
 #include "os/host_alloc_tags.h"
+#include "os/runtime_thread_counter.h"
+#include "os/thread_name.h"
 #include "os/thread_spans.h"
 #include "os/os_shim.h"
 #include "os/win32_kernel.h"
@@ -614,6 +616,8 @@ private:
     }
 
     void helper() {
+        playgta6::os::ScopedRuntimeWasmThread runtime_wasm_thread;
+        playgta6::os::name_this_thread(L"pg6-compare-pool");
         uint64_t seen = 0;
         for (;;) {
             // A flush compares its buffers back to back: wait for the next one spinning first.

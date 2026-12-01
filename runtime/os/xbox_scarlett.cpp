@@ -25,6 +25,7 @@
 #include "os/guest_window.h"
 #include "os/host_alloc_tags.h"
 #include "os/httpfs_mailbox.h"
+#include "os/runtime_thread_counter.h"
 #include "os/thread_name.h"
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
@@ -2922,6 +2923,7 @@ private:
     GameInputSampler() = default;
 
     void run() {
+        playgta6::os::ScopedRuntimeWasmThread runtime_wasm_thread;
         playgta6::os::name_this_thread(L"pg6-gameinput");
         std::unique_lock<std::mutex> lock(mutex_);
         while (running_) {

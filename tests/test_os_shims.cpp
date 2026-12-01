@@ -942,7 +942,7 @@ void test_httpfs_mailbox() {
 void test_runtime_wasm_thread_counter() {
     using namespace playgta6::os;
 
-    static_assert(kUntrackedRuntimeWasmThreadAllowance == 2u);
+    static_assert(kUntrackedRuntimeWasmThreadAllowance == 0u);
 
     const uint32_t initial_live = live_runtime_wasm_thread_count();
     reset_runtime_wasm_thread_peak();

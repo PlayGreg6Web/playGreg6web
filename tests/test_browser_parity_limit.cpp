@@ -19,6 +19,7 @@
 #include "os/runtime_thread_counter.h"
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
+#include "os/xbox_scarlett.h"
 
 namespace {
 
@@ -281,9 +282,11 @@ void test_wasm_equivalent_thread_attribution_enforces_chrome_limit() {
 }
 
 void test_exact_wasm_thread_counter_overrides_dawn_os_threads() {
+    static_assert(kUntrackedRuntimeWasmThreadAllowance == 0u);
+
     // Live boot iter3-parity-f87773b5 shape: Dawn's statically-linked 16-thread WorkerTaskPool
     // inflates OS `wasm_equivalent_threads` to 78 (exe=79, native_only=1, total=90), while the
-    // exact lock-free counter measures 50 guest + 6 runtime + 2 allowance = 58 Wasm64 pthreads.
+    // exact lock-free counter measures 50 guest + 8 runtime + 0 allowance = 58 Wasm64 pthreads.
     HostMemorySample mem;
     mem.stacks.valid = true;
     mem.stacks.threads = 90;
@@ -313,16 +316,46 @@ void test_exact_wasm_thread_counter_overrides_dawn_os_threads() {
     CHECK(breach.value == 65);
     CHECK(breach.limit == 64);
 
-    // Verify helper formula with ScopedRuntimeWasmThread.
+    // Verify helper formula with ScopedRuntimeWasmThread (allowance is 0 now that all runtime helpers
+    // are directly instrumented).
     const uint32_t base_live = live_runtime_wasm_thread_count();
     {
         ScopedRuntimeWasmThread s1;
         ScopedRuntimeWasmThread s2;
         CHECK(live_runtime_wasm_thread_count() == base_live + 2u);
         const uint32_t exact = exact_wasm_equivalent_threads(49u);
+        CHECK(exact == 1u + 49u + (base_live + 2u));
         CHECK(exact == 1u + 49u + (base_live + 2u) + kUntrackedRuntimeWasmThreadAllowance);
     }
     CHECK(live_runtime_wasm_thread_count() == base_live);
+}
+
+void test_game_input_sampler_wasm_thread_counter() {
+    // Ensure clean baseline before starting the sampler thread.
+    os::scarlett::set_game_input_press_sampler(false);
+    struct SamplerCleanup {
+        ~SamplerCleanup() { os::scarlett::set_game_input_press_sampler(false); }
+    } cleanup;
+
+    const uint32_t before = live_runtime_wasm_thread_count();
+    reset_runtime_wasm_thread_peak();
+
+    os::scarlett::set_game_input_press_sampler(true);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (live_runtime_wasm_thread_count() < before + 1u &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(live_runtime_wasm_thread_count() == before + 1u);
+    CHECK(peak_runtime_wasm_thread_count() >= before + 1u);
+
+    // Re-enabling while active must not spawn a second sampler thread.
+    os::scarlett::set_game_input_press_sampler(true);
+    CHECK(live_runtime_wasm_thread_count() == before + 1u);
+
+    // Disabling joins the sampler thread synchronously, so the counter returns to baseline immediately.
+    os::scarlett::set_game_input_press_sampler(false);
+    CHECK(live_runtime_wasm_thread_count() == before);
 }
 
 // ---------------------------------------------------------------------------
@@ -435,7 +468,7 @@ void test_boot_fault_record_emission() {
     }
     CHECK(result.report_json.find("\"browser_parity\": {\"peaks\": {\"sample_interval_ms\": 1000") != std::string::npos);
     CHECK(result.report_json.find("\"wasm_threads\": {\"peak\": ") != std::string::npos);
-    CHECK(result.report_json.find("\"allowance\": 2, \"limit\": 64}") != std::string::npos);
+    CHECK(result.report_json.find("\"allowance\": 0, \"limit\": 64}") != std::string::npos);
     reset_boot();
 }
 
@@ -500,6 +533,7 @@ int main() {
     test_unavailable_platform_fields_guarded();
     test_wasm_equivalent_thread_attribution_enforces_chrome_limit();
     test_exact_wasm_thread_counter_overrides_dawn_os_threads();
+    test_game_input_sampler_wasm_thread_counter();
     test_peaks_track_running_maximum();
     test_peak_tracker_reset_and_phase_escaping();
     test_boot_fault_record_emission();

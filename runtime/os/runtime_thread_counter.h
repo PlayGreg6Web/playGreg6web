@@ -15,9 +15,12 @@
 
 namespace playgta6::os {
 
-// Conservative fixed allowance for Wasm64-equivalent runtime helper threads whose source files are
-// outside this header's direct instrumentation scope (`ComparePool` max 1 + `GameInputSampler` max 1).
-inline constexpr uint32_t kUntrackedRuntimeWasmThreadAllowance = 2u;
+// Allowance for uninstrumented Wasm64-equivalent runtime helper threads. Zero now that every
+// Wasm64-equivalent runtime helper thread (`XTaskQueue` shared/dedicated pools, delay timer,
+// DirectStorage workers, XMA worker, MMDevice pacer, lag fence publisher, readback poller,
+// frame events, `ComparePool`, and `GameInputSampler`) is directly instrumented with
+// `ScopedRuntimeWasmThread`.
+inline constexpr uint32_t kUntrackedRuntimeWasmThreadAllowance = 0u;
 
 inline std::atomic<uint32_t>& runtime_wasm_thread_counter() noexcept {
     static std::atomic<uint32_t> counter{0u};
