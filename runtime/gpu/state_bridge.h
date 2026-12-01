@@ -57,6 +57,7 @@
 #include "gpu/descriptor_heap.h"
 #include "gpu/indirect_clamp_batch.h"
 #include "gpu/pso_cache.h"
+#include "gpu/ro_pack_bridge.h"
 #include "gpu/rt_arena.h"
 #include "gpu/rt_residency.h"
 
@@ -235,6 +236,12 @@ struct PipelineLayoutDesc {
     // Reflection `address_sources` of the RT stage (rt_residency.h): which root params / constants hold
     // guest addresses; the bridge plans residency from them before each dispatch.
     std::vector<rt_residency::AddressSource> rt_address_sources;
+    // Phase 1 lossless over-limit read-only buffer mega-packing (`ro_pack`, @group(3) @binding(5)):
+    // runtime appends group 3 (or merges binding 5 with rt_arena bindings 16..21 in group 3).
+    // Refused when `groups` has more than three.
+    bool ro_pack = false;
+    uint32_t ro_pack_visibility = 0;  // GpuShaderStageBits for @group(3) @binding(5)
+    std::vector<LayoutBinding> ro_pack_entries;  // slot 0..N-1 in ascending slot order
     // Warm-list replay only (interning ignores them): the layout is the G66 mesh extension of the
     // pipeline layout `groups` describes (mesh_layout(base, mesh_visibility, mesh_binding_type)).
     bool mesh = false;
@@ -359,6 +366,8 @@ struct BridgeOptions {
     // Unset: uses gpu::default_bind_group_budget_from_env() (default 16384).
     // 0: disables global budget eviction (tracking and telemetry remain active).
     std::optional<size_t> max_live_bind_groups;
+    // Bounded mega-buffer pool geometry for `ro_pack` (@group(3) @binding(5), #2419, #663).
+    ro_pack::PoolConfig ro_pack_pool{};
 };
 
 inline constexpr uint64_t kUniformOffsetAlignment = 256;
@@ -745,8 +754,11 @@ private:
         std::vector<GroupLayoutRecord*> groups;
         std::atomic<bool> emitted{false};
         bool emitted_by_prewarm = false;
-        bool rt_arena = false;  // group 3 is the runtime's arena group (rt_arena bindings 16-21)
+        bool rt_arena = false;  // group 3 carries the runtime's RT arena bindings (16-21)
         std::vector<rt_residency::AddressSource> rt_address_sources;
+        bool ro_pack = false;  // group 3 carries @binding(5) pg6_ro_pack
+        uint32_t ro_pack_visibility = 0;
+        std::vector<LayoutBinding> ro_pack_entries;  // slot 0..N-1 in slot order
         // G66 mesh layout (mesh_layout()): the layout it extends and the output group's visibility << 8 |
         // binding type, so a warm-list entry can rebuild it from the base.
         const PipelineLayoutRecord* mesh_base = nullptr;
@@ -889,6 +901,40 @@ private:
             return static_cast<size_t>(hash_combine64(splitmix64(reinterpret_cast<uintptr_t>(k.base)), k.spec));
         }
     };
+    struct RuntimeGroup3Key {
+        bool rt_arena = false;
+        bool ro_pack = false;
+        uint32_t ro_pack_visibility = 0;
+        bool operator==(const RuntimeGroup3Key& o) const noexcept {
+            return rt_arena == o.rt_arena && ro_pack == o.ro_pack && ro_pack_visibility == o.ro_pack_visibility;
+        }
+    };
+    struct RuntimeGroup3KeyHash {
+        size_t operator()(const RuntimeGroup3Key& k) const noexcept {
+            const uint64_t packed = (uint64_t{k.rt_arena ? 1u : 0u} << 33) |
+                                    (uint64_t{k.ro_pack ? 1u : 0u} << 32) | k.ro_pack_visibility;
+            return static_cast<size_t>(splitmix64(packed));
+        }
+    };
+    struct RoPackGroup3Key {
+        uint32_t layout_id = 0;
+        uint32_t buffer_id = 0;
+        uint64_t byte_offset = 0;
+        uint64_t byte_size = 0;
+        bool rt_arena = false;
+        bool operator==(const RoPackGroup3Key& o) const noexcept {
+            return layout_id == o.layout_id && buffer_id == o.buffer_id && byte_offset == o.byte_offset &&
+                   byte_size == o.byte_size && rt_arena == o.rt_arena;
+        }
+    };
+    struct RoPackGroup3KeyHash {
+        size_t operator()(const RoPackGroup3Key& k) const noexcept {
+            uint64_t h = splitmix64((uint64_t{k.layout_id} << 32) | k.buffer_id);
+            h = hash_combine64(h, k.byte_offset);
+            h = hash_combine64(h, k.byte_size ^ (k.rt_arena ? 0x9e3779b97f4a7c15ull : 0ull));
+            return static_cast<size_t>(h);
+        }
+    };
 
     // #2419 / #663: Deduplicated immutable BindGroupPlan vectors shared across PSOs that share the
     // same (root signature content, interned pipeline layout, pipeline stage mask). Held via weak_ptr
@@ -987,6 +1033,7 @@ public:
     size_t warm_shared_bind_group_count() const;
     size_t cached_bind_group_plan_count() const;
     size_t cached_mesh_draw_state_count() const;
+    ro_pack::PoolStats ro_pack_pool_stats() const;
 
     // Global guest-side bind-group budget across all command lists (#1077).
     gpu::BindGroupBudget& bind_group_budget() noexcept { return bind_group_budget_; }
@@ -1089,7 +1136,24 @@ private:
     // then the uploads above; structures the CPU cannot walk skip the dispatch (structures_unavailable).
     uint32_t rt_prepare_dispatch(const GroupLayoutRecord& group, const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
                                  CommandEncoder& encoder, const std::vector<rt_residency::AddressSource>* sources = nullptr,
-                                 const rt_residency::DispatchInputs* inputs = nullptr);
+                                 const rt_residency::DispatchInputs* inputs = nullptr,
+                                 const ro_pack::Slice* ro_pack_slice = nullptr);
+    // Phase 1 ro_pack helper compute copy pipeline, bounded copy/group-3 bind group caches, and
+    // bounded pooled mega-buffer slice allocator (#2419, #663).
+    struct RoPackCopyPipeline {
+        uint32_t group_layout = 0;
+        uint32_t pipeline = 0;
+    };
+    RoPackCopyPipeline ro_pack_copy_pipeline(CommandEncoder& encoder);
+    uint32_t ro_pack_copy_group(const RoPackCopyPipeline& pass, uint32_t params_ring, uint32_t src_buffer,
+                                uint32_t dst_buffer, CommandEncoder& encoder);
+    ro_pack::Slice ro_pack_allocate_slice(uint64_t required_bytes, CommandEncoder& encoder, bool* out_wrapped);
+    uint32_t ro_pack_group3_bind_group(const GroupLayoutRecord& group, const ro_pack::Slice& slice,
+                                       CommandEncoder& encoder);
+    using SharedRoPackPlan = std::shared_ptr<const d3d::BindGroupPlan>;
+    SharedRoPackPlan build_ro_pack_plan(const d3d::RootSignature& root_signature,
+                                        const PipelineLayoutRecord* layout,
+                                        uint32_t pipeline_stages);
     // After an RT dispatch: when no fault readback is in flight, fills `payload` with a ReadbackBuffer of
     // the first words of pg6_rt_stats into device-owned staging (non-blocking; the next prepare consumes
     // it once the consumer's completion counter moved). False: nothing to issue.
@@ -1262,6 +1326,15 @@ private:
     std::unordered_map<MeshLayoutKey, PipelineLayoutRecord*, MeshLayoutKeyHash> mesh_layouts_;
     GroupLayoutRecord* empty_group_layout_ = nullptr;
     GroupLayoutRecord* rt_group_layout_ = nullptr;  // the runtime-owned RT arena group (bindings 16-21)
+    std::unordered_map<RuntimeGroup3Key, GroupLayoutRecord*, RuntimeGroup3KeyHash> runtime_group3_layouts_;
+    RoPackCopyPipeline ro_pack_copy_{};
+    std::unordered_map<ResourcePairKey, BoundedGroupEntry, ResourcePairKeyHash> ro_pack_copy_groups_;
+    std::deque<std::pair<uint64_t, ResourcePairKey>> ro_pack_copy_group_lru_;
+    uint64_t ro_pack_copy_group_tick_ = 0;
+    std::unordered_map<RoPackGroup3Key, BoundedGroupEntry, RoPackGroup3KeyHash> ro_pack_group3_groups_;
+    std::deque<std::pair<uint64_t, RoPackGroup3Key>> ro_pack_group3_lru_;
+    uint64_t ro_pack_group3_tick_ = 0;
+    ro_pack::MegaBufferPool ro_pack_pool_;
     uint32_t mesh_output_buffer_ = 0;
     std::unordered_map<uint32_t, uint32_t, SplitMix32Hash> mesh_output_groups_;  // runtime group layout id -> bind group
     // RT arena (created lazily by the first RT-class dispatch).
@@ -1344,6 +1417,7 @@ private:
     uint32_t fs_module_id_ = 0;
     StateBridgeDevice::PipelineLayoutRecord* layout_ = nullptr;
     StateBridgeDevice::SharedBindGroupPlans plans_;  // one per layout group (shared across PSOs)
+    StateBridgeDevice::SharedRoPackPlan ro_pack_plan_;
     uint64_t diagnostics_ = 0;                       // BridgeDiag bits found at creation
 };
 
@@ -1365,6 +1439,7 @@ private:
     uint32_t cs_module_id_ = 0;
     StateBridgeDevice::PipelineLayoutRecord* layout_ = nullptr;
     StateBridgeDevice::SharedBindGroupPlans plans_;  // one per layout group (shared across PSOs)
+    StateBridgeDevice::SharedRoPackPlan ro_pack_plan_;
     uint64_t diagnostics_ = 0;
 };
 
@@ -1526,6 +1601,11 @@ struct BridgeStats {
     // RT-class compute dispatches recorded / skipped (reasons in the device's rt_arena counters).
     uint64_t rt_dispatches = 0;
     uint64_t rt_skipped = 0;
+    // Phase 1 ro_pack mega-packing (@group(3) @binding(5), #2419, #663).
+    uint64_t ro_pack_dispatches = 0;
+    uint64_t ro_pack_copies = 0;
+    uint64_t ro_pack_zero_entries = 0;
+    uint64_t ro_pack_pool_wraps = 0;
     // G66 partly-held mip chains: sampled texture bindings emitted with their base mip level raised
     // to the texture's first held level or the view's min-LOD clamp, and cached bind groups
     // re-created because a bound texture's held levels changed.
@@ -1669,8 +1749,19 @@ public:
 private:
     friend class StateBridgeDevice;
     // Applies the RT gate and binds the arena group (3) for an RT-class compute pipeline; false: skipped.
-    bool prepare_rt_dispatch(ComputePipelineState* state);
+    bool prepare_rt_dispatch(ComputePipelineState* state, const ro_pack::Slice* ro_pack_slice = nullptr);
+    // Packs `ro_pack` entries into a pooled mega-buffer slice, writes the header, and emits GPU-side
+    // copy passes strictly outside any open render pass; returns true with `*out_slice` populated.
+    bool prepare_ro_pack(d3d::BindPoint bind_point,
+                         StateBridgeDevice::PipelineLayoutRecord* layout,
+                         const d3d::BindGroupPlan* ro_pack_plan,
+                         bool end_open_render_pass,
+                         ro_pack::Slice* out_slice);
     std::vector<std::pair<uint64_t, uint64_t>> rt_ranges_;
+    d3d::BindGroupCache ro_pack_resolve_cache_;
+    std::vector<ro_pack::ResolvedEntry> ro_pack_resolved_scratch_;
+    ro_pack::PackPlan ro_pack_plan_scratch_;
+    std::vector<uint32_t> ro_pack_pin_scratch_;
     struct BoundGroup {
         static constexpr size_t kInlineOffsets = 8;
         uint32_t bind_group_id = 0;

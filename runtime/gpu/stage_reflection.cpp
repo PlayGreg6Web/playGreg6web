@@ -1,6 +1,7 @@
 #include "gpu/stage_reflection.h"
 
 #include "gpu/descriptor_words.h"
+#include "gpu/ro_pack_bridge.h"
 #include "gpu/rt_arena.h"
 
 #include <algorithm>
@@ -974,9 +975,11 @@ bool parse_stage_params_stream(StreamReader& rd, int depth, const char* field_na
 // Preserves exact priority order and key-order independence without building a Json DOM.
 struct ParsedSource {
     bool is_object = false;
+    bool is_null = false;
     size_t member_count = 0;
 
     bool rt_arena = false;
+    bool ro_pack = false;
 
     bool has_sampler_heap = false;
     bool sampler_heap_ok = false;
@@ -1262,6 +1265,10 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
     rd.skip_ws();
     if (rd.peek() != '{') {
         src->is_object = false;
+        if (rd.peek() == 'n' && rd.literal("null")) {
+            src->is_null = true;
+            return true;
+        }
         if (!rd.skip_value(depth)) {
             *syntax_err = true;
             return false;
@@ -1320,6 +1327,14 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
             if (key == "rt_arena" && (seen & (1u << 5)) == 0) {
                 seen |= (1u << 5);
                 if (!rd.read_bool_field(depth + 1, &src->rt_arena)) {
+                    *syn = true;
+                    return false;
+                }
+                return true;
+            }
+            if (key == "ro_pack" && (seen & (1u << 14)) == 0) {
+                seen |= (1u << 14);
+                if (!rd.read_bool_field(depth + 1, &src->ro_pack)) {
                     *syn = true;
                     return false;
                 }
@@ -1477,9 +1492,164 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
         syntax_err);
 }
 
+bool apply_parsed_binding_source(uint32_t version, const ParsedSource& psrc, ReflectedBinding* r, std::string* err) {
+    if (psrc.has_unresolved) {
+        if (version < kStageReflectionVersionUnresolved || !psrc.unresolved_marked || psrc.member_count != 1) {
+            *err = "unresolved source needs \"unresolved\": true or a reason string, and version >= 3";
+            return false;
+        }
+        if (r->kind == ReflectedBindingKind::Storage || r->kind == ReflectedBindingKind::StorageTexture) {
+            *err = std::string("a ") +
+                   (r->kind == ReflectedBindingKind::Storage ? "storage" : "storage_texture") +
+                   " binding cannot have an unresolved source";
+            return false;
+        }
+        r->source = ReflectedSource::Unresolved;
+        if (psrc.unresolved_has_reason_str) {
+            r->set_unresolved_reason(std::string_view(psrc.unresolved_reason_buf, psrc.unresolved_reason_len));
+        } else {
+            r->unresolved_reason_kind = UnresolvedReasonKind::Unspecified;
+            r->set_unresolved_reason_id(0);
+        }
+        return true;
+    }
+    if (psrc.has_sampler_heap || psrc.has_resource_heap) {
+        const bool sampler_heap = psrc.has_sampler_heap;
+        r->source = sampler_heap ? ReflectedSource::SamplerHeap : ReflectedSource::ResourceHeap;
+        const bool ok = sampler_heap ? psrc.sampler_heap_ok : psrc.resource_heap_ok;
+        if (!ok) {
+            *err = std::string(sampler_heap ? "sampler_heap" : "resource_heap") +
+                   " needs base_user_sgpr, stride and index {user_sgpr, shift}";
+            return false;
+        }
+        ReflectedBindingExt ext{};
+        ext.heap_base_sgpr = sampler_heap ? psrc.sh_base : psrc.rh_base;
+        ext.heap_stride = sampler_heap ? psrc.sh_stride : psrc.rh_stride;
+        ext.heap_index_sgpr = sampler_heap ? psrc.sh_idx : psrc.rh_idx;
+        ext.heap_shift = sampler_heap ? psrc.sh_shift : psrc.rh_shift;
+        r->set_extended(ext);
+        return true;
+    }
+    if (psrc.has_cb_sampler_heap || psrc.has_cb_resource_heap) {
+        const bool sampler_cb = psrc.has_cb_sampler_heap;
+        const char* name = sampler_cb ? "cbv_indexed_sampler_heap" : "cbv_indexed_resource_heap";
+        r->source = sampler_cb ? ReflectedSource::CbvIndexedSamplerHeap : ReflectedSource::CbvIndexedResourceHeap;
+        const bool is_obj = sampler_cb ? psrc.cb_sampler_obj : psrc.cb_resource_obj;
+        const ParsedCbDword& cb = sampler_cb ? psrc.cb_sampler : psrc.cb_resource;
+        const bool shift_ok = sampler_cb ? psrc.cb_sampler_shift_ok : psrc.cb_resource_shift_ok;
+        const uint32_t shift = sampler_cb ? psrc.cb_sampler_shift : psrc.cb_resource_shift;
+        const bool stride_ok = sampler_cb ? psrc.cb_sampler_stride_ok : psrc.cb_resource_stride_ok;
+        const uint32_t stride = sampler_cb ? psrc.cb_sampler_stride : psrc.cb_resource_stride;
+        ReflectedBindingExt ext{};
+        bool root_tbl_given = false;
+        const bool ok = is_obj && cb.apply(version, &ext, &root_tbl_given) && shift_ok && stride_ok && shift < 32u;
+        if (!ok) {
+            *err = std::string(name) +
+                   " needs cbv {user_sgpr, root_descriptor | table_byte_offset | root_constants}, a dword-aligned "
+                   "byte_offset, shift < 32 and (optional) bit_offset < 32, non-zero mask, stride, index_offset "
+                   "{user_sgpr, stride}";
+            return false;
+        }
+        ext.heap_shift = shift;
+        ext.heap_stride = stride;
+        r->root_table_offset_given = root_tbl_given;
+        r->set_extended(ext);
+        return true;
+    }
+    if (psrc.has_lane_sampler_heap || psrc.has_lane_resource_heap) {
+        const bool sampler_lane = psrc.has_lane_sampler_heap;
+        const char* name = sampler_lane ? "lane_indexed_sampler_heap" : "lane_indexed_resource_heap";
+        r->source = sampler_lane ? ReflectedSource::LaneIndexedSamplerHeap : ReflectedSource::LaneIndexedResourceHeap;
+        const bool is_obj = sampler_lane ? psrc.lane_sampler_obj : psrc.lane_resource_obj;
+        const bool max_ok = sampler_lane ? psrc.lane_sampler_max_ok : psrc.lane_resource_max_ok;
+        const uint32_t max_c = sampler_lane ? psrc.lane_sampler_max : psrc.lane_resource_max;
+        const bool shift_ok = sampler_lane ? psrc.lane_sampler_shift_ok : psrc.lane_resource_shift_ok;
+        const uint32_t shift = sampler_lane ? psrc.lane_sampler_shift : psrc.lane_resource_shift;
+        const bool stride_ok = sampler_lane ? psrc.lane_sampler_stride_ok : psrc.lane_resource_stride_ok;
+        const uint32_t stride = sampler_lane ? psrc.lane_sampler_stride : psrc.lane_resource_stride;
+        const bool has_base = sampler_lane ? psrc.lane_sampler_has_base : psrc.lane_resource_has_base;
+        const bool base_obj = sampler_lane ? psrc.lane_sampler_base_obj : psrc.lane_resource_base_obj;
+        const ParsedCbDword& base_cb = sampler_lane ? psrc.lane_sampler_base : psrc.lane_resource_base;
+        ReflectedBindingExt ext{};
+        bool root_tbl_given = false;
+        bool ok =
+            is_obj && max_ok && shift_ok && stride_ok && max_c != 0 && max_c <= kMaxLaneIndexedWindow && shift < 32u;
+        if (ok && has_base) {
+            ext.lane_has_window_base = true;
+            ok = base_obj && base_cb.apply(version, &ext, &root_tbl_given);
+        }
+        if (!ok) {
+            *err = std::string(name) + " needs max_count in 1.." + std::to_string(kMaxLaneIndexedWindow) +
+                   ", shift < 32, (optional) stride and (optional) window_base {cbv {user_sgpr, root_descriptor | "
+                   "table_byte_offset | root_constants}, a dword-aligned byte_offset, bit_offset < 32, non-zero mask, "
+                   "(optional) index_offset {user_sgpr, stride}}";
+            return false;
+        }
+        ext.lane_max_count = max_c;
+        ext.heap_shift = shift;
+        ext.heap_stride = stride;
+        r->root_table_offset_given = root_tbl_given;
+        r->set_extended(ext);
+        return true;
+    }
+    if (psrc.has_inline_sampler) {
+        r->source = ReflectedSource::InlineSampler;
+        if (!psrc.inline_sampler_ok) {
+            *err = "inline_sampler needs sdwords: four 32-bit unsigned integers";
+            return false;
+        }
+        r->set_sampler_words(psrc.sampler_words);
+        return true;
+    }
+    if (psrc.has_static_sampler) {
+        r->source = ReflectedSource::StaticSampler;
+        if (!psrc.static_sampler_ok) {
+            *err = "bad static_sampler";
+            return false;
+        }
+        r->set_static_sampler(psrc.static_sampler);
+        return true;
+    }
+    if (!psrc.user_sgpr_ok) {
+        *err = "source needs user_sgpr";
+        return false;
+    }
+    if (psrc.root_constants) {
+        if (psrc.root_descriptor || psrc.has_table_byte_offset) {
+            *err = "source cannot combine root_constants with root_descriptor or table_byte_offset";
+            return false;
+        }
+        r->source = ReflectedSource::RootConstants;
+        r->set_user_sgpr(psrc.user_sgpr);
+        return true;
+    }
+    if (psrc.root_descriptor) {
+        r->source = ReflectedSource::RootDescriptor;
+        r->set_user_sgpr(psrc.user_sgpr);
+        if (version >= kStageReflectionVersionRootTableOffset && psrc.has_table_byte_offset) {
+            if (!psrc.table_byte_offset_ok) {
+                *err = "bad root_descriptor table_byte_offset";
+                return false;
+            }
+            r->set_table_byte_offset(psrc.table_byte_offset);
+            r->root_table_offset_given = true;
+        }
+        return true;
+    }
+    if (psrc.has_table_byte_offset && psrc.table_byte_offset_ok) {
+        r->source = ReflectedSource::Table;
+        r->set_user_sgpr(psrc.user_sgpr);
+        r->set_table_byte_offset(psrc.table_byte_offset);
+        return true;
+    }
+    *err = "source needs table_byte_offset, root_constants or root_descriptor";
+    return false;
+}
+
 struct StageParseScratch {
     std::vector<ReflectedVertexInput> vertex_inputs;
     std::vector<ReflectedBinding> bindings;
+    std::vector<ReflectedBinding> ro_pack_entries;
     std::vector<ReflectedStageParam> vs_outputs;
     std::vector<ReflectedStageParam> ps_inputs;
     std::vector<rt_residency::AddressSource> address_sources;
@@ -1488,6 +1658,7 @@ struct StageParseScratch {
     void clear_stage() noexcept {
         vertex_inputs.clear();
         bindings.clear();
+        ro_pack_entries.clear();
         vs_outputs.clear();
         ps_inputs.clear();
         address_sources.clear();
@@ -1617,6 +1788,200 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
                     if (v) {
                         out->rt_arena_mask |= 0x3fu;
                     }
+                    return true;
+                }
+                if (key == "ro_pack" && (seen & (1u << 8)) == 0) {
+                    seen |= (1u << 8);
+                    rd.skip_ws();
+                    const char pc = rd.peek();
+                    if (pc == 'n' && rd.literal("null")) {
+                        return true;
+                    }
+                    if (pc == 't' && rd.literal("true")) {
+                        out->has_ro_pack = true;
+                        return true;
+                    }
+                    if (pc == 'f' && rd.literal("false")) {
+                        return true;
+                    }
+                    if (pc != '{') {
+                        if (!rd.skip_value(depth + 1)) {
+                            *syn = true;
+                            return false;
+                        }
+                        set_err("ro_pack must be an object, boolean, or null");
+                        return true;
+                    }
+                    uint32_t rp_seen = 0;
+                    uint32_t rp_group = ro_pack::kBindGroup;
+                    uint32_t rp_binding = ro_pack::kBindBuffer;
+                    bool rp_group_ok = true;
+                    bool rp_binding_ok = true;
+                    if (!rd.for_each_object_member(
+                            depth + 1,
+                            [&](std::string_view rkey, bool* s2) -> bool {
+                                if (rkey == "group" && (rp_seen & 1u) == 0) {
+                                    rp_seen |= 1u;
+                                    if (!rd.read_u32_field(depth + 2, &rp_group, &rp_group_ok)) {
+                                        *s2 = true;
+                                        return false;
+                                    }
+                                    return true;
+                                }
+                                if (rkey == "binding" && (rp_seen & 2u) == 0) {
+                                    rp_seen |= 2u;
+                                    if (!rd.read_u32_field(depth + 2, &rp_binding, &rp_binding_ok)) {
+                                        *s2 = true;
+                                        return false;
+                                    }
+                                    return true;
+                                }
+                                if (rkey == "entries" && (rp_seen & 4u) == 0) {
+                                    rp_seen |= 4u;
+                                    rd.skip_ws();
+                                    if (rd.peek() != '[') {
+                                        if (!rd.skip_value(depth + 2)) {
+                                            *s2 = true;
+                                            return false;
+                                        }
+                                        set_err("ro_pack.entries must be an array");
+                                        return true;
+                                    }
+                                    return rd.for_each_array_element(
+                                        depth + 2,
+                                        [&](bool* s3) -> bool {
+                                            rd.skip_ws();
+                                            if (rd.peek() != '{') {
+                                                if (!rd.skip_value(depth + 3)) {
+                                                    *s3 = true;
+                                                    return false;
+                                                }
+                                                set_err("ro_pack entry must be an object");
+                                                return true;
+                                            }
+                                            ReflectedBinding entry{};
+                                            ParsedSource esrc{};
+                                            uint32_t eseen = 0;
+                                            uint32_t slot_val = 0;
+                                            bool slot_ok = false;
+                                            bool kind_ok = false;
+                                            std::string bad_kind;
+                                            uint32_t min_sz = 0;
+                                            bool min_sz_ok = true;
+                                            bool has_source_field = false;
+                                            if (!rd.for_each_object_member(
+                                                    depth + 3,
+                                                    [&](std::string_view ekey, bool* s4) -> bool {
+                                                        if (ekey == "slot" && (eseen & 1u) == 0) {
+                                                            eseen |= 1u;
+                                                            if (!rd.read_u32_field(depth + 4, &slot_val, &slot_ok)) {
+                                                                *s4 = true;
+                                                                return false;
+                                                            }
+                                                            return true;
+                                                        }
+                                                        if (ekey == "kind" && (eseen & 2u) == 0) {
+                                                            eseen |= 2u;
+                                                            std::string_view kv;
+                                                            if (!rd.read_string_field(depth + 4, &kv, &scratch)) {
+                                                                *s4 = true;
+                                                                return false;
+                                                            }
+                                                            if (binding_kind_from_name(kv, &entry.kind)) {
+                                                                kind_ok = true;
+                                                            } else {
+                                                                bad_kind.assign(kv);
+                                                            }
+                                                            return true;
+                                                        }
+                                                        if (ekey == "min_binding_size_bytes" && (eseen & 4u) == 0) {
+                                                            eseen |= 4u;
+                                                            if (!rd.read_u32_field(depth + 4, &min_sz, &min_sz_ok)) {
+                                                                *s4 = true;
+                                                                return false;
+                                                            }
+                                                            return true;
+                                                        }
+                                                        if (ekey == "source" && (eseen & 8u) == 0) {
+                                                            eseen |= 8u;
+                                                            has_source_field = true;
+                                                            return parse_source_object(rd, depth + 4, &esrc, &scratch,
+                                                                                       s4);
+                                                        }
+                                                        if (!rd.skip_value(depth + 4)) {
+                                                            *s4 = true;
+                                                            return false;
+                                                        }
+                                                        return true;
+                                                    },
+                                                    s3)) {
+                                                return false;
+                                            }
+                                            if (!slot_ok || slot_val >= ro_pack::kMaxEntries) {
+                                                set_err("ro_pack entry slot out of range");
+                                                return true;
+                                            }
+                                            if (!kind_ok || (entry.kind != ReflectedBindingKind::Uniform &&
+                                                             entry.kind != ReflectedBindingKind::ReadOnlyStorage)) {
+                                                set_err("ro_pack entry kind must be uniform or read_only_storage");
+                                                return true;
+                                            }
+                                            if (!min_sz_ok) {
+                                                set_err("ro_pack entry has bad min_binding_size_bytes");
+                                                return true;
+                                            }
+                                            entry.group = ro_pack::kBindGroup;
+                                            entry.binding = static_cast<uint16_t>(slot_val);
+                                            entry.min_binding_size = min_sz;
+                                            if (!has_source_field || esrc.is_null) {
+                                                entry.source = ReflectedSource::Unresolved;
+                                                entry.unresolved_reason_kind = UnresolvedReasonKind::Unspecified;
+                                                entry.set_unresolved_reason_id(0);
+                                            } else if (!esrc.is_object) {
+                                                set_err("ro_pack entry " + std::to_string(slot_val) +
+                                                        " has invalid source");
+                                                return true;
+                                            } else {
+                                                std::string src_err;
+                                                if (!apply_parsed_binding_source(version, esrc, &entry, &src_err)) {
+                                                    set_err(std::move(src_err));
+                                                    return true;
+                                                }
+                                            }
+                                            st_scratch.ro_pack_entries.push_back(entry);
+                                            return true;
+                                        },
+                                        s2);
+                                }
+                                if (!rd.skip_value(depth + 2)) {
+                                    *s2 = true;
+                                    return false;
+                                }
+                                return true;
+                            },
+                            syn)) {
+                        return false;
+                    }
+                    if (!rp_group_ok || !rp_binding_ok || rp_group != ro_pack::kBindGroup ||
+                        rp_binding != ro_pack::kBindBuffer) {
+                        set_err("ro_pack must use group 3, binding 5");
+                        return true;
+                    }
+                    if (st_scratch.ro_pack_entries.size() > 1u) {
+                        std::sort(st_scratch.ro_pack_entries.begin(), st_scratch.ro_pack_entries.end(),
+                                  [](const ReflectedBinding& a, const ReflectedBinding& b) noexcept {
+                                      return a.binding < b.binding;
+                                  });
+                        for (size_t i = 1; i < st_scratch.ro_pack_entries.size(); ++i) {
+                            if (st_scratch.ro_pack_entries[i].binding ==
+                                st_scratch.ro_pack_entries[i - 1u].binding) {
+                                set_err("ro_pack has duplicate slot " +
+                                        std::to_string(st_scratch.ro_pack_entries[i].binding));
+                                return true;
+                            }
+                        }
+                    }
+                    out->has_ro_pack = true;
                     return true;
                 }
                 if (key == "address_sources" && (seen & (1u << 3)) == 0) {
@@ -2049,6 +2414,14 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
                                 out->rt_arena_mask |= 1u << (r.binding - rt_arena::kBindArena0);
                                 return true;  // runtime-owned: not joined
                             }
+                            if (psrc.is_object && psrc.ro_pack && !psrc.has_unresolved) {
+                                if (r.group != ro_pack::kBindGroup || r.binding != ro_pack::kBindBuffer) {
+                                    set_err("an ro_pack binding must be group 3, binding 5");
+                                    return true;
+                                }
+                                out->has_ro_pack = true;
+                                return true;  // runtime-owned: not joined
+                            }
                             if (!kind_ok) {
                                 set_err("unknown binding kind \"" + bad_kind + "\"");
                                 return true;
@@ -2068,165 +2441,10 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
                                         " has no source");
                                 return true;
                             }
-                            if (psrc.has_unresolved) {
-                                if (version < kStageReflectionVersionUnresolved || !psrc.unresolved_marked ||
-                                    psrc.member_count != 1) {
-                                    set_err(
-                                        "unresolved source needs \"unresolved\": true or a reason string, and version "
-                                        ">= 3");
-                                    return true;
-                                }
-                                if (r.kind == ReflectedBindingKind::Storage ||
-                                    r.kind == ReflectedBindingKind::StorageTexture) {
-                                    set_err(std::string("a ") +
-                                            (r.kind == ReflectedBindingKind::Storage ? "storage" : "storage_texture") +
-                                            " binding cannot have an unresolved source");
-                                    return true;
-                                }
-                                r.source = ReflectedSource::Unresolved;
-                                if (psrc.unresolved_has_reason_str) {
-                                    r.set_unresolved_reason(
-                                        std::string_view(psrc.unresolved_reason_buf, psrc.unresolved_reason_len));
-                                } else {
-                                    r.unresolved_reason_kind = UnresolvedReasonKind::Unspecified;
-                                    r.set_unresolved_reason_id(0);
-                                }
-                            } else if (psrc.has_sampler_heap || psrc.has_resource_heap) {
-                                const bool sampler_heap = psrc.has_sampler_heap;
-                                r.source = sampler_heap ? ReflectedSource::SamplerHeap : ReflectedSource::ResourceHeap;
-                                const bool ok = sampler_heap ? psrc.sampler_heap_ok : psrc.resource_heap_ok;
-                                if (!ok) {
-                                    set_err(std::string(sampler_heap ? "sampler_heap" : "resource_heap") +
-                                            " needs base_user_sgpr, stride and index {user_sgpr, shift}");
-                                    return true;
-                                }
-                                ReflectedBindingExt ext{};
-                                ext.heap_base_sgpr = sampler_heap ? psrc.sh_base : psrc.rh_base;
-                                ext.heap_stride = sampler_heap ? psrc.sh_stride : psrc.rh_stride;
-                                ext.heap_index_sgpr = sampler_heap ? psrc.sh_idx : psrc.rh_idx;
-                                ext.heap_shift = sampler_heap ? psrc.sh_shift : psrc.rh_shift;
-                                r.set_extended(ext);
-                            } else if (psrc.has_cb_sampler_heap || psrc.has_cb_resource_heap) {
-                                const bool sampler_cb = psrc.has_cb_sampler_heap;
-                                const char* name =
-                                    sampler_cb ? "cbv_indexed_sampler_heap" : "cbv_indexed_resource_heap";
-                                r.source = sampler_cb ? ReflectedSource::CbvIndexedSamplerHeap
-                                                      : ReflectedSource::CbvIndexedResourceHeap;
-                                const bool is_obj = sampler_cb ? psrc.cb_sampler_obj : psrc.cb_resource_obj;
-                                const ParsedCbDword& cb = sampler_cb ? psrc.cb_sampler : psrc.cb_resource;
-                                const bool shift_ok = sampler_cb ? psrc.cb_sampler_shift_ok : psrc.cb_resource_shift_ok;
-                                const uint32_t shift = sampler_cb ? psrc.cb_sampler_shift : psrc.cb_resource_shift;
-                                const bool stride_ok =
-                                    sampler_cb ? psrc.cb_sampler_stride_ok : psrc.cb_resource_stride_ok;
-                                const uint32_t stride = sampler_cb ? psrc.cb_sampler_stride : psrc.cb_resource_stride;
-                                ReflectedBindingExt ext{};
-                                bool root_tbl_given = false;
-                                const bool ok = is_obj && cb.apply(version, &ext, &root_tbl_given) && shift_ok &&
-                                                stride_ok && shift < 32u;
-                                if (!ok) {
-                                    set_err(std::string(name) +
-                                            " needs cbv {user_sgpr, root_descriptor | table_byte_offset | "
-                                            "root_constants}, a dword-aligned byte_offset, shift < 32 and (optional) "
-                                            "bit_offset < 32, non-zero mask, stride, index_offset {user_sgpr, stride}");
-                                    return true;
-                                }
-                                ext.heap_shift = shift;
-                                ext.heap_stride = stride;
-                                r.root_table_offset_given = root_tbl_given;
-                                r.set_extended(ext);
-                            } else if (psrc.has_lane_sampler_heap || psrc.has_lane_resource_heap) {
-                                const bool sampler_lane = psrc.has_lane_sampler_heap;
-                                const char* name =
-                                    sampler_lane ? "lane_indexed_sampler_heap" : "lane_indexed_resource_heap";
-                                r.source = sampler_lane ? ReflectedSource::LaneIndexedSamplerHeap
-                                                        : ReflectedSource::LaneIndexedResourceHeap;
-                                const bool is_obj = sampler_lane ? psrc.lane_sampler_obj : psrc.lane_resource_obj;
-                                const bool max_ok = sampler_lane ? psrc.lane_sampler_max_ok : psrc.lane_resource_max_ok;
-                                const uint32_t max_c = sampler_lane ? psrc.lane_sampler_max : psrc.lane_resource_max;
-                                const bool shift_ok =
-                                    sampler_lane ? psrc.lane_sampler_shift_ok : psrc.lane_resource_shift_ok;
-                                const uint32_t shift =
-                                    sampler_lane ? psrc.lane_sampler_shift : psrc.lane_resource_shift;
-                                const bool stride_ok =
-                                    sampler_lane ? psrc.lane_sampler_stride_ok : psrc.lane_resource_stride_ok;
-                                const uint32_t stride =
-                                    sampler_lane ? psrc.lane_sampler_stride : psrc.lane_resource_stride;
-                                const bool has_base =
-                                    sampler_lane ? psrc.lane_sampler_has_base : psrc.lane_resource_has_base;
-                                const bool base_obj =
-                                    sampler_lane ? psrc.lane_sampler_base_obj : psrc.lane_resource_base_obj;
-                                const ParsedCbDword& base_cb =
-                                    sampler_lane ? psrc.lane_sampler_base : psrc.lane_resource_base;
-                                ReflectedBindingExt ext{};
-                                bool root_tbl_given = false;
-                                bool ok = is_obj && max_ok && shift_ok && stride_ok && max_c != 0 &&
-                                          max_c <= kMaxLaneIndexedWindow && shift < 32u;
-                                if (ok && has_base) {
-                                    ext.lane_has_window_base = true;
-                                    ok = base_obj && base_cb.apply(version, &ext, &root_tbl_given);
-                                }
-                                if (!ok) {
-                                    set_err(std::string(name) + " needs max_count in 1.." +
-                                            std::to_string(kMaxLaneIndexedWindow) +
-                                            ", shift < 32, (optional) stride and (optional) window_base {cbv "
-                                            "{user_sgpr, root_descriptor | table_byte_offset | root_constants}, a "
-                                            "dword-aligned byte_offset, bit_offset < 32, non-zero mask, "
-                                            "(optional) index_offset {user_sgpr, stride}}");
-                                    return true;
-                                }
-                                ext.lane_max_count = max_c;
-                                ext.heap_shift = shift;
-                                ext.heap_stride = stride;
-                                r.root_table_offset_given = root_tbl_given;
-                                r.set_extended(ext);
-                            } else if (psrc.has_inline_sampler) {
-                                r.source = ReflectedSource::InlineSampler;
-                                if (!psrc.inline_sampler_ok) {
-                                    set_err("inline_sampler needs sdwords: four 32-bit unsigned integers");
-                                    return true;
-                                }
-                                r.set_sampler_words(psrc.sampler_words);
-                            } else if (psrc.has_static_sampler) {
-                                r.source = ReflectedSource::StaticSampler;
-                                if (!psrc.static_sampler_ok) {
-                                    set_err("bad static_sampler");
-                                    return true;
-                                }
-                                r.set_static_sampler(psrc.static_sampler);
-                            } else {
-                                if (!psrc.user_sgpr_ok) {
-                                    set_err("source needs user_sgpr");
-                                    return true;
-                                }
-                                if (psrc.root_constants) {
-                                    if (psrc.root_descriptor || psrc.has_table_byte_offset) {
-                                        set_err(
-                                            "source cannot combine root_constants with root_descriptor or "
-                                            "table_byte_offset");
-                                        return true;
-                                    }
-                                    r.source = ReflectedSource::RootConstants;
-                                    r.set_user_sgpr(psrc.user_sgpr);
-                                } else if (psrc.root_descriptor) {
-                                    r.source = ReflectedSource::RootDescriptor;
-                                    r.set_user_sgpr(psrc.user_sgpr);
-                                    if (version >= kStageReflectionVersionRootTableOffset &&
-                                        psrc.has_table_byte_offset) {
-                                        if (!psrc.table_byte_offset_ok) {
-                                            set_err("bad root_descriptor table_byte_offset");
-                                            return true;
-                                        }
-                                        r.set_table_byte_offset(psrc.table_byte_offset);
-                                        r.root_table_offset_given = true;
-                                    }
-                                } else if (psrc.has_table_byte_offset && psrc.table_byte_offset_ok) {
-                                    r.source = ReflectedSource::Table;
-                                    r.set_user_sgpr(psrc.user_sgpr);
-                                    r.set_table_byte_offset(psrc.table_byte_offset);
-                                } else {
-                                    set_err("source needs table_byte_offset, root_constants or root_descriptor");
-                                    return true;
-                                }
+                            std::string src_err;
+                            if (!apply_parsed_binding_source(version, psrc, &r, &src_err)) {
+                                set_err(std::move(src_err));
+                                return true;
                             }
                             st_scratch.bindings.push_back(r);
                             return true;
@@ -2264,6 +2482,9 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
     out->vs_outputs.assign_exact(st_scratch.vs_outputs.data(), st_scratch.vs_outputs.size());
     out->ps_inputs.assign_exact(st_scratch.ps_inputs.data(), st_scratch.ps_inputs.size());
     out->address_sources.assign_exact(st_scratch.address_sources.data(), st_scratch.address_sources.size());
+    if (!st_scratch.ro_pack_entries.empty()) {
+        out->set_ro_pack_entries(st_scratch.ro_pack_entries);
+    }
     return true;
 }
 
@@ -2945,7 +3166,7 @@ struct StageJoinedBinding {
 std::vector<uint32_t> collect_shifted_user_data_bases(const d3d::RootSignatureDesc& rs, const StageReflection& refl) {
     constexpr uint32_t kMaxShiftedUserDataBase = 24;
     uint32_t min_sgpr = UINT32_MAX;
-    for (const ReflectedBinding& b : refl.bindings) {
+    auto scan_binding = [&](const ReflectedBinding& b) {
         switch (b.source) {
             case ReflectedSource::Table:
             case ReflectedSource::RootConstants:
@@ -2975,6 +3196,12 @@ std::vector<uint32_t> collect_shifted_user_data_bases(const d3d::RootSignatureDe
             case ReflectedSource::Unresolved:
                 break;
         }
+    };
+    for (const ReflectedBinding& b : refl.bindings) {
+        scan_binding(b);
+    }
+    for (const ReflectedBinding& b : refl.ro_pack_entries()) {
+        scan_binding(b);
     }
     std::vector<uint32_t> candidates;
     auto add_unique = [&](uint32_t base) {
@@ -3030,17 +3257,17 @@ std::vector<uint32_t> collect_shifted_user_data_bases(const d3d::RootSignatureDe
     return candidates;
 }
 
-bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, const ReflectedStageRef& st,
-                            uint32_t stage_base, const JoinOptions& options,
-                            std::vector<StageJoinedBinding>* out_bindings, std::string* stage_report,
-                            bool* had_uncovered_user_sgpr, uint64_t* root_table_coercions) {
-    out_bindings->reserve(out_bindings->size() + st.reflection->bindings.size());
+bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::span<const ReflectedBinding> bindings,
+                          uint32_t visibility, uint32_t stage_base, const JoinOptions& options,
+                          std::vector<StageJoinedBinding>* out_bindings, std::string* stage_report,
+                          bool* had_uncovered_user_sgpr, uint64_t* root_table_coercions) {
+    out_bindings->reserve(out_bindings->size() + bindings.size());
     bool stage_ok = true;
     auto fail = [&](const ReflectedBinding& b, const std::string& why) {
         *stage_report += binding_key(b) + ": " + why + "\n";
         stage_ok = false;
     };
-    for (const ReflectedBinding& b : st.reflection->bindings) {
+    for (const ReflectedBinding& b : bindings) {
         if (b.group >= 16u) {
             fail(b, "binding group " + std::to_string(b.group) + " out of range");
             continue;
@@ -3048,7 +3275,7 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
         bridge::LayoutBinding lb;
         lb.entry.binding = b.binding;
         lb.join.binding = b.binding;
-        lb.entry.visibility = st.visibility;
+        lb.entry.visibility = visibility;
         bool is_unresolved = false;
         UnresolvedReasonKind unresolved_reason = UnresolvedReasonKind::Unspecified;
         bool is_outside_rs = false;
@@ -3546,6 +3773,24 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
     return stage_ok;
 }
 
+bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, const ReflectedStageRef& st,
+                            uint32_t stage_base, const JoinOptions& options,
+                            std::vector<StageJoinedBinding>* out_bindings,
+                            std::vector<StageJoinedBinding>* out_ro_pack_bindings, std::string* stage_report,
+                            bool* had_uncovered_user_sgpr, uint64_t* root_table_coercions) {
+    const std::span<const ReflectedBinding> main_bindings(st.reflection->bindings.data(),
+                                                          st.reflection->bindings.size());
+    bool ok = resolve_binding_list(rs, compute, main_bindings, st.visibility, stage_base, options, out_bindings,
+                                   stage_report, had_uncovered_user_sgpr, root_table_coercions);
+    const std::span<const ReflectedBinding> ro_entries = st.reflection->ro_pack_entries();
+    if (!ro_entries.empty()) {
+        ok = resolve_binding_list(rs, compute, ro_entries, st.visibility, stage_base, options, out_ro_pack_bindings,
+                                  stage_report, had_uncovered_user_sgpr, root_table_coercions) &&
+             ok;
+    }
+    return ok;
+}
+
 }  // namespace
 
 size_t shift_legacy_fragment_bindings(StageReflectionIndex* index, uint32_t shift, const ShaderPackIndex* pack) {
@@ -3612,6 +3857,10 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
     uint64_t shifted_stages = 0;
     bool rt_arena = false;
     std::vector<rt_residency::AddressSource> rt_sources;
+    bool has_ro_pack = false;
+    uint32_t ro_pack_visibility = 0;
+    std::vector<JoinedBinding> ro_pack_joined;
+    bool has_ro_pack_entries = false;
     bool ok = true;
     auto fail = [&](const ReflectedBinding& b, const std::string& why) {
         *report += binding_key(b) + ": " + why + "\n";
@@ -3629,14 +3878,26 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
             rt_arena = true;
         }
         rt_sources.insert(rt_sources.end(), st.reflection->address_sources.begin(), st.reflection->address_sources.end());
+        if (st.reflection->has_ro_pack || !st.reflection->ro_pack_entries().empty()) {
+            has_ro_pack = true;
+            const uint32_t stage_vis = st.visibility != 0
+                                           ? st.visibility
+                                           : (st.reflection->stage == ReflectedStage::Compute
+                                                  ? GpuShaderStageBits::Compute
+                                                  : st.reflection->stage == ReflectedStage::Fragment
+                                                        ? GpuShaderStageBits::Fragment
+                                                        : GpuShaderStageBits::Vertex);
+            ro_pack_visibility |= stage_vis;
+        }
 
         const uint32_t explicit_base = st.user_data_base != 0 ? st.user_data_base : options.user_data_base;
         std::vector<StageJoinedBinding> stage_bindings;
+        std::vector<StageJoinedBinding> stage_ro_pack;
         std::string stage_report;
         bool had_uncovered_user_sgpr = false;
         uint64_t root_table_coercions = 0;
-        bool stage_ok = resolve_stage_bindings(rs, compute, st, explicit_base, options, &stage_bindings, &stage_report,
-                                               &had_uncovered_user_sgpr, &root_table_coercions);
+        bool stage_ok = resolve_stage_bindings(rs, compute, st, explicit_base, options, &stage_bindings, &stage_ro_pack,
+                                               &stage_report, &had_uncovered_user_sgpr, &root_table_coercions);
 
         // GFX10.3 shifted-base fallback: on graphics pipelines, NGG/merged or shifted VS stages
         // place user data starting above s8 (commonly s16 or s12). Probe shifted bases when:
@@ -3661,7 +3922,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                     distinct_sgprs.push_back(sgpr);
                 }
             };
-            for (const ReflectedBinding& b : st.reflection->bindings) {
+            auto scan_for_shift = [&](const ReflectedBinding& b) {
                 switch (b.source) {
                     case ReflectedSource::Table:
                     case ReflectedSource::RootConstants:
@@ -3691,6 +3952,12 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                     case ReflectedSource::Unresolved:
                         break;
                 }
+            };
+            for (const ReflectedBinding& b : st.reflection->bindings) {
+                scan_for_shift(b);
+            }
+            for (const ReflectedBinding& b : st.reflection->ro_pack_entries()) {
+                scan_for_shift(b);
             }
             allow_covered_shift =
                 min_sgpr != UINT32_MAX && (min_sgpr >= kMeshUserDataBase || distinct_sgprs.size() >= 2u);
@@ -3700,26 +3967,31 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
             bool found_exact = false;
             bool found_fallback = false;
             std::vector<StageJoinedBinding> best_bindings;
+            std::vector<StageJoinedBinding> best_ro_pack;
             for (const uint32_t cand_base : collect_shifted_user_data_bases(rs, *st.reflection)) {
                 std::vector<StageJoinedBinding> cand_bindings;
+                std::vector<StageJoinedBinding> cand_ro_pack;
                 std::string cand_report;
                 bool cand_uncovered = false;
                 uint64_t cand_coercions = 0;
-                if (resolve_stage_bindings(rs, false, st, cand_base, options, &cand_bindings, &cand_report,
-                                           &cand_uncovered, &cand_coercions)) {
+                if (resolve_stage_bindings(rs, false, st, cand_base, options, &cand_bindings, &cand_ro_pack,
+                                           &cand_report, &cand_uncovered, &cand_coercions)) {
                     if (cand_coercions == 0) {
                         best_bindings = std::move(cand_bindings);
+                        best_ro_pack = std::move(cand_ro_pack);
                         found_exact = true;
                         break;
                     }
                     if (had_uncovered_user_sgpr && !found_fallback) {
                         best_bindings = std::move(cand_bindings);
+                        best_ro_pack = std::move(cand_ro_pack);
                         found_fallback = true;
                     }
                 }
             }
             if (found_exact || found_fallback) {
                 stage_bindings = std::move(best_bindings);
+                stage_ro_pack = std::move(best_ro_pack);
                 stage_report.clear();
                 stage_ok = true;
                 ++shifted_stages;
@@ -3734,7 +4006,79 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                     ++failed_lane_indexed;
                 }
             }
+            for (const StageJoinedBinding& sb : stage_ro_pack) {
+                if (sb.lane_scalar) {
+                    ++failed_lane_indexed;
+                }
+            }
             continue;
+        }
+
+        if (!stage_ro_pack.empty()) {
+            std::sort(stage_ro_pack.begin(), stage_ro_pack.end(),
+                      [](const StageJoinedBinding& a, const StageJoinedBinding& b) noexcept {
+                          return a.key.second < b.key.second;
+                      });
+            if (!has_ro_pack_entries) {
+                has_ro_pack_entries = true;
+                ro_pack_joined.reserve(stage_ro_pack.size());
+                for (const StageJoinedBinding& sb : stage_ro_pack) {
+                    const uint64_t pk = (uint64_t{sb.key.first} << 32) | uint64_t{sb.key.second};
+                    ro_pack_joined.push_back(JoinedBinding{pk, sb.lb, sb.unresolved, sb.unresolved_reason,
+                                                           sb.outside_rs, sb.lane_array, sb.lane_scalar,
+                                                           sb.root_table, sb.implicit_heap});
+                }
+            } else {
+                bool compatible = (ro_pack_joined.size() == stage_ro_pack.size());
+                for (size_t idx = 0; compatible && idx < stage_ro_pack.size(); ++idx) {
+                    JoinedBinding& existing = ro_pack_joined[idx];
+                    const StageJoinedBinding& sb = stage_ro_pack[idx];
+                    const uint64_t pk = (uint64_t{sb.key.first} << 32) | uint64_t{sb.key.second};
+                    if (existing.packed_key != pk) {
+                        compatible = false;
+                    } else if (same_binding(existing.lb, sb.lb)) {
+                        existing.lb.entry.visibility |= sb.lb.entry.visibility;
+                        existing.lb.entry.min_binding_size =
+                            std::max(existing.lb.entry.min_binding_size, sb.lb.entry.min_binding_size);
+                        existing.unresolved = existing.unresolved && sb.unresolved;
+                        existing.unresolved_reason =
+                            existing.unresolved
+                                ? merge_unresolved_reason_kind(existing.unresolved_reason, sb.unresolved_reason)
+                                : UnresolvedReasonKind::Unspecified;
+                        existing.outside_rs = existing.outside_rs || sb.outside_rs;
+                        existing.lane_array = existing.lane_array || sb.lane_array;
+                        existing.lane_scalar = existing.lane_scalar || sb.lane_scalar;
+                        existing.root_table = existing.root_table || sb.root_table;
+                        existing.implicit_heap = existing.implicit_heap || sb.implicit_heap;
+                    } else if ((existing.unresolved || sb.unresolved) && same_entry(existing.lb.entry, sb.lb.entry)) {
+                        if (existing.unresolved) {
+                            const uint32_t vis = existing.lb.entry.visibility | sb.lb.entry.visibility;
+                            const uint64_t min_sz =
+                                std::max(existing.lb.entry.min_binding_size, sb.lb.entry.min_binding_size);
+                            existing.lb = sb.lb;
+                            existing.lb.entry.visibility = vis;
+                            existing.lb.entry.min_binding_size = min_sz;
+                            existing.unresolved = false;
+                            existing.unresolved_reason = UnresolvedReasonKind::Unspecified;
+                            existing.outside_rs = sb.outside_rs;
+                            existing.lane_array = sb.lane_array;
+                            existing.lane_scalar = sb.lane_scalar;
+                            existing.root_table = sb.root_table;
+                            existing.implicit_heap = sb.implicit_heap;
+                        } else {
+                            existing.lb.entry.visibility |= sb.lb.entry.visibility;
+                            existing.lb.entry.min_binding_size =
+                                std::max(existing.lb.entry.min_binding_size, sb.lb.entry.min_binding_size);
+                        }
+                    } else {
+                        compatible = false;
+                    }
+                }
+                if (!compatible) {
+                    *report += "ro_pack: stages disagree on @group(3) @binding(5) entries\n";
+                    ok = false;
+                }
+            }
         }
 
         for (const StageJoinedBinding& sb : stage_bindings) {
@@ -3848,6 +4192,60 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
         }
         layout.rt_arena = true;
         layout.rt_address_sources = std::move(rt_sources);
+    }
+    if (has_ro_pack) {
+        if (layout.groups.size() > ro_pack::kBindGroup) {
+            *report += "ro_pack stage: the runtime owns group 3, the stage joined " +
+                       std::to_string(layout.groups.size()) + " groups\n";
+            return false;
+        }
+        layout.ro_pack = true;
+        layout.ro_pack_visibility =
+            ro_pack_visibility != 0
+                ? ro_pack_visibility
+                : (compute ? GpuShaderStageBits::Compute
+                           : (GpuShaderStageBits::Vertex | GpuShaderStageBits::Fragment));
+        if (!ro_pack_joined.empty()) {
+            std::sort(ro_pack_joined.begin(), ro_pack_joined.end(),
+                      [](const JoinedBinding& a, const JoinedBinding& b) { return a.packed_key < b.packed_key; });
+            const uint32_t max_slot = static_cast<uint32_t>(ro_pack_joined.back().packed_key & 0xffffffffu);
+            layout.ro_pack_entries.resize(static_cast<size_t>(max_slot) + 1u);
+            for (uint32_t s = 0; s <= max_slot; ++s) {
+                bridge::LayoutBinding empty_slot{};
+                empty_slot.entry.binding = s;
+                empty_slot.entry.visibility = layout.ro_pack_visibility;
+                empty_slot.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+                empty_slot.entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage);
+                empty_slot.join.binding = s;
+                empty_slot.join.register_class = d3d::DescriptorRangeType::Srv;
+                empty_slot.join.shader_register = d3d::kNoIndex;
+                empty_slot.join.register_space = d3d::kNoIndex;
+                layout.ro_pack_entries[s] = empty_slot;
+            }
+            for (const JoinedBinding& jb : ro_pack_joined) {
+                const uint32_t slot = static_cast<uint32_t>(jb.packed_key & 0xffffffffu);
+                layout.ro_pack_entries[slot] = jb.lb;
+                if (jb.outside_rs) {
+                    ++outside_rs;
+                }
+                if (jb.lane_array) {
+                    ++lane_arrays;
+                }
+                if (jb.root_table) {
+                    ++root_tables;
+                }
+                if (jb.unresolved) {
+                    ++unresolved;
+                    const size_t ridx = static_cast<size_t>(jb.unresolved_reason);
+                    if (ridx < unresolved_by_reason.size()) {
+                        ++unresolved_by_reason[ridx];
+                    }
+                }
+                if (jb.implicit_heap) {
+                    ++implicit_heap;
+                }
+            }
+        }
     }
     *out = std::move(layout);
     if (stats != nullptr) {
@@ -4441,8 +4839,35 @@ struct BindingExtHash {
     }
 };
 
+struct RoPackEntryList {
+    CompactVector<ReflectedBinding> entries;
+
+    bool operator==(const RoPackEntryList& o) const noexcept {
+        if (entries.size() != o.entries.size()) {
+            return false;
+        }
+        return entries.empty() ||
+               std::memcmp(entries.data(), o.entries.data(), entries.size() * sizeof(ReflectedBinding)) == 0;
+    }
+};
+
+struct RoPackEntryListHash {
+    size_t operator()(const RoPackEntryList& list) const noexcept {
+        uint64_t h = 0xcbf29ce484222325ull;
+        const auto* bytes = reinterpret_cast<const uint8_t*>(list.entries.data());
+        const size_t n = list.entries.size() * sizeof(ReflectedBinding);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= bytes[i];
+            h *= 0x100000001b3ull;
+        }
+        return static_cast<size_t>(h ^ (h >> 33));
+    }
+};
+
 using InlineSamplerPool = DeduplicatedChunkPool<InlineSamplerKey, InlineSamplerKeyHash, 8u, 256u>;
 using BindingExtPool = DeduplicatedChunkPool<ReflectedBindingExt, BindingExtHash, 9u, 1024u>;
+// Up to 65,280 unique ro_pack entry lists (255 chunks * 256 items, fits in uint16_t 1-based id).
+using RoPackEntriesPool = DeduplicatedChunkPool<RoPackEntryList, RoPackEntryListHash, 8u, 255u>;
 
 InlineSamplerPool& inline_sampler_pool() noexcept {
     static InlineSamplerPool pool;
@@ -4451,6 +4876,11 @@ InlineSamplerPool& inline_sampler_pool() noexcept {
 
 BindingExtPool& binding_ext_pool() noexcept {
     static BindingExtPool pool;
+    return pool;
+}
+
+RoPackEntriesPool& ro_pack_entries_pool() noexcept {
+    static RoPackEntriesPool pool;
     return pool;
 }
 
@@ -4483,6 +4913,24 @@ const ReflectedBindingExt& lookup_binding_ext(uint32_t id) noexcept {
     static const ReflectedBindingExt kDefault{};
     const ReflectedBindingExt* p = binding_ext_pool().lookup(id);
     return p != nullptr ? *p : kDefault;
+}
+
+uint16_t intern_ro_pack_entries(std::span<const ReflectedBinding> entries) noexcept {
+    if (entries.empty()) {
+        return 0;
+    }
+    RoPackEntryList list;
+    list.entries.assign_exact(entries.data(), entries.size());
+    const uint32_t id = ro_pack_entries_pool().intern(list);
+    return id <= 0xffffu ? static_cast<uint16_t>(id) : 0u;
+}
+
+std::span<const ReflectedBinding> lookup_ro_pack_entries(uint16_t id) noexcept {
+    const RoPackEntryList* p = ro_pack_entries_pool().lookup(id);
+    if (p == nullptr || p->entries.empty()) {
+        return {};
+    }
+    return std::span<const ReflectedBinding>(p->entries.data(), p->entries.size());
 }
 
 }  // namespace detail

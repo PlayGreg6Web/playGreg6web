@@ -1,0 +1,367 @@
+#include "gpu/ro_pack_bridge.h"
+
+#include <algorithm>
+#include <limits>
+
+#include "abi/playgta6_abi.h"
+
+namespace playgta6::gpu::ro_pack {
+
+void build_pack_plan(std::span<const ResolvedEntry> entries,
+                     PackPlan* out,
+                     uint32_t max_entry_bytes,
+                     uint64_t max_total_bytes) {
+    if (out == nullptr) {
+        return;
+    }
+    out->clear();
+    const uint32_t n = static_cast<uint32_t>(entries.size());
+    out->entry_count = n;
+    out->header_words.assign(static_cast<size_t>(n) * 2u, 0u);
+    const uint32_t data_start = data_start_word_for_entries(n);
+    out->data_start_word = data_start;
+
+    const uint64_t max_words_u64 = std::min<uint64_t>(max_total_bytes / 4ull, uint64_t{UINT32_MAX} - kDataAlignWords);
+    const uint32_t max_total_words = static_cast<uint32_t>(max_words_u64);
+    const uint32_t max_entry_words = max_entry_bytes / 4u;
+
+    uint32_t cursor_word = data_start;
+    for (uint32_t k = 0; k < n; ++k) {
+        const ResolvedEntry& e = entries[k];
+        const uint64_t aligned_src_off = e.src_byte_offset & ~3ull;
+        if (e.buffer_id == 0 || e.src_byte_size < 4ull || (aligned_src_off / 4ull) > uint64_t{UINT32_MAX}) {
+            out->header_words[static_cast<size_t>(k) * 2u + 0u] = 0u;
+            out->header_words[static_cast<size_t>(k) * 2u + 1u] = 0u;
+            ++out->zero_entries;
+            continue;
+        }
+        const uint64_t clamped_bytes = std::min<uint64_t>(e.src_byte_size, uint64_t{max_entry_words} * 4ull);
+        uint32_t word_len = static_cast<uint32_t>(clamped_bytes / 4ull);
+        if (word_len == 0u || cursor_word >= max_total_words) {
+            out->header_words[static_cast<size_t>(k) * 2u + 0u] = 0u;
+            out->header_words[static_cast<size_t>(k) * 2u + 1u] = 0u;
+            ++out->zero_entries;
+            continue;
+        }
+        const uint32_t remaining_words = max_total_words - cursor_word;
+        if (word_len > remaining_words) {
+            word_len = remaining_words;
+        }
+        if (word_len == 0u) {
+            out->header_words[static_cast<size_t>(k) * 2u + 0u] = 0u;
+            out->header_words[static_cast<size_t>(k) * 2u + 1u] = 0u;
+            ++out->zero_entries;
+            continue;
+        }
+
+        const uint32_t word_offset = cursor_word;
+        out->header_words[static_cast<size_t>(k) * 2u + 0u] = word_offset;
+        out->header_words[static_cast<size_t>(k) * 2u + 1u] = word_len;
+
+        CopyOp op{};
+        op.entry_index = k;
+        op.src_buffer_id = e.buffer_id;
+        op.dst_buffer_id = 0u;
+        op.src_byte_offset = aligned_src_off;
+        op.dst_byte_offset = static_cast<uint64_t>(word_offset) * 4ull;
+        op.word_offset = word_offset;
+        op.word_len = word_len;
+        out->copies.push_back(op);
+
+        cursor_word = align_up_u32(cursor_word + word_len, kDataAlignWords);
+        ++out->non_zero_entries;
+    }
+
+    out->total_words = std::max<uint32_t>(cursor_word, kMinSliceBytes / 4u);
+    out->total_bytes = static_cast<uint64_t>(out->total_words) * 4ull;
+}
+
+MegaBufferPool::MegaBufferPool(PoolConfig config) noexcept : config_(config) {
+    if (config_.max_slabs == 0u) {
+        config_.max_slabs = 1u;
+    }
+    if (config_.max_slab_bytes < kSliceAlignBytes) {
+        config_.max_slab_bytes = kSliceAlignBytes;
+    }
+    if (config_.max_total_bytes < config_.max_slab_bytes) {
+        config_.max_total_bytes = config_.max_slab_bytes;
+    }
+    config_.initial_slab_bytes =
+        std::clamp(align_up_u64(std::max<uint64_t>(config_.initial_slab_bytes, kSliceAlignBytes), kSliceAlignBytes),
+                   uint64_t{kSliceAlignBytes}, config_.max_slab_bytes);
+}
+
+uint64_t MegaBufferPool::choose_slab_capacity(uint64_t min_bytes) const noexcept {
+    uint64_t cap = config_.initial_slab_bytes;
+    while (cap < min_bytes && cap < config_.max_slab_bytes) {
+        const uint64_t doubled = cap <= (config_.max_slab_bytes / 2ull) ? (cap * 2ull) : config_.max_slab_bytes;
+        if (doubled <= cap) {
+            break;
+        }
+        cap = doubled;
+    }
+    cap = std::max(cap, align_up_u64(min_bytes, kSliceAlignBytes));
+    return std::min(cap, config_.max_slab_bytes);
+}
+
+size_t MegaBufferPool::find_oldest_slab_index() const noexcept {
+    size_t best = 0;
+    for (size_t i = 1; i < slabs_.size(); ++i) {
+        if (slabs_[i].last_use_tick < slabs_[best].last_use_tick) {
+            best = i;
+        }
+    }
+    return best;
+}
+
+Slice MegaBufferPool::allocate_slice(uint64_t required_bytes,
+                                     const std::function<uint32_t()>& alloc_id,
+                                     const std::function<void(uint32_t id, uint64_t byte_size)>& emit_create,
+                                     std::vector<uint32_t>* retired_buffers,
+                                     bool* out_wrapped) {
+    if (out_wrapped != nullptr) {
+        *out_wrapped = false;
+    }
+    const uint64_t bind_size = align_up_u64(std::max<uint64_t>(required_bytes, kMinSliceBytes), 16ull);
+    const uint64_t stride = align_up_u64(bind_size, kSliceAlignBytes);
+    if (stride > config_.max_slab_bytes || stride > config_.max_total_bytes) {
+        return {};
+    }
+
+    auto commit_from_slab = [&](size_t idx) -> Slice {
+        Slab& slab = slabs_[idx];
+        const uint64_t off = slab.cursor;
+        slab.cursor += stride;
+        slab.last_use_tick = ++use_tick_;
+        active_slab_ = idx;
+        ++slices_allocated_;
+        return Slice{slab.buffer_id, off, bind_size};
+    };
+
+    // 1. Fast path: active slab has room.
+    if (!slabs_.empty() && active_slab_ < slabs_.size()) {
+        const Slab& cur = slabs_[active_slab_];
+        if (cur.cursor + stride <= cur.capacity) {
+            return commit_from_slab(active_slab_);
+        }
+    }
+
+    // 2. Scan existing slabs for one with remaining space (preferring empty/recycled slabs).
+    for (size_t offset = 1; offset <= slabs_.size(); ++offset) {
+        const size_t idx = (active_slab_ + offset) % slabs_.size();
+        if (slabs_[idx].cursor + stride <= slabs_[idx].capacity) {
+            return commit_from_slab(idx);
+        }
+    }
+
+    // 3. Allocate a new slab if under both slab-count and total-byte caps.
+    const uint64_t desired_cap = choose_slab_capacity(stride);
+    if (slabs_.size() < config_.max_slabs && total_bytes_ + stride <= config_.max_total_bytes) {
+        const uint64_t room = config_.max_total_bytes - total_bytes_;
+        const uint64_t cap = std::max(stride, std::min(desired_cap, align_up_u64(room, kSliceAlignBytes)));
+        if (cap <= room) {
+            const uint32_t id = alloc_id ? alloc_id() : 0u;
+            if (id == 0u) {
+                return {};
+            }
+            if (emit_create) {
+                emit_create(id, cap);
+            }
+            Slab slab{};
+            slab.buffer_id = id;
+            slab.capacity = cap;
+            slab.cursor = 0;
+            slab.last_use_tick = 0;
+            slabs_.push_back(slab);
+            total_bytes_ += cap;
+            ++buffers_created_;
+            return commit_from_slab(slabs_.size() - 1u);
+        }
+    }
+
+    // 4. Pool is at capacity: wrap to the oldest slab large enough to hold `stride`.
+    size_t wrap_idx = SIZE_MAX;
+    for (size_t i = 0; i < slabs_.size(); ++i) {
+        if (slabs_[i].capacity >= stride &&
+            (wrap_idx == SIZE_MAX || slabs_[i].last_use_tick < slabs_[wrap_idx].last_use_tick)) {
+            wrap_idx = i;
+        }
+    }
+    if (wrap_idx != SIZE_MAX) {
+        slabs_[wrap_idx].cursor = 0;
+        ++pool_wraps_;
+        if (out_wrapped != nullptr) {
+            *out_wrapped = true;
+        }
+        return commit_from_slab(wrap_idx);
+    }
+
+    // 5. No existing slab is large enough (a single dispatch grew past initial_slab_bytes):
+    // retire oldest slabs until there is room within max_total_bytes and create one larger slab.
+    while (!slabs_.empty() &&
+           (slabs_.size() >= config_.max_slabs || total_bytes_ + desired_cap > config_.max_total_bytes)) {
+        const size_t victim = find_oldest_slab_index();
+        if (retired_buffers != nullptr) {
+            retired_buffers->push_back(slabs_[victim].buffer_id);
+        }
+        total_bytes_ -= slabs_[victim].capacity;
+        slabs_.erase(slabs_.begin() + static_cast<ptrdiff_t>(victim));
+        ++buffers_retired_;
+        if (active_slab_ >= slabs_.size()) {
+            active_slab_ = 0;
+        }
+    }
+    const uint64_t final_cap = std::min(desired_cap, config_.max_total_bytes - total_bytes_);
+    if (final_cap < stride) {
+        return {};
+    }
+    const uint32_t id = alloc_id ? alloc_id() : 0u;
+    if (id == 0u) {
+        return {};
+    }
+    if (emit_create) {
+        emit_create(id, final_cap);
+    }
+    Slab slab{};
+    slab.buffer_id = id;
+    slab.capacity = final_cap;
+    slab.cursor = 0;
+    slab.last_use_tick = 0;
+    slabs_.push_back(slab);
+    total_bytes_ += final_cap;
+    ++buffers_created_;
+    ++pool_wraps_;
+    if (out_wrapped != nullptr) {
+        *out_wrapped = true;
+    }
+    return commit_from_slab(slabs_.size() - 1u);
+}
+
+void MegaBufferPool::begin_frame(const std::unordered_set<uint32_t>* pinned_buffers) noexcept {
+    bool any_reset = false;
+    for (Slab& slab : slabs_) {
+        if (pinned_buffers != nullptr && pinned_buffers->count(slab.buffer_id) != 0) {
+            continue;
+        }
+        if (slab.cursor != 0) {
+            slab.cursor = 0;
+            any_reset = true;
+        }
+    }
+    if (any_reset) {
+        ++frame_resets_;
+    }
+}
+
+void MegaBufferPool::release_all(std::vector<uint32_t>* retired_buffers) {
+    for (const Slab& slab : slabs_) {
+        if (retired_buffers != nullptr && slab.buffer_id != 0u) {
+            retired_buffers->push_back(slab.buffer_id);
+        }
+        ++buffers_retired_;
+    }
+    slabs_.clear();
+    active_slab_ = 0;
+    total_bytes_ = 0;
+}
+
+PoolStats MegaBufferPool::stats() const noexcept {
+    PoolStats s{};
+    s.buffers_created = buffers_created_;
+    s.buffers_retired = buffers_retired_;
+    s.slices_allocated = slices_allocated_;
+    s.pool_wraps = pool_wraps_;
+    s.frame_resets = frame_resets_;
+    s.live_slabs = slabs_.size();
+    s.live_bytes = total_bytes_;
+    return s;
+}
+
+const char* copy_shader_wgsl() noexcept {
+    return R"(struct RoPackCopyParams {
+    src_word_offset: u32,
+    dst_word_offset: u32,
+    word_count: u32,
+    stride: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: RoPackCopyParams;
+@group(0) @binding(1) var<storage, read> src: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<u32>;
+
+@compute @workgroup_size(64)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let src_len = arrayLength(&src);
+    let dst_len = arrayLength(&dst);
+    let stride = max(params.stride, 64u);
+    var i = gid.x;
+    loop {
+        if (i >= params.word_count) {
+            break;
+        }
+        let s = params.src_word_offset + i;
+        let d = params.dst_word_offset + i;
+        if (d < dst_len) {
+            dst[d] = select(0u, src[s], s < src_len);
+        }
+        i = i + stride;
+    }
+}
+)";
+}
+
+uint32_t copy_dispatch_workgroups(uint32_t word_count) noexcept {
+    if (word_count == 0u) {
+        return 0u;
+    }
+    const uint32_t groups = (word_count + (kCopyWorkgroupSize - 1u)) / kCopyWorkgroupSize;
+    return std::min(groups, kMaxWorkgroupsPerDim);
+}
+
+void populate_slice_offsets(PackPlan* plan, const Slice& slice) noexcept {
+    if (plan == nullptr) {
+        return;
+    }
+    for (CopyOp& op : plan->copies) {
+        op.dst_buffer_id = slice.buffer_id;
+        op.dst_byte_offset = slice.byte_offset + static_cast<uint64_t>(op.word_offset) * 4ull;
+    }
+}
+
+void emit_header_write(CommandEncoder& encoder, const Slice& slice, const PackPlan& plan) {
+    if (!slice.valid() || slice.byte_offset > uint64_t{UINT32_MAX}) {
+        return;
+    }
+    const uint32_t dst_off = static_cast<uint32_t>(slice.byte_offset);
+    if (plan.header_words.empty()) {
+        static constexpr uint32_t kZeroHeader[4] = {0u, 0u, 0u, 0u};
+        encoder.write_buffer(slice.buffer_id, dst_off, kZeroHeader, sizeof(kZeroHeader));
+        return;
+    }
+    const uint32_t header_bytes = static_cast<uint32_t>(plan.header_words.size() * sizeof(uint32_t));
+    encoder.write_buffer(slice.buffer_id, dst_off, plan.header_words.data(), header_bytes);
+}
+
+void emit_copy_dispatch(CommandEncoder& encoder,
+                        uint32_t copy_pipeline_id,
+                        uint32_t copy_bind_group_id,
+                        uint32_t params_ring_id,
+                        uint32_t params_ring_offset,
+                        const CopyOp& op) {
+    if (op.word_len == 0u || copy_pipeline_id == 0u || copy_bind_group_id == 0u || params_ring_id == 0u) {
+        return;
+    }
+    const uint32_t groups = copy_dispatch_workgroups(op.word_len);
+    CopyPassParams params{};
+    params.src_word_offset = static_cast<uint32_t>(op.src_byte_offset / 4ull);
+    params.dst_word_offset = static_cast<uint32_t>(op.dst_byte_offset / 4ull);
+    params.word_count = op.word_len;
+    params.stride = groups * kCopyWorkgroupSize;
+    encoder.write_buffer(params_ring_id, params_ring_offset, &params, sizeof(params));
+    encoder.set_compute_pipeline(copy_pipeline_id);
+    const GpuSetBindGroup2Payload set{0u, copy_bind_group_id, 1u, 0u};
+    encoder.emit_pod_with_tail(GpuOpcode::SetBindGroup2, set, &params_ring_offset, sizeof(params_ring_offset));
+    encoder.dispatch_compute(groups, 1u, 1u);
+}
+
+}  // namespace playgta6::gpu::ro_pack

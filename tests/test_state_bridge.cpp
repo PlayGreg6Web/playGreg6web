@@ -26,6 +26,7 @@
 #include "gpu/pipeline_prewarm.h"
 #include "gpu/prewarm_pipeline_desc.h"
 #include "gpu/pso_cache.h"
+#include "gpu/ro_pack_bridge.h"
 #include "gpu/xbox_embedded_native.h"
 #include "wasm_boot.h"
 #include "gpu/state_bridge.h"
@@ -9212,7 +9213,548 @@ void test_lazy_mesh_pipeline_state_and_plan_sharing() {
 }
 
 
+void test_ro_pack_plan_alignment_and_pool() {
+    namespace ro = playgta6::gpu::ro_pack;
+
+    // 1. Header/data 16-byte alignment & OOB/unbound zero-len entries.
+    CHECK(ro::data_start_word_for_entries(0) == 0u);
+    CHECK(ro::data_start_word_for_entries(1) == 4u);
+    CHECK(ro::data_start_word_for_entries(2) == 4u);
+    CHECK(ro::data_start_word_for_entries(3) == 8u);
+    CHECK(ro::data_start_word_for_entries(5) == 12u);
+
+    ro::PackPlan plan;
+    const std::vector<ro::ResolvedEntry> entries = {
+        {101u, 16u, 12u},    // slot 0: 3 words -> word_offset=12, word_len=3, next cursor=(12+3+3)&~3=16
+        {0u, 0u, 256u},      // slot 1: unbound buffer_id==0 -> (0, 0)
+        {102u, 64u, 0u},     // slot 2: zero-sized -> (0, 0)
+        {103u, 0u, 3u},      // slot 3: sub-word (<4 bytes) -> (0, 0)
+        {104u, 20u, 35u},    // slot 4: 35 bytes -> aligned down to 8 words, word_offset=16, next cursor=24
+    };
+    ro::build_pack_plan(entries, &plan);
+    CHECK(plan.entry_count == 5u);
+    CHECK(plan.data_start_word == 12u);
+    CHECK(plan.non_zero_entries == 2u);
+    CHECK(plan.zero_entries == 3u);
+    CHECK(plan.header_words.size() == 10u);
+    // Slot 0
+    CHECK(plan.header_words[0] == 12u && plan.header_words[1] == 3u);
+    // Slots 1..3: unbound / zero / sub-word
+    CHECK(plan.header_words[2] == 0u && plan.header_words[3] == 0u);
+    CHECK(plan.header_words[4] == 0u && plan.header_words[5] == 0u);
+    CHECK(plan.header_words[6] == 0u && plan.header_words[7] == 0u);
+    // Slot 4
+    CHECK(plan.header_words[8] == 16u && plan.header_words[9] == 8u);
+    CHECK(plan.total_words == 24u && plan.total_bytes == 96u);
+    CHECK(plan.copies.size() == 2u);
+    CHECK(plan.copies[0].entry_index == 0u && plan.copies[0].src_buffer_id == 101u &&
+          plan.copies[0].src_byte_offset == 16u && plan.copies[0].word_offset == 12u && plan.copies[0].word_len == 3u);
+    CHECK(plan.copies[1].entry_index == 4u && plan.copies[1].src_buffer_id == 104u &&
+          plan.copies[1].src_byte_offset == 20u && plan.copies[1].word_offset == 16u && plan.copies[1].word_len == 8u);
+
+    // Clamping to max_entry_bytes.
+    const std::vector<ro::ResolvedEntry> big = {{200u, 0u, 4096u}};
+    ro::build_pack_plan(big, &plan, /*max_entry_bytes=*/64u);
+    CHECK(plan.header_words[0] == 4u && plan.header_words[1] == 16u);
+    CHECK(plan.copies.size() == 1u && plan.copies[0].word_len == 16u);
+
+    // Empty stage (N=0) still reserves >= 16 bytes for a valid storage slice.
+    ro::build_pack_plan({}, &plan);
+    CHECK(plan.entry_count == 0u && plan.copies.empty() && plan.total_bytes == 16u);
+
+    // 2. Bounded MegaBufferPool: 256-byte slice alignment, strict cap, wrap, frame reset, and release.
+    ro::PoolConfig cfg{};
+    cfg.initial_slab_bytes = 1024;
+    cfg.max_slab_bytes = 2048;
+    cfg.max_slabs = 2;
+    cfg.max_total_bytes = 3072;
+    ro::MegaBufferPool pool(cfg);
+    uint32_t next_id = 500;
+    uint32_t created_count = 0;
+    std::vector<uint32_t> retired;
+    auto alloc = [&]() { return next_id++; };
+    auto emit = [&](uint32_t, uint64_t) { ++created_count; };
+
+    // 4 slices of 256 bytes fit in slab 0 (1024 bytes) with 0 wraps and 1 CreateBuffer.
+    for (int i = 0; i < 4; ++i) {
+        bool wrapped = false;
+        const ro::Slice s = pool.allocate_slice(64u, alloc, emit, &retired, &wrapped);
+        CHECK(s.valid() && !wrapped && s.byte_offset == static_cast<uint64_t>(i) * 256u);
+    }
+    CHECK(created_count == 1u);
+    CHECK(pool.stats().live_slabs == 1u && pool.stats().live_bytes == 1024u);
+
+    // Next 4 slices allocate slab 1 (still within max_slabs=2, max_total_bytes=3072).
+    for (int i = 0; i < 4; ++i) {
+        bool wrapped = false;
+        const ro::Slice s = pool.allocate_slice(64u, alloc, emit, &retired, &wrapped);
+        CHECK(s.valid() && !wrapped);
+    }
+    CHECK(created_count == 2u);
+    CHECK(pool.stats().live_slabs == 2u && pool.stats().live_bytes == 2048u);
+
+    // 9th slice wraps onto oldest slab (0) instead of creating an unbounded 3rd buffer.
+    bool wrapped = false;
+    const ro::Slice s_wrap = pool.allocate_slice(64u, alloc, emit, &retired, &wrapped);
+    CHECK(s_wrap.valid() && wrapped && s_wrap.byte_offset == 0u);
+    CHECK(created_count == 2u && pool.stats().live_slabs == 2u && pool.stats().pool_wraps == 1u);
+
+    // Frame reset reuses existing slabs with pinned guard respected.
+    const std::unordered_set<uint32_t> pinned = {s_wrap.buffer_id};
+    pool.begin_frame(&pinned);
+    pool.begin_frame(nullptr);
+    CHECK(pool.stats().frame_resets >= 1u);
+
+    // Clean release retires all pooled buffers.
+    retired.clear();
+    pool.release_all(&retired);
+    CHECK(retired.size() == 2u && pool.stats().live_slabs == 0u && pool.stats().live_bytes == 0u);
+}
+
+void test_ro_pack_compute_and_rt_arena_bgl_and_packets() {
+    using O = GpuOpcode;
+    namespace ro = playgta6::gpu::ro_pack;
+
+    d3d::DescriptorHeapRegistry heaps;
+    d3d::ResourceStateRegistry states;
+    bridge::BridgeOptions opts = counting_options(30000);
+    opts.rt_enabled = true;
+    opts.rt_arenas = 2;
+    opts.rt_pages_per_arena = 4;
+    opts.rt_page_reader = [](uint64_t, void* dst, size_t n) {
+        std::memset(dst, 0, n);
+        return true;
+    };
+    opts.ro_pack_pool.initial_slab_bytes = 4096;
+    opts.ro_pack_pool.max_slab_bytes = 8192;
+    opts.ro_pack_pool.max_slabs = 2;
+    opts.ro_pack_pool.max_total_bytes = 16384;
+    bridge::StateBridgeDevice device(heaps, opts, &states);
+
+    d3d::DescriptorHeap* srv_heap = make_heap(heaps, d3d::DescriptorHeapType::CbvSrvUav, 8, true);
+    // Root signature: [0] table {CBV b0, SRV t0}, [1] 4 root constants b1, [2] root CBV b2.
+    d3d::RootSignatureDesc rsd{};
+    d3d::RootParameterDesc tbl{};
+    tbl.parameter_type = d3d::RootParameterType::DescriptorTable;
+    d3d::DescriptorRangeDesc r_cbv{};
+    r_cbv.range_type = d3d::DescriptorRangeType::Cbv;
+    r_cbv.base_shader_register = 0;
+    d3d::DescriptorRangeDesc r_srv{};
+    r_srv.range_type = d3d::DescriptorRangeType::Srv;
+    r_srv.base_shader_register = 0;
+    tbl.ranges = {r_cbv, r_srv};
+    d3d::RootParameterDesc rc{};
+    rc.parameter_type = d3d::RootParameterType::Constants32Bit;
+    rc.shader_register = 1;
+    rc.num_32bit_values = 4;
+    d3d::RootParameterDesc rcbv{};
+    rcbv.parameter_type = d3d::RootParameterType::Cbv;
+    rcbv.shader_register = 2;
+    rsd.parameters = {tbl, rc, rcbv};
+    d3d::RootSignature sig;
+    CHECK(d3d::RootSignature::build(rsd, &sig).ok());
+
+    constexpr uint32_t kBufCbv = 401;
+    constexpr uint32_t kBufSrv = 402;
+    constexpr uint32_t kBufRoot = 403;
+    constexpr uint32_t kBufIndirect = 404;
+    device.register_buffer(kBufCbv, 0x100000ull, 512u);
+    device.register_buffer(kBufSrv, 0x200000ull, 128u);
+    device.register_buffer(kBufRoot, 0x300000ull, 512u);
+    device.register_buffer(kBufIndirect, 0x400000ull, 64u);
+
+    // Slot 0: CBV b0 (offset +256 inside kBufCbv, size 256 -> 64 words)
+    d3d::ConstantBufferViewDesc cbv_desc{0x100100ull, 256u};
+    CHECK(heaps.create_constant_buffer_view(&cbv_desc, srv_heap->cpu_handle(0)) == d3d::Status::Ok);
+    // Slot 1: SRV t0 (buffer kBufSrv, 8 u32 elements from element 4 -> byte offset 16, size 32 -> 8 words)
+    d3d::ViewDesc srv_desc{};
+    srv_desc.dimension = d3d::ViewDimension::Buffer;
+    srv_desc.flags = d3d::BufferViewFlags::Raw;
+    srv_desc.first_element = 4;
+    srv_desc.num_elements = 8;
+    CHECK(heaps.create_shader_resource_view(kBufSrv, &srv_desc, srv_heap->cpu_handle(1)) == d3d::Status::Ok);
+
+    // Build ro_pack entries: [0] table CBV, [1] table SRV, [2] root constants, [3] root CBV, [4] unresolved/null.
+    auto make_ro_pack_entries = [](uint32_t vis) {
+        std::vector<bridge::LayoutBinding> out(5);
+        out[0].entry = layout_entry(0, vis, GpuBindingLayoutType::Buffer,
+                                    static_cast<uint8_t>(GpuBufferBindingType::Uniform));
+        out[0].entry.min_binding_size = 64;
+        out[0].join = join(0, d3d::DescriptorRangeType::Cbv, 0);
+
+        out[1].entry = layout_entry(1, vis, GpuBindingLayoutType::Buffer,
+                                    static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage));
+        out[1].join = join(1, d3d::DescriptorRangeType::Srv, 0);
+
+        out[2].entry = layout_entry(2, vis, GpuBindingLayoutType::Buffer,
+                                    static_cast<uint8_t>(GpuBufferBindingType::Uniform));
+        out[2].join = join(2, d3d::DescriptorRangeType::Cbv, 1, /*root_constants=*/true);
+
+        out[3].entry = layout_entry(3, vis, GpuBindingLayoutType::Buffer,
+                                    static_cast<uint8_t>(GpuBufferBindingType::Uniform));
+        out[3].entry.min_binding_size = 128;
+        out[3].join = join(3, d3d::DescriptorRangeType::Cbv, 2);
+
+        out[4].entry = layout_entry(4, vis, GpuBindingLayoutType::Buffer,
+                                    static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage));
+        out[4].join = join(4, d3d::DescriptorRangeType::Srv, d3d::kNoIndex);
+        out[4].join.register_space = d3d::kNoIndex;
+        return out;
+    };
+
+    // --- Case A: Compute PSO with ro_pack ONLY ---
+    constexpr uint64_t kCsOnly = 0x5501ull;
+    device.register_shader_module(kCsOnly, 701);
+    bridge::PipelineLayoutDesc pl_only{};
+    pl_only.groups.resize(1);
+    pl_only.ro_pack = true;
+    pl_only.ro_pack_visibility = GpuShaderStageBits::Compute;
+    pl_only.ro_pack_entries = make_ro_pack_entries(GpuShaderStageBits::Compute);
+    device.register_pipeline_layout(kCsOnly, 0, pl_only);
+
+    pso::D3D12ComputePsoDesc cdesc{};
+    cdesc.cs = kCsOnly;
+    auto cs_only = device.create_compute_pipeline_state(cdesc, &sig);
+    CHECK(cs_only != nullptr && cs_only->diagnostics() == 0);
+
+    gpu::CommandEncoder enc;
+    bridge::CommandListBridge list(device, enc);
+    d3d::DescriptorHeap* bound_heaps[] = {srv_heap};
+    CHECK(list.SetDescriptorHeaps(1, bound_heaps) == d3d::Status::Ok);
+    CHECK(list.SetComputeRootSignature(&sig) == d3d::Status::Ok);
+    CHECK(list.SetComputeRootDescriptorTable(0, srv_heap->gpu_handle(0)) == d3d::Status::Ok);
+    const uint32_t rc_vals[4] = {11u, 22u, 33u, 44u};
+    CHECK(list.SetComputeRoot32BitConstants(1, 4, rc_vals, 0) == d3d::Status::Ok);
+    CHECK(list.SetComputeRootConstantBufferView(2, 0x300000ull) == d3d::Status::Ok);
+    list.SetComputePipelineState(cs_only.get());
+    list.Dispatch(4, 1, 1);
+
+    CHECK(list.stats().dispatches == 1u);
+    CHECK(list.stats().ro_pack_dispatches == 1u);
+    CHECK(list.stats().ro_pack_copies == 4u);
+    CHECK(list.stats().ro_pack_zero_entries == 1u);
+
+    {
+        const std::vector<Packet> pkts = decode(enc);
+        // Verify zero unknown/new opcodes.
+        for (const Packet& pkt : pkts) {
+            CHECK(static_cast<uint16_t>(pkt.opcode) <= static_cast<uint16_t>(O::ReadbackTexture));
+        }
+        // Find the pipeline layout -> group 3 BGL must have 1 entry: binding 5, ReadOnlyStorage, Compute.
+        uint32_t g3_bgl_id = 0;
+        for (const Packet& pkt : pkts) {
+            if (pkt.opcode == O::CreatePipelineLayout) {
+                const auto plp = pod<GpuCreatePipelineLayoutPayload>(pkt);
+                if (plp.bind_group_layout_count == 4u) {
+                    g3_bgl_id = pod<uint32_t>(pkt, sizeof(plp) + 3u * sizeof(uint32_t));
+                }
+            }
+        }
+        CHECK(g3_bgl_id != 0u);
+        bool found_g3_bgl = false;
+        for (const Packet& pkt : pkts) {
+            if (pkt.opcode == O::CreateBindGroupLayout) {
+                const auto bgl = pod<GpuCreateBindGroupLayoutPayload>(pkt);
+                if (bgl.id == g3_bgl_id) {
+                    found_g3_bgl = true;
+                    CHECK(bgl.entry_count == 1u);
+                    const auto e = pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl));
+                    CHECK(e.binding == ro::kBindBuffer);
+                    CHECK(e.visibility == GpuShaderStageBits::Compute);
+                    CHECK(e.type == static_cast<uint8_t>(GpuBindingLayoutType::Buffer));
+                    CHECK(e.binding_type == static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage));
+                }
+            }
+        }
+        CHECK(found_g3_bgl);
+
+        // Find the consumer dispatch (4, 1, 1) and verify header WriteBuffer + 4 copy dispatches precede it,
+        // and SetBindGroup2(group=3) precedes it.
+        size_t consumer_dispatch = pkts.size();
+        uint32_t copy_dispatches = 0;
+        bool saw_header_write = false;
+        uint32_t bound_g3_bg = 0;
+        for (size_t i = 0; i < pkts.size(); ++i) {
+            if (pkts[i].opcode == O::DispatchCompute) {
+                const auto d = pod<GpuDispatchComputePayload>(pkts[i]);
+                if (d.workgroup_x == 4u && d.workgroup_y == 1u && d.workgroup_z == 1u) {
+                    consumer_dispatch = i;
+                    break;
+                }
+                ++copy_dispatches;
+            } else if (pkts[i].opcode == O::WriteBuffer) {
+                const auto w = pod<GpuWriteBufferPayload>(pkts[i]);
+                if (w.data_len == 40u && w.dst_offset == 0u) {
+                    // 5 entries * 2 u32 words = 40 bytes.
+                    saw_header_write = true;
+                    std::array<uint32_t, 10> hdr{};
+                    std::memcpy(hdr.data(), pkts[i].payload.data() + sizeof(w), sizeof(hdr));
+                    // data_start_word = (10 + 3) & ~3 = 12.
+                    CHECK(hdr[0] == 12u && hdr[1] == 64u);   // slot 0: CBV 256B = 64w
+                    CHECK(hdr[2] == 76u && hdr[3] == 8u);    // slot 1: SRV 32B = 8w
+                    CHECK(hdr[4] == 84u && hdr[5] == 64u);   // slot 2: root constants 256B = 64w
+                    CHECK(hdr[6] == 148u && hdr[7] == 128u);  // slot 3: root CBV full 512B = 128w
+                    CHECK(hdr[8] == 0u && hdr[9] == 0u);     // slot 4: unresolved -> (0, 0)
+                    for (int k = 0; k < 4; ++k) {
+                        CHECK((hdr[static_cast<size_t>(k) * 2u] % 4u) == 0u);  // 16-byte aligned!
+                    }
+                }
+            } else if (pkts[i].opcode == O::SetBindGroup2) {
+                const auto s = pod<GpuSetBindGroup2Payload>(pkts[i]);
+                if (s.group_index == ro::kBindGroup) {
+                    bound_g3_bg = s.bind_group_id;
+                }
+            }
+        }
+        CHECK(consumer_dispatch < pkts.size());
+        CHECK(saw_header_write);
+        CHECK(copy_dispatches == 4u);
+        CHECK(bound_g3_bg != 0u);
+    }
+
+    // --- Case B: Compute PSO with rt_arena + ro_pack TOGETHER ---
+    constexpr uint64_t kCsBoth = 0x5502ull;
+    device.register_shader_module(kCsBoth, 702);
+    bridge::PipelineLayoutDesc pl_both{};
+    pl_both.groups.resize(1);
+    pl_both.rt_arena = true;
+    pl_both.ro_pack = true;
+    pl_both.ro_pack_visibility = GpuShaderStageBits::Compute;
+    pl_both.ro_pack_entries = make_ro_pack_entries(GpuShaderStageBits::Compute);
+    device.register_pipeline_layout(kCsBoth, 0, pl_both);
+
+    pso::D3D12ComputePsoDesc cdesc_both{};
+    cdesc_both.cs = kCsBoth;
+    auto cs_both = device.create_compute_pipeline_state(cdesc_both, &sig);
+    CHECK(cs_both != nullptr && cs_both->diagnostics() == 0);
+
+    const size_t mark_both = enc.size();
+    list.SetComputePipelineState(cs_both.get());
+    list.RtRequireRange(0x1000, 64);
+    list.Dispatch(2, 1, 1);
+    CHECK(list.stats().rt_dispatches == 1u);
+    CHECK(list.stats().ro_pack_dispatches == 2u);
+
+    {
+        const std::vector<Packet> pkts = decode(enc, mark_both);
+        uint32_t g3_bgl_id = 0;
+        for (const Packet& pkt : pkts) {
+            if (pkt.opcode == O::CreatePipelineLayout) {
+                const auto plp = pod<GpuCreatePipelineLayoutPayload>(pkt);
+                if (plp.bind_group_layout_count == 4u) {
+                    g3_bgl_id = pod<uint32_t>(pkt, sizeof(plp) + 3u * sizeof(uint32_t));
+                }
+            }
+        }
+        CHECK(g3_bgl_id != 0u);
+        bool found_combined_bgl = false;
+        bool found_combined_bg = false;
+        for (const Packet& pkt : pkts) {
+            if (pkt.opcode == O::CreateBindGroupLayout) {
+                const auto bgl = pod<GpuCreateBindGroupLayoutPayload>(pkt);
+                if (bgl.id == g3_bgl_id) {
+                    found_combined_bgl = true;
+                    // 1 ro_pack binding (5) + 6 rt_arena bindings (16..21) = 7 entries!
+                    CHECK(bgl.entry_count == 7u);
+                    const auto e0 = pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl));
+                    CHECK(e0.binding == ro::kBindBuffer);
+                    CHECK(e0.binding_type == static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage));
+                    for (uint32_t i = 0; i < 6u; ++i) {
+                        const auto er = pod<GpuBindGroupLayoutEntry>(
+                            pkt, sizeof(bgl) + (i + 1u) * sizeof(GpuBindGroupLayoutEntry));
+                        CHECK(er.binding == gpu::rt_arena::kBindArena0 + i);
+                    }
+                }
+            } else if (pkt.opcode == O::CreateBindGroup2) {
+                const auto bg = pod<GpuCreateBindGroup2Payload>(pkt);
+                if (bg.layout_id == g3_bgl_id) {
+                    found_combined_bg = true;
+                    CHECK(bg.entry_count == 7u);
+                    const auto e0 = pod<GpuBindGroupEntry2>(pkt, sizeof(bg));
+                    CHECK(e0.binding == ro::kBindBuffer && e0.resource_id != 0u && (e0.offset % 256u) == 0u);
+                    for (uint32_t i = 0; i < 6u; ++i) {
+                        const auto er = pod<GpuBindGroupEntry2>(pkt, sizeof(bg) + (i + 1u) * sizeof(GpuBindGroupEntry2));
+                        CHECK(er.binding == gpu::rt_arena::kBindArena0 + i);
+                    }
+                }
+            }
+        }
+        CHECK(found_combined_bgl);
+        CHECK(found_combined_bg);
+    }
+
+    // --- Case C: DispatchIndirect with ro_pack ---
+    const size_t mark_ind = enc.size();
+    list.SetComputePipelineState(cs_only.get());
+    bridge::IndirectExecution ie{};
+    ie.kind = bridge::IndirectKind::Dispatch;
+    ie.max_count = 1;
+    ie.stride = 12;
+    ie.args_buffer = kBufIndirect;
+    CHECK(list.ExecuteIndirect(ie));
+    CHECK(list.stats().ro_pack_dispatches == 3u);
+    {
+        const std::vector<Packet> pkts = decode(enc, mark_ind);
+        const size_t ind_pos = find_op(pkts, O::DispatchIndirect);
+        CHECK(ind_pos < pkts.size());
+        bool saw_g3_set = false;
+        for (size_t i = 0; i < ind_pos; ++i) {
+            if (pkts[i].opcode == O::SetBindGroup2 &&
+                pod<GpuSetBindGroup2Payload>(pkts[i]).group_index == ro::kBindGroup) {
+                saw_g3_set = true;
+            }
+        }
+        CHECK(saw_g3_set);
+    }
+
+    // --- Case D: OOB offset in root CBV -> zero-len entry (no copy emitted for that slot) ---
+    CHECK(list.SetComputeRootConstantBufferView(2, 0x300200ull) == d3d::Status::Ok);  // >= buffer end (0x300000+512)
+    const uint64_t copies_before_oob = list.stats().ro_pack_copies;
+    const uint64_t zeros_before_oob = list.stats().ro_pack_zero_entries;
+    list.Dispatch(1, 1, 1);
+    // Slot 3 is now OOB -> 3 copies instead of 4, 2 zero entries instead of 1.
+    CHECK(list.stats().ro_pack_copies - copies_before_oob == 3u);
+    CHECK(list.stats().ro_pack_zero_entries - zeros_before_oob == 2u);
+
+    // --- Case E: Bounded pooling across many dispatches and Present() frame resets ---
+    for (int i = 0; i < 30; ++i) {
+        list.Dispatch(1, 1, 1);
+    }
+    const ro::PoolStats ps_mid = device.ro_pack_pool_stats();
+    CHECK(ps_mid.live_slabs <= 2u && ps_mid.live_bytes <= 16384u);
+    CHECK(ps_mid.pool_wraps >= 1u);
+    list.Close();
+    device.present(enc);
+    CHECK(device.ro_pack_pool_stats().frame_resets >= 1u);
+}
+
+void test_ro_pack_graphics_pass_split_and_indirect_draw() {
+    using O = GpuOpcode;
+    namespace ro = playgta6::gpu::ro_pack;
+
+    Scene scene(40000);
+    constexpr uint32_t kBufUbo = 501;
+    constexpr uint32_t kBufIb = 502;
+    constexpr uint32_t kBufInd = 503;
+    scene.device.register_buffer(kBufUbo, 0x500000ull, 256u);
+    scene.device.register_buffer(kBufIb, 0x600000ull, 128u);
+    scene.device.register_buffer(kBufInd, 0x700000ull, 64u);
+
+    // Create a second graphics PSO with ro_pack on Vertex | Fragment using root constants (param 1).
+    constexpr uint64_t kVsRo = 0xAA01ull;
+    constexpr uint64_t kPsRo = 0xBB02ull;
+    scene.device.register_shader_module(kVsRo, 801);
+    scene.device.register_shader_module(kPsRo, 802);
+
+    bridge::PipelineLayoutDesc pl{};
+    pl.groups.resize(1);
+    pl.ro_pack = true;
+    pl.ro_pack_visibility = GpuShaderStageBits::Vertex | GpuShaderStageBits::Fragment;
+    bridge::LayoutBinding e0{};
+    e0.entry = layout_entry(0, pl.ro_pack_visibility, GpuBindingLayoutType::Buffer,
+                            static_cast<uint8_t>(GpuBufferBindingType::Uniform));
+    e0.join = join(0, d3d::DescriptorRangeType::Cbv, 0, /*root_constants=*/true);
+    bridge::LayoutBinding e1{};
+    e1.entry = layout_entry(1, pl.ro_pack_visibility, GpuBindingLayoutType::Buffer,
+                            static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage));
+    e1.join = join(1, d3d::DescriptorRangeType::Srv, d3d::kNoIndex);
+    e1.join.register_space = d3d::kNoIndex;
+    pl.ro_pack_entries = {e0, e1};
+    scene.device.register_pipeline_layout(kVsRo, kPsRo, pl);
+
+    pso::D3D12GraphicsPsoDesc gdesc{};
+    gdesc.vs = kVsRo;
+    gdesc.ps = kPsRo;
+    gdesc.NumRenderTargets = 1;
+    gdesc.RTVFormats[0] = pso::DxgiFormat::B8G8R8A8_UNORM;
+    auto ro_pso = scene.device.create_graphics_pipeline_state(gdesc, &scene.root_signature);
+    CHECK(ro_pso != nullptr && ro_pso->diagnostics() == 0);
+
+    gpu::CommandEncoder enc;
+    bridge::CommandListBridge list(scene.device, enc);
+    scene.bind_root(list);
+    const d3d::CpuDescriptorHandle rtv = scene.rtv(0);
+    list.OMSetRenderTargets(1, &rtv, false, nullptr);
+    list.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
+
+    // Draw 1: plain graphics PSO opens a render pass.
+    list.SetPipelineState(scene.pso.get());
+    list.DrawInstanced(3, 1, 0, 0);
+
+    // Draw 2: switch to ro_pack graphics PSO while the render pass is open!
+    // Must end the open render pass BEFORE emitting ro_pack compute copy dispatches, then reopen
+    // the render pass (LoadOp::Load) and bind @group(3) before Draw!
+    list.SetPipelineState(ro_pso.get());
+    list.DrawInstanced(3, 1, 0, 0);
+
+    // Draw 3: DrawIndexedInstanced with ro_pack.
+    gpu::d3d12_xs::D3D12IndexBufferView ibv{};
+    ibv.buffer_id = kBufIb;
+    ibv.offset = 0u;
+    ibv.size_in_bytes = 128u;
+    ibv.format = GpuIndexFormat::Uint16;
+    list.IASetIndexBuffer(&ibv);
+    list.DrawIndexedInstanced(3, 1, 0, 0, 0);
+
+    // Draw 4 & 5: ExecuteIndirect Draw & DrawIndexed with ro_pack.
+    bridge::IndirectExecution ie_draw{};
+    ie_draw.kind = bridge::IndirectKind::Draw;
+    ie_draw.max_count = 1;
+    ie_draw.stride = 16;
+    ie_draw.args_buffer = kBufInd;
+    CHECK(list.ExecuteIndirect(ie_draw));
+
+    bridge::IndirectExecution ie_idx{};
+    ie_idx.kind = bridge::IndirectKind::DrawIndexed;
+    ie_idx.max_count = 1;
+    ie_idx.stride = 20;
+    ie_idx.args_buffer = kBufInd;
+    CHECK(list.ExecuteIndirect(ie_idx));
+
+    list.Close();
+
+    CHECK(list.stats().ro_pack_dispatches == 4u);
+    CHECK(list.stats().ro_pack_copies == 4u);
+    CHECK(list.stats().ro_pack_zero_entries == 4u);
+
+    // Verify the strict WebGPU pass-scoping invariant across the ENTIRE stream:
+    // NO SetComputePipeline / DispatchCompute ever occurs inside an open render pass!
+    const std::vector<Packet> pkts = decode(enc);
+    bool in_render_pass = false;
+    uint32_t g3_binds_in_render_pass = 0;
+    uint32_t reopened_load_passes = 0;
+    uint32_t render_pass_count = 0;
+    for (const Packet& pkt : pkts) {
+        if (pkt.opcode == O::BeginRenderPass) {
+            CHECK(!in_render_pass);
+            in_render_pass = true;
+            ++render_pass_count;
+            const auto rp = pod<GpuBeginRenderPassPayload>(pkt);
+            if (render_pass_count > 1u && rp.color_count > 0 &&
+                rp.color[0].load_op == static_cast<uint8_t>(GpuLoadOp::Load)) {
+                ++reopened_load_passes;
+            }
+        } else if (pkt.opcode == O::EndRenderPass) {
+            CHECK(in_render_pass);
+            in_render_pass = false;
+        } else if (pkt.opcode == O::SetComputePipeline || pkt.opcode == O::DispatchCompute) {
+            CHECK(!in_render_pass);  // CRITICAL WebGPU rule!
+        } else if (pkt.opcode == O::SetBindGroup2) {
+            const auto s = pod<GpuSetBindGroup2Payload>(pkt);
+            if (in_render_pass && s.group_index == ro::kBindGroup) {
+                ++g3_binds_in_render_pass;
+            }
+        }
+    }
+    CHECK(!in_render_pass);
+    CHECK(reopened_load_passes >= 4u);
+    CHECK(g3_binds_in_render_pass == 4u);
+}
+
 int main() {
+    test_ro_pack_plan_alignment_and_pool();
+    test_ro_pack_compute_and_rt_arena_bgl_and_packets();
+    test_ro_pack_graphics_pass_split_and_indirect_draw();
     test_ui_a8_blend_fidelity();
     test_g81_depth_bias_and_shadow_map_parity();
     test_g81_eight_mrt_blend_and_integer_guards();

@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "gpu/pso_cache.h"
+#include "gpu/ro_pack_bridge.h"
 #include "gpu/stage_reflection.h"
 
 namespace {
@@ -4480,7 +4481,237 @@ void test_compact_stage_reflection_memory_and_concurrency() {
     }
 }
 
+void test_ro_pack_sidecar_and_layout_join() {
+    static_assert(sizeof(StageReflection) <= 64, "StageReflection must remain <= 64 bytes with ro_pack");
+
+    // 1. Parse compute stage with both @group(3) @binding(5) {"ro_pack": true} and stage-level "ro_pack".
+    const char* json = R"({
+      "schema": "playgta6-stage-reflection",
+      "version": 3,
+      "stages": {
+        "0x0000000000009001": {
+          "stage": "compute",
+          "bindings": [
+            {"group": 0, "binding": 0, "kind": "storage", "min_binding_size_bytes": 16,
+             "source": {"user_sgpr": 4, "table_byte_offset": 64}},
+            {"group": 3, "binding": 5, "kind": "read_only_storage",
+             "source": {"ro_pack": true}}
+          ],
+          "ro_pack": {
+            "group": 3,
+            "binding": 5,
+            "entries": [
+              {"slot": 0, "kind": "uniform", "min_binding_size_bytes": 256,
+               "source": {"user_sgpr": 4, "table_byte_offset": 32}},
+              {"slot": 1, "kind": "read_only_storage", "min_binding_size_bytes": 64,
+               "source": {"user_sgpr": 4, "table_byte_offset": 0}},
+              {"slot": 2, "kind": "uniform", "min_binding_size_bytes": 16,
+               "source": {"user_sgpr": 5, "root_constants": true}},
+              {"slot": 3, "kind": "uniform", "min_binding_size_bytes": 128,
+               "source": {"user_sgpr": 7, "root_descriptor": true}},
+              {"slot": 4, "kind": "read_only_storage", "min_binding_size_bytes": 0,
+               "source": null}
+            ]
+          }
+        },
+        "0x0000000000009002": {
+          "stage": "compute",
+          "rt_arena": true,
+          "bindings": [
+            {"group": 3, "binding": 5, "kind": "read_only_storage", "source": {"ro_pack": true}}
+          ],
+          "ro_pack": {
+            "group": 3,
+            "binding": 5,
+            "entries": [
+              {"slot": 0, "kind": "uniform", "min_binding_size_bytes": 64,
+               "source": {"user_sgpr": 7, "root_descriptor": true}},
+              {"slot": 2, "kind": "read_only_storage", "min_binding_size_bytes": 32,
+               "source": {"user_sgpr": 4, "table_byte_offset": 0}}
+            ]
+          }
+        },
+        "0x0000000000009003": {
+          "stage": "fragment",
+          "bindings": [
+            {"group": 3, "binding": 5, "kind": "read_only_storage", "source": {"ro_pack": true}}
+          ],
+          "ro_pack": {
+            "group": 3,
+            "binding": 5,
+            "entries": [
+              {"slot": 0, "kind": "uniform", "min_binding_size_bytes": 64,
+               "source": {"user_sgpr": 11, "root_descriptor": true}}
+            ]
+          }
+        },
+        "0x0000000000009004": {
+          "stage": "vertex",
+          "bindings": [
+            {"group": 3, "binding": 5, "kind": "read_only_storage", "source": {"ro_pack": true}}
+          ],
+          "ro_pack": {
+            "group": 3,
+            "binding": 5,
+            "entries": [
+              {"slot": 0, "kind": "uniform", "min_binding_size_bytes": 64,
+               "source": {"user_sgpr": 8, "table_byte_offset": 32}}
+            ]
+          }
+        }
+      }
+    })";
+    StageReflectionIndex idx;
+    std::string err;
+    CHECK(parse_stage_reflection_json(json, &idx, &err));
+    CHECK(err.empty());
+    CHECK(idx.size() == 4);
+
+    const StageReflection& cs = idx.at(0x9001);
+    CHECK(cs.has_ro_pack);
+    CHECK(cs.rt_arena_mask == 0);
+    // Runtime-owned @group(3) @binding(5) is NOT joined into groups 0..2.
+    CHECK(cs.bindings.size() == 1);
+    CHECK(cs.bindings[0].group == 0 && cs.bindings[0].binding == 0);
+    const auto entries = cs.ro_pack_entries();
+    CHECK(entries.size() == 5);
+    CHECK(entries[0].binding == 0 && entries[0].kind == ReflectedBindingKind::Uniform &&
+          entries[0].min_binding_size == 256 && entries[0].source == ReflectedSource::Table &&
+          entries[0].user_sgpr() == 4 && entries[0].table_byte_offset() == 32);
+    CHECK(entries[1].binding == 1 && entries[1].kind == ReflectedBindingKind::ReadOnlyStorage &&
+          entries[1].min_binding_size == 64 && entries[1].source == ReflectedSource::Table);
+    CHECK(entries[2].binding == 2 && entries[2].source == ReflectedSource::RootConstants &&
+          entries[2].user_sgpr() == 5);
+    CHECK(entries[3].binding == 3 && entries[3].source == ReflectedSource::RootDescriptor &&
+          entries[3].user_sgpr() == 7);
+    CHECK(entries[4].binding == 4 && entries[4].source == ReflectedSource::Unresolved);
+
+    // 2. Join compute pipeline layout with ro_pack alone.
+    d3d::RootSignatureDesc rs = ui_root_signature();
+    // Append a UAV range at slot 2 of parameter 0 for the storage binding at table_byte_offset 64.
+    d3d::DescriptorRangeDesc uav{};
+    uav.range_type = d3d::DescriptorRangeType::Uav;
+    uav.base_shader_register = 0;
+    uav.register_space = 1;
+    rs.parameters[0].ranges.push_back(uav);
+
+    bridge::PipelineLayoutDesc pl;
+    std::string report;
+    JoinStats stats{};
+    ReflectedStageRef cs_ref{GpuShaderStageBits::Compute, &cs, 0};
+    CHECK(join_pipeline_layout(rs, true, {cs_ref}, &pl, &report, &stats));
+    CHECK(report.empty());
+    CHECK(pl.ro_pack);
+    CHECK(!pl.rt_arena);
+    CHECK(pl.ro_pack_visibility == GpuShaderStageBits::Compute);
+    CHECK(pl.groups.size() == 1);
+    CHECK(pl.groups[0].bindings.size() == 1);
+    CHECK(pl.ro_pack_entries.size() == 5);
+    CHECK(pl.ro_pack_entries[0].entry.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Uniform));
+    CHECK(pl.ro_pack_entries[0].entry.min_binding_size == 256);
+    CHECK(pl.ro_pack_entries[0].join.register_class == d3d::DescriptorRangeType::Cbv);
+    CHECK(pl.ro_pack_entries[1].entry.binding_type == static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage));
+    CHECK(pl.ro_pack_entries[1].join.register_class == d3d::DescriptorRangeType::Srv);
+    CHECK(pl.ro_pack_entries[2].join.root_constants);
+    CHECK(pl.ro_pack_entries[3].join.shader_register == 7);
+    CHECK(pl.ro_pack_entries[4].join.shader_register == d3d::kNoIndex);  // null/unresolved slot
+    CHECK(stats.unresolved_bindings == 1);
+
+    // 3. Join compute pipeline layout with BOTH rt_arena AND ro_pack + sparse slots (0 and 2 -> padded to 3).
+    const StageReflection& rt_rp = idx.at(0x9002);
+    CHECK(rt_rp.has_ro_pack && rt_rp.rt_arena_mask == 0x3fu);
+    bridge::PipelineLayoutDesc pl_both;
+    report.clear();
+    ReflectedStageRef rt_ref{GpuShaderStageBits::Compute, &rt_rp, 0};
+    CHECK(join_pipeline_layout(rs, true, {rt_ref}, &pl_both, &report));
+    CHECK(pl_both.rt_arena && pl_both.ro_pack);
+    CHECK(pl_both.ro_pack_visibility == GpuShaderStageBits::Compute);
+    CHECK(pl_both.ro_pack_entries.size() == 3);
+    CHECK(pl_both.ro_pack_entries[0].join.shader_register == 7);
+    CHECK(pl_both.ro_pack_entries[1].join.shader_register == d3d::kNoIndex);  // sparse gap padded as unresolved
+    CHECK(pl_both.ro_pack_entries[2].join.shader_register == 2);
+
+    // 4. Graphics pipeline: single stage (FS only) with ro_pack -> visibility == Fragment.
+    const StageReflection& fs_rp = idx.at(0x9003);
+    StageReflection vs_plain;
+    vs_plain.stage = ReflectedStage::Vertex;
+    bridge::PipelineLayoutDesc pl_gfx;
+    report.clear();
+    CHECK(join_pipeline_layout(
+        rs, false,
+        {{GpuShaderStageBits::Vertex, &vs_plain, 0}, {GpuShaderStageBits::Fragment, &fs_rp, 0}},
+        &pl_gfx, &report));
+    CHECK(pl_gfx.ro_pack && !pl_gfx.rt_arena);
+    CHECK(pl_gfx.ro_pack_visibility == GpuShaderStageBits::Fragment);
+    CHECK(pl_gfx.ro_pack_entries.size() == 1);
+
+    // 5. Graphics pipeline: VS and FS with identical ro_pack entries merge with Vertex | Fragment visibility.
+    StageReflection vs_same = fs_rp;
+    vs_same.stage = ReflectedStage::Vertex;
+    bridge::PipelineLayoutDesc pl_merged;
+    report.clear();
+    CHECK(join_pipeline_layout(
+        rs, false,
+        {{GpuShaderStageBits::Vertex, &vs_same, 0}, {GpuShaderStageBits::Fragment, &fs_rp, 0}},
+        &pl_merged, &report));
+    CHECK(pl_merged.ro_pack);
+    CHECK(pl_merged.ro_pack_visibility == (GpuShaderStageBits::Vertex | GpuShaderStageBits::Fragment));
+
+    // 6. Graphics pipeline: VS and FS with conflicting ro_pack entries are rejected.
+    const StageReflection& vs_conflict = idx.at(0x9004);
+    bridge::PipelineLayoutDesc pl_bad;
+    report.clear();
+    CHECK(!join_pipeline_layout(
+        rs, false,
+        {{GpuShaderStageBits::Vertex, &vs_conflict, 0}, {GpuShaderStageBits::Fragment, &fs_rp, 0}},
+        &pl_bad, &report));
+    CHECK(report.find("disagree") != std::string::npos);
+
+    // 7. Reject invalid group/binding, invalid entry kind, and duplicate slots.
+    StageReflectionIndex bad;
+    err.clear();
+    CHECK(!parse_stage_reflection_json(
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute",
+            "bindings":[{"group":2,"binding":5,"kind":"read_only_storage","source":{"ro_pack":true}}]}}})",
+        &bad, &err));
+    CHECK(err.find("group 3, binding 5") != std::string::npos);
+
+    err.clear();
+    CHECK(!parse_stage_reflection_json(
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute",
+            "bindings":[{"group":3,"binding":4,"kind":"read_only_storage","source":{"ro_pack":true}}]}}})",
+        &bad, &err));
+    CHECK(err.find("group 3, binding 5") != std::string::npos);
+
+    err.clear();
+    CHECK(!parse_stage_reflection_json(
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute",
+            "ro_pack":{"group":3,"binding":6,"entries":[]}}}})",
+        &bad, &err));
+    CHECK(err.find("group 3, binding 5") != std::string::npos);
+
+    err.clear();
+    CHECK(!parse_stage_reflection_json(
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute",
+            "ro_pack":{"group":3,"binding":5,"entries":[
+              {"slot":0,"kind":"storage","min_binding_size_bytes":16,"source":null}
+            ]}}}})",
+        &bad, &err));
+    CHECK(err.find("uniform or read_only_storage") != std::string::npos);
+
+    err.clear();
+    CHECK(!parse_stage_reflection_json(
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute",
+            "ro_pack":{"group":3,"binding":5,"entries":[
+              {"slot":1,"kind":"uniform","min_binding_size_bytes":16,"source":null},
+              {"slot":1,"kind":"uniform","min_binding_size_bytes":16,"source":null}
+            ]}}}})",
+        &bad, &err));
+    CHECK(err.find("duplicate slot 1") != std::string::npos);
+}
+
 int main() {
+    test_ro_pack_sidecar_and_layout_join();
     test_rt_arena_bindings();
     test_mesh_output();
     test_parse();

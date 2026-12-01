@@ -593,6 +593,7 @@ StateBridgeDevice::StateBridgeDevice(d3d::DescriptorHeapRegistry& heaps,
     : heaps_(heaps),
       options_(std::move(options)),
       resource_states_(resource_states),
+      ro_pack_pool_(options_.ro_pack_pool),
       bind_group_budget_(options_.max_live_bind_groups.value_or(gpu::default_bind_group_budget_from_env())) {
     if (!options_.id_allocator) {
         auto counter = std::make_shared<std::atomic<uint32_t>>(1u);
@@ -820,6 +821,22 @@ void StateBridgeDevice::unregister_resource_quiet(uint32_t resource_id, std::vec
                 if (it->first.args == resource_id || it->first.count == resource_id) {
                     stale.push_back(it->second.id);
                     it = indirect_constants_groups_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto it = ro_pack_copy_groups_.begin(); it != ro_pack_copy_groups_.end();) {
+                if (it->first.first == resource_id || it->first.second == resource_id) {
+                    stale.push_back(it->second.id);
+                    it = ro_pack_copy_groups_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto it = ro_pack_group3_groups_.begin(); it != ro_pack_group3_groups_.end();) {
+                if (it->first.buffer_id == resource_id) {
+                    stale.push_back(it->second.id);
+                    it = ro_pack_group3_groups_.erase(it);
                 } else {
                     ++it;
                 }
@@ -1355,6 +1372,7 @@ size_t StateBridgeDevice::flush_deferred_destroys_impl(CommandEncoder& encoder, 
     std::vector<uint32_t> to_destroy;
     {
         std::lock_guard lock(objects_mutex_);
+        ro_pack_pool_.begin_frame(respect_unexecuted && !pinned.empty() ? &pinned : nullptr);
         if (!retired_ids_.empty()) {
             std::lock_guard rlock(retire_mutex_);
             for (const uint32_t id : retired_ids_) {
@@ -1589,7 +1607,7 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
         }
     }
     std::vector<GroupLayoutRecord*> groups;
-    groups.reserve(desc.groups.size() + (desc.rt_arena ? 4u : 0u));
+    groups.reserve(desc.groups.size() + ((desc.rt_arena || desc.ro_pack) ? 4u : 0u));
     for (GroupLayoutDesc& g : desc.groups) {
         std::stable_sort(g.bindings.begin(), g.bindings.end(), [](const LayoutBinding& a, const LayoutBinding& b) {
             return a.entry.binding < b.entry.binding;
@@ -1671,11 +1689,19 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
         groups.push_back(found);
     }
 
-    if (desc.rt_arena) {
-        if (groups.size() > rt_arena::kBindGroup) {
+    const uint32_t ro_pack_vis =
+        desc.ro_pack ? (desc.ro_pack_visibility != 0
+                            ? desc.ro_pack_visibility
+                            : (desc.rt_arena ? GpuShaderStageBits::Compute
+                                             : (GpuShaderStageBits::Vertex | GpuShaderStageBits::Fragment |
+                                                GpuShaderStageBits::Compute)))
+                     : 0u;
+    if (desc.rt_arena || desc.ro_pack) {
+        static_assert(rt_arena::kBindGroup == ro_pack::kBindGroup, "rt_arena and ro_pack must share group 3");
+        if (groups.size() > ro_pack::kBindGroup) {
             return nullptr;  // the runtime owns group 3
         }
-        while (groups.size() < rt_arena::kBindGroup) {
+        while (groups.size() < ro_pack::kBindGroup) {
             if (empty_group_layout_ == nullptr) {
                 auto record = std::make_unique<GroupLayoutRecord>();
                 record->id = allocate_id();
@@ -1689,42 +1715,81 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
             }
             groups.push_back(empty_group_layout_);
         }
-        if (rt_group_layout_ == nullptr) {
+        const RuntimeGroup3Key g3_key{desc.rt_arena, desc.ro_pack, ro_pack_vis};
+        GroupLayoutRecord*& g3 = runtime_group3_layouts_[g3_key];
+        if (g3 == nullptr) {
             auto record = std::make_unique<GroupLayoutRecord>();
             record->id = allocate_id();
             record->header.id = record->id;
-            for (uint32_t b = rt_arena::kBindArena0; b <= rt_arena::kBindStats; ++b) {
+            if (desc.ro_pack) {
                 GpuBindGroupLayoutEntry entry{};
-                entry.binding = b;
-                entry.visibility = GpuShaderStageBits::Compute;
+                entry.binding = ro_pack::kBindBuffer;
+                entry.visibility = ro_pack_vis;
                 entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
-                entry.binding_type = static_cast<uint8_t>(b == rt_arena::kBindDirectory
-                                                              ? GpuBufferBindingType::ReadOnlyStorage
-                                                              : GpuBufferBindingType::Storage);
+                entry.binding_type = static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage);
                 record->entries.push_back(entry);
                 record->layout_entries.push_back(entry);
                 record->joins.push_back(d3d::ShaderBinding{});
             }
+            if (desc.rt_arena) {
+                for (uint32_t b = rt_arena::kBindArena0; b <= rt_arena::kBindStats; ++b) {
+                    GpuBindGroupLayoutEntry entry{};
+                    entry.binding = b;
+                    entry.visibility = GpuShaderStageBits::Compute;
+                    entry.type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+                    entry.binding_type = static_cast<uint8_t>(b == rt_arena::kBindDirectory
+                                                                  ? GpuBufferBindingType::ReadOnlyStorage
+                                                                  : GpuBufferBindingType::Storage);
+                    record->entries.push_back(entry);
+                    record->layout_entries.push_back(entry);
+                    record->joins.push_back(d3d::ShaderBinding{});
+                }
+            }
             record->header.entry_count = static_cast<uint32_t>(record->layout_entries.size());
             record->runtime_owned = true;
-            rt_group_layout_ = record.get();
+            g3 = record.get();
+            if (desc.rt_arena && !desc.ro_pack) {
+                rt_group_layout_ = g3;
+            }
             group_layouts_.push_back(std::move(record));
         }
-        groups.push_back(rt_group_layout_);
+        groups.push_back(g3);
     }
 
-    uint64_t pl_hash = hash_combine64(splitmix64(desc.content_id), desc.rt_arena ? 1ull : 0ull);
+    uint64_t pl_hash = hash_combine64(
+        splitmix64(desc.content_id),
+        (desc.rt_arena ? 1ull : 0ull) | (desc.ro_pack ? 2ull : 0ull) | (uint64_t{ro_pack_vis} << 8));
     for (const GroupLayoutRecord* grp : groups) {
         pl_hash = hash_combine64(pl_hash, grp != nullptr ? grp->id : 0u);
+    }
+    if (desc.ro_pack) {
+        pl_hash = hash_combine64(pl_hash, desc.ro_pack_entries.size());
+        for (const LayoutBinding& rb : desc.ro_pack_entries) {
+            pl_hash = hash_combine64(pl_hash, fnv1a_hash64(&rb.entry, sizeof(rb.entry)));
+            pl_hash = hash_shader_binding(pl_hash, rb.join);
+        }
     }
 
     PipelineLayoutRecord* layout = nullptr;
     if (const auto pit = pipeline_layouts_by_hash_.find(pl_hash); pit != pipeline_layouts_by_hash_.end()) {
         for (PipelineLayoutRecord* existing : pit->second) {
             if (existing->groups == groups && existing->content_id == desc.content_id &&
-                existing->rt_arena == desc.rt_arena) {
-                layout = existing;
-                break;
+                existing->rt_arena == desc.rt_arena && existing->ro_pack == desc.ro_pack &&
+                existing->ro_pack_visibility == ro_pack_vis &&
+                existing->ro_pack_entries.size() == desc.ro_pack_entries.size()) {
+                bool same_ro_pack = true;
+                for (size_t i = 0; i < desc.ro_pack_entries.size(); ++i) {
+                    if (std::memcmp(&existing->ro_pack_entries[i].entry, &desc.ro_pack_entries[i].entry,
+                                    sizeof(GpuBindGroupLayoutEntry)) != 0 ||
+                        !d3d::same_join(existing->ro_pack_entries[i].join, desc.ro_pack_entries[i].join)) {
+                        same_ro_pack = false;
+                        break;
+                    }
+                }
+                if (same_ro_pack) {
+                    layout = existing;
+                    break;
+                }
             }
         }
     }
@@ -1736,6 +1801,9 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
         record->groups = std::move(groups);
         record->rt_arena = desc.rt_arena;
         record->rt_address_sources = desc.rt_address_sources;
+        record->ro_pack = desc.ro_pack;
+        record->ro_pack_visibility = ro_pack_vis;
+        record->ro_pack_entries = desc.ro_pack_entries;
         layout = record.get();
         pipeline_layouts_by_hash_[pl_hash].push_back(layout);
         pipeline_layouts_.push_back(std::move(record));
@@ -1866,7 +1934,11 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
                                                 const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
                                                 CommandEncoder& encoder,
                                                 const std::vector<rt_residency::AddressSource>* sources,
-                                                const rt_residency::DispatchInputs* inputs) {
+                                                const rt_residency::DispatchInputs* inputs,
+                                                const ro_pack::Slice* ro_pack_slice) {
+    uint32_t result_id = 0;
+    std::vector<uint32_t> evicted;
+    {
     std::lock_guard lock(objects_mutex_);
     if (rt_arena_ == nullptr) {
         // Bookkeeping only (no GPU buffers yet): the counters work with RT off.
@@ -1957,25 +2029,72 @@ uint32_t StateBridgeDevice::rt_prepare_dispatch(const GroupLayoutRecord& group,
     if (arena.take_dir_dirty(&first, &last)) {
         encoder.write_buffer(rt_dir_buffer_, first * 4u, arena.directory().data() + first, (last - first + 1u) * 4u);
     }
-    uint32_t& id = rt_groups_[group.id];
-    if (id == 0) {
-        id = allocate_id();
-        GpuBindGroupEntry2 e[6]{};
-        for (uint32_t i = 0; i < 6; ++i) {
-            e[i].binding = rt_arena::kBindArena0 + i;
-            e[i].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
-            e[i].resource_id = i < rt_arena::kArenaCount ? rt_buffers_[i]
-                               : i == 4                   ? rt_dir_buffer_
-                                                          : rt_stats_buffer_;
+    if (ro_pack_slice != nullptr && ro_pack_slice->valid()) {
+        const RoPackGroup3Key key{group.id, ro_pack_slice->buffer_id, ro_pack_slice->byte_offset,
+                                  ro_pack_slice->byte_size, true};
+        BoundedGroupEntry& slot = ro_pack_group3_groups_[key];
+        if (slot.id == 0) {
+            slot.id = allocate_id();
+            GpuBindGroupEntry2 e[7]{};
+            e[0].binding = ro_pack::kBindBuffer;
+            e[0].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+            e[0].resource_id = ro_pack_slice->buffer_id;
+            e[0].offset = ro_pack_slice->byte_offset;
+            e[0].size = ro_pack_slice->byte_size;
+            for (uint32_t i = 0; i < 6; ++i) {
+                e[i + 1u].binding = rt_arena::kBindArena0 + i;
+                e[i + 1u].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+                e[i + 1u].resource_id = i < rt_arena::kArenaCount ? rt_buffers_[i]
+                                        : i == 4                   ? rt_dir_buffer_
+                                                                   : rt_stats_buffer_;
+            }
+            GpuCreateBindGroup2Payload g{};
+            g.id = slot.id;
+            g.layout_id = group.id;
+            g.entry_count = 7;
+            encoder.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e, sizeof(e));
         }
-        GpuCreateBindGroup2Payload g{};
-        g.id = id;
-        g.layout_id = group.id;
-        g.entry_count = 6;
-        encoder.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e, sizeof(e));
+        result_id = slot.id;
+        slot.tick = ++ro_pack_group3_tick_;
+        ro_pack_group3_lru_.emplace_back(slot.tick, key);
+        while (ro_pack_group3_groups_.size() > ro_pack::kMaxGroup3BindGroups && !ro_pack_group3_lru_.empty()) {
+            const auto [entry_tick, victim_key] = ro_pack_group3_lru_.front();
+            ro_pack_group3_lru_.pop_front();
+            const auto vit = ro_pack_group3_groups_.find(victim_key);
+            if (vit == ro_pack_group3_groups_.end() || vit->second.tick != entry_tick || victim_key == key) {
+                continue;
+            }
+            if (vit->second.id != 0) {
+                evicted.push_back(vit->second.id);
+            }
+            ro_pack_group3_groups_.erase(vit);
+        }
+    } else {
+        uint32_t& id = rt_groups_[group.id];
+        if (id == 0) {
+            id = allocate_id();
+            GpuBindGroupEntry2 e[6]{};
+            for (uint32_t i = 0; i < 6; ++i) {
+                e[i].binding = rt_arena::kBindArena0 + i;
+                e[i].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+                e[i].resource_id = i < rt_arena::kArenaCount ? rt_buffers_[i]
+                                   : i == 4                   ? rt_dir_buffer_
+                                                              : rt_stats_buffer_;
+            }
+            GpuCreateBindGroup2Payload g{};
+            g.id = id;
+            g.layout_id = group.id;
+            g.entry_count = 6;
+            encoder.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e, sizeof(e));
+        }
+        result_id = id;
     }
     arena.note_dispatch();
-    return id;
+    }
+    for (const uint32_t old_id : evicted) {
+        defer_destroy_resource(old_id);
+    }
+    return result_id;
 }
 
 void StateBridgeDevice::rt_mark_cpu_dirty(uint64_t addr, uint64_t size) {
@@ -2161,6 +2280,9 @@ bool StateBridgeDevice::describe_layout(const PipelineLayoutRecord* layout, Prew
     }
     desc->layout.content_id = base->content_id;
     size_t group_count = base->groups.size();
+    if (base->ro_pack) {
+        return false;  // ro_pack layouts are not serialized in warm-list prewarm descriptors
+    }
     if (base->rt_arena) {
         // The last group is the runtime's arena group: replay interns it again from rt_arena (the groups
         // before it, padding included, are recorded as they are).
@@ -4017,6 +4139,189 @@ uint32_t StateBridgeDevice::allocate_indirect_window() {
     return offset;
 }
 
+ro_pack::PoolStats StateBridgeDevice::ro_pack_pool_stats() const {
+    std::lock_guard lock(objects_mutex_);
+    return ro_pack_pool_.stats();
+}
+
+StateBridgeDevice::RoPackCopyPipeline StateBridgeDevice::ro_pack_copy_pipeline(CommandEncoder& encoder) {
+    std::lock_guard lock(objects_mutex_);
+    RoPackCopyPipeline& c = ro_pack_copy_;
+    if (c.pipeline == 0) {
+        GpuBindGroupLayoutEntry entries[3] = {};
+        const uint8_t types[3] = {static_cast<uint8_t>(GpuBufferBindingType::Uniform),
+                                  static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage),
+                                  static_cast<uint8_t>(GpuBufferBindingType::Storage)};
+        for (uint32_t i = 0; i < 3; ++i) {
+            entries[i].binding = i;
+            entries[i].visibility = GpuShaderStageBits::Compute;
+            entries[i].type = static_cast<uint8_t>(GpuBindingLayoutType::Buffer);
+            entries[i].binding_type = types[i];
+        }
+        entries[0].flags = GpuBindGroupLayoutEntryFlags::HasDynamicOffset;
+        entries[0].min_binding_size = sizeof(ro_pack::CopyPassParams);
+        c.group_layout = allocate_id();
+        emit_device_object(c.group_layout, encoder, [&](CommandEncoder& dst) {
+            GpuCreateBindGroupLayoutPayload layout{};
+            layout.id = c.group_layout;
+            layout.entry_count = 3;
+            dst.emit_packet(GpuOpcode::CreateBindGroupLayout, &layout, sizeof(layout), entries, sizeof(entries));
+        });
+        c.pipeline = allocate_id();
+        emit_device_object(c.pipeline, encoder, [&](CommandEncoder& dst) {
+            const uint32_t module = allocate_id();
+            dst.create_shader_module(module, GpuShaderStage::Compute, ro_pack::copy_shader_wgsl());
+            GpuCreatePipelineLayoutPayload pl{};
+            pl.id = allocate_id();
+            pl.bind_group_layout_count = 1;
+            dst.emit_packet(GpuOpcode::CreatePipelineLayout, &pl, sizeof(pl), &c.group_layout, sizeof(uint32_t));
+            GpuCreateComputePipeline2Payload cp{};
+            cp.id = c.pipeline;
+            cp.cs_module_id = module;
+            cp.pipeline_layout_id = pl.id;
+            dst.emit_packet(GpuOpcode::CreateComputePipeline2, &cp, sizeof(cp));
+        });
+    }
+    return c;
+}
+
+uint32_t StateBridgeDevice::ro_pack_copy_group(const RoPackCopyPipeline& pass, uint32_t params_ring,
+                                               uint32_t src_buffer, uint32_t dst_buffer, CommandEncoder& encoder) {
+    uint32_t id = 0;
+    std::vector<uint32_t> evicted;
+    {
+        std::lock_guard lock(objects_mutex_);
+        const ResourcePairKey key{src_buffer, dst_buffer};
+        BoundedGroupEntry& slot = ro_pack_copy_groups_[key];
+        if (slot.id == 0) {
+            slot.id = allocate_id();
+            GpuBindGroupEntry2 e[3] = {};
+            const uint32_t ids[3] = {params_ring, src_buffer, dst_buffer};
+            const uint64_t sizes[3] = {sizeof(ro_pack::CopyPassParams), 0u, 0u};
+            for (uint32_t i = 0; i < 3; ++i) {
+                e[i].binding = i;
+                e[i].resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+                e[i].resource_id = ids[i];
+                e[i].size = sizes[i];
+            }
+            GpuCreateBindGroup2Payload g{};
+            g.id = slot.id;
+            g.layout_id = pass.group_layout;
+            g.entry_count = 3;
+            emit_device_object(slot.id, encoder, [&](CommandEncoder& dst) {
+                dst.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e, sizeof(e));
+            });
+        }
+        id = slot.id;
+        touch_bounded_group_lru(ro_pack_copy_groups_, ro_pack_copy_group_lru_, ro_pack_copy_group_tick_, key,
+                                ro_pack::kMaxCopyBindGroups, &evicted);
+    }
+    for (const uint32_t old_id : evicted) {
+        defer_destroy_resource(old_id);
+    }
+    return id;
+}
+
+ro_pack::Slice StateBridgeDevice::ro_pack_allocate_slice(uint64_t required_bytes, CommandEncoder& encoder,
+                                                         bool* out_wrapped) {
+    ro_pack::Slice slice{};
+    std::vector<uint32_t> retired_buffers;
+    std::vector<uint32_t> stale_bgs;
+    {
+        std::lock_guard lock(objects_mutex_);
+        slice = ro_pack_pool_.allocate_slice(
+            required_bytes,
+            [this]() { return allocate_id(); },
+            [this, &encoder](uint32_t id, uint64_t byte_size) {
+                emit_device_object(id, encoder, [&](CommandEncoder& dst) {
+                    dst.create_buffer(id, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, byte_size);
+                });
+            },
+            &retired_buffers, out_wrapped);
+        if (!retired_buffers.empty()) {
+            for (const uint32_t buf_id : retired_buffers) {
+                for (auto it = ro_pack_copy_groups_.begin(); it != ro_pack_copy_groups_.end();) {
+                    if (it->first.first == buf_id || it->first.second == buf_id) {
+                        stale_bgs.push_back(it->second.id);
+                        it = ro_pack_copy_groups_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                for (auto it = ro_pack_group3_groups_.begin(); it != ro_pack_group3_groups_.end();) {
+                    if (it->first.buffer_id == buf_id) {
+                        stale_bgs.push_back(it->second.id);
+                        it = ro_pack_group3_groups_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        }
+    }
+    for (const uint32_t bg_id : stale_bgs) {
+        defer_destroy_resource(bg_id);
+    }
+    for (const uint32_t buf_id : retired_buffers) {
+        defer_destroy_resource(buf_id);
+    }
+    return slice;
+}
+
+uint32_t StateBridgeDevice::ro_pack_group3_bind_group(const GroupLayoutRecord& group, const ro_pack::Slice& slice,
+                                                      CommandEncoder& encoder) {
+    if (!slice.valid()) {
+        return 0;
+    }
+    uint32_t id = 0;
+    std::vector<uint32_t> evicted;
+    {
+        std::lock_guard lock(objects_mutex_);
+        const RoPackGroup3Key key{group.id, slice.buffer_id, slice.byte_offset, slice.byte_size, false};
+        BoundedGroupEntry& slot = ro_pack_group3_groups_[key];
+        if (slot.id == 0) {
+            slot.id = allocate_id();
+            GpuBindGroupEntry2 e{};
+            e.binding = ro_pack::kBindBuffer;
+            e.resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
+            e.resource_id = slice.buffer_id;
+            e.offset = slice.byte_offset;
+            e.size = slice.byte_size;
+            GpuCreateBindGroup2Payload g{};
+            g.id = slot.id;
+            g.layout_id = group.id;
+            g.entry_count = 1;
+            emit_device_object(slot.id, encoder, [&](CommandEncoder& dst) {
+                dst.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), &e, sizeof(e));
+            });
+        }
+        id = slot.id;
+        touch_bounded_group_lru(ro_pack_group3_groups_, ro_pack_group3_lru_, ro_pack_group3_tick_, key,
+                                ro_pack::kMaxGroup3BindGroups, &evicted);
+    }
+    for (const uint32_t old_id : evicted) {
+        defer_destroy_resource(old_id);
+    }
+    return id;
+}
+
+StateBridgeDevice::SharedRoPackPlan StateBridgeDevice::build_ro_pack_plan(const d3d::RootSignature& root_signature,
+                                                                          const PipelineLayoutRecord* layout,
+                                                                          uint32_t pipeline_stages) {
+    if (layout == nullptr || !layout->ro_pack || layout->ro_pack_entries.empty()) {
+        return {};
+    }
+    std::vector<d3d::ShaderBinding> joins;
+    joins.reserve(layout->ro_pack_entries.size());
+    for (size_t i = 0; i < layout->ro_pack_entries.size(); ++i) {
+        d3d::ShaderBinding j = layout->ro_pack_entries[i].join;
+        j.binding = static_cast<uint32_t>(i);
+        joins.push_back(j);
+    }
+    return std::make_shared<const d3d::BindGroupPlan>(
+        d3d::BindGroupPlan::build(root_signature, joins, pipeline_stages));
+}
+
 StateBridgeDevice::ViewKey StateBridgeDevice::make_view_key(const ViewRecord& record) noexcept {
     ViewKey key{};
     key.texture_id = record.texture_id;
@@ -4406,6 +4711,8 @@ std::unique_ptr<GraphicsPipelineState> StateBridgeDevice::create_graphics_pipeli
     } else {
         state->plans_ = intern_bind_group_plans(*root_signature, state->layout_,
                                                 d3d::WebGpuStage::Vertex | d3d::WebGpuStage::Fragment);
+        state->ro_pack_plan_ = build_ro_pack_plan(*root_signature, state->layout_,
+                                                  d3d::WebGpuStage::Vertex | d3d::WebGpuStage::Fragment);
     }
     return state;
 }
@@ -4428,6 +4735,7 @@ std::unique_ptr<ComputePipelineState> StateBridgeDevice::create_compute_pipeline
         state->diagnostics_ |= BridgeDiag::BindGroupBuildFailed;
     } else {
         state->plans_ = intern_bind_group_plans(*root_signature, state->layout_, d3d::WebGpuStage::Compute);
+        state->ro_pack_plan_ = build_ro_pack_plan(*root_signature, state->layout_, d3d::WebGpuStage::Compute);
     }
     if (state->cs_module_id_ != 0) {
         state->pipeline_id_ = pipeline_cache_->acquire(state->key_).pipeline_id;
@@ -4481,6 +4789,7 @@ CommandListBridge::CommandListBridge(StateBridgeDevice& device, CommandEncoder& 
       resource_states_(device.resource_states_),
       budget_owner_id_(device.allocate_budget_owner_id()) {
     bind_groups_.set_slot_source(device.options().slot_source);
+    ro_pack_resolve_cache_.set_slot_source(device.options().slot_source);
     g_live_command_lists.fetch_add(1, std::memory_order_relaxed);
     device_.attach_bridge(this);
     Reset();
@@ -4939,6 +5248,7 @@ void CommandListBridge::note_bind_group_used_locked(const d3d::CachedBindGroup& 
 void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
     dispatch_written_.clear();
     rt_ranges_.clear();
+    ro_pack_resolve_cache_.clear(nullptr);
     clamp_batch_.close();
     // O36: bound the per-list bind group cache. Its keys change per draw (ring-allocated root CBVs,
     // descriptor table bases), so it grew for the whole run, each entry a live WebGPU bind group,
@@ -7408,7 +7718,215 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
 
 // ---- Work ----
 
+bool CommandListBridge::prepare_ro_pack(d3d::BindPoint bind_point,
+                                        StateBridgeDevice::PipelineLayoutRecord* layout,
+                                        const d3d::BindGroupPlan* ro_pack_plan,
+                                        bool end_open_render_pass,
+                                        ro_pack::Slice* out_slice) {
+    if (layout == nullptr || !layout->ro_pack || out_slice == nullptr) {
+        return false;
+    }
+    device_.ensure_layout_emitted(layout, encoder_);
+    const size_t entry_count = layout->ro_pack_entries.size();
+    ro_pack_resolved_scratch_.assign(entry_count, ro_pack::ResolvedEntry{});
+
+    auto map_entry = [&](size_t idx, const d3d::BindGroupEntry& e) -> ro_pack::ResolvedEntry {
+        const GpuBindGroupLayoutEntry& le = layout->ro_pack_entries[idx].entry;
+        const bool is_uniform = le.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Uniform);
+        if (e.kind == d3d::BindResourceKind::RootConstants) {
+            const uint32_t dyn_off = upload_root_constants(bind_point, e.root_parameter_index);
+            const uint32_t ring_id = device_.ensure_root_constant_ring(encoder_);
+            const std::span<const uint32_t> vals = root_args_.root_constants(bind_point, e.root_parameter_index);
+            const uint32_t bytes =
+                align_up(std::max<uint32_t>(static_cast<uint32_t>(vals.size()) * 4u, 1u), kRootConstantAlignment);
+            return ro_pack::ResolvedEntry{ring_id, dyn_off, bytes};
+        }
+        if (e.kind == d3d::BindResourceKind::Buffer) {
+            if (e.resource_id == 0 || device_.retired(e.resource_id)) {
+                return {};
+            }
+            const uint64_t allocated = device_.buffer_allocated_size(e.resource_id);
+            uint64_t src_bytes = 0;
+            if (allocated != 0) {
+                if (e.offset >= allocated) {
+                    return {};  // out-of-bounds offset -> zero-len entry
+                }
+                const uint64_t room = allocated - e.offset;
+                if (e.size != 0) {
+                    src_bytes = std::min<uint64_t>(e.size, room);
+                } else if (is_uniform) {
+                    const uint64_t block = le.min_binding_size != 0
+                                               ? ro_pack::align_up_u64(le.min_binding_size, 16ull)
+                                               : kMaxUniformBindingSize;
+                    src_bytes = std::min<uint64_t>({room, block, kMaxUniformBindingSize});
+                } else {
+                    src_bytes = std::min<uint64_t>(room, ro_pack::kDefaultMaxEntryBytes);
+                }
+            } else {
+                src_bytes = e.size;
+            }
+            return ro_pack::ResolvedEntry{e.resource_id, e.offset, src_bytes};
+        }
+        return {};
+    };
+
+    if (entry_count != 0 && ro_pack_plan != nullptr) {
+        const uint64_t cache_key = 0x524f504b00000000ull | uint64_t{layout->id};
+        d3d::BindGroupLookup lookup;
+        {
+            BuildingBridgeGuard guard(this);
+            lookup = ro_pack_resolve_cache_.get_or_build(
+                root_args_, bind_point, *ro_pack_plan, cache_key, &StateBridgeDevice::gpu_va_trampoline, &device_);
+        }
+        if (lookup.status == d3d::Status::Ok && lookup.bind_group != nullptr) {
+            const size_t n = std::min(entry_count, lookup.bind_group->entries.size());
+            for (size_t k = 0; k < n; ++k) {
+                ro_pack_resolved_scratch_[k] = map_entry(k, lookup.bind_group->entries[k]);
+            }
+        } else if (lookup.status == d3d::Status::RootArgumentNotSet) {
+            // Partial root arguments bound: resolve set parameters individually; unset slots stay (0, 0).
+            const d3d::DescriptorSlotSource* slot_source = device_.options().slot_source;
+            const std::vector<d3d::PlanEntry>& plan_entries = ro_pack_plan->entries();
+            const size_t n = std::min(entry_count, plan_entries.size());
+            for (size_t k = 0; k < n; ++k) {
+                const d3d::PlanEntry& pe = plan_entries[k];
+                if (pe.root_parameter_index == d3d::kNoIndex) {
+                    continue;
+                }
+                const d3d::RootArgument& arg = root_args_.argument(bind_point, pe.root_parameter_index);
+                if (!arg.is_set) {
+                    continue;
+                }
+                d3d::BindGroupEntry be{};
+                be.binding = static_cast<uint32_t>(k);
+                if (pe.source == d3d::PlanSource::RootConstants) {
+                    be.kind = d3d::BindResourceKind::RootConstants;
+                    be.root_parameter_index = pe.root_parameter_index;
+                } else if (pe.source == d3d::PlanSource::RootDescriptor) {
+                    d3d::GpuVaResolution res{};
+                    if (arg.gpu_address != 0 && device_.resolve_gpu_va(arg.gpu_address, &res)) {
+                        be.kind = d3d::BindResourceKind::Buffer;
+                        be.resource_id = res.resource_id;
+                        be.offset = res.offset;
+                        be.size = 0;
+                    }
+                } else if (pe.source == d3d::PlanSource::DescriptorTable && arg.heap != nullptr) {
+                    const uint64_t slot64 = uint64_t{arg.base_index} + pe.table_offset;
+                    if (slot64 < arg.heap->capacity()) {
+                        const uint32_t slot = static_cast<uint32_t>(slot64);
+                        d3d::ViewDescriptor v{};
+                        if (slot_source != nullptr && slot_source->reads(*arg.heap)) {
+                            v = slot_source->view(*arg.heap, slot, pe.register_class);
+                        } else if (const d3d::ViewDescriptor* vp = arg.heap->view(slot); vp != nullptr) {
+                            v = *vp;
+                        }
+                        if (v.kind == d3d::DescriptorKind::Cbv) {
+                            if (v.resource_id != 0) {
+                                be.kind = d3d::BindResourceKind::Buffer;
+                                be.resource_id = v.resource_id;
+                                be.offset = v.counter_offset_in_bytes;
+                                be.size = v.num_elements_or_size;
+                            } else if (v.first_element_or_address != 0) {
+                                d3d::GpuVaResolution res{};
+                                if (device_.resolve_gpu_va(v.first_element_or_address, &res)) {
+                                    be.kind = d3d::BindResourceKind::Buffer;
+                                    be.resource_id = res.resource_id;
+                                    be.offset = res.offset;
+                                    be.size = v.num_elements_or_size;
+                                }
+                            }
+                        } else if ((v.kind == d3d::DescriptorKind::Srv || v.kind == d3d::DescriptorKind::Uav) &&
+                                   v.dimension == d3d::ViewDimension::Buffer && v.resource_id != 0) {
+                            const uint64_t elem_bytes =
+                                v.structure_byte_stride != 0
+                                    ? uint64_t{v.structure_byte_stride}
+                                    : ((v.flags & d3d::BufferViewFlags::Raw) != 0 ? 4ull : 4ull);
+                            be.kind = d3d::BindResourceKind::Buffer;
+                            be.resource_id = v.resource_id;
+                            be.offset = v.first_element_or_address * elem_bytes;
+                            be.size = uint64_t{v.num_elements_or_size} * elem_bytes;
+                        }
+                    }
+                }
+                ro_pack_resolved_scratch_[k] = map_entry(k, be);
+            }
+        }
+    }
+
+    ro_pack::build_pack_plan(ro_pack_resolved_scratch_, &ro_pack_plan_scratch_, ro_pack::kDefaultMaxEntryBytes,
+                             device_.options().ro_pack_pool.max_slab_bytes);
+    bool wrapped = false;
+    const ro_pack::Slice slice =
+        device_.ro_pack_allocate_slice(ro_pack_plan_scratch_.total_bytes, encoder_, &wrapped);
+    if (!slice.valid()) {
+        return false;
+    }
+    ro_pack::populate_slice_offsets(&ro_pack_plan_scratch_, slice);
+
+    // WebGPU pass rule: buffer copy compute passes MUST run strictly outside any open render pass.
+    if (!ro_pack_plan_scratch_.copies.empty() && end_open_render_pass && render_pass_open_) {
+        clamp_batch_.close();
+        tracker_.flush_pending_clears();
+        tracker_.end_render_pass();
+        drain_events();
+    }
+
+    ro_pack::emit_header_write(encoder_, slice, ro_pack_plan_scratch_);
+
+    ro_pack_pin_scratch_.clear();
+    ro_pack_pin_scratch_.push_back(slice.buffer_id);
+    if (!ro_pack_plan_scratch_.copies.empty()) {
+        const StateBridgeDevice::RoPackCopyPipeline copy_pass = device_.ro_pack_copy_pipeline(encoder_);
+        const uint32_t params_ring = device_.ensure_root_constant_ring(encoder_);
+        ro_pack_pin_scratch_.push_back(params_ring);
+        for (const ro_pack::CopyOp& op : ro_pack_plan_scratch_.copies) {
+            bool ring_wrapped = false;
+            const uint32_t params_off =
+                device_.allocate_root_constants(sizeof(ro_pack::CopyPassParams), &ring_wrapped);
+            if (ring_wrapped) {
+                diagnostics_ |= BridgeDiag::RootConstantRingWrapped;
+            }
+            const uint32_t copy_bg =
+                device_.ro_pack_copy_group(copy_pass, params_ring, op.src_buffer_id, op.dst_buffer_id, encoder_);
+            ro_pack::emit_copy_dispatch(encoder_, copy_pass.pipeline, copy_bg, params_ring, params_off, op);
+            ro_pack_pin_scratch_.push_back(op.src_buffer_id);
+            ro_pack_pin_scratch_.push_back(copy_bg);
+        }
+        compute_pipeline_bound_ = 0;
+        compute_groups_.clear();
+        compute_pass_valid_ = false;
+    }
+    note_recorded_resources(ro_pack_pin_scratch_);
+
+    ++stats_.ro_pack_dispatches;
+    stats_.ro_pack_copies += ro_pack_plan_scratch_.copies.size();
+    stats_.ro_pack_zero_entries += ro_pack_plan_scratch_.zero_entries;
+    stats_.ro_pack_pool_wraps += wrapped ? 1u : 0u;
+    *out_slice = slice;
+    return true;
+}
+
 bool CommandListBridge::prepare_render_draw() {
+    ro_pack::Slice ro_pack_slice{};
+    uint32_t ro_pack_bg = 0;
+    if (graphics_pso_ != nullptr && graphics_pso_->layout_ != nullptr && graphics_pso_->layout_->ro_pack &&
+        graphics_pso_->layout_->groups.size() > ro_pack::kBindGroup) {
+        if (!prepare_ro_pack(d3d::BindPoint::Graphics, graphics_pso_->layout_, graphics_pso_->ro_pack_plan_.get(),
+                             /*end_open_render_pass=*/true, &ro_pack_slice)) {
+            ++stats_.draws_skipped;
+            diagnostics_ |= BridgeDiag::DrawSkipped;
+            return false;
+        }
+        ro_pack_bg = device_.ro_pack_group3_bind_group(*graphics_pso_->layout_->groups[ro_pack::kBindGroup],
+                                                       ro_pack_slice, encoder_);
+        if (ro_pack_bg == 0) {
+            ++stats_.draws_skipped;
+            diagnostics_ |= BridgeDiag::DrawSkipped;
+            return false;
+        }
+        note_recorded_resource(ro_pack_bg);
+    }
+
     bool ok = false;
     // Attempt 1 may find fragment storage bindings redirected to intermediates that the pass has not
     // copied in yet: the pass ends, the conversions run, and attempt 2 reopens it (loadOp load).
@@ -7423,6 +7941,18 @@ bool CommandListBridge::prepare_render_draw() {
             ++stats_.draws_skipped;
             diagnostics_ |= BridgeDiag::DrawSkipped;
             return false;
+        }
+        if (ok && ro_pack_bg != 0) {
+            if (render_groups_.size() <= ro_pack::kBindGroup) {
+                render_groups_.resize(ro_pack::kBindGroup + 1u);
+            }
+            if (render_groups_[ro_pack::kBindGroup].bind_group_id != ro_pack_bg) {
+                const GpuSetBindGroup2Payload set{ro_pack::kBindGroup, ro_pack_bg, 0u, 0u};
+                encoder_.emit_pod(GpuOpcode::SetBindGroup2, set);
+                render_groups_[ro_pack::kBindGroup].bind_group_id = ro_pack_bg;
+                render_groups_[ro_pack::kBindGroup].clear_offsets();
+                render_groups_[ro_pack::kBindGroup].member = 0;
+            }
         }
         if (!ok) {
             break;
@@ -7598,6 +8128,20 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         diagnostics_ |= state->diagnostics_;
         device_.record_compute_pipeline(state->key_, state->cs_module_id_, state->layout_);
     }
+    // Phase 1 ro_pack: pack entries BEFORE setting the consumer's compute pipeline and bind groups
+    // so internal copy compute passes never overwrite the consumer's pipeline/group-0 bindings.
+    ro_pack::Slice ro_pack_slice{};
+    bool has_ro_pack_slice = false;
+    const bool rt_active_and_disabled = bind_point == d3d::BindPoint::Compute && state->layout_ != nullptr &&
+                                        state->layout_->rt_arena && !device_.options().rt_enabled;
+    if (!rt_active_and_disabled && state->layout_ != nullptr && state->layout_->ro_pack &&
+        state->layout_->groups.size() > ro_pack::kBindGroup) {
+        if (!prepare_ro_pack(bind_point, state->layout_, state->ro_pack_plan_.get(),
+                             /*end_open_render_pass=*/false, &ro_pack_slice)) {
+            return nullptr;
+        }
+        has_ro_pack_slice = true;
+    }
     if (!compute_pass_valid_ || compute_pipeline_bound_ != state->pipeline_id_) {
         encoder_.set_compute_pipeline(state->pipeline_id_);
         compute_groups_.clear();
@@ -7609,14 +8153,30 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         !apply_bind_groups(bind_point, state->layout_, state->plans_, &compute_groups_, false)) {
         return nullptr;
     }
-    if (bind_point == d3d::BindPoint::Compute && state->layout_ != nullptr && state->layout_->rt_arena &&
-        !prepare_rt_dispatch(state)) {
-        return nullptr;
+    if (bind_point == d3d::BindPoint::Compute && state->layout_ != nullptr && state->layout_->rt_arena) {
+        if (!prepare_rt_dispatch(state, has_ro_pack_slice ? &ro_pack_slice : nullptr)) {
+            return nullptr;
+        }
+    } else if (has_ro_pack_slice) {
+        const uint32_t group = device_.ro_pack_group3_bind_group(
+            *state->layout_->groups[ro_pack::kBindGroup], ro_pack_slice, encoder_);
+        if (group == 0) {
+            return nullptr;
+        }
+        note_recorded_resource(group);
+        const GpuSetBindGroup2Payload set{ro_pack::kBindGroup, group, 0u, 0u};
+        encoder_.emit_pod(GpuOpcode::SetBindGroup2, set);
+        if (compute_groups_.size() <= ro_pack::kBindGroup) {
+            compute_groups_.resize(ro_pack::kBindGroup + 1u);
+        }
+        compute_groups_[ro_pack::kBindGroup].bind_group_id = group;
+        compute_groups_[ro_pack::kBindGroup].clear_offsets();
+        compute_groups_[ro_pack::kBindGroup].member = 0;
     }
     return state;
 }
 
-bool CommandListBridge::prepare_rt_dispatch(ComputePipelineState* state) {
+bool CommandListBridge::prepare_rt_dispatch(ComputePipelineState* state, const ro_pack::Slice* ro_pack_slice) {
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
     ranges.swap(rt_ranges_);
     const std::vector<rt_residency::AddressSource>& sources = state->layout_->rt_address_sources;
@@ -7704,16 +8264,20 @@ bool CommandListBridge::prepare_rt_dispatch(ComputePipelineState* state) {
     }
     const uint32_t group = device_.rt_prepare_dispatch(*state->layout_->groups[rt_arena::kBindGroup], ranges, encoder_,
                                                        sources.empty() ? nullptr : &sources,
-                                                       sources.empty() ? nullptr : &in);
+                                                       sources.empty() ? nullptr : &in, ro_pack_slice);
     if (group == 0) {
         ++stats_.rt_skipped;
         return false;
     }
+    note_recorded_resource(group);
     const GpuSetBindGroup2Payload set{rt_arena::kBindGroup, group, 0u, 0u};
     encoder_.emit_packet(GpuOpcode::SetBindGroup2, &set, sizeof(set));
-    if (compute_groups_.size() > rt_arena::kBindGroup) {
-        compute_groups_[rt_arena::kBindGroup].bind_group_id = group;
+    if (compute_groups_.size() <= rt_arena::kBindGroup) {
+        compute_groups_.resize(rt_arena::kBindGroup + 1u);
     }
+    compute_groups_[rt_arena::kBindGroup].bind_group_id = group;
+    compute_groups_[rt_arena::kBindGroup].clear_offsets();
+    compute_groups_[rt_arena::kBindGroup].member = 0;
     ++stats_.rt_dispatches;
     return true;
 }

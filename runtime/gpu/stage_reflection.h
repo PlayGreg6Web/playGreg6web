@@ -99,6 +99,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <new>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -541,11 +542,15 @@ struct StageReflectionPoolStats {
 };
 StageReflectionPoolStats stage_reflection_pool_stats() noexcept;
 
+struct ReflectedBinding;
+
 namespace detail {
 uint32_t intern_inline_sampler_words(const uint32_t words[4]) noexcept;
 std::array<uint32_t, 4> lookup_inline_sampler_words(uint32_t id) noexcept;
 uint32_t intern_binding_ext(const ReflectedBindingExt& ext) noexcept;
 const ReflectedBindingExt& lookup_binding_ext(uint32_t id) noexcept;
+uint16_t intern_ro_pack_entries(std::span<const ReflectedBinding> entries) noexcept;
+std::span<const ReflectedBinding> lookup_ro_pack_entries(uint16_t id) noexcept;
 }  // namespace detail
 
 struct ReflectedBinding {
@@ -870,7 +875,24 @@ struct StageReflection {
     // (pack_key_code(key, shift)). 0 = numbered as translated.
     uint32_t group0_binding_shift = 0;
     ReflectedStage stage = ReflectedStage::Vertex;
-    bool has_mesh_output = false;
+    bool has_mesh_output : 1 = false;
+    // Phase 1 lossless over-limit read-only buffer mega-packing (`ro_pack`, @group(3) @binding(5),
+    // #2419, #663): set by a binding {"group": 3, "binding": 5, "kind": "read_only_storage",
+    // "source": {"ro_pack": true}} and/or stage-level "ro_pack": {"group": 3, "binding": 5,
+    // "entries": [...]}. Runtime-owned group 3 (not joined into groups 0..2); entries are stored in
+    // a deduplicated chunk pool so stages without `ro_pack` incur zero extra RAM.
+    bool has_ro_pack : 1 = false;
+    uint16_t ro_pack_pool_id_ = 0;
+
+    std::span<const ReflectedBinding> ro_pack_entries() const noexcept {
+        return detail::lookup_ro_pack_entries(ro_pack_pool_id_);
+    }
+    void set_ro_pack_entries(std::span<const ReflectedBinding> entries) noexcept {
+        ro_pack_pool_id_ = detail::intern_ro_pack_entries(entries);
+        if (!entries.empty()) {
+            has_ro_pack = true;
+        }
+    }
 };
 static_assert(sizeof(StageReflection) <= 64, "StageReflection must fit in a single 64-byte cache line");
 
