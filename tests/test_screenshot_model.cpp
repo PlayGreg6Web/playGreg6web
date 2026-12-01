@@ -5,6 +5,7 @@
 #include <fstream>
 
 #include "png_stored_decode.h"
+#include "test_scratch.h"
 
 using namespace playgta6::gpu::native_exec;
 
@@ -66,7 +67,7 @@ int main() {
     // Naming: timestamp shape and collision suffix.
     const std::string stamp = screenshot_timestamp(std::chrono::system_clock::now());
     CHECK(stamp.size() == 19 && stamp[8] == '-' && stamp[15] == '-');
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "pg6_shot_model_test";
+    const std::filesystem::path dir = std::filesystem::path(pg6_test::scratch_path("pg6_shot_model_test"));
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
     const auto path1 = screenshot_unique_path(dir, stamp);

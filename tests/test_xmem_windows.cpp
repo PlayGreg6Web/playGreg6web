@@ -15,6 +15,7 @@
 #include "os/win32_kernel.h"
 #include "os/xbox_scarlett.h"
 #include "os/xmem_windows.h"
+#include "test_scratch.h"
 
 namespace {
 
@@ -618,7 +619,8 @@ void test_native_shared_view_write_tracking() {
     // makes them fail, so they write inside a HostWriteScope, which keeps the page writable and
     // reported written, and stamps it written again when it ends.
     {
-        const char* path = "test_xmem_windows_r40.tmp";
+        const std::string path_str = pg6_test::scratch_path("test_xmem_windows_r40.tmp");
+        const char* path = path_str.c_str();
         if (std::FILE* f = std::fopen(path, "wb")) {
             const std::vector<uint8_t> fill(64, 0x5a);
             std::fwrite(fill.data(), 1, fill.size(), f);
@@ -647,7 +649,8 @@ void test_native_shared_view_write_tracking() {
     // The same through the guest CRT entry points: pg6_crt_fread into an armed page succeeds, and a
     // guest stdio buffer on an armed page (pg6_crt_setvbuf) is never handed to the kernel.
     {
-        const char* path = "test_xmem_windows_r40b.tmp";
+        const std::string path_str = pg6_test::scratch_path("test_xmem_windows_r40b.tmp");
+        const char* path = path_str.c_str();
         if (std::FILE* f = std::fopen(path, "wb")) {
             const std::vector<uint8_t> fill(8192, 0x6b);
             std::fwrite(fill.data(), 1, fill.size(), f);

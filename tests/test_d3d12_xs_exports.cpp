@@ -44,6 +44,7 @@
 #include "os/win32_loader.h"
 #include "os/xbox_scarlett.h"
 #include "os/xmem_windows.h"
+#include "test_scratch.h"
 
 namespace {
 
@@ -3505,7 +3506,7 @@ std::string id_hex(uint64_t v) {
 // G37: pipeline dump (d3d12_xs_dump.h) from synthetic stages, containers and draws.
 void test_xbox_pipeline_dump() {
     const std::filesystem::path dir =
-        std::filesystem::temp_directory_path() / ("pg6-dump-test-" + std::to_string(std::rand()));
+        std::filesystem::path(pg6_test::scratch_path("pg6-dump-test"));
     std::filesystem::remove_all(dir);
     {
         Fixture fx;
@@ -4781,7 +4782,7 @@ void test_xbox_compute_pipeline_dump_and_pack_resolve() {
     }
 
     const std::filesystem::path dir =
-        std::filesystem::temp_directory_path() / ("pg6-g50-compute-dump-" + std::to_string(std::rand()));
+        std::filesystem::path(pg6_test::scratch_path("pg6-g50-compute-dump"));
     std::filesystem::remove_all(dir);
     {
         std::array<uint8_t, 16> cs_digest{}, stream_digest{}, wrong_stage_digest{};

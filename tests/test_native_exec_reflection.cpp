@@ -9,6 +9,7 @@
 
 #include "gpu/native_exec/m1_model.h"
 #include "gpu/native_exec/reflection_model.h"
+#include "test_scratch.h"
 
 namespace {
 int g_failures = 0;
@@ -467,7 +468,7 @@ void write_pack(const std::string& path, uint32_t version, const std::vector<std
 
 void test_pack_and_sidecar_hashes() {
     for (uint32_t version : {1u, 2u}) {
-        const std::string path = "test_native_exec_reflection_v" + std::to_string(version) + ".wgsl.pack";
+        const std::string path = pg6_test::scratch_path("test_native_exec_reflection_v" + std::to_string(version) + ".wgsl.pack");
         const uint64_t hash = 0x1122334455667788ull;
         const std::string wgsl = "@fragment fn frag_entry() -> @location(0) vec4f { return vec4f(1.0); }";
         write_pack(path, version, {{hash, wgsl}});

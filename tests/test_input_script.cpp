@@ -15,6 +15,7 @@
 #include "guest/input_script.h"
 #include "os/game_input.h"
 #include "os/xbox_scarlett.h"
+#include "test_scratch.h"
 
 namespace {
 
@@ -340,7 +341,7 @@ void test_short_press_survives_a_slow_frame() {
 // record -> replay: the recorded host readings come back identical, in order, at their present index.
 void test_record_replay_round_trip() {
     namespace fs = std::filesystem;
-    const std::string path = (fs::temp_directory_path() / "playgta6_input_record_test.txt").string();
+    const std::string path = pg6_test::scratch_path("playgta6_input_record_test.txt");
     std::atomic<uint64_t> presents{0};
     std::vector<std::pair<uint64_t, playgta6::InputState>> truth;
     {

@@ -30,6 +30,7 @@
 #include "gpu/native_exec/shader_quarantine.h"
 #include "png_stored_decode.h"
 #include "gpu/native_exec/show_target_model.h"
+#include "test_scratch.h"
 
 namespace {
 int g_failures = 0;
@@ -1774,7 +1775,8 @@ void test_layout_fit_unused_group_over_limits(NativeExecutor& ex) {
     CHECK(s.device_errors == setup_errors);  // nothing in the frame
 }
 
-const char* kPackPath = "test_native_executor.wgsl.pack";
+const std::string kPackPathStr = pg6_test::scratch_path("test_native_executor.wgsl.pack");
+const char* kPackPath = kPackPathStr.c_str();
 
 void test_pack_and_formats(NativeExecutor& ex) {
     // A one-entry WGPK pack: a hash-only CreateShaderModule resolves through it.
@@ -2902,7 +2904,7 @@ void test_timers() {
     append(pack, static_cast<uint32_t>(16 + 20));
     append(pack, static_cast<uint32_t>(wgsl.size()));
     pack.insert(pack.end(), wgsl.begin(), wgsl.end());
-    const std::string path = "test_native_executor_timer.wgsl.pack";
+    const std::string path = pg6_test::scratch_path("test_native_executor_timer.wgsl.pack");
     {
         FILE* f = std::fopen(path.c_str(), "wb");
         CHECK(f != nullptr);
@@ -3094,7 +3096,7 @@ void test_timer_split(bool per_dispatch) {
     append(pack, static_cast<uint32_t>(light.size()));
     pack.insert(pack.end(), heavy.begin(), heavy.end());
     pack.insert(pack.end(), light.begin(), light.end());
-    const std::string path = per_dispatch ? "test_native_executor_timer_dispatch.wgsl.pack" : "test_native_executor_timer_split.wgsl.pack";
+    const std::string path = pg6_test::scratch_path(per_dispatch ? "test_native_executor_timer_dispatch.wgsl.pack" : "test_native_executor_timer_split.wgsl.pack");
     {
         FILE* f = std::fopen(path.c_str(), "wb");
         CHECK(f != nullptr);
@@ -3391,7 +3393,7 @@ void test_failed_pipeline_records_hash(NativeExecutor& ex) {
     append(pack, static_cast<uint32_t>(16 + 20));
     append(pack, static_cast<uint32_t>(wgsl.size()));
     pack.insert(pack.end(), wgsl.begin(), wgsl.end());
-    const std::string path = "test_native_executor_failhash.wgsl.pack";
+    const std::string path = pg6_test::scratch_path("test_native_executor_failhash.wgsl.pack");
     {
         std::ofstream f(path, std::ios::binary);
         f.write(reinterpret_cast<const char*>(pack.data()), static_cast<std::streamsize>(pack.size()));
@@ -3557,7 +3559,7 @@ void test_shader_workers(const char* wait_ms) {
         std::printf("shader workers: skipped (no implicit device synchronization)\n");
         return;
     }
-    const std::string path = "test_native_executor_workers.wgsl.pack";
+    const std::string path = pg6_test::scratch_path("test_native_executor_workers.wgsl.pack");
     const std::string wgsl = big_compute_wgsl(1500);  // ~180 KB: a module compile that takes a while
     CHECK(write_one_shader_pack(path, 0x00b16b00b5c0ffeeull, 3, wgsl));
     std::string err;
@@ -3655,8 +3657,8 @@ uint64_t replay_field(NativeExecutor& ex, const char* key) {
 
 void test_pipeline_replay() {
     namespace fs = std::filesystem;
-    const std::string pack = "test_native_executor_replay.wgsl.pack";
-    const std::string file = "test_native_executor_replay.pg6r";
+    const std::string pack = pg6_test::scratch_path("test_native_executor_replay.wgsl.pack");
+    const std::string file = pg6_test::scratch_path("test_native_executor_replay.pg6r");
     std::error_code ec;
     fs::remove(file, ec);
     CHECK(write_one_shader_pack(pack, 0x00c0ffee5eedf00dull, 3, big_compute_wgsl(20)));
@@ -3802,7 +3804,7 @@ void test_pipeline_replay() {
     }
     {
         // Another pack (other identity): the file is ignored, nothing is replayed.
-        const std::string other = "test_native_executor_replay2.wgsl.pack";
+        const std::string other = pg6_test::scratch_path("test_native_executor_replay2.wgsl.pack");
         CHECK(write_one_shader_pack(other, 0x00c0ffee5eedf00eull, 3, big_compute_wgsl(20)));
         auto ex = make(2);
         if (!ex) return;
@@ -3974,7 +3976,7 @@ void test_worker_group_metadata() {
     set_env("PG6_PIPELINE_WAIT_MS", "");
     if (!ex) { CHECK(status == NativeExecutor::CreateStatus::NoAdapter); return; }
     if (ex->stats().shader_workers == 0) return;
-    const std::string path = "test_worker_group_metadata.wgsl.pack";
+    const std::string path = pg6_test::scratch_path("test_worker_group_metadata.wgsl.pack");
     CHECK(write_one_shader_pack(path, 0x00b16b00b5c0ffeaull, 3, kComputeGroup3));
     CHECK(ex->load_wgsl_pack(path, &error));
     test_layout_fit_missing_group(*ex, true);
@@ -4001,7 +4003,7 @@ void test_shader_pack_identity(const char* raw_case) {
     if (!exu) { CHECK(status == NativeExecutor::CreateStatus::NoAdapter); return; }
     NativeExecutor& ex = *exu;
     if (ex.stats().shader_workers == 0) return;
-    const std::string path = "test_released_shader_source.wgsl.pack";
+    const std::string path = pg6_test::scratch_path("test_released_shader_source.wgsl.pack");
     const uint64_t hash = 0x00b16b00b5c0fff0ull;
     const std::string scenario = raw_case;
     // This comment makes the conservative fragment-output scanner return nullopt while the actual
@@ -4050,7 +4052,7 @@ void test_shader_pack_identity(const char* raw_case) {
     run(ex, setup);
     // The v1 packet waits for worker materialization. Replacing the pack must not change the
     // source metadata of an existing module that was already compiled from the first pack.
-    const std::string other = "test_released_shader_replacement.wgsl.pack";
+    const std::string other = pg6_test::scratch_path("test_released_shader_replacement.wgsl.pack");
     if (scenario == "missing") {
         CHECK(write_one_shader_pack(other, hash + 1, 3, "@compute @workgroup_size(1) fn cs_main() {}"));
         CHECK(ex.load_wgsl_pack(other, &error));
@@ -4381,7 +4383,7 @@ void test_depth_read_no_float32_filterable() {
 // --screenshot-at on a headless executor: present 1 is read back asynchronously, converted from the
 // bgra8 swapchain and written as a PNG whose pixels are the frame (no letterbox, no blit re-encode).
 void test_screenshot() {
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "pg6_shot_gpu_test";
+    const std::filesystem::path dir = std::filesystem::path(pg6_test::scratch_path("pg6_shot_gpu_test"));
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     ExecutorOptions opts;
@@ -4615,7 +4617,8 @@ void test_show_target() {
 
 // Read-only: with --show-target the per-frame digest of the guest's stream image is the same as without.
 void test_show_target_read_only() {
-    const char* paths[2] = {"test_show_target_digest_a.txt", "test_show_target_digest_b.txt"};
+    const std::string path_strs[2] = {pg6_test::scratch_path("test_show_target_digest_a.txt"), pg6_test::scratch_path("test_show_target_digest_b.txt")};
+    const char* paths[2] = {path_strs[0].c_str(), path_strs[1].c_str()};
     for (int i = 0; i < 2; ++i) {
         std::remove(paths[i]);
         ExecutorOptions opts;
@@ -4655,7 +4658,8 @@ void test_show_target_read_only() {
 // one without, the canvas shows the box top-left (a 65 % black over the red frame; it covers this tiny canvas), and
 // switching it off restores the plain frame.
 void test_overlay_read_only() {
-    const char* paths[2] = {"test_overlay_digest_a.txt", "test_overlay_digest_b.txt"};
+    const std::string path_strs[2] = {pg6_test::scratch_path("test_overlay_digest_a.txt"), pg6_test::scratch_path("test_overlay_digest_b.txt")};
+    const char* paths[2] = {path_strs[0].c_str(), path_strs[1].c_str()};
     for (int i = 0; i < 2; ++i) {
         std::remove(paths[i]);
         ExecutorOptions opts;
@@ -6811,7 +6815,7 @@ void test_pipeline_pass_formats(NativeExecutor& ex) {
 // Each run of passes is also copied when it ends: tex 100, green in pass 0 and cleared black again in pass 3,
 // is BLACK at the end of the frame but green in pass 0's run-end copy.
 void test_dump_targets() {
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "pg6_dump_targets_gpu_test";
+    const std::filesystem::path dir = std::filesystem::path(pg6_test::scratch_path("pg6_dump_targets_gpu_test"));
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     ExecutorOptions opts;
@@ -7740,7 +7744,7 @@ diagnostic(off, derivative_uniformity);
 
     // 2) Pack-backed shader-worker materialization path (std-pack boot path).
     {
-        const std::string pack_path = "test_rt_bvh_prelude_compute.wgsl.pack";
+        const std::string pack_path = pg6_test::scratch_path("test_rt_bvh_prelude_compute.wgsl.pack");
         const uint64_t hash = 0x00b16b00b5c02348ull;
         CHECK(write_one_shader_pack(pack_path, hash, 3, kRtComputeWgsl));
 

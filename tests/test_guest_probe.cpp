@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "guest/guest_probe.h"
+#include "test_scratch.h"
 
 namespace {
 int g_failures = 0;
@@ -182,7 +183,7 @@ void test_probe_set() {
     std::string e;
     CHECK(parse_probe_spec("0x2000:b:max=2:args=1", &specs[0], &e));
     CHECK(parse_probe_spec("0x1000:a:args=2", &specs[1], &e));
-    const std::string path = "test_guest_probe_out.jsonl";
+    const std::string path = pg6_test::scratch_path("test_guest_probe_out.jsonl");
     set.configure(specs, path, 100);
     CHECK(set.active() && set.size() == 2);
     CHECK(set.find(0x1000) == 0 && set.find(0x2000) == 1 && set.find(0x1800) == -1 && set.find(0x3000) == -1 &&
@@ -257,7 +258,7 @@ void test_frames_and_exit_lines() {
     ProbeSet set;
     std::vector<ProbeSpec> specs(1);
     CHECK(parse_probe_spec("0x1000:fn:ret", &specs[0], &e));
-    const std::string path = "test_guest_probe_exit.jsonl";
+    const std::string path = pg6_test::scratch_path("test_guest_probe_exit.jsonl");
     set.configure(specs, path, 100);
     FakeMem m;
     ProbeHit h;
@@ -372,7 +373,7 @@ void test_ring_buffer_wrap_and_concurrency() {
         std::snprintf(buf, sizeof(buf), "0x%x:t%d:ret:max=100", 0x3000 + i * 0x100, i);
         CHECK(parse_probe_spec(buf, &specs[i], &err));
     }
-    const std::string path = "test_guest_probe_mt.jsonl";
+    const std::string path = pg6_test::scratch_path("test_guest_probe_mt.jsonl");
     constexpr uint64_t kBudget = 40;
     set.configure(specs, path, kBudget);
     std::vector<std::thread> workers;

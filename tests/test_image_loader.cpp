@@ -9,6 +9,7 @@
 #include "os/image_loader.h"
 #include "os/vmem.h"
 #include "os/win32_loader.h"
+#include "test_scratch.h"
 
 namespace {
 
@@ -447,7 +448,7 @@ void test_large_section_lazy_commit() {
         {".rdata", 0x31000, 0x11000, R, 0, pattern(13, 0x11000), 0x40000040},
     };
     const std::vector<uint8_t> bytes = write_container(img);
-    const std::string path = "test_image_loader_lazy.pgim";
+    const std::string path = pg6_test::scratch_path("test_image_loader_lazy.pgim");
     std::FILE* wf = std::fopen(path.c_str(), "wb");
     CHECK(wf != nullptr);
     if (wf == nullptr) {

@@ -17,6 +17,7 @@
 #include <emmintrin.h>
 
 #include "guest/hw_watch.h"
+#include "test_scratch.h"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -239,7 +240,7 @@ uint64_t addr_of(volatile uint8_t* p) {
 // stores are two traps. This is what tells a single wide guest store from a split one.
 void test_traps() {
     alignas(16) static volatile uint8_t buf[64] = {};
-    const std::string path = "test_hw_watch.jsonl";
+    const std::string path = pg6_test::scratch_path("test_hw_watch.jsonl");
     HwWatchSpec lo, hi;
     std::string err;
     char spec[64];
@@ -291,7 +292,7 @@ void test_chain_moves() {
     alignas(16) static volatile uint8_t obj_a[64] = {};
     alignas(16) static volatile uint8_t obj_b[64] = {};
     static volatile uint64_t global = 0xffffffff00020000ull;
-    const std::string path = "test_hw_watch_chain.jsonl";
+    const std::string path = pg6_test::scratch_path("test_hw_watch_chain.jsonl");
     HwWatchSpec w;
     std::string err;
     char spec[64];
@@ -336,7 +337,7 @@ void test_chain_three_levels() {
     alignas(16) static volatile uint8_t frame[0x100] = {};
     static volatile uint64_t global = 0;
     *reinterpret_cast<volatile uint64_t*>(manager + 0x910) = 0x41821baac49ffab0ull;
-    const std::string path = "test_hw_watch_three.jsonl";
+    const std::string path = pg6_test::scratch_path("test_hw_watch_three.jsonl");
     HwWatchSpec w;
     std::string err;
     char spec[80];
@@ -376,7 +377,7 @@ void test_slow_arm() {
     static std::atomic<uint32_t> slow_tid{0};
     static std::atomic<int> slow_jobs{0};
     static std::atomic<int> phase{0};
-    const std::string path = "test_hw_watch_slow.jsonl";
+    const std::string path = pg6_test::scratch_path("test_hw_watch_slow.jsonl");
     HwWatchSpec w;
     std::string err;
     char spec[64];
@@ -449,7 +450,7 @@ bool read_debug_registers(std::thread& t, uint64_t* dr0, uint64_t* dr7) {
 // reported armed (on_armed) once its registers really hold the watch, and must then trap its store.
 void test_threads_started_during_arming() {
     alignas(16) static volatile uint8_t buf[64] = {};
-    const std::string path = "test_hw_watch_start.jsonl";
+    const std::string path = pg6_test::scratch_path("test_hw_watch_start.jsonl");
     HwWatchSpec w;
     std::string err;
     char spec[64];

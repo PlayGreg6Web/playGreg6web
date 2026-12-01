@@ -15,6 +15,7 @@
 #include "bcpack_synthetic.h"
 #include "os/bcpack.h"
 #include "os/surface_blocks.h"
+#include "test_scratch.h"
 
 namespace {
 
@@ -167,7 +168,7 @@ void test_tables_file_and_active() {
     CHECK(!bp::load_tables_file("this/file/does/not/exist.bin", &error));
     CHECK(error.find("cannot open") != std::string::npos);
     const std::vector<uint8_t> file = sy::Builder::full().file();
-    const std::string path = "test_bcpack_synthetic_tables.tmp";
+    const std::string path = pg6_test::scratch_path("test_bcpack_synthetic_tables.tmp");
     std::FILE* out = std::fopen(path.c_str(), "wb");
     CHECK(out != nullptr);
     if (out != nullptr) {
@@ -1969,7 +1970,7 @@ void test_hardening_and_fast_div() {
 
     // 6. load_tables_file() rejects oversized (> 64 MiB) files cleanly instead of truncating.
     {
-        const std::string path = "test_bcpack_oversized.tmp";
+        const std::string path = pg6_test::scratch_path("test_bcpack_oversized.tmp");
         std::FILE* f = std::fopen(path.c_str(), "wb");
         CHECK(f != nullptr);
         if (f != nullptr) {

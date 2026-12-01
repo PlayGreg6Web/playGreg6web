@@ -24,6 +24,7 @@
 #include "os/xgameruntime.h"
 #include "os/xgameruntime_provider.h"
 #include "os/xgamesave_local.h"
+#include "test_scratch.h"
 
 namespace {
 
@@ -713,7 +714,7 @@ void test_query_api() {
         // XGameSave (O34): a local provider. s3 hands out a handle, s4 completes through the
         // XAsync queue and s5 returns the handle, s6 closes it. A null block / user is invalid.
         namespace gs = playgta6::os::gdk::gamesave;
-        const std::filesystem::path dir = std::filesystem::temp_directory_path() / "pg6_o34_provider_test";
+        const std::filesystem::path dir = std::filesystem::path(pg6_test::scratch_path("pg6_o34_provider_test"));
         std::filesystem::remove_all(dir);
         gs::set_save_dir(dir.string());
         const uint64_t save = fx.query(com::make_guid("704c3f58-e629-4cc2-b197-30511b996fe2"),
@@ -1579,7 +1580,7 @@ void test_launch_new_game() {
 void test_o52_story_mode_saves_and_zero_leak() {
     namespace gdk = playgta6::os::gdk;
     namespace gs = playgta6::os::gdk::gamesave;
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "pg6_o52_provider_test";
+    const std::filesystem::path dir = std::filesystem::path(pg6_test::scratch_path("pg6_o52_provider_test"));
     std::filesystem::remove_all(dir);
     gs::set_save_dir(dir.string());
 
@@ -1873,7 +1874,7 @@ void test_perf_query_api_handles_and_strings() {
         const uint64_t str_va = two_pages + playgta6::os::kPageSize - sizeof(name);
         CHECK(fx.arena.write(str_va, name, sizeof(name)));
 
-        const std::filesystem::path dir = std::filesystem::temp_directory_path() / "pg6_edge_str_test";
+        const std::filesystem::path dir = std::filesystem::path(pg6_test::scratch_path("pg6_edge_str_test"));
         std::filesystem::remove_all(dir);
         gs::set_save_dir(dir.string());
 

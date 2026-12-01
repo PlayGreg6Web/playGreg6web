@@ -39,6 +39,7 @@
 #include "os/xbox_scarlett.h"
 #include "os/xbox_scarlett_guest.h"
 #include "wasm_boot.h"
+#include "test_scratch.h"
 
 namespace {
 
@@ -1349,7 +1350,7 @@ void test_program_boot_pipeline_dump_triggers() {
     {
         env_guard.unset();
         const std::filesystem::path temp_dir =
-            std::filesystem::temp_directory_path() / "pg6_test_wasm_boot_explicit_dump";
+            std::filesystem::path(pg6_test::scratch_path("pg6_test_wasm_boot_explicit_dump"));
         std::error_code ec;
         std::filesystem::remove_all(temp_dir, ec);
 
@@ -1392,7 +1393,7 @@ void test_program_boot_pipeline_dump_triggers() {
     // 3. PG6_DUMP_PIPELINES environment variable activates dumping when config dir is empty.
     {
         const std::filesystem::path temp_dir =
-            std::filesystem::temp_directory_path() / "pg6_test_wasm_boot_env_dump";
+            std::filesystem::path(pg6_test::scratch_path("pg6_test_wasm_boot_env_dump"));
         std::error_code ec;
         std::filesystem::remove_all(temp_dir, ec);
         env_guard.set(temp_dir.string());

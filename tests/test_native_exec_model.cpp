@@ -49,6 +49,7 @@
 #include "gpu/native_exec/stream_model.h"
 #include "gpu/native_exec/target_dump_model.h"
 #include "gpu/native_exec/usage_scope_model.h"
+#include "test_scratch.h"
 
 namespace {
 int g_failures = 0;
@@ -350,7 +351,8 @@ void test_pack() {
     u32(static_cast<uint32_t>(b.size()));
     pack.insert(pack.end(), a.begin(), a.end());
     pack.insert(pack.end(), b.begin(), b.end());
-    const char* path = "test_native_exec_model.wgsl.pack";
+    const std::string path_str = pg6_test::scratch_path("test_native_exec_model.wgsl.pack");
+    const char* path = path_str.c_str();
     FILE* f = std::fopen(path, "wb");
     CHECK(f != nullptr);
     if (!f) return;
@@ -379,7 +381,8 @@ void test_pack() {
     w64(0x2222); v2.push_back(2); v2.insert(v2.end(), 3, 0); w32(static_cast<uint32_t>(b.size())); w64(ds2 + a.size());
     v2.insert(v2.end(), a.begin(), a.end());
     v2.insert(v2.end(), b.begin(), b.end());
-    const char* path2 = "test_native_exec_model_v2.wgsl.pack";
+    const std::string path2_str = pg6_test::scratch_path("test_native_exec_model_v2.wgsl.pack");
+    const char* path2 = path2_str.c_str();
     FILE* f2 = std::fopen(path2, "wb");
     CHECK(f2 != nullptr);
     if (!f2) return;
@@ -397,7 +400,8 @@ void test_pack() {
 
     // Both native pack loading formats reject all reserved bytes without exposing
     // earlier entries of the rejected file. A v3 artifact is never loaded here.
-    const char* invalid_path = "test_native_exec_model_invalid.pack";
+    const std::string invalid_path_str = pg6_test::scratch_path("test_native_exec_model_invalid.pack");
+    const char* invalid_path = invalid_path_str.c_str();
     for (const auto& valid : {pack, v2}) {
         for (size_t reserved = 9; reserved < 12; ++reserved) {
             auto invalid = valid;

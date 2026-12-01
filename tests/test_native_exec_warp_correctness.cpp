@@ -24,6 +24,7 @@
 #include "gpu/gpu_time.h"
 #include "gpu/native_exec/native_executor.h"
 #include "gpu/state_bridge.h"
+#include "test_scratch.h"
 
 namespace {
 int g_failures = 0;
@@ -428,8 +429,10 @@ uint64_t replay_field(NativeExecutor& ex, const char* key) {
     return std::strtoull(j.c_str() + k + std::strlen(key) + 4, nullptr, 10);
 }
 
-const char* kPack = "test_native_exec_warp_correctness.wgsl.pack";
-const char* kReplayFile = "test_native_exec_warp_correctness.pg6r";
+const std::string kPackStr = pg6_test::scratch_path("test_native_exec_warp_correctness.wgsl.pack");
+const char* kPack = kPackStr.c_str();
+const std::string kReplayFileStr = pg6_test::scratch_path("test_native_exec_warp_correctness.pg6r");
+const char* kReplayFile = kReplayFileStr.c_str();
 
 // Runs `frames` of the stream (draws: every segment ends with a cell draw) and reads everything back. `expect_replay`
 // (a replay file recorded earlier) is checked by the caller through the returned JSON.

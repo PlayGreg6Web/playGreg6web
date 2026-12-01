@@ -50,6 +50,7 @@
 #include "os/threading.h"
 #include "os/xbox_scarlett.h"
 #include "os/xbox_scarlett_guest.h"
+#include "test_scratch.h"
 
 // After the project headers: they declare their own HRESULT in a namespace.
 #ifdef _WIN32
@@ -378,8 +379,10 @@ uint64_t json_field(const std::string& j, const char* block, const char* key) {
     return std::strtoull(j.c_str() + k + std::strlen(key) + 4, nullptr, 10);
 }
 
-const char* kPack = "test_native_exec_thread_budget.wgsl.pack";
-const char* kReplayFile = "test_native_exec_thread_budget.pg6r";
+const std::string kPackStr = pg6_test::scratch_path("test_native_exec_thread_budget.wgsl.pack");
+const char* kPack = kPackStr.c_str();
+const std::string kReplayFileStr = pg6_test::scratch_path("test_native_exec_thread_budget.pg6r");
+const char* kReplayFile = kReplayFileStr.c_str();
 
 struct PhaseResult {
     bool no_adapter = false;

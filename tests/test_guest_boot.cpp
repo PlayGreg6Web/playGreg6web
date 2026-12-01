@@ -43,6 +43,7 @@
 #include "os/win32_compat.h"
 #include "os/win32_sync.h"
 #include "os/xgameruntime_provider.h"
+#include "test_scratch.h"
 
 // Boot sequence tests: a synthetic PGIM image (PE headers with a TLS directory, IAT, TLS template)
 // and hand-written guest-convention functions standing in for lifted code. Like lifted code they
@@ -2932,7 +2933,7 @@ void test_lean_dispatch_observer() {
         CHECK(!g_o42.lean_observer);
     }
     {
-        const std::string path = "test_lean_observer_targets.tmp.txt";
+        const std::string path = pg6_test::scratch_path("test_lean_observer_targets.tmp.txt");
         std::remove(path.c_str());
         static std::string s_path;
         s_path = path;

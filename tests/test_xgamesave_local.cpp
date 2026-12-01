@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "os/xgamesave_local.h"
+#include "test_scratch.h"
 
 namespace gs = playgta6::os::gdk::gamesave;
 namespace fs = std::filesystem;
@@ -461,7 +462,7 @@ void test_large_blob_and_concurrent_rw(const fs::path& base) {
 }
 
 int main() {
-    const fs::path base = fs::temp_directory_path() / "pg6_o34_store_test";
+    const fs::path base = fs::path(pg6_test::scratch_path("pg6_o34_store_test"));
     fs::remove_all(base);
     fs::create_directories(base);
     test_containers_and_blobs(base);

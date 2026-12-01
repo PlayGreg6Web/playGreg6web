@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "guest/indirect_targets.h"
+#include "test_scratch.h"
 
 namespace {
 
@@ -99,7 +100,7 @@ void test_cache_matches_reference() {
 int main() {
     test_cache_matches_reference();
 
-    const std::string path = "test_indirect_targets.tmp.txt";
+    const std::string path = pg6_test::scratch_path("test_indirect_targets.tmp.txt");
     std::remove(path.c_str());
 
     IndirectTargetCollector c;

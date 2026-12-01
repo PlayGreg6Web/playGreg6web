@@ -20,6 +20,7 @@
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
 #include "os/xbox_scarlett.h"
+#include "test_scratch.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -236,7 +237,8 @@ void test_crt_host_stream(const std::string& path) {
     }
 
     // fwrite: a kernel read of a buffer the guest never touched (zeros) must not fail.
-    const char* out_path = "test_lazy_host_access_out.tmp";
+    const std::string out_path_str = pg6_test::scratch_path("test_lazy_host_access_out.tmp");
+    const char* out_path = out_path_str.c_str();
     p = fresh_lazy_buffer(&va);
     if (p != nullptr) {
         // Negative control: the kernel cannot read the untouched pages.
@@ -323,7 +325,7 @@ int main() {
     // Installed before any lazy commit registers the commit handler, at the end of the chain
     // (like the boot harness's crash handler): it must never see a lazy-commit fault.
     void* last = ::AddVectoredExceptionHandler(0, &crash_like_handler);
-    const std::string path = make_host_file("test_lazy_host_access.tmp", kSize);
+    const std::string path = make_host_file(pg6_test::scratch_path("test_lazy_host_access.tmp").c_str(), kSize);
     HANDLE host = ::CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                 FILE_ATTRIBUTE_NORMAL, nullptr);
     CHECK(host != INVALID_HANDLE_VALUE);

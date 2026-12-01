@@ -15,6 +15,7 @@
 #include "abi/playgta6_abi.h"
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
+#include "test_scratch.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1392,7 +1393,8 @@ void test_lazy_commit_savings_and_first_touch() {
 
     // HostWriteScope eagerly materializes before a Windows kernel write (fread).
     {
-        const char* path = "test_vmem_lazy_io.tmp";
+        const std::string path_str = pg6_test::scratch_path("test_vmem_lazy_io.tmp");
+        const char* path = path_str.c_str();
         if (std::FILE* f = std::fopen(path, "wb")) {
             std::vector<uint8_t> payload(128 * 1024, 0x3D);
             std::fwrite(payload.data(), 1, payload.size(), f);

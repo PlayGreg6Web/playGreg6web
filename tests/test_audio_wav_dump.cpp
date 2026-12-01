@@ -9,6 +9,7 @@
 
 #include "os/audio_downmix.h"
 #include "os/audio_wav_dump.h"
+#include "test_scratch.h"
 
 namespace {
 int g_failures = 0;
@@ -27,7 +28,7 @@ uint16_t rd16(const unsigned char* p) { return static_cast<uint16_t>(p[0] | (p[1
 int main() {
     namespace wd = playgta6::os::audio_wav_dump;
     namespace ad = playgta6::os::audio_downmix;
-    const auto path = std::filesystem::temp_directory_path() / "pg6_audio_dump_test.wav";
+    const auto path = std::filesystem::path(pg6_test::scratch_path("pg6_audio_dump_test.wav"));
     const std::string p = path.string();
     {
         wd::Writer w;

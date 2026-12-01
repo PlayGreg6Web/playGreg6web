@@ -15,6 +15,7 @@
 #include "gpu/cmd_encoder.h"
 #include "gpu/frame_capture.h"
 #include "os/os_shim.h"
+#include "test_scratch.h"
 
 namespace {
 
@@ -69,7 +70,7 @@ void submit(const CommandEncoder& e) {
 }
 
 void test_capture_omits_payloads_and_stops() {
-    const std::string path = (std::filesystem::temp_directory_path() / "pg6_test_capture.pg6trace").string();
+    const std::string path = pg6_test::scratch_path("pg6_test_capture.pg6trace");
     fc::FrameCaptureConfig config;
     config.path = path;
     config.frames = 2;
@@ -142,7 +143,7 @@ void test_capture_omits_payloads_and_stops() {
 }
 
 void test_capture_keeps_payloads_on_request() {
-    const std::string path = (std::filesystem::temp_directory_path() / "pg6_test_capture_full.pg6trace").string();
+    const std::string path = pg6_test::scratch_path("pg6_test_capture_full.pg6trace");
     fc::FrameCaptureConfig config;
     config.path = path;
     config.frames = 1;
@@ -166,7 +167,7 @@ void test_capture_keeps_payloads_on_request() {
 }
 
 void test_capture_thins_large_uploads() {
-    const std::string path = (std::filesystem::temp_directory_path() / "pg6_test_capture_thin.pg6trace").string();
+    const std::string path = pg6_test::scratch_path("pg6_test_capture_thin.pg6trace");
     fc::FrameCaptureConfig config;
     config.path = path;
     config.frames = 1;
@@ -216,7 +217,7 @@ void test_capture_thins_large_uploads() {
 void test_capture_deferred_start() {
     // Late start: before frame_capture_begin, objects are written, writes held (a buffer merged,
     // a texture region replaced by a covering write, a destroyed one dropped), commands dropped.
-    const std::string path = (std::filesystem::temp_directory_path() / "pg6_test_capture_late.pg6trace").string();
+    const std::string path = pg6_test::scratch_path("pg6_test_capture_late.pg6trace");
     fc::FrameCaptureConfig config;
     config.path = path;
     config.frames = 1;
@@ -298,7 +299,7 @@ void test_disabled_fast_path_buffered_io_and_deferred_omit() {
     CHECK(fc::frame_capture_frames() == prev_frames);
 
     // 2. Buffered I/O spanning > 256 KiB buffer flush + direct large-packet write (> 256 KiB).
-    const std::string path_big = (std::filesystem::temp_directory_path() / "pg6_test_capture_bufio.pg6trace").string();
+    const std::string path_big = pg6_test::scratch_path("pg6_test_capture_bufio.pg6trace");
     fc::FrameCaptureConfig cfg;
     cfg.path = path_big;
     cfg.frames = 1;
@@ -336,7 +337,7 @@ void test_disabled_fast_path_buffered_io_and_deferred_omit() {
 
     // 3. Deferred capture with keep_payloads=false (exercises zero-copy write_packet_parts omit path)
     //    and JSON counter escaping.
-    const std::string path_def = (std::filesystem::temp_directory_path() / "pg6_test_capture_def_omit.pg6trace").string();
+    const std::string path_def = pg6_test::scratch_path("pg6_test_capture_def_omit.pg6trace");
     fc::FrameCaptureConfig dcfg;
     dcfg.path = path_def;
     dcfg.frames = 1;

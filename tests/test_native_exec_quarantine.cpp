@@ -8,6 +8,7 @@
 
 #include "gpu/drop_table.h"
 #include "gpu/native_exec/shader_quarantine.h"
+#include "test_scratch.h"
 
 namespace {
 int g_failures = 0;
@@ -92,7 +93,7 @@ int main(int argc, char** argv) {
 
     // persist_auto_file (the --auto-quarantine write in boot_main.cpp).
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / ("pg6_aq_" + std::to_string(std::rand()));
+    const fs::path dir = fs::path(pg6_test::scratch_path("pg6_aq"));
     fs::create_directories(dir);
     const std::string file = (dir / "auto.txt").string();
     CHECK(ShaderQuarantine::persist_auto_file(file, {}) == 0 && !fs::exists(file));  // nothing to add: no file
