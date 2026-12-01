@@ -163,7 +163,7 @@ void test_malformed() {
 }
 void test_file_roundtrip_and_ordering() {
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / "pg6_prewarm_host_test";
+    const fs::path dir = fs::temp_directory_path() / ("pg6_prewarm_host_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::remove_all(dir);
     const std::string path = (dir / "sub" / "title.pg6w").string();
 
@@ -884,7 +884,7 @@ void test_v2_save_load_stress_256() {
     CHECK(bytes[4] == kPrewarmListVersionPipelines);
 
     // Roundtrip through fast one-shot file read/write too.
-    const fs::path dir = fs::temp_directory_path() / "pg6_prewarm_stress_256";
+    const fs::path dir = fs::temp_directory_path() / ("pg6_prewarm_stress_256_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::remove_all(dir);
     const std::string path = (dir / "stress.pg6w").string();
     CHECK(write_warm_list_file(path, bytes));

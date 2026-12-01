@@ -3433,7 +3433,11 @@ void test_failed_pipeline_records_hash(NativeExecutor& ex) {
 // Dawn's compiled blobs persist in an on-disk cache that a second executor reuses.
 void test_async_pipelines_and_blob_cache() {
     namespace fs = std::filesystem;
-    const fs::path root = fs::temp_directory_path() / "pg6_native_exec_blob_test";
+    // A directory of its own per process: a fixed name let a concurrent run of this test (another worktree,
+    // a CI shard) delete or rewrite the blobs between the two devices, so the second one missed them.
+    const fs::path root = fs::temp_directory_path() /
+                          ("pg6_native_exec_blob_test_" +
+                           std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::error_code ec;
     fs::remove_all(root, ec);
     ExecutorOptions opts;
