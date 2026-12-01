@@ -718,6 +718,7 @@ private:
     friend class CommandListBridge;
     friend class GraphicsPipelineState;
     friend class ComputePipelineState;
+    friend class MeshPipelineState;
     friend struct StencilTwinDawnTestAccess;  // tests/test_native_executor.cpp
     friend uint64_t hash_sampler_payload(const GpuCreateSampler2Payload& payload) noexcept;
     friend uint64_t hash_view_record(const ViewRecord& record) noexcept;
@@ -889,6 +890,73 @@ private:
         }
     };
 
+    // #2419 / #663: Deduplicated immutable BindGroupPlan vectors shared across PSOs that share the
+    // same (root signature content, interned pipeline layout, pipeline stage mask). Held via weak_ptr
+    // so entries automatically expire when the last referencing PSO / command list drops its ref.
+    using BindGroupPlanVec = std::vector<d3d::BindGroupPlan>;
+    using SharedBindGroupPlans = std::shared_ptr<const BindGroupPlanVec>;
+    struct BindGroupPlanCacheKey {
+        uint64_t root_signature_hash = 0;
+        const PipelineLayoutRecord* layout = nullptr;
+        uint32_t pipeline_stages = 0;
+        uint32_t root_signature_flags = 0;
+        uint32_t root_signature_params = 0;
+        uint32_t root_signature_slots = 0;
+        bool operator==(const BindGroupPlanCacheKey& o) const noexcept {
+            return root_signature_hash == o.root_signature_hash && layout == o.layout &&
+                   pipeline_stages == o.pipeline_stages && root_signature_flags == o.root_signature_flags &&
+                   root_signature_params == o.root_signature_params &&
+                   root_signature_slots == o.root_signature_slots;
+        }
+    };
+    struct BindGroupPlanCacheKeyHash {
+        size_t operator()(const BindGroupPlanCacheKey& k) const noexcept {
+            uint64_t h = splitmix64(k.root_signature_hash);
+            h = hash_combine64(h, reinterpret_cast<uintptr_t>(k.layout));
+            h = hash_combine64(h, (uint64_t{k.pipeline_stages} << 32) | k.root_signature_flags);
+            h = hash_combine64(h, (uint64_t{k.root_signature_params} << 32) | k.root_signature_slots);
+            return static_cast<size_t>(h);
+        }
+    };
+    struct BindGroupPlanCache {
+        mutable std::mutex mutex;
+        std::unordered_map<BindGroupPlanCacheKey, std::weak_ptr<const BindGroupPlanVec>, BindGroupPlanCacheKeyHash>
+            entries;
+    };
+
+    // #2419 / #663: Deduplicated graphics render state held by lazy MeshPipelineState objects until
+    // first DispatchMesh materializes their GraphicsPipelineState. Held via weak_ptr so unused states
+    // expire automatically when their mesh PSOs materialize or are destroyed.
+    struct MeshDrawState {
+        uint64_t ds = 0;
+        uint64_t hs = 0;
+        uint64_t gs = 0;
+        uint64_t as = 0;
+        uint64_t ms = 0;
+        uint32_t ps_output_mask = 0xFFu;
+        bool stream_output_enabled = false;
+        pso::D3D12BlendDesc blend_state{};
+        uint32_t sample_mask = pso::kD3D12DefaultSampleMask;
+        pso::D3D12RasterizerDesc rasterizer_state{};
+        pso::D3D12DepthStencilDesc depth_stencil_state{};
+        pso::D3D12IndexBufferStripCutValue ib_strip_cut_value = pso::D3D12IndexBufferStripCutValue::Disabled;
+        pso::D3D12PrimitiveTopologyType primitive_topology_type = pso::D3D12PrimitiveTopologyType::Triangle;
+        uint32_t num_render_targets = 0;
+        pso::DxgiFormat rtv_formats[pso::kD3D12SimultaneousRenderTargetCount] = {};
+        pso::DxgiFormat dsv_format = pso::DxgiFormat::UNKNOWN;
+        pso::DxgiSampleDesc sample_desc{};
+
+        bool operator==(const MeshDrawState& o) const noexcept;
+    };
+    struct MeshDrawStateHash {
+        size_t operator()(const MeshDrawState& s) const noexcept;
+    };
+    using SharedMeshDrawState = std::shared_ptr<const MeshDrawState>;
+    struct MeshDrawStateCache {
+        mutable std::mutex mutex;
+        std::unordered_map<MeshDrawState, std::weak_ptr<const MeshDrawState>, MeshDrawStateHash> entries;
+    };
+
     static ViewKey make_view_key(const ViewRecord& record) noexcept;
     static SamplerKey make_sampler_key(const GpuCreateSampler2Payload& payload) noexcept;
     bool is_depth_resource(uint32_t resource_id) const;
@@ -917,6 +985,8 @@ public:
     uint32_t test_intern_view(const ViewRecord& record) const { return intern_view(record); }
     size_t device_shared_bind_group_count() const;
     size_t warm_shared_bind_group_count() const;
+    size_t cached_bind_group_plan_count() const;
+    size_t cached_mesh_draw_state_count() const;
 
     // Global guest-side bind-group budget across all command lists (#1077).
     gpu::BindGroupBudget& bind_group_budget() noexcept { return bind_group_budget_; }
@@ -1031,6 +1101,13 @@ private:
     // The output buffer's bind group for runtime group layout `group` (created through `encoder`
     // on first use).
     uint32_t mesh_output_group(const GroupLayoutRecord& group, CommandEncoder& encoder);
+    // #2419 / #663: interns immutable BindGroupPlan vectors across PSOs via weak_ptr table.
+    SharedBindGroupPlans intern_bind_group_plans(const d3d::RootSignature& root_signature,
+                                                 const PipelineLayoutRecord* layout,
+                                                 uint32_t pipeline_stages);
+    SharedMeshDrawState intern_mesh_draw_state(const pso::D3D12GraphicsPsoDesc& sanitized_desc);
+    // Lazily builds `state->stage_` and `state->draw_` on first mesh dispatch (thread-safe).
+    void ensure_mesh_pipeline_materialized(MeshPipelineState* state);
 
     // #482 storage-format fallback: the intermediate texture of `resource_id` in `format` (same size,
     // dimension and mips), created through `encoder` on first use.
@@ -1241,6 +1318,10 @@ private:
 
     gpu::BindGroupBudget bind_group_budget_;
     std::atomic<uint64_t> next_budget_owner_id_{1};
+
+    std::shared_ptr<BindGroupPlanCache> plan_cache_ = std::make_shared<BindGroupPlanCache>();
+    std::shared_ptr<MeshDrawStateCache> mesh_draw_state_cache_ = std::make_shared<MeshDrawStateCache>();
+    std::mutex mesh_materialize_mutex_;
 };
 
 // Graphics PSO as seen by the bridge: the G7 GraphicsPso plus everything needed to emit its packets.
@@ -1249,6 +1330,7 @@ public:
     pso::GraphicsPso& pso() noexcept { return pso_; }
     const d3d::RootSignature* root_signature() const noexcept { return root_signature_; }
     uint64_t diagnostics() const noexcept { return diagnostics_; }
+    const std::vector<d3d::BindGroupPlan>* bind_group_plans() const noexcept { return plans_.get(); }
 
 private:
     friend class StateBridgeDevice;
@@ -1261,8 +1343,8 @@ private:
     uint32_t vs_module_id_ = 0;
     uint32_t fs_module_id_ = 0;
     StateBridgeDevice::PipelineLayoutRecord* layout_ = nullptr;
-    std::vector<d3d::BindGroupPlan> plans_;  // one per layout group
-    uint64_t diagnostics_ = 0;               // BridgeDiag bits found at creation
+    StateBridgeDevice::SharedBindGroupPlans plans_;  // one per layout group (shared across PSOs)
+    uint64_t diagnostics_ = 0;                       // BridgeDiag bits found at creation
 };
 
 class ComputePipelineState {
@@ -1270,6 +1352,7 @@ public:
     uint32_t pipeline_id() const noexcept { return pipeline_id_; }
     const d3d::RootSignature* root_signature() const noexcept { return root_signature_; }
     uint64_t diagnostics() const noexcept { return diagnostics_; }
+    const std::vector<d3d::BindGroupPlan>* bind_group_plans() const noexcept { return plans_.get(); }
 
 private:
     friend class StateBridgeDevice;
@@ -1281,15 +1364,23 @@ private:
     const d3d::RootSignature* root_signature_ = nullptr;
     uint32_t cs_module_id_ = 0;
     StateBridgeDevice::PipelineLayoutRecord* layout_ = nullptr;
-    std::vector<d3d::BindGroupPlan> plans_;
+    StateBridgeDevice::SharedBindGroupPlans plans_;  // one per layout group (shared across PSOs)
     uint64_t diagnostics_ = 0;
 };
 
 // G66: a mesh pipeline state (see MeshOutputLayout).
+// Internal compute/graphics sub-objects (`stage_` and `draw_`) are materialized lazily on first
+// mesh dispatch so never-drawn mesh PSOs avoid eager GraphicsPso/ComputePipelineState and
+// BindGroupPlan allocations.
 class MeshPipelineState {
 public:
-    GraphicsPipelineState* draw() const noexcept { return draw_.get(); }
-    ComputePipelineState* stage() const noexcept { return stage_.get(); }
+    GraphicsPipelineState* draw() const noexcept {
+        return materialized_.load(std::memory_order_acquire) ? draw_.get() : nullptr;
+    }
+    ComputePipelineState* stage() const noexcept {
+        return materialized_.load(std::memory_order_acquire) ? stage_.get() : nullptr;
+    }
+    bool materialized() const noexcept { return materialized_.load(std::memory_order_acquire); }
     const MeshOutputLayout& output() const noexcept { return output_; }
     uint64_t diagnostics() const noexcept { return diagnostics_; }
 
@@ -1298,8 +1389,22 @@ private:
     friend class CommandListBridge;
     std::unique_ptr<GraphicsPipelineState> draw_;
     std::unique_ptr<ComputePipelineState> stage_;
-    MeshOutputLayout output_{};
+    StateBridgeDevice::SharedMeshDrawState draw_state_;
+    const d3d::RootSignature* root_signature_ = nullptr;
+    StateBridgeDevice::PipelineLayoutRecord* stage_base_layout_ = nullptr;
+    StateBridgeDevice::PipelineLayoutRecord* draw_base_layout_ = nullptr;
+    uint64_t mesh_shader_ = 0;
+    uint64_t draw_vs_ = 0;
+    uint64_t draw_ps_ = 0;
+    uint64_t stage_diagnostics_ = 0;
+    uint64_t draw_diagnostics_ = 0;
     uint64_t diagnostics_ = 0;
+    uint32_t root_signature_id_ = 0;
+    uint32_t stage_cs_module_id_ = 0;
+    uint32_t draw_vs_module_id_ = 0;
+    uint32_t draw_fs_module_id_ = 0;
+    MeshOutputLayout output_{};
+    std::atomic<bool> materialized_{false};
 };
 
 // =====================================================================================================
@@ -1615,13 +1720,14 @@ private:
     void invalidate_pass_bindings();
     bool apply_bind_groups(d3d::BindPoint bind_point,
                            StateBridgeDevice::PipelineLayoutRecord* layout,
-                           const std::vector<d3d::BindGroupPlan>& plans,
+                           const StateBridgeDevice::SharedBindGroupPlans& plans,
                            std::vector<BoundGroup>* bound,
                            bool track_usage);
     bool emit_bind_group(d3d::BindPoint bind_point,
                          const StateBridgeDevice::GroupLayoutRecord& group,
                          d3d::CachedBindGroup* cached,
-                         const d3d::BindGroupPlan* plan = nullptr);
+                         const StateBridgeDevice::SharedBindGroupPlans& plans,
+                         size_t plan_index);
     // The CreateBindGroup2 entries for `cached` (samplers are interned through `side`).
     void gpu_entries(const StateBridgeDevice::GroupLayoutRecord& group, const d3d::CachedBindGroup& cached,
                      CommandEncoder& side, std::vector<GpuBindGroupEntry2>* out);
@@ -1804,7 +1910,8 @@ private:
     struct MemoryBindGroup {
         size_t entries_offset = 0;  // byte offset of the GpuBindGroupEntry2 array in encoder_
         const StateBridgeDevice::GroupLayoutRecord* group = nullptr;
-        d3d::BindGroupPlan plan;
+        StateBridgeDevice::SharedBindGroupPlans plans;
+        size_t plan_index = 0;
         d3d::CachedBindGroup built;
         bool invalidated = false;
         // #663: binds a relocation home (BridgeOptions::relocation_home), and the relocation
@@ -1908,8 +2015,11 @@ private:
     void note_redirect_ids(const std::vector<StorageRedirect>& redirects) noexcept;
     static constexpr size_t kNoPacket = ~size_t{0};  // created by an earlier recording
     // Returns the group's memory_groups_ index (also in last_memory_group_).
-    size_t note_memory_group(const StateBridgeDevice::GroupLayoutRecord& group, const d3d::BindGroupPlan& plan,
-                             const d3d::CachedBindGroup& cached, size_t entries_offset);
+    size_t note_memory_group(const StateBridgeDevice::GroupLayoutRecord& group,
+                             const StateBridgeDevice::SharedBindGroupPlans& plans,
+                             size_t plan_index,
+                             const d3d::CachedBindGroup& cached,
+                             size_t entries_offset);
 
     // Input assembler state.
     std::array<VertexBinding, pso::kMaxVertexBuffers> vertex_buffers_{};

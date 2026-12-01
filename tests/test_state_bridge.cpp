@@ -8848,6 +8848,370 @@ void test_prewarm_replays_rt_arena_layout() {
 }
 
 
+// #2419 / #663: PSOs sharing the same (root signature content, interned pipeline layout, stage mask)
+// share one immutable BindGroupPlan vector on StateBridgeDevice, distinct inputs produce distinct
+// accurate plans, and weak_ptr cache entries expire automatically when referencing PSOs are destroyed.
+void test_bind_group_plan_dedup_and_weak_expiration() {
+    d3d::DescriptorHeapRegistry heaps;
+    bridge::StateBridgeDevice device(heaps);
+
+    // Root signature 1: param 0 = root CBV b0 (All), param 1 = root CBV b1 (Vertex), param 2 = root CBV b1 (Pixel).
+    d3d::RootSignatureDesc rsd1{};
+    {
+        d3d::RootParameterDesc p0{};
+        p0.parameter_type = d3d::RootParameterType::Cbv;
+        p0.shader_register = 0;
+        p0.shader_visibility = d3d::ShaderVisibility::All;
+        d3d::RootParameterDesc p1{};
+        p1.parameter_type = d3d::RootParameterType::Cbv;
+        p1.shader_register = 1;
+        p1.shader_visibility = d3d::ShaderVisibility::Vertex;
+        d3d::RootParameterDesc p2{};
+        p2.parameter_type = d3d::RootParameterType::Cbv;
+        p2.shader_register = 1;
+        p2.shader_visibility = d3d::ShaderVisibility::Pixel;
+        rsd1.parameters = {p0, p1, p2};
+    }
+    d3d::RootSignature rs1;
+    d3d::RootSignature rs1_copy;
+    CHECK(d3d::RootSignature::build(rsd1, &rs1).ok());
+    CHECK(d3d::RootSignature::build(rsd1, &rs1_copy).ok());
+
+    // Root signature 2: param 0 = root CBV b2 (All), param 1 = root CBV b0 (All) -> b0 resolves to param 1!
+    d3d::RootSignatureDesc rsd2{};
+    {
+        d3d::RootParameterDesc p0{};
+        p0.parameter_type = d3d::RootParameterType::Cbv;
+        p0.shader_register = 2;
+        p0.shader_visibility = d3d::ShaderVisibility::All;
+        d3d::RootParameterDesc p1{};
+        p1.parameter_type = d3d::RootParameterType::Cbv;
+        p1.shader_register = 0;
+        p1.shader_visibility = d3d::ShaderVisibility::All;
+        rsd2.parameters = {p0, p1};
+    }
+    d3d::RootSignature rs2;
+    CHECK(d3d::RootSignature::build(rsd2, &rs2).ok());
+
+    constexpr uint64_t kVs1 = 0x5101, kPs1 = 0x5102, kPs2 = 0x5103, kCs1 = 0x5104;
+    device.register_shader_module(kVs1, 101);
+    device.register_shader_module(kPs1, 102);
+    device.register_shader_module(kPs2, 103);
+    device.register_shader_module(kCs1, 104);
+
+    // Layout A: b0 (uniform buffer) — registered for both (kVs1, kPs1) and (kCs1, 0) so the same
+    // interned PipelineLayoutRecord* is exercised under both Graphics and Compute stage masks.
+    bridge::PipelineLayoutDesc layout_a;
+    {
+        bridge::GroupLayoutDesc g;
+        g.bindings.push_back({layout_entry(0, GpuShaderStageBits::Vertex | GpuShaderStageBits::Fragment |
+                                                  GpuShaderStageBits::Compute,
+                                           GpuBindingLayoutType::Buffer,
+                                           static_cast<uint8_t>(GpuBufferBindingType::Uniform)),
+                              join(0, d3d::DescriptorRangeType::Cbv, 0)});
+        layout_a.groups.push_back(g);
+    }
+    device.register_pipeline_layout(kVs1, kPs1, layout_a);
+    device.register_pipeline_layout(kCs1, 0, layout_a);
+
+    // Layout B: b1 (Vertex visibility only) — distinct reflected layout.
+    bridge::PipelineLayoutDesc layout_b;
+    {
+        bridge::GroupLayoutDesc g;
+        g.bindings.push_back({layout_entry(0, GpuShaderStageBits::Vertex, GpuBindingLayoutType::Buffer,
+                                           static_cast<uint8_t>(GpuBufferBindingType::Uniform)),
+                              join(0, d3d::DescriptorRangeType::Cbv, 1)});
+        layout_b.groups.push_back(g);
+    }
+    device.register_pipeline_layout(kVs1, kPs2, layout_b);
+
+    CHECK(device.cached_bind_group_plan_count() == 0);
+    {
+        std::vector<std::unique_ptr<bridge::GraphicsPipelineState>> gfx_psos;
+        gfx_psos.reserve(100);
+        for (int i = 0; i < 100; ++i) {
+            pso::D3D12GraphicsPsoDesc d = Scene::pso_desc();
+            d.vs = kVs1;
+            d.ps = kPs1;
+            d.RasterizerState.DepthBias = i;  // distinct PSO state, same layout + root signature
+            auto p = device.create_graphics_pipeline_state(d, &rs1);
+            CHECK(p != nullptr && p->diagnostics() == 0 && p->bind_group_plans() != nullptr);
+            gfx_psos.push_back(std::move(p));
+        }
+        CHECK(device.cached_bind_group_plan_count() == 1);
+        const auto* shared_gfx_ptr = gfx_psos[0]->bind_group_plans();
+        for (size_t i = 1; i < gfx_psos.size(); ++i) {
+            CHECK(gfx_psos[i]->bind_group_plans() == shared_gfx_ptr);
+        }
+        CHECK(shared_gfx_ptr->size() == 1 && (*shared_gfx_ptr)[0].entries().size() == 1 &&
+              (*shared_gfx_ptr)[0].entries()[0].root_parameter_index == 0u);
+
+        // Distinct RootSignature instance with identical normalized content reuses the same plan vector.
+        pso::D3D12GraphicsPsoDesc d_copy = Scene::pso_desc();
+        d_copy.vs = kVs1;
+        d_copy.ps = kPs1;
+        auto pso_rs_copy = device.create_graphics_pipeline_state(d_copy, &rs1_copy);
+        CHECK(pso_rs_copy != nullptr && pso_rs_copy->bind_group_plans() == shared_gfx_ptr);
+        CHECK(device.cached_bind_group_plan_count() == 1);
+
+        // 100 compute PSOs sharing the same interned PipelineLayoutRecord* under Compute stage mask
+        // get ONE distinct shared plan vector (stage mask separates Graphics vs Compute).
+        std::vector<std::unique_ptr<bridge::ComputePipelineState>> cs_psos;
+        cs_psos.reserve(100);
+        for (int i = 0; i < 100; ++i) {
+            pso::D3D12ComputePsoDesc cd{};
+            cd.cs = kCs1;
+            cd.root_signature_id = static_cast<uint32_t>(rs1.hash());
+            auto cp = device.create_compute_pipeline_state(cd, &rs1);
+            CHECK(cp != nullptr && cp->diagnostics() == 0 && cp->bind_group_plans() != nullptr);
+            cs_psos.push_back(std::move(cp));
+        }
+        CHECK(device.cached_bind_group_plan_count() == 2);
+        const auto* shared_cs_ptr = cs_psos[0]->bind_group_plans();
+        CHECK(shared_cs_ptr != shared_gfx_ptr);
+        for (size_t i = 1; i < cs_psos.size(); ++i) {
+            CHECK(cs_psos[i]->bind_group_plans() == shared_cs_ptr);
+        }
+
+        // Different root signature -> distinct plan vector with accurate root_parameter_index == 1.
+        auto pso_rs2 = device.create_graphics_pipeline_state(d_copy, &rs2);
+        CHECK(pso_rs2 != nullptr && pso_rs2->bind_group_plans() != nullptr &&
+              pso_rs2->bind_group_plans() != shared_gfx_ptr);
+        CHECK((*pso_rs2->bind_group_plans())[0].entries()[0].root_parameter_index == 1u);
+        CHECK(device.cached_bind_group_plan_count() == 3);
+
+        // Different reflected layout -> distinct plan vector with b1 -> root_parameter_index == 1.
+        pso::D3D12GraphicsPsoDesc d_layout_b = Scene::pso_desc();
+        d_layout_b.vs = kVs1;
+        d_layout_b.ps = kPs2;
+        auto pso_layout_b = device.create_graphics_pipeline_state(d_layout_b, &rs1);
+        CHECK(pso_layout_b != nullptr && pso_layout_b->bind_group_plans() != nullptr &&
+              pso_layout_b->bind_group_plans() != shared_gfx_ptr);
+        CHECK((*pso_layout_b->bind_group_plans())[0].entries()[0].root_parameter_index == 1u);
+        CHECK(device.cached_bind_group_plan_count() == 4);
+    }
+    // All PSOs destroyed: weak_ptr entries must expire cleanly with zero leaks.
+    CHECK(device.cached_bind_group_plan_count() == 0);
+
+    // Concurrent creation/destruction across threads must safely share plans and expire cleanly.
+    {
+        std::atomic<int> failures{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&, t] {
+                for (int iter = 0; iter < 50; ++iter) {
+                    pso::D3D12GraphicsPsoDesc d = Scene::pso_desc();
+                    d.vs = kVs1;
+                    d.ps = (iter & 1) == 0 ? kPs1 : kPs2;
+                    d.RasterizerState.DepthBias = t * 100 + iter;
+                    auto p = device.create_graphics_pipeline_state(d, (iter & 2) == 0 ? &rs1 : &rs2);
+                    if (p == nullptr || p->bind_group_plans() == nullptr || p->bind_group_plans()->size() != 1) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (std::thread& th : threads) {
+            th.join();
+        }
+        CHECK(failures.load() == 0);
+        CHECK(device.cached_bind_group_plan_count() == 0);
+    }
+
+    // Destruction-order safety: a PSO destroyed AFTER its StateBridgeDevice must not touch freed state.
+    std::unique_ptr<bridge::GraphicsPipelineState> survivor;
+    {
+        bridge::StateBridgeDevice temp_device(heaps);
+        temp_device.register_shader_module(kVs1, 201);
+        temp_device.register_shader_module(kPs1, 202);
+        temp_device.register_pipeline_layout(kVs1, kPs1, layout_a);
+        pso::D3D12GraphicsPsoDesc d = Scene::pso_desc();
+        d.vs = kVs1;
+        d.ps = kPs1;
+        survivor = temp_device.create_graphics_pipeline_state(d, &rs1);
+        CHECK(survivor != nullptr && survivor->bind_group_plans() != nullptr);
+        CHECK(temp_device.cached_bind_group_plan_count() == 1);
+    }
+    survivor.reset();
+}
+
+// #2419 / #663: MeshPipelineState defers stage_/draw_ sub-object and BindGroupPlan allocation until
+// first DispatchMesh / ExecuteIndirect(DispatchMesh), deduplicates plans across materialized mesh
+// PSOs, and preserves synchronous diagnostics and identical packet emission.
+void test_lazy_mesh_pipeline_state_and_plan_sharing() {
+    Scene scene(42000);
+    constexpr uint32_t kArgs = 600;
+    scene.device.register_buffer(kArgs, 0x500000, 4096);
+
+    const bridge::MeshOutputLayout out{64, 32, 12};
+    constexpr uint64_t kMs = 0xE1;
+    const uint64_t stage_identity = bridge::mesh_compute_pack_key(kMs);
+    scene.device.register_shader_module(stage_identity, 61);
+    bridge::PipelineLayoutDesc stage_layout;
+    {
+        bridge::GroupLayoutDesc g;
+        g.bindings.push_back({layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer,
+                                           static_cast<uint8_t>(GpuBufferBindingType::Uniform)),
+                              join(0, d3d::DescriptorRangeType::Cbv, 0, true)});
+        stage_layout.groups.push_back(g);
+    }
+    scene.device.register_pipeline_layout(stage_identity, 0, stage_layout);
+
+    const uint64_t draw_vs = bridge::mesh_draw_vertex_identity(out);
+    scene.device.register_shader_module(draw_vs, 62);
+    bridge::PipelineLayoutDesc draw_layout;
+    {
+        bridge::GroupLayoutDesc g;
+        g.bindings.push_back({layout_entry(0, GpuShaderStageBits::Vertex | GpuShaderStageBits::Fragment,
+                                           GpuBindingLayoutType::Buffer,
+                                           static_cast<uint8_t>(GpuBufferBindingType::Uniform)),
+                              join(0, d3d::DescriptorRangeType::Cbv, 0, true)});
+        draw_layout.groups.push_back(g);
+    }
+    scene.device.register_pipeline_layout(draw_vs, Scene::kPs, draw_layout);
+
+    pso::D3D12GraphicsPsoDesc desc = Scene::pso_desc();
+    desc.vs = draw_vs;
+    desc.pInputElementDescs = nullptr;
+    desc.NumInputElements = 0;
+
+    const size_t plans_before = scene.device.cached_bind_group_plan_count();
+    CHECK(scene.device.cached_mesh_draw_state_count() == 0);
+
+    std::vector<std::unique_ptr<bridge::MeshPipelineState>> meshes;
+    meshes.reserve(100);
+    for (int i = 0; i < 100; ++i) {
+        auto m = scene.device.create_mesh_pipeline_state(desc, stage_identity, out, &scene.root_signature);
+        CHECK(m != nullptr && m->diagnostics() == 0);
+        CHECK(!m->materialized() && m->stage() == nullptr && m->draw() == nullptr);
+        meshes.push_back(std::move(m));
+    }
+    // Zero BindGroupPlans created for never-drawn mesh PSOs; all 100 share one interned MeshDrawState.
+    CHECK(scene.device.cached_bind_group_plan_count() == plans_before);
+    CHECK(scene.device.cached_mesh_draw_state_count() == 1);
+
+    // Synchronous diagnostics for invalid mesh PSOs still fire immediately without materializing.
+    {
+        constexpr uint64_t kWide = 0xE2;
+        bridge::PipelineLayoutDesc wide;
+        for (int i = 0; i < 4; ++i) {
+            wide.groups.push_back(bridge::GroupLayoutDesc{});
+        }
+        scene.device.register_shader_module(kWide, 63);
+        scene.device.register_pipeline_layout(kWide, 0, wide);
+        auto bad = scene.device.create_mesh_pipeline_state(desc, kWide, out, &scene.root_signature);
+        CHECK(bad != nullptr && !bad->materialized());
+        CHECK((bad->diagnostics() & bridge::BridgeDiag::MissingPipelineLayout) != 0);
+        auto missing_mod = scene.device.create_mesh_pipeline_state(desc, 0xDEADull, out, &scene.root_signature);
+        CHECK(missing_mod != nullptr && !missing_mod->materialized());
+        CHECK((missing_mod->diagnostics() & bridge::BridgeDiag::UnknownShaderModule) != 0);
+    }
+
+    gpu::CommandEncoder enc;
+    bridge::CommandListBridge list(scene.device, enc);
+    scene.bind_root(list);
+    const d3d::CpuDescriptorHandle rtv1 = scene.rtv(1);
+    list.OMSetRenderTargets(1, &rtv1, false, nullptr);
+
+    // Binding or issuing a 0-group / invalid dispatch does NOT eagerly materialize.
+    list.SetMeshPipelineState(meshes[0].get());
+    CHECK(!meshes[0]->materialized());
+    CHECK(list.DispatchMesh(0, 1, 1));
+    CHECK(!meshes[0]->materialized());
+    CHECK(!list.DispatchMesh(3, 2, 1));
+    CHECK(!meshes[0]->materialized());
+
+    // First real DispatchMesh materializes meshes[0] and emits identical compute + draw packets.
+    const size_t mark = enc.size();
+    CHECK(list.DispatchMesh(3, 1, 1));
+    CHECK(meshes[0]->materialized() && meshes[0]->stage() != nullptr && meshes[0]->draw() != nullptr);
+    CHECK(!meshes[1]->materialized());
+    {
+        using O = GpuOpcode;
+        const std::vector<Packet> pkts = decode(enc, mark);
+        const size_t cp_idx = find_op(pkts, O::CreateComputePipeline2);
+        const size_t disp_idx = find_op(pkts, O::DispatchCompute);
+        const size_t rp_idx = find_op(pkts, O::CreateRenderPipeline2, disp_idx);
+        const size_t draw_idx = find_op(pkts, O::Draw, disp_idx);
+        CHECK(cp_idx < disp_idx && disp_idx < rp_idx && rp_idx < draw_idx && draw_idx < pkts.size());
+        if (draw_idx < pkts.size()) {
+            const auto d = pod<GpuDispatchComputePayload>(pkts[disp_idx]);
+            const auto dr = pod<GpuDrawPayload>(pkts[draw_idx]);
+            CHECK(d.workgroup_x == 3 && d.workgroup_y == 1 && d.workgroup_z == 1);
+            CHECK(dr.vertex_count == 3 * out.max_primitives * 3u && dr.instance_count == 1);
+        }
+    }
+
+    // Second mesh PSO materializes and shares the exact same stage & draw BindGroupPlan vectors.
+    list.SetMeshPipelineState(meshes[1].get());
+    CHECK(list.DispatchMesh(2, 1, 1));
+    CHECK(meshes[1]->materialized());
+    CHECK(meshes[1]->stage()->bind_group_plans() == meshes[0]->stage()->bind_group_plans());
+    CHECK(meshes[1]->draw()->bind_group_plans() == meshes[0]->draw()->bind_group_plans());
+
+    // ExecuteIndirect(DispatchMesh) on a previously untouched mesh PSO materializes it cleanly.
+    CHECK(!meshes[2]->materialized());
+    list.SetMeshPipelineState(meshes[2].get());
+    bridge::IndirectExecution e;
+    e.kind = bridge::IndirectKind::DispatchMesh;
+    e.max_count = 1;
+    e.stride = 16;
+    e.args_buffer = kArgs;
+    e.args_offset = 0;
+    const size_t mark2 = enc.size();
+    CHECK(list.ExecuteIndirect(e));
+    CHECK(meshes[2]->materialized());
+    CHECK(meshes[2]->stage()->bind_group_plans() == meshes[0]->stage()->bind_group_plans());
+    CHECK(meshes[2]->draw()->bind_group_plans() == meshes[0]->draw()->bind_group_plans());
+    {
+        const std::vector<Packet> pkts = decode(enc, mark2);
+        CHECK(find_op(pkts, GpuOpcode::DispatchIndirect) < pkts.size());
+        CHECK(find_op(pkts, GpuOpcode::DrawIndirect) < pkts.size());
+    }
+    // Concurrent first-time materialization of a shared unmaterialized MeshPipelineState across 4 threads.
+    CHECK(!meshes[3]->materialized());
+    {
+        std::atomic<int> ok_count{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&] {
+                gpu::CommandEncoder local_enc;
+                bridge::CommandListBridge local_list(scene.device, local_enc);
+                scene.bind_root(local_list);
+                const d3d::CpuDescriptorHandle local_rtv = scene.rtv(1);
+                local_list.OMSetRenderTargets(1, &local_rtv, false, nullptr);
+                local_list.SetMeshPipelineState(meshes[3].get());
+                if (local_list.DispatchMesh(1, 1, 1) && meshes[3]->materialized() &&
+                    meshes[3]->stage() != nullptr && meshes[3]->draw() != nullptr &&
+                    meshes[3]->stage()->bind_group_plans() == meshes[0]->stage()->bind_group_plans() &&
+                    meshes[3]->draw()->bind_group_plans() == meshes[0]->draw()->bind_group_plans()) {
+                    ok_count.fetch_add(1, std::memory_order_relaxed);
+                }
+                local_list.Close();
+            });
+        }
+        for (std::thread& th : threads) {
+            th.join();
+        }
+        CHECK(ok_count.load() == 4);
+    }
+    // Remaining 96 never-drawn mesh PSOs stay unmaterialized.
+    for (size_t i = 4; i < meshes.size(); ++i) {
+        CHECK(!meshes[i]->materialized());
+    }
+    // Only 2 plan cache entries added for all materialized mesh PSOs (1 stage + 1 draw).
+    CHECK(scene.device.cached_bind_group_plan_count() == plans_before + 2);
+
+    list.Close();
+    for (auto& m : meshes) {
+        scene.device.release_mesh_pipeline_state(std::move(m), enc);
+    }
+    meshes.clear();
+    CHECK(scene.device.cached_mesh_draw_state_count() == 0);
+    CHECK(scene.device.cached_bind_group_plan_count() == plans_before);
+}
+
+
 int main() {
     test_ui_a8_blend_fidelity();
     test_g81_depth_bias_and_shadow_map_parity();
@@ -8922,6 +9286,8 @@ int main() {
     test_srgb_uav_hdr_storage_and_cpu_wideners();
     test_depth_only_mesh_pso_across_root_signatures();
     test_hotpath_ia_and_state_dedup_and_pass_reset();
+    test_bind_group_plan_dedup_and_weak_expiration();
+    test_lazy_mesh_pipeline_state_and_plan_sharing();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;
