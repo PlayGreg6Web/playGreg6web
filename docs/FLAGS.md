@@ -74,6 +74,7 @@ Not switchable (no flag, by design, #2633): the live browser-parity hard stop on
 | Name | Default | What it does | Ceiling / PR | Profile |
 |---|---|---|---|---|
 | `--compile-concurrency N` / `PG6_COMPILE_CONCURRENCY` | -1 = by RAM: <= 16 GiB 4, <= 32 GiB 6, else 8 (0 = unbounded) | most pipeline compiles at once (shader jobs, async pipelines, replay builders, sync creations share one gate); flag wins over env | threads > 64; host private > 12 GiB; warn at 8 in flight; #2629, #2668 | cap 4 |
+| `PG6_COMPILE_BUDGET_MB` (env only) | unset = what is left under 12 GiB private, within 512 MiB..2 GiB (0 = unbounded) | bytes budget for shader-module compiles: each reserves 220 x its WGSL (Tint peak, measured 205x) and waits while the running ones hold the budget; one is always admitted alone; report `compile_budget_*` | host private > 12 GiB; #2708 | n/a |
 | `PG6_SHADER_WORKERS=N` | hw/4 clamped to 1..2 (0 = off, max 16) | shader worker threads that materialize pack shaders (a ~3 MB WGSL parse each) | threads > 64; host private > 12 GiB | cap 2 |
 | `--pipeline-replay-threads N` | 0 = record only | background threads that recreate the recorded pipelines at boot (not a clear win; use `--prewarm-only`) | threads > 64; compiles in flight; #2617 | cap 2 |
 | `--pipeline-replay <file\|off>` | beside the Dawn cache (`pipeline-replay-<pack id>.pg6r`) | pipeline descriptor replay file; async pipelines the title creates are recorded into it | #2617 | n/a |

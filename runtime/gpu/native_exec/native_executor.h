@@ -703,6 +703,15 @@ struct ExecutorStats {
     uint64_t compile_gated_forced = 0;
     uint64_t compile_inflight_max = 0;     // compiles running at once at the most (what the parity guard's compile.max_in_flight reads)
     uint64_t compile_slot_timeouts = 0;    // shader jobs that started past the cap: no slot freed within 100 ms
+    // Compile memory budget (compile_cap_model.h, #2708): module compiles reserve ~220x their WGSL from what is left under
+    // the browser's 12 GiB private ceiling (or PG6_COMPILE_BUDGET_MB). Smallest budget a compile met (~0 = none asked),
+    // the most reserved at once, compiles that had to wait (and how long, in total) and that started past it after 60 s.
+    std::string compile_budget_source;
+    uint64_t compile_budget_min_mb = 0;
+    uint64_t compile_budget_peak_mb = 0;
+    uint64_t compile_budget_waits = 0;
+    uint64_t compile_budget_wait_ns = 0;
+    uint64_t compile_budget_timeouts = 0;
     uint64_t replay_threads_requested = 0;  // replay builders asked for; the ones started are the requested count clamped to the cap
     uint64_t async_pipeline_wait_ns = 0;
     uint64_t pipeline_pending_skips = 0;   // draws / dispatches skipped: the pipeline was still compiling past the budget

@@ -3831,6 +3831,98 @@ void test_compile_cap_model() {
     CHECK(started.load() > 0 && rg.max_inflight() <= 3 && rg.inflight() == 0);
 }
 
+// The compile memory budget (#2708): Tint's peak per WGSL byte, the headroom rule, and the reservation.
+void test_compile_budget_model() {
+    constexpr uint64_t MiB = uint64_t{1} << 20, GiB = uint64_t{1} << 30;
+    // Estimate: ~220 bytes of peak per WGSL byte (measured 205 +- 8; a 1.45 MB module peaked at 282 MB, a 5.4 MB one at 927 MB).
+    CHECK(tint_peak_estimate(0) == 0);
+    CHECK(tint_peak_estimate(1453187) == 1453187 * kTintPeakBytesPerWgslByte);
+    CHECK(tint_peak_estimate(1453187) > 282 * MiB && tint_peak_estimate(1453187) < 400 * MiB);
+    CHECK(tint_peak_estimate(5434473) > 927 * MiB);
+    CHECK(tint_peak_estimate(~uint64_t{0}) == ~uint64_t{0});  // saturates
+
+    // Headroom under the 12 GiB ceiling, within [512 MiB, 2 GiB].
+    const CompileBudgetPolicy dyn;
+    CHECK(compile_budget_bytes(dyn, 0) == kCompileBudgetMaxBytes);
+    CHECK(compile_budget_bytes(dyn, 9 * GiB) == kCompileBudgetMaxBytes);    // 3 GiB left, capped at 2
+    CHECK(compile_budget_bytes(dyn, 10 * GiB) == 2 * GiB);                  // exactly 2 GiB left
+    CHECK(compile_budget_bytes(dyn, 10 * GiB + 512 * MiB) == 1536 * MiB);   // the report's 10.5 GiB leaves 1.5 GiB
+    CHECK(compile_budget_bytes(dyn, 12 * GiB - 100 * MiB) == kCompileBudgetMinBytes);  // 100 MiB left: the floor
+    CHECK(compile_budget_bytes(dyn, 12 * GiB) == kCompileBudgetMinBytes);
+    CHECK(compile_budget_bytes(dyn, 46 * GiB) == kCompileBudgetMinBytes);   // gpusplit1 at the Tint abort: never below the floor
+    CHECK(kCompileBudgetMaxBytes <= kBrowserPrivateBytes && kBrowserPrivateBytes == 12 * GiB);
+
+    // PG6_COMPILE_BUDGET_MB: N MiB fixed, 0 = not bounded, anything else = the headroom rule.
+    CompileBudgetPolicy p = resolve_compile_budget("1024");
+    CHECK(p.fixed && p.fixed_bytes == GiB && compile_budget_bytes(p, 50 * GiB) == GiB);
+    p = resolve_compile_budget("0");
+    CHECK(p.fixed && p.fixed_bytes == kCompileBudgetUnbounded && compile_budget_bytes(p, 0) == kCompileBudgetUnbounded);
+    CHECK(!resolve_compile_budget(nullptr).fixed && !resolve_compile_budget("").fixed);
+    CHECK(!resolve_compile_budget("lots").fixed && !resolve_compile_budget("-5").fixed && !resolve_compile_budget("12x").fixed);
+    CHECK(resolve_compile_budget("18446744073709551615").fixed_bytes == kCompileBudgetUnbounded);  // overflow = not bounded
+
+    // Reservation: fits -> admitted; over budget -> refused; the first compile is always admitted, even above the budget.
+    CompileBudget b;
+    CHECK(b.try_reserve(300 * MiB, 1000 * MiB) && b.reserved() == 300 * MiB);
+    CHECK(b.try_reserve(700 * MiB, 1000 * MiB) && b.reserved() == 1000 * MiB);  // exactly the budget fits
+    CHECK(!b.try_reserve(1, 1000 * MiB) && b.reserved() == 1000 * MiB);
+    b.release(700 * MiB);
+    CHECK(!b.try_reserve(701 * MiB, 1000 * MiB));
+    CHECK(b.try_reserve(700 * MiB, 1000 * MiB) && b.peak() == 1000 * MiB);
+    b.release(1000 * MiB);
+    CHECK(b.reserved() == 0);
+    CHECK(b.try_reserve(5 * GiB, 1 * GiB) && b.reserved() == 5 * GiB && b.peak() == 5 * GiB);  // alone, above the budget
+    CHECK(!b.try_reserve(1, 1 * GiB));                                                         // nothing joins it
+    b.release(5 * GiB);
+    // Unbounded (and a budget that shrank under what is reserved) never underflows.
+    CHECK(b.try_reserve(GiB, kCompileBudgetUnbounded) && b.try_reserve(GiB, kCompileBudgetUnbounded) && b.reserved() == 2 * GiB);
+    CHECK(!b.try_reserve(MiB, GiB));  // budget below the 2 GiB already reserved
+    b.release(2 * GiB);
+    // A forced compile (the executor thread's) starts regardless but holds budget against the workers.
+    b.reserve_forced(900 * MiB);
+    CHECK(!b.try_reserve(200 * MiB, 1000 * MiB) && b.try_reserve(100 * MiB, 1000 * MiB));
+    b.release(1000 * MiB);
+    CHECK(b.reserved() == 0);
+    b.clear_peak();
+    CHECK(b.peak() == 0);
+
+    // A burst of eight 3.1 MB pack modules (1.45 MB handed to Dawn, ~320 MB each by the estimate) on a host at the report's
+    // 10.5 GiB private: 1.5 GiB of budget holds five at once, not eight; at 46 GiB (the floor) one at a time.
+    const uint64_t one = tint_peak_estimate(1453187);
+    auto admitted = [&](uint64_t priv) {
+        CompileBudget burst;
+        const uint64_t budget = compile_budget_bytes(dyn, priv);
+        int n = 0;
+        for (int i = 0; i < 8; ++i)
+            if (burst.try_reserve(one, budget)) ++n;
+        return n;
+    };
+    CHECK(admitted(10 * GiB + 512 * MiB) == 5);
+    CHECK(admitted(0) == 6);  // 2 GiB ceiling
+    CHECK(admitted(46 * GiB) == 1);
+
+    // Racing workers: the reserved total stays within the budget whenever more than one compile holds it.
+    CompileBudget rb;
+    constexpr uint64_t kRaceBudget = 1000 * MiB, kPiece = 300 * MiB;
+    std::atomic<uint64_t> max_seen{0};
+    std::atomic<int> got{0};
+    std::vector<std::thread> ts;
+    for (int t = 0; t < 8; ++t)
+        ts.emplace_back([&] {
+            for (int i = 0; i < 300; ++i)
+                if (rb.try_reserve(kPiece, kRaceBudget)) {
+                    ++got;
+                    uint64_t seen = rb.reserved(), m = max_seen.load();
+                    while (seen > m && !max_seen.compare_exchange_weak(m, seen)) {
+                    }
+                    std::this_thread::yield();
+                    rb.release(kPiece);
+                }
+        });
+    for (std::thread& t : ts) t.join();
+    CHECK(got.load() > 0 && max_seen.load() <= kRaceBudget && rb.peak() <= kRaceBudget && rb.reserved() == 0);
+}
+
 void test_pipeline_join_model() {
     using Payload = std::shared_ptr<int>;
     using Table = JoinTable<Payload>;
@@ -4300,6 +4392,7 @@ int main() {
     test_compile_cap_model();
     test_shader_module_lru();
     test_alias_scratch_urgent_trim();
+    test_compile_budget_model();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

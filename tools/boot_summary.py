@@ -910,6 +910,10 @@ def summarize(report: dict[str, Any], syms: "gs.PeSymbols | None" = None, hard_s
                  f"{_i(_n(nec.get('compile_cap_ram_mb')) / 1024)} GiB RAM), in flight max {_i(nec.get('compile_in_flight_max'))} "
                  f"vs guard limit {_i(nec.get('compile_guard_limit'))}, held back {_i(nec.get('compile_gated'))} "
                  f"({_i(nec.get('compile_gated_forced'))} built early for a draw), slot timeouts {_i(nec.get('compile_slot_timeouts'))}")
+    if nec.get("compile_budget_source"):
+        L.append(f"compile budget: {nec.get('compile_budget_source')}, peak reserved {_i(nec.get('compile_budget_peak_mb'))} MiB, "
+                 f"smallest budget {_i(nec.get('compile_budget_min_mb'))} MiB, {_i(nec.get('compile_budget_waits'))} modules waited "
+                 f"({_i(nec.get('compile_budget_wait_ms'))} ms), timeouts {_i(nec.get('compile_budget_timeouts'))}")
     gm = _gpu_memory_dict(report)
     rm = _renderer_memory_dict(report)
     if gm or rm:

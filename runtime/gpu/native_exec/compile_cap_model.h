@@ -83,6 +83,88 @@ inline uint32_t clamp_to_compile_cap(uint32_t requested, uint32_t cap) noexcept 
     return cap && requested > cap ? cap : requested;
 }
 
+// ---- Memory budget (#2708) ----
+// The count cap does not bound memory: Tint (inside Dawn) peaks at ~200x the WGSL it is handed, so eight 3 MB modules
+// at once are ~3 GiB while eight small ones are nothing. A shader-module compile reserves its estimated peak
+// (`tint_peak_estimate`) from a bytes budget before it starts and gives it back when Dawn returns; one that does not fit
+// waits for the running ones. Measured with tests/bench_tint_module_memory.cpp on pack modules (prebuilt Dawn, D3D12,
+// WGSL after strip_wgsl_indent, one module per process): peak private commit over the process 205 +- 8 x the WGSL bytes
+// from 0.5 MB to 5.4 MB (3.1 MB pack text = 1.45 MB handed to Dawn: +282 MB; 9.8 MB = 5.4 MB: +927 MB), the same per
+// module with 2 / 4 / 8 compiling at once; a third of the peak stays resident (the module's Tint program).
+constexpr uint64_t kTintPeakBytesPerWgslByte = 220;  // measured 212 at the most, a little margin
+
+// The most one module's Tint run is expected to add to private commit; `wgsl_bytes` is the text handed to Dawn.
+inline uint64_t tint_peak_estimate(uint64_t wgsl_bytes) noexcept {
+    return wgsl_bytes > ~uint64_t{0} / kTintPeakBytesPerWgslByte ? ~uint64_t{0} : wgsl_bytes * kTintPeakBytesPerWgslByte;
+}
+
+// Compile-time memory the budget allows: what is left under the browser's private-RAM ceiling
+// (BrowserParityLimits::kMaxHostPrivateBytes, 12 GiB), kept within [min, max]. The floor keeps a loaded host moving (a
+// module is admitted alone whatever it costs, see CompileBudget), the ceiling stops an idle host from compiling a whole
+// pack's worth at once.
+constexpr uint64_t kBrowserPrivateBytes = uint64_t{12} << 30;
+constexpr uint64_t kCompileBudgetMinBytes = uint64_t{512} << 20;
+constexpr uint64_t kCompileBudgetMaxBytes = uint64_t{2} << 30;
+constexpr uint64_t kCompileBudgetUnbounded = ~uint64_t{0};
+
+// PG6_COMPILE_BUDGET_MB: N = a fixed budget of N MiB, 0 = not bounded; unset or unparsable = the headroom rule.
+struct CompileBudgetPolicy {
+    bool fixed = false;
+    uint64_t fixed_bytes = 0;  // kCompileBudgetUnbounded when 0 MiB was given
+};
+
+inline CompileBudgetPolicy resolve_compile_budget(const char* env_mb) noexcept {
+    CompileBudgetPolicy p;
+    if (!env_mb || !*env_mb || env_mb[0] == '-') return p;
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(env_mb, &end, 10);
+    if (end == env_mb || *end != '\0') return p;
+    p.fixed = true;
+    p.fixed_bytes = v == 0 || v > (kCompileBudgetUnbounded >> 20) ? kCompileBudgetUnbounded : static_cast<uint64_t>(v) << 20;
+    return p;
+}
+
+// The budget now, given the process's private commit.
+inline uint64_t compile_budget_bytes(const CompileBudgetPolicy& p, uint64_t host_private_bytes) noexcept {
+    if (p.fixed) return p.fixed_bytes;
+    const uint64_t headroom = host_private_bytes >= kBrowserPrivateBytes ? 0 : kBrowserPrivateBytes - host_private_bytes;
+    return headroom < kCompileBudgetMinBytes ? kCompileBudgetMinBytes
+                                             : headroom > kCompileBudgetMaxBytes ? kCompileBudgetMaxBytes : headroom;
+}
+
+// Estimated Tint memory of the module compiles running now. A compile that does not fit waits, except that one always
+// starts when nothing is reserved (a module larger than the whole budget still runs, alone), so the budget bounds the
+// burst and never deadlocks. Like the CompileGate it is process-wide: a late release must find it alive.
+class CompileBudget {
+public:
+    // A background compile (a shader worker): admitted only while `bytes` fits `budget`, or alone.
+    bool try_reserve(uint64_t bytes, uint64_t budget) noexcept {
+        uint64_t cur = reserved_.load(std::memory_order_relaxed);
+        do {
+            if (cur != 0 && (bytes > budget || cur > budget - bytes)) return false;
+        } while (!reserved_.compare_exchange_weak(cur, cur + bytes, std::memory_order_relaxed));
+        note_peak(cur + bytes);
+        return true;
+    }
+    // A compile that is needed now (the executor thread's) starts regardless; it still counts for the others.
+    void reserve_forced(uint64_t bytes) noexcept { note_peak(reserved_.fetch_add(bytes, std::memory_order_relaxed) + bytes); }
+    void release(uint64_t bytes) noexcept { reserved_.fetch_sub(bytes, std::memory_order_relaxed); }
+    // A new executor: the high-water mark starts over (late releases of a torn-down one still balance the count).
+    void clear_peak() noexcept { peak_.store(reserved_.load(std::memory_order_relaxed), std::memory_order_relaxed); }
+    uint64_t reserved() const noexcept { return reserved_.load(std::memory_order_relaxed); }
+    uint64_t peak() const noexcept { return peak_.load(std::memory_order_relaxed); }
+
+private:
+    void note_peak(uint64_t n) noexcept {
+        uint64_t m = peak_.load(std::memory_order_relaxed);
+        while (n > m && !peak_.compare_exchange_weak(m, n, std::memory_order_relaxed)) {
+        }
+    }
+
+    std::atomic<uint64_t> reserved_{0};
+    std::atomic<uint64_t> peak_{0};
+};
+
 // Compiles running against the cap. `full()` is what the creation path asks before it starts another background
 // compile; a compile that is needed now (a draw waits on it) starts regardless.
 class CompileGate {

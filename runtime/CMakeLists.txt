@@ -920,6 +920,15 @@ else()
             target_link_libraries(bench_dawn_pass_cost PRIVATE dxgi)  # --retain reads QueryVideoMemoryInfo
         endif()
 
+        # Tint's peak private commit per title shader module, raw Dawn (#2708). Built on request only
+        # (`--target bench_tint_module_memory`).
+        add_executable(bench_tint_module_memory EXCLUDE_FROM_ALL ../tests/bench_tint_module_memory.cpp)
+        target_include_directories(bench_tint_module_memory PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        target_link_libraries(bench_tint_module_memory PRIVATE dawn::webgpu_dawn)
+        if(WIN32)
+            target_link_libraries(bench_tint_module_memory PRIVATE psapi)
+        endif()
+
         # Standalone cross-GPU Dawn WGSL compute GFX10 detiler (unit checks + GPU pixel readback).
         add_executable(test_native_gpu_detiler ../tests/test_native_gpu_detiler.cpp)
         target_link_libraries(test_native_gpu_detiler PRIVATE playgta6_native_exec playgta6_core)
@@ -944,7 +953,7 @@ else()
                 DOWNLOAD_EXTRACT_TIMESTAMP TRUE
             )
             FetchContent_MakeAvailable(dxc_prebuilt)
-            foreach(_t pg6_native_exec test_native_executor test_native_exec_gpu_stall test_native_exec_warp_correctness test_native_exec_thread_budget bench_native_bind_groups bench_dawn_pass_cost test_native_gpu_detiler test_rt_bvh_gpu playgta6_boot)
+            foreach(_t pg6_native_exec test_native_executor test_native_exec_gpu_stall test_native_exec_warp_correctness test_native_exec_thread_budget bench_native_bind_groups bench_dawn_pass_cost bench_tint_module_memory test_native_gpu_detiler test_rt_bvh_gpu playgta6_boot)
                 add_custom_command(TARGET ${_t} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
                         "${dxc_prebuilt_SOURCE_DIR}/bin/x64/dxcompiler.dll"

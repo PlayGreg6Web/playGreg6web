@@ -85,6 +85,12 @@ class BootSummaryTest(unittest.TestCase):
                                 "compile_gated_forced": 3, "compile_slot_timeouts": 1}
         self.assertIn("compile cap: 4 (ram, 16 GiB RAM), in flight max 6 vs guard limit 8, held back 120 "
                       "(3 built early for a draw), slot timeouts 1", bs.summarize(b))
+        self.assertNotIn("compile budget", bs.summarize(b))
+        b["native_executor"].update({"compile_budget_source": "headroom", "compile_budget_min_mb": 512,
+                                     "compile_budget_peak_mb": 1450, "compile_budget_waits": 12,
+                                     "compile_budget_wait_ms": 830, "compile_budget_timeouts": 0})
+        self.assertIn("compile budget: headroom, peak reserved 1,450 MiB, smallest budget 512 MiB, "
+                      "12 modules waited (830 ms), timeouts 0", bs.summarize(b))
         b["native_executor"]["compile_cap"] = 0
         self.assertIn("compile cap: not bounded", bs.summarize(b))
         self.assertNotIn("host memory", bs.summarize(base()))

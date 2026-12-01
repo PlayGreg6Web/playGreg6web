@@ -139,6 +139,53 @@ std::atomic<uint64_t> g_slot_timeouts{0};     // shader jobs that started past t
 // or 8), and up to kShaderSlotHardWaitNs as an unconditional deadlock backstop.
 constexpr uint64_t kShaderSlotWaitNs = 500ull * 1000000ull;
 constexpr uint64_t kShaderSlotHardWaitNs = 1000ull * 1000000ull;
+// The compile memory budget (compile_cap_model.h, #2708): the estimated Tint peak of the shader-module compiles running
+// now, against what is left under the browser's private-RAM ceiling (or PG6_COMPILE_BUDGET_MB). Process-wide like g_gate.
+CompileBudget g_budget;
+std::atomic<uint64_t> g_budget_fixed_bytes{0};        // PG6_COMPILE_BUDGET_MB: 0 = the headroom rule
+std::atomic<uint64_t> g_budget_min_bytes{~uint64_t{0}};  // the smallest budget a compile met
+std::atomic<uint64_t> g_budget_waits{0};              // module compiles that had to wait for budget
+std::atomic<uint64_t> g_budget_wait_ns{0};
+std::atomic<uint64_t> g_budget_timeouts{0};           // ... and gave up waiting (started past the budget)
+// A module compile waits this long for budget before it runs anyway: a leak must not stall shaders for good.
+constexpr uint64_t kShaderBudgetWaitNs = 60ull * 1000000000ull;
+uint64_t compile_budget_now() {
+    uint64_t priv = 0;
+    playgta6::os::process_memory_bytes(&priv, nullptr, nullptr);
+    const uint64_t fixed = g_budget_fixed_bytes.load(std::memory_order_relaxed);
+    CompileBudgetPolicy p;
+    p.fixed = fixed != 0;
+    p.fixed_bytes = fixed;
+    const uint64_t b = compile_budget_bytes(p, priv);
+    uint64_t m = g_budget_min_bytes.load(std::memory_order_relaxed);
+    while (b < m && !g_budget_min_bytes.compare_exchange_weak(m, b, std::memory_order_relaxed)) {
+    }
+    return b;
+}
+// Reserves `bytes` of the budget for a shader worker's module compile; false when the executor is going away.
+bool acquire_compile_budget(uint64_t bytes) {
+    auto now = [] {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+    const uint64_t t0 = now();
+    bool waited = false;
+    while (!g_budget.try_reserve(bytes, compile_budget_now())) {
+        if (g_shader_jobs_stop.load(std::memory_order_relaxed)) return false;
+        if (!waited) {
+            waited = true;
+            g_budget_waits.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (now() - t0 > kShaderBudgetWaitNs) {
+            g_budget.reserve_forced(bytes);
+            g_budget_timeouts.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if (waited) g_budget_wait_ns.fetch_add(now() - t0, std::memory_order_relaxed);
+    return true;
+}
 uint64_t compiles_in_flight() {
     const int64_t n = g_gate.inflight();
     return n > 0 ? static_cast<uint64_t>(n) : 0;
@@ -6204,15 +6251,25 @@ struct NativeExecutor::Impl {
         }
         const char* stage_name = stage_name_of(e.stage);
         e.explicit_ep = extract_wgsl_entry_point(e.code, stage_name);
-        const uint64_t t0 = now_ns();
-        const uint64_t c0 = os::this_thread_cpu_ns();
+        uint64_t t0 = now_ns();
+        uint64_t c0 = os::this_thread_cpu_ns();
         {
             const std::string text = dawn_wgsl(e.code);  // Dawn's copy lives as long as the module
+            // Tint's peak is ~200x the text (compile_cap_model.h): wait for room under the compile memory budget.
+            const uint64_t reserve = tint_peak_estimate(text.size());
+            if (!acquire_compile_budget(reserve)) {  // the executor is going away
+                tl_shader_worker = false;
+                return;
+            }
             wgpu::ShaderSourceWGSL wgsl{};
             wgsl.code = {text.data(), text.size()};
             wgpu::ShaderModuleDescriptor desc{};
             desc.nextInChain = &wgsl;
+            // Excluded from the worker's own timing: waiting for budget is not compiling.
+            t0 = now_ns();
+            c0 = os::this_thread_cpu_ns();
             e.module = device.CreateShaderModule(&desc);
+            g_budget.release(reserve);
         }
         const uint64_t t1 = now_ns();
         e.worker_ns = t1 - t0;
@@ -6673,7 +6730,11 @@ struct NativeExecutor::Impl {
         wgsl.code = {text.data(), text.size()};
         wgpu::ShaderModuleDescriptor desc{};
         desc.nextInChain = &wgsl;
+        // This thread cannot wait (a draw needs the module), but its Tint run counts against the shader workers' budget.
+        const uint64_t reserve = tint_peak_estimate(text.size());
+        g_budget.reserve_forced(reserve);
         wgpu::ShaderModule m = device.CreateShaderModule(&desc);
+        g_budget.release(reserve);
         if (replay_text && replay_recording) {
             ReplayModule rm;
             rm.kind = kReplayModuleText;
@@ -15326,6 +15387,17 @@ std::unique_ptr<NativeExecutor> NativeExecutor::create(const ExecutorOptions& op
     g_gate.clear();
     g_shader_jobs_stop.store(false, std::memory_order_relaxed);
     g_slot_timeouts.store(0, std::memory_order_relaxed);
+    {
+        // The compile memory budget: PG6_COMPILE_BUDGET_MB, else what is left under the browser's private-RAM ceiling.
+        const CompileBudgetPolicy bp = resolve_compile_budget(std::getenv("PG6_COMPILE_BUDGET_MB"));
+        g_budget_fixed_bytes.store(bp.fixed ? bp.fixed_bytes : 0, std::memory_order_relaxed);
+        g_budget_min_bytes.store(~uint64_t{0}, std::memory_order_relaxed);
+        g_budget_waits.store(0, std::memory_order_relaxed);
+        g_budget_wait_ns.store(0, std::memory_order_relaxed);
+        g_budget_timeouts.store(0, std::memory_order_relaxed);
+        g_budget.clear_peak();
+        impl->stats.compile_budget_source = bp.fixed ? "env" : "headroom";
+    }
     impl->options = options;
     // PG6_FORCE_WARP=1: Dawn's software adapter even where the caller did not ask for it (GPU-less CI, a test run that must not
     // touch the real GPU).
@@ -15598,6 +15670,12 @@ uint64_t NativeExecutor::frame_count() const { return impl_->frame_count; }
 void NativeExecutor::Impl::snapshot_blob_stats() {
     stats.compile_inflight_max = static_cast<uint64_t>(g_gate.max_inflight());
     stats.compile_slot_timeouts = g_slot_timeouts.load(std::memory_order_relaxed);
+    const uint64_t budget_min = g_budget_min_bytes.load(std::memory_order_relaxed);
+    stats.compile_budget_min_mb = budget_min == ~uint64_t{0} ? 0 : budget_min >> 20;
+    stats.compile_budget_peak_mb = g_budget.peak() >> 20;
+    stats.compile_budget_waits = g_budget_waits.load(std::memory_order_relaxed);
+    stats.compile_budget_wait_ns = g_budget_wait_ns.load(std::memory_order_relaxed);
+    stats.compile_budget_timeouts = g_budget_timeouts.load(std::memory_order_relaxed);
     const AliasScratchStats& as = alias_scratch_pool.stats();
     stats.alias_scratch_live_count = as.live_count;
     stats.alias_scratch_live_bytes = as.live_bytes;
@@ -16025,6 +16103,12 @@ std::string NativeExecutor::stats_json() const {
     num("compile_in_flight_max", st.compile_inflight_max);
     num("compile_guard_limit", kBrowserCompileBudget);
     num("compile_slot_timeouts", st.compile_slot_timeouts);
+    j += "\"compile_budget_source\": \"" + st.compile_budget_source + "\", ";
+    num("compile_budget_min_mb", st.compile_budget_min_mb);
+    num("compile_budget_peak_mb", st.compile_budget_peak_mb);
+    num("compile_budget_waits", st.compile_budget_waits);
+    num("compile_budget_wait_ms", st.compile_budget_wait_ns / 1000000);
+    num("compile_budget_timeouts", st.compile_budget_timeouts);
     num("replay_threads_requested", st.replay_threads_requested);
     num("async_pipeline_wait_ns", st.async_pipeline_wait_ns);
     num("pipeline_pending_skips", st.pipeline_pending_skips);
