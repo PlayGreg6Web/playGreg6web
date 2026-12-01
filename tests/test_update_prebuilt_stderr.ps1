@@ -11,7 +11,18 @@ Set-Content -Encoding ascii "$root\fake\python.cmd" @'
 @echo off
 echo [plan] fake native stderr line 1>&2
 if defined FAKE_TMP if not exist "%FAKE_TMP%" mkdir "%FAKE_TMP%"
+echo %* | findstr /c:"prebuilt_dawn.py resolve" >nul
+if not errorlevel 1 (call :dawn %* & exit /b 0)
 exit /b %FAKE_RC%
+:dawn
+:next
+if "%~1"=="" goto :eof
+if "%~1"=="--out" goto write
+shift
+goto next
+:write
+echo {"mode":"stock","reason":"fake","fetch_needed":false,"cmake_args_add":[],"patches":[]}> "%~2"
+goto :eof
 '@
 Set-Content "$root\pack.wgsl.pack" "x"
 $oldPath = $env:PATH

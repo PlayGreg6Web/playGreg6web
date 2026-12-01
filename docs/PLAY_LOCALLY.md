@@ -25,7 +25,22 @@ If it stops or crashes, see [WHEN_IT_CRASHES.md](WHEN_IT_CRASHES.md) for where t
 
 **Play without compiling (prebuilt).** `tools\update_prebuilt.ps1` builds once into a folder (default
 `%LOCALAPPDATA%\playgta6\prebuilt`, or `-Dir` / `PLAYGTA6_PREBUILT_DIR`) into a temp dir and swaps it in only when the
-build succeeded, so your playable copy is never broken; it records the source commit in `prebuilt.json`. Before the swap (native) it runs a ~75 s headless smoke boot from the new copy (`--live-executor`, menu-flow, no window) and swaps only if it reached presents > 0 and ended without a fault or on a known hard stop (`tools/prebuilt_smoke.py`); otherwise the old copy stays, the new build is left as `<dir>.new` and the stop line and run dir are printed (exit 3). `-SkipSmoke` opts out; `-DryRun` prints the plan. The browser build has no headless smoke boot (its build-only check is the gate). Then
+build succeeded, so your playable copy is never broken; it records the source commit in `prebuilt.json`. Before the swap (native) it runs a ~75 s headless smoke boot from the new copy (`--live-executor`, menu-flow, no window) and swaps only if it reached presents > 0 and ended without a fault or on a known hard stop (`tools/prebuilt_smoke.py`); otherwise the old copy stays, the new build is left as `<dir>.new` and the stop line and run dir are printed (exit 3). `-SkipSmoke` opts out; `-DryRun` prints the plan. The browser build has no headless smoke boot (its build-only check is the gate).
+
+**Patched Dawn (recommended; the default when it can be built).** The native prebuilt uses the patched Dawn (`third_party/dawn/*.patch`; in a
+3 x 600 s A/B heavy frames were ~18% faster and the executor ~22%, #2523) whenever the Windows SDK 10.0.26100 or newer is available: a system
+install, a folder made by `python tools/fetch_winsdk_nuget.py <dir>` (point `PLAYGTA6_WINSDK_DIR=<dir>/sdk` at it; the default folder
+`%LOCALAPPDATA%\playgta6\winsdk-26100` is found without that), and `update_prebuilt.ps1` offers to download it (~2.5 GB) when it is missing
+(`-FetchWinSdk` skips the question). If no SDK is found and none is fetched, it logs `WARNING: building STOCK Dawn ...` with the reason and
+builds the stock Dawn instead; `-StockDawn` picks stock on purpose. The first patched build compiles Dawn once (long; cached under
+`%LOCALAPPDATA%\playgta6\cache\dawn`). An explicit `-DPLAYGTA6_DAWN_PATCHED=ON/OFF` in `PLAYGTA6_CMAKE_ARGS` is respected. The choice is recorded
+as `dawn` (`patched`, `patches`, `dawn_commit`, SDK version/source, reason) in `prebuilt.json` and in the `build-info.json` beside the exe, and
+`play_native.ps1 -Prebuilt` prints it (`[prebuilt] Dawn: patched (...)`). One caveat: that A/B saw one recovered GPU hang on the patched side
+(stock 0 of 3), most likely the data-dependent long-submit class the submit caps address (#2639). To compare, build the other flavour into a
+second folder (`.\tools\update_prebuilt.ps1 -StockDawn -Dir H:\pg6-stock`) and play both via `PLAYGTA6_PREBUILT_DIR`, or A/B them with
+`tools/boot_ab.py`. Default developer builds and CI are unchanged: stock Dawn, the patched one stays opt-in via `-DPLAYGTA6_DAWN_PATCHED=ON`.
+
+Then
 `.\tools\play_native.ps1 -Prebuilt` starts it with `-TrustBuild` semantics (never builds) and prints the build's commit and
 how many commits it is behind `origin/main`. If commits since then touched `runtime/`, `recomp/`, `shaders/` or the boot harness, it also prints one "Prebuilt is N runtime commits behind" line plus the 3 newest subjects (`tools/prebuilt_stale.py`; informational only, never blocks or rebuilds). To use another folder: `$env:PLAYGTA6_PREBUILT_DIR = "D:\pg6-play"`.
 
@@ -426,8 +441,7 @@ Extra CMake options for the harness configure go through `PLAYGTA6_CMAKE_ARGS` (
 `$env:PLAYGTA6_CMAKE_ARGS = "-DPLAYGTA6_DAWN_PATCHED=ON"` before `run_native_boot.py --native-executor`, `play_native.ps1`
 or `update_prebuilt.ps1`, to build against the opt-in patched Dawn ([NATIVE_EXECUTOR_DESIGN.md](NATIVE_EXECUTOR_DESIGN.md)); it needs the Windows SDK 10.0.26100 or newer,
 which `python tools/fetch_winsdk_nuget.py <dir>` fetches without a system install (then `-DPLAYGTA6_WINSDK_DIR=<dir>/sdk`), and `PLAYGTA6_DAWN_JOBS=N`
-caps the Dawn compile parallelism on big machines. Measured: heavy frames about 13% faster. A patched play build:
-`$env:PLAYGTA6_CMAKE_ARGS = "-DPLAYGTA6_DAWN_PATCHED=ON"; .\tools\update_prebuilt.ps1 -Dir <dir>`, then `$env:PLAYGTA6_PREBUILT_DIR = "<dir>"; .\tools\play_native.ps1 -Prebuilt`.
+caps the Dawn compile parallelism on big machines. Measured: heavy frames about 18% faster. `update_prebuilt.ps1` selects the patched Dawn by itself when the SDK is available (`-StockDawn` opts out; see "Patched Dawn" above).
 
 **Build-dir lock.** A run holds `<build-dir>/.build.lock` (heartbeat-kept, taken over after
 120 s without heartbeat when its process died) for the whole build and run. A second run on

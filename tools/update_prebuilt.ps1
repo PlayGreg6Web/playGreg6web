@@ -10,6 +10,10 @@
   Smoke gate (native): after the build, one headless ~75 s menu-flow boot (--live-executor, no window) runs from the new copy; it is
   swapped in only if it reached presents > 0 and ended on no fault or a known hard stop (tools/prebuilt_smoke.py). Otherwise the old
   prebuilt stays, the new one is left as <dir>.new, and the stop line and run dir are printed. -SkipSmoke opts out; -DryRun prints the plan.
+  Dawn (native): builds the PATCHED Dawn (third_party/dawn/*.patch, ~17% faster heavy frames) when the Windows SDK 10.0.26100+ is available
+  (PLAYGTA6_WINSDK_DIR, the folder tools/fetch_winsdk_nuget.py makes, or a system install); if it is missing it offers to fetch it
+  (-FetchWinSdk: without asking). No SDK / fetch declined -> stock Dawn, logged. -StockDawn forces stock. The choice is recorded as
+  "dawn" in prebuilt.json and build-info.json. CI and default developer builds are unchanged (they never call this script).
 .EXAMPLE
   .\tools\update_prebuilt.ps1            # builds the checked-out commit
   .\tools\update_prebuilt.ps1 -Dir H:\pg6-play
@@ -25,6 +29,8 @@ param(
     [string]$ShaderPack = $env:PLAYGTA6_SHADER_PACK,
     [string]$StdPack = $env:PLAYGTA6_NATIVE_SHADER_PACK,
     [switch]$SkipSmoke,
+    [switch]$StockDawn,
+    [switch]$FetchWinSdk,
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
@@ -97,6 +103,37 @@ if (-not $Dir) { $Dir = Join-Path $env:LOCALAPPDATA "playgta6\prebuilt" }
 if (-not $Exe -or -not $GameDir) { throw "Pass -Exe and -GameDir (or set PLAYGTA6_EXE / GTA6_GAME_DIR)." }
 $Dir = [IO.Path]::GetFullPath($Dir)
 $tmp = "$Dir.new"; $old = "$Dir.old"
+# Dawn: patched when the Windows SDK 10.0.26100+ is there (tools/prebuilt_dawn.py decides), else stock with the reason logged.
+$dawnFile = Join-Path ([IO.Path]::GetTempPath()) "pg6-dawn-$([guid]::NewGuid().ToString('N')).json"
+function Resolve-Dawn {
+    $a = @(); if ($StockDawn) { $a += "--stock-dawn" }
+    Invoke-Native python (Join-Path $PSScriptRoot "prebuilt_dawn.py") resolve --repo $repo @a --out $dawnFile
+    if ($LASTEXITCODE -ne 0) { throw "prebuilt_dawn.py resolve failed" }
+    Get-Content -Raw -LiteralPath $dawnFile | ConvertFrom-Json
+}
+$dawn = Resolve-Dawn
+if ($dawn.fetch_needed -and -not $DryRun) {
+    $go = [bool]$FetchWinSdk
+    if (-not $go -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+        $ans = Read-Host "[prebuilt] Patched Dawn needs the Windows SDK 10.0.26100 (not found). Download it (~2.5 GB) into $($dawn.fetch_dir)? [Y/n]"
+        $go = ($ans -notmatch '^\s*n')
+    }
+    if ($go) {
+        Invoke-Native python (Join-Path $PSScriptRoot "fetch_winsdk_nuget.py") $dawn.fetch_dir
+        if ($LASTEXITCODE -eq 0) { $dawn = Resolve-Dawn } else { Write-Host "[prebuilt] WARNING: fetching the Windows SDK failed (exit $LASTEXITCODE)." }
+    }
+}
+if ($dawn.mode -eq "patched") {
+    Write-Host "[prebuilt] Dawn: PATCHED ($($dawn.reason); $(@($dawn.patches).Count) patches). The first patched Dawn build takes a while (cached afterwards)."
+} elseif ($StockDawn) {
+    Write-Host "[prebuilt] Dawn: stock (-StockDawn)."
+} else {
+    Write-Host "[prebuilt] WARNING: building STOCK Dawn (heavy frames ~17% slower than patched): $($dawn.reason). Patched Dawn: python tools/fetch_winsdk_nuget.py $($dawn.fetch_dir) (or rerun with -FetchWinSdk); -StockDawn silences this."
+}
+if ($DryRun) {
+    Write-Host "[dry-run] dawn: $($dawn.mode) ($($dawn.reason))$(if ($dawn.fetch_needed) { '; a real run would offer to fetch the SDK (-FetchWinSdk: without asking)' })$(if (@($dawn.cmake_args_add).Count) { "; adds to PLAYGTA6_CMAKE_ARGS: $(@($dawn.cmake_args_add) -join ' ')" })$(if ($dawn.winsdk_dir) { "; PLAYGTA6_WINSDK_DIR=$($dawn.winsdk_dir)" })"
+    Remove-Item -LiteralPath $dawnFile -ErrorAction SilentlyContinue
+}
 if ($DryRun) {
     Write-Host "[dry-run] native prebuilt: $Dir (build in $tmp, old copy kept as $old until the swap succeeded)"
     Write-Host "[dry-run] smoke gate: $(if ($SkipSmoke) { 'skipped (-SkipSmoke)' } else { "python tools/run_native_boot.py --preset menu-flow --name prebuilt-smoke-<yyyyMMdd-HHmmss>-<commit> --live-executor --trust-build --build-dir $tmp --runs-dir $tmp-smoke-runs$(if ($StdPack) { " --shader-pack $StdPack" }) --max-ms 75000; then python tools/prebuilt_smoke.py <run dir> --expect-name <that name> (only that runs report is read); keeps the last 3 smoke runs" })"
@@ -112,17 +149,23 @@ $parent = Split-Path -Parent $Dir
 if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent -ErrorAction Stop | Out-Null }
 $commit = (& git -C $repo rev-parse HEAD).Trim()
 $dirty = [bool](& git -C $repo status --porcelain --untracked-files=no)
+$savedCmakeArgs = $env:PLAYGTA6_CMAKE_ARGS; $savedSdk = $env:PLAYGTA6_WINSDK_DIR
+if (@($dawn.cmake_args_add).Count) { $env:PLAYGTA6_CMAKE_ARGS = ((@($savedCmakeArgs) + @($dawn.cmake_args_add)) | Where-Object { $_ }) -join " " }
+if ($dawn.winsdk_dir) { $env:PLAYGTA6_WINSDK_DIR = $dawn.winsdk_dir }
 Push-Location $repo
 try {
     Invoke-Native python tools/run_native_boot.py --preset long --name prebuilt-build --play --build-only `
         --exe $Exe --game-dir $GameDir --build-dir $tmp
-    if ($LASTEXITCODE -ne 0) { throw "Build failed (exit $LASTEXITCODE); the existing prebuilt copy is untouched." }
+    if ($LASTEXITCODE -ne 0) { throw "Build failed (exit $LASTEXITCODE); the existing prebuilt copy is untouched.$(if ($dawn.mode -eq 'patched') { ' If the patched Dawn build is the problem, retry with -StockDawn.' })" }
 } catch {
     if (Test-Path -LiteralPath $tmp) { Remove-Item -Recurse -Force -LiteralPath $tmp -ErrorAction Continue }
     throw
-} finally { Pop-Location }
+} finally { Pop-Location; $env:PLAYGTA6_CMAKE_ARGS = $savedCmakeArgs; $env:PLAYGTA6_WINSDK_DIR = $savedSdk }
 @{ commit = $commit; dirty = $dirty; built_utc = (Get-Date).ToUniversalTime().ToString("o") } |
     ConvertTo-Json | Set-Content -Encoding utf8 -LiteralPath (Join-Path $tmp "prebuilt.json") -ErrorAction Stop
+Invoke-Native python (Join-Path $PSScriptRoot "prebuilt_dawn.py") stamp --resolution $dawnFile --dir $tmp  # "dawn" in prebuilt.json + build-info.json
+if ($LASTEXITCODE -ne 0) { throw "recording the Dawn choice failed" }
+Remove-Item -LiteralPath $dawnFile -ErrorAction SilentlyContinue
 if (-not $SkipSmoke) {
     $smokeName = "prebuilt-smoke-$((Get-Date).ToString('yyyyMMdd-HHmmss'))-$($commit.Substring(0, 9))"  # unique per gate run: never reuse (or read) an older run's dir
     $smokeRuns = "$tmp-smoke-runs"  # outside the prebuilt (it is read-only for the runners)

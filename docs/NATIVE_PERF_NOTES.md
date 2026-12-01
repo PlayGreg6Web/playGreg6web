@@ -121,7 +121,7 @@ lower bounds; one run, +-15%.
    - The guest `int3` ("pool exhausted" at `0x140031f50`) seen in earlier patched boots was the title's own loading-window assert
      under host load (section 6), not the patch; it did not recur once #2599 (execution-speed opt-out) was in. The patch stays
      opt-in until a repeated quiet-host A/B exists. Play recipe: build with `PLAYGTA6_CMAKE_ARGS=-DPLAYGTA6_DAWN_PATCHED=ON`
-     through `update_prebuilt.ps1 -Dir <dir>`, then `PLAYGTA6_PREBUILT_DIR=<dir>` and `play_native.ps1 -Prebuilt`.
+     through `update_prebuilt.ps1 -Dir <dir>` (it now picks patched Dawn by itself when the SDK is there, `-StockDawn` opts out; PLAY_LOCALLY.md), then `PLAYGTA6_PREBUILT_DIR=<dir>` and `play_native.ps1 -Prebuilt`.
    - **0003 follow-up (#2628):** the cached validation bind groups kept released title buffers alive in video memory until the
      4,096-entry clear. They are now dropped when their buffer is released (leak fixed).
 2. **Pipeline prewarm (#2617): the biggest win after the Dawn patch.** The live executor records every async pipeline
