@@ -754,10 +754,12 @@ fn used_fragment_input_locations(module: &Module, info: &naga::valid::ModuleInfo
 
 /// Baseline WebGPU capabilities permitted during Naga validation.
 /// `SHADER_FLOAT16_IN_FLOAT32` enables core WGSL `pack2x16float`/`unpack2x16float`
-/// built-ins (no `enable f16;` extension required in WebGPU), and `CUBE_ARRAY_TEXTURES`
-/// enables core WebGPU 1.0 `texture_cube_array`/`texture_depth_cube_array` types.
-pub(super) const BASELINE_WEBGPU_CAPABILITIES: Capabilities =
-    Capabilities::SHADER_FLOAT16_IN_FLOAT32.union(Capabilities::CUBE_ARRAY_TEXTURES);
+/// built-ins (no `enable f16;` extension required in WebGPU), `CUBE_ARRAY_TEXTURES`
+/// enables core WebGPU 1.0 `texture_cube_array`/`texture_depth_cube_array` types, and
+/// `MULTISAMPLED_SHADING` enables core WebGPU 1.0 `@builtin(sample_index)` / `@builtin(sample_mask)`.
+pub(super) const BASELINE_WEBGPU_CAPABILITIES: Capabilities = Capabilities::SHADER_FLOAT16_IN_FLOAT32
+    .union(Capabilities::CUBE_ARRAY_TEXTURES)
+    .union(Capabilities::MULTISAMPLED_SHADING);
 
 /// Strip temporary Naga-validation stub definitions for runtime-owned RT prelude helpers
 /// (`fn pg6_load32_stub(...) { ... }` and `fn pg6_bvh_intersect(...) { ... }`) from emitted WGSL

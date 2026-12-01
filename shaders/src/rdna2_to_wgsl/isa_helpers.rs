@@ -4,12 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use naga::{Interpolation, Sampling, SwizzleComponent};
 
 use crate::convert::ShaderStage;
-use crate::rdna2::{Rdna2Detail, Rdna2InferredStage, Rdna2Instruction, mimg_addr_vgpr};
+use crate::rdna2::{Rdna2Detail, Rdna2InferredStage, Rdna2Instruction, mimg_addr_vgpr, vop2_is_madk};
 use crate::wave_emul::WaveEmulMode;
 
+use super::frag_inputs::FragInputPlan;
 use super::origin_lattice::MAX_TRACKED_SGPR;
 use super::rodata_pool::RodataPoolPlan;
 use super::scalar_root_constants::ScalarRootConstBlock;
+use super::sdwa::{sdwa_src0_operand, sdwa_src1_operand};
 use super::types::{
     CbvIndexedHeapSource, LaneIndexedHeapSource, MeshOutputLayout, MrtOutputType,
     Rdna2StageOverride, WgslBindingSource,
@@ -136,10 +138,22 @@ pub(super) fn classify_swappc_vgpr_reads(
             continue;
         }
         match &inst.detail {
-            Rdna2Detail::Vop1 { op, vdst, src0, .. } => {
+            Rdna2Detail::Vop1 {
+                op,
+                vdst,
+                src0,
+                literal,
+            } => {
                 if matches!(op, 0x00 | 0x1B | 0x41) {
                     continue;
                 }
+                let eff_src0 = if *src0 == 0xF9
+                    && let Some(w1) = *literal
+                {
+                    sdwa_src0_operand(w1)
+                } else {
+                    *src0
+                };
                 let kind = match *op {
                     0x01 => ReadKind::Neutral, // v_mov_b32
                     0x02 | 0x06 => ReadKind::Uint, // v_readfirstlane_b32 / v_cvt_f32_u32
@@ -148,34 +162,54 @@ pub(super) fn classify_swappc_vgpr_reads(
                     0x65 => ReadKind::Neutral, // v_swap_b32
                     _ => ReadKind::Neutral,
                 };
-                note_read(&written, *src0, kind);
+                note_read(&written, eff_src0, kind);
                 if *op == 0x65 {
                     note_read(&written, 256 + u16::from(*vdst), ReadKind::Neutral);
                     written.insert(*vdst);
-                    if (256..=511).contains(src0) {
-                        written.insert((*src0 - 256) as u8);
+                    if (256..=511).contains(&eff_src0) {
+                        written.insert((eff_src0 - 256) as u8);
                     }
                 } else if *op != 0x02 {
                     written.insert(*vdst);
                 }
             }
-            Rdna2Detail::Vopc { op, vsrc1, src0, .. } => {
+            Rdna2Detail::Vopc {
+                op,
+                vsrc1,
+                src0,
+                literal,
+            } => {
+                let (eff_s0, eff_s1) = if *src0 == 0xF9
+                    && let Some(w1) = *literal
+                {
+                    (sdwa_src0_operand(w1), sdwa_src1_operand(w1, *vsrc1))
+                } else {
+                    (*src0, 256 + u16::from(*vsrc1))
+                };
                 let kind = match *op {
                     0x40..=0x5F | 0xC0..=0xDF => ReadKind::Float,
                     0x80..=0x8F => ReadKind::Sint,
                     0x90..=0x9F => ReadKind::Uint,
                     _ => ReadKind::Neutral,
                 };
-                note_read(&written, *src0, kind);
-                note_read(&written, 256 + u16::from(*vsrc1), kind);
+                note_read(&written, eff_s0, kind);
+                note_read(&written, eff_s1, kind);
             }
             Rdna2Detail::Vop2 {
                 op,
                 vdst,
                 vsrc1,
                 src0,
-                ..
+                literal,
             } => {
+                let (eff_s0, eff_s1) = if *src0 == 0xF9
+                    && !vop2_is_madk(*op)
+                    && let Some(w1) = *literal
+                {
+                    (sdwa_src0_operand(w1), sdwa_src1_operand(w1, *vsrc1))
+                } else {
+                    (*src0, 256 + u16::from(*vsrc1))
+                };
                 let kind = match *op {
                     0x00 | 0x01 => ReadKind::Neutral, // v_cndmask_b32
                     0x03..=0x08 | 0x0F..=0x10 | 0x1F | 0x2B..=0x38 | 0x3B..=0x3D => ReadKind::Float,
@@ -183,8 +217,8 @@ pub(super) fn classify_swappc_vgpr_reads(
                     0x13..=0x17 | 0x1A..=0x1E | 0x25..=0x26 | 0x28..=0x2A => ReadKind::Uint,
                     _ => ReadKind::Neutral,
                 };
-                note_read(&written, *src0, kind);
-                note_read(&written, 256 + u16::from(*vsrc1), kind);
+                note_read(&written, eff_s0, kind);
+                note_read(&written, eff_s1, kind);
                 if matches!(op, 0x02 | 0x06 | 0x1F | 0x2B | 0x36 | 0x3C) {
                     note_read(&written, 256 + u16::from(*vdst), kind);
                 }
@@ -376,6 +410,7 @@ pub(super) fn classify_swappc_vgpr_reads(
                 op,
                 dmask,
                 dim,
+                a16,
                 d16,
                 nsize,
                 vaddr,
@@ -396,15 +431,8 @@ pub(super) fn classify_swappc_vgpr_reads(
                     } else {
                         TexDim::from_mimg_dim(*dim)
                     };
-                    let extra_grad = if layout.grad_off.is_some() && tex_dim.has_3d_grad() {
-                        2u8
-                    } else {
-                        0u8
-                    };
-                    let addr_vgprs = layout
-                        .total_vgprs
-                        .saturating_add(extra_grad)
-                        .saturating_add(tex_dim.extra_coord_vgprs());
+                    let addr_vgprs =
+                        mimg_effective_addr_vgpr_count(layout, *dim, tex_dim, *a16);
                     let addr_kind = if layout.is_load || layout.is_store {
                         ReadKind::Uint
                     } else {
@@ -807,6 +835,9 @@ pub(super) struct ProgramPlan {
     /// Fragment `(clamped_attr, attrchan)` channels read with `high = true` by `v_interp_*_f16`,
     /// indicating the 32-bit attribute channel carries a packed `fp16x2` pair.
     pub(super) frag_attr_f16_high_channels: BTreeSet<(u8, u8)>,
+    /// Fragment-stage built-in input VGPR seeding plan (`@builtin(position)`, `@builtin(front_facing)`,
+    /// `@builtin(sample_index)`).
+    pub(super) frag_inputs: FragInputPlan,
     pub(super) vs_params: Vec<u8>,
     pub(super) ps_mrts: Vec<u8>,
     pub(super) ps_mrt_types: BTreeMap<u8, MrtOutputType>,
@@ -1239,6 +1270,40 @@ pub(super) fn mimg_addr_layout(op: u8) -> Option<MimgAddrLayout> {
         }
         _ => None,
     }
+}
+
+/// Compute the effective number of MIMG address VGPRs read by `layout` for `(dim, tex_dim, a16)`.
+///
+/// For `image_load*` / `image_store*` with `a16 == true`, GFX10.3 packs 16-bit integer
+/// coordinates (and optional 16-bit mip level) two per 32-bit VGPR:
+///   - `1D` (`dim == 0`): `(x [, mip])` -> `1` VGPR
+///   - `2D` (`dim == 1 | 6`) / `1DArray` (`dim == 4`): `(x, y)` -> `1` VGPR; `(x, y, mip)` -> `2` VGPRs
+///   - `2DArray` / `3D` (`dim == 2 | 3 | 5 | 7`): `(x, y, z/layer [, mip])` -> `2` VGPRs
+#[inline]
+pub(super) fn mimg_effective_addr_vgpr_count(
+    layout: MimgAddrLayout,
+    dim: u8,
+    tex_dim: TexDim,
+    a16: bool,
+) -> u8 {
+    if a16 && (layout.is_load || layout.is_store) {
+        let base_16_comps: u8 = match dim & 0x7 {
+            0 => 1,             // 1D: x
+            1 | 4 | 6 => 2,     // 2D / 1DArray / 2DMsaa: (x, y) or (x, slice)
+            _ => 3,             // 3D / Cube / 2DArray / CubeArray: (x, y, z/slice)
+        };
+        let total_16_comps = base_16_comps.saturating_add(u8::from(layout.lod_off.is_some()));
+        return total_16_comps.div_ceil(2);
+    }
+    let extra_grad_vgprs = if layout.grad_off.is_some() && tex_dim.has_3d_grad() {
+        2u8
+    } else {
+        0u8
+    };
+    layout
+        .total_vgprs
+        .saturating_add(extra_grad_vgprs)
+        .saturating_add(tex_dim.extra_coord_vgprs())
 }
 
 pub(super) fn gather_component_from_dmask(dmask: u8) -> SwizzleComponent {

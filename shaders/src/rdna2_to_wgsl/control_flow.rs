@@ -79,41 +79,65 @@ impl IrEmitter {
                 vdst,
                 src0,
                 literal,
-            } => self.translate_vop1(*op, *vdst, *src0, *literal, 0, false, false, false),
+            } => {
+                if *src0 == 0xF9
+                    && let Some(w1) = *literal
+                {
+                    self.translate_vop1_sdwa(*op, *vdst, w1)
+                } else {
+                    self.translate_vop1(*op, *vdst, *src0, *literal, 0, false, false, false)
+                }
+            }
             Rdna2Detail::Vopc {
                 op,
                 vsrc1,
                 src0,
                 literal,
-            } => self.translate_vopc(
-                *op,
-                *src0,
-                256 + u16::from(*vsrc1),
-                *literal,
-                0,
-                0,
-                0,
-                vopc_sdwab_sdst(*op, *src0, *literal),
-            ),
+            } => {
+                if *src0 == 0xF9
+                    && let Some(w1) = *literal
+                {
+                    self.translate_vopc_sdwa(*op, *vsrc1, w1)
+                } else {
+                    self.translate_vopc(
+                        *op,
+                        *src0,
+                        256 + u16::from(*vsrc1),
+                        *literal,
+                        0,
+                        0,
+                        0,
+                        vopc_sdwab_sdst(*op, *src0, *literal),
+                    )
+                }
+            }
             Rdna2Detail::Vop2 {
                 op,
                 vdst,
                 vsrc1,
                 src0,
                 literal,
-            } => self.translate_vop2(
-                *op,
-                *vdst,
-                *src0,
-                256 + u16::from(*vsrc1),
-                None,
-                *literal,
-                0,
-                false,
-                0,
-                0,
-                None,
-            ),
+            } => {
+                if *src0 == 0xF9
+                    && let Some(w1) = *literal
+                {
+                    self.translate_vop2_sdwa(*op, *vdst, *vsrc1, w1)
+                } else {
+                    self.translate_vop2(
+                        *op,
+                        *vdst,
+                        *src0,
+                        256 + u16::from(*vsrc1),
+                        None,
+                        *literal,
+                        0,
+                        false,
+                        0,
+                        0,
+                        None,
+                    )
+                }
+            }
             Rdna2Detail::Vop3 {
                 op,
                 vdst,
@@ -182,7 +206,7 @@ impl IrEmitter {
                     )
                 } else {
                     self.translate_mimg(
-                        inst_idx, *op, *dmask, *dim, *d16, *nsize, *vaddr, nsa_vaddrs, *vdata,
+                        inst_idx, *op, *dmask, *dim, *a16, *d16, *nsize, *vaddr, nsa_vaddrs, *vdata,
                         *srsrc, *ssamp,
                     )
                 }

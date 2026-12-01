@@ -45,12 +45,115 @@ impl IrEmitter {
     // -- MIMG (2D / 2D-Array / Cube / Cube-Array / 3D sampling, gather4, load & store) --
 
     #[allow(clippy::too_many_arguments)]
+    fn unpack_mimg_a16_int_coords(
+        &mut self,
+        dim: u8,
+        uv_off: u8,
+        has_lod: bool,
+        nsize: u8,
+        vaddr: u8,
+        nsa_vaddrs: &[u8; 12],
+    ) -> (
+        Handle<Expression>,
+        Handle<Expression>,
+        Option<Handle<Expression>>,
+        Handle<Expression>,
+    ) {
+        let load_word_u32 = |emitter: &mut Self, delta: u8| -> Handle<Expression> {
+            match uv_off
+                .checked_add(delta)
+                .and_then(|idx| mimg_addr_vgpr(vaddr, nsize, nsa_vaddrs, idx))
+            {
+                Some(reg) => {
+                    let f = emitter.load_vgpr_f32(reg);
+                    emitter.bitcast_f32_to_u32(f)
+                }
+                None => emitter.lit_u32(0),
+            }
+        };
+        let unpack_lo = |emitter: &mut Self, word_u: Handle<Expression>| -> Handle<Expression> {
+            let mask = emitter.lit_u32(0xFFFF);
+            let lo = emitter.emit_bin(BinaryOperator::And, word_u, mask);
+            emitter.emit_expr(Expression::As {
+                expr: lo,
+                kind: ScalarKind::Sint,
+                convert: Some(4),
+            })
+        };
+        let unpack_hi = |emitter: &mut Self, word_u: Handle<Expression>| -> Handle<Expression> {
+            let sh16 = emitter.lit_u32(16);
+            let shifted = emitter.emit_bin(BinaryOperator::ShiftRight, word_u, sh16);
+            let mask = emitter.lit_u32(0xFFFF);
+            let hi = emitter.emit_bin(BinaryOperator::And, shifted, mask);
+            emitter.emit_expr(Expression::As {
+                expr: hi,
+                kind: ScalarKind::Sint,
+                convert: Some(4),
+            })
+        };
+
+        let addr0_u = load_word_u32(self, 0);
+        match dim & 0x7 {
+            0 => {
+                // 1D: addr0.lo = x, addr0.hi = mip (when has_lod)
+                let ix = unpack_lo(self, addr0_u);
+                let iy = self.lit_i32(0);
+                let level = if has_lod {
+                    unpack_hi(self, addr0_u)
+                } else {
+                    self.lit_i32(0)
+                };
+                (ix, iy, None, level)
+            }
+            4 => {
+                // 1DArray: addr0.lo = x, addr0.hi = layer, addr1.lo = mip (when has_lod)
+                let ix = unpack_lo(self, addr0_u);
+                let iy = self.lit_i32(0);
+                let layer = unpack_hi(self, addr0_u);
+                let level = if has_lod {
+                    let addr1_u = load_word_u32(self, 1);
+                    unpack_lo(self, addr1_u)
+                } else {
+                    self.lit_i32(0)
+                };
+                (ix, iy, Some(layer), level)
+            }
+            1 | 6 => {
+                // 2D / 2DMsaa: addr0.lo = x, addr0.hi = y, addr1.lo = mip (when has_lod)
+                let ix = unpack_lo(self, addr0_u);
+                let iy = unpack_hi(self, addr0_u);
+                let level = if has_lod {
+                    let addr1_u = load_word_u32(self, 1);
+                    unpack_lo(self, addr1_u)
+                } else {
+                    self.lit_i32(0)
+                };
+                (ix, iy, None, level)
+            }
+            _ => {
+                // 3D / Cube / 2DArray / CubeArray: addr0 = (x, y), addr1.lo = z/layer, addr1.hi = mip
+                let ix = unpack_lo(self, addr0_u);
+                let iy = unpack_hi(self, addr0_u);
+                let addr1_u = load_word_u32(self, 1);
+                let iz_or_layer = unpack_lo(self, addr1_u);
+                let level = if has_lod {
+                    unpack_hi(self, addr1_u)
+                } else {
+                    self.lit_i32(0)
+                };
+                (ix, iy, Some(iz_or_layer), level)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn translate_mimg(
         &mut self,
         inst_idx: usize,
         op: u8,
         dmask: u8,
         dim: u8,
+        a16: bool,
         d16: bool,
         nsize: u8,
         vaddr: u8,
@@ -114,10 +217,25 @@ impl IrEmitter {
             let Some(&(uav_tex_global, tex_dim)) = self.storage_tex_globals.get(&first_key) else {
                 return false;
             };
-            let ux = load_addr_f32(self, layout.uv_off, 0);
-            let uy = load_addr_f32(self, layout.uv_off, 1);
-            let ix = self.bitcast_f32_to_i32(ux);
-            let iy = self.bitcast_f32_to_i32(uy);
+            let (ix, iy, a16_z_or_arr) = if a16 {
+                let (x, y, z, _) = self.unpack_mimg_a16_int_coords(
+                    dim,
+                    layout.uv_off,
+                    layout.lod_off.is_some(),
+                    nsize,
+                    vaddr,
+                    nsa_vaddrs,
+                );
+                (x, y, z)
+            } else {
+                let ux = load_addr_f32(self, layout.uv_off, 0);
+                let uy = load_addr_f32(self, layout.uv_off, 1);
+                (
+                    self.bitcast_f32_to_i32(ux),
+                    self.bitcast_f32_to_i32(uy),
+                    None,
+                )
+            };
             let mut cached_d2: Option<(Handle<Expression>, Option<Handle<Expression>>)> = None;
             let mut cached_d2_arr: Option<(Handle<Expression>, Option<Handle<Expression>>)> = None;
             let mut cached_d3: Option<(Handle<Expression>, Option<Handle<Expression>>)> = None;
@@ -127,7 +245,9 @@ impl IrEmitter {
                  -> (Handle<Expression>, Option<Handle<Expression>>) {
                     match target_dim {
                         TexDim::D3 => *cached_d3.get_or_insert_with(|| {
-                            let iz = if inst_dim == TexDim::D3 {
+                            let iz = if let Some(z) = a16_z_or_arr {
+                                z
+                            } else if !a16 && inst_dim == TexDim::D3 {
                                 let uz = load_addr_f32(emitter, layout.uv_off, 2);
                                 emitter.bitcast_f32_to_i32(uz)
                             } else {
@@ -143,7 +263,9 @@ impl IrEmitter {
                         }),
                         TexDim::D2Array | TexDim::Cube | TexDim::CubeArray => {
                             *cached_d2_arr.get_or_insert_with(|| {
-                                let arr = if inst_dim == TexDim::D2Array {
+                                let arr = if let Some(z) = a16_z_or_arr {
+                                    z
+                                } else if !a16 && inst_dim == TexDim::D2Array {
                                     let s = load_addr_f32(emitter, layout.uv_off, 2);
                                     emitter.bitcast_f32_to_i32(s)
                                 } else {
@@ -344,13 +466,31 @@ impl IrEmitter {
         let sampled = if layout.is_load {
             // image_load / image_load_mip: coordinate is vec2<i32> (2D/2DArray) or
             // vec3<i32> (3D), array_index is Some(i32) iff D2Array, and level is Some(i32).
-            let ux = load_addr_f32(self, layout.uv_off, 0);
-            let uy = load_addr_f32(self, layout.uv_off, 1);
-            let ix = self.bitcast_f32_to_i32(ux);
-            let iy = self.bitcast_f32_to_i32(uy);
+            let (ix, iy, a16_z_or_arr, a16_level) = if a16 {
+                let (x, y, z, lvl) = self.unpack_mimg_a16_int_coords(
+                    dim,
+                    layout.uv_off,
+                    layout.lod_off.is_some(),
+                    nsize,
+                    vaddr,
+                    nsa_vaddrs,
+                );
+                (x, y, z, Some(lvl))
+            } else {
+                let ux = load_addr_f32(self, layout.uv_off, 0);
+                let uy = load_addr_f32(self, layout.uv_off, 1);
+                (
+                    self.bitcast_f32_to_i32(ux),
+                    self.bitcast_f32_to_i32(uy),
+                    None,
+                    None,
+                )
+            };
             let (coord, array_index) = match tex_dim {
                 TexDim::D3 => {
-                    let iz = if inst_dim == TexDim::D3 {
+                    let iz = if let Some(z) = a16_z_or_arr {
+                        z
+                    } else if !a16 && inst_dim == TexDim::D3 {
                         let uz = load_addr_f32(self, layout.uv_off, 2);
                         self.bitcast_f32_to_i32(uz)
                     } else {
@@ -365,7 +505,9 @@ impl IrEmitter {
                     )
                 }
                 TexDim::D2Array | TexDim::Cube | TexDim::CubeArray => {
-                    let arr = if inst_dim == TexDim::D2Array {
+                    let arr = if let Some(z) = a16_z_or_arr {
+                        z
+                    } else if !a16 && inst_dim == TexDim::D2Array {
                         let s = load_addr_f32(self, layout.uv_off, 2);
                         self.bitcast_f32_to_i32(s)
                     } else {
@@ -387,7 +529,9 @@ impl IrEmitter {
                     None,
                 ),
             };
-            let level = if let Some(lod_off) = layout.lod_off {
+            let level = if let Some(lvl) = a16_level {
+                Some(lvl)
+            } else if let Some(lod_off) = layout.lod_off {
                 let ml = load_addr_f32(self, lod_off, lod_shift);
                 Some(self.bitcast_f32_to_i32(ml))
             } else {

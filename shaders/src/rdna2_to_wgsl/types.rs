@@ -227,6 +227,9 @@ pub struct FssmStageMetadata {
     pub vs_outputs: Vec<WgslStageParamInfo>,
     /// FSSM PS input parameter semantic map (`ISG1` `semantic_reg` -> `v_interp attr<location>`).
     pub ps_inputs: Vec<WgslStageParamInfo>,
+    /// Optional GFX10.3 `SPI_PS_INPUT_ENA` hardware register mask parsed from `ps_rec + 0x188`
+    /// (`ext + 0x134`), defining the exact input VGPR packing order for PS built-ins.
+    pub ps_input_ena: Option<u32>,
 }
 
 /// Parse an Xbox Series `FSSM` (`version == 0x101`) metadata blob into [`FssmStageMetadata`].
@@ -319,23 +322,32 @@ pub fn parse_fssm_stage_metadata(bytes: &[u8]) -> Option<FssmStageMetadata> {
     if ps_rec_u64 != FSSM_ABSENT
         && let Ok(ps_rec) = usize::try_from(ps_rec_u64)
         && let Some(ext) = ps_rec.checked_add(FSSM_RECORD_BYTES)
-        && let Some(in_cnt_raw) = read_u32(pl, ext.checked_add(0x124)?)
     {
-        let in_cnt = (in_cnt_raw as usize).min(FSSM_MAX_TABLE_ENTRIES);
-        if let Some(table_start) = ext.checked_add(0x24)
-            && let Some(table_end) = table_start.checked_add(in_cnt * 8)
-            && let Some(table) = pl.get(table_start..table_end)
+        if let Some(in_cnt_off) = ext.checked_add(0x124)
+            && let Some(in_cnt_raw) = read_u32(pl, in_cnt_off)
         {
-            for chunk in table.chunks_exact(8) {
-                if chunk[0] == 0 {
-                    continue;
+            let in_cnt = (in_cnt_raw as usize).min(FSSM_MAX_TABLE_ENTRIES);
+            if let Some(table_start) = ext.checked_add(0x24)
+                && let Some(table_end) = table_start.checked_add(in_cnt * 8)
+                && let Some(table) = pl.get(table_start..table_end)
+            {
+                for chunk in table.chunks_exact(8) {
+                    if chunk[0] == 0 {
+                        continue;
+                    }
+                    meta.ps_inputs.push(WgslStageParamInfo {
+                        semantic_reg: chunk[1],
+                        location: u32::from(chunk[3]),
+                        mask: Some(chunk[2] & 0x0F),
+                    });
                 }
-                meta.ps_inputs.push(WgslStageParamInfo {
-                    semantic_reg: chunk[1],
-                    location: u32::from(chunk[3]),
-                    mask: Some(chunk[2] & 0x0F),
-                });
             }
+        }
+        if let Some(ena_off) = ext.checked_add(0x134)
+            && let Some(ena) = read_u32(pl, ena_off)
+            && ena != 0
+        {
+            meta.ps_input_ena = Some(ena);
         }
     }
 

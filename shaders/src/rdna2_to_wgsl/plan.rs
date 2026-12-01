@@ -8,12 +8,14 @@ use crate::convert::ShaderStage;
 use crate::rdna2::{
     Rdna2Detail, Rdna2ExportTarget, Rdna2InferredStage, Rdna2Instruction, Rdna2ProgramSummary,
     SENDMSG_ID_GS_ALLOC_REQ, decode_vop3_interp_attr, mimg_addr_vgpr, mimg_bvh_addr_vgpr_count,
-    sendmsg_id, sop2_src_pair_widths, sopc_src_pair_widths, vop2_is_co_ci, vop3_is_interp_f16,
+    sendmsg_id, sop2_src_pair_widths, sopc_src_pair_widths, vop2_is_co_ci, vop2_is_madk,
+    vop3_is_interp_f16,
 };
 use crate::rdna2_cfg::{BlockId, BranchKind, ControlFlowGraph, classify_exec_mask_op};
 use crate::wave_emul::WaveEmulMode;
 
 use super::compute_tgid::infer_compute_seed_wg_sgprs;
+use super::frag_inputs::{FragInputPlan, resolve_fragment_inputs};
 use super::isa_helpers::*;
 use super::origin_analysis::analyze_vsharp_indirections;
 use super::origin_lattice::{
@@ -24,6 +26,7 @@ use super::rodata_pool::{RodataPoolPlan, RodataPoolSpec, extract_rodata_pool_dwo
 use super::scalar_root_constants::{
     detect_vs_uses_instance_index, infer_scalar_root_const_blocks,
 };
+use super::sdwa::{sdwa_src0_operand, sdwa_src1_operand};
 use super::types::*;
 use super::unresolved_reason::{UnresolvedReason, join_unresolved_reason};
 
@@ -139,10 +142,51 @@ pub(super) fn inst_uses_m0(inst: &Rdna2Instruction) -> bool {
         } => *sdst == 124 || *ssrc0 == 124 || *ssrc1 == 124,
         Rdna2Detail::Smem { sdata, soffset, .. } => *sdata == 124 || *soffset == 124,
         Rdna2Detail::Mubuf { soffset, .. } | Rdna2Detail::Mtbuf { soffset, .. } => *soffset == 124,
-        Rdna2Detail::Vop1 { op, vdst, src0, .. } => {
-            *src0 == 124 || (*op == 0x02 && (*vdst & 0x7F) == 124)
+        Rdna2Detail::Vop1 {
+            op,
+            vdst,
+            src0,
+            literal,
+        } => {
+            let eff_src0 = if *src0 == 0xF9
+                && let Some(w1) = *literal
+            {
+                sdwa_src0_operand(w1)
+            } else {
+                *src0
+            };
+            eff_src0 == 124 || (*op == 0x02 && (*vdst & 0x7F) == 124)
         }
-        Rdna2Detail::Vopc { src0, .. } | Rdna2Detail::Vop2 { src0, .. } => *src0 == 124,
+        Rdna2Detail::Vopc {
+            vsrc1,
+            src0,
+            literal,
+            ..
+        } => {
+            if *src0 == 0xF9
+                && let Some(w1) = *literal
+            {
+                sdwa_src0_operand(w1) == 124 || sdwa_src1_operand(w1, *vsrc1) == 124
+            } else {
+                *src0 == 124
+            }
+        }
+        Rdna2Detail::Vop2 {
+            op,
+            vsrc1,
+            src0,
+            literal,
+            ..
+        } => {
+            if *src0 == 0xF9
+                && !vop2_is_madk(*op)
+                && let Some(w1) = *literal
+            {
+                sdwa_src0_operand(w1) == 124 || sdwa_src1_operand(w1, *vsrc1) == 124
+            } else {
+                *src0 == 124
+            }
+        }
         Rdna2Detail::Vop3 {
             op,
             vdst,
@@ -1028,10 +1072,22 @@ pub(super) fn plan_program(
                     }
                 }
             }
-            Rdna2Detail::Vop1 { op, vdst, src0, .. } => {
+            Rdna2Detail::Vop1 {
+                op,
+                vdst,
+                src0,
+                literal,
+            } => {
                 if !matches!(op, 0x00 | 0x1B | 0x41) {
+                    let eff_src0 = if *src0 == 0xF9
+                        && let Some(w1) = *literal
+                    {
+                        sdwa_src0_operand(w1)
+                    } else {
+                        *src0
+                    };
                     record_src_usage(
-                        *src0,
+                        eff_src0,
                         &mut vgprs,
                         &mut sgprs,
                         &written_vgprs,
@@ -1052,8 +1108,8 @@ pub(super) fn plan_program(
                         record_src!(256 + u16::from(*vdst));
                         vgprs.insert(*vdst);
                         written_vgprs.insert(*vdst);
-                        if (256..=511).contains(src0) {
-                            let vsrc = (*src0 - 256) as u8;
+                        if (256..=511).contains(&eff_src0) {
+                            let vsrc = (eff_src0 - 256) as u8;
                             vgprs.insert(vsrc);
                             written_vgprs.insert(vsrc);
                         }
@@ -1069,8 +1125,15 @@ pub(super) fn plan_program(
                 src0,
                 literal,
             } => {
+                let (eff_src0, eff_src1) = if *src0 == 0xF9
+                    && let Some(w1) = *literal
+                {
+                    (sdwa_src0_operand(w1), sdwa_src1_operand(w1, *vsrc1))
+                } else {
+                    (*src0, 256 + u16::from(*vsrc1))
+                };
                 record_src_usage(
-                    *src0,
+                    eff_src0,
                     &mut vgprs,
                     &mut sgprs,
                     &written_vgprs,
@@ -1081,7 +1144,7 @@ pub(super) fn plan_program(
                     &mut needs_scc,
                 );
                 record_src_usage(
-                    256 + u16::from(*vsrc1),
+                    eff_src1,
                     &mut vgprs,
                     &mut sgprs,
                     &written_vgprs,
@@ -1109,10 +1172,18 @@ pub(super) fn plan_program(
                 vdst,
                 vsrc1,
                 src0,
-                ..
+                literal,
             } => {
+                let (eff_src0, eff_src1) = if *src0 == 0xF9
+                    && !vop2_is_madk(*op)
+                    && let Some(w1) = *literal
+                {
+                    (sdwa_src0_operand(w1), sdwa_src1_operand(w1, *vsrc1))
+                } else {
+                    (*src0, 256 + u16::from(*vsrc1))
+                };
                 record_src_usage(
-                    *src0,
+                    eff_src0,
                     &mut vgprs,
                     &mut sgprs,
                     &written_vgprs,
@@ -1123,7 +1194,7 @@ pub(super) fn plan_program(
                     &mut needs_scc,
                 );
                 record_src_usage(
-                    256 + u16::from(*vsrc1),
+                    eff_src1,
                     &mut vgprs,
                     &mut sgprs,
                     &written_vgprs,
@@ -1443,15 +1514,8 @@ pub(super) fn plan_program(
                     } else {
                         TexDim::from_mimg_dim(*dim)
                     };
-                    let extra_grad_vgprs = if layout.grad_off.is_some() && tex_dim.has_3d_grad() {
-                        2u8
-                    } else {
-                        0u8
-                    };
-                    let addr_vgprs = layout
-                        .total_vgprs
-                        .saturating_add(extra_grad_vgprs)
-                        .saturating_add(tex_dim.extra_coord_vgprs());
+                    let addr_vgprs =
+                        mimg_effective_addr_vgpr_count(layout, *dim, tex_dim, *a16);
                     if layout.is_store {
                         if stage != ShaderStage::Vertex {
                             let target_stex = if is_reachable {
@@ -2959,6 +3023,22 @@ pub(super) fn plan_program(
         vgprs.insert(3);
     }
 
+    let frag_inputs = if stage == ShaderStage::Fragment {
+        let resolved = resolve_fragment_inputs(
+            active,
+            &reachable_inst,
+            options.fssm_meta.as_ref().and_then(|m| m.ps_input_ena),
+        );
+        for &(reg, _) in &resolved.seeds {
+            if let Ok(r) = u8::try_from(reg) {
+                vgprs.insert(r);
+            }
+        }
+        resolved
+    } else {
+        FragInputPlan::default()
+    };
+
     let scalar_root_const_blocks = infer_scalar_root_const_blocks(
         active,
         stage,
@@ -3040,6 +3120,7 @@ pub(super) fn plan_program(
             BTreeMap::new()
         },
         frag_attr_f16_high_channels,
+        frag_inputs,
         vs_params: vs_param_set.into_iter().collect(),
         ps_mrts,
         ps_mrt_types,

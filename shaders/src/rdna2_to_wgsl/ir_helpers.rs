@@ -14,6 +14,7 @@ use crate::wave_emul::{
 
 use super::ir_state::{ConstExprType, IrEmitter};
 use super::isa_helpers::{Shift64Kind, checked_vgpr_reg};
+use super::sdwa::{SDWA_SRC0_SENTINEL, SDWA_SRC1_SENTINEL, SdwaOperand};
 use super::types::is_safe_wgsl_f32_literal;
 
 impl IrEmitter {
@@ -2150,7 +2151,20 @@ impl IrEmitter {
         }
     }
 
+    #[inline]
+    fn resolve_sdwa_operand(&self, src: u16) -> Option<SdwaOperand> {
+        match src {
+            SDWA_SRC0_SENTINEL => self.active_sdwa_src0,
+            SDWA_SRC1_SENTINEL => self.active_sdwa_src1,
+            _ => None,
+        }
+    }
+
     pub(super) fn read_src_u32(&mut self, src: u16, literal: Option<u32>) -> Handle<Expression> {
+        if let Some(op) = self.resolve_sdwa_operand(src) {
+            let raw_u = self.read_src_u32(op.src, None);
+            return self.emit_sdwa_extract_u32(raw_u, op.sel, op.sext);
+        }
         match src {
             0..=105 => self.load_sgpr_u32(src as u8),
             106 => {
@@ -2240,22 +2254,32 @@ impl IrEmitter {
         abs_mod: bool,
         neg_mod: bool,
     ) -> Handle<Expression> {
-        let mut val = match src {
-            0..=105 => {
-                let u = self.load_sgpr_u32(src as u8);
-                self.bitcast_u32_to_f32(u)
+        let mut val = if let Some(op) = self.resolve_sdwa_operand(src) {
+            if op.sel >= 6 {
+                self.read_src_f32(op.src, None, false, false)
+            } else {
+                let raw_u = self.read_src_u32(op.src, None);
+                let extracted = self.emit_sdwa_extract_u32(raw_u, op.sel, op.sext);
+                self.bitcast_u32_to_f32(extracted)
             }
-            128 => self.lit_f32(0.0),
-            129..=208 => {
-                let u = self.read_src_u32(src, literal);
-                self.bitcast_u32_to_f32(u)
-            }
-            240..=248 => self.lit_f32(Self::inline_float_value(src).unwrap_or(0.0)),
-            255 => self.lit_f32_from_bits(literal.unwrap_or(0)),
-            256..=511 => self.load_vgpr_f32((src - 256) as u8),
-            _ => {
-                let u = self.read_src_u32(src, literal);
-                self.bitcast_u32_to_f32(u)
+        } else {
+            match src {
+                0..=105 => {
+                    let u = self.load_sgpr_u32(src as u8);
+                    self.bitcast_u32_to_f32(u)
+                }
+                128 => self.lit_f32(0.0),
+                129..=208 => {
+                    let u = self.read_src_u32(src, literal);
+                    self.bitcast_u32_to_f32(u)
+                }
+                240..=248 => self.lit_f32(Self::inline_float_value(src).unwrap_or(0.0)),
+                255 => self.lit_f32_from_bits(literal.unwrap_or(0)),
+                256..=511 => self.load_vgpr_f32((src - 256) as u8),
+                _ => {
+                    let u = self.read_src_u32(src, literal);
+                    self.bitcast_u32_to_f32(u)
+                }
             }
         };
 
@@ -2288,6 +2312,21 @@ impl IrEmitter {
         abs_mod: bool,
         neg_mod: bool,
     ) -> Handle<Expression> {
+        if is_f16 && let Some(op) = self.resolve_sdwa_operand(src) {
+            match op.sel {
+                4 | 6.. => {
+                    return self.read_src_mixed_f16_or_f32(
+                        op.src, None, true, hi_half, abs_mod, neg_mod,
+                    );
+                }
+                5 => {
+                    return self.read_src_mixed_f16_or_f32(
+                        op.src, None, true, true, abs_mod, neg_mod,
+                    );
+                }
+                _ => {}
+            }
+        }
         let mut val = if !is_f16 {
             self.read_src_f32(src, literal, false, false)
         } else {

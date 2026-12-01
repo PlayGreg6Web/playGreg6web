@@ -5,9 +5,9 @@ use std::num::NonZeroU32;
 use naga::{
     AddressSpace, ArraySize, BinaryOperator, Binding, BuiltIn, Expression, Function,
     FunctionArgument, FunctionResult, GlobalVariable, Handle, ImageClass, ImageDimension,
-    Interpolation, LocalVariable, MemoryDecorations, Module, ResourceBinding, Sampling, Scalar,
-    ScalarKind, Span, Statement, StorageAccess, StorageFormat, StructMember, Type, TypeInner,
-    VectorSize,
+    Interpolation, LocalVariable, MathFunction, MemoryDecorations, Module, ResourceBinding,
+    Sampling, Scalar, ScalarKind, Span, Statement, StorageAccess, StorageFormat, StructMember,
+    Type, TypeInner, VectorSize,
 };
 
 use crate::binding_pack::{
@@ -18,10 +18,12 @@ use crate::binding_pack::{
 use crate::convert::ShaderStage;
 use crate::wave_emul::WaveEmulMode;
 
+use super::frag_inputs::{FragInputPlan, FragInputSeedKind};
 use super::isa_helpers::{
     CbvKey, CbvSlotPlan, ChoiceWrite, ProgramPlan, ResourceKey, StorageDispatch, SwappcFetchAttr,
     TexDim, VertexInputMode,
 };
+use super::sdwa::SdwaOperand;
 use super::types::{
     FRAGMENT_EXTRA_BINDING_BASE, FRAGMENT_REFLECTED_BINDING_OFFSET, LDS_WORKGROUP_DWORDS,
     MAX_CBV_VEC4_COUNT, MESH_OUTPUT_GROUP, MeshOutputLayout, MrtOutputType,
@@ -154,8 +156,14 @@ pub(super) struct IrEmitter {
     pub(super) ps_mrt_types: BTreeMap<u8, MrtOutputType>,
     pub(super) ps_depth_member_index: Option<u32>,
     pub(super) frag_in_arg: Option<u32>,
+    pub(super) frag_pos_arg: Option<u32>,
+    pub(super) frag_front_facing_arg: Option<u32>,
+    pub(super) frag_sample_index_arg: Option<u32>,
+    pub(super) frag_inputs: FragInputPlan,
     pub(super) frag_attr_member_index: BTreeMap<u8, u32>,
     pub(super) frag_attr_f16_high_channels: BTreeSet<(u8, u8)>,
+    pub(super) active_sdwa_src0: Option<SdwaOperand>,
+    pub(super) active_sdwa_src1: Option<SdwaOperand>,
     pub(super) vs_in_arg: Option<u32>,
     pub(super) vs_instance_index_arg: Option<u32>,
     /// Map from `(vb_slot, vertex buffer byte offset)` -> `(VsIn member_index, attr_components, scalar_kind)`.
@@ -1385,6 +1393,9 @@ impl IrEmitter {
         let mut swappc_fetch_loads: Vec<(u32, SwappcFetchAttr)> = Vec::new();
         let mut legacy_uv_member_index: Option<u32> = None;
         let mut frag_in_arg = None;
+        let mut frag_pos_arg = None;
+        let mut frag_front_facing_arg = None;
+        let mut frag_sample_index_arg = None;
         let mut frag_attr_member_index = BTreeMap::new();
         let mut vs_out_local = None;
         let mut vs_param_member_index = BTreeMap::new();
@@ -1605,6 +1616,33 @@ impl IrEmitter {
                         binding: None,
                     });
                     frag_in_arg = Some(0);
+                }
+                if plan.frag_inputs.needs_position {
+                    let arg_idx = func.arguments.len() as u32;
+                    func.arguments.push(FunctionArgument {
+                        name: Some("frag_pos".to_string()),
+                        ty: vec4_f32_ty,
+                        binding: Some(Binding::BuiltIn(BuiltIn::Position { invariant: false })),
+                    });
+                    frag_pos_arg = Some(arg_idx);
+                }
+                if plan.frag_inputs.needs_front_facing {
+                    let arg_idx = func.arguments.len() as u32;
+                    func.arguments.push(FunctionArgument {
+                        name: Some("frag_front_facing".to_string()),
+                        ty: bool_ty,
+                        binding: Some(Binding::BuiltIn(BuiltIn::FrontFacing)),
+                    });
+                    frag_front_facing_arg = Some(arg_idx);
+                }
+                if plan.frag_inputs.needs_sample_index {
+                    let arg_idx = func.arguments.len() as u32;
+                    func.arguments.push(FunctionArgument {
+                        name: Some("frag_sample_index".to_string()),
+                        ty: u32_ty,
+                        binding: Some(Binding::BuiltIn(BuiltIn::SampleIndex)),
+                    });
+                    frag_sample_index_arg = Some(arg_idx);
                 }
 
                 let mut out_members = Vec::new();
@@ -1870,8 +1908,14 @@ impl IrEmitter {
             ps_mrt_types: plan.ps_mrt_types.clone(),
             ps_depth_member_index,
             frag_in_arg,
+            frag_pos_arg,
+            frag_front_facing_arg,
+            frag_sample_index_arg,
+            frag_inputs: plan.frag_inputs.clone(),
             frag_attr_member_index,
             frag_attr_f16_high_channels: plan.frag_attr_f16_high_channels.clone(),
+            active_sdwa_src0: None,
+            active_sdwa_src1: None,
             vs_in_arg,
             vs_instance_index_arg,
             vs_attr_by_offset,
@@ -2056,6 +2100,129 @@ impl IrEmitter {
                     let out_ty = self.func.local_variables[out_local].ty;
                     let zero_struct = self.raw_expr(Expression::ZeroValue(out_ty));
                     self.store_local(out_local, zero_struct);
+                }
+                if !self.frag_inputs.seeds.is_empty() {
+                    let seeds = self.frag_inputs.seeds.clone();
+                    for (reg_u32, kind) in seeds {
+                        let Ok(reg) = u8::try_from(reg_u32) else {
+                            continue;
+                        };
+                        if !self.vgpr_locals.contains_key(&reg) {
+                            continue;
+                        }
+                        match kind {
+                            FragInputSeedKind::PosX => {
+                                if let Some(arg) = self.frag_pos_arg {
+                                    let pos = self.raw_expr(Expression::FunctionArgument(arg));
+                                    let x = self.emit_expr(Expression::AccessIndex {
+                                        base: pos,
+                                        index: 0,
+                                    });
+                                    self.store_vgpr_f32(reg, x);
+                                }
+                            }
+                            FragInputSeedKind::PosY => {
+                                if let Some(arg) = self.frag_pos_arg {
+                                    let pos = self.raw_expr(Expression::FunctionArgument(arg));
+                                    let y = self.emit_expr(Expression::AccessIndex {
+                                        base: pos,
+                                        index: 1,
+                                    });
+                                    self.store_vgpr_f32(reg, y);
+                                }
+                            }
+                            FragInputSeedKind::PosZ => {
+                                if let Some(arg) = self.frag_pos_arg {
+                                    let pos = self.raw_expr(Expression::FunctionArgument(arg));
+                                    let z = self.emit_expr(Expression::AccessIndex {
+                                        base: pos,
+                                        index: 2,
+                                    });
+                                    self.store_vgpr_f32(reg, z);
+                                }
+                            }
+                            FragInputSeedKind::PosW => {
+                                // Xbox D3D12 POS_W_FLOAT is clip.w = 1.0 / @builtin(position).w.
+                                if let Some(arg) = self.frag_pos_arg {
+                                    let pos = self.raw_expr(Expression::FunctionArgument(arg));
+                                    let inv_w = self.emit_expr(Expression::AccessIndex {
+                                        base: pos,
+                                        index: 3,
+                                    });
+                                    let one = self.lit_f32(1.0);
+                                    let clip_w = self.emit_bin(BinaryOperator::Divide, one, inv_w);
+                                    self.store_vgpr_f32(reg, clip_w);
+                                }
+                            }
+                            FragInputSeedKind::FrontFace => {
+                                // Xbox GFX10.3 FRONT_FACE is f32 +1.0 (front) / -1.0 (back).
+                                if let Some(arg) = self.frag_front_facing_arg {
+                                    let ff = self.raw_expr(Expression::FunctionArgument(arg));
+                                    let pos_one = self.lit_f32(1.0);
+                                    let neg_one = self.lit_f32(-1.0);
+                                    let val = self.emit_select(ff, pos_one, neg_one);
+                                    self.store_vgpr_f32(reg, val);
+                                }
+                            }
+                            FragInputSeedKind::Ancillary => {
+                                if let Some(arg) = self.frag_sample_index_arg {
+                                    let si = self.raw_expr(Expression::FunctionArgument(arg));
+                                    let mask = self.lit_u32(0xF);
+                                    let masked = self.emit_bin(BinaryOperator::And, si, mask);
+                                    let sh8 = self.lit_u32(8);
+                                    let shifted =
+                                        self.emit_bin(BinaryOperator::ShiftLeft, masked, sh8);
+                                    self.store_vgpr_u32(reg, shifted);
+                                }
+                            }
+                            FragInputSeedKind::PosFixedPt => {
+                                if let Some(arg) = self.frag_pos_arg {
+                                    let pos = self.raw_expr(Expression::FunctionArgument(arg));
+                                    let x = self.emit_expr(Expression::AccessIndex {
+                                        base: pos,
+                                        index: 0,
+                                    });
+                                    let y = self.emit_expr(Expression::AccessIndex {
+                                        base: pos,
+                                        index: 1,
+                                    });
+                                    let zero = self.lit_f32(0.0);
+                                    let max_x = self.emit_expr(Expression::Math {
+                                        fun: MathFunction::Max,
+                                        arg: x,
+                                        arg1: Some(zero),
+                                        arg2: None,
+                                        arg3: None,
+                                    });
+                                    let max_y = self.emit_expr(Expression::Math {
+                                        fun: MathFunction::Max,
+                                        arg: y,
+                                        arg1: Some(zero),
+                                        arg2: None,
+                                        arg3: None,
+                                    });
+                                    let ux = self.emit_expr(Expression::As {
+                                        expr: max_x,
+                                        kind: ScalarKind::Uint,
+                                        convert: Some(4),
+                                    });
+                                    let uy = self.emit_expr(Expression::As {
+                                        expr: max_y,
+                                        kind: ScalarKind::Uint,
+                                        convert: Some(4),
+                                    });
+                                    let mask16 = self.lit_u32(0xFFFF);
+                                    let px = self.emit_bin(BinaryOperator::And, ux, mask16);
+                                    let py = self.emit_bin(BinaryOperator::And, uy, mask16);
+                                    let sh16 = self.lit_u32(16);
+                                    let py_hi = self.emit_bin(BinaryOperator::ShiftLeft, py, sh16);
+                                    let packed =
+                                        self.emit_bin(BinaryOperator::InclusiveOr, px, py_hi);
+                                    self.store_vgpr_u32(reg, packed);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             ShaderStage::Compute => {
