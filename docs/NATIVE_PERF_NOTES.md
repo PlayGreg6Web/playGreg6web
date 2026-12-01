@@ -161,6 +161,12 @@ also fires when a candidate multiplies the pass count (per-dispatch cut), where 
      slack trim freed 0 MiB on D3D12. With 0004, one boot on main `4307765b` freed 1,076 MiB over 10 trims, but GPU local still
      stopped at 4.09 GiB (Dawn allocated 4,202 MiB for 1,540 MiB of objects): most of that slack sits in 4 MiB heaps that a few live
      small resources keep, which no trim can return. `test_dawn_pooled_heap_trim` (WARP) checks both builds.
+   - **0005 (#2419, opt-in, off by default):** `PG6_DAWN_D3D12_OWN_HEAP_MIN_KIB` / `_MAX_KIB` commit D3D12 resources of a size in
+     [min, max) at their exact size instead of a power-of-two block in a 4 MiB buddy heap (WARP test `test_dawn_own_heap_midsize`).
+     One boot each on 0001-0005, menu-to-ingame, pack10: GPU local at the parity stop 3.70 GiB (off) / 3.38 ([1, 4) MiB) / 3.47
+     ([256 KiB, 4 MiB)), host private at the stop 9.43 / 9.20 / 9.02 GiB, so no host-private cost (unlike committing every
+     resource, ~+6 GiB). Not enough: Dawn's slack (allocated - used) was only 5-15% in every sample, and the stop is a ~2.5 GiB rise
+     of live textures and buffers within ~3 s (used 3.24 of 3.37 GiB allocated just before it).
 2. **Pipeline prewarm (#2617): the biggest win after the Dawn patch.** The live executor records every async pipeline
    descriptor the title creates (bounded, atomic, on by default); `pg6_native_exec --prewarm-only` compiles them into the Dawn blob
    cache without booting the game; `play_native.ps1 -Prewarm` does that before playing. On pack9 (2,457 descriptors, 6 threads,

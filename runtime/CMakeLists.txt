@@ -922,6 +922,18 @@ else()
         add_test(NAME test_native_exec_thread_budget COMMAND test_native_exec_thread_budget)
         set_tests_properties(test_native_exec_thread_budget PROPERTIES SKIP_RETURN_CODE 77)
 
+        # Dawn D3D12 mid-size resources in heaps of their own on WARP: only with third_party/dawn/0005 and
+        # PG6_DAWN_D3D12_OWN_HEAP_MIN_KIB, which the test sets (#2419). Exits 77 (skipped) without a D3D12 adapter.
+        if(WIN32)
+            add_executable(test_dawn_own_heap_midsize ../tests/test_dawn_own_heap_midsize.cpp)
+            target_link_libraries(test_dawn_own_heap_midsize PRIVATE dawn::webgpu_dawn)
+            if(PLAYGTA6_DAWN_PATCHED)
+                target_compile_definitions(test_dawn_own_heap_midsize PRIVATE PG6_DAWN_PATCHED=1)
+            endif()
+            add_test(NAME test_dawn_own_heap_midsize COMMAND test_dawn_own_heap_midsize)
+            set_tests_properties(test_dawn_own_heap_midsize PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
+
         # CreateBindGroup2 cost per packet through the executor (`bench_native_bind_groups [--groups N]`).
         add_executable(bench_native_bind_groups ../tests/bench_native_bind_groups.cpp)
         target_link_libraries(bench_native_bind_groups PRIVATE playgta6_native_exec playgta6_core)
@@ -967,7 +979,7 @@ else()
                 DOWNLOAD_EXTRACT_TIMESTAMP TRUE
             )
             FetchContent_MakeAvailable(dxc_prebuilt)
-            foreach(_t pg6_native_exec test_native_executor test_native_exec_gpu_stall test_native_exec_warp_correctness test_dawn_pooled_heap_trim test_native_exec_thread_budget bench_native_bind_groups bench_dawn_pass_cost bench_tint_module_memory test_native_gpu_detiler test_rt_bvh_gpu playgta6_boot)
+            foreach(_t pg6_native_exec test_native_executor test_native_exec_gpu_stall test_native_exec_warp_correctness test_dawn_pooled_heap_trim test_dawn_own_heap_midsize test_native_exec_thread_budget bench_native_bind_groups bench_dawn_pass_cost bench_tint_module_memory test_native_gpu_detiler test_rt_bvh_gpu playgta6_boot)
                 add_custom_command(TARGET ${_t} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
                         "${dxc_prebuilt_SOURCE_DIR}/bin/x64/dxcompiler.dll"

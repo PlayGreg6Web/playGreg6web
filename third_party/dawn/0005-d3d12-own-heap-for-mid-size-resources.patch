@@ -1,0 +1,89 @@
+Local patch to Dawn (BSD-3-Clause, https://dawn.googlesource.com/dawn) at the pinned commit
+7435fd87c506828e9b119c0052bfa19a8ba589c5; applied by third_party/dawn/patched_dawn.cmake after 0004
+(it does not depend on it). Off by default: no behaviour change unless the environment sets it.
+
+d3d12: optionally give mid-size resources a heap of their own
+
+D3D12 places every resource of up to 4 MiB in 4 MiB buddy heaps, at a power-of-two block size. A
+mid-size resource (1-4 MiB) wastes up to half its block, and a single live one keeps a whole 4 MiB
+heap allocated after its neighbours are freed, so a burst that frees small textures while new ones
+arrive leaves gigabytes of partly used heaps that no trim can return (#2419: ~1.5 GiB live in
+~4.1 GiB allocated). Committing every resource at its exact size removes that slack but costs a
+heap (and its Windows commit) per resource, thousands of them; host private grew ~6 GiB.
+
+PG6_DAWN_D3D12_OWN_HEAP_MIN_KIB (> 0) and PG6_DAWN_D3D12_OWN_HEAP_MAX_KIB (default 4096) select
+the range [min, max) of placed-resource sizes that CreatePlacedResource declines; AllocateMemory
+then falls back to its existing committed-resource path, as for resources larger than a heap.
+Smaller resources stay sub-allocated. Read once per device.
+
+--- a/src/dawn/native/d3d12/ResourceAllocatorManagerD3D12.cpp
++++ b/src/dawn/native/d3d12/ResourceAllocatorManagerD3D12.cpp
+@@ -28,9 +28,11 @@
+ #include "src/dawn/native/d3d12/ResourceAllocatorManagerD3D12.h"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <limits>
+ #include <utility>
+ 
++#include "src/dawn/common/SystemUtils.h"
+ #include "src/dawn/native/Queue.h"
+ #include "src/dawn/native/d3d/D3DError.h"
+ #include "src/dawn/native/d3d12/DeviceD3D12.h"
+@@ -280,6 +282,15 @@
+            device->IsToggleEnabled(Toggle::DisableResourceSuballocation);
+ }
+ 
++// Size in bytes from an environment variable given in KiB, or `fallback` when unset or empty.
++uint64_t GetEnvironmentKiB(const char* name, uint64_t fallback) {
++    auto [value, present] = GetEnvironmentVar(name);
++    if (!present || value.empty()) {
++        return fallback;
++    }
++    return std::strtoull(value.c_str(), nullptr, 10) * 1024ull;
++}
++
+ D3D12_HEAP_FLAGS GetHeapFlagsForCommittedResource(Device* device,
+                                                   const D3D12_RESOURCE_DESC& resourceDescriptor) {
+     if (!device->IsToggleEnabled(Toggle::D3D12CreateNotZeroedHeap)) {
+@@ -299,6 +310,13 @@
+ 
+ ResourceAllocatorManager::ResourceAllocatorManager(Device* device, QueueBase* queue)
+     : mDevice(device) {
++    // Resources of a size in [min, max) get a heap of their own (committed at their exact size)
++    // instead of a power-of-two block in a 4 MiB buddy heap. Off unless the minimum is set (> 0).
++    mOwnHeapMinSize = GetEnvironmentKiB("PG6_DAWN_D3D12_OWN_HEAP_MIN_KIB", 0);
++    mOwnHeapMaxSize = mOwnHeapMinSize == 0
++                          ? 0
++                          : GetEnvironmentKiB("PG6_DAWN_D3D12_OWN_HEAP_MAX_KIB", kMinHeapSize / 1024);
++
+     D3D12_HEAP_FLAGS createNotZeroedHeapFlag =
+         mDevice->IsToggleEnabled(Toggle::D3D12CreateNotZeroedHeap)
+             ? D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+@@ -492,6 +510,12 @@
+             "Resource allocation size (%u) was invalid.", resourceInfo.SizeInBytes));
+     }
+ 
++    // Mid-size resources fragment the 4 MiB heaps the most (a 2.1 MiB texture takes a 4 MiB
++    // block, and one live resource keeps a whole heap allocated): AllocateMemory commits them.
++    if (resourceInfo.SizeInBytes >= mOwnHeapMinSize && resourceInfo.SizeInBytes < mOwnHeapMaxSize) {
++        return ResourceHeapAllocation{};  // invalid
++    }
++
+     BuddyMemoryAllocator* allocator =
+         mSubAllocatedResourceAllocators[static_cast<size_t>(resourceHeapKind)].get();
+ 
+--- a/src/dawn/native/d3d12/ResourceAllocatorManagerD3D12.h
++++ b/src/dawn/native/d3d12/ResourceAllocatorManagerD3D12.h
+@@ -118,6 +118,11 @@
+     static constexpr uint64_t kMaxHeapSize = 32ll * 1024ll * 1024ll * 1024ll;  // 32GB
+     static constexpr uint64_t kMinHeapSize = 4ll * 1024ll * 1024ll;            // 4MB
+ 
++    // Placed resources of a size in [mOwnHeapMinSize, mOwnHeapMaxSize) are committed instead
++    // (PG6_DAWN_D3D12_OWN_HEAP_MIN_KIB / _MAX_KIB). An empty range by default.
++    uint64_t mOwnHeapMinSize = 0;
++    uint64_t mOwnHeapMaxSize = 0;
++
+     Ref<AllocationSizeTracker> mAllocatedMemoryTracker;
+     Ref<AllocationSizeTracker> mUsedMemoryTracker;
+ 
