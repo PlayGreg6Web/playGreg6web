@@ -33,6 +33,7 @@
 #include "gpu/native_exec/m1_model.h"
 #include "gpu/native_exec/memory_model.h"
 #include "gpu/native_exec/pipe_budget_model.h"
+#include "gpu/native_exec/pipeline_join_model.h"
 #include "gpu/native_exec/pipeline_replay_model.h"
 #include "gpu/native_exec/recovery_replay_model.h"
 #include "gpu/native_exec/shader_text_model.h"
@@ -3380,6 +3381,182 @@ ReplayPipeline replay_render_sample() {
     return p;
 }
 
+// In-flight join of the title's pipeline creations with the replay's (pipeline_join_model.h).
+void test_pipeline_join_model() {
+    using Payload = std::shared_ptr<int>;
+    using Table = JoinTable<Payload>;
+    auto ok_outcome = [](const Payload& p) {
+        JoinOutcome<Payload> o;
+        o.ok = true;
+        o.value = p;
+        return o;
+    };
+
+    // Replay first: the title joins the compile in flight and gets its pipeline; nothing is built twice.
+    {
+        std::weak_ptr<int> weak;
+        {
+            Table t;
+            std::shared_ptr<Table::Ticket> a, b;
+            CHECK(t.claim_replay("k") == Table::ReplayClaim::Build);
+            CHECK(t.claim_title("k", &a) == Table::TitleClaim::Joined && a);
+            CHECK(t.claim_title("k", &b) == Table::TitleClaim::Joined && b && a != b);  // every joiner has a ticket
+            CHECK(t.joiners("k") == 2 && t.counts().inflight == 1 && t.counts().joined == 2);
+            JoinOutcome<Payload> out;
+            CHECK(!a->take(&out) && !a->done() && !a->wait(0));
+            const Payload built = std::make_shared<int>(7);
+            weak = built;
+            t.finish("k", ok_outcome(built));
+            CHECK(t.joiners("k") == 0 && t.counts().inflight == 0);
+            CHECK(a->done() && a->wait(0) && a->take(&out) && out.ok && out.value && *out.value == 7);
+            CHECK(b->take(&out) && out.ok && out.value.get() == built.get());  // the same pipeline for both
+            out = JoinOutcome<Payload>();
+            // The table keeps no payload once the tickets are drained.
+            CHECK(weak.use_count() == 1);
+            // A later title creation (the replay build is done): its own compile, Dawn's cache serves it.
+            std::shared_ptr<Table::Ticket> c;
+            CHECK(t.claim_title("k", &c) == Table::TitleClaim::Own && !c && t.counts().title_after_replay == 1);
+            // And the replay never builds it twice.
+            CHECK(t.claim_replay("k") == Table::ReplayClaim::Skip);
+        }
+        CHECK(weak.expired());
+    }
+
+    // Title first: the replay skips what the title asked for; the title's own compile is never joined.
+    {
+        Table t;
+        std::shared_ptr<Table::Ticket> a, b;
+        CHECK(t.claim_title("k", &a) == Table::TitleClaim::Own && !a);
+        CHECK(t.claim_replay("k") == Table::ReplayClaim::Skip && t.counts().replay_skipped == 1);
+        CHECK(t.claim_title("k", &b) == Table::TitleClaim::Own && !b);  // a second title creation compiles on its own
+        CHECK(t.counts().inflight == 0 && t.counts().replay_claimed == 0 && t.counts().title_own == 2);
+        t.finish("k", ok_outcome(std::make_shared<int>(1)));  // nothing in flight: ignored
+        CHECK(t.counts().inflight == 0);
+        // Distinct descriptors do not interact.
+        CHECK(t.claim_replay("other") == Table::ReplayClaim::Build);
+        CHECK(t.claim_replay("other") == Table::ReplayClaim::Skip);
+    }
+
+    // The replay compile fails: every joiner gets the failure text, the replay's own counts stay apart.
+    {
+        Table t;
+        std::shared_ptr<Table::Ticket> a, b;
+        CHECK(t.claim_replay("k") == Table::ReplayClaim::Build);
+        CHECK(t.claim_title("k", &a) == Table::TitleClaim::Joined);
+        CHECK(t.claim_title("k", &b) == Table::TitleClaim::Joined);
+        JoinOutcome<Payload> failed;
+        failed.message = "Error while parsing WGSL";
+        t.finish("k", failed);
+        JoinOutcome<Payload> out;
+        CHECK(a->take(&out) && !out.ok && out.message == "Error while parsing WGSL" && !out.value);
+        CHECK(b->take(&out) && !out.ok && out.message == failed.message);
+        CHECK(t.counts().joined == 2 && t.counts().joined_failed == 2 && t.counts().inflight == 0);
+        t.finish("k", ok_outcome(std::make_shared<int>(1)));  // finishing twice does not answer again
+        JoinOutcome<Payload> again;
+        CHECK(!a->take(&again) || !again.ok);
+    }
+
+    // Abandon: free when nobody joined (a later title creation owns it), refused once a title is waiting.
+    {
+        Table t;
+        std::shared_ptr<Table::Ticket> a, b;
+        CHECK(t.claim_replay("k") == Table::ReplayClaim::Build);
+        CHECK(t.abandon("k") && t.counts().inflight == 0 && t.size() == 0);
+        CHECK(t.claim_title("k", &a) == Table::TitleClaim::Own && !a);
+        CHECK(t.abandon("k"));  // not a replay build: nothing to give up
+        CHECK(t.claim_replay("j") == Table::ReplayClaim::Build);
+        CHECK(t.claim_title("j", &b) == Table::TitleClaim::Joined);
+        CHECK(!t.abandon("j") && t.counts().inflight == 1);  // the replay has to finish it
+        t.finish("j", ok_outcome(std::make_shared<int>(3)));
+        JoinOutcome<Payload> out;
+        CHECK(b->take(&out) && out.ok && *out.value == 3);
+    }
+
+    // clear (device lost / teardown): every joined ticket fails, the table is empty, nothing is retained.
+    {
+        std::weak_ptr<int> weak;
+        {
+            Table t;
+            std::shared_ptr<Table::Ticket> a, b;
+            CHECK(t.claim_replay("k") == Table::ReplayClaim::Build);
+            CHECK(t.claim_replay("m") == Table::ReplayClaim::Build);
+            CHECK(t.claim_title("k", &a) == Table::TitleClaim::Joined);
+            CHECK(t.claim_title("m", &b) == Table::TitleClaim::Joined);
+            t.finish("m", ok_outcome(std::make_shared<int>(9)));
+            t.clear("device lost");
+            JoinOutcome<Payload> out;
+            CHECK(a->take(&out) && !out.ok && out.message == "device lost");
+            CHECK(b->take(&out) && out.ok && *out.value == 9);  // finished before the clear: its answer stands
+            CHECK(t.size() == 0 && t.counts().inflight == 0 && t.counts().joined_failed == 1);
+            weak = out.value;
+            out = JoinOutcome<Payload>();
+            CHECK(weak.expired());
+            std::shared_ptr<Table::Ticket> c;
+            CHECK(t.claim_title("k", &c) == Table::TitleClaim::Own);  // a fresh start
+        }
+    }
+
+    // A waiter blocks until a builder on another thread finishes; a timeout leaves the ticket open.
+    {
+        Table t;
+        std::shared_ptr<Table::Ticket> a;
+        CHECK(t.claim_replay("k") == Table::ReplayClaim::Build);
+        CHECK(t.claim_title("k", &a) == Table::TitleClaim::Joined);
+        CHECK(!a->wait(2ull * 1000000ull));
+        std::thread builder([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            t.finish("k", ok_outcome(std::make_shared<int>(5)));
+        });
+        CHECK(a->wait(UINT64_MAX));
+        builder.join();
+        JoinOutcome<Payload> out;
+        CHECK(a->take(&out) && out.ok && *out.value == 5);
+    }
+
+    // Both orders at once from two threads: every key ends with exactly one compile, and every title that joined
+    // gets the answer (no lost wakeup, no double build).
+    {
+        Table t;
+        constexpr int kKeys = 400;
+        std::atomic<int> built{0}, own{0}, joined{0}, skipped{0}, answered{0};
+        std::vector<std::string> keys;
+        for (int i = 0; i < kKeys; ++i) keys.push_back("key" + std::to_string(i));
+        std::thread replay([&] {
+            for (const std::string& k : keys) {
+                if (t.claim_replay(k) != Table::ReplayClaim::Build) {
+                    ++skipped;
+                    continue;
+                }
+                ++built;
+                std::this_thread::yield();
+                t.finish(k, ok_outcome(std::make_shared<int>(1)));
+            }
+        });
+        std::thread title([&] {
+            std::vector<std::shared_ptr<Table::Ticket>> tickets;
+            for (auto it = keys.rbegin(); it != keys.rend(); ++it) {  // the opposite order: they meet in the middle
+                std::shared_ptr<Table::Ticket> ticket;
+                if (t.claim_title(*it, &ticket) == Table::TitleClaim::Joined) {
+                    ++joined;
+                    tickets.push_back(ticket);
+                } else {
+                    ++own;
+                }
+            }
+            for (auto& ticket : tickets) {
+                JoinOutcome<Payload> out;
+                if (ticket->wait(UINT64_MAX) && ticket->take(&out) && out.ok) ++answered;
+            }
+        });
+        replay.join();
+        title.join();
+        CHECK(built + skipped == kKeys && built == t.counts().replay_claimed && skipped == t.counts().replay_skipped);
+        CHECK(joined + own == kKeys && joined == answered && t.counts().inflight == 0);
+        // A key the title claimed first was skipped by the replay, so nothing was compiled twice.
+        CHECK(skipped <= own);
+    }
+}
+
 void test_pipeline_replay_model() {
     const ReplayPipeline r = replay_render_sample();
     const std::vector<uint8_t> enc = encode_replay_pipeline(r);
@@ -3522,6 +3699,7 @@ int main() {
     test_rt_prelude_model();
     test_reorder_window_model();
     test_pipeline_replay_model();
+    test_pipeline_join_model();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

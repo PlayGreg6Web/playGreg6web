@@ -21,6 +21,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <sstream>
 #include <iterator>
@@ -65,6 +66,7 @@
 #include "gpu/native_exec/native_window.h"
 #include "gpu/native_exec/overlay_model.h"
 #include "gpu/native_exec/pipe_budget_model.h"
+#include "gpu/native_exec/pipeline_join_model.h"
 #include "gpu/native_exec/pipeline_replay_dawn.h"
 #include "gpu/native_exec/recovery_replay_model.h"
 #include "gpu/native_exec/shader_text_model.h"
@@ -487,12 +489,42 @@ using ShaderRef = std::shared_ptr<ShaderEntry>;
 
 // Result of an asynchronous pipeline creation (ExecutorOptions::async_pipelines), shared with the
 // completion callback. The callback runs on the executor thread (ProcessEvents / WaitAny).
+// The pipeline a replay build hands to the title creation that joined it (pipeline_join_model.h).
+struct JoinedPipe {
+    wgpu::RenderPipeline render;
+    wgpu::ComputePipeline compute;
+};
+using PipeTicket = JoinTicket<JoinedPipe>;
+
 struct PendingPipe {
     bool done = false;
     wgpu::CreatePipelineAsyncStatus status = wgpu::CreatePipelineAsyncStatus::Success;
     std::string message;
     wgpu::RenderPipeline render;
     wgpu::ComputePipeline compute;
+    // Joined to a pipeline replay's compile instead of an own Create*PipelineAsync: the replay builder completes
+    // `join`, ready() moves its outcome in (executor thread only, like the callback it replaces).
+    std::shared_ptr<PipeTicket> join;
+    std::function<void()> on_join_success;
+    bool ready() {
+        if (done) return true;
+        if (!join) return false;
+        JoinOutcome<JoinedPipe> o;
+        if (!join->take(&o)) return false;
+        join.reset();
+        done = true;
+        if (o.ok) {
+            status = wgpu::CreatePipelineAsyncStatus::Success;
+            render = std::move(o.value.render);
+            compute = std::move(o.value.compute);
+            if (on_join_success) on_join_success();
+        } else {
+            status = wgpu::CreatePipelineAsyncStatus::InternalError;
+            message = std::move(o.message);
+        }
+        on_join_success = nullptr;
+        return true;
+    }
 };
 
 // A pipeline whose compile may still be running on a Dawn worker thread: `pipeline` is only valid
@@ -3492,12 +3524,18 @@ struct NativeExecutor::Impl {
     // True once the pipeline is built and compiled; false when `timeout_ns` ran out first.
     bool wait_pipe_for(const AsyncSlot& slot, uint64_t timeout_ns) {
         if (slot.deferred && !settle(slot, timeout_ns)) return false;
-        if (!slot.pending || slot.pending->done) return true;
+        if (!slot.pending || slot.pending->ready()) return true;
         instance.ProcessEvents();
-        if (slot.pending->done) return true;
+        if (slot.pending->ready()) return true;
         if (timeout_ns == 0) return false;
-        instance.WaitAny(slot.future, timeout_ns);
-        return slot.pending->done;
+        wait_slot(slot, timeout_ns);
+        return slot.pending->ready();
+    }
+
+    // Blocks up to `timeout_ns` on the compile of a pending pipeline: its own future, or the replay compile it joined.
+    void wait_slot(const AsyncSlot& slot, uint64_t timeout_ns) {
+        if (slot.pending->join) slot.pending->join->wait(timeout_ns);
+        else instance.WaitAny(slot.future, timeout_ns);
     }
 
     // The hot pipelines of the replay, in queue order: waits until they all compiled or `budget_ns` is spent.
@@ -3733,6 +3771,10 @@ struct NativeExecutor::Impl {
 
     bool recover() {
         const uint64_t t0 = now_ns();
+        // The replay's builders and registries belong to the lost device; a title creation joined to one of its
+        // compiles gets the failure now (its entry is rebuilt by the journal replay).
+        replay_end();
+        replay_recording = false;
         note_lost_inflight();
         if (journal_budget == 0) return fail_fatal("the resource journal is disabled (recovery_journal_bytes = 0)");
         if (journal_overflowed)
@@ -7549,10 +7591,16 @@ struct NativeExecutor::Impl {
 
     void create_render_async(const wgpu::RenderPipelineDescriptor& rd, RenderPipelineEntry* e) {
         auto state = std::make_shared<PendingPipe>();
+        std::shared_ptr<ReplayCapture> cap = replay_capture(&rd, nullptr);
+        if (join_replay(cap, *state)) {
+            e->pending = std::move(state);
+            ++stats.async_pipelines;
+            return;
+        }
         g_compile_pending.fetch_add(1, std::memory_order_relaxed);
         e->future = device.CreateRenderPipelineAsync(
             &rd, wgpu::CallbackMode::AllowProcessEvents,
-            [state, rec = replay_rec, cap = replay_capture(&rd, nullptr)](
+            [state, rec = replay_rec, cap](
                 wgpu::CreatePipelineAsyncStatus s, wgpu::RenderPipeline pl, wgpu::StringView msg) {
                 g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
                 state->done = true;
@@ -7567,10 +7615,16 @@ struct NativeExecutor::Impl {
 
     void create_compute_async(const wgpu::ComputePipelineDescriptor& cd, ComputePipelineEntry* e) {
         auto state = std::make_shared<PendingPipe>();
+        std::shared_ptr<ReplayCapture> cap = replay_capture(nullptr, &cd);
+        if (join_replay(cap, *state)) {
+            e->pending = std::move(state);
+            ++stats.async_pipelines;
+            return;
+        }
         g_compile_pending.fetch_add(1, std::memory_order_relaxed);
         e->future = device.CreateComputePipelineAsync(
             &cd, wgpu::CallbackMode::AllowProcessEvents,
-            [state, rec = replay_rec, cap = replay_capture(nullptr, &cd)](
+            [state, rec = replay_rec, cap](
                 wgpu::CreatePipelineAsyncStatus s, wgpu::ComputePipeline pl, wgpu::StringView msg) {
                 g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
                 state->done = true;
@@ -7597,7 +7651,7 @@ struct NativeExecutor::Impl {
         std::atomic<bool> stop{false};
         std::atomic<size_t> next{0};
         std::atomic<uint32_t> active{0};
-        std::atomic<uint64_t> built{0}, failed{0}, skipped{0}, build_ns{0}, finished_ns{0};
+        std::atomic<uint64_t> built{0}, failed{0}, skipped{0}, skipped_title{0}, build_ns{0}, finished_ns{0};
         uint64_t start_ns = 0;
         std::mutex mu;
         std::unordered_map<uint64_t, wgpu::ShaderModule> modules;
@@ -7622,6 +7676,23 @@ struct NativeExecutor::Impl {
     size_t replay_text_bytes = 0;
     std::shared_ptr<ReplayRun> replay_run;
     std::vector<std::thread> replay_workers;
+    // Who compiles which descriptor (pipeline_join_model.h): a title creation whose descriptor a replay build is
+    // still compiling waits for that build instead of starting a second compile; the replay skips what the
+    // title already asked for. Claims are only made while a replay builder is running.
+    JoinTable<JoinedPipe> join_table;
+    static std::string replay_key(const ReplayPipeline& p) {
+        const std::vector<uint8_t> enc = encode_replay_pipeline(p);
+        return std::string(enc.begin(), enc.end());
+    }
+    // True: `state` waits on a replay compile of the title descriptor (its own creation is not made).
+    bool join_replay(const std::shared_ptr<ReplayCapture>& cap, PendingPipe& state) {
+        if (!cap || !replay_run || replay_run->active.load() == 0) return false;
+        std::shared_ptr<PipeTicket> ticket;
+        if (join_table.claim_title(replay_key(cap->first), &ticket) != JoinTable<JoinedPipe>::TitleClaim::Joined) return false;
+        state.join = std::move(ticket);
+        state.on_join_success = [rec = replay_rec, cap] { replay_commit(*rec, *cap); };
+        return true;
+    }
     std::thread replay_save_thread;
 
     void replay_note_module(const wgpu::ShaderModule& m, ReplayModule src) {
@@ -7776,10 +7847,14 @@ struct NativeExecutor::Impl {
             }
             replay_rec->mark_loaded(i, 1);
             const uint64_t t0 = now_ns();
-            const int r = replay_build(run, p, mods);  // 1 built, 0 failed, -1 stopped
+            const int r = replay_build(run, p, mods);  // 1 built, 0 failed, 2 the title created it first, -1 stopped
             if (r < 0) break;
             run.build_ns += now_ns() - t0;
             replay_rec->mark_loaded(i, r ? 2 : 3);
+            if (r == 2) {  // the title own creation of it is the record; nothing was built here
+                run.finished_ns = now_ns() - run.start_ns;
+                continue;
+            }
             ++(r ? run.built : run.failed);
             run.finished_ns = now_ns() - run.start_ns;
         }
@@ -7856,28 +7931,55 @@ struct NativeExecutor::Impl {
             return it == local.end() ? wgpu::ShaderModule() : it->second;
         };
         if (!d.build(p, module_of, layout)) return 0;
+        const std::string key = replay_key(p);
+        if (join_table.claim_replay(key) != JoinTable<JoinedPipe>::ReplayClaim::Build) {
+            ++run.skipped_title;  // the title asked for it first: it compiles it, nothing to replay
+            return 2;
+        }
         auto state = std::make_shared<PendingPipe>();
         wgpu::Future f;
         if (p.kind == kReplayCompute) {
             f = device.CreateComputePipelineAsync(
                 &d.compute, wgpu::CallbackMode::WaitAnyOnly,
-                [state](wgpu::CreatePipelineAsyncStatus s, wgpu::ComputePipeline pl, wgpu::StringView) {
+                [state](wgpu::CreatePipelineAsyncStatus s, wgpu::ComputePipeline pl, wgpu::StringView msg) {
                     state->status = s;
                     state->compute = std::move(pl);
+                    if (s != wgpu::CreatePipelineAsyncStatus::Success) state->message = to_string(msg);
                     state->done = true;
                 });
         } else {
             f = device.CreateRenderPipelineAsync(
                 &d.render, wgpu::CallbackMode::WaitAnyOnly,
-                [state](wgpu::CreatePipelineAsyncStatus s, wgpu::RenderPipeline pl, wgpu::StringView) {
+                [state](wgpu::CreatePipelineAsyncStatus s, wgpu::RenderPipeline pl, wgpu::StringView msg) {
                     state->status = s;
                     state->render = std::move(pl);
+                    if (s != wgpu::CreatePipelineAsyncStatus::Success) state->message = to_string(msg);
                     state->done = true;
                 });
         }
-        while (instance.WaitAny(f, 50ull * 1000000ull) != wgpu::WaitStatus::Success)
-            if (run.stop.load()) return -1;
-        if (state->status != wgpu::CreatePipelineAsyncStatus::Success) return 0;
+        // A stop abandons the compile unless a title joined it: that one is waited for (bounded: a lost device
+        // may never complete it) and answered.
+        uint32_t stopped_waits = 0;
+        while (instance.WaitAny(f, 50ull * 1000000ull) != wgpu::WaitStatus::Success) {
+            if (!run.stop.load()) continue;
+            if (join_table.abandon(key)) return -1;
+            if (++stopped_waits > 40) {
+                JoinOutcome<JoinedPipe> o;
+                o.message = "the pipeline replay stopped before the compile finished";
+                join_table.finish(key, o);
+                return -1;
+            }
+        }
+        JoinOutcome<JoinedPipe> o;
+        o.ok = state->status == wgpu::CreatePipelineAsyncStatus::Success && (state->render || state->compute);
+        if (o.ok) {
+            o.value.render = state->render;
+            o.value.compute = state->compute;
+        } else {
+            o.message = state->message.empty() ? "the pipeline replay build failed" : state->message;
+        }
+        join_table.finish(key, o);
+        if (!o.ok) return 0;
         std::lock_guard<std::mutex> lock(run.mu);
         if (state->render) run.render.push_back(std::move(state->render));
         if (state->compute) run.compute.push_back(std::move(state->compute));
@@ -7913,6 +8015,7 @@ struct NativeExecutor::Impl {
     void replay_end() {
         if (replay_run) replay_run->stop = true;
         replay_wait();
+        join_table.clear("the pipeline replay ended");
         if (replay_save_thread.joinable()) replay_save_thread.join();
         replay_save(false);
     }
@@ -7928,11 +8031,13 @@ struct NativeExecutor::Impl {
             return o;
         };
         const ReplayRun* r = replay_run.get();
-        char buf[640];
+        const JoinCounts jc = join_table.counts();
+        char buf[1024];
         std::snprintf(buf, sizeof buf,
                       "{\"status\": \"%s\", \"loaded\": %llu, \"built\": %llu, \"failed\": %llu, \"skipped\": %llu, "
                       "\"build_ms\": %llu, \"finished_ms\": %llu, \"threads\": %u, \"recorded\": %llu, \"hits\": %llu, "
-                      "\"ready_hits\": %llu, \"unrecordable\": %llu, \"saves\": %llu, \"path\": \"",
+                      "\"ready_hits\": %llu, \"unrecordable\": %llu, \"saves\": %llu, \"skipped_title\": %llu, \"joined\": %llu, "
+                      "\"joined_failed\": %llu, \"title_after_replay\": %llu, \"title_own\": %llu, \"inflight\": %llu, \"path\": \"",
                       esc(replay_status).c_str(), static_cast<unsigned long long>(replay_loaded),
                       static_cast<unsigned long long>(r ? r->built.load() : 0), static_cast<unsigned long long>(r ? r->failed.load() : 0),
                       static_cast<unsigned long long>(r ? r->skipped.load() : 0),
@@ -7940,7 +8045,10 @@ struct NativeExecutor::Impl {
                       static_cast<unsigned long long>(r ? r->finished_ns.load() / 1000000 : 0), options.pipeline_replay_threads,
                       static_cast<unsigned long long>(c.recorded), static_cast<unsigned long long>(c.hits),
                       static_cast<unsigned long long>(c.ready_hits), static_cast<unsigned long long>(replay_unrecordable),
-                      static_cast<unsigned long long>(replay_saves));
+                      static_cast<unsigned long long>(replay_saves),
+                      static_cast<unsigned long long>(r ? r->skipped_title.load() : 0), static_cast<unsigned long long>(jc.joined),
+                      static_cast<unsigned long long>(jc.joined_failed), static_cast<unsigned long long>(jc.title_after_replay),
+                      static_cast<unsigned long long>(jc.title_own), static_cast<unsigned long long>(jc.inflight));
         return std::string(buf) + esc(replay_path) + "\"}";
     }
 
@@ -8062,18 +8170,18 @@ struct NativeExecutor::Impl {
             if (!settle_budgeted(slot)) return false;
             if (!slot.pending) return true;  // its build failed: resolve() hands out nothing
         }
-        if (slot.pending->done) return true;
+        if (slot.pending->ready()) return true;
         instance.ProcessEvents();
-        if (slot.pending->done) return true;
+        if (slot.pending->ready()) return true;
         const uint64_t allow = pipe_budget.allowance(slot.fullscreen);
         if (allow == 0) return false;
         ++stats.async_pipeline_waits;
         const uint64_t t0 = now_ns();
-        instance.WaitAny(slot.future, allow);
+        wait_slot(slot, allow);
         const uint64_t dt = now_ns() - t0;
         stats.async_pipeline_wait_ns += dt;
         pipe_budget.charge(slot.fullscreen, dt);
-        return slot.pending->done;
+        return slot.pending->ready();
     }
 
     // Blocks without a budget (bind group layout / remap paths that need the pipeline's layout now).
@@ -8082,10 +8190,10 @@ struct NativeExecutor::Impl {
             settle(slot, kPipeWaitUnlimited);
             if (!slot.pending) return;
         }
-        if (slot.pending->done) return;
+        if (slot.pending->ready()) return;
         ++stats.async_pipeline_waits;
         const uint64_t t0 = now_ns();
-        instance.WaitAny(slot.future, kWaitForever);
+        wait_slot(slot, kWaitForever);
         stats.async_pipeline_wait_ns += now_ns() - t0;
     }
 
@@ -8093,9 +8201,9 @@ struct NativeExecutor::Impl {
     bool pipe_still_pending(const AsyncSlot& slot) {
         if (!slot.pending) return false;
         if (slot.deferred) return true;  // not even created: only SetPipeline / a binding settles it (budgeted)
-        if (slot.pending->done) return false;
+        if (slot.pending->ready()) return false;
         instance.ProcessEvents();
-        return !slot.pending->done;
+        return !slot.pending->ready();
     }
 
     // The quarantined hash among a render pipeline's stages (fragment first, as perf_hash), else 0.

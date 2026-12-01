@@ -3514,6 +3514,33 @@ void test_pipeline_replay() {
                     static_cast<unsigned long long>(replay_field(*ex, "ready_hits")));
     }
     {
+        // The title creates its pipelines while the replay is still building them (no wait): each one either
+        // joins the replay's compile, or is skipped by the replay because the title asked first, or finds the
+        // replay build finished. Whatever the timing, the stream computes the same values and raises no device
+        // error, and no descriptor is built twice (joined + skipped_title + title_after_replay + title_own
+        // cover at most the two pipelines; a joined pipeline is never compiled a second time).
+        auto ex = make(2);
+        if (!ex) return;
+        std::string err;
+        CHECK(ex->load_wgsl_pack(pack, &err));
+        CHECK(stream(*ex));
+        ex->wait_pipeline_replay();
+        const uint64_t joined = replay_field(*ex, "joined");
+        const uint64_t skipped = replay_field(*ex, "skipped_title");
+        const uint64_t after = replay_field(*ex, "title_after_replay");
+        const uint64_t own = replay_field(*ex, "title_own");
+        CHECK(replay_field(*ex, "joined_failed") == 0);
+        CHECK(joined + after + own <= 2);                 // claims are only made while a replay builder runs
+        CHECK(skipped <= own);                            // the replay only skips what the title asked for first
+        CHECK(replay_field(*ex, "recorded") == 2);
+        CHECK(replay_field(*ex, "hits") == 2);
+        CHECK(replay_field(*ex, "inflight") == 0);
+        CHECK(ex->stats().device_errors == errors_first);
+        std::printf("pipeline replay join: joined %llu, replay skipped %llu, title after replay %llu, title own %llu\n",
+                    static_cast<unsigned long long>(joined), static_cast<unsigned long long>(skipped),
+                    static_cast<unsigned long long>(after), static_cast<unsigned long long>(own));
+    }
+    {
         // Another pack (other identity): the file is ignored, nothing is replayed.
         const std::string other = "test_native_executor_replay2.wgsl.pack";
         CHECK(write_one_shader_pack(other, 0x00c0ffee5eedf00eull, 3, big_compute_wgsl(20)));
