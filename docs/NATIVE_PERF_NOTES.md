@@ -3,7 +3,7 @@
 Measurements from the 2026-11-30 benchmark day and the overnight work after it (to 2026-12-01, PRs up to #2630) on the native
 Dawn executor, kept so nobody repeats them. Counts, hashes and timings only. "Heavy frame" = a present with 100-999 draws, i.e. the 3D phase. All runs use the play pack (stdpack4,
 see [SHADER_PACKS.md](SHADER_PACKS.md)) unless stated, `--live-executor`, preset `menu-to-ingame`, the hang shader skipped
-(`-SafeSkips`), solo under the boot lock. Current-state summary: [STATUS.md](STATUS.md). Discussion: #663, #2523, #2585.
+(`-SafeSkips`), solo under the boot lock. Current-state summary: [STATUS.md](STATUS.md). Discussion: #663, #2523, #2585. Every flag and env var named here (defaults, ceilings, `--browser-profile` membership): [FLAGS.md](FLAGS.md).
 
 **Short version.** Heavy frames are CPU-bound on the executor thread. Two things moved the number: the patched Dawn (-13% heavy
 frame time) and a prewarmed pipeline cache (-24% in one scene). Everything else tried (pass merging, reordering, read-back

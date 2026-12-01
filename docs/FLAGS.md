@@ -1,0 +1,199 @@
+# Flags, environment variables and tool options
+
+One page for the knobs of the native harness (`playgta6_boot`), the headless executor (`pg6_native_exec`), the build, the play scripts and the A/B tooling. Entries are one line each; the source of truth is the argument parser or `getenv` call named in the section intro, and `playgta6_boot --help` for the harness.
+
+How to read the tables:
+
+- **Default** is what you get when you set nothing. `-1` / "auto" means the option is not given and the value comes from the machine or a model header.
+- **Ceiling / PR** names the browser-parity ceiling the knob serves ([NATIVE_PERF_NOTES.md](NATIVE_PERF_NOTES.md) section 10: threads > 64, GPU local > 3 GiB, host private > 12 GiB, DirectStorage stall > 30 s) or the issue it came from (#663 native speed, #2419 browser parity), and the PR that added it.
+- **Profile** says whether `--browser-profile` (env `PG6_BROWSER_PROFILE=1`) touches the knob and to what ("cap 4" never raises it, "= 512" pins it, "no" = not in the profile). The whole policy is one table, `kKnobs` in `runtime/guest/browser_profile.h`; a flag or env var you set yourself always wins and the boot report's `browser_profile` block says so per knob. Browser-fitting profile choices marked there as "profile choice" have no measured number yet.
+- A flag and its env var: for the options that have both, the flag wins.
+- Where a "Profile" cell is "n/a" the knob is not a resource knob (diagnostics, paths, scripts).
+
+See also: [PLAY_LOCALLY.md](PLAY_LOCALLY.md) (how to run), [NATIVE_EXECUTOR_DESIGN.md](NATIVE_EXECUTOR_DESIGN.md), [WHEN_IT_CRASHES.md](WHEN_IT_CRASHES.md).
+
+## 1. Executor / GPU (`playgta6_boot --window`, `--live-executor`, `pg6_native_exec`)
+
+Parsed in `runtime/guest/boot_main.cpp` (`parse`) and `runtime/gpu/native_exec/pg6_native_exec_main.cpp`; defaults are `ExecutorOptions` in `runtime/gpu/native_exec/native_executor.h`. `pg6_native_exec` accepts the same executor options with the same names.
+
+| Name | Default | What it does | Ceiling / PR | Profile |
+|---|---|---|---|---|
+| `--window` | off | live GPU stream into the Dawn native executor in a window (PLAYGTA6_NATIVE_EXECUTOR builds) | #663 | n/a |
+| `--live-executor` | off | the same live path into an offscreen swapchain, no window (CI / smoke / A/B boots) | #663 | n/a |
+| `--present-mode auto\|fifo\|mailbox\|immediate` | auto | window present mode (auto: mailbox, immediate, fifo; unsupported falls back, logged) | #663 | n/a |
+| `--max-fps N` | 0 (off) | host-side present cap; guest pacing is unchanged | #663 | n/a |
+| `--present-interval honor\|min1` | min1 | title-driven present gap: honor = the title's sync interval (console timing, `-ConsoleTiming`), min1 = 1 vblank | #1861 | n/a |
+| `--no-present-pacing` | pacing on | turns guest present pacing off (benchmarks) | #663 | n/a |
+| `--timer-resolution 1ms\|default` | 1ms | Windows timer resolution for guest `Sleep`; `default` keeps the OS tick as an A/B baseline (the harness also opts out of execution-speed throttling, #2599) | #1975 | n/a |
+| `--submit-budget-ms N` | 250 (0 off) | cut a submit at a pass boundary once its estimated GPU time (measured average per pass) reaches N ms (TDR safety) | #663 | no |
+| `--submit-worst-budget-ms N` | 1000 (0 off) | the same cut on the recent worst-case GPU-time estimate (decayed max per pass) | #2608, #663 | no |
+| `--compute-pass-max-dispatches N` | 128 (0 off) | end a compute pass and begin a new one after N dispatches so the budgets can cut inside one huge pass | #2627, #663 | no |
+| `--submit-max-passes N` | 512 (0 off) | cut the open submit at a pass boundary after N passes, whatever the GPU-time estimates say | #2639, #663 | = 512 (device loss on over-long submits) |
+| `--submit-max-indirect N` | 256 (0 off) | the same after N indirect dispatches / draws | #2639, #663 | = 256 |
+| `--split-passes` / `--no-split-passes` | off | one command buffer per pass (a bad pass no longer drops the whole frame; much slower) | #663 | no |
+| `--usage-snapshots` / `--no-usage-snapshots` | off | snapshot a read binding of a resource the same draw writes (copies GBs in the in-world scene) | #663 | no |
+| `--no-async-pipelines` | async on | create pipelines synchronously instead of with Create*PipelineAsync | #663 | no |
+| `--pipeline-wait-ms N\|inf` | 500 | per-frame wait for a still-compiling async pipeline; past it the draw is skipped (drop reason `pipeline_pending`) | #663 | no |
+| `--pipeline-wait-fullscreen-ms N\|inf` | 1000 | the same wait for vertex-buffer-less (fullscreen) pipelines | #663 | no |
+| `--dawn-trim on\|off` | on | hand Dawn's unused pooled heaps back to the OS when allocator slack passes a pressure-aware threshold | GPU local > 3 GiB; host private > 12 GiB; #2659, #2673 | = on |
+| `PG6_ALIAS_SHARE=1\|0` | off (0 forces off) | read-only bindings of one buffer in a dispatch share one scratch copy instead of one each (byte-exact vs the CPU model) | GPU local > 3 GiB (alias scratch 866 MiB at the peak); #2660, #2670 | = on |
+| `PG6_BG_SHARE=0` | share on | create a Dawn bind group per cache miss again (A/B of bind-group sharing) | #663, #2305 | no |
+| `PG6_BIND_GROUP_BUDGET` | 131072 | live Dawn bind groups the executor keeps; older ones are dropped and rebuilt from the journal | GPU local > 3 GiB; #2203 | no |
+| `PG6_GUEST_BIND_GROUP_BUDGET` (also `PLAYGTA6_GUEST_BIND_GROUP_BUDGET`, `PLAYGTA6_BIND_GROUP_BUDGET`) | 16384 (0 = unlimited) | guest-side bind-group budget LRU of the D3D12 bridge | #1077, #2561 | no |
+| `PG6_NO_BINDING_ACCESS` | unset | set (any value) turns the per-binding access tracking off (diagnosis) | #663 | n/a |
+| `PG6_FORCE_WARP=1` | unset | use Dawn's software adapter (D3D12 WARP) even where the caller did not ask for it (GPU-less CI, tests) | #2667 | n/a |
+| `--adapter warp\|gpu` (`pg6_native_exec`) | gpu | request WARP instead of a GPU | CI smoke | n/a |
+| `--gpu-validation` | off | strict Dawn validation and an error scope per packet (slow, diagnosis) | #663 | no |
+| `--gpu-error-scopes` | off | attribute device errors (phase, present, shader hashes) in the report | #663 | no |
+| `--no-fragment-binding-shift` | shift on | keep a pre-#1868 pack's fragment `@group(0)` numbering instead of renumbering | #1868 | no |
+| `--wgpu-features <mask>` | browser player's negotiated set | WebGPU feature bits of the device that replays the run (texture format choice) | #2419 | no |
+| `PG6_KEEP_WGSL` | unset | set keeps the pack's WGSL text after its module and scans exist (default drops it to save host memory) | #2084 | n/a |
+| `PG6_LOG_UNFILTERABLE` | unset | set logs the first 40 unfilterable-texture dummy substitutions | #663 | n/a |
+| `PG6_DEBUG_GPU_HANG_AT_FRAME=N` | 0 (never) | inject an on-purpose GPU hang after frame N's submit (stall / recovery tests) | #2616 | n/a |
+
+## 2. Memory (host and GPU)
+
+| Name | Default | What it does | Ceiling / PR | Profile |
+|---|---|---|---|---|
+| `PLAYGTA6_COLD_PARK=N` | 64 | idle precollects before a cold write-watched granule parks; 0 = never | host private > 12 GiB; #2410 | no |
+| `PG6_HOST_ALLOC_TAGS=0` | tags on | turn the mimalloc per-subsystem attribution (`mimalloc_tags`, 8192 sites) off | host private > 12 GiB; #2663, #2680 | n/a |
+| `PG6_HOST_ALLOC_TAG_INTERVAL_KB=N` | 128 | byte-sampling gap of the tag scopes | #2663 | n/a |
+| `-DPLAYGTA6_MIMALLOC=ON\|OFF` (CMake) | ON | route the native harness's `operator new/delete` through mimalloc (2.5.5) | #2518, #2618 | n/a |
+| `--recovery-journal-cap-mb N` / `PG6_RECOVERY_JOURNAL_CAP_MB` | 0 = off | opt-in cap of the device-loss journal; dropped content comes back empty after a loss (owner decision pending) | host private > 12 GiB (journal ~1.1 GiB); #2679 | **no** (deliberately) |
+| `--dawn-cache <dir\|off>` | `<data root>\dawn-cache`, else `%LOCALAPPDATA%\playgta6\dawn-cache` | persistent Dawn blob cache (compiled pipelines per title / Dawn build / adapter) | host private > 12 GiB (cold cache ~ +9 GiB burst); #2617 | n/a |
+| `--dawn-cache-max-mb N` | 2048 (0 = unbounded) | LRU cap of the title's cache directory | #663 | n/a |
+| `--pipeline-warm-list <file\|off>` | per title under the cache dir | warm list of pipelines to compile ahead of use | #2503, #2512 | n/a |
+| `--bcpack-tables <file>` / `PLAYGTA6_BCPACK_TABLES` | none (BCPack requests fail `E_NOTIMPL`) | your own BCPack table file; layout checked by `tools/check_bcpack_tables.py` | #2521, [BCPACK.md](BCPACK.md) | n/a |
+| `--host-stack-mb N` | 4096 | host stack reserved for the guest's main thread | #663 | no |
+| `--data-root DIR` (tools) / `PLAYGTA6_DATA_ROOT` | unset | one root for every per-user folder (caches, saves, screenshots, `keymap.ini`, dawn-cache, prebuilt, runs, ...); per-location overrides still win | #2688 | n/a |
+
+Not switchable (no flag, by design, #2633): the live browser-parity hard stop on threads > 64, host private > 12 GiB, GPU local > 3 GiB and a DirectStorage worker stall > 30 s; the lossless <= 2 GiB VRAM budget and the 1536 MiB texture LRU (#2656, #2674); the 8-processor guest cap (#2657).
+
+## 3. Threads and compile
+
+| Name | Default | What it does | Ceiling / PR | Profile |
+|---|---|---|---|---|
+| `--compile-concurrency N` / `PG6_COMPILE_CONCURRENCY` | -1 = by RAM: <= 16 GiB 4, <= 32 GiB 6, else 8 (0 = unbounded) | most pipeline compiles at once (shader jobs, async pipelines, replay builders, sync creations share one gate); flag wins over env | threads > 64; host private > 12 GiB; warn at 8 in flight; #2629, #2668 | cap 4 |
+| `PG6_SHADER_WORKERS=N` | hw/4 clamped to 1..2 (0 = off, max 16) | shader worker threads that materialize pack shaders (a ~3 MB WGSL parse each) | threads > 64; host private > 12 GiB | cap 2 |
+| `--pipeline-replay-threads N` | 0 = record only | background threads that recreate the recorded pipelines at boot (not a clear win; use `--prewarm-only`) | threads > 64; compiles in flight; #2617 | cap 2 |
+| `--pipeline-replay <file\|off>` | beside the Dawn cache (`pipeline-replay-<pack id>.pg6r`) | pipeline descriptor replay file; async pipelines the title creates are recorded into it | #2617 | n/a |
+| `--prewarm-only` (`pg6_native_exec`) | off | no trace: recreate the pack's recorded pipelines on the title's Dawn cache, print replay counters, exit | #2617 | n/a |
+| `--replay-threads N` (`pg6_native_exec --prewarm-only`) | 0 | builders of the prewarm, capped by `--compile-concurrency` | #2617 | n/a |
+| `--title <name>` (`pg6_native_exec --prewarm-only`) | `title` | cache sub-folder name; `play_native.ps1 -Prewarm` passes the exe file name | #2678 | n/a |
+| `--dstorage-workers N` | 1 (1..16) | DirectStorage worker threads | threads > 64; DirectStorage stall > 30 s; #518, #2594, #2650 | cap 4 |
+| `-DPLAYGTA6_NATIVE_EXECUTOR=ON` (CMake) | OFF (the play scripts turn it on) | build the Dawn-backed executor (`--window`, `pg6_native_exec`) | #663 | n/a |
+
+Fixed thread bookkeeping (no switch): exact Wasm64-equivalent thread count with per-module attribution and a 64-thread parity check (#2665, #2666), bounded XTaskQueue / delay-timer / helper threads (#2650).
+
+## 4. Recovery and stall
+
+| Name | Default | What it does | Ceiling / PR | Profile |
+|---|---|---|---|---|
+| `--gpu-stall-ms N` / `PG6_GPU_STALL_MS` | 10000 (0 = off) | the GPU completed nothing for N ms while work was pending = a stall (D3D12 backend; flag wins) | diagnosis; #2616, #2635 | no (deliberately) |
+| `--gpu-stall-action stop\|recover\|report` | stop | stop ends the run with fault kind `gpu_stall` and the oldest unfinished submit's record; recover removes the device so the device-loss recovery continues; report only logs and counts | #2616 | no |
+| `PG6_GPU_STALL_REMOVE=1` | unset | earlier opt-in switch for `recover` (used only when `--gpu-stall-action` is not given) | #2616 | n/a |
+| `--breadcrumbs` | off | submit every pass on its own so a device loss names the first unfinished pass and its shaders (`device_lost_breadcrumb`); slow | #2640, #663 | no |
+| `--recovery-journal-cap-mb N` | 0 = off | see section 2 | #2679 | no |
+| `--skip-shader <hash>` (repeatable) / `--skip-shader-file <file>` | none | skip every draw / dispatch of that shader (quarantine of known GPU-hang shaders) | #1946, #2514 | n/a |
+| `--auto-quarantine <path>` / `--no-quarantine-list` | off | quarantine failed pipelines into a list / ignore the repo's built-in quarantine list | #1984, #1946 | n/a |
+| `PG6_RUN_GPU_STALL_E2E=1` (ctest) | unset | run the 30+ s WARP stall end-to-end test (`test_native_exec_gpu_stall`); CI sets it with `PG6_FORCE_WARP` | #2635, #2667 | n/a |
+| `--dump-on-fault` / `--no-dump-guest-memory` | off / guest memory included | write a minidump on a guest fault / make it host-only (guest stacks and register-referenced memory are included by default) | #2507 | n/a |
+| `--no-fault-record` | fault record on | no fault_record / entry ring (benchmarks) | #663 | n/a |
+| `--max-ms N` / `--watchdog-ms N` | 0 (off) | stop after N ms (not a fault) / turn a stuck boot into a watchdog fault | #2498 | n/a |
+| `PLAYGTA6_HARD_STOP_SLOTS` | unset | `iface/slot/section;...` allow-list of hard-stop slots for the stop message | [HARD_STOPS.md](HARD_STOPS.md) | n/a |
+
+## 5. Diagnostics and measurement
+
+| Name | Default | What it does | Ceiling / PR | Profile |
+|---|---|---|---|---|
+| `--browser-profile` / `PG6_BROWSER_PROFILE=1` | off | every knob that serves a browser ceiling at its browser-fitting value, from one table; your own flags / env win | #2419; #2658, #2668 | (this switch) |
+| `--overlay` | off | start with the stats overlay on (F3 toggles) | #663 | n/a |
+| `--gpu-time-split` | off | per-pipeline GPU timing inside a pass (timestamps in passes) | #2630 | n/a |
+| `--gpu-time-per-dispatch` | off | a pass per dispatch / draw batch so GPU time lands on single shader hashes (`gpu_time.top_by_max`); slow | #2570 | n/a |
+| `--gpu-time-log <file>` | off | with `--window`, one `gpu_time` snapshot line per second | #663 | n/a |
+| `--reorder-measure` | off | census of passes a compute / render reordering window would remove (measurement only) | #2606, #2614 | n/a |
+| `--watch-pipeline <hash\|dxil id>[,...]` (repeatable) | none | always track these pipelines in the report's `pipeline_draws`; `cs:0x<hash>` entries log dispatches | #2569, #2571 | n/a |
+| `--dump-targets-at N,...` / `--dump-targets-dir D` | off | write every render / storage target of those presents as PNG + `index.txt` | #663 | n/a |
+| `--dump-probe all\|0x<hash>,...` / `--dump-inputs 0x<hash>,...` | off | per-draw occlusion probes / copy what the first draws read (whole bound ranges up to 64 MiB, non-zero span printed) | #2597 | n/a |
+| `--screenshot-at N,...` / `--screenshot-dir D` | off / `%LOCALAPPDATA%\playgta6\screenshots` | save those presents as PNG (F12 always works) | #1827 | n/a |
+| `--show-target <selector>` | off | present this render target / texture instead of the swapchain image | #663 | n/a |
+| `--profile <file>` / `--profile-interval-us N` / `--profile-start-ms N` | off / 2000 / 0 | per-thread host PC samples (Windows) | #663 | n/a |
+| `--profile-guest[=hz]` | off (1000 Hz) | per-function flat + inclusive guest profile and collapsed stacks | #663 | n/a |
+| `--profile-split-ms <ms>[,<ms>]` | off | extra collapsed-stack files per time window (a screen's window) | #2528 | n/a |
+| `PG6_WAIT_PROFILE=1` / `PG6_WAIT_PROFILE_MS=N` | off / 10000 | per-site `Sleep` / `WaitFor*` profile: overshoot, signal-to-wake latency, signaler site | #2529 | n/a |
+| `PG6_EVENT_TRACE=1` / `PG6_EVENT_TRACE_HANDLES=0x15f,...` | off / `0x15f` | trace SetEvent / ReleaseSemaphore / waits on the chosen handles with thread and guest caller | #663 | n/a |
+| `PG6_COM_TRACE=1` / `PG6_AUDIO_TRACE=1` / `PG6_XMA_DUMP=<dir>` | off | COM call trace / raw audio-parameter bytes and voice trace / XMA context + input dump | #663 | n/a |
+| `PG6_DUMP_PIPELINES=<dir>` / `--dump-pipelines <dir>` | off | dump the title's pipelines (dir outside the repo or under `work/`) | #663 | n/a |
+| `--import-trace <file>` / `--import-trace-limit N` | off / 200000 | names + arguments of every import call | #663 | n/a |
+| `--probe SPEC` / `--probe-file F` / `--hw-watch ...` / `--watch-guest-va ...` / `--watch-gpu-va ...` | none | guest function probes, hardware watchpoints, VA watches (see `playgta6_boot --help`) | #2486, #2485 | n/a |
+| `--gpu-capture <file>` and `--gpu-capture-frames/-payloads/-thin-uploads/-start-ms/-start-at-script` | off (10 frames) | record the GPU packet stream to a `.pg6trace` for replay | #663 | n/a |
+| `--input-script <file>` + `--host-input` | none | scripted controller buttons, then your real keyboard / pad take over (handover logged) | #2519, #2621 | n/a |
+| `--record-input <file>` / `--keymap <file>` | off / `%LOCALAPPDATA%\playgta6\keymap.ini` | record real input / rebind keys and mouse | #663 | n/a |
+| `--audio-out` / `--audio-dump <wav>` / `--audio-mmcss pro-audio\|audio\|off` | off | live WASAPI playback / WAV of the stereo mix / render-thread MMCSS class (`PLAYGTA6_AUDIO_MMCSS`) | #663 | n/a |
+| `--console-mode N` / `--sandbox-id ID` / `--user-age-group unknown\|child\|teen\|adult` / `--save-dir D` | Series X / `RETAIL` / unknown / persistent | title-facing environment settings | #663 | n/a |
+| `--survey` / `--no-tls-callbacks` / `--no-entry` / `--quiet` / `--max-calls N` / `--stack B` / `--survey-return A` | off | bring-up and survey switches of the harness | #663 | n/a |
+| `--flush-full` / `--flush-crosscheck [n]` / `--no-xmem-shared-pages` / `--native-pipelines` / `--fence-lag` / `--eager-gpu-objects` | off | GPU flush and D3D12-object bridge A/B switches | #663 | n/a |
+| `--arena-log-limit N` | 4096 | arena log entries kept in the report | #663 | n/a |
+
+## 6. Build
+
+| Name | Default | What it does | Ceiling / PR | Profile |
+|---|---|---|---|---|
+| `PLAYGTA6_CMAKE_ARGS` | unset | extra `cmake` configure arguments for the harness, shell-split (e.g. `-DPLAYGTA6_DAWN_PATCHED=ON`) | #2603, #2523 | n/a |
+| `-DPLAYGTA6_DAWN_PATCHED=ON\|OFF` | OFF (`update_prebuilt.ps1` turns it ON when the SDK is there) | build Dawn from the pinned commit with `third_party/dawn/*.patch` (reused indirect-dispatch validation bind group, ~17 % faster heavy frames) instead of the prebuilt release | #2523, #2615, #2628, #2641 | n/a |
+| `PLAYGTA6_WINSDK_DIR` | unset | folder with the Windows SDK 10.0.26100+ (NuGet layout from `tools/fetch_winsdk_nuget.py <dir>`, ~2.5 GB) for the patched Dawn sub-build | #2615 | n/a |
+| `PLAYGTA6_DAWN_JOBS=N` | all cores | caps Dawn's `/MP` and the generator's parallel projects (many-core hosts run out of compiler heap, C1060) | #2615 | n/a |
+| `PLAYGTA6_DAWN_CACHE_DIR` | `%LOCALAPPDATA%\playgta6\cache\dawn` (`~/.cache/playgta6/dawn`) | where the patched Dawn is built once per (commit, patch set) | #2523 | n/a |
+| `PLAYGTA6_OBJ_CACHE` / `PLAYGTA6_OBJ_CACHE_MAX_GB` / `PLAYGTA6_CACHE_ROOT` | `<cache root>\objcache` / see tool help | shared object cache of the native build, its size cap and the cache root | [BUILD_CACHING.md](BUILD_CACHING.md) | n/a |
+| `PLAYGTA6_LIFT_CACHE` / `PLAYGTA6_RECOMP_CACHE` / `PLAYGTA6_LLVM_BIN` | see tool help | lift cache, recomp cache and LLVM tool directory | [BUILD_CACHING.md](BUILD_CACHING.md), [LLVM_TOOLCHAIN.md](LLVM_TOOLCHAIN.md) | n/a |
+| `build_native_boot.py --native-executor`, `-O t\|f\|0..3`, `--jobs N`, `--cache-dir`, `--cache-max-gb`, `--data-root` | executor off, `-O t`, all cores | build options of the native harness build | #663 | n/a |
+| `build_shader_pack.ps1 -Verify` / `check_wgsl_pack.py --tint --detail-out` | off | offline WGSL gate of a shader pack (naga, optionally Tint) with a per-module failure table | #2583, #2596, #2590 | n/a |
+
+## 7. Play scripts
+
+`tools/play_native.ps1` (native, `-Help` prints a summary), `tools/play_local.ps1` (browser build in a headed Chrome), `tools/update_prebuilt.ps1` (ready-made builds).
+
+| Name | Default | What it does | Ceiling / PR | Profile |
+|---|---|---|---|---|
+| `play_native -Prebuilt` | off | play the build made by `update_prebuilt.ps1` (never builds; prints its source commit and how far behind `origin/main` it is) | #1862 | n/a |
+| `play_native -BrowserProfile` | off | passes `--browser-profile` to the harness | #2658 | (this switch) |
+| `play_native -Prewarm` | off | before playing, compile the pack's recorded pipelines into the play run's Dawn cache (`pg6_native_exec --prewarm-only --title <exe name>`); fails without an earlier recording | #2678, #2617 | n/a |
+| `play_native -ExtraArgs a,b` | none | further `playgta6_boot` options, appended after `--` (with `-File`, a lone `--opt,v1,v2` string is split) | #2514, #2516 | n/a |
+| `play_native -SkipShader h1,h2` / `-SafeSkips` | none / off | one `--skip-shader` per hash / skip the known GPU-hang shader `0x1d5ef96dc60f41ea` (until #2435) | #2514, #2531 | n/a |
+| `play_native -InputScript menu-to-ingame` (and other presets) | none | scripted menus first, then your keyboard / pad take over | #2519, #2621 | n/a |
+| `play_native -PresentMode` / `-MaxFps` / `-ConsoleTiming` / `-AudioMmcss` | auto / 0 / off / default | window present mode / present cap / honor the title's sync interval / audio render-thread class | #663 | n/a |
+| `play_native -BcpackTables <file>` | `$env:PLAYGTA6_BCPACK_TABLES` | your BCPack tables; layout checked first | #2521 | n/a |
+| `play_native -FreshSetup` / `-Record` / `-RecordFile` / `-Keymap` / `-SaveDir` | off | new empty save dir / record real input / key rebinding file / save directory | #663 | n/a |
+| `play_native -DataRoot <dir>` / `play_local -DataRoot` / `update_prebuilt -DataRoot` | `$env:PLAYGTA6_DATA_ROOT` | keep every per-user folder under `<dir>`; `tools\move_data_root.ps1` moves existing data | #2688 | n/a |
+| `play_native -NoBuild` / `-TrustBuild` / `-NoBootLock` / `-Update` / `-DryRun` | off | build and checkout control; `-DryRun` skips `git fetch` (hermetic) | #2623, #2645 | n/a |
+| `update_prebuilt -StockDawn` | patched when the SDK is found | force the stock (prebuilt) Dawn | #2641 | n/a |
+| `update_prebuilt -FetchWinSdk` | asks | fetch the Windows SDK NuGet packages without asking (to build the patched Dawn) | #2641, #2615 | n/a |
+| `update_prebuilt -SkipSmoke` | smoke on | skip the ~75 s headless menu-flow smoke boot that gates the swap | #1862 | n/a |
+| `update_prebuilt -Web` | native | build the browser prebuilt (`play_local -Prebuilt`; dir `-Dir`, `PLAYGTA6_PREBUILT_WEB_DIR`, else `<data root>\prebuilt-web`) | #1862 | n/a |
+| `play_local -Prebuilt` / `-PrebuiltDir` | off | play the browser build made by `update_prebuilt.ps1 -Web` without compiling | #1862 | n/a |
+| `play_local -StreamShaders [-StreamPack f]` / `-NoStreamShaders` | on with `-Prebuilt` if the pack exists | serve the full std pack with HTTP Range and open `?streamShaders=1` (64 MiB auto range streaming is the default, #2598) | #2598 | n/a |
+| `play_local -LowRam` / `-NoLowRam` / `-PthreadPoolSize N` | auto on when host RAM <= 20 GB (`PLAYGTA6_HOST_RAM_GB` overrides) | 16 GB browser mode: lazy Wasm flags, bounded pthread pool, ramProfile=low | #2419, #1077 | n/a |
+| `play_local -SkipShader` / `-SafeSkips` | none / off | `?skipShaders=` / `?safeSkips=1` (browser shader quarantine) | #2562 | n/a |
+| `play_local -SkipShaderRepack` / `-AllowStale` | off | bypass automatic shader repacking / allow a stale build (amber STALE BUILD badge) | #2579 | n/a |
+| `PLAYGTA6_EXE` / `GTA6_GAME_DIR` / `PLAYGTA6_NATIVE_SHADER_PACK` / `PLAYGTA6_SHADER_PACK` | unset | game exe, package dir, std pack for native play, shader pack for the browser build | [PLAY_LOCALLY.md](PLAY_LOCALLY.md) | n/a |
+| `PLAYGTA6_PREBUILT_DIR` / `PLAYGTA6_PREBUILT_WEB_DIR` | `<data root>\prebuilt`, `...\prebuilt-web` | where the prebuilt builds live | #1862 | n/a |
+| `PLAYGTA6_CHROME` / `CHROME_PATH` / `PLAYGTA6_PIPELINE_DUMP` / `PLAYGTA6_SAVE_DIR` | auto-detected / unset | Chrome binary, pipeline dump dir for auto-repack, save directory | #663 | n/a |
+
+## 8. A/B tooling
+
+| Name | Default | What it does | Ceiling / PR | Profile |
+|---|---|---|---|---|
+| `tools/boot_ab.py --control-harness A --candidate-harness B -- <run_native_boot args>` | repeats 2 | back-to-back control / candidate boots, one table (heavy-frame ms, executor / encode / flush / GPU ms, device errors, traps, sleep overshoot) | #2604 | per side |
+| `--repeats N` / `--alternate` / `--order control-first\|candidate-first` | 2 / off / control-first | runs per side; flip the order each repeat (AB BA) so host drift does not favour one side | #2604 | n/a |
+| `--control-boot-args` / `--candidate-boot-args` | none | `playgta6_boot` options after `--` for one side only | #2640, #663 | n/a |
+| `--control-env KEY=VALUE` / `--candidate-env KEY=VALUE` | none | same-binary A/B of an environment switch (e.g. `PG6_ALIAS_SHARE=1`); repeatable | #2660 | n/a |
+| `--browser-profile` / `--control-browser-profile` / `--candidate-browser-profile` | off | `--browser-profile` on both / one side | #2658 | (this switch) |
+| `--draws LO-HI` / `--first-seconds N` | 100-999 / whole run | which presents count as heavy frames / only the first N seconds | #2604 | n/a |
+| `--hold-lock pair\|session` / `--no-boot-lock` / `--boot-lock-timeout-min` / `--expected-run-min` | pair | hold the boot lock per pair (others interleave) or for the whole session; ETA basis of the queue | #2604, #2645 | n/a |
+| `--overshoot-p90-limit-ms MS` / `--heavy-process PATTERN` | 2 | `HOST BUSY` threshold on guest_sleep overshoot p90 / extra info-only process patterns | #2605 | n/a |
+| `--host-load-tls-ref-ms` / `--host-load-first-present-ref-s` / `--host-load-factor` / `--host-load-overshoot-p90-ms` / `--host-load-other-cores` / `--host-load-other-pct` (`run_native_boot.py`) | 340 ms / 3 s / 2 / 2 ms / 1 core / 15 % | thresholds of the report's `host_loaded` verdict: slow TLS_INIT or FIRST_PRESENT, sleep overshoot p90, other processes' CPU during the boot | #2605 | n/a |
+| `PG6_NO_BOOT_LOCK=1` / `--no-boot-lock` | lock on | skip the machine-wide boot lock (intentional parallel runs) | #2604 | n/a |
+| `PG6_BOOT_LOCK_PRIORITY=normal\|interactive` / `--boot-lock-priority` | auto (interactive for `--play`) | FIFO queue priority; interactive play goes ahead of queued boots, never preempts the holder | #2645 | n/a |
+| `PG6_BOOT_LOCK_DIR` / `PG6_BOOT_LOCK_HELD_BY` | `<data root>` / set by a session holder | lock directory / pid of a parent that holds the lock for a whole session (children inherit it) | #2604 | n/a |
+| `tools/boot_lock.py status [--json] \| wait \| run [--name L] [--expected-min N] [--interactive] -- CMD` | n/a | inspect the queue with ETAs / wait for the lock / hold it around any command | #2604, #2645 | n/a |
+| `tools/boot_compare.py`, `tools/compare_boot_reports.py --ignore P --time-tolerance R --count-tolerance R` | see help | compare finished runs / reports | #663 | n/a |

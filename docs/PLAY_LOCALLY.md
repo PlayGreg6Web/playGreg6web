@@ -22,6 +22,7 @@ stale and opens the game window. Add `-FreshSetup` to see the setup screens agai
 `.\tools\play_native.ps1 -Help` prints a short summary of the switches.
 
 If it stops or crashes, see [WHEN_IT_CRASHES.md](WHEN_IT_CRASHES.md) for where the report is and what to send.
+Every runtime flag, environment variable and script switch (what it does, default, ceiling, whether `--browser-profile` sets it) is listed in [FLAGS.md](FLAGS.md).
 
 **Play without compiling (prebuilt).** `tools\update_prebuilt.ps1` builds once into a folder (default
 `%LOCALAPPDATA%\playgta6\prebuilt` or `<PLAYGTA6_DATA_ROOT>\prebuilt`, or `-Dir` / `PLAYGTA6_PREBUILT_DIR`) into a temp dir and swaps it in only when the
