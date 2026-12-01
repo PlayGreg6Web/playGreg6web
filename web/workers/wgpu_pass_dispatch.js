@@ -146,7 +146,152 @@
 
   const INDEX_FORMAT_NAMES = Object.freeze(['uint16', 'uint32']);
 
+  const BUFFER_USAGE_INDIRECT = 0x0100;
+  const INDIRECT_DRAW_BYTES = 16;
+  const INDIRECT_DRAW_INDEXED_BYTES = 20;
+  const INDIRECT_DISPATCH_BYTES = 12;
+  const DEFAULT_MAX_BIND_GROUPS = 4;
+
+  const COMBINED_DEPTH_STENCIL_FORMATS = new Set([
+    'depth24plus-stencil8',
+    'depth32float-stencil8',
+  ]);
+
   const DEFAULT_CLEAR_COLOR = Object.freeze({ r: 0.05, g: 0.07, b: 0.11, a: 1.0 });
+
+  /**
+   * Pure, zero-alloc validator for WebGPU indirect draw/dispatch commands:
+   * - live buffer (`buffer && buffer.destroyed !== true`)
+   * - `GPUBufferUsage.INDIRECT` (0x0100) when usage metadata is known
+   * - 4-byte aligned, finite, non-negative integer offset
+   * - bounds `offset + stride <= bufferSize` (16B draw, 20B drawIndexed, 12B dispatch)
+   */
+  function validateIndirectBufferCommand(kind, buffer, offset, bufMeta = null, out = null) {
+    const requiredBytes =
+      kind === 'drawIndexedIndirect'
+        ? INDIRECT_DRAW_INDEXED_BYTES
+        : kind === 'dispatchIndirect'
+          ? INDIRECT_DISPATCH_BYTES
+          : INDIRECT_DRAW_BYTES;
+    const finish = (valid, reason, usage, bufferSize) => {
+      if (out) {
+        out.valid = valid;
+        out.reason = reason;
+        out.requiredBytes = requiredBytes;
+        out.usage = usage;
+        out.bufferSize = bufferSize;
+        return out;
+      }
+      return { valid, reason, requiredBytes, usage, bufferSize };
+    };
+    if (!buffer || buffer.destroyed === true) {
+      return finish(false, 'missing-or-destroyed', null, null);
+    }
+    let usage = null;
+    if (typeof buffer.usage === 'number') {
+      usage = buffer.usage;
+    } else if (bufMeta && typeof bufMeta.usage === 'number') {
+      usage = bufMeta.usage;
+    } else if (buffer.desc && typeof buffer.desc.usage === 'number') {
+      usage = buffer.desc.usage;
+    }
+    if (usage !== null && (usage !== 0 || bufMeta !== null) && (usage & BUFFER_USAGE_INDIRECT) === 0) {
+      return finish(false, 'missing-indirect-usage', usage, null);
+    }
+    if (
+      typeof offset !== 'number' ||
+      !Number.isFinite(offset) ||
+      !Number.isInteger(offset) ||
+      offset < 0 ||
+      offset % 4 !== 0
+    ) {
+      return finish(false, 'unaligned-or-invalid-offset', usage, null);
+    }
+    let bufferSize = null;
+    if (typeof buffer.size === 'number' && Number.isFinite(buffer.size) && buffer.size >= 0) {
+      bufferSize = buffer.size;
+    } else if (
+      bufMeta &&
+      typeof bufMeta.byteSize === 'number' &&
+      Number.isFinite(bufMeta.byteSize) &&
+      bufMeta.byteSize >= 0
+    ) {
+      bufferSize = bufMeta.byteSize;
+    } else if (
+      buffer.desc &&
+      typeof buffer.desc.size === 'number' &&
+      Number.isFinite(buffer.desc.size) &&
+      buffer.desc.size >= 0
+    ) {
+      bufferSize = buffer.desc.size;
+    }
+    if (bufferSize !== null && offset + requiredBytes > bufferSize) {
+      return finish(false, 'offset-out-of-bounds', usage, bufferSize);
+    }
+    return finish(true, null, usage, bufferSize);
+  }
+
+  function resolveMaxBindGroups(deviceOrLimits) {
+    if (!deviceOrLimits || typeof deviceOrLimits !== 'object') {
+      return null;
+    }
+    const limits =
+      deviceOrLimits.limits && typeof deviceOrLimits.limits === 'object'
+        ? deviceOrLimits.limits
+        : deviceOrLimits;
+    if (
+      typeof limits.maxBindGroups === 'number' &&
+      Number.isFinite(limits.maxBindGroups) &&
+      limits.maxBindGroups > 0
+    ) {
+      return Math.floor(limits.maxBindGroups);
+    }
+    return null;
+  }
+
+  /**
+   * Pure, zero-alloc validator for bind-group slot index against `device.limits.maxBindGroups`
+   * (supporting groups 0..3 when `maxBindGroups >= 4`, including group-3 `{rt_arena, ro_pack,
+   * st_spill}` combinations) and dynamic offset integer validity.
+   */
+  function validateBindGroupSlotAndOffsets(slot, dynamicOffsets, deviceOrLimits = null, out = null) {
+    const maxBindGroups = resolveMaxBindGroups(deviceOrLimits);
+    const finish = (valid, reason, badOffsetIndex = -1) => {
+      if (out) {
+        out.valid = valid;
+        out.reason = reason;
+        out.maxBindGroups = maxBindGroups;
+        out.badOffsetIndex = badOffsetIndex;
+        return out;
+      }
+      return { valid, reason, maxBindGroups, badOffsetIndex };
+    };
+    if (typeof slot !== 'number' || !Number.isFinite(slot) || !Number.isInteger(slot) || slot < 0) {
+      return finish(false, 'invalid-group-index');
+    }
+    if (maxBindGroups !== null && slot >= maxBindGroups) {
+      return finish(false, 'group-index-exceeds-limit');
+    }
+    if (
+      dynamicOffsets !== undefined &&
+      dynamicOffsets !== null &&
+      (Array.isArray(dynamicOffsets) || ArrayBuffer.isView(dynamicOffsets))
+    ) {
+      for (let i = 0, len = dynamicOffsets.length; i < len; i += 1) {
+        const off = dynamicOffsets[i];
+        if (
+          typeof off !== 'number' ||
+          !Number.isFinite(off) ||
+          !Number.isInteger(off) ||
+          off < 0 ||
+          off > 0xffffffff
+        ) {
+          return finish(false, 'invalid-dynamic-offset', i);
+        }
+      }
+    }
+    return finish(true, null);
+  }
 
   const MAX_PASS_COMMAND_POOL_SIZE = 16384;
   const MAX_ZERO_ALLOC_RING_DRAIN_BATCHES = 64;
@@ -352,6 +497,7 @@
       activeComputePipelineId: null,
       specializedActiveKey: null,
       cachedFrameSummary: null,
+      overLimitGroupsMask: 0,
     };
   }
 
@@ -538,8 +684,23 @@
         baseArrayLayer: 0,
         arrayLayerCount: 1,
       };
+      this._scratchIndirectCheck = {
+        valid: true,
+        reason: null,
+        requiredBytes: 0,
+        usage: null,
+        bufferSize: null,
+      };
+      this._scratchBindGroupCheck = {
+        valid: true,
+        reason: null,
+        maxBindGroups: null,
+        badOffsetIndex: -1,
+      };
       this._overLimitDrawSkips = 0;
       this._overLimitDispatchSkips = 0;
+      this._indirectValidationSkips = 0;
+      this._bindGroupValidationSkips = 0;
     }
 
     _getDummyViewCacheForDevice(device) {
@@ -594,34 +755,68 @@
       }
 
       const texObj = textureOrMeta && textureOrMeta.texObj ? textureOrMeta.texObj : textureOrMeta;
+      const texMeta = textureOrMeta && textureOrMeta.texMeta ? textureOrMeta.texMeta : null;
+      const texFormat =
+        (texObj && typeof texObj.format === 'string' && texObj.format) ||
+        (texMeta && typeof texMeta.format === 'string' && texMeta.format) ||
+        (texObj && texObj.desc && typeof texObj.desc.format === 'string' && texObj.desc.format) ||
+        null;
+      const needsCombinedAspect = Boolean(
+        texFormat &&
+          COMBINED_DEPTH_STENCIL_FORMATS.has(texFormat) &&
+          (!viewDesc || !viewDesc.aspect || viewDesc.aspect === 'all')
+      );
+      const forcedAspect = needsCombinedAspect
+        ? layoutEntry && layoutEntry.texture && layoutEntry.texture.sampleType === 'uint'
+          ? 'stencil-only'
+          : 'depth-only'
+        : null;
+
       if (compat.fit === guards.VIEW_FIT.COERCED && texObj && typeof texObj.createView === 'function') {
         let coercedDesc;
+        const effDim = compat.coercedDimension || (viewDesc && viewDesc.dimension) || '2d';
+        const is3D = effDim === '3d';
         if (
-          viewDesc &&
-          typeof viewDesc === 'object' &&
-          (viewDesc.format !== undefined ||
-            viewDesc.aspect !== undefined ||
-            viewDesc.baseMipLevel !== undefined ||
-            viewDesc.mipLevelCount !== undefined ||
-            viewDesc.usage !== undefined)
+          forcedAspect !== null ||
+          (viewDesc &&
+            typeof viewDesc === 'object' &&
+            (viewDesc.format !== undefined ||
+              viewDesc.aspect !== undefined ||
+              viewDesc.baseMipLevel !== undefined ||
+              viewDesc.mipLevelCount !== undefined ||
+              viewDesc.usage !== undefined))
         ) {
           coercedDesc = {
-            ...viewDesc,
-            dimension: compat.coercedDimension || viewDesc.dimension,
+            ...(viewDesc || {}),
+            dimension: effDim,
           };
-          if (compat.coercedBaseArrayLayer !== null) {
-            coercedDesc.baseArrayLayer = compat.coercedBaseArrayLayer;
+          if (forcedAspect !== null) {
+            coercedDesc.aspect = forcedAspect;
           }
-          if (compat.coercedArrayLayerCount !== null) {
-            coercedDesc.arrayLayerCount = compat.coercedArrayLayerCount;
+          if (is3D) {
+            coercedDesc.baseArrayLayer = 0;
+            delete coercedDesc.arrayLayerCount;
+          } else {
+            if (compat.coercedBaseArrayLayer !== null) {
+              coercedDesc.baseArrayLayer = compat.coercedBaseArrayLayer;
+            }
+            if (compat.coercedArrayLayerCount !== null) {
+              coercedDesc.arrayLayerCount = compat.coercedArrayLayerCount;
+            }
           }
         } else {
           coercedDesc = this._scratchCoercedViewDesc;
-          coercedDesc.dimension = compat.coercedDimension || '2d';
-          coercedDesc.baseArrayLayer =
-            compat.coercedBaseArrayLayer !== null ? compat.coercedBaseArrayLayer : 0;
-          coercedDesc.arrayLayerCount =
-            compat.coercedArrayLayerCount !== null ? compat.coercedArrayLayerCount : undefined;
+          coercedDesc.dimension = effDim;
+          coercedDesc.baseArrayLayer = is3D
+            ? 0
+            : compat.coercedBaseArrayLayer !== null
+              ? compat.coercedBaseArrayLayer
+              : 0;
+          coercedDesc.arrayLayerCount = is3D
+            ? undefined
+            : compat.coercedArrayLayerCount !== null
+              ? compat.coercedArrayLayerCount
+              : undefined;
         }
         try {
           const view = texObj.createView(coercedDesc);
@@ -644,6 +839,9 @@
 
       if (texObj && typeof texObj.createView === 'function') {
         try {
+          if (forcedAspect !== null) {
+            return texObj.createView({ ...(viewDesc || {}), aspect: forcedAspect });
+          }
           return viewDesc ? texObj.createView(viewDesc) : texObj.createView();
         } catch (_err) {
           const cache = this._getDummyViewCacheForDevice(device);
@@ -679,7 +877,54 @@
         viewDimUnfixableKinds: kinds,
         overLimitDrawSkips: this._overLimitDrawSkips,
         overLimitDispatchSkips: this._overLimitDispatchSkips,
+        indirectValidationSkips: this._indirectValidationSkips,
+        bindGroupValidationSkips: this._bindGroupValidationSkips,
       };
+    }
+
+    _validateIndirectForPass(processor, kind, opName, bufferId, offset, isRender) {
+      const buffer = processor.buffers.get(bufferId);
+      if (!buffer) {
+        this._indirectValidationSkips += 1;
+        if (isRender) {
+          processor._skippedDrawCount += 1;
+          if (processor._diagnosticsTracker && processor._presentState) {
+            processor._diagnosticsTracker.recordDraw(processor._presentState.activePipelineId, true, 0);
+          }
+        }
+        processor._recordOpValidationError(opName, `indirect buffer ${bufferId} not found`);
+        return null;
+      }
+      const bufMeta = processor._bufferMeta ? processor._bufferMeta.get(bufferId) || null : null;
+      const check = validateIndirectBufferCommand(
+        kind,
+        buffer,
+        offset,
+        bufMeta,
+        this._scratchIndirectCheck
+      );
+      if (!check.valid) {
+        this._indirectValidationSkips += 1;
+        if (isRender) {
+          processor._skippedDrawCount += 1;
+          if (processor._diagnosticsTracker && processor._presentState) {
+            processor._diagnosticsTracker.recordDraw(processor._presentState.activePipelineId, true, 0);
+          }
+        }
+        let detail;
+        if (check.reason === 'missing-or-destroyed') {
+          detail = `indirect buffer ${bufferId} is destroyed`;
+        } else if (check.reason === 'missing-indirect-usage') {
+          detail = `indirect buffer ${bufferId} lacks GPUBufferUsage.INDIRECT (usage=0x${(check.usage >>> 0).toString(16)})`;
+        } else if (check.reason === 'unaligned-or-invalid-offset') {
+          detail = `indirect buffer ${bufferId} offset ${offset} is not a 4-byte-aligned non-negative integer`;
+        } else {
+          detail = `indirect buffer ${bufferId} range [${offset}, ${offset + check.requiredBytes}) exceeds buffer size ${check.bufferSize}`;
+        }
+        processor._recordOpValidationError(opName, detail);
+        return null;
+      }
+      return buffer;
     }
 
     acquirePassCommand(processor, type) {
@@ -1389,6 +1634,30 @@
         case OPCODES.CREATE_COMPUTE_PIPELINE2: {
           if (payloadBytes >= 4) {
             const id = view.getUint32(payloadOffset, true);
+            if (payloadBytes >= 12) {
+              const csShaderId = view.getUint32(payloadOffset + 4, true);
+              const layoutId = view.getUint32(payloadOffset + 8, true);
+              if (layoutId !== 0) {
+                const plMeta = processor._v2PipelineLayouts.get(layoutId) || null;
+                if (plMeta && Array.isArray(plMeta.groupLayoutIds)) {
+                  const resolvedBgls = plMeta.groupLayoutIds.map((bglId) => {
+                    if (bglId === 0 || !renderStateExt) return null;
+                    const rec = renderStateExt.bindGroupLayouts.get(bglId);
+                    return rec ? rec.layout : null;
+                  });
+                  processor._computePipelineBindGroupLayouts.set(id, resolvedBgls);
+                }
+              } else {
+                processor._computePipelineBindGroupLayouts.delete(id);
+              }
+              if (processor._computePipelineMeta) {
+                processor._computePipelineMeta.set(id, {
+                  csShaderId,
+                  layoutId,
+                  isV2: true,
+                });
+              }
+            }
             processor._invalidateBindGroupReuseFor(`pipe:${id}`, null);
           }
           break;
@@ -1767,6 +2036,7 @@
       ps.group0Entry = null;
       ps.activeComputePipelineId = null;
       ps.specializedActiveKey = null;
+      ps.overLimitGroupsMask = 0;
       if (processor._boundBindGroups.size > 0) {
         for (const entry of processor._boundBindGroups.values()) {
           if (entry) {
@@ -1833,8 +2103,20 @@
       entry.entries = bgMeta ? bgMeta.entries : null;
       entry.desc = bindGroup && bindGroup.desc ? bindGroup.desc : null;
       processor._boundBindGroups.set(groupIndex, entry);
-      if (groupIndex === 0 && processor._presentState) {
-        processor._presentState.group0Entry = entry;
+      if (processor._presentState) {
+        if (groupIndex === 0) {
+          processor._presentState.group0Entry = entry;
+        }
+        if (Number.isInteger(groupIndex) && groupIndex >= 0 && groupIndex < 31) {
+          const bit = 1 << groupIndex;
+          if (entry.overLimits === true && !entry.bindGroup) {
+            processor._presentState.overLimitGroupsMask =
+              (processor._presentState.overLimitGroupsMask | bit) >>> 0;
+          } else {
+            processor._presentState.overLimitGroupsMask =
+              (processor._presentState.overLimitGroupsMask & ~bit) >>> 0;
+          }
+        }
       }
     }
 
@@ -1993,7 +2275,10 @@
       }
       const group0Entry =
         ps.group0Entry !== undefined ? ps.group0Entry : processor._boundBindGroups.get(0);
-      if (group0Entry && group0Entry.overLimits === true && !group0Entry.bindGroup) {
+      if (
+        (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) ||
+        (group0Entry && group0Entry.overLimits === true && !group0Entry.bindGroup)
+      ) {
         this._overLimitDrawSkips += 1;
         processor._skippedDrawCount += 1;
         if (processor._diagnosticsTracker) {
@@ -2293,6 +2578,24 @@
             break;
           }
           case 'setBindGroup': {
+            const bgCheck = validateBindGroupSlotAndOffsets(
+              cmd.groupIndex,
+              cmd.dynamicOffsets,
+              processor.device,
+              this._scratchBindGroupCheck
+            );
+            if (!bgCheck.valid) {
+              this._bindGroupValidationSkips += 1;
+              processor._recordOpValidationError(
+                'SetBindGroup',
+                bgCheck.reason === 'group-index-exceeds-limit'
+                  ? `@group(${cmd.groupIndex}) exceeds device limit maxBindGroups=${bgCheck.maxBindGroups}`
+                  : bgCheck.reason === 'invalid-dynamic-offset'
+                    ? `invalid dynamic offset at index ${bgCheck.badOffsetIndex} for @group(${cmd.groupIndex})`
+                    : `invalid group index ${cmd.groupIndex}`
+              );
+              break;
+            }
             const bindGroup = processor.bindGroups.get(cmd.bindGroupId) || cmd.bindGroup || null;
             const bgMeta = processor._bindGroupMeta.get(cmd.bindGroupId) || null;
             const isOverLimitBg = Boolean(
@@ -2421,7 +2724,10 @@
             }
             const computeG0 =
               ps.group0Entry !== undefined ? ps.group0Entry : processor._boundBindGroups.get(0);
-            if (computeG0 && computeG0.overLimits === true && !computeG0.bindGroup) {
+            if (
+              (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) ||
+              (computeG0 && computeG0.overLimits === true && !computeG0.bindGroup)
+            ) {
               this._overLimitDispatchSkips += 1;
               break;
             }
@@ -2438,20 +2744,21 @@
           case 'drawIndexedIndirect': {
             const indexed = cmd.type === 'drawIndexedIndirect';
             const opName = indexed ? 'DrawIndexedIndirect' : 'DrawIndirect';
-            const buffer = processor.buffers.get(cmd.bufferId);
+            const buffer = this._validateIndirectForPass(
+              processor,
+              cmd.type,
+              opName,
+              cmd.bufferId,
+              cmd.offset,
+              true
+            );
             if (!buffer) {
-              processor._recordOpValidationError(opName, `indirect buffer ${cmd.bufferId} not found`);
               break;
             }
             processor._executePresentRenderDraw(opName, cmd, indexed, buffer);
             break;
           }
           case 'dispatchIndirect': {
-            const buffer = processor.buffers.get(cmd.bufferId);
-            if (!buffer) {
-              processor._recordOpValidationError('DispatchIndirect', `indirect buffer ${cmd.bufferId} not found`);
-              break;
-            }
             const activeComputeId = ps.activeComputePipelineId;
             if (activeComputeId !== null && !processor.computePipelines.get(activeComputeId)) {
               if (processor.isAsyncPipelinePending(activeComputeId)) {
@@ -2466,8 +2773,22 @@
             }
             const computeIndG0 =
               ps.group0Entry !== undefined ? ps.group0Entry : processor._boundBindGroups.get(0);
-            if (computeIndG0 && computeIndG0.overLimits === true && !computeIndG0.bindGroup) {
+            if (
+              (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) ||
+              (computeIndG0 && computeIndG0.overLimits === true && !computeIndG0.bindGroup)
+            ) {
               this._overLimitDispatchSkips += 1;
+              break;
+            }
+            const buffer = this._validateIndirectForPass(
+              processor,
+              'dispatchIndirect',
+              'DispatchIndirect',
+              cmd.bufferId,
+              cmd.offset,
+              false
+            );
+            if (!buffer) {
               break;
             }
             const pass = processor._ensurePresentComputePass();
@@ -3415,6 +3736,18 @@
               inOffscreenRenderPass = false;
               const pass = processor._ensurePresentComputePass(cmd.pipelineId);
               ps.activeComputePipelineId = cmd.pipelineId;
+              if (renderStateExt && typeof renderStateExt._onPassPipelineLayoutChange === 'function') {
+                const cMeta = renderStateExt.computePipelineMeta
+                  ? renderStateExt.computePipelineMeta.get(cmd.pipelineId) || null
+                  : null;
+                const cLayoutId =
+                  cMeta && !cMeta.autoLayoutRemap && cMeta.layoutId ? cMeta.layoutId : 0;
+                renderStateExt._onPassPipelineLayoutChange(
+                  pass,
+                  cLayoutId > 0 ? cLayoutId : -(cmd.pipelineId || 1),
+                  'compute'
+                );
+              }
               const pipeline = processor.computePipelines.get(cmd.pipelineId);
               if (pipeline) {
                 try {
@@ -3430,6 +3763,15 @@
               inOffscreenRenderPass = false;
               const activeComputeId = ps.activeComputePipelineId;
               if (activeComputeId !== null && processor.computePipelines.get(activeComputeId)) {
+                const computeG0 =
+                  ps.group0Entry !== undefined ? ps.group0Entry : processor._boundBindGroups.get(0);
+                if (
+                  (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) ||
+                  (computeG0 && computeG0.overLimits === true && !computeG0.bindGroup)
+                ) {
+                  this._overLimitDispatchSkips += 1;
+                  continue;
+                }
                 const pass = processor._ensurePresentComputePass();
                 try {
                   pass.dispatchWorkgroups(cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
@@ -3443,9 +3785,28 @@
 
             if (cmd.type === 'dispatchIndirect') {
               inOffscreenRenderPass = false;
-              const buf = processor.buffers.get(cmd.bufferId);
               const activeComputeId = ps.activeComputePipelineId;
-              if (buf && activeComputeId !== null && processor.computePipelines.get(activeComputeId)) {
+              if (activeComputeId !== null && processor.computePipelines.get(activeComputeId)) {
+                const computeIndG0 =
+                  ps.group0Entry !== undefined ? ps.group0Entry : processor._boundBindGroups.get(0);
+                if (
+                  (ps.overLimitGroupsMask && ps.overLimitGroupsMask !== 0) ||
+                  (computeIndG0 && computeIndG0.overLimits === true && !computeIndG0.bindGroup)
+                ) {
+                  this._overLimitDispatchSkips += 1;
+                  continue;
+                }
+                const buf = this._validateIndirectForPass(
+                  processor,
+                  'dispatchIndirect',
+                  'DispatchIndirect',
+                  cmd.bufferId,
+                  cmd.offset,
+                  false
+                );
+                if (!buf) {
+                  continue;
+                }
                 const pass = processor._ensurePresentComputePass();
                 try {
                   pass.dispatchWorkgroupsIndirect(buf, cmd.offset);
@@ -3458,13 +3819,38 @@
             }
 
             if (cmd.type === 'setBindGroup') {
+              const bgCheck = validateBindGroupSlotAndOffsets(
+                cmd.groupIndex,
+                cmd.dynamicOffsets,
+                processor.device,
+                this._scratchBindGroupCheck
+              );
+              if (!bgCheck.valid) {
+                this._bindGroupValidationSkips += 1;
+                processor._recordOpValidationError(
+                  'SetBindGroup',
+                  bgCheck.reason === 'group-index-exceeds-limit'
+                    ? `@group(${cmd.groupIndex}) exceeds device limit maxBindGroups=${bgCheck.maxBindGroups}`
+                    : bgCheck.reason === 'invalid-dynamic-offset'
+                      ? `invalid dynamic offset at index ${bgCheck.badOffsetIndex} for @group(${cmd.groupIndex})`
+                      : `invalid group index ${cmd.groupIndex}`
+                );
+                continue;
+              }
               if (inOffscreenRenderPass && ps.activePassKind === 'render' && ps.activePass) {
                 const bg = processor.bindGroups.get(cmd.bindGroupId) || cmd.bindGroup || null;
                 const bgMeta = processor._bindGroupMeta.get(cmd.bindGroupId) || null;
+                const isOverLimitBg = Boolean(
+                  (bgMeta && bgMeta.overLimits === true) || (bg && bg.overLimits === true)
+                );
+                if (isOverLimitBg && !bg) {
+                  processor._bindPresentBindGroup(cmd.groupIndex, cmd.bindGroupId, null, bgMeta);
+                  continue;
+                }
                 if (bg || bgMeta) {
                   processor._bindPresentBindGroup(cmd.groupIndex, cmd.bindGroupId, bg || null, bgMeta);
                 }
-                if (bg) {
+                if (bg && !isOverLimitBg) {
                   try {
                     processor._passSetBindGroup(ps.activePass, cmd.groupIndex, bg, cmd.dynamicOffsets);
                   } catch (err) {
@@ -3476,7 +3862,18 @@
                 processor._bindGroupKinds.get(cmd.bindGroupId) === 'compute'
               ) {
                 const bg = processor.bindGroups.get(cmd.bindGroupId) || cmd.bindGroup || null;
-                if (bg) {
+                const bgMeta = processor._bindGroupMeta.get(cmd.bindGroupId) || null;
+                const isOverLimitBg = Boolean(
+                  (bgMeta && bgMeta.overLimits === true) || (bg && bg.overLimits === true)
+                );
+                if (isOverLimitBg && !bg) {
+                  processor._bindPresentBindGroup(cmd.groupIndex, cmd.bindGroupId, null, bgMeta);
+                  continue;
+                }
+                if (bg || bgMeta) {
+                  processor._bindPresentBindGroup(cmd.groupIndex, cmd.bindGroupId, bg || null, bgMeta);
+                }
+                if (bg && !isOverLimitBg) {
                   try {
                     processor._passSetBindGroup(
                       processor._ensurePresentComputePass(),
@@ -3498,6 +3895,21 @@
                   ps.activePipelineId = cmd.pipelineId;
                   ps.activePipelineMeta = processor._pipelineMeta.get(cmd.pipelineId) || null;
                   ps.specializedActiveKey = null;
+                  if (renderStateExt && typeof renderStateExt._onPassPipelineLayoutChange === 'function') {
+                    const isAutoRender = Boolean(
+                      renderStateExt.renderPipelineAutoLayoutMeta &&
+                        renderStateExt.renderPipelineAutoLayoutMeta.has(cmd.pipelineId)
+                    );
+                    const rLayoutId =
+                      !isAutoRender && ps.activePipelineMeta && ps.activePipelineMeta.layoutId
+                        ? ps.activePipelineMeta.layoutId
+                        : 0;
+                    renderStateExt._onPassPipelineLayoutChange(
+                      ps.activePass,
+                      rLayoutId > 0 ? rLayoutId : -(cmd.pipelineId || 1),
+                      'render'
+                    );
+                  }
                   const pipeline = processor.pipelines.get(cmd.pipelineId) || cmd.pipeline || null;
                   if (pipeline) {
                     try {
@@ -3597,7 +4009,14 @@
                 case 'drawIndexedIndirect': {
                   const indexed = cmd.type === 'drawIndexedIndirect';
                   const opName = indexed ? 'DrawIndexedIndirect' : 'DrawIndirect';
-                  const buffer = processor.buffers.get(cmd.bufferId);
+                  const buffer = this._validateIndirectForPass(
+                    processor,
+                    cmd.type,
+                    opName,
+                    cmd.bufferId,
+                    cmd.offset,
+                    true
+                  );
                   if (buffer) {
                     processor._executePresentRenderDraw(opName, cmd, indexed, buffer);
                   }
@@ -3612,11 +4031,20 @@
                         processor._invalidateActivePassBindGroup(meta.groupIndex);
                         const bg = cmd.bindGroup || processor.bindGroups.get(meta.bindGroupId) || null;
                         const bgMeta = processor._bindGroupMeta.get(meta.bindGroupId) || null;
+                        const extBgDesc =
+                          renderStateExt && renderStateExt.bindGroupDescriptors
+                            ? renderStateExt.bindGroupDescriptors.get(meta.bindGroupId) || null
+                            : null;
+                        const isOverLimitBg = Boolean(
+                          !bg &&
+                            ((bgMeta && bgMeta.overLimits === true) ||
+                              (extBgDesc && extBgDesc.overLimits === true))
+                        );
                         processor._bindPresentBindGroup(
                           meta.groupIndex,
                           meta.bindGroupId,
-                          bg || SENTINEL_BOUND_BIND_GROUP,
-                          bgMeta
+                          isOverLimitBg ? null : bg || SENTINEL_BOUND_BIND_GROUP,
+                          isOverLimitBg ? bgMeta || { overLimits: true } : bgMeta
                         );
                       }
                     } catch (err) {
@@ -3635,6 +4063,26 @@
               const meta = cmd._wgpuMeta || null;
               try {
                 cmd.run(passControl);
+                if (meta && meta.kind === 'setBindGroup2' && ps.activePass) {
+                  processor._invalidateActivePassBindGroup(meta.groupIndex);
+                  const bg = cmd.bindGroup || processor.bindGroups.get(meta.bindGroupId) || null;
+                  const bgMeta = processor._bindGroupMeta.get(meta.bindGroupId) || null;
+                  const extBgDesc =
+                    renderStateExt && renderStateExt.bindGroupDescriptors
+                      ? renderStateExt.bindGroupDescriptors.get(meta.bindGroupId) || null
+                      : null;
+                  const isOverLimitBg = Boolean(
+                    !bg &&
+                      ((bgMeta && bgMeta.overLimits === true) ||
+                        (extBgDesc && extBgDesc.overLimits === true))
+                  );
+                  processor._bindPresentBindGroup(
+                    meta.groupIndex,
+                    meta.bindGroupId,
+                    isOverLimitBg ? null : bg || SENTINEL_BOUND_BIND_GROUP,
+                    isOverLimitBg ? bgMeta || { overLimits: true } : bgMeta
+                  );
+                }
               } catch (err) {
                 processor._recordOpValidationError(
                   meta && meta.kind ? meta.kind : 'RenderStatePassCommand',
@@ -4467,6 +4915,13 @@
     createInitialPresentState,
     scanCommandViewPresents,
     resolveCommandInputSlice,
+    BUFFER_USAGE_INDIRECT,
+    INDIRECT_DRAW_BYTES,
+    INDIRECT_DRAW_INDEXED_BYTES,
+    INDIRECT_DISPATCH_BYTES,
+    DEFAULT_MAX_BIND_GROUPS,
+    validateIndirectBufferCommand,
+    validateBindGroupSlotAndOffsets,
   };
 
   if (root && typeof root === 'object') {

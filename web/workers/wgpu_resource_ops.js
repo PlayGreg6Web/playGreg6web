@@ -553,9 +553,32 @@
     return `${fmt}|${dim}|${effAspect}|${effBaseMip}|${effMipCount}|${effBaseLayer}|${effLayerCount}|${effUsage}`;
   }
 
+  const COMBINED_DEPTH_STENCIL_ASPECT_FORMATS = Object.freeze({
+    'depth24plus-stencil8': Object.freeze({
+      'depth-only': 'depth24plus',
+      'stencil-only': 'stencil8',
+    }),
+    'depth32float-stencil8': Object.freeze({
+      'depth-only': 'depth32float',
+      'stencil-only': 'stencil8',
+    }),
+  });
+
+  function isNeverStorageFormat(format) {
+    if (typeof format !== 'string' || format.length === 0) {
+      return false;
+    }
+    return (
+      format.endsWith('-srgb') ||
+      DEFAULT_CLEAR_TEXTURE_DEPTH_STENCIL_FORMATS.has(format) ||
+      (DEFAULT_TEXTURE_BLOCK_FORMAT_BYTES[format] || 0) > 0
+    );
+  }
+
   /**
-   * Normalize a WebGPU texture descriptor (1D->2D promotion, COPY_SRC guarantee, and sRGB
-   * STORAGE_BINDING sanitization) without requiring a WgpuCommandProcessor instance.
+   * Normalize a WebGPU texture descriptor (1D->2D promotion, COPY_SRC guarantee, 3D sampleCount
+   * sanitization, and non-storage format STORAGE_BINDING sanitization) without requiring a
+   * WgpuCommandProcessor instance.
    */
   function normalizeTextureDescriptorStandalone(descriptor, opts = null) {
     if (!descriptor || typeof descriptor !== 'object') {
@@ -564,14 +587,17 @@
     const promote1DTo2D = !opts || opts.promote1DTo2D !== false;
     const rawDimension = descriptor.dimension || '2d';
     const is1D = rawDimension === '1d';
+    const is3D = rawDimension === '3d';
+    const clamp3DSampleCount =
+      is3D && typeof descriptor.sampleCount === 'number' && descriptor.sampleCount > 1;
     const rawUsage = typeof descriptor.usage === 'number' ? descriptor.usage >>> 0 : 0;
     const ensureCopySrc = (rawUsage & TEXTURE_USAGE.COPY_SRC) === 0;
     const hasStorageBinding = (rawUsage & TEXTURE_USAGE.STORAGE_BINDING) !== 0;
     const rawFormat = typeof descriptor.format === 'string' ? descriptor.format : '';
-    const stripStorageForSrgbFormat = hasStorageBinding && rawFormat.endsWith('-srgb');
+    const stripStorageForFormat = hasStorageBinding && isNeverStorageFormat(rawFormat);
     const rawViewFormats = Array.isArray(descriptor.viewFormats) ? descriptor.viewFormats : null;
     let hasIncompatibleSrgbViewFormat = false;
-    if (hasStorageBinding && !stripStorageForSrgbFormat && rawViewFormats !== null) {
+    if (hasStorageBinding && !stripStorageForFormat && rawViewFormats !== null) {
       for (let i = 0; i < rawViewFormats.length; i += 1) {
         const vf = rawViewFormats[i];
         if (typeof vf === 'string' && vf.endsWith('-srgb')) {
@@ -580,7 +606,13 @@
         }
       }
     }
-    if (!is1D && !ensureCopySrc && !stripStorageForSrgbFormat && !hasIncompatibleSrgbViewFormat) {
+    if (
+      !is1D &&
+      !clamp3DSampleCount &&
+      !ensureCopySrc &&
+      !stripStorageForFormat &&
+      !hasIncompatibleSrgbViewFormat
+    ) {
       return { descriptor, promoted1DTo2D: false };
     }
     const out = { ...descriptor };
@@ -601,8 +633,10 @@
       }
       out.size = { width, height: 1, depthOrArrayLayers: 1 };
       out.mipLevelCount = 1;
+    } else if (clamp3DSampleCount) {
+      out.sampleCount = 1;
     }
-    if (stripStorageForSrgbFormat) {
+    if (stripStorageForFormat) {
       let sanitizedUsage = rawUsage & ~TEXTURE_USAGE.STORAGE_BINDING;
       if (sanitizedUsage === 0) {
         sanitizedUsage = TEXTURE_USAGE.TEXTURE_BINDING;
@@ -632,7 +666,7 @@
 
   /**
    * Pure validation helper for CopyTexture (opcode 62) geometry, format compatibility,
-   * block alignment, and whole-only depth/stencil/MSAA rules.
+   * block alignment, self-copy subresource overlap, and whole-only depth/stencil/MSAA rules.
    */
   function validateCopyTextureRegion(dstInfo, srcInfo, params) {
     if (params && typeof params.reserved === 'number' && ((params.reserved >>> 0) & COPY_TEXTURE_FLAG_TRANSCODE) !== 0) {
@@ -649,6 +683,15 @@
       return {
         status: 'missing',
         error: `CopyTexture: unknown texture ${!dstInfo ? params.dstId : params.srcId}`,
+      };
+    }
+    if (
+      (srcInfo.texture && srcInfo.texture.destroyed === true) ||
+      (dstInfo.texture && dstInfo.texture.destroyed === true)
+    ) {
+      return {
+        status: 'missing',
+        error: `CopyTexture: destroyed texture ${srcInfo.texture && srcInfo.texture.destroyed === true ? params.srcId : params.dstId}`,
       };
     }
     if (
@@ -699,7 +742,7 @@
     const bw = isCompressed ? 4 : 1;
     const bh = isCompressed ? 4 : 1;
     const is3D = dstInfo.dimension === '3d';
-    const mipDim = (v, m) => Math.max(1, v >>> m);
+    const mipDim = (v, m) => (m >= 32 ? 1 : Math.max(1, v >>> m));
     const roundUpBlock = (v, b) => (b <= 1 ? v : Math.ceil(v / b) * b);
     const sw = roundUpBlock(mipDim(srcInfo.width, params.srcMip), bw);
     const sh = roundUpBlock(mipDim(srcInfo.height, params.srcMip), bh);
@@ -722,6 +765,21 @@
       (bh > 1 && (params.srcY % bh !== 0 || params.dstY % bh !== 0 || params.height % bh !== 0))
     ) {
       return { status: 'invalid', error: 'CopyTexture: compressed region is not block aligned' };
+    }
+    const sameTexture =
+      (srcInfo.texture !== undefined && srcInfo.texture !== null && srcInfo.texture === dstInfo.texture) ||
+      (params.srcId !== undefined && params.dstId !== undefined && params.srcId === params.dstId);
+    if (sameTexture && params.srcMip === params.dstMip) {
+      const layersOverlap =
+        is3D ||
+        (params.srcZ < params.dstZ + params.depthOrArrayLayers &&
+          params.dstZ < params.srcZ + params.depthOrArrayLayers);
+      if (layersOverlap) {
+        return {
+          status: 'invalid',
+          error: 'CopyTexture: overlapping same-texture subresource copy is forbidden by WebGPU',
+        };
+      }
     }
     const wholeOnly =
       DEFAULT_CLEAR_TEXTURE_DEPTH_STENCIL_FORMATS.has(dstInfo.format) || dstInfo.sampleCount > 1;
@@ -1151,8 +1209,8 @@
         aspect,
       };
       const copySize = {
-        width,
-        height,
+        width: isBlock ? blocksX * bw : width,
+        height: isBlock ? blocksY * bh : height,
         depthOrArrayLayers,
       };
       processor._passCommands.push({
@@ -1162,7 +1220,15 @@
           if (pc && typeof pc.endPass === 'function') {
             pc.endPass();
           }
-          if (pc && pc.encoder && typeof pc.encoder.copyBufferToTexture === 'function') {
+          if (
+            texture &&
+            texture.destroyed !== true &&
+            stagingBuffer &&
+            stagingBuffer.destroyed !== true &&
+            pc &&
+            pc.encoder &&
+            typeof pc.encoder.copyBufferToTexture === 'function'
+          ) {
             pc.encoder.copyBufferToTexture(copySrc, copyDst, copySize);
           }
         },
@@ -1381,7 +1447,7 @@
       }
     }
 
-    _pruneBindGroupMetaForResource(processor, depKey, destroyedObj) {
+    _pruneBindGroupMetaForResource(processor, depKey, destroyedObj, destroyedObjAlt = null) {
       if (!this._bindGroupMetaRefs || !processor || !processor._bindGroupMeta || !depKey) {
         return 0;
       }
@@ -1395,19 +1461,36 @@
       }
       const snapshotIds = Array.from(bgIds);
       refMap.delete(depKey);
+      const isSet = destroyedObj instanceof Set;
+      const hasAnyTarget = Boolean(destroyedObj || destroyedObjAlt);
       let pruned = 0;
       for (let i = 0; i < snapshotIds.length; i += 1) {
         const bgId = snapshotIds[i];
         const meta = processor._bindGroupMeta.get(bgId);
         if (meta && Array.isArray(meta.entries) && meta.entries.length > 0) {
-          if (destroyedObj) {
+          if (hasAnyTarget) {
             const kept = [];
             let droppedAny = false;
             for (let j = 0; j < meta.entries.length; j += 1) {
               const entry = meta.entries[j];
               const res = entry && entry.resource;
-              const matches =
-                res === destroyedObj || (res && typeof res === 'object' && res.buffer === destroyedObj);
+              let matches = false;
+              if (res && typeof res === 'object') {
+                if (isSet) {
+                  matches =
+                    destroyedObj.has(res) ||
+                    (res.buffer !== undefined && res.buffer !== null && destroyedObj.has(res.buffer)) ||
+                    (destroyedObjAlt !== null &&
+                      (res === destroyedObjAlt || res.buffer === destroyedObjAlt));
+                } else {
+                  matches =
+                    (destroyedObj !== null &&
+                      destroyedObj !== undefined &&
+                      (res === destroyedObj || res.buffer === destroyedObj)) ||
+                    (destroyedObjAlt !== null &&
+                      (res === destroyedObjAlt || res.buffer === destroyedObjAlt));
+                }
+              }
               if (matches) {
                 droppedAny = true;
               } else {
@@ -1428,6 +1511,70 @@
         }
       }
       return pruned;
+    }
+
+    _invalidateCachedViewsForTexture(processor, texture) {
+      if (!processor || !texture || !processor._textureViewCache) {
+        return null;
+      }
+      const perTex = processor._textureViewCache.get(texture);
+      processor._textureViewCache.delete(texture);
+      if (!perTex || perTex.size === 0) {
+        return null;
+      }
+      const hasBgDeps = Boolean(processor._bindGroupDeps && processor._bindGroupDeps.size > 0);
+      let viewSet = null;
+      for (const cachedView of perTex.values()) {
+        if (!cachedView || typeof cachedView !== 'object') {
+          continue;
+        }
+        if (hasBgDeps) {
+          processor._invalidateBindGroupReuseFor(null, cachedView);
+        } else if (processor._gpuObjectIds) {
+          processor._gpuObjectIds.delete(cachedView);
+        }
+        if (viewSet === null) {
+          viewSet = new Set();
+        }
+        viewSet.add(cachedView);
+      }
+      perTex.clear();
+      return viewSet;
+    }
+
+    _cleanupOptionalTwinMap(processor, twinMap, id) {
+      if (!twinMap || typeof twinMap.get !== 'function' || typeof twinMap.delete !== 'function') {
+        return;
+      }
+      const twin = twinMap.get(id);
+      if (twin === undefined) {
+        return;
+      }
+      twinMap.delete(id);
+      const twinTex = twin && typeof twin === 'object' && twin.texture ? twin.texture : twin;
+      if (twinTex && typeof twinTex === 'object') {
+        this._invalidateCachedViewsForTexture(processor, twinTex);
+        if (processor._bindGroupDeps && processor._bindGroupDeps.size > 0) {
+          processor._invalidateBindGroupReuseFor(null, twinTex);
+        }
+        if (typeof twinTex.destroy === 'function') {
+          processor._retireOrDestroyGpuResource(twinTex, 0);
+        }
+      }
+    }
+
+    _cleanupOptionalTextureTwins(processor, id) {
+      if (!processor) {
+        return;
+      }
+      if (processor._depthTwins) this._cleanupOptionalTwinMap(processor, processor._depthTwins, id);
+      if (processor.depthTwins && processor.depthTwins !== processor._depthTwins) {
+        this._cleanupOptionalTwinMap(processor, processor.depthTwins, id);
+      }
+      if (processor._norm16Twins) this._cleanupOptionalTwinMap(processor, processor._norm16Twins, id);
+      if (processor.norm16Twins && processor.norm16Twins !== processor._norm16Twins) {
+        this._cleanupOptionalTwinMap(processor, processor.norm16Twins, id);
+      }
     }
 
     _dropShadowBufferIfNotReplaying(processor, id) {
@@ -2930,18 +3077,25 @@
       const existing = processor.textures.get(id);
       const existingView = processor.textureViews.get(id) || null;
       let destroyedAny = false;
+      let cachedViewSet = null;
       if (existing) {
         destroyedAny = true;
-        if (processor._textureViewCache) {
-          processor._textureViewCache.delete(existing);
-        }
+        cachedViewSet = this._invalidateCachedViewsForTexture(processor, existing);
         if (this._queuedCopyTextures.size > 0) {
           this._queuedCopyTextures.delete(existing);
         }
         if (processor._bindGroupDeps && processor._bindGroupDeps.size > 0) {
           processor._invalidateBindGroupReuseFor(`tex:${id}`, existing);
         }
-        this._pruneBindGroupMetaForResource(processor, `tex:${id}`, existing);
+        if (cachedViewSet !== null) {
+          cachedViewSet.add(existing);
+          if (existingView) {
+            cachedViewSet.add(existingView);
+          }
+          this._pruneBindGroupMetaForResource(processor, `tex:${id}`, cachedViewSet);
+        } else {
+          this._pruneBindGroupMetaForResource(processor, `tex:${id}`, existing, existingView);
+        }
         const meta = processor._textureMeta.get(id);
         const byteSize =
           meta && typeof meta.byteSize === 'number' && meta.byteSize > 0 ? meta.byteSize : 0;
@@ -2974,14 +3128,44 @@
         if (processor._textureObjMeta) {
           processor._textureObjMeta.delete(existing);
         }
+      } else {
+        if (processor._bindGroupDeps && processor._bindGroupDeps.size > 0) {
+          processor._invalidateBindGroupReuseFor(`tex:${id}`, null);
+        }
+        if (processor._textureMeta && processor._textureMeta.has(id)) {
+          const orphanMeta = processor._textureMeta.get(id);
+          if (orphanMeta && typeof orphanMeta.byteSize === 'number' && orphanMeta.byteSize > 0) {
+            processor._liveTextureBytes = Math.max(0, processor._liveTextureBytes - orphanMeta.byteSize);
+          }
+          if (orphanMeta && orphanMeta.texture && processor._textureObjMeta) {
+            processor._textureObjMeta.delete(orphanMeta.texture);
+          }
+          processor._textureMeta.delete(id);
+        }
       }
       if (existingView) {
         if (processor._bindGroupDeps && processor._bindGroupDeps.size > 0) {
           processor._invalidateBindGroupReuseFor(`texv:${id}`, existingView);
         }
-        this._pruneBindGroupMetaForResource(processor, `texv:${id}`, existingView);
+        if (cachedViewSet !== null) {
+          this._pruneBindGroupMetaForResource(processor, `texv:${id}`, cachedViewSet);
+        } else {
+          this._pruneBindGroupMetaForResource(processor, `texv:${id}`, existingView, existing || null);
+        }
+        if (!existing && processor.resourceRegistry && typeof processor.resourceRegistry.retire === 'function') {
+          processor.resourceRegistry.retire('textureView', id);
+        }
+      } else if (processor._bindGroupDeps && processor._bindGroupDeps.size > 0) {
+        processor._invalidateBindGroupReuseFor(`texv:${id}`, null);
       }
       processor.textureViews.delete(id);
+      if (
+        processor._textureClearTracker &&
+        typeof processor._textureClearTracker.deleteTexture === 'function'
+      ) {
+        processor._textureClearTracker.deleteTexture(id);
+      }
+      this._cleanupOptionalTextureTwins(processor, id);
       if (destroyedAny) {
         this.maybeReclaimStallTimeVram(processor);
       }
@@ -4815,14 +4999,17 @@
       }
       const rawDimension = descriptor.dimension || '2d';
       const is1D = rawDimension === '1d';
+      const is3D = rawDimension === '3d';
+      const clamp3DSampleCount =
+        is3D && typeof descriptor.sampleCount === 'number' && descriptor.sampleCount > 1;
       const rawUsage = typeof descriptor.usage === 'number' ? descriptor.usage >>> 0 : 0;
       const ensureCopySrc = (rawUsage & TEXTURE_USAGE.COPY_SRC) === 0;
       const hasStorageBinding = (rawUsage & TEXTURE_USAGE.STORAGE_BINDING) !== 0;
       const rawFormat = typeof descriptor.format === 'string' ? descriptor.format : '';
-      const stripStorageForSrgbFormat = hasStorageBinding && rawFormat.endsWith('-srgb');
+      const stripStorageForFormat = hasStorageBinding && isNeverStorageFormat(rawFormat);
       const rawViewFormats = Array.isArray(descriptor.viewFormats) ? descriptor.viewFormats : null;
       let hasIncompatibleSrgbViewFormat = false;
-      if (hasStorageBinding && !stripStorageForSrgbFormat && rawViewFormats !== null) {
+      if (hasStorageBinding && !stripStorageForFormat && rawViewFormats !== null) {
         for (let i = 0; i < rawViewFormats.length; i += 1) {
           const vf = rawViewFormats[i];
           if (typeof vf === 'string' && vf.endsWith('-srgb')) {
@@ -4831,7 +5018,13 @@
           }
         }
       }
-      if (!is1D && !ensureCopySrc && !stripStorageForSrgbFormat && !hasIncompatibleSrgbViewFormat) {
+      if (
+        !is1D &&
+        !clamp3DSampleCount &&
+        !ensureCopySrc &&
+        !stripStorageForFormat &&
+        !hasIncompatibleSrgbViewFormat
+      ) {
         return descriptor;
       }
       const out = { ...descriptor };
@@ -4855,8 +5048,10 @@
           depthOrArrayLayers: 1,
         };
         out.mipLevelCount = 1;
+      } else if (clamp3DSampleCount) {
+        out.sampleCount = 1;
       }
-      if (stripStorageForSrgbFormat) {
+      if (stripStorageForFormat) {
         let sanitizedUsage = rawUsage & ~TEXTURE_USAGE.STORAGE_BINDING;
         if (sanitizedUsage === 0) {
           sanitizedUsage = TEXTURE_USAGE.TEXTURE_BINDING;
@@ -4892,7 +5087,7 @@
         let perTex = processor._textureViewCache ? processor._textureViewCache.get(texture) : null;
         if (perTex) {
           const cachedDefault = perTex.get('__default__');
-          if (cachedDefault !== undefined) {
+          if (cachedDefault !== undefined && cachedDefault.destroyed !== true) {
             processor._textureViewCacheHits += 1;
             return cachedDefault;
           }
@@ -4913,39 +5108,150 @@
         }
         return defaultView;
       }
+
+      const meta =
+        (textureId !== null && textureId !== undefined && processor._textureMeta
+          ? processor._textureMeta.get(textureId) || null
+          : null) ||
+        (processor._textureObjMeta ? processor._textureObjMeta.get(texture) || null : null);
+      let rsMeta = null;
+      if (textureId !== null && textureId !== undefined && typeof processor._getRenderStateExtension === 'function') {
+        const renderStateExt = processor._getRenderStateExtension();
+        if (
+          renderStateExt &&
+          renderStateExt.textureMeta &&
+          typeof renderStateExt.textureMeta.get === 'function'
+        ) {
+          rsMeta = renderStateExt.textureMeta.get(textureId) || null;
+        }
+      }
+      const texDesc = texture.desc && typeof texture.desc === 'object' ? texture.desc : null;
+      const texDescSize = texDesc && typeof texDesc.size === 'object' ? texDesc.size : null;
+
       const texDim =
-        typeof texture.dimension === 'string' && texture.dimension
-          ? texture.dimension
-          : texture.desc && typeof texture.desc.dimension === 'string' && texture.desc.dimension
-            ? texture.desc.dimension
-            : null;
-      const coerce1D = Boolean(
-        texDim === '1d' && viewDescriptor.dimension && viewDescriptor.dimension !== '1d'
-      );
+        (typeof texture.dimension === 'string' && texture.dimension) ||
+        (texDesc && typeof texDesc.dimension === 'string' && texDesc.dimension) ||
+        (rsMeta && typeof rsMeta.dimension === 'string' && rsMeta.dimension) ||
+        (meta && typeof meta.dimension === 'string' && meta.dimension) ||
+        null;
+      const texFormat =
+        (typeof texture.format === 'string' && texture.format) ||
+        (rsMeta && typeof rsMeta.format === 'string' && rsMeta.format) ||
+        (meta && typeof meta.format === 'string' && meta.format) ||
+        (texDesc && typeof texDesc.format === 'string' && texDesc.format) ||
+        null;
+      const texLayers =
+        (typeof texture.depthOrArrayLayers === 'number' && texture.depthOrArrayLayers > 0
+          ? Math.floor(texture.depthOrArrayLayers)
+          : 0) ||
+        (texDescSize && typeof texDescSize.depthOrArrayLayers === 'number' && texDescSize.depthOrArrayLayers > 0
+          ? Math.floor(texDescSize.depthOrArrayLayers)
+          : 0) ||
+        (rsMeta && typeof rsMeta.depthOrArrayLayers === 'number' && rsMeta.depthOrArrayLayers > 0
+          ? Math.floor(rsMeta.depthOrArrayLayers)
+          : 0) ||
+        (meta && typeof meta.depthOrArrayLayers === 'number' && meta.depthOrArrayLayers > 0
+          ? Math.floor(meta.depthOrArrayLayers)
+          : 0);
+      const texMips =
+        (typeof texture.mipLevelCount === 'number' && texture.mipLevelCount > 0
+          ? Math.floor(texture.mipLevelCount)
+          : 0) ||
+        (texDesc && typeof texDesc.mipLevelCount === 'number' && texDesc.mipLevelCount > 0
+          ? Math.floor(texDesc.mipLevelCount)
+          : 0) ||
+        (rsMeta && typeof rsMeta.mipLevelCount === 'number' && rsMeta.mipLevelCount > 0
+          ? Math.floor(rsMeta.mipLevelCount)
+          : 0) ||
+        (meta && typeof meta.mipLevelCount === 'number' && meta.mipLevelCount > 0
+          ? Math.floor(meta.mipLevelCount)
+          : 0);
 
       let rewrittenFormat = null;
+      let rewrittenDimension = null;
+      let rewrittenAspect = null;
+      let rewrittenBaseLayer = undefined;
+      let rewrittenLayerCount = undefined;
+      let dropLayerCount = false;
+      let rewrittenMipCount = undefined;
+
+      const reqUsage = typeof viewDescriptor.usage === 'number' ? viewDescriptor.usage >>> 0 : 0;
+      const viewRequestsStorage = (reqUsage & TEXTURE_USAGE.STORAGE_BINDING) !== 0;
+
+      // 1. Dimension & array-layer normalization across 1D, 2D/2D-array/cube/cube-array, and 3D.
+      if (texDim === '1d') {
+        if (viewDescriptor.dimension && viewDescriptor.dimension !== '1d') {
+          rewrittenDimension = '1d';
+        }
+      } else if (texDim === '3d') {
+        // WebGPU 3D textures: view dimension must be '3d', baseArrayLayer must be 0,
+        // and arrayLayerCount must be omitted or 1 (never clamped to 3D depthOrArrayLayers).
+        if (viewDescriptor.dimension && viewDescriptor.dimension !== '3d') {
+          rewrittenDimension = '3d';
+        }
+        if (typeof viewDescriptor.baseArrayLayer === 'number' && viewDescriptor.baseArrayLayer !== 0) {
+          rewrittenBaseLayer = 0;
+        }
+        if (viewDescriptor.arrayLayerCount !== undefined && viewDescriptor.arrayLayerCount !== 1) {
+          dropLayerCount = true;
+        }
+      } else if (texDim === '2d') {
+        let targetDim = viewDescriptor.dimension || null;
+        if (viewRequestsStorage && (targetDim === 'cube' || targetDim === 'cube-array')) {
+          targetDim = '2d-array';
+          rewrittenDimension = '2d-array';
+        }
+        const baseLayer =
+          typeof viewDescriptor.baseArrayLayer === 'number' && Number.isFinite(viewDescriptor.baseArrayLayer)
+            ? Math.max(0, Math.floor(viewDescriptor.baseArrayLayer))
+            : 0;
+        const availLayers = texLayers > baseLayer ? texLayers - baseLayer : 0;
+        const reqLayerCount =
+          typeof viewDescriptor.arrayLayerCount === 'number' && Number.isFinite(viewDescriptor.arrayLayerCount)
+            ? Math.floor(viewDescriptor.arrayLayerCount)
+            : undefined;
+        if (targetDim === '2d') {
+          if (reqLayerCount !== undefined && reqLayerCount !== 1) {
+            rewrittenLayerCount = 1;
+          } else if (reqLayerCount === undefined && texLayers > 1) {
+            rewrittenLayerCount = 1;
+          }
+        } else if (targetDim === 'cube') {
+          if (availLayers >= 6 && (reqLayerCount === undefined || reqLayerCount !== 6)) {
+            rewrittenLayerCount = 6;
+          }
+        } else if (targetDim === 'cube-array') {
+          if (availLayers >= 6) {
+            const want = reqLayerCount !== undefined ? Math.min(reqLayerCount, availLayers) : availLayers;
+            const aligned = Math.floor(want / 6) * 6;
+            if (aligned >= 6 && reqLayerCount !== undefined && aligned !== reqLayerCount) {
+              rewrittenLayerCount = aligned;
+            }
+          }
+        } else if (targetDim === '2d-array' && availLayers > 0 && reqLayerCount !== undefined && reqLayerCount > availLayers) {
+          rewrittenLayerCount = availLayers;
+        }
+      }
+
+      // 2. Storage texture views must target a single mip level (2D, 2D-array, and 3D).
+      if (viewRequestsStorage) {
+        if (
+          (viewDescriptor.mipLevelCount === undefined && texMips > 1) ||
+          (typeof viewDescriptor.mipLevelCount === 'number' && viewDescriptor.mipLevelCount > 1)
+        ) {
+          rewrittenMipCount = 1;
+        }
+      }
+
+      // 3. sRGB view format safety for STORAGE_BINDING textures or missing viewFormats.
       const reqFormat = viewDescriptor.format;
       if (typeof reqFormat === 'string' && reqFormat.endsWith('-srgb')) {
         const linearSibling = Object.prototype.hasOwnProperty.call(TEXTURE_SRGB_TO_LINEAR, reqFormat)
           ? TEXTURE_SRGB_TO_LINEAR[reqFormat]
           : null;
         if (linearSibling) {
-          const meta =
-            (textureId !== null && textureId !== undefined ? processor._textureMeta.get(textureId) || null : null) ||
-            (processor._textureObjMeta ? processor._textureObjMeta.get(texture) || null : null);
-          let rsMeta = null;
-          if (textureId !== null && textureId !== undefined) {
-            const renderStateExt = processor._getRenderStateExtension();
-            if (
-              renderStateExt &&
-              renderStateExt.textureMeta &&
-              typeof renderStateExt.textureMeta.get === 'function'
-            ) {
-              rsMeta = renderStateExt.textureMeta.get(textureId) || null;
-            }
-          }
-          const texDesc = texture.desc && typeof texture.desc === 'object' ? texture.desc : null;
           const hasStorageBinding =
+            viewRequestsStorage ||
             (typeof texture.usage === 'number' &&
               (texture.usage & TEXTURE_USAGE.STORAGE_BINDING) !== 0) ||
             (meta !== null &&
@@ -4960,12 +5266,6 @@
 
           let missingSrgbViewFormat = false;
           if (!hasStorageBinding) {
-            const texFormat =
-              (typeof texture.format === 'string' && texture.format) ||
-              (rsMeta && typeof rsMeta.format === 'string' && rsMeta.format) ||
-              (meta && typeof meta.format === 'string' && meta.format) ||
-              (texDesc && typeof texDesc.format === 'string' && texDesc.format) ||
-              null;
             if (texFormat && !texFormat.endsWith('-srgb')) {
               if (Array.isArray(texture.viewFormats)) {
                 missingSrgbViewFormat = !texture.viewFormats.includes(reqFormat);
@@ -4990,20 +5290,65 @@
         }
       }
 
+      // 4. Depth/stencil aspect view normalization (combined depth-stencil & single-aspect formats).
+      if (texFormat && DEFAULT_CLEAR_TEXTURE_DEPTH_STENCIL_FORMATS.has(texFormat)) {
+        const reqAspect = viewDescriptor.aspect || 'all';
+        const combinedMap = Object.prototype.hasOwnProperty.call(
+          COMBINED_DEPTH_STENCIL_ASPECT_FORMATS,
+          texFormat
+        )
+          ? COMBINED_DEPTH_STENCIL_ASPECT_FORMATS[texFormat]
+          : null;
+        if (combinedMap) {
+          if (reqAspect === 'depth-only') {
+            if (typeof reqFormat === 'string' && reqFormat.length > 0 && reqFormat !== combinedMap['depth-only']) {
+              rewrittenFormat = combinedMap['depth-only'];
+            }
+          } else if (reqAspect === 'stencil-only') {
+            if (typeof reqFormat === 'string' && reqFormat.length > 0 && reqFormat !== 'stencil8') {
+              rewrittenFormat = 'stencil8';
+            }
+          } else if (reqFormat === 'stencil8') {
+            rewrittenAspect = 'stencil-only';
+          } else if (reqFormat === combinedMap['depth-only']) {
+            rewrittenAspect = 'depth-only';
+          }
+        } else if (texFormat === 'stencil8') {
+          if (reqAspect === 'depth-only') {
+            rewrittenAspect = 'stencil-only';
+          }
+        } else if (reqAspect === 'stencil-only') {
+          rewrittenAspect = 'depth-only';
+        }
+      }
+
+      const needsRewrite =
+        rewrittenFormat !== null ||
+        rewrittenDimension !== null ||
+        rewrittenAspect !== null ||
+        rewrittenBaseLayer !== undefined ||
+        rewrittenLayerCount !== undefined ||
+        dropLayerCount ||
+        rewrittenMipCount !== undefined;
+
       const effFormat = rewrittenFormat !== null ? rewrittenFormat : (viewDescriptor.format ?? '');
-      const effDimension = coerce1D ? '1d' : (viewDescriptor.dimension ?? '');
-      const effAspect = viewDescriptor.aspect ?? '';
+      const effDimension = rewrittenDimension !== null ? rewrittenDimension : (viewDescriptor.dimension ?? '');
+      const effAspect = rewrittenAspect !== null ? rewrittenAspect : (viewDescriptor.aspect ?? '');
       const effBaseMip = viewDescriptor.baseMipLevel ?? '';
-      const effMipCount = viewDescriptor.mipLevelCount ?? '';
-      const effBaseLayer = viewDescriptor.baseArrayLayer ?? '';
-      const effLayerCount = viewDescriptor.arrayLayerCount ?? '';
+      const effMipCount = rewrittenMipCount !== undefined ? rewrittenMipCount : (viewDescriptor.mipLevelCount ?? '');
+      const effBaseLayer = rewrittenBaseLayer !== undefined ? rewrittenBaseLayer : (viewDescriptor.baseArrayLayer ?? '');
+      const effLayerCount = dropLayerCount
+        ? ''
+        : rewrittenLayerCount !== undefined
+          ? rewrittenLayerCount
+          : (viewDescriptor.arrayLayerCount ?? '');
       const effUsage = viewDescriptor.usage ?? '';
       const cacheKey = `${effFormat}|${effDimension}|${effAspect}|${effBaseMip}|${effMipCount}|${effBaseLayer}|${effLayerCount}|${effUsage}`;
 
       let perTex = processor._textureViewCache ? processor._textureViewCache.get(texture) : null;
       if (perTex) {
         const cached = perTex.get(cacheKey);
-        if (cached !== undefined) {
+        if (cached !== undefined && cached.destroyed !== true) {
           processor._textureViewCacheHits += 1;
           return cached;
         }
@@ -5011,12 +5356,20 @@
 
       processor._textureViewCacheMisses += 1;
       let createdView;
-      if (!coerce1D && rewrittenFormat === null) {
+      if (!needsRewrite) {
         createdView = texture.createView(viewDescriptor);
       } else {
         const safeDesc = { ...viewDescriptor };
-        if (coerce1D) safeDesc.dimension = '1d';
+        if (rewrittenDimension !== null) safeDesc.dimension = rewrittenDimension;
         if (rewrittenFormat !== null) safeDesc.format = rewrittenFormat;
+        if (rewrittenAspect !== null) safeDesc.aspect = rewrittenAspect;
+        if (rewrittenBaseLayer !== undefined) safeDesc.baseArrayLayer = rewrittenBaseLayer;
+        if (dropLayerCount) {
+          delete safeDesc.arrayLayerCount;
+        } else if (rewrittenLayerCount !== undefined) {
+          safeDesc.arrayLayerCount = rewrittenLayerCount;
+        }
+        if (rewrittenMipCount !== undefined) safeDesc.mipLevelCount = rewrittenMipCount;
         createdView = texture.createView(safeDesc);
       }
       if (createdView && processor._textureViewCache) {
@@ -5155,11 +5508,24 @@
         return;
       }
       if (existing && existing.texture && existing.texture !== texture) {
-        if (processor._textureViewCache) {
-          processor._textureViewCache.delete(existing.texture);
+        const cachedViewSet = this._invalidateCachedViewsForTexture(processor, existing.texture);
+        if (this._queuedCopyTextures.size > 0) {
+          this._queuedCopyTextures.delete(existing.texture);
+        }
+        if (processor._textureObjMeta) {
+          processor._textureObjMeta.delete(existing.texture);
         }
         if (processor._bindGroupDeps && processor._bindGroupDeps.size > 0) {
           processor._invalidateBindGroupReuseFor(`tex:${id}`, existing.texture);
+          processor._invalidateBindGroupReuseFor(`texv:${id}`, null);
+        }
+        if (cachedViewSet !== null) {
+          cachedViewSet.add(existing.texture);
+          this._pruneBindGroupMetaForResource(processor, `tex:${id}`, cachedViewSet);
+          this._pruneBindGroupMetaForResource(processor, `texv:${id}`, cachedViewSet);
+        } else {
+          this._pruneBindGroupMetaForResource(processor, `tex:${id}`, existing.texture);
+          this._pruneBindGroupMetaForResource(processor, `texv:${id}`, existing.texture);
         }
       }
       if (processor._textureViewCache) {
@@ -5190,6 +5556,7 @@
           : 0) ||
         (texDescSize && texDescSize.depthOrArrayLayers > 0 ? texDescSize.depthOrArrayLayers : 0);
       let mipLevelCount =
+        (rsMeta && rsMeta.mipLevelCount > 0 ? rsMeta.mipLevelCount : 0) ||
         (typeof texture.mipLevelCount === 'number' && texture.mipLevelCount > 0
           ? texture.mipLevelCount
           : 0) ||
@@ -5409,7 +5776,7 @@
       if (48 + dataLen > payloadBytes) return;
 
       const texture = processor.textures.get(textureId);
-      if (!texture) return;
+      if (!texture || texture.destroyed === true) return;
 
       const data = new Uint8Array(view.buffer, view.byteOffset + payloadOffset + 48, dataLen);
       const params = processor._wtParamsScratch;
@@ -6150,6 +6517,13 @@
     }
 
     encodeCopyTextureOnEncoder(encoder, copyParams, processor = null) {
+      if (
+        copyParams &&
+        ((copyParams.srcTexture && copyParams.srcTexture.destroyed === true) ||
+          (copyParams.dstTexture && copyParams.dstTexture.destroyed === true))
+      ) {
+        return;
+      }
       if (copyParams && copyParams.transcode) {
         const transcodeApi = this._getTextureCopyTranscodeApi();
         if (!transcodeApi || typeof transcodeApi.encodeTextureCopyTranscodeOnEncoder !== 'function') {
@@ -6228,6 +6602,16 @@
         return {
           status: 'missing',
           error: `CopyTexture: unknown texture ${!dstInfo ? dstId : srcId}`,
+        };
+      }
+      if (
+        (srcInfo.texture && srcInfo.texture.destroyed === true) ||
+        (dstInfo.texture && dstInfo.texture.destroyed === true)
+      ) {
+        processor._copyTextureStats.missing += 1;
+        return {
+          status: 'missing',
+          error: `CopyTexture: destroyed texture ${srcInfo.texture && srcInfo.texture.destroyed === true ? srcId : dstId}`,
         };
       }
 
@@ -6363,7 +6747,7 @@
         const bw = isCompressed ? 4 : 1;
         const bh = isCompressed ? 4 : 1;
         const is3D = dstInfo.dimension === '3d';
-        const mipDim = (v, m) => Math.max(1, v >>> m);
+        const mipDim = (v, m) => (m >= 32 ? 1 : Math.max(1, v >>> m));
         const roundUpBlock = (v, b) => (b <= 1 ? v : Math.ceil(v / b) * b);
 
         const sw = roundUpBlock(mipDim(srcInfo.width, srcMip), bw);
@@ -6397,6 +6781,24 @@
             status: 'invalid',
             error: 'CopyTexture: compressed region is not block aligned',
           };
+        }
+
+        const sameTexture =
+          srcId === dstId ||
+          (srcInfo.texture !== undefined &&
+            srcInfo.texture !== null &&
+            srcInfo.texture === dstInfo.texture);
+        if (sameTexture && srcMip === dstMip) {
+          const layersOverlap =
+            is3D ||
+            (srcZ < dstZ + depthOrArrayLayers && dstZ < srcZ + depthOrArrayLayers);
+          if (layersOverlap) {
+            processor._copyTextureStats.invalid += 1;
+            return {
+              status: 'invalid',
+              error: 'CopyTexture: overlapping same-texture subresource copy is forbidden by WebGPU',
+            };
+          }
         }
 
         const wholeOnly = this._clearTextureDepthStencilFormats.has(dstInfo.format) || dstInfo.sampleCount > 1;
@@ -6742,6 +7144,18 @@
         }
       }
 
+      const layoutGroupForSynth = processor._getBindGroupLayoutEntriesForSynthesis(
+        pipelineId,
+        groupIndex,
+        pipeMeta,
+        renderStateExt
+      );
+      const layoutEntriesArr = Array.isArray(layoutGroupForSynth)
+        ? layoutGroupForSynth
+        : layoutGroupForSynth && Array.isArray(layoutGroupForSynth.entries)
+          ? layoutGroupForSynth.entries
+          : null;
+
       const entries = [];
       const depKeys = [`bg:${id}`, layoutDepKey];
       let hasCbv = false;
@@ -6757,7 +7171,7 @@
 
         if (resourceType === BIND_RESOURCE_TYPE.BUFFER) {
           const buffer = processor.buffers.get(resourceId);
-          if (!buffer) {
+          if (!buffer || buffer.destroyed === true) {
             processor._recordOpValidationError(
               'CreateBindGroup',
               `bind group ${id}: binding ${binding} unknown buffer ${resourceId}`
@@ -6772,17 +7186,95 @@
           depKeys.push(`buf:${resourceId}`);
           entries.push({ binding, resource });
         } else if (resourceType === BIND_RESOURCE_TYPE.TEXTURE_VIEW) {
-          let textureView = processor.textureViews.get(resourceId);
-          if (!textureView) {
-            const texture = processor.textures.get(resourceId);
-            if (texture && typeof texture.createView === 'function') {
+          const texture = processor.textures.get(resourceId) || null;
+          let layoutEntry = null;
+          if (layoutEntriesArr !== null) {
+            for (let li = 0; li < layoutEntriesArr.length; li += 1) {
+              const cand = layoutEntriesArr[li];
+              if (cand && cand.binding === binding) {
+                layoutEntry = cand;
+                break;
+              }
+            }
+          }
+          let textureView = null;
+          if (texture && texture.destroyed === true) {
+            textureView = null;
+          } else if (texture && typeof texture.createView === 'function') {
+            const texMeta = processor._textureMeta ? processor._textureMeta.get(resourceId) || null : null;
+            const texFmt =
+              (typeof texture.format === 'string' && texture.format) ||
+              (texMeta && typeof texMeta.format === 'string' && texMeta.format) ||
+              (texture.desc && typeof texture.desc.format === 'string' && texture.desc.format) ||
+              null;
+            const texDim =
+              (typeof texture.dimension === 'string' && texture.dimension) ||
+              (texMeta && typeof texMeta.dimension === 'string' && texMeta.dimension) ||
+              (texture.desc && typeof texture.desc.dimension === 'string' && texture.desc.dimension) ||
+              '2d';
+            const isCombinedDepthStencil = Boolean(
+              texFmt && Object.prototype.hasOwnProperty.call(COMBINED_DEPTH_STENCIL_ASPECT_FORMATS, texFmt)
+            );
+            if (isCombinedDepthStencil) {
+              const wantAspect =
+                layoutEntry && layoutEntry.texture && layoutEntry.texture.sampleType === 'uint'
+                  ? 'stencil-only'
+                  : 'depth-only';
+              const aspectViewDesc = { aspect: wantAspect };
+              if (layoutEntry && layoutEntry.texture && layoutEntry.texture.viewDimension) {
+                aspectViewDesc.dimension = layoutEntry.texture.viewDimension;
+              }
+              textureView = processor._createSafeTextureView(texture, aspectViewDesc, resourceId);
+            } else if (layoutEntry && layoutEntry.storageTexture) {
+              const wantDim =
+                texDim === '3d'
+                  ? '3d'
+                  : layoutEntry.storageTexture.viewDimension || '2d';
+              const storageViewDesc = {
+                dimension: wantDim,
+                baseMipLevel: 0,
+                mipLevelCount: 1,
+                usage: TEXTURE_USAGE.STORAGE_BINDING,
+              };
+              if (wantDim === '2d') {
+                storageViewDesc.baseArrayLayer = 0;
+                storageViewDesc.arrayLayerCount = 1;
+              }
+              textureView = processor._createSafeTextureView(texture, storageViewDesc, resourceId);
+            } else if (
+              layoutEntry &&
+              layoutEntry.texture &&
+              typeof layoutEntry.texture.viewDimension === 'string' &&
+              layoutEntry.texture.viewDimension !== '' &&
+              (layoutEntry.texture.viewDimension === 'cube' ||
+                layoutEntry.texture.viewDimension === 'cube-array' ||
+                layoutEntry.texture.viewDimension === '2d-array' ||
+                (layoutEntry.texture.viewDimension === '2d' &&
+                  texDim === '2d' &&
+                  ((typeof texture.depthOrArrayLayers === 'number' && texture.depthOrArrayLayers > 1) ||
+                    (texMeta && texMeta.depthOrArrayLayers > 1))))
+            ) {
+              textureView = processor._createSafeTextureView(
+                texture,
+                { dimension: layoutEntry.texture.viewDimension },
+                resourceId
+              );
+            }
+          }
+          if (!textureView && (!texture || texture.destroyed !== true)) {
+            const cachedDefault = processor.textureViews.get(resourceId);
+            if (cachedDefault && cachedDefault.destroyed !== true) {
+              textureView = cachedDefault;
+            } else if (texture && typeof texture.createView === 'function') {
               textureView = processor._createSafeTextureView(texture, null, resourceId);
-              processor.textureViews.set(resourceId, textureView);
-              if (processor.resourceRegistry && typeof processor.resourceRegistry.register === 'function') {
-                processor.resourceRegistry.register('textureView', resourceId, textureView, {
-                  byteSize: 0,
-                  label: `textureView:${resourceId}`,
-                });
+              if (textureView) {
+                processor.textureViews.set(resourceId, textureView);
+                if (processor.resourceRegistry && typeof processor.resourceRegistry.register === 'function') {
+                  processor.resourceRegistry.register('textureView', resourceId, textureView, {
+                    byteSize: 0,
+                    label: `textureView:${resourceId}`,
+                  });
+                }
               }
             }
           }
@@ -6824,12 +7316,6 @@
       }
 
       let finalEntries = entries;
-      const layoutGroupForSynth = processor._getBindGroupLayoutEntriesForSynthesis(
-        pipelineId,
-        groupIndex,
-        pipeMeta,
-        renderStateExt
-      );
       if (
         layoutGroupForSynth &&
         processor.device &&
@@ -6926,6 +7412,13 @@
     }
 
     handleDestroyResource(processor, id) {
+      // Notify extensions BEFORE deleting processor.textures/buffers so extension caches
+      // (e.g. RenderStatePackets._textureViewWeakCache, _textureGenerations, v2 dedup cache)
+      // still observe the live GPUTexture object and bump texture generations cleanly when a
+      // placed texture is evicted and later re-materialized with the same resource ID (#2764/#2767).
+      if (processor.extension && typeof processor.extension.destroyResource === 'function') {
+        processor.extension.destroyResource(id);
+      }
       const destroyedBuffer = Boolean(processor._destroyBufferIfPresent(id));
       const destroyedTexture = Boolean(processor._destroyTextureIfPresent(id));
       this._dropShadowBufferIfNotReplaying(processor, id);
@@ -6983,6 +7476,9 @@
       processor._pipelineMeta.delete(id);
       processor._invalidateSpecializedPipelinesFor(id);
       processor.computePipelines.delete(id);
+      if (processor._computePipelineMeta) {
+        processor._computePipelineMeta.delete(id);
+      }
       processor._pipelineBindGroupLayouts.delete(id);
       processor._computePipelineBindGroupLayouts.delete(id);
       processor._pipelineReflectionGroups.delete(id);
@@ -6991,7 +7487,6 @@
       if (processor.asyncPipelineCache && typeof processor.asyncPipelineCache.delete === 'function') {
         processor.asyncPipelineCache.delete(id);
       }
-      if (processor.extension) processor.extension.destroyResource(id);
       if (destroyedBuffer || destroyedTexture) {
         this._maybeTrimStagingHelperAfterDestroy(processor);
       }
