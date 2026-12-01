@@ -30,6 +30,7 @@ const MAX_CONCURRENT_COMPILES = 16;
 const DEFAULT_COMPILE_STALL_THRESHOLD_MS = 16;
 const DEFAULT_COMPILE_LATENCY_RING_SIZE = 128;
 const DEFAULT_MAX_QUARANTINED_PIPELINES = 512;
+const DEFAULT_MAX_COMPLETED_DEDUPE_ENTRIES = 4096;
 
 const PIPELINE_FAILURE_REASON = Object.freeze({
   VALIDATION: 'validation',
@@ -293,6 +294,19 @@ function normalizeMaxQuarantined(value) {
 }
 
 /**
+ * Normalize bounded completed-dedupe LRU capacity (0 disables post-completion dedupe caching
+ * while still coalescing concurrent in-flight/queued compiles; invalid values default to 4096).
+ * @param {unknown} value
+ * @returns {number}
+ */
+function normalizeMaxCompletedDedupeEntries(value) {
+  if (value === 0) return 0;
+  if (value === Infinity) return Infinity;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 ? n : DEFAULT_MAX_COMPLETED_DEDUPE_ENTRIES;
+}
+
+/**
  * Create a fresh zeroed sanitized failure-reason counter object.
  * @returns {Record<string, number>}
  */
@@ -515,6 +529,8 @@ class AsyncPipelineCache {
     quarantineFailedKeys,
     maxQuarantined,
     maxQuarantinedKeys,
+    maxDedupeEntries,
+    maxCompletedDedupeEntries,
     nowFn = null,
     onReady = null,
     onError = null,
@@ -555,6 +571,9 @@ class AsyncPipelineCache {
     this._maxQuarantined = normalizeMaxQuarantined(
       maxQuarantined !== undefined ? maxQuarantined : maxQuarantinedKeys,
     );
+    this._maxCompletedDedupeEntries = normalizeMaxCompletedDedupeEntries(
+      maxCompletedDedupeEntries !== undefined ? maxCompletedDedupeEntries : maxDedupeEntries,
+    );
     this._nowFn = typeof nowFn === 'function' ? nowFn : defaultNow;
     this.onReady = typeof onReady === 'function' ? onReady : null;
     this.onError = typeof onError === 'function' ? onError : null;
@@ -566,6 +585,9 @@ class AsyncPipelineCache {
     this._entries = new Map();
     /** `${kind}\0${dedupeKey}` -> pending job, or { kind, done: true, pipeline } once compiled */
     this._dedupe = new Map();
+    /** Bounded LRU order of completed dedupeMapKeys (never evicts pending in-flight/queued jobs) */
+    this._completedDedupeKeys = new Set();
+    this._completedDedupeMruKey = undefined;
     /** LRU Set of quarantine records + secondary lookup indexes by id and dedupeMapKey */
     this._quarantine = new Set();
     this._quarantineIdIndex = new Map();
@@ -611,6 +633,7 @@ class AsyncPipelineCache {
     this._stallCount = 0;
     this._quarantineHits = 0;
     this._quarantineEvictions = 0;
+    this._dedupeEvictions = 0;
     this._quarantineHitsByReason = createEmptyReasonCounts();
     this._failuresByReason = createEmptyReasonCounts();
   }
@@ -914,6 +937,11 @@ class AsyncPipelineCache {
     return entry && entry.state === PIPELINE_STATUS.READY ? entry.pipeline : null;
   }
 
+  hasReady(id) {
+    const entry = this._entries.get(id);
+    return !!entry && entry.state === PIPELINE_STATUS.READY;
+  }
+
   isPending(id) {
     const entry = this._entries.get(id);
     return !!entry && entry.state === PIPELINE_STATUS.PENDING;
@@ -955,7 +983,11 @@ class AsyncPipelineCache {
         this._checkIdle();
       }
     }
-    if (entry.state === PIPELINE_STATUS.PENDING) entry.resolve({ id, status: PIPELINE_STATUS.DELETED });
+    if (entry.state === PIPELINE_STATUS.PENDING) {
+      const resolve = entry.resolve;
+      entry.resolve = null;
+      if (resolve) resolve({ id, status: PIPELINE_STATUS.DELETED });
+    }
     return true;
   }
 
@@ -973,6 +1005,8 @@ class AsyncPipelineCache {
     }
     this._entries.clear();
     this._dedupe.clear();
+    this._completedDedupeKeys.clear();
+    this._completedDedupeMruKey = undefined;
     this._quarantine.clear();
     this._quarantineIdIndex.clear();
     this._quarantineDedupeIndex.clear();
@@ -989,9 +1023,15 @@ class AsyncPipelineCache {
     this.device = newDevice;
     for (let i = 0; i < pending.length; i += 1) {
       const entry = pending[i];
-      entry.resolve({ id: entry.id, status: PIPELINE_STATUS.STALE });
+      const resolve = entry.resolve;
+      entry.resolve = null;
+      if (resolve) resolve({ id: entry.id, status: PIPELINE_STATUS.STALE });
     }
     this._checkIdle();
+  }
+
+  onDeviceLost(newDevice = null) {
+    this.reset(newDevice);
   }
 
   /**
@@ -1053,6 +1093,7 @@ class AsyncPipelineCache {
     this._stallCount = 0;
     this._quarantineHits = 0;
     this._quarantineEvictions = 0;
+    this._dedupeEvictions = 0;
     this._quarantineHitsByReason = createEmptyReasonCounts();
     this._failuresByReason = createEmptyReasonCounts();
     this._latencyRing.fill(0);
@@ -1118,6 +1159,8 @@ class AsyncPipelineCache {
       quarantineHits: { value: this._quarantineHits, enumerable: false, configurable: true },
       quarantineEvictions: { value: this._quarantineEvictions, enumerable: false, configurable: true },
       quarantinedByReason: { value: quarantinedByReason, enumerable: false, configurable: true },
+      dedupeCacheSize: { value: this._completedDedupeKeys.size, enumerable: false, configurable: true },
+      dedupeEvictions: { value: this._dedupeEvictions, enumerable: false, configurable: true },
     });
     return stats;
   }
@@ -1151,6 +1194,8 @@ class AsyncPipelineCache {
       coalescedCompiles: this._coalescedCompiles,
       inFlightDedupedCount: this._inFlightDedupedCount,
       queuedDedupedCount: this._queuedDedupedCount,
+      dedupeCacheSize: this._completedDedupeKeys.size,
+      dedupeEvictions: this._dedupeEvictions,
       completedCount: this._stats.compiled,
       failedCount: this._stats.failed,
       compileErrors: this._compileErrors,
@@ -1206,6 +1251,35 @@ class AsyncPipelineCache {
   }
 
   _compile(kind, id, descriptor, options, fallbackOptions = null, priorityOverride = null, drawnOverride = false) {
+    // Zero-alloc O(1) fast path for already-ready and already-in-flight IDs (avoids key
+    // canonicalization, descriptor traversal, and priority parsing on hot cache hits).
+    const existing = this._entries.get(id);
+    if (existing !== undefined) {
+      if (existing.state === PIPELINE_STATUS.READY) {
+        if (existing._readyPromise === null) {
+          existing._readyPromise = Promise.resolve({
+            id,
+            status: PIPELINE_STATUS.READY,
+            pipeline: existing.pipeline,
+          });
+        }
+        return existing._readyPromise;
+      }
+      if (existing.state === PIPELINE_STATUS.PENDING && existing.job && existing.job.started) {
+        this._dedupedCount += 1;
+        this._coalescedCompiles += 1;
+        this._inFlightDedupedCount += 1;
+        if (
+          drawnOverride ||
+          (options && (options.drawn === true || options.demand === true)) ||
+          (fallbackOptions && (fallbackOptions.drawn === true || fallbackOptions.demand === true))
+        ) {
+          existing.job.drawn = true;
+        }
+        return existing.promise;
+      }
+    }
+
     const opts = options && typeof options === 'object' ? options : null;
     const fb = fallbackOptions && typeof fallbackOptions === 'object' ? fallbackOptions : null;
 
@@ -1283,31 +1357,22 @@ class AsyncPipelineCache {
     const bypassQuarantine = (opts && opts.bypassQuarantine === true)
       || (fb && fb.bypassQuarantine === true);
 
-    const existing = this._entries.get(id);
-    if (existing && existing.state !== PIPELINE_STATUS.FAILED) {
-      if (existing.state === PIPELINE_STATUS.PENDING) {
-        this._dedupedCount += 1;
-        this._coalescedCompiles += 1;
-        if (existing.job && existing.job.started) {
-          if (isDrawnDemand) existing.job.drawn = true;
-          this._inFlightDedupedCount += 1;
-        } else {
-          this._queuedDedupedCount += 1;
-          if (existing.job) {
-            if (isDrawnDemand) existing.job.drawn = true;
-            if (!existing.job.fallbackDescriptor && fallbackDescriptor) {
-              existing.job.fallbackDescriptor = fallbackDescriptor;
-            }
-            if (existing.kind === kind || hasExplicitPriority) {
-              if (this._promoteQueuedJob(existing.job, priority) && isDrawnDemand) {
-                this._drawPreemptions += 1;
-              }
-            }
+    if (existing && existing.state === PIPELINE_STATUS.PENDING) {
+      this._dedupedCount += 1;
+      this._coalescedCompiles += 1;
+      this._queuedDedupedCount += 1;
+      if (existing.job) {
+        if (isDrawnDemand) existing.job.drawn = true;
+        if (!existing.job.fallbackDescriptor && fallbackDescriptor) {
+          existing.job.fallbackDescriptor = fallbackDescriptor;
+        }
+        if (existing.kind === kind || hasExplicitPriority) {
+          if (this._promoteQueuedJob(existing.job, priority) && isDrawnDemand) {
+            this._drawPreemptions += 1;
           }
         }
-        return existing.promise;
       }
-      return Promise.resolve({ id, status: PIPELINE_STATUS.READY, pipeline: existing.pipeline });
+      return existing.promise;
     }
 
     if (this._quarantineFailed && this._maxQuarantined > 0 && !bypassQuarantine) {
@@ -1344,6 +1409,7 @@ class AsyncPipelineCache {
       dedupeKey,
       promise: entryPromise,
       resolve: entryResolve,
+      _readyPromise: null,
     };
     this._entries.set(id, entry);
 
@@ -1353,6 +1419,7 @@ class AsyncPipelineCache {
         this._stats.dedupeHits += 1;
         this._dedupedCount += 1;
         if (shared.done) {
+          this._touchCompletedDedupe(dedupeMapKey);
           this._finishReady(entry, shared.pipeline, true, false, false);
         } else {
           this._coalescedCompiles += 1;
@@ -1521,6 +1588,9 @@ class AsyncPipelineCache {
       this._heapSiftDown(0);
     }
     this._trackQueuedPriorityRemove(top.priority);
+    if (heap.length === 0) {
+      this._minPriorityHeap.length = 0;
+    }
     return top;
   }
 
@@ -1541,6 +1611,9 @@ class AsyncPipelineCache {
       }
     }
     this._trackQueuedPriorityRemove(job.priority);
+    if (heap.length === 0) {
+      this._minPriorityHeap.length = 0;
+    }
     return true;
   }
 
@@ -1596,6 +1669,43 @@ class AsyncPipelineCache {
     };
   }
 
+  _touchCompletedDedupe(dedupeMapKey) {
+    if (this._completedDedupeMruKey === dedupeMapKey) return;
+    if (this._completedDedupeKeys.delete(dedupeMapKey)) {
+      this._completedDedupeKeys.add(dedupeMapKey);
+      this._completedDedupeMruKey = dedupeMapKey;
+    }
+  }
+
+  _setCompletedDedupe(dedupeMapKey, kind, pipeline) {
+    if (this._maxCompletedDedupeEntries === 0) {
+      const existing = this._dedupe.get(dedupeMapKey);
+      if (existing && !existing.done) {
+        this._dedupe.delete(dedupeMapKey);
+      }
+      return;
+    }
+    this._dedupe.set(dedupeMapKey, { kind, done: true, pipeline });
+    if (this._completedDedupeMruKey !== dedupeMapKey) {
+      this._completedDedupeKeys.delete(dedupeMapKey);
+      this._completedDedupeKeys.add(dedupeMapKey);
+      this._completedDedupeMruKey = dedupeMapKey;
+    }
+    while (this._completedDedupeKeys.size > this._maxCompletedDedupeEntries) {
+      const oldestKey = this._completedDedupeKeys.values().next().value;
+      if (oldestKey === undefined) break;
+      this._completedDedupeKeys.delete(oldestKey);
+      if (this._completedDedupeMruKey === oldestKey) {
+        this._completedDedupeMruKey = undefined;
+      }
+      const rec = this._dedupe.get(oldestKey);
+      if (rec && rec.done === true) {
+        this._dedupe.delete(oldestKey);
+        this._dedupeEvictions += 1;
+      }
+    }
+  }
+
   _compileSync(job, device, methods, allowSyncFallback) {
     if (!device || !allowSyncFallback || typeof device[methods.sync] !== 'function') {
       const reason = !device
@@ -1612,7 +1722,10 @@ class AsyncPipelineCache {
       pipeline = device[methods.sync](job.descriptor);
     } catch (err) {
       error = toError(err);
-      if (job.fallbackDescriptor) {
+      const deviceLost = isDeviceLostError(error);
+      if (deviceLost) {
+        this._deviceLostRejections += 1;
+      } else if (job.fallbackDescriptor) {
         job.retried = true;
         this._stats.autoLayoutRetries += 1;
         try {
@@ -1620,6 +1733,9 @@ class AsyncPipelineCache {
           error = null;
         } catch (retryErr) {
           error = toError(retryErr);
+          if (isDeviceLostError(error)) {
+            this._deviceLostRejections += 1;
+          }
         }
       }
     }
@@ -1627,7 +1743,7 @@ class AsyncPipelineCache {
       error = new Error(`AsyncPipelineCache: ${methods.sync} returned no pipeline`);
     }
     if (!error && job.dedupeMapKey !== null) {
-      this._dedupe.set(job.dedupeMapKey, { kind: job.kind, done: true, pipeline });
+      this._setCompletedDedupe(job.dedupeMapKey, job.kind, pipeline);
     }
     this._completeJob(job, pipeline, error, true);
   }
@@ -1749,6 +1865,11 @@ class AsyncPipelineCache {
           generation: this.generation,
         });
       }
+      if (job.generation !== this.generation) {
+        slotReleased = true;
+        this._stats.discardedStale += 1;
+        return;
+      }
       if (error) {
         this._failedAsyncCompiles += 1;
         if (deviceLost) {
@@ -1761,7 +1882,7 @@ class AsyncPipelineCache {
       }
       if (job.dedupeMapKey !== null && this._dedupe.get(job.dedupeMapKey) === job) {
         if (error || job.ids.size === 0) this._dedupe.delete(job.dedupeMapKey);
-        else this._dedupe.set(job.dedupeMapKey, { kind: job.kind, done: true, pipeline });
+        else this._setCompletedDedupe(job.dedupeMapKey, job.kind, pipeline);
       }
       this._completeJob(job, pipeline, error, false);
     } catch (err) {
@@ -1850,6 +1971,9 @@ class AsyncPipelineCache {
   }
 
   _quarantineJobFailure(job, reason) {
+    if (job.ids.size === 0 && job.dedupeMapKey === null) {
+      return;
+    }
     const now = this._now();
     let record = job.dedupeMapKey !== null ? this._quarantineDedupeIndex.get(job.dedupeMapKey) : null;
     if (!record) {
@@ -1944,17 +2068,21 @@ class AsyncPipelineCache {
     const isDedupe = !!dedupe;
     const isSync = !!syncFallback;
     const isRetried = !!retried;
-    entry.resolve({
-      id: entry.id,
-      status: PIPELINE_STATUS.READY,
-      pipeline,
-      kind,
-      generation,
-      dedupeKey,
-      dedupe: isDedupe,
-      syncFallback: isSync,
-      retried: isRetried,
-    });
+    const resolve = entry.resolve;
+    entry.resolve = null;
+    if (resolve) {
+      resolve({
+        id: entry.id,
+        status: PIPELINE_STATUS.READY,
+        pipeline,
+        kind,
+        generation,
+        dedupeKey,
+        dedupe: isDedupe,
+        syncFallback: isSync,
+        retried: isRetried,
+      });
+    }
     if (this.onReady) {
       this._invoke(this.onReady, 'onReady', entry.id, pipeline, {
         kind,
@@ -1990,7 +2118,9 @@ class AsyncPipelineCache {
     };
     if (reason) result.reason = reason;
     if (quarantined) result.quarantined = true;
-    entry.resolve(result);
+    const resolve = entry.resolve;
+    entry.resolve = null;
+    if (resolve) resolve(result);
     if (this.onError) {
       const fullMeta = {
         kind,
@@ -2074,6 +2204,7 @@ const exportedApi = {
   DEFAULT_COMPILE_STALL_THRESHOLD_MS,
   DEFAULT_COMPILE_LATENCY_RING_SIZE,
   DEFAULT_MAX_QUARANTINED_PIPELINES,
+  DEFAULT_MAX_COMPLETED_DEDUPE_ENTRIES,
   PIPELINE_KIND,
   PIPELINE_PRIORITY_LANE,
   PIPELINE_PRIORITY_TIER,

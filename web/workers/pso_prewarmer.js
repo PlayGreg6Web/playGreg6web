@@ -1689,6 +1689,7 @@
 
       // key -> { recipe, useCount, lastSeq }
       this._manifest = new Map();
+      this._manifestMruKey = undefined;
       this._seq = 0;
 
       // Standalone compiled cache (bounded LRU) used when caller does not supply an external `isCached` hook.
@@ -1702,6 +1703,7 @@
       this._epoch = 0;
       this._cancelSignal = createCancelSignal();
       this._activeCompiles = 0;
+      this._peakActiveCompiles = 0;
       this._slotWaiters = [];
       this._slotWaiterHead = 0;
       this._inFlight = new Map();
@@ -1723,11 +1725,14 @@
       this._seq += 1;
       const existing = this._manifest.get(sanitized.key);
       if (existing !== undefined) {
-        this._manifest.delete(sanitized.key);
         existing.recipe = sanitized;
         existing.useCount += 1;
         existing.lastSeq = this._seq;
-        this._manifest.set(sanitized.key, existing);
+        if (this._manifestMruKey !== sanitized.key) {
+          this._manifest.delete(sanitized.key);
+          this._manifest.set(sanitized.key, existing);
+          this._manifestMruKey = sanitized.key;
+        }
         this._stats.recorded += 1;
         return returnClone ? cloneSanitizedRecipe(sanitized) : sanitized;
       }
@@ -1741,6 +1746,7 @@
         useCount: 1,
         lastSeq: this._seq,
       });
+      this._manifestMruKey = sanitized.key;
       this._stats.recorded += 1;
       return returnClone ? cloneSanitizedRecipe(sanitized) : sanitized;
     }
@@ -1815,6 +1821,9 @@
       }
       if (victimKey !== null) {
         this._manifest.delete(victimKey);
+        if (this._manifestMruKey === victimKey) {
+          this._manifestMruKey = undefined;
+        }
         this._stats.evictions += 1;
       }
     }
@@ -1829,11 +1838,17 @@
     }
 
     deleteRecipe(key) {
-      return typeof key === 'string' ? this._manifest.delete(key) : false;
+      if (typeof key !== 'string') return false;
+      const deleted = this._manifest.delete(key);
+      if (deleted && this._manifestMruKey === key) {
+        this._manifestMruKey = undefined;
+      }
+      return deleted;
     }
 
     clearManifest() {
       this._manifest.clear();
+      this._manifestMruKey = undefined;
     }
 
     getManifestSize() {
@@ -1949,6 +1964,7 @@
 
       if (opts.replace === true) {
         this._manifest.clear();
+        this._manifestMruKey = undefined;
       }
 
       let imported = 0;
@@ -2072,7 +2088,9 @@
         this._slotWaiters.length = 0;
         this._slotWaiterHead = 0;
         for (let i = 0; i < waiters.length; i += 1) {
-          waiters[i].resolve(false);
+          if (waiters[i]) {
+            waiters[i].resolve(false);
+          }
         }
       } else if (len > 0) {
         this._slotWaiters.length = 0;
@@ -2096,6 +2114,7 @@
       const epoch = this.cancelAll();
       if (options && options.clearManifest === true) {
         this._manifest.clear();
+        this._manifestMruKey = undefined;
       }
       if (options && options.resetStats === true) {
         this.resetStats();
@@ -2113,6 +2132,7 @@
     destroy(options = {}) {
       const epoch = this.cancelAll();
       this._manifest.clear();
+      this._manifestMruKey = undefined;
       this._device = null;
       this._storageAdapter = null;
       if (options && options.resetStats === true) {
@@ -2138,6 +2158,9 @@
       }
       if (this._activeCompiles < maxConcurrency) {
         this._activeCompiles += 1;
+        if (this._activeCompiles > this._peakActiveCompiles) {
+          this._peakActiveCompiles = this._activeCompiles;
+        }
         return Promise.resolve(true);
       }
       return new Promise((resolve) => {
@@ -2153,28 +2176,59 @@
         this._activeCompiles -= 1;
       }
       const waiters = this._slotWaiters;
-      while (this._slotWaiterHead < waiters.length) {
-        const next = waiters[this._slotWaiterHead];
+      let len = waiters.length;
+      let i = this._slotWaiterHead;
+      while (i < len) {
+        const next = waiters[i];
+        if (!next) {
+          if (i === this._slotWaiterHead) {
+            this._slotWaiterHead += 1;
+          }
+          i += 1;
+          continue;
+        }
         if (next.runEpoch !== this._epoch) {
-          waiters[this._slotWaiterHead] = undefined;
-          this._slotWaiterHead += 1;
+          waiters[i] = undefined;
+          if (i === this._slotWaiterHead) {
+            this._slotWaiterHead += 1;
+          }
           next.resolve(false);
+          i += 1;
           continue;
         }
         if (this._activeCompiles < next.maxConcurrency) {
-          waiters[this._slotWaiterHead] = undefined;
-          this._slotWaiterHead += 1;
+          waiters[i] = undefined;
+          if (i === this._slotWaiterHead) {
+            this._slotWaiterHead += 1;
+          }
           this._activeCompiles += 1;
+          if (this._activeCompiles > this._peakActiveCompiles) {
+            this._peakActiveCompiles = this._activeCompiles;
+          }
           next.resolve(true);
+          i += 1;
           continue;
         }
-        break;
+        // Only break early if the waiter's cap is at the global maximum (no later waiter can fit).
+        if (this._activeCompiles >= MAX_CONCURRENCY_LIMIT) {
+          break;
+        }
+        i += 1;
+      }
+      while (this._slotWaiterHead < waiters.length && !waiters[this._slotWaiterHead]) {
+        this._slotWaiterHead += 1;
       }
       if (this._slotWaiterHead >= waiters.length) {
         waiters.length = 0;
         this._slotWaiterHead = 0;
       } else if (this._slotWaiterHead >= 64 && this._slotWaiterHead * 2 >= waiters.length) {
-        this._slotWaiters = waiters.slice(this._slotWaiterHead);
+        const compacted = [];
+        for (let j = this._slotWaiterHead; j < waiters.length; j += 1) {
+          if (waiters[j]) {
+            compacted.push(waiters[j]);
+          }
+        }
+        this._slotWaiters = compacted;
         this._slotWaiterHead = 0;
       }
     }
@@ -2270,7 +2324,11 @@
 
       const isCachedFn = (key, kind, recipe) => {
         if (customIsCached) {
-          return Boolean(customIsCached(key, kind, recipe));
+          try {
+            return Boolean(customIsCached(key, kind, recipe));
+          } catch (_err) {
+            return false;
+          }
         }
         return this._compiledCache.has(key);
       };
@@ -2305,20 +2363,26 @@
       let failed = 0;
       let cancelledCount = 0;
 
-      const runSingleRecipe = async (recipe) => {
+      const runSingleRecipe = async (recipe, inflightKey, pendingEntry) => {
         if (this._epoch !== runEpoch) {
+          if (this._pendingByKey.get(inflightKey) === pendingEntry) {
+            this._pendingByKey.delete(inflightKey);
+          }
           this._stats.prewarmCancelled += 1;
           return { key: recipe.key, kind: recipe.kind, status: 'cancelled' };
         }
 
         const acquired = await this._acquireSlot(runEpoch, maxConcurrency);
         if (!acquired || this._epoch !== runEpoch) {
+          if (this._pendingByKey.get(inflightKey) === pendingEntry) {
+            this._pendingByKey.delete(inflightKey);
+          }
           this._stats.prewarmCancelled += 1;
           return { key: recipe.key, kind: recipe.kind, status: 'cancelled' };
         }
 
         const inFlightEntry = { epoch: runEpoch, key: recipe.key, kind: recipe.kind };
-        this._inFlight.set(recipe.key, inFlightEntry);
+        this._inFlight.set(inflightKey, inFlightEntry);
 
         try {
           if (isCachedFn(recipe.key, recipe.kind, recipe)) {
@@ -2503,8 +2567,11 @@
             compileMs,
           };
         } finally {
-          if (this._inFlight.get(recipe.key) === inFlightEntry) {
-            this._inFlight.delete(recipe.key);
+          if (this._inFlight.get(inflightKey) === inFlightEntry) {
+            this._inFlight.delete(inflightKey);
+          }
+          if (this._pendingByKey.get(inflightKey) === pendingEntry) {
+            this._pendingByKey.delete(inflightKey);
           }
           this._releaseSlot(runEpoch);
         }
@@ -2543,7 +2610,8 @@
           continue;
         }
 
-        const existingPending = this._pendingByKey.get(sanitized.key);
+        const inflightKey = sanitized.kind === 'compute' ? `c:${sanitized.key}` : `r:${sanitized.key}`;
+        const existingPending = this._pendingByKey.get(inflightKey);
         if (existingPending && existingPending.epoch === runEpoch) {
           deduped += 1;
           this._stats.prewarmDeduped += 1;
@@ -2580,13 +2648,13 @@
 
         const idx = i;
         const pendingEntry = { epoch: runEpoch, promise: null };
-        const workPromise = runSingleRecipe(sanitized).finally(() => {
-          if (this._pendingByKey.get(sanitized.key) === pendingEntry) {
-            this._pendingByKey.delete(sanitized.key);
+        const workPromise = runSingleRecipe(sanitized, inflightKey, pendingEntry).finally(() => {
+          if (this._pendingByKey.get(inflightKey) === pendingEntry) {
+            this._pendingByKey.delete(inflightKey);
           }
         });
         pendingEntry.promise = workPromise;
-        this._pendingByKey.set(sanitized.key, pendingEntry);
+        this._pendingByKey.set(inflightKey, pendingEntry);
 
         tasks.push(
           workPromise.then((outcome) => {
@@ -2631,6 +2699,7 @@
       return {
         recorded: this._stats.recorded,
         manifestSize: this._manifest.size,
+        compiledCacheSize: this._compiledCache.size,
         prewarmAttempted: this._stats.prewarmAttempted,
         prewarmSucceeded: this._stats.prewarmSucceeded,
         prewarmSkippedCached: this._stats.prewarmSkippedCached,
@@ -2638,6 +2707,7 @@
         prewarmCancelled: this._stats.prewarmCancelled,
         prewarmDeduped: this._stats.prewarmDeduped,
         inFlight: this._inFlight.size,
+        peakActiveCompiles: this._peakActiveCompiles,
         epoch: this._epoch,
         evictions: this._stats.evictions,
       };
@@ -2652,6 +2722,7 @@
       this._stats.prewarmCancelled = 0;
       this._stats.prewarmDeduped = 0;
       this._stats.evictions = 0;
+      this._peakActiveCompiles = this._activeCompiles;
     }
   }
 

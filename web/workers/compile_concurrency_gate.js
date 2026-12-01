@@ -131,11 +131,27 @@
     if (options.force === true || options.drawn === true || options.demand === true) {
       return true;
     }
+    if (options.priorityTier === 0 || options.tier === 0) {
+      return true;
+    }
+    if (typeof options.priority === 'number' && Number.isFinite(options.priority) && options.priority >= 100) {
+      return true;
+    }
     if (typeof options.priority === 'string') {
       const p = options.priority.trim().toLowerCase();
       return p === 'critical' || p === 'urgent' || p === 'demand' || p === 'drawn';
     }
     return false;
+  }
+
+  function resolveGateLookupKey(key, options) {
+    if (key === undefined || key === null) {
+      return null;
+    }
+    if (options && typeof options === 'object' && typeof options.kind === 'string' && options.kind.length > 0) {
+      return `${options.kind}\0${key}`;
+    }
+    return key;
   }
 
   class CompileConcurrencyGate {
@@ -168,11 +184,14 @@
       this._inFlightMax = 0;
       this._compileGated = 0;
       this._compileGatedForced = 0;
+      this._compileCoalesced = 0;
       this._queue = [];
       this._queueHead = 0;
       this._queuedCount = 0;
       this._queuedByKey = new Map();
+      this._inFlightByKey = new Map();
       this._generation = 0;
+      this._pumping = false;
     }
 
     get cap() {
@@ -210,18 +229,36 @@
       return this._cap;
     }
 
-    isQueued(key) {
-      return key !== undefined && key !== null && this._queuedByKey.has(key);
+    isQueued(key, kind = null) {
+      if (key === undefined || key === null) return false;
+      if (typeof kind === 'string' && kind.length > 0) {
+        return this._queuedByKey.has(`${kind}\0${key}`);
+      }
+      return this._queuedByKey.has(key);
+    }
+
+    isInFlight(key, kind = null) {
+      if (key === undefined || key === null) return false;
+      const lookupKey = typeof kind === 'string' && kind.length > 0 ? `${kind}\0${key}` : key;
+      const rec = this._inFlightByKey.get(lookupKey);
+      return rec !== undefined && rec.generation === this._generation;
+    }
+
+    hasPending(key, kind = null) {
+      return this.isInFlight(key, kind) || this.isQueued(key, kind);
     }
 
     /**
      * Run an async pipeline compilation function subject to the concurrency cap.
-     * Forced/draw-needed calls bypass the cap immediately and increment `compileGatedForced`.
+     * Duplicate concurrent requests sharing the same non-null `key` are coalesced onto the
+     * in-flight or queued compilation unless `options.coalesce === false`.
+     * Forced/draw-needed calls bypass the cap immediately (or promote a queued entry for `key`)
+     * and increment `compileGatedForced`.
      *
      * @template T
      * @param {string | number | bigint | null | undefined} key
      * @param {() => Promise<T> | T} taskFn
-     * @param {{ force?: boolean, priority?: string, drawn?: boolean, demand?: boolean } | null} [options]
+     * @param {{ force?: boolean, priority?: string | number, priorityTier?: number, tier?: number, drawn?: boolean, demand?: boolean, coalesce?: boolean, kind?: string } | null} [options]
      * @returns {Promise<T | null>}
      */
     run(key, taskFn, options = null) {
@@ -229,13 +266,38 @@
         return Promise.reject(new TypeError('CompileConcurrencyGate.run requires a task function'));
       }
 
+      const lookupKey = resolveGateLookupKey(key, options);
+      const allowCoalesce = lookupKey !== null && (!options || options.coalesce !== false);
       const force = isForcedOptions(options);
+
+      if (allowCoalesce) {
+        const active = this._inFlightByKey.get(lookupKey);
+        if (active !== undefined && active.generation === this._generation) {
+          this._compileCoalesced += 1;
+          return active.promise;
+        }
+        const queued = this._queuedByKey.get(lookupKey);
+        if (queued !== undefined) {
+          const targetEntry = Array.isArray(queued) ? queued[0] : queued;
+          if (targetEntry && targetEntry.state === 'queued' && targetEntry.generation === this._generation) {
+            const queuedPromise = targetEntry.promise;
+            this._compileCoalesced += 1;
+            if (force) {
+              this._removeIndexedEntry(lookupKey, targetEntry);
+              this._startQueuedEntry(targetEntry, true);
+              this._compactQueueIfNeeded();
+            }
+            return queuedPromise;
+          }
+        }
+      }
+
       const underCap = this._cap === 0 || this._inFlight < this._cap;
       if (underCap || force) {
         if (!underCap && force) {
           this._compileGatedForced += 1;
         }
-        return this._launchImmediate(taskFn);
+        return this._launchImmediate(taskFn, allowCoalesce ? lookupKey : null);
       }
 
       if (this._queuedCount >= this._maxQueueSize) {
@@ -249,22 +311,29 @@
       this._compileGated += 1;
       const generation = this._generation;
 
-      return new Promise((resolve, reject) => {
-        const entry = {
-          key: key !== undefined && key !== null ? key : null,
-          taskFn,
-          resolve,
-          reject,
-          generation,
-          state: 'queued',
-          slotIndex: this._queue.length,
-        };
-        this._queue.push(entry);
-        this._queuedCount += 1;
-        if (entry.key !== null) {
-          this._indexQueuedEntry(entry.key, entry);
-        }
+      let resolveFn;
+      let rejectFn;
+      const promise = new Promise((resolve, reject) => {
+        resolveFn = resolve;
+        rejectFn = reject;
       });
+      const entry = {
+        key: lookupKey,
+        coalesceKey: allowCoalesce ? lookupKey : null,
+        taskFn,
+        resolve: resolveFn,
+        reject: rejectFn,
+        promise,
+        generation,
+        state: 'queued',
+        slotIndex: this._queue.length,
+      };
+      this._queue.push(entry);
+      this._queuedCount += 1;
+      if (entry.key !== null) {
+        this._indexQueuedEntry(entry.key, entry);
+      }
+      return promise;
     }
 
     /**
@@ -272,17 +341,19 @@
      * active draw or compute dispatch needs it.
      *
      * @param {string | number | bigint} key
+     * @param {string | null} [kind]
      * @returns {boolean} True if at least one queued entry for `key` was promoted immediately.
      */
-    promote(key) {
+    promote(key, kind = null) {
       if (key === undefined || key === null) {
         return false;
       }
-      const existing = this._queuedByKey.get(key);
+      const lookupKey = typeof kind === 'string' && kind.length > 0 ? `${kind}\0${key}` : key;
+      const existing = this._queuedByKey.get(lookupKey);
       if (existing === undefined) {
         return false;
       }
-      this._queuedByKey.delete(key);
+      this._queuedByKey.delete(lookupKey);
 
       let promotedAny = false;
       if (Array.isArray(existing)) {
@@ -311,6 +382,7 @@
       this._queueHead = 0;
       this._queuedCount = 0;
       this._queuedByKey.clear();
+      this._inFlightByKey.clear();
 
       for (let i = head; i < q.length; i += 1) {
         const entry = q[i];
@@ -318,8 +390,14 @@
           continue;
         }
         entry.state = 'cancelled';
+        const resolve = entry.resolve;
         entry.taskFn = null;
-        entry.resolve(null);
+        entry.resolve = null;
+        entry.reject = null;
+        entry.promise = null;
+        if (resolve) {
+          resolve(null);
+        }
       }
     }
 
@@ -334,6 +412,7 @@
     resetStats() {
       this._compileGated = 0;
       this._compileGatedForced = 0;
+      this._compileCoalesced = 0;
       this._inFlightMax = this._inFlight;
     }
 
@@ -346,6 +425,7 @@
         queued: this._queuedCount,
         compileGated: this._compileGated,
         compileGatedForced: this._compileGatedForced,
+        compileCoalesced: this._compileCoalesced,
         compileInflightMax: this._inFlightMax,
         maxQueueSize: this._maxQueueSize,
       };
@@ -405,14 +485,22 @@
       this._pump();
     }
 
-    _launchImmediate(taskFn) {
+    _launchImmediate(taskFn, coalesceKey = null) {
       const slotGen = this._acquireSlot();
       let released = false;
+      let inflightRecord = null;
       const release = () => {
         if (released) {
           return;
         }
         released = true;
+        if (
+          coalesceKey !== null &&
+          inflightRecord !== null &&
+          this._inFlightByKey.get(coalesceKey) === inflightRecord
+        ) {
+          this._inFlightByKey.delete(coalesceKey);
+        }
         this._releaseSlot(slotGen);
       };
 
@@ -424,7 +512,7 @@
         return Promise.reject(err);
       }
 
-      return Promise.resolve(result).then(
+      const trackedPromise = Promise.resolve(result).then(
         (value) => {
           release();
           return value;
@@ -434,6 +522,13 @@
           throw err;
         }
       );
+
+      if (coalesceKey !== null && !released && slotGen === this._generation) {
+        inflightRecord = { promise: trackedPromise, generation: slotGen };
+        this._inFlightByKey.set(coalesceKey, inflightRecord);
+      }
+
+      return trackedPromise;
     }
 
     _startQueuedEntry(entry, isForced) {
@@ -453,8 +548,14 @@
         this._compileGatedForced += 1;
       }
       const fn = entry.taskFn;
+      const resolve = entry.resolve;
+      const reject = entry.reject;
+      const coalesceKey = entry.coalesceKey !== undefined ? entry.coalesceKey : null;
       entry.taskFn = null;
-      this._launchImmediate(fn).then(entry.resolve, entry.reject);
+      entry.resolve = null;
+      entry.reject = null;
+      entry.promise = null;
+      this._launchImmediate(fn, coalesceKey).then(resolve, reject);
       return true;
     }
 
@@ -484,30 +585,35 @@
     }
 
     _pump() {
-      if (this._queuedCount === 0) {
+      if (this._pumping || this._queuedCount === 0) {
         return;
       }
-      while (this._queuedCount > 0 && (this._cap === 0 || this._inFlight < this._cap)) {
-        const q = this._queue;
-        while (this._queueHead < q.length && q[this._queueHead] === null) {
+      this._pumping = true;
+      try {
+        while (this._queuedCount > 0 && (this._cap === 0 || this._inFlight < this._cap)) {
+          const q = this._queue;
+          while (this._queueHead < q.length && q[this._queueHead] === null) {
+            this._queueHead += 1;
+          }
+          if (this._queueHead >= q.length) {
+            q.length = 0;
+            this._queueHead = 0;
+            this._queuedCount = 0;
+            break;
+          }
+          const entry = q[this._queueHead];
+          q[this._queueHead] = null;
           this._queueHead += 1;
+          if (!entry || entry.state !== 'queued') {
+            continue;
+          }
+          this._removeIndexedEntry(entry.key, entry);
+          this._startQueuedEntry(entry, false);
         }
-        if (this._queueHead >= q.length) {
-          q.length = 0;
-          this._queueHead = 0;
-          this._queuedCount = 0;
-          break;
-        }
-        const entry = q[this._queueHead];
-        q[this._queueHead] = null;
-        this._queueHead += 1;
-        if (!entry || entry.state !== 'queued') {
-          continue;
-        }
-        this._removeIndexedEntry(entry.key, entry);
-        this._startQueuedEntry(entry, false);
+        this._compactQueueIfNeeded();
+      } finally {
+        this._pumping = false;
       }
-      this._compactQueueIfNeeded();
     }
   }
 
@@ -593,6 +699,7 @@
           : 'unknown_ram',
       compileGated: nonNeg(raw.compileGated),
       compileGatedForced: nonNeg(raw.compileGatedForced),
+      compileCoalesced: nonNeg(raw.compileCoalesced),
       compileInflightMax: nonNeg(raw.compileInflightMax),
       inFlight: nonNeg(raw.inFlight),
       queued: nonNeg(raw.queued),

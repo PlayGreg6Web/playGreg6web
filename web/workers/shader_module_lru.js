@@ -14,6 +14,7 @@
 
 (function (root) {
   const DEFAULT_MAX_LIVE_SHADER_MODULES = 32;
+  const DEFAULT_MAX_WGSL_BYTES = 8 * 1024 * 1024;
   const ESTIMATED_SHADER_MODULE_AST_BYTES = 4 * 1024 * 1024;
   const MAX_TRACKED_EVICTED_IDS = 16384;
 
@@ -25,6 +26,40 @@
       return Math.floor(value);
     }
     return fallback;
+  }
+
+  function normalizeByteSize(value) {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      return Math.floor(value);
+    }
+    return 0;
+  }
+
+  function resolveMaxWgslBytes(options) {
+    if (options && typeof options === 'object') {
+      if (options.disableShaderModuleLru === true) {
+        return Infinity;
+      }
+      if (options.maxResidentWgslBytes !== undefined) {
+        if (options.maxResidentWgslBytes === null) {
+          return Infinity;
+        }
+        return normalizeMaxLive(options.maxResidentWgslBytes, DEFAULT_MAX_WGSL_BYTES);
+      }
+      if (options.maxWgslBytes !== undefined) {
+        if (options.maxWgslBytes === null) {
+          return Infinity;
+        }
+        return normalizeMaxLive(options.maxWgslBytes, DEFAULT_MAX_WGSL_BYTES);
+      }
+      if (options.maxBytes !== undefined) {
+        if (options.maxBytes === null) {
+          return Infinity;
+        }
+        return normalizeMaxLive(options.maxBytes, DEFAULT_MAX_WGSL_BYTES);
+      }
+    }
+    return DEFAULT_MAX_WGSL_BYTES;
   }
 
   function resolveMaxLiveShaderModules(options) {
@@ -67,29 +102,45 @@
    */
   class ShaderModuleLru {
     /**
-     * @param {{ maxLive?: number | null, maxEntries?: number | null } | number} [options]
+     * @param {{ maxLive?: number | null, maxEntries?: number | null, maxWgslBytes?: number | null, maxBytes?: number | null } | number} [options]
      */
     constructor(options = null) {
       if (typeof options === 'number') {
         this._maxLive = normalizeMaxLive(options, DEFAULT_MAX_LIVE_SHADER_MODULES);
+        this._maxBytes = DEFAULT_MAX_WGSL_BYTES;
       } else {
         this._maxLive = resolveMaxLiveShaderModules(options);
+        this._maxBytes = resolveMaxWgslBytes(options);
       }
-      // Insertion-ordered Map: oldest first, most-recently-used last. Value is always 1.
+      // Insertion-ordered Map: oldest first, most-recently-used last.
+      // Value is the tracked WGSL byte size (non-negative integer) for zero-alloc byte budgeting.
       this._entries = new Map();
       this._tailId = undefined;
       // Ref-counted pin map: id -> positive integer pin count.
       this._pins = new Map();
       // Bounded set of IDs evicted by this LRU and not yet re-materialized or deleted.
       this._evictedIds = new Set();
-      // Cumulative telemetry counters.
+      // Resident & cumulative telemetry counters.
+      this._residentBytes = 0;
+      this._peakBytes = 0;
       this._peakLiveCount = 0;
+      this._hits = 0;
+      this._misses = 0;
       this._evictions = 0;
+      this._byteEvictions = 0;
       this._rematerializations = 0;
     }
 
     get maxLive() {
       return this._maxLive;
+    }
+
+    get maxBytes() {
+      return this._maxBytes;
+    }
+
+    get maxWgslBytes() {
+      return this._maxBytes;
     }
 
     get size() {
@@ -98,6 +149,34 @@
 
     get liveCount() {
       return this._entries.size;
+    }
+
+    get residentCount() {
+      return this._entries.size;
+    }
+
+    get residentBytes() {
+      return this._residentBytes;
+    }
+
+    get residentWgslBytes() {
+      return this._residentBytes;
+    }
+
+    get peakBytes() {
+      return this._peakBytes;
+    }
+
+    get peakWgslBytes() {
+      return this._peakBytes;
+    }
+
+    get hits() {
+      return this._hits;
+    }
+
+    get misses() {
+      return this._misses;
     }
 
     get empty() {
@@ -114,6 +193,10 @@
 
     get evictions() {
       return this._evictions;
+    }
+
+    get byteEvictions() {
+      return this._byteEvictions;
     }
 
     get rematerializations() {
@@ -133,28 +216,72 @@
       return this._maxLive;
     }
 
+    setMaxBytes(maxBytes) {
+      if (maxBytes === null || maxBytes === Infinity) {
+        this._maxBytes = Infinity;
+        return this._maxBytes;
+      }
+      this._maxBytes = normalizeMaxLive(maxBytes, this._maxBytes);
+      return this._maxBytes;
+    }
+
+    setMaxWgslBytes(maxWgslBytes) {
+      return this.setMaxBytes(maxWgslBytes);
+    }
+
+    getEntryBytes(id) {
+      const val = this._entries.get(id);
+      return val !== undefined ? val : 0;
+    }
+
     /**
-     * Mark `id` as most-recently-used. O(1); zero Map mutations & zero allocations when already tail.
+     * Mark `id` as most-recently-used. O(1); zero Map mutations & zero allocations when already tail
+     * and byte size is unchanged.
      *
      * @param {number | string} id
+     * @param {number} [byteSize]
      */
-    touch(id) {
+    touch(id, byteSize) {
       if (this._evictedIds.size > 0) {
         this._evictedIds.delete(id);
       }
-      if (this._entries.has(id)) {
-        if (this._tailId !== id) {
-          this._entries.delete(id);
-          this._entries.set(id, 1);
-          this._tailId = id;
+      const prevBytes = this._entries.get(id);
+      if (prevBytes !== undefined) {
+        this._hits += 1;
+        const nextBytes = byteSize !== undefined ? normalizeByteSize(byteSize) : prevBytes;
+        if (nextBytes !== prevBytes) {
+          this._residentBytes += nextBytes - prevBytes;
+          if (this._residentBytes < 0) {
+            this._residentBytes = 0;
+          }
+          if (this._residentBytes > this._peakBytes) {
+            this._peakBytes = this._residentBytes;
+          }
+          if (this._tailId === id) {
+            this._entries.set(id, nextBytes);
+            return;
+          }
+        } else if (this._tailId === id) {
+          return;
         }
+        this._entries.delete(id);
+        this._entries.set(id, nextBytes);
+        this._tailId = id;
         return;
       }
-      this._entries.set(id, 1);
+      this._misses += 1;
+      const bytes = byteSize !== undefined ? normalizeByteSize(byteSize) : 0;
+      this._entries.set(id, bytes);
       this._tailId = id;
       const liveNow = this._entries.size;
       if (liveNow > this._peakLiveCount) {
         this._peakLiveCount = liveNow;
+      }
+      if (bytes > 0) {
+        this._residentBytes += bytes;
+        if (this._residentBytes > this._peakBytes) {
+          this._peakBytes = this._residentBytes;
+        }
       }
     }
 
@@ -174,13 +301,14 @@
      * Record that a previously evicted module `id` was re-materialized and is live again.
      *
      * @param {number | string} id
+     * @param {number} [byteSize]
      */
-    recordRematerialization(id) {
+    recordRematerialization(id, byteSize) {
       if (this._evictedIds.size > 0) {
         this._evictedIds.delete(id);
       }
       this._rematerializations += 1;
-      this.touch(id);
+      this.touch(id, byteSize);
     }
 
     /**
@@ -232,11 +360,23 @@
       if (this._evictedIds.size > 0) {
         this._evictedIds.delete(id);
       }
-      const had = this._entries.delete(id);
-      if (had && this._tailId === id) {
+      const bytes = this._entries.get(id);
+      if (bytes === undefined) {
+        return false;
+      }
+      this._entries.delete(id);
+      if (bytes > 0) {
+        this._residentBytes -= bytes;
+        if (this._residentBytes < 0 || this._entries.size === 0) {
+          this._residentBytes = 0;
+        }
+      } else if (this._entries.size === 0) {
+        this._residentBytes = 0;
+      }
+      if (this._tailId === id) {
         this._tailId = undefined;
       }
-      return had;
+      return true;
     }
 
     erase(id) {
@@ -244,13 +384,14 @@
     }
 
     /**
-     * Evict oldest unpinned entries until `liveCount <= targetMaxLive` or no evictable entries remain.
+     * Evict oldest unpinned entries until both `liveCount <= targetMaxLive` AND
+     * `residentBytes <= targetMaxBytes` (or no evictable entries remain).
      * Pinned entries (and entries for which `canEvict(id)` returns false) are skipped without stopping
      * the scan so older/next evictable entries are still reclaimed.
      * Removes each evicted `id` from the LRU BEFORE invoking `onEvict(id)`.
      *
      * Accepted call forms (zero-alloc when reusing an options object):
-     *   evictIfNeeded({ maxLive?, canEvict?, onEvict? })
+     *   evictIfNeeded({ maxLive?, maxBytes?, maxWgslBytes?, canEvict?, onEvict? })
      *   evictIfNeeded(maxLive, canEvict, onEvict)
      *   evictIfNeeded(canEvict, onEvict)
      *
@@ -258,6 +399,7 @@
      */
     evictIfNeeded(maxLiveOrOpts, canEvictArg, onEvictArg) {
       let targetMax = this._maxLive;
+      let targetMaxBytes = this._maxBytes;
       let canEvict = null;
       let onEvict = null;
 
@@ -272,27 +414,47 @@
         if (maxLiveOrOpts.maxLive !== undefined) {
           targetMax = normalizeMaxLive(maxLiveOrOpts.maxLive, this._maxLive);
         }
+        if (maxLiveOrOpts.maxWgslBytes !== undefined) {
+          targetMaxBytes =
+            maxLiveOrOpts.maxWgslBytes === null
+              ? Infinity
+              : normalizeMaxLive(maxLiveOrOpts.maxWgslBytes, this._maxBytes);
+        } else if (maxLiveOrOpts.maxBytes !== undefined) {
+          targetMaxBytes =
+            maxLiveOrOpts.maxBytes === null
+              ? Infinity
+              : normalizeMaxLive(maxLiveOrOpts.maxBytes, this._maxBytes);
+        }
         canEvict = typeof maxLiveOrOpts.canEvict === 'function' ? maxLiveOrOpts.canEvict : null;
         onEvict = typeof maxLiveOrOpts.onEvict === 'function' ? maxLiveOrOpts.onEvict : null;
       }
 
-      if (this._entries.size <= targetMax) {
+      if (this._entries.size <= targetMax && this._residentBytes <= targetMaxBytes) {
         return 0;
       }
 
       let evicted = 0;
-      const hasPins = this._pins.size > 0;
       for (const id of this._entries.keys()) {
-        if (this._entries.size <= targetMax) {
+        if (this._entries.size <= targetMax && this._residentBytes <= targetMaxBytes) {
           break;
         }
-        if (hasPins && this._pins.has(id)) {
+        if (this._pins.size > 0 && this._pins.has(id)) {
           continue;
         }
         if (canEvict !== null && !canEvict(id)) {
           continue;
         }
+        const byteOnly = this._entries.size <= targetMax && this._residentBytes > targetMaxBytes;
+        const entryBytes = this._entries.get(id) || 0;
         this._entries.delete(id);
+        if (entryBytes > 0) {
+          this._residentBytes -= entryBytes;
+          if (this._residentBytes < 0 || this._entries.size === 0) {
+            this._residentBytes = 0;
+          }
+        } else if (this._entries.size === 0) {
+          this._residentBytes = 0;
+        }
         if (this._tailId === id) {
           this._tailId = undefined;
         }
@@ -304,6 +466,9 @@
         }
         this._evictedIds.add(id);
         this._evictions += 1;
+        if (byteOnly) {
+          this._byteEvictions += 1;
+        }
         evicted += 1;
         if (onEvict !== null) {
           onEvict(id);
@@ -323,24 +488,75 @@
       this._pins.clear();
       this._evictedIds.clear();
       this._tailId = undefined;
+      this._residentBytes = 0;
       if (options && typeof options === 'object' && options.resetCounters === true) {
         this.resetStats();
       }
     }
 
+    onDeviceLost(options = null) {
+      this.clear(options);
+    }
+
     resetStats() {
       this._peakLiveCount = this._entries.size;
+      this._peakBytes = this._residentBytes;
+      this._hits = 0;
+      this._misses = 0;
       this._evictions = 0;
+      this._byteEvictions = 0;
       this._rematerializations = 0;
     }
 
     getStats() {
-      return {
+      const stats = {
         maxLive: this._maxLive,
         liveCount: this._entries.size,
         peakLiveCount: this._peakLiveCount,
         pinnedCount: this._pins.size,
         evictions: this._evictions,
+        rematerializations: this._rematerializations,
+        evictedPendingCount: this._evictedIds.size,
+      };
+      // Additive hit/miss & WGSL byte-budget telemetry exposed as non-enumerable properties so
+      // legacy deepEqual snapshots keep their exact own-enumerable shape while callers reading
+      // stats.hits / misses / residentCount / residentWgslBytes / peakBytes work seamlessly.
+      Object.defineProperties(stats, {
+        hits: { value: this._hits, enumerable: false, configurable: true },
+        misses: { value: this._misses, enumerable: false, configurable: true },
+        residentCount: { value: this._entries.size, enumerable: false, configurable: true },
+        residentBytes: { value: this._residentBytes, enumerable: false, configurable: true },
+        residentWgslBytes: { value: this._residentBytes, enumerable: false, configurable: true },
+        peakBytes: { value: this._peakBytes, enumerable: false, configurable: true },
+        peakWgslBytes: { value: this._peakBytes, enumerable: false, configurable: true },
+        maxBytes: { value: this._maxBytes, enumerable: false, configurable: true },
+        maxWgslBytes: { value: this._maxBytes, enumerable: false, configurable: true },
+        byteEvictions: { value: this._byteEvictions, enumerable: false, configurable: true },
+      });
+      return stats;
+    }
+
+    /**
+     * Return an all-enumerable telemetry snapshot including count, byte budget, hits, misses,
+     * pins, evictions, and rematerializations.
+     */
+    getTelemetry() {
+      return {
+        maxLive: this._maxLive,
+        maxBytes: this._maxBytes,
+        maxWgslBytes: this._maxBytes,
+        liveCount: this._entries.size,
+        residentCount: this._entries.size,
+        peakLiveCount: this._peakLiveCount,
+        residentBytes: this._residentBytes,
+        residentWgslBytes: this._residentBytes,
+        peakBytes: this._peakBytes,
+        peakWgslBytes: this._peakBytes,
+        pinnedCount: this._pins.size,
+        hits: this._hits,
+        misses: this._misses,
+        evictions: this._evictions,
+        byteEvictions: this._byteEvictions,
         rematerializations: this._rematerializations,
         evictedPendingCount: this._evictedIds.size,
       };
@@ -456,6 +672,36 @@
     return null;
   }
 
+  function resolveEntryWgslBytes(entry) {
+    if (!entry || typeof entry !== 'object') {
+      return 0;
+    }
+    if (typeof entry.wgslBytes === 'number' && Number.isFinite(entry.wgslBytes) && entry.wgslBytes > 0) {
+      return Math.floor(entry.wgslBytes);
+    }
+    if (typeof entry.codeLen === 'number' && Number.isFinite(entry.codeLen) && entry.codeLen > 0) {
+      return Math.floor(entry.codeLen);
+    }
+    if (typeof entry.code === 'string' && entry.code.length > 0) {
+      return entry.code.length;
+    }
+    return 0;
+  }
+
+  function packCacheCanRematerializeHash(pc, lookupHash) {
+    if (!pc) return false;
+    const key = normalizePackHashKey(pc, lookupHash);
+    if (key !== null) {
+      return packCacheCanReadSync(pc, key) || typeof pc.getWgslAsync === 'function';
+    }
+    if (typeof pc.getWgsl === 'function' || typeof pc.getEntry === 'function') {
+      // Custom mock pack caches without `.has()` are still re-materializable if they expose
+      // synchronous `getWgsl`/`getEntry` and aren't ranged.
+      return pc.isRanged !== true && typeof pc.has !== 'function';
+    }
+    return false;
+  }
+
   function canRematerializePackShaderEntry(processor, entry) {
     if (!processor || !entry || entry.source !== 'pack') {
       return false;
@@ -471,28 +717,14 @@
     if (rangedRef && rangedRef.packCache && typeof rangedRef.packCache.getWgslAsync === 'function') {
       return true;
     }
-    const candidates = [
-      processor.wgslPackCache || null,
-      (processor.shaderFallbackRouter && processor.shaderFallbackRouter._packLoader) || null,
-    ];
-    for (let i = 0; i < candidates.length; i += 1) {
-      const pc = candidates[i];
-      if (!pc) continue;
-      const key = normalizePackHashKey(pc, lookupHash);
-      if (key !== null) {
-        if (
-          packCacheCanReadSync(pc, key) ||
-          typeof pc.getWgslAsync === 'function'
-        ) {
-          return true;
-        }
-      } else if (typeof pc.getWgsl === 'function' || typeof pc.getEntry === 'function') {
-        // Custom mock pack caches without `.has()` are still re-materializable if they expose
-        // synchronous `getWgsl`/`getEntry` and aren't ranged.
-        if (pc.isRanged !== true && typeof pc.has !== 'function') {
-          return true;
-        }
-      }
+    const primaryPack = processor.wgslPackCache || null;
+    if (primaryPack && packCacheCanRematerializeHash(primaryPack, lookupHash)) {
+      return true;
+    }
+    const routerPack =
+      (processor.shaderFallbackRouter && processor.shaderFallbackRouter._packLoader) || null;
+    if (routerPack && routerPack !== primaryPack && packCacheCanRematerializeHash(routerPack, lookupHash)) {
+      return true;
     }
     return false;
   }
@@ -510,65 +742,67 @@
     );
   }
 
+  function tryLookupPackWgslSync(pc, lookupHash) {
+    if (!pc) return null;
+    const key = normalizePackHashKey(pc, lookupHash);
+    const effectiveKey = key !== null ? key : lookupHash;
+    if (key !== null && !packCacheCanReadSync(pc, key)) {
+      return null;
+    }
+    const hadCachedText =
+      typeof pc.hasCachedWgslText === 'function' ? Boolean(pc.hasCachedWgslText(effectiveKey)) : true;
+    let wgsl = null;
+    if (typeof pc.getWgsl === 'function') {
+      try {
+        const hit = pc.getWgsl(effectiveKey);
+        if (typeof hit === 'string' && hit.length > 0) {
+          wgsl = hit;
+        } else if (hit && typeof hit.wgsl === 'string' && hit.wgsl.length > 0) {
+          wgsl = hit.wgsl;
+        }
+      } catch (_) {
+        wgsl = null;
+      }
+    }
+    if (!wgsl && typeof pc.getEntry === 'function') {
+      try {
+        const rec = pc.getEntry(effectiveKey);
+        if (rec && typeof rec.wgsl === 'string' && rec.wgsl.length > 0) {
+          wgsl = rec.wgsl;
+        }
+      } catch (_) {
+        wgsl = null;
+      }
+    }
+    if (!wgsl) return null;
+    return {
+      wgsl,
+      packCache: pc,
+      key: effectiveKey,
+      releaseAfterCompile: !hadCachedText && typeof pc.releaseWgslText === 'function',
+    };
+  }
+
   function lookupPackWgslSyncForRematerialize(processor, entry) {
     const lookupHash = getEntryLookupHash(entry);
     if (!lookupHash) {
       return null;
     }
-    const candidates = [];
-    if (entry._rangedPackRef && entry._rangedPackRef.packCache) {
-      candidates.push(entry._rangedPackRef.packCache);
+    const rangedPack = entry._rangedPackRef && entry._rangedPackRef.packCache ? entry._rangedPackRef.packCache : null;
+    if (rangedPack) {
+      const hit = tryLookupPackWgslSync(rangedPack, lookupHash);
+      if (hit) return hit;
     }
-    if (processor.wgslPackCache && candidates.indexOf(processor.wgslPackCache) === -1) {
-      candidates.push(processor.wgslPackCache);
+    const primaryPack = processor.wgslPackCache || null;
+    if (primaryPack && primaryPack !== rangedPack) {
+      const hit = tryLookupPackWgslSync(primaryPack, lookupHash);
+      if (hit) return hit;
     }
     const routerPack =
-      processor.shaderFallbackRouter && processor.shaderFallbackRouter._packLoader;
-    if (routerPack && candidates.indexOf(routerPack) === -1) {
-      candidates.push(routerPack);
-    }
-
-    for (let i = 0; i < candidates.length; i += 1) {
-      const pc = candidates[i];
-      if (!pc) continue;
-      const key = normalizePackHashKey(pc, lookupHash);
-      const effectiveKey = key !== null ? key : lookupHash;
-      if (key !== null && !packCacheCanReadSync(pc, key)) {
-        continue;
-      }
-      const hadCachedText =
-        typeof pc.hasCachedWgslText === 'function' ? Boolean(pc.hasCachedWgslText(effectiveKey)) : true;
-      let wgsl = null;
-      if (typeof pc.getWgsl === 'function') {
-        try {
-          const hit = pc.getWgsl(effectiveKey);
-          if (typeof hit === 'string' && hit.length > 0) {
-            wgsl = hit;
-          } else if (hit && typeof hit.wgsl === 'string' && hit.wgsl.length > 0) {
-            wgsl = hit.wgsl;
-          }
-        } catch (_) {
-          wgsl = null;
-        }
-      }
-      if (!wgsl && typeof pc.getEntry === 'function') {
-        try {
-          const rec = pc.getEntry(effectiveKey);
-          if (rec && typeof rec.wgsl === 'string' && rec.wgsl.length > 0) {
-            wgsl = rec.wgsl;
-          }
-        } catch (_) {
-          wgsl = null;
-        }
-      }
-      if (wgsl) {
-        return {
-          wgsl,
-          packCache: pc,
-          key: effectiveKey,
-          releaseAfterCompile: !hadCachedText && typeof pc.releaseWgslText === 'function',
-        };
-      }
+      (processor.shaderFallbackRouter && processor.shaderFallbackRouter._packLoader) || null;
+    if (routerPack && routerPack !== rangedPack && routerPack !== primaryPack) {
+      const hit = tryLookupPackWgslSync(routerPack, lookupHash);
+      if (hit) return hit;
     }
     return null;
   }
@@ -595,36 +829,39 @@
     return null;
   }
 
+  function packCacheHasNonRangedSyncBacking(pc, lookupHash) {
+    if (!pc) return false;
+    if (pc._shaderEntries instanceof Map || pc._entriesByHash instanceof Map) {
+      const key = normalizePackHashKey(pc, lookupHash);
+      if (key !== null) {
+        const rec = lookupPackRecord(pc, key);
+        if (rec && !isPackRanged(rec.pack)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (isPackRanged(pc)) {
+      return false;
+    }
+    const key = normalizePackHashKey(pc, lookupHash);
+    return (
+      (key !== null || typeof pc.has !== 'function') &&
+      (typeof pc.getWgsl === 'function' || typeof pc.getEntry === 'function')
+    );
+  }
+
   function hasNonRangedSyncPackBacking(processor, entry) {
     const lookupHash = getEntryLookupHash(entry);
     if (!lookupHash) return false;
-    const candidates = [
-      processor.wgslPackCache || null,
-      (processor.shaderFallbackRouter && processor.shaderFallbackRouter._packLoader) || null,
-    ];
-    for (let i = 0; i < candidates.length; i += 1) {
-      const pc = candidates[i];
-      if (!pc) continue;
-      if (pc._shaderEntries instanceof Map || pc._entriesByHash instanceof Map) {
-        const key = normalizePackHashKey(pc, lookupHash);
-        if (key !== null) {
-          const rec = lookupPackRecord(pc, key);
-          if (rec && !isPackRanged(rec.pack)) {
-            return true;
-          }
-        }
-        continue;
-      }
-      if (isPackRanged(pc)) {
-        continue;
-      }
-      const key = normalizePackHashKey(pc, lookupHash);
-      if (
-        (key !== null || typeof pc.has !== 'function') &&
-        (typeof pc.getWgsl === 'function' || typeof pc.getEntry === 'function')
-      ) {
-        return true;
-      }
+    const primaryPack = processor.wgslPackCache || null;
+    if (primaryPack && packCacheHasNonRangedSyncBacking(primaryPack, lookupHash)) {
+      return true;
+    }
+    const routerPack =
+      (processor.shaderFallbackRouter && processor.shaderFallbackRouter._packLoader) || null;
+    if (routerPack && routerPack !== primaryPack && packCacheHasNonRangedSyncBacking(routerPack, lookupHash)) {
+      return true;
     }
     return false;
   }
@@ -655,6 +892,7 @@
     processor.shaderModuleLru = processor._shaderModuleLru;
     processor._shaderModuleLruEvictOpts = {
       maxLive: processor._shaderModuleLru.maxLive,
+      maxBytes: processor._shaderModuleLru.maxBytes,
       canEvict: (id) => {
         if (isReferencedByPendingRangedPipeline(processor, id)) {
           return false;
@@ -721,26 +959,34 @@
     if (!lru || !isEvictablePackShaderEntry(processor, entry)) {
       return false;
     }
+    const wgslBytes = resolveEntryWgslBytes(entry);
     if (entry._evictedByLru === true || lru.wasEvicted(id)) {
       entry._evictedByLru = false;
-      lru.recordRematerialization(id);
+      lru.recordRematerialization(id, wgslBytes);
     } else {
-      lru.touch(id);
+      lru.touch(id, wgslBytes);
     }
     return true;
   }
 
-  function evictColdShaderModulesForProcessor(processor, maxLive) {
+  function evictColdShaderModulesForProcessor(processor, maxLive, maxBytes) {
     const lru = processor && processor._shaderModuleLru;
     if (!lru || lru.liveCount === 0) {
       return 0;
     }
     const targetMax = maxLive !== undefined ? normalizeMaxLive(maxLive, lru.maxLive) : lru.maxLive;
-    if (lru.liveCount <= targetMax) {
+    const targetMaxBytes =
+      maxBytes !== undefined
+        ? maxBytes === null
+          ? Infinity
+          : normalizeMaxLive(maxBytes, lru.maxBytes)
+        : lru.maxBytes;
+    if (lru.liveCount <= targetMax && lru.residentBytes <= targetMaxBytes) {
       return 0;
     }
     const opts = processor._shaderModuleLruEvictOpts;
     opts.maxLive = targetMax;
+    opts.maxBytes = targetMaxBytes;
     return lru.evictIfNeeded(opts);
   }
 
@@ -762,6 +1008,10 @@
       try {
         compiled = processor._compileShaderModuleEntry(id, entry, false);
       } finally {
+        if (!compiled) {
+          entry.code = prevCode;
+          entry.codeLen = prevCodeLen;
+        }
         if (syncHit.releaseAfterCompile) {
           try {
             syncHit.packCache.releaseWgslText(syncHit.key);
@@ -771,8 +1021,6 @@
         }
       }
       if (!compiled) {
-        entry.code = prevCode;
-        entry.codeLen = prevCodeLen;
         return null;
       }
       return compiled;
@@ -854,8 +1102,10 @@
 
   const exportedApi = Object.freeze({
     DEFAULT_MAX_LIVE_SHADER_MODULES,
+    DEFAULT_MAX_WGSL_BYTES,
     ESTIMATED_SHADER_MODULE_AST_BYTES,
     resolveMaxLiveShaderModules,
+    resolveMaxWgslBytes,
     ShaderModuleLru,
     createShaderModuleLru,
     isEvictablePackShaderEntry,
