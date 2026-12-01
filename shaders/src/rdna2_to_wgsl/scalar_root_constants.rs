@@ -33,7 +33,7 @@ use super::isa_helpers::{
     vopc_sdwab_sdst,
 };
 use super::origin_analysis::{initial_user_sgpr_base, initial_user_sgpr_limit};
-use super::origin_lattice::{sop1_reads_pair, sop1_writes_pair};
+use super::origin_lattice::{decode_const_lane_index, sop1_reads_pair, sop1_writes_pair};
 use super::types::{CbvRefSource, WgslBindingSource};
 
 /// One contiguous (non-barrier-separated) block of scalar-read console user-data SGPRs backed by
@@ -435,6 +435,7 @@ fn classify_binding_source_sgprs(
     smem_rbw_mask: u64,
     non_rc_mask: &mut u64,
     known_rc_mask: &mut u64,
+    has_sm66_implicit_heap: &mut bool,
 ) {
     match src {
         WgslBindingSource::Table { user_sgpr, .. } => {
@@ -490,6 +491,7 @@ fn classify_binding_source_sgprs(
         }
         WgslBindingSource::CbvIndexedResourceHeap(h)
         | WgslBindingSource::CbvIndexedSamplerHeap(h) => {
+            *has_sm66_implicit_heap = true;
             classify_cbv_ref_sgprs(h.cbv, user_limit, smem_rbw_mask, non_rc_mask, known_rc_mask);
             if let Some(idx_off) = h.index_offset {
                 mark_u64(idx_off.user_sgpr, user_limit, known_rc_mask);
@@ -497,6 +499,7 @@ fn classify_binding_source_sgprs(
         }
         WgslBindingSource::LaneIndexedResourceHeap(h)
         | WgslBindingSource::LaneIndexedSamplerHeap(h) => {
+            *has_sm66_implicit_heap = true;
             if let Some(wb) = h.window_base {
                 classify_cbv_ref_sgprs(
                     wb.cbv,
@@ -514,6 +517,251 @@ fn classify_binding_source_sgprs(
     }
 }
 
+/// Maximum distinct VGPRs tracked for exact `(vgpr, lane)` SGPR spill/reload demand (`v_writelane_b32`
+/// / `v_readlane_b32`). RDNA2 has 106 SGPRs total and each VGPR holds 32–64 spill lanes, so 16
+/// slots covers >512 simultaneous spilled SGPRs with zero heap allocation in the dataflow loop.
+const MAX_TRACKED_SPILL_VGPRS: usize = 16;
+
+struct SpillVgprTable {
+    slot_of_vgpr: [u8; 256],
+    slot_count: usize,
+    read_as_vector: [bool; 256],
+}
+
+#[inline]
+fn is_vop3_ternary(op: u16) -> bool {
+    matches!(
+        op,
+        0x100
+            | 0x101
+            | 0x128..=0x12A
+            | 0x140..=0x165
+            | 0x16D..=0x171
+            | 0x178
+            | 0x340..=0x35F
+            | 0x36D..=0x372
+            | 0x377
+            | 0x378
+    )
+}
+
+#[inline]
+fn mark_src_vgpr_read(src: u16, read_as_vector: &mut [bool; 256]) {
+    if (256..=511).contains(&src) {
+        read_as_vector[(src - 256) as usize] = true;
+    }
+}
+
+fn collect_spill_vgpr_table(active: &[Rdna2Instruction]) -> SpillVgprTable {
+    let mut slot_of_vgpr = [u8::MAX; 256];
+    let mut slot_count = 0usize;
+    let mut read_as_vector = [false; 256];
+
+    for inst in active {
+        if inst.truncated {
+            continue;
+        }
+        match &inst.detail {
+            Rdna2Detail::Vop1 { op, vdst, src0, .. } => {
+                if !matches!(*op, 0x00 | 0x1B | 0x41) {
+                    mark_src_vgpr_read(*src0, &mut read_as_vector);
+                    if *op == 0x65 {
+                        read_as_vector[usize::from(*vdst)] = true;
+                    }
+                }
+            }
+            Rdna2Detail::Vopc { vsrc1, src0, .. } => {
+                mark_src_vgpr_read(*src0, &mut read_as_vector);
+                read_as_vector[usize::from(*vsrc1)] = true;
+            }
+            Rdna2Detail::Vop2 {
+                op,
+                vdst,
+                vsrc1,
+                src0,
+                ..
+            } => {
+                mark_src_vgpr_read(*src0, &mut read_as_vector);
+                read_as_vector[usize::from(*vsrc1)] = true;
+                if matches!(*op, 0x02 | 0x06 | 0x1F | 0x2B | 0x36 | 0x3C) {
+                    read_as_vector[usize::from(*vdst)] = true;
+                }
+            }
+            Rdna2Detail::Vop3 {
+                op,
+                vdst,
+                src0,
+                src1,
+                src2,
+                literal,
+                ..
+            } => {
+                if *op == 0x361 {
+                    if decode_const_lane_index(*src1, *literal).is_some() {
+                        let idx = usize::from(*vdst);
+                        if slot_of_vgpr[idx] == u8::MAX && slot_count < MAX_TRACKED_SPILL_VGPRS {
+                            slot_of_vgpr[idx] = slot_count as u8;
+                            slot_count += 1;
+                        }
+                    }
+                } else if *op == 0x360 {
+                    // Tracked via per-lane spill slots in `step_demand_backward`.
+                } else if !matches!(*op, 0x180 | 0x19B | 0x1C1) && !vop3_is_interp_f16(*op) {
+                    mark_src_vgpr_read(*src0, &mut read_as_vector);
+                    if !(0x180..=0x1FF).contains(op) {
+                        mark_src_vgpr_read(*src1, &mut read_as_vector);
+                        if matches!(*op, 0x2FF..=0x301) && (256..=510).contains(src1) {
+                            mark_src_vgpr_read(*src1 + 1, &mut read_as_vector);
+                        }
+                    }
+                    if is_vop3_ternary(*op) {
+                        mark_src_vgpr_read(*src2, &mut read_as_vector);
+                    }
+                    if matches!(*op, 0x102 | 0x106 | 0x11F | 0x12B | 0x136 | 0x13C | 0x1E5) {
+                        read_as_vector[usize::from(*vdst)] = true;
+                    }
+                }
+            }
+            Rdna2Detail::Vop3P {
+                op,
+                src0,
+                src1,
+                src2,
+                ..
+            } => {
+                mark_src_vgpr_read(*src0, &mut read_as_vector);
+                mark_src_vgpr_read(*src1, &mut read_as_vector);
+                if vop3p_is_ternary(*op) {
+                    mark_src_vgpr_read(*src2, &mut read_as_vector);
+                }
+            }
+            Rdna2Detail::Mubuf {
+                op,
+                offen,
+                idxen,
+                vaddr,
+                vdata,
+                ..
+            } => {
+                if *offen || *idxen {
+                    read_as_vector[usize::from(*vaddr)] = true;
+                    if *offen
+                        && *idxen
+                        && let Some(v) = checked_vgpr_reg(*vaddr, 1)
+                    {
+                        read_as_vector[usize::from(v)] = true;
+                    }
+                }
+                if let Some(buf_op) = mubuf_storage_op(*op)
+                    && buf_op.is_store()
+                {
+                    for d in 0..buf_op.vdata_count() {
+                        if let Some(v) = checked_vgpr_reg(*vdata, d) {
+                            read_as_vector[usize::from(v)] = true;
+                        }
+                    }
+                }
+            }
+            Rdna2Detail::Mtbuf {
+                op,
+                offen,
+                idxen,
+                vaddr,
+                vdata,
+                ..
+            } => {
+                if *offen || *idxen {
+                    read_as_vector[usize::from(*vaddr)] = true;
+                    if *offen
+                        && *idxen
+                        && let Some(v) = checked_vgpr_reg(*vaddr, 1)
+                    {
+                        read_as_vector[usize::from(v)] = true;
+                    }
+                }
+                if let Some(buf_op) = mtbuf_storage_op(*op)
+                    && buf_op.is_store()
+                {
+                    for d in 0..buf_op.vdata_count() {
+                        if let Some(v) = checked_vgpr_reg(*vdata, d) {
+                            read_as_vector[usize::from(v)] = true;
+                        }
+                    }
+                }
+            }
+            Rdna2Detail::Mimg {
+                op,
+                vaddr,
+                nsize,
+                nsa_vaddrs,
+                vdata,
+                ..
+            } => {
+                for a in 0..8u8 {
+                    if let Some(v) = mimg_addr_vgpr(*vaddr, *nsize, nsa_vaddrs, a) {
+                        read_as_vector[usize::from(v)] = true;
+                    }
+                }
+                if let Some(layout) = mimg_addr_layout(*op)
+                    && layout.is_store
+                {
+                    for d in 0..4u8 {
+                        if let Some(v) = checked_vgpr_reg(*vdata, d) {
+                            read_as_vector[usize::from(v)] = true;
+                        }
+                    }
+                }
+            }
+            Rdna2Detail::Exp {
+                en, compr, vsrc, ..
+            } => {
+                if *compr {
+                    if (*en & 0b0001) != 0 {
+                        read_as_vector[usize::from(vsrc[0])] = true;
+                    }
+                    if (*en & 0b0100) != 0 {
+                        read_as_vector[usize::from(vsrc[1])] = true;
+                    }
+                } else {
+                    for (idx, &reg) in vsrc.iter().enumerate() {
+                        if (*en & (1 << idx)) != 0 {
+                            read_as_vector[usize::from(reg)] = true;
+                        }
+                    }
+                }
+            }
+            Rdna2Detail::Ds {
+                addr, data0, data1, ..
+            } => {
+                read_as_vector[usize::from(*addr)] = true;
+                read_as_vector[usize::from(*data0)] = true;
+                read_as_vector[usize::from(*data1)] = true;
+            }
+            Rdna2Detail::Flat { addr, data, .. } => {
+                read_as_vector[usize::from(*addr)] = true;
+                if let Some(v) = checked_vgpr_reg(*addr, 1) {
+                    read_as_vector[usize::from(v)] = true;
+                }
+                for d in 0..4u8 {
+                    if let Some(v) = checked_vgpr_reg(*data, d) {
+                        read_as_vector[usize::from(v)] = true;
+                    }
+                }
+            }
+            Rdna2Detail::Vintrp { vsrc, .. } => {
+                read_as_vector[usize::from(*vsrc)] = true;
+            }
+            _ => {}
+        }
+    }
+
+    SpillVgprTable {
+        slot_of_vgpr,
+        slot_count,
+        read_as_vector,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 struct LiveDemandState {
     scalar_sgprs: u128,
@@ -522,17 +770,70 @@ struct LiveDemandState {
     scalar_exec: bool,
     ptr_sgprs: u128,
     ptr_scc: bool,
+    scalar_lanes: [u64; MAX_TRACKED_SPILL_VGPRS],
+    ptr_lanes: [u64; MAX_TRACKED_SPILL_VGPRS],
 }
 
 impl LiveDemandState {
     #[inline]
-    fn join_from(&mut self, other: Self) {
+    fn join_from(&mut self, other: Self, spill_slots: usize) {
         self.scalar_sgprs |= other.scalar_sgprs;
         self.scalar_scc |= other.scalar_scc;
         self.scalar_m0 |= other.scalar_m0;
         self.scalar_exec |= other.scalar_exec;
         self.ptr_sgprs |= other.ptr_sgprs;
         self.ptr_scc |= other.ptr_scc;
+        for i in 0..spill_slots {
+            self.scalar_lanes[i] |= other.scalar_lanes[i];
+            self.ptr_lanes[i] |= other.ptr_lanes[i];
+        }
+    }
+
+    #[inline]
+    fn lane_in_scalar(self, slot: u8, lane: u8) -> bool {
+        (self.scalar_lanes[usize::from(slot)] & (1u64 << (lane & 63))) != 0
+    }
+
+    #[inline]
+    fn lane_in_ptr(self, slot: u8, lane: u8) -> bool {
+        (self.ptr_lanes[usize::from(slot)] & (1u64 << (lane & 63))) != 0
+    }
+
+    #[inline]
+    fn any_lane_in_scalar(self, slot: u8) -> bool {
+        self.scalar_lanes[usize::from(slot)] != 0
+    }
+
+    #[inline]
+    fn any_lane_in_ptr(self, slot: u8) -> bool {
+        self.ptr_lanes[usize::from(slot)] != 0
+    }
+
+    #[inline]
+    fn add_scalar_lane(&mut self, slot: u8, lane: u8) {
+        self.scalar_lanes[usize::from(slot)] |= 1u64 << (lane & 63);
+    }
+
+    #[inline]
+    fn add_ptr_lane(&mut self, slot: u8, lane: u8) {
+        self.ptr_lanes[usize::from(slot)] |= 1u64 << (lane & 63);
+    }
+
+    #[inline]
+    fn add_scalar_all_lanes(&mut self, slot: u8) {
+        self.scalar_lanes[usize::from(slot)] = u64::MAX;
+    }
+
+    #[inline]
+    fn add_ptr_all_lanes(&mut self, slot: u8) {
+        self.ptr_lanes[usize::from(slot)] = u64::MAX;
+    }
+
+    #[inline]
+    fn kill_lane(&mut self, slot: u8, lane: u8) {
+        let mask = !(1u64 << (lane & 63));
+        self.scalar_lanes[usize::from(slot)] &= mask;
+        self.ptr_lanes[usize::from(slot)] &= mask;
     }
 
     #[inline]
@@ -611,12 +912,16 @@ impl LiveDemandState {
 
     #[inline]
     fn add_ptr_src(&mut self, src: u16, pair: bool) {
-        if src <= u16::from(MAX_SGPR_INDEX) {
-            let r = src as u8;
-            self.ptr_sgprs |= Self::sgpr_bit(r);
-            if pair && let Some(hi) = checked_sgpr_reg(r, 1) {
-                self.ptr_sgprs |= Self::sgpr_bit(hi);
+        match src {
+            0..=105 => {
+                let r = src as u8;
+                self.ptr_sgprs |= Self::sgpr_bit(r);
+                if pair && let Some(hi) = checked_sgpr_reg(r, 1) {
+                    self.ptr_sgprs |= Self::sgpr_bit(hi);
+                }
             }
+            253 => self.ptr_scc = true,
+            _ => {}
         }
     }
 
@@ -642,6 +947,7 @@ fn step_demand_backward(
     rodata_smem_pool_loads: &BTreeMap<usize, usize>,
     rodata_buf_loads: &BTreeMap<usize, usize>,
     vertex_storage_buf_insts: &BTreeSet<usize>,
+    spill_vgprs: &SpillVgprTable,
 ) {
     if inst.truncated {
         return;
@@ -786,8 +1092,11 @@ fn step_demand_backward(
                 *op,
                 0x00..=0x05 | 0x0A | 0x0B | 0x0E..=0x13 | 0x32..=0x34
             );
-            let ptr_needed =
-                ptr_op && (state.dst_in_ptr(*sdst, writes_pair) || (writes_scc && state.ptr_scc));
+            let is_lshl_add = matches!(*op, 0x2E..=0x31);
+            let dst_or_scc_ptr =
+                state.dst_in_ptr(*sdst, writes_pair) || (writes_scc && state.ptr_scc);
+            let ptr_needed = ptr_op && dst_or_scc_ptr;
+            let lshl_add_ptr_needed = is_lshl_add && dst_or_scc_ptr;
 
             state.kill_reg(*sdst, writes_pair);
             if writes_scc {
@@ -804,9 +1113,13 @@ fn step_demand_backward(
             if ptr_needed {
                 state.add_ptr_src(u16::from(*ssrc0), p0);
                 state.add_ptr_src(u16::from(*ssrc1), p1);
-                if reads_scc {
+                if matches!(*op, 0x04 | 0x05) {
                     state.ptr_scc = true;
                 }
+            } else if lshl_add_ptr_needed {
+                // `s_lshl{1..4}_add_u32 sdst, sIndex, sBase`: only the unshifted `ssrc1` is the
+                // descriptor-table / heap base pointer (`ssrc0` is a scaled index).
+                state.add_ptr_src(u16::from(*ssrc1), false);
             }
         }
         Rdna2Detail::Smem {
@@ -818,14 +1131,18 @@ fn step_demand_backward(
         } => {
             if let Some(count) = smem_load_dword_count(*op) {
                 state.kill_range(*sdata, count);
-                if vsharp_fetch_insts.contains(&inst_idx)
-                    || rodata_smem_const_loads.contains_key(&inst_idx)
-                {
+                if rodata_smem_const_loads.contains_key(&inst_idx) {
                     return;
                 }
-                if *soffset != 0x7D {
+                let is_vsharp_fetch = vsharp_fetch_insts.contains(&inst_idx);
+                if !is_vsharp_fetch && *soffset != 0x7D {
                     state.add_scalar_src(u16::from(*soffset), false);
                 }
+                // Even when a V#/T#/S# descriptor fetch is elided in WGSL (`vsharp_fetch_insts`),
+                // its `sbase` SGPR pair is still a descriptor-table or SM 6.6 implicit resource/
+                // sampler heap base pointer and must propagate `ptr_sgprs` backward (critical for
+                // `lane_indexed_*` / `cbv_indexed_*` / unresolved dynamic-offset heap fetches
+                // whose `WgslBindingSource` does not carry `base_user_sgpr`, #663).
                 if !rodata_smem_pool_loads.contains_key(&inst_idx) {
                     let base_count: u8 = if matches!(*op, 0x08..=0x0C) { 4 } else { 2 };
                     if let Some(base_reg) = checked_descriptor_sgpr(*sbase, 2) {
@@ -872,6 +1189,7 @@ fn step_demand_backward(
             src0,
             src1,
             src2,
+            literal,
             ..
         } => {
             if matches!(*op, 0x180 | 0x19B | 0x1C1) || vop3_is_interp_f16(*op) {
@@ -882,15 +1200,86 @@ fn step_demand_backward(
             }
             if *op <= 0xFF {
                 state.kill_reg(*vdst & 0x7F, true);
-            } else if matches!(*op, 0x182 | 0x360) {
+            } else if *op == 0x182 {
                 let sd = *vdst & 0x7F;
                 let needed = state.dst_in_scalar(sd, false) || (sd == 124 && state.scalar_m0);
                 state.kill_reg(sd, false);
                 if needed {
                     state.add_scalar_src(*src0, false);
-                    if *op == 0x360 {
-                        state.add_scalar_src(*src1, false);
+                }
+                return;
+            } else if *op == 0x360 {
+                // `v_readlane_b32 sdst, vsrc0, lane`: propagate both scalar and pointer-base
+                // demand backward into the spilled `(vgpr, lane)` slot so SGPR spills of
+                // implicit resource-heap base pointers stay classified as pointers (#663).
+                let sd = *vdst & 0x7F;
+                let scalar_needed =
+                    state.dst_in_scalar(sd, false) || (sd == 124 && state.scalar_m0);
+                let ptr_needed = state.dst_in_ptr(sd, false);
+                state.kill_reg(sd, false);
+                if (256..=511).contains(src0) {
+                    let vsrc = (*src0 - 256) as u8;
+                    let slot = spill_vgprs.slot_of_vgpr[usize::from(vsrc)];
+                    if slot != u8::MAX {
+                        if let Some(lane) = decode_const_lane_index(*src1, *literal) {
+                            if scalar_needed {
+                                state.add_scalar_lane(slot, lane);
+                            }
+                            if ptr_needed {
+                                state.add_ptr_lane(slot, lane);
+                            }
+                        } else {
+                            if scalar_needed {
+                                state.add_scalar_src(*src1, false);
+                                state.add_scalar_all_lanes(slot);
+                            }
+                            if ptr_needed {
+                                state.add_ptr_all_lanes(slot);
+                            }
+                        }
+                        return;
                     }
+                }
+                if scalar_needed {
+                    state.add_scalar_src(*src0, false);
+                    state.add_scalar_src(*src1, false);
+                }
+                if ptr_needed {
+                    state.add_ptr_src(*src0, false);
+                }
+                return;
+            } else if *op == 0x361 {
+                // `v_writelane_b32 vdst, src0, lane`: an SGPR-to-VGPR spill must only propagate
+                // scalar/pointer demand that is actually consumed from `(vdst, lane)` (or from
+                // lane 0 when `vdst` is read as a regular vector VGPR), never unconditionally
+                // turning a spilled implicit heap pointer into a scalar root constant (#663).
+                let vidx = usize::from(*vdst);
+                let slot = spill_vgprs.slot_of_vgpr[vidx];
+                if slot != u8::MAX {
+                    let vec_read = spill_vgprs.read_as_vector[vidx];
+                    if let Some(lane) = decode_const_lane_index(*src1, *literal) {
+                        let scalar_needed =
+                            state.lane_in_scalar(slot, lane) || (lane == 0 && vec_read);
+                        let ptr_needed = state.lane_in_ptr(slot, lane);
+                        state.kill_lane(slot, lane);
+                        if scalar_needed {
+                            state.add_scalar_src(*src0, false);
+                        }
+                        if ptr_needed {
+                            state.add_ptr_src(*src0, false);
+                        }
+                    } else {
+                        if state.any_lane_in_scalar(slot) || vec_read {
+                            state.add_scalar_src(*src0, false);
+                            state.add_scalar_src(*src1, false);
+                        }
+                        if state.any_lane_in_ptr(slot) {
+                            state.add_ptr_src(*src0, false);
+                        }
+                    }
+                } else {
+                    state.add_scalar_src(*src0, false);
+                    state.add_scalar_src(*src1, false);
                 }
                 return;
             }
@@ -898,20 +1287,7 @@ fn step_demand_backward(
             if !(0x180..=0x1FF).contains(op) {
                 state.add_scalar_src(*src1, matches!(*op, 0x2FF..=0x301 | 0x364));
             }
-            let is_ternary = matches!(
-                *op,
-                0x100
-                    | 0x101
-                    | 0x128..=0x12A
-                    | 0x140..=0x165
-                    | 0x16D..=0x171
-                    | 0x178
-                    | 0x340..=0x35F
-                    | 0x36D..=0x372
-                    | 0x377
-                    | 0x378
-            );
-            if is_ternary {
+            if is_vop3_ternary(*op) {
                 state.add_scalar_src(*src2, false);
             }
         }
@@ -1034,6 +1410,7 @@ pub(super) fn infer_scalar_root_const_blocks(
 
     let mut non_rc_mask: u64 = smem_rbw_mask;
     let mut known_rc_mask: u64 = 0;
+    let mut has_sm66_implicit_heap = false;
     for &(r, _) in compute_seed_wg_sgprs {
         mark_u64(u32::from(r), user_limit, &mut non_rc_mask);
     }
@@ -1044,6 +1421,7 @@ pub(super) fn infer_scalar_root_const_blocks(
             smem_rbw_mask,
             &mut non_rc_mask,
             &mut known_rc_mask,
+            &mut has_sm66_implicit_heap,
         );
     }
     let dispatch_keys = inst_storage_buf_dispatches
@@ -1067,6 +1445,7 @@ pub(super) fn infer_scalar_root_const_blocks(
                 smem_rbw_mask,
                 &mut non_rc_mask,
                 &mut known_rc_mask,
+                &mut has_sm66_implicit_heap,
             );
         }
     }
@@ -1075,10 +1454,12 @@ pub(super) fn infer_scalar_root_const_blocks(
     let Some(entry) = cfg.entry() else {
         return Vec::new();
     };
+    let spill_vgprs = collect_spill_vgpr_table(active);
     let num_blocks = cfg.blocks.len();
     let mut block_in = vec![LiveDemandState::default(); num_blocks];
 
-    // Monotone backward dataflow fixpoint on `(scalar_sgprs, scalar_scc/m0/exec, ptr_sgprs, ptr_scc)`.
+    // Monotone backward dataflow fixpoint on
+    // `(scalar_sgprs, scalar_scc/m0/exec, ptr_sgprs, ptr_scc, scalar_lanes, ptr_lanes)`.
     loop {
         let mut changed = false;
         for bid in (0..num_blocks).rev() {
@@ -1089,7 +1470,7 @@ pub(super) fn infer_scalar_root_const_blocks(
             let mut state = LiveDemandState::default();
             for succ in block.terminator.successors() {
                 if let Some(&succ_in) = block_in.get(succ) {
-                    state.join_from(succ_in);
+                    state.join_from(succ_in, spill_vgprs.slot_count);
                 }
             }
             if let Terminator::CondBranch { kind, .. } = block.terminator {
@@ -1112,6 +1493,7 @@ pub(super) fn infer_scalar_root_const_blocks(
                         rodata_smem_pool_loads,
                         rodata_buf_loads,
                         vertex_storage_buf_insts,
+                        &spill_vgprs,
                     );
                 }
             }
@@ -1129,11 +1511,37 @@ pub(super) fn infer_scalar_root_const_blocks(
 
     // Fold unresolved pointer-base SGPRs into `non_rc_mask` (never overriding proven root-constant
     // indices in `known_rc_mask`).
+    let mut inferred_ptr_mask: u64 = 0;
     for r in user_base..user_limit {
         let bit64 = 1u64 << r;
         let bit128 = 1u128 << r;
         if (entry_demand.ptr_sgprs & bit128) != 0 && (known_rc_mask & bit64) == 0 {
+            if (non_rc_mask & bit64) == 0 {
+                inferred_ptr_mask |= bit64;
+            }
             non_rc_mask |= bit64;
+        }
+    }
+
+    // On non-mesh compute stages using SM 6.6 directly-indexed descriptor heaps (`lane_indexed_*`
+    // / `cbv_indexed_*`), the console appends `s_res`/`s_smp` strictly after all explicit root
+    // parameters (`base + total_root_dwords`), immediately followed by hardware `TGID.x/y/z`
+    // (`runtime/gpu/stage_reflection.cpp`). When an inferred heap-pointer SGPR `r` sits strictly
+    // above all explicit root-parameter SGPRs (and no explicit binding or `known_rc_mask` exists
+    // above `r`), no explicit `Constants32Bit` root parameter can occupy `>= r` (#663).
+    if stage == ShaderStage::Compute && !is_mesh && has_sm66_implicit_heap && inferred_ptr_mask != 0
+    {
+        let explicit_any_mask = (non_rc_mask & !inferred_ptr_mask) | known_rc_mask;
+        let max_explicit = if explicit_any_mask == 0 {
+            None
+        } else {
+            Some((63 - explicit_any_mask.leading_zeros()) as u8)
+        };
+        let trailing_heap_sgpr = (user_base..user_limit).find(|&r| {
+            (inferred_ptr_mask & (1u64 << r)) != 0 && max_explicit.is_none_or(|max_e| r > max_e)
+        });
+        if let Some(heap_sgpr) = trailing_heap_sgpr {
+            user_limit = user_limit.min(heap_sgpr);
         }
     }
 
@@ -1184,4 +1592,335 @@ pub(super) fn infer_scalar_root_const_blocks(
     flush_segment(&mut seg_anchor_min, &mut seg_scalars, &mut blocks);
 
     blocks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rdna2::decode_program;
+    use crate::rdna2_to_wgsl::tests::{
+        assert_naga_wgsl_valid, enc_exp, enc_mimg, enc_mubuf_full, enc_smem, enc_sop1, enc_sop2,
+        enc_sopp, enc_vop1, enc_vop2, enc_vop3, enc_vopc, words_to_bytes,
+    };
+    use crate::rdna2_to_wgsl::translate_rdna2_to_wgsl;
+    use crate::rdna2_to_wgsl::types::{
+        LaneIndexedHeapSource, Rdna2StageOverride, Rdna2TranslateOptions, Rdna2WgslOutput,
+        WgslBindingInfo,
+    };
+
+    fn translate_stage(words: &[u32], stage: Rdna2StageOverride) -> Rdna2WgslOutput {
+        let bytes = words_to_bytes(words);
+        translate_rdna2_to_wgsl(
+            &bytes,
+            &Rdna2TranslateOptions {
+                stage,
+                ..Rdna2TranslateOptions::default()
+            },
+        )
+        .expect("translate_rdna2_to_wgsl should succeed")
+    }
+
+    fn root_const_sgprs(bindings: &[WgslBindingInfo]) -> Vec<u32> {
+        let mut out: Vec<u32> = bindings
+            .iter()
+            .filter_map(|b| match b.source {
+                Some(WgslBindingSource::RootConstants { user_sgpr }) => Some(user_sgpr),
+                _ => None,
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    #[test]
+    fn compute_implicit_heap_ptr_vsharp_fetch_carry_and_trailing_tgid_excluded() {
+        // Reproduces the live compute pattern (`0x4b6bf6db06efc497`, #663):
+        //   s4  = explicit DescriptorTable (output UAV at +0x00)
+        //   s5  = genuine 32-bit scalar root constant (MUST still emit RootConstants { user_sgpr: 5 })
+        //   s10 = SM 6.6 implicit resource heap pointer used in a lane-indexed waterfall
+        //         (`s_add_u32 s34, s10, s17; s_add_u32 s35, 0, src_scc; s_load_dwordx4 s[36:39], s[34:35], 0`)
+        //         where `s35` is also touched by a downstream scalar op on a join path.
+        //   s12 = undetected hardware TGID.x sitting above `s10 = s_res` (`s_mul_hi_u32 s33, s12, s33`).
+        let mut words = Vec::new();
+        // s4 table -> UAV V# in s[24:27]
+        words.push(enc_sop1(0x03, 8, 4));
+        words.push(enc_sop1(0x03, 9, 128));
+        words.extend_from_slice(&enc_smem(0x02, 24, 4, 0x7D, 0x00, false, false)); // idx 2
+        // Lane-indexed waterfall using implicit heap pointer s10:
+        words.push(enc_vop1(0x02, 17, 256 + 0)); // v_readfirstlane_b32 s17, v0
+        words.push(enc_vopc(0x52, 17, 0)); // v_cmpx_eq_i32 exec, s17, v0
+        words.push(enc_sop2(0x00, 34, 10, 17)); // s_add_u32 s34, s10, s17
+        words.push(enc_sop2(0x00, 35, 128, 253)); // s_add_u32 s35, 0, src_scc
+        words.extend_from_slice(&enc_smem(0x02, 36, 17, 0x7D, 0x00, false, false)); // s[36:39] <- [s34:s35]
+        // Spurious downstream scalar read of s35 (exact pattern that pulled s10 into scalar_sgprs)
+        words.push(enc_vop2(0x25, 2, 35, 0)); // v_add_nc_u32 v2, s35, v0
+        // Genuine scalar root constant s5 read before s10
+        words.push(enc_vop2(0x25, 2, 5, 2)); // v_add_nc_u32 v2, s5, v2
+        // Undetected TGID.x in s12 above s10 (`s_mul_hi_u32`)
+        words.push(enc_sop2(0x35, 33, 12, 128 + 3)); // s_mul_hi_u32 s33, s12, 3
+        words.push(enc_vop2(0x25, 2, 33, 2)); // v_add_nc_u32 v2, s33, v2
+        words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 0, 2, 6, 0x80));
+        words.push(enc_sopp(0x01, 0));
+
+        let bytes = words_to_bytes(&words);
+        let instructions = decode_program(&bytes);
+        let mut vsharp_fetch_insts = BTreeSet::new();
+        // Both s_load_dwordx4 instructions (table fetch & heap fetch) are elided V# fetches.
+        for (idx, inst) in instructions.iter().enumerate() {
+            if matches!(inst.detail, Rdna2Detail::Smem { op: 0x02, .. }) {
+                vsharp_fetch_insts.insert(idx);
+            }
+        }
+        assert_eq!(vsharp_fetch_insts.len(), 2);
+
+        let mut inst_storage_buf_keys = BTreeMap::new();
+        inst_storage_buf_keys.insert(
+            0,
+            ResourceKey::Table {
+                user_sgpr: 4,
+                table_byte_offset: 0,
+            },
+        );
+        inst_storage_buf_keys.insert(
+            1,
+            ResourceKey::LaneIndexedResourceHeap(LaneIndexedHeapSource {
+                max_count: 64,
+                shift: 5,
+                stride: 32,
+                window_base: None,
+            }),
+        );
+
+        let blocks = infer_scalar_root_const_blocks(
+            &instructions,
+            ShaderStage::Compute,
+            false,
+            &vsharp_fetch_insts,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &inst_storage_buf_keys,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+
+        assert_eq!(
+            blocks,
+            vec![ScalarRootConstBlock {
+                base_sgpr: 5,
+                dword_count: 1,
+                seeded_sgprs: vec![(5, 0)],
+            }],
+            "implicit heap ptr s10 and trailing TGID s12 must be excluded while preserving s5"
+        );
+    }
+
+    #[test]
+    fn compute_implicit_heap_ptr_spilled_via_writelane_and_reloaded_for_vsharp_fetch_excluded() {
+        // Reproduces the live compute pattern (`0x808981ad6b45ccf8`, `0xb360cd54d3865bcb`,
+        // `0x6d5ed78a88b906e4`, #663):
+        //   s4 = DescriptorTable 0 (UAV at +0x00)
+        //   s6 = SM 6.6 implicit resource heap pointer spilled via `v_writelane_b32 v125, s6, 38`,
+        //        then reloaded via `v_readlane_b32 s52, v125, 38; s_mov_b32 s53, 0` and used as the
+        //        base of a dynamically offset `s_load_dwordx8` T# fetch (`dynamic_offset_unbounded`).
+        let mut words = Vec::new();
+        // s4 table -> UAV V# s[24:27]
+        words.push(enc_sop1(0x03, 8, 4));
+        words.push(enc_sop1(0x03, 9, 128));
+        words.extend_from_slice(&enc_smem(0x02, 24, 4, 0x7D, 0x00, false, false));
+        // Spill s6 into v125 lane 38 (`v_writelane_b32 v125, s6, 38`)
+        words.extend_from_slice(&enc_vop3(0x361, 125, 6, 128 + 38, 0, false, 0, 0, 0));
+        // Compute dynamic unbounded byte offset in s63 from VGPR v0
+        words.push(enc_vop1(0x02, 63, 256 + 0)); // v_readfirstlane_b32 s63, v0
+        words.push(enc_sop2(0x1E, 63, 63, 128 + 5)); // s_lshl_b32 s63, s63, 5
+        // Reload s6 from v125[38] into s52, zero s53, fetch T# s[88:95]
+        words.extend_from_slice(&enc_vop3(0x360, 52, 256 + 125, 128 + 38, 0, false, 0, 0, 0));
+        words.push(enc_sop1(0x03, 53, 128)); // s_mov_b32 s53, 0
+        words.extend_from_slice(&enc_smem(0x03, 88, 26, 63, 0, false, false)); // s[88:95], s[52:53], s63
+        // Build inline S# in s[40:43] and sample the dynamically fetched T#
+        words.push(enc_sop1(0x03, 40, 128));
+        words.push(enc_sop1(0x03, 41, 128));
+        words.push(enc_sop1(0x03, 42, 128));
+        words.push(enc_sop1(0x03, 43, 128));
+        words.push(enc_vop1(0x01, 2, 128));
+        words.push(enc_vop1(0x01, 3, 128));
+        words.extend_from_slice(&enc_mimg(0x20, 0xF, 1, 2, 4, 22, 10)); // srsrc=22 (s88), ssamp=10 (s40)
+        words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 0, 4, 6, 0x80));
+        words.push(enc_sopp(0x01, 0));
+
+        let out = translate_stage(&words, Rdna2StageOverride::Compute);
+        assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+        assert_eq!(
+            root_const_sgprs(&out.bindings),
+            Vec::<u32>::new(),
+            "spilled implicit heap pointer s6 must NOT emit RootConstants: {:?}",
+            out.bindings
+        );
+        assert_naga_wgsl_valid(&out.wgsl);
+    }
+
+    #[test]
+    fn mesh_implicit_heap_ptr_spilled_and_xor_swapped_for_vsharp_fetch_excluded() {
+        // Reproduces the 185-hit live mesh pattern (`0x73e5786811b05e38` / `0x24765549c2a3acd4`, #663):
+        //   s16 = explicit DescriptorTable 0
+        //   s23 = SM 6.6 implicit resource heap pointer spilled via `v_writelane_b32 v167, s23, 0`,
+        //         overwritten during a scratch loop, restored via `v_readlane_b32 s12, v167, 0` +
+        //         3-instruction in-place `s_xor_b32` swap (leaving the loop scalar in `s12` and
+        //         the heap pointer back in `s23`), then copied to `s[24:25]` for `s_load_dwordx8`.
+        let mut words = Vec::new();
+        // Spill s23 into v167[0], overwrite s23 with scratch, then XOR-swap restore from v167[0]
+        words.extend_from_slice(&enc_vop3(0x361, 167, 23, 128 + 0, 0, false, 0, 0, 0));
+        words.push(enc_sop1(0x03, 23, 128 + 7)); // s23 = 7 (scratch)
+        words.extend_from_slice(&enc_vop3(0x360, 12, 256 + 167, 128 + 0, 0, false, 0, 0, 0));
+        words.push(enc_sop2(0x12, 23, 23, 12)); // s_xor_b32 s23, s23, s12
+        words.push(enc_sop2(0x12, 12, 23, 12)); // s_xor_b32 s12, s23, s12
+        words.push(enc_sop2(0x12, 23, 23, 12)); // s_xor_b32 s23, s23, s12
+        // Consume s12 as a scalar (loop result) so `scalar_sgprs` flows through the XOR swap
+        words.push(enc_vop2(0x25, 4, 12, 0));
+        // Move restored s23 into s24, zero s25, and fetch T# s[40:47] via `vsharp_fetch_insts`
+        words.push(enc_sop1(0x03, 24, 23));
+        words.push(enc_sop1(0x03, 25, 128));
+        words.push(enc_vop1(0x02, 63, 256 + 0));
+        words.push(enc_sop2(0x1E, 63, 63, 128 + 5));
+        words.extend_from_slice(&enc_smem(0x03, 40, 12, 63, 0, false, false)); // s[40:47], s[24:25], s63
+        words.push(enc_sopp(0x01, 0));
+
+        let bytes = words_to_bytes(&words);
+        let instructions = decode_program(&bytes);
+        let mut vsharp_fetch_insts = BTreeSet::new();
+        for (idx, inst) in instructions.iter().enumerate() {
+            if matches!(inst.detail, Rdna2Detail::Smem { op: 0x03, .. }) {
+                vsharp_fetch_insts.insert(idx);
+            }
+        }
+        assert_eq!(vsharp_fetch_insts.len(), 1);
+
+        let blocks = infer_scalar_root_const_blocks(
+            &instructions,
+            ShaderStage::Compute,
+            true,
+            &vsharp_fetch_insts,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+
+        assert!(
+            blocks.is_empty(),
+            "mesh implicit heap pointer s23 spilled + XOR-swapped must NOT emit RootConstants: {blocks:?}"
+        );
+    }
+
+    #[test]
+    fn spilled_genuine_scalar_root_constant_preserved_while_spilled_heap_ptr_splits_blocks() {
+        // Positive + negative combined regression test:
+        //   s10 = genuine 32-bit scalar root constant spilled to v125[5] and reloaded as scalar
+        //   s11 = implicit heap pointer spilled to v125[6] (same VGPR!) and reloaded ONLY for T# fetch
+        //   s12 = genuine 32-bit scalar root constant read directly
+        // Expected: TWO RootConstants blocks at user_sgpr 10 and 12 (s11 excluded AND splits them!).
+        let mut words = Vec::new();
+        // Spill s10 -> v125[5], spill s11 -> v125[6]
+        words.extend_from_slice(&enc_vop3(0x361, 125, 10, 128 + 5, 0, false, 0, 0, 0));
+        words.extend_from_slice(&enc_vop3(0x361, 125, 11, 128 + 6, 0, false, 0, 0, 0));
+        // Reload s11 from v125[6] -> s[30:31] -> dynamic T# fetch s[40:47] + sample
+        words.push(enc_vop1(0x02, 63, 256 + 0));
+        words.push(enc_sop2(0x1E, 63, 63, 128 + 5));
+        words.extend_from_slice(&enc_vop3(0x360, 30, 256 + 125, 128 + 6, 0, false, 0, 0, 0));
+        words.push(enc_sop1(0x03, 31, 128));
+        words.extend_from_slice(&enc_smem(0x03, 40, 15, 63, 0, false, false)); // s[40:47], s[30:31], s63
+        words.push(enc_sop1(0x03, 48, 128));
+        words.push(enc_sop1(0x03, 49, 128));
+        words.push(enc_sop1(0x03, 50, 128));
+        words.push(enc_sop1(0x03, 51, 128));
+        words.push(enc_vop1(0x01, 2, 128));
+        words.push(enc_vop1(0x01, 3, 128));
+        words.extend_from_slice(&enc_mimg(0x20, 0xF, 1, 2, 4, 10, 12)); // srsrc=10 (s40), ssamp=12 (s48)
+        // Reload genuine root constant s10 from v125[5] into s20 and consume it + direct s12
+        words.extend_from_slice(&enc_vop3(0x360, 20, 256 + 125, 128 + 5, 0, false, 0, 0, 0));
+        words.push(enc_vop2(0x03, 4, 20, 4)); // v4 = s20 + v4
+        words.push(enc_vop2(0x03, 5, 12, 5)); // v5 = s12 + v5
+        words.extend_from_slice(&enc_exp(12, 0xF, false, true, false, [4, 5, 6, 7]));
+        words.push(enc_sopp(0x01, 0));
+
+        let out = translate_stage(&words, Rdna2StageOverride::Vertex);
+        assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+        assert_eq!(
+            root_const_sgprs(&out.bindings),
+            vec![10, 12],
+            "spilled scalar s10 and direct scalar s12 must emit separate RootConstants split by spilled heap ptr s11: {:?}",
+            out.bindings
+        );
+        assert_naga_wgsl_valid(&out.wgsl);
+    }
+
+    #[test]
+    fn lshl4_add_u32_sampler_heap_excludes_base_preserves_scalar_root_const_index() {
+        // `s_lshl4_add_u32 s20, s10, s8` computes `(s10 << 4) + s8` (16-byte sampler heap indexing):
+        //   s8  = implicit sampler heap base pointer -> MUST be excluded from RootConstants
+        //   s10 = root constant index ALSO read as a scalar -> MUST stay RootConstants { user_sgpr: 10 }
+        let mut words = Vec::new();
+        words.push(enc_sop2(0x31, 20, 10, 8)); // s_lshl4_add_u32 s20, s10, s8
+        words.push(enc_sop1(0x03, 21, 128)); // s_mov_b32 s21, 0
+        words.extend_from_slice(&enc_smem(0x02, 24, 10, 0x7D, 0, false, false)); // s[24:27] <- [s20:s21]
+        words.push(enc_vop2(0x03, 4, 10, 0)); // scalar read of s10
+        words.extend_from_slice(&enc_exp(12, 0xF, false, true, false, [4, 4, 4, 4]));
+        words.push(enc_sopp(0x01, 0));
+
+        let bytes = words_to_bytes(&words);
+        let instructions = decode_program(&bytes);
+        let mut vsharp_fetch_insts = BTreeSet::new();
+        for (idx, inst) in instructions.iter().enumerate() {
+            if matches!(inst.detail, Rdna2Detail::Smem { op: 0x02, .. }) {
+                vsharp_fetch_insts.insert(idx);
+            }
+        }
+        assert_eq!(vsharp_fetch_insts.len(), 1);
+
+        let blocks = infer_scalar_root_const_blocks(
+            &instructions,
+            ShaderStage::Vertex,
+            false,
+            &vsharp_fetch_insts,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+
+        assert_eq!(
+            blocks,
+            vec![ScalarRootConstBlock {
+                base_sgpr: 10,
+                dword_count: 1,
+                seeded_sgprs: vec![(10, 0)],
+            }],
+            "s_lshl4_add_u32 must exclude base pointer s8 while preserving scalar root constant s10"
+        );
+    }
 }
