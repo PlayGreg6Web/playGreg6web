@@ -79,6 +79,14 @@ class BootSummaryTest(unittest.TestCase):
                       " + stacks 40.0 MiB + unattributed 8.0 GiB; gpu local 6.0 GiB, non-local 2.0 GiB", out)
         self.assertIn("host memory end:", out)
         self.assertIn("compile bursts: 3, peak +9.0 GiB (retained +1.0 GiB), up to 8 in flight", out)
+        self.assertNotIn("compile cap", out)
+        b["native_executor"] = {"compile_cap": 4, "compile_cap_source": "ram", "compile_cap_ram_mb": 16384,
+                                "compile_in_flight_max": 6, "compile_guard_limit": 8, "compile_gated": 120,
+                                "compile_gated_forced": 3, "compile_slot_timeouts": 1}
+        self.assertIn("compile cap: 4 (ram, 16 GiB RAM), in flight max 6 vs guard limit 8, held back 120 "
+                      "(3 built early for a draw), slot timeouts 1", bs.summarize(b))
+        b["native_executor"]["compile_cap"] = 0
+        self.assertIn("compile cap: not bounded", bs.summarize(b))
         self.assertNotIn("host memory", bs.summarize(base()))
         self.assertNotIn("compile bursts", bs.summarize(base() | {"host_memory": {"peak": None, "compile": {"bursts": 0}}}))
 

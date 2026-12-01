@@ -1,9 +1,12 @@
-// Native executor: how many pipeline compiles may run at once (#663). Every async pipeline is compiled by
-// DXC and the D3D12 driver on Dawn's own worker threads, and the title creates hundreds ahead of use; a
-// cold-cache boot measured ~+9 GiB private over a warm one, and a 16 GB machine cannot afford that. The cap
-// is taken from the machine's physical RAM unless a flag / env var overrides it, and bounds the pipeline
-// replay / prewarm builders and the title's own async creations (the surplus is deferred, not dropped: a
-// draw that needs a deferred pipeline builds it at once). Pure logic, no GPU.
+// Native executor: how many compiles may run at once (#663, #2419). Every pack shader a worker materializes and every
+// async pipeline (DXC + the D3D12 driver on Dawn's worker threads) is a "compile"; the title creates hundreds ahead of use
+// and a cold-cache boot measured ~+9 GiB private over a warm one, 866 compiles in flight at the peak. The browser budget
+// is `kBrowserCompileBudget` (the parity guard's burst limit), so the default cap is at most that on every host, lower on
+// small RAM, and `--compile-concurrency` / PG6_COMPILE_CONCURRENCY change it (0 = not bounded, for native-only experiments).
+// One counter covers the running shader jobs, the title's async pipelines, the replay / prewarm builders and the
+// synchronous creations; a creation that would start past the cap is deferred (not dropped) and built as slots free up.
+// A compile a draw needs now is the one exception, so the bound is the cap plus what one frame's wait budget forces.
+// Pure logic, no GPU.
 #pragma once
 
 #include <atomic>
@@ -28,14 +31,16 @@ inline const char* compile_cap_source_name(CompileCapSource s) noexcept {
     return "?";
 }
 
-// Default cap for `total_ram_bytes` of physical memory: <= 16 GiB -> 2, <= 32 GiB -> 4, more -> 6 (the pipeline
-// prewarm's builder count). Unknown RAM (0) -> 4. Small on purpose: every compile is a Dawn worker thread, and the
-// boot's thread budget and host private ceiling are fixed. `--compile-concurrency 0` lifts the cap.
+// Concurrent compiles the browser takes (tools/browser_parity_guard.py: more than 8 in flight is a warning).
+constexpr uint32_t kBrowserCompileBudget = 8;
+
+// Default cap for `total_ram_bytes` of physical memory: <= 16 GiB -> 4, <= 32 GiB -> 6, more -> the browser budget (8).
+// Unknown RAM (0) -> 4. Never above the browser budget.
 inline uint32_t compile_cap_for_ram(uint64_t total_ram_bytes) noexcept {
     if (total_ram_bytes == 0) return 4;
-    if (total_ram_bytes <= 16 * kCompileCapGiB) return 2;
-    if (total_ram_bytes <= 32 * kCompileCapGiB) return 4;
-    return 6;
+    if (total_ram_bytes <= 16 * kCompileCapGiB) return 4;
+    if (total_ram_bytes <= 32 * kCompileCapGiB) return 6;
+    return kBrowserCompileBudget;
 }
 
 // "N" -> N (0 = not bounded, clamped to kCompileCapMax). False (out untouched) on anything else.
@@ -78,8 +83,8 @@ inline uint32_t clamp_to_compile_cap(uint32_t requested, uint32_t cap) noexcept 
     return cap && requested > cap ? cap : requested;
 }
 
-// Compiles in flight against the cap. `full()` is what the creation path asks before it starts another
-// background compile; a compile that is needed now (a draw waits on it) starts regardless.
+// Compiles running against the cap. `full()` is what the creation path asks before it starts another background
+// compile; a compile that is needed now (a draw waits on it) starts regardless.
 class CompileGate {
 public:
     void configure(uint32_t cap) noexcept { cap_.store(cap, std::memory_order_relaxed); }
@@ -107,6 +112,12 @@ public:
     // The device the compiles belonged to is gone: their completions never arrive (one that does lands as a
     // harmless negative count).
     void reset() noexcept { inflight_.store(0, std::memory_order_relaxed); }
+    // A new executor: counts and the high-water mark start over (the cap stays).
+    void clear() noexcept {
+        inflight_.store(0, std::memory_order_relaxed);
+        max_.store(0, std::memory_order_relaxed);
+        ended_.store(0, std::memory_order_relaxed);
+    }
     int64_t inflight() const noexcept { return inflight_.load(std::memory_order_relaxed); }
     // Compiles finished so far: a cheap "a slot may have opened" check.
     uint64_t ended() const noexcept { return ended_.load(std::memory_order_relaxed); }

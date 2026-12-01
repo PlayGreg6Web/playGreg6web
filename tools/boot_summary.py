@@ -781,6 +781,13 @@ def summarize(report: dict[str, Any], syms: "gs.PeSymbols | None" = None, hard_s
     if _n(cf.get("bursts")):
         L.append(f"compile bursts: {_i(cf.get('bursts'))}, peak +{_bytes(cf.get('max_peak_delta'))} "
                  f"(retained +{_bytes(cf.get('max_retained_delta'))}), up to {_i(cf.get('max_in_flight'))} in flight")
+    nec = _d(report.get("native_executor"))
+    if _n(nec.get("compile_cap")) is not None and nec.get("compile_cap_source"):
+        cap = _i(nec.get("compile_cap"))
+        L.append(f"compile cap: {cap if _n(nec.get('compile_cap')) else 'not bounded'} ({nec.get('compile_cap_source')}, "
+                 f"{_i(_n(nec.get('compile_cap_ram_mb')) / 1024)} GiB RAM), in flight max {_i(nec.get('compile_in_flight_max'))} "
+                 f"vs guard limit {_i(nec.get('compile_guard_limit'))}, held back {_i(nec.get('compile_gated'))} "
+                 f"({_i(nec.get('compile_gated_forced'))} built early for a draw), slot timeouts {_i(nec.get('compile_slot_timeouts'))}")
     gm = _gpu_memory_dict(report)
     rm = _renderer_memory_dict(report)
     if gm or rm:

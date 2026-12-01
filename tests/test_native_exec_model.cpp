@@ -3605,20 +3605,21 @@ ReplayPipeline replay_render_sample() {
 // In-flight join of the title's pipeline creations with the replay's (pipeline_join_model.h).
 void test_compile_cap_model() {
     constexpr uint64_t G = uint64_t{1} << 30;
-    // The RAM policy: <= 16 GiB -> 2, <= 32 GiB -> 4, more -> 6, unknown -> 4.
-    CHECK(compile_cap_for_ram(8 * G) == 2);
-    CHECK(compile_cap_for_ram(16 * G) == 2);
-    CHECK(compile_cap_for_ram(16 * G + 1) == 4);
-    CHECK(compile_cap_for_ram(32 * G) == 4);
-    CHECK(compile_cap_for_ram(32 * G + 1) == 6);
-    CHECK(compile_cap_for_ram(64 * G) == 6);
+    // The RAM policy: <= 16 GiB -> 4, <= 32 GiB -> 6, more -> the browser budget 8, unknown -> 4; never above the budget.
+    CHECK(compile_cap_for_ram(8 * G) == 4);
+    CHECK(compile_cap_for_ram(16 * G) == 4);
+    CHECK(compile_cap_for_ram(16 * G + 1) == 6);
+    CHECK(compile_cap_for_ram(32 * G) == 6);
+    CHECK(compile_cap_for_ram(32 * G + 1) == kBrowserCompileBudget);
+    CHECK(compile_cap_for_ram(64 * G) == 8);
+    CHECK(compile_cap_for_ram(1024 * G) == kBrowserCompileBudget);
     CHECK(compile_cap_for_ram(0) == 4);
 
     // Flag > env > RAM; an env that does not parse is ignored; 0 = not bounded.
     CompileCap c = resolve_compile_cap(-1, nullptr, 16 * G);
-    CHECK(c.cap == 2 && c.source == CompileCapSource::Ram);
+    CHECK(c.cap == 4 && c.source == CompileCapSource::Ram);
     c = resolve_compile_cap(-1, "", 64 * G);
-    CHECK(c.cap == 6 && c.source == CompileCapSource::Ram);
+    CHECK(c.cap == 8 && c.source == CompileCapSource::Ram);
     c = resolve_compile_cap(-1, nullptr, 0);
     CHECK(c.cap == 4 && c.source == CompileCapSource::Unknown);
     c = resolve_compile_cap(-1, "6", 16 * G);
@@ -3626,9 +3627,9 @@ void test_compile_cap_model() {
     c = resolve_compile_cap(-1, "0", 16 * G);
     CHECK(c.cap == 0 && c.source == CompileCapSource::Env);
     c = resolve_compile_cap(-1, "many", 16 * G);
-    CHECK(c.cap == 2 && c.source == CompileCapSource::Ram);
+    CHECK(c.cap == 4 && c.source == CompileCapSource::Ram);
     c = resolve_compile_cap(-1, "-3", 16 * G);
-    CHECK(c.cap == 2 && c.source == CompileCapSource::Ram);
+    CHECK(c.cap == 4 && c.source == CompileCapSource::Ram);
     c = resolve_compile_cap(3, "6", 16 * G);
     CHECK(c.cap == 3 && c.source == CompileCapSource::Flag);
     c = resolve_compile_cap(0, "6", 16 * G);
@@ -3640,6 +3641,7 @@ void test_compile_cap_model() {
 
     // Builder threads: clamped to the cap, untouched when not bounded.
     CHECK(clamp_to_compile_cap(6, 2) == 2);
+    CHECK(clamp_to_compile_cap(12, kBrowserCompileBudget) == 8);
     CHECK(clamp_to_compile_cap(1, 4) == 1);
     CHECK(clamp_to_compile_cap(6, 0) == 6);
     CHECK(clamp_to_compile_cap(0, 2) == 0);
