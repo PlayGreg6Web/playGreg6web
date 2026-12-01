@@ -535,8 +535,13 @@ def _new_field_lines(report: dict[str, Any]) -> list[str]:
     if "host_loaded" in report:
         hl = _d(report.get("host_load"))
         cpu = _d(hl.get("start")).get("cpu_pct")
+        win = _d(hl.get("window"))
+        oc = win.get("other_cores")
+        top = ", ".join(f"{t.get('name')} {_n(t.get('cores')):.2f}" for t in win.get("top") or [] if isinstance(t, dict))
         L.append(("WARNING host loaded: " + "; ".join(str(r) for r in hl.get("reasons") or []) if report.get("host_loaded")
-                  else "host load: ok") + (f" (CPU {cpu:.0f}% at start)" if isinstance(cpu, (int, float)) else ""))
+                  else "host load: ok") + (f" (CPU {cpu:.0f}% at start)" if isinstance(cpu, (int, float)) else "")
+                 + (f"; other processes {oc:.2f} cores avg over {_n(win.get('duration_s')):.0f} s" + (f" (top: {top})" if top else "")
+                    if isinstance(oc, (int, float)) and not report.get("host_loaded") else ""))
     gp = _d(report.get("guest_probes"))
     if gp.get("enabled"):
         probes = [p for p in gp.get("probes") or [] if isinstance(p, dict)]

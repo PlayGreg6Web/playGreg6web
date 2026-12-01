@@ -1,6 +1,8 @@
 import json
+import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -84,6 +86,128 @@ class VerdictTests(unittest.TestCase):
         s = hl.sample()
         self.assertEqual(set(s), {"cpu_pct", "build_processes", "build_process_count", "cpus"})
         self.assertIsInstance(s["build_processes"], dict)
+
+
+def snap(t, procs, parents=None, sys_times=None):
+    """A fake host snapshot: procs is {(pid, created): (name, cpu seconds)}; parents {pid: ppid}."""
+    return {"t": t, "sys": sys_times, "parents": parents or {},
+            "procs": {k: (n, int(c * 1e7)) for k, (n, c) in procs.items()}}
+
+
+def window(snaps, own=(100,), cpus=8):
+    it = iter(snaps)
+    w = hl.LoadWindow(set(own), snapshot=lambda: next(it), cpus=cpus)
+    w.start(background=False)
+    for _ in snaps[1:]:
+        w.poll()
+    return w.summary()
+
+
+MSB = (500, 1)
+IDLE = {(100, 1): ("python.exe", 0.0), (500, 1): ("msbuild.exe", 2.0), (501, 1): ("msbuild.exe", 2.0)}
+
+
+class WindowTests(unittest.TestCase):
+    def test_idle_build_processes_use_no_cpu_and_do_not_flag(self):
+        later = {k: (n, c + (30.0 if k[0] == 100 else 0.01)) for k, (n, c) in IDLE.items()}  # only the boot's own process ran
+        w = window([snap(0, IDLE), snap(30, later)])
+        self.assertLess(w["other_cores"], 0.01)
+        v = hl.verdict(report(buckets=[95, 5]), {"build_processes": {"msbuild.exe": 2}, "build_process_count": 2}, w)
+        self.assertFalse(v["host_loaded"])
+        self.assertEqual(v["reasons"], [])
+        self.assertIn("msbuild.exe x2", hl.start_text(v["start"]))  # still listed, as info
+
+    def test_busy_compiler_flags_with_top_consumers(self):
+        first = {(100, 1): ("python.exe", 0.0), (600, 1): ("cl.exe", 10.0), (601, 1): ("cl.exe", 5.0), (700, 1): ("chrome.exe", 1.0)}
+        last = {(100, 1): ("python.exe", 1.0), (600, 1): ("cl.exe", 70.0), (601, 1): ("cl.exe", 35.0), (700, 1): ("chrome.exe", 4.0)}
+        w = window([snap(0, first), snap(30, {**last, (600, 1): ("cl.exe", 40.0)}), snap(60, last)])
+        self.assertEqual(w["duration_s"], 60.0)
+        self.assertAlmostEqual(w["other_cores"], 1.55, places=2)  # (60 + 30 + 3) / 60 s
+        self.assertEqual([t["name"] for t in w["top"]], ["cl.exe", "chrome.exe"])
+        self.assertEqual(w["top"][0]["count"], 2)
+        self.assertAlmostEqual(w["top"][0]["cores"], 1.5, places=2)
+        v = hl.verdict(report(buckets=[95, 5]), None, w)
+        self.assertTrue(v["host_loaded"])
+        self.assertIn("other processes used 1.6 cores on average", v["reasons"][0])
+        self.assertIn("top: cl.exe 1.50 (x2), chrome.exe 0.05", v["reasons"][0])
+        self.assertEqual(v["window"], w)
+
+    def test_own_process_tree_is_not_counted(self):
+        first = {(100, 1): ("python.exe", 0.0), (200, 1): ("playgta6_boot.exe", 0.0), (300, 1): ("pg6_native_exec.exe", 0.0)}
+        last = {(100, 1): ("python.exe", 1.0), (200, 1): ("playgta6_boot.exe", 120.0), (300, 1): ("pg6_native_exec.exe", 60.0)}
+        parents = {200: 100, 300: 200}
+        w = window([snap(0, first, parents), snap(60, last, parents)])
+        self.assertEqual(w["other_cores"], 0.0)
+        self.assertEqual(w["top"], [])
+        self.assertFalse(hl.verdict({}, None, w)["host_loaded"])
+        # the same load from a process outside the tree counts
+        w2 = window([snap(0, first, {200: 100}), snap(60, last, {200: 100})])  # 300 is no descendant here
+        self.assertEqual(w2["top"][0]["name"], "pg6_native_exec.exe")
+
+    def test_process_started_and_gone_during_the_window_counts_what_it_used(self):
+        a = {(100, 1): ("python.exe", 0.0)}
+        b = {(100, 1): ("python.exe", 0.0), (800, 5): ("rustc.exe", 90.0)}
+        c = {(100, 1): ("python.exe", 0.0)}  # rustc exited before the last sample: its last seen value stands
+        w = window([snap(0, a), snap(30, b), snap(60, c)])
+        self.assertAlmostEqual(w["other_cores"], 1.5, places=2)
+        self.assertAlmostEqual(w["peak_other_cores"], 0.0, places=2)  # unseen in two consecutive samples: not in the peak
+
+    def test_percent_of_cores_limit_flags_on_a_small_machine(self):
+        first = {(100, 1): ("python.exe", 0.0), (900, 1): ("tool.exe", 0.0)}
+        last = {(100, 1): ("python.exe", 0.0), (900, 1): ("tool.exe", 40.0)}  # 0.67 cores of 4 = 16.7%
+        w = window([snap(0, first), snap(60, last)], cpus=4)
+        self.assertFalse(hl.verdict({}, None, w, other_pct=20.0)["host_loaded"])
+        self.assertTrue(hl.verdict({}, None, w)["host_loaded"])
+        self.assertFalse(hl.verdict({}, None, w, other_pct=50.0)["host_loaded"])
+        w8 = window([snap(0, first), snap(60, last)], cpus=16)  # 4.2% and 0.67 cores: below both limits
+        self.assertFalse(hl.verdict({}, None, w8)["host_loaded"])
+
+    def test_pid_reuse_does_not_mix_processes(self):
+        a = {(100, 1): ("python.exe", 0.0), (900, 1): ("old.exe", 500.0)}
+        b = {(100, 1): ("python.exe", 0.0), (900, 2): ("new.exe", 3.0)}  # same pid, new creation time
+        w = window([snap(0, a), snap(60, b)])
+        self.assertEqual([t["name"] for t in w["top"]], ["new.exe"])
+
+    def test_short_or_empty_window_says_nothing(self):
+        w = window([snap(0, IDLE), snap(0.2, IDLE)])
+        self.assertIsNone(w["other_cores"])
+        self.assertFalse(hl.verdict({}, None, w)["host_loaded"])
+        empty = window([snap(0, {}), snap(60, {})])
+        self.assertIsNone(empty["other_cores"])
+
+    def test_overall_cpu_pct_from_system_times(self):
+        w = window([snap(0, IDLE, sys_times=(100, 1000)), snap(10, IDLE, sys_times=(400, 2000))])
+        self.assertEqual(w["overall_cpu_pct"], 30.0)
+
+    def test_real_snapshot_never_raises_and_sees_this_process(self):
+        s = hl.process_snapshot()
+        self.assertEqual(set(s), {"t", "sys", "procs", "parents"})
+        if s["procs"]:
+            self.assertIn(os.getpid(), {k[0] for k in s["procs"]})
+
+    def test_descendants(self):
+        self.assertEqual(hl.descendants({1}, {2: 1, 3: 2, 4: 9}), {1, 2, 3})
+
+    def test_thread_polls_and_stops(self):
+        w = hl.LoadWindow(interval_s=0.05)
+        w.start()
+        time.sleep(0.3)
+        out = w.stop()
+        self.assertGreaterEqual(out["samples"], 3)
+        self.assertIsNone(hl.window_for(False))
+
+    def test_report_carries_the_window(self):
+        r = report(tls=340)
+        win = {"duration_s": 60.0, "cpus": 8, "other_cores": 3.0, "other_pct": 37.5,
+               "top": [{"name": "cl.exe", "cores": 3.0, "count": 6}]}
+        hl.annotate(r, {"cpu_pct": 10.0}, win)
+        self.assertTrue(r["host_loaded"])
+        self.assertEqual(r["host_load"]["window"], win)
+        self.assertIn("other_cores", r["host_load"]["limits"])
+        self.assertIn("WARNING host loaded", bs.summarize(r))
+        ok = report()
+        hl.annotate(ok, {"cpu_pct": 5.0}, {**win, "other_cores": 0.1, "other_pct": 1.2, "top": []})
+        self.assertIn("host load: ok (CPU 5% at start); other processes 0.10 cores avg over 60 s", bs.summarize(ok))
 
 
 class ConsumerTests(unittest.TestCase):

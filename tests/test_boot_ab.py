@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import boot_ab as ab  # noqa: E402
 import boot_lock  # noqa: E402
+import host_load as hl  # noqa: E402
 from test_boot_compare import report as base_report  # noqa: E402
 
 HOLDER = ("import sys,time;sys.path.insert(0,sys.argv[1]);import boot_lock;"
@@ -162,7 +163,7 @@ class SessionTests(unittest.TestCase):
                     runner=runner, env=self.env, lister=lambda: [])
         self.assertEqual(seen, {"inherited": True, "still_held": True})
 
-    def test_high_sleep_overshoot_and_foreign_process_flag_host_busy(self):
+    def test_high_sleep_overshoot_flags_host_busy_but_present_processes_do_not(self):
         rc, out, _, _ = self.run_main(lambda n: fake_report(p90=4.0 if n == "t-candidate-2" else 0.5))
         self.assertEqual(rc, 1)
         self.assertIn("t-candidate-2:", out)
@@ -175,9 +176,27 @@ class SessionTests(unittest.TestCase):
             return [(999_999, "playgta6_boot.exe")] if calls["n"] == 2 else []  # seen right after the first run
 
         self.setUp()
-        rc, out, _, _ = self.run_main(lambda n: fake_report(), lister=lister)
+        rc, out, _, _ = self.run_main(lambda n: fake_report(), lister=lister)  # present, but no load: info only
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("HOST BUSY", out)
+        self.assertRegex(out, r"t-control-1: .*ok \[info: present: playgta6_boot.exe\]")
+
+    def test_measured_cpu_load_flags_host_busy_and_names_the_consumers(self):
+        def reports(n):
+            rep = fake_report()
+            win = {"duration_s": 60.0, "cpus": 8, "other_cores": 0.05, "other_pct": 0.6,
+                   "top": [{"name": "msbuild.exe", "cores": 0.05, "count": 3}]}
+            if n == "t-candidate-1":
+                win.update(other_cores=2.4, other_pct=30.0, top=[{"name": "cl.exe", "cores": 2.4, "count": 4}])
+            hl.annotate(rep, {}, win)
+            return rep
+
+        rc, out, _, _ = self.run_main(reports, lister=lambda: [(7, "MSBuild.exe")])
         self.assertEqual(rc, 1)
-        self.assertRegex(out, r"t-control-1: .*HOST BUSY: other heavy process running: playgta6_boot.exe")
+        self.assertRegex(out, r"t-candidate-1: .*HOST BUSY: host loaded \(other processes used 2.4 cores")
+        self.assertIn("top: cl.exe 2.40 (x4)", out)
+        self.assertRegex(out, r"t-control-1: .*ok \[info: other CPU 0.05 cores avg \(top: msbuild.exe 0.05 \(x3\)\); present: MSBuild.exe\]")
+        self.assertIn("HOST BUSY in 1 of 4 runs", out)
 
     def test_lock_off_and_overlap_are_flagged(self):
         rc, out, _, _ = self.run_main(lambda n: fake_report(lock=False), extra=["--no-boot-lock"])

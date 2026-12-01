@@ -986,6 +986,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="host_loaded when TLS_INIT or FIRST_PRESENT exceed X times the reference (default 2)")
     p.add_argument("--host-load-overshoot-p90-ms", type=float, default=host_load.DEFAULT_OVERSHOOT_P90_MS, metavar="MS",
                    help="host_loaded when the guest_sleep overshoot p90 exceeds MS (default 2)")
+    p.add_argument("--host-load-other-cores", type=float, default=host_load.DEFAULT_OTHER_CORES, metavar="N",
+                   help="host_loaded when other processes used more than N cores on average during the boot (default 1)")
+    p.add_argument("--host-load-other-pct", type=float, default=host_load.DEFAULT_OTHER_PCT, metavar="PCT",
+                   help="host_loaded when other processes used more than PCT %% of all cores during the boot (default 15)")
     p.add_argument("--name", help="run name (default <preset>-<timestamp>)")
     p.add_argument("--exe", type=Path, help="game executable (default $PLAYGTA6_EXE)")
     p.add_argument("--game-dir", type=Path, help="package directory (default $PLAYGTA6_GAME_DIR)")
@@ -1350,9 +1354,11 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
         if lock.inherited:
             lock_info["inherited"] = True  # a session holder (tools/boot_ab.py, boot_lock.py run) owns the lock
     host_start = host_load.sampler_for(runner is run_command)()  # after the lock wait: the load the boot actually met
+    load_window = host_load.window_for(runner is run_command)  # per-process CPU of everything outside this boot's tree
     try:
         code, report, relaunches = run_with_relaunch(cmd, repo, run_dir, runner, watchdog_ms / 1000 + 60)
     finally:
+        host_window = load_window.stop() if load_window is not None else None
         watch_done.set()
         if lock is not None:
             lock.release()
@@ -1369,9 +1375,10 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
     annotate_report(report, args.preset, run_dir.name, cmd[len(harness_command(harness)):], harness, hs_md)
     report["boot_lock"] = lock_info
     host_load.annotate(
-        report, host_start, tls_ref_ms=args.host_load_tls_ref_ms, factor=args.host_load_factor,
+        report, host_start, host_window, tls_ref_ms=args.host_load_tls_ref_ms, factor=args.host_load_factor,
         first_present_ref_ms=args.host_load_first_present_ref_s * 1000,
-        overshoot_p90_ms=args.host_load_overshoot_p90_ms)
+        overshoot_p90_ms=args.host_load_overshoot_p90_ms, other_cores=args.host_load_other_cores,
+        other_pct=args.host_load_other_pct)
     presents = timeline_presents(report)
     log_text = ""
     try:

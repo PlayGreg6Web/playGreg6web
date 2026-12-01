@@ -24,10 +24,12 @@ Runs go to --runs-dir (default work/boot-ab) as <prefix>-<side>-<n>. --alternate
 Output: one table (mean over the repeats per side, delta, delta %) of heavy-frame ms (mean / median / p90 over
 presents with --draws draws; see tools/boot_compare.py), executor / encode / flush / GPU ms per frame, device errors,
 traps (code_misses.trap), guest_sleep overshoot p50 / p90 / p99 and the power state (execution-speed opt-out, OS
-throttling mask, timer resolution), then one line per run. A run is flagged HOST BUSY when its guest_sleep overshoot p90
-exceeds --overshoot-p90-limit-ms (default 2), when another heavy process (another playgta6 boot, a compiler, ...) was
-running right before or after it, when the boot lock was off, or when its time span overlaps another run's.
-Flagged timings are not evidence: rerun on a quiet machine.
+throttling mask, timer resolution), then one line per run. A run is flagged HOST BUSY on actual load, not on what is
+merely running: when its guest_sleep overshoot p90 exceeds --overshoot-p90-limit-ms (default 2), when the report says
+host_loaded (slow TLS_INIT / FIRST_PRESENT, or other processes used more than 1 core / 15% of all cores on average
+during the boot: per-process CPU time sampled over the run, tools/host_load.py), when the boot lock was off, or when
+its time span overlaps another run's. Idle build processes (MSBuild.exe node reuse, ...) seen around a run are listed
+as info only, next to the top CPU consumers of the run. Flagged timings are not evidence: rerun on a quiet machine.
 
 --control-run / --candidate-run (repeatable) compare finished runs instead of booting.
 Exit code: 0 ok, 1 some run flagged HOST BUSY, 2 usage or build error, 3 a run wrote no report.
@@ -52,11 +54,13 @@ REPO = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
 import boot_compare as bc  # noqa: E402
 import boot_lock  # noqa: E402
+import host_load as hl  # noqa: E402
 import boot_summary as bs  # noqa: E402
 
 SIDES = ("control", "candidate")
 OVERSHOOT_P90_LIMIT_MS = 2.0
-# Stems (lower case, no .exe) of processes that load the host enough to stretch guest sleeps and frame times.
+# Stems (lower case, no .exe) of processes that can load the host; listed as info when present, they flag nothing by
+# themselves (idle MSBuild.exe node-reuse processes are everywhere): load is judged by the CPU the run saw used.
 HEAVY_PROCESSES = ("playgta6_boot*", "pg6_native_exec*", "rustc", "cargo", "cl", "link", "lld-link", "clang*", "cc1plus",
                    "ninja", "msbuild", "emcc*")
 
@@ -275,10 +279,21 @@ def busy_reasons(res: RunResult, entry: dict[str, Any], sleep: dict[str, float |
     p90 = (sleep or {}).get("p90")
     if p90 is not None and p90 > limit_ms and not any("guest_sleep" in x for x in entry["suspect"]):  # host_loaded names it too
         reasons.append(f"guest_sleep overshoot p90 {p90:g} ms > {limit_ms:g} ms")
-    if res.foreign:
-        reasons.append("other heavy process running: " + ", ".join(res.foreign))
     reasons += entry["suspect"]  # "boot lock off", "overlaps <run>", "host loaded (...)" (tools/host_load.py)
     return reasons
+
+
+def info_text(res: RunResult, report: dict[str, Any]) -> str:
+    """Non-flagging notes of one run: the CPU other processes used during it and the heavy processes merely present."""
+    win = bs._d(bs._d(report.get("host_load")).get("window"))
+    parts = []
+    oc = win.get("other_cores")
+    if isinstance(oc, (int, float)) and not isinstance(oc, bool):
+        top = hl.top_text(win)
+        parts.append(f"other CPU {oc:.2f} cores avg" + (f" (top: {top})" if top else ""))
+    if res.foreign:
+        parts.append("present: " + ", ".join(res.foreign))
+    return "; ".join(parts)
 
 
 def analyze(results: Sequence[RunResult], lo: int, hi: int, first_s: float | None,
@@ -290,7 +305,7 @@ def analyze(results: Sequence[RunResult], lo: int, hi: int, first_s: float | Non
     for res, entry in zip(ok, entries):
         rep = res.report
         m = metrics(entry, rep)
-        runs.append({"res": res, "entry": entry, "m": m, "power": power_text(rep),
+        runs.append({"res": res, "entry": entry, "m": m, "power": power_text(rep), "info": info_text(res, rep),
                      "busy": busy_reasons(res, entry, sleep_stats(rep), limit_ms)})
     sides = {}
     for side in SIDES:
@@ -329,7 +344,7 @@ def render(a: dict[str, Any], lo: int, hi: int, first_s: float | None, per_run: 
     L.append("runs:")
     for x in a["runs"]:
         res, m = x["res"], x["m"]
-        flag = "HOST BUSY: " + "; ".join(x["busy"]) if x["busy"] else "ok"
+        flag = ("HOST BUSY: " + "; ".join(x["busy"]) if x["busy"] else "ok") + (f" [info: {x['info']}]" if x["info"] else "")
         L.append(f"  {res.name}: mean {_f(m['mean ms/frame'], 1)} ms/frame, p90 {_f(m['p90 ms/frame'], 1)}, "
                  f"sleep p90 {_f(m['sleep overshoot p90 ms'], 1)} ms, exit {res.code}; {flag}")
     if per_run:

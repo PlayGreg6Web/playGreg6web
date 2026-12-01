@@ -416,8 +416,10 @@ stands in for a missing duration). `--json` adds `elapsed_s`, `remaining_s` and 
 repeat), then prints one table of the means per side with delta and delta %: heavy
 frame ms (mean / median / p90, as `tools/boot_compare.py`), executor / encode / flush / GPU ms, device errors, traps, guest_sleep
 overshoot p50 / p90 / p99 and the power state (execution-speed opt-out, OS throttling, timer resolution). A run is flagged
-`HOST BUSY` (exit code 1: do not trust its timings) when its guest_sleep overshoot p90 is above 2 ms, another heavy process
-(another boot, a compiler) ran right before or after it, the lock was off, or its time span overlaps another run's.
+`HOST BUSY` (exit code 1: do not trust its timings) when its guest_sleep overshoot p90 is above 2 ms, the run's `host_loaded` is
+set (slow TLS_INIT / FIRST_PRESENT, or other processes burned more than 1 core / 15% of all cores on average during the boot),
+the lock was off, or its time span overlaps another run's. Processes that are merely present (idle `MSBuild.exe` node-reuse
+processes, a parked `cl.exe`) are listed as `[info: ...]` next to the run, together with the top CPU consumers; they flag nothing.
 
 ```
 python tools/boot_ab.py --control-harness A\playgta6_boot.exe --candidate-harness B\playgta6_boot.exe --repeats 3 --alternate ^
@@ -435,7 +437,7 @@ queued for again, behind everyone who arrived meanwhile: other agents' boots int
 run to the last. The timeout (`--boot-lock-timeout-min`) applies to each pair; if a later pair times out the session stops and
 compares the pairs it finished. `--expected-run-min MIN` (default: the `--max-ms` after `--`) feeds the queue's ETAs.
 
-A build running next to a boot (the lock does not cover builds) makes it 3.5-7x slower from the start. `run_native_boot.py` samples host CPU % and the cl/ninja/cargo/rustc process count at boot start and records `host_loaded` / `host_load` in `boot-report.json`: true when TLS_INIT or FIRST_PRESENT exceed 2x their reference (~340 ms / ~3 s) or the guest sleep overshoot p90 is above 2 ms (`--host-load-*` flags tune the limits). A loaded boot prints a WARNING, and `boot_ab.py` / `boot_compare.py` / `compare_boot_reports.py` mark comparisons that involve it as unreliable.
+A build running next to a boot (the lock does not cover builds) makes it 3.5-7x slower from the start. `run_native_boot.py` samples host CPU % and the cl/ninja/cargo/rustc process count at boot start (information only: a process that is present but idle costs nothing) and records `host_loaded` / `host_load` in `boot-report.json`: true when TLS_INIT or FIRST_PRESENT exceed 2x their reference (~340 ms / ~3 s), the guest sleep overshoot p90 is above 2 ms, or other processes (everything outside the boot's own process tree) used more than 1 core or 15% of all cores on average during the boot, measured from per-process CPU time sampled at the start, every 5 s and at the end (`host_load.window` in the report holds the average, peak and top consumers; `--host-load-*` flags tune the limits). A loaded boot prints a WARNING, and `boot_ab.py` / `boot_compare.py` / `compare_boot_reports.py` mark comparisons that involve it as unreliable.
 
 ## Native boot: fast, safe repeat builds
 
