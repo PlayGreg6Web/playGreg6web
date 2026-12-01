@@ -805,6 +805,107 @@ void wasm_off_thread_fault() {
 }
 
 
+std::string sanitize_shader_pack_env_path(std::string_view raw) {
+    size_t start = 0;
+    while (start < raw.size() &&
+           (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r' || raw[start] == '\n')) {
+        ++start;
+    }
+    size_t end = raw.size();
+    while (end > start &&
+           (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\r' ||
+            raw[end - 1] == '\n')) {
+        --end;
+    }
+    if (start >= end) {
+        return {};
+    }
+
+    std::string path(raw.substr(start, end - start));
+    for (unsigned char c : path) {
+        if (c < 0x20u || c == 0x7Fu || c == ':') {
+            return {};
+        }
+    }
+
+    std::replace(path.begin(), path.end(), '\\', '/');
+    if (path.size() >= 2 && path[0] == '/' && path[1] == '/') {
+        return {};
+    }
+
+    if (!path.empty() && path.front() == '/') {
+        constexpr std::string_view kShadersPrefix = "/shaders/";
+        if (path.size() <= kShadersPrefix.size() ||
+            to_lower_ascii(std::string_view(path).substr(0, kShadersPrefix.size())) !=
+                kShadersPrefix) {
+            return {};
+        }
+        path.replace(0, kShadersPrefix.size(), "shaders/");
+    }
+
+    while (path.size() >= 2 && path[0] == '.' && path[1] == '/') {
+        path.erase(0, 2);
+    }
+    if (path.empty() || path.back() == '/') {
+        return {};
+    }
+
+    size_t pos = 0;
+    bool has_slash = false;
+    while (pos <= path.size()) {
+        const size_t slash = path.find('/', pos);
+        const std::string_view seg = (slash == std::string::npos)
+                                         ? std::string_view(path).substr(pos)
+                                         : std::string_view(path).substr(pos, slash - pos);
+        if (seg.empty() || seg == "." || seg == "..") {
+            return {};
+        }
+        if (slash == std::string::npos) {
+            break;
+        }
+        has_slash = true;
+        pos = slash + 1;
+    }
+
+    if (!has_slash) {
+        return "shaders/" + path;
+    }
+    return path;
+}
+
+std::vector<ShaderPackCandidate> resolve_shader_pack_candidates(const WasmBootConfig& cfg,
+                                                                std::string_view env_override) {
+    std::vector<ShaderPackCandidate> candidates;
+    auto push_unique = [&candidates](const std::string& path, bool is_fallback) {
+        if (path.empty()) {
+            return;
+        }
+        for (const ShaderPackCandidate& existing : candidates) {
+            if (existing.path == path) {
+                return;
+            }
+        }
+        candidates.push_back(ShaderPackCandidate{path, is_fallback});
+    };
+
+    const bool using_default_primary = (cfg.shader_pack_path == kDefaultShaderPackPath);
+    const std::string sanitized_env =
+        using_default_primary ? sanitize_shader_pack_env_path(env_override) : std::string();
+
+    if (!sanitized_env.empty()) {
+        push_unique(sanitized_env, /*is_fallback=*/false);
+    } else if (!cfg.shader_pack_path.empty()) {
+        push_unique(cfg.shader_pack_path, /*is_fallback=*/false);
+        if (using_default_primary &&
+            cfg.fallback_shader_pack_path != kDefaultMergedShaderPackPath) {
+            push_unique(kDefaultMergedShaderPackPath, /*is_fallback=*/false);
+        }
+    }
+
+    push_unique(cfg.fallback_shader_pack_path, /*is_fallback=*/true);
+    return candidates;
+}
+
 bool try_load_stage_reflection(const WasmBootConfig& cfg,
                                const std::string& pack_path,
                                std::shared_ptr<gpu::StageReflectionIndex>& out_reflection) {
@@ -1191,26 +1292,26 @@ WasmBootResult run_wasm_program_boot(const WasmBootConfig& cfg, const Pg6Program
 
     std::shared_ptr<gpu::ShaderPackIndex> shader_pack;
     std::string loaded_pack_path;
-    if (try_load_shader_pack(cfg, cfg.shader_pack_path, /*is_fallback=*/false, shader_pack)) {
-        loaded_pack_path = cfg.shader_pack_path;
-    } else {
-        if (!cfg.fallback_shader_pack_path.empty() &&
-            cfg.fallback_shader_pack_path != cfg.shader_pack_path) {
-            if (!cfg.shader_pack_path.empty()) {
-                emit_boot_milestone(cfg, "SHADER_PACK",
-                                    "primary " + cfg.shader_pack_path +
-                                        " unavailable; falling back to " +
-                                        cfg.fallback_shader_pack_path);
-            }
-            if (try_load_shader_pack(
-                    cfg, cfg.fallback_shader_pack_path, /*is_fallback=*/true, shader_pack)) {
-                loaded_pack_path = cfg.fallback_shader_pack_path;
-            }
+    const char* env_shader_pack = std::getenv("PLAYGTA6_SHADER_PACK");
+    const std::vector<ShaderPackCandidate> pack_candidates = resolve_shader_pack_candidates(
+        cfg, env_shader_pack != nullptr ? std::string_view(env_shader_pack) : std::string_view{});
+    std::string primary_pack_label;
+    for (const ShaderPackCandidate& candidate : pack_candidates) {
+        if (!candidate.is_fallback && primary_pack_label.empty()) {
+            primary_pack_label = candidate.path;
         }
-        if (!shader_pack &&
-            (!cfg.shader_pack_path.empty() || !cfg.fallback_shader_pack_path.empty())) {
-            emit_boot_milestone(cfg, "SHADER_PACK", "none loaded (draws will use unresolved PSOs)");
+        if (candidate.is_fallback && !primary_pack_label.empty()) {
+            emit_boot_milestone(cfg, "SHADER_PACK",
+                                "primary " + primary_pack_label +
+                                    " unavailable; falling back to " + candidate.path);
         }
+        if (try_load_shader_pack(cfg, candidate.path, candidate.is_fallback, shader_pack)) {
+            loaded_pack_path = candidate.path;
+            break;
+        }
+    }
+    if (!shader_pack && !pack_candidates.empty()) {
+        emit_boot_milestone(cfg, "SHADER_PACK", "none loaded (draws will use unresolved PSOs)");
     }
 
     // Stage reflection sidecar (G62/G63): `<pack>.reflect.json` next to the pack that loaded.

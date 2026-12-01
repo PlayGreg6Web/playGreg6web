@@ -854,7 +854,49 @@ void test_program_boot_preserves_existing_httpfs_client() {
     playgta6::os::win32::set_httpfs_client(nullptr);
 }
 
+struct ScopedEnvVar {
+    std::string name;
+    bool had_prev = false;
+    std::string prev_value;
+
+    explicit ScopedEnvVar(const char* var_name) : name(var_name) {
+        if (const char* cur = std::getenv(var_name); cur != nullptr) {
+            had_prev = true;
+            prev_value = cur;
+        }
+    }
+
+    void set(const std::string& val) const {
+#ifdef _WIN32
+        _putenv_s(name.c_str(), val.c_str());
+#else
+        setenv(name.c_str(), val.c_str(), 1);
+#endif
+    }
+
+    void unset() const {
+#ifdef _WIN32
+        _putenv_s(name.c_str(), "");
+#else
+        unsetenv(name.c_str());
+#endif
+    }
+
+    ~ScopedEnvVar() {
+        if (had_prev) {
+            set(prev_value);
+        } else {
+            unset();
+        }
+    }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+};
+
 void test_program_boot_shader_pack_loading() {
+    ScopedEnvVar shader_pack_env("PLAYGTA6_SHADER_PACK");
+    shader_pack_env.unset();
     namespace dg = playgta6::gpu::d3d12_guest;
     namespace dx = playgta6::gpu::d3d12_xs_exports;
 
@@ -1133,6 +1175,8 @@ void test_try_load_stage_reflection() {
 }
 
 void test_program_boot_stage_reflection_sidecar() {
+    ScopedEnvVar shader_pack_env("PLAYGTA6_SHADER_PACK");
+    shader_pack_env.unset();
     namespace dx = playgta6::gpu::d3d12_xs_exports;
 
     const Pg6ProgramModule mods[] = {
@@ -1229,45 +1273,328 @@ void test_program_boot_stage_reflection_sidecar() {
     }
 }
 
-struct ScopedEnvVar {
-    std::string name;
-    bool had_prev = false;
-    std::string prev_value;
+void test_program_boot_merged_shader_pack_and_env_override() {
+    namespace dg = playgta6::gpu::d3d12_guest;
+    namespace dx = playgta6::gpu::d3d12_xs_exports;
+    using playgta6::boot::ShaderPackCandidate;
+    using playgta6::boot::resolve_shader_pack_candidates;
+    using playgta6::boot::sanitize_shader_pack_env_path;
 
-    explicit ScopedEnvVar(const char* var_name) : name(var_name) {
-        if (const char* cur = std::getenv(var_name); cur != nullptr) {
-            had_prev = true;
-            prev_value = cur;
+    // 1. PLAYGTA6_SHADER_PACK sanitization unit checks.
+    CHECK(sanitize_shader_pack_env_path("").empty());
+    CHECK(sanitize_shader_pack_env_path("   \t\r\n ").empty());
+    CHECK(sanitize_shader_pack_env_path("merged.wgsl.pack") == "shaders/merged.wgsl.pack");
+    CHECK(sanitize_shader_pack_env_path("custom.wgsl.pack") == "shaders/custom.wgsl.pack");
+    CHECK(sanitize_shader_pack_env_path("shaders/custom.wgsl.pack") == "shaders/custom.wgsl.pack");
+    CHECK(sanitize_shader_pack_env_path("/shaders/merged.wgsl.pack") == "shaders/merged.wgsl.pack");
+    CHECK(sanitize_shader_pack_env_path("  ./shaders\\sub\\pack.wgsl.pack  ") ==
+          "shaders/sub/pack.wgsl.pack");
+    CHECK(sanitize_shader_pack_env_path("alt/pack.wgsl.pack") == "alt/pack.wgsl.pack");
+    CHECK(sanitize_shader_pack_env_path("C:\\work\\merged.wgsl.pack").empty());
+    CHECK(sanitize_shader_pack_env_path("\\\\server\\share\\merged.wgsl.pack").empty());
+    CHECK(sanitize_shader_pack_env_path("/tmp/merged.wgsl.pack").empty());
+    CHECK(sanitize_shader_pack_env_path("shaders/../secret.wgsl.pack").empty());
+    CHECK(sanitize_shader_pack_env_path("../merged.wgsl.pack").empty());
+    CHECK(sanitize_shader_pack_env_path("shaders/").empty());
+    CHECK(sanitize_shader_pack_env_path("shaders//merged.wgsl.pack").empty());
+    CHECK(sanitize_shader_pack_env_path("shaders/bad\npack.wgsl.pack").empty());
+
+    // 2. Candidate resolution & deduplication unit checks.
+    {
+        const WasmBootConfig cfg;
+        const std::vector<ShaderPackCandidate> cands = resolve_shader_pack_candidates(cfg, "");
+        CHECK(cands.size() == 3);
+        if (cands.size() == 3) {
+            CHECK(cands[0].path == "shaders/splash.wgsl.pack" && !cands[0].is_fallback);
+            CHECK(cands[1].path == "shaders/merged.wgsl.pack" && !cands[1].is_fallback);
+            CHECK(cands[2].path == "shaders/fallback.wgsl.pack" && cands[2].is_fallback);
         }
     }
-
-    void set(const std::string& val) const {
-#ifdef _WIN32
-        _putenv_s(name.c_str(), val.c_str());
-#else
-        setenv(name.c_str(), val.c_str(), 1);
-#endif
-    }
-
-    void unset() const {
-#ifdef _WIN32
-        _putenv_s(name.c_str(), "");
-#else
-        unsetenv(name.c_str());
-#endif
-    }
-
-    ~ScopedEnvVar() {
-        if (had_prev) {
-            set(prev_value);
-        } else {
-            unset();
+    {
+        const WasmBootConfig cfg;
+        const std::vector<ShaderPackCandidate> cands =
+            resolve_shader_pack_candidates(cfg, "/shaders/custom.wgsl.pack");
+        CHECK(cands.size() == 2);
+        if (cands.size() == 2) {
+            CHECK(cands[0].path == "shaders/custom.wgsl.pack" && !cands[0].is_fallback);
+            CHECK(cands[1].path == "shaders/fallback.wgsl.pack" && cands[1].is_fallback);
         }
     }
+    {
+        const WasmBootConfig cfg;
+        const std::vector<ShaderPackCandidate> cands =
+            resolve_shader_pack_candidates(cfg, "shaders/fallback.wgsl.pack");
+        CHECK(cands.size() == 1);
+        if (cands.size() == 1) {
+            CHECK(cands[0].path == "shaders/fallback.wgsl.pack" && !cands[0].is_fallback);
+        }
+    }
+    {
+        // Invalid host path in env is ignored; defaults remain intact.
+        const WasmBootConfig cfg;
+        const std::vector<ShaderPackCandidate> cands =
+            resolve_shader_pack_candidates(cfg, "C:\\host\\merged.wgsl.pack");
+        CHECK(cands.size() == 3);
+    }
+    {
+        // Explicit non-default cfg.shader_pack_path beats env and skips merged.wgsl.pack.
+        WasmBootConfig cfg;
+        cfg.shader_pack_path = "shaders/explicit.wgsl.pack";
+        const std::vector<ShaderPackCandidate> cands =
+            resolve_shader_pack_candidates(cfg, "shaders/env.wgsl.pack");
+        CHECK(cands.size() == 2);
+        if (cands.size() == 2) {
+            CHECK(cands[0].path == "shaders/explicit.wgsl.pack" && !cands[0].is_fallback);
+            CHECK(cands[1].path == "shaders/fallback.wgsl.pack" && cands[1].is_fallback);
+        }
+    }
+    {
+        WasmBootConfig cfg;
+        cfg.fallback_shader_pack_path = "shaders/merged.wgsl.pack";
+        const std::vector<ShaderPackCandidate> cands = resolve_shader_pack_candidates(cfg, "");
+        CHECK(cands.size() == 2);
+        if (cands.size() == 2) {
+            CHECK(cands[0].path == "shaders/splash.wgsl.pack" && !cands[0].is_fallback);
+            CHECK(cands[1].path == "shaders/merged.wgsl.pack" && cands[1].is_fallback);
+        }
+    }
+    {
+        WasmBootConfig cfg;
+        cfg.shader_pack_path.clear();
+        cfg.fallback_shader_pack_path.clear();
+        CHECK(resolve_shader_pack_candidates(cfg, "shaders/env.wgsl.pack").empty());
+    }
 
-    ScopedEnvVar(const ScopedEnvVar&) = delete;
-    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
-};
+    const Pg6ProgramModule mods[] = {
+        {"game_scarlett_master.exe", "main", kTestExeBase, kTestImageSize,
+         kTestExeBase + kTestTextRva, kPg6ProgramModuleMain, 0, kTestExeTable, &kTestExeTableCount,
+         nullptr, nullptr},
+    };
+    const Pg6Program prog{kPg6ProgramVersion, 1, mods, nullptr, nullptr};
+
+    auto run_and_probe = [&](const WasmBootConfig& cfg,
+                             uint64_t vs_id,
+                             uint64_t ps_id,
+                             bool& resolved_out,
+                             uint64_t& vs_key_out,
+                             uint64_t& ps_key_out,
+                             bool& reflected_out) -> WasmBootResult {
+        resolved_out = false;
+        vs_key_out = 0;
+        ps_key_out = 0;
+        reflected_out = false;
+
+        g_test_entry_hook = [&]() {
+            uint64_t dev_ptr = 0;
+            const int32_t hr = pg6_d3d12_d3d12_xbox_create_device(
+                nullptr, nullptr, &dg::IID_ID3D12Device, &dev_ptr);
+            CHECK(hr == dg::kSOk);
+            auto dev = dx::current_device();
+            CHECK(static_cast<bool>(dev));
+            if (!dev) {
+                return;
+            }
+            dg::GraphicsPsoSource src;
+            src.desc.vs = vs_id;
+            src.desc.ps = ps_id;
+            src.root_signature = playgta6::guest::com::create_object<dg::RootSignature>(
+                playgta6::guest::com::implements(dg::kID3D12RootSignature),
+                dev,
+                std::make_unique<playgta6::gpu::d3d::RootSignature>());
+            resolved_out = dev->resolve_with_pack(src, &vs_key_out, &ps_key_out);
+            reflected_out = src.reflected;
+        };
+
+        playgta6::os::VirtualMemoryArena arena;
+        playgta6::os::win32::set_vmem_arena(&arena);
+        dx::reset_for_tests();
+        const WasmBootResult r = playgta6::boot::run_wasm_program_boot(cfg, prog);
+        g_test_entry_hook = nullptr;
+        dx::reset_for_tests();
+        playgta6::guest::com::reset_com_bridge();
+        playgta6::guest::reset_boot();
+        playgta6::os::win32::set_vmem_arena(nullptr);
+        return r;
+    };
+
+    ScopedEnvVar env_guard("PLAYGTA6_SHADER_PACK");
+    constexpr const char* kJoinableReflectionJson =
+        R"({"schema": "playgta6-stage-reflection", "version": 1, "stages": {
+  "0x0000000000001111": {"stage": "vertex", "vertex_inputs": [], "bindings": []},
+  "0x0000000000002222": {"stage": "fragment", "bindings": []}
+}})";
+
+    // 3. shaders/splash.wgsl.pack still wins when splash, merged, and fallback all exist.
+    {
+        env_guard.unset();
+        FakeFs fs;
+        setup_synthetic_program_fs(fs);
+        put_bytes(fs, "shaders/splash.wgsl.pack",
+                  make_synthetic_wgpk({{0x1111ULL, 1}, {0x2222ULL, 2}}));
+        put_file(fs, "shaders/splash.wgsl.pack.reflect.json", kJoinableReflectionJson);
+        put_bytes(fs, "shaders/merged.wgsl.pack",
+                  make_synthetic_wgpk({{0x3333ULL, 1}, {0x4444ULL, 2}}));
+        put_file(fs, "shaders/merged.wgsl.pack.reflect.json", kJoinableReflectionJson);
+        put_bytes(fs, "shaders/fallback.wgsl.pack",
+                  make_synthetic_wgpk({{0x5555ULL, 1}, {0x6666ULL, 2}}));
+
+        bool merged_opened = false;
+        WasmBootConfig cfg = make_cfg(fs);
+        cfg.read_chunk_bytes = 4096;
+        cfg.open_fn = [&](std::string_view rel_path) -> int32_t {
+            if (rel_path == "shaders/merged.wgsl.pack") {
+                merged_opened = true;
+            }
+            return fake_open(rel_path);
+        };
+
+        bool resolved = false;
+        uint64_t vs_key = 0;
+        uint64_t ps_key = 0;
+        bool reflected = false;
+        const WasmBootResult r =
+            run_and_probe(cfg, 0x1111ULL, 0x2222ULL, resolved, vs_key, ps_key, reflected);
+        CHECK(r.ok);
+        CHECK(resolved);
+        CHECK(reflected);
+        CHECK(vs_key == 0x1111ULL);
+        CHECK(ps_key == 0x2222ULL);
+        CHECK(!merged_opened);
+        CHECK(saw_log("[boot] SHADER_PACK: shaders/splash.wgsl.pack loaded (2 key(s), primary)"));
+        CHECK(saw_log(
+            "[boot] SHADER_PACK: shaders/splash.wgsl.pack.reflect.json loaded (2 stage(s))"));
+        CHECK(!saw_log_prefix("[boot] SHADER_PACK: shaders/merged.wgsl.pack"));
+    }
+
+    // 4. shaders/merged.wgsl.pack (+ .reflect.json) loads when splash is absent, BEFORE fallback.
+    {
+        env_guard.unset();
+        FakeFs fs;
+        setup_synthetic_program_fs(fs);
+        put_bytes(fs, "shaders/merged.wgsl.pack",
+                  make_synthetic_wgpk({{0x1111ULL, 1}, {0x2222ULL, 2}}));
+        put_file(fs, "shaders/merged.wgsl.pack.reflect.json", kJoinableReflectionJson);
+        put_bytes(fs, "shaders/fallback.wgsl.pack",
+                  make_synthetic_wgpk({{0x5555ULL, 1}, {0x6666ULL, 2}}));
+        put_file(fs, "shaders/fallback.wgsl.pack.reflect.json", kJoinableReflectionJson);
+
+        bool fallback_opened = false;
+        WasmBootConfig cfg = make_cfg(fs);
+        cfg.read_chunk_bytes = 4096;
+        cfg.open_fn = [&](std::string_view rel_path) -> int32_t {
+            if (rel_path == "shaders/fallback.wgsl.pack") {
+                fallback_opened = true;
+            }
+            return fake_open(rel_path);
+        };
+
+        bool resolved = false;
+        uint64_t vs_key = 0;
+        uint64_t ps_key = 0;
+        bool reflected = false;
+        const WasmBootResult r =
+            run_and_probe(cfg, 0x1111ULL, 0x2222ULL, resolved, vs_key, ps_key, reflected);
+        CHECK(r.ok);
+        CHECK(resolved);
+        CHECK(reflected);
+        CHECK(vs_key == 0x1111ULL);
+        CHECK(ps_key == 0x2222ULL);
+        CHECK(!fallback_opened);
+        CHECK(saw_log("[boot] SHADER_PACK: shaders/merged.wgsl.pack loaded (2 key(s), primary)"));
+        CHECK(saw_log(
+            "[boot] SHADER_PACK: shaders/merged.wgsl.pack.reflect.json loaded (2 stage(s))"));
+        CHECK(!saw_log_prefix("[boot] SHADER_PACK: shaders/fallback.wgsl.pack"));
+    }
+
+    // 5. shaders/fallback.wgsl.pack still loads when neither splash nor merged exists.
+    {
+        env_guard.unset();
+        FakeFs fs;
+        setup_synthetic_program_fs(fs);
+        put_bytes(fs, "shaders/fallback.wgsl.pack",
+                  make_synthetic_wgpk({{0x5555ULL, 1}, {0x6666ULL, 2}}));
+        put_file(fs, "shaders/fallback.wgsl.pack.reflect.json", kValidReflectionJson);
+
+        WasmBootConfig cfg = make_cfg(fs);
+        cfg.read_chunk_bytes = 4096;
+
+        bool resolved = false;
+        uint64_t vs_key = 0;
+        uint64_t ps_key = 0;
+        bool reflected = false;
+        const WasmBootResult r =
+            run_and_probe(cfg, 0x5555ULL, 0x6666ULL, resolved, vs_key, ps_key, reflected);
+        CHECK(r.ok);
+        CHECK(resolved);
+        CHECK(!reflected);
+        CHECK(vs_key == 0x5555ULL);
+        CHECK(ps_key == 0x6666ULL);
+        CHECK(saw_log(
+            "[boot] SHADER_PACK: primary shaders/splash.wgsl.pack unavailable; falling back to "
+            "shaders/fallback.wgsl.pack"));
+        CHECK(saw_log("[boot] SHADER_PACK: shaders/fallback.wgsl.pack loaded (2 key(s), fallback)"));
+        CHECK(saw_log(
+            "[boot] SHADER_PACK: shaders/fallback.wgsl.pack.reflect.json loaded (2 stage(s))"));
+    }
+
+    // 6. PLAYGTA6_SHADER_PACK env var overrides default primary pack + loads matching sidecar.
+    {
+        env_guard.set("/shaders/custom.wgsl.pack");
+        FakeFs fs;
+        setup_synthetic_program_fs(fs);
+        put_bytes(fs, "shaders/splash.wgsl.pack",
+                  make_synthetic_wgpk({{0x9999ULL, 1}, {0xAAAAULL, 2}}));
+        put_bytes(fs, "shaders/custom.wgsl.pack",
+                  make_synthetic_wgpk({{0x1111ULL, 1}, {0x2222ULL, 2}}));
+        put_file(fs, "shaders/custom.wgsl.pack.reflect.json", kJoinableReflectionJson);
+
+        WasmBootConfig cfg = make_cfg(fs);
+        cfg.read_chunk_bytes = 4096;
+
+        bool resolved = false;
+        uint64_t vs_key = 0;
+        uint64_t ps_key = 0;
+        bool reflected = false;
+        const WasmBootResult r =
+            run_and_probe(cfg, 0x1111ULL, 0x2222ULL, resolved, vs_key, ps_key, reflected);
+        CHECK(r.ok);
+        CHECK(resolved);
+        CHECK(reflected);
+        CHECK(vs_key == 0x1111ULL);
+        CHECK(ps_key == 0x2222ULL);
+        CHECK(saw_log("[boot] SHADER_PACK: shaders/custom.wgsl.pack loaded (2 key(s), primary)"));
+        CHECK(saw_log(
+            "[boot] SHADER_PACK: shaders/custom.wgsl.pack.reflect.json loaded (2 stage(s))"));
+    }
+
+    // 7. Explicit non-default cfg.shader_pack_path takes precedence over PLAYGTA6_SHADER_PACK.
+    {
+        env_guard.set("shaders/custom.wgsl.pack");
+        FakeFs fs;
+        setup_synthetic_program_fs(fs);
+        put_bytes(fs, "shaders/custom.wgsl.pack",
+                  make_synthetic_wgpk({{0x9999ULL, 1}, {0xAAAAULL, 2}}));
+        put_bytes(fs, "shaders/explicit.wgsl.pack",
+                  make_synthetic_wgpk({{0x7777ULL, 1}, {0x8888ULL, 2}}));
+
+        WasmBootConfig cfg = make_cfg(fs);
+        cfg.read_chunk_bytes = 4096;
+        cfg.shader_pack_path = "shaders/explicit.wgsl.pack";
+
+        bool resolved = false;
+        uint64_t vs_key = 0;
+        uint64_t ps_key = 0;
+        bool reflected = false;
+        const WasmBootResult r =
+            run_and_probe(cfg, 0x7777ULL, 0x8888ULL, resolved, vs_key, ps_key, reflected);
+        CHECK(r.ok);
+        CHECK(resolved);
+        CHECK(!reflected);
+        CHECK(vs_key == 0x7777ULL);
+        CHECK(ps_key == 0x8888ULL);
+        CHECK(saw_log("[boot] SHADER_PACK: shaders/explicit.wgsl.pack loaded (2 key(s), primary)"));
+    }
+}
 
 void test_program_boot_pipeline_dump_triggers() {
     namespace dg = playgta6::gpu::d3d12_guest;
@@ -1945,6 +2272,8 @@ void test_shader_pack_index_toc_unit() {
 }
 
 void test_program_boot_shader_pack_toc_only_loading() {
+    ScopedEnvVar shader_pack_env("PLAYGTA6_SHADER_PACK");
+    shader_pack_env.unset();
     namespace dg = playgta6::gpu::d3d12_guest;
     namespace dx = playgta6::gpu::d3d12_xs_exports;
 
@@ -3246,6 +3575,7 @@ int main() {
     test_program_boot_shader_pack_toc_only_loading();
     test_try_load_stage_reflection();
     test_program_boot_stage_reflection_sidecar();
+    test_program_boot_merged_shader_pack_and_env_override();
     test_program_boot_pipeline_dump_triggers();
     test_wgpu_features_and_dstorage_defaults();
     test_wasm_input_state_and_game_input_wiring();

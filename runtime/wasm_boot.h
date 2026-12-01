@@ -30,6 +30,10 @@ inline constexpr uint32_t kDefaultWasmWgpuFeatures =
     gpu::pso::WgpuFeature::Bgra8UnormStorage |
     gpu::pso::WgpuFeature::Float32Filterable;
 inline constexpr uint32_t kDefaultDStorageWorkerThreads = 2;
+// Default HTTPFS shader pack probe paths (#2419, #663).
+inline constexpr const char* kDefaultShaderPackPath = "shaders/splash.wgsl.pack";
+inline constexpr const char* kDefaultMergedShaderPackPath = "shaders/merged.wgsl.pack";
+inline constexpr const char* kDefaultFallbackShaderPackPath = "shaders/fallback.wgsl.pack";
 // Default HTTPFS path for user-supplied BCPack texture tables (docs/BCPACK.md).
 inline constexpr const char* kDefaultWasmBcpackTablesPath = "/data/bcpack.pg6bcpak";
 // Hard upper bound for browser BCPack table reads (real v1 files are ~78 KiB).
@@ -46,8 +50,8 @@ using LogFn = std::function<void(std::string_view message)>;
 struct WasmBootConfig {
     std::string manifest_path = "boot/program-manifest.json";
     std::string fallback_pgim_path = "boot/guest.pgim";
-    std::string shader_pack_path = "shaders/splash.wgsl.pack";
-    std::string fallback_shader_pack_path = "shaders/fallback.wgsl.pack";
+    std::string shader_pack_path = kDefaultShaderPackPath;
+    std::string fallback_shader_pack_path = kDefaultFallbackShaderPackPath;
     size_t read_chunk_bytes = 65536;
     size_t max_file_bytes = 512 * 1024 * 1024;
     HttpfsOpenFn open_fn;   // empty: playgta6::os::httpfs_open
@@ -98,6 +102,26 @@ bool load_file_via_httpfs(const WasmBootConfig& cfg,
 void emit_boot_milestone(const WasmBootConfig& cfg,
                          const char* milestone,
                          const std::string& detail = "");
+
+struct ShaderPackCandidate {
+    std::string path;
+    bool is_fallback = false;
+};
+
+// Sanitizes a PLAYGTA6_SHADER_PACK override value into a safe relative HTTPFS path
+// (e.g. "custom.wgsl.pack" -> "shaders/custom.wgsl.pack", "/shaders/merged.wgsl.pack" ->
+// "shaders/merged.wgsl.pack"). Rejects host absolute paths, drive letters, `..`, and control chars.
+std::string sanitize_shader_pack_env_path(std::string_view raw);
+
+// Builds the ordered, deduplicated HTTPFS shader pack probe list for `cfg`.
+// When `cfg.shader_pack_path` is left at `kDefaultShaderPackPath`:
+//   - If `env_override` (typically from `PLAYGTA6_SHADER_PACK`) sanitizes to a non-empty path,
+//     it replaces the default primary candidates.
+//   - Otherwise both `kDefaultShaderPackPath` and `kDefaultMergedShaderPackPath` are probed
+//     as primary candidates before `cfg.fallback_shader_pack_path`.
+std::vector<ShaderPackCandidate> resolve_shader_pack_candidates(
+    const WasmBootConfig& cfg,
+    std::string_view env_override = {});
 
 // Optional stage-reflection sidecar (G62/G63): reads `<pack_path>.reflect.json` over HTTPFS and
 // parses it into a gpu::StageReflectionIndex. Missing/unreadable sidecar: false, silently.
