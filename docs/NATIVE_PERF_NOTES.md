@@ -162,7 +162,11 @@ lower bounds; one run, +-15%.
 1. **The title's pass count is the CPU lever that is left.** Encode cost scales with passes x bound resources (section 1) and every
    cheap runtime idea is measured and small (section 2). What remains is guest/translator side: the ~250 storage-relocation homes per
    frame (an arena plus dynamic offsets, ~2% at best) and the compute passes the title feeds into each render pass.
-2. **Storage-alias kernel size**, 12.3% of the GPU frame (section 1). Needs the byte histogram, then a narrower or wider copy.
+2. **Storage-alias kernel size**, 12.3% of the GPU frame (section 1). Every copied read range lies inside a writer that really
+   writes (a wider kernel: -9% alias time, no PR). Shared copies (`PG6_ALIAS_SHARE=1`, opt-in): read-only bindings of one buffer
+   in one dispatch share one copy, which covers 22% of the copies and 26% of the bytes. A/B n=1: bytes per alias binding -16%,
+   GPU ms/frame -19%, heavy frame -8.6%, the same 325 device errors. Not the default until a repeat confirms it. The 98% of copies
+   that repeat the previous copy's range cannot be skipped without proof the dispatch in between did not write it (#663).
 3. **A repeated quiet-host A/B of patched vs stock** (n >= 3, candidate-first repeat) before the patch becomes the default.
 4. **Batching indirect-dispatch validation per pass** instead of per dispatch (patch 0003 alone saves ~5 ms per frame: 4.9 to
    3.1 us per indirect dispatch).
