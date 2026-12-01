@@ -2979,17 +2979,70 @@ void test_memory_model() {
 
     // Slack trim: needs enough allocated-but-unused heap, rate limited, one retry when Dawn has work left.
     constexpr uint64_t MiB = 1ull << 20;
-    SlackTrimmer trim;  // 512 MiB slack, 20 s interval, 2 s retry
-    CHECK(!trim.due(1000, 8000 * MiB, 7600 * MiB));  // 400 MiB slack: too little
-    CHECK(!trim.due(1000, 100 * MiB, 800 * MiB));    // used above allocated: no underflow
-    CHECK(trim.due(1000, 8064 * MiB, 6477 * MiB));
-    trim.note_run(1000, false);
-    CHECK(!trim.due(5000, 8064 * MiB, 6477 * MiB) && !trim.due(20999, 8064 * MiB, 6477 * MiB));
-    CHECK(trim.due(21000, 8064 * MiB, 6477 * MiB) && !trim.due(21000, 7000 * MiB, 6900 * MiB));
-    trim.note_run(21000, true);                       // Dawn still has objects to delete: retry soon, whatever the slack
-    CHECK(!trim.due(22999, 7000 * MiB, 6900 * MiB) && trim.due(23000, 7000 * MiB, 6900 * MiB));
-    trim.note_run(23000, false);
-    CHECK(trim.runs() == 3 && !trim.due(23001, 8064 * MiB, 6477 * MiB));
+    {
+        // Default policy constants (Chrome 3.0 GiB VRAM parity).
+        const SlackTrimPolicy def{};
+        CHECK(def.min_slack == 256 * MiB && def.min_interval_ms == 5000 && def.retry_ms == 500);
+        CHECK(def.pressure_allocated == 2048 * MiB && def.pressure_min_slack == 128 * MiB &&
+              def.pressure_interval_ms == 1000);
+
+        // Normal regime (allocated < 2 GiB): 256 MiB slack, 5 s cooldown, 500 ms retry.
+        SlackTrimmer trim;
+        CHECK(!trim.due(1000, 1500 * MiB, 1245 * MiB));           // 255 MiB slack: below 256 MiB
+        CHECK(!trim.due(1000, 100 * MiB, 800 * MiB));             // used above allocated: no underflow
+        CHECK(!trim.due(1000, 1500 * MiB, 1500 * MiB));           // zero slack
+        CHECK(!trim.due(1000, 2048 * MiB - 1, 1848 * MiB - 1));   // 1 B below pressure threshold, 200 MiB slack
+        CHECK(trim.due(1000, 1500 * MiB, 1244 * MiB));            // exact 256 MiB slack
+        trim.note_run(1000, false);
+        CHECK(!trim.due(5999, 1500 * MiB, 1000 * MiB));           // inside 5 s normal cooldown
+        CHECK(trim.due(6000, 1500 * MiB, 1244 * MiB));            // 5 s elapsed
+        CHECK(!trim.due(6000, 1500 * MiB, 1245 * MiB));           // 255 MiB slack still too small
+        trim.note_run(6000, true);                                // Dawn still has objects to delete: retry after 500 ms
+        CHECK(!trim.due(6499, 1500 * MiB, 1500 * MiB));
+        CHECK(trim.due(6500, 1500 * MiB, 1500 * MiB));            // retry ignores slack threshold
+        trim.note_run(6500, false);
+        CHECK(trim.runs() == 3 && !trim.due(6501, 1500 * MiB, 1000 * MiB));
+
+        // Pressure regime (allocated >= 2 GiB): 128 MiB slack, 1 s cooldown.
+        SlackTrimmer ptrim;
+        CHECK(!ptrim.due(1000, 2048 * MiB, 2048 * MiB));          // zero slack under pressure
+        CHECK(!ptrim.due(1000, 2048 * MiB, 2500 * MiB));          // used > allocated under pressure: no underflow
+        CHECK(!ptrim.due(1000, 2048 * MiB, 1921 * MiB));          // 127 MiB slack: below 128 MiB
+        CHECK(ptrim.due(1000, 2048 * MiB, 1920 * MiB));           // exact 128 MiB slack at 2 GiB boundary
+        CHECK(ptrim.due(1000, 3353 * MiB, 2629 * MiB));           // Iter 7: 724 MiB slack at 3.35 GiB
+        ptrim.note_run(1000, false);
+        CHECK(!ptrim.due(1999, 3353 * MiB, 2629 * MiB));          // inside 1 s pressure cooldown
+        CHECK(ptrim.due(2000, 2048 * MiB, 1920 * MiB));           // 1 s elapsed under pressure
+        CHECK(!ptrim.due(2000, 1500 * MiB, 1000 * MiB));          // below pressure still respects 5 s normal cooldown
+        CHECK(ptrim.due(6000, 1500 * MiB, 1000 * MiB));
+        ptrim.note_run(2000, true);                               // retry under pressure still uses 500 ms
+        CHECK(!ptrim.due(2499, 3353 * MiB, 3353 * MiB));
+        CHECK(ptrim.due(2500, 3353 * MiB, 3353 * MiB));
+
+        // Pressure disabled (pressure_allocated == 0) preserves custom policy at high allocations.
+        SlackTrimPolicy custom{};
+        custom.min_slack = 512 * MiB;
+        custom.min_interval_ms = 20000;
+        custom.retry_ms = 2000;
+        custom.pressure_allocated = 0;
+        SlackTrimmer ctrim(custom);
+        CHECK(!ctrim.due(1000, 8000 * MiB, 7600 * MiB));          // 400 MiB slack: too little
+        CHECK(ctrim.due(1000, 8064 * MiB, 6477 * MiB));
+        ctrim.note_run(1000, false);
+        CHECK(!ctrim.due(20999, 8064 * MiB, 6477 * MiB) && ctrim.due(21000, 8064 * MiB, 6477 * MiB));
+
+        // Pressure mode uses std::min so it never loosens tighter base thresholds.
+        SlackTrimPolicy tight{};
+        tight.min_slack = 64 * MiB;
+        tight.min_interval_ms = 250;
+        tight.pressure_allocated = 2048 * MiB;
+        tight.pressure_min_slack = 128 * MiB;
+        tight.pressure_interval_ms = 1000;
+        SlackTrimmer ttrim(tight);
+        CHECK(ttrim.due(1000, 2500 * MiB, 2436 * MiB));           // 64 MiB slack triggers (not loosened to 128 MiB)
+        ttrim.note_run(1000, false);
+        CHECK(!ttrim.due(1249, 2500 * MiB, 2436 * MiB) && ttrim.due(1250, 2500 * MiB, 2436 * MiB));
+    }
 
     MemoryTimeline tl(8, 1000);
     CHECK(tl.due(0));
@@ -3013,15 +3066,41 @@ void test_memory_model() {
 
     int a = 0, b = 0, c = 0;
     RetiredSet<FakeHandle> rs;
-    rs.add(FakeHandle{&a});
-    rs.add(FakeHandle{&a});  // deduplicated
-    rs.add(FakeHandle{});    // null ignored
-    CHECK(rs.size() == 1 && rs.contains(&a) && !rs.contains(&b) && !rs.contains(nullptr));
+    CHECK(rs.empty() && rs.bytes() == 0);
+    rs.add(FakeHandle{}, 16 * MiB);           // null ignored (size and bytes unchanged)
+    CHECK(rs.empty() && rs.bytes() == 0);
+    rs.add(FakeHandle{&a}, 12 * MiB);
+    rs.add(FakeHandle{&a}, 99 * MiB);         // deduplicated: bytes not double-counted
+    rs.add(FakeHandle{&b});                   // backward-compatible 1-arg add (0 bytes)
+    CHECK(rs.size() == 2 && rs.bytes() == 12 * MiB && rs.contains(&a) && rs.contains(&b) && !rs.contains(nullptr));
+    rs.add(FakeHandle{&c}, 20 * MiB);
+    CHECK(rs.size() == 3 && rs.bytes() == 32 * MiB);
+    rs.clear();
+    CHECK(rs.empty() && rs.size() == 0 && rs.bytes() == 0);
+    // Re-adding after clear tracks bytes fresh and purge_cache removes matching entries.
+    rs.add(FakeHandle{&a}, 4 * MiB);
+    CHECK(rs.size() == 1 && rs.bytes() == 4 * MiB && rs.contains(&a) && !rs.contains(&b));
     std::unordered_map<const void*, const void*> cache{{&a, &c}, {&b, &a}, {&c, &c}};  // view -> texture
     const size_t n = purge_cache(cache, [&](const auto& kv) { return rs.contains(kv.second) || rs.contains(kv.first); });
     CHECK(n == 2 && cache.size() == 1 && cache.count(&c) == 1);
     rs.clear();
-    CHECK(rs.empty());
+    CHECK(rs.empty() && rs.bytes() == 0);
+
+    // RetiredPurgePolicy / should_purge_retired: empty never purges, after_present always purges,
+    // between-presents triggers at >= 32 objects or >= 32 MiB.
+    CHECK(!should_purge_retired(0, 0, false));
+    CHECK(!should_purge_retired(0, 0, true));
+    CHECK(!should_purge_retired(0, 64 * MiB, false));
+    CHECK(should_purge_retired(1, 0, true));
+    CHECK(!should_purge_retired(1, 0, false));
+    CHECK(!should_purge_retired(31, 32 * MiB - 1, false));
+    CHECK(should_purge_retired(32, 0, false));
+    CHECK(should_purge_retired(1, 32 * MiB, false));
+    CHECK(should_purge_retired(1831, 614 * MiB, false));  // Iter 7 dead_textures_pinned burst
+    const RetiredPurgePolicy custom_purge{4, 8 * MiB};
+    CHECK(!should_purge_retired(3, 8 * MiB - 1, false, custom_purge));
+    CHECK(should_purge_retired(4, 0, false, custom_purge));
+    CHECK(should_purge_retired(1, 8 * MiB, false, custom_purge));
 }
 
 // --dump-targets-at: output size, half read-back, value stats, auto-scaled PNG pixels, names.

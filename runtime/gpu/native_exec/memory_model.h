@@ -192,15 +192,20 @@ private:
 };
 
 // When to ask Dawn to free the heaps its D3D12 allocator keeps pooled but unused (dawn::native::
-// ReduceMemoryUsage). A 300 s boot held 8.06 GiB of allocator heaps for 6.48 GiB of objects (#663): the
-// 1.6 GiB difference is video memory the process holds (and, with the driver counting it, private commit)
-// for nothing. The trim runs when `allocated - used` is at least `min_slack` and `min_interval_ms` passed
-// since the last one; Dawn says whether work is left to delete once the GPU finished with it, which asks
-// for one more trim after `retry_ms`.
+// ReduceMemoryUsage). A 300 s boot held 8.06 GiB of allocator heaps for 6.48 GiB of objects (#663),
+// and live native boot Iter 7 held 724 MiB of slack above 3.0 GiB with zero trims (#2419): the
+// difference is video memory the process holds (and, with the driver counting it, private commit)
+// for nothing. The trim runs when `allocated - used` meets the slack threshold and the cooldown
+// interval passed since the last run, tightening both thresholds once `allocated` reaches
+// `pressure_allocated` (approaching Chrome's 3.0 GiB VRAM ceiling). Dawn says whether work is left
+// to delete once the GPU finished with it, which asks for one more trim after `retry_ms`.
 struct SlackTrimPolicy {
-    uint64_t min_slack = 512ull << 20;
-    uint64_t min_interval_ms = 20000;
-    uint64_t retry_ms = 2000;
+    uint64_t min_slack = 256ull << 20;
+    uint64_t min_interval_ms = 5000;
+    uint64_t retry_ms = 500;
+    uint64_t pressure_allocated = 2048ull << 20;
+    uint64_t pressure_min_slack = 128ull << 20;
+    uint64_t pressure_interval_ms = 1000;
 };
 
 class SlackTrimmer {
@@ -208,8 +213,15 @@ public:
     explicit SlackTrimmer(SlackTrimPolicy p = {}) : policy_(p) {}
     bool due(uint64_t now_ms, uint64_t allocated, uint64_t used) const {
         if (retry_) return now_ms >= last_ms_ + policy_.retry_ms;
-        if (ran_ && now_ms < last_ms_ + policy_.min_interval_ms) return false;
-        return allocated > used && allocated - used >= policy_.min_slack;
+        const bool under_pressure = policy_.pressure_allocated != 0 && allocated >= policy_.pressure_allocated;
+        const uint64_t interval = under_pressure
+            ? (std::min)(policy_.min_interval_ms, policy_.pressure_interval_ms)
+            : policy_.min_interval_ms;
+        const uint64_t slack_threshold = under_pressure
+            ? (std::min)(policy_.min_slack, policy_.pressure_min_slack)
+            : policy_.min_slack;
+        if (ran_ && now_ms < last_ms_ + interval) return false;
+        return allocated > used && (allocated - used) >= slack_threshold;
     }
     // After the trim ran; `more` is ReduceMemoryUsage's return value (objects left to delete).
     void note_run(uint64_t now_ms, bool more) {
@@ -230,26 +242,48 @@ private:
 
 // Handles DestroyResource dropped from the id tables, kept until the caches are purged of them. `H` is
 // any handle type with Get() (the wgpu C++ wrappers); the set is keyed by the raw pointer and the handle
-// is held so the address cannot be reused by a new object before the purge.
+// is held so the address cannot be reused by a new object before the purge. Optional byte tracking
+// sums the unique retired footprint so callers can trigger mid-burst purges before Present.
 template <class H>
 class RetiredSet {
 public:
-    void add(const H& h) {
+    void add(const H& h, uint64_t bytes = 0) {
         if (!h) return;
-        if (keys_.insert(h.Get()).second) held_.push_back(h);
+        if (keys_.insert(h.Get()).second) {
+            held_.push_back(h);
+            bytes_ += bytes;
+        }
     }
     bool contains(const void* key) const { return key != nullptr && keys_.count(key) != 0; }
     bool empty() const { return keys_.empty(); }
     size_t size() const { return keys_.size(); }
+    uint64_t bytes() const { return bytes_; }
     void clear() {
         keys_.clear();
         held_.clear();
+        bytes_ = 0;
     }
 
 private:
     std::unordered_set<const void*> keys_;
     std::vector<H> held_;
+    uint64_t bytes_ = 0;
 };
+
+// When to purge retired handles from handle-keyed caches (view_meta, bg_infos). Always purges after
+// Present when any retired handle is pending; between Presents, purges once enough objects or bytes
+// have accumulated so long streaming/loading bursts do not pin hundreds of MiB of dead textures.
+struct RetiredPurgePolicy {
+    size_t batch_min_objects = 32;
+    uint64_t batch_min_bytes = 32ull << 20;
+};
+
+inline bool should_purge_retired(size_t retired_objects, uint64_t retired_bytes,
+                                 bool after_present, const RetiredPurgePolicy& p = {}) {
+    if (retired_objects == 0) return false;
+    if (after_present) return true;
+    return retired_objects >= p.batch_min_objects || retired_bytes >= p.batch_min_bytes;
+}
 
 // Erases from `cache` (a map keyed by a handle pointer) every entry `dead(entry)` says references a retired
 // object. Returns the number erased.
