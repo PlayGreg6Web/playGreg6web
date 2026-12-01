@@ -1738,9 +1738,9 @@ void test_layout_fit_unused_group_over_limits(NativeExecutor& ex) {
     create_bind_group(setup, 165, 158, {bg_entry(0, GpuBindResourceType::Buffer, 153)});
     create_bind_group(setup, 166, 156, {bg_entry(0, GpuBindResourceType::Buffer, 152)});
     run(ex, setup);
-    const uint64_t setup_errors = ex.stats().device_errors;  // the over-limit layout itself
-    // ... and nothing else: the pipeline layout over it is never created (no cascade error).
-    CHECK(setup_errors == before.device_errors + 1);
+    const uint64_t setup_errors = ex.stats().device_errors;
+    // Pre-filtering over-limit BGLs avoids calling Dawn: 0 validation errors, no cascade.
+    CHECK(setup_errors == before.device_errors);
     CHECK(ex.stats().invalid_pipeline_layouts == before.invalid_pipeline_layouts + 1);
 
     gpu::CommandEncoder frame;
@@ -7906,6 +7906,199 @@ void test_mid_burst_upload_flush_and_vram_reclaim() {
     CHECK(ex->stats().device_errors == 0);
 }
 
+// Creating >kMaxLivePackShaderModules (32) pack-backed compute pipelines evicts cold ShaderModule
+// handles from the LRU; reusing an evicted shader id in a later pipeline cleanly re-materializes
+// it and dispatches with 0 device errors (#2419, #663).
+void test_shader_module_lru_eviction_and_rematerialize() {
+    constexpr uint32_t kShaderCount = 42;
+    const std::string pack_path = pg6_test::scratch_path("test_shader_module_lru.wgsl.pack");
+    {
+        std::vector<uint64_t> hashes;
+        std::vector<std::string> wgsls;
+        hashes.reserve(kShaderCount);
+        wgsls.reserve(kShaderCount);
+        for (uint32_t i = 0; i < kShaderCount; ++i) {
+            hashes.push_back(0x00a1b2c3d4000000ull + (i + 1));
+            wgsls.push_back(
+                "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n"
+                "@compute @workgroup_size(4) fn cs_main(@builtin(local_invocation_index) idx: u32) { out[idx] = idx + " +
+                std::to_string(100u + i) + "u; }\n");
+        }
+        std::vector<uint8_t> pack = {'W', 'G', 'P', 'K', 1, 0, 0, 0};
+        append(pack, kShaderCount);
+        append(pack, uint32_t{0});
+        uint32_t offset = 16u + kShaderCount * 20u;
+        for (uint32_t i = 0; i < kShaderCount; ++i) {
+            append(pack, hashes[i]);
+            pack.push_back(3);  // compute
+            pack.insert(pack.end(), 3, 0);
+            append(pack, offset);
+            const uint32_t len = static_cast<uint32_t>(wgsls[i].size());
+            append(pack, len);
+            offset += len;
+        }
+        for (const std::string& w : wgsls) pack.insert(pack.end(), w.begin(), w.end());
+        FILE* f = std::fopen(pack_path.c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f) {
+            CHECK(std::fwrite(pack.data(), 1, pack.size(), f) == pack.size());
+            std::fclose(f);
+        }
+    }
+
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    opts.async_pipelines = true;
+    set_env("PG6_PIPELINE_WAIT_MS", "10000");
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    set_env("PG6_PIPELINE_WAIT_MS", "");
+    if (!ex) {
+        std::error_code ec;
+        std::filesystem::remove(pack_path, ec);
+        CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+        return;
+    }
+    CHECK(ex->load_wgsl_pack(pack_path, &error));
+
+    gpu::CommandEncoder setup;
+    setup.create_buffer(10, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+    create_layouts(setup, 11, 12, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    create_bind_group(setup, 13, 11, {bg_entry(0, GpuBindResourceType::Buffer, 10)});
+    for (uint32_t i = 0; i < kShaderCount; ++i) {
+        char hex[32];
+        std::snprintf(hex, sizeof hex, "0x%016llx", static_cast<unsigned long long>(0x00a1b2c3d4000000ull + (i + 1)));
+        setup.create_shader_module(100 + i, GpuShaderStage::Compute, hex);
+        GpuCreateComputePipeline2Payload cp{};
+        cp.id = 200 + i;
+        cp.cs_module_id = 100 + i;
+        cp.pipeline_layout_id = 12;
+        emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    }
+    run(*ex, setup);
+
+    // Dispatch all 42 pipelines so every deferred shader materializes, builds, and older ones evict.
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    for (uint32_t i = 0; i < kShaderCount; ++i) {
+        frame.set_compute_pipeline(200 + i);
+        set_bind_group2(frame, 0, 13);
+        frame.dispatch_compute(1, 1, 1);
+    }
+    frame.present();
+    run(*ex, frame);
+    ex->wait_idle();
+    ex->poll();
+
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex->read_buffer(10, 0, 16, &out, &err));
+    const uint32_t want_last[4] = {100u + kShaderCount - 1, 101u + kShaderCount - 1, 102u + kShaderCount - 1,
+                                   103u + kShaderCount - 1};
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want_last, 16) == 0);
+    const ExecutorStats mid = ex->stats();
+    CHECK(mid.device_errors == 0);
+    CHECK(mid.invalid_pipelines == 0);
+    CHECK(mid.async_pipeline_failures == 0);
+    CHECK(mid.shader_materialized == kShaderCount);
+
+    // Reuse shader 100 (oldest, evicted past kMaxLivePackShaderModules = 32) in a new pipeline.
+    gpu::CommandEncoder reuse;
+    GpuCreateComputePipeline2Payload cp{};
+    cp.id = 300;
+    cp.cs_module_id = 100;
+    cp.pipeline_layout_id = 12;
+    emit(reuse, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    reuse.begin_frame();
+    reuse.set_compute_pipeline(300);
+    set_bind_group2(reuse, 0, 13);
+    reuse.dispatch_compute(1, 1, 1);
+    reuse.present();
+    run(*ex, reuse);
+    ex->wait_idle();
+    ex->poll();
+
+    CHECK(ex->read_buffer(10, 0, 16, &out, &err));
+    const uint32_t want_first[4] = {100u, 101u, 102u, 103u};
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want_first, 16) == 0);
+    const ExecutorStats after = ex->stats();
+    CHECK(after.device_errors == 0);
+    CHECK(after.invalid_pipelines == 0);
+    CHECK(after.async_pipeline_failures == 0);
+    if (after.shader_workers > 0) {
+        CHECK(after.shader_materialized == kShaderCount + 1);  // evicted shader 100 re-materialized cleanly
+    }
+
+    ex.reset();
+    std::error_code ec;
+    std::filesystem::remove(pack_path, ec);
+}
+
+// Over-limit CreateBindGroupLayout and combined-group CreatePipelineLayout packets are pre-filtered
+// against stage_limits before calling Dawn, producing 0 device_errors while still counting invalid /
+// over-limit layouts (#2419, #663).
+void test_over_limit_bgl_and_pl_prefilter_zero_device_errors() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    if (!ex) {
+        CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+        return;
+    }
+    const uint32_t storage_lim = ex->stats().limit_storage_buffers_per_stage;
+    CHECK(storage_lim >= 1);
+    if (storage_lim == 0 || storage_lim > 128) return;
+
+    auto emit_bgl = [](gpu::CommandEncoder& enc, uint32_t id, const std::vector<GpuBindGroupLayoutEntry>& es) {
+        std::vector<uint8_t> v;
+        append(v, GpuCreateBindGroupLayoutPayload{id, static_cast<uint32_t>(es.size()), 0, 0, 0});
+        for (const auto& e : es) append(v, e);
+        emit(enc, GpuOpcode::CreateBindGroupLayout, v);
+    };
+    auto emit_pl = [](gpu::CommandEncoder& enc, uint32_t id, std::vector<uint32_t> groups) {
+        std::vector<uint8_t> v;
+        append(v, GpuCreatePipelineLayoutPayload{id, static_cast<uint32_t>(groups.size()), 0, 0, 0});
+        for (uint32_t g : groups) append(v, g);
+        emit(enc, GpuOpcode::CreatePipelineLayout, v);
+    };
+
+    gpu::CommandEncoder setup;
+    // 1) Single BGL exceeding storage_buffers_per_stage in Compute (e.g. limit + 4 storage buffers).
+    std::vector<GpuBindGroupLayoutEntry> over_single;
+    for (uint32_t b = 0; b < storage_lim + 4; ++b) {
+        over_single.push_back(layout_entry(b, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1));
+    }
+    emit_bgl(setup, 500, over_single);
+    emit_pl(setup, 501, {500});
+
+    // 2) Two valid BGLs that individually fit within storage_lim, but whose sum exceeds storage_lim.
+    const uint32_t half_a = (storage_lim / 2) + 1;
+    const uint32_t half_b = storage_lim - half_a + 2;
+    std::vector<GpuBindGroupLayoutEntry> group_a, group_b;
+    for (uint32_t b = 0; b < half_a; ++b)
+        group_a.push_back(layout_entry(b, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1));
+    for (uint32_t b = 0; b < half_b; ++b)
+        group_b.push_back(layout_entry(b, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1));
+    emit_bgl(setup, 502, group_a);
+    emit_bgl(setup, 503, group_b);
+    emit_pl(setup, 504, {502, 503});
+
+    run(*ex, setup);
+    ex->wait_idle();
+    ex->poll();
+
+    const ExecutorStats& s = ex->stats();
+    CHECK(s.over_limit_bind_group_layouts == 1);
+    CHECK(s.invalid_bind_group_layouts == 1);
+    CHECK(s.invalid_pipeline_layouts == 2);
+    CHECK(s.device_errors == 0);
+}
+
 int main() {
     if (const char* v = std::getenv("PG6_TEST_REAL_TDR"); v && *v == '1') return test_real_tdr();
     ExecutorOptions opts;
@@ -8013,6 +8206,8 @@ int main() {
     test_rt_bvh_prelude_compute();
     test_skip_host_teardown(opts);
     test_mid_burst_upload_flush_and_vram_reclaim();
+    test_shader_module_lru_eviction_and_rematerialize();
+    test_over_limit_bgl_and_pl_prefilter_zero_device_errors();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

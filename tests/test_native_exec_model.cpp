@@ -44,6 +44,7 @@
 #include "gpu/native_exec/replay_frames.h"
 #include "gpu/native_exec/rt_prelude_model.h"
 #include "gpu/native_exec/compile_cap_model.h"
+#include "gpu/native_exec/shader_module_lru.h"
 #include "gpu/native_exec/shader_workers.h"
 #include "gpu/native_exec/show_target_model.h"
 #include "gpu/native_exec/stream_model.h"
@@ -4027,6 +4028,56 @@ void test_pipeline_replay_model() {
     CHECK(third.snapshot(0xabc).records.size() == 1);
 }
 
+void test_shader_module_lru() {
+    using namespace playgta6::gpu::native_exec;
+    ShaderModuleLru lru;
+    CHECK(lru.empty() && lru.size() == 0);
+    CHECK(!lru.contains(10));
+    CHECK(!lru.erase(10));
+
+    // Basic insertion and LRU ordering: 1 (oldest), 2, 3, 4 (newest).
+    lru.touch(1);
+    lru.touch(2);
+    lru.touch(3);
+    lru.touch(4);
+    CHECK(lru.size() == 4 && lru.contains(1) && lru.contains(4));
+
+    // Touch promotion: 1 becomes MRU; order is now [1, 4, 3, 2] (2 is oldest).
+    lru.touch(1);
+    std::vector<uint32_t> evicted;
+    size_t n = lru.evict_oldest(
+        2, [](uint32_t) { return true; }, [&](uint32_t id) { evicted.push_back(id); });
+    CHECK(n == 2);
+    CHECK(evicted.size() == 2 && evicted[0] == 2 && evicted[1] == 3);
+    CHECK(lru.size() == 2 && lru.contains(1) && lru.contains(4) && !lru.contains(2) && !lru.contains(3));
+
+    // Pinned entries are skipped without stopping reclamation of older/next evictable entries.
+    lru.touch(5);
+    lru.touch(6);
+    // Order (MRU -> LRU): [6, 5, 1, 4]. Pin 4 (oldest) and 5; evict down to 2 -> should evict 1 and 6.
+    evicted.clear();
+    n = lru.evict_oldest(
+        2, [](uint32_t id) { return id != 4 && id != 5; }, [&](uint32_t id) {
+            CHECK(!lru.contains(id));  // removed before callback
+            evicted.push_back(id);
+        });
+    CHECK(n == 2);
+    CHECK(evicted.size() == 2 && evicted[0] == 1 && evicted[1] == 6);
+    CHECK(lru.size() == 2 && lru.contains(4) && lru.contains(5));
+
+    // When all remaining entries are pinned, evict_oldest stops cleanly with 0 evictions.
+    evicted.clear();
+    n = lru.evict_oldest(
+        0, [](uint32_t) { return false; }, [&](uint32_t id) { evicted.push_back(id); });
+    CHECK(n == 0 && evicted.empty() && lru.size() == 2);
+
+    // Erase and clear.
+    CHECK(lru.erase(4) && !lru.contains(4) && lru.size() == 1);
+    CHECK(!lru.erase(4));
+    lru.clear();
+    CHECK(lru.empty() && lru.size() == 0 && !lru.contains(5));
+}
+
 int main() {
     test_memory_model();
     test_present_model();
@@ -4090,6 +4141,7 @@ int main() {
     test_pipeline_replay_model();
     test_pipeline_join_model();
     test_compile_cap_model();
+    test_shader_module_lru();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

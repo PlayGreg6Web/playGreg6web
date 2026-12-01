@@ -78,6 +78,7 @@
 #include "gpu/native_exec/replay_frames.h"
 #include "gpu/native_exec/rt_prelude_model.h"
 #include "gpu/native_exec/screenshot_model.h"
+#include "gpu/native_exec/shader_module_lru.h"
 #include "gpu/native_exec/shader_workers.h"
 #include "gpu/native_exec/show_target_model.h"
 #include "gpu/native_exec/target_dump_model.h"
@@ -506,6 +507,7 @@ struct RemapCacheEntry {
 // Live mode hands the materialization to a shader worker (shader_workers.h): while `queued` and not
 // `ready`, the worker owns every mutable field below; the queue thread reads them after `ready`.
 struct ShaderEntry {
+    uint32_t id = 0;  // executor resource id (for bounded ShaderModuleLru tracking)
     mutable wgpu::ShaderModule module;
     mutable std::string code;
     mutable std::optional<std::string> explicit_ep;
@@ -1215,6 +1217,14 @@ struct NativeExecutor::Impl {
     // Compile concurrency cap (compile_cap_model.h, g_gate): what pump_deferred saw of the finished compiles.
     uint64_t deferred_seen_ended = 0;
     uint64_t gate_events_ns = 0;
+    // Bounded live pack-backed ShaderModule LRU (shader_module_lru.h) + bounded shader worker backlog.
+    static constexpr uint64_t kMaxShaderWorkerBacklog = 16;
+    ShaderModuleLru shader_module_lru;
+    std::unordered_set<uint32_t> shader_lru_pinned_scratch;
+    std::atomic<uint64_t> shader_jobs_inflight{0};
+    bool deferred_has_pending_shaders = false;
+    uint64_t shader_evictions_since_collect = 0;
+    uint64_t shader_modules_evicted_count = 0;
     // Uncaptured device errors raised on a shader worker thread: drained into the stats by the queue thread.
     std::mutex worker_error_mu;
     std::vector<std::string> worker_errors;  // the first few messages
@@ -3664,6 +3674,11 @@ struct NativeExecutor::Impl {
             g_compile_pending.fetch_sub(static_cast<int64_t>(dropped), std::memory_order_relaxed);
             stats.recovery_shader_jobs_dropped += dropped;
         }
+        shader_jobs_inflight.store(0, std::memory_order_relaxed);
+        shader_module_lru.clear();
+        shader_lru_pinned_scratch.clear();
+        deferred_has_pending_shaders = false;
+        shader_evictions_since_collect = 0;
         pass_cmds.clear();
         recorded_readbacks.clear();
         readback_flush_wanted = false;
@@ -5516,6 +5531,7 @@ struct NativeExecutor::Impl {
         }
         bg_track.erase(id);
         replay_forget_id(id);
+        shader_module_lru.erase(id);
         shaders.erase(id);
         render_pipelines.erase(id);
         compute_pipelines.erase(id);
@@ -6025,6 +6041,7 @@ struct NativeExecutor::Impl {
     void create_shader_module(const Packet& p) {
         const auto h = read_payload<GpuCreateShaderModulePayload>(p);
         replay_forget_id(h.id);
+        shader_module_lru.erase(h.id);
         if (uint64_t{16} + h.code_len > p.payload_bytes) {
             ++stats.op_errors;  // truncated payload
             return;
@@ -6042,6 +6059,7 @@ struct NativeExecutor::Impl {
             if (pack && pack->has(*hash)) {
                 ++stats.shader_pack_hits;
                 auto e = std::make_shared<ShaderEntry>();
+                e->id = h.id;
                 e->stage = h.stage;
                 e->hash = shader_hash;
                 e->reflect_hash = shader_hash;
@@ -6058,6 +6076,7 @@ struct NativeExecutor::Impl {
                 ++stats.shader_pack_hits;
                 ++stats.shader_binding_shifted;
                 auto e = std::make_shared<ShaderEntry>();
+                e->id = h.id;
                 e->stage = h.stage;
                 e->hash = shader_hash;
                 // Not the pack hash: a reflection document for the pack shader numbers its bindings as packed.
@@ -6072,6 +6091,7 @@ struct NativeExecutor::Impl {
         }
         const char* stage_name = h.stage == 0 ? "vertex" : h.stage == 1 ? "fragment" : h.stage == 2 ? "compute" : "";
         auto e = std::make_shared<ShaderEntry>();
+        e->id = h.id;
         e->stage = h.stage;
         e->hash = shader_hash;
         e->reflect_hash = text_hash;
@@ -6182,11 +6202,18 @@ struct NativeExecutor::Impl {
             e->queued = true;
             ++stats.shader_async_queued;
             g_compile_pending.fetch_add(1, std::memory_order_relaxed);
-            shader_workers.submit([dev = device, pk = pack, e] {
+            shader_jobs_inflight.fetch_add(1, std::memory_order_relaxed);
+            shader_workers.submit([dev = device, pk = pack, e, inflight = &shader_jobs_inflight] {
+                struct InflightGuard {
+                    std::atomic<uint64_t>* inflight;
+                    ~InflightGuard() {
+                        g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
+                        inflight->fetch_sub(1, std::memory_order_relaxed);
+                    }
+                } guard{inflight};
                 const uint64_t t0 = now_ns();
                 while (!g_gate.try_begin()) {  // a compile slot (compile_cap_model.h)
                     if (g_shader_jobs_stop.load(std::memory_order_relaxed)) {  // the executor is going away
-                        g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
                         return;
                     }
                     if (now_ns() - t0 > kShaderSlotWaitNs) {
@@ -6198,7 +6225,9 @@ struct NativeExecutor::Impl {
                 }
                 materialize_on_worker(dev, pk, *e);
                 g_gate.end();
-                g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
+                // Reclaim freed thread-local mimalloc commit (Tint AST / WGSL parse temporaries)
+                // before the worker sleeps or takes the next shader.
+                playgta6::os::host_alloc_collect(true);
             });
             return true;
         }
@@ -6230,6 +6259,7 @@ struct NativeExecutor::Impl {
         if (e.accounted || !e.queued) return;
         e.accounted = true;
         if (!e.worker_miss) replay_note_pack_module(e);
+        note_shader_module_live(e);
         ++stats.shader_materialized;
         ++stats.shader_async;
         stats.shader_async_ns += e.worker_ns;
@@ -6281,37 +6311,158 @@ struct NativeExecutor::Impl {
         }
     }
 
+    bool is_evictable_pack_shader(const ShaderEntry& e) const {
+        return e.module && e.hash != 0 && !e.worker_miss && e.code_dropped && pack && pack->has(e.hash) &&
+               (!e.queued || e.ready.load(std::memory_order_acquire));
+    }
+
+    void note_shader_module_live(const ShaderEntry& e) {
+        if (e.id == 0 || !is_evictable_pack_shader(e)) return;
+        auto it = shaders.find(e.id);
+        if (it == shaders.end() || it->second.get() != &e) return;
+        shader_module_lru.touch(e.id);
+    }
+
+    void evict_cold_shader_modules() {
+        if (shader_module_lru.size() <= kMaxLivePackShaderModules) return;
+        shader_lru_pinned_scratch.clear();
+        for (const auto& [pid, d] : deferred_render) {
+            if (d.a && d.a->id != 0) shader_lru_pinned_scratch.insert(d.a->id);
+            if (d.b && d.b->id != 0) shader_lru_pinned_scratch.insert(d.b->id);
+        }
+        for (const auto& [pid, d] : deferred_compute) {
+            if (d.a && d.a->id != 0) shader_lru_pinned_scratch.insert(d.a->id);
+        }
+        auto can_evict = [&](uint32_t id) -> bool {
+            if (shader_lru_pinned_scratch.count(id) != 0) return false;
+            auto it = shaders.find(id);
+            if (it == shaders.end() || !it->second) return true;
+            return is_evictable_pack_shader(*it->second);
+        };
+        auto on_evict = [&](uint32_t id) {
+            auto it = shaders.find(id);
+            if (it == shaders.end() || !it->second) return;
+            ShaderEntry& e = *it->second;
+            if (replay_recording && e.module) {
+                const WGPUShaderModule mod = e.module.Get();
+                std::lock_guard<std::mutex> lock(replay_reg_mu);
+                if (auto rit = replay_modules.find(mod); rit != replay_modules.end()) {
+                    if (rit->second->kind == kReplayModuleText)
+                        replay_text_bytes -= std::min(replay_text_bytes, rit->second->text.size());
+                    replay_modules.erase(rit);
+                }
+            }
+            e.module = nullptr;
+            e.pending = true;
+            e.queued = false;
+            e.accounted = false;
+            e.worker_scans = 0;
+            e.ready.store(false, std::memory_order_release);
+            ++shader_modules_evicted_count;
+        };
+        const size_t evicted = shader_module_lru.evict_oldest(kMaxLivePackShaderModules, can_evict, on_evict);
+        if (evicted > 0) {
+            shader_evictions_since_collect += evicted;
+            if (shader_evictions_since_collect >= 4) {
+                shader_evictions_since_collect = 0;
+                playgta6::os::host_alloc_collect(true);
+            }
+        }
+    }
+
+    bool shader_ready_for_deferred(const ShaderRef& e) const {
+        if (!e) return true;
+        if (e->pending) return !use_shader_workers;
+        return !e->queued || e->ready.load(std::memory_order_acquire);
+    }
+
+    void kick_deferred_shaders() {
+        if (!use_shader_workers || !deferred_has_pending_shaders) return;
+        size_t budgeted = static_cast<size_t>(shader_jobs_inflight.load(std::memory_order_relaxed));
+        for (int pass = 0; pass < 2; ++pass) {
+            const auto& m = pass == 0 ? deferred_render : deferred_compute;
+            for (const auto& [id, d] : m) {
+                if (d.a && d.a->queued && d.a->ready.load(std::memory_order_acquire)) ++budgeted;
+                if (d.b && d.b->queued && d.b->ready.load(std::memory_order_acquire)) ++budgeted;
+            }
+        }
+        bool any_pending_left = false;
+        for (int pass = 0; pass < 2; ++pass) {
+            const auto& m = pass == 0 ? deferred_render : deferred_compute;
+            for (const auto& [id, d] : m) {
+                const bool a_pend = d.a && d.a->pending;
+                const bool b_pend = d.b && d.b->pending;
+                if (!a_pend && !b_pend) continue;
+                const bool half_kicked = (a_pend != b_pend) && d.a && d.b;
+                if (!half_kicked && budgeted >= kMaxShaderWorkerBacklog) {
+                    any_pending_left = true;
+                    continue;
+                }
+                if (a_pend) {
+                    shader_on_worker(d.a);
+                    ++budgeted;
+                }
+                if (b_pend) {
+                    shader_on_worker(d.b);
+                    ++budgeted;
+                }
+            }
+        }
+        if (!any_pending_left) deferred_has_pending_shaders = false;
+    }
+
     // Materializes a pack-backed shader (see ShaderEntry). An entry the pack cannot deliver any more
     // falls back to the hash text, which compiles (and is rejected) like a pack miss.
     void ensure_shader(const ShaderEntry& e) {
-        if (!e.pending) return;
+        if (e.queued) {
+            if (!e.ready.load(std::memory_order_acquire)) {
+                const uint64_t t0 = now_ns();
+                ++stats.shader_async_waits;
+                shader_workers.wait([&] { return e.ready.load(std::memory_order_acquire); }, kPipeWaitUnlimited);
+                stats.shader_async_wait_ns += now_ns() - t0;
+            }
+            account_worker_shader(e);
+        }
+        if (!e.pending) {
+            note_shader_module_live(e);
+            return;
+        }
         e.pending = false;
+        const bool had_dropped_code = e.code_dropped;
         std::optional<std::string> hit = pack_text(pack, e);
+        std::string tmp_code;
         if (hit && !hit->empty()) {
-            e.code = std::move(*hit);
+            if (had_dropped_code) tmp_code = std::move(*hit);
+            else e.code = std::move(*hit);
         } else {
             char buf[32];
             std::snprintf(buf, sizeof buf, "hash:%llx", static_cast<unsigned long long>(e.hash));
             e.code = buf;
+            e.code_dropped = false;
+            e.worker_miss = true;
             ++stats.shader_pack_misses;
         }
+        const std::string& src = (had_dropped_code && !e.worker_miss) ? tmp_code : e.code;
         const char* stage_name = e.stage == 0 ? "vertex" : e.stage == 1 ? "fragment" : e.stage == 2 ? "compute" : "";
-        e.explicit_ep = extract_wgsl_entry_point(e.code, stage_name);
+        if (!had_dropped_code || !e.explicit_ep.has_value()) {
+            e.explicit_ep = extract_wgsl_entry_point(src, stage_name);
+        }
         const uint64_t t0 = now_ns();
-        const bool pack_hit = e.code.rfind("hash:", 0) != 0;
-        e.module = make_module(e.code, !pack_hit);  // WGSL parse + resolve in Dawn/tint, on this thread
+        const bool pack_hit = src.rfind("hash:", 0) != 0;
+        e.module = make_module(src, !pack_hit);  // WGSL parse + resolve in Dawn/tint, on this thread
         if (pack_hit) replay_note_pack_module(e);
+        note_shader_module_live(e);
         const uint64_t dt = now_ns() - t0;
         ++stats.shader_materialized;
         stats.shader_materialize_ns += dt;
         if (dt > stats.shader_materialize_max_ns) {
             stats.shader_materialize_max_ns = dt;
             stats.shader_materialize_max_hash = e.hash;
-            stats.shader_materialize_max_bytes = e.code.size();
+            stats.shader_materialize_max_bytes = src.size();
         }
         char note[128];
         std::snprintf(note, sizeof note, "shader 0x%016llx, %zu WGSL bytes, module %llu ms, host private %llu MB",
-                      static_cast<unsigned long long>(e.hash), e.code.size(),
+                      static_cast<unsigned long long>(e.hash), src.size(),
                       static_cast<unsigned long long>(dt / 1000000),
                       static_cast<unsigned long long>(dt >= kSlowPacketNs ? host_private_mb() : 0));
         slow_note = note;
@@ -7488,30 +7639,38 @@ struct NativeExecutor::Impl {
             }
             entries.push_back(le);
         }
+        bool over_limits = false;
+        {
+            std::vector<LimitEntry> le;
+            le.reserve(entries.size());
+            for (const LayoutEntry& x : entries) le.push_back({x.visibility, x.kind, x.subtype});
+            over_limits = !stage_limit_excess(le, stage_limits).empty();
+        }
         wgpu::BindGroupLayout layout;
         bool layout_valid = true;
         const uint64_t content = h.content_id;
-        auto cit = content ? layouts_by_content.find(content) : layouts_by_content.end();
-        if (cit != layouts_by_content.end()) {
-            layout = cit->second;
+        if (over_limits) {
+            layout_valid = false;
+            layout = nullptr;
+            ++stats.over_limit_bind_group_layouts;
         } else {
-            std::vector<wgpu::BindGroupLayoutEntry> wes(entries.size());
-            for (size_t i = 0; i < entries.size(); ++i) to_wgpu_layout_entry(entries[i], &wes[i]);
-            wgpu::BindGroupLayoutDescriptor d{};
-            d.label = {"t-bgl", WGPU_STRLEN};  // the title's (path_label names the executor's own)
-            d.entryCount = wes.size();
-            d.entries = wes.data();
-            layout_valid = created_valid([&] { layout = make_bgl(d); });
-            if (content && layout_valid) layouts_by_content[content] = layout;  // an invalid one is never reused
+            auto cit = content ? layouts_by_content.find(content) : layouts_by_content.end();
+            if (cit != layouts_by_content.end()) {
+                layout = cit->second;
+            } else {
+                std::vector<wgpu::BindGroupLayoutEntry> wes(entries.size());
+                for (size_t i = 0; i < entries.size(); ++i) to_wgpu_layout_entry(entries[i], &wes[i]);
+                wgpu::BindGroupLayoutDescriptor d{};
+                d.label = {"t-bgl", WGPU_STRLEN};  // the title's (path_label names the executor's own)
+                d.entryCount = wes.size();
+                d.entries = wes.data();
+                layout_valid = created_valid([&] { layout = make_bgl(d); });
+                if (content && layout_valid) layouts_by_content[content] = layout;  // an invalid one is never reused
+            }
         }
         BglEntry b;
         b.layout = layout;
-        {
-            std::vector<LimitEntry> le;
-            for (const LayoutEntry& x : entries) le.push_back({x.visibility, x.kind, x.subtype});
-            b.over_limits = !stage_limit_excess(le, stage_limits).empty();
-            if (b.over_limits) ++stats.over_limit_bind_group_layouts;
-        }
+        b.over_limits = over_limits;
         b.invalid = !layout_valid || b.over_limits;
         b.cached = content && layout_valid;
         if (b.invalid) ++stats.invalid_bind_group_layouts;
@@ -7579,15 +7738,24 @@ struct NativeExecutor::Impl {
             fit_groups.push_back(std::move(fg));
             entry_groups.push_back(std::move(eg));
         }
+        bool combined_over_limits = false;
+        if (!invalid_groups) {
+            std::vector<LimitEntry> all_le;
+            for (const auto& eg : entry_groups) {
+                for (const LayoutEntry& x : eg) all_le.push_back({x.visibility, x.kind, x.subtype});
+            }
+            combined_over_limits = !stage_limit_excess(all_le, stage_limits).empty();
+        }
         wgpu::PipelineLayoutDescriptor d{};
         d.label = {"t-pl", WGPU_STRLEN};
         d.bindGroupLayoutCount = layouts.size();
         d.bindGroupLayouts = layouts.data();
         PlEntry e;
-        // An invalid group layout makes the pipeline layout invalid: it is not created (the fit may still
-        // build a valid layout from the WGSL for a pipeline, fit_pipeline_layout).
+        // An invalid group layout (or combined groups over per-stage limits) makes the pipeline layout
+        // invalid: it is not created (the fit may still build a valid layout from the WGSL for a
+        // pipeline, fit_pipeline_layout).
         e.invalid_groups = invalid_groups;
-        if (invalid_groups || !created_valid([&] { e.layout = make_pl(d); })) {
+        if (invalid_groups || combined_over_limits || !created_valid([&] { e.layout = make_pl(d); })) {
             e.invalid = true;
             e.layout = nullptr;
             ++stats.invalid_pipeline_layouts;
@@ -7625,10 +7793,24 @@ struct NativeExecutor::Impl {
             fs = fit->second;
         }
         deferred_render.erase(h.id);
-        const bool vs_away = shader_on_worker(vs);
-        const bool fs_away = shader_on_worker(fs);
-        const bool gated = !vs_away && !fs_away && compile_gated();
-        if (vs_away || fs_away || gated) {
+        const bool vs_pending = use_shader_workers && vs && vs->pending;
+        const bool fs_pending = use_shader_workers && fs && fs->pending;
+        const bool vs_inflight = use_shader_workers && vs && vs->queued && !vs->ready.load(std::memory_order_acquire);
+        const bool fs_inflight = use_shader_workers && fs && fs->queued && !fs->ready.load(std::memory_order_acquire);
+        const bool backlog_full =
+            (vs_pending || fs_pending) &&
+            shader_jobs_inflight.load(std::memory_order_relaxed) >= kMaxShaderWorkerBacklog;
+        const bool gated = !vs_inflight && !fs_inflight && compile_gated();
+        bool vs_away = vs_inflight;
+        bool fs_away = fs_inflight;
+        if (!gated && !backlog_full) {
+            vs_away = shader_on_worker(vs);
+            fs_away = shader_on_worker(fs);
+        } else {
+            if (!vs_pending && !vs_inflight) shader_on_worker(vs);
+            if (!fs_pending && !fs_inflight) shader_on_worker(fs);
+        }
+        if (vs_away || fs_away || gated || backlog_full) {
             // Built once both shaders are ready and a compile slot is free (pump_deferred / a draw that needs it
             // within budget).
             RenderPipelineEntry e;
@@ -7667,6 +7849,7 @@ struct NativeExecutor::Impl {
         d.b = std::move(b);
         d.replay = replaying;
         d.gated = gated;
+        if ((d.a && d.a->pending) || (d.b && d.b->pending)) deferred_has_pending_shaders = true;
         m[id] = std::move(d);
         ++stats.pipelines_deferred;
         stats.pipelines_deferred_max = std::max<uint64_t>(stats.pipelines_deferred_max, deferred_render.size() + deferred_compute.size());
@@ -7922,10 +8105,12 @@ struct NativeExecutor::Impl {
         e.quarantined_hash = quarantined_stage(fs ? fs->hash : 0, vs.hash);
         if (out) {
             *out = std::move(e);
+            evict_cold_shader_modules();
             return true;
         }
         render_pipelines[h.id] = std::move(e);
         ++stats.render_pipelines;
+        evict_cold_shader_modules();
         return true;
     }
     std::string fragment_ep_storage;
@@ -8489,7 +8674,11 @@ struct NativeExecutor::Impl {
             return true;
         }
         const ShaderRef a = it->second.a, b = it->second.b;
-        auto ready = [&] { return shader_ready(a) && shader_ready(b); };
+        if (use_shader_workers) {
+            if (a && a->pending) shader_on_worker(a);
+            if (b && b->pending) shader_on_worker(b);
+        }
+        auto ready = [&] { return shader_ready_for_deferred(a) && shader_ready_for_deferred(b); };
         if (!ready()) {
             if (timeout_ns == 0) return false;
             const uint64_t t0 = now_ns();
@@ -8580,7 +8769,13 @@ struct NativeExecutor::Impl {
         }
         const uint64_t done = shader_workers.completed();
         const uint64_t ended = g_gate.ended();
-        if (done == deferred_seen_completed && ended == deferred_seen_ended) return;
+        if (done == deferred_seen_completed && ended == deferred_seen_ended) {
+            if (use_shader_workers && deferred_has_pending_shaders && !g_gate.full() &&
+                shader_jobs_inflight.load(std::memory_order_relaxed) < kMaxShaderWorkerBacklog) {
+                kick_deferred_shaders();
+            }
+            return;
+        }
         deferred_seen_completed = done;
         deferred_seen_ended = ended;
         std::vector<uint32_t> ids;
@@ -8588,12 +8783,15 @@ struct NativeExecutor::Impl {
             const bool compute = pass == 1;
             ids.clear();
             for (const auto& [id, d] : compute ? deferred_compute : deferred_render)
-                if (shader_ready(d.a) && shader_ready(d.b)) ids.push_back(id);
+                if (shader_ready_for_deferred(d.a) && shader_ready_for_deferred(d.b)) ids.push_back(id);
             for (uint32_t id : ids) {
-                if (g_gate.full()) return;  // the rest is retried when a compile ends
+                if (g_gate.full()) break;  // the rest is retried when a compile ends
                 build_deferred(compute, id);
             }
+            if (g_gate.full()) break;
         }
+        kick_deferred_shaders();
+        evict_cold_shader_modules();
     }
 
     // Waits for the entry's compile within the frame's wait budget (pipe_budget_model.h); true once it
@@ -8800,9 +8998,18 @@ struct NativeExecutor::Impl {
         if (cit == shaders.end()) return fail("unknown compute shader module " + std::to_string(h.cs_module_id));
         ShaderRef cs = cit->second;
         deferred_compute.erase(h.id);
-        const bool cs_away = shader_on_worker(cs);
-        const bool gated = !cs_away && compile_gated();
-        if (cs_away || gated) {
+        const bool cs_pending = use_shader_workers && cs && cs->pending;
+        const bool cs_inflight = use_shader_workers && cs && cs->queued && !cs->ready.load(std::memory_order_acquire);
+        const bool backlog_full =
+            cs_pending && shader_jobs_inflight.load(std::memory_order_relaxed) >= kMaxShaderWorkerBacklog;
+        const bool gated = !cs_inflight && compile_gated();
+        bool cs_away = cs_inflight;
+        if (!gated && !backlog_full) {
+            cs_away = shader_on_worker(cs);
+        } else if (!cs_pending && !cs_inflight) {
+            shader_on_worker(cs);
+        }
+        if (cs_away || gated || backlog_full) {
             ComputePipelineEntry ce;
             ce.pending = std::make_shared<PendingPipe>();
             ce.deferred = true;
@@ -8883,6 +9090,7 @@ struct NativeExecutor::Impl {
         compute_meta[h.id] = std::move(auto_meta);
         note_compute_hash(h.id, cs);
         ++stats.compute_pipelines;
+        evict_cold_shader_modules();
         return true;
     }
 
@@ -14747,6 +14955,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         early_flushed = false;
         reset_frame_state();
         enforce_bind_group_budget();
+        evict_cold_shader_modules();
         purge_retired();
         maybe_trim_dawn_slack(false);
     }
