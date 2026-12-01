@@ -22,8 +22,31 @@ MAX_BLOCKED_WAITS = 5
 MAX_BLOCKED_SYNC = 5
 MAX_PENDING_CATEGORIES = 5
 MAX_ACTIVE_THREADS = 16
+MAX_GPU_TABLE_ENTRIES = 5
+MAX_REASON_KEYS = 16
 MAX_DEBUG_STATE_LEN = 256
 MAX_LABEL_LEN = 128
+
+_GPU_SECTION_KEYS: frozenset[str] = frozenset(
+    {
+        "texture_budget",
+        "textureBudget",
+        "binding_fallbacks",
+        "bindingFallbacks",
+        "gpu_drop_table",
+        "gpuDropTable",
+        "ro_pack",
+        "roPack",
+        "st_spill",
+        "stSpill",
+        "rect_list",
+        "rectList",
+        "layout_over_limit",
+        "layoutOverLimit",
+        "shader_module_lru",
+        "shaderModuleLru",
+    }
+)
 
 _SECTION_KEYS: frozenset[str] = frozenset(
     {
@@ -33,6 +56,7 @@ _SECTION_KEYS: frozenset[str] = frozenset(
         "blocked_waits",
         "blocked_sync",
         "live_threads",
+        *_GPU_SECTION_KEYS,
     }
 )
 
@@ -528,6 +552,488 @@ def _summarize_live_threads(raw: Any, blocked_wait_tids: set[int]) -> dict[str, 
     }
 
 
+def _collect_gpu_fallback_containers(payload: Any) -> list[Mapping[str, Any]]:
+    """Collect secondary mappings where Native-parity GPU fields may live in probes/reports."""
+    if not isinstance(payload, Mapping):
+        return []
+    out: list[Mapping[str, Any]] = []
+    for parent_key in ("boot_state", "bootState", "diagnostics", "bootDiagnostics"):
+        sub = payload.get(parent_key)
+        if isinstance(sub, Mapping):
+            gpu = sub.get("gpu")
+            if isinstance(gpu, Mapping):
+                out.append(gpu)
+            out.append(sub)
+    for key in ("gpu", "native_executor", "nativeExecutor"):
+        sub = payload.get(key)
+        if isinstance(sub, Mapping):
+            out.append(sub)
+    out.append(payload)
+    return out
+
+
+def _pick_section_value(
+    primary: Mapping[str, Any] | None,
+    fallbacks: Sequence[Mapping[str, Any]],
+    keys: Sequence[str],
+) -> Any:
+    if isinstance(primary, Mapping):
+        found, val = _pick_first_present(primary, keys)
+        if found and val is not None:
+            return val
+    for container in fallbacks:
+        if container is primary:
+            continue
+        found, val = _pick_first_present(container, keys)
+        if found and val is not None:
+            return val
+    return None
+
+
+def _coerce_mb_field(
+    raw: Mapping[str, Any],
+    mb_keys: Sequence[str],
+    byte_keys: Sequence[str] = (),
+) -> float | None:
+    _, mb_val = _pick_first_present(raw, mb_keys)
+    parsed_mb = _coerce_non_neg_float(mb_val, digits=2)
+    if parsed_mb is not None:
+        return parsed_mb
+    if byte_keys:
+        _, b_val = _pick_first_present(raw, byte_keys)
+        parsed_b = _coerce_non_neg_float(b_val, digits=6)
+        if parsed_b is not None:
+            return round(parsed_b / (1024.0 * 1024.0), 2)
+    return None
+
+
+def _sanitize_reason_counts(raw: Any, *, max_keys: int = MAX_REASON_KEYS) -> dict[str, int]:
+    if not isinstance(raw, Mapping):
+        return {}
+    pairs: list[tuple[str, int]] = []
+    for key, val in raw.items():
+        clean_key = _sanitize_inline(key, max_len=64)
+        count = _coerce_non_neg_int(val)
+        if clean_key and count is not None and count > 0:
+            pairs.append((clean_key, count))
+    pairs.sort(key=lambda item: (-item[1], item[0]))
+    out: dict[str, int] = {}
+    for k, v in pairs[:max_keys]:
+        out[k] = out.get(k, 0) + v
+    return out
+
+
+def _summarize_texture_budget(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping) or not raw:
+        return None
+
+    mb_specs: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+        ("budget_mb", ("budget_mb", "budgetMb"), ("budget_bytes", "budgetBytes")),
+        ("used_mb", ("used_mb", "usedMb"), ("used_bytes", "usedBytes")),
+        ("peak_used_mb", ("peak_used_mb", "peakUsedMb"), ("peak_used_bytes", "peakUsedBytes")),
+        ("pending_mb", ("pending_mb", "pendingMb"), ("pending_bytes", "pendingBytes")),
+        (
+            "lru_bytes_reclaimed_mb",
+            ("lru_bytes_reclaimed_mb", "lruBytesReclaimedMb"),
+            ("lru_bytes_reclaimed", "lruBytesReclaimed"),
+        ),
+        ("evictable_mb", ("evictable_mb", "evictableMb"), ("evictable_bytes", "evictableBytes")),
+        ("pinned_mb", ("pinned_mb", "pinnedMb"), ("pinned_bytes", "pinnedBytes")),
+        (
+            "non_evictable_unpinned_mb",
+            ("non_evictable_unpinned_mb", "nonEvictableUnpinnedMb"),
+            ("non_evictable_unpinned_bytes", "nonEvictableUnpinnedBytes"),
+        ),
+    )
+
+    valid_seen = False
+    out: dict[str, Any] = {}
+    for canonical, mb_keys, byte_keys in mb_specs:
+        parsed = _coerce_mb_field(raw, mb_keys, byte_keys)
+        if parsed is not None:
+            valid_seen = True
+            out[canonical] = parsed
+        else:
+            out[canonical] = 0.0
+
+    _, lru_ev_raw = _pick_first_present(raw, ("lru_evictions", "lruEvictions"))
+    lru_ev = _coerce_non_neg_int(lru_ev_raw)
+    if lru_ev is not None:
+        valid_seen = True
+        out["lru_evictions"] = lru_ev
+    else:
+        out["lru_evictions"] = 0
+
+    optional_int_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("pending_textures", ("pending_textures", "pendingTextures")),
+        ("evictable_count", ("evictable_count", "evictableCount")),
+        ("pinned_count", ("pinned_count", "pinnedCount")),
+        (
+            "non_evictable_unpinned_count",
+            ("non_evictable_unpinned_count", "nonEvictableUnpinnedCount"),
+        ),
+        ("textures_capped", ("textures_capped", "texturesCapped")),
+        ("mips_dropped", ("mips_dropped", "mipsDropped")),
+    )
+    for canonical, aliases in optional_int_specs:
+        found, val = _pick_first_present(raw, aliases)
+        if found:
+            parsed_i = _coerce_non_neg_int(val)
+            if parsed_i is not None:
+                valid_seen = True
+                out[canonical] = parsed_i
+
+    return out if valid_seen else None
+
+
+def _summarize_hash_reason_table(
+    raw: Any,
+    *,
+    include_unresolved_reasons: bool = False,
+) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping) or not raw:
+        return None
+
+    valid_seen = False
+    tracked = _coerce_non_neg_int(raw.get("tracked"))
+    if tracked is not None:
+        valid_seen = True
+    evicted = _coerce_non_neg_int(raw.get("evicted"))
+    if evicted is not None:
+        valid_seen = True
+    else:
+        evicted = 0
+
+    other = raw.get("other") if isinstance(raw.get("other"), Mapping) else {}
+    other_draws = _coerce_non_neg_int(other.get("draws"))
+    other_dispatches = _coerce_non_neg_int(other.get("dispatches"))
+    if other_draws is not None or other_dispatches is not None:
+        valid_seen = True
+    total_draws = other_draws or 0
+    total_dispatches = other_dispatches or 0
+
+    agg_reasons: dict[str, int] = _sanitize_reason_counts(other.get("reasons"), max_keys=64)
+    if agg_reasons:
+        valid_seen = True
+
+    parsed_entries: list[dict[str, Any]] = []
+    raw_entries = raw.get("entries")
+    if isinstance(raw_entries, list):
+        valid_seen = True
+        for item in raw_entries:
+            if not isinstance(item, Mapping):
+                continue
+            h = _sanitize_hex_or_label(item.get("hash"), max_len=64)
+            draws = _coerce_non_neg_int(item.get("draws"))
+            dispatches = _coerce_non_neg_int(item.get("dispatches"))
+            reasons = _sanitize_reason_counts(item.get("reasons"))
+            if h is None and draws is None and dispatches is None and not reasons:
+                continue
+            d_val = draws or 0
+            disp_val = dispatches or 0
+            total_draws += d_val
+            total_dispatches += disp_val
+            for rk, rv in reasons.items():
+                agg_reasons[rk] = agg_reasons.get(rk, 0) + rv
+            entry: dict[str, Any] = {
+                "hash": h or "unknown",
+                "draws": d_val,
+                "dispatches": disp_val,
+                "total": d_val + disp_val,
+                "reasons": reasons,
+            }
+            undercount = _coerce_non_neg_int(item.get("undercount_max"))
+            if undercount is not None and undercount > 0:
+                entry["undercount_max"] = undercount
+            parsed_entries.append(entry)
+
+    # Also accept pre-aggregated totals if `entries` was omitted.
+    _, exp_draws_raw = _pick_first_present(raw, ("total_draws", "totalDraws", "draws"))
+    exp_draws = _coerce_non_neg_int(exp_draws_raw)
+    if exp_draws is not None:
+        valid_seen = True
+        total_draws = max(total_draws, exp_draws)
+    _, exp_disp_raw = _pick_first_present(
+        raw, ("total_dispatches", "totalDispatches", "dispatches")
+    )
+    exp_disp = _coerce_non_neg_int(exp_disp_raw)
+    if exp_disp is not None:
+        valid_seen = True
+        total_dispatches = max(total_dispatches, exp_disp)
+
+    top_reasons = _sanitize_reason_counts(raw.get("reasons"))
+    for rk, rv in top_reasons.items():
+        if rk not in agg_reasons:
+            valid_seen = True
+            agg_reasons[rk] = rv
+
+    unresolved_reasons: dict[str, int] = {}
+    if include_unresolved_reasons:
+        _, raw_unres = _pick_first_present(raw, ("unresolved_reasons", "unresolvedReasons"))
+        if isinstance(raw_unres, Mapping):
+            valid_seen = True
+            unresolved_reasons = _sanitize_reason_counts(raw_unres)
+
+    if not valid_seen:
+        return None
+
+    parsed_entries.sort(key=lambda e: (-e["total"], e["hash"]))
+    sorted_reasons = dict(sorted(agg_reasons.items(), key=lambda kv: (-kv[1], kv[0]))[:MAX_REASON_KEYS])
+
+    out: dict[str, Any] = {
+        "tracked": max(tracked or 0, len(parsed_entries)),
+        "evicted": evicted,
+        "total_draws": total_draws,
+        "total_dispatches": total_dispatches,
+        "reasons": sorted_reasons,
+        "top_entries": parsed_entries[:MAX_GPU_TABLE_ENTRIES],
+    }
+    if include_unresolved_reasons:
+        out["unresolved_reasons"] = unresolved_reasons
+    return out
+
+
+def _summarize_pool_bridge(
+    raw: Any,
+    *,
+    extra_int_specs: Sequence[tuple[str, tuple[str, ...]]],
+) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping) or not raw:
+        return None
+
+    core_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("slices_allocated", ("slices_allocated", "slicesAllocated", "slices")),
+        ("buffers_created", ("buffers_created", "buffersCreated")),
+        ("buffers_retired", ("buffers_retired", "buffersRetired")),
+        ("pool_wraps", ("pool_wraps", "poolWraps", "wraps")),
+        ("frame_resets", ("frame_resets", "frameResets")),
+        ("live_slabs", ("live_slabs", "liveSlabs")),
+    )
+    valid_seen = False
+    out: dict[str, Any] = {}
+    for canonical, aliases in core_specs:
+        _, val = _pick_first_present(raw, aliases)
+        parsed = _coerce_non_neg_int(val)
+        if parsed is not None:
+            valid_seen = True
+            out[canonical] = parsed
+        else:
+            out[canonical] = 0
+
+    live_mb = _coerce_mb_field(raw, ("live_mb", "liveMb"), ("live_bytes", "liveBytes"))
+    if live_mb is not None:
+        valid_seen = True
+        out["live_mb"] = live_mb
+    else:
+        out["live_mb"] = 0.0
+
+    for canonical, aliases in extra_int_specs:
+        found, val = _pick_first_present(raw, aliases)
+        if found:
+            parsed = _coerce_non_neg_int(val)
+            if parsed is not None:
+                valid_seen = True
+                out[canonical] = parsed
+
+    return out if valid_seen else None
+
+
+def _summarize_ro_pack(raw: Any) -> dict[str, Any] | None:
+    return _summarize_pool_bridge(
+        raw,
+        extra_int_specs=(
+            ("pipelines", ("pipelines", "shaders_packed", "shadersPacked")),
+            ("draws", ("draws",)),
+            ("dispatches", ("dispatches",)),
+            ("copy_dispatches", ("copy_dispatches", "copyDispatches")),
+            ("copy_bytes", ("copy_bytes", "copyBytes")),
+            ("fallbacks", ("fallbacks",)),
+        ),
+    )
+
+
+def _summarize_st_spill(raw: Any) -> dict[str, Any] | None:
+    return _summarize_pool_bridge(
+        raw,
+        extra_int_specs=(
+            ("pipelines", ("pipelines", "shaders_spilled", "shadersSpilled")),
+            ("dispatches", ("dispatches",)),
+            ("scatter_dispatches", ("scatter_dispatches", "scatterDispatches")),
+            ("clear_dispatches", ("clear_dispatches", "clearDispatches")),
+            ("inline_clears", ("inline_clears", "inlineClears")),
+            ("render_outs", ("render_outs", "renderOuts")),
+        ),
+    )
+
+
+def _summarize_rect_list(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        count = _coerce_non_neg_int(raw)
+        if count is None:
+            return None
+        return {
+            "expanded": count,
+            "skipped": 0,
+            "indirect_skipped": 0,
+            "pipelines": 0,
+            "vertices_expanded": 0,
+        }
+    if not isinstance(raw, Mapping) or not raw:
+        return None
+
+    specs: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("expanded", ("expanded", "draws_expanded", "drawsExpanded", "draws_rect_list", "drawsRectList")),
+        ("skipped", ("skipped", "draws_skipped", "drawsSkipped")),
+        ("indirect_skipped", ("indirect_skipped", "indirectSkipped")),
+        ("pipelines", ("pipelines", "rect_list_pipelines", "rectListPipelines")),
+        ("vertices_expanded", ("vertices_expanded", "verticesExpanded")),
+    )
+    valid_seen = False
+    out: dict[str, Any] = {}
+    for canonical, aliases in specs:
+        _, val = _pick_first_present(raw, aliases)
+        parsed = _coerce_non_neg_int(val)
+        if parsed is not None:
+            valid_seen = True
+            out[canonical] = parsed
+        else:
+            out[canonical] = 0
+
+    _, raw_reasons = _pick_first_present(raw, ("unsupported_reasons", "unsupportedReasons", "reasons"))
+    if isinstance(raw_reasons, Mapping):
+        reasons = _sanitize_reason_counts(raw_reasons)
+        if reasons:
+            valid_seen = True
+            out["unsupported_reasons"] = reasons
+
+    return out if valid_seen else None
+
+
+def _summarize_layout_over_limit(raw: Any) -> dict[str, Any] | None:
+    items: list[Any] | None = None
+    explicit_rows: int | None = None
+    explicit_pipelines: int | None = None
+    dropped = 0
+    valid_seen = False
+
+    if isinstance(raw, list):
+        items = raw
+        if raw:
+            valid_seen = True
+    elif isinstance(raw, Mapping) and raw:
+        for key in ("rows", "entries", "top_rows", "topRows"):
+            cand = raw.get(key)
+            if isinstance(cand, list):
+                items = cand
+                valid_seen = True
+                break
+        _, r_cnt = _pick_first_present(raw, ("total_rows", "totalRows", "rows_count", "rowsCount"))
+        explicit_rows = _coerce_non_neg_int(r_cnt)
+        if explicit_rows is not None:
+            valid_seen = True
+        _, p_cnt = _pick_first_present(
+            raw, ("total_pipelines", "totalPipelines", "pipelines", "layout_over_limit_pipelines")
+        )
+        explicit_pipelines = _coerce_non_neg_int(p_cnt)
+        if explicit_pipelines is not None:
+            valid_seen = True
+        _, d_cnt = _pick_first_present(raw, ("dropped", "rows_dropped", "rowsDropped"))
+        parsed_d = _coerce_non_neg_int(d_cnt)
+        if parsed_d is not None:
+            valid_seen = True
+            dropped = parsed_d
+    else:
+        return None
+
+    parsed_rows: list[dict[str, Any]] = []
+    sum_pipelines = 0
+    if items is not None:
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            stage = _sanitize_inline(item.get("stage"), max_len=32)
+            cls_type = _sanitize_inline(item.get("type") or item.get("kind"), max_len=48)
+            needed = _coerce_non_neg_int(item.get("needed"))
+            limit = _coerce_non_neg_int(item.get("limit"))
+            over = _coerce_non_neg_int(item.get("over"))
+            if over is None and needed is not None and limit is not None and needed >= limit:
+                over = needed - limit
+            source = _sanitize_inline(item.get("source"), max_len=32)
+            pipelines = _coerce_non_neg_int(item.get("pipelines")) or 0
+            cs = _sanitize_hex_or_label(item.get("cs"), max_len=64)
+            vs = _sanitize_hex_or_label(item.get("vs"), max_len=64)
+            fs = _sanitize_hex_or_label(item.get("fs"), max_len=64)
+            if not stage and not cls_type and needed is None and cs is None and vs is None:
+                continue
+            valid_seen = True
+            sum_pipelines += pipelines
+            row: dict[str, Any] = {
+                "stage": stage or "unknown",
+                "type": cls_type or "unknown",
+                "needed": needed or 0,
+                "limit": limit or 0,
+                "over": over or 0,
+                "source": source or "layout",
+                "pipelines": pipelines,
+            }
+            if cs is not None:
+                row["cs"] = cs
+            else:
+                if vs is not None:
+                    row["vs"] = vs
+                if fs is not None:
+                    row["fs"] = fs
+            parsed_rows.append(row)
+
+    if not valid_seen:
+        return None
+
+    parsed_rows.sort(
+        key=lambda r: (
+            -int(r["over"]),
+            -int(r["needed"]),
+            str(r.get("cs") or r.get("vs") or ""),
+            str(r["stage"]),
+            str(r["type"]),
+        )
+    )
+    return {
+        "total_rows": max(explicit_rows or 0, len(parsed_rows)),
+        "total_pipelines": max(explicit_pipelines or 0, sum_pipelines),
+        "dropped": dropped,
+        "top_rows": parsed_rows[:MAX_GPU_TABLE_ENTRIES],
+    }
+
+
+def _summarize_shader_module_lru(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping) or not raw:
+        return None
+
+    specs: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("max_live", ("max_live", "maxLive")),
+        ("live_count", ("live_count", "liveCount", "size")),
+        ("peak_live_count", ("peak_live_count", "peakLiveCount", "peak")),
+        ("pinned_count", ("pinned_count", "pinnedCount", "pinned")),
+        ("evictions", ("evictions",)),
+        ("rematerializations", ("rematerializations",)),
+        ("evicted_pending_count", ("evicted_pending_count", "evictedPendingCount")),
+    )
+    valid_seen = False
+    out: dict[str, Any] = {}
+    for canonical, aliases in specs:
+        _, val = _pick_first_present(raw, aliases)
+        parsed = _coerce_non_neg_int(val)
+        if parsed is not None:
+            valid_seen = True
+            out[canonical] = parsed
+        else:
+            out[canonical] = 0
+
+    return out if valid_seen else None
+
+
 def summarize_runtime_diagnostics(payload: Any) -> dict[str, Any] | None:
     """Summarize `runtimeDiagnostics` from telemetry/probe into a compact sanitized dict.
 
@@ -535,37 +1041,89 @@ def summarize_runtime_diagnostics(payload: Any) -> dict[str, Any] | None:
     recognizable diagnostic sections so callers preserve full backwards compatibility.
     """
     raw = extract_runtime_diagnostics(payload)
-    if raw is None:
+    gpu_fallbacks = _collect_gpu_fallback_containers(payload)
+    if raw is None and not gpu_fallbacks:
         return None
 
     summary: dict[str, Any] = {}
 
-    dstorage = _summarize_dstorage(raw.get("dstorage"))
-    if dstorage is not None:
-        summary["dstorage"] = dstorage
+    if raw is not None:
+        dstorage = _summarize_dstorage(raw.get("dstorage"))
+        if dstorage is not None:
+            summary["dstorage"] = dstorage
 
-    streaming_drain = _summarize_streaming_drain(raw.get("streaming_drain"))
-    if streaming_drain is not None:
-        summary["streaming_drain"] = streaming_drain
+        streaming_drain = _summarize_streaming_drain(raw.get("streaming_drain"))
+        if streaming_drain is not None:
+            summary["streaming_drain"] = streaming_drain
 
-    guest_window = _summarize_guest_window(raw.get("guest_window"))
-    if guest_window is not None:
-        summary["guest_window"] = guest_window
+        guest_window = _summarize_guest_window(raw.get("guest_window"))
+        if guest_window is not None:
+            summary["guest_window"] = guest_window
 
-    blocked_waits, blocked_wait_tids = _summarize_blocked_waits(raw.get("blocked_waits"))
-    if blocked_waits is not None:
-        summary["blocked_waits"] = blocked_waits
+        blocked_waits, blocked_wait_tids = _summarize_blocked_waits(raw.get("blocked_waits"))
+        if blocked_waits is not None:
+            summary["blocked_waits"] = blocked_waits
 
-    blocked_sync = _summarize_blocked_sync(raw.get("blocked_sync"))
-    if blocked_sync is not None:
-        summary["blocked_sync"] = blocked_sync
+        blocked_sync = _summarize_blocked_sync(raw.get("blocked_sync"))
+        if blocked_sync is not None:
+            summary["blocked_sync"] = blocked_sync
 
-    raw_live = raw.get("live_threads")
-    if raw_live is None and isinstance(raw.get("threads"), list):
-        raw_live = raw.get("threads")
-    live_threads = _summarize_live_threads(raw_live, blocked_wait_tids)
-    if live_threads is not None:
-        summary["live_threads"] = live_threads
+        raw_live = raw.get("live_threads")
+        if raw_live is None and isinstance(raw.get("threads"), list):
+            raw_live = raw.get("threads")
+        live_threads = _summarize_live_threads(raw_live, blocked_wait_tids)
+        if live_threads is not None:
+            summary["live_threads"] = live_threads
+
+    texture_budget = _summarize_texture_budget(
+        _pick_section_value(raw, gpu_fallbacks, ("texture_budget", "textureBudget"))
+    )
+    if texture_budget is not None:
+        summary["texture_budget"] = texture_budget
+
+    binding_fallbacks = _summarize_hash_reason_table(
+        _pick_section_value(raw, gpu_fallbacks, ("binding_fallbacks", "bindingFallbacks")),
+        include_unresolved_reasons=True,
+    )
+    if binding_fallbacks is not None:
+        summary["binding_fallbacks"] = binding_fallbacks
+
+    gpu_drop_table = _summarize_hash_reason_table(
+        _pick_section_value(raw, gpu_fallbacks, ("gpu_drop_table", "gpuDropTable")),
+        include_unresolved_reasons=False,
+    )
+    if gpu_drop_table is not None:
+        summary["gpu_drop_table"] = gpu_drop_table
+
+    ro_pack = _summarize_ro_pack(
+        _pick_section_value(raw, gpu_fallbacks, ("ro_pack", "roPack"))
+    )
+    if ro_pack is not None:
+        summary["ro_pack"] = ro_pack
+
+    st_spill = _summarize_st_spill(
+        _pick_section_value(raw, gpu_fallbacks, ("st_spill", "stSpill"))
+    )
+    if st_spill is not None:
+        summary["st_spill"] = st_spill
+
+    rect_list = _summarize_rect_list(
+        _pick_section_value(raw, gpu_fallbacks, ("rect_list", "rectList"))
+    )
+    if rect_list is not None:
+        summary["rect_list"] = rect_list
+
+    layout_over_limit = _summarize_layout_over_limit(
+        _pick_section_value(raw, gpu_fallbacks, ("layout_over_limit", "layoutOverLimit"))
+    )
+    if layout_over_limit is not None:
+        summary["layout_over_limit"] = layout_over_limit
+
+    shader_module_lru = _summarize_shader_module_lru(
+        _pick_section_value(raw, gpu_fallbacks, ("shader_module_lru", "shaderModuleLru"))
+    )
+    if shader_module_lru is not None:
+        summary["shader_module_lru"] = shader_module_lru
 
     return summary if summary else None
 
@@ -717,6 +1275,192 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list
             )
         else:
             body.append(f"  live_threads: total={total}, not_in_blocked_waits={unblocked_count}")
+
+    tb = summary.get("texture_budget")
+    if isinstance(tb, Mapping) and tb:
+        used_mb = _coerce_non_neg_float(tb.get("used_mb"), digits=2) or 0.0
+        budget_mb = _coerce_non_neg_float(tb.get("budget_mb"), digits=2) or 0.0
+        peak_mb = _coerce_non_neg_float(tb.get("peak_used_mb"), digits=2) or 0.0
+        pending_mb = _coerce_non_neg_float(tb.get("pending_mb"), digits=2) or 0.0
+        lru_ev = _coerce_non_neg_int(tb.get("lru_evictions")) or 0
+        reclaimed_mb = _coerce_non_neg_float(tb.get("lru_bytes_reclaimed_mb"), digits=2) or 0.0
+        evictable_mb = _coerce_non_neg_float(tb.get("evictable_mb"), digits=2) or 0.0
+        pinned_mb = _coerce_non_neg_float(tb.get("pinned_mb"), digits=2) or 0.0
+        non_ev_mb = _coerce_non_neg_float(tb.get("non_evictable_unpinned_mb"), digits=2) or 0.0
+        body.append(
+            "  texture_budget: "
+            f"used={used_mb:.1f}/{budget_mb:.1f}MB (peak {peak_mb:.1f}MB, pending={pending_mb:.1f}MB), "
+            f"lru_evictions={lru_ev} (reclaimed={reclaimed_mb:.1f}MB), "
+            f"evictable={evictable_mb:.1f}MB, pinned={pinned_mb:.1f}MB, "
+            f"non_evictable_unpinned={non_ev_mb:.1f}MB"
+        )
+
+    def _fmt_reason_map(raw_reasons: Any) -> str:
+        clean = _sanitize_reason_counts(raw_reasons)
+        if not clean:
+            return ""
+        return "{" + ", ".join(f"{k}={v}" for k, v in clean.items()) + "}"
+
+    def _fmt_hash_entries(raw_entries: Any) -> str:
+        if not isinstance(raw_entries, list) or not raw_entries:
+            return ""
+        rendered: list[str] = []
+        for entry in raw_entries[:MAX_GPU_TABLE_ENTRIES]:
+            if not isinstance(entry, Mapping):
+                continue
+            h = _sanitize_inline(entry.get("hash"), max_len=64) or "unknown"
+            total = _coerce_non_neg_int(entry.get("total"))
+            if total is None:
+                total = (_coerce_non_neg_int(entry.get("draws")) or 0) + (
+                    _coerce_non_neg_int(entry.get("dispatches")) or 0
+                )
+            reasons = _sanitize_reason_counts(entry.get("reasons"), max_keys=4)
+            if reasons:
+                r_str = ",".join(f"{rk}:{rv}" for rk, rv in reasons.items())
+                rendered.append(f"{h}={total}({r_str})")
+            else:
+                rendered.append(f"{h}={total}")
+        return "[" + ", ".join(rendered) + "]" if rendered else ""
+
+    bf = summary.get("binding_fallbacks")
+    if isinstance(bf, Mapping) and bf:
+        bf_parts = [
+            f"tracked={_coerce_non_neg_int(bf.get('tracked')) or 0}",
+            f"evicted={_coerce_non_neg_int(bf.get('evicted')) or 0}",
+            f"draws={_coerce_non_neg_int(bf.get('total_draws')) or 0}",
+            f"dispatches={_coerce_non_neg_int(bf.get('total_dispatches')) or 0}",
+        ]
+        unres_str = _fmt_reason_map(bf.get("unresolved_reasons"))
+        if unres_str:
+            bf_parts.append(f"unresolved_reasons={unres_str}")
+        reasons_str = _fmt_reason_map(bf.get("reasons"))
+        if reasons_str:
+            bf_parts.append(f"reasons={reasons_str}")
+        top_str = _fmt_hash_entries(bf.get("top_entries"))
+        if top_str:
+            bf_parts.append(f"top={top_str}")
+        body.append(f"  binding_fallbacks: {', '.join(bf_parts)}")
+
+    dt = summary.get("gpu_drop_table")
+    if isinstance(dt, Mapping) and dt:
+        draws = _coerce_non_neg_int(dt.get("total_draws")) or 0
+        dispatches = _coerce_non_neg_int(dt.get("total_dispatches")) or 0
+        dt_parts = [
+            f"tracked={_coerce_non_neg_int(dt.get('tracked')) or 0}",
+            f"evicted={_coerce_non_neg_int(dt.get('evicted')) or 0}",
+            f"dropped={draws + dispatches} (draws={draws}, dispatches={dispatches})",
+        ]
+        reasons_str = _fmt_reason_map(dt.get("reasons"))
+        if reasons_str:
+            dt_parts.append(f"reasons={reasons_str}")
+        top_str = _fmt_hash_entries(dt.get("top_entries"))
+        if top_str:
+            dt_parts.append(f"top={top_str}")
+        body.append(f"  gpu_drop_table: {', '.join(dt_parts)}")
+
+    rp = summary.get("ro_pack")
+    if isinstance(rp, Mapping) and rp:
+        live_mb = _coerce_non_neg_float(rp.get("live_mb"), digits=2) or 0.0
+        rp_parts = [
+            f"slices={_coerce_non_neg_int(rp.get('slices_allocated')) or 0}",
+            f"live_slabs={_coerce_non_neg_int(rp.get('live_slabs')) or 0}",
+            f"live_mb={live_mb:.2f}",
+            f"created={_coerce_non_neg_int(rp.get('buffers_created')) or 0}",
+            f"retired={_coerce_non_neg_int(rp.get('buffers_retired')) or 0}",
+            f"wraps={_coerce_non_neg_int(rp.get('pool_wraps')) or 0}",
+        ]
+        for extra_key in ("pipelines", "draws", "dispatches", "copy_dispatches", "fallbacks"):
+            val = _coerce_non_neg_int(rp.get(extra_key))
+            if val:
+                rp_parts.append(f"{extra_key}={val}")
+        body.append(f"  ro_pack: {', '.join(rp_parts)}")
+
+    sp = summary.get("st_spill")
+    if isinstance(sp, Mapping) and sp:
+        live_mb = _coerce_non_neg_float(sp.get("live_mb"), digits=2) or 0.0
+        sp_parts = [
+            f"slices={_coerce_non_neg_int(sp.get('slices_allocated')) or 0}",
+            f"live_slabs={_coerce_non_neg_int(sp.get('live_slabs')) or 0}",
+            f"live_mb={live_mb:.2f}",
+            f"created={_coerce_non_neg_int(sp.get('buffers_created')) or 0}",
+            f"retired={_coerce_non_neg_int(sp.get('buffers_retired')) or 0}",
+            f"wraps={_coerce_non_neg_int(sp.get('pool_wraps')) or 0}",
+        ]
+        for extra_key in ("pipelines", "dispatches", "scatter_dispatches", "clear_dispatches", "inline_clears", "render_outs"):
+            val = _coerce_non_neg_int(sp.get(extra_key))
+            if val:
+                sp_parts.append(f"{extra_key}={val}")
+        body.append(f"  st_spill: {', '.join(sp_parts)}")
+
+    rl = summary.get("rect_list")
+    if isinstance(rl, Mapping) and rl:
+        rl_parts = [
+            f"expanded={_coerce_non_neg_int(rl.get('expanded')) or 0}",
+            f"skipped={_coerce_non_neg_int(rl.get('skipped')) or 0}",
+            f"indirect_skipped={_coerce_non_neg_int(rl.get('indirect_skipped')) or 0}",
+            f"pipelines={_coerce_non_neg_int(rl.get('pipelines')) or 0}",
+        ]
+        verts = _coerce_non_neg_int(rl.get("vertices_expanded"))
+        if verts:
+            rl_parts.append(f"vertices={verts}")
+        reasons_str = _fmt_reason_map(rl.get("unsupported_reasons"))
+        if reasons_str:
+            rl_parts.append(f"reasons={reasons_str}")
+        body.append(f"  rect_list: {', '.join(rl_parts)}")
+
+    lol = summary.get("layout_over_limit")
+    if isinstance(lol, Mapping) and lol:
+        lol_parts = [
+            f"rows={_coerce_non_neg_int(lol.get('total_rows')) or 0}",
+            f"pipelines={_coerce_non_neg_int(lol.get('total_pipelines')) or 0}",
+        ]
+        dropped = _coerce_non_neg_int(lol.get("dropped")) or 0
+        if dropped > 0:
+            lol_parts.append(f"dropped={dropped}")
+        top_rows = lol.get("top_rows")
+        if isinstance(top_rows, list) and top_rows:
+            row_strs: list[str] = []
+            for row in top_rows[:MAX_GPU_TABLE_ENTRIES]:
+                if not isinstance(row, Mapping):
+                    continue
+                stage = _sanitize_inline(row.get("stage"), max_len=32) or "unknown"
+                rtype = _sanitize_inline(row.get("type"), max_len=48) or "unknown"
+                needed = _coerce_non_neg_int(row.get("needed")) or 0
+                limit = _coerce_non_neg_int(row.get("limit")) or 0
+                over = _coerce_non_neg_int(row.get("over")) or 0
+                source = _sanitize_inline(row.get("source"), max_len=32) or "layout"
+                cs = _sanitize_inline(row.get("cs"), max_len=64)
+                vs = _sanitize_inline(row.get("vs"), max_len=64)
+                fs = _sanitize_inline(row.get("fs"), max_len=64)
+                if cs:
+                    shader_label = f"cs={cs}"
+                elif vs and fs:
+                    shader_label = f"vs={vs}/fs={fs}"
+                elif vs:
+                    shader_label = f"vs={vs}"
+                elif fs:
+                    shader_label = f"fs={fs}"
+                else:
+                    shader_label = ""
+                meta = f"+{over}, {source}" + (f", {shader_label}" if shader_label else "")
+                row_strs.append(f"{stage} {rtype} {needed}/{limit} ({meta})")
+            if row_strs:
+                lol_parts.append(f"top=[{', '.join(row_strs)}]")
+        body.append(f"  layout_over_limit: {', '.join(lol_parts)}")
+
+    lru = summary.get("shader_module_lru")
+    if isinstance(lru, Mapping) and lru:
+        live = _coerce_non_neg_int(lru.get("live_count")) or 0
+        max_live = _coerce_non_neg_int(lru.get("max_live")) or 0
+        peak = _coerce_non_neg_int(lru.get("peak_live_count")) or 0
+        pinned = _coerce_non_neg_int(lru.get("pinned_count")) or 0
+        evictions = _coerce_non_neg_int(lru.get("evictions")) or 0
+        remats = _coerce_non_neg_int(lru.get("rematerializations")) or 0
+        body.append(
+            "  shader_module_lru: "
+            f"live={live}/{max_live} (peak {peak}, pinned={pinned}), "
+            f"evictions={evictions}, rematerializations={remats}"
+        )
 
     if not body:
         return []

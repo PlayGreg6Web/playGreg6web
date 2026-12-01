@@ -837,6 +837,7 @@ class SideModuleResult:
     estimated_bytes: int = 0
     side_module_mode: int = 1
     link_cache_hit: bool = False
+    reused: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -856,6 +857,7 @@ class SideModuleResult:
             "wasm_bytes": self.wasm_bytes,
             "exceeds_v8_1gib_limit": self.exceeds_v8_1gib_limit,
             "side_module_mode": self.side_module_mode,
+            "reused": self.reused,
             "wasm_metrics": self.wasm_metrics.to_dict() if self.wasm_metrics is not None else None,
         }
 
@@ -932,6 +934,9 @@ class BuildReport:
     guest_dll_modules: tuple[str, ...] = ()
     wasm_metrics: WasmBuildMetrics | None = None
     removed_stale_side_modules: list[str] = field(default_factory=list)
+    reuse_side_modules: bool = False
+    side_modules_reused: bool = False
+    side_modules_reuse_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -955,6 +960,9 @@ class BuildReport:
             "side_module_mode": self.side_module_mode,
             "side_modules": [m.to_dict() for m in self.side_modules],
             "removed_stale_side_modules": list(self.removed_stale_side_modules),
+            "reuse_side_modules": self.reuse_side_modules,
+            "side_modules_reused": self.side_modules_reused,
+            "side_modules_reuse_reason": self.side_modules_reuse_reason,
             "node_max_old_space_mb": self.node_max_old_space_mb,
             "proxy_to_pthread": self.proxy_to_pthread,
             "max_concurrent_pthread_loads": self.max_concurrent_pthread_loads,
@@ -5466,6 +5474,7 @@ def write_guest_manifest(
     max_side_module_mib: int | None = None,
     side_module_mode: int | None = None,
     guest_dll_modules: Sequence[str] = (),
+    side_modules_fingerprint: str | None = None,
 ) -> Path:
     """Write or update `guest_manifest.json` with backwards-compatible fields + `wasmMetrics`."""
     manifest_path = output_dir / GUEST_MANIFEST_FILE
@@ -5500,6 +5509,10 @@ def write_guest_manifest(
     # Keep the legacy name list for loaders; also emit sized telemetry for each part.
     payload["sideModules"] = [side.name for side in side_modules]
     payload["sideModuleSizes"] = [side.to_manifest_dict() for side in side_modules]
+    if side_modules_fingerprint is not None:
+        payload["sideModulesFingerprint"] = side_modules_fingerprint
+    elif split_modules <= 1:
+        payload.pop("sideModulesFingerprint", None)
     if wasm_metrics is not None:
         payload["wasmMetrics"] = wasm_metrics.to_manifest_dict()
 
@@ -6016,6 +6029,241 @@ def prune_link_cache(cache_root: Path, label: str, *, keep: int = LINK_CACHE_KEE
         pass
 
 
+SIDE_MODULES_FINGERPRINT_VERSION = "playgta6-side-modules-fp-v1"
+
+
+def compute_side_modules_fingerprint(
+    *,
+    linker: Path | None,
+    side_link_flags: Sequence[str],
+    indirect_dispatch: str,
+    split_modules: int,
+    split_strategy: str,
+    max_side_module_mib: int,
+    side_module_mode: int,
+    collapse_single_side_module: bool,
+    guest_dll_modules: Sequence[str],
+    source_root: Path,
+    manifest_path: Path | None,
+    manifest_required_exports: Sequence[str],
+    all_side_buckets: Sequence[tuple[str, Sequence[UnitBuildResult]]],
+    non_shard_guest_items: Sequence[UnitBuildResult],
+    extra_objects: Sequence[Path],
+) -> str:
+    """Compute a strict content fingerprint covering every input that can affect `guest_part_*.wasm`.
+
+    Deliberately excludes `--runtime-lib` (`libplaygta6_core.a`) and `boot` C++ units
+    (`runtime/main.cpp`, `runtime/wasm_boot.cpp`) so `--reuse-side-modules` can skip
+    `cross_exports_nm` + side-module linking when only the runtime library / boot wrapper changed,
+    while NEVER reusing stale side modules if any guest shard, registration table, guest C++
+    unit, `program-manifest.json`, split setting, link flag, or toolchain changed.
+    """
+    digest = hashlib.sha256()
+    digest.update(SIDE_MODULES_FINGERPRINT_VERSION.encode("utf-8"))
+    digest.update(b"\0")
+
+    if linker is not None:
+        try:
+            st = linker.stat()
+            digest.update(f"{linker.name}:{st.st_size}:{st.st_mtime_ns}".encode("utf-8"))
+        except OSError:
+            digest.update(b"linker-missing")
+        for version_file in (
+            linker.parent / "emscripten-version.txt",
+            linker.parent.parent / "emscripten" / "emscripten-version.txt",
+        ):
+            try:
+                digest.update(version_file.read_bytes())
+                break
+            except OSError:
+                continue
+    digest.update(b"\0")
+
+    digest.update(
+        (
+            f"dispatch={indirect_dispatch}\0"
+            f"split={split_modules}\0"
+            f"strategy={split_strategy}\0"
+            f"max_mib={max_side_module_mib}\0"
+            f"mode={side_module_mode}\0"
+            f"collapse={int(bool(collapse_single_side_module))}\0"
+        ).encode("utf-8")
+    )
+    for flag in side_link_flags:
+        digest.update(flag.encode("utf-8"))
+        digest.update(b"\0")
+
+    digest.update(b"dlls\0")
+    for mod in guest_dll_modules:
+        digest.update(str(mod).encode("utf-8"))
+        digest.update(b"\0")
+
+    digest.update(b"manifests\0")
+    manifest_candidates: list[Path] = []
+    if manifest_path is not None and manifest_path.is_file():
+        manifest_candidates.append(manifest_path)
+    for default_name in (PROGRAM_MANIFEST_FILE, BUILD_MANIFEST_FILE):
+        cand = source_root / default_name
+        if cand.is_file() and all(_resolved_path_key(cand) != _resolved_path_key(p) for p in manifest_candidates):
+            manifest_candidates.append(cand)
+    for mpath in manifest_candidates:
+        try:
+            digest.update(f"{mpath.name}:{_file_sha256_hex(mpath)}".encode("utf-8"))
+        except OSError:
+            digest.update(f"{mpath.name}:missing".encode("utf-8"))
+        digest.update(b"\0")
+
+    digest.update(b"required_exports\0")
+    for sym in sorted(set(manifest_required_exports)):
+        digest.update(sym.encode("utf-8"))
+        digest.update(b"\0")
+
+    digest.update(b"side_buckets\0")
+    for idx, (role, bucket) in enumerate(all_side_buckets):
+        digest.update(f"part:{idx}:{role}\0".encode("utf-8"))
+        for item in bucket:
+            size = item.object_bytes or _object_bytes(item.object_path)
+            digest.update(f"{item.unit.unit_id}:{item.cache_key}:{size}\0".encode("utf-8"))
+
+    digest.update(b"guest_non_shard\0")
+    for item in non_shard_guest_items:
+        if item.unit.module == "boot":
+            continue
+        size = item.object_bytes or _object_bytes(item.object_path)
+        digest.update(f"{item.unit.unit_id}:{item.cache_key}:{size}\0".encode("utf-8"))
+
+    digest.update(b"extra_objects\0")
+    for extra in extra_objects:
+        if extra.suffix.lower() != ".o":
+            continue
+        try:
+            digest.update(f"{extra.name}:{_file_sha256_hex(extra)}".encode("utf-8"))
+        except OSError:
+            digest.update(f"{extra.name}:missing".encode("utf-8"))
+        digest.update(b"\0")
+
+    return digest.hexdigest()
+
+
+def _starts_with_wasm_magic(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(len(WASM_MAGIC)) == WASM_MAGIC
+    except OSError:
+        return False
+
+
+def validate_reusable_side_modules(
+    *,
+    output_dir: Path,
+    side_plans: Sequence[tuple[SideModuleResult, Path, list[Path], Path | None, Path | None, tuple[str, ...]]],
+    all_side_buckets: Sequence[tuple[str, Sequence[UnitBuildResult]]],
+    expected_fingerprint: str,
+    split_count: int,
+    split_strategy: str,
+    side_module_mode: int,
+    indirect_dispatch: str,
+    guest_dll_modules: Sequence[str],
+    known_object_sizes: Mapping[Path, int],
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Check whether existing `guest_part_*.wasm` + `guest_manifest.json` in `output_dir` can be safely reused.
+
+    Returns `(can_reuse, reason, parsed_manifest_or_none)`. Any missing file, manifest mismatch,
+    changed guest shard, truncated binary, or fingerprint mismatch returns `(False, <reason>, None)`
+    so the caller falls back cleanly to the full split-module link flow.
+    """
+    if not side_plans:
+        return False, "no_side_plans", None
+
+    manifest_path = output_dir / GUEST_MANIFEST_FILE
+    if not manifest_path.is_file():
+        return False, "missing_guest_manifest", None
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False, "invalid_guest_manifest", None
+    if not isinstance(manifest, dict):
+        return False, "invalid_guest_manifest", None
+
+    saved_fp = manifest.get("sideModulesFingerprint")
+    if not isinstance(saved_fp, str) or not saved_fp:
+        return False, "missing_side_modules_fingerprint", None
+    if saved_fp != expected_fingerprint:
+        return False, "fingerprint_mismatch", None
+
+    if manifest.get("splitModules") != split_count:
+        return False, "split_modules_mismatch", None
+    if manifest.get("splitStrategy") != split_strategy:
+        return False, "split_strategy_mismatch", None
+    if manifest.get("sideModuleMode") != side_module_mode:
+        return False, "side_module_mode_mismatch", None
+    if manifest.get("indirectDispatch") != indirect_dispatch:
+        return False, "indirect_dispatch_mismatch", None
+
+    expected_dlls: list[str] = []
+    seen_dlls: set[str] = set()
+    for raw_mod in guest_dll_modules:
+        clean_mod = _sanitize_guest_module_name(raw_mod)
+        if clean_mod and clean_mod not in seen_dlls:
+            seen_dlls.add(clean_mod)
+            expected_dlls.append(clean_mod)
+    if manifest.get("guest_dll_modules", []) != expected_dlls:
+        return False, "guest_dll_modules_mismatch", None
+
+    expected_names = [plan[0].name for plan in side_plans]
+    if manifest.get("sideModules") != expected_names:
+        return False, "side_module_list_mismatch", None
+
+    raw_sizes = manifest.get("sideModuleSizes")
+    if not isinstance(raw_sizes, list) or len(raw_sizes) != len(side_plans):
+        return False, "side_module_sizes_mismatch", None
+
+    for idx, (side_result, side_wasm_path, bucket_objects, _rsp, _exp_rsp, _argv) in enumerate(side_plans):
+        entry = raw_sizes[idx]
+        if not isinstance(entry, dict):
+            return False, f"invalid_side_manifest_entry:{side_result.name}", None
+        if entry.get("name") != side_result.name:
+            return False, f"side_name_mismatch:{side_result.name}", None
+        if entry.get("role") != side_result.role:
+            return False, f"side_role_mismatch:{side_result.name}", None
+        if entry.get("sideModuleMode") != side_result.side_module_mode:
+            return False, f"side_mode_mismatch:{side_result.name}", None
+        if entry.get("shards") != list(side_result.shards):
+            return False, f"side_shards_mismatch:{side_result.name}", None
+        expected_bytes = entry.get("wasmBytes")
+        if not isinstance(expected_bytes, int) or isinstance(expected_bytes, bool) or expected_bytes <= 0:
+            return False, f"invalid_side_size:{side_result.name}", None
+        disk_size = _stat_file_size(side_wasm_path)
+        if disk_size is None:
+            return False, f"missing_side_module:{side_result.name}", None
+        if disk_size != expected_bytes:
+            return False, f"side_size_changed:{side_result.name}", None
+        if not _starts_with_wasm_magic(side_wasm_path):
+            return False, f"invalid_side_wasm_magic:{side_result.name}", None
+
+        input_obj_bytes = sum(
+            known_object_sizes.get(obj_path) or _object_bytes(obj_path)
+            for obj_path in bucket_objects
+        )
+        empty_err = check_side_module_not_empty(
+            disk_size,
+            input_object_bytes=input_obj_bytes,
+            module_name=side_result.name,
+            side_module_mode=side_result.side_module_mode,
+        )
+        if empty_err is not None:
+            return False, f"side_module_too_small:{side_result.name}", None
+
+    # Double-check that no side-module shard was newly compiled with a different key.
+    for _role, bucket in all_side_buckets:
+        for item in bucket:
+            if item.status == "error":
+                return False, "side_shard_compile_error", None
+
+    return True, "reused", manifest
+
+
 def run_build(
     *,
     source_dir: Path | None,
@@ -6057,6 +6305,7 @@ def run_build(
     verify_max_table_imports: int | None = None,
     link_jobs: int = DEFAULT_LINK_JOBS,
     link_cache: bool = True,
+    reuse_side_modules: bool = False,
 ) -> BuildReport:
     """Discover, compile (in parallel), and link guest shards into runtime.{js,wasm}."""
     opt_level = parse_opt_level(opt)
@@ -6156,6 +6405,7 @@ def run_build(
         proxy_to_pthread=proxy_to_pthread,
         max_concurrent_pthread_loads=max_pthread_loads,
         verify_max_table_imports=max_table_imports_limit,
+        reuse_side_modules=reuse_side_modules,
     )
 
     if not toolchain.ok:
@@ -6443,6 +6693,7 @@ def run_build(
     assert linker is not None
     output_js = output_dir / RUNTIME_JS
     output_wasm = output_dir / RUNTIME_WASM
+    side_modules_fingerprint: str | None = None
 
     if use_split:
         capped_mib = (
@@ -6574,7 +6825,49 @@ def run_build(
             report.ok = False
             return report
 
+        known_object_sizes: dict[Path, int] = {
+            item.object_path: item.object_bytes
+            for item in ordered
+            if item.object_path is not None and item.object_bytes > 0
+        }
+        manifest_required_exports = extract_program_required_exports(
+            source_root,
+            manifest_path=manifest_arg,
+        )
+        side_modules_fingerprint = compute_side_modules_fingerprint(
+            linker=linker,
+            side_link_flags=side_link_flags,
+            indirect_dispatch=report.indirect_dispatch,
+            split_modules=split_count,
+            split_strategy=split_strat,
+            max_side_module_mib=max_side_mib,
+            side_module_mode=side_mode,
+            collapse_single_side_module=collapse_single_side_module,
+            guest_dll_modules=report.guest_dll_modules,
+            source_root=source_root,
+            manifest_path=manifest_arg,
+            manifest_required_exports=sorted(manifest_required_exports),
+            all_side_buckets=all_side_buckets,
+            non_shard_guest_items=non_shard_items,
+            extra_objects=extra_objects,
+        )
+
         if dry_run:
+            if reuse_side_modules:
+                can_reuse_dry, dry_reason, _ = validate_reusable_side_modules(
+                    output_dir=output_dir,
+                    side_plans=side_plans,
+                    all_side_buckets=all_side_buckets,
+                    expected_fingerprint=side_modules_fingerprint,
+                    split_count=split_count,
+                    split_strategy=split_strat,
+                    side_module_mode=side_mode,
+                    indirect_dispatch=report.indirect_dispatch,
+                    guest_dll_modules=report.guest_dll_modules,
+                    known_object_sizes=known_object_sizes,
+                )
+                report.side_modules_reused = can_reuse_dry
+                report.side_modules_reuse_reason = dry_reason
             report.removed_stale_side_modules = cleanup_stale_side_modules(
                 output_dir,
                 [plan[0].name for plan in side_plans],
@@ -6583,126 +6876,153 @@ def run_build(
             report.ok = True
             return report
 
-        cross_exports_by_part: list[list[str]] = []
-        cross_exports_started = time.monotonic()
-        if use_pruned_side and side_plans:
-            llvm_nm_path = toolchain.nm()
-            if llvm_nm_path is None:
-                report.ok = False
-                report.errors.append(
-                    "llvm-nm not found alongside em++/emcc (upstream/bin) or on PATH; "
-                    "required to compute cross-module exports for --split-strategy asymmetric "
-                    "(-sSIDE_MODULE=2)"
-                )
-                return report
-            nm_main_objects = list(main_objects) + [
-                p for p in extra_objects if p.suffix.lower() == ".o" and p.is_file()
-            ]
-            manifest_required_exports = extract_program_required_exports(
-                source_root,
-                manifest_path=manifest_arg,
+        reused_side_modules = False
+        if reuse_side_modules:
+            can_reuse, reuse_reason, existing_manifest = validate_reusable_side_modules(
+                output_dir=output_dir,
+                side_plans=side_plans,
+                all_side_buckets=all_side_buckets,
+                expected_fingerprint=side_modules_fingerprint,
+                split_count=split_count,
+                split_strategy=split_strat,
+                side_module_mode=side_mode,
+                indirect_dispatch=report.indirect_dispatch,
+                guest_dll_modules=report.guest_dll_modules,
+                known_object_sizes=known_object_sizes,
             )
-            effective_required_names = (
-                SIDE_MODULE_REQUIRED_EXPORT_NAMES | manifest_required_exports
-            )
-            try:
-                cross_exports_by_part = compute_side_module_cross_exports(
-                    [plan[2] for plan in side_plans],
-                    nm_main_objects,
-                    llvm_nm_path,
-                    run_command=runner,
-                    required_names=effective_required_names,
-                )
-            except BuildGuestWasmError as exc:
-                report.ok = False
-                report.errors.append(sanitize_text(str(exc)))
-                return report
-
-        report.stage_seconds["cross_exports_nm"] = round(time.monotonic() - cross_exports_started, 3)
-        output_dir.mkdir(parents=True, exist_ok=True)
-        side_link_started = time.monotonic()
-        known_object_sizes: dict[Path, int] = {
-            item.object_path: item.object_bytes
-            for item in ordered
-            if item.object_path is not None and item.object_bytes > 0
-        }
-
-        def _link_side_part(idx: int) -> str | None:
-            """Link (or restore from the link cache) one part; returns an error string or None."""
-            (
-                side_result,
-                side_wasm_path,
-                bucket_objects,
-                side_rsp_path,
-                side_exports_rsp_path,
-                raw_side_link,
-            ) = side_plans[idx]
-            part_exports: list[str] = []
-            if side_exports_rsp_path is not None:
-                part_exports = cross_exports_by_part[idx] if idx < len(cross_exports_by_part) else []
-                side_result.exported_symbol_count = len(part_exports)
-            label = Path(side_result.name).stem
-            cache_key = link_cache_key(
-                label,
-                linker=linker,
-                flags=side_link_flags,
-                objects=bucket_objects,
-                extra_text="\n".join(part_exports),
-                object_sizes=known_object_sizes,
-            )
-            cached_wasm = _link_cache_entry(cache_root, label, cache_key, ".wasm")
-            restored = link_cache and restore_cached_link_output(
-                cached_wasm, side_wasm_path, hardlink=True
-            )
-            if restored:
-                side_result.link_cache_hit = True
+            report.side_modules_reused = can_reuse
+            report.side_modules_reuse_reason = reuse_reason
+            if can_reuse and existing_manifest is not None:
+                reused_side_modules = True
+                raw_sizes = existing_manifest.get("sideModuleSizes") or []
+                for idx, (side_result, side_wasm_path, _objs, _rsp, _exp_rsp, _argv) in enumerate(side_plans):
+                    side_result.wasm_bytes = _object_bytes(side_wasm_path)
+                    side_result.link_cache_hit = True
+                    side_result.reused = True
+                    if idx < len(raw_sizes) and isinstance(raw_sizes[idx], dict):
+                        exp_cnt = raw_sizes[idx].get("exportedSymbolCount")
+                        if isinstance(exp_cnt, int) and not isinstance(exp_cnt, bool) and exp_cnt >= 0:
+                            side_result.exported_symbol_count = exp_cnt
+                report.stage_seconds["cross_exports_nm"] = 0.0
+                report.stage_seconds["side_module_links"] = 0.0
+                output_dir.mkdir(parents=True, exist_ok=True)
             else:
-                if side_rsp_path is not None:
-                    write_link_response_file(side_rsp_path, bucket_objects)
-                if side_exports_rsp_path is not None:
-                    write_side_exports_response_file(side_exports_rsp_path, part_exports)
-                if side_wasm_path.exists():
-                    # Never relink in place: the old file may be hard-linked into the link cache.
-                    side_wasm_path.unlink()
-                side_link_result = runner(raw_side_link)
-                if side_link_result.returncode != 0:
-                    err = sanitize_text(
-                        (side_link_result.stderr or side_link_result.stdout or "side module link failed").strip()
+                report.warnings.append(
+                    f"--reuse-side-modules: falling back to full split-module link ({reuse_reason})"
+                )
+
+        if not reused_side_modules:
+            cross_exports_by_part: list[list[str]] = []
+            cross_exports_started = time.monotonic()
+            if use_pruned_side and side_plans:
+                llvm_nm_path = toolchain.nm()
+                if llvm_nm_path is None:
+                    report.ok = False
+                    report.errors.append(
+                        "llvm-nm not found alongside em++/emcc (upstream/bin) or on PATH; "
+                        "required to compute cross-module exports for --split-strategy asymmetric "
+                        "(-sSIDE_MODULE=2)"
                     )
-                    return f"{side_result.name}: {err}"
-                if not side_wasm_path.is_file():
-                    return f"missing side module link output: {side_result.name}"
-            side_result.wasm_bytes = _object_bytes(side_wasm_path)
-            input_obj_bytes = sum(
-                known_object_sizes.get(obj_path) or _object_bytes(obj_path)
-                for obj_path in bucket_objects
-            )
-            empty_err = check_side_module_not_empty(
-                side_result.wasm_bytes,
-                input_object_bytes=input_obj_bytes,
-                module_name=side_result.name,
-                side_module_mode=side_result.side_module_mode,
-            )
-            if empty_err is not None:
-                return empty_err
-            if link_cache and not restored:
-                store_link_output(cached_wasm, side_wasm_path, hardlink=True)
-                prune_link_cache(cache_root, label)
-            return None
+                    return report
+                nm_main_objects = list(main_objects) + [
+                    p for p in extra_objects if p.suffix.lower() == ".o" and p.is_file()
+                ]
+                effective_required_names = (
+                    SIDE_MODULE_REQUIRED_EXPORT_NAMES | manifest_required_exports
+                )
+                try:
+                    cross_exports_by_part = compute_side_module_cross_exports(
+                        [plan[2] for plan in side_plans],
+                        nm_main_objects,
+                        llvm_nm_path,
+                        run_command=runner,
+                        required_names=effective_required_names,
+                    )
+                except BuildGuestWasmError as exc:
+                    report.ok = False
+                    report.errors.append(sanitize_text(str(exc)))
+                    return report
 
-        side_workers = max(1, min(link_jobs, len(side_plans)))
-        if side_workers == 1:
-            side_errors = [_link_side_part(i) for i in range(len(side_plans))]
-        else:
-            with ThreadPoolExecutor(max_workers=side_workers) as link_pool:
-                side_errors = list(link_pool.map(_link_side_part, range(len(side_plans))))
-        first_side_error = next((e for e in side_errors if e), None)
-        if first_side_error is not None:
-            report.ok = False
-            report.errors.append(first_side_error)
-            return report
+            report.stage_seconds["cross_exports_nm"] = round(time.monotonic() - cross_exports_started, 3)
+            output_dir.mkdir(parents=True, exist_ok=True)
+            side_link_started = time.monotonic()
 
-        report.stage_seconds["side_module_links"] = round(time.monotonic() - side_link_started, 3)
+            def _link_side_part(idx: int) -> str | None:
+                """Link (or restore from the link cache) one part; returns an error string or None."""
+                (
+                    side_result,
+                    side_wasm_path,
+                    bucket_objects,
+                    side_rsp_path,
+                    side_exports_rsp_path,
+                    raw_side_link,
+                ) = side_plans[idx]
+                part_exports: list[str] = []
+                if side_exports_rsp_path is not None:
+                    part_exports = cross_exports_by_part[idx] if idx < len(cross_exports_by_part) else []
+                    side_result.exported_symbol_count = len(part_exports)
+                label = Path(side_result.name).stem
+                cache_key = link_cache_key(
+                    label,
+                    linker=linker,
+                    flags=side_link_flags,
+                    objects=bucket_objects,
+                    extra_text="\n".join(part_exports),
+                    object_sizes=known_object_sizes,
+                )
+                cached_wasm = _link_cache_entry(cache_root, label, cache_key, ".wasm")
+                restored = link_cache and restore_cached_link_output(
+                    cached_wasm, side_wasm_path, hardlink=True
+                )
+                if restored:
+                    side_result.link_cache_hit = True
+                else:
+                    if side_rsp_path is not None:
+                        write_link_response_file(side_rsp_path, bucket_objects)
+                    if side_exports_rsp_path is not None:
+                        write_side_exports_response_file(side_exports_rsp_path, part_exports)
+                    if side_wasm_path.exists():
+                        # Never relink in place: the old file may be hard-linked into the link cache.
+                        side_wasm_path.unlink()
+                    side_link_result = runner(raw_side_link)
+                    if side_link_result.returncode != 0:
+                        err = sanitize_text(
+                            (side_link_result.stderr or side_link_result.stdout or "side module link failed").strip()
+                        )
+                        return f"{side_result.name}: {err}"
+                    if not side_wasm_path.is_file():
+                        return f"missing side module link output: {side_result.name}"
+                side_result.wasm_bytes = _object_bytes(side_wasm_path)
+                input_obj_bytes = sum(
+                    known_object_sizes.get(obj_path) or _object_bytes(obj_path)
+                    for obj_path in bucket_objects
+                )
+                empty_err = check_side_module_not_empty(
+                    side_result.wasm_bytes,
+                    input_object_bytes=input_obj_bytes,
+                    module_name=side_result.name,
+                    side_module_mode=side_result.side_module_mode,
+                )
+                if empty_err is not None:
+                    return empty_err
+                if link_cache and not restored:
+                    store_link_output(cached_wasm, side_wasm_path, hardlink=True)
+                    prune_link_cache(cache_root, label)
+                return None
+
+            side_workers = max(1, min(link_jobs, len(side_plans)))
+            if side_workers == 1:
+                side_errors = [_link_side_part(i) for i in range(len(side_plans))]
+            else:
+                with ThreadPoolExecutor(max_workers=side_workers) as link_pool:
+                    side_errors = list(link_pool.map(_link_side_part, range(len(side_plans))))
+            first_side_error = next((e for e in side_errors if e), None)
+            if first_side_error is not None:
+                report.ok = False
+                report.errors.append(first_side_error)
+                return report
+
+            report.stage_seconds["side_module_links"] = round(time.monotonic() - side_link_started, 3)
         if archive_filter_plans:
             assert archiver is not None
             for orig_archive, filtered_archive in archive_filter_plans:
@@ -6824,6 +7144,9 @@ def run_build(
             dry_run=False,
         )
     else:
+        if reuse_side_modules:
+            report.side_modules_reused = False
+            report.side_modules_reuse_reason = "not_split"
         planned_objects = objects if objects else [Path(item.unit.unit_id).with_suffix(".o") for item in ordered]
         rsp_path = None
         if should_use_response_file(len(planned_objects), response_file):
@@ -6917,6 +7240,7 @@ def run_build(
         max_side_module_mib=report.max_side_module_mib if report.split_modules > 1 else None,
         side_module_mode=report.side_module_mode if report.split_modules > 1 else None,
         guest_dll_modules=report.guest_dll_modules,
+        side_modules_fingerprint=side_modules_fingerprint,
     )
     report.guest_manifest = GUEST_MANIFEST_FILE
 
@@ -7006,6 +7330,13 @@ def format_report_text(report: BuildReport, *, sanitize: bool = False) -> str:
             f"(strategy={report.split_strategy}{split_extra}, {PIC_FLAG}, "
             f"{MAIN_MODULE_FLAG}, {side_flag})"
         )
+    if report.reuse_side_modules:
+        reuse_status = (
+            "yes (reused existing guest_part_*.wasm)"
+            if report.side_modules_reused
+            else f"fallback ({report.side_modules_reuse_reason or 'not_reused'})"
+        )
+        lines.append(f"  Reuse side modules: {reuse_status}")
     if report.proxy_to_pthread:
         lines.append(f"  Proxy to pthread: yes ({PROXY_TO_PTHREAD_FLAG})")
     if report.split_runtime_js_patches is not None:
@@ -7300,6 +7631,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--reuse-side-modules",
+        action="store_true",
+        help=(
+            "Fast runtime-only relink when --split-modules > 1: reuse existing "
+            "guest_part_*.wasm in --out-dir when guest_manifest.json and all side-module "
+            "inputs (shards, program-manifest.json, split flags, toolchain) match, skipping "
+            "cross_exports_nm and side-module linking to relink only runtime.js + runtime.wasm. "
+            "Automatically falls back to the full split-module link on any mismatch or missing file."
+        ),
+    )
+    parser.add_argument(
         "--proxy-to-pthread",
         action="store_true",
         help=(
@@ -7514,6 +7856,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             verify_max_table_imports=args.verify_max_table_imports,
             link_jobs=max(1, args.link_jobs),
             link_cache=not args.no_link_cache,
+            reuse_side_modules=args.reuse_side_modules,
         )
     except BuildGuestWasmError as exc:
         err = sanitize_text(str(exc)) if (args.as_json or args.sanitize) else str(exc)

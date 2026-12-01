@@ -548,5 +548,308 @@ class TestRunBrowserBootIntegration(unittest.TestCase):
         self.assertEqual(cmp_res.failures(), [])
 
 
+class TestNativeParityGpuDiagnostics(unittest.TestCase):
+    def _make_gpu_diagnostics(self) -> dict:
+        return {
+            "texture_budget": {
+                "budget_mb": 2048,
+                "used_mb": 1152,
+                "peak_used_mb": 1480,
+                "pending_mb": 64,
+                "pending_textures": 5,
+                "lru_evictions": 17,
+                "lru_bytes_reclaimed_mb": 312,
+                "evictable_mb": 720,
+                "pinned_mb": 320,
+                "non_evictable_unpinned_mb": 112,
+                "non_evictable_unpinned_count": 14,
+            },
+            "binding_fallbacks": {
+                "tracked": 6,
+                "max_hashes": 256,
+                "evicted": 2,
+                "other": {"draws": 10, "dispatches": 5, "reasons": {"unresolved": 15}},
+                "entries": [
+                    {
+                        "hash": "0x0000000000001111",
+                        "draws": 120,
+                        "dispatches": 0,
+                        "reasons": {"unresolved": 120},
+                    },
+                    {
+                        "hash": "0x0000000000002222",
+                        "draws": 0,
+                        "dispatches": 45,
+                        "reasons": {"dummy_texture": 45},
+                        "undercount_max": 3,
+                    },
+                    {
+                        "hash": "0x0000000000003333",
+                        "draws": 300,
+                        "dispatches": 20,
+                        "reasons": {"unresolved": 320},
+                    },
+                ],
+                "unresolved_reasons": {
+                    "no_descriptor_table": 210,
+                    "null_handle": 95,
+                    "out_of_range": 35,
+                    "zero_ignored": 0,
+                },
+            },
+            "gpu_drop_table": {
+                "tracked": 7,
+                "evicted": 1,
+                "other": {"draws": 4, "dispatches": 2, "reasons": {"pipeline_pending": 6}},
+                "entries": [
+                    {
+                        "hash": "0x000000000000aaaa",
+                        "draws": 50,
+                        "dispatches": 0,
+                        "reasons": {"no_shader_module": 50},
+                    },
+                    {
+                        "hash": "0x000000000000bbbb",
+                        "draws": 180,
+                        "dispatches": 20,
+                        "reasons": {"rect_list": 150, "dropped_by_bridge": 50},
+                    },
+                    {
+                        "hash": "0x000000000000cccc",
+                        "draws": 10,
+                        "dispatches": 0,
+                        "reasons": {"quarantined": 10},
+                    },
+                    {
+                        "hash": "0x000000000000dddd",
+                        "draws": 20,
+                        "dispatches": 0,
+                        "reasons": {"pipeline_failed": 20},
+                    },
+                    {
+                        "hash": "0x000000000000eeee",
+                        "draws": 30,
+                        "dispatches": 0,
+                        "reasons": {"mesh_refused": 30},
+                    },
+                    {
+                        "hash": "0x000000000000ffff",
+                        "draws": 40,
+                        "dispatches": 0,
+                        "reasons": {"indirect_skipped": 40},
+                    },
+                ],
+            },
+            "ro_pack": {
+                "slices_allocated": 88,
+                "buffers_created": 3,
+                "buffers_retired": 1,
+                "pool_wraps": 2,
+                "frame_resets": 45,
+                "live_slabs": 2,
+                "live_bytes": 4 * 1024 * 1024,
+                "draws": 60,
+                "dispatches": 28,
+                "copy_dispatches": 240,
+            },
+            "st_spill": {
+                "slices_allocated": 12,
+                "buffers_created": 1,
+                "buffers_retired": 0,
+                "pool_wraps": 0,
+                "frame_resets": 10,
+                "live_slabs": 1,
+                "live_bytes": 8 * 1024 * 1024,
+                "dispatches": 12,
+                "scatter_dispatches": 24,
+                "inline_clears": 9,
+            },
+            "rect_list": {
+                "expanded": 42,
+                "skipped": 3,
+                "indirect_skipped": 1,
+                "pipelines": 5,
+                "vertices_expanded": 252,
+                "unsupported_reasons": {"indexed": 2, "per_vertex_layout": 1},
+            },
+            "layout_over_limit": [
+                {
+                    "vs": "0x0000000000001001",
+                    "fs": "0x0000000000001002",
+                    "stage": "fragment",
+                    "type": "uniform_buffers",
+                    "needed": 17,
+                    "limit": 12,
+                    "over": 5,
+                    "source": "layout",
+                    "pipelines": 3,
+                },
+                {
+                    "cs": "0x0000000000002001",
+                    "stage": "compute",
+                    "type": "storage_textures",
+                    "needed": 11,
+                    "limit": 8,
+                    "over": 3,
+                    "source": "wgsl",
+                    "pipelines": 2,
+                },
+            ],
+            "shader_module_lru": {
+                "maxLive": 512,
+                "liveCount": 310,
+                "peakLiveCount": 490,
+                "pinnedCount": 12,
+                "evictions": 44,
+                "rematerializations": 6,
+                "evictedPendingCount": 4,
+            },
+        }
+
+    def test_summarizes_and_formats_all_native_parity_gpu_sections(self) -> None:
+        raw_gpu = self._make_gpu_diagnostics()
+        summary = bbd.summarize_runtime_diagnostics({"boot_state": {"runtimeDiagnostics": raw_gpu}})
+        self.assertIsNotNone(summary)
+        assert summary is not None
+
+        tb = summary["texture_budget"]
+        self.assertEqual(tb["budget_mb"], 2048.0)
+        self.assertEqual(tb["used_mb"], 1152.0)
+        self.assertEqual(tb["peak_used_mb"], 1480.0)
+        self.assertEqual(tb["pending_mb"], 64.0)
+        self.assertEqual(tb["lru_evictions"], 17)
+        self.assertEqual(tb["lru_bytes_reclaimed_mb"], 312.0)
+        self.assertEqual(tb["evictable_mb"], 720.0)
+        self.assertEqual(tb["pinned_mb"], 320.0)
+        self.assertEqual(tb["non_evictable_unpinned_mb"], 112.0)
+        self.assertEqual(tb["non_evictable_unpinned_count"], 14)
+
+        bf = summary["binding_fallbacks"]
+        self.assertEqual(bf["tracked"], 6)
+        self.assertEqual(bf["evicted"], 2)
+        self.assertEqual(bf["total_draws"], 430)
+        self.assertEqual(bf["total_dispatches"], 70)
+        self.assertEqual(
+            bf["unresolved_reasons"],
+            {"no_descriptor_table": 210, "null_handle": 95, "out_of_range": 35},
+        )
+        self.assertEqual(bf["top_entries"][0]["hash"], "0x0000000000003333")
+        self.assertEqual(bf["top_entries"][0]["total"], 320)
+
+        dt = summary["gpu_drop_table"]
+        self.assertEqual(dt["tracked"], 7)
+        self.assertEqual(dt["evicted"], 1)
+        self.assertEqual(dt["total_draws"], 334)
+        self.assertEqual(dt["total_dispatches"], 22)
+        self.assertEqual(len(dt["top_entries"]), bbd.MAX_GPU_TABLE_ENTRIES)
+        self.assertEqual(dt["top_entries"][0]["hash"], "0x000000000000bbbb")
+        self.assertEqual(dt["reasons"]["rect_list"], 150)
+
+        self.assertEqual(summary["ro_pack"]["live_mb"], 4.0)
+        self.assertEqual(summary["ro_pack"]["slices_allocated"], 88)
+        self.assertEqual(summary["st_spill"]["live_mb"], 8.0)
+        self.assertEqual(summary["st_spill"]["scatter_dispatches"], 24)
+        self.assertEqual(summary["rect_list"]["expanded"], 42)
+        self.assertEqual(summary["rect_list"]["skipped"], 3)
+        self.assertEqual(summary["rect_list"]["unsupported_reasons"], {"indexed": 2, "per_vertex_layout": 1})
+
+        lol = summary["layout_over_limit"]
+        self.assertEqual(lol["total_rows"], 2)
+        self.assertEqual(lol["total_pipelines"], 5)
+        self.assertEqual(lol["top_rows"][0]["stage"], "fragment")
+        self.assertEqual(lol["top_rows"][0]["over"], 5)
+        self.assertEqual(lol["top_rows"][1]["cs"], "0x0000000000002001")
+
+        lru = summary["shader_module_lru"]
+        self.assertEqual(lru["max_live"], 512)
+        self.assertEqual(lru["live_count"], 310)
+        self.assertEqual(lru["peak_live_count"], 490)
+        self.assertEqual(lru["pinned_count"], 12)
+        self.assertEqual(lru["evictions"], 44)
+        self.assertEqual(lru["rematerializations"], 6)
+        self.assertEqual(lru["evicted_pending_count"], 4)
+
+        digest = "\n".join(bbd.format_runtime_diagnostics_digest(summary))
+        self.assertIn("texture_budget: used=1152.0/2048.0MB (peak 1480.0MB, pending=64.0MB)", digest)
+        self.assertIn("lru_evictions=17 (reclaimed=312.0MB)", digest)
+        self.assertIn("non_evictable_unpinned=112.0MB", digest)
+        self.assertIn("binding_fallbacks: tracked=6, evicted=2", digest)
+        self.assertIn("unresolved_reasons={no_descriptor_table=210, null_handle=95, out_of_range=35}", digest)
+        self.assertIn("gpu_drop_table: tracked=7, evicted=1, dropped=356", digest)
+        self.assertIn("0x000000000000bbbb=200", digest)
+        self.assertIn("ro_pack: slices=88, live_slabs=2, live_mb=4.00", digest)
+        self.assertIn("st_spill: slices=12, live_slabs=1, live_mb=8.00", digest)
+        self.assertIn("rect_list: expanded=42, skipped=3, indirect_skipped=1, pipelines=5", digest)
+        self.assertIn("layout_over_limit: rows=2, pipelines=5", digest)
+        self.assertIn("fragment uniform_buffers 17/12 (+5, layout, vs=0x0000000000001001/fs=0x0000000000001002)", digest)
+        self.assertIn("shader_module_lru: live=310/512 (peak 490, pinned=12), evictions=44, rematerializations=6", digest)
+
+    def test_extracts_gpu_sections_from_native_report_and_worker_gpu_siblings(self) -> None:
+        # Native boot-report.json shape + browser bootState.gpu.shaderModuleLru
+        payload = {
+            "bootState": {
+                "runtimeDiagnostics": {"dstorage": {"requests_completed": 10}},
+                "gpu": {
+                    "shaderModuleLru": {"maxLive": 256, "liveCount": 80, "peakLiveCount": 100, "evictions": 3}
+                },
+            },
+            "texture_budget": {"budget_bytes": 1024 * 1024 * 1024, "used_bytes": 256 * 1024 * 1024},
+            "native_executor": {
+                "layout_over_limit": [
+                    {"cs": "0x99", "stage": "compute", "type": "storage_buffers", "needed": 10, "limit": 8, "pipelines": 1}
+                ]
+            },
+            "rect_list": 7,
+        }
+        summary = bbd.summarize_runtime_diagnostics(payload)
+        self.assertIsNotNone(summary)
+        assert summary is not None
+        self.assertEqual(summary["dstorage"]["requests_completed"], 10)
+        self.assertEqual(summary["texture_budget"]["budget_mb"], 1024.0)
+        self.assertEqual(summary["texture_budget"]["used_mb"], 256.0)
+        self.assertEqual(summary["shader_module_lru"]["live_count"], 80)
+        self.assertEqual(summary["layout_over_limit"]["top_rows"][0]["over"], 2)
+        self.assertEqual(summary["rect_list"]["expanded"], 7)
+
+    def test_sanitizes_host_paths_and_usernames_in_gpu_fields(self) -> None:
+        fake_user = "gpuuser99"
+        payload = {
+            "runtimeDiagnostics": {
+                "binding_fallbacks": {
+                    "tracked": 1,
+                    "unresolved_reasons": {f"C:\\Users\\{fake_user}\\shader.wgsl": 4},
+                    "entries": [
+                        {
+                            "hash": f"/home/{fake_user}/bad_hash",
+                            "draws": 4,
+                            "dispatches": 0,
+                            "reasons": {f"err_{fake_user}": 4},
+                        }
+                    ],
+                },
+                "layout_over_limit": [
+                    {
+                        "cs": f"\\\\server\\share\\{fake_user}\\cs",
+                        "stage": "compute",
+                        "type": f"storage_{fake_user}",
+                        "needed": 12,
+                        "limit": 8,
+                        "source": "layout",
+                        "pipelines": 1,
+                    }
+                ],
+            }
+        }
+        with mock.patch.dict(os.environ, {"USERNAME": fake_user, "USER": fake_user}, clear=False):
+            summary = bbd.summarize_runtime_diagnostics(payload)
+            assert summary is not None
+            digest = "\n".join(bbd.format_runtime_diagnostics_digest(summary))
+        for blob in (json.dumps(summary), digest):
+            self.assertNotIn(fake_user, blob)
+            self.assertNotIn("C:\\", blob)
+            self.assertNotIn("/home/", blob)
+            self.assertNotIn("server", blob)
+
+
 if __name__ == "__main__":
     unittest.main()
