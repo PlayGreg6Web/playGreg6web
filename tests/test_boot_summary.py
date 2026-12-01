@@ -117,6 +117,17 @@ class BootSummaryTest(unittest.TestCase):
         self.assertRegex(out, r"draws_100_999\s+9 draws\s+1 dispatches\s+0x0000000000000002 x10")
         self.assertNotIn("binding fallbacks", bs.summarize(base()))
 
+    def test_audio_probes_count_entry_calls(self):
+        r = base()
+        r["audio_probes"] = {"indirect_calls_only": True, "probes": [
+            {"name": "a", "address": "0x1", "calls": 0, "entry_calls": 9},
+            {"name": "b", "address": "0x2", "calls": 3, "entry_calls": 3},
+            {"name": "c", "address": "0x3", "calls": 0, "entry_calls": 0}]}
+        out = bs.summarize(r)
+        self.assertIn("audio probes: 2/3 called (2 counted at entry, direct calls included)", out)
+        r["audio_probes"]["probes"] = [{"name": "a", "address": "0x1", "calls": 1}, {"name": "b", "address": "0x2", "calls": 0}]
+        self.assertIn("audio probes: 1/2 called, indirect calls only", bs.summarize(r))
+
     def test_intentional_stop_is_not_a_fault(self):
         for kind in ("stop_requested", "wall_time_limit", "dispatch_limit"):
             r = base()

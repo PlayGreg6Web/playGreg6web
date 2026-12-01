@@ -642,9 +642,12 @@ def summarize(report: dict[str, Any], syms: "gs.PeSymbols | None" = None, hard_s
         L.append(f"audio: xapu {_i(a.get('xapu_decoded_packets'))} packets ({_i(a.get('xapu_failed_packets'))} failed), "
                  f"{_i(a.get('xapu_commands'))} cmds, non-silent {_n(a.get('non_silent_fraction')) * 100:.2f}%")
     ap = _d(report.get("audio_probes"))
-    if ap:
-        called = sum(1 for v in ap.values() if isinstance(v, dict) and _n(v.get("calls")))
-        L.append(f"audio probes: {called}/{len(ap)} called")
+    probes = [p for p in ap.get("probes") or [] if isinstance(p, dict)]
+    if probes:
+        called = sum(1 for p in probes if _n(p.get("calls")) or _n(p.get("entry_calls")))
+        direct = sum(1 for p in probes if _n(p.get("entry_calls")))
+        L.append(f"audio probes: {called}/{len(probes)} called"
+                 + (f" ({direct} counted at entry, direct calls included)" if direct else ", indirect calls only"))
     af = _d(report.get("audio_files"))
     if af:
         L.append(f"audio files: {_i(af.get('audio_open_ok'))} ok, {_i(af.get('audio_open_failed'))} failed "
