@@ -22,11 +22,11 @@ namespace {
 using playgta6::os::g_host_alloc_tracker;
 using playgta6::os::HostAllocTracker;
 
-// A sampled allocation: the tag of the calling thread and the return addresses (the allocator's own frame
-// skipped).
+// A sampled allocation: the tag of the calling thread and the return addresses (this function and the
+// operator new that called it skipped: they are the same in every sample).
 __declspec(noinline) void record_sample(HostAllocTracker* t, void* p) {
     void* frames[12];
-    const USHORT n = RtlCaptureStackBackTrace(1, 12, frames, nullptr);
+    const USHORT n = RtlCaptureStackBackTrace(2, 12, frames, nullptr);
     uintptr_t addr[HostAllocTracker::kMaxFrames];
     const unsigned m = n < HostAllocTracker::kMaxFrames ? n : static_cast<unsigned>(HostAllocTracker::kMaxFrames);
     for (unsigned i = 0; i < m; ++i) addr[i] = reinterpret_cast<uintptr_t>(frames[i]);

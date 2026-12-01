@@ -133,7 +133,7 @@ class HostAllocTracker {
 public:
     static constexpr size_t kWays = 4;
     static constexpr size_t kMaxFrames = 8;
-    static constexpr size_t kSites = 1024;
+    static constexpr size_t kSites = 8192;  // distinct (tag, return addresses) stacks; 1024 overflowed in a boot
 
     // `zeroed_alloc(bytes, align)` returns zero-filled memory (never freed; the tracker lives for the
     // process). Not operator new: the tracker sits under it. `bucket_bits`: 2^bits buckets of 4 entries
@@ -368,7 +368,7 @@ inline std::string host_alloc_tags_json(const HostAllocTracker& t, uint64_t mi_c
         o += "}}";
     }
     o += "}, \"top_sites\": [";
-    const std::vector<HostAllocSite> sites = t.top_sites(16);
+    const std::vector<HostAllocSite> sites = t.top_sites(24);
     for (size_t i = 0; i < sites.size(); ++i) {
         o += std::string(i == 0 ? "" : ", ") + "{\"tag\": \"" + host_alloc_tag_name(sites[i].tag) + "\", \"live\": " +
              n(static_cast<uint64_t>(sites[i].live)) + ", \"frames\": [";
