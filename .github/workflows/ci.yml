@@ -155,6 +155,10 @@ jobs:
           path: .fc-cache
           key: fc-dawn-7435fd87c506-dxc-1.9.2609-${{ github.event.repository.name }}
       - name: Configure (PLAYGTA6_NATIVE_EXECUTOR=ON)
+        # The VS generator compiles one target's sources serially unless cl gets /MP (--parallel only fans out
+        # across targets): playgta6_core's ~70 TUs were a ~3 min serial stretch the other targets waited on.
+        env:
+          CXXFLAGS: /MP
         run: cmake -S runtime -B build-native-exec -DCMAKE_BUILD_TYPE=Release -DPLAYGTA6_NATIVE_EXECUTOR=ON "-DFETCHCONTENT_BASE_DIR=${{ github.workspace }}/.fc-cache"
       - name: Build everything (boot harness, executor, and all runtime unit tests)
         run: cmake --build build-native-exec --config Release --parallel
