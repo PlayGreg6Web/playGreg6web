@@ -9,6 +9,7 @@ see [SHADER_PACKS.md](SHADER_PACKS.md)) unless stated, `--live-executor`, preset
 frame time) and a prewarmed pipeline cache (-24% in one scene). Everything else tried (pass merging, reordering, read-back
 deferral, bind group reuse, allocator pool, redundant-bind skipping, trimming unused bindings) is worth under ~2% or nothing.
 Next lever on the CPU side is the title's own pass count; on the GPU side one title compute shader (49% of the GPU frame).
+Since #2633 native boots also hard-stop at the Chrome Wasm64 ceilings (threads, memory, VRAM): [section 10](#10-browser-parity-the-ceilings-native-boots-now-stop-at).
 
 **Treat single runs as +-15%.** Run-to-run swing on identical builds is large (one pack4 pair: 509 vs 1,468 ms wall per
 heavy frame), and a loaded host makes it much worse (last section). Use `tools/boot_ab.py` for A/B, never two separate boots.
@@ -323,3 +324,47 @@ Peak sample of a 300 s boot (GiB, 2^30):
   answered `ERROR_FILE_NOT_FOUND` by design: the title asks for a loose copy or changeset override first and reads the packed copy
   from the RPF (`audio.rpf` opens: the 2 ok). About 180 non-audio paths fail the same way. #2626 splits file-not-found probe misses from real
   open failures in the boot report; #2620 fixed the digest line `audio probes: 0/2 called` (it read the wrong keys; the probes were hit).
+
+## 10. Browser parity: the ceilings native boots now stop at
+
+Since #2633 (repo-owner decision, stated by @MarcBlattmann on #2419), a native boot **hard-stops** when it crosses a limit that breaks
+the Chrome Wasm64 build. There is no opt-out flag. The reason is #2419 / #663: the browser is the end target ([END_GOAL.md](END_GOAL.md)),
+and the same title crashed Chrome with `RangeError: Array buffer allocation failed` at 67 active pthreads, ~3 GiB streamed and 2.79 GiB
+peak texture bytes, while native ran past all of that without a fault. Native-only speed work is meant to wait behind these.
+
+| ceiling | native today | source of the native number | in progress |
+|---|---|---|---|
+| threads > 64 (`em-pthread` workers) | 95 at the peak sample; **99 at the stop** (~3.7 s, 103 presents) | #2622 `host_memory`; stop seen on #2419 | #2650 (Marc, open): bound XTaskQueue pool, delay timer, helper threads; lazy DirectStorage workers (browser clamp 4, native 16). #2629 (open) caps compile threads |
+| host private > 12 GiB | **21.3-21.8 GiB** peak (working set 17.3-17.5) | #2622, section 8 | #2634 merged (`mi_collect(true)` after compile bursts and at >= 6 GiB, effect not measured here); #2629 (cold-compile cap) |
+| GPU local > 3 GiB | **7.9 GiB** (budget 11.2) | #2642, sample at t = 215 s | #2642 merged (trims Dawn's unused pooled heaps, effect not measured yet); web side: stall-time VRAM reclaim in an open `web/` PR |
+| DirectStorage worker stall > 30 s | not seen in these runs | the title's own 30 s hang watchdog (`sub_142215A60`, trap `0x142215C40`) | browser: #2594 (parallel intra-batch decode) |
+
+Warn levels in `tools/browser_parity_guard.py`: 48 threads, 2 GiB GPU local, 8 GiB private, 8 compiles in flight, texture churn > 2x.
+The live stop checks the four ceilings above once a second; the guard reads the finished report (also WebGPU validation and
+binding-limit errors, HTTPFS read amplification > 2x).
+
+**Biggest contributors known so far** (counts only; the 99 threads have no per-class breakdown yet, so the thread owners are the
+callsites #2650's audit found, not a measured split):
+- **Threads:** eager per-queue XTaskQueue pools (up to 64 per port), two separate delay-scheduler threads, `CREATE_SUSPENDED` threads that
+  spawn before resume, the XMA worker, the `pg6-mmdevice` pacer, the GameInput sampler, DirectStorage workers started all at once
+  (all #2650), plus the compile side: 4 shader workers, Dawn async compile threads and replay threads (up to 59 compiles in flight).
+- **Host private (21.8 GiB):** mimalloc 9.1-9.3 GiB retained (#2634); ~8-10 GiB that follows the GPU device (private minus GPU local was
+  13.2-14.5 GiB in five plain boots); recovery journal 1.2 GiB (capping it trades device-loss fidelity, needs a decision); guest arena
+  2.5 GiB private plus 7.3 GiB mapped commit. A cold Dawn cache adds ~9 GiB (#2629).
+- **GPU local (7.9 GiB):** Dawn allocator heaps 8,064 MiB: textures 3,374 MiB, buffers 2,507 MiB (executor table 1,631 + alias scratch 866),
+  slack 1,587 MiB, ~600 MiB other pools (#2642 breakdown on #663). The title's textures alone are above the 3 GiB ceiling (browser run: live
+  1.20 GiB, peak 2.79 GiB); no PR yet changes texture residency. The alias scratch pool release is a proposal, not built.
+- **Unresolved bindings** (shaders side, Marc): 50,547 unresolved after #2638; the `b6` writer and `> 128`-bracket nesting PR is in flight.
+
+**How to measure.** Native `boot-report.json`:
+- `host_memory.peak` / `host_memory.end`: `process.private`, `gpu.local_usage`, `threads.count` (stacks), mimalloc, named heaps;
+  `host_memory.compile.max_in_flight` and per-burst deltas; `host_memory.guest_resources` and each `memory_timeline` sample's Dawn
+  allocator numbers (#2642).
+- `fault_record.kind == "browser_parity_limit"` with a `message` (`[browser-parity] HARD STOP: ...`) when the live stop ended the run;
+  non-zero exit.
+- `python tools/boot_summary.py <run dir>` prints `ended: FAULT browser_parity_limit` and the `BROWSER PARITY LIMIT EXCEEDED` banner;
+  `run_native_boot.py` runs the guard on every report and exits 2 on a critical finding (`browser_parity_findings`,
+  `browser_parity_failed` in the report) (#2602, #2632). `--compare` and `run_history.py` show the same fields across runs.
+
+**Players:** a play build from before #2633 has no live stop and still runs past the ceilings (3,437-3,570 presents in 300 s). A build
+of current `main` stops at the first ceiling it crosses; `-Prebuilt` prints the commit it was built from.
