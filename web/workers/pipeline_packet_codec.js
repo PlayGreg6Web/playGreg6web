@@ -408,13 +408,30 @@
 
       let entry = null;
       if (m.addrRaw.length > 0) {
-        const parts = m.addrRaw.split(',').map((s) => s.trim().toLowerCase());
-        if (parts[0] === 'uniform') {
+        const commaIdx = m.addrRaw.indexOf(',');
+        const space = (commaIdx === -1 ? m.addrRaw : m.addrRaw.slice(0, commaIdx))
+          .trim()
+          .toLowerCase();
+        if (space === 'uniform') {
           entry = { binding: m.binding, kind: 'uniform' };
-        } else if (parts[0] === 'storage') {
+        } else if (space === 'storage') {
+          // Per WGSL spec, `var<storage>` with omitted access mode defaults to `read`
+          // (read-only storage). Match Native Dawn layout_model.h: only explicit
+          // `read_write` / `write` access modes classify as writable `storage`.
+          let access = '';
+          if (commaIdx !== -1) {
+            const nextComma = m.addrRaw.indexOf(',', commaIdx + 1);
+            access = (
+              nextComma === -1
+                ? m.addrRaw.slice(commaIdx + 1)
+                : m.addrRaw.slice(commaIdx + 1, nextComma)
+            )
+              .trim()
+              .toLowerCase();
+          }
           entry = {
             binding: m.binding,
-            kind: parts[1] === 'read' ? 'read-only-storage' : 'storage',
+            kind: access === 'read_write' || access === 'write' ? 'storage' : 'read-only-storage',
           };
         }
       } else if (/^sampler_comparison\b/.test(m.typeRaw)) {
@@ -494,7 +511,14 @@
 
     for (let i = 0; i < wgslBindings.length; i += 1) {
       const b = wgslBindings[i];
-      const e = group0Entries.find((x) => x && x.binding === b.binding);
+      let e = null;
+      for (let j = 0; j < group0Entries.length; j += 1) {
+        const cand = group0Entries[j];
+        if (cand && cand.binding === b.binding) {
+          e = cand;
+          break;
+        }
+      }
       if (!e) return false;
       switch (b.kind) {
         case 'uniform':
