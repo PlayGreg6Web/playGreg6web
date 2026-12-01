@@ -1056,7 +1056,7 @@ void test_runtime_thread_pool_idle_retirement() {
 
     static_assert(XTaskQueue::kDefaultSharedPoolIdleRetireTimeout == std::chrono::milliseconds(2000));
     static_assert(DelayTimer::kDefaultIdleRetireTimeout == std::chrono::milliseconds(2000));
-    static_assert(playgta6::boot::kDefaultDStorageWorkerThreads == 2u);
+    static_assert(playgta6::boot::kDefaultDStorageWorkerThreads == 4u);
 
     auto wait_until = [](auto pred, std::chrono::milliseconds limit = std::chrono::milliseconds(3000)) -> bool {
         const auto deadline = std::chrono::steady_clock::now() + limit;

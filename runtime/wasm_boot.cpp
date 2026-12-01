@@ -311,7 +311,7 @@ os::HttpfsReaderOps make_httpfs_ops(const WasmBootConfig& cfg) {
 
 os::HttpfsLoadOptions make_httpfs_load_options(const WasmBootConfig& cfg) {
     os::HttpfsLoadOptions opts;
-    opts.chunk_bytes = cfg.read_chunk_bytes == 0 ? 65536 : cfg.read_chunk_bytes;
+    opts.chunk_bytes = cfg.read_chunk_bytes == 0 ? kDefaultHttpfsReadChunkBytes : cfg.read_chunk_bytes;
     opts.max_file_bytes = cfg.max_file_bytes;
     return opts;
 }
@@ -492,9 +492,12 @@ struct ScopedActiveBootConfig {
 
 // Bridges Win32 CreateFile/GetFileAttributes and Xbox DirectStorage (XCRDAPI) onto
 // open_path/read_path/close_path whenever no Win32 HTTPFS client is already installed.
-// Concurrent multi-lane direct mode (O46/W368): reads go straight into the caller's buffer in
-// 256 KiB chunks without holding a global C++ lock, letting multiple pthreads drive the 8-lane
-// browser HTTPFS pool in parallel (each shared lane coordinates via atomic SAB claiming in JS).
+// Concurrent multi-lane direct mode (O46/W368, #2419, #663): reads go straight into the
+// caller's buffer in up to kDefaultWin32HttpfsBridgeChunkBytes (4 MiB, matching DirectStorage's
+// coalesced span) without holding a global C++ lock, letting multiple pthreads drive the 8-lane
+// browser HTTPFS pool in parallel with a single Wasm->JS / lane-claim round-trip per 4 MiB span.
+// Underlying SAB transports (JS HttpfsMailboxClient and C++ HttpfsMailbox) still clamp each wire
+// transfer to the lane's actual payload_capacity so smaller custom mailbox buffers never overflow.
 class ScopedWin32HttpfsBridge {
 public:
     explicit ScopedWin32HttpfsBridge(const WasmBootConfig& cfg) : cfg_(&cfg) {
@@ -516,7 +519,7 @@ public:
         };
         backend.stat = [this](std::string_view rel) { return stat_rel(rel); };
         backend.concurrent = true;
-        backend.max_chunk_bytes = 256 * 1024;
+        backend.max_chunk_bytes = kDefaultWin32HttpfsBridgeChunkBytes;
         client_ = std::make_unique<os::HttpfsMailboxClient>(std::move(backend));
         os::win32::set_httpfs_client(client_.get());
         installed_ = true;
@@ -638,7 +641,7 @@ struct ScopedDeviceOptions {
 
 struct ScopedDStorageWorkerThreads {
     explicit ScopedDStorageWorkerThreads(uint32_t count) {
-        os::scarlett::guest_api::set_dstorage_worker_threads(count);
+        os::scarlett::guest_api::set_dstorage_worker_threads(clamp_dstorage_worker_threads(count));
     }
 
     ~ScopedDStorageWorkerThreads() {
@@ -663,7 +666,7 @@ ExactReadStatus read_exact_from_handle(const WasmBootConfig& cfg,
                                        uint8_t* dst,
                                        size_t want_bytes,
                                        size_t* bytes_read_out = nullptr) {
-    const size_t chunk = cfg.read_chunk_bytes == 0 ? 65536 : cfg.read_chunk_bytes;
+    const size_t chunk = cfg.read_chunk_bytes == 0 ? kDefaultHttpfsReadChunkBytes : cfg.read_chunk_bytes;
     size_t got_total = 0;
     while (got_total < want_bytes) {
         const size_t step = std::min(chunk, want_bytes - got_total);
@@ -995,7 +998,10 @@ bool try_load_bcpack_tables(const WasmBootConfig& cfg, std::string_view boot_opt
         (cfg.max_file_bytes != 0 && cfg.max_file_bytes < kMaxWasmBcpackTablesBytes)
             ? cfg.max_file_bytes
             : kMaxWasmBcpackTablesBytes;
-    const size_t chunk = cfg.read_chunk_bytes == 0 ? 65536 : std::min<size_t>(cfg.read_chunk_bytes, 65536);
+    const size_t requested_chunk =
+        cfg.read_chunk_bytes == 0 ? kDefaultHttpfsReadChunkBytes : cfg.read_chunk_bytes;
+    const size_t chunk = std::min<size_t>(
+        requested_chunk, std::min<size_t>(kDefaultHttpfsReadChunkBytes, max_bytes + 1));
 
     std::vector<uint8_t> bytes;
     std::vector<uint8_t> scratch(chunk);

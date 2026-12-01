@@ -29,7 +29,37 @@ inline constexpr uint32_t kDefaultWasmWgpuFeatures =
     gpu::pso::WgpuFeature::TextureFormatsTier1 |
     gpu::pso::WgpuFeature::Bgra8UnormStorage |
     gpu::pso::WgpuFeature::Float32Filterable;
-inline constexpr uint32_t kDefaultDStorageWorkerThreads = 2;
+// DirectStorage worker thread bounds and browser default (#2419, #663).
+// 4 workers matches xbox_scarlett_guest.cpp's __EMSCRIPTEN__ kMaxWorkers cap, driving 4 of 8
+// HTTPFS mailbox lanes concurrently within Chrome's 48/64 pthread budget while idle-retiring to 0.
+inline constexpr uint32_t kMinDStorageWorkerThreads = 1;
+#ifdef __EMSCRIPTEN__
+inline constexpr uint32_t kMaxDStorageWorkerThreads = 4;
+#else
+inline constexpr uint32_t kMaxDStorageWorkerThreads = 16;
+#endif
+inline constexpr uint32_t kDefaultDStorageWorkerThreads = 4;
+
+constexpr uint32_t clamp_dstorage_worker_threads(uint32_t count) noexcept {
+    if (count < kMinDStorageWorkerThreads) {
+        return kMinDStorageWorkerThreads;
+    }
+    if (count > kMaxDStorageWorkerThreads) {
+        return kMaxDStorageWorkerThreads;
+    }
+    return count;
+}
+
+// Default boot-time HTTPFS streaming chunk size (1 MiB) for manifest, PGIM, shader-pack TOC,
+// and stage-reflection sidecar reads (#2419, #663). Keeps transient scratch bounded to 1 MiB
+// while cutting Wasm->JS / SAB lane acquire cycles 16x vs 64 KiB on large sidecars.
+inline constexpr size_t kDefaultHttpfsReadChunkBytes = 1024u * 1024u;
+
+// Default direct-mode chunk cap for ScopedWin32HttpfsBridge (4 MiB, matching DirectStorage's
+// 4 MiB coalesced span). Underlying HTTPFS transports (browser JS HttpfsMailboxClient and
+// C++ HttpfsMailbox) still clamp each SAB transfer to the lane's actual payload_capacity
+// (64 KiB by default, or smaller in custom mailbox tests) without overflowing (#2419, #663).
+inline constexpr size_t kDefaultWin32HttpfsBridgeChunkBytes = 4u * 1024u * 1024u;
 // Default HTTPFS shader pack probe paths (#2419, #663).
 inline constexpr const char* kDefaultShaderPackPath = "shaders/splash.wgsl.pack";
 inline constexpr const char* kDefaultMergedShaderPackPath = "shaders/merged.wgsl.pack";
@@ -52,7 +82,7 @@ struct WasmBootConfig {
     std::string fallback_pgim_path = "boot/guest.pgim";
     std::string shader_pack_path = kDefaultShaderPackPath;
     std::string fallback_shader_pack_path = kDefaultFallbackShaderPackPath;
-    size_t read_chunk_bytes = 65536;
+    size_t read_chunk_bytes = kDefaultHttpfsReadChunkBytes;
     size_t max_file_bytes = 512 * 1024 * 1024;
     HttpfsOpenFn open_fn;   // empty: playgta6::os::httpfs_open
     HttpfsReadFn read_fn;   // empty: playgta6::os::httpfs_read
@@ -64,7 +94,8 @@ struct WasmBootConfig {
     // Optional WebGPU device features (gpu::pso::WgpuFeature bits) forwarded to
     // DeviceOptions::bridge.features. Kept trailing for ABI safety.
     uint32_t wgpu_features = kDefaultWasmWgpuFeatures;
-    // DirectStorage worker thread count (clamped to [1, 16] by set_dstorage_worker_threads).
+    // DirectStorage worker thread count (clamped to [kMinDStorageWorkerThreads,
+    // kMaxDStorageWorkerThreads] by set_dstorage_worker_threads).
     uint32_t dstorage_worker_threads = kDefaultDStorageWorkerThreads;
     // Title arguments appended to the guest command line (a relaunch passes the title's new ones).
     std::string title_args;

@@ -31,6 +31,7 @@
 #include "os/guest_window.h"
 #include "os/httpfs_mailbox.h"
 #include "os/image_loader.h"
+#include "os/os_shim.h"
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
 #include "os/win32_loader.h"
@@ -1796,10 +1797,20 @@ void test_wgpu_features_and_dstorage_defaults() {
     namespace dx = playgta6::gpu::d3d12_xs_exports;
     namespace pso = playgta6::gpu::pso;
 
-    // 1. Default WasmBootConfig enables negotiated WebGPU features and 2 DirectStorage workers (#2419, #663).
+    // 1. Default WasmBootConfig enables negotiated WebGPU features, 4 DirectStorage workers,
+    //    1 MiB boot-time HTTPFS read chunks, and 4 MiB ScopedWin32HttpfsBridge direct chunks (#2419, #663).
     const WasmBootConfig cfg;
-    CHECK(cfg.dstorage_worker_threads == 2);
+    CHECK(cfg.dstorage_worker_threads == 4);
     CHECK(cfg.dstorage_worker_threads == playgta6::boot::kDefaultDStorageWorkerThreads);
+    CHECK(cfg.read_chunk_bytes == playgta6::boot::kDefaultHttpfsReadChunkBytes);
+    CHECK(cfg.read_chunk_bytes == 1024u * 1024u);
+    CHECK(playgta6::boot::kDefaultWin32HttpfsBridgeChunkBytes == 4u * 1024u * 1024u);
+    CHECK(playgta6::boot::clamp_dstorage_worker_threads(0) == playgta6::boot::kMinDStorageWorkerThreads);
+    CHECK(playgta6::boot::clamp_dstorage_worker_threads(1) == 1u);
+    CHECK(playgta6::boot::clamp_dstorage_worker_threads(4) == 4u);
+    CHECK(playgta6::boot::clamp_dstorage_worker_threads(playgta6::boot::kMaxDStorageWorkerThreads) ==
+          playgta6::boot::kMaxDStorageWorkerThreads);
+    CHECK(playgta6::boot::clamp_dstorage_worker_threads(999) == playgta6::boot::kMaxDStorageWorkerThreads);
     CHECK(cfg.wgpu_features == playgta6::boot::kDefaultWasmWgpuFeatures);
     CHECK((cfg.wgpu_features & pso::WgpuFeature::TextureCompressionBc) != 0);
     CHECK((cfg.wgpu_features & pso::WgpuFeature::Depth32FloatStencil8) != 0);
@@ -1823,7 +1834,7 @@ void test_wgpu_features_and_dstorage_defaults() {
                                    {},
                                    {}};
         CHECK(legacy_init.wgpu_features == playgta6::boot::kDefaultWasmWgpuFeatures);
-        CHECK(legacy_init.dstorage_worker_threads == 2);
+        CHECK(legacy_init.dstorage_worker_threads == 4);
     }
 
     // 3. pso::map_texture_format accepts BC1/BC3/BC7, D32_FLOAT_S8X24_UINT, R11G11B10_FLOAT,
@@ -1925,6 +1936,40 @@ void test_wgpu_features_and_dstorage_defaults() {
         const WasmBootResult r = probe_device_features(boot_cfg, observed);
         CHECK(r.ok);
         CHECK(observed == pso::WgpuFeature::TextureCompressionBc);
+    }
+
+    // 5. Out-of-range dstorage_worker_threads (0 and 999) clamp safely during boot without
+    //    stranding parallel DirectStorage work or exceeding kMaxDStorageWorkerThreads.
+    for (const uint32_t requested_workers : {0u, playgta6::boot::kDefaultDStorageWorkerThreads, 999u}) {
+        FakeFs fs;
+        setup_synthetic_program_fs(fs);
+        WasmBootConfig boot_cfg = make_cfg(fs);
+        boot_cfg.read_chunk_bytes = 4096;
+        boot_cfg.dstorage_worker_threads = requested_workers;
+
+        static std::atomic<int> g_clamped_items{0};
+        g_clamped_items.store(0, std::memory_order_relaxed);
+        uint32_t active_after_parallel = 0;
+
+        g_test_entry_hook = [&]() {
+            playgta6::os::scarlett::guest_api::dstorage_parallel_for_tests(16u, [](size_t) {
+                g_clamped_items.fetch_add(1, std::memory_order_relaxed);
+            });
+            active_after_parallel = playgta6::os::scarlett::guest_api::dstorage_active_worker_count();
+        };
+
+        playgta6::os::VirtualMemoryArena arena;
+        playgta6::os::win32::set_vmem_arena(&arena);
+        playgta6::os::scarlett::guest_api::reset_xbox_scarlett_guest();
+        const WasmBootResult r = playgta6::boot::run_wasm_program_boot(boot_cfg, prog);
+        g_test_entry_hook = nullptr;
+        playgta6::os::scarlett::guest_api::reset_xbox_scarlett_guest();
+        playgta6::guest::reset_boot();
+        playgta6::os::win32::set_vmem_arena(nullptr);
+
+        CHECK(r.ok);
+        CHECK(g_clamped_items.load(std::memory_order_acquire) == 16);
+        CHECK(active_after_parallel <= playgta6::boot::kMaxDStorageWorkerThreads);
     }
 }
 
@@ -2487,15 +2532,19 @@ void test_program_boot_shader_pack_toc_only_loading() {
     }
 }
 
-void test_program_boot_scoped_httpfs_bridge_concurrent_and_256k_chunks() {
+void test_program_boot_scoped_httpfs_bridge_concurrent_and_4m_chunks() {
     FakeFs fs;
     setup_synthetic_program_fs(fs);
 
-    constexpr size_t kFileBytes = 300 * 1024;  // > 256 KiB to verify 256 KiB direct chunks
-    std::vector<uint8_t> payload_a(kFileBytes);
-    std::vector<uint8_t> payload_b(kFileBytes);
-    for (size_t i = 0; i < kFileBytes; ++i) {
+    // 4 MiB exact read -> 1 direct round-trip; 5 MiB read -> 2 direct round-trips (4 MiB + 1 MiB).
+    constexpr size_t kFourMiB = 4u * 1024u * 1024u;
+    constexpr size_t kFiveMiB = 5u * 1024u * 1024u;
+    std::vector<uint8_t> payload_a(kFourMiB);
+    std::vector<uint8_t> payload_b(kFiveMiB);
+    for (size_t i = 0; i < payload_a.size(); ++i) {
         payload_a[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+    }
+    for (size_t i = 0; i < payload_b.size(); ++i) {
         payload_b[i] = static_cast<uint8_t>((i * 53u + 29u) & 0xFFu);
     }
     put_bytes(fs, "game/stream_a.rpf", payload_a);
@@ -2504,6 +2553,7 @@ void test_program_boot_scoped_httpfs_bridge_concurrent_and_256k_chunks() {
     std::mutex fs_mu;
     std::atomic<int> in_flight_reads{0};
     std::atomic<int> peak_in_flight_reads{0};
+    std::atomic<int> bridge_read_calls{0};
     std::atomic<size_t> max_chunk_seen{0};
     std::atomic<bool> hold_for_overlap{false};
 
@@ -2515,6 +2565,7 @@ void test_program_boot_scoped_httpfs_bridge_concurrent_and_256k_chunks() {
     };
     cfg.read_fn = [&](int32_t handle, uint64_t offset, void* dst, size_t len) -> int64_t {
         if (hold_for_overlap.load(std::memory_order_acquire)) {
+            bridge_read_calls.fetch_add(1, std::memory_order_relaxed);
             const int active = in_flight_reads.fetch_add(1, std::memory_order_acq_rel) + 1;
             int prev_peak = peak_in_flight_reads.load(std::memory_order_relaxed);
             while (active > prev_peak &&
@@ -2556,8 +2607,8 @@ void test_program_boot_scoped_httpfs_bridge_concurrent_and_256k_chunks() {
     const Pg6Program prog{kPg6ProgramVersion, 1, mods, nullptr, nullptr};
 
     size_t reported_cap = 0;
-    std::vector<uint8_t> out_a(kFileBytes, 0);
-    std::vector<uint8_t> out_b(kFileBytes, 0);
+    std::vector<uint8_t> out_a(payload_a.size(), 0);
+    std::vector<uint8_t> out_b(payload_b.size(), 0);
     int64_t got_a = -1;
     int64_t got_b = -1;
     bool closed_a = false;
@@ -2595,16 +2646,265 @@ void test_program_boot_scoped_httpfs_bridge_concurrent_and_256k_chunks() {
     playgta6::os::win32::set_vmem_arena(nullptr);
 
     CHECK(r.ok);
-    CHECK(reported_cap == 256 * 1024);
-    CHECK(max_chunk_seen.load() == 256 * 1024);
+    CHECK(reported_cap == playgta6::boot::kDefaultWin32HttpfsBridgeChunkBytes);
+    CHECK(max_chunk_seen.load() == playgta6::boot::kDefaultWin32HttpfsBridgeChunkBytes);
+    // 4 MiB (1 call) + 5 MiB (2 calls: 4 MiB + 1 MiB) = 3 total direct calls (was 36 at 256 KiB).
+    CHECK(bridge_read_calls.load() == 3);
     CHECK(peak_in_flight_reads.load() >= 2);
-    CHECK(got_a == static_cast<int64_t>(kFileBytes));
-    CHECK(got_b == static_cast<int64_t>(kFileBytes));
+    CHECK(got_a == static_cast<int64_t>(payload_a.size()));
+    CHECK(got_b == static_cast<int64_t>(payload_b.size()));
     CHECK(out_a == payload_a);
     CHECK(out_b == payload_b);
     CHECK(closed_a);
     CHECK(closed_b);
     CHECK(fs.handles.empty());
+}
+
+void test_scoped_httpfs_bridge_small_mailbox_cap_and_fast_boot_reads() {
+    // 1. Multi-chunk read through ScopedWin32HttpfsBridge into a smaller custom C++ HttpfsMailbox
+    //    (4 KiB payload_capacity) must never overflow the mailbox lane payload and must issue
+    //    the minimal exact number of mailbox round-trips.
+    {
+        constexpr uint32_t kSmallLaneCap = 4096u;
+        constexpr size_t kReadBytes = 128u * 1024u;
+        constexpr uint8_t kCanary = 0xA5u;
+
+        FakeFs fs;
+        setup_synthetic_program_fs(fs);
+        std::vector<uint8_t> large_asset(kReadBytes);
+        for (size_t i = 0; i < large_asset.size(); ++i) {
+            large_asset[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+        }
+        put_bytes(fs, "game/large_asset.rpf", large_asset);
+
+        auto mb = std::make_unique<playgta6::os::HttpfsMailbox>();
+        playgta6::os::HttpfsMailboxClient::init_mailbox(*mb, kSmallLaneCap);
+        std::memset(mb->payload + kSmallLaneCap, kCanary, playgta6::os::kHttpfsPayloadBytes - kSmallLaneCap);
+
+        int mailbox_reads = 0;
+        size_t max_mailbox_req = 0;
+        bool overflowed_lane = false;
+
+        g_fs = &fs;
+        playgta6::os::HttpfsMailboxClient custom_client(mb.get(), [&](playgta6::os::HttpfsMailbox& box) {
+            const auto op = static_cast<playgta6::os::HttpfsOp>(box.op);
+            if (op == playgta6::os::HttpfsOp::Open) {
+                const std::string_view rel(reinterpret_cast<const char*>(box.payload),
+                                           static_cast<size_t>(box.length));
+                const int32_t h = fake_open(rel);
+                playgta6::os::HttpfsMailboxClient::complete_response(
+                    box, h, h >= 0 ? playgta6::os::HttpfsStatus::ResponseReady : playgta6::os::HttpfsStatus::Error);
+            } else if (op == playgta6::os::HttpfsOp::Read) {
+                ++mailbox_reads;
+                const size_t req = static_cast<size_t>(box.length);
+                if (req > max_mailbox_req) {
+                    max_mailbox_req = req;
+                }
+                if (req > kSmallLaneCap) {
+                    overflowed_lane = true;
+                    playgta6::os::HttpfsMailboxClient::complete_response(
+                        box, -22, playgta6::os::HttpfsStatus::Error);
+                    return;
+                }
+                const int64_t n = fake_read(box.handle, box.offset, box.payload, req);
+                playgta6::os::HttpfsMailboxClient::complete_response(
+                    box, n, n >= 0 ? playgta6::os::HttpfsStatus::ResponseReady : playgta6::os::HttpfsStatus::Error);
+            } else if (op == playgta6::os::HttpfsOp::Close) {
+                fake_close(box.handle);
+                playgta6::os::HttpfsMailboxClient::complete_response(box, 0);
+            } else if (op == playgta6::os::HttpfsOp::Stat) {
+                playgta6::os::HttpfsMailboxClient::complete_response(
+                    box, -38, playgta6::os::HttpfsStatus::Error);
+            }
+        });
+
+        struct ScopedAttachedClient {
+            explicit ScopedAttachedClient(playgta6::os::HttpfsMailboxClient* c) {
+                playgta6::os::httpfs_attach_client(c);
+            }
+            ~ScopedAttachedClient() { playgta6::os::httpfs_attach_client(nullptr); }
+        } attach_guard(&custom_client);
+
+        // Leave open_fn/read_fn/close_fn empty so ScopedWin32HttpfsBridge routes through os::httpfs_*.
+        WasmBootConfig cfg;
+        cfg.log_fn = fake_log;
+        cfg.shader_pack_path.clear();
+        cfg.fallback_shader_pack_path.clear();
+        cfg.bcpack_tables_path.clear();
+
+        const Pg6ProgramModule mods[] = {
+            {"game_scarlett_master.exe", "main", kTestExeBase, kTestImageSize,
+             kTestExeBase + kTestTextRva, kPg6ProgramModuleMain, 0, kTestExeTable, &kTestExeTableCount,
+             nullptr, nullptr},
+        };
+        const Pg6Program prog{kPg6ProgramVersion, 1, mods, nullptr, nullptr};
+
+        std::vector<uint8_t> out(kReadBytes, 0);
+        int64_t got = -1;
+        bool closed = false;
+        int reads_before_asset = 0;
+
+        g_test_entry_hook = [&]() {
+            playgta6::os::HttpfsMailboxClient* bridge = playgta6::os::win32::get_httpfs_client();
+            if (bridge == nullptr) {
+                return;
+            }
+            const int32_t h = bridge->open("large_asset.rpf");
+            if (h < 0) {
+                return;
+            }
+            reads_before_asset = mailbox_reads;
+            got = bridge->read(h, 0, out.data(), out.size());
+            closed = bridge->close(h);
+        };
+
+        playgta6::os::VirtualMemoryArena arena;
+        playgta6::os::win32::set_vmem_arena(&arena);
+        const WasmBootResult r = playgta6::boot::run_wasm_program_boot(cfg, prog);
+        g_test_entry_hook = nullptr;
+        playgta6::guest::reset_boot();
+        playgta6::os::win32::set_vmem_arena(nullptr);
+
+        CHECK(r.ok);
+        CHECK(!overflowed_lane);
+        CHECK(max_mailbox_req == kSmallLaneCap);
+        CHECK((mailbox_reads - reads_before_asset) == static_cast<int>(kReadBytes / kSmallLaneCap));
+        CHECK(got == static_cast<int64_t>(kReadBytes));
+        CHECK(out == large_asset);
+        CHECK(closed);
+        CHECK(fs.handles.empty());
+        bool canary_intact = true;
+        for (size_t i = kSmallLaneCap; i < playgta6::os::kHttpfsPayloadBytes; ++i) {
+            if (mb->payload[i] != kCanary) {
+                canary_intact = false;
+                break;
+            }
+        }
+        CHECK(canary_intact);
+    }
+
+    // 2. Default WasmBootConfig (1 MiB read_chunk_bytes) streams a >2 MiB stage-reflection
+    //    sidecar in 3 read calls (+ optional 1-byte tail probe) instead of 35+ at 64 KiB.
+    {
+        FakeFs fs;
+        // Build a synthetic ~2.2 MiB valid stage reflection JSON sidecar matching schema v1.
+        std::string big_reflect =
+            R"({"schema": "playgta6-stage-reflection", "version": 1, "stages": {)";
+        constexpr int kStages = 18000;
+        big_reflect.reserve(2500000);
+        for (int i = 0; i < kStages; ++i) {
+            if (i > 0) {
+                big_reflect += ',';
+            }
+            char entry[192];
+            std::snprintf(
+                entry,
+                sizeof(entry),
+                "\"0x%016llx\":{\"stage\":\"fragment\",\"bindings\":[{\"group\":0,\"binding\":1,"
+                "\"kind\":\"sampler\",\"source\":{\"static_sampler\":0}}]}",
+                static_cast<unsigned long long>(0x100000ULL + static_cast<uint64_t>(i)));
+            big_reflect += entry;
+        }
+        big_reflect += "}}";
+        CHECK(big_reflect.size() > 2u * 1024u * 1024u);
+        CHECK(big_reflect.size() < 3u * 1024u * 1024u);
+        put_file(fs, "shaders/big.wgsl.pack.reflect.json", big_reflect);
+
+        // Use default read_chunk_bytes (1 MiB) from default-constructed WasmBootConfig.
+        WasmBootConfig cfg;
+        g_fs = &fs;
+        g_logs.clear();
+        cfg.open_fn = fake_open;
+        cfg.read_fn = fake_read;
+        cfg.close_fn = fake_close;
+        cfg.log_fn = fake_log;
+        cfg.stat_fn = [&fs](std::string_view rel_path) -> int64_t {
+            auto it = fs.files.find(std::string(rel_path));
+            return it == fs.files.end() ? -2 : static_cast<int64_t>(it->second.bytes.size());
+        };
+
+        std::shared_ptr<playgta6::gpu::StageReflectionIndex> reflection;
+        CHECK(playgta6::boot::try_load_stage_reflection(cfg, "shaders/big.wgsl.pack", reflection));
+        CHECK(reflection != nullptr);
+        if (reflection) {
+            CHECK(reflection->size() == static_cast<size_t>(kStages));
+        }
+        // 2.x MiB with 1 MiB default chunks => 3 reads (+ optional 1-byte tail probe if > threshold).
+        CHECK(fs.reads <= 4);
+        CHECK(fs.handles.empty());
+    }
+
+    // 3. Default WasmBootConfig (1 MiB read_chunk_bytes) reads a ~750 KiB WGPK shader-pack TOC
+    //    in 2 read calls total (16-byte header + single TOC read, vs 13 calls at 64 KiB).
+    {
+        FakeFs fs;
+        setup_synthetic_program_fs(fs);
+        // 38,400 v1 TOC entries * 20 bytes = 768,000 bytes (750 KiB), plus 16-byte WGPK header.
+        constexpr uint32_t kTocEntries = 38400u;
+        constexpr uint32_t kTocBytes = 16u + kTocEntries * 20u;
+        std::vector<uint8_t> wgpk(kTocBytes + 16u, 0);
+        std::memcpy(wgpk.data(), "WGPK", 4);
+        const uint32_t ver = 1u;
+        const uint32_t flags = 0u;
+        std::memcpy(wgpk.data() + 4, &ver, 4);
+        std::memcpy(wgpk.data() + 8, &kTocEntries, 4);
+        std::memcpy(wgpk.data() + 12, &flags, 4);
+        for (uint32_t i = 0; i < kTocEntries; ++i) {
+            uint8_t* entry = wgpk.data() + 16u + static_cast<size_t>(i) * 20u;
+            const uint64_t hash = 0x500000ULL + i;
+            const uint8_t stage = static_cast<uint8_t>(i & 1u);
+            const uint32_t off = kTocBytes;
+            const uint32_t len = 16u;
+            std::memcpy(entry, &hash, 8);
+            entry[8] = stage;
+            std::memcpy(entry + 12, &off, 4);
+            std::memcpy(entry + 16, &len, 4);
+        }
+        put_bytes(fs, "shaders/splash.wgsl.pack", std::move(wgpk));
+
+        int pack_reads = 0;
+        int32_t pack_handle = -1;
+        WasmBootConfig cfg;
+        g_fs = &fs;
+        g_logs.clear();
+        cfg.open_fn = [&](std::string_view rel_path) -> int32_t {
+            const int32_t h = fake_open(rel_path);
+            if (rel_path == "shaders/splash.wgsl.pack") {
+                pack_handle = h;
+            }
+            return h;
+        };
+        cfg.read_fn = [&](int32_t handle, uint64_t offset, void* dst, size_t len) -> int64_t {
+            if (handle == pack_handle && pack_handle >= 0) {
+                ++pack_reads;
+            }
+            return fake_read(handle, offset, dst, len);
+        };
+        cfg.close_fn = fake_close;
+        cfg.log_fn = fake_log;
+        cfg.fallback_shader_pack_path.clear();
+        cfg.bcpack_tables_path.clear();
+
+        const Pg6ProgramModule mods[] = {
+            {"game_scarlett_master.exe", "main", kTestExeBase, kTestImageSize,
+             kTestExeBase + kTestTextRva, kPg6ProgramModuleMain, 0, kTestExeTable, &kTestExeTableCount,
+             nullptr, nullptr},
+        };
+        const Pg6Program prog{kPg6ProgramVersion, 1, mods, nullptr, nullptr};
+
+        playgta6::os::VirtualMemoryArena arena;
+        playgta6::os::win32::set_vmem_arena(&arena);
+        playgta6::gpu::d3d12_xs_exports::reset_for_tests();
+        const WasmBootResult r = playgta6::boot::run_wasm_program_boot(cfg, prog);
+        playgta6::gpu::d3d12_xs_exports::reset_for_tests();
+        playgta6::guest::com::reset_com_bridge();
+        playgta6::guest::reset_boot();
+        playgta6::os::win32::set_vmem_arena(nullptr);
+
+        CHECK(r.ok);
+        CHECK(pack_reads == 2);  // 16-byte header + single 750 KiB TOC read
+        CHECK(fs.handles.empty());
+    }
 }
 
 // Minimal strict JSON syntax validator (no third-party JSON parser dependency).
@@ -3567,7 +3867,8 @@ int main() {
     test_program_boot_corrupt_pgim_error_propagation();
     test_program_boot_full_synthetic_execution();
     test_program_boot_scoped_httpfs_bridge();
-    test_program_boot_scoped_httpfs_bridge_concurrent_and_256k_chunks();
+    test_program_boot_scoped_httpfs_bridge_concurrent_and_4m_chunks();
+    test_scoped_httpfs_bridge_small_mailbox_cap_and_fast_boot_reads();
     test_program_boot_preserves_existing_httpfs_client();
     test_program_boot_shader_pack_loading();
     test_shader_pack_index_toc_unit();
