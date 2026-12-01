@@ -1085,6 +1085,7 @@
         Number.isFinite(rawWholeFileTotalMax) && rawWholeFileTotalMax >= 0
           ? Math.floor(rawWholeFileTotalMax)
           : Math.max(this._wholeFileMaxBytes, DEFAULT_WHOLE_FILE_TOTAL_MAX_BYTES);
+      this._explicitMaxConcurrency = options.maxConcurrency !== undefined;
       this._schedulerOptions = {
         maxConcurrency:
           options.maxConcurrency !== undefined
@@ -3680,7 +3681,116 @@
       const controller = this;
 
       class IoWorkerMailboxHost extends BaseHost {
+        constructor(sab, opts) {
+          super(sab, opts);
+          this._ioReadEntry = null;
+          this._ioReadStartMs = 0;
+          this._ioReadImmCache = null;
+          this._ioReadRangeCache = null;
+          this._ioReadCacheKey = null;
+
+          this._onOpenAsyncDone = (handle) => {
+            this._finishOpenResult(handle);
+          };
+          this._onStatAsyncDone = (sizeOrErrno) => {
+            this._finishStatResult(sizeOrErrno);
+          };
+          this._onImmReadOk = (written) => {
+            const entry = this._ioReadEntry;
+            const immCache = this._ioReadImmCache;
+            const startMs = this._ioReadStartMs;
+            this._ioReadEntry = null;
+            this._ioReadImmCache = null;
+            if (entry && entry.size === null && immCache) {
+              const learnedSize = immCache.getFileSize(entry.url);
+              if (Number.isSafeInteger(learnedSize)) {
+                entry.size = learnedSize;
+              }
+            }
+            controller._recordReadSuccess(written, Math.max(0, controller._now() - startMs));
+            this.completeResponse(written, HttpfsStatus.ResponseReady);
+            controller._endLiveRead();
+          };
+          this._onImmReadErr = (err) => {
+            this._ioReadEntry = null;
+            this._ioReadImmCache = null;
+            controller._recordReadError(err);
+            this.completeResponse(mapErrorToErrno(err, -5), HttpfsStatus.Error);
+            controller._endLiveRead();
+          };
+          this._onRangeReadOk = (written) => {
+            const entry = this._ioReadEntry;
+            const rangeCache = this._ioReadRangeCache;
+            const cacheKey = this._ioReadCacheKey;
+            const startMs = this._ioReadStartMs;
+            this._ioReadEntry = null;
+            this._ioReadRangeCache = null;
+            this._ioReadCacheKey = null;
+            const n = Number.isInteger(written) && written >= 0 ? written : 0;
+            if (entry && entry.size === null && rangeCache) {
+              const learnedSize = controller._getRangeCacheFileSize(rangeCache, cacheKey);
+              if (Number.isSafeInteger(learnedSize)) {
+                entry.size = learnedSize;
+              }
+            }
+            controller._streamingStats.rangeCacheReadIntoHits += 1;
+            controller._recordReadSuccess(n, Math.max(0, controller._now() - startMs));
+            this.completeResponse(n, HttpfsStatus.ResponseReady);
+            controller._endLiveRead();
+          };
+          this._onRangeReadErr = (err) => {
+            this._ioReadEntry = null;
+            this._ioReadRangeCache = null;
+            this._ioReadCacheKey = null;
+            controller._recordReadError(err);
+            this.completeResponse(mapErrorToErrno(err, -5), HttpfsStatus.Error);
+            controller._endLiveRead();
+          };
+        }
+
+        destroy() {
+          this._ioReadEntry = null;
+          this._ioReadImmCache = null;
+          this._ioReadRangeCache = null;
+          this._ioReadCacheKey = null;
+          return super.destroy();
+        }
+
         _decodeSabPath(pathLen) {
+          if (pathLen <= 0) {
+            return '';
+          }
+          const payload = this._payloadView;
+          // Pure-ASCII fast path: zero scratch copy, zero subarray(), zero TextDecoder overhead.
+          let allAscii = true;
+          for (let i = 0; i < pathLen; i += 1) {
+            if (payload[i] >= 0x80) {
+              allAscii = false;
+              break;
+            }
+          }
+          if (allAscii) {
+            let out = '';
+            let i = 0;
+            const limit8 = pathLen - 7;
+            for (; i < limit8; i += 8) {
+              out += String.fromCharCode(
+                payload[i],
+                payload[i + 1],
+                payload[i + 2],
+                payload[i + 3],
+                payload[i + 4],
+                payload[i + 5],
+                payload[i + 6],
+                payload[i + 7],
+              );
+            }
+            for (; i < pathLen; i += 1) {
+              out += String.fromCharCode(payload[i]);
+            }
+            return out;
+          }
+
           let scratch = this._pathDecodeScratch;
           if (!scratch || scratch.byteLength < pathLen) {
             scratch = new Uint8Array(Math.max(256, pathLen));
@@ -3688,25 +3798,21 @@
           }
           if (pathLen <= 64) {
             for (let i = 0; i < pathLen; i += 1) {
-              scratch[i] = this._payloadView[i];
+              scratch[i] = payload[i];
             }
           } else {
-            scratch.set(this._payloadView.subarray(0, pathLen), 0);
+            scratch.set(payload.subarray(0, pathLen), 0);
           }
-          return utf8Decoder.decode(scratch.subarray(0, pathLen));
+          return utf8Decoder.decode(
+            pathLen === scratch.byteLength ? scratch : scratch.subarray(0, pathLen),
+          );
         }
 
-        _handleOpen(lengthBig, cap) {
-          if (lengthBig === 0n || lengthBig > BigInt(cap)) {
-            this.completeResponse(-22n, HttpfsStatus.Error);
-            return;
-          }
-
-          const pathLen = Number(lengthBig);
+        _handleOpenValidated(pathLen) {
           const rawPath = this._decodeSabPath(pathLen);
-          const openFlags = this._headerView.getBigUint64(mailboxMod.HttpfsOffsets.OFFSET, true);
-          const writeFlag = (openFlags & HTTPFS_OPEN_FLAG_WRITE) !== 0n;
-          const appendFlag = (openFlags & HTTPFS_OPEN_FLAG_APPEND) !== 0n;
+          const openFlagsLo = this._headerView.getUint32(mailboxMod.HttpfsOffsets.OFFSET, true);
+          const writeFlag = (openFlagsLo & 1) !== 0;
+          const appendFlag = (openFlagsLo & 2) !== 0;
 
           const pending = controller.openHandle(rawPath, {
             probeOnOpen,
@@ -3714,45 +3820,30 @@
             append: appendFlag,
           });
           if (pending && typeof pending.then === 'function') {
-            return pending.then((handle) => {
-              this._finishOpenResult(handle);
-            });
+            return pending.then(this._onOpenAsyncDone);
           }
           this._finishOpenResult(pending);
         }
 
-        _handleStat(lengthBig, cap) {
-          if (lengthBig === 0n || lengthBig > BigInt(cap)) {
-            this.completeResponse(-22n, HttpfsStatus.Error);
-            return;
-          }
-          const pathLen = Number(lengthBig);
+        _handleStatValidated(pathLen) {
           const rawPath = this._decodeSabPath(pathLen);
 
           const pending = controller.statHandle(rawPath);
           if (pending && typeof pending.then === 'function') {
-            return pending.then((sizeOrErrno) => {
-              this._finishStatResult(sizeOrErrno);
-            });
+            return pending.then(this._onStatAsyncDone);
           }
           this._finishStatResult(pending);
         }
 
-        _handleRead(handle, offsetBig, lengthBig, cap) {
+        _handleReadValidated(handle, offset, reqLen) {
           // If host-side read-ahead was explicitly opted in, preserve base class path verbatim.
           if (this._shared && this._shared.readAhead && this._shared.readAhead.enabled) {
-            return super._handleRead(handle, offsetBig, lengthBig, cap);
+            return super._handleReadValidated(handle, offset, reqLen);
           }
-          if (offsetBig > BigInt(Number.MAX_SAFE_INTEGER)) {
-            this.completeResponse(-22n, HttpfsStatus.Error);
-            return;
-          }
-          const offset = Number(offsetBig);
-          const reqLen = lengthBig > BigInt(cap) ? cap : Number(lengthBig);
           const entry = controller._handles.get(handle);
           if (!entry || entry.kind === 'dump_write') {
             controller._streamingStats.errorCount += 1;
-            this.completeResponse(-9n, HttpfsStatus.Error);
+            this.completeResponse(-9, HttpfsStatus.Error);
             return;
           }
           if (typeof this._getOrCreateHandleRecord === 'function') {
@@ -3764,7 +3855,7 @@
           }
           if (reqLen === 0) {
             controller._recordReadSuccess(0, 0);
-            this.completeResponse(0n, HttpfsStatus.ResponseReady);
+            this.completeResponse(0, HttpfsStatus.ResponseReady);
             return;
           }
 
@@ -3779,12 +3870,20 @@
               const end = Math.min(buf.byteLength, offset + reqLen);
               copied = end - offset;
               if (copied > 0) {
-                this._payloadView.set(buf.subarray(offset, end), 0);
+                if (offset === 0 && end === buf.byteLength) {
+                  this._payloadView.set(buf, 0);
+                } else if (copied <= 64) {
+                  for (let j = 0; j < copied; j += 1) {
+                    this._payloadView[j] = buf[offset + j];
+                  }
+                } else {
+                  this._payloadView.set(buf.subarray(offset, end), 0);
+                }
               }
             }
             controller._wholeFileStats.bytesServedFromCache += copied;
             controller._recordReadSuccess(copied, Math.max(0, controller._now() - startMs));
-            this.completeResponse(BigInt(copied), HttpfsStatus.ResponseReady);
+            this.completeResponse(copied, HttpfsStatus.ResponseReady);
             return;
           }
 
@@ -3807,7 +3906,7 @@
                   }
                 }
                 controller._recordReadSuccess(syncWritten, Math.max(0, controller._now() - startMs));
-                this.completeResponse(BigInt(syncWritten), HttpfsStatus.ResponseReady);
+                this.completeResponse(syncWritten, HttpfsStatus.ResponseReady);
                 return;
               }
             }
@@ -3819,28 +3918,14 @@
               immReadPromise = ensuredImm.readInto(entry.url, offset, reqLen, this._payloadView, 0);
             } catch (err) {
               controller._recordReadError(err);
-              this.completeResponse(BigInt(mapErrorToErrno(err, -5)), HttpfsStatus.Error);
+              this.completeResponse(mapErrorToErrno(err, -5), HttpfsStatus.Error);
               controller._endLiveRead();
               return;
             }
-            return immReadPromise.then(
-              (written) => {
-                if (entry.size === null) {
-                  const learnedSize = ensuredImm.getFileSize(entry.url);
-                  if (Number.isSafeInteger(learnedSize)) {
-                    entry.size = learnedSize;
-                  }
-                }
-                controller._recordReadSuccess(written, Math.max(0, controller._now() - startMs));
-                this.completeResponse(BigInt(written), HttpfsStatus.ResponseReady);
-                controller._endLiveRead();
-              },
-              (err) => {
-                controller._recordReadError(err);
-                this.completeResponse(BigInt(mapErrorToErrno(err, -5)), HttpfsStatus.Error);
-                controller._endLiveRead();
-              },
-            );
+            this._ioReadEntry = entry;
+            this._ioReadStartMs = startMs;
+            this._ioReadImmCache = ensuredImm;
+            return immReadPromise.then(this._onImmReadOk, this._onImmReadErr);
           }
 
           // Direct zero-copy write into SAB payload view for RangeCache-backed handles
@@ -3861,7 +3946,7 @@
                 );
               } catch (err) {
                 controller._recordReadError(err);
-                this.completeResponse(BigInt(mapErrorToErrno(err, -5)), HttpfsStatus.Error);
+                this.completeResponse(mapErrorToErrno(err, -5), HttpfsStatus.Error);
                 return;
               }
               if (syncWritten >= 0) {
@@ -3873,19 +3958,20 @@
                 }
                 controller._streamingStats.rangeCacheSyncZeroCopyHits += 1;
                 controller._recordReadSuccess(syncWritten, Math.max(0, controller._now() - startMs));
-                this.completeResponse(BigInt(syncWritten), HttpfsStatus.ResponseReady);
+                this.completeResponse(syncWritten, HttpfsStatus.ResponseReady);
                 return;
               }
             }
 
-            if (!controller._isSchedulerContended()) {
+            const contended = controller._isSchedulerContended();
+            if (!contended || (controller.scheduler && typeof controller.scheduler.scheduleReadInto === 'function')) {
               let ensuredCache = rangeCache;
               if (!ensuredCache) {
                 try {
                   ensuredCache = controller.ensureRangeCache();
                 } catch (err) {
                   controller._recordReadError(err);
-                  this.completeResponse(BigInt(mapErrorToErrno(err, -19)), HttpfsStatus.Error);
+                  this.completeResponse(mapErrorToErrno(err, -19), HttpfsStatus.Error);
                   return;
                 }
               }
@@ -3893,91 +3979,104 @@
                 controller._beginLiveRead();
                 let readIntoPromise;
                 try {
-                  readIntoPromise = ensuredCache.readInto(
-                    cacheKey,
-                    offset,
-                    reqLen,
-                    this._payloadView,
-                    0,
-                  );
+                  readIntoPromise = contended
+                    ? controller.scheduler.scheduleReadInto(
+                        cacheKey,
+                        offset,
+                        reqLen,
+                        this._payloadView,
+                        0,
+                        { priority: IO_PRIORITY.CRITICAL },
+                      )
+                    : ensuredCache.readInto(cacheKey, offset, reqLen, this._payloadView, 0);
                 } catch (err) {
                   controller._recordReadError(err);
-                  this.completeResponse(BigInt(mapErrorToErrno(err, -5)), HttpfsStatus.Error);
+                  this.completeResponse(mapErrorToErrno(err, -5), HttpfsStatus.Error);
                   controller._endLiveRead();
                   return;
                 }
-                return Promise.resolve(readIntoPromise).then(
-                  (written) => {
-                    const n = Number.isInteger(written) && written >= 0 ? written : 0;
-                    if (entry.size === null) {
-                      const learnedSize = controller._getRangeCacheFileSize(ensuredCache, cacheKey);
-                      if (Number.isSafeInteger(learnedSize)) {
-                        entry.size = learnedSize;
-                      }
-                    }
-                    controller._streamingStats.rangeCacheReadIntoHits += 1;
-                    controller._recordReadSuccess(n, Math.max(0, controller._now() - startMs));
-                    this.completeResponse(BigInt(n), HttpfsStatus.ResponseReady);
-                    controller._endLiveRead();
-                  },
-                  (err) => {
-                    controller._recordReadError(err);
-                    this.completeResponse(BigInt(mapErrorToErrno(err, -5)), HttpfsStatus.Error);
-                    controller._endLiveRead();
-                  },
-                );
+                this._ioReadEntry = entry;
+                this._ioReadStartMs = startMs;
+                this._ioReadRangeCache = ensuredCache;
+                this._ioReadCacheKey = cacheKey;
+                return Promise.resolve(readIntoPromise).then(this._onRangeReadOk, this._onRangeReadErr);
               }
             }
           }
 
-          return super._handleRead(handle, offsetBig, lengthBig, cap);
+          return super._handleReadValidated(handle, offset, reqLen);
         }
 
         _dispatchOnce() {
+          if (this._inFlight) {
+            return false;
+          }
           const status = Atomics.load(this._statusView, 0);
           if (status !== HttpfsStatus.RequestReady) {
             return false;
           }
           const op = this._headerView.getUint32(mailboxMod.HttpfsOffsets.OP, true);
           if (op === HTTPFS_OP_WRITE) {
+            this._inFlight = true;
+            this._slotActive = true;
             this._stats.requests += 1;
             if (typeof this._slotRequests === 'number') {
               this._slotRequests += 1;
             }
+            this._stats.activePendingSlots += 1;
+            if (this._stats.activePendingSlots > this._stats.peakPendingSlots) {
+              this._stats.peakPendingSlots = this._stats.activePendingSlots;
+            }
+            this._stats.activeLanes += 1;
+            if (this._stats.activeLanes > this._stats.peakActiveLanes) {
+              this._stats.peakActiveLanes = this._stats.activeLanes;
+            }
+            this._reqStartMs = this._now();
+            this._reqHandleRec = null;
+            this._hasPendingFinalize = true;
+
             const handle = this._headerView.getInt32(mailboxMod.HttpfsOffsets.HANDLE, true);
-            const offsetBig = this._headerView.getBigUint64(mailboxMod.HttpfsOffsets.OFFSET, true);
-            const lengthBig = this._headerView.getBigUint64(mailboxMod.HttpfsOffsets.LENGTH, true);
+            const offsetLo = this._headerView.getUint32(mailboxMod.HttpfsOffsets.OFFSET, true);
+            const lengthLo = this._headerView.getUint32(mailboxMod.HttpfsOffsets.LENGTH, true);
+            const lengthHi = this._headerView.getUint32(mailboxMod.HttpfsOffsets.LENGTH + 4, true);
             const cap = this.payloadCapacity;
-            if (lengthBig > BigInt(cap)) {
+            if (lengthHi !== 0 || lengthLo > cap) {
               controller._dumpWriteStats.dumpWriteErrors += 1;
-              this.completeResponse(-22n, HttpfsStatus.Error);
+              this.completeResponse(-22, HttpfsStatus.Error);
               this._stats.syncFastPathHits += 1;
               if (typeof this._slotSyncFastPathHits === 'number') {
                 this._slotSyncFastPathHits += 1;
               }
               return true;
             }
-            const writeLen = Number(lengthBig);
+            const writeLen = lengthLo;
             const copy = new Uint8Array(writeLen);
             if (writeLen > 0) {
-              copy.set(this._payloadView.subarray(0, writeLen));
+              copy.set(
+                writeLen === this._payloadView.byteLength
+                  ? this._payloadView
+                  : this._payloadView.subarray(0, writeLen),
+              );
             }
-            const appendFlag = (offsetBig & HTTPFS_OPEN_FLAG_APPEND) !== 0n;
+            const appendFlag = (offsetLo & 2) !== 0;
             this._stats.asyncPathHits += 1;
             if (typeof this._slotAsyncPathHits === 'number') {
               this._slotAsyncPathHits += 1;
             }
-            return controller.writeHandle(handle, copy, { append: appendFlag }).then(
+            const tracked = controller.writeHandle(handle, copy, { append: appendFlag }).then(
               (res) => {
-                const written = res && typeof res.bytesWritten === 'number' ? res.bytesWritten : writeLen;
-                this.completeResponse(BigInt(written), HttpfsStatus.ResponseReady);
+                const written =
+                  res && typeof res.bytesWritten === 'number' ? res.bytesWritten : writeLen;
+                this.completeResponse(written, HttpfsStatus.ResponseReady);
                 return true;
               },
               (err) => {
-                this.completeResponse(BigInt(mapErrorToErrno(err, -5)), HttpfsStatus.Error);
+                this.completeResponse(mapErrorToErrno(err, -5), HttpfsStatus.Error);
                 return true;
               },
             );
+            this._inFlightPromise = tracked;
+            return tracked;
           }
           return super._dispatchOnce();
         }
@@ -4035,19 +4134,45 @@
 
       class IoWorkerMailboxPoolHost extends PoolHost {
         constructor(slotBuffers, poolOptions) {
-          super(slotBuffers, poolOptions);
-          this._slots = slotBuffers.map(
-            (slotSab) =>
-              new IoWorkerMailboxHost(
-                slotSab,
-                Object.assign({}, poolOptions, { _sharedState: this._shared }),
-              ),
-          );
+          super(slotBuffers, Object.assign({}, poolOptions, { _slotHostCtor: IoWorkerMailboxHost }));
+          // Fallback for custom PoolHost mocks that ignore `_slotHostCtor`.
+          if (!Array.isArray(this._slots) || !(this._slots[0] instanceof IoWorkerMailboxHost)) {
+            this._slots = slotBuffers.map(
+              (slotSab, idx) =>
+                new IoWorkerMailboxHost(
+                  slotSab,
+                  Object.assign({}, poolOptions, {
+                    _sharedState: this._shared,
+                    _laneIndex: idx,
+                    _pool: this,
+                  }),
+                ),
+            );
+          }
         }
       }
 
       this._mailboxHost = new IoWorkerMailboxPoolHost(sabs, hostOptions);
       this._mailboxLanes = sabs.length;
+
+      // Scale default scheduler concurrency to match an attached multi-lane pool (e.g. 8 lanes)
+      // unless caller explicitly configured `maxConcurrency` or a `perfProfile`.
+      if (!this._explicitMaxConcurrency && !this._perfProfile && sabs.length > 6) {
+        const targetConcurrency = Math.min(sabs.length, 16);
+        if (
+          this._schedulerOptions.maxConcurrency === undefined ||
+          this._schedulerOptions.maxConcurrency < targetConcurrency
+        ) {
+          this._schedulerOptions.maxConcurrency = targetConcurrency;
+        }
+        if (
+          this.scheduler &&
+          typeof this.scheduler.maxConcurrency === 'number' &&
+          this.scheduler.maxConcurrency < targetConcurrency
+        ) {
+          this.scheduler.maxConcurrency = targetConcurrency;
+        }
+      }
 
       this._mailboxHost.start().catch((err) => {
         if (this.postMessage) {
@@ -4492,6 +4617,9 @@
         opts.perfProfile !== undefined && opts.perfProfile !== null
           ? coerceIoPerfProfile(opts.perfProfile, this._perfProfileModule)
           : null;
+      if (opts.maxConcurrency !== undefined) {
+        this._explicitMaxConcurrency = true;
+      }
       if (initPerfProfile) {
         this._perfProfile = initPerfProfile;
         this._perfProfileName = initPerfProfile.name || null;

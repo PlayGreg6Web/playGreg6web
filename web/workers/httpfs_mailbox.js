@@ -5,7 +5,8 @@
 (function initPlayGta6HttpfsMailbox() {
 const HTTPFS_MAILBOX_VERSION = 1;
 const HTTPFS_HEADER_BYTES = 40;
-const HTTPFS_PAYLOAD_BYTES = 64 * 1024; // 64 KiB fixed transfer buffer
+const HTTPFS_PAYLOAD_BYTES = 64 * 1024; // 64 KiB default fixed transfer buffer
+const HTTPFS_MAX_PAYLOAD_BYTES = 16 * 1024 * 1024; // 16 MiB bounded upper cap for large multi-MiB SAB lanes
 const HTTPFS_MAILBOX_BYTES = HTTPFS_HEADER_BYTES + HTTPFS_PAYLOAD_BYTES;
 
 // Mailbox state machine transitions for Atomics.wait / Atomics.notify:
@@ -1104,6 +1105,50 @@ class HttpfsLruChunkCache {
     return merged;
   }
 
+  async _fetchExactRangeInto(url, start, length, dst, dstOffset) {
+    if (length <= 0) {
+      return 0;
+    }
+    const knownTotal = this.getKnownSize(url);
+    if (knownTotal !== null && start >= knownTotal) {
+      return 0;
+    }
+    const targetLen =
+      knownTotal !== null ? Math.min(length, knownTotal - start) : length;
+    if (targetLen <= 0) {
+      return 0;
+    }
+
+    let collected = 0;
+    while (collected < targetLen) {
+      const curStart = start + collected;
+      const curKnown = this.getKnownSize(url);
+      if (curKnown !== null && curStart >= curKnown) {
+        break;
+      }
+      const remaining =
+        curKnown !== null
+          ? Math.min(targetLen - collected, curKnown - curStart)
+          : targetLen - collected;
+      if (remaining <= 0) {
+        break;
+      }
+      const curEnd = curStart + remaining - 1;
+      const resp = await this._fetchRawRange(url, curStart, curEnd);
+      if (resp.bytes.byteLength > 0) {
+        const copyLen = Math.min(resp.bytes.byteLength, remaining);
+        if (copyLen > 0) {
+          copyBytesInto(resp.bytes, 0, dst, dstOffset + collected, copyLen);
+          collected += copyLen;
+        }
+      }
+      if (resp.eof || resp.bytes.byteLength === 0) {
+        break;
+      }
+    }
+    return collected;
+  }
+
   async _fetchChunkNetwork(url, chunkIndex) {
     const chunkStart = chunkIndex * this._chunkSize;
     const chunkBytes = await this._fetchExactRange(url, chunkStart, this._chunkSize);
@@ -1585,12 +1630,7 @@ class HttpfsLruChunkCache {
 
     if (this._cacheMaxBytes <= 0 || !this.isCacheableUrl(url)) {
       this._stats.cacheMisses += 1;
-      const direct = await this._fetchExactRange(url, off, len);
-      const copyLen = Math.min(direct.byteLength, len);
-      if (copyLen > 0) {
-        copyBytesInto(direct, 0, dst, dstOffset, copyLen);
-      }
-      return copyLen;
+      return this._fetchExactRangeInto(url, off, len, dst, dstOffset);
     }
 
     const effectiveEndBefore =
@@ -2010,7 +2050,7 @@ function toSafeNonNegNumber(value, label) {
 function initHttpfsMailbox(sab, payloadCapacity) {
   assertValidMailboxBuffer(sab);
   const available = sab.byteLength - HTTPFS_HEADER_BYTES;
-  const maxCap = Math.min(available, HTTPFS_PAYLOAD_BYTES);
+  const maxCap = Math.min(available, HTTPFS_MAX_PAYLOAD_BYTES);
   const requested =
     payloadCapacity === undefined || payloadCapacity === null || payloadCapacity === 0
       ? maxCap
@@ -2041,7 +2081,7 @@ function createHttpfsMailboxBuffer(payloadCapacity = HTTPFS_PAYLOAD_BYTES) {
   const cap =
     payloadCapacity === undefined || payloadCapacity === null || payloadCapacity === 0
       ? HTTPFS_PAYLOAD_BYTES
-      : Math.min(Math.floor(payloadCapacity), HTTPFS_PAYLOAD_BYTES);
+      : Math.min(Math.floor(payloadCapacity), HTTPFS_MAX_PAYLOAD_BYTES);
   if (!Number.isInteger(cap) || cap <= 0) {
     throw new RangeError(`Invalid payloadCapacity: ${payloadCapacity}`);
   }
@@ -2051,7 +2091,7 @@ function createHttpfsMailboxBuffer(payloadCapacity = HTTPFS_PAYLOAD_BYTES) {
 
 function effectivePayloadCapacity(headerView, payloadByteLength) {
   const configured = headerView.getUint32(HttpfsOffsets.PAYLOAD_CAPACITY, true);
-  const limit = Math.min(payloadByteLength, HTTPFS_PAYLOAD_BYTES);
+  const limit = Math.min(payloadByteLength, HTTPFS_MAX_PAYLOAD_BYTES);
   if (configured === 0) {
     return limit;
   }
@@ -2242,6 +2282,8 @@ class HttpfsMailboxHost {
     };
     this._pathDecodeScratch = null;
     this._inFlight = false;
+    this._inFlightPromise = null;
+    this._pool = options._pool || null;
     this._slotActive = false;
     this._hasPendingFinalize = false;
     this._reqStartMs = 0;
@@ -2254,6 +2296,8 @@ class HttpfsMailboxHost {
     this._loopPromise = null;
     this._pollTimer = null;
     this._pollResolve = null;
+    this._macroChannel = null;
+    this._macroResolve = null;
 
     // Pre-bound async continuations to eliminate per-request closure allocations.
     this._onAsyncDone = () => {
@@ -2520,6 +2564,7 @@ class HttpfsMailboxHost {
     }
     this._hasPendingFinalize = false;
     this._inFlight = false;
+    this._inFlightPromise = null;
     this._pendingReadRec = null;
     if (this._slotActive) {
       this._slotActive = false;
@@ -3537,12 +3582,14 @@ class HttpfsMailboxHost {
     if (isThenable(pending)) {
       this._stats.asyncPathHits += 1;
       this._slotAsyncPathHits += 1;
-      return pending.then(
+      const tracked = pending.then(
         this._onAsyncDone,
         op === HttpfsOp.Open || op === HttpfsOp.Stat
           ? this._onAsyncErrOpenStat
           : this._onAsyncErrReadClose,
       );
+      this._inFlightPromise = tracked;
+      return tracked;
     }
 
     this._finalizeTiming();
@@ -3556,8 +3603,56 @@ class HttpfsMailboxHost {
     return isThenable(dispatched) ? dispatched : Promise.resolve(dispatched);
   }
 
+  _closeMacroChannel() {
+    if (this._macroResolve) {
+      const fn = this._macroResolve;
+      this._macroResolve = null;
+      fn();
+    }
+    if (this._macroChannel) {
+      try {
+        this._macroChannel.port1.onmessage = null;
+        this._macroChannel.port1.close();
+        this._macroChannel.port2.close();
+      } catch {
+        // Ignore port teardown errors in mocked environments.
+      }
+      this._macroChannel = null;
+    }
+  }
+
+  _yieldMacrotask() {
+    if (typeof setImmediate === 'function') {
+      return new Promise((resolve) => {
+        setImmediate(resolve);
+      });
+    }
+    if (typeof MessageChannel === 'function') {
+      if (!this._macroChannel) {
+        try {
+          const ch = new MessageChannel();
+          ch.port1.onmessage = () => {
+            const fn = this._macroResolve;
+            this._macroResolve = null;
+            if (fn) {
+              fn();
+            }
+          };
+          this._macroChannel = ch;
+        } catch {
+          return Promise.resolve();
+        }
+      }
+      return new Promise((resolve) => {
+        this._macroResolve = resolve;
+        this._macroChannel.port2.postMessage(0);
+      });
+    }
+    return Promise.resolve();
+  }
+
   _waitForChange(expectedStatus) {
-    if (!this._forcePoll && typeof Atomics.waitAsync === 'function') {
+    if (this._isShared && !this._forcePoll && typeof Atomics.waitAsync === 'function') {
       return Atomics.waitAsync(this._statusView, 0, expectedStatus).value;
     }
     return new Promise((resolve) => {
@@ -3581,8 +3676,10 @@ class HttpfsMailboxHost {
     this._running = true;
     const loop = (async () => {
       let syncBurst = 0;
+      let syncStreak = 0;
       const isPool = this._shared.slotCount > 1;
       const syncBurstLimit = isPool ? 16 : 128;
+      const syncMacroLimit = isPool ? 64 : 256;
       const syncSpinLimit = isPool
         ? HTTPFS_HOST_SYNC_SPIN_POOL_ITERS
         : HTTPFS_HOST_SYNC_SPIN_SINGLE_ITERS;
@@ -3593,13 +3690,31 @@ class HttpfsMailboxHost {
             break;
           }
           if (status === HttpfsStatus.RequestReady) {
+            if (this._inFlight && this._inFlightPromise) {
+              syncBurst = 0;
+              syncStreak = 0;
+              await this._inFlightPromise;
+              continue;
+            }
             const dispatched = this._dispatchOnce();
             if (isThenable(dispatched)) {
               syncBurst = 0;
+              syncStreak = 0;
+              if (this._pool) {
+                this._pool._dispatchReadySiblings(this._laneIndex);
+              }
               await dispatched;
             } else {
               syncBurst += 1;
-              if (syncBurst >= syncBurstLimit) {
+              syncStreak += 1;
+              if (this._pool) {
+                this._pool._dispatchReadySiblings(this._laneIndex);
+              }
+              if (syncStreak >= syncMacroLimit) {
+                syncBurst = 0;
+                syncStreak = 0;
+                await this._yieldMacrotask();
+              } else if (syncBurst >= syncBurstLimit) {
                 syncBurst = 0;
                 await Promise.resolve();
               } else if (this._running) {
@@ -3618,13 +3733,22 @@ class HttpfsMailboxHost {
             }
             continue;
           }
+          if (this._pool) {
+            this._pool._dispatchReadySiblings(this._laneIndex);
+          }
           const waitResult = this._waitForChange(status);
           if (isThenable(waitResult)) {
             syncBurst = 0;
+            syncStreak = 0;
             await waitResult;
           } else {
             syncBurst += 1;
-            if (syncBurst >= syncBurstLimit) {
+            syncStreak += 1;
+            if (syncStreak >= syncMacroLimit) {
+              syncBurst = 0;
+              syncStreak = 0;
+              await this._yieldMacrotask();
+            } else if (syncBurst >= syncBurstLimit) {
               syncBurst = 0;
               await Promise.resolve();
             }
@@ -3632,6 +3756,7 @@ class HttpfsMailboxHost {
         }
       } finally {
         this._running = false;
+        this._closeMacroChannel();
         if (this._loopPromise === loop) {
           this._loopPromise = null;
         }
@@ -3659,6 +3784,7 @@ class HttpfsMailboxHost {
       this._pollResolve = null;
       fn('stopped');
     }
+    this._closeMacroChannel();
     this.shutdown();
     const pending = this._loopPromise;
     this._pathDecodeScratch = null;
@@ -3672,6 +3798,7 @@ class HttpfsMailboxHost {
     this._pendingReadRec = null;
     this._pathDecodeScratch = null;
     this._inFlight = false;
+    this._inFlightPromise = null;
     this._slotActive = false;
     this._hasPendingFinalize = false;
     if (this._ownsShared && this._shared) {
@@ -4585,12 +4712,15 @@ class HttpfsMailboxPoolHost {
       );
     }
     this._shared = createSharedMailboxHostState(options, true, slotBuffers.length);
+    const SlotCtor =
+      typeof options._slotHostCtor === 'function' ? options._slotHostCtor : HttpfsMailboxHost;
     this._slots = slotBuffers.map(
       (sab, index) =>
-        new HttpfsMailboxHost(sab, {
+        new SlotCtor(sab, {
           ...options,
           _sharedState: this._shared,
           _laneIndex: index,
+          _pool: this,
         }),
     );
     // Pre-allocated scratch buffers for zero-allocation round-robin slot polling.
@@ -4616,8 +4746,48 @@ class HttpfsMailboxPoolHost {
           slot._laneReadOptions = { laneIndex: i };
         }
       }
+      if (slot._pool !== this) {
+        slot._pool = this;
+      }
     }
     this._syncedSlotsRef = slots;
+  }
+
+  /**
+   * Zero-allocation round-robin scan across sibling lanes to immediately dispatch any
+   * non-in-flight `RequestReady` lane without waiting for its `Atomics.waitAsync` macrotask.
+   */
+  _dispatchReadySiblings(excludeIdx) {
+    const slots = this._slots;
+    const count = slots.length;
+    if (count <= 1) {
+      return 0;
+    }
+    const start = this._pollCursor % count;
+    let dispatchedCount = 0;
+    let lastDispatched = -1;
+    for (let offset = 0; offset < count; offset += 1) {
+      const idx = (start + offset) % count;
+      if (idx === excludeIdx) {
+        continue;
+      }
+      const slot = slots[idx];
+      if (slot._inFlight) {
+        continue;
+      }
+      if (Atomics.load(slot._statusView, 0) !== HttpfsStatus.RequestReady) {
+        continue;
+      }
+      const dispatched = slot._dispatchOnce();
+      if (dispatched !== false) {
+        dispatchedCount += 1;
+        lastDispatched = idx;
+      }
+    }
+    if (lastDispatched >= 0) {
+      this._pollCursor = (lastDispatched + 1) % count;
+    }
+    return dispatchedCount;
   }
 
   get slotCount() {
@@ -5106,6 +5276,7 @@ const exportedApi = {
   HTTPFS_MAILBOX_VERSION,
   HTTPFS_HEADER_BYTES,
   HTTPFS_PAYLOAD_BYTES,
+  HTTPFS_MAX_PAYLOAD_BYTES,
   HTTPFS_MAILBOX_BYTES,
   HTTPFS_DIRECTSTORAGE_CHUNK_BYTES,
   HTTPFS_READAHEAD_BASE_BYTES,

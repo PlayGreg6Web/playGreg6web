@@ -923,6 +923,174 @@
       });
     }
 
+    /**
+     * Priority-scheduled zero-copy read directly into caller-provided `dst` at `dstOffset`.
+     * Uses `rangeCache.readInto()` when available (eliminating intermediate Uint8Array copies),
+     * deduplicates onto matching in-flight `scheduleRead` tasks, and enforces full priority
+     * ordering, concurrency caps, retries, and AbortSignal cancellation.
+     */
+    scheduleReadInto(path, offset, length, dst, dstOffset = 0, options = {}) {
+      const opts = options && typeof options === 'object' ? options : null;
+      const hasExplicitPriority = opts !== null && opts.priority !== undefined;
+      const signal = opts !== null && opts.signal ? opts.signal : null;
+
+      if (hasExplicitPriority && !isValidPriority(opts.priority)) {
+        this._stats.failed += 1;
+        return Promise.reject(new RangeError(`Invalid IO priority: ${opts.priority}`));
+      }
+
+      let pathInfo;
+      let priority;
+      try {
+        pathInfo = this._getPathInfo(path);
+        priority = hasExplicitPriority
+          ? opts.priority
+          : opts !== null && opts.prefetch === true
+            ? IO_PRIORITY.PREFETCH
+            : pathInfo.defaultPriority;
+        validateOffsetLength(offset, length);
+        if (!(dst instanceof Uint8Array)) {
+          throw new TypeError('IoPriorityScheduler.scheduleReadInto requires a Uint8Array dst');
+        }
+        if (!Number.isInteger(dstOffset) || dstOffset < 0 || dstOffset > dst.byteLength) {
+          throw new RangeError(`Invalid dstOffset: ${dstOffset}`);
+        }
+      } catch (err) {
+        if (priority === undefined) {
+          priority = hasExplicitPriority
+            ? opts.priority
+            : opts !== null && opts.prefetch === true
+              ? IO_PRIORITY.PREFETCH
+              : classifyIoPriority(path);
+        }
+        this._stats.failed += 1;
+        this._byPriority[priority].failed += 1;
+        return Promise.reject(err);
+      }
+
+      if (signal && signal.aborted) {
+        this._stats.cancelled += 1;
+        this._byPriority[priority].cancelled += 1;
+        return Promise.reject(createAbortError(signal.reason));
+      }
+
+      const effectiveLen = Math.min(length, dst.byteLength - dstOffset);
+      if (effectiveLen === 0) {
+        this._byPriority[priority].scheduled += 1;
+        this._stats.completed += 1;
+        this._byPriority[priority].completed += 1;
+        return Promise.resolve(0);
+      }
+
+      this._byPriority[priority].scheduled += 1;
+      if (priority <= IO_PRIORITY.HIGH) {
+        this._stats.highPriorityCount += 1;
+      }
+      if (pathInfo.telemetryKind === 1) {
+        this._stats.binkVideoReads += 1;
+      } else if (pathInfo.telemetryKind === 2) {
+        this._stats.shaderPackReads += 1;
+      } else if (pathInfo.telemetryKind === 3) {
+        this._stats.uiFontReads += 1;
+      }
+      if (pathInfo.isWorldStreaming) {
+        this._stats.worldAssetReads += 1;
+      }
+
+      if (this.dedupeInFlight) {
+        const key = `${pathInfo.stripped}\0${offset}\0${effectiveLen}`;
+        const existingTask = this._activeByKey.get(key);
+        if (existingTask && existingTask.state !== 'settled' && !existingTask.allWaitersCancelled) {
+          this._stats.deduped += 1;
+          this._byPriority[priority].deduped += 1;
+
+          return new Promise((resolve, reject) => {
+            const waiter = {
+              priority,
+              signal,
+              resolve: (bytes) => {
+                if (bytes instanceof Uint8Array) {
+                  const copyLen = Math.min(bytes.byteLength, effectiveLen);
+                  if (copyLen > 0) {
+                    if (copyLen <= 64) {
+                      for (let i = 0; i < copyLen; i += 1) {
+                        dst[dstOffset + i] = bytes[i];
+                      }
+                    } else if (copyLen === bytes.byteLength) {
+                      dst.set(bytes, dstOffset);
+                    } else {
+                      dst.set(bytes.subarray(0, copyLen), dstOffset);
+                    }
+                  }
+                  resolve(copyLen);
+                } else {
+                  resolve(0);
+                }
+              },
+              reject,
+              settled: false,
+              deduped: true,
+              onAbort: null,
+            };
+            this._attachWaiterAbortListener(existingTask, waiter);
+            if (signal !== null) {
+              existingTask.hasSignal = true;
+            }
+            existingTask.waiters.push(waiter);
+
+            if (existingTask.state === 'queued' && priority < existingTask.priority) {
+              this._moveQueuedTask(existingTask, priority);
+            }
+            this._drain();
+          });
+        }
+      }
+
+      this._stats.enqueued += 1;
+      this._byPriority[priority].enqueued += 1;
+
+      return new Promise((resolve, reject) => {
+        const task = {
+          seq: this._nextSeq++,
+          key: null,
+          path,
+          offset,
+          length: effectiveLen,
+          dst,
+          dstOffset,
+          isReadInto: true,
+          priority,
+          enqueuedAtMs: this._now(),
+          state: 'queued',
+          waiters: [],
+          hasSignal: signal !== null,
+          allWaitersCancelled: false,
+          cancelError: null,
+          onAllCancelled: null,
+          _countedCapDeferral: false,
+          _prev: null,
+          _next: null,
+          _queue: null,
+        };
+
+        const waiter = {
+          priority,
+          signal,
+          resolve,
+          reject,
+          settled: false,
+          deduped: false,
+          onAbort: null,
+        };
+        this._attachWaiterAbortListener(task, waiter);
+        task.waiters.push(waiter);
+
+        this._queues[priority].push(task);
+        this._drain();
+        this._updatePeakQueueDepth();
+      });
+    }
+
     schedulePrefetchList(entries, options = {}) {
       const opts = options && typeof options === 'object' ? options : {};
       const signal = opts.signal || null;
@@ -1677,7 +1845,38 @@
 
           let readPromise;
           try {
-            readPromise = Promise.resolve(this.rangeCache.read(path, offset, length));
+            if (task.isReadInto) {
+              if (typeof this.rangeCache.readInto === 'function') {
+                readPromise = Promise.resolve(
+                  this.rangeCache.readInto(path, offset, length, task.dst, task.dstOffset)
+                );
+              } else {
+                const dst = task.dst;
+                const dstOffset = task.dstOffset;
+                readPromise = Promise.resolve(this.rangeCache.read(path, offset, length)).then(
+                  (bytes) => {
+                    if (!(bytes instanceof Uint8Array)) {
+                      return 0;
+                    }
+                    const copyLen = Math.min(bytes.byteLength, length, dst.byteLength - dstOffset);
+                    if (copyLen > 0) {
+                      if (copyLen <= 64) {
+                        for (let i = 0; i < copyLen; i += 1) {
+                          dst[dstOffset + i] = bytes[i];
+                        }
+                      } else if (copyLen === bytes.byteLength) {
+                        dst.set(bytes, dstOffset);
+                      } else {
+                        dst.set(bytes.subarray(0, copyLen), dstOffset);
+                      }
+                    }
+                    return copyLen;
+                  }
+                );
+              }
+            } else {
+              readPromise = Promise.resolve(this.rangeCache.read(path, offset, length));
+            }
           } catch (syncErr) {
             readPromise = Promise.reject(syncErr);
           }

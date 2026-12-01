@@ -2824,9 +2824,14 @@
           continue;
         }
 
-        // Cross-tier RAM reuse: if a covering 2 MiB slab is already resident in `_slabs`,
-        // satisfy this aligned chunk directly from RAM instead of issuing a duplicate HTTP fetch.
-        if (this._isSlabModeEnabled() && this._slabs.size > 0 && this.slabSize >= this.chunkSize) {
+        // Cross-tier RAM & in-flight slab reuse: if a covering slab is already resident in
+        // `_slabs` or currently in-flight in `_inFlightSlabs`, satisfy this aligned chunk from it
+        // instead of issuing a duplicate HTTP fetch across lanes.
+        if (
+          this._isSlabModeEnabled() &&
+          (this._slabs.size > 0 || this._inFlightSlabs.size > 0) &&
+          this.slabSize >= this.chunkSize
+        ) {
           const chunkStart = chunkIndex * this.chunkSize;
           const parentSlabIdx = Math.floor(chunkStart / this.slabSize);
           const parentSlabStart = parentSlabIdx * this.slabSize;
@@ -2845,6 +2850,34 @@
               flushMissingRun(i);
               const sliceEnd = Math.min(parentSlab.byteLength, relStart + this.chunkSize);
               chunkPromises[i] = Promise.resolve(parentSlab.subarray(relStart, sliceEnd));
+              continue;
+            }
+            const inFlightSlab = this._inFlightSlabs.get(parentKey);
+            if (inFlightSlab) {
+              flushMissingRun(i);
+              this._stats.inFlightCoalesced += 1;
+              const slabMeta = this._inFlightSlabMeta.get(parentKey);
+              if (slabMeta && slabMeta.isPrefetch) {
+                if (!slabMeta.prefetchHitCounted) {
+                  slabMeta.prefetchHitCounted = true;
+                  this._stats.prefetchHits += 1;
+                  this._recordPrefetchConsumed(parentKey);
+                }
+                if (slabMeta.waiter) {
+                  slabMeta.promoted = true;
+                  this._promoteSlabWaiter(slabMeta.waiter);
+                }
+              }
+              const chunkSize = this.chunkSize;
+              chunkPromises[i] = inFlightSlab.then((slabBytes) => {
+                if (!slabBytes || slabBytes.byteLength <= relStart) {
+                  return new Uint8Array(0);
+                }
+                const sliceEnd = Math.min(slabBytes.byteLength, relStart + chunkSize);
+                return relStart === 0 && sliceEnd === slabBytes.byteLength
+                  ? slabBytes
+                  : slabBytes.subarray(relStart, sliceEnd);
+              });
               continue;
             }
           }
@@ -3573,8 +3606,10 @@
             if (!meta.prefetchHitCounted) {
               meta.prefetchHitCounted = true;
               this._stats.prefetchHits += 1;
+              this._recordPrefetchConsumed(key);
             }
             if (meta.waiter) {
+              meta.promoted = true;
               this._promoteSlabWaiter(meta.waiter);
             }
           }
@@ -3934,8 +3969,73 @@
             this.chunkSize,
           ) === 'slab');
       if (useSlabForRead) {
-        const firstSlab = Math.floor(offset / this.slabSize);
-        const lastSlab = Math.floor((offset + effectiveLen - 1) / this.slabSize);
+        const slabSize = this.slabSize;
+        const firstSlab = Math.floor(offset / slabSize);
+        const lastSlab = Math.floor((offset + effectiveLen - 1) / slabSize);
+
+        // Single-slab fast path: avoid cacheFlags/slabPromises arrays, closure, and Promise.all.
+        if (firstSlab === lastSlab) {
+          const key = this._slabKey(url, firstSlab);
+          let fromMemCache = false;
+          let slab = this._touchSlab(key);
+          if (slab !== null) {
+            this._stats.slabHits += 1;
+            fromMemCache = true;
+            if (this._prefetchedSlabKeys.delete(key)) {
+              this._stats.prefetchHits += 1;
+              this._recordPrefetchConsumed(key);
+            }
+          } else {
+            const inFlight = this._inFlightSlabs.get(key);
+            if (inFlight) {
+              this._stats.inFlightCoalesced += 1;
+              const inFlightMeta = this._inFlightSlabMeta.get(key);
+              if (inFlightMeta && inFlightMeta.isPrefetch) {
+                if (!inFlightMeta.prefetchHitCounted) {
+                  inFlightMeta.prefetchHitCounted = true;
+                  this._stats.prefetchHits += 1;
+                  this._recordPrefetchConsumed(key);
+                }
+                if (inFlightMeta.waiter) {
+                  inFlightMeta.promoted = true;
+                  this._promoteSlabWaiter(inFlightMeta.waiter);
+                }
+              }
+              slab = await inFlight;
+            } else {
+              this._stats.slabMisses += 1;
+              slab = await this._fetchSlab(url, firstSlab);
+            }
+          }
+
+          let totalWritten = 0;
+          if (slab && slab.byteLength > 0) {
+            const slabStart = firstSlab * slabSize;
+            const sliceStart = offset - slabStart;
+            const sliceEnd = Math.min(slab.byteLength, sliceStart + effectiveLen);
+            if (sliceEnd > sliceStart) {
+              const len = sliceEnd - sliceStart;
+              if (sliceStart === 0 && sliceEnd === slab.byteLength) {
+                dst.set(slab, dstOffset);
+              } else if (len <= 64) {
+                for (let j = 0; j < len; j += 1) {
+                  dst[dstOffset + j] = slab[sliceStart + j];
+                }
+              } else {
+                dst.set(slab.subarray(sliceStart, sliceEnd), dstOffset);
+              }
+              totalWritten = len;
+              if (fromMemCache || this._opfsL2HitBuffers.has(slab)) {
+                this._stats.bytesServedFromCache += len;
+              }
+            }
+          }
+          if (this.prefetchAheadSlabs > 0) {
+            this._recordSequentialAccess(url, offset, effectiveLen, lastSlab);
+          }
+          return totalWritten;
+        }
+
         const cacheFlags = new Array(lastSlab - firstSlab + 1).fill(false);
         const slabs = await this._getSlabRange(url, firstSlab, lastSlab, cacheFlags);
 
@@ -3946,18 +4046,26 @@
           if (!slab || slab.byteLength === 0) {
             break;
           }
-          const slabStart = slabIndex * this.slabSize;
+          const slabStart = slabIndex * slabSize;
           const sliceStart = Math.max(0, offset - slabStart);
           const sliceEnd = Math.min(slab.byteLength, offset + effectiveLen - slabStart);
           if (sliceEnd > sliceStart) {
             const len = sliceEnd - sliceStart;
-            dst.set(slab.subarray(sliceStart, sliceEnd), dstOffset + totalWritten);
+            if (sliceStart === 0 && sliceEnd === slab.byteLength) {
+              dst.set(slab, dstOffset + totalWritten);
+            } else if (len <= 64) {
+              for (let j = 0; j < len; j += 1) {
+                dst[dstOffset + totalWritten + j] = slab[sliceStart + j];
+              }
+            } else {
+              dst.set(slab.subarray(sliceStart, sliceEnd), dstOffset + totalWritten);
+            }
             totalWritten += len;
             if (cacheFlags[i] || this._opfsL2HitBuffers.has(slab)) {
               this._stats.bytesServedFromCache += len;
             }
           }
-          if (slab.byteLength < this.slabSize) {
+          if (slab.byteLength < slabSize) {
             break;
           }
         }
@@ -3977,8 +4085,9 @@
         }
       }
 
-      const firstChunk = Math.floor(offset / this.chunkSize);
-      const lastChunk = Math.floor((offset + effectiveLen - 1) / this.chunkSize);
+      const chunkSize = this.chunkSize;
+      const firstChunk = Math.floor(offset / chunkSize);
+      const lastChunk = Math.floor((offset + effectiveLen - 1) / chunkSize);
       const chunks = await this._getChunkRange(url, firstChunk, lastChunk);
 
       let totalWritten = 0;
@@ -3988,18 +4097,26 @@
         if (!chunk || chunk.byteLength === 0) {
           break;
         }
-        const chunkStart = chunkIndex * this.chunkSize;
+        const chunkStart = chunkIndex * chunkSize;
         const sliceStart = Math.max(0, offset - chunkStart);
         const sliceEnd = Math.min(chunk.byteLength, offset + effectiveLen - chunkStart);
         if (sliceEnd > sliceStart) {
           const len = sliceEnd - sliceStart;
-          dst.set(chunk.subarray(sliceStart, sliceEnd), dstOffset + totalWritten);
+          if (sliceStart === 0 && sliceEnd === chunk.byteLength) {
+            dst.set(chunk, dstOffset + totalWritten);
+          } else if (len <= 64) {
+            for (let j = 0; j < len; j += 1) {
+              dst[dstOffset + totalWritten + j] = chunk[sliceStart + j];
+            }
+          } else {
+            dst.set(chunk.subarray(sliceStart, sliceEnd), dstOffset + totalWritten);
+          }
           totalWritten += len;
           if (this._opfsL2HitBuffers.has(chunk)) {
             this._stats.bytesServedFromCache += len;
           }
         }
-        if (chunk.byteLength < this.chunkSize) {
+        if (chunk.byteLength < chunkSize) {
           break;
         }
       }

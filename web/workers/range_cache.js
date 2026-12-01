@@ -2709,128 +2709,165 @@ class RangeCache {
       });
     }
 
-    // 2. Await in-flight joins and check OPFS for non-in-flight entries.
-    const missing = [];
-    await Promise.all(
-      unresolved.map(async (item) => {
-        if (item.existingFlight) {
-          const inflightBytes = await item.existingFlight;
-          if (inflightBytes instanceof Uint8Array && inflightBytes.byteLength === 0) {
-            results[item.pos] = inflightBytes;
-            return;
-          }
-          const verdict = this._validateCachedChunk(
-            item.key,
-            relPath,
-            item.spec.chunkIndex,
-            inflightBytes,
-            item.spec.requiredEndInChunk,
-          );
-          if (verdict === 'valid') {
-            if (item.joinedPrefetch) {
-              this._prefetchedKeys.delete(item.key);
-              this._probationPrefetched.delete(item.key);
-              this._stats.prefetchHits += 1;
+    // 2. Track existing in-flight joins concurrently so missing chunks can start HTTP Range
+    //    fetches immediately without serializing behind already in-flight sibling chunks.
+    const existingFlightJoins = [];
+    const nonInFlight = [];
+    for (let i = 0; i < unresolved.length; i += 1) {
+      const item = unresolved[i];
+      if (item.existingFlight) {
+        existingFlightJoins.push(
+          (async () => {
+            const inflightBytes = await item.existingFlight;
+            if (inflightBytes instanceof Uint8Array && inflightBytes.byteLength === 0) {
+              results[item.pos] = inflightBytes;
+              return;
             }
-            if (item.joinedReadahead) {
-              this._deleteReadaheadKeyInternal(item.key);
-              this._stats.readaheadHits += 1;
-            }
-            results[item.pos] = inflightBytes;
-            return;
-          }
-          if (verdict === 'corrupt') {
-            await this._evictCorruptEntry(item.key, relPath, item.spec.chunkIndex, true, fp);
-          } else {
-            item.suspectByteLength = inflightBytes.byteLength;
-            await this._evictCorruptEntry(item.key, relPath, item.spec.chunkIndex, false, fp);
-          }
-        }
-
-        if (item.suspectByteLength === null && (this.opfsDir || this.opfsCache)) {
-          let lookupPromise = this._inFlightOpfsLookups.get(item.key);
-          const isLeader = !lookupPromise;
-          if (isLeader) {
-            lookupPromise = this._readOpfsDetailed(relPath, item.spec.chunkIndex, fp);
-            this._inFlightOpfsLookups.set(item.key, lookupPromise);
-          }
-          let opfsResult;
-          try {
-            opfsResult = await lookupPromise;
-          } finally {
-            if (isLeader && this._inFlightOpfsLookups.get(item.key) === lookupPromise) {
-              this._inFlightOpfsLookups.delete(item.key);
-            }
-          }
-          if (opfsResult.corrupt) {
-            if (isLeader) {
-              if (!isPrefetch && opfsResult.checkedOpfs) {
-                this._stats.opfsMisses += 1;
-              }
-              await this._evictCorruptEntry(item.key, relPath, item.spec.chunkIndex, true, fp);
-            }
-          } else if (opfsResult.bytes !== null) {
             const verdict = this._validateCachedChunk(
               item.key,
               relPath,
               item.spec.chunkIndex,
-              opfsResult.bytes,
+              inflightBytes,
               item.spec.requiredEndInChunk,
             );
             if (verdict === 'valid') {
+              if (item.joinedPrefetch) {
+                this._prefetchedKeys.delete(item.key);
+                this._probationPrefetched.delete(item.key);
+                this._stats.prefetchHits += 1;
+              }
+              if (item.joinedReadahead) {
+                this._deleteReadaheadKeyInternal(item.key);
+                this._stats.readaheadHits += 1;
+              }
+              results[item.pos] = inflightBytes;
+              return;
+            }
+            if (verdict === 'corrupt') {
+              await this._evictCorruptEntry(item.key, relPath, item.spec.chunkIndex, true, fp);
+            } else {
+              item.suspectByteLength = inflightBytes.byteLength;
+              await this._evictCorruptEntry(item.key, relPath, item.spec.chunkIndex, false, fp);
+            }
+            const recovered = await this._getChunk(
+              relPath,
+              item.spec.chunkIndex,
+              item.spec.requiredEndInChunk,
+              { isPrefetch, isReadahead, fileFingerprint: options.fileFingerprint },
+            );
+            if (
+              item.suspectByteLength !== null &&
+              recovered instanceof Uint8Array &&
+              recovered.byteLength !== item.suspectByteLength
+            ) {
+              this._stats.corruptEvictions += 1;
+            }
+            results[item.pos] = recovered;
+          })(),
+        );
+      } else {
+        nonInFlight.push(item);
+      }
+    }
+
+    // 2b. Check OPFS for non-in-flight entries (skip async wrapper completely when OPFS is absent).
+    const missing = [];
+    if (nonInFlight.length > 0 && (this.opfsDir || this.opfsCache)) {
+      await Promise.all(
+        nonInFlight.map(async (item) => {
+          if (item.suspectByteLength === null) {
+            let lookupPromise = this._inFlightOpfsLookups.get(item.key);
+            const isLeader = !lookupPromise;
+            if (isLeader) {
+              lookupPromise = this._readOpfsDetailed(relPath, item.spec.chunkIndex, fp);
+              this._inFlightOpfsLookups.set(item.key, lookupPromise);
+            }
+            let opfsResult;
+            try {
+              opfsResult = await lookupPromise;
+            } finally {
+              if (isLeader && this._inFlightOpfsLookups.get(item.key) === lookupPromise) {
+                this._inFlightOpfsLookups.delete(item.key);
+              }
+            }
+            if (opfsResult.corrupt) {
               if (isLeader) {
-                const fileName =
-                  opfsResult.fileName || opfsChunkFileName(relPath, item.spec.chunkIndex, this.chunkSize, fp);
-                this._recordOpfsEntry(
-                  fileName,
-                  item.key,
-                  relPath,
-                  item.spec.chunkIndex,
-                  opfsResult.bytes.byteLength,
-                );
-                if (!isPrefetch) {
-                  this._stats.opfsHits += 1;
-                  this._stats.hits += 1;
+                if (!isPrefetch && opfsResult.checkedOpfs) {
+                  this._stats.opfsMisses += 1;
                 }
-                this._putMemory(item.key, opfsResult.bytes, fp);
-                if (isPrefetch && this._memCache.has(item.key)) {
-                  this._trackPrefetchedKey(
+                await this._evictCorruptEntry(item.key, relPath, item.spec.chunkIndex, true, fp);
+              }
+            } else if (opfsResult.bytes !== null) {
+              const verdict = this._validateCachedChunk(
+                item.key,
+                relPath,
+                item.spec.chunkIndex,
+                opfsResult.bytes,
+                item.spec.requiredEndInChunk,
+              );
+              if (verdict === 'valid') {
+                if (isLeader) {
+                  const fileName =
+                    opfsResult.fileName ||
+                    opfsChunkFileName(relPath, item.spec.chunkIndex, this.chunkSize, fp);
+                  this._recordOpfsEntry(
+                    fileName,
                     item.key,
                     relPath,
                     item.spec.chunkIndex,
-                    isReadahead,
                     opfsResult.bytes.byteLength,
                   );
+                  if (!isPrefetch) {
+                    this._stats.opfsHits += 1;
+                    this._stats.hits += 1;
+                  }
+                  this._putMemory(item.key, opfsResult.bytes, fp);
+                  if (isPrefetch && this._memCache.has(item.key)) {
+                    this._trackPrefetchedKey(
+                      item.key,
+                      relPath,
+                      item.spec.chunkIndex,
+                      isReadahead,
+                      opfsResult.bytes.byteLength,
+                    );
+                  }
+                } else if (!isPrefetch) {
+                  this._stats.hits += 1;
                 }
-              } else if (!isPrefetch) {
-                this._stats.hits += 1;
+                results[item.pos] = opfsResult.bytes;
+                return;
               }
-              results[item.pos] = opfsResult.bytes;
-              return;
-            }
-            if (isLeader) {
-              if (!isPrefetch && opfsResult.checkedOpfs) {
-                this._stats.opfsMisses += 1;
-              }
-              if (verdict === 'corrupt') {
-                await this._evictCorruptEntry(item.key, relPath, item.spec.chunkIndex, true, fp);
-              } else {
+              if (isLeader) {
+                if (!isPrefetch && opfsResult.checkedOpfs) {
+                  this._stats.opfsMisses += 1;
+                }
+                if (verdict === 'corrupt') {
+                  await this._evictCorruptEntry(item.key, relPath, item.spec.chunkIndex, true, fp);
+                } else {
+                  item.suspectByteLength = opfsResult.bytes.byteLength;
+                  await this._evictCorruptEntry(item.key, relPath, item.spec.chunkIndex, false, fp);
+                }
+              } else if (verdict !== 'corrupt') {
                 item.suspectByteLength = opfsResult.bytes.byteLength;
-                await this._evictCorruptEntry(item.key, relPath, item.spec.chunkIndex, false, fp);
               }
-            } else if (verdict !== 'corrupt') {
-              item.suspectByteLength = opfsResult.bytes.byteLength;
+            } else if (isLeader && !isPrefetch && opfsResult.checkedOpfs) {
+              this._stats.opfsMisses += 1;
             }
-          } else if (isLeader && !isPrefetch && opfsResult.checkedOpfs) {
-            this._stats.opfsMisses += 1;
           }
-        }
 
-        missing.push(item);
-      }),
-    );
+          missing.push(item);
+        }),
+      );
+    } else {
+      for (let i = 0; i < nonInFlight.length; i += 1) {
+        missing.push(nonInFlight[i]);
+      }
+    }
 
     if (missing.length === 0) {
+      if (existingFlightJoins.length > 0) {
+        await Promise.all(existingFlightJoins);
+      }
       return results;
     }
 
@@ -3028,7 +3065,7 @@ class RangeCache {
       return Promise.all(deferreds.map((d) => d.promise));
     });
 
-    await Promise.all([...lateJoins, ...runPromises]);
+    await Promise.all([...existingFlightJoins, ...lateJoins, ...runPromises]);
     return results;
   }
 
