@@ -96,6 +96,7 @@ int main(int argc, char** argv) {
     std::set<uint64_t> digest_at, dump_at;
     std::string dump_dir = ".";
     bool prewarm_only = false;
+    bool replay_threads_set = false;
     std::string dawn_cache;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -135,6 +136,7 @@ int main(int argc, char** argv) {
             opts.pipeline_replay = v;
         } else if (a == "--replay-threads" && (v = next())) {
             opts.pipeline_replay_threads = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+            replay_threads_set = true;
         } else if (a == "--trace" && (v = next())) {
             trace = v;
         } else if (a == "--pack" && (v = next())) {
@@ -176,6 +178,7 @@ int main(int argc, char** argv) {
         opts.blob_cache_root = dawn_cache.empty() ? BlobCache::default_root() : dawn_cache;
         opts.async_pipelines = true;
         opts.pipeline_replay_only = true;
+        if (!replay_threads_set) opts.pipeline_replay_threads = 6;
         NativeExecutor::CreateStatus status;
         std::string error;
         auto exec = NativeExecutor::create(opts, &status, &error);

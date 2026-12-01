@@ -106,11 +106,12 @@ struct ExecutorOptions {
     bool async_pipelines = false;
     // Pipeline descriptor replay (pipeline_replay_model.h): the async pipelines the title creates are recorded
     // into a file keyed by the shader pack's identity, and the next boot with the same pack recreates them on
-    // `pipeline_replay_threads` background threads as soon as the pack is loaded (0 = record only). "" = the
+    // `pipeline_replay_threads` background threads as soon as the pack is loaded (default 0 = record only: replaying at boot
+    // is no clear win, `pg6_native_exec --prewarm-only` warms the Dawn cache offline instead). "" = the
     // default file <blob_cache_root>/<blob_cache_title>/pipeline-replay-<pack id>.pg6r (off without a blob
     // cache), "off" = disabled, else that file. `pipeline_replay_only`: replay without recording (prewarm-only).
     std::string pipeline_replay;
-    uint32_t pipeline_replay_threads = 6;
+    uint32_t pipeline_replay_threads = 0;
     bool pipeline_replay_only = false;
     // Per-frame wait budget for a still-compiling async pipeline (pipe_budget_model.h): past it the draw
     // is skipped (drop table reason pipeline_pending) and the pipeline is used once ready. ns;

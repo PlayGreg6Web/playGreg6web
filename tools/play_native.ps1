@@ -44,6 +44,7 @@ param(
     [switch]$NoBootLock,
     [switch]$Update,
     [switch]$Prebuilt,
+    [switch]$Prewarm,
     [object[]]$SkipShader = @(),
     [switch]$SafeSkips,
     [string[]]$ExtraArgs = @(),
@@ -72,6 +73,7 @@ play_native.ps1: build (if stale) and play natively.
   -Record        save real input to %LOCALAPPDATA%\playgta6\recordings   -Keymap <file>  rebind keys
   -BcpackTables <file>  your own BCPack table file (default env PLAYGTA6_BCPACK_TABLES); without it BCPack textures fail E_NOTIMPL. Docs: docs/BCPACK.md
   -Prebuilt      play the ready-made build (no compile; refresh it with tools\update_prebuilt.ps1)
+  -Prewarm       before playing: compile the pack's recorded pipelines into the Dawn cache (pg6_native_exec --prewarm-only; needs a file from an earlier run). Docs: docs/PLAY_LOCALLY.md "Pipeline prewarm"
   -SkipShader h1,h2  skip these shader hashes (one --skip-shader each; quote them: '0x...')
   -SafeSkips     skip the known GPU-hang shader (until the translator fix #2435 lands)
   -ExtraArgs a,b  further playgta6_boot options, appended after `--` (e.g. -ExtraArgs '--overlay'); with -File a lone "--opt,v1,v2" or "--opt v1" string is split into args
@@ -114,6 +116,28 @@ if ($BcpackTables) {
     $BcpackTables = (Resolve-Path -LiteralPath $BcpackTables).Path
     & python (Join-Path $PSScriptRoot "check_bcpack_tables.py") $BcpackTables
     if ($LASTEXITCODE -ne 0) { throw "BCPack tables file $BcpackTables failed the layout check (see above and docs/BCPACK.md)." }
+}
+if ($Prewarm) {
+    # A normal run records the title's pipelines next to the Dawn cache; this compiles them into the cache before
+    # the game starts, so the first minutes of play do not wait on pipeline compiles.
+    if (-not $ShaderPack) { throw "-Prewarm needs -ShaderPack (or PLAYGTA6_NATIVE_SHADER_PACK): the pipeline file is keyed by the pack." }
+    $pg6exec = Get-ChildItem -LiteralPath $BuildDir -Recurse -Filter "pg6_native_exec.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $pg6exec) {
+        $hb = Join-Path $BuildDir "program\native\harness-build\runtime"
+        if ($Prebuilt -or -not (Test-Path -LiteralPath $hb)) { throw "-Prewarm: pg6_native_exec.exe not found under $BuildDir. Build it: cmake --build <harness-build>\runtime --config Release --target pg6_native_exec" }
+        if ($DryRun) { Write-Host "[dry-run] cmake --build $hb --config Release --target pg6_native_exec" }
+        else {
+            & cmake --build $hb --config Release --target pg6_native_exec
+            if ($LASTEXITCODE -ne 0) { throw "-Prewarm: building pg6_native_exec failed." }
+            $pg6exec = Get-ChildItem -LiteralPath $BuildDir -Recurse -Filter "pg6_native_exec.exe" | Select-Object -First 1
+        }
+    }
+    if ($DryRun) { Write-Host "[dry-run] pg6_native_exec --prewarm-only --pack $ShaderPack" }
+    else {
+        Write-Host "[prewarm] pg6_native_exec --prewarm-only --pack $ShaderPack"
+        & $pg6exec.FullName --prewarm-only --pack $ShaderPack
+        if ($LASTEXITCODE -ne 0) { Write-Warning "[prewarm] exited $LASTEXITCODE; playing without it" }
+    }
 }
 if (-not $Name) { $Name = "play-native-" + (Get-Date -Format "yyyyMMdd-HHmmss") }
 $preset = if ($InputScript -eq "none") { "long" } else { $InputScript }
