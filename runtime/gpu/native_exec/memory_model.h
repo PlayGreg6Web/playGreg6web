@@ -287,6 +287,31 @@ private:
     bool open_ = false;
 };
 
+// Decides whether trim_dawn_slack_values should drain Dawn's queue after Pass 1's ReduceMemoryUsage().
+// On D3D12 (Dawn patch 0004), Device::ReduceMemoryUsageImpl() always returns false and defers actual
+// ID3D12Heap release until the pending serial completes and DeviceTick() runs, so draining under VRAM
+// pressure must not be gated solely on `more == true` (#2419, #663).
+inline bool should_drain_dawn_trim_queue(bool has_queue, bool under_vram_pressure, bool more,
+                                         bool urgent_eviction, uint64_t slack_before,
+                                         uint64_t remaining_slack, uint64_t freed_pass1,
+                                         uint64_t pressure_min_slack_bytes,
+                                         uint64_t urgent_min_freed_bytes) {
+    if (!has_queue || !under_vram_pressure) return false;
+    if (more) return true;
+    if (slack_before >= pressure_min_slack_bytes || remaining_slack >= pressure_min_slack_bytes) return true;
+    return urgent_eviction && freed_pass1 < urgent_min_freed_bytes;
+}
+
+// Decides whether a second submit+tick drain is needed after the post-drain ReduceMemoryUsage() pass:
+// if Step 1 retired recently-destroyed small resources into Dawn's buddy pools (or Dawn reported `more`),
+// Step 2 queued those newly-emptied 4 MiB heaps to DeallocateResourceHeap at the next pending serial and
+// one more submit+tick is needed to release them now instead of skipping static fragmentation.
+inline bool should_drain_dawn_trim_post_reduce(bool more, bool retired_new_resources,
+                                               uint64_t remaining_slack,
+                                               uint64_t pressure_min_slack_bytes) {
+    return more || (retired_new_resources && remaining_slack >= pressure_min_slack_bytes);
+}
+
 // Handles DestroyResource dropped from the id tables, kept until the caches are purged of them. `H` is
 // any handle type with Get() (the wgpu C++ wrappers); the set is keyed by the raw pointer and the handle
 // is held so the address cannot be reused by a new object before the purge. Optional byte tracking

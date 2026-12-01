@@ -3119,6 +3119,28 @@ void test_memory_model() {
         CHECK(ttrim.due(1000, 2500 * MiB, 2436 * MiB));           // 64 MiB slack triggers (not loosened to 128 MiB)
         ttrim.note_run(1000, false);
         CHECK(!ttrim.due(1249, 2500 * MiB, 2436 * MiB) && ttrim.due(1250, 2500 * MiB, 2436 * MiB));
+
+        // D3D12 ReduceMemoryUsageImpl() (Dawn patch 0004) always returns more=false and defers heap release
+        // until the pending serial completes + DeviceTick() runs: drain under VRAM pressure when slack >= 32 MiB.
+        const uint64_t min_slack = 32 * MiB;
+        const uint64_t min_freed = 32 * MiB;
+        // Live Iter 14 case: 342 MiB slack under VRAM pressure, more=false -> MUST drain!
+        CHECK(should_drain_dawn_trim_queue(true, true, false, false, 342 * MiB, 342 * MiB, 0, min_slack, min_freed));
+        // Below 32 MiB slack and not urgent and more=false -> no drain needed.
+        CHECK(!should_drain_dawn_trim_queue(true, true, false, false, 16 * MiB, 16 * MiB, 0, min_slack, min_freed));
+        // Not under VRAM pressure -> no pressure drain even with large slack.
+        CHECK(!should_drain_dawn_trim_queue(true, false, false, false, 342 * MiB, 342 * MiB, 0, min_slack, min_freed));
+        // No queue -> never drain.
+        CHECK(!should_drain_dawn_trim_queue(false, true, true, true, 342 * MiB, 342 * MiB, 0, min_slack, min_freed));
+        // Urgent eviction with small freed_pass1 drains even if slack has not yet shown up before retire.
+        CHECK(should_drain_dawn_trim_queue(true, true, false, true, 0, 0, 0, min_slack, min_freed));
+        CHECK(!should_drain_dawn_trim_queue(true, true, false, true, 0, 0, 64 * MiB, min_slack, min_freed));
+        // Post-reduce second drain: runs when Step 1 retired new resources (leaving >= 32 MiB slack) or more=true,
+        // and skips static fragmentation where Step 1 retired nothing.
+        CHECK(should_drain_dawn_trim_post_reduce(false, true, 128 * MiB, min_slack));
+        CHECK(!should_drain_dawn_trim_post_reduce(false, false, 128 * MiB, min_slack));
+        CHECK(!should_drain_dawn_trim_post_reduce(false, true, 16 * MiB, min_slack));
+        CHECK(should_drain_dawn_trim_post_reduce(true, false, 0, min_slack));
     }
 
     // Trim credit: D3D12 queues the pooled heaps and the allocator counter falls in a later tick (#2419), so a
@@ -3148,6 +3170,20 @@ void test_memory_model() {
         CHECK(tc.freed_bytes() == 1100 * MiB && tc.open());
         tc.on_trim(5100, 500 * MiB, 400 * MiB, 600 * MiB, 400 * MiB);   // allocation grew across the call: no negative
         CHECK(tc.freed_bytes() == 1100 * MiB);
+        // Immediate post-drain drop followed by a later sample at the same post-drain level must not double-count,
+        // and a two-stage drain (retire -> release newly-pooled heaps) credits exactly the pooled-heap drop.
+        TrimCredit tc2(3000);
+        tc2.on_trim(1000, 3284 * MiB, 2942 * MiB, 2942 * MiB, 2942 * MiB);  // immediate drain freed 342 MiB
+        CHECK(tc2.freed_bytes() == 342 * MiB);
+        tc2.on_sample(1100, 2942 * MiB, 2942 * MiB);                        // same post-drain reading: 0 extra
+        CHECK(tc2.freed_bytes() == 342 * MiB);
+        // Two-stage: Step 1 retires 128 MiB of 3 MiB buffers into pools (alloc unchanged, used falls); Step 2+3 frees them.
+        tc2.on_trim(2000, 2500 * MiB, 2480 * MiB, 2500 * MiB, 2352 * MiB);  // Step 1 retire: 0 freed yet
+        CHECK(tc2.freed_bytes() == 342 * MiB);
+        tc2.on_trim(2000, 2500 * MiB, 2352 * MiB, 2372 * MiB, 2352 * MiB);  // Step 2+3 release: +128 MiB
+        CHECK(tc2.freed_bytes() == 470 * MiB);
+        tc2.on_sample(2100, 2372 * MiB, 2352 * MiB);                        // no double-count on follow-up sample
+        CHECK(tc2.freed_bytes() == 470 * MiB);
     }
 
     MemoryTimeline tl(8, 1000);

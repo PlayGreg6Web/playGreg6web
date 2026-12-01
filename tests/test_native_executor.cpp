@@ -8744,6 +8744,70 @@ void test_over_limit_bgl_and_pl_prefilter_zero_device_errors() {
     CHECK(s.device_errors == 0);
 }
 
+// End-to-end Dawn slack trim drain on D3D12 (#2419, #663): create >256 MiB of 3 MiB buddy-pooled
+// buffers, destroy and retire them so Dawn holds >256 MiB of pooled 4 MiB heaps, then verify
+// trim_dawn_slack_values() runs cleanly (even though D3D12 ReduceMemoryUsageImpl returns false) and
+// releases pooled heaps via Submit(0, nullptr) + DeviceTick() when patched Dawn 0004 is active.
+void test_dawn_slack_trim_d3d12_drain() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    opts.dawn_trim = true;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    if (!ex) {
+        CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+        return;
+    }
+
+    constexpr uint32_t kCount = 72;  // 72 x 3 MiB -> 72 x 4 MiB = 288 MiB of buddy heaps (> 256 MiB min_slack)
+    constexpr uint64_t kBufBytes = 3ull << 20;
+    constexpr uint32_t kBaseId = 18000;
+
+    gpu::CommandEncoder alloc_frame;
+    alloc_frame.begin_frame();
+    for (uint32_t i = 0; i < kCount; ++i) {
+        alloc_frame.create_buffer(kBaseId + i, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, kBufBytes);
+    }
+    alloc_frame.present();
+    CHECK(run(*ex, alloc_frame) == 1);
+
+    gpu::CommandEncoder free_frame;
+    free_frame.begin_frame();
+    for (uint32_t i = 0; i < kCount; ++i) {
+        free_frame.destroy_resource(kBaseId + i);
+    }
+    free_frame.present();
+    CHECK(run(*ex, free_frame) == 1);
+    ex->wait_idle();
+
+    // Advance past maybe_trim_dawn_slack's 250 ms poll throttle, then submit two frames: the first
+    // ensures any retired buffers have completed their serial into Dawn's buddy pools, and the second
+    // lets maybe_trim_dawn_slack observe >=256 MiB of pooled slack and run trim_dawn_slack_values().
+    std::this_thread::sleep_for(std::chrono::milliseconds(260));
+    gpu::CommandEncoder settle;
+    settle.begin_frame();
+    settle.present();
+    CHECK(run(*ex, settle) == 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(260));
+    CHECK(run(*ex, settle) == 1);
+    ex->wait_idle();
+
+    const ExecutorStats s = ex->stats();
+    std::printf("test_dawn_slack_trim_d3d12_drain: backend=%s dawn_trims=%llu dawn_trim_freed_mb=%llu\n",
+                ex->adapter().backend.c_str(),
+                static_cast<unsigned long long>(s.dawn_trims),
+                static_cast<unsigned long long>(s.dawn_trim_freed_mb));
+    CHECK(s.device_errors == 0);
+    if (ex->adapter().backend == "d3d12") {
+        CHECK(s.dawn_trims >= 1);
+    }
+    const std::string j = ex->stats_json();
+    CHECK(j.find("\"dawn_trims\": " + std::to_string(s.dawn_trims)) != std::string::npos);
+    CHECK(j.find("\"dawn_trim_freed_mb\": " + std::to_string(s.dawn_trim_freed_mb)) != std::string::npos);
+}
+
 int main() {
     if (const char* v = std::getenv("PG6_TEST_REAL_TDR"); v && *v == '1') return test_real_tdr();
     ExecutorOptions opts;
@@ -8858,6 +8922,7 @@ int main() {
     test_alias_tex_pool_idle_eviction();
     test_pending_worker_shader_accounting_and_lru_eviction();
     test_over_limit_bgl_and_pl_prefilter_zero_device_errors();
+    test_dawn_slack_trim_d3d12_drain();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

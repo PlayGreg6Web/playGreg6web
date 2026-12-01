@@ -120,6 +120,60 @@ int main() {
 #else
     CHECK(freed < kCount * 4 * kMiB / 2);  // stock Dawn keeps them; if this fails, upstream fixed it and 0004 can go
 #endif
+
+    // Verify the executor's zero-WriteBuffer drain sequence (native_executor.cpp trim_dawn_slack_values, #2419, #663):
+    // ReduceMemoryUsage() returns false on D3D12, so submitting an empty batch and looping DeviceTick() until idle
+    // (never WaitAny first) must both retire freshly-destroyed 3 MiB buffers into buddy pools and release those
+    // pooled 4 MiB ID3D12Heaps after the second ReduceMemoryUsage() + Submit + DeviceTick().
+    auto drain_submit_tick = [&] {
+        queue.Submit(0, nullptr);
+        const auto t0 = std::chrono::steady_clock::now();
+        bool done = false;
+        while (true) {
+            if (!dawn::native::DeviceTick(device.Get())) {
+                done = true;
+                break;
+            }
+            const auto ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+            if (ms >= 500) break;
+            std::this_thread::yield();
+        }
+        instance.ProcessEvents();
+        return done;
+    };
+    {
+        std::vector<wgpu::Buffer> bufs2;
+        for (int i = 0; i < kCount; ++i) {
+            wgpu::BufferDescriptor bd{};
+            bd.size = 3 * kMiB;
+            bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+            bufs2.push_back(device.CreateBuffer(&bd));
+        }
+        for (wgpu::Buffer& b : bufs2) b.Destroy();
+        bufs2.clear();
+
+        // Step 1: retire freshly-destroyed buffers into the 4 MiB buddy heap pools.
+        CHECK(drain_submit_tick());
+        const uint64_t pooled2 = allocated();
+        CHECK(pooled2 >= base + kCount * 4 * kMiB);
+
+        // Step 2: ReduceMemoryUsage() returns false on D3D12; Step 3: Submit + DeviceTick() releases the heaps.
+        const bool more = dawn::native::ReduceMemoryUsage(device.Get());
+        CHECK(!more);
+        CHECK(drain_submit_tick());
+        const uint64_t trimmed2 = allocated();
+        const uint64_t freed2 = pooled2 > trimmed2 ? pooled2 - trimmed2 : 0;
+        std::printf("executor drain MiB: pooled %llu, after Reduce+Submit+DeviceTick %llu (freed %llu)\n",
+                    (unsigned long long)(pooled2 / kMiB), (unsigned long long)(trimmed2 / kMiB),
+                    (unsigned long long)(freed2 / kMiB));
+#ifdef PG6_DAWN_PATCHED
+        CHECK(freed2 >= (kCount - 1) * 4 * kMiB);
+#else
+        CHECK(freed2 < kCount * 4 * kMiB / 2);
+#endif
+    }
+
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

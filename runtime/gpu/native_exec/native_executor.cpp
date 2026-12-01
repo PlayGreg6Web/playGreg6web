@@ -5190,13 +5190,48 @@ struct NativeExecutor::Impl {
         stats.dawn_trim_freed_mb = trim_credit.freed_bytes() >> 20;
     }
     uint64_t last_slack_check_ms = 0;
+    // Advances Dawn's D3D12 command serial and ticks the device until submitted work completes
+    // (or `timeout_ns` elapses). Unlike WaitAny(OnSubmittedWorkDone), DeviceTick() drives
+    // ResourceAllocatorManager::Tick() so destroyed buffers/textures return to their buddy pools
+    // and pooled ID3D12Heaps queued by ReduceMemoryUsage() (Dawn patch 0004) are actually released.
+    // Returns true if the device became idle within `timeout_ns`.
+    bool drain_dawn_queue_for_trim(uint64_t timeout_ns) {
+        if (!device || !queue || lost) return false;
+        queue.Submit(0, nullptr);
+        pending_queue_write_bytes = 0;
+        const uint64_t t0 = now_ns();
+        bool idle = false;
+        while (true) {
+            if (!device || lost || dawn::native::IsDeviceLost(device.Get())) break;
+            const bool busy = dawn::native::DeviceTick(device.Get());
+            if (!busy) {
+                idle = true;
+                break;
+            }
+            const uint64_t elapsed_ns = now_ns() - t0;
+            if (elapsed_ns >= timeout_ns) break;
+            if (elapsed_ns < 1000000ull) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        instance.ProcessEvents();
+        return idle && device && !lost;
+    }
     void trim_dawn_slack_values(uint64_t now_ms, uint64_t allocated, uint64_t used,
                                 bool force_check = false, bool urgent_eviction = false) {
         created_tex_bytes_since_trim_check = 0;
         if (!device || lost || !options.dawn_trim) return;
         credit_dawn_trim(allocated, used);
         if (!urgent_eviction && !slack_trimmer.due(now_ms, allocated, used)) return;
+
+        // Pass 1: move any already-empty pooled 4 MiB D3D12 heaps from PooledResourceMemoryAllocator
+        // into HeapAllocator::DeallocateResourceHeap (Dawn patch 0004). On D3D12 ReduceMemoryUsageImpl()
+        // always returns false and defers actual ID3D12Heap release until the pending serial completes
+        // and DeviceTick() runs, so totalAllocatedMemory does not drop until we submit + tick.
         bool more = dawn::native::ReduceMemoryUsage(device.Get());
+        if (!device || lost) return;
         dawn::native::AllocatorMemoryInfo am_after = dawn::native::GetAllocatorMemoryInfo(device.Get());
         const uint64_t drain_threshold =
             (force_check || urgent_eviction) ? kForcePressureDrainBytes : kPressureDrainAllocatedBytes;
@@ -5209,26 +5244,77 @@ struct NativeExecutor::Impl {
         }
         const uint64_t freed_pass1 =
             am_after.totalAllocatedMemory < allocated ? (allocated - am_after.totalAllocatedMemory) : 0;
-        const bool want_drain =
-            queue && under_vram_pressure &&
-            (more || (urgent_eviction && freed_pass1 < kAliasScratchTrimDawnMinFreedBytes));
+        const uint64_t slack_before = allocated > used ? (allocated - used) : 0;
+        const uint64_t remaining_slack =
+            am_after.totalAllocatedMemory > am_after.totalUsedMemory
+                ? (am_after.totalAllocatedMemory - am_after.totalUsedMemory)
+                : 0;
+        bool drain_idle = true;
+        uint64_t credit_alloc_start = allocated;
+        uint64_t credit_used_start = used;
+        const bool want_drain = should_drain_dawn_trim_queue(
+            static_cast<bool>(queue), under_vram_pressure, more, urgent_eviction,
+            slack_before, remaining_slack, freed_pass1,
+            kPressureDrainMinSlackBytes, kAliasScratchTrimDawnMinFreedBytes);
         if (want_drain) {
-            if (pending_queue_write_bytes > 0) {
-                queue.Submit(0, nullptr);
-                pending_queue_write_bytes = 0;
-            }
             constexpr uint64_t kPressureDrainTimeoutNs = 50ull * 1000000ull;
-            instance.WaitAny(queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly,
-                                                       [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {}),
-                             kPressureDrainTimeoutNs);
-            instance.ProcessEvents();
+            const uint64_t drain_t0 = now_ns();
+            const uint64_t used_before_drain = am_after.totalUsedMemory;
+            const uint64_t slack_before_drain = remaining_slack;
+
+            // Step 1: submit & tick to (a) release pooled heaps queued by Pass 1's ReduceMemoryUsage()
+            // and (b) retire any recently-destroyed resources into Dawn's buddy heap pools.
+            drain_idle = drain_dawn_queue_for_trim(kPressureDrainTimeoutNs);
             if (!device || lost) return;
+            const dawn::native::AllocatorMemoryInfo am_mid = dawn::native::GetAllocatorMemoryInfo(device.Get());
+            const uint64_t slack_mid =
+                am_mid.totalAllocatedMemory > am_mid.totalUsedMemory
+                    ? (am_mid.totalAllocatedMemory - am_mid.totalUsedMemory)
+                    : 0;
+
+            // Step 2: empty any buddy pools that Step 1 just populated from newly-retired resources.
             more = dawn::native::ReduceMemoryUsage(device.Get());
+            if (!device || lost) return;
+            am_after = dawn::native::GetAllocatorMemoryInfo(device.Get());
+            const uint64_t slack_after_reduce2 =
+                am_after.totalAllocatedMemory > am_after.totalUsedMemory
+                    ? (am_after.totalAllocatedMemory - am_after.totalUsedMemory)
+                    : 0;
+
+            // Step 3: if Step 1 retired destroyed resources (or Dawn reported more), submit & tick
+            // again so Step 2's newly-queued heaps release now instead of waiting for a later frame.
+            const bool retired_new_resources =
+                am_mid.totalUsedMemory < used_before_drain || slack_mid > slack_before_drain;
+            if (should_drain_dawn_trim_post_reduce(
+                    more, retired_new_resources, slack_after_reduce2, kPressureDrainMinSlackBytes)) {
+                // Credit Pass 1's immediate drop separately so Step 2+3's release of newly-retired
+                // buddy heaps is measured cleanly from `am_mid` without double-counting.
+                trim_credit.on_trim(now_ms, credit_alloc_start, credit_used_start,
+                                    am_mid.totalAllocatedMemory, am_mid.totalUsedMemory);
+                credit_alloc_start = am_mid.totalAllocatedMemory;
+                credit_used_start = am_mid.totalUsedMemory;
+
+                const uint64_t elapsed_ns = now_ns() - drain_t0;
+                const uint64_t post_budget_ns =
+                    elapsed_ns < kPressureDrainTimeoutNs
+                        ? (kPressureDrainTimeoutNs - elapsed_ns)
+                        : (5ull * 1000000ull);
+                drain_idle = drain_dawn_queue_for_trim(post_budget_ns);
+                if (!device || lost) return;
+                am_after = dawn::native::GetAllocatorMemoryInfo(device.Get());
+            }
+        } else if (queue && remaining_slack >= kPressureDrainMinSlackBytes) {
+            // Below VRAM pressure: submit Pass 1's pending serial and give DeviceTick() a tiny budget
+            // (2 ms) so idle/WARP devices reclaim pooled heaps promptly without stalling active frames.
+            constexpr uint64_t kNormalTrimTickBudgetNs = 2ull * 1000000ull;
+            drain_idle = drain_dawn_queue_for_trim(kNormalTrimTickBudgetNs);
+            if (!device || lost) return;
             am_after = dawn::native::GetAllocatorMemoryInfo(device.Get());
         }
-        trim_credit.on_trim(now_ms, allocated, used, am_after.totalAllocatedMemory, am_after.totalUsedMemory);
+        trim_credit.on_trim(now_ms, credit_alloc_start, credit_used_start,
+                            am_after.totalAllocatedMemory, am_after.totalUsedMemory);
         stats.dawn_trim_freed_mb = trim_credit.freed_bytes() >> 20;
-        slack_trimmer.note_run(now_ms, more);
+        slack_trimmer.note_run(now_ms, more || (want_drain && !drain_idle));
         ++stats.dawn_trims;
     }
     void trim_dawn_slack(const MemorySample& s) {
@@ -5247,6 +5333,7 @@ struct NativeExecutor::Impl {
     static constexpr uint64_t kPendingUploadFlushBytes = 64ull << 20;
     static constexpr uint64_t kPressureDrainAllocatedBytes = 2200ull << 20;
     static constexpr uint64_t kForcePressureDrainBytes = 1800ull << 20;
+    static constexpr uint64_t kPressureDrainMinSlackBytes = 32ull << 20;
     uint64_t pending_queue_write_bytes = 0;
     uint64_t created_tex_bytes_since_trim_check = 0;
     void flush_pending_queue_uploads(bool trim_after = false) {
