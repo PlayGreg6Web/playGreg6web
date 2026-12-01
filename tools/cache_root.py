@@ -5,6 +5,7 @@ on Windows), else `<PLAYGTA6_DATA_ROOT>/cache` (tools/data_root.py), else `%LOCA
 (`$XDG_CACHE_HOME`/`~/.cache` elsewhere). Below it:
 
     objcache  objcache-lift  objcache-lift-shards  objcache-recomp  objcache-targets  wasm_obj_cache
+    dawn (patched Dawn builds)  fc (optional: shared FetchContent downloads, docs/BUILD_CACHING.md)
 
 (the siblings are derived from the object cache path by the existing helpers, so `--cache-dir` and the
 per-cache env overrides keep working). Nothing here moves or deletes anything: `legacy_hint()` only
@@ -27,6 +28,7 @@ OBJ_ENV = "PLAYGTA6_OBJ_CACHE"
 WASM_ENV = "PLAYGTA6_WASM_CACHE"
 HINT_ENV = "PLAYGTA6_NO_CACHE_HINT"
 OBJ_NAME = "objcache"
+FC_NAME = "fc"  # a CMake FetchContent base dir (-DFETCHCONTENT_BASE_DIR=<cache root>/fc), never created by a tool here
 SUFFIXES = ("", "-lift", "-lift-shards", "-recomp", "-targets")
 HINT_MARKER = ".legacy-hint-shown"
 

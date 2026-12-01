@@ -51,7 +51,8 @@ Every tool (`build_native_boot.py`, `run_native_boot.py`, `run_browser_boot.py`,
 `PLAYGTA6_CACHE_ROOT` (a directory, or `auto` = `<drive with most free space>:\playgta6-cache`), else
 `<PLAYGTA6_DATA_ROOT>\cache` when the one data root is set ([PLAY_LOCALLY.md](PLAY_LOCALLY.md), "Moving the data to another drive"), else
 `%LOCALAPPDATA%\playgta6\cache`. Below it: `objcache`, `objcache-lift`, `objcache-lift-shards`,
-`objcache-recomp`, `objcache-targets` and `wasm_obj_cache` (`PLAYGTA6_WASM_CACHE`, `off` = per build dir).
+`objcache-recomp`, `objcache-targets` and `wasm_obj_cache` (`PLAYGTA6_WASM_CACHE`, `off` = per build dir), plus the optional
+`fc` and the patched-Dawn `dawn` dirs (see "Trimming every cache").
 Explicit `--cache-dir` / `PLAYGTA6_OBJ_CACHE` / per-cache env vars still win. Earlier locations
 (`%LOCALAPPDATA%\playgta6\objcache*`, `<drive>:\pg6nb-objcache*`) are never moved or deleted automatically:
 a one-time hint names them; `python tools/trim_caches.py` sizes them (it still scans them), and the
@@ -125,6 +126,43 @@ At the end of every run the builders also enforce one cap over all the caches to
 fits, but never an entry used in the last hour, a lock/temporary or the newest entry of a cache, so builds running
 at the same time keep what they use (a file that vanishes meanwhile is skipped). If everything left is that recent
 the total stays over the cap until a later run.
+
+**`<cache root>\fc`** is a CMake FetchContent base dir: nothing in the repo creates it, it comes from configures run with
+`-DFETCHCONTENT_BASE_DIR=<cache root>\fc` (e.g. through `PLAYGTA6_CMAKE_ARGS`) so that every build tree shares one download of
+`dawn_prebuilt`, `dxc_prebuilt`, `mimalloc` and `opus` instead of one `_deps` per tree (~1.1 GB, ~2,000 files, as
+`<name>-src`, `<name>-build` and `<name>-subbuild`). It counts toward the cap, one entry per dependency (its three
+directories go together), but only once it has been unused for 7 days and never the newest one; the next configure
+downloads what is missing again (a tree built with a bare `cmake --build` needs one reconfigure first). Directories there
+that do not end in `-src`/`-build`/`-subbuild` are left alone.
+
+## Run directories and the other writers outside the cap
+
+The cap covers caches only. What the tools write besides, measured on the development host (sizes vary with the title
+and the options):
+
+| Writer | Where | Typical size | Rule |
+|---|---|---|---|
+| Boot run dirs (`boot-report.json`, logs, `command.json`, screenshots) | `<build dir>\runs\<name>`: `work\native-boot`, `work\browser-boot`, `<data root>\nb-<hash>`, any `--build-dir`; prebuilt runs in `<data root>\runs\<prebuilt>\<name>`; A/B runs in `work\boot-ab` | 1-20 MB each (median ~3 MB); a capture, trace or minidump in a run raises it a lot | **retention below** |
+| Build outputs (`program\` shards, harness, `.playgta6-build-dir` marker) | `<build dir>` as above, the agents' `<drive>:\pg6*` dirs | 0.65-2.8 GB per tree | `tools/clean_build_dirs.py` (by hand, marker only); `tools/disk_report.py` lists them |
+| Shader packs (`*.wgsl.pack`, `*.reflect`) | per build dir, `--shader-pack` dirs, `pg6-web-pack` | ~1.5 GB | by hand (regenerating is slow); `disk_report.py` flags them "maybe" |
+| Prebuilt builds | `<data root>\prebuilt`, `prebuilt-web\<name>` | 0.5-3 GB each | replaced by `tools/update_prebuilt.ps1`; its smoke runs keep the newest 3 (`prebuilt_smoke.py --prune`); the web prebuild's `build\wasm_obj_cache` is a capped `wasm` cache |
+| Screenshots | `<data root>\screenshots` | ~1 GB (1,200 files) | none yet |
+| Recordings, saves | `<data root>\recordings`, `saves` | player data, small unless recorded | never trimmed |
+| Pipeline-warm state, queue | `<data root>\pipeline-warm`, `queue` | < 20 MB | none needed |
+| Windows SDK for patched Dawn | `<data root>\winsdk-26100` | ~2.5 GB, once | by hand |
+| Browser profile / OPFS-like stores | the browser's own profile directory | grows with what the page stores | not written by the repo's tools; clear it in the browser |
+
+**Run retention** (`tools/trim_caches.py`, the same pass as the cap): per runs root, every run directory beyond the
+newest `PLAYGTA6_RUNS_KEEP` (default 20) **and** older than `PLAYGTA6_RUNS_KEEP_DAYS` (default 7) is removed; the newest
+N and everything younger than the age stay, so a baseline and the run in progress are safe. `PLAYGTA6_RUNS_KEEP=0`
+disables it, `PLAYGTA6_RUNS_KEEP_DAYS=0` drops the age test (plain newest N). A run holding a fresh lock is kept.
+Runs roots found: the repo's `work\native-boot\runs`, `work\browser-boot\runs` and `work\boot-ab`, `<data root>\runs\*`,
+`<data root>\nb-*\runs`, and `runs` of every drive-root directory that carries the `.playgta6-build-dir` marker. Never
+touched: anything inside a prebuilt, the sibling `<dir>-runs` of a prebuilt (no data root), and other `--runs-dir`
+locations (give them to `trim_caches.py --runs-root DIR`; the builders only know the roots above). `python
+tools/trim_caches.py` lists the roots as kind `runs` ("keep N, D d" in place of a budget); `--runs-keep N --runs-days D`
+override the limits for one call. Runs do not count toward `PLAYGTA6_CACHE_MAX_GB`, and the retention also applies when
+the cap is switched off.
 
 ## Discovery cache (`build-program --discovery-cache <dir>|off`)
 

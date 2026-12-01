@@ -28,6 +28,16 @@ def mkfile(path: Path, size: int, hours: float) -> Path:
     return path
 
 
+def mkdep(path: Path, size: int, hours: float) -> Path:
+    """A file whose directories are as old as it is (a directory's own mtime counts as use)."""
+    mkfile(path, size, hours)
+    for p in path.parents:
+        if p == path.parents[1]:
+            break
+        age(p, hours)
+    return path
+
+
 class TrimTest(unittest.TestCase):
     def test_dry_run_deletes_nothing_and_apply_removes_lru_keeping_newest(self):
         with tempfile.TemporaryDirectory() as d:
@@ -155,9 +165,127 @@ class TrimTest(unittest.TestCase):
                 Path.unlink = real_unlink
             self.assertEqual([f.exists() for f in files], [False, False, False, True])  # the newest stays
 
+    def test_fc_dependency_groups_go_together_after_a_week_idle(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            croot = base / "cache"
+            env = {"PLAYGTA6_CACHE_ROOT": str(croot), "LOCALAPPDATA": str(base / "none"), CAP_ENV: "1e-9"}
+            fc = croot / "fc"
+            old = [mkdep(fc / f"dawn_prebuilt-{p}" / "f.bin", 50, 24 * 30) for p in ("src", "build", "subbuild")]
+            mimalloc = mkdep(fc / "mimalloc-src" / "f.bin", 50, 24 * 20)
+            week = [mkdep(fc / f"opus-{p}" / "f.bin", 50, 24 * 3) for p in ("src", "build")]  # idle 3 days: kept
+            keep = mkdep(fc / "stray" / "f.bin", 50, 24 * 40)  # not a FetchContent directory
+            roots = tc.discover(env, repo=base / "repo", scan_dirs=[])
+            fcroot = next(r for r in roots if r.kind == "fc")
+            self.assertEqual(fcroot.path, fc.resolve())
+            self.assertEqual(sorted(e.size for e in tc.scan(fcroot)), [50, 100, 150])  # one entry per dependency
+            tc.enforce_total_cap(env, say=lambda m: None, repo=base / "repo", scan_dirs=[])
+            self.assertFalse(any(f.exists() for f in old))  # all three dirs of the group together
+            self.assertFalse(mimalloc.exists())
+            self.assertTrue(all(f.exists() for f in week))  # the newest dependency stays (and was used 3 days ago)
+            self.assertTrue(keep.exists())
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_runs_keep_newest_n_and_anything_younger_than_the_age(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            repo = base / "repo"
+            runs = repo / "work" / "native-boot" / "runs"
+            hours = [1, 5, 24 * 3, 24 * 8, 24 * 9, 24 * 10, 24 * 20]
+            for i, h in enumerate(hours):
+                mkdep(runs / f"r{i}" / "boot-report.json", 10, h)
+            mkfile(runs / "stops_seen.json", 10, 24 * 100)  # loose file: not a run
+            env = {"LOCALAPPDATA": str(base / "none"), tc.RUNS_KEEP_ENV: "3"}
+            logs = []
+            kw = dict(say=logs.append, repo=repo, scan_dirs=[])
+            self.assertEqual(tc.runs_limits(env), (3, 7.0))
+            freed = tc.enforce_runs_retention(env, **kw)
+            self.assertEqual(freed, 40)  # r3..r6: beyond the newest 3 and older than 7 days
+            self.assertEqual(sorted(p.name for p in runs.iterdir()), ["r0", "r1", "r2", "stops_seen.json"])
+            self.assertIn("run retention", logs[0])
+            self.assertEqual(tc.enforce_runs_retention(env, **kw), 0)
+
+    def test_runs_age_zero_is_a_plain_newest_n_and_keep_zero_disables(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            repo = base / "repo"
+            runs = repo / "work" / "browser-boot" / "runs"
+            for i in range(4):
+                mkdep(runs / f"r{i}" / "boot-report.json", 10, 2 + i)  # 2 h .. 5 h
+            env = {"LOCALAPPDATA": str(base / "none"), tc.RUNS_KEEP_ENV: "0"}
+            kw = dict(say=lambda m: None, repo=repo, scan_dirs=[])
+            self.assertEqual(tc.enforce_runs_retention(env, **kw), 0)
+            self.assertEqual(len(list(runs.iterdir())), 4)
+            env.update({tc.RUNS_KEEP_ENV: "2", tc.RUNS_DAYS_ENV: "0"})
+            tc.enforce_runs_retention(env, **kw)
+            self.assertEqual(sorted(p.name for p in runs.iterdir()), ["r0", "r1"])
+            mkdep(runs / "r2" / "boot-report.json", 10, 30)
+            mkfile(runs / "r2" / "x.lock", 1, 10)  # a fresh lock keeps a run even beyond the newest N
+            age(runs / "r2", 30)
+            env[tc.RUNS_KEEP_ENV] = "1"
+            tc.enforce_runs_retention(env, **kw)
+            self.assertTrue((runs / "r2").is_dir() and (runs / "r0").is_dir())
+            self.assertFalse((runs / "r1").exists())
+
+    def test_discover_runs_roots_skip_prebuilts_and_need_the_marker(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            repo = base / "repo"
+            data = base / "data"
+            env = {"PLAYGTA6_DATA_ROOT": str(data), "LOCALAPPDATA": str(base / "none")}
+            want = {
+                (repo / "work" / "native-boot" / "runs").resolve(),
+                (repo / "work" / "boot-ab").resolve(),
+                (data / "runs" / "pb1").resolve(),
+                (data / "nb-0123456789" / "runs").resolve(),
+                (base / "drive" / "pg6b-x" / "runs").resolve(),
+            }
+            for p in want:
+                p.mkdir(parents=True)
+            (base / "drive" / "pg6b-x" / tc.BUILD_MARKER).write_text("{}")
+            (base / "drive" / "other" / "runs").mkdir(parents=True)  # no marker: left alone
+            pb = data / "runs" / "pb2"
+            pb.mkdir()
+            (pb / "prebuilt.json").write_text("{}")  # a prebuilt is never trimmed
+            (repo / "work" / "browser-boot" / "runs").mkdir(parents=True)
+            (repo / "work" / "browser-boot" / "prebuilt.json").write_text("{}")
+            roots = tc.discover_runs(env, repo, scan_dirs=[base / "drive"])
+            self.assertEqual({r.path for r in roots}, want)
+            self.assertTrue(all(r.kind == "runs" for r in roots))
+
+    def test_total_cap_call_applies_run_retention_without_counting_runs(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            repo = base / "repo"
+            env = {"PLAYGTA6_CACHE_ROOT": str(base / "cache"), "LOCALAPPDATA": str(base / "none"),
+                   tc.RUNS_KEEP_ENV: "1", CAP_ENV: "0"}
+            runs = repo / "work" / "native-boot" / "runs"
+            for i in range(3):
+                mkdep(runs / f"r{i}" / "boot-report.json", 1000, 24 * (10 + i))
+            kw = dict(say=lambda m: None, repo=repo, scan_dirs=[])
+            self.assertEqual(tc.enforce_total_cap(env, **kw), 2000)  # the cap is off, the retention is not
+            self.assertEqual([p.name for p in runs.iterdir()], ["r0"])
+            env[CAP_ENV] = "1e-9"  # 1000 B of runs would be over this cap, but runs are not caches
+            self.assertEqual(tc.enforce_total_cap(env, **kw), 0)
+            self.assertTrue((runs / "r0").is_dir())
+
+    def test_cli_lists_runs_with_the_retention_label(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            runs = base / "runs"
+            for i in range(3):
+                mkdep(runs / f"r{i}" / "boot-report.json", 10, 24 * (10 + i))
+            import contextlib
+            import io
+            out = io.StringIO()
+            env = {"PLAYGTA6_CACHE_ROOT": str(base / "cache"), "LOCALAPPDATA": str(base / "none"),
+                   "PLAYGTA6_OBJ_CACHE": str(base / "pg6nb-objcache-t")}
+            with contextlib.redirect_stdout(out):
+                tc.main(["--no-scan", "--runs-root", str(runs), "--runs-keep", "1"], env)
+            self.assertIn("keep 1, 7 d", out.getvalue())
+            self.assertEqual(len(list(runs.iterdir())), 3)  # dry run
+            with contextlib.redirect_stdout(io.StringIO()):
+                tc.main(["--no-scan", "--apply", "--runs-root", str(runs), "--runs-keep", "1"], env)
+            self.assertEqual([p.name for p in runs.iterdir()], ["r0"])
 
 
 class CacheRootTest(unittest.TestCase):
@@ -185,3 +313,7 @@ class CacheRootTest(unittest.TestCase):
             self.assertFalse(cr.legacy_hint(env, msgs.append, windows=False))  # once
             self.assertFalse(cr.legacy_hint(env, msgs.append, explicit=True, windows=False))
             self.assertTrue((old / "a.obj").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
