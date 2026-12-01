@@ -223,6 +223,9 @@ class LoadWindow:
         self.parents: dict[int, int] = {}
         self.samples = 0
         self.peak_cores = 0.0
+        self.build_peak = 0  # most build-tool processes (cl, ninja, cargo, ...) outside this boot at one snapshot
+        self.build_peak_names: dict[str, int] = {}
+        self.build_sum = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -240,6 +243,12 @@ class LoadWindow:
             used = sum(max(0, cpu - self.prev["procs"][k][1]) for k, (_name, cpu) in snap["procs"].items()
                        if k[0] not in mine and k in self.prev["procs"])
             self.peak_cores = max(self.peak_cores, used / 1e7 / (snap["t"] - self.prev["t"]))
+        mine = self._mine()
+        builds = count_build_processes([name for (pid, _created), (name, _cpu) in snap["procs"].items() if pid not in mine])
+        total = sum(builds.values())
+        self.build_sum += total
+        if total > self.build_peak:
+            self.build_peak, self.build_peak_names = total, builds
         self.seen.update(snap["procs"])
         self.prev = self.last = snap
         self.samples += 1
@@ -269,10 +278,13 @@ class LoadWindow:
         return self.summary()
 
     def summary(self) -> dict[str, Any]:
-        """{duration_s, cpus, overall_cpu_pct, other_cores, other_pct, peak_other_cores, top, samples}; the load fields
-        are None for a window too short (or too empty) to say anything."""
+        """{duration_s, cpus, overall_cpu_pct, other_cores, other_pct, peak_other_cores, top, samples, build_processes};
+        the load fields are None for a window too short (or too empty) to say anything. `build_processes` is how many build
+        tools (BUILD_PROCESSES) ran outside the boot's tree: the most at one snapshot (and which) and the mean over them."""
         out: dict[str, Any] = {"duration_s": None, "cpus": self.cpus, "samples": self.samples, "overall_cpu_pct": None,
-                               "other_cores": None, "other_pct": None, "peak_other_cores": None, "top": []}
+                               "other_cores": None, "other_pct": None, "peak_other_cores": None, "top": [],
+                               "build_processes": {"peak": self.build_peak, "peak_by_name": self.build_peak_names,
+                                                   "mean": round(self.build_sum / self.samples, 1) if self.samples else None}}
         first, last = self.first, self.last
         if first is None or last is None or last["t"] - first["t"] < WINDOW_MIN_S or not first["procs"]:
             return out
@@ -374,12 +386,22 @@ def start_text(start: dict[str, Any] | None) -> str:
         if procs else "no build processes")
 
 
+def build_text(window: dict[str, Any] | None) -> str:
+    """", up to 6 build process(es) during the boot (cl.exe x4, ninja.exe x2)" when builds ran next to it, else ""."""
+    bp = (window or {}).get("build_processes") or {}
+    if not bp.get("peak"):
+        return ""
+    names = ", ".join(f"{k} x{v}" for k, v in sorted(bp.get("peak_by_name", {}).items()))
+    return f", up to {bp['peak']} build process(es) during the boot ({names}; builds yield to perf boots: docs/FLAGS.md)"
+
+
 def warning_lines(report: dict[str, Any]) -> list[str]:
     if not report.get("host_loaded"):
         return []
     hl = report.get("host_load") if isinstance(report.get("host_load"), dict) else {}
     return ["WARNING: host was loaded during this boot; its timings are unreliable for A/B ("
             + "; ".join(hl.get("reasons") or ["no reason recorded"]) + "). " + start_text(hl.get("start"))
+            + build_text(hl.get("window"))
             + ". Rerun with the machine idle (no builds)."]
 
 

@@ -27,6 +27,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build_yield  # noqa: E402
+
 REPO = Path(__file__).resolve().parent.parent
 LINE = re.compile(r"^digest frame (\d+): ([0-9a-f]{16})(?: (\d+)x(\d+) (\S+))?\s*$")
 
@@ -48,8 +51,8 @@ def find_exec(build_dir: Path) -> Path:
     for p in harness_build.rglob(name):
         return p
     cmake = shutil.which("cmake") or r"C:\Program Files\CMakein\cmake.exe"
-    subprocess.run([cmake, "--build", ".", "--config", "Release", "--target", "pg6_native_exec"],
-                   cwd=harness_build / "runtime", check=True)
+    build_yield.run([cmake, "--build", ".", "--config", "Release", "--target", "pg6_native_exec"],
+                    cwd=harness_build / "runtime", check=True)
     for p in harness_build.rglob(name):
         return p
     raise SystemExit(f"pg6_native_exec not found under {harness_build}")

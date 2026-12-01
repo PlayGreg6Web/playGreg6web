@@ -117,7 +117,8 @@ try {
         exit 0
     }
     [IO.File]::WriteAllText($buildInfo, (Get-BuildInfo "started" ""))
-    $p = Start-Process -FilePath "cargo" -ArgumentList $cargoArgs -NoNewWindow -Wait -PassThru -RedirectStandardOutput $summary
+    # Below-normal priority and no start while a perf boot holds the boot lock (tools/build_yield.py).
+    $p = Start-Process -FilePath "python" -ArgumentList (@("`"$(Join-Path $PSScriptRoot "build_yield.py")`"", "run", "--", "cargo") + $cargoArgs) -NoNewWindow -Wait -PassThru -RedirectStandardOutput $summary
     if ($p.ExitCode -ne 0) { throw "pack-rdna2 failed (exit $($p.ExitCode))" }
     & python tools/stage_reflection_sidecar.py $summary --out "$pack.reflect.json" --unresolved-sources --verify-pack $pack
     if ($LASTEXITCODE -ne 0) { throw "stage_reflection_sidecar failed (exit $LASTEXITCODE)" }

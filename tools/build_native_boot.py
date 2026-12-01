@@ -78,6 +78,7 @@ from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build_yield  # noqa: E402
 import data_root  # noqa: E402
 
 SCHEMA_VERSION = 1
@@ -120,7 +121,11 @@ CommandRunner = Callable[[Sequence[str], "bytes | None"], CommandResult]
 
 
 def run_command(argv: Sequence[str], stdin: bytes | None = None) -> CommandResult:
-    proc = subprocess.run(list(argv), input=stdin, capture_output=True, check=False)
+    # Below-normal priority (the whole compiler tree inherits it) and no new step while a perf boot holds the boot lock.
+    gate = build_yield.gate()
+    with gate.slot():
+        proc = subprocess.run(gate.argv(argv), input=stdin, capture_output=True, check=False,
+                              **build_yield.popen_kwargs())
     return CommandResult(
         proc.returncode,
         proc.stdout.decode("utf-8", "replace"),

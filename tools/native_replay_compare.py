@@ -29,6 +29,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build_yield  # noqa: E402
 import replay_compare  # noqa: E402
 
 REPO_ROOT = replay_compare.REPO_ROOT
@@ -103,9 +104,9 @@ def build_ref(ref, cache_dir, say=print):
         subprocess.run(["tar", "-xf", str(tar), "-C", str(src)], check=True)
         build = work / "build"
         cm = find_cmake()
-        subprocess.run([cm, "-S", str(src / "runtime"), "-B", str(build), "-DPLAYGTA6_NATIVE_EXECUTOR=ON",
-                        "-DCMAKE_BUILD_TYPE=Release"], check=True)
-        subprocess.run([cm, "--build", str(build), "--config", "Release", "--target", "pg6_native_exec"], check=True)
+        build_yield.run([cm, "-S", str(src / "runtime"), "-B", str(build), "-DPLAYGTA6_NATIVE_EXECUTOR=ON",
+                         "-DCMAKE_BUILD_TYPE=Release"], check=True)
+        build_yield.run([cm, "--build", str(build), "--config", "Release", "--target", "pg6_native_exec"], check=True)
         found = next(build.rglob(name), None)
         if not found:
             raise SystemExit(f"{name} not found after building {ref}")

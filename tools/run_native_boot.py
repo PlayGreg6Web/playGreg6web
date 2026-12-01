@@ -113,6 +113,7 @@ import data_root  # noqa: E402
 import make_save_template  # noqa: E402
 import build_guard  # noqa: E402
 import boot_lock  # noqa: E402
+import build_yield  # noqa: E402
 import host_load  # noqa: E402
 import prebuilt_guard  # noqa: E402
 from lift_cache import (  # noqa: E402,F401 (re-exported for the tests)
@@ -151,13 +152,22 @@ class RunnerError(Exception):
     """Usage or build failure (exit code 2)."""
 
 
-def run_command(cmd: list[str], cwd: Path, log: Path | None = None, timeout: float | None = None) -> int:
+def run_build_command(cmd: list[str], cwd: Path, log: Path | None = None, timeout: float | None = None) -> int:
+    """A build step (cargo, build_native_boot.py): below-normal priority for its whole process tree, and it does not start
+    while a perf boot holds the boot lock (tools/build_yield.py)."""
+    build_yield.gate().wait()
+    return run_command(cmd, cwd, log, timeout, **build_yield.popen_kwargs())
+
+
+def run_command(cmd: list[str], cwd: Path, log: Path | None = None, timeout: float | None = None,
+                **popen_kwargs) -> int:
     """Runs `cmd`; with `log`, stdout and stderr go there, otherwise to this console."""
     try:
         if log is None:
-            return subprocess.run(cmd, cwd=cwd, timeout=timeout).returncode
+            return subprocess.run(cmd, cwd=cwd, timeout=timeout, **popen_kwargs).returncode
         with log.open("wb") as fh:
-            return subprocess.run(cmd, cwd=cwd, stdout=fh, stderr=subprocess.STDOUT, timeout=timeout).returncode
+            return subprocess.run(cmd, cwd=cwd, stdout=fh, stderr=subprocess.STDOUT, timeout=timeout,
+                                  **popen_kwargs).returncode
     except subprocess.TimeoutExpired:
         return 124
     except OSError as exc:
@@ -1397,7 +1407,7 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
             else:
                 if "before" in hooks:
                     hooks["before"]()
-                if runner(step["cmd"], repo, None, None) != 0:
+                if (run_build_command if runner is run_command else runner)(step["cmd"], repo, None, None) != 0:
                     raise RunnerError(f"{step['stage']} failed")
                 if "after" in hooks:
                     hooks["after"]()

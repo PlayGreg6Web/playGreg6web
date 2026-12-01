@@ -70,6 +70,7 @@ from typing import Any, BinaryIO, Callable, Mapping, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_stamps  # noqa: E402
+import build_yield  # noqa: E402
 import emsdk_locator  # noqa: E402
 
 SCHEMA_VERSION = 1
@@ -1227,15 +1228,18 @@ def default_run_command(
 ) -> CommandResult:
     if not argv:
         return CommandResult(returncode=1, stderr="empty command")
+    gate = build_yield.gate()
     try:
-        proc = subprocess.run(
-            list(argv),
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-            env=dict(env) if env is not None else None,
-            check=False,
-        )
+        with gate.slot():
+            proc = subprocess.run(
+                gate.argv(argv),
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                env=dict(env) if env is not None else None,
+                check=False,
+                **build_yield.popen_kwargs(),
+            )
     except OSError as exc:
         return CommandResult(returncode=127, stderr=str(exc))
     return CommandResult(

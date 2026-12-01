@@ -505,6 +505,17 @@ python tools/boot_lock.py run --lane correctness --name crash-repro -- C:\path\p
 - A session that holds the perf lock (`boot_ab.py`, `boot_lock.py run` without `--lane`) always boots in the perf lane, whatever
   `PG6_BOOT_LANE` says. `--no-boot-lock` skips both lanes. `--boot-lock-timeout-min` applies to the correctness queue too.
 
+### Builds yield to perf boots
+
+A compiler tree next to a perf boot is the main reason a comparison comes back `HOST BUSY`, so the build entry points
+(`build_native_boot.py`, the build steps of `run_native_boot.py` / `play_local.ps1` / `play_native.ps1`, `build_guest_wasm.py`,
+`build_shader_pack.ps1`; `tools/build_yield.py run -- CMD` for anything else) start their cmake / ninja / msbuild / cargo / emcc /
+llc trees at below-normal priority on Windows and do not start a new build step while a **perf-lane** boot holds the lock. The pause is
+bounded: after `PLAYGTA6_BUILD_YIELD_MAX_WAIT_MIN` (15) minutes the build continues, once, with `--parallel` and concurrent steps capped
+to `PLAYGTA6_BUILD_YIELD_JOBS` (2), so a long queue of boots cannot starve it. A step that is already running is only
+slowed by its lowered priority, never stopped. `PLAYGTA6_BUILD_PRIORITY=normal` and `PLAYGTA6_BUILD_YIELD=off` opt out. The boot report's
+`host_load.window.build_processes` (`peak`, `peak_by_name`, `mean`) counts the build tools that ran outside the boot's tree during it.
+
 ### A/B comparison of two harnesses
 
 `tools/boot_ab.py` boots a control and a candidate harness back to back (same flags, N repeats, `--alternate` flips the order each

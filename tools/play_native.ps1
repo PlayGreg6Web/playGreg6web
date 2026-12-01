@@ -153,7 +153,7 @@ if ($Prewarm) {
         if ($Prebuilt -or -not (Test-Path -LiteralPath $hb)) { throw "-Prewarm: pg6_native_exec.exe not found under $BuildDir. Build it: cmake --build <harness-build>\runtime --config Release --target pg6_native_exec" }
         if ($DryRun) { Write-Host "[dry-run] cmake --build $hb --config Release --target pg6_native_exec" }
         else {
-            & cmake --build $hb --config Release --target pg6_native_exec
+            & python (Join-Path $PSScriptRoot "build_yield.py") run -- cmake --build $hb --config Release --target pg6_native_exec
             if ($LASTEXITCODE -ne 0) { throw "-Prewarm: building pg6_native_exec failed." }
             $pg6exec = Get-ChildItem -LiteralPath $BuildDir -Recurse -Filter "pg6_native_exec.exe" -ErrorAction Stop | Select-Object -First 1
         }
