@@ -602,6 +602,28 @@ public:
     bool texture_info(uint32_t resource_id, TextureInfo* out) const;
     // The texture whose descriptor address (TextureInfo::gpu_va) is exactly `gpu_va` (0 if none).
     uint32_t texture_at(uint64_t gpu_va) const;
+    // Calls fn(id, info) for every registered texture, under the resource lock (fn must not call back).
+    template <class Fn>
+    void for_each_texture(Fn&& fn) const {
+        std::shared_lock lock(resources_mutex_);
+        for (const auto& kv : textures_) fn(kv.first, kv.second);
+    }
+    // Calls fn(resource_id, format, plane, intermediate id, mask of the levels it was used at, census
+    // samples since a dispatch / draw last used it) for every intermediate, under the objects lock (fn
+    // must not call back).
+    template <class Fn>
+    void for_each_intermediate(Fn&& fn) const {
+        std::lock_guard lock(objects_mutex_);
+        for (const auto& kv : intermediates_) {
+            const auto m = intermediate_use_.find(kv.second);
+            const IntermediateUse u = m != intermediate_use_.end() ? m->second : IntermediateUse{};
+            fn(kv.first.resource_id, kv.first.format, kv.first.plane, kv.second, u.mips, u.idle_samples);
+        }
+    }
+    // A dispatch / draw is recorded with these intermediates bound (their conversions around it).
+    void note_intermediates_used(std::span<const uint32_t> ids);
+    // A census sample was taken: intermediates not used since the previous one count one more idle sample.
+    void age_intermediates();
     // G66 partly-held mip chains: records the first held mip level of texture `resource_id` (from the
     // title's uploads / mappings: the levels whose memory holds content). Sampled views bound after
     // this start there; cached bind groups over the texture are re-created when it changes.
@@ -1012,8 +1034,9 @@ private:
 
     // #482 storage-format fallback: the intermediate texture of `resource_id` in `format` (same size,
     // dimension and mips), created through `encoder` on first use.
+    // `mip`: the level the redirect stores to (the census counts the levels an intermediate is used at).
     uint32_t intermediate_storage_texture(uint32_t resource_id, const TextureInfo& info, uint8_t format,
-                                          CommandEncoder& encoder, bool stencil_plane = false);
+                                          CommandEncoder& encoder, bool stencil_plane = false, uint32_t mip = 0);
     // The conversion pipeline writing `dst_format` views of `dimension` (GpuTextureViewDimension), and
     // its bind group for (src, dst, subresource); created through `encoder` on first use.
     struct StorageConversionPipeline {
@@ -1109,7 +1132,7 @@ private:
     mutable size_t views_tracked_ = 0;     // under views_mutex_: this device's share of the live-view gauge
     size_t samplers_tracked_ = 0;          // under objects_mutex_: its share of the sampler gauge
 
-    std::mutex objects_mutex_;  // layouts, samplers, root constant ring
+    mutable std::mutex objects_mutex_;  // layouts, samplers, root constant ring
     std::vector<std::unique_ptr<GroupLayoutRecord>> group_layouts_;
     std::unordered_map<uint64_t, std::vector<GroupLayoutRecord*>, SplitMix64Hash> group_layouts_by_hash_;
     std::vector<std::unique_ptr<PipelineLayoutRecord>> pipeline_layouts_;
@@ -1135,6 +1158,12 @@ private:
     uint32_t default_vertex_buffer_id_ = 0;
     std::atomic<uint32_t> default_vertex_buffer_id_cached_{0};
     uint32_t ring_cursor_ = 0;
+    struct IntermediateUse {
+        uint32_t mips = 0;          // levels a redirect stored to (bit per level)
+        uint32_t idle_samples = 0;  // census samples since it was last used (age_intermediates)
+        bool used = false;          // used since the last census sample
+    };
+    std::unordered_map<uint32_t, IntermediateUse> intermediate_use_;  // intermediate id -> its use
     std::unordered_map<IntermediateKey, uint32_t, IntermediateKeyHash> intermediates_;  // (texture, format) -> texture
     std::unordered_map<uint32_t, StencilTwinPipelines, SplitMix32Hash> stencil_twin_pipelines_;  // depth format << 8 | twin format
     std::unordered_map<uint32_t, DepthTwinPipelines, SplitMix32Hash> depth_twin_pipelines_;  // depth format << 8 | twin format
@@ -1721,6 +1750,8 @@ private:
     bool storage_redirect(const GpuBindGroupLayoutEntry& layout, uint32_t resource_id, const TextureInfo& info,
                           uint8_t own_format, const GpuTextureViewDesc& view, CommandEncoder& side,
                           bool allow_render_copy_out, StorageRedirect* out);
+    // The census's idle count (StateBridgeDevice::note_intermediates_used): `active` is bound now.
+    void note_redirects_used(const std::vector<StorageRedirect>& active);
     // Emits one conversion dispatch: real -> intermediate (`into_intermediate`) or back.
     void emit_storage_conversion(const StorageRedirect& r, bool into_intermediate);
     // Copies `r.intermediate` back into `r.texture` via a fullscreen render pass (for renderable

@@ -85,6 +85,7 @@
 #include "gpu/descriptor_heap.h"
 #include "gpu/flush_page_index.h"
 #include "gpu/log_rate_limiter.h"
+#include "gpu/storage_texture_census.h"
 #include "gpu/pso_cache.h"
 #include "gpu/shader_pack_index.h"
 #include "gpu/storage_reuse_lru.h"
@@ -1232,6 +1233,9 @@ public:
     void query_deferred_creates(std::span<const uint32_t> ids, uint8_t* pending_out) const;
     // True while `id`'s create packet is held.
     bool gpu_object_pending(uint32_t id) const;
+    // The census of the live host textures' storage part (gpu/storage_texture_census.h): textures
+    // whose create packet is still held are left out (they have no host memory yet).
+    gpu::StorageTextureCensus storage_texture_census() const;
 
     // Never blocks for long: the fields guarded by the submit lock are read only when the lock is
     // free within kStatsLockWait (fault/stop reports call this while a submitter may sit in a full

@@ -380,8 +380,11 @@ void Device::unregister_lag_fence(Fence* fence) {
 }
 
 void Device::on_frame_presented() {
-    present_epoch_.fetch_add(1, std::memory_order_acq_rel);
+    const uint64_t epoch = present_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
     publish_fences();
+    if (epoch % gpu::kCensusPresents == 0) {
+        gpu::note_storage_census(storage_texture_census());
+    }
 }
 
 void Device::publish_fences() {
@@ -875,6 +878,80 @@ bool Device::release_deferred(uint32_t id) { return cancel_deferred_create(id); 
 bool Device::gpu_object_pending(uint32_t id) const {
     std::lock_guard<std::mutex> lock(submit_mutex_);
     return deferred_creates_.count(id) != 0;
+}
+
+gpu::StorageTextureCensus Device::storage_texture_census() const {
+    std::vector<gpu::CensusTexture> all;
+    bridge_->for_each_texture([&](uint32_t id, const bridge::TextureInfo& info) {
+        if (info.swapchain) return;
+        const DxgiFormatLayout l = dxgi_format_layout(static_cast<uint32_t>(info.format));
+        if (!l.known || l.block_bytes == 0) return;
+        const bool is3d = info.dimension == GpuTextureDimension::Dim3D;
+        gpu::CensusTexture t;
+        t.id = id;
+        t.va = info.gpu_va < kFakeGpuVaBase ? info.gpu_va : 0;
+        t.bytes = texture_chain_bytes(info.width, info.height, is3d ? info.depth_or_array_size : 1u,
+                                      info.mip_levels, l.block_width, l.block_height, l.block_bytes, 0u,
+                                      is3d ? 1u : info.depth_or_array_size) *
+                  std::max<uint32_t>(info.sample_count, 1u);
+        t.format = static_cast<uint32_t>(info.created_format);
+        t.dxgi_format = static_cast<uint32_t>(info.format);
+        t.width = info.width;
+        t.height = info.height;
+        t.depth = info.depth_or_array_size;
+        t.mips = info.mip_levels;
+        t.dimension = static_cast<uint8_t>(info.dimension);
+        t.storage = info.storage;
+        t.render_target = info.render_target;
+        t.depth_stencil = info.depth_stencil;
+        t.address_texture = info.sampled_only;
+        all.push_back(t);
+    });
+    // The bridge's storage intermediates: shape of their source, in their own format.
+    std::unordered_map<uint32_t, size_t> by_id;
+    for (size_t i = 0; i < all.size(); ++i) by_id.emplace(all[i].id, i);
+    bridge_->for_each_intermediate([&](uint32_t source, uint8_t format, uint8_t plane, uint32_t id, uint32_t mips,
+                                       uint32_t idle_samples) {
+        const auto it = by_id.find(source);
+        const uint32_t bits = gpu::census_format_bits(pso::texture_format_name(static_cast<pso::WgpuTextureFormat>(format)));
+        if (it == by_id.end() || bits == 0 || bits % 8 != 0) {
+            gpu::CensusTexture t;  // source gone (or a format the census cannot size): counted, no bytes
+            t.id = id;
+            t.storage = t.intermediate = true;
+            t.format = format;
+            t.idle_samples = idle_samples;
+            all.push_back(t);
+            return;
+        }
+        const gpu::CensusTexture& src = all[it->second];
+        const bool is3d = src.dimension == static_cast<uint8_t>(GpuTextureDimension::Dim3D);
+        auto chain = [&](uint32_t from) {
+            return texture_chain_bytes(src.width, src.height, is3d ? src.depth : 1u, src.mips, 1u, 1u, bits / 8u,
+                                       from, is3d ? 1u : src.depth);
+        };
+        gpu::CensusTexture t = src;
+        t.id = id;
+        t.va = 0;
+        t.format = format;
+        t.storage = t.intermediate = true;
+        t.render_target = t.depth_stencil = t.address_texture = false;
+        t.depth_twin = plane != 0 || src.depth_stencil;
+        t.source = source;
+        t.idle_samples = idle_samples;
+        t.bytes = chain(0);
+        for (uint32_t m = 0; m < src.mips && m < 32; ++m) {
+            if (mips >> m & 1u) t.used_bytes += chain(m) - chain(m + 1);
+        }
+        all.push_back(t);
+    });
+    {
+        std::lock_guard<std::mutex> lock(submit_mutex_);
+        all.erase(std::remove_if(all.begin(), all.end(),
+                                 [&](const gpu::CensusTexture& t) { return deferred_creates_.count(t.id) != 0; }),
+                  all.end());
+    }
+    bridge_->age_intermediates();
+    return gpu::build_storage_census(std::move(all));
 }
 
 namespace {

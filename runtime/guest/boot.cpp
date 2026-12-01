@@ -47,6 +47,7 @@
 #include "gpu/present_pacing.h"
 #include "gpu/present_samples.h"
 #include "gpu/small_texture_pool.h"
+#include "gpu/storage_texture_census.h"
 #include "gpu/texture_budget.h"
 #include "os/guest_heap.h"
 #include "os/memory_budget.h"
@@ -3468,6 +3469,8 @@ std::string build_report() {
              ", \"parked_total\": " + std::to_string(lp.parked_total) + ", \"evicted\": " + std::to_string(lp.evicted) +
              ", \"rejected\": " + std::to_string(lp.rejected) + "},\n";
     }
+    // Storage textures by shape and by guest memory they share with other textures (#2419).
+    o += "  \"storage_texture_census\": " + gpu::storage_census_peak_json() + ",\n";
     // Backlog 29: committed memory by kind (os/memory_budget.h).
     {
         os::MemoryBudgetInput mb;

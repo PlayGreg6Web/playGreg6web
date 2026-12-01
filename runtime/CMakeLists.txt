@@ -57,6 +57,7 @@ add_library(playgta6_core STATIC
     gpu/texture_budget.cpp
     gpu/bind_group_budget.cpp
     gpu/small_texture_pool.cpp
+    gpu/storage_texture_census.cpp
     gpu/d3d12_xs_dump.cpp
     gpu/shader_pack_index.cpp
     gpu/pipeline_prewarm.cpp
@@ -509,6 +510,10 @@ else()
     add_executable(test_small_texture_pool ../tests/test_small_texture_pool.cpp)
     target_link_libraries(test_small_texture_pool PRIVATE playgta6_core)
     add_test(NAME playgta6_small_texture_pool_tests COMMAND test_small_texture_pool)
+
+    add_executable(test_storage_texture_census ../tests/test_storage_texture_census.cpp)
+    target_link_libraries(test_storage_texture_census PRIVATE playgta6_core)
+    add_test(NAME playgta6_storage_texture_census_tests COMMAND test_storage_texture_census)
     add_executable(test_pipeline_prewarm ../tests/test_pipeline_prewarm.cpp)
     target_link_libraries(test_pipeline_prewarm PRIVATE playgta6_core)
     add_test(NAME playgta6_pipeline_prewarm_tests COMMAND test_pipeline_prewarm)

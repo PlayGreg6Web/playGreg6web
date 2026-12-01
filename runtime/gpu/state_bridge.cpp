@@ -2516,6 +2516,7 @@ std::vector<uint32_t> StateBridgeDevice::retire_intermediates(uint32_t resource_
         for (auto it = intermediates_.begin(); it != intermediates_.end();) {
             if (it->first.resource_id == resource_id) {
                 gone.push_back(it->second);
+                intermediate_use_.erase(it->second);
                 retired_intermediates.push_back(it->second);
                 to_defer.push_back(it->second);
                 it = intermediates_.erase(it);
@@ -2546,7 +2547,7 @@ std::vector<uint32_t> StateBridgeDevice::retire_intermediates(uint32_t resource_
 
 uint32_t StateBridgeDevice::intermediate_storage_texture(uint32_t resource_id, const TextureInfo& info,
                                                          uint8_t format, CommandEncoder& encoder,
-                                                         bool stencil_plane) {
+                                                         bool stencil_plane, uint32_t mip) {
     std::lock_guard lock(objects_mutex_);
     flush_retired_locked(encoder);
     uint32_t& id =
@@ -2567,7 +2568,25 @@ uint32_t StateBridgeDevice::intermediate_storage_texture(uint32_t resource_id, c
             dst.emit_packet(GpuOpcode::CreateTexture2, &p, sizeof(p));
         });
     }
+    IntermediateUse& use = intermediate_use_[id];
+    use.mips |= mip < 32 ? 1u << mip : 0u;
+    use.used = true;
     return id;
+}
+
+void StateBridgeDevice::note_intermediates_used(std::span<const uint32_t> ids) {
+    std::lock_guard lock(objects_mutex_);
+    for (const uint32_t id : ids) {
+        if (const auto it = intermediate_use_.find(id); it != intermediate_use_.end()) it->second.used = true;
+    }
+}
+
+void StateBridgeDevice::age_intermediates() {
+    std::lock_guard lock(objects_mutex_);
+    for (auto& kv : intermediate_use_) {
+        kv.second.idle_samples = kv.second.used ? 0u : kv.second.idle_samples + 1u;
+        kv.second.used = false;
+    }
 }
 
 StateBridgeDevice::StorageConversionPipeline StateBridgeDevice::storage_conversion_pipeline(
@@ -6451,7 +6470,7 @@ bool CommandListBridge::storage_redirect(const GpuBindGroupLayoutEntry& layout, 
     r.extent[1] = mip_extent(info.height, r.mip);
     r.extent[2] = volume ? mip_extent(info.depth_or_array_size, r.mip) : r.layer_count;
     r.render_copy_out = allow_render_copy_out;
-    r.intermediate = device_.intermediate_storage_texture(resource_id, info, inter_format, side);
+    r.intermediate = device_.intermediate_storage_texture(resource_id, info, inter_format, side, false, r.mip);
     *out = r;
     return true;
 }
@@ -6504,7 +6523,8 @@ bool CommandListBridge::depth_twin_redirect(const GpuBindGroupLayoutEntry& layou
     r.depth_twin = true;
     r.stencil_twin = stencil;
     r.depth_format = depth_format;
-    r.intermediate = device_.intermediate_storage_texture(resource_id, info, layout.storage_format, side, stencil);
+    r.intermediate =
+        device_.intermediate_storage_texture(resource_id, info, layout.storage_format, side, stencil, r.mip);
     *out = r;
     return true;
 }
@@ -6675,6 +6695,20 @@ void CommandListBridge::flush_depth_twin(uint32_t texture) {
     for (const DepthTwinTracker::Sub& sub : depth_twin_.pending_out(texture)) {
         emit_depth_twin_out_sub(it->second, sub.mip, sub.layer);
     }
+}
+
+void CommandListBridge::note_redirects_used(const std::vector<StorageRedirect>& active) {
+    if (active.empty()) return;
+    std::array<uint32_t, 16> ids{};
+    size_t n = 0;
+    for (const StorageRedirect& r : active) {
+        if (n == ids.size()) {
+            device_.note_intermediates_used(std::span<const uint32_t>(ids.data(), n));
+            n = 0;
+        }
+        ids[n++] = r.intermediate;
+    }
+    device_.note_intermediates_used(std::span<const uint32_t>(ids.data(), n));
 }
 
 void CommandListBridge::emit_storage_conversion(const StorageRedirect& r, bool into_intermediate) {
@@ -7039,6 +7073,7 @@ bool CommandListBridge::prepare_render_draw() {
                 active.insert(active.end(), it->second.begin(), it->second.end());
             }
         }
+        note_redirects_used(active);
         // The same texture as a render attachment of this pass: detected and counted, not converted.
         active.erase(std::remove_if(active.begin(), active.end(),
                                     [&](const StorageRedirect& r) {
@@ -7427,6 +7462,7 @@ void CommandListBridge::Dispatch(uint32_t thread_group_count_x,
             active.insert(active.end(), it->second.begin(), it->second.end());
         }
     }
+    note_redirects_used(active);
     bool copied_in = false;
     for (const StorageRedirect& r : active) {
         if (r.depth_twin) {
