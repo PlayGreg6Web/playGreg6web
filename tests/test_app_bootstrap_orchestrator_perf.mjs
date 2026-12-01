@@ -878,8 +878,6 @@ test('runtime_launchers cleans up worker, listeners, and BroadcastChannel if pos
     },
     bootAssets: null,
     fastBootStoragePlan: null,
-    streamShaders: false,
-    streamThresholdBytes: 0,
     audioRingManager: null,
     latestDiscoveredBootAssets: {},
   };

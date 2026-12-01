@@ -62,7 +62,7 @@ class StreamPackTests(unittest.TestCase):
             path.write_bytes(valid[:-1])
             self.assertIsNotNone(prebuilt_web.stream_pack_problem(path))
 
-    def test_staging_serves_pack_and_sidecar_and_url_has_stream_flag(self) -> None:
+    def test_staging_serves_pack_and_sidecar_without_stream_query_flag(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             v2 = write_pack(Path(d) / "std.wgsl.pack", 2)
             stage = Path(d) / "staged-shaders-stream"
@@ -70,8 +70,9 @@ class StreamPackTests(unittest.TestCase):
             self.assertEqual((stage / "std.wgsl.pack").stat().st_size, v2.stat().st_size)
             self.assertTrue((stage / "std.wgsl.pack.reflect.json").is_file())
             self.assertEqual(sorted(p.name for p in stage.iterdir()), ["std.wgsl.pack", "std.wgsl.pack.reflect.json"])
-        url = rbb.build_target_url("127.0.0.1", 8141, input_script="calibration-skip", stream_shaders=True)
-        self.assertIn("streamShaders=1", url)
+        url = rbb.build_target_url("127.0.0.1", 8141, input_script="calibration-skip")
+        self.assertEqual(url, "http://127.0.0.1:8141/?inputScript=calibration-skip")
+        self.assertNotIn("streamShaders", url)
 
 
 if __name__ == "__main__":

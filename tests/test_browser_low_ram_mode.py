@@ -214,7 +214,8 @@ class LowRamPrecedenceTests(unittest.TestCase):
             fx = _make_minimal_repo(Path(d))
             for bad_args in (
                 ("--smoke", "--dry-run", "--low-ram", "--no-low-ram"),
-                ("--smoke", "--dry-run", "--stream-shaders", "--no-stream-shaders"),
+                ("--smoke", "--dry-run", "--stream-shaders"),
+                ("--smoke", "--dry-run", "--no-stream-shaders"),
                 ("--smoke", "--dry-run", "--pthread-pool-size", "0"),
                 ("--smoke", "--dry-run", "--pthread-pool-size", "-2"),
                 ("--smoke", "--dry-run", "--jobs", "0"),
@@ -375,7 +376,7 @@ class BuildPlanAndCliLowRamTests(unittest.TestCase):
                 self.assertEqual(code, 0, err.getvalue())
                 return json.loads(out.getvalue()), err.getvalue()
 
-            # 1) Auto-enabled on 16 GB host with v2 shader pack -> enables streamShaders=1 + ramProfile=low + caps
+            # 1) Auto-enabled on 16 GB host with v2 shader pack -> enables ramProfile=low + caps (auto HTTP Range streaming needs no URL flag)
             payload, stderr = run_dry(
                 "--exe", str(fx["exe"]), "--game-dir", str(fx["game_dir"]), "--shader-pack", str(v2_pack),
                 ram_gb=16.0,
@@ -384,9 +385,9 @@ class BuildPlanAndCliLowRamTests(unittest.TestCase):
             self.assertEqual(payload["pthread_pool_size"], 4)
             self.assertEqual(payload["link_jobs"], 1)
             self.assertLessEqual(payload["jobs"], rbb.LOW_RAM_MAX_BUILD_JOBS)
-            self.assertTrue(payload["stream_shaders"])
+            self.assertNotIn("stream_shaders", payload)
             self.assertEqual(payload["chrome_js_flags"], list(rbb.LOW_RAM_V8_JS_FLAGS))
-            self.assertIn("streamShaders=1", payload["url"])
+            self.assertNotIn("streamShaders=", payload["url"])
             self.assertIn("ramProfile=low", payload["url"])
             self.assertIn("[low-ram] enabled", stderr)
             self.assertIn("--no-low-ram", stderr)
@@ -405,34 +406,32 @@ class BuildPlanAndCliLowRamTests(unittest.TestCase):
             )
             self.assertFalse(payload_off["low_ram"])
             self.assertIsNone(payload_off["pthread_pool_size"])
-            self.assertFalse(payload_off["stream_shaders"])
+            self.assertNotIn("stream_shaders", payload_off)
             self.assertEqual(payload_off["chrome_js_flags"], [])
             self.assertNotIn("ramProfile=low", payload_off["url"])
             self.assertNotIn("[low-ram]", stderr_off)
 
-            # 3) Explicit --low-ram on 64 GB host + explicit --pthread-pool-size 8 + -j 6 + --no-stream-shaders
+            # 3) Explicit --low-ram on 64 GB host + explicit --pthread-pool-size 8 + -j 6
             payload_ov, stderr_ov = run_dry(
                 "--exe", str(fx["exe"]), "--game-dir", str(fx["game_dir"]), "--shader-pack", str(v2_pack),
-                "--low-ram", "--pthread-pool-size", "8", "-j", "6", "--no-stream-shaders",
+                "--low-ram", "--pthread-pool-size", "8", "-j", "6",
                 ram_gb=64.0,
             )
             self.assertTrue(payload_ov["low_ram"])
             self.assertEqual(payload_ov["pthread_pool_size"], 8)
             self.assertEqual(payload_ov["jobs"], 6)
-            self.assertFalse(payload_ov["stream_shaders"])
-            self.assertNotIn("streamShaders=1", payload_ov["url"])
+            self.assertNotIn("streamShaders=", payload_ov["url"])
             self.assertIn("ramProfile=low", payload_ov["url"])
             self.assertIn("[low-ram] enabled (explicit --low-ram)", stderr_ov)
 
-            # 4) WGPK v1 pack does NOT auto-enable streamShaders=1 even in low-RAM mode
+            # 4) WGPK v1 pack works cleanly in low-RAM mode without any streamShaders query flag
             payload_v1, _ = run_dry(
                 "--trust-build", "--shader-pack", str(v1_pack), "--low-ram",
                 ram_gb=64.0,
             )
             self.assertTrue(payload_v1["low_ram"])
-            self.assertFalse(payload_v1["stream_shaders"])
             self.assertIn("ramProfile=low", payload_v1["url"])
-            self.assertNotIn("streamShaders=1", payload_v1["url"])
+            self.assertNotIn("streamShaders=", payload_v1["url"])
 
             # 5) PLAYGTA6_NATIVE_SHADER_PACK auto-discovered when --shader-pack is omitted in low-RAM mode
             payload_env_v2, _ = run_dry(
@@ -440,8 +439,7 @@ class BuildPlanAndCliLowRamTests(unittest.TestCase):
                 ram_gb=64.0,
                 env={"PLAYGTA6_NATIVE_SHADER_PACK": str(v2_pack)},
             )
-            self.assertTrue(payload_env_v2["stream_shaders"])
-            self.assertIn("streamShaders=1", payload_env_v2["url"])
+            self.assertNotIn("streamShaders=", payload_env_v2["url"])
             self.assertEqual(payload_env_v2["shader_staging"][0]["name"], "std.wgsl.pack")
 
     def test_run_browser_session_forwards_low_ram_chrome_flags_and_url(self) -> None:
@@ -517,7 +515,6 @@ class BuildPlanAndCliLowRamTests(unittest.TestCase):
                 capture_frames=False,
                 frame_interval_s=1.0,
                 encode_mp4=False,
-                stream_shaders=True,
                 low_ram=True,
                 popen_fn=fake_popen,
                 cdp_factory=FakeCdp,
@@ -532,7 +529,7 @@ class BuildPlanAndCliLowRamTests(unittest.TestCase):
                 chrome_cmd,
             )
             self.assertEqual(len(navigated_urls), 1)
-            self.assertIn("streamShaders=1", navigated_urls[0])
+            self.assertNotIn("streamShaders=", navigated_urls[0])
             self.assertIn("ramProfile=low", navigated_urls[0])
 
 
@@ -611,14 +608,15 @@ class PlayLocalPs1LowRamTests(unittest.TestCase):
         self.assertNotIn("--low-ram", out_auto_64)
         self.assertNotIn("--no-low-ram", out_auto_64)
 
-        # 3) Explicit -LowRam forces ON even on 64 GB host + forwards -PthreadPoolSize and -NoStreamShaders
+        # 3) Explicit -LowRam forces ON even on 64 GB host + forwards -PthreadPoolSize
         out_force_on = self._run_play_local(
-            "-LowRam", "-NoStreamShaders", "-PthreadPoolSize", "6",
+            "-LowRam", "-PthreadPoolSize", "6",
             PLAYGTA6_HOST_RAM_GB="64",
         ).stdout
         self.assertIn("[low-ram] enabled (explicit -LowRam)", out_force_on)
         self.assertIn("--low-ram", out_force_on)
-        self.assertIn("--no-stream-shaders", out_force_on)
+        self.assertNotIn("--stream-shaders", out_force_on)
+        self.assertNotIn("--no-stream-shaders", out_force_on)
         self.assertIn("--pthread-pool-size 6", out_force_on)
 
         # 4) Explicit -NoLowRam forces OFF even on 16 GB host

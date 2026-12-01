@@ -1638,12 +1638,11 @@ test('W121 worker init and loadShaderPack forward streamThresholdBytes to WgslPa
   assert.equal(recordedCalls[0].opts.streamThresholdBytes, 128);
   assert.equal(recordedCalls[0].opts.fetch, dummyFetch);
 
-  // loadShaderPack message with streamShaders: true forwards default threshold (64 MiB).
+  // loadShaderPack message without explicit threshold forwards default threshold (64 MiB).
   await handlerA.handleMessage({
     id: 99,
     type: 'loadShaderPack',
     url: '/shaders/extra.wgsl.pack',
-    streamShaders: true,
   });
   assert.equal(recordedCalls.length, 2);
   assert.equal(recordedCalls[1].url, '/shaders/extra.wgsl.pack');

@@ -832,18 +832,12 @@ function resolveStreamThresholdOption(src) {
   if (!src || typeof src !== 'object') {
     return undefined;
   }
-  if (src.streamShaders === false) {
-    return 0;
-  }
   if (
     typeof src.streamThresholdBytes === 'number' &&
     Number.isInteger(src.streamThresholdBytes) &&
     src.streamThresholdBytes >= 0
   ) {
     return src.streamThresholdBytes;
-  }
-  if (src.streamShaders === true) {
-    return DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES;
   }
   return undefined;
 }
@@ -4359,15 +4353,13 @@ class WgpuCommandProcessor {
   /**
    * W109 / W121 / W159: Fetch and load a `.wgsl.pack` URL into `wgslPackCache`, automatically
    * enabling HTTP `206 Range` index streaming when pack size exceeds `streamThresholdBytes`
-   * (defaults to `DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES` = 64 MiB; pass `0` or
-   * `streamShaders: false` to force full-buffer loading).
+   * (defaults to `DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES` = 64 MiB).
    *
    * @param {string} url
    * @param {{
    *   fetch?: typeof fetch,
    *   packName?: string,
    *   streamThresholdBytes?: number,
-   *   streamShaders?: boolean,
    *   initialRangeBytes?: number,
    *   maxCachedWgslBytes?: number,
    *   fetchInit?: RequestInit,
@@ -8467,7 +8459,6 @@ function createWgpuWorkerHandler(options = {}) {
       wgslPackBuffer: initPayload.wgslPackBuffer ?? options.wgslPackBuffer,
       streamThresholdBytes:
         initPayload.streamThresholdBytes ?? options.streamThresholdBytes,
-      streamShaders: initPayload.streamShaders ?? options.streamShaders,
       skipShaders: initPayload.skipShaders ?? options.skipShaders,
       safeSkips: initPayload.safeSkips ?? options.safeSkips,
       shaderFallbackRouter: options.shaderFallbackRouter,

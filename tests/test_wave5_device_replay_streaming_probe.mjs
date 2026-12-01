@@ -563,8 +563,8 @@ test('Wave-5 #2a: swapchain probe mapAsync timeout watchdog resets in-flight wed
   proc.destroy();
 });
 
-test('Wave-5 #2b & #2c: auto-enable ranged shader streaming for shaderPackUrl (>64 MiB) unless explicitly disabled, and forward Wave-4/Wave-5 stats through loader and app_bootstrap', async () => {
-  // 2b-1: createWorkerBootInitPayloads auto-enables streamShaders + 64 MiB threshold when shaderPackUrl is present.
+test('Wave-5 #2b & #2c: auto-enable ranged shader streaming for shaderPackUrl (>64 MiB), and forward Wave-4/Wave-5 stats through loader and app_bootstrap', async () => {
+  // 2b-1: createWorkerBootInitPayloads auto-enables 64 MiB threshold when shaderPackUrl is present.
   const autoStream = createWorkerBootInitPayloads({
     canvas: 'c',
     width: 1280,
@@ -572,32 +572,19 @@ test('Wave-5 #2b & #2c: auto-enable ranged shader streaming for shaderPackUrl (>
     dataBase: '/data/',
     shaderPackUrl: '/shaders/splash.wgsl.pack',
   });
-  assert.equal(autoStream.gpuInit.streamShaders, true);
+  assert.equal('streamShaders' in autoStream.gpuInit, false);
   assert.equal(autoStream.gpuInit.streamThresholdBytes, 64 * 1024 * 1024);
 
-  // 2b-2: Explicit streamShaders: false disables auto-streaming.
-  const optOut = createWorkerBootInitPayloads({
-    canvas: 'c',
-    width: 1280,
-    height: 720,
-    dataBase: '/data/',
-    shaderPackUrl: '/shaders/splash.wgsl.pack',
-    streamShaders: false,
-  });
-  assert.equal(optOut.gpuInit.streamShaders, false);
-  assert.equal('streamThresholdBytes' in optOut.gpuInit, false);
-
-  // 2b-3: Explicit custom threshold is preserved.
+  // 2b-2: Explicit custom threshold is preserved.
   const customThresh = createWorkerBootInitPayloads({
     canvas: 'c',
     width: 1280,
     height: 720,
     dataBase: '/data/',
     shaderPackUrl: '/shaders/splash.wgsl.pack',
-    streamShaders: true,
     streamThresholdBytes: 32 * 1024 * 1024,
   });
-  assert.equal(customThresh.gpuInit.streamShaders, true);
+  assert.equal('streamShaders' in customThresh.gpuInit, false);
   assert.equal(customThresh.gpuInit.streamThresholdBytes, 32 * 1024 * 1024);
 
   // 2c-1: loader.forwardGpuWorkerMessage forwards coalescedPresents, oversizedWgslFallbacks,
@@ -651,7 +638,7 @@ test('Wave-5 #2b & #2c: auto-enable ranged shader streaming for shaderPackUrl (>
   assert.equal(loaderPayload.deviceStats.deviceRecoveredCount, 2);
 
   // 2c-2: app_bootstrap ingests the forwarded payload into getDiagnosticsSnapshot() & getBootTelemetry(),
-  // and honors ?streamShaders=0 by forwarding streamShaders: false to loader.js.
+  // and always forwards default 64 MiB streamThresholdBytes to loader.js even if obsolete ?streamShaders=0 is present.
   const postedToWorker = [];
   const workerListeners = [];
   const mockWorker = {
@@ -725,7 +712,8 @@ test('Wave-5 #2b & #2c: auto-enable ranged shader streaming for shaderPackUrl (>
     const startRes = await app.start();
     assert.equal(startRes.ok, true);
     assert.equal(postedToWorker.length, 1);
-    assert.equal(postedToWorker[0].streamShaders, false, '?streamShaders=0 must propagate streamShaders: false');
+    assert.equal('streamShaders' in postedToWorker[0], false, 'obsolete ?streamShaders=0 must not propagate streamShaders');
+    assert.equal(postedToWorker[0].streamThresholdBytes, 64 * 1024 * 1024);
 
     for (const fn of workerListeners) {
       fn({ data: loaderPayload });

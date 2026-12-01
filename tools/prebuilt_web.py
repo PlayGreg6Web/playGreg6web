@@ -105,7 +105,7 @@ def resolve_stream_pack(explicit: str | None, env_value: str | None) -> Path | N
     if explicit:
         problem = stream_pack_problem(Path(explicit))
         if problem:
-            raise SystemExit(f"-StreamShaders: {problem}")
+            raise SystemExit(f"stream-pack: {problem}")
         return Path(explicit)
     if env_value and stream_pack_problem(Path(env_value)) is None:
         return Path(env_value)

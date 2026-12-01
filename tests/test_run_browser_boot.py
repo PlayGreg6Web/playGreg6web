@@ -1283,7 +1283,8 @@ class BootFlagsAndOptionsTests(unittest.TestCase):
         parser = rbb.build_arg_parser()
         args = parser.parse_args([])
         self.assertIsNone(args.input_script)
-        self.assertFalse(args.stream_shaders)
+        self.assertFalse(hasattr(args, "stream_shaders"))
+        self.assertFalse(hasattr(args, "no_stream_shaders"))
         self.assertIsNone(args.stream_threshold_mb)
         self.assertIsNone(args.boot_options)
         self.assertFalse(args.report_to_log)
@@ -1303,10 +1304,6 @@ class BootFlagsAndOptionsTests(unittest.TestCase):
             "http://127.0.0.1:8080/?inputScript=start-screen",
         )
         self.assertEqual(
-            rbb.build_target_url("127.0.0.1", 8080, stream_shaders=True),
-            "http://127.0.0.1:8080/?streamShaders=1",
-        )
-        self.assertEqual(
             rbb.build_target_url("127.0.0.1", 8080, stream_threshold_mb=32.0),
             "http://127.0.0.1:8080/?streamThresholdMb=32",
         )
@@ -1320,10 +1317,9 @@ class BootFlagsAndOptionsTests(unittest.TestCase):
                 8080,
                 smoke=True,
                 input_script="start-screen",
-                stream_shaders=True,
                 stream_threshold_mb=16.5,
             ),
-            "http://127.0.0.1:8080/?smoke=1&inputScript=start-screen&streamShaders=1&streamThresholdMb=16.5",
+            "http://127.0.0.1:8080/?smoke=1&inputScript=start-screen&streamThresholdMb=16.5",
         )
 
         with tempfile.TemporaryDirectory() as d:
@@ -1352,7 +1348,6 @@ class BootFlagsAndOptionsTests(unittest.TestCase):
                 "flags-dry",
                 "--input-script",
                 "START-SCREEN",
-                "--stream-shaders",
                 "--stream-threshold-mb",
                 "24.5",
                 "--boot-options",
@@ -1365,11 +1360,11 @@ class BootFlagsAndOptionsTests(unittest.TestCase):
             payload = json.loads(out)
             self.assertEqual(
                 payload["url"],
-                "http://127.0.0.1:<ephemeral>/?smoke=1&inputScript=start-screen&streamShaders=1&streamThresholdMb=24.5",
+                "http://127.0.0.1:<ephemeral>/?smoke=1&inputScript=start-screen&streamThresholdMb=24.5",
             )
             self.assertEqual(payload["input_script"], "start-screen")
             self.assertEqual(payload["inputScript"], "start-screen")
-            self.assertTrue(payload["stream_shaders"])
+            self.assertNotIn("stream_shaders", payload)
             self.assertEqual(payload["stream_threshold_mb"], 24.5)
             self.assertEqual(
                 payload["boot_options"],
@@ -1475,7 +1470,6 @@ class BootFlagsAndOptionsTests(unittest.TestCase):
                 "60000",
                 "--input-script",
                 "start-screen",
-                "--stream-shaders",
                 "--stream-threshold-mb",
                 "32",
             )
@@ -1487,7 +1481,7 @@ class BootFlagsAndOptionsTests(unittest.TestCase):
                 {"max_dispatches": 5000, "max_wall_ms": 60000, "report_to_log": True},
             )
             self.assertEqual(sessions[0]["input_script"], "start-screen")
-            self.assertTrue(sessions[0]["stream_shaders"])
+            self.assertNotIn("stream_shaders", sessions[0])
             self.assertEqual(sessions[0]["stream_threshold_mb"], 32.0)
             self.assertEqual(
                 sessions[0]["boot_options"],
@@ -1562,7 +1556,6 @@ class BootFlagsAndOptionsTests(unittest.TestCase):
                 frame_interval_s=1.0,
                 encode_mp4=False,
                 input_script="start-screen",
-                stream_shaders=True,
                 stream_threshold_mb=48.0,
                 boot_options={"report_to_log": True, "max_wall_ms": 15000},
                 popen_fn=fake_popen,
@@ -1574,7 +1567,7 @@ class BootFlagsAndOptionsTests(unittest.TestCase):
             self.assertEqual(len(navigated_urls), 1)
             self.assertIn("smoke=1", navigated_urls[0])
             self.assertIn("inputScript=start-screen", navigated_urls[0])
-            self.assertIn("streamShaders=1", navigated_urls[0])
+            self.assertNotIn("streamShaders=", navigated_urls[0])
             self.assertIn("streamThresholdMb=48", navigated_urls[0])
             self.assertEqual(observed_smoke_boot_opts, [{"max_wall_ms": 15000, "report_to_log": True}])
             # Smoke mode must never touch repo boot_dir
@@ -1602,7 +1595,6 @@ class BootFlagsAndOptionsTests(unittest.TestCase):
                 "summary-check",
                 "--input-script",
                 "start-screen",
-                "--stream-shaders",
                 "--stream-threshold-mb",
                 "16",
                 "--report-to-log",
@@ -1619,7 +1611,6 @@ class BootFlagsAndOptionsTests(unittest.TestCase):
                 "fallbackDrawCount": 2,
                 "validationErrorCount": 1,
                 "inputScript": "start-screen",
-                "streamShaders": True,
                 "streamThresholdMb": 16.0,
             }
             self.assertEqual(report["summary"], expected_summary)
@@ -1631,13 +1622,13 @@ class BootFlagsAndOptionsTests(unittest.TestCase):
 
             self.assertEqual(telemetry["summary"], expected_summary)
             self.assertEqual(telemetry["inputScript"], "start-screen")
-            self.assertTrue(telemetry["stream_shaders"])
+            self.assertNotIn("stream_shaders", telemetry)
             self.assertEqual(telemetry["stream_threshold_mb"], 16.0)
             self.assertEqual(telemetry["boot_options"], {"report_to_log": True})
 
             self.assertEqual(cmd_meta["input_script"], "start-screen")
             self.assertEqual(cmd_meta["inputScript"], "start-screen")
-            self.assertTrue(cmd_meta["stream_shaders"])
+            self.assertNotIn("stream_shaders", cmd_meta)
             self.assertEqual(cmd_meta["stream_threshold_mb"], 16.0)
             self.assertEqual(cmd_meta["boot_options"], {"report_to_log": True})
             self.assertIn("input_script: start-screen", out)
@@ -2185,11 +2176,10 @@ class HudMp4AndNewPresetsTests(unittest.TestCase):
                 8080,
                 smoke=True,
                 input_script="chrome-menu-flow",
-                stream_shaders=True,
                 stream_threshold_mb=32.0,
                 hide_hud=True,
             ),
-            "http://127.0.0.1:8080/?smoke=1&inputScript=chrome-menu-flow&streamShaders=1&streamThresholdMb=32&hud=0",
+            "http://127.0.0.1:8080/?smoke=1&inputScript=chrome-menu-flow&streamThresholdMb=32&hud=0",
         )
 
         with tempfile.TemporaryDirectory() as d:
@@ -5174,7 +5164,7 @@ class Orch14DumpPipelinesStagingAndTelemetryTests(unittest.TestCase):
             touch(pack, fx.base, "WGPKv2-payload")
             touch(sidecar, fx.base, '{"schema":"playgta6-stage-reflection","stages":{}}')
 
-            # 1. With --stream-shaders, unambiguous pack dir is served directly in place (zero copy!)
+            # 1. With prefer_in_place=True, unambiguous pack dir is served directly in place (zero copy!)
             copy_calls: list[tuple[Path, Path]] = []
 
             def fail_if_copied(src: Path, dst: Path) -> None:
@@ -5183,17 +5173,17 @@ class Orch14DumpPipelinesStagingAndTelemetryTests(unittest.TestCase):
 
             stage_dir = fx.build / "staged-shaders"
             served_dir, staged = rbb.prepare_shader_serving_dir(
-                pack, stage_dir, stream_shaders=True, copy_fn=fail_if_copied
+                pack, stage_dir, prefer_in_place=True, copy_fn=fail_if_copied
             )
             self.assertEqual(served_dir, pack_dir)
             self.assertEqual(copy_calls, [])
             self.assertTrue(all(item["method"] == "in_place" and not item["copied"] for item in staged))
 
-            # 2. Without --stream-shaders, same-volume staging uses hardlinks (zero copy!) and prunes stale packs
+            # 2. With prefer_in_place=False, same-volume staging uses hardlinks (zero copy!) and prunes stale packs
             stale = stage_dir / "stale_old.wgsl.pack"
             touch(stale, fx.base, "OLD")
             served_dir2, staged2 = rbb.prepare_shader_serving_dir(
-                pack, stage_dir, stream_shaders=False, copy_fn=fail_if_copied
+                pack, stage_dir, prefer_in_place=False, copy_fn=fail_if_copied
             )
             self.assertEqual(served_dir2, stage_dir)
             self.assertEqual(copy_calls, [])
@@ -5211,7 +5201,7 @@ class Orch14DumpPipelinesStagingAndTelemetryTests(unittest.TestCase):
                 raise OSError("EXDEV cross-device link")
 
             served_dir3, staged3 = rbb.prepare_shader_serving_dir(
-                pack, stage_dir3, stream_shaders=False, link_fn=fake_xdev_link, copy_fn=fail_if_copied
+                pack, stage_dir3, prefer_in_place=False, link_fn=fake_xdev_link, copy_fn=fail_if_copied
             )
             self.assertEqual(served_dir3, pack_dir)
             self.assertEqual(copy_calls, [])
@@ -5223,7 +5213,7 @@ class Orch14DumpPipelinesStagingAndTelemetryTests(unittest.TestCase):
             self.assertFalse(rbb.can_serve_shader_pack_in_place(pack))
             stage_dir4 = fx.build / "staged-shaders-isolated"
             served_dir4, staged4 = rbb.prepare_shader_serving_dir(
-                pack, stage_dir4, stream_shaders=True, copy_fn=fail_if_copied
+                pack, stage_dir4, prefer_in_place=True, copy_fn=fail_if_copied
             )
             self.assertEqual(served_dir4, stage_dir4)
             self.assertEqual(staged4[0]["method"], "hardlink")

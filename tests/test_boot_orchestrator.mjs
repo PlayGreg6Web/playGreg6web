@@ -2907,7 +2907,7 @@ test('W309 preserves W258 buffer release across all concurrent preload stages an
 });
 
 // ---------------------------------------------------------------------------------------------
-// Orch-23: Skip full shader-pack preload when streamShaders=true or pack >= 128 MiB threshold
+// Orch-23: Skip full shader-pack preload when pack >= 64 MiB auto-streaming threshold
 // ---------------------------------------------------------------------------------------------
 
 const pgimPreloaderMod = require('../web/runtime/pgim_preloader.js');
@@ -2981,17 +2981,27 @@ function buildSyntheticWgpkBytes() {
   return bytes;
 }
 
-test('Orch-23 streamShaders=true omits shaderPackUrl from preloadBootBundle and granular preloadShaderPack while keeping sidecar', async () => {
-  const headOrGetShaderCalls = [];
+test('Orch-23 custom streamThresholdBytes omits oversized shaderPackUrl from preloadBootBundle and granular preloadShaderPack while keeping sidecar', async () => {
+  const getShaderCalls = [];
+  const headShaderCalls = [];
   const fetchImpl = async (url, init = {}) => {
     const method = (init.method || 'GET').toUpperCase();
     if (String(url).includes('splash.wgsl.pack')) {
-      headOrGetShaderCalls.push({ url, method });
-      throw new Error(`Unexpected ${method} on ${url} when streamShaders=true`);
+      if (method === 'HEAD') {
+        headShaderCalls.push(url);
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-length': String(128 * 1024 * 1024), 'accept-ranges': 'bytes' }),
+        };
+      }
+      getShaderCalls.push({ url, method });
+      throw new Error(`Unexpected ${method} on ${url} above streamThresholdBytes`);
     }
     return {
       ok: true,
       status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
       async json() {
         return readyStatus({
           shaderPackUrl: '/data/shaders/splash.wgsl.pack',
@@ -3010,7 +3020,7 @@ test('Orch-23 streamShaders=true omits shaderPackUrl from preloadBootBundle and 
     fetchImpl,
     preloader,
     splashOverlay: overlay,
-    streamShaders: true,
+    streamThresholdBytes: 64 * 1024 * 1024,
     releasePreloadBuffers: false,
     preloadReflectionSidecar: async (url) => {
       sidecarUrls.push(url);
@@ -3023,7 +3033,8 @@ test('Orch-23 streamShaders=true omits shaderPackUrl from preloadBootBundle and 
 
   const res = await orchestrator.start();
   assert.equal(res.ok, true);
-  assert.equal(headOrGetShaderCalls.length, 0, 'streamShaders=true must not fetch or HEAD splash.wgsl.pack');
+  assert.equal(getShaderCalls.length, 0, 'oversized pack must not GET splash.wgsl.pack');
+  assert.equal(headShaderCalls.length, 1);
   assert.equal(preloader.calls.length, 1);
   assert.equal(preloader.calls[0].shaderPackUrl, null, 'shaderPackUrl must be omitted from preloadBootBundle');
   assert.equal(preloader.calls[0].pgimUrl, '/data/boot/GTA6.pgim');
@@ -3031,16 +3042,16 @@ test('Orch-23 streamShaders=true omits shaderPackUrl from preloadBootBundle and 
   assert.deepEqual(sidecarUrls, ['/data/shaders/splash.wgsl.pack.reflect.json']);
   assert.equal(launches[0].assets.shaderPackUrl, '/data/shaders/splash.wgsl.pack');
   assert.equal(launches[0].bundle.shaderPackSkipped, true);
-  assert.equal(launches[0].bundle.shaderPackSkipReason, 'stream-shaders');
+  assert.equal(launches[0].bundle.shaderPackSkipReason, 'exceeds-preload-threshold');
   assert.ok(
-    overlay.progresses.some((e) => e.phase === 'skipped' && e.asset === 'shaderPack' && e.reason === 'stream-shaders')
+    overlay.progresses.some((e) => e.phase === 'skipped' && e.asset === 'shaderPack' && e.reason === 'exceeds-preload-threshold')
   );
 
   // 2. Granular preloadShaderPack path
   let granularShaderPackCalls = 0;
   const granularOrchestrator = new BootOrchestrator({
     fetchImpl,
-    streamShaders: true,
+    streamThresholdBytes: 64 * 1024 * 1024,
     releasePreloadBuffers: false,
     preloader: {
       preloadPgim: async () => ({ header: { magic: 'PGIM' }, bytesLoaded: 64 }),
@@ -3053,7 +3064,7 @@ test('Orch-23 streamShaders=true omits shaderPackUrl from preloadBootBundle and 
   });
   const granularRes = await granularOrchestrator.start();
   assert.equal(granularRes.ok, true);
-  assert.equal(granularShaderPackCalls, 0, 'streamShaders=true must skip granular preloadShaderPack');
+  assert.equal(granularShaderPackCalls, 0, 'oversized pack must skip granular preloadShaderPack');
   assert.equal(granularRes.bundle.shaderPackBytes, null);
   assert.equal(granularRes.bundle.shaderPackSkipped, true);
 });

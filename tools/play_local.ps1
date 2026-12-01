@@ -7,9 +7,8 @@
 .NOTES
   Stop: close the Chrome window or press Ctrl+C here; the server stops with this script.
   At the end it prints the one-line Stopped/Crashed verdict (tools/stop_message.py) from the run's boot-report.json; on a crash send that run dir (docs/WHEN_IT_CRASHES.md).
-  -Prebuilt: play the build made by tools/update_prebuilt.ps1 -Web (dir: -PrebuiltDir, else $env:PLAYGTA6_PREBUILT_WEB_DIR, else <data root>\prebuilt-web (-DataRoot / $env:PLAYGTA6_DATA_ROOT), else %LOCALAPPDATA%\playgta6\prebuilt-web; -BuildDir is ignored). Never builds (-TrustBuild semantics); prints its source commit and how far behind origin/main it is.
-  -StreamShaders [-StreamPack file]: serve the FULL std pack (WGPK v2 + .reflect.json; -StreamPack, else $env:PLAYGTA6_NATIVE_SHADER_PACK) with HTTP Range and open the page with ?streamShaders=1 (staged by hard link into a separate dir). With -Prebuilt this is the default when that pack exists; -NoStreamShaders forces the staged v1 subset.
-  -LowRam / -NoLowRam: force 16 GB low-RAM browser mode ON/OFF (V8 lazy/no-tier-up Wasm flags, bounded pthread pool=4 & build/link jobs, Range-streamed v2 shaders when available, ramProfile=low; 100% lossless). Auto-enabled when host RAM <= 20 GB unless -NoLowRam is passed.
+  -Prebuilt: play the build made by tools/update_prebuilt.ps1 -Web (dir: -PrebuiltDir, else $env:PLAYGTA6_PREBUILT_WEB_DIR, else <data root>\prebuilt-web (-DataRoot / $env:PLAYGTA6_DATA_ROOT), else %LOCALAPPDATA%\playgta6\prebuilt-web; -BuildDir is ignored). Never builds (-TrustBuild semantics); prints its source commit and how far behind origin/main it is. When -ShaderPack is omitted and $env:PLAYGTA6_NATIVE_SHADER_PACK points at a valid WGPK v2 pack + .reflect.json, -Prebuilt serves that full pack (the browser auto-streams packs > 64 MiB via HTTP Range); otherwise it falls back to the staged v1 subset.
+  -LowRam / -NoLowRam: force 16 GB low-RAM browser mode ON/OFF (V8 lazy/no-tier-up Wasm flags, bounded pthread pool=4 & build/link jobs, ramProfile=low; 100% lossless). Auto-enabled when host RAM <= 20 GB unless -NoLowRam is passed.
   -SkipShader <hash[]>: each hash becomes its own --skip-shader (appended as ?skipShaders=... to quarantine draws/dispatches). -SafeSkips forwards --safe-skips (?safeSkips=1, known GPU-hang shader 0x1d5ef96dc60f41ea).
   -PipelineDump <dir>: pipeline dump directory (or $env:PLAYGTA6_PIPELINE_DUMP, else auto-detected work/pipeline_dump_*) used to auto-repack stale/unstamped shader packs via tools/build_shader_pack.ps1 before launch.
   -SkipShaderRepack / -AllowStale: bypass automatic shader repacking (and pass --allow-stale to run_browser_boot.py -> serve_local.py; the browser HUD displays an amber STALE BUILD badge).
@@ -31,9 +30,6 @@ param(
     [switch]$NoBuild,
     [switch]$TrustBuild,
     [switch]$Prebuilt,
-    [switch]$StreamShaders,
-    [switch]$NoStreamShaders,
-    [string]$StreamPack = $env:PLAYGTA6_NATIVE_SHADER_PACK,
     [string]$PrebuiltDir = $env:PLAYGTA6_PREBUILT_WEB_DIR,
     [switch]$LowRam,
     [switch]$NoLowRam,
@@ -87,6 +83,7 @@ if ($LowRam) {
 }
 if ($Update) { & python (Join-Path $PSScriptRoot "repo_update.py") update --repo $repo }
 & python (Join-Path $PSScriptRoot "repo_update.py") check --repo $repo
+$useFullPackStageDir = $false
 if ($Prebuilt) {
     if (-not $PrebuiltDir) { $PrebuiltDir = Get-Pg6DataDir "prebuilt-web" }
     $PrebuiltDir = [System.IO.Path]::GetFullPath($PrebuiltDir)
@@ -99,29 +96,30 @@ if ($Prebuilt) {
     & python (Join-Path $PSScriptRoot "prebuilt_web.py") info --prebuilt $PrebuiltDir --repo $repo
     if ($DryRun) { Write-Host "[dry-run] python tools/prebuilt_stale.py --prebuilt $PrebuiltDir --repo $repo --web" }
     try { & python (Join-Path $PSScriptRoot "prebuilt_stale.py") --prebuilt $PrebuiltDir --repo $repo --web } catch { }
-    # Full std pack (WGPK v2) streamed with HTTP Range (?streamShaders=1); the staged v1 subset is the fallback.
-    if (-not $NoStreamShaders -and -not $ShaderPack -and -not $StreamShaders) {
-        $found = (& python (Join-Path $PSScriptRoot "prebuilt_web.py") stream-pack --env "$StreamPack") | Select-Object -Last 1
-        if ($found) { $StreamShaders = $true; $StreamPack = $found }
+    # Full std pack (WGPK v2, auto HTTP Range streamed > 64 MiB); the staged v1 subset is the fallback.
+    if (-not $ShaderPack -and $env:PLAYGTA6_NATIVE_SHADER_PACK) {
+        $found = (& python (Join-Path $PSScriptRoot "prebuilt_web.py") stream-pack --env "$env:PLAYGTA6_NATIVE_SHADER_PACK") | Select-Object -Last 1
+        if ($LASTEXITCODE -eq 0 -and $found) {
+            $ShaderPack = $found
+            $useFullPackStageDir = $true
+            Write-Host "Using the full shader pack $ShaderPack (WGPK v2, auto HTTP Range streaming > 64 MiB)."
+        }
     }
-    if (-not $ShaderPack -and -not $StreamShaders) {
+    if (-not $ShaderPack) {
         $staged = Get-ChildItem -LiteralPath (Join-Path $PrebuiltDir "build\staged-shaders") -Filter *.pack -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($staged) { $ShaderPack = $staged.FullName }
     }
 }
-if ($StreamShaders -and $NoStreamShaders) { throw "-StreamShaders and -NoStreamShaders are exclusive." }
 if ($PthreadPoolSize -lt 0) { throw "-PthreadPoolSize must be >= 1." }
-if ($effectiveLowRam -and -not $NoStreamShaders -and -not $ShaderPack -and -not $StreamShaders -and $StreamPack) {
+if ($effectiveLowRam -and -not $ShaderPack -and $env:PLAYGTA6_NATIVE_SHADER_PACK) {
     try {
-        $found = (& python (Join-Path $PSScriptRoot "prebuilt_web.py") stream-pack --env "$StreamPack") | Select-Object -Last 1
-        if ($LASTEXITCODE -eq 0 -and $found) { $StreamShaders = $true; $StreamPack = $found }
+        $found = (& python (Join-Path $PSScriptRoot "prebuilt_web.py") stream-pack --env "$env:PLAYGTA6_NATIVE_SHADER_PACK") | Select-Object -Last 1
+        if ($LASTEXITCODE -eq 0 -and $found) {
+            $ShaderPack = $found
+            $useFullPackStageDir = $true
+            Write-Host "Using the full shader pack $ShaderPack (WGPK v2, auto HTTP Range streaming > 64 MiB)."
+        }
     } catch { }
-}
-if ($StreamShaders) {
-    if (-not $StreamPack) { throw "-StreamShaders needs a v2 pack: pass -StreamPack <file> or set PLAYGTA6_NATIVE_SHADER_PACK." }
-    $ShaderPack = (& python (Join-Path $PSScriptRoot "prebuilt_web.py") stream-pack --explicit "$StreamPack") | Select-Object -Last 1
-    if ($LASTEXITCODE -ne 0 -or -not $ShaderPack) { throw "-StreamShaders: no usable WGPK v2 pack ($StreamPack)." }
-    Write-Host "Streaming the full shader pack $ShaderPack (WGPK v2, HTTP Range, ?streamShaders=1)."
 }
 if (-not $Exe -or -not $GameDir) { throw "Pass -Exe and -GameDir (or set PLAYGTA6_EXE / GTA6_GAME_DIR)." }
 if (-not $ShaderPack) {
@@ -196,11 +194,9 @@ $argv = @("tools/run_browser_boot.py", "--preset", "long", "--name", $Name, "--h
 if ($Chrome) { $argv += @("--chrome", $Chrome) }
 if ($ShaderPack) { $argv += @("--shader-pack", $ShaderPack) }
 if ($InputScript -and $InputScript -ne "none") { $argv += @("--input-script", $InputScript) }
-if ($StreamShaders) {
-    $argv += @("--stream-shaders", "--shader-stage-dir", (Join-Path $repo "work\staged-shaders-stream"))
-    if ($Prebuilt) { $argv[$argv.IndexOf("--shader-stage-dir") + 1] = (Join-Path $PrebuiltDir "build\staged-shaders-stream") }
-} elseif ($NoStreamShaders) {
-    $argv += "--no-stream-shaders"
+if ($useFullPackStageDir) {
+    $stageDir = if ($Prebuilt) { Join-Path $PrebuiltDir "build\staged-shaders-stream" } else { Join-Path $repo "work\staged-shaders-stream" }
+    $argv += @("--shader-stage-dir", $stageDir)
 }
 if ($effectiveLowRam) {
     $argv += "--low-ram"

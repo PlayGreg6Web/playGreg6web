@@ -975,7 +975,7 @@ test('W125: .reflect.json and boot-options.json load in 1 HTTP fetch, release on
   assert.ok(reflectBytes.byteLength > 4 * 65536, 'Synthetic .reflect.json must exceed 4 x 64 KiB chunks');
 
   const bootOptionsBytes = utf8Encoder.encode(
-    JSON.stringify({ streamShaders: true, shaderPack: 'shaders/splash.wgsl.pack' }),
+    JSON.stringify({ shaderPack: 'shaders/splash.wgsl.pack' }),
   );
 
   const mock = createMockRangeFetch(

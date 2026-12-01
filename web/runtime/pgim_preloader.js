@@ -68,7 +68,7 @@
   const DEFAULT_OPFS_CACHE_MODE = 'auto';
   /** Default auto-stream threshold (64 MiB; matches web/workers/wgpu_worker.js and config_and_urls.js). */
   const DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES = 64 * 1024 * 1024;
-  /** Default auto-stream threshold for plain URLs without `?streamShaders` (matches web/workers/wgpu_worker.js). */
+  /** Default auto-stream threshold for shader pack Range streaming (matches web/workers/wgpu_worker.js). */
   const DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES = DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES;
 
   // Exclusive immutable PGIM preload -> HTTPFS handoff channel (#2076).
@@ -249,31 +249,15 @@
     return true;
   }
 
-  function resolveShaderPackPreloadPolicy({ streamShaders, streamThresholdBytes } = {}) {
+  function resolveShaderPackPreloadPolicy({ streamThresholdBytes } = {}) {
     const validThreshold =
       typeof streamThresholdBytes === 'number' &&
       Number.isSafeInteger(streamThresholdBytes) &&
-      streamThresholdBytes >= 0
+      streamThresholdBytes > 0
         ? streamThresholdBytes
-        : undefined;
-    if (streamShaders === true) {
-      return {
-        skipFullPreload: true,
-        maxPreloadBytes:
-          validThreshold !== undefined && validThreshold > 0
-            ? validThreshold
-            : DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES,
-      };
-    }
-    if (streamShaders === false) {
-      return { skipFullPreload: false, maxPreloadBytes: 0 };
-    }
-    if (validThreshold !== undefined) {
-      return { skipFullPreload: false, maxPreloadBytes: validThreshold };
-    }
+        : DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES;
     return {
-      skipFullPreload: false,
-      maxPreloadBytes: DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES,
+      maxPreloadBytes: validThreshold,
     };
   }
 
@@ -2709,7 +2693,6 @@
     nowFn = now,
     useSharedArrayBuffer = false,
     targetBuffer = null,
-    streamShaders = undefined,
     streamThresholdBytes = undefined,
   } = {}) {
     const impl =
@@ -2806,11 +2789,10 @@
     this.nowFn = nowFn;
     this.useSharedArrayBuffer = Boolean(useSharedArrayBuffer);
     this.targetBuffer = targetBuffer;
-    this.streamShaders = typeof streamShaders === 'boolean' ? streamShaders : undefined;
     this.streamThresholdBytes =
       typeof streamThresholdBytes === 'number' &&
       Number.isSafeInteger(streamThresholdBytes) &&
-      streamThresholdBytes >= 0
+      streamThresholdBytes > 0
         ? streamThresholdBytes
         : undefined;
     this._telemetryRun = null;
@@ -4974,12 +4956,11 @@
    */
   async preloadShaderPack(
     url,
-    { onProgress, signal, chunkSize, chunkBytes, concurrency, streamShaders, streamThresholdBytes } = {}
+    { onProgress, signal, chunkSize, chunkBytes, concurrency, streamThresholdBytes } = {}
   ) {
     if (typeof url !== 'string' || url.length === 0) throw new TypeError('shader pack url must be a non-empty string');
     const transfer = this._resolveTransferConfig({ chunkSize, chunkBytes, concurrency });
     const policy = resolveShaderPackPreloadPolicy({
-      streamShaders: streamShaders !== undefined ? streamShaders : this.streamShaders,
       streamThresholdBytes:
         streamThresholdBytes !== undefined ? streamThresholdBytes : this.streamThresholdBytes,
     });
@@ -4989,37 +4970,6 @@
     try {
       throwIfAborted(activeSignal);
       const started = this._now();
-      if (policy.skipFullPreload) {
-        if (typeof onProgress === 'function') {
-          onProgress({
-            phase: 'skipped',
-            reason: 'stream-shaders',
-            loadedBytes: 0,
-            totalBytes: 0,
-            pct: 100,
-          });
-        }
-        run.complete(0);
-        const stats = run.snapshot();
-        return {
-          buffer: null,
-          bytes: null,
-          bytesLoaded: 0,
-          totalBytes: 0,
-          skipped: true,
-          skipReason: 'stream-shaders',
-          transport: 'stream-deferred',
-          chunksFetched: 0,
-          durationMs: this._elapsedSince(started),
-          elapsedMs: stats.elapsedMs,
-          bytesPerSec: stats.bytesPerSec,
-          peakBytesPerSec: stats.peakBytesPerSec,
-          throughputMBps: stats.throughputMBps,
-          parallelMode: false,
-          retryCount: stats.retryCount,
-          abortedCount: stats.abortedCount,
-        };
-      }
       const emit = makeEmitter(onProgress);
       const fetched = await this._fetchAsset(url, 'WGPK shader pack', activeSignal, emit, run, true, {
         allowParallelRange: true,
@@ -5167,7 +5117,6 @@
     concurrency,
     opfsValidateWithHead,
     validateWithHead,
-    streamShaders,
     streamThresholdBytes,
     handoffToken = null,
   } = {}) {
@@ -5178,7 +5127,6 @@
     }
     const transfer = this._resolveTransferConfig({ chunkSize, chunkBytes, concurrency });
     const shaderPolicy = resolveShaderPackPreloadPolicy({
-      streamShaders: streamShaders !== undefined ? streamShaders : this.streamShaders,
       streamThresholdBytes:
         streamThresholdBytes !== undefined ? streamThresholdBytes : this.streamThresholdBytes,
     });
@@ -5261,30 +5209,14 @@
 
       const shaderPackTask = !shaderPackUrl
         ? Promise.resolve(null)
-        : shaderPolicy.skipFullPreload
-          ? Promise.resolve().then(() => {
-              timingMs.shaderPack = 0;
-              shaderPackSkipInfo = { reason: 'stream-shaders', totalBytes: null };
-              if (typeof onProgress === 'function') {
-                onProgress({
-                  phase: 'skipped',
-                  asset: 'shaderPack',
-                  reason: 'stream-shaders',
-                  loadedBytes: 0,
-                  totalBytes: 0,
-                  pct: 100,
-                });
-              }
-              return null;
-            })
-          : optionalAsset(
-              'shaderPack',
-              shaderPackUrl,
-              'WGPK shader pack',
-              validateWgslPackBytes,
-              true,
-              shaderPolicy.maxPreloadBytes
-            );
+        : optionalAsset(
+            'shaderPack',
+            shaderPackUrl,
+            'WGPK shader pack',
+            validateWgslPackBytes,
+            true,
+            shaderPolicy.maxPreloadBytes
+          );
 
       const tasks = [
         timed('pgim', () =>

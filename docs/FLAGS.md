@@ -176,8 +176,7 @@ Fixed thread bookkeeping (no switch): exact Wasm64-equivalent thread count with 
 | `update_prebuilt -FetchWinSdk` | asks | fetch the Windows SDK NuGet packages without asking (to build the patched Dawn) | #2641, #2615 | n/a |
 | `update_prebuilt -SkipSmoke` | smoke on | skip the ~75 s headless menu-flow smoke boot that gates the swap | #1862 | n/a |
 | `update_prebuilt -Web` | native | build the browser prebuilt (`play_local -Prebuilt`; dir `-Dir`, `PLAYGTA6_PREBUILT_WEB_DIR`, else `<data root>\prebuilt-web`) | #1862 | n/a |
-| `play_local -Prebuilt` / `-PrebuiltDir` | off | play the browser build made by `update_prebuilt.ps1 -Web` without compiling | #1862 | n/a |
-| `play_local -StreamShaders [-StreamPack f]` / `-NoStreamShaders` | on with `-Prebuilt` if the pack exists | serve the full std pack with HTTP Range and open `?streamShaders=1` (64 MiB auto range streaming is the default, #2598) | #2598 | n/a |
+| `play_local -Prebuilt` / `-PrebuiltDir` | off | play the browser build made by `update_prebuilt.ps1 -Web` without compiling (serves `$env:PLAYGTA6_NATIVE_SHADER_PACK` via automatic >64 MiB HTTP Range streaming when present, else falls back to the staged v1 subset) | #1862, #2598 | n/a |
 | `play_local -LowRam` / `-NoLowRam` / `-PthreadPoolSize N` | auto on when host RAM <= 20 GB (`PLAYGTA6_HOST_RAM_GB` overrides) | 16 GB browser mode: lazy Wasm flags, bounded pthread pool, ramProfile=low | #2419, #1077 | n/a |
 | `play_local -SkipShader` / `-SafeSkips` | none / off | `?skipShaders=` / `?safeSkips=1` (browser shader quarantine) | #2562 | n/a |
 | `play_local -SkipShaderRepack` / `-AllowStale` | off | bypass automatic shader repacking / allow a stale build (amber STALE BUILD badge) | #2579 | n/a |

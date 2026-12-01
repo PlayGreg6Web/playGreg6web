@@ -214,10 +214,9 @@ A browser pack built only from `pack-rdna2 --max-wgsl-bytes` can miss shaders th
 **Full shader pack (default for `-Prebuilt`).** When `$env:PLAYGTA6_NATIVE_SHADER_PACK` names a WGPK **v2** std pack with its
 `.reflect.json` sidecar, `-Prebuilt` serves that whole pack (no 256 KiB cap, all stages) instead of the staged v1 subset.
 The web runtime automatically streams any WGPK pack larger than 64 MiB on demand with HTTP `Range` (the local server `server/serve_local.py` answers 206),
-even on a plain URL without `?streamShaders=1` (`?streamShaders=1` remains accepted; `?streamShaders=0` opts out, and small packs `<= 64 MiB` load directly in memory).
-The pack is hard-linked (else copied) into its own `build/staged-shaders-stream/` so `/shaders/` holds only that pack. `-StreamPack <file>` picks another
-pack, `-StreamShaders` forces it without `-Prebuilt` (stage dir `work/staged-shaders-stream`), `-NoStreamShaders` forces the v1 subset; an explicit
-`-ShaderPack` also wins. A missing/v1 pack or missing sidecar silently falls back to the subset (an explicit `-StreamPack` errors instead).
+while small packs `<= 64 MiB` load directly in memory.
+Unambiguous packs are served in place (zero copy) or hard-linked (else copied) into `build/staged-shaders-stream/` so `/shaders/` holds only that pack.
+An explicit `-ShaderPack <file>` always wins; a missing/v1 `$env:PLAYGTA6_NATIVE_SHADER_PACK` or missing sidecar silently falls back to the staged subset.
 `.	ools\play_local.ps1 -Prebuilt -Exe ... -GameDir ...` is all you need.
 Each run gets a unique name (`play-local-YYYYMMDD-HHMMSS`, override with `-Name`), so reruns never collide.
 

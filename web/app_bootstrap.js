@@ -373,7 +373,6 @@ export function bootstrapPlayGta6App(options = {}) {
   const baseDumpConfig = resolveDumpConfigOverride(options, parsedUrlOptions);
   const resolvedBootUrlOptions = Object.freeze({
     inputScript: baseInputScript,
-    streamShaders: baseStreamConfig.streamShaders,
     streamThresholdMb: baseStreamConfig.streamThresholdMb,
     streamThresholdBytes: baseStreamConfig.streamThresholdBytes,
     dumpPipelines: baseDumpConfig.dumpPipelines,
@@ -383,7 +382,6 @@ export function bootstrapPlayGta6App(options = {}) {
     holdUntilVisible: resolvedHoldUntilVisible,
     bcpackTables: resolvedBcpackTables,
   });
-  const baseStreamExplicitDisabled = baseStreamConfig.streamShaders === false;
 
   const smokeDemoOptions =
     options.smokeDemoOptions && typeof options.smokeDemoOptions === 'object'
@@ -427,7 +425,6 @@ export function bootstrapPlayGta6App(options = {}) {
     startOverrideWgslSubgroupsPackUrl: null,
     latestDiscoveredBootAssets: { ...initialBootAssets },
     activeStreamConfig: baseStreamConfig,
-    activeStreamExplicitDisabled: baseStreamExplicitDisabled,
     activeDumpConfig: baseDumpConfig,
     configuredInputScript: baseInputScript,
     activeInputScript: null,
@@ -749,16 +746,9 @@ export function bootstrapPlayGta6App(options = {}) {
     }
     if (
       state.activeStreamConfig &&
-      state.activeStreamConfig.streamShaders === true &&
       isPositiveFinite(state.activeStreamConfig.streamThresholdBytes)
     ) {
-      fields.streamShaders = true;
       fields.streamThresholdBytes = state.activeStreamConfig.streamThresholdBytes;
-    } else if (
-      (state.activeStreamConfig && state.activeStreamConfig.streamShaders === false) ||
-      state.activeStreamExplicitDisabled
-    ) {
-      fields.streamShaders = false;
     }
     if (state.activeDumpConfig && state.activeDumpConfig.dumpPipelines === true) {
       fields.dumpPipelines = true;
@@ -1300,7 +1290,7 @@ export function bootstrapPlayGta6App(options = {}) {
       : typeof PgimPreloaderCtor === 'function'
         ? ((ownsPgimPreloader = true),
           new PgimPreloaderCtor({
-            ...buildPreloaderStreamOptions(baseStreamConfig, baseStreamExplicitDisabled),
+            ...buildPreloaderStreamOptions(baseStreamConfig),
             ...pgimPreloaderOptions,
             ...(resolvedPgimOpfsCache !== undefined ? { opfsCache: resolvedPgimOpfsCache } : {}),
             ...(resolvedPgimOpfsCacheVersion !== undefined
@@ -2033,11 +2023,7 @@ export function bootstrapPlayGta6App(options = {}) {
       nowFn: bootOrchestratorOptions.nowFn || now,
       ...(bootOrchestratorOptions.getStreamConfig === undefined
         ? {
-            getStreamConfig: () =>
-              buildPreloaderStreamOptions(
-                state.activeStreamConfig,
-                state.activeStreamExplicitDisabled
-              ),
+            getStreamConfig: () => buildPreloaderStreamOptions(state.activeStreamConfig),
           }
         : {}),
       onLaunchRuntime: async (bootPayload) => {
@@ -2235,8 +2221,6 @@ export function bootstrapPlayGta6App(options = {}) {
     }
     stopActiveInputScript();
     state.activeStreamConfig = resolveStreamConfigOverride(startOpts, baseStreamConfig);
-    state.activeStreamExplicitDisabled =
-      Boolean(state.activeStreamConfig && state.activeStreamConfig.streamShaders === false);
     state.activeDumpConfig = resolveDumpConfigOverride(startOpts, baseDumpConfig);
     const desiredInputScript = resolveInputScriptOverride(startOpts, baseInputScript);
     state.configuredInputScript = desiredInputScript;

@@ -351,7 +351,7 @@ class TestArtifactStamps(unittest.TestCase):
         Path(f"{pack}.interstage.json").write_text("{}", encoding="utf-8")
         Path(f"{pack}.stamp.json").write_text("{}", encoding="utf-8")
 
-        entries = run_browser_boot.plan_shader_staging(pack, stage_dir, stream_shaders=False)
+        entries = run_browser_boot.plan_shader_staging(pack, stage_dir, prefer_in_place=False)
         kinds = {e["kind"] for e in entries}
         self.assertIn("shader_pack", kinds)
         self.assertIn("stage_reflection", kinds)

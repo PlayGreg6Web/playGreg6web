@@ -458,7 +458,8 @@ test('loader_asset_manifest standalone behaviors: boot payloads, manifest/locate
   assert.equal(inits.ioTransferList.length, 1);
   assert.strictEqual(inits.ioTransferList[0], pgimBuf);
   assert.equal(inits.gpuInit.shaderPackBuffer, shaderBuf);
-  assert.equal(inits.gpuInit.streamShaders, true);
+  assert.equal(inits.gpuInit.streamThresholdBytes, 64 * 1024 * 1024);
+  assert.equal('streamShaders' in inits.gpuInit, false);
   assert.equal(inits.gpuTransferList.length, 2);
   assert.strictEqual(inits.gpuTransferList[0], canvas);
   assert.strictEqual(inits.gpuTransferList[1], shaderBuf);

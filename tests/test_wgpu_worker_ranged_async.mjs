@@ -484,9 +484,8 @@ test('W159 exports DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES (64 MiB) and resol
   assert.equal(resolveShaderPackStreamThresholdBytes(null, null), 64 * 1024 * 1024);
   assert.equal(resolveShaderPackStreamThresholdBytes({}, {}), 64 * 1024 * 1024);
 
-  // Explicit 0 or streamShaders: false disables ranged streaming.
+  // Explicit streamThresholdBytes: 0 overrides fallback; positive streamThresholdBytes overrides default.
   assert.equal(resolveShaderPackStreamThresholdBytes({ streamThresholdBytes: 0 }, null), 0);
-  assert.equal(resolveShaderPackStreamThresholdBytes({ streamShaders: false }, null), 0);
   assert.equal(
     resolveShaderPackStreamThresholdBytes(
       { streamThresholdBytes: 0 },
@@ -495,21 +494,7 @@ test('W159 exports DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES (64 MiB) and resol
     0
   );
   assert.equal(
-    resolveShaderPackStreamThresholdBytes(
-      { streamShaders: false },
-      { streamThresholdBytes: 64 * 1024 * 1024 }
-    ),
-    0
-  );
-  assert.equal(
-    resolveShaderPackStreamThresholdBytes({ streamShaders: false, streamThresholdBytes: 1024 }, null),
-    0
-  );
-
-  // Explicit streamShaders: true uses 64 MiB; explicit streamThresholdBytes overrides it.
-  assert.equal(resolveShaderPackStreamThresholdBytes({ streamShaders: true }, null), 64 * 1024 * 1024);
-  assert.equal(
-    resolveShaderPackStreamThresholdBytes({ streamShaders: true, streamThresholdBytes: 32 * 1024 * 1024 }, null),
+    resolveShaderPackStreamThresholdBytes({ streamThresholdBytes: 32 * 1024 * 1024 }, null),
     32 * 1024 * 1024
   );
 
@@ -623,12 +608,12 @@ test('W159 auto-enables HTTP 206 Range streaming by default for >128 MiB packs o
 });
 
 // ---------------------------------------------------------------------------
-// 3. Explicit opt-out (`streamThresholdBytes: 0` or `streamShaders: false`)
+// 3. Internal low-level `streamThresholdBytes: 0` full-buffer override
 // ---------------------------------------------------------------------------
 
-test('W159 explicit streamThresholdBytes: 0 and streamShaders: false disable auto-streaming and force full-buffer GET', async () => {
+test('W159 explicit streamThresholdBytes: 0 forces full-buffer GET on low-level WgpuCommandProcessor', async () => {
   const { buffer } = buildSamplePack();
-  const LARGE_REPORTED_SIZE = 512 * 1024 * 1024; // 512 MiB (> 128 MiB)
+  const LARGE_REPORTED_SIZE = 512 * 1024 * 1024; // 512 MiB (> 64 MiB)
 
   // 3a. Explicit streamThresholdBytes: 0 on loadShaderPackUrl.
   const netZero = createSyntheticRangePackServer(buffer, {
@@ -659,7 +644,7 @@ test('W159 explicit streamThresholdBytes: 0 and streamShaders: false disable aut
   assert.equal(procZero.shaderModules.get(1).source, 'pack');
   assert.equal(procZero.getStats().rangedShaderFetches, 0);
 
-  // 3b. Explicit streamShaders: false on processor constructor & worker handler message.
+  // 3b. Explicit streamThresholdBytes: 0 on processor constructor & worker handler message.
   const netFalse = createSyntheticRangePackServer(buffer, {
     reportedTotalBytes: LARGE_REPORTED_SIZE,
   });
@@ -667,7 +652,7 @@ test('W159 explicit streamThresholdBytes: 0 and streamShaders: false disable aut
   const procFalse = new WgpuCommandProcessor(mockFalse.device, mockFalse.ctx, {
     format: 'bgra8unorm',
     wgslPackCache: new WgslPackCache(),
-    streamShaders: false,
+    streamThresholdBytes: 0,
   });
   const handlerFalse = createWgpuWorkerHandler({
     processor: procFalse,
@@ -1908,7 +1893,6 @@ test('pending ranged-streaming render pipelines skip SetPipeline/DrawIndexed wit
   const processor = new WgpuCommandProcessor(mock.device, mock.ctx, {
     format: 'bgra8unorm',
     enableShaderFallback: false,
-    streamShaders: true,
   });
   const rsHandler = installRenderStatePackets(processor);
 
@@ -1983,7 +1967,7 @@ test('pending ranged-streaming render pipelines skip SetPipeline/DrawIndexed wit
   processor.destroy();
 });
 
-test('live Chrome streamShaders=1 + asyncPipelines: rejected fallback PSO stays pending with 0 errors and upgrades cleanly; dedupe microtask gap stays pending', async () => {
+test('live Chrome auto Range streaming + asyncPipelines: rejected fallback PSO stays pending with 0 errors and upgrades cleanly; dedupe microtask gap stays pending', async () => {
   const { buffer, dataStart } = buildSamplePack();
   const net = createSyntheticRangePackServer(buffer, {
     reportedTotalBytes: 7_510_000_000,
@@ -1994,7 +1978,6 @@ test('live Chrome streamShaders=1 + asyncPipelines: rejected fallback PSO stays 
   const mock = createRichW185MockWebGpu({ asyncPipelines: true });
   const processor = new WgpuCommandProcessor(mock.device, mock.ctx, {
     format: 'bgra8unorm',
-    streamShaders: true,
     enableShaderFallback: true,
     deferRangedFallbackPipelines: false,
   });

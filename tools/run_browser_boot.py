@@ -8,7 +8,7 @@
         [--capture-frames [DIR]] [--capture-interval-sec SEC] [--mp4] [--mp4-fps FPS]
         [--mp4-skip-black] [--hide-hud] [--hold-until-visible auto|on|off]
         [--baseline NAME|DIR]
-        [--input-script PRESET] [--shader-stage-dir DIR] [--stream-shaders | --no-stream-shaders]
+        [--input-script PRESET] [--shader-stage-dir DIR]
         [--stream-threshold-mb MB] [--low-ram | --no-low-ram] [--pthread-pool-size N]
         [--safe-skips] [--skip-shader HASH]
         [--boot-options JSON|FILE] [--report-to-log] [--max-wall-ms MS] [--dump-pipelines]
@@ -1093,14 +1093,12 @@ def format_low_ram_banner(
     pthread_pool_size: int | None,
     jobs: int,
     link_jobs: int | None,
-    stream_shaders: bool,
 ) -> str:
     """Format a sanitized one-line `[low-ram]` summary banner."""
     parts = [
         f"v8={' '.join(js_flags)}",
         f"pthread_pool={pthread_pool_size}" if pthread_pool_size is not None else "pthread_pool=default",
         f"jobs={jobs}" + (f"/link={link_jobs}" if link_jobs is not None else ""),
-        f"streamShaders={'1' if stream_shaders else '0'}",
         "ramProfile=low",
     ]
     return sanitize_text(
@@ -1464,16 +1462,34 @@ def _atomic_hardlink_file(
         raise
 
 
+DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES = 64 * 1024 * 1024
+
+
+def _should_prefer_in_place_shader_serving(
+    shader_pack: Path | None,
+    stream_threshold_mb: float | None = None,
+) -> bool:
+    """Return True when serving `shader_pack.parent` directly in place should be preferred (zero copy)."""
+    if shader_pack is None:
+        return False
+    if stream_threshold_mb is not None or is_streamable_wgpk_v2_pack(shader_pack):
+        return True
+    try:
+        return shader_pack.is_file() and shader_pack.stat().st_size > DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES
+    except OSError:
+        return False
+
+
 def plan_shader_staging(
     shader_pack: Path | None,
     stage_dir: Path,
     *,
-    stream_shaders: bool = False,
+    prefer_in_place: bool = False,
 ) -> list[dict[str, str]]:
     """Plan zero-copy/atomic staging of `--shader-pack` plus `<pack>.reflect.json` and `reflection-manifest.json`."""
     if shader_pack is None:
         return []
-    in_place = bool(stream_shaders and can_serve_shader_pack_in_place(shader_pack))
+    in_place = bool(prefer_in_place and can_serve_shader_pack_in_place(shader_pack))
     target_dir = shader_pack.parent if in_place else stage_dir
     method = "in_place" if in_place else "hardlink_or_copy"
     entries: list[dict[str, str]] = [
@@ -1579,7 +1595,7 @@ def stage_shader_pack(
     if not shader_pack.is_file():
         raise RunnerError(f"shader pack not found: {basename_label(shader_pack)}")
     stage_dir.mkdir(parents=True, exist_ok=True)
-    planned = plan_shader_staging(shader_pack, stage_dir, stream_shaders=False)
+    planned = plan_shader_staging(shader_pack, stage_dir, prefer_in_place=False)
     _prune_stale_staged_shader_packs(stage_dir, {item["name"] for item in planned})
     staged: list[dict[str, Any]] = []
     for item in planned:
@@ -1626,14 +1642,15 @@ def prepare_shader_serving_dir(
     shader_pack: Path,
     stage_dir: Path,
     *,
-    stream_shaders: bool = False,
+    prefer_in_place: bool = False,
     link_fn: Callable[[Path, Path], Any] = os.link,
     copy_fn: Callable[[Path, Path], None] = atomic_copy_file,
 ) -> tuple[Path, list[dict[str, Any]]]:
     """Resolve the `/shaders/` serving directory without copying multi-GB packs unnecessarily.
 
-    - With `--stream-shaders`, serves `shader_pack.parent` directly in place whenever `serve_local.py`
-      would discover `shader_pack` as the active pack (zero copy, works across drives).
+    - When `prefer_in_place=True` (e.g. WGPK v2 / large packs > 64 MiB), serves `shader_pack.parent`
+      directly in place whenever `serve_local.py` would discover `shader_pack` as the active pack
+      (zero copy, works across drives).
     - Otherwise stages into `stage_dir` using zero-copy hardlinks first (`os.link`); if a cross-volume
       hardlink fails and in-place serving is unambiguous, serves `shader_pack.parent` in place rather
       than copying multi-GB packs; only falls back to `atomic_copy_file` when isolated staging is required.
@@ -1642,8 +1659,8 @@ def prepare_shader_serving_dir(
         raise RunnerError(f"shader pack not found: {basename_label(shader_pack)}")
 
     in_place_ok = can_serve_shader_pack_in_place(shader_pack)
-    if stream_shaders and in_place_ok:
-        planned = plan_shader_staging(shader_pack, stage_dir, stream_shaders=True)
+    if prefer_in_place and in_place_ok:
+        planned = plan_shader_staging(shader_pack, stage_dir, prefer_in_place=True)
         return (
             shader_pack.parent,
             [
@@ -1659,7 +1676,7 @@ def prepare_shader_serving_dir(
         )
 
     stage_dir.mkdir(parents=True, exist_ok=True)
-    planned = plan_shader_staging(shader_pack, stage_dir, stream_shaders=False)
+    planned = plan_shader_staging(shader_pack, stage_dir, prefer_in_place=False)
     _prune_stale_staged_shader_packs(stage_dir, {item["name"] for item in planned})
     staged: list[dict[str, Any]] = []
     for idx, item in enumerate(planned):
@@ -1733,7 +1750,7 @@ def atomic_write_bytes(payload: bytes, dst: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# URL query options (--input-script, --stream-shaders, --stream-threshold-mb)
+# URL query options (--input-script, --stream-threshold-mb)
 # & validated boot-options.json staging
 # ---------------------------------------------------------------------------
 
@@ -1848,7 +1865,6 @@ def build_target_url(
     *,
     smoke: bool = False,
     input_script: str | None = None,
-    stream_shaders: bool = False,
     stream_threshold_mb: float | None = None,
     hide_hud: bool = False,
     hold_until_visible: str | None = None,
@@ -1865,8 +1881,6 @@ def build_target_url(
     clean_script = validate_input_script_preset(input_script)
     if clean_script is not None:
         params.append(("inputScript", clean_script))
-    if stream_shaders:
-        params.append(("streamShaders", "1"))
     clean_threshold = validate_stream_threshold_mb(stream_threshold_mb)
     if clean_threshold is not None:
         params.append(("streamThresholdMb", format_stream_threshold_mb(clean_threshold)))
@@ -3090,7 +3104,6 @@ class BrowserSessionResult:
     warnings: list[str] = field(default_factory=list)
     target_url: str = ""
     input_script: str | None = None
-    stream_shaders: bool = False
     stream_threshold_mb: float | None = None
     low_ram: bool = False
     safe_skips: bool = False
@@ -5613,7 +5626,6 @@ def run_browser_session(
     capture_frames_dir: Path | None = None,
     capture_interval_sec: float | None = None,
     input_script: str | None = None,
-    stream_shaders: bool = False,
     stream_threshold_mb: float | None = None,
     low_ram: bool = False,
     safe_skips: bool = False,
@@ -5667,7 +5679,6 @@ def run_browser_session(
         server_port,
         smoke=smoke,
         input_script=clean_input_script,
-        stream_shaders=stream_shaders,
         stream_threshold_mb=clean_threshold_mb,
         hide_hud=effective_hide_hud,
         hold_until_visible=clean_hold_until_visible,
@@ -5720,7 +5731,6 @@ def run_browser_session(
         send_input=bool(cdp_send_input or clean_input_script is not None),
         input_mode=input_mode,
         dump_pipelines=effective_dump_pipelines,
-        stream_shaders=bool(stream_shaders or clean_threshold_mb is not None),
         stream_threshold_mb=clean_threshold_mb,
         low_ram=bool(low_ram),
         safe_skips=effective_safe_skips,
@@ -6413,7 +6423,6 @@ def build_boot_report(
     smoke: bool,
     preset: str,
     input_script: str | None = None,
-    stream_shaders: bool = False,
     stream_threshold_mb: float | None = None,
     low_ram: bool = False,
     safe_skips: bool = False,
@@ -6433,9 +6442,6 @@ def build_boot_report(
     )
     effective_stream_threshold_mb = (
         stream_threshold_mb if stream_threshold_mb is not None else session.stream_threshold_mb
-    )
-    effective_stream_shaders = bool(
-        stream_shaders or session.stream_shaders or effective_stream_threshold_mb is not None
     )
     effective_boot_options = boot_options if boot_options is not None else session.boot_options
     effective_gpu_adapter = _extract_gpu_adapter(session, probe)
@@ -6574,8 +6580,6 @@ def build_boot_report(
         summary["playabilityState"] = effective_playability_state
     if effective_m4_milestones:
         summary["m4_milestones"] = dict(effective_m4_milestones)
-    if effective_stream_shaders:
-        summary["streamShaders"] = True
     if effective_stream_threshold_mb is not None:
         summary["streamThresholdMb"] = effective_stream_threshold_mb
     if session.capture_frames_enabled or session.captured_frames or session.non_black_canvas_frames is not None:
@@ -6781,7 +6785,6 @@ def build_telemetry_payload(
     preset: str,
     headless: bool,
     input_script: str | None = None,
-    stream_shaders: bool = False,
     stream_threshold_mb: float | None = None,
     low_ram: bool = False,
     safe_skips: bool = False,
@@ -6802,9 +6805,6 @@ def build_telemetry_payload(
     )
     effective_stream_threshold_mb = (
         stream_threshold_mb if stream_threshold_mb is not None else session.stream_threshold_mb
-    )
-    effective_stream_shaders = bool(
-        stream_shaders or session.stream_shaders or effective_stream_threshold_mb is not None
     )
     effective_boot_options = boot_options if boot_options is not None else session.boot_options
     effective_gpu_adapter = _extract_gpu_adapter(session, probe)
@@ -6859,8 +6859,6 @@ def build_telemetry_payload(
         summary["playabilityState"] = effective_playability_state
     if effective_m4_milestones:
         summary["m4_milestones"] = dict(effective_m4_milestones)
-    if effective_stream_shaders:
-        summary["streamShaders"] = True
     if effective_stream_threshold_mb is not None:
         summary["streamThresholdMb"] = effective_stream_threshold_mb
     if session.capture_frames_enabled or session.captured_frames or session.non_black_canvas_frames is not None:
@@ -6949,7 +6947,6 @@ def build_telemetry_payload(
         "fps_p50_window": effective_rolling_fps["fps_p50_window"],
         "fps_max_window": effective_rolling_fps["fps_max_window"],
         "windows_ge_30fps_pct": effective_rolling_fps["windows_ge_30fps_pct"],
-        "stream_shaders": effective_stream_shaders,
         "stream_threshold_mb": effective_stream_threshold_mb,
         "boot_options": dict(effective_boot_options) if effective_boot_options is not None else None,
         "elapsed_ms": round(float(session.elapsed_ms), 2),
@@ -7711,23 +7708,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="stage --shader-pack here instead of <build-dir>/staged-shaders (the server serves it at /shaders/; "
         "use a separate dir for a full WGPK v2 pack so it is not mixed with another pack)",
     )
-    stream_group = p.add_mutually_exclusive_group()
-    stream_group.add_argument(
-        "--stream-shaders",
-        action="store_true",
-        help="append streamShaders=1 to the target URL and serve unambiguous packs in-place (web auto-streams >64 MiB packs by default)",
-    )
-    stream_group.add_argument(
-        "--no-stream-shaders",
-        action="store_true",
-        help="disable automatic Range shader streaming (e.g. in low-RAM mode)",
-    )
     p.add_argument(
         "--stream-threshold-mb",
         type=float,
         default=None,
         metavar="MB",
-        help="positive finite MiB threshold appended as streamThresholdMb=<N> to the target URL",
+        help="positive finite MiB threshold appended as streamThresholdMb=<N> to the target URL (default 64 MiB auto HTTP Range streaming)",
     )
     p.add_argument(
         "--safe-skips",
@@ -7907,8 +7893,6 @@ def _run(
     effective_link_jobs: int | None = LOW_RAM_MAX_LINK_JOBS if low_ram_enabled else None
 
     input_script = validate_input_script_preset(args.input_script)
-    stream_shaders = bool(args.stream_shaders)
-    no_stream_shaders = bool(args.no_stream_shaders)
     stream_threshold_mb = validate_stream_threshold_mb(args.stream_threshold_mb)
     safe_skips = bool(args.safe_skips)
     skip_shaders = validate_skip_shaders(args.skip_shader)
@@ -7956,16 +7940,12 @@ def _run(
         exe = resolve_against_repo(env["PLAYGTA6_EXE"], repo)
     game_dir = None if args.smoke else _resolve_game_dir(args, env, repo)
     shader_pack = resolve_against_repo(args.shader_pack, repo) if args.shader_pack else None
-    if low_ram_enabled and not no_stream_shaders and not stream_shaders:
-        if shader_pack is None and not args.smoke:
-            env_v2_raw = (env.get("PLAYGTA6_NATIVE_SHADER_PACK") or "").strip()
-            if env_v2_raw:
-                env_v2_path = resolve_against_repo(env_v2_raw, repo)
-                if is_streamable_wgpk_v2_pack(env_v2_path):
-                    shader_pack = env_v2_path
-                    stream_shaders = True
-        elif shader_pack is not None and is_streamable_wgpk_v2_pack(shader_pack):
-            stream_shaders = True
+    if low_ram_enabled and shader_pack is None and not args.smoke:
+        env_v2_raw = (env.get("PLAYGTA6_NATIVE_SHADER_PACK") or "").strip()
+        if env_v2_raw:
+            env_v2_path = resolve_against_repo(env_v2_raw, repo)
+            if is_streamable_wgpk_v2_pack(env_v2_path):
+                shader_pack = env_v2_path
     shader_stage_dir = (
         resolve_against_repo(args.shader_stage_dir, repo) if args.shader_stage_dir else build_dir / "staged-shaders"
     )
@@ -7978,7 +7958,6 @@ def _run(
                 pthread_pool_size=effective_pthread_pool_size,
                 jobs=effective_jobs,
                 link_jobs=effective_link_jobs,
-                stream_shaders=bool(stream_shaders or stream_threshold_mb is not None),
             ),
             file=sys.stderr,
             flush=True,
@@ -8029,9 +8008,9 @@ def _run(
             link_jobs=effective_link_jobs,
         )
 
-    effective_stream_shaders_flag = bool(stream_shaders or stream_threshold_mb is not None)
+    prefer_in_place_shaders = _should_prefer_in_place_shader_serving(shader_pack, stream_threshold_mb)
     shader_plan = (
-        plan_shader_staging(shader_pack, shader_stage_dir, stream_shaders=effective_stream_shaders_flag)
+        plan_shader_staging(shader_pack, shader_stage_dir, prefer_in_place=prefer_in_place_shaders)
         if shader_pack is not None
         else []
     )
@@ -8043,7 +8022,7 @@ def _run(
 
     effective_shaders_dir: Path | None = None
     if shader_pack is not None:
-        if effective_stream_shaders_flag and can_serve_shader_pack_in_place(shader_pack):
+        if prefer_in_place_shaders and can_serve_shader_pack_in_place(shader_pack):
             effective_shaders_dir = shader_pack.parent
         else:
             effective_shaders_dir = shader_stage_dir
@@ -8104,7 +8083,6 @@ def _run(
             preview_port or "<ephemeral>",
             smoke=args.smoke,
             input_script=input_script,
-            stream_shaders=stream_shaders,
             stream_threshold_mb=stream_threshold_mb,
             hide_hud=hide_hud,
             hold_until_visible=hold_until_visible,
@@ -8128,7 +8106,6 @@ def _run(
                 "input_mode": input_mode,
                 "input_script": input_script,
                 "inputScript": input_script,
-                "stream_shaders": stream_shaders,
                 "stream_threshold_mb": stream_threshold_mb,
                 "safe_skips": safe_skips,
                 "skip_shaders": list(skip_shaders),
@@ -8198,7 +8175,7 @@ def _run(
         effective_shaders_dir, staged_shaders = prepare_shader_serving_dir(
             shader_pack,
             shader_stage_dir,
-            stream_shaders=effective_stream_shaders_flag,
+            prefer_in_place=prefer_in_place_shaders,
         )
 
     staged_boot_options: dict[str, Any] | None = None
@@ -8276,7 +8253,6 @@ def _run(
             "hide_hud": hide_hud,
             "hold_until_visible": hold_until_visible,
             "input_script": input_script,
-            "stream_shaders": stream_shaders,
             "stream_threshold_mb": stream_threshold_mb,
             "low_ram": low_ram_enabled,
             "safe_skips": safe_skips,
@@ -8313,7 +8289,6 @@ def _run(
                 smoke=args.smoke,
                 preset=args.preset,
                 input_script=input_script,
-                stream_shaders=stream_shaders,
                 stream_threshold_mb=stream_threshold_mb,
                 safe_skips=safe_skips,
                 skip_shaders=skip_shaders,
@@ -8349,7 +8324,6 @@ def _run(
                 "hide_hud": hide_hud,
                 "hold_until_visible": hold_until_visible,
                 "input_script": input_script,
-                "stream_shaders": stream_shaders,
                 "stream_threshold_mb": stream_threshold_mb,
                 "low_ram": low_ram_enabled,
                 "safe_skips": safe_skips,
@@ -8388,7 +8362,6 @@ def _run(
                 smoke=args.smoke,
                 preset=args.preset,
                 input_script=input_script,
-                stream_shaders=stream_shaders,
                 stream_threshold_mb=stream_threshold_mb,
                 safe_skips=safe_skips,
                 skip_shaders=skip_shaders,
@@ -8422,7 +8395,6 @@ def _run(
         preset=args.preset,
         headless=args.headless,
         input_script=input_script,
-        stream_shaders=stream_shaders,
         stream_threshold_mb=stream_threshold_mb,
         safe_skips=safe_skips,
         skip_shaders=skip_shaders,
@@ -8450,7 +8422,6 @@ def _run(
             "scripted_inputs_sent": telemetry_payload.get("scripted_inputs_sent", session.scripted_inputs_sent),
             "input_script": input_script,
             "inputScript": input_script,
-            "stream_shaders": stream_shaders,
             "stream_threshold_mb": stream_threshold_mb,
             "safe_skips": safe_skips,
             "skip_shaders": list(skip_shaders),

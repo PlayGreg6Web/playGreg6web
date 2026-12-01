@@ -119,17 +119,11 @@ export function resolveInputScriptStartOptions(preset, callerOptions) {
     : { startOn: 'FIRST_VISIBLE_FRAME' };
 }
 
-export function buildPreloaderStreamOptions(streamConfig, explicitDisabled) {
-  if (streamConfig && streamConfig.streamShaders === true) {
+export function buildPreloaderStreamOptions(streamConfig) {
+  if (streamConfig && isPositiveFinite(streamConfig.streamThresholdBytes)) {
     return {
-      streamShaders: true,
-      ...(isPositiveFinite(streamConfig.streamThresholdBytes)
-        ? { streamThresholdBytes: streamConfig.streamThresholdBytes }
-        : {}),
+      streamThresholdBytes: streamConfig.streamThresholdBytes,
     };
-  }
-  if (explicitDisabled === true || (streamConfig && streamConfig.streamShaders === false)) {
-    return { streamShaders: false };
   }
   return {};
 }
@@ -179,7 +173,6 @@ const ADAPTER_FALLBACK_KEYS = Object.freeze([
 const BOOT_URL_PROPS = Object.freeze(['url', 'path', 'href']);
 const EMPTY_BOOT_URL_OPTIONS = Object.freeze({
   inputScript: null,
-  streamShaders: true,
   streamThresholdMb: DEFAULT_STREAM_SHADERS_THRESHOLD_MB,
   streamThresholdBytes: DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES,
   dumpPipelines: false,
@@ -962,17 +955,15 @@ export function toUrlSearchParams(search) {
  * Pure URL query-parameter parser and sanitizer for bootstrap options:
  * - `?inputScript=<preset>` (case-insensitive, strictly allowlisted to known preset IDs:
  *   `start-screen`, `menu-flow`, `calibration-skip`, `intro-watch`, and valid presets in `INPUT_SCRIPT_PRESETS`)
- * - `?streamShaders=1|true` (enabled by default with 64 MiB auto-threshold; `?streamShaders=0|false` opts out)
- * - `?streamThresholdMb=<N>` (finite positive number clamped to safe bounds, converted to bytes; defaults to 64 MiB)
+ * - `?streamThresholdMb=<N>` (finite positive number clamped to safe bounds, converted to bytes; defaults to 64 MiB auto Range streaming)
  * - `?dumpPipelines=1|true` (enables opt-in MEMFS `/pg6_dump` pipeline dump sync in `loader.js`, default `false`)
  * - `?allowDumpWrites=1|true` (enables opt-in `/pg6_dump/*` write forwarding in `io_worker.js` to `/__pg6_dump/`, default `false`)
  *
  * @param {string|URLSearchParams|URL|Location|object|null|undefined} search
  * @returns {Readonly<{
  *   inputScript: string | null,
- *   streamShaders: boolean,
- *   streamThresholdMb: number | null,
- *   streamThresholdBytes: number | null,
+ *   streamThresholdMb: number,
+ *   streamThresholdBytes: number,
  *   dumpPipelines: boolean,
  *   allowDumpWrites: boolean,
  *   dumpEndpoint: string | null,
@@ -985,7 +976,6 @@ export function parseBootUrlOptions(search) {
   }
 
   const inputScript = sanitizeInputScriptPreset(getQueryParamInsensitive(params, 'inputScript'));
-  const streamFlag = parseBooleanQueryFlag(getQueryParamInsensitive(params, 'streamShaders'));
   const parsedThreshold = parseStreamThresholdMb(
     getQueryParamInsensitive(params, 'streamThresholdMb')
   );
@@ -996,23 +986,10 @@ export function parseBootUrlOptions(search) {
     getQueryParamInsensitive(params, 'allowDumpWrites')
   );
 
-  let streamShaders = true;
-  let streamThresholdMb = DEFAULT_STREAM_SHADERS_THRESHOLD_MB;
-  let streamThresholdBytes = DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES;
-
-  if (streamFlag === false) {
-    streamShaders = false;
-    streamThresholdMb = null;
-    streamThresholdBytes = null;
-  } else if (parsedThreshold !== null) {
-    streamShaders = true;
-    streamThresholdMb = parsedThreshold.mb;
-    streamThresholdBytes = parsedThreshold.bytes;
-  } else if (streamFlag === true) {
-    streamShaders = true;
-    streamThresholdMb = DEFAULT_STREAM_SHADERS_THRESHOLD_MB;
-    streamThresholdBytes = DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES;
-  }
+  const streamThresholdMb =
+    parsedThreshold !== null ? parsedThreshold.mb : DEFAULT_STREAM_SHADERS_THRESHOLD_MB;
+  const streamThresholdBytes =
+    parsedThreshold !== null ? parsedThreshold.bytes : DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES;
 
   const dumpPipelines = dumpPipelinesFlag === true;
   const allowDumpWrites = allowDumpWritesFlag === true;
@@ -1020,21 +997,12 @@ export function parseBootUrlOptions(search) {
 
   return Object.freeze({
     inputScript,
-    streamShaders,
     streamThresholdMb,
     streamThresholdBytes,
     dumpPipelines,
     allowDumpWrites,
     dumpEndpoint,
   });
-}
-
-export function isStreamShadersExplicitlyDisabledInSearch(search) {
-  const params = toUrlSearchParams(search);
-  if (!params) {
-    return false;
-  }
-  return parseBooleanQueryFlag(getQueryParamInsensitive(params, 'streamShaders')) === false;
 }
 
 export function sanitizeDumpEndpoint(raw) {
@@ -1137,9 +1105,6 @@ export function resolveStreamConfigOverride(source, base) {
   if (!source || typeof source !== 'object') {
     return base;
   }
-  const hasStreamFlag =
-    Object.prototype.hasOwnProperty.call(source, 'streamShaders') &&
-    source.streamShaders !== undefined;
   const hasThresholdBytes =
     Object.prototype.hasOwnProperty.call(source, 'streamThresholdBytes') &&
     source.streamThresholdBytes !== undefined;
@@ -1147,28 +1112,8 @@ export function resolveStreamConfigOverride(source, base) {
     Object.prototype.hasOwnProperty.call(source, 'streamThresholdMb') &&
     source.streamThresholdMb !== undefined;
 
-  if (!hasStreamFlag && !hasThresholdBytes && !hasThresholdMb) {
+  if (!hasThresholdBytes && !hasThresholdMb) {
     return base;
-  }
-
-  if (hasStreamFlag && source.streamShaders === false) {
-    return Object.freeze({
-      streamShaders: false,
-      streamThresholdMb: null,
-      streamThresholdBytes: null,
-    });
-  }
-
-  if (
-    hasThresholdBytes &&
-    source.streamThresholdBytes === 0 &&
-    !(hasStreamFlag && source.streamShaders === true)
-  ) {
-    return Object.freeze({
-      streamShaders: false,
-      streamThresholdMb: null,
-      streamThresholdBytes: null,
-    });
   }
 
   let bytes = null;
@@ -1190,20 +1135,8 @@ export function resolveStreamConfigOverride(source, base) {
 
   if (bytes !== null) {
     return Object.freeze({
-      streamShaders: true,
       streamThresholdMb: mb,
       streamThresholdBytes: bytes,
-    });
-  }
-
-  if (hasStreamFlag && source.streamShaders === true) {
-    if (base && base.streamShaders && isPositiveFinite(base.streamThresholdBytes)) {
-      return base;
-    }
-    return Object.freeze({
-      streamShaders: true,
-      streamThresholdMb: DEFAULT_STREAM_SHADERS_THRESHOLD_MB,
-      streamThresholdBytes: DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES,
     });
   }
 

@@ -15,7 +15,7 @@
   const DEFAULT_RELEASE_PRELOAD_BUFFERS = true;
   /** Default auto-stream threshold (64 MiB; matches web/workers/wgpu_worker.js and config_and_urls.js). */
   const DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES = 64 * 1024 * 1024;
-  /** Default auto-stream threshold for plain URLs without `?streamShaders` (matches web/workers/wgpu_worker.js). */
+  /** Default auto-stream threshold for shader pack Range streaming (matches web/workers/wgpu_worker.js). */
   const DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES = DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES;
   const MAX_DIAGNOSTIC_TEXT_LENGTH = 512;
   const FORBIDDEN_TASK_NAMES = Object.freeze(new Set(['__proto__', 'constructor', 'prototype']));
@@ -145,14 +145,6 @@
     return value;
   }
 
-  function normalizeOptionalStreamShaders(value) {
-    if (value === undefined || value === null) return undefined;
-    if (typeof value !== 'boolean') {
-      throw new TypeError('streamShaders must be a boolean or null');
-    }
-    return value;
-  }
-
   function normalizeOptionalStreamThresholdBytes(value) {
     if (value === undefined || value === null) return undefined;
     if (typeof value !== 'number') {
@@ -164,41 +156,15 @@
     return value;
   }
 
-  function resolveShaderPackStreamPolicy({ streamShaders, streamThresholdBytes } = {}) {
+  function resolveShaderPackStreamPolicy({ streamThresholdBytes } = {}) {
     const validThreshold =
       typeof streamThresholdBytes === 'number' &&
       Number.isSafeInteger(streamThresholdBytes) &&
-      streamThresholdBytes >= 0
+      streamThresholdBytes > 0
         ? streamThresholdBytes
-        : undefined;
-    if (streamShaders === true) {
-      return {
-        streamShaders: true,
-        skipFullPreload: true,
-        maxPreloadBytes:
-          validThreshold !== undefined && validThreshold > 0
-            ? validThreshold
-            : DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES,
-      };
-    }
-    if (streamShaders === false) {
-      return {
-        streamShaders: false,
-        skipFullPreload: false,
-        maxPreloadBytes: 0,
-      };
-    }
-    if (validThreshold !== undefined) {
-      return {
-        streamShaders: undefined,
-        skipFullPreload: false,
-        maxPreloadBytes: validThreshold,
-      };
-    }
+        : DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES;
     return {
-      streamShaders: undefined,
-      skipFullPreload: false,
-      maxPreloadBytes: DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES,
+      maxPreloadBytes: validThreshold,
     };
   }
 
@@ -1620,7 +1586,6 @@
         preloadShaderPackHeader = null,
         preloadReflectionSidecar = null,
         preloadTasks = null,
-        streamShaders = undefined,
         streamThresholdBytes = undefined,
         getStreamConfig = null,
         pgimHandoff = false,
@@ -1643,7 +1608,6 @@
       const resolvedPreloadShaderPackHeader = optionalFn(preloadShaderPackHeader, 'preloadShaderPackHeader');
       const resolvedPreloadReflectionSidecar = optionalFn(preloadReflectionSidecar, 'preloadReflectionSidecar');
       const resolvedPreloadTasks = normalizePreloadTasks(preloadTasks);
-      const resolvedStreamShaders = normalizeOptionalStreamShaders(streamShaders);
       const resolvedStreamThresholdBytes = normalizeOptionalStreamThresholdBytes(streamThresholdBytes);
       const resolvedGetStreamConfig = optionalFn(getStreamConfig, 'getStreamConfig');
 
@@ -1667,7 +1631,6 @@
       this._preloadShaderPackHeader = resolvedPreloadShaderPackHeader;
       this._preloadReflectionSidecar = resolvedPreloadReflectionSidecar;
       this._preloadTasks = resolvedPreloadTasks;
-      this._streamShaders = resolvedStreamShaders;
       this._streamThresholdBytes = resolvedStreamThresholdBytes;
       this._getStreamConfig = resolvedGetStreamConfig;
       this._pgimHandoff = pgimHandoff === true;
@@ -2456,12 +2419,6 @@
         }
       }
       const startConfig = this._activeStartStreamConfig;
-      const effectiveStreamShaders =
-        startConfig && startConfig.streamShaders !== undefined
-          ? startConfig.streamShaders
-          : dynamicConfig && dynamicConfig.streamShaders !== undefined
-            ? normalizeOptionalStreamShaders(dynamicConfig.streamShaders)
-            : this._streamShaders;
       const effectiveStreamThresholdBytes =
         startConfig && startConfig.streamThresholdBytes !== undefined
           ? startConfig.streamThresholdBytes
@@ -2469,7 +2426,6 @@
             ? normalizeOptionalStreamThresholdBytes(dynamicConfig.streamThresholdBytes)
             : this._streamThresholdBytes;
       return resolveShaderPackStreamPolicy({
-        streamShaders: effectiveStreamShaders,
         streamThresholdBytes: effectiveStreamThresholdBytes,
       });
     }
@@ -2523,17 +2479,12 @@
       let shaderPackSkipReason = null;
       let shaderPackProbedBytes = null;
 
-      if (assets.shaderPackUrl) {
-        if (shaderStreamPolicy.skipFullPreload) {
+      if (assets.shaderPackUrl && shaderStreamPolicy.maxPreloadBytes > 0) {
+        const probedBytes = await this._probeShaderPackSizeBytes(assets.shaderPackUrl, signal);
+        if (probedBytes !== null && probedBytes >= shaderStreamPolicy.maxPreloadBytes) {
           skipShaderPackFullPreload = true;
-          shaderPackSkipReason = 'stream-shaders';
-        } else if (shaderStreamPolicy.maxPreloadBytes > 0) {
-          const probedBytes = await this._probeShaderPackSizeBytes(assets.shaderPackUrl, signal);
-          if (probedBytes !== null && probedBytes >= shaderStreamPolicy.maxPreloadBytes) {
-            skipShaderPackFullPreload = true;
-            shaderPackSkipReason = 'exceeds-preload-threshold';
-            shaderPackProbedBytes = probedBytes;
-          }
+          shaderPackSkipReason = 'exceeds-preload-threshold';
+          shaderPackProbedBytes = probedBytes;
         }
       }
 
@@ -2607,9 +2558,6 @@
               bundleArgs.programManifestUrl = assets.programManifestUrl;
             }
             if (effectiveShaderPackUrl) {
-              if (typeof shaderStreamPolicy.streamShaders === 'boolean') {
-                bundleArgs.streamShaders = shaderStreamPolicy.streamShaders;
-              }
               bundleArgs.streamThresholdBytes = shaderStreamPolicy.maxPreloadBytes;
             }
             if (handoffToken) {
@@ -2659,9 +2607,6 @@
                 signal: taskSignal,
                 streamThresholdBytes: shaderStreamPolicy.maxPreloadBytes,
               };
-              if (typeof shaderStreamPolicy.streamShaders === 'boolean') {
-                shaderOpts.streamShaders = shaderStreamPolicy.streamShaders;
-              }
               return preloader.preloadShaderPack(effectiveShaderPackUrl, shaderOpts);
             },
           });
@@ -2995,17 +2940,13 @@
       if (outerSignal && typeof outerSignal.aborted !== 'boolean') {
         throw new TypeError('start({ signal }) requires an AbortSignal');
       }
-      const startStreamShaders =
-        options && Object.prototype.hasOwnProperty.call(options, 'streamShaders')
-          ? normalizeOptionalStreamShaders(options.streamShaders)
-          : undefined;
       const startStreamThresholdBytes =
         options && Object.prototype.hasOwnProperty.call(options, 'streamThresholdBytes')
           ? normalizeOptionalStreamThresholdBytes(options.streamThresholdBytes)
           : undefined;
       this._activeStartStreamConfig =
-        startStreamShaders !== undefined || startStreamThresholdBytes !== undefined
-          ? { streamShaders: startStreamShaders, streamThresholdBytes: startStreamThresholdBytes }
+        startStreamThresholdBytes !== undefined
+          ? { streamThresholdBytes: startStreamThresholdBytes }
           : null;
 
       const token = ++this._sessionToken;

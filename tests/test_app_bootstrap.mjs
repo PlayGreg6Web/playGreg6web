@@ -2415,13 +2415,12 @@ test('W117 parseBootUrlOptions and sanitizeInputScriptPreset parse valid options
   assert.equal(MAX_STREAM_THRESHOLD_MB, 4096);
   assert.equal(MAX_STREAM_THRESHOLD_BYTES, 4096 * 1024 * 1024);
 
-  // Empty / missing inputs return frozen defaults (smart 64 MiB auto-streaming enabled by default).
+  // Empty / missing inputs return frozen defaults (smart 64 MiB auto-streaming always enabled).
   for (const empty of [undefined, null, '', '?', '?foo=bar', {}, { search: '' }]) {
     const parsed = parseBootUrlOptions(empty);
     assert.equal(Object.isFrozen(parsed), true);
     assert.deepEqual(parsed, {
       inputScript: null,
-      streamShaders: true,
       streamThresholdMb: 64,
       streamThresholdBytes: 64 * 1024 * 1024,
       dumpPipelines: false,
@@ -2478,11 +2477,10 @@ test('W117 parseBootUrlOptions and sanitizeInputScriptPreset parse valid options
   assert.equal(sanitizeInputScriptPreset(null), null);
   assert.equal(sanitizeInputScriptPreset(123), null);
 
-  // streamShaders=1 / true enables default 64 MiB threshold.
-  for (const q of ['?streamShaders=1', '?streamShaders=true', '?streamShaders=TRUE', '?streamshaders=yes']) {
+  // Obsolete ?streamShaders query params are ignored and default 64 MiB auto-streaming stays active.
+  for (const q of ['?streamShaders=1', '?streamShaders=0', '?streamShaders=false', '?streamshaders=yes']) {
     assert.deepEqual(parseBootUrlOptions(q), {
       inputScript: null,
-      streamShaders: true,
       streamThresholdMb: 64,
       streamThresholdBytes: 64 * 1024 * 1024,
       dumpPipelines: false,
@@ -2491,19 +2489,9 @@ test('W117 parseBootUrlOptions and sanitizeInputScriptPreset parse valid options
     });
   }
 
-  // streamThresholdMb=32 resolves to exact 32 MiB bytes (both with and without streamShaders=1).
-  assert.deepEqual(parseBootUrlOptions('?streamShaders=1&streamThresholdMb=32'), {
-    inputScript: null,
-    streamShaders: true,
-    streamThresholdMb: 32,
-    streamThresholdBytes: 32 * 1024 * 1024,
-    dumpPipelines: false,
-    allowDumpWrites: false,
-    dumpEndpoint: null,
-  });
+  // streamThresholdMb=32 resolves to exact 32 MiB bytes.
   assert.deepEqual(parseBootUrlOptions('?streamThresholdMb=32'), {
     inputScript: null,
-    streamShaders: true,
     streamThresholdMb: 32,
     streamThresholdBytes: 32 * 1024 * 1024,
     dumpPipelines: false,
@@ -2514,7 +2502,6 @@ test('W117 parseBootUrlOptions and sanitizeInputScriptPreset parse valid options
   // Fractional MB and boundary clamping.
   assert.deepEqual(parseBootUrlOptions('?streamThresholdMb=0.5'), {
     inputScript: null,
-    streamShaders: true,
     streamThresholdMb: 0.5,
     streamThresholdBytes: 512 * 1024,
     dumpPipelines: false,
@@ -2523,7 +2510,6 @@ test('W117 parseBootUrlOptions and sanitizeInputScriptPreset parse valid options
   });
   assert.deepEqual(parseBootUrlOptions('?streamThresholdMb=999999'), {
     inputScript: null,
-    streamShaders: true,
     streamThresholdMb: MAX_STREAM_THRESHOLD_MB,
     streamThresholdBytes: MAX_STREAM_THRESHOLD_BYTES,
     dumpPipelines: false,
@@ -2531,34 +2517,12 @@ test('W117 parseBootUrlOptions and sanitizeInputScriptPreset parse valid options
     dumpEndpoint: null,
   });
   const tiny = parseBootUrlOptions('?streamThresholdMb=0.00000001');
-  assert.equal(tiny.streamShaders, true);
   assert.equal(tiny.streamThresholdBytes, 1);
-
-  // Explicit streamShaders=0 / false disables streaming even when streamThresholdMb is set.
-  assert.deepEqual(parseBootUrlOptions('?streamShaders=0&streamThresholdMb=32'), {
-    inputScript: null,
-    streamShaders: false,
-    streamThresholdMb: null,
-    streamThresholdBytes: null,
-    dumpPipelines: false,
-    allowDumpWrites: false,
-    dumpEndpoint: null,
-  });
-  assert.deepEqual(parseBootUrlOptions('?streamShaders=false'), {
-    inputScript: null,
-    streamShaders: false,
-    streamThresholdMb: null,
-    streamThresholdBytes: null,
-    dumpPipelines: false,
-    allowDumpWrites: false,
-    dumpEndpoint: null,
-  });
 
   // Invalid streamThresholdMb values are ignored without crashing and keep the default 64 MiB threshold.
   for (const badMb of ['0', '-5', 'NaN', 'Infinity', '-Infinity', 'abc', '0x10', '1e309', '']) {
     assert.deepEqual(parseBootUrlOptions(`?streamThresholdMb=${encodeURIComponent(badMb)}`), {
       inputScript: null,
-      streamShaders: true,
       streamThresholdMb: 64,
       streamThresholdBytes: 64 * 1024 * 1024,
       dumpPipelines: false,
@@ -2566,21 +2530,10 @@ test('W117 parseBootUrlOptions and sanitizeInputScriptPreset parse valid options
       dumpEndpoint: null,
     });
   }
-  // Invalid streamThresholdMb with valid streamShaders=1 falls back to default 64 MiB.
-  assert.deepEqual(parseBootUrlOptions('?streamShaders=1&streamThresholdMb=-10'), {
-    inputScript: null,
-    streamShaders: true,
-    streamThresholdMb: 64,
-    streamThresholdBytes: 64 * 1024 * 1024,
-    dumpPipelines: false,
-    allowDumpWrites: false,
-    dumpEndpoint: null,
-  });
 
-  // Combined inputScript + streamShaders + streamThresholdMb.
-  assert.deepEqual(parseBootUrlOptions('?inputScript=START-SCREEN&streamShaders=1&streamThresholdMb=32'), {
+  // Combined inputScript + streamThresholdMb.
+  assert.deepEqual(parseBootUrlOptions('?inputScript=START-SCREEN&streamThresholdMb=32'), {
     inputScript: 'start-screen',
-    streamShaders: true,
     streamThresholdMb: 32,
     streamThresholdBytes: 32 * 1024 * 1024,
     dumpPipelines: false,
@@ -2734,7 +2687,7 @@ test('W117 invalid/unsafe ?inputScript=../../evil is rejected and never passed t
   await app.destroy();
 });
 
-test('W117 plain URL defaults to 64 MiB auto-streaming while ?streamShaders=1, ?streamThresholdMb=32, and opt-outs forward cleanly', async () => {
+test('W117 plain URL defaults to 64 MiB auto-streaming and ?streamThresholdMb=32 / per-start overrides forward cleanly', async () => {
   async function launchWithUrl({ search, bootstrapOptions = {}, startOpts = undefined } = {}) {
     const clock = createClock(32000);
     const raf = createFakeRaf(clock);
@@ -2880,76 +2833,35 @@ test('W117 plain URL defaults to 64 MiB auto-streaming while ?streamShaders=1, ?
     if (priorNavigator) Object.defineProperty(globalThis, 'navigator', priorNavigator);
     else delete globalThis.navigator;
   }
-  assert.equal(defaultLaunch.bootUrlOptions.streamShaders, true);
+  assert.equal('streamShaders' in defaultLaunch.bootUrlOptions, false);
   assert.equal(defaultLaunch.bootUrlOptions.streamThresholdMb, 64);
   assert.equal(defaultLaunch.bootUrlOptions.streamThresholdBytes, 64 * 1024 * 1024);
-  assert.equal(defaultLaunch.workerCall.streamShaders, true);
+  assert.equal('streamShaders' in defaultLaunch.workerCall, false);
   assert.equal(defaultLaunch.workerCall.streamThresholdBytes, 64 * 1024 * 1024);
-  assert.equal(defaultLaunch.initPayload.streamShaders, true);
+  assert.equal('streamShaders' in defaultLaunch.initPayload, false);
   assert.equal(defaultLaunch.initPayload.streamThresholdBytes, 64 * 1024 * 1024);
 
-  // 2. ?streamShaders=1 remains harmlessly accepted with default 64 MiB streamThresholdBytes.
-  const defaultThresholdLaunch = await launchWithUrl({ search: '?streamShaders=1' });
-  assert.equal(defaultThresholdLaunch.bootUrlOptions.streamShaders, true);
-  assert.equal(defaultThresholdLaunch.bootUrlOptions.streamThresholdBytes, 64 * 1024 * 1024);
-  assert.equal(defaultThresholdLaunch.workerCall.streamShaders, true);
-  assert.equal(defaultThresholdLaunch.workerCall.streamThresholdBytes, 64 * 1024 * 1024);
-  assert.equal(defaultThresholdLaunch.initPayload.streamShaders, true);
-  assert.equal(defaultThresholdLaunch.initPayload.streamThresholdBytes, 64 * 1024 * 1024);
-
-  // 3. ?streamShaders=1&streamThresholdMb=32 forwards exact 32 MiB streamThresholdBytes.
-  const customThresholdLaunch = await launchWithUrl({
-    search: '?streamShaders=1&streamThresholdMb=32',
-  });
-  assert.equal(customThresholdLaunch.bootUrlOptions.streamShaders, true);
-  assert.equal(customThresholdLaunch.bootUrlOptions.streamThresholdMb, 32);
-  assert.equal(customThresholdLaunch.bootUrlOptions.streamThresholdBytes, 32 * 1024 * 1024);
-  assert.equal(customThresholdLaunch.workerCall.streamShaders, true);
-  assert.equal(customThresholdLaunch.workerCall.streamThresholdBytes, 32 * 1024 * 1024);
-  assert.equal(customThresholdLaunch.initPayload.streamShaders, true);
-  assert.equal(customThresholdLaunch.initPayload.streamThresholdBytes, 32 * 1024 * 1024);
-
-  // 4. ?streamThresholdMb=32 alone also sets 32 MiB threshold.
+  // 2. ?streamThresholdMb=32 forwards exact 32 MiB streamThresholdBytes.
   const thresholdOnlyLaunch = await launchWithUrl({ search: '?streamThresholdMb=32' });
-  assert.equal(thresholdOnlyLaunch.workerCall.streamShaders, true);
+  assert.equal(thresholdOnlyLaunch.bootUrlOptions.streamThresholdMb, 32);
+  assert.equal(thresholdOnlyLaunch.bootUrlOptions.streamThresholdBytes, 32 * 1024 * 1024);
   assert.equal(thresholdOnlyLaunch.workerCall.streamThresholdBytes, 32 * 1024 * 1024);
-  assert.equal(thresholdOnlyLaunch.initPayload.streamShaders, true);
   assert.equal(thresholdOnlyLaunch.initPayload.streamThresholdBytes, 32 * 1024 * 1024);
 
-  // 5. Explicit bootstrap option streamShaders: false overrides default / URL query params and propagates opt-out.
-  const disabledOverrideLaunch = await launchWithUrl({
-    search: '?streamShaders=1&streamThresholdMb=32',
-    bootstrapOptions: { streamShaders: false },
-  });
-  assert.equal(disabledOverrideLaunch.bootUrlOptions.streamShaders, false);
-  assert.equal(disabledOverrideLaunch.bootUrlOptions.streamThresholdBytes, null);
-  assert.equal(disabledOverrideLaunch.initPayload.streamShaders, false);
-  assert.equal('streamThresholdBytes' in disabledOverrideLaunch.initPayload, false);
-
-  // 5b. Explicit streamThresholdBytes: 0 or per-start streamShaders: false also opts out cleanly.
-  const disabledZeroBytesLaunch = await launchWithUrl({
+  // 3. Invalid streamThresholdBytes: 0 does not disable auto-streaming; keeps default 64 MiB.
+  const zeroBytesLaunch = await launchWithUrl({
     search: '',
     bootstrapOptions: { streamThresholdBytes: 0 },
   });
-  assert.equal(disabledZeroBytesLaunch.bootUrlOptions.streamShaders, false);
-  assert.equal(disabledZeroBytesLaunch.initPayload.streamShaders, false);
-  assert.equal('streamThresholdBytes' in disabledZeroBytesLaunch.initPayload, false);
+  assert.equal(zeroBytesLaunch.bootUrlOptions.streamThresholdBytes, 64 * 1024 * 1024);
+  assert.equal(zeroBytesLaunch.initPayload.streamThresholdBytes, 64 * 1024 * 1024);
 
-  const disabledStartOptLaunch = await launchWithUrl({
-    search: '',
-    startOpts: { streamShaders: false },
-  });
-  assert.equal(disabledStartOptLaunch.initPayload.streamShaders, false);
-  assert.equal('streamThresholdBytes' in disabledStartOptLaunch.initPayload, false);
-
-  // 6. Per-start override updates streamThresholdBytes cleanly.
+  // 4. Per-start override updates streamThresholdBytes cleanly.
   const perStartLaunch = await launchWithUrl({
-    search: '?streamShaders=1&streamThresholdMb=32',
+    search: '?streamThresholdMb=32',
     startOpts: { streamThresholdMb: 16 },
   });
-  assert.equal(perStartLaunch.workerCall.streamShaders, true);
   assert.equal(perStartLaunch.workerCall.streamThresholdBytes, 16 * 1024 * 1024);
-  assert.equal(perStartLaunch.initPayload.streamShaders, true);
   assert.equal(perStartLaunch.initPayload.streamThresholdBytes, 16 * 1024 * 1024);
 });
 
@@ -2979,7 +2891,6 @@ test('W184 parseBootUrlOptions and sanitizeInputScriptPreset support menu-flow, 
     assert.equal(Object.isFrozen(parsed), true);
     assert.deepEqual(parsed, {
       inputScript: null,
-      streamShaders: true,
       streamThresholdMb: 64,
       streamThresholdBytes: 64 * 1024 * 1024,
       dumpPipelines: true,
@@ -3001,7 +2912,6 @@ test('W184 parseBootUrlOptions and sanitizeInputScriptPreset support menu-flow, 
     assert.equal(Object.isFrozen(parsed), true);
     assert.deepEqual(parsed, {
       inputScript: null,
-      streamShaders: true,
       streamThresholdMb: 64,
       streamThresholdBytes: 64 * 1024 * 1024,
       dumpPipelines: false,
@@ -3019,11 +2929,10 @@ test('W184 parseBootUrlOptions and sanitizeInputScriptPreset support menu-flow, 
   // Combined query with all options active.
   assert.deepEqual(
     parseBootUrlOptions(
-      '?inputScript=Menu-Flow&dumpPipelines=1&allowDumpWrites=true&streamShaders=1&streamThresholdMb=16'
+      '?inputScript=Menu-Flow&dumpPipelines=1&allowDumpWrites=true&streamThresholdMb=16'
     ),
     {
       inputScript: 'menu-flow',
-      streamShaders: true,
       streamThresholdMb: 16,
       streamThresholdBytes: 16 * 1024 * 1024,
       dumpPipelines: true,
@@ -7051,7 +6960,7 @@ test('Orch-23 bootstrapPlayGta6App wires stream config into BootOrchestrator so 
   const { PgimPreloader } = require('../web/runtime/pgim_preloader.js');
   const SEVEN_POINT_FIVE_GB = 8_063_800_000;
 
-  for (const search of ['', '?streamShaders=1']) {
+  for (const search of ['', '?streamThresholdMb=32']) {
     const clock = createClock(70000);
     const raf = createFakeRaf(clock);
     const timers = createFakeTimers();
@@ -7148,8 +7057,8 @@ test('Orch-23 bootstrapPlayGta6App wires stream config into BootOrchestrator so 
       );
       assert.deepEqual(
         shaderMethods,
-        [],
-        `search="${search}" must skip main-thread shader pack preload without GET or HEAD`
+        ['HEAD'],
+        `search="${search}" must only probe HEAD and skip main-thread GET download of 7.51 GB shader pack`
       );
     } finally {
       await app.destroy();
@@ -7350,18 +7259,18 @@ test('plain URL defaults to 64 MiB auto-streaming end-to-end: small packs load i
       createWasmWorker: () => mockWorker,
     });
     try {
-      assert.equal(app.bootUrlOptions.streamShaders, true);
+      assert.equal('streamShaders' in app.bootUrlOptions, false);
       assert.equal(app.bootUrlOptions.streamThresholdMb, 64);
       assert.equal(app.bootUrlOptions.streamThresholdBytes, 64 * 1024 * 1024);
 
       const started = await app.start();
       assert.equal(started.ok, true);
       assert.equal(posted.length, 1);
-      assert.equal(posted[0].streamShaders, true);
+      assert.equal('streamShaders' in posted[0], false);
       assert.equal(posted[0].streamThresholdBytes, 64 * 1024 * 1024);
 
       const { gpuInit } = createWorkerBootInitPayloads(posted[0]);
-      assert.equal(gpuInit.streamShaders, true);
+      assert.equal('streamShaders' in gpuInit, false);
       assert.equal(gpuInit.streamThresholdBytes, 64 * 1024 * 1024);
 
       const packCache = new WgslPackCache();

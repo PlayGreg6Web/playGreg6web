@@ -207,11 +207,10 @@ test('DEFAULT_LOADER_URL resolves identically to web/loader.js from web/bootstra
 
 test('config, URL query, relaunch budget, and adapter log parsing parity', () => {
   const parsed = appBootstrap.parseBootUrlOptions(
-    '?inputScript=START-SCREEN&streamShaders=1&streamThresholdMb=128&dumpPipelines=true&allowDumpWrites=1'
+    '?inputScript=START-SCREEN&streamThresholdMb=128&dumpPipelines=true&allowDumpWrites=1'
   );
   assert.deepEqual(parsed, {
     inputScript: 'start-screen',
-    streamShaders: true,
     streamThresholdMb: 128,
     streamThresholdBytes: 128 * 1024 * 1024,
     dumpPipelines: true,
@@ -343,7 +342,7 @@ test('end-to-end modularized bootstrapPlayGta6App preserves telemetry, worker ro
     SharedArrayBuffer,
     location: {
       origin: 'http://127.0.0.1:8080',
-      search: '?streamShaders=1&streamThresholdMb=64',
+      search: '?streamThresholdMb=64',
       reload() {
         reloads += 1;
       },

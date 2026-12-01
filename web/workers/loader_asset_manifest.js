@@ -776,13 +776,10 @@
       gpuExtra.gpuStallWarnMs = msg.gpuStallWarnMs;
     }
 
-    // Wave-5 (#663, #1077): Forward explicit streamShaders / streamThresholdBytes and auto-enable
-    // ranged shader streaming (64 MiB threshold) whenever shaderPackUrl is present unless explicitly
-    // disabled (`streamShaders: false` or `streamThresholdBytes: 0`).
+    // Wave-5 (#663, #1077, #2598): Always forward auto-Range shader streaming threshold
+    // (64 MiB default, or explicit positive streamThresholdBytes) whenever shaderPackUrl is present.
     const hasShaderPackUrl =
       typeof bootFields.shaderPackUrl === 'string' && bootFields.shaderPackUrl.trim().length > 0;
-    const explicitStreamDisabled =
-      msg && typeof msg === 'object' && (msg.streamShaders === false || msg.streamThresholdBytes === 0);
     const explicitThresholdBytes =
       msg &&
       typeof msg === 'object' &&
@@ -791,19 +788,7 @@
       msg.streamThresholdBytes > 0
         ? msg.streamThresholdBytes
         : null;
-    if (explicitStreamDisabled) {
-      if (msg.streamShaders === false) {
-        gpuExtra.streamShaders = false;
-      }
-      if (msg.streamThresholdBytes === 0) {
-        gpuExtra.streamThresholdBytes = 0;
-      }
-    } else if (
-      (msg && typeof msg === 'object' && msg.streamShaders === true) ||
-      explicitThresholdBytes !== null ||
-      hasShaderPackUrl
-    ) {
-      gpuExtra.streamShaders = true;
+    if (explicitThresholdBytes !== null || hasShaderPackUrl) {
       gpuExtra.streamThresholdBytes =
         explicitThresholdBytes !== null
           ? explicitThresholdBytes

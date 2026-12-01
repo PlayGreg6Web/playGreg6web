@@ -730,7 +730,6 @@ test('#2391 PgimPreloader releaseBuffer(), dispose(), auto transfer-detachment c
   const bundle = await streamPreloader.preloadBootBundle({
     pgimUrl: '/boot/streamed.pgim',
     shaderPackUrl: '/shaders/test.wgsl.pack',
-    streamShaders: false,
   });
   assert.deepEqual(bundle.pgimBytes, streamPgimBytes);
   assert.deepEqual(bundle.shaderPackBytes, wgpkBytes);
