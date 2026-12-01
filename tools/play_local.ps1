@@ -45,7 +45,10 @@ param(
     [switch]$Update,
     [switch]$DryRun
 )
-$ErrorActionPreference = "Stop"
+# Windows PowerShell 5.1 turns every native stderr line (git/python progress, the boot log) into a terminating error under "Stop"
+# when the output is redirected (*>, 2>&1) or the script runs as a job. Native calls here are checked via $LASTEXITCODE, so do not
+# stop on stderr; cmdlets that must fail loudly carry -ErrorAction Stop and checks use throw.
+$ErrorActionPreference = "Continue"
 $repo = Split-Path -Parent $PSScriptRoot
 $LowRamThresholdGb = 20.0
 function Get-HostRamGb {

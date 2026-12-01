@@ -51,7 +51,10 @@ param(
     [switch]$DryRun,
     [switch]$Help
 )
-$ErrorActionPreference = "Stop"
+# Windows PowerShell 5.1 turns every native stderr line (git/python progress, the boot log) into a terminating error under "Stop"
+# when the output is redirected (*>, 2>&1) or the script runs as a job. Native calls here are checked via $LASTEXITCODE, so do not
+# stop on stderr; cmdlets that must fail loudly carry -ErrorAction Stop and checks use throw.
+$ErrorActionPreference = "Continue"
 # Shaders whose draws hang the GPU; -SafeSkips skips them. Temporary: delete this list once the translator fix
 # (#2435) lands. Kept in one place so the hashes are not copied into docs or shell history.
 # Minimal set (two 1200 s boots, same build and pack): skipping only 0x1d5ef96dc60f41ea ran the full 1200 s without a
@@ -94,7 +97,7 @@ if ($Prebuilt) {
     $pjson = Join-Path $pdir "prebuilt.json"
     if (-not (Test-Path -LiteralPath $pjson)) { throw "No prebuilt build at $pdir (prebuilt.json missing). Create it with tools\update_prebuilt.ps1." }
     $BuildDir = $pdir; $TrustBuild = $true
-    $pc = (Get-Content -LiteralPath $pjson -Raw | ConvertFrom-Json).commit
+    $pc = (Get-Content -LiteralPath $pjson -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop).commit
     $behind = "unknown"
     try {
         # A dry run only prints the plan: no network and no write into the shared repo (a stalled fetch hung the dry-run tests).
@@ -115,7 +118,7 @@ if (-not $Exe -or -not $GameDir) { throw "Pass -Exe and -GameDir (or set PLAYGTA
 if ($ShaderPack -and -not (Test-Path -LiteralPath $ShaderPack)) { throw "Shader pack not found: $ShaderPack" }
 if ($BcpackTables) {
     if (-not (Test-Path -LiteralPath $BcpackTables -PathType Leaf)) { throw "BCPack tables file not found: $BcpackTables (-BcpackTables / PLAYGTA6_BCPACK_TABLES; see docs/BCPACK.md)" }
-    $BcpackTables = (Resolve-Path -LiteralPath $BcpackTables).Path
+    $BcpackTables = (Resolve-Path -LiteralPath $BcpackTables -ErrorAction Stop).Path
     & python (Join-Path $PSScriptRoot "check_bcpack_tables.py") $BcpackTables
     if ($LASTEXITCODE -ne 0) { throw "BCPack tables file $BcpackTables failed the layout check (see above and docs/BCPACK.md)." }
 }
@@ -131,7 +134,7 @@ if ($Prewarm) {
         else {
             & cmake --build $hb --config Release --target pg6_native_exec
             if ($LASTEXITCODE -ne 0) { throw "-Prewarm: building pg6_native_exec failed." }
-            $pg6exec = Get-ChildItem -LiteralPath $BuildDir -Recurse -Filter "pg6_native_exec.exe" | Select-Object -First 1
+            $pg6exec = Get-ChildItem -LiteralPath $BuildDir -Recurse -Filter "pg6_native_exec.exe" -ErrorAction Stop | Select-Object -First 1
         }
     }
     if ($DryRun) { Write-Host "[dry-run] pg6_native_exec --prewarm-only --pack $ShaderPack" }
