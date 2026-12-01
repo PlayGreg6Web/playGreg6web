@@ -687,6 +687,11 @@ struct LiveCounters {
 };
 LiveCounters live_counters();
 
+// The running boot's dispatch observer takes the lean path for lifted targets (only counts the
+// dispatch and checks the stop bounds, except for Bink / audio probe addresses): no fault record,
+// indirect-target recording, wall bound or event trace is on. Fixed for the whole run.
+bool dispatch_observer_lean();
+
 // The live present state of the running boot (the newest `present_samples` entry): presents so
 // far, draws of the newest present, wall ms of the newest present. Safe from any thread; drives
 // the input script's `wait` steps (guest/input_script.h).

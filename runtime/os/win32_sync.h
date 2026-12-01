@@ -66,6 +66,8 @@ inline constexpr Handle kCurrentThreadPseudoHandle = ~uint64_t{1};
 // latest import call (0 on host threads).
 void set_event_trace_caller(uint64_t (*caller)());
 bool event_trace_enabled(Handle handle);
+// PG6_EVENT_TRACE is set: trace lines may ask the caller hook above for the latest dispatch.
+bool event_trace_any();
 // Extra trace line for a traced handle (e.g. a fence wait registered on it).
 void event_trace_note(const char* op, Handle handle, const char* detail);
 

@@ -462,6 +462,7 @@ std::string g_off_thread_report;
 // O42 test observations captured mid-run.
 struct O42Observed {
     uint64_t mid_dispatches = 0;
+    bool lean_observer = false;  // dispatch_observer_lean() mid-run
     uint32_t main_tid = 0;
     std::string live_last_import;
     std::vector<uint32_t> worker_tids;
@@ -736,6 +737,7 @@ void sub_entry(GuestState* s) {
             call_iat(s, kSlotGetLastError, kEntryCallsIat);
             // Mid-run live_counters() must flush the calling thread's pending batch (< 256).
             g_o42.mid_dispatches = live_counters().dispatches;
+            g_o42.lean_observer = dispatch_observer_lean();
             mark_first_present();
             // 600 post-present calls (spans 2 full 256-call batches + 88 remainder).
             for (uint32_t i = 0; i < 600; ++i) {
@@ -2878,6 +2880,85 @@ void test_lockfree_callable_fast_table_and_boot_options_edge_cases() {
     CHECK(!apply_boot_options_json("[1,2,3]", cfg));
 }
 
+// Lean dispatch observer: with no per-call consumer on (fault record off, no indirect-target
+// recording, wall bound or event trace) a lifted target is only counted and checked
+// against the stop bounds. Counts, limits and the import statistics must not change; every
+// consumer switches the lean path off.
+void test_lean_dispatch_observer() {
+    // Consumers on (the default fault record): full path.
+    {
+        g_o42 = O42Observed{};
+        const Run run = boot_scenario(Scenario::O42PostPresentBatch);
+        CHECK(!g_o42.lean_observer);
+        CHECK(run.result.stats.dispatches == 606);
+        CHECK(!dispatch_observer_lean());  // hooks removed after the run
+    }
+    // Consumers off: lean path, same counters and import statistics.
+    {
+        g_o42 = O42Observed{};
+        const Run run = boot_scenario(Scenario::O42PostPresentBatch, [](BootConfig& cfg) { cfg.fault_record = false; });
+        CHECK(run.result.status == BootStatus::Exited);
+        CHECK(g_o42.lean_observer);
+        CHECK(g_o42.mid_dispatches == 6);
+        CHECK(run.result.stats.dispatches == 606);
+        CHECK(run.report["counters"]["dispatches"].number == 606);
+        CHECK(run.result.stats.import_calls == 603);
+        const Json& recent = run.report["counters"]["recent"];
+        CHECK(recent.items.size() == 32);
+        if (recent.items.size() == 32) {
+            CHECK(recent[0]["seq"].number == 572 && recent[31]["seq"].number == 603);
+            CHECK(recent[31]["symbol"].text == "GetLastError");
+        }
+        CHECK(!dispatch_observer_lean());
+    }
+    // The dispatch bound still stops a lean run at the same dispatch.
+    {
+        const Run run = boot_scenario(Scenario::SurveyLoop, [](BootConfig& cfg) {
+            cfg.survey = true;
+            cfg.fault_record = false;
+            cfg.max_dispatches = 50;
+        });
+        CHECK(run.result.status == BootStatus::LimitReached);
+        CHECK(run.report["fault"]["kind"].text == "dispatch_limit");
+        CHECK(run.report["counters"]["dispatches"].number == 51);
+    }
+    // Each per-call consumer turns the lean path off.
+    {
+        g_o42 = O42Observed{};
+        boot_scenario(Scenario::O42PostPresentBatch, [](BootConfig& cfg) {
+            cfg.fault_record = false;
+            cfg.max_wall_ms = 600000;
+        });
+        CHECK(!g_o42.lean_observer);
+    }
+    {
+        const std::string path = "test_lean_observer_targets.tmp.txt";
+        std::remove(path.c_str());
+        static std::string s_path;
+        s_path = path;
+        g_o42 = O42Observed{};
+        boot_scenario(Scenario::O42PostPresentBatch, [](BootConfig& cfg) {
+            cfg.fault_record = false;
+            cfg.record_indirect_targets = s_path;
+        });
+        CHECK(!g_o42.lean_observer);
+        // The recorded (call site, target) pairs still include the dispatched entry point.
+        bool found_entry = false;
+        if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+            char line[128];
+            while (std::fgets(line, sizeof(line), f) != nullptr) {
+                unsigned long long site = 0, target = 0;
+                if (line[0] != '#' && std::sscanf(line, "%llx %llx", &site, &target) == 2 && target == kEntry) {
+                    found_entry = true;
+                }
+            }
+            std::fclose(f);
+        }
+        CHECK(found_entry);
+        std::remove(path.c_str());
+    }
+}
+
 int main() {
     test_minidump_paths();
 #ifdef __EMSCRIPTEN__
@@ -2911,6 +2992,7 @@ int main() {
     test_fence_lag_and_present_max_interval();
     test_dump_pipelines_dir_and_present_interval_boot_options();
     test_lockfree_dispatch_observer();
+    test_lean_dispatch_observer();
     test_fault_log_gprs_and_callers();
     test_wasm_off_thread_fault_records();
     test_lockfree_callable_fast_table_and_boot_options_edge_cases();
