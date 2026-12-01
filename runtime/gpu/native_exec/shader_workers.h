@@ -20,8 +20,9 @@
 
 namespace playgta6::gpu::native_exec {
 
-// Worker count for `hw` hardware threads: a quarter of them, 1..4 (the title's own threads and
-// Dawn's pipeline compiles need the rest). `env` (PG6_SHADER_WORKERS) overrides it; "0" = off.
+// Worker count for `hw` hardware threads: a quarter of them, 1..2 (kept bounded for the
+// browser-parity process thread guardrail; the title's own threads and Dawn's pipeline compiles
+// need the rest). `env` (PG6_SHADER_WORKERS) overrides it up to 16; "0" = off.
 inline unsigned shader_worker_count(unsigned hw, const char* env) {
     if (env && *env) {
         char* end = nullptr;
@@ -29,7 +30,7 @@ inline unsigned shader_worker_count(unsigned hw, const char* env) {
         if (end != env && *end == '\0') return v > 16 ? 16u : static_cast<unsigned>(v);
     }
     const unsigned n = hw / 4;
-    return n < 1 ? 1u : n > 4 ? 4u : n;
+    return n < 1 ? 1u : n > 2 ? 2u : n;
 }
 
 class ShaderWorkers {

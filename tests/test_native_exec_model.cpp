@@ -1713,12 +1713,13 @@ void test_pipe_wait_budget() {
 }
 
 void test_shader_workers() {
-    CHECK(shader_worker_count(24, nullptr) == 4);  // a quarter, at most 4
+    CHECK(shader_worker_count(24, nullptr) == 2);  // a quarter, at most 2
     CHECK(shader_worker_count(8, "") == 2);
     CHECK(shader_worker_count(2, nullptr) == 1);  // at least one
     CHECK(shader_worker_count(24, "0") == 0);     // PG6_SHADER_WORKERS=0: off
     CHECK(shader_worker_count(24, "7") == 7);
-    CHECK(shader_worker_count(24, "x") == 4);     // not a number: the default
+    CHECK(shader_worker_count(24, "99") == 16);   // explicit override capped at 16
+    CHECK(shader_worker_count(24, "x") == 2);     // not a number: the default
 
     ShaderWorkers w;
     CHECK(!w.running());

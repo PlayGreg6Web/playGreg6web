@@ -577,7 +577,7 @@ public:
 private:
     ComparePool() {
         const unsigned cores = std::thread::hardware_concurrency();
-        const unsigned helpers = std::min(3u, cores / 4);  // bandwidth-bound: 4 threads get most of it
+        const unsigned helpers = std::min(1u, cores / 4);  // keep helper thread count within browser-parity guardrail
         for (unsigned i = 0; i < helpers; ++i) {
             threads_.emplace_back([this] { helper(); });
         }

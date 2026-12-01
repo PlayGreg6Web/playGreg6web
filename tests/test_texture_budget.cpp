@@ -383,6 +383,51 @@ void test_cap_floor_bitwidth_oracle_and_exact_pct_boundaries() {
     }
     CHECK(tb.stats().lru_tracked_textures == 50u);  // only the 50 pinned multiples of 10 remain
 }
+
+void test_lossless_pressure_mip_cap_disabled() {
+    TextureBudget t;
+    CHECK(t.pressure_mip_cap_enabled());
+    t.set_budget_bytes(1000);
+    t.set_pressure_mip_cap_enabled(false);
+    CHECK(!t.pressure_mip_cap_enabled());
+
+    // Push usage to 95% (Critical tier) with base_cap == 0:
+    // mip capping must remain completely disabled (0 px), while pressure tiers and LRU reclamation still fire.
+    t.register_texture(1, 200, /*frame=*/1, /*pinned=*/true, /*evictable=*/true);
+    t.register_texture(2, 300, /*frame=*/1, /*pinned=*/false, /*evictable=*/true);
+    t.register_texture(3, 450, /*frame=*/1, /*pinned=*/false, /*evictable=*/true);
+    t.note_created(950);
+
+    CHECK(t.current_pressure_tier() == BudgetPressureTier::Critical);
+    CHECK(t.current_cap() == 0u);
+    CHECK(t.cap_with_extra(200) == 0u);
+    CHECK(t.restore_fits(4096, 4096, 13, 0, 200));
+    CHECK(t.stats().cap_changes == 0u);
+
+    // Pure lossless LRU reclamation must still trigger down to 68% target (950 - 680 = 270).
+    CHECK(t.bytes_to_reclaim() == 270u);
+    CHECK(t.is_reclaim_active());
+    const auto cands = t.select_eviction_candidates(/*current_frame=*/5);
+    CHECK(cands.size() == 1u && cands[0].resource_id == 2u && cands[0].bytes == 300u);
+    t.note_destroyed(cands[0].bytes);
+    t.note_lru_evicted(cands[0].resource_id, cands[0].bytes);
+    CHECK(!t.is_reclaim_active());  // 650 <= 680 -> reclaimed below low watermark
+    CHECK(t.bytes_to_reclaim() == 0u);
+
+    // Explicit base_cap is still returned verbatim without pressure tightening to 512/256.
+    t.note_created(300);  // back to 950 (95%)
+    t.set_base_cap(1024);
+    CHECK(t.current_cap() == 1024u);
+    CHECK(t.cap_with_extra(200) == 1024u);
+
+    // reset() restores the default pressure_mip_cap_enabled() == true.
+    t.reset();
+    CHECK(t.pressure_mip_cap_enabled());
+    t.set_budget_bytes(1000);
+    t.note_created(950);
+    CHECK(t.current_cap() == kTextureCapHigh);
+    CHECK(t.cap_with_extra(0) == kTextureCapHigh);
+}
 }  // namespace
 
 int main() {
@@ -397,6 +442,7 @@ int main() {
     test_streaming_gigabytes_hysteresis_and_concurrency();
     test_pending_textures_stay_out_of_host_use();
     test_cap_floor_bitwidth_oracle_and_exact_pct_boundaries();
+    test_lossless_pressure_mip_cap_disabled();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

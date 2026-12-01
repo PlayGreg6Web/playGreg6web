@@ -34,8 +34,8 @@ inline constexpr uint64_t kSmallTextureMaxBytes = 64u * 1024u;      // largest m
 inline constexpr uint32_t kSmallTexturePoolMaxCount = 512;          // parked textures at most
 inline constexpr uint64_t kSmallTexturePoolMaxBytes = 16ull << 20;  // parked bytes at most
 inline constexpr uint64_t kLargeTextureMaxBytes = 32ull << 20;      // largest chain of the large pool
-inline constexpr uint32_t kLargeTexturePoolMaxCount = 1024;
-inline constexpr uint64_t kLargeTexturePoolMaxBytes = 256ull << 20;
+inline constexpr uint32_t kLargeTexturePoolMaxCount = 256;
+inline constexpr uint64_t kLargeTexturePoolMaxBytes = 64ull << 20;
 // The large pool is trimmed while the texture budget's use (parked bytes included) is above this
 // share of the budget, so parked textures never push live ones into the size cap (texture_budget.h).
 inline constexpr uint32_t kLargeTexturePoolBudgetPercent = 60;

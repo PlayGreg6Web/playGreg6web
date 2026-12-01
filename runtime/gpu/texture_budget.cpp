@@ -140,6 +140,14 @@ void TextureBudget::set_budget_bytes(uint64_t bytes) noexcept { budget_.store(by
 
 void TextureBudget::set_base_cap(uint32_t cap) noexcept { base_cap_.store(cap, std::memory_order_relaxed); }
 
+void TextureBudget::set_pressure_mip_cap_enabled(bool enabled) noexcept {
+    pressure_mip_cap_enabled_.store(enabled, std::memory_order_relaxed);
+}
+
+bool TextureBudget::pressure_mip_cap_enabled() const noexcept {
+    return pressure_mip_cap_enabled_.load(std::memory_order_relaxed);
+}
+
 void TextureBudget::reset() noexcept {
     budget_ = 0;
     used_ = 0;
@@ -147,6 +155,7 @@ void TextureBudget::reset() noexcept {
     peak_ = 0;
     base_cap_ = 0;
     last_cap_ = 0;
+    pressure_mip_cap_enabled_.store(true, std::memory_order_relaxed);
     cap_changes_ = 0;
     capped_ = 0;
     mips_dropped_ = 0;
@@ -203,8 +212,10 @@ void TextureBudget::note_destroyed(uint64_t bytes) noexcept {
 }
 
 uint32_t TextureBudget::current_cap() noexcept {
-    const uint32_t cap = cap_for_pressure(host_used(), budget_.load(std::memory_order_relaxed),
-                                          base_cap_.load(std::memory_order_relaxed));
+    const uint32_t base_cap = base_cap_.load(std::memory_order_relaxed);
+    const uint32_t cap = pressure_mip_cap_enabled_.load(std::memory_order_relaxed)
+                             ? cap_for_pressure(host_used(), budget_.load(std::memory_order_relaxed), base_cap)
+                             : base_cap;
     const uint32_t prev = last_cap_.exchange(cap, std::memory_order_relaxed);
     if (prev != cap) {
         const uint64_t n = cap_changes_.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -224,8 +235,12 @@ void TextureBudget::note_capped(uint32_t mips, uint64_t bytes) noexcept {
 }
 
 uint32_t TextureBudget::cap_with_extra(uint64_t extra_bytes) const noexcept {
+    const uint32_t base_cap = base_cap_.load(std::memory_order_relaxed);
+    if (!pressure_mip_cap_enabled_.load(std::memory_order_relaxed)) {
+        return base_cap;
+    }
     return cap_for_pressure(saturating_add(host_used(), extra_bytes),
-                            budget_.load(std::memory_order_relaxed), base_cap_.load(std::memory_order_relaxed));
+                            budget_.load(std::memory_order_relaxed), base_cap);
 }
 
 bool TextureBudget::restore_fits(uint32_t width, uint32_t height, uint32_t mips, uint32_t target_floor,

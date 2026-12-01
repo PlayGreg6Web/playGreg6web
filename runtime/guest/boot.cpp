@@ -4967,21 +4967,31 @@ BootResult run_boot(const BootConfig& config) {
     gpu::present_pacer().set_enabled(config.present_pacing);
     gpu::present_pacer().set_honor_interval(config.present_honor_interval);
     {
-        // No budget configured: 60% of the GPU's dedicated memory (textures share it with buffers, render
-        // targets, Dawn's descriptor heaps and the desktop; without a budget the in-world scene grew to
-        // 7.2 GB of textures on a 12 GB card and the device was lost in CreateDescriptorHeap, E_OUTOFMEMORY).
+        // No budget configured: cap at 2 GiB (browser-parity GPU local VRAM guardrail is 3.0 GiB,
+        // shared with buffers, render targets, Dawn's descriptor heaps and the desktop) or 60% of
+        // dedicated video memory on smaller GPUs. When VRAM is unknown, fall back to 2 GiB so
+        // lossless LRU reclamation is always bounded (#2419, #663).
+        constexpr uint64_t kDefaultMaxTextureBudgetBytes = 2048ull << 20;
         uint64_t budget = uint64_t{config.gpu_memory_budget_mb} << 20;
         if (budget == 0) {
             const uint64_t vram = os::dedicated_video_memory_bytes();
-            budget = vram / 10 * 6;
-            if (budget != 0) {
-                std::fprintf(stderr, "[gpu] texture budget: %llu MiB (60%% of %llu MiB dedicated video memory)\n",
-                             static_cast<unsigned long long>(budget >> 20), static_cast<unsigned long long>(vram >> 20));
+            const uint64_t scaled = vram / 10 * 6;
+            if (scaled != 0) {
+                budget = std::min<uint64_t>(scaled, kDefaultMaxTextureBudgetBytes);
+                std::fprintf(stderr,
+                             "[gpu] texture budget: %llu MiB (60%% of %llu MiB dedicated video memory, capped at %llu MiB)\n",
+                             static_cast<unsigned long long>(budget >> 20), static_cast<unsigned long long>(vram >> 20),
+                             static_cast<unsigned long long>(kDefaultMaxTextureBudgetBytes >> 20));
+            } else {
+                budget = kDefaultMaxTextureBudgetBytes;
+                std::fprintf(stderr, "[gpu] texture budget: %llu MiB (default browser-parity cap)\n",
+                             static_cast<unsigned long long>(budget >> 20));
             }
         }
         gpu::texture_budget().set_budget_bytes(budget);
     }
     gpu::texture_budget().set_base_cap(config.texture_size_cap);
+    gpu::texture_budget().set_pressure_mip_cap_enabled(config.texture_size_cap != 0);
     gpu::d3d12_state::set_bind_group_slot_budget(config.bind_group_slot_budget);
     gpu::d3d12_guest::xbox::set_present_max_interval(config.present_max_interval);
     // A switched-off defer_gpu_objects disables the harness setting; the fence publish lag (off by
