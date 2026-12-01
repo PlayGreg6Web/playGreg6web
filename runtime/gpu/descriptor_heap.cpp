@@ -7,6 +7,8 @@
 #include <atomic>
 #include <limits>
 
+#include "os/host_memory.h"
+
 namespace playgta6::gpu::d3d12_state {
 
 namespace {
@@ -123,6 +125,18 @@ DescriptorHeap::DescriptorHeap(const DescriptorHeapDesc& desc, uint32_t serial)
     for (uint32_t b = 0; b < blocks; ++b) {
         block_generations_[b].store(0, std::memory_order_relaxed);
     }
+    os::host_memory_add_owner_bytes(os::HostOwner::kDescriptorMirrors, static_cast<int64_t>(mirror_bytes()));
+}
+
+DescriptorHeap::~DescriptorHeap() {
+    os::host_memory_add_owner_bytes(os::HostOwner::kDescriptorMirrors, -static_cast<int64_t>(mirror_bytes()));
+}
+
+uint64_t DescriptorHeap::mirror_bytes() const noexcept {
+    const uint64_t n = desc_.num_descriptors;
+    const uint64_t blocks = (n + kGenerationBlockSize - 1) / kGenerationBlockSize;
+    return views_.capacity() * sizeof(ViewDescriptor) + samplers_.capacity() * sizeof(SamplerDescriptor) +
+           (n + blocks) * sizeof(std::atomic<uint64_t>);
 }
 
 CpuDescriptorHandle DescriptorHeap::cpu_start() const noexcept {

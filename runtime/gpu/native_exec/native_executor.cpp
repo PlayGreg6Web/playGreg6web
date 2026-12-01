@@ -4811,10 +4811,33 @@ struct NativeExecutor::Impl {
         }
         return s;
     }
+    // Byte counters of the executor's host-heap holders for the boot report's host_memory owners (os/host_memory.h).
+    // WGSL text: only modules no shader worker owns right now (queued and not ready: the worker's fields).
+    void note_host_owners() const {
+        using playgta6::os::HostOwner;
+        uint64_t wgsl = 0;
+        for (const auto& kv : shaders) {
+            const ShaderEntry& e = *kv.second;
+            if (!e.queued || e.ready.load(std::memory_order_acquire)) wgsl += e.code.capacity();
+        }
+        playgta6::os::host_memory_set_owner_bytes(HostOwner::kShaderWgsl, wgsl);
+        uint64_t deferred = 0;
+        for (const auto* m : {&deferred_render, &deferred_compute}) {
+            for (const auto& kv : *m) deferred += kv.second.payload.capacity();
+        }
+        playgta6::os::host_memory_set_owner_bytes(HostOwner::kDeferredPipelines, deferred);
+        uint64_t replay = replay_rec ? replay_rec->text_bytes() : 0;
+        {
+            std::lock_guard<std::mutex> lock(replay_reg_mu);
+            replay += replay_text_bytes;
+        }
+        playgta6::os::host_memory_set_owner_bytes(HostOwner::kReplayText, replay);
+    }
     void sample_memory(const char* tag = "") {
         playgta6::os::host_memory_compile_observe(compiles_in_flight());  // every frame: bursts are short
         if (!*tag && !mem_timeline.due((now_ns() - mem_t0_ns) / 1000000ull)) return;
         playgta6::os::host_memory_set_journal_bytes(stats.journal_bytes);
+        note_host_owners();
         playgta6::os::host_memory_sample_periodic();  // peak private commit for the boot report's host_memory
         const MemorySample sample = memory_sample(tag);
         mem_timeline.push(sample);

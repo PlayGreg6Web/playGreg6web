@@ -26,6 +26,7 @@ std::atomic<HostMemoryNamedFn> g_named{nullptr};
 std::atomic<HostMemoryExtraFn> g_extra{nullptr};
 std::atomic<uint64_t> g_arena_lo{0}, g_arena_hi{0};
 std::atomic<uint64_t> g_journal_bytes{0};
+std::atomic<uint64_t> g_owner_bytes[static_cast<size_t>(HostOwner::kCount)] = {};
 
 std::mutex g_mutex;  // the tracker and the compile footprint
 std::mutex g_sample_mutex;  // one sample at a time (the mimalloc text buffer is shared)
@@ -59,6 +60,12 @@ void set_host_alloc_tags_provider(HostAllocTagsFn fn) { g_alloc_tags.store(fn, s
 void set_host_memory_named_provider(HostMemoryNamedFn fn) { g_named.store(fn, std::memory_order_relaxed); }
 void set_host_memory_extra_provider(HostMemoryExtraFn fn) { g_extra.store(fn, std::memory_order_relaxed); }
 void host_memory_set_journal_bytes(uint64_t bytes) { g_journal_bytes.store(bytes, std::memory_order_relaxed); }
+void host_memory_set_owner_bytes(HostOwner owner, uint64_t bytes) {
+    g_owner_bytes[static_cast<size_t>(owner)].store(bytes, std::memory_order_relaxed);
+}
+void host_memory_add_owner_bytes(HostOwner owner, int64_t delta) {
+    g_owner_bytes[static_cast<size_t>(owner)].fetch_add(static_cast<uint64_t>(delta), std::memory_order_relaxed);
+}
 void set_host_memory_arena_range(uint64_t lo, uint64_t hi) {
     g_arena_lo.store(lo, std::memory_order_relaxed);
     g_arena_hi.store(hi, std::memory_order_relaxed);
@@ -224,6 +231,9 @@ HostMemorySample host_memory_sample(bool deep) {
         s.gpu_nonlocal_budget = g.nonlocal_budget;
     }
     s.journal_bytes = g_journal_bytes.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < static_cast<size_t>(HostOwner::kCount); ++i) {
+        s.owners[i] = g_owner_bytes[i].load(std::memory_order_relaxed);
+    }
     if (const HostMemoryNamedFn fn = g_named.load(std::memory_order_relaxed)) {
         const HostMemoryNamed n = fn();
         s.shadow_resident = n.shadow_resident;

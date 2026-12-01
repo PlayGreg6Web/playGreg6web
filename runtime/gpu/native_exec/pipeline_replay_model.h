@@ -619,6 +619,11 @@ public:
         std::lock_guard<std::mutex> lock(mu_);
         return {seen_.size(), hits_, ready_hits_};
     }
+    // Module text held (the boot report's host_memory owners).
+    size_t text_bytes() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return text_bytes_;
+    }
 
 private:
     mutable std::mutex mu_;

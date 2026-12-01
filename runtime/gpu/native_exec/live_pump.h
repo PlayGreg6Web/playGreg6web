@@ -17,6 +17,7 @@
 // closed); void wait_idle(). Optional: bool window_focused() const, forwarded to on_focus on change.
 #pragma once
 
+#include "os/host_memory.h"
 #include "os/thread_name.h"
 #include "os/thread_spans.h"
 #include <algorithm>
@@ -124,6 +125,7 @@ public:
         }
         queue_.emplace_back(data, data + len);
         queued_bytes_ += len;
+        note_queued_bytes();
         ++stats_.submitted;
         stats_.submitted_bytes += len;
         stats_.max_queue_depth = std::max<uint64_t>(stats_.max_queue_depth, queue_.size());
@@ -158,6 +160,7 @@ public:
             queue_.clear();
             queued_bytes_ = 0;
             stopping_ = true;
+            note_queued_bytes();
         }
         work_cv_.notify_all();
         room_cv_.notify_all();
@@ -279,6 +282,7 @@ private:
                     batch = std::move(queue_.front());
                     queue_.pop_front();
                     queued_bytes_ -= batch.size();
+                    note_queued_bytes();
                     busy_ = true;
                     executing_ = true;
                     executing_since_ = std::chrono::steady_clock::now();
@@ -309,6 +313,7 @@ private:
                 stats_.discarded_on_close += queue_.size();
                 queue_.clear();
                 queued_bytes_ = 0;
+                note_queued_bytes();
             }
             busy_ = false;
             running_ = false;
@@ -325,6 +330,8 @@ private:
     std::condition_variable work_cv_, room_cv_, idle_cv_, ready_cv_;
     std::deque<std::vector<uint8_t>> queue_;
     size_t queued_bytes_ = 0;
+    // The boot report's host_memory owners (os/host_memory.h); called under mutex_.
+    void note_queued_bytes() const { os::host_memory_set_owner_bytes(os::HostOwner::kLiveQueue, queued_bytes_); }
     bool ready_ = false, running_ = false, busy_ = false, closed_ = false, stopping_ = false;
     std::string create_error_;
     LivePumpStats stats_;

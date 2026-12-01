@@ -231,6 +231,21 @@ inline void finalize_top_thread_modules(ThreadModuleCount* entries,
     }
     out.top_module_count = keep;
 }
+// Host-heap owners with a byte counter of their own (#2419): what the mimalloc_other / remaining lines
+// hold. Not subtracted from the breakdown: some live in mimalloc (operator new), the command encoders in
+// the CRT heap (malloc), so they are reported apart, as bytes held (capacity, not size).
+enum class HostOwner : uint32_t {
+    kShaderWgsl,         // executor shader modules' WGSL text kept after creation (ShaderEntry::code)
+    kDeferredPipelines,  // pipeline creates waiting for their shaders (DeferredPipe::payload)
+    kReplayText,         // pipeline replay: module text of the recorder and of a running replay
+    kLiveQueue,          // live packet batches queued for the executor (LivePump)
+    kCmdEncoders,        // guest command list / submit encoders (CommandEncoder capacity, malloc)
+    kDescriptorMirrors,  // CPU mirrors of the guest's descriptor heaps (views / samplers / generations)
+    kCount
+};
+inline constexpr const char* kHostOwnerNames[] = {"shader_wgsl", "deferred_pipelines", "replay_text",
+                                                  "live_queue", "cmd_encoders", "descriptor_mirrors"};
+static_assert(sizeof(kHostOwnerNames) / sizeof(kHostOwnerNames[0]) == static_cast<size_t>(HostOwner::kCount));
 
 struct HostMemorySample {
     uint64_t t_ms = 0;
@@ -247,6 +262,7 @@ struct HostMemorySample {
     uint64_t gpu_local_usage = 0, gpu_local_budget = 0, gpu_nonlocal_usage = 0, gpu_nonlocal_budget = 0;
     // Named holders that live in the mimalloc heap
     uint64_t journal_bytes = 0, shadow_resident = 0, shader_pack_index = 0, stage_reflection = 0;
+    uint64_t owners[static_cast<size_t>(HostOwner::kCount)] = {};
 };
 
 struct HostMemoryBreakdown {
@@ -303,7 +319,11 @@ inline std::string host_memory_sample_json(const HostMemorySample& s) {
                     ", \"mimalloc_shader_pack_index\": " + n(s.shader_pack_index) +
                     ", \"mimalloc_stage_reflection\": " + n(s.stage_reflection) +
                     ", \"mimalloc_other\": " + n(b.mimalloc_other) + ", \"thread_stacks\": " + n(b.stacks) +
-                    ", \"remaining_unattributed\": " + n(b.remaining) + "}, \"commit_map\": ";
+                    ", \"remaining_unattributed\": " + n(b.remaining) + "}, \"owners\": {";
+    for (size_t i = 0; i < static_cast<size_t>(HostOwner::kCount); ++i) {
+        o += std::string(i ? ", \"" : "\"") + kHostOwnerNames[i] + "\": " + n(s.owners[i]);
+    }
+    o += "}, \"commit_map\": ";
     if (s.have_commit_map) {
         o += "{\"arena_private\": " + n(s.arena_private) + ", \"arena_mapped\": " + n(s.arena_mapped) +
              ", \"other_private\": " + n(s.other_private) + ", \"other_mapped\": " + n(s.other_mapped) +

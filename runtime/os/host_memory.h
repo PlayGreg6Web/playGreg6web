@@ -48,6 +48,10 @@ using HostMemoryExtraFn = std::string (*)();
 void set_host_memory_extra_provider(HostMemoryExtraFn fn);
 // The executor's recovery journal (also mimalloc heap).
 void host_memory_set_journal_bytes(uint64_t bytes);
+// Bytes one owner holds now (HostOwner, os/host_memory_attribution.h); the next sample reports it.
+void host_memory_set_owner_bytes(HostOwner owner, uint64_t bytes);
+// Owners counted as a running total (allocations and frees from any thread).
+void host_memory_add_owner_bytes(HostOwner owner, int64_t delta);
 
 // One fresh sample. `deep`: the commit map's resident-page query and the mimalloc stats text (report end).
 HostMemorySample host_memory_sample(bool deep);

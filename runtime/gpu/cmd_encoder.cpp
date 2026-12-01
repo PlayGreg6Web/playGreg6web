@@ -4,10 +4,23 @@
 #include <cstring>
 #include <limits>
 
+#include "os/host_memory.h"
+
 namespace playgta6::gpu {
+
+namespace {
+// Every encoder's capacity for the boot report's host_memory owners (os/host_memory.h).
+void note_capacity(size_t before, size_t after) noexcept {
+    if (before != after) {
+        os::host_memory_add_owner_bytes(os::HostOwner::kCmdEncoders,
+                                        static_cast<int64_t>(after) - static_cast<int64_t>(before));
+    }
+}
+}  // namespace
 
 CommandEncoder::~CommandEncoder() noexcept {
     std::free(data_);
+    note_capacity(capacity_, 0);
 }
 
 CommandEncoder::CommandEncoder(const CommandEncoder& other) {
@@ -20,6 +33,7 @@ CommandEncoder::CommandEncoder(const CommandEncoder& other) {
         data_ = static_cast<uint8_t*>(mem);
         size_ = other.size_;
         capacity_ = other.size_;
+        note_capacity(0, capacity_);
     }
 }
 
@@ -38,6 +52,7 @@ CommandEncoder& CommandEncoder::operator=(const CommandEncoder& other) {
         }
         std::free(data_);
         data_ = static_cast<uint8_t*>(new_mem);
+        note_capacity(capacity_, other.size_);
         capacity_ = other.size_;
     }
     std::memcpy(data_, other.data_, other.size_);
@@ -57,6 +72,7 @@ CommandEncoder& CommandEncoder::operator=(CommandEncoder&& other) noexcept {
         return *this;
     }
     std::free(data_);
+    note_capacity(capacity_, 0);
     data_ = other.data_;
     size_ = other.size_;
     capacity_ = other.capacity_;
@@ -71,17 +87,20 @@ void CommandEncoder::reset_and_shrink(size_t max_retain_bytes) {
     if (max_retain_bytes == 0) {
         std::free(data_);
         data_ = nullptr;
+        note_capacity(capacity_, 0);
         capacity_ = 0;
         return;
     }
     if (capacity_ > max_retain_bytes) {
         std::free(data_);
         data_ = nullptr;
+        note_capacity(capacity_, 0);
         capacity_ = 0;
         void* shrunk = std::malloc(max_retain_bytes);
         if (shrunk != nullptr) {
             data_ = static_cast<uint8_t*>(shrunk);
             capacity_ = max_retain_bytes;
+            note_capacity(0, capacity_);
         }
     }
 }
@@ -127,6 +146,7 @@ void CommandEncoder::grow_for(size_t required_capacity) {
         std::abort();
     }
     data_ = static_cast<uint8_t*>(new_mem);
+    note_capacity(capacity_, new_cap);
     capacity_ = new_cap;
 }
 

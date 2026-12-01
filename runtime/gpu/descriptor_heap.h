@@ -419,6 +419,9 @@ struct DescriptorHeapDesc {
 
 class DescriptorHeap {
 public:
+    ~DescriptorHeap();
+    // Host bytes of the CPU mirror (descriptor records + slot / block generations).
+    uint64_t mirror_bytes() const noexcept;
     DescriptorHeapType type() const noexcept { return desc_.type; }
     uint32_t capacity() const noexcept { return desc_.num_descriptors; }
     bool shader_visible() const noexcept {

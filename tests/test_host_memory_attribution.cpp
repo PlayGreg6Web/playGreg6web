@@ -9,6 +9,8 @@
 #include <string>
 #include <thread>
 
+#include "gpu/cmd_encoder.h"
+#include "gpu/descriptor_heap.h"
 #include "gpu/guest_resource_kinds.h"
 #include "os/host_memory.h"
 #include "os/host_memory_attribution.h"
@@ -526,9 +528,55 @@ void test_live_guest_thread_counter_and_snapshot() {
     CHECK(win32::CloseHandle(gate));
 }
 
+// Host-heap owners with their own counters: reported per owner in every sample, the running totals follow
+// the command encoders' capacity and the descriptor heaps' CPU mirrors.
+void test_owners() {
+    auto owner = [](HostOwner o) { return host_memory_sample(false).owners[static_cast<size_t>(o)]; };
+    HostMemorySample s = fake_boot();
+    s.owners[static_cast<size_t>(HostOwner::kShaderWgsl)] = 7 * MiB;
+    const std::string j = host_memory_sample_json(s);
+    CHECK(j.find("\"owners\": {\"shader_wgsl\": 7340032, \"deferred_pipelines\": 0, \"replay_text\": 0, "
+                 "\"live_queue\": 0, \"cmd_encoders\": 0, \"descriptor_mirrors\": 0}") != std::string::npos);
+
+    host_memory_set_owner_bytes(HostOwner::kLiveQueue, 1234);
+    CHECK(owner(HostOwner::kLiveQueue) == 1234);
+    host_memory_set_owner_bytes(HostOwner::kLiveQueue, 0);
+
+    const uint64_t enc0 = owner(HostOwner::kCmdEncoders);
+    {
+        playgta6::gpu::CommandEncoder a;
+        a.reserve(1 * MiB);
+        CHECK(owner(HostOwner::kCmdEncoders) == enc0 + a.capacity());
+        playgta6::gpu::CommandEncoder b(std::move(a));  // moved: the same bytes, counted once
+        CHECK(owner(HostOwner::kCmdEncoders) == enc0 + b.capacity());
+        a = b;  // a copy allocates its size (0 bytes written: nothing)
+        b.reserve(4 * MiB);
+        CHECK(owner(HostOwner::kCmdEncoders) == enc0 + a.capacity() + b.capacity());
+        b.reset_and_shrink(64 << 10);
+        CHECK(b.capacity() == (64u << 10) && owner(HostOwner::kCmdEncoders) == enc0 + a.capacity() + b.capacity());
+        b = std::move(a);
+        CHECK(owner(HostOwner::kCmdEncoders) == enc0 + b.capacity());
+    }
+    CHECK(owner(HostOwner::kCmdEncoders) == enc0);
+
+    using namespace playgta6::gpu::d3d12_state;
+    const uint64_t desc0 = owner(HostOwner::kDescriptorMirrors);
+    DescriptorHeapRegistry reg;
+    DescriptorHeapDesc d;
+    d.type = DescriptorHeapType::CbvSrvUav;
+    d.num_descriptors = 4096;
+    DescriptorHeap* h = nullptr;
+    CHECK(reg.create_heap(d, &h) == Status::Ok && h != nullptr);
+    CHECK(h->mirror_bytes() >= 4096 * (sizeof(ViewDescriptor) + 8));
+    CHECK(owner(HostOwner::kDescriptorMirrors) == desc0 + h->mirror_bytes());
+    reg.destroy_heap(h);
+    CHECK(owner(HostOwner::kDescriptorMirrors) == desc0);
+}
+
 }  // namespace
 
 int main() {
+    test_owners();
     test_guest_resources();
     test_breakdown();
     test_breakdown_clamps_and_fallbacks();
