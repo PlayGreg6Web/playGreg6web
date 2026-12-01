@@ -845,6 +845,9 @@ else()
         # Built on request only (`--target bench_dawn_pass_cost`).
         add_executable(bench_dawn_pass_cost EXCLUDE_FROM_ALL ../tests/bench_dawn_pass_cost.cpp)
         target_link_libraries(bench_dawn_pass_cost PRIVATE dawn::webgpu_dawn)
+        if(WIN32)
+            target_link_libraries(bench_dawn_pass_cost PRIVATE dxgi)  # --retain reads QueryVideoMemoryInfo
+        endif()
 
         # Standalone cross-GPU Dawn WGSL compute GFX10 detiler (unit checks + GPU pixel readback).
         add_executable(test_native_gpu_detiler ../tests/test_native_gpu_detiler.cpp)

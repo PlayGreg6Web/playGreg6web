@@ -8,7 +8,7 @@
 //   bench_dawn_pass_cost [--steps N] [--frames F] [--groups G (2..adapter max, default 4)] [--variants V]
 //                        [--textures T] [--mips M] [--colors C] [--enable t1,t2] [--disable t3] [--implicit-sync]
 //                        [--contend K] [--stress K] [--pool P] [--occlusion] [--timestamps] [--depth] [--no-share]
-//                        [--no-indirect] [--indirect-slots N] [--backend d3d12|vulkan]
+//                        [--no-indirect] [--indirect-slots N] [--backend d3d12|vulkan] [--retain N [--retain-mb M]]
 //
 // --textures: sampled textures per render bind group (each with --mips levels, from a shared pool); --colors:
 // color attachments per render pass. --contend K: K threads create shader modules and compute pipelines all the time
@@ -17,6 +17,9 @@
 // 512); with --variants it sets the working set (the title keeps ~40k bind groups and thousands of textures live).
 // --timestamps: both passes write timestamps. --indirect-slots: the indirect dispatches cycle through N argument slots
 // 256 bytes apart (default 1: always the same slot).
+// --retain N: instead of the pass bench, N rounds of creating an M MiB (--retain-mb, default 4) buffer, dispatching it
+// once indirectly and releasing it, then the process's DXGI video memory: the indirect dispatch validation must not
+// keep the released buffers resident (patch 0003's bind group cache).
 // --enable/--disable: Dawn device toggles (skip_validation, use_d3d12_render_pass, lazy_clear_resource_on_first_use,
 // d3d12_create_not_zeroed_heap, ...). --implicit-sync: the ImplicitDeviceSynchronization feature (a device mutex
 // around every call; live mode's executor requests it). --occlusion: every render pass carries an occlusion query
@@ -35,6 +38,14 @@
 #include <vector>
 
 #include <webgpu/webgpu_cpp.h>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+#endif
 
 namespace {
 
@@ -100,9 +111,28 @@ wgpu::ShaderModule make_module(const wgpu::Device& d, const std::string& code) {
     return d.CreateShaderModule(&md);
 }
 
+// The process's DXGI local video memory in MiB over every adapter (0 elsewhere).
+uint64_t local_video_memory_mib() {
+#ifdef _WIN32
+    Microsoft::WRL::ComPtr<IDXGIFactory4> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return 0;
+    uint64_t bytes = 0;
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> a;
+    for (UINT i = 0; factory->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; ++i, a.Reset()) {
+        Microsoft::WRL::ComPtr<IDXGIAdapter3> a3;
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (SUCCEEDED(a.As(&a3)) && SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) bytes += info.CurrentUsage;
+    }
+    return bytes >> 20;
+#else
+    return 0;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    uint32_t retain = 0, retain_mb = 4;
     uint32_t steps = 3000, frames = 20, warmup = 3, groups = 4, variants = 64, textures = 1, mips = 1, colors = 1, contend = 0, stress = 0, pool_size = 512, indirect_slots = 1;
     bool implicit_sync = false, occlusion = false, timestamps = false, depth = false, share = true, indirect = true;
     std::string enable, disable, backend = "d3d12";
@@ -130,6 +160,8 @@ int main(int argc, char** argv) {
         else if (a == "--depth") depth = true;
         else if (a == "--no-share") share = false;
         else if (a == "--no-indirect") indirect = false;
+        else if (a == "--retain") retain = std::strtoul(next().c_str(), nullptr, 10);
+        else if (a == "--retain-mb") retain_mb = std::max<uint32_t>(1, std::strtoul(next().c_str(), nullptr, 10));
         else {
             std::fprintf(stderr, "unknown argument %s (see the header of tests/bench_dawn_pass_cost.cpp)\n", a.c_str());
             return 2;
@@ -224,6 +256,43 @@ int main(int argc, char** argv) {
                      kWait);
     if (!device) return 1;
     wgpu::Queue queue = device.GetQueue();
+
+    if (retain) {
+        wgpu::ComputePipelineDescriptor pd{};
+        pd.compute.module = make_module(device, "@compute @workgroup_size(1) fn main() {}\n");
+        const wgpu::ComputePipeline pipe = device.CreateComputePipeline(&pd);
+        auto idle = [&] {
+            instance.WaitAny(queue.OnSubmittedWorkDone(wgpu::CallbackMode::WaitAnyOnly, [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {}), kWait);
+            for (int t = 0; t < 4; ++t) device.Tick();
+        };
+        idle();
+        const uint64_t before = local_video_memory_mib();
+        uint64_t peak = before;
+        const uint32_t one[3] = {1, 1, 1};
+        for (uint32_t i = 0; i < retain; ++i) {
+            wgpu::Buffer buf = make_buffer(device, uint64_t{retain_mb} << 20, wgpu::BufferUsage::Indirect | wgpu::BufferUsage::Storage);
+            queue.WriteBuffer(buf, 0, one, sizeof one);
+            wgpu::CommandEncoder enc = device.CreateCommandEncoder();
+            wgpu::ComputePassEncoder cp = enc.BeginComputePass();
+            cp.SetPipeline(pipe);
+            cp.DispatchWorkgroupsIndirect(buf, 0);
+            cp.End();
+            const wgpu::CommandBuffer cb = enc.Finish();
+            queue.Submit(1, &cb);
+            buf = nullptr;  // released: nothing of the application keeps it
+            if (i % 32 == 31) {
+                idle();
+                peak = std::max(peak, local_video_memory_mib());
+            }
+        }
+        idle();
+        const uint64_t after = local_video_memory_mib();
+        std::printf("bench_dawn_pass_cost --retain: %u buffers of %u MiB created, dispatched and released; video memory %llu MiB before, "
+                    "%llu MiB after (+%lld), peak %llu MiB\n",
+                    retain, retain_mb, static_cast<unsigned long long>(before), static_cast<unsigned long long>(after),
+                    static_cast<long long>(after) - static_cast<long long>(before), static_cast<unsigned long long>(peak));
+        return 0;
+    }
 
     // Layouts. Compute: group 0 = the read-write storage buffer the dispatches write; groups 1.. = a uniform buffer
     // each. Render: group 0 = that buffer read-only (--no-share: a buffer of its own); groups 1.. = uniform buffer +

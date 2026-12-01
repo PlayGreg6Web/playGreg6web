@@ -12,11 +12,17 @@ holds references to its buffers, so the pointers in the key stay valid. The vali
 its inputs are unchanged, so validation behaviour is identical. The cache lives in the
 InternalPipelineStore and is cleared at 4096 entries.
 
+A cached group keeps its indirect buffer alive, so a buffer the application already released would
+stay in video memory until the cache clears. A miss therefore first drops (once the cache holds 16
+entries, then at twice its size after each sweep) the groups of every indirect buffer whose only
+remaining references are cached groups, and the groups made for a scratch buffer that has since
+been replaced; a buffer still referenced by the application or by pending work keeps its groups.
+
 diff --git a/src/dawn/native/ComputePassEncoder.cpp b/src/dawn/native/ComputePassEncoder.cpp
-index e7ae9f6..7fe9ba8 100644
+index e7ae9f6..0794425 100644
 --- a/src/dawn/native/ComputePassEncoder.cpp
 +++ b/src/dawn/native/ComputePassEncoder.cpp
-@@ -411,15 +411,29 @@ ComputePassEncoder::TransformIndirectDispatchBuffer(Ref<BufferBase> indirectBuff
+@@ -411,15 +411,46 @@ ComputePassEncoder::TransformIndirectDispatchBuffer(Ref<BufferBase> indirectBuff
  
      Ref<BindGroupBase> validationBindGroup;
      DAWN_ASSERT(indirectBuffer->GetInternalUsage() & kInternalStorageBuffer);
@@ -38,6 +44,23 @@ index e7ae9f6..7fe9ba8 100644
 +    if (auto bgIt = bgCache.find(bgKey); bgIt != bgCache.end()) {
 +        validationBindGroup = bgIt->second;
 +    } else {
++        if (bgCache.size() >= store->dispatchIndirectValidationBindGroupSweepAt) {
++            // A cached group holds its indirect buffer: drop the groups nothing but the cache uses any more
++            // (the application released the buffer: every reference left is a cached group's) and the ones
++            // made for a scratch buffer that has since been replaced, so released buffers (and their video
++            // memory) do not stay alive until the cache clears.
++            absl::flat_hash_map<BufferBase*, uint64_t> cachedGroups;
++            for (const auto& entry : bgCache) {
++                ++cachedGroups[std::get<0>(entry.first)];
++            }
++            absl::erase_if(bgCache, [&](const auto& entry) {
++                BufferBase* buffer = std::get<0>(entry.first);
++                return std::get<4>(entry.first) != validatedIndirectBuffer.Get() ||
++                       buffer->GetRefCountForTesting() <= cachedGroups[buffer];
++            });
++            store->dispatchIndirectValidationBindGroupSweepAt =
++                std::max<size_t>(16, 2 * bgCache.size());
++        }
 +        DAWN_TRY_ASSIGN(validationBindGroup,
 +                        utils::MakeBindGroup(device, layout,
 +                                             {
@@ -69,7 +92,7 @@ index 99c29da..932f596 100644
  #include "src/dawn/native/Device.h"
  #include "src/dawn/native/RenderPipeline.h"
 diff --git a/src/dawn/native/InternalPipelineStore.h b/src/dawn/native/InternalPipelineStore.h
-index a03ef3d..9e30f9d 100644
+index a03ef3d..487e79e 100644
 --- a/src/dawn/native/InternalPipelineStore.h
 +++ b/src/dawn/native/InternalPipelineStore.h
 @@ -30,6 +30,7 @@
@@ -80,7 +103,7 @@ index a03ef3d..9e30f9d 100644
  #include <utility>
  
  #include "absl/container/flat_hash_map.h"
-@@ -85,6 +86,14 @@ struct InternalPipelineStore {
+@@ -85,6 +86,16 @@ struct InternalPipelineStore {
      // parameters shares one buffer instead of creating (and staging) a new one per call.
      absl::flat_hash_map<std::array<uint32_t, 6>, Ref<BufferBase>> dispatchIndirectValidationParams;
  
@@ -91,6 +114,8 @@ index a03ef3d..9e30f9d 100644
 +        std::tuple<BufferBase*, uint64_t, uint64_t, BufferBase*, BufferBase*, uint64_t>;
 +    absl::flat_hash_map<DispatchIndirectBindGroupKey, Ref<BindGroupBase>>
 +        dispatchIndirectValidationBindGroups;
++    // The cache size at which the next miss first drops the groups of released buffers.
++    size_t dispatchIndirectValidationBindGroupSweepAt = 16;
 +
      // This is only for the metal backend.
      // The object is a MultiDrawConverterPipeline that contains the pipeline and argument encoder
