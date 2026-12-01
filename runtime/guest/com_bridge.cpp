@@ -806,6 +806,8 @@ struct ObjectAccess {
     }
 
     static uint64_t block_size(const ComObject& o) { return o.block_size_; }
+    static void set_serial(ComObject& o, uint64_t serial) { o.serial_ = serial; }
+    static uint64_t serial(const ComObject& o) { return o.serial_; }
 
     // Final release: unregister, poison the vtable pointers, free the block.
     static void destroy(ComObject& o) {
@@ -942,6 +944,7 @@ bool detail::register_object(std::shared_ptr<ComObject> object,
     ObjectAccess::refs(o).store(1, std::memory_order_release);
 
     Bridge& b = bridge();
+    ObjectAccess::set_serial(o, b.objects_created.fetch_add(1, std::memory_order_relaxed) + 1);
     {
         UniqueGuard lock(b.registry_lock);
         for (size_t i = 0; i < bindings.size(); ++i) {
@@ -949,7 +952,6 @@ bool detail::register_object(std::shared_ptr<ComObject> object,
         }
         b.objects[base] = std::move(object);
     }
-    b.objects_created.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
@@ -1365,7 +1367,21 @@ void reset_com_bridge() {
         objects.swap(b.objects);
     }
     old_interfaces.clear();
-    objects.clear();  // host destructors run outside the lock
+    // Host destructors run outside the lock, newest object first: a host object may hold a Ref to one created before
+    // it (a parent releasing its child in its destructor), and hash order would free that child under the parent.
+    std::vector<std::shared_ptr<ComObject>> dying;
+    dying.reserve(objects.size());
+    for (auto& entry : objects) {
+        dying.push_back(std::move(entry.second));
+    }
+    objects.clear();
+    std::sort(dying.begin(), dying.end(), [](const std::shared_ptr<ComObject>& a, const std::shared_ptr<ComObject>& b) {
+        return ObjectAccess::serial(*a) > ObjectAccess::serial(*b);
+    });
+    for (std::shared_ptr<ComObject>& object : dying) {
+        object.reset();
+    }
+    dying.clear();
     {
         UniqueGuard lock(b.vtable_lock);
         b.vtables.clear();

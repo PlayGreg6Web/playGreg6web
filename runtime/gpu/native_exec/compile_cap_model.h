@@ -19,7 +19,7 @@ constexpr uint64_t kCompileCapGiB = uint64_t{1} << 30;
 constexpr uint32_t kCompileCapMax = 64;
 
 // Where the cap came from (boot report).
-enum class CompileCapSource : uint8_t { Ram, Env, Flag, Unknown };
+enum class CompileCapSource : uint32_t { Ram, Env, Flag, Unknown };  // 32-bit: CompileCap has no padding bytes to copy
 
 inline const char* compile_cap_source_name(CompileCapSource s) noexcept {
     switch (s) {

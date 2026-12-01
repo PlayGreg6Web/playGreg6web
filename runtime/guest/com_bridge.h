@@ -460,6 +460,7 @@ private:
     std::atomic<uint32_t> refs_{0};
     uint32_t slot_count_ = 0;
     uint64_t guest_base_ = 0;
+    uint64_t serial_ = 0;  // creation order, for reset_com_bridge()
     uint64_t block_size_ = 0;
     uint64_t payload_ = 0;
     uint64_t payload_size_ = 0;

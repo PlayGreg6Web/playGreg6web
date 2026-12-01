@@ -5,6 +5,29 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# AddressSanitizer build of the whole native tree (runtime unit tests, the executor and its WARP suites).
+# MSVC: /fsanitize=address with the dynamic ASan runtime (run from a VS developer shell so
+# clang_rt.asan_dynamic-x86_64.dll is on PATH; the "C++ AddressSanitizer" VS component must be
+# installed). Use RelWithDebInfo (no /RTC1, /INCREMENTAL, or /ZI). mimalloc is switched off: it
+# replaces operator new / delete, which ASan must own to see heap overflows and use-after-free.
+# The container annotations are off because the prebuilt Dawn static libs are not instrumented
+# (MSVC would reject the mix with LNK2038). docs/RUNTIME_ASAN.md has the rerun recipe and suppressions.
+option(PLAYGTA6_ASAN "Build with AddressSanitizer (MSVC /fsanitize=address, GCC/Clang -fsanitize=address); disables mimalloc" OFF)
+if(PLAYGTA6_ASAN)
+    if(EMSCRIPTEN)
+        message(FATAL_ERROR "PLAYGTA6_ASAN: native builds only")
+    endif()
+    set(PLAYGTA6_MIMALLOC OFF CACHE BOOL "" FORCE)
+    if(MSVC)
+        add_compile_options(/fsanitize=address /Zi)
+        add_compile_definitions(_DISABLE_VECTOR_ANNOTATION _DISABLE_STRING_ANNOTATION _DISABLE_OPTIONAL_ANNOTATION)
+        add_link_options(/INCREMENTAL:NO /DEBUG)
+    else()
+        add_compile_options(-fsanitize=address -fno-omit-frame-pointer -g)
+        add_link_options(-fsanitize=address)
+    endif()
+endif()
+
 add_library(playgta6_core STATIC
     os/os_shim.cpp
     os/vmem.cpp
