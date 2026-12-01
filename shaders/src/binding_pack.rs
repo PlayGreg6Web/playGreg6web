@@ -20,15 +20,18 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
+use std::num::NonZeroU32;
 
 use naga::{
     AddressSpace, Arena, ArraySize, BinaryOperator, Block, Expression, FastIndexMap, Function,
-    GlobalVariable, Handle, ImageClass, ImageDimension, Literal, MathFunction, Module, Range,
-    Scalar, ScalarKind, Span, Statement, StorageAccess, StorageFormat, Type, TypeInner, VectorSize,
+    GlobalVariable, Handle, ImageClass, ImageDimension, Literal, LocalVariable, MathFunction,
+    Module, Range, Scalar, ScalarKind, Span, Statement, StorageAccess, StorageFormat,
+    StructMember, SwitchValue, Type, TypeInner, VectorSize,
 };
 
 use crate::rdna2_to_wgsl::{
-    CbvIndexedHeapSource, CbvRefSource, LaneIndexedHeapSource, WgslBindingInfo, WgslBindingSource,
+    CbvIndexedHeapSource, CbvRefSource, LaneIndexedHeapSource, MAX_CBV_VEC4_COUNT, WgslBindingInfo,
+    WgslBindingSource,
 };
 use crate::reflect::{SidecarBinding, SidecarBindingKind};
 
@@ -573,11 +576,27 @@ const fn canonicalize_shift_mask(bit_offset: u32, mask: u32) -> u32 {
 /// * When `shift == 0` and `stride` is a power of two (`1 << k`), normalizes to `shift = k, stride = 0`.
 /// * When `stride == (1 << shift)` (with `shift < 32`), normalizes `stride` to `0`.
 /// * Masks off dead high bits above `32 - bit_offset` so `s_lshr_b32` and `s_bfe_u32` match.
+/// * Drops zero-stride `index_offset` (`byte_offset + rc * 0 == byte_offset`).
+/// * Folds dword-aligned `byte_offset` into `CbvRefSource::RootConstants { user_sgpr }`
+///   (`stage_reflection.cpp` computes `eff = byte_offset + (user_sgpr - param_start) * 4`).
 pub const fn canonicalize_cbv_indexed_heap(mut h: CbvIndexedHeapSource) -> CbvIndexedHeapSource {
     let (stride, shift) = canonicalize_heap_stride_shift(h.stride, h.shift);
     h.stride = stride;
     h.shift = shift;
     h.mask = canonicalize_shift_mask(h.bit_offset, h.mask);
+    if let Some(idx) = h.index_offset {
+        if idx.stride == 0 {
+            h.index_offset = None;
+        }
+    }
+    if let CbvRefSource::RootConstants { user_sgpr } = h.cbv {
+        if h.byte_offset > 0 && h.byte_offset.is_multiple_of(4) {
+            if let Some(shifted) = user_sgpr.checked_add(h.byte_offset / 4) {
+                h.cbv = CbvRefSource::RootConstants { user_sgpr: shifted };
+                h.byte_offset = 0;
+            }
+        }
+    }
     h
 }
 
@@ -587,12 +606,27 @@ pub const fn canonicalize_cbv_indexed_heap(mut h: CbvIndexedHeapSource) -> CbvIn
 /// * When `shift == 0` and `stride` is a power of two (`1 << k`), normalizes to `shift = k, stride = 0`.
 /// * When `stride == (1 << shift)` (with `shift < 32`), normalizes `stride` to `0`.
 /// * Masks off dead high bits in `window_base` above `32 - bit_offset`.
+/// * Drops zero-stride `window_base.index_offset` and folds dword-aligned `byte_offset` into
+///   `window_base.cbv` when `CbvRefSource::RootConstants`.
 pub const fn canonicalize_lane_indexed_heap(mut h: LaneIndexedHeapSource) -> LaneIndexedHeapSource {
     let (stride, shift) = canonicalize_heap_stride_shift(h.stride, h.shift);
     h.stride = stride;
     h.shift = shift;
     if let Some(mut wb) = h.window_base {
         wb.mask = canonicalize_shift_mask(wb.bit_offset, wb.mask);
+        if let Some(idx) = wb.index_offset {
+            if idx.stride == 0 {
+                wb.index_offset = None;
+            }
+        }
+        if let CbvRefSource::RootConstants { user_sgpr } = wb.cbv {
+            if wb.byte_offset > 0 && wb.byte_offset.is_multiple_of(4) {
+                if let Some(shifted) = user_sgpr.checked_add(wb.byte_offset / 4) {
+                    wb.cbv = CbvRefSource::RootConstants { user_sgpr: shifted };
+                    wb.byte_offset = 0;
+                }
+            }
+        }
         h.window_base = Some(wb);
     }
     h
@@ -750,6 +784,54 @@ fn canonicalize_binding_source_with(
             }
             WgslBindingSource::LaneIndexedSamplerHeap(h)
         }
+        other => other,
+    }
+}
+
+/// Canonical alias key for module-level binding deduplication and cross-kind CBV/storage folding.
+///
+/// Extends [`canonicalize_binding_source_with`] by equating `ResourceHeap` / `SamplerHeap` with
+/// `CbvIndexed*Heap { cbv: RootConstants { index_user_sgpr }, byte_offset: 0, bit_offset: 0,
+/// mask: u32::MAX, stride, shift: index_shift, index_offset: None }` (both read the exact same
+/// root-constant dword and index the single active D3D12 resource/sampler descriptor heap).
+#[inline]
+fn dedup_alias_source(
+    src: WgslBindingSource,
+    is_table_sgpr: &impl Fn(u32) -> bool,
+) -> WgslBindingSource {
+    match canonicalize_binding_source_with(src, is_table_sgpr) {
+        WgslBindingSource::ResourceHeap {
+            stride,
+            index_user_sgpr,
+            index_shift,
+            ..
+        } => WgslBindingSource::CbvIndexedResourceHeap(CbvIndexedHeapSource {
+            cbv: CbvRefSource::RootConstants {
+                user_sgpr: index_user_sgpr,
+            },
+            byte_offset: 0,
+            shift: index_shift,
+            bit_offset: 0,
+            mask: u32::MAX,
+            stride,
+            index_offset: None,
+        }),
+        WgslBindingSource::SamplerHeap {
+            stride,
+            index_user_sgpr,
+            index_shift,
+            ..
+        } => WgslBindingSource::CbvIndexedSamplerHeap(CbvIndexedHeapSource {
+            cbv: CbvRefSource::RootConstants {
+                user_sgpr: index_user_sgpr,
+            },
+            byte_offset: 0,
+            shift: index_shift,
+            bit_offset: 0,
+            mask: u32::MAX,
+            stride,
+            index_offset: None,
+        }),
         other => other,
     }
 }
@@ -1555,6 +1637,8 @@ enum UniformElemKey {
 enum StorageElemKey {
     /// `struct Rdna2Cbv* { data: array<vec4<u32>, N> }` (promoted CBV layout).
     CbvVec4U32Struct,
+    /// `struct S* { data: array<u32> }` (runtime-sized single-field `u32` buffer struct).
+    RuntimeU32Struct,
     /// Exact Naga type handle (e.g. `array<u32>`, `array<atomic<u32>>`).
     TypeHandle(Handle<naga::Type>),
 }
@@ -1613,6 +1697,16 @@ fn is_rdna2_cbv_vec4_u32_struct(module: &Module, ty: Handle<naga::Type>) -> Opti
     }
 }
 
+fn is_runtime_u32_struct(module: &Module, ty: Handle<naga::Type>) -> bool {
+    let TypeInner::Struct { members, .. } = &module.types[ty].inner else {
+        return false;
+    };
+    if members.len() != 1 || members[0].offset != 0 {
+        return false;
+    }
+    is_runtime_u32_storage_array(module, members[0].ty)
+}
+
 struct DedupEntry {
     key: ModuleDedupKey,
     slot: (u32, u32),
@@ -1660,7 +1754,7 @@ pub fn deduplicate_module_bindings(
                 continue;
             };
             let canon_src =
-                canonicalize_binding_source_with(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
+                dedup_alias_source(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
             let (dedup_key, storage_access, cbv_vec4_count) = match var.space {
                 AddressSpace::Uniform => {
                     let (elem_key, cnt) =
@@ -1682,6 +1776,8 @@ pub fn deduplicate_module_bindings(
                     let (elem_key, cnt) =
                         if let Some(cnt) = is_rdna2_cbv_vec4_u32_struct(module, var.ty) {
                             (StorageElemKey::CbvVec4U32Struct, cnt)
+                        } else if is_runtime_u32_struct(module, var.ty) {
+                            (StorageElemKey::RuntimeU32Struct, 0)
                         } else {
                             (StorageElemKey::TypeHandle(var.ty), 0)
                         };
@@ -2456,7 +2552,7 @@ fn classify_cbv_chains_in_function(
 
 fn rewrite_folded_cbvs_in_function(
     func: &mut Function,
-    cb_to_sbuf: &[Option<Handle<GlobalVariable>>],
+    cb_to_sbuf: &[Option<(Handle<GlobalVariable>, u32)>],
     vec4_u32_ty: Handle<Type>,
 ) {
     let active: Vec<bool> = cb_to_sbuf.iter().map(Option::is_some).collect();
@@ -2525,7 +2621,8 @@ fn rewrite_folded_cbvs_in_function(
         {
             match chain {
                 CbvChain::CompPtr { cb, vec_idx, comp } => {
-                    let sbuf = cb_to_sbuf[cb.index()].expect("folded CBV must have target sbuf");
+                    let (sbuf, word_offset) =
+                        cb_to_sbuf[cb.index()].expect("folded CBV must have target sbuf");
                     // Append all pre-emitted expressions FIRST so all emitted ops stay contiguous.
                     let sbuf_ptr =
                         new_exprs.append(Expression::GlobalVariable(sbuf), Span::UNDEFINED);
@@ -2537,18 +2634,34 @@ fn rewrite_folded_cbvs_in_function(
                         .then(|| new_exprs.append(Expression::Literal(Literal::U32(4)), Span::UNDEFINED));
                     let const_word_lit = match (vec_idx, comp) {
                         (CbvIdx::Const(k), CbvIdx::Const(c)) => Some(new_exprs.append(
-                            Expression::Literal(Literal::U32(k.saturating_mul(4).saturating_add(c))),
+                            Expression::Literal(Literal::U32(
+                                word_offset
+                                    .saturating_add(k.saturating_mul(4))
+                                    .saturating_add(c),
+                            )),
                             Span::UNDEFINED,
                         )),
                         (CbvIdx::Const(k), CbvIdx::Dyn(_)) => Some(new_exprs.append(
-                            Expression::Literal(Literal::U32(k.saturating_mul(4))),
+                            Expression::Literal(Literal::U32(
+                                word_offset.saturating_add(k.saturating_mul(4)),
+                            )),
                             Span::UNDEFINED,
                         )),
-                        (CbvIdx::Dyn(_), CbvIdx::Const(c)) if c > 0 => Some(new_exprs.append(
-                            Expression::Literal(Literal::U32(c)),
-                            Span::UNDEFINED,
-                        )),
-                        _ => None,
+                        (CbvIdx::Dyn(_), CbvIdx::Const(c)) => {
+                            let add = word_offset.saturating_add(c);
+                            (add > 0).then(|| {
+                                new_exprs.append(
+                                    Expression::Literal(Literal::U32(add)),
+                                    Span::UNDEFINED,
+                                )
+                            })
+                        }
+                        (CbvIdx::Dyn(_), CbvIdx::Dyn(_)) => (word_offset > 0).then(|| {
+                            new_exprs.append(
+                                Expression::Literal(Literal::U32(word_offset)),
+                                Span::UNDEFINED,
+                            )
+                        }),
                     };
 
                     let buf_len =
@@ -2595,7 +2708,7 @@ fn rewrite_folded_cbvs_in_function(
                                 Span::UNDEFINED,
                             )
                         }
-                        (CbvIdx::Dyn(v_h), CbvIdx::Const(c)) => {
+                        (CbvIdx::Dyn(v_h), CbvIdx::Const(_)) => {
                             let v_mapped = old_to_new[v_h.index()].expect("mapped vec idx");
                             let v_u32 = new_exprs.append(
                                 Expression::As {
@@ -2613,17 +2726,17 @@ fn rewrite_folded_cbvs_in_function(
                                 },
                                 Span::UNDEFINED,
                             );
-                            if c == 0 {
-                                base_w
-                            } else {
+                            if let Some(add_lit) = const_word_lit {
                                 new_exprs.append(
                                     Expression::Binary {
                                         op: BinaryOperator::Add,
                                         left: base_w,
-                                        right: const_word_lit.expect("const c lit"),
+                                        right: add_lit,
                                     },
                                     Span::UNDEFINED,
                                 )
+                            } else {
+                                base_w
                             }
                         }
                         (CbvIdx::Dyn(v_h), CbvIdx::Dyn(c_h)) => {
@@ -2653,14 +2766,26 @@ fn rewrite_folded_cbvs_in_function(
                                 },
                                 Span::UNDEFINED,
                             );
-                            new_exprs.append(
+                            let sum = new_exprs.append(
                                 Expression::Binary {
                                     op: BinaryOperator::Add,
                                     left: base_w,
                                     right: c_u32,
                                 },
                                 Span::UNDEFINED,
-                            )
+                            );
+                            if let Some(off_lit) = const_word_lit {
+                                new_exprs.append(
+                                    Expression::Binary {
+                                        op: BinaryOperator::Add,
+                                        left: sum,
+                                        right: off_lit,
+                                    },
+                                    Span::UNDEFINED,
+                                )
+                            } else {
+                                sum
+                            }
                         }
                     };
                     let val = append_guarded_word_load(
@@ -2676,7 +2801,8 @@ fn rewrite_folded_cbvs_in_function(
                     continue;
                 }
                 CbvChain::VecPtr { cb, vec_idx } => {
-                    let sbuf = cb_to_sbuf[cb.index()].expect("folded CBV must have target sbuf");
+                    let (sbuf, word_offset) =
+                        cb_to_sbuf[cb.index()].expect("folded CBV must have target sbuf");
                     // Append all pre-emitted expressions FIRST so all emitted ops stay contiguous.
                     let sbuf_ptr =
                         new_exprs.append(Expression::GlobalVariable(sbuf), Span::UNDEFINED);
@@ -2686,7 +2812,7 @@ fn rewrite_folded_cbvs_in_function(
                         new_exprs.append(Expression::Literal(Literal::U32(1)), Span::UNDEFINED);
                     let (const_four, lane_lits) = match vec_idx {
                         CbvIdx::Const(k) => {
-                            let base = k.saturating_mul(4);
+                            let base = word_offset.saturating_add(k.saturating_mul(4));
                             let lits = [
                                 new_exprs.append(
                                     Expression::Literal(Literal::U32(base)),
@@ -2711,14 +2837,24 @@ fn rewrite_folded_cbvs_in_function(
                             let four = new_exprs
                                 .append(Expression::Literal(Literal::U32(4)), Span::UNDEFINED);
                             let lits = [
-                                zero,
-                                one,
+                                if word_offset == 0 {
+                                    zero
+                                } else {
+                                    new_exprs.append(
+                                        Expression::Literal(Literal::U32(word_offset)),
+                                        Span::UNDEFINED,
+                                    )
+                                },
                                 new_exprs.append(
-                                    Expression::Literal(Literal::U32(2)),
+                                    Expression::Literal(Literal::U32(word_offset.saturating_add(1))),
                                     Span::UNDEFINED,
                                 ),
                                 new_exprs.append(
-                                    Expression::Literal(Literal::U32(3)),
+                                    Expression::Literal(Literal::U32(word_offset.saturating_add(2))),
+                                    Span::UNDEFINED,
+                                ),
+                                new_exprs.append(
+                                    Expression::Literal(Literal::U32(word_offset.saturating_add(3))),
                                     Span::UNDEFINED,
                                 ),
                             ];
@@ -2772,7 +2908,7 @@ fn rewrite_folded_cbvs_in_function(
                     for (lane, &lit) in lane_lits.iter().enumerate() {
                         let word_idx = match dyn_base {
                             None => lit,
-                            Some(bw) if lane == 0 => bw,
+                            Some(bw) if lane == 0 && word_offset == 0 => bw,
                             Some(bw) => new_exprs.append(
                                 Expression::Binary {
                                     op: BinaryOperator::Add,
@@ -2911,8 +3047,7 @@ fn fold_cbv_into_existing_storage_buffers(
         let Some(raw_src) = bindings[b_idx].source else {
             continue;
         };
-        let canon =
-            canonicalize_binding_source_with(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
+        let canon = dedup_alias_source(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
         let slot = (rb.group, rb.binding);
         sbuf_by_src
             .entry(canon)
@@ -2953,8 +3088,7 @@ fn fold_cbv_into_existing_storage_buffers(
         if is_uniform && matches!(raw_src, WgslBindingSource::RootConstants { .. }) {
             continue;
         }
-        let canon =
-            canonicalize_binding_source_with(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
+        let canon = dedup_alias_source(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
         if let Some(&(_, target_sbuf)) = sbuf_by_src.get(&canon)
             && target_sbuf != h
         {
@@ -2975,7 +3109,7 @@ fn fold_cbv_into_existing_storage_buffers(
         let _ = classify_cbv_chains_in_function(func, &candidate_bits, &mut disqualified);
     }
 
-    let mut cb_to_sbuf: Vec<Option<Handle<GlobalVariable>>> = vec![None; num_globals];
+    let mut cb_to_sbuf: Vec<Option<(Handle<GlobalVariable>, u32)>> = vec![None; num_globals];
     let mut actions: Vec<GlobalAction> = Vec::new();
     let mut storage_folded = 0usize;
     let mut uniform_merged = 0usize;
@@ -2990,7 +3124,7 @@ fn fold_cbv_into_existing_storage_buffers(
         if actions.is_empty() {
             actions.resize(num_globals, GlobalAction::Keep);
         }
-        cb_to_sbuf[idx] = Some(sbuf_h);
+        cb_to_sbuf[idx] = Some((sbuf_h, 0));
         actions[idx] = GlobalAction::Prune;
         if is_uniform {
             uniform_merged += 1;
@@ -3027,6 +3161,630 @@ fn fold_cbv_into_existing_storage_buffers(
     (storage_folded, uniform_merged)
 }
 
+/// Fold `Rdna2Cbv` bindings across `AddressSpace::Uniform` and `AddressSpace::Storage(LOAD)` when
+/// both share the exact same canonical alias source:
+/// * When `uniform_buffers > limits.max_uniform_buffers`, folds non-`RootConstants`
+///   `var<uniform> Rdna2Cbv` into an existing `var<storage, read> Rdna2Cbv` (`-1` UB, `0` SB).
+/// * When `storage_buffers > limits.max_storage_buffers`, folds `var<storage, read> Rdna2Cbv`
+///   (`vec4_count <= 4096`) into an existing `var<uniform> Rdna2Cbv` (`-1` SB, `0` UB).
+///
+/// Returns `(storage_folded, uniform_merged)`.
+fn fold_same_source_cbv_across_address_spaces(
+    module: &mut Module,
+    bindings: &mut Vec<WgslBindingInfo>,
+    rt_arena: bool,
+    has_mesh_output: bool,
+    limits: StageBindingLimits,
+) -> (usize, usize) {
+    if module.global_variables.len() < 2 || bindings.len() < 2 {
+        return (0, 0);
+    }
+    let counts = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
+    let over_ub = counts.uniform_buffers > limits.max_uniform_buffers;
+    let over_sb = counts.storage_buffers > limits.max_storage_buffers;
+    if !over_ub && !over_sb {
+        return (0, 0);
+    }
+    if module_has_local_pointer_in_space(module, |s| {
+        s == AddressSpace::Uniform || matches!(s, AddressSpace::Storage { .. })
+    }) {
+        return (0, 0);
+    }
+
+    let known_table_sgprs = KnownTableSgprs::from_bindings(bindings);
+    let call_args = collect_call_arg_globals(module);
+    let slot_index = SlotIndex::new(bindings);
+
+    let mut uniform_by_src: BTreeMap<
+        WgslBindingSource,
+        ((u32, u32), Handle<GlobalVariable>, usize, u32, Handle<Type>),
+    > = BTreeMap::new();
+    let mut storage_by_src: BTreeMap<
+        WgslBindingSource,
+        ((u32, u32), Handle<GlobalVariable>, usize, u32, Handle<Type>),
+    > = BTreeMap::new();
+
+    for (h, var) in module.global_variables.iter() {
+        let Some(rb) = var.binding else {
+            continue;
+        };
+        if rb.group == RUNTIME_OWNED_GROUP || call_args[h.index()] {
+            continue;
+        }
+        let Some(cnt) = is_rdna2_cbv_vec4_u32_struct(module, var.ty) else {
+            continue;
+        };
+        let Some(b_idx) = slot_index.get(rb.group, rb.binding) else {
+            continue;
+        };
+        let Some(raw_src) = bindings[b_idx].source else {
+            continue;
+        };
+        let canon = dedup_alias_source(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
+        let slot = (rb.group, rb.binding);
+        match var.space {
+            AddressSpace::Uniform if bindings[b_idx].kind == "uniform" => {
+                uniform_by_src
+                    .entry(canon)
+                    .and_modify(|cur| {
+                        if slot < cur.0 {
+                            *cur = (slot, h, b_idx, cnt, var.ty);
+                        }
+                    })
+                    .or_insert((slot, h, b_idx, cnt, var.ty));
+            }
+            AddressSpace::Storage { access }
+                if access == StorageAccess::LOAD && bindings[b_idx].kind == "read-only-storage" =>
+            {
+                storage_by_src
+                    .entry(canon)
+                    .and_modify(|cur| {
+                        if slot < cur.0 {
+                            *cur = (slot, h, b_idx, cnt, var.ty);
+                        }
+                    })
+                    .or_insert((slot, h, b_idx, cnt, var.ty));
+            }
+            _ => {}
+        }
+    }
+
+    if uniform_by_src.is_empty() || storage_by_src.is_empty() {
+        return (0, 0);
+    }
+
+    let num_globals = module.global_variables.len();
+    let mut actions: Vec<GlobalAction> = Vec::new();
+    let mut storage_folded = 0usize;
+    let mut uniform_merged = 0usize;
+    let mut rem_ub = counts.uniform_buffers;
+    let mut rem_sb = counts.storage_buffers;
+
+    for (src, &(_, u_h, u_bidx, u_cnt, u_ty)) in &uniform_by_src {
+        let Some(&(_, s_h, _s_bidx, s_cnt, s_ty)) = storage_by_src.get(src) else {
+            continue;
+        };
+        if u_h == s_h {
+            continue;
+        }
+        // Prefer reducing whichever resource class is over limit.
+        if rem_ub > limits.max_uniform_buffers
+            && !matches!(bindings[u_bidx].source, Some(WgslBindingSource::RootConstants { .. }))
+        {
+            if actions.is_empty() {
+                actions.resize(num_globals, GlobalAction::Keep);
+            }
+            if u_cnt > s_cnt {
+                module.global_variables[s_h].ty = u_ty;
+            }
+            actions[u_h.index()] = GlobalAction::Redirect(s_h);
+            uniform_merged += 1;
+            rem_ub -= 1;
+        } else if rem_sb > limits.max_storage_buffers && s_cnt > 0 && s_cnt <= 4096 {
+            if actions.is_empty() {
+                actions.resize(num_globals, GlobalAction::Keep);
+            }
+            if s_cnt > u_cnt {
+                module.global_variables[u_h].ty = s_ty;
+                bindings[u_bidx].min_binding_size_bytes = Some(s_cnt * 16);
+                bindings[u_bidx].highest_vec4_offset = Some(s_cnt - 1);
+            }
+            actions[s_h.index()] = GlobalAction::Redirect(u_h);
+            storage_folded += 1;
+            rem_sb -= 1;
+        }
+    }
+
+    if storage_folded > 0 || uniform_merged > 0 {
+        rebuild_globals_with_remap(module, &actions);
+        sync_bindings_with_module(module, bindings);
+    }
+
+    (storage_folded, uniform_merged)
+}
+
+/// Rewrite `Access` / `AccessIndex` expressions targeting read-only `array<u32>` storage globals
+/// listed in `sbuf_to_base` (`Some((base_global, word_offset))`) to index `base_global` with
+/// `+ word_offset` added.
+fn rewrite_offset_u32_sbufs_in_function(
+    func: &mut Function,
+    sbuf_to_base: &[Option<(Handle<GlobalVariable>, u32)>],
+) {
+    let mut has_any = false;
+    for (_, expr) in func.expressions.iter() {
+        if let Expression::GlobalVariable(g) = *expr
+            && sbuf_to_base.get(g.index()).copied().flatten().is_some()
+        {
+            has_any = true;
+            break;
+        }
+    }
+    if !has_any {
+        return;
+    }
+
+    let old_len = func.expressions.len();
+    let mut new_exprs: Arena<Expression> = Arena::new();
+    let mut old_to_new: Vec<Option<Handle<Expression>>> = vec![None; old_len];
+    let mut extra_emits: Vec<Option<Range<Expression>>> = vec![None; old_len];
+    let mut ptr_source: Vec<Option<(Handle<GlobalVariable>, u32)>> = vec![None; old_len];
+
+    for (old_h, expr) in func.expressions.iter() {
+        let old_idx = old_h.index();
+        if let Expression::GlobalVariable(g) = *expr
+            && let Some((base_g, word_offset)) = sbuf_to_base.get(g.index()).copied().flatten()
+        {
+            let new_g = new_exprs.append(
+                Expression::GlobalVariable(base_g),
+                func.expressions.get_span(old_h),
+            );
+            old_to_new[old_idx] = Some(new_g);
+            ptr_source[old_idx] = Some((base_g, word_offset));
+            continue;
+        }
+        match *expr {
+            Expression::AccessIndex { base, index }
+                if ptr_source[base.index()].is_some() =>
+            {
+                let (_, word_offset) = ptr_source[base.index()].expect("mapped sbuf ptr");
+                let new_base = old_to_new[base.index()].expect("mapped base");
+                let new_h = new_exprs.append(
+                    Expression::AccessIndex {
+                        base: new_base,
+                        index: index.saturating_add(word_offset),
+                    },
+                    func.expressions.get_span(old_h),
+                );
+                old_to_new[old_idx] = Some(new_h);
+                continue;
+            }
+            Expression::Access { base, index }
+                if ptr_source[base.index()].is_some() =>
+            {
+                let (_, word_offset) = ptr_source[base.index()].expect("mapped sbuf ptr");
+                let new_base = old_to_new[base.index()].expect("mapped base");
+                let new_idx_raw = old_to_new[index.index()].expect("mapped index");
+                if word_offset == 0 {
+                    let new_h = new_exprs.append(
+                        Expression::Access {
+                            base: new_base,
+                            index: new_idx_raw,
+                        },
+                        func.expressions.get_span(old_h),
+                    );
+                    old_to_new[old_idx] = Some(new_h);
+                    continue;
+                }
+                let off_lit = new_exprs.append(
+                    Expression::Literal(Literal::U32(word_offset)),
+                    Span::UNDEFINED,
+                );
+                let idx_u32 = new_exprs.append(
+                    Expression::As {
+                        expr: new_idx_raw,
+                        kind: ScalarKind::Uint,
+                        convert: Some(4),
+                    },
+                    Span::UNDEFINED,
+                );
+                let shifted_idx = new_exprs.append(
+                    Expression::Binary {
+                        op: BinaryOperator::Add,
+                        left: idx_u32,
+                        right: off_lit,
+                    },
+                    Span::UNDEFINED,
+                );
+                let access = new_exprs.append(
+                    Expression::Access {
+                        base: new_base,
+                        index: shifted_idx,
+                    },
+                    func.expressions.get_span(old_h),
+                );
+                extra_emits[old_idx] = Some(Range::new_from_bounds(idx_u32, access));
+                old_to_new[old_idx] = Some(access);
+                continue;
+            }
+            _ => {}
+        }
+
+        let mut cloned = expr.clone();
+        remap_expr_handles(&mut cloned, &mut |child| {
+            old_to_new[child.index()].expect("referenced expression must be mapped")
+        });
+        let new_h = new_exprs.append(cloned, func.expressions.get_span(old_h));
+        old_to_new[old_idx] = Some(new_h);
+    }
+
+    let map_h = |h: Handle<Expression>| old_to_new[h.index()].expect("mapped handle");
+    let emit_fn = |range: Range<Expression>, out_block: &mut Block, span: Span| {
+        let mut run: Option<(Handle<Expression>, Handle<Expression>)> = None;
+        let flush = |run: &mut Option<(Handle<Expression>, Handle<Expression>)>,
+                     out_block: &mut Block| {
+            if let Some((first, last)) = run.take() {
+                out_block.push(Statement::Emit(Range::new_from_bounds(first, last)), span);
+            }
+        };
+        for old_h in range {
+            if let Some(sub) = extra_emits[old_h.index()].clone() {
+                flush(&mut run, out_block);
+                out_block.push(Statement::Emit(sub), span);
+                continue;
+            }
+            if let Some(new_h) = old_to_new[old_h.index()] {
+                if is_pre_emitted_expr(&new_exprs[new_h]) {
+                    continue;
+                }
+                match run {
+                    Some((first, last)) if last.index() + 1 == new_h.index() => {
+                        run = Some((first, new_h));
+                    }
+                    Some(_) => {
+                        flush(&mut run, out_block);
+                        run = Some((new_h, new_h));
+                    }
+                    None => {
+                        run = Some((new_h, new_h));
+                    }
+                }
+            }
+        }
+        flush(&mut run, out_block);
+    };
+
+    remap_block_with_emit(&mut func.body, &map_h, &emit_fn);
+
+    for (_, lv) in func.local_variables.iter_mut() {
+        if let Some(ref mut init) = lv.init {
+            *init = map_h(*init);
+        }
+    }
+    if !func.named_expressions.is_empty() {
+        let old_named = std::mem::take(&mut func.named_expressions);
+        let mut new_named = FastIndexMap::default();
+        for (old_h, name) in old_named {
+            if let Some(new_h) = old_to_new.get(old_h.index()).copied().flatten() {
+                new_named.insert(new_h, name);
+            }
+        }
+        func.named_expressions = new_named;
+    }
+    func.expressions = new_exprs;
+}
+
+/// Losslessly coalesce read-only storage buffer bindings (`dup_slot`) into a target `array<u32>`
+/// storage buffer (`base_slot`) with constant `word_offset` addition (`dup[i] -> base[i + offset]`,
+/// `dup.data[v].c -> base[v * 4 + c + offset]`).
+///
+/// Each entry in `merges` is `(dup_slot, base_slot, word_offset)`. Only coalesces read-only,
+/// non-runtime-owned globals that are not passed as pointer `Call` arguments (and for `array<u32>`
+/// sources, do not depend on `arrayLength`). Prunes every coalesced global from `module` and
+/// `bindings`.
+///
+/// Returns the number of coalesced storage buffer bindings.
+pub fn coalesce_readonly_storage_buffers_with_offsets(
+    module: &mut Module,
+    bindings: &mut Vec<WgslBindingInfo>,
+    merges: &[((u32, u32), (u32, u32), u32)],
+) -> usize {
+    if merges.is_empty() || module.global_variables.len() < 2 {
+        return 0;
+    }
+    let num_globals = module.global_variables.len();
+    let call_args = collect_call_arg_globals(module);
+    let array_len_globals = collect_array_length_globals(module);
+
+    let mut handle_by_slot: BTreeMap<(u32, u32), Handle<GlobalVariable>> = BTreeMap::new();
+    for (h, var) in module.global_variables.iter() {
+        if let Some(rb) = var.binding {
+            handle_by_slot.insert((rb.group, rb.binding), h);
+        }
+    }
+
+    let mut cbv_targets: Vec<Option<(Handle<GlobalVariable>, u32)>> = vec![None; num_globals];
+    let mut u32_targets: Vec<Option<(Handle<GlobalVariable>, u32)>> = vec![None; num_globals];
+    let mut any_cbv = false;
+    let mut any_u32 = false;
+
+    for &(dup_slot, base_slot, word_offset) in merges {
+        if dup_slot == base_slot
+            || dup_slot.0 == RUNTIME_OWNED_GROUP
+            || base_slot.0 == RUNTIME_OWNED_GROUP
+        {
+            continue;
+        }
+        let (Some(&dup_h), Some(&base_h)) = (
+            handle_by_slot.get(&dup_slot),
+            handle_by_slot.get(&base_slot),
+        ) else {
+            continue;
+        };
+        if dup_h == base_h || call_args[dup_h.index()] {
+            continue;
+        }
+        let base_var = &module.global_variables[base_h];
+        if !matches!(base_var.space, AddressSpace::Storage { .. })
+            || !is_runtime_u32_storage_array(module, base_var.ty)
+        {
+            continue;
+        }
+        let dup_var = &module.global_variables[dup_h];
+        if !matches!(
+            dup_var.space,
+            AddressSpace::Storage { access } if access == StorageAccess::LOAD
+        ) {
+            continue;
+        }
+        if is_rdna2_cbv_vec4_u32_struct(module, dup_var.ty).is_some() {
+            cbv_targets[dup_h.index()] = Some((base_h, word_offset));
+            any_cbv = true;
+        } else if is_runtime_u32_storage_array(module, dup_var.ty)
+            && !array_len_globals[dup_h.index()]
+        {
+            u32_targets[dup_h.index()] = Some((base_h, word_offset));
+            any_u32 = true;
+        }
+    }
+
+    if !any_cbv && !any_u32 {
+        return 0;
+    }
+
+    // Disqualify any Rdna2Cbv candidate used in an unsupported pointer form.
+    if any_cbv {
+        let cand_bits: Vec<bool> = cbv_targets.iter().map(Option::is_some).collect();
+        let mut disq = vec![false; num_globals];
+        for ep in &module.entry_points {
+            let _ = classify_cbv_chains_in_function(&ep.function, &cand_bits, &mut disq);
+        }
+        for (_, func) in module.functions.iter() {
+            let _ = classify_cbv_chains_in_function(func, &cand_bits, &mut disq);
+        }
+        any_cbv = false;
+        for (i, slot) in cbv_targets.iter_mut().enumerate() {
+            if disq[i] {
+                *slot = None;
+            } else if slot.is_some() {
+                any_cbv = true;
+            }
+        }
+    }
+
+    // Disqualify any `array<u32>` candidate whose pointer is used outside `Access`/`AccessIndex` -> `Load`.
+    if any_u32 {
+        let mut disq = vec![false; num_globals];
+        let check_fn = |func: &Function, disq: &mut [bool]| {
+            let mut is_cand_ptr: Vec<Option<Handle<GlobalVariable>>> =
+                vec![None; func.expressions.len()];
+            for (h, expr) in func.expressions.iter() {
+                match *expr {
+                    Expression::GlobalVariable(g) if u32_targets[g.index()].is_some() => {
+                        is_cand_ptr[h.index()] = Some(g);
+                    }
+                    Expression::Access { base, index } => {
+                        if let Some(g) = is_cand_ptr[index.index()] {
+                            disq[g.index()] = true;
+                        }
+                        if is_cand_ptr[base.index()].is_some() {
+                            // Element pointer; only `Load` may consume it.
+                        }
+                    }
+                    Expression::AccessIndex { .. } => {}
+                    _ => {
+                        let mut tmp = expr.clone();
+                        remap_expr_handles(&mut tmp, &mut |c| {
+                            if let Some(g) = is_cand_ptr[c.index()] {
+                                disq[g.index()] = true;
+                            }
+                            c
+                        });
+                    }
+                }
+            }
+        };
+        for ep in &module.entry_points {
+            check_fn(&ep.function, &mut disq);
+        }
+        for (_, func) in module.functions.iter() {
+            check_fn(func, &mut disq);
+        }
+        any_u32 = false;
+        for (i, slot) in u32_targets.iter_mut().enumerate() {
+            if disq[i] {
+                *slot = None;
+            } else if slot.is_some() {
+                any_u32 = true;
+            }
+        }
+    }
+
+    if !any_cbv && !any_u32 {
+        return 0;
+    }
+
+    let mut actions = vec![GlobalAction::Keep; num_globals];
+    let mut coalesced = 0usize;
+    for i in 0..num_globals {
+        if cbv_targets[i].is_some() || u32_targets[i].is_some() {
+            actions[i] = GlobalAction::Prune;
+            coalesced += 1;
+        }
+    }
+    if coalesced == 0 {
+        return 0;
+    }
+
+    if any_cbv {
+        let vec4_u32_ty = module.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Vector {
+                    size: VectorSize::Quad,
+                    scalar: Scalar::U32,
+                },
+            },
+            Span::UNDEFINED,
+        );
+        for ep in &mut module.entry_points {
+            rewrite_folded_cbvs_in_function(&mut ep.function, &cbv_targets, vec4_u32_ty);
+        }
+        for (_, func) in module.functions.iter_mut() {
+            rewrite_folded_cbvs_in_function(func, &cbv_targets, vec4_u32_ty);
+        }
+    }
+    if any_u32 {
+        for ep in &mut module.entry_points {
+            rewrite_offset_u32_sbufs_in_function(&mut ep.function, &u32_targets);
+        }
+        for (_, func) in module.functions.iter_mut() {
+            rewrite_offset_u32_sbufs_in_function(func, &u32_targets);
+        }
+    }
+
+    rebuild_globals_with_remap(module, &actions);
+    sync_bindings_with_module(module, bindings);
+    coalesced
+}
+
+/// When `storage_buffers > limits.max_storage_buffers`, coalesce multiple read-only storage CBVs
+/// sourced from the same contiguous `RootConstants` user-data block (`user_sgpr` offsets) into
+/// the lowest-SGPR `array<u32>` storage buffer with `+ (sgpr - base_sgpr)` word-offset addition.
+fn coalesce_root_constant_readonly_storage_buffers(
+    module: &mut Module,
+    bindings: &mut Vec<WgslBindingInfo>,
+    rt_arena: bool,
+    has_mesh_output: bool,
+    limits: StageBindingLimits,
+) -> usize {
+    let counts = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
+    if counts.storage_buffers <= limits.max_storage_buffers {
+        return 0;
+    }
+    let slot_index = SlotIndex::new(bindings);
+    let mut rc_sbufs: Vec<(u32, (u32, u32), bool)> = Vec::new();
+    for (_, var) in module.global_variables.iter() {
+        let AddressSpace::Storage { access } = var.space else {
+            continue;
+        };
+        if access != StorageAccess::LOAD {
+            continue;
+        }
+        let Some(rb) = var.binding else {
+            continue;
+        };
+        if rb.group == RUNTIME_OWNED_GROUP {
+            continue;
+        }
+        let Some(b_idx) = slot_index.get(rb.group, rb.binding) else {
+            continue;
+        };
+        let Some(WgslBindingSource::RootConstants { user_sgpr }) = bindings[b_idx].source else {
+            continue;
+        };
+        let is_u32_arr = is_runtime_u32_storage_array(module, var.ty);
+        let is_cbv = is_rdna2_cbv_vec4_u32_struct(module, var.ty).is_some();
+        if is_u32_arr || is_cbv {
+            rc_sbufs.push((user_sgpr, (rb.group, rb.binding), is_u32_arr));
+        }
+    }
+    if rc_sbufs.len() < 2 {
+        return 0;
+    }
+    // Sort by ascending `(user_sgpr, slot)` preferring an existing `array<u32>` base at the
+    // lowest `user_sgpr`.
+    rc_sbufs.sort_unstable_by_key(|&(sgpr, slot, is_arr)| (sgpr, !is_arr, slot));
+    let (base_sgpr, base_slot, base_is_arr) = rc_sbufs[0];
+    if !base_is_arr {
+        // Convert the lowest-SGPR `Rdna2Cbv` base in place to `array<u32>` so all subsequent
+        // constant-offset `RootConstants` CBVs can coalesce into it with `+ (sgpr - base_sgpr)`.
+        let base_h = module
+            .global_variables
+            .iter()
+            .find_map(|(h, v)| (v.binding.map(|rb| (rb.group, rb.binding)) == Some(base_slot)).then_some(h));
+        let Some(base_h) = base_h else {
+            return 0;
+        };
+        let num_globals = module.global_variables.len();
+        let mut cand_bits = vec![false; num_globals];
+        cand_bits[base_h.index()] = true;
+        let mut disq = vec![false; num_globals];
+        for ep in &module.entry_points {
+            let _ = classify_cbv_chains_in_function(&ep.function, &cand_bits, &mut disq);
+        }
+        for (_, func) in module.functions.iter() {
+            let _ = classify_cbv_chains_in_function(func, &cand_bits, &mut disq);
+        }
+        if disq[base_h.index()] {
+            return 0;
+        }
+        let u32_ty = module.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Scalar(Scalar::U32),
+            },
+            Span::UNDEFINED,
+        );
+        let arr_u32_ty = module.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Array {
+                    base: u32_ty,
+                    size: ArraySize::Dynamic,
+                    stride: 4,
+                },
+            },
+            Span::UNDEFINED,
+        );
+        let vec4_u32_ty = module.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Vector {
+                    size: VectorSize::Quad,
+                    scalar: Scalar::U32,
+                },
+            },
+            Span::UNDEFINED,
+        );
+        let mut base_self: Vec<Option<(Handle<GlobalVariable>, u32)>> = vec![None; num_globals];
+        base_self[base_h.index()] = Some((base_h, 0));
+        module.global_variables[base_h].ty = arr_u32_ty;
+        for ep in &mut module.entry_points {
+            rewrite_folded_cbvs_in_function(&mut ep.function, &base_self, vec4_u32_ty);
+        }
+        for (_, func) in module.functions.iter_mut() {
+            rewrite_folded_cbvs_in_function(func, &base_self, vec4_u32_ty);
+        }
+    }
+    let mut merges = Vec::new();
+    for &(sgpr, slot, _) in &rc_sbufs[1..] {
+        if let Some(word_off) = sgpr.checked_sub(base_sgpr) {
+            merges.push((slot, base_slot, word_off));
+        }
+    }
+    coalesce_readonly_storage_buffers_with_offsets(module, bindings, &merges)
+}
+
 fn trace_root_global_in_func(
     func: &Function,
     mut expr: Handle<Expression>,
@@ -3046,7 +3804,13 @@ fn trace_root_global_in_func(
     None
 }
 
-fn module_has_pointer_in_space(module: &Module, check_space: impl Fn(AddressSpace) -> bool) -> bool {
+/// Returns `true` iff any `LocalVariable` in `module` has a pointer type in `check_space`.
+/// (Function pointer arguments are checked per-global via [`collect_call_arg_globals`] so a helper
+/// taking `ptr<uniform, ...>` for one binding never blocks promoting unrelated bindings.)
+fn module_has_local_pointer_in_space(
+    module: &Module,
+    check_space: impl Fn(AddressSpace) -> bool,
+) -> bool {
     let type_uses_space = |ty: Handle<Type>| -> bool {
         if ty.index() >= module.types.len() {
             return false;
@@ -3059,24 +3823,1839 @@ fn module_has_pointer_in_space(module: &Module, check_space: impl Fn(AddressSpac
         }
     };
     for (_, func) in module.functions.iter() {
-        if func.arguments.iter().any(|a| type_uses_space(a.ty))
-            || func.local_variables.iter().any(|(_, lv)| type_uses_space(lv.ty))
+        if func
+            .local_variables
+            .iter()
+            .any(|(_, lv)| type_uses_space(lv.ty))
         {
             return true;
         }
     }
     for ep in &module.entry_points {
-        if ep.function.arguments.iter().any(|a| type_uses_space(a.ty))
-            || ep
-                .function
-                .local_variables
-                .iter()
-                .any(|(_, lv)| type_uses_space(lv.ty))
+        if ep
+            .function
+            .local_variables
+            .iter()
+            .any(|(_, lv)| type_uses_space(lv.ty))
         {
             return true;
         }
     }
     false
+}
+
+// ---------------------------------------------------------------------------
+// Transitive dead-read / dead-expression / dead-local-store pruning
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn visit_expr_children_bp(expr: &Expression, mut f: impl FnMut(Handle<Expression>)) {
+    match expr {
+        Expression::Access { base, index } => {
+            f(*base);
+            f(*index);
+        }
+        Expression::AccessIndex { base, .. }
+        | Expression::Splat { value: base, .. }
+        | Expression::Swizzle { vector: base, .. }
+        | Expression::Load { pointer: base }
+        | Expression::Unary { expr: base, .. }
+        | Expression::As { expr: base, .. }
+        | Expression::Derivative { expr: base, .. }
+        | Expression::Relational { argument: base, .. }
+        | Expression::ArrayLength(base)
+        | Expression::RayQueryGetIntersection { query: base, .. }
+        | Expression::RayQueryVertexPositions { query: base, .. } => {
+            f(*base);
+        }
+        Expression::Compose { components, .. } => {
+            for &c in components {
+                f(c);
+            }
+        }
+        Expression::ImageSample {
+            image,
+            sampler,
+            coordinate,
+            array_index,
+            offset,
+            level,
+            depth_ref,
+            ..
+        } => {
+            f(*image);
+            f(*sampler);
+            f(*coordinate);
+            if let Some(a) = *array_index {
+                f(a);
+            }
+            if let Some(o) = *offset {
+                f(o);
+            }
+            match *level {
+                naga::SampleLevel::Exact(e) | naga::SampleLevel::Bias(e) => f(e),
+                naga::SampleLevel::Gradient { x, y } => {
+                    f(x);
+                    f(y);
+                }
+                naga::SampleLevel::Auto | naga::SampleLevel::Zero => {}
+            }
+            if let Some(d) = *depth_ref {
+                f(d);
+            }
+        }
+        Expression::ImageLoad {
+            image,
+            coordinate,
+            array_index,
+            sample,
+            level,
+        } => {
+            f(*image);
+            f(*coordinate);
+            if let Some(a) = *array_index {
+                f(a);
+            }
+            if let Some(s) = *sample {
+                f(s);
+            }
+            if let Some(l) = *level {
+                f(l);
+            }
+        }
+        Expression::ImageQuery { image, query } => {
+            f(*image);
+            if let naga::ImageQuery::Size { level: Some(l) } = *query {
+                f(l);
+            }
+        }
+        Expression::Binary { left, right, .. } => {
+            f(*left);
+            f(*right);
+        }
+        Expression::Select {
+            condition,
+            accept,
+            reject,
+        } => {
+            f(*condition);
+            f(*accept);
+            f(*reject);
+        }
+        Expression::Math {
+            arg,
+            arg1,
+            arg2,
+            arg3,
+            ..
+        } => {
+            f(*arg);
+            if let Some(a1) = *arg1 {
+                f(a1);
+            }
+            if let Some(a2) = *arg2 {
+                f(a2);
+            }
+            if let Some(a3) = *arg3 {
+                f(a3);
+            }
+        }
+        Expression::CooperativeLoad { data, .. } => {
+            f(data.pointer);
+            f(data.stride);
+        }
+        Expression::CooperativeMultiplyAdd { a, b, c } => {
+            f(*a);
+            f(*b);
+            f(*c);
+        }
+        Expression::Literal(_)
+        | Expression::Constant(_)
+        | Expression::Override(_)
+        | Expression::ZeroValue(_)
+        | Expression::FunctionArgument(_)
+        | Expression::LocalVariable(_)
+        | Expression::GlobalVariable(_)
+        | Expression::CallResult(_)
+        | Expression::AtomicResult { .. }
+        | Expression::WorkGroupUniformLoadResult { .. }
+        | Expression::SubgroupBallotResult
+        | Expression::SubgroupOperationResult { .. }
+        | Expression::RayQueryProceedResult => {}
+    }
+}
+
+fn compute_local_origins_bp(func: &Function) -> Vec<Option<Handle<LocalVariable>>> {
+    let mut origins: Vec<Option<Handle<LocalVariable>>> = vec![None; func.expressions.len()];
+    for (h, expr) in func.expressions.iter() {
+        match *expr {
+            Expression::LocalVariable(lv) => origins[h.index()] = Some(lv),
+            Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => {
+                origins[h.index()] = origins[base.index()];
+            }
+            _ => {}
+        }
+    }
+    origins
+}
+
+fn compute_escaped_locals_bp(
+    func: &Function,
+    local_origins: &[Option<Handle<LocalVariable>>],
+) -> Vec<bool> {
+    let mut escaped = vec![false; func.local_variables.len()];
+    let mark = |h: Handle<Expression>, escaped: &mut [bool]| {
+        if let Some(lv) = local_origins.get(h.index()).copied().flatten() {
+            escaped[lv.index()] = true;
+        }
+    };
+    for (_, expr) in func.expressions.iter() {
+        match *expr {
+            Expression::Access { index, .. } => mark(index, &mut escaped),
+            Expression::AccessIndex { .. } | Expression::Load { .. } => {}
+            _ => visit_expr_children_bp(expr, |c| mark(c, &mut escaped)),
+        }
+    }
+    fn scan_block(
+        block: &Block,
+        local_origins: &[Option<Handle<LocalVariable>>],
+        escaped: &mut [bool],
+    ) {
+        let mark = |h: Handle<Expression>, escaped: &mut [bool]| {
+            if let Some(lv) = local_origins.get(h.index()).copied().flatten() {
+                escaped[lv.index()] = true;
+            }
+        };
+        for stmt in block.iter() {
+            match stmt {
+                Statement::Emit(_)
+                | Statement::Break
+                | Statement::Continue
+                | Statement::Kill
+                | Statement::ControlBarrier(_)
+                | Statement::MemoryBarrier(_) => {}
+                Statement::Block(inner) => scan_block(inner, local_origins, escaped),
+                Statement::If {
+                    condition,
+                    accept,
+                    reject,
+                } => {
+                    mark(*condition, escaped);
+                    scan_block(accept, local_origins, escaped);
+                    scan_block(reject, local_origins, escaped);
+                }
+                Statement::Switch { selector, cases } => {
+                    mark(*selector, escaped);
+                    for c in cases {
+                        scan_block(&c.body, local_origins, escaped);
+                    }
+                }
+                Statement::Loop {
+                    body,
+                    continuing,
+                    break_if,
+                } => {
+                    if let Some(c) = break_if {
+                        mark(*c, escaped);
+                    }
+                    scan_block(body, local_origins, escaped);
+                    scan_block(continuing, local_origins, escaped);
+                }
+                Statement::Return { value } => {
+                    if let Some(v) = value {
+                        mark(*v, escaped);
+                    }
+                }
+                Statement::Store { value, .. } => mark(*value, escaped),
+                Statement::ImageStore {
+                    image,
+                    coordinate,
+                    array_index,
+                    value,
+                } => {
+                    mark(*image, escaped);
+                    mark(*coordinate, escaped);
+                    if let Some(a) = array_index {
+                        mark(*a, escaped);
+                    }
+                    mark(*value, escaped);
+                }
+                Statement::ImageAtomic {
+                    image,
+                    coordinate,
+                    array_index,
+                    fun,
+                    value,
+                } => {
+                    mark(*image, escaped);
+                    mark(*coordinate, escaped);
+                    if let Some(a) = array_index {
+                        mark(*a, escaped);
+                    }
+                    if let naga::AtomicFunction::Exchange { compare: Some(c) } = fun {
+                        mark(*c, escaped);
+                    }
+                    mark(*value, escaped);
+                }
+                Statement::Atomic {
+                    pointer,
+                    fun,
+                    value,
+                    ..
+                } => {
+                    mark(*pointer, escaped);
+                    if let naga::AtomicFunction::Exchange { compare: Some(c) } = fun {
+                        mark(*c, escaped);
+                    }
+                    mark(*value, escaped);
+                }
+                Statement::WorkGroupUniformLoad { pointer, .. } => mark(*pointer, escaped),
+                Statement::Call { arguments, .. } => {
+                    for &arg in arguments {
+                        mark(arg, escaped);
+                    }
+                }
+                Statement::RayQuery { query, fun } => {
+                    mark(*query, escaped);
+                    match fun {
+                        naga::RayQueryFunction::Initialize {
+                            acceleration_structure,
+                            descriptor,
+                        } => {
+                            mark(*acceleration_structure, escaped);
+                            mark(*descriptor, escaped);
+                        }
+                        naga::RayQueryFunction::GenerateIntersection { hit_t } => {
+                            mark(*hit_t, escaped);
+                        }
+                        naga::RayQueryFunction::Proceed { .. }
+                        | naga::RayQueryFunction::ConfirmIntersection
+                        | naga::RayQueryFunction::Terminate => {}
+                    }
+                }
+                Statement::SubgroupBallot { predicate, .. } => {
+                    if let Some(p) = predicate {
+                        mark(*p, escaped);
+                    }
+                }
+                Statement::SubgroupCollectiveOperation { argument, .. } => {
+                    mark(*argument, escaped);
+                }
+                Statement::SubgroupGather { mode, argument, .. } => {
+                    mark(*argument, escaped);
+                    match mode {
+                        naga::GatherMode::Broadcast(idx)
+                        | naga::GatherMode::Shuffle(idx)
+                        | naga::GatherMode::ShuffleDown(idx)
+                        | naga::GatherMode::ShuffleUp(idx)
+                        | naga::GatherMode::ShuffleXor(idx)
+                        | naga::GatherMode::QuadBroadcast(idx) => mark(*idx, escaped),
+                        naga::GatherMode::BroadcastFirst | naga::GatherMode::QuadSwap(_) => {}
+                    }
+                }
+                Statement::CooperativeStore { target, data } => {
+                    mark(*target, escaped);
+                    mark(data.pointer, escaped);
+                    mark(data.stride, escaped);
+                }
+                Statement::RayPipelineFunction(naga::RayPipelineFunction::TraceRay {
+                    acceleration_structure,
+                    descriptor,
+                    payload,
+                }) => {
+                    mark(*acceleration_structure, escaped);
+                    mark(*descriptor, escaped);
+                    mark(*payload, escaped);
+                }
+            }
+        }
+    }
+    scan_block(&func.body, local_origins, &mut escaped);
+    escaped
+}
+
+/// Returns `true` iff `module` has at least one observable output or side effect in any entry
+/// point (returned value, non-local memory store, image store, atomic, helper call, `discard`,
+/// barrier-synchronized load, subgroup op, or ray query). Synthetic store-less unit shaders with
+/// zero outputs return `false` so their diagnostic bindings stay intact.
+fn module_has_observable_output(module: &Module) -> bool {
+    fn block_has_effect(block: &Block, local_origins: &[Option<Handle<LocalVariable>>]) -> bool {
+        for stmt in block.iter() {
+            match stmt {
+                Statement::Return { value: Some(_) }
+                | Statement::ImageStore { .. }
+                | Statement::ImageAtomic { .. }
+                | Statement::Atomic { .. }
+                | Statement::WorkGroupUniformLoad { .. }
+                | Statement::Call { .. }
+                | Statement::Kill
+                | Statement::RayQuery { .. }
+                | Statement::SubgroupBallot { .. }
+                | Statement::SubgroupCollectiveOperation { .. }
+                | Statement::SubgroupGather { .. }
+                | Statement::CooperativeStore { .. }
+                | Statement::RayPipelineFunction(_) => return true,
+                Statement::Store { pointer, .. } => {
+                    if local_origins
+                        .get(pointer.index())
+                        .copied()
+                        .flatten()
+                        .is_none()
+                    {
+                        return true;
+                    }
+                }
+                Statement::Block(inner) => {
+                    if block_has_effect(inner, local_origins) {
+                        return true;
+                    }
+                }
+                Statement::If { accept, reject, .. } => {
+                    if block_has_effect(accept, local_origins)
+                        || block_has_effect(reject, local_origins)
+                    {
+                        return true;
+                    }
+                }
+                Statement::Switch { cases, .. } => {
+                    if cases
+                        .iter()
+                        .any(|c| block_has_effect(&c.body, local_origins))
+                    {
+                        return true;
+                    }
+                }
+                Statement::Loop {
+                    body, continuing, ..
+                } => {
+                    if block_has_effect(body, local_origins)
+                        || block_has_effect(continuing, local_origins)
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    for ep in &module.entry_points {
+        let local_origins = compute_local_origins_bp(&ep.function);
+        if block_has_effect(&ep.function.body, &local_origins) {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LocalLiveBits {
+    words: Vec<u64>,
+}
+
+impl LocalLiveBits {
+    fn new(num_locals: usize) -> Self {
+        Self {
+            words: vec![0u64; num_locals.div_ceil(64)],
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.words.fill(0);
+    }
+
+    #[inline]
+    fn insert(&mut self, lv: Handle<LocalVariable>) {
+        let i = lv.index();
+        self.words[i >> 6] |= 1u64 << (i & 63);
+    }
+
+    #[inline]
+    fn remove(&mut self, lv: Handle<LocalVariable>) {
+        let i = lv.index();
+        self.words[i >> 6] &= !(1u64 << (i & 63));
+    }
+
+    #[inline]
+    fn contains(&self, lv: Handle<LocalVariable>) -> bool {
+        let i = lv.index();
+        (self.words[i >> 6] & (1u64 << (i & 63))) != 0
+    }
+
+    #[inline]
+    fn union_with(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for (d, &s) in self.words.iter_mut().zip(&other.words) {
+            let next = *d | s;
+            if next != *d {
+                *d = next;
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+/// Fold `If(Literal(Bool(b)))` and drop completely empty `Block`/`If`/`Switch` statements.
+fn prune_unreachable_and_empty_cf_in_block(block: &mut Block, exprs: &Arena<Expression>) -> bool {
+    let old = std::mem::replace(block, Block::new());
+    let mut changed = false;
+    for (mut stmt, span) in old.span_into_iter() {
+        match &mut stmt {
+            Statement::Block(inner) => {
+                changed |= prune_unreachable_and_empty_cf_in_block(inner, exprs);
+                if inner.is_empty() {
+                    changed = true;
+                    continue;
+                }
+            }
+            Statement::If {
+                condition,
+                accept,
+                reject,
+            } => {
+                changed |= prune_unreachable_and_empty_cf_in_block(accept, exprs);
+                changed |= prune_unreachable_and_empty_cf_in_block(reject, exprs);
+                if let Ok(Expression::Literal(Literal::Bool(b))) = exprs.try_get(*condition) {
+                    changed = true;
+                    let chosen = if *b {
+                        std::mem::replace(accept, Block::new())
+                    } else {
+                        std::mem::replace(reject, Block::new())
+                    };
+                    for (sub_stmt, sub_span) in chosen.span_into_iter() {
+                        block.push(sub_stmt, sub_span);
+                    }
+                    continue;
+                }
+                if accept.is_empty() && reject.is_empty() {
+                    changed = true;
+                    continue;
+                }
+            }
+            Statement::Switch { cases, .. } => {
+                for c in cases.iter_mut() {
+                    changed |= prune_unreachable_and_empty_cf_in_block(&mut c.body, exprs);
+                }
+                if cases.iter().all(|c| c.body.is_empty()) {
+                    changed = true;
+                    continue;
+                }
+            }
+            Statement::Loop {
+                body, continuing, ..
+            } => {
+                changed |= prune_unreachable_and_empty_cf_in_block(body, exprs);
+                changed |= prune_unreachable_and_empty_cf_in_block(continuing, exprs);
+            }
+            _ => {}
+        }
+        block.push(stmt, span);
+    }
+    changed
+}
+
+/// Collect expressions transitively required by live statements, local variable initializers,
+/// and non-droppable opaque/cooperative expressions. Pure expressions AND side-effect-free reads
+/// (`Load`, `ImageSample`, `ImageLoad`, `ImageQuery`, `Derivative`) are kept ONLY if reachable.
+fn collect_strictly_live_exprs_bp(func: &Function) -> Vec<bool> {
+    let n = func.expressions.len();
+    let mut live = vec![false; n];
+    let mut worklist: Vec<Handle<Expression>> = Vec::new();
+
+    let mark = |h: Handle<Expression>, live: &mut [bool], wl: &mut Vec<Handle<Expression>>| {
+        let i = h.index();
+        if i < live.len() && !live[i] {
+            live[i] = true;
+            wl.push(h);
+        }
+    };
+
+    for (_, lv) in func.local_variables.iter() {
+        if let Some(init) = lv.init {
+            mark(init, &mut live, &mut worklist);
+        }
+    }
+
+    fn seed_block(
+        block: &Block,
+        func: &Function,
+        live: &mut [bool],
+        wl: &mut Vec<Handle<Expression>>,
+        mark: &impl Fn(Handle<Expression>, &mut [bool], &mut Vec<Handle<Expression>>),
+    ) {
+        for stmt in block.iter() {
+            match stmt {
+                Statement::Emit(range) => {
+                    for h in range.clone() {
+                        if let Ok(
+                            Expression::RayQueryGetIntersection { .. }
+                            | Expression::RayQueryVertexPositions { .. }
+                            | Expression::CooperativeLoad { .. }
+                            | Expression::CooperativeMultiplyAdd { .. },
+                        ) = func.expressions.try_get(h)
+                        {
+                            mark(h, live, wl);
+                        }
+                    }
+                }
+                Statement::Block(inner) => seed_block(inner, func, live, wl, mark),
+                Statement::If {
+                    condition,
+                    accept,
+                    reject,
+                } => {
+                    mark(*condition, live, wl);
+                    seed_block(accept, func, live, wl, mark);
+                    seed_block(reject, func, live, wl, mark);
+                }
+                Statement::Switch { selector, cases } => {
+                    mark(*selector, live, wl);
+                    for c in cases {
+                        seed_block(&c.body, func, live, wl, mark);
+                    }
+                }
+                Statement::Loop {
+                    body,
+                    continuing,
+                    break_if,
+                } => {
+                    seed_block(body, func, live, wl, mark);
+                    seed_block(continuing, func, live, wl, mark);
+                    if let Some(cond) = break_if {
+                        mark(*cond, live, wl);
+                    }
+                }
+                Statement::Return { value } => {
+                    if let Some(v) = value {
+                        mark(*v, live, wl);
+                    }
+                }
+                Statement::Store { pointer, value } => {
+                    mark(*pointer, live, wl);
+                    mark(*value, live, wl);
+                }
+                Statement::ImageStore {
+                    image,
+                    coordinate,
+                    array_index,
+                    value,
+                } => {
+                    mark(*image, live, wl);
+                    mark(*coordinate, live, wl);
+                    if let Some(a) = array_index {
+                        mark(*a, live, wl);
+                    }
+                    mark(*value, live, wl);
+                }
+                Statement::ImageAtomic {
+                    image,
+                    coordinate,
+                    array_index,
+                    fun,
+                    value,
+                } => {
+                    mark(*image, live, wl);
+                    mark(*coordinate, live, wl);
+                    if let Some(a) = array_index {
+                        mark(*a, live, wl);
+                    }
+                    if let naga::AtomicFunction::Exchange { compare: Some(c) } = fun {
+                        mark(*c, live, wl);
+                    }
+                    mark(*value, live, wl);
+                }
+                Statement::Atomic {
+                    pointer,
+                    fun,
+                    value,
+                    result,
+                } => {
+                    mark(*pointer, live, wl);
+                    if let naga::AtomicFunction::Exchange { compare: Some(c) } = fun {
+                        mark(*c, live, wl);
+                    }
+                    mark(*value, live, wl);
+                    if let Some(r) = result {
+                        mark(*r, live, wl);
+                    }
+                }
+                Statement::WorkGroupUniformLoad { pointer, result } => {
+                    mark(*pointer, live, wl);
+                    mark(*result, live, wl);
+                }
+                Statement::Call {
+                    arguments, result, ..
+                } => {
+                    for &arg in arguments {
+                        mark(arg, live, wl);
+                    }
+                    if let Some(r) = result {
+                        mark(*r, live, wl);
+                    }
+                }
+                Statement::RayQuery { query, fun } => {
+                    mark(*query, live, wl);
+                    match fun {
+                        naga::RayQueryFunction::Initialize {
+                            acceleration_structure,
+                            descriptor,
+                        } => {
+                            mark(*acceleration_structure, live, wl);
+                            mark(*descriptor, live, wl);
+                        }
+                        naga::RayQueryFunction::GenerateIntersection { hit_t } => {
+                            mark(*hit_t, live, wl);
+                        }
+                        naga::RayQueryFunction::Proceed { result } => {
+                            mark(*result, live, wl);
+                        }
+                        naga::RayQueryFunction::ConfirmIntersection
+                        | naga::RayQueryFunction::Terminate => {}
+                    }
+                }
+                Statement::SubgroupBallot { result, predicate } => {
+                    mark(*result, live, wl);
+                    if let Some(p) = predicate {
+                        mark(*p, live, wl);
+                    }
+                }
+                Statement::SubgroupCollectiveOperation {
+                    argument, result, ..
+                } => {
+                    mark(*argument, live, wl);
+                    mark(*result, live, wl);
+                }
+                Statement::SubgroupGather {
+                    mode,
+                    argument,
+                    result,
+                } => {
+                    mark(*argument, live, wl);
+                    mark(*result, live, wl);
+                    match mode {
+                        naga::GatherMode::Broadcast(idx)
+                        | naga::GatherMode::Shuffle(idx)
+                        | naga::GatherMode::ShuffleDown(idx)
+                        | naga::GatherMode::ShuffleUp(idx)
+                        | naga::GatherMode::ShuffleXor(idx)
+                        | naga::GatherMode::QuadBroadcast(idx) => mark(*idx, live, wl),
+                        naga::GatherMode::BroadcastFirst | naga::GatherMode::QuadSwap(_) => {}
+                    }
+                }
+                Statement::CooperativeStore { target, data } => {
+                    mark(*target, live, wl);
+                    mark(data.pointer, live, wl);
+                    mark(data.stride, live, wl);
+                }
+                Statement::RayPipelineFunction(naga::RayPipelineFunction::TraceRay {
+                    acceleration_structure,
+                    descriptor,
+                    payload,
+                }) => {
+                    mark(*acceleration_structure, live, wl);
+                    mark(*descriptor, live, wl);
+                    mark(*payload, live, wl);
+                }
+                Statement::Break
+                | Statement::Continue
+                | Statement::Kill
+                | Statement::ControlBarrier(_)
+                | Statement::MemoryBarrier(_) => {}
+            }
+        }
+    }
+
+    seed_block(&func.body, func, &mut live, &mut worklist, &mark);
+
+    while let Some(h) = worklist.pop() {
+        if let Ok(expr) = func.expressions.try_get(h) {
+            visit_expr_children_bp(expr, |c| mark(c, &mut live, &mut worklist));
+        }
+    }
+    live
+}
+
+fn trim_dead_emits_in_block(block: &mut Block, live: &[bool]) -> bool {
+    let old = std::mem::replace(block, Block::new());
+    let mut changed = false;
+    for (mut stmt, span) in old.span_into_iter() {
+        match &mut stmt {
+            Statement::Emit(range) => {
+                let mut all_live = true;
+                for h in range.clone() {
+                    if !live.get(h.index()).copied().unwrap_or(false) {
+                        all_live = false;
+                        break;
+                    }
+                }
+                if all_live {
+                    block.push(stmt, span);
+                    continue;
+                }
+                changed = true;
+                let mut run: Option<(Handle<Expression>, Handle<Expression>)> = None;
+                for h in range.clone() {
+                    if live.get(h.index()).copied().unwrap_or(false) {
+                        match run {
+                            Some((first, last)) if last.index() + 1 == h.index() => {
+                                run = Some((first, h));
+                            }
+                            Some((first, last)) => {
+                                block.push(
+                                    Statement::Emit(Range::new_from_bounds(first, last)),
+                                    span,
+                                );
+                                run = Some((h, h));
+                            }
+                            None => run = Some((h, h)),
+                        }
+                    }
+                }
+                if let Some((first, last)) = run {
+                    block.push(Statement::Emit(Range::new_from_bounds(first, last)), span);
+                }
+                continue;
+            }
+            Statement::Block(inner) => changed |= trim_dead_emits_in_block(inner, live),
+            Statement::If { accept, reject, .. } => {
+                changed |= trim_dead_emits_in_block(accept, live);
+                changed |= trim_dead_emits_in_block(reject, live);
+            }
+            Statement::Switch { cases, .. } => {
+                for c in cases {
+                    changed |= trim_dead_emits_in_block(&mut c.body, live);
+                }
+            }
+            Statement::Loop {
+                body, continuing, ..
+            } => {
+                changed |= trim_dead_emits_in_block(body, live);
+                changed |= trim_dead_emits_in_block(continuing, live);
+            }
+            _ => {}
+        }
+        block.push(stmt, span);
+    }
+    changed
+}
+
+struct BpDseCtx<'a> {
+    exprs: &'a Arena<Expression>,
+    local_origins: &'a [Option<Handle<LocalVariable>>],
+    escaped: &'a [bool],
+    num_locals: usize,
+}
+
+impl BpDseCtx<'_> {
+    #[inline]
+    fn non_escaped(&self, expr: Handle<Expression>) -> Option<Handle<LocalVariable>> {
+        self.local_origins
+            .get(expr.index())
+            .copied()
+            .flatten()
+            .filter(|lv| !self.escaped[lv.index()])
+    }
+
+    fn mark_all_non_escaped(&self, out: &mut LocalLiveBits) {
+        for (i, &esc) in self.escaped.iter().enumerate() {
+            if !esc {
+                out.words[i >> 6] |= 1u64 << (i & 63);
+            }
+        }
+    }
+
+    fn collect_all_reads(&self, block: &Block, out: &mut LocalLiveBits) {
+        for stmt in block.iter() {
+            match stmt {
+                Statement::Emit(range) => {
+                    for h in range.clone() {
+                        if let Ok(Expression::Load { pointer }) = self.exprs.try_get(h)
+                            && let Some(lv) = self.non_escaped(*pointer)
+                        {
+                            out.insert(lv);
+                        }
+                    }
+                }
+                Statement::Block(inner) => self.collect_all_reads(inner, out),
+                Statement::If { accept, reject, .. } => {
+                    self.collect_all_reads(accept, out);
+                    self.collect_all_reads(reject, out);
+                }
+                Statement::Switch { cases, .. } => {
+                    for c in cases {
+                        self.collect_all_reads(&c.body, out);
+                    }
+                }
+                Statement::Loop {
+                    body, continuing, ..
+                } => {
+                    self.collect_all_reads(body, out);
+                    self.collect_all_reads(continuing, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn compute_loop_fixpoint(
+        &self,
+        body: &Block,
+        continuing: &Block,
+        has_break_if: bool,
+        live_after: &LocalLiveBits,
+    ) -> (LocalLiveBits, LocalLiveBits) {
+        const MAX_ITERS: usize = 64;
+        let mut live_body_entry = LocalLiveBits::new(self.num_locals);
+        let mut live_cont_entry = LocalLiveBits::new(self.num_locals);
+        for _ in 0..MAX_ITERS {
+            let mut cont_live = live_body_entry.clone();
+            if has_break_if {
+                cont_live.union_with(live_after);
+            }
+            self.analyze_block(continuing, &mut cont_live, Some(live_after), None);
+            let mut body_live = cont_live.clone();
+            self.analyze_block(body, &mut body_live, Some(live_after), Some(&cont_live));
+            let changed_cont = live_cont_entry.union_with(&cont_live);
+            let changed_body = live_body_entry.union_with(&body_live);
+            if !changed_cont && !changed_body {
+                return (live_body_entry, live_cont_entry);
+            }
+        }
+        let mut fallback = live_after.clone();
+        self.collect_all_reads(body, &mut fallback);
+        self.collect_all_reads(continuing, &mut fallback);
+        live_cont_entry.union_with(&fallback);
+        live_body_entry.union_with(&fallback);
+        (live_body_entry, live_cont_entry)
+    }
+
+    fn analyze_block(
+        &self,
+        block: &Block,
+        live: &mut LocalLiveBits,
+        break_live: Option<&LocalLiveBits>,
+        continue_live: Option<&LocalLiveBits>,
+    ) {
+        for stmt in block.iter().rev() {
+            match stmt {
+                Statement::Emit(range) => {
+                    for h in range.clone() {
+                        if let Ok(Expression::Load { pointer }) = self.exprs.try_get(h)
+                            && let Some(lv) = self.non_escaped(*pointer)
+                        {
+                            live.insert(lv);
+                        }
+                    }
+                }
+                Statement::Store { pointer, .. } => {
+                    if let Ok(Expression::LocalVariable(lv)) = self.exprs.try_get(*pointer)
+                        && !self.escaped[lv.index()]
+                    {
+                        live.remove(*lv);
+                    }
+                }
+                Statement::Return { .. } => live.clear(),
+                Statement::Break => {
+                    if let Some(bl) = break_live {
+                        *live = bl.clone();
+                    } else {
+                        self.mark_all_non_escaped(live);
+                    }
+                }
+                Statement::Continue => {
+                    if let Some(cl) = continue_live {
+                        *live = cl.clone();
+                    } else {
+                        self.mark_all_non_escaped(live);
+                    }
+                }
+                Statement::Block(inner) => {
+                    self.analyze_block(inner, live, break_live, continue_live);
+                }
+                Statement::If { accept, reject, .. } => {
+                    let mut la = live.clone();
+                    let mut lr = live.clone();
+                    self.analyze_block(accept, &mut la, break_live, continue_live);
+                    self.analyze_block(reject, &mut lr, break_live, continue_live);
+                    la.union_with(&lr);
+                    *live = la;
+                }
+                Statement::Switch { cases, .. } => {
+                    let live_after = live.clone();
+                    let has_default = cases.iter().any(|c| matches!(c.value, SwitchValue::Default));
+                    let mut joined = if has_default {
+                        LocalLiveBits::new(self.num_locals)
+                    } else {
+                        live_after.clone()
+                    };
+                    let mut next_case_entry = live_after.clone();
+                    for (idx, c) in cases.iter().enumerate().rev() {
+                        let mut case_live = if c.fall_through && idx + 1 < cases.len() {
+                            next_case_entry.clone()
+                        } else {
+                            live_after.clone()
+                        };
+                        self.analyze_block(
+                            &c.body,
+                            &mut case_live,
+                            Some(&live_after),
+                            continue_live,
+                        );
+                        joined.union_with(&case_live);
+                        next_case_entry = case_live;
+                    }
+                    *live = joined;
+                }
+                Statement::Loop {
+                    body,
+                    continuing,
+                    break_if,
+                } => {
+                    let live_after = live.clone();
+                    let (live_body_entry, _) =
+                        self.compute_loop_fixpoint(body, continuing, break_if.is_some(), &live_after);
+                    *live = live_body_entry;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn rewrite_block(
+        &self,
+        block: &mut Block,
+        live: &mut LocalLiveBits,
+        break_live: Option<&LocalLiveBits>,
+        continue_live: Option<&LocalLiveBits>,
+    ) -> bool {
+        let old = std::mem::replace(block, Block::new());
+        let stmts: Vec<(Statement, Span)> = old.span_into_iter().collect();
+        let mut kept_rev: Vec<(Statement, Span)> = Vec::with_capacity(stmts.len());
+        let mut removed = false;
+
+        for (mut stmt, span) in stmts.into_iter().rev() {
+            match &mut stmt {
+                Statement::Emit(range) => {
+                    for h in range.clone() {
+                        if let Ok(Expression::Load { pointer }) = self.exprs.try_get(h)
+                            && let Some(lv) = self.non_escaped(*pointer)
+                        {
+                            live.insert(lv);
+                        }
+                    }
+                    kept_rev.push((stmt, span));
+                }
+                Statement::Store { pointer, .. } => {
+                    if let Some(lv) = self.non_escaped(*pointer) {
+                        if !live.contains(lv) {
+                            removed = true;
+                            continue;
+                        }
+                        if matches!(self.exprs.try_get(*pointer), Ok(Expression::LocalVariable(_)))
+                        {
+                            live.remove(lv);
+                        }
+                    }
+                    kept_rev.push((stmt, span));
+                }
+                Statement::Return { .. } => {
+                    live.clear();
+                    kept_rev.push((stmt, span));
+                }
+                Statement::Break => {
+                    if let Some(bl) = break_live {
+                        *live = bl.clone();
+                    } else {
+                        self.mark_all_non_escaped(live);
+                    }
+                    kept_rev.push((stmt, span));
+                }
+                Statement::Continue => {
+                    if let Some(cl) = continue_live {
+                        *live = cl.clone();
+                    } else {
+                        self.mark_all_non_escaped(live);
+                    }
+                    kept_rev.push((stmt, span));
+                }
+                Statement::Block(inner) => {
+                    removed |= self.rewrite_block(inner, live, break_live, continue_live);
+                    kept_rev.push((stmt, span));
+                }
+                Statement::If { accept, reject, .. } => {
+                    let mut la = live.clone();
+                    let mut lr = live.clone();
+                    removed |= self.rewrite_block(accept, &mut la, break_live, continue_live);
+                    removed |= self.rewrite_block(reject, &mut lr, break_live, continue_live);
+                    la.union_with(&lr);
+                    *live = la;
+                    kept_rev.push((stmt, span));
+                }
+                Statement::Switch { cases, .. } => {
+                    let live_after = live.clone();
+                    let has_default = cases.iter().any(|c| matches!(c.value, SwitchValue::Default));
+                    let mut joined = if has_default {
+                        LocalLiveBits::new(self.num_locals)
+                    } else {
+                        live_after.clone()
+                    };
+                    let mut next_case_entry = live_after.clone();
+                    let case_count = cases.len();
+                    for idx in (0..case_count).rev() {
+                        let fall_through = cases[idx].fall_through;
+                        let mut case_live = if fall_through && idx + 1 < case_count {
+                            next_case_entry.clone()
+                        } else {
+                            live_after.clone()
+                        };
+                        removed |= self.rewrite_block(
+                            &mut cases[idx].body,
+                            &mut case_live,
+                            Some(&live_after),
+                            continue_live,
+                        );
+                        joined.union_with(&case_live);
+                        next_case_entry = case_live;
+                    }
+                    *live = joined;
+                    kept_rev.push((stmt, span));
+                }
+                Statement::Loop {
+                    body,
+                    continuing,
+                    break_if,
+                } => {
+                    let live_after = live.clone();
+                    let (live_body_entry, live_cont_entry) =
+                        self.compute_loop_fixpoint(body, continuing, break_if.is_some(), &live_after);
+                    let mut cont_live = live_body_entry.clone();
+                    if break_if.is_some() {
+                        cont_live.union_with(&live_after);
+                    }
+                    removed |=
+                        self.rewrite_block(continuing, &mut cont_live, Some(&live_after), None);
+                    let mut body_live = live_cont_entry.clone();
+                    removed |= self.rewrite_block(
+                        body,
+                        &mut body_live,
+                        Some(&live_after),
+                        Some(&live_cont_entry),
+                    );
+                    *live = live_body_entry;
+                    kept_rev.push((stmt, span));
+                }
+                _ => {
+                    kept_rev.push((stmt, span));
+                }
+            }
+        }
+
+        for (stmt, span) in kept_rev.into_iter().rev() {
+            block.push(stmt, span);
+        }
+        removed
+    }
+}
+
+fn compact_function_expressions_bp(func: &mut Function) {
+    let live = collect_strictly_live_exprs_bp(func);
+    let old_len = func.expressions.len();
+    let mut new_exprs: Arena<Expression> = Arena::new();
+    let mut old_to_new: Vec<Option<Handle<Expression>>> = vec![None; old_len];
+
+    for (old_h, expr) in func.expressions.iter() {
+        if !live[old_h.index()] {
+            continue;
+        }
+        let mut cloned = expr.clone();
+        remap_expr_handles(&mut cloned, &mut |child| {
+            old_to_new[child.index()].expect("live child expression must be mapped")
+        });
+        let new_h = new_exprs.append(cloned, func.expressions.get_span(old_h));
+        old_to_new[old_h.index()] = Some(new_h);
+    }
+
+    let map_h = |h: Handle<Expression>| old_to_new[h.index()].expect("live expression handle");
+    let emit_fn = |range: Range<Expression>, out_block: &mut Block, span: Span| {
+        let mut run: Option<(Handle<Expression>, Handle<Expression>)> = None;
+        for old_h in range {
+            if let Some(new_h) = old_to_new[old_h.index()] {
+                if is_pre_emitted_expr(&new_exprs[new_h]) {
+                    continue;
+                }
+                match run {
+                    Some((first, last)) if last.index() + 1 == new_h.index() => {
+                        run = Some((first, new_h));
+                    }
+                    Some((first, last)) => {
+                        out_block.push(
+                            Statement::Emit(Range::new_from_bounds(first, last)),
+                            span,
+                        );
+                        run = Some((new_h, new_h));
+                    }
+                    None => run = Some((new_h, new_h)),
+                }
+            }
+        }
+        if let Some((first, last)) = run {
+            out_block.push(Statement::Emit(Range::new_from_bounds(first, last)), span);
+        }
+    };
+
+    remap_block_with_emit(&mut func.body, &map_h, &emit_fn);
+
+    for (_, lv) in func.local_variables.iter_mut() {
+        if let Some(ref mut init) = lv.init {
+            *init = map_h(*init);
+        }
+    }
+    if !func.named_expressions.is_empty() {
+        let old_named = std::mem::take(&mut func.named_expressions);
+        let mut new_named = FastIndexMap::default();
+        for (old_h, name) in old_named {
+            if let Some(new_h) = old_to_new.get(old_h.index()).copied().flatten() {
+                new_named.insert(new_h, name);
+            }
+        }
+        func.named_expressions = new_named;
+    }
+    func.expressions = new_exprs;
+}
+
+/// Losslessly eliminate transitively dead side-effect-free reads (`Load`, `ImageSample`,
+/// `ImageLoad`, `ImageQuery`, `Derivative`), dead stores to non-escaped local variables,
+/// unreachable post-terminator tails, and empty `If`/`Switch` branches in `func`, then compact
+/// `func.expressions` so zero dangling references to newly-dead globals remain.
+fn prune_dead_read_chains_in_function(func: &mut Function) -> bool {
+    if func.expressions.is_empty() && func.body.is_empty() {
+        return false;
+    }
+    let local_origins = compute_local_origins_bp(func);
+    let escaped = compute_escaped_locals_bp(func, &local_origins);
+    let num_locals = func.local_variables.len();
+
+    let mut ever_changed = false;
+    for _ in 0..8 {
+        let mut iter_changed = false;
+        iter_changed |= prune_unreachable_and_empty_cf_in_block(&mut func.body, &func.expressions);
+        let live = collect_strictly_live_exprs_bp(func);
+        iter_changed |= trim_dead_emits_in_block(&mut func.body, &live);
+        if num_locals > 0 {
+            let ctx = BpDseCtx {
+                exprs: &func.expressions,
+                local_origins: &local_origins,
+                escaped: &escaped,
+                num_locals,
+            };
+            let mut live_out = LocalLiveBits::new(num_locals);
+            iter_changed |= ctx.rewrite_block(&mut func.body, &mut live_out, None, None);
+        }
+        if !iter_changed {
+            break;
+        }
+        ever_changed = true;
+    }
+
+    if ever_changed {
+        // Final trim + compact arena so zero dead expressions referencing dead globals remain.
+        let _ = prune_unreachable_and_empty_cf_in_block(&mut func.body, &func.expressions);
+        let live = collect_strictly_live_exprs_bp(func);
+        let _ = trim_dead_emits_in_block(&mut func.body, &live);
+        compact_function_expressions_bp(func);
+    }
+    ever_changed
+}
+
+fn prune_dead_read_chains_in_module(module: &mut Module) -> bool {
+    let mut changed = false;
+    for ep in &mut module.entry_points {
+        changed |= prune_dead_read_chains_in_function(&mut ep.function);
+    }
+    for (_, func) in module.functions.iter_mut() {
+        changed |= prune_dead_read_chains_in_function(func);
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// Static-only `cb_buf*: array<u32>` reverse-spillover back to `var<uniform>`
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum StaticCbBufExpr {
+    Global(Handle<GlobalVariable>),
+    ArrLen(Handle<GlobalVariable>),
+    ClampedLen(Handle<GlobalVariable>),
+    MaxIdx(Handle<GlobalVariable>),
+    InBounds(Handle<GlobalVariable>, u32),
+    SafeIdx(Handle<GlobalVariable>, u32),
+    ElemPtr(Handle<GlobalVariable>, u32),
+    RawLoad(Handle<GlobalVariable>, u32),
+    GuardedVal(Handle<GlobalVariable>, u32),
+    DirectLoad(Handle<GlobalVariable>, u32),
+}
+
+fn classify_static_cb_buf_in_func(
+    func: &Function,
+    candidates: &[bool],
+    disqualified: &mut [bool],
+    max_word: &mut [Option<u32>],
+) -> Vec<Option<StaticCbBufExpr>> {
+    let n = func.expressions.len();
+    let mut kinds: Vec<Option<StaticCbBufExpr>> = vec![None; n];
+
+    let owner = |k: StaticCbBufExpr| -> Handle<GlobalVariable> {
+        match k {
+            StaticCbBufExpr::Global(g)
+            | StaticCbBufExpr::ArrLen(g)
+            | StaticCbBufExpr::ClampedLen(g)
+            | StaticCbBufExpr::MaxIdx(g)
+            | StaticCbBufExpr::InBounds(g, _)
+            | StaticCbBufExpr::SafeIdx(g, _)
+            | StaticCbBufExpr::ElemPtr(g, _)
+            | StaticCbBufExpr::RawLoad(g, _)
+            | StaticCbBufExpr::GuardedVal(g, _)
+            | StaticCbBufExpr::DirectLoad(g, _) => g,
+        }
+    };
+    let is_value_result = |k: StaticCbBufExpr| -> bool {
+        matches!(
+            k,
+            StaticCbBufExpr::GuardedVal(_, _) | StaticCbBufExpr::DirectLoad(_, _)
+        )
+    };
+    let mark_bad = |h: Handle<Expression>,
+                    kinds: &[Option<StaticCbBufExpr>],
+                    disq: &mut [bool]| {
+        if let Some(k) = kinds.get(h.index()).copied().flatten()
+            && !is_value_result(k)
+        {
+            disq[owner(k).index()] = true;
+        }
+    };
+    let lit_u32 = |h: Handle<Expression>| -> Option<u32> {
+        match func.expressions.try_get(h).ok()? {
+            Expression::Literal(Literal::U32(v)) => Some(*v),
+            _ => None,
+        }
+    };
+
+    for (h, expr) in func.expressions.iter() {
+        match *expr {
+            Expression::GlobalVariable(g) if candidates.get(g.index()).copied().unwrap_or(false) => {
+                kinds[h.index()] = Some(StaticCbBufExpr::Global(g));
+            }
+            Expression::ArrayLength(base) => {
+                if let Some(StaticCbBufExpr::Global(g)) = kinds[base.index()] {
+                    kinds[h.index()] = Some(StaticCbBufExpr::ArrLen(g));
+                } else {
+                    mark_bad(base, &kinds, disqualified);
+                }
+            }
+            Expression::Math {
+                fun: MathFunction::Max,
+                arg,
+                arg1: Some(a1),
+                arg2: None,
+                arg3: None,
+            } => {
+                if let Some(StaticCbBufExpr::ArrLen(g)) = kinds[arg.index()]
+                    && lit_u32(a1) == Some(1)
+                {
+                    kinds[h.index()] = Some(StaticCbBufExpr::ClampedLen(g));
+                } else {
+                    mark_bad(arg, &kinds, disqualified);
+                    mark_bad(a1, &kinds, disqualified);
+                }
+            }
+            Expression::Binary {
+                op: BinaryOperator::Subtract,
+                left,
+                right,
+            } => {
+                if let Some(StaticCbBufExpr::ClampedLen(g)) = kinds[left.index()]
+                    && lit_u32(right) == Some(1)
+                {
+                    kinds[h.index()] = Some(StaticCbBufExpr::MaxIdx(g));
+                } else {
+                    mark_bad(left, &kinds, disqualified);
+                    mark_bad(right, &kinds, disqualified);
+                }
+            }
+            Expression::Binary {
+                op: BinaryOperator::Less,
+                left,
+                right,
+            } => {
+                if let (Some(k), Some(StaticCbBufExpr::ArrLen(g))) =
+                    (lit_u32(left), kinds[right.index()])
+                    && k < MAX_CBV_VEC4_COUNT * 4
+                {
+                    kinds[h.index()] = Some(StaticCbBufExpr::InBounds(g, k));
+                } else {
+                    mark_bad(left, &kinds, disqualified);
+                    mark_bad(right, &kinds, disqualified);
+                }
+            }
+            Expression::Math {
+                fun: MathFunction::Min,
+                arg,
+                arg1: Some(a1),
+                arg2: None,
+                arg3: None,
+            } => {
+                if let (Some(k), Some(StaticCbBufExpr::MaxIdx(g))) =
+                    (lit_u32(arg), kinds[a1.index()])
+                    && k < MAX_CBV_VEC4_COUNT * 4
+                {
+                    kinds[h.index()] = Some(StaticCbBufExpr::SafeIdx(g, k));
+                } else {
+                    mark_bad(arg, &kinds, disqualified);
+                    mark_bad(a1, &kinds, disqualified);
+                }
+            }
+            Expression::Access { base, index } => {
+                if let Some(StaticCbBufExpr::Global(g)) = kinds[base.index()] {
+                    if let Some(StaticCbBufExpr::SafeIdx(g2, k)) = kinds[index.index()]
+                        && g2 == g
+                    {
+                        kinds[h.index()] = Some(StaticCbBufExpr::ElemPtr(g, k));
+                    } else if let Some(k) = lit_u32(index)
+                        && k < MAX_CBV_VEC4_COUNT * 4
+                    {
+                        kinds[h.index()] = Some(StaticCbBufExpr::ElemPtr(g, k));
+                    } else {
+                        disqualified[g.index()] = true;
+                        mark_bad(index, &kinds, disqualified);
+                    }
+                } else {
+                    mark_bad(base, &kinds, disqualified);
+                    mark_bad(index, &kinds, disqualified);
+                }
+            }
+            Expression::AccessIndex { base, index } => {
+                if let Some(StaticCbBufExpr::Global(g)) = kinds[base.index()] {
+                    if index < MAX_CBV_VEC4_COUNT * 4 {
+                        kinds[h.index()] = Some(StaticCbBufExpr::ElemPtr(g, index));
+                    } else {
+                        disqualified[g.index()] = true;
+                    }
+                } else {
+                    mark_bad(base, &kinds, disqualified);
+                }
+            }
+            Expression::Load { pointer } => {
+                if let Some(StaticCbBufExpr::ElemPtr(g, k)) = kinds[pointer.index()] {
+                    // Check whether `pointer` was built from `SafeIdx` (guarded) or direct constant.
+                    let is_guarded = matches!(
+                        func.expressions[pointer],
+                        Expression::Access { index, .. }
+                            if matches!(kinds[index.index()], Some(StaticCbBufExpr::SafeIdx(_, _)))
+                    );
+                    let cur = max_word[g.index()].unwrap_or(0);
+                    max_word[g.index()] = Some(cur.max(k));
+                    if is_guarded {
+                        kinds[h.index()] = Some(StaticCbBufExpr::RawLoad(g, k));
+                    } else {
+                        kinds[h.index()] = Some(StaticCbBufExpr::DirectLoad(g, k));
+                    }
+                } else {
+                    mark_bad(pointer, &kinds, disqualified);
+                }
+            }
+            Expression::Select {
+                condition,
+                accept,
+                reject,
+            } => {
+                if let (
+                    Some(StaticCbBufExpr::InBounds(g1, k1)),
+                    Some(StaticCbBufExpr::RawLoad(g2, k2)),
+                    Some(0),
+                ) = (kinds[condition.index()], kinds[accept.index()], lit_u32(reject))
+                    && g1 == g2
+                    && k1 == k2
+                {
+                    kinds[h.index()] = Some(StaticCbBufExpr::GuardedVal(g1, k1));
+                } else {
+                    mark_bad(condition, &kinds, disqualified);
+                    mark_bad(accept, &kinds, disqualified);
+                    mark_bad(reject, &kinds, disqualified);
+                }
+            }
+            _ => {
+                visit_expr_children_bp(expr, |c| mark_bad(c, &kinds, disqualified));
+            }
+        }
+    }
+
+    // Any intermediate helper expression referenced directly by a statement disqualifies the global.
+    fn check_block_stmts(
+        block: &Block,
+        kinds: &[Option<StaticCbBufExpr>],
+        disq: &mut [bool],
+        mark_bad: &impl Fn(Handle<Expression>, &[Option<StaticCbBufExpr>], &mut [bool]),
+    ) {
+        for stmt in block.iter() {
+            match stmt {
+                Statement::Emit(_) => {}
+                Statement::Block(inner) => check_block_stmts(inner, kinds, disq, mark_bad),
+                Statement::If {
+                    condition,
+                    accept,
+                    reject,
+                } => {
+                    mark_bad(*condition, kinds, disq);
+                    check_block_stmts(accept, kinds, disq, mark_bad);
+                    check_block_stmts(reject, kinds, disq, mark_bad);
+                }
+                Statement::Switch { selector, cases } => {
+                    mark_bad(*selector, kinds, disq);
+                    for c in cases {
+                        check_block_stmts(&c.body, kinds, disq, mark_bad);
+                    }
+                }
+                Statement::Loop {
+                    body,
+                    continuing,
+                    break_if,
+                } => {
+                    if let Some(c) = break_if {
+                        mark_bad(*c, kinds, disq);
+                    }
+                    check_block_stmts(body, kinds, disq, mark_bad);
+                    check_block_stmts(continuing, kinds, disq, mark_bad);
+                }
+                Statement::Return { value } => {
+                    if let Some(v) = value {
+                        mark_bad(*v, kinds, disq);
+                    }
+                }
+                Statement::Store { pointer, value } => {
+                    mark_bad(*pointer, kinds, disq);
+                    mark_bad(*value, kinds, disq);
+                }
+                Statement::Atomic {
+                    pointer,
+                    fun,
+                    value,
+                    ..
+                } => {
+                    mark_bad(*pointer, kinds, disq);
+                    mark_bad(*value, kinds, disq);
+                    if let naga::AtomicFunction::Exchange { compare: Some(c) } = fun {
+                        mark_bad(*c, kinds, disq);
+                    }
+                }
+                Statement::WorkGroupUniformLoad { pointer, .. } => mark_bad(*pointer, kinds, disq),
+                Statement::Call { arguments, .. } => {
+                    for &arg in arguments {
+                        mark_bad(arg, kinds, disq);
+                    }
+                }
+                Statement::ImageStore {
+                    image,
+                    coordinate,
+                    array_index,
+                    value,
+                } => {
+                    mark_bad(*image, kinds, disq);
+                    mark_bad(*coordinate, kinds, disq);
+                    if let Some(a) = array_index {
+                        mark_bad(*a, kinds, disq);
+                    }
+                    mark_bad(*value, kinds, disq);
+                }
+                Statement::ImageAtomic {
+                    image,
+                    coordinate,
+                    array_index,
+                    value,
+                    ..
+                } => {
+                    mark_bad(*image, kinds, disq);
+                    mark_bad(*coordinate, kinds, disq);
+                    if let Some(a) = array_index {
+                        mark_bad(*a, kinds, disq);
+                    }
+                    mark_bad(*value, kinds, disq);
+                }
+                _ => {}
+            }
+        }
+    }
+    check_block_stmts(&func.body, &kinds, disqualified, &mark_bad);
+    kinds
+}
+
+fn rewrite_demoted_static_cb_bufs_in_func(func: &mut Function, demoted: &[bool]) {
+    let mut disq = vec![false; demoted.len()];
+    let mut max_w = vec![None; demoted.len()];
+    let kinds = classify_static_cb_buf_in_func(func, demoted, &mut disq, &mut max_w);
+    if kinds.iter().all(Option::is_none) {
+        return;
+    }
+
+    let old_len = func.expressions.len();
+    let mut new_exprs: Arena<Expression> = Arena::new();
+    let mut old_to_new: Vec<Option<Handle<Expression>>> = vec![None; old_len];
+    let mut extra_emits: Vec<Option<Range<Expression>>> = vec![None; old_len];
+
+    for (old_h, expr) in func.expressions.iter() {
+        let old_idx = old_h.index();
+        match kinds[old_idx] {
+            Some(StaticCbBufExpr::GuardedVal(g, k) | StaticCbBufExpr::DirectLoad(g, k)) => {
+                let cb_ptr = new_exprs.append(Expression::GlobalVariable(g), Span::UNDEFINED);
+                let data_ptr = new_exprs.append(
+                    Expression::AccessIndex {
+                        base: cb_ptr,
+                        index: 0,
+                    },
+                    Span::UNDEFINED,
+                );
+                let vec_ptr = new_exprs.append(
+                    Expression::AccessIndex {
+                        base: data_ptr,
+                        index: k / 4,
+                    },
+                    Span::UNDEFINED,
+                );
+                let comp_ptr = new_exprs.append(
+                    Expression::AccessIndex {
+                        base: vec_ptr,
+                        index: k % 4,
+                    },
+                    Span::UNDEFINED,
+                );
+                let val = new_exprs.append(Expression::Load { pointer: comp_ptr }, Span::UNDEFINED);
+                extra_emits[old_idx] = Some(Range::new_from_bounds(data_ptr, val));
+                old_to_new[old_idx] = Some(val);
+                continue;
+            }
+            Some(_) => {
+                // Elide dead intermediate `ArrayLength` / bounds-check / `Access` nodes.
+                continue;
+            }
+            None => {}
+        }
+
+        let mut cloned = expr.clone();
+        remap_expr_handles(&mut cloned, &mut |child| {
+            old_to_new[child.index()].expect("referenced expression must be mapped")
+        });
+        let new_h = new_exprs.append(cloned, func.expressions.get_span(old_h));
+        old_to_new[old_idx] = Some(new_h);
+    }
+
+    let map_h = |h: Handle<Expression>| old_to_new[h.index()].expect("mapped handle");
+    let emit_fn = |range: Range<Expression>, out_block: &mut Block, span: Span| {
+        let mut run: Option<(Handle<Expression>, Handle<Expression>)> = None;
+        let flush = |run: &mut Option<(Handle<Expression>, Handle<Expression>)>,
+                     out_block: &mut Block| {
+            if let Some((first, last)) = run.take() {
+                out_block.push(Statement::Emit(Range::new_from_bounds(first, last)), span);
+            }
+        };
+        for old_h in range {
+            if let Some(sub) = extra_emits[old_h.index()].clone() {
+                flush(&mut run, out_block);
+                out_block.push(Statement::Emit(sub), span);
+                continue;
+            }
+            if let Some(new_h) = old_to_new[old_h.index()] {
+                if is_pre_emitted_expr(&new_exprs[new_h]) {
+                    continue;
+                }
+                match run {
+                    Some((first, last)) if last.index() + 1 == new_h.index() => {
+                        run = Some((first, new_h));
+                    }
+                    Some(_) => {
+                        flush(&mut run, out_block);
+                        run = Some((new_h, new_h));
+                    }
+                    None => run = Some((new_h, new_h)),
+                }
+            }
+        }
+        flush(&mut run, out_block);
+    };
+
+    remap_block_with_emit(&mut func.body, &map_h, &emit_fn);
+
+    for (_, lv) in func.local_variables.iter_mut() {
+        if let Some(ref mut init) = lv.init {
+            *init = map_h(*init);
+        }
+    }
+    if !func.named_expressions.is_empty() {
+        let old_named = std::mem::take(&mut func.named_expressions);
+        let mut new_named = FastIndexMap::default();
+        for (old_h, name) in old_named {
+            if let Some(new_h) = old_to_new.get(old_h.index()).copied().flatten() {
+                new_named.insert(new_h, name);
+            }
+        }
+        func.named_expressions = new_named;
+    }
+    func.expressions = new_exprs;
+}
+
+/// Reverse-spill static-only promoted CBV storage buffers (`cb_buf*: array<u32>`) back to
+/// `var<uniform> Rdna2Cbv` when `storage_buffers > limits.max_storage_buffers` and uniform
+/// buffer headroom exists.
+fn demote_static_cb_buf_to_uniform(
+    module: &mut Module,
+    bindings: &mut [WgslBindingInfo],
+    rt_arena: bool,
+    has_mesh_output: bool,
+    limits: StageBindingLimits,
+) -> usize {
+    let counts = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
+    if counts.storage_buffers <= limits.max_storage_buffers
+        || counts.uniform_buffers >= limits.max_uniform_buffers
+        || module_has_local_pointer_in_space(module, |s| matches!(s, AddressSpace::Storage { .. }))
+    {
+        return 0;
+    }
+    let budget = (counts.storage_buffers - limits.max_storage_buffers)
+        .min(limits.max_uniform_buffers - counts.uniform_buffers);
+    let num_globals = module.global_variables.len();
+    let call_args = collect_call_arg_globals(module);
+
+    let mut candidate_bits = vec![false; num_globals];
+    let mut candidate_meta: Vec<((u32, u32), Handle<GlobalVariable>, usize)> = Vec::new();
+    {
+        let slot_index = SlotIndex::new(bindings);
+        for (h, var) in module.global_variables.iter() {
+            let AddressSpace::Storage { access } = var.space else {
+                continue;
+            };
+            if access != StorageAccess::LOAD || call_args[h.index()] {
+                continue;
+            }
+            let Some(rb) = var.binding else {
+                continue;
+            };
+            if rb.group == RUNTIME_OWNED_GROUP || !is_runtime_u32_storage_array(module, var.ty) {
+                continue;
+            }
+            let Some(b_idx) = slot_index.get(rb.group, rb.binding) else {
+                continue;
+            };
+            if bindings[b_idx].kind != "read-only-storage"
+                || !bindings[b_idx].name.starts_with("cb_buf")
+            {
+                continue;
+            }
+            candidate_bits[h.index()] = true;
+            candidate_meta.push(((rb.group, rb.binding), h, b_idx));
+        }
+    }
+    if candidate_meta.is_empty() {
+        return 0;
+    }
+
+    let mut disqualified = vec![false; num_globals];
+    let mut max_word: Vec<Option<u32>> = vec![None; num_globals];
+    for ep in &module.entry_points {
+        let _ = classify_static_cb_buf_in_func(
+            &ep.function,
+            &candidate_bits,
+            &mut disqualified,
+            &mut max_word,
+        );
+    }
+    for (_, func) in module.functions.iter() {
+        let _ = classify_static_cb_buf_in_func(
+            func,
+            &candidate_bits,
+            &mut disqualified,
+            &mut max_word,
+        );
+    }
+
+    // Demote highest `(group, binding)` slots first for deterministic layouts.
+    candidate_meta.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut demoted_bits = vec![false; num_globals];
+    let mut demoted = 0usize;
+    let vec4_u32_ty = module.types.insert(
+        Type {
+            name: None,
+            inner: TypeInner::Vector {
+                size: VectorSize::Quad,
+                scalar: Scalar::U32,
+            },
+        },
+        Span::UNDEFINED,
+    );
+
+    for (_, h, b_idx) in candidate_meta {
+        if demoted >= budget {
+            break;
+        }
+        if disqualified[h.index()] {
+            continue;
+        }
+        let Some(max_w) = max_word[h.index()] else {
+            continue;
+        };
+        let vec4_count = (max_w / 4) + 1;
+        if vec4_count == 0 || vec4_count > MAX_CBV_VEC4_COUNT {
+            continue;
+        }
+        let Some(nz) = NonZeroU32::new(vec4_count) else {
+            continue;
+        };
+        let byte_size = vec4_count * 16;
+        let arr_ty = module.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Array {
+                    base: vec4_u32_ty,
+                    size: ArraySize::Constant(nz),
+                    stride: 16,
+                },
+            },
+            Span::UNDEFINED,
+        );
+        let struct_name = format!("Rdna2CbvDemoted_{}_{}", bindings[b_idx].group, bindings[b_idx].binding);
+        let struct_ty = module.types.insert(
+            Type {
+                name: Some(struct_name),
+                inner: TypeInner::Struct {
+                    members: vec![StructMember {
+                        name: Some("data".to_string()),
+                        ty: arr_ty,
+                        binding: None,
+                        offset: 0,
+                    }],
+                    span: byte_size,
+                },
+            },
+            Span::UNDEFINED,
+        );
+        module.global_variables[h].space = AddressSpace::Uniform;
+        module.global_variables[h].ty = struct_ty;
+        bindings[b_idx].kind = "uniform";
+        bindings[b_idx].min_binding_size_bytes = Some(byte_size);
+        bindings[b_idx].highest_vec4_offset = Some(vec4_count - 1);
+        demoted_bits[h.index()] = true;
+        demoted += 1;
+    }
+
+    if demoted > 0 {
+        for ep in &mut module.entry_points {
+            rewrite_demoted_static_cb_bufs_in_func(&mut ep.function, &demoted_bits);
+        }
+        for (_, func) in module.functions.iter_mut() {
+            rewrite_demoted_static_cb_bufs_in_func(func, &demoted_bits);
+        }
+    }
+    demoted
 }
 
 fn collect_call_arg_globals(module: &Module) -> Vec<bool> {
@@ -3309,15 +5888,186 @@ fn ensure_i32_zero_before(func: &mut Function, min_idx: usize) -> Handle<Express
     zero_h
 }
 
+/// Patch `ImageLoad { level: None }` on any global whose bit is set in `patched_globals` to
+/// `level: Some(0i32)` across all entry points and helper functions.
+fn patch_image_load_level_zero(module: &mut Module, patched_globals: &[bool]) {
+    let patch_fn = |func: &mut Function| {
+        let mut min_load_idx: Option<usize> = None;
+        for (expr_h, expr) in func.expressions.iter() {
+            if let Expression::ImageLoad {
+                image,
+                level: None,
+                ..
+            } = *expr
+                && let Some(g) = trace_root_global_in_func(func, image)
+                && patched_globals.get(g.index()).copied().unwrap_or(false)
+            {
+                min_load_idx = Some(min_load_idx.map_or(expr_h.index(), |m| m.min(expr_h.index())));
+            }
+        }
+        let Some(earliest) = min_load_idx else {
+            return;
+        };
+        let zero_i32 = ensure_i32_zero_before(func, earliest);
+        let mut to_patch = Vec::new();
+        for (expr_h, expr) in func.expressions.iter() {
+            if let Expression::ImageLoad {
+                image,
+                level: None,
+                ..
+            } = *expr
+                && let Some(g) = trace_root_global_in_func(func, image)
+                && patched_globals.get(g.index()).copied().unwrap_or(false)
+            {
+                to_patch.push(expr_h);
+            }
+        }
+        for expr_h in to_patch {
+            if let Expression::ImageLoad { ref mut level, .. } = func.expressions[expr_h] {
+                *level = Some(zero_i32);
+            }
+        }
+    };
+    for ep in &mut module.entry_points {
+        patch_fn(&mut ep.function);
+    }
+    for (_, func) in module.functions.iter_mut() {
+        patch_fn(func);
+    }
+}
+
 /// Demote strictly read-only storage textures (`ImageClass::Storage` with zero `ImageStore` or
 /// `ImageAtomic` uses) to sampled textures (`ImageClass::Sampled`) when `storage_textures` exceed
-/// `limits.max_storage_textures` and `sampled_textures` have headroom.
+/// `limits.max_storage_textures`.
+///
+/// First folds any read-only storage texture whose canonical alias source + `(dim, arrayed,
+/// scalar_kind)` already matches an existing sampled texture (consuming zero extra sampled
+/// texture slots, even when `sampled_textures >= limits.max_sampled_textures`), then demotes
+/// remaining candidates within `sampled_textures` headroom.
 fn demote_readonly_storage_textures(
     module: &mut Module,
     mut bindings: Option<&mut Vec<WgslBindingInfo>>,
     skip_runtime_group: bool,
     limits: StageBindingLimits,
 ) -> usize {
+    let mut total_reduced = 0usize;
+
+    // Phase 1: Fold read-only storage textures into an existing compatible sampled texture
+    // sharing the exact same canonical alias source (0 extra sampled texture slots).
+    if let Some(bvec) = bindings.as_deref_mut() {
+        let counts = StageBindingCounts::from_wgsl_bindings(bvec, false, false);
+        if counts.storage_textures > limits.max_storage_textures {
+            let known_table_sgprs = KnownTableSgprs::from_bindings(bvec);
+            let slot_index = SlotIndex::new(bvec);
+            let mut sampled_by_key: BTreeMap<
+                (WgslBindingSource, ImageDimension, bool, ScalarKind),
+                ((u32, u32), Handle<GlobalVariable>),
+            > = BTreeMap::new();
+            for (h, var) in module.global_variables.iter() {
+                if var.space != AddressSpace::Handle {
+                    continue;
+                }
+                let Some(rb) = var.binding else {
+                    continue;
+                };
+                if skip_runtime_group && rb.group == RUNTIME_OWNED_GROUP {
+                    continue;
+                }
+                let TypeInner::Image {
+                    dim,
+                    arrayed,
+                    class:
+                        ImageClass::Sampled {
+                            kind: scalar_kind,
+                            multi: false,
+                        },
+                } = module.types[var.ty].inner
+                else {
+                    continue;
+                };
+                let Some(b_idx) = slot_index.get(rb.group, rb.binding) else {
+                    continue;
+                };
+                let Some(raw_src) = bvec[b_idx].source else {
+                    continue;
+                };
+                let canon =
+                    dedup_alias_source(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
+                let slot = (rb.group, rb.binding);
+                sampled_by_key
+                    .entry((canon, dim, arrayed, scalar_kind))
+                    .and_modify(|cur| {
+                        if slot < cur.0 {
+                            *cur = (slot, h);
+                        }
+                    })
+                    .or_insert((slot, h));
+            }
+            if !sampled_by_key.is_empty() {
+                let written = collect_written_image_globals(module);
+                let call_args = collect_call_arg_globals(module);
+                let num_globals = module.global_variables.len();
+                let mut actions: Vec<GlobalAction> = Vec::new();
+                let mut patched_bits = vec![false; num_globals];
+                let mut folded_here = 0usize;
+                for (h, var) in module.global_variables.iter() {
+                    if var.space != AddressSpace::Handle
+                        || written[h.index()]
+                        || call_args[h.index()]
+                    {
+                        continue;
+                    }
+                    let Some(rb) = var.binding else {
+                        continue;
+                    };
+                    if skip_runtime_group && rb.group == RUNTIME_OWNED_GROUP {
+                        continue;
+                    }
+                    let TypeInner::Image {
+                        dim,
+                        arrayed,
+                        class: ImageClass::Storage { format, access },
+                    } = module.types[var.ty].inner
+                    else {
+                        continue;
+                    };
+                    if access.contains(StorageAccess::ATOMIC) || dim == ImageDimension::Cube {
+                        continue;
+                    }
+                    let Some(scalar_kind) = storage_format_to_sampled_scalar_kind(format) else {
+                        continue;
+                    };
+                    let Some(b_idx) = slot_index.get(rb.group, rb.binding) else {
+                        continue;
+                    };
+                    let Some(raw_src) = bvec[b_idx].source else {
+                        continue;
+                    };
+                    let canon =
+                        dedup_alias_source(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
+                    if let Some(&(_, target_h)) =
+                        sampled_by_key.get(&(canon, dim, arrayed, scalar_kind))
+                        && target_h != h
+                    {
+                        if actions.is_empty() {
+                            actions.resize(num_globals, GlobalAction::Keep);
+                        }
+                        actions[h.index()] = GlobalAction::Redirect(target_h);
+                        patched_bits[h.index()] = true;
+                        folded_here += 1;
+                    }
+                }
+                if folded_here > 0 {
+                    patch_image_load_level_zero(module, &patched_bits);
+                    rebuild_globals_with_remap(module, &actions);
+                    sync_bindings_with_module(module, bvec);
+                    total_reduced += folded_here;
+                }
+            }
+        }
+    }
+
+    // Phase 2: Demote remaining strictly read-only storage textures within sampled-texture headroom.
     let counts = match bindings.as_deref() {
         Some(b) => StageBindingCounts::from_wgsl_bindings(b, false, false),
         None => StageBindingCounts::from_naga_module(module),
@@ -3325,7 +6075,7 @@ fn demote_readonly_storage_textures(
     if counts.storage_textures <= limits.max_storage_textures
         || counts.sampled_textures >= limits.max_sampled_textures
     {
-        return 0;
+        return total_reduced;
     }
     let budget = (counts.storage_textures - limits.max_storage_textures)
         .min(limits.max_sampled_textures - counts.sampled_textures);
@@ -3364,7 +6114,7 @@ fn demote_readonly_storage_textures(
         candidates.push(((rb.group, rb.binding), h, dim, arrayed, scalar_kind));
     }
     if candidates.is_empty() {
-        return 0;
+        return total_reduced;
     }
 
     // Demote highest `(group, binding)` slots first for deterministic layouts.
@@ -3402,52 +6152,11 @@ fn demote_readonly_storage_textures(
     }
 
     if demoted > 0 {
-        let patch_fn = |func: &mut Function| {
-            let mut min_load_idx: Option<usize> = None;
-            for (expr_h, expr) in func.expressions.iter() {
-                if let Expression::ImageLoad {
-                    image,
-                    level: None,
-                    ..
-                } = *expr
-                    && let Some(g) = trace_root_global_in_func(func, image)
-                    && demoted_bits[g.index()]
-                {
-                    min_load_idx = Some(min_load_idx.map_or(expr_h.index(), |m| m.min(expr_h.index())));
-                }
-            }
-            let Some(earliest) = min_load_idx else {
-                return;
-            };
-            let zero_i32 = ensure_i32_zero_before(func, earliest);
-            let mut to_patch = Vec::new();
-            for (expr_h, expr) in func.expressions.iter() {
-                if let Expression::ImageLoad {
-                    image,
-                    level: None,
-                    ..
-                } = *expr
-                    && let Some(g) = trace_root_global_in_func(func, image)
-                    && demoted_bits[g.index()]
-                {
-                    to_patch.push(expr_h);
-                }
-            }
-            for expr_h in to_patch {
-                if let Expression::ImageLoad { ref mut level, .. } = func.expressions[expr_h] {
-                    *level = Some(zero_i32);
-                }
-            }
-        };
-        for ep in &mut module.entry_points {
-            patch_fn(&mut ep.function);
-        }
-        for (_, func) in module.functions.iter_mut() {
-            patch_fn(func);
-        }
+        patch_image_load_level_zero(module, &demoted_bits);
+        total_reduced += demoted;
     }
 
-    demoted
+    total_reduced
 }
 
 /// Prune every unreferenced `@group/@binding` global variable from a standalone [`naga::Module`]
@@ -3479,9 +6188,10 @@ pub fn prune_unreferenced_naga_globals(module: &mut Module) -> usize {
 
 /// Losslessly compact per-stage resource bindings in a standalone [`naga::Module`] (e.g. SPIR-V /
 /// WGSL lowered via `crate::lower`) ONLY when the module has entry points and exceeds `limits`:
-/// 1. Prunes unreferenced `@group/@binding` globals.
+/// 1. Prunes unreferenced `@group/@binding` globals (and transitively dead side-effect-free read
+///    chains when still over limit).
 /// 2. Promotes excess `var<uniform>` bindings (`> limits.max_uniform_buffers`) to
-///    `var<storage, read>` when storage-buffer headroom exists and no helper pointer types conflict.
+///    `var<storage, read>` when storage-buffer headroom exists and no pointer types conflict.
 /// 3. Demotes excess fixed-size uniform-compatible `var<storage, read>` bindings
 ///    (`> limits.max_storage_buffers`, no `arrayLength`) to `var<uniform>` when uniform headroom
 ///    exists.
@@ -3502,12 +6212,18 @@ pub fn compact_naga_stage_bindings(
 
     // 1. Prune unreferenced resource globals across all classes.
     stats.dead_bindings_pruned += prune_unreferenced_naga_globals(module);
+    if !StageBindingLimitAudit::audit_naga_module(module, limits).within_limits()
+        && module_has_observable_output(module)
+        && prune_dead_read_chains_in_module(module)
+    {
+        stats.dead_bindings_pruned += prune_unreferenced_naga_globals(module);
+    }
 
     // 2. Uniform -> read-only-storage spillover when uniform_buffers > limit and storage headroom exists.
     let counts = StageBindingCounts::from_naga_module(module);
     if counts.uniform_buffers > limits.max_uniform_buffers
         && counts.storage_buffers < limits.max_storage_buffers
-        && !module_has_pointer_in_space(module, |s| s == AddressSpace::Uniform)
+        && !module_has_local_pointer_in_space(module, |s| s == AddressSpace::Uniform)
     {
         let budget = (counts.uniform_buffers - limits.max_uniform_buffers)
             .min(limits.max_storage_buffers - counts.storage_buffers);
@@ -3537,7 +6253,7 @@ pub fn compact_naga_stage_bindings(
     let counts = StageBindingCounts::from_naga_module(module);
     if counts.storage_buffers > limits.max_storage_buffers
         && counts.uniform_buffers < limits.max_uniform_buffers
-        && !module_has_pointer_in_space(module, |s| matches!(s, AddressSpace::Storage { .. }))
+        && !module_has_local_pointer_in_space(module, |s| matches!(s, AddressSpace::Storage { .. }))
     {
         let budget = (counts.storage_buffers - limits.max_storage_buffers)
             .min(limits.max_uniform_buffers - counts.uniform_buffers);
@@ -3576,24 +6292,187 @@ pub fn compact_naga_stage_bindings(
     stats
 }
 
+fn prune_unreferenced_and_preserved_bindings(
+    module: &mut Module,
+    bindings: &mut Vec<WgslBindingInfo>,
+    rt_arena: bool,
+    has_mesh_output: bool,
+    preserve_when_within_limits: &BTreeSet<(u32, u32)>,
+    limits: StageBindingLimits,
+) -> usize {
+    if module.global_variables.is_empty() {
+        return 0;
+    }
+    let referenced = collect_referenced_globals_bits(module);
+    let mut actions: Vec<GlobalAction> = Vec::new();
+    let mut pruned_step2 = 0usize;
+
+    for (h, var) in module.global_variables.iter() {
+        let Some(rb) = var.binding else {
+            continue;
+        };
+        if rb.group == RUNTIME_OWNED_GROUP
+            || preserve_when_within_limits.contains(&(rb.group, rb.binding))
+        {
+            continue;
+        }
+        if !referenced[h.index()] {
+            if actions.is_empty() {
+                actions.resize(module.global_variables.len(), GlobalAction::Keep);
+            }
+            actions[h.index()] = GlobalAction::Prune;
+            pruned_step2 += 1;
+        }
+    }
+    let mut total_pruned = pruned_step2;
+
+    if !preserve_when_within_limits.is_empty() {
+        // Compute exact post-Step-2 counts without rebuilding the module twice.
+        let (counts, promotable_ub) = if pruned_step2 == 0 {
+            let c = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
+            let p = if c.uniform_buffers > limits.max_uniform_buffers {
+                bindings
+                    .iter()
+                    .filter(|b| {
+                        b.group != RUNTIME_OWNED_GROUP
+                            && b.kind == "uniform"
+                            && !matches!(b.source, Some(WgslBindingSource::RootConstants { .. }))
+                    })
+                    .count()
+            } else {
+                0
+            };
+            (c, p)
+        } else {
+            let mut surviving_slots: Vec<u64> =
+                Vec::with_capacity(module.global_variables.len() - pruned_step2);
+            for (h, var) in module.global_variables.iter() {
+                if actions[h.index()] == GlobalAction::Keep
+                    && let Some(rb) = var.binding
+                {
+                    surviving_slots.push(pack_slot(rb.group, rb.binding));
+                }
+            }
+            let use_binary = surviving_slots.len() > 16;
+            if use_binary {
+                surviving_slots.sort_unstable();
+            }
+            let mut c = StageBindingCounts::default();
+            let mut p = 0usize;
+            for b in bindings.iter() {
+                let key = pack_slot(b.group, b.binding);
+                let live = if use_binary {
+                    surviving_slots.binary_search(&key).is_ok()
+                } else {
+                    surviving_slots.contains(&key)
+                };
+                if !live {
+                    continue;
+                }
+                match b.kind {
+                    "uniform" => {
+                        c.uniform_buffers += 1;
+                        if b.group != RUNTIME_OWNED_GROUP
+                            && !matches!(b.source, Some(WgslBindingSource::RootConstants { .. }))
+                        {
+                            p += 1;
+                        }
+                    }
+                    "storage" | "read-only-storage" => c.storage_buffers += 1,
+                    "storage-texture" => c.storage_textures += 1,
+                    "texture_1d" | "texture_2d" | "texture_2d_array" | "texture_3d"
+                    | "texture_cube" | "texture_cube_array" | "texture_depth_2d"
+                    | "texture_depth_2d_array" | "texture_depth_cube"
+                    | "texture_depth_cube_array" | "texture" => {
+                        c.sampled_textures += 1;
+                    }
+                    "sampler" | "sampler_comparison" => c.samplers += 1,
+                    _ => {}
+                }
+            }
+            if rt_arena {
+                c.storage_buffers += RT_ARENA_STORAGE_BUFFER_COUNT;
+            }
+            if has_mesh_output {
+                c.storage_buffers += MESH_OUTPUT_STORAGE_BUFFER_COUNT;
+            }
+            (c, p)
+        };
+
+        let excess_sb = counts
+            .storage_buffers
+            .saturating_sub(limits.max_storage_buffers);
+        let promotable_excess_ub = if counts.uniform_buffers > limits.max_uniform_buffers {
+            (counts.uniform_buffers - limits.max_uniform_buffers).min(promotable_ub)
+        } else {
+            0
+        };
+        let needed_for_spill = counts
+            .storage_buffers
+            .saturating_add(promotable_excess_ub)
+            .saturating_sub(limits.max_storage_buffers);
+        let needed_prune = excess_sb.max(needed_for_spill);
+
+        if needed_prune > 0 {
+            let mut candidates: Vec<((u32, u32), Handle<GlobalVariable>)> = module
+                .global_variables
+                .iter()
+                .filter_map(|(h, var)| {
+                    if !matches!(var.space, AddressSpace::Storage { .. }) {
+                        return None;
+                    }
+                    let rb = var.binding?;
+                    let slot = (rb.group, rb.binding);
+                    if preserve_when_within_limits.contains(&slot) && !referenced[h.index()] {
+                        Some((slot, h))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            // Prune highest binding indices first for determinism.
+            candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            for (_, h) in candidates.into_iter().take(needed_prune) {
+                if actions.is_empty() {
+                    actions.resize(module.global_variables.len(), GlobalAction::Keep);
+                }
+                actions[h.index()] = GlobalAction::Prune;
+                total_pruned += 1;
+            }
+        }
+    }
+
+    if !actions.is_empty() {
+        rebuild_globals_with_remap(module, &actions);
+        sync_bindings_with_module(module, bindings);
+    }
+    total_pruned
+}
+
 /// Run the full post-lowering binding compaction pipeline on `module` and `bindings`:
-/// 1. Deduplicate any bound globals sharing an identical canonical descriptor source and type.
-/// 2. Prune unreferenced bound globals (excluding `preserve_when_within_limits` while within limits).
-/// 3. If the stage still exceeds `limits.max_storage_buffers` and has unreferenced bindings in
-///    `preserve_when_within_limits` (e.g., unlowered `buffer_atomic_*`-only UAV placeholders),
-///    prune those unreferenced placeholders from highest binding downward until the stage fits
-///    within `limits.max_storage_buffers` (or none remain).
+/// 1. Deduplicate any bound globals sharing an identical canonical alias descriptor source and type.
+/// 2. Prune unreferenced bound globals (excluding `preserve_when_within_limits` while within limits)
+///    and, if the stage still exceeds `limits` while having observable outputs, eliminate
+///    transitively dead side-effect-free read/sample/query chains and dead local stores to prune
+///    any newly-dead uniform, storage, texture, or sampler bindings.
+/// 3. If the stage still exceeds `limits.max_storage_buffers` (or needs headroom for UB spillover)
+///    and has unreferenced bindings in `preserve_when_within_limits`, prune those unreferenced
+///    placeholders from highest binding downward.
 /// 4. Fold `Rdna2Cbv` globals (`var<storage, read>` always; excess non-`RootConstants`
-///    `var<uniform>` when over `limits.max_uniform_buffers`) directly into any existing non-atomic
-///    `array<u32>` storage buffer sharing the exact same canonical descriptor source (0 extra slots).
+///    `var<uniform>` when over `limits.max_uniform_buffers`) into any existing `array<u32>` or
+///    `Rdna2Cbv` buffer sharing the exact same canonical alias source (0 extra slots), and
+///    coalesce over-limit `RootConstants` read-only storage CBVs with constant offset addition.
 /// 5. If the stage still exceeds `limits.max_uniform_buffers` and has storage-buffer headroom
 ///    (`counts.storage_buffers < limits.max_storage_buffers`), promote remaining excess
 ///    non-`RootConstants` `var<uniform>` bindings (highest binding downward) to
-///    `var<storage, read>` without altering their struct access syntax (`#2340`).
+///    `var<storage, read>` across all stages (vertex, fragment, compute) without altering their
+///    struct access syntax (`#2340`).
 /// 6. If the stage still exceeds `limits.max_storage_buffers` and has uniform-buffer headroom,
-///    demote eligible fixed-size `var<storage, read> Rdna2Cbv` bindings back to `var<uniform>`.
-/// 7. If the stage still exceeds `limits.max_storage_textures` and has sampled-texture headroom,
-///    demote strictly read-only storage textures (zero writes) to sampled textures.
+///    demote eligible fixed-size uniform-compatible `var<storage, read>` bindings and static-only
+///    promoted `cb_buf*: array<u32>` bindings back to `var<uniform>`.
+/// 7. If the stage still exceeds `limits.max_storage_textures`, fold read-only storage textures
+///    into matching sampled textures (0 extra slots) and demote remaining read-only storage
+///    textures (zero writes) to sampled textures within headroom.
 pub fn compact_module_bindings(
     module: &mut Module,
     bindings: &mut Vec<WgslBindingInfo>,
@@ -3605,223 +6484,135 @@ pub fn compact_module_bindings(
     let mut stats = BindingPackStats::default();
     stats.duplicate_bindings_folded += deduplicate_module_bindings(module, bindings);
 
-    // Steps 2 & 3 share a single IR reachability pass and at most one global arena rebuild.
-    if !module.global_variables.is_empty() {
-        let referenced = collect_referenced_globals_bits(module);
-        let mut actions: Vec<GlobalAction> = Vec::new();
-        let mut pruned_step2 = 0usize;
+    // Steps 2 & 3: Prune unreferenced bound globals (and over-limit unreferenced preserved slots).
+    stats.dead_bindings_pruned += prune_unreferenced_and_preserved_bindings(
+        module,
+        bindings,
+        rt_arena,
+        has_mesh_output,
+        preserve_when_within_limits,
+        limits,
+    );
 
-        for (h, var) in module.global_variables.iter() {
-            let Some(rb) = var.binding else {
-                continue;
-            };
-            if rb.group == RUNTIME_OWNED_GROUP
-                || preserve_when_within_limits.contains(&(rb.group, rb.binding))
-            {
-                continue;
-            }
-            if !referenced[h.index()] {
-                if actions.is_empty() {
-                    actions.resize(module.global_variables.len(), GlobalAction::Keep);
-                }
-                actions[h.index()] = GlobalAction::Prune;
-                pruned_step2 += 1;
-            }
-        }
-        stats.dead_bindings_pruned += pruned_step2;
-
-        if !preserve_when_within_limits.is_empty() {
-            // Compute exact post-Step-2 counts without rebuilding the module twice.
-            let (counts, promotable_ub) = if pruned_step2 == 0 {
-                let c = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
-                let p = if c.uniform_buffers > limits.max_uniform_buffers {
-                    bindings
-                        .iter()
-                        .filter(|b| {
-                            b.group != RUNTIME_OWNED_GROUP
-                                && b.kind == "uniform"
-                                && !matches!(b.source, Some(WgslBindingSource::RootConstants { .. }))
-                        })
-                        .count()
-                } else {
-                    0
-                };
-                (c, p)
-            } else {
-                let mut surviving_slots: Vec<u64> =
-                    Vec::with_capacity(module.global_variables.len() - pruned_step2);
-                for (h, var) in module.global_variables.iter() {
-                    if actions[h.index()] == GlobalAction::Keep
-                        && let Some(rb) = var.binding
-                    {
-                        surviving_slots.push(pack_slot(rb.group, rb.binding));
-                    }
-                }
-                let use_binary = surviving_slots.len() > 16;
-                if use_binary {
-                    surviving_slots.sort_unstable();
-                }
-                let mut c = StageBindingCounts::default();
-                let mut p = 0usize;
-                for b in bindings.iter() {
-                    let key = pack_slot(b.group, b.binding);
-                    let live = if use_binary {
-                        surviving_slots.binary_search(&key).is_ok()
-                    } else {
-                        surviving_slots.contains(&key)
-                    };
-                    if !live {
-                        continue;
-                    }
-                    match b.kind {
-                        "uniform" => {
-                            c.uniform_buffers += 1;
-                            if b.group != RUNTIME_OWNED_GROUP
-                                && !matches!(b.source, Some(WgslBindingSource::RootConstants { .. }))
-                            {
-                                p += 1;
-                            }
-                        }
-                        "storage" | "read-only-storage" => c.storage_buffers += 1,
-                        "storage-texture" => c.storage_textures += 1,
-                        "texture_1d" | "texture_2d" | "texture_2d_array" | "texture_3d"
-                        | "texture_cube" | "texture_cube_array" | "texture_depth_2d"
-                        | "texture_depth_2d_array" | "texture_depth_cube"
-                        | "texture_depth_cube_array" | "texture" => {
-                            c.sampled_textures += 1;
-                        }
-                        "sampler" | "sampler_comparison" => c.samplers += 1,
-                        _ => {}
-                    }
-                }
-                if rt_arena {
-                    c.storage_buffers += RT_ARENA_STORAGE_BUFFER_COUNT;
-                }
-                if has_mesh_output {
-                    c.storage_buffers += MESH_OUTPUT_STORAGE_BUFFER_COUNT;
-                }
-                (c, p)
-            };
-
-            let excess_sb = counts
-                .storage_buffers
-                .saturating_sub(limits.max_storage_buffers);
-            let promotable_excess_ub = if counts.uniform_buffers > limits.max_uniform_buffers {
-                (counts.uniform_buffers - limits.max_uniform_buffers).min(promotable_ub)
-            } else {
-                0
-            };
-            let needed_for_spill = counts
-                .storage_buffers
-                .saturating_add(promotable_excess_ub)
-                .saturating_sub(limits.max_storage_buffers);
-            let needed_prune = excess_sb.max(needed_for_spill);
-
-            if needed_prune > 0 {
-                let mut candidates: Vec<((u32, u32), Handle<GlobalVariable>)> = module
-                    .global_variables
-                    .iter()
-                    .filter_map(|(h, var)| {
-                        if !matches!(var.space, AddressSpace::Storage { .. }) {
-                            return None;
-                        }
-                        let rb = var.binding?;
-                        let slot = (rb.group, rb.binding);
-                        if preserve_when_within_limits.contains(&slot) && !referenced[h.index()] {
-                            Some((slot, h))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                // Prune highest binding indices first for determinism.
-                candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-                for (_, h) in candidates.into_iter().take(needed_prune) {
-                    if actions.is_empty() {
-                        actions.resize(module.global_variables.len(), GlobalAction::Keep);
-                    }
-                    actions[h.index()] = GlobalAction::Prune;
-                    stats.dead_bindings_pruned += 1;
-                }
-            }
-        }
-
-        if !actions.is_empty() {
-            rebuild_globals_with_remap(module, &actions);
-            sync_bindings_with_module(module, bindings);
-        }
+    // Step 3b: If any resource class still exceeds `limits` and the shader has observable outputs,
+    // prune transitively dead side-effect-free read/sample/query chains and dead local stores,
+    // then re-prune newly-unreferenced bindings across all classes.
+    if !StageBindingLimitAudit::audit_wgsl_bindings(bindings, rt_arena, has_mesh_output, limits)
+        .within_limits()
+        && module_has_observable_output(module)
+        && prune_dead_read_chains_in_module(module)
+    {
+        stats.dead_bindings_pruned += prune_unreferenced_and_preserved_bindings(
+            module,
+            bindings,
+            rt_arena,
+            has_mesh_output,
+            preserve_when_within_limits,
+            limits,
+        );
     }
 
-    // Step 4: Fold `Rdna2Cbv` globals (`var<storage, read>` always; excess non-RootConstants
-    // `var<uniform>` when over `limits.max_uniform_buffers`) into any existing non-atomic
-    // `array<u32>` storage buffer sharing the exact same canonical descriptor source.
+    // Step 4: Fold `Rdna2Cbv` globals into same-source `array<u32>` or cross-space `Rdna2Cbv`
+    // buffers, and coalesce over-limit constant-offset `RootConstants` read-only storage CBVs.
     let (sbuf_folded, cbv_merged) =
         fold_cbv_into_existing_storage_buffers(module, bindings, rt_arena, has_mesh_output, limits);
     stats.duplicate_bindings_folded += sbuf_folded;
     stats.cbv_merged_into_storage += cbv_merged;
 
-    // Step 5: Post-compaction uniform -> read-only-storage spillover (#2340).
-    // If dead/duplicate binding pruning freed storage-buffer headroom, promote any remaining
-    // non-RootConstants uniform buffers above `limits.max_uniform_buffers` in-place.
-    let post_counts = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
-    if post_counts.uniform_buffers > limits.max_uniform_buffers
-        && post_counts.storage_buffers < limits.max_storage_buffers
-        && !module_has_pointer_in_space(module, |s| s == AddressSpace::Uniform)
-    {
-        let promote_budget = (post_counts.uniform_buffers - limits.max_uniform_buffers)
-            .min(limits.max_storage_buffers - post_counts.storage_buffers);
-        let call_args = collect_call_arg_globals(module);
-        let mut candidates: Vec<((u32, u32), Handle<GlobalVariable>, usize)> = {
-            let slot_index = SlotIndex::new(bindings);
-            module
-                .global_variables
-                .iter()
-                .filter_map(|(h, var)| {
-                    if var.space != AddressSpace::Uniform || call_args[h.index()] {
-                        return None;
-                    }
-                    let rb = var.binding?;
-                    if rb.group == RUNTIME_OWNED_GROUP {
-                        return None;
-                    }
-                    let b_idx = slot_index.get(rb.group, rb.binding)?;
-                    if bindings[b_idx].kind != "uniform"
-                        || matches!(
-                            bindings[b_idx].source,
-                            Some(WgslBindingSource::RootConstants { .. })
-                        )
-                    {
-                        return None;
-                    }
-                    Some(((rb.group, rb.binding), h, b_idx))
-                })
-                .collect()
-        };
-        // Promote highest binding indices first for deterministic layout.
-        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-        let mut promoted_here = 0usize;
-        for (_, h, b_idx) in candidates.into_iter().take(promote_budget) {
-            module.global_variables[h].space = AddressSpace::Storage {
-                access: StorageAccess::LOAD,
+    let (x_sbuf_folded, x_cbv_merged) = fold_same_source_cbv_across_address_spaces(
+        module,
+        bindings,
+        rt_arena,
+        has_mesh_output,
+        limits,
+    );
+    stats.duplicate_bindings_folded += x_sbuf_folded;
+    stats.cbv_merged_into_storage += x_cbv_merged;
+
+    stats.duplicate_bindings_folded += coalesce_root_constant_readonly_storage_buffers(
+        module,
+        bindings,
+        rt_arena,
+        has_mesh_output,
+        limits,
+    );
+
+    // Step 5: Post-compaction uniform -> read-only-storage spillover (#2340) across vertex,
+    // fragment, and compute stages. Iterates when post-promotion deduplication frees more storage
+    // headroom while uniform buffers remain over limit.
+    if !module_has_local_pointer_in_space(module, |s| s == AddressSpace::Uniform) {
+        for _ in 0..4 {
+            let post_counts =
+                StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
+            if post_counts.uniform_buffers <= limits.max_uniform_buffers
+                || post_counts.storage_buffers >= limits.max_storage_buffers
+            {
+                break;
+            }
+            let promote_budget = (post_counts.uniform_buffers - limits.max_uniform_buffers)
+                .min(limits.max_storage_buffers - post_counts.storage_buffers);
+            let call_args = collect_call_arg_globals(module);
+            let mut candidates: Vec<((u32, u32), Handle<GlobalVariable>, usize)> = {
+                let slot_index = SlotIndex::new(bindings);
+                module
+                    .global_variables
+                    .iter()
+                    .filter_map(|(h, var)| {
+                        if var.space != AddressSpace::Uniform || call_args[h.index()] {
+                            return None;
+                        }
+                        let rb = var.binding?;
+                        if rb.group == RUNTIME_OWNED_GROUP {
+                            return None;
+                        }
+                        let b_idx = slot_index.get(rb.group, rb.binding)?;
+                        if bindings[b_idx].kind != "uniform"
+                            || matches!(
+                                bindings[b_idx].source,
+                                Some(WgslBindingSource::RootConstants { .. })
+                            )
+                        {
+                            return None;
+                        }
+                        Some(((rb.group, rb.binding), h, b_idx))
+                    })
+                    .collect()
             };
-            bindings[b_idx].kind = "read-only-storage";
-            bindings[b_idx].min_binding_size_bytes = None;
-            bindings[b_idx].highest_vec4_offset = None;
-            stats.uniform_promoted_to_storage += 1;
-            promoted_here += 1;
-        }
-        if promoted_here > 0 {
-            stats.duplicate_bindings_folded += deduplicate_module_bindings(module, bindings);
+            if candidates.is_empty() {
+                break;
+            }
+            // Promote highest binding indices first for deterministic layout.
+            candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let mut promoted_here = 0usize;
+            for (_, h, b_idx) in candidates.into_iter().take(promote_budget) {
+                module.global_variables[h].space = AddressSpace::Storage {
+                    access: StorageAccess::LOAD,
+                };
+                bindings[b_idx].kind = "read-only-storage";
+                bindings[b_idx].min_binding_size_bytes = None;
+                bindings[b_idx].highest_vec4_offset = None;
+                stats.uniform_promoted_to_storage += 1;
+                promoted_here += 1;
+            }
+            if promoted_here == 0 {
+                break;
+            }
+            let folded = deduplicate_module_bindings(module, bindings);
+            stats.duplicate_bindings_folded += folded;
+            if folded == 0 {
+                break;
+            }
         }
     }
 
     // Step 6: Reverse spillover — if storage buffers still exceed `limits.max_storage_buffers`
-    // and uniform buffers have headroom, demote fixed-size `var<storage, read> Rdna2Cbv` globals
-    // back to `var<uniform>` with exact reflection metadata.
+    // and uniform buffers have headroom, demote fixed-size uniform-compatible `var<storage, read>`
+    // globals (and static-only promoted `cb_buf*: array<u32>` globals) back to `var<uniform>`.
+    let mut demoted_to_uniform = 0usize;
     let post_counts = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
     if post_counts.storage_buffers > limits.max_storage_buffers
         && post_counts.uniform_buffers < limits.max_uniform_buffers
-        && !module_has_pointer_in_space(module, |s| matches!(s, AddressSpace::Storage { .. }))
+        && !module_has_local_pointer_in_space(module, |s| matches!(s, AddressSpace::Storage { .. }))
     {
         let demote_budget = (post_counts.storage_buffers - limits.max_storage_buffers)
             .min(limits.max_uniform_buffers - post_counts.uniform_buffers);
@@ -3846,7 +6637,16 @@ pub fn compact_module_bindings(
                     if rb.group == RUNTIME_OWNED_GROUP {
                         return None;
                     }
-                    let vec4_count = is_rdna2_cbv_vec4_u32_struct(module, var.ty)?;
+                    let vec4_count = if let Some(cnt) = is_rdna2_cbv_vec4_u32_struct(module, var.ty)
+                    {
+                        cnt
+                    } else {
+                        let span = is_strict_uniform_compatible_type(module, var.ty, 0)?;
+                        if span == 0 || !span.is_multiple_of(16) {
+                            return None;
+                        }
+                        span / 16
+                    };
                     if vec4_count == 0 || vec4_count > 4096 {
                         return None;
                     }
@@ -3864,12 +6664,21 @@ pub fn compact_module_bindings(
             bindings[b_idx].kind = "uniform";
             bindings[b_idx].min_binding_size_bytes = Some(vec4_count * 16);
             bindings[b_idx].highest_vec4_offset = Some(vec4_count - 1);
+            demoted_to_uniform += 1;
         }
     }
+    demoted_to_uniform +=
+        demote_static_cb_buf_to_uniform(module, bindings, rt_arena, has_mesh_output, limits);
+    if demoted_to_uniform > 0 {
+        stats.duplicate_bindings_folded += deduplicate_module_bindings(module, bindings);
+    }
 
-    // Step 7: Demote strictly read-only storage textures (zero writes) to sampled textures
-    // when storage textures exceed `limits.max_storage_textures` and sampled textures have headroom.
-    let _ = demote_readonly_storage_textures(module, Some(bindings), true, limits);
+    // Step 7: Fold read-only storage textures into matching sampled textures (0 extra slots) and
+    // demote remaining strictly read-only storage textures (zero writes) to sampled textures.
+    let st_reduced = demote_readonly_storage_textures(module, Some(bindings), true, limits);
+    if st_reduced > 0 {
+        stats.duplicate_bindings_folded += deduplicate_module_bindings(module, bindings);
+    }
 
     stats
 }

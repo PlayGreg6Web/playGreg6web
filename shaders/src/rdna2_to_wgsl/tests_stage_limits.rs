@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::binding_pack::{StageBindingCounts, StageBindingLimitAudit, StageBindingLimits};
 
@@ -1037,4 +1039,919 @@ fn compute_indexed_heap_uav_and_prescaled_offsets_translate_and_roundtrip_sideca
     assert!(json.contains("\"cbv_indexed_sampler_heap\""));
     assert!(json.contains("\"resource_heap\""));
     assert!(json.contains("\"storage_texture\""));
+}
+
+fn assert_module_wgsl_and_sidecar_parity(
+    stage: ShaderStage,
+    module: &naga::Module,
+    bindings: &[WgslBindingInfo],
+    rt_arena: bool,
+    mesh_output: Option<MeshOutputLayout>,
+) -> String {
+    use crate::reflect::{SidecarBuildOptions, SidecarStageInput, StageReflectionSidecar};
+    use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+    let mut validator = Validator::new(ValidationFlags::all(), Capabilities::empty());
+    let info = validator
+        .validate(module)
+        .unwrap_or_else(|e| panic!("naga validate failed:\n{}", e.emit_to_string("")));
+    let emitted = naga::back::wgsl::write_string(
+        module,
+        &info,
+        naga::back::wgsl::WriterFlags::empty(),
+    )
+    .expect("naga WGSL emit must succeed");
+    let reparsed = naga::front::wgsl::parse_str(&emitted)
+        .unwrap_or_else(|e| panic!("WGSL reparse failed:\n{}\nWGSL:\n{emitted}", e.emit_to_string(&emitted)));
+    let mut rev = Validator::new(ValidationFlags::all(), Capabilities::empty());
+    rev.validate(&reparsed)
+        .unwrap_or_else(|e| panic!("WGSL revalidate failed:\n{}\nWGSL:\n{emitted}", e.emit_to_string(&emitted)));
+
+    let wgsl_slots: BTreeSet<(u32, u32)> = reparsed
+        .global_variables
+        .iter()
+        .filter_map(|(_, v)| {
+            let rb = v.binding?;
+            (rb.group != 3).then_some((rb.group, rb.binding))
+        })
+        .collect();
+    let refl_slots: BTreeSet<(u32, u32)> = bindings.iter().map(|b| (b.group, b.binding)).collect();
+    assert_eq!(
+        wgsl_slots, refl_slots,
+        "WGSL @group/@binding slots must match bindings 1:1.\nWGSL:\n{emitted}\nbindings: {bindings:?}"
+    );
+
+    let hash = 0xDEAD_BEEF_CAFE_0001u64;
+    let sidecar = StageReflectionSidecar::build(
+        &[SidecarStageInput {
+            hash,
+            stage,
+            bindings,
+            vertex_inputs: &[],
+            vertex_input_mode: "none",
+            vs_outputs: &[],
+            ps_inputs: &[],
+            mesh_output,
+            rt_arena,
+        }],
+        &SidecarBuildOptions::default(),
+    );
+    assert!(
+        sidecar.validate().is_empty(),
+        "sidecar validation errors: {:?}",
+        sidecar.validate()
+    );
+    if let Some(entry) = sidecar.stages.get(&hash) {
+        let sidecar_slots: BTreeSet<(u32, u32)> =
+            entry.bindings.iter().map(|b| (b.group, b.binding)).collect();
+        assert_eq!(sidecar_slots, refl_slots);
+    }
+
+    emitted
+}
+
+fn assert_output_wgsl_and_sidecar_parity(out: &Rdna2WgslOutput) {
+    assert!(out.naga_validated);
+    assert_naga_wgsl_valid(&out.wgsl);
+    let parsed = naga::front::wgsl::parse_str(&out.wgsl).expect("parse translated WGSL");
+    let _ = assert_module_wgsl_and_sidecar_parity(
+        out.stage,
+        &parsed,
+        &out.bindings,
+        out.rt_arena,
+        out.mesh_output,
+    );
+}
+
+#[test]
+fn fragment_ub_overflow_promotes_to_storage_and_dedups_same_source_with_index_offset() {
+    use crate::binding_pack::compact_module_bindings;
+    use std::fmt::Write as _;
+
+    // Part A: End-to-end RDNA2 Fragment shader reading 16 distinct Table CBVs + 2 duplicate
+    // Table CBVs + 2 dead CBVs whose loaded SGPRs are never used before `exp mrt0 done`.
+    // Must cleanly compact to <= 12 UBs + read-only-storage promotion within D3D12 limits.
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 20, 8)); // s20 = s8 (graphics descriptor table ptr)
+    words.push(enc_sop1(0x03, 21, 0x80)); // s21 = 0
+    for i in 0..16i32 {
+        words.extend_from_slice(&enc_smem(0x02, 24, 10, 0x7D, i * 32, false, false));
+        words.extend_from_slice(&enc_smem(0x08, 28, 12, 0x7D, 0, false, false));
+        words.push(enc_vop2(0x03, 4, 28, 4)); // v4 += s28
+    }
+    // 2 duplicate reloads of slots 0 and 1 into different SGPR quads:
+    for i in 0..2i32 {
+        words.extend_from_slice(&enc_smem(0x02, 32, 10, 0x7D, i * 32, false, false));
+        words.extend_from_slice(&enc_smem(0x08, 29, 16, 0x7D, 0, false, false));
+        words.push(enc_vop2(0x03, 4, 29, 4));
+    }
+    // 2 dead CBVs loaded into s30 (never reaches exp mrt0):
+    for i in 20..22i32 {
+        words.extend_from_slice(&enc_smem(0x02, 36, 10, 0x7D, i * 32, false, false));
+        words.extend_from_slice(&enc_smem(0x08, 30, 18, 0x7D, 0, false, false));
+    }
+    words.extend_from_slice(&enc_exp(0, 0xF, false, true, false, [4, 4, 4, 4])); // exp mrt0 done
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_rdna2_to_wgsl(
+        &words_to_bytes(&words),
+        &Rdna2TranslateOptions {
+            stage: Rdna2StageOverride::Pixel,
+            ..Rdna2TranslateOptions::default()
+        },
+    )
+    .expect("fragment shader must translate cleanly");
+    assert_eq!(out.stage, ShaderStage::Fragment);
+    assert_output_wgsl_and_sidecar_parity(&out);
+
+    let limits = StageBindingLimits::webgpu_d3d12();
+    let audit = StageBindingLimitAudit::audit_wgsl_bindings(&out.bindings, out.rt_arena, false, limits);
+    assert!(audit.within_limits(), "fragment stage must fit D3D12 limits: {audit:?}");
+    assert_eq!(audit.counts.uniform_buffers, 12);
+    assert!(audit.counts.storage_buffers <= 16);
+    assert!(
+        out.bindings.iter().any(|b| b.kind == "read-only-storage"),
+        "excess fragment UBs must promote to read-only-storage: {:?}",
+        out.bindings
+    );
+
+    // Part B: Direct Fragment Naga module with 15 `var<uniform>` bindings including:
+    //  - Two `CbvIndexedResourceHeap` bindings sharing the exact same `index_offset`
+    //  - One `CbvIndexedResourceHeap` with zero-stride `index_offset` aliasing `index_offset: None`
+    //  - One `var<uniform> Rdna2Cbv` aliasing an existing `var<storage, read> Rdna2Cbv`
+    //  - Remaining excess UBs promoted to `var<storage, read>`.
+    let mut wgsl = String::from("struct Rdna2Cbv { data: array<vec4<u32>, 4> }\n");
+    let mut bindings = Vec::new();
+    let idx_off_336 = CbvRootIndexOffset {
+        user_sgpr: 12,
+        stride: 336,
+    };
+    let shared_indexed = CbvIndexedHeapSource {
+        cbv: CbvRefSource::Table {
+            user_sgpr: 8,
+            table_byte_offset: 0,
+        },
+        byte_offset: 16,
+        shift: 5,
+        bit_offset: 0,
+        mask: u32::MAX,
+        stride: 0,
+        index_offset: Some(idx_off_336),
+    };
+    let rc_offset_indexed = CbvIndexedHeapSource {
+        cbv: CbvRefSource::RootConstants { user_sgpr: 10 },
+        byte_offset: 8,
+        shift: 5,
+        bit_offset: 0,
+        mask: u32::MAX,
+        stride: 0,
+        index_offset: None,
+    };
+    let shifted_rc_indexed = CbvIndexedHeapSource {
+        cbv: CbvRefSource::RootConstants { user_sgpr: 12 },
+        byte_offset: 0,
+        shift: 5,
+        bit_offset: 0,
+        mask: u32::MAX,
+        stride: 32,
+        index_offset: None,
+    };
+
+    for i in 0..15u32 {
+        let b = 128 + i;
+        let _ = writeln!(wgsl, "@group(0) @binding({b}) var<uniform> cb{i}: Rdna2Cbv;");
+        let source = match i {
+            0 | 1 => WgslBindingSource::CbvIndexedResourceHeap(shared_indexed),
+            2 => WgslBindingSource::CbvIndexedResourceHeap(rc_offset_indexed),
+            3 => WgslBindingSource::CbvIndexedResourceHeap(shifted_rc_indexed),
+            14 => WgslBindingSource::Table {
+                user_sgpr: 8,
+                table_byte_offset: 0x300, // exact same source as `ro_cb` below
+            },
+            _ => WgslBindingSource::Table {
+                user_sgpr: 8,
+                table_byte_offset: (i + 1) * 32,
+            },
+        };
+        bindings.push(WgslBindingInfo {
+            group: 0,
+            binding: b,
+            kind: "uniform",
+            name: format!("cb{i}"),
+            view_dimension: None,
+            storage_format: None,
+            min_binding_size_bytes: Some(64),
+            highest_vec4_offset: Some(0),
+            source: Some(source),
+            unresolved_reason: None,
+        });
+    }
+    wgsl.push_str("@group(0) @binding(160) var<storage, read> ro_cb: Rdna2Cbv;\n");
+    bindings.push(WgslBindingInfo {
+        group: 0,
+        binding: 160,
+        kind: "read-only-storage",
+        name: "ro_cb".to_string(),
+        view_dimension: None,
+        storage_format: None,
+        min_binding_size_bytes: None,
+        highest_vec4_offset: None,
+        source: Some(WgslBindingSource::Table {
+            user_sgpr: 8,
+            table_byte_offset: 0x300,
+        }),
+        unresolved_reason: None,
+    });
+    wgsl.push_str("@fragment\nfn fs_main() -> @location(0) vec4<f32> {\n  var acc: u32 = ro_cb.data[0].x;\n");
+    for i in 0..15u32 {
+        let _ = writeln!(wgsl, "  acc = acc + cb{i}.data[0].x;");
+    }
+    wgsl.push_str("  return vec4<f32>(bitcast<f32>(acc), 0.0, 0.0, 1.0);\n}\n");
+
+    let mut module = naga::front::wgsl::parse_str(&wgsl).expect("parse fragment wgsl");
+    let stats = compact_module_bindings(
+        &mut module,
+        &mut bindings,
+        false,
+        false,
+        &BTreeSet::new(),
+        limits,
+    );
+    let audit = StageBindingLimitAudit::audit_wgsl_bindings(&bindings, false, false, limits);
+    assert!(audit.within_limits(), "fragment module must fit D3D12 limits: {audit:?}");
+    assert_eq!(audit.counts.uniform_buffers, 12);
+    assert_eq!(audit.counts.storage_buffers, 1);
+    assert!(stats.duplicate_bindings_folded >= 2);
+    assert_eq!(stats.cbv_merged_into_storage, 1);
+    let _ = assert_module_wgsl_and_sidecar_parity(ShaderStage::Fragment, &module, &bindings, false, None);
+}
+
+#[test]
+fn vertex_ub_overflow_promotes_to_readonly_storage_without_writable_violation() {
+    // Vertex shader (`exp pos0 done`) reading 15 distinct Table CBVs:
+    // excess 3 UBs must promote to `"read-only-storage"` (legal in Vertex!) with 0 writable storage.
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 20, 8)); // graphics descriptor table ptr s8
+    words.push(enc_sop1(0x03, 21, 0x80));
+    for i in 0..15i32 {
+        words.extend_from_slice(&enc_smem(0x02, 24, 10, 0x7D, i * 32, false, false));
+        words.extend_from_slice(&enc_smem(0x08, 28, 12, 0x7D, 0, false, false));
+        words.push(enc_vop2(0x03, 4, 28, 4));
+    }
+    words.extend_from_slice(&enc_exp(12, 0xF, false, true, false, [4, 4, 4, 4])); // exp pos0 done
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_rdna2_to_wgsl(
+        &words_to_bytes(&words),
+        &Rdna2TranslateOptions {
+            stage: Rdna2StageOverride::Vertex,
+            ..Rdna2TranslateOptions::default()
+        },
+    )
+    .expect("vertex shader must translate cleanly");
+    assert_eq!(out.stage, ShaderStage::Vertex);
+    assert_output_wgsl_and_sidecar_parity(&out);
+
+    let limits = StageBindingLimits::webgpu_d3d12();
+    let audit = StageBindingLimitAudit::audit_wgsl_bindings(&out.bindings, out.rt_arena, false, limits);
+    assert!(audit.within_limits(), "vertex stage must fit D3D12 limits: {audit:?}");
+    assert_eq!(audit.counts.uniform_buffers, 12);
+    assert_eq!(audit.counts.storage_buffers, 3);
+    assert!(out.bindings.iter().all(|b| b.kind != "storage"));
+    assert_eq!(
+        out.bindings.iter().filter(|b| b.kind == "read-only-storage").count(),
+        3
+    );
+}
+
+#[test]
+fn compute_sb_overflow_reduced_via_dedup_cbv_offset_coalescing_and_dead_read_pruning() {
+    use crate::binding_pack::compact_module_bindings;
+    use std::fmt::Write as _;
+
+    // Compute module with 23 storage buffers (> 16 D3D12 limit):
+    //  - 1 live writable UAV output buffer (`out_buf`, binding 0)
+    //  - 14 distinct live read-only storage buffers (`sb0..sb13`)
+    //  - 2 duplicate read-only storage buffers aliasing `sb0` & `sb1` via
+    //    `ResourceHeap` <-> `CbvIndexedResourceHeap(RootConstants)`
+    //  - 4 small read-only storage CBVs (`rc0..rc3`, `array<u32>` + `Rdna2Cbv`) from the same
+    //    `RootConstants` block at `s4`, `s8`, `s12`, `s16` -> coalesced into 1 buffer (`+4u`, `+8u`, `+12u`)!
+    //  - 2 transitively dead read-only storage buffers (`dead_sb0`, `dead_sb1`) whose loads flow
+    //    only into dead locals that never reach `out_buf`!
+    // Total: 1 + 14 + 2 + 4 + 2 = 23 storage buffers -> compacts cleanly to 16 <= 16!
+    let mut wgsl = String::from("struct Rdna2Cbv { data: array<vec4<u32>, 2> }\n");
+    let mut bindings = Vec::new();
+
+    wgsl.push_str("@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;\n");
+    bindings.push(WgslBindingInfo {
+        group: 0,
+        binding: 0,
+        kind: "storage",
+        name: "out_buf".to_string(),
+        view_dimension: None,
+        storage_format: None,
+        min_binding_size_bytes: None,
+        highest_vec4_offset: None,
+        source: Some(WgslBindingSource::Table {
+            user_sgpr: 4,
+            table_byte_offset: 0,
+        }),
+        unresolved_reason: None,
+    });
+
+    for i in 0..14u32 {
+        let b = 1 + i;
+        let _ = writeln!(wgsl, "@group(0) @binding({b}) var<storage, read> sb{i}: array<u32>;");
+        let source = if i == 0 {
+            WgslBindingSource::ResourceHeap {
+                base_user_sgpr: 6,
+                stride: 0,
+                index_user_sgpr: 20,
+                index_shift: 5,
+            }
+        } else if i == 1 {
+            WgslBindingSource::CbvIndexedResourceHeap(CbvIndexedHeapSource {
+                cbv: CbvRefSource::RootConstants { user_sgpr: 22 },
+                byte_offset: 0,
+                shift: 5,
+                bit_offset: 0,
+                mask: u32::MAX,
+                stride: 0,
+                index_offset: None,
+            })
+        } else {
+            WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: (i + 1) * 32,
+            }
+        };
+        bindings.push(WgslBindingInfo {
+            group: 0,
+            binding: b,
+            kind: "read-only-storage",
+            name: format!("sb{i}"),
+            view_dimension: None,
+            storage_format: None,
+            min_binding_size_bytes: None,
+            highest_vec4_offset: None,
+            source: Some(source),
+            unresolved_reason: None,
+        });
+    }
+
+    // 2 alias duplicates of sb0 and sb1:
+    wgsl.push_str("@group(0) @binding(15) var<storage, read> dup_sb0: array<u32>;\n");
+    bindings.push(WgslBindingInfo {
+        group: 0,
+        binding: 15,
+        kind: "read-only-storage",
+        name: "dup_sb0".to_string(),
+        view_dimension: None,
+        storage_format: None,
+        min_binding_size_bytes: None,
+        highest_vec4_offset: None,
+        source: Some(WgslBindingSource::CbvIndexedResourceHeap(CbvIndexedHeapSource {
+            cbv: CbvRefSource::RootConstants { user_sgpr: 20 },
+            byte_offset: 0,
+            shift: 0,
+            bit_offset: 0,
+            mask: u32::MAX,
+            stride: 32,
+            index_offset: None,
+        })),
+        unresolved_reason: None,
+    });
+    wgsl.push_str("@group(0) @binding(16) var<storage, read> dup_sb1: array<u32>;\n");
+    bindings.push(WgslBindingInfo {
+        group: 0,
+        binding: 16,
+        kind: "read-only-storage",
+        name: "dup_sb1".to_string(),
+        view_dimension: None,
+        storage_format: None,
+        min_binding_size_bytes: None,
+        highest_vec4_offset: None,
+        source: Some(WgslBindingSource::ResourceHeap {
+            base_user_sgpr: 6,
+            stride: 32,
+            index_user_sgpr: 22,
+            index_shift: 0,
+        }),
+        unresolved_reason: None,
+    });
+
+    // 4 small read-only storage CBVs from the same `RootConstants` block at s4, s8, s12, s16:
+    wgsl.push_str("@group(0) @binding(17) var<storage, read> rc0: array<u32>;\n");
+    wgsl.push_str("@group(0) @binding(18) var<storage, read> rc1: Rdna2Cbv;\n");
+    wgsl.push_str("@group(0) @binding(19) var<storage, read> rc2: array<u32>;\n");
+    wgsl.push_str("@group(0) @binding(20) var<storage, read> rc3: Rdna2Cbv;\n");
+    for (idx, (b, sgpr)) in [(17u32, 4u32), (18, 8), (19, 12), (20, 16)].into_iter().enumerate() {
+        bindings.push(WgslBindingInfo {
+            group: 0,
+            binding: b,
+            kind: "read-only-storage",
+            name: format!("rc{idx}"),
+            view_dimension: None,
+            storage_format: None,
+            min_binding_size_bytes: None,
+            highest_vec4_offset: None,
+            source: Some(WgslBindingSource::RootConstants { user_sgpr: sgpr }),
+            unresolved_reason: None,
+        });
+    }
+
+    // 2 transitively dead read-only storage buffers:
+    for d in 0..2u32 {
+        let b = 21 + d;
+        let _ = writeln!(wgsl, "@group(0) @binding({b}) var<storage, read> dead_sb{d}: array<u32>;");
+        bindings.push(WgslBindingInfo {
+            group: 0,
+            binding: b,
+            kind: "read-only-storage",
+            name: format!("dead_sb{d}"),
+            view_dimension: None,
+            storage_format: None,
+            min_binding_size_bytes: None,
+            highest_vec4_offset: None,
+            source: Some(WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: 0x500 + d * 32,
+            }),
+            unresolved_reason: None,
+        });
+    }
+
+    wgsl.push_str(
+        "@compute @workgroup_size(1, 1, 1)\nfn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n\
+         var dead_v0: u32 = dead_sb0[gid.x];\n\
+         var dead_v1: u32 = dead_v0 + dead_sb1[0];\n\
+         dead_v1 = dead_v1 ^ 7u;\n\
+         var acc: u32 = dup_sb0[0] + dup_sb1[0] + rc0[0] + rc1.data[0].y + rc2[gid.x] + rc3.data[1].x;\n",
+    );
+    for i in 0..14u32 {
+        let _ = writeln!(wgsl, "  acc = acc + sb{i}[0];");
+    }
+    wgsl.push_str("  out_buf[0] = acc;\n}\n");
+
+    let mut module = naga::front::wgsl::parse_str(&wgsl).expect("parse compute wgsl");
+    let limits = StageBindingLimits::webgpu_d3d12();
+    let stats = compact_module_bindings(
+        &mut module,
+        &mut bindings,
+        false,
+        false,
+        &BTreeSet::new(),
+        limits,
+    );
+
+    let audit = StageBindingLimitAudit::audit_wgsl_bindings(&bindings, false, false, limits);
+    assert!(audit.within_limits(), "compute module must fit <= 16 SBs: {audit:?}");
+    assert_eq!(audit.counts.storage_buffers, 16);
+    assert!(stats.dead_bindings_pruned >= 2, "dead SBs must prune: {stats:?}");
+    assert!(stats.duplicate_bindings_folded >= 5, "2 aliases + 3 offset-coalesced: {stats:?}");
+    assert!(!bindings.iter().any(|b| b.name.starts_with("dead_sb")));
+    assert!(!bindings.iter().any(|b| b.name == "dup_sb0" || b.name == "dup_sb1"));
+    assert!(!bindings.iter().any(|b| b.name == "rc1" || b.name == "rc2" || b.name == "rc3"));
+
+    // Verify Naga validation + WGSL round-trip + sidecar 1:1 parity (Note: RootConstants on
+    // ReadOnlyStorage is tested for WGSL/Naga parity directly here; verify rc0 offset addition).
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    );
+    let info = validator.validate(&module).expect("compacted module must validate");
+    let emitted = naga::back::wgsl::write_string(
+        &module,
+        &info,
+        naga::back::wgsl::WriterFlags::empty(),
+    )
+    .expect("WGSL emit must succeed");
+    assert_naga_wgsl_valid(&emitted);
+    assert!(emitted.contains("+ 8u"), "rc2[gid.x] must shift by + 8u:\n{emitted}");
+    assert!(emitted.contains("16u"), "rc3.data[1].x (offset 12 + 4 = 16u) must appear:\n{emitted}");
+    let reparsed = naga::front::wgsl::parse_str(&emitted).expect("reparse");
+    let wgsl_slots: BTreeSet<(u32, u32)> = reparsed
+        .global_variables
+        .iter()
+        .filter_map(|(_, v)| v.binding.map(|rb| (rb.group, rb.binding)))
+        .collect();
+    let refl_slots: BTreeSet<(u32, u32)> = bindings.iter().map(|b| (b.group, b.binding)).collect();
+    assert_eq!(wgsl_slots, refl_slots);
+}
+
+#[test]
+fn compute_static_cb_buf_reverse_spills_to_uniform_when_storage_over_16_and_uniform_has_headroom() {
+    use crate::binding_pack::compact_module_bindings;
+    use std::fmt::Write as _;
+
+    // 4 uniform buffers (8 slots headroom) + 16 live UAV storage buffers + 2 static-only
+    // promoted `cb_buf0`/`cb_buf1` (`var<storage, read>: array<u32>` with `arrayLength` guards)
+    // = 18 storage buffers (> 16). Must reverse-spill both `cb_buf*` back to `var<uniform>`!
+    let mut wgsl = String::from("struct Rdna2Cbv { data: array<vec4<u32>, 2> }\n");
+    let mut bindings = Vec::new();
+    for i in 0..4u32 {
+        let _ = writeln!(wgsl, "@group(0) @binding({i}) var<uniform> cb{i}: Rdna2Cbv;");
+        bindings.push(WgslBindingInfo {
+            group: 0,
+            binding: i,
+            kind: "uniform",
+            name: format!("cb{i}"),
+            view_dimension: None,
+            storage_format: None,
+            min_binding_size_bytes: Some(32),
+            highest_vec4_offset: Some(1),
+            source: Some(WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: i * 32,
+            }),
+            unresolved_reason: None,
+        });
+    }
+    for i in 0..16u32 {
+        let b = 10 + i;
+        let _ = writeln!(wgsl, "@group(0) @binding({b}) var<storage, read_write> uav{i}: array<u32>;");
+        bindings.push(WgslBindingInfo {
+            group: 0,
+            binding: b,
+            kind: "storage",
+            name: format!("uav{i}"),
+            view_dimension: None,
+            storage_format: None,
+            min_binding_size_bytes: None,
+            highest_vec4_offset: None,
+            source: Some(WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: 0x200 + i * 32,
+            }),
+            unresolved_reason: None,
+        });
+    }
+    for i in 0..2u32 {
+        let b = 30 + i;
+        let _ = writeln!(wgsl, "@group(0) @binding({b}) var<storage, read> cb_buf{i}: array<u32>;");
+        bindings.push(WgslBindingInfo {
+            group: 0,
+            binding: b,
+            kind: "read-only-storage",
+            name: format!("cb_buf{i}"),
+            view_dimension: None,
+            storage_format: None,
+            min_binding_size_bytes: None,
+            highest_vec4_offset: None,
+            source: Some(WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: 0x600 + i * 32,
+            }),
+            unresolved_reason: None,
+        });
+    }
+    wgsl.push_str(
+        "@compute @workgroup_size(1, 1, 1)\nfn main() {\n  var acc: u32 = 0u;\n\
+         let l0 = arrayLength(&cb_buf0);\n\
+         let m0 = max(l0, 1u) - 1u;\n\
+         acc = acc + select(0u, cb_buf0[min(5u, m0)], 5u < l0);\n\
+         let l1 = arrayLength(&cb_buf1);\n\
+         let m1 = max(l1, 1u) - 1u;\n\
+         acc = acc + select(0u, cb_buf1[min(2u, m1)], 2u < l1);\n",
+    );
+    for i in 0..4u32 {
+        let _ = writeln!(wgsl, "  acc = acc + cb{i}.data[0].x;");
+    }
+    for i in 0..16u32 {
+        let _ = writeln!(wgsl, "  uav{i}[0] = acc;");
+    }
+    wgsl.push_str("}\n");
+
+    let mut module = naga::front::wgsl::parse_str(&wgsl).expect("parse wgsl");
+    let limits = StageBindingLimits::webgpu_d3d12();
+    let _ = compact_module_bindings(
+        &mut module,
+        &mut bindings,
+        false,
+        false,
+        &BTreeSet::new(),
+        limits,
+    );
+
+    let audit = StageBindingLimitAudit::audit_wgsl_bindings(&bindings, false, false, limits);
+    assert!(audit.within_limits(), "stage must fit 6 UB + 16 SB: {audit:?}");
+    assert_eq!(audit.counts.uniform_buffers, 6);
+    assert_eq!(audit.counts.storage_buffers, 16);
+    let b0 = bindings.iter().find(|b| b.name == "cb_buf0").expect("cb_buf0");
+    assert_eq!(b0.kind, "uniform");
+    assert_eq!(b0.min_binding_size_bytes, Some(32)); // word 5 -> vec4 idx 1 -> 2 vec4s = 32 B
+    assert_eq!(b0.highest_vec4_offset, Some(1));
+    let b1 = bindings.iter().find(|b| b.name == "cb_buf1").expect("cb_buf1");
+    assert_eq!(b1.kind, "uniform");
+    assert_eq!(b1.min_binding_size_bytes, Some(16)); // word 2 -> vec4 idx 0 -> 1 vec4 = 16 B
+    assert_eq!(b1.highest_vec4_offset, Some(0));
+    let _ = assert_module_wgsl_and_sidecar_parity(ShaderStage::Compute, &module, &bindings, false, None);
+}
+
+#[test]
+fn sampled_texture_overflow_reduced_via_same_source_dim_dedup_and_dead_texture_pruning() {
+    use crate::binding_pack::compact_module_bindings;
+    use std::fmt::Write as _;
+
+    // Part A: End-to-end RDNA2 Compute shader with 20 raw sampled textures (18 post-dedup > 16):
+    //  - 15 live Table `image_load` SRVs accumulated into `v4` and stored to a live UAV buffer
+    //  - 2 duplicate Table/RootDescriptor SGPR copies aliasing live textures
+    //  - 3 dead sampled textures (`image_sample_lz` with dead sampler + two dead `image_load`s)
+    //    whose loaded VGPRs never reach the live UAV store!
+    // Must compact cleanly to 15 <= 16 sampled textures and prune the dead sampler too.
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 20, 4)); // Table s4
+    words.push(enc_sop1(0x03, 21, 0x80));
+
+    // 15 distinct live textures at s4+0x00..0x1C0:
+    for i in 0..15i32 {
+        words.extend_from_slice(&enc_smem(0x03, 32, 10, 0x7D, i * 32, false, false));
+        words.extend_from_slice(&enc_mimg(0x00, 0x1, 1, 0, 8, 8, 0)); // image_load -> v8
+        words.push(enc_vop2(0x03, 4, 256 + 8, 4)); // v4 += v8
+    }
+
+    // 2 duplicate SGPR copies of slots 0 and 1:
+    for i in 0..2i32 {
+        words.extend_from_slice(&enc_smem(0x03, 40, 10, 0x7D, i * 32, false, false));
+        words.extend_from_slice(&enc_mimg(0x00, 0x1, 1, 0, 9, 10, 0));
+        words.push(enc_vop2(0x03, 4, 256 + 9, 4));
+    }
+
+    // 3 dead sampled textures whose results NEVER reach the live UAV store:
+    //  1) dead `image_sample_lz` + dead sampler at s4+0x200 / s4+0x280 -> v12 (never read)
+    words.extend_from_slice(&enc_smem(0x03, 48, 10, 0x7D, 0x200, false, false));
+    words.extend_from_slice(&enc_smem(0x02, 24, 10, 0x7D, 0x280, false, false)); // S# -> s[24:27]
+    words.extend_from_slice(&enc_mimg(0x27, 0xF, 1, 0, 12, 12, 6)); // image_sample_lz -> v[12..15]
+    //  2) dead `image_load` at s4+0x220 -> v16 (never read)
+    words.extend_from_slice(&enc_smem(0x03, 56, 10, 0x7D, 0x220, false, false));
+    words.extend_from_slice(&enc_mimg(0x00, 0x1, 1, 0, 16, 14, 0));
+    //  3) dead `image_load` at s4+0x240 -> v17 (never read)
+    words.extend_from_slice(&enc_smem(0x03, 64, 10, 0x7D, 0x240, false, false));
+    words.extend_from_slice(&enc_mimg(0x00, 0x1, 1, 0, 17, 16, 0));
+
+    // Store live `v4` to a live UAV buffer at s4+0x300:
+    words.extend_from_slice(&enc_smem(0x02, 72, 10, 0x7D, 0x300, false, false));
+    words.extend_from_slice(&enc_mubuf(0x1C, 0, true, false, 0, 4, 18, 0x7D));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_compute(&words);
+    assert_output_wgsl_and_sidecar_parity(&out);
+
+    let limits = StageBindingLimits::webgpu_d3d12();
+    let audit = StageBindingLimitAudit::audit_wgsl_bindings(&out.bindings, out.rt_arena, false, limits);
+    assert!(audit.within_limits(), "stage must fit <= 16 sampled textures: {audit:?}");
+    assert_eq!(audit.counts.sampled_textures, 15);
+    assert_eq!(audit.counts.samplers, 0, "dead sampler must also be pruned: {:?}", out.bindings);
+    assert!(out.binding_pack.dead_bindings_pruned >= 4);
+
+    // Part B: Direct Naga WGSL verifying:
+    //  - Same-source `ResourceHeap` <-> `CbvIndexedResourceHeap(RootConstants)` dedup for compatible
+    //    `texture_2d<f32>`
+    //  - Incompatible `texture_2d<u32>` sharing the same source is NOT merged with `texture_2d<f32>`
+    //  - Dead `textureDimensions` (`ImageQuery`), dead `textureSampleLevel` (`ImageSample`) + dead
+    //    sampler, and dead `textureLoad` (`ImageLoad`) are all pruned when over 16 sampled textures.
+    let mut wgsl = String::new();
+    let mut bindings = Vec::new();
+
+    for i in 0..15u32 {
+        let _ = writeln!(wgsl, "@group(0) @binding({i}) var srv{i}: texture_2d<f32>;");
+        let source = if i == 0 {
+            WgslBindingSource::ResourceHeap {
+                base_user_sgpr: 2,
+                index_user_sgpr: 8,
+                index_shift: 0,
+                stride: 32,
+            }
+        } else {
+            WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: i * 32,
+            }
+        };
+        bindings.push(WgslBindingInfo {
+            group: 0,
+            binding: i,
+            kind: "texture_2d",
+            name: format!("srv{i}"),
+            view_dimension: Some("2d"),
+            storage_format: None,
+            min_binding_size_bytes: None,
+            highest_vec4_offset: None,
+            source: Some(source),
+            unresolved_reason: None,
+        });
+    }
+    // Compatible alias of srv0 via CbvIndexedResourceHeap(RootConstants { user_sgpr: 8 }) -> deduped!
+    wgsl.push_str("@group(0) @binding(20) var srv0_alias: texture_2d<f32>;\n");
+    bindings.push(WgslBindingInfo {
+        group: 0,
+        binding: 20,
+        kind: "texture_2d",
+        name: "srv0_alias".to_string(),
+        view_dimension: Some("2d"),
+        storage_format: None,
+        min_binding_size_bytes: None,
+        highest_vec4_offset: None,
+        source: Some(WgslBindingSource::CbvIndexedResourceHeap(
+            CbvIndexedHeapSource {
+                cbv: CbvRefSource::RootConstants { user_sgpr: 8 },
+                byte_offset: 0,
+                bit_offset: 0,
+                mask: u32::MAX,
+                stride: 32,
+                shift: 0,
+                index_offset: None,
+            },
+        )),
+        unresolved_reason: None,
+    });
+    // Incompatible `texture_2d<u32>` with the SAME source as srv0 -> must NOT be merged!
+    wgsl.push_str("@group(0) @binding(21) var srv0_uint: texture_2d<u32>;\n");
+    bindings.push(WgslBindingInfo {
+        group: 0,
+        binding: 21,
+        kind: "texture_2d",
+        name: "srv0_uint".to_string(),
+        view_dimension: Some("2d"),
+        storage_format: None,
+        min_binding_size_bytes: None,
+        highest_vec4_offset: None,
+        source: Some(WgslBindingSource::ResourceHeap {
+            base_user_sgpr: 2,
+            index_user_sgpr: 8,
+            index_shift: 0,
+            stride: 32,
+        }),
+        unresolved_reason: None,
+    });
+    // 3 dead sampled textures + 1 dead sampler:
+    wgsl.push_str(
+        "@group(0) @binding(22) var dead_query_tex: texture_2d<f32>;\n\
+         @group(0) @binding(23) var dead_sample_tex: texture_2d<f32>;\n\
+         @group(0) @binding(24) var dead_samp: sampler;\n\
+         @group(0) @binding(25) var dead_load_tex: texture_2d<f32>;\n\
+         @group(0) @binding(26) var<storage, read_write> out_buf: array<u32>;\n",
+    );
+    for (binding, name, kind, dim, off) in [
+        (22u32, "dead_query_tex", "texture_2d", Some("2d"), 0x200u32),
+        (23, "dead_sample_tex", "texture_2d", Some("2d"), 0x220),
+        (24, "dead_samp", "sampler", None, 0x240),
+        (25, "dead_load_tex", "texture_2d", Some("2d"), 0x260),
+        (26, "out_buf", "storage", None, 0x280),
+    ] {
+        bindings.push(WgslBindingInfo {
+            group: 0,
+            binding,
+            kind,
+            name: name.to_string(),
+            view_dimension: dim,
+            storage_format: None,
+            min_binding_size_bytes: None,
+            highest_vec4_offset: None,
+            source: Some(WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: off,
+            }),
+            unresolved_reason: None,
+        });
+    }
+
+    wgsl.push_str(
+        "@compute @workgroup_size(1, 1, 1)\nfn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n\
+         let p = vec2<i32>(i32(gid.x), i32(gid.y));\n\
+         var dead_q = textureDimensions(dead_query_tex);\n\
+         var dead_s = textureSampleLevel(dead_sample_tex, dead_samp, vec2<f32>(0.5, 0.5), 0.0);\n\
+         var dead_l = textureLoad(dead_load_tex, p, 0);\n\
+         var acc = textureLoad(srv0_alias, p, 0).x;\n",
+    );
+    for i in 0..15u32 {
+        let _ = writeln!(wgsl, "  acc = acc + textureLoad(srv{i}, p, 0).x;");
+    }
+    wgsl.push_str(
+        "  let u = textureLoad(srv0_uint, p, 0).x;\n\
+         out_buf[0] = bitcast<u32>(acc) ^ u;\n\
+         }\n",
+    );
+
+    let mut module = naga::front::wgsl::parse_str(&wgsl).expect("parse wgsl");
+    let report = compact_module_bindings(
+        &mut module,
+        &mut bindings,
+        false,
+        false,
+        &BTreeSet::new(),
+        limits,
+    );
+    let audit_b = StageBindingLimitAudit::audit_wgsl_bindings(&bindings, false, false, limits);
+    assert!(audit_b.within_limits(), "Part B must fit <= 16 sampled textures: {audit_b:?}");
+    assert_eq!(audit_b.counts.sampled_textures, 16); // 15 f32 + 1 u32
+    assert_eq!(audit_b.counts.samplers, 0);
+    assert!(report.duplicate_bindings_folded >= 1);
+    assert!(report.dead_bindings_pruned >= 4);
+    assert!(bindings.iter().any(|b| b.name == "srv0_uint"), "distinct ImageClass must stay separate");
+    assert!(!bindings.iter().any(|b| b.name == "srv0_alias"));
+    assert!(!bindings.iter().any(|b| b.name.starts_with("dead_")));
+    let _ = assert_module_wgsl_and_sidecar_parity(ShaderStage::Compute, &module, &bindings, false, None);
+}
+
+#[test]
+fn readonly_storage_texture_folds_into_existing_sampled_texture_at_16_sampled_ceiling() {
+    use crate::binding_pack::compact_module_bindings;
+    use std::fmt::Write as _;
+
+    // 16 live sampled textures (ZERO sampled headroom!) + 8 writable storage textures + 1
+    // read-only storage texture (`textureLoad`) aliasing sampled texture #0 = 9 storage textures (> 8).
+    // Phase 1 of `demote_readonly_storage_textures` folds the 9th storage texture directly into
+    // sampled texture #0 (0 extra sampled slots!) -> 8 ST + 16 sampled textures!
+    let mut wgsl = String::new();
+    let mut bindings = Vec::new();
+
+    for i in 0..16u32 {
+        let _ = writeln!(wgsl, "@group(0) @binding({i}) var srv{i}: texture_2d<f32>;");
+        bindings.push(WgslBindingInfo {
+            group: 0,
+            binding: i,
+            kind: "texture_2d",
+            name: format!("srv{i}"),
+            view_dimension: Some("2d"),
+            storage_format: None,
+            min_binding_size_bytes: None,
+            highest_vec4_offset: None,
+            source: Some(WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: i * 32,
+            }),
+            unresolved_reason: None,
+        });
+    }
+    for i in 0..8u32 {
+        let b = 20 + i;
+        let _ = writeln!(
+            wgsl,
+            "@group(0) @binding({b}) var uav{i}: texture_storage_2d<rgba8unorm, write>;"
+        );
+        bindings.push(WgslBindingInfo {
+            group: 0,
+            binding: b,
+            kind: "storage-texture",
+            name: format!("uav{i}"),
+            view_dimension: Some("2d"),
+            storage_format: Some(WGPU_STORAGE_FORMAT_RGBA8_UNORM),
+            min_binding_size_bytes: None,
+            highest_vec4_offset: None,
+            source: Some(WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: 0x300 + i * 32,
+            }),
+            unresolved_reason: None,
+        });
+    }
+    // 9th storage texture (read-only) with the EXACT same canonical source as `srv0`:
+    wgsl.push_str("@group(0) @binding(30) var ro_stex: texture_storage_2d<rgba8unorm, read>;\n");
+    bindings.push(WgslBindingInfo {
+        group: 0,
+        binding: 30,
+        kind: "storage-texture",
+        name: "ro_stex".to_string(),
+        view_dimension: Some("2d"),
+        storage_format: Some(WGPU_STORAGE_FORMAT_RGBA8_UNORM),
+        min_binding_size_bytes: None,
+        highest_vec4_offset: None,
+        source: Some(WgslBindingSource::RootDescriptor {
+            user_sgpr: 4,
+            table_byte_offset: None,
+        }),
+        unresolved_reason: None,
+    });
+
+    wgsl.push_str(
+        "@compute @workgroup_size(1, 1, 1)\nfn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n\
+         let p = vec2<i32>(i32(gid.x), i32(gid.y));\n\
+         var c = textureLoad(ro_stex, p);\n",
+    );
+    for i in 0..16u32 {
+        let _ = writeln!(wgsl, "  c = c + textureLoad(srv{i}, p, 0);");
+    }
+    for i in 0..8u32 {
+        let _ = writeln!(wgsl, "  textureStore(uav{i}, p, c);");
+    }
+    wgsl.push_str("}\n");
+
+    let mut module = naga::front::wgsl::parse_str(&wgsl).expect("parse wgsl");
+    let limits = StageBindingLimits::webgpu_d3d12();
+    let _ = compact_module_bindings(
+        &mut module,
+        &mut bindings,
+        false,
+        false,
+        &BTreeSet::new(),
+        limits,
+    );
+
+    let audit = StageBindingLimitAudit::audit_wgsl_bindings(&bindings, false, false, limits);
+    assert!(audit.within_limits(), "stage must fit 8 ST + 16 sampled textures: {audit:?}");
+    assert_eq!(audit.counts.storage_textures, 8);
+    assert_eq!(audit.counts.sampled_textures, 16);
+    assert!(!bindings.iter().any(|b| b.name == "ro_stex"));
+    let _ = assert_module_wgsl_and_sidecar_parity(ShaderStage::Compute, &module, &bindings, false, None);
 }
