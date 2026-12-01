@@ -1,0 +1,97 @@
+Local patch to Dawn (BSD-3-Clause, https://dawn.googlesource.com/dawn) at the pinned commit
+7435fd87c506828e9b119c0052bfa19a8ba589c5; applied by third_party/dawn/patched_dawn.cmake after 0001.
+Could be upstreamed as is.
+
+dawn::native: reuse the indirect dispatch validation bind group
+
+After 0001 every DispatchWorkgroupsIndirect still created a new validation bind group
+(TransformIndirectDispatchBuffer -> utils::MakeBindGroup -> D3D12 BindGroup::Create). The group is
+made only of the indirect buffer and its aligned binding offset/size, the (now shared) params
+buffer and the scratch buffer with its size, all of which are in the new cache key; a cached group
+holds references to its buffers, so the pointers in the key stay valid. The validation dispatch and
+its inputs are unchanged, so validation behaviour is identical. The cache lives in the
+InternalPipelineStore and is cleared at 4096 entries.
+
+diff --git a/src/dawn/native/ComputePassEncoder.cpp b/src/dawn/native/ComputePassEncoder.cpp
+index e7ae9f6..7fe9ba8 100644
+--- a/src/dawn/native/ComputePassEncoder.cpp
++++ b/src/dawn/native/ComputePassEncoder.cpp
+@@ -411,15 +411,29 @@ ComputePassEncoder::TransformIndirectDispatchBuffer(Ref<BufferBase> indirectBuff
+ 
+     Ref<BindGroupBase> validationBindGroup;
+     DAWN_ASSERT(indirectBuffer->GetInternalUsage() & kInternalStorageBuffer);
+-    DAWN_TRY_ASSIGN(validationBindGroup,
+-                    utils::MakeBindGroup(device, layout,
+-                                         {
+-                                             {0, uniformBuffer},
+-                                             {1, indirectBuffer, clientIndirectBindingOffset,
+-                                              clientIndirectBindingSize},
+-                                             {2, validatedIndirectBuffer, 0, scratchBufferSize},
+-                                         },
+-                                         UsageValidationMode::Internal));
++    // Every input of the bind group is in the key (the layout comes from the one cached
++    // pipeline); a cached group holds references to its buffers, so a key's pointers stay valid.
++    const InternalPipelineStore::DispatchIndirectBindGroupKey bgKey = {
++        indirectBuffer.Get(), clientIndirectBindingOffset, clientIndirectBindingSize,
++        uniformBuffer.Get(), validatedIndirectBuffer.Get(), scratchBufferSize};
++    auto& bgCache = store->dispatchIndirectValidationBindGroups;
++    if (auto bgIt = bgCache.find(bgKey); bgIt != bgCache.end()) {
++        validationBindGroup = bgIt->second;
++    } else {
++        DAWN_TRY_ASSIGN(validationBindGroup,
++                        utils::MakeBindGroup(device, layout,
++                                             {
++                                                 {0, uniformBuffer},
++                                                 {1, indirectBuffer, clientIndirectBindingOffset,
++                                                  clientIndirectBindingSize},
++                                                 {2, validatedIndirectBuffer, 0, scratchBufferSize},
++                                             },
++                                             UsageValidationMode::Internal));
++        if (bgCache.size() >= 4096) {
++            bgCache.clear();
++        }
++        bgCache.emplace(bgKey, validationBindGroup);
++    }
+ 
+     // Issue commands to validate the indirect buffer.
+     APISetPipeline(validationPipeline.Get());
+diff --git a/src/dawn/native/InternalPipelineStore.cpp b/src/dawn/native/InternalPipelineStore.cpp
+index 99c29da..932f596 100644
+--- a/src/dawn/native/InternalPipelineStore.cpp
++++ b/src/dawn/native/InternalPipelineStore.cpp
+@@ -27,6 +27,8 @@
+ 
+ #include "src/dawn/native/InternalPipelineStore.h"
+ 
++#include "src/dawn/native/BindGroup.h"
++
+ #include "src/dawn/native/ComputePipeline.h"
+ #include "src/dawn/native/Device.h"
+ #include "src/dawn/native/RenderPipeline.h"
+diff --git a/src/dawn/native/InternalPipelineStore.h b/src/dawn/native/InternalPipelineStore.h
+index a03ef3d..9e30f9d 100644
+--- a/src/dawn/native/InternalPipelineStore.h
++++ b/src/dawn/native/InternalPipelineStore.h
+@@ -30,6 +30,7 @@
+ 
+ #include <array>
+ #include <cstdint>
++#include <tuple>
+ #include <utility>
+ 
+ #include "absl/container/flat_hash_map.h"
+@@ -85,6 +86,14 @@ struct InternalPipelineStore {
+     // parameters shares one buffer instead of creating (and staging) a new one per call.
+     absl::flat_hash_map<std::array<uint32_t, 6>, Ref<BufferBase>> dispatchIndirectValidationParams;
+ 
++    // Bind groups of the indirect dispatch validation, keyed by everything they are made of
++    // (indirect buffer, its aligned binding offset and size, params buffer, scratch buffer and
++    // size): the same indirect slot dispatched again reuses its group instead of creating one.
++    using DispatchIndirectBindGroupKey =
++        std::tuple<BufferBase*, uint64_t, uint64_t, BufferBase*, BufferBase*, uint64_t>;
++    absl::flat_hash_map<DispatchIndirectBindGroupKey, Ref<BindGroupBase>>
++        dispatchIndirectValidationBindGroups;
++
+     // This is only for the metal backend.
+     // The object is a MultiDrawConverterPipeline that contains the pipeline and argument encoder
+     // for the metal backend's multi-draw converter compute pass.

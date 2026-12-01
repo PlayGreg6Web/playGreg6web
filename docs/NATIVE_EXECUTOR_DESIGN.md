@@ -47,7 +47,15 @@ Local Dawn patches (opt-in): `third_party/dawn/*.patch` are applied to that comm
 minutes on many cores, much longer on CI's 4). Without it the unpatched official prebuilt release is
 fetched, which is what CI and every default build use. Current patch: indirect-dispatch validation
 reuses its params buffer (one buffer per distinct params value instead of two placed resources per
-dispatch).
+dispatch). Patch 0003 also reuses the validation bind group Dawn still created per indirect dispatch (cached per
+indirect buffer slot; microbench `tests/bench_dawn_pass_cost.cpp`: 4.9 -> 3.1 us per DispatchWorkgroupsIndirect).
+
+Windows SDK 10.0.26100 without a system-wide install (opt-in): `python tools/fetch_winsdk_nuget.py H:/winsdk-26100`
+downloads the `Microsoft.Windows.SDK.CPP` / `.x64` NuGet packages (pinned by SHA-256, ~2.5 GB) and extracts them
+there; configuring with `-DPLAYGTA6_WINSDK_DIR=H:/winsdk-26100/sdk` (or the same environment variable, e.g. via
+`PLAYGTA6_CMAKE_ARGS`) puts those headers and libraries first on the include/library paths of the Dawn
+sub-build only. Unset, nothing changes. `PLAYGTA6_DAWN_CACHE_DIR` (variable or environment) moves the Dawn cache, `PLAYGTA6_DAWN_JOBS=N` caps the Dawn compile
+parallelism (Dawn compiles with `/MP`; on a many-core host with little memory the unlimited default can fail with C1060).
 
 ## Build
 
