@@ -535,14 +535,35 @@ fn main() -> ExitCode {
     // naga panics are caught and counted; keep their default stderr noise out of the report.
     panic::set_hook(Box::new(|_| {}));
     std::thread::scope(|scope| {
+        let (
+            pack,
+            next,
+            failures,
+            failed,
+            details,
+            detail_out,
+            tint,
+            tint_stats,
+            tint_rows,
+            tmp_name,
+        ) = (
+            &pack,
+            &next,
+            &failures,
+            &failed,
+            &details,
+            &detail_out,
+            &tint,
+            &tint_stats,
+            &tint_rows,
+            &tmp_name,
+        );
         for tag in &tags {
-            let (tint, tint_stats, tint_rows, tmp_name) =
-                (&tint, &tint_stats, &tint_rows, &tmp_name);
             // naga's parser recurses on expression depth; give workers room.
             std::thread::Builder::new()
                 .stack_size(64 << 20)
-                .spawn_scoped(scope, || {
-                    let Ok(mut file) = File::open(&pack) else {
+                .spawn_scoped(scope, move || {
+                    let Ok(mut file) = File::open(pack) else {
                         return;
                     };
                     let tint_in = tmp_name(tag, "wgsl");
