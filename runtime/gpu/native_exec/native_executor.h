@@ -431,6 +431,9 @@ struct ExecutorStats {
     std::string last_packet_error;
     uint64_t shader_modules = 0;
     uint64_t shader_pack_hits = 0;
+    uint64_t shader_modules_evicted = 0;    // pack modules released by the live-module LRU (count and WGSL-byte budget)
+    uint64_t shader_modules_live = 0;       // live pack modules after the last eviction pass
+    uint64_t shader_live_wgsl_bytes = 0;    // their WGSL bytes (Tint keeps ~65x that)
     uint64_t shader_code_rereads = 0;  // WGSL texts re-read from the pack after being dropped (rescan of a dropped shader)
     uint64_t shader_pack_misses = 0;  // a hash-only shader the pack does not hold (compiled as text: invalid)
     uint64_t shader_binding_shifted = 0;  // pack shaders requested with renumbered @group(0) bindings (legacy fragments)

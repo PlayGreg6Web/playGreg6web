@@ -4347,6 +4347,33 @@ void test_shader_module_lru() {
     CHECK(!lru.erase(4));
     lru.clear();
     CHECK(lru.empty() && lru.size() == 0 && !lru.contains(5));
+    CHECK(lru.total_weight() == 0);
+
+    // Weights (the WGSL bytes of a live module): a byte budget evicts the oldest entries even below the count cap.
+    lru.touch(1, 100);
+    lru.touch(2, 300);
+    lru.touch(3, 50);
+    lru.touch(4, 200);  // order (MRU -> LRU): 4, 3, 2, 1
+    CHECK(lru.total_weight() == 650);
+    lru.touch(1);  // weight 0 keeps the recorded one; order: 1, 4, 3, 2
+    CHECK(lru.total_weight() == 650);
+    lru.touch(2, 400);  // a nonzero weight replaces it; order: 2, 1, 4, 3
+    CHECK(lru.total_weight() == 750);
+    evicted.clear();
+    n = lru.evict_oldest(
+        32, [](uint32_t id) { return id != 4; }, [&](uint32_t id) { evicted.push_back(id); }, 600);
+    // 3 (oldest, 50) goes, 4 is pinned and skipped, 1 (100) goes: 750 -> 600.
+    CHECK(n == 2 && evicted.size() == 2 && evicted[0] == 3 && evicted[1] == 1);
+    CHECK(lru.total_weight() == 600 && lru.contains(2) && lru.contains(4));
+    // The most recently used entry is never evicted by weight alone, even when it is over the budget by itself.
+    lru.clear();
+    lru.touch(7, 1000);
+    CHECK(lru.evict_oldest(32, [](uint32_t) { return true; }, [](uint32_t) {}, 10) == 0 && lru.contains(7));
+    lru.touch(8, 5);
+    evicted.clear();
+    n = lru.evict_oldest(32, [](uint32_t) { return true; }, [&](uint32_t id) { evicted.push_back(id); }, 10);
+    CHECK(n == 1 && evicted[0] == 7 && lru.total_weight() == 5 && lru.size() == 1);
+    CHECK(lru.erase(8) && lru.total_weight() == 0);
 }
 
 void test_alias_scratch_urgent_trim() {

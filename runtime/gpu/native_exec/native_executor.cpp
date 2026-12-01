@@ -1326,6 +1326,16 @@ struct NativeExecutor::Impl {
     std::atomic<uint64_t> shader_jobs_inflight{0};
     bool deferred_has_pending_shaders = false;
     uint64_t shader_evictions_since_collect = 0;
+    uint64_t shader_evicted_wgsl_since_collect = 0;
+    static constexpr uint64_t kShaderCollectWgslBytes = uint64_t{1} << 20;
+    // Byte budget of the live pack-backed modules, as their WGSL size (Tint keeps ~65x that per module, so the
+    // default 8 MiB is ~0.5 GiB of host heap; 32 multi-MB shaders were GiBs, #2419). PG6_SHADER_LRU_WGSL_MIB=0:
+    // the count cap only.
+    uint64_t shader_lru_max_wgsl_bytes = [] {
+        uint64_t mib = 8;
+        if (const char* v = std::getenv("PG6_SHADER_LRU_WGSL_MIB")) mib = std::strtoull(v, nullptr, 10);
+        return mib << 20;
+    }();
     uint64_t shader_modules_evicted_count = 0;
     // Uncaptured device errors raised on a shader worker thread: drained into the stats by the queue thread.
     std::mutex worker_error_mu;
@@ -6816,12 +6826,14 @@ struct NativeExecutor::Impl {
         if (e.id == 0 || !is_evictable_pack_shader(e)) return;
         auto it = shaders.find(e.id);
         if (it == shaders.end() || it->second.get() != &e) return;
-        shader_module_lru.touch(e.id);
+        shader_module_lru.touch(e.id, e.worker_code_bytes);
     }
 
     void evict_cold_shader_modules() {
         drain_completed_worker_shaders();
-        if (shader_module_lru.size() <= kMaxLivePackShaderModules) return;
+        if (shader_module_lru.size() <= kMaxLivePackShaderModules &&
+            (shader_lru_max_wgsl_bytes == 0 || shader_module_lru.total_weight() <= shader_lru_max_wgsl_bytes))
+            return;
         shader_lru_pinned_scratch.clear();
         for (const auto& [pid, d] : deferred_render) {
             if (d.a && d.a->id != 0) shader_lru_pinned_scratch.insert(d.a->id);
@@ -6850,18 +6862,24 @@ struct NativeExecutor::Impl {
                 }
             }
             e.module = nullptr;
+            shader_evicted_wgsl_since_collect += e.worker_code_bytes;
             e.pending = true;
             e.queued = false;
             e.accounted = false;
             e.worker_scans = 0;
             e.ready.store(false, std::memory_order_release);
             ++shader_modules_evicted_count;
+            ++stats.shader_modules_evicted;
         };
-        const size_t evicted = shader_module_lru.evict_oldest(kMaxLivePackShaderModules, can_evict, on_evict);
+        const size_t evicted = shader_module_lru.evict_oldest(kMaxLivePackShaderModules, can_evict, on_evict, shader_lru_max_wgsl_bytes);
+        stats.shader_modules_live = shader_module_lru.size();
+        stats.shader_live_wgsl_bytes = shader_module_lru.total_weight();
         if (evicted > 0) {
             shader_evictions_since_collect += evicted;
-            if (shader_evictions_since_collect >= 4) {
+            // A few big modules free as much as many small ones: collect on their bytes too.
+            if (shader_evictions_since_collect >= 4 || shader_evicted_wgsl_since_collect >= kShaderCollectWgslBytes) {
                 shader_evictions_since_collect = 0;
+                shader_evicted_wgsl_since_collect = 0;
                 playgta6::os::host_alloc_collect(true);
             }
         }
@@ -16295,6 +16313,9 @@ std::string NativeExecutor::stats_json() const {
     num("shader_pack_hits", st.shader_pack_hits);
     num("shader_pack_misses", st.shader_pack_misses);
     num("shader_binding_shifted", st.shader_binding_shifted);
+    num("shader_modules_evicted", st.shader_modules_evicted);
+    num("shader_modules_live", st.shader_modules_live);
+    num("shader_live_wgsl_bytes", st.shader_live_wgsl_bytes);
     num("shader_code_rereads", st.shader_code_rereads);
     num("shader_materialized", st.shader_materialized);
     num("shader_materialize_ms", st.shader_materialize_ns / 1000000ull);

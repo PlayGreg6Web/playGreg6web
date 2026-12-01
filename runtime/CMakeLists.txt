@@ -961,6 +961,15 @@ else()
             target_link_libraries(bench_tint_module_memory PRIVATE psapi)
         endif()
 
+        # Host heap cost per shader module / pipeline through raw Dawn on a shader pack's compute WGSL (#2419).
+        # Built on request only (`--target bench_dawn_pipeline_mem`); mimalloc is the allocator, as in the boot.
+        add_executable(bench_dawn_pipeline_mem EXCLUDE_FROM_ALL ../tests/bench_dawn_pipeline_mem.cpp)
+        target_include_directories(bench_dawn_pipeline_mem PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+        target_link_libraries(bench_dawn_pipeline_mem PRIVATE dawn::webgpu_dawn playgta6_core)
+        if(TARGET playgta6_host_alloc)
+            target_link_libraries(bench_dawn_pipeline_mem PRIVATE playgta6_host_alloc)
+        endif()
+
         # Standalone cross-GPU Dawn WGSL compute GFX10 detiler (unit checks + GPU pixel readback).
         add_executable(test_native_gpu_detiler ../tests/test_native_gpu_detiler.cpp)
         target_link_libraries(test_native_gpu_detiler PRIVATE playgta6_native_exec playgta6_core)
