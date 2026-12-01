@@ -116,6 +116,8 @@ void test_counters() {
     CHECK(c.hit(kBase + 0x2001) == -1);  // inside the range, not an entry
     CHECK(c.hit(kBase + 0x1000) == -1);  // below
     CHECK(c.hit(kBase + 0x4000) == -1);  // above
+    CHECK(c.has_target(kBase + 0x3000) && !c.has_target(kBase + 0x2001) && !c.has_target(kBase + 0x1000) &&
+          !c.has_target(kBase + 0x4000));
     CHECK(c.calls(static_cast<size_t>(c.find("BinkDoFrame"))) == 0);
     CHECK(c.find("BinkNextFrame") == -1);
 

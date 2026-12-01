@@ -364,6 +364,10 @@ bool event_trace_enabled(Handle handle) {
     return event_traced(handle);
 }
 
+bool event_trace_any() {
+    return event_trace_config().enabled;
+}
+
 void event_trace_note(const char* op, Handle handle, const char* detail) {
     if (event_traced(handle)) {
         event_trace_line(op, handle, detail != nullptr ? detail : "");

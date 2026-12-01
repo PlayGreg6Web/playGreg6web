@@ -394,6 +394,10 @@ struct BootState {
 
     bool active = false;                 // a boot's process exists (run_boot ran, reset_boot not yet)
     std::atomic<bool> running{false};    // guest code of the boot may run
+    // No consumer needs the per-call work of the dispatch observer (see observer_is_lean): a lifted
+    // target (not a probe address) only has its dispatch counted and the stop bounds checked. Set
+    // by install_hooks.
+    std::atomic<bool> lean_observer{false};
     std::atomic<uint64_t> generation{1}; // bumped on every reset_boot()
     VirtualMemoryArena* arena = nullptr;
 
@@ -1669,6 +1673,43 @@ void bink_first_call(BootState& b, size_t index) {
     }
 }
 
+// The stop request and the dispatch / wall-time bounds, which only stop the boot's own thread.
+void check_dispatch_limits(BootState& b, GuestState* state, uint64_t target) {
+    if (!t_running_boot) {
+        return;  // bounds can only stop the boot's own thread
+    }
+    ThreadLocalObserver& obs = t_observer;
+    if (g_stop_requested.load(std::memory_order_relaxed)) {
+        obs.flush_dispatches();
+        if (const char* kind = g_stop_fault_kind.load(std::memory_order_acquire)) {
+            stop_on_host_failure(state, kind, target);
+        }
+        stop_on_limit(state, "stop_requested", target);
+    }
+    if (b.max_dispatches != 0) {
+        const uint64_t total =
+            obs.dispatch_target->dispatches.load(std::memory_order_relaxed) + obs.dispatch_pending;
+        if (total > b.max_dispatches) {
+            obs.flush_dispatches();
+            stop_on_limit(state, "dispatch_limit", target);
+        }
+    }
+    if (b.max_wall_ms != 0 && (t_dispatch_count & kWallCheckMask) == 0 && elapsed_ms() > b.max_wall_ms) {
+        obs.flush_dispatches();
+        stop_on_limit(state, "wall_time_limit", target);
+    }
+}
+
+// True when nothing reads what the observer records for every dispatch of a lifted target: no
+// fault record (entry ring), no indirect-target recording, no wall-time bound (its check counts
+// ring entries) and no event trace (its caller hook reads the latest ring slot). Such a dispatch
+// is then only counted and checked against the stop bounds, unless its target is a Bink export or
+// an audio-stack probe address (the probes watch a few addresses, not every call). Dispatches to
+// synthetic addresses (imports, host callables) always take the full path.
+bool observer_is_lean(const BootState& b) {
+    return !b.fault_record && !b.indirect_log && b.max_wall_ms == 0 && !os::win32::event_trace_any();
+}
+
 void boot_dispatch_observer(GuestState* state, uint64_t target) {
     BootState& b = boot();
     if (!b.running.load(std::memory_order_relaxed)) {
@@ -1686,6 +1727,11 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
         obs.flush_dispatches();
     }
     const bool synthetic = is_synthetic_address(target);
+    if (b.lean_observer.load(std::memory_order_relaxed) && !synthetic && !b.bink.has_target(target) &&
+        !b.audio_probes.may_hit(target) && !(b.guest_probes.active() && b.guest_probes.find(target) >= 0)) [[likely]] {
+        check_dispatch_limits(b, state, target);
+        return;
+    }
     if (b.bink.active()) {
         bool first = false;
         const long bink_index = b.bink.hit(target, &first);
@@ -1887,28 +1933,7 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
             }
         }
     }
-    if (!t_running_boot) {
-        return;  // bounds can only stop the boot's own thread
-    }
-    if (g_stop_requested.load(std::memory_order_relaxed)) {
-        obs.flush_dispatches();
-        if (const char* kind = g_stop_fault_kind.load(std::memory_order_acquire)) {
-            stop_on_host_failure(state, kind, target);
-        }
-        stop_on_limit(state, "stop_requested", target);
-    }
-    if (b.max_dispatches != 0) {
-        const uint64_t total =
-            obs.dispatch_target->dispatches.load(std::memory_order_relaxed) + obs.dispatch_pending;
-        if (total > b.max_dispatches) {
-            obs.flush_dispatches();
-            stop_on_limit(state, "dispatch_limit", target);
-        }
-    }
-    if (b.max_wall_ms != 0 && (dispatch_count & kWallCheckMask) == 0 && elapsed_ms() > b.max_wall_ms) {
-        obs.flush_dispatches();
-        stop_on_limit(state, "wall_time_limit", target);
-    }
+    check_dispatch_limits(b, state, target);
 }
 
 // --watch-guest-va: one line per runtime-side operation touching a watched range. Runs under the
@@ -2169,6 +2194,7 @@ void install_hooks() {
     BootState& b = boot();
     os::win32::set_event_trace_caller(&boot_current_guest_caller);
     b.previous_fault_handler = set_fault_handler(&boot_fault_handler);
+    b.lean_observer.store(observer_is_lean(b), std::memory_order_relaxed);
     b.previous_observer = set_dispatch_observer(&boot_dispatch_observer);
     b.previous_exit_hook = pg6_crt_set_exit_hook(&boot_exit_hook);
     os::win32::set_process_exit_handler(&boot_terminate_process_handler, nullptr);
@@ -2184,6 +2210,7 @@ void remove_hooks() {
     }
     set_fault_handler(b.previous_fault_handler);
     set_dispatch_observer(b.previous_observer);
+    b.lean_observer.store(false, std::memory_order_relaxed);
     pg6_crt_set_exit_hook(b.previous_exit_hook);
     os::win32::set_process_exit_handler(nullptr, nullptr);
     os::win32::set_relaunch_prepare_hook(nullptr, nullptr);
@@ -4605,6 +4632,10 @@ void mark_first_present() {
 
 std::string last_summary() {
     return boot().last_summary;
+}
+
+bool dispatch_observer_lean() {
+    return boot().lean_observer.load(std::memory_order_relaxed);
 }
 
 PresentStatus present_status() {

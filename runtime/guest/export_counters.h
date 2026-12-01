@@ -6,6 +6,7 @@
 // a target address to one of the DLL's real exported entry points and counts it. The hit path is
 // a range check plus a binary search over a handful of addresses, no locks.
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -33,6 +34,15 @@ public:
     void configure(std::string module, std::vector<PeExport> exports);
     void clear();
     bool active() const { return count_ != 0; }
+    // `target` is the address of a counted export (what `hit` would count), without counting it.
+    bool has_target(uint64_t target) const noexcept {
+        if (count_ == 0 || target < min_ || target > max_) {
+            return false;
+        }
+        const auto it = std::lower_bound(entries_.begin(), entries_.end(), target,
+                                         [](const PeExport& e, uint64_t t) { return e.address < t; });
+        return it != entries_.end() && it->address == target;
+    }
 
     // Counts a call to `target`. Returns the export's index on a hit, -1 otherwise.
     // `first` is set when this was the export's first call.
