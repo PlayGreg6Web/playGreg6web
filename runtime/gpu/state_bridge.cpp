@@ -116,7 +116,8 @@ uint64_t hash_shader_binding(uint64_t seed, const d3d::ShaderBinding& b) noexcep
     h = hash_combine64(h, (static_cast<uint64_t>(b.register_class) << 32) | b.shader_register);
     h = hash_combine64(h, (uint64_t{b.register_space} << 32) | (b.root_constants ? 1u : 0u) |
                               (b.inline_sampler ? 2u : 0u) | (static_cast<uint64_t>(b.heap) << 8) |
-                              (static_cast<uint64_t>(b.heap_index_source) << 16));
+                              (static_cast<uint64_t>(b.heap_index_source) << 16) |
+                              (static_cast<uint64_t>(b.unresolved_reason) << 24));
     h = hash_combine64(h, (uint64_t{b.heap_index_parameter} << 32) | b.heap_index_dword);
     h = hash_combine64(h, (uint64_t{b.heap_shift} << 32) | b.cb_table_slot);
     h = hash_combine64(h, (uint64_t{b.cb_byte_offset} << 32) | b.cb_bit_offset);
@@ -5011,6 +5012,8 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
     graphics_pso_ = nullptr;
     compute_pso_ = nullptr;
     mesh_pso_ = nullptr;
+    last_unresolved_detail_ = nullptr;
+    last_unresolved_reason_mask_ = 0;
     vertex_buffers_ = {};
     pass_vertex_buffers_ = {};
     active_vertex_slots_ = 0;
@@ -7165,6 +7168,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
     drain_invalidations_locked();
     bound->resize(layout->groups.size());
     bool null_unresolved = false, null_empty = false;  // fallback path accounting, see BridgeStats
+    uint32_t null_unresolved_reason_mask = 0;
     for (size_t g = 0; g < layout->groups.size(); ++g) {
         const StateBridgeDevice::GroupLayoutRecord& group = *layout->groups[g];
         if (group.runtime_owned) {
@@ -7352,6 +7356,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
             (plans[g].unresolved_count() != 0 ? null_unresolved : null_empty) = true;
             if (plans[g].unresolved_count() != 0) {
                 last_unresolved_detail_ = &plans[g].unresolved_detail();
+                null_unresolved_reason_mask |= plans[g].unresolved_reason_mask();
             }
         }
         BoundGroup& b = (*bound)[g];
@@ -7396,6 +7401,9 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
         }
         // Drain any re-entrant invalidation that arrived while building this group.
         drain_invalidations_locked();
+    }
+    if (null_unresolved) {
+        last_unresolved_reason_mask_ = null_unresolved_reason_mask;
     }
     stats_.null_bound_unresolved += null_unresolved ? 1u : 0u;
     stats_.null_bound_empty += null_empty ? 1u : 0u;

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "abi/playgta6_abi.h"
+#include "gpu/binding_fallbacks.h"
 #include "gpu/d3d12_guest_objects.h"
 #include "gpu/d3d12_guest_resources.h"
 #include "gpu/d3d12_xs_exports.h"
@@ -949,6 +950,250 @@ void test_hotpath_state_dedup_and_aux_lifecycle() {
     h.release({pso_ptr, rtv_heap, rt_b, rt_a, list, alloc, q, dev});
 }
 
+void test_unresolved_binding_fallback_reason_recording() {
+    namespace d3d = playgta6::gpu::d3d12_state;
+    using URK = playgta6::gpu::UnresolvedReasonKind;
+    Harness h;
+
+    dg::binding_fallback_table().reset();
+    dg::set_current_gpu_phase(0);
+
+    // Build distinct synthetic shader bytecodes for:
+    //  1) graphics PSO A: VS has unresolved "shader_call_clobber", PS empty
+    //  2) graphics PSO B: VS has unresolved "unwritten_sgpr" + PS has unresolved
+    //     "descriptor_loaded_from_cbv_or_buffer" (multi-reason merge -> highest-ranked canonical reason)
+    //  3) compute PSO C: CS has unresolved "cfg_join_conflict"
+    //  4) compute PSO D: CS has legacy unresolved: true -> "unspecified"
+    //  5) compute PSO E: CS has a resolved descriptor-table SRV pointing at an empty descriptor slot
+    //     -> EmptySlot fallback (must NOT increment unresolved_reasons)
+    const auto make_shader = [&](const char tag[4], uint8_t seed, uint64_t* va_out, uint64_t* id_out) {
+        std::array<uint8_t, 16> bytes{};
+        for (size_t i = 0; i < 4; ++i) bytes[i] = static_cast<uint8_t>(tag[i]);
+        for (size_t i = 4; i < bytes.size(); ++i) bytes[i] = static_cast<uint8_t>(seed + i);
+        *va_out = h.put_bytes(bytes.data(), bytes.size());
+        *id_out = dg::shader_identity(bytes.data(), bytes.size());
+    };
+    const auto hex_key = [](uint64_t id) {
+        char buf[24];
+        std::snprintf(buf, sizeof(buf), "0x%016llx", static_cast<unsigned long long>(id));
+        return std::string(buf);
+    };
+
+    uint64_t vs_a_va = 0, vs_a_id = 0, ps_a_va = 0, ps_a_id = 0;
+    uint64_t vs_b_va = 0, vs_b_id = 0, ps_b_va = 0, ps_b_id = 0;
+    uint64_t cs_c_va = 0, cs_c_id = 0;
+    uint64_t cs_d_va = 0, cs_d_id = 0;
+    uint64_t cs_e_va = 0, cs_e_id = 0;
+    make_shader("VSA1", 1, &vs_a_va, &vs_a_id);
+    make_shader("PSA1", 17, &ps_a_va, &ps_a_id);
+    make_shader("VSB2", 33, &vs_b_va, &vs_b_id);
+    make_shader("PSB2", 49, &ps_b_va, &ps_b_id);
+    make_shader("CSC3", 65, &cs_c_va, &cs_c_id);
+    make_shader("CSD4", 81, &cs_d_va, &cs_d_id);
+    make_shader("CSE5", 97, &cs_e_va, &cs_e_id);
+
+    auto pack = std::make_shared<gpu::ShaderPackIndex>();
+    pack->emplace(vs_a_id, gpu::PackStage::Vertex);
+    pack->emplace(ps_a_id, gpu::PackStage::Fragment);
+    pack->emplace(vs_b_id, gpu::PackStage::Vertex);
+    pack->emplace(ps_b_id, gpu::PackStage::Fragment);
+    pack->emplace(cs_c_id, gpu::PackStage::Compute);
+    pack->emplace(cs_d_id, gpu::PackStage::Compute);
+    pack->emplace(cs_e_id, gpu::PackStage::Compute);
+
+    std::string json = R"({"schema":"playgta6-stage-reflection","version":3,"stages":{)";
+    json += "\"" + hex_key(vs_a_id) +
+            R"(":{"stage":"vertex","bindings":[{"group":0,"binding":0,"kind":"uniform","source":{"unresolved":"shader_call_clobber"}}]},)";
+    json += "\"" + hex_key(ps_a_id) + R"(":{"stage":"fragment","bindings":[]},)";
+    json += "\"" + hex_key(vs_b_id) +
+            R"(":{"stage":"vertex","bindings":[{"group":0,"binding":0,"kind":"uniform","source":{"unresolved":"unwritten_sgpr"}}]},)";
+    json += "\"" + hex_key(ps_b_id) +
+            R"(":{"stage":"fragment","bindings":[{"group":0,"binding":1,"kind":"texture","source":{"unresolved":"descriptor_loaded_from_cbv_or_buffer"}}]},)";
+    json += "\"" + hex_key(cs_c_id) +
+            R"(":{"stage":"compute","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"unresolved":"cfg_join_conflict"}}]},)";
+    json += "\"" + hex_key(cs_d_id) +
+            R"(":{"stage":"compute","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"unresolved":true}}]},)";
+    json += "\"" + hex_key(cs_e_id) +
+            R"(":{"stage":"compute","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"user_sgpr":4,"table_byte_offset":0}}]})";
+    json += "}}";
+
+    auto refl = std::make_shared<gpu::StageReflectionIndex>();
+    std::string parse_err;
+    CHECK(gpu::parse_stage_reflection_json(json, refl.get(), &parse_err));
+    CHECK(parse_err.empty());
+
+    dg::DeviceOptions opts{};
+    opts.defer_gpu_objects = true;
+    opts.shader_pack = pack;
+    opts.stage_reflection = refl;
+    opts.bridge.features = pso::WgpuFeature::TextureCompressionBc | pso::WgpuFeature::Bgra8UnormStorage;
+    opts.sink = [&h](const uint8_t* bytes, size_t size) {
+        h.captured.insert(h.captured.end(), bytes, bytes + size);
+    };
+    dx::set_device_options(opts);
+
+    const uint64_t dev = h.create_device();
+    const uint64_t alloc = h.create_allocator(dev);
+    const uint64_t list = h.create_list(dev, alloc);
+    com::Ref<dg::Device> hdev = dx::current_device();
+
+    // Root signature with 1 CBV/SRV/UAV descriptor table at root parameter 0 (user SGPR 0).
+    d3d::RootSignatureDesc rsd{};
+    d3d::RootParameterDesc rp{};
+    rp.parameter_type = d3d::RootParameterType::DescriptorTable;
+    rp.shader_visibility = d3d::ShaderVisibility::All;
+    d3d::DescriptorRangeDesc range{};
+    range.range_type = d3d::DescriptorRangeType::Srv;
+    range.num_descriptors = 1;
+    range.base_shader_register = 0;
+    range.register_space = 0;
+    range.offset_in_descriptors_from_table_start = 0;
+    rp.ranges.push_back(range);
+    rsd.parameters.push_back(rp);
+    auto rs_impl = std::make_unique<d3d::RootSignature>();
+    CHECK(d3d::RootSignature::build(rsd, rs_impl.get()).ok());
+    auto rs = com::create_object<dg::RootSignature>(com::implements(dg::kID3D12RootSignature),
+                                                    dg::device_ref(hdev.get()), std::move(rs_impl));
+    CHECK(rs.get() != nullptr);
+
+    // RTV texture + RTV heap for graphics draws.
+    const uint64_t rt = h.create_committed(dev, tex2d_desc(64, 64, 28, dg::ResourceFlags::AllowRenderTarget));
+    dg::GuestDescriptorHeapDesc rtv_hd{};
+    rtv_hd.Type = 2;
+    rtv_hd.NumDescriptors = 1;
+    const uint64_t rtv_heap_out = h.put<uint64_t>(0);
+    CHECK(static_cast<int32_t>(h.vcall(dev, 14, {h.put(rtv_hd), h.put(dg::IID_ID3D12DescriptorHeap), rtv_heap_out})) == 0);
+    uint64_t rtv_heap = 0;
+    CHECK(com::read_guest(rtv_heap_out, rtv_heap));
+    com::detail::Resolved rtv_res{};
+    CHECK(com::detail::lookup_interface(rtv_heap, &rtv_res));
+    const uint64_t rtv_cpu = static_cast<dg::DescriptorHeap*>(rtv_res.object.get())->heap()->cpu_handle(0).ptr;
+    h.vcall(dev, 20 /* CreateRenderTargetView */, {rt, 0, rtv_cpu});
+    const uint64_t rtv_va = h.put(rtv_cpu);
+
+    // Shader-visible CBV/SRV/UAV heap with slot 0 left empty (for EmptySlot test).
+    dg::GuestDescriptorHeapDesc srv_hd{};
+    srv_hd.Type = 0;
+    srv_hd.NumDescriptors = 4;
+    srv_hd.Flags = 1;  // SHADER_VISIBLE
+    const uint64_t srv_heap_out = h.put<uint64_t>(0);
+    CHECK(static_cast<int32_t>(h.vcall(dev, 14, {h.put(srv_hd), h.put(dg::IID_ID3D12DescriptorHeap), srv_heap_out})) == 0);
+    uint64_t srv_heap = 0;
+    CHECK(com::read_guest(srv_heap_out, srv_heap));
+    com::detail::Resolved srv_res{};
+    CHECK(com::detail::lookup_interface(srv_heap, &srv_res));
+    const uint64_t srv_gpu = static_cast<dg::DescriptorHeap*>(srv_res.object.get())->heap()->gpu_handle(0).ptr;
+
+    const auto make_gfx_pso = [&](uint64_t vs_va, uint64_t ps_va) -> uint64_t {
+        dg::GuestGraphicsPipelineStateDesc g{};
+        g.pRootSignature = rs->identity();
+        g.VS = {vs_va, 16};
+        g.PS = {ps_va, 16};
+        g.NumRenderTargets = 1;
+        g.RTVFormats[0] = 28;
+        g.SampleMask = 0xFFFFFFFFu;
+        g.SampleCount = 1;
+        g.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xF;
+        g.RasterizerState.FillMode = 3;
+        g.RasterizerState.CullMode = 1;
+        g.RasterizerState.DepthClipEnable = 1;
+        g.PrimitiveTopologyType = 3;  // Triangle
+        const uint64_t out = h.put<uint64_t>(0);
+        CHECK(hdev->create_graphics_pso(g, dg::IID_ID3D12PipelineState, com::OutPtr{out}) == dg::kSOk);
+        uint64_t ptr = 0;
+        CHECK(com::read_guest(out, ptr) && ptr != 0);
+        return ptr;
+    };
+    const auto make_cs_pso = [&](uint64_t cs_va) -> uint64_t {
+        dg::GuestComputePipelineStateDesc c{};
+        c.pRootSignature = rs->identity();
+        c.CS = {cs_va, 16};
+        const uint64_t out = h.put<uint64_t>(0);
+        CHECK(hdev->create_compute_pso(c, dg::IID_ID3D12PipelineState, com::OutPtr{out}) == dg::kSOk);
+        uint64_t ptr = 0;
+        CHECK(com::read_guest(out, ptr) && ptr != 0);
+        return ptr;
+    };
+
+    const uint64_t pso_a = make_gfx_pso(vs_a_va, ps_a_va);
+    const uint64_t pso_b = make_gfx_pso(vs_b_va, ps_b_va);
+    const uint64_t pso_c = make_cs_pso(cs_c_va);
+    const uint64_t pso_d = make_cs_pso(cs_d_va);
+    const uint64_t pso_e = make_cs_pso(cs_e_va);
+
+    // Index buffer for DrawIndexedInstanced.
+    dg::GuestResourceDesc ib_desc{};
+    ib_desc.Dimension = dg::ResourceDimension::Buffer;
+    ib_desc.Width = 64;
+    ib_desc.Height = 1;
+    ib_desc.DepthOrArraySize = 1;
+    ib_desc.MipLevels = 1;
+    ib_desc.SampleCount = 1;
+    ib_desc.Layout = 1;  // ROW_MAJOR
+    const uint64_t ib_res = h.create_committed(dev, ib_desc, 2 /* UPLOAD */);
+    com::detail::Resolved ib_resolved{};
+    CHECK(com::detail::lookup_interface(ib_res, &ib_resolved));
+    struct GuestIbv { uint64_t BufferLocation; uint32_t SizeInBytes; uint32_t Format; };
+    const GuestIbv ibv{static_cast<dg::Resource*>(ib_resolved.object.get())->gpu_va(), 64, 57 /* R16_UINT */};
+    const uint64_t ibv_va = h.put(ibv);
+
+    const pso::D3D12Viewport vp{0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+    const pso::D3D12Rect sc{0, 0, 64, 64};
+    const uint64_t vp_va = h.put(vp);
+    const uint64_t sc_va = h.put(sc);
+    const uint64_t heap_arr_va = h.put(srv_heap);
+
+    CHECK(static_cast<int32_t>(h.vcall(list, 10 /* Reset */, {alloc, pso_a})) == 0);
+    h.vcall(list, 32 /* SetDescriptorHeaps */, {1, heap_arr_va});
+    h.vcall(list, 34 /* SetGraphicsRootSignature */, {rs->identity()});
+    h.vcall(list, 50 /* OMSetRenderTargets */, {1, rtv_va, 0, 0});
+    h.vcall(list, 20 /* IASetPrimitiveTopology */, {4 /* TriangleList */});
+    h.vcall(list, 21 /* RSSetViewports */, {1, vp_va});
+    h.vcall(list, 22 /* RSSetScissorRects */, {1, sc_va});
+    // 1) DrawInstanced with PSO A (2 stage identities -> 2 ShaderCallClobber draw fallbacks).
+    h.vcall(list, 12 /* DrawInstanced */, {3, 1, 0, 0});
+
+    // 2) DrawIndexedInstanced with PSO B (2 stage identities -> 2 DescriptorLoadedFromCbvOrBuffer draw fallbacks).
+    h.vcall(list, 25 /* SetPipelineState */, {pso_b});
+    h.vcall(list, 47 /* IASetIndexBuffer */, {ibv_va});
+    h.vcall(list, 13 /* DrawIndexedInstanced */, {3, 1, 0, 0, 0});
+
+    // 3) Dispatch with PSO C (1 stage identity -> 1 CfgJoinConflict dispatch fallback).
+    h.vcall(list, 33 /* SetComputeRootSignature */, {rs->identity()});
+    h.vcall(list, 25 /* SetPipelineState */, {pso_c});
+    h.vcall(list, 14 /* Dispatch */, {1, 1, 1});
+
+    // 4) Dispatch with PSO D (1 stage identity -> 1 Unspecified dispatch fallback from legacy unresolved: true).
+    h.vcall(list, 25 /* SetPipelineState */, {pso_d});
+    h.vcall(list, 14 /* Dispatch */, {1, 1, 1});
+
+    // 5) Dispatch with PSO E (resolved table slot 0 is empty -> EmptySlot fallback, NOT unresolved_reasons).
+    h.vcall(list, 25 /* SetPipelineState */, {pso_e});
+    h.vcall(list, 35 /* SetComputeRootDescriptorTable */, {0, srv_gpu});
+    h.vcall(list, 14 /* Dispatch */, {1, 1, 1});
+
+    CHECK(static_cast<int32_t>(h.vcall(list, 9 /* Close */)) == 0);
+
+    const auto urc = dg::binding_fallback_table().unresolved_reason_counts();
+    CHECK(urc.draws[static_cast<size_t>(URK::ShaderCallClobber)] == 2);
+    CHECK(urc.draws[static_cast<size_t>(URK::DescriptorLoadedFromCbvOrBuffer)] == 2);
+    CHECK(urc.draws[static_cast<size_t>(URK::UnwrittenSgpr)] == 0);
+    CHECK(urc.draws[static_cast<size_t>(URK::Unspecified)] == 0);
+    CHECK(urc.dispatches[static_cast<size_t>(URK::CfgJoinConflict)] == 1);
+    CHECK(urc.dispatches[static_cast<size_t>(URK::Unspecified)] == 1);
+    CHECK(urc.total() == 6);
+
+    const std::string detail = dg::binding_fallback_table().detail_json();
+    CHECK(detail.find("\"shader_call_clobber\":2") != std::string::npos);
+    CHECK(detail.find("\"descriptor_loaded_from_cbv_or_buffer\":2") != std::string::npos);
+    CHECK(detail.find("\"cfg_join_conflict\":1") != std::string::npos);
+    CHECK(detail.find("\"unspecified\":1") != std::string::npos);
+    CHECK(detail.find("\"empty_slot\":1") != std::string::npos);
+
+    dg::binding_fallback_table().reset();
+    h.release({ib_res, pso_e, pso_d, pso_c, pso_b, pso_a, srv_heap, rtv_heap, rt, list, alloc, dev});
+}
+
 }  // namespace
 
 int main() {
@@ -959,6 +1204,7 @@ int main() {
     test_native_copy_for_plain_destination();
     test_transcode_copy_bc_uint();
     test_hotpath_state_dedup_and_aux_lifecycle();
+    test_unresolved_binding_fallback_reason_recording();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d test failure(s) in test_d3d12_guest_command_list_copy\n", g_failures);
         return 1;

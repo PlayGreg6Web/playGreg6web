@@ -495,6 +495,42 @@ const char* unresolved_reason_kind_name(UnresolvedReasonKind kind) noexcept;
 // tags -> exact enum, any other non-empty string -> Other).
 UnresolvedReasonKind classify_unresolved_reason(std::string_view reason) noexcept;
 
+// Monotonic merge of two unresolved reasons (shared across stage merge and fallback attribution):
+// Unspecified loses to everything; canonical specific PR #2565 reasons beat generic/other tags,
+// and higher-ranked canonical reasons win (matching shaders/src/rdna2_to_wgsl/unresolved_reason.rs).
+inline constexpr UnresolvedReasonKind merge_unresolved_reason_kind(
+    UnresolvedReasonKind a, UnresolvedReasonKind b) noexcept {
+    if (a == UnresolvedReasonKind::Unspecified) return b;
+    if (b == UnresolvedReasonKind::Unspecified) return a;
+    if (a == b) return a;
+    auto rank = [](UnresolvedReasonKind k) noexcept -> uint8_t {
+        if (k == UnresolvedReasonKind::Other) {
+            return static_cast<uint8_t>(UnresolvedReasonKind::UnknownOrigin) + 1u;
+        }
+        const uint8_t raw = static_cast<uint8_t>(k);
+        return raw >= static_cast<uint8_t>(UnresolvedReasonKind::SystemOrUnmappedSgpr)
+                   ? static_cast<uint8_t>(raw + 1u)
+                   : raw;
+    };
+    return rank(a) >= rank(b) ? a : b;
+}
+
+// Primary UnresolvedReasonKind represented by a bitmask (bit 1u << static_cast<uint8_t>(kind)).
+// Returns Unspecified when the mask is empty or only sets bit 0.
+inline constexpr UnresolvedReasonKind primary_unresolved_reason_from_mask(uint32_t mask) noexcept {
+    UnresolvedReasonKind best = UnresolvedReasonKind::Unspecified;
+    for (uint32_t i = 1; i < static_cast<uint32_t>(kUnresolvedReasonKindCount); ++i) {
+        if ((mask & (1u << i)) != 0u) {
+            best = merge_unresolved_reason_kind(best, static_cast<UnresolvedReasonKind>(i));
+        }
+    }
+    constexpr uint32_t kKnownBits = (1u << static_cast<uint32_t>(kUnresolvedReasonKindCount)) - 1u;
+    if ((mask & ~kKnownBits) != 0u) {
+        best = merge_unresolved_reason_kind(best, UnresolvedReasonKind::Other);
+    }
+    return best;
+}
+
 // Bounded, thread-safe interning for unresolved reason strings (lock-free reads, zero heap allocs).
 // 0 = empty/unspecified; 1..11 = canonical PR #2565 tags; >= 12 = bounded custom string pool.
 uint16_t intern_unresolved_reason(std::string_view reason) noexcept;

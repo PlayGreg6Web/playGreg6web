@@ -2906,25 +2906,6 @@ bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const Reflect
     return true;
 }
 
-// Monotonic merge of two unresolved reasons when two stages share an unresolved binding:
-// Unspecified loses to everything; canonical specific PR #2565 reasons beat generic/other tags,
-// and higher-ranked canonical reasons win (matching shaders/src/rdna2_to_wgsl/unresolved_reason.rs).
-UnresolvedReasonKind merge_unresolved_reason_kind(UnresolvedReasonKind a, UnresolvedReasonKind b) noexcept {
-    if (a == UnresolvedReasonKind::Unspecified) return b;
-    if (b == UnresolvedReasonKind::Unspecified) return a;
-    if (a == b) return a;
-    auto rank = [](UnresolvedReasonKind k) noexcept -> uint8_t {
-        if (k == UnresolvedReasonKind::Other) {
-            return static_cast<uint8_t>(UnresolvedReasonKind::UnknownOrigin) + 1u;
-        }
-        const uint8_t raw = static_cast<uint8_t>(k);
-        return raw >= static_cast<uint8_t>(UnresolvedReasonKind::SystemOrUnmappedSgpr)
-                   ? static_cast<uint8_t>(raw + 1u)
-                   : raw;
-    };
-    return rank(a) >= rank(b) ? a : b;
-}
-
 struct StageJoinedBinding {
     std::pair<uint32_t, uint32_t> key{};
     const ReflectedBinding* src = nullptr;
@@ -3816,7 +3797,11 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
         if (layout.groups.size() <= grp) {
             layout.groups.resize(grp + 1);
         }
-        layout.groups[grp].bindings.push_back(jb.lb);
+        bridge::LayoutBinding lb = jb.lb;
+        if (jb.unresolved) {
+            lb.join.unresolved_reason = static_cast<uint8_t>(jb.unresolved_reason);
+        }
+        layout.groups[grp].bindings.push_back(lb);
         if (jb.outside_rs) {
             ++outside_rs;
         }

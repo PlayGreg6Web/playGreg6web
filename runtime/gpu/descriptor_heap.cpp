@@ -2436,6 +2436,8 @@ BindGroupPlan BindGroupPlan::build(
     const auto note_unresolved = [&plan](const ShaderBinding& b, const char* why) {
         static constexpr const char* kClass[4] = {"SRV", "UAV", "CBV", "sampler"};
         ++plan.unresolved_;
+        const uint32_t reason_bit = b.unresolved_reason < 32u ? static_cast<uint32_t>(b.unresolved_reason) : 0u;
+        plan.unresolved_reason_mask_ |= (1u << reason_bit);
         plan.unresolved_detail_ += "b" + std::to_string(b.binding) + " " + kClass[static_cast<uint32_t>(b.register_class) & 3u] +
                                    " space " + std::to_string(b.register_space) + " reg " +
                                    std::to_string(b.shader_register) + " (" + why + "); ";

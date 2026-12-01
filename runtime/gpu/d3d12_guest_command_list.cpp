@@ -213,7 +213,8 @@ namespace {
 // Runs only when the counters moved, so a clean draw pays two compares.
 // The first unresolved fallback of each identity is logged with the plan's unresolved entries.
 void note_binding_fallbacks(const std::vector<uint64_t>* identities, const bridge::BridgeStats& a,
-                            const bridge::BridgeStats& b, bool dispatch, const std::string* unresolved_detail) {
+                            const bridge::BridgeStats& b, bool dispatch, const std::string* unresolved_detail,
+                            uint32_t unresolved_reason_mask) {
     if (identities == nullptr || (a.null_bound_unresolved == b.null_bound_unresolved &&
                                   a.null_bound_empty == b.null_bound_empty)) {
         return;
@@ -230,11 +231,16 @@ void note_binding_fallbacks(const std::vector<uint64_t>* identities, const bridg
                     " binds null for unresolved entries: " + *unresolved_detail);
         }
     }
+    const UnresolvedReasonKind unresolved_reason =
+        unresolved ? primary_unresolved_reason_from_mask(unresolved_reason_mask)
+                   : UnresolvedReasonKind::Unspecified;
     for (uint64_t id : *identities) {
         if (id != 0) {
-            binding_fallback_table().record(id, unresolved ? BindingFallbackTable::Reason::Unresolved
-                                                           : BindingFallbackTable::Reason::EmptySlot,
-                                            dispatch);
+            if (unresolved) {
+                binding_fallback_table().record_unresolved(id, unresolved_reason, dispatch);
+            } else {
+                binding_fallback_table().record(id, BindingFallbackTable::Reason::EmptySlot, dispatch);
+            }
         }
     }
 }
@@ -247,7 +253,8 @@ public:
     }
     ~DrawOutcome() {
         count_object_reuse(before_, bridge_.stats());
-        note_binding_fallbacks(identities, before_, bridge_.stats(), false, bridge_.last_unresolved_detail());
+        note_binding_fallbacks(identities, before_, bridge_.stats(), false, bridge_.last_unresolved_detail(),
+                               bridge_.last_unresolved_reason_mask());
         if (bridge_.stats().draws != drawn_) {
             count_work(Work::DrawsEmitted);
         } else if (bridge_.stats().draws_skipped != dropped_) {
@@ -2675,7 +2682,8 @@ void CommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
     bridge_.take_written_textures(&compute_written_);
     count_object_reuse(before, bridge_.stats());
     note_binding_fallbacks(compute_pso_ != nullptr ? &compute_pso_->shader_identities() : nullptr, before,
-                           bridge_.stats(), true, bridge_.last_unresolved_detail());
+                           bridge_.stats(), true, bridge_.last_unresolved_detail(),
+                           bridge_.last_unresolved_reason_mask());
     if (bridge_.stats().dispatches != emitted) {
         count_work(Work::DispatchesEmitted);
     } else {

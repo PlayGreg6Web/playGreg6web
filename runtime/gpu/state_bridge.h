@@ -1664,6 +1664,8 @@ public:
     const BridgeStats& stats() const noexcept { return stats_; }
     // The unresolved entries of the last bind group bound with null_bound_unresolved (diagnostics).
     const std::string* last_unresolved_detail() const noexcept { return last_unresolved_detail_; }
+    // Bitmask of UnresolvedReasonKind values from the last bind call that moved null_bound_unresolved.
+    uint32_t last_unresolved_reason_mask() const noexcept { return last_unresolved_reason_mask_; }
     const pso::TrackerStats& tracker_stats() const noexcept { return tracker_.stats(); }
 
 private:
@@ -2080,6 +2082,7 @@ private:
     uint64_t diagnostics_ = 0;
     BridgeStats stats_{};
     const std::string* last_unresolved_detail_ = nullptr;
+    uint32_t last_unresolved_reason_mask_ = 0;
 };
 
 }  // namespace playgta6::gpu::bridge

@@ -941,6 +941,8 @@ struct ShaderBinding {
     // Inline sampler (register/space unused): the sampler the stage builds from constants in its
     // code, decoded from its S# words at the join (stage_reflection.h).
     bool inline_sampler = false;
+    // Reflected UnresolvedReasonKind (stage_reflection.h, #663) for unresolved bindings (0 = Unspecified).
+    uint8_t unresolved_reason = 0;
     SamplerDesc sampler{};
 };
 
@@ -957,6 +959,7 @@ inline bool same_join(const ShaderBinding& a, const ShaderBinding& b) noexcept {
            a.array_size == b.array_size &&
            a.array_index == b.array_index && a.table_parameter == b.table_parameter &&
            a.table_slot == b.table_slot && a.inline_sampler == b.inline_sampler &&
+           a.unresolved_reason == b.unresolved_reason &&
            std::memcmp(&a.sampler, &b.sampler, sizeof(a.sampler)) == 0;
 }
 
@@ -1022,6 +1025,8 @@ public:
     uint64_t bound_parameter_mask() const noexcept { return bound_parameter_mask_; }
     bool has_heap_indexed() const noexcept { return has_heap_indexed_; }
     uint32_t unresolved_count() const noexcept { return unresolved_; }
+    // Bitmask of UnresolvedReasonKind values (1u << kind) across unresolved entries (0 when none).
+    uint32_t unresolved_reason_mask() const noexcept { return unresolved_reason_mask_; }
     // The unresolved entries, e.g. "b3 UAV space 0 u5 (no root slot); " (diagnostics; empty when none).
     const std::string& unresolved_detail() const noexcept { return unresolved_detail_; }
     uint64_t signature_hash() const noexcept { return signature_hash_; }
@@ -1035,6 +1040,7 @@ private:
     uint64_t parameter_mask_ = 0;
     uint64_t bound_parameter_mask_ = 0;
     uint32_t unresolved_ = 0;
+    uint32_t unresolved_reason_mask_ = 0;
     std::string unresolved_detail_;
     uint64_t signature_hash_ = 0;
     uint64_t hash_ = 0;

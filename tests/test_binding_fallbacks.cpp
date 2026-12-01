@@ -109,6 +109,26 @@ int main() {
     CHECK(ur.tracked() == 0 && ur.unresolved_reason_counts().total() == 0 &&
           has(ur.detail_json(), "\"unresolved_reasons\": {}"));
 
+    // Mask-to-primary unresolved reason reduction (stage_reflection.h, #663):
+    // empty/bit0 -> Unspecified, single bit -> exact reason, multi-bit -> highest-ranked canonical reason.
+    using playgta6::gpu::primary_unresolved_reason_from_mask;
+    CHECK(primary_unresolved_reason_from_mask(0u) == URK::Unspecified);
+    CHECK(primary_unresolved_reason_from_mask(1u << static_cast<uint32_t>(URK::Unspecified)) == URK::Unspecified);
+    CHECK(primary_unresolved_reason_from_mask(1u << static_cast<uint32_t>(URK::ShaderCallClobber)) ==
+          URK::ShaderCallClobber);
+    CHECK(primary_unresolved_reason_from_mask((1u << static_cast<uint32_t>(URK::Unspecified)) |
+                                              (1u << static_cast<uint32_t>(URK::UnwrittenSgpr))) ==
+          URK::UnwrittenSgpr);
+    CHECK(primary_unresolved_reason_from_mask((1u << static_cast<uint32_t>(URK::UnwrittenSgpr)) |
+                                              (1u << static_cast<uint32_t>(URK::Other))) == URK::Other);
+    CHECK(primary_unresolved_reason_from_mask((1u << static_cast<uint32_t>(URK::Other)) |
+                                              (1u << static_cast<uint32_t>(URK::ShaderCallClobber))) ==
+          URK::ShaderCallClobber);
+    CHECK(primary_unresolved_reason_from_mask((1u << static_cast<uint32_t>(URK::ShaderCallClobber)) |
+                                              (1u << static_cast<uint32_t>(URK::DescriptorLoadedFromCbvOrBuffer))) ==
+          URK::DescriptorLoadedFromCbvOrBuffer);
+    CHECK(primary_unresolved_reason_from_mask(1u << 25u) == URK::Other);
+
     set_current_gpu_phase(0);
     if (g_failures == 0) {
         std::printf("test_binding_fallbacks: ok\n");
