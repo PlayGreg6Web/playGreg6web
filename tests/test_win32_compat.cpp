@@ -745,13 +745,16 @@ void test_process_and_threads() {
     CHECK(GetLastError() == ERROR_NOT_SUPPORTED);
     CHECK(pg6_win32_suspend_thread(0x7777) == 0xFFFFFFFFu);
     CHECK(GetLastError() == ERROR_INVALID_HANDLE);
+    Pg6SystemInfo proc_info{};
+    pg6_win32_get_system_info(&proc_info);
     Pg6GroupAffinity ga;
     CHECK(pg6_win32_get_thread_group_affinity(th, &ga) == 1);
-    CHECK(ga.group == 0 && ga.mask != 0 && ga.reserved[0] == 0);
+    CHECK(ga.group == 0 && ga.mask != 0 && (ga.mask & ~proc_info.active_processor_mask) == 0 &&
+          ga.reserved[0] == 0);
     Pg6GroupAffinity want{1, 0, {0, 0, 0}};
     Pg6GroupAffinity prev;
     CHECK(pg6_win32_set_thread_group_affinity(th, &want, &prev) == 1);
-    CHECK(prev.mask != 0);
+    CHECK(prev.mask == ga.mask);
     want.group = 1;
     CHECK(pg6_win32_set_thread_group_affinity(th, &want, &prev) == 0);
     CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
@@ -836,26 +839,96 @@ void test_process_and_threads() {
 }
 
 void test_sysinfo() {
-    Pg6SystemInfo info;
-    std::memset(&info, 0xAA, sizeof(info));
-    pg6_win32_get_system_info(&info);
-    CHECK(info.processor_architecture == 9);
-    CHECK(info.page_size == 4096 && info.allocation_granularity == 65536);
-    CHECK(info.number_of_processors >= 1 && info.number_of_processors <= 64);
-    CHECK(info.number_of_processors <= std::max(1u, std::thread::hardware_concurrency()));
-    CHECK(info.active_processor_mask != 0);
-    int mask_bits = 0;
-    for (uint64_t m = info.active_processor_mask; m != 0; m >>= 1) {
-        mask_bits += static_cast<int>(m & 1u);
-    }
-    CHECK(mask_bits == static_cast<int>(info.number_of_processors));
-    CHECK(info.minimum_application_address == 0x10000 &&
-          info.maximum_application_address > info.minimum_application_address);
-    CHECK(info.processor_type == 8664 && info.reserved == 0);
-    Pg6SystemInfo native;
-    pg6_win32_get_native_system_info(&native);
-    CHECK(std::memcmp(&info, &native, sizeof(info)) == 0);
+    auto verify_topology_consistency = [](uint32_t expected_max) {
+        Pg6SystemInfo info;
+        std::memset(&info, 0xAA, sizeof(info));
+        pg6_win32_get_system_info(&info);
+        CHECK(info.processor_architecture == 9);
+        CHECK(info.page_size == 4096 && info.allocation_granularity == 65536);
+        CHECK(info.number_of_processors >= 1 && info.number_of_processors <= expected_max);
+        CHECK(info.number_of_processors <= std::max(1u, std::thread::hardware_concurrency()));
+        CHECK(info.active_processor_mask != 0);
+        CHECK(info.active_processor_mask == ((uint64_t{1} << info.number_of_processors) - 1));
+        int mask_bits = 0;
+        for (uint64_t m = info.active_processor_mask; m != 0; m >>= 1) {
+            mask_bits += static_cast<int>(m & 1u);
+        }
+        CHECK(mask_bits == static_cast<int>(info.number_of_processors));
+        CHECK(info.minimum_application_address == 0x10000 &&
+              info.maximum_application_address > info.minimum_application_address);
+        CHECK(info.processor_type == 8664 && info.reserved == 0);
+        Pg6SystemInfo native;
+        pg6_win32_get_native_system_info(&native);
+        CHECK(std::memcmp(&info, &native, sizeof(info)) == 0);
+
+        uint32_t length = 0;
+        CHECK(pg6_win32_get_logical_processor_information(nullptr, &length) == 0);
+        CHECK(GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+              length >= 3 * sizeof(Pg6LogicalProcessorInformation));
+        CHECK(length % sizeof(Pg6LogicalProcessorInformation) == 0);
+        std::vector<Pg6LogicalProcessorInformation> entries(
+            length / sizeof(Pg6LogicalProcessorInformation));
+        uint32_t too_small = length - 1;
+        CHECK(pg6_win32_get_logical_processor_information(entries.data(), &too_small) == 0 &&
+              too_small == length);
+        CHECK(pg6_win32_get_logical_processor_information(entries.data(), &length) == 1);
+        uint64_t core_union = 0;
+        uint64_t l3_union = 0;
+        int numa = 0, packages = 0;
+        for (const auto& e : entries) {
+            if (e.relationship == 0) {
+                CHECK(e.processor_mask != 0);
+                CHECK((e.processor_mask & core_union) == 0);
+                core_union |= e.processor_mask;
+            } else if (e.relationship == 2 && (e.data[0] & 0xFFu) == 3u) {
+                CHECK(e.processor_mask != 0);
+                CHECK((e.processor_mask & l3_union) == 0);
+                l3_union |= e.processor_mask;
+            } else if (e.relationship == 1) {
+                CHECK(e.processor_mask == info.active_processor_mask);
+                ++numa;
+            } else if (e.relationship == 3) {
+                CHECK(e.processor_mask == info.active_processor_mask);
+                ++packages;
+            }
+        }
+        CHECK(core_union == info.active_processor_mask && l3_union == info.active_processor_mask &&
+              numa == 1 && packages == 1);
+        CHECK(pg6_win32_get_logical_processor_information(entries.data(), nullptr) == 0);
+
+        Pg6GroupAffinity ga{};
+        CHECK(pg6_win32_get_thread_group_affinity(kCurrentThreadPseudoHandle, &ga) == 1);
+        CHECK(ga.group == 0 && ga.mask != 0 && (ga.mask & ~info.active_processor_mask) == 0);
+
+        Pg6ProcessorNumber valid_ideal{0, static_cast<uint8_t>(info.number_of_processors - 1), 0};
+        Pg6ProcessorNumber prev_ideal{};
+        CHECK(pg6_win32_set_thread_ideal_processor_ex(kCurrentThreadPseudoHandle, &valid_ideal,
+                                                      &prev_ideal) == 1);
+        Pg6ProcessorNumber oob_ideal{0, static_cast<uint8_t>(info.number_of_processors), 0};
+        CHECK(pg6_win32_set_thread_ideal_processor_ex(kCurrentThreadPseudoHandle, &oob_ideal,
+                                                      nullptr) == 0);
+        CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
+        Pg6ProcessorNumber reset_ideal{0, 0, 0};
+        CHECK(pg6_win32_set_thread_ideal_processor_ex(kCurrentThreadPseudoHandle, &reset_ideal,
+                                                      nullptr) == 1);
+        return info;
+    };
+
+    const Pg6SystemInfo info = verify_topology_consistency(8u);
     pg6_win32_get_system_info(nullptr);
+
+    // Wide process affinity masks remain capped at 8 logical processors; narrower or shifted masks
+    // keep GetSystemInfo, GetLogicalProcessorInformation, and group affinity self-consistent.
+    const uint64_t saved_affinity = get_process_affinity_mask();
+    CHECK(set_process_affinity_mask(0xFFFFFFFFull));
+    const Pg6SystemInfo wide = verify_topology_consistency(8u);
+    CHECK(wide.number_of_processors == info.number_of_processors);
+    CHECK(set_process_affinity_mask(0xFF00ull));
+    verify_topology_consistency(8u);
+    CHECK(set_process_affinity_mask(0x1ull));
+    const Pg6SystemInfo single = verify_topology_consistency(1u);
+    CHECK(single.number_of_processors == 1 && single.active_processor_mask == 1);
+    CHECK(set_process_affinity_mask(saved_affinity));
 
     Pg6MemoryStatusEx mem;
     std::memset(&mem, 0, sizeof(mem));
@@ -870,30 +943,6 @@ void test_sysinfo() {
     CHECK(pg6_win32_global_memory_status_ex(&mem) == 0);
     CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(pg6_win32_global_memory_status_ex(nullptr) == 0);
-
-    // GetLogicalProcessorInformation: size protocol, and consistent core / cache entries.
-    uint32_t length = 0;
-    CHECK(pg6_win32_get_logical_processor_information(nullptr, &length) == 0);
-    CHECK(GetLastError() == ERROR_INSUFFICIENT_BUFFER && length >= 3 * sizeof(Pg6LogicalProcessorInformation));
-    CHECK(length % sizeof(Pg6LogicalProcessorInformation) == 0);
-    std::vector<Pg6LogicalProcessorInformation> entries(length / sizeof(Pg6LogicalProcessorInformation));
-    uint32_t too_small = length - 1;
-    CHECK(pg6_win32_get_logical_processor_information(entries.data(), &too_small) == 0 && too_small == length);
-    CHECK(pg6_win32_get_logical_processor_information(entries.data(), &length) == 1);
-    uint64_t core_union = 0;
-    int numa = 0, packages = 0;
-    for (const auto& e : entries) {
-        if (e.relationship == 0) {
-            CHECK((e.processor_mask & core_union) == 0);
-            core_union |= e.processor_mask;
-        } else if (e.relationship == 1) {
-            ++numa;
-        } else if (e.relationship == 3) {
-            ++packages;
-        }
-    }
-    CHECK(core_union == info.active_processor_mask && numa == 1 && packages == 1);
-    CHECK(pg6_win32_get_logical_processor_information(entries.data(), nullptr) == 0);
 }
 
 // ---------------------------------------------------------------------------

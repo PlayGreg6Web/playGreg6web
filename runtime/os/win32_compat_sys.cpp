@@ -114,15 +114,30 @@ bool is_thread_handle(Handle h) {
     return h == kCurrentThreadPseudoHandle || lookup_dispatcher_object(h) != nullptr;
 }
 
+// Cap guest-visible logical processors to Xbox Series (7 title cores) / Chrome Wasm64
+// (64-pthread limit) parity so titles on 16/24/32-core PCs do not spawn 2x-4x more worker
+// threads than the console ever had and exhaust Chrome's pthread cap.
+inline constexpr uint32_t kMaxGuestProcessors = 8u;
+
 uint32_t processor_count() {
     static const unsigned hw = std::thread::hardware_concurrency();
     const uint32_t bits = static_cast<uint32_t>(std::popcount(get_process_affinity_mask()));
     uint32_t n = std::min<uint32_t>(hw == 0 ? 1u : hw, bits == 0 ? 1u : bits);
-    return std::max<uint32_t>(1u, std::min<uint32_t>(n, 64u));
+    return std::max<uint32_t>(1u, std::min<uint32_t>(n, kMaxGuestProcessors));
 }
 
 uint64_t active_mask(uint32_t n) {
     return n >= 64 ? ~uint64_t{0} : ((uint64_t{1} << n) - 1);
+}
+
+uint64_t clamp_group_affinity_mask(uint64_t mask) {
+    const uint64_t active = active_mask(processor_count());
+    const uint64_t clamped = mask & active;
+    if (clamped != 0) {
+        return clamped;
+    }
+    const uint64_t proc = active & get_process_affinity_mask();
+    return proc != 0 ? proc : active;
 }
 
 void fill_system_info(Pg6SystemInfo* info) {
@@ -613,10 +628,7 @@ int32_t pg6_win32_get_thread_group_affinity(Pg6Handle thread, Pg6GroupAffinity* 
     if (!win32::GetThreadAffinityMask(thread, &mask)) {
         return 0;
     }
-    out->mask = mask & win32::active_mask(win32::processor_count());
-    if (out->mask == 0) {
-        out->mask = win32::active_mask(win32::processor_count()) & win32::get_process_affinity_mask();
-    }
+    out->mask = win32::clamp_group_affinity_mask(mask);
     out->group = 0;
     return 1;
 }
@@ -644,7 +656,7 @@ int32_t pg6_win32_set_thread_group_affinity(Pg6Handle thread,
         return 0;  // SetThreadAffinityMask set the error (mask outside the process mask)
     }
     if (previous != nullptr) {
-        previous->mask = old;
+        previous->mask = win32::clamp_group_affinity_mask(old);
     }
     return 1;
 }
