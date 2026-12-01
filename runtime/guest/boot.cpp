@@ -3466,6 +3466,14 @@ std::string build_report() {
              ", \"peak_used_mb\": " + std::to_string(tb.peak_used_bytes >> 20) +
              ", \"pending_mb\": " + std::to_string(tb.pending_bytes >> 20) +
              ", \"pending_textures\": " + std::to_string(tb.pending_textures) +
+             ", \"lru_evictions\": " + std::to_string(tb.lru_evictions) +
+             ", \"lru_bytes_reclaimed_mb\": " + std::to_string(tb.lru_bytes_reclaimed >> 20) +
+             ", \"evictable_mb\": " + std::to_string(tb.evictable_bytes >> 20) +
+             ", \"pinned_mb\": " + std::to_string(tb.pinned_bytes >> 20) +
+             ", \"non_evictable_unpinned_mb\": " + std::to_string(tb.non_evictable_unpinned_bytes >> 20) +
+             ", \"evictable_count\": " + std::to_string(tb.evictable_count) +
+             ", \"pinned_count\": " + std::to_string(tb.pinned_count) +
+             ", \"non_evictable_unpinned_count\": " + std::to_string(tb.non_evictable_unpinned_count) +
              ", \"base_cap\": " + std::to_string(tb.base_cap) + ", \"current_cap\": " + std::to_string(tb.current_cap) +
              ", \"cap_changes\": " + std::to_string(tb.cap_changes) +
              ", \"textures_capped\": " + std::to_string(tb.textures_capped) +

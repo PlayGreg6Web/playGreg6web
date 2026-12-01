@@ -1575,7 +1575,7 @@ uint32_t Device::present(std::span<const uint32_t> plane_textures) {
         va_watch::set_frame(presented);
     }
     if (!materialized.empty()) {
-        (void)reclaim_texture_budget_after_materialize(materialized, /*flush_now=*/false);
+        (void)reclaim_texture_budget_after_materialize(materialized, /*flush_now=*/true);
     }
     return drawn;
 }

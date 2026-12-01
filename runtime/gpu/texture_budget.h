@@ -113,7 +113,14 @@ struct TextureBudgetStats {
     uint64_t lru_tracked_bytes = 0;     // total bytes of currently tracked LRU textures
     uint64_t lru_evictions = 0;         // textures evicted via LRU reclamation
     uint64_t lru_bytes_reclaimed = 0;   // total bytes reclaimed via LRU eviction
-    uint64_t lru_pinned_textures = 0;   // currently pinned (protected) textures
+    uint64_t lru_pinned_textures = 0;   // currently pinned (protected) textures (resident or pending)
+    // Resident host-VRAM breakdown (mutually exclusive buckets summing to resident tracked bytes/count):
+    uint64_t evictable_bytes = 0;                // resident, unpinned, evictable textures
+    uint64_t pinned_bytes = 0;                   // resident, pinned textures (RT/DS/swapchain/copy-dest)
+    uint64_t non_evictable_unpinned_bytes = 0;   // resident, unpinned, non-evictable (UAV/DEFAULT/small/etc.)
+    uint64_t evictable_count = 0;
+    uint64_t pinned_count = 0;
+    uint64_t non_evictable_unpinned_count = 0;
     uint8_t pressure_tier = 0;          // static_cast<uint8_t>(BudgetPressureTier)
     bool reclaim_active = false;        // hysteresis latch: reclaiming down to low watermark
 };
@@ -171,6 +178,8 @@ public:
     void update_texture_bytes(uint32_t resource_id, uint64_t new_bytes);
     // Updates pin state (e.g. when a texture is designated as the swapchain back buffer).
     void set_texture_pinned(uint32_t resource_id, bool pinned);
+    // Updates evictability (e.g. when a texture becomes a GPU copy destination or readback target).
+    void set_texture_evictable(uint32_t resource_id, bool evictable);
     // Removes a texture from LRU tracking (no-op if not registered).
     void unregister_texture(uint32_t resource_id);
 
@@ -181,6 +190,9 @@ public:
     // and returns how many bytes should be reclaimed (0 when below trigger).
     uint64_t bytes_to_reclaim(uint64_t incoming_bytes = 0) noexcept;
 
+    // Optional acceptance filter for select_eviction_candidates_filtered() (zero-alloc function pointer).
+    using EvictAcceptFn = bool (*)(uint32_t resource_id, void* ctx);
+
     // Selects least-recently-used evictable, unpinned textures to satisfy `target_bytes` (or, when
     // `target_bytes == 0`, the pressure-tiered hysteresis reclaim target). Protects textures touched
     // within `min_age_frames` of `current_frame` under soft/high pressure, and always protects
@@ -188,6 +200,15 @@ public:
     std::vector<LruEvictCandidate> select_eviction_candidates(
         uint64_t current_frame, uint64_t target_bytes = 0, uint32_t max_candidates = 64,
         uint64_t min_age_frames = kTextureLruDefaultProtectFrames);
+
+    // Predicate-filtered and cursor-resumable variant: `accept` (when non-null) is evaluated before
+    // counting a candidate toward `max_candidates` or `target_bytes` so in-frame / recorded /
+    // protected textures at the LRU tail never starve eviction of cold textures behind them.
+    // `after_tick` (when non-zero) skips entries with `last_used_tick <= after_tick`.
+    std::vector<LruEvictCandidate> select_eviction_candidates_filtered(
+        uint64_t current_frame, uint64_t target_bytes = 0, uint32_t max_candidates = 64,
+        uint64_t min_age_frames = kTextureLruDefaultProtectFrames, EvictAcceptFn accept = nullptr,
+        void* accept_ctx = nullptr, uint64_t after_tick = 0);
 
     // Records completion of an LRU eviction: unregisters `resource_id`, increments eviction stats,
     // and refreshes the hysteresis latch. If `bytes_reclaimed == 0`, uses the entry's tracked bytes.
@@ -217,6 +238,8 @@ private:
     };
 
     void update_hysteresis_after_free_locked() noexcept;
+    void add_resident_bucket_locked(const LruEntry& e) noexcept;
+    void sub_resident_bucket_locked(const LruEntry& e) noexcept;
     uint64_t host_used() const noexcept;  // used_ minus the bytes of not yet created textures
     void note_peak() noexcept;
     void drop_pending_locked(const LruEntry& e) noexcept;
@@ -256,6 +279,12 @@ private:
     uint64_t lru_tracked_bytes_ = 0;
     uint64_t lru_pinned_count_ = 0;
     uint64_t lru_pending_count_ = 0;
+    uint64_t lru_evictable_bytes_ = 0;
+    uint64_t lru_pinned_bytes_ = 0;
+    uint64_t lru_non_evictable_unpinned_bytes_ = 0;
+    uint64_t lru_evictable_count_ = 0;
+    uint64_t lru_pinned_resident_count_ = 0;
+    uint64_t lru_non_evictable_unpinned_count_ = 0;
     uint64_t lru_evictions_ = 0;
     uint64_t lru_bytes_reclaimed_ = 0;
     std::atomic<bool> reclaim_active_{false};

@@ -1398,6 +1398,362 @@ void test_device_evicts_and_rematerializes_cold_placed_and_committed_textures() 
     large_texture_pool().reset();
     com::set_guest_memory(nullptr);
 }
+
+void test_resident_bucket_telemetry_and_set_evictable() {
+    TextureBudget t;
+    t.set_budget_bytes(10000);
+    t.set_pressure_mip_cap_enabled(false);
+
+    auto check_invariants = [&]() {
+        const TextureBudgetStats s = t.stats();
+        CHECK(s.evictable_bytes + s.pinned_bytes + s.non_evictable_unpinned_bytes == s.used_bytes);
+        CHECK(s.evictable_count + s.pinned_count + s.non_evictable_unpinned_count ==
+              s.lru_tracked_textures - s.pending_textures);
+    };
+
+    // Pending textures must NOT appear in any resident bucket.
+    t.register_texture(1, 1000, /*frame=*/1, /*pinned=*/false, /*evictable=*/true, /*resident=*/false);
+    t.note_created(1000);
+    t.register_texture(2, 2000, /*frame=*/1, /*pinned=*/true, /*evictable=*/false, /*resident=*/false);
+    t.note_created(2000);
+    t.register_texture(3, 500, /*frame=*/1, /*pinned=*/false, /*evictable=*/false, /*resident=*/false);
+    t.note_created(500);
+    {
+        const TextureBudgetStats s = t.stats();
+        CHECK(s.evictable_bytes == 0u && s.evictable_count == 0u);
+        CHECK(s.pinned_bytes == 0u && s.pinned_count == 0u);
+        CHECK(s.non_evictable_unpinned_bytes == 0u && s.non_evictable_unpinned_count == 0u);
+        check_invariants();
+    }
+
+    // Materialize all three: each lands in its exact mutually exclusive resident bucket.
+    t.set_texture_resident(1);
+    t.set_texture_resident(2);
+    t.set_texture_resident(3);
+    {
+        const TextureBudgetStats s = t.stats();
+        CHECK(s.evictable_bytes == 1000u && s.evictable_count == 1u);
+        CHECK(s.pinned_bytes == 2000u && s.pinned_count == 1u);
+        CHECK(s.non_evictable_unpinned_bytes == 500u && s.non_evictable_unpinned_count == 1u);
+        check_invariants();
+    }
+
+    // Pinned takes precedence over evictable: pinning id 1 moves it from evictable -> pinned.
+    t.set_texture_pinned(1, true);
+    {
+        const TextureBudgetStats s = t.stats();
+        CHECK(s.evictable_bytes == 0u && s.evictable_count == 0u);
+        CHECK(s.pinned_bytes == 3000u && s.pinned_count == 2u);
+        CHECK(s.non_evictable_unpinned_bytes == 500u && s.non_evictable_unpinned_count == 1u);
+        check_invariants();
+    }
+    // Unpinning id 1 restores it to evictable; set_texture_evictable(false) moves it to non_evictable_unpinned.
+    t.set_texture_pinned(1, false);
+    t.set_texture_evictable(1, false);
+    {
+        const TextureBudgetStats s = t.stats();
+        CHECK(s.evictable_bytes == 0u && s.evictable_count == 0u);
+        CHECK(s.pinned_bytes == 2000u && s.pinned_count == 1u);
+        CHECK(s.non_evictable_unpinned_bytes == 1500u && s.non_evictable_unpinned_count == 2u);
+        check_invariants();
+    }
+    t.set_texture_evictable(1, true);
+    check_invariants();
+
+    // update_texture_bytes adjusts resident bucket bytes in place.
+    t.note_host_realloc(250);
+    t.update_texture_bytes(1, 750);
+    {
+        const TextureBudgetStats s = t.stats();
+        CHECK(s.evictable_bytes == 750u && s.evictable_count == 1u);
+        check_invariants();
+    }
+
+    // note_lru_evicted_to_pending drops id 1 from evictable bucket while leaving it tracked as pending.
+    CHECK(t.note_lru_evicted_to_pending(1));
+    {
+        const TextureBudgetStats s = t.stats();
+        CHECK(s.evictable_bytes == 0u && s.evictable_count == 0u);
+        CHECK(s.pending_bytes == 750u && s.pending_textures == 1u);
+        CHECK(s.lru_evictions == 1u && s.lru_bytes_reclaimed == 750u);
+        check_invariants();
+    }
+
+    // Re-registering existing id 3 with new size/flags updates buckets cleanly.
+    t.note_created(300);
+    t.register_texture(3, 800, /*frame=*/2, /*pinned=*/false, /*evictable=*/true, /*resident=*/true);
+    {
+        const TextureBudgetStats s = t.stats();
+        CHECK(s.evictable_bytes == 800u && s.evictable_count == 1u);
+        CHECK(s.non_evictable_unpinned_bytes == 0u && s.non_evictable_unpinned_count == 0u);
+        check_invariants();
+    }
+
+    // note_lru_evicted removes id 3 from evictable bucket.
+    t.note_destroyed(800);
+    t.note_lru_evicted(3, 800);
+    {
+        const TextureBudgetStats s = t.stats();
+        CHECK(s.evictable_bytes == 0u && s.evictable_count == 0u);
+        CHECK(s.lru_evictions == 2u && s.lru_bytes_reclaimed == 1550u);
+        check_invariants();
+    }
+
+    t.reset();
+    {
+        const TextureBudgetStats s = t.stats();
+        CHECK(s.evictable_bytes == 0u && s.pinned_bytes == 0u && s.non_evictable_unpinned_bytes == 0u);
+        CHECK(s.evictable_count == 0u && s.pinned_count == 0u && s.non_evictable_unpinned_count == 0u);
+    }
+}
+
+void test_filtered_candidate_selection_skips_protected_tail() {
+    TextureBudget t;
+    constexpr uint64_t kBudget = 100ull << 20;
+    constexpr uint64_t kSize = 256ull << 10;  // 256 KiB each
+    t.set_budget_bytes(kBudget);
+    t.set_pressure_mip_cap_enabled(false);
+
+    // Put 600 textures at the LRU tail (ids 1..600 = 150 MiB, > budget and > 512 max_candidates)
+    // followed by 20 cold evictable textures (ids 1001..1020 = 5 MiB) behind them.
+    for (uint32_t i = 1; i <= 600; ++i) {
+        t.register_texture(i, kSize, /*frame=*/1, /*pinned=*/false, /*evictable=*/true, /*resident=*/true);
+        t.note_created(kSize);
+    }
+    for (uint32_t i = 1001; i <= 1020; ++i) {
+        t.register_texture(i, kSize, /*frame=*/1, /*pinned=*/false, /*evictable=*/true, /*resident=*/true);
+        t.note_created(kSize);
+    }
+
+    // Predicate rejects ids <= 600 (simulating 600 in-frame / recorded textures at the LRU tail).
+    auto only_cold = [](uint32_t id, void*) -> bool { return id > 600u; };
+    const auto cands = t.select_eviction_candidates_filtered(/*current_frame=*/5, /*target_bytes=*/2ull << 20,
+                                                           /*max_candidates=*/512u, /*min_age_frames=*/2u,
+                                                           only_cold, nullptr, /*after_tick=*/0u);
+    // Must walk right past all 600 rejected tail entries and select 8 cold textures (8 * 256 KiB = 2 MiB).
+    CHECK(cands.size() == 8u);
+    CHECK(cands.front().resource_id == 1001u && cands.back().resource_id == 1008u);
+
+    // after_tick resumes cleanly from cands.back().last_used_tick without repeating earlier entries.
+    const auto next_cands = t.select_eviction_candidates_filtered(/*current_frame=*/5, /*target_bytes=*/1ull << 20,
+                                                                /*max_candidates=*/512u, /*min_age_frames=*/2u,
+                                                                only_cold, nullptr, cands.back().last_used_tick);
+    CHECK(next_cands.size() == 4u);
+    CHECK(next_cands.front().resource_id == 1009u && next_cands.back().resource_id == 1012u);
+}
+
+void test_device_tail_starvation_closed_frame_flush_and_immediate_create() {
+    namespace dg = playgta6::gpu::d3d12_guest;
+    namespace com = playgta6::guest::com;
+    namespace os = playgta6::os;
+
+    TextureBudget& budget = texture_budget();
+    budget.reset();
+    small_texture_pool().reset();
+    large_texture_pool().reset();
+
+    os::VirtualMemoryArena arena;
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+
+    auto make_tex_desc = [](uint32_t w, uint32_t h, uint32_t fmt, uint32_t flags) {
+        dg::GuestResourceDesc d{};
+        d.Dimension = dg::ResourceDimension::Texture2D;
+        d.Width = w;
+        d.Height = h;
+        d.DepthOrArraySize = 1;
+        d.MipLevels = 1;
+        d.Format = fmt;
+        d.SampleCount = 1;
+        d.Layout = 0;
+        d.Flags = flags;
+        return d;
+    };
+    auto scan_destroyed = [](const std::vector<uint8_t>& stream, size_t start) {
+        std::vector<uint32_t> out;
+        for (size_t off = start; off + sizeof(GpuPacketHeader) <= stream.size();) {
+            GpuPacketHeader hdr{};
+            std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+            const size_t next = off + sizeof(GpuPacketHeader) + hdr.payload_bytes;
+            if (next > stream.size()) {
+                break;
+            }
+            if (static_cast<GpuOpcode>(hdr.opcode) == GpuOpcode::DestroyResource &&
+                hdr.payload_bytes >= sizeof(GpuDestroyResourcePayload)) {
+                GpuDestroyResourcePayload p{};
+                std::memcpy(&p, stream.data() + off + sizeof(GpuPacketHeader), sizeof(p));
+                out.push_back(p.id);
+            }
+            off = next;
+        }
+        return out;
+    };
+
+    constexpr uint32_t kFmtRgba8 = 28u;
+    constexpr uint32_t kW2M = 1024u, kH2M = 512u;  // 2 MiB
+    constexpr uint64_t k2M = 2ull << 20;
+
+    // Part A: Tail starvation fix + immediate flush when frame_open_ == false (via present(plane)).
+    {
+        std::vector<uint8_t> stream;
+        dg::DeviceOptions opts{};
+        opts.defer_gpu_objects = true;
+        opts.sink = [&stream](const uint8_t* data, size_t size) { stream.insert(stream.end(), data, data + size); };
+        auto device = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        CHECK(device);
+
+        // 10 MiB budget: 80% trigger = 8 MiB -> 68% target = 6.8 MiB.
+        budget.set_budget_bytes(10ull << 20);
+        budget.set_base_cap(0);
+        budget.set_pressure_mip_cap_enabled(false);
+
+        dg::GuestHeapDesc upload_heap_desc{};
+        upload_heap_desc.SizeInBytes = 16ull << 20;
+        upload_heap_desc.Properties.Type = dg::HeapType::Upload;
+        auto upload_heap = com::create_object<dg::Heap>(com::implements(dg::kID3D12Heap), device, upload_heap_desc);
+        CHECK(upload_heap && upload_heap->valid());
+
+        auto make_placed = [&](uint64_t off, uint32_t flags = 0u) {
+            dg::Resource::Placement pl{};
+            pl.placed_heap = upload_heap;
+            pl.heap_offset = off;
+            auto r = com::create_object<dg::Resource>(com::implements(dg::kID3D12Resource), device,
+                                                      make_tex_desc(kW2M, kH2M, kFmtRgba8, flags), pl, 0u);
+            CHECK(r && r->initialize());
+            return r;
+        };
+
+        // 3 recorded-at-tail placed textures (6 MiB total > reclaim_goal!) followed by 2 cold placed textures (4 MiB).
+        // Previously, the 3 recorded tail textures filled accumulated >= goal and starved eviction of cold1/cold2!
+        auto rec1 = make_placed(0ull << 20);
+        auto rec2 = make_placed(2ull << 20);
+        auto rec3 = make_placed(4ull << 20);
+        auto cold1 = make_placed(6ull << 20);
+        auto cold2 = make_placed(8ull << 20);
+        auto plane_tex = make_placed(10ull << 20, dg::ResourceFlags::AllowRenderTarget);
+
+        std::vector<uint8_t> fill_bytes(k2M, 0x42u);
+        CHECK(com::write_guest(cold1->cpu_address(), fill_bytes.data(), fill_bytes.size()));
+
+        // Materialize rec1..rec3 first (oldest in LRU), then cold1..cold2 (behind them) on frame 0.
+        {
+            CommandEncoder enc;
+            for (uint32_t id : {rec1->id(), rec2->id(), rec3->id(), cold1->id(), cold2->id()}) {
+                GpuClearTexturePayload clr{};
+                clr.texture_id = id;
+                enc.emit_packet(kGpuOpcodeClearTexture, &clr, sizeof(clr));
+            }
+            device->submit(enc);
+        }
+        // Check resident bucket telemetry: all 5 are resident evictable (10 MiB); plane_tex is still pending.
+        {
+            const TextureBudgetStats st = budget.stats();
+            CHECK(st.used_bytes == 5u * k2M);
+            CHECK(st.evictable_bytes == 5u * k2M && st.evictable_count == 5u);
+            CHECK(st.pinned_bytes == 0u && st.pinned_count == 0u);
+            CHECK(st.non_evictable_unpinned_bytes == 0u && st.non_evictable_unpinned_count == 0u);
+        }
+
+        // Advance 3 frames so rec1..rec3 and cold1..cold2 are all cold (age >= 2).
+        for (int f = 0; f < 3; ++f) {
+            device->present();
+            device->on_frame_presented();
+        }
+
+        // Pin rec1..rec3 in an unexecuted command list so they sit at the LRU tail as un-evictable.
+        CommandEncoder unexecuted_enc;
+        bridge::CommandListBridge unexecuted_list(device->state_bridge(), unexecuted_enc);
+        device->state_bridge().note_encoder_resource_used(unexecuted_enc, rec1->id());
+        device->state_bridge().note_encoder_resource_used(unexecuted_enc, rec2->id());
+        device->state_bridge().note_encoder_resource_used(unexecuted_enc, rec3->id());
+
+        // Present with deferred plane_tex: plane_tex materializes (+2 MiB pinned -> 12 MiB > 10 MiB budget)
+        // AND present() sets frame_open_ = false BEFORE calling reclaim_texture_budget_after_materialize(..., true)!
+        // Must skip rec1..rec3 at the tail, evict cold1 & cold2, AND flush DestroyResource IMMEDIATELY to `stream`!
+        const size_t present_mark = stream.size();
+        const uint32_t plane_id = plane_tex->id();
+        CHECK(device->present(std::span<const uint32_t>(&plane_id, 1)) == 1u);
+
+        const std::vector<uint32_t> destroyed = scan_destroyed(stream, present_mark);
+        CHECK(std::find(destroyed.begin(), destroyed.end(), cold1->id()) != destroyed.end());
+        CHECK(std::find(destroyed.begin(), destroyed.end(), cold2->id()) != destroyed.end());
+        CHECK(std::find(destroyed.begin(), destroyed.end(), rec1->id()) == destroyed.end());
+        CHECK(std::find(destroyed.begin(), destroyed.end(), rec2->id()) == destroyed.end());
+        CHECK(std::find(destroyed.begin(), destroyed.end(), rec3->id()) == destroyed.end());
+        CHECK(device->gpu_object_pending(cold1->id()));
+        CHECK(device->gpu_object_pending(cold2->id()));
+
+        const TextureBudgetStats st = budget.stats();
+        CHECK(st.used_bytes == 4u * k2M);  // rec1..rec3 (6 MiB) + plane_tex (2 MiB)
+        CHECK(st.evictable_bytes == 3u * k2M && st.evictable_count == 3u);
+        CHECK(st.pinned_bytes == k2M && st.pinned_count == 1u);
+        CHECK(st.lru_evictions == 2u && st.lru_bytes_reclaimed == 2u * k2M);
+
+        // Destroying still-evicted cold2 must NOT emit a duplicate DestroyResource.
+        const uint32_t cold2_id = cold2->id();
+        const size_t rel_mark = stream.size();
+        cold2.reset();
+        const std::vector<uint32_t> dup = scan_destroyed(stream, rel_mark);
+        CHECK(std::find(dup.begin(), dup.end(), cold2_id) == dup.end());
+    }
+
+    // Part B: Non-deferred creation (defer_gpu_objects == false) triggers immediate LRU eviction & flush.
+    budget.reset();
+    small_texture_pool().reset();
+    large_texture_pool().reset();
+    {
+        std::vector<uint8_t> stream;
+        dg::DeviceOptions opts{};
+        opts.defer_gpu_objects = false;
+        opts.sink = [&stream](const uint8_t* data, size_t size) { stream.insert(stream.end(), data, data + size); };
+        auto device = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        CHECK(device);
+
+        budget.set_budget_bytes(6ull << 20);  // 6 MiB: 80% trigger = 4.8 MiB -> 68% target = 4.08 MiB
+        budget.set_base_cap(0);
+        budget.set_pressure_mip_cap_enabled(false);
+
+        dg::GuestHeapDesc upload_heap_desc{};
+        upload_heap_desc.SizeInBytes = 8ull << 20;
+        upload_heap_desc.Properties.Type = dg::HeapType::Upload;
+        auto upload_heap = com::create_object<dg::Heap>(com::implements(dg::kID3D12Heap), device, upload_heap_desc);
+        CHECK(upload_heap && upload_heap->valid());
+
+        auto make_imm = [&](uint64_t off) {
+            dg::Resource::Placement pl{};
+            pl.placed_heap = upload_heap;
+            pl.heap_offset = off;
+            auto r = com::create_object<dg::Resource>(com::implements(dg::kID3D12Resource), device,
+                                                      make_tex_desc(kW2M, kH2M, kFmtRgba8, 0u), pl, 0u);
+            CHECK(r && r->initialize());
+            return r;
+        };
+
+        auto t1 = make_imm(0ull << 20);
+        auto t2 = make_imm(2ull << 20);
+        CHECK(budget.stats().used_bytes == 2u * k2M);
+
+        for (int f = 0; f < 3; ++f) {
+            device->present();
+            device->on_frame_presented();
+        }
+
+        // Creating t3 immediately (+2 MiB -> 6 MiB = 100% Critical) must evict cold t1 and flush DestroyResource now!
+        const size_t imm_mark = stream.size();
+        auto t3 = make_imm(4ull << 20);
+        const std::vector<uint32_t> destroyed = scan_destroyed(stream, imm_mark);
+        CHECK(std::find(destroyed.begin(), destroyed.end(), t1->id()) != destroyed.end());
+        CHECK(std::find(destroyed.begin(), destroyed.end(), t3->id()) == destroyed.end());
+        CHECK(device->gpu_object_pending(t1->id()));
+        CHECK(!device->gpu_object_pending(t3->id()));
+        CHECK(budget.stats().used_bytes == 2u * k2M);
+    }
+
+    budget.reset();
+    small_texture_pool().reset();
+    large_texture_pool().reset();
+    com::set_guest_memory(nullptr);
+}
 }  // namespace
 
 int main() {
@@ -1421,6 +1777,9 @@ int main() {
     test_large_max_candidates_reclaims_small_texture_tail();
     test_note_lru_evicted_to_pending_accounting();
     test_device_evicts_and_rematerializes_cold_placed_and_committed_textures();
+    test_resident_bucket_telemetry_and_set_evictable();
+    test_filtered_candidate_selection_skips_protected_tail();
+    test_device_tail_starvation_closed_frame_flush_and_immediate_create();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

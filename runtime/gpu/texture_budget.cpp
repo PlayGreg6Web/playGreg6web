@@ -177,6 +177,12 @@ void TextureBudget::reset() noexcept {
     lru_tracked_bytes_ = 0;
     lru_pinned_count_ = 0;
     lru_pending_count_ = 0;
+    lru_evictable_bytes_ = 0;
+    lru_pinned_bytes_ = 0;
+    lru_non_evictable_unpinned_bytes_ = 0;
+    lru_evictable_count_ = 0;
+    lru_pinned_resident_count_ = 0;
+    lru_non_evictable_unpinned_count_ = 0;
     lru_evictions_ = 0;
     lru_bytes_reclaimed_ = 0;
 }
@@ -277,6 +283,45 @@ void TextureBudget::update_hysteresis_after_free_locked() noexcept {
     const uint64_t budget = budget_.load(std::memory_order_relaxed);
     if (budget == 0 || host_used() <= pct_of(budget, kTextureReclaimTargetPercent)) {
         reclaim_active_.store(false, std::memory_order_relaxed);
+    }
+}
+
+void TextureBudget::add_resident_bucket_locked(const LruEntry& e) noexcept {
+    if (!e.resident) {
+        return;
+    }
+    if (e.pinned) {
+        lru_pinned_bytes_ += e.bytes;
+        ++lru_pinned_resident_count_;
+    } else if (e.evictable) {
+        lru_evictable_bytes_ += e.bytes;
+        ++lru_evictable_count_;
+    } else {
+        lru_non_evictable_unpinned_bytes_ += e.bytes;
+        ++lru_non_evictable_unpinned_count_;
+    }
+}
+
+void TextureBudget::sub_resident_bucket_locked(const LruEntry& e) noexcept {
+    if (!e.resident) {
+        return;
+    }
+    if (e.pinned) {
+        lru_pinned_bytes_ = lru_pinned_bytes_ >= e.bytes ? lru_pinned_bytes_ - e.bytes : 0;
+        if (lru_pinned_resident_count_ > 0) {
+            --lru_pinned_resident_count_;
+        }
+    } else if (e.evictable) {
+        lru_evictable_bytes_ = lru_evictable_bytes_ >= e.bytes ? lru_evictable_bytes_ - e.bytes : 0;
+        if (lru_evictable_count_ > 0) {
+            --lru_evictable_count_;
+        }
+    } else {
+        lru_non_evictable_unpinned_bytes_ =
+            lru_non_evictable_unpinned_bytes_ >= e.bytes ? lru_non_evictable_unpinned_bytes_ - e.bytes : 0;
+        if (lru_non_evictable_unpinned_count_ > 0) {
+            --lru_non_evictable_unpinned_count_;
+        }
     }
 }
 
@@ -440,6 +485,7 @@ void TextureBudget::register_texture(uint32_t resource_id, uint64_t bytes, uint6
     const uint32_t existing = lru_find_locked(resource_id);
     if (existing != kInvalidLru) {
         LruEntry& e = lru_nodes_[existing];
+        sub_resident_bucket_locked(e);
         lru_tracked_bytes_ = lru_tracked_bytes_ >= e.bytes ? (lru_tracked_bytes_ - e.bytes) + bytes : bytes;
         drop_pending_locked(e);
         if (!resident) {
@@ -459,6 +505,7 @@ void TextureBudget::register_texture(uint32_t resource_id, uint64_t bytes, uint6
         e.last_used_frame = std::max(e.last_used_frame, frame);
         e.pinned = pinned;
         e.evictable = evictable;
+        add_resident_bucket_locked(e);
         lru_move_front_locked(existing);
         return;
     }
@@ -490,6 +537,7 @@ void TextureBudget::register_texture(uint32_t resource_id, uint64_t bytes, uint6
         pending_.fetch_add(bytes, std::memory_order_relaxed);
         ++lru_pending_count_;
     }
+    add_resident_bucket_locked(e);
 }
 
 void TextureBudget::set_texture_resident(uint32_t resource_id) {
@@ -504,6 +552,7 @@ void TextureBudget::set_texture_resident(uint32_t resource_id) {
         }
         drop_pending_locked(lru_nodes_[idx]);
         lru_nodes_[idx].resident = true;
+        add_resident_bucket_locked(lru_nodes_[idx]);
     }
     note_peak();
 }
@@ -535,12 +584,14 @@ void TextureBudget::update_texture_bytes(uint32_t resource_id, uint64_t new_byte
         return;
     }
     LruEntry& e = lru_nodes_[idx];
+    sub_resident_bucket_locked(e);
     lru_tracked_bytes_ = lru_tracked_bytes_ >= e.bytes ? (lru_tracked_bytes_ - e.bytes) + new_bytes : new_bytes;
     if (!e.resident) {
         const uint64_t pending = pending_.load(std::memory_order_relaxed);
         pending_.store((pending > e.bytes ? pending - e.bytes : 0) + new_bytes, std::memory_order_relaxed);
     }
     e.bytes = new_bytes;
+    add_resident_bucket_locked(e);
 }
 
 void TextureBudget::set_texture_pinned(uint32_t resource_id, bool pinned) {
@@ -556,12 +607,32 @@ void TextureBudget::set_texture_pinned(uint32_t resource_id, bool pinned) {
     if (e.pinned == pinned) {
         return;
     }
+    sub_resident_bucket_locked(e);
     e.pinned = pinned;
     if (pinned) {
         ++lru_pinned_count_;
     } else if (lru_pinned_count_ > 0) {
         --lru_pinned_count_;
     }
+    add_resident_bucket_locked(e);
+}
+
+void TextureBudget::set_texture_evictable(uint32_t resource_id, bool evictable) {
+    if (resource_id == 0 || lru_live_atomic_.load(std::memory_order_relaxed) == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(lru_mutex_);
+    const uint32_t idx = lru_find_locked(resource_id);
+    if (idx == kInvalidLru) {
+        return;
+    }
+    LruEntry& e = lru_nodes_[idx];
+    if (e.evictable == evictable) {
+        return;
+    }
+    sub_resident_bucket_locked(e);
+    e.evictable = evictable;
+    add_resident_bucket_locked(e);
 }
 
 void TextureBudget::unregister_texture(uint32_t resource_id) {
@@ -574,6 +645,7 @@ void TextureBudget::unregister_texture(uint32_t resource_id) {
         return;
     }
     const LruEntry& e = lru_nodes_[idx];
+    sub_resident_bucket_locked(e);
     lru_tracked_bytes_ = lru_tracked_bytes_ >= e.bytes ? lru_tracked_bytes_ - e.bytes : 0;
     if (e.pinned && lru_pinned_count_ > 0) {
         --lru_pinned_count_;
@@ -613,6 +685,13 @@ uint64_t TextureBudget::bytes_to_reclaim(uint64_t incoming_bytes) noexcept {
 std::vector<LruEvictCandidate> TextureBudget::select_eviction_candidates(uint64_t current_frame, uint64_t target_bytes,
                                                                          uint32_t max_candidates,
                                                                          uint64_t min_age_frames) {
+    return select_eviction_candidates_filtered(current_frame, target_bytes, max_candidates, min_age_frames, nullptr,
+                                               nullptr, 0u);
+}
+
+std::vector<LruEvictCandidate> TextureBudget::select_eviction_candidates_filtered(
+    uint64_t current_frame, uint64_t target_bytes, uint32_t max_candidates, uint64_t min_age_frames,
+    EvictAcceptFn accept, void* accept_ctx, uint64_t after_tick) {
     std::vector<LruEvictCandidate> out;
     if (max_candidates == 0) {
         return out;
@@ -630,6 +709,9 @@ std::vector<LruEvictCandidate> TextureBudget::select_eviction_candidates(uint64_
             break;
         }
         const LruEntry& e = lru_nodes_[cur];
+        if (after_tick != 0 && e.last_used_tick <= after_tick) {
+            continue;
+        }
         if (e.pinned || !e.evictable || !e.resident) {
             continue;
         }
@@ -642,6 +724,9 @@ std::vector<LruEvictCandidate> TextureBudget::select_eviction_candidates(uint64_
             if (!critical && (current_frame - e.last_used_frame) < min_age_frames) {
                 continue;
             }
+        }
+        if (accept != nullptr && !accept(e.resource_id, accept_ctx)) {
+            continue;
         }
         out.push_back(LruEvictCandidate{e.resource_id, e.bytes, e.last_used_tick, e.last_used_frame});
         accumulated = saturating_add(accumulated, e.bytes);
@@ -659,6 +744,7 @@ void TextureBudget::note_lru_evicted(uint32_t resource_id, uint64_t bytes_reclai
             if (reclaimed == 0) {
                 reclaimed = e.bytes;
             }
+            sub_resident_bucket_locked(e);
             lru_tracked_bytes_ = lru_tracked_bytes_ >= e.bytes ? lru_tracked_bytes_ - e.bytes : 0;
             if (e.pinned && lru_pinned_count_ > 0) {
                 --lru_pinned_count_;
@@ -686,6 +772,7 @@ bool TextureBudget::note_lru_evicted_to_pending(uint32_t resource_id, uint64_t b
         return false;
     }
     const uint64_t reclaimed = bytes_reclaimed != 0 ? bytes_reclaimed : e.bytes;
+    sub_resident_bucket_locked(e);
     e.resident = false;
     pending_.fetch_add(e.bytes, std::memory_order_relaxed);
     ++lru_pending_count_;
@@ -719,6 +806,12 @@ TextureBudgetStats TextureBudget::stats() const noexcept {
         s.lru_evictions = lru_evictions_;
         s.lru_bytes_reclaimed = lru_bytes_reclaimed_;
         s.lru_pinned_textures = lru_pinned_count_;
+        s.evictable_bytes = lru_evictable_bytes_;
+        s.pinned_bytes = lru_pinned_bytes_;
+        s.non_evictable_unpinned_bytes = lru_non_evictable_unpinned_bytes_;
+        s.evictable_count = lru_evictable_count_;
+        s.pinned_count = lru_pinned_resident_count_;
+        s.non_evictable_unpinned_count = lru_non_evictable_unpinned_count_;
         s.pending_textures = lru_pending_count_;
     }
     return s;

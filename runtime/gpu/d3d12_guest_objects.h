@@ -1244,6 +1244,10 @@ public:
     // Serializes teardown of an evictable placed/committed texture in Resource::~Resource() against
     // concurrent VRAM-budget LRU eviction in reclaim_texture_budget_locked() (address_textures_mutex_).
     std::unique_lock<std::mutex> lock_texture_eviction() { return std::unique_lock<std::mutex>(address_textures_mutex_); }
+    // Reclaims cold host textures immediately after a non-deferred texture is created (when
+    // defer_gpu_objects == false), protecting `created_id` from eviction. Fast lock-free no-op
+    // when usage is below the budget trigger.
+    void reclaim_texture_budget_for_created(uint32_t created_id);
     // The census of the live host textures' storage part (gpu/storage_texture_census.h): textures
     // whose create packet is still held are left out (they have no host memory yet).
     gpu::StorageTextureCensus storage_texture_census() const;
