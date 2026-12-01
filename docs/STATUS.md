@@ -128,9 +128,10 @@ are silent**: the decoder's codebooks are not the real ones (0 of 530k frames de
   (mimalloc 2.5.5, #2618, #2624); the boot report has a `host_memory` block (#2622). A cold Dawn cache adds ~9 GiB. A 16 GB host does not
   fit it yet ([NATIVE_PERF_NOTES.md](NATIVE_PERF_NOTES.md#8-memory-host)).
 - **Browser parity stop (#2633, always on).** A native boot ends with `fault_record.kind = browser_parity_limit` when it crosses a Chrome Wasm64
-  ceiling: threads > 64, host private > 12 GiB, GPU local > 3 GiB, DirectStorage stall > 30 s (owner decision, #2419). Native is at ~99 threads
-  (stops at ~3.7 s), ~21.8 GiB private, ~7.9 GiB GPU local, so current `main` does not reach the 3D phase until those come down (#2650, #2629,
-  #2634, #2642 in flight or landed). Builds from before #2633 still run past the guard. Values, owners, how to measure:
+  ceiling: threads > 64, host private > 12 GiB, GPU local > 3 GiB, DirectStorage stall > 30 s (owner decision, #2419). Threads now pass
+  (62 / 64, #2650 / #2656 / #2657 / #2666); the run stops on GPU local ~4.84 GiB at ~53 s, before 3D, with host private at ~92 % (11.1 GiB)
+  and DirectStorage no risk (max 1.28 s). Owner decisions pending: mip drops, recovery journal cap (#2679), a display resolution option.
+  Builds from before #2633 still run past the guard. Per-ceiling owners, peaks line (#2655), `--browser-profile`, how to measure:
   [NATIVE_PERF_NOTES.md](NATIVE_PERF_NOTES.md#10-browser-parity-the-ceilings-native-boots-now-stop-at).
 - **Perf numbers need a quiet host.** A build or test run next to a boot makes it 3.5-7x slower from process start and also
   triggers the title's own pool-exhausted `int3` in a long loading window. The boot lock only serialises boots; `host_loaded` in
