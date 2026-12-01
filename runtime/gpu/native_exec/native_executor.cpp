@@ -4766,7 +4766,27 @@ struct NativeExecutor::Impl {
         if (!*tag && !mem_timeline.due((now_ns() - mem_t0_ns) / 1000000ull)) return;
         playgta6::os::host_memory_set_journal_bytes(stats.journal_bytes);
         playgta6::os::host_memory_sample_periodic();  // peak private commit for the boot report's host_memory
-        mem_timeline.push(memory_sample(tag));
+        const MemorySample sample = memory_sample(tag);
+        mem_timeline.push(sample);
+        trim_dawn_slack(sample);
+    }
+    // Hands back Dawn's pooled-but-unused allocator heaps when they are a large part of the video memory the
+    // device holds (SlackTrimmer, memory_model.h). Runs after a periodic sample, on the executor thread.
+    SlackTrimmer slack_trimmer;
+    uint64_t trim_allocated_before = 0;
+    void trim_dawn_slack(const MemorySample& s) {
+        if (!device || lost) return;
+        const uint64_t now_ms = (now_ns() - mem_t0_ns) / 1000000ull;
+        if (trim_allocated_before != 0) {  // the previous trim asked for a second pass: what it freed so far
+            const uint64_t now_alloc = s.dawn_alloc_allocated;
+            if (now_alloc < trim_allocated_before) stats.dawn_trim_freed_mb += (trim_allocated_before - now_alloc) >> 20;
+            trim_allocated_before = 0;
+        }
+        if (!slack_trimmer.due(now_ms, s.dawn_alloc_allocated, s.dawn_alloc_used)) return;
+        const bool more = dawn::native::ReduceMemoryUsage(device.Get());
+        slack_trimmer.note_run(now_ms, more);
+        ++stats.dawn_trims;
+        trim_allocated_before = s.dawn_alloc_allocated;
     }
     static void memory_sample_json(std::string& j, const MemorySample& s) {
         constexpr uint64_t MB = 1ull << 20;
@@ -14954,6 +14974,8 @@ std::string NativeExecutor::stats_json() const {
     num("recovery_frames_dropped", st.recovery_frames_dropped);
     num("recovery_gpu_resources_reset", st.recovery_gpu_resources_reset);
     num("journal_bytes", st.journal_bytes);
+    num("dawn_trims", st.dawn_trims);
+    num("dawn_trim_freed_mb", st.dawn_trim_freed_mb);
     num("journal_overflows", st.journal_overflows);
     num("journal_create_bytes", st.journal_create_bytes);
     num("journal_budget", st.journal_budget);

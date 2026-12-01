@@ -307,6 +307,8 @@ struct ExecutorStats {
     uint64_t journal_bytes = 0;               // live journal size (creations + content)
     uint64_t journal_create_bytes = 0;        // ... of it creations (shaders, pipelines, layouts, bind groups, ...)
     uint64_t journal_budget = 0;              // the effective budget (recovery_journal_bytes, raised by _auto)
+    uint64_t dawn_trims = 0;                  // ReduceMemoryUsage calls (unused pooled allocator heaps handed back)
+    uint64_t dawn_trim_freed_mb = 0;          // allocator heap bytes (MB) the trims released: allocated before - after
     uint64_t journal_overflows = 0;           // writes that did not fit the budget (their resource's content dropped)
     uint64_t journal_evicted_resources = 0;   // resources whose journaled content was dropped for the budget
     uint64_t journal_evicted_bytes = 0;

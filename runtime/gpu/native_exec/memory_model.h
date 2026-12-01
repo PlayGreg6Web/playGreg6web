@@ -191,6 +191,43 @@ private:
     bool have_peak_ = false;
 };
 
+// When to ask Dawn to free the heaps its D3D12 allocator keeps pooled but unused (dawn::native::
+// ReduceMemoryUsage). A 300 s boot held 8.06 GiB of allocator heaps for 6.48 GiB of objects (#663): the
+// 1.6 GiB difference is video memory the process holds (and, with the driver counting it, private commit)
+// for nothing. The trim runs when `allocated - used` is at least `min_slack` and `min_interval_ms` passed
+// since the last one; Dawn says whether work is left to delete once the GPU finished with it, which asks
+// for one more trim after `retry_ms`.
+struct SlackTrimPolicy {
+    uint64_t min_slack = 512ull << 20;
+    uint64_t min_interval_ms = 20000;
+    uint64_t retry_ms = 2000;
+};
+
+class SlackTrimmer {
+public:
+    explicit SlackTrimmer(SlackTrimPolicy p = {}) : policy_(p) {}
+    bool due(uint64_t now_ms, uint64_t allocated, uint64_t used) const {
+        if (retry_) return now_ms >= last_ms_ + policy_.retry_ms;
+        if (ran_ && now_ms < last_ms_ + policy_.min_interval_ms) return false;
+        return allocated > used && allocated - used >= policy_.min_slack;
+    }
+    // After the trim ran; `more` is ReduceMemoryUsage's return value (objects left to delete).
+    void note_run(uint64_t now_ms, bool more) {
+        ran_ = true;
+        last_ms_ = now_ms;
+        retry_ = more;
+        ++runs_;
+    }
+    uint64_t runs() const { return runs_; }
+
+private:
+    SlackTrimPolicy policy_;
+    bool ran_ = false;
+    bool retry_ = false;
+    uint64_t last_ms_ = 0;
+    uint64_t runs_ = 0;
+};
+
 // Handles DestroyResource dropped from the id tables, kept until the caches are purged of them. `H` is
 // any handle type with Get() (the wgpu C++ wrappers); the set is keyed by the raw pointer and the handle
 // is held so the address cannot be reused by a new object before the purge.

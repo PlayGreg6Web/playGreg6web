@@ -2947,6 +2947,20 @@ void test_memory_model() {
     CHECK(fold.json(1).find("buffer_") == std::string::npos);  // the row limit keeps the biggest only
     CHECK(DawnDumpFold().json() == "[]");
 
+    // Slack trim: needs enough allocated-but-unused heap, rate limited, one retry when Dawn has work left.
+    constexpr uint64_t MiB = 1ull << 20;
+    SlackTrimmer trim;  // 512 MiB slack, 20 s interval, 2 s retry
+    CHECK(!trim.due(1000, 8000 * MiB, 7600 * MiB));  // 400 MiB slack: too little
+    CHECK(!trim.due(1000, 100 * MiB, 800 * MiB));    // used above allocated: no underflow
+    CHECK(trim.due(1000, 8064 * MiB, 6477 * MiB));
+    trim.note_run(1000, false);
+    CHECK(!trim.due(5000, 8064 * MiB, 6477 * MiB) && !trim.due(20999, 8064 * MiB, 6477 * MiB));
+    CHECK(trim.due(21000, 8064 * MiB, 6477 * MiB) && !trim.due(21000, 7000 * MiB, 6900 * MiB));
+    trim.note_run(21000, true);                       // Dawn still has objects to delete: retry soon, whatever the slack
+    CHECK(!trim.due(22999, 7000 * MiB, 6900 * MiB) && trim.due(23000, 7000 * MiB, 6900 * MiB));
+    trim.note_run(23000, false);
+    CHECK(trim.runs() == 3 && !trim.due(23001, 8064 * MiB, 6477 * MiB));
+
     MemoryTimeline tl(8, 1000);
     CHECK(tl.due(0));
     for (uint64_t t = 0; t < 8; ++t) {
