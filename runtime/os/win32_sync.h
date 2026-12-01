@@ -203,6 +203,28 @@ bool GetThreadAffinityMask(Handle thread, uint64_t* out_mask);
 // threads that have never been resumed, and decremented before a thread handle signals exit).
 uint32_t live_guest_thread_count();
 
+// M:N park probe (#2419), measurement only: how many CreateThread threads are blocked right now in
+// a wait an M:N scheduler could park without a host thread (WaitFor*, SleepConditionVariable*,
+// WaitOnAddress, Sleep) whose timeout is INFINITE or at least `min_timeout_ms`. 0 (the default)
+// turns it off; nothing is scheduled differently either way.
+void set_park_probe_min_timeout_ms(uint32_t min_timeout_ms);
+uint32_t park_probe_min_timeout_ms();
+uint32_t parkable_guest_thread_count();
+// CreateThread threads parked in a WaitFor* call for at least `min_blocked_ms` (any timeout).
+uint32_t long_blocked_guest_thread_count(uint32_t min_blocked_ms);
+
+// Counts the calling CreateThread thread in parkable_guest_thread_count() while it lives.
+class ScopedParkableWait {
+public:
+    explicit ScopedParkableWait(uint32_t timeout_ms) noexcept;
+    ~ScopedParkableWait();
+    ScopedParkableWait(const ScopedParkableWait&) = delete;
+    ScopedParkableWait& operator=(const ScopedParkableWait&) = delete;
+
+private:
+    bool counted_ = false;
+};
+
 // ---------------------------------------------------------------------------
 // Vista thread pool (work objects + simple callbacks). Callback environments are accepted and
 // ignored; all callbacks run on the single bounded process pool.

@@ -796,6 +796,80 @@ uint32_t gated_routine(void* param) {
     return r;
 }
 
+struct ParkProbeThread {
+    Handle event = kNullHandle;
+    uint32_t timeout_ms = 0;
+    bool sleep = false;  // Sleep(timeout_ms) instead of waiting on `event`
+};
+
+uint32_t park_probe_routine(void* parameter) {
+    auto* t = static_cast<ParkProbeThread*>(parameter);
+    if (t->sleep) {
+        pg6_win32_sleep(t->timeout_ms);
+    } else {
+        WaitForSingleObject(t->event, t->timeout_ms);
+    }
+    return 0;
+}
+
+bool wait_for_parkable(uint32_t expected) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kLongWait);
+    while (parkable_guest_thread_count() != expected) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+// PG6_PARK_PROBE: CreateThread threads in a wait with a timeout >= the threshold (or INFINITE)
+// count as parkable; shorter waits, host threads and a disabled probe do not.
+void test_park_probe() {
+    CHECK(park_probe_min_timeout_ms() == 0);
+    const Handle gate = CreateEventA(nullptr, true, false, nullptr);
+    CHECK(valid(gate));
+
+    // Off: an INFINITE waiter is not counted.
+    ParkProbeThread off{gate, INFINITE_TIMEOUT, false};
+    const Handle off_thread = CreateThread(nullptr, 0, park_probe_routine, &off, 0, nullptr);
+    std::this_thread::sleep_for(std::chrono::milliseconds(kNegativeWait));
+    CHECK(parkable_guest_thread_count() == 0);
+    CHECK(SetEvent(gate));
+    CHECK(WaitForSingleObject(off_thread, kLongWait) == WAIT_OBJECT_0);
+    CHECK(CloseHandle(off_thread));
+    CHECK(ResetEvent(gate));
+
+    set_park_probe_min_timeout_ms(100);
+    CHECK(park_probe_min_timeout_ms() == 100);
+    ParkProbeThread infinite{gate, INFINITE_TIMEOUT, false};
+    ParkProbeThread long_timed{gate, kLongWait, false};
+    ParkProbeThread short_timed{gate, 99, false};
+    ParkProbeThread sleeper{kNullHandle, 400, true};
+    const Handle a = CreateThread(nullptr, 0, park_probe_routine, &infinite, 0, nullptr);
+    const Handle b = CreateThread(nullptr, 0, park_probe_routine, &long_timed, 0, nullptr);
+    const Handle c = CreateThread(nullptr, 0, park_probe_routine, &short_timed, 0, nullptr);
+    const Handle d = CreateThread(nullptr, 0, park_probe_routine, &sleeper, 0, nullptr);
+    CHECK(valid(a) && valid(b) && valid(c) && valid(d));
+    CHECK(wait_for_parkable(3));  // infinite + long_timed + sleeper; short_timed is below 100 ms
+    CHECK(WaitForSingleObject(gate, kNegativeWait) == WAIT_TIMEOUT);  // a host-thread wait: not counted
+    CHECK(parkable_guest_thread_count() == 3);
+    CHECK(WaitForSingleObject(d, kLongWait) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(c, kLongWait) == WAIT_OBJECT_0);
+    CHECK(parkable_guest_thread_count() == 2);
+    CHECK(long_blocked_guest_thread_count(0) == 2);
+    CHECK(long_blocked_guest_thread_count(60'000) == 0);
+    CHECK(SetEvent(gate));
+    CHECK(WaitForSingleObject(a, kLongWait) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(b, kLongWait) == WAIT_OBJECT_0);
+    CHECK(parkable_guest_thread_count() == 0);
+    CHECK(long_blocked_guest_thread_count(0) == 0);
+    for (const Handle h : {a, b, c, d, gate}) {
+        CHECK(CloseHandle(h));
+    }
+    set_park_probe_min_timeout_ms(0);
+}
+
 void test_threads() {
     CHECK(CreateThread(nullptr, 0, nullptr, nullptr, 0, nullptr) == kNullHandle);
     CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
@@ -2307,6 +2381,7 @@ int main() {
     test_wait_multiple();
     test_condition_variables();
     test_threads();
+    test_park_probe();
     test_thread_pool();
     test_handle_errors();
     test_blocked_wait_census();

@@ -160,6 +160,59 @@ struct WasmThreadPeakTracker {
     }
 };
 WasmThreadPeakTracker g_wasm_thread_peaks;
+
+// PG6_PARK_PROBE=<min timeout ms> (#2419), measurement only: per 1 s parity sample, how many
+// CreateThread threads sit in a wait an M:N scheduler could park (os::win32::ScopedParkableWait)
+// and how many have been parked in one WaitFor* call for >= 1 s. `carriers_peak` is the peak of
+// `exact - parkable`: the em-pthread count if parked guest threads had no host thread.
+// Emitted as top-level `"park_probe"` only when enabled.
+struct ParkProbeTracker {
+    static constexpr uint32_t kLongBlockedMs = 1000;
+
+    void observe(uint32_t exact_wasm) {
+        const uint32_t parkable = os::win32::parkable_guest_thread_count();
+        const uint32_t long_blocked = os::win32::long_blocked_guest_thread_count(kLongBlockedMs);
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++samples_;
+        if (exact_wasm > exact_peak_) {
+            exact_peak_ = exact_wasm;
+            parkable_at_peak_ = parkable;
+            long_blocked_at_peak_ = long_blocked;
+        }
+        carriers_peak_ = std::max(carriers_peak_, exact_wasm - std::min(exact_wasm, parkable));
+        carriers_long_peak_ = std::max(carriers_long_peak_, exact_wasm - std::min(exact_wasm, long_blocked));
+        parkable_min_ = std::min(parkable_min_, parkable);
+        parkable_max_ = std::max(parkable_max_, parkable);
+        long_blocked_max_ = std::max(long_blocked_max_, long_blocked);
+    }
+
+    std::string json() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return "{\"min_timeout_ms\": " + std::to_string(os::win32::park_probe_min_timeout_ms()) +
+               ", \"samples\": " + std::to_string(samples_) +
+               ", \"exact_peak\": " + std::to_string(exact_peak_) +
+               ", \"parkable_at_peak\": " + std::to_string(parkable_at_peak_) +
+               ", \"long_blocked_at_peak\": " + std::to_string(long_blocked_at_peak_) +
+               ", \"carriers_peak\": " + std::to_string(carriers_peak_) +
+               ", \"carriers_long_peak\": " + std::to_string(carriers_long_peak_) +
+               ", \"parkable_min\": " + std::to_string(samples_ != 0 ? parkable_min_ : 0) +
+               ", \"parkable_max\": " + std::to_string(parkable_max_) +
+               ", \"long_blocked_max\": " + std::to_string(long_blocked_max_) + "}";
+    }
+
+private:
+    std::mutex mutex_;
+    uint32_t samples_ = 0;
+    uint32_t exact_peak_ = 0;
+    uint32_t parkable_at_peak_ = 0;
+    uint32_t long_blocked_at_peak_ = 0;
+    uint32_t carriers_peak_ = 0;
+    uint32_t carriers_long_peak_ = 0;
+    uint32_t parkable_min_ = UINT32_MAX;
+    uint32_t parkable_max_ = 0;
+    uint32_t long_blocked_max_ = 0;
+};
+ParkProbeTracker g_park_probe;
 #endif
 
 using os::PageProtect;
@@ -3502,6 +3555,9 @@ std::string build_report() {
 #ifndef __EMSCRIPTEN__
     o += "  \"browser_parity\": {\"peaks\": " + g_parity_peaks.json() + "},\n";
     o += "  \"wasm_threads\": " + g_wasm_thread_peaks.json() + ",\n";
+    if (os::win32::park_probe_min_timeout_ms() != 0) {
+        o += "  \"park_probe\": " + g_park_probe.json() + ",\n";
+    }
 #endif
     if (!build_info_json().empty()) {
         o += "  \"build\": " + build_info_json() + ",\n";
@@ -3960,6 +4016,9 @@ public:
     BrowserParityMonitor() {
         g_parity_peaks.reset();
         g_wasm_thread_peaks.reset();
+        if (const char* probe = std::getenv("PG6_PARK_PROBE"); probe != nullptr && probe[0] != '\0') {
+            os::win32::set_park_probe_min_timeout_ms(static_cast<uint32_t>(std::strtoul(probe, nullptr, 0)));
+        }
         observe_wasm_threads_now();
         thread_ = std::thread([this] { run(); });
     }
@@ -4005,6 +4064,9 @@ private:
             const uint32_t runtime_live = os::live_runtime_wasm_thread_count();
             const uint32_t exact_wasm = os::exact_wasm_equivalent_threads(live_guest_spawned);
             g_wasm_thread_peaks.observe(guest_total, runtime_live, exact_wasm);
+            if (os::win32::park_probe_min_timeout_ms() != 0) {
+                g_park_probe.observe(exact_wasm);
+            }
             const BrowserParityLiveSample sample = make_browser_parity_sample(mem, dstorage, exact_wasm);
             g_parity_peaks.observe(sample, elapsed_ms(), current_milestone_name());
             const BrowserParityBreach breach = check_browser_parity_limits(sample);

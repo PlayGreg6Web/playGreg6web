@@ -230,6 +230,10 @@ struct ThreadInfo {
 
 std::atomic<uint32_t> g_next_thread_index{1};
 std::atomic<uint32_t> g_live_guest_threads{0};
+std::atomic<uint32_t> g_park_probe_min_timeout_ms{0};
+std::atomic<uint32_t> g_parkable_guest_threads{0};
+// Set by thread_trampoline: the calling thread was started by CreateThread.
+thread_local bool t_created_thread = false;
 std::atomic<uint64_t> g_process_affinity_mask{kDefaultProcessAffinityMask};
 
 uint32_t allocate_thread_id() {
@@ -852,9 +856,10 @@ struct BlockedWait {
 #pragma warning(disable : 4324)  // intentional cache-line alignment padding
 #endif
 struct alignas(64) BlockedWaitRecord {
-    explicit BlockedWaitRecord(uint32_t tid) : thread_id(tid) {}
+    BlockedWaitRecord(uint32_t tid, bool created) : thread_id(tid), created_thread(created) {}
 
     uint32_t thread_id = 0;
+    const bool created_thread;  // started by CreateThread
     std::mutex mutex;
     std::atomic<bool> active{false};
     BlockedWait wait;
@@ -875,7 +880,7 @@ BlockedWaits& blocked_waits() {
 
 BlockedWaitRecord& current_thread_blocked_wait(uint32_t thread_id) {
     if (!t_thread.blocked_wait) [[unlikely]] {
-        auto rec = std::make_shared<BlockedWaitRecord>(thread_id);
+        auto rec = std::make_shared<BlockedWaitRecord>(thread_id, t_created_thread);
         BlockedWaits& census = blocked_waits();
         {
             std::lock_guard<std::mutex> guard(census.mutex);
@@ -901,7 +906,7 @@ public:
     ScopedBlockedWait(uint32_t thread_id, const WaitBlock& block, const Handle* handles,
                       const std::shared_ptr<DispatcherObject>* objects, uint32_t count, bool wait_all,
                       uint32_t timeout_ms)
-        : record_(current_thread_blocked_wait(thread_id)) {
+        : record_(current_thread_blocked_wait(thread_id)), parkable_(timeout_ms) {
         std::lock_guard<std::mutex> guard(record_.mutex);
         BlockedWait& w = record_.wait;
         w.block = &block;
@@ -935,6 +940,7 @@ public:
 
 private:
     BlockedWaitRecord& record_;
+    const ScopedParkableWait parkable_;
 };
 
 const char* object_type_name(ObjectType type) {
@@ -1483,6 +1489,7 @@ bool sleep_on_condition_variable(uint64_t key,
         std::unique_lock<std::mutex> lock(bucket.mutex);
         if (!waiter.signaled && (infinite || timeout_ms != 0)) {
             const ScopedBlockedSync diag(fast_current_thread_id(), diag_kind, key);
+            const ScopedParkableWait parkable(timeout_ms);
             if (infinite) {
                 waiter.cv.wait(lock, [&]() { return waiter.signaled; });
             } else {
@@ -1749,6 +1756,7 @@ void thread_trampoline(std::shared_ptr<ThreadObject> self) {
     playgta6::os::name_this_thread(L"pg6-guest-thread");
     t_thread.info = self->info;
     t_thread_id = self->info->id;
+    t_created_thread = true;
     {
         std::unique_lock<std::mutex> lock(self->lock);
         self->resume_cv.wait(lock, [&]() { return self->suspend_count == 0; });
@@ -2293,6 +2301,7 @@ bool WaitOnAddress(volatile void* address,
             bucket.unlink(&waiter);
             return true;
         }
+        const ScopedParkableWait parkable(timeout_ms);
         if (infinite) {
             waiter.cv.wait(lock, [&]() { return waiter.woken; });
         } else {
@@ -2521,6 +2530,54 @@ bool GetThreadAffinityMask(Handle thread, uint64_t* out_mask) {
 
 uint32_t live_guest_thread_count() {
     return g_live_guest_threads.load(std::memory_order_acquire);
+}
+
+void set_park_probe_min_timeout_ms(uint32_t min_timeout_ms) {
+    g_park_probe_min_timeout_ms.store(min_timeout_ms, std::memory_order_relaxed);
+}
+
+uint32_t park_probe_min_timeout_ms() {
+    return g_park_probe_min_timeout_ms.load(std::memory_order_relaxed);
+}
+
+uint32_t parkable_guest_thread_count() {
+    return g_parkable_guest_threads.load(std::memory_order_acquire);
+}
+
+uint32_t long_blocked_guest_thread_count(uint32_t min_blocked_ms) {
+    std::vector<std::shared_ptr<BlockedWaitRecord>> live_records;
+    {
+        BlockedWaits& census = blocked_waits();
+        std::lock_guard<std::mutex> guard(census.mutex);
+        for (const auto& wp : census.records) {
+            if (auto sp = wp.lock(); sp && sp->created_thread) {
+                live_records.push_back(std::move(sp));
+            }
+        }
+    }
+    const int64_t min_since_ns = steady_ns() - int64_t{min_blocked_ms} * 1'000'000;
+    uint32_t count = 0;
+    for (const auto& rec : live_records) {
+        std::lock_guard<std::mutex> guard(rec->mutex);
+        if (rec->active.load(std::memory_order_relaxed) && rec->wait.since_ns <= min_since_ns) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+ScopedParkableWait::ScopedParkableWait(uint32_t timeout_ms) noexcept {
+    const uint32_t min_timeout_ms = g_park_probe_min_timeout_ms.load(std::memory_order_relaxed);
+    counted_ = t_created_thread && min_timeout_ms != 0 && timeout_ms >= min_timeout_ms;
+    if (counted_) {
+        g_parkable_guest_threads.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+ScopedParkableWait::~ScopedParkableWait() {
+    if (counted_) {
+        g_parkable_guest_threads.fetch_sub(1, std::memory_order_release);
+    }
 }
 
 // ---------------------------------------------------------------------------
