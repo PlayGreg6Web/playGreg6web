@@ -1,4 +1,5 @@
 #include "os/audio_out_wasapi.h"
+#include "os/host_alloc_tags.h"
 #include "os/thread_name.h"
 
 #include <algorithm>
@@ -364,6 +365,7 @@ struct Wasapi::Impl {
 
     void run() {
         playgta6::os::name_this_thread(L"pg6-audio-out");
+        playgta6::os::host_alloc_set_thread_tag(playgta6::os::HostAllocTag::Audio);
         boost_render_thread();
         const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         const bool thread_com = SUCCEEDED(co);

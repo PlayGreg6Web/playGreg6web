@@ -23,6 +23,7 @@
 
 #include "os/guest_heap.h"
 #include "os/guest_window.h"
+#include "os/host_alloc_tags.h"
 #include "os/httpfs_mailbox.h"
 #include "os/thread_name.h"
 #include "os/vmem.h"
@@ -1905,6 +1906,7 @@ public:
     }
 
     Pg6HResult read_at(uint64_t offset, void* dst, uint32_t size) {
+        const HostAllocTagScope alloc_tag(HostAllocTag::DStorage);
         if (size == 0) {
             return S_OK_HR;
         }
@@ -2104,6 +2106,7 @@ public:
     }
 
     void EnqueueRequest(const Pg6DStorageRequest* request) override {
+        const HostAllocTagScope alloc_tag(HostAllocTag::DStorage);
         if (request == nullptr) {
             return;
         }
@@ -2170,6 +2173,7 @@ public:
     }
 
     void Submit() override {
+        const HostAllocTagScope alloc_tag(HostAllocTag::DStorage);
         std::vector<QueueItem> batch;
         {
             std::lock_guard<std::mutex> lock(mutex_);

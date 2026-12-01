@@ -24,6 +24,12 @@ using HostAllocCollectFn = void (*)(bool force);
 void set_host_alloc_collect_provider(HostAllocCollectFn fn);
 bool host_alloc_collect(bool force);
 
+// Per-subsystem attribution of the mimalloc heap (os/host_alloc_tags.h), reported as
+// `host_memory.mimalloc_tags`. `mi_committed`: mimalloc's committed bytes at the report (0: unknown).
+// Returns the JSON object, "" when the attribution is off.
+using HostAllocTagsFn = std::string (*)(uint64_t mi_committed);
+void set_host_alloc_tags_provider(HostAllocTagsFn fn);
+
 // Threads of this process with their stack reservation / commit. False when unavailable.
 bool thread_stack_summary(ThreadStackSummary* out);
 

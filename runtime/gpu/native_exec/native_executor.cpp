@@ -81,6 +81,7 @@
 #include "gpu/native_exec/target_dump_model.h"
 #include "gpu/native_exec/stream_model.h"
 #include "gpu/native_exec/usage_scope_model.h"
+#include "os/host_alloc_tags.h"
 #include "os/host_memory.h"
 #include "os/process_memory.h"
 #include "os/thread_name.h"
@@ -88,6 +89,31 @@
 namespace playgta6::gpu::native_exec {
 
 namespace {
+
+// The host allocation tag (os/host_alloc_tags.h) of the allocations a packet's handling makes.
+playgta6::os::HostAllocTag exec_alloc_tag(uint16_t op) {
+    using playgta6::os::HostAllocTag;
+    switch (static_cast<GpuOpcode>(op)) {
+        case GpuOpcode::CreateShaderModule:
+            return HostAllocTag::ExecShader;
+        case GpuOpcode::CreateRenderPipeline:
+        case GpuOpcode::CreateComputePipeline:
+        case GpuOpcode::CreateRenderPipeline2:
+        case GpuOpcode::CreateComputePipeline2:
+            return HostAllocTag::ExecPipeline;
+        case GpuOpcode::CreateBuffer:
+        case GpuOpcode::WriteBuffer:
+        case GpuOpcode::DestroyResource:
+        case GpuOpcode::CreateTexture:
+        case GpuOpcode::CreateTexture2:
+        case GpuOpcode::WriteTexture:
+        case GpuOpcode::CreateSampler:
+        case GpuOpcode::CreateSampler2:
+            return HostAllocTag::ExecResource;
+        default:
+            return HostAllocTag::ExecDispatch;
+    }
+}
 
 // Shader-worker jobs plus async pipeline compiles handed out and not finished (compile_idle()). Signed: a
 // late callback of a torn-down executor may land after the count was reset.
@@ -3247,6 +3273,7 @@ struct NativeExecutor::Impl {
 
     void journal_record(const Packet& p) {
         if (!journaled_opcode(p.opcode) || journal_budget == 0 || p.payload_bytes < 4 || !p.payload) return;
+        const playgta6::os::HostAllocTagScope alloc_tag(playgta6::os::HostAllocTag::ExecJournal);
         uint32_t id;
         std::memcpy(&id, p.payload, 4);
         const bool buf_write = p.opcode == static_cast<uint16_t>(GpuOpcode::WriteBuffer);
@@ -4974,6 +5001,7 @@ struct NativeExecutor::Impl {
 
     bool dispatch_op(const Packet& p) {
         const uint16_t op = p.opcode;
+        const playgta6::os::HostAllocTagScope alloc_tag(exec_alloc_tag(op));
         bool handled = true;
         const uint32_t n = p.payload_bytes;
         switch (static_cast<GpuOpcode>(op)) {
@@ -7852,6 +7880,7 @@ struct NativeExecutor::Impl {
 
     void replay_note_module(const wgpu::ShaderModule& m, ReplayModule src) {
         if (!replay_recording || !m) return;
+        const playgta6::os::HostAllocTagScope alloc_tag(playgta6::os::HostAllocTag::ExecReplay);
         std::lock_guard<std::mutex> lock(replay_reg_mu);
         if (src.kind == kReplayModuleText) {
             if (replay_text_bytes + src.text.size() > kReplayMaxTextBytes) {
@@ -7893,6 +7922,7 @@ struct NativeExecutor::Impl {
         replay_text_bytes = 0;
     }
     void replay_note_pack_module(const ShaderEntry& e) {
+        const playgta6::os::HostAllocTagScope alloc_tag(playgta6::os::HostAllocTag::ExecReplay);
         if (!replay_recording || !e.hash) return;
         ReplayModule rm;
         rm.kind = kReplayModulePack;
@@ -7940,6 +7970,7 @@ struct NativeExecutor::Impl {
     std::shared_ptr<ReplayCapture> replay_capture(const wgpu::RenderPipelineDescriptor* rd,
                                                   const wgpu::ComputePipelineDescriptor* cd) {
         if (!replay_recording) return nullptr;
+        const playgta6::os::HostAllocTagScope alloc_tag(playgta6::os::HostAllocTag::ExecReplay);
         auto c = std::make_shared<ReplayCapture>();
         std::lock_guard<std::mutex> lock(replay_reg_mu);
         const ReplayModuleLookup modules = [&](WGPUShaderModule m, uint64_t* key) {
@@ -8183,6 +8214,7 @@ struct NativeExecutor::Impl {
         if (replay_save_thread.joinable()) replay_save_thread.join();
         ++replay_saves;
         auto job = [rec = replay_rec, path = replay_path, id = replay_pack_id] {
+            const playgta6::os::HostAllocTagScope alloc_tag(playgta6::os::HostAllocTag::ExecReplay);
             if (!write_replay_file(path, encode_replay_file(rec->snapshot(id))))
                 std::fprintf(stderr, "[native_exec] pipeline replay: cannot write %s\n", path.c_str());
         };
@@ -8343,6 +8375,7 @@ struct NativeExecutor::Impl {
     // Between packets: builds every deferred pipeline whose shaders finished, so Dawn starts
     // compiling it ahead of its first use. Cheap when no worker finished anything since the last call.
     void pump_deferred() {
+        const playgta6::os::HostAllocTagScope alloc_tag(playgta6::os::HostAllocTag::ExecPipeline);
         drain_worker_errors();
         if (deferred_render.empty() && deferred_compute.empty()) return;
         const uint64_t done = shader_workers.completed();

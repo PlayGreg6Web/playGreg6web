@@ -18,6 +18,8 @@
 #include <thread>
 #include <vector>
 
+#include "os/host_alloc_tags.h"
+
 namespace playgta6::gpu::native_exec {
 
 // Worker count for `hw` hardware threads: a quarter of them, 1..2 (kept bounded for the
@@ -107,6 +109,7 @@ public:
 
 private:
     void run() {
+        playgta6::os::host_alloc_set_thread_tag(playgta6::os::HostAllocTag::ExecShader);
         for (;;) {
             std::function<void()> job;
             {

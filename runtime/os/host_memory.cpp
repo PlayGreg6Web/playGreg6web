@@ -19,6 +19,7 @@ namespace {
 
 std::atomic<HostAllocStatsFn> g_alloc_stats{nullptr};
 std::atomic<HostAllocCollectFn> g_alloc_collect{nullptr};
+std::atomic<HostAllocTagsFn> g_alloc_tags{nullptr};
 std::atomic<HostMemoryNamedFn> g_named{nullptr};
 std::atomic<HostMemoryExtraFn> g_extra{nullptr};
 std::atomic<uint64_t> g_arena_lo{0}, g_arena_hi{0};
@@ -52,6 +53,7 @@ bool host_alloc_collect(bool force) {
     fn(force);
     return true;
 }
+void set_host_alloc_tags_provider(HostAllocTagsFn fn) { g_alloc_tags.store(fn, std::memory_order_release); }
 void set_host_memory_named_provider(HostMemoryNamedFn fn) { g_named.store(fn, std::memory_order_relaxed); }
 void set_host_memory_extra_provider(HostMemoryExtraFn fn) { g_extra.store(fn, std::memory_order_relaxed); }
 void host_memory_set_journal_bytes(uint64_t bytes) { g_journal_bytes.store(bytes, std::memory_order_relaxed); }
@@ -229,6 +231,13 @@ std::string host_memory_report_json_now() {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_peak.note(end);
     std::string json = host_memory_report_json(g_peak, end, g_compile);
+    if (const HostAllocTagsFn fn = g_alloc_tags.load(std::memory_order_acquire)) {
+        const std::string tags = fn(end.mi.valid ? end.mi.committed : 0);
+        if (!tags.empty() && json.size() > 1 && json.back() == '}') {
+            json.pop_back();
+            json += ", \"mimalloc_tags\": " + tags + "}";
+        }
+    }
     if (const HostMemoryExtraFn fn = g_extra.load(std::memory_order_relaxed)) {
         const std::string extra = fn();
         if (!extra.empty() && json.size() > 1 && json.back() == '}') {

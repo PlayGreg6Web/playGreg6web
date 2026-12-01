@@ -26,6 +26,7 @@
 
 #include "gpu/gfx10_detile.h"
 #include "os/guest_window.h"
+#include "os/host_alloc_tags.h"
 #include "os/thread_spans.h"
 #include "os/os_shim.h"
 #include "os/win32_kernel.h"
@@ -3052,6 +3053,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                     } else {
                         // Update shadow directly from the live view while holding the arena lock,
                         // avoiding an intermediate scratch copy and redundant vector compare.
+                        const os::HostAllocTagScope alloc_tag(os::HostAllocTag::GuestShadow);
                         r.shadow.assign(view.data(), view.data() + r.size);
                         changed = true;
                         have_bytes = true;
@@ -3062,6 +3064,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                 flush_bytes_scratch_.resize(static_cast<size_t>(r.size));
                 if (com::read_guest(cpu, flush_bytes_scratch_.data(), flush_bytes_scratch_.size()) &&
                     flush_bytes_scratch_ != r.shadow) {
+                    const os::HostAllocTagScope alloc_tag(os::HostAllocTag::GuestShadow);
                     r.shadow.assign(flush_bytes_scratch_.begin(), flush_bytes_scratch_.end());
                     changed = true;
                 }
@@ -4752,6 +4755,7 @@ bool Resource::shadow_same(uint64_t off, const uint8_t* live, uint64_t n) const 
 }
 
 void Resource::shadow_store(uint64_t off, const uint8_t* src, uint64_t n) {
+    const os::HostAllocTagScope alloc_tag(os::HostAllocTag::GuestShadow);
     while (n != 0) {
         const size_t index = static_cast<size_t>(off / kShadowChunk);
         const uint64_t in_chunk = off % kShadowChunk;

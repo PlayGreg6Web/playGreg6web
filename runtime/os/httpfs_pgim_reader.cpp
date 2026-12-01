@@ -1,4 +1,5 @@
 #include "os/httpfs_pgim_reader.h"
+#include "os/host_alloc_tags.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -257,6 +258,7 @@ bool load_httpfs_file_bounded(const HttpfsReaderOps& ops,
                               std::vector<uint8_t>& out,
                               std::string& error_out,
                               HttpfsLoadStats* stats_out) {
+    const HostAllocTagScope alloc_tag(HostAllocTag::FileCache);
     out.clear();
     error_out.clear();
     HttpfsLoadStats stats{};

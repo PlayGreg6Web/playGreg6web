@@ -1,6 +1,7 @@
 // playgta6_host_alloc: operator new / delete of a binary linking it allocate from mimalloc.
 #include <mimalloc.h>
 
+#include "os/host_alloc_tags.h"
 #include "os/host_memory.h"
 
 #include <atomic>
@@ -25,6 +26,7 @@ namespace {
 std::atomic<HostAllocCollectFn> g_registered_collect{nullptr};
 }  // namespace
 void set_host_alloc_stats_provider(HostAllocStatsFn) {}
+void set_host_alloc_tags_provider(HostAllocTagsFn) {}
 void set_host_alloc_collect_provider(HostAllocCollectFn fn) {
     g_registered_collect.store(fn, std::memory_order_release);
 }
@@ -125,6 +127,29 @@ int main() {
         }
         check(playgta6::os::host_alloc_collect(true), "host_alloc_collect(true) is registered and runs");
         check(playgta6::os::host_alloc_collect(false), "host_alloc_collect(false) is registered and runs");
+    }
+
+    // The tag attribution sees a block allocated inside a tag scope and forgets it when it is freed.
+    {
+        using namespace playgta6::os;
+        HostAllocTracker* t = g_host_alloc_tracker.load();
+        check(t != nullptr, "the allocation tracker is enabled");
+        if (t != nullptr) {
+            const size_t audio = static_cast<size_t>(HostAllocTag::Audio);
+            const int64_t before = t->tag_totals(audio).live;
+            std::vector<std::unique_ptr<char[]>> blocks;
+            {
+                HostAllocTagScope scope(HostAllocTag::Audio);
+                for (int i = 0; i < 16; ++i) blocks.emplace_back(new char[size_t{4} << 20]);  // above the sampling gap: all recorded
+            }
+            const int64_t held = t->tag_totals(audio).live - before;
+            check(held >= (60 << 20) && held <= (68 << 20), "blocks of a tag scope are attributed to the tag");
+            check(t->tag_totals(static_cast<size_t>(HostAllocTag::Untagged)).live < held + (64 << 20), "other tags do not take them");
+            blocks.clear();
+            check(t->tag_totals(audio).live == before, "freed blocks leave the tag");
+            const std::string json = host_alloc_tags_json(*t, 0, nullptr);
+            check(json.find("\"audio\"") != std::string::npos, "the report JSON names the tags");
+        }
     }
 
 #if defined(_WIN32)

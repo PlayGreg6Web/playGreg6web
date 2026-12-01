@@ -6,7 +6,17 @@
 #ifndef __EMSCRIPTEN__
 #include <mimalloc.h>
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <new>
+#include <string>
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
+#include "os/host_alloc_tags.h"
 
 namespace {
 
@@ -78,9 +88,61 @@ void collect_provider(bool force) {
     mi_collect(force);
 }
 
+// "module.exe+0xrva" of a return address (the offline symbolizer, tools/minidump_stack.py's dbghelp wrapper,
+// resolves it against the harness PDB; nothing is loaded here).
+std::string describe_address(uintptr_t addr) {
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCSTR>(addr), &mod) ||
+        mod == nullptr) {
+        return "?";
+    }
+    char path[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameA(mod, path, MAX_PATH);
+    const char* base = path;
+    for (const char* c = path; c < path + n; ++c) {
+        if (*c == '\\' || *c == '/') base = c + 1;
+    }
+    std::string name;
+    for (const char* c = base; *c != '\0'; ++c) {
+        if (*c != '"' && *c != '\\' && static_cast<unsigned char>(*c) >= 0x20 && static_cast<unsigned char>(*c) < 0x7f) name += *c;
+    }
+    char off[24];
+    std::snprintf(off, sizeof(off), "+0x%llx", static_cast<unsigned long long>(addr - reinterpret_cast<uintptr_t>(mod)));
+    return name + off;
+}
+
+void* zeroed_alloc(size_t bytes, size_t align) { return mi_zalloc_aligned(bytes, align); }
+
+// PG6_HOST_ALLOC_TAGS=0 turns the attribution off; PG6_HOST_ALLOC_TAG_INTERVAL_KB sets the sampling gap.
+void enable_tags() {
+    const char* off = std::getenv("PG6_HOST_ALLOC_TAGS");
+    if (off != nullptr && off[0] == '0') return;
+    uint64_t interval = uint64_t{128} << 10;
+    if (const char* kb = std::getenv("PG6_HOST_ALLOC_TAG_INTERVAL_KB")) {
+        const unsigned long long v = std::strtoull(kb, nullptr, 10);
+        if (v != 0) interval = v << 10;
+    }
+    void* mem = mi_zalloc_aligned(sizeof(playgta6::os::HostAllocTracker), 64);
+    if (mem == nullptr) return;
+    auto* t = new (mem) playgta6::os::HostAllocTracker();
+    // 2^17 buckets x 4 entries (8 MiB): ~100k live samples of a 12 GiB heap at 128 KiB; a 2^22-bit (512 KiB)
+    // filter keeps a free's check in the cache.
+    if (!t->init(interval, 17, 22, &zeroed_alloc)) return;
+    playgta6::os::g_host_alloc_tracker.store(t, std::memory_order_release);
+}
+
+std::string tags_provider(uint64_t mi_committed) {
+    const playgta6::os::HostAllocTracker* t = playgta6::os::g_host_alloc_tracker.load(std::memory_order_acquire);
+    if (t == nullptr) return std::string();
+    return playgta6::os::host_alloc_tags_json(*t, mi_committed, &describe_address);
+}
+
 [[maybe_unused]] const bool registered = [] {
+    enable_tags();
     playgta6::os::set_host_alloc_stats_provider(&provider);
     playgta6::os::set_host_alloc_collect_provider(&collect_provider);
+    playgta6::os::set_host_alloc_tags_provider(&tags_provider);
     return true;
 }();
 
