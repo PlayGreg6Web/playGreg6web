@@ -1592,7 +1592,8 @@ void StateBridgeDevice::register_pipeline_layout(uint64_t first_shader, uint64_t
     std::lock_guard lock(objects_mutex_);
     PipelineLayoutRecord* layout = intern_pipeline_layout_locked(desc);
     if (layout != nullptr) {
-        layouts_by_shaders_[ShaderPairKey{first_shader, second_shader}] = layout;
+        layouts_by_shaders_[ShaderPairKey{first_shader, second_shader}] =
+            ShaderLayoutEntry{layout, desc.rect_list_expanded};
     }
 }
 
@@ -1812,10 +1813,21 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::intern_pipeline_layo
     return layout;
 }
 
-StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::find_layout(uint64_t first_shader, uint64_t second_shader) {
+StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::find_layout(uint64_t first_shader,
+                                                                        uint64_t second_shader,
+                                                                        bool* out_rect_list_expanded) {
     std::lock_guard lock(objects_mutex_);
     const auto it = layouts_by_shaders_.find(ShaderPairKey{first_shader, second_shader});
-    return it == layouts_by_shaders_.end() ? nullptr : it->second;
+    if (it == layouts_by_shaders_.end()) {
+        if (out_rect_list_expanded != nullptr) {
+            *out_rect_list_expanded = false;
+        }
+        return nullptr;
+    }
+    if (out_rect_list_expanded != nullptr) {
+        *out_rect_list_expanded = it->second.rect_list_expanded;
+    }
+    return it->second.layout;
 }
 
 void StateBridgeDevice::ensure_layout_emitted(PipelineLayoutRecord* layout, CommandEncoder& encoder) {
@@ -3287,6 +3299,7 @@ const char* indirect_clamp_wgsl() noexcept {
     // them cut at 2^22 is ~24G invocations, far past the ~2 s Windows' TDR allows.
     return R"(const MAX_DRAW_WORK: u32 = 67108864u;
 const MAX_GROUPS: u32 = 262144u;
+const MAX_RECTLIST_START_RECTS: u32 = 715827882u;
 fn cut_instances(per_instance: u32, instances: u32) -> u32 {
     if (per_instance == 0u || instances <= MAX_DRAW_WORK / per_instance) {
         return instances;
@@ -3350,6 +3363,13 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
         let vertices = min(dst[out], MAX_DRAW_WORK);
         dst[out] = vertices;
         dst[out + 1u] = cut_instances(vertices, dst[out + 1u]);
+    } else if (p.kind == 4u) {
+        let rects = min(dst[out] / 3u, MAX_DRAW_WORK / 6u);
+        let vertices = rects * 6u;
+        dst[out] = vertices;
+        dst[out + 1u] = cut_instances(vertices, dst[out + 1u]);
+        let start_rects = min(dst[out + 2u] / 3u, MAX_RECTLIST_START_RECTS);
+        dst[out + 2u] = start_rects * 6u;
     } else if (p.kind == 1u) {
         let first = dst[out + 2u];
         var indices = 0u;
@@ -4704,7 +4724,7 @@ std::unique_ptr<GraphicsPipelineState> StateBridgeDevice::create_graphics_pipeli
     if (!vs_known || !ps_known) {
         state->diagnostics_ |= BridgeDiag::UnknownShaderModule;
     }
-    state->layout_ = find_layout(desc.vs, desc.ps);
+    state->layout_ = find_layout(desc.vs, desc.ps, &state->rect_list_expanded_);
     if (state->layout_ == nullptr) {
         state->diagnostics_ |= BridgeDiag::MissingPipelineLayout;
     } else if (root_signature == nullptr) {
@@ -8070,15 +8090,56 @@ void CommandListBridge::apply_input_assembler(bool indexed) {
     }
 }
 
+namespace {
+constexpr uint32_t kD3DTopologyRectList = 17u;
+constexpr uint32_t kMaxRectListStartRects = 0x2AAAAAAAu;  // 715827882 * 6 == 0xFFFFFFFCu (no u32 overflow)
+
+uint32_t expand_rect_list_vertex_count(uint32_t vertices) noexcept {
+    return std::min<uint32_t>(vertices / 3u, kMaxRectListStartRects) * 6u;
+}
+
+// Xbox DI_PT_RECTLIST (topology 17) has no WebGPU equivalent: temporarily switches the state
+// tracker to TriangleList during pipeline preparation and restores the guest topology on exit.
+struct RectListTopologyGuard {
+    pso::CommandListStateTracker& tracker;
+    pso::D3DPrimitiveTopology saved = pso::D3DPrimitiveTopology::Undefined;
+    bool active = false;
+    ~RectListTopologyGuard() {
+        if (active) {
+            tracker.IASetPrimitiveTopology(saved);
+        }
+    }
+};
+}  // namespace
+
+bool CommandListBridge::is_rect_list_expanded_draw() const noexcept {
+    return graphics_pso_ != nullptr && graphics_pso_->rect_list_expanded_ &&
+           static_cast<uint32_t>(tracker_.variant_state().topology) == kD3DTopologyRectList;
+}
+
 void CommandListBridge::DrawInstanced(uint32_t vertex_count_per_instance,
                                       uint32_t instance_count,
                                       uint32_t start_vertex_location,
                                       uint32_t start_instance_location) {
-    if (!writable() || !prepare_render_draw()) {
+    if (!writable()) {
+        return;
+    }
+    const bool expand_rect_list = is_rect_list_expanded_draw();
+    RectListTopologyGuard rect_list_guard{tracker_};
+    if (expand_rect_list) {
+        rect_list_guard.saved = tracker_.variant_state().topology;
+        rect_list_guard.active = true;
+        tracker_.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
+    }
+    if (!prepare_render_draw()) {
         return;
     }
     apply_input_assembler(false);
-    encoder_.draw(vertex_count_per_instance, instance_count, start_vertex_location, start_instance_location);
+    const uint32_t draw_verts =
+        expand_rect_list ? expand_rect_list_vertex_count(vertex_count_per_instance) : vertex_count_per_instance;
+    const uint32_t draw_start =
+        expand_rect_list ? expand_rect_list_vertex_count(start_vertex_location) : start_vertex_location;
+    encoder_.draw(draw_verts, instance_count, draw_start, start_instance_location);
     ++stats_.draws;
 }
 
@@ -8488,7 +8549,7 @@ void encode_clamp_pass(CommandEncoder& enc, uint32_t pipeline, uint32_t params_r
 }  // namespace
 
 bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t count, uint32_t* ring,
-                                            uint32_t* out_offset) {
+                                            uint32_t* out_offset, bool rect_list_expand) {
     // Backlog 41: clamps of plain draws are batched. The first of a run is recorded inline and
     // reserves patchable slots behind it; later executions whose argument buffers were not written
     // in between put their clamp into one of those slots, ahead of the draws between, instead of
@@ -8521,12 +8582,15 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
         index_limit = mesh_pso_->output_.max_primitives * 3u;  // draw vertices per group
         group_limit = mesh_max_groups(mesh_pso_->output_);
     }
+    const uint32_t clamp_kind = (e.kind == IndirectKind::Draw && rect_list_expand)
+                                    ? kIndirectClampKindDrawRectListExpanded
+                                    : static_cast<uint32_t>(e.kind);
     const uint32_t params[8] = {static_cast<uint32_t>(e.args_offset / 4u) + e.work_word,
                                 e.stride / 4u,
                                 count,
                                 static_cast<uint32_t>(e.count_offset / 4u),
                                 e.count_buffer != 0 ? 1u : 0u,
-                                static_cast<uint32_t>(e.kind),
+                                clamp_kind,
                                 index_limit,
                                 group_limit};
     bool wrapped = false;
@@ -8638,7 +8702,8 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
     if (constants && !emit_indirect_constants(e, count, &constants_chunk, &constants_window)) {
         return skip();
     }
-    emit_indirect_clamp(e, count, &ring, &base);
+    const bool rect_list_expand = e.kind == IndirectKind::Draw && is_rect_list_expanded_draw();
+    emit_indirect_clamp(e, count, &ring, &base, rect_list_expand);
     if (e.kind == IndirectKind::DispatchMesh) {
         // Per command: the mesh stage as compute (dispatch record), then the draw over its output.
         for (uint32_t i = 0; i < count; ++i) {
@@ -8693,19 +8758,8 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
     }
     // Xbox DI_PT_RECTLIST (topology 17) has no WebGPU equivalent: prepare the render pipeline as
     // TriangleList (matching prepare_mesh_draw and avoiding PipelineDiag::InvalidEnumValue) and
-    // restore the guest topology on scope exit. Vertex/index counts remain unmodified so procedural
-    // vertex_index rect-list shaders that divide vertex_index by 3 stay strictly in bounds.
-    struct RectListTopologyGuard {
-        pso::CommandListStateTracker& tracker;
-        pso::D3DPrimitiveTopology saved = pso::D3DPrimitiveTopology::Undefined;
-        bool active = false;
-        ~RectListTopologyGuard() {
-            if (active) {
-                tracker.IASetPrimitiveTopology(saved);
-            }
-        }
-    };
-    constexpr uint32_t kD3DTopologyRectList = 17u;
+    // restore the guest topology on scope exit. When the VS has rect_list_expanded == true (PR
+    // #2752), emit_indirect_clamp above ran with p.kind == 4u to expand 3-vertex rects to 6.
     RectListTopologyGuard rect_list_guard{tracker_};
     if (e.kind == IndirectKind::Draw || e.kind == IndirectKind::DrawIndexed) {
         const pso::D3DPrimitiveTopology cur = tracker_.variant_state().topology;

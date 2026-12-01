@@ -242,6 +242,10 @@ struct PipelineLayoutDesc {
     bool ro_pack = false;
     uint32_t ro_pack_visibility = 0;  // GpuShaderStageBits for @group(3) @binding(5)
     std::vector<LayoutBinding> ro_pack_entries;  // slot 0..N-1 in ascending slot order
+    // Procedural D3D_PRIMITIVE_TOPOLOGY_RECTLIST 6-vertex VS expansion (#663, PR #2752):
+    // the vertex stage wraps 3-vertex rects into 6 vertices (2 triangles), so RECTLIST draws
+    // (direct and ExecuteIndirect) expand vertex count (N / 3) * 6.
+    bool rect_list_expanded = false;
     // Warm-list replay only (interning ignores them): the layout is the G66 mesh extension of the
     // pipeline layout `groups` describes (mesh_layout(base, mesh_visibility, mesh_binding_type)).
     bool mesh = false;
@@ -453,6 +457,9 @@ inline constexpr uint32_t kIndirectRingBytes = 1u << 18;
 inline constexpr uint32_t kIndirectWindowBytes = kMaxIndirectCommands * 28u;
 // Encoded size of one clamp pass (params write, pipeline, bind group, dispatch): a batch slot.
 inline constexpr uint32_t kIndirectClampSlotBytes = 120;
+// Clamp shader `p.kind` value for procedural RECTLIST 6-vertex expanded DrawIndirect (#663):
+// expands vertex_count -> (vertex_count / 3) * 6 and first_vertex -> (first_vertex / 3) * 6.
+inline constexpr uint32_t kIndirectClampKindDrawRectListExpanded = 4u;
 // Bytes the clamp pass writes per command of `kind` (the stride of the indirect packets' records).
 uint32_t indirect_output_bytes(IndirectKind kind) noexcept;
 // The clamp compute shader (entry point cs_main, workgroup size 64).
@@ -1065,7 +1072,8 @@ private:
     void compact_device_shared_links_locked();
     void compact_warm_shared_lru_locked();
     bool resolve_view_descriptor(uint64_t cpu_handle, d3d::DescriptorKind kind, d3d::ViewDescriptor* out) const;
-    PipelineLayoutRecord* find_layout(uint64_t first_shader, uint64_t second_shader);
+    PipelineLayoutRecord* find_layout(uint64_t first_shader, uint64_t second_shader,
+                                      bool* out_rect_list_expanded = nullptr);
     uint32_t module_id(uint64_t shader_identity, bool* known) const;
     // Emits the layout's creation packets the first time any list needs them.
     void ensure_layout_emitted(PipelineLayoutRecord* layout, CommandEncoder& encoder);
@@ -1278,7 +1286,11 @@ private:
     std::unordered_map<uint64_t, std::vector<GroupLayoutRecord*>, SplitMix64Hash> group_layouts_by_hash_;
     std::vector<std::unique_ptr<PipelineLayoutRecord>> pipeline_layouts_;
     std::unordered_map<uint64_t, std::vector<PipelineLayoutRecord*>, SplitMix64Hash> pipeline_layouts_by_hash_;
-    std::unordered_map<ShaderPairKey, PipelineLayoutRecord*, ShaderPairKeyHash> layouts_by_shaders_;
+    struct ShaderLayoutEntry {
+        PipelineLayoutRecord* layout = nullptr;
+        bool rect_list_expanded = false;
+    };
+    std::unordered_map<ShaderPairKey, ShaderLayoutEntry, ShaderPairKeyHash> layouts_by_shaders_;
     std::unordered_map<SamplerKey, uint32_t, SamplerKeyHash> samplers_;
     std::unordered_set<uint32_t, SplitMix32Hash> emitted_compute_;
     // Pipeline prewarm hand-off. Lock order: prewarm_mutex_, then objects_mutex_.
@@ -1404,6 +1416,7 @@ public:
     const d3d::RootSignature* root_signature() const noexcept { return root_signature_; }
     uint64_t diagnostics() const noexcept { return diagnostics_; }
     const std::vector<d3d::BindGroupPlan>* bind_group_plans() const noexcept { return plans_.get(); }
+    bool rect_list_expanded() const noexcept { return rect_list_expanded_; }
 
 private:
     friend class StateBridgeDevice;
@@ -1419,6 +1432,7 @@ private:
     StateBridgeDevice::SharedBindGroupPlans plans_;  // one per layout group (shared across PSOs)
     StateBridgeDevice::SharedRoPackPlan ro_pack_plan_;
     uint64_t diagnostics_ = 0;                       // BridgeDiag bits found at creation
+    bool rect_list_expanded_ = false;                // VS wraps 3-vertex RECTLIST rects into 6 vertices (#663)
 };
 
 class ComputePipelineState {
@@ -1918,8 +1932,10 @@ private:
     // and the draw's render pass and bindings. False when they cannot be prepared.
     bool prepare_mesh_stage();
     bool prepare_mesh_draw();
+    bool is_rect_list_expanded_draw() const noexcept;
     // G66: emits the clamp pass for `e` (count commands) and returns the ring offset of its output.
-    bool emit_indirect_clamp(const IndirectExecution& e, uint32_t count, uint32_t* ring, uint32_t* out_offset);
+    bool emit_indirect_clamp(const IndirectExecution& e, uint32_t count, uint32_t* ring, uint32_t* out_offset,
+                             bool rect_list_expand = false);
     // The root-constant pass of an execution with constant arguments; returns the chunk's ring offset.
     bool emit_indirect_constants(const IndirectExecution& e, uint32_t count, uint32_t* chunk_offset,
                                  uint32_t* window_bytes);

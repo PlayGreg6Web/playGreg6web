@@ -9751,7 +9751,295 @@ void test_ro_pack_graphics_pass_split_and_indirect_draw() {
     CHECK(g3_binds_in_render_pass == 4u);
 }
 
+// PR #2752 + #663: runtime side of procedural 6-vertex RECTLIST expansion.
+// Verifies:
+//  - PipelineLayoutDesc::rect_list_expanded propagates onto GraphicsPipelineState without aliasing
+//    an otherwise identical non-expanded pipeline layout.
+//  - Direct DrawInstanced under RECTLIST (topology 17) expands 3 -> 6, 9 -> 18, start_vertex 3 -> 6,
+//    clamps overflow safely to 0xFFFFFFFCu, prepares as TriangleList (zero InvalidEnumValue), and
+//    restores topology 17; non-RECTLIST TriangleList draws do NOT double-expand; non-expanded PSOs
+//    remain completely unchanged (3 -> 3).
+//  - ExecuteIndirect (Draw, batched Draw, and root-constant Draw) under RECTLIST emits clamp
+//    params[5] == kIndirectClampKindDrawRectListExpanded (4u) when rect_list_expanded == true,
+//    while non-expanded PSOs, non-RECTLIST topology, and DrawIndexed keep kind 0u / 1u unchanged.
+void test_rect_list_expanded_direct_and_indirect_draws() {
+    Scene scene(7450);
+    constexpr uint64_t kExpandedVs = 0x55E1;
+    constexpr uint32_t kExpandedVsMod = 42;
+    constexpr uint32_t kArgsA = 460;
+    constexpr uint32_t kArgsB = 461;
+    constexpr uint32_t kCount = 462;
+    constexpr uint32_t kIndex = 463;
+    scene.device.register_shader_module(kExpandedVs, kExpandedVsMod);
+    scene.device.register_buffer(kArgsA, 0x700000, 4096);
+    scene.device.register_buffer(kArgsB, 0x710000, 4096);
+    scene.device.register_buffer(kCount, 0x720000, 256);
+    scene.device.register_buffer(kIndex, 0x730000, 1024);
+
+    // Register an expanded layout with the exact same group bindings as Scene's non-expanded PSO.
+    bridge::PipelineLayoutDesc exp_layout;
+    bridge::GroupLayoutDesc g0;
+    g0.bindings.push_back({layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Texture,
+                                        static_cast<uint8_t>(GpuTextureSampleType::Float),
+                                        static_cast<uint8_t>(GpuTextureViewDimension::Dim2D)),
+                           join(0, d3d::DescriptorRangeType::Srv, 0)});
+    g0.bindings.push_back({layout_entry(1, GpuShaderStageBits::Vertex | GpuShaderStageBits::Fragment,
+                                        GpuBindingLayoutType::Buffer,
+                                        static_cast<uint8_t>(GpuBufferBindingType::Uniform)),
+                           join(1, d3d::DescriptorRangeType::Cbv, 0, true)});
+    g0.bindings.push_back({layout_entry(2, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Sampler,
+                                        static_cast<uint8_t>(GpuSamplerBindingType::Filtering)),
+                           join(2, d3d::DescriptorRangeType::Sampler, 0)});
+    exp_layout.groups.push_back(g0);
+    exp_layout.rect_list_expanded = true;
+    scene.device.register_pipeline_layout(kExpandedVs, Scene::kPs, exp_layout);
+
+    pso::D3D12GraphicsPsoDesc exp_desc = Scene::pso_desc();
+    exp_desc.vs = kExpandedVs;
+    exp_desc.pInputElementDescs = nullptr;
+    exp_desc.NumInputElements = 0;
+    auto exp_pso = scene.device.create_graphics_pipeline_state(exp_desc, &scene.root_signature);
+    CHECK(exp_pso != nullptr && exp_pso->diagnostics() == 0);
+    CHECK(exp_pso != nullptr && exp_pso->rect_list_expanded());
+    CHECK(!scene.pso->rect_list_expanded());
+
+    // Verify indirect_clamp_wgsl() contains the expanded RECTLIST kind == 4u branch and keeps kind == 0u intact.
+    const std::string wgsl = bridge::indirect_clamp_wgsl();
+    CHECK(wgsl.find("p.kind == 0u") != std::string::npos);
+    CHECK(wgsl.find("p.kind == 4u") != std::string::npos);
+    CHECK(wgsl.find("MAX_DRAW_WORK / 6u") != std::string::npos);
+    CHECK(wgsl.find("rects * 6u") != std::string::npos);
+    CHECK(wgsl.find("start_rects * 6u") != std::string::npos);
+
+    const d3d::CpuDescriptorHandle rtv1 = scene.rtv(1);
+    const auto kRectList = static_cast<pso::D3DPrimitiveTopology>(17u);
+
+    // 1. Direct DrawInstanced: expanded PSO under RECTLIST vs TriangleList vs non-expanded PSO.
+    {
+        gpu::CommandEncoder enc;
+        bridge::CommandListBridge list(scene.device, enc);
+        scene.bind_root(list);
+        list.OMSetRenderTargets(1, &rtv1, false, nullptr);
+
+        // Non-expanded PSO with TriangleList: 3 -> 3 unchanged.
+        list.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
+        const size_t m0 = enc.size();
+        list.DrawInstanced(3, 2, 0, 1);
+        {
+            const std::vector<Packet> p = decode(enc, m0);
+            const size_t di = find_op(p, GpuOpcode::Draw);
+            CHECK(di < p.size());
+            if (di < p.size()) {
+                const auto d = pod<GpuDrawPayload>(p[di]);
+                CHECK(d.vertex_count == 3 && d.instance_count == 2 && d.first_vertex == 0 && d.first_instance == 1);
+            }
+        }
+
+        // Switch to expanded PSO with RECTLIST (topology 17):
+        //   3 -> 6, 9 -> 18 (with start_vertex 3 -> 6), 5 -> 6, 0 -> 0, overflow 0xFFFFFFFFu -> 0xFFFFFFFCu.
+        list.SetPipelineState(exp_pso.get());
+        list.IASetPrimitiveTopology(kRectList);
+        const size_t m1 = enc.size();
+        list.DrawInstanced(3, 1, 0, 0);
+        list.DrawInstanced(9, 4, 3, 2);
+        list.DrawInstanced(5, 1, 0, 0);
+        list.DrawInstanced(0, 1, 0, 0);
+        list.DrawInstanced(0xFFFFFFFFu, 1, 0xFFFFFFFFu, 0);
+        CHECK((list.pipeline_diagnostics() & pso::PipelineDiag::InvalidEnumValue) == 0);
+        {
+            const std::vector<Packet> p = decode(enc, m1);
+            const size_t pipe_idx = find_op(p, GpuOpcode::CreateRenderPipeline2);
+            CHECK(pipe_idx < p.size());
+            if (pipe_idx < p.size()) {
+                const auto pipe = pod<GpuCreateRenderPipeline2Payload>(p[pipe_idx]);
+                CHECK(pipe.key.primitive.topology == static_cast<uint8_t>(GpuPrimitiveTopology::TriangleList));
+            }
+            std::vector<GpuDrawPayload> draws;
+            for (const Packet& pkt : p) {
+                if (pkt.opcode == GpuOpcode::Draw) {
+                    draws.push_back(pod<GpuDrawPayload>(pkt));
+                }
+            }
+            CHECK(draws.size() == 5);
+            if (draws.size() == 5) {
+                CHECK(draws[0].vertex_count == 6 && draws[0].instance_count == 1 && draws[0].first_vertex == 0);
+                CHECK(draws[1].vertex_count == 18 && draws[1].instance_count == 4 && draws[1].first_vertex == 6 &&
+                      draws[1].first_instance == 2);
+                CHECK(draws[2].vertex_count == 6 && draws[2].first_vertex == 0);
+                CHECK(draws[3].vertex_count == 0 && draws[3].first_vertex == 0);
+                CHECK(draws[4].vertex_count == 0xFFFFFFFCu && draws[4].first_vertex == 0xFFFFFFFCu);
+            }
+        }
+
+        // Expanded PSO under TriangleList (e.g. after d3d12_guest_command_list::expand_rect_list_draw):
+        // must NOT double-expand 6 -> 12!
+        list.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
+        const size_t m2 = enc.size();
+        list.DrawInstanced(6, 1, 0, 0);
+        {
+            const std::vector<Packet> p = decode(enc, m2);
+            const size_t di = find_op(p, GpuOpcode::Draw);
+            CHECK(di < p.size());
+            if (di < p.size()) {
+                const auto d = pod<GpuDrawPayload>(p[di]);
+                CHECK(d.vertex_count == 6 && d.first_vertex == 0);
+            }
+        }
+
+        // Confirm non-expanded PSO under RECTLIST still emits 3 unchanged (no expansion).
+        list.SetPipelineState(scene.pso.get());
+        list.IASetPrimitiveTopology(kRectList);
+        const size_t m3 = enc.size();
+        list.DrawInstanced(3, 1, 0, 0);
+        {
+            const std::vector<Packet> p = decode(enc, m3);
+            const size_t di = find_op(p, GpuOpcode::Draw);
+            CHECK(di < p.size());
+            if (di < p.size()) {
+                const auto d = pod<GpuDrawPayload>(p[di]);
+                CHECK(d.vertex_count == 3);
+            }
+        }
+        list.Close();
+    }
+
+    // 2. ExecuteIndirect: expanded RECTLIST DrawIndirect uses clamp kind 4u (plain, batched, and
+    //    root-constant), while non-expanded PSO, TriangleList, and DrawIndexed keep kind 0u / 1u.
+    bridge::IndirectExecution draw_a;
+    draw_a.kind = bridge::IndirectKind::Draw;
+    draw_a.max_count = 3;
+    draw_a.stride = 16;
+    draw_a.args_buffer = kArgsA;
+    draw_a.count_buffer = kCount;
+    draw_a.count_offset = 4;
+
+    bridge::IndirectExecution draw_b = draw_a;
+    draw_b.args_buffer = kArgsB;
+    draw_b.max_count = 2;
+
+    // Warm up clamp bind groups so subsequent indirect draws batch cleanly.
+    {
+        gpu::CommandEncoder warm;
+        bridge::CommandListBridge list(scene.device, warm);
+        scene.bind_root(list);
+        list.OMSetRenderTargets(1, &rtv1, false, nullptr);
+        list.SetPipelineState(exp_pso.get());
+        list.IASetPrimitiveTopology(kRectList);
+        CHECK(list.ExecuteIndirect(draw_a) && list.ExecuteIndirect(draw_b));
+        CHECK((list.pipeline_diagnostics() & pso::PipelineDiag::InvalidEnumValue) == 0);
+        list.Close();
+    }
+
+    {
+        gpu::CommandEncoder enc;
+        bridge::CommandListBridge list(scene.device, enc);
+        scene.bind_root(list);
+        list.OMSetRenderTargets(1, &rtv1, false, nullptr);
+        list.IASetPrimitiveTopology(kRectList);
+
+        // First indirect draw: expanded PSO under RECTLIST -> clamp kind == 4u.
+        list.SetPipelineState(exp_pso.get());
+        CHECK(list.ExecuteIndirect(draw_a));
+        // Second indirect draw in same batch: non-expanded PSO under RECTLIST -> clamp kind == 0u!
+        list.SetPipelineState(scene.pso.get());
+        CHECK(list.ExecuteIndirect(draw_b));
+        CHECK(list.stats().indirect_clamps_batched == 1);
+        CHECK((list.pipeline_diagnostics() & pso::PipelineDiag::InvalidEnumValue) == 0);
+        {
+            const std::vector<Packet> p = decode(enc);
+            CHECK(count_op(p, GpuOpcode::BeginRenderPass) == 1);
+            CHECK(count_op(p, GpuOpcode::DrawIndirect) == 5);
+            const size_t d0 = find_op(p, GpuOpcode::DispatchCompute);
+            const size_t d1 = find_op(p, GpuOpcode::DispatchCompute, d0 + 1);
+            CHECK(d0 < p.size() && d1 < p.size());
+            if (d0 < p.size() && d1 < p.size()) {
+                const std::array<uint32_t, 8> p0 = indirect_params(p, d0);
+                const std::array<uint32_t, 8> p1 = indirect_params(p, d1);
+                CHECK((p0 == std::array<uint32_t, 8>{0, 4, 3, 1, 1, bridge::kIndirectClampKindDrawRectListExpanded,
+                                                     0xFFFFFFFFu, bridge::kMaxIndirectWorkgroups}));
+                CHECK((p1 == std::array<uint32_t, 8>{0, 4, 2, 1, 1, 0u, 0xFFFFFFFFu, bridge::kMaxIndirectWorkgroups}));
+            }
+        }
+
+        // Expanded PSO with root-constant DrawIndirect under RECTLIST -> clamp kind == 4u.
+        list.SetPipelineState(exp_pso.get());
+        bridge::IndirectExecution with_rc;
+        with_rc.kind = bridge::IndirectKind::Draw;
+        with_rc.max_count = 2;
+        with_rc.stride = 24;
+        with_rc.args_buffer = kArgsB;
+        with_rc.work_word = 2;
+        with_rc.constant_count = 1;
+        with_rc.constants[0] = {1, 0, 2, 0};
+        const size_t mark_rc = enc.size();
+        CHECK(list.ExecuteIndirect(with_rc));
+        CHECK((list.pipeline_diagnostics() & pso::PipelineDiag::InvalidEnumValue) == 0);
+        {
+            const std::vector<Packet> p = decode(enc, mark_rc);
+            const size_t d_const = find_op(p, GpuOpcode::DispatchCompute);
+            const size_t d_clamp = find_op(p, GpuOpcode::DispatchCompute, d_const + 1);
+            CHECK(d_clamp < p.size());
+            if (d_clamp < p.size()) {
+                const std::array<uint32_t, 8> prc = indirect_params(p, d_clamp);
+                CHECK(prc[0] == 2 && prc[1] == 6 && prc[2] == 2 &&
+                      prc[5] == bridge::kIndirectClampKindDrawRectListExpanded);
+            }
+            CHECK(count_op(p, GpuOpcode::DrawIndirect) == 2);
+        }
+
+        // Expanded PSO with DrawIndexedIndirect under RECTLIST -> clamp kind == 1u (untouched).
+        const gpu::d3d12_xs::D3D12IndexBufferView ib{kIndex, 0, 600, GpuIndexFormat::Uint16};
+        list.IASetIndexBuffer(&ib);
+        bridge::IndirectExecution indexed;
+        indexed.kind = bridge::IndirectKind::DrawIndexed;
+        indexed.max_count = 1;
+        indexed.stride = 20;
+        indexed.args_buffer = kArgsA;
+        const size_t mark_idx = enc.size();
+        CHECK(list.ExecuteIndirect(indexed));
+        {
+            const std::vector<Packet> all = decode(enc);
+            const std::vector<Packet> p = decode(enc, mark_idx);
+            CHECK(count_op(p, GpuOpcode::DrawIndexedIndirect) == 1);
+            size_t last_dispatch = all.size();
+            for (size_t i = all.size(); i-- > 0;) {
+                if (all[i].opcode == GpuOpcode::DispatchCompute) {
+                    last_dispatch = i;
+                    break;
+                }
+            }
+            CHECK(last_dispatch < all.size());
+            if (last_dispatch < all.size()) {
+                const std::array<uint32_t, 8> pidx = indirect_params(all, last_dispatch);
+                CHECK(pidx[5] == 1u);
+            }
+        }
+
+        list.Close();
+    }
+
+    // Expanded PSO under TriangleList -> clamp kind == 0u (no double expansion).
+    {
+        gpu::CommandEncoder enc;
+        bridge::CommandListBridge list(scene.device, enc);
+        scene.bind_root(list);
+        list.OMSetRenderTargets(1, &rtv1, false, nullptr);
+        list.SetPipelineState(exp_pso.get());
+        list.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
+        CHECK(list.ExecuteIndirect(draw_a));
+        const std::vector<Packet> p = decode(enc);
+        const size_t d_tri = find_op(p, GpuOpcode::DispatchCompute);
+        CHECK(d_tri < p.size());
+        if (d_tri < p.size()) {
+            const std::array<uint32_t, 8> ptri = indirect_params(p, d_tri);
+            CHECK(ptri[5] == 0u);
+        }
+        list.Close();
+    }
+}
+
 int main() {
+    test_rect_list_expanded_direct_and_indirect_draws();
     test_ro_pack_plan_alignment_and_pool();
     test_ro_pack_compute_and_rt_arena_bgl_and_packets();
     test_ro_pack_graphics_pass_split_and_indirect_draw();

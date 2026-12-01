@@ -1790,6 +1790,21 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
                     }
                     return true;
                 }
+                if (key == "rect_list_expanded" && (seen & (1u << 9)) == 0) {
+                    seen |= (1u << 9);
+                    bool v = false;
+                    bool was_bool = false;
+                    if (!rd.read_bool_field(depth + 1, &v, &was_bool)) {
+                        *syn = true;
+                        return false;
+                    }
+                    if (!was_bool) {
+                        set_err("rect_list_expanded must be a boolean");
+                        return true;
+                    }
+                    out->rect_list_expanded = v;
+                    return true;
+                }
                 if (key == "ro_pack" && (seen & (1u << 8)) == 0) {
                     seen |= (1u << 8);
                     rd.skip_ws();
@@ -2475,6 +2490,10 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
     }
     if (!st_scratch.ps_inputs.empty() && out->stage != ReflectedStage::Fragment) {
         *error = "ps_inputs is only valid on fragment stages";
+        return false;
+    }
+    if (out->rect_list_expanded && out->stage != ReflectedStage::Vertex) {
+        *error = "rect_list_expanded is only valid on vertex stages";
         return false;
     }
     out->vertex_inputs.assign_exact(st_scratch.vertex_inputs.data(), st_scratch.vertex_inputs.size());
@@ -3842,6 +3861,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
     uint32_t ro_pack_visibility = 0;
     std::vector<JoinedBinding> ro_pack_joined;
     bool has_ro_pack_entries = false;
+    bool rect_list_expanded = false;
     bool ok = true;
     auto fail = [&](const ReflectedBinding& b, const std::string& why) {
         *report += binding_key(b) + ": " + why + "\n";
@@ -3857,6 +3877,14 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
         }
         if (st.reflection->rt_arena_mask != 0) {
             rt_arena = true;
+        }
+        if (st.reflection->rect_list_expanded) {
+            if (compute || st.reflection->stage != ReflectedStage::Vertex) {
+                *report += "rect_list_expanded is only valid on vertex stages\n";
+                ok = false;
+            } else {
+                rect_list_expanded = true;
+            }
         }
         rt_sources.insert(rt_sources.end(), st.reflection->address_sources.begin(), st.reflection->address_sources.end());
         if (st.reflection->has_ro_pack || !st.reflection->ro_pack_entries().empty()) {
@@ -4232,6 +4260,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
             }
         }
     }
+    layout.rect_list_expanded = rect_list_expanded;
     *out = std::move(layout);
     if (stats != nullptr) {
         stats->table_slots_outside_rs += outside_rs;

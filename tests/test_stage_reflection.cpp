@@ -4710,7 +4710,143 @@ void test_ro_pack_sidecar_and_layout_join() {
     CHECK(err.find("duplicate slot 1") != std::string::npos);
 }
 
+void test_rect_list_expanded_sidecar_and_layout_join() {
+    static_assert(sizeof(StageReflection) <= 64, "StageReflection must remain <= 64 bytes");
+    CHECK(sizeof(StageReflection) <= 64);
+
+    // 1. Parse "rect_list_expanded": true on vertex stage, omitted / false defaults on vertex,
+    //    fragment, and compute stages across v1..v3 documents.
+    const char* doc = R"({
+      "schema": "playgta6-stage-reflection",
+      "version": 1,
+      "stages": {
+        "0x000000000000aa01": {
+          "stage": "vertex",
+          "rect_list_expanded": true,
+          "vertex_inputs": [],
+          "bindings": [
+            {"group": 0, "binding": 0, "kind": "uniform", "source": {"user_sgpr": 8, "root_constants": true}}
+          ]
+        },
+        "0x000000000000aa02": {
+          "stage": "vertex",
+          "rect_list_expanded": false,
+          "vertex_inputs": [],
+          "bindings": [
+            {"group": 0, "binding": 0, "kind": "uniform", "source": {"user_sgpr": 8, "root_constants": true}}
+          ]
+        },
+        "0x000000000000aa03": {
+          "stage": "vertex",
+          "bindings": []
+        },
+        "0x000000000000aa04": {
+          "stage": "fragment",
+          "rect_list_expanded": false,
+          "bindings": [
+            {"group": 0, "binding": 128, "kind": "texture", "view_dimension": "2d",
+             "source": {"user_sgpr": 9, "table_byte_offset": 0}}
+          ]
+        },
+        "0x000000000000aa05": {
+          "stage": "compute",
+          "rect_list_expanded": false,
+          "bindings": []
+        }
+      }
+    })";
+
+    StageReflectionIndex idx;
+    std::string err;
+    CHECK(parse_stage_reflection_json(doc, &idx, &err));
+    CHECK(err.empty());
+    CHECK(idx.size() == 5);
+    if (idx.size() == 5) {
+        const StageReflection& vs_exp = idx.at(0xaa01ull);
+        const StageReflection& vs_false = idx.at(0xaa02ull);
+        const StageReflection& vs_omit = idx.at(0xaa03ull);
+        const StageReflection& ps = idx.at(0xaa04ull);
+        const StageReflection& cs = idx.at(0xaa05ull);
+
+        CHECK(vs_exp.stage == ReflectedStage::Vertex && vs_exp.rect_list_expanded);
+        CHECK(vs_false.stage == ReflectedStage::Vertex && !vs_false.rect_list_expanded);
+        CHECK(vs_omit.stage == ReflectedStage::Vertex && !vs_omit.rect_list_expanded);
+        CHECK(ps.stage == ReflectedStage::Fragment && !ps.rect_list_expanded);
+        CHECK(cs.stage == ReflectedStage::Compute && !cs.rect_list_expanded);
+
+        // 2. join_pipeline_layout propagates rect_list_expanded from vertex stage.
+        d3d::RootSignatureDesc rs;
+        d3d::RootParameterDesc rc{};
+        rc.parameter_type = d3d::RootParameterType::Constants32Bit;
+        rc.shader_register = 0;
+        rc.num_32bit_values = 1;  // s8
+        d3d::RootParameterDesc tbl{};
+        tbl.parameter_type = d3d::RootParameterType::DescriptorTable;
+        tbl.ranges = {{d3d::DescriptorRangeType::Srv, 1, 0, 0, 0}};  // s9
+        rs.parameters = {rc, tbl};
+
+        bridge::PipelineLayoutDesc layout_exp;
+        std::string report;
+        CHECK(join_pipeline_layout(rs, false,
+                                   {{GpuShaderStageBits::Vertex, &vs_exp}, {GpuShaderStageBits::Fragment, &ps}},
+                                   &layout_exp, &report));
+        CHECK(report.empty());
+        CHECK(layout_exp.rect_list_expanded);
+
+        bridge::PipelineLayoutDesc layout_plain;
+        report.clear();
+        CHECK(join_pipeline_layout(rs, false,
+                                   {{GpuShaderStageBits::Vertex, &vs_false}, {GpuShaderStageBits::Fragment, &ps}},
+                                   &layout_plain, &report));
+        CHECK(report.empty());
+        CHECK(!layout_plain.rect_list_expanded);
+
+        // Programmatic non-vertex stage with rect_list_expanded == true is rejected by join_pipeline_layout.
+        StageReflection bad_ps = ps;
+        bad_ps.rect_list_expanded = true;
+        bridge::PipelineLayoutDesc layout_bad;
+        report.clear();
+        CHECK(!join_pipeline_layout(rs, false,
+                                    {{GpuShaderStageBits::Vertex, &vs_false}, {GpuShaderStageBits::Fragment, &bad_ps}},
+                                    &layout_bad, &report));
+        CHECK(report.find("rect_list_expanded is only valid on vertex stages") != std::string::npos);
+
+        // Compute pipeline with rect_list_expanded == true is also rejected.
+        report.clear();
+        CHECK(!join_pipeline_layout(rs, true, {{GpuShaderStageBits::Compute, &vs_exp}}, &layout_bad, &report));
+        CHECK(report.find("rect_list_expanded is only valid on vertex stages") != std::string::npos);
+    }
+
+    // 3. Reject "rect_list_expanded": true on non-vertex stages (fragment, pixel, compute) and
+    //    reject non-boolean values (matching shaders/src/reflect/sidecar.rs).
+    const char* bad_non_vertex[] = {
+        R"({"schema":"playgta6-stage-reflection","version":1,"stages":{"0x1":{"stage":"fragment","rect_list_expanded":true,"bindings":[]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":1,"stages":{"0x1":{"stage":"pixel","rect_list_expanded":true,"bindings":[]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute","rect_list_expanded":true,"bindings":[]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":1,"stages":{"0x1":{"rect_list_expanded":true,"stage":"fragment","bindings":[]}}})",
+    };
+    for (const char* bad_doc : bad_non_vertex) {
+        StageReflectionIndex bad;
+        err.clear();
+        CHECK(!parse_stage_reflection_json(bad_doc, &bad, &err));
+        CHECK(err.find("rect_list_expanded is only valid on vertex stages") != std::string::npos);
+    }
+
+    const char* bad_type[] = {
+        R"({"schema":"playgta6-stage-reflection","version":1,"stages":{"0x1":{"stage":"vertex","rect_list_expanded":1,"bindings":[]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":1,"stages":{"0x1":{"stage":"vertex","rect_list_expanded":"true","bindings":[]}}})",
+        R"({"schema":"playgta6-stage-reflection","version":1,"stages":{"0x1":{"stage":"vertex","rect_list_expanded":null,"bindings":[]}}})",
+    };
+    for (const char* bad_doc : bad_type) {
+        StageReflectionIndex bad;
+        err.clear();
+        CHECK(!parse_stage_reflection_json(bad_doc, &bad, &err));
+        CHECK(err.find("rect_list_expanded must be a boolean") != std::string::npos);
+    }
+}
+
 int main() {
+    test_rect_list_expanded_sidecar_and_layout_join();
     test_ro_pack_sidecar_and_layout_join();
     test_rt_arena_bindings();
     test_mesh_output();

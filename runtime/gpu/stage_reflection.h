@@ -29,6 +29,7 @@
 // Source: a sidecar `<pack>.reflect.json` next to the shader pack, keyed by the pack key (stage
 // identity): {"schema": "playgta6-stage-reflection", "version": 1, "stages": {"0x<key>": {
 //   "stage": "vertex" | "fragment" | "compute",
+//   "rect_list_expanded": true (optional, vertex stages only; 6-vertex procedural RECTLIST expansion),
 //   "vertex_inputs": [{"location", "vb_slot", "byte_offset", "components", "component_type":
 //                      "f32" | "u32" | "i32", "fetch_format": "<WebGPU vertex format>" (optional),
 //                      "positional": true (optional, FSSM s_swappc_b64 positional IA element join)}],
@@ -918,6 +919,9 @@ struct StageReflection {
     // "entries": [...]}. Runtime-owned group 3 (not joined into groups 0..2); entries are stored in
     // a deduplicated chunk pool so stages without `ro_pack` incur zero extra RAM.
     bool has_ro_pack : 1 = false;
+    // Procedural D3D_PRIMITIVE_TOPOLOGY_RECTLIST 6-vertex VS expansion (#663, PR #2752): vertex
+    // stage only; expects 6 vertices (2 triangles) per 3-vertex rectangle.
+    bool rect_list_expanded : 1 = false;
     uint16_t ro_pack_pool_id_ = 0;
 
     std::span<const ReflectedBinding> ro_pack_entries() const noexcept {
