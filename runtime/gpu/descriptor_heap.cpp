@@ -4,6 +4,7 @@
 #include <bit>
 #include <iterator>
 #include <cstring>
+#include <atomic>
 #include <limits>
 
 namespace playgta6::gpu::d3d12_state {
@@ -50,7 +51,16 @@ uint16_t clamp_u16(uint32_t v) noexcept {
     return static_cast<uint16_t>(std::min<uint32_t>(v, 0xffffu));
 }
 
+std::atomic<uint64_t> g_handle_out_of_range{0};
+
+Status note_out_of_range() noexcept {
+    g_handle_out_of_range.fetch_add(1, std::memory_order_relaxed);
+    return Status::HandleOutOfRange;
+}
+
 }  // namespace
+
+uint64_t handle_out_of_range_count() noexcept { return g_handle_out_of_range.load(std::memory_order_relaxed); }
 
 const char* status_name(Status status) noexcept {
     switch (status) {
@@ -594,7 +604,7 @@ Status DescriptorHeapRegistry::resolve_locked(uint64_t ptr, uint32_t tag, Resolv
     }
     const uint32_t index = offset >> increment_shift(inc);
     if (index >= heap->capacity()) {
-        return Status::HandleOutOfRange;
+        return note_out_of_range();
     }
     if (out != nullptr) {
         out->heap = const_cast<DescriptorHeap*>(heap);
@@ -630,7 +640,7 @@ Status DescriptorHeapRegistry::resolve_range_locked(
         return Status::WrongHeapType;
     }
     if (static_cast<uint64_t>(r.index) + count > r.heap->capacity()) {
-        return Status::HandleOutOfRange;
+        return note_out_of_range();
     }
     *out = r;
     return Status::Ok;
@@ -1852,7 +1862,7 @@ Status RootArgumentState::set_descriptor_table(
     }
     const uint32_t index = offset >> increment_shift(inc);
     if (index >= heap->capacity() || static_cast<uint64_t>(index) + info.table_extent > heap->capacity()) {
-        return Status::HandleOutOfRange;
+        return note_out_of_range();
     }
     RootArgument& arg = p.args[parameter_index];
     if (!(arg.is_set && arg.heap == heap && arg.base_index == index)) {

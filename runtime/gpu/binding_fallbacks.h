@@ -5,6 +5,8 @@
 // mutex + hash-map update per draw that bound a null entry), never a clean draw.
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -27,6 +29,7 @@ public:
     static const char* reason_name(size_t r) { return r == 0 ? "unresolved_entry" : r == 1 ? "empty_slot" : "?"; }
 
     void record(uint64_t hash, Reason reason, bool dispatch, uint64_t n = 1) {
+        total_.fetch_add(n, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(mu_);
         const size_t r = static_cast<size_t>(reason);
         map_.add(hash, r, dispatch, n);
@@ -37,6 +40,7 @@ public:
         }
     }
     void record_unresolved(uint64_t hash, UnresolvedReasonKind unresolved_reason, bool dispatch, uint64_t n = 1) {
+        total_.fetch_add(n, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(mu_);
         constexpr size_t r = static_cast<size_t>(Reason::Unresolved);
         map_.add(hash, r, dispatch, n);
@@ -54,6 +58,8 @@ public:
         phases_.clear();
         unresolved_reasons_ = {};
     }
+    // Draws + dispatches recorded with a null / dummy binding so far (lock-free: the GPU stall watcher reads it).
+    uint64_t total() const { return total_.load(std::memory_order_relaxed); }
     size_t tracked() const {
         std::lock_guard<std::mutex> lock(mu_);
         return map_.tracked();
@@ -70,6 +76,7 @@ private:
     BoundedHashCounts<kReasons> map_;
     PhaseHashMaps<kReasons> phases_;
     UnresolvedReasonCounts unresolved_reasons_{};
+    std::atomic<uint64_t> total_{0};
 };
 
 BindingFallbackTable& binding_fallback_table();

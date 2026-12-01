@@ -122,6 +122,7 @@
 // 0x1'4000'0000, MSVC's default EXE base): build_native_boot.py links it at a high base.
 
 #include <algorithm>
+#include <deque>
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
@@ -148,6 +149,7 @@
 #include "gpu/d3d12_guest_resources.h"
 #include "gpu/rt_arena.h"
 #include "gpu/binding_fallbacks.h"
+#include "gpu/descriptor_heap.h"
 #include "gpu/drop_table.h"
 #include "gpu/pipeline_draw_table.h"
 #include "gpu/pipeline_prewarm_host.h"
@@ -323,6 +325,8 @@ struct Options {
     bool gpu_validation = false;    // --gpu-validation: strict Dawn validation in the live executor
     int64_t submit_budget_ms = -1;  // --submit-budget-ms N: per-submit GPU time budget (ExecutorOptions::submit_budget_ns; 0 off, -1 default)
     int64_t submit_worst_budget_ms = -1;  // --submit-worst-budget-ms N: per-submit recent-worst-case GPU time budget (ExecutorOptions::submit_worst_budget_ns; 0 off, -1 default)
+    int64_t gpu_stall_ms = -1;      // --gpu-stall-ms N: the GPU completed nothing for N ms = a stall (0 off, -1 PG6_GPU_STALL_MS / 10 s default)
+    std::string gpu_stall_action;   // --gpu-stall-action stop|recover|report: what a stall does (default stop: fault kind gpu_stall; recover forces the device-loss recovery)
     bool split_passes = false;      // --split-passes / --no-split-passes: one command buffer per pass (ExecutorOptions::split_passes, off by default)
     bool usage_snapshots = false;   // --usage-snapshots / --no-usage-snapshots: usage-scope snapshots (ExecutorOptions::usage_snapshots, off by default)
     bool gpu_error_scopes = false;  // --gpu-error-scopes: attribute device errors (phase, present, shader hashes) in the report
@@ -405,6 +409,7 @@ void usage() {
                  "                     [--pipeline-warm-list <file|off>] [--watch-pipeline <hash|dxil-id>[,...]]...\n"
                  "                     [--dawn-cache <dir|off>] [--dawn-cache-max-mb N] [--no-async-pipelines]\n"
                  "                     [--pipeline-wait-ms N|inf] [--pipeline-wait-fullscreen-ms N|inf] [--submit-budget-ms N] [--submit-worst-budget-ms N]\n"
+                 "                     [--gpu-stall-ms N] [--gpu-stall-action stop|recover|report]\n"
                  "                     [--shader-pack <file.wgsl.pack>] [--input-script <file>] [--host-input]\n"
                  "                     [--record-input <file>] [--keymap <file>]\n"
                  "                     [--wgpu-features <mask>] [--audio-dump <file.wav>] [--audio-out]\n"
@@ -658,6 +663,14 @@ bool parse(int argc, char** argv, Options& o) {
             const long long val = std::strtoll(argv[++i], &end, 10);
             if (!end || *end || val < 0) return false;
             o.submit_worst_budget_ms = val;
+        } else if (a == "--gpu-stall-ms" && i + 1 < argc) {
+            char* end = nullptr;
+            const long long val = std::strtoll(argv[++i], &end, 10);
+            if (!end || *end || val < 0) return false;
+            o.gpu_stall_ms = val;
+        } else if (a == "--gpu-stall-action" && i + 1 < argc) {
+            o.gpu_stall_action = argv[++i];
+            if (o.gpu_stall_action != "stop" && o.gpu_stall_action != "recover" && o.gpu_stall_action != "report") return false;
         } else if (a == "--split-passes") {
             o.split_passes = true;
         } else if (a == "--no-split-passes") {
@@ -1630,6 +1643,9 @@ std::atomic<playgta6::guest::host_input::HostInputSource*> g_host_source{nullptr
 std::mutex g_live_final_mutex;
 std::string g_live_final_stats = "null";  // the executor's stats_json, captured when the pump stops
 std::string g_live_fatal;  // non-empty: the executor stopped on an unrecoverable fault (under g_live_final_mutex)
+std::string g_gpu_stall_record;  // the executor's stall record (JSON object) of a gpu_stall stop (under g_live_final_mutex)
+std::atomic<bool> g_gpu_stall_stopped{false};
+void arm_exit_backstop(int code);
 std::atomic<bool> g_live_deadline_active{false};
 std::atomic<bool> g_live_stats_active{false};  // the 5 s [live] fps line thread  // the --max-ms watcher thread of a live run
 std::atomic<bool> g_guest_faulted{false};  // set before the window is held open on a fault
@@ -1651,6 +1667,63 @@ void persist_auto_quarantine(const std::vector<uint64_t>& failed) {
                      g_options.auto_quarantine.c_str());
 }
 
+// The guest-side counters of the GPU stall record: draws / dispatches recorded with a null binding
+// (binding_fallback_table) and HandleOutOfRange descriptor resolves, in total and over the last ~30 s
+// (sampled once a second by the live tick, which stops with the pump thread when the GPU stalls).
+struct StallCounters {
+    uint64_t t_ms = 0, null_binds = 0, out_of_range = 0;
+};
+std::mutex g_stall_samples_mutex;
+std::deque<StallCounters> g_stall_samples;
+
+StallCounters stall_counters_now() {
+    StallCounters c;
+    c.t_ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch()).count());
+    c.null_binds = playgta6::gpu::d3d12_guest::binding_fallback_table().total();
+    c.out_of_range = playgta6::gpu::d3d12_state::handle_out_of_range_count();
+    return c;
+}
+
+void stall_counters_sample() {
+    const StallCounters c = stall_counters_now();
+    std::lock_guard<std::mutex> lock(g_stall_samples_mutex);
+    g_stall_samples.push_back(c);
+    while (g_stall_samples.size() > 30) g_stall_samples.pop_front();
+}
+
+// Thread-safe, never blocks on the pump: read on the executor's stall watcher thread.
+std::string gpu_stall_guest_context() {
+    const StallCounters now = stall_counters_now();
+    StallCounters base;
+    {
+        std::lock_guard<std::mutex> lock(g_stall_samples_mutex);
+        if (!g_stall_samples.empty()) base = g_stall_samples.front();
+    }
+    const uint64_t span = base.t_ms ? now.t_ms - base.t_ms : 0;
+    return "{\"null_binds_total\": " + std::to_string(now.null_binds) +
+           ", \"null_binds_recent\": " + std::to_string(now.null_binds - std::min(now.null_binds, base.null_binds)) +
+           ", \"handle_out_of_range_total\": " + std::to_string(now.out_of_range) +
+           ", \"handle_out_of_range_recent\": " + std::to_string(now.out_of_range - std::min(now.out_of_range, base.out_of_range)) +
+           ", \"recent_span_ms\": " + std::to_string(span) + "}";
+}
+
+// The executor's stall watcher (its own thread) found the GPU stalled and the action is Stop. The pump thread
+// is probably blocked inside Dawn and the guest threads behind it in submit(): end the run as a fault of kind
+// gpu_stall so the boot stops at its next dispatch and the report carries the record. abort() frees the
+// blocked submits; the exit backstop ends the process if the report path hangs too.
+void on_gpu_stall(const std::string& record) {
+    {
+        std::lock_guard<std::mutex> lock(g_live_final_mutex);
+        g_gpu_stall_record = record;
+    }
+    g_gpu_stall_stopped.store(true, std::memory_order_release);
+    std::fprintf(stderr, "[harness] GPU stall: stopping the boot (fault kind gpu_stall)\n");
+    guest::request_boot_stop_fault("gpu_stall", "the GPU completed no work for too long (record in the report's gpu_stall)");
+    arm_exit_backstop(static_cast<int>(guest::BootStatus::Fault));
+    g_live.abort();
+}
+
 // Window title on the pump thread, about 4 times a second: fps, frames presented, draws per frame
 // of the newest interval, and the fault state.
 void live_title_tick(ne::NativeExecutor& exec) {
@@ -1666,6 +1739,7 @@ void live_title_tick(ne::NativeExecutor& exec) {
     static auto last_snapshot = std::chrono::steady_clock::time_point{};
     if (now - last_snapshot >= std::chrono::seconds(1)) {
         last_snapshot = now;
+        stall_counters_sample();
         std::string json = exec.stats_json();
         std::lock_guard<std::mutex> lock(g_live_final_mutex);
         g_live_final_stats = std::move(json);
@@ -1765,6 +1839,10 @@ bool start_live_window() {
     options.watch_dispatch = g_options.watch_dispatch;
     for (uint64_t h : options.watch_dispatch)
         std::fprintf(stderr, "[harness] dispatch watch: cs 0x%016llx\n", static_cast<unsigned long long>(h));
+    options.gpu_stall_ms = g_options.gpu_stall_ms;
+    options.gpu_stall_action = ne::parse_gpu_stall_action(g_options.gpu_stall_action.c_str());
+    options.on_gpu_stall = on_gpu_stall;
+    options.gpu_stall_guest_context = gpu_stall_guest_context;
     options.split_passes = g_options.split_passes;
     if (g_options.submit_budget_ms >= 0) options.submit_budget_ns = static_cast<uint64_t>(g_options.submit_budget_ms) * 1000000ull;
     if (g_options.submit_worst_budget_ms >= 0) options.submit_worst_budget_ns = static_cast<uint64_t>(g_options.submit_worst_budget_ms) * 1000000ull;
@@ -1781,7 +1859,7 @@ bool start_live_window() {
         exec.skip_host_teardown();  // the harness exits after the pump: no object-by-object free
         std::lock_guard<std::mutex> lock(g_live_final_mutex);
         g_live_final_stats = exec.stats_json();
-        if (exec.faulted()) {
+        if (exec.faulted() && !exec.gpu_stall_stopped()) {
             const std::string lost = exec.stats().device_lost_message;
             g_live_fatal = "GPU device lost and not recoverable" + (lost.empty() ? std::string() : " (" + lost + ")");
         }
@@ -1817,6 +1895,7 @@ bool start_live_window() {
                 std::lock_guard<std::mutex> lock(g_live_final_mutex);
                 fatal = g_live_fatal;
             }
+            if (g_gpu_stall_stopped.load(std::memory_order_acquire)) return;  // on_gpu_stall already ended the boot
             if (!fatal.empty()) {
                 std::fprintf(stderr, "[harness] native executor fatal: %s: stopping the boot\n", fatal.c_str());
                 guest::request_boot_stop_fault("gpu_device_lost", fatal);
@@ -1922,6 +2001,7 @@ bool start_live_window() {
 // user closes the window (or the watchdog fires).
 void hold_window_on_fault(bool faulted, const std::string& summary) {
     if (!faulted || !g_live_started || !g_options.window || g_live.window_closed()) return;
+    if (g_gpu_stall_stopped.load(std::memory_order_acquire)) return;  // the pump was aborted: nobody pumps the window
     g_fault_text = summary.substr(0, summary.find('\n'));
     {
         namespace sm = playgta6::guest::stop_message;
@@ -2749,6 +2829,10 @@ int main(int argc, char** argv) {
                 } else if (g_live_started) {
                     o.append(",\n  \"native_executor\": ");
                     o.append(g_live.stats_json());
+                }
+                if (!g_gpu_stall_record.empty()) {
+                    o.append(",\n  \"gpu_stall\": ");
+                    o.append(g_gpu_stall_record);
                 }
                 if (g_live_started) {
                     o.append(",\n  \"live_pump\": ");

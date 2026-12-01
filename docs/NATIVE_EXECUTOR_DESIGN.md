@@ -418,6 +418,16 @@ one step further, it rebuilds.
   resource stays gone, a queued frame is dropped, content over the budget comes back empty (counted),
   and the no-journal / creations-over-budget cases end with the fault record; `test_device_loss_journal`
   pins the buffer folding, texture box pruning and volatile-first eviction.
+- **GPU stall (no TDR, no loss).** `gpu_stall_model.h`: the executor signals a fence of its own after every
+  tracked submit and a watcher thread sees when the GPU has completed nothing for 10 s (`--gpu-stall-ms`,
+  `PG6_GPU_STALL_MS`, 0 = off) while work is pending. Seen in a boot: 28 submits in flight, the pump thread
+  blocked in `CreateCommandEncoder` (no free command allocator), the guest threads behind it, and the title's
+  own 30 s watchdog crashing the process. `--gpu-stall-action` picks what then happens: `stop` (default) ends
+  the run with fault kind `gpu_stall` (the boot report's `gpu_stall` and the executor's `fault_record` hold the
+  oldest unfinished submit: seq, frame, draws / dispatches / indirect, its compute shaders and top pass, plus the
+  recent null-binding and HandleOutOfRange counts); `recover` removes the D3D12 device so the device-loss
+  recovery above continues the run (`gpu_stall_removals` counts how often); `report` only logs and counts
+  (`gpu_stall_events`). The watcher also removes the device on `stop`, so Dawn's waits return and the pump can end.
 
 ## Test strategy
 

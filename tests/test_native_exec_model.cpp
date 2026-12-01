@@ -2297,6 +2297,109 @@ void test_gpu_stall_watch() {
     CHECK(gpu_stall_threshold_ns("x") == kDefaultGpuStallNs);
     CHECK(gpu_stall_threshold_ns("-1") == kDefaultGpuStallNs);
 }
+// A fence that never advances: submits are signaled, nothing completes (the GPU stall of #663).
+struct NeverFence {
+    uint64_t signaled = 0, completed = 0;
+};
+
+void test_gpu_stall_monitor_fake_fence() {
+    constexpr uint64_t ms = 1000000ull;
+    CHECK(kDefaultGpuStallNs == 10000 * ms);  // below the title's ~30 s main-loop watchdog
+    // Stop: a fence that never advances fires exactly once, at the threshold, with the stop action.
+    {
+        GpuStallMonitor mon(10000 * ms, GpuStallAction::Stop);
+        NeverFence f;
+        f.signaled = 28;  // 28 submits in flight
+        uint64_t fired_at = 0, fires = 0;
+        for (uint64_t t = 1000; t <= 40000; t += 250) {
+            const GpuStallMonitor::Step st = mon.step(f.signaled, f.completed, t * ms);
+            if (st.fired) {
+                ++fires;
+                fired_at = t;
+                CHECK(st.action == GpuStallAction::Stop);
+                CHECK(st.stalled_ns >= 10000 * ms);
+            }
+        }
+        CHECK(fires == 1);
+        CHECK(fired_at >= 11000 && fired_at <= 11250);  // 10 s after the first sample with work pending
+        CHECK(mon.events() == 1 && mon.stops() == 1 && mon.recoveries() == 0);
+        CHECK(mon.max_stalled_ns() >= 38000 * ms);
+    }
+    // Recover: counted per stall; the device removal ends one (UINT64_MAX = idle), the next needs its own 10 s.
+    {
+        GpuStallMonitor mon(10000 * ms, GpuStallAction::Recover);
+        NeverFence f;
+        f.signaled = 5;
+        uint64_t t = 1000;
+        for (; t <= 12000; t += 250) mon.step(f.signaled, f.completed, t * ms);
+        CHECK(mon.events() == 1 && mon.recoveries() == 1 && mon.stops() == 0);
+        CHECK(!mon.step(f.signaled, UINT64_MAX, (t += 250) * ms).fired);  // removed: the fence reports "all done"
+        mon.reset();                                                      // the recovery's new device and fence
+        f = {3, 0};
+        const uint64_t t0 = (t += 250);
+        bool again = false;
+        for (; t <= t0 + 9000; t += 250) again = again || mon.step(f.signaled, f.completed, t * ms).fired;
+        CHECK(!again);  // 9 s into the second stall
+        again = mon.step(f.signaled, f.completed, (t0 + 10250) * ms).fired;
+        CHECK(again && mon.events() == 2 && mon.recoveries() == 2);
+    }
+    // Report: logged and counted, no stop and no recovery.
+    {
+        GpuStallMonitor mon(1000 * ms, GpuStallAction::Report);
+        mon.step(2, 0, 100 * ms);
+        const GpuStallMonitor::Step st = mon.step(2, 0, 1200 * ms);
+        CHECK(st.fired && st.action == GpuStallAction::Report);
+        CHECK(mon.events() == 1 && mon.stops() == 0 && mon.recoveries() == 0);
+    }
+    // A GPU that keeps progressing (even slowly), and one that is idle, never fires.
+    {
+        GpuStallMonitor mon(10000 * ms, GpuStallAction::Stop);
+        bool fired = false;
+        uint64_t completed = 0;
+        for (uint64_t t = 1000; t <= 120000; t += 250) {
+            if (t % 5000 == 0) ++completed;  // one submit every 5 s: slow, not stalled
+            fired = fired || mon.step(completed + 4, completed, t * ms).fired;
+        }
+        CHECK(!fired);
+        for (uint64_t t = 121000; t <= 200000; t += 250) fired = fired || mon.step(9, 9, t * ms).fired;  // idle
+        CHECK(!fired && mon.events() == 0);
+    }
+    // 0 = off.
+    {
+        GpuStallMonitor mon(0, GpuStallAction::Stop);
+        CHECK(!mon.step(5, 0, 1).fired && !mon.step(5, 0, UINT64_MAX / 2).fired);
+    }
+}
+
+void test_gpu_stall_action_and_record() {
+    CHECK(parse_gpu_stall_action("stop") == GpuStallAction::Stop);
+    CHECK(parse_gpu_stall_action("recover") == GpuStallAction::Recover);
+    CHECK(parse_gpu_stall_action("report") == GpuStallAction::Report);
+    CHECK(parse_gpu_stall_action("") == GpuStallAction::Default);
+    CHECK(parse_gpu_stall_action(nullptr) == GpuStallAction::Default);
+    CHECK(parse_gpu_stall_action("nope") == GpuStallAction::Default);
+    // The default is Stop; PG6_GPU_STALL_REMOVE=1 (the earlier opt-in) is Recover; an option wins over both.
+    CHECK(resolve_gpu_stall_action(GpuStallAction::Default, nullptr) == GpuStallAction::Stop);
+    CHECK(resolve_gpu_stall_action(GpuStallAction::Default, "0") == GpuStallAction::Stop);
+    CHECK(resolve_gpu_stall_action(GpuStallAction::Default, "1") == GpuStallAction::Recover);
+    CHECK(resolve_gpu_stall_action(GpuStallAction::Report, "1") == GpuStallAction::Report);
+    CHECK(resolve_gpu_stall_action(GpuStallAction::Stop, "1") == GpuStallAction::Stop);
+    CHECK(std::string(gpu_stall_action_name(GpuStallAction::Stop)) == "stop");
+
+    const std::string oldest = "{\"seq\": 8970, \"oldest_incomplete\": true, \"frame\": 120, \"draws\": 0, \"dispatches\": 1, \"indirect\": 1}";
+    const std::string guest = "{\"null_binds_total\": 12, \"handle_out_of_range_total\": 3}";
+    const std::string rec = gpu_stall_record_json(GpuStallAction::Stop, 10250ull * 1000000ull, 10000ull * 1000000ull, 8970, 8998, 28, oldest, guest);
+    CHECK(rec.find("\"kind\": \"gpu_stall\"") != std::string::npos);
+    CHECK(rec.find("\"action\": \"stop\"") != std::string::npos);
+    CHECK(rec.find("\"stalled_ms\": 10250") != std::string::npos);
+    CHECK(rec.find("\"threshold_ms\": 10000") != std::string::npos);
+    CHECK(rec.find("\"fence_completed\": 8970, \"fence_signaled\": 8998") != std::string::npos);
+    CHECK(rec.find("\"inflight_submits\": 28") != std::string::npos);
+    CHECK(rec.find("\"oldest_submit\": " + oldest) != std::string::npos);
+    CHECK(rec.find("\"guest\": " + guest) != std::string::npos);
+    const std::string bare = gpu_stall_record_json(GpuStallAction::Recover, 0, 0, 0, 0, 0, "", "");
+    CHECK(bare.find("\"oldest_submit\": null, \"guest\": null}") != std::string::npos);
+}
 void test_dispatch_watch() {
     std::string rest, err;
     std::vector<uint64_t> hs;
@@ -3267,6 +3370,8 @@ int main() {
     test_view_alias_model();
     test_clear_model();
     test_gpu_stall_watch();
+    test_gpu_stall_monitor_fake_fence();
+    test_gpu_stall_action_and_record();
     test_inflight_record();
     test_inflight_sub_pipes();
     test_submit_gpu_times();

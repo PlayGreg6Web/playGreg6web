@@ -13,11 +13,13 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <map>
 #include <string>
 
 #include "gpu/native_exec/create_time_model.h"
+#include "gpu/native_exec/gpu_stall_model.h"
 #include "gpu/native_exec/present_model.h"
 #include "gpu/native_exec/shader_quarantine.h"
 #include <vector>
@@ -77,6 +79,18 @@ struct ExecutorOptions {
     // passes a dependency-checked reordering window would remove (the stats' "reorder_window" block).
     // Measurement only: nothing is reordered; costs executor time per packet.
     bool reorder_measure = false;
+    // GPU stall watch (gpu_stall_model.h; D3D12 backend): the GPU completed nothing for gpu_stall_ms while work
+    // was pending (-1 = PG6_GPU_STALL_MS or the 10 s default, 0 = off). Action: Stop ends the run with the fault
+    // kind "gpu_stall" and the oldest unfinished submit's record (the default), Recover removes the device so
+    // the device-loss recovery continues the run (--gpu-stall-action recover), Report only logs and counts.
+    int64_t gpu_stall_ms = -1;
+    GpuStallAction gpu_stall_action = GpuStallAction::Default;
+    // Runs once on the watcher thread when a Stop stall fires, with the stall record (JSON object): the host
+    // makes the pending run end (the pump thread may be blocked inside Dawn and never polls again).
+    std::function<void(const std::string& record)> on_gpu_stall;
+    // Called on the watcher thread when a stall fires: the guest-side counters for the record as a JSON object
+    // (null bindings, HandleOutOfRange). Must be thread-safe and never block.
+    std::function<std::string()> gpu_stall_guest_context;
     d3d12_guest::GpuTimeTable* gpu_time = nullptr;
     // Persistent Dawn blob cache (blob_cache.h): compiled shaders / pipelines are stored under
     // <blob_cache_root>/<blob_cache_title>/<Dawn build>-<adapter>/ and loaded by later runs, so DXC and
@@ -775,6 +789,11 @@ public:
     // descriptor), each handle named by the stream id it belongs to; "none" for an unknown id.
     std::string debug_describe_bind_group(uint32_t id) const;
     bool faulted() const;
+    // The run stopped on a GPU stall (GpuStallAction::Stop): faulted() is true too. Thread-safe.
+    bool gpu_stall_stopped() const;
+    // The last stall's record (JSON object, empty when none fired). Thread-safe: it is readable while the
+    // executor thread is blocked inside Dawn.
+    std::string gpu_stall_record() const;
     // The process exits right after this executor: its destructor still joins the screenshot writes,
     // stops the shader workers and destroys the device, but leaves the host-side caches (shader modules
     // with their Tint programs, pipelines, bind groups) to the process exit. Freeing them one by one

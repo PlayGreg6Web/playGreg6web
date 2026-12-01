@@ -798,22 +798,28 @@ struct NativeExecutor::Impl {
 
     // ---- GPU stall watch (gpu_stall_model.h) ----
     // A fence of our own is signaled on Dawn's D3D12 queue after every tracked submit; a watcher thread
-    // reports a stall once the GPU has completed nothing for the threshold and, with PG6_GPU_STALL_REMOVE=1,
-    // removes the device so Dawn's Submit stops waiting for a command allocator.
+    // reports a stall once the GPU has completed nothing for the threshold, writes the stall record (the
+    // oldest unfinished submit, its pipelines, the guest's null-bind counters) and runs the action: Stop
+    // (the pump thread is probably blocked inside Dawn waiting for a command allocator, so the host is told
+    // through options.on_gpu_stall and the device is removed so the waits return), Recover (remove the device;
+    // the device-loss recovery runs) or Report (log and count only).
     std::atomic<uint64_t> gpu_stall_events{0};
     std::atomic<uint64_t> gpu_stall_removals{0};
-    const bool gpu_stall_remove = [] {
-        const char* v = std::getenv("PG6_GPU_STALL_REMOVE");
-        return v && v[0] == '1';
-    }();
+    std::atomic<uint64_t> gpu_stall_stops{0};
+    std::atomic<bool> gpu_stall_stop{false};  // a Stop stall fired: the run ends (ensure_device / poll make it fatal)
     std::atomic<uint64_t> gpu_stall_max_ns{0};
-    uint64_t gpu_stall_threshold = gpu_stall_threshold_ns(std::getenv("PG6_GPU_STALL_MS"));
+    uint64_t gpu_stall_threshold = 0;         // set by stall_attach (options, PG6_GPU_STALL_MS, default)
+    GpuStallAction gpu_stall_action = GpuStallAction::Stop;
+    mutable std::mutex stall_record_mu;
+    std::string gpu_stall_last;               // the last stall's record (JSON object), under stall_record_mu
+    std::mutex inflight_mu;                   // inflight: the watcher thread reads it while the executor thread may be blocked
 #ifdef _WIN32
     std::mutex stall_mu;
     std::condition_variable stall_cv;
     std::thread stall_thread;
     bool stall_stop = false;
-    GpuStallWatch stall_watch{gpu_stall_threshold};
+    bool stall_configured = false;
+    GpuStallMonitor stall_mon{0, GpuStallAction::Stop};
     Microsoft::WRL::ComPtr<ID3D12Device> stall_device;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> stall_queue;
     Microsoft::WRL::ComPtr<ID3D12Fence> stall_fence;
@@ -823,6 +829,11 @@ struct NativeExecutor::Impl {
     // After a device was made: its D3D12 objects and a new fence (D3D12 backend only); starts the watcher.
     void stall_attach() {
 #ifdef _WIN32
+        if (!stall_configured) {
+            gpu_stall_threshold = options.gpu_stall_ms >= 0 ? static_cast<uint64_t>(options.gpu_stall_ms) * 1000000ull
+                                                            : gpu_stall_threshold_ns(std::getenv("PG6_GPU_STALL_MS"));
+            gpu_stall_action = resolve_gpu_stall_action(options.gpu_stall_action, std::getenv("PG6_GPU_STALL_REMOVE"));
+        }
         if (gpu_stall_threshold == 0 || !device || adapter.backend != "d3d12") return;
         Microsoft::WRL::ComPtr<ID3D12Device> d3d = dawn::native::d3d12::GetD3D12Device(device.Get());
         Microsoft::WRL::ComPtr<ID3D12CommandQueue> cq = dawn::native::d3d12::GetD3D12CommandQueue(device.Get());
@@ -834,7 +845,11 @@ struct NativeExecutor::Impl {
             stall_queue = std::move(cq);
             stall_fence = std::move(fence);
             stall_signaled = 0;
-            stall_watch.reset();
+            if (!stall_configured) {
+                stall_configured = true;
+                stall_mon = GpuStallMonitor(gpu_stall_threshold, gpu_stall_action);
+            }
+            stall_mon.reset();
         }
         if (!stall_thread.joinable()) stall_thread = std::thread([this] { stall_loop(); });
 #endif
@@ -847,7 +862,7 @@ struct NativeExecutor::Impl {
         stall_queue.Reset();
         stall_device.Reset();
         stall_signaled = 0;
-        stall_watch.reset();
+        stall_mon.reset();
 #endif
     }
     void stall_shutdown() {
@@ -876,24 +891,68 @@ struct NativeExecutor::Impl {
             stall_cv.wait_for(lock, std::chrono::milliseconds(250));
             if (stall_stop || !stall_fence) continue;
             const uint64_t completed = stall_fence->GetCompletedValue();
-            const uint64_t t = now_ns();
-            const bool fire = stall_watch.sample(stall_signaled, completed, t);
-            const uint64_t stalled = stall_watch.stalled_ns(t);
-            if (stalled > gpu_stall_max_ns.load()) gpu_stall_max_ns.store(stalled);
-            if (!fire) continue;
-            ++gpu_stall_events;
-            std::fprintf(stderr, "[native_exec] GPU stall: nothing completed for %llu ms (fence %llu of %llu)%s\n",
-                         static_cast<unsigned long long>(stalled / 1000000ull),
-                         static_cast<unsigned long long>(completed), static_cast<unsigned long long>(stall_signaled),
-                         gpu_stall_remove ? ": removing the device so the recovery runs" : "");
-            if (!gpu_stall_remove) continue;
+            const uint64_t signaled = stall_signaled;
+            const GpuStallMonitor::Step st = stall_mon.step(signaled, completed, now_ns());
+            if (st.stalled_ns > gpu_stall_max_ns.load()) gpu_stall_max_ns.store(st.stalled_ns);
+            if (!st.fired) continue;
             Microsoft::WRL::ComPtr<ID3D12Device5> d5;
-            if (FAILED(stall_device.As(&d5))) continue;
-            ++gpu_stall_removals;
-            d5->RemoveDevice();
+            if (st.action != GpuStallAction::Report) stall_device.As(&d5);
+            // Without stall_mu: the host's callback and the device removal must not hold back stall_signal.
+            lock.unlock();
+            stall_fire(st, completed, signaled, d5.Get());
+            lock.lock();
         }
     }
+    void stall_fire(const GpuStallMonitor::Step& st, uint64_t completed, uint64_t signaled, ID3D12Device5* d5) {
+        ++gpu_stall_events;
+        const std::string record = stall_build_record(st.action, st.stalled_ns, completed, signaled);
+        {
+            std::lock_guard<std::mutex> lock(stall_record_mu);
+            gpu_stall_last = record;
+        }
+        std::fprintf(stderr, "[native_exec] GPU stall: nothing completed for %llu ms (fence %llu of %llu): %s\n",
+                     static_cast<unsigned long long>(st.stalled_ns / 1000000ull), static_cast<unsigned long long>(completed),
+                     static_cast<unsigned long long>(signaled),
+                     st.action == GpuStallAction::Stop      ? "stopping the run"
+                     : st.action == GpuStallAction::Recover ? "removing the device so the recovery runs"
+                                                            : "reported only");
+        std::fprintf(stderr, "[native_exec] GPU stall record: %s\n", record.c_str());
+        if (st.action == GpuStallAction::Stop) {
+            ++gpu_stall_stops;
+            gpu_stall_stop.store(true, std::memory_order_release);
+            if (options.on_gpu_stall) options.on_gpu_stall(record);
+        }
+        if (!d5) return;
+        ++gpu_stall_removals;
+        d5->RemoveDevice();  // Dawn's waits return (a blocked CreateCommandEncoder / Submit)
+    }
 #endif
+    // The stall record: the oldest unfinished submit (its pipelines included) from the in-flight record and
+    // the guest-side counters. Thread-safe against the executor thread's inflight updates.
+    std::string stall_build_record(GpuStallAction action, uint64_t stalled_ns, uint64_t completed, uint64_t signaled) {
+        std::string oldest;
+        uint64_t count = 0;
+        {
+            std::lock_guard<std::mutex> lock(inflight_mu);
+            count = inflight.kept().size() + inflight.dropped_summary().count;
+            if (const InflightSubmit* f = inflight.oldest()) oldest = submit_json(*f, now_ns(), true);
+        }
+        const std::string guest = options.gpu_stall_guest_context ? options.gpu_stall_guest_context() : std::string();
+        return gpu_stall_record_json(action, stalled_ns, gpu_stall_threshold, completed, signaled, count, oldest, guest);
+    }
+    // The Stop stall ends the run like an unrecoverable loss: faulted(), poll() false, the fault record is the
+    // stall record. Always false.
+    bool fail_stall() {
+        if (fatal) return false;
+        fatal = true;
+        lost = true;
+        stats.faulted = true;
+        {
+            std::lock_guard<std::mutex> lock(stall_record_mu);
+            stats.fault_record = gpu_stall_last.empty() ? std::string("{\"kind\": \"gpu_stall\"}") : gpu_stall_last;
+        }
+        return false;
+    }
 
     // Swapchain: an offscreen texture headless, a configured surface with a window.
     std::unique_ptr<NativeWindow> window;
@@ -3577,7 +3636,10 @@ struct NativeExecutor::Impl {
         retired_tex.clear();
         retired_buf.clear();
         retired_bg.clear();
-        inflight.clear();
+        {
+            std::lock_guard<std::mutex> lock(inflight_mu);
+            inflight.clear();
+        }
         sub_pipes.clear();
         ++submit_epoch;  // completions of the old device's submits are ignored
         submits_done = submit_seq = 0;
@@ -3648,6 +3710,7 @@ struct NativeExecutor::Impl {
     // True: the device is usable (nothing was lost, or the recovery worked); false: fatal, the run is over.
     bool ensure_device() {
         if (fatal) return false;
+        if (gpu_stall_stop.load(std::memory_order_acquire)) return fail_stall();  // a GPU stall ended the run: no recovery
         if (!lost) return true;
         return recover();
     }
@@ -3931,7 +3994,10 @@ struct NativeExecutor::Impl {
         sub_indirect = sub_max_draw_work = sub_max_groups = 0;
         sub_passes = sub_est_ns = sub_est_max_ns = sub_top_hash = sub_top_ns = sub_top_max_ns = 0;
         sub_top_compute = false;
-        inflight.track(f);
+        {
+            std::lock_guard<std::mutex> lock(inflight_mu);
+            inflight.track(f);
+        }
         ++stats.submits_tracked;
         stall_signal();
         struct Done {
@@ -3953,6 +4019,7 @@ struct NativeExecutor::Impl {
         if (lost) return;
         const uint64_t seq = submits_done++;
         const uint64_t t = now_ns();
+        std::lock_guard<std::mutex> lock(inflight_mu);
         if (const InflightSubmit* f = inflight.oldest(); f && f->seq == seq) {
             const uint64_t dt = t - f->t_ns;
             if (dt > stats.submit_gpu_max_ns) {
@@ -3964,31 +4031,37 @@ struct NativeExecutor::Impl {
         inflight.complete(seq);
     }
 
+    // One in-flight submit as JSON (the loss record's entry, the stall record's oldest_submit).
+    static std::string submit_json(const InflightSubmit& f, uint64_t t, bool is_oldest) {
+        return "{\"seq\": " + std::to_string(f.seq) + ", \"oldest_incomplete\": " +
+               (is_oldest ? "true" : "false") + ", \"age_ms\": " + std::to_string((t - f.t_ns) / 1000000ull) + ", \"frame\": " + std::to_string(f.frame) +
+               ", \"command_buffers\": " + std::to_string(f.command_buffers) + ", \"draws\": " + std::to_string(f.draws) +
+               ", \"dispatches\": " + std::to_string(f.dispatches) + ", \"indirect\": " + std::to_string(f.indirect) +
+               ", \"snapshot_bytes\": " + std::to_string(f.snapshot_bytes) +
+               ", \"max_draw_work\": " + std::to_string(f.max_draw_work) +
+               ", \"max_groups\": " + std::to_string(f.max_groups) + ", \"max_groups_pipeline\": \"" +
+               hash_hex(f.max_groups_hash) + "\"" +
+               (f.max_groups_inline ? ", \"max_groups_inline\": \"" + hash_hex(f.max_groups_inline) + "\"" : std::string()) +
+               ", \"passes\": " + std::to_string(f.passes) +
+               ", \"est_gpu_ms\": " + std::to_string(f.est_ns / 1000000ull) +
+               ", \"est_gpu_max_ms\": " + std::to_string(f.est_max_ns / 1000000ull) + ", \"top_pass\": {\"hash\": \"" +
+               hash_hex(f.top_hash) + "\", \"kind\": \"" + (f.top_compute ? "compute" : "render") +
+               "\", \"avg_ms\": " + std::to_string(f.top_ns / 1000000ull) + ", \"max_ms\": " +
+               std::to_string(f.top_max_ns / 1000000ull) + "}, \"compute_shaders\": " + f.pipes + "}";
+    }
+
     // The submits the GPU had not finished (JSON, oldest first) into stats.device_lost_inflight; kept when
     // nothing is in flight any more (a second call for the same loss). The first entry is the oldest
     // incomplete submit ("oldest_incomplete": true), the one a DEVICE_HUNG most likely is; submits beyond the
     // record's capacity were newer and are summarised by a trailing {"dropped_newer": ...} entry.
     void note_lost_inflight() {
+        std::lock_guard<std::mutex> lock(inflight_mu);
         if (inflight.empty()) return;
         const uint64_t t = now_ns();
         std::string o = "[";
         for (const InflightSubmit& f : inflight.kept()) {
             if (o.size() > 1) o += ", ";
-            o += "{\"seq\": " + std::to_string(f.seq) + ", \"oldest_incomplete\": " +
-                 (&f == inflight.oldest() ? "true" : "false") + ", \"age_ms\": " + std::to_string((t - f.t_ns) / 1000000ull) + ", \"frame\": " + std::to_string(f.frame) +
-                 ", \"command_buffers\": " + std::to_string(f.command_buffers) + ", \"draws\": " + std::to_string(f.draws) +
-                 ", \"dispatches\": " + std::to_string(f.dispatches) + ", \"indirect\": " + std::to_string(f.indirect) +
-                 ", \"snapshot_bytes\": " + std::to_string(f.snapshot_bytes) +
-                 ", \"max_draw_work\": " + std::to_string(f.max_draw_work) +
-                 ", \"max_groups\": " + std::to_string(f.max_groups) + ", \"max_groups_pipeline\": \"" +
-                 hash_hex(f.max_groups_hash) + "\"" +
-                 (f.max_groups_inline ? ", \"max_groups_inline\": \"" + hash_hex(f.max_groups_inline) + "\"" : std::string()) +
-                 ", \"passes\": " + std::to_string(f.passes) +
-                 ", \"est_gpu_ms\": " + std::to_string(f.est_ns / 1000000ull) +
-                 ", \"est_gpu_max_ms\": " + std::to_string(f.est_max_ns / 1000000ull) + ", \"top_pass\": {\"hash\": \"" +
-                 hash_hex(f.top_hash) + "\", \"kind\": \"" + (f.top_compute ? "compute" : "render") +
-                 "\", \"avg_ms\": " + std::to_string(f.top_ns / 1000000ull) + ", \"max_ms\": " +
-                 std::to_string(f.top_max_ns / 1000000ull) + "}, \"compute_shaders\": " + f.pipes + "}";
+            o += submit_json(f, t, &f == inflight.oldest());
         }
         if (const auto d = inflight.dropped_summary(); d.count) {
             if (o.size() > 1) o += ", ";
@@ -4644,7 +4717,7 @@ struct NativeExecutor::Impl {
     }
 
     bool dispatch(const Packet& p) {
-        if (lost || fatal) {
+        if (lost || fatal || gpu_stall_stop.load(std::memory_order_relaxed)) {
             if (!ensure_device()) {
                 ++stats.dropped_while_lost;
                 return false;
@@ -13928,6 +14001,7 @@ uint32_t NativeExecutor::execute(const uint8_t* data, size_t len) {
 bool NativeExecutor::poll() {
     const uint64_t t0 = Impl::now_ns();
     impl_->instance.ProcessEvents();
+    if (impl_->gpu_stall_stop.load(std::memory_order_acquire)) impl_->fail_stall();  // the stall watch ended the run
     if (impl_->lost) impl_->ensure_device();  // a driver reset between batches: rebuild now, not at the next packet
     if (impl_->fatal) return false;           // not recoverable: end the run (fault record in stats_json)
     const bool open = impl_->window ? impl_->window->pump() : true;
@@ -14018,6 +14092,11 @@ void NativeExecutor::debug_force_device_lost(const std::string& message) {
 }
 
 bool NativeExecutor::faulted() const { return impl_->fatal; }
+bool NativeExecutor::gpu_stall_stopped() const { return impl_->gpu_stall_stop.load(std::memory_order_acquire); }
+std::string NativeExecutor::gpu_stall_record() const {
+    std::lock_guard<std::mutex> lock(impl_->stall_record_mu);
+    return impl_->gpu_stall_last;
+}
 
 bool NativeExecutor::window_focused() const { return impl_->window && impl_->window->focused(); }
 
@@ -14137,6 +14216,9 @@ std::string NativeExecutor::stats_json() const {
     num("gpu_stall_removals", impl_->gpu_stall_removals.load());
     num("gpu_stall_max_ms", impl_->gpu_stall_max_ns.load() / 1000000ull);
     num("gpu_stall_threshold_ms", impl_->gpu_stall_threshold / 1000000ull);
+    num("gpu_stall_stops", impl_->gpu_stall_stops.load());
+    j += std::string("\"gpu_stall_action\": \"") + gpu_stall_action_name(impl_->gpu_stall_action) + "\", ";
+    if (const std::string last = gpu_stall_record(); !last.empty()) j += "\"gpu_stall_last\": " + last + ", ";
     if (!st.recovery_timeline.empty()) j += "\"recovery_timeline\": " + st.recovery_timeline + ", ";
     num("submit_gpu_max_frame", st.submit_gpu_max_frame);
     j += "\"submit_gpu_hist\": " + impl_->submit_gpu_times.json() + ", ";

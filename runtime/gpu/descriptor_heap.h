@@ -291,6 +291,9 @@ enum class Status : uint32_t {
 };
 
 const char* status_name(Status status) noexcept;
+// Every HandleOutOfRange result so far, process-wide (resolve / root table binds). The GPU stall record
+// reads it: a title that binds past a heap's end draws with null resources.
+uint64_t handle_out_of_range_count() noexcept;
 
 // ---------------------------------------------------------------------------
 // Descriptor records
