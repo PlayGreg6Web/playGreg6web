@@ -849,6 +849,14 @@ else()
         add_test(NAME test_native_exec_gpu_stall COMMAND test_native_exec_gpu_stall)
         set_tests_properties(test_native_exec_gpu_stall PROPERTIES SKIP_RETURN_CODE 77)
 
+        # Synthetic workloads on Dawn's software (WARP) adapter, never the real GPU, checked byte for byte against a CPU model:
+        # compute-pass splitting, per-pass submits and submit budgets, and live / replayed / joined pipelines must not change
+        # a byte. A few seconds; exits 77 (skipped) without an adapter.
+        add_executable(test_native_exec_warp_correctness ../tests/test_native_exec_warp_correctness.cpp)
+        target_link_libraries(test_native_exec_warp_correctness PRIVATE playgta6_native_exec playgta6_core)
+        add_test(NAME test_native_exec_warp_correctness COMMAND test_native_exec_warp_correctness)
+        set_tests_properties(test_native_exec_warp_correctness PROPERTIES SKIP_RETURN_CODE 77)
+
         # CreateBindGroup2 cost per packet through the executor (`bench_native_bind_groups [--groups N]`).
         add_executable(bench_native_bind_groups ../tests/bench_native_bind_groups.cpp)
         target_link_libraries(bench_native_bind_groups PRIVATE playgta6_native_exec playgta6_core)
@@ -885,7 +893,7 @@ else()
                 DOWNLOAD_EXTRACT_TIMESTAMP TRUE
             )
             FetchContent_MakeAvailable(dxc_prebuilt)
-            foreach(_t pg6_native_exec test_native_executor test_native_exec_gpu_stall bench_native_bind_groups bench_dawn_pass_cost test_native_gpu_detiler test_rt_bvh_gpu playgta6_boot)
+            foreach(_t pg6_native_exec test_native_executor test_native_exec_gpu_stall test_native_exec_warp_correctness bench_native_bind_groups bench_dawn_pass_cost test_native_gpu_detiler test_rt_bvh_gpu playgta6_boot)
                 add_custom_command(TARGET ${_t} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
                         "${dxc_prebuilt_SOURCE_DIR}/bin/x64/dxcompiler.dll"
