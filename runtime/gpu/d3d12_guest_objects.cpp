@@ -518,29 +518,41 @@ void Device::submit_with_next(const CommandEncoder& encoder) {
     next_submission_.insert(next_submission_.end(), encoder.data(), encoder.data() + encoder.size());
 }
 
-void Device::emit_next_submission_locked() {
+void Device::emit_next_submission_locked(MaterializedIds* materialized_ids) {
     std::vector<uint8_t> next;
     {
         std::lock_guard<std::mutex> lock(next_submission_mutex_);
         next.swap(next_submission_);
     }
-    emit_locked(next.data(), next.size());
+    emit_locked(next.data(), next.size(), materialized_ids);
 }
 
 void Device::submit_parts(const std::vector<std::pair<const uint8_t*, size_t>>& parts) {
-    os::lock_with_span(submit_mutex_, os::SpanKind::D3dLock);
-    std::lock_guard<std::mutex> lock(submit_mutex_, std::adopt_lock);
-    if (!frame_open_) {
-        CommandEncoder begin;
-        begin.begin_frame();
-        write_sink_locked(begin.data(), begin.size());
-        frame_open_ = true;
+    MaterializedIds materialized;
+    {
+        os::lock_with_span(submit_mutex_, os::SpanKind::D3dLock);
+        std::lock_guard<std::mutex> lock(submit_mutex_, std::adopt_lock);
+        if (!frame_open_) {
+            CommandEncoder begin;
+            begin.begin_frame();
+            write_sink_locked(begin.data(), begin.size());
+            frame_open_ = true;
+        }
+        emit_next_submission_locked(&materialized);
+        for (const auto& [data, size] : parts) {
+            emit_locked(data, size, &materialized);
+        }
+        submissions_.fetch_add(1, std::memory_order_relaxed);
     }
-    emit_next_submission_locked();
-    for (const auto& [data, size] : parts) {
-        emit_locked(data, size);
+    if (!materialized.empty()) {
+        if (bridge_) {
+            bridge_->note_resources_used(materialized.span());
+        }
+        if (reclaim_texture_budget_after_materialize(materialized, /*flush_now=*/true) && bridge_) {
+            // Re-mark in case advance_present_frame() cleared frame_used_resources_ for a new Present.
+            bridge_->note_resources_used(materialized.span());
+        }
     }
-    submissions_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Device::write_sink_locked(const uint8_t* bytes, size_t n) {
@@ -684,7 +696,7 @@ void for_each_resource_ref(uint16_t opcode, const uint8_t* p, uint32_t len, Fn&&
 
 }  // namespace
 
-void Device::emit_locked(const uint8_t* bytes, size_t n) {
+void Device::emit_locked(const uint8_t* bytes, size_t n, MaterializedIds* materialized_ids) {
     if (n == 0) {
         return;
     }
@@ -717,6 +729,10 @@ void Device::emit_locked(const uint8_t* bytes, size_t n) {
             ++gpu_objects_created_on_use_;
             count_work(Work::GpuObjectsCreatedOnUse);
             texture_budget().set_texture_resident(id);  // its host texture now counts in the budget
+            texture_budget().touch_texture(id, present_epoch());
+            if (materialized_ids != nullptr) {
+                materialized_ids->push_back(id);
+            }
             flush_to(before_off);
             out.insert(out.end(), pkt.begin(), pkt.end());
             return;
@@ -1493,20 +1509,27 @@ uint32_t Device::present(std::span<const uint32_t> plane_textures) {
     if (dump_ && dump_presents_.fetch_add(1) % 60 == 59) {
         dump_->write_manifest();
     }
-    std::lock_guard<std::mutex> lock(submit_mutex_);
-    CommandEncoder enc;
-    const uint32_t drawn = plane_textures.empty() ? 0u : emit_present_planes(plane_textures, enc);
-    enc.present();
-    CommandEncoder begin;
-    if (!frame_open_) {
-        begin.begin_frame();
+    MaterializedIds materialized;
+    uint32_t drawn = 0u;
+    {
+        std::lock_guard<std::mutex> lock(submit_mutex_);
+        CommandEncoder enc;
+        drawn = plane_textures.empty() ? 0u : emit_present_planes(plane_textures, enc);
+        enc.present();
+        CommandEncoder begin;
+        if (!frame_open_) {
+            begin.begin_frame();
+        }
+        write_sink_locked(begin.data(), begin.size());
+        emit_next_submission_locked(&materialized);
+        emit_locked(enc.data(), enc.size(), &materialized);
+        frame_open_ = false;
+        const uint64_t presented = presents_.fetch_add(1, std::memory_order_relaxed) + 1;
+        va_watch::set_frame(presented);
     }
-    write_sink_locked(begin.data(), begin.size());
-    emit_next_submission_locked();
-    emit_locked(enc.data(), enc.size());
-    frame_open_ = false;
-    const uint64_t presented = presents_.fetch_add(1, std::memory_order_relaxed) + 1;
-    va_watch::set_frame(presented);
+    if (!materialized.empty()) {
+        (void)reclaim_texture_budget_after_materialize(materialized, /*flush_now=*/false);
+    }
     return drawn;
 }
 

@@ -1264,9 +1264,35 @@ private:
     mutable std::mutex submit_mutex_;
     PacketSink sink_;
     std::unique_ptr<ReadbackGate> readback_gate_;
+    // Small stack-backed buffer collecting deferred resource ids materialized during one
+    // submit_parts() / present() batch without heap allocations on the common path.
+    struct MaterializedIds {
+        static constexpr size_t kInlineCap = 64;
+        std::array<uint32_t, kInlineCap> inline_buf{};
+        size_t inline_count = 0;
+        std::vector<uint32_t> overflow;
+
+        bool empty() const noexcept { return inline_count == 0; }
+        void push_back(uint32_t id) {
+            if (inline_count < kInlineCap) {
+                inline_buf[inline_count++] = id;
+            } else {
+                if (overflow.empty()) {
+                    overflow.reserve(kInlineCap * 2);
+                    overflow.assign(inline_buf.begin(), inline_buf.end());
+                }
+                overflow.push_back(id);
+            }
+        }
+        std::span<uint32_t> span() noexcept {
+            return overflow.empty() ? std::span<uint32_t>(inline_buf.data(), inline_count)
+                                    : std::span<uint32_t>(overflow.data(), overflow.size());
+        }
+    };
     // With submit_mutex_ held: `bytes` (whole packets) to the sink, each held create packet written
     // before the first packet that references its id (emit_locked), or as they are (write_sink_locked).
-    void emit_locked(const uint8_t* bytes, size_t n);
+    // When `materialized_ids` is non-null, appends each deferred create id materialized by this call.
+    void emit_locked(const uint8_t* bytes, size_t n, MaterializedIds* materialized_ids = nullptr);
     void write_sink_locked(const uint8_t* bytes, size_t n);
     std::unordered_map<uint32_t, std::vector<uint8_t>> deferred_creates_;         // under submit_mutex_
     std::unordered_map<uint32_t, std::vector<uint8_t>> deferred_device_objects_;  // under submit_mutex_
@@ -1279,7 +1305,7 @@ private:
     // submit_mutex_ or a device lock, never the other way round).
     std::mutex next_submission_mutex_;
     std::vector<uint8_t> next_submission_;
-    void emit_next_submission_locked();  // with submit_mutex_ held
+    void emit_next_submission_locked(MaterializedIds* materialized_ids = nullptr);  // with submit_mutex_ held
     // Present composition objects (under submit_mutex_), created on first use (PresentBlitCache).
     uint32_t emit_present_planes(std::span<const uint32_t> plane_textures, CommandEncoder& enc);
     PresentBlitCache present_blit_;
@@ -1631,6 +1657,17 @@ private:
     std::unordered_set<uint64_t> evicted_address_keys_;
     static constexpr size_t kMaxEvictedAddressKeys = 1u << 16;
     void note_address_texture_evicted(const AddressTextureKey& key);  // under address_textures_mutex_
+    // Lossless VRAM-budget LRU reclamation (with address_textures_mutex_ held; submit_mutex_ NOT held):
+    // trims parked large_texture_pool bytes when over limit and evicts cold non-in-frame, non-recorded,
+    // non-protected address textures into `drop`. `sorted_protected_ids` must be sorted ascending.
+    void reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur_frame, CommandEncoder& drop,
+                                       std::span<const uint32_t> sorted_protected_ids = {});
+    // Called after submit_mutex_ is released when deferred creates were materialized in a batch:
+    // fast-path lock-free no-op when bytes_to_reclaim(0) == 0; otherwise acquires
+    // address_textures_mutex_ (preserving lock order address_textures_mutex_ -> submit_mutex_) to
+    // run lossless LRU reclamation while protecting all newly materialized ids. Returns true if
+    // advance_present_frame() rolled over frame_used_resources_ during reclamation.
+    bool reclaim_texture_budget_after_materialize(MaterializedIds& materialized, bool flush_now);
     mutable std::mutex detile_mutex_;
     DetileFn detile_texture_;
     bool using_default_detile_ = false;

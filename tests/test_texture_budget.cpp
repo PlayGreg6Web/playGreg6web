@@ -1,9 +1,17 @@
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 #include <vector>
 
+#include "abi/playgta6_abi.h"
+#include "gpu/cmd_encoder.h"
+#include "gpu/d3d12_guest_objects.h"
+#include "gpu/small_texture_pool.h"
 #include "gpu/texture_budget.h"
+#include "guest/com_bridge.h"
+#include "os/vmem.h"
 
 namespace {
 int g_failures = 0;
@@ -15,6 +23,7 @@ void check_impl(bool cond, const char* expr, int line) {
 }
 #define CHECK(expr) check_impl(static_cast<bool>(expr), #expr, __LINE__)
 
+using namespace playgta6;
 using namespace playgta6::gpu;
 
 void test_cap_floor() {
@@ -429,40 +438,40 @@ void test_lossless_pressure_mip_cap_disabled() {
     CHECK(t.cap_with_extra(0) == kTextureCapHigh);
 }
 
-void test_lossless_960mib_default_budget_reclaim_headroom() {
-    // Verify the 960 MiB browser-parity default lossless texture budget (#2419, #663):
-    // 80% reclaim trigger fires at 768 MiB and reclaims cold textures down to 68% (~652.8 MiB),
-    // and 92% Critical fires at ~883.2 MiB with zero mip capping (pressure_mip_cap_enabled == false,
+void test_lossless_768mib_default_budget_reclaim_headroom() {
+    // Verify the 768 MiB browser-parity default lossless texture budget (#2419, #663):
+    // 80% reclaim trigger fires at ~614.4 MiB and reclaims cold textures down to 68% (~522.24 MiB),
+    // and 92% Critical fires at ~706.56 MiB with zero mip capping (pressure_mip_cap_enabled == false,
     // base_cap == 0).
-    constexpr uint64_t kBudget = 960ull << 20;
+    constexpr uint64_t kBudget = 768ull << 20;
     TextureBudget t;
     t.set_budget_bytes(kBudget);
     t.set_base_cap(0);
     t.set_pressure_mip_cap_enabled(false);
 
-    // Pinned render targets (256 MiB) + cold off-screen textures (511 MiB) = 767 MiB (< 80% = 768 MiB).
+    // Pinned render targets (256 MiB) + cold off-screen textures (358 MiB) = 614 MiB (< 80% = 614.4 MiB).
     t.register_texture(1, 256ull << 20, /*frame=*/1, /*pinned=*/true, /*evictable=*/false);
-    t.register_texture(2, 300ull << 20, /*frame=*/1, /*pinned=*/false, /*evictable=*/true);
-    t.register_texture(3, 211ull << 20, /*frame=*/1, /*pinned=*/false, /*evictable=*/true);
-    t.note_created(767ull << 20);
+    t.register_texture(2, 200ull << 20, /*frame=*/1, /*pinned=*/false, /*evictable=*/true);
+    t.register_texture(3, 158ull << 20, /*frame=*/1, /*pinned=*/false, /*evictable=*/true);
+    t.note_created(614ull << 20);
     CHECK(t.current_pressure_tier() == BudgetPressureTier::Medium);
     CHECK(t.bytes_to_reclaim() == 0u);
     CHECK(t.current_cap() == 0u);
 
-    // Streaming another 1 MiB reaches 768 MiB (exact 80% Reclaim threshold) and triggers soft LRU
-    // reclamation toward 68% (652.8 MiB) while staying 100% lossless (cap == 0).
+    // Streaming another 1 MiB reaches 615 MiB (>= 80% = 614.4 MiB Reclaim threshold) and triggers soft LRU
+    // reclamation toward 68% (522.24 MiB) while staying 100% lossless (cap == 0).
     t.register_texture(4, 1ull << 20, /*frame=*/5, /*pinned=*/false, /*evictable=*/true);
     t.note_created(1ull << 20);
     CHECK(t.current_pressure_tier() == BudgetPressureTier::Reclaim);
     CHECK(t.current_cap() == 0u);
     const uint64_t soft_goal = t.bytes_to_reclaim();
-    CHECK(soft_goal > (115ull << 20) && soft_goal < (116ull << 20));  // 768 - 652.8 MiB
+    CHECK(soft_goal > (92ull << 20) && soft_goal < (93ull << 20));  // 615 - 522.24 MiB
 
-    // Streaming another 115 MiB (total 883 MiB) is High (< 92% = 883.2 MiB); +1 MiB (884 MiB)
+    // Streaming another 91 MiB (total 706 MiB) is High (< 92% = 706.56 MiB); +1 MiB (707 MiB)
     // crosses Critical (>= 92%) while staying 100% lossless (cap == 0) and triggering cold LRU
-    // eviction down to <= 652.8 MiB (68%).
-    t.register_texture(5, 115ull << 20, /*frame=*/5, /*pinned=*/false, /*evictable=*/true);
-    t.note_created(115ull << 20);
+    // eviction down to <= 522.24 MiB (68%).
+    t.register_texture(5, 91ull << 20, /*frame=*/5, /*pinned=*/false, /*evictable=*/true);
+    t.note_created(91ull << 20);
     CHECK(t.current_pressure_tier() == BudgetPressureTier::High);
     CHECK(t.current_cap() == 0u);
     t.register_texture(6, 1ull << 20, /*frame=*/5, /*pinned=*/false, /*evictable=*/true);
@@ -470,15 +479,276 @@ void test_lossless_960mib_default_budget_reclaim_headroom() {
     CHECK(t.current_pressure_tier() == BudgetPressureTier::Critical);
     CHECK(t.current_cap() == 0u);
     const uint64_t goal = t.bytes_to_reclaim();
-    CHECK(goal > (231ull << 20) && goal < (232ull << 20));  // 884 - 652.8 MiB
+    CHECK(goal > (184ull << 20) && goal < (185ull << 20));  // 707 - 522.24 MiB
     const auto cands = t.select_eviction_candidates(/*current_frame=*/5);
-    CHECK(cands.size() == 1u && cands[0].resource_id == 2u && cands[0].bytes == (300ull << 20));
+    CHECK(cands.size() == 1u && cands[0].resource_id == 2u && cands[0].bytes == (200ull << 20));
     t.note_destroyed(cands[0].bytes);
     t.note_lru_evicted(cands[0].resource_id, cands[0].bytes);
-    CHECK(!t.is_reclaim_active());  // 584 MiB <= 652.8 MiB low watermark
+    CHECK(!t.is_reclaim_active());  // 507 MiB <= 522.24 MiB low watermark
     CHECK(t.bytes_to_reclaim() == 0u);
     CHECK(t.current_cap() == 0u);
     CHECK(t.stats().cap_changes == 0u);
+}
+
+void test_deferred_materialization_triggers_reclaim_and_protects_new() {
+    // Deferred textures registered on an early frame sit at the LRU tail while pending; when
+    // materialized via set_texture_resident() + touch_texture(id, cur_frame), bytes_to_reclaim(0)
+    // becomes > 0 and LRU eviction reclaims ONLY cold older resident textures while keeping newly
+    // materialized textures protected and current_cap() == 0 (100% lossless).
+    constexpr uint64_t kBudget = 768ull << 20;
+    TextureBudget t;
+    t.set_budget_bytes(kBudget);
+    t.set_base_cap(0);
+    t.set_pressure_mip_cap_enabled(false);
+
+    // Deferred textures created early on frame 1 (sitting at the LRU tail while pending).
+    t.register_texture(10, 200ull << 20, /*frame=*/1, /*pinned=*/false, /*evictable=*/true, /*resident=*/false);
+    t.note_created(200ull << 20);
+    t.register_texture(11, 200ull << 20, /*frame=*/1, /*pinned=*/false, /*evictable=*/true, /*resident=*/false);
+    t.note_created(200ull << 20);
+
+    // Resident textures from frame 1 (500 MiB < 80% = 614.4 MiB): no reclamation yet.
+    t.register_texture(20, 250ull << 20, /*frame=*/1, /*pinned=*/false, /*evictable=*/true, /*resident=*/true);
+    t.note_created(250ull << 20);
+    t.register_texture(21, 250ull << 20, /*frame=*/1, /*pinned=*/false, /*evictable=*/true, /*resident=*/true);
+    t.note_created(250ull << 20);
+
+    CHECK(t.stats().used_bytes == (500ull << 20));
+    CHECK(t.stats().pending_bytes == (400ull << 20));
+    CHECK(t.bytes_to_reclaim(0u) == 0u);
+    CHECK(t.current_cap() == 0u);
+
+    // Materialize both deferred textures on frame 5 (touching them on cur_frame as Device::emit_locked does):
+    // host usage jumps to 900 MiB (> 768 MiB budget -> Critical), bytes_to_reclaim(0) > 0.
+    t.set_texture_resident(10);
+    t.touch_texture(10, /*frame=*/5);
+    t.set_texture_resident(11);
+    t.touch_texture(11, /*frame=*/5);
+
+    CHECK(t.stats().used_bytes == (900ull << 20));
+    CHECK(t.stats().pending_bytes == 0u);
+    CHECK(t.current_pressure_tier() == BudgetPressureTier::Critical);
+    const uint64_t goal = t.bytes_to_reclaim(0u);
+    CHECK(goal > (377ull << 20) && goal < (378ull << 20));  // 900 - 522.24 MiB
+    CHECK(t.current_cap() == 0u);
+
+    // Candidate selection on frame 5 must pick ONLY cold resident textures 20 and 21, never 10 or 11.
+    const auto cands = t.select_eviction_candidates(/*current_frame=*/5, goal, 512u);
+    CHECK(cands.size() == 2u);
+    CHECK(cands[0].resource_id == 20u && cands[1].resource_id == 21u);
+    for (const auto& c : cands) {
+        t.note_destroyed(c.bytes);
+        t.note_lru_evicted(c.resource_id, c.bytes);
+    }
+    CHECK(t.stats().used_bytes == (400ull << 20));
+    CHECK(t.bytes_to_reclaim(0u) == 0u);
+    CHECK(!t.is_reclaim_active());
+    CHECK(t.current_cap() == 0u);
+    CHECK(t.stats().cap_changes == 0u);
+}
+
+void test_device_deferred_materialization_reclaims_cold_address_textures() {
+    // End-to-end Device test (#2419, #663): materializing deferred address textures via submit()
+    // triggers lossless LRU eviction of cold non-in-frame, non-recorded address textures, trims
+    // large_texture_pool parked bytes if over limit, emits DestroyResource packets cleanly, and
+    // protects newly materialized and recorded-command-list textures with zero mip capping.
+    namespace dg = playgta6::gpu::d3d12_guest;
+    namespace com = playgta6::guest::com;
+    namespace os = playgta6::os;
+
+    TextureBudget& budget = texture_budget();
+    budget.reset();
+    small_texture_pool().reset();
+    large_texture_pool().reset();
+
+    os::VirtualMemoryArena arena;
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+
+    {
+        std::vector<uint8_t> stream;
+        dg::DeviceOptions opts{};
+        opts.defer_gpu_objects = true;
+        opts.sink = [&stream](const uint8_t* data, size_t size) { stream.insert(stream.end(), data, data + size); };
+        auto device = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        CHECK(device);
+
+        // 10 MiB lossless budget: 80% reclaim trigger = 8 MiB -> 68% target = 6.8 MiB; 92% Critical = 9.2 MiB.
+        constexpr uint64_t kBudget = 10ull << 20;
+        constexpr uint32_t kFmtRgba8 = 28u;  // DXGI_FORMAT_R8G8B8A8_UNORM (4 B/texel)
+        constexpr uint32_t kW2M = 1024u, kH2M = 512u;  // 2 MiB
+        constexpr uint32_t kW1M = 512u, kH1M = 512u;   // 1 MiB
+        constexpr uint64_t k2M = 2ull << 20;
+        constexpr uint64_t k1M = 1ull << 20;
+        budget.set_budget_bytes(kBudget);
+        budget.set_base_cap(0);
+        budget.set_pressure_mip_cap_enabled(false);
+
+        const uint64_t va_base = dg::Device::kFakeGpuVaBase + 0x10000000ull;
+
+        // 1. Create 3 deferred address textures FIRST on frame 0 (2 MiB each = 6 MiB pending, 0 host used).
+        std::vector<uint32_t> deferred_ids;
+        for (uint32_t i = 0; i < 3u; ++i) {
+            const uint32_t id = device->ensure_address_texture(
+                va_base + uint64_t{i} * 0x100000ull, kFmtRgba8, kW2M, kH2M, 1u, 1u, 0u,
+                GpuTextureDimension::Dim2D, false, /*defer_if_enabled=*/true);
+            CHECK(id != 0u);
+            CHECK(device->gpu_object_pending(id));
+            deferred_ids.push_back(id);
+        }
+
+        // 2. Create 3 cold resident address textures (2 MiB each = 6 MiB) + 1 recorded resident texture (1 MiB)
+        //    -> 7 MiB resident (< 80% = 8 MiB), so 0 evictions yet.
+        std::vector<uint32_t> cold_ids;
+        for (uint32_t i = 0; i < 3u; ++i) {
+            const uint32_t id = device->ensure_address_texture(
+                va_base + uint64_t{10u + i} * 0x100000ull, kFmtRgba8, kW2M, kH2M, 1u, 1u, 0u,
+                GpuTextureDimension::Dim2D, false, /*defer_if_enabled=*/false);
+            CHECK(id != 0u);
+            CHECK(!device->gpu_object_pending(id));
+            cold_ids.push_back(id);
+        }
+        const uint32_t recorded_id = device->ensure_address_texture(
+            va_base + 0x2000000ull, kFmtRgba8, kW1M, kH1M, 1u, 1u, 0u,
+            GpuTextureDimension::Dim2D, false, /*defer_if_enabled=*/false);
+        CHECK(recorded_id != 0u);
+
+        CHECK(budget.stats().used_bytes == 3u * k2M + k1M);
+        CHECK(budget.stats().pending_bytes == 3u * k2M);
+        CHECK(budget.stats().lru_evictions == 0u);
+        CHECK(budget.current_cap() == 0u);
+
+        // 3. Advance 3 frames so cold_ids are older than kTextureLruDefaultProtectFrames and not in-frame.
+        for (int f = 0; f < 3; ++f) {
+            device->present();
+            device->on_frame_presented();
+        }
+
+        // Pin `recorded_id` via an unexecuted CommandListBridge so reclamation must skip it.
+        CommandEncoder unexecuted_enc;
+        bridge::CommandListBridge unexecuted_list(device->state_bridge(), unexecuted_enc);
+        device->state_bridge().note_encoder_resource_used(unexecuted_enc, recorded_id);
+        CHECK(device->state_bridge().is_resource_recorded(recorded_id));
+
+        // 4. Materialize all 3 deferred textures (+6 MiB -> 13 MiB, over 10 MiB budget) in one submit().
+        const size_t stream_mark = stream.size();
+        CommandEncoder use_enc;
+        for (const uint32_t id : deferred_ids) {
+            GpuClearTexturePayload clr{};
+            clr.texture_id = id;
+            use_enc.emit_packet(kGpuOpcodeClearTexture, &clr, sizeof(clr));
+        }
+        device->submit(use_enc);
+
+        // Inspect packets emitted by that submit (including immediate reclamation destroys).
+        std::vector<uint32_t> created_ids;
+        std::vector<uint32_t> destroyed_ids;
+        size_t off = stream_mark;
+        while (off + sizeof(GpuPacketHeader) <= stream.size()) {
+            GpuPacketHeader hdr{};
+            std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+            const size_t next = off + sizeof(GpuPacketHeader) + hdr.payload_bytes;
+            if (next > stream.size()) {
+                break;
+            }
+            const uint8_t* payload = stream.data() + off + sizeof(GpuPacketHeader);
+            if (static_cast<GpuOpcode>(hdr.opcode) == GpuOpcode::CreateTexture2 &&
+                hdr.payload_bytes >= sizeof(GpuCreateTexture2Payload)) {
+                GpuCreateTexture2Payload p{};
+                std::memcpy(&p, payload, sizeof(p));
+                created_ids.push_back(p.id);
+            } else if (static_cast<GpuOpcode>(hdr.opcode) == GpuOpcode::DestroyResource &&
+                       hdr.payload_bytes >= sizeof(GpuDestroyResourcePayload)) {
+                GpuDestroyResourcePayload p{};
+                std::memcpy(&p, payload, sizeof(p));
+                destroyed_ids.push_back(p.id);
+            }
+            off = next;
+        }
+
+        // All 3 deferred textures must have been created and must survive reclamation.
+        for (const uint32_t id : deferred_ids) {
+            CHECK(!device->gpu_object_pending(id));
+            CHECK(std::find(created_ids.begin(), created_ids.end(), id) != created_ids.end());
+            CHECK(std::find(destroyed_ids.begin(), destroyed_ids.end(), id) == destroyed_ids.end());
+            bridge::TextureInfo info{};
+            CHECK(device->state_bridge().texture_info(id, &info));
+        }
+        // The recorded texture must NOT be evicted.
+        CHECK(std::find(destroyed_ids.begin(), destroyed_ids.end(), recorded_id) == destroyed_ids.end());
+        {
+            bridge::TextureInfo info{};
+            CHECK(device->state_bridge().texture_info(recorded_id, &info));
+        }
+        // All 3 cold resident address textures must have been evicted to bring usage back below budget.
+        for (const uint32_t id : cold_ids) {
+            CHECK(std::find(destroyed_ids.begin(), destroyed_ids.end(), id) != destroyed_ids.end());
+            bridge::TextureInfo info{};
+            CHECK(!device->state_bridge().texture_info(id, &info));
+        }
+        const TextureBudgetStats st = budget.stats();
+        CHECK(st.pending_bytes == 0u);
+        CHECK(st.used_bytes == 3u * k2M + k1M);  // 7 MiB <= 10 MiB budget
+        CHECK(st.used_bytes <= kBudget);
+        CHECK(st.lru_evictions == 3u);
+        CHECK(st.lru_bytes_reclaimed == 3u * k2M);
+        CHECK(budget.current_cap() == 0u);
+        CHECK(st.cap_changes == 0u);
+
+        // 5. Parked large_texture_pool textures are also trimmed when deferred materialization
+        //    pushes usage across the reclaim threshold.
+        const uint32_t parked_id = device->allocate_id();
+        SmallTextureShape parked_shape{};
+        parked_shape.owner = reinterpret_cast<uintptr_t>(device.get());
+        parked_shape.dxgi_format = kFmtRgba8;
+        parked_shape.width = kW2M;
+        parked_shape.height = kH2M;
+        parked_shape.depth = 1u;
+        parked_shape.mip_levels = 1u;
+        parked_shape.dim = static_cast<uint8_t>(GpuTextureDimension::Dim2D);
+        CHECK(large_texture_pool().release(parked_shape, parked_id, k2M, nullptr, nullptr));
+        budget.note_created(k2M);  // 7 + 2 = 9 MiB (already counted while parked)
+        const uint32_t deferred_trim_id = device->ensure_address_texture(
+            va_base + 0x3000000ull, kFmtRgba8, kW1M, kH1M, 1u, 1u, 0u,
+            GpuTextureDimension::Dim2D, false, /*defer_if_enabled=*/true);
+        CHECK(deferred_trim_id != 0u && device->gpu_object_pending(deferred_trim_id));
+        const size_t trim_mark = stream.size();
+        CommandEncoder trim_enc;
+        GpuClearTexturePayload trim_clr{};
+        trim_clr.texture_id = deferred_trim_id;
+        trim_enc.emit_packet(kGpuOpcodeClearTexture, &trim_clr, sizeof(trim_clr));
+        device->submit(trim_enc);
+
+        bool destroyed_parked = false;
+        size_t trim_off = trim_mark;
+        while (trim_off + sizeof(GpuPacketHeader) <= stream.size()) {
+            GpuPacketHeader hdr{};
+            std::memcpy(&hdr, stream.data() + trim_off, sizeof(hdr));
+            const size_t next = trim_off + sizeof(GpuPacketHeader) + hdr.payload_bytes;
+            if (next > stream.size()) {
+                break;
+            }
+            if (static_cast<GpuOpcode>(hdr.opcode) == GpuOpcode::DestroyResource &&
+                hdr.payload_bytes >= sizeof(GpuDestroyResourcePayload)) {
+                GpuDestroyResourcePayload p{};
+                std::memcpy(&p, stream.data() + trim_off + sizeof(GpuPacketHeader), sizeof(p));
+                if (p.id == parked_id) {
+                    destroyed_parked = true;
+                }
+            }
+            trim_off = next;
+        }
+        CHECK(!device->gpu_object_pending(deferred_trim_id));
+        CHECK(destroyed_parked);
+        CHECK(large_texture_pool().stats().parked_bytes == 0u);
+        CHECK(budget.stats().used_bytes == 3u * k2M + 2u * k1M);  // 8 MiB (parked 2 MiB reclaimed)
+        CHECK(budget.current_cap() == 0u);
+    }
+
+    budget.reset();
+    small_texture_pool().reset();
+    large_texture_pool().reset();
+    com::set_guest_memory(nullptr);
 }
 
 void test_non_resident_evictable_textures_skipped_by_lru() {
@@ -609,7 +879,9 @@ int main() {
     test_pending_textures_stay_out_of_host_use();
     test_cap_floor_bitwidth_oracle_and_exact_pct_boundaries();
     test_lossless_pressure_mip_cap_disabled();
-    test_lossless_960mib_default_budget_reclaim_headroom();
+    test_lossless_768mib_default_budget_reclaim_headroom();
+    test_deferred_materialization_triggers_reclaim_and_protects_new();
+    test_device_deferred_materialization_reclaims_cold_address_textures();
     test_non_resident_evictable_textures_skipped_by_lru();
     test_min_age_zero_same_frame_fallback_respects_protections();
     test_large_max_candidates_reclaims_small_texture_tail();
