@@ -3836,6 +3836,7 @@ struct NativeExecutor::Impl {
         const uint64_t avg = st.total_ns / st.passes;
         sub_est_ns += avg;
         sub_est_max_ns += st.max_ns;
+        sub_est_worst_ns += std::max(avg, st.recent_max_ns);
         if (avg > sub_top_ns) {
             sub_top_ns = avg;
             sub_top_max_ns = st.max_ns;
@@ -3876,6 +3877,7 @@ struct NativeExecutor::Impl {
     uint64_t sub_draws0 = 0, sub_dispatches0 = 0, sub_snap0 = 0;
     uint64_t sub_indirect = 0, sub_max_draw_work = 0, sub_max_groups = 0;
     SubPipeKey sub_max_groups_key;
+    uint64_t sub_est_worst_ns = 0;  // the open submit's summed recent-worst-case pass estimates (submit_worst_budget_ns)
     uint64_t sub_passes = 0, sub_est_ns = 0, sub_est_max_ns = 0, sub_top_hash = 0, sub_top_ns = 0, sub_top_max_ns = 0;
     bool sub_top_compute = false;
     SubmitGpuTimes submit_gpu_times;  // per-submit GPU-busy time (inflight_model.h)
@@ -3923,6 +3925,8 @@ struct NativeExecutor::Impl {
         f.inlines = sub_pipes.inline_hashes();
         sub_pipes.clear();
         stats.submit_est_max_ns = std::max(stats.submit_est_max_ns, sub_est_ns);
+        stats.submit_est_worst_max_ns = std::max(stats.submit_est_worst_max_ns, sub_est_worst_ns);
+        sub_est_worst_ns = 0;
         sub_indirect = sub_max_draw_work = sub_max_groups = 0;
         sub_passes = sub_est_ns = sub_est_max_ns = sub_top_hash = sub_top_ns = sub_top_max_ns = 0;
         sub_top_compute = false;
@@ -9750,14 +9754,16 @@ struct NativeExecutor::Impl {
         // submit_budget_ns: the passes encoded so far are estimated to keep the GPU busy for the budget: they
         // are submitted now (at this pass boundary) so the rest of the frame goes into a later submit.
         void cut() {
-            const bool over = s.options.submit_budget_ns && s.sub_est_ns >= s.options.submit_budget_ns;
+            const SubmitSplit trigger = submit_split_trigger(s.options.submit_budget_ns, s.sub_est_ns,
+                                                             s.options.submit_worst_budget_ns, s.sub_est_worst_ns);
+            const bool over = trigger != SubmitSplit::None;
             if (!s.options.split_passes && !over) return;
             done.push_back(enc.Finish());
             enc = s.device.CreateCommandEncoder();
             if (!over) return;
             for (wgpu::CommandBuffer& cb : done) s.queue.Submit(1, &cb);
             s.stats.command_buffers += done.size();
-            ++s.stats.submit_budget_splits;
+            ++(trigger == SubmitSplit::WorstCase ? s.stats.submit_worst_splits : s.stats.submit_budget_splits);
             s.track_submit(done.size());
             done.clear();
         }
@@ -14057,6 +14063,10 @@ std::string NativeExecutor::stats_json() const {
     num("submit_est_max_ms", st.submit_est_max_ns / 1000000ull);
     num("submit_budget_ms", impl_->options.submit_budget_ns / 1000000ull);
     num("submit_budget_splits", st.submit_budget_splits);
+    num("submit_worst_budget_ms", impl_->options.submit_worst_budget_ns / 1000000ull);
+    num("submit_worst_splits", st.submit_worst_splits);
+    num("submit_est_worst_max_ms", st.submit_est_worst_max_ns / 1000000ull);
+    num("submits_over_1s", impl_->submit_gpu_times.slow());
     num("recovery_attempts", st.recovery_attempts);
     num("recovery_instance_resets", st.recovery_instance_resets);
     num("recovery_bind_groups_deferred", st.recovery_bind_groups_deferred);

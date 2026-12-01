@@ -123,6 +123,11 @@ struct ExecutorOptions {
     // timing key, gpu_time) reaches it, so no single submit runs for the ~2 s Windows' TDR allows (one
     // in-world frame of the std-pack --live-executor boot took ~3 s on the GPU: DXGI_ERROR_DEVICE_HUNG).
     uint64_t submit_budget_ns = 250ull * 1000000ull;
+    // The same split on the recent WORST-case estimate (--submit-worst-budget-ms, 0 = off): the sum of each
+    // pass's decayed max timing (gpu_time recent_max_ns). A submit of thousands of passes that are cheap on
+    // average can still run seconds when they hit their bad case together (a pack9 run: ~15 ms by average,
+    // ~3.5 s by worst case, device lost after 2.3 s).
+    uint64_t submit_worst_budget_ns = 1000ull * 1000000ull;
     // Usage-scope snapshots (opt-in, --usage-snapshots; usage_scope_model.h): a read-only binding of a
     // resource the same draw / dispatch writes is bound from a copy of its read range taken right before
     // it. Off by default: in the in-world scene of the std-pack --live-executor boot they copy ~950 GB in
@@ -295,7 +300,9 @@ struct ExecutorStats {
     bool blob_cache_on_device = false;         // the current device was made with the blob cache hooks
     uint64_t debug_gpu_hangs = 0;             // GPU hangs injected on purpose (debug_hang_gpu / PG6_DEBUG_GPU_HANG_AT_FRAME)
     uint64_t submit_budget_splits = 0;        // early submits at a pass boundary (submit_budget_ns)
+    uint64_t submit_worst_splits = 0;         // early submits at a pass boundary (submit_worst_budget_ns)
     uint64_t submit_est_max_ns = 0;           // the largest estimated GPU time of one submit
+    uint64_t submit_est_worst_max_ns = 0;     // the largest recent-worst-case estimate of one submit
     uint64_t submits_tracked = 0;             // frame submits watched for completion
     uint64_t submit_gpu_max_ns = 0;           // the longest submit -> completion time seen
     uint64_t submit_gpu_max_frame = 0;        // ... and the frame (frames_submitted) it belonged to

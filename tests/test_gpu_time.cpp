@@ -107,6 +107,20 @@ int main() {
     CHECK(has(at.json(), "\"passes_skipped\": 1"));
     CHECK(r2.begin_frame() == 0);
 
+    // The recent worst case decays: one outlier fades, a repeated bad case holds, max_ns keeps the all-time value.
+    GpuTimeTable dec;
+    dec.record(0x7, GpuPassKind::Compute, 2000000000ull);  // a 2 s outlier
+    GpuTimeTable::Stats ds;
+    CHECK(dec.lookup(0x7, GpuPassKind::Compute, &ds) && ds.recent_max_ns == 2000000000ull);
+    for (int i = 0; i < 100; ++i) dec.record(0x7, GpuPassKind::Compute, 1000000ull);
+    CHECK(dec.lookup(0x7, GpuPassKind::Compute, &ds));
+    CHECK(ds.max_ns == 2000000000ull);
+    CHECK(ds.recent_max_ns < 100000000ull && ds.recent_max_ns >= 1000000ull);  // 2 s * (31/32)^100 ~ 84 ms
+    for (int i = 0; i < 400; ++i) dec.record(0x7, GpuPassKind::Compute, 1000000ull);
+    CHECK(dec.lookup(0x7, GpuPassKind::Compute, &ds) && ds.recent_max_ns < 2000000ull);  // back near the steady 1 ms
+    for (int i = 0; i < 100; ++i) dec.record(0x8, GpuPassKind::Compute, 500000000ull);
+    CHECK(dec.lookup(0x8, GpuPassKind::Compute, &ds) && ds.recent_max_ns == 500000000ull);  // a steady 500 ms stays
+
     if (g_failures == 0) std::printf("test_gpu_time: ok\n");
     return g_failures == 0 ? 0 : 1;
 }

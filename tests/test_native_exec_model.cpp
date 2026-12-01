@@ -2204,6 +2204,46 @@ void test_submit_gpu_times() {
     // A new device: completions restart from its own submits.
     t.reset_timeline();
     CHECK(t.note(100 * ms, 120 * ms) == 20 * ms);
+    // Submits >= 1 s: the 2200 ms one only (999 ms and 1000 ms bracket the edge).
+    CHECK(t.slow() == 1);
+    t.note(10000 * ms, 10999 * ms);
+    CHECK(t.slow() == 1);
+    t.note(20000 * ms, 21000 * ms);
+    CHECK(t.slow() == 2);
+}
+
+// The per-submit split triggers on synthetic estimates: 250 ms average budget, 1 s recent-worst-case budget.
+void test_submit_split_trigger() {
+    using namespace playgta6::gpu::native_exec;
+    static constexpr uint64_t ms = 1000000ull;
+    auto trig = [&](uint64_t avg_est, uint64_t worst_est, uint64_t avg_budget = 250 * ms, uint64_t worst_budget = 1000 * ms) {
+        return submit_split_trigger(avg_budget, avg_est, worst_budget, worst_est);
+    };
+    CHECK(trig(0, 0) == SubmitSplit::None);
+    CHECK(trig(15 * ms, 999 * ms) == SubmitSplit::None);           // under both
+    // The pack9 submit: ~15 ms by average but ~3.5 s by worst case -> only the worst-case trigger fires.
+    CHECK(trig(15 * ms, 3500 * ms) == SubmitSplit::WorstCase);
+    CHECK(trig(15 * ms, 1000 * ms) == SubmitSplit::WorstCase);     // at the threshold
+    CHECK(trig(250 * ms, 300 * ms) == SubmitSplit::AvgBudget);     // the average budget as before
+    CHECK(trig(300 * ms, 3500 * ms) == SubmitSplit::AvgBudget);    // both fire: the average one is reported
+    // 0 turns a trigger off.
+    CHECK(trig(15 * ms, 3500 * ms, 250 * ms, 0) == SubmitSplit::None);
+    CHECK(trig(300 * ms, 3500 * ms, 0, 1000 * ms) == SubmitSplit::WorstCase);
+    CHECK(trig(300 * ms, 3500 * ms, 0, 0) == SubmitSplit::None);
+
+    // Walk a submit pass by pass: 1735 passes of a key averaging 8 us whose worst case is 2 ms: the average
+    // never reaches 250 ms, the summed worst case splits every ~500 passes at the 1 s budget.
+    uint64_t avg = 0, worst = 0, splits = 0, avg_splits = 0;
+    for (int i = 0; i < 1735; ++i) {
+        avg += 8000;
+        worst += 2 * ms;
+        const SubmitSplit s = trig(avg, worst);
+        if (s != SubmitSplit::None) {
+            ++(s == SubmitSplit::WorstCase ? splits : avg_splits);
+            avg = worst = 0;  // a split resets the open submit's estimates
+        }
+    }
+    CHECK(avg_splits == 0 && splits == 3);
 }
 
 // A runtime helper's text in one line: declarations, the @compute line, the entry point and its first statement.
@@ -3158,6 +3198,7 @@ int main() {
     test_inflight_record();
     test_inflight_sub_pipes();
     test_submit_gpu_times();
+    test_submit_split_trigger();
     test_time_split();
     test_inline_wgsl_signature();
     test_dispatch_watch();

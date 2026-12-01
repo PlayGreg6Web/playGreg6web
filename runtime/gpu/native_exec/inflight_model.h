@@ -220,11 +220,15 @@ public:
         ++total_;
         busy_ns_ += busy;
         max_ns_ = std::max(max_ns_, busy);
+        if (busy >= kSlowMs * 1000000ull) ++slow_;
         return busy;
     }
     // A lost device / recovery: the next completion starts a new timeline.
     void reset_timeline() { last_done_ns_ = 0; }
     uint64_t max_ns() const { return max_ns_; }
+    // Submits that kept the GPU busy for >= kSlowMs (half a TDR: the ones worth splitting).
+    static constexpr uint64_t kSlowMs = 1000;
+    uint64_t slow() const { return slow_; }
     uint64_t count(size_t bucket) const { return bucket < kBuckets ? counts_[bucket] : 0; }
     uint64_t total() const { return total_; }
 
@@ -243,7 +247,19 @@ public:
 
 private:
     uint64_t counts_[kBuckets] = {};
-    uint64_t total_ = 0, busy_ns_ = 0, max_ns_ = 0, last_done_ns_ = 0;
+    uint64_t total_ = 0, busy_ns_ = 0, max_ns_ = 0, last_done_ns_ = 0, slow_ = 0;
 };
+
+// Why the passes encoded so far should be submitted now (at a pass boundary), or None. The estimate is a sum
+// over the open submit's passes of a per-timing-key GPU time: the average (avg_budget_ns, the throughput
+// budget) and the recent worst case (worst_budget_ns: a submit whose passes all hit their bad case together
+// must still stay well under the ~2 s TDR, even when the average says it is cheap). 0 disables a trigger; the
+// average one wins when both fire.
+enum class SubmitSplit : uint8_t { None, AvgBudget, WorstCase };
+inline SubmitSplit submit_split_trigger(uint64_t avg_budget_ns, uint64_t avg_est_ns, uint64_t worst_budget_ns, uint64_t worst_est_ns) {
+    if (avg_budget_ns && avg_est_ns >= avg_budget_ns) return SubmitSplit::AvgBudget;
+    if (worst_budget_ns && worst_est_ns >= worst_budget_ns) return SubmitSplit::WorstCase;
+    return SubmitSplit::None;
+}
 
 }  // namespace playgta6::gpu::native_exec

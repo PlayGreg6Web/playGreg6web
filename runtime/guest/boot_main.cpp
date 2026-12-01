@@ -322,6 +322,7 @@ struct Options {
     std::string shader_pack;        // --shader-pack: WGPK whose keys resolve pipeline stages
     bool gpu_validation = false;    // --gpu-validation: strict Dawn validation in the live executor
     int64_t submit_budget_ms = -1;  // --submit-budget-ms N: per-submit GPU time budget (ExecutorOptions::submit_budget_ns; 0 off, -1 default)
+    int64_t submit_worst_budget_ms = -1;  // --submit-worst-budget-ms N: per-submit recent-worst-case GPU time budget (ExecutorOptions::submit_worst_budget_ns; 0 off, -1 default)
     bool split_passes = false;      // --split-passes / --no-split-passes: one command buffer per pass (ExecutorOptions::split_passes, off by default)
     bool usage_snapshots = false;   // --usage-snapshots / --no-usage-snapshots: usage-scope snapshots (ExecutorOptions::usage_snapshots, off by default)
     bool gpu_error_scopes = false;  // --gpu-error-scopes: attribute device errors (phase, present, shader hashes) in the report
@@ -403,7 +404,7 @@ void usage() {
                  "                     [--dump-pipelines <dir outside the repo, or under work/>]\n"
                  "                     [--pipeline-warm-list <file|off>] [--watch-pipeline <hash|dxil-id>[,...]]...\n"
                  "                     [--dawn-cache <dir|off>] [--dawn-cache-max-mb N] [--no-async-pipelines]\n"
-                 "                     [--pipeline-wait-ms N|inf] [--pipeline-wait-fullscreen-ms N|inf] [--submit-budget-ms N]\n"
+                 "                     [--pipeline-wait-ms N|inf] [--pipeline-wait-fullscreen-ms N|inf] [--submit-budget-ms N] [--submit-worst-budget-ms N]\n"
                  "                     [--shader-pack <file.wgsl.pack>] [--input-script <file>] [--host-input]\n"
                  "                     [--record-input <file>] [--keymap <file>]\n"
                  "                     [--wgpu-features <mask>] [--audio-dump <file.wav>] [--audio-out]\n"
@@ -652,6 +653,11 @@ bool parse(int argc, char** argv, Options& o) {
             const long long val = std::strtoll(argv[++i], &end, 10);
             if (!end || *end || val < 0) return false;
             o.submit_budget_ms = val;
+        } else if (a == "--submit-worst-budget-ms" && i + 1 < argc) {
+            char* end = nullptr;
+            const long long val = std::strtoll(argv[++i], &end, 10);
+            if (!end || *end || val < 0) return false;
+            o.submit_worst_budget_ms = val;
         } else if (a == "--split-passes") {
             o.split_passes = true;
         } else if (a == "--no-split-passes") {
@@ -1761,6 +1767,7 @@ bool start_live_window() {
         std::fprintf(stderr, "[harness] dispatch watch: cs 0x%016llx\n", static_cast<unsigned long long>(h));
     options.split_passes = g_options.split_passes;
     if (g_options.submit_budget_ms >= 0) options.submit_budget_ns = static_cast<uint64_t>(g_options.submit_budget_ms) * 1000000ull;
+    if (g_options.submit_worst_budget_ms >= 0) options.submit_worst_budget_ns = static_cast<uint64_t>(g_options.submit_worst_budget_ms) * 1000000ull;
     options.usage_snapshots = g_options.usage_snapshots;
     options.frame_digest_path = g_options.live_digest;
     options.gpu_time_split = g_options.gpu_time_split;

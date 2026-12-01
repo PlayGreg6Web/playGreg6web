@@ -31,7 +31,11 @@ public:
         uint64_t passes = 0;
         uint64_t total_ns = 0;
         uint64_t max_ns = 0;
+        // The recent worst case: max_ns, but each new sample first decays it by 1/kRecentMaxDecay, so one outlier
+        // fades (half-life ~22 samples) instead of sticking for the whole run. Used for TDR-safety estimates.
+        uint64_t recent_max_ns = 0;
     };
+    static constexpr uint64_t kRecentMaxDecay = 32;
     struct Entry {
         uint64_t hash;
         GpuPassKind kind;

@@ -67,6 +67,7 @@ void GpuTimeTable::record(uint64_t hash, GpuPassKind kind, uint64_t ns) {
     s->passes += 1;
     s->total_ns += ns;
     s->max_ns = std::max(s->max_ns, ns);
+    s->recent_max_ns = std::max(ns, s->recent_max_ns - s->recent_max_ns / kRecentMaxDecay);
 }
 
 bool GpuTimeTable::lookup(uint64_t hash, GpuPassKind kind, Stats* out) const {
