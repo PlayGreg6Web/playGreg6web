@@ -9,6 +9,7 @@
 #include <string>
 #include <thread>
 
+
 #include "gpu/cmd_encoder.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/guest_resource_kinds.h"
@@ -17,6 +18,7 @@
 #include "os/thread_name.h"
 #include "os/win32_kernel.h"
 #include "os/win32_sync.h"
+
 
 namespace {
 
@@ -575,6 +577,58 @@ void test_owners() {
 
 }  // namespace
 
+void test_span_classes_and_report_fields() {
+    constexpr uint64_t KiB = 1024;
+    CHECK(span_class_index(4 * KiB) == 0 && span_class_index(64 * KiB) == 0);
+    CHECK(span_class_index(64 * KiB + 1) == 1 && span_class_index(MiB) == 1);
+    CHECK(span_class_index(MiB + 1) == 2 && span_class_index(4 * MiB - 1) == 2);
+    CHECK(span_class_index(4 * MiB) == 3);
+    CHECK(span_class_index(4 * MiB + 1) == 4 && span_class_index(16 * MiB) == 4);
+    CHECK(span_class_index(64 * MiB) == 5 && span_class_index(256 * MiB) == 6);
+    CHECK(span_class_index(256 * MiB + 1) == 7 && span_class_index(~uint64_t{0}) == 7);
+    CHECK(std::strcmp(span_class_name(3), "eq_4m") == 0 && std::strcmp(span_class_name(7), "gt_256m") == 0);
+
+    HostMemorySample s = fake_boot();
+    s.map.span_class[3].allocs = 1152;
+    s.map.span_class[3].committed = 4608 * MiB;
+    s.map.span_class[3].resident = 12 * MiB;
+    s.map.top_bytes[0] = 975 * MiB;
+    s.map.top_base[0] = 0x500000000000ull;
+    s.map.top_span[0] = 1024 * MiB;
+    s.map.top_resident[0] = 900 * MiB;
+    s.map.mapped_files = 3;
+    std::snprintf(s.map.mapped_name[0], sizeof(s.map.mapped_name[0]), "%s", "pack\"1.bin");
+    s.map.mapped_bytes[0] = 2 * GiB;
+    s.map.mapped_views[0] = 5;
+    s.heaps.count = 4;
+    s.heaps.committed = 300 * MiB;
+    s.heaps.allocated = 200 * MiB;
+    s.heaps.top_committed[0] = 250 * MiB;
+    s.heaps.top_allocated[0] = 190 * MiB;
+    s.heaps.top_handle[0] = 0x1234;
+    s.counters[static_cast<size_t>(HostCounter::kShaderModules)] = 75000;
+    s.counters[static_cast<size_t>(HostCounter::kDawnAllocated)] = 3 * GiB;
+    s.cost_us = 1500;
+    const std::string j = host_memory_sample_json(s);
+    CHECK(j.find("\"eq_4m\": {\"allocs\": 1152, \"committed\": 4831838208, \"resident\": 12582912}") != std::string::npos);
+    CHECK(j.find("\"le_64k\": {\"allocs\": 0") != std::string::npos);
+    CHECK(j.find("\"top_private\": [{\"base\": 87960930222080, \"committed\": 1022361600, \"reserved_span\": 1073741824, "
+                 "\"resident\": 943718400}]") != std::string::npos);
+    CHECK(j.find("\"mapped_files\": 3, \"mapped_top\": [{\"file\": \"pack\\\"1.bin\", \"bytes\": 2147483648, \"views\": 5}]") !=
+          std::string::npos);
+    CHECK(j.find("\"heaps\": {\"count\": 4, \"committed\": 314572800, \"allocated\": 209715200, \"top\": [{\"handle\": 4660, "
+                 "\"committed\": 262144000, \"allocated\": 199229440}]}") != std::string::npos);
+    CHECK(j.find("\"counters\": {\"shader_modules\": 75000, \"render_pipelines\": 0, \"compute_pipelines\": 0, "
+                 "\"dawn_allocated_bytes\": 3221225472}") != std::string::npos);
+    CHECK(j.find("\"sample_us\": 1500}") != std::string::npos && j.back() == '}');
+    // Not queried: no heaps, no mapped / top rows.
+    const std::string n = host_memory_sample_json(fake_boot());
+    CHECK(n.find("\"heaps\": null") != std::string::npos);
+    CHECK(n.find("\"top_private\": []") != std::string::npos);
+    CHECK(n.find("\"mapped_top\": []") != std::string::npos);
+}
+
+
 int main() {
     test_owners();
     test_guest_resources();
@@ -590,6 +644,7 @@ int main() {
     test_host_memory_compile_observe_collect();
     test_thread_attribution_helpers();
     test_live_guest_thread_counter_and_snapshot();
+    test_span_classes_and_report_fields();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

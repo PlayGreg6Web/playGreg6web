@@ -4865,6 +4865,13 @@ struct NativeExecutor::Impl {
         if (!*tag && !mem_timeline.due((now_ns() - mem_t0_ns) / 1000000ull)) return;
         playgta6::os::host_memory_set_journal_bytes(stats.journal_bytes);
         note_host_owners();
+        playgta6::os::host_memory_set_counter(playgta6::os::HostCounter::kShaderModules, shaders.size());
+        playgta6::os::host_memory_set_counter(playgta6::os::HostCounter::kRenderPipelines, render_pipelines.size());
+        playgta6::os::host_memory_set_counter(playgta6::os::HostCounter::kComputePipelines, compute_pipelines.size());
+        if (device && !lost) {
+            playgta6::os::host_memory_set_counter(playgta6::os::HostCounter::kDawnAllocated,
+                                                  dawn::native::GetAllocatorMemoryInfo(device.Get()).totalAllocatedMemory);
+        }
         playgta6::os::host_memory_sample_periodic();  // peak private commit for the boot report's host_memory
         const MemorySample sample = memory_sample(tag);
         mem_timeline.push(sample);

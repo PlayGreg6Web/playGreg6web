@@ -3554,6 +3554,10 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                 // trip) when their span is mapped in one piece, bounded so the arena lock is not held long.
                 constexpr uint64_t kRunGap = uint64_t{64} << 10;
                 constexpr uint64_t kRunMax = uint64_t{4} << 20;
+                // The bytes of a range that is not mapped in one piece go through one scratch for the whole
+                // flush (a job's bytes are encoded straight away). A buffer per job slot kept every slot's
+                // high-water size for the life of the device (~0.2 GiB untagged, #2419).
+                std::vector<uint8_t>& unmapped_bytes = flush_unmapped_bytes_;
                 for (size_t i = 0; i < flush_storage_job_count_;) {
                     const uint64_t lo = flush_storage_jobs_[i].cpu;
                     uint64_t hi = lo + flush_storage_jobs_[i].size;
@@ -3596,18 +3600,21 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                             }
                         }
                         if (job.host == 0 && guest_byte_readable(job.cpu)) {
-                            job.bytes.resize(static_cast<size_t>(job.size));
-                            job.read_ok = read_guest_best_effort(job.cpu, job.bytes.data(), job.bytes.size());
+                            unmapped_bytes.resize(static_cast<size_t>(job.size));
+                            job.read_ok = read_guest_best_effort(job.cpu, unmapped_bytes.data(), unmapped_bytes.size());
                             if (job.read_ok) {
-                                job.hash = content_hash(job.bytes.data(), job.bytes.size());
+                                job.hash = content_hash(unmapped_bytes.data(), unmapped_bytes.size());
                                 job.changed = !job.ever_uploaded || job.hash != job.last_hash;
                                 if (job.changed) {
-                                    encode_job(job, job.bytes.data());
+                                    encode_job(job, unmapped_bytes.data());
                                 }
                             }
                         }
                     }
                     i = end;
+                }
+                if (unmapped_bytes.capacity() > (size_t{1} << 20)) {
+                    std::vector<uint8_t>().swap(unmapped_bytes);  // do not keep a large copy between flushes
                 }
                 lock.lock();
                 for (size_t i = 0; i < flush_storage_job_count_; ++i) {
@@ -3666,9 +3673,6 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
         if (job.upload) {
             count_work(Work::BufferUploads);
             note_upload(align_up(job.size, 4u));
-        }
-        if (job.bytes.capacity() > (size_t{1} << 20)) {
-            std::vector<uint8_t>().swap(job.bytes);  // the slots are reused: do not keep large copies
         }
     }
     // Relocated index / vertex buffers (G58): re-upload ring buffers the title wrote since.

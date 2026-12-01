@@ -1,6 +1,8 @@
 #include "os/process_memory.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -177,25 +179,61 @@ uint64_t resident_bytes(uint64_t base, uint64_t size) {
 
 bool process_commit_map(uint64_t arena_lo, uint64_t arena_hi, ProcessCommitMap* out, bool with_resident) {
 #ifdef _WIN32
-    std::unordered_map<uint64_t, uint64_t> by_base;  // AllocationBase -> private commit outside the arena
+    // Per AllocationBase outside the arena: the reservation (all regions), what is committed, what is resident.
+    struct Alloc {
+        uint64_t span = 0, committed = 0, resident = 0;
+    };
+    std::unordered_map<uint64_t, Alloc> by_base;
+    struct Mapped {
+        uint64_t bytes = 0, views = 0;
+    };
+    std::unordered_map<std::string, Mapped> mapped_by_name;
+    const HANDLE self = GetCurrentProcess();
     uint8_t* p = nullptr;
     MEMORY_BASIC_INFORMATION mbi;
     while (VirtualQuery(p, &mbi, sizeof(mbi)) == sizeof(mbi)) {
         const uint64_t b = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
         const uint64_t n = mbi.RegionSize;
+        const bool in_arena = b >= arena_lo && b < arena_hi;
+        if (mbi.State == MEM_RESERVE && mbi.Type == MEM_PRIVATE && !in_arena) {
+            by_base[reinterpret_cast<uintptr_t>(mbi.AllocationBase)].span += n;
+        }
         if (mbi.State == MEM_COMMIT) {
-            const bool in_arena = b >= arena_lo && b < arena_hi;
             if (mbi.Type == MEM_IMAGE) {
                 out->image += n;
             } else if (mbi.Type == MEM_MAPPED) {
                 (in_arena ? out->arena_mapped : out->other_mapped) += n;
+                if (!in_arena) {
+                    wchar_t wname[MAX_PATH] = {};
+                    std::string name;
+                    const DWORD got = GetMappedFileNameW(self, mbi.BaseAddress, wname, MAX_PATH);
+                    if (got > 0) {
+                        size_t from = 0;
+                        for (size_t i = 0; i < got; ++i) {
+                            if (wname[i] == L'\\' || wname[i] == L'/') from = i + 1;
+                        }
+                        for (size_t i = from; i < got && name.size() < 47; ++i) {
+                            const unsigned c = static_cast<unsigned>(wname[i]);
+                            name += (c >= 0x20 && c < 0x7f && c != '"' && c != '\\') ? static_cast<char>(c) : '?';
+                        }
+                    }
+                    Mapped& m = mapped_by_name[name];
+                    m.bytes += n;
+                    ++m.views;
+                }
             } else if (in_arena) {
                 out->arena_private += n;
                 if (with_resident) out->arena_private_resident += resident_bytes(b, n);
             } else {
                 out->other_private += n;
-                if (with_resident) out->other_private_resident += resident_bytes(b, n);
-                by_base[reinterpret_cast<uintptr_t>(mbi.AllocationBase)] += n;
+                Alloc& a = by_base[reinterpret_cast<uintptr_t>(mbi.AllocationBase)];
+                a.span += n;
+                a.committed += n;
+                if (with_resident) {
+                    const uint64_t r = resident_bytes(b, n);
+                    out->other_private_resident += r;
+                    a.resident += r;
+                }
             }
         }
         const uint64_t next = b + n;
@@ -207,8 +245,14 @@ bool process_commit_map(uint64_t arena_lo, uint64_t arena_hi, ProcessCommitMap* 
     {
         std::unordered_map<uint64_t, uint64_t> by_size;
         for (const auto& kv : by_base) {
-            if (kv.second >= (uint64_t{4} << 20)) {
-                ++by_size[kv.second];
+            if (kv.second.committed >= (uint64_t{4} << 20)) {
+                ++by_size[kv.second.committed];
+            }
+            if (kv.second.committed != 0) {
+                ProcessCommitMap::SpanClass& c = out->span_class[span_class_index(kv.second.span)];
+                ++c.allocs;
+                c.committed += kv.second.committed;
+                c.resident += kv.second.resident;
             }
         }
         std::vector<std::pair<uint64_t, uint64_t>> sv(by_size.begin(), by_size.end());
@@ -220,11 +264,27 @@ bool process_commit_map(uint64_t arena_lo, uint64_t arena_hi, ProcessCommitMap* 
             out->size_count[i] = sv[static_cast<size_t>(i)].second;
         }
     }
-    std::vector<std::pair<uint64_t, uint64_t>> v(by_base.begin(), by_base.end());
-    std::sort(v.begin(), v.end(), [](const auto& a, const auto& c) { return a.second > c.second; });
+    std::vector<std::pair<uint64_t, Alloc>> v;
+    v.reserve(by_base.size());
+    for (const auto& kv : by_base) {
+        if (kv.second.committed != 0) v.emplace_back(kv.first, kv.second);
+    }
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& c) { return a.second.committed > c.second.committed; });
     for (int i = 0; i < ProcessCommitMap::kTop && i < static_cast<int>(v.size()); ++i) {
         out->top_base[i] = v[static_cast<size_t>(i)].first;
-        out->top_bytes[i] = v[static_cast<size_t>(i)].second;
+        out->top_bytes[i] = v[static_cast<size_t>(i)].second.committed;
+        out->top_span[i] = v[static_cast<size_t>(i)].second.span;
+        out->top_resident[i] = v[static_cast<size_t>(i)].second.resident;
+    }
+    {
+        std::vector<std::pair<std::string, Mapped>> mv(mapped_by_name.begin(), mapped_by_name.end());
+        std::sort(mv.begin(), mv.end(), [](const auto& a, const auto& c) { return a.second.bytes > c.second.bytes; });
+        out->mapped_files = mv.size();
+        for (int i = 0; i < ProcessCommitMap::kMapped && i < static_cast<int>(mv.size()); ++i) {
+            std::snprintf(out->mapped_name[i], sizeof(out->mapped_name[i]), "%s", mv[static_cast<size_t>(i)].first.c_str());
+            out->mapped_bytes[i] = mv[static_cast<size_t>(i)].second.bytes;
+            out->mapped_views[i] = mv[static_cast<size_t>(i)].second.views;
+        }
     }
     return true;
 #else
@@ -232,6 +292,41 @@ bool process_commit_map(uint64_t arena_lo, uint64_t arena_hi, ProcessCommitMap* 
     (void)arena_hi;
     (void)out;
     (void)with_resident;
+    return false;
+#endif
+}
+
+bool process_heaps(ProcessHeaps* out) {
+#ifdef _WIN32
+    HANDLE heaps[512];
+    const DWORD n = GetProcessHeaps(512, heaps);
+    if (n == 0) return false;
+    const DWORD count = n < 512 ? n : 512;
+    for (DWORD i = 0; i < count; ++i) {
+        HEAP_SUMMARY hs{};
+        hs.cb = sizeof(hs);
+        if (!HeapSummary(heaps[i], 0, &hs)) continue;
+        ++out->count;
+        out->committed += hs.cbCommitted;
+        out->allocated += hs.cbAllocated;
+        // Insert into the top list by committed bytes.
+        for (int k = 0; k < ProcessHeaps::kTop; ++k) {
+            if (hs.cbCommitted > out->top_committed[k]) {
+                for (int m = ProcessHeaps::kTop - 1; m > k; --m) {
+                    out->top_committed[m] = out->top_committed[m - 1];
+                    out->top_allocated[m] = out->top_allocated[m - 1];
+                    out->top_handle[m] = out->top_handle[m - 1];
+                }
+                out->top_committed[k] = hs.cbCommitted;
+                out->top_allocated[k] = hs.cbAllocated;
+                out->top_handle[k] = reinterpret_cast<uintptr_t>(heaps[i]);
+                break;
+            }
+        }
+    }
+    return true;
+#else
+    (void)out;
     return false;
 #endif
 }

@@ -1546,7 +1546,6 @@ private:
         bool read_ok = false;
         bool changed = false;
         uint64_t hash = 0;
-        std::vector<uint8_t> bytes;  // the bytes read when the range is not mapped in one piece
         uint32_t buffer_id = 0;      // the entry's home (fixed for an entry with this created_epoch)
         uint64_t offset = 0;
         size_t packets_begin = 0, packets_end = 0;  // its WriteBuffer packets in the flush encoder
@@ -1557,6 +1556,7 @@ private:
     size_t flush_storage_job_count_ = 0;
     std::vector<RelocatedIa*> flush_ia_candidates_;
     std::vector<uint8_t> flush_bytes_scratch_;
+    std::vector<uint8_t> flush_unmapped_bytes_;  // StorageHashJob: bytes read from a range not mapped in one piece
     mutable std::mutex tracked_textures_mutex_;
     std::unordered_map<uint32_t, TrackedTexture> tracked_textures_;
     os::guest_window::SlotIndex texture_slot_index_;    // G68: window slot -> resource_id (under tracked_textures_mutex_)

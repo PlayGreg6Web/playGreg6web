@@ -23,6 +23,8 @@
 #include <string>
 #include <string_view>
 
+#include "os/process_memory.h"
+
 namespace playgta6::os {
 
 // What mimalloc reports. Parsed from mi_stats_print_out: mi_process_info's commit on Windows is the
@@ -247,6 +249,13 @@ inline constexpr const char* kHostOwnerNames[] = {"shader_wgsl", "deferred_pipel
                                                   "live_queue", "cmd_encoders", "descriptor_mirrors"};
 static_assert(sizeof(kHostOwnerNames) / sizeof(kHostOwnerNames[0]) == static_cast<size_t>(HostOwner::kCount));
 
+// Object counts of the executor that the private-commit time series is read against (#2419: does the memory
+// outside mimalloc scale with the shaders / pipelines seen?). Set by the executor before each periodic sample.
+enum class HostCounter : uint32_t { kShaderModules, kRenderPipelines, kComputePipelines, kDawnAllocated, kCount };
+inline constexpr const char* kHostCounterNames[] = {"shader_modules", "render_pipelines", "compute_pipelines",
+                                                    "dawn_allocated_bytes"};
+static_assert(sizeof(kHostCounterNames) / sizeof(kHostCounterNames[0]) == static_cast<size_t>(HostCounter::kCount));
+
 struct HostMemorySample {
     uint64_t t_ms = 0;
     // GetProcessMemoryInfo
@@ -263,6 +272,12 @@ struct HostMemorySample {
     // Named holders that live in the mimalloc heap
     uint64_t journal_bytes = 0, shadow_resident = 0, shader_pack_index = 0, stage_reflection = 0;
     uint64_t owners[static_cast<size_t>(HostOwner::kCount)] = {};
+    uint64_t counters[static_cast<size_t>(HostCounter::kCount)] = {};
+    // Private allocations outside the arena by reservation size / backing file, and the Win32 heaps (the
+    // commit map's detail; `heaps.count == 0`: not queried).
+    ProcessCommitMap map;
+    ProcessHeaps heaps;
+    uint64_t cost_us = 0;  // what taking this sample cost
 };
 
 struct HostMemoryBreakdown {
@@ -327,7 +342,25 @@ inline std::string host_memory_sample_json(const HostMemorySample& s) {
     if (s.have_commit_map) {
         o += "{\"arena_private\": " + n(s.arena_private) + ", \"arena_mapped\": " + n(s.arena_mapped) +
              ", \"other_private\": " + n(s.other_private) + ", \"other_mapped\": " + n(s.other_mapped) +
-             ", \"image\": " + n(s.image) + ", \"other_private_resident\": " + n(s.other_private_resident) + "}";
+             ", \"image\": " + n(s.image) + ", \"other_private_resident\": " + n(s.other_private_resident) +
+             ", \"private_by_reservation\": {";
+        for (int i = 0; i < ProcessCommitMap::kSpanClasses; ++i) {
+            const ProcessCommitMap::SpanClass& c = s.map.span_class[i];
+            o += std::string(i ? ", \"" : "\"") + span_class_name(i) + "\": {\"allocs\": " + n(c.allocs) +
+                 ", \"committed\": " + n(c.committed) + ", \"resident\": " + n(c.resident) + "}";
+        }
+        o += "}, \"top_private\": [";
+        for (int i = 0; i < ProcessCommitMap::kTop && s.map.top_bytes[i] != 0; ++i) {
+            o += std::string(i ? ", " : "") + "{\"base\": " + n(s.map.top_base[i]) + ", \"committed\": " +
+                 n(s.map.top_bytes[i]) + ", \"reserved_span\": " + n(s.map.top_span[i]) + ", \"resident\": " +
+                 n(s.map.top_resident[i]) + "}";
+        }
+        o += "], \"mapped_files\": " + n(s.map.mapped_files) + ", \"mapped_top\": [";
+        for (int i = 0; i < ProcessCommitMap::kMapped && s.map.mapped_bytes[i] != 0; ++i) {
+            o += std::string(i ? ", " : "") + "{\"file\": \"" + esc(s.map.mapped_name[i]) + "\", \"bytes\": " +
+                 n(s.map.mapped_bytes[i]) + ", \"views\": " + n(s.map.mapped_views[i]) + "}";
+        }
+        o += "]}";
     } else {
         o += "null";
     }
@@ -368,7 +401,23 @@ inline std::string host_memory_sample_json(const HostMemorySample& s) {
     } else {
         o += "null";
     }
-    o += "}";
+    o += ", \"heaps\": ";
+    if (s.heaps.count != 0) {
+        o += "{\"count\": " + n(s.heaps.count) + ", \"committed\": " + n(s.heaps.committed) +
+             ", \"allocated\": " + n(s.heaps.allocated) + ", \"top\": [";
+        for (int i = 0; i < ProcessHeaps::kTop && s.heaps.top_committed[i] != 0; ++i) {
+            o += std::string(i ? ", " : "") + "{\"handle\": " + n(s.heaps.top_handle[i]) + ", \"committed\": " +
+                 n(s.heaps.top_committed[i]) + ", \"allocated\": " + n(s.heaps.top_allocated[i]) + "}";
+        }
+        o += "]}";
+    } else {
+        o += "null";
+    }
+    o += ", \"counters\": {";
+    for (size_t i = 0; i < static_cast<size_t>(HostCounter::kCount); ++i) {
+        o += std::string(i ? ", \"" : "\"") + kHostCounterNames[i] + "\": " + n(s.counters[i]);
+    }
+    o += "}, \"sample_us\": " + n(s.cost_us) + "}";
     return o;
 }
 

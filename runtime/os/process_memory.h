@@ -48,9 +48,56 @@ struct ProcessCommitMap {
     static constexpr int kTop = 8;
     uint64_t top_bytes[kTop] = {};
     uint64_t top_base[kTop] = {};
+    uint64_t top_span[kTop] = {};      // the whole reservation of that AllocationBase (commit + reserved part)
+    uint64_t top_resident[kTop] = {};  // resident bytes of its commit (with_resident only)
+    // Private allocations outside the arena by the size of their whole reservation (every region of one
+    // AllocationBase), with the commit and, when queried, the resident bytes they hold (#2419: what the
+    // process private commit outside mimalloc is made of; see span_class_name()).
+    static constexpr int kSpanClasses = 8;
+    struct SpanClass {
+        uint64_t allocs = 0, committed = 0, resident = 0;
+    };
+    SpanClass span_class[kSpanClasses];
+    // MEM_MAPPED commit outside the arena by backing file (basename; "" = pagefile-backed section): the
+    // 6 largest, and the number of views / distinct names.
+    static constexpr int kMapped = 6;
+    char mapped_name[kMapped][48] = {};
+    uint64_t mapped_bytes[kMapped] = {};
+    uint64_t mapped_views[kMapped] = {};
+    uint64_t mapped_files = 0;
 };
+// Index of the span class of an allocation whose reservation is `span` bytes: 0 <= 64 KiB, 1 <= 1 MiB,
+// 2 < 4 MiB, 3 = 4 MiB exactly, 4 <= 16 MiB, 5 <= 64 MiB, 6 <= 256 MiB, 7 > 256 MiB.
+inline int span_class_index(uint64_t span) {
+    constexpr uint64_t kib = 1024, mib = 1024 * kib;
+    if (span <= 64 * kib) return 0;
+    if (span <= mib) return 1;
+    if (span < 4 * mib) return 2;
+    if (span == 4 * mib) return 3;
+    if (span <= 16 * mib) return 4;
+    if (span <= 64 * mib) return 5;
+    if (span <= 256 * mib) return 6;
+    return 7;
+}
+inline const char* span_class_name(int i) {
+    static constexpr const char* kNames[ProcessCommitMap::kSpanClasses] = {
+        "le_64k", "le_1m", "lt_4m", "eq_4m", "le_16m", "le_64m", "le_256m", "gt_256m"};
+    return (i >= 0 && i < ProcessCommitMap::kSpanClasses) ? kNames[i] : "?";
+}
 // `with_resident` false skips the per-page working-set query (the *_resident fields stay 0): that query
 // walks every committed page and costs far more than the region walk itself, so periodic sampling skips it.
 bool process_commit_map(uint64_t arena_lo, uint64_t arena_hi, ProcessCommitMap* out, bool with_resident = true);
+
+// The process's Win32 heaps (GetProcessHeaps + HeapSummary): the CRT / default heap and every heap the
+// driver, the D3D12 runtime or the compilers created. Committed bytes of each, the largest first.
+struct ProcessHeaps {
+    uint32_t count = 0;
+    uint64_t committed = 0, allocated = 0;
+    static constexpr int kTop = 6;
+    uint64_t top_committed[kTop] = {};
+    uint64_t top_allocated[kTop] = {};
+    uint64_t top_handle[kTop] = {};
+};
+bool process_heaps(ProcessHeaps* out);
 
 }  // namespace playgta6::os

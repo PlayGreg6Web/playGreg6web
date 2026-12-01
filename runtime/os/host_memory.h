@@ -53,6 +53,9 @@ void host_memory_set_owner_bytes(HostOwner owner, uint64_t bytes);
 // Owners counted as a running total (allocations and frees from any thread).
 void host_memory_add_owner_bytes(HostOwner owner, int64_t delta);
 
+// An object count the time series is read against (HostCounter, os/host_memory_attribution.h).
+void host_memory_set_counter(HostCounter counter, uint64_t value);
+
 // One fresh sample. `deep`: the commit map's resident-page query and the mimalloc stats text (report end).
 HostMemorySample host_memory_sample(bool deep);
 

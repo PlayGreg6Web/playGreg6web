@@ -2,8 +2,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <mutex>
 #include <string_view>
+#include <vector>
 
 #include "os/process_memory.h"
 #include "os/win32_sync.h"
@@ -27,6 +29,7 @@ std::atomic<HostMemoryExtraFn> g_extra{nullptr};
 std::atomic<uint64_t> g_arena_lo{0}, g_arena_hi{0};
 std::atomic<uint64_t> g_journal_bytes{0};
 std::atomic<uint64_t> g_owner_bytes[static_cast<size_t>(HostOwner::kCount)] = {};
+std::atomic<uint64_t> g_counters[static_cast<size_t>(HostCounter::kCount)] = {};
 
 std::mutex g_mutex;  // the tracker and the compile footprint
 std::mutex g_sample_mutex;  // one sample at a time (the mimalloc text buffer is shared)
@@ -39,6 +42,30 @@ bool g_burst_collect_in_flight = false;
 bool g_have_periodic_collect = false;
 uint64_t g_last_periodic_collect_ms = 0;
 bool g_periodic_collect_in_flight = false;
+
+// The private-commit time series (#2419): one row per periodic sample, to read the memory outside mimalloc
+// against the GPU memory and the shader / pipeline counts. Capped; the oldest rows are kept.
+struct SeriesRow {
+    uint64_t t_ms, priv, working_set, mimalloc, heaps, gpu_local, gpu_nonlocal;
+    uint64_t span_committed[ProcessCommitMap::kSpanClasses];
+    uint64_t counters[static_cast<size_t>(HostCounter::kCount)];
+};
+constexpr size_t kMaxSeriesRows = 1024;
+std::vector<SeriesRow> g_series;
+// Full samples (resident-page query: costs about a second at 17 GiB) when the private commit first crosses
+// 6 / 9 / 12 / 15 / 18 GiB, so the classes of a run the live guard stops can be read. Opt in:
+// PG6_HOST_MEMORY_DEEP=1 (the boot's default stays one deep sample at the end).
+constexpr uint64_t kDeepThresholdsGiB[] = {6, 9, 12, 15, 18};
+constexpr size_t kDeepThresholds = sizeof(kDeepThresholdsGiB) / sizeof(kDeepThresholdsGiB[0]);
+size_t g_deep_next = 0;
+std::vector<std::string> g_deep_json;
+bool deep_sampling_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("PG6_HOST_MEMORY_DEEP");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
 
 uint64_t now_ms() {
     static const auto t0 = std::chrono::steady_clock::now();
@@ -59,6 +86,9 @@ bool host_alloc_collect(bool force) {
 void set_host_alloc_tags_provider(HostAllocTagsFn fn) { g_alloc_tags.store(fn, std::memory_order_release); }
 void set_host_memory_named_provider(HostMemoryNamedFn fn) { g_named.store(fn, std::memory_order_relaxed); }
 void set_host_memory_extra_provider(HostMemoryExtraFn fn) { g_extra.store(fn, std::memory_order_relaxed); }
+void host_memory_set_counter(HostCounter counter, uint64_t value) {
+    g_counters[static_cast<size_t>(counter)].store(value, std::memory_order_relaxed);
+}
 void host_memory_set_journal_bytes(uint64_t bytes) { g_journal_bytes.store(bytes, std::memory_order_relaxed); }
 void host_memory_set_owner_bytes(HostOwner owner, uint64_t bytes) {
     g_owner_bytes[static_cast<size_t>(owner)].store(bytes, std::memory_order_relaxed);
@@ -204,6 +234,7 @@ bool thread_stack_summary(ThreadStackSummary* out) {
 
 HostMemorySample host_memory_sample(bool deep) {
     std::lock_guard<std::mutex> sample_lock(g_sample_mutex);
+    const auto cost_t0 = std::chrono::steady_clock::now();
     HostMemorySample s;
     s.t_ms = now_ms();
     process_memory_bytes(&s.private_bytes, &s.working_set, &s.peak_private);
@@ -218,8 +249,10 @@ HostMemorySample host_memory_sample(bool deep) {
             s.other_mapped = m.other_mapped;
             s.image = m.image;
             s.other_private_resident = m.other_private_resident;
+            s.map = m;
         }
     }
+    process_heaps(&s.heaps);
     if (const HostAllocStatsFn fn = g_alloc_stats.load(std::memory_order_relaxed)) fn(&s.mi, deep);
     thread_stack_summary(&s.stacks);
     GpuMemoryUsage g;
@@ -240,15 +273,44 @@ HostMemorySample host_memory_sample(bool deep) {
         s.shader_pack_index = n.shader_pack_index;
         s.stage_reflection = n.stage_reflection;
     }
+    for (size_t i = 0; i < static_cast<size_t>(HostCounter::kCount); ++i) {
+        s.counters[i] = g_counters[i].load(std::memory_order_relaxed);
+    }
+    s.cost_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                          std::chrono::steady_clock::now() - cost_t0)
+                                          .count());
     return s;
 }
 
 void host_memory_sample_periodic() {
     const HostMemorySample s = host_memory_sample(false);
     bool should_collect = false;
+    bool take_deep = false;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_peak.note(s);
+        if (g_series.size() < kMaxSeriesRows) {
+            SeriesRow row{};
+            row.t_ms = s.t_ms;
+            row.priv = s.private_bytes;
+            row.working_set = s.working_set;
+            row.mimalloc = s.mi.valid ? s.mi.committed : 0;
+            row.heaps = s.heaps.committed;
+            row.gpu_local = s.gpu_local_usage;
+            row.gpu_nonlocal = s.gpu_nonlocal_usage;
+            for (int i = 0; i < ProcessCommitMap::kSpanClasses; ++i) {
+                row.span_committed[i] = s.map.span_class[i].committed;
+            }
+            for (size_t i = 0; i < static_cast<size_t>(HostCounter::kCount); ++i) row.counters[i] = s.counters[i];
+            g_series.push_back(row);
+        }
+        if (deep_sampling_enabled() && g_deep_next < kDeepThresholds &&
+            s.private_bytes >= (kDeepThresholdsGiB[g_deep_next] << 30)) {
+            while (g_deep_next < kDeepThresholds && s.private_bytes >= (kDeepThresholdsGiB[g_deep_next] << 30)) {
+                ++g_deep_next;
+            }
+            take_deep = true;
+        }
         if (!g_periodic_collect_in_flight &&
             g_alloc_collect.load(std::memory_order_acquire) != nullptr &&
             should_collect_on_periodic_pressure(s.private_bytes,
@@ -258,6 +320,12 @@ void host_memory_sample_periodic() {
             g_periodic_collect_in_flight = true;
             should_collect = true;
         }
+    }
+    if (take_deep) {
+        const HostMemorySample deep = host_memory_sample(true);
+        const std::string json = host_memory_sample_json(deep);
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_deep_json.push_back(json);
     }
     if (should_collect) {
         const bool ran = host_alloc_collect(true);
@@ -318,6 +386,40 @@ std::string host_memory_report_json_now() {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_peak.note(end);
     std::string json = host_memory_report_json(g_peak, end, g_compile);
+    if (json.size() > 1 && json.back() == '}' && !g_series.empty()) {
+        std::string series =
+            ", \"series\": {\"columns\": [\"t_ms\", \"private\", \"working_set\", \"mimalloc\", \"heaps\", "
+            "\"gpu_local\", \"gpu_nonlocal\"";
+        for (int i = 0; i < ProcessCommitMap::kSpanClasses; ++i) {
+            series += std::string(", \"span_") + span_class_name(i) + "\"";
+        }
+        for (size_t i = 0; i < static_cast<size_t>(HostCounter::kCount); ++i) {
+            series += std::string(", \"") + kHostCounterNames[i] + "\"";
+        }
+        series += "], \"rows\": [";
+        for (size_t r = 0; r < g_series.size(); ++r) {
+            const SeriesRow& row = g_series[r];
+            series += std::string(r ? ", [" : "[") + std::to_string(row.t_ms) + ", " + std::to_string(row.priv) + ", " +
+                      std::to_string(row.working_set) + ", " + std::to_string(row.mimalloc) + ", " +
+                      std::to_string(row.heaps) + ", " + std::to_string(row.gpu_local) + ", " +
+                      std::to_string(row.gpu_nonlocal);
+            for (int i = 0; i < ProcessCommitMap::kSpanClasses; ++i) {
+                series += ", " + std::to_string(row.span_committed[i]);
+            }
+            for (size_t i = 0; i < static_cast<size_t>(HostCounter::kCount); ++i) {
+                series += ", " + std::to_string(row.counters[i]);
+            }
+            series += "]";
+        }
+        series += "]}";
+        if (!g_deep_json.empty()) {
+            series += ", \"deep\": [";
+            for (size_t i = 0; i < g_deep_json.size(); ++i) series += (i ? ", " : "") + g_deep_json[i];
+            series += "]";
+        }
+        json.pop_back();
+        json += series + "}";
+    }
     if (const HostAllocTagsFn fn = g_alloc_tags.load(std::memory_order_acquire)) {
         const std::string tags = fn(end.mi.valid ? end.mi.committed : 0);
         if (!tags.empty() && json.size() > 1 && json.back() == '}') {
