@@ -4845,7 +4845,226 @@ void test_rect_list_expanded_sidecar_and_layout_join() {
     }
 }
 
+void test_st_spill_sidecar_and_layout_join() {
+    static_assert(sizeof(StageReflection) <= 64, "StageReflection must remain <= 64 bytes");
+    CHECK(sizeof(StageReflection) <= 64);
+
+    // 1. Parse sidecar with st_spill binding (@group(3) @binding(6)), 2D + 3D + null entries,
+    //    and a stage combining rt_arena + ro_pack + st_spill all together.
+    const char* json = R"({
+      "schema": "playgta6-stage-reflection",
+      "version": 3,
+      "stages": {
+        "0x0000000000009101": {
+          "stage": "compute",
+          "bindings": [
+            {"group": 0, "binding": 0, "kind": "storage_texture", "view_dimension": "2d", "storage_format": 22,
+             "source": {"user_sgpr": 4, "table_byte_offset": 64}},
+            {"group": 3, "binding": 6, "kind": "storage", "source": {"st_spill": true}}
+          ],
+          "st_spill": {
+            "group": 3,
+            "binding": 6,
+            "entries": [
+              {"slot": 0, "view_dimension": "2d", "storage_format": 22,
+               "source": {"user_sgpr": 4, "table_byte_offset": 64}},
+              {"slot": 1, "view_dimension": "3d", "storage_format": 40,
+               "source": {"user_sgpr": 4, "table_byte_offset": 96}},
+              {"slot": 2, "view_dimension": "2d", "storage_format": 14,
+               "source": null}
+            ]
+          }
+        },
+        "0x0000000000009102": {
+          "stage": "compute",
+          "rt_arena": true,
+          "bindings": [
+            {"group": 3, "binding": 5, "kind": "read_only_storage", "source": {"ro_pack": true}},
+            {"group": 3, "binding": 6, "kind": "storage", "source": {"st_spill": true}}
+          ],
+          "ro_pack": {
+            "group": 3,
+            "binding": 5,
+            "entries": [
+              {"slot": 0, "kind": "uniform", "min_binding_size_bytes": 64,
+               "source": {"user_sgpr": 7, "root_descriptor": true}}
+            ]
+          },
+          "st_spill": {
+            "group": 3,
+            "binding": 6,
+            "entries": [
+              {"slot": 2, "view_dimension": "3d", "storage_format": 40,
+               "source": {"user_sgpr": 4, "table_byte_offset": 96}},
+              {"slot": 0, "view_dimension": "2d", "storage_format": 22,
+               "source": {"user_sgpr": 4, "table_byte_offset": 64}}
+            ]
+          }
+        }
+      }
+    })";
+    StageReflectionIndex idx;
+    std::string err;
+    CHECK(parse_stage_reflection_json(json, &idx, &err));
+    CHECK(err.empty());
+    CHECK(idx.size() == 2);
+
+    const StageReflection& cs = idx.at(0x9101);
+    CHECK(cs.has_st_spill);
+    CHECK(!cs.has_ro_pack);
+    CHECK(cs.rt_arena_mask == 0);
+    // Runtime-owned @group(3) @binding(6) is NOT joined into groups 0..2.
+    CHECK(cs.bindings.size() == 1);
+    CHECK(cs.bindings[0].group == 0 && cs.bindings[0].binding == 0);
+    const auto entries = cs.st_spill_entries();
+    CHECK(entries.size() == 3);
+    CHECK(entries[0].binding == 0 && entries[0].kind == ReflectedBindingKind::StorageTexture &&
+          entries[0].view_dimension == GpuTextureViewDimension::Dim2D && entries[0].storage_format == 22 &&
+          entries[0].source == ReflectedSource::Table && entries[0].user_sgpr() == 4 &&
+          entries[0].table_byte_offset() == 64);
+    CHECK(entries[1].binding == 1 && entries[1].view_dimension == GpuTextureViewDimension::Dim3D &&
+          entries[1].storage_format == 40 && entries[1].table_byte_offset() == 96);
+    CHECK(entries[2].binding == 2 && entries[2].view_dimension == GpuTextureViewDimension::Dim2D &&
+          entries[2].storage_format == 14 && entries[2].source == ReflectedSource::Unresolved);
+
+    // 2. Join compute pipeline layout with st_spill alone.
+    d3d::RootSignatureDesc rs = ui_root_signature();
+    d3d::DescriptorRangeDesc uav{};
+    uav.range_type = d3d::DescriptorRangeType::Uav;
+    uav.num_descriptors = 2;
+    uav.base_shader_register = 0;
+    uav.register_space = 1;
+    rs.parameters[0].ranges.push_back(uav);  // slots 2 (offset 64) and 3 (offset 96)
+
+    bridge::PipelineLayoutDesc pl;
+    std::string report;
+    JoinStats stats{};
+    ReflectedStageRef cs_ref{GpuShaderStageBits::Compute, &cs, 0};
+    CHECK(join_pipeline_layout(rs, true, {cs_ref}, &pl, &report, &stats));
+    CHECK(report.empty());
+    CHECK(pl.st_spill && !pl.ro_pack && !pl.rt_arena);
+    CHECK(pl.st_spill_visibility == GpuShaderStageBits::Compute);
+    CHECK(pl.groups.size() == 1);
+    CHECK(pl.st_spill_entries.size() == 3);
+    CHECK(pl.st_spill_entries[0].entry.type == static_cast<uint8_t>(GpuBindingLayoutType::StorageTexture));
+    CHECK(pl.st_spill_entries[0].entry.binding_type == static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly));
+    CHECK(pl.st_spill_entries[0].entry.view_dimension == static_cast<uint8_t>(GpuTextureViewDimension::Dim2D));
+    CHECK(pl.st_spill_entries[0].entry.storage_format == 22);
+    CHECK(pl.st_spill_entries[0].join.register_class == d3d::DescriptorRangeType::Uav &&
+          pl.st_spill_entries[0].join.shader_register == 0 && pl.st_spill_entries[0].join.register_space == 1);
+    CHECK(pl.st_spill_entries[1].entry.view_dimension == static_cast<uint8_t>(GpuTextureViewDimension::Dim3D));
+    CHECK(pl.st_spill_entries[1].entry.storage_format == 40);
+    CHECK(pl.st_spill_entries[1].join.shader_register == 1 && pl.st_spill_entries[1].join.register_space == 1);
+    CHECK(pl.st_spill_entries[2].join.shader_register == d3d::kNoIndex);
+
+    // 3. Join compute pipeline layout with ALL THREE: rt_arena + ro_pack + st_spill (and sparse slots 0, 2).
+    const StageReflection& all3 = idx.at(0x9102);
+    CHECK(all3.rt_arena_mask == 0x3fu && all3.has_ro_pack && all3.has_st_spill);
+    CHECK(all3.ro_pack_entries().size() == 1);
+    CHECK(all3.st_spill_entries().size() == 2);
+    CHECK(all3.st_spill_entries()[0].binding == 0 && all3.st_spill_entries()[1].binding == 2);  // sorted ascending
+    bridge::PipelineLayoutDesc pl_all3;
+    report.clear();
+    ReflectedStageRef all3_ref{GpuShaderStageBits::Compute, &all3, 0};
+    CHECK(join_pipeline_layout(rs, true, {all3_ref}, &pl_all3, &report));
+    CHECK(report.empty());
+    CHECK(pl_all3.rt_arena && pl_all3.ro_pack && pl_all3.st_spill);
+    CHECK(pl_all3.ro_pack_entries.size() == 1);
+    CHECK(pl_all3.st_spill_entries.size() == 3);
+    CHECK(pl_all3.st_spill_entries[0].join.shader_register == 0);
+    CHECK(pl_all3.st_spill_entries[1].join.shader_register == d3d::kNoIndex);  // sparse gap padded as dummy
+    CHECK(pl_all3.st_spill_entries[2].join.shader_register == 1);
+
+    // 4. Programmatic set_ro_pack_entries + set_st_spill_entries in both orders preserve both spans.
+    StageReflection prog{};
+    prog.stage = ReflectedStage::Compute;
+    prog.set_st_spill_entries(all3.st_spill_entries());
+    prog.set_ro_pack_entries(all3.ro_pack_entries());
+    CHECK(prog.ro_pack_entries().size() == 1 && prog.st_spill_entries().size() == 2);
+    StageReflection prog2{};
+    prog2.stage = ReflectedStage::Compute;
+    prog2.set_ro_pack_entries(all3.ro_pack_entries());
+    prog2.set_st_spill_entries(all3.st_spill_entries());
+    CHECK(prog2.ro_pack_entries().size() == 1 && prog2.st_spill_entries().size() == 2);
+
+    // 5. Reject regular group-3 binding alongside st_spill (runtime owns group 3).
+    StageReflection bad_grp = cs;
+    ReflectedBinding g3b{};
+    g3b.group = 3;
+    g3b.binding = 0;
+    g3b.kind = ReflectedBindingKind::Uniform;
+    g3b.source = ReflectedSource::RootDescriptor;
+    g3b.set_user_sgpr(7);
+    bad_grp.bindings.push_back(g3b);
+    bridge::PipelineLayoutDesc pl_bad_grp;
+    report.clear();
+    CHECK(!join_pipeline_layout(rs, true, {{GpuShaderStageBits::Compute, &bad_grp, 0}}, &pl_bad_grp, &report));
+    CHECK(report.find("runtime owns group 3") != std::string::npos);
+
+    // 6. Reject invalid group/binding, invalid view_dimension, bad storage_format, duplicate slots,
+    //    and unresolved object source on st_spill entries.
+    StageReflectionIndex bad;
+    err.clear();
+    CHECK(!parse_stage_reflection_json(
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute",
+            "bindings":[{"group":2,"binding":6,"kind":"storage","source":{"st_spill":true}}]}}})",
+        &bad, &err));
+    CHECK(err.find("group 3, binding 6") != std::string::npos);
+
+    err.clear();
+    CHECK(!parse_stage_reflection_json(
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute",
+            "bindings":[{"group":3,"binding":5,"kind":"storage","source":{"st_spill":true}}]}}})",
+        &bad, &err));
+    CHECK(err.find("group 3, binding 6") != std::string::npos);
+
+    err.clear();
+    CHECK(!parse_stage_reflection_json(
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute",
+            "st_spill":{"group":3,"binding":5,"entries":[]}}}})",
+        &bad, &err));
+    CHECK(err.find("group 3, binding 6") != std::string::npos);
+
+    err.clear();
+    CHECK(!parse_stage_reflection_json(
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute",
+            "st_spill":{"group":3,"binding":6,"entries":[
+              {"slot":0,"view_dimension":"cube","storage_format":22,"source":null}
+            ]}}}})",
+        &bad, &err));
+    CHECK(err.find("2d or 3d") != std::string::npos);
+
+    err.clear();
+    CHECK(!parse_stage_reflection_json(
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute",
+            "st_spill":{"group":3,"binding":6,"entries":[
+              {"slot":0,"view_dimension":"2d","storage_format":999,"source":null}
+            ]}}}})",
+        &bad, &err));
+    CHECK(err.find("storage_format") != std::string::npos);
+
+    err.clear();
+    CHECK(!parse_stage_reflection_json(
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute",
+            "st_spill":{"group":3,"binding":6,"entries":[
+              {"slot":1,"view_dimension":"2d","storage_format":22,"source":null},
+              {"slot":1,"view_dimension":"3d","storage_format":40,"source":null}
+            ]}}}})",
+        &bad, &err));
+    CHECK(err.find("duplicate slot 1") != std::string::npos);
+
+    err.clear();
+    CHECK(!parse_stage_reflection_json(
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute",
+            "st_spill":{"group":3,"binding":6,"entries":[
+              {"slot":0,"view_dimension":"2d","storage_format":22,"source":{"unresolved":true}}
+            ]}}}})",
+        &bad, &err));
+    CHECK(err.find("unresolved") != std::string::npos);
+}
+
 int main() {
+    test_st_spill_sidecar_and_layout_join();
     test_rect_list_expanded_sidecar_and_layout_join();
     test_ro_pack_sidecar_and_layout_join();
     test_rt_arena_bindings();

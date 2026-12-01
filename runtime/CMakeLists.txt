@@ -94,6 +94,7 @@ add_library(playgta6_core STATIC
     gpu/rt_bvh.cpp
     gpu/rt_residency.cpp
     gpu/ro_pack_bridge.cpp
+    gpu/st_spill_bridge.cpp
     gpu/gpu_time.cpp
     gpu/d3d12_readback.cpp
     gpu/gfx10_descriptors.cpp

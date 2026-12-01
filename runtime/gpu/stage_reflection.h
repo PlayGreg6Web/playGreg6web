@@ -586,8 +586,10 @@ uint32_t intern_inline_sampler_words(const uint32_t words[4]) noexcept;
 std::array<uint32_t, 4> lookup_inline_sampler_words(uint32_t id) noexcept;
 uint32_t intern_binding_ext(const ReflectedBindingExt& ext) noexcept;
 const ReflectedBindingExt& lookup_binding_ext(uint32_t id) noexcept;
-uint16_t intern_ro_pack_entries(std::span<const ReflectedBinding> entries) noexcept;
+uint16_t intern_stage_pack_entries(std::span<const ReflectedBinding> ro_pack,
+                                   std::span<const ReflectedBinding> st_spill) noexcept;
 std::span<const ReflectedBinding> lookup_ro_pack_entries(uint16_t id) noexcept;
+std::span<const ReflectedBinding> lookup_st_spill_entries(uint16_t id) noexcept;
 }  // namespace detail
 
 struct ReflectedBinding {
@@ -917,20 +919,34 @@ struct StageReflection {
     // #2419, #663): set by a binding {"group": 3, "binding": 5, "kind": "read_only_storage",
     // "source": {"ro_pack": true}} and/or stage-level "ro_pack": {"group": 3, "binding": 5,
     // "entries": [...]}. Runtime-owned group 3 (not joined into groups 0..2); entries are stored in
-    // a deduplicated chunk pool so stages without `ro_pack` incur zero extra RAM.
+    // a deduplicated chunk pool so stages without `ro_pack`/`st_spill` incur zero extra RAM.
     bool has_ro_pack : 1 = false;
+    // Phase 2 lossless over-limit write-only storage-texture spillover (`st_spill`,
+    // @group(3) @binding(6), #2419, #663): set by a binding {"group": 3, "binding": 6,
+    // "kind": "storage", "source": {"st_spill": true}} and/or stage-level "st_spill":
+    // {"group": 3, "binding": 6, "entries": [...]}. Runtime-owned group 3 (not joined into 0..2).
+    bool has_st_spill : 1 = false;
     // Procedural D3D_PRIMITIVE_TOPOLOGY_RECTLIST 6-vertex VS expansion (#663, PR #2752): vertex
     // stage only; expects 6 vertices (2 triangles) per 3-vertex rectangle.
     bool rect_list_expanded : 1 = false;
-    uint16_t ro_pack_pool_id_ = 0;
+    uint16_t pack_pool_id_ = 0;
 
     std::span<const ReflectedBinding> ro_pack_entries() const noexcept {
-        return detail::lookup_ro_pack_entries(ro_pack_pool_id_);
+        return detail::lookup_ro_pack_entries(pack_pool_id_);
     }
     void set_ro_pack_entries(std::span<const ReflectedBinding> entries) noexcept {
-        ro_pack_pool_id_ = detail::intern_ro_pack_entries(entries);
+        pack_pool_id_ = detail::intern_stage_pack_entries(entries, st_spill_entries());
         if (!entries.empty()) {
             has_ro_pack = true;
+        }
+    }
+    std::span<const ReflectedBinding> st_spill_entries() const noexcept {
+        return detail::lookup_st_spill_entries(pack_pool_id_);
+    }
+    void set_st_spill_entries(std::span<const ReflectedBinding> entries) noexcept {
+        pack_pool_id_ = detail::intern_stage_pack_entries(ro_pack_entries(), entries);
+        if (!entries.empty()) {
+            has_st_spill = true;
         }
     }
 };

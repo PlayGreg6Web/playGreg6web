@@ -3,6 +3,7 @@
 #include "gpu/descriptor_words.h"
 #include "gpu/ro_pack_bridge.h"
 #include "gpu/rt_arena.h"
+#include "gpu/st_spill_bridge.h"
 
 #include <algorithm>
 #include <array>
@@ -980,6 +981,7 @@ struct ParsedSource {
 
     bool rt_arena = false;
     bool ro_pack = false;
+    bool st_spill = false;
 
     bool has_sampler_heap = false;
     bool sampler_heap_ok = false;
@@ -1340,6 +1342,14 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
                 }
                 return true;
             }
+            if (key == "st_spill" && (seen & (1u << 15)) == 0) {
+                seen |= (1u << 15);
+                if (!rd.read_bool_field(depth + 1, &src->st_spill)) {
+                    *syn = true;
+                    return false;
+                }
+                return true;
+            }
             if (key == "sampler_heap" && (seen & (1u << 6)) == 0) {
                 seen |= (1u << 6);
                 src->has_sampler_heap = true;
@@ -1650,6 +1660,7 @@ struct StageParseScratch {
     std::vector<ReflectedVertexInput> vertex_inputs;
     std::vector<ReflectedBinding> bindings;
     std::vector<ReflectedBinding> ro_pack_entries;
+    std::vector<ReflectedBinding> st_spill_entries;
     std::vector<ReflectedStageParam> vs_outputs;
     std::vector<ReflectedStageParam> ps_inputs;
     std::vector<rt_residency::AddressSource> address_sources;
@@ -1659,6 +1670,7 @@ struct StageParseScratch {
         vertex_inputs.clear();
         bindings.clear();
         ro_pack_entries.clear();
+        st_spill_entries.clear();
         vs_outputs.clear();
         ps_inputs.clear();
         address_sources.clear();
@@ -1997,6 +2009,201 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
                         }
                     }
                     out->has_ro_pack = true;
+                    return true;
+                }
+                if (key == "st_spill" && (seen & (1u << 10)) == 0) {
+                    seen |= (1u << 10);
+                    rd.skip_ws();
+                    const char pc = rd.peek();
+                    if (pc == 'n' && rd.literal("null")) {
+                        return true;
+                    }
+                    if (pc == 't' && rd.literal("true")) {
+                        out->has_st_spill = true;
+                        return true;
+                    }
+                    if (pc == 'f' && rd.literal("false")) {
+                        return true;
+                    }
+                    if (pc != '{') {
+                        if (!rd.skip_value(depth + 1)) {
+                            *syn = true;
+                            return false;
+                        }
+                        set_err("st_spill must be an object, boolean, or null");
+                        return true;
+                    }
+                    uint32_t sp_seen = 0;
+                    uint32_t sp_group = st_spill::kBindGroup;
+                    uint32_t sp_binding = st_spill::kBindBuffer;
+                    bool sp_group_ok = true;
+                    bool sp_binding_ok = true;
+                    if (!rd.for_each_object_member(
+                            depth + 1,
+                            [&](std::string_view rkey, bool* s2) -> bool {
+                                if (rkey == "group" && (sp_seen & 1u) == 0) {
+                                    sp_seen |= 1u;
+                                    if (!rd.read_u32_field(depth + 2, &sp_group, &sp_group_ok)) {
+                                        *s2 = true;
+                                        return false;
+                                    }
+                                    return true;
+                                }
+                                if (rkey == "binding" && (sp_seen & 2u) == 0) {
+                                    sp_seen |= 2u;
+                                    if (!rd.read_u32_field(depth + 2, &sp_binding, &sp_binding_ok)) {
+                                        *s2 = true;
+                                        return false;
+                                    }
+                                    return true;
+                                }
+                                if (rkey == "entries" && (sp_seen & 4u) == 0) {
+                                    sp_seen |= 4u;
+                                    rd.skip_ws();
+                                    if (rd.peek() != '[') {
+                                        if (!rd.skip_value(depth + 2)) {
+                                            *s2 = true;
+                                            return false;
+                                        }
+                                        set_err("st_spill.entries must be an array");
+                                        return true;
+                                    }
+                                    return rd.for_each_array_element(
+                                        depth + 2,
+                                        [&](bool* s3) -> bool {
+                                            rd.skip_ws();
+                                            if (rd.peek() != '{') {
+                                                if (!rd.skip_value(depth + 3)) {
+                                                    *s3 = true;
+                                                    return false;
+                                                }
+                                                set_err("st_spill entry must be an object");
+                                                return true;
+                                            }
+                                            ReflectedBinding entry{};
+                                            entry.kind = ReflectedBindingKind::StorageTexture;
+                                            ParsedSource esrc{};
+                                            uint32_t eseen = 0;
+                                            uint32_t slot_val = 0;
+                                            bool slot_ok = false;
+                                            bool dim_ok = false;
+                                            uint32_t sf_val = 0;
+                                            bool sf_ok = false;
+                                            bool has_source_field = false;
+                                            if (!rd.for_each_object_member(
+                                                    depth + 3,
+                                                    [&](std::string_view ekey, bool* s4) -> bool {
+                                                        if (ekey == "slot" && (eseen & 1u) == 0) {
+                                                            eseen |= 1u;
+                                                            if (!rd.read_u32_field(depth + 4, &slot_val, &slot_ok)) {
+                                                                *s4 = true;
+                                                                return false;
+                                                            }
+                                                            return true;
+                                                        }
+                                                        if (ekey == "view_dimension" && (eseen & 2u) == 0) {
+                                                            eseen |= 2u;
+                                                            std::string_view dv;
+                                                            if (!rd.read_string_field(depth + 4, &dv, &scratch)) {
+                                                                *s4 = true;
+                                                                return false;
+                                                            }
+                                                            if (dv == "2d") {
+                                                                entry.view_dimension = GpuTextureViewDimension::Dim2D;
+                                                                dim_ok = true;
+                                                            } else if (dv == "3d") {
+                                                                entry.view_dimension = GpuTextureViewDimension::Dim3D;
+                                                                dim_ok = true;
+                                                            }
+                                                            return true;
+                                                        }
+                                                        if (ekey == "storage_format" && (eseen & 4u) == 0) {
+                                                            eseen |= 4u;
+                                                            if (!rd.read_u32_field(depth + 4, &sf_val, &sf_ok)) {
+                                                                *s4 = true;
+                                                                return false;
+                                                            }
+                                                            return true;
+                                                        }
+                                                        if (ekey == "source" && (eseen & 8u) == 0) {
+                                                            eseen |= 8u;
+                                                            has_source_field = true;
+                                                            return parse_source_object(rd, depth + 4, &esrc, &scratch,
+                                                                                       s4);
+                                                        }
+                                                        if (!rd.skip_value(depth + 4)) {
+                                                            *s4 = true;
+                                                            return false;
+                                                        }
+                                                        return true;
+                                                    },
+                                                    s3)) {
+                                                return false;
+                                            }
+                                            if (!slot_ok || slot_val >= st_spill::kMaxEntries) {
+                                                set_err("st_spill entry slot out of range");
+                                                return true;
+                                            }
+                                            if (!dim_ok) {
+                                                set_err("st_spill entry view_dimension must be 2d or 3d");
+                                                return true;
+                                            }
+                                            if (!sf_ok || sf_val > 255u) {
+                                                set_err("st_spill entry has bad storage_format");
+                                                return true;
+                                            }
+                                            entry.group = st_spill::kBindGroup;
+                                            entry.binding = static_cast<uint16_t>(slot_val);
+                                            entry.storage_format = static_cast<uint8_t>(sf_val);
+                                            if (!has_source_field || esrc.is_null) {
+                                                entry.source = ReflectedSource::Unresolved;
+                                                entry.unresolved_reason_kind = UnresolvedReasonKind::Unspecified;
+                                                entry.set_unresolved_reason_id(0);
+                                            } else if (!esrc.is_object) {
+                                                set_err("st_spill entry " + std::to_string(slot_val) +
+                                                        " has invalid source");
+                                                return true;
+                                            } else {
+                                                std::string src_err;
+                                                if (!apply_parsed_binding_source(version, esrc, &entry, &src_err)) {
+                                                    set_err(std::move(src_err));
+                                                    return true;
+                                                }
+                                            }
+                                            st_scratch.st_spill_entries.push_back(entry);
+                                            return true;
+                                        },
+                                        s2);
+                                }
+                                if (!rd.skip_value(depth + 2)) {
+                                    *s2 = true;
+                                    return false;
+                                }
+                                return true;
+                            },
+                            syn)) {
+                        return false;
+                    }
+                    if (!sp_group_ok || !sp_binding_ok || sp_group != st_spill::kBindGroup ||
+                        sp_binding != st_spill::kBindBuffer) {
+                        set_err("st_spill must use group 3, binding 6");
+                        return true;
+                    }
+                    if (st_scratch.st_spill_entries.size() > 1u) {
+                        std::sort(st_scratch.st_spill_entries.begin(), st_scratch.st_spill_entries.end(),
+                                  [](const ReflectedBinding& a, const ReflectedBinding& b) noexcept {
+                                      return a.binding < b.binding;
+                                  });
+                        for (size_t i = 1; i < st_scratch.st_spill_entries.size(); ++i) {
+                            if (st_scratch.st_spill_entries[i].binding ==
+                                st_scratch.st_spill_entries[i - 1u].binding) {
+                                set_err("st_spill has duplicate slot " +
+                                        std::to_string(st_scratch.st_spill_entries[i].binding));
+                                return true;
+                            }
+                        }
+                    }
+                    out->has_st_spill = true;
                     return true;
                 }
                 if (key == "address_sources" && (seen & (1u << 3)) == 0) {
@@ -2437,6 +2644,14 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
                                 out->has_ro_pack = true;
                                 return true;  // runtime-owned: not joined
                             }
+                            if (psrc.is_object && psrc.st_spill && !psrc.has_unresolved) {
+                                if (r.group != st_spill::kBindGroup || r.binding != st_spill::kBindBuffer) {
+                                    set_err("an st_spill binding must be group 3, binding 6");
+                                    return true;
+                                }
+                                out->has_st_spill = true;
+                                return true;  // runtime-owned: not joined
+                            }
                             if (!kind_ok) {
                                 set_err("unknown binding kind \"" + bad_kind + "\"");
                                 return true;
@@ -2503,6 +2718,9 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StagePars
     out->address_sources.assign_exact(st_scratch.address_sources.data(), st_scratch.address_sources.size());
     if (!st_scratch.ro_pack_entries.empty()) {
         out->set_ro_pack_entries(st_scratch.ro_pack_entries);
+    }
+    if (!st_scratch.st_spill_entries.empty()) {
+        out->set_st_spill_entries(st_scratch.st_spill_entries);
     }
     return true;
 }
@@ -3203,6 +3421,9 @@ std::vector<uint32_t> collect_shifted_user_data_bases(const d3d::RootSignatureDe
     for (const ReflectedBinding& b : refl.ro_pack_entries()) {
         scan_binding(b);
     }
+    for (const ReflectedBinding& b : refl.st_spill_entries()) {
+        scan_binding(b);
+    }
     std::vector<uint32_t> candidates;
     auto add_unique = [&](uint32_t base) {
         if (base <= kGraphicsUserDataBase || base > kMaxShiftedUserDataBase) {
@@ -3260,7 +3481,8 @@ std::vector<uint32_t> collect_shifted_user_data_bases(const d3d::RootSignatureDe
 bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::span<const ReflectedBinding> bindings,
                           uint32_t visibility, uint32_t stage_base, const JoinOptions& options,
                           std::vector<StageJoinedBinding>* out_bindings, std::string* stage_report,
-                          bool* had_uncovered_user_sgpr, uint64_t* root_table_coercions) {
+                          bool* had_uncovered_user_sgpr, uint64_t* root_table_coercions,
+                          bool allow_unresolved_storage = false) {
     out_bindings->reserve(out_bindings->size() + bindings.size());
     bool stage_ok = true;
     auto fail = [&](const ReflectedBinding& b, const std::string& why) {
@@ -3492,17 +3714,20 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
             lb.join.inline_sampler = true;
             lb.join.sampler = desc;
         } else if (b.source == ReflectedSource::Unresolved) {
-            if (b.kind == ReflectedBindingKind::Storage || b.kind == ReflectedBindingKind::StorageTexture) {
+            if (!allow_unresolved_storage &&
+                (b.kind == ReflectedBindingKind::Storage || b.kind == ReflectedBindingKind::StorageTexture)) {
                 fail(b, std::string("a ") + kind_name(b.kind) + " binding cannot have an unresolved source");
                 continue;
             }
-            // The translator could not trace the descriptor (#482): bind the worker's default
-            // for the kind (an unresolved register), so the rest of the stage still joins.
+            // The translator could not trace the descriptor (#482), or an st_spill entry was
+            // explicitly marked null/unbound: bind as unresolved (zero-dim dummy for st_spill).
             const bool sampler_kind =
                 b.kind == ReflectedBindingKind::Sampler || b.kind == ReflectedBindingKind::ComparisonSampler;
             cls = b.kind == ReflectedBindingKind::Uniform ? d3d::DescriptorRangeType::Cbv
                   : sampler_kind                          ? d3d::DescriptorRangeType::Sampler
-                                                          : d3d::DescriptorRangeType::Srv;
+                  : (b.kind == ReflectedBindingKind::Storage || b.kind == ReflectedBindingKind::StorageTexture)
+                      ? d3d::DescriptorRangeType::Uav
+                      : d3d::DescriptorRangeType::Srv;
             reg = space = d3d::kNoIndex;
             is_unresolved = true;
             unresolved_reason = b.unresolved_reason_kind;
@@ -3776,7 +4001,8 @@ bool resolve_binding_list(const d3d::RootSignatureDesc& rs, bool compute, std::s
 bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, const ReflectedStageRef& st,
                             uint32_t stage_base, const JoinOptions& options,
                             std::vector<StageJoinedBinding>* out_bindings,
-                            std::vector<StageJoinedBinding>* out_ro_pack_bindings, std::string* stage_report,
+                            std::vector<StageJoinedBinding>* out_ro_pack_bindings,
+                            std::vector<StageJoinedBinding>* out_st_spill_bindings, std::string* stage_report,
                             bool* had_uncovered_user_sgpr, uint64_t* root_table_coercions) {
     const std::span<const ReflectedBinding> main_bindings(st.reflection->bindings.data(),
                                                           st.reflection->bindings.size());
@@ -3786,6 +4012,13 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
     if (!ro_entries.empty()) {
         ok = resolve_binding_list(rs, compute, ro_entries, st.visibility, stage_base, options, out_ro_pack_bindings,
                                   stage_report, had_uncovered_user_sgpr, root_table_coercions) &&
+             ok;
+    }
+    const std::span<const ReflectedBinding> sp_entries = st.reflection->st_spill_entries();
+    if (!sp_entries.empty()) {
+        ok = resolve_binding_list(rs, compute, sp_entries, st.visibility, stage_base, options, out_st_spill_bindings,
+                                  stage_report, had_uncovered_user_sgpr, root_table_coercions,
+                                  /*allow_unresolved_storage=*/true) &&
              ok;
     }
     return ok;
@@ -3861,6 +4094,10 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
     uint32_t ro_pack_visibility = 0;
     std::vector<JoinedBinding> ro_pack_joined;
     bool has_ro_pack_entries = false;
+    bool has_st_spill = false;
+    uint32_t st_spill_visibility = 0;
+    std::vector<JoinedBinding> st_spill_joined;
+    bool has_st_spill_entries = false;
     bool rect_list_expanded = false;
     bool ok = true;
     auto fail = [&](const ReflectedBinding& b, const std::string& why) {
@@ -3898,15 +4135,28 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                                                         : GpuShaderStageBits::Vertex);
             ro_pack_visibility |= stage_vis;
         }
+        if (st.reflection->has_st_spill || !st.reflection->st_spill_entries().empty()) {
+            has_st_spill = true;
+            const uint32_t stage_vis = st.visibility != 0
+                                           ? st.visibility
+                                           : (st.reflection->stage == ReflectedStage::Compute
+                                                  ? GpuShaderStageBits::Compute
+                                                  : st.reflection->stage == ReflectedStage::Fragment
+                                                        ? GpuShaderStageBits::Fragment
+                                                        : GpuShaderStageBits::Vertex);
+            st_spill_visibility |= stage_vis;
+        }
 
         const uint32_t explicit_base = st.user_data_base != 0 ? st.user_data_base : options.user_data_base;
         std::vector<StageJoinedBinding> stage_bindings;
         std::vector<StageJoinedBinding> stage_ro_pack;
+        std::vector<StageJoinedBinding> stage_st_spill;
         std::string stage_report;
         bool had_uncovered_user_sgpr = false;
         uint64_t root_table_coercions = 0;
-        bool stage_ok = resolve_stage_bindings(rs, compute, st, explicit_base, options, &stage_bindings, &stage_ro_pack,
-                                               &stage_report, &had_uncovered_user_sgpr, &root_table_coercions);
+        bool stage_ok =
+            resolve_stage_bindings(rs, compute, st, explicit_base, options, &stage_bindings, &stage_ro_pack,
+                                   &stage_st_spill, &stage_report, &had_uncovered_user_sgpr, &root_table_coercions);
 
         // GFX10.3 shifted-base fallback: on graphics pipelines, NGG/merged or shifted VS stages
         // place user data starting above s8 (commonly s16 or s12). Probe shifted bases when:
@@ -3968,6 +4218,9 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
             for (const ReflectedBinding& b : st.reflection->ro_pack_entries()) {
                 scan_for_shift(b);
             }
+            for (const ReflectedBinding& b : st.reflection->st_spill_entries()) {
+                scan_for_shift(b);
+            }
             allow_covered_shift =
                 min_sgpr != UINT32_MAX && (min_sgpr >= kMeshUserDataBase || distinct_sgprs.size() >= 2u);
         }
@@ -3977,23 +4230,27 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
             bool found_fallback = false;
             std::vector<StageJoinedBinding> best_bindings;
             std::vector<StageJoinedBinding> best_ro_pack;
+            std::vector<StageJoinedBinding> best_st_spill;
             for (const uint32_t cand_base : collect_shifted_user_data_bases(rs, *st.reflection)) {
                 std::vector<StageJoinedBinding> cand_bindings;
                 std::vector<StageJoinedBinding> cand_ro_pack;
+                std::vector<StageJoinedBinding> cand_st_spill;
                 std::string cand_report;
                 bool cand_uncovered = false;
                 uint64_t cand_coercions = 0;
                 if (resolve_stage_bindings(rs, false, st, cand_base, options, &cand_bindings, &cand_ro_pack,
-                                           &cand_report, &cand_uncovered, &cand_coercions)) {
+                                           &cand_st_spill, &cand_report, &cand_uncovered, &cand_coercions)) {
                     if (cand_coercions == 0) {
                         best_bindings = std::move(cand_bindings);
                         best_ro_pack = std::move(cand_ro_pack);
+                        best_st_spill = std::move(cand_st_spill);
                         found_exact = true;
                         break;
                     }
                     if (had_uncovered_user_sgpr && !found_fallback) {
                         best_bindings = std::move(cand_bindings);
                         best_ro_pack = std::move(cand_ro_pack);
+                        best_st_spill = std::move(cand_st_spill);
                         found_fallback = true;
                     }
                 }
@@ -4001,6 +4258,7 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
             if (found_exact || found_fallback) {
                 stage_bindings = std::move(best_bindings);
                 stage_ro_pack = std::move(best_ro_pack);
+                stage_st_spill = std::move(best_st_spill);
                 stage_report.clear();
                 stage_ok = true;
                 ++shifted_stages;
@@ -4016,6 +4274,11 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                 }
             }
             for (const StageJoinedBinding& sb : stage_ro_pack) {
+                if (sb.lane_scalar) {
+                    ++failed_lane_indexed;
+                }
+            }
+            for (const StageJoinedBinding& sb : stage_st_spill) {
                 if (sb.lane_scalar) {
                     ++failed_lane_indexed;
                 }
@@ -4085,6 +4348,66 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                 }
                 if (!compatible) {
                     *report += "ro_pack: stages disagree on @group(3) @binding(5) entries\n";
+                    ok = false;
+                }
+            }
+        }
+
+        if (!stage_st_spill.empty()) {
+            std::sort(stage_st_spill.begin(), stage_st_spill.end(),
+                      [](const StageJoinedBinding& a, const StageJoinedBinding& b) noexcept {
+                          return a.key.second < b.key.second;
+                      });
+            if (!has_st_spill_entries) {
+                has_st_spill_entries = true;
+                st_spill_joined.reserve(stage_st_spill.size());
+                for (const StageJoinedBinding& sb : stage_st_spill) {
+                    const uint64_t pk = (uint64_t{sb.key.first} << 32) | uint64_t{sb.key.second};
+                    st_spill_joined.push_back(JoinedBinding{pk, sb.lb, sb.unresolved, sb.unresolved_reason,
+                                                            sb.outside_rs, sb.lane_array, sb.lane_scalar,
+                                                            sb.root_table, sb.implicit_heap});
+                }
+            } else {
+                bool compatible = (st_spill_joined.size() == stage_st_spill.size());
+                for (size_t idx = 0; compatible && idx < stage_st_spill.size(); ++idx) {
+                    JoinedBinding& existing = st_spill_joined[idx];
+                    const StageJoinedBinding& sb = stage_st_spill[idx];
+                    const uint64_t pk = (uint64_t{sb.key.first} << 32) | uint64_t{sb.key.second};
+                    if (existing.packed_key != pk) {
+                        compatible = false;
+                    } else if (same_binding(existing.lb, sb.lb)) {
+                        existing.lb.entry.visibility |= sb.lb.entry.visibility;
+                        existing.unresolved = existing.unresolved && sb.unresolved;
+                        existing.unresolved_reason =
+                            existing.unresolved
+                                ? merge_unresolved_reason_kind(existing.unresolved_reason, sb.unresolved_reason)
+                                : UnresolvedReasonKind::Unspecified;
+                        existing.outside_rs = existing.outside_rs || sb.outside_rs;
+                        existing.lane_array = existing.lane_array || sb.lane_array;
+                        existing.lane_scalar = existing.lane_scalar || sb.lane_scalar;
+                        existing.root_table = existing.root_table || sb.root_table;
+                        existing.implicit_heap = existing.implicit_heap || sb.implicit_heap;
+                    } else if ((existing.unresolved || sb.unresolved) && same_entry(existing.lb.entry, sb.lb.entry)) {
+                        if (existing.unresolved) {
+                            const uint32_t vis = existing.lb.entry.visibility | sb.lb.entry.visibility;
+                            existing.lb = sb.lb;
+                            existing.lb.entry.visibility = vis;
+                            existing.unresolved = false;
+                            existing.unresolved_reason = UnresolvedReasonKind::Unspecified;
+                            existing.outside_rs = sb.outside_rs;
+                            existing.lane_array = sb.lane_array;
+                            existing.lane_scalar = sb.lane_scalar;
+                            existing.root_table = sb.root_table;
+                            existing.implicit_heap = sb.implicit_heap;
+                        } else {
+                            existing.lb.entry.visibility |= sb.lb.entry.visibility;
+                        }
+                    } else {
+                        compatible = false;
+                    }
+                }
+                if (!compatible) {
+                    *report += "st_spill: stages disagree on @group(3) @binding(6) entries\n";
                     ok = false;
                 }
             }
@@ -4238,6 +4561,61 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
             for (const JoinedBinding& jb : ro_pack_joined) {
                 const uint32_t slot = static_cast<uint32_t>(jb.packed_key & 0xffffffffu);
                 layout.ro_pack_entries[slot] = jb.lb;
+                if (jb.outside_rs) {
+                    ++outside_rs;
+                }
+                if (jb.lane_array) {
+                    ++lane_arrays;
+                }
+                if (jb.root_table) {
+                    ++root_tables;
+                }
+                if (jb.unresolved) {
+                    ++unresolved;
+                    const size_t ridx = static_cast<size_t>(jb.unresolved_reason);
+                    if (ridx < unresolved_by_reason.size()) {
+                        ++unresolved_by_reason[ridx];
+                    }
+                }
+                if (jb.implicit_heap) {
+                    ++implicit_heap;
+                }
+            }
+        }
+    }
+    if (has_st_spill) {
+        if (layout.groups.size() > st_spill::kBindGroup) {
+            *report += "st_spill stage: the runtime owns group 3, the stage joined " +
+                       std::to_string(layout.groups.size()) + " groups\n";
+            return false;
+        }
+        layout.st_spill = true;
+        layout.st_spill_visibility =
+            st_spill_visibility != 0
+                ? st_spill_visibility
+                : (compute ? GpuShaderStageBits::Compute
+                           : (GpuShaderStageBits::Vertex | GpuShaderStageBits::Fragment));
+        if (!st_spill_joined.empty()) {
+            std::sort(st_spill_joined.begin(), st_spill_joined.end(),
+                      [](const JoinedBinding& a, const JoinedBinding& b) { return a.packed_key < b.packed_key; });
+            const uint32_t max_slot = static_cast<uint32_t>(st_spill_joined.back().packed_key & 0xffffffffu);
+            layout.st_spill_entries.resize(static_cast<size_t>(max_slot) + 1u);
+            for (uint32_t s = 0; s <= max_slot; ++s) {
+                bridge::LayoutBinding empty_slot{};
+                empty_slot.entry.binding = s;
+                empty_slot.entry.visibility = layout.st_spill_visibility;
+                empty_slot.entry.type = static_cast<uint8_t>(GpuBindingLayoutType::StorageTexture);
+                empty_slot.entry.binding_type = static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly);
+                empty_slot.entry.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+                empty_slot.join.binding = s;
+                empty_slot.join.register_class = d3d::DescriptorRangeType::Uav;
+                empty_slot.join.shader_register = d3d::kNoIndex;
+                empty_slot.join.register_space = d3d::kNoIndex;
+                layout.st_spill_entries[s] = empty_slot;
+            }
+            for (const JoinedBinding& jb : st_spill_joined) {
+                const uint32_t slot = static_cast<uint32_t>(jb.packed_key & 0xffffffffu);
+                layout.st_spill_entries[slot] = jb.lb;
                 if (jb.outside_rs) {
                     ++outside_rs;
                 }
@@ -4853,35 +5231,50 @@ struct BindingExtHash {
     }
 };
 
-struct RoPackEntryList {
-    CompactVector<ReflectedBinding> entries;
+struct StagePackEntryList {
+    CompactVector<ReflectedBinding> ro_pack;
+    CompactVector<ReflectedBinding> st_spill;
 
-    bool operator==(const RoPackEntryList& o) const noexcept {
-        if (entries.size() != o.entries.size()) {
+    bool operator==(const StagePackEntryList& o) const noexcept {
+        if (ro_pack.size() != o.ro_pack.size() || st_spill.size() != o.st_spill.size()) {
             return false;
         }
-        return entries.empty() ||
-               std::memcmp(entries.data(), o.entries.data(), entries.size() * sizeof(ReflectedBinding)) == 0;
+        const bool ro_same =
+            ro_pack.empty() ||
+            std::memcmp(ro_pack.data(), o.ro_pack.data(), ro_pack.size() * sizeof(ReflectedBinding)) == 0;
+        const bool st_same =
+            st_spill.empty() ||
+            std::memcmp(st_spill.data(), o.st_spill.data(), st_spill.size() * sizeof(ReflectedBinding)) == 0;
+        return ro_same && st_same;
     }
 };
 
-struct RoPackEntryListHash {
-    size_t operator()(const RoPackEntryList& list) const noexcept {
+struct StagePackEntryListHash {
+    size_t operator()(const StagePackEntryList& list) const noexcept {
         uint64_t h = 0xcbf29ce484222325ull;
-        const auto* bytes = reinterpret_cast<const uint8_t*>(list.entries.data());
-        const size_t n = list.entries.size() * sizeof(ReflectedBinding);
-        for (size_t i = 0; i < n; ++i) {
-            h ^= bytes[i];
-            h *= 0x100000001b3ull;
-        }
+        auto mix_bytes = [&](const CompactVector<ReflectedBinding>& v) {
+            const uint64_t sz = v.size();
+            for (size_t i = 0; i < sizeof(sz); ++i) {
+                h ^= static_cast<uint8_t>((sz >> (i * 8u)) & 0xffu);
+                h *= 0x100000001b3ull;
+            }
+            const auto* bytes = reinterpret_cast<const uint8_t*>(v.data());
+            const size_t n = v.size() * sizeof(ReflectedBinding);
+            for (size_t i = 0; i < n; ++i) {
+                h ^= bytes[i];
+                h *= 0x100000001b3ull;
+            }
+        };
+        mix_bytes(list.ro_pack);
+        mix_bytes(list.st_spill);
         return static_cast<size_t>(h ^ (h >> 33));
     }
 };
 
 using InlineSamplerPool = DeduplicatedChunkPool<InlineSamplerKey, InlineSamplerKeyHash, 8u, 256u>;
 using BindingExtPool = DeduplicatedChunkPool<ReflectedBindingExt, BindingExtHash, 9u, 1024u>;
-// Up to 65,280 unique ro_pack entry lists (255 chunks * 256 items, fits in uint16_t 1-based id).
-using RoPackEntriesPool = DeduplicatedChunkPool<RoPackEntryList, RoPackEntryListHash, 8u, 255u>;
+// Up to 65,280 unique (ro_pack, st_spill) entry lists (255 chunks * 256 items, fits in uint16_t 1-based id).
+using StagePackEntriesPool = DeduplicatedChunkPool<StagePackEntryList, StagePackEntryListHash, 8u, 255u>;
 
 InlineSamplerPool& inline_sampler_pool() noexcept {
     static InlineSamplerPool pool;
@@ -4893,8 +5286,8 @@ BindingExtPool& binding_ext_pool() noexcept {
     return pool;
 }
 
-RoPackEntriesPool& ro_pack_entries_pool() noexcept {
-    static RoPackEntriesPool pool;
+StagePackEntriesPool& stage_pack_entries_pool() noexcept {
+    static StagePackEntriesPool pool;
     return pool;
 }
 
@@ -4929,22 +5322,36 @@ const ReflectedBindingExt& lookup_binding_ext(uint32_t id) noexcept {
     return p != nullptr ? *p : kDefault;
 }
 
-uint16_t intern_ro_pack_entries(std::span<const ReflectedBinding> entries) noexcept {
-    if (entries.empty()) {
+uint16_t intern_stage_pack_entries(std::span<const ReflectedBinding> ro_pack,
+                                   std::span<const ReflectedBinding> st_spill) noexcept {
+    if (ro_pack.empty() && st_spill.empty()) {
         return 0;
     }
-    RoPackEntryList list;
-    list.entries.assign_exact(entries.data(), entries.size());
-    const uint32_t id = ro_pack_entries_pool().intern(list);
+    StagePackEntryList list;
+    if (!ro_pack.empty()) {
+        list.ro_pack.assign_exact(ro_pack.data(), ro_pack.size());
+    }
+    if (!st_spill.empty()) {
+        list.st_spill.assign_exact(st_spill.data(), st_spill.size());
+    }
+    const uint32_t id = stage_pack_entries_pool().intern(list);
     return id <= 0xffffu ? static_cast<uint16_t>(id) : 0u;
 }
 
 std::span<const ReflectedBinding> lookup_ro_pack_entries(uint16_t id) noexcept {
-    const RoPackEntryList* p = ro_pack_entries_pool().lookup(id);
-    if (p == nullptr || p->entries.empty()) {
+    const StagePackEntryList* p = stage_pack_entries_pool().lookup(id);
+    if (p == nullptr || p->ro_pack.empty()) {
         return {};
     }
-    return std::span<const ReflectedBinding>(p->entries.data(), p->entries.size());
+    return std::span<const ReflectedBinding>(p->ro_pack.data(), p->ro_pack.size());
+}
+
+std::span<const ReflectedBinding> lookup_st_spill_entries(uint16_t id) noexcept {
+    const StagePackEntryList* p = stage_pack_entries_pool().lookup(id);
+    if (p == nullptr || p->st_spill.empty()) {
+        return {};
+    }
+    return std::span<const ReflectedBinding>(p->st_spill.data(), p->st_spill.size());
 }
 
 }  // namespace detail

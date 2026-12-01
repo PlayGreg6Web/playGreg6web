@@ -60,6 +60,7 @@
 #include "gpu/ro_pack_bridge.h"
 #include "gpu/rt_arena.h"
 #include "gpu/rt_residency.h"
+#include "gpu/st_spill_bridge.h"
 
 namespace playgta6::gpu {
 struct PrewarmPipelineDesc;  // prewarm_pipeline_desc.h
@@ -242,6 +243,12 @@ struct PipelineLayoutDesc {
     bool ro_pack = false;
     uint32_t ro_pack_visibility = 0;  // GpuShaderStageBits for @group(3) @binding(5)
     std::vector<LayoutBinding> ro_pack_entries;  // slot 0..N-1 in ascending slot order
+    // Phase 2 lossless over-limit write-only storage-texture spillover (`st_spill`,
+    // @group(3) @binding(6)): runtime appends group 3 (or merges binding 6 with ro_pack binding 5
+    // and/or rt_arena bindings 16..21 in group 3). Refused when `groups` has more than three.
+    bool st_spill = false;
+    uint32_t st_spill_visibility = 0;  // GpuShaderStageBits for @group(3) @binding(6)
+    std::vector<LayoutBinding> st_spill_entries;  // slot 0..M-1 in ascending slot order
     // Procedural D3D_PRIMITIVE_TOPOLOGY_RECTLIST 6-vertex VS expansion (#663, PR #2752):
     // the vertex stage wraps 3-vertex rects into 6 vertices (2 triangles), so RECTLIST draws
     // (direct and ExecuteIndirect) expand vertex count (N / 3) * 6.
@@ -372,6 +379,8 @@ struct BridgeOptions {
     std::optional<size_t> max_live_bind_groups;
     // Bounded mega-buffer pool geometry for `ro_pack` (@group(3) @binding(5), #2419, #663).
     ro_pack::PoolConfig ro_pack_pool{};
+    // Bounded spillover buffer pool geometry for `st_spill` (@group(3) @binding(6), #2419, #663).
+    st_spill::PoolConfig st_spill_pool{};
 };
 
 inline constexpr uint64_t kUniformOffsetAlignment = 256;
@@ -766,6 +775,9 @@ private:
         bool ro_pack = false;  // group 3 carries @binding(5) pg6_ro_pack
         uint32_t ro_pack_visibility = 0;
         std::vector<LayoutBinding> ro_pack_entries;  // slot 0..N-1 in slot order
+        bool st_spill = false;  // group 3 carries @binding(6) pg6_st_spill
+        uint32_t st_spill_visibility = 0;
+        std::vector<LayoutBinding> st_spill_entries;  // slot 0..M-1 in slot order
         // G66 mesh layout (mesh_layout()): the layout it extends and the output group's visibility << 8 |
         // binding type, so a warm-list entry can rebuild it from the base.
         const PipelineLayoutRecord* mesh_base = nullptr;
@@ -911,35 +923,67 @@ private:
     struct RuntimeGroup3Key {
         bool rt_arena = false;
         bool ro_pack = false;
+        bool st_spill = false;
         uint32_t ro_pack_visibility = 0;
+        uint32_t st_spill_visibility = 0;
         bool operator==(const RuntimeGroup3Key& o) const noexcept {
-            return rt_arena == o.rt_arena && ro_pack == o.ro_pack && ro_pack_visibility == o.ro_pack_visibility;
+            return rt_arena == o.rt_arena && ro_pack == o.ro_pack && st_spill == o.st_spill &&
+                   ro_pack_visibility == o.ro_pack_visibility && st_spill_visibility == o.st_spill_visibility;
         }
     };
     struct RuntimeGroup3KeyHash {
         size_t operator()(const RuntimeGroup3Key& k) const noexcept {
-            const uint64_t packed = (uint64_t{k.rt_arena ? 1u : 0u} << 33) |
-                                    (uint64_t{k.ro_pack ? 1u : 0u} << 32) | k.ro_pack_visibility;
-            return static_cast<size_t>(splitmix64(packed));
-        }
-    };
-    struct RoPackGroup3Key {
-        uint32_t layout_id = 0;
-        uint32_t buffer_id = 0;
-        uint64_t byte_offset = 0;
-        uint64_t byte_size = 0;
-        bool rt_arena = false;
-        bool operator==(const RoPackGroup3Key& o) const noexcept {
-            return layout_id == o.layout_id && buffer_id == o.buffer_id && byte_offset == o.byte_offset &&
-                   byte_size == o.byte_size && rt_arena == o.rt_arena;
-        }
-    };
-    struct RoPackGroup3KeyHash {
-        size_t operator()(const RoPackGroup3Key& k) const noexcept {
-            uint64_t h = splitmix64((uint64_t{k.layout_id} << 32) | k.buffer_id);
-            h = hash_combine64(h, k.byte_offset);
-            h = hash_combine64(h, k.byte_size ^ (k.rt_arena ? 0x9e3779b97f4a7c15ull : 0ull));
+            const uint64_t flags = (k.rt_arena ? 1ull : 0ull) | (k.ro_pack ? 2ull : 0ull) |
+                                   (k.st_spill ? 4ull : 0ull);
+            uint64_t h = splitmix64((flags << 32) | k.ro_pack_visibility);
+            h = hash_combine64(h, k.st_spill_visibility);
             return static_cast<size_t>(h);
+        }
+    };
+    struct RuntimeGroup3BindGroupKey {
+        uint32_t layout_id = 0;
+        uint32_t ro_buffer_id = 0;
+        uint64_t ro_byte_offset = 0;
+        uint64_t ro_byte_size = 0;
+        uint32_t st_buffer_id = 0;
+        uint64_t st_byte_offset = 0;
+        uint64_t st_byte_size = 0;
+        bool rt_arena = false;
+        bool operator==(const RuntimeGroup3BindGroupKey& o) const noexcept {
+            return layout_id == o.layout_id && ro_buffer_id == o.ro_buffer_id && ro_byte_offset == o.ro_byte_offset &&
+                   ro_byte_size == o.ro_byte_size && st_buffer_id == o.st_buffer_id &&
+                   st_byte_offset == o.st_byte_offset && st_byte_size == o.st_byte_size && rt_arena == o.rt_arena;
+        }
+    };
+    struct RuntimeGroup3BindGroupKeyHash {
+        size_t operator()(const RuntimeGroup3BindGroupKey& k) const noexcept {
+            uint64_t h = splitmix64((uint64_t{k.layout_id} << 32) | k.ro_buffer_id);
+            h = hash_combine64(h, k.ro_byte_offset);
+            h = hash_combine64(h, k.ro_byte_size);
+            h = hash_combine64(h, (uint64_t{k.st_buffer_id} << 1) | (k.rt_arena ? 1ull : 0ull));
+            h = hash_combine64(h, k.st_byte_offset);
+            h = hash_combine64(h, k.st_byte_size);
+            return static_cast<size_t>(h);
+        }
+    };
+    struct StSpillScatterGroupKey {
+        uint32_t layout_id = 0;
+        uint32_t spill_buffer = 0;
+        uint32_t dst_texture = 0;
+        uint32_t mip = 0;
+        uint32_t base_layer = 0;
+        uint8_t dst_format = 0;
+        uint8_t view_dimension = 0;
+        uint8_t reserved[2] = {};
+        bool operator==(const StSpillScatterGroupKey& o) const noexcept {
+            return layout_id == o.layout_id && spill_buffer == o.spill_buffer && dst_texture == o.dst_texture &&
+                   mip == o.mip && base_layer == o.base_layer && dst_format == o.dst_format &&
+                   view_dimension == o.view_dimension;
+        }
+    };
+    struct StSpillScatterGroupKeyHash {
+        size_t operator()(const StSpillScatterGroupKey& k) const noexcept {
+            return static_cast<size_t>(splitmix64(fnv1a_hash64(&k, sizeof(k))));
         }
     };
 
@@ -1041,6 +1085,7 @@ public:
     size_t cached_bind_group_plan_count() const;
     size_t cached_mesh_draw_state_count() const;
     ro_pack::PoolStats ro_pack_pool_stats() const;
+    st_spill::PoolStats st_spill_pool_stats() const;
 
     // Global guest-side bind-group budget across all command lists (#1077).
     gpu::BindGroupBudget& bind_group_budget() noexcept { return bind_group_budget_; }
@@ -1145,7 +1190,8 @@ private:
     uint32_t rt_prepare_dispatch(const GroupLayoutRecord& group, const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
                                  CommandEncoder& encoder, const std::vector<rt_residency::AddressSource>* sources = nullptr,
                                  const rt_residency::DispatchInputs* inputs = nullptr,
-                                 const ro_pack::Slice* ro_pack_slice = nullptr);
+                                 const ro_pack::Slice* ro_pack_slice = nullptr,
+                                 const st_spill::Slice* st_spill_slice = nullptr);
     // Phase 1 ro_pack helper compute copy pipeline, bounded copy/group-3 bind group caches, and
     // bounded pooled mega-buffer slice allocator (#2419, #663).
     struct RoPackCopyPipeline {
@@ -1156,12 +1202,32 @@ private:
     uint32_t ro_pack_copy_group(const RoPackCopyPipeline& pass, uint32_t params_ring, uint32_t src_buffer,
                                 uint32_t dst_buffer, CommandEncoder& encoder);
     ro_pack::Slice ro_pack_allocate_slice(uint64_t required_bytes, CommandEncoder& encoder, bool* out_wrapped);
-    uint32_t ro_pack_group3_bind_group(const GroupLayoutRecord& group, const ro_pack::Slice& slice,
-                                       CommandEncoder& encoder);
+    // Unified runtime-owned group-3 bind group for any non-RT subset of {ro_pack, st_spill}.
+    uint32_t runtime_group3_bind_group(const GroupLayoutRecord& group, const ro_pack::Slice* ro_slice,
+                                       const st_spill::Slice* st_slice, CommandEncoder& encoder);
     using SharedRoPackPlan = std::shared_ptr<const d3d::BindGroupPlan>;
     SharedRoPackPlan build_ro_pack_plan(const d3d::RootSignature& root_signature,
                                         const PipelineLayoutRecord* layout,
                                         uint32_t pipeline_stages);
+    // Phase 2 st_spill dirty-clear & scatter compute pipelines, bounded caches, and pooled
+    // spillover buffer slice allocator (@group(3) @binding(6), #2419, #663).
+    struct StSpillPipeline {
+        uint32_t group_layout = 0;
+        uint32_t pipeline = 0;
+    };
+    StSpillPipeline st_spill_clear_pipeline(CommandEncoder& encoder);
+    uint32_t st_spill_clear_group(const StSpillPipeline& pass, uint32_t params_ring, uint32_t spill_buffer,
+                                  CommandEncoder& encoder);
+    StSpillPipeline st_spill_scatter_pipeline(uint8_t dst_storage_format, uint8_t view_dimension,
+                                              CommandEncoder& encoder);
+    uint32_t st_spill_scatter_group(const StSpillPipeline& pass, uint32_t params_ring, uint32_t spill_buffer,
+                                    uint32_t dst_texture, uint8_t dst_format, uint8_t view_dimension, uint32_t mip,
+                                    uint32_t base_layer, CommandEncoder& encoder);
+    st_spill::Slice st_spill_allocate_slice(uint64_t required_bytes, CommandEncoder& encoder, bool* out_wrapped);
+    using SharedStSpillPlan = std::shared_ptr<const d3d::BindGroupPlan>;
+    SharedStSpillPlan build_st_spill_plan(const d3d::RootSignature& root_signature,
+                                          const PipelineLayoutRecord* layout,
+                                          uint32_t pipeline_stages);
     // After an RT dispatch: when no fault readback is in flight, fills `payload` with a ReadbackBuffer of
     // the first words of pg6_rt_stats into device-owned staging (non-blocking; the next prepare consumes
     // it once the consumer's completion counter moved). False: nothing to issue.
@@ -1343,10 +1409,20 @@ private:
     std::unordered_map<ResourcePairKey, BoundedGroupEntry, ResourcePairKeyHash> ro_pack_copy_groups_;
     std::deque<std::pair<uint64_t, ResourcePairKey>> ro_pack_copy_group_lru_;
     uint64_t ro_pack_copy_group_tick_ = 0;
-    std::unordered_map<RoPackGroup3Key, BoundedGroupEntry, RoPackGroup3KeyHash> ro_pack_group3_groups_;
-    std::deque<std::pair<uint64_t, RoPackGroup3Key>> ro_pack_group3_lru_;
-    uint64_t ro_pack_group3_tick_ = 0;
+    std::unordered_map<RuntimeGroup3BindGroupKey, BoundedGroupEntry, RuntimeGroup3BindGroupKeyHash>
+        runtime_group3_groups_;
+    std::deque<std::pair<uint64_t, RuntimeGroup3BindGroupKey>> runtime_group3_lru_;
+    uint64_t runtime_group3_tick_ = 0;
     ro_pack::MegaBufferPool ro_pack_pool_;
+    StSpillPipeline st_spill_clear_{};
+    std::unordered_map<uint32_t, BoundedGroupEntry, SplitMix32Hash> st_spill_clear_groups_;
+    std::deque<std::pair<uint64_t, uint32_t>> st_spill_clear_group_lru_;
+    uint64_t st_spill_clear_group_tick_ = 0;
+    std::unordered_map<uint32_t, StSpillPipeline, SplitMix32Hash> st_spill_scatter_pipelines_;
+    std::unordered_map<StSpillScatterGroupKey, BoundedGroupEntry, StSpillScatterGroupKeyHash> st_spill_scatter_groups_;
+    std::deque<std::pair<uint64_t, StSpillScatterGroupKey>> st_spill_scatter_group_lru_;
+    uint64_t st_spill_scatter_group_tick_ = 0;
+    st_spill::SpillBufferPool st_spill_pool_;
     uint32_t mesh_output_buffer_ = 0;
     std::unordered_map<uint32_t, uint32_t, SplitMix32Hash> mesh_output_groups_;  // runtime group layout id -> bind group
     // RT arena (created lazily by the first RT-class dispatch).
@@ -1454,6 +1530,7 @@ private:
     StateBridgeDevice::PipelineLayoutRecord* layout_ = nullptr;
     StateBridgeDevice::SharedBindGroupPlans plans_;  // one per layout group (shared across PSOs)
     StateBridgeDevice::SharedRoPackPlan ro_pack_plan_;
+    StateBridgeDevice::SharedStSpillPlan st_spill_plan_;
     uint64_t diagnostics_ = 0;
 };
 
@@ -1620,6 +1697,12 @@ struct BridgeStats {
     uint64_t ro_pack_copies = 0;
     uint64_t ro_pack_zero_entries = 0;
     uint64_t ro_pack_pool_wraps = 0;
+    // Phase 2 st_spill write-only storage-texture spillover (@group(3) @binding(6), #2419, #663).
+    uint64_t st_spill_dispatches = 0;
+    uint64_t st_spill_scatters = 0;
+    uint64_t st_spill_render_outs = 0;
+    uint64_t st_spill_zero_entries = 0;
+    uint64_t st_spill_pool_wraps = 0;
     // G66 partly-held mip chains: sampled texture bindings emitted with their base mip level raised
     // to the texture's first held level or the view's min-LOD clamp, and cached bind groups
     // re-created because a bound texture's held levels changed.
@@ -1765,7 +1848,8 @@ public:
 private:
     friend class StateBridgeDevice;
     // Applies the RT gate and binds the arena group (3) for an RT-class compute pipeline; false: skipped.
-    bool prepare_rt_dispatch(ComputePipelineState* state, const ro_pack::Slice* ro_pack_slice = nullptr);
+    bool prepare_rt_dispatch(ComputePipelineState* state, const ro_pack::Slice* ro_pack_slice = nullptr,
+                             const st_spill::Slice* st_spill_slice = nullptr);
     // Packs `ro_pack` entries into a pooled mega-buffer slice, writes the header, and emits GPU-side
     // copy passes strictly outside any open render pass; returns true with `*out_slice` populated.
     bool prepare_ro_pack(d3d::BindPoint bind_point,
@@ -1773,11 +1857,26 @@ private:
                          const d3d::BindGroupPlan* ro_pack_plan,
                          bool end_open_render_pass,
                          ro_pack::Slice* out_slice);
+    // Prepares `st_spill` spillover buffer slice, writes 8-word headers, clears dirty bitmasks,
+    // and stages scatter ops for post-dispatch flush; returns true with `*out_slice` populated.
+    bool prepare_st_spill(d3d::BindPoint bind_point,
+                          StateBridgeDevice::PipelineLayoutRecord* layout,
+                          const d3d::BindGroupPlan* st_spill_plan,
+                          st_spill::Slice* out_slice);
+    // Runs cached post-dispatch dirty-bitmask scatter passes (and render-out fallbacks) for the
+    // currently staged `st_spill` dispatch.
+    void flush_st_spill();
     std::vector<std::pair<uint64_t, uint64_t>> rt_ranges_;
     d3d::BindGroupCache ro_pack_resolve_cache_;
     std::vector<ro_pack::ResolvedEntry> ro_pack_resolved_scratch_;
     ro_pack::PackPlan ro_pack_plan_scratch_;
     std::vector<uint32_t> ro_pack_pin_scratch_;
+    d3d::BindGroupCache st_spill_resolve_cache_;
+    std::vector<st_spill::ResolvedTarget> st_spill_resolved_scratch_;
+    st_spill::SpillPlan st_spill_plan_scratch_;
+    std::vector<uint32_t> st_spill_pin_scratch_;
+    st_spill::Slice pending_st_spill_slice_{};
+    bool pending_st_spill_active_ = false;
     struct BoundGroup {
         static constexpr size_t kInlineOffsets = 8;
         uint32_t bind_group_id = 0;

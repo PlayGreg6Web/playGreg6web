@@ -10038,7 +10038,712 @@ void test_rect_list_expanded_direct_and_indirect_draws() {
     }
 }
 
+void test_st_spill_plan_layout_and_pool() {
+    namespace sp = playgta6::gpu::st_spill;
+    using F = pso::WgpuTextureFormat;
+
+    // 1. Format support & scalar kind classification.
+    CHECK(sp::is_native_storage_writable_format(static_cast<uint8_t>(F::Rgba8Unorm), 0u));
+    CHECK(sp::is_native_storage_writable_format(static_cast<uint8_t>(F::Rgba16Float), 0u));
+    CHECK(sp::is_native_storage_writable_format(static_cast<uint8_t>(F::R32Uint), 0u));
+    CHECK(sp::is_native_storage_writable_format(static_cast<uint8_t>(F::Rgba32Sint), 0u));
+    CHECK(!sp::is_native_storage_writable_format(static_cast<uint8_t>(F::Bgra8Unorm), 0u));
+    CHECK(sp::is_native_storage_writable_format(static_cast<uint8_t>(F::Bgra8Unorm),
+                                                pso::WgpuFeature::Bgra8UnormStorage));
+    CHECK(!sp::is_native_storage_writable_format(static_cast<uint8_t>(F::Rg11b10Ufloat), 0u));
+    CHECK(sp::is_native_storage_writable_format(static_cast<uint8_t>(F::Rg11b10Ufloat),
+                                                pso::WgpuFeature::TextureFormatsTier1));
+    CHECK(!sp::is_native_storage_writable_format(static_cast<uint8_t>(F::Rgba8UnormSrgb),
+                                                 pso::WgpuFeature::TextureFormatsTier1));
+    CHECK(sp::scatter_scalar_kind(static_cast<uint8_t>(F::Rgba8Unorm)) == sp::ScatterScalarKind::Float);
+    CHECK(sp::scatter_scalar_kind(static_cast<uint8_t>(F::Rgba16Float)) == sp::ScatterScalarKind::Float);
+    CHECK(sp::scatter_scalar_kind(static_cast<uint8_t>(F::R32Uint)) == sp::ScatterScalarKind::Uint);
+    CHECK(sp::scatter_scalar_kind(static_cast<uint8_t>(F::Rgba16Sint)) == sp::ScatterScalarKind::Sint);
+
+    // 2. Plan layout math: 2D + unbound/dummy + 3D slots.
+    //    Header: 8 * 3 = 24 words [0..23]
+    //    Slot 0 (16x8x1): 128 texels -> dirty_words=4 (aligned 4), data_words=512
+    //    Slot 1 (unbound): 0 texels -> zero-dim header
+    //    Slot 2 (4x4x2):  32 texels -> dirty_words=1 (aligned 4), data_words=128
+    //    Contiguous dirty region: [24..31] (total_dirty_words=8)
+    //    Data region: [32..671] (slot 0 at 32, slot 2 at 544), total_words=672, total_bytes=2688.
+    std::vector<sp::ResolvedTarget> targets(3);
+    targets[0].texture_id = 101;
+    targets[0].width = 16;
+    targets[0].height = 8;
+    targets[0].depth = 1;
+    targets[0].view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+    targets[0].scatter_format = static_cast<uint8_t>(F::Rgba8Unorm);
+
+    // targets[1] left default (unbound/dummy)
+
+    targets[2].texture_id = 103;
+    targets[2].width = 4;
+    targets[2].height = 4;
+    targets[2].depth = 2;
+    targets[2].view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim3D);
+    targets[2].scatter_format = static_cast<uint8_t>(F::R32Uint);
+
+    sp::SpillPlan plan;
+    sp::build_spill_plan(targets, &plan);
+    CHECK(plan.entry_count == 3u);
+    CHECK(plan.live_entries == 2u);
+    CHECK(plan.zero_entries == 1u);
+    CHECK(plan.header_words.size() == 24u);
+    CHECK(plan.dirty_start_word == 24u);
+    CHECK(plan.total_dirty_words == 8u);
+    CHECK(plan.data_start_word == 32u);
+    CHECK(plan.total_words == 672u);
+    CHECK(plan.total_bytes == 2688u);
+    CHECK(plan.scatters.size() == 2u);
+    // Slot 0 header [0..7]
+    CHECK(plan.header_words[0] == 16u && plan.header_words[1] == 8u && plan.header_words[2] == 1u &&
+          plan.header_words[3] == 32u && plan.header_words[4] == 24u && plan.header_words[5] == 0u &&
+          plan.header_words[6] == 0u && plan.header_words[7] == 0u);
+    // Slot 1 header [8..15] (unbound/dummy)
+    for (size_t i = 8; i < 16; ++i) {
+        CHECK(plan.header_words[i] == 0u);
+    }
+    // Slot 2 header [16..23]
+    CHECK(plan.header_words[16] == 4u && plan.header_words[17] == 4u && plan.header_words[18] == 2u &&
+          plan.header_words[19] == 544u && plan.header_words[20] == 28u && plan.header_words[21] == 0u &&
+          plan.header_words[22] == 0u && plan.header_words[23] == 0u);
+
+    // Verify zero-alloc reuse preserves capacities on second build.
+    const size_t cap_h = plan.header_words.capacity();
+    const size_t cap_s = plan.scatters.capacity();
+    sp::build_spill_plan(targets, &plan);
+    CHECK(plan.header_words.capacity() == cap_h && plan.scatters.capacity() == cap_s);
+
+    // 3. Verify generated WGSL shaders for 2D float, 3D uint, 2D sint, and dirty clear.
+    const std::string wgsl_2d_f = sp::scatter_shader_wgsl(static_cast<uint8_t>(F::Rgba8Unorm),
+                                                          static_cast<uint8_t>(GpuTextureViewDimension::Dim2D));
+    CHECK(wgsl_2d_f.find("texture_storage_2d<rgba8unorm, write>") != std::string::npos);
+    CHECK(wgsl_2d_f.find("bitcast<vec4<f32>>(raw)") != std::string::npos);
+    CHECK(wgsl_2d_f.find("textureStore(dst_uav, gid.xy,") != std::string::npos);
+    CHECK(wgsl_2d_f.find("@workgroup_size(8, 8, 1)") != std::string::npos);
+
+    const std::string wgsl_3d_u = sp::scatter_shader_wgsl(static_cast<uint8_t>(F::R32Uint),
+                                                          static_cast<uint8_t>(GpuTextureViewDimension::Dim3D));
+    CHECK(wgsl_3d_u.find("texture_storage_3d<r32uint, write>") != std::string::npos);
+    CHECK(wgsl_3d_u.find("textureStore(dst_uav, gid, raw);") != std::string::npos);
+
+    const std::string wgsl_2d_i = sp::scatter_shader_wgsl(static_cast<uint8_t>(F::Rgba16Sint),
+                                                          static_cast<uint8_t>(GpuTextureViewDimension::Dim2D));
+    CHECK(wgsl_2d_i.find("texture_storage_2d<rgba16sint, write>") != std::string::npos);
+    CHECK(wgsl_2d_i.find("bitcast<vec4<i32>>(raw)") != std::string::npos);
+
+    const std::string wgsl_clr = sp::clear_dirty_shader_wgsl();
+    CHECK(wgsl_clr.find("@workgroup_size(64)") != std::string::npos);
+    CHECK(wgsl_clr.find("dst[d] = 0u;") != std::string::npos);
+
+    // 4. Bounded SpillBufferPool: 256-byte alignment, wrap, pinned frame reset, and retirement.
+    sp::PoolConfig cfg{};
+    cfg.initial_slab_bytes = 2048;
+    cfg.max_slab_bytes = 4096;
+    cfg.max_slabs = 2;
+    cfg.max_total_bytes = 6144;
+    sp::SpillBufferPool pool(cfg);
+    uint32_t next_id = 10;
+    auto alloc_id = [&]() { return next_id++; };
+    uint32_t created = 0;
+    auto emit_create = [&](uint32_t, uint64_t) { ++created; };
+    std::vector<uint32_t> retired;
+    bool wrapped = false;
+    const sp::Slice s0 = pool.allocate_slice(1024, alloc_id, emit_create, &retired, &wrapped);
+    CHECK(s0.valid() && s0.byte_offset == 0 && (s0.byte_offset % 256u) == 0u && !wrapped);
+    const sp::Slice s1 = pool.allocate_slice(1024, alloc_id, emit_create, &retired, &wrapped);
+    CHECK(s1.valid() && s1.buffer_id == s0.buffer_id && s1.byte_offset == 1024 && !wrapped);
+    const sp::Slice s2 = pool.allocate_slice(1024, alloc_id, emit_create, &retired, &wrapped);
+    CHECK(s2.valid() && s2.buffer_id != s0.buffer_id && s2.byte_offset == 0 && !wrapped);
+    const sp::Slice s3 = pool.allocate_slice(1024, alloc_id, emit_create, &retired, &wrapped);
+    CHECK(s3.valid() && s3.buffer_id == s2.buffer_id && s3.byte_offset == 1024 && !wrapped);
+    const sp::Slice s4 = pool.allocate_slice(1024, alloc_id, emit_create, &retired, &wrapped);
+    CHECK(s4.valid() && s4.buffer_id == s0.buffer_id && s4.byte_offset == 0 && wrapped);
+    CHECK(created == 2u);
+    CHECK(pool.stats().live_slabs == 2u && pool.stats().live_bytes <= cfg.max_total_bytes);
+
+    std::unordered_set<uint32_t> pinned{s0.buffer_id};
+    pool.begin_frame(&pinned);
+    CHECK(pool.stats().frame_resets == 1u);
+    pool.release_all(&retired);
+    CHECK(retired.size() == 2u && pool.stats().live_slabs == 0u);
+}
+
+void test_st_spill_group3_compositions_and_packets() {
+    namespace sp = playgta6::gpu::st_spill;
+    namespace ro = playgta6::gpu::ro_pack;
+    using O = GpuOpcode;
+    using F = pso::WgpuTextureFormat;
+
+    d3d::DescriptorHeapRegistry heaps;
+    d3d::DescriptorHeap* uav_heap = nullptr;
+    CHECK(heaps.create_heap({d3d::DescriptorHeapType::CbvSrvUav, 32, true}, &uav_heap) == d3d::Status::Ok);
+
+    bridge::BridgeOptions opts{};
+    opts.rt_enabled = true;
+    opts.rt_arenas = 1;
+    opts.rt_pages_per_arena = 8;
+    opts.rt_page_reader = [](uint64_t, void* dst, size_t n) {
+        std::memset(dst, 0, n);
+        return true;
+    };
+    opts.st_spill_pool.initial_slab_bytes = 64ull << 10;
+    opts.st_spill_pool.max_slab_bytes = 2ull << 20;
+    opts.st_spill_pool.max_slabs = 2;
+    opts.st_spill_pool.max_total_bytes = 4ull << 20;
+    opts.ro_pack_pool.initial_slab_bytes = 4096;
+    opts.ro_pack_pool.max_slab_bytes = 8192;
+    opts.ro_pack_pool.max_slabs = 2;
+    opts.ro_pack_pool.max_total_bytes = 16384;
+    bridge::StateBridgeDevice device(heaps, opts);
+
+    // Root signature:
+    //   param 0: table with 6 UAVs (u0..u5) + 1 CBV (b0) at slot 6
+    //   param 1: root CBV b1
+    d3d::RootSignatureDesc rsd{};
+    d3d::RootParameterDesc tbl{};
+    tbl.parameter_type = d3d::RootParameterType::DescriptorTable;
+    tbl.ranges = {
+        {d3d::DescriptorRangeType::Uav, 6, 0, 0, 0},
+        {d3d::DescriptorRangeType::Cbv, 1, 0, 0, 6},
+    };
+    d3d::RootParameterDesc rcbv{};
+    rcbv.parameter_type = d3d::RootParameterType::Cbv;
+    rcbv.shader_register = 1;
+    rsd.parameters = {tbl, rcbv};
+    d3d::RootSignature sig;
+    CHECK(d3d::RootSignature::build(rsd, &sig).ok());
+
+    // Register destination textures:
+    //   u0 (kTex2d): 32x16 2D RGBA8_UNORM with 2 mips, storage=true (bound at mip 1 -> 16x8!)
+    //   u1 (kTex3d): 8x4x2 3D R32_UINT, storage=true
+    //   u2 (kTexLarge): 256x256 2D RGBA8_UNORM, storage=true (dirty = 8192B > 4096B -> compute clear pass!)
+    //   u3 (kTexSrgb): 16x8 2D R8G8B8A8_UNORM_SRGB, storage=false, render_target=true (-> render-out fallback!)
+    //   kBufCbv / kBufInd: buffers for ro_pack + DispatchIndirect
+    constexpr uint32_t kTex2d = 501;
+    constexpr uint32_t kTex3d = 502;
+    constexpr uint32_t kTexLarge = 503;
+    constexpr uint32_t kTexSrgb = 504;
+    constexpr uint32_t kBufCbv = 505;
+    constexpr uint32_t kBufInd = 506;
+
+    bridge::TextureInfo ti2d{};
+    ti2d.format = pso::DxgiFormat::R8G8B8A8_UNORM;
+    ti2d.width = 32;
+    ti2d.height = 16;
+    ti2d.mip_levels = 2;
+    ti2d.dimension = GpuTextureDimension::Dim2D;
+    ti2d.storage = true;
+    device.register_texture(kTex2d, ti2d);
+
+    bridge::TextureInfo ti3d{};
+    ti3d.format = pso::DxgiFormat::R32_UINT;
+    ti3d.width = 8;
+    ti3d.height = 4;
+    ti3d.depth_or_array_size = 2;
+    ti3d.mip_levels = 1;
+    ti3d.dimension = GpuTextureDimension::Dim3D;
+    ti3d.storage = true;
+    device.register_texture(kTex3d, ti3d);
+
+    bridge::TextureInfo ti_large{};
+    ti_large.format = pso::DxgiFormat::R8G8B8A8_UNORM;
+    ti_large.width = 256;
+    ti_large.height = 256;
+    ti_large.mip_levels = 1;
+    ti_large.dimension = GpuTextureDimension::Dim2D;
+    ti_large.storage = true;
+    device.register_texture(kTexLarge, ti_large);
+
+    bridge::TextureInfo ti_srgb{};
+    ti_srgb.format = pso::DxgiFormat::R8G8B8A8_UNORM_SRGB;
+    ti_srgb.width = 16;
+    ti_srgb.height = 8;
+    ti_srgb.mip_levels = 1;
+    ti_srgb.dimension = GpuTextureDimension::Dim2D;
+    ti_srgb.storage = false;
+    ti_srgb.render_target = true;
+    device.register_texture(kTexSrgb, ti_srgb);
+
+    device.register_buffer(kBufCbv, 0x500000ull, 256u);
+    device.register_buffer(kBufInd, 0x600000ull, 64u);
+
+    // Populate UAV descriptors in heap slots 0..3 and CBV in slot 6.
+    d3d::ViewDesc u0_desc{};
+    u0_desc.dimension = d3d::ViewDimension::Texture2D;
+    u0_desc.format = static_cast<uint32_t>(pso::DxgiFormat::R8G8B8A8_UNORM);
+    u0_desc.first_mip = 1;
+    u0_desc.mip_levels = 1;
+    CHECK(heaps.create_unordered_access_view(kTex2d, 0, &u0_desc, uav_heap->cpu_handle(0)) == d3d::Status::Ok);
+
+    d3d::ViewDesc u1_desc{};
+    u1_desc.dimension = d3d::ViewDimension::Texture3D;
+    u1_desc.format = static_cast<uint32_t>(pso::DxgiFormat::R32_UINT);
+    u1_desc.first_mip = 0;
+    u1_desc.mip_levels = 1;
+    CHECK(heaps.create_unordered_access_view(kTex3d, 0, &u1_desc, uav_heap->cpu_handle(1)) == d3d::Status::Ok);
+
+    d3d::ViewDesc u2_desc{};
+    u2_desc.dimension = d3d::ViewDimension::Texture2D;
+    u2_desc.format = static_cast<uint32_t>(pso::DxgiFormat::R8G8B8A8_UNORM);
+    u2_desc.first_mip = 0;
+    u2_desc.mip_levels = 1;
+    CHECK(heaps.create_unordered_access_view(kTexLarge, 0, &u2_desc, uav_heap->cpu_handle(2)) == d3d::Status::Ok);
+
+    d3d::ViewDesc u3_desc{};
+    u3_desc.dimension = d3d::ViewDimension::Texture2D;
+    u3_desc.format = static_cast<uint32_t>(pso::DxgiFormat::R8G8B8A8_UNORM_SRGB);
+    u3_desc.first_mip = 0;
+    u3_desc.mip_levels = 1;
+    CHECK(heaps.create_unordered_access_view(kTexSrgb, 0, &u3_desc, uav_heap->cpu_handle(3)) == d3d::Status::Ok);
+
+    d3d::ConstantBufferViewDesc cbv0{0x500000ull, 256u};
+    CHECK(heaps.create_constant_buffer_view(&cbv0, uav_heap->cpu_handle(6)) == d3d::Status::Ok);
+
+    auto make_st_entry = [](uint32_t slot, uint32_t uav_reg, GpuTextureViewDimension dim, F fmt) {
+        bridge::LayoutBinding lb{};
+        lb.entry = layout_entry(slot, GpuShaderStageBits::Compute, GpuBindingLayoutType::StorageTexture,
+                                static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly),
+                                static_cast<uint8_t>(dim));
+        lb.entry.storage_format = static_cast<uint8_t>(fmt);
+        lb.join = join(slot, d3d::DescriptorRangeType::Uav, uav_reg);
+        if (uav_reg == d3d::kNoIndex) {
+            lb.join.register_space = d3d::kNoIndex;
+        }
+        return lb;
+    };
+
+    auto make_ro_entry = [](uint32_t slot, uint32_t cbv_reg) {
+        bridge::LayoutBinding lb{};
+        lb.entry = layout_entry(slot, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer,
+                                static_cast<uint8_t>(GpuBufferBindingType::Uniform));
+        lb.entry.min_binding_size = 64;
+        lb.join = join(slot, d3d::DescriptorRangeType::Cbv, cbv_reg);
+        return lb;
+    };
+
+    // --- Case A: st_spill ALONE (2D mip-1 + 3D + unbound dummy) ---
+    constexpr uint64_t kCsSpillOnly = 0x6101ull;
+    device.register_shader_module(kCsSpillOnly, 801);
+    bridge::PipelineLayoutDesc pl_only{};
+    pl_only.groups.resize(1);
+    pl_only.st_spill = true;
+    pl_only.st_spill_visibility = GpuShaderStageBits::Compute;
+    pl_only.st_spill_entries = {
+        make_st_entry(0, 0, GpuTextureViewDimension::Dim2D, F::Rgba8Unorm),
+        make_st_entry(1, 1, GpuTextureViewDimension::Dim3D, F::R32Uint),
+        make_st_entry(2, d3d::kNoIndex, GpuTextureViewDimension::Dim2D, F::Rgba8Unorm),
+    };
+    device.register_pipeline_layout(kCsSpillOnly, 0, pl_only);
+    auto cs_only = device.create_compute_pipeline_state({0, kCsSpillOnly}, &sig);
+    CHECK(cs_only != nullptr && cs_only->diagnostics() == 0);
+
+    gpu::CommandEncoder enc;
+    bridge::CommandListBridge list(device, enc);
+    d3d::DescriptorHeap* bound_heaps[] = {uav_heap};
+    CHECK(list.SetDescriptorHeaps(1, bound_heaps) == d3d::Status::Ok);
+    CHECK(list.SetComputeRootSignature(&sig) == d3d::Status::Ok);
+    CHECK(list.SetComputeRootDescriptorTable(0, uav_heap->gpu_handle(0)) == d3d::Status::Ok);
+    CHECK(list.SetComputeRootConstantBufferView(1, 0x500000ull) == d3d::Status::Ok);
+    list.SetComputePipelineState(cs_only.get());
+    list.Dispatch(4, 2, 1);
+
+    CHECK(list.stats().dispatches == 1u);
+    CHECK(list.stats().st_spill_dispatches == 1u);
+    CHECK(list.stats().st_spill_scatters == 2u);
+    CHECK(list.stats().st_spill_render_outs == 0u);
+    CHECK(list.stats().st_spill_zero_entries == 1u);
+
+    {
+        const std::vector<Packet> pkts = decode(enc);
+        // Zero new GPU ring opcodes.
+        for (const Packet& pkt : pkts) {
+            CHECK(static_cast<uint16_t>(pkt.opcode) <= static_cast<uint16_t>(O::ReadbackTexture));
+        }
+        // Group-3 BGL must have 1 entry: binding 6, Storage, Compute.
+        uint32_t g3_bgl_id = 0;
+        for (const Packet& pkt : pkts) {
+            if (pkt.opcode == O::CreatePipelineLayout) {
+                const auto plp = pod<GpuCreatePipelineLayoutPayload>(pkt);
+                if (plp.bind_group_layout_count == 4u) {
+                    g3_bgl_id = pod<uint32_t>(pkt, sizeof(plp) + 3u * sizeof(uint32_t));
+                }
+            }
+        }
+        CHECK(g3_bgl_id != 0u);
+        bool checked_bgl = false;
+        for (const Packet& pkt : pkts) {
+            if (pkt.opcode == O::CreateBindGroupLayout) {
+                const auto bgl = pod<GpuCreateBindGroupLayoutPayload>(pkt);
+                if (bgl.id == g3_bgl_id) {
+                    checked_bgl = true;
+                    CHECK(bgl.entry_count == 1u);
+                    const auto e = pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl));
+                    CHECK(e.binding == sp::kBindBuffer);
+                    CHECK(e.visibility == GpuShaderStageBits::Compute);
+                    CHECK(e.type == static_cast<uint8_t>(GpuBindingLayoutType::Buffer));
+                    CHECK(e.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Storage));
+                }
+            }
+        }
+        CHECK(checked_bgl);
+
+        // Verify strict ordering: header WriteBuffer -> inline dirty-clear WriteBuffer ->
+        // SetBindGroup2(group=3) -> main DispatchCompute(4,2,1) -> 2 scatter dispatches (2,1,1) & (1,1,2)!
+        size_t hdr_idx = pkts.size();
+        size_t clr_idx = pkts.size();
+        size_t g3_set_idx = pkts.size();
+        size_t main_idx = pkts.size();
+        std::vector<GpuDispatchComputePayload> post_scatters;
+        for (size_t i = 0; i < pkts.size(); ++i) {
+            if (pkts[i].opcode == O::WriteBuffer) {
+                const auto w = pod<GpuWriteBufferPayload>(pkts[i]);
+                if (w.data_len == 96u && w.dst_offset == 0u) {
+                    hdr_idx = i;
+                    std::array<uint32_t, 24> hdr{};
+                    std::memcpy(hdr.data(), pkts[i].payload.data() + sizeof(w), sizeof(hdr));
+                    // Slot 0 (16x8x1): dirty_base=24 (4w), data_base=32 (512w)
+                    CHECK(hdr[0] == 16u && hdr[1] == 8u && hdr[2] == 1u && hdr[3] == 32u && hdr[4] == 24u);
+                    // Slot 1 (8x4x2): dirty_base=28 (2w -> aligned 4w), data_base=544 (256w)
+                    CHECK(hdr[8] == 8u && hdr[9] == 4u && hdr[10] == 2u && hdr[11] == 544u && hdr[12] == 28u);
+                    // Slot 2 (unbound): all zero
+                    CHECK(hdr[16] == 0u && hdr[17] == 0u && hdr[18] == 0u && hdr[19] == 0u && hdr[20] == 0u);
+                } else if (w.dst_offset == 96u && w.data_len == 32u) {
+                    clr_idx = i;
+                    // Every dirty-clear byte must be 0.
+                    for (uint32_t b = 0; b < w.data_len; ++b) {
+                        CHECK(pkts[i].payload[sizeof(w) + b] == 0u);
+                    }
+                }
+            } else if (pkts[i].opcode == O::SetBindGroup2) {
+                const auto s = pod<GpuSetBindGroup2Payload>(pkts[i]);
+                if (s.group_index == sp::kBindGroup && main_idx == pkts.size()) {
+                    g3_set_idx = i;
+                }
+            } else if (pkts[i].opcode == O::DispatchCompute) {
+                const auto d = pod<GpuDispatchComputePayload>(pkts[i]);
+                if (main_idx == pkts.size()) {
+                    if (d.workgroup_x == 4u && d.workgroup_y == 2u && d.workgroup_z == 1u) {
+                        main_idx = i;
+                    }
+                } else {
+                    post_scatters.push_back(d);
+                }
+            }
+        }
+        CHECK(hdr_idx < clr_idx && clr_idx < g3_set_idx && g3_set_idx < main_idx && main_idx < pkts.size());
+        CHECK(post_scatters.size() == 2u);
+        if (post_scatters.size() == 2u) {
+            // 16x8x1 @ 8x8x1 -> (2, 1, 1); 8x4x2 @ 8x8x1 -> (1, 1, 2)
+            CHECK(post_scatters[0].workgroup_x == 2u && post_scatters[0].workgroup_y == 1u &&
+                  post_scatters[0].workgroup_z == 1u);
+            CHECK(post_scatters[1].workgroup_x == 1u && post_scatters[1].workgroup_y == 1u &&
+                  post_scatters[1].workgroup_z == 2u);
+        }
+    }
+
+    // Steady-state 2nd dispatch: cached scatter pipelines & bind groups are reused (zero new ones)!
+    const size_t mark_steady = enc.size();
+    list.Dispatch(4, 2, 1);
+    {
+        const std::vector<Packet> pkts = decode(enc, mark_steady);
+        CHECK(count_op(pkts, O::CreateComputePipeline2) == 0u);
+        CHECK(count_op(pkts, O::CreateBindGroupLayout) == 0u);
+        // Only the new group-3 bind group for the next slice offset may be created (at most 1),
+        // zero new scatter bind groups (scatter BGs bind whole slab buffer at offset 0)!
+        CHECK(count_op(pkts, O::CreateBindGroup2) <= 1u);
+    }
+
+    // --- Case B: st_spill + ro_pack TOGETHER (group 3 bindings 5 & 6) ---
+    constexpr uint64_t kCsRoSpill = 0x6102ull;
+    device.register_shader_module(kCsRoSpill, 802);
+    bridge::PipelineLayoutDesc pl_ro_spill{};
+    pl_ro_spill.groups.resize(1);
+    pl_ro_spill.ro_pack = true;
+    pl_ro_spill.ro_pack_visibility = GpuShaderStageBits::Compute;
+    pl_ro_spill.ro_pack_entries = {make_ro_entry(0, 0)};
+    pl_ro_spill.st_spill = true;
+    pl_ro_spill.st_spill_visibility = GpuShaderStageBits::Compute;
+    pl_ro_spill.st_spill_entries = {make_st_entry(0, 0, GpuTextureViewDimension::Dim2D, F::Rgba8Unorm)};
+    device.register_pipeline_layout(kCsRoSpill, 0, pl_ro_spill);
+    auto cs_ro_spill = device.create_compute_pipeline_state({0, kCsRoSpill}, &sig);
+    CHECK(cs_ro_spill != nullptr && cs_ro_spill->diagnostics() == 0);
+
+    const size_t mark_ro_spill = enc.size();
+    list.SetComputePipelineState(cs_ro_spill.get());
+    list.Dispatch(2, 1, 1);
+    {
+        const std::vector<Packet> pkts = decode(enc, mark_ro_spill);
+        uint32_t g3_bgl = 0;
+        for (const Packet& pkt : pkts) {
+            if (pkt.opcode == O::CreatePipelineLayout) {
+                const auto plp = pod<GpuCreatePipelineLayoutPayload>(pkt);
+                if (plp.bind_group_layout_count == 4u) {
+                    g3_bgl = pod<uint32_t>(pkt, sizeof(plp) + 3u * sizeof(uint32_t));
+                }
+            }
+        }
+        CHECK(g3_bgl != 0u);
+        bool checked_bgl = false;
+        bool checked_bg = false;
+        for (const Packet& pkt : pkts) {
+            if (pkt.opcode == O::CreateBindGroupLayout) {
+                const auto bgl = pod<GpuCreateBindGroupLayoutPayload>(pkt);
+                if (bgl.id == g3_bgl) {
+                    checked_bgl = true;
+                    CHECK(bgl.entry_count == 2u);
+                    const auto e0 = pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl));
+                    const auto e1 = pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl) + sizeof(GpuBindGroupLayoutEntry));
+                    CHECK(e0.binding == ro::kBindBuffer &&
+                          e0.binding_type == static_cast<uint8_t>(GpuBufferBindingType::ReadOnlyStorage));
+                    CHECK(e1.binding == sp::kBindBuffer &&
+                          e1.binding_type == static_cast<uint8_t>(GpuBufferBindingType::Storage));
+                }
+            } else if (pkt.opcode == O::CreateBindGroup2) {
+                const auto bg = pod<GpuCreateBindGroup2Payload>(pkt);
+                if (bg.layout_id == g3_bgl) {
+                    checked_bg = true;
+                    CHECK(bg.entry_count == 2u);
+                    const auto e0 = pod<GpuBindGroupEntry2>(pkt, sizeof(bg));
+                    const auto e1 = pod<GpuBindGroupEntry2>(pkt, sizeof(bg) + sizeof(GpuBindGroupEntry2));
+                    CHECK(e0.binding == ro::kBindBuffer && e0.resource_id != 0u);
+                    CHECK(e1.binding == sp::kBindBuffer && e1.resource_id != 0u);
+                }
+            }
+        }
+        CHECK(checked_bgl && checked_bg);
+    }
+
+    // --- Case C: st_spill + rt_arena TOGETHER (group 3 bindings 6, 16..21 -> 7 entries) ---
+    constexpr uint64_t kCsRtSpill = 0x6103ull;
+    device.register_shader_module(kCsRtSpill, 803);
+    bridge::PipelineLayoutDesc pl_rt_spill{};
+    pl_rt_spill.groups.resize(1);
+    pl_rt_spill.rt_arena = true;
+    pl_rt_spill.st_spill = true;
+    pl_rt_spill.st_spill_visibility = GpuShaderStageBits::Compute;
+    pl_rt_spill.st_spill_entries = {make_st_entry(0, 0, GpuTextureViewDimension::Dim2D, F::Rgba8Unorm)};
+    device.register_pipeline_layout(kCsRtSpill, 0, pl_rt_spill);
+    auto cs_rt_spill = device.create_compute_pipeline_state({0, kCsRtSpill}, &sig);
+    CHECK(cs_rt_spill != nullptr && cs_rt_spill->diagnostics() == 0);
+
+    const size_t mark_rt_spill = enc.size();
+    list.SetComputePipelineState(cs_rt_spill.get());
+    list.RtRequireRange(0x1000, 64);
+    list.Dispatch(1, 1, 1);
+    {
+        const std::vector<Packet> pkts = decode(enc, mark_rt_spill);
+        uint32_t g3_bgl = 0;
+        for (const Packet& pkt : pkts) {
+            if (pkt.opcode == O::CreatePipelineLayout) {
+                const auto plp = pod<GpuCreatePipelineLayoutPayload>(pkt);
+                if (plp.bind_group_layout_count == 4u) {
+                    g3_bgl = pod<uint32_t>(pkt, sizeof(plp) + 3u * sizeof(uint32_t));
+                }
+            }
+        }
+        CHECK(g3_bgl != 0u);
+        bool checked_bgl = false;
+        bool checked_bg = false;
+        for (const Packet& pkt : pkts) {
+            if (pkt.opcode == O::CreateBindGroupLayout) {
+                const auto bgl = pod<GpuCreateBindGroupLayoutPayload>(pkt);
+                if (bgl.id == g3_bgl) {
+                    checked_bgl = true;
+                    CHECK(bgl.entry_count == 7u);
+                    const auto e0 = pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl));
+                    CHECK(e0.binding == sp::kBindBuffer);
+                    const auto e1 = pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl) + sizeof(GpuBindGroupLayoutEntry));
+                    CHECK(e1.binding == gpu::rt_arena::kBindArena0);
+                }
+            } else if (pkt.opcode == O::CreateBindGroup2) {
+                const auto bg = pod<GpuCreateBindGroup2Payload>(pkt);
+                if (bg.layout_id == g3_bgl) {
+                    checked_bg = true;
+                    CHECK(bg.entry_count == 7u);
+                }
+            }
+        }
+        CHECK(checked_bgl && checked_bg);
+    }
+
+    // --- Case D: ALL THREE TOGETHER (ro_pack + st_spill + rt_arena -> 8 entries: 5, 6, 16..21) ---
+    constexpr uint64_t kCsAll3 = 0x6104ull;
+    device.register_shader_module(kCsAll3, 804);
+    bridge::PipelineLayoutDesc pl_all3{};
+    pl_all3.groups.resize(1);
+    pl_all3.rt_arena = true;
+    pl_all3.ro_pack = true;
+    pl_all3.ro_pack_visibility = GpuShaderStageBits::Compute;
+    pl_all3.ro_pack_entries = {make_ro_entry(0, 1)};
+    pl_all3.st_spill = true;
+    pl_all3.st_spill_visibility = GpuShaderStageBits::Compute;
+    pl_all3.st_spill_entries = {make_st_entry(0, 0, GpuTextureViewDimension::Dim2D, F::Rgba8Unorm)};
+    device.register_pipeline_layout(kCsAll3, 0, pl_all3);
+    auto cs_all3 = device.create_compute_pipeline_state({0, kCsAll3}, &sig);
+    CHECK(cs_all3 != nullptr && cs_all3->diagnostics() == 0);
+
+    const size_t mark_all3 = enc.size();
+    list.SetComputePipelineState(cs_all3.get());
+    list.RtRequireRange(0x1000, 64);
+    list.Dispatch(1, 1, 1);
+    {
+        const std::vector<Packet> pkts = decode(enc, mark_all3);
+        uint32_t g3_bgl = 0;
+        for (const Packet& pkt : pkts) {
+            if (pkt.opcode == O::CreatePipelineLayout) {
+                const auto plp = pod<GpuCreatePipelineLayoutPayload>(pkt);
+                if (plp.bind_group_layout_count == 4u) {
+                    g3_bgl = pod<uint32_t>(pkt, sizeof(plp) + 3u * sizeof(uint32_t));
+                }
+            }
+        }
+        CHECK(g3_bgl != 0u);
+        bool checked_bgl = false;
+        bool checked_bg = false;
+        for (const Packet& pkt : pkts) {
+            if (pkt.opcode == O::CreateBindGroupLayout) {
+                const auto bgl = pod<GpuCreateBindGroupLayoutPayload>(pkt);
+                if (bgl.id == g3_bgl) {
+                    checked_bgl = true;
+                    CHECK(bgl.entry_count == 8u);
+                    const auto e0 = pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl));
+                    const auto e1 = pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl) + sizeof(GpuBindGroupLayoutEntry));
+                    const auto e2 =
+                        pod<GpuBindGroupLayoutEntry>(pkt, sizeof(bgl) + 2u * sizeof(GpuBindGroupLayoutEntry));
+                    CHECK(e0.binding == ro::kBindBuffer);
+                    CHECK(e1.binding == sp::kBindBuffer);
+                    CHECK(e2.binding == gpu::rt_arena::kBindArena0);
+                }
+            } else if (pkt.opcode == O::CreateBindGroup2) {
+                const auto bg = pod<GpuCreateBindGroup2Payload>(pkt);
+                if (bg.layout_id == g3_bgl) {
+                    checked_bg = true;
+                    CHECK(bg.entry_count == 8u);
+                }
+            }
+        }
+        CHECK(checked_bgl && checked_bg);
+    }
+
+    // --- Case E: Large 256x256 spilled texture (> 4 KiB dirty mask) uses GPU clear compute pass ---
+    constexpr uint64_t kCsLarge = 0x6105ull;
+    device.register_shader_module(kCsLarge, 805);
+    bridge::PipelineLayoutDesc pl_large{};
+    pl_large.groups.resize(1);
+    pl_large.st_spill = true;
+    pl_large.st_spill_visibility = GpuShaderStageBits::Compute;
+    pl_large.st_spill_entries = {make_st_entry(0, 2, GpuTextureViewDimension::Dim2D, F::Rgba8Unorm)};
+    device.register_pipeline_layout(kCsLarge, 0, pl_large);
+    auto cs_large = device.create_compute_pipeline_state({0, kCsLarge}, &sig);
+    CHECK(cs_large != nullptr && cs_large->diagnostics() == 0);
+
+    const size_t mark_large = enc.size();
+    list.SetComputePipelineState(cs_large.get());
+    list.Dispatch(3, 5, 1);
+    {
+        const std::vector<Packet> pkts = decode(enc, mark_large);
+        std::vector<GpuDispatchComputePayload> dispatches;
+        for (const Packet& pkt : pkts) {
+            if (pkt.opcode == O::DispatchCompute) {
+                dispatches.push_back(pod<GpuDispatchComputePayload>(pkt));
+            }
+        }
+        // 1: pre-dispatch clear (2048 dirty words / 64 = 32 groups), 2: consumer (3,5,1), 3: scatter (32,32,1).
+        CHECK(dispatches.size() == 3u);
+        if (dispatches.size() == 3u) {
+            CHECK(dispatches[0].workgroup_x == 32u && dispatches[0].workgroup_y == 1u &&
+                  dispatches[0].workgroup_z == 1u);
+            CHECK(dispatches[1].workgroup_x == 3u && dispatches[1].workgroup_y == 5u &&
+                  dispatches[1].workgroup_z == 1u);
+            CHECK(dispatches[2].workgroup_x == 32u && dispatches[2].workgroup_y == 32u &&
+                  dispatches[2].workgroup_z == 1u);
+        }
+    }
+
+    // --- Case F: DispatchIndirect with st_spill (group-3 before indirect, scatter after indirect!) ---
+    const size_t mark_ind = enc.size();
+    list.SetComputePipelineState(cs_only.get());
+    bridge::IndirectExecution ie{};
+    ie.kind = bridge::IndirectKind::Dispatch;
+    ie.max_count = 1;
+    ie.stride = 12;
+    ie.args_buffer = kBufInd;
+    CHECK(list.ExecuteIndirect(ie));
+    {
+        const std::vector<Packet> pkts = decode(enc, mark_ind);
+        const size_t ind_pos = find_op(pkts, O::DispatchIndirect);
+        CHECK(ind_pos < pkts.size());
+        bool saw_g3_before = false;
+        uint32_t scatters_after = 0;
+        for (size_t i = 0; i < pkts.size(); ++i) {
+            if (i < ind_pos && pkts[i].opcode == O::SetBindGroup2 &&
+                pod<GpuSetBindGroup2Payload>(pkts[i]).group_index == sp::kBindGroup) {
+                saw_g3_before = true;
+            } else if (i > ind_pos && pkts[i].opcode == O::DispatchCompute) {
+                ++scatters_after;
+            }
+        }
+        CHECK(saw_g3_before);
+        CHECK(scatters_after == 2u);
+    }
+
+    // --- Case G: Non-storage-writable sRGB renderable texture chains into StorageRedirect + render-out ---
+    constexpr uint64_t kCsSrgb = 0x6106ull;
+    device.register_shader_module(kCsSrgb, 806);
+    bridge::PipelineLayoutDesc pl_srgb{};
+    pl_srgb.groups.resize(1);
+    pl_srgb.st_spill = true;
+    pl_srgb.st_spill_visibility = GpuShaderStageBits::Compute;
+    pl_srgb.st_spill_entries = {make_st_entry(0, 3, GpuTextureViewDimension::Dim2D, F::Rgba8Unorm)};
+    device.register_pipeline_layout(kCsSrgb, 0, pl_srgb);
+    auto cs_srgb = device.create_compute_pipeline_state({0, kCsSrgb}, &sig);
+    CHECK(cs_srgb != nullptr && cs_srgb->diagnostics() == 0);
+
+    const size_t mark_srgb = enc.size();
+    list.SetComputePipelineState(cs_srgb.get());
+    list.Dispatch(1, 1, 1);
+    CHECK(list.stats().st_spill_render_outs == 1u);
+    {
+        const std::vector<Packet> pkts = decode(enc, mark_srgb);
+        // After consumer dispatch: pre-copy (src -> intermediate), scatter (spill -> intermediate),
+        // then fullscreen render-out pass (BeginRenderPass + Draw(3) + EndRenderPass)!
+        const size_t rp_begin = find_op(pkts, O::BeginRenderPass);
+        const size_t draw_pos = find_op(pkts, O::Draw);
+        const size_t rp_end = find_op(pkts, O::EndRenderPass);
+        CHECK(rp_begin < draw_pos && draw_pos < rp_end && rp_end < pkts.size());
+        if (rp_begin < pkts.size()) {
+            const auto rp = pod<GpuBeginRenderPassPayload>(pkts[rp_begin]);
+            CHECK(rp.color_count == 1u && rp.color[0].texture_id == kTexSrgb);
+            CHECK(rp.color[0].view.format == static_cast<uint8_t>(F::Rgba8Unorm));  // linear sibling!
+        }
+    }
+
+    // --- Case H: Unregister texture invalidates scatter BGs + bounded pool resets cleanly on Present() ---
+    device.unregister_resource(kTex2d);
+    const uint64_t scatters_before_unreg = list.stats().st_spill_scatters;
+    const uint64_t zeros_before_unreg = list.stats().st_spill_zero_entries;
+    list.SetComputePipelineState(cs_only.get());
+    list.Dispatch(1, 1, 1);
+    // Slot 0 (kTex2d) is now retired -> only slot 1 (kTex3d) scatters, and 2 zero entries!
+    CHECK(list.stats().st_spill_scatters - scatters_before_unreg == 1u);
+    CHECK(list.stats().st_spill_zero_entries - zeros_before_unreg == 2u);
+
+    for (int i = 0; i < 16; ++i) {
+        list.Dispatch(1, 1, 1);
+    }
+    list.Present();
+    list.Close();
+    const sp::PoolStats pstats = device.st_spill_pool_stats();
+    CHECK(pstats.live_slabs <= opts.st_spill_pool.max_slabs);
+    CHECK(pstats.live_bytes <= opts.st_spill_pool.max_total_bytes);
+    CHECK(pstats.buffers_created >= 1u);
+}
+
 int main() {
+    test_st_spill_plan_layout_and_pool();
+    test_st_spill_group3_compositions_and_packets();
     test_rect_list_expanded_direct_and_indirect_draws();
     test_ro_pack_plan_alignment_and_pool();
     test_ro_pack_compute_and_rt_arena_bgl_and_packets();
