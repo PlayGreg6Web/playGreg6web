@@ -1165,6 +1165,11 @@ def main(argv: Sequence[str] | None = None, runner: Runner = run_command,
     except RunnerError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    finally:
+        if env is os.environ and runner is run_command:  # PLAYGTA6_CACHE_MAX_GB: cap all the caches together
+            import trim_caches  # noqa: PLC0415
+            trim_caches.enforce_total_cap(env, extra_objs=[args.cache_dir] if getattr(args, "cache_dir", None) else [],
+                                          repo=repo_root)
 
 
 def _run(args, extra: list[str], runner: Runner, env: Mapping[str, str], repo: Path) -> int:

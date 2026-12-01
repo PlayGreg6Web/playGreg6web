@@ -13,6 +13,7 @@ sys.path.insert(0, str(REPO_ROOT / "tools"))
 import trim_caches as tc  # noqa: E402
 
 H = 3600.0
+CAP_ENV = tc.CAP_ENV
 
 
 def age(path: Path, hours: float) -> None:
@@ -102,6 +103,57 @@ class TrimTest(unittest.TestCase):
             self.assertLess(len(list(obj.iterdir())), 3)
             env["PLAYGTA6_MIN_FREE_GB"] = "0"
             self.assertEqual(tc.auto_trim_if_low(env, obj, free_fn=lambda p: 0, **kw), 0)
+
+    def test_total_cap_trims_lru_across_caches_and_protects_recent_entries(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            croot = base / "cache"
+            env = {"PLAYGTA6_CACHE_ROOT": str(croot), "LOCALAPPDATA": str(base / "none"),
+                   CAP_ENV: str(550 / tc.GB)}
+            obj = croot / "objcache"
+            wasm = croot / "wasm_obj_cache"
+            old_obj = [mkfile(obj / f"{i}.obj", 100, 100 - i) for i in range(3)]  # 100 h, 99 h, 98 h
+            wasm_old = mkfile(wasm / "old.o", 100, 99.5)
+            wasm_new = mkfile(wasm / "new.o", 100, 0.5)  # newest of its cache and inside the 1 h grace
+            obj_new = mkfile(obj / "fresh.obj", 100, 0.2)
+            logs = []
+            kw = dict(say=logs.append, repo=base / "repo", scan_dirs=[])
+            freed = tc.enforce_total_cap(env, **kw)  # 600 B > 550 B: the single oldest entry goes
+            self.assertEqual(freed, 100)
+            self.assertFalse(old_obj[0].exists())
+            self.assertTrue(all(f.exists() for f in old_obj[1:] + [wasm_old, wasm_new, obj_new]))
+            self.assertIn("cache cap", logs[0])
+            env[CAP_ENV] = "1e-9"  # ~1 B: everything older than 1 h goes, recent entries and each cache's newest stay
+            tc.enforce_total_cap(env, **kw)
+            self.assertFalse(any(f.exists() for f in old_obj[1:] + [wasm_old]))
+            self.assertTrue(wasm_new.exists() and obj_new.exists())
+
+    def test_total_cap_default_off_switch_and_vanishing_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            croot = base / "cache"
+            env = {"PLAYGTA6_CACHE_ROOT": str(croot), "LOCALAPPDATA": str(base / "none")}
+            self.assertEqual(tc.total_cap_bytes(env), 40 * tc.GB)
+            files = [mkfile(croot / "objcache" / f"{i}.obj", 100, 50 - i) for i in range(4)]
+            kw = dict(say=lambda m: None, repo=base / "repo", scan_dirs=[])
+            self.assertEqual(tc.enforce_total_cap(env, **kw), 0)  # well under 40 GB
+            env[CAP_ENV] = "0"  # disabled
+            self.assertEqual(tc.enforce_total_cap(env, **kw), 0)
+            env[CAP_ENV] = str(150 / tc.GB)
+            real_unlink = Path.unlink
+
+            def flaky(self, *a, **k):  # a concurrent build removed the file first
+                if self.name == "0.obj":
+                    real_unlink(self)
+                    raise FileNotFoundError(self)
+                return real_unlink(self, *a, **k)
+
+            Path.unlink = flaky
+            try:
+                tc.enforce_total_cap(env, **kw)  # must not raise
+            finally:
+                Path.unlink = real_unlink
+            self.assertEqual([f.exists() for f in files], [False, False, False, True])  # the newest stays
 
 
 if __name__ == "__main__":

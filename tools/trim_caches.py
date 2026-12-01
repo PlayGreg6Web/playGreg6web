@@ -17,12 +17,15 @@ Caches (kind: root, entry, default budget):
   targets  <obj>-targets (indirect-target records, #1654)                             key dir    1 GB
   wasm     work/(browser-boot/)wasm_obj_cache of the repo, prebuilt-web builds        file      20 GB
   dawn     %LOCALAPPDATA%/playgta6/dawn-cache (#1750)                                 file       2 GB
+  dawnbuild <cache root>/dawn, PLAYGTA6_DAWN_CACHE_DIR (patched Dawn builds)          key dir    - (total cap only)
 
 Usage:
     python tools/trim_caches.py [--apply] [--budget kind=GB ...] [--grace-h H] [--root DIR ...] [--json]
 
 The builders call `auto_trim_if_low()` when the free disk space drops under `PLAYGTA6_MIN_FREE_GB`
-(default 20; 0 disables).
+(default 20; 0 disables), and `enforce_total_cap()` at the end of each run: when all the caches together
+exceed `PLAYGTA6_CACHE_MAX_GB` (default 40; 0 disables) the least recently used entries of any cache go first,
+but only entries unused for more than 1 h, so concurrent builds keep what they are using.
 """
 
 from __future__ import annotations
@@ -48,6 +51,9 @@ GRACE_S = 6 * 3600.0
 LOCK_FRESH_S = 24 * 3600.0
 MIN_FREE_ENV = "PLAYGTA6_MIN_FREE_GB"
 DEFAULT_MIN_FREE_GB = 20.0
+CAP_ENV = "PLAYGTA6_CACHE_MAX_GB"
+DEFAULT_CAP_GB = 40.0
+CAP_GRACE_S = 3600.0
 OBJ_SUFFIXES = (".obj", ".o")
 LOCK_NAMES = frozenset({".build.lock"})
 _REPARSE_FLAG = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
@@ -144,6 +150,8 @@ def discover(env: Mapping[str, str], repo: Path = REPO_ROOT, extra_objs: Sequenc
                                       else Path.home() / ".cache")
     app = data_root.data_root(env) or base / "playgta6"  # PLAYGTA6_DATA_ROOT replaces <base>/playgta6
     roots.append(CacheRoot("dawn", app / "dawn-cache"))
+    roots.append(CacheRoot("dawnbuild", Path(env["PLAYGTA6_DAWN_CACHE_DIR"]).expanduser()
+                           if env.get("PLAYGTA6_DAWN_CACHE_DIR") else cache_root.cache_root(env) / "dawn"))
     pw = app / "prebuilt-web"
     try:
         with os.scandir(pw) as it:
@@ -229,7 +237,7 @@ def scan(root: CacheRoot) -> list:
     """The trimmable entries of a root, in no particular order."""
     entries = []
     now = time.time()
-    if root.kind in ("lift", "recomp", "targets"):
+    if root.kind in ("lift", "recomp", "targets", "dawnbuild"):
         try:
             with os.scandir(root.path) as it:
                 for c in it:
@@ -458,6 +466,62 @@ def auto_trim_if_low(env: Mapping[str, str], probe: Path, say: Callable[[str], N
         freed += sum(r.freed for r in run(roots, budgets, True, scale=0.5))
     say(f"disk low: {free / GB:.1f} GB free < {limit / GB:.0f} GB ({MIN_FREE_ENV}); trimmed the build caches "
         f"to their budgets, freed {_size(freed)} (python tools/trim_caches.py to inspect)")
+    return freed
+
+
+# ----------------------------------------------------------------------------------------------
+# Builders: one size cap over all the caches together
+# ----------------------------------------------------------------------------------------------
+
+def total_cap_bytes(env: Mapping[str, str]) -> int:
+    """`PLAYGTA6_CACHE_MAX_GB` in bytes (default 40; 0 or a negative value disables the cap)."""
+    try:
+        return int(float(env.get(CAP_ENV) or DEFAULT_CAP_GB) * GB)
+    except ValueError:
+        return int(DEFAULT_CAP_GB * GB)
+
+
+def enforce_total_cap(env: Mapping[str, str], say: Callable[[str], None] | None = None,
+                      extra_objs: Sequence[Path] = (), repo: Path = REPO_ROOT,
+                      scan_dirs: Sequence[Path] | None = None, grace_s: float = CAP_GRACE_S,
+                      now: float | None = None) -> int:
+    """When all the known caches together exceed `PLAYGTA6_CACHE_MAX_GB` (default 40), removes the least
+    recently used entries, across every cache, until the total fits. Only entries unused for more than
+    `grace_s` (1 h) go, never locks/temporaries and never the newest entry of a cache, so a concurrent
+    build keeps what it uses; a file that vanishes or is held open is skipped. Logs one line when
+    something was removed. Returns bytes freed."""
+    cap = total_cap_bytes(env)
+    if cap <= 0:
+        return 0
+    say = say or (lambda m: print(m, file=sys.stderr, flush=True))
+    now = time.time() if now is None else now
+    scanned = []
+    total = 0
+    for root in discover(env, repo, extra_objs, scan_dirs):
+        entries = scan(root)
+        total += sum(e.size for e in entries)
+        live = [e for e in entries if not e.locked]
+        newest = max(live, key=lambda e: e.used) if live else None
+        scanned.append((root, entries, newest))
+    if total <= cap:
+        return 0
+    cands = sorted(((e.used, i, e) for i, (_, entries, newest) in enumerate(scanned) for e in entries
+                    if e is not newest and not e.locked and now - e.used >= grace_s), key=lambda t: t[:2])
+    victims = [[] for _ in scanned]
+    left = total
+    for _, i, e in cands:
+        if left <= cap:
+            break
+        victims[i].append(e)
+        left -= e.size
+    freed = 0
+    for (root, entries, _), vs in zip(scanned, victims):
+        if vs:
+            freed += apply_plan(Report(root, 0, len(entries), sum(e.size for e in entries), vs))
+    say(f"cache cap: {_size(total)} in the build caches > {cap / GB:g} GB ({CAP_ENV}); removed the least "
+        f"recently used entries, freed {_size(freed)}"
+        + (f" ({_size(left)} would remain; the rest was used within {grace_s / 3600:g} h)" if left > cap else "")
+        + " (python tools/trim_caches.py to inspect)")
     return freed
 
 

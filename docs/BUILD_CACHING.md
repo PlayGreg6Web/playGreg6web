@@ -120,6 +120,12 @@ the known cache roots, and keeps the newest entry of each cache, anything used i
 fresh lock or temporary. The builders call it on their own (log line `disk low: ...`) when free disk is below
 `PLAYGTA6_MIN_FREE_GB` (default 20, 0 disables).
 
+At the end of every run the builders also enforce one cap over all the caches together, `PLAYGTA6_CACHE_MAX_GB`
+(default 40, 0 disables; log line `cache cap: ...`): the least recently used entries of any cache go first until the total
+fits, but never an entry used in the last hour, a lock/temporary or the newest entry of a cache, so builds running
+at the same time keep what they use (a file that vanishes meanwhile is skipped). If everything left is that recent
+the total stays over the cap until a later run.
+
 ## Discovery cache (`build-program --discovery-cache <dir>|off`)
 
 `recomp/src/pipeline/discovery_cache.rs` stores the whole discovery stage of a module (the

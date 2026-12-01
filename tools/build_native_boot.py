@@ -1229,6 +1229,10 @@ def main(argv: Sequence[str] | None = None, runner: CommandRunner = run_command)
     except NativeBootError as err:
         say(f"error: {err}")
         return 2
+    finally:
+        if runner is run_command:  # not in the unit tests, which pass a fake runner
+            import trim_caches  # noqa: PLC0415
+            trim_caches.enforce_total_cap(os.environ, say)
 
 
 if __name__ == "__main__":

@@ -7675,6 +7675,10 @@ def main(
     except RunnerError as exc:
         print(f"error: {sanitize_text(str(exc))}", file=sys.stderr)
         return 2
+    finally:
+        if env_map is os.environ and runner is run_command:  # PLAYGTA6_CACHE_MAX_GB: cap all the caches together
+            import trim_caches  # noqa: PLC0415
+            trim_caches.enforce_total_cap(env_map, repo=repo_root)
 
 
 def _run(
