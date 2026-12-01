@@ -31,6 +31,18 @@ void check_impl(bool cond, const char* expr, int line) {
 }
 #define CHECK(expr) check_impl(static_cast<bool>(expr), #expr, __LINE__)
 
+// Waits for a condition the host thread drives (not a fixed sleep, so slow or loaded CI machines only
+// make the test slower, never flaky). The bound is generous; hitting it means the condition truly never held.
+template <class Pred>
+bool wait_for_condition(Pred pred, std::chrono::milliseconds bound = std::chrono::seconds(20)) {
+    const auto deadline = std::chrono::steady_clock::now() + bound;
+    while (!pred()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
 using namespace playgta6::gpu;
 
 struct E {
@@ -603,8 +615,16 @@ void test_host_stop_mid_queue_leaves_queued() {
     CHECK(pipeline_prewarm().diagnostics().retired_queued == 1);
 
     // Stop while task 1 is active, then unblock task 1 so the worker exits cleanly.
-    std::thread stopper([] { prewarm_host_stop(); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    // The stop request itself is not observable from outside, so wait until the stopper thread is actually
+    // running (a loaded machine can take far longer than a fixed sleep to schedule it), then give it a margin
+    // to set the stop flag before task 1 is released; otherwise the worker would go on and build task 2+.
+    std::atomic<bool> stopper_running{false};
+    std::thread stopper([&] {
+        stopper_running = true;
+        prewarm_host_stop();
+    });
+    CHECK(wait_for_condition([&] { return stopper_running.load(); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     {
         std::lock_guard<std::mutex> lk(m);
         allow_finish = true;
@@ -644,8 +664,7 @@ void test_host_may_build_gate() {
         return open.load();
     };
     prewarm_host_start(b);
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));
-    CHECK(asked.load() > 1);
+    CHECK(wait_for_condition([&] { return asked.load() > 1; }));  // the gate is polled repeatedly while closed
     CHECK(built.load() == 0);
     PrewarmProgress p = pipeline_prewarm().progress();
     CHECK(p.queued == 3 && p.in_flight == 0);
@@ -660,8 +679,9 @@ void test_host_may_build_gate() {
     CHECK(pipeline_prewarm().load_warm_list(bytes.data(), bytes.size(), nullptr));
     built = 0;
     open = false;
+    const int asked_before = asked.load();
     prewarm_host_start(b);
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(wait_for_condition([&] { return asked.load() > asked_before; }));  // the thread is up and gated
     prewarm_host_stop();
     CHECK(built.load() == 0);
     CHECK(pipeline_prewarm().progress().queued == 3);
@@ -836,10 +856,15 @@ void test_host_busy_build_rate_limit() {
         return true;
     };
     b.may_build = [] { return false; };  // the pump never idles
-    b.may_build_busy = [&] { return compile_idle.load(); };
+    std::atomic<int> busy_asked{0};
+    b.may_build_busy = [&] {
+        ++busy_asked;
+        return compile_idle.load();
+    };
     b.busy_interval_ms = 40;
     prewarm_host_start(b);
-    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    // The busy gate has been consulted (once the interval elapsed) and said no.
+    CHECK(wait_for_condition([&] { return busy_asked.load() > 1; }));
     {
         std::lock_guard<std::mutex> lock(mu);
         CHECK(at.empty());  // compile workers busy: nothing is built
@@ -858,8 +883,13 @@ void test_host_busy_build_rate_limit() {
     // Without may_build_busy a busy pump never gets a build (the old behaviour).
     CHECK(pipeline_prewarm().load_warm_list(bytes.data(), bytes.size(), nullptr));
     b.may_build_busy = nullptr;
+    std::atomic<int> idle_asked{0};
+    b.may_build = [&] {
+        ++idle_asked;
+        return false;
+    };
     prewarm_host_start(b);
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    CHECK(wait_for_condition([&] { return idle_asked.load() > 1; }));
     prewarm_host_stop();
     CHECK(pipeline_prewarm().progress().queued == 4);
     pipeline_prewarm().reset();
