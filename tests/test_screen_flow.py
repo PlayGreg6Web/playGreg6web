@@ -163,11 +163,35 @@ class StepReportTests(unittest.TestCase):
 
     def test_first_a_waits_for_the_start_screen_not_a_fixed_time(self):
         lines = [l for l in self.SCRIPT.splitlines() if l and not l.startswith("#")]
-        # No absolute-time press: the first A goes out when the start screen (14 draws) has held 1 s, at the
+        # No absolute-time press: the first A goes out when the start screen (12+ draws) has held 100 ms, at the
         # latest after 20 s (the old fixed time, if the screen is never seen); the repeat's A follows at once.
-        self.assertEqual(lines[:3], ["wait draws_per_frame==14 for 1s timeout 20s", "0 A 100",
+        self.assertEqual(lines[:3], ["wait draws_per_frame>=12 for 100ms timeout 20s", "0 A 100",
                                      "repeat every 2500ms until draws_per_frame>=38 for 2s timeout 180s"])
         self.assertNotIn("20000 A 100", lines)
+
+    def test_start_screen_condition_matches_the_flickering_screen(self):
+        # Per-present draw counts of the real start screen (12-16 with 26-27 spikes and 1-draw blips; no exact count
+        # held 1 s in 4/4 recent runs) against the screens before it (0-2 draws, a 9 once).
+        def met_at(samples, floor, hold_ms):
+            since = None
+            for t, d in samples:
+                if d >= floor:
+                    since = t if since is None else since
+                    if t - since >= hold_ms:
+                        return t
+                else:
+                    since = None
+            return None
+        before = [(t, d) for t, d in zip(range(4000, 12000, 17), [1, 2, 0, 1] * 500)] + [(9000, 9)]
+        before.sort()
+        flicker = [14, 15, 13, 14, 26, 12, 1, 14, 16, 27, 14, 14, 15, 1, 13, 14, 12, 14, 15, 14]
+        screen = [(12000 + 17 * i, d) for i, d in enumerate(flicker * 4)]
+        floor = rnb.START_SCREEN_MIN_DRAWS
+        self.assertEqual(rnb.START_SCREEN, f"draws_per_frame>={floor}")
+        self.assertIsNone(met_at(before, floor, 100))  # nothing before the start screen counts as it
+        self.assertIsNotNone(met_at(before + screen, floor, 100))
+        self.assertLessEqual(met_at(before + screen, floor, 100), 12_000 + 17 * 20)  # within the first 20 frames
+        self.assertEqual(sum(1 for d in flicker if d >= floor), 18)  # only the 1-draw blips drop out
 
     def test_current_flow_script_has_no_exact_count_gate(self):
         waits = [l for l in self.SCRIPT.splitlines() if l.startswith(("wait", "repeat"))]
@@ -175,7 +199,7 @@ class StepReportTests(unittest.TestCase):
         self.assertFalse([l for l in waits if "==37" in l or "==33" in l])
 
     def test_timeout_names_the_step(self):
-        log = ("[input] 8000 ms: wait draws_per_frame==14 met (presents 300, draws_per_frame 14)\n"
+        log = ("[input] 8000 ms: wait draws_per_frame>=12 met (presents 300, draws_per_frame 14)\n"
                "[input] 8000 ms: press 0x100 100\n"
                "[input] 200020 ms: repeat (73 round(s)) draws_per_frame>=38 timed out (presents 5000, "
                "draws_per_frame 9)\n"
@@ -186,12 +210,12 @@ class StepReportTests(unittest.TestCase):
         self.assertIn("draws 9 = ui", lines[0])
         self.assertIn("step 3/4 'scene-settle' TIMED OUT", lines[1])
         # The start screen never seen: the wait times out (the 20 s fallback) and is named.
-        miss = sf.timeout_lines("[input] 20000 ms: wait draws_per_frame==14 timed out (presents 900, "
+        miss = sf.timeout_lines("[input] 20000 ms: wait draws_per_frame>=12 timed out (presents 900, "
                                 "draws_per_frame 9)\n", self.SCRIPT)
         self.assertIn("step 1/4 'start-screen' TIMED OUT at 20.0 s", miss[0])
 
     def test_met_steps_are_silent_and_unfinished_step_is_named(self):
-        log = ("[input] 8000 ms: wait draws_per_frame==14 met (presents 300, draws_per_frame 14)\n"
+        log = ("[input] 8000 ms: wait draws_per_frame>=12 met (presents 300, draws_per_frame 14)\n"
                "[input] 8000 ms: press 0x100 100\n"
                "[input] 70000 ms: repeat (20 round(s)) draws_per_frame>=38 met (presents 3000, "
                "draws_per_frame 120)\n")
@@ -201,7 +225,7 @@ class StepReportTests(unittest.TestCase):
         self.assertIn("95.0 s on ui (9 draws)", lines[0])
 
     def test_expected_runout_step_is_not_reported(self):
-        log = ("[input] 8000 ms: wait draws_per_frame==14 met (presents 300, draws_per_frame 14)\n"
+        log = ("[input] 8000 ms: wait draws_per_frame>=12 met (presents 300, draws_per_frame 14)\n"
                "[input] 70000 ms: repeat (20 round(s)) draws_per_frame>=38 met (presents 3000, draws_per_frame 120)\n"
                "[input] 75000 ms: wait draws_per_frame>=38 met (presents 3100, draws_per_frame 120)\n"
                "[input] 875000 ms: repeat (66 round(s)) presents>=999999999 timed out (presents 9, "

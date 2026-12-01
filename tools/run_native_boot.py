@@ -668,26 +668,30 @@ def _viewer_round() -> list[tuple[int, str, int]]:
 SCENE_DRAWS = 38
 
 
-# The start screen (the intro-video range, 13-15 draws; 14 in every report) is up and steady from ~5-9 s on, and
-# the ~15 s intro that no press can skip starts with the first A it accepts (#663). The first A therefore waits
-# for that screen, not for a fixed 20 s; with the screen never seen the wait times out at the old 20 s.
-START_SCREEN = "draws_per_frame==14"
+# The start screen is up from ~5-12 s on (the intro-video range, 12-15 draws; the count flickers: 12-16, with 26-27
+# spikes and the odd 1-draw frame, so an exact count held for 1 s never matched, 4/4 runs timed out at 20.0 s, #663).
+# Every screen before it draws at most ~9 (loading artwork 0-2, startup 0-2), so "at least START_SCREEN_MIN_DRAWS for
+# 100 ms" is the screen being up. The ~15 s intro that no press can skip starts with the first A it accepts (#663): the
+# first A waits for that screen, not for a fixed 20 s; with the screen never seen the wait times out at the old 20 s.
+START_SCREEN_MIN_DRAWS = 12
+START_SCREEN_HOLD = "100ms"
+START_SCREEN = f"draws_per_frame>={START_SCREEN_MIN_DRAWS}"
 START_SCREEN_TIMEOUT_S = 20
 
 
 def menu_to_ingame_script_text(duration_ms: int, preset: str = "menu-to-ingame") -> str:
-    """The menu-to-ingame preset (current flow): A as soon as the start screen is steady (START_SCREEN held 1 s,
+    """The menu-to-ingame preset (current flow): A as soon as the start screen is up (START_SCREEN held 100 ms,
     20 s at most), then A every 2.5 s only until the 3D scene holds
     (draws/frame >= SCENE_DRAWS for 2 s; the intro videos, loading artwork and UI screens before it need no exact
     count), a settle wait, then the movement round every 12 s until the time limit. Every wait / repeat step is
     named (`# step`), so the digest says which one missed. The fresh-setup flow with its LEGAL NOTICES screens
     is menu-to-ingame-setup (picked automatically by --fresh-setup). The world-direct preset is this same minimal
     script: on a save copied from a template (--save-template) the setup screens never appear."""
-    lines = [f"# {preset} (tools/run_native_boot.py, current flow): A once the start screen is steady "
+    lines = [f"# {preset} (tools/run_native_boot.py, current flow): A once the start screen is up "
              f"({START_SCREEN}, at most {START_SCREEN_TIMEOUT_S} s) until the scene (draws/frame >= "
              f"{SCENE_DRAWS}), then the movement round every 12 s",
              "# step start-screen",
-             f"wait {START_SCREEN} for 1s timeout {START_SCREEN_TIMEOUT_S}s",
+             f"wait {START_SCREEN} for {START_SCREEN_HOLD} timeout {START_SCREEN_TIMEOUT_S}s",
              "0 A 100",
              "# step intro-to-scene",
              f"repeat every 2500ms until draws_per_frame>={SCENE_DRAWS} for 2s timeout 180s", "  0 A 100", "end",
