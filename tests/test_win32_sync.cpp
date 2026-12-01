@@ -1101,6 +1101,55 @@ void test_thread_pool() {
         shutdown_thread_pool();
         CHECK(probe.count.load() == 20);
     }
+
+    // 100+ concurrent work + simple callbacks strictly reuse at most 2 bounded workers,
+    // and CREATE_SUSPENDED threads defer host OS thread spawning until ResumeThread.
+    {
+        shutdown_thread_pool();
+        CHECK(set_thread_pool_max_threads(2));
+
+        // 19 never-resumed suspended threads closed cleanly + 1 resumed and verified.
+        ThreadProbe resumed_probe;
+        Handle to_resume = kNullHandle;
+        for (int i = 0; i < 20; ++i) {
+            const Handle th = CreateThread(nullptr, 0, probe_routine, &resumed_probe, CREATE_SUSPENDED, nullptr);
+            CHECK(valid(th));
+            if (i == 19) {
+                to_resume = th;
+            } else {
+                CHECK(CloseHandle(th));
+            }
+        }
+        CHECK(resumed_probe.ran.load() == 0);
+        CHECK(ResumeThread(to_resume) == 1u);
+        CHECK(WaitForSingleObject(to_resume, kLongWait) == WAIT_OBJECT_0);
+        CHECK(resumed_probe.ran.load() == 1);
+        CHECK(CloseHandle(to_resume));
+
+        // 120 work items + 120 simple callbacks on a 2-worker pool.
+        constexpr int kBurst = 120;
+        PoolProbe work_probe;
+        Pg6TpWork* work = CreateThreadpoolWork(counting_work, &work_probe, nullptr);
+        CHECK(work != nullptr);
+        work_probe.expected_work = work;
+        PoolProbe simple_probe;
+        simple_probe.done = CreateSemaphoreA(nullptr, 0, kBurst, nullptr);
+        for (int i = 0; i < kBurst; ++i) {
+            CHECK(SubmitThreadpoolWork(work));
+            CHECK(TrySubmitThreadpoolCallback(simple_callback, &simple_probe, nullptr));
+        }
+        WaitForThreadpoolWorkCallbacks(work, false);
+        for (int i = 0; i < kBurst; ++i) {
+            CHECK(WaitForSingleObject(simple_probe.done, kLongWait) == WAIT_OBJECT_0);
+        }
+        CHECK(work_probe.count.load() == kBurst);
+        CHECK(simple_probe.count.load() == kBurst);
+        CHECK(!work_probe.thread_ids.empty() && work_probe.thread_ids.size() <= 2);
+        CloseThreadpoolWork(work);
+        CHECK(CloseHandle(simple_probe.done));
+        shutdown_thread_pool();
+        CHECK(set_thread_pool_max_threads(kDefaultThreadPoolThreads));
+    }
 }
 
 // ---------------------------------------------------------------------------

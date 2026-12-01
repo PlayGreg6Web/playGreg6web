@@ -24,6 +24,7 @@
 #include "os/guest_heap.h"
 #include "os/guest_window.h"
 #include "os/httpfs_mailbox.h"
+#include "os/thread_name.h"
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
 #include "os/win32_loader.h"
@@ -2876,12 +2877,65 @@ void sample_game_input_presses_locked(GameInputGlobalState& gi) {
     gi.latch_last_buttons = snap.buttons;
 }
 
-std::atomic<bool>& game_input_sampler_enabled() {
-    static std::atomic<bool> enabled{false};
-    return enabled;
-}
-
 constexpr auto kGameInputSamplePeriod = std::chrono::milliseconds(4);
+
+// Managed joinable press-sampler thread: starts lazily when enabled and stops/joins cleanly when
+// disabled or on teardown (instead of leaking a permanent detached polling thread).
+class GameInputSampler {
+public:
+    static GameInputSampler& instance() {
+        static GameInputSampler sampler;
+        return sampler;
+    }
+
+    ~GameInputSampler() { set_enabled(false); }
+
+    void set_enabled(bool enabled) {
+        std::thread old;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (enabled) {
+                if (running_) {
+                    return;
+                }
+                running_ = true;
+                thread_ = std::thread([this] { run(); });
+                return;
+            }
+            if (!running_) {
+                return;
+            }
+            running_ = false;
+            old = std::move(thread_);
+            cv_.notify_all();
+        }
+        if (old.joinable()) {
+            old.join();
+        }
+    }
+
+private:
+    GameInputSampler() = default;
+
+    void run() {
+        playgta6::os::name_this_thread(L"pg6-gameinput");
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (running_) {
+            lock.unlock();
+            sample_game_input_presses();
+            lock.lock();
+            if (!running_) {
+                break;
+            }
+            cv_.wait_for(lock, kGameInputSamplePeriod, [this] { return !running_; });
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::thread thread_;
+    bool running_ = false;
+};
 
 uint32_t map_sab_buttons_to_gamepad(uint32_t raw_buttons) {
     uint32_t out = gamepad_button::kNone;
@@ -3740,21 +3794,7 @@ void sample_game_input_presses() {
 }
 
 void set_game_input_press_sampler(bool enabled) {
-    game_input_sampler_enabled().store(enabled, std::memory_order_release);
-    if (!enabled) {
-        return;
-    }
-    static std::once_flag started;
-    std::call_once(started, [] {
-        std::thread([] {
-            for (;;) {
-                if (game_input_sampler_enabled().load(std::memory_order_acquire)) {
-                    sample_game_input_presses();
-                }
-                std::this_thread::sleep_for(kGameInputSamplePeriod);
-            }
-        }).detach();
-    });
+    GameInputSampler::instance().set_enabled(enabled);
 }
 
 playgta6::InputState* get_game_input_state() {

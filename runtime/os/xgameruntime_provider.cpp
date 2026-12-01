@@ -26,6 +26,7 @@
 #include "guest/guest_callbacks.h"
 #include "guest/guest_runtime.h"
 #include "os/os_shim.h"
+#include "os/threading.h"
 #include "os/win32_compat.h"
 #include "os/win32_kernel.h"
 #include "os/win32_loader.h"
@@ -617,129 +618,66 @@ std::string guest_string(uint64_t va, size_t max) {
 // Delayed task queue callbacks
 // ---------------------------------------------------------------------------
 
-// XTaskQueueSubmitDelayedCallback: the O5 queue has no timers, so delayed submissions wait on
-// one scheduler thread and are submitted when due (a zero delay submits immediately).
-class DelayScheduler {
-public:
-    struct Item {
-        std::chrono::steady_clock::time_point due;
-        Pg6XTaskQueueHandle queue;
-        uint32_t port;
-        cbk::HostCallback<Pg6XTaskQueueCallback> callback;
-    };
+// XTaskQueueSubmitDelayedCallback: routes delayed submissions onto the process-wide shared lazy
+// DelayTimer thread (shared with XAsyncSchedule) so delayed callbacks never spawn extra threads.
+constexpr uint64_t kXGameRuntimeDelayGroup = 0x58475254444C0002ULL;
 
-    void schedule(Item item) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!thread_.joinable()) {
-            thread_ = std::thread([this] { run(); });
-        }
-        pg6_gdk_xtask_queue_duplicate_handle(item.queue, &item.queue);  // keep the queue alive
-        const bool wake = items_.empty() || item.due < items_.begin()->first;
-        items_.emplace(item.due, item);
-        if (wake) {
-            cv_.notify_one();
+struct DelayedQueueItem {
+    Pg6XTaskQueueHandle queue = nullptr;
+    uint32_t port = 0;
+    cbk::HostCallback<Pg6XTaskQueueCallback> callback{};
+    bool consumed = false;
+
+    ~DelayedQueueItem() {
+        if (!consumed) {
+            cbk::destroy_trampoline(callback.trampoline);
+            if (queue != nullptr) {
+                pg6_gdk_xtask_queue_close_handle(queue);
+            }
         }
     }
-
-    void cancel_queue(Pg6XTaskQueueHandle target) {
-        if (target == nullptr) {
-            return;
-        }
-        std::vector<Item> canceled;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            for (auto it = items_.begin(); it != items_.end();) {
-                if (it->second.queue == target) {
-                    canceled.push_back(it->second);
-                    it = items_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-            if (!canceled.empty()) {
-                cv_.notify_all();
-            }
-        }
-        for (Item& item : canceled) {
-            if (item.callback.function != nullptr) {
-                item.callback.function(item.callback.context, true);
-            } else {
-                cbk::destroy_trampoline(item.callback.trampoline);
-            }
-            pg6_gdk_xtask_queue_close_handle(item.queue);
-        }
-    }
-
-    void reset() {
-        std::vector<Item> dropped;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            for (auto& [due, item] : items_) {
-                (void)due;
-                dropped.push_back(item);
-            }
-            items_.clear();
-            cv_.notify_all();
-        }
-        for (Item& item : dropped) {
-            cbk::destroy_trampoline(item.callback.trampoline);
-            pg6_gdk_xtask_queue_close_handle(item.queue);
-        }
-    }
-
-    ~DelayScheduler() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stop_ = true;
-            cv_.notify_all();
-        }
-        if (thread_.joinable()) {
-            thread_.join();
-        }
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (auto& [due, item] : items_) {
-            (void)due;
-            cbk::destroy_trampoline(item.callback.trampoline);
-            pg6_gdk_xtask_queue_close_handle(item.queue);
-        }
-        items_.clear();
-    }
-
-private:
-    void run() {
-        std::unique_lock<std::mutex> lock(mutex_);
-        while (!stop_) {
-            if (items_.empty()) {
-                cv_.wait(lock);
-                continue;
-            }
-            auto it = items_.begin();
-            if (std::chrono::steady_clock::now() < it->first) {
-                cv_.wait_until(lock, it->first);
-                continue;
-            }
-            Item item = it->second;
-            items_.erase(it);
-            lock.unlock();
-            if (pg6_gdk_xtask_queue_submit_callback(item.queue, item.port, item.callback.context,
-                                                    item.callback.function) < 0) {
-                cbk::destroy_trampoline(item.callback.trampoline);
-            }
-            pg6_gdk_xtask_queue_close_handle(item.queue);
-            lock.lock();
-        }
-    }
-
-    std::mutex mutex_;
-    std::condition_variable cv_;
-    std::multimap<std::chrono::steady_clock::time_point, Item> items_;
-    std::thread thread_;
-    bool stop_ = false;
 };
 
-DelayScheduler& delay_scheduler() {
-    static DelayScheduler instance;
-    return instance;
+void schedule_delayed_queue_callback(Pg6XTaskQueueHandle queue,
+                                     uint32_t port,
+                                     uint32_t delay_ms,
+                                     cbk::HostCallback<Pg6XTaskQueueCallback> callback) {
+    auto item = std::make_shared<DelayedQueueItem>();
+    pg6_gdk_xtask_queue_duplicate_handle(queue, &item->queue);  // keep the queue alive
+    item->port = port;
+    item->callback = callback;
+    const uint64_t item_tag = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(queue));
+    playgta6::os::DelayTimer::instance().schedule(
+        kXGameRuntimeDelayGroup, item_tag, delay_ms, [item](bool canceled) {
+            item->consumed = true;
+            if (canceled) {
+                if (item->callback.function != nullptr) {
+                    item->callback.function(item->callback.context, true);
+                } else {
+                    cbk::destroy_trampoline(item->callback.trampoline);
+                }
+            } else if (pg6_gdk_xtask_queue_submit_callback(item->queue, item->port,
+                                                           item->callback.context,
+                                                           item->callback.function) < 0) {
+                cbk::destroy_trampoline(item->callback.trampoline);
+            }
+            pg6_gdk_xtask_queue_close_handle(item->queue);
+            item->queue = nullptr;
+        });
+}
+
+void cancel_delayed_queue_callbacks(Pg6XTaskQueueHandle target) {
+    if (target == nullptr) {
+        return;
+    }
+    const uint64_t item_tag = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(target));
+    playgta6::os::DelayTimer::instance().cancel_matching(
+        kXGameRuntimeDelayGroup, item_tag, /*invoke_canceled=*/true);
+}
+
+void reset_delayed_queue_callbacks() {
+    playgta6::os::DelayTimer::instance().cancel_matching(
+        kXGameRuntimeDelayGroup, 0u, /*invoke_canceled=*/false);
 }
 
 // ---------------------------------------------------------------------------
@@ -840,8 +778,7 @@ public:
             }
             return hr;
         }
-        delay_scheduler().schedule(DelayScheduler::Item{
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms), host_queue, port, cb});
+        schedule_delayed_queue_callback(host_queue, port, delay_ms, cb);
         return S_OK_HR;
     }
 
@@ -871,7 +808,7 @@ public:
             return E_INVALIDARG_HR;
         }
         auto* host_queue = from_guest<Pg6XTaskQueue>(queue);
-        delay_scheduler().cancel_queue(host_queue);
+        cancel_delayed_queue_callbacks(host_queue);
         if (callback == 0) {
             return pg6_gdk_xtask_queue_terminate(host_queue, wait ? 1 : 0, nullptr, nullptr);
         }
@@ -3822,7 +3759,7 @@ ProviderHandleCounts provider_handle_counts() {
 }
 
 void reset_xgameruntime_provider() {
-    delay_scheduler().reset();
+    reset_delayed_queue_callbacks();
     ProviderState& st = state();
     std::lock_guard<std::mutex> lock(st.mutex);
     for (auto& object : st.singletons) {

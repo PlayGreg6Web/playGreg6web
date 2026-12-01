@@ -9,6 +9,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -333,6 +334,107 @@ void test_srw_lock() {
     CHECK(!invariant_broken.load());
     CHECK(shared_b == 2 * kWritesPerWriter);
     CHECK(shared_a == 4 * kWritesPerWriter);
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Bounded shared XTaskQueue pool & shared DelayTimer tests
+// ---------------------------------------------------------------------------
+
+void test_xtask_queue_bounded_shared_pool_and_delay_timer() {
+    using namespace playgta6::os;
+
+    // Creating many idle ThreadPool queues spawns 0 worker threads eagerly.
+    CHECK(XTaskQueue::shared_pool_worker_count() == 0);
+    std::vector<std::unique_ptr<XTaskQueue>> queues;
+    constexpr size_t kQueues = 16;
+    queues.reserve(kQueues);
+    for (size_t i = 0; i < kQueues; ++i) {
+        queues.push_back(std::make_unique<XTaskQueue>(
+            XTaskQueue::DispatchMode::ThreadPool,
+            XTaskQueue::DispatchMode::ThreadPool,
+            1u,
+            (i % 2) == 1,
+            (i % 3) == 1));
+    }
+    CHECK(XTaskQueue::shared_pool_worker_count() == 0);
+
+    // Submitting 160 concurrent work + completion items across all 16 queues reuses the single
+    // bounded shared pool (<= kMaxSharedPoolWorkers) and completes every callback cleanly.
+    std::mutex ids_mu;
+    std::set<std::thread::id> worker_ids;
+    std::atomic<int> completed{0};
+    constexpr int kPerQueue = 10;
+    for (size_t i = 0; i < kQueues; ++i) {
+        XTaskQueue& q = *queues[i];
+        for (int k = 0; k < kPerQueue; ++k) {
+            CHECK(q.submit_work([&]() {
+                {
+                    std::lock_guard<std::mutex> lock(ids_mu);
+                    worker_ids.insert(std::this_thread::get_id());
+                }
+                std::this_thread::yield();
+                completed.fetch_add(1, std::memory_order_relaxed);
+            }));
+            CHECK(q.submit_completion([&]() {
+                {
+                    std::lock_guard<std::mutex> lock(ids_mu);
+                    worker_ids.insert(std::this_thread::get_id());
+                }
+                completed.fetch_add(1, std::memory_order_relaxed);
+            }));
+        }
+    }
+    for (auto& q : queues) {
+        q->terminate(true, false);
+    }
+    queues.clear();
+
+    CHECK(completed.load() == static_cast<int>(kQueues) * kPerQueue * 2);
+    CHECK(!worker_ids.empty());
+    CHECK(worker_ids.size() <= XTaskQueue::kMaxSharedPoolWorkers);
+    CHECK(XTaskQueue::shared_pool_worker_count() <= XTaskQueue::kMaxSharedPoolWorkers);
+
+    // Shared DelayTimer: lazy start (0 threads before first schedule), single thread for all
+    // delayed callbacks, tag-based cancellation, and clean shutdown.
+    CHECK(!DelayTimer::instance().thread_running());
+    std::mutex timer_ids_mu;
+    std::set<std::thread::id> timer_ids;
+    std::atomic<int> fired{0};
+    std::atomic<int> canceled{0};
+    constexpr uint64_t kGroupFire = 0xAA01ULL;
+    constexpr uint64_t kGroupCancel = 0xAA02ULL;
+    for (int i = 0; i < 10; ++i) {
+        DelayTimer::instance().schedule(kGroupFire, static_cast<uint64_t>(i + 1), 15, [&](bool is_canceled) {
+            if (is_canceled) {
+                canceled.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                {
+                    std::lock_guard<std::mutex> lock(timer_ids_mu);
+                    timer_ids.insert(std::this_thread::get_id());
+                }
+                fired.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+        DelayTimer::instance().schedule(kGroupCancel, static_cast<uint64_t>(i + 1), 60000, [&](bool is_canceled) {
+            if (is_canceled) {
+                canceled.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                fired.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    CHECK(DelayTimer::instance().thread_running());
+    DelayTimer::instance().cancel_matching(kGroupCancel, 0, /*invoke_canceled=*/true);
+    CHECK(canceled.load() == 10);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (fired.load(std::memory_order_acquire) < 10 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(fired.load() == 10);
+    CHECK(timer_ids.size() == 1);
+    DelayTimer::instance().shutdown(false);
+    CHECK(!DelayTimer::instance().thread_running());
 }
 
 // ---------------------------------------------------------------------------
@@ -838,6 +940,7 @@ int main() {
     test_virtual_memory_arena();
     test_tls_table();
     test_srw_lock();
+    test_xtask_queue_bounded_shared_pool_and_delay_timer();
     test_xtask_queue();
     test_game_input_reader();
     test_httpfs_mailbox();

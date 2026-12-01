@@ -5,10 +5,12 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "os/threading.h"
 #include "os/xasync_provider.h"
 #include "os/xgameruntime.h"
 
@@ -621,6 +623,85 @@ void test_zero_leak_reclamation_stress() {
     CHECK(xasync_task_count() == tasks_before);
 }
 
+// 100+ concurrent XAsync operations (including delayed schedules) across many ThreadPool
+// XTaskQueues reuse the bounded shared worker pool (<= kMaxSharedPoolWorkers) and shared timer.
+void test_bounded_pool_and_shared_delay_timer() {
+    const size_t tasks_before = xasync_task_count();
+    constexpr size_t kQueues = 8;
+    constexpr size_t kOps = 120;
+    std::vector<XTaskQueueHandle> queues;
+    queues.reserve(kQueues);
+    for (size_t i = 0; i < kQueues; ++i) {
+        queues.push_back(make_queue(i % 2 == 0 ? 1u : 2u, 1u));
+    }
+
+    struct Slot {
+        Script script;
+        Pg6XAsyncBlock block{};
+        bool delayed = false;
+    };
+    std::vector<std::unique_ptr<Slot>> slots;
+    slots.reserve(kOps);
+    for (size_t i = 0; i < kOps; ++i) {
+        auto s = std::make_unique<Slot>();
+        s->delayed = (i % 6 == 0);
+        s->block = make_block(queues[i % kQueues], &s->script);
+        slots.push_back(std::move(s));
+    }
+
+    auto delayed_provider = [](uint32_t op, const Pg6XAsyncProviderData* data) -> HResult {
+        auto* s = static_cast<Script*>(data->context);
+        if (op == static_cast<uint32_t>(XAsyncOp::Begin)) {
+            return pg6_gdk_xasync_schedule(data->async, 10);
+        }
+        if (op == static_cast<uint32_t>(XAsyncOp::DoWork)) {
+            s->work_thread = std::this_thread::get_id();
+            pg6_gdk_xasync_complete(data->async, S_OK_HR, sizeof(uint64_t));
+            return E_PENDING_HR;
+        }
+        if (op == static_cast<uint32_t>(XAsyncOp::GetResult)) {
+            std::memcpy(data->buffer, &s->payload, sizeof(uint64_t));
+            return S_OK_HR;
+        }
+        if (op == static_cast<uint32_t>(XAsyncOp::Cleanup)) {
+            s->cleanups.fetch_add(1);
+            return S_OK_HR;
+        }
+        return S_OK_HR;
+    };
+
+    for (auto& slot : slots) {
+        CHECK(pg6_gdk_xasync_begin(&slot->block, &slot->script, &kIdentity, nullptr,
+                                   slot->delayed ? +delayed_provider : &script_provider) == S_OK_HR);
+    }
+
+    std::set<std::thread::id> worker_threads;
+    for (auto& slot : slots) {
+        CHECK(pg6_gdk_xasync_get_status(&slot->block, 1) == S_OK_HR);
+        CHECK(slot->script.callbacks == 1);
+        worker_threads.insert(slot->script.work_thread);
+        worker_threads.insert(slot->script.callback_thread);
+        uint64_t out = 0;
+        CHECK(pg6_gdk_xasync_get_result(&slot->block, &kIdentity, sizeof(out), &out, nullptr) == S_OK_HR);
+        CHECK(out == slot->script.payload);
+        CHECK(wait_for([&] { return slot->script.cleanups.load() == 1; }));
+        xasync_forget(&slot->block);
+    }
+
+    CHECK(!worker_threads.empty());
+    CHECK(worker_threads.size() <= playgta6::os::XTaskQueue::kMaxSharedPoolWorkers);
+    CHECK(playgta6::os::XTaskQueue::shared_pool_worker_count() <=
+          playgta6::os::XTaskQueue::kMaxSharedPoolWorkers);
+
+    for (XTaskQueueHandle q : queues) {
+        CHECK(pg6_gdk_xtask_queue_terminate(q, 1, nullptr, nullptr) == S_OK_HR);
+        pg6_gdk_xtask_queue_close_handle(q);
+    }
+    playgta6::os::DelayTimer::instance().shutdown(false);
+    CHECK(!playgta6::os::DelayTimer::instance().thread_running());
+    CHECK(xasync_task_count() == tasks_before);
+}
+
 }  // namespace
 
 int main() {
@@ -637,6 +718,7 @@ int main() {
         {"ports_and_composite", test_ports_and_composite},
         {"stress", test_stress},
         {"zero_leak_reclamation_stress", test_zero_leak_reclamation_stress},
+        {"bounded_pool_and_shared_delay_timer", test_bounded_pool_and_shared_delay_timer},
     };
     for (const auto& t : tests) {
         std::fprintf(stderr, "test_xasync_provider: %s\n", t.name);

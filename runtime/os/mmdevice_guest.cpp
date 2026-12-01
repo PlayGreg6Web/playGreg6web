@@ -271,6 +271,17 @@ public:
     void add(const std::shared_ptr<StreamClock>& clock) {
         std::lock_guard<std::mutex> lock(mutex_);
         clocks_.push_back(clock);
+        // Defer starting the real-time pacer thread until a stream actually calls Start(), so
+        // initialized-but-unstarted audio clients consume 0 OS/pthread worker threads.
+        if (!manual_ && clock->started.load(std::memory_order_acquire) && !thread_.joinable()) {
+            stop_ = false;
+            thread_ = std::thread([this] { run(); });
+        }
+        cv_.notify_all();
+    }
+
+    void on_stream_started() {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (!manual_ && !thread_.joinable()) {
             stop_ = false;
             thread_ = std::thread([this] { run(); });
@@ -363,9 +374,18 @@ public:
                 stop_ = true;
                 cv_.notify_all();
                 old = std::move(thread_);
-            } else if (!manual && !clocks_.empty() && !thread_.joinable()) {
-                stop_ = false;
-                thread_ = std::thread([this] { run(); });
+            } else if (!manual && !thread_.joinable()) {
+                bool any_started = false;
+                for (const auto& w : clocks_) {
+                    if (auto c = w.lock(); c && c->started.load(std::memory_order_acquire)) {
+                        any_started = true;
+                        break;
+                    }
+                }
+                if (any_started) {
+                    stop_ = false;
+                    thread_ = std::thread([this] { run(); });
+                }
             }
         }
         if (old.joinable()) {
@@ -728,6 +748,7 @@ public:
             return kNotStopped;
         }
         clock_->started = true;
+        engine().on_stream_started();
         return kOk;
     }
     HResult Stop() {  // 11
@@ -1017,6 +1038,7 @@ public:
     }
     HResult Start() {  // 5
         clock_->started.store(true, std::memory_order_release);
+        engine().on_stream_started();
         return kOk;
     }
     HResult Stop() {  // 6

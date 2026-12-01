@@ -321,9 +321,11 @@ std::string dstorage_debug_state();
 using DStorageFenceSignalHook = bool (*)(uint64_t fence_va, uint64_t value);
 void set_dstorage_fence_signal_hook(DStorageFenceSignalHook hook);
 
-// Worker threads executing submitted requests (default 1, at most 16). Takes effect for workers
-// started afterwards (the pool starts on the first Submit; reset_xbox_scarlett_guest() stops it).
+// Worker threads executing submitted requests (default 1, at most 16 native / 4 Wasm64). Workers
+// are spawned lazily on demand up to the configured cap; reset_xbox_scarlett_guest() stops them.
 void set_dstorage_worker_threads(uint32_t count);
+// Current number of live DirectStorage worker threads (0 before first Submit or after reset).
+uint32_t dstorage_active_worker_count();
 // Coalescing of nearby reads of one file (defaults: gap 64 KiB, span 4 MiB; gap 0 still merges
 // exactly adjacent ranges, span 0 disables coalescing).
 void set_dstorage_coalescing(uint64_t max_gap, uint64_t max_span);

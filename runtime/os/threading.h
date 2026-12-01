@@ -2,10 +2,13 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -88,7 +91,7 @@ private:
 };
 
 // Xbox GDK XTaskQueue shim with separate Work and Completion ports.
-// Supports Manual dispatch, optional background ThreadPool worker draining, and Immediate execution.
+// Supports Manual dispatch, shared bounded ThreadPool worker draining, and Immediate execution.
 class XTaskQueue {
 public:
     enum class DispatchMode {
@@ -101,12 +104,24 @@ public:
     using TaskCallback = std::function<void(bool canceled)>;
     using RawCallback = void (*)(void* context, bool canceled);
 
+    // Upper bound on process-wide shared XTaskQueue worker threads (lazy-started on first submit).
+    static constexpr size_t kMaxSharedPoolWorkers = 4;
+
     explicit XTaskQueue(DispatchMode work_mode = DispatchMode::Manual,
                         DispatchMode completion_mode = DispatchMode::Manual,
                         uint32_t work_threads = 1,
                         bool work_serialized = false,
                         bool completion_serialized = false);
     ~XTaskQueue();
+
+    // Creates a work-only queue backed by a dedicated, lazily-grown pool bounded to `max_workers`
+    // threads (0 threads until first submit; all workers joined by terminate(true, ...)).
+    // Used by win32_sync's Vista thread pool so set_thread_pool_max_threads(N) enforces an exact
+    // per-pool worker ceiling.
+    static std::unique_ptr<XTaskQueue> create_dedicated_pool(uint32_t max_workers);
+
+    // Current number of live worker threads in the process-wide shared XTaskQueue pool.
+    static size_t shared_pool_worker_count();
 
     XTaskQueue(const XTaskQueue&) = delete;
     XTaskQueue& operator=(const XTaskQueue&) = delete;
@@ -185,16 +200,19 @@ private:
 #endif
     struct alignas(64) Port {
         DispatchMode mode = DispatchMode::Manual;
+        bool use_shared_pool = false;
         mutable std::mutex mutex;
         std::condition_variable cv;
         std::condition_variable done_cv;
         TaskRing queue;
         size_t active_callbacks = 0;
         bool terminated = false;
+        // Shared-pool scheduling state (when use_shared_pool == true):
+        size_t queued_tokens = 0;
+        size_t max_concurrency = 1;
+        // Dedicated-pool state (only for create_dedicated_pool):
         std::mutex join_mutex;
         std::vector<std::thread> workers;
-        // Thread-pool growth: a non-serialized port starts a worker whenever more tasks are
-        // queued than workers are idle (up to kMaxPoolWorkers); workers are kept for reuse.
         size_t idle = 0;
         size_t worker_count = 0;
         size_t max_workers = 1;
@@ -203,19 +221,65 @@ private:
 #pragma warning(pop)
 #endif
 
-    static constexpr size_t kMaxPoolWorkers = 64;
+    struct DedicatedPoolTag {};
+    XTaskQueue(DedicatedPoolTag, uint32_t max_workers);
+
+    friend struct SharedTaskPoolAccess;
+
     void grow_port(Port& port);
+    static void run_shared_token(Port& port);
 
     bool submit_to_port(Port& port, TaskEntry entry);
     bool dispatch_from_port(Port& port, uint32_t timeout_ms);
     size_t drain_port(Port& port);
-    void start_workers(Port& port, uint32_t count);
     void worker_loop(Port& port);
     void terminate_port(Port& port, bool wait, bool cancel_pending);
 
     Port work_port_;
     Port completion_port_;
     std::atomic<bool> terminated_{false};
+};
+
+// Process-wide shared lazy timer thread for delayed callbacks (XAsyncSchedule,
+// XTaskQueueSubmitDelayedCallback). Spawns 0 threads until the first delayed item is scheduled,
+// keeps at most 1 timer thread across all subsystems, and supports tag-based cancellation.
+class DelayTimer {
+public:
+    using Callback = std::function<void(bool canceled)>;
+
+    static DelayTimer& instance();
+
+    void schedule(uint64_t group_tag, uint64_t item_tag, uint32_t delay_ms, Callback cb);
+
+    // Cancels pending items matching `group_tag` (and `item_tag` when non-zero).
+    // If `invoke_canceled` is true, invokes each canceled callback with `canceled=true` outside
+    // the timer lock; otherwise drops them outside the lock so RAII cleanup runs cleanly.
+    void cancel_matching(uint64_t group_tag, uint64_t item_tag, bool invoke_canceled);
+
+    // Stops and joins the timer thread cleanly (also dropping or canceling pending items).
+    void shutdown(bool invoke_canceled = false);
+
+    bool thread_running() const;
+
+private:
+    DelayTimer() = default;
+    ~DelayTimer();
+    DelayTimer(const DelayTimer&) = delete;
+    DelayTimer& operator=(const DelayTimer&) = delete;
+
+    struct Item {
+        uint64_t group_tag = 0;
+        uint64_t item_tag = 0;
+        Callback cb;
+    };
+
+    void run();
+
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    std::multimap<std::chrono::steady_clock::time_point, Item> items_;
+    std::thread thread_;
+    bool stop_ = false;
 };
 
 }  // namespace playgta6::os

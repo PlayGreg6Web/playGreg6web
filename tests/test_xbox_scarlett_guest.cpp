@@ -4305,6 +4305,87 @@ void test_dstorage_single_worker_mode_compatibility() {
     fx.vcall(factory, 2);
 }
 
+// Lazy DirectStorage worker growth + stoppable GameInput press sampler lifecycle:
+// - Configuring 6 workers spawns 0 threads before first Submit and only 1 worker for a lone
+//   single-request batch; multi-chunk parallel batches lazily grow workers up to the cap;
+//   reset joins workers back to 0.
+// - set_game_input_press_sampler(true/false) starts and joins cleanly across repeated cycles.
+void test_dstorage_lazy_worker_growth_and_sampler_lifecycle() {
+    Fixture fx;
+    ga::reset_xbox_scarlett_guest();
+    CHECK(ga::dstorage_active_worker_count() == 0u);
+
+    const std::vector<uint8_t> want_4k = pattern_data(4096);
+    std::vector<uint8_t> archive;
+    std::vector<uint64_t> offsets;
+    for (int i = 0; i < 16; ++i) {
+        const uint64_t off = (archive.size() + 255u) & ~uint64_t{255};
+        archive.resize(off + sizeof(kZlibDynamic), 0);
+        std::memcpy(archive.data() + off, kZlibDynamic, sizeof(kZlibDynamic));
+        offsets.push_back(off);
+    }
+    os::scarlett::register_dstorage_virtual_file("G:\\data\\lazy_grow.ttpf", archive);
+
+    ga::set_dstorage_worker_threads(6);
+    CHECK(ga::dstorage_active_worker_count() == 0u);
+
+    const uint64_t factory = fx.factory();
+    const uint64_t file = fx.open_file(factory, u"G:\\data\\lazy_grow.ttpf");
+    const uint64_t queue = fx.create_queue(factory, 64);
+    const uint64_t status = fx.create_status(factory, 2);
+    const uint64_t dst_single = com::guest_alloc(4096);
+
+    // Lone 1-request batch: only 1 worker thread should spawn (not all 6 eagerly).
+    {
+        ga::DStorageRequest r = file_request(file, offsets[0], sizeof(kZlibDynamic), dst_single, 4096);
+        r.options = ga::kDStorageOptionZlib;
+        fx.enqueue(queue, r);
+        fx.vcall(queue, 4, {I(status), I(0)});
+        fx.vcall(queue, 6);
+        CHECK(fx.wait_complete(status, 0));
+        CHECK(as_hr(fx.vcall(status, 4, {I(0)})) == 0);
+        CHECK(guest_bytes(dst_single, 4096) == want_4k);
+        CHECK(ga::dstorage_active_worker_count() == 1u);
+    }
+
+    // Multi-chunk parallel batch: lazily grows workers up to 6 and decodes bit-exact.
+    const uint64_t dst_multi = com::guest_alloc(16 * 4096);
+    {
+        for (int i = 0; i < 16; ++i) {
+            ga::DStorageRequest r = file_request(file, offsets[static_cast<size_t>(i)], sizeof(kZlibDynamic),
+                                                 dst_multi + static_cast<uint64_t>(i) * 4096, 4096);
+            r.options = ga::kDStorageOptionZlib;
+            fx.enqueue(queue, r);
+        }
+        fx.vcall(queue, 4, {I(status), I(1)});
+        fx.vcall(queue, 6);
+        CHECK(fx.wait_complete(status, 1));
+        CHECK(as_hr(fx.vcall(status, 4, {I(1)})) == 0);
+        for (int i = 0; i < 16; ++i) {
+            CHECK(guest_bytes(dst_multi + static_cast<uint64_t>(i) * 4096, 4096) == want_4k);
+        }
+        const uint32_t workers = ga::dstorage_active_worker_count();
+        CHECK(workers >= 2u && workers <= 6u);
+    }
+
+    fx.vcall(queue, 8);
+    CHECK(fx.vcall(status, 2) == 0);
+    CHECK(fx.vcall(queue, 2) == 0);
+    CHECK(fx.vcall(file, 2) == 0);
+    CHECK(fx.vcall(factory, 2) == 1);
+    com::guest_free(dst_single);
+    com::guest_free(dst_multi);
+    ga::reset_xbox_scarlett_guest();
+    CHECK(ga::dstorage_active_worker_count() == 0u);
+
+    // GameInput press sampler cleanly starts and stops across repeated toggles without leaking threads.
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        os::scarlett::set_game_input_press_sampler(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        os::scarlett::set_game_input_press_sampler(false);
+    }
+}
+
 }  // namespace
 
 // dstorage_debug_state(): an enqueued status that was not submitted shows as pending in its queue
@@ -5045,6 +5126,7 @@ int main(int argc, char** argv) {
     test_dstorage_parallel_batch_error_propagation_and_bcpack();
     test_dstorage_parallel_shutdown_and_idle_trim_under_concurrency();
     test_dstorage_single_worker_mode_compatibility();
+    test_dstorage_lazy_worker_growth_and_sampler_lifecycle();
     test_game_input_readings();
     test_game_input_devices();
     test_game_input_stable_pad();

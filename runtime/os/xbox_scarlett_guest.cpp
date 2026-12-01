@@ -1152,6 +1152,9 @@ class Scheduler {
 public:
     void post(com::Ref<DStorageQueue> queue);
     void shutdown();
+    uint32_t active_worker_count() const noexcept {
+        return active_worker_count_.load(std::memory_order_acquire);
+    }
 
     // Runs `fn(index, worker_reader)` for every index in [0, count) across the worker pool.
     // The calling worker participates directly so progress is guaranteed even when all other
@@ -1163,7 +1166,7 @@ public:
         if (count == 0u) {
             return;
         }
-        if (count == 1u || active_worker_count_.load(std::memory_order_relaxed) <= 1u) {
+        if (count == 1u || counters().worker_threads.load(std::memory_order_relaxed) <= 1u) {
             for (size_t i = 0; i < count; ++i) {
                 fn(i, caller_reader);
             }
@@ -1181,6 +1184,13 @@ public:
     ~Scheduler();
 
 private:
+    static constexpr uint32_t kMaxWorkers =
+#ifdef __EMSCRIPTEN__
+        4u;
+#else
+        16u;
+#endif
+
     struct ParallelJob {
         using Fn = void (*)(void* ctx, size_t index, HostReader& reader);
         Fn fn = nullptr;
@@ -1191,6 +1201,10 @@ private:
         std::atomic<uint32_t> active_helpers{0};
     };
 
+    static uint32_t configured_worker_limit() noexcept {
+        return std::clamp<uint32_t>(counters().worker_threads.load(std::memory_order_relaxed), 1u, kMaxWorkers);
+    }
+    void spawn_workers_locked(size_t target);
     void worker();
     void run_parallel_impl(size_t count,
                            HostReader& caller_reader,
@@ -1208,6 +1222,7 @@ private:
     CircularRing<com::Ref<DStorageQueue>> ready_;
     std::vector<ParallelJob*> active_jobs_;
     std::vector<std::thread> threads_;
+    size_t idle_workers_ = 0;
     std::atomic<uint32_t> active_worker_count_{0};
     std::atomic<bool> has_ready_queue_{false};
     bool stop_ = false;
@@ -1512,15 +1527,31 @@ Scheduler::~Scheduler() {
     shutdown();
 }
 
+void Scheduler::spawn_workers_locked(size_t target) {
+    const uint32_t limit = configured_worker_limit();
+    if (target > limit) {
+        target = limit;
+    }
+    while (threads_.size() < target) {
+        ++idle_workers_;
+        threads_.emplace_back([this] { worker(); });
+    }
+    active_worker_count_.store(static_cast<uint32_t>(threads_.size()), std::memory_order_release);
+}
+
 void Scheduler::post(com::Ref<DStorageQueue> queue) {
     std::lock_guard<std::mutex> lock(mutex_);
     ready_.push_back(std::move(queue));
     has_ready_queue_.store(true, std::memory_order_relaxed);
-    const uint32_t want = std::clamp<uint32_t>(counters().worker_threads.load(std::memory_order_relaxed), 1, 16);
-    while (threads_.size() < want) {
-        threads_.emplace_back([this] { worker(); });
+    const uint32_t want = configured_worker_limit();
+    // Spawn workers lazily on demand: 1 worker for a lone sequential batch, growing up to `want`
+    // only when multiple ready queues or intra-batch parallel jobs need extra workers.
+    if (threads_.empty()) {
+        spawn_workers_locked(1u);
+    } else if (ready_.size() > idle_workers_ && threads_.size() < want) {
+        const size_t deficit = ready_.size() - idle_workers_;
+        spawn_workers_locked(std::min<size_t>(want, threads_.size() + deficit));
     }
-    active_worker_count_.store(static_cast<uint32_t>(threads_.size()), std::memory_order_relaxed);
     cv_.notify_one();
 }
 
@@ -1578,6 +1609,14 @@ void Scheduler::run_parallel_impl(size_t count,
             active_jobs_.reserve(16u);
         }
         active_jobs_.push_back(&job);
+        const uint32_t want = configured_worker_limit();
+        if (want > 1u && count > 1u && threads_.size() < want) {
+            const size_t helpers_needed = std::min<size_t>(count - 1u, static_cast<size_t>(want) - 1u);
+            if (helpers_needed > idle_workers_) {
+                const size_t deficit = helpers_needed - idle_workers_;
+                spawn_workers_locked(std::min<size_t>(want, threads_.size() + deficit));
+            }
+        }
     }
     cv_.notify_all();
     if (is_leaf) {
@@ -1642,10 +1681,19 @@ void Scheduler::worker() {
             if (!ready_.empty()) {
                 queue = ready_.pop_front();
                 has_ready_queue_.store(!ready_.empty(), std::memory_order_relaxed);
+                if (idle_workers_ > 0) {
+                    --idle_workers_;
+                }
             } else if (stop_) {
+                if (idle_workers_ > 0) {
+                    --idle_workers_;
+                }
                 return;  // stopping, nothing left
             } else {
                 helper_job = claim_job_locked(/*leaf_only=*/false);
+                if (helper_job != nullptr && idle_workers_ > 0) {
+                    --idle_workers_;
+                }
             }
         }
         if (queue) {
@@ -1653,11 +1701,17 @@ void Scheduler::worker() {
                 std::lock_guard<std::mutex> lock(mutex_);
                 ready_.push_back(std::move(queue));
                 has_ready_queue_.store(true, std::memory_order_relaxed);
+                ++idle_workers_;
                 cv_.notify_one();
+            } else {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++idle_workers_;
             }
             // Dropping the reference here may destroy the queue (outside the scheduler lock).
         } else if (helper_job != nullptr) {
             run_helper_job(helper_job, reader, nullptr);
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++idle_workers_;
         }
     }
 }
@@ -1668,7 +1722,7 @@ void Scheduler::shutdown() {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_ = true;
         threads.swap(threads_);
-        active_worker_count_.store(0u, std::memory_order_relaxed);
+        active_worker_count_.store(0u, std::memory_order_release);
     }
     cv_.notify_all();
     done_cv_.notify_all();
@@ -1679,6 +1733,7 @@ void Scheduler::shutdown() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         left.swap(ready_);
+        idle_workers_ = 0;
         has_ready_queue_.store(false, std::memory_order_relaxed);
         stop_ = false;
     }
@@ -2399,7 +2454,16 @@ void set_dstorage_fence_signal_hook(DStorageFenceSignalHook hook) {
 }
 
 void set_dstorage_worker_threads(uint32_t count) {
-    counters().worker_threads.store(std::clamp<uint32_t>(count, 1, 16), std::memory_order_relaxed);
+#ifdef __EMSCRIPTEN__
+    constexpr uint32_t kMax = 4u;
+#else
+    constexpr uint32_t kMax = 16u;
+#endif
+    counters().worker_threads.store(std::clamp<uint32_t>(count, 1u, kMax), std::memory_order_relaxed);
+}
+
+uint32_t dstorage_active_worker_count() {
+    return scheduler().active_worker_count();
 }
 
 void set_dstorage_coalescing(uint64_t max_gap, uint64_t max_span) {

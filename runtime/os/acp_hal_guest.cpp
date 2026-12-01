@@ -83,12 +83,39 @@ struct XmaSlot {
     std::optional<xd::Voice> voice;  // set while enabled
 };
 
+void quiesce_xma_contexts();
+
 struct XmaState {
+    XmaState() {
+        pg6_mw_set_xma_contexts_released_callback(&quiesce_xma_contexts);
+    }
+    ~XmaState() {
+        stop_worker();
+    }
+
+    void stop_worker() {
+        std::thread old;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            worker_stop = true;
+            old = std::move(worker_thread);
+            wake.notify_all();
+        }
+        if (old.joinable()) {
+            old.join();
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            worker_stop = false;
+        }
+    }
+
     std::mutex mutex;
     std::condition_variable wake;
     std::condition_variable pump_done;
+    std::thread worker_thread;
     bool woken = false;
-    bool worker_started = false;
+    bool worker_stop = false;
     bool worker_allowed = true;  // tests pump by hand
     uint32_t active_pumps = 0;
     uint32_t quiesce_waiters = 0;
@@ -106,12 +133,8 @@ struct XmaState {
     // Filled by the worker (atomics: read by xma_command_stats without the voice locks).
     std::atomic<uint64_t> frames{0}, frames_decoded{0}, blocks_written{0}, loops{0}, exhausted{0}, bad_frames{0};
 };
-void quiesce_xma_contexts();
 XmaState& xma() {
-    static XmaState s = [] {
-        pg6_mw_set_xma_contexts_released_callback(&quiesce_xma_contexts);
-        return XmaState{};
-    }();
+    static XmaState s;
     return s;
 }
 
@@ -271,11 +294,17 @@ void xma_worker() {
     for (;;) {
         {
             std::unique_lock<std::mutex> lock(x.mutex);
+            if (x.worker_stop) {
+                return;
+            }
             if (x.stats.enabled_now == 0) {
-                x.wake.wait(lock, [&x] { return x.woken || x.stats.enabled_now != 0; });
+                x.wake.wait(lock, [&x] { return x.worker_stop || x.woken || x.stats.enabled_now != 0; });
             } else {
                 // A 256-byte block of mono 16-bit PCM lasts 2.7 ms at 48 kHz.
-                x.wake.wait_for(lock, std::chrono::milliseconds(2), [&x] { return x.woken; });
+                x.wake.wait_for(lock, std::chrono::milliseconds(2), [&x] { return x.worker_stop || x.woken; });
+            }
+            if (x.worker_stop) {
+                return;
             }
             x.woken = false;
             if (x.stats.enabled_now == 0) {
@@ -290,9 +319,8 @@ void xma_worker() {
 void wake_worker_locked() {
     auto& x = xma();
     x.woken = true;
-    if (!x.worker_started && x.worker_allowed) {
-        x.worker_started = true;
-        std::thread(xma_worker).detach();
+    if (!x.worker_thread.joinable() && x.worker_allowed && !x.worker_stop && x.stats.enabled_now != 0) {
+        x.worker_thread = std::thread(xma_worker);
     }
     x.wake.notify_one();
 }
@@ -1398,6 +1426,7 @@ bool xma_context_enabled(uint32_t index) {
 
 void reset_xma_commands() {
     auto& x = xma();
+    x.stop_worker();
     std::unique_lock<std::mutex> lock(x.mutex);
     x.enabled.clear();
     x.enabled_indices.clear();

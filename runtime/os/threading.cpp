@@ -453,6 +453,302 @@ void XTaskQueue::TaskRing::grow() {
 }
 
 // ---------------------------------------------------------------------------
+// Process-wide shared bounded lazy thread pool for XTaskQueue ThreadPool ports
+// ---------------------------------------------------------------------------
+
+struct SharedTaskPoolAccess {
+    using Port = XTaskQueue::Port;
+
+    static void run_token(Port& port) {
+        XTaskQueue::run_shared_token(port);
+    }
+};
+
+namespace {
+
+using TaskPort = SharedTaskPoolAccess::Port;
+
+// Thread-local intrusive stack of ports currently executing callbacks on this thread so
+// XTaskQueue::terminate(wait=true) called from inside a callback on the same port never
+// self-deadlocks.
+struct ActivePortFrame {
+    TaskPort* port = nullptr;
+    ActivePortFrame* prev = nullptr;
+};
+
+thread_local ActivePortFrame* t_active_port_head = nullptr;
+thread_local bool t_on_shared_pool_worker = false;
+
+size_t count_self_active_on_port(const TaskPort* port) noexcept {
+    size_t count = 0;
+    for (const ActivePortFrame* f = t_active_port_head; f != nullptr; f = f->prev) {
+        if (f->port == port) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+// Growable power-of-two ring buffer of ready Port pointers (zero allocs on steady-state hot paths).
+class PortRing {
+public:
+    bool empty() const noexcept { return count_ == 0; }
+    size_t size() const noexcept { return count_; }
+
+    void push_back(TaskPort* port) {
+        if (count_ == buf_.size()) {
+            grow();
+        }
+        const size_t tail = (head_ + count_) & (buf_.size() - 1);
+        buf_[tail] = port;
+        ++count_;
+    }
+
+    TaskPort* pop_front() noexcept {
+        TaskPort* out = buf_[head_];
+        buf_[head_] = nullptr;
+        head_ = (head_ + 1) & (buf_.size() - 1);
+        --count_;
+        return out;
+    }
+
+    size_t erase_all(TaskPort* target) noexcept {
+        if (count_ == 0) {
+            return 0;
+        }
+        const size_t mask = buf_.size() - 1;
+        size_t kept = 0;
+        size_t removed = 0;
+        for (size_t i = 0; i < count_; ++i) {
+            TaskPort* p = buf_[(head_ + i) & mask];
+            if (p == target) {
+                ++removed;
+            } else {
+                buf_[(head_ + kept) & mask] = p;
+                ++kept;
+            }
+        }
+        for (size_t i = kept; i < count_; ++i) {
+            buf_[(head_ + i) & mask] = nullptr;
+        }
+        count_ = kept;
+        return removed;
+    }
+
+private:
+    void grow() {
+        const size_t new_cap = buf_.empty() ? 32u : buf_.size() * 2u;
+        std::vector<TaskPort*> next(new_cap, nullptr);
+        if (count_ > 0) {
+            const size_t mask = buf_.size() - 1;
+            for (size_t i = 0; i < count_; ++i) {
+                next[i] = buf_[(head_ + i) & mask];
+            }
+        }
+        buf_.swap(next);
+        head_ = 0;
+    }
+
+    std::vector<TaskPort*> buf_;
+    size_t head_ = 0;
+    size_t count_ = 0;
+};
+
+class SharedTaskPool {
+public:
+    static constexpr size_t kMaxWorkers = XTaskQueue::kMaxSharedPoolWorkers;
+
+    static SharedTaskPool& instance() {
+        static SharedTaskPool pool;
+        return pool;
+    }
+
+    void enqueue(TaskPort* port) {
+        bool need_grow = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_) {
+                return;
+            }
+            ready_.push_back(port);
+            ready_count_.store(ready_.size(), std::memory_order_relaxed);
+            if (ready_.size() > idle_ && worker_count_ < kMaxWorkers) {
+                need_grow = true;
+            }
+        }
+        cv_.notify_one();
+        if (need_grow) {
+            grow();
+        }
+    }
+
+    size_t purge_queued(TaskPort* port) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const size_t removed = ready_.erase_all(port);
+        if (removed != 0) {
+            ready_count_.store(ready_.size(), std::memory_order_relaxed);
+        }
+        return removed;
+    }
+
+    bool has_queued_work() const noexcept {
+        return ready_count_.load(std::memory_order_relaxed) != 0;
+    }
+
+    size_t worker_count() const noexcept {
+        return live_workers_.load(std::memory_order_acquire);
+    }
+
+    // Helps execute one queued token if called from a shared worker currently waiting inside
+    // terminate_port, preventing pool exhaustion deadlock if all workers terminate other queues.
+    bool help_one() {
+        TaskPort* port = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (ready_.empty()) {
+                return false;
+            }
+            port = ready_.pop_front();
+            ready_count_.store(ready_.size(), std::memory_order_relaxed);
+        }
+        if (port != nullptr) {
+            SharedTaskPoolAccess::run_token(*port);
+            return true;
+        }
+        return false;
+    }
+
+    ~SharedTaskPool() {
+        std::vector<std::thread> to_join;
+        {
+            std::lock_guard<std::mutex> join_lock(join_mutex_);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stopping_ = true;
+            }
+            cv_.notify_all();
+            to_join.swap(workers_);
+        }
+        for (auto& w : to_join) {
+            if (w.joinable()) {
+                w.join();
+            }
+        }
+        live_workers_.store(0, std::memory_order_release);
+    }
+
+private:
+    SharedTaskPool() = default;
+
+    void grow() {
+        std::lock_guard<std::mutex> join_lock(join_mutex_);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopping_ || ready_.size() <= idle_ || worker_count_ >= kMaxWorkers) {
+                return;
+            }
+            ++idle_;
+            ++worker_count_;
+            live_workers_.store(worker_count_, std::memory_order_release);
+        }
+        workers_.emplace_back([this]() { worker_loop(); });
+    }
+
+    void worker_loop() {
+        playgta6::os::name_this_thread(L"pg6-xtask-pool");
+        t_on_shared_pool_worker = true;
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (true) {
+            if (ready_.empty()) {
+                cv_.wait(lock, [&]() { return !ready_.empty() || stopping_; });
+                if (ready_.empty()) {
+                    if (stopping_) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            TaskPort* port = ready_.pop_front();
+            ready_count_.store(ready_.size(), std::memory_order_relaxed);
+            --idle_;
+            lock.unlock();
+
+            struct IdleRestore {
+                std::unique_lock<std::mutex>& lock;
+                size_t& idle;
+                ~IdleRestore() {
+                    lock.lock();
+                    ++idle;
+                }
+            } restore{lock, idle_};
+
+            if (port != nullptr) {
+                SharedTaskPoolAccess::run_token(*port);
+            }
+        }
+        t_on_shared_pool_worker = false;
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    PortRing ready_;
+    std::atomic<size_t> ready_count_{0};
+    size_t idle_ = 0;
+    size_t worker_count_ = 0;
+    bool stopping_ = false;
+
+    std::mutex join_mutex_;
+    std::vector<std::thread> workers_;
+    std::atomic<size_t> live_workers_{0};
+};
+
+// Counts a callback as active for its scope, also when the callback exits by an exception, so a
+// terminating queue never waits for a callback that is gone.
+template <typename Port>
+struct ActiveCallback {
+    explicit ActiveCallback(Port& p) : port(p), frame{&p, t_active_port_head} {
+        t_active_port_head = &frame;
+    }
+    ~ActiveCallback() {
+        t_active_port_head = frame.prev;
+        std::lock_guard<std::mutex> lock(port.mutex);
+        --port.active_callbacks;
+        if (port.active_callbacks == 0 && port.queued_tokens == 0 && port.terminated) {
+            port.done_cv.notify_all();
+        }
+    }
+    Port& port;
+    ActivePortFrame frame;
+};
+
+// Re-locks `lock` on scope exit, finishes the active callback, and optionally restores `idle`.
+// Used by dedicated worker_loop and drain_port so consecutive items share a single mutex acquisition.
+template <typename Port>
+struct ScopedPortRun {
+    ScopedPortRun(std::unique_lock<std::mutex>& l, Port& p, bool inc_idle)
+        : lock(l), port(p), restore_idle(inc_idle), frame{&p, t_active_port_head} {
+        t_active_port_head = &frame;
+    }
+    ~ScopedPortRun() {
+        t_active_port_head = frame.prev;
+        lock.lock();
+        --port.active_callbacks;
+        if (restore_idle) {
+            ++port.idle;
+        }
+        if (port.active_callbacks == 0 && port.queued_tokens == 0 && port.terminated) {
+            port.done_cv.notify_all();
+        }
+    }
+    std::unique_lock<std::mutex>& lock;
+    Port& port;
+    bool restore_idle;
+    ActivePortFrame frame;
+};
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
 // XTaskQueue
 // ---------------------------------------------------------------------------
 
@@ -461,77 +757,43 @@ XTaskQueue::XTaskQueue(DispatchMode work_mode,
                        uint32_t work_threads,
                        bool work_serialized,
                        bool completion_serialized) {
+    (void)work_threads;
     work_port_.mode = work_mode;
     completion_port_.mode = completion_mode;
 
+    if (work_mode == DispatchMode::ThreadPool || completion_mode == DispatchMode::ThreadPool) {
+        // Ensure the shared pool outlives this XTaskQueue during static teardown.
+        (void)SharedTaskPool::instance();
+    }
     if (work_mode == DispatchMode::ThreadPool) {
-        const uint32_t n = work_threads == 0 ? 1u : work_threads;
-        work_port_.max_workers = work_serialized ? n : (n > kMaxPoolWorkers ? n : kMaxPoolWorkers);
-        start_workers(work_port_, n);
+        work_port_.use_shared_pool = true;
+        work_port_.max_concurrency = work_serialized ? 1u : kMaxSharedPoolWorkers;
     }
     if (completion_mode == DispatchMode::ThreadPool) {
-        completion_port_.max_workers = completion_serialized ? 1u : kMaxPoolWorkers;
-        start_workers(completion_port_, 1u);
+        completion_port_.use_shared_pool = true;
+        completion_port_.max_concurrency = completion_serialized ? 1u : kMaxSharedPoolWorkers;
     }
+}
+
+XTaskQueue::XTaskQueue(DedicatedPoolTag, uint32_t max_workers) {
+    work_port_.mode = DispatchMode::ThreadPool;
+    work_port_.use_shared_pool = false;
+    work_port_.max_workers = max_workers == 0 ? 1u : max_workers;
+    completion_port_.mode = DispatchMode::Manual;
+}
+
+std::unique_ptr<XTaskQueue> XTaskQueue::create_dedicated_pool(uint32_t max_workers) {
+    return std::unique_ptr<XTaskQueue>(new XTaskQueue(DedicatedPoolTag{}, max_workers));
+}
+
+size_t XTaskQueue::shared_pool_worker_count() {
+    return SharedTaskPool::instance().worker_count();
 }
 
 XTaskQueue::~XTaskQueue() {
     // Entries still queued own resources (their callbacks free them): cancel them so every
     // cancellable one runs once with canceled=true instead of being destroyed unrun.
     terminate(true, true);
-}
-
-namespace {
-
-// Counts a callback as active for its scope, also when the callback exits by an exception, so a
-// terminating queue never waits for a callback that is gone.
-template <typename Port>
-struct ActiveCallback {
-    explicit ActiveCallback(Port& p) : port(p) {}
-    ~ActiveCallback() {
-        std::lock_guard<std::mutex> lock(port.mutex);
-        --port.active_callbacks;
-        if (port.active_callbacks == 0 && port.terminated) {
-            port.done_cv.notify_all();
-        }
-    }
-    Port& port;
-};
-
-// Re-locks `lock` on scope exit, finishes the active callback, and optionally restores `idle`.
-// Used by worker_loop and drain_port so consecutive items share a single mutex acquisition.
-template <typename Port>
-struct ScopedPortRun {
-    ScopedPortRun(std::unique_lock<std::mutex>& l, Port& p, bool inc_idle)
-        : lock(l), port(p), restore_idle(inc_idle) {}
-    ~ScopedPortRun() {
-        lock.lock();
-        --port.active_callbacks;
-        if (restore_idle) {
-            ++port.idle;
-        }
-        if (port.active_callbacks == 0 && port.terminated) {
-            port.done_cv.notify_all();
-        }
-    }
-    std::unique_lock<std::mutex>& lock;
-    Port& port;
-    bool restore_idle;
-};
-
-}  // namespace
-
-void XTaskQueue::start_workers(Port& port, uint32_t count) {
-    std::lock_guard<std::mutex> lock(port.join_mutex);
-    {
-        std::lock_guard<std::mutex> state(port.mutex);
-        port.idle += count;
-        port.worker_count += count;
-    }
-    port.workers.reserve(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        port.workers.emplace_back([this, &port]() { worker_loop(port); });
-    }
 }
 
 void XTaskQueue::grow_port(Port& port) {
@@ -545,6 +807,90 @@ void XTaskQueue::grow_port(Port& port) {
         ++port.worker_count;
     }
     port.workers.emplace_back([this, &port]() { worker_loop(port); });
+}
+
+void XTaskQueue::run_shared_token(Port& port) {
+    std::unique_lock<std::mutex> lock(port.mutex);
+    --port.queued_tokens;
+
+    constexpr size_t kMaxBurstWhenContended = 1;
+    size_t ran = 0;
+
+    while (!port.queue.empty()) {
+        TaskEntry entry = port.queue.pop_front();
+        ++port.active_callbacks;
+        lock.unlock();
+
+        struct SharedRunGuard {
+            std::unique_lock<std::mutex>& lock;
+            Port& port;
+            ActivePortFrame frame;
+            bool committed = false;
+
+            SharedRunGuard(std::unique_lock<std::mutex>& l, Port& p)
+                : lock(l), port(p), frame{&p, t_active_port_head} {
+                t_active_port_head = &frame;
+            }
+            ~SharedRunGuard() {
+                t_active_port_head = frame.prev;
+                if (!committed) {
+                    lock.lock();
+                    --port.active_callbacks;
+                    bool need_requeue = false;
+                    if (!port.queue.empty() &&
+                        port.queued_tokens < port.queue.size() &&
+                        (port.active_callbacks + port.queued_tokens) < port.max_concurrency) {
+                        ++port.queued_tokens;
+                        need_requeue = true;
+                    }
+                    if (port.terminated && port.active_callbacks == 0 && port.queued_tokens == 0) {
+                        port.done_cv.notify_all();
+                    }
+                    lock.unlock();
+                    if (need_requeue) {
+                        SharedTaskPool::instance().enqueue(&port);
+                    }
+                }
+            }
+        };
+
+        {
+            SharedRunGuard guard(lock, port);
+            entry.invoke(false);
+            // Release callback captures outside the port lock.
+            entry = TaskEntry{};
+            lock.lock();
+            --port.active_callbacks;
+            guard.committed = true;
+        }
+
+        ++ran;
+
+        if (!port.queue.empty()) {
+            if (SharedTaskPool::instance().has_queued_work() && ran >= kMaxBurstWhenContended) {
+                bool need_requeue = false;
+                if (port.queued_tokens < port.queue.size() &&
+                    (port.active_callbacks + port.queued_tokens) < port.max_concurrency) {
+                    ++port.queued_tokens;
+                    need_requeue = true;
+                }
+                if (port.terminated && port.active_callbacks == 0 && port.queued_tokens == 0) {
+                    port.done_cv.notify_all();
+                }
+                lock.unlock();
+                if (need_requeue) {
+                    SharedTaskPool::instance().enqueue(&port);
+                }
+                return;
+            }
+            continue;
+        }
+        break;
+    }
+
+    if (port.terminated && port.active_callbacks == 0 && port.queued_tokens == 0) {
+        port.done_cv.notify_all();
+    }
 }
 
 void XTaskQueue::worker_loop(Port& port) {
@@ -593,6 +939,26 @@ bool XTaskQueue::submit_to_port(Port& port, TaskEntry entry) {
             ActiveCallback<Port> active(port);
             entry.invoke(false);
             entry = TaskEntry{};
+        }
+        return true;
+    }
+
+    if (port.use_shared_pool) {
+        bool push_token = false;
+        {
+            std::lock_guard<std::mutex> lock(port.mutex);
+            if (port.terminated) {
+                return false;
+            }
+            port.queue.push_back(std::move(entry));
+            if ((port.active_callbacks + port.queued_tokens) < port.max_concurrency &&
+                port.queued_tokens < port.queue.size()) {
+                ++port.queued_tokens;
+                push_token = true;
+            }
+        }
+        if (push_token) {
+            SharedTaskPool::instance().enqueue(&port);
         }
         return true;
     }
@@ -758,6 +1124,17 @@ void XTaskQueue::terminate_port(Port& port, bool wait, bool cancel_pending) {
     }
     port.cv.notify_all();
 
+    if (port.use_shared_pool && cancel_pending) {
+        const size_t purged = SharedTaskPool::instance().purge_queued(&port);
+        if (purged != 0) {
+            std::lock_guard<std::mutex> lock(port.mutex);
+            port.queued_tokens = (port.queued_tokens >= purged) ? (port.queued_tokens - purged) : 0u;
+            if (port.active_callbacks == 0 && port.queued_tokens == 0) {
+                port.done_cv.notify_all();
+            }
+        }
+    }
+
     for (auto& entry : canceled_entries) {
         if (!entry.empty() && entry.invoke_on_cancel) {
             entry.invoke(true);
@@ -770,6 +1147,34 @@ void XTaskQueue::terminate_port(Port& port, bool wait, bool cancel_pending) {
     }
 
     const guest_window::ScopedSuspendWritePins suspend_pins;
+
+    if (port.use_shared_pool) {
+        const size_t self_active = count_self_active_on_port(&port);
+        if (self_active == 0) {
+            std::unique_lock<std::mutex> lock(port.mutex);
+            while (port.active_callbacks != 0 || port.queued_tokens != 0) {
+                if (t_on_shared_pool_worker) {
+                    lock.unlock();
+                    if (SharedTaskPool::instance().help_one()) {
+                        lock.lock();
+                        continue;
+                    }
+                    lock.lock();
+                    if (port.active_callbacks == 0 && port.queued_tokens == 0) {
+                        break;
+                    }
+                    port.done_cv.wait_for(lock, std::chrono::milliseconds(1), [&]() {
+                        return port.active_callbacks == 0 && port.queued_tokens == 0;
+                    });
+                } else {
+                    port.done_cv.wait(lock, [&]() {
+                        return port.active_callbacks == 0 && port.queued_tokens == 0;
+                    });
+                }
+            }
+        }
+        return;
+    }
 
     std::vector<std::thread> to_join;
     bool called_from_worker = false;
@@ -819,6 +1224,121 @@ size_t XTaskQueue::pending_work_count() const {
 size_t XTaskQueue::pending_completion_count() const {
     std::lock_guard<std::mutex> lock(completion_port_.mutex);
     return completion_port_.queue.size();
+}
+
+// ---------------------------------------------------------------------------
+// DelayTimer (shared lazy timer thread)
+// ---------------------------------------------------------------------------
+
+DelayTimer& DelayTimer::instance() {
+    static DelayTimer timer;
+    return timer;
+}
+
+DelayTimer::~DelayTimer() {
+    shutdown(false);
+}
+
+void DelayTimer::schedule(uint64_t group_tag, uint64_t item_tag, uint32_t delay_ms, Callback cb) {
+    if (!cb) {
+        return;
+    }
+    const auto due = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!thread_.joinable()) {
+        stop_ = false;
+        thread_ = std::thread([this]() { run(); });
+    }
+    const bool wake = items_.empty() || due < items_.begin()->first;
+    items_.emplace(due, Item{group_tag, item_tag, std::move(cb)});
+    if (wake) {
+        cv_.notify_one();
+    }
+}
+
+void DelayTimer::cancel_matching(uint64_t group_tag, uint64_t item_tag, bool invoke_canceled) {
+    std::vector<Item> canceled;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto it = items_.begin(); it != items_.end();) {
+            if (it->second.group_tag == group_tag &&
+                (item_tag == 0 || it->second.item_tag == item_tag)) {
+                canceled.push_back(std::move(it->second));
+                it = items_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (!canceled.empty()) {
+            cv_.notify_all();
+        }
+    }
+    if (invoke_canceled) {
+        for (Item& item : canceled) {
+            if (item.cb) {
+                item.cb(true);
+            }
+        }
+    }
+    // Otherwise `canceled` drops out of scope outside mutex_, running callback capture destructors.
+}
+
+void DelayTimer::shutdown(bool invoke_canceled) {
+    std::vector<Item> pending;
+    std::thread old;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_ = true;
+        for (auto& [due, item] : items_) {
+            (void)due;
+            pending.push_back(std::move(item));
+        }
+        items_.clear();
+        if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id()) {
+            old = std::move(thread_);
+        }
+        cv_.notify_all();
+    }
+    if (old.joinable()) {
+        old.join();
+    }
+    if (invoke_canceled) {
+        for (Item& item : pending) {
+            if (item.cb) {
+                item.cb(true);
+            }
+        }
+    }
+}
+
+bool DelayTimer::thread_running() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return thread_.joinable();
+}
+
+void DelayTimer::run() {
+    playgta6::os::name_this_thread(L"pg6-delay-timer");
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (!stop_) {
+        if (items_.empty()) {
+            cv_.wait(lock, [this]() { return stop_ || !items_.empty(); });
+            continue;
+        }
+        auto it = items_.begin();
+        const auto due = it->first;
+        if (std::chrono::steady_clock::now() < due) {
+            cv_.wait_until(lock, due);
+            continue;
+        }
+        Item item = std::move(it->second);
+        items_.erase(it);
+        lock.unlock();
+        if (item.cb) {
+            item.cb(false);
+            item.cb = {};
+        }
+        lock.lock();
+    }
 }
 
 }  // namespace playgta6::os

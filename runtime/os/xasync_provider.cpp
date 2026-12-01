@@ -18,6 +18,7 @@
 
 #include "os/guest_window.h"
 #include "os/os_shim.h"
+#include "os/threading.h"
 
 namespace playgta6::os::gdk {
 
@@ -378,45 +379,17 @@ void work_entry(void* context, bool canceled) {
     }
 }
 
-// Delayed XAsyncSchedule: one timer thread submits DoWork when due.
-class DelayScheduler {
-public:
-    void schedule(const OpRef& op, uint32_t delay_ms) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!thread_.joinable()) {
-            thread_ = std::thread([this] { run(); });
-        }
-        items_.emplace(std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms), op);
-        cv_.notify_all();
-    }
+// Delayed XAsyncSchedule: uses the process-wide shared lazy DelayTimer thread so XAsync and
+// XTaskQueueSubmitDelayedCallback never spawn separate timer threads.
+constexpr uint64_t kXAsyncDelayGroup = 0x584153594E430001ULL;
 
-    ~DelayScheduler() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stop_ = true;
-        }
-        cv_.notify_all();
-        if (thread_.joinable()) {
-            thread_.join();
-        }
-    }
-
-private:
-    void run() {
-        std::unique_lock<std::mutex> lock(mutex_);
-        while (!stop_) {
-            if (items_.empty()) {
-                cv_.wait(lock);
-                continue;
+void schedule_delayed_work(const OpRef& op, uint32_t delay_ms) {
+    const uint64_t item_tag = op->id;
+    playgta6::os::DelayTimer::instance().schedule(
+        kXAsyncDelayGroup, item_tag, delay_ms, [op](bool canceled) {
+            if (canceled) {
+                return;
             }
-            auto it = items_.begin();
-            if (std::chrono::steady_clock::now() < it->first) {
-                cv_.wait_until(lock, it->first);
-                continue;
-            }
-            OpRef op = std::move(it->second);
-            items_.erase(it);
-            lock.unlock();
             bool done = false;
             {
                 std::lock_guard<std::mutex> op_lock(op->mutex);
@@ -425,20 +398,7 @@ private:
             if (!done && failed(submit(op, XTaskQueuePort::Work, &work_entry))) {
                 complete(op, E_ABORT_HR, 0, false);
             }
-            lock.lock();
-        }
-    }
-
-    std::mutex mutex_;
-    std::condition_variable cv_;
-    std::multimap<std::chrono::steady_clock::time_point, OpRef> items_;
-    std::thread thread_;
-    bool stop_ = false;
-};
-
-DelayScheduler& delay_scheduler() {
-    static DelayScheduler instance;
-    return instance;
+        });
 }
 
 // Registers `op` for its block. Fails (nullptr old, false) if the block's operation is running.
@@ -591,7 +551,7 @@ HResult XAsyncSchedule(XAsyncBlock* async_block, uint32_t delay_ms) {
         }
     }
     if (delay_ms != 0) {
-        delay_scheduler().schedule(op, delay_ms);
+        schedule_delayed_work(op, delay_ms);
         return S_OK_HR;
     }
     return submit(op, XTaskQueuePort::Work, &work_entry);

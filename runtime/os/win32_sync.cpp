@@ -688,6 +688,7 @@ public:
     const Pg6ThreadStartRoutine start;
     void* const parameter;
     bool exited = false;
+    bool host_started = false;
     uint32_t exit_code = STILL_ACTIVE;
     uint32_t suspend_count;
     std::condition_variable resume_cv;  // waited on with this object's lock
@@ -1777,10 +1778,7 @@ bool submit_to_pool(std::function<void()> callback) {
     auto& pool = thread_pool();
     std::lock_guard<std::mutex> lock(pool.mutex);
     if (!pool.queue) {
-        pool.queue = std::make_unique<XTaskQueue>(XTaskQueue::DispatchMode::ThreadPool,
-                                                  XTaskQueue::DispatchMode::Manual,
-                                                  pool.max_threads,
-                                                  /*work_serialized=*/true);  // fixed, bounded pool
+        pool.queue = XTaskQueue::create_dedicated_pool(pool.max_threads);
     }
     return pool.queue->submit_work(std::move(callback));
 }
@@ -2357,17 +2355,23 @@ Handle CreateThread(void* security_attributes,
         *thread_id = info->id;
     }
 
-    try {
-        std::thread(thread_trampoline, std::move(thread)).detach();
-    } catch (...) {
-        {
-            auto& lt = live_threads();
-            std::lock_guard<std::mutex> lock(lt.mutex);
-            lt.by_id.erase(info->id);
+    // Defer spawning the host OS/pthread until ResumeThread brings suspend_count to 0 so
+    // CREATE_SUSPENDED threads do not consume a Chrome Wasm64 pthread slot while suspended or if
+    // closed without ever being resumed.
+    if ((creation_flags & CREATE_SUSPENDED) == 0) {
+        thread->host_started = true;
+        try {
+            std::thread(thread_trampoline, std::move(thread)).detach();
+        } catch (...) {
+            {
+                auto& lt = live_threads();
+                std::lock_guard<std::mutex> lock(lt.mutex);
+                lt.by_id.erase(info->id);
+            }
+            CloseHandle(handle);
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return kNullHandle;
         }
-        CloseHandle(handle);
-        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-        return kNullHandle;
     }
     return handle;
 }
@@ -2378,10 +2382,30 @@ uint32_t ResumeThread(Handle thread) {
         SetLastError(ERROR_INVALID_HANDLE);
         return RESUME_THREAD_FAILED;
     }
-    std::lock_guard<std::mutex> lock(object->lock);
-    const uint32_t previous = object->suspend_count;
-    if (previous > 0 && --object->suspend_count == 0) {
-        object->resume_cv.notify_all();
+    bool need_spawn = false;
+    uint32_t previous = 0;
+    {
+        std::lock_guard<std::mutex> lock(object->lock);
+        previous = object->suspend_count;
+        if (previous > 0 && --object->suspend_count == 0) {
+            if (!object->host_started) {
+                object->host_started = true;
+                need_spawn = true;
+            } else {
+                object->resume_cv.notify_all();
+            }
+        }
+    }
+    if (need_spawn) {
+        try {
+            std::thread(thread_trampoline, std::move(object)).detach();
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(object->lock);
+            object->host_started = false;
+            object->suspend_count = 1;
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return RESUME_THREAD_FAILED;
+        }
     }
     return previous;
 }
