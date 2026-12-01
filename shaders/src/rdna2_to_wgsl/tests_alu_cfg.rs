@@ -2297,8 +2297,8 @@ fn s39_translates_v_swap_b32_with_exact_read_write_tracking_and_temp_swap() {
     assert!(
         vs_out
             .wgsl
-            .contains("vec4<f32>(0f, 0f, bitcast<f32>(vertex_index), 0f)"),
-        "v_swap_b32 v2, v0 must swap vertex_index into position.z:\n{}",
+            .contains("vec4<f32>(0f, 0f, bitcast<f32>(vertex_index), bitcast<f32>(instance_index))"),
+        "v_swap_b32 v2, v0 must swap vertex_index into position.z (and seed v3 from instance_index):\n{}",
         vs_out.wgsl
     );
     assert_naga_wgsl_valid(&vs_out.wgsl);

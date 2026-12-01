@@ -15,6 +15,8 @@ use super::wgsl_emit::*;
 mod alu_cfg;
 #[path = "tests_analysis.rs"]
 mod analysis;
+#[path = "tests_scalar_rc.rs"]
+mod scalar_rc;
 #[path = "tests_stage_limits.rs"]
 mod stage_limits;
 

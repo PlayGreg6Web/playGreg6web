@@ -108,6 +108,9 @@ pub(super) struct IrEmitter {
     pub(super) stage: ShaderStage,
     pub(super) workgroup_size: [u32; 3],
     pub(super) compute_seed_wg_sgprs: Vec<(u8, u32)>,
+    /// Prologue SGPR seeds loaded from `RootConstants` uniform buffers:
+    /// `(sgpr_reg, uniform_global, vec4_index, component_index)`.
+    pub(super) scalar_root_const_seeds: Vec<(u8, Handle<GlobalVariable>, u32, u32)>,
     pub(super) func: Function,
     pub(super) helper_u32_to_f32: Option<Handle<Function>>,
     pub(super) helper_unpack2x16float: Option<Handle<Function>>,
@@ -154,6 +157,7 @@ pub(super) struct IrEmitter {
     pub(super) frag_attr_member_index: BTreeMap<u8, u32>,
     pub(super) frag_attr_f16_high_channels: BTreeSet<(u8, u8)>,
     pub(super) vs_in_arg: Option<u32>,
+    pub(super) vs_instance_index_arg: Option<u32>,
     /// Map from `(vb_slot, vertex buffer byte offset)` -> `(VsIn member_index, attr_components, scalar_kind)`.
     pub(super) vs_attr_by_offset: BTreeMap<(u32, u16), (u32, u8, ScalarKind)>,
     /// Synthesized `(VsIn member_index, SwappcFetchAttr)` list loaded at `s_swappc_b64` in FSSM VS.
@@ -314,10 +318,11 @@ impl IrEmitter {
         let mut cbv_merged_into_storage: usize = 0;
         let mut uniform_promoted_to_storage: usize = 0;
         let mut u32_runtime_arr_ty_opt: Option<Handle<Type>> = None;
-        let has_any_reflected_binding = plan
-            .cbv_slots
-            .iter()
-            .any(|s| plan.cbv_sources.contains_key(&s.key))
+        let has_any_reflected_binding = !plan.scalar_root_const_blocks.is_empty()
+            || plan
+                .cbv_slots
+                .iter()
+                .any(|s| plan.cbv_sources.contains_key(&s.key))
             || plan.tex_slots.iter().any(|s| s.to_source().is_some())
             || plan.samp_slots.iter().any(|s| s.to_source().is_some())
             || plan
@@ -391,8 +396,9 @@ impl IrEmitter {
         let mut cbv_dynamic_to_sbuf: Vec<(CbvKey, ResourceKey)> = Vec::new();
         let mut cbv_dynamic_to_sbuf_keys: BTreeSet<CbvKey> = BTreeSet::new();
         let mut standalone_cbv_slots: Vec<&CbvSlotPlan> = Vec::with_capacity(plan.cbv_slots.len());
-        let needs_uniform_reduction =
-            plan.cbv_slots.len() > WEBGPU_D3D12_MAX_UNIFORM_BUFFERS_PER_STAGE;
+        let needs_uniform_reduction = plan.cbv_slots.len()
+            + plan.scalar_root_const_blocks.len()
+            > WEBGPU_D3D12_MAX_UNIFORM_BUFFERS_PER_STAGE;
         let raw_storage_slots: BTreeSet<u8> = plan
             .storage_buf_slots
             .iter()
@@ -461,7 +467,8 @@ impl IrEmitter {
         //    `rt_arena` and `ms_out`), promote highest-index remaining non-RootConstants CBVs to
         //    `var<storage, read>`.
         let mut promoted_cbv_keys: BTreeSet<CbvKey> = BTreeSet::new();
-        let mut remaining_uniforms = standalone_cbv_slots.len();
+        let mut remaining_uniforms =
+            standalone_cbv_slots.len() + plan.scalar_root_const_blocks.len();
         let mut effective_storage_buffers = plan.storage_buf_slots.len()
             + if plan.rt_arena {
                 RT_ARENA_STORAGE_BUFFER_COUNT
@@ -528,9 +535,9 @@ impl IrEmitter {
             }
         }
 
+        let mut cbv_struct_by_count: BTreeMap<u32, Handle<Type>> = BTreeMap::new();
+        let mut uniform_idx = 0usize;
         if !standalone_cbv_slots.is_empty() {
-            let mut cbv_struct_by_count: BTreeMap<u32, Handle<Type>> = BTreeMap::new();
-            let mut uniform_idx = 0usize;
             let mut promoted_idx = 0usize;
             for slot in &standalone_cbv_slots {
                 if promoted_cbv_keys.contains(&slot.key) {
@@ -677,6 +684,86 @@ impl IrEmitter {
                         None
                     },
                 });
+            }
+        }
+
+        let mut scalar_root_const_seeds: Vec<(u8, Handle<GlobalVariable>, u32, u32)> = Vec::new();
+        for (rc_idx, block) in plan.scalar_root_const_blocks.iter().enumerate() {
+            let count = block.dword_count.div_ceil(4).clamp(1, MAX_CBV_VEC4_COUNT);
+            let byte_size = count.checked_mul(16).unwrap_or(MAX_CBV_VEC4_COUNT * 16);
+            let highest_vec4_offset = (block.dword_count.saturating_sub(1) / 4).min(count - 1);
+            let this_uniform_idx = uniform_idx;
+            uniform_idx += 1;
+            let rc_struct_ty = *cbv_struct_by_count.entry(count).or_insert_with(|| {
+                let arr_ty = insert_type(
+                    &mut module,
+                    None,
+                    TypeInner::Array {
+                        base: vec4_u32_ty,
+                        size: ArraySize::Constant(
+                            NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN),
+                        ),
+                        stride: 16,
+                    },
+                );
+                let struct_name = if this_uniform_idx == 0 {
+                    "Rdna2Cbv".to_string()
+                } else {
+                    format!("Rdna2Cbv{this_uniform_idx}")
+                };
+                insert_type(
+                    &mut module,
+                    Some(struct_name),
+                    TypeInner::Struct {
+                        members: vec![StructMember {
+                            name: Some("data".to_string()),
+                            ty: arr_ty,
+                            binding: None,
+                            offset: 0,
+                        }],
+                        span: byte_size,
+                    },
+                )
+            });
+            let preferred_binding = binding_base.saturating_add(if this_uniform_idx == 0 {
+                0
+            } else {
+                let b = next_extra_binding;
+                next_extra_binding = next_extra_binding.saturating_add(1);
+                b
+            });
+            let binding_num = alloc_group0_binding(&mut used_group0_bindings, preferred_binding);
+            let name = format!("rc{rc_idx}");
+            let g = module.global_variables.append(
+                GlobalVariable {
+                    name: Some(name.clone()),
+                    space: AddressSpace::Uniform,
+                    binding: Some(ResourceBinding {
+                        group: 0,
+                        binding: binding_num,
+                    }),
+                    ty: rc_struct_ty,
+                    init: None,
+                    memory_decorations: MemoryDecorations::empty(),
+                },
+                Span::UNDEFINED,
+            );
+            emitted_bindings.push(WgslBindingInfo {
+                group: 0,
+                binding: binding_num,
+                kind: "uniform",
+                name,
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: Some(byte_size),
+                highest_vec4_offset: Some(highest_vec4_offset),
+                source: Some(WgslBindingSource::RootConstants {
+                    user_sgpr: u32::from(block.base_sgpr),
+                }),
+                unresolved_reason: None,
+            });
+            for &(reg, dword_off) in &block.seeded_sgprs {
+                scalar_root_const_seeds.push((reg, g, dword_off / 4, dword_off % 4));
             }
         }
 
@@ -1293,6 +1380,7 @@ impl IrEmitter {
         };
 
         let mut vs_in_arg = None;
+        let mut vs_instance_index_arg = None;
         let mut vs_attr_by_offset: BTreeMap<(u32, u16), (u32, u8, ScalarKind)> = BTreeMap::new();
         let mut swappc_fetch_loads: Vec<(u32, SwappcFetchAttr)> = Vec::new();
         let mut legacy_uv_member_index: Option<u32> = None;
@@ -1420,6 +1508,15 @@ impl IrEmitter {
                         vs_in_arg = Some(0);
                     }
                     VertexInputMode::None => {}
+                }
+                if plan.vs_uses_instance_index {
+                    let arg_idx = func.arguments.len() as u32;
+                    func.arguments.push(FunctionArgument {
+                        name: Some("instance_index".to_string()),
+                        ty: u32_ty,
+                        binding: Some(Binding::BuiltIn(BuiltIn::InstanceIndex)),
+                    });
+                    vs_instance_index_arg = Some(arg_idx);
                 }
 
                 let mut out_members = vec![StructMember {
@@ -1741,6 +1838,7 @@ impl IrEmitter {
             stage: plan.stage,
             workgroup_size: plan.workgroup_size,
             compute_seed_wg_sgprs: plan.compute_seed_wg_sgprs.clone(),
+            scalar_root_const_seeds,
             func,
             helper_u32_to_f32: None,
             helper_unpack2x16float: None,
@@ -1775,6 +1873,7 @@ impl IrEmitter {
             frag_attr_member_index,
             frag_attr_f16_high_channels: plan.frag_attr_f16_high_channels.clone(),
             vs_in_arg,
+            vs_instance_index_arg,
             vs_attr_by_offset,
             swappc_fetch_loads,
             has_buffer_fetch: plan.has_buffer_fetch,
@@ -1826,6 +1925,39 @@ impl IrEmitter {
         if let Some(m0) = self.m0_local {
             let z = self.lit_u32(0);
             self.store_local(m0, z);
+        }
+
+        // Seed scalar-read console user-data SGPRs from their `RootConstants` uniform buffers.
+        if !self.scalar_root_const_seeds.is_empty() {
+            let seeds = self.scalar_root_const_seeds.clone();
+            let mut cached_vec: Option<(Handle<GlobalVariable>, u32, Handle<Expression>)> = None;
+            for (reg, global, vec_idx, comp_idx) in seeds {
+                if !self.sgpr_locals.contains_key(&reg) {
+                    continue;
+                }
+                let vec_val = match cached_vec {
+                    Some((cg, cv, handle)) if cg == global && cv == vec_idx => handle,
+                    _ => {
+                        let base_ptr = self.raw_expr(Expression::GlobalVariable(global));
+                        let data_ptr = self.emit_expr(Expression::AccessIndex {
+                            base: base_ptr,
+                            index: 0,
+                        });
+                        let vec_ptr = self.emit_expr(Expression::AccessIndex {
+                            base: data_ptr,
+                            index: vec_idx,
+                        });
+                        let loaded = self.emit_expr(Expression::Load { pointer: vec_ptr });
+                        cached_vec = Some((global, vec_idx, loaded));
+                        loaded
+                    }
+                };
+                let comp = self.emit_expr(Expression::AccessIndex {
+                    base: vec_val,
+                    index: comp_idx,
+                });
+                self.store_sgpr_u32(reg, comp);
+            }
         }
 
         // Stage-specific prologue bindings into VGPRs & default output struct values.
@@ -1911,6 +2043,12 @@ impl IrEmitter {
                         }
                         VertexInputMode::None => {}
                     }
+                }
+                if let Some(inst_arg_idx) = self.vs_instance_index_arg
+                    && self.vgpr_locals.contains_key(&3)
+                {
+                    let ii = self.raw_expr(Expression::FunctionArgument(inst_arg_idx));
+                    self.store_vgpr_u32(3, ii);
                 }
             }
             ShaderStage::Fragment => {

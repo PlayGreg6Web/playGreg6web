@@ -9,6 +9,7 @@ use crate::wave_emul::WaveEmulMode;
 
 use super::origin_lattice::MAX_TRACKED_SGPR;
 use super::rodata_pool::RodataPoolPlan;
+use super::scalar_root_constants::ScalarRootConstBlock;
 use super::types::{
     CbvIndexedHeapSource, LaneIndexedHeapSource, MeshOutputLayout, MrtOutputType,
     Rdna2StageOverride, WgslBindingSource,
@@ -755,8 +756,12 @@ pub(super) struct ProgramPlan {
     pub(super) entry_point: String,
     pub(super) workgroup_size: [u32; 3],
     pub(super) compute_seed_wg_sgprs: Vec<(u8, u32)>,
+    /// Scalar-read console user-data SGPR blocks backed by `RootConstants` uniform bindings (`#663`).
+    pub(super) scalar_root_const_blocks: Vec<ScalarRootConstBlock>,
     pub(super) active_inst_count: usize,
     pub(super) vertex_input_mode: VertexInputMode,
+    /// `true` when a vertex shader reads `v3` (`SV_InstanceID`) before writing it (`#663`).
+    pub(super) vs_uses_instance_index: bool,
     pub(super) vertex_attrs: Vec<VertexInputAttr>,
     pub(super) swappc_fetch_attrs: Vec<SwappcFetchAttr>,
     pub(super) has_buffer_fetch: bool,

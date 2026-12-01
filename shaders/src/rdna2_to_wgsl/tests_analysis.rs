@@ -208,6 +208,7 @@ fn s41_vertex_split_s_mov_b64_self_overwrite_tainted_vsharp_and_root_descriptor_
                 user_sgpr: 19,
                 table_byte_offset: None,
             },
+            WgslBindingSource::RootConstants { user_sgpr: 18 },
         ],
         "bindings: {:?}",
         out.bindings

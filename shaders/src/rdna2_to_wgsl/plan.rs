@@ -21,6 +21,9 @@ use super::origin_lattice::{
     sop1_writes_pair,
 };
 use super::rodata_pool::{RodataPoolPlan, RodataPoolSpec, extract_rodata_pool_dwords};
+use super::scalar_root_constants::{
+    detect_vs_uses_instance_index, infer_scalar_root_const_blocks,
+};
 use super::types::*;
 use super::unresolved_reason::{UnresolvedReason, join_unresolved_reason};
 
@@ -2950,13 +2953,46 @@ pub(super) fn plan_program(
         }
     }
 
+    let vs_uses_instance_index = stage == ShaderStage::Vertex
+        && detect_vs_uses_instance_index(active, &vertex_storage_buf_insts);
+    if vs_uses_instance_index {
+        vgprs.insert(3);
+    }
+
+    let scalar_root_const_blocks = infer_scalar_root_const_blocks(
+        active,
+        stage,
+        is_mesh,
+        &vsharp_fetch_insts,
+        &rodata_smem_const_loads,
+        &rodata_smem_pool_loads,
+        &rodata_buf_loads,
+        &vertex_storage_buf_insts,
+        &smem_rbw_base_sgprs,
+        &compute_seed_wg_sgprs,
+        &cbv_sources,
+        &inst_tex_keys,
+        &inst_samp_keys,
+        &inst_storage_buf_keys,
+        &inst_storage_tex_keys,
+        &inst_storage_buf_dispatches,
+        &inst_storage_tex_dispatches,
+    );
+    for block in &scalar_root_const_blocks {
+        for &(reg, _) in &block.seeded_sgprs {
+            sgprs.insert(reg);
+        }
+    }
+
     ProgramPlan {
         stage,
         entry_point,
         workgroup_size,
         compute_seed_wg_sgprs,
+        scalar_root_const_blocks,
         active_inst_count,
         vertex_input_mode,
+        vs_uses_instance_index,
         vertex_attrs,
         swappc_fetch_attrs,
         has_buffer_fetch,
