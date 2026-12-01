@@ -3491,6 +3491,32 @@ void test_pipeline_replay() {
         CHECK(replay_field(*ex, "unrecordable") == 0);
         CHECK(replay_field(*ex, "hits") == 0);
         errors_first = ex->stats().device_errors;
+        // The registries are keyed by raw handle: a destroyed (or re-created) id drops its entries, so a new object at a
+        // freed address is never described by the dead one's descriptor, and the tables do not grow with the churn.
+        const uint64_t mods = replay_field(*ex, "registry_modules");
+        const uint64_t bgls = replay_field(*ex, "registry_layouts");
+        const uint64_t pls = replay_field(*ex, "registry_pipeline_layouts");
+        CHECK(mods >= 3 && bgls >= 1 && pls >= 1);
+        gpu::CommandEncoder gone;
+        for (uint32_t id : {9811u, 9816u, 9817u, 9812u, 9813u}) gone.destroy_resource(id);
+        run(*ex, gone);
+        CHECK(replay_field(*ex, "registry_modules") == mods - 3);
+        CHECK(replay_field(*ex, "registry_layouts") == bgls - 1);
+        CHECK(replay_field(*ex, "registry_pipeline_layouts") == pls - 1);
+        const uint64_t base = replay_field(*ex, "registry_modules");
+        for (int i = 0; i < 300; ++i) {
+            gpu::CommandEncoder churn;
+            const std::string body = "@fragment fn fs_main() -> @location(0) vec4f { return vec4f(" + std::to_string(i) + ".0, 0.0, 0.0, 1.0); }\n";
+            churn.create_shader_module(9900, GpuShaderStage::Fragment, body.c_str());
+            if (i % 2 == 0) churn.destroy_resource(9900);  // the odd rounds re-create the live id instead
+            run(*ex, churn);
+        }
+        CHECK(replay_field(*ex, "registry_modules") <= base + 1);
+        gpu::CommandEncoder last;
+        last.destroy_resource(9900);
+        run(*ex, last);
+        CHECK(replay_field(*ex, "registry_modules") == base);
+        CHECK(ex->stats().device_errors == errors_first);
     }  // saved on teardown
     CHECK(fs::exists(file, ec));
     {

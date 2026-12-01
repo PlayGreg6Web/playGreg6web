@@ -307,6 +307,9 @@ struct BglEntry {
     // but not created, and never bound (an invalid bind group in a pass invalidates the command buffer).
     bool over_limits = false;
     bool invalid = false;  // Dawn rejected it (or it is over a limit): a pipeline layout using it is never created
+    // Also held by layouts_by_content / manifest_bgls (alive until the device resets, shared by other ids): its
+    // pipeline-replay registry entry outlives this id.
+    bool cached = false;
 };
 
 struct PlEntry {
@@ -3775,6 +3778,7 @@ struct NativeExecutor::Impl {
         // compiles gets the failure now (its entry is rebuilt by the journal replay).
         replay_end();
         replay_recording = false;
+        replay_clear_registries();  // the lost device's handles
         note_lost_inflight();
         if (journal_budget == 0) return fail_fatal("the resource journal is disabled (recovery_journal_bytes = 0)");
         if (journal_overflowed)
@@ -5226,6 +5230,7 @@ struct NativeExecutor::Impl {
             ++stats.bind_groups_destroyed;
         }
         bg_track.erase(id);
+        replay_forget_id(id);
         shaders.erase(id);
         render_pipelines.erase(id);
         compute_pipelines.erase(id);
@@ -5720,6 +5725,7 @@ struct NativeExecutor::Impl {
 
     void create_shader_module(const Packet& p) {
         const auto h = read_payload<GpuCreateShaderModulePayload>(p);
+        replay_forget_id(h.id);
         if (uint64_t{16} + h.code_len > p.payload_bytes) {
             ++stats.op_errors;  // truncated payload
             return;
@@ -7082,6 +7088,7 @@ struct NativeExecutor::Impl {
     bool create_bind_group_layout(const Packet& p) {
         if (p.payload_bytes < sizeof(GpuCreateBindGroupLayoutPayload)) return false;
         const auto h = read_payload<GpuCreateBindGroupLayoutPayload>(p);
+        replay_forget_id(h.id);  // re-creating an id replaces its object
         if (h.flags & GpuLayoutFlags::ManifestReference) {
             // `resolveManifestLayout('bindGroupLayout', contentId)`: the loaded layout-manifest.json's
             // bind_group_layouts[contentId] (nothing loaded: unavailable, as in the replay page).
@@ -7096,6 +7103,7 @@ struct NativeExecutor::Impl {
             BglEntry b;
             b.layout = layout;
             b.entries_known = false;  // `entries: null`
+            b.cached = true;
             for (const reflect::LayoutEntryDesc& d : *entries) {
                 if (d.kind != reflect::LayoutEntryDesc::Kind::Buffer) continue;
                 LayoutEntry me;
@@ -7173,6 +7181,7 @@ struct NativeExecutor::Impl {
             if (b.over_limits) ++stats.over_limit_bind_group_layouts;
         }
         b.invalid = !layout_valid || b.over_limits;
+        b.cached = content && layout_valid;
         if (b.invalid) ++stats.invalid_bind_group_layouts;
         b.entries = std::move(entries);
         bgls[h.id] = std::move(b);
@@ -7183,6 +7192,7 @@ struct NativeExecutor::Impl {
     bool create_pipeline_layout(const Packet& p) {
         if (p.payload_bytes < sizeof(GpuCreatePipelineLayoutPayload)) return false;
         const auto h = read_payload<GpuCreatePipelineLayoutPayload>(p);
+        replay_forget_id(h.id);
         if (h.flags & GpuLayoutFlags::ManifestReference) {
             // `resolveManifestLayout('pipelineLayout', contentId)`: pipeline_layouts[contentId] of the
             // loaded manifest; its meta is the worker's default (no group 0 entries).
@@ -7669,7 +7679,7 @@ struct NativeExecutor::Impl {
     uint64_t replay_unrecordable = 0;
     uint64_t replay_saves = 0;
     uint64_t replay_last_save_ns = 0;
-    std::mutex replay_reg_mu;  // the registries below
+    mutable std::mutex replay_reg_mu;  // the registries below
     std::unordered_map<WGPUShaderModule, std::shared_ptr<const ReplayModule>> replay_modules;
     std::unordered_map<WGPUBindGroupLayout, std::vector<ReplayBglEntry>> replay_bgls;
     std::unordered_map<WGPUPipelineLayout, ReplayLayout> replay_pls;
@@ -7716,6 +7726,36 @@ struct NativeExecutor::Impl {
             replay_text_bytes += src.text.size();
         }
         replay_modules[m.Get()] = std::make_shared<const ReplayModule>(std::move(src));
+    }
+    // The registries are keyed by the raw handle: an entry must not outlive the object (a new object at the freed
+    // address would be described by the dead one's descriptor). The executor's ids drop theirs here when the title
+    // destroys or re-creates the id; a layout cached by content / manifest id lives (and stays registered) until the
+    // device resets. A lookup that finds nothing only makes a pipeline unrecordable, so over-erasing is safe.
+    void replay_forget_id(uint32_t id) {
+        if (!replay_recording) return;
+        WGPUShaderModule module = nullptr;
+        WGPUBindGroupLayout bgl = nullptr;
+        WGPUPipelineLayout pl = nullptr;
+        if (auto it = shaders.find(id); it != shaders.end() && it->second && shader_ready(it->second)) module = it->second->module.Get();  // a worker still owns the module until ready
+        if (auto it = bgls.find(id); it != bgls.end() && !it->second.cached) bgl = it->second.layout.Get();
+        if (auto it = pipeline_layouts.find(id); it != pipeline_layouts.end()) pl = it->second.layout.Get();
+        if (!module && !bgl && !pl) return;
+        std::lock_guard<std::mutex> lock(replay_reg_mu);
+        if (module) {
+            if (auto it = replay_modules.find(module); it != replay_modules.end()) {
+                if (it->second->kind == kReplayModuleText) replay_text_bytes -= std::min(replay_text_bytes, it->second->text.size());
+                replay_modules.erase(it);
+            }
+        }
+        if (bgl) replay_bgls.erase(bgl);
+        if (pl) replay_pls.erase(pl);
+    }
+    void replay_clear_registries() {
+        std::lock_guard<std::mutex> lock(replay_reg_mu);
+        replay_modules.clear();
+        replay_bgls.clear();
+        replay_pls.clear();
+        replay_text_bytes = 0;
     }
     void replay_note_pack_module(const ShaderEntry& e) {
         if (!replay_recording || !e.hash) return;
@@ -7799,6 +7839,7 @@ struct NativeExecutor::Impl {
     void replay_begin() {
         replay_end();
         replay_recording = false;
+        replay_clear_registries();
         if (!pack || options.pipeline_replay == "off" || !device) return;
         replay_pack_id = pack->identity();
         replay_path = options.pipeline_replay;
@@ -8042,12 +8083,20 @@ struct NativeExecutor::Impl {
         };
         const ReplayRun* r = replay_run.get();
         const JoinCounts jc = join_table.counts();
-        char buf[1024];
+        uint64_t reg_modules, reg_bgls, reg_pls;
+        {
+            std::lock_guard<std::mutex> lock(replay_reg_mu);
+            reg_modules = replay_modules.size();
+            reg_bgls = replay_bgls.size();
+            reg_pls = replay_pls.size();
+        }
+        char buf[1152];
         std::snprintf(buf, sizeof buf,
                       "{\"status\": \"%s\", \"loaded\": %llu, \"built\": %llu, \"failed\": %llu, \"skipped\": %llu, "
                       "\"build_ms\": %llu, \"finished_ms\": %llu, \"threads\": %u, \"recorded\": %llu, \"hits\": %llu, "
                       "\"ready_hits\": %llu, \"unrecordable\": %llu, \"saves\": %llu, \"skipped_title\": %llu, \"joined\": %llu, "
-                      "\"joined_failed\": %llu, \"title_after_replay\": %llu, \"title_own\": %llu, \"inflight\": %llu, \"path\": \"",
+                      "\"joined_failed\": %llu, \"title_after_replay\": %llu, \"title_own\": %llu, \"inflight\": %llu, "
+                      "\"registry_modules\": %llu, \"registry_layouts\": %llu, \"registry_pipeline_layouts\": %llu, \"path\": \"",
                       esc(replay_status).c_str(), static_cast<unsigned long long>(replay_loaded),
                       static_cast<unsigned long long>(r ? r->built.load() : 0), static_cast<unsigned long long>(r ? r->failed.load() : 0),
                       static_cast<unsigned long long>(r ? r->skipped.load() : 0),
@@ -8058,7 +8107,9 @@ struct NativeExecutor::Impl {
                       static_cast<unsigned long long>(replay_saves),
                       static_cast<unsigned long long>(r ? r->skipped_title.load() : 0), static_cast<unsigned long long>(jc.joined),
                       static_cast<unsigned long long>(jc.joined_failed), static_cast<unsigned long long>(jc.title_after_replay),
-                      static_cast<unsigned long long>(jc.title_own), static_cast<unsigned long long>(jc.inflight));
+                      static_cast<unsigned long long>(jc.title_own), static_cast<unsigned long long>(jc.inflight),
+                      static_cast<unsigned long long>(reg_modules), static_cast<unsigned long long>(reg_bgls),
+                      static_cast<unsigned long long>(reg_pls));
         return std::string(buf) + esc(replay_path) + "\"}";
     }
 
