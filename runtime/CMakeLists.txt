@@ -773,6 +773,9 @@ else()
     add_executable(test_blob_cache ../tests/test_blob_cache.cpp)
     target_link_libraries(test_blob_cache PRIVATE playgta6_core)
     add_test(NAME test_blob_cache COMMAND test_blob_cache)
+    add_executable(test_alias_scratch_model ../tests/test_alias_scratch_model.cpp)
+    target_link_libraries(test_alias_scratch_model PRIVATE playgta6_core)
+    add_test(NAME test_alias_scratch_model COMMAND test_alias_scratch_model)
 
     # Native WebGPU executor (docs/NATIVE_EXECUTOR_DESIGN.md): consumes the packet stream with Dawn,
     # the WebGPU implementation inside Chrome (BSD-3-Clause). Off by default; when on, the official

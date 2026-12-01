@@ -1,0 +1,422 @@
+// AliasScratchPool (gpu/native_exec/alias_scratch_model.h): pure unit tests for the bounded
+// storage-alias scratch buffer pool (#2419, #663). Covers 1/4-step sub-bucket size classes,
+// per-dispatch reuse, idle-age eviction, soft-budget spike trimming (866 MiB -> <= 64 MiB),
+// borrowed-entry protection, and device-loss teardown. No GPU, no Dawn.
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <set>
+#include <vector>
+
+#include "gpu/native_exec/alias_scratch_model.h"
+
+namespace {
+
+int g_failures = 0;
+
+void check_impl(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL [test_alias_scratch_model.cpp:%d]: %s\n", line, expr);
+        ++g_failures;
+    }
+}
+#define CHECK(expr) check_impl(static_cast<bool>(expr), #expr, __LINE__)
+
+using namespace playgta6::gpu::native_exec;
+
+struct MockBuffer {
+    uint64_t id = 0;
+    uint64_t bytes = 0;
+};
+
+struct MockFactory {
+    uint64_t next_id = 1;
+    uint64_t created_count = 0;
+    uint64_t created_bytes = 0;
+
+    MockBuffer operator()(uint64_t class_bytes) {
+        ++created_count;
+        created_bytes += class_bytes;
+        return MockBuffer{next_id++, class_bytes};
+    }
+};
+
+constexpr uint64_t kKiB = uint64_t{1} << 10;
+constexpr uint64_t kMiB = uint64_t{1} << 20;
+
+void test_size_classes_and_overflow() {
+    // Minimum class is 256 B; <= 1 KiB uses exact 256 B linear steps.
+    CHECK(alias_scratch_size_class(0) == 256);
+    CHECK(alias_scratch_size_class(1) == 256);
+    CHECK(alias_scratch_size_class(255) == 256);
+    CHECK(alias_scratch_size_class(256) == 256);
+    CHECK(alias_scratch_size_class(257) == 512);
+    CHECK(alias_scratch_size_class(512) == 512);
+    CHECK(alias_scratch_size_class(513) == 768);
+    CHECK(alias_scratch_size_class(768) == 768);
+    CHECK(alias_scratch_size_class(769) == 1024);
+    CHECK(alias_scratch_size_class(1024) == 1024);
+
+    // 1/4-step sub-buckets immediately above 1 KiB: 1280, 1536, 1792, 2048.
+    CHECK(alias_scratch_size_class(1025) == 1280);
+    CHECK(alias_scratch_size_class(1280) == 1280);
+    CHECK(alias_scratch_size_class(1281) == 1536);
+    CHECK(alias_scratch_size_class(1536) == 1536);
+    CHECK(alias_scratch_size_class(1537) == 1792);
+    CHECK(alias_scratch_size_class(1792) == 1792);
+    CHECK(alias_scratch_size_class(1793) == 2048);
+    CHECK(alias_scratch_size_class(2048) == 2048);
+    CHECK(alias_scratch_size_class(2049) == 2560);
+
+    // 64 MiB..128 MiB band: 64M, 80M, 96M, 112M, 128M (instead of jumping 65M -> 128M).
+    CHECK(alias_scratch_size_class(64 * kMiB) == 64 * kMiB);
+    CHECK(alias_scratch_size_class(64 * kMiB + 1) == 80 * kMiB);
+    CHECK(alias_scratch_size_class(65 * kMiB) == 80 * kMiB);
+    CHECK(alias_scratch_size_class(80 * kMiB) == 80 * kMiB);
+    CHECK(alias_scratch_size_class(80 * kMiB + 1) == 96 * kMiB);
+    CHECK(alias_scratch_size_class(96 * kMiB) == 96 * kMiB);
+    CHECK(alias_scratch_size_class(96 * kMiB + 1) == 112 * kMiB);
+    CHECK(alias_scratch_size_class(112 * kMiB) == 112 * kMiB);
+    CHECK(alias_scratch_size_class(112 * kMiB + 1) == 128 * kMiB);
+    CHECK(alias_scratch_size_class(128 * kMiB) == 128 * kMiB);
+
+    // Sweep every power-of-2 band across the full 64-bit representable range:
+    // verify alignment, >= requested, <= 25% overhead (> 1 KiB), strict monotonicity,
+    // and dense 1-to-1 class indices [0, kAliasScratchNumClasses).
+    uint64_t prev_bytes = 0;
+    uint16_t expected_index = 0;
+    for (uint64_t s = 256; s <= 1024; s += 256) {
+        const AliasScratchClass c = alias_scratch_classify(s);
+        CHECK(c.index == expected_index++);
+        CHECK(c.bytes == s);
+        CHECK((c.bytes % kAliasScratchAlignment) == 0);
+        CHECK(c.bytes > prev_bytes);
+        prev_bytes = c.bytes;
+    }
+
+    for (unsigned bit = 10; bit <= 63; ++bit) {
+        const uint64_t base = uint64_t{1} << bit;
+        const uint64_t step = base >> kAliasScratchSubBucketShift;
+        const unsigned max_sub = (bit == 63) ? 3u : 4u;
+        for (unsigned k = 1; k <= max_sub; ++k) {
+            const uint64_t exact = base + uint64_t{k} * step;
+            const uint64_t lo = base + uint64_t{k - 1} * step + 1;
+            const AliasScratchClass c_lo = alias_scratch_classify(lo);
+            const AliasScratchClass c_hi = alias_scratch_classify(exact);
+            CHECK(c_lo.index == expected_index);
+            CHECK(c_hi.index == expected_index);
+            CHECK(c_lo.bytes == exact);
+            CHECK(c_hi.bytes == exact);
+            CHECK((exact % kAliasScratchAlignment) == 0);
+            CHECK(exact > prev_bytes);
+            CHECK(c_lo.bytes >= lo);
+            // Overhead strictly < 25%: (bytes - lo) * 4 < lo (avoiding uint64_t overflow via division).
+            CHECK((c_lo.bytes - lo) <= (lo - 1) / 4);
+            prev_bytes = exact;
+            ++expected_index;
+        }
+    }
+    CHECK(expected_index == kAliasScratchNumClasses);
+    CHECK(prev_bytes == kAliasScratchMaxBytes);
+
+    // Overflow safety: sizes above kAliasScratchMaxBytes never wrap, never loop, and return 0.
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    CHECK(alias_scratch_classify(kAliasScratchMaxBytes).bytes == kAliasScratchMaxBytes);
+    CHECK(alias_scratch_classify(kAliasScratchMaxBytes).index == kAliasScratchNumClasses - 1);
+    CHECK(alias_scratch_classify(kAliasScratchMaxBytes + 1).bytes == 0);
+    CHECK(alias_scratch_classify(kMax - 255).bytes == 0);
+    CHECK(alias_scratch_classify(kMax - 1).bytes == 0);
+    CHECK(alias_scratch_classify(kMax).bytes == 0);
+
+    // acquire() rejects overflow without invoking create_fn or mutating stats.
+    AliasScratchPool<MockBuffer> pool;
+    MockFactory factory;
+    const MockBuffer bad = pool.acquire(kMax, /*current_frame=*/1, factory);
+    CHECK(bad.id == 0 && bad.bytes == 0);
+    CHECK(factory.created_count == 0);
+    CHECK(pool.empty() && pool.stats().misses == 0 && pool.stats().hits == 0);
+}
+
+void test_dispatch_reuse() {
+    AliasScratchPool<MockBuffer> pool;
+    MockFactory factory;
+
+    // Dispatch 1: needs two 4 KiB buffers (e.g. twin writer cur + base) and one 1 MiB copy buffer.
+    pool.begin_dispatch();
+    const MockBuffer a1 = pool.acquire(3600, /*frame=*/1, factory);      // (3584, 4096] -> 4096
+    const MockBuffer a2 = pool.acquire(4000, /*frame=*/1, factory);      // (3584, 4096] -> 4096
+    const MockBuffer b1 = pool.acquire(900 * kKiB, /*frame=*/1, factory);  // (896 KiB, 1024 KiB] -> 1 MiB
+    CHECK(a1.bytes == 4096 && a2.bytes == 4096);
+    CHECK(a1.id != a2.id);
+    CHECK(b1.bytes == 1 * kMiB);
+    CHECK(factory.created_count == 3);
+    CHECK(pool.active_buckets() == 2);
+    CHECK(pool.borrowed_buckets() == 2);
+    CHECK(pool.stats().misses == 3 && pool.stats().hits == 0);
+    CHECK(pool.live_count() == 3);
+    CHECK(pool.live_bytes() == 4096 * 2 + 1 * kMiB);
+    pool.end_dispatch();
+    CHECK(pool.borrowed_buckets() == 0);
+
+    // Dispatch 2..10: repeat same shape across frames -> 0 new creates, identical handles reused.
+    for (uint64_t f = 2; f <= 10; ++f) {
+        pool.begin_dispatch();
+        const MockBuffer r1 = pool.acquire(3800, f, factory);
+        const MockBuffer r2 = pool.acquire(4096, f, factory);
+        const MockBuffer r3 = pool.acquire(950 * kKiB, f, factory);
+        CHECK(r1.id == a1.id);
+        CHECK(r2.id == a2.id);
+        CHECK(r3.id == b1.id);
+    }
+    pool.end_dispatch();
+    CHECK(factory.created_count == 3);
+    CHECK(pool.stats().misses == 3);
+    CHECK(pool.stats().hits == 9 * 3);
+    CHECK(pool.live_count() == 3);
+    CHECK(pool.peak_bytes() == 4096 * 2 + 1 * kMiB);
+}
+
+void test_idle_age_eviction_and_borrow_protection() {
+    AliasScratchPool<MockBuffer> pool;
+    MockFactory factory;
+    std::vector<uint64_t> destroyed;
+    auto on_destroy = [&](MockBuffer& b) { destroyed.push_back(b.id); };
+
+    // Frame 10: allocate 2 buffers in the 4 KiB class and 1 buffer in the 1 MiB class.
+    pool.begin_dispatch();
+    const MockBuffer k0 = pool.acquire(4096, 10, factory);
+    const MockBuffer k1 = pool.acquire(4096, 10, factory);
+    const MockBuffer m0 = pool.acquire(1 * kMiB, 10, factory);
+    pool.end_dispatch();
+
+    // Frame 20: touch only k0 (first 4 KiB buffer); k1 and m0 stay at last_used_frame = 10.
+    pool.begin_dispatch();
+    const MockBuffer k0_again = pool.acquire(4096, 20, factory);
+    CHECK(k0_again.id == k0.id);
+    pool.end_dispatch();
+
+    // Frame 25: age of k1 and m0 is 15 (< 16) -> nothing evicted.
+    CHECK(pool.trim_idle(/*frame=*/25, /*soft_budget=*/64 * kMiB, /*idle_frames=*/16, on_destroy) == 0);
+    CHECK(destroyed.empty());
+    CHECK(pool.live_count() == 3);
+
+    // Non-monotonic frame (frame 5 < last_used_frame 20): saturates age to 0, no underflow eviction.
+    CHECK(pool.trim_idle(/*frame=*/5, /*soft_budget=*/64 * kMiB, /*idle_frames=*/16, on_destroy) == 0);
+    CHECK(destroyed.empty());
+    CHECK(pool.live_count() == 3);
+
+    // Frame 26: k1 and m0 reach age 16 (>= 16) and are evicted; k0 (age 6) survives!
+    const size_t n = pool.trim_idle(/*frame=*/26, /*soft_budget=*/64 * kMiB, /*idle_frames=*/16, on_destroy);
+    CHECK(n == 2);
+    CHECK(destroyed.size() == 2);
+    CHECK(std::find(destroyed.begin(), destroyed.end(), k1.id) != destroyed.end());
+    CHECK(std::find(destroyed.begin(), destroyed.end(), m0.id) != destroyed.end());
+    CHECK(std::find(destroyed.begin(), destroyed.end(), k0.id) == destroyed.end());
+    CHECK(pool.live_count() == 1);
+    CHECK(pool.live_bytes() == 4096);
+    CHECK(pool.active_buckets() == 1);
+    CHECK(pool.stats().evictions == 2);
+    CHECK(pool.stats().evicted_bytes == 4096 + 1 * kMiB);
+
+    // Borrow protection: borrow k0 and do NOT call end_dispatch(); even with idle_frames == 0
+    // and soft_budget == 0 at frame 1000, the currently borrowed entry MUST NOT be evicted!
+    pool.begin_dispatch();
+    const MockBuffer borrowed = pool.acquire(4096, 26, factory);
+    CHECK(borrowed.id == k0.id);
+    CHECK(pool.borrowed_buckets() == 1);
+    CHECK(pool.trim_idle(/*frame=*/1000, /*soft_budget=*/0, /*idle_frames=*/0, on_destroy) == 0);
+    CHECK(pool.live_count() == 1);
+    CHECK(pool.live_bytes() == 4096);
+
+    // Once end_dispatch() returns the borrow, the next trim_idle evicts it cleanly.
+    pool.end_dispatch();
+    CHECK(pool.trim_idle(/*frame=*/1000, /*soft_budget=*/64 * kMiB, /*idle_frames=*/16, on_destroy) == 1);
+    CHECK(pool.empty());
+    CHECK(pool.live_bytes() == 0);
+    CHECK(pool.active_buckets() == 0);
+    CHECK(destroyed.size() == 3 && destroyed.back() == k0.id);
+}
+
+void test_soft_budget_pressure_866mib_spike() {
+    AliasScratchPool<MockBuffer> pool;
+    MockFactory factory;
+    std::vector<MockBuffer> destroyed;
+    auto on_destroy = [&](MockBuffer& b) { destroyed.push_back(b); };
+
+    // Frame 100: steady working set (32 MiB) plus a massive aliasing spike pushing total > 866 MiB.
+    pool.begin_dispatch();
+    const MockBuffer steady1 = pool.acquire(16 * kMiB, 100, factory);  // 16 MiB
+    const MockBuffer steady2 = pool.acquire(15 * kMiB, 100, factory);  // (14 MiB, 16 MiB] -> 16 MiB
+    // Burst buffers across multiple sub-buckets totaling 864 MiB (pool total = 896 MiB > 866 MiB):
+    // 5x 128 MiB (= 640 MiB) + 1x 96 MiB + 1x 80 MiB + 1x 48 MiB (= 224 MiB) -> 864 MiB burst.
+    for (int i = 0; i < 5; ++i) {
+        const MockBuffer b = pool.acquire(115 * kMiB, 100, factory);  // rounds to 128 MiB
+        CHECK(b.bytes == 128 * kMiB);
+    }
+    CHECK(pool.acquire(85 * kMiB, 100, factory).bytes == 96 * kMiB);
+    CHECK(pool.acquire(65 * kMiB, 100, factory).bytes == 80 * kMiB);
+    CHECK(pool.acquire(45 * kMiB, 100, factory).bytes == 48 * kMiB);
+    pool.end_dispatch();
+
+    const uint64_t spike_total = 32 * kMiB + 5 * 128 * kMiB + 96 * kMiB + 80 * kMiB + 48 * kMiB;
+    CHECK(spike_total == 896 * kMiB);
+    CHECK(pool.live_bytes() == spike_total);
+    CHECK(pool.peak_bytes() == spike_total);
+    CHECK(pool.live_count() == 10);
+
+    // Frame 101 (age = 1 < 2): working set reused, spike buffers are only 1 frame old -> protected!
+    pool.begin_dispatch();
+    CHECK(pool.acquire(16 * kMiB, 101, factory).id == steady1.id);
+    CHECK(pool.acquire(15 * kMiB, 101, factory).id == steady2.id);
+    pool.end_dispatch();
+    CHECK(pool.trim_idle(/*frame=*/101, kAliasScratchDefaultSoftBudgetBytes, kAliasScratchDefaultIdleFrames,
+                         on_destroy) == 0);
+    CHECK(pool.live_bytes() == spike_total);
+
+    // Frame 102 (spike buffers are now 2 frames old; working set touched on frame 102 -> age 0):
+    // Soft-budget pressure evicts all 8 spike buffers down to <= 64 MiB while preserving steady1 & steady2!
+    pool.begin_dispatch();
+    CHECK(pool.acquire(16 * kMiB, 102, factory).id == steady1.id);
+    CHECK(pool.acquire(15 * kMiB, 102, factory).id == steady2.id);
+    pool.end_dispatch();
+
+    const size_t evicted = pool.trim_idle(/*frame=*/102, on_destroy);
+    CHECK(evicted == 8);
+    CHECK(pool.live_bytes() == 32 * kMiB);
+    CHECK(pool.live_bytes() <= kAliasScratchDefaultSoftBudgetBytes);
+    CHECK(pool.live_count() == 2);
+    CHECK(pool.peak_bytes() == spike_total);
+    CHECK(pool.stats().evictions == 8);
+    CHECK(pool.stats().evicted_bytes == 864 * kMiB);
+    // Verify largest-first tie-breaking on equal age (frame 100): 128 MiB buffers evicted before 96/80/48 MiB.
+    CHECK(destroyed.size() == 8);
+    CHECK(destroyed[0].bytes == 128 * kMiB);
+    CHECK(destroyed[5].bytes == 96 * kMiB);
+    CHECK(destroyed[6].bytes == 80 * kMiB);
+    CHECK(destroyed[7].bytes == 48 * kMiB);
+    for (const MockBuffer& b : destroyed) {
+        CHECK(b.id != steady1.id && b.id != steady2.id);
+    }
+
+    // Frame 103: steady working set still hits with 0 new creates.
+    const uint64_t creates_before = factory.created_count;
+    pool.begin_dispatch();
+    CHECK(pool.acquire(16 * kMiB, 103, factory).id == steady1.id);
+    CHECK(pool.acquire(15 * kMiB, 103, factory).id == steady2.id);
+    pool.end_dispatch();
+    CHECK(factory.created_count == creates_before);
+}
+
+void test_soft_budget_oldest_first_lru_order() {
+    AliasScratchPool<MockBuffer> pool;
+    MockFactory factory;
+    std::vector<MockBuffer> destroyed;
+    auto on_destroy = [&](MockBuffer& b) { destroyed.push_back(b); };
+
+    // Allocate 32 MiB at frame 1, 48 MiB at frame 3, 40 MiB at frame 5 (total 120 MiB > 64 MiB).
+    pool.begin_dispatch();
+    const MockBuffer f1 = pool.acquire(30 * kMiB, 1, factory);  // 32 MiB
+    pool.end_dispatch();
+
+    pool.begin_dispatch();
+    const MockBuffer f3 = pool.acquire(45 * kMiB, 3, factory);  // 48 MiB
+    pool.end_dispatch();
+
+    pool.begin_dispatch();
+    const MockBuffer f5 = pool.acquire(38 * kMiB, 5, factory);  // 40 MiB
+    pool.end_dispatch();
+
+    CHECK(f1.bytes == 32 * kMiB && f3.bytes == 48 * kMiB && f5.bytes == 40 * kMiB);
+    CHECK(pool.live_count() == 3 && pool.live_bytes() == 120 * kMiB);
+
+    // At frame 7 (all have age >= 2, none >= 16): soft budget 64 MiB needs to shed 56 MiB.
+    // Strict LRU evicts f1 (frame 1, 32 MiB) FIRST even though f3 (frame 3, 48 MiB) is larger,
+    // then evicts f3 (frame 3, 48 MiB) to drop from 88 MiB -> 40 MiB <= 64 MiB, keeping f5!
+    const size_t evicted = pool.trim_idle(/*frame=*/7, 64 * kMiB, 16, on_destroy);
+    CHECK(evicted == 2);
+    CHECK(destroyed.size() == 2);
+    CHECK(destroyed[0].id == f1.id);
+    CHECK(destroyed[1].id == f3.id);
+    CHECK(pool.live_count() == 1);
+    CHECK(pool.live_bytes() == 40 * kMiB);
+
+    // Next dispatch reuses f5.
+    pool.begin_dispatch();
+    CHECK(pool.acquire(38 * kMiB, 8, factory).id == f5.id);
+    pool.end_dispatch();
+}
+
+void test_device_loss_clear() {
+    AliasScratchPool<MockBuffer> pool;
+    MockFactory factory;
+
+    // Populate multiple buckets; leave one bucket actively borrowed to verify clear() tears down both.
+    pool.begin_dispatch();
+    const MockBuffer b1 = pool.acquire(512, 1, factory);
+    const MockBuffer b2 = pool.acquire(512, 1, factory);
+    const MockBuffer b3 = pool.acquire(65 * kMiB, 1, factory);
+    pool.end_dispatch();
+
+    pool.begin_dispatch();
+    const MockBuffer b1_borrowed = pool.acquire(512, 2, factory);
+    CHECK(b1_borrowed.id == b1.id);
+    CHECK(pool.borrowed_buckets() == 1);
+    CHECK(pool.active_buckets() == 2);
+
+    std::set<uint64_t> torn_down;
+    uint64_t seen_live_during_cb = std::numeric_limits<uint64_t>::max();
+    pool.clear([&](MockBuffer& b) {
+        CHECK(torn_down.insert(b.id).second);  // every handle destroyed exactly once
+        seen_live_during_cb = pool.live_count();
+    });
+
+    CHECK(torn_down.size() == 3);
+    CHECK(torn_down.count(b1.id) == 1);
+    CHECK(torn_down.count(b2.id) == 1);
+    CHECK(torn_down.count(b3.id) == 1);
+    CHECK(seen_live_during_cb == 0);
+    CHECK(pool.empty());
+    CHECK(pool.live_count() == 0);
+    CHECK(pool.live_bytes() == 0);
+    CHECK(pool.active_buckets() == 0);
+    CHECK(pool.borrowed_buckets() == 0);
+    // Cumulative telemetry preserved across device-loss recovery; clear() is teardown, not eviction.
+    CHECK(pool.peak_bytes() == 512 * 2 + 80 * kMiB);
+    CHECK(pool.stats().misses == 3);
+    CHECK(pool.stats().hits == 1);
+    CHECK(pool.stats().evictions == 0);
+
+    // Pool is cleanly reusable after device recovery.
+    pool.begin_dispatch();
+    const MockBuffer post = pool.acquire(512, 3, factory);
+    CHECK(post.id != b1.id && post.id != b2.id);
+    CHECK(pool.live_count() == 1 && pool.live_bytes() == 512);
+    pool.end_dispatch();
+
+    // No-callback clear() overload also resets cleanly.
+    pool.clear();
+    CHECK(pool.empty() && pool.live_bytes() == 0);
+
+    // reset_stats() zeroes cumulative counters cleanly.
+    pool.reset_stats();
+    CHECK(pool.stats().hits == 0 && pool.stats().misses == 0 && pool.stats().evictions == 0 &&
+          pool.stats().evicted_bytes == 0 && pool.stats().peak_bytes == 0);
+}
+
+}  // namespace
+
+int main() {
+    test_size_classes_and_overflow();
+    test_dispatch_reuse();
+    test_idle_age_eviction_and_borrow_protection();
+    test_soft_budget_pressure_866mib_spike();
+    test_soft_budget_oldest_first_lru_order();
+    test_device_loss_clear();
+    if (g_failures) {
+        std::fprintf(stderr, "%d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("test_alias_scratch_model: all checks passed\n");
+    return 0;
+}
