@@ -76,6 +76,53 @@ public:
         skip_ws();
         if (i_ != s_.size()) err("unexpected trailing characters");
     }
+    size_t pos() const { return i_; }
+    bool eof() const { return i_ >= s_.size(); }
+    char peek() const { return i_ < s_.size() ? s_[i_] : '\0'; }
+    void consume_ws() { skip_ws(); }
+    void expect_eof() {
+        skip_ws();
+        if (i_ != s_.size()) err("unexpected trailing characters");
+    }
+    void parse_value(Json* out, int depth) { value(out, depth); }
+    void skip(int depth) { skip_value(depth); }
+
+    // Stream a JSON object starting at the current '{', invoking `on_member(key)` with the parser
+    // positioned at the start of the member's value (after ':'). `on_member` must consume the value
+    // and return true to continue or false to stop scanning early.
+    template <class Fn>
+    bool stream_object(int depth, Fn&& on_member) {
+        if (depth > 256) err("nesting too deep");
+        if (i_ >= s_.size() || s_[i_] != '{') err("expected '{'");
+        ++i_;
+        skip_ws();
+        if (i_ < s_.size() && s_[i_] == '}') {
+            ++i_;
+            return true;
+        }
+        std::string key;
+        for (;;) {
+            skip_ws();
+            if (i_ >= s_.size() || s_[i_] != '"') err("expected a key");
+            key.clear();
+            string(&key);
+            skip_ws();
+            if (i_ >= s_.size() || s_[i_] != ':') err("expected ':'");
+            ++i_;
+            skip_ws();
+            if (!on_member(key)) return false;
+            skip_ws();
+            if (i_ < s_.size() && s_[i_] == ',') {
+                ++i_;
+                continue;
+            }
+            if (i_ < s_.size() && s_[i_] == '}') {
+                ++i_;
+                return true;
+            }
+            err("expected ',' or '}'");
+        }
+    }
 
 private:
     std::string_view s_;
@@ -160,8 +207,35 @@ private:
             }
         }
     }
-    void number(Json* out) {
-        const size_t start = i_;
+    void skip_string() {
+        ++i_;  // opening quote
+        for (;;) {
+            if (i_ >= s_.size()) err("unterminated string");
+            const unsigned char c = static_cast<unsigned char>(s_[i_++]);
+            if (c == '"') return;
+            if (c < 0x20) err("control character in string");
+            if (c != '\\') continue;
+            if (i_ >= s_.size()) err("unterminated escape");
+            const char e = s_[i_++];
+            switch (e) {
+                case '"':
+                case '\\':
+                case '/':
+                case 'b':
+                case 'f':
+                case 'n':
+                case 'r':
+                case 't':
+                    break;
+                case 'u':
+                    (void)hex4();
+                    break;
+                default:
+                    err("bad escape");
+            }
+        }
+    }
+    void skip_number() {
         if (i_ < s_.size() && s_[i_] == '-') ++i_;
         if (i_ >= s_.size()) err("bad number");
         if (s_[i_] == '0') {
@@ -182,9 +256,77 @@ private:
             if (i_ >= s_.size() || s_[i_] < '0' || s_[i_] > '9') err("bad number");
             while (i_ < s_.size() && s_[i_] >= '0' && s_[i_] <= '9') ++i_;
         }
+    }
+    void number(Json* out) {
+        const size_t start = i_;
+        skip_number();
         const std::string tok(s_.substr(start, i_ - start));
         out->t = Json::T::Num;
         out->n = std::strtod(tok.c_str(), nullptr);
+    }
+    void skip_value(int depth) {
+        if (depth > 256) err("nesting too deep");
+        if (i_ >= s_.size()) err("unexpected end");
+        const char c = s_[i_];
+        if (c == '{') {
+            ++i_;
+            skip_ws();
+            if (i_ < s_.size() && s_[i_] == '}') {
+                ++i_;
+                return;
+            }
+            for (;;) {
+                skip_ws();
+                if (i_ >= s_.size() || s_[i_] != '"') err("expected a key");
+                skip_string();
+                skip_ws();
+                if (i_ >= s_.size() || s_[i_] != ':') err("expected ':'");
+                ++i_;
+                skip_ws();
+                skip_value(depth + 1);
+                skip_ws();
+                if (i_ < s_.size() && s_[i_] == ',') {
+                    ++i_;
+                    continue;
+                }
+                if (i_ < s_.size() && s_[i_] == '}') {
+                    ++i_;
+                    return;
+                }
+                err("expected ',' or '}'");
+            }
+        } else if (c == '[') {
+            ++i_;
+            skip_ws();
+            if (i_ < s_.size() && s_[i_] == ']') {
+                ++i_;
+                return;
+            }
+            for (;;) {
+                skip_ws();
+                skip_value(depth + 1);
+                skip_ws();
+                if (i_ < s_.size() && s_[i_] == ',') {
+                    ++i_;
+                    continue;
+                }
+                if (i_ < s_.size() && s_[i_] == ']') {
+                    ++i_;
+                    return;
+                }
+                err("expected ',' or ']'");
+            }
+        } else if (c == '"') {
+            skip_string();
+        } else if (c == 't') {
+            if (!lit("true")) err("bad literal");
+        } else if (c == 'f') {
+            if (!lit("false")) err("bad literal");
+        } else if (c == 'n') {
+            if (!lit("null")) err("bad literal");
+        } else {
+            skip_number();
+        }
     }
     // A JS object lists canonical array-index keys (decimal, no leading zero, < 2^32 - 1) first in
     // ascending order, then the other keys in insertion order.
@@ -415,7 +557,9 @@ inline const char* view_dim_name(uint8_t c) {
     return c < 7 ? k[c] : "";
 }
 inline std::optional<uint8_t> view_dim_code(std::string_view n, bool storage) {
-    static const std::pair<const char*, uint8_t> k[6] = {{"1d", 1}, {"2d", 2}, {"2d-array", 3}, {"cube", 4}, {"cube-array", 5}, {"3d", 6}};
+    static const std::pair<const char*, uint8_t> k[6] = {
+        {"1d", uint8_t{1}}, {"2d", uint8_t{2}}, {"2d-array", uint8_t{3}},
+        {"cube", uint8_t{4}}, {"cube-array", uint8_t{5}}, {"3d", uint8_t{6}}};
     for (const auto& e : k)
         if (n == e.first) {
             if (storage && (e.second == 4 || e.second == 5)) return std::nullopt;
@@ -972,6 +1116,307 @@ inline void parse_ps_inputs(const Json* raw, const std::string& stage, const std
     }
 }
 
+inline std::shared_ptr<StageRecord> parse_single_sidecar_stage(
+    const std::string& hash_key, uint64_t hash, const Json& rs, uint32_t version) {
+    const std::string st_path = "stages[\"" + hash_key + "\"]";
+    if (!rs.is_obj()) fail("stage record must be an object", st_path);
+
+    auto stage = normalize_stage_name(rs.get("stage"), true);
+    if (!stage) fail("unsupported shader stage (expected \"vertex\", \"fragment\", \"pixel\", or \"compute\")", st_path + ".stage");
+    const uint32_t visibility = stage_visibility(*stage);
+
+    const Json* mesh = first_defined(rs.get("mesh_output"), rs.get("meshOutput"));
+    if (mesh && !mesh->is_null()) parse_mesh_output_layout(*mesh, st_path + ".mesh_output");
+    const Json* rta = rs.get("rt_arena");
+    if (rta && !is_bool(rta)) fail("rt_arena must be a boolean", st_path + ".rt_arena");
+
+    const Json* bindings_j = rs.get("bindings");
+    if (!bindings_j || !bindings_j->is_arr()) fail("bindings must be an array", st_path + ".bindings");
+
+    std::set<std::pair<uint32_t, uint32_t>> seen_slots;
+    std::map<uint32_t, std::vector<LayoutEntryDesc>> group_entries;
+    int64_t max_group = -1;
+    bool layout_complete = true;
+    for (size_t i = 0; i < bindings_j->a.size(); ++i) {
+        const Json& b = bindings_j->a[i];
+        const std::string bp = st_path + ".bindings[" + std::to_string(i) + "]";
+        if (!b.is_obj()) fail("binding record must be an object", bp);
+        if (!is_u32_int(b.get("group"))) fail("invalid group", bp + ".group");
+        if (!is_u32_int(b.get("binding"))) fail("invalid binding", bp + ".binding");
+        const uint32_t group = as_u32(b.get("group")), binding = as_u32(b.get("binding"));
+        const Json* bsrc = b.get("source");
+        if (bsrc && bsrc->is_obj() && bsrc->get("rt_arena") && bsrc->get("rt_arena")->t == Json::T::Bool && bsrc->get("rt_arena")->b) {
+            parse_binding_source(*bsrc, bp + ".source", version, std::string());
+            if (group != kRtArenaGroup || binding < kRtArenaFirstBinding || binding > kRtArenaLastBinding)
+                fail("an rt_arena binding must be group 3, binding 16..21", bp);
+            continue;  // runtime-owned, not part of the layout
+        }
+        if (!seen_slots.insert({group, binding}).second)
+            fail("duplicate binding at @group(" + std::to_string(group) + ") @binding(" + std::to_string(binding) + ")", bp);
+        const Json* name = b.get("name");
+        if (name && !name->is_null() && !is_str(name)) fail("name must be a string or null", bp + ".name");
+        const Json* kind_j = b.get("kind");
+        if (!is_str(kind_j)) fail("kind must be a string", bp + ".kind");
+        SidecarBinding rec;
+        rec.group = group;
+        rec.binding = binding;
+        rec.kind = sidecar_kind(kind_j->s);
+        if (rec.kind.empty()) fail("unknown binding kind \"" + kind_j->s + "\"", bp + ".kind");
+        if (!bsrc || bsrc->is_null()) fail("binding source is required in stage reflection sidecar", bp + ".source");
+        parse_binding_source(*bsrc, bp + ".source", version, rec.kind);
+
+        const Json* mbs = first_defined(b.get("min_binding_size_bytes"), b.get("minBindingSizeBytes"));
+        if (mbs && !mbs->is_null()) {
+            if (!is_u32_int(mbs)) fail("min_binding_size_bytes must be a non-negative uint32 safe integer", bp + ".min_binding_size_bytes");
+            rec.min_binding_size = as_u32(mbs);
+        }
+        const Json* sf = first_defined(b.get("storage_format"), b.get("storageFormat"));
+        if (sf && !sf->is_null()) {
+            if ((!is_str(sf) || sf->s.empty()) && !is_u32_int(sf))
+                fail("storage_format must be a non-empty string or non-negative integer", bp + ".storage_format");
+            if (is_str(sf)) rec.storage_format = sf->s;  // an integer code leaves the layout entry out (typeof !== 'string')
+        }
+        const bool is_tex = rec.kind == "texture", is_stex = rec.kind == "storage_texture";
+        const Json* vd = first_defined(b.get("view_dimension"), b.get("viewDimension"));
+        if (is_tex || is_stex) {
+            uint8_t code = 2;
+            if (vd && !vd->is_null()) {
+                if (!is_str(vd)) fail("view_dimension must be a string", bp + ".view_dimension");
+                auto c = view_dim_code(dash_norm(vd->s), is_stex);
+                if (!c) fail("invalid view_dimension \"" + vd->s + "\"", bp + ".view_dimension");
+                code = *c;
+            }
+            rec.view_dim = code;
+        }
+        const Json* stj = first_defined(b.get("sample_type"), b.get("sampleType"));
+        if (is_tex) {
+            uint8_t code = 0;
+            if (stj && !stj->is_null()) {
+                if (!is_str(stj)) fail("sample_type must be a string", bp + ".sample_type");
+                auto c = sample_type_code(dash_norm(stj->s));
+                if (!c) fail("invalid sample_type \"" + stj->s + "\"", bp + ".sample_type");
+                code = *c;
+            }
+            rec.sample_type = code;
+        }
+        const Json* msj = b.get("multisampled");
+        if (msj && !is_bool(msj)) fail("multisampled must be a boolean", bp + ".multisampled");
+        rec.multisampled = msj && msj->b;
+        if (is_tex && rec.multisampled && rec.view_dim != 2) fail("multisampled texture must have view_dimension \"2d\"", bp + ".view_dimension");
+
+        if (auto entry = sidecar_layout_entry(rec, visibility)) {
+            max_group = std::max<int64_t>(max_group, group);
+            group_entries[group].push_back(std::move(*entry));
+        } else {
+            layout_complete = false;
+        }
+    }
+
+    auto rec = std::make_shared<StageRecord>();
+    rec->from_sidecar = true;
+    if (max_group >= 0) {
+        if (max_group >= static_cast<int64_t>(kMaxReflectedGroups))
+            fail("bind group index " + std::to_string(max_group) + " exceeds reflection limit 64", st_path + ".bindings");
+        rec->group_layouts.resize(static_cast<size_t>(max_group) + 1);
+        for (auto& g : group_entries) {
+            auto& v = g.second;
+            std::stable_sort(v.begin(), v.end(), [](const LayoutEntryDesc& x, const LayoutEntryDesc& y) { return x.binding < y.binding; });
+            rec->group_layouts[g.first] = std::move(v);
+        }
+    }
+
+    const Json* vi = first_defined(rs.get("vertex_inputs"), rs.get("vertexInputs"));
+    if (vi && !vi->is_null()) {
+        if (!vi->is_arr()) fail("vertex_inputs must be an array", st_path + ".vertex_inputs");
+        for (size_t i = 0; i < vi->a.size(); ++i)
+            rec->vertex_inputs.push_back(parse_sidecar_vertex_input(vi->a[i], st_path + ".vertex_inputs[" + std::to_string(i) + "]"));
+        std::stable_sort(rec->vertex_inputs.begin(), rec->vertex_inputs.end(),
+                         [](const VertexInputRec& x, const VertexInputRec& y) { return x.location < y.location; });
+    }
+    parse_vs_outputs(first_defined(rs.get("vs_outputs"), rs.get("vsOutputs")), *stage, st_path + ".vs_outputs", &rec->vs_outputs);
+    parse_ps_inputs(first_defined(rs.get("ps_inputs"), rs.get("psInputs")), *stage, st_path + ".ps_inputs", &rec->ps_inputs);
+    check_vertex_input_mode(rs, st_path);
+
+    const Json* ep = rs.get("entry_point");
+    const Json* ep2 = rs.get("entryPoint");
+    rec->has_explicit_entry_point = nonempty_str(ep) || nonempty_str(ep2);
+    rec->entry_point = nonempty_str(ep) ? ep->s : nonempty_str(ep2) ? ep2->s
+                       : *stage == "vertex" ? "vs_main" : *stage == "fragment" ? "fs_main" : "cs_main";
+    const Json* nm = rs.get("name");
+    if (nonempty_str(nm)) rec->name = nm->s;
+    rec->hash = hash;
+    rec->hash_hex = format_hash(hash);
+    rec->stage = *stage;
+    rec->visibility = visibility;
+    rec->layout_complete = layout_complete;
+    return rec;
+}
+
+enum class StreamSidecarOutcome : uint8_t {
+    ParsedSidecar,
+    FallbackToManifest,
+};
+
+inline void stream_sidecar_stages_object(
+    JsonParser& parser, int obj_depth, uint32_t version,
+    std::vector<std::shared_ptr<StageRecord>>* records, std::string* first_semantic_err) {
+    struct SeenStageKey {
+        size_t key_off = 0;
+        size_t key_len = 0;
+        size_t record_idx = 0;
+    };
+    std::string key_arena;
+    std::unordered_map<uint64_t, SeenStageKey> seen_by_hash;
+    records->clear();
+    first_semantic_err->clear();
+
+    parser.stream_object(obj_depth, [&](const std::string& hash_key) -> bool {
+        if (!first_semantic_err->empty()) {
+            // A semantic validation error was already recorded; finish validating JSON syntax
+            // of the remaining entries without allocating per-stage DOMs or StageRecords.
+            parser.skip(obj_depth + 1);
+            return true;
+        }
+        Json rs;
+        parser.parse_value(&rs, obj_depth + 1);
+        try {
+            const std::string st_path = "stages[\"" + hash_key + "\"]";
+            const auto hash = parse_hash_string(hash_key);
+            if (!hash) fail("invalid 64-bit hex hash \"" + hash_key + "\"", st_path);
+            auto it = seen_by_hash.find(*hash);
+            if (it != seen_by_hash.end()) {
+                const bool exact_dup_key =
+                    it->second.key_len == hash_key.size() &&
+                    key_arena.compare(it->second.key_off, it->second.key_len, hash_key) == 0;
+                if (!exact_dup_key) {
+                    fail("duplicate stage hash " + format_hash(*hash), st_path);
+                }
+                // Exact duplicate JSON object key: last value wins (matches JSON.parse / DOM).
+                (*records)[it->second.record_idx] = parse_single_sidecar_stage(hash_key, *hash, rs, version);
+            } else {
+                auto rec = parse_single_sidecar_stage(hash_key, *hash, rs, version);
+                const size_t key_off = key_arena.size();
+                key_arena.append(hash_key);
+                seen_by_hash.emplace(*hash, SeenStageKey{key_off, hash_key.size(), records->size()});
+                records->push_back(std::move(rec));
+            }
+        } catch (const ReflectError& e) {
+            *first_semantic_err = e.what();
+            records->clear();
+        }
+        return true;
+    });
+}
+
+// Stream-parse a `playgta6-stage-reflection` sidecar one stage at a time so multi-100MB sidecars
+// never materialize a full-document `Json` DOM tree. Returns `FallbackToManifest` when the
+// document is not a sidecar (non-object root, `schema_version` present, or `schema` differs);
+// throws `ReflectError` on malformed JSON or sidecar validation errors.
+inline StreamSidecarOutcome try_stream_stage_reflection_sidecar(
+    std::string_view json_text, std::vector<std::shared_ptr<StageRecord>>* out) {
+    JsonParser p(json_text);
+    p.consume_ws();
+    if (p.eof() || p.peek() != '{') return StreamSidecarOutcome::FallbackToManifest;
+
+    bool has_schema = false;
+    Json schema_val;
+    bool has_version = false;
+    Json version_val;
+    bool has_schema_version = false;
+
+    bool has_stages = false;
+    bool stages_is_obj = false;
+    bool stages_streamed_inline = false;
+    bool need_restream_stages = false;
+    size_t stages_start = 0;
+    size_t stages_end = 0;
+    uint32_t streamed_version = 0;
+    std::string inline_stage_error;
+    std::vector<std::shared_ptr<StageRecord>> staged;
+
+    const bool finished_root = p.stream_object(0, [&](const std::string& key) -> bool {
+        if (key == "schema_version") {
+            has_schema_version = true;
+            return false;  // Layout manifest: abort early so `parse_reflection_manifest` handles it.
+        }
+        if (key == "schema") {
+            schema_val = Json{};
+            p.parse_value(&schema_val, 1);
+            has_schema = true;
+            return true;
+        }
+        if (key == "version") {
+            version_val = Json{};
+            p.parse_value(&version_val, 1);
+            has_version = true;
+            if (stages_streamed_inline) {
+                const bool ver_ok = is_js_int(&version_val) && version_val.n >= kStageReflectionMinVersion &&
+                                    version_val.n <= kStageReflectionMaxVersion;
+                if (!ver_ok || static_cast<uint32_t>(version_val.n) != streamed_version) {
+                    need_restream_stages = true;
+                    staged.clear();
+                    inline_stage_error.clear();
+                }
+            }
+            return true;
+        }
+        if (key == "stages") {
+            has_stages = true;
+            stages_start = p.pos();
+            stages_streamed_inline = false;
+            need_restream_stages = false;
+            staged.clear();
+            inline_stage_error.clear();
+
+            const bool is_obj = !p.eof() && p.peek() == '{';
+            stages_is_obj = is_obj;
+            const bool schema_ready = has_schema && is_str(&schema_val) && schema_val.s == "playgta6-stage-reflection";
+            const bool ver_ready = has_version && is_js_int(&version_val) &&
+                                   version_val.n >= kStageReflectionMinVersion &&
+                                   version_val.n <= kStageReflectionMaxVersion;
+            if (is_obj && schema_ready && ver_ready) {
+                streamed_version = static_cast<uint32_t>(version_val.n);
+                stream_sidecar_stages_object(p, 1, streamed_version, &staged, &inline_stage_error);
+                stages_end = p.pos();
+                stages_streamed_inline = true;
+            } else {
+                p.skip(1);
+                stages_end = p.pos();
+            }
+            return true;
+        }
+        p.skip(1);
+        return true;
+    });
+
+    if (!finished_root || has_schema_version) {
+        return StreamSidecarOutcome::FallbackToManifest;
+    }
+    p.expect_eof();
+
+    if (!(has_schema && is_str(&schema_val) && schema_val.s == "playgta6-stage-reflection")) {
+        return StreamSidecarOutcome::FallbackToManifest;
+    }
+    if (!has_version || !is_js_int(&version_val) || version_val.n < kStageReflectionMinVersion ||
+        version_val.n > kStageReflectionMaxVersion) {
+        fail("unsupported stage reflection version (expected 1..3)", "version");
+    }
+    const uint32_t version = static_cast<uint32_t>(version_val.n);
+    if (!has_stages || !stages_is_obj) {
+        fail("stages must be an object", "stages");
+    }
+    if (!stages_streamed_inline || need_restream_stages) {
+        JsonParser stages_parser(json_text.substr(stages_start, stages_end - stages_start));
+        stream_sidecar_stages_object(stages_parser, 1, version, &staged, &inline_stage_error);
+        stages_parser.expect_eof();
+    }
+    if (!inline_stage_error.empty()) {
+        throw ReflectError(inline_stage_error);
+    }
+    *out = std::move(staged);
+    return StreamSidecarOutcome::ParsedSidecar;
+}
+
 }  // namespace detail
 
 inline std::vector<std::shared_ptr<StageRecord>> parse_stage_reflection_sidecar(const Json& raw) {
@@ -987,144 +1432,14 @@ inline std::vector<std::shared_ptr<StageRecord>> parse_stage_reflection_sidecar(
     if (!stages_j || !stages_j->is_obj()) fail("stages must be an object", "stages");
 
     std::vector<std::shared_ptr<StageRecord>> out;
+    out.reserve(stages_j->o.size());
     std::set<uint64_t> seen_hashes;
     for (const auto& kv : stages_j->o) {
         const std::string st_path = "stages[\"" + kv.first + "\"]";
-        const Json& rs = kv.second;
         const auto hash = parse_hash_string(kv.first);
         if (!hash) fail("invalid 64-bit hex hash \"" + kv.first + "\"", st_path);
         if (!seen_hashes.insert(*hash).second) fail("duplicate stage hash " + format_hash(*hash), st_path);
-        if (!rs.is_obj()) fail("stage record must be an object", st_path);
-
-        auto stage = normalize_stage_name(rs.get("stage"), true);
-        if (!stage) fail("unsupported shader stage (expected \"vertex\", \"fragment\", \"pixel\", or \"compute\")", st_path + ".stage");
-        const uint32_t visibility = stage_visibility(*stage);
-
-        const Json* mesh = first_defined(rs.get("mesh_output"), rs.get("meshOutput"));
-        if (mesh && !mesh->is_null()) parse_mesh_output_layout(*mesh, st_path + ".mesh_output");
-        const Json* rta = rs.get("rt_arena");
-        if (rta && !is_bool(rta)) fail("rt_arena must be a boolean", st_path + ".rt_arena");
-
-        const Json* bindings_j = rs.get("bindings");
-        if (!bindings_j || !bindings_j->is_arr()) fail("bindings must be an array", st_path + ".bindings");
-
-        std::set<std::pair<uint32_t, uint32_t>> seen_slots;
-        std::map<uint32_t, std::vector<LayoutEntryDesc>> group_entries;
-        int64_t max_group = -1;
-        bool layout_complete = true;
-        for (size_t i = 0; i < bindings_j->a.size(); ++i) {
-            const Json& b = bindings_j->a[i];
-            const std::string bp = st_path + ".bindings[" + std::to_string(i) + "]";
-            if (!b.is_obj()) fail("binding record must be an object", bp);
-            if (!is_u32_int(b.get("group"))) fail("invalid group", bp + ".group");
-            if (!is_u32_int(b.get("binding"))) fail("invalid binding", bp + ".binding");
-            const uint32_t group = as_u32(b.get("group")), binding = as_u32(b.get("binding"));
-            const Json* bsrc = b.get("source");
-            if (bsrc && bsrc->is_obj() && bsrc->get("rt_arena") && bsrc->get("rt_arena")->t == Json::T::Bool && bsrc->get("rt_arena")->b) {
-                parse_binding_source(*bsrc, bp + ".source", version, std::string());
-                if (group != kRtArenaGroup || binding < kRtArenaFirstBinding || binding > kRtArenaLastBinding)
-                    fail("an rt_arena binding must be group 3, binding 16..21", bp);
-                continue;  // runtime-owned, not part of the layout
-            }
-            if (!seen_slots.insert({group, binding}).second)
-                fail("duplicate binding at @group(" + std::to_string(group) + ") @binding(" + std::to_string(binding) + ")", bp);
-            const Json* name = b.get("name");
-            if (name && !name->is_null() && !is_str(name)) fail("name must be a string or null", bp + ".name");
-            const Json* kind_j = b.get("kind");
-            if (!is_str(kind_j)) fail("kind must be a string", bp + ".kind");
-            SidecarBinding rec;
-            rec.group = group;
-            rec.binding = binding;
-            rec.kind = sidecar_kind(kind_j->s);
-            if (rec.kind.empty()) fail("unknown binding kind \"" + kind_j->s + "\"", bp + ".kind");
-            if (!bsrc || bsrc->is_null()) fail("binding source is required in stage reflection sidecar", bp + ".source");
-            parse_binding_source(*bsrc, bp + ".source", version, rec.kind);
-
-            const Json* mbs = first_defined(b.get("min_binding_size_bytes"), b.get("minBindingSizeBytes"));
-            if (mbs && !mbs->is_null()) {
-                if (!is_u32_int(mbs)) fail("min_binding_size_bytes must be a non-negative uint32 safe integer", bp + ".min_binding_size_bytes");
-                rec.min_binding_size = as_u32(mbs);
-            }
-            const Json* sf = first_defined(b.get("storage_format"), b.get("storageFormat"));
-            if (sf && !sf->is_null()) {
-                if ((!is_str(sf) || sf->s.empty()) && !is_u32_int(sf))
-                    fail("storage_format must be a non-empty string or non-negative integer", bp + ".storage_format");
-                if (is_str(sf)) rec.storage_format = sf->s;  // an integer code leaves the layout entry out (typeof !== 'string')
-            }
-            const bool is_tex = rec.kind == "texture", is_stex = rec.kind == "storage_texture";
-            const Json* vd = first_defined(b.get("view_dimension"), b.get("viewDimension"));
-            if (is_tex || is_stex) {
-                uint8_t code = 2;
-                if (vd && !vd->is_null()) {
-                    if (!is_str(vd)) fail("view_dimension must be a string", bp + ".view_dimension");
-                    auto c = view_dim_code(dash_norm(vd->s), is_stex);
-                    if (!c) fail("invalid view_dimension \"" + vd->s + "\"", bp + ".view_dimension");
-                    code = *c;
-                }
-                rec.view_dim = code;
-            }
-            const Json* stj = first_defined(b.get("sample_type"), b.get("sampleType"));
-            if (is_tex) {
-                uint8_t code = 0;
-                if (stj && !stj->is_null()) {
-                    if (!is_str(stj)) fail("sample_type must be a string", bp + ".sample_type");
-                    auto c = sample_type_code(dash_norm(stj->s));
-                    if (!c) fail("invalid sample_type \"" + stj->s + "\"", bp + ".sample_type");
-                    code = *c;
-                }
-                rec.sample_type = code;
-            }
-            const Json* msj = b.get("multisampled");
-            if (msj && !is_bool(msj)) fail("multisampled must be a boolean", bp + ".multisampled");
-            rec.multisampled = msj && msj->b;
-            if (is_tex && rec.multisampled && rec.view_dim != 2) fail("multisampled texture must have view_dimension \"2d\"", bp + ".view_dimension");
-
-            if (auto entry = sidecar_layout_entry(rec, visibility)) {
-                max_group = std::max<int64_t>(max_group, group);
-                group_entries[group].push_back(std::move(*entry));
-            } else {
-                layout_complete = false;
-            }
-        }
-
-        auto rec = std::make_shared<StageRecord>();
-        rec->from_sidecar = true;
-        if (max_group >= 0) {
-            if (max_group >= static_cast<int64_t>(kMaxReflectedGroups))
-                fail("bind group index " + std::to_string(max_group) + " exceeds reflection limit 64", st_path + ".bindings");
-            rec->group_layouts.resize(static_cast<size_t>(max_group) + 1);
-            for (auto& g : group_entries) {
-                auto& v = g.second;
-                std::stable_sort(v.begin(), v.end(), [](const LayoutEntryDesc& x, const LayoutEntryDesc& y) { return x.binding < y.binding; });
-                rec->group_layouts[g.first] = std::move(v);
-            }
-        }
-
-        const Json* vi = first_defined(rs.get("vertex_inputs"), rs.get("vertexInputs"));
-        if (vi && !vi->is_null()) {
-            if (!vi->is_arr()) fail("vertex_inputs must be an array", st_path + ".vertex_inputs");
-            for (size_t i = 0; i < vi->a.size(); ++i)
-                rec->vertex_inputs.push_back(parse_sidecar_vertex_input(vi->a[i], st_path + ".vertex_inputs[" + std::to_string(i) + "]"));
-            std::stable_sort(rec->vertex_inputs.begin(), rec->vertex_inputs.end(),
-                             [](const VertexInputRec& x, const VertexInputRec& y) { return x.location < y.location; });
-        }
-        parse_vs_outputs(first_defined(rs.get("vs_outputs"), rs.get("vsOutputs")), *stage, st_path + ".vs_outputs", &rec->vs_outputs);
-        parse_ps_inputs(first_defined(rs.get("ps_inputs"), rs.get("psInputs")), *stage, st_path + ".ps_inputs", &rec->ps_inputs);
-        check_vertex_input_mode(rs, st_path);
-
-        const Json* ep = rs.get("entry_point");
-        const Json* ep2 = rs.get("entryPoint");
-        rec->has_explicit_entry_point = nonempty_str(ep) || nonempty_str(ep2);
-        rec->entry_point = nonempty_str(ep) ? ep->s : nonempty_str(ep2) ? ep2->s
-                           : *stage == "vertex" ? "vs_main" : *stage == "fragment" ? "fs_main" : "cs_main";
-        const Json* nm = rs.get("name");
-        if (nonempty_str(nm)) rec->name = nm->s;
-        rec->hash = *hash;
-        rec->hash_hex = format_hash(*hash);
-        rec->stage = *stage;
-        rec->visibility = visibility;
-        rec->layout_complete = layout_complete;
-        out.push_back(std::move(rec));
+        out.push_back(parse_single_sidecar_stage(kv.first, *hash, kv.second, version));
     }
     return out;
 }
@@ -2000,11 +2315,21 @@ public:
     // everything else is parsed as a layout manifest. Returns "" on success, else the error.
     std::string load(std::string_view json_text) {
         try {
+            std::vector<std::shared_ptr<StageRecord>> streamed_stages;
+            if (detail::try_stream_stage_reflection_sidecar(json_text, &streamed_stages) ==
+                detail::StreamSidecarOutcome::ParsedSidecar) {
+                by_hash_.reserve(by_hash_.size() + streamed_stages.size());
+                for (auto& s : streamed_stages) register_record(s, false);
+                ++stats_.manifests_loaded;
+                ++stats_.sidecars_loaded;
+                return std::string();
+            }
             Json root;
             parse_json(json_text, &root);
             if (root.is_obj() && root.get("schema") && is_str(root.get("schema")) && root.get("schema")->s == "playgta6-stage-reflection" &&
                 !root.get("schema_version")) {
                 auto stages = parse_stage_reflection_sidecar(root);
+                by_hash_.reserve(by_hash_.size() + stages.size());
                 for (auto& s : stages) register_record(s, false);
                 ++stats_.manifests_loaded;
                 ++stats_.sidecars_loaded;

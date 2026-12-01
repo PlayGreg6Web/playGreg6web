@@ -808,6 +808,245 @@ void test_cbv_index_offset_validation() {
     }
 }
 
+bool layout_entry_equal(const LayoutEntryDesc& a, const LayoutEntryDesc& b) {
+    return a.binding == b.binding && a.visibility == b.visibility && a.kind == b.kind &&
+           a.buffer_type == b.buffer_type && a.has_dynamic_offset == b.has_dynamic_offset &&
+           a.min_binding_size == b.min_binding_size && a.sampler_type == b.sampler_type &&
+           a.sample_type == b.sample_type && a.view_dim == b.view_dim &&
+           a.multisampled == b.multisampled && a.access == b.access &&
+           a.storage_format == b.storage_format;
+}
+
+bool stage_record_equal(const StageRecord& a, const StageRecord& b) {
+    if (a.hash != b.hash || a.hash_hex != b.hash_hex || a.stage != b.stage || a.visibility != b.visibility ||
+        a.entry_point != b.entry_point || a.name != b.name || a.layout_complete != b.layout_complete ||
+        a.has_explicit_entry_point != b.has_explicit_entry_point || a.from_sidecar != b.from_sidecar) {
+        return false;
+    }
+    if (a.group_layouts.size() != b.group_layouts.size()) return false;
+    for (size_t g = 0; g < a.group_layouts.size(); ++g) {
+        if (a.group_layouts[g].size() != b.group_layouts[g].size()) return false;
+        for (size_t i = 0; i < a.group_layouts[g].size(); ++i) {
+            if (!layout_entry_equal(a.group_layouts[g][i], b.group_layouts[g][i])) return false;
+        }
+    }
+    if (a.vertex_inputs.size() != b.vertex_inputs.size()) return false;
+    for (size_t i = 0; i < a.vertex_inputs.size(); ++i) {
+        if (a.vertex_inputs[i].location != b.vertex_inputs[i].location ||
+            a.vertex_inputs[i].format != b.vertex_inputs[i].format) {
+            return false;
+        }
+    }
+    if (a.vs_outputs.size() != b.vs_outputs.size()) return false;
+    for (size_t i = 0; i < a.vs_outputs.size(); ++i) {
+        if (a.vs_outputs[i].semantic_reg != b.vs_outputs[i].semantic_reg ||
+            a.vs_outputs[i].location != b.vs_outputs[i].location) {
+            return false;
+        }
+    }
+    if (a.ps_inputs.size() != b.ps_inputs.size()) return false;
+    for (size_t i = 0; i < a.ps_inputs.size(); ++i) {
+        if (a.ps_inputs[i].semantic_reg != b.ps_inputs[i].semantic_reg ||
+            a.ps_inputs[i].location != b.ps_inputs[i].location ||
+            a.ps_inputs[i].mask != b.ps_inputs[i].mask ||
+            a.ps_inputs[i].has_mask != b.ps_inputs[i].has_mask) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void test_streaming_sidecar_parser() {
+    // Rich multi-stage v3 sidecar exercising index_offset, vertex_inputs, vs_outputs, ps_inputs,
+    // unresolved, rt_arena, mesh_output, storage_texture (both string & integer format), and names.
+    const std::string stages_body =
+        R"("0x0000000000001001":{)"
+        R"("stage":"vertex","entry_point":"vs_world","name":"world_vs","rt_arena":true,)"
+        R"("mesh_output":{"max_vertices":64,"max_primitives":126,"vertex_words":12},)"
+        R"("vertex_input_mode":"attributes",)"
+        R"("vertex_inputs":[)"
+        R"({"location":3,"vb_slot":1,"byte_offset":16,"components":4,"component_type":"f32","fetch_format":"float32x4"},)"
+        R"({"location":0,"vb_slot":0,"byte_offset":0,"components":2,"component_type":"f32","format":"float32x2","fetch_format":"unorm8x4"}],)"
+        R"("vs_outputs":[{"semantic_reg":1,"location":0},{"semantic_reg":4,"location":2}],)"
+        R"("bindings":[)"
+        R"({"group":0,"binding":2,"kind":"texture","view_dimension":"2d_array","sample_type":"unfilterable_float",)"
+        R"("source":{"cbv_indexed_resource_heap":{"cbv":{"user_sgpr":8,"root_descriptor":true},"byte_offset":16,"shift":5,"index_offset":{"user_sgpr":10,"stride":336}}}},)"
+        R"({"group":0,"binding":0,"kind":"uniform","min_binding_size_bytes":256,"source":{"user_sgpr":6,"root_descriptor":true,"table_byte_offset":32}},)"
+        R"({"group":2,"binding":1,"kind":"sampler","source":{"inline_sampler":{"sdwords":[10,20,30,40]}}}]})"
+        ","
+        R"("0x1002":{)"
+        R"("stage":"pixel","name":"world_ps",)"
+        R"("ps_inputs":[{"semantic_reg":1,"location":0,"mask":15},{"semantic_reg":4,"location":1}],)"
+        R"("bindings":[)"
+        R"({"group":0,"binding":0,"kind":"texture","view_dimension":"2d","sample_type":"float","source":{"unresolved":"bindless_tex"}},)"
+        R"({"group":0,"binding":1,"kind":"sampler","source":{"lane_indexed_sampler_heap":{"max_count":8,"shift":4,"window_base":{"cbv":{"user_sgpr":9,"table_byte_offset":64},"byte_offset":4,"index_offset":{"user_sgpr":11,"stride":16}}}}},)"
+        R"({"group":1,"binding":0,"kind":"storage_texture","storage_format":"rgba16float","view_dimension":"2d","source":{"user_sgpr":8,"table_byte_offset":0}},)"
+        R"({"group":1,"binding":1,"kind":"storage_texture","storage_format":7,"source":{"user_sgpr":8,"table_byte_offset":32}}]})"
+        ","
+        R"("0x0000000000001003":{)"
+        R"("stage":"compute","entry_point":"cs_cull",)"
+        R"("bindings":[)"
+        R"({"group":3,"binding":18,"kind":"storage","source":{"rt_arena":true}},)"
+        R"({"group":0,"binding":0,"kind":"read-only-storage","min_binding_size_bytes":64,"source":{"resource_heap":true,"user_sgpr":4}},)"
+        R"({"group":0,"binding":1,"kind":"sampler","source":{"sampler_heap":{"base_user_sgpr":8,"stride":16,"index":{"user_sgpr":9,"shift":4}}}}]})";
+
+    // 1. Streaming path (`ReflectionRegistry::load`) matches DOM (`parse_stage_reflection_sidecar`)
+    //    field-for-field across all key-order variations and extra top-level metadata.
+    const std::string doc_variants[] = {
+        // Standard order: schema, version, stages
+        R"({"schema":"playgta6-stage-reflection","version":3,"stages":{)" + stages_body + "}}",
+        // version before schema before stages
+        R"({"version":3,"schema":"playgta6-stage-reflection","stages":{)" + stages_body + "}}",
+        // stages BEFORE version and schema
+        R"({"stages":{)" + stages_body + R"(},"version":3,"schema":"playgta6-stage-reflection"})",
+        // stages between schema and version
+        R"({"schema":"playgta6-stage-reflection","stages":{)" + stages_body + R"(},"version":3})",
+        // Extra metadata keys (arrays, nested objects, numbers, escapes) and trailing whitespace
+        R"(  {"generator":{"tool":"test","counts":[1,2,3],"flag":true,"note":"a\nb"},"version":3,"stages":{)" +
+            stages_body + R"(},"schema":"playgta6-stage-reflection","extra":null}  )" "\r\n\t ",
+    };
+
+    for (const std::string& doc : doc_variants) {
+        Json dom_root;
+        parse_json(doc, &dom_root);
+        const auto dom_stages = parse_stage_reflection_sidecar(dom_root);
+        CHECK(dom_stages.size() == 3);
+
+        ReflectionRegistry reg;
+        CHECK(reg.load(doc).empty());
+        CHECK(reg.shader_count() == dom_stages.size());
+        CHECK(reg.stats().manifests_loaded == 1 && reg.stats().sidecars_loaded == 1 && reg.stats().load_errors == 0);
+        for (const auto& expected : dom_stages) {
+            const StageRecord* actual = reg.by_hash(expected->hash);
+            CHECK(actual != nullptr);
+            if (actual) {
+                CHECK(stage_record_equal(*actual, *expected));
+            }
+        }
+        CHECK(reg.by_name("world_vs") == reg.by_hash(0x1001));
+        CHECK(reg.by_name("world_ps") == reg.by_hash(0x1002));
+        CHECK(reg.by_hash(0x1002) && !reg.by_hash(0x1002)->layout_complete);
+    }
+
+    // 2. Trailing garbage is rejected in both standard and stages-first key orders.
+    {
+        const std::string base_std =
+            R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute","bindings":[]}}})";
+        const std::string base_rev =
+            R"({"stages":{"0x1":{"stage":"compute","bindings":[]}},"version":3,"schema":"playgta6-stage-reflection"})";
+        for (const std::string& bad_doc : {base_std + " x", base_std + " 123", base_std + ",", base_rev + " trailing"}) {
+            ReflectionRegistry r;
+            CHECK(!r.load(bad_doc).empty());
+            CHECK(r.shader_count() == 0);
+            CHECK(r.stats().load_errors == 1 && r.stats().sidecars_loaded == 0);
+        }
+    }
+
+    // 3. Duplicate top-level keys follow JSON.parse (last value wins) identically to DOM.
+    {
+        // Duplicate `version` after `stages` downgrades v3 -> v2, which must reject `unresolved`.
+        const std::string downgrade_doc =
+            R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute","bindings":[)"
+            R"({"group":0,"binding":0,"kind":"texture","source":{"unresolved":"bindless"}}]}},"version":2})";
+        ReflectionRegistry r;
+        CHECK(!r.load(downgrade_doc).empty());
+        CHECK(r.shader_count() == 0);
+
+        // Duplicate `schema` after `stages` changes schema away from sidecar -> rejected.
+        const std::string bad_schema_doc =
+            R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"compute","bindings":[]}},"schema":"other"})";
+        ReflectionRegistry r2;
+        CHECK(!r2.load(bad_schema_doc).empty());
+        CHECK(r2.shader_count() == 0);
+
+        // Duplicate `stages` replaces the earlier `stages` object (even if earlier had a bad stage).
+        const std::string dup_stages_doc =
+            R"({"schema":"playgta6-stage-reflection","version":3,)"
+            R"("stages":{"0x1":{"stage":"invalid","bindings":[]}},)"
+            R"("stages":{"0x2":{"stage":"compute","bindings":[]}}})";
+        ReflectionRegistry r3;
+        CHECK(r3.load(dup_stages_doc).empty());
+        CHECK(r3.shader_count() == 1 && !r3.by_hash(0x1) && r3.by_hash(0x2));
+
+        // Exact duplicate key inside `stages`: last value wins (matches DOM JSON.parse).
+        const std::string dup_exact_stage =
+            R"({"schema":"playgta6-stage-reflection","version":3,"stages":{)"
+            R"("0x1":{"stage":"vertex","entry_point":"first","bindings":[]},)"
+            R"("0x1":{"stage":"fragment","entry_point":"second","bindings":[]}}})";
+        Json dom_root;
+        parse_json(dup_exact_stage, &dom_root);
+        const auto dom_stages = parse_stage_reflection_sidecar(dom_root);
+        ReflectionRegistry r4;
+        CHECK(r4.load(dup_exact_stage).empty());
+        CHECK(r4.shader_count() == 1 && dom_stages.size() == 1);
+        CHECK(r4.by_hash(0x1) && stage_record_equal(*r4.by_hash(0x1), *dom_stages[0]));
+
+        // Non-object `stages` rejected regardless of key order.
+        ReflectionRegistry r5;
+        CHECK(!r5.load(R"({"schema":"playgta6-stage-reflection","version":3,"stages":[]})").empty());
+        CHECK(!r5.load(R"({"stages":[],"version":3,"schema":"playgta6-stage-reflection"})").empty());
+        CHECK(r5.shader_count() == 0);
+    }
+
+    // 4. Atomic rollback on error: stage 0 valid, stage 1 invalid -> registers 0 stages.
+    {
+        const std::string valid_stage0 =
+            R"("0xaaa1":{"stage":"vertex","entry_point":"vs_ok","name":"ok_vs","bindings":[)"
+            R"({"group":0,"binding":0,"kind":"uniform","source":{"user_sgpr":8,"table_byte_offset":0}}]})";
+        const std::string bad_stage1_cases[] = {
+            // Invalid stage name
+            R"("0xaaa2":{"stage":"hull","bindings":[]})",
+            // Invalid index_offset stride (unaligned)
+            R"("0xaaa2":{"stage":"compute","bindings":[{"group":0,"binding":0,"kind":"texture","source":)"
+            R"({"cbv_indexed_resource_heap":{"cbv":{"user_sgpr":9,"root_descriptor":true},"byte_offset":8,"shift":5,"index_offset":{"user_sgpr":10,"stride":6}}}}]})",
+            // Duplicate hash with different spelling
+            R"("0x000000000000AAA1":{"stage":"vertex","bindings":[]})",
+            // Malformed JSON inside stage 1
+            R"("0xaaa2":{"stage":"compute","bindings":[)",
+        };
+        for (const std::string& bad_stage1 : bad_stage1_cases) {
+            const std::string doc_std = sidecar(3, valid_stage0 + "," + bad_stage1);
+            const std::string doc_rev =
+                R"({"stages":{)" + valid_stage0 + "," + bad_stage1 + R"(},"version":3,"schema":"playgta6-stage-reflection"})";
+            for (const std::string& doc : {doc_std, doc_rev}) {
+                ReflectionRegistry fresh;
+                CHECK(!fresh.load(doc).empty());
+                CHECK(fresh.shader_count() == 0);
+                CHECK(fresh.by_hash(0xaaa1) == nullptr);
+                CHECK(fresh.by_name("ok_vs") == nullptr);
+                CHECK(fresh.stats().load_errors == 1 && fresh.stats().sidecars_loaded == 0);
+
+                // Pre-populated registry retains prior entries and adds nothing from the failed load.
+                ReflectionRegistry existing;
+                CHECK(existing.load(sidecar(3, R"("0x9999":{"stage":"compute","bindings":[]})")).empty());
+                CHECK(!existing.load(doc).empty());
+                CHECK(existing.shader_count() == 1);
+                CHECK(existing.by_hash(0x9999) != nullptr && existing.by_hash(0xaaa1) == nullptr);
+                CHECK(existing.stats().sidecars_loaded == 1 && existing.stats().load_errors == 1);
+            }
+        }
+    }
+
+    // 5. Layout manifest (`schema_version: 1`) routes through `parse_reflection_manifest` unchanged,
+    //    even when `schema_version` appears after `shaders` or alongside `schema: playgta6-stage-reflection`.
+    {
+        ReflectionRegistry r1;
+        CHECK(r1.load(kManifest).empty());
+        CHECK(r1.shader_count() == 3 && r1.bind_group_layout_count() == 2 && r1.pipeline_layout_count() == 1);
+        CHECK(r1.stats().manifests_loaded == 1 && r1.stats().sidecars_loaded == 0);
+
+        const std::string late_sv_manifest =
+            R"({"schema":"playgta6-stage-reflection","version":3,)"
+            R"("stages":{"0x1":{"stage":"bad_ignored_because_manifest","bindings":[]}},)"
+            R"("shaders":{"0x42":{"stage":"compute","entry_point":"cs_m"}},)"
+            R"("schema_version":1})";
+        ReflectionRegistry r2;
+        CHECK(r2.load(late_sv_manifest).empty());
+        CHECK(r2.shader_count() == 1 && r2.by_hash(0x42) != nullptr && !r2.by_hash(0x42)->from_sidecar);
+        CHECK(r2.stats().manifests_loaded == 1 && r2.stats().sidecars_loaded == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -824,6 +1063,7 @@ int main() {
     test_compute_interstage_location_remaps();
     test_remap_wgsl_fragment_input_locations();
     test_cbv_index_offset_validation();
+    test_streaming_sidecar_parser();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
