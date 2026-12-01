@@ -1235,7 +1235,12 @@ struct NativeExecutor::Impl {
     std::unordered_map<const void*, std::shared_ptr<BgInfo>> bg_infos;
     std::unordered_map<const void*, TexViewMeta> view_meta;  // every created texture view -> its subresource range
     AliasScratchPool<wgpu::Buffer> alias_scratch_pool;
-    std::unordered_map<std::string, std::vector<wgpu::Texture>> alias_tex_pool;  // twin textures by shape
+    struct AliasTexEntry {
+        wgpu::Texture tex;
+        uint64_t bytes = 0;
+        uint64_t last_used_frame = 0;
+    };
+    std::unordered_map<std::string, std::vector<AliasTexEntry>> alias_tex_pool;  // twin textures by shape
     std::unordered_map<std::string, size_t> alias_tex_used;
     // Destroyed objects the handle-keyed caches above may still reference (memory_model.h): purged from
     // view_meta / bg_infos once no recorded pass command can need them (purge_retired).
@@ -1291,6 +1296,7 @@ struct NativeExecutor::Impl {
     // Bounded live pack-backed ShaderModule LRU (shader_module_lru.h) + bounded shader worker backlog.
     static constexpr uint64_t kMaxShaderWorkerBacklog = 16;
     ShaderModuleLru shader_module_lru;
+    std::vector<ShaderRef> pending_worker_shaders;
     std::unordered_set<uint32_t> shader_lru_pinned_scratch;
     std::atomic<uint64_t> shader_jobs_inflight{0};
     bool deferred_has_pending_shaders = false;
@@ -3905,6 +3911,7 @@ struct NativeExecutor::Impl {
         }
         shader_jobs_inflight.store(0, std::memory_order_relaxed);
         shader_module_lru.clear();
+        pending_worker_shaders.clear();
         shader_lru_pinned_scratch.clear();
         deferred_has_pending_shaders = false;
         shader_evictions_since_collect = 0;
@@ -3999,6 +4006,11 @@ struct NativeExecutor::Impl {
         });
         alias_merges.clear();
         alias_snaps.clear();
+        for (auto& kv : alias_tex_pool) {
+            for (AliasTexEntry& entry : kv.second) {
+                if (entry.tex) entry.tex.Destroy();
+            }
+        }
         alias_tex_pool.clear();
         alias_tex_used.clear();
         alias_kernel_groups.clear();
@@ -4016,7 +4028,6 @@ struct NativeExecutor::Impl {
         retired_tex.clear();
         retired_buf.clear();
         retired_bg.clear();
-        trim_allocated_before = 0;
         last_slack_check_ms = 0;
         pending_queue_write_bytes = 0;
         created_tex_bytes_since_trim_check = 0;
@@ -5017,10 +5028,11 @@ struct NativeExecutor::Impl {
         }
         s.textures = textures.size();
         for (const auto& kv : alias_tex_pool)
-            for (const wgpu::Texture& x : kv.second) {
-                live.insert(x.Get());
+            for (const AliasTexEntry& entry : kv.second) {
+                if (!entry.tex) continue;
+                live.insert(entry.tex.Get());
                 ++s.alias_textures;
-                s.alias_texture_bytes += tex_bytes(x);
+                s.alias_texture_bytes += entry.bytes;
             }
         const AliasScratchStats& as = alias_scratch_pool.stats();
         s.alias_buffers = as.live_count;
@@ -5140,19 +5152,30 @@ struct NativeExecutor::Impl {
     // Hands back Dawn's pooled-but-unused allocator heaps when they are a large part of the video memory the
     // device holds (SlackTrimmer, memory_model.h). Runs after a periodic sample, on the executor thread.
     SlackTrimmer slack_trimmer;
-    uint64_t trim_allocated_before = 0;
+    uint64_t dawn_trim_freed_bytes = 0;
     uint64_t last_slack_check_ms = 0;
-    void trim_dawn_slack_values(uint64_t now_ms, uint64_t allocated, uint64_t used) {
+    void trim_dawn_slack_values(uint64_t now_ms, uint64_t allocated, uint64_t used,
+                                bool force_check = false, bool urgent_eviction = false) {
         created_tex_bytes_since_trim_check = 0;
         if (!device || lost || !options.dawn_trim) return;
-        if (trim_allocated_before != 0) {
-            if (allocated < trim_allocated_before) stats.dawn_trim_freed_mb += (trim_allocated_before - allocated) >> 20;
-            trim_allocated_before = 0;
-        }
-        if (!slack_trimmer.due(now_ms, allocated, used)) return;
+        if (!urgent_eviction && !slack_trimmer.due(now_ms, allocated, used)) return;
         bool more = dawn::native::ReduceMemoryUsage(device.Get());
-        uint64_t allocated_after = allocated;
-        if (more && allocated >= kPressureDrainAllocatedBytes && queue) {
+        dawn::native::AllocatorMemoryInfo am_after = dawn::native::GetAllocatorMemoryInfo(device.Get());
+        const uint64_t drain_threshold =
+            (force_check || urgent_eviction) ? kForcePressureDrainBytes : kPressureDrainAllocatedBytes;
+        bool under_vram_pressure = allocated >= drain_threshold;
+        if (!under_vram_pressure) {
+            playgta6::os::GpuMemoryUsage g{};
+            if (playgta6::os::gpu_memory_usage(&g) && g.local_usage >= drain_threshold) {
+                under_vram_pressure = true;
+            }
+        }
+        const uint64_t freed_pass1 =
+            am_after.totalAllocatedMemory < allocated ? (allocated - am_after.totalAllocatedMemory) : 0;
+        const bool want_drain =
+            queue && under_vram_pressure &&
+            (more || (urgent_eviction && freed_pass1 < kAliasScratchTrimDawnMinFreedBytes));
+        if (want_drain) {
             if (pending_queue_write_bytes > 0) {
                 queue.Submit(0, nullptr);
                 pending_queue_write_bytes = 0;
@@ -5164,31 +5187,31 @@ struct NativeExecutor::Impl {
             instance.ProcessEvents();
             if (!device || lost) return;
             more = dawn::native::ReduceMemoryUsage(device.Get());
-            const dawn::native::AllocatorMemoryInfo am_after = dawn::native::GetAllocatorMemoryInfo(device.Get());
-            if (am_after.totalAllocatedMemory < allocated) {
-                stats.dawn_trim_freed_mb += (allocated - am_after.totalAllocatedMemory) >> 20;
-            }
-            allocated_after = am_after.totalAllocatedMemory;
+            am_after = dawn::native::GetAllocatorMemoryInfo(device.Get());
+        }
+        if (am_after.totalAllocatedMemory < allocated) {
+            dawn_trim_freed_bytes += (allocated - am_after.totalAllocatedMemory);
+            stats.dawn_trim_freed_mb = dawn_trim_freed_bytes >> 20;
         }
         slack_trimmer.note_run(now_ms, more);
         ++stats.dawn_trims;
-        trim_allocated_before = allocated_after;
     }
     void trim_dawn_slack(const MemorySample& s) {
         const uint64_t now_ms = (now_ns() - mem_t0_ns) / 1000000ull;
         last_slack_check_ms = now_ms;
         trim_dawn_slack_values(now_ms, s.dawn_alloc_allocated, s.dawn_alloc_used);
     }
-    void maybe_trim_dawn_slack(bool force_check = false) {
+    void maybe_trim_dawn_slack(bool force_check = false, bool urgent_eviction = false) {
         if (!device || lost || !options.dawn_trim) return;
         const uint64_t now_ms = (now_ns() - mem_t0_ns) / 1000000ull;
-        if (!force_check && now_ms < last_slack_check_ms + 250) return;
+        if (!force_check && !urgent_eviction && now_ms < last_slack_check_ms + 250) return;
         last_slack_check_ms = now_ms;
         const dawn::native::AllocatorMemoryInfo am = dawn::native::GetAllocatorMemoryInfo(device.Get());
-        trim_dawn_slack_values(now_ms, am.totalAllocatedMemory, am.totalUsedMemory);
+        trim_dawn_slack_values(now_ms, am.totalAllocatedMemory, am.totalUsedMemory, force_check, urgent_eviction);
     }
     static constexpr uint64_t kPendingUploadFlushBytes = 64ull << 20;
     static constexpr uint64_t kPressureDrainAllocatedBytes = 2200ull << 20;
+    static constexpr uint64_t kForcePressureDrainBytes = 1800ull << 20;
     uint64_t pending_queue_write_bytes = 0;
     uint64_t created_tex_bytes_since_trim_check = 0;
     void flush_pending_queue_uploads(bool trim_after = false) {
@@ -6475,6 +6498,7 @@ struct NativeExecutor::Impl {
         if (e->pending) {
             e->pending = false;
             e->queued = true;
+            pending_worker_shaders.push_back(e);
             ++stats.shader_async_queued;
             g_compile_pending.fetch_add(1, std::memory_order_relaxed);
             shader_jobs_inflight.fetch_add(1, std::memory_order_relaxed);
@@ -6590,6 +6614,32 @@ struct NativeExecutor::Impl {
         }
     }
 
+    // Accounts any worker-materialized shaders that finished even if no pipeline polled them yet,
+    // enrolling them into shader_module_lru so cold modules are never leaked outside the LRU cap.
+    size_t drain_completed_worker_shaders() {
+        if (pending_worker_shaders.empty()) return 0;
+        size_t accounted_now = 0;
+        for (size_t i = 0; i < pending_worker_shaders.size();) {
+            const ShaderRef& e = pending_worker_shaders[i];
+            if (!e || !e->queued || e->accounted) {
+                if (i + 1 < pending_worker_shaders.size())
+                    pending_worker_shaders[i] = std::move(pending_worker_shaders.back());
+                pending_worker_shaders.pop_back();
+                continue;
+            }
+            if (!e->ready.load(std::memory_order_acquire)) {
+                ++i;
+                continue;
+            }
+            account_worker_shader(*e);
+            ++accounted_now;
+            if (i + 1 < pending_worker_shaders.size())
+                pending_worker_shaders[i] = std::move(pending_worker_shaders.back());
+            pending_worker_shaders.pop_back();
+        }
+        return accounted_now;
+    }
+
     // Device errors raised on a worker thread (the uncaptured-error callback queued them).
     void drain_worker_errors() {
         std::vector<std::string> errs;
@@ -6624,6 +6674,7 @@ struct NativeExecutor::Impl {
     }
 
     void evict_cold_shader_modules() {
+        drain_completed_worker_shaders();
         if (shader_module_lru.size() <= kMaxLivePackShaderModules) return;
         shader_lru_pinned_scratch.clear();
         for (const auto& [pid, d] : deferred_render) {
@@ -9069,6 +9120,7 @@ struct NativeExecutor::Impl {
     void pump_deferred() {
         const playgta6::os::HostAllocTagScope alloc_tag(playgta6::os::HostAllocTag::ExecPipeline);
         drain_worker_errors();
+        if (drain_completed_worker_shaders() > 0) evict_cold_shader_modules();
         if (deferred_render.empty() && deferred_compute.empty()) return;
         if (g_gate.cap() && g_gate.full()) {  // the finished compiles' callbacks arrive on ProcessEvents
             const uint64_t t = now_ns();
@@ -13204,28 +13256,77 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         });
     }
 
-    // Post-submit idle / soft-budget trim for storage-alias scratch buffers (alias_scratch_model.h).
-    // Must only run after `queue.Submit` when no unsubmitted command encoder can reference a scratch buffer.
+    // Post-submit idle / soft-budget trim for storage-alias scratch buffers (alias_scratch_model.h)
+    // and idle alias twin textures (`alias_tex_pool`). Must only run after `queue.Submit` when no
+    // unsubmitted command encoder can reference a scratch buffer or twin texture.
     void trim_alias_scratch() {
         alias_scratch_pool.end_dispatch();
         const uint64_t live_before = alias_scratch_pool.live_bytes();
         const uint64_t urgent_threshold = std::max(options.alias_scratch_soft_budget_bytes, kAliasScratchUrgentBytes);
+        uint64_t pressure_bytes = 0;
+        bool pressure_queried = false;
+        auto ensure_pressure_bytes = [&]() -> uint64_t {
+            if (pressure_queried) return pressure_bytes;
+            pressure_queried = true;
+            if (device && !lost) {
+                pressure_bytes = dawn::native::GetAllocatorMemoryInfo(device.Get()).totalAllocatedMemory;
+            }
+            if (pressure_bytes < kAliasScratchVramPressureBytes) {
+                playgta6::os::GpuMemoryUsage g{};
+                if (playgta6::os::gpu_memory_usage(&g) && g.local_usage > pressure_bytes) {
+                    pressure_bytes = g.local_usage;
+                }
+            }
+            return pressure_bytes;
+        };
         uint64_t alloc_bytes = 0;
-        if (live_before > options.alias_scratch_soft_budget_bytes && live_before <= urgent_threshold && device && !lost) {
-            alloc_bytes = dawn::native::GetAllocatorMemoryInfo(device.Get()).totalAllocatedMemory;
+        if (live_before > options.alias_scratch_soft_budget_bytes && live_before <= urgent_threshold) {
+            alloc_bytes = ensure_pressure_bytes();
         }
         const AliasScratchPolicy policy = alias_scratch_effective_policy(
             live_before, options.alias_scratch_soft_budget_bytes, options.alias_scratch_idle_frames, alloc_bytes);
         const size_t evicted = alias_scratch_pool.trim_idle(frame_count, policy, [](wgpu::Buffer& buf) {
             if (buf) buf.Destroy();
         });
+        uint64_t buf_freed = 0;
         if (evicted > 0) {
             // Drop cached copy/merge bind groups so none retain references to destroyed scratch buffers
             // (or collide on a newly allocated buffer at the same pointer address).
             alias_kernel_groups.clear();
             const uint64_t live_after = alias_scratch_pool.live_bytes();
-            const uint64_t freed = live_before > live_after ? (live_before - live_after) : 0;
-            if (freed >= kAliasScratchTrimDawnMinFreedBytes) maybe_trim_dawn_slack(true);
+            buf_freed = live_before > live_after ? (live_before - live_after) : 0;
+        }
+        uint64_t tex_freed = 0;
+        if (!alias_tex_pool.empty()) {
+            const bool vram_pressure = ensure_pressure_bytes() >= kAliasScratchVramPressureBytes;
+            const uint64_t normal_idle =
+                std::max<uint64_t>(options.alias_scratch_idle_frames, kAliasScratchPressureMinIdleFrames);
+            const uint64_t tex_idle_limit = vram_pressure ? kAliasScratchPressureMinIdleFrames : normal_idle;
+            for (auto it = alias_tex_pool.begin(); it != alias_tex_pool.end();) {
+                auto& entries = it->second;
+                for (size_t i = 0; i < entries.size();) {
+                    const uint64_t last = entries[i].last_used_frame;
+                    const uint64_t age = frame_count >= last ? (frame_count - last) : 0;
+                    if (age >= tex_idle_limit) {
+                        tex_freed += entries[i].bytes;
+                        if (entries[i].tex) entries[i].tex.Destroy();
+                        if (i + 1 < entries.size()) entries[i] = std::move(entries.back());
+                        entries.pop_back();
+                    } else {
+                        ++i;
+                    }
+                }
+                if (entries.empty()) {
+                    alias_tex_used.erase(it->first);
+                    it = alias_tex_pool.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            for (auto& kv : alias_tex_used) kv.second = 0;
+        }
+        if (buf_freed + tex_freed >= kAliasScratchTrimDawnMinFreedBytes) {
+            maybe_trim_dawn_slack(true, true);
         }
     }
 
@@ -13247,7 +13348,11 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         key.assign(reinterpret_cast<const char*>(k), sizeof k);
         auto& pool = alias_tex_pool[key];
         size_t& used = alias_tex_used[key];
-        if (used < pool.size()) return pool[used++];
+        if (used < pool.size()) {
+            AliasTexEntry& entry = pool[used++];
+            entry.last_used_frame = frame_count;
+            return entry.tex;
+        }
         wgpu::TextureDescriptor td{};
         td.dimension = src.GetDimension();
         td.size = {src.GetWidth(), src.GetHeight(), src.GetDepthOrArrayLayers()};
@@ -13256,8 +13361,10 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         td.sampleCount = 1;
         td.usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst |
                    (src.GetUsage() & wgpu::TextureUsage::StorageBinding);
-        pool.push_back(device.CreateTexture(&td));
-        return pool[used++];
+        wgpu::Texture created = device.CreateTexture(&td);
+        const uint64_t bytes = tex_bytes(created);
+        pool.push_back(AliasTexEntry{std::move(created), bytes, frame_count});
+        return pool[used++].tex;
     }
 
     // The compute kernels that copy / merge buffer ranges inside the pass (no pass split).
@@ -15676,6 +15783,7 @@ uint32_t NativeExecutor::execute(const uint8_t* data, size_t len) {
     const uint64_t t2 = Impl::now_ns();
     s.instance.ProcessEvents();
     if (s.lost) s.ensure_device();  // the loss callback arrives here
+    if (s.drain_completed_worker_shaders() > 0) s.evict_cold_shader_modules();
     const bool had_present = s.stats.present_packets != presents_before;
     if (had_present) s.enforce_bind_group_budget();
     s.maybe_purge_retired(had_present);
@@ -15705,6 +15813,7 @@ bool NativeExecutor::poll() {
     const uint64_t t0 = Impl::now_ns();
     impl_->instance.ProcessEvents();
     impl_->settle_joined();
+    if (impl_->drain_completed_worker_shaders() > 0) impl_->evict_cold_shader_modules();
     if (impl_->gpu_stall_stop.load(std::memory_order_acquire)) impl_->fail_stall();  // the stall watch ended the run
     if (impl_->lost) impl_->ensure_device();  // a driver reset between batches: rebuild now, not at the next packet
     if (impl_->fatal) return false;           // not recoverable: end the run (fault record in stats_json)

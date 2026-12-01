@@ -8356,6 +8356,293 @@ void test_shader_module_lru_eviction_and_rematerialize() {
     std::filesystem::remove(pack_path, ec);
 }
 
+// Post-submit idle eviction for `alias_tex_pool` (#2419, #663): twin textures created by
+// `alias_texture_twin()` stay resident while recently used, are destroyed post-submit once idle
+// (`alias_textures` / `alias_texture_mb` drop to 0), and re-create cleanly on the next aliased
+// texture dispatch with 0 Dawn errors.
+void test_alias_tex_pool_idle_eviction() {
+    constexpr uint32_t kTexW = 1024;
+    constexpr uint32_t kTexH = 512;  // 1024 * 512 * 4 B = 2 MiB (alias_texture_mb == 2)
+    constexpr uint64_t kIdleFrames = 4;
+
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    opts.usage_snapshots = false;
+    opts.usage_snapshot_cap = 0;  // route texture read+write aliasing straight to alias_tex_pool
+    opts.alias_scratch_idle_frames = kIdleFrames;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    if (!ex) {
+        CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+        return;
+    }
+
+    const uint32_t tex = 9770, shader = 9771, bgl0 = 9772, pl = 9773, pipe = 9774, bg0 = 9775;
+    const uint8_t fmt = static_cast<uint8_t>(playgta6::gpu::pso::WgpuTextureFormat::R32Uint);
+    gpu::CommandEncoder setup;
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(tex, kTexW, kTexH,
+                           GpuTextureUsage::StorageBinding | GpuTextureUsage::TextureBinding | GpuTextureUsage::CopySrc,
+                           fmt)));
+    GpuBindGroupLayoutEntry src = layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Texture, 4, 2);
+    GpuBindGroupLayoutEntry dst = layout_entry(1, GpuShaderStageBits::Compute, GpuBindingLayoutType::StorageTexture,
+                                               static_cast<uint8_t>(GpuStorageTextureAccess::WriteOnly), 2);
+    dst.storage_format = fmt;
+    create_layouts(setup, bgl0, pl, {src, dst});
+    setup.create_shader_module(
+        shader, GpuShaderStage::Compute,
+        "@group(0) @binding(0) var src: texture_2d<u32>;\n"
+        "@group(0) @binding(1) var dst: texture_storage_2d<r32uint, write>;\n"
+        "@compute @workgroup_size(4, 4, 1) fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {\n"
+        "  textureStore(dst, id.xy, vec4<u32>(textureLoad(src, id.xy, 0).x + 7u, 0u, 0u, 0u));\n}\n");
+    GpuCreateComputePipeline2Payload cp{};
+    cp.id = pipe;
+    cp.cs_module_id = shader;
+    cp.pipeline_layout_id = pl;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    GpuBindGroupEntry2 b0 = bg_entry(0, GpuBindResourceType::TextureView, tex);
+    GpuBindGroupEntry2 b1 = bg_entry(1, GpuBindResourceType::TextureView, tex);
+    for (GpuBindGroupEntry2* b : {&b0, &b1}) {
+        b->view.format = fmt;
+        b->view.dimension = 2;
+        b->view.mip_level_count = 1;
+        b->view.array_layer_count = 1;
+    }
+    create_bind_group(setup, bg0, bgl0, {b0, b1});
+    run(*ex, setup);
+
+    auto now_json = [&]() -> std::string {
+        const std::string j = ex->stats_json();
+        const size_t p = j.find("\"now\": ");
+        const size_t e = p == std::string::npos ? std::string::npos : j.find(", \"peak\": ", p);
+        return (p != std::string::npos && e != std::string::npos) ? j.substr(p, e - p) : std::string{};
+    };
+    auto dispatch_frame = [&]() {
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        frame.set_compute_pipeline(pipe);
+        set_bind_group2(frame, 0, bg0);
+        frame.dispatch_compute(1, 1, 1);
+        frame.dispatch_compute(1, 1, 1);
+        frame.present();
+        CHECK(run(*ex, frame) == 1);
+    };
+    auto idle_frame = [&]() {
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        frame.present();
+        CHECK(run(*ex, frame) == 1);
+    };
+
+    // Frame 0: two aliased dispatches allocate one 2 MiB twin texture and reuse it across dispatches.
+    dispatch_frame();
+    ex->wait_idle();
+    ex->poll();
+    {
+        const ExecutorStats s = ex->stats();
+        CHECK(s.device_errors == 0);
+        CHECK(s.storage_tex_alias_copies == 2);
+        const std::string now = now_json();
+        CHECK(now.find("\"alias_textures\": 1,") != std::string::npos);
+        CHECK(now.find("\"alias_texture_mb\": 2,") != std::string::npos);
+        std::vector<uint8_t> px;
+        uint32_t w = 0, h = 0;
+        std::string err;
+        CHECK(ex->read_texture(tex, 0, &px, &w, &h, &err) && w == kTexW && h == kTexH && px.size() >= 16);
+        uint32_t v0 = 0;
+        if (px.size() >= 4) std::memcpy(&v0, px.data(), 4);
+        CHECK(v0 == 14u);
+    }
+
+    // Idle frames 1..kIdleFrames-1: twin stays resident.
+    for (uint64_t f = 1; f < kIdleFrames; ++f) {
+        idle_frame();
+        const std::string now = now_json();
+        CHECK(now.find("\"alias_textures\": 1,") != std::string::npos);
+        CHECK(now.find("\"alias_texture_mb\": 2,") != std::string::npos);
+    }
+
+    // Idle frame kIdleFrames: post-submit trim destroys the idle twin texture.
+    idle_frame();
+    ex->wait_idle();
+    ex->poll();
+    {
+        const ExecutorStats s = ex->stats();
+        CHECK(s.device_errors == 0);
+        const std::string now = now_json();
+        CHECK(now.find("\"alias_textures\": 0,") != std::string::npos);
+        CHECK(now.find("\"alias_texture_mb\": 0,") != std::string::npos);
+    }
+
+    // Subsequent aliased dispatch re-creates the twin cleanly with 0 Dawn errors.
+    dispatch_frame();
+    ex->wait_idle();
+    ex->poll();
+    {
+        const ExecutorStats s = ex->stats();
+        CHECK(s.device_errors == 0);
+        CHECK(s.storage_tex_alias_copies == 4);
+        const std::string now = now_json();
+        CHECK(now.find("\"alias_textures\": 1,") != std::string::npos);
+        CHECK(now.find("\"alias_texture_mb\": 2,") != std::string::npos);
+        std::vector<uint8_t> px;
+        uint32_t w = 0, h = 0;
+        std::string err;
+        CHECK(ex->read_texture(tex, 0, &px, &w, &h, &err) && w == kTexW && h == kTexH && px.size() >= 16);
+        uint32_t v0 = 0;
+        if (px.size() >= 4) std::memcpy(&v0, px.data(), 4);
+        CHECK(v0 == 28u);
+    }
+}
+
+// Worker-materialized shaders are accounted and enrolled into `shader_module_lru` during
+// `pump_deferred()` / `present()` even if no pipeline ever polls them (e.g. deferred pipeline
+// destroyed before building), keeping live pack ShaderModules bounded under kMaxLivePackShaderModules
+// and re-materializing cleanly when an evicted shader id is reused later (#2419, #663).
+void test_pending_worker_shader_accounting_and_lru_eviction() {
+    constexpr uint32_t kShaderCount = 42;
+    constexpr uint32_t kBatchSize = 8;
+    const std::string pack_path = pg6_test::scratch_path("test_pending_worker_shader_lru.wgsl.pack");
+    {
+        std::vector<uint64_t> hashes;
+        std::vector<std::string> wgsls;
+        hashes.reserve(kShaderCount);
+        wgsls.reserve(kShaderCount);
+        for (uint32_t i = 0; i < kShaderCount; ++i) {
+            hashes.push_back(0x00c0ffee12000000ull + (i + 1));
+            std::string body =
+                "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n"
+                "@compute @workgroup_size(4) fn cs_main(@builtin(local_invocation_index) idx: u32) {\n"
+                "  var acc: u32 = idx + " + std::to_string(100u + i) + "u;\n";
+            for (int k = 0; k < 64; ++k) {
+                body += "  acc = acc + 0u;\n";
+            }
+            body += "  out[idx] = acc;\n}\n";
+            wgsls.push_back(std::move(body));
+        }
+        std::vector<uint8_t> pack = {'W', 'G', 'P', 'K', 1, 0, 0, 0};
+        append(pack, kShaderCount);
+        append(pack, uint32_t{0});
+        uint32_t offset = 16u + kShaderCount * 20u;
+        for (uint32_t i = 0; i < kShaderCount; ++i) {
+            append(pack, hashes[i]);
+            pack.push_back(3);  // compute
+            pack.insert(pack.end(), 3, 0);
+            append(pack, offset);
+            const uint32_t len = static_cast<uint32_t>(wgsls[i].size());
+            append(pack, len);
+            offset += len;
+        }
+        for (const std::string& w : wgsls) pack.insert(pack.end(), w.begin(), w.end());
+        FILE* f = std::fopen(pack_path.c_str(), "wb");
+        CHECK(f != nullptr);
+        if (f) {
+            CHECK(std::fwrite(pack.data(), 1, pack.size(), f) == pack.size());
+            std::fclose(f);
+        }
+    }
+
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    opts.async_pipelines = true;
+    set_env("PG6_PIPELINE_WAIT_MS", "10000");
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    set_env("PG6_PIPELINE_WAIT_MS", "");
+    if (!ex) {
+        std::error_code ec;
+        std::filesystem::remove(pack_path, ec);
+        CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+        return;
+    }
+    if (ex->stats().shader_workers == 0) {
+        ex.reset();
+        std::error_code ec;
+        std::filesystem::remove(pack_path, ec);
+        return;
+    }
+    CHECK(ex->load_wgsl_pack(pack_path, &error));
+
+    gpu::CommandEncoder init;
+    init.create_buffer(10, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+    create_layouts(init, 11, 12, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    create_bind_group(init, 13, 11, {bg_entry(0, GpuBindResourceType::Buffer, 10)});
+    run(*ex, init);
+
+    // Queue shaders in small batches (< kMaxShaderWorkerBacklog) via CreateComputePipeline2 and
+    // immediately destroy the deferred pipeline so no pipeline polls or builds from them.
+    for (uint32_t base = 0; base < kShaderCount; base += kBatchSize) {
+        const uint32_t end = std::min(kShaderCount, base + kBatchSize);
+        gpu::CommandEncoder batch;
+        for (uint32_t i = base; i < end; ++i) {
+            char hex[32];
+            std::snprintf(hex, sizeof hex, "0x%016llx", static_cast<unsigned long long>(0x00c0ffee12000000ull + (i + 1)));
+            batch.create_shader_module(100 + i, GpuShaderStage::Compute, hex);
+            GpuCreateComputePipeline2Payload cp{};
+            cp.id = 200 + i;
+            cp.cs_module_id = 100 + i;
+            cp.pipeline_layout_id = 12;
+            emit(batch, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+            emit(batch, GpuOpcode::DestroyResource, bytes_of(uint32_t{200 + i}));
+        }
+        run(*ex, batch);
+
+        // Pump via idle Present frames until the batch's worker shaders are accounted into the LRU.
+        for (int tries = 0; tries < 400 && ex->stats().shader_async < end; ++tries) {
+            gpu::CommandEncoder idle;
+            idle.begin_frame();
+            idle.present();
+            run(*ex, idle);
+            if (ex->stats().shader_async < end) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(ex->stats().shader_async == end);
+    }
+
+    const ExecutorStats mid = ex->stats();
+    CHECK(mid.device_errors == 0);
+    CHECK(mid.shader_async_queued == kShaderCount);
+    CHECK(mid.shader_async == kShaderCount);
+    CHECK(mid.shader_materialized == kShaderCount);
+    CHECK(mid.pipelines_deferred_built < kShaderCount);
+
+    // Shader 100 (oldest) was enrolled into shader_module_lru without any pipeline polling it and
+    // evicted past kMaxLivePackShaderModules (32); using it now must cleanly re-materialize it.
+    gpu::CommandEncoder reuse;
+    GpuCreateComputePipeline2Payload cp{};
+    cp.id = 300;
+    cp.cs_module_id = 100;
+    cp.pipeline_layout_id = 12;
+    emit(reuse, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    reuse.begin_frame();
+    reuse.set_compute_pipeline(300);
+    set_bind_group2(reuse, 0, 13);
+    reuse.dispatch_compute(1, 1, 1);
+    reuse.present();
+    run(*ex, reuse);
+    ex->wait_idle();
+    ex->poll();
+
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex->read_buffer(10, 0, 16, &out, &err));
+    const uint32_t want_first[4] = {100u, 101u, 102u, 103u};
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want_first, 16) == 0);
+    const ExecutorStats after = ex->stats();
+    CHECK(after.device_errors == 0);
+    CHECK(after.invalid_pipelines == 0);
+    CHECK(after.async_pipeline_failures == 0);
+    CHECK(after.shader_materialized == kShaderCount + 1);
+    CHECK(after.shader_async == kShaderCount + 1);
+
+    ex.reset();
+    std::error_code ec;
+    std::filesystem::remove(pack_path, ec);
+}
+
 // Over-limit CreateBindGroupLayout and combined-group CreatePipelineLayout packets are pre-filtered
 // against stage_limits before calling Dawn, producing 0 device_errors while still counting invalid /
 // over-limit layouts (#2419, #663).
@@ -8530,6 +8817,8 @@ int main() {
     test_skip_host_teardown(opts);
     test_mid_burst_upload_flush_and_vram_reclaim();
     test_shader_module_lru_eviction_and_rematerialize();
+    test_alias_tex_pool_idle_eviction();
+    test_pending_worker_shader_accounting_and_lru_eviction();
     test_over_limit_bgl_and_pl_prefilter_zero_device_errors();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
