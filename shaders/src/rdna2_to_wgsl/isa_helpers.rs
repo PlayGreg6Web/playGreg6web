@@ -8,6 +8,7 @@ use crate::rdna2::{Rdna2Detail, Rdna2InferredStage, Rdna2Instruction, mimg_addr_
 use crate::wave_emul::WaveEmulMode;
 
 use super::origin_lattice::MAX_TRACKED_SGPR;
+use super::rodata_pool::RodataPoolPlan;
 use super::types::{
     CbvIndexedHeapSource, LaneIndexedHeapSource, MeshOutputLayout, MrtOutputType,
     Rdna2StageOverride, WgslBindingSource,
@@ -761,6 +762,10 @@ pub(super) struct ProgramPlan {
     pub(super) has_buffer_fetch: bool,
     pub(super) legacy_uv_attr_index: Option<usize>,
     pub(super) vsharp_fetch_insts: BTreeSet<usize>,
+    pub(super) rodata_pools: Vec<RodataPoolPlan>,
+    pub(super) rodata_smem_const_loads: BTreeMap<usize, Vec<u32>>,
+    pub(super) rodata_smem_pool_loads: BTreeMap<usize, usize>,
+    pub(super) rodata_buf_loads: BTreeMap<usize, usize>,
     pub(super) indirect_smem_cbv_keys: BTreeMap<usize, CbvKey>,
     pub(super) cbv_sources: BTreeMap<CbvKey, WgslBindingSource>,
     pub(super) cbv_unresolved_reasons: BTreeMap<CbvKey, UnresolvedReason>,

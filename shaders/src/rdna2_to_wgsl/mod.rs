@@ -26,6 +26,7 @@ mod mem_image_exp;
 mod origin_analysis;
 mod origin_lattice;
 mod plan;
+mod rodata_pool;
 mod types;
 mod unresolved_reason;
 mod wgsl_compact;
@@ -39,7 +40,8 @@ mod tests_wgsl_parse_errors;
 pub use crate::wave_emul::WaveEmulMode;
 
 pub use self::types::{
-    CbvDwordSource, CbvIndexedHeapSource, CbvRefSource, DEFAULT_COMPUTE_WORKGROUP_SIZE,
+    CbvDwordSource, CbvIndexedHeapSource, CbvRefSource, CbvRootIndexOffset,
+    DEFAULT_COMPUTE_WORKGROUP_SIZE,
     DEFAULT_DYNAMIC_CBV_VEC4_COUNT, DEFAULT_LANE_INDEXED_WINDOW, DEFAULT_MIN_CBV_VEC4_COUNT,
     FssmStageMetadata, FssmVertexInput, LaneIndexedHeapSource, MAX_CBV_VEC4_COUNT,
     MAX_LANE_INDEXED_WINDOW, MAX_MESH_ATTRIBUTES, MAX_MESH_PRIMITIVES, MAX_MESH_VERTICES,

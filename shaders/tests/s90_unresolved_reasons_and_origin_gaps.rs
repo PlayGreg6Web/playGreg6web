@@ -418,6 +418,7 @@ fn s90_setreg_imm32_non_clobber_and_bounded_cbv_mul_and_doubling_resolve() {
                 bit_offset: 0,
                 mask: u32::MAX,
                 stride: 32,
+                index_offset: None,
             }
         )),
         "doubled CBV index must resolve to shift=5 stride=32: {sources:?}"
@@ -436,6 +437,7 @@ fn s90_setreg_imm32_non_clobber_and_bounded_cbv_mul_and_doubling_resolve() {
                     bit_offset: 0,
                     mask: u32::MAX,
                     stride: 32,
+                    index_offset: None,
                 }
             )),
             "bounded mul CBV UAV missing offset {off}: {sources:?}"

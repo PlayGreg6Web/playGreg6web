@@ -16,8 +16,10 @@ use super::isa_helpers::{
     vopc_sdwab_sdst,
 };
 use super::origin_lattice::*;
+use super::rodata_pool::{read_rodata_dwords, resolve_pc_relative_pool};
 use super::types::{
-    CbvDwordSource, CbvIndexedHeapSource, CbvRefSource, LaneIndexedHeapSource, WgslBindingSource,
+    CbvDwordSource, CbvIndexedHeapSource, CbvRefSource, CbvRootIndexOffset, LaneIndexedHeapSource,
+    WgslBindingSource,
 };
 use super::unresolved_reason::{
     UnresolvedReason, classify_unresolved_descriptor, join_unresolved_reason,
@@ -188,6 +190,7 @@ fn resolve_src_origin_with_m0(
 }
 
 pub(super) fn step_origin_state(
+    shader_bytes: &[u8],
     state: &mut OriginState,
     inst_idx: usize,
     inst: &Rdna2Instruction,
@@ -573,6 +576,21 @@ pub(super) fn step_origin_state(
                                 );
                                 (lo, hi)
                             }
+                        }
+                        0x1F => {
+                            // s_getpc_b64: returns the 64-bit byte address of the next instruction
+                            // (`pc + inst.size`, i.e. `pc + 4` per RDNA2 ISA).
+                            let pc_next = inst.offset.saturating_add(inst.size) as i32;
+                            (
+                                SgprOrigin::PcRelative {
+                                    byte_offset: pc_next,
+                                    is_hi: false,
+                                },
+                                SgprOrigin::PcRelative {
+                                    byte_offset: pc_next,
+                                    is_hi: true,
+                                },
+                            )
                         }
                         0x3B => {
                             // s_bitreplicate_b64_b32: replicate each bit i into bits (2i, 2i+1)
@@ -1841,6 +1859,9 @@ pub(super) fn step_origin_state(
                             && is_valid_carry_hi(*sdst, src0_origin, prev_carry_lo)
                         {
                             next_origin = src0_origin;
+                        } else if let Some(combined) = combine_sub_origins(src0_origin, src1_origin)
+                        {
+                            next_origin = combined;
                         } else if let Some((def_inst_idx, base)) =
                             patched_desc_word_of(src0_origin)
                         {
@@ -1867,6 +1888,14 @@ pub(super) fn step_origin_state(
                         {
                             next_origin = src0_origin;
                         } else if matches!(c0, Some(0) | Some(u32::MAX))
+                            && is_valid_carry_hi(*sdst, src1_origin, prev_carry_lo)
+                        {
+                            next_origin = src1_origin;
+                        } else if matches!(src0_origin, SgprOrigin::PcRelative { is_hi: true, .. })
+                            && is_valid_carry_hi(*sdst, src0_origin, prev_carry_lo)
+                        {
+                            next_origin = src0_origin;
+                        } else if matches!(src1_origin, SgprOrigin::PcRelative { is_hi: true, .. })
                             && is_valid_carry_hi(*sdst, src1_origin, prev_carry_lo)
                         {
                             next_origin = src1_origin;
@@ -2465,6 +2494,9 @@ pub(super) fn step_origin_state(
                     0x32 => {
                         if c1.is_some_and(|v| (v & 0x0000_FFFF) == 0) {
                             next_origin = apply_and_const(src0_origin, 0x0000_FFFF, inst_idx);
+                        } else if matches!(src0_origin, SgprOrigin::PcRelative { is_hi: true, .. })
+                        {
+                            next_origin = src0_origin;
                         } else if let Some((def_inst_idx, base)) =
                             patched_desc_word_of(src0_origin)
                         {
@@ -2503,6 +2535,9 @@ pub(super) fn step_origin_state(
                     0x33 => {
                         if c1.is_some_and(|v| (v & 0xFFFF_0000) == 0) {
                             next_origin = apply_and_const(src0_origin, 0x0000_FFFF, inst_idx);
+                        } else if matches!(src0_origin, SgprOrigin::PcRelative { is_hi: true, .. })
+                        {
+                            next_origin = src0_origin;
                         } else if let Some((def_inst_idx, base)) =
                             patched_desc_word_of(src0_origin)
                         {
@@ -2722,6 +2757,61 @@ pub(super) fn step_origin_state(
 
             if matches!(*op, 0x08..=0x0C) {
                 // s_buffer_load_* consuming a V# in s[sbase_sgpr .. sbase_sgpr+3]
+                if let Some(count) = smem_load_dword_count(*op)
+                    && let SgprOrigin::PcRelative {
+                        byte_offset: pc_base,
+                        is_hi: false,
+                    } = base_origin
+                {
+                    let num_records = sbase_sgpr
+                        .and_then(|s| checked_tracked_sgpr_reg(s, 2))
+                        .and_then(|r| match state.sgpr_origin(r) {
+                            SgprOrigin::ConstImmediate { value, .. } => value,
+                            _ => None,
+                        });
+                    if let Some(s_off) = const_soffset
+                        && let Some(dwords) = read_rodata_dwords(
+                            shader_bytes,
+                            pc_base.saturating_add(offset.saturating_add(s_off)),
+                            count,
+                            num_records,
+                        )
+                    {
+                        if let Some(col) = collector.as_deref_mut() {
+                            col.out.rodata_smem_const_loads.insert(inst_idx, dwords.clone());
+                        }
+                        for (k, &val) in dwords.iter().enumerate() {
+                            if let Some(reg) = checked_tracked_sgpr_reg(*sdata, k as u8) {
+                                state.set_sgpr_origin(
+                                    reg,
+                                    SgprOrigin::ConstImmediate {
+                                        def_inst_idx: inst_idx,
+                                        value: Some(val),
+                                    },
+                                );
+                                clear_pending_xor_if(state, reg);
+                            }
+                        }
+                        return;
+                    } else if let Some(spec) =
+                        resolve_pc_relative_pool(shader_bytes, pc_base, num_records, false)
+                    {
+                        if let Some(col) = collector.as_deref_mut() {
+                            col.out.rodata_smem_pool_loads.insert(inst_idx, spec);
+                        }
+                        for k in 0..count {
+                            if let Some(reg) = checked_tracked_sgpr_reg(*sdata, k) {
+                                state.set_sgpr_origin_with_reason(
+                                    reg,
+                                    SgprOrigin::Unknown,
+                                    UnresolvedReason::DescriptorLoadedFromCbvOrBuffer,
+                                );
+                                clear_pending_xor_if(state, reg);
+                            }
+                        }
+                        return;
+                    }
+                }
                 if is_dynamic {
                     taint_sgpr_if_loaded(&mut collector, &state.origins, u16::from(*soffset));
                 }
@@ -2877,6 +2967,7 @@ pub(super) fn step_origin_state(
                                 bit_offset: 0,
                                 mask: u32::MAX,
                                 stride: 1u32 << shift,
+                                index_offset: None,
                             };
                             let key = CbvKey {
                                 base_sbase: 0,
@@ -2953,12 +3044,57 @@ pub(super) fn step_origin_state(
                         }
                         _ => None,
                     };
-                    let loaded_cbv = if let Some(s_off) = const_soffset {
+                    let loaded_cbv = if let Some(s_off) = const_soffset
+                        && !matches!(raw_base_w0, SgprOrigin::IndexedCbvPtr { .. })
+                    {
                         let raw_off = offset.saturating_add(s_off);
                         resolved_cbv_base.map(|(cbv, base_off)| (cbv, base_off.saturating_add(raw_off)))
                     } else {
                         None
                     };
+                    // Root-constant-indexed CBV struct-array dword read (e.g. `cbv[s8 * 336 + field_off]`),
+                    // either via `soffset = ScaledUserSgpr` or via V# word-0 `IndexedCbvPtr` (#663).
+                    let indexed_cbv: Option<(CbvRefSource, u32, CbvRootIndexOffset)> =
+                        if let SgprOrigin::IndexedCbvPtr {
+                            cbv,
+                            base_byte_offset,
+                            index_offset,
+                            ..
+                        } = raw_base_w0
+                            && let Some(s_off) = const_soffset
+                        {
+                            let total = (base_byte_offset as i32)
+                                .saturating_add(offset.saturating_add(s_off));
+                            (total >= 0 && total % 4 == 0).then_some((cbv, total as u32, index_offset))
+                        } else if is_dynamic
+                            && let Some((cbv, base_off)) = resolved_cbv_base
+                            && let SgprOrigin::ScaledUserSgpr {
+                                user_sgpr: idx_sgpr,
+                                stride,
+                                shift,
+                                byte_offset: scaled_off,
+                            } = soffset_origin
+                        {
+                            let eff_stride = effective_heap_stride(stride, shift);
+                            let total = base_off
+                                .saturating_add(*offset)
+                                .saturating_add(scaled_off as i32);
+                            (eff_stride >= 4
+                                && eff_stride % 4 == 0
+                                && scaled_off % 4 == 0
+                                && total >= 0
+                                && total % 4 == 0)
+                                .then_some((
+                                    cbv,
+                                    total as u32,
+                                    CbvRootIndexOffset {
+                                        user_sgpr: idx_sgpr,
+                                        stride: eff_stride,
+                                    },
+                                ))
+                        } else {
+                            None
+                        };
                     let bounded_offset = match soffset_origin {
                         SgprOrigin::BoundedByteOffset {
                             idx_sgpr,
@@ -2968,7 +3104,7 @@ pub(super) fn step_origin_state(
                         SgprOrigin::ScaledUserSgpr {
                             user_sgpr,
                             stride: 4,
-                            slot_byte_offset: 0,
+                            byte_offset: 0,
                             ..
                         } if user_sgpr <= u32::from(MAX_TRACKED_SGPR)
                             && state.sgpr_bound(user_sgpr as u8) > 0 =>
@@ -2995,10 +3131,10 @@ pub(super) fn step_origin_state(
                                 user_sgpr: index_user_sgpr,
                                 stride,
                                 shift: index_shift,
-                                slot_byte_offset,
-                            } if effective_heap_stride(stride, index_shift) >= 16
-                                && load_fits_in_heap_slot(
-                                    slot_byte_offset,
+                                byte_offset,
+                            } if (16..=64).contains(&effective_heap_stride(stride, index_shift))
+                                && load_fits_in_heap_slot_u32(
+                                    byte_offset,
                                     *offset,
                                     count,
                                     effective_heap_stride(stride, index_shift),
@@ -3106,6 +3242,7 @@ pub(super) fn step_origin_state(
                                         byte_offset: eff as u32,
                                         bit_offset: 0,
                                         mask: u32::MAX,
+                                        index_offset: None,
                                     }
                                 } else {
                                     SgprOrigin::Unknown
@@ -3114,6 +3251,14 @@ pub(super) fn step_origin_state(
                                 b_orig
                             } else if let Some(h_orig) = synthesized_heap_desc {
                                 h_orig
+                            } else if let Some((cbv, base_off, index_offset)) = indexed_cbv {
+                                SgprOrigin::CbvDword {
+                                    cbv,
+                                    byte_offset: base_off.saturating_add(u32::from(k) * 4),
+                                    bit_offset: 0,
+                                    mask: u32::MAX,
+                                    index_offset: Some(index_offset),
+                                }
                             } else {
                                 SgprOrigin::Unknown
                             };
@@ -3128,6 +3273,53 @@ pub(super) fn step_origin_state(
                 }
             } else if let Some(count) = smem_load_dword_count(*op) {
                 // s_load_dword / x2 / x4 / x8 / x16
+                if let SgprOrigin::PcRelative {
+                    byte_offset,
+                    is_hi: false,
+                } = base_origin
+                {
+                    if let Some(s_off) = const_soffset {
+                        let eff_off = byte_offset.saturating_add(offset.saturating_add(s_off));
+                        if let Some(dwords) = read_rodata_dwords(shader_bytes, eff_off, count, None)
+                        {
+                            if let Some(col) = collector.as_deref_mut() {
+                                col.out
+                                    .rodata_smem_const_loads
+                                    .insert(inst_idx, dwords.clone());
+                            }
+                            for (k, &word) in dwords.iter().enumerate() {
+                                if let Some(reg) = checked_tracked_sgpr_reg(*sdata, k as u8) {
+                                    state.set_sgpr_origin(
+                                        reg,
+                                        SgprOrigin::ConstImmediate {
+                                            def_inst_idx: inst_idx,
+                                            value: Some(word),
+                                        },
+                                    );
+                                    clear_pending_xor_if(state, reg);
+                                }
+                            }
+                            return;
+                        }
+                    } else if let Some(spec) =
+                        resolve_pc_relative_pool(shader_bytes, byte_offset, None, false)
+                    {
+                        if let Some(col) = collector.as_deref_mut() {
+                            col.out.rodata_smem_pool_loads.insert(inst_idx, spec);
+                        }
+                        for k in 0..count {
+                            if let Some(reg) = checked_tracked_sgpr_reg(*sdata, k) {
+                                state.set_sgpr_origin_with_reason(
+                                    reg,
+                                    SgprOrigin::Unknown,
+                                    UnresolvedReason::DescriptorLoadedFromCbvOrBuffer,
+                                );
+                                clear_pending_xor_if(state, reg);
+                            }
+                        }
+                        return;
+                    }
+                }
                 let dynamic_heap_from_soffset = if is_dynamic {
                     match (base_origin, soffset_origin) {
                         (
@@ -3139,14 +3331,16 @@ pub(super) fn step_origin_state(
                                 user_sgpr: index_user_sgpr,
                                 stride,
                                 shift: index_shift,
-                                slot_byte_offset,
+                                byte_offset: slot_byte_offset,
                             },
-                        ) if load_fits_in_heap_slot(
-                            slot_byte_offset,
-                            *offset,
-                            count,
-                            effective_heap_stride(stride, index_shift),
-                        ) =>
+                        ) if count >= 2
+                            && effective_heap_stride(stride, index_shift) <= 64
+                            && load_fits_in_heap_slot_u32(
+                                slot_byte_offset,
+                                *offset,
+                                count,
+                                effective_heap_stride(stride, index_shift),
+                            ) =>
                         {
                             Some(DynamicHeapOrigin {
                                 base_user_sgpr,
@@ -3196,11 +3390,13 @@ pub(super) fn step_origin_state(
                             user_sgpr,
                             stride,
                             shift,
-                            slot_byte_offset,
-                        } if effective_heap_stride(stride, shift) > 1
+                            byte_offset: slot_byte_offset,
+                        } if count >= 2
+                            && effective_heap_stride(stride, shift) > 1
+                            && effective_heap_stride(stride, shift) <= 64
                             && (matches!(base_origin, SgprOrigin::TableDesc { .. })
                                 || effective_heap_stride(stride, shift) >= 16)
-                            && load_fits_in_heap_slot(
+                            && load_fits_in_heap_slot_u32(
                                 slot_byte_offset,
                                 *offset,
                                 count,
@@ -3220,6 +3416,7 @@ pub(super) fn step_origin_state(
                                 bit_offset: 0,
                                 mask: u32::MAX,
                                 stride: eff_stride,
+                                index_offset: None,
                             })
                         }
                         SgprOrigin::CbvDword {
@@ -3227,6 +3424,7 @@ pub(super) fn step_origin_state(
                             byte_offset,
                             bit_offset,
                             mask,
+                            index_offset,
                         } if offset_in_single_desc_slot
                             && matches!(base_origin, SgprOrigin::UserTable { byte_offset: 0, .. }) =>
                         {
@@ -3237,6 +3435,7 @@ pub(super) fn step_origin_state(
                                 bit_offset,
                                 mask,
                                 stride: 0,
+                                index_offset,
                             })
                         }
                         SgprOrigin::MaskedUserSgpr { user_sgpr, mask }
@@ -3254,6 +3453,7 @@ pub(super) fn step_origin_state(
                                 bit_offset: 0,
                                 mask,
                                 stride: 0,
+                                index_offset: None,
                             })
                         }
                         SgprOrigin::TableDesc {
@@ -3270,6 +3470,7 @@ pub(super) fn step_origin_state(
                                 bit_offset: 0,
                                 mask: u32::MAX,
                                 stride: 0,
+                                index_offset: None,
                             })
                         }
                         _ => None,
@@ -3703,6 +3904,47 @@ pub(super) fn step_origin_state(
                                 col.out.inst_cbv_unresolved_reasons.insert(inst_idx, reason);
                             }
                         }},
+                        SgprOrigin::IndexedCbvPtr {
+                            def_inst_idx: ptr_def,
+                            cbv,
+                            base_byte_offset,
+                            ..
+                        } => match cbv {
+                            CbvRefSource::RootDescriptor { user_sgpr } => {
+                                col.direct_root_cbvs.push(DirectRootCbvLoad {
+                                    inst_idx,
+                                    user_sgpr,
+                                    is_32bit_table_ptr: base_hi_is_const,
+                                    const_byte_offset: None,
+                                    ptr_byte_offset: base_byte_offset as i32,
+                                    load_dwords: count,
+                                });
+                            }
+                            CbvRefSource::Table {
+                                user_sgpr,
+                                table_byte_offset,
+                            } => {
+                                col.def_parents.insert(inst_idx, ptr_def);
+                                let key = CbvKey {
+                                    base_sbase: 0,
+                                    user_sgpr: Some(user_sgpr),
+                                    table_offset: Some(table_byte_offset as i32),
+                                    dynamic_heap: None,
+                                    cbv_indexed_heap: None,
+                                    lane_indexed_heap: None,
+                                };
+                                col.cbv_ptr_loads.push(CbvPtrLoad {
+                                    inst_idx,
+                                    ptr_def,
+                                    cbv_key: key,
+                                    source: WgslBindingSource::Table {
+                                        user_sgpr,
+                                        table_byte_offset,
+                                    },
+                                });
+                            }
+                            CbvRefSource::RootConstants { .. } => {}
+                        },
                         _ => {
                             let reason = classify_unresolved_descriptor(
                                 state,
@@ -3879,6 +4121,7 @@ pub(super) fn step_origin_state(
                                         byte_offset: 0,
                                         bit_offset: 0,
                                         mask: u32::MAX,
+                                        index_offset: None,
                                     }),
                             } if raw_in_single_desc_slot => {
                                 let heap = LaneIndexedHeapSource {
@@ -4005,6 +4248,31 @@ pub(super) fn step_origin_state(
                                     }
                                 }
                             }
+                            SgprOrigin::IndexedCbvPtr {
+                                cbv,
+                                base_byte_offset,
+                                index_offset,
+                                ..
+                            } => {
+                                let eff = (base_byte_offset as i32).saturating_add(raw_off);
+                                for k in 0..count {
+                                    if let Some(reg) = checked_tracked_sgpr_reg(*sdata, k) {
+                                        let eff_k = eff.saturating_add(i32::from(k) * 4);
+                                        if eff_k >= 0 && eff_k % 4 == 0 {
+                                            state.set_sgpr_origin(
+                                                reg,
+                                                SgprOrigin::CbvDword {
+                                                    cbv,
+                                                    byte_offset: eff_k as u32,
+                                                    bit_offset: 0,
+                                                    mask: u32::MAX,
+                                                    index_offset: Some(index_offset),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             SgprOrigin::DivergentDesc { .. }
                             | SgprOrigin::TableDescChoice { .. } => {
                                 if matches!(*op, 0x02 | 0x03 | 0x04) && (*sdata % 2 == 0) {
@@ -4116,6 +4384,99 @@ pub(super) fn step_origin_state(
                                         shift,
                                     },
                                 );
+                            }
+                        }
+                    } else if let SgprOrigin::ScaledUserSgpr {
+                        user_sgpr: idx_sgpr,
+                        stride,
+                        shift,
+                        byte_offset: scaled_off,
+                    } = soffset_origin
+                        && effective_heap_stride(stride, shift) > 0
+                        && effective_heap_stride(stride, shift) % 4 == 0
+                        && matches!(
+                            base_origin,
+                            SgprOrigin::UserTable { .. } | SgprOrigin::TableDesc { .. }
+                        )
+                    {
+                        let eff_stride = effective_heap_stride(stride, shift);
+                        let indexed = match base_origin {
+                            SgprOrigin::UserTable {
+                                user_sgpr,
+                                byte_offset: base_off,
+                            } => {
+                                let eff = base_off
+                                    .saturating_add(scaled_off as i32)
+                                    .saturating_add(*offset);
+                                if eff >= 0 && eff % 4 == 0 {
+                                    Some((
+                                        CbvRefSource::RootDescriptor { user_sgpr },
+                                        eff as u32,
+                                        CbvRootIndexOffset {
+                                            user_sgpr: idx_sgpr,
+                                            stride: eff_stride,
+                                        },
+                                    ))
+                                } else {
+                                    None
+                                }
+                            }
+                            SgprOrigin::TableDesc {
+                                user_sgpr,
+                                table_byte_offset,
+                                addr_offset,
+                                ..
+                            } if table_byte_offset % 32 == 0 => {
+                                let eff = addr_offset
+                                    .saturating_add(scaled_off as i32)
+                                    .saturating_add(*offset);
+                                if eff >= 0 && eff % 4 == 0 {
+                                    Some((
+                                        CbvRefSource::Table {
+                                            user_sgpr,
+                                            table_byte_offset,
+                                        },
+                                        eff as u32,
+                                        CbvRootIndexOffset {
+                                            user_sgpr: idx_sgpr,
+                                            stride: eff_stride,
+                                        },
+                                    ))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some((cbv, base_off, index_offset)) = indexed {
+                            for k in 0..count {
+                                if let Some(reg) = checked_tracked_sgpr_reg(*sdata, k) {
+                                    state.set_sgpr_origin(
+                                        reg,
+                                        SgprOrigin::CbvDword {
+                                            cbv,
+                                            byte_offset: base_off.saturating_add(u32::from(k) * 4),
+                                            bit_offset: 0,
+                                            mask: u32::MAX,
+                                            index_offset: Some(index_offset),
+                                        },
+                                    );
+                                }
+                            }
+                        } else if matches!(*op, 0x02 | 0x03 | 0x04) && (*sdata % 2 == 0) {
+                            for k in 0..count {
+                                if let Some(reg) = checked_tracked_sgpr_reg(*sdata, k) {
+                                    state.set_sgpr_origin_with_reason(
+                                        reg,
+                                        SgprOrigin::RawTableDesc {
+                                            def_inst_idx: inst_idx,
+                                            table_sbase: *sbase,
+                                            table_offset: 0,
+                                            is_dynamic: true,
+                                        },
+                                        UnresolvedReason::DynamicOffsetUnbounded,
+                                    );
+                                }
                             }
                         }
                     } else if matches!(*op, 0x02 | 0x03 | 0x04) && (*sdata % 2 == 0) {
@@ -4637,6 +4998,7 @@ pub(super) fn step_origin_state(
                                 bit_offset: 0,
                                 mask: u32::MAX,
                                 stride: 1u32 << shift,
+                                index_offset: None,
                             });
                             if layout.is_store {
                                 col.out.inst_storage_tex_keys.insert(inst_idx, key);
@@ -4669,6 +5031,7 @@ pub(super) fn step_origin_state(
                                         bit_offset: 0,
                                         mask: u32::MAX,
                                         stride,
+                                        index_offset: None,
                                     },
                                 ));
                             }
@@ -4855,6 +5218,7 @@ pub(super) fn step_origin_state(
                                             bit_offset: 0,
                                             mask: u32::MAX,
                                             stride: 1u32 << shift,
+                                            index_offset: None,
                                         }),
                                     );
                                 }
@@ -5091,6 +5455,7 @@ pub(super) fn step_origin_state(
                                 bit_offset: 0,
                                 mask: u32::MAX,
                                 stride: 1u32 << shift,
+                                index_offset: None,
                             }),
                         );
                         if stage == ShaderStage::Vertex && mubuf_storage_op(*op).is_some() {
@@ -5124,6 +5489,7 @@ pub(super) fn step_origin_state(
                                     bit_offset: 0,
                                     mask: u32::MAX,
                                     stride,
+                                    index_offset: None,
                                 },
                             ));
                         }
@@ -5143,6 +5509,79 @@ pub(super) fn step_origin_state(
                         col.out
                             .inst_storage_buf_unresolved_reasons
                             .insert(inst_idx, UnresolvedReason::CfgJoinConflict);
+                    }
+                    SgprOrigin::IndexedCbvPtr {
+                        def_inst_idx,
+                        cbv:
+                            CbvRefSource::Table {
+                                user_sgpr,
+                                table_byte_offset,
+                            },
+                        ..
+                    } => {
+                        col.direct_descriptor_defs.insert(def_inst_idx);
+                        col.out.inst_storage_buf_keys.insert(
+                            inst_idx,
+                            ResourceKey::Table {
+                                user_sgpr,
+                                table_byte_offset,
+                            },
+                        );
+                        if stage == ShaderStage::Vertex && mubuf_storage_op(*op).is_some() {
+                            col.out.vertex_storage_buf_insts.insert(inst_idx);
+                        }
+                    }
+                    SgprOrigin::IndexedCbvPtr {
+                        cbv: CbvRefSource::RootDescriptor { user_sgpr },
+                        ..
+                    } if (stage != ShaderStage::Vertex || !*idxen)
+                        && rsrc_sgpr_opt.is_some_and(|rsrc_sgpr| {
+                            is_synthesized_root_vsharp(&state.origins, rsrc_sgpr)
+                        }) =>
+                    {
+                        col.out.inst_storage_buf_keys.insert(
+                            inst_idx,
+                            ResourceKey::RootDescriptor {
+                                user_sgpr,
+                                table_byte_offset: None,
+                            },
+                        );
+                        if stage == ShaderStage::Vertex && mubuf_storage_op(*op).is_some() {
+                            col.out.vertex_storage_buf_insts.insert(inst_idx);
+                        }
+                    }
+                    SgprOrigin::PcRelative {
+                        byte_offset,
+                        is_hi: false,
+                    } if mubuf_storage_op(*op).is_some_and(|b| !b.is_store())
+                        && !mubuf_is_atomic(*op) =>
+                    {
+                        let num_records = rsrc_sgpr_opt
+                            .and_then(|r| r.checked_add(2))
+                            .filter(|&r| r <= MAX_TRACKED_SGPR)
+                            .and_then(|r| match state.sgpr_origin(r) {
+                                SgprOrigin::ConstImmediate { value, .. } => value,
+                                _ => None,
+                            });
+                        if let Some(spec) =
+                            resolve_pc_relative_pool(shader_bytes, byte_offset, num_records, *idxen)
+                        {
+                            col.out.rodata_buf_loads.insert(inst_idx, spec);
+                            if stage == ShaderStage::Vertex {
+                                col.out.vertex_storage_buf_insts.insert(inst_idx);
+                            }
+                        } else {
+                            let reason = classify_unresolved_descriptor(
+                                state,
+                                rsrc_sgpr_opt,
+                                4,
+                                origin,
+                                false,
+                            );
+                            col.out
+                                .inst_storage_buf_unresolved_reasons
+                                .insert(inst_idx, reason);
+                        }
                     }
                     SgprOrigin::UserTable { user_sgpr, .. }
                         if (stage != ShaderStage::Vertex || !*idxen)
@@ -5341,6 +5780,7 @@ pub(super) fn step_origin_state(
                                 bit_offset: 0,
                                 mask: u32::MAX,
                                 stride: 1u32 << shift,
+                                index_offset: None,
                             }),
                         );
                         if stage == ShaderStage::Vertex && mtbuf_storage_op(*op).is_some() {
@@ -5373,6 +5813,7 @@ pub(super) fn step_origin_state(
                                     bit_offset: 0,
                                     mask: u32::MAX,
                                     stride,
+                                    index_offset: None,
                                 },
                             ));
                         }
@@ -5392,6 +5833,77 @@ pub(super) fn step_origin_state(
                         col.out
                             .inst_storage_buf_unresolved_reasons
                             .insert(inst_idx, UnresolvedReason::CfgJoinConflict);
+                    }
+                    SgprOrigin::IndexedCbvPtr {
+                        def_inst_idx,
+                        cbv:
+                            CbvRefSource::Table {
+                                user_sgpr,
+                                table_byte_offset,
+                            },
+                        ..
+                    } => {
+                        col.direct_descriptor_defs.insert(def_inst_idx);
+                        col.out.inst_storage_buf_keys.insert(
+                            inst_idx,
+                            ResourceKey::Table {
+                                user_sgpr,
+                                table_byte_offset,
+                            },
+                        );
+                        if stage == ShaderStage::Vertex && mtbuf_storage_op(*op).is_some() {
+                            col.out.vertex_storage_buf_insts.insert(inst_idx);
+                        }
+                    }
+                    SgprOrigin::IndexedCbvPtr {
+                        cbv: CbvRefSource::RootDescriptor { user_sgpr },
+                        ..
+                    } if (stage != ShaderStage::Vertex || !*idxen)
+                        && rsrc_sgpr_opt.is_some_and(|rsrc_sgpr| {
+                            is_synthesized_root_vsharp(&state.origins, rsrc_sgpr)
+                        }) =>
+                    {
+                        col.out.inst_storage_buf_keys.insert(
+                            inst_idx,
+                            ResourceKey::RootDescriptor {
+                                user_sgpr,
+                                table_byte_offset: None,
+                            },
+                        );
+                        if stage == ShaderStage::Vertex && mtbuf_storage_op(*op).is_some() {
+                            col.out.vertex_storage_buf_insts.insert(inst_idx);
+                        }
+                    }
+                    SgprOrigin::PcRelative {
+                        byte_offset,
+                        is_hi: false,
+                    } if mtbuf_storage_op(*op).is_some_and(|b| !b.is_store()) => {
+                        let num_records = rsrc_sgpr_opt
+                            .and_then(|r| r.checked_add(2))
+                            .filter(|&r| r <= MAX_TRACKED_SGPR)
+                            .and_then(|r| match state.sgpr_origin(r) {
+                                SgprOrigin::ConstImmediate { value, .. } => value,
+                                _ => None,
+                            });
+                        if let Some(spec) =
+                            resolve_pc_relative_pool(shader_bytes, byte_offset, num_records, *idxen)
+                        {
+                            col.out.rodata_buf_loads.insert(inst_idx, spec);
+                            if stage == ShaderStage::Vertex {
+                                col.out.vertex_storage_buf_insts.insert(inst_idx);
+                            }
+                        } else {
+                            let reason = classify_unresolved_descriptor(
+                                state,
+                                rsrc_sgpr_opt,
+                                4,
+                                origin,
+                                false,
+                            );
+                            col.out
+                                .inst_storage_buf_unresolved_reasons
+                                .insert(inst_idx, reason);
+                        }
                     }
                     SgprOrigin::UserTable { user_sgpr, .. }
                         if (stage != ShaderStage::Vertex || !*idxen)
@@ -5960,6 +6472,7 @@ pub(super) fn compute_unreferenced_initial_user_sgprs(
 /// (`s[0:1]`), SM 6.6 dynamic descriptor heaps, and inline static-sampler S# origins
 /// for `<pack>.reflect.json` (S31 / #662, S34 / #733, S40 / #890, S41 / #917).
 pub(super) fn analyze_vsharp_indirections(
+    shader_bytes: &[u8],
     active: &[Rdna2Instruction],
     stage: ShaderStage,
     is_mesh: bool,
@@ -6027,6 +6540,7 @@ pub(super) fn analyze_vsharp_indirections(
                 continue;
             };
             step_origin_state(
+                shader_bytes,
                 &mut state,
                 inst_idx,
                 inst,
@@ -6171,6 +6685,7 @@ pub(super) fn analyze_vsharp_indirections(
                 continue;
             };
             step_origin_state(
+                shader_bytes,
                 &mut state,
                 inst_idx,
                 inst,

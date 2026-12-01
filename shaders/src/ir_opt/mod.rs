@@ -62,6 +62,7 @@ mod cse;
 mod dead_branch;
 mod dead_locals;
 mod dead_stores;
+mod expr_depth;
 mod ir_helpers;
 mod local_forward;
 mod math_casts;
@@ -72,6 +73,10 @@ mod wgsl_safety;
 #[cfg(test)]
 mod tests_compute_perf;
 
+pub use self::expr_depth::{
+    MAX_WGSL_NESTING_BUDGET, flatten_function_deep_expressions, flatten_module_deep_expressions,
+    wgsl_max_nesting_depth,
+};
 pub use self::wgsl_safety::{
     sanitize_module_float_literals_and_const_bitcasts, validate_function_expression_scopes,
     validate_module_expression_scopes,

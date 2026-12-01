@@ -671,6 +671,7 @@ fn reflect_v3_bindless_stride_validation_and_sidecar_v3_unresolved_and_compute_c
                     bit_offset: 0,
                     mask: u32::MAX,
                     stride: 32,
+                    index_offset: None,
                 },
             )),
             unresolved_reason: None,

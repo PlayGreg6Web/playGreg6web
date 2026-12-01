@@ -49,7 +49,13 @@ impl IrEmitter {
                 sdst,
                 ssrc0,
                 literal,
-            } => self.translate_sop1(*op, *sdst, *ssrc0, *literal),
+            } => self.translate_sop1(
+                *op,
+                *sdst,
+                *ssrc0,
+                *literal,
+                inst.offset.saturating_add(inst.size) as u32,
+            ),
             Rdna2Detail::Sopk {
                 op, sdst, simm16, ..
             } => self.translate_sopk(*op, *sdst, *simm16),

@@ -10,9 +10,10 @@ use super::isa_helpers::{
 use super::origin_analysis::{
     MAX_USER_DATA_SGPR_LIMIT, initial_user_sgpr_base, initial_user_sgpr_limit,
 };
+use super::rodata_pool::RodataPoolSpec;
 use super::types::{
-    CbvDwordSource, CbvIndexedHeapSource, CbvRefSource, DEFAULT_LANE_INDEXED_WINDOW,
-    LaneIndexedHeapSource, MAX_LANE_INDEXED_WINDOW, WgslBindingSource,
+    CbvDwordSource, CbvIndexedHeapSource, CbvRefSource, CbvRootIndexOffset,
+    DEFAULT_LANE_INDEXED_WINDOW, LaneIndexedHeapSource, MAX_LANE_INDEXED_WINDOW, WgslBindingSource,
 };
 use super::unresolved_reason::{UnresolvedReason, join_unresolved_reason};
 
@@ -87,16 +88,71 @@ pub(super) fn or_in_slot_offset(
     if imm == 0 {
         return Some(slot_byte_offset);
     }
-    if eff_stride < 16 || !eff_stride.is_power_of_two() {
+    if eff_stride < 16 {
         return None;
     }
+    let tz = eff_stride.trailing_zeros();
+    if tz == 0 {
+        return None;
+    }
+    let align = 1u32 << tz.min(31);
     let slot_cap = eff_stride.min(32);
-    if imm < slot_cap && imm % 4 == 0 && (u32::from(slot_byte_offset) & imm) == 0 {
+    if imm < align && imm < slot_cap && imm % 4 == 0 && (u32::from(slot_byte_offset) & imm) == 0 {
         let next = u32::from(slot_byte_offset).checked_add(imm)?;
         (next < slot_cap).then_some(next as u8)
     } else {
         None
     }
+}
+
+#[inline]
+pub(super) fn add_scaled_user_offset(
+    byte_offset: u32,
+    delta: i32,
+    eff_stride: u32,
+) -> Option<u32> {
+    if delta == 0 {
+        return Some(byte_offset);
+    }
+    if eff_stride < 4 || delta % 4 != 0 {
+        return None;
+    }
+    let next = i64::from(byte_offset) + i64::from(delta);
+    (0..=0x0100_0000).contains(&next).then_some(next as u32)
+}
+
+#[inline]
+pub(super) fn or_scaled_user_offset(
+    byte_offset: u32,
+    imm: u32,
+    eff_stride: u32,
+) -> Option<u32> {
+    if imm == 0 {
+        return Some(byte_offset);
+    }
+    if eff_stride < 4 || imm % 4 != 0 || (byte_offset & imm) != 0 {
+        return None;
+    }
+    let tz = eff_stride.trailing_zeros();
+    if tz == 0 {
+        return None;
+    }
+    let align = 1u32 << tz.min(31);
+    if imm < align {
+        byte_offset.checked_add(imm).filter(|&n| n <= 0x0100_0000)
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(super) fn load_fits_in_heap_slot_u32(
+    byte_offset: u32,
+    raw_off: i32,
+    count: u8,
+    eff_stride: u32,
+) -> bool {
+    u8::try_from(byte_offset).is_ok_and(|b| load_fits_in_heap_slot(b, raw_off, count, eff_stride))
 }
 
 #[inline]
@@ -235,25 +291,44 @@ pub(super) enum SgprOrigin {
     /// promoted to `ScaledUserSgpr` once shifted left enough that every cleared bit is shifted out,
     /// or to `ScaledCbvDword` (`RootConstants`) if non-shifted mask bits remain.
     MaskedUserSgpr { user_sgpr: u32, mask: u32 },
+    /// PC-relative pointer obtained from `s_getpc_b64` (`pc + 4` per RDNA2 ISA) plus optional
+    /// constant byte offset(s) (`s_add_u32` / `s_addc_u32` / aligned `s_or_b32`), addressing an
+    /// embedded `.rodata` constant pool within the shader's own binary slice (`#663`).
+    PcRelative {
+        byte_offset: i32,
+        is_hi: bool,
+    },
+    /// CBV pointer offset by a root-constant-indexed struct-array stride (`base + root_const *
+    /// stride + base_byte_offset`, e.g. `336`-byte per-pass structs, `#663`).
+    IndexedCbvPtr {
+        def_inst_idx: usize,
+        cbv: CbvRefSource,
+        base_byte_offset: u32,
+        index_offset: CbvRootIndexOffset,
+    },
     /// Shifted/scaled console user-data SGPR (`s_lshl_b32`, `s_mul_i32`, `s_mulk_i32`,
-    /// `s_lshl{1..4}_add_u32`), used as a dynamic descriptor-heap byte offset.
+    /// `s_lshl{1..4}_add_u32`), plus optional constant 4-byte-aligned byte offset, used either
+    /// as a dynamic descriptor-heap byte offset (when `byte_offset < min(eff_stride, 32)`) or
+    /// as a root-constant-indexed CBV struct-array offset (`idx * stride + field_off`).
     ScaledUserSgpr {
         user_sgpr: u32,
         stride: u32,
         shift: u32,
-        slot_byte_offset: u8,
+        byte_offset: u32,
     },
     /// 32-bit GPUVA pointer formed by adding a heap base user SGPR and a scaled index user SGPR
     /// (`s_add_u32` / `s_add_i32` / `s_lshl{1..4}_add_u32`).
     DynamicHeapPtr(HeapOffset<DynamicHeapOrigin>),
     /// 32-bit scalar dword loaded from a known CBV or extracted/masked from root constants
-    /// (`((dword_at(cbv, byte_offset) >> bit_offset) & mask)`), used to index SM 6.6 bindless
-    /// descriptor heaps (`cbv_indexed_resource_heap` / `cbv_indexed_sampler_heap`, #1383).
+    /// (`((dword_at(cbv, byte_offset + idx*stride) >> bit_offset) & mask)`), used to index
+    /// SM 6.6 bindless descriptor heaps (`cbv_indexed_resource_heap` / `cbv_indexed_sampler_heap`,
+    /// #1383 / #663).
     CbvDword {
         cbv: CbvRefSource,
         byte_offset: u32,
         bit_offset: u32,
         mask: u32,
+        index_offset: Option<CbvRootIndexOffset>,
     },
     /// Shifted/scaled `CbvDword` (`((dword >> bit_offset) & mask) << shift`), ready to serve as a
     /// dynamic descriptor-heap byte offset.
@@ -361,6 +436,14 @@ pub(super) struct DescriptorAnalysis {
     pub(super) inst_samp_unresolved_reasons: BTreeMap<usize, UnresolvedReason>,
     pub(super) inst_storage_buf_unresolved_reasons: BTreeMap<usize, UnresolvedReason>,
     pub(super) inst_storage_tex_unresolved_reasons: BTreeMap<usize, UnresolvedReason>,
+    /// Embedded `.rodata` constant SMEM loads (`s_getpc_b64` + constant offset) folded to exact
+    /// little-endian `u32` dwords from the shader binary (`#663`).
+    pub(super) rodata_smem_const_loads: BTreeMap<usize, Vec<u32>>,
+    /// Embedded `.rodata` dynamic-offset SMEM loads lowered to module-scope `var<private>` pools.
+    pub(super) rodata_smem_pool_loads: BTreeMap<usize, RodataPoolSpec>,
+    /// Embedded `.rodata` MUBUF/MTBUF loads (`s_getpc_b64` V# descriptor) lowered to module-scope
+    /// `var<private>` constant pools (`#663`).
+    pub(super) rodata_buf_loads: BTreeMap<usize, RodataPoolSpec>,
 }
 
 /// Maximum element count expanded for a statically-bounded dynamic CBV index array -> heap UAV.
@@ -1094,6 +1177,8 @@ pub(super) fn is_known_descriptor_or_table(o: SgprOrigin) -> bool {
         SgprOrigin::VbTablePtr { .. }
             | SgprOrigin::UserTable { .. }
             | SgprOrigin::MaskedUserSgpr { .. }
+            | SgprOrigin::PcRelative { .. }
+            | SgprOrigin::IndexedCbvPtr { .. }
             | SgprOrigin::ScaledUserSgpr { .. }
             | SgprOrigin::DynamicHeapPtr(_)
             | SgprOrigin::CbvDword { .. }
@@ -1238,12 +1323,14 @@ pub(super) fn cbv_dword_from_origin(origin: SgprOrigin) -> Option<CbvDwordSource
             byte_offset,
             bit_offset,
             mask,
+            index_offset,
         } if byte_offset.is_multiple_of(4) && bit_offset < 32 && mask != 0 => {
             Some(CbvDwordSource {
                 cbv,
                 byte_offset,
                 bit_offset,
                 mask,
+                index_offset,
             })
         }
         SgprOrigin::TableDesc {
@@ -1255,12 +1342,14 @@ pub(super) fn cbv_dword_from_origin(origin: SgprOrigin) -> Option<CbvDwordSource
             byte_offset,
             bit_offset: 0,
             mask: u32::MAX,
+            index_offset: None,
         }),
         SgprOrigin::MaskedUserSgpr { user_sgpr, mask } if mask != 0 => Some(CbvDwordSource {
             cbv: CbvRefSource::RootConstants { user_sgpr },
             byte_offset: 0,
             bit_offset: 0,
             mask,
+            index_offset: None,
         }),
         _ => None,
     }
@@ -1459,6 +1548,7 @@ pub(super) fn combine_add_lane_origins(a: SgprOrigin, b: SgprOrigin) -> Option<S
                         byte_offset: 0,
                         bit_offset: 0,
                         mask: u32::MAX,
+                        index_offset: None,
                     }),
                 })
             } else {
@@ -1514,6 +1604,7 @@ pub(super) fn combine_add_lane_origins(a: SgprOrigin, b: SgprOrigin) -> Option<S
                 byte_offset: c.origin.byte_offset,
                 bit_offset: c.origin.bit_offset,
                 mask: c.origin.mask,
+                index_offset: c.origin.index_offset,
             });
             Some(SgprOrigin::ScaledLaneIndex(h))
         }
@@ -1523,7 +1614,7 @@ pub(super) fn combine_add_lane_origins(a: SgprOrigin, b: SgprOrigin) -> Option<S
                 user_sgpr,
                 stride,
                 shift,
-                slot_byte_offset: 0,
+                byte_offset: 0,
             },
         )
         | (
@@ -1531,7 +1622,7 @@ pub(super) fn combine_add_lane_origins(a: SgprOrigin, b: SgprOrigin) -> Option<S
                 user_sgpr,
                 stride,
                 shift,
-                slot_byte_offset: 0,
+                byte_offset: 0,
             },
             SgprOrigin::ScaledLaneIndex(mut h),
         ) if h.slot_byte_offset == 0
@@ -1544,9 +1635,48 @@ pub(super) fn combine_add_lane_origins(a: SgprOrigin, b: SgprOrigin) -> Option<S
                 byte_offset: 0,
                 bit_offset: 0,
                 mask: u32::MAX,
+                index_offset: None,
             });
             Some(SgprOrigin::ScaledLaneIndex(h))
         }
+        _ => None,
+    }
+}
+
+pub(super) fn combine_sub_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOrigin> {
+    match (a, b) {
+        (
+            SgprOrigin::ScaledUserSgpr {
+                user_sgpr: u0,
+                stride: s0,
+                byte_offset: off0,
+                ..
+            },
+            SgprOrigin::ScaledUserSgpr {
+                user_sgpr: u1,
+                stride: s1,
+                byte_offset: off1,
+                ..
+            },
+        ) if u0 == u1 && s0 > s1 && off0 >= off1 => Some(make_scaled_user_sgpr_with_offset(
+            u0,
+            s0 - s1,
+            off0 - off1,
+        )),
+        (
+            SgprOrigin::ScaledUserSgpr {
+                user_sgpr: u0,
+                stride: s0,
+                byte_offset: off0,
+                ..
+            },
+            SgprOrigin::UserTable {
+                user_sgpr: u1,
+                byte_offset: off1,
+            },
+        ) if u0 == u1 && s0 > 1 && off1 >= 0 && off0 >= off1 as u32 => Some(
+            make_scaled_user_sgpr_with_offset(u0, s0 - 1, off0 - off1 as u32),
+        ),
         _ => None,
     }
 }
@@ -1556,13 +1686,13 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
         (
             SgprOrigin::UserTable {
                 user_sgpr: base_user_sgpr,
-                byte_offset: 0,
+                byte_offset: base_off,
             },
             SgprOrigin::ScaledUserSgpr {
                 user_sgpr: index_user_sgpr,
                 stride,
                 shift: index_shift,
-                slot_byte_offset,
+                byte_offset: scaled_off,
             },
         )
         | (
@@ -1570,31 +1700,72 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                 user_sgpr: index_user_sgpr,
                 stride,
                 shift: index_shift,
-                slot_byte_offset,
+                byte_offset: scaled_off,
             },
             SgprOrigin::UserTable {
                 user_sgpr: base_user_sgpr,
-                byte_offset: 0,
+                byte_offset: base_off,
             },
         ) => {
             if base_user_sgpr == index_user_sgpr {
-                if slot_byte_offset == 0 {
-                    stride
-                        .checked_add(1)
-                        .map(|new_stride| make_scaled_user_sgpr(index_user_sgpr, new_stride))
+                let next_off = i64::from(scaled_off) + i64::from(base_off);
+                if (0..=0x0100_0000).contains(&next_off) {
+                    stride.checked_add(1).map(|new_stride| {
+                        make_scaled_user_sgpr_with_offset(
+                            index_user_sgpr,
+                            new_stride,
+                            next_off as u32,
+                        )
+                    })
                 } else {
                     None
                 }
             } else {
-                Some(SgprOrigin::DynamicHeapPtr(HeapOffset::with_offset(
-                    DynamicHeapOrigin {
-                        base_user_sgpr,
-                        stride,
-                        index_user_sgpr,
-                        index_shift,
-                    },
-                    slot_byte_offset,
-                )))
+                let eff_stride = effective_heap_stride(stride, index_shift);
+                let total_off = i64::from(base_off) + i64::from(scaled_off);
+                if base_off == 0
+                    && eff_stride >= 16
+                    && eff_stride <= 64
+                    && let Ok(slot_u8) = u8::try_from(scaled_off)
+                    && u32::from(slot_u8) < eff_stride.min(32)
+                {
+                    Some(SgprOrigin::DynamicHeapPtr(HeapOffset::with_offset(
+                        DynamicHeapOrigin {
+                            base_user_sgpr,
+                            stride,
+                            index_user_sgpr,
+                            index_shift,
+                        },
+                        slot_u8,
+                    )))
+                } else if eff_stride >= 4
+                    && eff_stride % 4 == 0
+                    && (0..=0x0100_0000).contains(&total_off)
+                    && (total_off as u32) % 4 == 0
+                {
+                    Some(SgprOrigin::IndexedCbvPtr {
+                        def_inst_idx: 0,
+                        cbv: CbvRefSource::RootDescriptor {
+                            user_sgpr: base_user_sgpr,
+                        },
+                        base_byte_offset: total_off as u32,
+                        index_offset: CbvRootIndexOffset {
+                            user_sgpr: index_user_sgpr,
+                            stride: eff_stride,
+                        },
+                    })
+                } else if base_off == 0 && scaled_off == 0 {
+                    Some(SgprOrigin::DynamicHeapPtr(HeapOffset::new(
+                        DynamicHeapOrigin {
+                            base_user_sgpr,
+                            stride,
+                            index_user_sgpr,
+                            index_shift,
+                        },
+                    )))
+                } else {
+                    None
+                }
             }
         }
         (
@@ -1602,43 +1773,86 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                 user_sgpr,
                 stride,
                 shift,
-                slot_byte_offset,
+                byte_offset: scaled_off,
             },
-            SgprOrigin::TableDesc { .. },
+            SgprOrigin::TableDesc {
+                def_inst_idx,
+                user_sgpr: tbl_sgpr,
+                table_byte_offset,
+                addr_offset,
+                ..
+            },
         )
         | (
-            SgprOrigin::TableDesc { .. },
+            SgprOrigin::TableDesc {
+                def_inst_idx,
+                user_sgpr: tbl_sgpr,
+                table_byte_offset,
+                addr_offset,
+                ..
+            },
             SgprOrigin::ScaledUserSgpr {
                 user_sgpr,
                 stride,
                 shift,
-                slot_byte_offset,
+                byte_offset: scaled_off,
             },
         ) if effective_heap_stride(stride, shift) > 1 => {
             let eff_stride = effective_heap_stride(stride, shift);
-            let eff_shift = if eff_stride.is_power_of_two() {
-                eff_stride.trailing_zeros()
+            let total_off = i64::from(addr_offset) + i64::from(scaled_off);
+            let is_cbv_struct_stride = eff_stride > 64
+                || scaled_off >= 32
+                || addr_offset != 0
+                || (eff_stride >= 4 && eff_stride < 16 && eff_stride % 4 == 0);
+            if is_cbv_struct_stride
+                && table_byte_offset % 32 == 0
+                && eff_stride >= 4
+                && eff_stride % 4 == 0
+                && (0..=0x0100_0000).contains(&total_off)
+                && (total_off as u32) % 4 == 0
+            {
+                Some(SgprOrigin::IndexedCbvPtr {
+                    def_inst_idx,
+                    cbv: CbvRefSource::Table {
+                        user_sgpr: tbl_sgpr,
+                        table_byte_offset,
+                    },
+                    base_byte_offset: total_off as u32,
+                    index_offset: CbvRootIndexOffset {
+                        user_sgpr,
+                        stride: eff_stride,
+                    },
+                })
+            } else if let Ok(slot_u8) = u8::try_from(scaled_off)
+                && (slot_u8 == 0 || u32::from(slot_u8) < eff_stride.min(32))
+            {
+                let eff_shift = if eff_stride.is_power_of_two() {
+                    eff_stride.trailing_zeros()
+                } else {
+                    0
+                };
+                Some(SgprOrigin::CbvIndexedHeapPtr(HeapOffset::with_offset(
+                    CbvIndexedHeapSource {
+                        cbv: CbvRefSource::RootConstants { user_sgpr },
+                        byte_offset: 0,
+                        shift: eff_shift,
+                        bit_offset: 0,
+                        mask: u32::MAX,
+                        stride: eff_stride,
+                        index_offset: None,
+                    },
+                    slot_u8,
+                )))
             } else {
-                0
-            };
-            Some(SgprOrigin::CbvIndexedHeapPtr(HeapOffset::with_offset(
-                CbvIndexedHeapSource {
-                    cbv: CbvRefSource::RootConstants { user_sgpr },
-                    byte_offset: 0,
-                    shift: eff_shift,
-                    bit_offset: 0,
-                    mask: u32::MAX,
-                    stride: eff_stride,
-                },
-                slot_byte_offset,
-            )))
+                None
+            }
         }
         (
             SgprOrigin::ScaledUserSgpr {
                 user_sgpr,
                 stride,
                 shift,
-                slot_byte_offset,
+                byte_offset: scaled_off,
             },
             SgprOrigin::Unknown | SgprOrigin::Unwritten,
         )
@@ -1648,9 +1862,12 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                 user_sgpr,
                 stride,
                 shift,
-                slot_byte_offset,
+                byte_offset: scaled_off,
             },
-        ) if effective_heap_stride(stride, shift) >= 16 => {
+        ) if effective_heap_stride(stride, shift) >= 16
+            && u8::try_from(scaled_off)
+                .is_ok_and(|b| b == 0 || u32::from(b) < effective_heap_stride(stride, shift).min(32)) =>
+        {
             let eff_stride = effective_heap_stride(stride, shift);
             let eff_shift = if eff_stride.is_power_of_two() {
                 eff_stride.trailing_zeros()
@@ -1665,8 +1882,9 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                     bit_offset: 0,
                     mask: u32::MAX,
                     stride: eff_stride,
+                    index_offset: None,
                 },
-                slot_byte_offset,
+                scaled_off as u8,
             )))
         }
         (SgprOrigin::UserTable { byte_offset: 0, .. }, SgprOrigin::ScaledCbvDword(h))
@@ -1726,6 +1944,7 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                 byte_offset,
                 bit_offset,
                 mask,
+                index_offset,
             },
         )
         | (
@@ -1734,6 +1953,7 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                 byte_offset,
                 bit_offset,
                 mask,
+                index_offset,
             },
             SgprOrigin::UserTable { byte_offset: 0, .. },
         ) => Some(SgprOrigin::CbvIndexedHeapPtr(HeapOffset::new(
@@ -1744,6 +1964,7 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                 bit_offset,
                 mask,
                 stride: 0,
+                index_offset,
             },
         ))),
         (
@@ -1761,6 +1982,7 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                 bit_offset: 0,
                 mask,
                 stride: 0,
+                index_offset: None,
             },
         ))),
         // Index doubling via self-add (`idx + idx == idx << 1`) on CBV/root-constant heap indices.
@@ -1770,14 +1992,16 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                 byte_offset: o0,
                 bit_offset: b0,
                 mask: m0,
+                index_offset: io0,
             },
             SgprOrigin::CbvDword {
                 cbv: c1,
                 byte_offset: o1,
                 bit_offset: b1,
                 mask: m1,
+                index_offset: io1,
             },
-        ) if c0 == c1 && o0 == o1 && b0 == b1 && m0 == m1 => {
+        ) if c0 == c1 && o0 == o1 && b0 == b1 && m0 == m1 && io0 == io1 => {
             Some(SgprOrigin::ScaledCbvDword(HeapOffset::new(
                 CbvIndexedHeapSource {
                     cbv: c0,
@@ -1786,6 +2010,7 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                     bit_offset: b0,
                     mask: m0,
                     stride: 2,
+                    index_offset: io0,
                 },
             )))
         }
@@ -1808,6 +2033,7 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                 bit_offset: 0,
                 mask: u32::MAX,
                 stride: 2,
+                index_offset: None,
             },
         ))),
         (
@@ -1885,7 +2111,8 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                 && h0.origin.cbv == h1.origin.cbv
                 && h0.origin.byte_offset == h1.origin.byte_offset
                 && h0.origin.bit_offset == h1.origin.bit_offset
-                && h0.origin.mask == h1.origin.mask =>
+                && h0.origin.mask == h1.origin.mask
+                && h0.origin.index_offset == h1.origin.index_offset =>
         {
             let s0 = effective_heap_stride(h0.origin.stride, h0.origin.shift);
             let s1 = effective_heap_stride(h1.origin.stride, h1.origin.shift);
@@ -1909,6 +2136,7 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
                         && d.byte_offset == h.origin.byte_offset
                         && d.bit_offset == h.origin.bit_offset
                         && d.mask == h.origin.mask
+                        && d.index_offset == h.origin.index_offset
                 }) =>
         {
             let s0 = effective_heap_stride(h.origin.stride, h.origin.shift);
@@ -1928,12 +2156,13 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
         _ => {
             if let Some(lane_combined) = combine_add_lane_origins(a, b) {
                 Some(lane_combined)
-            } else if let (Some((u0, s0)), Some((u1, s1))) =
-                (scaled_user_sgpr_stride(a), scaled_user_sgpr_stride(b))
+            } else if let (Some((u0, s0, off0)), Some((u1, s1, off1))) =
+                (scaled_user_sgpr_affine(a), scaled_user_sgpr_affine(b))
                 && u0 == u1
                 && let Some(new_stride) = s0.checked_add(s1)
+                && let Some(new_off) = off0.checked_add(off1).filter(|&o| o <= 0x0100_0000)
             {
-                Some(make_scaled_user_sgpr(u0, new_stride))
+                Some(make_scaled_user_sgpr_with_offset(u0, new_stride, new_off))
             } else {
                 None
             }
@@ -2068,6 +2297,41 @@ pub(super) fn join_cfg_origin(
             }
         }
         (
+            SgprOrigin::PcRelative {
+                byte_offset: o1,
+                is_hi: true,
+            },
+            SgprOrigin::PcRelative {
+                byte_offset: o2,
+                is_hi: true,
+            },
+        ) => SgprOrigin::PcRelative {
+            byte_offset: o1.min(o2),
+            is_hi: true,
+        },
+        (
+            SgprOrigin::IndexedCbvPtr {
+                def_inst_idx: d1,
+                cbv: c1,
+                base_byte_offset: o1,
+                index_offset: io1,
+            },
+            SgprOrigin::IndexedCbvPtr {
+                def_inst_idx: d2,
+                cbv: c2,
+                base_byte_offset: o2,
+                index_offset: io2,
+            },
+        ) if c1 == c2 && o1 == o2 && io1 == io2 => {
+            record_def_alias(def_aliases, d1, d2);
+            SgprOrigin::IndexedCbvPtr {
+                def_inst_idx: d1.min(d2),
+                cbv: c1,
+                base_byte_offset: o1,
+                index_offset: io1,
+            }
+        }
+        (
             SgprOrigin::TableDesc {
                 cbv_dword: Some((c1, o1)),
                 addr_offset: 0,
@@ -2078,6 +2342,7 @@ pub(super) fn join_cfg_origin(
                 byte_offset: o2,
                 bit_offset: 0,
                 mask: u32::MAX,
+                index_offset: None,
             },
         )
         | (
@@ -2086,6 +2351,7 @@ pub(super) fn join_cfg_origin(
                 byte_offset: o2,
                 bit_offset: 0,
                 mask: u32::MAX,
+                index_offset: None,
             },
             SgprOrigin::TableDesc {
                 cbv_dword: Some((c1, o1)),
@@ -2097,6 +2363,7 @@ pub(super) fn join_cfg_origin(
             byte_offset: o1,
             bit_offset: 0,
             mask: u32::MAX,
+            index_offset: None,
         },
         (
             SgprOrigin::TableDesc {
@@ -2491,6 +2758,41 @@ pub(super) fn merge_select_origin(
             }
         }
         (
+            SgprOrigin::PcRelative {
+                byte_offset: o1,
+                is_hi: true,
+            },
+            SgprOrigin::PcRelative {
+                byte_offset: o2,
+                is_hi: true,
+            },
+        ) => SgprOrigin::PcRelative {
+            byte_offset: o1.min(o2),
+            is_hi: true,
+        },
+        (
+            SgprOrigin::IndexedCbvPtr {
+                def_inst_idx: d1,
+                cbv: c1,
+                base_byte_offset: o1,
+                index_offset: io1,
+            },
+            SgprOrigin::IndexedCbvPtr {
+                def_inst_idx: d2,
+                cbv: c2,
+                base_byte_offset: o2,
+                index_offset: io2,
+            },
+        ) if c1 == c2 && o1 == o2 && io1 == io2 => {
+            record_def_alias(def_aliases, d1, d2);
+            SgprOrigin::IndexedCbvPtr {
+                def_inst_idx: d1.min(d2),
+                cbv: c1,
+                base_byte_offset: o1,
+                index_offset: io1,
+            }
+        }
+        (
             SgprOrigin::TableDesc {
                 cbv_dword: Some((c1, o1)),
                 addr_offset: 0,
@@ -2501,6 +2803,7 @@ pub(super) fn merge_select_origin(
                 byte_offset: o2,
                 bit_offset: 0,
                 mask: u32::MAX,
+                index_offset: None,
             },
         )
         | (
@@ -2509,6 +2812,7 @@ pub(super) fn merge_select_origin(
                 byte_offset: o2,
                 bit_offset: 0,
                 mask: u32::MAX,
+                index_offset: None,
             },
             SgprOrigin::TableDesc {
                 cbv_dword: Some((c1, o1)),
@@ -2520,6 +2824,7 @@ pub(super) fn merge_select_origin(
             byte_offset: o1,
             bit_offset: 0,
             mask: u32::MAX,
+            index_offset: None,
         },
         (
             SgprOrigin::DynamicHeapDesc {
@@ -2792,19 +3097,51 @@ pub(super) fn apply_const_offset(origin: SgprOrigin, delta: i32) -> SgprOrigin {
             }
         }
         SgprOrigin::MaskedUserSgpr { .. } if delta == 0 => origin,
+        SgprOrigin::PcRelative {
+            byte_offset,
+            is_hi: false,
+        } => SgprOrigin::PcRelative {
+            byte_offset: byte_offset.saturating_add(delta),
+            is_hi: false,
+        },
+        SgprOrigin::PcRelative {
+            byte_offset,
+            is_hi: true,
+        } if delta == 0 => SgprOrigin::PcRelative {
+            byte_offset,
+            is_hi: true,
+        },
+        SgprOrigin::IndexedCbvPtr {
+            def_inst_idx,
+            cbv,
+            base_byte_offset,
+            index_offset,
+        } if delta % 4 == 0 => {
+            let next = i64::from(base_byte_offset) + i64::from(delta);
+            if (0..=0x0100_0000).contains(&next) {
+                SgprOrigin::IndexedCbvPtr {
+                    def_inst_idx,
+                    cbv,
+                    base_byte_offset: next as u32,
+                    index_offset,
+                }
+            } else {
+                SgprOrigin::Unknown
+            }
+        }
         SgprOrigin::ScaledUserSgpr {
             user_sgpr,
             stride,
             shift,
-            slot_byte_offset,
+            byte_offset,
         } => {
             let eff_stride = effective_heap_stride(stride, shift);
-            if let Some(next_slot) = add_in_slot_offset(slot_byte_offset, delta, eff_stride) {
+            if let Some(next_off) = add_scaled_user_offset(byte_offset, delta, eff_stride) {
                 SgprOrigin::ScaledUserSgpr {
                     user_sgpr,
                     stride,
                     shift,
-                    slot_byte_offset: next_slot,
+                    byte_offset: next_off,
                 }
             } else {
                 SgprOrigin::Unknown
@@ -2959,21 +3296,56 @@ pub(super) fn apply_or_const(origin: SgprOrigin, imm: u32, inst_idx: usize) -> S
                 byte_offset: byte_offset.saturating_add(imm as i32),
             }
         }
-        // LLVM `or disjoint` in-slot byte offset on aligned descriptor-heap indices/pointers
-        // (e.g. `(idx << 5) | 16` for loading words 4..7 of an 8-dword T# descriptor).
+        SgprOrigin::PcRelative {
+            byte_offset,
+            is_hi: false,
+        } if imm < 0x0010_0000 && byte_offset >= 0 && ((byte_offset as u32) & imm) == 0 => {
+            SgprOrigin::PcRelative {
+                byte_offset: byte_offset.saturating_add(imm as i32),
+                is_hi: false,
+            }
+        }
+        SgprOrigin::PcRelative {
+            byte_offset,
+            is_hi: true,
+        } => SgprOrigin::PcRelative {
+            byte_offset,
+            is_hi: true,
+        },
+        SgprOrigin::IndexedCbvPtr {
+            def_inst_idx,
+            cbv,
+            base_byte_offset,
+            index_offset,
+        } => {
+            if let Some(next_off) =
+                or_scaled_user_offset(base_byte_offset, imm, index_offset.stride)
+            {
+                SgprOrigin::IndexedCbvPtr {
+                    def_inst_idx,
+                    cbv,
+                    base_byte_offset: next_off,
+                    index_offset,
+                }
+            } else {
+                SgprOrigin::Unknown
+            }
+        }
+        // LLVM `or disjoint` byte offset on aligned scaled user SGPRs (e.g. `(idx << 5) | 16`
+        // for T# words 4..7 or `(idx * 336) | 4/8/12` since 336 is 16-byte aligned).
         SgprOrigin::ScaledUserSgpr {
             user_sgpr,
             stride,
             shift,
-            slot_byte_offset,
+            byte_offset,
         } => {
             let eff_stride = effective_heap_stride(stride, shift);
-            if let Some(next_slot) = or_in_slot_offset(slot_byte_offset, imm, eff_stride) {
+            if let Some(next_off) = or_scaled_user_offset(byte_offset, imm, eff_stride) {
                 SgprOrigin::ScaledUserSgpr {
                     user_sgpr,
                     stride,
                     shift,
-                    slot_byte_offset: next_slot,
+                    byte_offset: next_off,
                 }
             } else {
                 SgprOrigin::Unknown
@@ -3169,6 +3541,24 @@ pub(super) fn apply_and_const(origin: SgprOrigin, mask: u32, inst_idx: usize) ->
         } if mask != 0 && mask.wrapping_add(1).is_power_of_two() && mask >= 0x00FF_FFFF => {
             SgprOrigin::MaskedUserSgpr { user_sgpr, mask }
         }
+        SgprOrigin::PcRelative {
+            byte_offset,
+            is_hi: false,
+        } if is_pointer_align_mask(mask) => SgprOrigin::PcRelative {
+            byte_offset: if byte_offset >= 0 {
+                ((byte_offset as u32) & mask) as i32
+            } else {
+                byte_offset
+            },
+            is_hi: false,
+        },
+        SgprOrigin::PcRelative {
+            byte_offset,
+            is_hi: true,
+        } => SgprOrigin::PcRelative {
+            byte_offset,
+            is_hi: true,
+        },
         SgprOrigin::UserTable {
             user_sgpr,
             byte_offset: 0,
@@ -3177,6 +3567,7 @@ pub(super) fn apply_and_const(origin: SgprOrigin, mask: u32, inst_idx: usize) ->
             byte_offset: 0,
             bit_offset: 0,
             mask,
+            index_offset: None,
         },
         SgprOrigin::MaskedUserSgpr {
             user_sgpr,
@@ -3199,6 +3590,7 @@ pub(super) fn apply_and_const(origin: SgprOrigin, mask: u32, inst_idx: usize) ->
                     byte_offset: 0,
                     bit_offset: 0,
                     mask: combined,
+                    index_offset: None,
                 }
             }
         }
@@ -3207,6 +3599,7 @@ pub(super) fn apply_and_const(origin: SgprOrigin, mask: u32, inst_idx: usize) ->
             byte_offset,
             bit_offset,
             mask: prev_mask,
+            index_offset,
         } => {
             let combined = prev_mask & mask;
             if combined == 0 {
@@ -3220,6 +3613,7 @@ pub(super) fn apply_and_const(origin: SgprOrigin, mask: u32, inst_idx: usize) ->
                     byte_offset,
                     bit_offset,
                     mask: combined,
+                    index_offset,
                 }
             }
         }
@@ -3330,12 +3724,12 @@ pub(super) fn apply_and_const(origin: SgprOrigin, mask: u32, inst_idx: usize) ->
             user_sgpr,
             stride,
             shift,
-            slot_byte_offset,
+            byte_offset,
         } if is_pointer_align_mask(mask) && (stride & !mask) == 0 => SgprOrigin::ScaledUserSgpr {
             user_sgpr,
             stride,
             shift,
-            slot_byte_offset: (u32::from(slot_byte_offset) & mask) as u8,
+            byte_offset: byte_offset & mask,
         },
         SgprOrigin::TableDesc {
             def_inst_idx,
@@ -3372,6 +3766,7 @@ pub(super) fn apply_and_const(origin: SgprOrigin, mask: u32, inst_idx: usize) ->
             byte_offset,
             bit_offset: 0,
             mask,
+            index_offset: None,
         },
         // Non-CBV-dword descriptor words (loaded heap V#/T#/S#, VbDesc, already-patched words,
         // or non-CBV-dword TableDesc) masked in place retain `PatchedDescWord` for V#/T# recovery.
@@ -3398,6 +3793,7 @@ pub(super) fn apply_lshr_const(origin: SgprOrigin, shr: u32, inst_idx: usize) ->
             byte_offset,
             bit_offset,
             mask,
+            index_offset,
         } => {
             let new_mask = mask >> shr;
             if new_mask == 0 {
@@ -3413,6 +3809,7 @@ pub(super) fn apply_lshr_const(origin: SgprOrigin, shr: u32, inst_idx: usize) ->
                     byte_offset,
                     bit_offset: new_bit,
                     mask: new_mask,
+                    index_offset,
                 }
             } else {
                 SgprOrigin::Unknown
@@ -3427,6 +3824,7 @@ pub(super) fn apply_lshr_const(origin: SgprOrigin, shr: u32, inst_idx: usize) ->
             byte_offset,
             bit_offset: shr,
             mask: u32::MAX >> shr,
+            index_offset: None,
         },
         SgprOrigin::UserTable {
             user_sgpr,
@@ -3436,6 +3834,7 @@ pub(super) fn apply_lshr_const(origin: SgprOrigin, shr: u32, inst_idx: usize) ->
             byte_offset: 0,
             bit_offset: shr,
             mask: u32::MAX >> shr,
+            index_offset: None,
         },
         SgprOrigin::MaskedUserSgpr { user_sgpr, mask } => {
             let new_mask = mask >> shr;
@@ -3450,6 +3849,7 @@ pub(super) fn apply_lshr_const(origin: SgprOrigin, shr: u32, inst_idx: usize) ->
                     byte_offset: 0,
                     bit_offset: shr,
                     mask: new_mask,
+                    index_offset: None,
                 }
             }
         }
@@ -3505,6 +3905,7 @@ pub(super) fn apply_lshr_const(origin: SgprOrigin, shr: u32, inst_idx: usize) ->
                         byte_offset: h.origin.byte_offset,
                         bit_offset: new_bit,
                         mask: new_mask,
+                        index_offset: h.origin.index_offset,
                     }
                 } else {
                     SgprOrigin::Unknown
@@ -3641,24 +4042,25 @@ pub(super) fn apply_bfe_u32_const(origin: SgprOrigin, param: u32, inst_idx: usiz
         let shifted = apply_lshr_const(origin, off, inst_idx);
         return apply_and_const(shifted, bfe_mask, inst_idx);
     }
-    let (cbv, byte_offset, prev_bit, prev_mask) = match origin {
+    let (cbv, byte_offset, prev_bit, prev_mask, index_offset) = match origin {
         SgprOrigin::CbvDword {
             cbv,
             byte_offset,
             bit_offset,
             mask,
-        } => (cbv, byte_offset, bit_offset, mask),
+            index_offset,
+        } => (cbv, byte_offset, bit_offset, mask, index_offset),
         SgprOrigin::TableDesc {
             cbv_dword: Some((cbv, byte_offset)),
             addr_offset: 0,
             ..
-        } => (cbv, byte_offset, 0, u32::MAX),
+        } => (cbv, byte_offset, 0, u32::MAX, None),
         SgprOrigin::UserTable {
             user_sgpr,
             byte_offset: 0,
-        } => (CbvRefSource::RootConstants { user_sgpr }, 0, 0, u32::MAX),
+        } => (CbvRefSource::RootConstants { user_sgpr }, 0, 0, u32::MAX, None),
         SgprOrigin::MaskedUserSgpr { user_sgpr, mask } => {
-            (CbvRefSource::RootConstants { user_sgpr }, 0, 0, mask)
+            (CbvRefSource::RootConstants { user_sgpr }, 0, 0, mask, None)
         }
         _ => return SgprOrigin::Unknown,
     };
@@ -3680,27 +4082,32 @@ pub(super) fn apply_bfe_u32_const(origin: SgprOrigin, param: u32, inst_idx: usiz
             byte_offset,
             bit_offset: new_bit,
             mask: new_mask,
+            index_offset,
         }
     }
 }
 
-pub(super) fn scaled_user_sgpr_stride(origin: SgprOrigin) -> Option<(u32, u32)> {
+pub(super) fn scaled_user_sgpr_affine(origin: SgprOrigin) -> Option<(u32, u32, u32)> {
     match origin {
         SgprOrigin::UserTable {
             user_sgpr,
-            byte_offset: 0,
-        } => Some((user_sgpr, 1)),
+            byte_offset,
+        } if byte_offset >= 0 => Some((user_sgpr, 1, byte_offset as u32)),
         SgprOrigin::ScaledUserSgpr {
             user_sgpr,
             stride,
-            slot_byte_offset: 0,
+            byte_offset,
             ..
-        } => Some((user_sgpr, stride)),
+        } => Some((user_sgpr, stride, byte_offset)),
         _ => None,
     }
 }
 
-pub(super) fn make_scaled_user_sgpr(user_sgpr: u32, stride: u32) -> SgprOrigin {
+pub(super) fn make_scaled_user_sgpr_with_offset(
+    user_sgpr: u32,
+    stride: u32,
+    byte_offset: u32,
+) -> SgprOrigin {
     if stride == 0 {
         return SgprOrigin::Unknown;
     }
@@ -3712,7 +4119,7 @@ pub(super) fn make_scaled_user_sgpr(user_sgpr: u32, stride: u32) -> SgprOrigin {
         } else {
             0
         },
-        slot_byte_offset: 0,
+        byte_offset,
     }
 }
 
@@ -3766,12 +4173,15 @@ pub(super) fn scale_user_sgpr_by_shift(origin: SgprOrigin, shift: u32) -> SgprOr
         }
         SgprOrigin::UserTable {
             user_sgpr,
-            byte_offset: 0,
-        } => SgprOrigin::ScaledUserSgpr {
-            user_sgpr,
-            stride: mult,
-            shift,
-            slot_byte_offset: 0,
+            byte_offset,
+        } if byte_offset >= 0 => match (byte_offset as u32).checked_mul(mult) {
+            Some(new_off) if new_off <= 0x0100_0000 => SgprOrigin::ScaledUserSgpr {
+                user_sgpr,
+                stride: mult,
+                shift,
+                byte_offset: new_off,
+            },
+            _ => SgprOrigin::Unknown,
         },
         SgprOrigin::MaskedUserSgpr { user_sgpr, mask }
             if (!mask).wrapping_shl(shift) == 0 =>
@@ -3780,7 +4190,7 @@ pub(super) fn scale_user_sgpr_by_shift(origin: SgprOrigin, shift: u32) -> SgprOr
                 user_sgpr,
                 stride: mult,
                 shift,
-                slot_byte_offset: 0,
+                byte_offset: 0,
             }
         }
         SgprOrigin::MaskedUserSgpr { user_sgpr, mask } if mask != 0 => {
@@ -3791,15 +4201,21 @@ pub(super) fn scale_user_sgpr_by_shift(origin: SgprOrigin, shift: u32) -> SgprOr
                 bit_offset: 0,
                 mask,
                 stride: mult,
+                index_offset: None,
             }))
         }
         SgprOrigin::ScaledUserSgpr {
             user_sgpr,
             stride,
-            slot_byte_offset: 0,
+            byte_offset,
             ..
-        } => match stride.checked_mul(mult) {
-            Some(new_stride) if new_stride > 0 => make_scaled_user_sgpr(user_sgpr, new_stride),
+        } => match stride
+            .checked_mul(mult)
+            .zip(byte_offset.checked_mul(mult))
+        {
+            Some((new_stride, new_off)) if new_stride > 0 && new_off <= 0x0100_0000 => {
+                make_scaled_user_sgpr_with_offset(user_sgpr, new_stride, new_off)
+            }
             _ => SgprOrigin::Unknown,
         },
         SgprOrigin::CbvDword {
@@ -3807,6 +4223,7 @@ pub(super) fn scale_user_sgpr_by_shift(origin: SgprOrigin, shift: u32) -> SgprOr
             byte_offset,
             bit_offset,
             mask,
+            index_offset,
         } => SgprOrigin::ScaledCbvDword(HeapOffset::new(CbvIndexedHeapSource {
             cbv,
             byte_offset,
@@ -3814,6 +4231,7 @@ pub(super) fn scale_user_sgpr_by_shift(origin: SgprOrigin, shift: u32) -> SgprOr
             bit_offset,
             mask,
             stride: mult,
+            index_offset,
         })),
         SgprOrigin::BoundedCbvDword {
             load_inst_idx,
@@ -3861,6 +4279,7 @@ pub(super) fn scale_user_sgpr_by_shift(origin: SgprOrigin, shift: u32) -> SgprOr
             bit_offset: 0,
             mask: u32::MAX,
             stride: mult,
+            index_offset: None,
         })),
         SgprOrigin::ScaledCbvDword(h) if h.slot_byte_offset == 0 => {
             if h.origin.stride == 0 || h.origin.stride == (1u32 << h.origin.shift) {
@@ -3936,15 +4355,22 @@ pub(super) fn scale_user_sgpr_by_mul(origin: SgprOrigin, factor: i32) -> SgprOri
     match origin {
         SgprOrigin::UserTable {
             user_sgpr,
-            byte_offset: 0,
-        } => make_scaled_user_sgpr(user_sgpr, f),
+            byte_offset,
+        } if byte_offset >= 0 => match (byte_offset as u32).checked_mul(f) {
+            Some(new_off) if new_off <= 0x0100_0000 => {
+                make_scaled_user_sgpr_with_offset(user_sgpr, f, new_off)
+            }
+            _ => SgprOrigin::Unknown,
+        },
         SgprOrigin::ScaledUserSgpr {
             user_sgpr,
             stride,
-            slot_byte_offset: 0,
+            byte_offset,
             ..
-        } => match stride.checked_mul(f) {
-            Some(new_stride) if new_stride > 0 => make_scaled_user_sgpr(user_sgpr, new_stride),
+        } => match stride.checked_mul(f).zip(byte_offset.checked_mul(f)) {
+            Some((new_stride, new_off)) if new_stride > 0 && new_off <= 0x0100_0000 => {
+                make_scaled_user_sgpr_with_offset(user_sgpr, new_stride, new_off)
+            }
             _ => SgprOrigin::Unknown,
         },
         SgprOrigin::BoundedCbvDword { .. }
@@ -3963,6 +4389,7 @@ pub(super) fn scale_user_sgpr_by_mul(origin: SgprOrigin, factor: i32) -> SgprOri
                     bit_offset: 0,
                     mask,
                     stride: f,
+                    index_offset: None,
                 }))
             }
         }
@@ -3971,6 +4398,7 @@ pub(super) fn scale_user_sgpr_by_mul(origin: SgprOrigin, factor: i32) -> SgprOri
             byte_offset,
             bit_offset,
             mask,
+            index_offset,
         } => {
             if f.is_power_of_two() {
                 scale_user_sgpr_by_shift(origin, f.trailing_zeros())
@@ -3982,6 +4410,7 @@ pub(super) fn scale_user_sgpr_by_mul(origin: SgprOrigin, factor: i32) -> SgprOri
                     bit_offset,
                     mask,
                     stride: f,
+                    index_offset,
                 }))
             }
         }
@@ -4000,6 +4429,7 @@ pub(super) fn scale_user_sgpr_by_mul(origin: SgprOrigin, factor: i32) -> SgprOri
                     bit_offset: 0,
                     mask: u32::MAX,
                     stride: f,
+                    index_offset: None,
                 }))
             }
         }
@@ -4938,7 +5368,8 @@ pub(super) fn is_valid_carry_hi(sdst: u8, origin: SgprOrigin, last_carry_lo_reg:
         } if table_byte_offset % 8 == 4
     ) || matches!(
         origin,
-        SgprOrigin::DynamicHeapDesc { .. }
+        SgprOrigin::PcRelative { is_hi: true, .. }
+            | SgprOrigin::DynamicHeapDesc { .. }
             | SgprOrigin::CbvIndexedHeapDesc { .. }
             | SgprOrigin::LaneIndexedHeapDesc { .. }
             | SgprOrigin::VbDesc { .. }

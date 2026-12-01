@@ -1390,6 +1390,7 @@ fn sidecar_all_binding_kinds_and_indexed_heap_sources_roundtrip_and_validate() {
                     bit_offset: 8,
                     mask: 0xFFFF,
                     stride: 32,
+                    index_offset: None,
                 },
             )),
             None,
@@ -1414,6 +1415,7 @@ fn sidecar_all_binding_kinds_and_indexed_heap_sources_roundtrip_and_validate() {
                     bit_offset: 0,
                     mask: u32::MAX,
                     stride: 0,
+                    index_offset: None,
                 },
             )),
             None,
@@ -1452,6 +1454,7 @@ fn sidecar_all_binding_kinds_and_indexed_heap_sources_roundtrip_and_validate() {
                         byte_offset: 4,
                         bit_offset: 0,
                         mask: 0xFF,
+                        index_offset: None,
                     }),
                 },
             )),
@@ -1474,6 +1477,7 @@ fn sidecar_all_binding_kinds_and_indexed_heap_sources_roundtrip_and_validate() {
                     bit_offset: 0,
                     mask: u32::MAX,
                     stride: 32,
+                    index_offset: None,
                 },
             )),
             None,
@@ -1557,6 +1561,7 @@ fn sidecar_all_binding_kinds_and_indexed_heap_sources_roundtrip_and_validate() {
                     bit_offset: 0,
                     mask: u32::MAX,
                     stride: 0,
+                    index_offset: None,
                 },
             )),
             None,
@@ -1881,6 +1886,7 @@ fn sidecar_writable_without_source_skips_stage_and_validate_rejects_schema_viola
                 bit_offset: 32,
                 mask: 0,
                 stride: 32,
+                index_offset: None,
             }),
         ),
         mk_sb(
@@ -1896,6 +1902,7 @@ fn sidecar_writable_without_source_skips_stage_and_validate_rejects_schema_viola
                     byte_offset: 6,
                     bit_offset: 33,
                     mask: 0,
+                    index_offset: None,
                 }),
             }),
         ),
@@ -1907,6 +1914,76 @@ fn sidecar_writable_without_source_skips_stage_and_validate_rejects_schema_viola
     assert!(errs.iter().any(|e| e.contains("mask must be non-zero")));
     assert!(errs.iter().any(|e| e.contains("byte_offset 6 is not 4-byte aligned")));
     assert!(errs.iter().any(|e| e.contains("max_count 512")));
+}
+
+#[test]
+fn sidecar_cbv_root_index_offset_serializes_and_validates() {
+    use crate::rdna2_to_wgsl::{CbvIndexedHeapSource, CbvRefSource, CbvRootIndexOffset};
+
+    let make_sidecar = |stride: u32| -> StageReflectionSidecar {
+        let mut sc = StageReflectionSidecar::default();
+        sc.insert_stage(SidecarStageEntry {
+            hash: 0x1234,
+            stage: ShaderStage::Compute,
+            bindings: vec![SidecarBinding {
+                group: 0,
+                binding: 0,
+                kind: SidecarBindingKind::ReadOnlyStorage,
+                view_dimension: None,
+                sample_type: None,
+                multisampled: false,
+                storage_format: None,
+                min_binding_size_bytes: None,
+                source: SidecarBindingSource::CbvIndexedResourceHeap(CbvIndexedHeapSource {
+                    cbv: CbvRefSource::Table {
+                        user_sgpr: 4,
+                        table_byte_offset: 672,
+                    },
+                    byte_offset: 48,
+                    shift: 5,
+                    bit_offset: 0,
+                    mask: u32::MAX,
+                    stride: 32,
+                    index_offset: Some(CbvRootIndexOffset {
+                        user_sgpr: 8,
+                        stride,
+                    }),
+                }),
+            }],
+            vertex_inputs: Vec::new(),
+            vs_outputs: Vec::new(),
+            ps_inputs: Vec::new(),
+            mesh_output: None,
+            rt_arena: false,
+        });
+        sc
+    };
+
+    let valid = make_sidecar(336);
+    assert!(
+        valid.validate().is_empty(),
+        "valid 336-byte index_offset must pass validation: {:?}",
+        valid.validate()
+    );
+    let json = valid.render_json();
+    let parsed = parse_json(&json);
+    let idx_obj = parsed
+        .get("stages")
+        .and_then(|s| s.get("0x0000000000001234"))
+        .and_then(|st| st.get("bindings"))
+        .and_then(Json::as_arr)
+        .and_then(|arr| arr.first())
+        .and_then(|b| b.get("source"))
+        .and_then(|src| src.get("cbv_indexed_resource_heap"))
+        .and_then(|h| h.get("index_offset"))
+        .expect("sidecar JSON must include index_offset");
+    assert_eq!(idx_obj.get("user_sgpr").and_then(Json::as_u64), Some(8));
+    assert_eq!(idx_obj.get("stride").and_then(Json::as_u64), Some(336));
+
+    let bad_zero = make_sidecar(0).validate();
+    assert!(bad_zero.iter().any(|e| e.contains("index_offset stride")));
+    let bad_unaligned = make_sidecar(338).validate();
+    assert!(bad_unaligned.iter().any(|e| e.contains("index_offset stride")));
 }
 
 // -- minimal JSON reader (the crate has no JSON dependency) -----------------

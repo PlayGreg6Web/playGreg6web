@@ -1285,6 +1285,7 @@ fn stage_reflection_sidecar_large_scale_and_determinism() {
                         bit_offset: 0,
                         mask: u32::MAX,
                         stride: 32,
+                        index_offset: None,
                     })
                 }),
                 unresolved_reason: None,

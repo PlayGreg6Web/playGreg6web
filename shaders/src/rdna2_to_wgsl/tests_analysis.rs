@@ -1654,6 +1654,7 @@ fn s61_cbv_indexed_resource_and_sampler_heap_from_root_table_and_constants() {
             bit_offset: 0,
             mask: u32::MAX,
             stride: 32,
+            index_offset: None,
         }))
     );
     let samp = out.bindings.iter().find(|b| b.kind == "sampler").unwrap();
@@ -1669,6 +1670,7 @@ fn s61_cbv_indexed_resource_and_sampler_heap_from_root_table_and_constants() {
             bit_offset: 16,
             mask: 0xFFFF,
             stride: 16,
+            index_offset: None,
         }))
     );
     let sbuf = out
@@ -1685,6 +1687,7 @@ fn s61_cbv_indexed_resource_and_sampler_heap_from_root_table_and_constants() {
             bit_offset: 8,
             mask: 0xFF,
             stride: 32,
+            index_offset: None,
         }))
     );
     let cbv_indexed_cbv = out.bindings.iter().find(|b| {
@@ -1701,6 +1704,7 @@ fn s61_cbv_indexed_resource_and_sampler_heap_from_root_table_and_constants() {
                         bit_offset: 0,
                         mask: u32::MAX,
                         stride: 32,
+                        index_offset: None,
                     },
                 ))
     });
@@ -2186,6 +2190,7 @@ fn s63_lane_indexed_resource_and_sampler_heap_waterfall_and_window_base() {
                     byte_offset: 8,
                     bit_offset: 0,
                     mask: u32::MAX,
+                    index_offset: None,
                 }),
             }
         ))
@@ -2207,6 +2212,7 @@ fn s63_lane_indexed_resource_and_sampler_heap_waterfall_and_window_base() {
                             byte_offset: 4,
                             bit_offset: 8,
                             mask: 0xFF,
+                            index_offset: None,
                         }),
                     },
                 ))
@@ -3235,6 +3241,7 @@ fn split_heap_tsharp_in_slot_offset_resolves_and_rejects_cross_slot_offset() {
                         bit_offset: 0,
                         mask: u32::MAX,
                         stride: 32,
+                        index_offset: None,
                     }
                 ))
     }));
@@ -3436,6 +3443,7 @@ fn right_shifted_ptr_32bit_salu_unpack_and_bounded_singleton_readonly_consumers(
         bit_offset: 0,
         mask: u32::MAX,
         stride: 32,
+        index_offset: None,
     });
     assert!(out.bindings.iter().any(|b| b.kind == "uniform" && b.source == Some(expected_heap)));
     assert!(
@@ -3518,6 +3526,7 @@ fn wave32_vcc_lo_and_odd_src2_prevent_false_clobber_and_s_buffer_load_heap_desc(
                         bit_offset: 0,
                         mask: u32::MAX,
                         stride: 32,
+                        index_offset: None,
                     }
                 ))
     }));
@@ -3604,6 +3613,7 @@ fn index_doubling_disjoint_or_execz_vgpr_writelane_movreld_carry_and_unresolved_
                         bit_offset: 0,
                         mask: u32::MAX,
                         stride: 32,
+                        index_offset: None,
                     }
                 ))
     }));
@@ -3981,4 +3991,270 @@ fn exec_mask_bound_propagation_resolves_non_inplace_bounded_cbv_heap_and_guards_
         .expect("in-place overwritten index SGPR must stay conservatively unresolved");
     assert_eq!(unres.unresolved_reason, Some("dynamic_offset_unbounded"));
     assert_naga_wgsl_valid(&inplace_out.wgsl);
+}
+
+#[test]
+fn s_getpc_b64_rodata_pool_mubuf_and_smem_inline_sampler_resolve_losslessly() {
+    // End-to-end compute shader exercising all `s_getpc_b64` `.rodata` constant-pool patterns:
+    // 1) Synthesized 4-dword `.rodata` V# (`s_getpc_b64` + `s_add_u32` + `s_addc_u32` +
+    //    `s_movk_i32 16` + `s_mov_b32 0x00027fac`) read dynamically via `buffer_load_dword`
+    //    (exact `b6` writer `unsupported_salu_op` pattern) -> lowers to `var<private> pg6_rodata_0`.
+    // 2) Dynamic-offset SMEM `.rodata` read (`s_load_dword s20, s[12:13], s8`) -> shares `pg6_rodata`.
+    // 3) Constant-offset SMEM `.rodata` read (`s_load_dwordx4 s[24:27], s[12:13], 16`) loading a
+    //    4-dword inline static sampler S# -> folds to `ConstImmediate` and resolves `image_sample`
+    //    sampler directly to `InlineSampler { sdwords }` with 0 unresolved bindings!
+    let mut words = Vec::new();
+    // inst 0 (pc=0, next_pc=4): s_getpc_b64 s[12:13] (SOP1 op=0x1F)
+    words.push(enc_sop1(0x1F, 12, 0));
+    let add_lit_idx = words.len() + 1;
+    // s_add_u32 s12, s12, <rel_off>
+    words.push(enc_sop2(0x00, 12, 12, 0xFF));
+    words.push(0); // patched once code size is known
+    // s_addc_u32 s13, s13, 0
+    words.push(enc_sop2(0x04, 13, 13, 128));
+    // s_movk_i32 s14, 16 (num_records = 16 bytes = 4 dwords)
+    words.push(enc_sopk(0x00, 14, 16));
+    // s_mov_b32 s15, 0x00027fac (raw untyped V# flags)
+    words.push(enc_sop1(0x03, 15, 0xFF));
+    words.push(0x0002_7FAC);
+    // 1) buffer_load_dword v4, v0, s[12:15], 0 offen (srsrc = 3 => s[12:15])
+    words.extend_from_slice(&enc_mubuf_full(0x0C, 0, true, false, 0, 4, 3, 0x80));
+    // 2) Dynamic-offset SMEM read from `.rodata` via `s8` (root constant) -> s20
+    words.extend_from_slice(&enc_smem(0x00, 20, 6, 8, 0, false, false));
+    // 3) Constant-offset SMEM read of 4-dword static sampler S# at `.rodata + 16` -> s[24:27]
+    words.extend_from_slice(&enc_smem(0x02, 24, 6, 0x7D, 16, false, false));
+    // Load T# from Table(s4, 0x20) -> s[32:39] and sample using inline sampler s[24:27]
+    words.extend_from_slice(&enc_smem(0x03, 32, 2, 0x7D, 0x20, false, false));
+    // image_sample_lz v[8:11], v[0:1], s[32:39], s[24:27] (op=0x27, srsrc=8, ssamp=6)
+    words.extend_from_slice(&enc_mimg(0x27, 0xF, 1, 0, 8, 8, 6));
+    // Combine v4 + s20 + v8 and store to UAV at Table(s4, 0x40)
+    words.push(enc_vop2(0x25, 4, 20, 4));
+    words.push(enc_vop2(0x25, 4, 256 + 8, 4));
+    words.extend_from_slice(&enc_smem(0x02, 40, 2, 0x7D, 0x40, false, false));
+    words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 0, 4, 10, 0x80));
+    words.push(enc_sopp(0x01, 0)); // s_endpgm
+
+    // Embedded `.rodata` starts immediately after `s_endpgm`:
+    let rodata_byte_offset = (words.len() * 4) as u32;
+    // Patch `rel_off = rodata_byte_offset - next_pc` where `next_pc = 4`
+    words[add_lit_idx] = rodata_byte_offset - 4;
+    // First 16 bytes: lookup table read by MUBUF + dynamic SMEM
+    let lut_dwords = [0xDEAD_BEEFu32, 0xCAFE_BABE, 0x1234_5678, 0x9ABC_DEF0];
+    words.extend_from_slice(&lut_dwords);
+    // Next 16 bytes (offset +16): inline static sampler S# read by constant SMEM
+    let samp_dwords = [0x1111_2222u32, 0x3333_4444, 0x5555_6666, 0x7777_8888];
+    words.extend_from_slice(&samp_dwords);
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert!(
+        out.bindings.iter().all(|b| b.source.is_some()),
+        "all bindings must resolve with zero unsupported_salu_op: {:?}",
+        out.bindings
+    );
+    assert!(
+        !out.bindings.iter().any(|b| b.kind == "read-only-storage" || b.kind == "uniform"),
+        ".rodata MUBUF/SMEM pools must lower to var<private>, not @group/@binding buffers: {:?}",
+        out.bindings
+    );
+    assert!(
+        out.bindings.iter().any(|b| {
+            b.kind == "sampler"
+                && b.source
+                    == Some(WgslBindingSource::InlineSampler {
+                        sdwords: samp_dwords,
+                    })
+        }),
+        "constant SMEM load from .rodata must fold into InlineSampler: {:?}",
+        out.bindings
+    );
+    assert!(
+        out.wgsl.contains("var<private> pg6_rodata_0"),
+        "expected var<private> .rodata pool in WGSL:\n{}",
+        out.wgsl
+    );
+    assert!(
+        out.wgsl.contains("3735928559u") || out.wgsl.contains("0xdeadbeefu"),
+        "expected exact .rodata LUT dword 0xDEAD_BEEF in WGSL:\n{}",
+        out.wgsl
+    );
+    assert_naga_wgsl_valid(&out.wgsl);
+}
+
+#[test]
+fn root_constant_indexed_336_byte_cbv_struct_array_resolves_heap_descriptors() {
+    // End-to-end compute shader covering the exact `b6` writer root-constant-indexed 336-byte
+    // CBV struct-array patterns (59/60 `dynamic_offset_unbounded` bindings):
+    // 1) `s_mul_i32 s20, s8, 336` + `s_add_u32 s20, s20, 48` + `s_buffer_load_dword` on
+    //    `Table(s4, 672)` -> `<< 5` -> `s_load_dwordx4` -> `buffer_load_dword` (SRV buffer).
+    // 2) Shift-add decomposition of `336 = ((s8*4 + s8)*4 + s8) << 4` via `s_lshl2_add_u32` x2
+    //    + `s_lshl_b32 4` + disjoint `s_or_b32 8` + `s_buffer_load_dword(..., imm_off=16)`
+    //    (effective `byte_offset = 24`) -> `<< 5` -> `s_load_dwordx8` -> `image_sample_lz` (T#).
+    // 3) Base-pointer addition `s28 = s4 + (s8 * 336)` (`IndexedCbvPtr` on `RootDescriptor(s4)`)
+    //    + `s_addc_u32 s29, s5, 0` + `s_load_dword(..., 0x20)` -> `<< 4` -> `s_load_dwordx4` (S#).
+    let mut words = Vec::new();
+    // Heap base in s[6:7] = {s6, 0}; table pointer in s[4:5] = {s4, 0}
+    words.push(enc_sop1(0x03, 10, 4));
+    words.push(enc_sop1(0x03, 11, 128));
+    words.push(enc_sop1(0x03, 12, 6));
+    words.push(enc_sop1(0x03, 13, 128));
+
+    // Load CBV V# from Table(s4, 672) into s[16:19] (sbase=5 => s[10:11])
+    words.extend_from_slice(&enc_smem(0x02, 16, 5, 0x7D, 672, false, false));
+
+    // Pattern 1: s_mul_i32 s20, s8, 336; s_add_u32 s20, s20, 48
+    words.push(enc_sop2(0x26, 20, 8, 0xFF));
+    words.push(336);
+    words.push(enc_sop2(0x00, 20, 20, 128 + 48));
+    // s_buffer_load_dword s21, s[16:19], s20 (sbase=8 => s[16:19])
+    words.extend_from_slice(&enc_smem(0x08, 21, 8, 20, 0, false, false));
+    words.push(enc_sop2(0x1E, 21, 21, 128 + 5)); // s21 <<= 5
+    // Fetch V# from heap s[12:13] at s21 -> s[24:27]
+    words.extend_from_slice(&enc_smem(0x02, 24, 6, 21, 0, false, false));
+    // Consume s[24:27] via buffer_load_dword v4 (srsrc=6)
+    words.extend_from_slice(&enc_mubuf_full(0x0C, 0, true, false, 0, 4, 6, 0x80));
+
+    // Pattern 2: shift-add `336 = ((s8*4 + s8)*4 + s8) << 4` + disjoint `| 8` + imm_off 16 => 24
+    words.push(enc_sop2(0x2F, 22, 8, 8)); // s_lshl2_add_u32 s22, s8, s8 => s8 * 5
+    words.push(enc_sop2(0x2F, 22, 22, 8)); // s_lshl2_add_u32 s22, s22, s8 => s8 * 21
+    words.push(enc_sop2(0x1E, 22, 22, 128 + 4)); // s_lshl_b32 s22, s22, 4 => s8 * 336
+    words.push(enc_sop2(0x10, 23, 22, 128 + 8)); // s_or_b32 s23, s22, 8 => s8 * 336 + 8
+    words.extend_from_slice(&enc_smem(0x08, 23, 8, 23, 16, false, false)); // eff byte_offset = 24
+    words.push(enc_sop2(0x1E, 23, 23, 128 + 5)); // s23 <<= 5
+    // Fetch T# from heap s[12:13] at s23 -> s[32:39]
+    words.extend_from_slice(&enc_smem(0x03, 32, 6, 23, 0, false, false));
+
+    // Pattern 3: base-pointer addition `s[28:29] = s[10:11] + (s8 * 336)` (`IndexedCbvPtr`)
+    words.push(enc_sop2(0x00, 28, 10, 22)); // s28 = s4 + (s8 * 336)
+    words.push(enc_sop2(0x04, 29, 11, 128)); // s29 = 0 + carry
+    // s_load_dword s30, s[28:29], 0x20 (sbase=14 => s[28:29])
+    words.extend_from_slice(&enc_smem(0x00, 30, 14, 0x7D, 0x20, false, false));
+    words.push(enc_sop2(0x1E, 30, 30, 128 + 4)); // s30 <<= 4
+    // Fetch S# from heap s[12:13] at s30 -> s[40:43]
+    words.extend_from_slice(&enc_smem(0x02, 40, 6, 30, 0, false, false));
+
+    // Sample T# s[32:39] with S# s[40:43] -> v[8:11]
+    words.extend_from_slice(&enc_mimg(0x27, 0xF, 1, 0, 8, 8, 10));
+    words.push(enc_vop2(0x25, 4, 256 + 8, 4));
+    // Store to UAV at Table(s4, 0x40)
+    words.extend_from_slice(&enc_smem(0x02, 44, 5, 0x7D, 0x40, false, false));
+    words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 0, 4, 11, 0x80));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert!(
+        out.bindings.iter().all(|b| b.source.is_some()),
+        "all 336-byte root-constant-indexed CBV struct-array bindings must resolve with 0 dynamic_offset_unbounded: {:?}",
+        out.bindings
+    );
+
+    let expected_idx = Some(CbvRootIndexOffset {
+        user_sgpr: 8,
+        stride: 336,
+    });
+    assert!(
+        out.bindings.iter().any(|b| {
+            b.kind == "read-only-storage"
+                && b.source
+                    == Some(WgslBindingSource::CbvIndexedResourceHeap(
+                        CbvIndexedHeapSource {
+                            cbv: CbvRefSource::Table {
+                                user_sgpr: 4,
+                                table_byte_offset: 672,
+                            },
+                            byte_offset: 48,
+                            shift: 5,
+                            bit_offset: 0,
+                            mask: u32::MAX,
+                            stride: 32,
+                            index_offset: expected_idx,
+                        }
+                    ))
+        }),
+        "expected Pattern 1 SRV with Table(4, 672) +48 + s8*336: {:?}",
+        out.bindings
+    );
+    assert!(
+        out.bindings.iter().any(|b| {
+            b.kind == "texture_2d"
+                && b.source
+                    == Some(WgslBindingSource::CbvIndexedResourceHeap(
+                        CbvIndexedHeapSource {
+                            cbv: CbvRefSource::Table {
+                                user_sgpr: 4,
+                                table_byte_offset: 672,
+                            },
+                            byte_offset: 24,
+                            shift: 5,
+                            bit_offset: 0,
+                            mask: u32::MAX,
+                            stride: 32,
+                            index_offset: expected_idx,
+                        }
+                    ))
+        }),
+        "expected Pattern 2 texture with shift-add+disjoint-OR Table(4, 672) +24 + s8*336: {:?}",
+        out.bindings
+    );
+    assert!(
+        out.bindings.iter().any(|b| {
+            b.kind == "sampler"
+                && b.source
+                    == Some(WgslBindingSource::CbvIndexedSamplerHeap(
+                        CbvIndexedHeapSource {
+                            cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
+                            byte_offset: 0x20,
+                            shift: 4,
+                            bit_offset: 0,
+                            mask: u32::MAX,
+                            stride: 16,
+                            index_offset: expected_idx,
+                        }
+                    ))
+        }),
+        "expected Pattern 3 sampler with IndexedCbvPtr RootDescriptor(4) +0x20 + s8*336: {:?}",
+        out.bindings
+    );
+
+    let json = out.to_json();
+    assert!(
+        json.contains(r#""index_offset": {"user_sgpr": 8, "stride": 336}"#),
+        "reflection JSON must serialize index_offset cleanly: {json}"
+    );
+    assert_naga_wgsl_valid(&out.wgsl);
+}
+
+#[test]
+fn deep_min3_max3_and_binary_chains_stay_under_tint_parser_depth_limit() {
+    // Compute shader with 220 chained `v_min3_f32` / `v_max3_f32` instructions feeding into
+    // a single output VGPR (which without expression-depth flattening produces > 400 nested
+    // parentheses and fails Dawn Tint's 128-bracket parser recursion limit).
+    let mut words = Vec::new();
+    // Load input buffer V# from Table(s4, 0x00) -> s[16:19] and output V# from Table(s4, 0x20) -> s[20:23]
+    words.extend_from_slice(&enc_smem(0x02, 16, 2, 0x7D, 0x00, false, false));
+    words.extend_from_slice(&enc_smem(0x02, 20, 2, 0x7D, 0x20, false, false));
+    // buffer_load_dwordx4 v[4:7], v0, s[16:19], 0 offen
+    words.extend_from_slice(&enc_mubuf_full(0x0E, 0, true, false, 0, 4, 4, 0x80));
+    for i in 0..220u32 {
+        let op = if i % 2 == 0 { 0x151 } else { 0x154 }; // v_min3_f32 / v_max3_f32
+        // v4 = min3/max3(v4, v5, v6)
+        words.extend_from_slice(&enc_vop3(op, 4, 256 + 4, 256 + 5, 256 + 6, false, 0, 0, 0));
+    }
+    // buffer_store_dword v4, v0, s[20:23], 0 offen
+    words.extend_from_slice(&enc_mubuf_full(0x1C, 0, true, false, 0, 4, 5, 0x80));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert_naga_wgsl_valid(&out.wgsl);
+    let max_depth = crate::ir_opt::wgsl_max_nesting_depth(&out.wgsl);
+    assert!(
+        max_depth <= 64,
+        "emitted WGSL nesting depth {max_depth} must stay well under Tint's 128 limit:\n{}",
+        out.wgsl
+    );
 }

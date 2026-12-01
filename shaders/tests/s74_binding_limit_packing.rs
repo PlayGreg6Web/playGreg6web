@@ -383,6 +383,7 @@ fn s74_duplicate_aliased_descriptors_fold_via_sgpr_copies_and_canonical_sources(
         bit_offset: 0,
         mask: u32::MAX,
         stride: 0,
+        index_offset: None,
     };
     let cbv_heap_pow2 = CbvIndexedHeapSource {
         stride: 32,
@@ -498,6 +499,7 @@ fn main() {
         bit_offset: 0,
         mask: u32::MAX,
         stride: 0,
+        index_offset: None,
     };
     let heap_pow2 = CbvIndexedHeapSource {
         stride: 32,

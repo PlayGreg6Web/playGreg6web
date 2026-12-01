@@ -69,6 +69,10 @@ pub(super) struct IrEmitter {
     pub(super) module: Module,
     pub(super) types: CommonTypes,
     pub(super) vsharp_fetch_insts: BTreeSet<usize>,
+    pub(super) rodata_pool_globals: Vec<(Handle<GlobalVariable>, u32)>,
+    pub(super) rodata_smem_const_loads: BTreeMap<usize, Vec<u32>>,
+    pub(super) rodata_smem_pool_loads: BTreeMap<usize, usize>,
+    pub(super) rodata_buf_loads: BTreeMap<usize, usize>,
     pub(super) indirect_smem_cbv_keys: BTreeMap<usize, CbvKey>,
     pub(super) inst_tex_keys: BTreeMap<usize, ResourceKey>,
     pub(super) inst_samp_keys: BTreeMap<usize, ResourceKey>,
@@ -1184,6 +1188,56 @@ impl IrEmitter {
             None
         };
 
+        let mut rodata_pool_globals: Vec<(Handle<GlobalVariable>, u32)> =
+            Vec::with_capacity(plan.rodata_pools.len());
+        for (pool_id, pool) in plan.rodata_pools.iter().enumerate() {
+            let word_count = (pool.dwords.len() as u32).max(1);
+            let arr_ty = insert_type(
+                &mut module,
+                None,
+                TypeInner::Array {
+                    base: u32_ty,
+                    size: ArraySize::Constant(
+                        NonZeroU32::new(word_count).unwrap_or(NonZeroU32::MIN),
+                    ),
+                    stride: 4,
+                },
+            );
+            let mut components = Vec::with_capacity(pool.dwords.len().max(1));
+            for &word in &pool.dwords {
+                let lit = module
+                    .global_expressions
+                    .append(Expression::Literal(naga::Literal::U32(word)), Span::UNDEFINED);
+                components.push(lit);
+            }
+            if components.is_empty() {
+                components.push(
+                    module
+                        .global_expressions
+                        .append(Expression::Literal(naga::Literal::U32(0)), Span::UNDEFINED),
+                );
+            }
+            let init_expr = module.global_expressions.append(
+                Expression::Compose {
+                    ty: arr_ty,
+                    components,
+                },
+                Span::UNDEFINED,
+            );
+            let global = module.global_variables.append(
+                GlobalVariable {
+                    name: Some(format!("pg6_rodata_{pool_id}")),
+                    space: AddressSpace::Private,
+                    binding: None,
+                    ty: arr_ty,
+                    init: Some(init_expr),
+                    memory_decorations: MemoryDecorations::empty(),
+                },
+                Span::UNDEFINED,
+            );
+            rodata_pool_globals.push((global, word_count));
+        }
+
         // Runtime-owned mesh output buffer at `@group(3) @binding(0)` (`state_bridge.h`
         // `bridge::kMeshOutputGroup`). Intentionally NOT pushed into `emitted_bindings` because
         // `StateBridgeDevice::mesh_layout` appends group 3 itself and requires the stage's own
@@ -1650,6 +1704,10 @@ impl IrEmitter {
             module,
             types,
             vsharp_fetch_insts: plan.vsharp_fetch_insts.clone(),
+            rodata_pool_globals,
+            rodata_smem_const_loads: plan.rodata_smem_const_loads.clone(),
+            rodata_smem_pool_loads: plan.rodata_smem_pool_loads.clone(),
+            rodata_buf_loads: plan.rodata_buf_loads.clone(),
             indirect_smem_cbv_keys: plan.indirect_smem_cbv_keys.clone(),
             inst_tex_keys: plan.inst_tex_keys.clone(),
             inst_samp_keys: plan.inst_samp_keys.clone(),

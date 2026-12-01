@@ -305,6 +305,13 @@ impl SidecarBindingSource {
                 if h.stride != 0 {
                     let _ = write!(out, ", \"stride\": {}", h.stride);
                 }
+                if let Some(idx_off) = h.index_offset {
+                    let _ = write!(
+                        out,
+                        ", \"index_offset\": {{\"user_sgpr\": {}, \"stride\": {}}}",
+                        idx_off.user_sgpr, idx_off.stride
+                    );
+                }
                 out.push_str("}}");
             }
             Self::LaneIndexedResourceHeap(h) | Self::LaneIndexedSamplerHeap(h) => {
@@ -330,6 +337,13 @@ impl SidecarBindingSource {
                     }
                     if base.mask != u32::MAX {
                         let _ = write!(out, ", \"mask\": {}", base.mask);
+                    }
+                    if let Some(idx_off) = base.index_offset {
+                        let _ = write!(
+                            out,
+                            ", \"index_offset\": {{\"user_sgpr\": {}, \"stride\": {}}}",
+                            idx_off.user_sgpr, idx_off.stride
+                        );
                     }
                     out.push('}');
                 }
@@ -733,7 +747,8 @@ impl StageReflectionSidecar {
                                       binding: u32,
                                       byte_offset: u32,
                                       bit_offset: u32,
-                                      mask: u32| {
+                                      mask: u32,
+                                      index_offset: Option<crate::rdna2_to_wgsl::CbvRootIndexOffset>| {
                 if byte_offset % 4 != 0 {
                     errors.push(format!(
                         "stage {hash_hex}: {label} @group({group}) @binding({binding}) byte_offset {byte_offset} is not 4-byte aligned"
@@ -747,6 +762,14 @@ impl StageReflectionSidecar {
                 if mask == 0 {
                     errors.push(format!(
                         "stage {hash_hex}: {label} @group({group}) @binding({binding}) mask must be non-zero"
+                    ));
+                }
+                if let Some(idx_off) = index_offset
+                    && (idx_off.stride == 0 || idx_off.stride % 4 != 0)
+                {
+                    errors.push(format!(
+                        "stage {hash_hex}: {label} @group({group}) @binding({binding}) index_offset stride {} must be a positive multiple of 4",
+                        idx_off.stride
                     ));
                 }
             };
@@ -886,6 +909,7 @@ impl StageReflectionSidecar {
                             h.byte_offset,
                             h.bit_offset,
                             h.mask,
+                            h.index_offset,
                         );
                         push_heap_stride_check(
                             &mut stride_specs,
@@ -923,6 +947,7 @@ impl StageReflectionSidecar {
                             h.byte_offset,
                             h.bit_offset,
                             h.mask,
+                            h.index_offset,
                         );
                         push_heap_stride_check(
                             &mut stride_specs,
@@ -961,6 +986,7 @@ impl StageReflectionSidecar {
                                 wb.byte_offset,
                                 wb.bit_offset,
                                 wb.mask,
+                                wb.index_offset,
                             );
                         }
                         push_heap_stride_check(
@@ -1000,6 +1026,7 @@ impl StageReflectionSidecar {
                                 wb.byte_offset,
                                 wb.bit_offset,
                                 wb.mask,
+                                wb.index_offset,
                             );
                         }
                         push_heap_stride_check(

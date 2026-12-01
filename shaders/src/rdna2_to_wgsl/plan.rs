@@ -20,6 +20,7 @@ use super::origin_lattice::{
     decode_const_lane_index, detect_wave32_program, sop1_reads_pair,
     sop1_writes_pair,
 };
+use super::rodata_pool::{RodataPoolPlan, RodataPoolSpec, extract_rodata_pool_dwords};
 use super::types::*;
 use super::unresolved_reason::{UnresolvedReason, join_unresolved_reason};
 
@@ -525,6 +526,7 @@ fn compute_cfg_reachable_insts(active: &[Rdna2Instruction]) -> Vec<bool> {
 }
 
 pub(super) fn plan_program(
+    shader_bytes: &[u8],
     summary: &Rdna2ProgramSummary,
     instructions: &[Rdna2Instruction],
     options: &Rdna2TranslateOptions,
@@ -558,8 +560,36 @@ pub(super) fn plan_program(
 
     let active = &instructions[..active_inst_count];
     let reachable_inst = compute_cfg_reachable_insts(active);
-    let desc_analysis = analyze_vsharp_indirections(active, stage, is_mesh);
+    let desc_analysis = analyze_vsharp_indirections(shader_bytes, active, stage, is_mesh);
     let vsharp_fetch_insts = desc_analysis.vsharp_fetch_insts;
+    let rodata_smem_const_loads = desc_analysis.rodata_smem_const_loads;
+    let mut rodata_pools: Vec<RodataPoolPlan> = Vec::new();
+    let mut rodata_pool_ids: BTreeMap<RodataPoolSpec, usize> = BTreeMap::new();
+    let mut intern_rodata_pool = |spec: RodataPoolSpec| -> Option<usize> {
+        if let Some(&id) = rodata_pool_ids.get(&spec) {
+            return Some(id);
+        }
+        let dwords = extract_rodata_pool_dwords(shader_bytes, spec)?;
+        let id = rodata_pools.len();
+        rodata_pools.push(RodataPoolPlan {
+            byte_offset: spec.byte_offset,
+            dwords,
+        });
+        rodata_pool_ids.insert(spec, id);
+        Some(id)
+    };
+    let mut rodata_smem_pool_loads: BTreeMap<usize, usize> = BTreeMap::new();
+    for (&inst_idx, &spec) in &desc_analysis.rodata_smem_pool_loads {
+        if let Some(pool_id) = intern_rodata_pool(spec) {
+            rodata_smem_pool_loads.insert(inst_idx, pool_id);
+        }
+    }
+    let mut rodata_buf_loads: BTreeMap<usize, usize> = BTreeMap::new();
+    for (&inst_idx, &spec) in &desc_analysis.rodata_buf_loads {
+        if let Some(pool_id) = intern_rodata_pool(spec) {
+            rodata_buf_loads.insert(inst_idx, pool_id);
+        }
+    }
     let indirect_smem_cbv_keys = desc_analysis.indirect_smem_cbv_keys;
     let vertex_storage_buf_insts = desc_analysis.vertex_storage_buf_insts;
     let vertex_fetch_vb_slots = desc_analysis.vertex_fetch_vb_slots;
@@ -891,6 +921,34 @@ pub(super) fn plan_program(
                     if let Some(count) = smem_load_dword_count(*op) {
                         for k in 0..count {
                             if let Some(reg) = checked_sgpr_reg(*sdata, k) {
+                                written_sgprs.insert(reg);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if rodata_smem_const_loads.contains_key(&inst_idx) {
+                    if let Some(count) = smem_load_dword_count(*op) {
+                        for k in 0..count {
+                            if let Some(reg) = checked_sgpr_reg(*sdata, k) {
+                                sgprs.insert(reg);
+                                written_sgprs.insert(reg);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if rodata_smem_pool_loads.contains_key(&inst_idx) {
+                    if let Some(count) = smem_load_dword_count(*op) {
+                        if *soffset <= 105 {
+                            sgprs.insert(*soffset);
+                            if !written_sgprs.contains(soffset) {
+                                read_before_write_sgprs.insert(*soffset);
+                            }
+                        }
+                        for k in 0..count {
+                            if let Some(reg) = checked_sgpr_reg(*sdata, k) {
+                                sgprs.insert(reg);
                                 written_sgprs.insert(reg);
                             }
                         }
@@ -1590,7 +1648,10 @@ pub(super) fn plan_program(
                     }
                 } else if let Some(buf_op) = mubuf_storage_op(*op) {
                     let writable = buf_op.is_store() && stage != ShaderStage::Vertex;
-                    if !is_reachable {
+                    if rodata_buf_loads.contains_key(&inst_idx) {
+                        // Lowered directly against an embedded `var<private>` `.rodata` pool;
+                        // do not allocate a `@group/@binding` storage buffer slot.
+                    } else if !is_reachable {
                         let key = desc_analysis
                             .inst_storage_buf_keys
                             .get(&inst_idx)
@@ -1860,7 +1921,10 @@ pub(super) fn plan_program(
                     }
                 } else if let Some(buf_op) = mtbuf_storage_op(*op) {
                     let writable = buf_op.is_store() && stage != ShaderStage::Vertex;
-                    if !is_reachable {
+                    if rodata_buf_loads.contains_key(&inst_idx) {
+                        // Lowered directly against an embedded `var<private>` `.rodata` pool;
+                        // do not allocate a `@group/@binding` storage buffer slot.
+                    } else if !is_reachable {
                         let key = desc_analysis
                             .inst_storage_buf_keys
                             .get(&inst_idx)
@@ -2898,6 +2962,10 @@ pub(super) fn plan_program(
         has_buffer_fetch,
         legacy_uv_attr_index,
         vsharp_fetch_insts,
+        rodata_pools,
+        rodata_smem_const_loads,
+        rodata_smem_pool_loads,
+        rodata_buf_loads,
         indirect_smem_cbv_keys,
         cbv_sources,
         cbv_unresolved_reasons,

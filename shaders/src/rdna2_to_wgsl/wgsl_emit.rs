@@ -14,8 +14,8 @@ use crate::binding_pack::{
 };
 use crate::convert::{ShaderStage, format_shader_hash};
 use crate::ir_opt::{
-    optimize_module, sanitize_module_float_literals_and_const_bitcasts,
-    validate_module_expression_scopes,
+    flatten_module_deep_expressions, optimize_module,
+    sanitize_module_float_literals_and_const_bitcasts, validate_module_expression_scopes,
 };
 use crate::rdna2::{Rdna2Detail, analyze_instructions, decode_program};
 use crate::rdna2_cfg::{BranchKind, ControlFlowGraph, structure_cfg};
@@ -854,7 +854,7 @@ pub fn translate_rdna2_to_wgsl(
 ) -> Result<Rdna2WgslOutput, Rdna2TranslateError> {
     let instructions = decode_program(bytes);
     let summary = analyze_instructions(bytes, &instructions);
-    let plan = plan_program(&summary, &instructions, options);
+    let plan = plan_program(bytes, &summary, &instructions, options);
 
     let mut emitter = IrEmitter::new(&plan);
     let active = &instructions[..plan.active_inst_count];
@@ -977,6 +977,10 @@ pub fn translate_rdna2_to_wgsl(
     // `>= 3.4e38`) and zero Tint-rejected const-eval `bitcast<f32>(...)` / `unpack2x16float(...)`
     // expressions reach WGSL emission.
     sanitize_module_float_literals_and_const_bitcasts(&mut module);
+
+    // Spill deeply nested inline expression trees to `let` temporaries so emitted WGSL stays
+    // well below Dawn Tint's 128-open-bracket parser recursion limit (and Naga's frontend cap).
+    flatten_module_deep_expressions(&mut module);
 
     let uses_subgroups = module_uses_subgroups(&module);
 

@@ -4549,6 +4549,7 @@ mod tests {
             bit_offset: 0,
             mask: u32::MAX,
             stride: 0,
+            index_offset: None,
         };
         let h_mul_pow2 = CbvIndexedHeapSource {
             cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
@@ -4557,6 +4558,7 @@ mod tests {
             bit_offset: 0,
             mask: u32::MAX,
             stride: 32,
+            index_offset: None,
         };
         let h_redundant_stride = CbvIndexedHeapSource {
             cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
@@ -4565,6 +4567,7 @@ mod tests {
             bit_offset: 0,
             mask: u32::MAX,
             stride: 32,
+            index_offset: None,
         };
         let h_non_pow2 = CbvIndexedHeapSource {
             cbv: CbvRefSource::Table {
@@ -4576,6 +4579,7 @@ mod tests {
             bit_offset: 0,
             mask: u32::MAX,
             stride: 24,
+            index_offset: None,
         };
 
         // Nested `CbvRefSource::Table` must populate `known_table_sgprs` even without a top-level Table binding.
@@ -4631,6 +4635,7 @@ mod tests {
                 byte_offset: 8,
                 bit_offset: 0,
                 mask: u32::MAX,
+                index_offset: None,
             }),
         };
         let l_b = LaneIndexedHeapSource {
@@ -4642,6 +4647,7 @@ mod tests {
                 byte_offset: 8,
                 bit_offset: 0,
                 mask: u32::MAX,
+                index_offset: None,
             }),
         };
         assert_eq!(
@@ -4832,6 +4838,7 @@ mod tests {
                     bit_offset: 0,
                     mask: u32::MAX,
                     stride: 0,
+                    index_offset: None,
                 }),
                 7 => WgslBindingSource::CbvIndexedResourceHeap(CbvIndexedHeapSource {
                     cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
@@ -4840,6 +4847,7 @@ mod tests {
                     bit_offset: 0,
                     mask: u32::MAX,
                     stride: 32,
+                    index_offset: None,
                 }),
                 _ => WgslBindingSource::CbvIndexedResourceHeap(CbvIndexedHeapSource {
                     cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
@@ -4848,6 +4856,7 @@ mod tests {
                     bit_offset: 0,
                     mask: u32::MAX,
                     stride: 32,
+                    index_offset: None,
                 }),
             };
             bindings.push(WgslBindingInfo {
@@ -4962,6 +4971,7 @@ mod tests {
                             bit_offset: 0,
                             mask: u32::MAX,
                             stride: 32,
+                            index_offset: None,
                         },
                     )),
                     unresolved_reason: None,
@@ -5265,6 +5275,7 @@ fn main() {
             bit_offset: 16,
             mask: u32::MAX,
             stride: 0,
+            index_offset: None,
         };
         let cbv_bfe = CbvIndexedHeapSource {
             mask: 0xFFFF,

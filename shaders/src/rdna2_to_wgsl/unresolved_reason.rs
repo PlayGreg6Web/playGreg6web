@@ -157,13 +157,15 @@ pub(super) fn classify_unresolved_descriptor(
         | SgprOrigin::DynamicHeapPtr(_)
         | SgprOrigin::CbvIndexedHeapPtr(_)
         | SgprOrigin::LaneIndexedHeapPtr(_)
-        | SgprOrigin::BoundedCbvIndexedHeapPtr { .. } => {
+        | SgprOrigin::BoundedCbvIndexedHeapPtr { .. }
+        | SgprOrigin::IndexedCbvPtr { .. } => {
             if w0_reason == UnresolvedReason::DescriptorLoadedFromCbvOrBuffer {
                 UnresolvedReason::DescriptorLoadedFromCbvOrBuffer
             } else {
                 UnresolvedReason::DynamicOffsetUnbounded
             }
         }
+        SgprOrigin::PcRelative { .. } => UnresolvedReason::LoadedFromUnknownPtr,
         SgprOrigin::PatchedDescWord { .. } => {
             if !is_smem_load_ptr && word_count >= 4 {
                 UnresolvedReason::PartialDescriptorOverwrite

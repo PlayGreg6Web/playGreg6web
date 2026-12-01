@@ -1270,6 +1270,7 @@ fn s89_execz_guarded_heap_desc_split_tsharp_addr_offset_cbv_and_v_cndmask_resolv
             bit_offset: 0,
             mask: u32::MAX,
             stride: 32,
+            index_offset: None,
         })
     };
     assert!(out.bindings.iter().any(|b| b.kind == "texture_2d" && b.source == Some(mk_cbv_heap(0x50))));
@@ -1379,6 +1380,7 @@ fn s89_bounded_cbv_heap_uav_buf_add_ptr_and_switch_executes_bit_exact() {
                 bit_offset: 0,
                 mask: u32::MAX,
                 stride: 32,
+                index_offset: None,
             }))
         );
     }

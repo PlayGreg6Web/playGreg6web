@@ -446,6 +446,7 @@ fn s67_compute_uav_buf_table_patched_64bit_offset_root_synthesized_and_heaps() {
                 bit_offset: 0,
                 mask: u32::MAX,
                 stride: 32,
+                index_offset: None,
             }
         )),
         "missing spilled-base CbvIndexedResourceHeap UAV: {sources:?}"
@@ -589,6 +590,7 @@ fn s67_compute_uav_tex_2d_2darray_3d_patched_r128_two_level_and_heaps() {
                 bit_offset: 8,
                 mask: 0xFFF,
                 stride: 32,
+                index_offset: None,
             })
         ),
         "missing 2D-array CBV-indexed UAV: {stex:?}"
@@ -762,6 +764,7 @@ fn s67_bindless_texture_and_sampler_valu_roundtrip_64bit_shift_and_spilled_heap(
                 bit_offset: 0,
                 mask: u32::MAX,
                 stride: 32,
+                index_offset: None,
             }
         )),
         "missing multi-dword VALU v_mul_u32_u24 CbvIndexedResourceHeap: {sources:?}"
@@ -775,6 +778,7 @@ fn s67_bindless_texture_and_sampler_valu_roundtrip_64bit_shift_and_spilled_heap(
                 bit_offset: 0,
                 mask: 0xFF,
                 stride: 16,
+                index_offset: None,
             }
         )),
         "missing v_and_or_b32 + v_lshlrev_b64 CbvIndexedSamplerHeap: {sources:?}"
@@ -788,6 +792,7 @@ fn s67_bindless_texture_and_sampler_valu_roundtrip_64bit_shift_and_spilled_heap(
                 bit_offset: 0,
                 mask: u32::MAX,
                 stride: 32,
+                index_offset: None,
             }
         )),
         "missing s_lshl_b64 + spilled-base RootConstants CbvIndexedResourceHeap: {sources:?}"
@@ -1225,6 +1230,7 @@ fn s67_vopc_sdwab_vcc_preservation_lane_add_va_pack_spack_and_37_compute_uav_pat
                     bit_offset: 16,
                     mask: 0xFFFF,
                     stride: 32,
+                    index_offset: None,
                 }
             )),
             "s_pack_hh_b32_b16 dst, cbv_dword, 0 must resolve CbvIndexedResourceHeap: {:?}",
@@ -1315,6 +1321,7 @@ fn s67_vopc_sdwab_vcc_preservation_lane_add_va_pack_spack_and_37_compute_uav_pat
                         bit_offset: 0,
                         mask: u32::MAX,
                         stride: 32,
+                        index_offset: None,
                     }
                 ))
             );

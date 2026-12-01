@@ -210,8 +210,22 @@ impl IrEmitter {
         true
     }
 
-    pub(super) fn translate_sop1(&mut self, op: u8, sdst: u8, ssrc0: u8, literal: Option<u32>) -> bool {
+    pub(super) fn translate_sop1(
+        &mut self,
+        op: u8,
+        sdst: u8,
+        ssrc0: u8,
+        literal: Option<u32>,
+        next_pc: u32,
+    ) -> bool {
         match op {
+            // s_getpc_b64: returns byte PC of the next instruction (`inst.offset + inst.size`)
+            0x1F => {
+                let lo = self.lit_u32(next_pc);
+                let hi = self.lit_u32(0);
+                self.store_sdst_pair(sdst, lo, hi);
+                true
+            }
             // s_mov_b32 / s_wqm_b32 (whole-quad-mode exec mask setup is identity in WGSL)
             0x03 | 0x09 => {
                 let v = self.read_src_u32(u16::from(ssrc0), literal);

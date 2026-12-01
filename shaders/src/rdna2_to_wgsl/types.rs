@@ -476,7 +476,17 @@ pub enum CbvRefSource {
     RootConstants { user_sgpr: u32 },
 }
 
-/// Constant-buffer 32-bit dword origin (`(dword_at(cbv, byte_offset) >> bit_offset) & mask`),
+/// Optional root-constant-indexed byte offset added inside a CBV struct array
+/// (`cbv[byte_offset + root_const(user_sgpr) * stride]`, e.g. 336-byte per-pass structs, #663).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CbvRootIndexOffset {
+    /// Console user-data SGPR carrying the 32-bit root-constant struct array index.
+    pub user_sgpr: u32,
+    /// Constant 4-byte-aligned byte stride between consecutive struct elements (e.g. `336`).
+    pub stride: u32,
+}
+
+/// Constant-buffer 32-bit dword origin (`(dword_at(cbv, byte_offset + idx*stride) >> bit_offset) & mask`),
 /// used as the optional `window_base` of [`LaneIndexedHeapSource`] (G62 / S63 / #482 / #1394).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CbvDwordSource {
@@ -484,12 +494,15 @@ pub struct CbvDwordSource {
     pub byte_offset: u32,
     pub bit_offset: u32,
     pub mask: u32,
+    pub index_offset: Option<CbvRootIndexOffset>,
 }
 
-/// SM 6.6 CB-indexed descriptor-heap binding origin (`#482` / `#1383`).
+/// SM 6.6 CB-indexed descriptor-heap binding origin (`#482` / `#1383` / `#663`).
 ///
 /// The runtime computes the 32-bit wrapping heap byte offset as
-/// `((dword_at(cbv, byte_offset) >> bit_offset) & mask) << shift`.
+/// `((dword_at(cbv, eff_byte_offset) >> bit_offset) & mask) * eff_stride`
+/// where `eff_byte_offset = byte_offset + root_const(index_offset.user_sgpr) * index_offset.stride`
+/// (or simply `byte_offset` when `index_offset` is `None`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CbvIndexedHeapSource {
     pub cbv: CbvRefSource,
@@ -498,6 +511,7 @@ pub struct CbvIndexedHeapSource {
     pub bit_offset: u32,
     pub mask: u32,
     pub stride: u32,
+    pub index_offset: Option<CbvRootIndexOffset>,
 }
 
 /// SM 6.6 per-lane (VGPR / `v_readfirstlane_b32` waterfall) descriptor-heap binding origin
@@ -750,6 +764,13 @@ pub(crate) fn write_wgsl_bindings_json(
                     if h.stride != 0 {
                         let _ = write!(out, ", \"stride\": {}", h.stride);
                     }
+                    if let Some(idx_off) = h.index_offset {
+                        let _ = write!(
+                            out,
+                            ", \"index_offset\": {{\"user_sgpr\": {}, \"stride\": {}}}",
+                            idx_off.user_sgpr, idx_off.stride
+                        );
+                    }
                     out.push_str("}}");
                 }
                 WgslBindingSource::LaneIndexedResourceHeap(h)
@@ -776,6 +797,13 @@ pub(crate) fn write_wgsl_bindings_json(
                         }
                         if base.mask != u32::MAX {
                             let _ = write!(out, ", \"mask\": {}", base.mask);
+                        }
+                        if let Some(idx_off) = base.index_offset {
+                            let _ = write!(
+                                out,
+                                ", \"index_offset\": {{\"user_sgpr\": {}, \"stride\": {}}}",
+                                idx_off.user_sgpr, idx_off.stride
+                            );
                         }
                         out.push('}');
                     }
