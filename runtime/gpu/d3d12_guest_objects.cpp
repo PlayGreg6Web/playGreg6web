@@ -724,7 +724,12 @@ void Device::emit_locked(const uint8_t* bytes, size_t n, MaterializedIds* materi
             return;
         }
         if (const auto it = deferred_creates_.find(id); it != deferred_creates_.end()) {
-            std::vector<uint8_t> pkt = std::move(it->second);
+            if (it->second.pending_evict_destroy) {
+                // Eviction DestroyResource(id) is queued ahead of this re-parked create: the
+                // prior host object is still live, so do not materialize before that destroy runs.
+                return;
+            }
+            std::vector<uint8_t> pkt = std::move(it->second.packet);
             deferred_creates_.erase(it);
             ++gpu_objects_created_on_use_;
             count_work(Work::GpuObjectsCreatedOnUse);
@@ -770,11 +775,21 @@ void Device::emit_locked(const uint8_t* bytes, size_t n, MaterializedIds* materi
             const uint32_t id = h.payload_bytes >= 4 ? read_u32(payload) : 0u;
             if (const auto it = id != 0 ? deferred_creates_.find(id) : deferred_creates_.end();
                 it != deferred_creates_.end()) {
-                deferred_creates_.erase(it);
-                ++gpu_objects_never_created_;
-                count_work(Work::GpuObjectsNeverCreated);
-                flush_to(off);
-                copied = next;  // the packet is skipped
+                if (it->second.pending_evict_destroy) {
+                    // Eviction DestroyResource(id) for a previously resident placed/committed
+                    // texture: let DestroyResource reach the sink and keep the re-parked create
+                    // ready for transparent re-materialization on the next reference.
+                    it->second.pending_evict_destroy = false;
+                } else {
+                    const bool from_eviction = it->second.from_eviction;
+                    deferred_creates_.erase(it);
+                    if (!from_eviction) {
+                        ++gpu_objects_never_created_;
+                        count_work(Work::GpuObjectsNeverCreated);
+                    }
+                    flush_to(off);
+                    copied = next;  // the packet is skipped
+                }
             } else if (const auto dit =
                            id != 0 ? deferred_device_objects_.find(id) : deferred_device_objects_.end();
                        dit != deferred_device_objects_.end()) {
@@ -805,8 +820,34 @@ void Device::defer_create(uint32_t id, const CommandEncoder& create) {
         return;
     }
     std::lock_guard<std::mutex> lock(submit_mutex_);
-    deferred_creates_[id].assign(create.data(), create.data() + create.size());
+    DeferredCreate& dc = deferred_creates_[id];
+    dc.packet.assign(create.data(), create.data() + create.size());
+    dc.pending_evict_destroy = false;
+    dc.from_eviction = false;
     count_work(Work::GpuObjectsDeferred);
+}
+
+void Device::commit_evicted_textures_locked(const CommandEncoder& drop,
+                                            std::span<const EvictedTextureCreate> evicted_placed) {
+    if (drop.size() == 0 && evicted_placed.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> slock(submit_mutex_);
+    if (drop.size() != 0) {
+        std::lock_guard<std::mutex> qlock(next_submission_mutex_);
+        next_submission_.insert(next_submission_.end(), drop.data(), drop.data() + drop.size());
+    }
+    for (const EvictedTextureCreate& ev : evicted_placed) {
+        if (ev.id == 0) {
+            continue;
+        }
+        CommandEncoder create_enc;
+        create_enc.emit_packet(GpuOpcode::CreateTexture2, &ev.create, sizeof(ev.create));
+        DeferredCreate& dc = deferred_creates_[ev.id];
+        dc.packet.assign(create_enc.data(), create_enc.data() + create_enc.size());
+        dc.pending_evict_destroy = true;
+        dc.from_eviction = true;
+    }
 }
 
 void Device::defer_device_object(uint32_t id, const CommandEncoder& create) {
@@ -823,8 +864,8 @@ void Device::replace_host_texture(const GpuCreateTexture2Payload& p, CommandEnco
     {
         std::lock_guard<std::mutex> lock(submit_mutex_);
         const auto it = deferred_creates_.find(p.id);
-        if (it != deferred_creates_.end()) {
-            it->second.assign(create.data(), create.data() + create.size());
+        if (it != deferred_creates_.end() && !it->second.pending_evict_destroy) {
+            it->second.packet.assign(create.data(), create.data() + create.size());
             return;
         }
     }
@@ -841,9 +882,12 @@ bool Device::cancel_deferred_create(uint32_t id) {
     if (it == deferred_creates_.end()) {
         return false;
     }
+    const bool from_eviction = it->second.from_eviction;
     deferred_creates_.erase(it);
-    ++gpu_objects_never_created_;
-    count_work(Work::GpuObjectsNeverCreated);
+    if (!from_eviction) {
+        ++gpu_objects_never_created_;
+        count_work(Work::GpuObjectsNeverCreated);
+    }
     return true;
 }
 
@@ -861,9 +905,12 @@ void Device::cancel_deferred_creates(std::span<const uint32_t> ids, uint8_t* can
         const uint32_t id = ids[i];
         const auto it = id != 0 ? deferred_creates_.find(id) : deferred_creates_.end();
         if (it != deferred_creates_.end()) {
+            const bool from_eviction = it->second.from_eviction;
             deferred_creates_.erase(it);
             cancelled_out[i] = 1u;
-            ++cancelled;
+            if (!from_eviction) {
+                ++cancelled;
+            }
         } else {
             cancelled_out[i] = 0u;
         }

@@ -8,6 +8,7 @@
 #include "abi/playgta6_abi.h"
 #include "gpu/cmd_encoder.h"
 #include "gpu/d3d12_guest_objects.h"
+#include "gpu/d3d12_guest_resources.h"
 #include "gpu/small_texture_pool.h"
 #include "gpu/texture_budget.h"
 #include "guest/com_bridge.h"
@@ -864,6 +865,539 @@ void test_large_max_candidates_reclaims_small_texture_tail() {
     CHECK(t.stats().used_bytes <= (34ull << 20));
     CHECK(t.current_cap() == 0u);
 }
+
+void test_note_lru_evicted_to_pending_accounting() {
+    TextureBudget t;
+    constexpr uint64_t kBudget = 1000u;
+    t.set_budget_bytes(kBudget);
+    t.set_base_cap(0);
+    t.set_pressure_mip_cap_enabled(false);
+
+    // Pinned 400 B + two evictable resident textures (300 B each) -> 1000 B (100% Critical).
+    t.register_texture(1, 400, /*frame=*/1, /*pinned=*/true, /*evictable=*/false, /*resident=*/true);
+    t.note_created(400);
+    t.register_texture(2, 300, /*frame=*/1, /*pinned=*/false, /*evictable=*/true, /*resident=*/true);
+    t.note_created(300);
+    t.register_texture(3, 300, /*frame=*/1, /*pinned=*/false, /*evictable=*/true, /*resident=*/true);
+    t.note_created(300);
+
+    CHECK(t.bytes_to_reclaim() == 320u);  // 1000 - 680
+    CHECK(t.is_reclaim_active());
+
+    // Unknown / zero id is a clean no-op.
+    CHECK(!t.note_lru_evicted_to_pending(0u));
+    CHECK(!t.note_lru_evicted_to_pending(999u));
+
+    // Evict id 2 back to pending: drops host used_bytes without double-subtracting used_,
+    // moves 300 B to pending_, increments lru_evictions & lru_bytes_reclaimed, stays tracked.
+    CHECK(t.note_lru_evicted_to_pending(2u));
+    TextureBudgetStats s = t.stats();
+    CHECK(s.used_bytes == 700u);
+    CHECK(s.pending_bytes == 300u);
+    CHECK(s.pending_textures == 1u);
+    CHECK(s.lru_tracked_textures == 3u);
+    CHECK(s.lru_tracked_bytes == 1000u);
+    CHECK(s.lru_evictions == 1u);
+    CHECK(s.lru_bytes_reclaimed == 300u);
+    CHECK(t.is_reclaim_active());  // 700 > 680 low watermark
+
+    // Idempotent: calling again on an already-pending entry must not double-add pending_ or evictions.
+    CHECK(!t.note_lru_evicted_to_pending(2u));
+    s = t.stats();
+    CHECK(s.used_bytes == 700u && s.pending_bytes == 300u && s.pending_textures == 1u && s.lru_evictions == 1u);
+
+    // select_eviction_candidates must skip pending id 2 and pick resident id 3.
+    const auto cands = t.select_eviction_candidates(/*current_frame=*/5, /*target_bytes=*/500u);
+    CHECK(cands.size() == 1u && cands[0].resource_id == 3u && cands[0].bytes == 300u);
+
+    // Evicting id 3 drops host usage to 400 <= 680 -> clears reclaim_active_.
+    CHECK(t.note_lru_evicted_to_pending(3u));
+    s = t.stats();
+    CHECK(s.used_bytes == 400u && s.pending_bytes == 600u && s.pending_textures == 2u);
+    CHECK(s.lru_evictions == 2u && s.lru_bytes_reclaimed == 600u);
+    CHECK(!t.is_reclaim_active());
+    CHECK(t.bytes_to_reclaim() == 0u);
+
+    // Re-materializing id 2 via set_texture_resident() seamlessly restores host used_bytes.
+    t.set_texture_resident(2u);
+    t.touch_texture(2u, /*frame=*/6);
+    s = t.stats();
+    CHECK(s.used_bytes == 700u && s.pending_bytes == 300u && s.pending_textures == 1u);
+    CHECK(s.lru_tracked_textures == 3u && s.lru_tracked_bytes == 1000u);
+
+    // Releasing still-pending id 3 (note_destroyed BEFORE unregister_texture, as untrack_guest_texture does)
+    // leaves host used_bytes completely unchanged and drops pending_ to 0.
+    t.note_destroyed(300u);
+    t.unregister_texture(3u);
+    s = t.stats();
+    CHECK(s.used_bytes == 700u && s.pending_bytes == 0u && s.pending_textures == 0u);
+    CHECK(s.lru_tracked_textures == 2u && s.lru_tracked_bytes == 700u);
+
+    // Releasing resident id 2 and pinned id 1 returns every counter to exact 0.
+    t.note_destroyed(300u);
+    t.unregister_texture(2u);
+    t.note_destroyed(400u);
+    t.unregister_texture(1u);
+    s = t.stats();
+    CHECK(s.used_bytes == 0u && s.pending_bytes == 0u && s.pending_textures == 0u);
+    CHECK(s.lru_tracked_textures == 0u && s.lru_tracked_bytes == 0u && s.lru_pinned_textures == 0u);
+}
+
+void test_device_evicts_and_rematerializes_cold_placed_and_committed_textures() {
+    // End-to-end Device test (#2419, #663): cold read-only guest-VA CreatePlacedResource /
+    // CreateCommittedResource / CreatePlacedResourceX textures (> 64 KiB) are losslessly evicted
+    // under VRAM budget pressure, re-parked in deferred_creates_, and transparently re-materialized
+    // at 100% full resolution (CreateTexture2 strictly before WriteTexture) on next bind, while
+    // RTs, depth buffers, UAVs, copy destinations, small textures, DEFAULT-heap textures,
+    // recorded-command-list textures, and in-frame textures are never evicted.
+    namespace dg = playgta6::gpu::d3d12_guest;
+    namespace com = playgta6::guest::com;
+    namespace os = playgta6::os;
+
+    TextureBudget& budget = texture_budget();
+    budget.reset();
+    small_texture_pool().reset();
+    large_texture_pool().reset();
+
+    os::VirtualMemoryArena arena;
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+
+    {
+        std::vector<uint8_t> stream;
+        dg::DeviceOptions opts{};
+        opts.defer_gpu_objects = true;
+        opts.sink = [&stream](const uint8_t* data, size_t size) { stream.insert(stream.end(), data, data + size); };
+        auto device = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        CHECK(device);
+
+        // 16 MiB lossless budget: 80% reclaim trigger = 12.8 MiB -> 68% target = 10.88 MiB; 92% Critical = 14.72 MiB.
+        constexpr uint64_t kBudget = 16ull << 20;
+        constexpr uint32_t kFmtRgba8 = 28u;  // DXGI_FORMAT_R8G8B8A8_UNORM (4 B/texel)
+        constexpr uint32_t kFmtD32 = 40u;    // DXGI_FORMAT_D32_FLOAT (4 B/texel)
+        constexpr uint32_t kW2M = 1024u, kH2M = 512u;  // 2 MiB
+        constexpr uint32_t kW1M = 512u, kH1M = 512u;   // 1 MiB
+        constexpr uint32_t kW64K = 128u, kH64K = 128u; // 64 KiB (== kSmallTextureMaxBytes, skipped)
+        constexpr uint64_t k2M = 2ull << 20;
+        constexpr uint64_t k1M = 1ull << 20;
+        constexpr uint64_t k64K = 64ull << 10;
+        budget.set_budget_bytes(kBudget);
+        budget.set_base_cap(0);
+        budget.set_pressure_mip_cap_enabled(false);
+
+        auto make_tex_desc = [](uint32_t w, uint32_t h, uint32_t fmt, uint32_t flags) {
+            dg::GuestResourceDesc d{};
+            d.Dimension = dg::ResourceDimension::Texture2D;
+            d.Width = w;
+            d.Height = h;
+            d.DepthOrArraySize = 1;
+            d.MipLevels = 1;
+            d.Format = fmt;
+            d.SampleCount = 1;
+            d.Layout = 0;  // D3D12_TEXTURE_LAYOUT_UNKNOWN (linear rows in sync_bound_texture_memory)
+            d.Flags = flags;
+            return d;
+        };
+
+        // CPU-visible heap (Upload) for placed read-only textures + GPU-only DEFAULT heap for non-evictable test.
+        dg::GuestHeapDesc upload_heap_desc{};
+        upload_heap_desc.SizeInBytes = 16ull << 20;
+        upload_heap_desc.Properties.Type = dg::HeapType::Upload;
+        auto upload_heap = com::create_object<dg::Heap>(com::implements(dg::kID3D12Heap), device, upload_heap_desc);
+        CHECK(upload_heap && upload_heap->valid() && upload_heap->cpu_visible());
+
+        dg::GuestHeapDesc default_heap_desc{};
+        default_heap_desc.SizeInBytes = 4ull << 20;
+        default_heap_desc.Properties.Type = dg::HeapType::Default;
+        auto default_heap = com::create_object<dg::Heap>(com::implements(dg::kID3D12Heap), device, default_heap_desc);
+        CHECK(default_heap && default_heap->valid() && !default_heap->cpu_visible());
+
+        // 1. Cold read-only guest-VA placed texture on CPU-visible heap (2 MiB) -> EVICTABLE.
+        dg::Resource::Placement p_placed{};
+        p_placed.placed_heap = upload_heap;
+        p_placed.heap_offset = 0;
+        auto cold_placed = com::create_object<dg::Resource>(
+            com::implements(dg::kID3D12Resource), device, make_tex_desc(kW2M, kH2M, kFmtRgba8, 0u), p_placed, 0u);
+        CHECK(cold_placed && cold_placed->initialize());
+        CHECK(device->gpu_object_pending(cold_placed->id()));
+
+        // 2. Cold read-only caller-address placed texture (Xbox slot 133 style, 2 MiB) -> EVICTABLE.
+        const uint64_t caller_va = arena.virtual_alloc(0, k2M, os::kMemReserve | os::kMemCommit, os::PageProtect::ReadWrite);
+        CHECK(caller_va != 0u);
+        dg::Resource::Placement p_addr{};
+        p_addr.address = caller_va;
+        auto cold_addr = com::create_object<dg::Resource>(
+            com::implements(dg::kID3D12Resource), device, make_tex_desc(kW2M, kH2M, kFmtRgba8, 0u), p_addr, 0u);
+        CHECK(cold_addr && cold_addr->initialize());
+
+        // 3. Cold read-only CPU-visible committed texture (2 MiB) -> EVICTABLE.
+        dg::Resource::Placement p_committed{};
+        p_committed.heap.Type = dg::HeapType::Upload;
+        auto cold_committed = com::create_object<dg::Resource>(
+            com::implements(dg::kID3D12Resource), device, make_tex_desc(kW2M, kH2M, kFmtRgba8, 0u), p_committed, 0u);
+        CHECK(cold_committed && cold_committed->initialize());
+
+        // 4. Protected textures that must NEVER be evicted:
+        //    - RenderTarget (1 MiB)
+        dg::Resource::Placement p_rt{};
+        p_rt.placed_heap = upload_heap;
+        p_rt.heap_offset = 2ull << 20;
+        auto rt_tex = com::create_object<dg::Resource>(
+            com::implements(dg::kID3D12Resource), device,
+            make_tex_desc(kW1M, kH1M, kFmtRgba8, dg::ResourceFlags::AllowRenderTarget), p_rt, 0u);
+        CHECK(rt_tex && rt_tex->initialize());
+
+        //    - DepthStencil (1 MiB)
+        dg::Resource::Placement p_depth{};
+        p_depth.placed_heap = upload_heap;
+        p_depth.heap_offset = 3ull << 20;
+        auto depth_tex = com::create_object<dg::Resource>(
+            com::implements(dg::kID3D12Resource), device,
+            make_tex_desc(kW1M, kH1M, kFmtD32, dg::ResourceFlags::AllowDepthStencil), p_depth, 0u);
+        CHECK(depth_tex && depth_tex->initialize());
+
+        //    - UAV Storage texture (1 MiB)
+        dg::Resource::Placement p_uav{};
+        p_uav.placed_heap = upload_heap;
+        p_uav.heap_offset = 4ull << 20;
+        auto uav_tex = com::create_object<dg::Resource>(
+            com::implements(dg::kID3D12Resource), device,
+            make_tex_desc(kW1M, kH1M, kFmtRgba8, dg::ResourceFlags::AllowUnorderedAccess), p_uav, 0u);
+        CHECK(uav_tex && uav_tex->initialize());
+
+        //    - Copy-destination texture (placed on CPU-visible heap, 2 MiB, marked via note_texture_copy_destination)
+        dg::Resource::Placement p_copydst{};
+        p_copydst.placed_heap = upload_heap;
+        p_copydst.heap_offset = 6ull << 20;
+        auto copy_dst_tex = com::create_object<dg::Resource>(
+            com::implements(dg::kID3D12Resource), device, make_tex_desc(kW2M, kH2M, kFmtRgba8, 0u), p_copydst, 0u);
+        CHECK(copy_dst_tex && copy_dst_tex->initialize());
+        device->note_texture_copy_destination(copy_dst_tex->id());
+
+        //    - Small texture (== 64 KiB <= kSmallTextureMaxBytes, skipped to avoid churn)
+        dg::Resource::Placement p_small{};
+        p_small.placed_heap = upload_heap;
+        p_small.heap_offset = 8ull << 20;
+        auto small_tex = com::create_object<dg::Resource>(
+            com::implements(dg::kID3D12Resource), device, make_tex_desc(kW64K, kH64K, kFmtRgba8, 0u), p_small, 0u);
+        CHECK(small_tex && small_tex->initialize());
+
+        //    - DEFAULT-heap texture (fake GPU VA >= kFakeGpuVaBase, 1 MiB)
+        dg::Resource::Placement p_def{};
+        p_def.placed_heap = default_heap;
+        p_def.heap_offset = 0;
+        auto default_tex = com::create_object<dg::Resource>(
+            com::implements(dg::kID3D12Resource), device, make_tex_desc(kW1M, kH1M, kFmtRgba8, 0u), p_def, 0u);
+        CHECK(default_tex && default_tex->initialize());
+
+        //    - Recorded-command-list placed texture (1 MiB, pinned in unexecuted CommandListBridge)
+        dg::Resource::Placement p_rec{};
+        p_rec.placed_heap = upload_heap;
+        p_rec.heap_offset = 9ull << 20;
+        auto recorded_tex = com::create_object<dg::Resource>(
+            com::implements(dg::kID3D12Resource), device, make_tex_desc(kW1M, kH1M, kFmtRgba8, 0u), p_rec, 0u);
+        CHECK(recorded_tex && recorded_tex->initialize());
+
+        // Write distinct non-zero pixel patterns into the 3 evictable guest-VA textures.
+        std::vector<uint8_t> pattern_placed(k2M, 0x3Au);
+        std::vector<uint8_t> pattern_addr(k2M, 0x5Cu);
+        std::vector<uint8_t> pattern_committed(k2M, 0x7Eu);
+        CHECK(com::write_guest(cold_placed->cpu_address(), pattern_placed.data(), pattern_placed.size()));
+        CHECK(com::write_guest(cold_addr->cpu_address(), pattern_addr.data(), pattern_addr.size()));
+        CHECK(com::write_guest(cold_committed->cpu_address(), pattern_committed.data(), pattern_committed.size()));
+
+        // Materialize all 10 textures on frame 0 (6 + 1 + 1 + 1 + 2 + 0.0625 + 1 + 1 = 13.0625 MiB -> Wait: keep below
+        // 80% trigger = 12.8 MiB? No, let's check: 13.0625 > 12.8, so materialize them on frame 0 when all are
+        // in-frame/protected, so 0 evictions happen on frame 0!).
+        {
+            CommandEncoder init_enc;
+            CHECK(device->sync_bound_texture_memory(cold_placed->id(), init_enc));
+            CHECK(device->sync_bound_texture_memory(cold_addr->id(), init_enc));
+            CHECK(device->sync_bound_texture_memory(cold_committed->id(), init_enc));
+            for (uint32_t id : {rt_tex->id(), depth_tex->id(), uav_tex->id(), copy_dst_tex->id(), small_tex->id(),
+                                default_tex->id(), recorded_tex->id()}) {
+                GpuClearTexturePayload clr{};
+                clr.texture_id = id;
+                init_enc.emit_packet(kGpuOpcodeClearTexture, &clr, sizeof(clr));
+            }
+            device->submit(init_enc);
+        }
+
+        const uint64_t expected_initial = 3u * k2M + k1M + k1M + k1M + k2M + k64K + k1M + k1M;  // 13 MiB + 64 KiB
+        CHECK(budget.stats().used_bytes == expected_initial);
+        CHECK(budget.stats().pending_bytes == 0u);
+        CHECK(budget.stats().lru_evictions == 0u);
+        CHECK(budget.current_cap() == 0u);
+
+        // Advance 3 frames so the frame-0 textures are cold (age >= 2) and no longer in-frame.
+        for (int f = 0; f < 3; ++f) {
+            device->present();
+            device->on_frame_presented();
+        }
+
+        // Pin recorded_tex via an unexecuted CommandListBridge.
+        CommandEncoder unexecuted_enc;
+        bridge::CommandListBridge unexecuted_list(device->state_bridge(), unexecuted_enc);
+        device->state_bridge().note_encoder_resource_used(unexecuted_enc, recorded_tex->id());
+        CHECK(device->state_bridge().is_resource_recorded(recorded_tex->id()));
+
+        // Materialize 2 new 2 MiB placed textures on frame 3 (+4 MiB -> 17.0625 MiB > 16 MiB budget -> Critical!).
+        dg::Resource::Placement p_hot1{};
+        p_hot1.placed_heap = upload_heap;
+        p_hot1.heap_offset = 10ull << 20;
+        auto hot1 = com::create_object<dg::Resource>(
+            com::implements(dg::kID3D12Resource), device, make_tex_desc(kW2M, kH2M, kFmtRgba8, 0u), p_hot1, 0u);
+        CHECK(hot1 && hot1->initialize());
+        dg::Resource::Placement p_hot2{};
+        p_hot2.placed_heap = upload_heap;
+        p_hot2.heap_offset = 12ull << 20;
+        auto hot2 = com::create_object<dg::Resource>(
+            com::implements(dg::kID3D12Resource), device, make_tex_desc(kW2M, kH2M, kFmtRgba8, 0u), p_hot2, 0u);
+        CHECK(hot2 && hot2->initialize());
+
+        const size_t evict_mark = stream.size();
+        {
+            CommandEncoder hot_enc;
+            for (uint32_t id : {hot1->id(), hot2->id()}) {
+                GpuClearTexturePayload clr{};
+                clr.texture_id = id;
+                hot_enc.emit_packet(kGpuOpcodeClearTexture, &clr, sizeof(clr));
+            }
+            device->submit(hot_enc);
+        }
+
+        // Scan packets emitted during the hot burst + immediate lossless reclamation.
+        std::vector<uint32_t> destroyed_ids;
+        for (size_t off = evict_mark; off + sizeof(GpuPacketHeader) <= stream.size();) {
+            GpuPacketHeader hdr{};
+            std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+            const size_t next = off + sizeof(GpuPacketHeader) + hdr.payload_bytes;
+            if (next > stream.size()) {
+                break;
+            }
+            if (static_cast<GpuOpcode>(hdr.opcode) == GpuOpcode::DestroyResource &&
+                hdr.payload_bytes >= sizeof(GpuDestroyResourcePayload)) {
+                GpuDestroyResourcePayload p{};
+                std::memcpy(&p, stream.data() + off + sizeof(GpuPacketHeader), sizeof(p));
+                destroyed_ids.push_back(p.id);
+            }
+            off = next;
+        }
+
+        // All 3 cold evictable guest-VA placed/committed textures must be evicted to pending!
+        for (uint32_t id : {cold_placed->id(), cold_addr->id(), cold_committed->id()}) {
+            CHECK(std::find(destroyed_ids.begin(), destroyed_ids.end(), id) != destroyed_ids.end());
+            CHECK(device->gpu_object_pending(id));
+            bridge::TextureInfo info{};
+            CHECK(device->state_bridge().texture_info(id, &info));
+            CHECK(!device->state_bridge().retired(id));
+        }
+        // None of the protected / non-evictable / hot textures may be evicted!
+        for (uint32_t id : {rt_tex->id(), depth_tex->id(), uav_tex->id(), copy_dst_tex->id(), small_tex->id(),
+                            default_tex->id(), recorded_tex->id(), hot1->id(), hot2->id()}) {
+            CHECK(std::find(destroyed_ids.begin(), destroyed_ids.end(), id) == destroyed_ids.end());
+            CHECK(!device->gpu_object_pending(id));
+        }
+        TextureBudgetStats st = budget.stats();
+        CHECK(st.used_bytes == expected_initial - 3u * k2M + 2u * k2M);  // 11 MiB + 64 KiB <= 16 MiB
+        CHECK(st.used_bytes <= kBudget);
+        CHECK(st.pending_bytes == 3u * k2M);
+        CHECK(st.pending_textures == 3u);
+        CHECK(st.lru_evictions == 3u);
+        CHECK(st.lru_bytes_reclaimed == 3u * k2M);
+        CHECK(budget.current_cap() == 0u);
+        CHECK(st.cap_changes == 0u);
+
+        // Transparent full-res re-materialization of cold_placed:
+        // sync_bound_texture_memory MUST re-upload even though guest memory bytes did not change,
+        // and submit() MUST emit CreateTexture2(cold_placed) strictly BEFORE WriteTexture(cold_placed)!
+        const size_t remat_mark = stream.size();
+        {
+            CommandEncoder remat_enc;
+            CHECK(device->sync_bound_texture_memory(cold_placed->id(), remat_enc));
+            device->submit(remat_enc);
+        }
+        size_t create_pos = SIZE_MAX;
+        size_t write_pos = SIZE_MAX;
+        GpuCreateTexture2Payload remat_create{};
+        bool write_payload_matched = false;
+        for (size_t off = remat_mark; off + sizeof(GpuPacketHeader) <= stream.size();) {
+            GpuPacketHeader hdr{};
+            std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+            const size_t next = off + sizeof(GpuPacketHeader) + hdr.payload_bytes;
+            if (next > stream.size()) {
+                break;
+            }
+            const uint8_t* payload = stream.data() + off + sizeof(GpuPacketHeader);
+            if (static_cast<GpuOpcode>(hdr.opcode) == GpuOpcode::CreateTexture2 &&
+                hdr.payload_bytes >= sizeof(GpuCreateTexture2Payload)) {
+                GpuCreateTexture2Payload p{};
+                std::memcpy(&p, payload, sizeof(p));
+                if (p.id == cold_placed->id() && create_pos == SIZE_MAX) {
+                    create_pos = off;
+                    remat_create = p;
+                }
+            } else if (static_cast<GpuOpcode>(hdr.opcode) == GpuOpcode::WriteTexture &&
+                       hdr.payload_bytes >= sizeof(GpuWriteTexturePayload)) {
+                GpuWriteTexturePayload p{};
+                std::memcpy(&p, payload, sizeof(p));
+                if (p.texture_id == cold_placed->id()) {
+                    if (write_pos == SIZE_MAX) {
+                        write_pos = off;
+                    }
+                    const uint8_t* texels = payload + sizeof(GpuWriteTexturePayload);
+                    if (p.data_len > 0 && hdr.payload_bytes >= sizeof(GpuWriteTexturePayload) + p.data_len &&
+                        texels[0] == 0x3Au && texels[p.data_len - 1] == 0x3Au) {
+                        write_payload_matched = true;
+                    }
+                }
+            }
+            off = next;
+        }
+        CHECK(create_pos != SIZE_MAX);
+        CHECK(write_pos != SIZE_MAX);
+        CHECK(create_pos < write_pos);  // CreateTexture2 strictly precedes WriteTexture!
+        CHECK(remat_create.width == kW2M && remat_create.height == kH2M && remat_create.mip_levels == 1u);
+        CHECK(write_payload_matched);
+        CHECK(!device->gpu_object_pending(cold_placed->id()));
+        st = budget.stats();
+        CHECK(st.used_bytes == expected_initial - 2u * k2M + 2u * k2M);  // +2 MiB restored
+        CHECK(st.pending_bytes == 2u * k2M);
+        CHECK(st.pending_textures == 2u);
+        CHECK(budget.current_cap() == 0u);
+
+        // Second eviction via ensure_address_texture() (queued into next_submission_ with
+        // pending_evict_destroy = true), followed immediately by re-bind + submit():
+        // verifies exact wire order DestroyResource(id) < CreateTexture2(id) < WriteTexture(id)!
+        for (int f = 0; f < 3; ++f) {
+            device->present();
+            device->on_frame_presented();
+        }
+        const uint64_t f_now = device->present_epoch();
+        {
+            CommandEncoder frame_flush;
+            device->state_bridge().advance_present_frame(device->presents(), frame_flush);
+            if (frame_flush.size() != 0) {
+                device->submit(frame_flush);
+            }
+        }
+        budget.touch_texture(hot1->id(), f_now);
+        budget.touch_texture(hot2->id(), f_now);
+        // Mark hot1 and hot2 as used in the current frame so Pass 3 Critical reclamation keeps them
+        // resident while evicting cold_placed (which is cold and not in-frame).
+        device->state_bridge().note_resource_used(hot1->id());
+        device->state_bridge().note_resource_used(hot2->id());
+        const uint32_t trigger_addr_id = device->ensure_address_texture(
+            dg::Device::kFakeGpuVaBase + 0x50000000ull, kFmtRgba8, kW2M, kH2M, 1u, 1u, 0u,
+            GpuTextureDimension::Dim2D, false, /*defer_if_enabled=*/false);
+        CHECK(trigger_addr_id != 0u);
+        CHECK(device->gpu_object_pending(cold_placed->id()));
+        CHECK(!device->gpu_object_pending(hot1->id()));
+        CHECK(!device->gpu_object_pending(hot2->id()));
+
+        const size_t remat2_mark = stream.size();
+        {
+            CommandEncoder remat2_enc;
+            CHECK(device->sync_bound_texture_memory(cold_placed->id(), remat2_enc));
+            device->submit(remat2_enc);
+        }
+        size_t destroy2_pos = SIZE_MAX;
+        size_t create2_pos = SIZE_MAX;
+        size_t write2_pos = SIZE_MAX;
+        bool write2_matched = false;
+        for (size_t off = remat2_mark; off + sizeof(GpuPacketHeader) <= stream.size();) {
+            GpuPacketHeader hdr{};
+            std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+            const size_t next = off + sizeof(GpuPacketHeader) + hdr.payload_bytes;
+            if (next > stream.size()) {
+                break;
+            }
+            const uint8_t* payload = stream.data() + off + sizeof(GpuPacketHeader);
+            if (static_cast<GpuOpcode>(hdr.opcode) == GpuOpcode::DestroyResource &&
+                hdr.payload_bytes >= sizeof(GpuDestroyResourcePayload)) {
+                GpuDestroyResourcePayload p{};
+                std::memcpy(&p, payload, sizeof(p));
+                if (p.id == cold_placed->id() && destroy2_pos == SIZE_MAX) {
+                    destroy2_pos = off;
+                }
+            } else if (static_cast<GpuOpcode>(hdr.opcode) == GpuOpcode::CreateTexture2 &&
+                       hdr.payload_bytes >= sizeof(GpuCreateTexture2Payload)) {
+                GpuCreateTexture2Payload p{};
+                std::memcpy(&p, payload, sizeof(p));
+                if (p.id == cold_placed->id() && create2_pos == SIZE_MAX) {
+                    create2_pos = off;
+                }
+            } else if (static_cast<GpuOpcode>(hdr.opcode) == GpuOpcode::WriteTexture &&
+                       hdr.payload_bytes >= sizeof(GpuWriteTexturePayload)) {
+                GpuWriteTexturePayload p{};
+                std::memcpy(&p, payload, sizeof(p));
+                if (p.texture_id == cold_placed->id()) {
+                    if (write2_pos == SIZE_MAX) {
+                        write2_pos = off;
+                    }
+                    const uint8_t* texels = payload + sizeof(GpuWriteTexturePayload);
+                    if (p.data_len > 0 && hdr.payload_bytes >= sizeof(GpuWriteTexturePayload) + p.data_len &&
+                        texels[0] == 0x3Au && texels[p.data_len - 1] == 0x3Au) {
+                        write2_matched = true;
+                    }
+                }
+            }
+            off = next;
+        }
+        CHECK(destroy2_pos != SIZE_MAX);
+        CHECK(create2_pos != SIZE_MAX);
+        CHECK(write2_pos != SIZE_MAX);
+        CHECK(destroy2_pos < create2_pos && create2_pos < write2_pos);
+        CHECK(write2_matched);
+        CHECK(!device->gpu_object_pending(cold_placed->id()));
+
+        // Destroying a still-evicted placed/committed texture (cold_committed) drops pending_bytes
+        // cleanly without emitting a duplicate DestroyResource or altering host used_bytes.
+        const uint32_t committed_id = cold_committed->id();
+        const uint64_t used_before_release = budget.stats().used_bytes;
+        const size_t release_mark = stream.size();
+        cold_committed.reset();
+        bool duplicate_destroy = false;
+        for (size_t off = release_mark; off + sizeof(GpuPacketHeader) <= stream.size();) {
+            GpuPacketHeader hdr{};
+            std::memcpy(&hdr, stream.data() + off, sizeof(hdr));
+            const size_t next = off + sizeof(GpuPacketHeader) + hdr.payload_bytes;
+            if (next > stream.size()) {
+                break;
+            }
+            if (static_cast<GpuOpcode>(hdr.opcode) == GpuOpcode::DestroyResource &&
+                hdr.payload_bytes >= sizeof(GpuDestroyResourcePayload)) {
+                GpuDestroyResourcePayload p{};
+                std::memcpy(&p, stream.data() + off + sizeof(GpuPacketHeader), sizeof(p));
+                if (p.id == committed_id) {
+                    duplicate_destroy = true;
+                }
+            }
+            off = next;
+        }
+        CHECK(!duplicate_destroy);
+        CHECK(!device->gpu_object_pending(committed_id));
+        st = budget.stats();
+        CHECK(st.used_bytes == used_before_release);
+        CHECK(st.pending_bytes == k2M);
+        CHECK(st.pending_textures == 1u);
+
+        arena.release(caller_va);
+    }
+
+    // After all resources and device are destroyed, zero budget drift or leaked pending bytes.
+    const TextureBudgetStats final_st = budget.stats();
+    CHECK(final_st.used_bytes == 0u);
+    CHECK(final_st.pending_bytes == 0u);
+    CHECK(final_st.pending_textures == 0u);
+    CHECK(final_st.lru_tracked_textures == 0u);
+    CHECK(final_st.lru_tracked_bytes == 0u);
+
+    budget.reset();
+    small_texture_pool().reset();
+    large_texture_pool().reset();
+    com::set_guest_memory(nullptr);
+}
 }  // namespace
 
 int main() {
@@ -885,6 +1419,8 @@ int main() {
     test_non_resident_evictable_textures_skipped_by_lru();
     test_min_age_zero_same_frame_fallback_respects_protections();
     test_large_max_candidates_reclaims_small_texture_tail();
+    test_note_lru_evicted_to_pending_accounting();
+    test_device_evicts_and_rematerializes_cold_placed_and_committed_textures();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

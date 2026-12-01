@@ -580,6 +580,14 @@ struct TrackedTexture {
     GpuCreateTexture2Payload create{};
     uint32_t host_floor = 0;
     uint64_t host_saved_bytes = 0;
+    // Lossless LRU eviction of guest-VA-backed read-only CreatePlacedResource / CreateCommittedResource
+    // textures (#2419, #663): when `evictable_placed` is true, `create` holds the full-res
+    // CreateTexture2 payload so the host texture can be destroyed under VRAM pressure (`host_evicted`
+    // set true, re-parked into deferred_creates_) and transparently re-materialized + re-uploaded at
+    // 100% full resolution from guest virtual memory (`gpu_va`) on the next bind. Kept distinct from
+    // `has_create` so cap_floor reallocation eligibility (2D BC mip chains) stays untouched.
+    bool evictable_placed = false;
+    bool host_evicted = false;
     // Submissions on their way to the executor that carry packets for this host-reallocatable texture
     // (has_create): two queues submit in either order, so the allocation is re-created only while none
     // holds writes for the current one, and `recreate_submission` (in flight with a re-create) keeps
@@ -1233,6 +1241,9 @@ public:
     void query_deferred_creates(std::span<const uint32_t> ids, uint8_t* pending_out) const;
     // True while `id`'s create packet is held.
     bool gpu_object_pending(uint32_t id) const;
+    // Serializes teardown of an evictable placed/committed texture in Resource::~Resource() against
+    // concurrent VRAM-budget LRU eviction in reclaim_texture_budget_locked() (address_textures_mutex_).
+    std::unique_lock<std::mutex> lock_texture_eviction() { return std::unique_lock<std::mutex>(address_textures_mutex_); }
     // The census of the live host textures' storage part (gpu/storage_texture_census.h): textures
     // whose create packet is still held are left out (they have no host memory yet).
     gpu::StorageTextureCensus storage_texture_census() const;
@@ -1294,7 +1305,17 @@ private:
     // When `materialized_ids` is non-null, appends each deferred create id materialized by this call.
     void emit_locked(const uint8_t* bytes, size_t n, MaterializedIds* materialized_ids = nullptr);
     void write_sink_locked(const uint8_t* bytes, size_t n);
-    std::unordered_map<uint32_t, std::vector<uint8_t>> deferred_creates_;         // under submit_mutex_
+    struct DeferredCreate {
+        std::vector<uint8_t> packet;
+        // True when `id` had a live host object whose eviction DestroyResource(id) is queued ahead
+        // of this re-parked create: emit_locked() passes that DestroyResource(id) through to the
+        // sink (clearing this flag) instead of cancelling the re-parked CreateTexture2(id).
+        bool pending_evict_destroy = false;
+        // True when this deferred create was re-parked by LRU eviction (never counted as
+        // gpu_objects_never_created_ if the guest releases the resource while evicted).
+        bool from_eviction = false;
+    };
+    std::unordered_map<uint32_t, DeferredCreate> deferred_creates_;               // under submit_mutex_
     std::unordered_map<uint32_t, std::vector<uint8_t>> deferred_device_objects_;  // under submit_mutex_
     uint64_t gpu_objects_created_on_use_ = 0;                              // under submit_mutex_
     uint64_t gpu_objects_never_created_ = 0;                               // under submit_mutex_
@@ -1657,11 +1678,23 @@ private:
     std::unordered_set<uint64_t> evicted_address_keys_;
     static constexpr size_t kMaxEvictedAddressKeys = 1u << 16;
     void note_address_texture_evicted(const AddressTextureKey& key);  // under address_textures_mutex_
+    struct EvictedTextureCreate {
+        uint32_t id = 0;
+        GpuCreateTexture2Payload create{};
+    };
     // Lossless VRAM-budget LRU reclamation (with address_textures_mutex_ held; submit_mutex_ NOT held):
     // trims parked large_texture_pool bytes when over limit and evicts cold non-in-frame, non-recorded,
-    // non-protected address textures into `drop`. `sorted_protected_ids` must be sorted ascending.
+    // non-protected address textures and read-only guest-VA placed/committed textures into `drop`
+    // (appending evicted placed/committed textures to `evicted_placed` for re-parking into
+    // deferred_creates_). `sorted_protected_ids` must be sorted ascending.
     void reclaim_texture_budget_locked(uint64_t incoming_bytes, uint64_t cur_frame, CommandEncoder& drop,
+                                       std::vector<EvictedTextureCreate>& evicted_placed,
                                        std::span<const uint32_t> sorted_protected_ids = {});
+    // Atomically queues `drop` into next_submission_ and re-parks `evicted_placed` in deferred_creates_
+    // (with pending_evict_destroy = true) under submit_mutex_ -> next_submission_mutex_, without
+    // calling sink_. Caller holds address_textures_mutex_ (and does NOT hold submit_mutex_).
+    void commit_evicted_textures_locked(const CommandEncoder& drop,
+                                        std::span<const EvictedTextureCreate> evicted_placed);
     // Called after submit_mutex_ is released when deferred creates were materialized in a batch:
     // fast-path lock-free no-op when bytes_to_reclaim(0) == 0; otherwise acquires
     // address_textures_mutex_ (preserving lock order address_textures_mutex_ -> submit_mutex_) to

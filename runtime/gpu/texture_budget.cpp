@@ -672,6 +672,29 @@ void TextureBudget::note_lru_evicted(uint32_t resource_id, uint64_t bytes_reclai
     update_hysteresis_after_free_locked();
 }
 
+bool TextureBudget::note_lru_evicted_to_pending(uint32_t resource_id, uint64_t bytes_reclaimed) {
+    if (resource_id == 0 || lru_live_atomic_.load(std::memory_order_relaxed) == 0) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(lru_mutex_);
+    const uint32_t idx = lru_find_locked(resource_id);
+    if (idx == kInvalidLru) {
+        return false;
+    }
+    LruEntry& e = lru_nodes_[idx];
+    if (!e.resident) {
+        return false;
+    }
+    const uint64_t reclaimed = bytes_reclaimed != 0 ? bytes_reclaimed : e.bytes;
+    e.resident = false;
+    pending_.fetch_add(e.bytes, std::memory_order_relaxed);
+    ++lru_pending_count_;
+    ++lru_evictions_;
+    lru_bytes_reclaimed_ += reclaimed;
+    update_hysteresis_after_free_locked();
+    return true;
+}
+
 TextureBudgetStats TextureBudget::stats() const noexcept {
     TextureBudgetStats s;
     s.budget_bytes = budget_.load(std::memory_order_relaxed);

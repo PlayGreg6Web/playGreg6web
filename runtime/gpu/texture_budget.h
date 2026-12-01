@@ -193,6 +193,13 @@ public:
     // and refreshes the hysteresis latch. If `bytes_reclaimed == 0`, uses the entry's tracked bytes.
     void note_lru_evicted(uint32_t resource_id, uint64_t bytes_reclaimed = 0);
 
+    // Transitions a resident tracked texture back to pending/non-resident (its host texture was
+    // destroyed under VRAM pressure while its guest resource stays alive and re-materializable).
+    // Moves its tracked bytes into pending_ (dropping host_used() without double-subtracting used_),
+    // increments lru_evictions_ and lru_bytes_reclaimed_, and refreshes the hysteresis latch.
+    // Returns false if `resource_id` is not registered or is already non-resident.
+    bool note_lru_evicted_to_pending(uint32_t resource_id, uint64_t bytes_reclaimed = 0);
+
     TextureBudgetStats stats() const noexcept;
 
 private:
