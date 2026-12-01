@@ -55,6 +55,7 @@
 #include <shared_mutex>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -359,6 +360,7 @@ struct ViewDescriptor {
     float min_lod_clamp = 0.0f;
 };
 static_assert(sizeof(ViewDescriptor) == 64, "ViewDescriptor must stay 64 bytes");
+static_assert(std::is_trivially_copyable_v<ViewDescriptor>, "ViewDescriptor must be trivially copyable");
 
 // D3D12_SAMPLER_DESC (+ D3D12_SAMPLER_FLAGS for desc2 / root signature 1.2).
 struct SamplerDesc {
@@ -382,6 +384,7 @@ struct SamplerDescriptor {
     SamplerDesc desc{};
 };
 static_assert(sizeof(SamplerDescriptor) == 64, "SamplerDescriptor must stay 64 bytes");
+static_assert(std::is_trivially_copyable_v<SamplerDescriptor>, "SamplerDescriptor must be trivially copyable");
 
 // ---------------------------------------------------------------------------
 // Descriptor heaps
@@ -406,6 +409,14 @@ inline constexpr uint32_t kMaxDescriptorsPerHeap = 1u << 24;  // keeps byte offs
 inline constexpr uint32_t kMaxDescriptorHeaps = 1u << 16;
 // Slots per generation block (range_changed_since cost is O(count / kGenerationBlockSize)).
 inline constexpr uint32_t kGenerationBlockSize = 64;
+// Slots per sparse descriptor mirror page (power-of-two multiple of kGenerationBlockSize).
+inline constexpr uint32_t kDescriptorPageShift = 8;
+inline constexpr uint32_t kDescriptorPageSize = 1u << kDescriptorPageShift;
+inline constexpr uint32_t kDescriptorPageMask = kDescriptorPageSize - 1u;
+static_assert((kDescriptorPageSize & kDescriptorPageMask) == 0, "kDescriptorPageSize must be a power of two");
+static_assert(
+    kDescriptorPageSize % kGenerationBlockSize == 0,
+    "kDescriptorPageSize must be a multiple of kGenerationBlockSize");
 
 struct DescriptorHeapDesc {
     DescriptorHeapType type = DescriptorHeapType::CbvSrvUav;
@@ -420,8 +431,10 @@ struct DescriptorHeapDesc {
 class DescriptorHeap {
 public:
     ~DescriptorHeap();
-    // Host bytes of the CPU mirror (descriptor records + slot / block generations).
+    // Host bytes of the CPU mirror (page-table directory + allocated sparse descriptor/generation pages).
     uint64_t mirror_bytes() const noexcept;
+    uint32_t page_count() const noexcept { return page_count_; }
+    uint32_t allocated_page_count() const noexcept { return allocated_pages_.load(std::memory_order_relaxed); }
     DescriptorHeapType type() const noexcept { return desc_.type; }
     uint32_t capacity() const noexcept { return desc_.num_descriptors; }
     bool shader_visible() const noexcept {
@@ -448,7 +461,8 @@ public:
     uint64_t generation() const noexcept { return generation_.load(std::memory_order_acquire); }
     uint64_t slot_generation(uint32_t index) const noexcept;
     // True if any slot in [first, first + count) was changed after generation `since`.
-    // O(1) when nothing in the heap changed, otherwise O(count / kGenerationBlockSize + 2 * kGenerationBlockSize).
+    // O(1) when nothing in the heap changed, otherwise skips unallocated pages and
+    // checks at most O(count / kGenerationBlockSize + 2 * kGenerationBlockSize).
     bool range_changed_since(uint32_t first, uint32_t count, uint64_t since) const noexcept;
 
     // Index-based writes (callers validate the index). Return true if content changed.
@@ -457,19 +471,39 @@ public:
 
 private:
     friend class DescriptorHeapRegistry;
+    static constexpr uint32_t kBlocksPerPage = kDescriptorPageSize / kGenerationBlockSize;
+
+    template <typename Descriptor>
+    struct Page {
+        Descriptor slots[kDescriptorPageSize]{};
+        std::atomic<uint64_t> slot_generations[kDescriptorPageSize]{};
+        std::atomic<uint64_t> block_generations[kBlocksPerPage]{};
+
+        Page() noexcept {
+            for (uint32_t i = 0; i < kDescriptorPageSize; ++i) {
+                slot_generations[i].store(0, std::memory_order_relaxed);
+            }
+            for (uint32_t b = 0; b < kBlocksPerPage; ++b) {
+                block_generations[b].store(0, std::memory_order_relaxed);
+            }
+        }
+    };
+    using ViewPage = Page<ViewDescriptor>;
+    using SamplerPage = Page<SamplerDescriptor>;
+
     DescriptorHeap(const DescriptorHeapDesc& desc, uint32_t serial);
-    void stamp(uint32_t index) noexcept;
-    void stamp_block(uint32_t block_index, uint64_t gen) noexcept;
     bool copy_range_from(uint32_t dst_index, const DescriptorHeap& src, uint32_t src_index, uint32_t count) noexcept;
+    void read_views_batch(uint32_t src_index, ViewDescriptor* out, uint32_t count) const noexcept;
+    void read_samplers_batch(uint32_t src_index, SamplerDescriptor* out, uint32_t count) const noexcept;
     bool write_views_batch(uint32_t dst_index, const ViewDescriptor* records, uint32_t count) noexcept;
     bool write_samplers_batch(uint32_t dst_index, const SamplerDescriptor* records, uint32_t count) noexcept;
 
     DescriptorHeapDesc desc_{};
     uint32_t serial_ = 0;
-    std::vector<ViewDescriptor> views_;
-    std::vector<SamplerDescriptor> samplers_;
-    std::unique_ptr<std::atomic<uint64_t>[]> slot_generations_;
-    std::unique_ptr<std::atomic<uint64_t>[]> block_generations_;
+    uint32_t page_count_ = 0;
+    std::unique_ptr<std::atomic<ViewPage*>[]> view_pages_;
+    std::unique_ptr<std::atomic<SamplerPage*>[]> sampler_pages_;
+    std::atomic<uint32_t> allocated_pages_{0};
     std::atomic<uint64_t> generation_{0};
 };
 

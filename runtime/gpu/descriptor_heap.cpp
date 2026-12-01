@@ -6,6 +6,7 @@
 #include <cstring>
 #include <atomic>
 #include <limits>
+#include <new>
 
 #include "os/host_memory.h"
 
@@ -108,35 +109,326 @@ const char* status_name(Status status) noexcept {
 // DescriptorHeap
 // ===========================================================================
 
-DescriptorHeap::DescriptorHeap(const DescriptorHeapDesc& desc, uint32_t serial)
-    : desc_(desc), serial_(serial) {
-    const uint32_t n = desc.num_descriptors;
-    if (is_sampler_heap(desc.type)) {
-        samplers_.resize(n);
+namespace {
+
+const ViewDescriptor kEmptyView{};
+const SamplerDescriptor kEmptySampler{};
+
+void stamp_block_atomic(std::atomic<uint64_t>& block, uint64_t gen) noexcept {
+    uint64_t current = block.load(std::memory_order_relaxed);
+    while (current < gen &&
+           !block.compare_exchange_weak(current, gen, std::memory_order_release, std::memory_order_relaxed)) {
+    }
+}
+
+template <typename PageT>
+PageT* ensure_page(std::atomic<PageT*>& slot, std::atomic<uint32_t>& allocated_pages) noexcept {
+    PageT* page = slot.load(std::memory_order_acquire);
+    if (page != nullptr) {
+        return page;
+    }
+    std::unique_ptr<PageT> candidate(new (std::nothrow) PageT());
+    if (!candidate) {
+        return nullptr;
+    }
+    PageT* expected = nullptr;
+    if (slot.compare_exchange_strong(
+            expected, candidate.get(), std::memory_order_acq_rel, std::memory_order_acquire)) {
+        PageT* published = candidate.release();
+        allocated_pages.fetch_add(1, std::memory_order_relaxed);
+        os::host_memory_add_owner_bytes(os::HostOwner::kDescriptorMirrors, static_cast<int64_t>(sizeof(PageT)));
+        return published;
+    }
+    return expected;
+}
+
+template <typename Descriptor, typename PageT>
+void read_batch_pages(
+    const std::atomic<PageT*>* src_pages,
+    uint32_t src_index,
+    Descriptor* out,
+    uint32_t count,
+    const Descriptor& empty_record) noexcept {
+    uint32_t offset = 0;
+    while (offset < count) {
+        const uint32_t si = src_index + offset;
+        const uint32_t sp = si >> kDescriptorPageShift;
+        const uint32_t soff = si & kDescriptorPageMask;
+        const uint32_t chunk = std::min(count - offset, kDescriptorPageSize - soff);
+        const PageT* spage = src_pages[sp].load(std::memory_order_acquire);
+        if (spage == nullptr) {
+            std::fill_n(out + offset, chunk, empty_record);
+        } else {
+            std::memcpy(out + offset, &spage->slots[soff], static_cast<size_t>(chunk) * sizeof(Descriptor));
+        }
+        offset += chunk;
+    }
+}
+
+template <typename Descriptor, typename PageT>
+bool copy_range_pages(
+    std::atomic<PageT*>* dst_pages,
+    const std::atomic<PageT*>* src_pages,
+    uint32_t dst_index,
+    uint32_t src_index,
+    uint32_t count,
+    bool backward,
+    const Descriptor& empty_record,
+    std::atomic<uint32_t>& dst_allocated_pages,
+    std::atomic<uint64_t>& dst_generation) noexcept {
+    uint64_t gen = 0;
+    PageT* last_page = nullptr;
+    uint32_t last_block_in_page = 0xffffffffu;
+    auto flush_block = [&]() noexcept {
+        if (last_page != nullptr) {
+            stamp_block_atomic(last_page->block_generations[last_block_in_page], gen);
+            last_page = nullptr;
+            last_block_in_page = 0xffffffffu;
+        }
+    };
+    auto mark_changed = [&](PageT* page, uint32_t slot_in_page) noexcept {
+        if (gen == 0) {
+            gen = dst_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+        }
+        page->slot_generations[slot_in_page].store(gen, std::memory_order_release);
+        const uint32_t b = slot_in_page / kGenerationBlockSize;
+        if (page != last_page || b != last_block_in_page) {
+            flush_block();
+            last_page = page;
+            last_block_in_page = b;
+        }
+    };
+
+    if (backward) {
+        uint32_t remaining = count;
+        while (remaining > 0) {
+            const uint32_t di_last = dst_index + remaining - 1u;
+            const uint32_t si_last = src_index + remaining - 1u;
+            const uint32_t dp = di_last >> kDescriptorPageShift;
+            const uint32_t doff_last = di_last & kDescriptorPageMask;
+            const uint32_t sp = si_last >> kDescriptorPageShift;
+            const uint32_t soff_last = si_last & kDescriptorPageMask;
+            const uint32_t chunk = std::min({remaining, doff_last + 1u, soff_last + 1u});
+            const PageT* spage = src_pages[sp].load(std::memory_order_acquire);
+            PageT* dpage = dst_pages[dp].load(std::memory_order_acquire);
+            if (spage == nullptr && dpage == nullptr) {
+                remaining -= chunk;
+                continue;
+            }
+            if (spage == nullptr) {
+                for (uint32_t k = 0; k < chunk; ++k) {
+                    const uint32_t dslot = doff_last - k;
+                    if (std::memcmp(&dpage->slots[dslot], &empty_record, sizeof(Descriptor)) != 0) {
+                        dpage->slots[dslot] = empty_record;
+                        mark_changed(dpage, dslot);
+                    }
+                }
+            } else if (dpage == nullptr) {
+                for (uint32_t k = 0; k < chunk; ++k) {
+                    const Descriptor& srec = spage->slots[soff_last - k];
+                    if (dpage == nullptr) {
+                        if (std::memcmp(&srec, &empty_record, sizeof(Descriptor)) == 0) {
+                            continue;
+                        }
+                        dpage = ensure_page(dst_pages[dp], dst_allocated_pages);
+                        if (dpage == nullptr) {
+                            flush_block();
+                            return gen != 0;
+                        }
+                    }
+                    const uint32_t dslot = doff_last - k;
+                    if (std::memcmp(&dpage->slots[dslot], &srec, sizeof(Descriptor)) != 0) {
+                        dpage->slots[dslot] = srec;
+                        mark_changed(dpage, dslot);
+                    }
+                }
+            } else {
+                for (uint32_t k = 0; k < chunk; ++k) {
+                    const uint32_t dslot = doff_last - k;
+                    const Descriptor& srec = spage->slots[soff_last - k];
+                    if (std::memcmp(&dpage->slots[dslot], &srec, sizeof(Descriptor)) != 0) {
+                        dpage->slots[dslot] = srec;
+                        mark_changed(dpage, dslot);
+                    }
+                }
+            }
+            remaining -= chunk;
+        }
     } else {
-        views_.resize(n);
+        uint32_t offset = 0;
+        while (offset < count) {
+            const uint32_t di = dst_index + offset;
+            const uint32_t si = src_index + offset;
+            const uint32_t dp = di >> kDescriptorPageShift;
+            const uint32_t doff = di & kDescriptorPageMask;
+            const uint32_t sp = si >> kDescriptorPageShift;
+            const uint32_t soff = si & kDescriptorPageMask;
+            const uint32_t chunk = std::min({count - offset, kDescriptorPageSize - doff, kDescriptorPageSize - soff});
+            const PageT* spage = src_pages[sp].load(std::memory_order_acquire);
+            PageT* dpage = dst_pages[dp].load(std::memory_order_acquire);
+            if (spage == nullptr && dpage == nullptr) {
+                offset += chunk;
+                continue;
+            }
+            if (spage == nullptr) {
+                for (uint32_t k = 0; k < chunk; ++k) {
+                    const uint32_t dslot = doff + k;
+                    if (std::memcmp(&dpage->slots[dslot], &empty_record, sizeof(Descriptor)) != 0) {
+                        dpage->slots[dslot] = empty_record;
+                        mark_changed(dpage, dslot);
+                    }
+                }
+            } else if (dpage == nullptr) {
+                for (uint32_t k = 0; k < chunk; ++k) {
+                    const Descriptor& srec = spage->slots[soff + k];
+                    if (dpage == nullptr) {
+                        if (std::memcmp(&srec, &empty_record, sizeof(Descriptor)) == 0) {
+                            continue;
+                        }
+                        dpage = ensure_page(dst_pages[dp], dst_allocated_pages);
+                        if (dpage == nullptr) {
+                            flush_block();
+                            return gen != 0;
+                        }
+                    }
+                    const uint32_t dslot = doff + k;
+                    if (std::memcmp(&dpage->slots[dslot], &srec, sizeof(Descriptor)) != 0) {
+                        dpage->slots[dslot] = srec;
+                        mark_changed(dpage, dslot);
+                    }
+                }
+            } else {
+                for (uint32_t k = 0; k < chunk; ++k) {
+                    const uint32_t dslot = doff + k;
+                    const Descriptor& srec = spage->slots[soff + k];
+                    if (std::memcmp(&dpage->slots[dslot], &srec, sizeof(Descriptor)) != 0) {
+                        dpage->slots[dslot] = srec;
+                        mark_changed(dpage, dslot);
+                    }
+                }
+            }
+            offset += chunk;
+        }
     }
-    slot_generations_ = std::make_unique<std::atomic<uint64_t>[]>(n);
-    for (uint32_t i = 0; i < n; ++i) {
-        slot_generations_[i].store(0, std::memory_order_relaxed);
+
+    if (last_page != nullptr) {
+        flush_block();
+        return true;
     }
-    const uint32_t blocks = (n + kGenerationBlockSize - 1) / kGenerationBlockSize;
-    block_generations_ = std::make_unique<std::atomic<uint64_t>[]>(blocks);
-    for (uint32_t b = 0; b < blocks; ++b) {
-        block_generations_[b].store(0, std::memory_order_relaxed);
+    return false;
+}
+
+template <typename Descriptor, typename PageT>
+bool write_batch_pages(
+    std::atomic<PageT*>* dst_pages,
+    uint32_t dst_index,
+    const Descriptor* records,
+    uint32_t count,
+    const Descriptor& empty_record,
+    std::atomic<uint32_t>& dst_allocated_pages,
+    std::atomic<uint64_t>& dst_generation) noexcept {
+    if (count == 0 || records == nullptr) {
+        return false;
+    }
+    uint64_t gen = 0;
+    PageT* last_page = nullptr;
+    uint32_t last_block_in_page = 0xffffffffu;
+    auto flush_block = [&]() noexcept {
+        if (last_page != nullptr) {
+            stamp_block_atomic(last_page->block_generations[last_block_in_page], gen);
+            last_page = nullptr;
+            last_block_in_page = 0xffffffffu;
+        }
+    };
+    auto mark_changed = [&](PageT* page, uint32_t slot_in_page) noexcept {
+        if (gen == 0) {
+            gen = dst_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+        }
+        page->slot_generations[slot_in_page].store(gen, std::memory_order_release);
+        const uint32_t b = slot_in_page / kGenerationBlockSize;
+        if (page != last_page || b != last_block_in_page) {
+            flush_block();
+            last_page = page;
+            last_block_in_page = b;
+        }
+    };
+
+    uint32_t offset = 0;
+    while (offset < count) {
+        const uint32_t di = dst_index + offset;
+        const uint32_t dp = di >> kDescriptorPageShift;
+        const uint32_t doff = di & kDescriptorPageMask;
+        const uint32_t chunk = std::min(count - offset, kDescriptorPageSize - doff);
+        PageT* dpage = dst_pages[dp].load(std::memory_order_acquire);
+        for (uint32_t k = 0; k < chunk; ++k) {
+            const Descriptor& rec = records[offset + k];
+            const uint32_t dslot = doff + k;
+            if (dpage == nullptr) {
+                if (std::memcmp(&rec, &empty_record, sizeof(Descriptor)) == 0) {
+                    continue;
+                }
+                dpage = ensure_page(dst_pages[dp], dst_allocated_pages);
+                if (dpage == nullptr) {
+                    flush_block();
+                    return gen != 0;
+                }
+            }
+            if (std::memcmp(&dpage->slots[dslot], &rec, sizeof(Descriptor)) != 0) {
+                dpage->slots[dslot] = rec;
+                mark_changed(dpage, dslot);
+            }
+        }
+        offset += chunk;
+    }
+    if (last_page != nullptr) {
+        flush_block();
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+DescriptorHeap::DescriptorHeap(const DescriptorHeapDesc& desc, uint32_t serial)
+    : desc_(desc),
+      serial_(serial),
+      page_count_((desc.num_descriptors + kDescriptorPageSize - 1u) >> kDescriptorPageShift) {
+    if (is_sampler_heap(desc.type)) {
+        sampler_pages_ = std::make_unique<std::atomic<SamplerPage*>[]>(page_count_);
+        for (uint32_t p = 0; p < page_count_; ++p) {
+            sampler_pages_[p].store(nullptr, std::memory_order_relaxed);
+        }
+    } else {
+        view_pages_ = std::make_unique<std::atomic<ViewPage*>[]>(page_count_);
+        for (uint32_t p = 0; p < page_count_; ++p) {
+            view_pages_[p].store(nullptr, std::memory_order_relaxed);
+        }
     }
     os::host_memory_add_owner_bytes(os::HostOwner::kDescriptorMirrors, static_cast<int64_t>(mirror_bytes()));
 }
 
 DescriptorHeap::~DescriptorHeap() {
-    os::host_memory_add_owner_bytes(os::HostOwner::kDescriptorMirrors, -static_cast<int64_t>(mirror_bytes()));
+    const uint64_t total_bytes = mirror_bytes();
+    if (sampler_pages_) {
+        for (uint32_t p = 0; p < page_count_; ++p) {
+            delete sampler_pages_[p].load(std::memory_order_relaxed);
+        }
+    }
+    if (view_pages_) {
+        for (uint32_t p = 0; p < page_count_; ++p) {
+            delete view_pages_[p].load(std::memory_order_relaxed);
+        }
+    }
+    os::host_memory_add_owner_bytes(os::HostOwner::kDescriptorMirrors, -static_cast<int64_t>(total_bytes));
 }
 
 uint64_t DescriptorHeap::mirror_bytes() const noexcept {
-    const uint64_t n = desc_.num_descriptors;
-    const uint64_t blocks = (n + kGenerationBlockSize - 1) / kGenerationBlockSize;
-    return views_.capacity() * sizeof(ViewDescriptor) + samplers_.capacity() * sizeof(SamplerDescriptor) +
-           (n + blocks) * sizeof(std::atomic<uint64_t>);
+    const bool samplers = is_sampler_heap(desc_.type);
+    const uint64_t table_entry_bytes =
+        samplers ? sizeof(std::atomic<SamplerPage*>) : sizeof(std::atomic<ViewPage*>);
+    const uint64_t page_bytes = samplers ? sizeof(SamplerPage) : sizeof(ViewPage);
+    return static_cast<uint64_t>(page_count_) * table_entry_bytes +
+           static_cast<uint64_t>(allocated_pages_.load(std::memory_order_relaxed)) * page_bytes;
 }
 
 CpuDescriptorHandle DescriptorHeap::cpu_start() const noexcept {
@@ -175,52 +467,82 @@ GpuDescriptorHandle DescriptorHeap::gpu_handle(uint32_t index) const noexcept {
 }
 
 const ViewDescriptor* DescriptorHeap::view(uint32_t index) const noexcept {
-    return index < views_.size() ? &views_[index] : nullptr;
+    if (is_sampler_heap(desc_.type) || index >= desc_.num_descriptors) {
+        return nullptr;
+    }
+    const ViewPage* page = view_pages_[index >> kDescriptorPageShift].load(std::memory_order_acquire);
+    return page != nullptr ? &page->slots[index & kDescriptorPageMask] : &kEmptyView;
 }
 
 const SamplerDescriptor* DescriptorHeap::sampler(uint32_t index) const noexcept {
-    return index < samplers_.size() ? &samplers_[index] : nullptr;
+    if (!is_sampler_heap(desc_.type) || index >= desc_.num_descriptors) {
+        return nullptr;
+    }
+    const SamplerPage* page = sampler_pages_[index >> kDescriptorPageShift].load(std::memory_order_acquire);
+    return page != nullptr ? &page->slots[index & kDescriptorPageMask] : &kEmptySampler;
 }
 
 uint64_t DescriptorHeap::slot_generation(uint32_t index) const noexcept {
-    return index < capacity() ? slot_generations_[index].load(std::memory_order_acquire) : 0;
-}
-
-void DescriptorHeap::stamp_block(uint32_t block_index, uint64_t gen) noexcept {
-    std::atomic<uint64_t>& block = block_generations_[block_index];
-    uint64_t current = block.load(std::memory_order_relaxed);
-    while (current < gen &&
-           !block.compare_exchange_weak(current, gen, std::memory_order_release, std::memory_order_relaxed)) {
+    if (index >= capacity()) {
+        return 0;
     }
-}
-
-void DescriptorHeap::stamp(uint32_t index) noexcept {
-    const uint64_t gen = generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    slot_generations_[index].store(gen, std::memory_order_release);
-    stamp_block(index / kGenerationBlockSize, gen);
+    const uint32_t page_index = index >> kDescriptorPageShift;
+    const uint32_t slot_in_page = index & kDescriptorPageMask;
+    if (is_sampler_heap(desc_.type)) {
+        const SamplerPage* page = sampler_pages_[page_index].load(std::memory_order_acquire);
+        return page != nullptr ? page->slot_generations[slot_in_page].load(std::memory_order_acquire) : 0;
+    }
+    const ViewPage* page = view_pages_[page_index].load(std::memory_order_acquire);
+    return page != nullptr ? page->slot_generations[slot_in_page].load(std::memory_order_acquire) : 0;
 }
 
 bool DescriptorHeap::write_view(uint32_t index, const ViewDescriptor& record) noexcept {
-    if (index >= views_.size()) {
+    if (is_sampler_heap(desc_.type) || index >= desc_.num_descriptors) {
         return false;
     }
-    if (std::memcmp(&views_[index], &record, sizeof(ViewDescriptor)) == 0) {
+    const uint32_t page_index = index >> kDescriptorPageShift;
+    const uint32_t slot_in_page = index & kDescriptorPageMask;
+    ViewPage* page = view_pages_[page_index].load(std::memory_order_acquire);
+    if (page == nullptr) {
+        if (std::memcmp(&kEmptyView, &record, sizeof(ViewDescriptor)) == 0) {
+            return false;
+        }
+        page = ensure_page(view_pages_[page_index], allocated_pages_);
+        if (page == nullptr) {
+            return false;
+        }
+    } else if (std::memcmp(&page->slots[slot_in_page], &record, sizeof(ViewDescriptor)) == 0) {
         return false;
     }
-    views_[index] = record;
-    stamp(index);
+    page->slots[slot_in_page] = record;
+    const uint64_t gen = generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    page->slot_generations[slot_in_page].store(gen, std::memory_order_release);
+    stamp_block_atomic(page->block_generations[slot_in_page / kGenerationBlockSize], gen);
     return true;
 }
 
 bool DescriptorHeap::write_sampler(uint32_t index, const SamplerDescriptor& record) noexcept {
-    if (index >= samplers_.size()) {
+    if (!is_sampler_heap(desc_.type) || index >= desc_.num_descriptors) {
         return false;
     }
-    if (std::memcmp(&samplers_[index], &record, sizeof(SamplerDescriptor)) == 0) {
+    const uint32_t page_index = index >> kDescriptorPageShift;
+    const uint32_t slot_in_page = index & kDescriptorPageMask;
+    SamplerPage* page = sampler_pages_[page_index].load(std::memory_order_acquire);
+    if (page == nullptr) {
+        if (std::memcmp(&kEmptySampler, &record, sizeof(SamplerDescriptor)) == 0) {
+            return false;
+        }
+        page = ensure_page(sampler_pages_[page_index], allocated_pages_);
+        if (page == nullptr) {
+            return false;
+        }
+    } else if (std::memcmp(&page->slots[slot_in_page], &record, sizeof(SamplerDescriptor)) == 0) {
         return false;
     }
-    samplers_[index] = record;
-    stamp(index);
+    page->slots[slot_in_page] = record;
+    const uint64_t gen = generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    page->slot_generations[slot_in_page].store(gen, std::memory_order_release);
+    stamp_block_atomic(page->block_generations[slot_in_page / kGenerationBlockSize], gen);
     return true;
 }
 
@@ -233,131 +555,55 @@ bool DescriptorHeap::copy_range_from(
         return false;
     }
     const bool backward = (this == &src && dst_index > src_index);
-    const bool samplers = is_sampler_heap(desc_.type);
-    uint64_t gen = 0;
-    uint32_t last_block = 0xffffffffu;
-    auto mark_changed = [&](uint32_t di) noexcept {
-        if (gen == 0) {
-            gen = generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
-        }
-        slot_generations_[di].store(gen, std::memory_order_release);
-        const uint32_t b = di / kGenerationBlockSize;
-        if (b != last_block) {
-            if (last_block != 0xffffffffu) {
-                stamp_block(last_block, gen);
-            }
-            last_block = b;
-        }
-    };
-    if (samplers) {
-        if (backward) {
-            for (uint32_t i = count; i-- > 0;) {
-                const uint32_t di = dst_index + i;
-                const SamplerDescriptor& srec = src.samplers_[src_index + i];
-                if (std::memcmp(&samplers_[di], &srec, sizeof(SamplerDescriptor)) != 0) {
-                    samplers_[di] = srec;
-                    mark_changed(di);
-                }
-            }
-        } else {
-            for (uint32_t i = 0; i < count; ++i) {
-                const uint32_t di = dst_index + i;
-                const SamplerDescriptor& srec = src.samplers_[src_index + i];
-                if (std::memcmp(&samplers_[di], &srec, sizeof(SamplerDescriptor)) != 0) {
-                    samplers_[di] = srec;
-                    mark_changed(di);
-                }
-            }
-        }
-    } else {
-        if (backward) {
-            for (uint32_t i = count; i-- > 0;) {
-                const uint32_t di = dst_index + i;
-                const ViewDescriptor& vrec = src.views_[src_index + i];
-                if (std::memcmp(&views_[di], &vrec, sizeof(ViewDescriptor)) != 0) {
-                    views_[di] = vrec;
-                    mark_changed(di);
-                }
-            }
-        } else {
-            for (uint32_t i = 0; i < count; ++i) {
-                const uint32_t di = dst_index + i;
-                const ViewDescriptor& vrec = src.views_[src_index + i];
-                if (std::memcmp(&views_[di], &vrec, sizeof(ViewDescriptor)) != 0) {
-                    views_[di] = vrec;
-                    mark_changed(di);
-                }
-            }
-        }
+    if (is_sampler_heap(desc_.type)) {
+        return copy_range_pages(
+            sampler_pages_.get(),
+            src.sampler_pages_.get(),
+            dst_index,
+            src_index,
+            count,
+            backward,
+            kEmptySampler,
+            allocated_pages_,
+            generation_);
     }
-    if (last_block != 0xffffffffu) {
-        stamp_block(last_block, gen);
-        return true;
+    return copy_range_pages(
+        view_pages_.get(),
+        src.view_pages_.get(),
+        dst_index,
+        src_index,
+        count,
+        backward,
+        kEmptyView,
+        allocated_pages_,
+        generation_);
+}
+
+void DescriptorHeap::read_views_batch(uint32_t src_index, ViewDescriptor* out, uint32_t count) const noexcept {
+    if (count == 0 || out == nullptr) {
+        return;
     }
-    return false;
+    read_batch_pages(view_pages_.get(), src_index, out, count, kEmptyView);
+}
+
+void DescriptorHeap::read_samplers_batch(uint32_t src_index, SamplerDescriptor* out, uint32_t count) const noexcept {
+    if (count == 0 || out == nullptr) {
+        return;
+    }
+    read_batch_pages(sampler_pages_.get(), src_index, out, count, kEmptySampler);
 }
 
 bool DescriptorHeap::write_views_batch(uint32_t dst_index, const ViewDescriptor* records, uint32_t count) noexcept {
-    if (count == 0 || records == nullptr) {
-        return false;
-    }
-    uint64_t gen = 0;
-    uint32_t last_block = 0xffffffffu;
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t di = dst_index + i;
-        if (std::memcmp(&views_[di], &records[i], sizeof(ViewDescriptor)) != 0) {
-            views_[di] = records[i];
-            if (gen == 0) {
-                gen = generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
-            }
-            slot_generations_[di].store(gen, std::memory_order_release);
-            const uint32_t b = di / kGenerationBlockSize;
-            if (b != last_block) {
-                if (last_block != 0xffffffffu) {
-                    stamp_block(last_block, gen);
-                }
-                last_block = b;
-            }
-        }
-    }
-    if (last_block != 0xffffffffu) {
-        stamp_block(last_block, gen);
-        return true;
-    }
-    return false;
+    return write_batch_pages(
+        view_pages_.get(), dst_index, records, count, kEmptyView, allocated_pages_, generation_);
 }
 
 bool DescriptorHeap::write_samplers_batch(
     uint32_t dst_index,
     const SamplerDescriptor* records,
     uint32_t count) noexcept {
-    if (count == 0 || records == nullptr) {
-        return false;
-    }
-    uint64_t gen = 0;
-    uint32_t last_block = 0xffffffffu;
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t di = dst_index + i;
-        if (std::memcmp(&samplers_[di], &records[i], sizeof(SamplerDescriptor)) != 0) {
-            samplers_[di] = records[i];
-            if (gen == 0) {
-                gen = generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
-            }
-            slot_generations_[di].store(gen, std::memory_order_release);
-            const uint32_t b = di / kGenerationBlockSize;
-            if (b != last_block) {
-                if (last_block != 0xffffffffu) {
-                    stamp_block(last_block, gen);
-                }
-                last_block = b;
-            }
-        }
-    }
-    if (last_block != 0xffffffffu) {
-        stamp_block(last_block, gen);
-        return true;
-    }
-    return false;
+    return write_batch_pages(
+        sampler_pages_.get(), dst_index, records, count, kEmptySampler, allocated_pages_, generation_);
 }
 
 bool DescriptorHeap::range_changed_since(uint32_t first, uint32_t count, uint64_t since) const noexcept {
@@ -369,22 +615,47 @@ bool DescriptorHeap::range_changed_since(uint32_t first, uint32_t count, uint64_
         return false;
     }
     const uint32_t last = first + std::min(count, cap - first);  // exclusive
-    const uint32_t b0 = first / kGenerationBlockSize;
-    const uint32_t b1 = (last - 1) / kGenerationBlockSize;
-    for (uint32_t b = b0; b <= b1; ++b) {
-        if (block_generations_[b].load(std::memory_order_acquire) <= since) {
-            continue;
+    const uint32_t p0 = first >> kDescriptorPageShift;
+    const uint32_t p1 = (last - 1u) >> kDescriptorPageShift;
+    const bool samplers = is_sampler_heap(desc_.type);
+    for (uint32_t p = p0; p <= p1; ++p) {
+        const std::atomic<uint64_t>* block_gens = nullptr;
+        const std::atomic<uint64_t>* slot_gens = nullptr;
+        if (samplers) {
+            const SamplerPage* page = sampler_pages_[p].load(std::memory_order_acquire);
+            if (page == nullptr) {
+                continue;
+            }
+            block_gens = page->block_generations;
+            slot_gens = page->slot_generations;
+        } else {
+            const ViewPage* page = view_pages_[p].load(std::memory_order_acquire);
+            if (page == nullptr) {
+                continue;
+            }
+            block_gens = page->block_generations;
+            slot_gens = page->slot_generations;
         }
-        const uint32_t block_lo = b * kGenerationBlockSize;
-        const uint32_t block_hi = block_lo + kGenerationBlockSize;
-        const uint32_t lo = std::max(first, block_lo);
-        const uint32_t hi = std::min(last, block_hi);
-        if (lo == block_lo && hi == block_hi) {
-            return true;
-        }
-        for (uint32_t i = lo; i < hi; ++i) {
-            if (slot_generations_[i].load(std::memory_order_acquire) > since) {
+        const uint32_t page_base = p << kDescriptorPageShift;
+        const uint32_t page_lo = std::max(first, page_base) - page_base;
+        const uint32_t page_hi = std::min(last, page_base + kDescriptorPageSize) - page_base;
+        const uint32_t b0 = page_lo / kGenerationBlockSize;
+        const uint32_t b1 = (page_hi - 1u) / kGenerationBlockSize;
+        for (uint32_t b = b0; b <= b1; ++b) {
+            if (block_gens[b].load(std::memory_order_acquire) <= since) {
+                continue;
+            }
+            const uint32_t block_lo = b * kGenerationBlockSize;
+            const uint32_t block_hi = block_lo + kGenerationBlockSize;
+            const uint32_t lo = std::max(page_lo, block_lo);
+            const uint32_t hi = std::min(page_hi, block_hi);
+            if (lo == block_lo && hi == block_hi) {
                 return true;
+            }
+            for (uint32_t i = lo; i < hi; ++i) {
+                if (slot_gens[i].load(std::memory_order_acquire) > since) {
+                    return true;
+                }
             }
         }
     }
@@ -977,19 +1248,17 @@ Status DescriptorHeapRegistry::copy_descriptors(
     if (overlap) {
         // Stage every source descriptor, then scatter in batched range writes.
         if (samplers) {
-            scratch.samplers.clear();
-            if (scratch.samplers.capacity() < dst_total) {
-                scratch.samplers.reserve(static_cast<size_t>(dst_total));
-            }
+            scratch.samplers.resize(static_cast<size_t>(dst_total));
+            size_t cursor = 0;
             for (uint32_t s = 0; s < num_src_ranges; ++s) {
                 const uint32_t sn = size_of(src_range_sizes, s);
                 if (sn == 0) {
                     continue;
                 }
-                const SamplerDescriptor* base = scratch.src[s].heap->sampler(scratch.src[s].index);
-                scratch.samplers.insert(scratch.samplers.end(), base, base + sn);
+                scratch.src[s].heap->read_samplers_batch(scratch.src[s].index, scratch.samplers.data() + cursor, sn);
+                cursor += sn;
             }
-            size_t cursor = 0;
+            cursor = 0;
             for (uint32_t d = 0; d < num_dst_ranges; ++d) {
                 const uint32_t dn = size_of(dst_range_sizes, d);
                 if (dn == 0) {
@@ -1000,19 +1269,17 @@ Status DescriptorHeapRegistry::copy_descriptors(
                 cursor += dn;
             }
         } else {
-            scratch.views.clear();
-            if (scratch.views.capacity() < dst_total) {
-                scratch.views.reserve(static_cast<size_t>(dst_total));
-            }
+            scratch.views.resize(static_cast<size_t>(dst_total));
+            size_t cursor = 0;
             for (uint32_t s = 0; s < num_src_ranges; ++s) {
                 const uint32_t sn = size_of(src_range_sizes, s);
                 if (sn == 0) {
                     continue;
                 }
-                const ViewDescriptor* base = scratch.src[s].heap->view(scratch.src[s].index);
-                scratch.views.insert(scratch.views.end(), base, base + sn);
+                scratch.src[s].heap->read_views_batch(scratch.src[s].index, scratch.views.data() + cursor, sn);
+                cursor += sn;
             }
-            size_t cursor = 0;
+            cursor = 0;
             for (uint32_t d = 0; d < num_dst_ranges; ++d) {
                 const uint32_t dn = size_of(dst_range_sizes, d);
                 if (dn == 0) {

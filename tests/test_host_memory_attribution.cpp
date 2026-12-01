@@ -569,7 +569,17 @@ void test_owners() {
     d.num_descriptors = 4096;
     DescriptorHeap* h = nullptr;
     CHECK(reg.create_heap(d, &h) == Status::Ok && h != nullptr);
-    CHECK(h->mirror_bytes() >= 4096 * (sizeof(ViewDescriptor) + 8));
+    const uint64_t dir_bytes = h->mirror_bytes();
+    CHECK(h->allocated_page_count() == 0);
+    CHECK(dir_bytes > 0 && dir_bytes < 4096 * sizeof(ViewDescriptor));
+    CHECK(owner(HostOwner::kDescriptorMirrors) == desc0 + dir_bytes);
+    ConstantBufferViewDesc cbv{0x1000, 256};
+    CHECK(reg.create_constant_buffer_view(&cbv, h->cpu_handle(100)) == Status::Ok);
+    CHECK(h->allocated_page_count() == 1);
+    CHECK(h->mirror_bytes() > dir_bytes);
+    CHECK(owner(HostOwner::kDescriptorMirrors) == desc0 + h->mirror_bytes());
+    CHECK(reg.create_constant_buffer_view(&cbv, h->cpu_handle(3000)) == Status::Ok);
+    CHECK(h->allocated_page_count() == 2);
     CHECK(owner(HostOwner::kDescriptorMirrors) == desc0 + h->mirror_bytes());
     reg.destroy_heap(h);
     CHECK(owner(HostOwner::kDescriptorMirrors) == desc0);

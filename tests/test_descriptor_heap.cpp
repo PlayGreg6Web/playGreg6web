@@ -12,6 +12,7 @@
 
 #include "gpu/descriptor_heap.h"
 #include "gpu/state_bridge.h"
+#include "os/host_memory.h"
 
 namespace {
 
@@ -3976,6 +3977,245 @@ void test_bind_resource_kind_names() {
     CHECK(std::strcmp(bind_resource_kind_name(BindResourceKind::Null), "null") == 0);
 }
 
+// ---------------------------------------------------------------------------
+// Sparse/paged descriptor heap mirrors (#2419, #663)
+// ---------------------------------------------------------------------------
+
+uint64_t descriptor_mirror_owner_bytes() {
+    return playgta6::os::host_memory_sample(false)
+        .owners[static_cast<size_t>(playgta6::os::HostOwner::kDescriptorMirrors)];
+}
+
+void test_sparse_large_heap_and_accounting() {
+    const uint64_t base_owner = descriptor_mirror_owner_bytes();
+    {
+        DescriptorHeapRegistry reg;
+        constexpr uint32_t kOneMillion = 1'000'000u;
+        DescriptorHeap* heap = make_heap(reg, DescriptorHeapType::CbvSrvUav, kOneMillion, true);
+
+        // Creating a 1M-descriptor heap commits only the page directory (~31 KiB, << 1 MiB).
+        const uint64_t initial_bytes = heap->mirror_bytes();
+        CHECK(heap->allocated_page_count() == 0);
+        CHECK(initial_bytes > 0 && initial_bytes < 64u * 1024u);
+        CHECK(descriptor_mirror_owner_bytes() == base_owner + initial_bytes);
+
+        // Sparse reads return empty/default descriptors and 0 generations without allocating pages.
+        for (uint32_t idx : {0u, 1u, kDescriptorPageSize - 1u, kDescriptorPageSize, 500'000u, kOneMillion - 1u}) {
+            const ViewDescriptor* v = heap->view(idx);
+            CHECK(v != nullptr && v->kind == DescriptorKind::Empty && v->resource_id == 0);
+            CHECK(heap->slot_generation(idx) == 0);
+        }
+        CHECK(heap->view(kOneMillion) == nullptr);
+        CHECK(heap->sampler(0) == nullptr);
+        CHECK(!heap->range_changed_since(0, kOneMillion, 0));
+        CHECK(heap->allocated_page_count() == 0);
+        CHECK(heap->mirror_bytes() == initial_bytes);
+
+        // Writing an empty descriptor into an unallocated page is a no-op with zero page allocation.
+        ViewDescriptor empty_view{};
+        CHECK(!heap->write_view(123'456u, empty_view));
+        CHECK(heap->allocated_page_count() == 0);
+        CHECK(heap->generation() == 0);
+
+        // Writing across 4 distinct pages allocates exactly 4 pages.
+        const ViewDesc srv = texture2d_srv(1, 2);
+        CHECK(reg.create_shader_resource_view(10, &srv, cpu_at(heap, 0)) == Status::Ok);
+        CHECK(reg.create_shader_resource_view(20, &srv, cpu_at(heap, kDescriptorPageSize - 1u)) == Status::Ok);
+        CHECK(heap->allocated_page_count() == 1);
+        CHECK(reg.create_shader_resource_view(30, &srv, cpu_at(heap, kDescriptorPageSize)) == Status::Ok);
+        CHECK(heap->allocated_page_count() == 2);
+        CHECK(reg.create_shader_resource_view(40, &srv, cpu_at(heap, 500'000u)) == Status::Ok);
+        CHECK(reg.create_shader_resource_view(50, &srv, cpu_at(heap, kOneMillion - 1u)) == Status::Ok);
+        CHECK(heap->allocated_page_count() == 4);
+
+        const uint64_t after_writes = heap->mirror_bytes();
+        CHECK(after_writes > initial_bytes && after_writes < 256u * 1024u);
+        CHECK(descriptor_mirror_owner_bytes() == base_owner + after_writes);
+
+        // Overwriting an existing slot in an allocated page does not allocate another page.
+        CHECK(reg.create_shader_resource_view(41, &srv, cpu_at(heap, 500'000u)) == Status::Ok);
+        CHECK(heap->allocated_page_count() == 4);
+        CHECK(heap->mirror_bytes() == after_writes);
+        CHECK(heap->view(0)->resource_id == 10);
+        CHECK(heap->view(kDescriptorPageSize - 1u)->resource_id == 20);
+        CHECK(heap->view(kDescriptorPageSize)->resource_id == 30);
+        CHECK(heap->view(500'000u)->resource_id == 41);
+        CHECK(heap->view(kOneMillion - 1u)->resource_id == 50);
+        CHECK(heap->view(500'001u)->kind == DescriptorKind::Empty);
+
+        // Sampler heap sparse reads, writes, empty-write no-op, and accounting.
+        DescriptorHeap* smp = make_heap(reg, DescriptorHeapType::Sampler, 2048, true);
+        const uint64_t smp_initial = smp->mirror_bytes();
+        CHECK(smp->allocated_page_count() == 0);
+        CHECK(smp->sampler(0) != nullptr && smp->sampler(0)->kind == DescriptorKind::Empty);
+        CHECK(smp->sampler(2047) != nullptr && smp->sampler(2047)->kind == DescriptorKind::Empty);
+        CHECK(smp->sampler(2048) == nullptr && smp->view(0) == nullptr);
+        CHECK(smp->allocated_page_count() == 0);
+        SamplerDescriptor empty_smp{};
+        CHECK(!smp->write_sampler(512, empty_smp));
+        CHECK(smp->allocated_page_count() == 0);
+        SamplerDesc sd{};
+        sd.max_anisotropy = 16;
+        CHECK(reg.create_sampler(sd, cpu_at(smp, 1024)) == Status::Ok);
+        CHECK(smp->allocated_page_count() == 1);
+        CHECK(smp->sampler(1024)->kind == DescriptorKind::Sampler && smp->sampler(1024)->desc.max_anisotropy == 16);
+        CHECK(smp->mirror_bytes() > smp_initial);
+        CHECK(descriptor_mirror_owner_bytes() == base_owner + heap->mirror_bytes() + smp->mirror_bytes());
+
+        reg.destroy_heap(smp);
+        CHECK(descriptor_mirror_owner_bytes() == base_owner + heap->mirror_bytes());
+        reg.destroy_heap(heap);
+        CHECK(descriptor_mirror_owner_bytes() == base_owner);
+    }
+    CHECK(descriptor_mirror_owner_bytes() == base_owner);
+}
+
+void test_sparse_copies_and_cross_page_overlaps() {
+    const uint64_t base_owner = descriptor_mirror_owner_bytes();
+    {
+        DescriptorHeapRegistry reg;
+        constexpr uint32_t kCap = 100'000u;
+        DescriptorHeap* src = make_heap(reg, DescriptorHeapType::CbvSrvUav, kCap, false);
+        DescriptorHeap* dst = make_heap(reg, DescriptorHeapType::CbvSrvUav, kCap, true);
+
+        // Copying a huge empty range allocates zero pages in both source and destination.
+        CHECK(reg.copy_descriptors_simple(50'000u, cpu_at(dst, 10'000u), cpu_at(src, 0u),
+                                          DescriptorHeapType::CbvSrvUav) == Status::Ok);
+        CHECK(src->allocated_page_count() == 0);
+        CHECK(dst->allocated_page_count() == 0);
+        CHECK(dst->generation() == 0);
+
+        // Populate a single slot inside a 1024-slot range (spanning 4 pages) in src:
+        // copying the whole 1024-slot range into dst must allocate ONLY the 1 dst page that receives it.
+        const ViewDesc srv = texture2d_srv();
+        const uint32_t src_slot = kDescriptorPageSize + 17u;
+        CHECK(reg.create_shader_resource_view(777, &srv, cpu_at(src, src_slot)) == Status::Ok);
+        CHECK(src->allocated_page_count() == 1);
+
+        CHECK(reg.copy_descriptors_simple(1024u, cpu_at(dst, 20'000u), cpu_at(src, 0u),
+                                          DescriptorHeapType::CbvSrvUav) == Status::Ok);
+        CHECK(dst->allocated_page_count() == 1);
+        CHECK(dst->view(20'000u + src_slot)->resource_id == 777);
+        CHECK(dst->view(20'000u)->kind == DescriptorKind::Empty);
+
+        // Copying an empty source range over the populated destination clears it back to Empty and bumps gen.
+        const uint64_t gen_before_clear = dst->generation();
+        CHECK(reg.copy_descriptors_simple(1024u, cpu_at(dst, 20'000u), cpu_at(src, 50'000u),
+                                          DescriptorHeapType::CbvSrvUav) == Status::Ok);
+        CHECK(dst->generation() == gen_before_clear + 1);
+        CHECK(dst->view(20'000u + src_slot)->kind == DescriptorKind::Empty);
+        CHECK(dst->range_changed_since(20'000u + src_slot, 1, gen_before_clear));
+
+        // Overlapping forward and backward copies crossing page boundaries inside one heap
+        // (including both populated and unallocated pages) must match dense memmove semantics.
+        DescriptorHeap* overlap = make_heap(reg, DescriptorHeapType::CbvSrvUav, 2048, true);
+        std::vector<ViewDescriptor> ref(2048);
+        auto set_both = [&](uint32_t idx, uint32_t res_id) {
+            CHECK(reg.create_shader_resource_view(res_id, &srv, cpu_at(overlap, idx)) == Status::Ok);
+            ref[idx] = *overlap->view(idx);
+        };
+        // Populate across pages 0, 1, 3 (leaving page 2 [512..767] completely unallocated!).
+        for (uint32_t i = 240; i < 280; ++i) {
+            set_both(i, 1000 + i);
+        }
+        for (uint32_t i = 780; i < 820; ++i) {
+            set_both(i, 2000 + i);
+        }
+        CHECK(overlap->allocated_page_count() == 3);  // pages 0, 1, 3; page 2 untouched
+
+        // Backward overlapping copy across pages 0..3 -> shifted +20 (dst > src).
+        CHECK(reg.copy_descriptors_simple(600, cpu_at(overlap, 260), cpu_at(overlap, 240),
+                                          DescriptorHeapType::CbvSrvUav) == Status::Ok);
+        CHECK(overlap->allocated_page_count() == 3);  // empty page 2 remained unallocated!
+        std::memmove(&ref[260], &ref[240], 600 * sizeof(ViewDescriptor));
+        for (uint32_t i = 0; i < 2048; ++i) {
+            CHECK(std::memcmp(overlap->view(i), &ref[i], sizeof(ViewDescriptor)) == 0);
+        }
+
+        // Forward overlapping copy across pages 0..3 -> shifted -15 (dst < src).
+        CHECK(reg.copy_descriptors_simple(600, cpu_at(overlap, 245), cpu_at(overlap, 260),
+                                          DescriptorHeapType::CbvSrvUav) == Status::Ok);
+        CHECK(overlap->allocated_page_count() == 3);  // empty page 2 still unallocated!
+        std::memmove(&ref[245], &ref[260], 600 * sizeof(ViewDescriptor));
+        for (uint32_t i = 0; i < 2048; ++i) {
+            CHECK(std::memcmp(overlap->view(i), &ref[i], sizeof(ViewDescriptor)) == 0);
+        }
+
+        // Overlapping multi-range copy_descriptors crossing page boundary 255 -> 256 (View heap).
+        const CpuDescriptorHandle mdst[2] = {cpu_at(overlap, 250), cpu_at(overlap, 260)};
+        const uint32_t mdst_sz[2] = {10, 10};
+        const CpuDescriptorHandle msrc[2] = {cpu_at(overlap, 255), cpu_at(overlap, 245)};
+        const uint32_t msrc_sz[2] = {12, 8};
+        std::vector<ViewDescriptor> staged(20);
+        std::memcpy(staged.data(), &ref[255], 12 * sizeof(ViewDescriptor));
+        std::memcpy(staged.data() + 12, &ref[245], 8 * sizeof(ViewDescriptor));
+        std::memcpy(&ref[250], staged.data(), 10 * sizeof(ViewDescriptor));
+        std::memcpy(&ref[260], staged.data() + 10, 10 * sizeof(ViewDescriptor));
+        CHECK(reg.copy_descriptors(2, mdst, mdst_sz, 2, msrc, msrc_sz, DescriptorHeapType::CbvSrvUav) == Status::Ok);
+        for (uint32_t i = 240; i < 280; ++i) {
+            CHECK(std::memcmp(overlap->view(i), &ref[i], sizeof(ViewDescriptor)) == 0);
+        }
+
+        // Overlapping multi-range copy_descriptors crossing page boundary 255 -> 256 (Sampler heap).
+        DescriptorHeap* smp = make_heap(reg, DescriptorHeapType::Sampler, 1024, true);
+        std::vector<SamplerDescriptor> sref(1024);
+        for (uint32_t i = 248; i < 270; ++i) {
+            SamplerDesc sd{};
+            sd.max_anisotropy = (i % 16) + 1;
+            sd.mip_lod_bias = static_cast<float>(i) * 0.25f;
+            CHECK(reg.create_sampler(sd, cpu_at(smp, i)) == Status::Ok);
+            sref[i] = *smp->sampler(i);
+        }
+        const CpuDescriptorHandle sdst[2] = {cpu_at(smp, 250), cpu_at(smp, 260)};
+        const uint32_t sdst_sz[2] = {10, 10};
+        const CpuDescriptorHandle ssrc[2] = {cpu_at(smp, 254), cpu_at(smp, 248)};
+        const uint32_t ssrc_sz[2] = {12, 8};
+        std::vector<SamplerDescriptor> sstaged(20);
+        std::memcpy(sstaged.data(), &sref[254], 12 * sizeof(SamplerDescriptor));
+        std::memcpy(sstaged.data() + 12, &sref[248], 8 * sizeof(SamplerDescriptor));
+        std::memcpy(&sref[250], sstaged.data(), 10 * sizeof(SamplerDescriptor));
+        std::memcpy(&sref[260], sstaged.data() + 10, 10 * sizeof(SamplerDescriptor));
+        CHECK(reg.copy_descriptors(2, sdst, sdst_sz, 2, ssrc, ssrc_sz, DescriptorHeapType::Sampler) == Status::Ok);
+        for (uint32_t i = 245; i < 275; ++i) {
+            CHECK(std::memcmp(smp->sampler(i), &sref[i], sizeof(SamplerDescriptor)) == 0);
+        }
+        // Pages 2 and 3 of sampler heap were never written and must stay unallocated.
+        CHECK(smp->allocated_page_count() == 2);
+    }
+    CHECK(descriptor_mirror_owner_bytes() == base_owner);
+}
+
+void test_concurrent_same_page_lazy_allocation() {
+    const uint64_t base_owner = descriptor_mirror_owner_bytes();
+    {
+        DescriptorHeapRegistry reg;
+        constexpr uint32_t kThreads = 4;
+        constexpr uint32_t kSlots = 4096;  // 16 pages, all raced by every thread
+        DescriptorHeap* heap = make_heap(reg, DescriptorHeapType::CbvSrvUav, kSlots, true);
+        std::vector<std::thread> threads;
+        for (uint32_t t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&reg, heap, t] {
+                const ViewDesc srv = texture2d_srv();
+                for (uint32_t i = t; i < kSlots; i += kThreads) {
+                    reg.create_shader_resource_view(i + 1, &srv, cpu_at(heap, i));
+                }
+            });
+        }
+        for (std::thread& t : threads) {
+            t.join();
+        }
+        CHECK(heap->allocated_page_count() == kSlots / kDescriptorPageSize);
+        CHECK(heap->generation() == kSlots);
+        CHECK(descriptor_mirror_owner_bytes() == base_owner + heap->mirror_bytes());
+        bool all_ok = true;
+        for (uint32_t i = 0; i < kSlots; ++i) {
+            all_ok = all_ok && heap->view(i)->resource_id == i + 1;
+        }
+        CHECK(all_ok);
+    }
+    CHECK(descriptor_mirror_owner_bytes() == base_owner);
+}
+
 }  // namespace
 
 int main() {
@@ -4024,6 +4264,9 @@ int main() {
     test_flat_layout_hash_and_zero_copy_refresh_parity();
     test_cb_indexed_root_index_offset();
     test_bind_resource_kind_names();
+    test_sparse_large_heap_and_accounting();
+    test_sparse_copies_and_cross_page_overlaps();
+    test_concurrent_same_page_lazy_allocation();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_descriptor_heap failed with %d failure(s)\n", g_failures);
