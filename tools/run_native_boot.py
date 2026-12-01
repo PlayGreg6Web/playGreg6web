@@ -61,7 +61,8 @@ What it does, in order:
 4. `--baseline NAME|DIR` compares the run with an earlier run through
    `tools/compare_boot_reports.py` (capture and import trace are included when both runs have
    them; `--ignore`, `--time-tolerance` and `--count-tolerance` are passed on).
-5. A short digest is printed: milestones, presents, stop, draw counters.
+5. A short digest is printed: milestones, presents, stop, draw counters, and the report's `load_timing` (3D scene
+   time measured from the first accepted A, so the preset's own waiting is left out).
 
 Paths never come from the repository: the exe from `--exe` or `PLAYGTA6_EXE`, the package
 directory from `--game-dir` or `PLAYGTA6_GAME_DIR`. Build outputs default to `work/native-boot`
@@ -642,15 +643,26 @@ def _viewer_round() -> list[tuple[int, str, int]]:
 SCENE_DRAWS = 38
 
 
+# The start screen (the intro-video range, 13-15 draws; 14 in every report) is up and steady from ~5-9 s on, and
+# the ~15 s intro that no press can skip starts with the first A it accepts (#663). The first A therefore waits
+# for that screen, not for a fixed 20 s; with the screen never seen the wait times out at the old 20 s.
+START_SCREEN = "draws_per_frame==14"
+START_SCREEN_TIMEOUT_S = 20
+
+
 def menu_to_ingame_script_text(duration_ms: int) -> str:
-    """The menu-to-ingame preset (current flow): A at 20 s, then A every 2.5 s only until the 3D scene holds
+    """The menu-to-ingame preset (current flow): A as soon as the start screen is steady (START_SCREEN held 1 s,
+    20 s at most), then A every 2.5 s only until the 3D scene holds
     (draws/frame >= SCENE_DRAWS for 2 s; the intro videos, loading artwork and UI screens before it need no exact
     count), a settle wait, then the movement round every 12 s until the time limit. Every wait / repeat step is
     named (`# step`), so the digest says which one missed. The fresh-setup flow with its LEGAL NOTICES screens
     is menu-to-ingame-setup (picked automatically by --fresh-setup)."""
-    lines = ["# menu-to-ingame (tools/run_native_boot.py, current flow): A from 20 s until the scene (draws/frame >= "
+    lines = ["# menu-to-ingame (tools/run_native_boot.py, current flow): A once the start screen is steady "
+             f"({START_SCREEN}, at most {START_SCREEN_TIMEOUT_S} s) until the scene (draws/frame >= "
              f"{SCENE_DRAWS}), then the movement round every 12 s",
-             "20000 A 100",
+             "# step start-screen",
+             f"wait {START_SCREEN} for 1s timeout {START_SCREEN_TIMEOUT_S}s",
+             "0 A 100",
              "# step intro-to-scene",
              f"repeat every 2500ms until draws_per_frame>={SCENE_DRAWS} for 2s timeout 180s", "  0 A 100", "end",
              "# step scene-settle",
@@ -1358,12 +1370,16 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
         log_text = (run_dir / "boot.log").read_text(encoding="utf-8", errors="replace")
     except OSError:
         pass
+    times: list[float] = logged_input_times(log_text)
     if presents and "screen_timeline" not in report:
-        times: list[float] = logged_input_times(log_text)
         ipath = Path(args.input_script) if args.input_script else script_path
         if not times and ipath.is_file():
             times = screen_timeline.parse_input_times(ipath.read_text(encoding="utf-8"))
         report["screen_timeline"] = screen_timeline.build_timeline(presents, times)
+    if report.get("present_samples"):
+        timing = screen_flow.load_timing(screen_flow.detect_from_report(report), times)
+        if timing:
+            report["load_timing"] = timing
     parity_enforcement = browser_parity_guard.enforce_browser_parity(report)
     report["browser_parity_findings"] = [f.to_dict() for f in parity_enforcement.findings]
     report["browser_parity_failed"] = parity_enforcement.failed
@@ -1383,6 +1399,9 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
             text += NL + NL.join(missed)
     if report.get("present_samples"):
         text += NL + screen_flow.render(screen_flow.detect_from_report(report)).replace("\n", NL)
+    timing_line = screen_flow.format_load_timing(report.get("load_timing"))
+    if timing_line:
+        text += NL + timing_line
     parity_lines = browser_parity_guard.format_browser_parity_lines(parity_enforcement.findings)
     if parity_lines:
         text += NL + NL.join(parity_lines)

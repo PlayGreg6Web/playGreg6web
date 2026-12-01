@@ -87,6 +87,15 @@ class BootSummaryTest(unittest.TestCase):
         self.assertIn("6 hit before use", out)
         self.assertIn("fps:", out)
 
+    def test_load_timing_line_and_fact(self):
+        r = base()
+        self.assertNotIn("load timing", bs.summarize(r))
+        r["load_timing"] = {"first_press_ms": 8067.0, "accepted_press_ms": 8067.0, "scene_ms": 52000.0,
+                            "to_scene_from_first_press_ms": 43933.0, "to_scene_from_accepted_press_ms": 43933.0,
+                            "start_screen_wait_ms": 2767.0}
+        self.assertIn("load timing: 3D scene at 52.0 s = 43.9 s after the first accepted A", bs.summarize(r))
+        self.assertEqual(bs.numeric_facts(r)["load_timing.to_scene_from_accepted_press_ms"], 43933.0)
+
     def test_frame_times_printed_per_phase(self):
         r = base()
         r["frame_times"] = {"phases": [

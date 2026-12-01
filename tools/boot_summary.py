@@ -535,6 +535,9 @@ def _new_field_lines(report: dict[str, Any]) -> list[str]:
                   enumerate(sf.render(sf.detect_from_report(report)).splitlines())]
         except (TypeError, ValueError, KeyError):
             pass
+    timing = sf.format_load_timing(report.get("load_timing"))
+    if timing:
+        L.append(timing)
     return L
 
 
@@ -770,6 +773,9 @@ def numeric_facts(report: dict[str, Any]) -> dict[str, float]:
             scene = None
         if _is_num(scene):
             facts["screen_flow.scene_ms"] = float(scene)
+    for k, v in _d(report.get("load_timing")).items():
+        if _is_num(v):
+            facts[f"load_timing.{k}"] = float(v)
     summary_sec = _d(report.get("summary"))
     for k in ("present_fps_avg", "fps_steady_avg", "fps_p50_window", "fps_max_window",
               "windows_ge_30fps_pct", "first_visible_frame_s", "black_loading_s",

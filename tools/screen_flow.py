@@ -126,6 +126,45 @@ def detect_from_report(report: Mapping[str, Any], legacy: bool = False) -> dict[
     return detect_flow(report.get("present_samples") or [], report.get("milestones") or [], seen, legacy)
 
 
+PRESS_SLACK_MS = 250.0
+
+
+def load_timing(flow: Mapping[str, Any], press_times: Sequence[float]) -> dict[str, float] | None:
+    """Loading times without the input script's own waiting (None without a press or a sustained scene).
+
+    first_press_ms: the script's first press. accepted_press_ms: the last press up to PRESS_SLACK_MS after the
+    first sustained start screen / intro video ended (a screen leaves with the press it accepts; with no such
+    screen, the first press). scene_ms: the first sustained 3D scene. The to_scene_* values are scene_ms minus
+    that press: the load itself, with the ~15 s intro the title plays after the first accepted A, but not the
+    time spent waiting for a press. start_screen_wait_ms: how long that screen was up before the accepted press."""
+    times = sorted(float(t) for t in press_times)
+    scene = flow.get("scene_ms")
+    if not times or scene is None:
+        return None
+    first = times[0]
+    accepted = first
+    out: dict[str, float] = {}
+    intro = next((s for s in flow.get("screens") or [] if s["screen"] == SCREEN_INTRO_VIDEO), None)
+    if intro is not None:
+        accepted = max((t for t in times if t <= intro["end_ms"] + PRESS_SLACK_MS), default=first)
+        out["start_screen_wait_ms"] = max(0.0, accepted - float(intro["start_ms"]))
+    out.update({"first_press_ms": first, "accepted_press_ms": accepted, "scene_ms": float(scene),
+                "to_scene_from_first_press_ms": float(scene) - first,
+                "to_scene_from_accepted_press_ms": float(scene) - accepted})
+    return out
+
+
+def format_load_timing(timing: Any) -> str | None:
+    """One line for a report's `load_timing` (None without one)."""
+    if not isinstance(timing, Mapping) or "scene_ms" not in timing:
+        return None
+    wait = timing.get("start_screen_wait_ms")
+    return (f"load timing: 3D scene at {timing['scene_ms'] / 1000:.1f} s = "
+            f"{timing['to_scene_from_accepted_press_ms'] / 1000:.1f} s after the first accepted A "
+            f"(@ {timing['accepted_press_ms'] / 1000:.1f} s; first press @ {timing['first_press_ms'] / 1000:.1f} s)"
+            + (f", start screen waited {wait / 1000:.1f} s for it" if wait is not None else ""))
+
+
 # ---------------------------------------------------------------------------
 # Input script steps: which wait / repeat step missed
 # ---------------------------------------------------------------------------
