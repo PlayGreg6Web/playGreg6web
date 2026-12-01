@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
@@ -390,6 +391,90 @@ class BootLockCliTests(unittest.TestCase):
         self.assertEqual(rc, 4)
         self.assertFalse((self.d / "boot.lock").exists())
 
+
+class StalePackTests(unittest.TestCase):
+    """A perf pair on a shader pack built before the required translator fixes is refused unless allowed."""
+
+    def setUp(self):
+        self._t = tempfile.TemporaryDirectory()
+        self.d = Path(self._t.name)
+        self.runs = self.d / "runs"
+        self.env = {"PG6_BOOT_LOCK_DIR": str(self.d / "lock")}
+        self.pack = self.d / "p.wgsl.pack"
+        self.pack.write_bytes(b"WGPK")
+        self.status = "stale"
+
+    def tearDown(self):
+        self._t.cleanup()
+
+    def fake_check(self, pack, repo, allow_stale=False):
+        stale = self.status == "stale"
+        return {"name": Path(pack).name, "status": self.status, "stale": stale, "allow_stale": allow_stale,
+                "translator_commit": "b" * 40, "missing": ["#1 loop cap"] if stale else [], "reason": "no stamp"}
+
+    def run_main(self, args, shared, reports=lambda n: fake_report()):
+        boots = FakeBoots(self.runs, reports)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(ab.spf, "check_pack", self.fake_check), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = ab.main(["--runs-dir", str(self.runs), "--prefix", "t", "--repeats", "1", *args, "--", *shared],
+                         runner=boots, env=self.env, lister=lambda: [])
+        return rc, out.getvalue(), err.getvalue(), boots
+
+    def main_with_pack(self, extra=()):
+        return self.run_main(extra, ["--preset", "long", "--shader-pack", str(self.pack)])
+
+    def test_shader_pack_args_stop_at_the_boot_tail(self):
+        self.assertEqual(ab.shader_pack_args(["x", "--shader-pack", "a", "--shader-pack=b", "--", "--shader-pack", "c"]), ["a", "b"])
+
+    def test_stale_pack_refuses_the_pair_before_booting(self):
+        rc, _, err, boots = self.main_with_pack()
+        self.assertEqual(rc, 2)
+        self.assertEqual(boots.calls, [])
+        self.assertIn("refusing a perf pair", err)
+        self.assertIn("--allow-stale-pack", err)
+        self.assertIn("WARNING", err)
+
+    def test_stale_pack_in_a_side_only_arg_is_found(self):
+        rc, _, _, boots = self.run_main(["--candidate-args", f"--shader-pack {self.pack.as_posix()}"], ["--preset", "long"])
+        self.assertEqual(rc, 2)
+        self.assertEqual(boots.calls, [])
+
+    def test_allow_stale_pack_runs_and_still_warns(self):
+        rc, out, err, boots = self.main_with_pack(["--allow-stale-pack"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(boots.calls), 2)
+        self.assertIn("accepted", err)
+
+    def test_unknown_pack_only_notes(self):
+        self.status = "unknown"
+        rc, out, err, boots = self.main_with_pack()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(boots.calls), 2)
+        self.assertIn("cannot tell", err)
+
+    def test_dry_run_warns_but_does_not_fail(self):
+        rc, out, err, boots = self.main_with_pack(["--dry-run"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(boots.calls, [])
+        self.assertIn("WARNING", err)
+        self.assertIn("--shader-pack", out)
+
+    def test_finished_runs_with_a_stale_pack_are_refused_unless_allowed(self):
+        stale = fake_report()
+        stale["shader_pack"] = {"name": "p.wgsl.pack", "status": "stale", "stale": True}
+        boots = FakeBoots(self.runs, {"c1": stale, "k1": fake_report()})
+        for name in ("c1", "k1"):
+            boots([sys.executable, "--name", name], {})
+        args = ["--control-run", str(self.runs / "c1"), "--candidate-run", str(self.runs / "k1")]
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(ab.main(args, env=self.env), 2)
+        self.assertIn("c1", err.getvalue())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ab.main(args + ["--allow-stale-pack"], env=self.env), 0)
+        self.assertIn("STALE shader pack (allowed)", out.getvalue())
 
 if __name__ == "__main__":
     unittest.main()

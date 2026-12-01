@@ -37,9 +37,14 @@ difference, the frame range and GPU pass that carry most of it, and INCONCLUSIVE
 crosses 0, one range or pass dominates (--dominance-share), or the run-to-run spread is as large as the difference. The
 HOST BUSY flag of each side is listed there too, with a warning when a side was busy.
 
+A --shader-pack (after `--` or in a side's --<side>-args) built by a translator older than the required fixes
+(tools/shader_pack_freshness.py: a pack from before #2651 can hang the GPU) is refused, so a measurement never silently
+uses a hang-prone pack; --allow-stale-pack runs it anyway (the table notes it). Finished runs are judged by the
+`shader_pack.stale` of their boot-report.json. A pack with no stamp is only noted.
+
 --control-run / --candidate-run (repeatable) compare finished runs instead of booting.
-Exit code: 0 ok (also INCONCLUSIVE: it is printed, not an error), 1 some run flagged HOST BUSY, 2 usage or build error,
-3 a run wrote no report.
+Exit code: 0 ok (also INCONCLUSIVE: it is printed, not an error), 1 some run flagged HOST BUSY, 2 usage or build error
+(also a stale shader pack), 3 a run wrote no report.
 """
 
 from __future__ import annotations
@@ -64,6 +69,7 @@ import boot_compare as bc  # noqa: E402
 import boot_lock  # noqa: E402
 import host_load as hl  # noqa: E402
 import boot_summary as bs  # noqa: E402
+import shader_pack_freshness as spf  # noqa: E402
 
 SIDES = ("control", "candidate")
 OVERSHOOT_P90_LIMIT_MS = 2.0
@@ -146,6 +152,33 @@ def run_command(opts: argparse.Namespace, side: str, name: str, shared: Sequence
     if boot_args and not tail:
         tail = ["--"]
     return cmd + tail + boot_args
+
+
+def shader_pack_args(cmd: Sequence[str]) -> list[str]:
+    """The --shader-pack values of a run_native_boot.py command line (before `--`), in order."""
+    out: list[str] = []
+    for i, a in enumerate(cmd):
+        if a == "--":
+            break
+        if a == "--shader-pack" and i + 1 < len(cmd):
+            out.append(cmd[i + 1])
+        elif a.startswith("--shader-pack="):
+            out.append(a.split("=", 1)[1])
+    return out
+
+
+def stale_packs(opts: argparse.Namespace, shared: Sequence[str]) -> list[dict[str, Any]]:
+    """Freshness blocks of the shader packs the planned runs use (one per side and pack), fresh ones included."""
+    check, out = spf.check_pack, []
+    for side in SIDES:
+        for pack in dict.fromkeys(shader_pack_args(run_command(opts, side, "check", shared))):
+            out.append({**check(Path(pack), REPO, allow_stale=opts.allow_stale_pack), "side": side})
+    return out
+
+
+def stale_run_packs(results: Sequence[RunResult]) -> list[str]:
+    """Names of the finished runs whose boot report says their shader pack is stale (`shader_pack.stale`)."""
+    return [r.name for r in results if r.report and bs._d(r.report.get("shader_pack")).get("stale")]
 
 
 def run_seconds(shared: Sequence[str], opts: argparse.Namespace | None = None) -> float | None:
@@ -301,6 +334,8 @@ def info_text(res: RunResult, report: dict[str, Any]) -> str:
     if isinstance(oc, (int, float)) and not isinstance(oc, bool):
         top = hl.top_text(win)
         parts.append(f"other CPU {oc:.2f} cores avg" + (f" (top: {top})" if top else ""))
+    if bs._d(report.get("shader_pack")).get("stale"):
+        parts.append("STALE shader pack (allowed)")
     if res.foreign:
         parts.append("present: " + ", ".join(res.foreign))
     return "; ".join(parts)
@@ -436,6 +471,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--resamples", type=int, default=stats.RESAMPLES, metavar="N", help="bootstrap resamples (default %(default)s)")
     p.add_argument("--dominance-share", type=float, default=stats.DOMINANCE_SHARE, metavar="X",
                    help="INCONCLUSIVE when one frame range / GPU pass carries more than this share of the difference (default %(default)s)")
+    p.add_argument("--allow-stale-pack", action="store_true",
+                   help="run (or compare) although a shader pack was built by a translator older than the required "
+                        "fixes (tools/shader_pack_freshness.py); by default that is an error")
     p.add_argument("--per-run", action="store_true", help="also print tools/boot_compare.py's table over every run")
     p.add_argument("--dry-run", action="store_true", help="print the run order and commands, then stop")
     return p
@@ -469,6 +507,17 @@ def main(argv: Sequence[str] | None = None, runner: Runner = subprocess_runner, 
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    if not existing:
+        packs = stale_packs(opts, shared)
+        for info in packs:
+            line = spf.warning_line(info, f"[ab] {info['side']}:")
+            if line:
+                print(line, file=sys.stderr)
+        if any(i["stale"] and not opts.allow_stale_pack for i in packs) and not opts.dry_run:
+            print("error: refusing a perf pair on a shader pack built by a translator older than the required fixes "
+                  "(it can hang the GPU, and the timings would not be evidence); rebuild the pack or pass "
+                  "--allow-stale-pack", file=sys.stderr)
+            return 2
     if opts.dry_run and not existing:
         for side, n in plan(opts.repeats, "control" if opts.order == "control-first" else "candidate", opts.alternate):
             print(" ".join(shlex.quote(c) for c in run_command(opts, side, f"{opts.prefix}-{side}-{n}", shared)))
@@ -518,6 +567,13 @@ def main(argv: Sequence[str] | None = None, runner: Runner = subprocess_runner, 
         missing = [r for r in results if r.report is None]
         if any(r.code == 2 and r.report is None for r in results):
             print("error: run_native_boot.py failed with a usage or build error (see above)", file=sys.stderr)
+            return 2
+    stale = stale_run_packs(results)
+    if stale:
+        print("warning: stale shader pack (shader_pack.stale) in " + ", ".join(stale), file=sys.stderr)
+        if existing and not opts.allow_stale_pack:
+            print("error: these runs used a shader pack built by a translator older than the required fixes; "
+                  "pass --allow-stale-pack to compare them anyway", file=sys.stderr)
             return 2
     a = analyze(results, lo, hi, opts.first_seconds, opts.overshoot_p90_limit_ms)
     if len(a["runs"]) < 2 or not a["sides"]["control"]["n"] or not a["sides"]["candidate"]["n"]:

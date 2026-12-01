@@ -101,6 +101,7 @@ import clean_build_dirs  # noqa: E402
 import prebuilt_guard  # noqa: E402
 import lift_cache  # noqa: E402
 import artifact_stamps  # noqa: E402
+import shader_pack_freshness  # noqa: E402
 
 EXE_SUFFIX = ".exe" if sys.platform == "win32" else ""
 SOURCE_SUFFIXES = {".cpp", ".h", ".hpp", ".c", ".cmake", ".txt", ".rs", ".toml"}
@@ -7416,6 +7417,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--boot-dir", type=Path, help="recompiled boot directory served at /boot/ (default work/recomp_build)")
     p.add_argument("--game-dir", type=Path, help="local game directory served at /game/ (default $GTA6_GAME_DIR)")
     p.add_argument("--shader-pack", type=Path, help="WGPK shader pack (+ optional <pack>.reflect.json sidecar)")
+    p.add_argument(
+        "--allow-stale-pack",
+        action="store_true",
+        help="accept a --shader-pack built by a translator older than the required fixes "
+        "(tools/shader_pack_freshness.py); the run only warns either way",
+    )
     p.add_argument("--out-dir", type=Path, help="Wasm64 output directory (default web/dist)")
     p.add_argument("--build-dir", type=Path, help="browser build cache directory (default work/browser-boot)")
     p.add_argument("--runs-dir", type=Path, help="run directories (default work/browser-boot/runs)")
@@ -7827,6 +7834,12 @@ def _run(
             raise RunnerError(f"game directory not found: {basename_label(args.game_dir)}")
     if shader_pack is not None and not args.dry_run and not shader_pack.is_file():
         raise RunnerError(f"shader pack not found: {basename_label(shader_pack)}")
+    shader_pack_info = None
+    if shader_pack is not None and shader_pack.is_file():
+        shader_pack_info = shader_pack_freshness.check_pack(shader_pack, repo, allow_stale=args.allow_stale_pack)
+        pack_line = shader_pack_freshness.warning_line(shader_pack_info, "[run]")
+        if pack_line:
+            print(pack_line, file=sys.stderr, flush=True)
 
     if args.trust_build or args.smoke:
         plan = Plan()
@@ -8312,6 +8325,8 @@ def _run(
 
     report_path = run_dir / "boot-report.json"
     if cold_report is not None:
+        if shader_pack_info is not None:
+            cold_report["shader_pack"] = dict(shader_pack_info)
         if warm_boot_summary is not None:
             cold_report["warm_boot"] = sanitize_value(dict(warm_boot_summary))
             if isinstance(cold_report.get("summary"), dict):

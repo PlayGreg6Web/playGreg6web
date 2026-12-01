@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Detects shader packs built by a translator older than the fixes the boot tools need.
+
+A pack records the commit of the translator that built it (`<pack>.stamp.json` `git_head`, written by
+tools/build_shader_pack.ps1; `build-info.json` `commit` next to the pack as a fallback). The pack itself carries no
+feature marker, so a pack is current when that commit descends from every commit in `REQUIRED_FIXES`
+(`git merge-base --is-ancestor <fix> <pack commit>`). A pack built before such a fix can hang the GPU
+(`gpu_device_lost`), so the boot tools warn about it, record `shader_pack.stale` in the boot report, and
+tools/boot_ab.py refuses perf pairs on it unless `--allow-stale-pack`.
+
+Statuses: `fresh`; `stale` (the translator commit is known and lacks a required fix); `unknown` (no stamp, no
+commit, or a commit this checkout does not have: not stale, only noted).
+
+Bump `REQUIRED_FIXES` when a translator fix lands that makes older packs hang or render wrong; keep the older entries.
+
+Usage: tools/shader_pack_freshness.py PACK [--repo DIR] [--json]   (exit 0 fresh/unknown, 1 stale)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+REPO = Path(__file__).resolve().parent.parent
+
+# (commit, what the pack lacks without it). Oldest first.
+REQUIRED_FIXES: tuple[tuple[str, str], ...] = (
+    ("fd3576a7cd9415577740d7a783925e125b7aba49",
+     "#2651 shared nested-loop step budget (older packs can hang the GPU: gpu_device_lost)"),
+)
+
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_GIT_TIMEOUT_S = 15.0
+
+IsAncestor = Callable[[Path, str, str], "bool | None"]
+
+
+def _sha(value: Any) -> str | None:
+    text = value.strip().lower() if isinstance(value, str) else ""
+    return text if _SHA_RE.match(text) else None
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def translator_commit(pack: Path) -> tuple[str | None, str | None]:
+    """(commit, source) of the translator that built `pack`: its stamp's git_head, else build-info.json's commit."""
+    stamp = _read_json(Path(f"{pack}.stamp.json")) or _read_json(pack.with_suffix(".stamp.json"))
+    sha = _sha(stamp.get("git_head")) if stamp else None
+    if sha:
+        return sha, "stamp"
+    info = _read_json(pack.parent / "build-info.json")
+    if info and info.get("schema") == "playgta6-shader-pack-build-info":
+        built = [re.split(r"[\\/]", str(info[k]))[-1] for k in ("final", "merged", "pack") if info.get(k)]
+        if not built or pack.name in built:
+            sha = _sha(info.get("commit"))
+            if sha:
+                return sha, "build-info"
+    return None, None
+
+
+def git_is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool | None:
+    """True/False from `git merge-base --is-ancestor`; None when git or one of the commits is unavailable."""
+    try:
+        for sha in (ancestor, descendant):
+            if subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{sha}^{{commit}}"],
+                              capture_output=True, timeout=_GIT_TIMEOUT_S).returncode != 0:
+                return None
+        rc = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", ancestor, descendant],
+                            capture_output=True, timeout=_GIT_TIMEOUT_S).returncode
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {0: True, 1: False}.get(rc)
+
+
+def check_pack(pack: Path, repo: Path = REPO, *, allow_stale: bool = False,
+               requirements: Sequence[tuple[str, str]] = REQUIRED_FIXES,
+               is_ancestor: IsAncestor = git_is_ancestor) -> dict[str, Any]:
+    """The `shader_pack` block of a boot report: name only (no host paths), status, stale flag, what is missing."""
+    commit, source = translator_commit(pack)
+    info: dict[str, Any] = {"name": pack.name, "status": "unknown", "stale": False, "allow_stale": bool(allow_stale),
+                            "translator_commit": commit, "commit_source": source, "missing": []}
+    if commit is None:
+        info["reason"] = "no stamp or build-info with the translator commit"
+        return info
+    verdicts = [(label, is_ancestor(repo, fix, commit)) for fix, label in requirements]
+    info["missing"] = [label for label, ok in verdicts if ok is False]
+    if info["missing"]:
+        info["status"], info["stale"] = "stale", True
+    elif any(ok is None for _, ok in verdicts):
+        info["reason"] = "translator commit or required fix not in this checkout (git fetch)"
+    else:
+        info["status"] = "fresh"
+    return info
+
+
+def warning_line(info: dict[str, Any] | None, prefix: str = "[pack]") -> str | None:
+    """One line for the console / digest; None for a fresh pack."""
+    if not info or info.get("status") == "fresh":
+        return None
+    name, commit = info.get("name"), (info.get("translator_commit") or "")[:12]
+    if info.get("stale"):
+        text = (f"{prefix} WARNING: shader pack {name} was built by translator {commit} without "
+                + "; ".join(info["missing"]) + ". Rebuild it (tools\\build_shader_pack.ps1)")
+        return text + (" (--allow-stale-pack: accepted)." if info.get("allow_stale") else
+                       " or pass --allow-stale-pack to accept it.")
+    return f"{prefix} note: cannot tell which translator built shader pack {name} ({info.get('reason')})."
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("pack", type=Path)
+    p.add_argument("--repo", type=Path, default=REPO)
+    p.add_argument("--json", action="store_true")
+    args = p.parse_args(argv)
+    info = check_pack(args.pack, args.repo)
+    print(json.dumps(info, indent=2) if args.json else (warning_line(info) or f"shader pack {info['name']}: fresh"))
+    return 1 if info["stale"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

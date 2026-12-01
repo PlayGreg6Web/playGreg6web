@@ -53,7 +53,9 @@ What it does, in order:
    `--gpu-capture-payloads`, `--gpu-capture-thin-uploads N`, `--gpu-capture-start-ms N` (frames start
    late; objects and the newest writes are kept), `--gpu-capture-start-at-script` (frames start at
    the script's `capture` step: the presets' list screen), `--dump-pipelines DIR` and everything
-   after `--` are passed through.
+   after `--` are passed through. A `--shader-pack` built by a translator without the required
+   fixes (tools/shader_pack_freshness.py) is warned about and recorded as `shader_pack.stale` in the
+   report; `--allow-stale-pack` accepts it.
 3. The run lands in `<runs-dir>/<name>/`: `boot-report.json`, `summary.txt` (the harness text
    summary), `boot.log` (stdout and stderr), `capture.pg6trace` (+ `.json`, with a GPU capture),
    `input-script.txt` (with an input script), `import-trace.txt` (`--import-trace`),
@@ -104,6 +106,7 @@ import find_chrome  # noqa: E402
 import guest_symbols  # noqa: E402
 import screen_flow  # noqa: E402
 import screen_timeline  # noqa: E402
+import shader_pack_freshness  # noqa: E402
 import stop_message  # noqa: E402
 import clean_build_dirs  # noqa: E402
 import data_root  # noqa: E402
@@ -1045,6 +1048,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--watchdog-ms", type=int, help="harness --watchdog-ms (default from the preset)")
     p.add_argument("--input-script", type=Path, help="input script file (overrides the preset's)")
     p.add_argument("--shader-pack", type=Path, help="WGPK shader pack")
+    p.add_argument("--allow-stale-pack", action="store_true",
+                   help="accept a --shader-pack built by a translator older than the required fixes "
+                        "(tools/shader_pack_freshness.py); the run only warns either way, tools/boot_ab.py refuses")
     p.add_argument("--gpu-capture-frames", type=int, metavar="N", help="capture N frames into the run directory")
     p.add_argument("--gpu-capture-payloads", action="store_true", help="keep payloads in the capture")
     p.add_argument("--gpu-capture-thin-uploads", type=int, metavar="N",
@@ -1318,6 +1324,12 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
         cmd += ["--input-script", str(script_path)]
     if args.shader_pack:
         cmd += ["--shader-pack", str(args.shader_pack)]
+    pack_info = pack_line = None
+    if args.shader_pack:
+        pack_info = shader_pack_freshness.check_pack(Path(args.shader_pack), repo, allow_stale=args.allow_stale_pack)
+        pack_line = shader_pack_freshness.warning_line(pack_info, "[run]")
+        if pack_line:
+            print(pack_line, file=sys.stderr)
     if args.bcpack_tables:
         if not args.dry_run and not args.bcpack_tables.is_file():
             raise RunnerError(f"--bcpack-tables: file not found: {args.bcpack_tables}")
@@ -1469,6 +1481,8 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
         hs_md = None
     annotate_report(report, args.preset, run_dir.name, cmd[len(harness_command(harness)):], harness, hs_md)
     report["boot_lock"] = lock_info
+    if pack_info is not None:
+        report["shader_pack"] = pack_info
     host_load.annotate(
         report, host_start, host_window, tls_ref_ms=args.host_load_tls_ref_ms, factor=args.host_load_factor,
         first_present_ref_ms=args.host_load_first_present_ref_s * 1000,
@@ -1524,6 +1538,8 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
     load_lines = host_load.warning_lines(report)
     if load_lines:
         text += NL + NL.join(load_lines)
+    if pack_line:
+        text += NL + pack_line
     (run_dir / "digest.txt").write_text(text + "\n", encoding="utf-8")
     print(text)
     try:
