@@ -340,8 +340,16 @@ bool ReadbackGate::park(std::function<void()> release) {
     ++st.signals_held_;
     ++st.wake_gen_;
     count_work(Work::ReadbackSignalsHeld);
-    start_poller_locked();
+    std::thread retired_poller = start_poller_locked();
     st.cv_.notify_all();
+    lock.unlock();
+    if (retired_poller.joinable()) {
+        if (retired_poller.get_id() == std::this_thread::get_id()) {
+            retired_poller.detach();
+        } else {
+            retired_poller.join();
+        }
+    }
     return true;
 }
 
@@ -441,13 +449,19 @@ size_t ReadbackGate::poll() {
     return poll_state(st);
 }
 
-void ReadbackGate::start_poller_locked() {
-    if (poller_.joinable()) {
-        return;
+std::thread ReadbackGate::start_poller_locked() {
+    if (state_->poller_running_) {
+        return {};
     }
+    std::thread previous;
+    if (poller_.joinable()) {
+        previous = std::move(poller_);
+    }
+    state_->poller_running_ = true;
     // Titles poll the fence's completed-value word directly, so releases cannot wait for an API call.
     // Use adaptive backoff so active completions wake quickly (~250 us) while idle or stalled
-    // readbacks never busy-spin or waste CPU.
+    // readbacks never busy-spin or waste CPU. Once parked_ stays empty for the idle-retirement
+    // timeout (default 1000 ms), retire cleanly so the Wasm64 thread budget returns to 0.
     std::shared_ptr<State> st = state_;
     poller_ = std::thread([st = std::move(st)] {
         playgta6::os::ScopedRuntimeWasmThread wasm_thread_scope;
@@ -462,9 +476,19 @@ void ReadbackGate::start_poller_locked() {
         while (!st->stop_) {
             if (st->parked_.empty()) {
                 poll_us = kMinPollUs;
-                st->cv_.wait(lock, [&st] { return st->stop_ || !st->parked_.empty(); });
+                const uint64_t tgen = st->poller_timeout_gen_;
+                const auto idle_timeout = st->poller_idle_retire_timeout_;
+                const bool woken = st->cv_.wait_for(lock, idle_timeout, [&st, tgen] {
+                    return st->stop_ || !st->parked_.empty() || st->poller_timeout_gen_ != tgen;
+                });
                 if (st->stop_) {
                     break;
+                }
+                if (!woken && st->parked_.empty()) {
+                    break;
+                }
+                if (st->parked_.empty()) {
+                    continue;
                 }
             }
             // If notify() or park() bumped wake_gen_, poll immediately before sleeping so consumer
@@ -509,7 +533,9 @@ void ReadbackGate::start_poller_locked() {
                 poll_us = std::min<int64_t>(poll_us * 2, kMaxPollUs);
             }
         }
+        st->poller_running_ = false;
     });
+    return previous;
 }
 
 ReadbackGate::Stats ReadbackGate::stats() const {
@@ -557,6 +583,21 @@ bool ReadbackGate::seed_sequence_for_testing(uint64_t base_seq) {
         slot = ReadbackSlot{};
     }
     return true;
+}
+
+bool ReadbackGate::poller_running_for_tests() const {
+    std::lock_guard<std::mutex> lock(state_->mutex_);
+    return state_->poller_running_;
+}
+
+void ReadbackGate::set_poller_idle_retire_timeout_for_tests(std::chrono::milliseconds timeout) {
+    {
+        std::lock_guard<std::mutex> lock(state_->mutex_);
+        state_->poller_idle_retire_timeout_ =
+            timeout.count() > 0 ? timeout : kDefaultPollerIdleRetireTimeout;
+        ++state_->poller_timeout_gen_;
+    }
+    state_->cv_.notify_all();
 }
 
 }  // namespace playgta6::gpu::d3d12_guest

@@ -3,6 +3,7 @@
 #include "os/runtime_thread_counter.h"
 #include "os/thread_name.h"
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <unordered_map>
@@ -600,6 +601,16 @@ public:
         return live_workers_.load(std::memory_order_acquire);
     }
 
+    void set_idle_retire_timeout(std::chrono::milliseconds timeout) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            idle_retire_timeout_ =
+                timeout.count() > 0 ? timeout : XTaskQueue::kDefaultSharedPoolIdleRetireTimeout;
+            ++timeout_gen_;
+        }
+        cv_.notify_all();
+    }
+
     // Helps execute one queued token if called from a shared worker currently waiting inside
     // terminate_port, preventing pool exhaustion deadlock if all workers terminate other queues.
     bool help_one() {
@@ -626,6 +637,7 @@ public:
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 stopping_ = true;
+                exited_ids_.clear();
             }
             cv_.notify_all();
             to_join.swap(workers_);
@@ -643,16 +655,41 @@ private:
 
     void grow() {
         std::lock_guard<std::mutex> join_lock(join_mutex_);
+        std::vector<std::thread> to_join;
+        std::vector<std::thread::id> exited;
+        bool spawn = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (stopping_ || ready_.size() <= idle_ || worker_count_ >= kMaxWorkers) {
-                return;
+            if (!exited_ids_.empty()) {
+                exited.swap(exited_ids_);
             }
-            ++idle_;
-            ++worker_count_;
-            live_workers_.store(worker_count_, std::memory_order_release);
+            if (!stopping_ && ready_.size() > idle_ && worker_count_ < kMaxWorkers) {
+                ++idle_;
+                ++worker_count_;
+                live_workers_.store(worker_count_, std::memory_order_release);
+                spawn = true;
+            }
         }
-        workers_.emplace_back([this]() { worker_loop(); });
+        if (!exited.empty()) {
+            for (auto it = workers_.begin(); it != workers_.end();) {
+                if (std::find(exited.begin(), exited.end(), it->get_id()) != exited.end()) {
+                    to_join.push_back(std::move(*it));
+                    it = workers_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (spawn) {
+            workers_.emplace_back([this]() { worker_loop(); });
+        }
+        // Retired threads have already broken out of worker_loop() and released mutex_, so joining
+        // them here under join_mutex_ cannot deadlock and ensures ~SharedTaskPool() waits for them.
+        for (auto& w : to_join) {
+            if (w.joinable()) {
+                w.join();
+            }
+        }
     }
 
     void worker_loop() {
@@ -662,9 +699,31 @@ private:
         std::unique_lock<std::mutex> lock(mutex_);
         while (true) {
             if (ready_.empty()) {
-                cv_.wait(lock, [&]() { return !ready_.empty() || stopping_; });
+                const uint64_t gen = timeout_gen_;
+                const auto timeout = idle_retire_timeout_;
+                const bool woken = cv_.wait_for(lock, timeout, [&]() {
+                    return !ready_.empty() || stopping_ || timeout_gen_ != gen;
+                });
                 if (ready_.empty()) {
                     if (stopping_) {
+                        if (idle_ > 0) {
+                            --idle_;
+                        }
+                        if (worker_count_ > 0) {
+                            --worker_count_;
+                        }
+                        live_workers_.store(worker_count_, std::memory_order_release);
+                        break;
+                    }
+                    if (!woken) {
+                        if (idle_ > 0) {
+                            --idle_;
+                        }
+                        if (worker_count_ > 0) {
+                            --worker_count_;
+                        }
+                        live_workers_.store(worker_count_, std::memory_order_release);
+                        exited_ids_.push_back(std::this_thread::get_id());
                         break;
                     }
                     continue;
@@ -697,7 +756,10 @@ private:
     std::atomic<size_t> ready_count_{0};
     size_t idle_ = 0;
     size_t worker_count_ = 0;
+    std::chrono::milliseconds idle_retire_timeout_{XTaskQueue::kDefaultSharedPoolIdleRetireTimeout};
+    uint64_t timeout_gen_ = 0;
     bool stopping_ = false;
+    std::vector<std::thread::id> exited_ids_;
 
     std::mutex join_mutex_;
     std::vector<std::thread> workers_;
@@ -790,6 +852,10 @@ std::unique_ptr<XTaskQueue> XTaskQueue::create_dedicated_pool(uint32_t max_worke
 
 size_t XTaskQueue::shared_pool_worker_count() {
     return SharedTaskPool::instance().worker_count();
+}
+
+void XTaskQueue::set_shared_pool_idle_retire_timeout_for_tests(std::chrono::milliseconds timeout) {
+    SharedTaskPool::instance().set_idle_retire_timeout(timeout);
 }
 
 XTaskQueue::~XTaskQueue() {
@@ -1247,15 +1313,30 @@ void DelayTimer::schedule(uint64_t group_tag, uint64_t item_tag, uint32_t delay_
         return;
     }
     const auto due = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!thread_.joinable()) {
-        stop_ = false;
-        thread_ = std::thread([this]() { run(); });
+    std::vector<std::thread> to_join;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!retired_.empty()) {
+            to_join.swap(retired_);
+        }
+        if (!running_) {
+            if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id()) {
+                to_join.push_back(std::move(thread_));
+            }
+            stop_ = false;
+            running_ = true;
+            thread_ = std::thread([this]() { run(); });
+        }
+        const bool wake = items_.empty() || due < items_.begin()->first;
+        items_.emplace(due, Item{group_tag, item_tag, std::move(cb)});
+        if (wake) {
+            cv_.notify_one();
+        }
     }
-    const bool wake = items_.empty() || due < items_.begin()->first;
-    items_.emplace(due, Item{group_tag, item_tag, std::move(cb)});
-    if (wake) {
-        cv_.notify_one();
+    for (auto& old : to_join) {
+        if (old.joinable()) {
+            old.join();
+        }
     }
 }
 
@@ -1288,22 +1369,28 @@ void DelayTimer::cancel_matching(uint64_t group_tag, uint64_t item_tag, bool inv
 
 void DelayTimer::shutdown(bool invoke_canceled) {
     std::vector<Item> pending;
-    std::thread old;
+    std::vector<std::thread> to_join;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_ = true;
+        running_ = false;
         for (auto& [due, item] : items_) {
             (void)due;
             pending.push_back(std::move(item));
         }
         items_.clear();
+        if (!retired_.empty()) {
+            to_join.swap(retired_);
+        }
         if (thread_.joinable() && thread_.get_id() != std::this_thread::get_id()) {
-            old = std::move(thread_);
+            to_join.push_back(std::move(thread_));
         }
         cv_.notify_all();
     }
-    if (old.joinable()) {
-        old.join();
+    for (auto& old : to_join) {
+        if (old.joinable()) {
+            old.join();
+        }
     }
     if (invoke_canceled) {
         for (Item& item : pending) {
@@ -1316,7 +1403,16 @@ void DelayTimer::shutdown(bool invoke_canceled) {
 
 bool DelayTimer::thread_running() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return thread_.joinable();
+    return running_;
+}
+
+void DelayTimer::set_idle_retire_timeout_for_tests(std::chrono::milliseconds timeout) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        idle_retire_timeout_ = timeout.count() > 0 ? timeout : kDefaultIdleRetireTimeout;
+        ++timeout_gen_;
+    }
+    cv_.notify_all();
 }
 
 void DelayTimer::run() {
@@ -1325,7 +1421,18 @@ void DelayTimer::run() {
     std::unique_lock<std::mutex> lock(mutex_);
     while (!stop_) {
         if (items_.empty()) {
-            cv_.wait(lock, [this]() { return stop_ || !items_.empty(); });
+            const uint64_t gen = timeout_gen_;
+            const auto timeout = idle_retire_timeout_;
+            const bool woken = cv_.wait_for(lock, timeout, [this, gen]() {
+                return stop_ || !items_.empty() || timeout_gen_ != gen;
+            });
+            if (!woken && !stop_ && items_.empty()) {
+                running_ = false;
+                if (thread_.joinable() && thread_.get_id() == std::this_thread::get_id()) {
+                    retired_.push_back(std::move(thread_));
+                }
+                return;
+            }
             continue;
         }
         auto it = items_.begin();

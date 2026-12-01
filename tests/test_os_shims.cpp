@@ -22,6 +22,12 @@
 #include "os/runtime_thread_counter.h"
 #include "os/threading.h"
 #include "os/vmem.h"
+#include "os/xbox_scarlett_guest.h"
+#include "wasm_boot.h"
+
+namespace playgta6::os::scarlett::guest_api {
+void set_dstorage_idle_retire_timeout_ms_for_tests(uint32_t timeout_ms);
+}  // namespace playgta6::os::scarlett::guest_api
 
 namespace {
 
@@ -1040,6 +1046,130 @@ void test_runtime_wasm_thread_counter() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 8. Runtime helper pool idle-retirement & respawn tests (#2419, #663)
+// ---------------------------------------------------------------------------
+
+void test_runtime_thread_pool_idle_retirement() {
+    using namespace playgta6::os;
+    namespace ga = playgta6::os::scarlett::guest_api;
+
+    static_assert(XTaskQueue::kDefaultSharedPoolIdleRetireTimeout == std::chrono::milliseconds(2000));
+    static_assert(DelayTimer::kDefaultIdleRetireTimeout == std::chrono::milliseconds(2000));
+    static_assert(playgta6::boot::kDefaultDStorageWorkerThreads == 2u);
+
+    auto wait_until = [](auto pred, std::chrono::milliseconds limit = std::chrono::milliseconds(3000)) -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + limit;
+        while (!pred()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return true;
+    };
+
+    // Restore production idle timeouts even on early failure.
+    struct TimeoutRestore {
+        ~TimeoutRestore() {
+            XTaskQueue::set_shared_pool_idle_retire_timeout_for_tests(std::chrono::milliseconds(0));
+            DelayTimer::instance().set_idle_retire_timeout_for_tests(std::chrono::milliseconds(0));
+            ga::reset_xbox_scarlett_guest();
+        }
+    } restore;
+
+    // 8a. SharedTaskPool (`pg6-xtask-pool`): retires to 0 workers + 0 wasm runtime threads when
+    //     idle, then cleanly respawns and completes subsequent work without stranding items.
+    {
+        XTaskQueue::set_shared_pool_idle_retire_timeout_for_tests(std::chrono::milliseconds(30));
+        // Drain any workers left alive by earlier tests in this binary.
+        CHECK(wait_until([]() {
+            return XTaskQueue::shared_pool_worker_count() == 0u && live_runtime_wasm_thread_count() == 0u;
+        }));
+
+        for (int cycle = 0; cycle < 2; ++cycle) {
+            reset_runtime_wasm_thread_peak();
+            XTaskQueue q(XTaskQueue::DispatchMode::ThreadPool, XTaskQueue::DispatchMode::Manual);
+            constexpr int kItems = 24;
+            std::atomic<int> completed{0};
+            std::atomic<uint32_t> peak_observed{0};
+            for (int i = 0; i < kItems; ++i) {
+                CHECK(q.submit_work([&]() {
+                    const uint32_t live = live_runtime_wasm_thread_count();
+                    uint32_t prev = peak_observed.load(std::memory_order_relaxed);
+                    while (live > prev &&
+                           !peak_observed.compare_exchange_weak(prev, live, std::memory_order_relaxed)) {
+                    }
+                    completed.fetch_add(1, std::memory_order_acq_rel);
+                }));
+            }
+            CHECK(wait_until([&]() { return completed.load(std::memory_order_acquire) == kItems; }));
+            CHECK(peak_observed.load(std::memory_order_relaxed) >= 1u);
+            q.terminate(true, false);
+
+            CHECK(wait_until([]() {
+                return XTaskQueue::shared_pool_worker_count() == 0u && live_runtime_wasm_thread_count() == 0u;
+            }));
+            CHECK(peak_runtime_wasm_thread_count() >= 1u);
+        }
+    }
+
+    // 8b. DelayTimer (`pg6-delay-timer`): retires to 0 threads when idle, then cleanly respawns
+    //     on subsequent schedule() calls.
+    {
+        DelayTimer& timer = DelayTimer::instance();
+        timer.shutdown(false);
+        timer.set_idle_retire_timeout_for_tests(std::chrono::milliseconds(30));
+        CHECK(!timer.thread_running());
+        CHECK(live_runtime_wasm_thread_count() == 0u);
+
+        for (int cycle = 0; cycle < 2; ++cycle) {
+            reset_runtime_wasm_thread_peak();
+            std::atomic<int> fired{0};
+            timer.schedule(0xBEEF0000ULL + static_cast<uint64_t>(cycle), 1u, 5u, [&](bool canceled) {
+                if (!canceled) {
+                    fired.fetch_add(1, std::memory_order_acq_rel);
+                }
+            });
+            CHECK(timer.thread_running());
+            CHECK(wait_until([&]() { return fired.load(std::memory_order_acquire) == 1; }));
+            CHECK(wait_until([&]() {
+                return !timer.thread_running() && live_runtime_wasm_thread_count() == 0u;
+            }));
+            CHECK(peak_runtime_wasm_thread_count() >= 1u);
+        }
+        timer.shutdown(false);
+        CHECK(!timer.thread_running());
+    }
+
+    // 8c. DirectStorage Scheduler (`pg6-dstorage`): retires workers to 0 when idle and cleanly
+    //     respawns + completes new parallel batches afterward.
+    {
+        ga::reset_xbox_scarlett_guest();
+        ga::set_dstorage_worker_threads(2);
+        ga::set_dstorage_idle_retire_timeout_ms_for_tests(30u);
+        CHECK(ga::dstorage_active_worker_count() == 0u);
+        CHECK(live_runtime_wasm_thread_count() == 0u);
+
+        static std::atomic<int> g_ds_items{0};
+        for (int cycle = 0; cycle < 2; ++cycle) {
+            reset_runtime_wasm_thread_peak();
+            g_ds_items.store(0, std::memory_order_relaxed);
+            ga::dstorage_parallel_for_tests(32u, [](size_t) {
+                g_ds_items.fetch_add(1, std::memory_order_relaxed);
+            });
+            CHECK(g_ds_items.load(std::memory_order_acquire) == 32);
+            CHECK(wait_until([]() {
+                return ga::dstorage_active_worker_count() == 0u && live_runtime_wasm_thread_count() == 0u;
+            }));
+            CHECK(peak_runtime_wasm_thread_count() >= 1u);
+        }
+        ga::reset_xbox_scarlett_guest();
+        CHECK(ga::dstorage_active_worker_count() == 0u);
+        CHECK(live_runtime_wasm_thread_count() == 0u);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1051,6 +1181,7 @@ int main() {
     test_game_input_reader();
     test_httpfs_mailbox();
     test_runtime_wasm_thread_counter();
+    test_runtime_thread_pool_idle_retirement();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "os_shim_tests failed with %d failure(s)\n", g_failures);

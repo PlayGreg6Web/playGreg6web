@@ -65,6 +65,8 @@ public:
     static constexpr size_t kMinRingCapacity = 16;
     static constexpr size_t kMaxRingCapacity = 16384;
     static constexpr size_t kKindCount = static_cast<size_t>(ReadbackKind::Count);
+    // Default idle timeout after which an empty ReadbackGate poller thread retires cleanly (#2419, #663).
+    static constexpr std::chrono::milliseconds kDefaultPollerIdleRetireTimeout{1000};
 
     struct Stats {
         uint64_t issued = 0;
@@ -152,6 +154,10 @@ public:
     // readbacks or signals are pending) so 32-bit wraparound can be exercised deterministically.
     bool seed_sequence_for_testing(uint64_t base_seq);
 
+    // Test helpers: inspect poller liveness and override its idle-retirement timeout (<= 0 resets).
+    bool poller_running_for_tests() const;
+    void set_poller_idle_retire_timeout_for_tests(std::chrono::milliseconds timeout);
+
 private:
     struct Parked {
         uint64_t needed;  // completion count that releases it
@@ -182,6 +188,9 @@ private:
         mutable std::mutex mutex_;
         std::condition_variable cv_;
         bool stop_ = false;
+        bool poller_running_ = false;
+        std::chrono::milliseconds poller_idle_retire_timeout_{kDefaultPollerIdleRetireTimeout};
+        uint64_t poller_timeout_gen_ = 0;
         bool releasing_ = false;
         std::thread::id releasing_thread_{};
         uint64_t wake_gen_ = 0;
@@ -220,7 +229,9 @@ private:
     static uint64_t peek_completed_locked(const State& st);
     static uint64_t completed_locked(State& st);
     static size_t poll_state(State& st);
-    void start_poller_locked();
+    // Ensures a live poller thread is running. Returns any previously retired poller thread handle
+    // so the caller can join it outside state_->mutex_.
+    std::thread start_poller_locked();
     ReadbackSlot issue_slot_impl(uint64_t guest_va, uint64_t bytes, ReadbackKind kind, uint32_t tag,
                                  std::function<void()> on_complete = {});
 

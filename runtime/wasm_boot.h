@@ -29,7 +29,7 @@ inline constexpr uint32_t kDefaultWasmWgpuFeatures =
     gpu::pso::WgpuFeature::TextureFormatsTier1 |
     gpu::pso::WgpuFeature::Bgra8UnormStorage |
     gpu::pso::WgpuFeature::Float32Filterable;
-inline constexpr uint32_t kDefaultDStorageWorkerThreads = 4;
+inline constexpr uint32_t kDefaultDStorageWorkerThreads = 2;
 // Default HTTPFS path for user-supplied BCPack texture tables (docs/BCPACK.md).
 inline constexpr const char* kDefaultWasmBcpackTablesPath = "/data/bcpack.pg6bcpak";
 // Hard upper bound for browser BCPack table reads (real v1 files are ~78 KiB).

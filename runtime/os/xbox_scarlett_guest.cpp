@@ -1152,10 +1152,20 @@ class DStorageQueue;
 // batch fan out across idle workers on the same pool).
 class Scheduler {
 public:
+    static constexpr uint32_t kDefaultIdleRetireTimeoutMs = 2000u;
+
     void post(com::Ref<DStorageQueue> queue);
     void shutdown();
     uint32_t active_worker_count() const noexcept {
         return active_worker_count_.load(std::memory_order_acquire);
+    }
+    void set_idle_retire_timeout_ms(uint32_t timeout_ms) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            idle_retire_timeout_ms_ = timeout_ms > 0u ? timeout_ms : kDefaultIdleRetireTimeoutMs;
+            ++timeout_gen_;
+        }
+        cv_.notify_all();
     }
 
     // Runs `fn(index, worker_reader)` for every index in [0, count) across the worker pool.
@@ -1224,7 +1234,10 @@ private:
     CircularRing<com::Ref<DStorageQueue>> ready_;
     std::vector<ParallelJob*> active_jobs_;
     std::vector<std::thread> threads_;
+    std::vector<std::thread> retired_;
     size_t idle_workers_ = 0;
+    uint32_t idle_retire_timeout_ms_ = kDefaultIdleRetireTimeoutMs;
+    uint64_t timeout_gen_ = 0;
     std::atomic<uint32_t> active_worker_count_{0};
     std::atomic<bool> has_ready_queue_{false};
     bool stop_ = false;
@@ -1542,19 +1555,30 @@ void Scheduler::spawn_workers_locked(size_t target) {
 }
 
 void Scheduler::post(com::Ref<DStorageQueue> queue) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    ready_.push_back(std::move(queue));
-    has_ready_queue_.store(true, std::memory_order_relaxed);
-    const uint32_t want = configured_worker_limit();
-    // Spawn workers lazily on demand: 1 worker for a lone sequential batch, growing up to `want`
-    // only when multiple ready queues or intra-batch parallel jobs need extra workers.
-    if (threads_.empty()) {
-        spawn_workers_locked(1u);
-    } else if (ready_.size() > idle_workers_ && threads_.size() < want) {
-        const size_t deficit = ready_.size() - idle_workers_;
-        spawn_workers_locked(std::min<size_t>(want, threads_.size() + deficit));
+    std::vector<std::thread> to_join;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!retired_.empty()) {
+            to_join.swap(retired_);
+        }
+        ready_.push_back(std::move(queue));
+        has_ready_queue_.store(true, std::memory_order_relaxed);
+        const uint32_t want = configured_worker_limit();
+        // Spawn workers lazily on demand: 1 worker for a lone sequential batch, growing up to `want`
+        // only when multiple ready queues or intra-batch parallel jobs need extra workers.
+        if (threads_.empty()) {
+            spawn_workers_locked(1u);
+        } else if (ready_.size() > idle_workers_ && threads_.size() < want) {
+            const size_t deficit = ready_.size() - idle_workers_;
+            spawn_workers_locked(std::min<size_t>(want, threads_.size() + deficit));
+        }
+        cv_.notify_one();
     }
-    cv_.notify_one();
+    for (std::thread& t : to_join) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
 }
 
 Scheduler::ParallelJob* Scheduler::claim_job_locked(bool leaf_only) {
@@ -1605,8 +1629,12 @@ void Scheduler::run_parallel_impl(size_t count,
     job.count = count;
     job.is_leaf = is_leaf;
 
+    std::vector<std::thread> to_join;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!retired_.empty()) {
+            to_join.swap(retired_);
+        }
         if (active_jobs_.capacity() < 16u) {
             active_jobs_.reserve(16u);
         }
@@ -1633,21 +1661,28 @@ void Scheduler::run_parallel_impl(size_t count,
         fn(ctx, idx, caller_reader);
     }
 
-    std::unique_lock<std::mutex> lock(mutex_);
-    auto it = std::find(active_jobs_.begin(), active_jobs_.end(), &job);
-    if (it != active_jobs_.end()) {
-        active_jobs_.erase(it);
-    }
-    while (job.active_helpers.load(std::memory_order_acquire) != 0u) {
-        if (!is_leaf) {
-            if (ParallelJob* leaf = claim_job_locked(/*leaf_only=*/true)) {
-                lock.unlock();
-                run_helper_job(leaf, caller_reader, &job);
-                lock.lock();
-                continue;
-            }
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        auto it = std::find(active_jobs_.begin(), active_jobs_.end(), &job);
+        if (it != active_jobs_.end()) {
+            active_jobs_.erase(it);
         }
-        done_cv_.wait(lock);
+        while (job.active_helpers.load(std::memory_order_acquire) != 0u) {
+            if (!is_leaf) {
+                if (ParallelJob* leaf = claim_job_locked(/*leaf_only=*/true)) {
+                    lock.unlock();
+                    run_helper_job(leaf, caller_reader, &job);
+                    lock.lock();
+                    continue;
+                }
+            }
+            done_cv_.wait(lock);
+        }
+    }
+    for (std::thread& t : to_join) {
+        if (t.joinable()) {
+            t.join();
+        }
     }
 }
 
@@ -1655,6 +1690,7 @@ void Scheduler::worker() {
     playgta6::os::ScopedRuntimeWasmThread wasm_thread_scope;
     playgta6::os::name_this_thread(L"pg6-dstorage");
     HostReader reader;
+    auto idle_since = std::chrono::steady_clock::now();
     for (;;) {
         com::Ref<DStorageQueue> queue;
         ParallelJob* helper_job = nullptr;
@@ -1672,14 +1708,41 @@ void Scheduler::worker() {
                 return false;
             };
             if (!has_work()) {
+                const uint64_t tgen = timeout_gen_;
+                const auto retire_timeout = std::chrono::milliseconds(idle_retire_timeout_ms_);
+                auto wake_pred = [&] { return has_work() || timeout_gen_ != tgen; };
                 if (reader.has_retained_buffers()) {
-                    if (!cv_.wait_for(lock, kIdleTrimTimeout, has_work)) {
+                    const auto trim_timeout = std::min(kIdleTrimTimeout, retire_timeout);
+                    const auto trim_deadline = idle_since + trim_timeout;
+                    if (!cv_.wait_until(lock, trim_deadline, wake_pred)) {
                         lock.unlock();
                         reader.release_all_buffers();
                         continue;
                     }
+                    if (!has_work()) {
+                        continue;
+                    }
                 } else {
-                    cv_.wait(lock, has_work);
+                    const auto retire_deadline = idle_since + retire_timeout;
+                    if (!cv_.wait_until(lock, retire_deadline, wake_pred)) {
+                        if (idle_workers_ > 0) {
+                            --idle_workers_;
+                        }
+                        const auto self_id = std::this_thread::get_id();
+                        for (auto it = threads_.begin(); it != threads_.end(); ++it) {
+                            if (it->get_id() == self_id) {
+                                retired_.push_back(std::move(*it));
+                                threads_.erase(it);
+                                break;
+                            }
+                        }
+                        active_worker_count_.store(static_cast<uint32_t>(threads_.size()),
+                                                   std::memory_order_release);
+                        return;
+                    }
+                    if (!has_work()) {
+                        continue;
+                    }
                 }
             }
             if (!ready_.empty()) {
@@ -1711,11 +1774,15 @@ void Scheduler::worker() {
                 std::lock_guard<std::mutex> lock(mutex_);
                 ++idle_workers_;
             }
+            idle_since = std::chrono::steady_clock::now();
             // Dropping the reference here may destroy the queue (outside the scheduler lock).
         } else if (helper_job != nullptr) {
             run_helper_job(helper_job, reader, nullptr);
-            std::lock_guard<std::mutex> lock(mutex_);
-            ++idle_workers_;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++idle_workers_;
+            }
+            idle_since = std::chrono::steady_clock::now();
         }
     }
 }
@@ -1726,12 +1793,20 @@ void Scheduler::shutdown() {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_ = true;
         threads.swap(threads_);
+        if (!retired_.empty()) {
+            for (std::thread& t : retired_) {
+                threads.push_back(std::move(t));
+            }
+            retired_.clear();
+        }
         active_worker_count_.store(0u, std::memory_order_release);
     }
     cv_.notify_all();
     done_cv_.notify_all();
     for (std::thread& t : threads) {
-        t.join();  // workers drain the ready list first
+        if (t.joinable()) {
+            t.join();  // workers drain the ready list first
+        }
     }
     CircularRing<com::Ref<DStorageQueue>> left;
     {
@@ -2475,6 +2550,10 @@ uint32_t dstorage_active_worker_count() {
     return scheduler().active_worker_count();
 }
 
+void set_dstorage_idle_retire_timeout_ms_for_tests(uint32_t timeout_ms) {
+    scheduler().set_idle_retire_timeout_ms(timeout_ms);
+}
+
 void set_dstorage_coalescing(uint64_t max_gap, uint64_t max_span) {
     counters().max_gap.store(max_gap, std::memory_order_relaxed);
     counters().max_span.store(max_span, std::memory_order_relaxed);
@@ -2512,6 +2591,7 @@ void register_xbox_scarlett_guest_exports() {
 
 void reset_xbox_scarlett_guest() {
     scheduler().shutdown();
+    scheduler().set_idle_retire_timeout_ms(0u);
     g_active_batches.store(0u, std::memory_order_relaxed);
     g_worker_busy_since_ms.store(0, std::memory_order_relaxed);
     detail::reset_input_guest();

@@ -106,6 +106,8 @@ public:
 
     // Upper bound on process-wide shared XTaskQueue worker threads (lazy-started on first submit).
     static constexpr size_t kMaxSharedPoolWorkers = 4;
+    // Default idle timeout after which unused shared XTaskQueue workers retire cleanly (#2419, #663).
+    static constexpr std::chrono::milliseconds kDefaultSharedPoolIdleRetireTimeout{2000};
 
     explicit XTaskQueue(DispatchMode work_mode = DispatchMode::Manual,
                         DispatchMode completion_mode = DispatchMode::Manual,
@@ -122,6 +124,9 @@ public:
 
     // Current number of live worker threads in the process-wide shared XTaskQueue pool.
     static size_t shared_pool_worker_count();
+
+    // Test hook: overrides the shared pool's idle retirement timeout (<= 0 resets to default).
+    static void set_shared_pool_idle_retire_timeout_for_tests(std::chrono::milliseconds timeout);
 
     XTaskQueue(const XTaskQueue&) = delete;
     XTaskQueue& operator=(const XTaskQueue&) = delete;
@@ -246,6 +251,7 @@ private:
 class DelayTimer {
 public:
     using Callback = std::function<void(bool canceled)>;
+    static constexpr std::chrono::milliseconds kDefaultIdleRetireTimeout{2000};
 
     static DelayTimer& instance();
 
@@ -260,6 +266,9 @@ public:
     void shutdown(bool invoke_canceled = false);
 
     bool thread_running() const;
+
+    // Test hook: overrides the idle retirement timeout (<= 0 resets to default).
+    void set_idle_retire_timeout_for_tests(std::chrono::milliseconds timeout);
 
 private:
     DelayTimer() = default;
@@ -279,6 +288,10 @@ private:
     std::condition_variable cv_;
     std::multimap<std::chrono::steady_clock::time_point, Item> items_;
     std::thread thread_;
+    std::vector<std::thread> retired_;
+    std::chrono::milliseconds idle_retire_timeout_{kDefaultIdleRetireTimeout};
+    uint64_t timeout_gen_ = 0;
+    bool running_ = false;
     bool stop_ = false;
 };
 

@@ -1469,9 +1469,10 @@ void test_wgpu_features_and_dstorage_defaults() {
     namespace dx = playgta6::gpu::d3d12_xs_exports;
     namespace pso = playgta6::gpu::pso;
 
-    // 1. Default WasmBootConfig enables negotiated WebGPU features and 4 DirectStorage workers.
+    // 1. Default WasmBootConfig enables negotiated WebGPU features and 2 DirectStorage workers (#2419, #663).
     const WasmBootConfig cfg;
-    CHECK(cfg.dstorage_worker_threads == 4);
+    CHECK(cfg.dstorage_worker_threads == 2);
+    CHECK(cfg.dstorage_worker_threads == playgta6::boot::kDefaultDStorageWorkerThreads);
     CHECK(cfg.wgpu_features == playgta6::boot::kDefaultWasmWgpuFeatures);
     CHECK((cfg.wgpu_features & pso::WgpuFeature::TextureCompressionBc) != 0);
     CHECK((cfg.wgpu_features & pso::WgpuFeature::Depth32FloatStencil8) != 0);
@@ -1495,7 +1496,7 @@ void test_wgpu_features_and_dstorage_defaults() {
                                    {},
                                    {}};
         CHECK(legacy_init.wgpu_features == playgta6::boot::kDefaultWasmWgpuFeatures);
-        CHECK(legacy_init.dstorage_worker_threads == 4);
+        CHECK(legacy_init.dstorage_worker_threads == 2);
     }
 
     // 3. pso::map_texture_format accepts BC1/BC3/BC7, D32_FLOAT_S8X24_UINT, R11G11B10_FLOAT,

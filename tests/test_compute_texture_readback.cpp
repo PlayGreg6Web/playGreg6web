@@ -11,6 +11,7 @@
 #include "gpu/compute_texture_readback.h"
 #include "gpu/d3d12_readback.h"
 #include "gpu/gfx10_detile.h"
+#include "os/runtime_thread_counter.h"
 
 namespace {
 int g_failures = 0;
@@ -231,6 +232,62 @@ void test_readback_gate_fast_paths_and_ring_wrap() {
     CHECK(gate.drain_completed_slots(nullptr, 0) == 1);
     CHECK(gate.drain_completed_slots(nullptr, 0) == 0);
 }
+
+// Verifies ReadbackGate's poller thread (`pg6-readback-poller`) retires cleanly after idle
+// timeout, decrements live_runtime_wasm_thread_count() back to baseline, respawns and completes
+// new parked signals without stranding, and joins cleanly on destruction (#2419, #663).
+void test_readback_poller_idle_retirement() {
+    static_assert(d3d12_guest::ReadbackGate::kDefaultPollerIdleRetireTimeout ==
+                  std::chrono::milliseconds(1000));
+
+    auto wait_until = [](auto pred, std::chrono::milliseconds limit = std::chrono::milliseconds(3000)) -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + limit;
+        while (!pred()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return true;
+    };
+
+    const uint32_t base_live = playgta6::os::live_runtime_wasm_thread_count();
+    {
+        d3d12_guest::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(5000));
+        gate.set_poller_idle_retire_timeout_for_tests(std::chrono::milliseconds(30));
+        auto* done = reinterpret_cast<std::atomic<uint32_t>*>(gate.done_address());
+
+        CHECK(!gate.poller_running_for_tests());
+        CHECK(playgta6::os::live_runtime_wasm_thread_count() == base_live);
+
+        // Two park -> complete -> idle-retire -> respawn cycles.
+        for (int cycle = 0; cycle < 2; ++cycle) {
+            const uint64_t seq = gate.issue64(0, 16, d3d12_guest::ReadbackKind::Buffer,
+                                              static_cast<uint32_t>(cycle + 1));
+            CHECK(seq == static_cast<uint64_t>(cycle + 1));
+            std::atomic<int> released{0};
+            CHECK(gate.park([&] { released.fetch_add(1, std::memory_order_acq_rel); }));
+            CHECK(gate.poller_running_for_tests());
+            CHECK(wait_until([&] {
+                return playgta6::os::live_runtime_wasm_thread_count() >= base_live + 1u;
+            }));
+
+            done->fetch_add(1, std::memory_order_release);
+            gate.notify();
+            CHECK(wait_until([&] { return released.load(std::memory_order_acquire) == 1; }));
+            CHECK(gate.stats().signals_pending == 0);
+
+            // Once parked_ stays empty past the idle timeout, poller retires and releases its
+            // Wasm64 thread slot back to baseline.
+            CHECK(wait_until([&] {
+                return !gate.poller_running_for_tests() &&
+                       playgta6::os::live_runtime_wasm_thread_count() == base_live;
+            }));
+        }
+        // Destructor joins the retired poller handle cleanly without a final park().
+    }
+    CHECK(playgta6::os::live_runtime_wasm_thread_count() == base_live);
+}
 }  // namespace
 
 int main() {
@@ -239,6 +296,7 @@ int main() {
     test_never_fabricated();
     test_gate_completion_callback();
     test_readback_gate_fast_paths_and_ring_wrap();
+    test_readback_poller_idle_retirement();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
