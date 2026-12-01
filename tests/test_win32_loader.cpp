@@ -33,14 +33,17 @@ uint8_t* host(uint64_t va, uint64_t len) {
     return get_vmem_arena()->host_ptr(va, static_cast<size_t>(len));
 }
 
-void fill(uint64_t va, uint64_t len, uint8_t value) {
+// False when the arena refuses the range (nothing was written).
+bool fill(uint64_t va, uint64_t len, uint8_t value) {
     if (len == 0) {
-        return;
+        return true;
     }
     uint8_t* p = host(va, len);
-    if (p != nullptr) {
-        std::memset(p, value, static_cast<size_t>(len));
+    if (p == nullptr) {
+        return false;
     }
+    std::memset(p, value, static_cast<size_t>(len));
+    return true;
 }
 
 bool all_equal(uint64_t va, uint64_t len, uint8_t value) {
@@ -398,8 +401,11 @@ void test_heap_stress() {
     // Per-site counts: a failure of this stress test must say which check fired (it is flaky on CI only).
     static const char* const kSites[] = {"HeapSize/content mismatch on verify", "HeapAlloc returned 0 or misaligned",
                                          "HEAP_ZERO_MEMORY block not zero", "HeapReAlloc returned 0 or misaligned",
-                                         "realloc lost the kept bytes", "HeapFree failed (op)", "HeapFree failed (cleanup)"};
-    std::atomic<int> by_site[7]{};
+                                         "realloc lost the kept bytes", "HeapFree failed (op)", "HeapFree failed (cleanup)",
+                                         "fill refused (host_ptr NULL: nothing written)",
+                                         "block already wrong right after its own fill"};
+    constexpr int kSiteCount = 9;
+    std::atomic<int> by_site[kSiteCount]{};
     auto bad = [&](int site) {
         by_site[site].fetch_add(1);
         errors.fetch_add(1);
@@ -453,6 +459,21 @@ void test_heap_stress() {
         XorShift rng{0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(tid + 1) * 0x1000193ULL)};
 
         int op = 0;
+        // Fills a block and reads it straight back: a block that is wrong here was never written or was
+        // clobbered while this thread wrote it; a block that is only wrong at the later verify was
+        // clobbered afterwards (by another thread's heap or arena work).
+        auto fill_checked = [&](Handle heap, uint64_t addr, uint64_t size, uint8_t tag) {
+            if (!fill(addr, size, tag)) {
+                bad(7);
+                return;
+            }
+            if (!all_equal(addr, size, tag)) {
+                bad(8);
+                describe(Mismatch{8, tid, op, heap == shared_private, false, false, false, false, addr, addr, size, size,
+                                  HeapSize(heap, 0, addr), 0, 0, 0, 0, tag, 0},
+                         heap, size);
+            }
+        };
         auto verify = [&](const Live& b) {
             const uint64_t heap_size = HeapSize(b.heap, 0, b.addr);
             if (heap_size != b.size || !all_equal(b.addr, b.size, b.tag)) {
@@ -481,7 +502,7 @@ void test_heap_stress() {
                 if ((r & 0x200) && !all_equal(p, size, 0)) {
                     bad(2);
                 }
-                fill(p, size, tag);
+                fill_checked(h, p, size, tag);
                 live.push_back(Live{h, p, size, tag});
             } else if (kind < 7) {
                 const size_t idx = static_cast<size_t>((r >> 8) % live.size());
@@ -499,7 +520,7 @@ void test_heap_stress() {
                                       new_size, b.size, HeapSize(b.heap, 0, q), 0, 0, 0, 0, b.tag, 0},
                              b.heap, std::min(b.size, new_size));
                 }
-                fill(q, new_size, b.tag);
+                fill_checked(b.heap, q, new_size, b.tag);
                 b.addr = q;
                 b.size = new_size;
             } else {
@@ -529,7 +550,7 @@ void test_heap_stress() {
     }
 
     if (errors.load() != 0) {
-        for (int i = 0; i < 7; ++i) {
+        for (int i = 0; i < kSiteCount; ++i) {
             if (by_site[i].load() != 0) {
                 std::printf("heap stress: %d x %s\n", by_site[i].load(), kSites[i]);
             }
