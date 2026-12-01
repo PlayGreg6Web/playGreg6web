@@ -105,6 +105,37 @@ lower bounds; one run, +-15%.
 | Dawn toggles | no effect, see section 1 | |
 | E-core confinement as cause of slow boots | Not reproduced | An idle host with EcoQoS forced on kept precise sleeps. Process opt-out from execution-speed throttling was merged anyway (#2599) |
 
+### Re-check of the perf verdicts with the robust `boot_ab` verdict (2026-12-01, no new boots)
+
+`tools/boot_ab_stats.py` (#2711) re-run on the saved report pairs behind the verdicts above. Per-frame ms of the heavy presents
+(100-999 draws), frames 120 to the shortest run's end, candidate minus control, block-bootstrap 95% CI (blocks of 60 frames, 2,000
+resamples). The CI covers the frames of the runs, not run-to-run noise: with n=1 per side only the "run-to-run spread" and "one pass
+dominates" rules guard against it. Candidate is the changed side (patched Dawn, alias share, `--dawn-trim off`, `--browser-profile`, ...).
+
+| Decision | Pairs used | Median diff, 95% CI | Verdict |
+|---|---|---|---|
+| Patched Dawn is faster (default for play prebuilts; was **-17.6%** heavy mean, n=3) | 1 (the n=3 and patch-0001 report sets were deleted; the surviving pair: patched vs stock, same commit) | **-44 ms (-12.8%)** [-56.5, -31.0]; p90 -38 [-64, -18]; mean -33 (-9.0%) [-66.5, +4.6] | **Conclusive** on the median (no dominating range or pass). The mean CI crosses 0 (a few long frames), and n=1 only covers frame noise: the -17.6% mean is not reproducible from saved data, the direction is. Holds |
+| Alias share opt-in (`PG6_ALIAS_SHARE=1`; was heavy -8.6%, n=1) | n=1 pair | -22 ms (-6.1%) [-35, -9]; mean -35 [-73, +5] | Inconclusive: one GPU pass carries 56% of the GPU movement (7,711 -> 3,750 passes of one shader), n=1 |
+| (same, 3x alternating A/B) | 3 | -9 ms (-2.7%) [-15, -1]; p90 -29 [-41, -17]; mean -15 [-35, +4] | Inconclusive: one pass carries 68% of the GPU movement, run-to-run median spread 17 / 9 ms >= the 9 ms difference. Stays opt-in holds |
+| (same, all 4 pairs) | 4 | -12 ms (-3.6%) [-21, -4]; mean -20 [-39, -1] | Inconclusive: run-to-run median spread 39 / 20 ms >= the difference |
+| Wide alias kernel (-9% alias time, no PR) | 1 | -8 ms (-2.5%) [-17, +2]; mean -2 [-30, +24] | Inconclusive: CI crosses 0 and one compute pass carries 72% of the GPU movement. The heavy-frame gain is not distinguishable from 0. Not shipping holds |
+| Dawn `ReduceMemoryUsage` trim (`--dawn-trim off`), "no effect" | 2 of 4 (the first 2 control runs have no heavy-frame series: too short) | -3 ms (-0.9%) [-12, +6]; mean +0 [-24, +25] | Inconclusive (CI crosses 0, one pass 85%, spread 15 ms). "No effect" is really "no effect above ~±12 ms (±3.5%)" |
+| `--browser-profile` cost (profile on vs off, same binary) | 2 | +5 ms (+1.3%) [-14, +21]; mean +7 [-22, +36] | Inconclusive. Bounds the cost of the profile to about +5% of the median at worst |
+| Count-based submit cut on vs off (`--submit-max-indirect/-passes`) | 2 | -9 ms (-2.6%) [-33, +16]; p90 +10 [-33, +88] | Inconclusive (control spread 25 ms >= 9 ms). A cost above ~+5% median is excluded, "free" is not shown |
+| Per-dispatch compute pass cut (`--compute-pass-max-dispatches 1`) vs default | 2 | **+739 ms (+286%)** [+686, +817] | The tool says inconclusive only because the pass-dominance rule fires (passes 6,674 -> 73,310 per run); by the CI it is conclusively 3.9x slower. Rejecting per-dispatch submits holds |
+| Cold-park (#2410, flush 123 -> 115 ms, parked) | 3 | -19 ms (-5.9%) [-66.5, +13.5] | Inconclusive (CI crosses 0, spread 30 / 39 ms). Parked holds |
+| Two further A/Bs of the same days, unlabelled in the run metadata: `cps` (same commit, dirty candidate) and `cpucap` (two commits, 300 s, both sides HOST BUSY) | 3 and 1 | cps -13 ms (-3.6%) [-33, +7]; cpucap -23 ms (-6.8%) [-97, +41] | Both inconclusive; cpucap's timings are not evidence (host busy) |
+
+Not re-analysable (no per-frame pair exists): in-thread journal tweaks (4.5% -> 4.2% of executor; the reports are gone), unused
+bindings and render-pass merging (offline census, no A/B), the diagnostics-cost A/B (no run directories found) and patch 0001's
+-13% (reports deleted).
+
+**No verdict flips direction or ship/no-ship.** Three claims weaken: the patched-Dawn magnitude (median -12.8%, not -17.6%, from n=1),
+"Dawn trim: no effect" (no detectable effect within about ±3.5%), and "alias share overlaps": the frame-level CI of the 3-pair
+median excludes 0 (-9 ms), but run-to-run spread is as large as the gain, so it stays opt-in until a repeat with one pass fixed.
+Only a pair that is conclusive and `n >= 3` per side should change a default. Tool note for #2711: the one-pass-dominates rule
+also fires when a candidate multiplies the pass count (per-dispatch cut), where the median CI alone is decisive.
+
 ## 3. What landed, what is still open
 
 **Landed**
