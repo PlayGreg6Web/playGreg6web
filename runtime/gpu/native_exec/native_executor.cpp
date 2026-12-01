@@ -3779,7 +3779,6 @@ struct NativeExecutor::Impl {
 
     // Drops the surface and the instance (after release_device_objects) and makes both again.
     bool reset_instance(std::string* error) {
-        if (options.force_fallback_adapter) return true;  // the CPU adapter is never removed
         surface = nullptr;
         surface_configured = false;
         if (instance) instance.ProcessEvents();
