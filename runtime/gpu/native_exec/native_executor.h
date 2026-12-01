@@ -174,8 +174,8 @@ struct ExecutorOptions {
     // slower than the budgets' submits (counted in submit_count_splits_passes). A GPU-written marker would be cheaper
     // but cannot be read after a loss (Dawn fails the map of a lost device).
     bool breadcrumbs = false;
-    // Dawn slack trim (--dawn-trim on|off): when the allocator holds >= 512 MiB more heap than its objects use, call
-    // dawn::native::ReduceMemoryUsage (at most every 20 s; dawn_trims / dawn_trim_freed_mb). Off = never trim.
+    // Dawn slack trim (--dawn-trim on|off; SlackTrimPolicy, memory_model.h): call dawn::native::ReduceMemoryUsage
+    // when pooled allocator slack exceeds the threshold (tightening under VRAM pressure; dawn_trims / dawn_trim_freed_mb). Off = never trim.
     bool dawn_trim = true;
     // Usage-scope snapshots (opt-in, --usage-snapshots; usage_scope_model.h): a read-only binding of a
     // resource the same draw / dispatch writes is bound from a copy of its read range taken right before

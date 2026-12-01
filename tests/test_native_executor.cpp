@@ -4939,6 +4939,77 @@ void test_destroyed_texture_leaves_caches() {
     CHECK(after.find("\"textures_destroyed\": 2") != std::string::npos);
 }
 
+// Non-present streaming bursts and [Present][BeginRenderPass] batches must still purge retired handles
+// so destroyed textures do not accumulate in view_meta / bg_infos (#2419, #663, #2673).
+void test_retired_purge_mid_burst_and_on_present() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    CHECK(ex != nullptr);
+    if (!ex) return;
+
+    // 1. Streaming batch without Present: destroying 32 textures triggers end-of-batch maybe_purge_retired(false).
+    gpu::CommandEncoder create1;
+    for (uint32_t id = 100; id < 134; ++id)
+        create1.create_texture(id, 32, 32, 1, 1, GpuTextureFormat::Rgba8Unorm,
+                               GpuTextureUsage::CopyDst | GpuTextureUsage::TextureBinding);
+    CHECK(run(*ex, create1) == 0);
+
+    gpu::CommandEncoder destroy_no_present;
+    for (uint32_t id = 100; id < 132; ++id) destroy_no_present.destroy_resource(id);
+    CHECK(run(*ex, destroy_no_present) == 0);
+    CHECK(ex->stats().cache_purges >= 1);
+    CHECK(ex->stats().cache_views_purged >= 32);
+    const std::string j1 = ex->stats_json();
+    CHECK(j1.find("\"dead_textures_pinned\": 0,") != std::string::npos);
+    CHECK(j1.find("\"retired_pending\": 0,") != std::string::npos);
+
+    // 2. [DestroyResource][Present][BeginRenderPass] in one batch: pass_cmds is non-empty when execute() returns,
+    //    so present() itself must have purged the destroyed textures right after reset_frame_state().
+    const uint64_t purges_before_present = ex->stats().cache_purges;
+    gpu::CommandEncoder present_then_next_pass;
+    present_then_next_pass.destroy_resource(132);
+    present_then_next_pass.destroy_resource(133);
+    present_then_next_pass.begin_frame();
+    present_then_next_pass.clear_color(0.f, 0.f, 1.f, 1.f);
+    present_then_next_pass.present();
+    const GpuBeginRenderPassPayload next_rp = swapchain_pass(GpuLoadOp::Clear, 0.f, 1.f, 0.f, 1.f);
+    present_then_next_pass.emit_packet(GpuOpcode::BeginRenderPass, &next_rp, sizeof next_rp);
+    CHECK(run(*ex, present_then_next_pass) == 1);
+    CHECK(ex->stats().cache_purges >= purges_before_present + 1);
+    const std::string j2 = ex->stats_json();
+    CHECK(j2.find("\"dead_textures_pinned\": 0,") != std::string::npos);
+    CHECK(j2.find("\"retired_pending\": 0,") != std::string::npos);
+
+    // Finish the open render pass so pass_cmds is empty before the streaming burst test.
+    gpu::CommandEncoder finish_frame;
+    finish_frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    finish_frame.present();
+    CHECK(run(*ex, finish_frame) == 1);
+
+    // 3. Single monolithic non-Present streaming batch destroying 288 textures: triggers mid-batch purge at 256
+    //    objects inside destroy_resource() AND end-of-batch purge for the remaining 32 objects.
+    gpu::CommandEncoder create2;
+    for (uint32_t id = 1000; id < 1288; ++id)
+        create2.create_texture(id, 16, 16, 1, 1, GpuTextureFormat::Rgba8Unorm,
+                               GpuTextureUsage::CopyDst | GpuTextureUsage::TextureBinding);
+    CHECK(run(*ex, create2) == 0);
+
+    const uint64_t purges_before_burst = ex->stats().cache_purges;
+    const uint64_t views_before_burst = ex->stats().cache_views_purged;
+    gpu::CommandEncoder burst_destroy;
+    for (uint32_t id = 1000; id < 1288; ++id) burst_destroy.destroy_resource(id);
+    CHECK(run(*ex, burst_destroy) == 0);
+    CHECK(ex->stats().cache_purges >= purges_before_burst + 2);
+    CHECK(ex->stats().cache_views_purged >= views_before_burst + 288);
+    const std::string j3 = ex->stats_json();
+    CHECK(j3.find("\"dead_textures_pinned\": 0,") != std::string::npos);
+    CHECK(j3.find("\"retired_pending\": 0,") != std::string::npos);
+}
+
 // Over the bind group budget (PG6_BIND_GROUP_BUDGET), groups not bound for a few frames lose their Dawn object
 // and are rebuilt from the journal when the stream binds them again: the dispatches still see their buffers.
 // What CreateBindGroup2 resolves (Dawn entries, the aliasing registry, usage records, the remap descriptor),
@@ -7733,6 +7804,7 @@ int main() {
     test_overlay_read_only();
     test_show_target_bad_option();
     test_destroyed_texture_leaves_caches();
+    test_retired_purge_mid_burst_and_on_present();
     test_bind_group_budget();
     test_bind_group_resolution_unchanged(*ex);
     test_dump_targets();

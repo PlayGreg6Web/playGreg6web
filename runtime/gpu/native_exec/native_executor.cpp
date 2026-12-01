@@ -3750,6 +3750,9 @@ struct NativeExecutor::Impl {
         retired_tex.clear();
         retired_buf.clear();
         retired_bg.clear();
+        trim_allocated_before = 0;
+        last_slack_check_ms = 0;
+        slack_trimmer = SlackTrimmer{};
         {
             std::lock_guard<std::mutex> lock(inflight_mu);
             inflight.clear();
@@ -4825,19 +4828,31 @@ struct NativeExecutor::Impl {
     // device holds (SlackTrimmer, memory_model.h). Runs after a periodic sample, on the executor thread.
     SlackTrimmer slack_trimmer;
     uint64_t trim_allocated_before = 0;
-    void trim_dawn_slack(const MemorySample& s) {
+    uint64_t last_slack_check_ms = 0;
+    void trim_dawn_slack_values(uint64_t now_ms, uint64_t allocated, uint64_t used) {
         if (!device || lost || !options.dawn_trim) return;
-        const uint64_t now_ms = (now_ns() - mem_t0_ns) / 1000000ull;
-        if (trim_allocated_before != 0) {  // the previous trim asked for a second pass: what it freed so far
-            const uint64_t now_alloc = s.dawn_alloc_allocated;
-            if (now_alloc < trim_allocated_before) stats.dawn_trim_freed_mb += (trim_allocated_before - now_alloc) >> 20;
+        if (trim_allocated_before != 0) {
+            if (allocated < trim_allocated_before) stats.dawn_trim_freed_mb += (trim_allocated_before - allocated) >> 20;
             trim_allocated_before = 0;
         }
-        if (!slack_trimmer.due(now_ms, s.dawn_alloc_allocated, s.dawn_alloc_used)) return;
+        if (!slack_trimmer.due(now_ms, allocated, used)) return;
         const bool more = dawn::native::ReduceMemoryUsage(device.Get());
         slack_trimmer.note_run(now_ms, more);
         ++stats.dawn_trims;
-        trim_allocated_before = s.dawn_alloc_allocated;
+        trim_allocated_before = allocated;
+    }
+    void trim_dawn_slack(const MemorySample& s) {
+        const uint64_t now_ms = (now_ns() - mem_t0_ns) / 1000000ull;
+        last_slack_check_ms = now_ms;
+        trim_dawn_slack_values(now_ms, s.dawn_alloc_allocated, s.dawn_alloc_used);
+    }
+    void maybe_trim_dawn_slack(bool force_check = false) {
+        if (!device || lost || !options.dawn_trim) return;
+        const uint64_t now_ms = (now_ns() - mem_t0_ns) / 1000000ull;
+        if (!force_check && now_ms < last_slack_check_ms + 250) return;
+        last_slack_check_ms = now_ms;
+        const dawn::native::AllocatorMemoryInfo am = dawn::native::GetAllocatorMemoryInfo(device.Get());
+        trim_dawn_slack_values(now_ms, am.totalAllocatedMemory, am.totalUsedMemory);
     }
     static void memory_sample_json(std::string& j, const MemorySample& s) {
         constexpr uint64_t MB = 1ull << 20;
@@ -5387,7 +5402,7 @@ struct NativeExecutor::Impl {
     void destroy_resource(uint32_t id) {
         query_sets.erase(id);  // a pending command keeps its set alive until it is encoded
         if (auto it = buffers.find(id); it != buffers.end()) {
-            retired_buf.add(it->second.buffer);
+            retired_buf.add(it->second.buffer, it->second.buffer ? it->second.buffer.GetSize() : 0);
             ++stats.buffers_destroyed;
             buffers.erase(it);
             buffer_ids.drop(id);
@@ -5425,18 +5440,24 @@ struct NativeExecutor::Impl {
         bg_usage.erase(id);
         compute_meta.erase(id);
         comparison_samplers.erase(id);
+        if (pass_cmds.empty()) {
+            const size_t objs = retired_tex.size() + retired_buf.size() + retired_bg.size();
+            const uint64_t bytes = retired_tex.bytes() + retired_buf.bytes();
+            if (bytes >= (64ull << 20) || objs >= 256) purge_retired();
+        }
     }
 
     void retire_texture(const TextureEntry& t) {
-        retired_tex.add(t.texture);
-        for (const TwinSlot& s : t.twins) retired_tex.add(s.tex);
-        retired_tex.add(t.norm_twin.tex);
+        retired_tex.add(t.texture, tex_bytes(t.texture));
+        for (const TwinSlot& s : t.twins) retired_tex.add(s.tex, tex_bytes(s.tex));
+        retired_tex.add(t.norm_twin.tex, tex_bytes(t.norm_twin.tex));
     }
 
     // Drops the view_meta / bg_infos entries of destroyed objects. Only between frames (no recorded pass
     // command left that could look one of them up at encode time).
     void purge_retired() {
         if (!pass_cmds.empty() || (retired_tex.empty() && retired_buf.empty() && retired_bg.empty())) return;
+        const uint64_t purged_bytes = retired_tex.bytes() + retired_buf.bytes();
         ++stats.cache_purges;
         if (!retired_tex.empty())
             stats.cache_views_purged += purge_cache(view_meta, [&](const auto& kv) {
@@ -5453,6 +5474,14 @@ struct NativeExecutor::Impl {
         retired_tex.clear();
         retired_buf.clear();
         retired_bg.clear();
+        if (purged_bytes >= (32ull << 20)) maybe_trim_dawn_slack(true);
+    }
+
+    void maybe_purge_retired(bool after_present) {
+        if (!pass_cmds.empty()) return;
+        const size_t objs = retired_tex.size() + retired_buf.size() + retired_bg.size();
+        const uint64_t bytes = retired_tex.bytes() + retired_buf.bytes();
+        if (should_purge_retired(objs, bytes, after_present)) purge_retired();
     }
 
     // ---- shaders (wgpu_worker.js _handleCreateShaderModule / _resolveShaderPayload) ----
@@ -14455,6 +14484,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             if (recovery_drop) ++stats.recovery_frames_dropped;
             fail_dropped_readbacks();
             reset_frame_state();
+            purge_retired();
             frame_target.reset();
             early_flushed = false;
             return;
@@ -14607,6 +14637,9 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         frame_target.reset();
         early_flushed = false;
         reset_frame_state();
+        enforce_bind_group_budget();
+        purge_retired();
+        maybe_trim_dawn_slack(false);
     }
 
     // ---- screenshots ----
@@ -14960,10 +14993,10 @@ uint32_t NativeExecutor::execute(const uint8_t* data, size_t len) {
     const uint64_t t2 = Impl::now_ns();
     s.instance.ProcessEvents();
     if (s.lost) s.ensure_device();  // the loss callback arrives here
-    if (s.stats.present_packets != presents_before) {  // once per frame, after its encode
-        s.enforce_bind_group_budget();
-        s.purge_retired();
-    }
+    const bool had_present = s.stats.present_packets != presents_before;
+    if (had_present) s.enforce_bind_group_budget();
+    s.maybe_purge_retired(had_present);
+    s.maybe_trim_dawn_slack(false);
     s.sample_memory();
     const uint64_t t3 = Impl::now_ns();
     s.stats.ns_execute += t1 - t0;
