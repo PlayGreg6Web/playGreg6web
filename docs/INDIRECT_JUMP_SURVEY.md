@@ -9,16 +9,22 @@ table/pointer location. "Reachable" walks direct calls and tail calls from the P
 callbacks only; indirect calls are not followed, so it is a lower bound. The report holds addresses,
 section names and counts only.
 
-## Result for the target executable (refined discovery, 435,719 functions; refreshed after #1781)
+## Result for the target executable (refined discovery, 437,009 functions; refreshed on main 192b6eed)
 
-- 8,318 unresolved indirect jumps; 751 sit in the 32,180 functions reachable from boot.
-- By lifter reason: loaded_pointer 5,252, memory_operand 1,795, register_live_in 1,229,
-  table_base_unknown 33 (7 reachable), table_unbounded 5 (0 reachable), computed 4.
-  Before the #1781 table work these were 42 / 6 / 9 (and 8,333 total, 753 reachable).
-- By role: tail_call 8,280 (744 reachable), fn_table 18, ptr_array 11, data_table 5, switch 4 (2 reachable).
-  About 8,280 of them are tail calls through a pointer, not switches; only about 38 have a scaled
-  index into a table the matcher rejects.
-- Pointer-slot tail calls with a statically seeded target: 21 (was 4).
+- 8,295 unresolved indirect jumps; 750 sit in the 32,332 functions reachable from boot by direct
+  calls and tail calls. Adding the recorded indirect-call targets of a native boot as roots
+  (`--seed-targets`, 135k targets) lifts reachability to 253,802 functions and 4,145 jumps.
+- By lifter reason (reachable static / with recorded targets): loaded_pointer 5,245 (554 / 2,791),
+  memory_operand 1,795 (176 / 1,038), register_live_in 1,231 (15 / 296), table_base_unknown 15 (3 / 13),
+  table_unbounded 5 (2 / 4), computed 4 (0 / 3).
+  History of the table reasons: 42 / 6 (before #1781), 33 / 5 (after #1781), 15 / 5 now (#1955, #2001).
+- By role: tail_call 8,275, ptr_array 11, data_table 5, switch 4. Only the 4 `switch` sites
+  (3 boot-reachable with recorded targets) are genuine switch-shaped gaps; they split into 2 + 1 + 1
+  sites over three different shapes (`jmp` through a base register that is live-in, scale 8, with or
+  without a null check), so no rejected switch shape repeats three times and there is no matcher
+  work to pick up from this survey. The `ptr_array` and `data_table` sites index a pointer array
+  that exists only at run time (loaded pointer or writable `.data` anchor) and stay on dispatch.
+- Pointer-slot tail calls with a statically seeded target: 21; slot-store arms: 5 closed, 12 open.
 
 ## Top patterns (total / reachable from boot)
 
