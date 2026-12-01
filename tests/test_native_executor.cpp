@@ -1591,6 +1591,11 @@ void test_pack_and_formats(NativeExecutor& ex) {
     }
     run(ex, pipes);
     CHECK(ex.stats().shader_materialized == before.shader_materialized + 1);
+    if (ex.stats().shader_scans != before.shader_scans + 2) {  // flaky on CI only: say by how much
+        std::printf("pack shader scans: +%llu (want +2), materialized +%llu\n",
+                    static_cast<unsigned long long>(ex.stats().shader_scans - before.shader_scans),
+                    static_cast<unsigned long long>(ex.stats().shader_materialized - before.shader_materialized));
+    }
     CHECK(ex.stats().shader_scans == before.shader_scans + 2);  // the entry point and the binding access, once each
     CHECK(ex.stats().slow_packets == before.slow_packets);
     CHECK(ex.stats_json().find("\"shader_materialize_max_hash\": \"0x") != std::string::npos);

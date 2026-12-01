@@ -32,7 +32,11 @@ namespace backstop = playgta6::guest::backstop;
 using playgta6::guest::minidump::Writer;
 
 static constexpr int kExitHostFault = 9, kExitWatchdog = 10;
+// Only --stuck wants the backstop to fire (short, to keep the test quick). The other scenarios must finish their own
+// report path, which spawns the dump helper and walks every thread: on a loaded runner (ctest --parallel) that took
+// longer than 2 s, the backstop won the race and ended the process with the same exit code but no report.
 static constexpr DWORD kBackstopMs = 2000;
+static constexpr DWORD kBackstopIdleMs = 10000;
 static std::string g_report;
 
 static std::string dump_path(const char* kind, DWORD pid) { return mdp::select_path(g_report, "host", kind, pid); }
@@ -99,7 +103,8 @@ static DWORD WINAPI multi_thread(void* arg) {
 
 static int run_child(const std::string& mode) {
     if (!Writer::init()) return 3;
-    backstop::start(dump_path("report_stuck", GetCurrentProcessId()).c_str(), kExitWatchdog, kBackstopMs);
+    backstop::start(dump_path("report_stuck", GetCurrentProcessId()).c_str(), kExitWatchdog,
+                    mode == "--stuck" ? kBackstopMs : kBackstopIdleMs);
     if (mode == "--fault") {
         AddVectoredExceptionHandler(1, &handler);
         deliberate_null_deref(nullptr);

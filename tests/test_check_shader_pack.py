@@ -71,7 +71,11 @@ class CheckShaderPackTests(unittest.TestCase):
             # The example writes to the inherited stdout handle, so capture through the report file instead.
             with contextlib.redirect_stdout(out):
                 code = csp.main([str(pack), "--debug", "--no-build", "--json-out", str(report), *extra])
-            return code, json.loads(report.read_text())
+            rep = json.loads(report.read_text())
+            # The report echoes the pack path, whose random temp-dir name can contain any substring a test asserts
+            # is absent from the report (e.g. "zz"); nothing here checks it.
+            rep.pop("pack", None)
+            return code, rep
 
     def test_good_pack_exits_zero_for_v1_and_v2(self):
         for version in (1, 2):
