@@ -46,7 +46,8 @@ inline constexpr Knob kKnobs[] = {
     {"dstorage_workers", "--dstorage-workers", nullptr, Mode::Cap, 4,
      "threads > 64 (em-pthread workers); DirectStorage worker stall > 30 s"},
     // Shader workers materialize pack shaders (a ~3 MB WGSL parse each): native default is hw/4 in 1..4. Every
-    // worker is a thread and holds a parse in flight. Profile choice: 2, until an A/B says otherwise.
+    // worker is a thread and holds a parse in flight. 2: a cold-cache A/B found 4 reaches 3D ~30 % sooner but costs 1-3
+    // threads against a 62 / 64 margin (NATIVE_PERF_NOTES.md section 10), so it stays 2 until that margin is freed.
     {"shader_workers", nullptr, "PG6_SHADER_WORKERS", Mode::Cap, 2,
      "threads > 64; host private > 12 GiB (compile side of the 21 GiB peak)"},
     // Background pipeline-replay builders each hold a Dawn compile (DXC + driver), the cold-boot memory burst

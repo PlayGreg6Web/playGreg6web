@@ -424,6 +424,28 @@ this profile leaves at its default). **Registering a knob a later PR adds** (hos
 row to `kKnobs` and add its branch to `apply_browser_profile` in `runtime/guest/boot_main.cpp`; until then the knob is simply not part of
 the profile. Unit tests: `tests/test_browser_profile.cpp`.
 
+**Shader workers under `--browser-profile`, cold cache: 2 vs 4 (one knob, #2419, #663).** The profile caps `PG6_SHADER_WORKERS` at 2; the first
+profile A/B showed the cold wait moving from the async pipelines to the shader workers (shader wait 1.2 s -> 39.8 s). Same binary and
+`--browser-profile` on both sides, only `PG6_SHADER_WORKERS` differs (2 = the profile cap, 4 set explicitly, so it wins), a fresh `--dawn-cache`
+per run, menu-to-ingame, 600 s, std pack, `boot_ab.py`; harness `b08b1965^` plus the profile PRs (`main`'s live stop ends a cold run at ~60 s
+before 3D, so `main` cannot be timed). Two pairs, second pair run candidate-first, n = 1 per cell, **all four runs HOST BUSY** (other builds,
+8-12 cores): direction is evidence, the magnitudes are not.
+
+| | pair 1, 2 workers | pair 1, 4 workers | pair 2, 2 workers | pair 2, 4 workers |
+|---|---|---|---|---|
+| 3D scene, after first accepted A | 72.5 s | **50.0 s** | 83.1 s | **51.4 s** |
+| shader async wait (total) | 1.6 s | 0.4 s | 0.2 s | 0.3 s |
+| async pipeline wait (total) | 119.6 s | 87.9 s | 245.1 s | 96.7 s |
+| peak threads (raw OS) | 92 | 93 | 89 | 92 |
+| peak host private | 32.2 GiB | 32.6 GiB | 31.7 GiB | 33.2 GiB |
+
+Reading: 4 workers reach 3D 22-32 s (31-38 %) sooner on a cold cache and cut the pipeline wait; the 39.8 s shader wait did not reproduce (it was
+at most 1.6 s with 2 workers here), so the worker count is not the bottleneck the first A/B suggested, it only feeds the pipeline compiles
+faster. Cost: +1..+3 raw threads and +0.4..+1.5 GiB private. That is what blocks a new default: the exact Wasm-equivalent thread count peaks at
+62 / 64 (section 10), so 2 more workers leave no margin, and the private ceiling is already over. **The profile stays at cap 2**; raise the
+row in `kKnobs` once the thread margin is freed (#2650 follow-ups), then re-run this pair on `main`. Cold-cache wait is a one-off cost: warm
+boots had 0.4 s of shader wait with 2 workers.
+
 **Off-thread recovery journal (opt-in, `--recovery-journal-offthread` / `PG6_RECOVERY_JOURNAL_OFFTHREAD=1`).** The journal copies (~4.5% of the executor thread; in-thread tweaks only reached 4.2%) run on the existing GPU stall watcher thread, fed one item per live-pump batch (the batch bytes are kept until copied); no new thread. A recovery, a bind group rebuilt from its journaled packet and the stats wait for pending copies first (WARP test `test_device_loss_journal_offthread`). One 600 s menu-to-ingame pair, pack10, live executor, on b08b1965^ (main stops at the parity guard): executor 452.5 -> 428.9 ms/frame (-5.2%), heavy mean 533 -> 507 ms (-5.0%), thread peak 91 / 91, 18.1 s of copies moved off-thread, 391 fences waited 0.40 s. The candidate run was flagged HOST BUSY, so it stays out of `--browser-profile` until a quiet rerun confirms it.
 
 **Recovery journal cap: owner decision pending.** The device-loss journal is the largest named host-private item (1.09-1.2 GiB of ~11 GiB
