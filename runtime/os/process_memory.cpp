@@ -24,8 +24,12 @@ bool process_memory_bytes(uint64_t* private_bytes, uint64_t* working_set_bytes, 
     if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
         return false;
     }
-    *private_bytes = pmc.PrivateUsage;
-    *working_set_bytes = pmc.WorkingSetSize;
+    if (private_bytes != nullptr) {
+        *private_bytes = pmc.PrivateUsage;
+    }
+    if (working_set_bytes != nullptr) {
+        *working_set_bytes = pmc.WorkingSetSize;
+    }
     if (peak_private_bytes != nullptr) {
         *peak_private_bytes = pmc.PeakPagefileUsage;
     }
@@ -122,6 +126,7 @@ IDXGIAdapter3* video_memory_adapter() {
 
 bool gpu_memory_usage(GpuMemoryUsage* out) {
 #ifdef _WIN32
+    if (out == nullptr) return false;
     IDXGIAdapter3* a = video_memory_adapter();
     if (a == nullptr) return false;
     DXGI_QUERY_VIDEO_MEMORY_INFO local{}, nonlocal{};
@@ -143,8 +148,12 @@ bool system_commit_bytes(uint64_t* commit_total, uint64_t* commit_limit) {
     PERFORMANCE_INFORMATION pi{};
     pi.cb = sizeof(pi);
     if (!GetPerformanceInfo(&pi, sizeof(pi))) return false;
-    *commit_total = uint64_t{pi.CommitTotal} * pi.PageSize;
-    *commit_limit = uint64_t{pi.CommitLimit} * pi.PageSize;
+    if (commit_total != nullptr) {
+        *commit_total = uint64_t{pi.CommitTotal} * pi.PageSize;
+    }
+    if (commit_limit != nullptr) {
+        *commit_limit = uint64_t{pi.CommitLimit} * pi.PageSize;
+    }
     return true;
 #else
     (void)commit_total;
@@ -179,6 +188,7 @@ uint64_t resident_bytes(uint64_t base, uint64_t size) {
 
 bool process_commit_map(uint64_t arena_lo, uint64_t arena_hi, ProcessCommitMap* out, bool with_resident) {
 #ifdef _WIN32
+    if (out == nullptr) return false;
     // Per AllocationBase outside the arena: the reservation (all regions), what is committed, what is resident.
     struct Alloc {
         uint64_t span = 0, committed = 0, resident = 0;
@@ -298,6 +308,7 @@ bool process_commit_map(uint64_t arena_lo, uint64_t arena_hi, ProcessCommitMap* 
 
 bool process_heaps(ProcessHeaps* out) {
 #ifdef _WIN32
+    if (out == nullptr) return false;
     HANDLE heaps[512];
     const DWORD n = GetProcessHeaps(512, heaps);
     if (n == 0) return false;

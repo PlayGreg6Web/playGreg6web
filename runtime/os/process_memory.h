@@ -4,8 +4,9 @@
 
 namespace playgta6::os {
 
-// Private commit and working set of this host process (boot report only). False when the platform
-// call is unavailable; the outputs are left untouched then.
+// Private commit, working set, and peak private commit of this host process. Any output pointer may be
+// null when the caller does not need that value. False when the platform call is unavailable; the outputs
+// are left untouched then.
 bool process_memory_bytes(uint64_t* private_bytes, uint64_t* working_set_bytes, uint64_t* peak_private_bytes = nullptr);
 
 // Free physical memory of the machine in bytes; 0 when the platform call is unavailable.
@@ -26,7 +27,7 @@ struct GpuMemoryUsage {
 };
 bool gpu_memory_usage(GpuMemoryUsage* out);
 
-// The system-wide commit charge and commit limit in bytes. False when unavailable.
+// The system-wide commit charge and commit limit in bytes. Any output pointer may be null. False when unavailable.
 bool system_commit_bytes(uint64_t* commit_total, uint64_t* commit_limit);
 
 // Committed bytes of the process by kind, from a VirtualQuery walk (boot report only; the walk is

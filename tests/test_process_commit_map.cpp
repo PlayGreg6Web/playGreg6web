@@ -76,9 +76,37 @@ void test_live_commit_map_classes() {
     CHECK(resident == 0 && cheap.other_private_resident == 0);
 }
 
+void test_process_memory_optional_outputs() {
+    uint64_t priv = 0, ws = 0, peak = 0;
+    CHECK(process_memory_bytes(&priv, &ws, &peak) && priv > 0 && ws > 0 && peak >= priv);
+
+    // Every individual output pointer is optional (e.g. native_executor's compile_budget_now passes
+    // (&priv, nullptr, nullptr)).
+    uint64_t priv_only = 0;
+    CHECK(process_memory_bytes(&priv_only, nullptr, nullptr) && priv_only > 0);
+    uint64_t ws_only = 0;
+    CHECK(process_memory_bytes(nullptr, &ws_only, nullptr) && ws_only > 0);
+    uint64_t peak_only = 0;
+    CHECK(process_memory_bytes(nullptr, nullptr, &peak_only) && peak_only > 0);
+    CHECK(process_memory_bytes(nullptr, nullptr, nullptr));
+
+    uint64_t commit_total = 0, commit_limit = 0;
+    CHECK(system_commit_bytes(&commit_total, &commit_limit) && commit_total > 0 && commit_limit >= commit_total);
+    uint64_t commit_only = 0;
+    CHECK(system_commit_bytes(&commit_only, nullptr) && commit_only > 0);
+    uint64_t limit_only = 0;
+    CHECK(system_commit_bytes(nullptr, &limit_only) && limit_only > 0);
+    CHECK(system_commit_bytes(nullptr, nullptr));
+
+    CHECK(!gpu_memory_usage(nullptr));
+    CHECK(!process_commit_map(0, 0, nullptr, false));
+    CHECK(!process_heaps(nullptr));
+}
+
 }  // namespace
 
 int main() {
+    test_process_memory_optional_outputs();
     test_live_commit_map_classes();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
