@@ -46,7 +46,9 @@ What it does, in order:
    - Connects over pure-Python stdlib CDP WebSocket, collects console logs, page errors,
      HUD/WebGPU/boot telemetry, optional screenshots (`--capture-frames`), optional H.264
      MP4 via `ffmpeg` (`--mp4`), and scripted input on `start-screen`.
-   - Always tears down Chrome, temp user-data-dir, and `serve_local.py` in `finally:`.
+   - Always tears down Chrome, temp user-data-dir, and `serve_local.py` in `finally:`, on every exit path (exception, timeout,
+     Ctrl-C, SIGTERM/SIGBREAK). Both process trees run in a Windows Job Object with kill-on-close (elsewhere their `ps` descendants
+     are killed), so Chrome's renderer/GPU/utility children go too, even if the runner itself is killed.
 3. Uniform artifacts under `<runs-dir>/<name>/` (default `work/browser-boot/runs/<name>/`,
    gitignored, zero host paths in shared outputs):
    - `boot-report.json` (`playgta6-boot-report` v2, compatible with `compare_boot_reports.py`)
@@ -72,10 +74,13 @@ import http.client
 import io
 import json
 import math
+import atexit
 import os
 import re
 import select
+import shlex
 import shutil
+import signal
 import socket
 import statistics
 import struct
@@ -86,6 +91,7 @@ import textwrap
 import time
 import urllib.error
 import urllib.request
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -722,6 +728,157 @@ def terminate_process(proc: Any, wait_s: float = 5.0) -> int | None:
                 return proc.poll()
     except OSError:
         return None
+
+
+class ProcessTreeGuard:
+    """Owns the launched Chrome/server process trees so none outlives the runner.
+
+    Windows: every adopted process joins one Job Object with KILL_ON_JOB_CLOSE, so Chrome's renderer/GPU/utility children die with the
+    job even if this runner is hard-killed. Elsewhere: descendants are collected from `ps` and killed on `kill_all`.
+    """
+
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+    _live: "weakref.WeakSet[ProcessTreeGuard]" = weakref.WeakSet()
+
+    def __init__(self) -> None:
+        self._procs: list[Any] = []
+        self._job: Any = None
+        self._kernel32: Any = None
+        if os.name == "nt":
+            self._init_job()
+        ProcessTreeGuard._live.add(self)
+
+    @classmethod
+    def kill_live(cls) -> None:
+        """atexit hook: kill every guard that is still open."""
+        for guard in list(cls._live):
+            guard.close()
+
+    def _init_job(self) -> None:
+        try:
+            import ctypes  # noqa: PLC0415
+            from ctypes import wintypes  # noqa: PLC0415
+
+            class _Basic(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class _IoCounters(ctypes.Structure):
+                _fields_ = [(n, ctypes.c_uint64) for n in (
+                    "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                    "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+            class _Extended(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _Basic), ("IoInfo", _IoCounters), ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateJobObjectW.restype = wintypes.HANDLE
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return
+            info = _Extended()
+            info.BasicLimitInformation.LimitFlags = self._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(
+                job, self._JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(info), ctypes.sizeof(info)
+            ):
+                k32.CloseHandle(job)
+                return
+            self._job, self._kernel32 = job, k32
+        except (OSError, AttributeError, ImportError):
+            self._job = None
+
+    def adopt(self, proc: Any) -> None:
+        """Track `proc`; on Windows also put it (and the children it spawns from now on) in the kill-on-close job."""
+        if proc is None:
+            return
+        self._procs.append(proc)
+        handle = getattr(proc, "_handle", None)
+        if self._job is not None and handle is not None:
+            try:
+                self._kernel32.AssignProcessToJobObject(self._job, int(handle))
+            except (OSError, ValueError, TypeError):
+                pass
+
+    def kill_all(self) -> None:
+        """Kill every tracked process and all its descendants; safe to call repeatedly."""
+        if self._job is not None:
+            try:
+                self._kernel32.TerminateJobObject(self._job, 1)
+            except OSError:
+                pass
+        elif os.name != "nt":
+            for proc in self._procs:
+                for pid in self._descendant_pids(getattr(proc, "pid", None)):
+                    try:
+                        os.kill(pid, 9)
+                    except OSError:
+                        pass
+        for proc in self._procs:
+            terminate_process(proc, wait_s=2.0)
+
+    @staticmethod
+    def _descendant_pids(root: Any) -> list[int]:
+        if not isinstance(root, int):
+            return []
+        try:
+            out = subprocess.check_output(["ps", "-eo", "pid=,ppid="], text=True, timeout=5.0)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        children: dict[int, list[int]] = {}
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                children.setdefault(int(parts[1]), []).append(int(parts[0]))
+        found: list[int] = []
+        stack = [root]
+        while stack:
+            for child in children.get(stack.pop(), ()):
+                found.append(child)
+                stack.append(child)
+        return found
+
+    def close(self) -> None:
+        """Kill everything and release the job handle."""
+        self.kill_all()
+        if self._job is not None:
+            try:
+                self._kernel32.CloseHandle(self._job)
+            except OSError:
+                pass
+            self._job = None
+        ProcessTreeGuard._live.discard(self)
+
+
+atexit.register(ProcessTreeGuard.kill_live)
+
+
+def install_termination_handlers() -> None:
+    """Turn SIGTERM/SIGBREAK into KeyboardInterrupt so `finally` blocks (and the tree kill) run like on Ctrl-C."""
+    def _raise(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    for name in ("SIGTERM", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            signal.signal(sig, _raise)
+        except (ValueError, OSError):  # not the main thread / unsupported
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -2206,6 +2363,7 @@ def build_chrome_args(
     if headless:
         cmd.append("--headless=new")
         cmd.append("--force-device-scale-factor=1")
+    cmd.extend(shlex.split(os.environ.get("PLAYGTA6_CHROME_ARGS", "")))  # experiments: extra Chrome switches
     cmd.append(initial_url)
     js_flags: list[str] = []
     if low_ram:
@@ -5551,6 +5709,7 @@ def run_browser_session(
     stale_dump_warning: str | None = None
     server_proc: Any = None
     chrome_proc: Any = None
+    proc_guard = ProcessTreeGuard()
     cdp: CdpClient | None = None
     server_log_fh = None
     chrome_log_fh = None
@@ -5654,6 +5813,7 @@ def run_browser_session(
             stdout=server_log_fh,
             stderr=subprocess.STDOUT,
         )
+        proc_guard.adopt(server_proc)
         result.server_ready = wait_server_fn(host, server_port, timeout_s=SERVER_READY_TIMEOUT_S, proc=server_proc)
 
         chrome_log_fh = chrome_log_path.open("wb")
@@ -5663,6 +5823,7 @@ def run_browser_session(
             stdout=chrome_log_fh,
             stderr=subprocess.STDOUT,
         )
+        proc_guard.adopt(chrome_proc)
         ws_url = wait_cdp_fn(cdp_port, timeout_s=CDP_READY_TIMEOUT_S, proc=chrome_proc)
 
         cdp = cdp_factory(ws_url)
@@ -6027,6 +6188,7 @@ def run_browser_session(
                 pass
         terminate_process(chrome_proc)
         terminate_process(server_proc)
+        proc_guard.close()  # also reaps Chrome's renderer/GPU/utility children that terminate() alone leaves behind
         if effective_dump_pipelines and effective_dump_dir is not None:
             result.pipeline_dump = summarize_pipeline_dump_dir(effective_dump_dir, repo)
         if server_proc is not None:
@@ -7664,6 +7826,8 @@ def main(
         args = build_arg_parser().parse_args(argv)
     except SystemExit as exc:
         return 0 if exc.code in (0, None) else 2
+    if env_map is os.environ and runner is run_command:
+        install_termination_handlers()
     if env_map is os.environ and runner is run_command:  # real runs only: free disk under PLAYGTA6_MIN_FREE_GB trims the caches first
         import trim_caches  # noqa: PLC0415
         import cache_root  # noqa: PLC0415

@@ -179,6 +179,7 @@ Fixed thread bookkeeping (no switch): exact Wasm64-equivalent thread count with 
 | `play_local -SkipShaderRepack` / `-AllowStale` | off | bypass automatic shader repacking / allow a stale build (amber STALE BUILD badge) | #2579 | n/a |
 | `PLAYGTA6_EXE` / `GTA6_GAME_DIR` / `PLAYGTA6_NATIVE_SHADER_PACK` / `PLAYGTA6_SHADER_PACK` | unset | game exe, package dir, std pack for native play, shader pack for the browser build | [PLAY_LOCALLY.md](PLAY_LOCALLY.md) | n/a |
 | `PLAYGTA6_PREBUILT_DIR` / `PLAYGTA6_PREBUILT_WEB_DIR` | `<data root>\prebuilt`, `...\prebuilt-web` | where the prebuilt builds live | #1862 | n/a |
+| `PLAYGTA6_CHROME_ARGS` | unset | extra Chrome switches (shell-split) appended to the browser runners' launch args, for headless/headed experiments | #663 | n/a |
 | `PLAYGTA6_CHROME` / `CHROME_PATH` / `PLAYGTA6_PIPELINE_DUMP` / `PLAYGTA6_SAVE_DIR` | auto-detected / unset | Chrome binary, pipeline dump dir for auto-repack, save directory | #663 | n/a |
 
 ## 8. A/B tooling

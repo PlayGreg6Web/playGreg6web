@@ -28,6 +28,13 @@ Every runtime flag, environment variable and script switch (what it does, defaul
 `%LOCALAPPDATA%\playgta6\prebuilt` or `<PLAYGTA6_DATA_ROOT>\prebuilt`, or `-Dir` / `PLAYGTA6_PREBUILT_DIR`) into a temp dir and swaps it in only when the
 build succeeded, so your playable copy is never broken; it records the source commit in `prebuilt.json`. Before the swap (native) it runs a ~75 s headless smoke boot from the new copy (`--live-executor`, menu-flow, no window) and swaps only if it reached presents > 0 and ended without a fault or on a known hard stop (`tools/prebuilt_smoke.py`); otherwise the old copy stays, the new build is left as `<dir>.new` and the stop line and run dir are printed (exit 3). `-SkipSmoke` opts out; `-DryRun` prints the plan. The browser build has no headless smoke boot (its build-only check is the gate).
 
+**Browser: play headed.** The browser runners default to a headless Chrome (`--headless=new`) for CI-style runs, but with the real game that is
+much slower to start than a headed window: on the same machine the headed build was presenting ~40 s after launch, while headless needed ~90 s between
+"userdata restored" and "runtime initialized" (the 2 x ~470 MB guest modules) and most 150 s headless runs never got there. Workers, cross-origin
+isolation and WebGPU (the NVIDIA adapter) are identical in both, and neither the background-throttling / occlusion / EcoQoS switches nor GPU
+rasterization / uncapped frame-rate switches changed it (tried via `PLAYGTA6_CHROME_ARGS`, extra Chrome switches for such experiments). So for real
+boots use `play_local.ps1` (headed), not `--headless`. The runner kills the whole Chrome tree on exit (Job Object), so a finished or interrupted run leaves no browser behind.
+
 **Patched Dawn (recommended; the default when it can be built).** The native prebuilt uses the patched Dawn (`third_party/dawn/*.patch`; in a
 3 x 600 s A/B heavy frames were ~18% faster and the executor ~22%, #2523) whenever the Windows SDK 10.0.26100 or newer is available: a system
 install, a folder made by `python tools/fetch_winsdk_nuget.py <dir>` (point `PLAYGTA6_WINSDK_DIR=<dir>/sdk` at it; the default folder

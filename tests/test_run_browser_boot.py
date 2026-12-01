@@ -6002,5 +6002,96 @@ class BrowserDiagnosticsAndQuarantineTests(unittest.TestCase):
         )
 
 
+class ProcessTreeGuardTests(unittest.TestCase):
+    class FakeProc:
+        def __init__(self, pid=None):
+            self.pid, self.returncode, self.terminated = pid, None, False
+        def poll(self): return self.returncode
+        def terminate(self): self.terminated, self.returncode = True, 0
+        def wait(self, timeout=None): return self.returncode
+        def kill(self): self.returncode = -9
+
+    def test_close_terminates_every_adopted_process_and_is_idempotent(self):
+        a, b = self.FakeProc(), self.FakeProc()
+        guard = rbb.ProcessTreeGuard()
+        guard.adopt(a)
+        guard.adopt(b)
+        guard.adopt(None)
+        guard.close()
+        guard.close()
+        self.assertTrue(a.terminated and b.terminated)
+
+    def test_atexit_hook_closes_guards_still_open(self):
+        proc = self.FakeProc()
+        guard = rbb.ProcessTreeGuard()
+        guard.adopt(proc)
+        rbb.ProcessTreeGuard.kill_live()
+        self.assertTrue(proc.terminated)
+        guard.close()
+
+    @unittest.skipUnless(os.name == "nt" or shutil.which("ps"), "needs a Job Object or ps")
+    def test_close_kills_real_grandchild(self):
+        import subprocess
+        child_code = "import subprocess,sys,time;g=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);print(g.pid,flush=True);time.sleep(60)"
+        parent = subprocess.Popen([sys.executable, "-c", child_code], stdout=subprocess.PIPE, text=True)
+        guard = rbb.ProcessTreeGuard()
+        try:
+            guard.adopt(parent)
+            grandchild = int(parent.stdout.readline())
+            guard.close()
+            deadline = rbb.time.monotonic() + 10
+            alive = True
+            while alive and rbb.time.monotonic() < deadline:
+                if os.name == "nt":
+                    out = subprocess.run(["tasklist", "/FI", f"PID eq {grandchild}", "/NH"], capture_output=True, text=True).stdout
+                    alive = str(grandchild) in out
+                else:
+                    try:
+                        os.kill(grandchild, 0)
+                    except OSError:
+                        alive = False
+                if alive:
+                    rbb.time.sleep(0.2)
+            self.assertFalse(alive, "grandchild survived guard.close()")
+        finally:
+            parent.kill()
+            parent.stdout.close()
+            parent.wait()
+
+    def test_session_interrupt_still_kills_chrome_and_server(self):
+        procs = []
+        def fake_popen(*a, **k):
+            procs.append(self.FakeProc())
+            return procs[-1]
+        def interrupted(*a, **k):
+            raise KeyboardInterrupt
+        def run_session(**kwargs):
+            return rbb.run_browser_session(**kwargs, popen_fn=fake_popen,
+                wait_server_fn=lambda *a, **k: {"status_code": 200, "coop": "same-origin", "coep": "require-corp"},
+                wait_cdp_fn=interrupted)
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            with self.assertRaises(KeyboardInterrupt):
+                fx.run_cli("--trust-build", "--name", "ctrl-c", "--duration-s", "1", session_runner=run_session)
+        self.assertEqual(len(procs), 2)
+        self.assertTrue(all(p.terminated for p in procs))
+
+    def test_chrome_args_env_adds_extra_switches_before_the_url(self):
+        with mock.patch.dict(os.environ, {"rbb_x": "1", "PLAYGTA6_CHROME_ARGS": "--foo=1 \"--bar=a b\""}):
+            cmd = rbb.build_chrome_args(Path("chrome"), user_data_dir=Path("p"), cdp_port=1, headless=True)
+        self.assertEqual(cmd[-3:], ["--foo=1", "--bar=a b", "about:blank"])
+        with mock.patch.dict(os.environ, {"PLAYGTA6_CHROME_ARGS": ""}):
+            self.assertEqual(rbb.build_chrome_args(Path("chrome"), user_data_dir=Path("p"), cdp_port=1, headless=True)[-1], "about:blank")
+
+    def test_termination_handlers_turn_sigterm_into_keyboard_interrupt(self):
+        sig = getattr(rbb.signal, "SIGBREAK", None) or rbb.signal.SIGTERM
+        old = rbb.signal.getsignal(sig)
+        try:
+            rbb.install_termination_handlers()
+            with self.assertRaises(KeyboardInterrupt):
+                rbb.signal.getsignal(sig)(int(sig), None)
+        finally:
+            rbb.signal.signal(sig, old)
+
 if __name__ == "__main__":
     unittest.main()
