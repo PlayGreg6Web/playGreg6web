@@ -3141,6 +3141,48 @@ void test_memory_model() {
         CHECK(!should_drain_dawn_trim_post_reduce(false, false, 128 * MiB, min_slack));
         CHECK(!should_drain_dawn_trim_post_reduce(false, true, 16 * MiB, min_slack));
         CHECK(should_drain_dawn_trim_post_reduce(true, false, 0, min_slack));
+
+        // High-pressure Dawn slack trim (should_urgent_trim_dawn_slack, #2419, #663):
+        // bypasses SlackTrimmer's 1 s / 5 s cooldown above 2,300 MiB with >= 96 MiB slack while
+        // throttling to 150 ms so mid-frame streaming bursts cannot spin in a 1 ms tight loop.
+        const HighPressureSlackPolicy hp{};
+        CHECK(hp.min_allocated == 2300 * MiB && hp.min_slack == 96 * MiB && hp.min_interval_ms == 150);
+        SlackTrimmer hptrim;
+        CHECK(!hptrim.has_run() && hptrim.last_run_ms() == 0);
+        // Below 2,300 MiB: normal cooldown is preserved (high-pressure bypass does not fire).
+        CHECK(!should_urgent_trim_dawn_slack(1000, false, 0, 2300 * MiB - 1, 1800 * MiB));
+        // Above 2,300 MiB with < 96 MiB slack or used >= allocated: does not fire (no underflow).
+        CHECK(!should_urgent_trim_dawn_slack(1000, false, 0, 2300 * MiB, 2205 * MiB));
+        CHECK(!should_urgent_trim_dawn_slack(1000, false, 0, 2300 * MiB, 2300 * MiB));
+        CHECK(!should_urgent_trim_dawn_slack(1000, false, 0, 2300 * MiB, 2500 * MiB));
+        // Exact 2,300 MiB + 96 MiB slack triggers immediately before any prior run.
+        CHECK(should_urgent_trim_dawn_slack(1000, hptrim.has_run(), hptrim.last_run_ms(), 2300 * MiB, 2204 * MiB));
+        // Iter 17a exact scenario: 3,125 MiB allocated vs 2,863 MiB used (262 MiB slack).
+        // After a trim at t = 1000 ms, SlackTrimmer::due() is blocked until t = 2000 ms,
+        // but high-pressure bypass fires promptly at t = 1150 ms while still blocking t = 1001..1149 ms.
+        hptrim.note_run(1000, false);
+        CHECK(hptrim.has_run() && hptrim.last_run_ms() == 1000);
+        CHECK(!hptrim.due(1150, 3125 * MiB, 2863 * MiB));
+        CHECK(!should_urgent_trim_dawn_slack(1001, hptrim.has_run(), hptrim.last_run_ms(), 3125 * MiB, 2863 * MiB));
+        CHECK(!should_urgent_trim_dawn_slack(1149, hptrim.has_run(), hptrim.last_run_ms(), 3125 * MiB, 2863 * MiB));
+        CHECK(should_urgent_trim_dawn_slack(1150, hptrim.has_run(), hptrim.last_run_ms(), 3125 * MiB, 2863 * MiB));
+        // Non-monotonic timestamp (now_ms < last_run_ms) safely throttles instead of underflowing.
+        CHECK(!should_urgent_trim_dawn_slack(999, hptrim.has_run(), hptrim.last_run_ms(), 3125 * MiB, 2863 * MiB));
+        // Disabled policy (min_allocated == 0) never fires.
+        HighPressureSlackPolicy hp_off{};
+        hp_off.min_allocated = 0;
+        CHECK(!should_urgent_trim_dawn_slack(5000, false, 0, 4096 * MiB, 2048 * MiB, hp_off));
+
+        // Large mid-frame retired-cache purge (should_urgent_trim_after_retired_purge, #2419, #663):
+        const RetiredTrimPolicy rp{};
+        CHECK(rp.min_purged_bytes == 64 * MiB && rp.min_allocated == 1800 * MiB);
+        CHECK(!should_urgent_trim_after_retired_purge(64 * MiB - 1, 2500 * MiB));
+        CHECK(!should_urgent_trim_after_retired_purge(128 * MiB, 1800 * MiB - 1));
+        CHECK(should_urgent_trim_after_retired_purge(64 * MiB, 1800 * MiB));
+        CHECK(should_urgent_trim_after_retired_purge(830 * MiB, 3125 * MiB));
+        const RetiredTrimPolicy custom_rp{32 * MiB, 1024 * MiB};
+        CHECK(!should_urgent_trim_after_retired_purge(32 * MiB - 1, 1024 * MiB, custom_rp));
+        CHECK(should_urgent_trim_after_retired_purge(32 * MiB, 1024 * MiB, custom_rp));
     }
 
     // Trim credit: D3D12 queues the pooled heaps and the allocator counter falls in a later tick (#2419), so a
@@ -4400,6 +4442,33 @@ void test_alias_scratch_urgent_trim() {
     CHECK(evicted3 == 1);
     CHECK(evicted_list.size() == 1 && evicted_list[0].id == keep_borrowed.id);
     CHECK(pool.live_count() == 0 && pool.live_bytes() == 0);
+
+    // 3. Mid-frame post-submit trim gate (should_trim_alias_scratch_midframe, #2419, #663):
+    //    only triggers when live_bytes > soft_budget_bytes AND no dispatch holds active borrows,
+    //    pending twin-writer merges, or pre-dispatch snapshots.
+    CHECK(!should_trim_alias_scratch_midframe(0, 64 * kMiB, 0, 0, 0));
+    CHECK(!should_trim_alias_scratch_midframe(64 * kMiB, 64 * kMiB, 0, 0, 0));
+    CHECK(should_trim_alias_scratch_midframe(64 * kMiB + 1, 64 * kMiB, 0, 0, 0));
+    CHECK(should_trim_alias_scratch_midframe(192 * kMiB, 64 * kMiB, 0, 0, 0));
+    CHECK(!should_trim_alias_scratch_midframe(192 * kMiB, 64 * kMiB, 1, 0, 0));  // borrowed active
+    CHECK(!should_trim_alias_scratch_midframe(192 * kMiB, 64 * kMiB, 0, 1, 0));  // pending merge
+    CHECK(!should_trim_alias_scratch_midframe(192 * kMiB, 64 * kMiB, 0, 0, 1));  // pending snap
+
+    // End-to-end mid-frame Iter 17a spike check: a 192 MiB scratch buffer allocated mid-frame
+    // cannot be trimmed while borrowed, and is immediately evicted right after end_dispatch() +
+    // mid-frame submit without waiting for Present (frame stays at 1815).
+    pool.begin_dispatch();
+    const MockBuf mid_spike = pool.acquire(182 * kMiB, 1815, factory);  // 192 MiB class
+    CHECK(mid_spike.bytes == 192 * kMiB);
+    CHECK(!should_trim_alias_scratch_midframe(pool.live_bytes(), 64 * kMiB, pool.borrowed_buckets(), 0, 0));
+    pool.end_dispatch();
+    CHECK(should_trim_alias_scratch_midframe(pool.live_bytes(), 64 * kMiB, pool.borrowed_buckets(), 0, 0));
+    const AliasScratchPolicy mid_policy = alias_scratch_effective_policy(pool.live_bytes(), 64 * kMiB, 16, 0);
+    CHECK(mid_policy.pressure_min_idle_frames == 0);
+    evicted_list.clear();
+    CHECK(pool.trim_idle(/*current_frame=*/1815, mid_policy, [&](MockBuf& b) { evicted_list.push_back(b); }) == 1);
+    CHECK(evicted_list.size() == 1 && evicted_list[0].id == mid_spike.id);
+    CHECK(pool.live_bytes() == 0);
 }
 
 int main() {

@@ -4056,6 +4056,7 @@ struct NativeExecutor::Impl {
         last_slack_check_ms = 0;
         pending_queue_write_bytes = 0;
         created_tex_bytes_since_trim_check = 0;
+        retired_bytes_purged = 0;
         slack_trimmer = SlackTrimmer{};
         trim_credit = TrimCredit{};
         {
@@ -5224,7 +5225,10 @@ struct NativeExecutor::Impl {
         created_tex_bytes_since_trim_check = 0;
         if (!device || lost || !options.dawn_trim) return;
         credit_dawn_trim(allocated, used);
-        if (!urgent_eviction && !slack_trimmer.due(now_ms, allocated, used)) return;
+        const bool high_pressure_due = should_urgent_trim_dawn_slack(
+            now_ms, slack_trimmer.has_run(), slack_trimmer.last_run_ms(), allocated, used);
+        if (!urgent_eviction && !high_pressure_due && !slack_trimmer.due(now_ms, allocated, used)) return;
+        retired_bytes_purged = 0;
 
         // Pass 1: move any already-empty pooled 4 MiB D3D12 heaps from PooledResourceMemoryAllocator
         // into HeapAllocator::DeallocateResourceHeap (Dawn patch 0004). On D3D12 ReduceMemoryUsageImpl()
@@ -5325,7 +5329,8 @@ struct NativeExecutor::Impl {
     void maybe_trim_dawn_slack(bool force_check = false, bool urgent_eviction = false) {
         if (!device || lost || !options.dawn_trim) return;
         const uint64_t now_ms = (now_ns() - mem_t0_ns) / 1000000ull;
-        if (!force_check && !urgent_eviction && now_ms < last_slack_check_ms + 250) return;
+        if (!force_check && !urgent_eviction &&
+            now_ms < last_slack_check_ms + HighPressureSlackPolicy{}.min_interval_ms) return;
         last_slack_check_ms = now_ms;
         const dawn::native::AllocatorMemoryInfo am = dawn::native::GetAllocatorMemoryInfo(device.Get());
         trim_dawn_slack_values(now_ms, am.totalAllocatedMemory, am.totalUsedMemory, force_check, urgent_eviction);
@@ -5336,6 +5341,7 @@ struct NativeExecutor::Impl {
     static constexpr uint64_t kPressureDrainMinSlackBytes = 32ull << 20;
     uint64_t pending_queue_write_bytes = 0;
     uint64_t created_tex_bytes_since_trim_check = 0;
+    uint64_t retired_bytes_purged = 0;
     void flush_pending_queue_uploads(bool trim_after = false) {
         if (!device || !queue || lost) return;
         if (pending_queue_write_bytes == 0 && !trim_after) return;
@@ -5979,7 +5985,25 @@ struct NativeExecutor::Impl {
         retired_tex.clear();
         retired_buf.clear();
         retired_bg.clear();
-        if (purged_bytes >= (32ull << 20)) flush_pending_queue_uploads(/*trim_after=*/true);
+        retired_bytes_purged += purged_bytes;
+        bool urgent_trim = false;
+        if (device && !lost && options.dawn_trim && retired_bytes_purged >= RetiredTrimPolicy{}.min_purged_bytes) {
+            uint64_t pressure_bytes = dawn::native::GetAllocatorMemoryInfo(device.Get()).totalAllocatedMemory;
+            if (pressure_bytes < RetiredTrimPolicy{}.min_allocated) {
+                playgta6::os::GpuMemoryUsage g{};
+                if (playgta6::os::gpu_memory_usage(&g) && g.local_usage > pressure_bytes) {
+                    pressure_bytes = g.local_usage;
+                }
+            }
+            urgent_trim = should_urgent_trim_after_retired_purge(retired_bytes_purged, pressure_bytes);
+            retired_bytes_purged = 0;
+        }
+        if (urgent_trim) {
+            flush_pending_queue_uploads(/*trim_after=*/false);
+            maybe_trim_dawn_slack(/*force_check=*/true, /*urgent_eviction=*/true);
+        } else if (purged_bytes >= (32ull << 20)) {
+            flush_pending_queue_uploads(/*trim_after=*/true);
+        }
     }
 
     void maybe_purge_retired(bool after_present) {
@@ -7318,7 +7342,7 @@ struct NativeExecutor::Impl {
         const uint64_t created_bytes = tex_bytes(e.texture);
         textures[id] = std::move(e);
         ++stats.textures_created;
-        if (device && !lost && options.dawn_trim && pass_cmds.empty()) {
+        if (device && !lost && options.dawn_trim) {
             created_tex_bytes_since_trim_check += created_bytes;
             if (created_tex_bytes_since_trim_check >= kPendingUploadFlushBytes) {
                 created_tex_bytes_since_trim_check = 0;
@@ -11529,6 +11553,7 @@ struct NativeExecutor::Impl {
             if (splitting_compute) ++s.stats.compute_pass_split_submits;
             s.track_submit(done.size());
             done.clear();
+            s.maybe_trim_alias_scratch_midframe();
         }
         // Outside a pass: everything encoded so far is submitted now; encoding goes on in a new encoder.
         void submit_now() {
@@ -11539,6 +11564,7 @@ struct NativeExecutor::Impl {
             s.stats.command_buffers += done.size();
             s.track_submit(done.size());
             done.clear();
+            s.maybe_trim_alias_scratch_midframe();
         }
         // Finishes the last command buffer and submits every one in encode order (one Submit each: Dawn
         // rejects a whole Submit when any buffer in it is invalid).
@@ -13384,7 +13410,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
     // Post-submit idle / soft-budget trim for storage-alias scratch buffers (alias_scratch_model.h)
     // and idle alias twin textures (`alias_tex_pool`). Must only run after `queue.Submit` when no
     // unsubmitted command encoder can reference a scratch buffer or twin texture.
-    void trim_alias_scratch() {
+    void trim_alias_scratch(bool include_tex_pool = true) {
         alias_scratch_pool.end_dispatch();
         const uint64_t live_before = alias_scratch_pool.live_bytes();
         const uint64_t urgent_threshold = std::max(options.alias_scratch_soft_budget_bytes, kAliasScratchUrgentBytes);
@@ -13422,7 +13448,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             buf_freed = live_before > live_after ? (live_before - live_after) : 0;
         }
         uint64_t tex_freed = 0;
-        if (!alias_tex_pool.empty()) {
+        if (include_tex_pool && !alias_tex_pool.empty()) {
             const bool vram_pressure = ensure_pressure_bytes() >= kAliasScratchVramPressureBytes;
             const uint64_t normal_idle =
                 std::max<uint64_t>(options.alias_scratch_idle_frames, kAliasScratchPressureMinIdleFrames);
@@ -13453,6 +13479,22 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         if (buf_freed + tex_freed >= kAliasScratchTrimDawnMinFreedBytes) {
             maybe_trim_dawn_slack(true, true);
         }
+    }
+
+    // Safe post-submit mid-frame reclaim for storage-alias scratch buffers: only called right after
+    // all recorded command buffers have been submitted (no open pass, no unsubmitted commands, no
+    // active dispatch borrow/merge/snapshot state). Sheds burst allocations (> soft_budget_bytes,
+    // e.g. 192 MiB) immediately after mid-frame submits instead of holding them until Present (#2419, #663).
+    void maybe_trim_alias_scratch_midframe() {
+        if (!device || lost) return;
+        if (!should_trim_alias_scratch_midframe(alias_scratch_pool.live_bytes(),
+                                                options.alias_scratch_soft_budget_bytes,
+                                                alias_scratch_pool.borrowed_buckets(),
+                                                alias_merges.size(),
+                                                alias_snaps.size())) {
+            return;
+        }
+        trim_alias_scratch(/*include_tex_pool=*/false);
     }
 
     static bool alias_fmt_depth(wgpu::TextureFormat f) {
@@ -15296,6 +15338,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         const uint64_t td = now_ns();
         timer_collect(e);
         start_recorded_readbacks(true);
+        maybe_trim_alias_scratch_midframe();
         const uint64_t te = now_ns();
         stats.ns_flush_encode += tc - tb;
         stats.ns_flush_submit += td - tc;

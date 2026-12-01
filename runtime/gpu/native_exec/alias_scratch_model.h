@@ -108,6 +108,17 @@ constexpr AliasScratchPolicy alias_scratch_effective_policy(uint64_t live_bytes,
     };
 }
 
+// True when a safe mid-frame post-submit trim of the alias scratch pool should run:
+// live scratch bytes exceed `soft_budget_bytes` and no dispatch currently holds borrowed
+// buffers, pending twin-writer merges, or pre-dispatch snapshots (#2419, #663).
+constexpr bool should_trim_alias_scratch_midframe(uint64_t live_bytes,
+                                                  uint64_t soft_budget_bytes,
+                                                  size_t borrowed_buckets,
+                                                  size_t pending_merges,
+                                                  size_t pending_snaps) noexcept {
+    return live_bytes > soft_budget_bytes && borrowed_buckets == 0 && pending_merges == 0 && pending_snaps == 0;
+}
+
 struct AliasScratchStats {
     uint64_t live_count = 0;
     uint64_t live_bytes = 0;

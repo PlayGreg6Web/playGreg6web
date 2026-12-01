@@ -231,6 +231,8 @@ public:
         ++runs_;
     }
     uint64_t runs() const { return runs_; }
+    bool has_run() const { return ran_; }
+    uint64_t last_run_ms() const { return last_ms_; }
 
 private:
     SlackTrimPolicy policy_;
@@ -239,6 +241,39 @@ private:
     uint64_t last_ms_ = 0;
     uint64_t runs_ = 0;
 };
+
+// High-water VRAM slack trim policy: when Dawn's allocator footprint approaches Chrome's 3.0 GiB
+// ceiling (`min_allocated` = 2,300 MiB) with >= `min_slack` (96 MiB) of pooled-but-unused heaps,
+// bypass SlackTrimmer's multi-second cooldown while still throttling to `min_interval_ms` (150 ms)
+// so mid-frame streaming/eviction bursts cannot stall in a tight loop (#2419, #663).
+struct HighPressureSlackPolicy {
+    uint64_t min_allocated = 2300ull << 20;
+    uint64_t min_slack = 96ull << 20;
+    uint64_t min_interval_ms = 150;
+};
+
+inline bool should_urgent_trim_dawn_slack(uint64_t now_ms, bool has_run, uint64_t last_run_ms,
+                                          uint64_t allocated, uint64_t used,
+                                          const HighPressureSlackPolicy& p = {}) {
+    if (p.min_allocated == 0 || allocated < p.min_allocated) return false;
+    if (allocated <= used || (allocated - used) < p.min_slack) return false;
+    if (has_run && (now_ms < last_run_ms || (now_ms - last_run_ms) < p.min_interval_ms)) return false;
+    return true;
+}
+
+// When a retired-cache purge drops a large footprint (`min_purged_bytes` = 64 MiB) while Dawn's
+// allocator is already under VRAM pressure (`min_allocated` = 1,800 MiB), trigger an urgent
+// Dawn slack trim + queue drain so those destroyed resources release their D3D12 heaps promptly
+// instead of waiting for SlackTrimmer's normal cooldown (#2419, #663).
+struct RetiredTrimPolicy {
+    uint64_t min_purged_bytes = 64ull << 20;
+    uint64_t min_allocated = 1800ull << 20;
+};
+
+inline bool should_urgent_trim_after_retired_purge(uint64_t purged_bytes, uint64_t allocated,
+                                                   const RetiredTrimPolicy& p = {}) {
+    return purged_bytes >= p.min_purged_bytes && allocated >= p.min_allocated;
+}
 
 // What a Dawn trim gave back. On D3D12 ReduceMemoryUsage (patch 0004) only queues the pooled heaps for release:
 // each ID3D12Heap is kept until the serial pending at the call completes, and the allocator's
