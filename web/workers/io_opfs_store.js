@@ -12,8 +12,9 @@
   const OPFS_L2_STREAMING_RPF_RE = /\.rpf$/i;
   const OPFS_L2_EXCLUDE_VIDEO_RE = /(?:^|\/)movies?[^/]*\.rpf$|\.(?:bk2|bik)$/i;
   const DEFAULT_OPFS_L2_MAX_PENDING_WRITES = 64;
-  const DEFAULT_OPFS_L2_MAX_PENDING_WRITE_BYTES = 32 * 1024 * 1024; // 32 MiB byte cap on queued OPFS L2 write-through payloads
+  const DEFAULT_OPFS_L2_MAX_PENDING_WRITE_BYTES = 16 * 1024 * 1024; // 16 MiB strict RAM cap on queued OPFS L2 write-through payloads
   const DEFAULT_OPFS_L2_MAX_WRITE_CONCURRENCY = 4;
+  const DEFAULT_OPFS_L2_BUSY_WRITE_YIELD_MS = 8; // Macrotask yield between trickled OPFS writes while live HTTPFS reads are busy
   const DEFAULT_OPFS_L2_MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB bounded OPFS L2 SSD cap (quota-clamped <= 25%)
   const DEFAULT_OPFS_L2_FALLBACK_MAX_BYTES = 512 * 1024 * 1024; // 512 MiB conservative cap when storage.estimate() is unavailable
   const DEFAULT_OPFS_L2_QUOTA_RATIO = 0.25; // Never exceed 25% of reported origin storage quota
@@ -565,6 +566,9 @@
       opfsL2WriteDrops: 0,
       opfsL2ProactiveEvictions: 0,
       opfsL2Invalidations: 0,
+      opfsL2NegFilterHits: 0,
+      opfsL2WritePacedYields: 0,
+      opfsL2WriteCoalescedSkips: 0,
     };
   }
 
@@ -635,6 +639,11 @@
 
       this._stats =
         opts.stats && typeof opts.stats === 'object' ? opts.stats : createDefaultOpfsStats();
+      if (this._stats.opfsL2NegFilterHits === undefined) this._stats.opfsL2NegFilterHits = 0;
+      if (this._stats.opfsL2WritePacedYields === undefined) this._stats.opfsL2WritePacedYields = 0;
+      if (this._stats.opfsL2WriteCoalescedSkips === undefined) {
+        this._stats.opfsL2WriteCoalescedSkips = 0;
+      }
       this._hitBuffers = opts.hitBuffers instanceof WeakSet ? opts.hitBuffers : new WeakSet();
 
       this._getFetchImpl =
@@ -653,6 +662,14 @@
         typeof opts.recordObservedHttpMeta === 'function' ? opts.recordObservedHttpMeta : null;
       this._isDemandReadActive =
         typeof opts.isDemandReadActive === 'function' ? opts.isDemandReadActive : () => false;
+      this._isReadBusyFn = typeof opts.isReadBusy === 'function' ? opts.isReadBusy : null;
+      this._activeReadCount = 0;
+      this._busyWriteYieldMs =
+        Number.isFinite(opts.busyWriteYieldMs) && opts.busyWriteYieldMs >= 0
+          ? Math.floor(opts.busyWriteYieldMs)
+          : DEFAULT_OPFS_L2_BUSY_WRITE_YIELD_MS;
+      this._pumpYieldTimer = null;
+      this._pumpYieldPending = false;
       this._getDefaultUnitBytes =
         typeof opts.getDefaultUnitBytes === 'function'
           ? opts.getDefaultUnitBytes
@@ -675,7 +692,7 @@
                 ? Math.floor(opts.quotaScaleBytes)
                 : 0;
 
-      this._opfsL2WriteQueue = new Map(); // writeKey -> { normalizedPath, offset, unitLength, bytes, fileFingerprint }
+      this._opfsL2WriteQueue = new Map(); // writeKey -> { pathKey, normalizedPath, offset, unitLength, bytes, fileFingerprint, isHot }
       this._opfsL2QueuedBytes = 0;
       this._activeOpfsL2Writes = new Set(); // Set<Promise>
       this._inFlightOpfsL2WriteKeys = new Set(); // Set<writeKey> preventing concurrent SyncAccessHandle lock collisions
@@ -685,6 +702,7 @@
       this._opfsL2TotalBytes = 0;
       this._opfsL2ValidatedFingerprints = new Map(); // normalizedPath.toLowerCase() -> last validated fp
       this._opfsDirKnownFiles = null; // lazily-populated Set<string> of filenames in current opfsDir
+      this._opfsDirHasUnfingerprintedFiles = false; // tracks legacy r_<off>_<len>_<path>.bin without _fp_
       this._opfsDirPathFingerprints = new Map(); // pathToken -> Set<fp> discovered in current opfsDir
       this._opfsDirPathFpCounts = new Map(); // pathToken -> Map<fp, number> O(1) refcounts for _removeDirFileName
       this._opfsDirIndexPromise = null; // coalesced in-flight directory enumeration promise
@@ -791,6 +809,82 @@
       return this._activeOpfsL2Writes.size;
     }
 
+    get activeReadCount() {
+      return this._activeReadCount;
+    }
+
+    get dirIndexReady() {
+      return this._opfsDirKnownFiles !== null;
+    }
+
+    get _dirIndex() {
+      return this._opfsDirKnownFiles;
+    }
+
+    setActiveReadCount(count) {
+      const next = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+      const prev = this._activeReadCount;
+      this._activeReadCount = next;
+      if (prev > 0 && next === 0 && !this.isReadBusy()) {
+        this._cancelBusyPumpYield();
+        if (this._opfsL2WriteQueue.size > 0) {
+          this.pumpWriteQueue();
+        }
+      }
+    }
+
+    setReadBusyCallback(fn) {
+      this._isReadBusyFn = typeof fn === 'function' ? fn : null;
+    }
+
+    isReadBusy() {
+      return Boolean(
+        this._activeReadCount > 0 ||
+          (this._isReadBusyFn && this._isReadBusyFn()) ||
+          (this._isDemandReadActive && this._isDemandReadActive()),
+      );
+    }
+
+    notifyReadsIdle() {
+      if (this.isReadBusy()) {
+        return;
+      }
+      this._cancelBusyPumpYield();
+      if (this._opfsL2WriteQueue.size > 0) {
+        this.pumpWriteQueue();
+      }
+    }
+
+    _cancelBusyPumpYield() {
+      this._pumpYieldPending = false;
+      if (this._pumpYieldTimer !== null) {
+        if (typeof clearTimeout === 'function') {
+          clearTimeout(this._pumpYieldTimer);
+        }
+        this._pumpYieldTimer = null;
+      }
+    }
+
+    _scheduleBusyPumpYield() {
+      if (this._pumpYieldPending || this._opfsL2WriteQueue.size === 0) {
+        return;
+      }
+      this._pumpYieldPending = true;
+      this._stats.opfsL2WritePacedYields = (this._stats.opfsL2WritePacedYields || 0) + 1;
+      const resume = () => {
+        this._pumpYieldTimer = null;
+        this._pumpYieldPending = false;
+        if (this._opfsL2WriteQueue.size > 0) {
+          this.pumpWriteQueue();
+        }
+      };
+      if (typeof setTimeout === 'function') {
+        this._pumpYieldTimer = setTimeout(resume, this._busyWriteYieldMs);
+      } else {
+        Promise.resolve().then(resume);
+      }
+    }
+
     isHitBuffer(buf) {
       return Boolean(buf && this._hitBuffers.has(buf));
     }
@@ -804,6 +898,7 @@
     }
 
     _clearWriteQueue() {
+      this._cancelBusyPumpYield();
       this._opfsL2WriteQueue.clear();
       this._opfsL2QueuedBytes = 0;
     }
@@ -878,6 +973,7 @@
 
     _resetDirIndex() {
       this._opfsDirKnownFiles = null;
+      this._opfsDirHasUnfingerprintedFiles = false;
       this._opfsDirPathFingerprints.clear();
       this._opfsDirPathFpCounts.clear();
       this._opfsDirIndexPromise = null;
@@ -1053,6 +1149,7 @@
         const known = new Set();
         const pathFps = new Map();
         const pathFpCounts = new Map();
+        let hasUnfingerprinted = false;
         const indexName = (name) => {
           if (known.has(name)) {
             return;
@@ -1072,6 +1169,8 @@
               pathFpCounts.set(parsed.pathToken, counts);
             }
             counts.set(parsed.fp, (counts.get(parsed.fp) || 0) + 1);
+          } else if (name.startsWith('r_') && name.endsWith('.bin')) {
+            hasUnfingerprinted = true;
           }
         };
         try {
@@ -1125,6 +1224,7 @@
           }
           this._opfsL2TotalBytes = indexedBytes;
           this._opfsDirKnownFiles = known;
+          this._opfsDirHasUnfingerprintedFiles = hasUnfingerprinted;
           this._opfsDirPathFingerprints = pathFps;
           this._opfsDirPathFpCounts = pathFpCounts;
           this._opfsDirIndexPromise = null;
@@ -1570,11 +1670,25 @@
           ? buildFileFingerprint(overrideFp)
           : this._getFileFingerprint(url);
       if (!fp) {
-        if (backend.kind === 'opfsDir' && this.supportsDirIndex(backend.store)) {
-          await this.ensureDirIndex(backend.store);
-          const cachedFps = this._opfsDirPathFingerprints.get(this._getPathTokenCached(pathKey));
-          if (cachedFps && cachedFps.size > 0) {
-            fp = await this.probeFingerprint(url, normPath);
+        if (backend.kind === 'opfsDir') {
+          let knownFilesForFp = null;
+          if (this._opfsDirKnownFiles !== null && this._opfsDirIndexedStore === backend.store) {
+            knownFilesForFp = this._opfsDirKnownFiles;
+          } else if (this.supportsDirIndex(backend.store)) {
+            knownFilesForFp = await this.ensureDirIndex(backend.store);
+          }
+          if (knownFilesForFp !== null) {
+            if (knownFilesForFp.size === 0) {
+              this._stats.opfsL2NegFilterHits = (this._stats.opfsL2NegFilterHits || 0) + 1;
+              this._stats.opfsL2Misses += 1;
+              return null;
+            }
+            const cachedFps = this._opfsDirPathFingerprints.get(this._getPathTokenCached(pathKey));
+            if (cachedFps && cachedFps.size > 0) {
+              fp = await this.probeFingerprint(url, normPath);
+            } else {
+              this._stats.opfsL2NegFilterHits = (this._stats.opfsL2NegFilterHits || 0) + 1;
+            }
           }
         }
         if (!fp) {
@@ -1596,6 +1710,30 @@
           : this._inFlightOpfsL2WritePayloads.get(writeKey) || null;
       if (pendingBytes instanceof Uint8Array && pendingBytes.byteLength > 0) {
         rawBytes = pendingBytes.slice();
+      } else {
+        const coveringSlabSize = this._getCoveringSlabSize();
+        if (
+          coveringSlabSize > unitLength &&
+          unitLength > 0 &&
+          (offset % coveringSlabSize) + unitLength <= coveringSlabSize
+        ) {
+          const slabStart = Math.floor(offset / coveringSlabSize) * coveringSlabSize;
+          const slabWriteKey = `${pathKey}::${slabStart}::${coveringSlabSize}::${fp}`;
+          const queuedSlabTask = this._opfsL2WriteQueue.get(slabWriteKey);
+          const pendingSlabBytes =
+            queuedSlabTask && queuedSlabTask.bytes instanceof Uint8Array
+              ? queuedSlabTask.bytes
+              : this._inFlightOpfsL2WritePayloads.get(slabWriteKey) || null;
+          if (pendingSlabBytes instanceof Uint8Array && pendingSlabBytes.byteLength > 0) {
+            const relStart = offset - slabStart;
+            if (relStart < pendingSlabBytes.byteLength) {
+              const relEnd = Math.min(pendingSlabBytes.byteLength, relStart + unitLength);
+              if (relEnd > relStart) {
+                rawBytes = pendingSlabBytes.slice(relStart, relEnd);
+              }
+            }
+          }
+        }
       }
 
       try {
@@ -1640,17 +1778,28 @@
             rawBytes = entry.data.slice();
           }
         } else if (backend.kind === 'opfsDir') {
-          const pathToken = this._getPathTokenCached(pathKey);
-          const prefix = `r_${offset}_${unitLength}_${pathToken}`;
-          let fileName = fp ? `${prefix}_fp_${fp}.bin` : `${prefix}.bin`;
-          let readSliceOffset = 0;
-          let readSliceLength = 0;
-          let expectedSlabFileSize = null;
-          let isCoveringSlabRead = false;
           if (typeof backend.store.getFileHandle === 'function') {
-            const knownFiles = this.supportsDirIndex(backend.store)
-              ? await this.ensureDirIndex(backend.store)
-              : null;
+            // Exact in-memory negative-lookup filter: once _opfsDirKnownFiles is initialized,
+            // short-circuit cold misses synchronously with 0 getFileHandle() / NTFS syscalls.
+            let knownFiles = null;
+            if (this._opfsDirKnownFiles !== null && this._opfsDirIndexedStore === backend.store) {
+              knownFiles = this._opfsDirKnownFiles;
+            } else if (this.supportsDirIndex(backend.store)) {
+              knownFiles = await this.ensureDirIndex(backend.store);
+            }
+            if (knownFiles !== null && knownFiles.size === 0) {
+              this._opfsL2CheckedFingerprints.set(pathKey, fp);
+              this._stats.opfsL2NegFilterHits = (this._stats.opfsL2NegFilterHits || 0) + 1;
+              this._stats.opfsL2Misses += 1;
+              return null;
+            }
+            const pathToken = this._getPathTokenCached(pathKey);
+            const prefix = `r_${offset}_${unitLength}_${pathToken}`;
+            let fileName = fp ? `${prefix}_fp_${fp}.bin` : `${prefix}.bin`;
+            let readSliceOffset = 0;
+            let readSliceLength = 0;
+            let expectedSlabFileSize = null;
+            let isCoveringSlabRead = false;
             if (knownFiles !== null && !knownFiles.has(fileName)) {
               // Adaptive cross-unit OPFS hit: if a 64 KiB chunk misses, check whether a
               // persisted covering 2 MiB slab for the exact same fingerprint already exists on disk!
@@ -1681,16 +1830,27 @@
               if (!foundCoveringSlab) {
                 this._evictCachedFileHandle(backend.store, fileName);
                 if (this._opfsL2CheckedFingerprints.get(pathKey) !== fp) {
-                  const inv = await this.invalidateStaleDirPath(
-                    backend.store,
-                    normPath,
-                    fp,
-                    null,
+                  const cachedFps = this._opfsDirPathFingerprints.get(pathToken);
+                  const hasOtherFp = Boolean(
+                    cachedFps &&
+                      cachedFps.size > 0 &&
+                      !(cachedFps.size === 1 && cachedFps.has(fp)),
                   );
-                  if (inv > 0) {
-                    this._stats.opfsL2Invalidations += inv;
+                  if (hasOtherFp || this._opfsDirHasUnfingerprintedFiles) {
+                    const inv = await this.invalidateStaleDirPath(
+                      backend.store,
+                      normPath,
+                      fp,
+                      null,
+                    );
+                    if (inv > 0) {
+                      this._stats.opfsL2Invalidations += inv;
+                    }
+                  } else {
+                    this._opfsL2CheckedFingerprints.set(pathKey, fp);
                   }
                 }
+                this._stats.opfsL2NegFilterHits = (this._stats.opfsL2NegFilterHits || 0) + 1;
                 this._stats.opfsL2Misses += 1;
                 return null;
               }
@@ -1859,6 +2019,9 @@
               });
             }
           } else if (typeof backend.store.get === 'function') {
+            const pathToken = this._getPathTokenCached(pathKey);
+            const prefix = `r_${offset}_${unitLength}_${pathToken}`;
+            const fileName = fp ? `${prefix}_fp_${fp}.bin` : `${prefix}.bin`;
             const val = await backend.store.get(fileName);
             if (val === undefined || val === null) {
               const inv = await this.invalidateStaleDirPath(
@@ -2148,11 +2311,147 @@
       return p;
     }
 
+    _isRedundantOrCoveredQueuedTask(task) {
+      if (
+        !task ||
+        typeof task.normalizedPath !== 'string' ||
+        !task.normalizedPath ||
+        !task.fileFingerprint ||
+        !(task.bytes instanceof Uint8Array)
+      ) {
+        return false;
+      }
+      const pathKey = task.pathKey || task.normalizedPath.toLowerCase();
+      const fp = task.fileFingerprint;
+      const offset = task.offset;
+      const unitLength = task.unitLength;
+      const coveringSlabSize = this._getCoveringSlabSize();
+      const isSubSlabChunk =
+        coveringSlabSize > unitLength &&
+        unitLength > 0 &&
+        (offset % coveringSlabSize) + unitLength <= coveringSlabSize;
+      let slabStart = 0;
+      if (isSubSlabChunk) {
+        slabStart = Math.floor(offset / coveringSlabSize) * coveringSlabSize;
+        const slabWriteKey = `${pathKey}::${slabStart}::${coveringSlabSize}::${fp}`;
+        if (
+          this._opfsL2WriteQueue.has(slabWriteKey) ||
+          this._inFlightOpfsL2WriteKeys.has(slabWriteKey)
+        ) {
+          return true;
+        }
+      }
+      const backend = this.getBackend();
+      if (backend && backend.kind === 'opfsDir') {
+        const pathToken = this._getPathTokenCached(pathKey);
+        const fileName = `r_${offset}_${unitLength}_${pathToken}_fp_${fp}.bin`;
+        const tracked = this._opfsL2Entries.get(fileName);
+        const dirIndexed =
+          this._opfsDirKnownFiles !== null && this._opfsDirIndexedStore === backend.store;
+        if (dirIndexed && this._opfsDirKnownFiles.has(fileName)) {
+          if (!tracked || tracked.byteLength === task.bytes.byteLength) {
+            return true;
+          }
+        } else if (!dirIndexed && tracked && tracked.byteLength === task.bytes.byteLength) {
+          return true;
+        }
+        if (isSubSlabChunk) {
+          const slabFileName = `r_${slabStart}_${coveringSlabSize}_${pathToken}_fp_${fp}.bin`;
+          if (
+            (dirIndexed && this._opfsDirKnownFiles.has(slabFileName)) ||
+            this._opfsL2Entries.has(slabFileName)
+          ) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    _evictQueuedWritesForCapacity(incomingBytes, incomingIsHot) {
+      const capBytes = this.maxPendingOpfsL2WriteBytes;
+      const capCount = this.maxPendingOpfsL2Writes;
+      const fits = () =>
+        this._opfsL2WriteQueue.size < capCount &&
+        (capBytes <= 0 || this._opfsL2QueuedBytes + incomingBytes <= capBytes);
+      if (fits()) {
+        return true;
+      }
+
+      // If the incoming write is a cold world-streaming entry, never evict protected hot boot
+      // writes (shaders.rpf, core_bvh4.rpf); check first whether dropping non-hot entries alone
+      // is sufficient, and otherwise drop/skip the incoming cold write cleanly.
+      if (!incomingIsHot) {
+        let nonHotCount = 0;
+        let nonHotBytes = 0;
+        for (const qTask of this._opfsL2WriteQueue.values()) {
+          if (!qTask || !qTask.isHot) {
+            nonHotCount += 1;
+            if (qTask && qTask.bytes instanceof Uint8Array) {
+              nonHotBytes += qTask.bytes.byteLength;
+            }
+          }
+        }
+        const canFitByCount = this._opfsL2WriteQueue.size - nonHotCount < capCount;
+        const canFitByBytes =
+          capBytes <= 0 || this._opfsL2QueuedBytes - nonHotBytes + incomingBytes <= capBytes;
+        if (!canFitByCount || !canFitByBytes) {
+          this._stats.opfsL2WriteDrops += 1;
+          return false;
+        }
+      }
+
+      // Pass 1: evict oldest non-hot entries first.
+      for (const [qKey, qTask] of this._opfsL2WriteQueue) {
+        if (fits()) {
+          return true;
+        }
+        if (qTask && qTask.isHot) {
+          continue;
+        }
+        this._opfsL2WriteQueue.delete(qKey);
+        if (qTask && qTask.bytes instanceof Uint8Array) {
+          this._opfsL2QueuedBytes = Math.max(0, this._opfsL2QueuedBytes - qTask.bytes.byteLength);
+        }
+        this._stats.opfsL2WriteDrops += 1;
+      }
+
+      // Pass 2 (incoming is hot): evict oldest hot entries if still over cap.
+      if (incomingIsHot) {
+        while (!fits() && this._opfsL2WriteQueue.size > 0) {
+          const oldestEntry = this._opfsL2WriteQueue.entries().next().value;
+          if (!oldestEntry) break;
+          const [oldestKey, oldestTask] = oldestEntry;
+          this._opfsL2WriteQueue.delete(oldestKey);
+          if (oldestTask && oldestTask.bytes instanceof Uint8Array) {
+            this._opfsL2QueuedBytes = Math.max(
+              0,
+              this._opfsL2QueuedBytes - oldestTask.bytes.byteLength,
+            );
+          }
+          this._stats.opfsL2WriteDrops += 1;
+        }
+      }
+
+      if (!fits()) {
+        this._stats.opfsL2WriteDrops += 1;
+        return false;
+      }
+      return true;
+    }
+
     pumpWriteQueue(options = {}) {
-      const force = Boolean(options && options.force);
-      // Read-priority gating: defer background OPFS L2 write-through while demand slab fetches
+      const force = Boolean((options && options.force) || this._opfsL2WriteWaiters.length > 0);
+      // Read-priority pacing: defer background OPFS L2 write-through while live HTTPFS reads
       // are active, EXCEPT once the pending write queue reaches half capacity by count OR bytes
-      // (sustained boot/world streaming) where trickling 1 concurrent write prevents drop starvation.
+      // (sustained boot/world streaming) where we trickle at most 1 write per macrotask tick with
+      // a short yield so SyncAccessHandle/NTFS writes never starve active DirectStorage reads.
+      const readBusy = !force && this.isReadBusy();
+      if (force || !readBusy) {
+        this._cancelBusyPumpYield();
+      } else if (this._pumpYieldPending) {
+        return;
+      }
       const queuePressureThreshold = Math.max(4, Math.floor(this.maxPendingOpfsL2Writes / 2));
       const queueBytePressureThreshold =
         this.maxPendingOpfsL2WriteBytes > 0
@@ -2161,16 +2460,18 @@
       const underQueuePressure =
         this._opfsL2WriteQueue.size >= queuePressureThreshold ||
         this._opfsL2QueuedBytes >= queueBytePressureThreshold;
-      const effectiveConcurrency =
-        !force && this._isDemandReadActive()
-          ? underQueuePressure
-            ? 1
-            : 0
-          : this.maxOpfsL2WriteConcurrency;
+      const effectiveConcurrency = readBusy
+        ? underQueuePressure
+          ? 1
+          : 0
+        : this.maxOpfsL2WriteConcurrency;
       if (effectiveConcurrency <= 0) {
         return;
       }
+      let startedInCall = 0;
+      const maxStartsThisCall = readBusy ? 1 : effectiveConcurrency;
       while (
+        startedInCall < maxStartsThisCall &&
         this._activeOpfsL2Writes.size < effectiveConcurrency &&
         this._opfsL2WriteQueue.size > 0
       ) {
@@ -2184,10 +2485,15 @@
         if (this._inFlightOpfsL2WriteKeys.has(writeKey)) {
           continue;
         }
+        if (this._isRedundantOrCoveredQueuedTask(task)) {
+          this._stats.opfsL2WriteCoalescedSkips = (this._stats.opfsL2WriteCoalescedSkips || 0) + 1;
+          continue;
+        }
         this._inFlightOpfsL2WriteKeys.add(writeKey);
         if (task && task.bytes instanceof Uint8Array) {
           this._inFlightOpfsL2WritePayloads.set(writeKey, task.bytes);
         }
+        startedInCall += 1;
 
         const writePromise = (async () => {
           try {
@@ -2202,7 +2508,21 @@
           this._inFlightOpfsL2WriteKeys.delete(writeKey);
           this._inFlightOpfsL2WritePayloads.delete(writeKey);
           this._activeOpfsL2Writes.delete(writePromise);
-          this.pumpWriteQueue({ force });
+          const shouldForce = force || this._opfsL2WriteWaiters.length > 0;
+          if (this._opfsL2WriteQueue.size > 0) {
+            if (!shouldForce && this.isReadBusy()) {
+              const stillPressured =
+                this._opfsL2WriteQueue.size >=
+                  Math.max(4, Math.floor(this.maxPendingOpfsL2Writes / 2)) ||
+                (this.maxPendingOpfsL2WriteBytes > 0 &&
+                  this._opfsL2QueuedBytes >= Math.floor(this.maxPendingOpfsL2WriteBytes / 2));
+              if (stillPressured) {
+                this._scheduleBusyPumpYield();
+              }
+            } else {
+              this.pumpWriteQueue({ force: shouldForce });
+            }
+          }
           if (this._activeOpfsL2Writes.size === 0 && this._opfsL2WriteQueue.size === 0) {
             const waiters = this._opfsL2WriteWaiters.splice(0, this._opfsL2WriteWaiters.length);
             for (let i = 0; i < waiters.length; i += 1) {
@@ -2210,6 +2530,12 @@
             }
           }
         });
+      }
+      if (this._activeOpfsL2Writes.size === 0 && this._opfsL2WriteQueue.size === 0) {
+        const waiters = this._opfsL2WriteWaiters.splice(0, this._opfsL2WriteWaiters.length);
+        for (let i = 0; i < waiters.length; i += 1) {
+          waiters[i]();
+        }
       }
     }
 
@@ -2232,31 +2558,64 @@
       const pathKey = normPath.toLowerCase();
       const writeKey = `${pathKey}::${offset}::${unitLength}::${fp}`;
       if (this._inFlightOpfsL2WriteKeys.has(writeKey)) {
+        this._stats.opfsL2WriteCoalescedSkips = (this._stats.opfsL2WriteCoalescedSkips || 0) + 1;
         return false;
       }
+      const existingTask = this._opfsL2WriteQueue.get(writeKey);
       if (
-        backend.kind === 'opfsDir' &&
-        this._opfsDirKnownFiles !== null &&
-        this._opfsDirIndexedStore === backend.store
+        existingTask &&
+        existingTask.bytes instanceof Uint8Array &&
+        existingTask.bytes.byteLength === bytes.byteLength
       ) {
-        const pathToken = this._getPathTokenCached(pathKey);
-        const fileName = `r_${offset}_${unitLength}_${pathToken}_fp_${fp}.bin`;
-        if (this._opfsDirKnownFiles.has(fileName)) {
+        this._stats.opfsL2WriteCoalescedSkips = (this._stats.opfsL2WriteCoalescedSkips || 0) + 1;
+        return false;
+      }
+
+      const coveringSlabSize = this._getCoveringSlabSize();
+      const isSubSlabChunk =
+        coveringSlabSize > unitLength &&
+        unitLength > 0 &&
+        (offset % coveringSlabSize) + unitLength <= coveringSlabSize;
+      let slabStart = 0;
+      if (isSubSlabChunk) {
+        slabStart = Math.floor(offset / coveringSlabSize) * coveringSlabSize;
+        const slabWriteKey = `${pathKey}::${slabStart}::${coveringSlabSize}::${fp}`;
+        if (
+          this._opfsL2WriteQueue.has(slabWriteKey) ||
+          this._inFlightOpfsL2WriteKeys.has(slabWriteKey)
+        ) {
+          this._stats.opfsL2WriteCoalescedSkips = (this._stats.opfsL2WriteCoalescedSkips || 0) + 1;
           return false;
         }
-        const coveringSlabSize = this._getCoveringSlabSize();
-        if (
-          coveringSlabSize > unitLength &&
-          unitLength > 0 &&
-          (offset % coveringSlabSize) + unitLength <= coveringSlabSize
-        ) {
-          const slabStart = Math.floor(offset / coveringSlabSize) * coveringSlabSize;
+      }
+
+      if (backend.kind === 'opfsDir') {
+        const pathToken = this._getPathTokenCached(pathKey);
+        const fileName = `r_${offset}_${unitLength}_${pathToken}_fp_${fp}.bin`;
+        const tracked = this._opfsL2Entries.get(fileName);
+        const dirIndexed =
+          this._opfsDirKnownFiles !== null && this._opfsDirIndexedStore === backend.store;
+        if (dirIndexed && this._opfsDirKnownFiles.has(fileName)) {
+          if (!tracked || tracked.byteLength === bytes.byteLength) {
+            this._stats.opfsL2WriteCoalescedSkips = (this._stats.opfsL2WriteCoalescedSkips || 0) + 1;
+            return false;
+          }
+        } else if (!dirIndexed && tracked && tracked.byteLength === bytes.byteLength) {
+          this._stats.opfsL2WriteCoalescedSkips = (this._stats.opfsL2WriteCoalescedSkips || 0) + 1;
+          return false;
+        }
+        if (isSubSlabChunk) {
           const slabFileName = `r_${slabStart}_${coveringSlabSize}_${pathToken}_fp_${fp}.bin`;
-          if (this._opfsDirKnownFiles.has(slabFileName)) {
+          if (
+            (dirIndexed && this._opfsDirKnownFiles.has(slabFileName)) ||
+            this._opfsL2Entries.has(slabFileName)
+          ) {
+            this._stats.opfsL2WriteCoalescedSkips = (this._stats.opfsL2WriteCoalescedSkips || 0) + 1;
             return false;
           }
         }
       }
+
       if (
         this.maxPendingOpfsL2WriteBytes > 0 &&
         bytes.byteLength > this.maxPendingOpfsL2WriteBytes
@@ -2264,7 +2623,30 @@
         this._stats.opfsL2WriteDrops += 1;
         return false;
       }
-      const existingTask = this._opfsL2WriteQueue.get(writeKey);
+
+      // Reverse coalescing: when enqueueing a covering 2 MiB slab write, drop any smaller pending
+      // chunk writes for the same (pathKey, fp) that fall completely inside [offset, offset + unitLength].
+      if (coveringSlabSize > 0 && unitLength >= coveringSlabSize && this._opfsL2WriteQueue.size > 0) {
+        const slabEnd = offset + unitLength;
+        for (const [qKey, qTask] of this._opfsL2WriteQueue) {
+          if (
+            qTask &&
+            qTask.unitLength < unitLength &&
+            qTask.fileFingerprint === fp &&
+            (qTask.pathKey || (qTask.normalizedPath && qTask.normalizedPath.toLowerCase())) === pathKey &&
+            qTask.offset >= offset &&
+            qTask.offset + qTask.unitLength <= slabEnd
+          ) {
+            this._opfsL2WriteQueue.delete(qKey);
+            if (qTask.bytes instanceof Uint8Array) {
+              this._opfsL2QueuedBytes = Math.max(0, this._opfsL2QueuedBytes - qTask.bytes.byteLength);
+            }
+            this._stats.opfsL2WriteCoalescedSkips = (this._stats.opfsL2WriteCoalescedSkips || 0) + 1;
+          }
+        }
+      }
+
+      const incomingIsHot = isHotNormalizedOpfsL2Path(normPath, DEFAULT_HOT_OPFS_RPF_ALLOWLIST);
       if (existingTask) {
         this._opfsL2WriteQueue.delete(writeKey);
         if (existingTask.bytes instanceof Uint8Array) {
@@ -2273,33 +2655,19 @@
             this._opfsL2QueuedBytes - existingTask.bytes.byteLength,
           );
         }
-      } else {
-        while (
-          this._opfsL2WriteQueue.size >= this.maxPendingOpfsL2Writes ||
-          (this.maxPendingOpfsL2WriteBytes > 0 &&
-            this._opfsL2QueuedBytes + bytes.byteLength > this.maxPendingOpfsL2WriteBytes &&
-            this._opfsL2WriteQueue.size > 0)
-        ) {
-          const oldestEntry = this._opfsL2WriteQueue.entries().next().value;
-          if (!oldestEntry) break;
-          const [oldestKey, oldestTask] = oldestEntry;
-          this._opfsL2WriteQueue.delete(oldestKey);
-          if (oldestTask && oldestTask.bytes instanceof Uint8Array) {
-            this._opfsL2QueuedBytes = Math.max(
-              0,
-              this._opfsL2QueuedBytes - oldestTask.bytes.byteLength,
-            );
-          }
-          this._stats.opfsL2WriteDrops += 1;
-        }
+      }
+      if (!this._evictQueuedWritesForCapacity(bytes.byteLength, incomingIsHot)) {
+        return false;
       }
       // `bytes` is an immutable owned Uint8Array stored in RAM LRU; avoid a redundant 2 MiB slice copy.
       this._opfsL2WriteQueue.set(writeKey, {
+        pathKey,
         normalizedPath: normPath,
         offset,
         unitLength,
         bytes,
         fileFingerprint: fp,
+        isHot: incomingIsHot,
       });
       this._opfsL2QueuedBytes += bytes.byteLength;
       this.pumpWriteQueue();
@@ -2368,6 +2736,9 @@
         opfsL2WriteDrops: this._stats.opfsL2WriteDrops,
         opfsL2ProactiveEvictions: this._stats.opfsL2ProactiveEvictions,
         opfsL2Invalidations: this._stats.opfsL2Invalidations,
+        opfsL2NegFilterHits: this._stats.opfsL2NegFilterHits || 0,
+        opfsL2WritePacedYields: this._stats.opfsL2WritePacedYields || 0,
+        opfsL2WriteCoalescedSkips: this._stats.opfsL2WriteCoalescedSkips || 0,
         opfsL2QueuedBytes: this._opfsL2QueuedBytes,
         opfsL2TotalBytes: this._opfsL2TotalBytes,
         opfsL2MaxBytes: this.opfsL2MaxBytes,
@@ -2382,6 +2753,7 @@
     DEFAULT_OPFS_L2_MAX_PENDING_WRITES,
     DEFAULT_OPFS_L2_MAX_PENDING_WRITE_BYTES,
     DEFAULT_OPFS_L2_MAX_WRITE_CONCURRENCY,
+    DEFAULT_OPFS_L2_BUSY_WRITE_YIELD_MS,
     DEFAULT_OPFS_L2_MAX_BYTES,
     DEFAULT_OPFS_L2_FALLBACK_MAX_BYTES,
     DEFAULT_OPFS_L2_QUOTA_RATIO,

@@ -239,7 +239,7 @@
   const DEFAULT_OPFS_L2_MAX_PENDING_WRITE_BYTES =
     ioOpfsStoreMod.DEFAULT_OPFS_L2_MAX_PENDING_WRITE_BYTES !== undefined
       ? ioOpfsStoreMod.DEFAULT_OPFS_L2_MAX_PENDING_WRITE_BYTES
-      : 32 * 1024 * 1024;
+      : 16 * 1024 * 1024;
   const DEFAULT_OPFS_L2_MAX_WRITE_CONCURRENCY =
     ioOpfsStoreMod.DEFAULT_OPFS_L2_MAX_WRITE_CONCURRENCY !== undefined
       ? ioOpfsStoreMod.DEFAULT_OPFS_L2_MAX_WRITE_CONCURRENCY
@@ -1135,6 +1135,76 @@
       this._prefetchPromise = null;
       this._prefetchAbortController = null;
       this._initPromise = null;
+      this._activeLiveReads = 0;
+      if (this.immutableCache) {
+        this._bindOpfsReadPriority(this.immutableCache);
+      }
+    }
+
+    get activeLiveReads() {
+      return this._activeLiveReads;
+    }
+
+    _isLiveReadBusy() {
+      if (this._activeLiveReads > 0) {
+        return true;
+      }
+      if (this._mailboxHost) {
+        const shared = this._mailboxHost._shared;
+        if (shared && shared.stats && shared.stats.activeLanes > 0) {
+          return true;
+        }
+        if (this._mailboxHost._inFlight === true) {
+          return true;
+        }
+      }
+      if (
+        this.scheduler &&
+        typeof this.scheduler._inFlight === 'number' &&
+        this.scheduler._inFlight > 0
+      ) {
+        return true;
+      }
+      return false;
+    }
+
+    _bindOpfsReadPriority(immCache) {
+      const store = immCache && immCache._opfsStore;
+      if (!store) {
+        return;
+      }
+      if (typeof store.setReadBusyCallback === 'function') {
+        store.setReadBusyCallback(() => this._isLiveReadBusy());
+      }
+      if (typeof store.setActiveReadCount === 'function') {
+        store.setActiveReadCount(this._activeLiveReads);
+      }
+    }
+
+    _beginLiveRead() {
+      this._activeLiveReads += 1;
+      const store = this.immutableCache && this.immutableCache._opfsStore;
+      if (store && typeof store.setActiveReadCount === 'function') {
+        store.setActiveReadCount(this._activeLiveReads);
+      }
+    }
+
+    _endLiveRead() {
+      if (this._activeLiveReads > 0) {
+        this._activeLiveReads -= 1;
+      }
+      const store = this.immutableCache && this.immutableCache._opfsStore;
+      if (store) {
+        if (typeof store.setActiveReadCount === 'function') {
+          store.setActiveReadCount(this._activeLiveReads);
+        } else if (
+          this._activeLiveReads === 0 &&
+          typeof store.notifyReadsIdle === 'function' &&
+          !this._isLiveReadBusy()
+        ) {
+          store.notifyReadsIdle();
+        }
+      }
     }
 
     get prefetchPromise() {
@@ -1355,6 +1425,7 @@
           now: this._immutableCacheOptions.now,
           fetchImpl: this._getFetchImpl(),
         });
+        this._bindOpfsReadPriority(this.immutableCache);
       }
       return this.immutableCache;
     }
@@ -2237,10 +2308,13 @@
     async read(pathStr, offset, length, options = {}) {
       const priority = options.priority === undefined ? IO_PRIORITY.NORMAL : options.priority;
       const startMs = this._now();
+      let liveReadTracked = false;
 
       try {
         let bytes;
         if (isRpfVirtualPath(pathStr)) {
+          this._beginLiveRead();
+          liveReadTracked = true;
           bytes = await this._readRpfRange(pathStr, offset, length, priority);
         } else {
           const route = this._resolveRoute(pathStr);
@@ -2264,8 +2338,12 @@
             this._shouldUseImmutableCache(route) &&
             this.immutableCache.hasInFlightOverlap(route.url, offset, length)
           ) {
+            this._beginLiveRead();
+            liveReadTracked = true;
             bytes = await this.immutableCache.read(route.url, offset, length);
           } else {
+            this._beginLiveRead();
+            liveReadTracked = true;
             bytes = await this._scheduledRead(this._routeToCachePath(route), offset, length, {
               priority,
               signal: options.signal || null,
@@ -2278,6 +2356,10 @@
       } catch (err) {
         this._recordReadError(err);
         throw err;
+      } finally {
+        if (liveReadTracked) {
+          this._endLiveRead();
+        }
       }
     }
 
@@ -2451,7 +2533,14 @@
         }
       });
 
-      await Promise.all(groupTasks);
+      if (plan.groups.length > 0) {
+        this._beginLiveRead();
+        try {
+          await Promise.all(groupTasks);
+        } finally {
+          this._endLiveRead();
+        }
+      }
 
       const transferList = collectTransferableBuffers(results);
       return {
@@ -3154,9 +3243,12 @@
         return new Uint8Array(0);
       }
       const startMs = this._now();
+      let liveReadTracked = false;
       try {
         let bytes;
         if (entry.kind === 'rpf') {
+          this._beginLiveRead();
+          liveReadTracked = true;
           bytes = await this._readFromMountedRpf(
             entry.mountRecord,
             entry.innerPath,
@@ -3167,6 +3259,8 @@
         } else {
           if (entry.wholeFilePending) {
             entry.wholeFilePending = false;
+            this._beginLiveRead();
+            liveReadTracked = true;
             const wfRes = await this._fetchWholeFile(entry.url, entry.path, entry.size);
             if (!wfRes.ok) {
               throw createErrnoError(
@@ -3193,6 +3287,10 @@
             }
             this._wholeFileStats.bytesServedFromCache += bytes.byteLength;
           } else if (entry.useImmutableCache) {
+            if (!liveReadTracked) {
+              this._beginLiveRead();
+              liveReadTracked = true;
+            }
             const immCache = this.ensureImmutableCache();
             bytes = await immCache.read(entry.url, offset, reqLen);
             if (entry.size === null) {
@@ -3202,6 +3300,10 @@
               }
             }
           } else {
+            if (!liveReadTracked) {
+              this._beginLiveRead();
+              liveReadTracked = true;
+            }
             bytes = await this._scheduledRead(entry.cachePath || entry.path, offset, reqLen, {
               priority: IO_PRIORITY.CRITICAL,
             });
@@ -3212,6 +3314,10 @@
       } catch (err) {
         this._recordReadError(err);
         throw err;
+      } finally {
+        if (liveReadTracked) {
+          this._endLiveRead();
+        }
       }
     }
 
@@ -3557,6 +3663,11 @@
       this._handles.clear();
       this._activeWholeFiles.clear();
       this._inFlightWholeFiles.clear();
+      this._activeLiveReads = 0;
+      const store = this.immutableCache && this.immutableCache._opfsStore;
+      if (store && typeof store.setActiveReadCount === 'function') {
+        store.setActiveReadCount(0);
+      }
       if (this._pgimHandoffStore) {
         this._pgimHandoffStore.clear();
       }
@@ -3702,7 +3813,17 @@
             }
 
             const ensuredImm = controller.ensureImmutableCache();
-            return ensuredImm.readInto(entry.url, offset, reqLen, this._payloadView, 0).then(
+            controller._beginLiveRead();
+            let immReadPromise;
+            try {
+              immReadPromise = ensuredImm.readInto(entry.url, offset, reqLen, this._payloadView, 0);
+            } catch (err) {
+              controller._recordReadError(err);
+              this.completeResponse(BigInt(mapErrorToErrno(err, -5)), HttpfsStatus.Error);
+              controller._endLiveRead();
+              return;
+            }
+            return immReadPromise.then(
               (written) => {
                 if (entry.size === null) {
                   const learnedSize = ensuredImm.getFileSize(entry.url);
@@ -3712,10 +3833,12 @@
                 }
                 controller._recordReadSuccess(written, Math.max(0, controller._now() - startMs));
                 this.completeResponse(BigInt(written), HttpfsStatus.ResponseReady);
+                controller._endLiveRead();
               },
               (err) => {
                 controller._recordReadError(err);
                 this.completeResponse(BigInt(mapErrorToErrno(err, -5)), HttpfsStatus.Error);
+                controller._endLiveRead();
               },
             );
           }
@@ -3767,6 +3890,7 @@
                 }
               }
               if (ensuredCache && typeof ensuredCache.readInto === 'function') {
+                controller._beginLiveRead();
                 let readIntoPromise;
                 try {
                   readIntoPromise = ensuredCache.readInto(
@@ -3779,6 +3903,7 @@
                 } catch (err) {
                   controller._recordReadError(err);
                   this.completeResponse(BigInt(mapErrorToErrno(err, -5)), HttpfsStatus.Error);
+                  controller._endLiveRead();
                   return;
                 }
                 return Promise.resolve(readIntoPromise).then(
@@ -3793,10 +3918,12 @@
                     controller._streamingStats.rangeCacheReadIntoHits += 1;
                     controller._recordReadSuccess(n, Math.max(0, controller._now() - startMs));
                     this.completeResponse(BigInt(n), HttpfsStatus.ResponseReady);
+                    controller._endLiveRead();
                   },
                   (err) => {
                     controller._recordReadError(err);
                     this.completeResponse(BigInt(mapErrorToErrno(err, -5)), HttpfsStatus.Error);
+                    controller._endLiveRead();
                   },
                 );
               }
@@ -4537,6 +4664,8 @@
             typeof opts.now === 'function' ? opts.now : this._immutableCacheOptions.now,
           fetchImpl: fetchFn,
         });
+      this._activeLiveReads = 0;
+      this._bindOpfsReadPriority(this.immutableCache);
       if (
         resolvedOpfsL2Enabled !== false &&
         opfsDir &&
