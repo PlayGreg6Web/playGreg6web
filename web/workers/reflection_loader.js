@@ -551,6 +551,17 @@
     return null;
   }
 
+  function isNormalizedIndexOffset(idxOff) {
+    if (!isPlainObject(idxOff)) return false;
+    const userSgpr = idxOff.userSgpr !== undefined ? idxOff.userSgpr : idxOff.user_sgpr;
+    return (
+      isNonNegativeInt(userSgpr) &&
+      isNonNegativeInt(idxOff.stride) &&
+      idxOff.stride > 0 &&
+      idxOff.stride % 4 === 0
+    );
+  }
+
   function isNormalizedCbvSpec(spec) {
     if (!isPlainObject(spec) || !isPlainObject(spec.cbv)) return false;
     const cbv = spec.cbv;
@@ -558,6 +569,10 @@
     if (cbv.kind === 'table') {
       if (!isNonNegativeInt(cbv.tableByteOffset)) return false;
     } else if (cbv.kind !== 'root_descriptor' && cbv.kind !== 'root_constants') {
+      return false;
+    }
+    const idxOff = spec.indexOffset !== undefined ? spec.indexOffset : spec.index_offset;
+    if (idxOff !== undefined && idxOff !== null && !isNormalizedIndexOffset(idxOff)) {
       return false;
     }
     return (
@@ -739,6 +754,15 @@
     return `table + ${cbv.tableByteOffset} at s${cbv.userSgpr}`;
   }
 
+  function formatCbvOffset(spec) {
+    const idxOff = spec.indexOffset !== undefined ? spec.indexOffset : spec.index_offset;
+    if (idxOff) {
+      const idxSgpr = idxOff.userSgpr !== undefined ? idxOff.userSgpr : idxOff.user_sgpr;
+      return `[${spec.byteOffset} + s${idxSgpr} * ${idxOff.stride}]`;
+    }
+    return `[${spec.byteOffset}]`;
+  }
+
   function formatBindingSourceKey(group, binding, source) {
     const base = `@group(${group}) @binding(${binding})`;
     if (!source) return base;
@@ -774,14 +798,18 @@
       case 'cbv_indexed_sampler_heap':
       case 'cbv_indexed_resource_heap': {
         const heapName = source.kind === 'cbv_indexed_sampler_heap' ? 'sampler' : 'resource';
-        return `${base} <- ${heapName} heap[cb(${formatCbvDesc(source.cbv)})[${source.byteOffset}] << ${source.shift}]`;
+        const scaleStr =
+          source.stride !== 0 && source.stride !== 1 << source.shift
+            ? ` * ${source.stride}`
+            : ` << ${source.shift}`;
+        return `${base} <- ${heapName} heap[cb(${formatCbvDesc(source.cbv)})${formatCbvOffset(source)}${scaleStr}]`;
       }
       case 'lane_indexed_sampler_heap':
       case 'lane_indexed_resource_heap': {
         const heapName = source.kind === 'lane_indexed_sampler_heap' ? 'sampler' : 'resource';
         const baseStr =
           source.hasWindowBase && source.windowBase
-            ? `cb(${formatCbvDesc(source.windowBase.cbv)})[${source.windowBase.byteOffset}]`
+            ? `cb(${formatCbvDesc(source.windowBase.cbv)})${formatCbvOffset(source.windowBase)}`
             : '0';
         const scaleStr =
           source.stride !== 0 && source.stride !== 1 << source.shift
@@ -941,6 +969,40 @@
 
   function validateCbvDwordAgainstRootSignature(rs, cbvSpec, key, group, binding, kind, name, source, emit) {
     const cbv = cbvSpec.cbv;
+    let resolvedIndexOffset = null;
+    const idxOff = cbvSpec.indexOffset !== undefined ? cbvSpec.indexOffset : cbvSpec.index_offset;
+    if (idxOff !== undefined && idxOff !== null) {
+      const idxSgpr = idxOff.userSgpr !== undefined ? idxOff.userSgpr : idxOff.user_sgpr;
+      const idxStride = idxOff.stride;
+      const coveringIdx = findRootParameterCovering(rs.parameters, idxSgpr);
+      if (!coveringIdx || coveringIdx.type !== 'constants') {
+        emit(
+          group,
+          binding,
+          kind,
+          DIAGNOSTIC_CODES.HEAP_INDEX_NOT_ROOT_CONSTANT,
+          { userSgpr: idxSgpr, parameterType: 'constants', indexOffset: true },
+          coveringIdx
+            ? {
+                userSgpr: idxSgpr,
+                parameterIndex: coveringIdx.index,
+                parameterType: coveringIdx.type,
+              }
+            : { userSgpr: idxSgpr, parameterIndex: null, parameterType: null },
+          `${key}: index_offset s${idxSgpr} is not inside a root-constants parameter`,
+          name,
+          source
+        );
+        return null;
+      }
+      resolvedIndexOffset = {
+        parameterIndex: coveringIdx.index,
+        dwordOffset: idxSgpr - coveringIdx.startSgpr,
+        userSgpr: idxSgpr,
+        user_sgpr: idxSgpr,
+        stride: idxStride,
+      };
+    }
     const param = findRootParameterStartingAt(rs.parameters, cbv.userSgpr);
     if (!param) {
       emit(
@@ -972,7 +1034,14 @@
         );
         return null;
       }
-      return { parameterIndex: param.index, cbvSource: 'root_descriptor', cbTableSlot: 0 };
+      return resolvedIndexOffset
+        ? {
+            parameterIndex: param.index,
+            cbvSource: 'root_descriptor',
+            cbTableSlot: 0,
+            indexOffset: resolvedIndexOffset,
+          }
+        : { parameterIndex: param.index, cbvSource: 'root_descriptor', cbTableSlot: 0 };
     }
     if (cbv.kind === 'root_constants') {
       if (param.type !== 'constants' || cbvSpec.byteOffset / 4 >= param.num32BitValues) {
@@ -989,7 +1058,14 @@
         );
         return null;
       }
-      return { parameterIndex: param.index, cbvSource: 'root_constants', cbTableSlot: 0 };
+      return resolvedIndexOffset
+        ? {
+            parameterIndex: param.index,
+            cbvSource: 'root_constants',
+            cbTableSlot: 0,
+            indexOffset: resolvedIndexOffset,
+          }
+        : { parameterIndex: param.index, cbvSource: 'root_constants', cbTableSlot: 0 };
     }
     // table CBV
     const isSamplerTable = param.ranges.some((r) => r.type === 'sampler');
@@ -1021,11 +1097,18 @@
       );
       return null;
     }
-    return {
-      parameterIndex: param.index,
-      cbvSource: 'table',
-      cbTableSlot: cbv.tableByteOffset / rs.tableSlotBytes,
-    };
+    return resolvedIndexOffset
+      ? {
+          parameterIndex: param.index,
+          cbvSource: 'table',
+          cbTableSlot: cbv.tableByteOffset / rs.tableSlotBytes,
+          indexOffset: resolvedIndexOffset,
+        }
+      : {
+          parameterIndex: param.index,
+          cbvSource: 'table',
+          cbTableSlot: cbv.tableByteOffset / rs.tableSlotBytes,
+        };
   }
 
   function synthesizeMissingStaticSamplers(stageReflection, rootSignatureSpec = null, options = {}) {
@@ -1635,6 +1718,10 @@
               shift: source.shift,
               stride: source.stride,
             };
+            if (cbvJoin.indexOffset) {
+              resolvedHeap.indexOffset = cbvJoin.indexOffset;
+              resolvedHeap.index_offset = cbvJoin.indexOffset;
+            }
           }
         }
       } else if (
@@ -1710,6 +1797,10 @@
               cbvSource: wbJoin ? wbJoin.cbvSource : 'constant',
               cbTableSlot: wbJoin ? wbJoin.cbTableSlot : 0,
             };
+            if (wbJoin && wbJoin.indexOffset) {
+              resolvedHeap.indexOffset = wbJoin.indexOffset;
+              resolvedHeap.index_offset = wbJoin.indexOffset;
+            }
           }
         }
       } else if (source.kind === 'unresolved') {

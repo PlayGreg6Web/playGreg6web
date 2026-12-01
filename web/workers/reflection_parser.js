@@ -741,7 +741,9 @@
         const tag = source.kind === 'cbv_indexed_sampler_heap' ? 'csh' : 'crh';
         const cbv = source.cbv;
         const tOff = cbv.kind === 'table' ? cbv.tableByteOffset : '';
-        key = `${tag}:${cbv.kind}:${cbv.userSgpr}:${tOff}:${source.byteOffset}:${source.bitOffset}:${source.mask}:${source.shift}:${source.stride}`;
+        const idxOff = source.indexOffset;
+        const idxKey = idxOff ? `:${idxOff.userSgpr}:${idxOff.stride}` : '';
+        key = `${tag}:${cbv.kind}:${cbv.userSgpr}:${tOff}:${source.byteOffset}:${source.bitOffset}:${source.mask}:${source.shift}:${source.stride}${idxKey}`;
         break;
       }
       case 'lane_indexed_sampler_heap':
@@ -752,7 +754,9 @@
           const wb = source.windowBase;
           const cbv = wb.cbv;
           const tOff = cbv.kind === 'table' ? cbv.tableByteOffset : '';
-          wbKey = `1:${cbv.kind}:${cbv.userSgpr}:${tOff}:${wb.byteOffset}:${wb.bitOffset}:${wb.mask}`;
+          const idxOff = wb.indexOffset;
+          const idxKey = idxOff ? `:${idxOff.userSgpr}:${idxOff.stride}` : '';
+          wbKey = `1:${cbv.kind}:${cbv.userSgpr}:${tOff}:${wb.byteOffset}:${wb.bitOffset}:${wb.mask}${idxKey}`;
         }
         key = `${tag}:${source.maxCount}:${source.shift}:${source.stride}:${wbKey}`;
         break;
@@ -774,16 +778,24 @@
     if (source.kind === 'inline_sampler' && Array.isArray(source.sdwords)) {
       Object.freeze(source.sdwords);
     } else if (
-      (source.kind === 'cbv_indexed_sampler_heap' || source.kind === 'cbv_indexed_resource_heap') &&
-      source.cbv
+      source.kind === 'cbv_indexed_sampler_heap' ||
+      source.kind === 'cbv_indexed_resource_heap'
     ) {
-      Object.freeze(source.cbv);
+      if (source.cbv) {
+        Object.freeze(source.cbv);
+      }
+      if (source.indexOffset) {
+        Object.freeze(source.indexOffset);
+      }
     } else if (
       (source.kind === 'lane_indexed_sampler_heap' || source.kind === 'lane_indexed_resource_heap') &&
       source.windowBase
     ) {
       if (source.windowBase.cbv) {
         Object.freeze(source.windowBase.cbv);
+      }
+      if (source.windowBase.indexOffset) {
+        Object.freeze(source.windowBase.indexOffset);
       }
       Object.freeze(source.windowBase);
     }
@@ -1906,12 +1918,50 @@
       }
       mask = rawBody.mask;
     }
-    return {
+    let indexOffset = null;
+    const rawIndexOffset =
+      rawBody.index_offset !== undefined ? rawBody.index_offset : rawBody.indexOffset;
+    if (rawIndexOffset !== undefined) {
+      if (!isPlainObject(rawIndexOffset)) {
+        throw new ManifestValidationError(
+          'index_offset must be an object with user_sgpr and stride',
+          resolveErrPath(path, `${subPrefix}.index_offset`)
+        );
+      }
+      const rawIdxSgpr =
+        rawIndexOffset.user_sgpr !== undefined
+          ? rawIndexOffset.user_sgpr
+          : rawIndexOffset.userSgpr;
+      if (!isNonNegativeInt(rawIdxSgpr)) {
+        throw new ManifestValidationError(
+          `index_offset.user_sgpr must be a non-negative uint32 safe integer, got ${JSON.stringify(rawIdxSgpr)}`,
+          resolveErrPath(path, `${subPrefix}.index_offset.user_sgpr`)
+        );
+      }
+      const rawIdxStride = rawIndexOffset.stride;
+      if (!isNonNegativeInt(rawIdxStride) || rawIdxStride <= 0 || rawIdxStride % 4 !== 0) {
+        throw new ManifestValidationError(
+          `index_offset.stride must be a positive dword-aligned (multiple of 4) uint32 safe integer, got ${JSON.stringify(rawIdxStride)}`,
+          resolveErrPath(path, `${subPrefix}.index_offset.stride`)
+        );
+      }
+      indexOffset = {
+        userSgpr: rawIdxSgpr,
+        user_sgpr: rawIdxSgpr,
+        stride: rawIdxStride,
+      };
+    }
+    const spec = {
       cbv,
       byteOffset: rawBody.byte_offset,
       bitOffset,
       mask,
     };
+    if (indexOffset !== null) {
+      spec.indexOffset = indexOffset;
+      spec.index_offset = indexOffset;
+    }
+    return spec;
   }
 
   function parseCbvIndexedHeapBindingSource(kind, rawBody, path, subPrefix) {
@@ -1947,6 +1997,10 @@
     };
     if (spec.cbv.kind === 'table') {
       out.tableByteOffset = spec.cbv.tableByteOffset;
+    }
+    if (spec.indexOffset !== undefined) {
+      out.indexOffset = spec.indexOffset;
+      out.index_offset = spec.indexOffset;
     }
     return out;
   }
@@ -2047,8 +2101,8 @@
    * - `{"sampler_heap": {"base_user_sgpr", "stride", "index": {"user_sgpr", "shift"}}}`
    * - `{"resource_heap": {"base_user_sgpr", "stride", "index": {"user_sgpr", "shift"}}}`
    * - `{"resource_heap": true}` (or `{"user_sgpr", "resource_heap": true}`)
-   * - `{"cbv_indexed_resource_heap" | "cbv_indexed_sampler_heap": {"cbv", "byte_offset", "shift", "bit_offset"?, "mask"?, "stride"?}}`
-   * - `{"lane_indexed_resource_heap" | "lane_indexed_sampler_heap": {"max_count", "shift", "stride"?, "window_base"?}}`
+   * - `{"cbv_indexed_resource_heap" | "cbv_indexed_sampler_heap": {"cbv", "byte_offset", "shift", "bit_offset"?, "mask"?, "stride"?, "index_offset"?: {"user_sgpr", "stride"}}}`
+   * - `{"lane_indexed_resource_heap" | "lane_indexed_sampler_heap": {"max_count", "shift", "stride"?, "window_base"?: {"cbv", "byte_offset", "bit_offset"?, "mask"?, "index_offset"?: {"user_sgpr", "stride"}}}}`
    * - `{"inline_sampler": {"sdwords": [d0, d1, d2, d3]}}`
    * - `{"unresolved": true | "<reason>"}` (version >= 3; rejected for writable `storage` / `storage_texture`)
    * - `{"rt_arena": true}` (group 3, bindings 16..21)
@@ -2377,7 +2431,7 @@
       parsed = {
         kind: 'unresolved',
         unresolved: true,
-        reason: typeof rawUnresolved === 'string' ? rawUnresolved : null,
+        reason: typeof rawUnresolved === 'string' ? detachString(rawUnresolved) : null,
       };
     } else if (hasStaticSampler) {
       if (hasUserSgpr || hasTableByteOffset || hasRootConstants || hasRootDescriptor) {
