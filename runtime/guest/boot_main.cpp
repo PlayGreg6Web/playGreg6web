@@ -340,6 +340,7 @@ struct Options {
     std::string gpu_stall_action;   // --gpu-stall-action stop|recover|report: what a stall does (default stop: fault kind gpu_stall; recover forces the device-loss recovery)
     int64_t compute_pass_max_dispatches = -1;  // --compute-pass-max-dispatches N: end a compute pass after N dispatches (ExecutorOptions::compute_pass_max_dispatches; 0 off, -1 default)
     int64_t submit_max_passes = -1;    // --submit-max-passes N: submit at a pass boundary after N passes (ExecutorOptions::submit_max_passes; 0 off, -1 default)
+    int64_t submit_max_dispatches = -1; // --submit-max-dispatches N: ... after N direct dispatches (ExecutorOptions::submit_max_dispatches; 0 off, -1 default)
     int64_t submit_max_indirect = -1;  // --submit-max-indirect N: ... after N indirect dispatches / draws (ExecutorOptions::submit_max_indirect; 0 off, -1 default)
     bool recovery_journal_offthread = false;  // --recovery-journal-offthread / PG6_RECOVERY_JOURNAL_OFFTHREAD=1: journal copies on the stall watcher thread
     int64_t recovery_journal_cap_mb = -1;  // --recovery-journal-cap-mb N / PG6_RECOVERY_JOURNAL_CAP_MB: opt-in cap of the device-loss journal (0 / -1 = off; not in --browser-profile)
@@ -431,7 +432,7 @@ void usage() {
                  "                     [--pipeline-replay <file|off>] [--pipeline-replay-threads N] [--compile-concurrency N]\n"
                  "                     [--pipeline-wait-ms N|inf] [--pipeline-wait-fullscreen-ms N|inf] [--submit-budget-ms N] [--submit-worst-budget-ms N]\n"
                  "                     [--gpu-stall-ms N] [--gpu-stall-action stop|recover|report]\n"
-                 "                     [--compute-pass-max-dispatches N] [--submit-max-passes N] [--submit-max-indirect N] [--breadcrumbs]\n"
+                 "                     [--compute-pass-max-dispatches N] [--submit-max-passes N] [--submit-max-indirect N] [--submit-max-dispatches N] [--breadcrumbs]\n"
                  "                     [--dawn-trim on|off] [--recovery-journal-cap-mb N] [--recovery-journal-offthread]\n"
                  "                     [--shader-pack <file.wgsl.pack>] [--input-script <file>] [--host-input]\n"
                  "                     [--record-input <file>] [--keymap <file>]\n"
@@ -783,11 +784,13 @@ bool parse(int argc, char** argv, Options& o) {
             const long long val = std::strtoll(argv[++i], &end, 10);
             if (!end || *end || val < 0 || val > 0xffffffffll) return false;
             o.compute_pass_max_dispatches = val;
-        } else if ((a == "--submit-max-passes" || a == "--submit-max-indirect") && i + 1 < argc) {
+        } else if ((a == "--submit-max-passes" || a == "--submit-max-indirect" || a == "--submit-max-dispatches") && i + 1 < argc) {
             char* end = nullptr;
             const long long val = std::strtoll(argv[++i], &end, 10);
             if (!end || *end || val < 0 || val > 0xffffffffll) return false;
-            (a == "--submit-max-passes" ? o.submit_max_passes : o.submit_max_indirect) = val;
+            (a == "--submit-max-passes" ? o.submit_max_passes
+             : a == "--submit-max-indirect" ? o.submit_max_indirect
+                                            : o.submit_max_dispatches) = val;
         } else if (a == "--dawn-trim" && i + 1 < argc) {
             const std::string v = argv[++i];
             if (v != "on" && v != "off") return false;
@@ -2004,6 +2007,7 @@ bool start_live_window() {
     options.split_passes = g_options.split_passes;
     if (g_options.submit_max_passes >= 0) options.submit_max_passes = static_cast<uint32_t>(g_options.submit_max_passes);
     if (g_options.submit_max_indirect >= 0) options.submit_max_indirect = static_cast<uint32_t>(g_options.submit_max_indirect);
+    if (g_options.submit_max_dispatches >= 0) options.submit_max_dispatches = static_cast<uint32_t>(g_options.submit_max_dispatches);
     options.breadcrumbs = g_options.breadcrumbs;
     options.dawn_trim = g_options.dawn_trim;
     {

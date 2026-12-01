@@ -162,12 +162,14 @@ struct ExecutorOptions {
     // so one pass of hundreds of dispatches (pack9: 762, 270 indirect, device lost after ~2.4 s) was a single
     // unsplittable submit; with this limit the budgets can split inside it. Render passes are never split here.
     uint32_t compute_pass_max_dispatches = 128;
-    // Count-based submit cuts (--submit-max-passes / --submit-max-indirect, 0 = off): the open submit is submitted at
-    // a pass boundary once it holds this many passes / indirect dispatches and draws, whatever the GPU-time
+    // Count-based submit cuts (--submit-max-passes / --submit-max-indirect / --submit-max-dispatches, 0 = off): the open
+    // submit is submitted at a pass boundary once it holds this many passes / indirect dispatches and draws / direct
+    // dispatches, whatever the GPU-time
     // estimates say. The budgets above rest on measured averages, so a submit of thousands of small passes (pack9:
     // ~3,250, estimated at 15 ms) that really runs over the ~2 s TDR is never cut by them.
     uint32_t submit_max_passes = 512;
     uint32_t submit_max_indirect = 256;
+    uint32_t submit_max_dispatches = 0;
     // Breadcrumbs (--breadcrumbs): every pass is submitted on its own, so the oldest incomplete submit of a device loss
     // is the first unfinished pass, and device_lost_breadcrumb names it (kind, timing key, its dispatches' shaders in
     // order). With --compute-pass-max-dispatches 1 that is a single dispatch. Off by default: a submit per pass is far
@@ -387,8 +389,10 @@ struct ExecutorStats {
     uint64_t submit_worst_splits = 0;         // early submits at a pass boundary (submit_worst_budget_ns)
     uint64_t submit_count_splits_passes = 0;   // early submits at a pass boundary (submit_max_passes)
     uint64_t submit_count_splits_indirect = 0; // early submits at a pass boundary (submit_max_indirect)
+    uint64_t submit_count_splits_dispatches = 0; // early submits at a pass boundary (submit_max_dispatches)
     uint64_t submit_passes_max = 0;           // the most passes one submit held
     uint64_t submit_indirect_max = 0;         // the most indirect dispatches / draws one submit held
+    uint64_t submit_dispatches_max = 0;       // the most direct dispatches one submit held
     uint64_t breadcrumb_passes = 0;           // passes entered in the breadcrumb log (breadcrumbs)
     uint64_t compute_pass_splits = 0;         // compute passes ended early after compute_pass_max_dispatches dispatches
     uint64_t compute_pass_split_submits = 0;  // submit_budget_splits + submit_worst_splits that cut at such a boundary

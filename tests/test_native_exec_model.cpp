@@ -2365,6 +2365,16 @@ void test_submit_count_cut() {
     // A time budget that fires wins over the counts.
     CHECK(submit_split_trigger(250 * ms, 300 * ms, 0, 0, 512, 600, 0, 0) == SubmitSplit::AvgBudget);
     CHECK(submit_split_trigger(0, 0, 1000 * ms, 1500 * ms, 512, 600, 0, 0) == SubmitSplit::WorstCase);
+    // Direct dispatches: a cut after max_dispatches of them; passes and indirect win when they fire too, 0 = off.
+    auto dsp = [&](uint64_t dispatches, uint64_t max_dispatches) {
+        return submit_split_trigger(250 * ms, 15 * ms, 1000 * ms, 15 * ms, 512, 0, 256, 0, max_dispatches, dispatches);
+    };
+    CHECK(dsp(127, 128) == SubmitSplit::None);
+    CHECK(dsp(128, 128) == SubmitSplit::CountDispatches);
+    CHECK(dsp(100000, 0) == SubmitSplit::None);
+    CHECK(submit_split_trigger(250 * ms, 15 * ms, 1000 * ms, 15 * ms, 512, 600, 256, 0, 128, 500) == SubmitSplit::CountPasses);
+    CHECK(submit_split_trigger(250 * ms, 15 * ms, 1000 * ms, 15 * ms, 512, 0, 256, 300, 128, 500) == SubmitSplit::CountIndirect);
+    CHECK(submit_split_trigger(250 * ms, 300 * ms, 0, 0, 0, 0, 0, 0, 128, 500) == SubmitSplit::AvgBudget);
     // The old four-argument form is unchanged (the counts default to off).
     CHECK(submit_split_trigger(250 * ms, 15 * ms, 1000 * ms, 15 * ms) == SubmitSplit::None);
 

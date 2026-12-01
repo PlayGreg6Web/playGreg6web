@@ -4387,7 +4387,7 @@ struct NativeExecutor::Impl {
     InflightRecord<InflightSubmit> inflight;  // inflight_model.h: oldest incomplete submits kept, newer ones summarised
     uint64_t submit_seq = 0, submits_done = 0, submit_epoch = 0;
     uint64_t sub_draws0 = 0, sub_dispatches0 = 0, sub_snap0 = 0;
-    uint64_t sub_indirect = 0, sub_max_draw_work = 0, sub_max_groups = 0;
+    uint64_t sub_indirect = 0, sub_direct = 0, sub_max_draw_work = 0, sub_max_groups = 0;
     SubPipeKey sub_max_groups_key;
     uint64_t sub_est_worst_ns = 0;  // the open submit's summed recent-worst-case pass estimates (submit_worst_budget_ns)
     uint64_t sub_passes = 0, sub_est_ns = 0, sub_est_max_ns = 0, sub_top_hash = 0, sub_top_ns = 0, sub_top_max_ns = 0;
@@ -4429,6 +4429,7 @@ struct NativeExecutor::Impl {
         f.passes = sub_passes;
         stats.submit_passes_max = std::max(stats.submit_passes_max, sub_passes);
         stats.submit_indirect_max = std::max(stats.submit_indirect_max, sub_indirect);
+        stats.submit_dispatches_max = std::max(stats.submit_dispatches_max, sub_direct);
         if (options.breadcrumbs) bc_log.seal(f.seq);
         f.est_ns = sub_est_ns;
         f.est_max_ns = sub_est_max_ns;
@@ -4442,7 +4443,7 @@ struct NativeExecutor::Impl {
         stats.submit_est_max_ns = std::max(stats.submit_est_max_ns, sub_est_ns);
         stats.submit_est_worst_max_ns = std::max(stats.submit_est_worst_max_ns, sub_est_worst_ns);
         sub_est_worst_ns = 0;
-        sub_indirect = sub_max_draw_work = sub_max_groups = 0;
+        sub_indirect = sub_direct = sub_max_draw_work = sub_max_groups = 0;
         sub_passes = sub_est_ns = sub_est_max_ns = sub_top_hash = sub_top_ns = sub_top_max_ns = 0;
         sub_top_compute = false;
         {
@@ -11387,7 +11388,8 @@ struct NativeExecutor::Impl {
             const SubmitSplit trigger = submit_split_trigger(s.options.submit_budget_ns, s.sub_est_ns,
                                                              s.options.submit_worst_budget_ns, s.sub_est_worst_ns,
                                                              s.options.breadcrumbs ? 1 : s.options.submit_max_passes, s.sub_passes,
-                                                             s.options.submit_max_indirect, s.sub_indirect);
+                                                             s.options.submit_max_indirect, s.sub_indirect,
+                                                             s.options.submit_max_dispatches, s.sub_direct);
             const bool over = trigger != SubmitSplit::None;
             if (!s.options.split_passes && !over) return;
             done.push_back(enc.Finish());
@@ -11400,6 +11402,7 @@ struct NativeExecutor::Impl {
                 case SubmitSplit::WorstCase: ++s.stats.submit_worst_splits; break;
                 case SubmitSplit::CountPasses: ++s.stats.submit_count_splits_passes; break;
                 case SubmitSplit::CountIndirect: ++s.stats.submit_count_splits_indirect; break;
+                case SubmitSplit::CountDispatches: ++s.stats.submit_count_splits_dispatches; break;
                 default: ++s.stats.submit_budget_splits; break;
             }
             if (splitting_compute) ++s.stats.compute_pass_split_submits;
@@ -12126,6 +12129,7 @@ struct NativeExecutor::Impl {
             if (!prepare_dispatch(e)) return;
             e.cpass.DispatchWorkgroups(x, y, z);
             ++stats.dispatches;
+            ++sub_direct;
             note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, true);
             if (e.view_dim_binds) {
                 auto hit = e.active_compute ? compute_hash.find(*e.active_compute) : compute_hash.end();
@@ -16032,10 +16036,13 @@ std::string NativeExecutor::stats_json() const {
     num("submit_worst_splits", st.submit_worst_splits);
     num("submit_max_passes", impl_->options.submit_max_passes);
     num("submit_max_indirect", impl_->options.submit_max_indirect);
+    num("submit_max_dispatches", impl_->options.submit_max_dispatches);
     num("submit_count_splits_passes", st.submit_count_splits_passes);
     num("submit_count_splits_indirect", st.submit_count_splits_indirect);
+    num("submit_count_splits_dispatches", st.submit_count_splits_dispatches);
     num("submit_passes_max", st.submit_passes_max);
     num("submit_indirect_max", st.submit_indirect_max);
+    num("submit_dispatches_max", st.submit_dispatches_max);
     num("breadcrumbs", impl_->options.breadcrumbs ? 1 : 0);
     num("dawn_trim", impl_->options.dawn_trim ? 1 : 0);
     num("breadcrumb_passes", st.breadcrumb_passes);

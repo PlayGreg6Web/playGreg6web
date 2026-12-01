@@ -256,15 +256,18 @@ private:
 // must still stay well under the ~2 s TDR, even when the average says it is cheap). The count triggers need no
 // measurement: a submit of max_passes passes or max_indirect indirect dispatches / draws is cut whatever the
 // estimate says (a pack9 submit of ~3,250 passes was estimated at 15 ms and ran over 2 s). 0 disables a
-// trigger; the first that fires wins, in this order: average, worst case, passes, indirect.
-enum class SubmitSplit : uint8_t { None, AvgBudget, WorstCase, CountPasses, CountIndirect };
+// trigger; the first that fires wins, in this order: average, worst case, passes, indirect, direct dispatches
+// (max_dispatches counts the direct compute dispatches; a pack9 submit of 171-258 passes ran 2.4-3.4 s although
+// its passes averaged ~1 ms: the cost is data-dependent, so fewer dispatches per submit bounds the unlucky one).
+enum class SubmitSplit : uint8_t { None, AvgBudget, WorstCase, CountPasses, CountIndirect, CountDispatches };
 inline SubmitSplit submit_split_trigger(uint64_t avg_budget_ns, uint64_t avg_est_ns, uint64_t worst_budget_ns, uint64_t worst_est_ns,
                                         uint64_t max_passes = 0, uint64_t passes = 0, uint64_t max_indirect = 0,
-                                        uint64_t indirect = 0) {
+                                        uint64_t indirect = 0, uint64_t max_dispatches = 0, uint64_t dispatches = 0) {
     if (avg_budget_ns && avg_est_ns >= avg_budget_ns) return SubmitSplit::AvgBudget;
     if (worst_budget_ns && worst_est_ns >= worst_budget_ns) return SubmitSplit::WorstCase;
     if (max_passes && passes >= max_passes) return SubmitSplit::CountPasses;
     if (max_indirect && indirect >= max_indirect) return SubmitSplit::CountIndirect;
+    if (max_dispatches && dispatches >= max_dispatches) return SubmitSplit::CountDispatches;
     return SubmitSplit::None;
 }
 

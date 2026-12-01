@@ -785,7 +785,8 @@ void test_compute_pass_split() {
 // buffer. breadcrumbs: every pass writes a marker; a loss with submits in flight reads them back and names passes.
 void test_submit_count_cut() {
     const ExecutorOptions defaults;
-    CHECK(defaults.submit_max_passes == 512 && defaults.submit_max_indirect == 256 && !defaults.breadcrumbs && defaults.dawn_trim);
+    CHECK(defaults.submit_max_passes == 512 && defaults.submit_max_indirect == 256 &&
+          defaults.submit_max_dispatches == 0 && !defaults.breadcrumbs && defaults.dawn_trim);
     NativeExecutor::CreateStatus status;
     std::string error;
     auto setup_scene = [](gpu::CommandEncoder& setup) {
@@ -922,6 +923,43 @@ void test_submit_count_cut() {
         CHECK(st.submit_indirect_max >= 2 && st.submit_indirect_max <= 3);
         CHECK(st.breadcrumb_passes == 0);  // off
         CHECK(st.device_errors == before.device_errors);
+    }
+    // Direct dispatches: a cut after every 3 (their passes and the indirect cut are off), the five indirect ones count
+    // for nothing.
+    {
+        ExecutorOptions opts;
+        opts.width = kW;
+        opts.height = kH;
+        opts.compute_pass_max_dispatches = 1;
+        opts.submit_max_passes = 0;
+        opts.submit_max_indirect = 0;
+        opts.submit_max_dispatches = 3;
+        auto ex = NativeExecutor::create(opts, &status, &error);
+        CHECK(ex != nullptr);
+        if (!ex) return;
+        gpu::CommandEncoder setup;
+        setup_scene(setup);
+        run(*ex, setup);
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        frame.set_compute_pipeline(5305);
+        set_bind_group2(frame, 0, 5306);
+        for (int d = 0; d < 5; ++d) frame.indirect(GpuOpcode::DispatchIndirect, 5301, 0);
+        for (int d = 0; d < 5; ++d) frame.dispatch_compute(1, 1, 1);
+        frame.present();
+        const ExecutorStats before = ex->stats();
+        run(*ex, frame);
+        ex->wait_idle();
+        check_values(*ex);
+        const ExecutorStats& st = ex->stats();
+        CHECK(st.submit_count_splits_dispatches >= before.submit_count_splits_dispatches + 1);  // after the 3rd direct one
+        CHECK(st.submit_count_splits_passes == before.submit_count_splits_passes);
+        CHECK(st.submit_count_splits_indirect == before.submit_count_splits_indirect);
+        CHECK(st.submit_dispatches_max >= 3 && st.submit_dispatches_max <= 4);
+        CHECK(st.device_errors == before.device_errors);
+        const std::string json = ex->stats_json();
+        CHECK(json.find("\"submit_max_dispatches\": 3") != std::string::npos);
+        CHECK(json.find("\"submit_count_splits_dispatches\": ") != std::string::npos);
     }
 }
 
