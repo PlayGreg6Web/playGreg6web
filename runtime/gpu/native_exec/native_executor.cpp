@@ -65,6 +65,7 @@
 #include "gpu/native_exec/native_window.h"
 #include "gpu/native_exec/overlay_model.h"
 #include "gpu/native_exec/pipe_budget_model.h"
+#include "gpu/native_exec/pipeline_replay_dawn.h"
 #include "gpu/native_exec/recovery_replay_model.h"
 #include "gpu/native_exec/shader_text_model.h"
 #include "gpu/native_exec/present_model.h"
@@ -4412,6 +4413,7 @@ struct NativeExecutor::Impl {
                 ++stats.present_packets;
                 present();
                 pipe_budget.begin_frame();
+                replay_maybe_save();
                 break;
             case GpuOpcode::DestroyResource:
                 if (n >= 4) destroy_resource(read_payload<uint32_t>(p));
@@ -4816,7 +4818,9 @@ struct NativeExecutor::Impl {
     bool load_pack(const std::string& path, std::string* error) {
         auto p = std::make_unique<WgslPack>();
         if (!p->load(path, error)) return false;
+        replay_end();  // the builders read the old pack
         pack = std::move(p);
+        replay_begin();
         // The boot orchestrator's deriveReflectionSidecarUrl: `<pack>.reflect.json`, optional.
         std::error_code ec;
         const std::string sidecar = path + ".reflect.json";
@@ -4934,7 +4938,7 @@ struct NativeExecutor::Impl {
         if (!label.empty()) d.label = {label.data(), label.size()};
         d.entryCount = wes.size();
         d.entries = wes.data();
-        *out = device.CreateBindGroupLayout(&d);
+        *out = make_bgl(d);
         return true;
     }
 
@@ -4966,7 +4970,7 @@ struct NativeExecutor::Impl {
         wgpu::PipelineLayoutDescriptor pd{};
         pd.bindGroupLayoutCount = l.bgls.size();
         pd.bindGroupLayouts = l.bgls.data();
-        l.pipeline_layout = device.CreatePipelineLayout(&pd);
+        l.pipeline_layout = make_pl(pd);
         l.groups = std::move(r.groups);
         *out = std::move(l);
         return true;
@@ -5015,7 +5019,7 @@ struct NativeExecutor::Impl {
         d.label = {label.data(), label.size()};
         d.entryCount = wes.size();
         d.entries = wes.data();
-        return device.CreateBindGroupLayout(&d);
+        return make_bgl(d);
     }
 
     // A bind group of dummy resources for a fitted group the stream does not bind.
@@ -5153,7 +5157,7 @@ struct NativeExecutor::Impl {
             d.label = {"pg-fit-bybinding", WGPU_STRLEN};
             d.entryCount = wes.size();
             d.entries = wes.data();
-            bgls[0] = device.CreateBindGroupLayout(&d);
+            bgls[0] = make_bgl(d);
         }
         for (size_t g = 0; g < src.size(); ++g) {
             if (src[g] == FitSource::Explicit) {
@@ -5174,7 +5178,7 @@ struct NativeExecutor::Impl {
         pd.label = {"pg-fit", WGPU_STRLEN};
         pd.bindGroupLayoutCount = bgls.size();
         pd.bindGroupLayouts = bgls.data();
-        wgpu::PipelineLayout fitted_pl = device.CreatePipelineLayout(&pd);
+        wgpu::PipelineLayout fitted_pl = make_pl(pd);
         if (remap0) {
             if (!meta.remap) {
                 meta.remap = true;
@@ -5225,7 +5229,7 @@ struct NativeExecutor::Impl {
         pd.label = {"pg-refl", WGPU_STRLEN};
         pd.bindGroupLayoutCount = bgls.size();
         pd.bindGroupLayouts = bgls.data();
-        wgpu::PipelineLayout pl = device.CreatePipelineLayout(&pd);
+        wgpu::PipelineLayout pl = make_pl(pd);
         meta.reflected_bgl0 = bgls[0];
         ++stats.remap_reflected_layouts;
         return pl;
@@ -5447,6 +5451,7 @@ struct NativeExecutor::Impl {
     void account_worker_shader(const ShaderEntry& e) {
         if (e.accounted || !e.queued) return;
         e.accounted = true;
+        if (!e.worker_miss) replay_note_pack_module(e);
         ++stats.shader_materialized;
         ++stats.shader_async;
         stats.shader_async_ns += e.worker_ns;
@@ -5515,7 +5520,9 @@ struct NativeExecutor::Impl {
         const char* stage_name = e.stage == 0 ? "vertex" : e.stage == 1 ? "fragment" : e.stage == 2 ? "compute" : "";
         e.explicit_ep = extract_wgsl_entry_point(e.code, stage_name);
         const uint64_t t0 = now_ns();
-        e.module = make_module(e.code);  // WGSL parse + resolve in Dawn/tint, on this thread
+        const bool pack_hit = e.code.rfind("hash:", 0) != 0;
+        e.module = make_module(e.code, !pack_hit);  // WGSL parse + resolve in Dawn/tint, on this thread
+        if (pack_hit) replay_note_pack_module(e);
         const uint64_t dt = now_ns() - t0;
         ++stats.shader_materialized;
         stats.shader_materialize_ns += dt;
@@ -5634,7 +5641,8 @@ struct NativeExecutor::Impl {
         stats.shader_scan_ns += ns;
     }
 
-    wgpu::ShaderModule make_module(const std::string& code) {
+    // `replay_text`: the pipeline replay records the module by its text (false: the caller records it).
+    wgpu::ShaderModule make_module(const std::string& code, bool replay_text = true) {
         std::string patched;
         const std::string& src =
             maybe_inject_rt_bvh_prelude(code, playgta6::gpu::rt_bvh::prelude_wgsl(), false, &patched) ? patched : code;
@@ -5642,7 +5650,15 @@ struct NativeExecutor::Impl {
         wgsl.code = {src.data(), src.size()};
         wgpu::ShaderModuleDescriptor desc{};
         desc.nextInChain = &wgsl;
-        return device.CreateShaderModule(&desc);
+        wgpu::ShaderModule m = device.CreateShaderModule(&desc);
+        if (replay_text && replay_recording) {
+            ReplayModule rm;
+            rm.kind = kReplayModuleText;
+            rm.key = replay_text_module_key(src);
+            rm.text = src;
+            replay_note_module(m, std::move(rm));
+        }
+        return m;
     }
 
     const interstage::StageIoSummary& interstage_io_of(const ShaderEntry& e, bool is_vertex, const std::string& ep) {
@@ -6354,7 +6370,7 @@ struct NativeExecutor::Impl {
         wgpu::BindGroupLayoutDescriptor bgld{};
         bgld.entryCount = 1;
         bgld.entries = &le;
-        wgpu::BindGroupLayout bgl = device.CreateBindGroupLayout(&bgld);
+        wgpu::BindGroupLayout bgl = make_bgl(bgld);
         wgpu::PipelineLayoutDescriptor pld{};
         pld.bindGroupLayoutCount = 1;
         pld.bindGroupLayouts = &bgl;
@@ -6366,7 +6382,7 @@ struct NativeExecutor::Impl {
         fs.targetCount = 1;
         fs.targets = &ct;
         wgpu::RenderPipelineDescriptor pd{};
-        pd.layout = device.CreatePipelineLayout(&pld);
+        pd.layout = make_pl(pld);
         pd.vertex.module = mod;
         pd.vertex.entryPoint = "vs";
         pd.fragment = &fs;
@@ -6553,7 +6569,7 @@ struct NativeExecutor::Impl {
         if (!empty_layout) {
             wgpu::BindGroupLayoutDescriptor d{};
             d.label = {"pg-empty", WGPU_STRLEN};
-            empty_layout = device.CreateBindGroupLayout(&d);
+            empty_layout = make_bgl(d);
         }
         return empty_layout;
     }
@@ -6686,7 +6702,7 @@ struct NativeExecutor::Impl {
             d.label = {"t-bgl", WGPU_STRLEN};  // the title's (path_label names the executor's own)
             d.entryCount = wes.size();
             d.entries = wes.data();
-            layout_valid = created_valid([&] { layout = device.CreateBindGroupLayout(&d); });
+            layout_valid = created_valid([&] { layout = make_bgl(d); });
             if (content && layout_valid) layouts_by_content[content] = layout;  // an invalid one is never reused
         }
         BglEntry b;
@@ -6727,7 +6743,7 @@ struct NativeExecutor::Impl {
             d.bindGroupLayoutCount = layouts.size();
             d.bindGroupLayouts = layouts.data();
             PlEntry e;
-            e.layout = device.CreatePipelineLayout(&d);
+            e.layout = make_pl(d);
             pipeline_layouts[h.id] = std::move(e);
             ++stats.pipeline_layouts;
             ++stats.manifest_layouts_resolved;
@@ -6770,7 +6786,7 @@ struct NativeExecutor::Impl {
         // An invalid group layout makes the pipeline layout invalid: it is not created (the fit may still
         // build a valid layout from the WGSL for a pipeline, fit_pipeline_layout).
         e.invalid_groups = invalid_groups;
-        if (invalid_groups || !created_valid([&] { e.layout = device.CreatePipelineLayout(&d); })) {
+        if (invalid_groups || !created_valid([&] { e.layout = make_pl(d); })) {
             e.invalid = true;
             e.layout = nullptr;
             ++stats.invalid_pipeline_layouts;
@@ -7119,12 +7135,14 @@ struct NativeExecutor::Impl {
         g_compile_pending.fetch_add(1, std::memory_order_relaxed);
         e->future = device.CreateRenderPipelineAsync(
             &rd, wgpu::CallbackMode::AllowProcessEvents,
-            [state](wgpu::CreatePipelineAsyncStatus s, wgpu::RenderPipeline pl, wgpu::StringView msg) {
+            [state, rec = replay_rec, cap = replay_capture(&rd, nullptr)](
+                wgpu::CreatePipelineAsyncStatus s, wgpu::RenderPipeline pl, wgpu::StringView msg) {
                 g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
                 state->done = true;
                 state->status = s;
                 if (s == wgpu::CreatePipelineAsyncStatus::Success) state->render = std::move(pl);
                 else state->message = to_string(msg);
+                if (s == wgpu::CreatePipelineAsyncStatus::Success && cap) replay_commit(*rec, *cap);
             });
         e->pending = std::move(state);
         ++stats.async_pipelines;
@@ -7135,15 +7153,378 @@ struct NativeExecutor::Impl {
         g_compile_pending.fetch_add(1, std::memory_order_relaxed);
         e->future = device.CreateComputePipelineAsync(
             &cd, wgpu::CallbackMode::AllowProcessEvents,
-            [state](wgpu::CreatePipelineAsyncStatus s, wgpu::ComputePipeline pl, wgpu::StringView msg) {
+            [state, rec = replay_rec, cap = replay_capture(nullptr, &cd)](
+                wgpu::CreatePipelineAsyncStatus s, wgpu::ComputePipeline pl, wgpu::StringView msg) {
                 g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
                 state->done = true;
                 state->status = s;
                 if (s == wgpu::CreatePipelineAsyncStatus::Success) state->compute = std::move(pl);
                 else state->message = to_string(msg);
+                if (s == wgpu::CreatePipelineAsyncStatus::Success && cap) replay_commit(*rec, *cap);
             });
         e->pending = std::move(state);
         ++stats.async_pipelines;
+    }
+
+
+    // ---- pipeline descriptor replay (pipeline_replay_model.h, pipeline_replay_dawn.h) ----
+    //
+    // Recording: every shader module / bind group layout / pipeline layout a title pipeline can use is
+    // registered with what recreates it (pack shader + shift, or the WGSL text; the layout entries), and
+    // each async pipeline the title creates successfully is captured as a ReplayPipeline. Replay: the
+    // loaded file's pipelines are created on background threads at boot (before the title asks), and kept
+    // alive, so the title's identical descriptors are served from Dawn's in-memory pipeline cache.
+
+    using ReplayCapture = std::pair<ReplayPipeline, std::vector<std::shared_ptr<const ReplayModule>>>;
+    struct ReplayRun {  // shared by the replay builders and their callbacks
+        std::atomic<bool> stop{false};
+        std::atomic<size_t> next{0};
+        std::atomic<uint32_t> active{0};
+        std::atomic<uint64_t> built{0}, failed{0}, skipped{0}, build_ns{0}, finished_ns{0};
+        uint64_t start_ns = 0;
+        std::mutex mu;
+        std::unordered_map<uint64_t, wgpu::ShaderModule> modules;
+        std::unordered_map<uint64_t, wgpu::PipelineLayout> layouts;
+        std::vector<wgpu::RenderPipeline> render;  // held so the title's creations hit Dawn's cache
+        std::vector<wgpu::ComputePipeline> compute;
+        std::shared_ptr<WgslPack> pack;
+    };
+    bool replay_recording = false;
+    std::shared_ptr<ReplayRecorder> replay_rec;
+    std::string replay_path;
+    std::string replay_status = "off";
+    uint64_t replay_pack_id = 0;
+    uint64_t replay_loaded = 0;
+    uint64_t replay_unrecordable = 0;
+    uint64_t replay_saves = 0;
+    uint64_t replay_last_save_ns = 0;
+    std::mutex replay_reg_mu;  // the registries below
+    std::unordered_map<WGPUShaderModule, std::shared_ptr<const ReplayModule>> replay_modules;
+    std::unordered_map<WGPUBindGroupLayout, std::vector<ReplayBglEntry>> replay_bgls;
+    std::unordered_map<WGPUPipelineLayout, ReplayLayout> replay_pls;
+    size_t replay_text_bytes = 0;
+    std::shared_ptr<ReplayRun> replay_run;
+    std::vector<std::thread> replay_workers;
+    std::thread replay_save_thread;
+
+    void replay_note_module(const wgpu::ShaderModule& m, ReplayModule src) {
+        if (!replay_recording || !m) return;
+        std::lock_guard<std::mutex> lock(replay_reg_mu);
+        if (src.kind == kReplayModuleText) {
+            if (replay_text_bytes + src.text.size() > kReplayMaxTextBytes) {
+                replay_modules.erase(m.Get());
+                return;
+            }
+            replay_text_bytes += src.text.size();
+        }
+        replay_modules[m.Get()] = std::make_shared<const ReplayModule>(std::move(src));
+    }
+    void replay_note_pack_module(const ShaderEntry& e) {
+        if (!replay_recording || !e.hash) return;
+        ReplayModule rm;
+        rm.kind = kReplayModulePack;
+        rm.pack_hash = e.hash;
+        rm.shift = e.group0_binding_shift;
+        rm.key = replay_pack_module_key(e.hash, e.group0_binding_shift);
+        replay_note_module(e.module, std::move(rm));
+    }
+
+    wgpu::BindGroupLayout make_bgl(const wgpu::BindGroupLayoutDescriptor& d) {
+        wgpu::BindGroupLayout l = device.CreateBindGroupLayout(&d);
+        if (replay_recording && l) {
+            std::vector<ReplayBglEntry> entries;
+            const bool ok = capture_bgl_entries(d, &entries);
+            std::lock_guard<std::mutex> lock(replay_reg_mu);
+            if (ok) replay_bgls[l.Get()] = std::move(entries);
+            else replay_bgls.erase(l.Get());
+        }
+        return l;
+    }
+    wgpu::PipelineLayout make_pl(const wgpu::PipelineLayoutDescriptor& d) {
+        wgpu::PipelineLayout l = device.CreatePipelineLayout(&d);
+        if (replay_recording && l) {
+            std::lock_guard<std::mutex> lock(replay_reg_mu);
+            ReplayLayout rl;
+            rl.immediate_size = d.immediateSize;
+            bool ok = d.nextInChain == nullptr;
+            for (size_t i = 0; ok && i < d.bindGroupLayoutCount; ++i) {
+                const WGPUBindGroupLayout b = d.bindGroupLayouts[i].Get();
+                if (!b) {
+                    rl.groups.emplace_back();
+                    continue;
+                }
+                auto it = replay_bgls.find(b);
+                if (it == replay_bgls.end()) ok = false;
+                else rl.groups.emplace_back(it->second);
+            }
+            if (ok) replay_pls[l.Get()] = std::move(rl);
+            else replay_pls.erase(l.Get());
+        }
+        return l;
+    }
+
+    // The descriptor of a title pipeline being created (null: not recording, or not describable).
+    std::shared_ptr<ReplayCapture> replay_capture(const wgpu::RenderPipelineDescriptor* rd,
+                                                  const wgpu::ComputePipelineDescriptor* cd) {
+        if (!replay_recording) return nullptr;
+        auto c = std::make_shared<ReplayCapture>();
+        std::lock_guard<std::mutex> lock(replay_reg_mu);
+        const ReplayModuleLookup modules = [&](WGPUShaderModule m, uint64_t* key) {
+            auto it = replay_modules.find(m);
+            if (it == replay_modules.end()) return false;
+            *key = it->second->key;
+            c->second.push_back(it->second);
+            return true;
+        };
+        const ReplayLayoutLookup layouts = [&](WGPUPipelineLayout l, ReplayLayout* out) {
+            auto it = replay_pls.find(l);
+            if (it == replay_pls.end()) return false;
+            *out = it->second;
+            return true;
+        };
+        const bool ok = rd ? capture_render_pipeline(*rd, modules, layouts, &c->first)
+                           : capture_compute_pipeline(*cd, modules, layouts, &c->first);
+        if (!ok) {
+            ++replay_unrecordable;
+            return nullptr;
+        }
+        return c;
+    }
+    static void replay_commit(ReplayRecorder& rec, const ReplayCapture& cap) {
+        std::vector<ReplayModule> mods;
+        mods.reserve(cap.second.size());
+        for (const auto& m : cap.second) mods.push_back(*m);
+        rec.note(cap.first, mods);
+    }
+
+    // After the pack is loaded: the file for this pack is read and its pipelines are rebuilt in the background.
+    void replay_begin() {
+        replay_end();
+        replay_recording = false;
+        if (!pack || options.pipeline_replay == "off" || !device) return;
+        replay_pack_id = pack->identity();
+        replay_path = options.pipeline_replay;
+        if (replay_path.empty()) {
+            if (options.blob_cache_root.empty()) return;
+            char name[48];
+            std::snprintf(name, sizeof name, "pipeline-replay-%016llx.pg6r", static_cast<unsigned long long>(replay_pack_id));
+            replay_path = (std::filesystem::path(options.blob_cache_root) / BlobCache::sanitize(options.blob_cache_title) / name).string();
+        }
+        replay_rec = std::make_shared<ReplayRecorder>();
+        replay_recording = !options.pipeline_replay_only;
+        std::vector<uint8_t> bytes;
+        ReplayFile file;
+        std::string err;
+        if (!read_replay_file(replay_path, &bytes)) {
+            replay_status = "no file yet";
+        } else if (!decode_replay_file(bytes.data(), bytes.size(), replay_pack_id, &file, &err)) {
+            replay_status = "ignored: " + err;  // replaced by this run's save
+        } else {
+            replay_loaded = file.records.size();
+            replay_rec->load(std::move(file));
+            replay_status = "loaded";
+        }
+        std::fprintf(stderr, "[native_exec] pipeline replay: %s (%llu pipelines), %s\n", replay_status.c_str(),
+                     static_cast<unsigned long long>(replay_loaded), replay_path.c_str());
+        if (replay_loaded == 0 || options.pipeline_replay_threads == 0) return;
+        auto run = std::make_shared<ReplayRun>();
+        run->start_ns = now_ns();
+        run->pack = pack;
+        replay_run = run;
+        for (uint32_t i = 0; i < options.pipeline_replay_threads; ++i) {
+            run->active.fetch_add(1);
+            replay_workers.emplace_back([this, run] {
+                os::name_this_thread(L"pg6-pipe-replay");
+                replay_worker(*run);
+                if (run->active.fetch_sub(1) == 1) {  // the last builder: the pipelines keep their modules alive
+                    std::lock_guard<std::mutex> lock(run->mu);
+                    run->modules.clear();
+                    run->layouts.clear();
+                }
+            });
+        }
+    }
+
+    void replay_worker(ReplayRun& run) {
+        ReplayPipeline p;
+        std::vector<ReplayModule> mods;
+        const size_t total = replay_rec->loaded_count();
+        while (!run.stop.load()) {
+            const size_t i = run.next.fetch_add(1);
+            if (i >= total) break;
+            if (!replay_rec->loaded_record(i, &p, &mods)) {
+                ++run.skipped;
+                replay_rec->mark_loaded(i, 3);
+                continue;
+            }
+            replay_rec->mark_loaded(i, 1);
+            const uint64_t t0 = now_ns();
+            const int r = replay_build(run, p, mods);  // 1 built, 0 failed, -1 stopped
+            if (r < 0) break;
+            run.build_ns += now_ns() - t0;
+            replay_rec->mark_loaded(i, r ? 2 : 3);
+            ++(r ? run.built : run.failed);
+            run.finished_ns = now_ns() - run.start_ns;
+        }
+    }
+
+    wgpu::ShaderModule replay_module(ReplayRun& run, const ReplayModule& m) {
+        {
+            std::lock_guard<std::mutex> lock(run.mu);
+            if (auto it = run.modules.find(m.key); it != run.modules.end()) return it->second;
+        }
+        std::string text;
+        if (m.kind == kReplayModulePack) {
+            ShaderEntry e;
+            e.hash = m.pack_hash;
+            e.group0_binding_shift = m.shift;
+            std::optional<std::string> t = pack_text(run.pack, e);  // what ensure_shader / the shader workers compile
+            if (!t || t->empty()) return nullptr;
+            text = std::move(*t);
+        } else {
+            text = m.text;
+        }
+        wgpu::ShaderSourceWGSL wgsl{};
+        wgsl.code = {text.data(), text.size()};
+        wgpu::ShaderModuleDescriptor desc{};
+        desc.nextInChain = &wgsl;
+        wgpu::ShaderModule sm = device.CreateShaderModule(&desc);
+        if (!sm) return nullptr;
+        std::lock_guard<std::mutex> lock(run.mu);
+        return run.modules.try_emplace(m.key, sm).first->second;
+    }
+
+    wgpu::PipelineLayout replay_layout(ReplayRun& run, const ReplayLayout& layout) {
+        ReplayPipeline probe;  // the layout's encoding is its cache key
+        probe.kind = kReplayCompute;
+        probe.has_layout = 1;
+        probe.layout = layout;
+        const std::vector<uint8_t> enc = encode_replay_pipeline(probe);
+        const uint64_t key = replay_fnv1a64(enc.data(), enc.size());
+        {
+            std::lock_guard<std::mutex> lock(run.mu);
+            if (auto it = run.layouts.find(key); it != run.layouts.end()) return it->second;
+        }
+        std::vector<wgpu::BindGroupLayout> bgls(layout.groups.size());
+        for (size_t g = 0; g < layout.groups.size(); ++g) {
+            if (!layout.groups[g]) continue;
+            const std::vector<wgpu::BindGroupLayoutEntry> entries = rebuild_bgl_entries(*layout.groups[g]);
+            wgpu::BindGroupLayoutDescriptor d{};
+            d.entryCount = entries.size();
+            d.entries = entries.data();
+            bgls[g] = device.CreateBindGroupLayout(&d);
+        }
+        wgpu::PipelineLayoutDescriptor pd{};
+        pd.bindGroupLayoutCount = bgls.size();
+        pd.bindGroupLayouts = bgls.data();
+        pd.immediateSize = layout.immediate_size;
+        wgpu::PipelineLayout pl = device.CreatePipelineLayout(&pd);
+        std::lock_guard<std::mutex> lock(run.mu);
+        return run.layouts.try_emplace(key, pl).first->second;
+    }
+
+    // One recorded pipeline, created like the title would (async, so Dawn's worker threads compile it).
+    int replay_build(ReplayRun& run, const ReplayPipeline& p, const std::vector<ReplayModule>& mods) {
+        std::unordered_map<uint64_t, wgpu::ShaderModule> local;
+        for (const ReplayModule& m : mods) {
+            wgpu::ShaderModule sm = replay_module(run, m);
+            if (!sm) return 0;
+            local.emplace(m.key, std::move(sm));
+        }
+        wgpu::PipelineLayout layout;
+        if (p.has_layout && !(layout = replay_layout(run, p.layout))) return 0;
+        ReplayDescriptor d;
+        auto module_of = [&](uint64_t k) {
+            auto it = local.find(k);
+            return it == local.end() ? wgpu::ShaderModule() : it->second;
+        };
+        if (!d.build(p, module_of, layout)) return 0;
+        auto state = std::make_shared<PendingPipe>();
+        wgpu::Future f;
+        if (p.kind == kReplayCompute) {
+            f = device.CreateComputePipelineAsync(
+                &d.compute, wgpu::CallbackMode::WaitAnyOnly,
+                [state](wgpu::CreatePipelineAsyncStatus s, wgpu::ComputePipeline pl, wgpu::StringView) {
+                    state->status = s;
+                    state->compute = std::move(pl);
+                    state->done = true;
+                });
+        } else {
+            f = device.CreateRenderPipelineAsync(
+                &d.render, wgpu::CallbackMode::WaitAnyOnly,
+                [state](wgpu::CreatePipelineAsyncStatus s, wgpu::RenderPipeline pl, wgpu::StringView) {
+                    state->status = s;
+                    state->render = std::move(pl);
+                    state->done = true;
+                });
+        }
+        while (instance.WaitAny(f, 50ull * 1000000ull) != wgpu::WaitStatus::Success)
+            if (run.stop.load()) return -1;
+        if (state->status != wgpu::CreatePipelineAsyncStatus::Success) return 0;
+        std::lock_guard<std::mutex> lock(run.mu);
+        if (state->render) run.render.push_back(std::move(state->render));
+        if (state->compute) run.compute.push_back(std::move(state->compute));
+        return 1;
+    }
+
+    void replay_wait() {
+        for (std::thread& t : replay_workers)
+            if (t.joinable()) t.join();
+        replay_workers.clear();
+    }
+
+    void replay_save(bool background) {
+        if (!replay_recording || !replay_rec || replay_path.empty() || !replay_rec->take_dirty()) return;
+        if (replay_save_thread.joinable()) replay_save_thread.join();
+        ++replay_saves;
+        auto job = [rec = replay_rec, path = replay_path, id = replay_pack_id] {
+            if (!write_replay_file(path, encode_replay_file(rec->snapshot(id))))
+                std::fprintf(stderr, "[native_exec] pipeline replay: cannot write %s\n", path.c_str());
+        };
+        if (background) replay_save_thread = std::thread(job);
+        else job();
+    }
+    // Every 60 s while recording (a run cut short by the harness still leaves its file).
+    void replay_maybe_save() {
+        if (!replay_recording) return;
+        const uint64_t t = now_ns();
+        if (t - replay_last_save_ns < 60ull * 1000000000ull) return;
+        replay_last_save_ns = t;
+        replay_save(true);
+    }
+
+    void replay_end() {
+        if (replay_run) replay_run->stop = true;
+        replay_wait();
+        if (replay_save_thread.joinable()) replay_save_thread.join();
+        replay_save(false);
+    }
+
+    std::string replay_json() const {
+        const ReplayRecorder::Counts c = replay_rec ? replay_rec->counts() : ReplayRecorder::Counts{};
+        auto esc = [](const std::string& in) {
+            std::string o;
+            for (char ch : in) {
+                if (ch == '"' || ch == '\\') o += '\\';
+                if (static_cast<unsigned char>(ch) >= 0x20) o += ch;
+            }
+            return o;
+        };
+        const ReplayRun* r = replay_run.get();
+        char buf[640];
+        std::snprintf(buf, sizeof buf,
+                      "{\"status\": \"%s\", \"loaded\": %llu, \"built\": %llu, \"failed\": %llu, \"skipped\": %llu, "
+                      "\"build_ms\": %llu, \"finished_ms\": %llu, \"threads\": %u, \"recorded\": %llu, \"hits\": %llu, "
+                      "\"ready_hits\": %llu, \"unrecordable\": %llu, \"saves\": %llu, \"path\": \"",
+                      esc(replay_status).c_str(), static_cast<unsigned long long>(replay_loaded),
+                      static_cast<unsigned long long>(r ? r->built.load() : 0), static_cast<unsigned long long>(r ? r->failed.load() : 0),
+                      static_cast<unsigned long long>(r ? r->skipped.load() : 0),
+                      static_cast<unsigned long long>(r ? r->build_ns.load() / 1000000 : 0),
+                      static_cast<unsigned long long>(r ? r->finished_ns.load() / 1000000 : 0), options.pipeline_replay_threads,
+                      static_cast<unsigned long long>(c.recorded), static_cast<unsigned long long>(c.hits),
+                      static_cast<unsigned long long>(c.ready_hits), static_cast<unsigned long long>(replay_unrecordable),
+                      static_cast<unsigned long long>(replay_saves));
+        return std::string(buf) + esc(replay_path) + "\"}";
     }
 
     PipeWaitBudget pipe_budget;
@@ -13492,6 +13873,7 @@ NativeExecutor::NativeExecutor(std::unique_ptr<Impl> impl) : impl_(std::move(imp
 NativeExecutor::~NativeExecutor() {
     if (impl_) impl_->shot_join();
     if (impl_) impl_->shader_workers.stop();  // before the device goes: a running compile finishes first
+    if (impl_) impl_->replay_end();           // the replay builders too; then this run's descriptors are saved
     if (impl_) impl_->stall_shutdown();       // the watcher must not remove a device that is being torn down
     if (impl_ && impl_->device) {
         impl_->pass_cmds.clear();
@@ -13513,6 +13895,8 @@ bool NativeExecutor::load_wgsl_pack(const std::string& path, std::string* error)
     std::string local;
     return impl_->load_pack(path, error ? error : &local);
 }
+
+void NativeExecutor::wait_pipeline_replay() { impl_->replay_wait(); }
 
 bool NativeExecutor::load_reflection(const std::string& path, std::string* error) {
     std::string local;
@@ -14200,6 +14584,7 @@ std::string NativeExecutor::stats_json() const {
         bn("io_slow", st.blob_io_slow);
         j += "}, ";
     }
+    j += "\"pipeline_replay\": " + impl_->replay_json() + ", ";
     if (impl_->device_error_kinds.total() > 0) j += "\"device_error_kinds\": " + impl_->device_error_kinds.json() + ", ";
     if (impl_->options.gpu_error_scopes || impl_->error_scope_log.total() > 0) {
         j += "\"error_scopes\": " + impl_->error_scope_log.json() + ", ";

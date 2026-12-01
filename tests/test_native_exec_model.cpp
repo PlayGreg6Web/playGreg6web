@@ -33,6 +33,7 @@
 #include "gpu/native_exec/m1_model.h"
 #include "gpu/native_exec/memory_model.h"
 #include "gpu/native_exec/pipe_budget_model.h"
+#include "gpu/native_exec/pipeline_replay_model.h"
 #include "gpu/native_exec/recovery_replay_model.h"
 #include "gpu/native_exec/shader_text_model.h"
 #include "gpu/native_exec/view_alias_model.h"
@@ -2941,6 +2942,142 @@ void test_rt_prelude_model() {
     CHECK(wgsl_needs_rt_bvh_prelude(commented_def, true));
 }
 
+// Pipeline descriptor replay (pipeline_replay_model.h): a descriptor survives encode / decode bit for bit,
+// the file rejects another version / pack / damage, and the recorder keeps first-use order, dedupes,
+// carries unreached loaded records and counts hits.
+ReplayPipeline replay_render_sample() {
+    ReplayPipeline p;
+    p.kind = kReplayRender;
+    p.has_layout = 1;
+    p.layout.immediate_size = 16;
+    ReplayBglEntry e;
+    e.binding = 3;
+    e.visibility = 6;
+    e.buffer_type = 2;
+    e.buffer_dynamic = 1;
+    e.buffer_min_size = 256;
+    e.texture_view_dimension = 2;
+    e.storage_format = 18;
+    p.layout.groups.emplace_back(std::vector<ReplayBglEntry>{e, e});
+    p.layout.groups.emplace_back();  // null slot
+    p.layout.groups.emplace_back(std::vector<ReplayBglEntry>{});
+    p.stage = {replay_pack_module_key(0x1234, 0), 0, "vs_main"};
+    p.buffers.push_back({1, 32, {{0x1c, 0, 0}, {0x19, 12, 1}}});
+    p.buffers.push_back({2, 0, {}});
+    p.topology = 4;
+    p.strip_index_format = 0;
+    p.front_face = 1;
+    p.cull_mode = 3;
+    p.unclipped_depth = 1;
+    p.has_depth_stencil = 1;
+    p.depth_stencil.format = 0x2a;
+    p.depth_stencil.depth_write = 1;
+    p.depth_stencil.depth_compare = 4;
+    p.depth_stencil.front = {8, 1, 2, 3};
+    p.depth_stencil.back = {1, 4, 5, 6};
+    p.depth_stencil.read_mask = 0xf0;
+    p.depth_stencil.bias = -7;
+    const float slope = -1.5f;
+    std::memcpy(&p.depth_stencil.slope_bits, &slope, 4);
+    p.sample_count = 4;
+    p.sample_mask = 0x0f;
+    p.alpha_to_coverage = 1;
+    p.has_fragment = 1;
+    p.fragment = {replay_text_module_key("@fragment fn f() {}"), 1, ""};
+    ReplayTarget t;
+    t.format = 0x17;
+    t.write_mask = 0xf;
+    t.has_blend = 1;
+    t.color = {1, 4, 5};
+    t.alpha = {2, 1, 0};
+    p.targets = {t, ReplayTarget{}};
+    return p;
+}
+
+void test_pipeline_replay_model() {
+    const ReplayPipeline r = replay_render_sample();
+    const std::vector<uint8_t> enc = encode_replay_pipeline(r);
+    ReplayPipeline back;
+    CHECK(decode_replay_pipeline(enc.data(), enc.size(), &back));
+    CHECK(encode_replay_pipeline(back) == enc);
+    CHECK(back.layout.groups.size() == 3 && !back.layout.groups[1] && back.layout.groups[2]->empty());
+    CHECK(back.fragment.null_entry == 1 && back.stage.entry == "vs_main" && back.depth_stencil.bias == -7);
+    CHECK(back.buffers[0].attrs[1].offset == 12 && back.targets[0].color.dst == 5);
+    for (size_t cut = 0; cut < enc.size(); ++cut) CHECK(!decode_replay_pipeline(enc.data(), cut, &back));
+    std::vector<uint8_t> extra = enc;
+    extra.push_back(0);
+    CHECK(!decode_replay_pipeline(extra.data(), extra.size(), &back));
+
+    ReplayPipeline c;
+    c.kind = kReplayCompute;
+    c.stage = {replay_pack_module_key(0x99, 4), 0, "cs_main"};
+    const std::vector<uint8_t> cenc = encode_replay_pipeline(c);
+    CHECK(decode_replay_pipeline(cenc.data(), cenc.size(), &back) && back.kind == kReplayCompute && back.has_layout == 0);
+    CHECK(encode_replay_pipeline(back) == cenc);
+    CHECK(replay_pack_module_key(0x99, 4) != replay_pack_module_key(0x99, 0));
+
+    ReplayModule mp;
+    mp.key = r.stage.module;
+    mp.kind = kReplayModulePack;
+    mp.pack_hash = 0x1234;
+    ReplayModule mt;
+    mt.key = r.fragment.module;
+    mt.kind = kReplayModuleText;
+    mt.text = "@fragment fn f() {}";
+    ReplayModule mc;
+    mc.key = c.stage.module;
+    mc.pack_hash = 0x99;
+    mc.shift = 4;
+
+    ReplayRecorder rec;
+    CHECK(rec.note(r, {mp, mt}));
+    CHECK(!rec.note(r, {mp, mt}));  // the same descriptor again
+    CHECK(rec.take_dirty() && !rec.take_dirty());
+    const ReplayFile f = rec.snapshot(0xabc);
+    CHECK(f.records.size() == 1 && f.modules.size() == 2);
+    const std::vector<uint8_t> bytes = encode_replay_file(f);
+    ReplayFile g;
+    std::string err;
+    CHECK(decode_replay_file(bytes.data(), bytes.size(), 0xabc, &g, &err));
+    CHECK(g.records.size() == 1 && g.records[0] == enc && g.modules.size() == 2);
+    CHECK(!decode_replay_file(bytes.data(), bytes.size(), 0xabd, &g, &err) && err.find("pack") != std::string::npos);
+    std::vector<uint8_t> bad = bytes;
+    bad[bad.size() / 2] ^= 1;
+    CHECK(!decode_replay_file(bad.data(), bad.size(), 0xabc, &g, &err));
+    bad = bytes;
+    bad[8] = static_cast<uint8_t>(kReplayLayoutVersion + 1);  // layout version, checksum fixed up
+    const uint64_t sum = replay_fnv1a64(bad.data(), bad.size() - 8);
+    std::memcpy(bad.data() + bad.size() - 8, &sum, 8);
+    CHECK(!decode_replay_file(bad.data(), bad.size(), 0xabc, &g, &err) && err.find("layout") != std::string::npos);
+    CHECK(!decode_replay_file(bytes.data(), bytes.size() - 1, 0xabc, &g, &err));
+
+    // Next run: the loaded file is replayed; the title reaches the compute pipeline first, then the render one.
+    ReplayRecorder next;
+    ReplayFile loaded;
+    CHECK(decode_replay_file(bytes.data(), bytes.size(), 0xabc, &loaded, &err));
+    next.load(std::move(loaded));
+    CHECK(next.loaded_count() == 1);
+    ReplayPipeline lp;
+    std::vector<ReplayModule> lm;
+    CHECK(next.loaded_record(0, &lp, &lm) && encode_replay_pipeline(lp) == enc && lm.size() == 2);
+    CHECK(lm[0].kind == kReplayModulePack && lm[1].text == mt.text);
+    next.mark_loaded(0, 2);
+    CHECK(next.note(c, {mc}));
+    CHECK(next.snapshot(0xabc).records.size() == 2);  // the unreached render record is kept, after this run's
+    CHECK(next.snapshot(0xabc).records[0] == cenc);
+    CHECK(next.note(r, {mp, mt}));
+    const ReplayRecorder::Counts n = next.counts();
+    CHECK(n.recorded == 2 && n.hits == 1 && n.ready_hits == 1);
+    const ReplayFile s2 = next.snapshot(0xabc);
+    CHECK(s2.records.size() == 2 && s2.records[0] == cenc && s2.records[1] == enc && s2.modules.size() == 3);
+
+    // A record whose replay build failed is not carried on.
+    ReplayRecorder third;
+    third.load(next.snapshot(0xabc));
+    third.mark_loaded(1, 3);
+    CHECK(third.snapshot(0xabc).records.size() == 1);
+}
+
 int main() {
     test_memory_model();
     test_present_model();
@@ -2994,6 +3131,7 @@ int main() {
     test_usage_scope_model();
     test_binding_access_model();
     test_rt_prelude_model();
+    test_pipeline_replay_model();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
