@@ -187,6 +187,12 @@ if(PLAYGTA6_MIMALLOC AND WIN32 AND NOT EMSCRIPTEN)
     # An object library: the replacement operators must be linked in, not left in an archive the CRT's
     # own operator new already satisfies.
     add_library(playgta6_host_alloc OBJECT os/host_new_delete.cpp)
+    # 2.5.5's mimalloc-new-delete.h guards the aligned operator new / delete overloads with
+    # `__cplusplus > 201402L`, which MSVC only reports under /Zc:__cplusplus (2.1.7 also accepted
+    # __cpp_aligned_new). Without it an over-aligned new went to the CRT, not mimalloc.
+    if(MSVC)
+        target_compile_options(playgta6_host_alloc PRIVATE /Zc:__cplusplus)
+    endif()
     target_link_libraries(playgta6_host_alloc PUBLIC mimalloc-static)
 endif()
 
