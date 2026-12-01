@@ -341,6 +341,7 @@ struct Options {
     int64_t compute_pass_max_dispatches = -1;  // --compute-pass-max-dispatches N: end a compute pass after N dispatches (ExecutorOptions::compute_pass_max_dispatches; 0 off, -1 default)
     int64_t submit_max_passes = -1;    // --submit-max-passes N: submit at a pass boundary after N passes (ExecutorOptions::submit_max_passes; 0 off, -1 default)
     int64_t submit_max_indirect = -1;  // --submit-max-indirect N: ... after N indirect dispatches / draws (ExecutorOptions::submit_max_indirect; 0 off, -1 default)
+    bool recovery_journal_offthread = false;  // --recovery-journal-offthread / PG6_RECOVERY_JOURNAL_OFFTHREAD=1: journal copies on the stall watcher thread
     int64_t recovery_journal_cap_mb = -1;  // --recovery-journal-cap-mb N / PG6_RECOVERY_JOURNAL_CAP_MB: opt-in cap of the device-loss journal (0 / -1 = off; not in --browser-profile)
     bool dawn_trim = true;          // --dawn-trim on|off: trim Dawn's unused pooled heaps (ExecutorOptions::dawn_trim, on by default)
     bool breadcrumbs = false;       // --breadcrumbs: GPU pass-finished markers, read back at a device loss (ExecutorOptions::breadcrumbs)
@@ -431,7 +432,7 @@ void usage() {
                  "                     [--pipeline-wait-ms N|inf] [--pipeline-wait-fullscreen-ms N|inf] [--submit-budget-ms N] [--submit-worst-budget-ms N]\n"
                  "                     [--gpu-stall-ms N] [--gpu-stall-action stop|recover|report]\n"
                  "                     [--compute-pass-max-dispatches N] [--submit-max-passes N] [--submit-max-indirect N] [--breadcrumbs]\n"
-                 "                     [--dawn-trim on|off] [--recovery-journal-cap-mb N]\n"
+                 "                     [--dawn-trim on|off] [--recovery-journal-cap-mb N] [--recovery-journal-offthread]\n"
                  "                     [--shader-pack <file.wgsl.pack>] [--input-script <file>] [--host-input]\n"
                  "                     [--record-input <file>] [--keymap <file>]\n"
                  "                     [--wgpu-features <mask>] [--audio-dump <file.wav>] [--audio-out]\n"
@@ -791,6 +792,8 @@ bool parse(int argc, char** argv, Options& o) {
             const std::string v = argv[++i];
             if (v != "on" && v != "off") return false;
             o.dawn_trim = v == "on";
+        } else if (a == "--recovery-journal-offthread") {
+            o.recovery_journal_offthread = true;
         } else if (a == "--recovery-journal-cap-mb" && i + 1 < argc) {
             char* end = nullptr;
             const long long val = std::strtoll(argv[++i], &end, 10);
@@ -2009,6 +2012,10 @@ bool start_live_window() {
             if (const char* env = std::getenv("PG6_RECOVERY_JOURNAL_CAP_MB"); env != nullptr && *env != '\0')
                 cap_mb = std::strtoll(env, nullptr, 10);
         if (cap_mb > 0) options.recovery_journal_cap_mb = static_cast<uint64_t>(cap_mb);
+    }
+    {
+        const char* env = std::getenv("PG6_RECOVERY_JOURNAL_OFFTHREAD");
+        options.recovery_journal_offthread = g_options.recovery_journal_offthread || (env && *env == '1');
     }
     if (g_options.compute_pass_max_dispatches >= 0) options.compute_pass_max_dispatches = static_cast<uint32_t>(g_options.compute_pass_max_dispatches);
     if (g_options.submit_budget_ms >= 0) options.submit_budget_ns = static_cast<uint64_t>(g_options.submit_budget_ms) * 1000000ull;

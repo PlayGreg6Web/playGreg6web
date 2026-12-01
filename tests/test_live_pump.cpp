@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "gpu/native_exec/journal_queue_model.h"
 #include "gpu/native_exec/live_pump.h"
 
 namespace {
@@ -370,6 +371,78 @@ void test_headless_live_executor() {
 }
 }  // namespace
 
+// An executor with execute_retained: the pump hands the batch over instead of lending its bytes, so the
+// executor can keep it past the call (the off-thread journal) and still read the right bytes later.
+struct RetainingExecutor {
+    explicit RetainingExecutor(std::vector<std::shared_ptr<const std::vector<uint8_t>>>* k) : kept(k) {}
+    uint32_t execute(const uint8_t*, size_t) {
+        ++plain;
+        return 0;
+    }
+    uint32_t execute_retained(std::shared_ptr<const std::vector<uint8_t>> batch) {
+        kept->push_back(std::move(batch));
+        return 1;
+    }
+    bool poll() { return true; }
+    void wait_idle() {}
+    std::vector<std::shared_ptr<const std::vector<uint8_t>>>* kept;
+    int plain = 0;
+};
+
+void test_retained_batches_handed_over() {
+    std::vector<std::shared_ptr<const std::vector<uint8_t>>> kept;
+    LivePump<RetainingExecutor> pump;
+    std::string error;
+    CHECK(pump.start([&](std::string*) { return std::make_unique<RetainingExecutor>(&kept); }, {}, {}, &error));
+    for (uint8_t i = 1; i <= 20; ++i) submit_byte(pump, i, 100 + i);
+    pump.flush();
+    CHECK(pump.stats().presents == 20);
+    pump.stop();
+    CHECK(kept.size() == 20);
+    for (size_t i = 0; i < kept.size(); ++i)
+        CHECK(kept[i] && kept[i]->size() == 101 + i && kept[i]->front() == i + 1 && kept[i]->back() == i + 1);
+}
+
+// The off-thread journal's queue (journal_queue_model.h): items are applied in post order by one consumer
+// at a time, and wait_idle (the fence a recovery takes) returns only after everything posted before it was
+// applied, including a take() still being applied.
+void test_journal_queue_fence() {
+    JournalQueue<int> q;
+    CHECK(q.idle() && !q.ready() && q.wait_idle() == 0);
+    std::vector<int> applied;  // consumer-owned until the fence
+    std::atomic<bool> stop{false};
+    std::thread consumer([&] {
+        std::vector<int> items;
+        while (!stop.load()) {
+            if (!q.ready()) {
+                std::this_thread::sleep_for(1ms);
+                continue;
+            }
+            items.clear();
+            if (!q.take(items)) continue;
+            std::this_thread::sleep_for(20ms);  // a slow copy
+            for (int v : items) applied.push_back(v);
+            q.finish();
+        }
+    });
+    for (int round = 0; round < 5; ++round) {
+        for (int i = 0; i < 10; ++i) q.post(round * 10 + i);
+        const uint64_t waited = q.wait_idle();
+        CHECK(waited > 0);  // the consumer was still copying
+        CHECK(q.idle() && q.queued() == 0);
+        CHECK(applied.size() == static_cast<size_t>((round + 1) * 10));
+    }
+    for (size_t i = 0; i < applied.size(); ++i) CHECK(applied[i] == static_cast<int>(i));
+    stop = true;
+    consumer.join();
+    // Without a consumer: the owner drains it itself (the executor after the watcher stopped).
+    CHECK(q.post(7) == 1 && q.post(8) == 2 && q.ready());
+    std::vector<int> rest;
+    CHECK(q.take(rest) && rest == std::vector<int>({7, 8}) && !q.idle());
+    q.finish();
+    CHECK(q.idle() && !q.take(rest));
+}
+
 int main() {
     test_order_and_threads();
     test_backpressure_blocks_and_counts();
@@ -382,6 +455,8 @@ int main() {
     test_tick_hook_runs_on_pump_thread();
     test_abort_releases_blocked_submit();
     test_headless_live_executor();
+    test_retained_batches_handed_over();
+    test_journal_queue_fence();
     if (g_failures == 0) std::printf("test_live_pump: ok\n");
     return g_failures == 0 ? 0 : 1;
 }

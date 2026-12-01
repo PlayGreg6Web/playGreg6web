@@ -5608,6 +5608,70 @@ void test_device_loss_journal_cap() {
     }
 }
 
+// The off-thread journal (recovery_journal_offthread): batches handed over with execute_retained have their
+// journal copies applied on the stall watcher thread, here slowed down so the copies are still pending when
+// the device is lost. The recovery waits for them (the fence) and gives every buffer back byte-exact, also
+// the one destroyed and the one rewritten in the lost batches. Inline (non-retained) batches mix in.
+void test_device_loss_journal_offthread() {
+    constexpr uint64_t kSize = 200u << 10;
+    std::vector<uint8_t> da(kSize), db(kSize), db2(kSize);
+    for (size_t i = 0; i < kSize; ++i) {
+        da[i] = static_cast<uint8_t>(i * 7 + 1);
+        db[i] = static_cast<uint8_t>(i * 13 + 3);
+        db2[i] = static_cast<uint8_t>(i * 5 + 11);
+    }
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    opts.recovery_journal_offthread = true;
+    opts.debug_journal_drain_delay_ms = 300;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    CHECK(ex != nullptr);
+    if (!ex) return;
+    auto run_retained = [&](const gpu::CommandEncoder& enc) {
+        return ex->execute_retained(std::make_shared<const std::vector<uint8_t>>(enc.data(), enc.data() + enc.size()));
+    };
+    gpu::CommandEncoder setup;
+    for (uint32_t id : {51u, 52u, 53u}) setup.create_buffer(id, GpuBufferUsage::CopyDst | GpuBufferUsage::CopySrc, kSize);
+    run(*ex, setup);  // inline
+    gpu::CommandEncoder wa;
+    wa.write_buffer(51, 0, da.data(), da.size());
+    wa.write_buffer(52, 0, db.data(), db.size());
+    wa.write_buffer(53, 0, da.data(), da.size());
+    run_retained(wa);
+    gpu::CommandEncoder wb;
+    wb.write_buffer(52, 4096, db2.data() + 4096, kSize - 4096);  // rewrites most of 52
+    wb.destroy_resource(53);
+    run_retained(wb);
+    ex->debug_force_device_lost("simulated TDR");
+    gpu::CommandEncoder fr;
+    fr.begin_frame();
+    fr.clear_color(0.f, 1.f, 0.f, 1.f);
+    fr.present();
+    CHECK(run_retained(fr) == 1);
+    const ExecutorStats& st = ex->stats();
+    CHECK(st.recoveries == 1 && !ex->faulted());
+    CHECK(st.recovery_contents_lost == 0);
+    std::vector<uint8_t> want52(db2);
+    std::copy(db.begin(), db.begin() + 4096, want52.begin());
+    std::vector<uint8_t> got;
+    std::string err;
+    CHECK(ex->read_buffer(51, 0, kSize, &got, &err) && got == da);
+    CHECK(ex->read_buffer(52, 0, kSize, &got, &err) && got == want52);
+    CHECK(!ex->read_buffer(53, 0, kSize, &got, &err));
+    CHECK(st.journal_bytes - st.journal_create_bytes == 2 * kSize);  // 53 pruned
+    if (ex->adapter().backend == "d3d12") {  // the watcher thread runs (D3D12 only): the copies went there
+        CHECK(st.journal_offthread_batches >= 2);
+        CHECK(st.journal_offthread_ops >= 4);
+        CHECK(st.journal_offthread_fences >= 1);  // the recovery waited for the slowed-down copies
+        CHECK(st.journal_offthread_drain_ns >= 300ull * 1000000ull);
+    }
+    const std::string js = ex->stats_json();
+    CHECK(js.find("\"journal_offthread_batches\": ") != std::string::npos);
+}
+
 // The ExecuteIndirect clamp pass (bridge::indirect_clamp_wgsl) on the GPU: garbage draw / dispatch records
 // are cut to the work limits (a TDR guard), sane ones pass unchanged.
 void test_indirect_clamp_work(NativeExecutor& ex) {
@@ -8430,6 +8494,7 @@ int main() {
     test_device_loss_pipeline_replay();
     test_device_loss_journal();
     test_device_loss_journal_cap();
+    test_device_loss_journal_offthread();
     test_async_pipelines_and_blob_cache();
     test_shader_workers("0");
     test_shader_workers("10000");

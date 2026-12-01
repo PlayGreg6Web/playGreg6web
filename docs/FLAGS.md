@@ -60,6 +60,7 @@ Parsed in `runtime/guest/boot_main.cpp` (`parse`) and `runtime/gpu/native_exec/p
 | `PG6_HOST_ALLOC_TAG_INTERVAL_KB=N` | 128 | byte-sampling gap of the tag scopes | #2663 | n/a |
 | `-DPLAYGTA6_MIMALLOC=ON\|OFF` (CMake) | ON | route the native harness's `operator new/delete` through mimalloc (2.5.5) | #2518, #2618 | n/a |
 | `--recovery-journal-cap-mb N` / `PG6_RECOVERY_JOURNAL_CAP_MB` | 0 = off | opt-in cap of the device-loss journal; dropped content comes back empty after a loss (owner decision pending) | host private > 12 GiB (journal ~1.1 GiB); #2679 | **no** (deliberately) |
+| `--recovery-journal-offthread` / `PG6_RECOVERY_JOURNAL_OFFTHREAD=1` | off | the device-loss journal's copies (~4.5% of the executor thread) run on the GPU stall watcher thread instead (no new thread; needs D3D12 and the stall watch); a recovery waits for pending copies first, so it replays the same journal. Report: `journal_offthread_*` in `native_executor` | executor ms/frame; #663 | no |
 | `--dawn-cache <dir\|off>` | `<data root>\dawn-cache`, else `%LOCALAPPDATA%\playgta6\dawn-cache` | persistent Dawn blob cache (compiled pipelines per title / Dawn build / adapter) | host private > 12 GiB (cold cache ~ +9 GiB burst); #2617 | n/a |
 | `--dawn-cache-max-mb N` | 2048 (0 = unbounded) | LRU cap of the title's cache directory | #663 | n/a |
 | `--pipeline-warm-list <file\|off>` | per title under the cache dir | warm list of pipelines to compile ahead of use | #2503, #2512 | n/a |

@@ -78,6 +78,7 @@
 #include "gpu/native_exec/replay_frames.h"
 #include "gpu/native_exec/rt_prelude_model.h"
 #include "gpu/native_exec/screenshot_model.h"
+#include "gpu/native_exec/journal_queue_model.h"
 #include "gpu/native_exec/shader_module_lru.h"
 #include "gpu/native_exec/shader_workers.h"
 #include "gpu/native_exec/show_target_model.h"
@@ -999,6 +1000,7 @@ struct NativeExecutor::Impl {
             stall_mon.reset();
         }
         if (!stall_thread.joinable()) stall_thread = std::thread([this] { stall_loop(); });
+        journal_host = true;
 #endif
     }
     // Before the device goes (recovery release, teardown): the watcher lets go of its D3D12 objects.
@@ -1020,7 +1022,16 @@ struct NativeExecutor::Impl {
         }
         stall_cv.notify_all();
         if (stall_thread.joinable()) stall_thread.join();
+        journal_host = false;
         stall_detach();
+#endif
+    }
+    // Wakes the watcher for queued journal work (journal_publish). The empty lock closes the gap between
+    // its predicate check and its wait, so the notify cannot be lost.
+    void stall_wake() {
+#ifdef _WIN32
+        { std::lock_guard<std::mutex> lock(stall_mu); }
+        stall_cv.notify_one();
 #endif
     }
     // On the executor thread, right after a tracked queue.Submit (Dawn has executed and signaled it).
@@ -1034,12 +1045,22 @@ struct NativeExecutor::Impl {
     void stall_loop() {
         playgta6::os::name_this_thread(L"pg6-gpu-stall");
         std::unique_lock<std::mutex> lock(stall_mu);
+        uint64_t next_step = 0;
         while (!stall_stop) {
-            stall_cv.wait_for(lock, std::chrono::milliseconds(250));
+            // Also the off-thread journal's drain (journal_queue_model.h): this thread is idle otherwise.
+            stall_cv.wait_for(lock, std::chrono::milliseconds(250), [&] { return stall_stop || journal_q.ready(); });
+            if (journal_q.ready()) {
+                lock.unlock();  // stall_signal must not wait for the copies
+                journal_drain();
+                lock.lock();
+            }
             if (stall_stop || !stall_fence) continue;
+            const uint64_t now = now_ns();
+            if (now < next_step) continue;  // journal wake-ups: the watch keeps its ~250 ms sample cadence
+            next_step = now + 200ull * 1000000ull;
             const uint64_t completed = stall_fence->GetCompletedValue();
             const uint64_t signaled = stall_signaled;
-            const GpuStallMonitor::Step st = stall_mon.step(signaled, completed, now_ns());
+            const GpuStallMonitor::Step st = stall_mon.step(signaled, completed, now);
             if (st.stalled_ns > gpu_stall_max_ns.load()) gpu_stall_max_ns.store(st.stalled_ns);
             if (!st.fired) continue;
             Microsoft::WRL::ComPtr<ID3D12Device5> d5;
@@ -3253,6 +3274,30 @@ struct NativeExecutor::Impl {
     bool journal_overflowed = false;  // creations alone outgrew the budget: a recovery is impossible
     uint64_t journal_budget = 0;
     uint64_t journal_cap = 0;  // options.recovery_journal_cap_mb in bytes (0 = none): the limit content is held to
+    // Off-thread journal (options.recovery_journal_offthread, journal_queue_model.h): a batch's journal
+    // operations are collected while it runs and posted at its end; the stall watcher thread applies them.
+    // What they read of the executor's own state is captured when the packet is seen.
+    struct JournalCtx {
+        uint64_t size = 0;   // the written buffer's size
+        uint64_t frame = 0;  // stats.present_packets
+    };
+    struct JournalOp {
+        Packet p;
+        JournalCtx c;
+        bool prune = false;
+    };
+    struct JournalItem {
+        std::shared_ptr<const std::vector<uint8_t>> keep;  // the batch the ops' payloads point into
+        std::vector<JournalOp> ops;
+    };
+    static constexpr size_t kJournalMaxQueued = 32;  // queued batches before the executor waits (their bytes are kept)
+    JournalQueue<JournalItem> journal_q;
+    JournalItem journal_local;                              // the running batch's operations
+    std::shared_ptr<const std::vector<uint8_t>> cur_batch;  // execute_retained's batch while it runs
+    bool journal_host = false;        // the stall watcher thread runs (it drains journal_q)
+    bool journal_async_used = false;  // something was posted: journal reads need the fence from now on
+    std::atomic<uint64_t> journal_drain_ns{0};
+    std::atomic<uint64_t> journal_bytes_pub{0};  // stats.journal_bytes as of the last applied batch
     bool fatal = false;
     bool drop_next_present = false;
     bool replaying = false;
@@ -3400,19 +3445,123 @@ struct NativeExecutor::Impl {
         return journal_fits(need);
     }
 
+    // On the executor thread, before the packet runs: what the journal needs of the executor's state, then
+    // the journal write itself, inline or (off-thread journal) queued for the running batch.
     void journal_record(const Packet& p) {
         if (!journaled_opcode(p.opcode) || journal_budget == 0 || p.payload_bytes < 4 || !p.payload) return;
+        uint32_t id;
+        std::memcpy(&id, p.payload, 4);
+        JournalCtx c;
+        c.frame = stats.present_packets;
+        if (p.opcode == static_cast<uint16_t>(GpuOpcode::WriteBuffer)) {
+            auto bit = buffers.find(id);
+            if (bit == buffers.end()) return;  // a write the executor ignores too
+            c.size = bit->second.size;
+        } else if (p.opcode == static_cast<uint16_t>(GpuOpcode::WriteTexture)) {
+            if (!textures.count(id)) return;
+        }
+        if (journal_async(p)) {
+            journal_local.ops.push_back({p, c, false});
+            return;
+        }
+        journal_fence();
+        journal_apply(p, c);
+        if (journal_async_used) journal_bytes_pub.store(stats.journal_bytes, std::memory_order_relaxed);
+    }
+
+    void journal_prune_packet(const Packet& p) {
+        if (journal_async(p)) {
+            journal_local.ops.push_back({p, JournalCtx{}, true});
+            return;
+        }
+        journal_fence();
+        journal_prune(read_payload<uint32_t>(p));
+        if (journal_async_used) journal_bytes_pub.store(stats.journal_bytes, std::memory_order_relaxed);
+    }
+
+    // Whether this packet's journal work goes to the watcher thread: the option is on, the watcher runs and
+    // the payload lies in the retained batch (a packet the executor made itself is journaled inline).
+    bool journal_async(const Packet& p) const {
+        if (!options.recovery_journal_offthread || !journal_host || !cur_batch) return false;
+        const uint8_t* b = cur_batch->data();
+        return p.payload >= b && p.payload + p.payload_bytes <= b + cur_batch->size();
+    }
+
+    // End of a batch: its operations go to the watcher thread (woken), the batch bytes with them.
+    void journal_publish() {
+        if (journal_local.ops.empty()) return;
+        journal_local.keep = cur_batch;
+        ++stats.journal_offthread_batches;
+        stats.journal_offthread_ops += journal_local.ops.size();
+        journal_async_used = true;
+        const size_t queued = journal_q.post(std::move(journal_local));
+        journal_local = JournalItem{};
+        stall_wake();
+        if (queued > kJournalMaxQueued) journal_fence();
+    }
+
+    // The fence: every journal operation seen so far is applied when it returns. Before anything on the
+    // executor thread reads the journal (a recovery, a bind group rebuilt from its packet, the stats).
+    void journal_fence() {
+        if (!journal_async_used) return;
+        journal_publish();
+        if (!journal_host) {  // the watcher has stopped (teardown): apply what is left here
+            journal_drain();
+            return;
+        }
+        if (const uint64_t ns = journal_q.wait_idle()) {
+            ++stats.journal_offthread_fences;
+            stats.journal_offthread_fence_ns += ns;
+        }
+    }
+
+    // On the watcher thread (or the executor thread after it stopped): applies everything queued, in order.
+    void journal_drain() {
+        std::vector<JournalItem> items;
+        if (!journal_q.take(items)) return;
+        const uint64_t t0 = now_ns();
+        if (options.debug_journal_drain_delay_ms)
+            std::this_thread::sleep_for(std::chrono::milliseconds(options.debug_journal_drain_delay_ms));
+        for (const JournalItem& it : items)
+            for (const JournalOp& op : it.ops) {
+                if (op.prune)
+                    journal_prune(read_payload<uint32_t>(op.p));
+                else
+                    journal_apply(op.p, op.c);
+            }
+        journal_bytes_pub.store(stats.journal_bytes, std::memory_order_relaxed);
+        items.clear();  // the batches are freed here, off the executor thread
+        journal_drain_ns.fetch_add(now_ns() - t0, std::memory_order_relaxed);
+        journal_q.finish();
+    }
+
+    // stats() / stats_json(): the journal counters with every queued copy applied.
+    void journal_stats_sync() {
+        if (!journal_async_used) return;
+        if (journal_host) {
+            if (const uint64_t ns = journal_q.wait_idle()) {
+                ++stats.journal_offthread_fences;
+                stats.journal_offthread_fence_ns += ns;
+            }
+        }
+        stats.journal_offthread_drain_ns = journal_drain_ns.load(std::memory_order_relaxed);
+    }
+
+    uint64_t journal_bytes_now() const {
+        return journal_async_used ? journal_bytes_pub.load(std::memory_order_relaxed) : stats.journal_bytes;
+    }
+
+    void journal_apply(const Packet& p, const JournalCtx& c) {
         const playgta6::os::HostAllocTagScope alloc_tag(playgta6::os::HostAllocTag::ExecJournal);
         uint32_t id;
         std::memcpy(&id, p.payload, 4);
         const bool buf_write = p.opcode == static_cast<uint16_t>(GpuOpcode::WriteBuffer);
         const bool tex_write = p.opcode == static_cast<uint16_t>(GpuOpcode::WriteTexture);
         if (buf_write || tex_write) {
-            if (buf_write ? !buffers.count(id) : !textures.count(id)) return;  // a write the executor ignores too
             JournalRes& r = journal_res[id];
             ++r.writes;
-            if (r.last_frame != stats.present_packets) {
-                r.last_frame = stats.present_packets;
+            if (r.last_frame != c.frame) {
+                r.last_frame = c.frame;
                 ++r.frames;
             }
             if (r.dropped) return;
@@ -3421,8 +3570,7 @@ struct NativeExecutor::Impl {
                 GpuWriteBufferPayload w{};
                 std::memcpy(&w, p.payload, sizeof(w));
                 const uint64_t len = std::min<uint64_t>(w.data_len, p.payload_bytes - sizeof(w));
-                auto bit = buffers.find(id);
-                if (len == 0 || bit == buffers.end() || uint64_t{w.dst_offset} + len > bit->second.size) return;
+                if (len == 0 || uint64_t{w.dst_offset} + len > c.size) return;
                 const uint8_t* src = p.payload + sizeof(w);
                 JournalBuffer& jb = journal_buffers[id];
                 // Growth first (budget), then the copy.
@@ -3915,6 +4063,7 @@ struct NativeExecutor::Impl {
 
     // The run cannot continue: a clear fault record (stats_json), poll() returns false.
     bool fail_fatal(const std::string& why) {
+        journal_fence();
         fatal = true;
         lost = true;
         ++stats.recovery_failures;
@@ -3968,6 +4117,7 @@ struct NativeExecutor::Impl {
     }
 
     bool recover() {
+        journal_fence();  // the replay below reads the journal: the copies still queued go in first
         const uint64_t t0 = now_ns();
         // The replay's builders and registries belong to the lost device; a title creation joined to one of its
         // compiles gets the failure now (its entry is rebuilt by the journal replay).
@@ -4916,7 +5066,7 @@ struct NativeExecutor::Impl {
             for (const BgTexInfo& t : kv.second->texs) note(t.meta.tex);
         s.dead_textures_pinned = dead.size();
         s.retired_pending = retired_tex.size() + retired_buf.size() + retired_bg.size();
-        s.journal_bytes = stats.journal_bytes;
+        s.journal_bytes = journal_bytes_now();
         s.pending_maps = pending_maps;
         // Dawn's own view of what the device holds (#663: the part of the process commit that lives and dies
         // with the device and no table of ours names).
@@ -4973,7 +5123,7 @@ struct NativeExecutor::Impl {
     void sample_memory(const char* tag = "") {
         playgta6::os::host_memory_compile_observe(compiles_in_flight());  // every frame: bursts are short
         if (!*tag && !mem_timeline.due((now_ns() - mem_t0_ns) / 1000000ull)) return;
-        playgta6::os::host_memory_set_journal_bytes(stats.journal_bytes);
+        playgta6::os::host_memory_set_journal_bytes(journal_bytes_now());
         note_host_owners();
         playgta6::os::host_memory_set_counter(playgta6::os::HostCounter::kShaderModules, shaders.size());
         playgta6::os::host_memory_set_counter(playgta6::os::HostCounter::kRenderPipelines, render_pipelines.size());
@@ -5160,7 +5310,7 @@ struct NativeExecutor::Impl {
             }
         }
         journal_record(p);
-        if (p.opcode == static_cast<uint16_t>(GpuOpcode::DestroyResource) && p.payload_bytes >= 4) journal_prune(read_payload<uint32_t>(p));
+        if (p.opcode == static_cast<uint16_t>(GpuOpcode::DestroyResource) && p.payload_bytes >= 4) journal_prune_packet(p);
         cur_opcode = kDeviceErrorDeferredOpcode;  // deferred pipelines built ahead of this packet
         pump_deferred();
         const uint64_t t0 = now_ns();
@@ -10387,6 +10537,7 @@ struct NativeExecutor::Impl {
     // live count is 3/4 of the budget. Groups bound in the last 2 frames, or without a journaled packet, stay.
     void enforce_bind_group_budget() {
         if (bind_group_budget == 0 || bind_groups.size() <= bind_group_budget || !pass_cmds.empty()) return;
+        journal_fence();  // journaled_bind_group reads the journal
         std::vector<std::pair<uint64_t, uint32_t>> cand;
         cand.reserve(bind_groups.size());
         for (const auto& [id, tr] : bg_track)
@@ -10438,6 +10589,7 @@ struct NativeExecutor::Impl {
     // An evicted group the stream binds again: rebuilt from its journaled packet. False: it cannot be.
     bool recreate_bind_group(uint32_t id) {
         if (!bg_evicted.erase(id)) return false;
+        journal_fence();
         const JournalEntry* e = journaled_bind_group(id);
         if (!e) return false;
         const std::vector<uint8_t> payload = e->payload;  // create_bind_group2 must not see the journal move
@@ -15514,6 +15666,7 @@ uint32_t NativeExecutor::execute(const uint8_t* data, size_t len) {
         s.reorder_feed();
         return ok;
     });
+    s.journal_publish();
     s.stats.packets += r.packets;
     s.stats.bytes += r.bytes;
     if (r.truncated) ++s.stats.truncated_batches;
@@ -15538,6 +15691,14 @@ uint32_t NativeExecutor::execute(const uint8_t* data, size_t len) {
     g_time_split.textures_ns.fetch_add(s.stats.opcode_ns[kTextureOp] - texture_ns0, std::memory_order_relaxed);
     g_time_split.events_ns.fetch_add(t3 - t2, std::memory_order_relaxed);
     return static_cast<uint32_t>(s.stats.present_packets - presents_before);
+}
+
+uint32_t NativeExecutor::execute_retained(std::shared_ptr<const std::vector<uint8_t>> batch) {
+    if (!batch) return 0;
+    impl_->cur_batch = std::move(batch);
+    const uint32_t presents = execute(impl_->cur_batch->data(), impl_->cur_batch->size());
+    impl_->cur_batch.reset();
+    return presents;
 }
 
 bool NativeExecutor::poll() {
@@ -15702,12 +15863,14 @@ void NativeExecutor::Impl::snapshot_blob_stats() {
 }
 
 const ExecutorStats& NativeExecutor::stats() const {
+    impl_->journal_stats_sync();
     impl_->snapshot_blob_stats();
     return impl_->stats;
 }
 const AdapterDescription& NativeExecutor::adapter() const { return impl_->adapter; }
 
 std::string NativeExecutor::stats_json() const {
+    impl_->journal_stats_sync();
     impl_->snapshot_blob_stats();
     const ExecutorStats& st = impl_->stats;
     std::string j = "{";
@@ -15745,6 +15908,11 @@ std::string NativeExecutor::stats_json() const {
     num("journal_budget", st.journal_budget);
     num("journal_evicted_resources", st.journal_evicted_resources);
     num("journal_evicted_bytes", st.journal_evicted_bytes);
+    num("journal_offthread_batches", st.journal_offthread_batches);
+    num("journal_offthread_ops", st.journal_offthread_ops);
+    num("journal_offthread_drain_ns", st.journal_offthread_drain_ns);
+    num("journal_offthread_fences", st.journal_offthread_fences);
+    num("journal_offthread_fence_ns", st.journal_offthread_fence_ns);
     num("recovery_contents_lost", st.recovery_contents_lost);
     num("submits_tracked", st.submits_tracked);
     num("submit_gpu_max_ms", st.submit_gpu_max_ns / 1000000ull);

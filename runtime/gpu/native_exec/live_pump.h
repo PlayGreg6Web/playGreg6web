@@ -14,7 +14,9 @@
 // deadlocks behind a dead consumer.
 //
 // Executor requirements: uint32_t execute(const uint8_t*, size_t); bool poll() (false = window
-// closed); void wait_idle(). Optional: bool window_focused() const, forwarded to on_focus on change.
+// closed); void wait_idle(). Optional: bool window_focused() const, forwarded to on_focus on change;
+// uint32_t execute_retained(std::shared_ptr<const std::vector<uint8_t>>), used instead of execute when
+// present (the executor may keep the batch bytes after it returns).
 #pragma once
 
 #include "os/host_memory.h"
@@ -69,6 +71,11 @@ template <class E, class = void>
 struct HasFocus : std::false_type {};
 template <class E>
 struct HasFocus<E, std::void_t<decltype(std::declval<const E&>().window_focused())>> : std::true_type {};
+template <class E, class = void>
+struct HasRetained : std::false_type {};
+template <class E>
+struct HasRetained<E, std::void_t<decltype(std::declval<E&>().execute_retained(
+                          std::declval<std::shared_ptr<const std::vector<uint8_t>>>()))>> : std::true_type {};
 }  // namespace live_pump_detail
 
 template <class Executor>
@@ -291,7 +298,13 @@ private:
             }
             if (!batch.empty()) {
                 const auto t0 = std::chrono::steady_clock::now();
-                const uint32_t presents = exec->execute(batch.data(), batch.size());
+                uint32_t presents;
+                if constexpr (live_pump_detail::HasRetained<Executor>::value) {
+                    // The executor may keep the bytes past execute (its off-thread journal): hand them over.
+                    presents = exec->execute_retained(std::make_shared<const std::vector<uint8_t>>(std::move(batch)));
+                } else {
+                    presents = exec->execute(batch.data(), batch.size());
+                }
                 const auto ns = static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
                 {

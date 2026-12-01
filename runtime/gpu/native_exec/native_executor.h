@@ -216,6 +216,15 @@ struct ExecutorOptions {
     // re-creates the evicted resources empty (recovery_contents_lost), so it is less faithful: not in
     // --browser-profile, an owner decision (docs/NATIVE_PERF_NOTES.md section 10).
     uint64_t recovery_journal_cap_mb = 0;
+    // Opt-in (--recovery-journal-offthread / PG6_RECOVERY_JOURNAL_OFFTHREAD=1): the journal copies of a batch
+    // run on the GPU stall watcher thread (journal_queue_model.h; no new thread) instead of the executor
+    // thread. Only for batches handed over with execute_retained (the live pump), whose bytes the journal
+    // keeps until it has copied them, and only while the watcher runs (D3D12, stall watch on); otherwise
+    // the journal is written inline as before. A recovery (and anything else that reads the journal) waits
+    // for the pending copies first, so what it replays is the same.
+    bool recovery_journal_offthread = false;
+    // Tests: the off-thread journal sleeps this long before applying each batch (makes the fence observable).
+    uint32_t debug_journal_drain_delay_ms = 0;
     // A recovery queues the journal's pipelines by recent use (recovery_replay_model.h): the ones drawn /
     // dispatched within the last `recovery_hot_frames` presents first, and waits up to
     // `recovery_hot_wait_ms` for those to finish compiling before the next frame, so the frames after a
@@ -337,6 +346,11 @@ struct ExecutorStats {
     uint64_t journal_bytes_peak = 0;          // largest live journal size (the capped one with a cap)
     uint64_t journal_dropped_bytes = 0;       // content bytes not journaled for the budget / cap: evicted + refused writes
     uint64_t journal_cap_bytes = 0;           // recovery_journal_cap_mb in bytes (0 = no cap)
+    uint64_t journal_offthread_batches = 0;   // batches whose journal copies ran on the watcher thread
+    uint64_t journal_offthread_ops = 0;       // ... their journal operations (writes, creations, prunes)
+    uint64_t journal_offthread_drain_ns = 0;  // watcher-thread time spent applying them
+    uint64_t journal_offthread_fences = 0;    // executor-thread waits for pending copies (recovery, bind group rebuild, stats)
+    uint64_t journal_offthread_fence_ns = 0;  // ... their total wait
     uint64_t recoveries_with_cap = 0;         // recoveries that ran with a cap in force
     uint64_t recovery_contents_lost = 0;      // live resources a recovery re-created without their uploaded content
     // Device loss diagnostics: Dawn's lost reason / message (also in the fault record), and the submits the
@@ -825,6 +839,9 @@ public:
     // Executes one batch of complete packets (as handed to os::wgpu_submit). Returns the number of
     // Present packets in it (the worker's `presents`).
     uint32_t execute(const uint8_t* data, size_t len);
+    // The same, for a batch whose bytes the executor may keep after it returns (the off-thread journal,
+    // ExecutorOptions::recovery_journal_offthread). The live pump uses it when the executor has it.
+    uint32_t execute_retained(std::shared_ptr<const std::vector<uint8_t>> batch);
 
     // Loads a .wgsl.pack (WGPK v1) for hash-only CreateShaderModule payloads, like the replay page's
     // `processor.loadWgslPack`. Only the entry table is read now; WGSL is read on demand.

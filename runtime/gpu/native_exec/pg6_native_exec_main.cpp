@@ -129,6 +129,8 @@ int main(int argc, char** argv) {
             opts.submit_max_indirect = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
         } else if (a == "--dawn-trim" && (v = next())) {
             opts.dawn_trim = std::string(v) != "off";
+        } else if (a == "--recovery-journal-offthread") {
+            opts.recovery_journal_offthread = true;
         } else if (a == "--recovery-journal-cap-mb" && (v = next())) {
             opts.recovery_journal_cap_mb = std::strtoull(v, nullptr, 10);
         } else if (a == "--breadcrumbs") {
