@@ -6291,6 +6291,94 @@ void test_storage_buffer_two_writers(NativeExecutor& ex) {
     CHECK(s.storage_alias_unfixable == before.storage_alias_unfixable);
 }
 
+// The alias copy / merge kernels move buffer ranges 16 bytes per lane when the range is a multiple of 16 bytes
+// (wide) and one word per lane otherwise: both give the bytes of a plain CPU model, across several workgroups.
+// Read-only + writable binding of one buffer (the reader sees the copy taken before the dispatch: in-place
+// out[i] = 3 * in[i] + in[n - 1 - i], twice), and two writable bindings of one buffer (the second runs on a
+// scratch pair and only its changed words are merged back).
+void test_storage_alias_kernels_bytes(NativeExecutor& ex, uint32_t words, uint32_t id_base) {
+    const ExecutorStats before = ex.stats();
+    const uint32_t buf = id_base, sh_rw = id_base + 1, sh_ww = id_base + 2, bgl_a = id_base + 3, pl_a = id_base + 4,
+                   pipe_rw = id_base + 5, bg_a = id_base + 6, bgl_b = id_base + 7, pl_b = id_base + 8,
+                   pipe_ww = id_base + 9, bg_b = id_base + 10;
+    const uint32_t groups = (words + 63) / 64;
+    std::vector<uint32_t> init(words);
+    for (uint32_t i = 0; i < words; ++i) init[i] = i * 2654435761u + 12345u;
+    gpu::CommandEncoder setup;
+    setup.create_buffer(buf, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, uint64_t{words} * 4);
+    setup.write_buffer(buf, 0, init.data(), uint64_t{words} * 4);
+    setup.create_shader_module(sh_rw, GpuShaderStage::Compute,
+                               "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n"
+                               "@group(0) @binding(1) var<storage, read> inp: array<u32>;\n"
+                               "@compute @workgroup_size(64) fn cs_main(@builtin(global_invocation_id) g: vec3<u32>) {\n"
+                               "  let n = arrayLength(&inp);\n  let i = g.x;\n"
+                               "  if (i < n) { out[i] = inp[i] * 3u + inp[n - 1u - i]; }\n}\n");
+    setup.create_shader_module(sh_ww, GpuShaderStage::Compute,
+                               "@group(0) @binding(0) var<storage, read_write> a: array<u32>;\n"
+                               "@group(0) @binding(1) var<storage, read_write> b: array<u32>;\n"
+                               "@compute @workgroup_size(64) fn cs_main(@builtin(global_invocation_id) g: vec3<u32>) {\n"
+                               "  let n = arrayLength(&a);\n  let i = g.x;\n"
+                               "  if (i < n / 2u) { a[i] = a[i] + 10u; } else if (i < n) { b[i] = b[i] + 20u; }\n}\n");
+    create_layouts(setup, bgl_a, pl_a,
+                   {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1),
+                    layout_entry(1, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 2)});
+    create_layouts(setup, bgl_b, pl_b,
+                   {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1),
+                    layout_entry(1, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = pipe_rw;
+    cp.cs_module_id = sh_rw;
+    cp.pipeline_layout_id = pl_a;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    cp.id = pipe_ww;
+    cp.cs_module_id = sh_ww;
+    cp.pipeline_layout_id = pl_b;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    create_bind_group(setup, bg_a, bgl_a,
+                      {bg_entry(0, GpuBindResourceType::Buffer, buf), bg_entry(1, GpuBindResourceType::Buffer, buf)});
+    create_bind_group(setup, bg_b, bgl_b,
+                      {bg_entry(0, GpuBindResourceType::Buffer, buf), bg_entry(1, GpuBindResourceType::Buffer, buf)});
+    run(ex, setup);
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    frame.set_compute_pipeline(pipe_rw);
+    set_bind_group2(frame, 0, bg_a);
+    frame.dispatch_compute(groups, 1, 1);
+    frame.dispatch_compute(groups, 1, 1);
+    frame.set_compute_pipeline(pipe_ww);
+    set_bind_group2(frame, 0, bg_b);
+    frame.dispatch_compute(groups, 1, 1);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    ex.poll();
+
+    std::vector<uint32_t> want = init;
+    for (int pass = 0; pass < 2; ++pass) {
+        const std::vector<uint32_t> cur = want;
+        for (uint32_t i = 0; i < words; ++i) want[i] = cur[i] * 3u + cur[words - 1u - i];
+    }
+    for (uint32_t i = 0; i < words; ++i) want[i] += i < words / 2 ? 10u : 20u;
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex.read_buffer(buf, 0, uint64_t{words} * 4, &out, &err));
+    CHECK(out.size() == uint64_t{words} * 4 && std::memcmp(out.data(), want.data(), out.size()) == 0);
+    const ExecutorStats& s = ex.stats();
+    CHECK(s.device_errors == before.device_errors);
+    CHECK(s.storage_alias_unfixable == before.storage_alias_unfixable);
+    CHECK(s.storage_alias_twin_writers == before.storage_alias_twin_writers + 1);
+    // the byte histogram saw the two copies (full overlap) and the twin's copy + merge
+    CHECK(s.alias_kernels[ExecutorStats::kAkCopyFull].dispatches + s.usage_buffer_snapshots ==
+          before.alias_kernels[ExecutorStats::kAkCopyFull].dispatches + before.usage_buffer_snapshots + 2);
+    CHECK(s.alias_kernels[ExecutorStats::kAkMerge].dispatches == before.alias_kernels[ExecutorStats::kAkMerge].dispatches + 1);
+    CHECK(s.alias_kernels[ExecutorStats::kAkMerge].bytes == before.alias_kernels[ExecutorStats::kAkMerge].bytes + uint64_t{words} * 4);
+    // wide kernels run exactly when the range is a multiple of 16 bytes (unless PG6_NO_ALIAS_WIDE is set)
+    if (!std::getenv("PG6_NO_ALIAS_WIDE"))
+        CHECK((s.storage_alias_wide_dispatches - before.storage_alias_wide_dispatches > 0) == (words % 4 == 0));
+}
+
 // A texture bound as a writable storage texture and as a sampled texture in one dispatch (Dawn: usage conflict
 // in the dispatch): the sampled side reads a twin copy, so dst = src + 7 per dispatch and no device error.
 void test_storage_texture_aliasing(NativeExecutor& ex) {
@@ -7617,6 +7705,9 @@ int main() {
     test_storage_buffer_aliasing(*ex, false);
     test_storage_buffer_aliasing(*ex, true);
     test_storage_buffer_two_writers(*ex);
+    test_storage_alias_kernels_bytes(*ex, 4096, 40100);   // wide, one workgroup of the wide kernel
+    test_storage_alias_kernels_bytes(*ex, 16388, 40120);  // wide, 5 workgroups, partial last
+    test_storage_alias_kernels_bytes(*ex, 4097, 40140);   // not a multiple of 16 bytes: one word per lane
     test_storage_texture_aliasing(*ex);
     test_wide_mrt_pipeline(*ex);
     test_screenshot();

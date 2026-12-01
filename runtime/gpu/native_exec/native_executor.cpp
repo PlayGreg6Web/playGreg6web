@@ -12478,8 +12478,12 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
     // The compute kernels that copy / merge buffer ranges inside the pass (no pass split).
     struct AliasKernels {
         wgpu::ComputePipeline copy1, copy2, merge;
+        wgpu::ComputePipeline copy1w, copy2w, mergew;  // 16-byte wide variants (range a multiple of 16 bytes at a 16-aligned offset)
         bool ready = false;
     } ak;
+    // PG6_NO_ALIAS_WIDE=1: only the one-word-per-thread kernels (A/B switch)
+    bool alias_wide_on = std::getenv("PG6_NO_ALIAS_WIDE") == nullptr;
+    static constexpr uint64_t kAliasWideWords = 4096;  // words one workgroup of a wide kernel moves: 256 threads x 4 vec4
     std::unordered_map<std::string, wgpu::BindGroup> alias_kernel_groups;
 
     void ensure_alias_kernels() {
@@ -12515,15 +12519,45 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                          sig +
                          "  if (i < arrayLength(&dst) && i < arrayLength(&cur) && i < arrayLength(&base)) {\n"
                          "    let c = cur[i]; if (c != base[i]) { dst[i] = c; } }\n}\n");
+        // Wide variants: 256 threads, each moving 4 vec4<u32> (16 KiB per workgroup), coalesced per vec4 slot.
+        const std::string whead =
+            "fn gi(w: vec3<u32>, n: vec3<u32>, l: u32) -> u32 { return (w.y * n.x + w.x) * 1024u + l; }\n";
+        const std::string wsig =
+            "@compute @workgroup_size(256) fn main(@builtin(workgroup_id) w: vec3<u32>, "
+            "@builtin(num_workgroups) n: vec3<u32>, @builtin(local_invocation_index) l: u32) {\n"
+            "  let b = gi(w, n, l);\n  for (var k = 0u; k < 4u; k++) {\n    let i = b + k * 256u;\n";
+        ak.copy1w = build(whead +
+                          "@group(0) @binding(0) var<storage, read> src: array<vec4<u32>>;\n"
+                          "@group(0) @binding(1) var<storage, read_write> d0: array<vec4<u32>>;\n" +
+                          wsig + "    if (i < arrayLength(&src) && i < arrayLength(&d0)) { d0[i] = src[i]; }\n  }\n}\n");
+        ak.copy2w = build(whead +
+                          "@group(0) @binding(0) var<storage, read> src: array<vec4<u32>>;\n"
+                          "@group(0) @binding(1) var<storage, read_write> d0: array<vec4<u32>>;\n"
+                          "@group(0) @binding(2) var<storage, read_write> d1: array<vec4<u32>>;\n" +
+                          wsig +
+                          "    if (i < arrayLength(&src) && i < arrayLength(&d0) && i < arrayLength(&d1)) {\n"
+                          "      let v = src[i]; d0[i] = v; d1[i] = v; }\n  }\n}\n");
+        ak.mergew = build(whead +
+                          "@group(0) @binding(0) var<storage, read_write> dst: array<vec4<u32>>;\n"
+                          "@group(0) @binding(1) var<storage, read> cur: array<vec4<u32>>;\n"
+                          "@group(0) @binding(2) var<storage, read> base: array<vec4<u32>>;\n" +
+                          wsig +
+                          "    if (i < arrayLength(&dst) && i < arrayLength(&cur) && i < arrayLength(&base)) {\n"
+                          "      let c = cur[i]; let o = base[i];\n"
+                          "      if (c.x != o.x) { dst[i].x = c.x; }\n      if (c.y != o.y) { dst[i].y = c.y; }\n"
+                          "      if (c.z != o.z) { dst[i].z = c.z; }\n      if (c.w != o.w) { dst[i].w = c.w; } }\n  }\n}\n");
         ak.ready = true;
     }
+
+    bool alias_wide_ok(uint64_t offset, uint64_t words) const { return alias_wide_on && words % 4 == 0 && offset % 16 == 0; }
 
     struct KBuf {
         wgpu::Buffer buf;
         uint64_t offset, size;
     };
     // Runs a kernel on `words` words with the given buffers (binding i = bufs[i]) as bindings 0..n-1.
-    void alias_run_kernel(Encoder& e, const wgpu::ComputePipeline& pl, const std::vector<KBuf>& bufs, uint64_t words) {
+    void alias_run_kernel(Encoder& e, const wgpu::ComputePipeline& pl, const std::vector<KBuf>& bufs, uint64_t words,
+                          uint64_t words_per_group = 64) {
         std::string key(1, static_cast<char>(bufs.size()));
         const void* plp = pl.Get();
         key.append(reinterpret_cast<const char*>(&plp), sizeof plp);
@@ -12555,12 +12589,26 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             e.seg_switch(d3d12_guest::gpu_helper_key(d3d12_guest::GpuHelper::AliasKernel), d3d12_guest::GpuPassKind::Compute);
         e.set_compute_pipeline(pl);
         e.set_compute_bind_group(0, it->second, 0, nullptr);
-        const uint64_t groups = (words + 63) / 64;
+        const uint64_t groups = (words + words_per_group - 1) / words_per_group;
         const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(groups, max_workgroups_per_dim));
         const uint32_t gy = static_cast<uint32_t>((groups + gx - 1) / gx);
         e.cpass.DispatchWorkgroups(gx, std::max<uint32_t>(gy, 1), 1);
         if (e.seg_open && e.seg_hash != seg_prev) e.seg_switch(seg_prev, d3d12_guest::GpuPassKind::Compute);
         ++stats.storage_alias_copy_dispatches;
+        if (words_per_group != 64) ++stats.storage_alias_wide_dispatches;
+    }
+
+    // storage_alias_kernels: one alias kernel of `kind` that moves `bytes`.
+    void note_alias_kernel(ExecutorStats::AliasKernelKind kind, uint64_t bytes, uint64_t overlap_bytes = 0,
+                           bool writer_never_written = false) {
+        ExecutorStats::AliasKernelStat& k = stats.alias_kernels[kind];
+        ++k.dispatches;
+        k.bytes += bytes;
+        k.overlap_bytes += overlap_bytes;
+        k.writer_never_written += writer_never_written;
+        size_t b = 0;
+        for (uint64_t lim = 1024; b + 1 < ExecutorStats::kAkBuckets && bytes > lim; lim <<= 2) ++b;
+        ++k.by_size[b];
     }
 
     struct AliasSwap {
@@ -12656,8 +12704,12 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             alias_merges.clear();
             return;
         }
-        for (const AliasMerge& m : alias_merges)
-            alias_run_kernel(e, ak.merge, {{m.dst, m.offset, m.size}, {m.cur, 0, m.size}, {m.base, 0, m.size}}, m.size / 4);
+        for (const AliasMerge& m : alias_merges) {
+            const bool wide = alias_wide_ok(m.offset, m.size / 4);
+            alias_run_kernel(e, wide ? ak.mergew : ak.merge, {{m.dst, m.offset, m.size}, {m.cur, 0, m.size}, {m.base, 0, m.size}},
+                             m.size / 4, wide ? kAliasWideWords : 64);
+            note_alias_kernel(ExecutorStats::kAkMerge, m.size);
+        }
         alias_merges.clear();
         e.alias_replaced = 0;
         alias_restore_state(e, {});
@@ -12829,7 +12881,31 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             const AliasBinding& ab = bs[c];
             const BgBufInfo& b = refs[c].info->bufs[refs[c].buf];
             wgpu::Buffer scratch = alias_scratch_buffer((ab.size + 3) / 4 * 4);
-            alias_run_kernel(e, ak.copy1, {{b.buffer, ab.offset, words * 4}, {scratch, 0, words * 4}}, words);
+            const bool wide = alias_wide_ok(ab.offset, words);
+            alias_run_kernel(e, wide ? ak.copy1w : ak.copy1, {{b.buffer, ab.offset, words * 4}, {scratch, 0, words * 4}},
+                             words, wide ? kAliasWideWords : 64);
+            {
+                // writable bindings of the buffer overlapping the copied range: their union inside it, and whether the
+                // pipeline writes any of them
+                const ShaderBindingAccess* acc = active_access(e);
+                std::vector<std::pair<uint64_t, uint64_t>> iv;
+                bool never_written = acc != nullptr, covered = false;
+                for (size_t j = 0; j < bs.size(); ++j) {
+                    if (!bs[j].writable || bs[j].buffer != ab.buffer || !ranges_overlap(ab, bs[j])) continue;
+                    iv.emplace_back(std::max(ab.offset, bs[j].offset), std::min(ab.offset + ab.size, bs[j].offset + bs[j].size));
+                    if (!acc || acc->of(bs[j].group, bs[j].binding) == BindingAccess::Written) never_written = false;
+                }
+                std::sort(iv.begin(), iv.end());
+                uint64_t overlap = 0, hi = 0;
+                for (const auto& r : iv) {
+                    const uint64_t lo = std::max(r.first, hi);
+                    if (r.second > lo) overlap += r.second - lo;
+                    hi = std::max(hi, r.second);
+                }
+                covered = overlap == ab.size;
+                note_alias_kernel(covered ? ExecutorStats::kAkCopyFull : ExecutorStats::kAkCopyPartial, words * 4, overlap,
+                                  never_written);
+            }
             AliasSwap sw{};
             sw.group = ab.group;
             sw.entry = b.entry;
@@ -12847,8 +12923,18 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             const BgBufInfo& b = refs[c].info->bufs[refs[c].buf];
             wgpu::Buffer cur = alias_scratch_buffer((ab.size + 3) / 4 * 4);
             wgpu::Buffer base = alias_scratch_buffer((ab.size + 3) / 4 * 4);
-            alias_run_kernel(e, ak.copy2, {{b.buffer, ab.offset, words * 4}, {cur, 0, words * 4}, {base, 0, words * 4}},
-                             words);
+            const bool wide = alias_wide_ok(ab.offset, words);
+            alias_run_kernel(e, wide ? ak.copy2w : ak.copy2,
+                             {{b.buffer, ab.offset, words * 4}, {cur, 0, words * 4}, {base, 0, words * 4}}, words,
+                             wide ? kAliasWideWords : 64);
+            {
+                bool small_writer = false;  // forced by a much bigger read-only binding (prefer_writer_twin)
+                for (size_t j = 0; j < bs.size(); ++j)
+                    small_writer = small_writer || (!bs[j].writable && bs[j].buffer == ab.buffer && ranges_overlap(ab, bs[j]) &&
+                                                    prefer_writer_twin(bs[j].size, ab.size));
+                note_alias_kernel(small_writer ? ExecutorStats::kAkTwinSmallWriter : ExecutorStats::kAkTwinWriterOverlap,
+                                  words * 4);
+            }
             AliasSwap sw{};
             sw.group = ab.group;
             sw.entry = b.entry;
@@ -15267,6 +15353,21 @@ std::string NativeExecutor::stats_json() const {
     num("storage_alias_unfixable_buf_range", st.storage_alias_unfixable_buf_range);
     num("storage_alias_twin_writers", st.storage_alias_twin_writers);
     num("storage_alias_copy_dispatches", st.storage_alias_copy_dispatches);
+    num("storage_alias_wide_dispatches", st.storage_alias_wide_dispatches);
+    {
+        static const char* const kAkNames[ExecutorStats::kAkKinds] = {"copy_full", "copy_partial", "twin_small_writer",
+                                                                      "twin_writer_overlap", "merge"};
+        j += "\"storage_alias_kernels\": {\"size_buckets_le\": [1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864, 0]";
+        for (size_t k = 0; k < ExecutorStats::kAkKinds; ++k) {
+            const ExecutorStats::AliasKernelStat& ks = st.alias_kernels[k];
+            j += std::string(", \"") + kAkNames[k] + "\": {\"dispatches\": " + std::to_string(ks.dispatches) +
+                 ", \"bytes\": " + std::to_string(ks.bytes) + ", \"overlap_bytes\": " + std::to_string(ks.overlap_bytes) +
+                 ", \"writer_never_written\": " + std::to_string(ks.writer_never_written) + ", \"by_size\": [";
+            for (size_t i = 0; i < ks.by_size.size(); ++i) j += (i ? ", " : "") + std::to_string(ks.by_size[i]);
+            j += "]}";
+        }
+        j += "}, ";
+    }
     num("storage_tex_alias_copies", st.storage_tex_alias_copies);
     num("storage_tex_alias_restarts", st.storage_tex_alias_restarts);
     num("bind_group_unfilterable_dummies", st.bind_group_unfilterable_dummies);

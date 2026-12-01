@@ -595,6 +595,22 @@ struct ExecutorStats {
     uint64_t storage_alias_unfixable_buf_range = 0;    // buffer copy impossible: zero words / range past the buffer end
     uint64_t storage_alias_twin_writers = 0;  // later writable buffer bindings run on a scratch copy whose changed words are merged back
     uint64_t storage_alias_copy_dispatches = 0;  // copies / merges done by a compute kernel inside the pass (no split)
+    uint64_t storage_alias_wide_dispatches = 0;  // ... of them by the 16-byte-per-lane kernels
+    // The same kernels by why they run and how many payload bytes each moves (boot report: storage_alias_kernels).
+    // copy_full / copy_partial: a read-only binding copied to a scratch because a writable binding of the buffer covers all /
+    // part of its range (direction: guest buffer -> scratch); twin_small_writer / twin_writer_overlap: the writer runs on a
+    // scratch pair (copy to cur + base) because it is small against a big reader / overlaps an earlier writer; merge:
+    // changed words of a twin scratch back into the buffer (scratch -> guest buffer).
+    enum AliasKernelKind : uint8_t { kAkCopyFull, kAkCopyPartial, kAkTwinSmallWriter, kAkTwinWriterOverlap, kAkMerge, kAkKinds };
+    static constexpr size_t kAkBuckets = 10;  // payload <= 1 KiB, 4 KiB, 16 KiB, 64 KiB, 256 KiB, 1 MiB, 4 MiB, 16 MiB, 64 MiB, more
+    struct AliasKernelStat {
+        uint64_t dispatches = 0;
+        uint64_t bytes = 0;                // payload moved (one direction)
+        uint64_t overlap_bytes = 0;        // copies: bytes of the range inside a writable binding (what a dirty-range copy would need)
+        uint64_t writer_never_written = 0;  // copies: every overlapping writer is declared writable but the pipeline never writes it
+        std::array<uint64_t, kAkBuckets> by_size{};
+    };
+    std::array<AliasKernelStat, kAkKinds> alias_kernels{};
     uint64_t storage_tex_alias_copies = 0;  // texture bindings overlapping a storage-texture write, bound through a twin texture
     uint64_t storage_tex_alias_restarts = 0;  // compute passes split to take texture twins
     uint64_t bind_group_depth_layout_dummies = 0;  // depth view vs float/sint/uint layout entry (or the reverse): dummy bound
