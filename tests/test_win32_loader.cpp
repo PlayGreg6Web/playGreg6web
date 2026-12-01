@@ -420,6 +420,8 @@ void test_heap_stress() {
         bool private_heap, moved, null_ptr, null_ptr_again, recheck_clean;
         uint64_t addr, old_addr, size, old_size, heap_size, heap_size_again, bad_off, bad_bytes, lazy_faults;
         uint8_t want, got;
+        char runs[160];  // first bad runs as +off:len=value (which bytes, and what they hold)
+        uint64_t deferred;  // bytes of the block the lazy-commit table still lists as never touched
     };
     std::mutex mismatch_mutex;
     std::vector<Mismatch> mismatches;
@@ -428,12 +430,27 @@ void test_heap_stress() {
         m.null_ptr = check_len != 0 && p == nullptr;
         m.bad_off = ~uint64_t{0};
         m.bad_bytes = 0;
-        for (uint64_t i = 0; p != nullptr && i < check_len; ++i) {
-            if (p[i] != m.want) {
-                if (m.bad_bytes++ == 0) {
-                    m.bad_off = i;
-                    m.got = p[i];
-                }
+        m.runs[0] = 0;
+        size_t runs_len = 0;
+        for (uint64_t i = 0; p != nullptr && i < check_len;) {
+            if (p[i] == m.want) {
+                ++i;
+                continue;
+            }
+            const uint64_t run_lo = i;
+            const uint8_t value = p[i];
+            while (i < check_len && p[i] == value) {
+                ++i;
+            }
+            if (m.bad_bytes == 0) {
+                m.bad_off = run_lo;
+                m.got = value;
+            }
+            m.bad_bytes += i - run_lo;
+            if (runs_len + 24 < sizeof(m.runs)) {
+                runs_len += static_cast<size_t>(std::snprintf(m.runs + runs_len, sizeof(m.runs) - runs_len, " +%llx:%llx=%02x",
+                                                              static_cast<unsigned long long>(run_lo),
+                                                              static_cast<unsigned long long>(i - run_lo), value));
             }
         }
         std::this_thread::yield();
@@ -442,6 +459,7 @@ void test_heap_stress() {
         m.null_ptr_again = check_len != 0 && p2 == nullptr;
         m.recheck_clean = p2 != nullptr && all_equal(m.addr, check_len, m.want);
         m.lazy_faults = lazy_commit_faults();
+        m.deferred = check_len != 0 ? get_vmem_arena()->lazy_deferred_bytes_in_range(m.addr, check_len) : 0;
         std::lock_guard<std::mutex> lock(mismatch_mutex);
         if (mismatches.size() < 4) {
             mismatches.push_back(m);
@@ -566,12 +584,13 @@ void test_heap_stress() {
                             static_cast<unsigned long long>(m.old_addr), static_cast<unsigned long long>(m.old_size));
             }
             std::printf(" | host_ptr %s/%s, %llu bad bytes, first at +0x%llx (page off 0x%llx) want 0x%02x got 0x%02x,"
-                        " re-read %s, lazy faults %llu\n",
+                        " re-read %s, lazy faults %llu, lazy-deferred %llu, runs%s\n",
                         m.null_ptr ? "NULL" : "ok", m.null_ptr_again ? "NULL" : "ok",
                         static_cast<unsigned long long>(m.bad_bytes), static_cast<unsigned long long>(m.bad_off),
                         static_cast<unsigned long long>((m.addr + m.bad_off) & 0xFFF), m.want, m.got,
                         m.recheck_clean ? "clean (transient)" : "still bad",
-                        static_cast<unsigned long long>(m.lazy_faults));
+                        static_cast<unsigned long long>(m.lazy_faults),
+                        static_cast<unsigned long long>(m.deferred), m.runs);
         }
     }
     CHECK(errors.load() == 0);
