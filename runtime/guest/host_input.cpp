@@ -13,6 +13,7 @@
 
 #include "os/game_input.h"
 #include "os/raw_mouse.h"
+#include "os/xbox_scarlett.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -917,6 +918,9 @@ void HostInputSource::run() {
         }
         if (!has_published || !input_state_payload_equal(values, last_published)) {
             playgta6::os::GameInputReader::write_seqlock(*state_, values);
+            if (playgta6::os::scarlett::get_game_input_state() == state_) {
+                playgta6::os::scarlett::sample_game_input_presses();
+            }
             last_published = values;
             has_published = true;
             writes_.fetch_add(1, std::memory_order_relaxed);
@@ -931,6 +935,9 @@ void HostInputSource::run() {
     const InputState zero{};
     if (!has_published || !input_state_payload_equal(zero, last_published)) {
         playgta6::os::GameInputReader::write_seqlock(*state_, zero);
+        if (playgta6::os::scarlett::get_game_input_state() == state_) {
+            playgta6::os::scarlett::sample_game_input_presses();
+        }
         writes_.fetch_add(1, std::memory_order_relaxed);
     }
 #endif

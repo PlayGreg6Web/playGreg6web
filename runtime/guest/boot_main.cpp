@@ -3271,6 +3271,7 @@ int main(int argc, char** argv) {
                                             : playgta6::guest::HandoverReason::ScriptFinished;
                 if (input_handover.engage(reason)) {
                     playgta6::os::scarlett::set_game_input_state(&host_state);
+                    playgta6::os::scarlett::sample_game_input_presses();
                     std::fprintf(stderr, "[harness] %s\n", playgta6::guest::InputHandover::message(reason));
                 }
             });
@@ -3296,7 +3297,8 @@ int main(int argc, char** argv) {
         if (!script_player) {
             playgta6::os::scarlett::set_game_input_state(&host_state);
         }
-        playgta6::os::scarlett::set_game_input_press_sampler(true);
+        // HostInputSource latches press edges directly on every InputState write (and mmdevice's
+        // service thread samples <= 10 ms), so no dedicated `pg6-gameinput` thread is needed.
         static playgta6::guest::InputRecorder recorder;
         if (!g_options.record_input.empty()) {
             std::string error;

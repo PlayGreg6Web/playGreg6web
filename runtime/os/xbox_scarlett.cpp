@@ -2851,14 +2851,16 @@ private:
 
 struct GameInputGlobalState {
     std::mutex mutex;
+    std::atomic<bool> attached{false};
     playgta6::InputState* shared_state = nullptr;
     GameInputReader reader;
     int64_t accum_mouse_x = 0;
     int64_t accum_mouse_y = 0;
     uint32_t focus_policy = 0;
     // Press latch (O36): the title samples GameInput once per frame, so a key tap that goes down
-    // and up between two of its readings was lost. The sampler records press edges between
-    // readings; the next reading reports them as down once.
+    // and up between two of its readings was lost. Press edges are latched on input writes
+    // (HostInputSource / InputScriptPlayer), on mmdevice's <= 10 ms service wakes, and on
+    // IGameInput::GetCurrentReading; the next reading reports them as down once (#2419, #663).
     uint32_t latch_last_buttons = 0;  // newest buttons seen by the sampler or a reading
     uint32_t latch_pending = 0;       // press edges not reported by a reading yet
     uint64_t seq_bias = 0;            // keeps reading sequence numbers distinct around latched readings
@@ -2881,67 +2883,6 @@ void sample_game_input_presses_locked(GameInputGlobalState& gi) {
     gi.latch_pending |= snap.buttons & ~gi.latch_last_buttons;
     gi.latch_last_buttons = snap.buttons;
 }
-
-constexpr auto kGameInputSamplePeriod = std::chrono::milliseconds(4);
-
-// Managed joinable press-sampler thread: starts lazily when enabled and stops/joins cleanly when
-// disabled or on teardown (instead of leaking a permanent detached polling thread).
-class GameInputSampler {
-public:
-    static GameInputSampler& instance() {
-        static GameInputSampler sampler;
-        return sampler;
-    }
-
-    ~GameInputSampler() { set_enabled(false); }
-
-    void set_enabled(bool enabled) {
-        std::thread old;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (enabled) {
-                if (running_) {
-                    return;
-                }
-                running_ = true;
-                thread_ = std::thread([this] { run(); });
-                return;
-            }
-            if (!running_) {
-                return;
-            }
-            running_ = false;
-            old = std::move(thread_);
-            cv_.notify_all();
-        }
-        if (old.joinable()) {
-            old.join();
-        }
-    }
-
-private:
-    GameInputSampler() = default;
-
-    void run() {
-        playgta6::os::ScopedRuntimeWasmThread runtime_wasm_thread;
-        playgta6::os::name_this_thread(L"pg6-gameinput");
-        std::unique_lock<std::mutex> lock(mutex_);
-        while (running_) {
-            lock.unlock();
-            sample_game_input_presses();
-            lock.lock();
-            if (!running_) {
-                break;
-            }
-            cv_.wait_for(lock, kGameInputSamplePeriod, [this] { return !running_; });
-        }
-    }
-
-    std::mutex mutex_;
-    std::condition_variable cv_;
-    std::thread thread_;
-    bool running_ = false;
-};
 
 uint32_t map_sab_buttons_to_gamepad(uint32_t raw_buttons) {
     uint32_t out = gamepad_button::kNone;
@@ -3112,6 +3053,7 @@ public:
         {
             auto& gi = game_input_state();
             std::lock_guard<std::mutex> lock(gi.mutex);
+            sample_game_input_presses_locked(gi);
             GameInputFrame frame{};
             if (gi.reader.is_attached() && gi.reader.poll(frame, true)) {
                 // Presses that went down and up since the previous reading are reported once.
@@ -3785,6 +3727,7 @@ void set_game_input_state(playgta6::InputState* shared_state, SeqlockMode mode) 
     std::lock_guard<std::mutex> lock(gi.mutex);
     gi.shared_state = shared_state;
     gi.reader.attach(shared_state, mode);
+    gi.attached.store(shared_state != nullptr, std::memory_order_release);
     gi.accum_mouse_x = 0;
     gi.accum_mouse_y = 0;
     gi.latch_last_buttons = 0;
@@ -3795,12 +3738,19 @@ void set_game_input_state(playgta6::InputState* shared_state, SeqlockMode mode) 
 
 void sample_game_input_presses() {
     auto& gi = game_input_state();
+    if (!gi.attached.load(std::memory_order_acquire)) {
+        return;
+    }
     std::lock_guard<std::mutex> lock(gi.mutex);
     sample_game_input_presses_locked(gi);
 }
 
 void set_game_input_press_sampler(bool enabled) {
-    GameInputSampler::instance().set_enabled(enabled);
+    // Dedicated `pg6-gameinput` thread eliminated (#2419, #663): press edges are sampled on
+    // input-state writes, mmdevice's <= 10 ms service ticks, and IGameInput::GetCurrentReading.
+    if (enabled) {
+        sample_game_input_presses();
+    }
 }
 
 playgta6::InputState* get_game_input_state() {

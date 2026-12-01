@@ -49,10 +49,12 @@
 #include <thread>
 #include <vector>
 
+#include "os/acp_hal_guest.h"
 #include "os/host_sleep.h"
 #include "os/win32_compat.h"
 #include "os/win32_kernel.h"
 #include "os/xbox_middleware.h"
+#include "os/xbox_scarlett.h"
 #include "os/xbox_scarlett_guest.h"
 
 namespace playgta6::os::scarlett::guest_api {
@@ -266,28 +268,46 @@ Sink& sink() {
 
 class Engine {
 public:
-    Engine() { tick_live_.reserve(8); }
+    Engine() {
+        tick_live_.reserve(8);
+        // Ensure XMA and GameInput singletons are constructed before Engine so ~Engine()
+        // joins pg6-mmdevice and detaches before their destructors run at process exit.
+        (void)playgta6::os::acp_hal_has_enabled_voices();
+        (void)playgta6::os::scarlett::get_game_input_state();
+    }
     ~Engine() { set_manual(true); }
 
     void add(const std::shared_ptr<StreamClock>& clock) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        clocks_.push_back(clock);
-        // Defer starting the real-time pacer thread until a stream actually calls Start(), so
-        // initialized-but-unstarted audio clients consume 0 OS/pthread worker threads.
-        if (!manual_ && clock->started.load(std::memory_order_acquire) && !thread_.joinable()) {
-            stop_ = false;
-            thread_ = std::thread([this] { run(); });
+        std::lock_guard<std::mutex> life(lifecycle_mutex_);
+        bool need_start = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            clocks_.push_back(clock);
+            // Defer starting the real-time pacer thread until a stream actually calls Start(), so
+            // initialized-but-unstarted audio clients consume 0 OS/pthread worker threads.
+            need_start = !manual_ && clock->started.load(std::memory_order_acquire) && !thread_.joinable();
+            if (!need_start) {
+                cv_.notify_all();
+            }
         }
-        cv_.notify_all();
+        if (need_start) {
+            start_thread_holding_lifecycle();
+        }
     }
 
     void on_stream_started() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (!manual_ && !thread_.joinable()) {
-            stop_ = false;
-            thread_ = std::thread([this] { run(); });
+        std::lock_guard<std::mutex> life(lifecycle_mutex_);
+        bool need_start = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            need_start = !manual_ && !thread_.joinable();
+            if (!need_start) {
+                cv_.notify_all();
+            }
         }
-        cv_.notify_all();
+        if (need_start) {
+            start_thread_holding_lifecycle();
+        }
     }
 
     // One period for every started stream (tests call it directly).
@@ -366,7 +386,9 @@ public:
     }
 
     void set_manual(bool manual) {
+        std::lock_guard<std::mutex> life(lifecycle_mutex_);
         std::thread old;
+        bool need_start = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             manual_ = manual;
@@ -376,26 +398,26 @@ public:
                 cv_.notify_all();
                 old = std::move(thread_);
             } else if (!manual && !thread_.joinable()) {
-                bool any_started = false;
                 for (const auto& w : clocks_) {
                     if (auto c = w.lock(); c && c->started.load(std::memory_order_acquire)) {
-                        any_started = true;
+                        need_start = true;
                         break;
                     }
-                }
-                if (any_started) {
-                    stop_ = false;
-                    thread_ = std::thread([this] { run(); });
                 }
             }
         }
         if (old.joinable()) {
             old.join();
+            playgta6::os::acp_hal_set_external_pump_driver(nullptr, nullptr);
+        }
+        if (need_start) {
+            start_thread_holding_lifecycle();
         }
     }
 
     void reset() {
         set_manual(true);
+        std::lock_guard<std::mutex> life(lifecycle_mutex_);
         std::lock_guard<std::mutex> lock(mutex_);
         clocks_.clear();
         manual_ = false;
@@ -405,6 +427,30 @@ public:
     }
 
 private:
+    static void xma_wake_trampoline(void* user) {
+        static_cast<Engine*>(user)->wake_for_xma();
+    }
+
+    void wake_for_xma() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        xma_woken_ = true;
+        cv_.notify_one();
+    }
+
+    void start_thread_holding_lifecycle() {
+        // Attach as the AcpHal XMA pump driver before launching pg6-mmdevice so any active
+        // fallback pg6-xma worker is joined first (keeping peak runtime threads <= 1) and
+        // concurrent XMA voice enables wake this service thread instead of spawning pg6-xma.
+        playgta6::os::acp_hal_set_external_pump_driver(&Engine::xma_wake_trampoline, this);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!manual_ && !thread_.joinable()) {
+            stop_ = false;
+            xma_woken_ = false;
+            thread_ = std::thread([this] { run(); });
+            cv_.notify_all();
+        }
+    }
+
     void add_flush_deficit(uint32_t delta) {
         uint32_t cur = flush_deficit_.load(std::memory_order_relaxed);
         for (;;) {
@@ -432,25 +478,46 @@ private:
         const auto origin = std::chrono::steady_clock::now();
         AudioPacer pacer{};
         pacer.step(0);  // arm first deadline at origin + kAudioPeriodUs
+        // Pump any XMA voices already enabled before pg6-mmdevice attached, and sample GameInput.
+        bool xma_active = playgta6::os::acp_hal_pump_once();
+        playgta6::os::scarlett::sample_game_input_presses();
+        auto next_xma_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
         std::unique_lock<std::mutex> lock(mutex_);
         while (!stop_) {
-            const auto deadline = origin + std::chrono::microseconds(pacer.next_deadline_us);
-            cv_.wait_until(lock, deadline, [this] { return stop_; });
+            const auto audio_deadline = origin + std::chrono::microseconds(pacer.next_deadline_us);
+            const bool have_xma = xma_active || playgta6::os::acp_hal_has_enabled_voices();
+            const auto deadline = have_xma ? std::min(audio_deadline, next_xma_deadline) : audio_deadline;
+            if (!xma_woken_) {
+                cv_.wait_until(lock, deadline, [this] { return stop_ || xma_woken_; });
+            }
             if (stop_) {
                 break;
             }
+            const bool xma_woken = xma_woken_;
+            xma_woken_ = false;
+            const auto now = std::chrono::steady_clock::now();
             const int64_t now_us =
-                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - origin).count();
+                std::chrono::duration_cast<std::chrono::microseconds>(now - origin).count();
             const uint32_t due = pacer.step(now_us);
-            if (due == 0) {
-                continue;
-            }
+            const bool do_xma = xma_woken || have_xma;
             lock.unlock();
-            tick_periods(due);
+            if (due > 0) {
+                tick_periods(due);
+            }
+            if (do_xma) {
+                xma_active = playgta6::os::acp_hal_pump_once();
+                next_xma_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
+            } else {
+                xma_active = playgta6::os::acp_hal_has_enabled_voices();
+            }
+            // Drive GameInput press-edge latching on every service wake (<= 10 ms, or <= 2 ms
+            // while XMA voices are active), eliminating the dedicated `pg6-gameinput` thread.
+            playgta6::os::scarlett::sample_game_input_presses();
             lock.lock();
         }
     }
 
+    std::mutex lifecycle_mutex_;
     std::mutex mutex_;
     std::mutex tick_mutex_;
     std::condition_variable cv_;
@@ -462,6 +529,7 @@ private:
     std::atomic<uint32_t> flush_deficit_{0};
     bool stop_ = false;
     bool manual_ = false;
+    bool xma_woken_ = false;
 };
 Engine& engine() {
     static Engine e;

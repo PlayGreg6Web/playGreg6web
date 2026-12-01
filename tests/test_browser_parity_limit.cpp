@@ -1,25 +1,34 @@
 // Always-on live Chrome Wasm64 browser-parity ceiling checks (guest/browser_parity_limit.h) and
 // `browser_parity_limit` fault-record emission in `guest/boot.cpp` (#2419, #663).
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "gpu/d3d12_guest_resources.h"
 #include "guest/boot.h"
 #include "guest/browser_parity_limit.h"
 #include "guest/browser_parity_peaks.h"
+#include "guest/com_bridge.h"
 #include "guest/guest_runtime.h"
+#include "os/acp_hal_guest.h"
+#include "os/game_input.h"
 #include "os/host_memory_attribution.h"
 #include "os/image_loader.h"
 #include "os/runtime_thread_counter.h"
 #include "os/vmem.h"
+#include "os/win32_compat.h"
 #include "os/win32_kernel.h"
+#include "os/win32_loader.h"
 #include "os/xbox_scarlett.h"
+#include "os/xbox_scarlett_guest.h"
 
 namespace {
 
@@ -331,31 +340,324 @@ void test_exact_wasm_thread_counter_overrides_dawn_os_threads() {
 }
 
 void test_game_input_sampler_wasm_thread_counter() {
-    // Ensure clean baseline before starting the sampler thread.
-    os::scarlett::set_game_input_press_sampler(false);
-    struct SamplerCleanup {
-        ~SamplerCleanup() { os::scarlett::set_game_input_press_sampler(false); }
+    // Dedicated `pg6-gameinput` thread is eliminated (#2419, #663): toggling the legacy sampler API
+    // must spawn 0 runtime Wasm threads, and press-edge latching works via sample_game_input_presses()
+    // + IGameInput::GetCurrentReading with 0 extra threads.
+    alignas(16) playgta6::InputState sab{};
+    os::scarlett::set_game_input_state(&sab, os::SeqlockMode::MonotonicSeq);
+    struct InputCleanup {
+        ~InputCleanup() {
+            os::scarlett::set_game_input_press_sampler(false);
+            os::scarlett::set_game_input_state(nullptr);
+        }
     } cleanup;
 
     const uint32_t before = live_runtime_wasm_thread_count();
     reset_runtime_wasm_thread_peak();
 
     os::scarlett::set_game_input_press_sampler(true);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (live_runtime_wasm_thread_count() < before + 1u &&
-           std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    CHECK(live_runtime_wasm_thread_count() == before + 1u);
-    CHECK(peak_runtime_wasm_thread_count() >= before + 1u);
+    CHECK(live_runtime_wasm_thread_count() == before);
+    CHECK(peak_runtime_wasm_thread_count() == before);
 
-    // Re-enabling while active must not spawn a second sampler thread.
     os::scarlett::set_game_input_press_sampler(true);
-    CHECK(live_runtime_wasm_thread_count() == before + 1u);
+    CHECK(live_runtime_wasm_thread_count() == before);
+    CHECK(peak_runtime_wasm_thread_count() == before);
 
-    // Disabling joins the sampler thread synchronously, so the counter returns to baseline immediately.
+    Pg6IGameInput* gi = nullptr;
+    CHECK(pg6_xbox_GameInputCreate(&gi) == 0 && gi != nullptr);
+    auto read_buttons = [&]() {
+        Pg6IGameInputReading* r = nullptr;
+        CHECK(gi->GetCurrentReading(os::scarlett::kGameInputKindGamepad, nullptr, &r) == 0 && r != nullptr);
+        Pg6GameInputGamepadState gp{};
+        CHECK(r->GetGamepadState(&gp));
+        r->Release();
+        return gp.buttons;
+    };
+
+    CHECK(read_buttons() == os::scarlett::gamepad_button::kNone);
+
+    // Tap down, sample on write (as HostInputSource / InputScriptPlayer do), then release before poll.
+    playgta6::InputState st{};
+    st.buttons = os::input_button::kGamepadA;
+    os::GameInputReader::write_monotonic(sab, st, false);
+    os::scarlett::sample_game_input_presses();
+    st.buttons = 0;
+    os::GameInputReader::write_monotonic(sab, st, false);
+
+    CHECK(read_buttons() == os::scarlett::gamepad_button::kA);
+    CHECK(read_buttons() == os::scarlett::gamepad_button::kNone);
+    CHECK(live_runtime_wasm_thread_count() == before);
+    CHECK(peak_runtime_wasm_thread_count() == before);
+
+    gi->Release();
     os::scarlett::set_game_input_press_sampler(false);
     CHECK(live_runtime_wasm_thread_count() == before);
+    CHECK(peak_runtime_wasm_thread_count() == before);
+}
+
+void test_compare_pool_not_counted_as_wasm_thread() {
+    // ComparePool is `#if !defined(__EMSCRIPTEN__)` native-only and does not exist in Chrome Wasm64,
+    // so exercising it must NOT increment `live_runtime_wasm_thread_count()` or its peak (#2419, #663).
+    const uint32_t before = live_runtime_wasm_thread_count();
+    reset_runtime_wasm_thread_peak();
+
+    constexpr size_t kPages = 512;
+    constexpr uint64_t kBytes = uint64_t{kPages} * 4096u;  // 2 MiB >= kParallelMinBytes (1 MiB)
+    std::vector<uint8_t> changed;
+    gpu::d3d12_guest::compare_pages(
+        kPages, kBytes, [](size_t idx) { return (idx % 17u) != 0u; }, &changed);
+
+    CHECK(changed.size() == kPages);
+    for (size_t i = 0; i < kPages; ++i) {
+        CHECK(changed[i] == ((i % 17u) == 0u ? 1u : 0u));
+    }
+    CHECK(live_runtime_wasm_thread_count() == before);
+    CHECK(peak_runtime_wasm_thread_count() == before);
+}
+
+// Exercises:
+//  1. Standalone XMA fallback `pg6-xma` thread decodes voices and idle-retires back to 0 when
+//     `enabled_now` drops to 0.
+//  2. Handoff from standalone XMA fallback to `pg6-mmdevice` joins the fallback thread BEFORE
+//     launching `pg6-mmdevice` (peak strictly +1, NEVER +2) and continues decoding under mmdevice.
+//  3. Active XMA + running `pg6-mmdevice` + GameInput press-edge latching all run on the single
+//     `pg6-mmdevice` service thread (live == base + 1, peak == base + 1).
+void test_xma_folded_into_mmdevice_and_fallback_idle_retire() {
+    namespace com = playgta6::guest::com;
+    namespace ga = playgta6::os::scarlett::guest_api;
+
+    ga::reset_audio_endpoint();
+    ga::reset_xma_commands();
+    ga::set_xma_worker_allowed_for_tests(true);
+
+    VirtualMemoryArena arena;
+    GuestThread gthread{};
+    reset_guest_runtime();
+    win32::set_vmem_arena(&arena);
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+    CHECK(create_guest_thread(arena, 512 * 1024, gthread));
+    ga::register_xbox_scarlett_guest_exports();
+
+    auto invoke = [&](uint64_t target, const std::vector<uint64_t>& all) -> uint64_t {
+        GuestState& state = gthread.state;
+        const uint64_t saved_rsp = state.gpr[GuestReg::Rsp];
+        // Match Win64 call ABI: 16-byte aligned before call, then 8-byte return address pushed
+        // so stack arg 5+ starts at [rsp + 0x28].
+        const uint64_t sp = ((saved_rsp - 0x200) & ~uint64_t{0xF}) - 8u;
+        const uint64_t ret_addr = 0;
+        CHECK(arena.write(sp, &ret_addr, sizeof(ret_addr)));
+        for (size_t i = 4; i < all.size(); ++i) {
+            CHECK(arena.write(sp + 0x28 + 8 * (i - 4), &all[i], sizeof(uint64_t)));
+        }
+        state.gpr[GuestReg::Rcx] = all.size() > 0 ? all[0] : 0;
+        state.gpr[GuestReg::Rdx] = all.size() > 1 ? all[1] : 0;
+        state.gpr[GuestReg::R8] = all.size() > 2 ? all[2] : 0;
+        state.gpr[GuestReg::R9] = all.size() > 3 ? all[3] : 0;
+        state.gpr[GuestReg::Rsp] = sp;
+        __playgta6_indirect_call(&state, target);
+        state.gpr[GuestReg::Rsp] = saved_rsp;
+        return state.gpr[GuestReg::Rax];
+    };
+    auto dcall = [&](const char* dll, const char* name, std::initializer_list<uint64_t> args) -> uint64_t {
+        const uint64_t proc = pg6_loader_resolve_import(dll, name);
+        CHECK(proc != 0);
+        const uint64_t addr = guest_callable_for_proc(proc);
+        CHECK(addr != 0);
+        return invoke(addr, std::vector<uint64_t>(args));
+    };
+    auto vcall = [&](uint64_t obj, uint32_t slot, std::initializer_list<uint64_t> args = {}) -> uint64_t {
+        uint64_t vtbl = 0, fn = 0;
+        CHECK(com::read_guest(obj, vtbl) && com::read_guest(vtbl + uint64_t{slot} * 8, fn));
+        std::vector<uint64_t> all;
+        all.reserve(1 + args.size());
+        all.push_back(obj);
+        all.insert(all.end(), args.begin(), args.end());
+        return invoke(fn, all);
+    };
+    auto as_hr = [](uint64_t v) { return static_cast<int32_t>(static_cast<uint32_t>(v)); };
+    auto load64 = [&](uint64_t va) {
+        uint64_t v = 0;
+        CHECK(com::read_guest(va, v));
+        return v;
+    };
+    auto alloc_guid = [&](const com::Guid& g) {
+        const uint64_t va = com::guest_alloc(16);
+        CHECK(com::write_guest(va, g));
+        return va;
+    };
+
+    // Build a valid 1-packet, 2-frame XMA2 input stream (8 x 256-byte output blocks total).
+    std::vector<uint8_t> input(2048, 0xFF);
+    const uint32_t header = (2u << 26) | (0u << 11);
+    input[0] = static_cast<uint8_t>(header >> 24);
+    input[1] = static_cast<uint8_t>(header >> 16);
+    input[2] = static_cast<uint8_t>(header >> 8);
+    input[3] = static_cast<uint8_t>(header);
+    auto put_length = [&](uint32_t bit, uint32_t len) {
+        for (uint32_t j = 0; j < 15; ++j) {
+            const uint32_t a = bit + j;
+            const uint8_t m = static_cast<uint8_t>(0x80u >> (a % 8));
+            input[a / 8] = ((len >> (14 - j)) & 1u) != 0 ? (input[a / 8] | m) : (input[a / 8] & ~m);
+        }
+    };
+    put_length(32, 3000);
+    put_length(32 + 3000, 3000);
+    std::vector<uint8_t> output(4 * 256, 0x77);
+
+    const uint64_t contexts = com::guest_alloc(2 * 64);
+    CHECK(contexts != 0);
+    ga::set_xma_contexts_for_tests(contexts, 2);
+    ga::set_xma_apu_map_for_tests([&](uint32_t apu, size_t bytes) -> uint8_t* {
+        if (apu >= 0x1000 && apu + bytes <= 0x1000 + input.size()) {
+            return input.data() + (apu - 0x1000);
+        }
+        if (apu >= 0x9000 && apu + bytes <= 0x9000 + output.size()) {
+            return output.data() + (apu - 0x9000);
+        }
+        return nullptr;
+    });
+
+    auto reset_voice_ctx = [&]() {
+        std::fill(output.begin(), output.end(), 0x77);
+        uint32_t words[16] = {};
+        words[0] = 1u | (1u << 20) | (4u << 22);  // 1 packet, input 0 valid, ring of 4 blocks
+        words[1] = (3u << 27) | (1u << 31);       // 48 kHz mono, output writable
+        words[5] = 0x1000;
+        words[7] = 0x9000;
+        CHECK(com::write_guest(contexts + 64, words, sizeof(words)));
+    };
+
+    const uint64_t out = com::guest_alloc(8);
+    const uint64_t payload = com::guest_alloc(16);
+    CHECK(as_hr(dcall("AcpHal.dll", "AcpHalCreate", {out})) == 0);
+    const uint64_t hal = load64(out);
+    CHECK(as_hr(vcall(hal, 0, {0x1000, 0x1000})) == 0);  // Connect
+    auto submit_xma = [&](uint32_t cmd, uint32_t w0, uint32_t w1) {
+        const uint32_t p[2] = {w0, w1};
+        CHECK(com::write_guest(payload, p, sizeof(p)));
+        CHECK(as_hr(vcall(hal, 2, {cmd, 0xF6F6F6F6u, 0xFFFFFFFFu, payload, 0})) == 0);
+    };
+
+    auto wait_until = [](auto pred, int timeout_ms = 2000) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (!pred() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return pred();
+    };
+
+    const uint32_t base = live_runtime_wasm_thread_count();
+    reset_runtime_wasm_thread_peak();
+
+    // --- Phase 1: Standalone XMA fallback thread spawns on enable and idle-retires on disable ---
+    reset_voice_ctx();
+    submit_xma(5, 1, 0);  // enable voice 1 without mmdevice running
+    CHECK(wait_until([&] { return ga::xma_command_stats().blocks_written >= 4 && ga::xma_command_stats().frames >= 1; }));
+    CHECK(live_runtime_wasm_thread_count() == base + 1u);
+    CHECK(peak_runtime_wasm_thread_count() == base + 1u);
+
+    submit_xma(7, 1, 0);  // disable voice 1 -> fallback pg6-xma must idle-retire immediately
+    CHECK(wait_until([&] { return live_runtime_wasm_thread_count() == base; }));
+    CHECK(live_runtime_wasm_thread_count() == base);
+
+    // --- Phase 2: Handoff from standalone fallback pg6-xma -> pg6-mmdevice (peak strictly +1) ---
+    reset_runtime_wasm_thread_peak();
+    reset_voice_ctx();
+    submit_xma(5, 1, 0);
+    CHECK(wait_until([&] { return ga::xma_command_stats().blocks_written >= 8 && ga::xma_command_stats().frames >= 2; }));
+    CHECK(live_runtime_wasm_thread_count() == base + 1u);
+
+    // Create + Initialize + Start an mmdevice IAudioClient stream (switches XMA driver to pg6-mmdevice).
+    const uint64_t clsid_enum = alloc_guid(com::make_guid("bcde0395-e52f-467c-8e3d-c4579291692e"));
+    const uint64_t iid_enum = alloc_guid(com::make_guid("a95664d2-9614-4f35-a746-de8db63617e6"));
+    const uint64_t iid_ac = alloc_guid(com::make_guid("1cb9ad4c-dbfa-4c32-b178-c2f568a703b2"));
+    CHECK(as_hr(dcall("combase.dll", "CoCreateInstance", {clsid_enum, 0, 0x17, iid_enum, out})) == 0);
+    const uint64_t en = load64(out);
+    CHECK(as_hr(vcall(en, 4, {0, 0, out})) == 0);  // GetDefaultAudioEndpoint
+    const uint64_t dev = load64(out);
+    CHECK(as_hr(vcall(dev, 3, {iid_ac, 1, 0, out})) == 0);  // Activate IAudioClient
+    const uint64_t client = load64(out);
+    CHECK(as_hr(vcall(client, 8, {out})) == 0);  // GetMixFormat
+    const uint64_t fmt = load64(out);
+    CHECK(as_hr(vcall(client, 3, {0, 0x00040000u, 0, 0, fmt, 0})) == 0);  // Initialize
+    pg6_win32_co_task_mem_free(fmt);
+    const win32::Handle audio_ev = win32::CreateEventW(nullptr, false, false, nullptr);
+    CHECK(as_hr(vcall(client, 13, {static_cast<uint64_t>(audio_ev)})) == 0);  // SetEventHandle
+
+    // Start() joins fallback pg6-xma BEFORE launching pg6-mmdevice -> peak stays strictly base + 1!
+    CHECK(as_hr(vcall(client, 10)) == 0);  // IAudioClient::Start
+    CHECK(wait_until([&] { return live_runtime_wasm_thread_count() == base + 1u; }));
+    CHECK(live_runtime_wasm_thread_count() == base + 1u);
+    CHECK(peak_runtime_wasm_thread_count() == base + 1u);
+
+    // Advance read offset so pg6-mmdevice finishes decoding frame 2 of the already-enabled voice.
+    submit_xma(18, 1, 4);
+    CHECK(wait_until([&] { return ga::xma_command_stats().blocks_written >= 12 && ga::xma_command_stats().frames >= 3; }));
+    CHECK(live_runtime_wasm_thread_count() == base + 1u);
+    CHECK(peak_runtime_wasm_thread_count() == base + 1u);
+    submit_xma(7, 1, 0);
+
+    // --- Phase 3: Fresh XMA enable + GameInput press latch while pg6-mmdevice is active (+1 total) ---
+    reset_runtime_wasm_thread_peak();
+    const uint64_t blocks_before = ga::xma_command_stats().blocks_written;
+    const uint64_t frames_before = ga::xma_command_stats().frames;
+    reset_voice_ctx();
+    submit_xma(5, 1, 0);  // wakes pg6-mmdevice immediately; must NOT spawn pg6-xma
+    CHECK(wait_until([&] { return ga::xma_command_stats().blocks_written >= blocks_before + 4; }));
+    submit_xma(18, 1, 3);
+    CHECK(wait_until([&] { return ga::xma_command_stats().blocks_written >= blocks_before + 7; }));
+    submit_xma(18, 1, 4);
+    CHECK(wait_until([&] {
+        const auto s = ga::xma_command_stats();
+        return s.blocks_written >= blocks_before + 8 && s.frames >= frames_before + 2;
+    }));
+    CHECK(live_runtime_wasm_thread_count() == base + 1u);
+    CHECK(peak_runtime_wasm_thread_count() == base + 1u);
+
+    // Verify pg6-mmdevice also latches GameInput taps without a dedicated pg6-gameinput thread.
+    alignas(16) playgta6::InputState sab{};
+    os::scarlett::set_game_input_state(&sab, os::SeqlockMode::MonotonicSeq);
+    Pg6IGameInput* gi = nullptr;
+    CHECK(pg6_xbox_GameInputCreate(&gi) == 0 && gi != nullptr);
+    playgta6::InputState st{};
+    st.buttons = os::input_button::kGamepadB;
+    os::GameInputReader::write_monotonic(sab, st, false);
+    // Hold for 25 ms (> 10 ms audio quantum, >> 2 ms active-XMA quantum) so pg6-mmdevice observes it,
+    // then release BEFORE GameInput::GetCurrentReading() is called.
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    st.buttons = 0;
+    os::GameInputReader::write_monotonic(sab, st, false);
+    Pg6IGameInputReading* r = nullptr;
+    CHECK(gi->GetCurrentReading(os::scarlett::kGameInputKindGamepad, nullptr, &r) == 0 && r != nullptr);
+    Pg6GameInputGamepadState gp{};
+    CHECK(r->GetGamepadState(&gp));
+    CHECK(gp.buttons == os::scarlett::gamepad_button::kB);
+    r->Release();
+    gi->Release();
+    os::scarlett::set_game_input_state(nullptr);
+
+    CHECK(live_runtime_wasm_thread_count() == base + 1u);
+    CHECK(peak_runtime_wasm_thread_count() == base + 1u);
+
+    // Clean teardown.
+    submit_xma(7, 1, 0);
+    CHECK(as_hr(vcall(hal, 1)) == 0);
+    CHECK(vcall(hal, 5) == 0);
+    vcall(client, 2);
+    vcall(dev, 2);
+    vcall(en, 2);
+    win32::CloseHandle(audio_ev);
+    ga::reset_audio_endpoint();
+    ga::set_xma_apu_map_for_tests(nullptr);
+    ga::set_xma_contexts_for_tests(0, 0);
+    ga::reset_xma_commands();
+    com::reset_com_bridge();
+    destroy_guest_thread(arena, gthread);
+    com::set_guest_memory(nullptr);
+    reset_guest_runtime();
+    win32::set_vmem_arena(nullptr);
+    CHECK(live_runtime_wasm_thread_count() == base);
 }
 
 // ---------------------------------------------------------------------------
@@ -534,6 +836,8 @@ int main() {
     test_wasm_equivalent_thread_attribution_enforces_chrome_limit();
     test_exact_wasm_thread_counter_overrides_dawn_os_threads();
     test_game_input_sampler_wasm_thread_counter();
+    test_compare_pool_not_counted_as_wasm_thread();
+    test_xma_folded_into_mmdevice_and_fallback_idle_retire();
     test_peaks_track_running_maximum();
     test_peak_tracker_reset_and_phase_escaping();
     test_boot_fault_record_emission();

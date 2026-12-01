@@ -51,6 +51,7 @@
 #include <utility>
 #include <vector>
 
+#include "os/acp_hal_guest.h"
 #include "os/audio_stream_log.h"
 #include "os/xapu_connect.h"
 #include "os/xapu_opus.h"
@@ -86,28 +87,41 @@ struct XmaSlot {
 
 void quiesce_xma_contexts();
 
+std::atomic<bool> g_xma_destroyed{false};
+
 struct XmaState {
     XmaState() {
         pg6_mw_set_xma_contexts_released_callback(&quiesce_xma_contexts);
     }
     ~XmaState() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            external_wake_fn = nullptr;
+            external_wake_user = nullptr;
+        }
+        g_xma_destroyed.store(true, std::memory_order_release);
         stop_worker();
     }
 
     void stop_worker() {
         std::thread old;
         {
-            std::lock_guard<std::mutex> lock(mutex);
+            std::unique_lock<std::mutex> lock(mutex);
             worker_stop = true;
-            old = std::move(worker_thread);
             wake.notify_all();
+            pump_done.wait(lock, [this] { return !worker_joining; });
+            old = std::move(worker_thread);
+            worker_joining = old.joinable();
         }
         if (old.joinable()) {
             old.join();
         }
         {
             std::lock_guard<std::mutex> lock(mutex);
+            worker_joining = false;
+            worker_running = false;
             worker_stop = false;
+            pump_done.notify_all();
         }
     }
 
@@ -115,9 +129,16 @@ struct XmaState {
     std::condition_variable wake;
     std::condition_variable pump_done;
     std::thread worker_thread;
+    playgta6::os::AcpHalWakeFn external_wake_fn = nullptr;
+    void* external_wake_user = nullptr;
+    uint32_t active_external_wakes = 0;
     bool woken = false;
+    bool worker_running = false;
+    bool worker_joining = false;
     bool worker_stop = false;
     bool worker_allowed = true;  // tests pump by hand
+    std::atomic<bool> worker_allowed_atomic{true};
+    std::atomic<uint32_t> enabled_now_atomic{0};
     uint32_t active_pumps = 0;
     uint32_t quiesce_waiters = 0;
     uint64_t contexts_generation = 0;
@@ -140,6 +161,9 @@ XmaState& xma() {
 }
 
 void quiesce_xma_contexts() {
+    if (g_xma_destroyed.load(std::memory_order_acquire)) {
+        return;
+    }
     auto& x = xma();
     std::unique_lock<std::mutex> lock(x.mutex);
     x.enabled.clear();
@@ -148,6 +172,8 @@ void quiesce_xma_contexts() {
     x.contexts = 0;
     ++x.contexts_generation;
     x.stats.enabled_now = 0;
+    x.enabled_now_atomic.store(0u, std::memory_order_release);
+    x.wake.notify_all();
     if (x.active_pumps != 0) {
         ++x.quiesce_waiters;
         x.pump_done.wait(lock, [&x] { return x.active_pumps == 0; });
@@ -296,35 +322,82 @@ void xma_worker() {
     for (;;) {
         {
             std::unique_lock<std::mutex> lock(x.mutex);
-            if (x.worker_stop) {
+            if (x.worker_stop || x.external_wake_fn != nullptr || x.stats.enabled_now == 0u) {
+                x.worker_running = false;
                 return;
             }
-            if (x.stats.enabled_now == 0) {
-                x.wake.wait(lock, [&x] { return x.worker_stop || x.woken || x.stats.enabled_now != 0; });
-            } else {
+            if (!x.woken) {
                 // A 256-byte block of mono 16-bit PCM lasts 2.7 ms at 48 kHz.
-                x.wake.wait_for(lock, std::chrono::milliseconds(2), [&x] { return x.worker_stop || x.woken; });
+                x.wake.wait_for(lock, std::chrono::milliseconds(2), [&x] {
+                    return x.worker_stop || x.woken || x.external_wake_fn != nullptr || x.stats.enabled_now == 0u;
+                });
             }
-            if (x.worker_stop) {
+            if (x.worker_stop || x.external_wake_fn != nullptr || x.stats.enabled_now == 0u) {
+                x.worker_running = false;
                 return;
             }
             x.woken = false;
-            if (x.stats.enabled_now == 0) {
-                continue;
-            }
         }
         pump_enabled_voices();
     }
 }
 
-// The caller holds xma().mutex.
-void wake_worker_locked() {
-    auto& x = xma();
-    x.woken = true;
-    if (!x.worker_thread.joinable() && x.worker_allowed && !x.worker_stop && x.stats.enabled_now != 0) {
-        x.worker_thread = std::thread(xma_worker);
+// Wakes the attached external pump driver (`pg6-mmdevice`), or starts/wakes the lazy fallback
+// `pg6-xma` worker when no external driver is attached. Caller must NOT hold `xma().mutex`.
+void notify_xma_driver_or_start_fallback() {
+    if (g_xma_destroyed.load(std::memory_order_acquire)) {
+        return;
     }
-    x.wake.notify_one();
+    auto& x = xma();
+    playgta6::os::AcpHalWakeFn ext_fn = nullptr;
+    void* ext_user = nullptr;
+    for (;;) {
+        std::thread retired;
+        {
+            std::unique_lock<std::mutex> lock(x.mutex);
+            if (!x.worker_allowed || x.worker_stop || x.stats.enabled_now == 0u) {
+                return;
+            }
+            if (x.external_wake_fn != nullptr) {
+                ext_fn = x.external_wake_fn;
+                ext_user = x.external_wake_user;
+                ++x.active_external_wakes;
+                break;
+            }
+            x.woken = true;
+            if (x.worker_running) {
+                x.wake.notify_one();
+                return;
+            }
+            if (x.worker_joining) {
+                // Serialize reaping of a previously idle-retired fallback worker so two fallback
+                // `ScopedRuntimeWasmThread` instances never overlap.
+                x.pump_done.wait(lock, [&x] { return !x.worker_joining; });
+                continue;
+            }
+            if (x.worker_thread.joinable()) {
+                retired = std::move(x.worker_thread);
+                x.worker_joining = true;
+            } else {
+                x.worker_running = true;
+                x.worker_thread = std::thread(xma_worker);
+                return;
+            }
+        }
+        retired.join();
+        {
+            std::lock_guard<std::mutex> lock(x.mutex);
+            x.worker_joining = false;
+            x.pump_done.notify_all();
+        }
+    }
+    ext_fn(ext_user);
+    {
+        std::lock_guard<std::mutex> lock(x.mutex);
+        if (--x.active_external_wakes == 0u) {
+            x.pump_done.notify_all();
+        }
+    }
 }
 
 // Applies enable/disable to one slot WITHOUT holding xma().mutex (only slot->mutex).
@@ -411,6 +484,8 @@ void handle_xma_command(uint32_t command, uint64_t payload) {
             x.contexts = contexts;
             ++x.contexts_generation;
             x.stats.enabled_now = 0;
+            x.enabled_now_atomic.store(0u, std::memory_order_release);
+            x.wake.notify_all();
         }
         uint32_t word[2] = {};
         if (payload == 0 || count == 0 || !com::read_guest(payload, word, sizeof(uint32_t))) {
@@ -433,6 +508,10 @@ void handle_xma_command(uint32_t command, uint64_t payload) {
                         }
                     }
                     --x.stats.enabled_now;
+                }
+                x.enabled_now_atomic.store(x.stats.enabled_now, std::memory_order_release);
+                if (x.stats.enabled_now == 0u) {
+                    x.wake.notify_all();
                 }
             }
             if (on) {
@@ -522,12 +601,14 @@ void handle_xma_command(uint32_t command, uint64_t payload) {
         bool wake_on_exit = false;
         ~CmdGuard() {
             auto& x = xma();
-            std::lock_guard<std::mutex> lock(x.mutex);
-            if (wake_on_exit) {
-                wake_worker_locked();
+            {
+                std::lock_guard<std::mutex> lock(x.mutex);
+                if (--x.active_pumps == 0 && x.quiesce_waiters > 0) {
+                    x.pump_done.notify_all();
+                }
             }
-            if (--x.active_pumps == 0 && x.quiesce_waiters > 0) {
-                x.pump_done.notify_all();
+            if (wake_on_exit) {
+                notify_xma_driver_or_start_fallback();
             }
         }
     } cmd_guard{false};
@@ -1436,6 +1517,7 @@ void reset_xma_commands() {
     x.contexts = 0;
     ++x.contexts_generation;
     x.stats = {};
+    x.enabled_now_atomic.store(0u, std::memory_order_release);
     if (x.active_pumps != 0) {
         ++x.quiesce_waiters;
         x.pump_done.wait(lock, [&x] { return x.active_pumps == 0; });
@@ -1457,6 +1539,7 @@ void set_xma_apu_map_for_tests(std::function<uint8_t*(uint32_t, size_t)> map) {
 void set_xma_worker_allowed_for_tests(bool allowed) {
     std::lock_guard<std::mutex> lock(xma().mutex);
     xma().worker_allowed = allowed;
+    xma().worker_allowed_atomic.store(allowed, std::memory_order_release);
 }
 
 void pump_xma_for_tests() {
@@ -1492,7 +1575,81 @@ AcpHalState acp_hal_state(uint64_t hal) {
     return s;
 }
 
+namespace detail {
+
+void acp_hal_set_external_pump_driver(playgta6::os::AcpHalWakeFn wake_fn, void* user) {
+    if (g_xma_destroyed.load(std::memory_order_acquire)) {
+        return;
+    }
+    auto& x = xma();
+    std::thread old;
+    bool start_fallback = false;
+    {
+        std::unique_lock<std::mutex> lock(x.mutex);
+        x.external_wake_fn = wake_fn;
+        x.external_wake_user = wake_fn != nullptr ? user : nullptr;
+        if (x.active_external_wakes != 0u) {
+            x.pump_done.wait(lock, [&x] { return x.active_external_wakes == 0u; });
+        }
+        if (wake_fn != nullptr) {
+            x.wake.notify_all();
+            x.pump_done.wait(lock, [&x] { return !x.worker_joining; });
+            if (x.worker_thread.joinable()) {
+                old = std::move(x.worker_thread);
+                x.worker_joining = true;
+            }
+        } else {
+            start_fallback = x.worker_allowed && !x.worker_stop && x.stats.enabled_now != 0u;
+        }
+    }
+    if (old.joinable()) {
+        old.join();
+        std::lock_guard<std::mutex> lock(x.mutex);
+        x.worker_joining = false;
+        x.worker_running = false;
+        x.pump_done.notify_all();
+    }
+    if (start_fallback) {
+        notify_xma_driver_or_start_fallback();
+    }
+}
+
+bool acp_hal_has_enabled_voices() noexcept {
+    if (g_xma_destroyed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    auto& x = xma();
+    return x.worker_allowed_atomic.load(std::memory_order_acquire) &&
+           x.enabled_now_atomic.load(std::memory_order_acquire) != 0u;
+}
+
+bool acp_hal_pump_once() {
+    if (!acp_hal_has_enabled_voices()) {
+        return false;
+    }
+    pump_enabled_voices();
+    return acp_hal_has_enabled_voices();
+}
+
+}  // namespace detail
+
 }  // namespace playgta6::os::scarlett::guest_api
+
+namespace playgta6::os {
+
+void acp_hal_set_external_pump_driver(AcpHalWakeFn wake_fn, void* user) {
+    scarlett::guest_api::detail::acp_hal_set_external_pump_driver(wake_fn, user);
+}
+
+bool acp_hal_has_enabled_voices() noexcept {
+    return scarlett::guest_api::detail::acp_hal_has_enabled_voices();
+}
+
+bool acp_hal_pump_once() {
+    return scarlett::guest_api::detail::acp_hal_pump_once();
+}
+
+}  // namespace playgta6::os
 
 extern "C" {
 

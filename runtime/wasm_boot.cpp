@@ -1432,10 +1432,9 @@ void attach_default_input_state() {
     // Use passthrough [0, 1] bounds here so GameInputReader::poll() still enforces unit-disk /
     // [0, 1] clamping and non-finite sanitization without double-deadzone distortion.
     os::scarlett::set_game_input_deadzone(os::DeadzoneConfig{0.0f, 1.0f, 0.0f, 1.0f});
-#ifdef __EMSCRIPTEN__
-    // O36: a key tap shorter than the title's frame must still reach it (press latch).
-    os::scarlett::set_game_input_press_sampler(true);
-#endif
+    // O36: press edges shorter than a slow title frame are latched by mmdevice's <= 10 ms
+    // service loop and IGameInput::GetCurrentReading without spawning a dedicated `pg6-gameinput`
+    // em-pthread worker (#2419, #663).
 }
 
 }  // namespace playgta6::boot

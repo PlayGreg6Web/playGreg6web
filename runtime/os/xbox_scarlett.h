@@ -514,8 +514,10 @@ playgta6::InputState* get_game_input_state();
 void set_game_input_deadzone(const playgta6::os::DeadzoneConfig& config);
 // Press latch: records buttons that went down in the attached InputState since the last
 // GameInput reading, so the next reading reports a tap shorter than the title's frame as down
-// once. sample_game_input_presses() takes one sample; set_game_input_press_sampler(true) samples
-// every 4 ms on a background thread (off by default; the browser and --host-input turn it on).
+// once. sample_game_input_presses() takes one sample (called on host/script input writes, on
+// mmdevice's <= 10 ms service ticks, and on IGameInput::GetCurrentReading).
+// set_game_input_press_sampler() is retained for ABI/test compatibility as a zero-thread no-op
+// (when enabled, takes one immediate sample instead of spawning a dedicated `pg6-gameinput` thread).
 void sample_game_input_presses();
 void set_game_input_press_sampler(bool enabled);
 

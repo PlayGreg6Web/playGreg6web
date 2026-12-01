@@ -616,7 +616,9 @@ private:
     }
 
     void helper() {
-        playgta6::os::ScopedRuntimeWasmThread runtime_wasm_thread;
+        // Native-only `#if !defined(__EMSCRIPTEN__)` helper: does not exist in Chrome Wasm64
+        // (just like Dawn's WorkerTaskPool and live_pump), so do NOT count it against the
+        // Chrome Wasm64 64-thread parity ceiling (`ScopedRuntimeWasmThread`; #2419, #663).
         playgta6::os::name_this_thread(L"pg6-compare-pool");
         uint64_t seen = 0;
         for (;;) {
