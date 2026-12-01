@@ -124,6 +124,8 @@ int main(int argc, char** argv) {
             opts.submit_max_passes = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
         } else if (a == "--submit-max-indirect" && (v = next())) {
             opts.submit_max_indirect = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+        } else if (a == "--dawn-trim" && (v = next())) {
+            opts.dawn_trim = std::string(v) != "off";
         } else if (a == "--breadcrumbs") {
             opts.breadcrumbs = true;
         } else if (a == "--split-passes") {

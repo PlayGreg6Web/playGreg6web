@@ -4775,7 +4775,7 @@ struct NativeExecutor::Impl {
     SlackTrimmer slack_trimmer;
     uint64_t trim_allocated_before = 0;
     void trim_dawn_slack(const MemorySample& s) {
-        if (!device || lost) return;
+        if (!device || lost || !options.dawn_trim) return;
         const uint64_t now_ms = (now_ns() - mem_t0_ns) / 1000000ull;
         if (trim_allocated_before != 0) {  // the previous trim asked for a second pass: what it freed so far
             const uint64_t now_alloc = s.dawn_alloc_allocated;
@@ -14996,6 +14996,7 @@ std::string NativeExecutor::stats_json() const {
     num("submit_passes_max", st.submit_passes_max);
     num("submit_indirect_max", st.submit_indirect_max);
     num("breadcrumbs", impl_->options.breadcrumbs ? 1 : 0);
+    num("dawn_trim", impl_->options.dawn_trim ? 1 : 0);
     num("breadcrumb_passes", st.breadcrumb_passes);
     num("compute_pass_dispatch_limit", impl_->options.compute_pass_max_dispatches);
     num("compute_pass_splits", st.compute_pass_splits);

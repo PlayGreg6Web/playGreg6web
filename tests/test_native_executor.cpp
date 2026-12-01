@@ -783,7 +783,7 @@ void test_compute_pass_split() {
 // buffer. breadcrumbs: every pass writes a marker; a loss with submits in flight reads them back and names passes.
 void test_submit_count_cut() {
     const ExecutorOptions defaults;
-    CHECK(defaults.submit_max_passes == 512 && defaults.submit_max_indirect == 256 && !defaults.breadcrumbs);
+    CHECK(defaults.submit_max_passes == 512 && defaults.submit_max_indirect == 256 && !defaults.breadcrumbs && defaults.dawn_trim);
     NativeExecutor::CreateStatus status;
     std::string error;
     auto setup_scene = [](gpu::CommandEncoder& setup) {
@@ -845,6 +845,7 @@ void test_submit_count_cut() {
         const std::string json = ex->stats_json();
         CHECK(json.find("\"submit_max_passes\": 4") != std::string::npos);
         CHECK(json.find("\"breadcrumbs\": 0") != std::string::npos);
+        CHECK(json.find("\"dawn_trim\": 1") != std::string::npos);
 
         // Breadcrumbs: every pass is a submit of its own (a cut after each, whatever submit_max_passes says), so a loss
         // with submits not yet reported complete finds a pass table per submit.

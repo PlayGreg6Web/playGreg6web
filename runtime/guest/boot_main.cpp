@@ -333,6 +333,7 @@ struct Options {
     int64_t compute_pass_max_dispatches = -1;  // --compute-pass-max-dispatches N: end a compute pass after N dispatches (ExecutorOptions::compute_pass_max_dispatches; 0 off, -1 default)
     int64_t submit_max_passes = -1;    // --submit-max-passes N: submit at a pass boundary after N passes (ExecutorOptions::submit_max_passes; 0 off, -1 default)
     int64_t submit_max_indirect = -1;  // --submit-max-indirect N: ... after N indirect dispatches / draws (ExecutorOptions::submit_max_indirect; 0 off, -1 default)
+    bool dawn_trim = true;          // --dawn-trim on|off: trim Dawn's unused pooled heaps (ExecutorOptions::dawn_trim, on by default)
     bool breadcrumbs = false;       // --breadcrumbs: GPU pass-finished markers, read back at a device loss (ExecutorOptions::breadcrumbs)
     bool split_passes = false;      // --split-passes / --no-split-passes: one command buffer per pass (ExecutorOptions::split_passes, off by default)
     bool usage_snapshots = false;   // --usage-snapshots / --no-usage-snapshots: usage-scope snapshots (ExecutorOptions::usage_snapshots, off by default)
@@ -419,6 +420,7 @@ void usage() {
                  "                     [--pipeline-wait-ms N|inf] [--pipeline-wait-fullscreen-ms N|inf] [--submit-budget-ms N] [--submit-worst-budget-ms N]\n"
                  "                     [--gpu-stall-ms N] [--gpu-stall-action stop|recover|report]\n"
                  "                     [--compute-pass-max-dispatches N] [--submit-max-passes N] [--submit-max-indirect N] [--breadcrumbs]\n"
+                 "                     [--dawn-trim on|off]\n"
                  "                     [--shader-pack <file.wgsl.pack>] [--input-script <file>] [--host-input]\n"
                  "                     [--record-input <file>] [--keymap <file>]\n"
                  "                     [--wgpu-features <mask>] [--audio-dump <file.wav>] [--audio-out]\n"
@@ -691,6 +693,10 @@ bool parse(int argc, char** argv, Options& o) {
             const long long val = std::strtoll(argv[++i], &end, 10);
             if (!end || *end || val < 0 || val > 0xffffffffll) return false;
             (a == "--submit-max-passes" ? o.submit_max_passes : o.submit_max_indirect) = val;
+        } else if (a == "--dawn-trim" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            if (v != "on" && v != "off") return false;
+            o.dawn_trim = v == "on";
         } else if (a == "--breadcrumbs") {
             o.breadcrumbs = true;
         } else if (a == "--split-passes") {
@@ -1893,6 +1899,7 @@ bool start_live_window() {
     if (g_options.submit_max_passes >= 0) options.submit_max_passes = static_cast<uint32_t>(g_options.submit_max_passes);
     if (g_options.submit_max_indirect >= 0) options.submit_max_indirect = static_cast<uint32_t>(g_options.submit_max_indirect);
     options.breadcrumbs = g_options.breadcrumbs;
+    options.dawn_trim = g_options.dawn_trim;
     if (g_options.compute_pass_max_dispatches >= 0) options.compute_pass_max_dispatches = static_cast<uint32_t>(g_options.compute_pass_max_dispatches);
     if (g_options.submit_budget_ms >= 0) options.submit_budget_ns = static_cast<uint64_t>(g_options.submit_budget_ms) * 1000000ull;
     if (g_options.submit_worst_budget_ms >= 0) options.submit_worst_budget_ns = static_cast<uint64_t>(g_options.submit_worst_budget_ms) * 1000000ull;
