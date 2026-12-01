@@ -294,7 +294,7 @@ written atomically; `--pipeline-replay off` disables it). Recipe: **first run re
 .	ools\play_native.ps1 -ShaderPack <pack> -Prewarm    # 2. compiles the recorded pipelines into the Dawn cache, then plays
 ```
 
-`-Prewarm` runs `pg6_native_exec --prewarm-only --pack <pack>` (no game boot; prints the replay counters) first. In one
+`-Prewarm` runs `pg6_native_exec --prewarm-only --pack <pack> --title <exe file name> --dawn-cache <dir>` (no game boot; prints the replay counters) first. Title and cache dir are the ones the play run uses (the exe file name, e.g. `game_scarlett_master.exe` -> `%LOCALAPPDATA%\playgta6\dawn-cache\game_scarlett_master_exe`; `-ExtraArgs '--dawn-cache,<dir>'` / `--name` / `--pipeline-replay` are honored, so pass the same ones to both steps). With no recorded `pipeline-replay-*.pg6r` for that title it fails with a message to play once normally first. In one
 measured run it cut the pipeline wait from 101 s to 2.2 s and the draws skipped for a pending pipeline from 112,908 to 0
 (heavy ms/frame 411 -> 311). Replaying at boot inside the run (`--pipeline-replay-threads N`, off by default) was not a clear
 win; a title request for a pipeline a replay thread is still compiling joins that compile instead of starting a second one.

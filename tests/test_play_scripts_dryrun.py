@@ -25,7 +25,7 @@ class PlayScriptsDryRunTests(unittest.TestCase):
         (staged / "s.pack").write_bytes(b"x")
 
     def run_script(self, name: str, *args: str, **env: str) -> str:
-        e = dict(os.environ, GIT_TERMINAL_PROMPT="0", PLAYGTA6_EXE="C:\fake\game.exe", GTA6_GAME_DIR="C:\fake\pkg", **env)
+        e = {**dict(os.environ, GIT_TERMINAL_PROMPT="0", PLAYGTA6_EXE="C:\fake\game.exe", GTA6_GAME_DIR="C:\fake\pkg"), **env}
         r = subprocess.run(
             [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
              str(REPO_ROOT / "tools" / name), "-DryRun", *args],
@@ -119,6 +119,46 @@ class PlayScriptsDryRunTests(unittest.TestCase):
         self.assertIn("-- --skip-shader 0x1d5ef96dc60f41ea", out)
         self.assertEqual(out.count("--skip-shader"), 1)
         self.assertIn("--overlay", out)
+
+    def _prewarm_fixture(self) -> Path:
+        (self.tmp / "pg6_native_exec.exe").write_bytes(b"x")  # dry run only locates it
+        la = self.tmp / "la"
+        la.mkdir(exist_ok=True)
+        return la
+
+    def test_play_native_prewarm_uses_the_play_runs_title_and_cache(self) -> None:
+        la = self._prewarm_fixture()
+        title_dir = la / "playgta6" / "dawn-cache" / "game_scarlett_master_exe"
+        title_dir.mkdir(parents=True)
+        (title_dir / "pipeline-replay-0123456789abcdef.pg6r").write_bytes(b"x")
+        out = self.run_script("play_native.ps1", "-Prebuilt", "-Name", "dry7", "-ShaderPack", str(self.pack), "-Prewarm",
+                              PLAYGTA6_EXE="C:\\fake\\game_scarlett_master.exe",
+                              PLAYGTA6_PREBUILT_DIR=str(self.tmp), LOCALAPPDATA=str(la))
+        self.assertIn(f"[dry-run] pg6_native_exec --prewarm-only --pack {self.pack} --title game_scarlett_master.exe "
+                      f"--dawn-cache {la / 'playgta6' / 'dawn-cache'}", out)
+
+    def test_play_native_prewarm_follows_extra_args_cache_dir(self) -> None:
+        la = self._prewarm_fixture()
+        cache = self.tmp / "mycache"
+        (cache / "game_scarlett_master_exe").mkdir(parents=True)
+        (cache / "game_scarlett_master_exe" / "pipeline-replay-0123456789abcdef.pg6r").write_bytes(b"x")
+        out = self.run_script("play_native.ps1", "-Prebuilt", "-Name", "dry8", "-ShaderPack", str(self.pack), "-Prewarm",
+                              "-ExtraArgs", f"--dawn-cache,{cache}",
+                              PLAYGTA6_EXE="C:\\fake\\game_scarlett_master.exe",
+                              PLAYGTA6_PREBUILT_DIR=str(self.tmp), LOCALAPPDATA=str(la))
+        self.assertIn(f"--title game_scarlett_master.exe --dawn-cache {cache}", out)
+
+    def test_play_native_prewarm_fails_without_a_recording(self) -> None:
+        la = self._prewarm_fixture()
+        e = dict(os.environ, GIT_TERMINAL_PROMPT="0", PLAYGTA6_EXE="C:\\fake\\game_scarlett_master.exe", GTA6_GAME_DIR="C:\\fake\\pkg",
+                 PLAYGTA6_PREBUILT_DIR=str(self.tmp), LOCALAPPDATA=str(la))
+        r = subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                            str(REPO_ROOT / "tools" / "play_native.ps1"), "-DryRun", "-Prebuilt", "-Name", "dry9",
+                            "-ShaderPack", str(self.pack), "-Prewarm"],
+                           capture_output=True, text=True, timeout=60, cwd=str(self.tmp), env=e)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("no recorded pipelines for title 'game_scarlett_master.exe'", r.stdout + r.stderr)
+        self.assertIn("Play once normally first", r.stdout + r.stderr)
 
     def test_play_local_prebuilt(self) -> None:
         out = self.run_script("play_local.ps1", "-Prebuilt", "-Name", "dry2", "-PrebuiltDir", str(self.tmp))

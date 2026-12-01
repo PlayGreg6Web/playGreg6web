@@ -79,7 +79,7 @@ play_native.ps1: build (if stale) and play natively.
   -Record        save real input to %LOCALAPPDATA%\playgta6\recordings   -Keymap <file>  rebind keys
   -BcpackTables <file>  your own BCPack table file (default env PLAYGTA6_BCPACK_TABLES); without it BCPack textures fail E_NOTIMPL. Docs: docs/BCPACK.md
   -Prebuilt      play the ready-made build (no compile; refresh it with tools\update_prebuilt.ps1)
-  -Prewarm       before playing: compile the pack's recorded pipelines into the Dawn cache (pg6_native_exec --prewarm-only; needs a file from an earlier run). Docs: docs/PLAY_LOCALLY.md "Pipeline prewarm"
+  -Prewarm       before playing: compile the pack's recorded pipelines into the play run's Dawn cache (pg6_native_exec --prewarm-only --title <exe name>; fails unless an earlier run recorded them). Docs: docs/PLAY_LOCALLY.md "Pipeline prewarm"
   -SkipShader h1,h2  skip these shader hashes (one --skip-shader each; quote them: '0x...')
   -SafeSkips     skip the known GPU-hang shader (until the translator fix #2435 lands)
   -ExtraArgs a,b  further playgta6_boot options, appended after `--` (e.g. -ExtraArgs '--overlay'); with -File a lone "--opt,v1,v2" or "--opt v1" string is split into args
@@ -125,6 +125,18 @@ if ($BcpackTables) {
     & python (Join-Path $PSScriptRoot "check_bcpack_tables.py") $BcpackTables
     if ($LASTEXITCODE -ne 0) { throw "BCPack tables file $BcpackTables failed the layout check (see above and docs/BCPACK.md)." }
 }
+# `powershell -File ... -ExtraArgs 'a','b'` hands the script the single string "a,b" (only -Command builds the array):
+# a lone string is split at whitespace (quotes group) and at a comma after an option name or before the next --option,
+# so `--screenshot-at,600,1200` becomes `--screenshot-at` `600,1200`. A real array is passed through verbatim.
+if (@($ExtraArgs).Count -eq 1 -and "$($ExtraArgs[0])" -match '\s|["'']|^-{1,2}[A-Za-z][\w-]*,|,--') {
+    $split = @()
+    foreach ($m in [regex]::Matches("$($ExtraArgs[0])", '(?:"[^"]*"|''[^'']*''|[^\s"''])+')) {
+        $t = $m.Value -replace '"([^"]*)"', '$1' -replace "'([^']*)'", '$1'
+        while ($t -match '^(-{1,2}[A-Za-z][\w-]*),(.+)$') { $split += $Matches[1]; $t = $Matches[2] }
+        $split += @($t -split ',(?=--)')
+    }
+    $ExtraArgs = $split
+}
 if ($Prewarm) {
     # A normal run records the title's pipelines next to the Dawn cache; this compiles them into the cache before
     # the game starts, so the first minutes of play do not wait on pipeline compiles.
@@ -140,10 +152,38 @@ if ($Prewarm) {
             $pg6exec = Get-ChildItem -LiteralPath $BuildDir -Recurse -Filter "pg6_native_exec.exe" -ErrorAction Stop | Select-Object -First 1
         }
     }
-    if ($DryRun) { Write-Host "[dry-run] pg6_native_exec --prewarm-only --pack $ShaderPack" }
+    # Same cache the play run will use: run_native_boot.py hands the harness `--name <exe file name>` (the Dawn cache title) and the
+    # harness's `--dawn-cache` / `--pipeline-replay` come from -ExtraArgs, so read all three from the same places.
+    function Get-ExtraArg([string]$opt) {
+        $a = @($ExtraArgs | ForEach-Object { "$_" })
+        for ($i = $a.Count - 2; $i -ge 0; $i--) { if ($a[$i] -eq $opt) { return $a[$i + 1] } }   # the last one wins, as in the harness
+        return $null
+    }
+    $title = Get-ExtraArg "--name"
+    if (-not $title) { $title = Split-Path -Leaf $Exe }
+    $dawnCache = Get-ExtraArg "--dawn-cache"
+    if ($dawnCache -eq "off") { throw "-Prewarm: -ExtraArgs has '--dawn-cache off', so the play run has no Dawn cache to warm." }
+    if (-not $dawnCache) {
+        if (-not $env:LOCALAPPDATA) { throw "-Prewarm: LOCALAPPDATA is not set; pass -ExtraArgs '--dawn-cache','<dir>' (the same dir for the play run)." }
+        $dawnCache = Join-Path $env:LOCALAPPDATA "playgta6\dawn-cache"
+    }
+    $replayFile = Get-ExtraArg "--pipeline-replay"
+    if ($replayFile -eq "off") { throw "-Prewarm: -ExtraArgs has '--pipeline-replay off', so nothing is recorded to prewarm from." }
+    $safe = $title -replace '[^A-Za-z0-9_-]', '_'   # BlobCache::sanitize: 48 chars at most, "x" when empty
+    if ($safe.Length -gt 48) { $safe = $safe.Substring(0, 48) }
+    if (-not $safe) { $safe = "x" }
+    $titleDir = Join-Path $dawnCache $safe
+    $recorded = if ($replayFile) { Test-Path -LiteralPath $replayFile -PathType Leaf }
+                else { [bool](Get-ChildItem -LiteralPath $titleDir -Filter "pipeline-replay-*.pg6r" -ErrorAction SilentlyContinue | Select-Object -First 1) }
+    if (-not $recorded) {
+        throw "-Prewarm: no recorded pipelines for title '$title' ($(if ($replayFile) { $replayFile } else { Join-Path $titleDir 'pipeline-replay-<pack id>.pg6r' })). Play once normally first (without -Prewarm) so the run records them, then use -Prewarm."
+    }
+    $prewarmArgs = @("--prewarm-only", "--pack", $ShaderPack, "--title", $title, "--dawn-cache", $dawnCache)
+    if ($replayFile) { $prewarmArgs += @("--pipeline-replay", $replayFile) }
+    if ($DryRun) { Write-Host "[dry-run] pg6_native_exec $($prewarmArgs -join ' ')" }
     else {
-        Write-Host "[prewarm] pg6_native_exec --prewarm-only --pack $ShaderPack"
-        & $pg6exec.FullName --prewarm-only --pack $ShaderPack
+        Write-Host "[prewarm] pg6_native_exec $($prewarmArgs -join ' ')"
+        & $pg6exec.FullName @prewarmArgs
         if ($LASTEXITCODE -ne 0) { Write-Warning "[prewarm] exited $LASTEXITCODE; playing without it" }
     }
 }
@@ -176,18 +216,6 @@ foreach ($h in (@($SkipShader) + $(if ($SafeSkips) { $SafeSkipShaders } else { @
 }
 $tail = @()
 foreach ($h in $skips) { $tail += @("--skip-shader", $h) }
-# `powershell -File ... -ExtraArgs 'a','b'` hands the script the single string "a,b" (only -Command builds the array):
-# a lone string is split at whitespace (quotes group) and at a comma after an option name or before the next --option,
-# so `--screenshot-at,600,1200` becomes `--screenshot-at` `600,1200`. A real array is passed through verbatim.
-if (@($ExtraArgs).Count -eq 1 -and "$($ExtraArgs[0])" -match '\s|["'']|^-{1,2}[A-Za-z][\w-]*,|,--') {
-    $split = @()
-    foreach ($m in [regex]::Matches("$($ExtraArgs[0])", '(?:"[^"]*"|''[^'']*''|[^\s"''])+')) {
-        $t = $m.Value -replace '"([^"]*)"', '$1' -replace "'([^']*)'", '$1'
-        while ($t -match '^(-{1,2}[A-Za-z][\w-]*),(.+)$') { $split += $Matches[1]; $t = $Matches[2] }
-        $split += @($t -split ',(?=--)')
-    }
-    $ExtraArgs = $split
-}
 $tail += $ExtraArgs
 if ($tail.Count) { $argv += "--"; $argv += $tail }
 $inputPlan = if ($InputScript -eq "none") { "host input (keyboard/pad) only" } else { "script $InputScript first, then host input (keyboard/pad) takes over at its end or at your first key/pad press" }
