@@ -3,11 +3,17 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#if defined(_WIN32)
+#include <windows.h>
+#include <psapi.h>
+#endif
 
 namespace {
 
@@ -23,6 +29,39 @@ void check(bool ok, const char* what) {
 struct alignas(256) Wide {
     unsigned char bytes[256];
 };
+
+#if defined(_WIN32)
+// A huge block (above mimalloc's large-object size) whose commit fails must come back as nullptr, not
+// as reserved-only memory: mimalloc 2.1.7 kept only a huge segment's info area committed when its
+// arena commit failed and faulted on the first write of the block (a boot at the host's commit limit
+// died with a host access violation in mi_page_free_list_extend). The commit is made to fail by
+// capping this process's commit with a job object, after a forced collect has decommitted the freed
+// memory the block could otherwise reuse. Last in main: the cap stays.
+void huge_block_under_commit_cap() {
+    mi_collect(true);
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+        check(false, "GetProcessMemoryInfo");
+        return;
+    }
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit{};
+    limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+    limit.ProcessMemoryLimit = pmc.PrivateUsage + (size_t{8} << 20);
+    if (job == nullptr || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limit, sizeof(limit)) ||
+        !AssignProcessToJobObject(job, GetCurrentProcess())) {
+        check(false, "commit cap (job object)");
+        return;
+    }
+    constexpr size_t kHuge = size_t{28} << 20;  // more than the 8 MiB the cap leaves
+    char* block = new (std::nothrow) char[kHuge];
+    if (block != nullptr) {
+        std::memset(block, 1, kHuge);  // (would have to be committed after all)
+        delete[] block;
+    }
+    check(block == nullptr, "a huge new over the commit cap returns nullptr");
+}
+#endif
 
 }  // namespace
 
@@ -53,6 +92,10 @@ int main() {
     check(mi_is_in_heap_region(m.at(500).data()), "std::string storage is a mimalloc block");
     auto shared = std::make_shared<std::vector<int>>(4096, 1);
     check(mi_is_in_heap_region(shared.get()), "make_shared storage is a mimalloc block");
+
+#if defined(_WIN32)
+    huge_block_under_commit_cap();
+#endif
 
     if (g_failures == 0) std::printf("test_host_alloc: ok\n");
     return g_failures == 0 ? 0 : 1;

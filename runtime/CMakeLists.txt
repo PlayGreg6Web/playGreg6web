@@ -167,6 +167,9 @@ endif()
 # containers) go through mimalloc instead of the process heap. The live executor thread spent ~15% of a
 # heavy frame in NT-heap malloc/free. Only operator new / delete are replaced (os/host_new_delete.cpp,
 # linked through playgta6_host_alloc); malloc and the guest's memory are untouched.
+# 2.5.5, not 2.1.7: 2.1.7 handed out a huge block whose arena commit had failed (host at its commit
+# limit) with only the segment's info area committed, so the first write faulted
+# (tests/test_host_alloc.cpp, huge_block_under_commit_cap).
 option(PLAYGTA6_MIMALLOC "Route the native harness's operator new / delete through mimalloc (Windows)" ON)
 if(PLAYGTA6_MIMALLOC AND WIN32 AND NOT EMSCRIPTEN)
     include(FetchContent)
@@ -176,8 +179,8 @@ if(PLAYGTA6_MIMALLOC AND WIN32 AND NOT EMSCRIPTEN)
     set(MI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
     set(MI_BUILD_STATIC ON CACHE BOOL "" FORCE)
     FetchContent_Declare(mimalloc
-        URL https://github.com/microsoft/mimalloc/archive/refs/tags/v2.1.7.tar.gz
-        URL_HASH SHA256=0eed39319f139afde8515010ff59baf24de9e47ea316a315398e8027d198202d
+        URL https://github.com/microsoft/mimalloc/archive/refs/tags/v2.5.5.tar.gz
+        URL_HASH SHA256=cf085da70eec8f57ff8e82b48c537de07351302152c5bd313fa71e6e7fbf4d52
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
     FetchContent_MakeAvailable(mimalloc)
