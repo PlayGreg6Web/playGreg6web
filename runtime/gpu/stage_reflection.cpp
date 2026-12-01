@@ -686,7 +686,7 @@ struct ParsedCbDword {
         }
         if (index_offset_present) {
             if (!index_offset_obj || !index_offset_sgpr_ok || !index_offset_stride_ok ||
-                index_offset_stride == 0 || (index_offset_stride % 4u) != 0) {
+                !d3d::is_valid_cb_index_stride(index_offset_stride)) {
                 return false;
             }
             ext->cb_index_user_sgpr = index_offset_user_sgpr;
@@ -2815,7 +2815,9 @@ std::string binding_key(const ReflectedBinding& b) {
         case ReflectedSource::CbvIndexedSamplerHeap:
         case ReflectedSource::CbvIndexedResourceHeap: {
             std::string off = "[" + std::to_string(b.cb_byte_offset());
-            if (b.cb_index_stride() != 0) {
+            if (b.cb_index_stride() == 1u) {
+                off += " + (s" + std::to_string(b.cb_index_user_sgpr()) + " & ~3)";
+            } else if (b.cb_index_stride() != 0) {
                 off += " + s" + std::to_string(b.cb_index_user_sgpr()) + " * " + std::to_string(b.cb_index_stride());
             }
             off += "]";
@@ -2836,7 +2838,9 @@ std::string binding_key(const ReflectedBinding& b) {
                             : b.cbv() == ReflectedCbv::RootConstants ? std::string("root constants")
                                                                      : "table + " + std::to_string(b.table_byte_offset())) +
                            " at s" + std::to_string(b.user_sgpr()) + ")[" + std::to_string(b.cb_byte_offset());
-                if (b.cb_index_stride() != 0) {
+                if (b.cb_index_stride() == 1u) {
+                    base_str += " + (s" + std::to_string(b.cb_index_user_sgpr()) + " & ~3)";
+                } else if (b.cb_index_stride() != 0) {
                     base_str += " + s" + std::to_string(b.cb_index_user_sgpr()) + " * " +
                                 std::to_string(b.cb_index_stride());
                 }
@@ -3247,8 +3251,9 @@ bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const Reflect
     uint32_t idx_param = d3d::kNoIndex;
     uint32_t idx_dword = 0;
     if (b_cb_index_stride != 0) {
-        if (b_cb_index_stride % 4 != 0) {
-            *why = "index_offset stride " + std::to_string(b_cb_index_stride) + " is not dword-aligned";
+        if (!d3d::is_valid_cb_index_stride(b_cb_index_stride)) {
+            *why = "index_offset stride " + std::to_string(b_cb_index_stride) +
+                   " must be 1 or dword-aligned";
             return false;
         }
         const int idx_pi = root_constant_for_user_sgpr(rs, compute, b_cb_index_user_sgpr, &idx_dword, base);

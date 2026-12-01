@@ -13,10 +13,11 @@ sidecar only when its reflection carries the join keys the runtime needs:
     stage builds from constants; the runtime decodes them) |
     {cbv_indexed_resource_heap | cbv_indexed_sampler_heap: {cbv: {user_sgpr, root_descriptor: true} |
     {user_sgpr, table_byte_offset} | {user_sgpr, root_constants: true}, byte_offset, shift,
-    bit_offset?, mask?, stride?}} (G62 / #482: SM 6.6 bindless, the heap index is the dword at
-    byte_offset of a constant buffer, read by the runtime at draw time) |
+    bit_offset?, mask?, stride?, index_offset?: {user_sgpr, stride (1 | positive multiple of 4)}}}
+    (G62 / #482 / #663: SM 6.6 bindless, the heap index is the dword at eff_byte_offset of a
+    constant buffer, read by the runtime at draw time) |
     {lane_indexed_resource_heap | lane_indexed_sampler_heap: {max_count (1..256), shift, stride?,
-    window_base?: {cbv: <as above>, byte_offset, bit_offset?, mask?}}} (G62 / #482: per-lane
+    window_base?: {cbv: <as above>, byte_offset, bit_offset?, mask?, index_offset?}}} (G62 / #482: per-lane
     (VGPR / waterfall) bindless, a window of max_count heap descriptors read as a binding_array;
     kept and counted, the runtime refuses the join with a counted reason until it binds arrays) |
     {rt_arena: true} (group 3, bindings 16..21; runtime-owned RT arena prelude binding) |
@@ -273,9 +274,23 @@ def _normalize_stage_params(raw_params: Any) -> list[dict[str, int]] | None:
     return normalized
 
 
+def _cb_index_offset_ok(index_offset: Any) -> bool:
+    """Whether optional `index_offset` is `{user_sgpr: u32, stride: 1 | positive multiple of 4}` (#663)."""
+    if not isinstance(index_offset, dict):
+        return False
+    user_sgpr = index_offset.get("user_sgpr")
+    stride = index_offset.get("stride")
+    return (
+        _u32(user_sgpr)
+        and _u32(stride)
+        and (stride == 1 or (stride > 0 and stride % 4 == 0))
+    )
+
+
 def _cb_dword_ok(heap: dict[str, Any]) -> bool:
     """Whether `heap` names a CB dword: cbv {user_sgpr, one of root_descriptor / root_constants /
-    table_byte_offset}, a dword-aligned byte_offset, optional bit_offset < 32 and non-zero mask."""
+    table_byte_offset}, a dword-aligned byte_offset, optional bit_offset < 32, non-zero mask, and
+    optional index_offset {user_sgpr, stride: 1 | positive multiple of 4}."""
     if not isinstance(heap.get("cbv"), dict):
         return False
     cbv = heap["cbv"]
@@ -288,7 +303,11 @@ def _cb_dword_ok(heap: dict[str, Any]) -> bool:
     if not _u32(byte_offset) or byte_offset % 4 != 0:
         return False
     bit_offset, mask = heap.get("bit_offset", 0), heap.get("mask", 0xFFFFFFFF)
-    return _u32(bit_offset) and bit_offset < 32 and _u32(mask) and mask != 0
+    if not (_u32(bit_offset) and bit_offset < 32 and _u32(mask) and mask != 0):
+        return False
+    if "index_offset" in heap and not _cb_index_offset_ok(heap["index_offset"]):
+        return False
+    return True
 
 
 def lane_heap_source_ok(source: dict[str, Any]) -> bool | None:

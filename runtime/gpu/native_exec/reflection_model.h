@@ -919,8 +919,9 @@ inline void parse_cbv_dword_spec(const Json* body, const std::string& path) {
         if (!is_u32_int(io->get("user_sgpr")))
             fail("index_offset.user_sgpr must be a non-negative uint32 safe integer", path + ".index_offset.user_sgpr");
         const Json* st = io->get("stride");
-        if (!is_u32_int(st) || as_u32(st) == 0 || as_u32(st) % 4 != 0)
-            fail("index_offset.stride must be a positive dword-aligned uint32 integer", path + ".index_offset.stride");
+        const uint32_t stride_val = is_u32_int(st) ? as_u32(st) : 0u;
+        if (!is_u32_int(st) || (stride_val != 1u && (stride_val == 0u || stride_val % 4u != 0u)))
+            fail("index_offset.stride must be 1 or a positive dword-aligned uint32 integer", path + ".index_offset.stride");
     }
 }
 

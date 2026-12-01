@@ -917,9 +917,12 @@ struct ShaderBinding {
     uint32_t cb_byte_offset = 0;
     uint32_t cb_bit_offset = 0;
     uint32_t cb_mask = 0xffffffffu;
-    // Optional root-constant struct-array offset (PR #2638 "index_offset"): when cb_index_stride != 0,
-    // the effective CB byte offset is cb_byte_offset + root_const(cb_index_parameter, cb_index_dword)
-    // * cb_index_stride (64-bit arithmetic, bounds-checked against the CBV size). 0 = absent.
+    // Optional root-constant struct-array or byte-offset CBV indexing (PR #2638 "index_offset",
+    // #663, #2419): when cb_index_stride != 0, the effective CB byte offset is:
+    // - cb_index_stride == 1: cb_byte_offset + (root_const(cb_index_parameter, cb_index_dword) & ~3u)
+    //   (matching RDNA2 `s_and_b32 sRC, sRC, -4` -> `s_buffer_load_*`),
+    // - cb_index_stride % 4 == 0: cb_byte_offset + root_const(...) * cb_index_stride
+    // (64-bit arithmetic, bounds-checked against the CBV size). 0 = absent.
     uint32_t cb_index_parameter = kNoIndex;
     uint32_t cb_index_dword = 0;
     uint32_t cb_index_stride = 0;
@@ -945,6 +948,12 @@ struct ShaderBinding {
     uint8_t unresolved_reason = 0;
     SamplerDesc sampler{};
 };
+
+// Valid non-zero CBV root-constant index_offset stride (#663, #2419):
+// 1 (dword-masked byte offset `(rc & ~3u) + byte_offset`) or a positive multiple of 4.
+constexpr bool is_valid_cb_index_stride(uint32_t stride) noexcept {
+    return stride == 1u || (stride != 0u && (stride % 4u) == 0u);
+}
 
 // Two joins bind the same descriptor.
 inline bool same_join(const ShaderBinding& a, const ShaderBinding& b) noexcept {

@@ -4177,6 +4177,254 @@ void test_cbv_root_index_offset() {
     CHECK(huge.bind_group->entries[0].kind == d3d::BindResourceKind::Null);
 }
 
+// #663, #2419: Byte-stride (`stride: 1`) CBV root-constant index_offset across parsing, joining,
+// multi-stage collision checks, and runtime `(rc & ~3u) + byte_offset` evaluation.
+void test_cbv_root_index_offset_byte_stride() {
+    const char* doc = R"({
+  "schema": "playgta6-stage-reflection", "version": 3,
+  "stages": {
+    "0x000000000000b602": {
+      "stage": "fragment",
+      "bindings": [
+        {"group": 0, "binding": 0, "kind": "texture", "view_dimension": "2d",
+         "source": {"cbv_indexed_resource_heap": {
+             "cbv": {"user_sgpr": 8, "table_byte_offset": 64},
+             "byte_offset": 16, "shift": 5, "stride": 32,
+             "index_offset": {"user_sgpr": 12, "stride": 1}}}},
+        {"group": 0, "binding": 1, "kind": "sampler",
+         "source": {"cbv_indexed_sampler_heap": {
+             "cbv": {"user_sgpr": 9, "root_descriptor": true},
+             "byte_offset": 4, "shift": 4,
+             "index_offset": {"user_sgpr": 13, "stride": 1}}}},
+        {"group": 0, "binding": 2, "kind": "texture", "view_dimension": "2d",
+         "source": {"lane_indexed_resource_heap": {
+             "max_count": 4, "shift": 5, "stride": 32,
+             "window_base": {
+                 "cbv": {"user_sgpr": 8, "table_byte_offset": 64},
+                 "byte_offset": 20, "bit_offset": 0, "mask": 255,
+                 "index_offset": {"user_sgpr": 12, "stride": 1}}}}},
+        {"group": 0, "binding": 3, "kind": "sampler",
+         "source": {"lane_indexed_sampler_heap": {
+             "max_count": 2, "shift": 4,
+             "window_base": {
+                 "cbv": {"user_sgpr": 9, "root_descriptor": true},
+                 "byte_offset": 8,
+                 "index_offset": {"user_sgpr": 13, "stride": 1}}}}}
+      ]
+    }
+  }
+})";
+    StageReflectionIndex index;
+    std::string error;
+    CHECK(parse_stage_reflection_json(doc, &index, &error));
+    CHECK(error.empty());
+    const StageReflection& ps = index.at(0xb602);
+    CHECK(ps.bindings.size() == 4);
+    CHECK(ps.bindings[0].cb_index_user_sgpr() == 12 && ps.bindings[0].cb_index_stride() == 1);
+    CHECK(ps.bindings[1].cb_index_user_sgpr() == 13 && ps.bindings[1].cb_index_stride() == 1);
+    CHECK(ps.bindings[2].cb_index_user_sgpr() == 12 && ps.bindings[2].cb_index_stride() == 1);
+    CHECK(ps.bindings[3].cb_index_user_sgpr() == 13 && ps.bindings[3].cb_index_stride() == 1);
+
+    // Reject invalid strides (0, 2, 3, 5, 6, 7) on cbv_indexed_*_heap and lane_indexed_*_heap.
+    for (uint32_t bad_stride : {0u, 2u, 3u, 5u, 6u, 7u}) {
+        const std::string bad_cbv =
+            std::string(R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"cbv_indexed_resource_heap":{"cbv":{"user_sgpr":8,"root_descriptor":true},"byte_offset":0,"shift":5,"index_offset":{"user_sgpr":12,"stride":)") +
+            std::to_string(bad_stride) + "}}}]}}}";
+        StageReflectionIndex rejected;
+        error.clear();
+        CHECK(!parse_stage_reflection_json(bad_cbv, &rejected, &error));
+        CHECK(!error.empty());
+
+        const std::string bad_lane =
+            std::string(R"({"schema":"playgta6-stage-reflection","version":3,"stages":{"0x1":{"stage":"fragment","bindings":[{"group":0,"binding":0,"kind":"texture","source":{"lane_indexed_resource_heap":{"max_count":4,"shift":5,"window_base":{"cbv":{"user_sgpr":8,"root_descriptor":true},"byte_offset":0,"index_offset":{"user_sgpr":12,"stride":)") +
+            std::to_string(bad_stride) + "}}}}]}}}";
+        error.clear();
+        CHECK(!parse_stage_reflection_json(bad_lane, &rejected, &error));
+        CHECK(!error.empty());
+    }
+
+    // Graphics root signature (base s8):
+    //   p0: DescriptorTable at s8 (1 dword)
+    //   p1: Root Cbv at s9..s10 (2 dwords)
+    //   p2: Constants32Bit (8 dwords) at s11..s18 (dword 0=s11, 1=s12, 2=s13, ...)
+    d3d::RootSignatureDesc rs;
+    rs.flags = d3d::RootSignatureFlags::CbvSrvUavHeapDirectlyIndexed |
+               d3d::RootSignatureFlags::SamplerHeapDirectlyIndexed;
+    {
+        d3d::RootParameterDesc p0;
+        p0.parameter_type = d3d::RootParameterType::DescriptorTable;
+        d3d::DescriptorRangeDesc r;
+        r.range_type = d3d::DescriptorRangeType::Cbv;
+        r.num_descriptors = 8;
+        p0.ranges.push_back(r);
+        rs.parameters.push_back(p0);
+
+        d3d::RootParameterDesc p1;
+        p1.parameter_type = d3d::RootParameterType::Cbv;
+        p1.shader_register = 0;
+        p1.register_space = 1;
+        rs.parameters.push_back(p1);
+
+        d3d::RootParameterDesc p2;
+        p2.parameter_type = d3d::RootParameterType::Constants32Bit;
+        p2.shader_register = 1;
+        p2.register_space = 1;
+        p2.num_32bit_values = 8;
+        rs.parameters.push_back(p2);
+    }
+
+    // Join pixel stage with stride=1 cleanly and verify layout join fields.
+    bridge::PipelineLayoutDesc layout;
+    std::string report;
+    JoinOptions opts;
+    opts.binding_arrays = true;
+    CHECK(join_pipeline_layout(rs, false, {{GpuShaderStageBits::Fragment, &ps}}, &layout, &report, nullptr, opts));
+    const bridge::LayoutBinding* b0 = find(layout, 0, 0);
+    const bridge::LayoutBinding* b1 = find(layout, 0, 1);
+    const bridge::LayoutBinding* b2 = find(layout, 0, 2);
+    CHECK(b0 != nullptr && b0->join.cb_index_parameter == 2 && b0->join.cb_index_dword == 1 &&
+          b0->join.cb_index_stride == 1 && b0->join.cb_byte_offset == 16 && b0->join.cb_table_slot == 2);
+    CHECK(b1 != nullptr && b1->join.cb_index_parameter == 2 && b1->join.cb_index_dword == 2 &&
+          b1->join.cb_index_stride == 1 && b1->join.cb_byte_offset == 4);
+    CHECK(b2 != nullptr && b2->join.cb_index_parameter == 2 && b2->join.cb_index_dword == 1 &&
+          b2->join.cb_index_stride == 1 && b2->join.array_size == 4);
+
+    // Programmatically injected invalid stride (3) is rejected by join_cb_dword with diagnostic.
+    {
+        StageReflection bad_join;
+        bad_join.stage = ReflectedStage::Fragment;
+        ReflectedBinding rb = ps.bindings[0];
+        rb.set_cb_index_stride(3);
+        bad_join.bindings.push_back(rb);
+        bridge::PipelineLayoutDesc unused;
+        std::string bad_report;
+        CHECK(!join_pipeline_layout(rs, false, {{GpuShaderStageBits::Fragment, &bad_join}}, &unused, &bad_report));
+        CHECK(bad_report.find("must be 1 or dword-aligned") != std::string::npos);
+    }
+
+    // Multi-stage collision: stride=4 (VS) vs stride=1 (FS) at the same slot must disagree and format (s12 & ~3).
+    {
+        StageReflection vs_s4;
+        vs_s4.stage = ReflectedStage::Vertex;
+        ReflectedBinding vb = ps.bindings[0];
+        vb.set_cb_index_stride(4);
+        vs_s4.bindings.push_back(vb);
+
+        StageReflection ps_s1;
+        ps_s1.stage = ReflectedStage::Fragment;
+        ps_s1.bindings.push_back(ps.bindings[0]);
+
+        bridge::PipelineLayoutDesc unused;
+        std::string diff_report;
+        CHECK(!join_pipeline_layout(
+            rs, false, {{GpuShaderStageBits::Vertex, &vs_s4}, {GpuShaderStageBits::Fragment, &ps_s1}}, &unused,
+            &diff_report));
+        CHECK(diff_report.find("disagree on this binding") != std::string::npos);
+        CHECK(diff_report.find("[16 + (s12 & ~3)]") != std::string::npos);
+
+        // Identical stride=1 merges cleanly across VS + FS.
+        vs_s4.bindings[0].set_cb_index_stride(1);
+        bridge::PipelineLayoutDesc merged;
+        std::string merged_report;
+        CHECK(join_pipeline_layout(
+            rs, false, {{GpuShaderStageBits::Vertex, &vs_s4}, {GpuShaderStageBits::Fragment, &ps_s1}}, &merged,
+            &merged_report));
+        const bridge::LayoutBinding* mb = find(merged, 0, 0);
+        CHECK(mb != nullptr && mb->join.cb_index_stride == 1 &&
+              mb->entry.visibility == (GpuShaderStageBits::Vertex | GpuShaderStageBits::Fragment));
+    }
+
+    // End-to-end runtime evaluation: BindGroupPlan + BindGroupCache evaluates (rc & ~3u) + byte_offset.
+    struct ByteStrideCbMemory final : d3d::DescriptorSlotSource {
+        std::map<uint64_t, uint32_t> dwords;
+        bool reads(const d3d::DescriptorHeap&) const noexcept override { return false; }
+        d3d::ViewDescriptor view(const d3d::DescriptorHeap&, uint32_t, d3d::DescriptorRangeType) const override {
+            return {};
+        }
+        bool sampler(const d3d::DescriptorHeap&, uint32_t, d3d::SamplerDesc*) const override { return false; }
+        bool snapshot(const d3d::DescriptorHeap&, uint32_t, uint32_t, std::vector<uint8_t>*) const override {
+            return false;
+        }
+        bool read_gpu_memory(uint64_t gpu_va, void* dst, size_t size) const override {
+            if (size != 4) return false;
+            const auto it = dwords.find(gpu_va);
+            if (it == dwords.end()) return false;
+            std::memcpy(dst, &it->second, 4);
+            return true;
+        }
+    };
+    auto va_resolver = [](void*, uint64_t va, d3d::GpuVaResolution* out) -> bool {
+        if (va == 0) return false;
+        out->resource_id = static_cast<uint32_t>(va >> 16);
+        out->offset = va & 0xffffu;
+        out->resource_size = 0x10000u;
+        return true;
+    };
+
+    d3d::DescriptorHeapRegistry reg;
+    d3d::DescriptorHeap* res_heap = nullptr;
+    d3d::DescriptorHeap* smp_heap = nullptr;
+    CHECK(reg.create_heap({d3d::DescriptorHeapType::CbvSrvUav, 32, true, 0}, &res_heap) == d3d::Status::Ok);
+    CHECK(reg.create_heap({d3d::DescriptorHeapType::Sampler, 8, true, 0}, &smp_heap) == d3d::Status::Ok);
+
+    d3d::RootSignature built_rs;
+    CHECK(d3d::RootSignature::build(rs, &built_rs).ok());
+
+    for (uint32_t i = 0; i < 4; ++i) {
+        d3d::ViewDesc srv;
+        srv.format = 28;
+        srv.dimension = d3d::ViewDimension::Texture2D;
+        CHECK(reg.create_shader_resource_view(900u + i, &srv, res_heap->cpu_handle(10u + i)) == d3d::Status::Ok);
+    }
+    constexpr uint64_t kTableCbvVa = 0x300000ull;
+    // CBV size is 256-byte aligned (D3D12 rule): 256 bytes.
+    d3d::ConstantBufferViewDesc cbv{kTableCbvVa, 256u};
+    CHECK(reg.create_constant_buffer_view(&cbv, res_heap->cpu_handle(2)) == d3d::Status::Ok);
+
+    ByteStrideCbMemory mem;
+    mem.dwords[kTableCbvVa + 16u + 0u] = 10u;   // rc in 0..3 -> 900
+    mem.dwords[kTableCbvVa + 16u + 16u] = 12u;  // rc in 16..19 -> (19 & ~3) = 16 -> 902
+    mem.dwords[kTableCbvVa + 16u + 240u] = 10u; // past 256-byte CBV size (16 + 240 + 4 = 260 > 256)
+
+    const d3d::ShaderBinding joins[] = {b0->join};
+    const d3d::BindGroupPlan plan = d3d::BindGroupPlan::build(built_rs, joins, d3d::WebGpuStage::Fragment);
+    CHECK(plan.unresolved_count() == 0);
+
+    d3d::RootArgumentState st;
+    d3d::BindGroupCache cache;
+    cache.set_slot_source(&mem);
+    d3d::DescriptorHeap* visible[2] = {res_heap, smp_heap};
+    CHECK(st.set_descriptor_heaps(2, visible) == d3d::Status::Ok);
+    CHECK(st.set_root_signature(d3d::BindPoint::Graphics, &built_rs) == d3d::Status::Ok);
+    CHECK(st.set_descriptor_table(d3d::BindPoint::Graphics, 0, res_heap->gpu_handle(0)) == d3d::Status::Ok);
+
+    uint32_t rc[8] = {};
+    rc[1] = 19u;  // s12 -> (19 & ~3) = 16 -> 16 + 16 = 32 -> slot 12 -> res 902
+    CHECK(st.set_root_constants(d3d::BindPoint::Graphics, 2, 8, rc, 0) == d3d::Status::Ok);
+    const d3d::BindGroupLookup g =
+        cache.get_or_build(st, d3d::BindPoint::Graphics, plan, 1, va_resolver, nullptr);
+    CHECK(g.status == d3d::Status::Ok && g.bind_group != nullptr);
+    CHECK(g.bind_group->entries[0].kind == d3d::BindResourceKind::TextureView &&
+          g.bind_group->entries[0].resource_id == 902u);
+
+    // rc = 3 -> (3 & ~3) = 0 -> 16 + 0 = 16 -> slot 10 -> res 900.
+    rc[1] = 3u;
+    CHECK(st.set_root_constants(d3d::BindPoint::Graphics, 2, 8, rc, 0) == d3d::Status::Ok);
+    const d3d::BindGroupLookup g0 =
+        cache.get_or_build(st, d3d::BindPoint::Graphics, plan, 1, va_resolver, nullptr);
+    CHECK(g0.status == d3d::Status::Ok && g0.bind_group != nullptr);
+    CHECK(g0.bind_group->entries[0].kind == d3d::BindResourceKind::TextureView &&
+          g0.bind_group->entries[0].resource_id == 900u);
+
+    // Out-of-bounds byte offset (rc = 240 -> 16 + 240 + 4 = 260 > 256) resolves cleanly to Null.
+    rc[1] = 240u;
+    CHECK(st.set_root_constants(d3d::BindPoint::Graphics, 2, 8, rc, 0) == d3d::Status::Ok);
+    const d3d::BindGroupLookup oob =
+        cache.get_or_build(st, d3d::BindPoint::Graphics, plan, 1, va_resolver, nullptr);
+    CHECK(oob.status == d3d::Status::Ok && oob.bind_group != nullptr &&
+          oob.bind_group->entries[0].kind == d3d::BindResourceKind::Null);
+}
+
 // #2419, #663: Compact StageReflectionIndex, CompactVector, deduplicated extended-source pools,
 // exact all-source equivalence, copy-on-write mutation, thread-safe concurrency, and RAM budget.
 void test_compact_stage_reflection_memory_and_concurrency() {
@@ -5101,6 +5349,7 @@ int main() {
     test_fssm_positional_vertex_inputs();
     test_unresolved_reason_preservation_and_tracking();
     test_cbv_root_index_offset();
+    test_cbv_root_index_offset_byte_stride();
     test_compact_stage_reflection_memory_and_concurrency();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_stage_reflection: %d failure(s)\n", g_failures);

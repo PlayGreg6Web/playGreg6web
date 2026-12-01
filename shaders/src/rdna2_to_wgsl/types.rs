@@ -493,17 +493,32 @@ pub enum CbvRefSource {
     RootConstants { user_sgpr: u32 },
 }
 
-/// Optional root-constant-indexed byte offset added inside a CBV struct array
-/// (`cbv[byte_offset + root_const(user_sgpr) * stride]`, e.g. 336-byte per-pass structs, #663).
+/// Optional root-constant-indexed byte offset added inside a CBV struct array or byte-addressed CBV
+/// (`#663`, `#2419`):
+/// - When `stride` is a positive multiple of 4 (e.g. `336`), the effective byte offset is
+///   `byte_offset + root_const(user_sgpr) * stride`.
+/// - When `stride == 1`, the root constant is a byte offset masked down to dword alignment:
+///   `byte_offset + (root_const(user_sgpr) & !3)` (matching RDNA2 `s_and_b32 sRC, sRC, -4`
+///   feeding `s_buffer_load_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CbvRootIndexOffset {
-    /// Console user-data SGPR carrying the 32-bit root-constant struct array index.
+    /// Console user-data SGPR carrying the 32-bit root-constant index or byte offset.
     pub user_sgpr: u32,
-    /// Constant 4-byte-aligned byte stride between consecutive struct elements (e.g. `336`).
+    /// Element stride in bytes: either `1` (dword-masked byte offset) or a positive multiple of 4
+    /// (e.g. `336`).
     pub stride: u32,
 }
 
-/// Constant-buffer 32-bit dword origin (`(dword_at(cbv, byte_offset + idx*stride) >> bit_offset) & mask`),
+impl CbvRootIndexOffset {
+    /// Whether `stride` is valid under the shared sidecar/runtime ABI: `1` (dword-masked byte
+    /// offset) or a positive multiple of 4 (`stride % 4 == 0`).
+    #[inline]
+    pub const fn is_valid_stride(stride: u32) -> bool {
+        stride == 1 || (stride > 0 && stride % 4 == 0)
+    }
+}
+
+/// Constant-buffer 32-bit dword origin (`(dword_at(cbv, eff_byte_offset) >> bit_offset) & mask`),
 /// used as the optional `window_base` of [`LaneIndexedHeapSource`] (G62 / S63 / #482 / #1394).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CbvDwordSource {
@@ -518,8 +533,10 @@ pub struct CbvDwordSource {
 ///
 /// The runtime computes the 32-bit wrapping heap byte offset as
 /// `((dword_at(cbv, eff_byte_offset) >> bit_offset) & mask) * eff_stride`
-/// where `eff_byte_offset = byte_offset + root_const(index_offset.user_sgpr) * index_offset.stride`
-/// (or simply `byte_offset` when `index_offset` is `None`).
+/// where `eff_byte_offset` is:
+/// - `byte_offset` when `index_offset` is `None`,
+/// - `byte_offset + (root_const(user_sgpr) & !3)` when `index_offset.stride == 1`,
+/// - `byte_offset + root_const(user_sgpr) * index_offset.stride` when `index_offset.stride % 4 == 0`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CbvIndexedHeapSource {
     pub cbv: CbvRefSource,

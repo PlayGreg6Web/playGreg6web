@@ -200,6 +200,91 @@ class SidecarTests(unittest.TestCase):
             self.assertEqual(doc["stages"], {}, source)
             self.assertEqual(skipped, {"malformed lane-indexed heap source": 1}, source)
 
+    def test_cbv_and_lane_index_offset_byte_stride_and_validation(self):
+        # #663 / #2419: optional index_offset supports stride == 1 (dword-masked byte offset)
+        # alongside positive multiples of 4, and rejects 0, 2, 3, 5, 6, 7, non-objects, etc.
+        root_cbv = {"user_sgpr": 10, "root_descriptor": True}
+        valid_sources = [
+            {"cbv_indexed_resource_heap": {"cbv": root_cbv, "byte_offset": 16, "shift": 5,
+                                           "index_offset": {"user_sgpr": 12, "stride": 1}}},
+            {"cbv_indexed_sampler_heap": {"cbv": {"user_sgpr": 8, "table_byte_offset": 64},
+                                          "byte_offset": 4, "shift": 4,
+                                          "index_offset": {"user_sgpr": 13, "stride": 1}}},
+            {"cbv_indexed_resource_heap": {"cbv": root_cbv, "byte_offset": 0, "shift": 5,
+                                           "index_offset": {"user_sgpr": 12, "stride": 336}}},
+            {"lane_indexed_resource_heap": {"max_count": 8, "shift": 5, "window_base": {
+                "cbv": root_cbv, "byte_offset": 8,
+                "index_offset": {"user_sgpr": 14, "stride": 1}}}},
+            {"lane_indexed_sampler_heap": {"max_count": 4, "shift": 4, "window_base": {
+                "cbv": root_cbv, "byte_offset": 12,
+                "index_offset": {"user_sgpr": 15, "stride": 16}}}},
+        ]
+        entry = {
+            "hash_fnv1a64": "0x00000000000000c6",
+            "stage": "fragment",
+            "bindings": [
+                {"group": 0, "binding": i, "kind": "sampler" if "sampler" in next(iter(src)) else "texture",
+                 "source": src}
+                for i, src in enumerate(valid_sources)
+            ],
+        }
+        doc, skipped = sidecar.build([entry])
+        self.assertEqual(skipped, {})
+        self.assertEqual([b["source"] for b in doc["stages"]["0x00000000000000c6"]["bindings"]], valid_sources)
+
+        bad_index_offsets = [
+            None,
+            42,
+            {"stride": 1},
+            {"user_sgpr": 12},
+            {"user_sgpr": -1, "stride": 1},
+            {"user_sgpr": True, "stride": 1},
+            {"user_sgpr": "12", "stride": 1},
+            {"user_sgpr": 12, "stride": 0},
+            {"user_sgpr": 12, "stride": 2},
+            {"user_sgpr": 12, "stride": 3},
+            {"user_sgpr": 12, "stride": 5},
+            {"user_sgpr": 12, "stride": 6},
+            {"user_sgpr": 12, "stride": 7},
+            {"user_sgpr": 12, "stride": 338},
+            {"user_sgpr": 12, "stride": -4},
+            {"user_sgpr": 12, "stride": True},
+            {"user_sgpr": 12, "stride": "1"},
+        ]
+        for idx, bad_io in enumerate(bad_index_offsets):
+            cbv_entry = {
+                "hash_fnv1a64": f"0x{idx + 0x100:016x}",
+                "stage": "fragment",
+                "bindings": [{
+                    "group": 0,
+                    "binding": 0,
+                    "kind": "texture",
+                    "source": {"cbv_indexed_resource_heap": {
+                        "cbv": root_cbv, "byte_offset": 0, "shift": 5, "index_offset": bad_io
+                    }},
+                }],
+            }
+            doc, skipped = sidecar.build([cbv_entry])
+            self.assertEqual(doc["stages"], {}, bad_io)
+            self.assertEqual(skipped, {"malformed CB-indexed heap source": 1}, bad_io)
+
+            lane_entry = {
+                "hash_fnv1a64": f"0x{idx + 0x200:016x}",
+                "stage": "fragment",
+                "bindings": [{
+                    "group": 0,
+                    "binding": 0,
+                    "kind": "texture",
+                    "source": {"lane_indexed_resource_heap": {
+                        "max_count": 4, "shift": 5,
+                        "window_base": {"cbv": root_cbv, "byte_offset": 0, "index_offset": bad_io},
+                    }},
+                }],
+            }
+            doc, skipped = sidecar.build([lane_entry])
+            self.assertEqual(doc["stages"], {}, bad_io)
+            self.assertEqual(skipped, {"malformed lane-indexed heap source": 1}, bad_io)
+
     def test_inline_sampler_is_kept(self):
         # Hand-made GFX10 S#: clamp-to-edge bilinear, linear mips, max LOD 15.
         source = {"inline_sampler": {"sdwords": [0x92, 0x00F00000, 0x08500000, 0]}}

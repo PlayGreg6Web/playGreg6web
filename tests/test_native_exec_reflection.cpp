@@ -732,10 +732,12 @@ void test_cbv_index_offset_validation() {
         }
     };
 
-    // Valid: index_offset with stride=336, stride=4, max u32 values, null, and omitted across all 4 heap kinds.
+    // Valid: index_offset with stride=1 (byte-offset masked down to dword), stride=4, stride=336,
+    // max u32 values, null, and omitted across all 4 heap kinds.
     const std::string valid_extras[] = {
         "",
         R"(,"index_offset":null)",
+        R"(,"index_offset":{"user_sgpr":10,"stride":1})",
         R"(,"index_offset":{"user_sgpr":10,"stride":336})",
         R"(,"index_offset":{"user_sgpr":0,"stride":4})",
         R"(,"index_offset":{"user_sgpr":4294967295,"stride":4294967292})",
@@ -783,13 +785,15 @@ void test_cbv_index_offset_validation() {
                              "lane_indexed_sampler_heap.window_base.index_offset.user_sgpr"));
     }
 
-    // Invalid: missing, zero, unaligned, negative, float, out-of-range, or non-numeric stride.
+    // Invalid: missing, zero, non-1 unaligned, negative, float, out-of-range, or non-numeric stride.
     const char* bad_stride_objs[] = {
         R"({"user_sgpr":10})",
         R"({"user_sgpr":10,"stride":0})",
-        R"({"user_sgpr":10,"stride":1})",
         R"({"user_sgpr":10,"stride":2})",
+        R"({"user_sgpr":10,"stride":3})",
+        R"({"user_sgpr":10,"stride":5})",
         R"({"user_sgpr":10,"stride":6})",
+        R"({"user_sgpr":10,"stride":7})",
         R"({"user_sgpr":10,"stride":338})",
         R"({"user_sgpr":10,"stride":-4})",
         R"({"user_sgpr":10,"stride":4.5})",

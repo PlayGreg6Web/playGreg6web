@@ -2007,6 +2007,184 @@ fn sidecar_cbv_root_index_offset_serializes_and_validates() {
     assert!(bad_unaligned.iter().any(|e| e.contains("index_offset stride")));
 }
 
+#[test]
+fn sidecar_cbv_root_index_offset_byte_stride_round_trips_and_validates() {
+    use crate::rdna2_to_wgsl::{
+        CbvDwordSource, CbvIndexedHeapSource, CbvRefSource, CbvRootIndexOffset,
+        LaneIndexedHeapSource,
+    };
+
+    assert!(CbvRootIndexOffset::is_valid_stride(1));
+    assert!(CbvRootIndexOffset::is_valid_stride(4));
+    assert!(CbvRootIndexOffset::is_valid_stride(336));
+    assert!(CbvRootIndexOffset::is_valid_stride(0xFFFF_FFFC));
+    for bad in [0u32, 2, 3, 5, 6, 7, 9, 10, 338, u32::MAX] {
+        assert!(
+            !CbvRootIndexOffset::is_valid_stride(bad),
+            "stride {bad} must be rejected"
+        );
+    }
+
+    let make_stage = |stride: u32| -> StageReflectionSidecar {
+        let mut sc = StageReflectionSidecar::default();
+        sc.insert_stage(SidecarStageEntry {
+            hash: 0x5678,
+            stage: ShaderStage::Fragment,
+            bindings: vec![
+                SidecarBinding {
+                    group: 0,
+                    binding: 0,
+                    kind: SidecarBindingKind::Texture,
+                    view_dimension: Some("2d"),
+                    sample_type: Some("float"),
+                    multisampled: false,
+                    storage_format: None,
+                    min_binding_size_bytes: None,
+                    source: SidecarBindingSource::CbvIndexedResourceHeap(CbvIndexedHeapSource {
+                        cbv: CbvRefSource::RootDescriptor { user_sgpr: 8 },
+                        byte_offset: 16,
+                        shift: 5,
+                        bit_offset: 0,
+                        mask: u32::MAX,
+                        stride: 32,
+                        index_offset: Some(CbvRootIndexOffset {
+                            user_sgpr: 12,
+                            stride,
+                        }),
+                    }),
+                },
+                SidecarBinding {
+                    group: 0,
+                    binding: 1,
+                    kind: SidecarBindingKind::Sampler,
+                    view_dimension: None,
+                    sample_type: None,
+                    multisampled: false,
+                    storage_format: None,
+                    min_binding_size_bytes: None,
+                    source: SidecarBindingSource::CbvIndexedSamplerHeap(CbvIndexedHeapSource {
+                        cbv: CbvRefSource::Table {
+                            user_sgpr: 8,
+                            table_byte_offset: 64,
+                        },
+                        byte_offset: 4,
+                        shift: 4,
+                        bit_offset: 0,
+                        mask: u32::MAX,
+                        stride: 16,
+                        index_offset: Some(CbvRootIndexOffset {
+                            user_sgpr: 13,
+                            stride,
+                        }),
+                    }),
+                },
+                SidecarBinding {
+                    group: 0,
+                    binding: 2,
+                    kind: SidecarBindingKind::Texture,
+                    view_dimension: Some("2d"),
+                    sample_type: Some("float"),
+                    multisampled: false,
+                    storage_format: None,
+                    min_binding_size_bytes: None,
+                    source: SidecarBindingSource::LaneIndexedResourceHeap(LaneIndexedHeapSource {
+                        max_count: 8,
+                        shift: 5,
+                        stride: 32,
+                        window_base: Some(CbvDwordSource {
+                            cbv: CbvRefSource::RootDescriptor { user_sgpr: 8 },
+                            byte_offset: 20,
+                            bit_offset: 0,
+                            mask: 0xFFFF,
+                            index_offset: Some(CbvRootIndexOffset {
+                                user_sgpr: 14,
+                                stride,
+                            }),
+                        }),
+                    }),
+                },
+            ],
+            vertex_inputs: Vec::new(),
+            vs_outputs: Vec::new(),
+            ps_inputs: Vec::new(),
+            mesh_output: None,
+            rt_arena: false,
+            rect_list_expanded: false,
+            ro_pack: None,
+            st_spill: None,
+        });
+        sc
+    };
+
+    // stride == 1 must pass validation, render JSON cleanly, and round-trip via parse_json.
+    let byte_stride = make_stage(1);
+    assert!(
+        byte_stride.validate().is_empty(),
+        "valid stride=1 index_offset must pass validation: {:?}",
+        byte_stride.validate()
+    );
+    let json = byte_stride.render_json();
+    let reparsed = StageReflectionSidecar::parse_json(&json)
+        .expect("stride=1 sidecar JSON must round-trip via parse_json");
+    assert!(
+        reparsed.validate().is_empty(),
+        "reparsed stride=1 sidecar must pass validation: {:?}",
+        reparsed.validate()
+    );
+    assert_eq!(reparsed.render_json(), json);
+    let stage = reparsed.stages.get(&0x5678).expect("stage 0x5678");
+    match &stage.bindings[0].source {
+        SidecarBindingSource::CbvIndexedResourceHeap(h) => {
+            assert_eq!(
+                h.index_offset,
+                Some(CbvRootIndexOffset {
+                    user_sgpr: 12,
+                    stride: 1
+                })
+            );
+        }
+        other => panic!("expected CbvIndexedResourceHeap, got {other:?}"),
+    }
+    match &stage.bindings[1].source {
+        SidecarBindingSource::CbvIndexedSamplerHeap(h) => {
+            assert_eq!(
+                h.index_offset,
+                Some(CbvRootIndexOffset {
+                    user_sgpr: 13,
+                    stride: 1
+                })
+            );
+        }
+        other => panic!("expected CbvIndexedSamplerHeap, got {other:?}"),
+    }
+    match &stage.bindings[2].source {
+        SidecarBindingSource::LaneIndexedResourceHeap(h) => {
+            assert_eq!(
+                h.window_base.and_then(|wb| wb.index_offset),
+                Some(CbvRootIndexOffset {
+                    user_sgpr: 14,
+                    stride: 1
+                })
+            );
+        }
+        other => panic!("expected LaneIndexedResourceHeap, got {other:?}"),
+    }
+
+    // Invalid strides (0, 2, 3, 5, 6, 7) must all be rejected across all 3 bindings.
+    for bad_stride in [0u32, 2, 3, 5, 6, 7] {
+        let errs = make_stage(bad_stride).validate();
+        assert_eq!(
+            errs.len(),
+            3,
+            "stride={bad_stride} must fail validation on all 3 bindings: {errs:?}"
+        );
+        assert!(
+            errs.iter().all(|e| e.contains("index_offset stride")),
+            "unexpected error messages for stride={bad_stride}: {errs:?}"
+        );
+    }
+}
+
 // -- minimal JSON reader (the crate has no JSON dependency) -----------------
 
 #[derive(Debug, Clone, PartialEq)]

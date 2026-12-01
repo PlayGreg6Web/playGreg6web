@@ -46,12 +46,12 @@
 //                               "cbv": {"user_sgpr", "root_descriptor": true} | {"user_sgpr", "table_byte_offset"} |
 //                                      {"user_sgpr", "root_constants": true},
 //                               "byte_offset", "shift", "bit_offset" (0), "mask" (0xffffffff), "stride" (opt.),
-//                               "index_offset" (opt.): {"user_sgpr", "stride"}}} |
+//                               "index_offset" (opt.): {"user_sgpr", "stride" (1 | positive multiple of 4)}}} |
 //                           {"lane_indexed_resource_heap" | "lane_indexed_sampler_heap": {
 //                               "max_count", "shift", "stride" (opt.),
 //                               "window_base" (opt.): {"cbv": <as above>, "byte_offset", "bit_offset" (0),
 //                                                      "mask" (0xffffffff),
-//                                                      "index_offset" (opt.): {"user_sgpr", "stride"}}}} |
+//                                                      "index_offset" (opt.): {"user_sgpr", "stride" (1 | positive multiple of 4)}}}} |
 //                           {"unresolved": true | "<reason>"} (version >= 3)}]}}}
 // An unresolved source (G62, #482; version >= 3): the translator reflected the binding but could
 // not trace where the stage loads its descriptor from (mostly SM 6.6 bindless textures whose heap

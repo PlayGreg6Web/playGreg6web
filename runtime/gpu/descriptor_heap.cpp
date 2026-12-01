@@ -2489,7 +2489,7 @@ BindGroupPlan BindGroupPlan::build(
             if (index_ok && b.cb_index_stride != 0) {
                 index_ok = b.heap_index_source != HeapIndexSource::RootConstantIndex &&
                            b.heap_index_source != HeapIndexSource::Constant &&
-                           (b.cb_index_stride % 4u) == 0 &&
+                           is_valid_cb_index_stride(b.cb_index_stride) &&
                            b.cb_index_parameter < signature.parameter_count() &&
                            signature.parameter(b.cb_index_parameter).type == RootParameterType::Constants32Bit &&
                            b.cb_index_dword < signature.parameter(b.cb_index_parameter).num_32bit_values;
@@ -2677,7 +2677,10 @@ bool cb_index_dword(const RootArgumentState& state, BindPoint bind_point, const 
         if (p.cb_index_dword >= idx_values.size()) {
             return false;
         }
-        const uint64_t scaled = uint64_t{idx_values[p.cb_index_dword]} * uint64_t{p.cb_index_stride};
+        const uint32_t rc_val = idx_values[p.cb_index_dword];
+        const uint64_t scaled = (p.cb_index_stride == 1u)
+                                    ? uint64_t{rc_val & ~3u}
+                                    : uint64_t{rc_val} * uint64_t{p.cb_index_stride};
         if (scaled > UINT64_MAX - eff_byte_offset) {
             return false;
         }

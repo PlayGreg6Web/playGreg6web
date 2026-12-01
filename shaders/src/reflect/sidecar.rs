@@ -1030,10 +1030,10 @@ impl StageReflectionSidecar {
                     ));
                 }
                 if let Some(idx_off) = index_offset
-                    && (idx_off.stride == 0 || idx_off.stride % 4 != 0)
+                    && !crate::rdna2_to_wgsl::CbvRootIndexOffset::is_valid_stride(idx_off.stride)
                 {
                     errors.push(format!(
-                        "stage {hash_hex}: {label} @group({group}) @binding({binding}) index_offset stride {} must be a positive multiple of 4",
+                        "stage {hash_hex}: {label} @group({group}) @binding({binding}) index_offset stride {} must be 1 or a positive multiple of 4",
                         idx_off.stride
                     ));
                 }

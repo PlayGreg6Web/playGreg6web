@@ -3968,6 +3968,180 @@ void test_cb_indexed_root_index_offset() {
     CHECK(wrap.status == Status::Ok && wrap.bind_group->entries[0].kind == BindResourceKind::Null);
 }
 
+// #663, #2419: Byte-stride (`cb_index_stride == 1`) CBV root-constant index_offset evaluation:
+// eff_byte_offset = cb_byte_offset + (root_const & ~3u), matching RDNA2 `s_and_b32 sRC, sRC, -4`
+// -> `s_buffer_load_*`, across CbRootDescriptor, CbTable, and CbRootConstants, plus overflow/bounds
+// guards and strict rejection of non-1 non-dword-aligned strides.
+void test_cb_indexed_root_index_offset_byte_stride() {
+    CHECK(is_valid_cb_index_stride(1u));
+    CHECK(is_valid_cb_index_stride(4u));
+    CHECK(is_valid_cb_index_stride(336u));
+    CHECK(is_valid_cb_index_stride(0xFFFFFFFCu));
+    for (uint32_t bad : {0u, 2u, 3u, 5u, 6u, 7u, 9u, 10u, 338u, UINT32_MAX}) {
+        CHECK(!is_valid_cb_index_stride(bad));
+    }
+
+    DescriptorHeapRegistry reg;
+    DescriptorHeap* heap = make_heap(reg, DescriptorHeapType::CbvSrvUav, 64, true);
+    DescriptorHeap* smp = make_heap(reg, DescriptorHeapType::Sampler, 16, true);
+
+    RootSignatureDesc d;
+    d.flags = RootSignatureFlags::CbvSrvUavHeapDirectlyIndexed | RootSignatureFlags::SamplerHeapDirectlyIndexed;
+    d.parameters.push_back(root_view(RootParameterType::Cbv, 0));            // p0: root CBV
+    d.parameters.push_back(table({range(DescriptorRangeType::Cbv, 1, 1)}));  // p1: CBV table
+    d.parameters.push_back(constants(2, 8));                                 // p2: 8 root constants
+    RootSignature rs;
+    CHECK(RootSignature::build(d, &rs).ok());
+
+    fill_srvs(reg, heap, 10, 1, 1010);
+    fill_srvs(reg, heap, 11, 1, 1111);
+    fill_srvs(reg, heap, 12, 1, 1212);
+    fill_srvs(reg, heap, 13, 1, 1313);
+    SamplerDesc sa;
+    sa.max_anisotropy = 4;
+    CHECK(reg.create_sampler(sa, cpu_at(smp, 1)) == Status::Ok);
+    SamplerDesc sb;
+    sb.max_anisotropy = 16;
+    CHECK(reg.create_sampler(sb, cpu_at(smp, 2)) == Status::Ok);
+
+    // Table CBV has explicit 256-byte size (D3D12 256-byte CBV alignment) for strict bounds testing.
+    ConstantBufferViewDesc cbv{0x6000, 256};
+    CHECK(reg.create_constant_buffer_view(&cbv, cpu_at(heap, 40)) == Status::Ok);
+
+    ShaderBinding root_cb;
+    root_cb.binding = 0;
+    root_cb.register_class = DescriptorRangeType::Srv;
+    root_cb.heap = HeapAccess::Resource;
+    root_cb.heap_index_source = HeapIndexSource::CbRootDescriptor;
+    root_cb.heap_index_parameter = 0;
+    root_cb.cb_byte_offset = 16;
+    root_cb.heap_shift = 5;
+    root_cb.cb_index_parameter = 2;
+    root_cb.cb_index_dword = 0;
+    root_cb.cb_index_stride = 1;
+
+    ShaderBinding tbl_cb = root_cb;
+    tbl_cb.binding = 1;
+    tbl_cb.heap_index_source = HeapIndexSource::CbTable;
+    tbl_cb.heap_index_parameter = 1;
+    tbl_cb.cb_table_slot = 0;
+    tbl_cb.cb_byte_offset = 32;
+    tbl_cb.cb_index_dword = 1;
+    tbl_cb.cb_index_stride = 1;
+
+    ShaderBinding rc_smp;
+    rc_smp.binding = 2;
+    rc_smp.register_class = DescriptorRangeType::Sampler;
+    rc_smp.heap = HeapAccess::Sampler;
+    rc_smp.heap_index_source = HeapIndexSource::CbRootConstants;
+    rc_smp.heap_index_parameter = 2;
+    rc_smp.cb_byte_offset = 8;  // starts at p2 dword 2
+    rc_smp.heap_shift = 4;
+    rc_smp.cb_index_parameter = 2;
+    rc_smp.cb_index_dword = 7;  // byte offset in p2 dword 7
+    rc_smp.cb_index_stride = 1;
+
+    // Invalid strides (2, 3, 5, 6, 7) are rejected by BindGroupPlan::build.
+    ShaderBinding bad_strides[5] = {root_cb, root_cb, root_cb, root_cb, root_cb};
+    bad_strides[0].cb_index_stride = 2;
+    bad_strides[1].cb_index_stride = 3;
+    bad_strides[2].cb_index_stride = 5;
+    bad_strides[3].cb_index_stride = 6;
+    bad_strides[4].cb_index_stride = 7;
+    for (uint32_t i = 0; i < 5; ++i) bad_strides[i].binding = i;
+    CHECK(BindGroupPlan::build(rs, bad_strides, WebGpuStage::Compute).unresolved_count() == 5);
+
+    // Plan hash and same_join distinguish stride=1 from stride=4 and omitted (stride=0).
+    ShaderBinding stride4 = root_cb;
+    stride4.cb_index_stride = 4;
+    ShaderBinding no_off = root_cb;
+    no_off.cb_index_parameter = kNoIndex;
+    no_off.cb_index_dword = 0;
+    no_off.cb_index_stride = 0;
+    CHECK(!same_join(root_cb, stride4) && !same_join(root_cb, no_off));
+    const ShaderBinding a1[] = {root_cb};
+    const ShaderBinding a4[] = {stride4};
+    const ShaderBinding a0[] = {no_off};
+    CHECK(BindGroupPlan::build(rs, a1, WebGpuStage::Compute).hash() !=
+          BindGroupPlan::build(rs, a4, WebGpuStage::Compute).hash());
+    CHECK(BindGroupPlan::build(rs, a1, WebGpuStage::Compute).hash() !=
+          BindGroupPlan::build(rs, a0, WebGpuStage::Compute).hash());
+
+    const ShaderBinding good[] = {root_cb, tbl_cb, rc_smp};
+    const BindGroupPlan plan = BindGroupPlan::build(rs, good, WebGpuStage::Compute);
+    CHECK(plan.unresolved_count() == 0);
+
+    CbMemory mem;
+    mem.dwords[0x9000 + 16 + 0] = 10;    // rc in 0..3 -> 0
+    mem.dwords[0x9000 + 16 + 4] = 11;    // rc in 4..7 -> 4
+    mem.dwords[0x9000 + 16 + 16] = 12;   // rc in 16..19 -> 16
+    mem.dwords[0x9000 + 12] = 10;        // sentinel: 0xFFFFFFFF & ~3 must NOT wrap in 32-bit to +12!
+    mem.dwords[0x6000 + 32 + 220] = 13;  // table CBV last valid dword (32 + 220 + 4 == 256)
+    mem.dwords[0x6000 + 32 + 224] = 10;  // past 256-byte CBV size: must be rejected by bounds check
+
+    RootArgumentState st;
+    BindGroupCache cache;
+    cache.set_slot_source(&mem);
+    DescriptorHeap* heaps[2] = {heap, smp};
+    CHECK(st.set_descriptor_heaps(2, heaps) == Status::Ok);
+    CHECK(st.set_root_signature(BindPoint::Compute, &rs) == Status::Ok);
+    CHECK(st.set_root_view(BindPoint::Compute, 0, RootParameterType::Cbv, 0x9000) == Status::Ok);
+    CHECK(st.set_descriptor_table(BindPoint::Compute, 1, gpu_at(heap, 40)) == Status::Ok);
+
+    // Unaligned byte offsets mask down with & ~3u:
+    //   p2[0] = 3   -> (3 & ~3) = 0     -> 0x9000 + 16 + 0   -> slot 10 (1010)
+    //   p2[1] = 223 -> (223 & ~3) = 220 -> 0x6000 + 32 + 220 -> slot 13 (1313)
+    //   p2[7] = 11  -> (11 & ~3) = 8    -> byte 8 + 8 = 16   -> dword 4 = 2 (anisotropy 16)
+    uint32_t k[8] = {3, 223, 1, 0, 2, 0, 0, 11};
+    CHECK(st.set_root_constants(BindPoint::Compute, 2, 8, k, 0) == Status::Ok);
+    BindGroupLookup g0 = cache.get_or_build(st, BindPoint::Compute, plan, 1, test_resolver, nullptr);
+    CHECK(g0.status == Status::Ok && g0.bind_group != nullptr);
+    CHECK(g0.bind_group->entries[0].resource_id == 1010);
+    CHECK(g0.bind_group->entries[1].resource_id == 1313);
+    CHECK(g0.bind_group->entries[2].kind == BindResourceKind::Sampler &&
+          g0.bind_group->entries[2].sampler.max_anisotropy == 16);
+
+    // Unaligned byte offsets 7 (& ~3 = 4) and 19 (& ~3 = 16) read slots 11 and 12; rc=3 -> dword 2 = 1.
+    k[0] = 7;
+    k[7] = 3;
+    CHECK(st.set_root_constants(BindPoint::Compute, 2, 8, k, 0) == Status::Ok);
+    BindGroupLookup g1 = cache.get_or_build(st, BindPoint::Compute, plan, 1, test_resolver, nullptr);
+    CHECK(g1.status == Status::Ok && g1.bind_group != nullptr);
+    CHECK(g1.bind_group->entries[0].resource_id == 1111);
+    CHECK(g1.bind_group->entries[2].kind == BindResourceKind::Sampler &&
+          g1.bind_group->entries[2].sampler.max_anisotropy == 4);
+
+    k[0] = 19;
+    CHECK(st.set_root_constants(BindPoint::Compute, 2, 8, k, 0) == Status::Ok);
+    BindGroupLookup g2 = cache.get_or_build(st, BindPoint::Compute, plan, 1, test_resolver, nullptr);
+    CHECK(g2.status == Status::Ok && g2.bind_group != nullptr);
+    CHECK(g2.bind_group->entries[0].resource_id == 1212);
+
+    // Out-of-bounds checks:
+    //   p2[0] = 0xFFFFFFFFu -> 16 + 0xFFFFFFFCu (64-bit, must NOT wrap to 0x9000 + 12) -> Null
+    //   p2[1] = 224 -> 32 + 224 + 4 = 260 > 256-byte CBV size -> Null
+    //   p2[7] = 24  -> 8 + 24 = 32 -> dword 8 >= 8 -> Null
+    k[0] = 0xFFFFFFFFu;
+    k[1] = 224;
+    k[7] = 24;
+    CHECK(st.set_root_constants(BindPoint::Compute, 2, 8, k, 0) == Status::Ok);
+    BindGroupLookup oob = cache.get_or_build(st, BindPoint::Compute, plan, 1, test_resolver, nullptr);
+    CHECK(oob.status == Status::Ok && oob.bind_group != nullptr);
+    CHECK(oob.bind_group->entries[0].kind == BindResourceKind::Null);
+    CHECK(oob.bind_group->entries[1].kind == BindResourceKind::Null);
+    CHECK(oob.bind_group->entries[2].kind == BindResourceKind::Null);
+
+    // VA wraparound guard on CbRootDescriptor near UINT64_MAX: must not wrap to low VA.
+    mem.dwords[0] = 10;
+    k[0] = 7;  // (7 & ~3) = 4 -> eff_byte_offset = 20 > 16
+    k[1] = 223;
+    k[7] = 0;
+    CHECK(st.set_root_constants(BindPoint::Compute, 2, 8, k, 0) == Status::Ok);
+    CHECK(st.set_root_view(BindPoint::Compute, 0, RootParameterType::Cbv, UINT64_MAX - 16) == Status::Ok);
+    BindGroupLookup wrap = cache.get_or_build(st, BindPoint::Compute, plan, 1, test_resolver, nullptr);
+    CHECK(wrap.status == Status::Ok && wrap.bind_group->entries[0].kind == BindResourceKind::Null);
+}
+
 // Slot traces print each entry's kind by name; the names follow the enum values (Buffer is 0, Null is 4).
 void test_bind_resource_kind_names() {
     CHECK(std::strcmp(bind_resource_kind_name(BindResourceKind::Buffer), "buffer") == 0);
@@ -4263,6 +4437,7 @@ int main() {
     test_device_wide_shared_bind_groups_warm_pool_and_invalidation();
     test_flat_layout_hash_and_zero_copy_refresh_parity();
     test_cb_indexed_root_index_offset();
+    test_cb_indexed_root_index_offset_byte_stride();
     test_bind_resource_kind_names();
     test_sparse_large_heap_and_accounting();
     test_sparse_copies_and_cross_page_overlaps();
