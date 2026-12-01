@@ -531,7 +531,18 @@ def load_sidecar(pack: Path, *, sidecar_path: Path | None = None) -> dict[str, A
 def resolved_bindings(stage_obj: Any) -> int:
     if not isinstance(stage_obj, dict):
         return 0
-    return sum(1 for b in stage_obj.get("bindings", []) if isinstance(b, dict) and "source" in b)
+    count = sum(1 for b in stage_obj.get("bindings", []) if isinstance(b, dict) and "source" in b)
+    for table_key in ("ro_pack", "st_spill"):
+        table = stage_obj.get(table_key)
+        if isinstance(table, dict) and isinstance(table.get("entries"), list):
+            count += sum(
+                1
+                for e in table["entries"]
+                if isinstance(e, dict)
+                and isinstance(e.get("source"), dict)
+                and "unresolved" not in e["source"]
+            )
+    return count
 
 
 def _winner_rank(

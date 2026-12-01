@@ -20,13 +20,21 @@ sidecar only when its reflection carries the join keys the runtime needs:
     (VGPR / waterfall) bindless, a window of max_count heap descriptors read as a binding_array;
     kept and counted, the runtime refuses the join with a counted reason until it binds arrays) |
     {rt_arena: true} (group 3, bindings 16..21; runtime-owned RT arena prelude binding) |
+    {ro_pack: true} (group 3, binding 5, kind read_only_storage; runtime-owned read-only buffer
+    compaction arena backed by stage-level `ro_pack` table, #2419 / #663) |
+    {st_spill: true} (group 3, binding 6, kind storage; runtime-owned storage-texture spill arena
+    backed by stage-level `st_spill` table, #2419 / #663) |
     {unresolved: true | "<reason>"} (G62 / #482, sidecar version 3; added with --unresolved-sources:
     the translator reflected the binding but could not trace its descriptor; the runtime binds the
     worker's default for it and joins the rest of the stage; writable kinds stay skipped));
-  - optional stage-level `rt_arena: true` (RT arena prelude flag), compute-only `mesh_output`
-    ({max_vertices: 1..256, max_primitives: 1..256, vertex_words: 4 + 4*n, 0 <= n <= 15}),
-    vertex-only `vs_outputs` ([{semantic_reg, location}]), and fragment-only `ps_inputs`
-    ([{semantic_reg, location, mask?}]) for FSSM OSG1<->ISG1 @location remapping (#2085);
+  - optional stage-level `rt_arena: true` (RT arena prelude flag), vertex-only
+    `rect_list_expanded: true` (6-vertex procedural RECTLIST expansion, #663), `ro_pack`
+    ({group: 3, binding: 5, entries: [{slot, kind, min_binding_size_bytes?, source}]}), `st_spill`
+    ({group: 3, binding: 6, entries: [{slot, view_dimension, storage_format, source}]}),
+    compute-only `mesh_output` ({max_vertices: 1..256, max_primitives: 1..256,
+    vertex_words: 4 + 4*n, 0 <= n <= 15}), vertex-only `vs_outputs` ([{semantic_reg, location}]),
+    and fragment-only `ps_inputs` ([{semantic_reg, location, mask?}]) for FSSM OSG1<->ISG1
+    @location remapping (#2085);
   - a vertex stage that fetches attributes lists `vertex_inputs` ({location, vb_slot, byte_offset,
     components, component_type, fetch_format?}).
 Stages without them are skipped and counted, so the runtime keeps its conventions for them.
@@ -87,6 +95,17 @@ RT_ARENA_BIND_GROUP = 3
 RT_ARENA_BIND_MIN = 16  # 16..19 = pg6_arena0..3, 20 = pg6_arena_dir, 21 = pg6_rt_stats
 RT_ARENA_BIND_MAX = 21
 
+# Over-limit read-only buffer compaction (`ro_pack`) and storage-texture spill (`st_spill`)
+# contracts (matching shaders/src/reflect/sidecar.rs & runtime/gpu/{ro_pack,st_spill}_bridge.h).
+RO_PACK_BIND_GROUP = 3
+RO_PACK_BINDING = 5
+RO_PACK_MAX_ENTRIES = 256
+ST_SPILL_BIND_GROUP = 3
+ST_SPILL_BINDING = 6
+ST_SPILL_MAX_ENTRIES = 256
+_RO_PACK_ENTRY_KINDS: frozenset[str] = frozenset({"uniform", "read_only_storage"})
+_ST_SPILL_VIEW_DIMENSIONS: frozenset[str] = frozenset({"2d", "3d"})
+
 _SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9_.$<>\[\]-]{1,64}$")
 _SAFE_CAUSE_RE = re.compile(r"^[A-Za-z0-9_ .<>'-]{1,96}$")
 _SAFE_HASH_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -112,6 +131,8 @@ _OPTIONAL_BINDING_FIELDS: tuple[str, ...] = (
 _VALIDATED_SOURCE_KEYS: frozenset[str] = frozenset(
     {
         "rt_arena",
+        "ro_pack",
+        "st_spill",
         "unresolved",
         "root_descriptor",
         "sampler_heap",
@@ -122,6 +143,27 @@ _VALIDATED_SOURCE_KEYS: frozenset[str] = frozenset(
         "lane_indexed_resource_heap",
         "lane_indexed_sampler_heap",
         "static_sampler",
+    }
+)
+
+_DISALLOWED_PACK_ENTRY_SOURCE_KEYS: frozenset[str] = frozenset(
+    {
+        "ro_pack",
+        "st_spill",
+        "rt_arena",
+        "static_sampler",
+        "inline_sampler",
+        "sampler_heap",
+        "cbv_indexed_sampler_heap",
+        "lane_indexed_sampler_heap",
+    }
+)
+
+_PACK_ENTRY_HEAP_KEYS: frozenset[str] = frozenset(
+    {
+        "resource_heap",
+        "cbv_indexed_resource_heap",
+        "lane_indexed_resource_heap",
     }
 )
 
@@ -290,19 +332,37 @@ def root_descriptor_source_ok(source: dict[str, Any]) -> bool | None:
     return True
 
 
+def _iter_stage_entry_sources(stage_obj: dict[str, Any]) -> Iterable[dict[str, Any]]:
+    """Yield every `source` dict across direct `bindings`, `ro_pack.entries`, and `st_spill.entries`."""
+    bindings = stage_obj.get("bindings")
+    if isinstance(bindings, list):
+        for binding in bindings:
+            if isinstance(binding, dict):
+                source = binding.get("source")
+                if isinstance(source, dict):
+                    yield source
+    for table_key in ("ro_pack", "st_spill"):
+        table = stage_obj.get(table_key)
+        if not isinstance(table, dict):
+            continue
+        entries = table.get("entries")
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if isinstance(entry, dict):
+                source = entry.get("source")
+                if isinstance(source, dict):
+                    yield source
+
+
 def _stages_require_v2(stages: dict[str, Any]) -> bool:
-    """Return True when any stage binding carries a v2-only root_descriptor table_byte_offset."""
+    """Return True when any stage binding, ro_pack entry, or st_spill entry carries a v2-only
+    root_descriptor table_byte_offset."""
     for stage_obj in stages.values():
         if not isinstance(stage_obj, dict):
             continue
-        bindings = stage_obj.get("bindings")
-        if not isinstance(bindings, list):
-            continue
-        for binding in bindings:
-            if not isinstance(binding, dict):
-                continue
-            source = binding.get("source")
-            if isinstance(source, dict) and source.get("root_descriptor") is True and "table_byte_offset" in source:
+        for source in _iter_stage_entry_sources(stage_obj):
+            if source.get("root_descriptor") is True and "table_byte_offset" in source:
                 return True
     return False
 
@@ -340,14 +400,71 @@ def rt_arena_source_ok(source: dict[str, Any], group: Any, binding: Any) -> bool
     )
 
 
+def is_ro_pack_source(source: Any) -> bool:
+    return isinstance(source, dict) and "ro_pack" in source
+
+
+def ro_pack_source_ok(source: dict[str, Any], kind: Any, group: Any, binding: Any) -> bool | None:
+    """None: not an ro_pack source; else whether it is {ro_pack: true} at group 3, binding 5
+    with kind read_only_storage."""
+    if "ro_pack" not in source:
+        return None
+    if len(source) != 1 or source["ro_pack"] is not True:
+        return False
+    mapped_kind = (
+        KIND_MAP.get(kind)
+        if type(kind) is str
+        else (KIND_MAP.get(str(kind)) if kind is not None else None)
+    )
+    return (
+        mapped_kind == "read_only_storage"
+        and _u32(group)
+        and _u32(binding)
+        and group == RO_PACK_BIND_GROUP
+        and binding == RO_PACK_BINDING
+    )
+
+
+def is_st_spill_source(source: Any) -> bool:
+    return isinstance(source, dict) and "st_spill" in source
+
+
+def st_spill_source_ok(source: dict[str, Any], kind: Any, group: Any, binding: Any) -> bool | None:
+    """None: not an st_spill source; else whether it is {st_spill: true} at group 3, binding 6
+    with kind storage."""
+    if "st_spill" not in source:
+        return None
+    if len(source) != 1 or source["st_spill"] is not True:
+        return False
+    mapped_kind = (
+        KIND_MAP.get(kind)
+        if type(kind) is str
+        else (KIND_MAP.get(str(kind)) if kind is not None else None)
+    )
+    return (
+        mapped_kind == "storage"
+        and _u32(group)
+        and _u32(binding)
+        and group == ST_SPILL_BIND_GROUP
+        and binding == ST_SPILL_BINDING
+    )
+
+
 def _stages_require_v3(stages: dict[str, Any]) -> bool:
-    """Return True when any stage binding carries a v3-only unresolved source."""
+    """Return True when any stage binding or ro_pack entry carries a v3-only unresolved source."""
     for stage_obj in stages.values():
-        if not isinstance(stage_obj, dict) or not isinstance(stage_obj.get("bindings"), list):
+        if not isinstance(stage_obj, dict):
             continue
-        for binding in stage_obj["bindings"]:
-            if isinstance(binding, dict) and is_unresolved_source(binding.get("source")):
-                return True
+        bindings = stage_obj.get("bindings")
+        if isinstance(bindings, list):
+            for binding in bindings:
+                if isinstance(binding, dict) and is_unresolved_source(binding.get("source")):
+                    return True
+        ro_pack = stage_obj.get("ro_pack")
+        if isinstance(ro_pack, dict) and isinstance(ro_pack.get("entries"), list):
+            for entry in ro_pack["entries"]:
+                if isinstance(entry, dict) and is_unresolved_source(entry.get("source")):
+                    return True
     return False
 
 
@@ -378,6 +495,18 @@ def _validate_binding_source(
         if rt_ok is False:
             return "malformed rt_arena source"
         if rt_ok is True:
+            return ""
+    if "ro_pack" in source:
+        rp_ok = ro_pack_source_ok(source, kind, group, binding)
+        if rp_ok is False:
+            return "malformed ro_pack source"
+        if rp_ok is True:
+            return ""
+    if "st_spill" in source:
+        sp_ok = st_spill_source_ok(source, kind, group, binding)
+        if sp_ok is False:
+            return "malformed st_spill source"
+        if sp_ok is True:
             return ""
     if "unresolved" in source:
         unres_ok = unresolved_source_ok(source, kind)
@@ -410,6 +539,184 @@ def _validate_binding_source(
     return ""
 
 
+def _validate_pack_entry_source(
+    source: dict[str, Any],
+    *,
+    kind: str,
+    allow_unresolved: bool,
+    sidecar_version: int | None = None,
+) -> str:
+    """Validate one `source` dict inside `ro_pack.entries` or `st_spill.entries`."""
+    bad_source_err = "malformed ro_pack source" if allow_unresolved else "malformed st_spill source"
+    if "unresolved" in source:
+        if not allow_unresolved:
+            return "writable binding without source"
+        return _validate_binding_source(
+            source,
+            kind=kind,
+            group=0,
+            binding=0,
+            sidecar_version=sidecar_version,
+        )
+    if not source.keys().isdisjoint(_DISALLOWED_PACK_ENTRY_SOURCE_KEYS):
+        return bad_source_err
+    heap_keys = source.keys() & _PACK_ENTRY_HEAP_KEYS
+    if heap_keys:
+        if (
+            len(heap_keys) > 1
+            or "root_descriptor" in source
+            or "root_constants" in source
+            or "table_byte_offset" in source
+        ):
+            return bad_source_err
+        return _validate_binding_source(
+            source,
+            kind=kind,
+            group=0,
+            binding=0,
+            sidecar_version=sidecar_version,
+        )
+    if "root_descriptor" in source:
+        if source.get("root_descriptor") is not True or "root_constants" in source:
+            if sidecar_version is not None:
+                return f"malformed v{sidecar_version} root_descriptor source"
+            return "malformed root_descriptor source"
+        return _validate_binding_source(
+            source,
+            kind=kind,
+            group=0,
+            binding=0,
+            sidecar_version=sidecar_version,
+        )
+    if not _u32(source.get("user_sgpr")):
+        return bad_source_err
+    is_root_const = source.get("root_constants") is True
+    has_tbo = "table_byte_offset" in source
+    if is_root_const and not has_tbo:
+        return ""
+    if "root_constants" not in source and has_tbo and _u32(source["table_byte_offset"]):
+        return ""
+    return bad_source_err
+
+
+def _normalize_ro_pack(
+    raw_ro_pack: Any,
+    *,
+    unresolved: bool = False,
+    sidecar_version: int | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Validate and normalize stage-level `ro_pack` (`@group(3) @binding(5)`, #2419 / #663)."""
+    if not isinstance(raw_ro_pack, dict):
+        return None, "malformed ro_pack"
+    group = raw_ro_pack.get("group")
+    binding = raw_ro_pack.get("binding")
+    if not (_u32(group) and _u32(binding) and group == RO_PACK_BIND_GROUP and binding == RO_PACK_BINDING):
+        return None, "malformed ro_pack"
+    raw_entries = raw_ro_pack.get("entries")
+    if not isinstance(raw_entries, list) or len(raw_entries) == 0 or len(raw_entries) > RO_PACK_MAX_ENTRIES:
+        return None, "malformed ro_pack"
+    entries: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_entries):
+        if not isinstance(item, dict):
+            return None, "malformed ro_pack"
+        slot = item.get("slot")
+        if not (_u32(slot) and slot == idx and slot < RO_PACK_MAX_ENTRIES):
+            return None, "malformed ro_pack"
+        raw_kind = item.get("kind")
+        kind_mapped = (
+            KIND_MAP.get(raw_kind)
+            if type(raw_kind) is str
+            else (KIND_MAP.get(str(raw_kind)) if raw_kind is not None else None)
+        )
+        if kind_mapped not in _RO_PACK_ENTRY_KINDS:
+            return None, "malformed ro_pack"
+        has_min_size = "min_binding_size_bytes" in item
+        min_size = item.get("min_binding_size_bytes")
+        if has_min_size and not _u32(min_size):
+            return None, "malformed ro_pack"
+        source = item.get("source")
+        if source is None:
+            if sidecar_version is not None:
+                return None, "malformed ro_pack"
+            if not unresolved:
+                return None, "binding without source"
+            source = dict(UNRESOLVED_SOURCE)
+            reason = item.get("unresolved_reason")
+            if isinstance(reason, str) and _SAFE_LABEL_RE.match(reason):
+                source = {"unresolved": reason}
+        elif not isinstance(source, dict):
+            return None, "malformed ro_pack"
+        source_err = _validate_pack_entry_source(
+            source,
+            kind=kind_mapped,
+            allow_unresolved=True,
+            sidecar_version=sidecar_version,
+        )
+        if source_err:
+            return None, source_err
+        rec: dict[str, Any] = {
+            "slot": slot,
+            "kind": kind_mapped,
+        }
+        if has_min_size:
+            rec["min_binding_size_bytes"] = min_size
+        rec["source"] = source
+        entries.append(rec)
+    return {"group": RO_PACK_BIND_GROUP, "binding": RO_PACK_BINDING, "entries": entries}, ""
+
+
+def _normalize_st_spill(
+    raw_st_spill: Any,
+    *,
+    sidecar_version: int | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Validate and normalize stage-level `st_spill` (`@group(3) @binding(6)`, #2419 / #663)."""
+    if not isinstance(raw_st_spill, dict):
+        return None, "malformed st_spill"
+    group = raw_st_spill.get("group")
+    binding = raw_st_spill.get("binding")
+    if not (_u32(group) and _u32(binding) and group == ST_SPILL_BIND_GROUP and binding == ST_SPILL_BINDING):
+        return None, "malformed st_spill"
+    raw_entries = raw_st_spill.get("entries")
+    if not isinstance(raw_entries, list) or len(raw_entries) == 0 or len(raw_entries) > ST_SPILL_MAX_ENTRIES:
+        return None, "malformed st_spill"
+    entries: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_entries):
+        if not isinstance(item, dict):
+            return None, "malformed st_spill"
+        slot = item.get("slot")
+        if not (_u32(slot) and slot == idx and slot < ST_SPILL_MAX_ENTRIES):
+            return None, "malformed st_spill"
+        view_dim = item.get("view_dimension")
+        if type(view_dim) is not str or view_dim not in _ST_SPILL_VIEW_DIMENSIONS:
+            return None, "malformed st_spill"
+        storage_fmt = item.get("storage_format")
+        if not (_u32(storage_fmt) and storage_fmt <= 0xFF):
+            return None, "malformed st_spill"
+        source = item.get("source")
+        if source is None:
+            return None, "writable binding without source"
+        if not isinstance(source, dict):
+            return None, "malformed st_spill"
+        source_err = _validate_pack_entry_source(
+            source,
+            kind="storage_texture",
+            allow_unresolved=False,
+            sidecar_version=sidecar_version,
+        )
+        if source_err:
+            return None, source_err
+        entries.append(
+            {
+                "slot": slot,
+                "view_dimension": view_dim,
+                "storage_format": storage_fmt,
+                "source": source,
+            }
+        )
+    return {"group": ST_SPILL_BIND_GROUP, "binding": ST_SPILL_BINDING, "entries": entries}, ""
+
+
 def convert(entry: dict[str, Any], *, unresolved: bool = False) -> tuple[str | None, dict[str, Any] | None, str]:
     """(key, sidecar stage, reason it was skipped). With `unresolved`, a read-only binding without a
     source is kept with {"unresolved": true} instead of skipping the stage."""
@@ -426,9 +733,19 @@ def convert(entry: dict[str, Any], *, unresolved: bool = False) -> tuple[str | N
             return key, None, "malformed rt_arena flag"
         if rt_flag is True:
             out["rt_arena"] = True
+    if "rect_list_expanded" in entry:
+        rect_flag = entry["rect_list_expanded"]
+        if not isinstance(rect_flag, bool):
+            return key, None, "malformed rect_list_expanded flag"
+        if rect_flag is True:
+            if stage != "vertex":
+                return key, None, "malformed rect_list_expanded flag"
+            out["rect_list_expanded"] = True
     raw_bindings = entry.get("bindings", [])
     if not isinstance(raw_bindings, list):
         return key, None, "malformed binding"
+    has_ro_pack_binding = False
+    has_st_spill_binding = False
     for b in raw_bindings:
         if not isinstance(b, dict):
             return key, None, "malformed binding"
@@ -471,6 +788,14 @@ def convert(entry: dict[str, Any], *, unresolved: bool = False) -> tuple[str | N
                     item[field] = b[field]
             out_bindings.append(item)
             continue
+        if "ro_pack" in source:
+            if has_ro_pack_binding:
+                return key, None, "malformed ro_pack source"
+            has_ro_pack_binding = True
+        if "st_spill" in source:
+            if has_st_spill_binding:
+                return key, None, "malformed st_spill source"
+            has_st_spill_binding = True
         if kind_mapped is None:
             return key, None, f"unknown binding kind {_sanitize_label(raw_kind, fallback='<invalid>')!r}"
         item = {"group": group, "binding": binding_num, "kind": kind_mapped, "source": source}
@@ -478,6 +803,30 @@ def convert(entry: dict[str, Any], *, unresolved: bool = False) -> tuple[str | N
             if field in b:
                 item[field] = b[field]
         out_bindings.append(item)
+    has_ro_pack_table = False
+    if "ro_pack" in entry and entry["ro_pack"] is not None:
+        norm_rp, rp_err = _normalize_ro_pack(entry["ro_pack"], unresolved=unresolved)
+        if rp_err:
+            return key, None, rp_err
+        if norm_rp is not None:
+            out["ro_pack"] = norm_rp
+            has_ro_pack_table = True
+    if has_ro_pack_binding and not has_ro_pack_table:
+        return key, None, "ro_pack binding without ro_pack table"
+    if has_ro_pack_table and not has_ro_pack_binding:
+        return key, None, "ro_pack table without ro_pack binding"
+    has_st_spill_table = False
+    if "st_spill" in entry and entry["st_spill"] is not None:
+        norm_sp, sp_err = _normalize_st_spill(entry["st_spill"])
+        if sp_err:
+            return key, None, sp_err
+        if norm_sp is not None:
+            out["st_spill"] = norm_sp
+            has_st_spill_table = True
+    if has_st_spill_binding and not has_st_spill_table:
+        return key, None, "st_spill binding without st_spill table"
+    if has_st_spill_table and not has_st_spill_binding:
+        return key, None, "st_spill table without st_spill binding"
     summary = entry.get("binding_summary") or {}
     fetches_attributes = summary.get("vertex_input_mode") == "attributes"
     if stage == "vertex" and fetches_attributes:
@@ -1086,9 +1435,15 @@ def _load_sidecar_doc(path: Path, *, label: str, allow_missing: bool) -> tuple[i
             )
         if "rt_arena" in v and not isinstance(v["rt_arena"], bool):
             raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has malformed rt_arena flag")
+        if "rect_list_expanded" in v:
+            rect_flag = v["rect_list_expanded"]
+            if not isinstance(rect_flag, bool) or (rect_flag is True and stage_val != "vertex"):
+                raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has malformed rect_list_expanded flag")
         bindings = v.get("bindings")
         if not isinstance(bindings, list):
             raise ValueError(f"{label} stage {_sanitize_hash(k)!r} must have a 'bindings' list")
+        has_ro_pack_binding = False
+        has_st_spill_binding = False
         for b in bindings:
             if not isinstance(b, dict):
                 raise ValueError(f"{label} stage {_sanitize_hash(k)!r} binding must be an object")
@@ -1113,6 +1468,34 @@ def _load_sidecar_doc(path: Path, *, label: str, allow_missing: bool) -> tuple[i
                             f"{label} stage {_sanitize_hash(k)!r} has unknown binding kind "
                             f"{_sanitize_label(raw_k, fallback='<invalid>')!r}"
                         )
+            if "ro_pack" in source:
+                if has_ro_pack_binding:
+                    raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has malformed ro_pack source")
+                has_ro_pack_binding = True
+            if "st_spill" in source:
+                if has_st_spill_binding:
+                    raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has malformed st_spill source")
+                has_st_spill_binding = True
+        has_ro_pack_table = False
+        if "ro_pack" in v and v["ro_pack"] is not None:
+            norm_rp, rp_err = _normalize_ro_pack(v["ro_pack"], sidecar_version=version)
+            if rp_err:
+                raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has {rp_err}")
+            has_ro_pack_table = norm_rp is not None
+        if has_ro_pack_binding and not has_ro_pack_table:
+            raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has ro_pack binding without ro_pack table")
+        if has_ro_pack_table and not has_ro_pack_binding:
+            raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has ro_pack table without ro_pack binding")
+        has_st_spill_table = False
+        if "st_spill" in v and v["st_spill"] is not None:
+            norm_sp, sp_err = _normalize_st_spill(v["st_spill"], sidecar_version=version)
+            if sp_err:
+                raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has {sp_err}")
+            has_st_spill_table = norm_sp is not None
+        if has_st_spill_binding and not has_st_spill_table:
+            raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has st_spill binding without st_spill table")
+        if has_st_spill_table and not has_st_spill_binding:
+            raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has st_spill table without st_spill binding")
         if "mesh_output" in v:
             if stage_val != "compute" or not mesh_output_ok(v["mesh_output"]):
                 raise ValueError(f"{label} stage {_sanitize_hash(k)!r} has malformed mesh_output")
@@ -1181,6 +1564,11 @@ def summarize_stages(stages: dict[str, Any]) -> dict[str, Any]:
     root_descriptor_table_offset_bindings = 0
     rt_arena_stages = 0
     rt_arena_bindings = 0
+    ro_pack_stages = 0
+    ro_pack_entries = 0
+    st_spill_stages = 0
+    st_spill_entries = 0
+    rect_list_expanded_stages = 0
     vertex_index_stages = 0
     mesh_output_stages = 0
     unresolved_stages = 0
@@ -1238,6 +1626,61 @@ def summarize_stages(stages: dict[str, Any]) -> dict[str, Any]:
                     reason_label = _unresolved_reason_label(source)
                     unresolved_by_reason_raw[reason_label] = unresolved_by_reason_raw.get(reason_label, 0) + 1
 
+        ro_pack = stage_obj.get("ro_pack")
+        if isinstance(ro_pack, dict) and isinstance(ro_pack.get("entries"), list) and ro_pack["entries"]:
+            ro_pack_stages += 1
+            ro_pack_entries += len(ro_pack["entries"])
+            for rp_entry in ro_pack["entries"]:
+                if not isinstance(rp_entry, dict):
+                    continue
+                source = rp_entry.get("source")
+                if not isinstance(source, dict):
+                    continue
+                if "resource_heap" in source:
+                    resource_heap_bindings += 1
+                    has_resource_heap = True
+                if "cbv_indexed_resource_heap" in source:
+                    cbv_indexed_heap_bindings += 1
+                    has_cbv_indexed_heap = True
+                if "lane_indexed_resource_heap" in source:
+                    lane_indexed_heap_bindings += 1
+                    has_lane_indexed_heap = True
+                if source.get("root_descriptor") is True and "table_byte_offset" in source:
+                    root_descriptor_table_offset_bindings += 1
+                    has_root_descriptor_table_offset = True
+                if "unresolved" in source:
+                    unresolved_bindings += 1
+                    has_unresolved = True
+                    raw_kind = rp_entry.get("kind")
+                    mapped_kind = KIND_MAP.get(raw_kind) if isinstance(raw_kind, str) else None
+                    kind_label = mapped_kind if mapped_kind is not None else _sanitize_label(raw_kind, fallback="unknown")
+                    unresolved_by_kind_raw[kind_label] = unresolved_by_kind_raw.get(kind_label, 0) + 1
+                    reason_label = _unresolved_reason_label(source)
+                    unresolved_by_reason_raw[reason_label] = unresolved_by_reason_raw.get(reason_label, 0) + 1
+
+        st_spill = stage_obj.get("st_spill")
+        if isinstance(st_spill, dict) and isinstance(st_spill.get("entries"), list) and st_spill["entries"]:
+            st_spill_stages += 1
+            st_spill_entries += len(st_spill["entries"])
+            for sp_entry in st_spill["entries"]:
+                if not isinstance(sp_entry, dict):
+                    continue
+                source = sp_entry.get("source")
+                if not isinstance(source, dict):
+                    continue
+                if "resource_heap" in source:
+                    resource_heap_bindings += 1
+                    has_resource_heap = True
+                if "cbv_indexed_resource_heap" in source:
+                    cbv_indexed_heap_bindings += 1
+                    has_cbv_indexed_heap = True
+                if "lane_indexed_resource_heap" in source:
+                    lane_indexed_heap_bindings += 1
+                    has_lane_indexed_heap = True
+                if source.get("root_descriptor") is True and "table_byte_offset" in source:
+                    root_descriptor_table_offset_bindings += 1
+                    has_root_descriptor_table_offset = True
+
         if has_inline_sampler:
             inline_sampler_stages += 1
         if has_resource_heap:
@@ -1252,6 +1695,8 @@ def summarize_stages(stages: dict[str, Any]) -> dict[str, Any]:
             rt_arena_stages += 1
         if has_unresolved:
             unresolved_stages += 1
+        if stage_obj.get("rect_list_expanded") is True:
+            rect_list_expanded_stages += 1
         if _is_vertex_index_stage(stage_obj):
             vertex_index_stages += 1
         if stage == "compute" and isinstance(stage_obj.get("mesh_output"), dict):
@@ -1271,6 +1716,11 @@ def summarize_stages(stages: dict[str, Any]) -> dict[str, Any]:
         "root_descriptor_table_offset_bindings": root_descriptor_table_offset_bindings,
         "rt_arena_stages": rt_arena_stages,
         "rt_arena_bindings": rt_arena_bindings,
+        "ro_pack_stages": ro_pack_stages,
+        "ro_pack_entries": ro_pack_entries,
+        "st_spill_stages": st_spill_stages,
+        "st_spill_entries": st_spill_entries,
+        "rect_list_expanded_stages": rect_list_expanded_stages,
         "vertex_index_stages": vertex_index_stages,
         "mesh_output_stages": mesh_output_stages,
         "unresolved_stages": unresolved_stages,
@@ -1448,8 +1898,14 @@ def diff_sidecars(
 
 
 def _unresolved_count(stage_obj: Any) -> int:
-    bindings = stage_obj.get("bindings", []) if isinstance(stage_obj, dict) else []
-    return sum(1 for b in bindings if isinstance(b, dict) and is_unresolved_source(b.get("source")))
+    if not isinstance(stage_obj, dict):
+        return 0
+    bindings = stage_obj.get("bindings", [])
+    count = sum(1 for b in bindings if isinstance(b, dict) and is_unresolved_source(b.get("source")))
+    ro_pack = stage_obj.get("ro_pack")
+    if isinstance(ro_pack, dict) and isinstance(ro_pack.get("entries"), list):
+        count += sum(1 for e in ro_pack["entries"] if isinstance(e, dict) and is_unresolved_source(e.get("source")))
+    return count
 
 
 def default_interstage_path(out_path: Path) -> Path:
@@ -1519,20 +1975,15 @@ def build_interstage_sidecar(sidecar_doc: dict[str, Any]) -> dict[str, Any]:
 
 
 def _stage_version_flags(stage_obj: dict[str, Any]) -> tuple[bool, bool, int]:
-    """Return `(has_v2_root_tbo, has_v3_unresolved, unresolved_count)` in a single bindings pass."""
+    """Return `(has_v2_root_tbo, has_v3_unresolved, unresolved_count)` across direct bindings,
+    `ro_pack.entries`, and `st_spill.entries`."""
     has_v2 = False
     unres = 0
-    bindings = stage_obj.get("bindings")
-    if isinstance(bindings, list):
-        for b in bindings:
-            if not isinstance(b, dict):
-                continue
-            src = b.get("source")
-            if isinstance(src, dict):
-                if "unresolved" in src:
-                    unres += 1
-                elif not has_v2 and src.get("root_descriptor") is True and "table_byte_offset" in src:
-                    has_v2 = True
+    for src in _iter_stage_entry_sources(stage_obj):
+        if "unresolved" in src:
+            unres += 1
+        elif not has_v2 and src.get("root_descriptor") is True and "table_byte_offset" in src:
+            has_v2 = True
     return has_v2, unres > 0, unres
 
 
@@ -1615,6 +2066,17 @@ def build_missing_sources_report(
                         unresolved_by_kind_raw[k_label] = unresolved_by_kind_raw.get(k_label, 0) + 1
                         r_label = _unresolved_reason_label(b["source"])
                         unresolved_by_reason_raw[r_label] = unresolved_by_reason_raw.get(r_label, 0) + 1
+                ro_pack_obj = active_stage_obj.get("ro_pack")
+                if isinstance(ro_pack_obj, dict) and isinstance(ro_pack_obj.get("entries"), list):
+                    for rp_e in ro_pack_obj["entries"]:
+                        if isinstance(rp_e, dict) and is_unresolved_source(rp_e.get("source")):
+                            entry_had_unresolved = True
+                            raw_k = rp_e.get("kind")
+                            mapped_k = KIND_MAP.get(raw_k) if isinstance(raw_k, str) else None
+                            k_label = mapped_k if mapped_k is not None else _sanitize_label(raw_k, fallback="unknown")
+                            unresolved_by_kind_raw[k_label] = unresolved_by_kind_raw.get(k_label, 0) + 1
+                            r_label = _unresolved_reason_label(rp_e["source"])
+                            unresolved_by_reason_raw[r_label] = unresolved_by_reason_raw.get(r_label, 0) + 1
 
             # Missing-source breakdown always reflects what the translator left untraceable.
             # When unresolved=False, the active conversion result IS already convert(entry).
@@ -1627,7 +2089,7 @@ def build_missing_sources_report(
             else:
                 key, stage_obj, why = convert(entry)
 
-            if stage_obj is not None or why != "binding without source":
+            if stage_obj is not None or why not in ("binding without source", "writable binding without source"):
                 continue
             raw_stage = entry.get("stage", "")
             stage = _STAGE_NAME_MAP.get(raw_stage) if type(raw_stage) is str else _STAGE_NAME_MAP.get(str(raw_stage))
@@ -1651,6 +2113,41 @@ def build_missing_sources_report(
                 if safe_hash not in seen and len(samples) < max_samples:
                     seen.add(safe_hash)
                     samples.append(safe_hash)
+            raw_rp = entry.get("ro_pack")
+            if isinstance(raw_rp, dict) and isinstance(raw_rp.get("entries"), list):
+                for rp_e in raw_rp["entries"]:
+                    if not isinstance(rp_e, dict) or isinstance(rp_e.get("source"), dict):
+                        continue
+                    raw_kind = rp_e.get("kind")
+                    mapped_kind = KIND_MAP.get(raw_kind) if isinstance(raw_kind, str) else None
+                    kind = mapped_kind if mapped_kind is not None else _sanitize_label(raw_kind, fallback="unknown")
+                    name = _sanitize_label(rp_e.get("name"), fallback="ro_pack")
+                    missing_by_kind_raw[kind] = missing_by_kind_raw.get(kind, 0) + 1
+                    pat = (stage, kind, name)
+                    counts_by_pattern[pat] = counts_by_pattern.get(pat, 0) + 1
+                    seen = seen_hashes_by_pattern.setdefault(pat, set())
+                    samples = samples_by_pattern.setdefault(pat, [])
+                    if safe_hash not in seen and len(samples) < max_samples:
+                        seen.add(safe_hash)
+                        samples.append(safe_hash)
+            raw_sp = entry.get("st_spill")
+            if isinstance(raw_sp, dict) and isinstance(raw_sp.get("entries"), list):
+                for sp_e in raw_sp["entries"]:
+                    if not isinstance(sp_e, dict):
+                        continue
+                    sp_src = sp_e.get("source")
+                    if isinstance(sp_src, dict) and not is_unresolved_source(sp_src):
+                        continue
+                    kind = "storage_texture"
+                    name = _sanitize_label(sp_e.get("name"), fallback="st_spill")
+                    missing_by_kind_raw[kind] = missing_by_kind_raw.get(kind, 0) + 1
+                    pat = (stage, kind, name)
+                    counts_by_pattern[pat] = counts_by_pattern.get(pat, 0) + 1
+                    seen = seen_hashes_by_pattern.setdefault(pat, set())
+                    samples = samples_by_pattern.setdefault(pat, [])
+                    if safe_hash not in seen and len(samples) < max_samples:
+                        seen.add(safe_hash)
+                        samples.append(safe_hash)
 
     top_missing_bindings = [
         {

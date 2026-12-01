@@ -374,6 +374,96 @@ class MergeTests(unittest.TestCase):
             self.assertIn("stage conflict", stderr.getvalue())
             self.assertFalse(out2.exists())
 
+    def test_merge_preserves_ro_pack_st_spill_and_rect_list_expanded_with_verify(self):
+        ro_pack_wgsl = (
+            "@group(3) @binding(5) var<storage, read> pg6_ro_pack: array<u32>;\n"
+            "@vertex fn vs_main() -> @builtin(position) vec4<f32> {\n"
+            "    let w = pg6_ro_pack[0u];\n"
+            "    return vec4<f32>(f32(w), 0.0, 0.0, 1.0);\n"
+            "}\n"
+        )
+        st_spill_wgsl = (
+            "@group(3) @binding(6) var<storage, read_write> pg6_st_spill: array<atomic<u32>>;\n"
+            "@compute @workgroup_size(64, 1, 1) fn cs_main() {\n"
+            "    atomicStore(&pg6_st_spill[0u], 1u);\n"
+            "}\n"
+        )
+        vs_ro_pack_stage = {
+            "stage": "vertex",
+            "rect_list_expanded": True,
+            "bindings": [
+                {"group": 3, "binding": 5, "kind": "read_only_storage", "source": {"ro_pack": True}},
+            ],
+            "ro_pack": {
+                "group": 3,
+                "binding": 5,
+                "entries": [
+                    {"slot": 0, "kind": "uniform", "min_binding_size_bytes": 64,
+                     "source": {"user_sgpr": 8, "table_byte_offset": 0}},
+                    {"slot": 1, "kind": "read_only_storage", "min_binding_size_bytes": 16,
+                     "source": {"user_sgpr": 8, "table_byte_offset": 32}},
+                    {"slot": 2, "kind": "uniform", "min_binding_size_bytes": 16,
+                     "source": {"user_sgpr": 8, "table_byte_offset": 64}},
+                    {"slot": 3, "kind": "read_only_storage", "min_binding_size_bytes": 16,
+                     "source": {"unresolved": "cb_dynamic_offset"}},
+                ],
+            },
+        }
+        cs_st_spill_stage = {
+            "stage": "compute",
+            "bindings": [
+                {"group": 3, "binding": 6, "kind": "storage", "source": {"st_spill": True}},
+            ],
+            "st_spill": {
+                "group": 3,
+                "binding": 6,
+                "entries": [
+                    {"slot": 0, "view_dimension": "2d", "storage_format": 22,
+                     "source": {"user_sgpr": 6, "root_descriptor": True, "table_byte_offset": 64}},
+                    {"slot": 1, "view_dimension": "3d", "storage_format": 18,
+                     "source": {"user_sgpr": 6, "table_byte_offset": 96}},
+                ],
+            },
+        }
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            # Older pack has fewer total resolved bindings (2 direct) for hash 0x101 than the
+            # newer compacted ro_pack entry (1 direct + 3 resolved ro_pack entries = 4).
+            old_pack = write_pack(
+                d,
+                "old.wgsl.pack",
+                [(0x101, "vertex", "@vertex fn vs_old() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }")],
+                {"0x0000000000000101": stage(2, stage_name="vertex")},
+                version=1,
+                reflect_version=1,
+            )
+            new_pack = write_pack(
+                d,
+                "new.wgsl.pack",
+                [(0x101, "vertex", ro_pack_wgsl), (0x202, "compute", st_spill_wgsl)],
+                {
+                    "0x0000000000000101": vs_ro_pack_stage,
+                    "0x0000000000000202": cs_st_spill_stage,
+                },
+                version=2,
+                reflect_version=3,
+            )
+            out = d / "merged.wgsl.pack"
+            summary = mp.merge([old_pack, new_pack], out, minify_wgsl_mode="compact", verify=True)
+            self.assertTrue(summary["verified"])
+            self.assertEqual(summary["merged_entries"], 2)
+            self.assertEqual(summary["sidecar_verification"]["matched_hashes"], 2)
+            self.assertEqual(summary["sidecar_verification"]["stage_mismatches"], 0)
+
+            merged_sidecar = json.loads((d / "merged.wgsl.pack.reflect.json").read_text(encoding="utf-8"))
+            self.assertEqual(merged_sidecar["version"], 3)
+            self.assertEqual(merged_sidecar["stages"]["0x0000000000000101"], vs_ro_pack_stage)
+            self.assertEqual(merged_sidecar["stages"]["0x0000000000000202"], cs_st_spill_stage)
+
+            # Verify resolved_bindings excludes unresolved entries inside ro_pack
+            self.assertEqual(mp.resolved_bindings(vs_ro_pack_stage), 4)
+            self.assertEqual(mp.resolved_bindings(cs_st_spill_stage), 3)
+
 
 class WgslMinifyTests(unittest.TestCase):
     def test_minify_preserves_tokens_idempotence_and_downstream_parsers(self):

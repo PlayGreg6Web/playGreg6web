@@ -304,6 +304,11 @@ class SidecarTests(unittest.TestCase):
             "root_descriptor_table_offset_bindings": 0,
             "rt_arena_stages": 0,
             "rt_arena_bindings": 0,
+            "ro_pack_stages": 0,
+            "ro_pack_entries": 0,
+            "st_spill_stages": 0,
+            "st_spill_entries": 0,
+            "rect_list_expanded_stages": 0,
             "vertex_index_stages": 0,
             "mesh_output_stages": 0,
             "unresolved_stages": 0,
@@ -378,6 +383,11 @@ class SidecarTests(unittest.TestCase):
                 "root_descriptor_table_offset_bindings": 0,
                 "rt_arena_stages": 0,
                 "rt_arena_bindings": 0,
+                "ro_pack_stages": 0,
+                "ro_pack_entries": 0,
+                "st_spill_stages": 0,
+                "st_spill_entries": 0,
+                "rect_list_expanded_stages": 0,
                 "vertex_index_stages": 0,
                 "mesh_output_stages": 0,
                 "unresolved_stages": 0,
@@ -417,6 +427,11 @@ class SidecarTests(unittest.TestCase):
                 "root_descriptor_table_offset_bindings": 0,
                 "rt_arena_stages": 0,
                 "rt_arena_bindings": 0,
+                "ro_pack_stages": 0,
+                "ro_pack_entries": 0,
+                "st_spill_stages": 0,
+                "st_spill_entries": 0,
+                "rect_list_expanded_stages": 0,
                 "vertex_index_stages": 0,
                 "mesh_output_stages": 0,
                 "unresolved_stages": 0,
@@ -501,6 +516,11 @@ class SidecarTests(unittest.TestCase):
             "root_descriptor_table_offset_bindings": 0,
             "rt_arena_stages": 0,
             "rt_arena_bindings": 0,
+            "ro_pack_stages": 0,
+            "ro_pack_entries": 0,
+            "st_spill_stages": 0,
+            "st_spill_entries": 0,
+            "rect_list_expanded_stages": 0,
             "vertex_index_stages": 0,
             "mesh_output_stages": 0,
             "unresolved_stages": 0,
@@ -771,6 +791,11 @@ class SidecarTests(unittest.TestCase):
             "root_descriptor_table_offset_bindings": 0,
             "rt_arena_stages": 0,
             "rt_arena_bindings": 0,
+            "ro_pack_stages": 0,
+            "ro_pack_entries": 0,
+            "st_spill_stages": 0,
+            "st_spill_entries": 0,
+            "rect_list_expanded_stages": 0,
             "vertex_index_stages": 2,
             "mesh_output_stages": 0,
             "unresolved_stages": 0,
@@ -802,6 +827,11 @@ class SidecarTests(unittest.TestCase):
             "root_descriptor_table_offset_bindings": 0,
             "rt_arena_stages": 0,
             "rt_arena_bindings": 0,
+            "ro_pack_stages": 0,
+            "ro_pack_entries": 0,
+            "st_spill_stages": 0,
+            "st_spill_entries": 0,
+            "rect_list_expanded_stages": 0,
             "vertex_index_stages": 0,
             "mesh_output_stages": 0,
             "unresolved_stages": 0,
@@ -2971,6 +3001,591 @@ class OptimizedPathParityTests(unittest.TestCase):
             )
             self.assertEqual(got_entries, expected_entries)
             self.assertEqual(got_meta, expected_meta)
+
+
+class RoPackStSpillRectListTests(unittest.TestCase):
+    @staticmethod
+    def _ro_pack_binding(kind: str = "read_only_storage") -> dict:
+        return {
+            "group": 3,
+            "binding": 5,
+            "kind": kind,
+            "name": "pg6_ro_pack",
+            "source": {"ro_pack": True},
+        }
+
+    @staticmethod
+    def _st_spill_binding(kind: str = "storage") -> dict:
+        return {
+            "group": 3,
+            "binding": 6,
+            "kind": kind,
+            "name": "pg6_st_spill",
+            "source": {"st_spill": True},
+        }
+
+    def test_ro_pack_valid_sources_version_bumps_and_census(self):
+        # v1 ro_pack stage (table + root_constants + resource_heap + cbv_indexed + lane_indexed)
+        stage_v1 = {
+            "hash_fnv1a64": "0x000000000000aa11",
+            "stage": "fragment",
+            "bindings": [
+                {"group": 0, "binding": 0, "kind": "texture", "source": {"user_sgpr": 8, "table_byte_offset": 0}},
+                self._ro_pack_binding(kind="read-only-storage"),
+            ],
+            "ro_pack": {
+                "group": 3,
+                "binding": 5,
+                "entries": [
+                    {"slot": 0, "kind": "uniform", "min_binding_size_bytes": 64,
+                     "source": {"user_sgpr": 8, "table_byte_offset": 32}},
+                    {"slot": 1, "kind": "read-only-storage",
+                     "source": {"user_sgpr": 4, "root_constants": True}},
+                    {"slot": 2, "kind": "read_only_storage", "min_binding_size_bytes": 0,
+                     "source": {"resource_heap": {"base_user_sgpr": 6, "stride": 32, "index": {"user_sgpr": 7, "shift": 5}}}},
+                    {"slot": 3, "kind": "uniform",
+                     "source": {"cbv_indexed_resource_heap": {
+                         "cbv": {"user_sgpr": 10, "root_descriptor": True}, "byte_offset": 16, "shift": 5, "stride": 32
+                     }}},
+                    {"slot": 4, "kind": "read_only_storage",
+                     "source": {"lane_indexed_resource_heap": {"max_count": 32, "shift": 5, "stride": 32}}},
+                ],
+            },
+        }
+        doc1, skipped1 = sidecar.build([stage_v1])
+        self.assertEqual(skipped1, {})
+        self.assertEqual(doc1["version"], 1)
+        out1 = doc1["stages"]["0x000000000000aa11"]
+        self.assertEqual(out1["bindings"][1], {
+            "group": 3, "binding": 5, "kind": "read_only_storage", "source": {"ro_pack": True},
+        })
+        self.assertEqual(out1["ro_pack"]["group"], 3)
+        self.assertEqual(out1["ro_pack"]["binding"], 5)
+        self.assertEqual(len(out1["ro_pack"]["entries"]), 5)
+        self.assertEqual(out1["ro_pack"]["entries"][0]["min_binding_size_bytes"], 64)
+        self.assertNotIn("min_binding_size_bytes", out1["ro_pack"]["entries"][1])
+        self.assertEqual(out1["ro_pack"]["entries"][1]["kind"], "read_only_storage")
+
+        # v2 ro_pack stage (root_descriptor.table_byte_offset inside ro_pack.entries bumps version to 2)
+        stage_v2 = {
+            "hash_fnv1a64": "0x000000000000aa22",
+            "stage": "compute",
+            "bindings": [self._ro_pack_binding()],
+            "ro_pack": {
+                "group": 3,
+                "binding": 5,
+                "entries": [
+                    {"slot": 0, "kind": "uniform", "min_binding_size_bytes": 128,
+                     "source": {"user_sgpr": 8, "root_descriptor": True, "table_byte_offset": 64}},
+                ],
+            },
+        }
+        doc2, skipped2 = sidecar.build([stage_v2])
+        self.assertEqual(skipped2, {})
+        self.assertEqual(doc2["version"], 2)
+
+        # v3 ro_pack stage (missing source in ro_pack.entries -> skipped without --unresolved-sources,
+        # kept with {"unresolved": ...} and bumped to v3 with --unresolved-sources)
+        stage_unres = {
+            "hash_fnv1a64": "0x000000000000aa33",
+            "stage": "fragment",
+            "bindings": [self._ro_pack_binding()],
+            "ro_pack": {
+                "group": 3,
+                "binding": 5,
+                "entries": [
+                    {"slot": 0, "kind": "uniform", "min_binding_size_bytes": 32,
+                     "source": {"user_sgpr": 8, "table_byte_offset": 0}},
+                    {"slot": 1, "kind": "read_only_storage", "unresolved_reason": "cb_dynamic_offset"},
+                    {"slot": 2, "kind": "uniform", "unresolved_reason": r"C:\Users\secret\bad"},
+                ],
+            },
+        }
+        doc_no_unres, skipped_no_unres = sidecar.build([stage_unres], unresolved=False)
+        self.assertEqual(doc_no_unres["stages"], {})
+        self.assertEqual(skipped_no_unres, {"binding without source": 1})
+
+        doc3, skipped3 = sidecar.build([stage_v1, stage_v2, stage_unres], unresolved=True)
+        self.assertEqual(skipped3, {})
+        self.assertEqual(doc3["version"], 3)
+        unres_entries = doc3["stages"]["0x000000000000aa33"]["ro_pack"]["entries"]
+        self.assertEqual(unres_entries[1]["source"], {"unresolved": "cb_dynamic_offset"})
+        self.assertEqual(unres_entries[2]["source"], {"unresolved": True})
+
+        summary = sidecar.summarize_stages(doc3["stages"])
+        self.assertEqual(summary["ro_pack_stages"], 3)
+        self.assertEqual(summary["ro_pack_entries"], 9)
+        self.assertEqual(summary["root_descriptor_table_offset_stages"], 1)
+        self.assertEqual(summary["root_descriptor_table_offset_bindings"], 1)
+        self.assertEqual(summary["unresolved_stages"], 1)
+        self.assertEqual(summary["unresolved_bindings"], 2)
+        self.assertEqual(summary["unresolved_by_kind"], {"read_only_storage": 1, "uniform": 1})
+        self.assertEqual(summary["unresolved_by_reason"], {"cb_dynamic_offset": 1, "unspecified": 1})
+
+        # build_missing_sources_report accounts for missing/unresolved sources inside ro_pack.entries
+        report = sidecar.build_missing_sources_report([stage_unres], unresolved=True)
+        self.assertEqual(report["total_skipped_missing_source"], 1)
+        self.assertEqual(report["missing_by_kind"], {"read_only_storage": 1, "uniform": 1})
+        self.assertEqual(report["unresolved_by_kind"], {"read_only_storage": 1, "uniform": 1})
+        self.assertEqual(report["unresolved_by_reason"], {"cb_dynamic_offset": 1, "unspecified": 1})
+
+        # Existing traced ro_pack stage is NOT overwritten by a version with unresolved ro_pack entries
+        traced_same = {
+            "hash_fnv1a64": "0x000000000000aa33",
+            "stage": "fragment",
+            "bindings": [self._ro_pack_binding()],
+            "ro_pack": {
+                "group": 3,
+                "binding": 5,
+                "entries": [
+                    {"slot": 0, "kind": "uniform", "source": {"user_sgpr": 8, "table_byte_offset": 0}},
+                    {"slot": 1, "kind": "read_only_storage", "source": {"user_sgpr": 8, "table_byte_offset": 32}},
+                    {"slot": 2, "kind": "uniform", "source": {"user_sgpr": 8, "table_byte_offset": 64}},
+                ],
+            },
+        }
+        traced_doc, _ = sidecar.build([traced_same])
+        merged_doc, _ = sidecar.build([stage_unres], existing_stages=traced_doc["stages"], unresolved=True)
+        self.assertEqual(merged_doc["version"], 1)
+        self.assertEqual(merged_doc["stages"]["0x000000000000aa33"], traced_doc["stages"]["0x000000000000aa33"])
+
+    def test_ro_pack_validation_rejects_mismatches_and_malformed_entries(self):
+        valid_entry = {"slot": 0, "kind": "uniform", "source": {"user_sgpr": 8, "table_byte_offset": 0}}
+        valid_table = {"group": 3, "binding": 5, "entries": [valid_entry]}
+
+        bad_cases = [
+            # Binding source violations
+            (
+                {"hash_fnv1a64": "0x1", "stage": "fragment",
+                 "bindings": [{"group": 2, "binding": 5, "kind": "read_only_storage", "source": {"ro_pack": True}}],
+                 "ro_pack": valid_table},
+                "malformed ro_pack source",
+            ),
+            (
+                {"hash_fnv1a64": "0x2", "stage": "fragment",
+                 "bindings": [{"group": 3, "binding": 4, "kind": "read_only_storage", "source": {"ro_pack": True}}],
+                 "ro_pack": valid_table},
+                "malformed ro_pack source",
+            ),
+            (
+                {"hash_fnv1a64": "0x3", "stage": "fragment",
+                 "bindings": [{"group": 3, "binding": 5, "kind": "uniform", "source": {"ro_pack": True}}],
+                 "ro_pack": valid_table},
+                "malformed ro_pack source",
+            ),
+            (
+                {"hash_fnv1a64": "0x4", "stage": "fragment",
+                 "bindings": [{"group": 3, "binding": 5, "kind": "read_only_storage", "source": {"ro_pack": False}}],
+                 "ro_pack": valid_table},
+                "malformed ro_pack source",
+            ),
+            (
+                {"hash_fnv1a64": "0x5", "stage": "fragment",
+                 "bindings": [{"group": 3, "binding": 5, "kind": "read_only_storage",
+                               "source": {"ro_pack": True, "user_sgpr": 0}}],
+                 "ro_pack": valid_table},
+                "malformed ro_pack source",
+            ),
+            (
+                {"hash_fnv1a64": "0x6", "stage": "fragment",
+                 "bindings": [self._ro_pack_binding(), self._ro_pack_binding()],
+                 "ro_pack": valid_table},
+                "malformed ro_pack source",
+            ),
+            # Consistency invariants
+            (
+                {"hash_fnv1a64": "0x7", "stage": "fragment", "bindings": [self._ro_pack_binding()]},
+                "ro_pack binding without ro_pack table",
+            ),
+            (
+                {"hash_fnv1a64": "0x8", "stage": "fragment", "bindings": [self._ro_pack_binding()], "ro_pack": None},
+                "ro_pack binding without ro_pack table",
+            ),
+            (
+                {"hash_fnv1a64": "0x9", "stage": "fragment", "bindings": [], "ro_pack": valid_table},
+                "ro_pack table without ro_pack binding",
+            ),
+            # Table structure violations
+            (
+                {"hash_fnv1a64": "0xa", "stage": "fragment", "bindings": [self._ro_pack_binding()],
+                 "ro_pack": {"group": 3, "binding": 5, "entries": []}},
+                "malformed ro_pack",
+            ),
+            (
+                {"hash_fnv1a64": "0xb", "stage": "fragment", "bindings": [self._ro_pack_binding()],
+                 "ro_pack": {"group": 3, "binding": 6, "entries": [valid_entry]}},
+                "malformed ro_pack",
+            ),
+            (
+                {"hash_fnv1a64": "0xc", "stage": "fragment", "bindings": [self._ro_pack_binding()],
+                 "ro_pack": {"group": 3, "binding": 5, "entries": [
+                     {"slot": 1, "kind": "uniform", "source": {"user_sgpr": 8, "table_byte_offset": 0}},
+                 ]}},
+                "malformed ro_pack",
+            ),
+            (
+                {"hash_fnv1a64": "0xd", "stage": "fragment", "bindings": [self._ro_pack_binding()],
+                 "ro_pack": {"group": 3, "binding": 5, "entries": [
+                     valid_entry,
+                     {"slot": 2, "kind": "uniform", "source": {"user_sgpr": 8, "table_byte_offset": 32}},
+                 ]}},
+                "malformed ro_pack",
+            ),
+            (
+                {"hash_fnv1a64": "0xe", "stage": "fragment", "bindings": [self._ro_pack_binding()],
+                 "ro_pack": {"group": 3, "binding": 5, "entries": [
+                     {"slot": 0, "kind": "storage", "source": {"user_sgpr": 8, "table_byte_offset": 0}},
+                 ]}},
+                "malformed ro_pack",
+            ),
+            (
+                {"hash_fnv1a64": "0xf", "stage": "fragment", "bindings": [self._ro_pack_binding()],
+                 "ro_pack": {"group": 3, "binding": 5, "entries": [
+                     {"slot": 0, "kind": "uniform", "min_binding_size_bytes": True,
+                      "source": {"user_sgpr": 8, "table_byte_offset": 0}},
+                 ]}},
+                "malformed ro_pack",
+            ),
+            # Disallowed recursive / arena / sampler sources inside ro_pack.entries
+            (
+                {"hash_fnv1a64": "0x10", "stage": "fragment", "bindings": [self._ro_pack_binding()],
+                 "ro_pack": {"group": 3, "binding": 5, "entries": [
+                     {"slot": 0, "kind": "read_only_storage", "source": {"ro_pack": True}},
+                 ]}},
+                "malformed ro_pack source",
+            ),
+            (
+                {"hash_fnv1a64": "0x11", "stage": "fragment", "bindings": [self._ro_pack_binding()],
+                 "ro_pack": {"group": 3, "binding": 5, "entries": [
+                     {"slot": 0, "kind": "read_only_storage", "source": {"st_spill": True}},
+                 ]}},
+                "malformed ro_pack source",
+            ),
+            (
+                {"hash_fnv1a64": "0x12", "stage": "fragment", "bindings": [self._ro_pack_binding()],
+                 "ro_pack": {"group": 3, "binding": 5, "entries": [
+                     {"slot": 0, "kind": "read_only_storage", "source": {"rt_arena": True}},
+                 ]}},
+                "malformed ro_pack source",
+            ),
+            (
+                {"hash_fnv1a64": "0x13", "stage": "fragment", "bindings": [self._ro_pack_binding()],
+                 "ro_pack": {"group": 3, "binding": 5, "entries": [
+                     {"slot": 0, "kind": "uniform", "source": {"static_sampler": 0}},
+                 ]}},
+                "malformed ro_pack source",
+            ),
+            (
+                {"hash_fnv1a64": "0x14", "stage": "fragment", "bindings": [self._ro_pack_binding()],
+                 "ro_pack": {"group": 3, "binding": 5, "entries": [
+                     {"slot": 0, "kind": "uniform",
+                      "source": {"user_sgpr": 8, "root_descriptor": True, "table_byte_offset": 16}},
+                 ]}},
+                "malformed root_descriptor source",
+            ),
+        ]
+        for entry, expected_reason in bad_cases:
+            doc, skipped = sidecar.build([entry], unresolved=True)
+            self.assertEqual(doc["stages"], {}, entry)
+            self.assertEqual(skipped, {expected_reason: 1}, entry)
+
+    def test_st_spill_valid_coexistence_soundness_and_validation(self):
+        # Compute stage combining rt_arena + ro_pack + st_spill, with v2 root_descriptor inside st_spill
+        combo_stage = {
+            "hash_fnv1a64": "0x000000000000bb11",
+            "stage": "compute",
+            "rt_arena": True,
+            "bindings": [
+                {"group": 3, "binding": 16, "kind": "storage", "source": {"rt_arena": True}},
+                self._ro_pack_binding(),
+                self._st_spill_binding(),
+            ],
+            "ro_pack": {
+                "group": 3,
+                "binding": 5,
+                "entries": [
+                    {"slot": 0, "kind": "uniform", "min_binding_size_bytes": 16,
+                     "source": {"user_sgpr": 4, "table_byte_offset": 0}},
+                ],
+            },
+            "st_spill": {
+                "group": 3,
+                "binding": 6,
+                "entries": [
+                    {"slot": 0, "view_dimension": "2d", "storage_format": 22,
+                     "source": {"user_sgpr": 6, "table_byte_offset": 64}},
+                    {"slot": 1, "view_dimension": "3d", "storage_format": 18,
+                     "source": {"user_sgpr": 8, "root_descriptor": True, "table_byte_offset": 96}},
+                ],
+            },
+        }
+        doc, skipped = sidecar.build([combo_stage])
+        self.assertEqual(skipped, {})
+        self.assertEqual(doc["version"], 2)
+        out_stage = doc["stages"]["0x000000000000bb11"]
+        self.assertTrue(out_stage["rt_arena"])
+        self.assertEqual(out_stage["ro_pack"], combo_stage["ro_pack"])
+        self.assertEqual(out_stage["st_spill"], combo_stage["st_spill"])
+        summary = sidecar.summarize_stages(doc["stages"])
+        self.assertEqual(summary["rt_arena_stages"], 1)
+        self.assertEqual(summary["ro_pack_stages"], 1)
+        self.assertEqual(summary["ro_pack_entries"], 1)
+        self.assertEqual(summary["st_spill_stages"], 1)
+        self.assertEqual(summary["st_spill_entries"], 2)
+        self.assertEqual(summary["root_descriptor_table_offset_stages"], 1)
+        self.assertEqual(summary["root_descriptor_table_offset_bindings"], 1)
+
+        # Soundness invariant: missing, null, or unresolved source in st_spill.entries MUST skip
+        # with "writable binding without source" even when unresolved=True!
+        for bad_src_entry in (
+            {"slot": 0, "view_dimension": "2d", "storage_format": 22},
+            {"slot": 0, "view_dimension": "2d", "storage_format": 22, "source": None},
+            {"slot": 0, "view_dimension": "2d", "storage_format": 22, "source": {"unresolved": True}},
+            {"slot": 0, "view_dimension": "3d", "storage_format": 18, "source": {"unresolved": "rw_uav"}},
+        ):
+            stage_bad_uav = {
+                "hash_fnv1a64": "0x000000000000bb22",
+                "stage": "compute",
+                "bindings": [self._st_spill_binding()],
+                "st_spill": {"group": 3, "binding": 6, "entries": [bad_src_entry]},
+            }
+            for flag in (False, True):
+                d_out, sk = sidecar.build([stage_bad_uav], unresolved=flag)
+                self.assertEqual(d_out["stages"], {}, (flag, bad_src_entry))
+                self.assertEqual(sk, {"writable binding without source": 1}, (flag, bad_src_entry))
+
+        # Validation of binding source, consistency, and malformed st_spill entries
+        valid_sp_entry = {
+            "slot": 0, "view_dimension": "2d", "storage_format": 22,
+            "source": {"user_sgpr": 6, "table_byte_offset": 0},
+        }
+        valid_sp_table = {"group": 3, "binding": 6, "entries": [valid_sp_entry]}
+        bad_sp_cases = [
+            (
+                {"hash_fnv1a64": "0x20", "stage": "compute",
+                 "bindings": [{"group": 3, "binding": 5, "kind": "storage", "source": {"st_spill": True}}],
+                 "st_spill": valid_sp_table},
+                "malformed st_spill source",
+            ),
+            (
+                {"hash_fnv1a64": "0x21", "stage": "compute",
+                 "bindings": [{"group": 3, "binding": 6, "kind": "storage_texture", "source": {"st_spill": True}}],
+                 "st_spill": valid_sp_table},
+                "malformed st_spill source",
+            ),
+            (
+                {"hash_fnv1a64": "0x22", "stage": "compute",
+                 "bindings": [self._st_spill_binding(), self._st_spill_binding()],
+                 "st_spill": valid_sp_table},
+                "malformed st_spill source",
+            ),
+            (
+                {"hash_fnv1a64": "0x23", "stage": "compute", "bindings": [self._st_spill_binding()]},
+                "st_spill binding without st_spill table",
+            ),
+            (
+                {"hash_fnv1a64": "0x24", "stage": "compute", "bindings": [], "st_spill": valid_sp_table},
+                "st_spill table without st_spill binding",
+            ),
+            (
+                {"hash_fnv1a64": "0x25", "stage": "compute", "bindings": [self._st_spill_binding()],
+                 "st_spill": {"group": 3, "binding": 6, "entries": []}},
+                "malformed st_spill",
+            ),
+            (
+                {"hash_fnv1a64": "0x26", "stage": "compute", "bindings": [self._st_spill_binding()],
+                 "st_spill": {"group": 3, "binding": 6, "entries": [
+                     {"slot": 0, "view_dimension": "2d-array", "storage_format": 22,
+                      "source": {"user_sgpr": 6, "table_byte_offset": 0}},
+                 ]}},
+                "malformed st_spill",
+            ),
+            (
+                {"hash_fnv1a64": "0x27", "stage": "compute", "bindings": [self._st_spill_binding()],
+                 "st_spill": {"group": 3, "binding": 6, "entries": [
+                     {"slot": 0, "view_dimension": "2d", "storage_format": 256,
+                      "source": {"user_sgpr": 6, "table_byte_offset": 0}},
+                 ]}},
+                "malformed st_spill",
+            ),
+            (
+                {"hash_fnv1a64": "0x28", "stage": "compute", "bindings": [self._st_spill_binding()],
+                 "st_spill": {"group": 3, "binding": 6, "entries": [
+                     {"slot": 1, "view_dimension": "2d", "storage_format": 22,
+                      "source": {"user_sgpr": 6, "table_byte_offset": 0}},
+                 ]}},
+                "malformed st_spill",
+            ),
+            (
+                {"hash_fnv1a64": "0x29", "stage": "compute", "bindings": [self._st_spill_binding()],
+                 "st_spill": {"group": 3, "binding": 6, "entries": [
+                     {"slot": 0, "view_dimension": "2d", "storage_format": 22,
+                      "source": {"st_spill": True}},
+                 ]}},
+                "malformed st_spill source",
+            ),
+        ]
+        for entry, expected_reason in bad_sp_cases:
+            d_out, sk = sidecar.build([entry], unresolved=True)
+            self.assertEqual(d_out["stages"], {}, entry)
+            self.assertEqual(sk, {expected_reason: 1}, entry)
+
+    def test_rect_list_expanded_propagated_omitted_and_validated(self):
+        vs_true = {
+            "hash_fnv1a64": "0x000000000000cc01",
+            "stage": "vertex",
+            "bindings": [],
+            "rect_list_expanded": True,
+        }
+        vs_false = {
+            "hash_fnv1a64": "0x000000000000cc02",
+            "stage": "vertex",
+            "bindings": [],
+            "rect_list_expanded": False,
+        }
+        ps_false = {
+            "hash_fnv1a64": "0x000000000000cc03",
+            "stage": "fragment",
+            "bindings": [],
+            "rect_list_expanded": False,
+        }
+        doc, skipped = sidecar.build([{"entries": [vs_true, vs_false, ps_false]}])
+        self.assertEqual(skipped, {})
+        self.assertEqual(doc["version"], 1)
+        self.assertTrue(doc["stages"]["0x000000000000cc01"]["rect_list_expanded"])
+        self.assertNotIn("rect_list_expanded", doc["stages"]["0x000000000000cc02"])
+        self.assertNotIn("rect_list_expanded", doc["stages"]["0x000000000000cc03"])
+        self.assertEqual(sidecar.summarize_stages(doc["stages"])["rect_list_expanded_stages"], 1)
+
+        for bad_entry in (
+            {"hash_fnv1a64": "0x1", "stage": "fragment", "bindings": [], "rect_list_expanded": True},
+            {"hash_fnv1a64": "0x2", "stage": "compute", "bindings": [], "rect_list_expanded": True},
+            {"hash_fnv1a64": "0x3", "stage": "vertex", "bindings": [], "rect_list_expanded": 1},
+            {"hash_fnv1a64": "0x4", "stage": "vertex", "bindings": [], "rect_list_expanded": "true"},
+            {"hash_fnv1a64": "0x5", "stage": "vertex", "bindings": [], "rect_list_expanded": None},
+        ):
+            bad_doc, bad_sk = sidecar.build([bad_entry])
+            self.assertEqual(bad_doc["stages"], {}, bad_entry)
+            self.assertEqual(bad_sk, {"malformed rect_list_expanded flag": 1}, bad_entry)
+
+    def test_cli_merge_existing_diff_baseline_verify_pack_and_load_validation(self):
+        vs_rect = {
+            "hash_fnv1a64": "0x000000000000dd01",
+            "stage": "vertex",
+            "bindings": [self._ro_pack_binding()],
+            "rect_list_expanded": True,
+            "ro_pack": {
+                "group": 3,
+                "binding": 5,
+                "entries": [
+                    {"slot": 0, "kind": "uniform", "min_binding_size_bytes": 64,
+                     "source": {"user_sgpr": 8, "table_byte_offset": 0}},
+                    {"slot": 1, "kind": "read_only_storage", "unresolved_reason": "dynamic_cbv"},
+                ],
+            },
+        }
+        cs_spill = {
+            "hash_fnv1a64": "0x000000000000dd02",
+            "stage": "compute",
+            "bindings": [self._st_spill_binding()],
+            "st_spill": {
+                "group": 3,
+                "binding": 6,
+                "entries": [
+                    {"slot": 0, "view_dimension": "2d", "storage_format": 22,
+                     "source": {"user_sgpr": 6, "table_byte_offset": 32}},
+                ],
+            },
+        }
+        pack_bytes = build_synthetic_wgpk([
+            (0xDD01, "vertex", b"@vertex fn vs_main() {}"),
+            (0xDD02, "compute", b"@compute @workgroup_size(64,1,1) fn cs_main() {}"),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            in1 = t / "in1.json"
+            in2 = t / "in2.json"
+            pack_path = t / "test.wgsl.pack"
+            out1 = t / "s1.reflect.json"
+            out2 = t / "s2.reflect.json"
+            in1.write_text(json.dumps({"entries": [vs_rect]}), encoding="utf-8")
+            in2.write_text(json.dumps({"entries": [cs_spill]}), encoding="utf-8")
+            pack_path.write_bytes(pack_bytes)
+
+            # Build initial sidecar with vs_rect (v3 because of unresolved ro_pack entry)
+            stdout1 = io.StringIO()
+            with redirect_stdout(stdout1):
+                rc1 = sidecar.main([str(in1), "--out", str(out1), "--unresolved-sources", "--json"])
+            self.assertEqual(rc1, 0)
+            s1 = json.loads(stdout1.getvalue())
+            self.assertEqual(s1["sidecar_version"], 3)
+            self.assertEqual(s1["ro_pack_stages"], 1)
+            self.assertEqual(s1["rect_list_expanded_stages"], 1)
+            self.assertEqual(s1["unresolved_stages"], 1)
+
+            # Merge cs_spill on top with --merge-existing, --diff-baseline, and --verify-pack
+            stdout2 = io.StringIO()
+            with redirect_stdout(stdout2):
+                rc2 = sidecar.main([
+                    str(in2),
+                    "--out", str(out2),
+                    "--merge-existing", str(out1),
+                    "--diff-baseline", str(out1),
+                    "--fail-on-regressions",
+                    "--verify-pack", str(pack_path),
+                    "--unresolved-sources",
+                    "--json",
+                ])
+            self.assertEqual(rc2, 0)
+            s2 = json.loads(stdout2.getvalue())
+            self.assertEqual(s2["sidecar_version"], 3)
+            self.assertEqual(s2["ro_pack_stages"], 1)
+            self.assertEqual(s2["st_spill_stages"], 1)
+            self.assertEqual(s2["rect_list_expanded_stages"], 1)
+            self.assertEqual(s2["diff"]["added_count"], 1)
+            self.assertEqual(s2["diff"]["unchanged_count"], 1)
+            self.assertEqual(s2["diff"]["removed_count"], 0)
+            self.assertEqual(s2["pack_verification"]["matched_hashes"], 2)
+            self.assertEqual(s2["pack_verification"]["gap_counts"]["unresolved_matched_stages"], 1)
+
+            merged_doc = json.loads(out2.read_text(encoding="utf-8"))
+            self.assertTrue(merged_doc["stages"]["0x000000000000dd01"]["rect_list_expanded"])
+            self.assertEqual(
+                merged_doc["stages"]["0x000000000000dd01"]["ro_pack"]["entries"][1]["source"],
+                {"unresolved": "dynamic_cbv"},
+            )
+            self.assertEqual(merged_doc["stages"]["0x000000000000dd02"]["st_spill"], cs_spill["st_spill"])
+
+            # _load_sidecar rejects invalid ro_pack / st_spill / rect_list_expanded sidecars
+            bad_docs = [
+                # unresolved inside ro_pack in a v2 sidecar
+                {"schema": sidecar.SCHEMA, "version": 2, "stages": {
+                    "0x000000000000dd01": merged_doc["stages"]["0x000000000000dd01"],
+                }},
+                # ro_pack binding without table
+                {"schema": sidecar.SCHEMA, "version": 3, "stages": {
+                    "0x000000000000dd01": {"stage": "vertex", "bindings": [self._ro_pack_binding()]},
+                }},
+                # st_spill with unresolved entry
+                {"schema": sidecar.SCHEMA, "version": 3, "stages": {
+                    "0x000000000000dd02": {
+                        "stage": "compute",
+                        "bindings": [self._st_spill_binding()],
+                        "st_spill": {"group": 3, "binding": 6, "entries": [
+                            {"slot": 0, "view_dimension": "2d", "storage_format": 22, "source": {"unresolved": True}},
+                        ]},
+                    },
+                }},
+                # rect_list_expanded true on fragment stage
+                {"schema": sidecar.SCHEMA, "version": 1, "stages": {
+                    "0x000000000000dd03": {"stage": "fragment", "bindings": [], "rect_list_expanded": True},
+                }},
+            ]
+            for idx, bad_doc in enumerate(bad_docs):
+                bad_path = t / f"bad_load_{idx}.reflect.json"
+                bad_path.write_text(json.dumps(bad_doc), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"bad_doc[{idx}] should fail load"):
+                    sidecar.load_baseline_sidecar(bad_path)
 
 
 if __name__ == "__main__":
