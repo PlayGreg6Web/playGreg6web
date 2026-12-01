@@ -826,6 +826,11 @@ else()
         add_executable(bench_native_bind_groups ../tests/bench_native_bind_groups.cpp)
         target_link_libraries(bench_native_bind_groups PRIVATE playgta6_native_exec playgta6_core)
 
+        # Dawn's per-pass CPU cost in the title's compute/render pass alternation, raw Dawn with toggles (#663).
+        # Built on request only (`--target bench_dawn_pass_cost`).
+        add_executable(bench_dawn_pass_cost EXCLUDE_FROM_ALL ../tests/bench_dawn_pass_cost.cpp)
+        target_link_libraries(bench_dawn_pass_cost PRIVATE dawn::webgpu_dawn)
+
         # Standalone cross-GPU Dawn WGSL compute GFX10 detiler (unit checks + GPU pixel readback).
         add_executable(test_native_gpu_detiler ../tests/test_native_gpu_detiler.cpp)
         target_link_libraries(test_native_gpu_detiler PRIVATE playgta6_native_exec playgta6_core)
@@ -850,7 +855,7 @@ else()
                 DOWNLOAD_EXTRACT_TIMESTAMP TRUE
             )
             FetchContent_MakeAvailable(dxc_prebuilt)
-            foreach(_t pg6_native_exec test_native_executor bench_native_bind_groups test_native_gpu_detiler test_rt_bvh_gpu playgta6_boot)
+            foreach(_t pg6_native_exec test_native_executor bench_native_bind_groups bench_dawn_pass_cost test_native_gpu_detiler test_rt_bvh_gpu playgta6_boot)
                 add_custom_command(TARGET ${_t} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
                         "${dxc_prebuilt_SOURCE_DIR}/bin/x64/dxcompiler.dll"
