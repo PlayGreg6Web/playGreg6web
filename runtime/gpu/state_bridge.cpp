@@ -5777,12 +5777,11 @@ void CommandListBridge::trace_slots(d3d::BindPoint bind_point, size_t group, con
             std::snprintf(buf, sizeof buf, " param %u shift %u", p.root_parameter_index, p.heap_shift);
             out += buf;
         }
-        static constexpr const char* kKind[] = {"null", "buffer", "texture", "sampler", "root-constants"};
         if (e == nullptr) {
             out += " -> (no entry)\n";
         } else {
             std::snprintf(buf, sizeof buf, " -> %s res %u +%llu size %llu\n",
-                          kKind[static_cast<uint32_t>(e->kind) % 5u], e->resource_id,
+                          bind_resource_kind_name(e->kind), e->resource_id,
                           static_cast<unsigned long long>(e->offset), static_cast<unsigned long long>(e->size));
             out += buf;
         }

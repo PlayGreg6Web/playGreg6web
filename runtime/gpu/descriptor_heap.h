@@ -1016,6 +1016,18 @@ enum class BindResourceKind : uint32_t {
     Null = 4,           // empty/null/mismatched descriptor, unresolved binding or unknown GPU VA
 };
 
+// Log name of a BindResourceKind (slot traces).
+inline const char* bind_resource_kind_name(BindResourceKind kind) {
+    switch (kind) {
+        case BindResourceKind::Buffer: return "buffer";
+        case BindResourceKind::TextureView: return "texture";
+        case BindResourceKind::Sampler: return "sampler";
+        case BindResourceKind::RootConstants: return "root-constants";
+        case BindResourceKind::Null: return "null";
+    }
+    return "?";
+}
+
 struct BindGroupEntry {
     uint32_t binding = 0;
     BindResourceKind kind = BindResourceKind::Null;

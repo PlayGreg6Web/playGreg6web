@@ -3961,6 +3961,15 @@ void test_cb_indexed_root_index_offset() {
     CHECK(wrap.status == Status::Ok && wrap.bind_group->entries[0].kind == BindResourceKind::Null);
 }
 
+// Slot traces print each entry's kind by name; the names follow the enum values (Buffer is 0, Null is 4).
+void test_bind_resource_kind_names() {
+    CHECK(std::strcmp(bind_resource_kind_name(BindResourceKind::Buffer), "buffer") == 0);
+    CHECK(std::strcmp(bind_resource_kind_name(BindResourceKind::TextureView), "texture") == 0);
+    CHECK(std::strcmp(bind_resource_kind_name(BindResourceKind::Sampler), "sampler") == 0);
+    CHECK(std::strcmp(bind_resource_kind_name(BindResourceKind::RootConstants), "root-constants") == 0);
+    CHECK(std::strcmp(bind_resource_kind_name(BindResourceKind::Null), "null") == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -4008,6 +4017,7 @@ int main() {
     test_device_wide_shared_bind_groups_warm_pool_and_invalidation();
     test_flat_layout_hash_and_zero_copy_refresh_parity();
     test_cb_indexed_root_index_offset();
+    test_bind_resource_kind_names();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_descriptor_heap failed with %d failure(s)\n", g_failures);
