@@ -27,6 +27,7 @@
 #include "gpu/native_exec/gpu_stall_model.h"
 #include "gpu/gpu_time.h"
 #include "gpu/native_exec/inflight_model.h"
+#include "gpu/native_exec/submit_audit_model.h"
 #include "gpu/native_exec/time_split_model.h"
 #include "gpu/native_exec/layout_limit_model.h"
 #include "gpu/native_exec/layout_model.h"
@@ -2246,6 +2247,47 @@ void test_submit_split_trigger() {
     CHECK(avg_splits == 0 && splits == 3);
 }
 
+// The per-submit estimate audit: estimates next to timestamps and the CPU-side busy time with its lower bound.
+void test_submit_audit() {
+    using namespace playgta6::gpu::native_exec;
+    constexpr uint64_t ms = 1000000ull;
+    SubmitAudit a;
+    auto row = [](uint64_t seq, uint64_t passes, uint64_t est, uint64_t worst) {
+        SubmitAuditRow r;
+        r.seq = seq;
+        r.passes = passes;
+        r.est_ns = est;
+        r.est_worst_ns = worst;
+        return r;
+    };
+    // seq 0: two passes, fully timed, 1.5 s on the clock but the GPU was done well before (a late callback).
+    a.submitted(row(0, 2, 10 * ms, 20 * ms));
+    a.completed(0, 1500 * ms, 30 * ms);  // completion seen before its timestamps (they resolve with the frame)
+    a.timed_pass(0, 100 * ms, 110 * ms);
+    a.timed_pass(0, 115 * ms, 125 * ms);
+    // seq 1: really slow on the GPU and under-estimated: its passes took 1.2 s, the worst case said 0.6 s.
+    a.submitted(row(1, 1, 200 * ms, 600 * ms));
+    a.timed_pass(1, 200 * ms, 1400 * ms);
+    a.completed(1, 1300 * ms, 1250 * ms);
+    a.timed_pass(7, 0, 5 * ms);       // an unknown submit is ignored
+    a.timed_pass(1, 50 * ms, 40 * ms);  // a non-increasing pair is no time
+    const std::string j = a.json();
+    CHECK(a.slow_busy() == 2 && a.slow_busy_min() == 1 && a.slow_span() == 1);
+    CHECK(a.top_busy().size() == 2 && a.top_busy()[0].seq == 0 && a.top_busy()[0].ts_span_ns() == 25 * ms);
+    CHECK(a.top_span().size() == 2 && a.top_span()[0].seq == 1 && a.top_span()[0].ts_sum_ns == 1200 * ms);
+    CHECK(j.find("\"fully_timed\": {\"submits\": 2, \"est_ms\": 210, \"est_worst_ms\": 620, \"ts_sum_ms\": 1220") != std::string::npos);
+    CHECK(j.find("\"under_estimated\": 1") != std::string::npos);
+    // The ring wraps: a row is counted when its slot is reused, and once only.
+    SubmitAudit b;
+    for (uint64_t i = 0; i < SubmitAudit::kRing + 3; ++i) {
+        b.submitted(row(i, 1, ms, ms));
+        b.completed(i, i == 1 ? 1100 * ms : ms, ms);
+    }
+    CHECK(b.slow_busy() == 1);
+    b.json();
+    CHECK(b.slow_busy() == 1 && b.top_busy().size() == SubmitAudit::kTop && b.top_busy()[0].seq == 1);
+}
+
 // A runtime helper's text in one line: declarations, the @compute line, the entry point and its first statement.
 void test_inline_wgsl_signature() {
     using namespace playgta6::gpu::native_exec;
@@ -3199,6 +3241,7 @@ int main() {
     test_inflight_sub_pipes();
     test_submit_gpu_times();
     test_submit_split_trigger();
+    test_submit_audit();
     test_time_split();
     test_inline_wgsl_signature();
     test_dispatch_watch();

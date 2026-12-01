@@ -56,6 +56,7 @@
 #include "gpu/native_exec/gpu_stall_model.h"
 #include "gpu/native_exec/interstage_compat.h"
 #include "gpu/native_exec/inflight_model.h"
+#include "gpu/native_exec/submit_audit_model.h"
 #include "gpu/native_exec/time_split_model.h"
 #include "gpu/native_exec/layout_limit_model.h"
 #include "gpu/native_exec/layout_model.h"
@@ -757,8 +758,10 @@ constexpr uint32_t kOcclusionPoolSlots = 4096;
 // One query set per frame in flight (GpuTimeRing slot): pass begin / end timestamps, resolved into a
 // buffer and copied to a mappable one at the end of the submit.
 constexpr size_t kTimerSlots = 4;
-constexpr size_t kTimerMaxPasses = 256;
-// --gpu-time-per-dispatch: a pass per dispatch / draw batch (a query set holds at most 4096 queries).
+// A query set holds at most 4096 queries. Passes past the cap go untimed, so a key that only ever runs late in a
+// heavy frame (pack9: ~3,250 passes in one submit) was never measured at 256 and added nothing to cut()'s estimate.
+constexpr size_t kTimerMaxPasses = 2048;
+// --gpu-time-per-dispatch: a pass per dispatch / draw batch.
 constexpr size_t kTimerMaxPassesPerDispatch = 2048;
 struct TimerSlot {
     wgpu::QuerySet queries;
@@ -1753,6 +1756,7 @@ struct NativeExecutor::Impl {
             slot.staging = device.CreateBuffer(&sb);
             timer_slots.push_back(std::move(slot));
         }
+        timer_pass_seq.assign(kTimerSlots, {});
     }
 
     void create_offscreen() {
@@ -3432,7 +3436,7 @@ struct NativeExecutor::Impl {
     bool wait_pipe_for(const AsyncSlot& slot, uint64_t timeout_ns) {
         if (slot.deferred && !settle(slot, timeout_ns)) return false;
         if (!slot.pending || slot.pending->done) return true;
-        instance.ProcessEvents();
+        process_events();
         if (slot.pending->done) return true;
         if (timeout_ns == 0) return false;
         instance.WaitAny(slot.future, timeout_ns);
@@ -3594,7 +3598,7 @@ struct NativeExecutor::Impl {
         const uint64_t t3 = now_ns();
         // Deliver what the destroyed device still has queued (map / work-done callbacks drop their references)
         // so it is released before a new one is requested.
-        if (instance) instance.ProcessEvents();
+        if (instance) process_events();
         const uint64_t t4 = now_ns();
         release_ns = {t1 - t0, t2 - t1, t3a - t2, t3 - t3a, t4 - t3};
     }
@@ -3656,7 +3660,7 @@ struct NativeExecutor::Impl {
         if (options.force_fallback_adapter) return true;  // the CPU adapter is never removed
         surface = nullptr;
         surface_configured = false;
-        if (instance) instance.ProcessEvents();
+        if (instance) process_events();
         instance = nullptr;
         native_instance.reset();
         CreateStatus st = CreateStatus::Failed;
@@ -3832,7 +3836,10 @@ struct NativeExecutor::Impl {
         ++sub_passes;
         if (!time_table) return;
         d3d12_guest::GpuTimeTable::Stats st;
-        if (!time_table->lookup(hash, kind, &st)) return;
+        if (!time_table->lookup(hash, kind, &st)) {
+            ++sub_cold;
+            return;
+        }
         const uint64_t avg = st.total_ns / st.passes;
         sub_est_ns += avg;
         sub_est_max_ns += st.max_ns;
@@ -3881,6 +3888,17 @@ struct NativeExecutor::Impl {
     uint64_t sub_passes = 0, sub_est_ns = 0, sub_est_max_ns = 0, sub_top_hash = 0, sub_top_ns = 0, sub_top_max_ns = 0;
     bool sub_top_compute = false;
     SubmitGpuTimes submit_gpu_times;  // per-submit GPU-busy time (inflight_model.h)
+    // Each submit's estimates next to its timestamps and CPU-side busy time (submit_audit_model.h).
+    SubmitAudit submit_audit;
+    uint64_t sub_cold = 0;  // passes of the open submit whose timing key had no measurement yet
+    std::vector<std::vector<uint64_t>> timer_pass_seq;  // per ring slot: the submit seq of each query pair (~0: a segment)
+    // The last two ProcessEvents calls: a completion delivered by one was not done by the one before.
+    uint64_t poll_prev_ns = 0, poll_cur_ns = 0;
+    void process_events() {
+        poll_prev_ns = poll_cur_ns;
+        poll_cur_ns = now_ns();
+        instance.ProcessEvents();
+    }
     // Inline compute modules (runtime helpers) by text hash: their one-line signature for the loss record.
     std::unordered_map<uint64_t, std::string> inline_sigs;
     static constexpr size_t kMaxInlineSigs = 4096;
@@ -3926,7 +3944,18 @@ struct NativeExecutor::Impl {
         sub_pipes.clear();
         stats.submit_est_max_ns = std::max(stats.submit_est_max_ns, sub_est_ns);
         stats.submit_est_worst_max_ns = std::max(stats.submit_est_worst_max_ns, sub_est_worst_ns);
-        sub_est_worst_ns = 0;
+        SubmitAuditRow row;
+        row.seq = f.seq;
+        row.frame = f.frame;
+        row.passes = f.passes;
+        row.cold = sub_cold;
+        row.draws = f.draws;
+        row.dispatches = f.dispatches;
+        row.indirect = f.indirect;
+        row.est_ns = f.est_ns;
+        row.est_worst_ns = sub_est_worst_ns;
+        submit_audit.submitted(row);
+        sub_est_worst_ns = sub_cold = 0;
         sub_indirect = sub_max_draw_work = sub_max_groups = 0;
         sub_passes = sub_est_ns = sub_est_max_ns = sub_top_hash = sub_top_ns = sub_top_max_ns = 0;
         sub_top_compute = false;
@@ -3958,7 +3987,9 @@ struct NativeExecutor::Impl {
                 stats.submit_gpu_max_ns = dt;
                 stats.submit_gpu_max_frame = f->frame;
             }
-            submit_gpu_times.note(f->t_ns, t);
+            const uint64_t busy = submit_gpu_times.note(f->t_ns, t);
+            const uint64_t late = t > poll_prev_ns ? t - poll_prev_ns : 0;  // the GPU was still busy at poll_prev_ns
+            submit_audit.completed(seq, busy, busy > late ? busy - late : 0);
         }
         inflight.complete(seq);
     }
@@ -7567,7 +7598,7 @@ struct NativeExecutor::Impl {
             if (!slot.pending) return true;  // its build failed: resolve() hands out nothing
         }
         if (slot.pending->done) return true;
-        instance.ProcessEvents();
+        process_events();
         if (slot.pending->done) return true;
         const uint64_t allow = pipe_budget.allowance(slot.fullscreen);
         if (allow == 0) return false;
@@ -7598,7 +7629,7 @@ struct NativeExecutor::Impl {
         if (!slot.pending) return false;
         if (slot.deferred) return true;  // not even created: only SetPipeline / a binding settles it (budgeted)
         if (slot.pending->done) return false;
-        instance.ProcessEvents();
+        process_events();
         return !slot.pending->done;
     }
 
@@ -9810,6 +9841,7 @@ struct NativeExecutor::Impl {
             seg_close();
             uint32_t b = 0, en = 0;
             if (!s.time_ring->add_pass(hash, kind, &b, &en)) return;
+            s.timer_pass_seq[static_cast<size_t>(timer_slot)].push_back(~uint64_t{0});
             if (rpass) rpass.WriteTimestamp(timer_queries(), b);
             else if (cpass) cpass.WriteTimestamp(timer_queries(), b);
             else return;
@@ -12923,6 +12955,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         if (!time_ring) return false;
         if (e.timer_slot == -2) {
             e.timer_slot = time_ring->begin_frame();
+            if (e.timer_slot >= 0) timer_pass_seq[static_cast<size_t>(e.timer_slot)].clear();
             if (e.timer_slot < 0) {
                 ++stats.timer_frames_skipped;
                 time_table->note_skipped_frame();
@@ -12931,6 +12964,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         if (e.timer_slot < 0) return false;
         uint32_t b = 0, en = 0;
         if (!time_ring->add_pass(hash, kind, &b, &en)) return false;
+        timer_pass_seq[static_cast<size_t>(e.timer_slot)].push_back(submit_seq);  // the submit this pass goes into
         out->querySet = timer_slots[static_cast<size_t>(e.timer_slot)].queries;
         out->beginningOfPassWriteIndex = b;
         out->endOfPassWriteIndex = en;
@@ -12983,6 +13017,10 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                 TimerSlot& slot = s.timer_slots[static_cast<size_t>(pd->slot)];
                 if (st == wgpu::MapAsyncStatus::Success) {
                     const auto* ticks = static_cast<const uint64_t*>(slot.staging.GetConstMappedRange(0, pd->count * 8));
+                    const std::vector<uint64_t>& seqs = s.timer_pass_seq[static_cast<size_t>(pd->slot)];
+                    for (size_t p = 0; ticks && p < seqs.size() && p * 2 + 1 < pd->count; ++p)
+                        if (seqs[p] != ~uint64_t{0} && ticks[p * 2] != 0)
+                            s.submit_audit.timed_pass(seqs[p], ticks[p * 2], ticks[p * 2 + 1]);
                     // Dawn resolves timestamps to nanoseconds: the period is 1.
                     s.time_ring->complete(pd->slot, ticks, ticks ? pd->count : 0, 1.0, *s.time_table);
                     slot.staging.Unmap();
@@ -13806,7 +13844,7 @@ NativeExecutor::~NativeExecutor() {
         impl_->device.Destroy();
         // Maps that were still pending complete (as failures) now: their read-backs still advance
         // the producer's counter and their callback state is freed.
-        for (int i = 0; i < 100 && impl_->pending_maps > 0; ++i) impl_->instance.ProcessEvents();
+        for (int i = 0; i < 100 && impl_->pending_maps > 0; ++i) impl_->process_events();
     }
     if (impl_ && impl_->exiting) (void)impl_.release();  // freed by the process exit, not one object at a time
 }
@@ -13858,7 +13896,7 @@ uint32_t NativeExecutor::execute(const uint8_t* data, size_t len) {
     const uint64_t t1 = Impl::now_ns();
     if (s.readback_flush_wanted) s.flush_readbacks_now();  // at the end of every batch, like the worker
     const uint64_t t2 = Impl::now_ns();
-    s.instance.ProcessEvents();
+    s.process_events();
     if (s.lost) s.ensure_device();  // the loss callback arrives here
     if (s.stats.present_packets != presents_before) {  // once per frame, after its encode
         s.enforce_bind_group_budget();
@@ -13879,7 +13917,7 @@ uint32_t NativeExecutor::execute(const uint8_t* data, size_t len) {
 
 bool NativeExecutor::poll() {
     const uint64_t t0 = Impl::now_ns();
-    impl_->instance.ProcessEvents();
+    impl_->process_events();
     if (impl_->lost) impl_->ensure_device();  // a driver reset between batches: rebuild now, not at the next packet
     if (impl_->fatal) return false;           // not recoverable: end the run (fault record in stats_json)
     const bool open = impl_->window ? impl_->window->pump() : true;
@@ -13966,7 +14004,7 @@ std::string NativeExecutor::debug_describe_bind_group(uint32_t id) const { retur
 
 void NativeExecutor::debug_force_device_lost(const std::string& message) {
     if (impl_->device) impl_->device.ForceLoss(wgpu::DeviceLostReason::Unknown, {message.data(), message.size()});
-    impl_->instance.ProcessEvents();  // delivers the lost callback
+    impl_->process_events();  // delivers the lost callback
 }
 
 bool NativeExecutor::faulted() const { return impl_->fatal; }
@@ -13984,7 +14022,7 @@ void NativeExecutor::wait_idle() {
     // Read-back and timer maps complete in ProcessEvents once the GPU is done.
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (s.pending_maps > 0 && std::chrono::steady_clock::now() < deadline) {
-        s.instance.ProcessEvents();
+        s.process_events();
         if (s.pending_maps > 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     s.shot_join();  // screenshot files are on disk when this returns
@@ -14092,6 +14130,7 @@ std::string NativeExecutor::stats_json() const {
     if (!st.recovery_timeline.empty()) j += "\"recovery_timeline\": " + st.recovery_timeline + ", ";
     num("submit_gpu_max_frame", st.submit_gpu_max_frame);
     j += "\"submit_gpu_hist\": " + impl_->submit_gpu_times.json() + ", ";
+    j += "\"submit_audit\": " + impl_->submit_audit.json() + ", ";
     num("draws_clamped", st.draws_clamped);
     num("textures_destroyed", st.textures_destroyed);
     num("buffers_destroyed", st.buffers_destroyed);
