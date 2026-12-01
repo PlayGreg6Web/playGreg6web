@@ -1031,8 +1031,13 @@ void test_root_arguments() {
     CHECK(st.set_descriptor_table(G, 0, gpu_at(cbv, 8)) == Status::Ok);  // same value: not dirty
     CHECK(st.dirty_parameters(G) == 0);
     CHECK(st.set_descriptor_table(G, 0, gpu_at(cbv, 53)) == Status::Ok);  // 53 + 11 == 64 fits
-    CHECK(st.set_descriptor_table(G, 0, gpu_at(cbv, 54)) == Status::HandleOutOfRange);
+    // The declared extent may run past the heap end (D3D12 only requires accessed slots to be valid).
+    CHECK(st.set_descriptor_table(G, 0, gpu_at(cbv, 60)) == Status::Ok);
+    CHECK(st.argument(G, 0).heap == cbv && st.argument(G, 0).base_index == 60);
+    CHECK(st.set_descriptor_table(G, 0, gpu_at(cbv, 63)) == Status::Ok);
+    // A base outside the heap is rejected and keeps the previous argument.
     CHECK(st.set_descriptor_table(G, 0, gpu_at(cbv, 64)) == Status::HandleOutOfRange);
+    CHECK(st.argument(G, 0).heap == cbv && st.argument(G, 0).base_index == 63);
     CHECK(st.set_descriptor_table(G, 0, gpu_at(cbv2, 0)) == Status::HeapNotBound);
     CHECK(st.set_descriptor_table(G, 0, gpu_at(smp, 0)) == Status::WrongHeapType);
     CHECK(st.set_descriptor_table(G, 1, gpu_at(cbv, 0)) == Status::WrongHeapType);
@@ -1042,7 +1047,8 @@ void test_root_arguments() {
     CHECK(st.set_descriptor_table(G, 2, gpu_at(cbv, 0)) == Status::RootParameterTypeMismatch);
     CHECK(st.set_descriptor_table(G, 6, gpu_at(cbv, 0)) == Status::InvalidRootParameterIndex);
     CHECK(st.set_descriptor_table(G, 1, gpu_at(smp, 14)) == Status::Ok);
-    CHECK(st.set_descriptor_table(G, 1, gpu_at(smp, 15)) == Status::HandleOutOfRange);
+    CHECK(st.set_descriptor_table(G, 1, gpu_at(smp, 15)) == Status::Ok);
+    CHECK(st.set_descriptor_table(G, 1, gpu_at(smp, 16)) == Status::HandleOutOfRange);
     // Unbounded table: only the base must be in range.
     CHECK(st.set_descriptor_table(G, 5, gpu_at(cbv, 63)) == Status::Ok);
 

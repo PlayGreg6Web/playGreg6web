@@ -1875,7 +1875,10 @@ Status RootArgumentState::set_descriptor_table(
         return Status::MisalignedHandle;
     }
     const uint32_t index = offset >> increment_shift(inc);
-    if (index >= heap->capacity() || static_cast<uint64_t>(index) + info.table_extent > heap->capacity()) {
+    // Only the base must lie in the heap: D3D12 does not validate a table's declared extent when it
+    // is set (titles place large bindless ranges near the heap end and touch only the slots inside
+    // it). Slots past the end resolve as null descriptors when the bind group is built.
+    if (index >= heap->capacity()) {
         return note_out_of_range();
     }
     RootArgument& arg = p.args[parameter_index];

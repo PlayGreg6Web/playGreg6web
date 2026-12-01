@@ -145,6 +145,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <typeinfo>
 #include <unordered_map>
 #include <vector>
 
@@ -2356,6 +2357,16 @@ void park_late_guest_fault(const char* kind) {
 // frame (or the CRT aborts), the process would die with 0xC0000409 and no report. The terminate
 // and SIGABRT handlers write the already recorded fault record + report first.
 [[noreturn]] void terminate_handler_report() {
+    // Name the exception that reached std::terminate (the fault record itself has no host context).
+    if (const std::exception_ptr ex = std::current_exception(); ex && !g_finishing.load()) {
+        try {
+            std::rethrow_exception(ex);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[harness] std::terminate: uncaught %s: %s\n", typeid(e).name(), e.what());
+        } catch (...) {
+            std::fprintf(stderr, "[harness] std::terminate: uncaught non-std exception\n");
+        }
+    }
     host_fault("host_terminate", 0, 0, kExitHostFault);
 }
 
