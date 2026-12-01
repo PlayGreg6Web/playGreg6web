@@ -324,6 +324,16 @@ void set_dstorage_fence_signal_hook(DStorageFenceSignalHook hook);
 // Worker threads executing submitted requests (default 1, at most 16 native / 4 Wasm64). Workers
 // are spawned lazily on demand up to the configured cap; reset_xbox_scarlett_guest() stops them.
 void set_dstorage_worker_threads(uint32_t count);
+// Optional budget-gated burst worker scaling above set_dstorage_worker_threads() during heavy
+// multi-queue / multi-span / large-span streaming bursts (active only when worker_threads >= 2).
+// Excess burst workers fast-retire after 250 ms idle. When `runtime_thread_ceiling != 0`, burst
+// spawning stops whenever `live_runtime_wasm_thread_count() >= runtime_thread_ceiling` so Chrome's
+// 64-pthread ceiling is never crossed. Defaults: Wasm64 = (4, 6), native = (0, 0) (disabled).
+void set_dstorage_burst_worker_threads(uint32_t max_total_workers, uint32_t runtime_thread_ceiling = 0);
+// Per-slice batch caps (defaults: 64 requests / 8 MiB source bytes; 0 restores each default).
+// Bounds each run_batch() slice so huge submits release queue slots and yield to higher-priority
+// or status-waiting queues without head-of-line stalls while preserving exact fence/error order.
+void set_dstorage_batch_limits(size_t max_requests, uint64_t max_source_bytes);
 // Current number of live DirectStorage worker threads (0 before first Submit or after reset).
 uint32_t dstorage_active_worker_count();
 // Test hook: runs fn(index) for every index in [0, count) across the worker pool the way a multi-span batch does

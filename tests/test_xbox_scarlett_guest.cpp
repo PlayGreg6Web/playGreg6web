@@ -29,6 +29,7 @@
 #include "bcpack_synthetic.h"
 #include "gpu/d3d12_guest_objects.h"
 #include "gpu/gfx10_detile.h"
+#include "guest/browser_parity_limit.h"
 #include "guest/com_bridge.h"
 #include "guest/guest_callbacks.h"
 #include "guest/guest_runtime.h"
@@ -36,6 +37,7 @@
 #include "os/bcpack.h"
 #include "os/httpfs_mailbox.h"
 #include "os/guest_window.h"
+#include "os/runtime_thread_counter.h"
 #include "os/vmem.h"
 #include "os/xapu_opus.h"
 #include "os/win32_compat.h"
@@ -519,11 +521,11 @@ struct Fixture {
         return load64(out);
     }
 
-    uint64_t create_queue(uint64_t factory, uint16_t capacity, uint64_t source_type = 0) {
+    uint64_t create_queue(uint64_t factory, uint16_t capacity, uint64_t source_type = 0, int8_t priority = 0) {
         ga::DStorageQueueDesc desc{};
         desc.source_type = source_type;
         desc.capacity = capacity;
-        desc.priority = 0;
+        desc.priority = priority;
         desc.name = cstr("test queue");
         desc.device = 1;
         const uint64_t desc_va = com::guest_alloc(sizeof(desc));
@@ -5101,6 +5103,513 @@ void test_media_hotpaths_steady_state_and_concurrency() {
     }
 }
 
+// Large single span & lone large request parallel sub-range reads (#2419, #663):
+// - A single coalesced 2 MiB span (8 x 256 KiB adjacent requests) fans out into parallel 256 KiB
+//   sub-range reads across >= 3 concurrent HTTPFS lanes and delivers bit-exact output.
+// - A single lone 1 MiB plain request also fans out across >= 3 concurrent lanes.
+// - A coalesced >= 512 KiB span whose trailing request runs past EOF falls back to per-request
+//   attribution, delivering earlier valid requests bit-exact and reporting ERROR_HANDLE_EOF.
+void test_dstorage_large_single_span_parallel_subrange_reads() {
+    Fixture fx;
+    constexpr size_t kFileBytes = 2u * 1024u * 1024u;  // 2 MiB
+    const std::vector<uint8_t> archive = pattern_data(kFileBytes);
+
+    std::mutex barrier_mu;
+    std::condition_variable barrier_cv;
+    int in_flight = 0;
+    int max_in_flight = 0;
+    int arrived = 0;
+    int barrier_target = 3;
+
+    os::HttpfsDirectBackend backend;
+    backend.concurrent = true;
+    backend.max_chunk_bytes = 256u * 1024u;
+    backend.open = [&](std::string_view rel_path) -> int32_t {
+        return rel_path == "data/large_span.ttpf" ? 88 : -2;
+    };
+    backend.read = [&](int32_t handle, uint64_t offset, void* dst, size_t len) -> int64_t {
+        if (handle != 88) {
+            return -1;
+        }
+        {
+            std::unique_lock<std::mutex> lock(barrier_mu);
+            ++in_flight;
+            ++arrived;
+            if (in_flight > max_in_flight) {
+                max_in_flight = in_flight;
+            }
+            barrier_cv.notify_all();
+            if (barrier_target > 1) {
+                barrier_cv.wait_for(lock, std::chrono::milliseconds(500),
+                                    [&] { return arrived >= barrier_target; });
+            }
+        }
+        const size_t n = offset >= archive.size() ? 0u : std::min<size_t>(len, archive.size() - offset);
+        if (n > 0u) {
+            std::memcpy(dst, archive.data() + offset, n);
+        }
+        {
+            std::lock_guard<std::mutex> lock(barrier_mu);
+            --in_flight;
+        }
+        return static_cast<int64_t>(n);
+    };
+    backend.close = [&](int32_t handle) -> bool { return handle == 88; };
+
+    os::HttpfsMailboxClient client(std::move(backend));
+    win32::set_httpfs_client(&client);
+
+    ga::set_dstorage_worker_threads(4);
+    const uint64_t factory = fx.factory();
+    const uint64_t file = fx.open_file(factory, u"G:\\data\\large_span.ttpf");
+    const uint64_t queue = fx.create_queue(factory, 64);
+    const uint64_t status = fx.create_status(factory, 4);
+    CHECK(file != 0 && queue != 0 && status != 0);
+
+    // 1. Single coalesced 2 MiB span (8 adjacent 256 KiB requests -> spans.size() == 1).
+    const uint64_t coalesced_dst = com::guest_alloc(kFileBytes);
+    for (size_t i = 0; i < 8u; ++i) {
+        const uint64_t off = i * 256ull * 1024ull;
+        fx.enqueue(queue, file_request(file, off, 256u * 1024u, coalesced_dst + off, 256u * 1024u));
+    }
+    fx.vcall(queue, 4, {I(status), I(0)});
+    fx.vcall(queue, 6);
+    CHECK(fx.wait_complete(status, 0));
+    CHECK(as_hr(fx.vcall(status, 4, {I(0)})) == 0);
+    CHECK(max_in_flight >= 3);
+    CHECK(guest_bytes(coalesced_dst, kFileBytes) == archive);
+
+    // 2. Single lone 1 MiB plain request (spans.size() == 1, span_count == 1).
+    {
+        std::lock_guard<std::mutex> lock(barrier_mu);
+        in_flight = 0;
+        max_in_flight = 0;
+        arrived = 0;
+        barrier_target = 3;
+    }
+    constexpr size_t kLoneBytes = 1024u * 1024u;
+    const uint64_t lone_dst = com::guest_alloc(kLoneBytes);
+    fx.enqueue(queue, file_request(file, 512ull * 1024ull, kLoneBytes, lone_dst, kLoneBytes));
+    fx.vcall(queue, 4, {I(status), I(1)});
+    fx.vcall(queue, 6);
+    CHECK(fx.wait_complete(status, 1));
+    CHECK(as_hr(fx.vcall(status, 4, {I(1)})) == 0);
+    CHECK(max_in_flight >= 3);
+    const std::vector<uint8_t> lone_got = guest_bytes(lone_dst, kLoneBytes);
+    CHECK(std::memcmp(lone_got.data(), archive.data() + 512u * 1024u, kLoneBytes) == 0);
+
+    // 3. Coalesced large span with trailing EOF request attributes error per request cleanly.
+    {
+        std::lock_guard<std::mutex> lock(barrier_mu);
+        barrier_target = 1;
+    }
+    const uint64_t eof_dst0 = com::guest_alloc(512u * 1024u);
+    const uint64_t eof_dst1 = com::guest_alloc(512u * 1024u);
+    fx.enqueue(queue, file_request(file, kFileBytes - 512ull * 1024ull, 512u * 1024u, eof_dst0, 512u * 1024u));
+    fx.enqueue(queue, file_request(file, kFileBytes - 256ull * 1024ull, 512u * 1024u, eof_dst1, 512u * 1024u));
+    fx.vcall(queue, 4, {I(status), I(2)});
+    fx.vcall(queue, 6);
+    CHECK(fx.wait_complete(status, 2));
+    CHECK(as_hr(fx.vcall(status, 4, {I(2)})) == ga::kHrEof);
+    const std::vector<uint8_t> valid_tail = guest_bytes(eof_dst0, 512u * 1024u);
+    CHECK(std::memcmp(valid_tail.data(), archive.data() + kFileBytes - 512u * 1024u, 512u * 1024u) == 0);
+
+    com::guest_free(coalesced_dst);
+    com::guest_free(lone_dst);
+    com::guest_free(eof_dst0);
+    com::guest_free(eof_dst1);
+    fx.vcall(queue, 8);
+    fx.vcall(status, 2);
+    fx.vcall(queue, 2);
+    fx.vcall(file, 3);
+    fx.vcall(file, 2);
+    fx.vcall(factory, 2);
+    win32::set_httpfs_client(nullptr);
+}
+
+// Bounded batch slicing + priority/fence scheduling prevents head-of-line status starvation (#2419):
+// - A giant 160-request low-priority bulk batch slices at kMaxBatchRequests so a smaller
+//   higher-priority/status-bearing queue completes WHILE the bulk queue is still mid-flight.
+// - First-error propagation across sliced batches preserves exact original enqueue order.
+void test_dstorage_bounded_slicing_and_no_status_starvation() {
+    Fixture fx;
+    constexpr size_t kReqSize = 4096u;
+    constexpr size_t kBulkReqs = 160u;
+    // Place each bulk request > 64 KiB apart? No, keep stride = 4096 so slices exercise coalescing too,
+    // and add a tiny per-read delay so the 160-request bulk queue stays in flight across slices.
+    std::vector<uint8_t> archive(kBulkReqs * kReqSize);
+    for (size_t i = 0; i < archive.size(); ++i) {
+        archive[i] = static_cast<uint8_t>((i * 31u + 7u) & 0xFFu);
+    }
+
+    std::atomic<int> bulk_reads_started{0};
+    std::atomic<bool> fast_done_while_bulk_running{false};
+    std::atomic<bool> bulk_finished{false};
+
+    os::HttpfsDirectBackend backend;
+    backend.concurrent = true;
+    backend.max_chunk_bytes = 256u * 1024u;
+    backend.open = [&](std::string_view rel_path) -> int32_t {
+        if (rel_path == "data/bulk_slice.ttpf") return 91;
+        if (rel_path == "data/fast_slice.ttpf") return 92;
+        return -2;
+    };
+    backend.read = [&](int32_t handle, uint64_t offset, void* dst, size_t len) -> int64_t {
+        if (handle == 91) {
+            bulk_reads_started.fetch_add(1, std::memory_order_acq_rel);
+            std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        } else if (handle != 92) {
+            return -1;
+        }
+        const size_t n = offset >= archive.size() ? 0u : std::min<size_t>(len, archive.size() - offset);
+        if (n > 0u) {
+            std::memcpy(dst, archive.data() + offset, n);
+        }
+        return static_cast<int64_t>(n);
+    };
+    backend.close = [&](int32_t handle) -> bool { return handle == 91 || handle == 92; };
+
+    os::HttpfsMailboxClient client(std::move(backend));
+    win32::set_httpfs_client(&client);
+
+    // 1 worker guarantees deterministic interleaving strictly via bounded batch slicing + priority!
+    ga::set_dstorage_worker_threads(1);
+    ga::set_dstorage_batch_limits(16u, 8ull * 1024ull * 1024ull);
+
+    const uint64_t factory = fx.factory();
+    const uint64_t bulk_file = fx.open_file(factory, u"G:\\data\\bulk_slice.ttpf");
+    const uint64_t fast_file = fx.open_file(factory, u"G:\\data\\fast_slice.ttpf");
+    const uint64_t bulk_q = fx.create_queue(factory, 256, 0, /*priority=*/0);
+    const uint64_t fast_q = fx.create_queue(factory, 32, 0, /*priority=*/1);
+    const uint64_t bulk_status = fx.create_status(factory, 2);
+    const uint64_t fast_status = fx.create_status(factory, 2);
+    const uint64_t bulk_dst = com::guest_alloc(kBulkReqs * kReqSize);
+    const uint64_t fast_dst = com::guest_alloc(4u * kReqSize);
+
+    // Enqueue 160 requests into bulk_q (with deliberate EOF error at index 5 in slice 1 and another
+    // EOF at index 100 in slice 7 to verify cross-slice first-error retention!).
+    for (size_t i = 0; i < kBulkReqs; ++i) {
+        if (i == 5u || i == 100u) {
+            fx.enqueue(bulk_q,
+                       file_request(bulk_file, archive.size() + 64u + i, kReqSize, bulk_dst + i * kReqSize, kReqSize));
+        } else {
+            fx.enqueue(bulk_q, file_request(bulk_file, i * kReqSize, kReqSize, bulk_dst + i * kReqSize, kReqSize));
+        }
+    }
+    fx.vcall(bulk_q, 4, {I(bulk_status), I(0)});
+    fx.vcall(bulk_q, 6);  // Submit bulk_q first
+
+    // Wait for slice 1 of bulk_q to begin executing on the single worker.
+    for (int spin = 0; spin < 500 && bulk_reads_started.load(std::memory_order_acquire) == 0; ++spin) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(bulk_reads_started.load(std::memory_order_acquire) > 0);
+    CHECK((fx.vcall(bulk_status, 3, {I(0)}) & 0xFFu) == 0u);  // bulk still running
+
+    // Now submit fast_q (4 requests + Status, higher priority). Because bulk_q yields between
+    // 16-request slices, fast_q MUST finish BEFORE bulk_q finishes!
+    for (size_t i = 0; i < 4u; ++i) {
+        fx.enqueue(fast_q, file_request(fast_file, i * kReqSize, kReqSize, fast_dst + i * kReqSize, kReqSize));
+    }
+    fx.vcall(fast_q, 4, {I(fast_status), I(0)});
+    fx.vcall(fast_q, 6);
+
+    CHECK(fx.wait_complete(fast_status, 0));
+    CHECK(as_hr(fx.vcall(fast_status, 4, {I(0)})) == 0);
+    fast_done_while_bulk_running.store((fx.vcall(bulk_status, 3, {I(0)}) & 0xFFu) == 0u, std::memory_order_release);
+    CHECK(fast_done_while_bulk_running.load(std::memory_order_acquire));
+    CHECK(std::memcmp(guest_bytes(fast_dst, 4u * kReqSize).data(), archive.data(), 4u * kReqSize) == 0);
+
+    // Wait for bulk_q to complete all 10 slices and verify first-error attribution across slices.
+    CHECK(fx.wait_complete(bulk_status, 0));
+    bulk_finished.store(true, std::memory_order_release);
+    CHECK(as_hr(fx.vcall(bulk_status, 4, {I(0)})) == ga::kHrEof);
+
+    const uint64_t rec_va = com::guest_alloc(sizeof(ga::DStorageErrorRecord));
+    fx.vcall(bulk_q, 10, {I(rec_va)});
+    ga::DStorageErrorRecord rec{};
+    CHECK(com::read_guest(rec_va, rec));
+    CHECK(rec.failure_count == 2u);
+    CHECK(rec.hresult == ga::kHrEof);
+    CHECK(rec.request.source_offset == archive.size() + 64u + 5u);  // index 5 won over index 100
+
+    for (size_t i = 0; i < kBulkReqs; ++i) {
+        if (i == 5u || i == 100u) continue;
+        const std::vector<uint8_t> got = guest_bytes(bulk_dst + i * kReqSize, kReqSize);
+        CHECK(std::memcmp(got.data(), archive.data() + i * kReqSize, kReqSize) == 0);
+    }
+
+    com::guest_free(rec_va);
+    com::guest_free(bulk_dst);
+    com::guest_free(fast_dst);
+    fx.vcall(bulk_q, 8);
+    fx.vcall(fast_q, 8);
+    fx.vcall(bulk_status, 2);
+    fx.vcall(fast_status, 2);
+    fx.vcall(bulk_q, 2);
+    fx.vcall(fast_q, 2);
+    fx.vcall(bulk_file, 3);
+    fx.vcall(bulk_file, 2);
+    fx.vcall(fast_file, 3);
+    fx.vcall(fast_file, 2);
+    fx.vcall(factory, 2);
+    win32::set_httpfs_client(nullptr);
+}
+
+// Budget-gated burst worker scaling & 250 ms fast idle-retirement (#2419, #663):
+// - With base worker_threads == 2 and burst (4, ceiling=6), a 4-span batch bursts to 4 concurrent
+//   HTTPFS lanes, then fast-retires excess burst workers back to <= 2 within ~250 ms.
+// - When other runtime threads already occupy the ceiling, burst spawning backs off cleanly.
+// - Single-worker mode (worker_threads == 1) never bursts.
+void test_dstorage_burst_workers_budget_and_fast_retire() {
+    Fixture fx;
+    constexpr uint64_t kStride = 128ull * 1024ull;
+    const std::vector<uint8_t> archive = pattern_data(5u * kStride);
+
+    std::mutex barrier_mu;
+    std::condition_variable barrier_cv;
+    int in_flight = 0;
+    int max_in_flight = 0;
+    int arrived = 0;
+    int target_overlap = 4;
+
+    os::HttpfsDirectBackend backend;
+    backend.concurrent = true;
+    backend.max_chunk_bytes = 256u * 1024u;
+    backend.open = [&](std::string_view rel_path) -> int32_t {
+        return rel_path == "data/burst_lanes.ttpf" ? 95 : -2;
+    };
+    backend.read = [&](int32_t handle, uint64_t offset, void* dst, size_t len) -> int64_t {
+        if (handle != 95) return -1;
+        {
+            std::unique_lock<std::mutex> lock(barrier_mu);
+            ++in_flight;
+            ++arrived;
+            if (in_flight > max_in_flight) {
+                max_in_flight = in_flight;
+            }
+            barrier_cv.notify_all();
+            if (target_overlap > 1) {
+                barrier_cv.wait_for(lock, std::chrono::milliseconds(500),
+                                    [&] { return arrived >= target_overlap; });
+            }
+        }
+        const size_t n = offset >= archive.size() ? 0u : std::min<size_t>(len, archive.size() - offset);
+        if (n > 0u) {
+            std::memcpy(dst, archive.data() + offset, n);
+        }
+        {
+            std::lock_guard<std::mutex> lock(barrier_mu);
+            --in_flight;
+        }
+        return static_cast<int64_t>(n);
+    };
+    backend.close = [&](int32_t handle) -> bool { return handle == 95; };
+
+    os::HttpfsMailboxClient client(std::move(backend));
+    win32::set_httpfs_client(&client);
+
+    // Base 2 workers, burst up to 4 when runtime thread count < 6 (exact Wasm64 policy).
+    ga::set_dstorage_worker_threads(2);
+    ga::set_dstorage_burst_worker_threads(4, /*runtime_thread_ceiling=*/6);
+
+    const uint64_t factory = fx.factory();
+    const uint64_t file = fx.open_file(factory, u"G:\\data\\burst_lanes.ttpf");
+    const uint64_t queue = fx.create_queue(factory, 64);
+    const uint64_t status = fx.create_status(factory, 4);
+    uint64_t dsts[4] = {};
+    for (int i = 0; i < 4; ++i) {
+        dsts[i] = com::guest_alloc(4096u);
+    }
+
+    // Part A: 4 separated spans burst from 2 -> 4 active workers & 4 concurrent HTTPFS lanes.
+    for (int i = 0; i < 4; ++i) {
+        fx.enqueue(queue, file_request(file, static_cast<uint64_t>(i) * kStride, 4096u, dsts[i], 4096u));
+    }
+    fx.vcall(queue, 4, {I(status), I(0)});
+    fx.vcall(queue, 6);
+    CHECK(fx.wait_complete(status, 0));
+    CHECK(as_hr(fx.vcall(status, 4, {I(0)})) == 0);
+    CHECK(max_in_flight == 4);
+    CHECK(ga::dstorage_active_worker_count() == 4u);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(std::memcmp(guest_bytes(dsts[i], 4096u).data(),
+                          archive.data() + static_cast<size_t>(i) * kStride, 4096u) == 0);
+    }
+
+    // Part B: Excess burst workers fast-retire back to <= 2 within ~250 ms (base timeout is 2000 ms).
+    bool retired_to_base = false;
+    for (int i = 0; i < 120; ++i) {
+        if (ga::dstorage_active_worker_count() <= 2u) {
+            retired_to_base = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(retired_to_base);
+
+    // Part C: When other runtime threads already saturate the ceiling (4 guards + 2 base == 6),
+    // burst scaling must NOT spawn beyond base (stays <= 2 workers).
+    {
+        os::ScopedRuntimeWasmThread g0, g1, g2, g3;
+        {
+            std::lock_guard<std::mutex> lock(barrier_mu);
+            in_flight = 0;
+            max_in_flight = 0;
+            arrived = 0;
+            target_overlap = 2;
+        }
+        for (int i = 0; i < 4; ++i) {
+            fx.enqueue(queue, file_request(file, static_cast<uint64_t>(i) * kStride, 4096u, dsts[i], 4096u));
+        }
+        fx.vcall(queue, 4, {I(status), I(1)});
+        fx.vcall(queue, 6);
+        CHECK(fx.wait_complete(status, 1));
+        CHECK(ga::dstorage_active_worker_count() <= 2u);
+        CHECK(max_in_flight <= 2);
+    }
+
+    // Part D: Explicit single-worker mode never bursts even with burst cap configured.
+    fx.vcall(queue, 8);
+    fx.vcall(status, 2);
+    fx.vcall(queue, 2);
+    fx.vcall(file, 3);
+    fx.vcall(file, 2);
+    fx.vcall(factory, 2);
+    for (int i = 0; i < 4; ++i) {
+        com::guest_free(dsts[i]);
+    }
+    ga::reset_xbox_scarlett_guest();
+    CHECK(ga::dstorage_active_worker_count() == 0u);
+
+    ga::set_dstorage_worker_threads(1);
+    ga::set_dstorage_burst_worker_threads(4, 6);
+    const uint64_t f2 = fx.factory();
+    const uint64_t file2 = fx.open_file(f2, u"G:\\data\\burst_lanes.ttpf");
+    const uint64_t q2 = fx.create_queue(f2, 32);
+    const uint64_t st2 = fx.create_status(f2, 2);
+    const uint64_t d2 = com::guest_alloc(4096u);
+    {
+        std::lock_guard<std::mutex> lock(barrier_mu);
+        in_flight = 0;
+        max_in_flight = 0;
+        arrived = 0;
+        target_overlap = 1;
+    }
+    for (int i = 0; i < 4; ++i) {
+        fx.enqueue(q2, file_request(file2, static_cast<uint64_t>(i) * kStride, 4096u, d2, 4096u));
+    }
+    fx.vcall(q2, 4, {I(st2), I(0)});
+    fx.vcall(q2, 6);
+    CHECK(fx.wait_complete(st2, 0));
+    CHECK(ga::dstorage_active_worker_count() == 1u);
+    CHECK(max_in_flight == 1);
+
+    com::guest_free(d2);
+    fx.vcall(q2, 8);
+    fx.vcall(st2, 2);
+    fx.vcall(q2, 2);
+    fx.vcall(file2, 3);
+    fx.vcall(file2, 2);
+    fx.vcall(f2, 2);
+    win32::set_httpfs_client(nullptr);
+}
+
+// Per-batch active timing accuracy in dstorage_debug_state() (#2419, #663):
+// - Staggered overlapping batches across 2 queues do NOT accumulate `worker busy` across earlier
+//   completed batches.
+// - A genuinely stalled single batch still accurately reports its full busy duration.
+void test_dstorage_overlapping_batches_busy_time_accuracy() {
+    Fixture fx;
+    const std::vector<uint8_t> archive = pattern_data(16384u);
+
+    std::atomic<int> read_delay_ms{45};
+    os::HttpfsDirectBackend backend;
+    backend.concurrent = true;
+    backend.open = [&](std::string_view rel_path) -> int32_t {
+        return rel_path == "data/busy_timing.ttpf" ? 98 : -2;
+    };
+    backend.read = [&](int32_t handle, uint64_t offset, void* dst, size_t len) -> int64_t {
+        if (handle != 98) return -1;
+        const int ms = read_delay_ms.load(std::memory_order_relaxed);
+        if (ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        }
+        const size_t n = offset >= archive.size() ? 0u : std::min<size_t>(len, archive.size() - offset);
+        if (n > 0u) {
+            std::memcpy(dst, archive.data() + offset, n);
+        }
+        return static_cast<int64_t>(n);
+    };
+    backend.close = [&](int32_t handle) -> bool { return handle == 98; };
+
+    os::HttpfsMailboxClient client(std::move(backend));
+    win32::set_httpfs_client(&client);
+
+    ga::set_dstorage_worker_threads(2);
+    const uint64_t factory = fx.factory();
+    const uint64_t file = fx.open_file(factory, u"G:\\data\\busy_timing.ttpf");
+    const uint64_t q0 = fx.create_queue(factory, 32);
+    const uint64_t q1 = fx.create_queue(factory, 32);
+    const uint64_t st0 = fx.create_status(factory, 8);
+    const uint64_t st1 = fx.create_status(factory, 8);
+    const uint64_t d0 = com::guest_alloc(4096u);
+    const uint64_t d1 = com::guest_alloc(4096u);
+
+    // Run 6 overlapping ~45 ms batches across q0/q1 (staggered by ~20 ms -> ~250 ms continuous
+    // activity). Sample busy time during the last batch: it must reflect only the active batch
+    // (< 180 ms), NOT the cumulative ~250 ms since batch 0 started!
+    uint64_t max_sampled_busy = 0;
+    for (uint32_t round = 0; round < 6u; ++round) {
+        const uint64_t q = (round & 1u) == 0u ? q0 : q1;
+        const uint64_t st = (round & 1u) == 0u ? st0 : st1;
+        const uint64_t d = (round & 1u) == 0u ? d0 : d1;
+        const uint32_t idx = round / 2u;
+        fx.enqueue(q, file_request(file, 0, 4096u, d, 4096u));
+        fx.vcall(q, 4, {I(st), I(idx)});
+        fx.vcall(q, 6);
+        std::this_thread::sleep_for(std::chrono::milliseconds(22));
+        if (round >= 4u) {
+            const uint64_t busy = guest::parse_dstorage_busy_ms(ga::dstorage_debug_state());
+            if (busy > max_sampled_busy) {
+                max_sampled_busy = busy;
+            }
+        }
+    }
+    CHECK(fx.wait_complete(st0, 2));
+    CHECK(fx.wait_complete(st1, 2));
+    // Cumulative wall time was >= 180 ms, while individual batches were ~45 ms.
+    CHECK(max_sampled_busy < 170u);
+
+    // Wait until workers report idle, then verify a single 140 ms batch reports busy >= 70 ms.
+    for (int i = 0; i < 100 && ga::dstorage_debug_state().find("worker idle") == std::string::npos; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(ga::dstorage_debug_state().find("worker idle") != std::string::npos);
+
+    read_delay_ms.store(140, std::memory_order_relaxed);
+    fx.enqueue(q0, file_request(file, 0, 4096u, d0, 4096u));
+    fx.vcall(q0, 4, {I(st0), I(3)});
+    fx.vcall(q0, 6);
+    std::this_thread::sleep_for(std::chrono::milliseconds(90));
+    const uint64_t stalled_busy = guest::parse_dstorage_busy_ms(ga::dstorage_debug_state());
+    CHECK(stalled_busy >= 60u);
+    CHECK(fx.wait_complete(st0, 3));
+
+    com::guest_free(d0);
+    com::guest_free(d1);
+    fx.vcall(q0, 8);
+    fx.vcall(q1, 8);
+    fx.vcall(st0, 2);
+    fx.vcall(st1, 2);
+    fx.vcall(q0, 2);
+    fx.vcall(q1, 2);
+    fx.vcall(file, 3);
+    fx.vcall(file, 2);
+    fx.vcall(factory, 2);
+    win32::set_httpfs_client(nullptr);
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--benchmark-texture-mip") return benchmark_texture_mip(argc, argv);
 
@@ -5127,6 +5636,10 @@ int main(int argc, char** argv) {
     test_dstorage_parallel_shutdown_and_idle_trim_under_concurrency();
     test_dstorage_single_worker_mode_compatibility();
     test_dstorage_lazy_worker_growth_and_sampler_lifecycle();
+    test_dstorage_large_single_span_parallel_subrange_reads();
+    test_dstorage_bounded_slicing_and_no_status_starvation();
+    test_dstorage_burst_workers_budget_and_fast_retire();
+    test_dstorage_overlapping_batches_busy_time_accuracy();
     test_game_input_readings();
     test_game_input_devices();
     test_game_input_stable_pad();

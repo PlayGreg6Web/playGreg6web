@@ -152,6 +152,31 @@ bool read_guest_string(uint64_t va, size_t max_chars, std::basic_string<Ch>* out
 // Statistics and tuning
 // ---------------------------------------------------------------------------
 
+constexpr uint32_t kDefaultDStorageMaxWorkers =
+#ifdef __EMSCRIPTEN__
+    4u;
+#else
+    16u;
+#endif
+constexpr uint32_t kDefaultBurstWorkerLimit =
+#ifdef __EMSCRIPTEN__
+    4u;
+#else
+    0u;
+#endif
+constexpr uint32_t kDefaultBurstRuntimeThreadCeiling =
+#ifdef __EMSCRIPTEN__
+    6u;
+#else
+    0u;
+#endif
+constexpr size_t kDefaultMaxBatchRequests = 64u;
+constexpr uint64_t kDefaultMaxBatchSourceBytes = 8ull * 1024ull * 1024ull;
+// Minimum single contiguous read size to split into parallel 256 KiB sub-range reads across the
+// worker pool (256 KiB matches ScopedWin32HttpfsBridge::max_chunk_bytes for zero extra crossings).
+constexpr uint64_t kParallelReadChunkBytes = 256ull * 1024ull;
+constexpr uint64_t kParallelReadMinBytes = 512ull * 1024ull;
+
 struct Counters {
     std::atomic<uint64_t> requests_completed{0};
     std::atomic<uint64_t> requests_failed{0};
@@ -167,6 +192,10 @@ struct Counters {
     std::atomic<uint64_t> bcpack_decoded{0};   // ... of which unpacked into their destination
 
     std::atomic<uint32_t> worker_threads{1};
+    std::atomic<uint32_t> burst_worker_limit{kDefaultBurstWorkerLimit};
+    std::atomic<uint32_t> burst_runtime_thread_ceiling{kDefaultBurstRuntimeThreadCeiling};
+    std::atomic<size_t> max_batch_requests{kDefaultMaxBatchRequests};
+    std::atomic<uint64_t> max_batch_source_bytes{kDefaultMaxBatchSourceBytes};
     std::atomic<uint64_t> max_gap{64 * 1024};
     std::atomic<uint64_t> max_span{4 * 1024 * 1024};
     std::atomic<uint64_t> staging_size{32 * 1024 * 1024};
@@ -188,10 +217,77 @@ Registry& registry() {
     static Registry* r = new Registry;  // never destroyed: objects may outlive static teardown
     return *r;
 }
-// Worker heartbeat: active batch count, when the current busy period started (0 = idle), and total batches.
-std::atomic<uint32_t> g_active_batches{0};
-std::atomic<int64_t> g_worker_busy_since_ms{0};
+
+// Lock-free per-batch active start-time tracker. Tracks each in-flight batch slice independently
+// so continuous overlapping streaming across 2..4 workers never falsely accumulates `worker busy`
+// across completed batches, while any genuinely stalled batch still reports its exact age.
+struct ActiveBatchTracker {
+    static constexpr size_t kSlots = 32u;
+    std::atomic<int64_t> start_ms[kSlots]{};
+    std::atomic<uint32_t> overflow_active{0u};
+    std::atomic<int64_t> overflow_since_ms{0};
+
+    int acquire(int64_t now_ms) noexcept {
+        const int64_t stamp = now_ms > 0 ? now_ms : 1;
+        for (size_t i = 0; i < kSlots; ++i) {
+            int64_t expected = 0;
+            if (start_ms[i].compare_exchange_strong(expected, stamp, std::memory_order_acq_rel,
+                                                    std::memory_order_relaxed)) {
+                return static_cast<int>(i);
+            }
+        }
+        if (overflow_active.fetch_add(1u, std::memory_order_acq_rel) == 0u) {
+            overflow_since_ms.store(stamp, std::memory_order_release);
+        }
+        return -1;
+    }
+
+    void release(int slot) noexcept {
+        if (slot >= 0 && static_cast<size_t>(slot) < kSlots) {
+            start_ms[static_cast<size_t>(slot)].store(0, std::memory_order_release);
+            return;
+        }
+        if (overflow_active.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+            overflow_since_ms.store(0, std::memory_order_release);
+        }
+    }
+
+    int64_t oldest_start_ms() const noexcept {
+        int64_t oldest = 0;
+        for (size_t i = 0; i < kSlots; ++i) {
+            const int64_t s = start_ms[i].load(std::memory_order_acquire);
+            if (s > 0 && (oldest == 0 || s < oldest)) {
+                oldest = s;
+            }
+        }
+        if (overflow_active.load(std::memory_order_acquire) != 0u) {
+            const int64_t s = overflow_since_ms.load(std::memory_order_acquire);
+            if (s > 0 && (oldest == 0 || s < oldest)) {
+                oldest = s;
+            }
+        }
+        return oldest;
+    }
+
+    void reset() noexcept {
+        for (size_t i = 0; i < kSlots; ++i) {
+            start_ms[i].store(0, std::memory_order_relaxed);
+        }
+        overflow_active.store(0u, std::memory_order_relaxed);
+        overflow_since_ms.store(0, std::memory_order_relaxed);
+    }
+};
+
+ActiveBatchTracker g_active_batches;
 std::atomic<uint64_t> g_worker_batches{0};
+
+struct ScopedActiveBatch {
+    int slot = -1;
+    explicit ScopedActiveBatch(int64_t now_ms) noexcept : slot(g_active_batches.acquire(now_ms)) {}
+    ~ScopedActiveBatch() noexcept { g_active_batches.release(slot); }
+    ScopedActiveBatch(const ScopedActiveBatch&) = delete;
+    ScopedActiveBatch& operator=(const ScopedActiveBatch&) = delete;
+};
 
 // ---------------------------------------------------------------------------
 // Inflate (RFC 1950 / RFC 1951)
@@ -878,9 +974,27 @@ public:
         ++count_;
     }
 
+    const T& front() const { return buf_[head_]; }
+
+    const T& at(size_t offset) const { return buf_[(head_ + offset) & (buf_.size() - 1u)]; }
+
     T pop_front() {
         T out = std::move(buf_[head_]);
         head_ = (head_ + 1u) & (buf_.size() - 1u);
+        --count_;
+        return out;
+    }
+
+    T pop_at(size_t offset) {
+        if (offset == 0u) {
+            return pop_front();
+        }
+        const size_t mask = buf_.size() - 1u;
+        T out = std::move(buf_[(head_ + offset) & mask]);
+        for (size_t i = offset; i > 0u; --i) {
+            buf_[(head_ + i) & mask] = std::move(buf_[(head_ + i - 1u) & mask]);
+        }
+        head_ = (head_ + 1u) & mask;
         --count_;
         return out;
     }
@@ -1172,13 +1286,13 @@ public:
     // The calling worker participates directly so progress is guaranteed even when all other
     // workers are busy (or worker_threads == 1).
     // Two-level DAG: `is_leaf == false` (Level 1: spans) may invoke nested `is_leaf == true`
-    // (Level 2: per-chunk deliver); leaf tasks must never invoke `run_parallel`.
+    // (Level 2: per-chunk read or deliver); leaf tasks must never invoke `run_parallel`.
     template <typename Fn>
     void run_parallel(size_t count, HostReader& caller_reader, bool is_leaf, Fn&& fn) {
         if (count == 0u) {
             return;
         }
-        if (count == 1u || counters().worker_threads.load(std::memory_order_relaxed) <= 1u) {
+        if (count == 1u || max_parallel_workers() <= 1u) {
             for (size_t i = 0; i < count; ++i) {
                 fn(i, caller_reader);
             }
@@ -1193,15 +1307,21 @@ public:
         run_parallel_impl(count, caller_reader, is_leaf, &Thunk::call, &thunk);
     }
 
+    // Lock-free upper bound on parallel workers (1 when single-worker mode is active).
+    uint32_t max_parallel_workers() const noexcept {
+        const uint32_t base = configured_worker_limit();
+        if (base <= 1u) {
+            return 1u;
+        }
+        const uint32_t burst_cap =
+            std::min<uint32_t>(counters().burst_worker_limit.load(std::memory_order_relaxed), kMaxWorkers);
+        return std::max(base, burst_cap);
+    }
+
     ~Scheduler();
 
 private:
-    static constexpr uint32_t kMaxWorkers =
-#ifdef __EMSCRIPTEN__
-        4u;
-#else
-        16u;
-#endif
+    static constexpr uint32_t kMaxWorkers = kDefaultDStorageMaxWorkers;
 
     struct ParallelJob {
         using Fn = void (*)(void* ctx, size_t index, HostReader& reader);
@@ -1216,7 +1336,9 @@ private:
     static uint32_t configured_worker_limit() noexcept {
         return std::clamp<uint32_t>(counters().worker_threads.load(std::memory_order_relaxed), 1u, kMaxWorkers);
     }
-    void spawn_workers_locked(size_t target);
+    uint32_t effective_worker_limit_locked(bool allow_burst) const noexcept;
+    void spawn_workers_locked(size_t target, uint32_t limit);
+    com::Ref<DStorageQueue> pop_ready_locked();
     void worker();
     void run_parallel_impl(size_t count,
                            HostReader& caller_reader,
@@ -1227,6 +1349,7 @@ private:
     void run_helper_job(ParallelJob* job, HostReader& reader, const ParallelJob* stop_when_idle);
 
     static constexpr auto kIdleTrimTimeout = std::chrono::milliseconds(250);
+    static constexpr auto kBurstIdleRetireTimeout = std::chrono::milliseconds(250);
 
     std::mutex mutex_;
     std::condition_variable cv_;
@@ -1236,6 +1359,8 @@ private:
     std::vector<std::thread> threads_;
     std::vector<std::thread> retired_;
     size_t idle_workers_ = 0;
+    uint32_t pending_spawns_ = 0;
+    uint32_t fence_boost_streak_ = 0;
     uint32_t idle_retire_timeout_ms_ = kDefaultIdleRetireTimeoutMs;
     uint64_t timeout_gen_ = 0;
     std::atomic<uint32_t> active_worker_count_{0};
@@ -1410,9 +1535,18 @@ public:
         }
     }
 
-    // Worker side: runs the submitted entries up to and including the next fence. Returns true
-    // when more submitted work remains.
+    // Worker side: runs one bounded slice of submitted entries (up to the next fence or slice cap).
+    // Returns true when more submitted work remains.
     bool run_batch(HostReader& reader);
+
+    // Lock-free scheduling metadata read by Scheduler under its own lock (no queue mutex acquired).
+    int8_t priority() const noexcept { return desc_.priority; }
+    bool has_submitted_fence() const noexcept {
+        return submitted_fences_.load(std::memory_order_acquire) != 0u;
+    }
+    uint32_t submitted_count() const noexcept {
+        return submitted_count_.load(std::memory_order_acquire);
+    }
 
     // "'name' pending P submitted S in flight F scheduled 0|1" (or "busy" if its lock is held).
     std::string debug_state() {
@@ -1477,10 +1611,18 @@ private:
             return;
         }
         counters().submits.fetch_add(1, std::memory_order_relaxed);
+        uint32_t added_fences = 0u;
         for (Item& item : pending_) {
+            if (item.kind != Item::Request) {
+                ++added_fences;
+            }
             submitted_.push_back(std::move(item));
         }
         pending_.clear();
+        if (added_fences != 0u) {
+            submitted_fences_.fetch_add(added_fences, std::memory_order_release);
+        }
+        submitted_count_.store(static_cast<uint32_t>(submitted_.size()), std::memory_order_release);
         if (!scheduled_) {
             scheduled_ = true;
             scheduler().post(com::Ref<DStorageQueue>::share(this));
@@ -1527,6 +1669,8 @@ private:
     std::vector<Item> pending_;
     CircularRing<Item> submitted_;
     std::vector<Item> batch_;  // worker-only reusable batch vector (zero per-batch allocs)
+    std::atomic<uint32_t> submitted_fences_{0u};
+    std::atomic<uint32_t> submitted_count_{0u};
     size_t in_flight_ = 0;
     uint32_t waiters_ = 0;
     bool scheduled_ = false;
@@ -1542,16 +1686,80 @@ Scheduler::~Scheduler() {
     shutdown();
 }
 
-void Scheduler::spawn_workers_locked(size_t target) {
-    const uint32_t limit = configured_worker_limit();
+uint32_t Scheduler::effective_worker_limit_locked(bool allow_burst) const noexcept {
+    const uint32_t base = configured_worker_limit();
+    if (!allow_burst || base <= 1u) {
+        return base;
+    }
+    const uint32_t burst_cap =
+        std::min<uint32_t>(counters().burst_worker_limit.load(std::memory_order_relaxed), kMaxWorkers);
+    if (burst_cap <= base) {
+        return base;
+    }
+    const uint32_t ceiling = counters().burst_runtime_thread_ceiling.load(std::memory_order_relaxed);
+    if (ceiling != 0u) {
+        const uint32_t live = playgta6::os::live_runtime_wasm_thread_count() + pending_spawns_;
+        const uint32_t headroom = ceiling > live ? (ceiling - live) : 0u;
+        const uint32_t max_by_budget = static_cast<uint32_t>(
+            std::min<size_t>(burst_cap, threads_.size() + static_cast<size_t>(headroom)));
+        return std::max(base, max_by_budget);
+    }
+    return burst_cap;
+}
+
+void Scheduler::spawn_workers_locked(size_t target, uint32_t limit) {
     if (target > limit) {
         target = limit;
     }
     while (threads_.size() < target) {
         ++idle_workers_;
+        ++pending_spawns_;
         threads_.emplace_back([this] { worker(); });
     }
     active_worker_count_.store(static_cast<uint32_t>(threads_.size()), std::memory_order_release);
+}
+
+com::Ref<DStorageQueue> Scheduler::pop_ready_locked() {
+    if (ready_.size() <= 1u) {
+        com::Ref<DStorageQueue> q = ready_.pop_front();
+        has_ready_queue_.store(!ready_.empty(), std::memory_order_relaxed);
+        return q;
+    }
+    const size_t n = ready_.size();
+    const size_t max_reqs = counters().max_batch_requests.load(std::memory_order_relaxed);
+    int8_t best_prio = std::numeric_limits<int8_t>::min();
+    for (size_t i = 0; i < n; ++i) {
+        best_prio = std::max(best_prio, ready_.at(i)->priority());
+    }
+    size_t first_idx = n;
+    size_t best_fence_idx = n;
+    uint32_t best_fence_tier = 0u;
+    for (size_t i = 0; i < n; ++i) {
+        const DStorageQueue* q = ready_.at(i).get();
+        if (q->priority() != best_prio) {
+            continue;
+        }
+        if (first_idx == n) {
+            first_idx = i;
+        }
+        if (q->has_submitted_fence()) {
+            const uint32_t tier = q->submitted_count() <= max_reqs ? 2u : 1u;
+            if (tier > best_fence_tier) {
+                best_fence_tier = tier;
+                best_fence_idx = i;
+            }
+        }
+    }
+    size_t chosen = first_idx;
+    if (best_fence_tier > 0u && best_fence_idx != first_idx && fence_boost_streak_ < 2u) {
+        chosen = best_fence_idx;
+        ++fence_boost_streak_;
+    } else {
+        fence_boost_streak_ = 0u;
+    }
+    com::Ref<DStorageQueue> q = ready_.pop_at(chosen);
+    has_ready_queue_.store(!ready_.empty(), std::memory_order_relaxed);
+    return q;
 }
 
 void Scheduler::post(com::Ref<DStorageQueue> queue) {
@@ -1563,16 +1771,28 @@ void Scheduler::post(com::Ref<DStorageQueue> queue) {
         }
         ready_.push_back(std::move(queue));
         has_ready_queue_.store(true, std::memory_order_relaxed);
-        const uint32_t want = configured_worker_limit();
-        // Spawn workers lazily on demand: 1 worker for a lone sequential batch, growing up to `want`
-        // only when multiple ready queues or intra-batch parallel jobs need extra workers.
+        const uint32_t base = configured_worker_limit();
+        // Spawn workers lazily on demand: 1 worker for a lone sequential batch, growing up to
+        // `want` (including budget-gated burst workers) when multiple queues or parallel batches
+        // need extra lanes.
+        size_t spawned = 0u;
         if (threads_.empty()) {
-            spawn_workers_locked(1u);
-        } else if (ready_.size() > idle_workers_ && threads_.size() < want) {
-            const size_t deficit = ready_.size() - idle_workers_;
-            spawn_workers_locked(std::min<size_t>(want, threads_.size() + deficit));
+            spawn_workers_locked(1u, base);
+            spawned = 1u;
+        } else if (ready_.size() > idle_workers_) {
+            const uint32_t want = effective_worker_limit_locked(/*allow_burst=*/true);
+            if (threads_.size() < want) {
+                const size_t before = threads_.size();
+                const size_t deficit = ready_.size() - idle_workers_;
+                spawn_workers_locked(std::min<size_t>(want, threads_.size() + deficit), want);
+                spawned = threads_.size() - before;
+            }
         }
-        cv_.notify_one();
+        if (spawned > 1u || ready_.size() > 1u) {
+            cv_.notify_all();
+        } else {
+            cv_.notify_one();
+        }
     }
     for (std::thread& t : to_join) {
         if (t.joinable()) {
@@ -1639,12 +1859,12 @@ void Scheduler::run_parallel_impl(size_t count,
             active_jobs_.reserve(16u);
         }
         active_jobs_.push_back(&job);
-        const uint32_t want = configured_worker_limit();
+        const uint32_t want = effective_worker_limit_locked(/*allow_burst=*/true);
         if (want > 1u && count > 1u && threads_.size() < want) {
             const size_t helpers_needed = std::min<size_t>(count - 1u, static_cast<size_t>(want) - 1u);
             if (helpers_needed > idle_workers_) {
                 const size_t deficit = helpers_needed - idle_workers_;
-                spawn_workers_locked(std::min<size_t>(want, threads_.size() + deficit));
+                spawn_workers_locked(std::min<size_t>(want, threads_.size() + deficit), want);
             }
         }
     }
@@ -1689,6 +1909,12 @@ void Scheduler::run_parallel_impl(size_t count,
 void Scheduler::worker() {
     playgta6::os::ScopedRuntimeWasmThread wasm_thread_scope;
     playgta6::os::name_this_thread(L"pg6-dstorage");
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (pending_spawns_ > 0u) {
+            --pending_spawns_;
+        }
+    }
     HostReader reader;
     auto idle_since = std::chrono::steady_clock::now();
     for (;;) {
@@ -1709,10 +1935,40 @@ void Scheduler::worker() {
             };
             if (!has_work()) {
                 const uint64_t tgen = timeout_gen_;
-                const auto retire_timeout = std::chrono::milliseconds(idle_retire_timeout_ms_);
+                const auto base_retire_timeout = std::chrono::milliseconds(idle_retire_timeout_ms_);
+                const bool is_excess = threads_.size() > configured_worker_limit();
                 auto wake_pred = [&] { return has_work() || timeout_gen_ != tgen; };
-                if (reader.has_retained_buffers()) {
-                    const auto trim_timeout = std::min(kIdleTrimTimeout, retire_timeout);
+                if (is_excess) {
+                    const auto burst_timeout = std::min(kBurstIdleRetireTimeout, base_retire_timeout);
+                    const auto burst_deadline = idle_since + burst_timeout;
+                    if (!cv_.wait_until(lock, burst_deadline, wake_pred)) {
+                        if (threads_.size() > configured_worker_limit()) {
+                            if (idle_workers_ > 0) {
+                                --idle_workers_;
+                            }
+                            const auto self_id = std::this_thread::get_id();
+                            for (auto it = threads_.begin(); it != threads_.end(); ++it) {
+                                if (it->get_id() == self_id) {
+                                    retired_.push_back(std::move(*it));
+                                    threads_.erase(it);
+                                    break;
+                                }
+                            }
+                            active_worker_count_.store(static_cast<uint32_t>(threads_.size()),
+                                                       std::memory_order_release);
+                            return;
+                        }
+                        if (reader.has_retained_buffers()) {
+                            lock.unlock();
+                            reader.release_all_buffers();
+                        }
+                        continue;
+                    }
+                    if (!has_work()) {
+                        continue;
+                    }
+                } else if (reader.has_retained_buffers()) {
+                    const auto trim_timeout = std::min(kIdleTrimTimeout, base_retire_timeout);
                     const auto trim_deadline = idle_since + trim_timeout;
                     if (!cv_.wait_until(lock, trim_deadline, wake_pred)) {
                         lock.unlock();
@@ -1723,7 +1979,7 @@ void Scheduler::worker() {
                         continue;
                     }
                 } else {
-                    const auto retire_deadline = idle_since + retire_timeout;
+                    const auto retire_deadline = idle_since + base_retire_timeout;
                     if (!cv_.wait_until(lock, retire_deadline, wake_pred)) {
                         if (idle_workers_ > 0) {
                             --idle_workers_;
@@ -1746,8 +2002,7 @@ void Scheduler::worker() {
                 }
             }
             if (!ready_.empty()) {
-                queue = ready_.pop_front();
-                has_ready_queue_.store(!ready_.empty(), std::memory_order_relaxed);
+                queue = pop_ready_locked();
                 if (idle_workers_ > 0) {
                     --idle_workers_;
                 }
@@ -1813,6 +2068,8 @@ void Scheduler::shutdown() {
         std::lock_guard<std::mutex> lock(mutex_);
         left.swap(ready_);
         idle_workers_ = 0;
+        pending_spawns_ = 0;
+        fence_boost_streak_ = 0;
         has_ready_queue_.store(false, std::memory_order_relaxed);
         stop_ = false;
     }
@@ -1822,62 +2079,80 @@ void Scheduler::shutdown() {
 bool DStorageQueue::run_batch(HostReader& reader) {
     std::vector<Item>& batch = batch_;
     batch.clear();
+    const size_t max_reqs = counters().max_batch_requests.load(std::memory_order_relaxed);
+    const uint64_t max_bytes = counters().max_batch_source_bytes.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        size_t req_count = 0u;
+        uint64_t req_bytes = 0u;
+        uint32_t popped_fences = 0u;
         while (!submitted_.empty()) {
+            const Item& front = submitted_.front();
+            const bool fence = front.kind != Item::Request;
+            if (!fence && req_count > 0u &&
+                ((max_reqs != 0u && req_count >= max_reqs) ||
+                 (max_bytes != 0u && (req_bytes + front.req.source_size) > max_bytes))) {
+                break;
+            }
             Item item = submitted_.pop_front();
-            const bool fence = item.kind != Item::Request;
+            if (fence) {
+                ++popped_fences;
+            } else {
+                ++req_count;
+                req_bytes += item.req.source_size;
+            }
             batch.push_back(std::move(item));
             if (fence) {
                 break;
             }
         }
+        if (popped_fences != 0u) {
+            submitted_fences_.fetch_sub(popped_fences, std::memory_order_release);
+        }
+        submitted_count_.store(static_cast<uint32_t>(submitted_.size()), std::memory_order_release);
         in_flight_ += batch.size();
     }
 
     const size_t batch_count = batch.size();
-    if (g_active_batches.fetch_add(1u, std::memory_order_acq_rel) == 0u) {
-        g_worker_busy_since_ms.store(trace_now_ms(), std::memory_order_relaxed);
-    }
-    g_worker_batches.fetch_add(1, std::memory_order_relaxed);
-    std::vector<HResult>& results = reader.results;
-    results.assign(batch_count, kOk);
-    execute(reader, batch, results);
-    for (size_t i = 0; i < batch.size(); ++i) {
-        Item& item = batch[i];
-        if (item.kind == Item::Request) {
-            if (item.cancelled) {
-                counters().requests_cancelled.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-            Counters& c = counters();
-            c.requests_completed.fetch_add(1, std::memory_order_relaxed);
-            if (gdk::failed(results[i])) {
-                c.requests_failed.fetch_add(1, std::memory_order_relaxed);
-                record_failure(item, results[i], kDStorageCommandRequest);
-                if (gdk::succeeded(hr_since_fence_)) {
-                    hr_since_fence_ = results[i];
+    {
+        const ScopedActiveBatch active_batch(trace_now_ms());
+        g_worker_batches.fetch_add(1, std::memory_order_relaxed);
+        std::vector<HResult>& results = reader.results;
+        results.assign(batch_count, kOk);
+        execute(reader, batch, results);
+        for (size_t i = 0; i < batch.size(); ++i) {
+            Item& item = batch[i];
+            if (item.kind == Item::Request) {
+                if (item.cancelled) {
+                    counters().requests_cancelled.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                Counters& c = counters();
+                c.requests_completed.fetch_add(1, std::memory_order_relaxed);
+                if (gdk::failed(results[i])) {
+                    c.requests_failed.fetch_add(1, std::memory_order_relaxed);
+                    record_failure(item, results[i], kDStorageCommandRequest);
+                    if (gdk::succeeded(hr_since_fence_)) {
+                        hr_since_fence_ = results[i];
+                    }
+                }
+            } else if (item.kind == Item::Status) {
+                item.status->complete(item.index, hr_since_fence_);
+                hr_since_fence_ = kOk;
+            } else {
+                const DStorageFenceSignalHook fence_hook = g_fence_signal_hook.load(std::memory_order_acquire);
+                const bool signaled = item.signal != 0 &&
+                                      (win32::SetEvent(item.signal) ||
+                                       (fence_hook != nullptr && fence_hook(item.signal, item.value)));
+                if (!signaled) {
+                    diag_once(once().bad_signal, "XCRDAPI: EnqueueSignal target " + hex64(item.signal) +
+                                                     " is not a Win32 event or registered ID3D12Fence");
                 }
             }
-        } else if (item.kind == Item::Status) {
-            item.status->complete(item.index, hr_since_fence_);
-            hr_since_fence_ = kOk;
-        } else {
-            const DStorageFenceSignalHook fence_hook = g_fence_signal_hook.load(std::memory_order_acquire);
-            const bool signaled = item.signal != 0 &&
-                                  (win32::SetEvent(item.signal) ||
-                                   (fence_hook != nullptr && fence_hook(item.signal, item.value)));
-            if (!signaled) {
-                diag_once(once().bad_signal, "XCRDAPI: EnqueueSignal target " + hex64(item.signal) +
-                                                 " is not a Win32 event or registered ID3D12Fence");
-            }
         }
-    }
-    batch.clear();  // drop file / status references while keeping vector capacity
-    reader.trim_scratch_buffers();
-    reader.trim_batch_vectors();
-    if (g_active_batches.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
-        g_worker_busy_since_ms.store(0, std::memory_order_relaxed);
+        batch.clear();  // drop file / status references while keeping vector capacity
+        reader.trim_scratch_buffers();
+        reader.trim_batch_vectors();
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
@@ -2163,6 +2438,58 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             g = h;
         }
 
+        // Fans out large contiguous file reads (>= 512 KiB) in 256 KiB parallel sub-range chunks
+        // across the worker pool so even a single multi-MiB span drives multiple HTTPFS lanes
+        // concurrently without extra host crossings. Level-2 leaf task (deadlock-free 2-level DAG).
+        auto read_range_maybe_parallel = [&](HostReader& worker_reader,
+                                             Pg6IDStorageFile* file,
+                                             uint64_t offset,
+                                             uint8_t* dst,
+                                             uint32_t size) -> HResult {
+            if (scheduler().max_parallel_workers() <= 1u || size < kParallelReadMinBytes) {
+                return worker_reader.read(file, offset, dst, size);
+            }
+            const size_t chunk_count = static_cast<size_t>(
+                (static_cast<uint64_t>(size) + kParallelReadChunkBytes - 1ull) / kParallelReadChunkBytes);
+            if (chunk_count < 2u) {
+                return worker_reader.read(file, offset, dst, size);
+            }
+            constexpr size_t kInlineChunks = 32u;  // zero-alloc up to 8 MiB spans
+            std::array<HResult, kInlineChunks> inline_hrs{};
+            std::vector<HResult> overflow_hrs;
+            HResult* chunk_hrs = inline_hrs.data();
+            if (chunk_count > kInlineChunks) {
+                overflow_hrs.assign(chunk_count, kOk);
+                chunk_hrs = overflow_hrs.data();
+            } else {
+                for (size_t c = 0; c < chunk_count; ++c) {
+                    chunk_hrs[c] = kOk;
+                }
+            }
+            std::atomic<bool> failed{false};
+            scheduler().run_parallel(
+                chunk_count, worker_reader, /*is_leaf=*/true,
+                [&](size_t chunk_idx, HostReader& chunk_reader) {
+                    if (failed.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    const uint64_t rel = static_cast<uint64_t>(chunk_idx) * kParallelReadChunkBytes;
+                    const uint32_t chunk_len = static_cast<uint32_t>(
+                        std::min<uint64_t>(kParallelReadChunkBytes, static_cast<uint64_t>(size) - rel));
+                    const HResult hr = chunk_reader.read(file, offset + rel, dst + rel, chunk_len);
+                    chunk_hrs[chunk_idx] = hr;
+                    if (gdk::failed(hr)) {
+                        failed.store(true, std::memory_order_release);
+                    }
+                });
+            for (size_t c = 0; c < chunk_count; ++c) {
+                if (gdk::failed(chunk_hrs[c])) {
+                    return chunk_hrs[c];
+                }
+            }
+            return kOk;
+        };
+
         auto read_single = [&](HostReader& worker_reader, size_t i) -> HResult {
             const Item& item = items[i];
             const DStorageRequest& r = item.req;
@@ -2175,7 +2502,9 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
                 }
                 void* direct = com::guest_to_host(r.destination, r.source_size);
                 if (direct != nullptr) {
-                    const HResult hr = worker_reader.read(item.file->host(), r.source_offset, direct, r.source_size);
+                    const HResult hr = read_range_maybe_parallel(
+                        worker_reader, item.file->host(), r.source_offset, static_cast<uint8_t*>(direct),
+                        r.source_size);
                     guest_window::mark_written(r.destination, static_cast<size_t>(r.source_size));  // O37
                     if (gdk::succeeded(hr)) {
                         counters().bytes_delivered.fetch_add(r.source_size, std::memory_order_relaxed);
@@ -2186,8 +2515,8 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             if (!worker_reader.staging.resize(r.source_size)) {
                 return com::E_OUTOFMEMORY_HR;
             }
-            const HResult hr =
-                worker_reader.read(item.file->host(), r.source_offset, worker_reader.staging.data(), r.source_size);
+            const HResult hr = read_range_maybe_parallel(
+                worker_reader, item.file->host(), r.source_offset, worker_reader.staging.data(), r.source_size);
             return gdk::failed(hr) ? hr
                                    : deliver(item, worker_reader.staging.data(), r.source_size, worker_reader, tables);
         };
@@ -2209,8 +2538,9 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
                 }
                 return;
             }
-            const HResult hr = worker_reader.read(head.file->host(), span.start, worker_reader.staging.data(),
-                                                  static_cast<uint32_t>(span.length));
+            const HResult hr = read_range_maybe_parallel(
+                worker_reader, head.file->host(), span.start, worker_reader.staging.data(),
+                static_cast<uint32_t>(span.length));
             if (gdk::failed(hr)) {
                 // One of the ranges is bad (e.g. past the end): attribute errors request by request.
                 for (size_t k = span.begin; k < span.end; ++k) {
@@ -2502,9 +2832,9 @@ DStorageStats dstorage_stats() {
 
 std::string dstorage_debug_state() {
     const int64_t now = trace_now_ms();
-    const uint32_t active = g_active_batches.load(std::memory_order_acquire);
-    const int64_t busy = active == 0u ? 0 : g_worker_busy_since_ms.load(std::memory_order_relaxed);
-    std::string o = "worker " + (busy == 0 ? std::string("idle") : "busy " + std::to_string(now - busy) + " ms") +
+    const int64_t oldest = g_active_batches.oldest_start_ms();
+    const int64_t busy_ms = oldest > 0 ? std::max<int64_t>(0, now - oldest) : 0;
+    std::string o = "worker " + (oldest == 0 ? std::string("idle") : "busy " + std::to_string(busy_ms) + " ms") +
                     " after " + std::to_string(g_worker_batches.load(std::memory_order_relaxed)) + " batches";
     std::unique_lock<std::mutex> lock(registry().mutex, std::try_to_lock);
     if (!lock.owns_lock()) {
@@ -2533,12 +2863,21 @@ void set_dstorage_fence_signal_hook(DStorageFenceSignalHook hook) {
 }
 
 void set_dstorage_worker_threads(uint32_t count) {
-#ifdef __EMSCRIPTEN__
-    constexpr uint32_t kMax = 4u;
-#else
-    constexpr uint32_t kMax = 16u;
-#endif
-    counters().worker_threads.store(std::clamp<uint32_t>(count, 1u, kMax), std::memory_order_relaxed);
+    counters().worker_threads.store(std::clamp<uint32_t>(count, 1u, kDefaultDStorageMaxWorkers),
+                                    std::memory_order_relaxed);
+}
+
+void set_dstorage_burst_worker_threads(uint32_t max_total_workers, uint32_t runtime_thread_ceiling) {
+    counters().burst_worker_limit.store(std::min<uint32_t>(max_total_workers, kDefaultDStorageMaxWorkers),
+                                        std::memory_order_relaxed);
+    counters().burst_runtime_thread_ceiling.store(runtime_thread_ceiling, std::memory_order_relaxed);
+}
+
+void set_dstorage_batch_limits(size_t max_requests, uint64_t max_source_bytes) {
+    counters().max_batch_requests.store(max_requests != 0u ? max_requests : kDefaultMaxBatchRequests,
+                                        std::memory_order_relaxed);
+    counters().max_batch_source_bytes.store(
+        max_source_bytes != 0u ? max_source_bytes : kDefaultMaxBatchSourceBytes, std::memory_order_relaxed);
 }
 
 void dstorage_parallel_for_tests(size_t count, void (*fn)(size_t index)) {
@@ -2592,8 +2931,7 @@ void register_xbox_scarlett_guest_exports() {
 void reset_xbox_scarlett_guest() {
     scheduler().shutdown();
     scheduler().set_idle_retire_timeout_ms(0u);
-    g_active_batches.store(0u, std::memory_order_relaxed);
-    g_worker_busy_since_ms.store(0, std::memory_order_relaxed);
+    g_active_batches.reset();
     detail::reset_input_guest();
     reset_audio_endpoint();
     {
@@ -2614,6 +2952,10 @@ void reset_xbox_scarlett_guest() {
     c.bcpack_requests = 0;
     c.bcpack_decoded = 0;
     c.worker_threads = 1;
+    c.burst_worker_limit = kDefaultBurstWorkerLimit;
+    c.burst_runtime_thread_ceiling = kDefaultBurstRuntimeThreadCeiling;
+    c.max_batch_requests = kDefaultMaxBatchRequests;
+    c.max_batch_source_bytes = kDefaultMaxBatchSourceBytes;
     c.max_gap = 64 * 1024;
     c.max_span = 4 * 1024 * 1024;
     c.staging_size = 32 * 1024 * 1024;
