@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "os/host_alloc_tags.h"
+#include "os/thread_name.h"
 
 namespace playgta6::gpu::native_exec {
 
@@ -109,6 +110,7 @@ public:
 
 private:
     void run() {
+        playgta6::os::name_this_thread(L"pg6-shader-worker");
         playgta6::os::host_alloc_set_thread_tag(playgta6::os::HostAllocTag::ExecShader);
         for (;;) {
             std::function<void()> job;

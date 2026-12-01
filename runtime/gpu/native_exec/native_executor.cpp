@@ -8267,7 +8267,8 @@ struct NativeExecutor::Impl {
         if (!replay_recording || !replay_rec || replay_path.empty() || !replay_rec->take_dirty()) return;
         if (replay_save_thread.joinable()) replay_save_thread.join();
         ++replay_saves;
-        auto job = [rec = replay_rec, path = replay_path, id = replay_pack_id] {
+        auto job = [rec = replay_rec, path = replay_path, id = replay_pack_id, background] {
+            if (background) os::name_this_thread(L"pg6-native-replay-save");
             const playgta6::os::HostAllocTagScope alloc_tag(playgta6::os::HostAllocTag::ExecReplay);
             if (!write_replay_file(path, encode_replay_file(rec->snapshot(id))))
                 std::fprintf(stderr, "[native_exec] pipeline replay: cannot write %s\n", path.c_str());

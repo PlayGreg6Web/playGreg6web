@@ -326,6 +326,9 @@ void set_dstorage_fence_signal_hook(DStorageFenceSignalHook hook);
 void set_dstorage_worker_threads(uint32_t count);
 // Current number of live DirectStorage worker threads (0 before first Submit or after reset).
 uint32_t dstorage_active_worker_count();
+// Test hook: runs fn(index) for every index in [0, count) across the worker pool the way a multi-span batch does
+// (workers spawn lazily up to set_dstorage_worker_threads); no queue, file or guest memory needed.
+void dstorage_parallel_for_tests(size_t count, void (*fn)(size_t index));
 // Coalescing of nearby reads of one file (defaults: gap 64 KiB, span 4 MiB; gap 0 still merges
 // exactly adjacent ranges, span 0 disables coalescing).
 void set_dstorage_coalescing(uint64_t max_gap, uint64_t max_span);

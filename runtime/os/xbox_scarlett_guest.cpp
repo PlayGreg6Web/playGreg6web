@@ -2466,6 +2466,11 @@ void set_dstorage_worker_threads(uint32_t count) {
     counters().worker_threads.store(std::clamp<uint32_t>(count, 1u, kMax), std::memory_order_relaxed);
 }
 
+void dstorage_parallel_for_tests(size_t count, void (*fn)(size_t index)) {
+    HostReader reader;
+    scheduler().run_parallel(count, reader, /*is_leaf=*/false, [fn](size_t index, HostReader&) { fn(index); });
+}
+
 uint32_t dstorage_active_worker_count() {
     return scheduler().active_worker_count();
 }

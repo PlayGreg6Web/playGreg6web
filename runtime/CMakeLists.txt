@@ -866,6 +866,14 @@ else()
         add_test(NAME test_native_exec_warp_correctness COMMAND test_native_exec_warp_correctness)
         set_tests_properties(test_native_exec_warp_correctness PROPERTIES SKIP_RETURN_CODE 77)
 
+        # Host-side thread budget under --browser-profile on WARP, no game: the executor, compile / replay workers, DirectStorage and
+        # XTaskQueue pools, timers and the input sampler driven to their maxima; the guard's own thread count must stay within
+        # the budget in the test (#2419, #663). Seconds; exits 77 (skipped) without an adapter.
+        add_executable(test_native_exec_thread_budget ../tests/test_native_exec_thread_budget.cpp)
+        target_link_libraries(test_native_exec_thread_budget PRIVATE playgta6_native_exec playgta6_core)
+        add_test(NAME test_native_exec_thread_budget COMMAND test_native_exec_thread_budget)
+        set_tests_properties(test_native_exec_thread_budget PROPERTIES SKIP_RETURN_CODE 77)
+
         # CreateBindGroup2 cost per packet through the executor (`bench_native_bind_groups [--groups N]`).
         add_executable(bench_native_bind_groups ../tests/bench_native_bind_groups.cpp)
         target_link_libraries(bench_native_bind_groups PRIVATE playgta6_native_exec playgta6_core)
@@ -902,7 +910,7 @@ else()
                 DOWNLOAD_EXTRACT_TIMESTAMP TRUE
             )
             FetchContent_MakeAvailable(dxc_prebuilt)
-            foreach(_t pg6_native_exec test_native_executor test_native_exec_gpu_stall test_native_exec_warp_correctness bench_native_bind_groups bench_dawn_pass_cost test_native_gpu_detiler test_rt_bvh_gpu playgta6_boot)
+            foreach(_t pg6_native_exec test_native_executor test_native_exec_gpu_stall test_native_exec_warp_correctness test_native_exec_thread_budget bench_native_bind_groups bench_dawn_pass_cost test_native_gpu_detiler test_rt_bvh_gpu playgta6_boot)
                 add_custom_command(TARGET ${_t} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
                         "${dxc_prebuilt_SOURCE_DIR}/bin/x64/dxcompiler.dll"
