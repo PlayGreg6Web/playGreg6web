@@ -22,6 +22,7 @@
 #include "gpu/descriptor_heap.h"
 #include "gpu/state_bridge.h"
 #include "gpu/gpu_time.h"
+#include "gpu/native_exec/adapter_model.h"
 #include "gpu/native_exec/native_executor.h"
 #include "gpu/native_exec/binding_access_model.h"
 #include "gpu/native_exec/fragment_outputs_model.h"
@@ -4874,7 +4875,7 @@ void test_device_loss() {
     CHECK(ex5 != nullptr);
     if (!ex5) return;
     CHECK(run(*ex5, red) == 1);
-    ex5->debug_fail_device_creations(6);  // every attempt of the recovery
+    ex5->debug_fail_device_creations(playgta6::gpu::native_exec::kRecoveryAttempts);  // every attempt of the recovery
     ex5->debug_force_device_lost("simulated out of memory");
     CHECK(run(*ex5, red) == 0);
     CHECK(ex5->faulted() && !ex5->poll());

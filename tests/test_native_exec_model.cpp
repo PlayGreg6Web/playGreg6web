@@ -2114,6 +2114,41 @@ void test_adapter_model() {
     other.backend = "vulkan";
     CHECK(!same_adapter(gpu, other));
     CHECK(same_adapter(warp, warp));  // --adapter warp runs stay on WARP
+
+    // #2707: the list a recovery's new instance offers. WARP only (the GPU's D3D12 device cannot be created
+    // yet): nothing to take, the attempt fails and is retried; the log names what was offered.
+    AdapterIdentity run = gpu;
+    run.luid = 0x1000;
+    CHECK(pick_recovery_adapter(run, {warp}) == -1);
+    CHECK(pick_recovery_adapter(run, {}) == -1);
+    CHECK(describe_offered_adapters({warp}) == "Microsoft Basic Render Driver (CPU)");
+    CHECK(describe_offered_adapters({}) == "no adapter");
+    // The GPU back, listed after WARP (the order of the list does not matter): it is taken, never WARP.
+    AdapterIdentity back = gpu;
+    back.luid = 0x1000;
+    CHECK(pick_recovery_adapter(run, {warp, back}) == 1);
+    CHECK(describe_offered_adapters({warp, back}) == "Microsoft Basic Render Driver (CPU) | NVIDIA GeForce RTX 4070 SUPER");
+    // Another GPU (other device id / vendor) is not the run's.
+    AdapterIdentity igpu{"d3d12", 0x8086, 0x9a49, false, "Intel(R) Iris(R) Xe Graphics", 0x2000};
+    CHECK(pick_recovery_adapter(run, {igpu, warp}) == -1);
+    CHECK(pick_recovery_adapter(run, {igpu, warp, back}) == 2);
+    // Two identical GPUs: the run's LUID decides; without one (or when it changed) the first of them.
+    AdapterIdentity twin = gpu;
+    twin.luid = 0x3000;
+    CHECK(pick_recovery_adapter(run, {twin, back}) == 1);
+    CHECK(pick_recovery_adapter(gpu, {twin, back}) == 0);  // the run's LUID unknown
+    run.luid = 0x4000;                                     // the LUID changed with the reset: still the same GPU
+    CHECK(pick_recovery_adapter(run, {warp, twin, back}) == 1);
+    // A WARP run stays on WARP and never picks a GPU.
+    CHECK(pick_recovery_adapter(warp, {gpu, warp}) == 1);
+    CHECK(pick_recovery_adapter(warp, {gpu}) == -1);
+
+    // The retry schedule: first attempt at once, then 0.25 .. 6 s, within the title's 30 s watchdog.
+    CHECK(recovery_backoff_ms(0) == 0 && recovery_backoff_ms(1) == 250 && recovery_backoff_ms(2) == 500);
+    CHECK(recovery_backoff_ms(5) == 4000 && recovery_backoff_ms(6) == 6000 && recovery_backoff_ms(40) == 6000);
+    uint32_t waiting = 0;
+    for (int a = 0; a < kRecoveryAttempts; ++a) waiting += recovery_backoff_ms(a);
+    CHECK(kRecoveryAttempts >= 7 && waiting == 13750 && waiting < 20000);
 }
 // The in-flight record of a device loss keeps the OLDEST incomplete submits: a hang is the oldest one, so a
 // full record drops the newer submits (summarised) and completions prune the finished ones.

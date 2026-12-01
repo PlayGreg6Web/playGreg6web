@@ -1445,6 +1445,20 @@ struct NativeExecutor::Impl {
 
     // ---- setup ----
 
+    // The adapter's identity (adapter_model.h): backend, vendor / device ids, CPU or not and, on D3D, the LUID.
+    static AdapterIdentity identity_of(const wgpu::Adapter& a) {
+        wgpu::AdapterInfo info;
+        a.GetInfo(&info);
+        AdapterIdentity id{backend_name(info.backendType), info.vendorID, info.deviceID,
+                           info.adapterType == wgpu::AdapterType::CPU, to_string(info.description)};
+        wgpu::AdapterPropertiesD3D d3d{};
+        wgpu::AdapterInfo with_d3d;
+        with_d3d.nextInChain = &d3d;
+        if (a.GetInfo(&with_d3d) == wgpu::Status::Success)
+            id.luid = (static_cast<uint64_t>(d3d.adapterLUIDHighPart) << 32) | d3d.adapterLUIDLowPart;
+        return id;
+    }
+
     // The WebGPU instance (Dawn's physical devices). A device-loss recovery that finds the adapter removed
     // makes a new one: Dawn's D3D12 physical device keeps the removed ID3D12Device, and D3D12 hands that same
     // (removed) device to every later D3D12CreateDevice on the adapter until all its references are gone.
@@ -1467,7 +1481,8 @@ struct NativeExecutor::Impl {
                 this);
             idesc.nextInChain = &dawn_idesc;
         }
-        if (options.force_fallback_adapter) {
+        // --adapter warp and every recovery enumerate the instance's whole adapter list themselves.
+        if (options.force_fallback_adapter || run_adapter) {
             native_instance = std::make_unique<dawn::native::Instance>(&idesc);
             wgpuInstanceAddRef(native_instance->Get());
             instance = wgpu::Instance::Acquire(native_instance->Get());
@@ -1559,7 +1574,7 @@ struct NativeExecutor::Impl {
             wgpu::Adapter adapter;
             std::string message;
         } ar;
-        if (native_instance) {
+        if (native_instance && options.force_fallback_adapter) {
             // --adapter warp: Dawn's forceFallbackAdapter finds no D3D12 WARP (it is listed as a CPU adapter by plain
             // enumeration), so pick the CPU adapter from the enumeration of this very instance.
             for (dawn::native::Adapter& cand : native_instance->EnumerateAdapters(&aopts)) {
@@ -1571,6 +1586,23 @@ struct NativeExecutor::Impl {
                 break;
             }
             if (!ar.adapter) ar.message = "no software (CPU) adapter";
+        } else if (native_instance && run_adapter) {
+            // A recovery (adapter_model.h): the run's GPU out of the list this instance offers, not the one
+            // RequestAdapter ranks first (WARP, while the GPU's D3D12 device cannot be created yet).
+            std::vector<dawn::native::Adapter> cands = native_instance->EnumerateAdapters(&aopts);
+            std::vector<AdapterIdentity> offered;
+            for (dawn::native::Adapter& cand : cands) offered.push_back(identity_of(wgpu::Adapter(cand.Get())));
+            const int at = pick_recovery_adapter(*run_adapter, offered);
+            ar.message = "offered: " + describe_offered_adapters(offered);
+            if (at >= 0) {
+                wgpuAdapterAddRef(cands[static_cast<size_t>(at)].Get());
+                ar.adapter = wgpu::Adapter::Acquire(cands[static_cast<size_t>(at)].Get());
+            } else {
+                ++stats.recovery_adapter_mismatches;
+                *status = CreateStatus::NoAdapter;
+                *error = "the instance did not offer the run's adapter (" + run_adapter->description + "); " + ar.message;
+                return false;
+            }
         } else instance.WaitAny(
             instance.RequestAdapter(
                 &aopts, wgpu::CallbackMode::WaitAnyOnly,
@@ -1593,8 +1625,7 @@ struct NativeExecutor::Impl {
         adapter.architecture = to_string(info.architecture);
         adapter.device = to_string(info.device);
         adapter.description = to_string(info.description);
-        AdapterIdentity identity{adapter.backend, info.vendorID, info.deviceID, info.adapterType == wgpu::AdapterType::CPU,
-                                 adapter.description};
+        const AdapterIdentity identity = identity_of(adapter_handle);
         if (!run_adapter) {
             run_adapter = identity;
         } else if (!same_adapter(*run_adapter, identity)) {
@@ -3928,8 +3959,9 @@ struct NativeExecutor::Impl {
         stats.device_removed_reason = device_removed_reason_of(stats.device_lost_message);
         // A hung / removed adapter: the old instance's physical device holds the removed ID3D12Device, so
         // every attempt after the first makes a new instance (and surface) once everything is released.
-        // Backoff 0, 250, 500, 1000, 2000, 4000 ms: the driver resets the adapter after a TDR (seconds).
-        static constexpr int kAttempts = 6;
+        // Backoff 0, 250, 500, 1000, 2000, 4000, 6000 ms (adapter_model.h): the driver resets the adapter after a
+        // TDR (seconds); the events are pumped while waiting so a late callback lets go of its old-device objects.
+        static constexpr int kAttempts = kRecoveryAttempts;
         // A removed adapter (DXGI_ERROR_DEVICE_HUNG / _REMOVED / _RESET): the first attempt makes the new
         // instance as well; a creation on the old one only returns DXGI_ERROR_DEVICE_REMOVED again.
         const bool adapter_removed = !stats.device_removed_reason.empty();
@@ -3943,7 +3975,17 @@ struct NativeExecutor::Impl {
             if (attempt == 0) sample_memory("released");  // what the old device left behind
             const unsigned long long release_ms = ms_since(ta);
             const uint64_t tb = now_ns();
-            if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(250ll << (attempt - 1)));
+            // Async pipeline compiles still running on the lost device hold it until their callback is delivered:
+            // given up to 2 s before the first instance reset, and again while the backoff waits.
+            const int64_t pending_before = g_compile_pending.load(std::memory_order_relaxed);
+            const uint64_t wait_ms = attempt ? recovery_backoff_ms(attempt) : (pending_before > 0 ? 2000u : 0u);
+            for (uint64_t waited = 0; waited < wait_ms;) {
+                if (instance) instance.ProcessEvents();
+                if (!attempt && g_compile_pending.load(std::memory_order_relaxed) <= 0) break;
+                const uint64_t step = std::min<uint64_t>(10, wait_ms - waited);
+                std::this_thread::sleep_for(std::chrono::milliseconds(step));
+                waited += step;
+            }
             const unsigned long long backoff_ms = ms_since(tb);
             const uint64_t ti = now_ns();
             std::string err;
@@ -3966,9 +4008,10 @@ struct NativeExecutor::Impl {
             }
             std::fprintf(stderr,
                          "[native_exec] recovery attempt %d: release %llu ms (objects %llu, unconfigure %llu, destroy %llu, "
-                         "drop %llu, events %llu), backoff %llu ms, instance %llu ms, device %llu ms: %s%s\n",
+                         "drop %llu, events %llu), backoff %llu ms (compiles pending %lld -> %lld), instance %llu ms, device %llu ms: %s%s\n",
                          attempt + 1, release_ms, ms_of(release_ns[0]), ms_of(release_ns[1]), ms_of(release_ns[2]),
-                         ms_of(release_ns[3]), ms_of(release_ns[4]), backoff_ms, instance_ms, device_ms,
+                         ms_of(release_ns[3]), ms_of(release_ns[4]), backoff_ms, static_cast<long long>(pending_before),
+                         static_cast<long long>(g_compile_pending.load(std::memory_order_relaxed)), instance_ms, device_ms,
                          acquired ? "ok on " : last_error.c_str(), acquired ? adapter.description.c_str() : "");
             if (acquired && !features_equal(before, features)) return fail_fatal("the new device lacks features the old one had");
             if (acquired) {
