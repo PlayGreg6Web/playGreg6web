@@ -2923,6 +2923,30 @@ void test_memory_model() {
     CHECK(texture_storage_bytes(4, 4, 1, 1, 1, 4, false) == 8);  // BC1: 8 bytes per 4x4 block
     CHECK(texture_storage_bytes(0, 0, 0, 0, 0, 32, false) == 0);
 
+    // The largest buffers of a sample, biggest first; a buffer smaller than all of a full list is dropped.
+    TopBuffers top{};
+    note_top_buffer(top, 1, 0x80, 1000);
+    note_top_buffer(top, 2, 0x08, 300);
+    note_top_buffer(top, 3, 0x80, 5000);
+    note_top_buffer(top, 4, 0x80, 0);  // empty: never listed
+    CHECK(top[0].id == 3 && top[0].bytes == 5000 && top[1].id == 1 && top[2].id == 2 && top[3].bytes == 0);
+    for (uint32_t i = 10; i < 20; ++i) note_top_buffer(top, i, 0, 100000 + i);
+    CHECK(top[0].bytes == 100019 && top[5].bytes == 100014);
+    note_top_buffer(top, 99, 0, 100013);  // below the sixth
+    CHECK(top[5].id == 14 && top[5].bytes == 100014);
+
+    // Dawn's memory dump: addresses and digits leave the name, so per-object scalars fold into one row.
+    DawnDumpFold fold;
+    fold.add("dawn/device_0x1f2e/buffer_0xabc", "size", "bytes", 100);
+    fold.add("dawn/device_0x1f2e/buffer_0xdef", "size", "bytes", 50);
+    fold.add("dawn/device_0x1f2e/texture_7", "size", "bytes", 400);
+    fold.add("dawn/device_0x1f2e/buffer_0xabc", "object_count", "objects", 1);
+    CHECK(fold.rows() == 3);
+    const std::string fj = fold.json();
+    CHECK(fj.find("{\"name\": \"dawn/device_/texture_|size|bytes\", \"value\": 400}, {\"name\": \"dawn/device_/buffer_|size|bytes\", \"value\": 150}") == 1);
+    CHECK(fold.json(1).find("buffer_") == std::string::npos);  // the row limit keeps the biggest only
+    CHECK(DawnDumpFold().json() == "[]");
+
     MemoryTimeline tl(8, 1000);
     CHECK(tl.due(0));
     for (uint64_t t = 0; t < 8; ++t) {

@@ -7,6 +7,7 @@
 #include <cstring>
 #include <string>
 
+#include "gpu/guest_resource_kinds.h"
 #include "os/host_memory.h"
 #include "os/host_memory_attribution.h"
 
@@ -329,9 +330,38 @@ void test_host_memory_compile_observe_collect() {
     CHECK(!host_alloc_collect(true));
 }
 
+// The guest's D3D12 resources by kind (gpu/guest_resource_kinds.h) and the member the report appends.
+void test_guest_resources() {
+    using namespace playgta6::gpu::d3d12_guest;
+    GuestResKindTable t{};
+    t[static_cast<size_t>(GuestResKind::BufferCommittedGpu)] = {2, 300};
+    t[static_cast<size_t>(GuestResKind::BufferAtAddress)] = {1, 4096};
+    t[static_cast<size_t>(GuestResKind::TextureRenderTarget)] = {1, 64};
+    t[static_cast<size_t>(GuestResKind::TextureOther)] = {3, 36};
+    const std::string m = guest_resources_json_member(t, 5, 777);
+    CHECK(m.find("\"guest_resources\": {\"buffer_committed_gpu\": {\"count\": 2, \"bytes\": 300}") == 0);
+    CHECK(m.find("\"buffer_at_address\": {\"count\": 1, \"bytes\": 4096}") != std::string::npos);
+    CHECK(m.find("\"texture_depth\": {\"count\": 0, \"bytes\": 0}") != std::string::npos);
+    CHECK(m.find("\"buffer_bytes\": 4396, \"texture_bytes_estimate\": 100, \"heaps\": 5, \"upload_bytes\": 777}") != std::string::npos);
+    for (size_t i = 0; i < kGuestResKindCount; ++i) CHECK(std::strcmp(guest_res_kind_name(i), "unknown") != 0);
+    CHECK(guest_res_kind_is_buffer(static_cast<size_t>(GuestResKind::BufferReserved)));
+    CHECK(!guest_res_kind_is_buffer(static_cast<size_t>(GuestResKind::TextureDepth)));
+
+    // The provider's members land inside the report object, after the compile block.
+    set_host_memory_extra_provider([]() -> std::string { return "\"extra_test\": 1"; });
+    const std::string with = host_memory_report_json_now();
+    CHECK(with.find("\"compile\": {") != std::string::npos);
+    CHECK(with.size() > 18 && with.compare(with.size() - 18, 18, ", \"extra_test\": 1}") == 0);
+    set_host_memory_extra_provider([]() -> std::string { return std::string(); });  // nothing to add: untouched
+    const std::string without = host_memory_report_json_now();
+    CHECK(without.find("extra_test") == std::string::npos && without.back() == '}');
+    set_host_memory_extra_provider(nullptr);
+}
+
 }  // namespace
 
 int main() {
+    test_guest_resources();
     test_breakdown();
     test_breakdown_clamps_and_fallbacks();
     test_sample_json();

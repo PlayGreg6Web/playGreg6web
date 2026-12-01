@@ -89,6 +89,14 @@ uint64_t host_shader_pack_index_bytes() { return g_host_pack_index_bytes.load(st
 uint64_t host_stage_reflection_bytes() { return g_host_stage_reflection_bytes.load(std::memory_order_relaxed); }
 
 namespace {
+// The guest's live D3D12 resources by kind (gpu/guest_resource_kinds.h): the owners of the host buffers.
+std::string host_memory_guest_resources() {
+    const auto device = gpu::d3d12_xs_exports::current_device();
+    if (!device) return std::string();
+    const gpu::d3d12_guest::DeviceStats ds = device->stats();
+    return gpu::d3d12_guest::guest_resources_json_member(ds.resource_kinds, ds.heaps, ds.upload_bytes);
+}
+
 // The mimalloc-heap holders only the boot knows, for the host memory attribution (os/host_memory.h).
 os::HostMemoryNamed host_memory_named() {
     os::HostMemoryNamed n;
@@ -5025,6 +5033,7 @@ BootResult run_boot(const BootConfig& config) {
         const uint64_t lo = b.arena->guest_base() + b.arena->space_base();
         os::set_host_memory_arena_range(lo, lo + b.arena->space_size());
         os::set_host_memory_named_provider(&host_memory_named);
+        os::set_host_memory_extra_provider(&host_memory_guest_resources);
     }
     // One arena everywhere: O16 bridge objects and lazily created guest threads live in it too.
     com::set_guest_memory(config.arena);

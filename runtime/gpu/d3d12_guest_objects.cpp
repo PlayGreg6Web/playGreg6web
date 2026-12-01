@@ -1413,6 +1413,10 @@ DeviceStats Device::stats() const {
     s.shadow_bytes = shadow_bytes_.load();
     s.shadow_resident_bytes = shadow_resident_bytes_.load();
     s.shadow_compared_bytes = shadow_compared_bytes_.load();
+    for (size_t i = 0; i < kGuestResKindCount; ++i) {
+        s.resource_kinds[i].count = res_kind_count_[i].load();
+        s.resource_kinds[i].bytes = res_kind_bytes_[i].load();
+    }
     return s;
 }
 

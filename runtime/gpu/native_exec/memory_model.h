@@ -13,9 +13,15 @@
 // frame that may still record them is encoded.
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace playgta6::gpu::native_exec {
@@ -36,6 +42,65 @@ inline uint64_t texture_storage_bytes(uint32_t width, uint32_t height, uint32_t 
     }
     return (bits + 7) / 8 * samples;
 }
+
+// The largest live buffers of a sample (the guest's alias-window / reserved buffers are whole-size host
+// buffers, so a handful of entries can be most of the buffer bytes).
+struct TopBuffer {
+    uint32_t id = 0;
+    uint32_t usage = 0;
+    uint64_t bytes = 0;
+};
+inline constexpr size_t kTopBuffers = 6;
+using TopBuffers = std::array<TopBuffer, kTopBuffers>;
+
+// Inserts (id, usage, bytes) into `top`, kept sorted by bytes descending; entries with 0 bytes are empty.
+inline void note_top_buffer(TopBuffers& top, uint32_t id, uint32_t usage, uint64_t bytes) {
+    size_t slot = kTopBuffers;
+    for (size_t i = 0; i < kTopBuffers; ++i) {
+        if (bytes > top[i].bytes) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == kTopBuffers) return;
+    for (size_t i = kTopBuffers - 1; i > slot; --i) top[i] = top[i - 1];
+    top[slot] = TopBuffer{id, usage, bytes};
+}
+
+// Folds Dawn's memory-infra dump (dawn::native::DumpMemoryStatistics: one scalar per object attribute,
+// named like a path with the object's address in it) into a few rows: hex addresses and digits dropped
+// from the name, so thousands of per-object entries sum into one row per category / attribute / unit.
+class DawnDumpFold {
+public:
+    void add(const char* name, const char* key, const char* units, uint64_t value) {
+        std::string row;
+        for (const char* c = name ? name : ""; *c != 0; ++c) {
+            if (c[0] == '0' && (c[1] == 'x' || c[1] == 'X')) {  // an address: skip it whole
+                c += 2;
+                while (std::isxdigit(static_cast<unsigned char>(*c))) ++c;
+                --c;
+                continue;
+            }
+            if (!std::isdigit(static_cast<unsigned char>(*c)) && *c != '"' && *c != '\\') row += *c;
+        }
+        row += std::string("|") + (key ? key : "") + "|" + (units ? units : "");
+        rows_[row] += value;
+    }
+    // The `max_rows` largest rows, biggest first, as a JSON array of {"name", "value"}.
+    std::string json(size_t max_rows = 24) const {
+        std::vector<std::pair<std::string, uint64_t>> v(rows_.begin(), rows_.end());
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        std::string o = "[";
+        for (size_t i = 0; i < v.size() && i < max_rows; ++i) {
+            o += (i ? ", {\"name\": \"" : "{\"name\": \"") + v[i].first + "\", \"value\": " + std::to_string(v[i].second) + "}";
+        }
+        return o + "]";
+    }
+    size_t rows() const { return rows_.size(); }
+
+private:
+    std::map<std::string, uint64_t> rows_;
+};
 
 // One sample of the memory timeline. Sizes in bytes; counts are the executor's live handles per kind
 // (what its tables and caches hold: Dawn frees an object once nothing references it).
@@ -66,6 +131,14 @@ struct MemorySample {
     uint64_t retired_pending = 0;  // destroyed handles waiting for the next purge
     uint64_t journal_bytes = 0;
     uint64_t pending_maps = 0;  // read-back / timer maps in flight
+    // Dawn's own accounting of the device (Dawn's ComputeEstimatedMemoryUsageInfo / GetAllocatorMemoryInfo):
+    // the estimate by object kind, and the D3D12 allocator's heaps (`allocated` over `used` is slack Dawn keeps).
+    uint64_t dawn_est_total = 0, dawn_est_buffers = 0, dawn_est_textures = 0, dawn_est_depth = 0, dawn_est_msaa = 0;
+    uint64_t dawn_alloc_used = 0, dawn_alloc_allocated = 0, dawn_alloc_lazy_used = 0, dawn_alloc_lazy_allocated = 0;
+    TopBuffers top_buffers{};
+    // DawnDumpFold::json() of the device's memory dump; only taken for samples that can become the peak
+    // (a walk of every Dawn object), "" otherwise.
+    std::string dawn_dump;
     const char* tag = "";       // "" periodic, "device_lost", "final", ...
 };
 

@@ -4659,7 +4659,10 @@ struct NativeExecutor::Impl {
         std::unordered_set<const void*> live;
         live.reserve(textures.size() * 2);
         s.buffers = buffers.size();
-        for (const auto& kv : buffers) s.buffer_bytes += kv.second.size;
+        for (const auto& kv : buffers) {
+            s.buffer_bytes += kv.second.size;
+            note_top_buffer(s.top_buffers, kv.first, kv.second.usage, kv.second.size);
+        }
         for (const auto& kv : textures) {
             const TextureEntry& t = kv.second;
             live.insert(t.texture.Get());
@@ -4728,6 +4731,34 @@ struct NativeExecutor::Impl {
         s.retired_pending = retired_tex.size() + retired_buf.size() + retired_bg.size();
         s.journal_bytes = stats.journal_bytes;
         s.pending_maps = pending_maps;
+        // Dawn's own view of what the device holds (#663: the part of the process commit that lives and dies
+        // with the device and no table of ours names).
+        if (device && !lost) {
+            const dawn::native::MemoryUsageInfo mu = dawn::native::ComputeEstimatedMemoryUsageInfo(device.Get());
+            s.dawn_est_total = mu.totalUsage;
+            s.dawn_est_buffers = mu.buffersUsage;
+            s.dawn_est_textures = mu.texturesUsage;
+            s.dawn_est_depth = mu.depthStencilTexturesUsage;
+            s.dawn_est_msaa = mu.msaaTexturesUsage;
+            const dawn::native::AllocatorMemoryInfo am = dawn::native::GetAllocatorMemoryInfo(device.Get());
+            s.dawn_alloc_used = am.totalUsedMemory;
+            s.dawn_alloc_allocated = am.totalAllocatedMemory;
+            s.dawn_alloc_lazy_used = am.totalLazyUsedMemory;
+            s.dawn_alloc_lazy_allocated = am.totalLazyAllocatedMemory;
+            // The dump walks every Dawn object: only when this sample can become the peak (or is tagged).
+            if (*tag || s.gpu_local_usage > mem_timeline.peak().gpu_local_usage) {
+                struct Collector final : dawn::native::MemoryDump {
+                    DawnDumpFold fold;
+                    void AddScalar(const char* name, const char* key, const char* units, uint64_t value) override {
+                        fold.add(name, key, units, value);
+                    }
+                    void AddString(const char*, const char*, const std::string&) override {}
+                };
+                Collector c;
+                dawn::native::DumpMemoryStatistics(device.Get(), &c);
+                s.dawn_dump = c.fold.json();
+            }
+        }
         return s;
     }
     void sample_memory(const char* tag = "") {
@@ -4789,7 +4820,22 @@ struct NativeExecutor::Impl {
         f("dead_texture_mb_pinned", s.dead_texture_bytes_pinned / MB);
         f("retired_pending", s.retired_pending);
         f("journal_mb", s.journal_bytes / MB);
-        f("pending_maps", s.pending_maps, true);
+        f("pending_maps", s.pending_maps);
+        f("dawn_est_total_mb", s.dawn_est_total / MB);
+        f("dawn_est_buffers_mb", s.dawn_est_buffers / MB);
+        f("dawn_est_textures_mb", s.dawn_est_textures / MB);
+        f("dawn_est_depth_mb", s.dawn_est_depth / MB);
+        f("dawn_est_msaa_mb", s.dawn_est_msaa / MB);
+        f("dawn_alloc_used_mb", s.dawn_alloc_used / MB);
+        f("dawn_alloc_allocated_mb", s.dawn_alloc_allocated / MB);
+        f("dawn_alloc_lazy_used_mb", s.dawn_alloc_lazy_used / MB);
+        f("dawn_alloc_lazy_allocated_mb", s.dawn_alloc_lazy_allocated / MB);
+        j += "\"top_buffers\": [";
+        for (size_t i = 0; i < kTopBuffers && s.top_buffers[i].bytes != 0; ++i) {
+            j += (i ? ", " : "") + std::string("{\"id\": ") + std::to_string(s.top_buffers[i].id) + ", \"usage\": " +
+                 std::to_string(s.top_buffers[i].usage) + ", \"bytes\": " + std::to_string(s.top_buffers[i].bytes) + "}";
+        }
+        j += "], \"dawn_dump\": " + (s.dawn_dump.empty() ? std::string("null") : s.dawn_dump);
         j += "}";
     }
     std::string memory_timeline_json() const {

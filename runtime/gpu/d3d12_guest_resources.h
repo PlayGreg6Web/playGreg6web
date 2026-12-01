@@ -257,6 +257,11 @@ private:
     bool tracked_ = false;
     bool texture_tracked_ = false;
     uint64_t budget_bytes_ = 0;  // host texture bytes counted in the GPU memory budget (gpu/texture_budget.h)
+    // The kind and bytes this resource is counted under in the device's per-kind table (stats().resource_kinds).
+    void account_kind(GuestResKind kind, uint64_t bytes);
+    bool kind_accounted_ = false;
+    GuestResKind kind_ = GuestResKind::TextureOther;
+    uint64_t kind_bytes_ = 0;
     std::atomic<bool> back_buffer_{false};
     // O36: the shadow is allocated lazily in kShadowChunk chunks. A chunk without storage holds
     // zeros (what the GPU buffer was created with), so a buffer the guest never writes non-zero

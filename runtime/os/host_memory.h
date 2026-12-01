@@ -36,6 +36,10 @@ struct HostMemoryNamed {
 };
 using HostMemoryNamedFn = HostMemoryNamed (*)();
 void set_host_memory_named_provider(HostMemoryNamedFn fn);
+// JSON members (`"key": value, ...`, no braces) appended to the report object at its end: owners only the
+// boot knows (the guest's D3D12 resources by kind). Empty string: nothing to add.
+using HostMemoryExtraFn = std::string (*)();
+void set_host_memory_extra_provider(HostMemoryExtraFn fn);
 // The executor's recovery journal (also mimalloc heap).
 void host_memory_set_journal_bytes(uint64_t bytes);
 

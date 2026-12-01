@@ -4313,7 +4313,20 @@ Resource::Resource(com::Ref<Device> device, const GuestResourceDesc& desc, Place
     device_->resources.fetch_add(1);
 }
 
+void Resource::account_kind(GuestResKind kind, uint64_t bytes) {
+    if (kind_accounted_) {
+        return;
+    }
+    kind_accounted_ = true;
+    kind_ = kind;
+    kind_bytes_ = bytes;
+    device_->note_resource_kind(kind, 1, static_cast<int64_t>(bytes));
+}
+
 Resource::~Resource() {
+    if (kind_accounted_) {
+        device_->note_resource_kind(kind_, -1, -static_cast<int64_t>(kind_bytes_));
+    }
     if (id_ != 0) {
         count_work(Work::ResourcesDestroyed);
     }
@@ -4436,6 +4449,13 @@ bool Resource::initialize() {
         // WebGPU needs, not data; on the console the stage reads whatever memory follows).
         constexpr uint64_t kSmallBufferPadding = 4096;
         const uint64_t allocated = std::max<uint64_t>(align_up(size, 4), kSmallBufferPadding);
+        account_kind(placement_.address != 0  ? GuestResKind::BufferAtAddress
+                     : placement_.placed_heap ? (placement_.placed_heap->cpu_visible() ? GuestResKind::BufferPlacedCpuHeap
+                                                                                      : GuestResKind::BufferPlacedGpuHeap)
+                     : placement_.reserved    ? GuestResKind::BufferReserved
+                     : heap_cpu_visible(placement_.heap) ? GuestResKind::BufferCommittedCpu
+                                                         : GuestResKind::BufferCommittedGpu,
+                     allocated);
         CommandEncoder enc;
         enc.create_buffer(id_,
                           GpuBufferUsage::Vertex | GpuBufferUsage::Index | GpuBufferUsage::Uniform |
@@ -4456,6 +4476,9 @@ bool Resource::initialize() {
         mips_ = desc_.MipLevels == 0 ? full_mip_count(desc_) : desc_.MipLevels;
         const bool depth = (desc_.Flags & ResourceFlags::AllowDepthStencil) != 0;
         const bool rt = (desc_.Flags & ResourceFlags::AllowRenderTarget) != 0;
+        account_kind(depth ? GuestResKind::TextureDepth
+                           : (rt ? GuestResKind::TextureRenderTarget : GuestResKind::TextureOther),
+                     resource_size_estimate(desc_));
         if (rt && !depth && !placement_.placed_heap && !placement_.reserved && placement_.address == 0) {
             // The console's D3D12 allocates committed-resource memory with XMemAlloc, so a
             // title's XMem allocation hooks see it (and may place it in arenas of their own).

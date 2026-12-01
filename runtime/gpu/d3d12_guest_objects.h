@@ -88,6 +88,7 @@
 #include "gpu/pso_cache.h"
 #include "gpu/shader_pack_index.h"
 #include "gpu/storage_reuse_lru.h"
+#include "gpu/guest_resource_kinds.h"
 #include "gpu/small_texture_pool.h"
 #include "gpu/stage_reflection.h"
 #include "gpu/state_bridge.h"
@@ -765,6 +766,8 @@ struct DeviceStats {
     uint64_t gpu_objects_pending = 0;
     uint64_t gpu_objects_created_on_use = 0;
     uint64_t gpu_objects_never_created = 0;
+    // Live guest resources by where their bytes live (guest_resource_kinds.h; boot report host_memory).
+    GuestResKindTable resource_kinds{};
     // True when the submit lock stayed held for the whole bounded wait in stats() (a submitter
     // blocked in a full live pump, ...): the gpu_objects_* fields above are then 0, not read.
     bool submit_lock_busy = false;
@@ -1123,6 +1126,11 @@ public:
         shadow_resident_bytes_.fetch_add(static_cast<uint64_t>(resident), std::memory_order_relaxed);
     }
     void note_shadow_compared(uint64_t bytes) { shadow_compared_bytes_.fetch_add(bytes, std::memory_order_relaxed); }
+    void note_resource_kind(GuestResKind kind, int64_t count, int64_t bytes) {
+        const size_t i = static_cast<size_t>(kind);
+        res_kind_count_[i].fetch_add(static_cast<uint64_t>(count), std::memory_order_relaxed);
+        res_kind_bytes_[i].fetch_add(static_cast<uint64_t>(bytes), std::memory_order_relaxed);
+    }
     void note_texture_upload(uint64_t count = 1) { textures_uploaded_.fetch_add(count, std::memory_order_relaxed); }
     void note_skipped_draw() { skipped_draws_.fetch_add(1, std::memory_order_relaxed); }
     void note_unsupported_copy(const std::string& message);
@@ -1604,6 +1612,8 @@ private:
     std::atomic<uint64_t> shadow_bytes_{0};
     std::atomic<uint64_t> shadow_resident_bytes_{0};
     std::atomic<uint64_t> shadow_compared_bytes_{0};
+    std::array<std::atomic<uint64_t>, kGuestResKindCount> res_kind_count_{};
+    std::array<std::atomic<uint64_t>, kGuestResKindCount> res_kind_bytes_{};
     std::atomic<uint64_t> textures_uploaded_{0};
     std::array<std::atomic<uint64_t>, 7> descriptor_words_{};
     std::atomic<uint32_t> descriptor_words_reported_{0};  // bit per WordsStatus already logged
