@@ -1,11 +1,14 @@
 // Synthetic tests: stage reflection sidecar, user-data -> root parameter rule, and the joins that
 // build vertex attributes and pipeline layouts for pack-resolved stages (G62, #651).
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gpu/pso_cache.h"
@@ -102,11 +105,11 @@ void test_parse() {
     CHECK(vs.stage == ReflectedStage::Vertex);
     CHECK(vs.vertex_inputs.size() == 3 && vs.vertex_inputs[2].fetch_format == pso::WgpuVertexFormat::Unorm8x2);
     CHECK(vs.bindings.size() == 1 && vs.bindings[0].kind == ReflectedBindingKind::ReadOnlyStorage &&
-          vs.bindings[0].min_binding_size == 64 && vs.bindings[0].user_sgpr == 8);
+          vs.bindings[0].min_binding_size == 64 && vs.bindings[0].user_sgpr() == 8);
     const StageReflection& ps = index.at(0xb2);
     CHECK(ps.stage == ReflectedStage::Fragment && ps.bindings.size() == 6);
     CHECK(ps.bindings[1].source == ReflectedSource::RootConstants);
-    CHECK(ps.bindings[3].source == ReflectedSource::RootDescriptor && ps.bindings[3].user_sgpr == 11);
+    CHECK(ps.bindings[3].source == ReflectedSource::RootDescriptor && ps.bindings[3].user_sgpr() == 11);
     CHECK(ps.bindings[4].source == ReflectedSource::StaticSampler);
     CHECK(ps.bindings[5].view_dimension == GpuTextureViewDimension::Dim2DArray &&
           ps.bindings[5].sample_type == GpuTextureSampleType::Depth);
@@ -154,7 +157,7 @@ void test_contained_sgpr_and_bitcast_vertex() {
     b.binding = 0;
     b.kind = ReflectedBindingKind::Uniform;
     b.source = ReflectedSource::RootConstants;
-    b.user_sgpr = 10;  // second dword of the 2-constant parameter
+    b.set_user_sgpr(10);  // second dword of the 2-constant parameter
     fs.bindings = {b};
     ReflectedStageRef ref;
     ref.reflection = &fs;
@@ -163,8 +166,8 @@ void test_contained_sgpr_and_bitcast_vertex() {
     CHECK(join_pipeline_layout(rs, false, {ref}, &out, &report, nullptr, JoinOptions{}));
     // A table read through the middle of a root CBV is refused with a precise reason.
     fs.bindings[0].source = ReflectedSource::Table;
-    fs.bindings[0].user_sgpr = 12;
-    fs.bindings[0].table_byte_offset = 1056;
+    fs.bindings[0].set_user_sgpr(12);
+    fs.bindings[0].set_table_byte_offset(1056);
     report.clear();
     CHECK(!join_pipeline_layout(rs, false, {ref}, &out, &report, nullptr, JoinOptions{}));
     CHECK(report.find("dword 1 of root parameter 2") != std::string::npos);
@@ -376,8 +379,8 @@ void test_layout_join() {
     cs.stage = ReflectedStage::Compute;
     ReflectedBinding cb;
     cb.kind = ReflectedBindingKind::Uniform;
-    cb.user_sgpr = 4;
-    cb.table_byte_offset = 32;
+    cb.set_user_sgpr(4);
+    cb.set_table_byte_offset(32);
     cs.bindings = {cb};
     report.clear();
     CHECK(join_pipeline_layout(rs, true, {{GpuShaderStageBits::Compute, &cs}}, &layout, &report));
@@ -387,25 +390,25 @@ void test_layout_join() {
     // Failures, one line each with the key that failed; no layout is produced.
     StageReflection bad;
     ReflectedBinding nb;
-    nb.user_sgpr = 12;  // inside the root CBV, not at a parameter start
+    nb.set_user_sgpr(12);  // inside the root CBV, not at a parameter start
     ReflectedBinding off;
     off.binding = 1;
-    off.user_sgpr = 8;
-    off.table_byte_offset = 64;  // slot 2: the table has 2 slots
+    off.set_user_sgpr(8);
+    off.set_table_byte_offset(64);  // slot 2: the table has 2 slots
     ReflectedBinding tex;
     tex.binding = 2;
     tex.kind = ReflectedBindingKind::Texture;
-    tex.user_sgpr = 8;
-    tex.table_byte_offset = 32;  // slot 1 is CBV b0
+    tex.set_user_sgpr(8);
+    tex.set_table_byte_offset(32);  // slot 1 is CBV b0
     ReflectedBinding odd;
     odd.binding = 3;
-    odd.user_sgpr = 8;
-    odd.table_byte_offset = 16;  // not a slot boundary
+    odd.set_user_sgpr(8);
+    odd.set_table_byte_offset(16);  // not a slot boundary
     ReflectedBinding sampler;
     sampler.binding = 4;
     sampler.kind = ReflectedBindingKind::Sampler;
     sampler.source = ReflectedSource::StaticSampler;
-    sampler.static_sampler = 5;
+    sampler.set_static_sampler(5);
     bad.bindings = {nb, off, tex, odd, sampler};
     report.clear();
     bridge::PipelineLayoutDesc untouched;
@@ -480,7 +483,7 @@ void test_layout_join() {
     // compute stages image_store through s5 + 32 where the root signature declares an SRV).
     StageReflection over_srv;
     ReflectedBinding st_srv = st;
-    st_srv.table_byte_offset = 0;  // slot 0 = SRV t2 space 1
+    st_srv.set_table_byte_offset(0);  // slot 0 = SRV t2 space 1
     over_srv.bindings = {st_srv};
     report.clear();
     JoinStats srv_stats;
@@ -500,11 +503,11 @@ void test_layout_join() {
     StageReflection a, b;
     ReflectedBinding x;
     x.kind = ReflectedBindingKind::Uniform;
-    x.user_sgpr = 8;
-    x.table_byte_offset = 32;
+    x.set_user_sgpr(8);
+    x.set_table_byte_offset(32);
     a.bindings = {x};
     x.kind = ReflectedBindingKind::ReadOnlyStorage;
-    x.table_byte_offset = 0;
+    x.set_table_byte_offset(0);
     b.bindings = {x};
     report.clear();
     CHECK(!join_pipeline_layout(rs, false, {{GpuShaderStageBits::Vertex, &a}, {GpuShaderStageBits::Fragment, &b}},
@@ -533,10 +536,10 @@ void test_heap_sources() {
     CHECK(parse_stage_reflection_json(doc, &index, &error));
     const StageReflection& ps = index.at(0xc3);
     CHECK(ps.bindings.size() == 2);
-    CHECK(ps.bindings[0].source == ReflectedSource::ResourceHeap && ps.bindings[0].heap_base_sgpr == 11 &&
-          ps.bindings[0].heap_stride == 32 && ps.bindings[0].heap_index_sgpr == 10 && ps.bindings[0].heap_shift == 5);
-    CHECK(ps.bindings[1].source == ReflectedSource::SamplerHeap && ps.bindings[1].heap_stride == 16 &&
-          ps.bindings[1].heap_index_sgpr == 9 && ps.bindings[1].heap_shift == 4);
+    CHECK(ps.bindings[0].source == ReflectedSource::ResourceHeap && ps.bindings[0].heap_base_sgpr() == 11 &&
+          ps.bindings[0].heap_stride() == 32 && ps.bindings[0].heap_index_sgpr() == 10 && ps.bindings[0].heap_shift() == 5);
+    CHECK(ps.bindings[1].source == ReflectedSource::SamplerHeap && ps.bindings[1].heap_stride() == 16 &&
+          ps.bindings[1].heap_index_sgpr() == 9 && ps.bindings[1].heap_shift() == 4);
 
     StageReflectionIndex bad;
     CHECK(!parse_stage_reflection_json(
@@ -564,7 +567,7 @@ void test_heap_sources() {
 
     // The index outside a constants parameter, and a texture from the sampler heap, are reported.
     StageReflection wrong = ps;
-    wrong.bindings[0].heap_index_sgpr = 8;  // the table
+    wrong.bindings[0].set_heap_index_sgpr(8);  // the table
     wrong.bindings[1].kind = ReflectedBindingKind::Texture;
     report.clear();
     bridge::PipelineLayoutDesc untouched;
@@ -732,8 +735,8 @@ void test_inline_sampler() {
     CHECK(parse_stage_reflection_json(doc, &index, &error));
     const StageReflection& ps = index.at(0xd4);
     CHECK(ps.bindings.size() == 2 && ps.bindings[0].source == ReflectedSource::InlineSampler);
-    CHECK(ps.bindings[0].sampler_words[0] == 0x92 && ps.bindings[0].sampler_words[1] == 0x00F00000 &&
-          ps.bindings[0].sampler_words[2] == 0x08500000 && ps.bindings[0].sampler_words[3] == 0);
+    CHECK(ps.bindings[0].sampler_words()[0] == 0x92 && ps.bindings[0].sampler_words()[1] == 0x00F00000 &&
+          ps.bindings[0].sampler_words()[2] == 0x08500000 && ps.bindings[0].sampler_words()[3] == 0);
 
     // A root signature without static samplers: the inline samplers join anyway.
     d3d::RootSignatureDesc rs;
@@ -763,7 +766,7 @@ void test_inline_sampler() {
     // Words that are not a sampler (dword 3 bits 12..29 are zero in every S#) and a texture binding
     // with an inline sampler source fail the join, with the words in the key.
     StageReflection bad = ps;
-    bad.bindings[0].sampler_words[3] = 0x1000;
+    bad.bindings[0].set_sampler_word(3, 0x1000);
     bad.bindings[1].kind = ReflectedBindingKind::Texture;
     report.clear();
     bridge::PipelineLayoutDesc untouched;
@@ -813,15 +816,15 @@ void test_cbv_indexed_heap_sources() {
     const StageReflection& ps = index.at(0xc4);
     CHECK(ps.bindings.size() == 3);
     const ReflectedBinding& b0 = ps.bindings[0];
-    CHECK(b0.source == ReflectedSource::CbvIndexedResourceHeap && b0.cbv == ReflectedCbv::RootDescriptor &&
-          b0.user_sgpr == 11 && b0.cb_byte_offset == 16 && b0.heap_shift == 5 && b0.heap_stride == 32 &&
-          b0.cb_bit_offset == 0 && b0.cb_mask == 0xffffffffu);
+    CHECK(b0.source == ReflectedSource::CbvIndexedResourceHeap && b0.cbv() == ReflectedCbv::RootDescriptor &&
+          b0.user_sgpr() == 11 && b0.cb_byte_offset() == 16 && b0.heap_shift() == 5 && b0.heap_stride() == 32 &&
+          b0.cb_bit_offset() == 0 && b0.cb_mask() == 0xffffffffu);
     const ReflectedBinding& b1 = ps.bindings[1];
-    CHECK(b1.source == ReflectedSource::CbvIndexedResourceHeap && b1.cbv == ReflectedCbv::Table &&
-          b1.table_byte_offset == 32 && b1.cb_bit_offset == 16 && b1.cb_mask == 0xffff);
+    CHECK(b1.source == ReflectedSource::CbvIndexedResourceHeap && b1.cbv() == ReflectedCbv::Table &&
+          b1.table_byte_offset() == 32 && b1.cb_bit_offset() == 16 && b1.cb_mask() == 0xffff);
     const ReflectedBinding& b2 = ps.bindings[2];
-    CHECK(b2.source == ReflectedSource::CbvIndexedSamplerHeap && b2.cbv == ReflectedCbv::RootConstants &&
-          b2.user_sgpr == 9 && b2.cb_byte_offset == 4 && b2.heap_shift == 4);
+    CHECK(b2.source == ReflectedSource::CbvIndexedSamplerHeap && b2.cbv() == ReflectedCbv::RootConstants &&
+          b2.user_sgpr() == 9 && b2.cb_byte_offset() == 4 && b2.heap_shift() == 4);
 
     // Malformed: no cbv, unaligned byte offset, shift out of range.
     for (const char* src : {R"({"cbv_indexed_resource_heap": {"byte_offset": 0, "shift": 5}})",
@@ -866,9 +869,9 @@ void test_cbv_indexed_heap_sources() {
 
     // Wrong parameter types, a constants offset past the parameter, a sampler from the resource heap.
     StageReflection wrong = ps;
-    wrong.bindings[0].user_sgpr = 9;   // constants, not a root CBV
-    wrong.bindings[1].user_sgpr = 11;  // root CBV, not a table
-    wrong.bindings[2].cb_byte_offset = 8;
+    wrong.bindings[0].set_user_sgpr(9);   // constants, not a root CBV
+    wrong.bindings[1].set_user_sgpr(11);  // root CBV, not a table
+    wrong.bindings[2].set_cb_byte_offset(8);
     report.clear();
     bridge::PipelineLayoutDesc untouched;
     CHECK(!join_pipeline_layout(rs, false, {{GpuShaderStageBits::Fragment, &wrong}}, &untouched, &report));
@@ -877,7 +880,7 @@ void test_cbv_indexed_heap_sources() {
     CHECK(report.find("is not root constants covering byte 8") != std::string::npos);
     StageReflection wrong_heap = ps;
     wrong_heap.bindings[2].source = ReflectedSource::CbvIndexedResourceHeap;
-    wrong_heap.bindings[1].user_sgpr = 12;  // no parameter starts there
+    wrong_heap.bindings[1].set_user_sgpr(12);  // no parameter starts there
     report.clear();
     CHECK(!join_pipeline_layout(rs, false, {{GpuShaderStageBits::Fragment, &wrong_heap}}, &untouched, &report));
     CHECK(report.find("cannot come from the resource heap") != std::string::npos);
@@ -909,12 +912,12 @@ void test_lane_indexed_heap_sources() {
     const StageReflection& ps = index.at(0xc5);
     CHECK(ps.bindings.size() == 2);
     const ReflectedBinding& b0 = ps.bindings[0];
-    CHECK(b0.source == ReflectedSource::LaneIndexedResourceHeap && b0.lane_max_count == 64 && b0.heap_shift == 5 &&
-          b0.heap_stride == 32 && !b0.lane_has_window_base);
+    CHECK(b0.source == ReflectedSource::LaneIndexedResourceHeap && b0.lane_max_count() == 64 && b0.heap_shift() == 5 &&
+          b0.heap_stride() == 32 && !b0.lane_has_window_base());
     const ReflectedBinding& b1 = ps.bindings[1];
-    CHECK(b1.source == ReflectedSource::LaneIndexedSamplerHeap && b1.lane_max_count == 16 && b1.heap_shift == 4 &&
-          b1.lane_has_window_base && b1.cbv == ReflectedCbv::RootDescriptor && b1.user_sgpr == 11 &&
-          b1.cb_byte_offset == 8 && b1.cb_bit_offset == 8 && b1.cb_mask == 255);
+    CHECK(b1.source == ReflectedSource::LaneIndexedSamplerHeap && b1.lane_max_count() == 16 && b1.heap_shift() == 4 &&
+          b1.lane_has_window_base() && b1.cbv() == ReflectedCbv::RootDescriptor && b1.user_sgpr() == 11 &&
+          b1.cb_byte_offset() == 8 && b1.cb_bit_offset() == 8 && b1.cb_mask() == 255);
 
     // Malformed: no max_count, zero or oversized window, shift out of range, bad window base.
     for (const char* src :
@@ -991,7 +994,7 @@ void test_lane_indexed_heap_sources() {
     // not a root CBV.
     StageReflection wrong = ps;
     wrong.bindings[0].source = ReflectedSource::LaneIndexedSamplerHeap;
-    wrong.bindings[1].user_sgpr = 9;  // root constants, not a root CBV
+    wrong.bindings[1].set_user_sgpr(9);  // root constants, not a root CBV
     report.clear();
     JoinStats wrong_stats;
     CHECK(!join_pipeline_layout(rs, false, {{GpuShaderStageBits::Fragment, &wrong}}, &layout, &report, &wrong_stats));
@@ -1036,18 +1039,18 @@ void test_s63_lane_indexed_sidecar() {
         }
         const StageReflection& ps = index.at(0xd1);
         CHECK(ps.bindings.size() == 3);
-        CHECK(ps.bindings[2].source == ReflectedSource::LaneIndexedResourceHeap && ps.bindings[2].heap_shift == 0 &&
-              ps.bindings[2].heap_stride == 24 && ps.bindings[2].lane_max_count == 64);
+        CHECK(ps.bindings[2].source == ReflectedSource::LaneIndexedResourceHeap && ps.bindings[2].heap_shift() == 0 &&
+              ps.bindings[2].heap_stride() == 24 && ps.bindings[2].lane_max_count() == 64);
         const StageReflection& based = index.at(0xd2);
         CHECK(based.bindings.size() == 2);
         const ReflectedBinding& root = based.bindings[0];
-        CHECK(root.lane_has_window_base && root.cbv == ReflectedCbv::RootDescriptor && root.user_sgpr == 10 &&
-              root.cb_byte_offset == 8 && root.cb_bit_offset == 0 && root.cb_mask == 0xffffffffu &&
-              root.lane_max_count == 32);
+        CHECK(root.lane_has_window_base() && root.cbv() == ReflectedCbv::RootDescriptor && root.user_sgpr() == 10 &&
+              root.cb_byte_offset() == 8 && root.cb_bit_offset() == 0 && root.cb_mask() == 0xffffffffu &&
+              root.lane_max_count() == 32);
         const ReflectedBinding& table = based.bindings[1];
-        CHECK(table.lane_has_window_base && table.cbv == ReflectedCbv::Table && table.user_sgpr == 8 &&
-              table.table_byte_offset == 64 && table.cb_byte_offset == 4 && table.cb_bit_offset == 8 &&
-              table.cb_mask == 255 && table.lane_max_count == 8);
+        CHECK(table.lane_has_window_base() && table.cbv() == ReflectedCbv::Table && table.user_sgpr() == 8 &&
+              table.table_byte_offset() == 64 && table.cb_byte_offset() == 4 && table.cb_bit_offset() == 8 &&
+              table.cb_mask() == 255 && table.lane_max_count() == 8);
 
         const d3d::RootSignatureDesc rs = ui_root_signature();
         bridge::PipelineLayoutDesc layout;
@@ -1104,7 +1107,7 @@ void test_root_descriptor_over_table() {
     CHECK(parse_stage_reflection_json(root_table_sidecar(1), &v1, &error));
     const StageReflection& ps1 = v1.at(0xc3);
     CHECK(ps1.bindings.size() == 3 && ps1.bindings[1].source == ReflectedSource::RootDescriptor &&
-          !ps1.bindings[1].root_table_offset_given && ps1.bindings[1].table_byte_offset == 0);
+          !ps1.bindings[1].root_table_offset_given && ps1.bindings[1].table_byte_offset() == 0);
     bridge::PipelineLayoutDesc layout;
     std::string report;
     JoinStats stats;
@@ -1131,7 +1134,7 @@ void test_root_descriptor_over_table() {
     StageReflection past = ps1;
     past.bindings = {ps1.bindings[0]};
     past.bindings[0].root_table_offset_given = true;
-    past.bindings[0].table_byte_offset = 64;
+    past.bindings[0].set_table_byte_offset(64);
     stats = JoinStats{};
     CHECK(join_pipeline_layout(rs, false, {{GpuShaderStageBits::Fragment, &past}}, &layout, &report, &stats));
     CHECK(stats.root_descriptor_tables == 1 && stats.table_slots_outside_rs == 1);
@@ -1142,7 +1145,7 @@ void test_root_descriptor_over_table() {
     StageReflectionIndex v2;
     CHECK(parse_stage_reflection_json(root_table_sidecar(2), &v2, &error));
     const StageReflection& ps2 = v2.at(0xc3);
-    CHECK(ps2.bindings[1].root_table_offset_given && ps2.bindings[1].table_byte_offset == 32);
+    CHECK(ps2.bindings[1].root_table_offset_given && ps2.bindings[1].table_byte_offset() == 32);
     CHECK(!ps2.bindings[0].root_table_offset_given);
     stats = JoinStats{};
     report.clear();
@@ -1155,7 +1158,7 @@ void test_root_descriptor_over_table() {
 
     // A misaligned offset fails the join like a table source; an unknown version is rejected.
     StageReflection bad = ps2;
-    bad.bindings[1].table_byte_offset = 36;
+    bad.bindings[1].set_table_byte_offset(36);
     report.clear();
     CHECK(!join_pipeline_layout(rs, false, {{GpuShaderStageBits::Fragment, &bad}}, &layout, &report));
     CHECK(report.find("not a descriptor boundary") != std::string::npos);
@@ -1165,7 +1168,7 @@ void test_root_descriptor_over_table() {
     // Root constants are still not a root descriptor.
     StageReflection consts = ps1;
     consts.bindings = {ps1.bindings[0]};
-    consts.bindings[0].user_sgpr = 9;
+    consts.bindings[0].set_user_sgpr(9);
     report.clear();
     CHECK(!join_pipeline_layout(rs, false, {{GpuShaderStageBits::Fragment, &consts}}, &layout, &report));
     CHECK(report.find("is not a root descriptor") != std::string::npos);
@@ -1213,7 +1216,7 @@ void test_unresolved_source() {
     CHECK(ps.bindings.size() == 3 && ps.bindings[1].source == ReflectedSource::Unresolved &&
           ps.bindings[2].source == ReflectedSource::Unresolved);
     CHECK(ps.bindings[1].unresolved_reason_kind == UnresolvedReasonKind::Unspecified &&
-          ps.bindings[1].unresolved_reason().empty() && ps.bindings[1].unresolved_reason_id == 0);
+          ps.bindings[1].unresolved_reason().empty() && ps.bindings[1].unresolved_reason_id() == 0);
     CHECK(ps.bindings[2].unresolved_reason_kind == UnresolvedReasonKind::Other &&
           ps.bindings[2].unresolved_reason() == "cb_dynamic_offset");
 
@@ -1439,8 +1442,8 @@ void test_g83_unresolved_and_multistage() {
     rb.kind = ReflectedBindingKind::Uniform;
     rb.min_binding_size = 96;
     rb.source = ReflectedSource::Table;
-    rb.user_sgpr = 8;
-    rb.table_byte_offset = 32;  // CBV b0 space 1
+    rb.set_user_sgpr(8);
+    rb.set_table_byte_offset(32);  // CBV b0 space 1
     vs_res.bindings = {rb};
     for (int order = 0; order < 2; ++order) {
         std::vector<ReflectedStageRef> pair =
@@ -1480,8 +1483,8 @@ void test_g83_unresolved_and_multistage() {
     ta.binding = 0;
     ta.kind = ReflectedBindingKind::Texture;
     ta.source = ReflectedSource::Table;
-    ta.user_sgpr = 8;
-    ta.table_byte_offset = 0;
+    ta.set_user_sgpr(8);
+    ta.set_table_byte_offset(0);
     ta.multisampled = true;
     tex_a.bindings = {ta};
     ta.multisampled = false;
@@ -1498,8 +1501,8 @@ void test_g83_unresolved_and_multistage() {
     sfa.kind = ReflectedBindingKind::StorageTexture;
     sfa.storage_format = 18;
     sfa.source = ReflectedSource::Table;
-    sfa.user_sgpr = 8;
-    sfa.table_byte_offset = 0;
+    sfa.set_user_sgpr(8);
+    sfa.set_table_byte_offset(0);
     st_a.bindings = {sfa};
     sfa.storage_format = 24;
     st_b.bindings = {sfa};
@@ -1598,7 +1601,7 @@ void test_g83_heap_strides_and_arrays() {
 
     // Multi-stage disagreement on stride fails cleanly.
     StageReflection bad_ps = idx.at(0xe21);
-    bad_ps.bindings[0].heap_stride = 48;
+    bad_ps.bindings[0].set_heap_stride(48);
     report.clear();
     CHECK(!join_pipeline_layout(rs, false,
                                 {{GpuShaderStageBits::Vertex, &idx.at(0xe20)}, {GpuShaderStageBits::Fragment, &bad_ps}},
@@ -1627,7 +1630,7 @@ void test_g83_heap_strides_and_arrays() {
     pb.binding = 0;
     pb.kind = ReflectedBindingKind::Texture;
     pb.source = ReflectedSource::LaneIndexedResourceHeap;
-    pb.lane_max_count = kMaxLaneIndexedWindow + 1;
+    pb.set_lane_max_count(kMaxLaneIndexedWindow + 1);
     prog.bindings = {pb};
     report.clear();
     CHECK(!join_pipeline_layout(rs, false, {{GpuShaderStageBits::Fragment, &prog}}, &layout, &report, nullptr,
@@ -1635,9 +1638,9 @@ void test_g83_heap_strides_and_arrays() {
     CHECK(report.find("max_count") != std::string::npos);
 
     pb.source = ReflectedSource::CbvIndexedResourceHeap;
-    pb.user_sgpr = 11;
-    pb.cbv = ReflectedCbv::RootDescriptor;
-    pb.heap_shift = 32;
+    pb.set_user_sgpr(11);
+    pb.set_cbv(ReflectedCbv::RootDescriptor);
+    pb.set_heap_shift(32);
     prog.bindings = {pb};
     report.clear();
     CHECK(!join_pipeline_layout(rs, false, {{GpuShaderStageBits::Fragment, &prog}}, &layout, &report));
@@ -1930,28 +1933,28 @@ void test_per_stage_user_data_base_and_shifted_fallback() {
     v0.binding = 0;
     v0.kind = ReflectedBindingKind::ReadOnlyStorage;
     v0.source = ReflectedSource::Table;
-    v0.user_sgpr = 16;
-    v0.table_byte_offset = 0;
+    v0.set_user_sgpr(16);
+    v0.set_table_byte_offset(0);
     ReflectedBinding v2;
     v2.group = 0;
     v2.binding = 2;
     v2.kind = ReflectedBindingKind::Texture;
     v2.source = ReflectedSource::Table;
-    v2.user_sgpr = 19;
-    v2.table_byte_offset = 1312;  // slot 41, past declared ranges -> outside_rs on param 2
+    v2.set_user_sgpr(19);
+    v2.set_table_byte_offset(1312);  // slot 41, past declared ranges -> outside_rs on param 2
     vs_ngg.bindings = {v0, v2};
 
     // PS at default base s8: shares @group(0) @binding(0) via s8 + 0, plus root constants at s9.
     StageReflection ps;
     ps.stage = ReflectedStage::Fragment;
     ReflectedBinding p0 = v0;
-    p0.user_sgpr = 8;
+    p0.set_user_sgpr(8);
     ReflectedBinding p1;
     p1.group = 0;
     p1.binding = 1;
     p1.kind = ReflectedBindingKind::Uniform;
     p1.source = ReflectedSource::RootConstants;
-    p1.user_sgpr = 9;
+    p1.set_user_sgpr(9);
     ps.bindings = {p0, p1};
 
     // 1. Auto GFX10.3 shifted-base fallback: VS resolves at s16 while PS stays at s8.
@@ -1986,12 +1989,12 @@ void test_per_stage_user_data_base_and_shifted_fallback() {
     StageReflection vs_s12;
     vs_s12.stage = ReflectedStage::Vertex;
     ReflectedBinding s12_t = v0;
-    s12_t.user_sgpr = 12;
+    s12_t.set_user_sgpr(12);
     ReflectedBinding s12_c = p1;
-    s12_c.user_sgpr = 13;
+    s12_c.set_user_sgpr(13);
     ReflectedBinding s12_t2 = v2;
-    s12_t2.user_sgpr = 15;
-    s12_t2.table_byte_offset = 0;  // SRV t5 space 0
+    s12_t2.set_user_sgpr(15);
+    s12_t2.set_table_byte_offset(0);  // SRV t5 space 0
     vs_s12.bindings = {s12_t, s12_c, s12_t2};
     report.clear();
     JoinStats s12_stats;
@@ -2004,9 +2007,9 @@ void test_per_stage_user_data_base_and_shifted_fallback() {
 
     // 4. Derived shifted base (s14: table at s14, constants at s15, table at s17).
     StageReflection vs_s14 = vs_s12;
-    vs_s14.bindings[0].user_sgpr = 14;
-    vs_s14.bindings[1].user_sgpr = 15;
-    vs_s14.bindings[2].user_sgpr = 17;
+    vs_s14.bindings[0].set_user_sgpr(14);
+    vs_s14.bindings[1].set_user_sgpr(15);
+    vs_s14.bindings[2].set_user_sgpr(17);
     report.clear();
     JoinStats s14_stats;
     CHECK(join_pipeline_layout(rs, false,
@@ -2030,10 +2033,10 @@ void test_per_stage_user_data_base_and_shifted_fallback() {
     bad_kind.stage = ReflectedStage::Vertex;
     ReflectedBinding bk0 = v0;
     bk0.binding = 0;
-    bk0.user_sgpr = 16;
+    bk0.set_user_sgpr(16);
     ReflectedBinding bk1 = v0;
     bk1.binding = 1;
-    bk1.user_sgpr = 17;
+    bk1.set_user_sgpr(17);
     bad_kind.bindings = {bk0, bk1};
     report.clear();
     bad_stats = JoinStats{};
@@ -2044,7 +2047,7 @@ void test_per_stage_user_data_base_and_shifted_fallback() {
     StageReflection bad_hi;
     bad_hi.stage = ReflectedStage::Vertex;
     ReflectedBinding hi = v0;
-    hi.user_sgpr = 30;
+    hi.set_user_sgpr(30);
     bad_hi.bindings = {hi};
     report.clear();
     bad_stats = JoinStats{};
@@ -2230,11 +2233,11 @@ void test_sampler_table_16_byte_slots() {
     auto make_smp = [](uint32_t binding, uint32_t byte_off) {
         ReflectedBinding b;
         b.group = 0;
-        b.binding = binding;
+        b.binding = static_cast<uint16_t>(binding);
         b.kind = ReflectedBindingKind::Sampler;
         b.source = ReflectedSource::Table;
-        b.user_sgpr = 8;
-        b.table_byte_offset = byte_off;
+        b.set_user_sgpr(8);
+        b.set_table_byte_offset(byte_off);
         return b;
     };
     ps.bindings = {
@@ -2271,8 +2274,8 @@ void test_sampler_table_16_byte_slots() {
     bad_res.binding = 65;
     bad_res.kind = ReflectedBindingKind::Texture;
     bad_res.source = ReflectedSource::Table;
-    bad_res.user_sgpr = 9;
-    bad_res.table_byte_offset = 16;
+    bad_res.set_user_sgpr(9);
+    bad_res.set_table_byte_offset(16);
     bad.bindings = {bad_smp, bad_res};
     report.clear();
     CHECK(!join_pipeline_layout(rs, false, {{GpuShaderStageBits::Fragment, &bad}}, &layout, &report));
@@ -2320,14 +2323,14 @@ void test_wide_rs_covered_shifted_user_data_base() {
     vt.binding = 0;
     vt.kind = ReflectedBindingKind::ReadOnlyStorage;
     vt.source = ReflectedSource::Table;
-    vt.user_sgpr = 16;
-    vt.table_byte_offset = 0;
+    vt.set_user_sgpr(16);
+    vt.set_table_byte_offset(0);
     ReflectedBinding vc;
     vc.group = 0;
     vc.binding = 1;
     vc.kind = ReflectedBindingKind::Uniform;
     vc.source = ReflectedSource::RootConstants;
-    vc.user_sgpr = 17;
+    vc.set_user_sgpr(17);
     vs.bindings = {vt, vc};
 
     // PS at s8 uses disjoint @binding(64).
@@ -2335,7 +2338,7 @@ void test_wide_rs_covered_shifted_user_data_base() {
     ps.stage = ReflectedStage::Fragment;
     ReflectedBinding pt = vt;
     pt.binding = 64;
-    pt.user_sgpr = 8;
+    pt.set_user_sgpr(8);
     ps.bindings = {pt};
 
     bridge::PipelineLayoutDesc layout;
@@ -2416,7 +2419,7 @@ void test_cbv_indexed_root_constants_and_table_coercion() {
     // Out-of-bounds contained root constant (s10 + byte_offset 4 -> effective byte 8 >= 2 * 4) fails cleanly.
     StageReflection oob = idx.at(0xcb01);
     oob.bindings = {oob.bindings[0]};
-    oob.bindings[0].cb_byte_offset = 4;
+    oob.bindings[0].set_cb_byte_offset(4);
     report.clear();
     CHECK(!join_pipeline_layout(rs, false, {{GpuShaderStageBits::Fragment, &oob}}, &layout, &report));
     CHECK(report.find("covering byte 8") != std::string::npos);
@@ -2697,8 +2700,8 @@ void test_sm66_implicit_heap_sgprs() {
         s7_b.binding = 0;
         s7_b.kind = ReflectedBindingKind::Sampler;
         s7_b.source = ReflectedSource::Table;
-        s7_b.user_sgpr = 7;
-        s7_b.table_byte_offset = 0;
+        s7_b.set_user_sgpr(7);
+        s7_b.set_table_byte_offset(0);
         s7_stage.bindings = {s7_b};
         bridge::PipelineLayoutDesc untouched;
         report.clear();
@@ -2732,11 +2735,11 @@ void test_sm66_implicit_heap_sgprs() {
                          uint32_t off) {
             ReflectedBinding b;
             b.group = 0;
-            b.binding = binding;
+            b.binding = static_cast<uint16_t>(binding);
             b.kind = kind;
             b.source = src;
-            b.user_sgpr = sgpr;
-            b.table_byte_offset = off;
+            b.set_user_sgpr(sgpr);
+            b.set_table_byte_offset(off);
             return b;
         };
         // Explicit root CBV at s4, implicit resource heap at s10 (RootDescriptor -> slot 0, Table +64 -> slot 2),
@@ -2748,33 +2751,33 @@ void test_sm66_implicit_heap_sgprs() {
         cb_idx.binding = 7;
         cb_idx.kind = ReflectedBindingKind::Texture;
         cb_idx.source = ReflectedSource::CbvIndexedResourceHeap;
-        cb_idx.cbv = ReflectedCbv::Table;
-        cb_idx.user_sgpr = 10;
-        cb_idx.table_byte_offset = 96;  // CBV in ResourceDescriptorHeap[3]
-        cb_idx.cb_byte_offset = 8;
-        cb_idx.heap_shift = 5;
+        cb_idx.set_cbv(ReflectedCbv::Table);
+        cb_idx.set_user_sgpr(10);
+        cb_idx.set_table_byte_offset(96);  // CBV in ResourceDescriptorHeap[3]
+        cb_idx.set_cb_byte_offset(8);
+        cb_idx.set_heap_shift(5);
 
         ReflectedBinding lane_idx;
         lane_idx.group = 0;
         lane_idx.binding = 8;
         lane_idx.kind = ReflectedBindingKind::Sampler;
         lane_idx.source = ReflectedSource::LaneIndexedSamplerHeap;
-        lane_idx.lane_max_count = 4;
-        lane_idx.lane_has_window_base = true;
-        lane_idx.cbv = ReflectedCbv::RootDescriptor;
-        lane_idx.user_sgpr = 10;  // CBV in ResourceDescriptorHeap[0]
-        lane_idx.cb_byte_offset = 4;
-        lane_idx.heap_shift = 4;
+        lane_idx.set_lane_max_count(4);
+        lane_idx.set_lane_has_window_base(true);
+        lane_idx.set_cbv(ReflectedCbv::RootDescriptor);
+        lane_idx.set_user_sgpr(10);  // CBV in ResourceDescriptorHeap[0]
+        lane_idx.set_cb_byte_offset(4);
+        lane_idx.set_heap_shift(4);
 
         ReflectedBinding direct_res_heap;
         direct_res_heap.group = 0;
         direct_res_heap.binding = 9;
         direct_res_heap.kind = ReflectedBindingKind::Texture;
         direct_res_heap.source = ReflectedSource::ResourceHeap;
-        direct_res_heap.heap_base_sgpr = 10;
-        direct_res_heap.heap_stride = 32;
-        direct_res_heap.heap_index_sgpr = 8;
-        direct_res_heap.heap_shift = 5;
+        direct_res_heap.set_heap_base_sgpr(10);
+        direct_res_heap.set_heap_stride(32);
+        direct_res_heap.set_heap_index_sgpr(8);
+        direct_res_heap.set_heap_shift(5);
 
         cs.bindings = {
             mk_res(0, ReflectedBindingKind::Uniform, ReflectedSource::RootDescriptor, 4, 0),
@@ -2914,8 +2917,8 @@ void test_sm66_implicit_heap_sgprs() {
         b.binding = 0;
         b.kind = ReflectedBindingKind::Sampler;
         b.source = ReflectedSource::Table;
-        b.user_sgpr = 6;  // s4 + 2 + 0 (no s_res gap!)
-        b.table_byte_offset = 32;
+        b.set_user_sgpr(6);  // s4 + 2 + 0 (no s_res gap!)
+        b.set_table_byte_offset(32);
         cs.bindings = {b};
 
         bridge::PipelineLayoutDesc layout;
@@ -2949,14 +2952,14 @@ void test_sm66_implicit_heap_sgprs() {
         s6.binding = 0;
         s6.kind = ReflectedBindingKind::ReadOnlyStorage;
         s6.source = ReflectedSource::RootDescriptor;
-        s6.user_sgpr = 6;
+        s6.set_user_sgpr(6);
         ReflectedBinding s7;
         s7.group = 0;
         s7.binding = 1;
         s7.kind = ReflectedBindingKind::Sampler;
         s7.source = ReflectedSource::Table;
-        s7.user_sgpr = 7;
-        s7.table_byte_offset = 1024;
+        s7.set_user_sgpr(7);
+        s7.set_table_byte_offset(1024);
         unflagged.bindings = {s6, s7};
 
         bridge::PipelineLayoutDesc untouched;
@@ -2978,47 +2981,47 @@ void test_sm66_implicit_heap_sgprs() {
         smp_on_res.binding = 0;
         smp_on_res.kind = ReflectedBindingKind::Sampler;
         smp_on_res.source = ReflectedSource::Table;
-        smp_on_res.user_sgpr = 6;
+        smp_on_res.set_user_sgpr(6);
         ReflectedBinding res_on_smp = s7;
         res_on_smp.binding = 1;
         res_on_smp.kind = ReflectedBindingKind::Texture;
         res_on_smp.source = ReflectedSource::Table;
-        res_on_smp.user_sgpr = 7;
-        res_on_smp.table_byte_offset = 0;
+        res_on_smp.set_user_sgpr(7);
+        res_on_smp.set_table_byte_offset(0);
         ReflectedBinding misalign_res = s6;
         misalign_res.binding = 2;
         misalign_res.source = ReflectedSource::Table;
-        misalign_res.user_sgpr = 6;
-        misalign_res.table_byte_offset = 16;
+        misalign_res.set_user_sgpr(6);
+        misalign_res.set_table_byte_offset(16);
         ReflectedBinding misalign_smp = s7;
         misalign_smp.binding = 3;
         misalign_smp.source = ReflectedSource::Table;
-        misalign_smp.user_sgpr = 7;
-        misalign_smp.table_byte_offset = 8;
+        misalign_smp.set_user_sgpr(7);
+        misalign_smp.set_table_byte_offset(8);
         ReflectedBinding rc_on_res = s6;
         rc_on_res.binding = 4;
         rc_on_res.kind = ReflectedBindingKind::Uniform;
         rc_on_res.source = ReflectedSource::RootConstants;
-        rc_on_res.user_sgpr = 6;
+        rc_on_res.set_user_sgpr(6);
         ReflectedBinding cb_on_smp;
         cb_on_smp.group = 0;
         cb_on_smp.binding = 5;
         cb_on_smp.kind = ReflectedBindingKind::Texture;
         cb_on_smp.source = ReflectedSource::CbvIndexedResourceHeap;
-        cb_on_smp.cbv = ReflectedCbv::Table;
-        cb_on_smp.user_sgpr = 7;
-        cb_on_smp.table_byte_offset = 0;
-        cb_on_smp.cb_byte_offset = 0;
-        cb_on_smp.heap_shift = 5;
+        cb_on_smp.set_cbv(ReflectedCbv::Table);
+        cb_on_smp.set_user_sgpr(7);
+        cb_on_smp.set_table_byte_offset(0);
+        cb_on_smp.set_cb_byte_offset(0);
+        cb_on_smp.set_heap_shift(5);
         ReflectedBinding wrong_heap_base;
         wrong_heap_base.group = 0;
         wrong_heap_base.binding = 6;
         wrong_heap_base.kind = ReflectedBindingKind::Texture;
         wrong_heap_base.source = ReflectedSource::ResourceHeap;
-        wrong_heap_base.heap_base_sgpr = 7;  // s_smp, not s_res!
-        wrong_heap_base.heap_stride = 32;
-        wrong_heap_base.heap_index_sgpr = 4;
-        wrong_heap_base.heap_shift = 5;
+        wrong_heap_base.set_heap_base_sgpr(7);  // s_smp, not s_res!
+        wrong_heap_base.set_heap_stride(32);
+        wrong_heap_base.set_heap_index_sgpr(4);
+        wrong_heap_base.set_heap_shift(5);
         bad_kinds.bindings = {smp_on_res, res_on_smp, misalign_res, misalign_smp, rc_on_res, cb_on_smp,
                               wrong_heap_base};
 
@@ -3059,27 +3062,27 @@ void test_sm66_implicit_heap_sgprs() {
         vs_cbv.binding = 0;
         vs_cbv.kind = ReflectedBindingKind::Uniform;
         vs_cbv.source = ReflectedSource::RootDescriptor;
-        vs_cbv.user_sgpr = 16;  // forces shifted base s16
+        vs_cbv.set_user_sgpr(16);  // forces shifted base s16
         ReflectedBinding vs_shared;
         vs_shared.group = 0;
         vs_shared.binding = 1;
         vs_shared.kind = ReflectedBindingKind::ReadOnlyStorage;
         vs_shared.source = ReflectedSource::Table;
-        vs_shared.user_sgpr = 20;  // s_res at base 16
-        vs_shared.table_byte_offset = 64;  // slot 2
+        vs_shared.set_user_sgpr(20);  // s_res at base 16
+        vs_shared.set_table_byte_offset(64);  // slot 2
         vs.bindings = {vs_cbv, vs_shared};
 
         StageReflection ps;
         ps.stage = ReflectedStage::Fragment;
         ReflectedBinding ps_shared = vs_shared;
-        ps_shared.user_sgpr = 12;  // s_res at base 8 -> same slot 2, must merge cleanly!
+        ps_shared.set_user_sgpr(12);  // s_res at base 8 -> same slot 2, must merge cleanly!
         ReflectedBinding ps_smp;
         ps_smp.group = 0;
         ps_smp.binding = 2;
         ps_smp.kind = ReflectedBindingKind::Sampler;
         ps_smp.source = ReflectedSource::Table;
-        ps_smp.user_sgpr = 13;  // s_smp at base 8
-        ps_smp.table_byte_offset = 48;  // slot 3
+        ps_smp.set_user_sgpr(13);  // s_smp at base 8
+        ps_smp.set_table_byte_offset(48);  // slot 3
         ps.bindings = {ps_shared, ps_smp};
 
         bridge::PipelineLayoutDesc layout;
@@ -3103,7 +3106,7 @@ void test_sm66_implicit_heap_sgprs() {
         mesh.stage = ReflectedStage::Compute;
         ReflectedBinding m_res = vs_shared;
         ReflectedBinding m_smp = ps_smp;
-        m_smp.user_sgpr = 21;
+        m_smp.set_user_sgpr(21);
         mesh.bindings = {m_res, m_smp};
         report.clear();
         JoinStats mesh_stats;
@@ -3121,7 +3124,7 @@ void test_sm66_implicit_heap_sgprs() {
         m_raw.binding = 12;
         m_raw.kind = ReflectedBindingKind::Uniform;
         m_raw.source = ReflectedSource::RootDescriptor;
-        m_raw.user_sgpr = 21;
+        m_raw.set_user_sgpr(21);
         m_raw.min_binding_size = 1088;
         mesh.bindings = {m_res, m_smp, m_raw};
         report.clear();
@@ -3153,11 +3156,11 @@ void test_sm66_implicit_heap_sgprs() {
         StageReflection empty_cs;
         empty_cs.stage = ReflectedStage::Compute;
         ReflectedBinding ecs_r = vs_shared;
-        ecs_r.user_sgpr = 4;
-        ecs_r.table_byte_offset = 0;
+        ecs_r.set_user_sgpr(4);
+        ecs_r.set_table_byte_offset(0);
         ReflectedBinding ecs_s = ps_smp;
-        ecs_s.user_sgpr = 5;
-        ecs_s.table_byte_offset = 16;
+        ecs_s.set_user_sgpr(5);
+        ecs_s.set_table_byte_offset(16);
         empty_cs.bindings = {ecs_r, ecs_s};
         report.clear();
         JoinStats empty_stats;
@@ -3168,9 +3171,9 @@ void test_sm66_implicit_heap_sgprs() {
         StageReflection empty_vs;
         empty_vs.stage = ReflectedStage::Vertex;
         ReflectedBinding evs_r = ecs_r;
-        evs_r.user_sgpr = 16;
+        evs_r.set_user_sgpr(16);
         ReflectedBinding evs_s = ecs_s;
-        evs_s.user_sgpr = 17;
+        evs_s.set_user_sgpr(17);
         empty_vs.bindings = {evs_r, evs_s};
         report.clear();
         JoinStats empty_vs_stats;
@@ -3330,18 +3333,18 @@ void test_large_sidecar_streaming_and_edge_cases() {
         const StageReflection& s0 = idx.at(0x100000000ull);
         CHECK(s0.stage == ReflectedStage::Vertex && s0.vertex_inputs.size() == 2 && s0.vs_outputs.size() == 2 &&
               s0.bindings.size() == 2 && s0.bindings[1].root_table_offset_given &&
-              s0.bindings[1].table_byte_offset == 64);
+              s0.bindings[1].table_byte_offset() == 64);
         const StageReflection& s1 = idx.at(0x100000001ull);
         CHECK(s1.stage == ReflectedStage::Fragment && s1.ps_inputs.size() == 2 && s1.bindings.size() == 3 &&
               s1.bindings[1].source == ReflectedSource::InlineSampler &&
-              s1.bindings[1].sampler_words[0] == 146u &&
+              s1.bindings[1].sampler_words()[0] == 146u &&
               s1.bindings[2].source == ReflectedSource::Unresolved);
         const StageReflection& s2 = idx.at(0x100000002ull);
         CHECK(s2.stage == ReflectedStage::Compute && s2.rt_arena_mask == 0x3fu && s2.address_sources.size() == 1 &&
               s2.address_sources[0].bvh_root && s2.address_sources[0].extent == 4096 &&
               s2.bindings.size() == 3 && s2.bindings[1].source == ReflectedSource::CbvIndexedResourceHeap &&
               s2.bindings[2].source == ReflectedSource::LaneIndexedResourceHeap &&
-              s2.bindings[2].lane_has_window_base && s2.bindings[2].lane_max_count == 16);
+              s2.bindings[2].lane_has_window_base() && s2.bindings[2].lane_max_count() == 16);
         const StageReflection& s3 = idx.at(0x100000003ull);
         CHECK(s3.stage == ReflectedStage::Compute && s3.has_mesh_output && s3.mesh_output.max_vertices == 64 &&
               s3.mesh_output.max_primitives == 128 && s3.mesh_output.vertex_words == 12 &&
@@ -3392,7 +3395,7 @@ void test_large_sidecar_streaming_and_edge_cases() {
         error.clear();
         CHECK(parse_stage_reflection_json(reordered_ok, &re_idx, &error));
         CHECK(re_idx.size() == 2);
-        CHECK(re_idx.at(0xbeefull).bindings[0].table_byte_offset == 100u);
+        CHECK(re_idx.at(0xbeefull).bindings[0].table_byte_offset() == 100u);
         CHECK(re_idx.at(0xcafeull).bindings[0].source == ReflectedSource::Unresolved);
         CHECK(re_idx.at(0xcafeull).bindings[0].unresolved_reason_kind == UnresolvedReasonKind::Other);
         CHECK(re_idx.at(0xcafeull).bindings[0].unresolved_reason() == "esc\"quote");
@@ -3615,12 +3618,12 @@ void test_unresolved_reason_preservation_and_tracking() {
             CHECK(b.unresolved_reason_kind == canonical[i].kind);
             CHECK(b.unresolved_reason() == canonical[i].tag);
             CHECK(std::string_view(unresolved_reason_kind_name(b.unresolved_reason_kind)) == canonical[i].tag);
-            CHECK(b.unresolved_reason_id == static_cast<uint16_t>(canonical[i].kind));
+            CHECK(b.unresolved_reason_id() == static_cast<uint16_t>(canonical[i].kind));
         }
         // Legacy boolean true
         CHECK(ps.bindings[11].source == ReflectedSource::Unresolved);
         CHECK(ps.bindings[11].unresolved_reason_kind == UnresolvedReasonKind::Unspecified);
-        CHECK(ps.bindings[11].unresolved_reason_id == 0);
+        CHECK(ps.bindings[11].unresolved_reason_id() == 0);
         CHECK(ps.bindings[11].unresolved_reason().empty());
         // Custom & escaped tags
         CHECK(ps.bindings[12].unresolved_reason_kind == UnresolvedReasonKind::Other);
@@ -3629,7 +3632,7 @@ void test_unresolved_reason_preservation_and_tracking() {
         CHECK(ps.bindings[13].unresolved_reason() == "esc\"q\\b/s\ttab");
         // Deduplicated custom tag ID
         CHECK(ps.bindings[14].unresolved_reason_kind == UnresolvedReasonKind::Other);
-        CHECK(ps.bindings[14].unresolved_reason_id == ps.bindings[12].unresolved_reason_id);
+        CHECK(ps.bindings[14].unresolved_reason_id() == ps.bindings[12].unresolved_reason_id());
         // Clamped overlong custom tag
         CHECK(ps.bindings[15].unresolved_reason_kind == UnresolvedReasonKind::Other);
         CHECK(ps.bindings[15].unresolved_reason().size() == kMaxUnresolvedReasonBytes);
@@ -3693,8 +3696,8 @@ void test_unresolved_reason_preservation_and_tracking() {
         v2.binding = p2.binding = 2;
         v2.kind = p2.kind = ReflectedBindingKind::Uniform;
         v2.source = ReflectedSource::Table;
-        v2.user_sgpr = 8;
-        v2.table_byte_offset = 32;
+        v2.set_user_sgpr(8);
+        v2.set_table_byte_offset(32);
         p2.source = ReflectedSource::Unresolved;
         p2.set_unresolved_reason("cfg_join_conflict");
 
@@ -3828,26 +3831,26 @@ void test_cbv_root_index_offset() {
     const StageReflection& cs = index.at(0xb601);
     CHECK(cs.bindings.size() == 6);
     CHECK(cs.bindings[0].source == ReflectedSource::CbvIndexedResourceHeap &&
-          cs.bindings[0].cbv == ReflectedCbv::Table && cs.bindings[0].table_byte_offset == 672 &&
-          cs.bindings[0].cb_byte_offset == 48 && cs.bindings[0].cb_index_user_sgpr == 8 &&
-          cs.bindings[0].cb_index_stride == 336);
+          cs.bindings[0].cbv() == ReflectedCbv::Table && cs.bindings[0].table_byte_offset() == 672 &&
+          cs.bindings[0].cb_byte_offset() == 48 && cs.bindings[0].cb_index_user_sgpr() == 8 &&
+          cs.bindings[0].cb_index_stride() == 336);
     CHECK(cs.bindings[1].source == ReflectedSource::CbvIndexedResourceHeap &&
-          cs.bindings[1].cbv == ReflectedCbv::RootDescriptor && cs.bindings[1].cb_byte_offset == 16 &&
-          cs.bindings[1].cb_bit_offset == 8 && cs.bindings[1].cb_mask == 65535u &&
-          cs.bindings[1].cb_index_user_sgpr == 9 && cs.bindings[1].cb_index_stride == 336);
+          cs.bindings[1].cbv() == ReflectedCbv::RootDescriptor && cs.bindings[1].cb_byte_offset() == 16 &&
+          cs.bindings[1].cb_bit_offset() == 8 && cs.bindings[1].cb_mask() == 65535u &&
+          cs.bindings[1].cb_index_user_sgpr() == 9 && cs.bindings[1].cb_index_stride() == 336);
     CHECK(cs.bindings[2].source == ReflectedSource::CbvIndexedSamplerHeap &&
-          cs.bindings[2].cbv == ReflectedCbv::RootConstants && cs.bindings[2].cb_byte_offset == 0 &&
-          cs.bindings[2].cb_index_user_sgpr == 10 && cs.bindings[2].cb_index_stride == 8);
+          cs.bindings[2].cbv() == ReflectedCbv::RootConstants && cs.bindings[2].cb_byte_offset() == 0 &&
+          cs.bindings[2].cb_index_user_sgpr() == 10 && cs.bindings[2].cb_index_stride() == 8);
     CHECK(cs.bindings[3].source == ReflectedSource::LaneIndexedResourceHeap &&
-          cs.bindings[3].lane_has_window_base && cs.bindings[3].lane_max_count == 4 &&
-          cs.bindings[3].cb_byte_offset == 52 && cs.bindings[3].cb_index_user_sgpr == 8 &&
-          cs.bindings[3].cb_index_stride == 336);
+          cs.bindings[3].lane_has_window_base() && cs.bindings[3].lane_max_count() == 4 &&
+          cs.bindings[3].cb_byte_offset() == 52 && cs.bindings[3].cb_index_user_sgpr() == 8 &&
+          cs.bindings[3].cb_index_stride() == 336);
     CHECK(cs.bindings[4].source == ReflectedSource::LaneIndexedSamplerHeap &&
-          cs.bindings[4].lane_has_window_base && cs.bindings[4].lane_max_count == 2 &&
-          cs.bindings[4].cb_byte_offset == 20 && cs.bindings[4].cb_index_user_sgpr == 9 &&
-          cs.bindings[4].cb_index_stride == 16);
+          cs.bindings[4].lane_has_window_base() && cs.bindings[4].lane_max_count() == 2 &&
+          cs.bindings[4].cb_byte_offset() == 20 && cs.bindings[4].cb_index_user_sgpr() == 9 &&
+          cs.bindings[4].cb_index_stride() == 16);
     // Omitted index_offset preserves zero defaults.
-    CHECK(cs.bindings[5].cb_index_user_sgpr == 0 && cs.bindings[5].cb_index_stride == 0);
+    CHECK(cs.bindings[5].cb_index_user_sgpr() == 0 && cs.bindings[5].cb_index_stride() == 0);
 
     // 2. Reject invalid index_offset on both cbv_indexed_*_heap and lane_indexed_*_heap.window_base.
     const char* bad_cbv_sources[] = {
@@ -3944,7 +3947,7 @@ void test_cbv_root_index_offset() {
         StageReflection imp;
         imp.stage = ReflectedStage::Compute;
         ReflectedBinding rb = cs.bindings[0];
-        rb.user_sgpr = 15;  // implicit s_res
+        rb.set_user_sgpr(15);  // implicit s_res
         imp.bindings.push_back(rb);
         bridge::PipelineLayoutDesc imp_layout;
         std::string imp_report;
@@ -3964,7 +3967,7 @@ void test_cbv_root_index_offset() {
         StageReflection bad_sgpr;
         bad_sgpr.stage = ReflectedStage::Compute;
         ReflectedBinding rb = cs.bindings[0];
-        rb.cb_index_user_sgpr = 5;  // root CBV, not root constants
+        rb.set_cb_index_user_sgpr(5);  // root CBV, not root constants
         bad_sgpr.bindings.push_back(rb);
         bridge::PipelineLayoutDesc unused;
         std::string bad_report;
@@ -3980,14 +3983,14 @@ void test_cbv_root_index_offset() {
         StageReflection vs;
         vs.stage = ReflectedStage::Vertex;
         ReflectedBinding vb = cs.bindings[0];
-        vb.user_sgpr = 8;
-        vb.cb_index_user_sgpr = 12;  // p2 dword 1
+        vb.set_user_sgpr(8);
+        vb.set_cb_index_user_sgpr(12);  // p2 dword 1
         vs.bindings.push_back(vb);
 
         StageReflection ps_diff;
         ps_diff.stage = ReflectedStage::Fragment;
         ReflectedBinding pb = vb;
-        pb.cb_index_stride = 352;  // different stride
+        pb.set_cb_index_stride(352);  // different stride
         ps_diff.bindings.push_back(pb);
 
         bridge::PipelineLayoutDesc unused;
@@ -3999,7 +4002,7 @@ void test_cbv_root_index_offset() {
         CHECK(diff_report.find("[48 + s12 * 352]") != std::string::npos);
 
         StageReflection ps_same = ps_diff;
-        ps_same.bindings[0].cb_index_stride = 336;
+        ps_same.bindings[0].set_cb_index_stride(336);
         bridge::PipelineLayoutDesc merged;
         std::string merged_report;
         CHECK(join_pipeline_layout(
@@ -4173,6 +4176,310 @@ void test_cbv_root_index_offset() {
     CHECK(huge.bind_group->entries[0].kind == d3d::BindResourceKind::Null);
 }
 
+// #2419, #663: Compact StageReflectionIndex, CompactVector, deduplicated extended-source pools,
+// exact all-source equivalence, copy-on-write mutation, thread-safe concurrency, and RAM budget.
+void test_compact_stage_reflection_memory_and_concurrency() {
+    // 1. Verify compact struct sizes and zero-bucket flat index layout.
+    CHECK(sizeof(ReflectedBinding) == 20);
+    CHECK(sizeof(ReflectedVertexInput) == 12);
+    CHECK(sizeof(ReflectedStageParam) == 6);
+    CHECK(sizeof(StageReflection) <= 64);
+
+    // 2. CompactVector edge cases: empty zero-alloc, exact-fit, self-aliasing push_back, erase, copy/move.
+    {
+        CompactVector<ReflectedBinding> cv;
+        CHECK(cv.empty() && cv.size() == 0 && cv.capacity() == 0 && cv.heap_bytes() == 0);
+        ReflectedBinding b0{};
+        b0.binding = 7;
+        b0.set_user_sgpr(8);
+        b0.set_table_byte_offset(64);
+        cv.push_back(b0);
+        for (int i = 0; i < 12; ++i) {
+            cv.push_back(cv[0]);  // self-aliasing across reallocations
+        }
+        CHECK(cv.size() == 13 && cv.capacity() >= 13);
+        for (size_t i = 0; i < cv.size(); ++i) {
+            CHECK(cv[i].binding == 7 && cv[i].user_sgpr() == 8 && cv[i].table_byte_offset() == 64);
+        }
+        cv.erase(cv.begin() + 1, cv.begin() + 6);
+        CHECK(cv.size() == 8);
+        cv.shrink_to_fit();
+        CHECK(cv.capacity() == 8);
+        CompactVector<ReflectedBinding> copy(cv);
+        CHECK(copy.size() == 8 && copy.capacity() == 8 && copy[0].binding == 7);
+        CompactVector<ReflectedBinding> moved(std::move(copy));
+        CHECK(moved.size() == 8 && copy.empty() && copy.capacity() == 0);
+        moved.clear();
+        moved.shrink_to_fit();
+        CHECK(moved.empty() && moved.capacity() == 0 && moved.heap_bytes() == 0);
+    }
+
+    // 3. All 12 ReflectedSource kinds round-trip losslessly + out-of-order setter promotion + COW isolation.
+    {
+        // Out-of-order setter promotion (setting user_sgpr > 65535 and extended fields before source).
+        ReflectedBinding wide{};
+        wide.set_user_sgpr(70000u);
+        wide.set_table_byte_offset(1024u);
+        CHECK(wide.user_sgpr() == 70000u && wide.table_byte_offset() == 1024u);
+
+        ReflectedBinding rev_unres{};
+        rev_unres.set_unresolved_reason("dynamic_offset_unbounded");
+        rev_unres.source = ReflectedSource::Unresolved;
+        CHECK(rev_unres.unresolved_reason_kind == UnresolvedReasonKind::DynamicOffsetUnbounded);
+        CHECK(rev_unres.unresolved_reason() == "dynamic_offset_unbounded");
+
+        ReflectedBinding rev_ss{};
+        rev_ss.set_static_sampler(42u);
+        rev_ss.source = ReflectedSource::StaticSampler;
+        CHECK(rev_ss.static_sampler() == 42u);
+
+        // Copy-on-write isolation for InlineSampler and Extended sources.
+        const uint32_t words[4] = {0x92u, 0x00F00000u, 0x08500000u, 0u};
+        ReflectedBinding smp_a{};
+        smp_a.source = ReflectedSource::InlineSampler;
+        smp_a.set_sampler_words(words);
+        ReflectedBinding smp_b = smp_a;
+        smp_b.set_sampler_word(3, 0x1000u);
+        CHECK(smp_a.sampler_words()[3] == 0u && smp_b.sampler_words()[3] == 0x1000u);
+
+        ReflectedBinding cb_a{};
+        cb_a.source = ReflectedSource::CbvIndexedResourceHeap;
+        cb_a.set_user_sgpr(8);
+        cb_a.set_cbv(ReflectedCbv::Table);
+        cb_a.set_table_byte_offset(32);
+        cb_a.set_cb_byte_offset(48);
+        cb_a.set_cb_bit_offset(8);
+        cb_a.set_cb_mask(0xffffu);
+        cb_a.set_cb_index_user_sgpr(12);
+        cb_a.set_cb_index_stride(336);
+        cb_a.set_heap_shift(5);
+        cb_a.set_heap_stride(32);
+        ReflectedBinding cb_b = cb_a;
+        cb_b.set_cb_index_stride(352);
+        CHECK(cb_a.cb_index_stride() == 336 && cb_b.cb_index_stride() == 352);
+        CHECK(cb_b.user_sgpr() == 8 && cb_b.table_byte_offset() == 32 && cb_b.cb_mask() == 0xffffu);
+    }
+
+    // 4. StageReflectionIndex container semantics: unsorted keys, last-key-wins dedup, emplace, erase, at() throw.
+    {
+        StageReflectionIndex idx;
+        CHECK(idx.empty() && idx.size() == 0 && idx.bucket_count() == 0);
+        std::string err;
+        const char* dup_doc = R"({
+            "schema": "playgta6-stage-reflection", "version": 3,
+            "stages": {
+                "0x30": {"stage": "compute", "bindings": [
+                    {"group": 0, "binding": 0, "kind": "uniform", "source": {"user_sgpr": 4, "table_byte_offset": 0}}
+                ]},
+                "0x10": {"stage": "vertex", "bindings": [
+                    {"group": 0, "binding": 0, "kind": "uniform", "source": {"user_sgpr": 8, "root_constants": true}}
+                ]},
+                "0x20": {"stage": "fragment", "bindings": [
+                    {"group": 0, "binding": 1, "kind": "texture", "source": {"unresolved": "dynamic_offset_unbounded"}}
+                ]},
+                "0x10": {"stage": "compute", "bindings": [
+                    {"group": 0, "binding": 2, "kind": "uniform", "source": {"user_sgpr": 6, "root_descriptor": true}}
+                ]}
+            }
+        })";
+        CHECK(parse_stage_reflection_json(dup_doc, &idx, &err));
+        CHECK(idx.size() == 3 && idx.capacity() == 3 && idx.bucket_count() == 0);
+        // Last key wins for 0x10.
+        CHECK(idx.at(0x10).stage == ReflectedStage::Compute && idx.at(0x10).bindings[0].binding == 2 &&
+              idx.at(0x10).bindings[0].user_sgpr() == 6);
+        CHECK(idx.contains(0x20) && idx.count(0x30) == 1 && !idx.contains(0x99));
+        // emplace does not overwrite existing key.
+        StageReflection dummy{};
+        dummy.stage = ReflectedStage::Vertex;
+        auto [it_dup, inserted_dup] = idx.emplace(0x10, dummy);
+        CHECK(!inserted_dup && it_dup->second.stage == ReflectedStage::Compute);
+        auto [it_new, inserted_new] = idx.emplace(0x15, dummy);
+        CHECK(inserted_new && it_new->first == 0x15 && idx.size() == 4);
+        CHECK(idx.erase(0x15) == 1 && idx.erase(0x15) == 0 && idx.size() == 3);
+        bool threw = false;
+        try {
+            (void)idx.at(0xdeadbeefull);
+        } catch (const std::out_of_range&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
+    // 5. Realistic Iter-11 scale benchmark (5,000 stages, ~13 bindings/stage across all source kinds)
+    //    + exact-fit verification + projected 49,148-stage memory budget check (<= 20 MiB target).
+    constexpr size_t kBenchStages = 5000;
+    const StageReflectionPoolStats pool_before = stage_reflection_pool_stats();
+    std::string doc;
+    doc.reserve(kBenchStages * 1700);
+    doc += R"({"schema":"playgta6-stage-reflection","version":3,"stages":{)";
+    for (size_t i = 0; i < kBenchStages; ++i) {
+        if (i != 0) doc += ',';
+        // Pseudo-scrambled non-monotonic 64-bit hex keys to exercise sorting + binary search.
+        const uint64_t key = (static_cast<uint64_t>(i + 1u) * 0x9e3779b97f4a7c15ull) | 1ull;
+        char kbuf[32];
+        std::snprintf(kbuf, sizeof(kbuf), "\"0x%llx\":", static_cast<unsigned long long>(key));
+        doc += kbuf;
+        const size_t mod = i % 3u;
+        if (mod == 0) {
+            doc += R"({"stage":"vertex","vertex_inputs":[)"
+                   R"({"location":0,"vb_slot":0,"byte_offset":0,"components":3,"component_type":"f32"},)"
+                   R"({"location":1,"vb_slot":0,"byte_offset":12,"components":2,"component_type":"f32"},)"
+                   R"({"location":2,"vb_slot":1,"byte_offset":0,"components":4,"component_type":"u32","fetch_format":"unorm8x4"}],)"
+                   R"("vs_outputs":[{"semantic_reg":0,"location":0},{"semantic_reg":1,"location":1}],)";
+        } else if (mod == 1) {
+            doc += R"({"stage":"fragment","ps_inputs":[{"semantic_reg":0,"location":0,"mask":15}],)";
+        } else {
+            doc += R"({"stage":"compute",)";
+        }
+        const uint32_t base = (mod == 2) ? 4u : 8u;
+        const uint32_t bshift = (mod == 1) ? 128u : 0u;
+        char bbuf[2048];
+        std::snprintf(
+            bbuf, sizeof(bbuf),
+            "\"bindings\":["
+            "{\"group\":0,\"binding\":%u,\"kind\":\"uniform\",\"min_binding_size_bytes\":256,\"source\":{\"user_sgpr\":%u,\"table_byte_offset\":0}},"
+            "{\"group\":0,\"binding\":%u,\"kind\":\"uniform\",\"min_binding_size_bytes\":64,\"source\":{\"user_sgpr\":%u,\"root_constants\":true}},"
+            "{\"group\":0,\"binding\":%u,\"kind\":\"read_only_storage\",\"min_binding_size_bytes\":16,\"source\":{\"user_sgpr\":%u,\"root_descriptor\":true,\"table_byte_offset\":32}},"
+            "{\"group\":0,\"binding\":%u,\"kind\":\"texture\",\"view_dimension\":\"2d\",\"source\":{\"user_sgpr\":%u,\"table_byte_offset\":64}},"
+            "{\"group\":0,\"binding\":%u,\"kind\":\"texture\",\"view_dimension\":\"2d\",\"source\":{\"user_sgpr\":%u,\"table_byte_offset\":96}},"
+            "{\"group\":0,\"binding\":%u,\"kind\":\"texture\",\"view_dimension\":\"cube\",\"source\":{\"user_sgpr\":%u,\"table_byte_offset\":128}},"
+            "{\"group\":0,\"binding\":%u,\"kind\":\"sampler\",\"source\":{\"static_sampler\":0}},"
+            "{\"group\":0,\"binding\":%u,\"kind\":\"sampler\",\"source\":{\"inline_sampler\":{\"sdwords\":[146,15728640,139460608,0]}}},"
+            "{\"group\":0,\"binding\":%u,\"kind\":\"texture\",\"view_dimension\":\"2d\",\"source\":{\"resource_heap\":{\"base_user_sgpr\":15,\"stride\":32,\"index\":{\"user_sgpr\":%u,\"shift\":5}}}},"
+            "{\"group\":0,\"binding\":%u,\"kind\":\"texture\",\"view_dimension\":\"2d\",\"source\":{\"cbv_indexed_resource_heap\":{\"cbv\":{\"user_sgpr\":%u,\"table_byte_offset\":32},\"byte_offset\":%u,\"shift\":5,\"stride\":32,\"index_offset\":{\"user_sgpr\":%u,\"stride\":336}}}},"
+            "{\"group\":0,\"binding\":%u,\"kind\":\"texture\",\"view_dimension\":\"2d\",\"source\":{\"lane_indexed_resource_heap\":{\"max_count\":16,\"shift\":5,\"stride\":32,\"window_base\":{\"cbv\":{\"user_sgpr\":%u,\"root_descriptor\":true},\"byte_offset\":16}}}},"
+            "{\"group\":0,\"binding\":%u,\"kind\":\"texture\",\"view_dimension\":\"2d\",\"source\":{\"unresolved\":\"dynamic_offset_unbounded\"}},"
+            "{\"group\":0,\"binding\":%u,\"kind\":\"uniform\",\"source\":{\"unresolved\":\"shader_call_clobber\"}}"
+            "]}",
+            bshift + 0u, base,
+            bshift + 1u, base + 1u,
+            bshift + 2u, base + 2u,
+            bshift + 3u, base,
+            bshift + 4u, base,
+            bshift + 5u, base,
+            bshift + 6u,
+            bshift + 7u,
+            bshift + 8u, base + 1u,
+            bshift + 9u, base, static_cast<unsigned>((i % 16u) * 4u), base + 1u,
+            bshift + 10u, base + 2u,
+            bshift + 11u,
+            bshift + 12u);
+        doc += bbuf;
+    }
+    doc += "}}";
+
+    StageReflectionIndex bench_idx;
+    std::string err;
+    CHECK(parse_stage_reflection_json(doc, &bench_idx, &err));
+    CHECK(bench_idx.size() == kBenchStages);
+    CHECK(bench_idx.capacity() == kBenchStages);
+    CHECK(bench_idx.bucket_count() == 0);
+
+    // Verify exact-fit capacities and compute boot_main.cpp's exact reflection_bytes formula.
+    uint64_t boot_formula_bytes = uint64_t{bench_idx.bucket_count()} * 8u;
+    size_t total_bindings = 0;
+    size_t total_vinputs = 0;
+    for (const auto& kv : bench_idx) {
+        const StageReflection& s = kv.second;
+        CHECK(s.bindings.capacity() == s.bindings.size());
+        CHECK(s.vertex_inputs.capacity() == s.vertex_inputs.size());
+        CHECK(s.vs_outputs.capacity() == s.vs_outputs.size());
+        CHECK(s.ps_inputs.capacity() == s.ps_inputs.size());
+        CHECK(s.address_sources.capacity() == s.address_sources.size());
+        total_bindings += s.bindings.size();
+        total_vinputs += s.vertex_inputs.size();
+        boot_formula_bytes += 24u + sizeof(StageReflection) +
+                              s.vertex_inputs.capacity() * sizeof(ReflectedVertexInput) +
+                              s.bindings.capacity() * sizeof(ReflectedBinding) +
+                              s.address_sources.capacity() * sizeof(s.address_sources[0]);
+    }
+    const size_t heap_bytes = bench_idx.memory_usage_bytes();
+    const StageReflectionPoolStats pool_after = stage_reflection_pool_stats();
+    const size_t bytes_per_stage = heap_bytes / kBenchStages;
+    const double proj_49k_actual_mib =
+        (static_cast<double>(heap_bytes) * (49148.0 / static_cast<double>(kBenchStages)) +
+         static_cast<double>(pool_after.inline_sampler_bytes + pool_after.extended_source_bytes)) /
+        (1024.0 * 1024.0);
+    const double proj_49k_formula_mib =
+        (static_cast<double>(boot_formula_bytes) * (49148.0 / static_cast<double>(kBenchStages))) / (1024.0 * 1024.0);
+    std::printf(
+        "  [compact stage reflection] %zu stages (%zu bindings, %zu vinputs): "
+        "heap=%zu B (%zu B/stage), boot_formula=%llu B, pools=(%u inline_smp / %u ext, %zu B), "
+        "projected@49148: actual=%.2f MiB, boot_formula=%.2f MiB\n",
+        kBenchStages, total_bindings, total_vinputs, heap_bytes, bytes_per_stage,
+        static_cast<unsigned long long>(boot_formula_bytes), pool_after.inline_sampler_entries,
+        pool_after.extended_source_entries, pool_after.inline_sampler_bytes + pool_after.extended_source_bytes,
+        proj_49k_actual_mib, proj_49k_formula_mib);
+    // Deduplication kept extended entries tiny despite 5,000 stages * 3 extended bindings = 15,000 bindings!
+    CHECK(pool_after.inline_sampler_entries <= pool_before.inline_sampler_entries + 4u);
+    CHECK(pool_after.extended_source_entries <= pool_before.extended_source_entries + 128u);
+    // Must stay well under the <= 20 MiB target at 49,148 stages (Iter 11 baseline was 102.9 MiB).
+    CHECK(proj_49k_actual_mib <= 20.0);
+    CHECK(proj_49k_formula_mib <= 20.0);
+
+    // 6. Concurrent lock-free lookups & concurrent pool interning across 8 threads.
+    {
+        constexpr int kThreads = 8;
+        std::atomic<int> failures{0};
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            workers.emplace_back([&, t]() {
+                for (size_t iter = 0; iter < 500; ++iter) {
+                    const size_t i = (static_cast<size_t>(t) * 613u + iter * 7u) % kBenchStages;
+                    const uint64_t key = (static_cast<uint64_t>(i + 1u) * 0x9e3779b97f4a7c15ull) | 1ull;
+                    const auto it = bench_idx.find(key);
+                    if (it == bench_idx.end() || it->first != key || it->second.bindings.size() != 13u) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    const StageReflection& s = it->second;
+                    const uint32_t base = (i % 3u == 2u) ? 4u : 8u;
+                    if (s.bindings[0].user_sgpr() != base || s.bindings[0].table_byte_offset() != 0u ||
+                        s.bindings[1].source != ReflectedSource::RootConstants || s.bindings[1].user_sgpr() != base + 1u ||
+                        s.bindings[2].source != ReflectedSource::RootDescriptor || !s.bindings[2].root_table_offset_given ||
+                        s.bindings[2].table_byte_offset() != 32u ||
+                        s.bindings[6].source != ReflectedSource::StaticSampler || s.bindings[6].static_sampler() != 0u ||
+                        s.bindings[7].source != ReflectedSource::InlineSampler || s.bindings[7].sampler_words()[0] != 146u ||
+                        s.bindings[8].source != ReflectedSource::ResourceHeap || s.bindings[8].heap_base_sgpr() != 15u ||
+                        s.bindings[8].heap_stride() != 32u || s.bindings[8].heap_shift() != 5u ||
+                        s.bindings[9].source != ReflectedSource::CbvIndexedResourceHeap ||
+                        s.bindings[9].cb_byte_offset() != static_cast<uint32_t>((i % 16u) * 4u) ||
+                        s.bindings[9].cb_index_stride() != 336u ||
+                        s.bindings[10].source != ReflectedSource::LaneIndexedResourceHeap ||
+                        !s.bindings[10].lane_has_window_base() || s.bindings[10].lane_max_count() != 16u ||
+                        s.bindings[11].source != ReflectedSource::Unresolved ||
+                        s.bindings[11].unresolved_reason() != "dynamic_offset_unbounded" ||
+                        s.bindings[12].unresolved_reason() != "shader_call_clobber") {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    // Also exercise concurrent extended-source & inline-sampler interning.
+                    ReflectedBinding tmp{};
+                    tmp.source = ReflectedSource::CbvIndexedResourceHeap;
+                    tmp.set_cb_byte_offset(static_cast<uint32_t>((t * 16 + (iter % 16)) * 4));
+                    tmp.set_cb_index_stride(336u);
+                    if (tmp.cb_byte_offset() != static_cast<uint32_t>((t * 16 + (iter % 16)) * 4) ||
+                        tmp.cb_index_stride() != 336u) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    const uint32_t sw[4] = {0x92u, static_cast<uint32_t>(t), static_cast<uint32_t>(iter & 7u), 0u};
+                    ReflectedBinding tmp_s{};
+                    tmp_s.source = ReflectedSource::InlineSampler;
+                    tmp_s.set_sampler_words(sw);
+                    const auto got_sw = tmp_s.sampler_words();
+                    if (got_sw[0] != sw[0] || got_sw[1] != sw[1] || got_sw[2] != sw[2] || got_sw[3] != sw[3]) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (std::thread& w : workers) {
+            w.join();
+        }
+        CHECK(failures.load() == 0);
+    }
+}
+
 int main() {
     test_rt_arena_bindings();
     test_mesh_output();
@@ -4208,6 +4515,7 @@ int main() {
     test_fssm_positional_vertex_inputs();
     test_unresolved_reason_preservation_and_tracking();
     test_cbv_root_index_offset();
+    test_compact_stage_reflection_memory_and_concurrency();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_stage_reflection: %d failure(s)\n", g_failures);
         return 1;

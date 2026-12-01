@@ -13,6 +13,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 
 namespace playgta6::gpu {
 
@@ -677,7 +678,7 @@ struct ParsedCbDword {
     bool index_offset_stride_ok = false;
     uint32_t index_offset_stride = 0;
 
-    bool apply(uint32_t version, ReflectedBinding* r) const noexcept {
+    bool apply(uint32_t version, ReflectedBindingExt* ext, bool* root_table_offset_given) const noexcept {
         if (!has_cbv_obj || !cbv_user_sgpr_ok || !byte_offset_ok || !bit_offset_ok || !mask_ok) {
             return false;
         }
@@ -686,35 +687,35 @@ struct ParsedCbDword {
                 index_offset_stride == 0 || (index_offset_stride % 4u) != 0) {
                 return false;
             }
-            r->cb_index_user_sgpr = index_offset_user_sgpr;
-            r->cb_index_stride = index_offset_stride;
+            ext->cb_index_user_sgpr = index_offset_user_sgpr;
+            ext->cb_index_stride = index_offset_stride;
         }
-        r->user_sgpr = user_sgpr;
-        r->cb_byte_offset = byte_offset;
-        if (bit_offset_present) r->cb_bit_offset = bit_offset;
-        if (mask_present) r->cb_mask = mask;
+        ext->user_sgpr = user_sgpr;
+        ext->cb_byte_offset = byte_offset;
+        if (bit_offset_present) ext->cb_bit_offset = bit_offset;
+        if (mask_present) ext->cb_mask = mask;
         bool ok = true;
         if (is_root_desc && !is_root_const) {
-            r->cbv = ReflectedCbv::RootDescriptor;
+            ext->cbv = ReflectedCbv::RootDescriptor;
             if (has_table_off && version >= kStageReflectionVersionRootTableOffset) {
                 ok = table_off_ok;
                 if (ok) {
-                    r->table_byte_offset = table_byte_offset;
+                    ext->table_byte_offset = table_byte_offset;
                 }
-                r->root_table_offset_given = ok;
+                *root_table_offset_given = ok;
             }
         } else if (is_root_const && !is_root_desc && !has_table_off) {
-            r->cbv = ReflectedCbv::RootConstants;
+            ext->cbv = ReflectedCbv::RootConstants;
         } else if (has_table_off && !is_root_desc && !is_root_const) {
-            r->cbv = ReflectedCbv::Table;
+            ext->cbv = ReflectedCbv::Table;
             ok = table_off_ok;
             if (ok) {
-                r->table_byte_offset = table_byte_offset;
+                ext->table_byte_offset = table_byte_offset;
             }
         } else {
             return false;
         }
-        return ok && r->cb_bit_offset < 32 && r->cb_mask != 0 && r->cb_byte_offset % 4 == 0;
+        return ok && ext->cb_bit_offset < 32 && ext->cb_mask != 0 && ext->cb_byte_offset % 4 == 0;
     }
 };
 
@@ -943,13 +944,13 @@ bool parse_stage_params_stream(StreamReader& rd, int depth, const char* field_na
                         syn)) {
                     return false;
                 }
-                if (!sem_ok || semantic_reg > 255u || !loc_ok) {
+                if (!sem_ok || semantic_reg > 255u || !loc_ok || location > 0xffffu) {
                     fail_param(std::string(field_name) + " entries need semantic_reg (0..255) and location");
                     return true;
                 }
                 ReflectedStageParam p;
                 p.semantic_reg = static_cast<uint8_t>(semantic_reg);
-                p.location = location;
+                p.location = static_cast<uint16_t>(location);
                 if (has_mask) {
                     if (!mask_ok || mask > 15u) {
                         fail_param(std::string(field_name) + " mask must be in 0..15");
@@ -1476,8 +1477,26 @@ bool parse_source_object(StreamReader& rd, int depth, ParsedSource* src, std::st
         syntax_err);
 }
 
-bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageReflection* out, std::string* error,
-                        bool* syntax_err) {
+struct StageParseScratch {
+    std::vector<ReflectedVertexInput> vertex_inputs;
+    std::vector<ReflectedBinding> bindings;
+    std::vector<ReflectedStageParam> vs_outputs;
+    std::vector<ReflectedStageParam> ps_inputs;
+    std::vector<rt_residency::AddressSource> address_sources;
+    std::string str;
+
+    void clear_stage() noexcept {
+        vertex_inputs.clear();
+        bindings.clear();
+        vs_outputs.clear();
+        ps_inputs.clear();
+        address_sources.clear();
+    }
+};
+
+bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageParseScratch& st_scratch,
+                        StageReflection* out, std::string* error, bool* syntax_err) {
+    st_scratch.clear_stage();
     rd.skip_ws();
     if (rd.peek() != '{') {
         if (!rd.skip_value(depth)) {
@@ -1492,7 +1511,7 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
     bool stage_valid = false;
     std::string bad_stage_name;
     bool has_stage_field = false;
-    std::string scratch;
+    std::string& scratch = st_scratch.str;
     std::string pending_stage_err;  // deferred semantic error if "stage" itself turns out invalid
     bool has_pending_err = false;
 
@@ -1713,7 +1732,7 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                 set_err("unknown address source kind \"" + kind_str + "\"");
                                 return true;
                             }
-                            out->address_sources.push_back(a);
+                            st_scratch.address_sources.push_back(a);
                             return true;
                         },
                         syn);
@@ -1741,6 +1760,7 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                 return true;
                             }
                             ReflectedVertexInput v;
+                            uint32_t loc_val = 0, vb_val = 0, comp_val = 4;
                             uint32_t vseen = 0;
                             bool loc_ok = false, vb_ok = false, off_ok = false, comp_ok = true;
                             bool bad_fmt = false;
@@ -1750,7 +1770,7 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                     [&](std::string_view vkey, bool* s3) -> bool {
                                         if (vkey == "location" && (vseen & 1u) == 0) {
                                             vseen |= 1u;
-                                            if (!rd.read_u32_field(depth + 3, &v.location, &loc_ok)) {
+                                            if (!rd.read_u32_field(depth + 3, &loc_val, &loc_ok)) {
                                                 *s3 = true;
                                                 return false;
                                             }
@@ -1758,7 +1778,7 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                         }
                                         if (vkey == "vb_slot" && (vseen & 2u) == 0) {
                                             vseen |= 2u;
-                                            if (!rd.read_u32_field(depth + 3, &v.vb_slot, &vb_ok)) {
+                                            if (!rd.read_u32_field(depth + 3, &vb_val, &vb_ok)) {
                                                 *s3 = true;
                                                 return false;
                                             }
@@ -1774,7 +1794,7 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                         }
                                         if (vkey == "components" && (vseen & 8u) == 0) {
                                             vseen |= 8u;
-                                            if (!rd.read_u32_field(depth + 3, &v.components, &comp_ok)) {
+                                            if (!rd.read_u32_field(depth + 3, &comp_val, &comp_ok)) {
                                                 *s3 = true;
                                                 return false;
                                             }
@@ -1822,7 +1842,8 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                     s2)) {
                                 return false;
                             }
-                            if (!loc_ok || !vb_ok || !off_ok || !comp_ok) {
+                            if (!loc_ok || !vb_ok || !off_ok || !comp_ok || loc_val > 0xffffu || vb_val > 0xffffu ||
+                                comp_val > 0xffu) {
                                 set_err("vertex input needs location, vb_slot and byte_offset");
                                 return true;
                             }
@@ -1830,7 +1851,10 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                 set_err("unknown fetch_format \"" + bad_fmt_str + "\"");
                                 return true;
                             }
-                            out->vertex_inputs.push_back(v);
+                            v.location = static_cast<uint16_t>(loc_val);
+                            v.vb_slot = static_cast<uint16_t>(vb_val);
+                            v.components = static_cast<uint8_t>(comp_val);
+                            st_scratch.vertex_inputs.push_back(v);
                             return true;
                         },
                         syn);
@@ -1842,7 +1866,7 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                         return true;
                     }
                     std::string perr;
-                    if (!parse_stage_params_stream(rd, depth + 1, "vs_outputs", &out->vs_outputs, &perr, syn)) {
+                    if (!parse_stage_params_stream(rd, depth + 1, "vs_outputs", &st_scratch.vs_outputs, &perr, syn)) {
                         if (*syn) {
                             return false;
                         }
@@ -1857,7 +1881,7 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                         return true;
                     }
                     std::string perr;
-                    if (!parse_stage_params_stream(rd, depth + 1, "ps_inputs", &out->ps_inputs, &perr, syn)) {
+                    if (!parse_stage_params_stream(rd, depth + 1, "ps_inputs", &st_scratch.ps_inputs, &perr, syn)) {
                         if (*syn) {
                             return false;
                         }
@@ -1890,6 +1914,8 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                             ReflectedBinding r;
                             ParsedSource psrc{};
                             uint32_t bseen = 0;
+                            uint32_t group_val = 0;
+                            uint32_t binding_val = 0;
                             bool grp_ok = false, bnd_ok = false;
                             bool kind_ok = false;
                             std::string bad_kind;
@@ -1899,12 +1925,13 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                             bool sf_ok = true;
                             uint32_t min_size = 0;
                             bool ms_ok = true;
+                            bool multisampled = false;
                             if (!rd.for_each_object_member(
                                     depth + 2,
                                     [&](std::string_view bkey, bool* s3) -> bool {
                                         if (bkey == "group" && (bseen & (1u << 0)) == 0) {
                                             bseen |= (1u << 0);
-                                            if (!rd.read_u32_field(depth + 3, &r.group, &grp_ok)) {
+                                            if (!rd.read_u32_field(depth + 3, &group_val, &grp_ok)) {
                                                 *s3 = true;
                                                 return false;
                                             }
@@ -1912,7 +1939,7 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                         }
                                         if (bkey == "binding" && (bseen & (1u << 1)) == 0) {
                                             bseen |= (1u << 1);
-                                            if (!rd.read_u32_field(depth + 3, &r.binding, &bnd_ok)) {
+                                            if (!rd.read_u32_field(depth + 3, &binding_val, &bnd_ok)) {
                                                 *s3 = true;
                                                 return false;
                                             }
@@ -1975,7 +2002,7 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                         }
                                         if (bkey == "multisampled" && (bseen & (1u << 7)) == 0) {
                                             bseen |= (1u << 7);
-                                            if (!rd.read_bool_field(depth + 3, &r.multisampled)) {
+                                            if (!rd.read_bool_field(depth + 3, &multisampled)) {
                                                 *s3 = true;
                                                 return false;
                                             }
@@ -2002,10 +2029,17 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                 set_err("binding needs group and binding");
                                 return true;
                             }
-                            if (r.group >= 16u) {
-                                set_err("binding group " + std::to_string(r.group) + " out of range");
+                            if (group_val >= 16u) {
+                                set_err("binding group " + std::to_string(group_val) + " out of range");
                                 return true;
                             }
+                            if (binding_val > 0xffffu) {
+                                set_err("binding " + std::to_string(binding_val) + " out of range");
+                                return true;
+                            }
+                            r.group = static_cast<uint8_t>(group_val);
+                            r.binding = static_cast<uint16_t>(binding_val);
+                            r.multisampled = multisampled;
                             if (psrc.is_object && psrc.rt_arena && !psrc.has_unresolved) {
                                 if (r.group != rt_arena::kBindGroup || r.binding < rt_arena::kBindArena0 ||
                                     r.binding > rt_arena::kBindStats) {
@@ -2055,7 +2089,7 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                         std::string_view(psrc.unresolved_reason_buf, psrc.unresolved_reason_len));
                                 } else {
                                     r.unresolved_reason_kind = UnresolvedReasonKind::Unspecified;
-                                    r.unresolved_reason_id = 0;
+                                    r.set_unresolved_reason_id(0);
                                 }
                             } else if (psrc.has_sampler_heap || psrc.has_resource_heap) {
                                 const bool sampler_heap = psrc.has_sampler_heap;
@@ -2066,10 +2100,12 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                             " needs base_user_sgpr, stride and index {user_sgpr, shift}");
                                     return true;
                                 }
-                                r.heap_base_sgpr = sampler_heap ? psrc.sh_base : psrc.rh_base;
-                                r.heap_stride = sampler_heap ? psrc.sh_stride : psrc.rh_stride;
-                                r.heap_index_sgpr = sampler_heap ? psrc.sh_idx : psrc.rh_idx;
-                                r.heap_shift = sampler_heap ? psrc.sh_shift : psrc.rh_shift;
+                                ReflectedBindingExt ext{};
+                                ext.heap_base_sgpr = sampler_heap ? psrc.sh_base : psrc.rh_base;
+                                ext.heap_stride = sampler_heap ? psrc.sh_stride : psrc.rh_stride;
+                                ext.heap_index_sgpr = sampler_heap ? psrc.sh_idx : psrc.rh_idx;
+                                ext.heap_shift = sampler_heap ? psrc.sh_shift : psrc.rh_shift;
+                                r.set_extended(ext);
                             } else if (psrc.has_cb_sampler_heap || psrc.has_cb_resource_heap) {
                                 const bool sampler_cb = psrc.has_cb_sampler_heap;
                                 const char* name =
@@ -2083,8 +2119,10 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                 const bool stride_ok =
                                     sampler_cb ? psrc.cb_sampler_stride_ok : psrc.cb_resource_stride_ok;
                                 const uint32_t stride = sampler_cb ? psrc.cb_sampler_stride : psrc.cb_resource_stride;
-                                const bool ok =
-                                    is_obj && cb.apply(version, &r) && shift_ok && stride_ok && shift < 32u;
+                                ReflectedBindingExt ext{};
+                                bool root_tbl_given = false;
+                                const bool ok = is_obj && cb.apply(version, &ext, &root_tbl_given) && shift_ok &&
+                                                stride_ok && shift < 32u;
                                 if (!ok) {
                                     set_err(std::string(name) +
                                             " needs cbv {user_sgpr, root_descriptor | table_byte_offset | "
@@ -2092,8 +2130,10 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                             "bit_offset < 32, non-zero mask, stride, index_offset {user_sgpr, stride}");
                                     return true;
                                 }
-                                r.heap_shift = shift;
-                                r.heap_stride = stride;
+                                ext.heap_shift = shift;
+                                ext.heap_stride = stride;
+                                r.root_table_offset_given = root_tbl_given;
+                                r.set_extended(ext);
                             } else if (psrc.has_lane_sampler_heap || psrc.has_lane_resource_heap) {
                                 const bool sampler_lane = psrc.has_lane_sampler_heap;
                                 const char* name =
@@ -2117,11 +2157,13 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                     sampler_lane ? psrc.lane_sampler_base_obj : psrc.lane_resource_base_obj;
                                 const ParsedCbDword& base_cb =
                                     sampler_lane ? psrc.lane_sampler_base : psrc.lane_resource_base;
+                                ReflectedBindingExt ext{};
+                                bool root_tbl_given = false;
                                 bool ok = is_obj && max_ok && shift_ok && stride_ok && max_c != 0 &&
                                           max_c <= kMaxLaneIndexedWindow && shift < 32u;
                                 if (ok && has_base) {
-                                    r.lane_has_window_base = true;
-                                    ok = base_obj && base_cb.apply(version, &r);
+                                    ext.lane_has_window_base = true;
+                                    ok = base_obj && base_cb.apply(version, &ext, &root_tbl_given);
                                 }
                                 if (!ok) {
                                     set_err(std::string(name) + " needs max_count in 1.." +
@@ -2132,29 +2174,30 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                             "(optional) index_offset {user_sgpr, stride}}");
                                     return true;
                                 }
-                                r.lane_max_count = max_c;
-                                r.heap_shift = shift;
-                                r.heap_stride = stride;
+                                ext.lane_max_count = max_c;
+                                ext.heap_shift = shift;
+                                ext.heap_stride = stride;
+                                r.root_table_offset_given = root_tbl_given;
+                                r.set_extended(ext);
                             } else if (psrc.has_inline_sampler) {
                                 r.source = ReflectedSource::InlineSampler;
                                 if (!psrc.inline_sampler_ok) {
                                     set_err("inline_sampler needs sdwords: four 32-bit unsigned integers");
                                     return true;
                                 }
-                                std::memcpy(r.sampler_words, psrc.sampler_words, sizeof(r.sampler_words));
+                                r.set_sampler_words(psrc.sampler_words);
                             } else if (psrc.has_static_sampler) {
                                 r.source = ReflectedSource::StaticSampler;
                                 if (!psrc.static_sampler_ok) {
                                     set_err("bad static_sampler");
                                     return true;
                                 }
-                                r.static_sampler = psrc.static_sampler;
+                                r.set_static_sampler(psrc.static_sampler);
                             } else {
                                 if (!psrc.user_sgpr_ok) {
                                     set_err("source needs user_sgpr");
                                     return true;
                                 }
-                                r.user_sgpr = psrc.user_sgpr;
                                 if (psrc.root_constants) {
                                     if (psrc.root_descriptor || psrc.has_table_byte_offset) {
                                         set_err(
@@ -2163,25 +2206,29 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
                                         return true;
                                     }
                                     r.source = ReflectedSource::RootConstants;
+                                    r.set_user_sgpr(psrc.user_sgpr);
                                 } else if (psrc.root_descriptor) {
                                     r.source = ReflectedSource::RootDescriptor;
+                                    r.set_user_sgpr(psrc.user_sgpr);
                                     if (version >= kStageReflectionVersionRootTableOffset &&
                                         psrc.has_table_byte_offset) {
                                         if (!psrc.table_byte_offset_ok) {
                                             set_err("bad root_descriptor table_byte_offset");
                                             return true;
                                         }
-                                        r.table_byte_offset = psrc.table_byte_offset;
+                                        r.set_table_byte_offset(psrc.table_byte_offset);
                                         r.root_table_offset_given = true;
                                     }
                                 } else if (psrc.has_table_byte_offset && psrc.table_byte_offset_ok) {
-                                    r.table_byte_offset = psrc.table_byte_offset;
+                                    r.source = ReflectedSource::Table;
+                                    r.set_user_sgpr(psrc.user_sgpr);
+                                    r.set_table_byte_offset(psrc.table_byte_offset);
                                 } else {
                                     set_err("source needs table_byte_offset, root_constants or root_descriptor");
                                     return true;
                                 }
                             }
-                            out->bindings.push_back(r);
+                            st_scratch.bindings.push_back(r);
                             return true;
                         },
                         syn);
@@ -2204,14 +2251,19 @@ bool parse_stage_stream(StreamReader& rd, int depth, uint32_t version, StageRefl
         *error = std::move(pending_stage_err);
         return false;
     }
-    if (!out->vs_outputs.empty() && out->stage != ReflectedStage::Vertex) {
+    if (!st_scratch.vs_outputs.empty() && out->stage != ReflectedStage::Vertex) {
         *error = "vs_outputs is only valid on vertex stages";
         return false;
     }
-    if (!out->ps_inputs.empty() && out->stage != ReflectedStage::Fragment) {
+    if (!st_scratch.ps_inputs.empty() && out->stage != ReflectedStage::Fragment) {
         *error = "ps_inputs is only valid on fragment stages";
         return false;
     }
+    out->vertex_inputs.assign_exact(st_scratch.vertex_inputs.data(), st_scratch.vertex_inputs.size());
+    out->bindings.assign_exact(st_scratch.bindings.data(), st_scratch.bindings.size());
+    out->vs_outputs.assign_exact(st_scratch.vs_outputs.data(), st_scratch.vs_outputs.size());
+    out->ps_inputs.assign_exact(st_scratch.ps_inputs.data(), st_scratch.ps_inputs.size());
+    out->address_sources.assign_exact(st_scratch.address_sources.data(), st_scratch.address_sources.size());
     return true;
 }
 
@@ -2219,6 +2271,11 @@ bool parse_stages_object_stream(StreamReader& rd, int depth, uint32_t version, s
                                 StageReflectionIndex* out, std::string* error, bool* syntax_err) {
     const size_t est = std::max<size_t>(4u, remaining_bytes / 3072u);
     out->reserve(out->size() + est);
+    StageParseScratch st_scratch;
+    struct FinalizeGuard {
+        StageReflectionIndex* idx;
+        ~FinalizeGuard() { idx->finalize_sorted(); }
+    } guard{out};
     return rd.for_each_object_member(
         depth,
         [&](std::string_view key, bool* syn) -> bool {
@@ -2229,13 +2286,13 @@ bool parse_stages_object_stream(StreamReader& rd, int depth, uint32_t version, s
             }
             StageReflection r;
             std::string why;
-            if (!parse_stage_stream(rd, depth + 1, version, &r, &why, syn)) {
+            if (!parse_stage_stream(rd, depth + 1, version, st_scratch, &r, &why, syn)) {
                 if (!*syn) {
                     *error = "stage " + std::string(key) + ": " + why;
                 }
                 return false;
             }
-            (*out)[k] = std::move(r);
+            out->append_unsorted(k, std::move(r));
             return true;
         },
         syntax_err);
@@ -2263,70 +2320,72 @@ const char* kind_name(ReflectedBindingKind k) {
 }
 
 std::string heap_scale_str(const ReflectedBinding& b) {
-    if (b.heap_stride != 0 && (b.heap_shift >= 32 || b.heap_stride != (1u << b.heap_shift))) {
-        return " * " + std::to_string(b.heap_stride);
+    const uint32_t stride = b.heap_stride();
+    const uint32_t shift = b.heap_shift();
+    if (stride != 0 && (shift >= 32 || stride != (1u << shift))) {
+        return " * " + std::to_string(stride);
     }
-    return " << " + std::to_string(b.heap_shift);
+    return " << " + std::to_string(shift);
 }
 
 std::string binding_key(const ReflectedBinding& b) {
     std::string k = "@group(" + std::to_string(b.group) + ") @binding(" + std::to_string(b.binding) + ")";
     switch (b.source) {
         case ReflectedSource::Table:
-            k += " <- table at s" + std::to_string(b.user_sgpr) + " + " + std::to_string(b.table_byte_offset);
+            k += " <- table at s" + std::to_string(b.user_sgpr()) + " + " + std::to_string(b.table_byte_offset());
             break;
-        case ReflectedSource::RootConstants: k += " <- root constants at s" + std::to_string(b.user_sgpr); break;
+        case ReflectedSource::RootConstants: k += " <- root constants at s" + std::to_string(b.user_sgpr()); break;
         case ReflectedSource::RootDescriptor:
-            k += " <- root descriptor at s" + std::to_string(b.user_sgpr);
+            k += " <- root descriptor at s" + std::to_string(b.user_sgpr());
             if (b.root_table_offset_given) {
-                k += " + " + std::to_string(b.table_byte_offset);
+                k += " + " + std::to_string(b.table_byte_offset());
             }
             break;
-        case ReflectedSource::StaticSampler: k += " <- static sampler " + std::to_string(b.static_sampler); break;
+        case ReflectedSource::StaticSampler: k += " <- static sampler " + std::to_string(b.static_sampler()); break;
         case ReflectedSource::InlineSampler: {
+            const std::array<uint32_t, 4> sw = b.sampler_words();
             char w[64];
-            std::snprintf(w, sizeof(w), " <- inline sampler %08x %08x %08x %08x", b.sampler_words[0], b.sampler_words[1],
-                          b.sampler_words[2], b.sampler_words[3]);
+            std::snprintf(w, sizeof(w), " <- inline sampler %08x %08x %08x %08x", sw[0], sw[1], sw[2], sw[3]);
             k += w;
             break;
         }
         case ReflectedSource::SamplerHeap:
         case ReflectedSource::ResourceHeap:
             k += std::string(" <- ") + (b.source == ReflectedSource::SamplerHeap ? "sampler" : "resource") +
-                 " heap[s" + std::to_string(b.heap_index_sgpr) + heap_scale_str(b) + "]";
+                 " heap[s" + std::to_string(b.heap_index_sgpr()) + heap_scale_str(b) + "]";
             break;
         case ReflectedSource::CbvIndexedSamplerHeap:
         case ReflectedSource::CbvIndexedResourceHeap: {
-            std::string off = "[" + std::to_string(b.cb_byte_offset);
-            if (b.cb_index_stride != 0) {
-                off += " + s" + std::to_string(b.cb_index_user_sgpr) + " * " + std::to_string(b.cb_index_stride);
+            std::string off = "[" + std::to_string(b.cb_byte_offset());
+            if (b.cb_index_stride() != 0) {
+                off += " + s" + std::to_string(b.cb_index_user_sgpr()) + " * " + std::to_string(b.cb_index_stride());
             }
             off += "]";
             k += std::string(" <- ") + (b.source == ReflectedSource::CbvIndexedSamplerHeap ? "sampler" : "resource") +
                  " heap[cb(" +
-                 (b.cbv == ReflectedCbv::RootDescriptor ? "root CBV"
-                  : b.cbv == ReflectedCbv::RootConstants ? "root constants"
-                                                          : "table + " + std::to_string(b.table_byte_offset)) +
-                 " at s" + std::to_string(b.user_sgpr) + ")" + off + heap_scale_str(b) + "]";
+                 (b.cbv() == ReflectedCbv::RootDescriptor ? "root CBV"
+                  : b.cbv() == ReflectedCbv::RootConstants ? "root constants"
+                                                           : "table + " + std::to_string(b.table_byte_offset())) +
+                 " at s" + std::to_string(b.user_sgpr()) + ")" + off + heap_scale_str(b) + "]";
             break;
         }
         case ReflectedSource::LaneIndexedSamplerHeap:
         case ReflectedSource::LaneIndexedResourceHeap: {
             std::string base_str = "0";
-            if (b.lane_has_window_base) {
+            if (b.lane_has_window_base()) {
                 base_str = "cb(" +
-                           (b.cbv == ReflectedCbv::RootDescriptor ? std::string("root CBV")
-                            : b.cbv == ReflectedCbv::RootConstants ? std::string("root constants")
-                                                                   : "table + " + std::to_string(b.table_byte_offset)) +
-                           " at s" + std::to_string(b.user_sgpr) + ")[" + std::to_string(b.cb_byte_offset);
-                if (b.cb_index_stride != 0) {
-                    base_str +=
-                        " + s" + std::to_string(b.cb_index_user_sgpr) + " * " + std::to_string(b.cb_index_stride);
+                           (b.cbv() == ReflectedCbv::RootDescriptor ? std::string("root CBV")
+                            : b.cbv() == ReflectedCbv::RootConstants ? std::string("root constants")
+                                                                     : "table + " + std::to_string(b.table_byte_offset())) +
+                           " at s" + std::to_string(b.user_sgpr()) + ")[" + std::to_string(b.cb_byte_offset());
+                if (b.cb_index_stride() != 0) {
+                    base_str += " + s" + std::to_string(b.cb_index_user_sgpr()) + " * " +
+                                std::to_string(b.cb_index_stride());
                 }
                 base_str += "]";
             }
             k += std::string(" <- ") + (b.source == ReflectedSource::LaneIndexedSamplerHeap ? "sampler" : "resource") +
-                 " heap[(" + base_str + " + lane)" + heap_scale_str(b) + "] x " + std::to_string(b.lane_max_count);
+                 " heap[(" + base_str + " + lane)" + heap_scale_str(b) + "] x " + std::to_string(b.lane_max_count());
             break;
         }
         case ReflectedSource::Unresolved:
@@ -2711,72 +2770,80 @@ bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const Reflect
     *cb_index_param_out = d3d::kNoIndex;
     *cb_index_dword_out = 0;
     *cb_index_stride_out = 0;
-    if (b.cb_byte_offset % 4 != 0) {
-        *why = "byte offset " + std::to_string(b.cb_byte_offset) + " is not dword-aligned";
+    const uint32_t b_cb_byte_offset = b.cb_byte_offset();
+    const uint32_t b_cb_bit_offset = b.cb_bit_offset();
+    const uint32_t b_cb_mask = b.cb_mask();
+    const uint32_t b_cb_index_stride = b.cb_index_stride();
+    const uint32_t b_cb_index_user_sgpr = b.cb_index_user_sgpr();
+    const uint32_t b_user_sgpr = b.user_sgpr();
+    const uint32_t b_table_byte_offset = b.table_byte_offset();
+    const ReflectedCbv b_cbv = b.cbv();
+    if (b_cb_byte_offset % 4 != 0) {
+        *why = "byte offset " + std::to_string(b_cb_byte_offset) + " is not dword-aligned";
         return false;
     }
-    if (b.cb_bit_offset >= 32 || b.cb_mask == 0) {
+    if (b_cb_bit_offset >= 32 || b_cb_mask == 0) {
         *why = "bit_offset must be < 32 and mask must be non-zero";
         return false;
     }
     uint32_t idx_param = d3d::kNoIndex;
     uint32_t idx_dword = 0;
-    if (b.cb_index_stride != 0) {
-        if (b.cb_index_stride % 4 != 0) {
-            *why = "index_offset stride " + std::to_string(b.cb_index_stride) + " is not dword-aligned";
+    if (b_cb_index_stride != 0) {
+        if (b_cb_index_stride % 4 != 0) {
+            *why = "index_offset stride " + std::to_string(b_cb_index_stride) + " is not dword-aligned";
             return false;
         }
-        const int idx_pi = root_constant_for_user_sgpr(rs, compute, b.cb_index_user_sgpr, &idx_dword, base);
+        const int idx_pi = root_constant_for_user_sgpr(rs, compute, b_cb_index_user_sgpr, &idx_dword, base);
         if (idx_pi < 0) {
-            *why = "index_offset s" + std::to_string(b.cb_index_user_sgpr) +
+            *why = "index_offset s" + std::to_string(b_cb_index_user_sgpr) +
                    " is not inside a root-constants parameter";
             return false;
         }
         idx_param = static_cast<uint32_t>(idx_pi);
     }
     uint32_t into = 0;
-    const int pi = b.cbv == ReflectedCbv::RootConstants
-                       ? root_parameter_containing_user_sgpr(rs, compute, b.user_sgpr, &into, base)
-                       : root_parameter_for_user_sgpr(rs, compute, b.user_sgpr, base);
+    const int pi = b_cbv == ReflectedCbv::RootConstants
+                       ? root_parameter_containing_user_sgpr(rs, compute, b_user_sgpr, &into, base)
+                       : root_parameter_for_user_sgpr(rs, compute, b_user_sgpr, base);
     if (pi < 0) {
-        const ImplicitHeapSgpr implicit = implicit_heap_for_user_sgpr(rs, compute, b.user_sgpr, base);
+        const ImplicitHeapSgpr implicit = implicit_heap_for_user_sgpr(rs, compute, b_user_sgpr, base);
         if (implicit != ImplicitHeapSgpr::None) {
-            if (b.cbv == ReflectedCbv::RootConstants) {
-                *why = "s" + std::to_string(b.user_sgpr) + " is an implicit " +
+            if (b_cbv == ReflectedCbv::RootConstants) {
+                *why = "s" + std::to_string(b_user_sgpr) + " is an implicit " +
                        (implicit == ImplicitHeapSgpr::Sampler ? "sampler" : "resource") +
                        " heap pointer, not root constants";
                 return false;
             }
             if (implicit == ImplicitHeapSgpr::Sampler) {
-                *why = "s" + std::to_string(b.user_sgpr) +
+                *why = "s" + std::to_string(b_user_sgpr) +
                        " is the implicit sampler heap, not a CBV_SRV_UAV descriptor heap";
                 return false;
             }
             const uint32_t table_off =
-                (b.cbv == ReflectedCbv::RootDescriptor && !b.root_table_offset_given) ? 0u : b.table_byte_offset;
+                (b_cbv == ReflectedCbv::RootDescriptor && !b.root_table_offset_given) ? 0u : b_table_byte_offset;
             if (table_off % kTableSlotBytes != 0) {
-                *why = "implicit resource heap at s" + std::to_string(b.user_sgpr) + ": byte offset " +
+                *why = "implicit resource heap at s" + std::to_string(b_user_sgpr) + ": byte offset " +
                        std::to_string(table_off) + " is not a descriptor boundary";
                 return false;
             }
             *pi_out = -1;
             *from = d3d::HeapIndexSource::CbTable;
             *cb_table_slot = table_off / kTableSlotBytes;
-            *cb_byte_offset_out = b.cb_byte_offset;
+            *cb_byte_offset_out = b_cb_byte_offset;
             *cb_index_param_out = idx_param;
             *cb_index_dword_out = idx_dword;
-            *cb_index_stride_out = b.cb_index_stride;
+            *cb_index_stride_out = b_cb_index_stride;
             *is_implicit_heap_out = true;
             return true;
         }
-        *why = b.cbv == ReflectedCbv::RootConstants
-                   ? "no root parameter covers s" + std::to_string(b.user_sgpr)
-                   : "no root parameter starts at s" + std::to_string(b.user_sgpr);
+        *why = b_cbv == ReflectedCbv::RootConstants
+                   ? "no root parameter covers s" + std::to_string(b_user_sgpr)
+                   : "no root parameter starts at s" + std::to_string(b_user_sgpr);
         return false;
     }
     const d3d::RootParameterDesc& p = rs.parameters[static_cast<size_t>(pi)];
     const auto pname = [pi]() { return "root parameter " + std::to_string(pi); };
-    uint32_t eff_byte_offset = b.cb_byte_offset;
+    uint32_t eff_byte_offset = b_cb_byte_offset;
     auto is_sampler_table = [&]() {
         for (const d3d::DescriptorRangeDesc& r : p.ranges) {
             if (r.range_type == d3d::DescriptorRangeType::Sampler) {
@@ -2785,12 +2852,12 @@ bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const Reflect
         }
         return false;
     };
-    switch (b.cbv) {
+    switch (b_cbv) {
         case ReflectedCbv::RootDescriptor:
             if (p.parameter_type == d3d::RootParameterType::Cbv) {
                 *from = d3d::HeapIndexSource::CbRootDescriptor;
             } else if (p.parameter_type == d3d::RootParameterType::DescriptorTable && !is_sampler_table()) {
-                const uint32_t table_off = b.root_table_offset_given ? b.table_byte_offset : 0u;
+                const uint32_t table_off = b.root_table_offset_given ? b_table_byte_offset : 0u;
                 if (table_off % kTableSlotBytes != 0) {
                     *why = pname() + ": byte offset " + std::to_string(table_off) + " is not a descriptor boundary";
                     return false;
@@ -2807,7 +2874,7 @@ bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const Reflect
             }
             break;
         case ReflectedCbv::RootConstants: {
-            const uint64_t eff = uint64_t{b.cb_byte_offset} + uint64_t{into} * 4u;
+            const uint64_t eff = uint64_t{b_cb_byte_offset} + uint64_t{into} * 4u;
             if (p.parameter_type != d3d::RootParameterType::Constants32Bit || eff > UINT32_MAX ||
                 eff / 4u >= p.num_32bit_values) {
                 *why = pname() + " is not root constants covering byte " + std::to_string(eff);
@@ -2822,12 +2889,12 @@ bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const Reflect
                 *why = pname() + " is not a CBV_SRV_UAV descriptor table";
                 return false;
             }
-            if (b.table_byte_offset % kTableSlotBytes != 0) {
-                *why = pname() + ": byte offset " + std::to_string(b.table_byte_offset) + " is not a descriptor boundary";
+            if (b_table_byte_offset % kTableSlotBytes != 0) {
+                *why = pname() + ": byte offset " + std::to_string(b_table_byte_offset) + " is not a descriptor boundary";
                 return false;
             }
             *from = d3d::HeapIndexSource::CbTable;
-            *cb_table_slot = b.table_byte_offset / kTableSlotBytes;
+            *cb_table_slot = b_table_byte_offset / kTableSlotBytes;
             break;
         }
     }
@@ -2835,7 +2902,7 @@ bool join_cb_dword(const d3d::RootSignatureDesc& rs, bool compute, const Reflect
     *cb_byte_offset_out = eff_byte_offset;
     *cb_index_param_out = idx_param;
     *cb_index_dword_out = idx_dword;
-    *cb_index_stride_out = b.cb_index_stride;
+    *cb_index_stride_out = b_cb_index_stride;
     return true;
 }
 
@@ -2885,23 +2952,23 @@ std::vector<uint32_t> collect_shifted_user_data_bases(const d3d::RootSignatureDe
             case ReflectedSource::RootDescriptor:
             case ReflectedSource::CbvIndexedSamplerHeap:
             case ReflectedSource::CbvIndexedResourceHeap:
-                min_sgpr = std::min(min_sgpr, b.user_sgpr);
-                if (b.cb_index_stride != 0) {
-                    min_sgpr = std::min(min_sgpr, b.cb_index_user_sgpr);
+                min_sgpr = std::min(min_sgpr, b.user_sgpr());
+                if (b.cb_index_stride() != 0) {
+                    min_sgpr = std::min(min_sgpr, b.cb_index_user_sgpr());
                 }
                 break;
             case ReflectedSource::LaneIndexedSamplerHeap:
             case ReflectedSource::LaneIndexedResourceHeap:
-                if (b.lane_has_window_base) {
-                    min_sgpr = std::min(min_sgpr, b.user_sgpr);
-                    if (b.cb_index_stride != 0) {
-                        min_sgpr = std::min(min_sgpr, b.cb_index_user_sgpr);
+                if (b.lane_has_window_base()) {
+                    min_sgpr = std::min(min_sgpr, b.user_sgpr());
+                    if (b.cb_index_stride() != 0) {
+                        min_sgpr = std::min(min_sgpr, b.cb_index_user_sgpr());
                     }
                 }
                 break;
             case ReflectedSource::SamplerHeap:
             case ReflectedSource::ResourceHeap:
-                min_sgpr = std::min(min_sgpr, b.heap_index_sgpr);
+                min_sgpr = std::min(min_sgpr, b.heap_index_sgpr());
                 break;
             case ReflectedSource::StaticSampler:
             case ReflectedSource::InlineSampler:
@@ -2993,18 +3060,22 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
         d3d::DescriptorRangeType cls = d3d::DescriptorRangeType::Srv;
         uint32_t reg = 0, space = 0;
         if (b.source == ReflectedSource::SamplerHeap || b.source == ReflectedSource::ResourceHeap) {
-            if (b.heap_shift >= 32) {
-                fail(b, "heap shift " + std::to_string(b.heap_shift) + " must be < 32");
+            const uint32_t b_heap_shift = b.heap_shift();
+            const uint32_t b_heap_stride = b.heap_stride();
+            const uint32_t b_heap_index_sgpr = b.heap_index_sgpr();
+            const uint32_t b_heap_base_sgpr = b.heap_base_sgpr();
+            if (b_heap_shift >= 32) {
+                fail(b, "heap shift " + std::to_string(b_heap_shift) + " must be < 32");
                 continue;
             }
             // Heap-indexed: the index must be a root constant; the class follows the kind.
             uint32_t dword = 0;
-            const int pi = root_constant_for_user_sgpr(rs, compute, b.heap_index_sgpr, &dword, stage_base);
+            const int pi = root_constant_for_user_sgpr(rs, compute, b_heap_index_sgpr, &dword, stage_base);
             if (pi < 0) {
-                if (root_parameter_containing_user_sgpr(rs, compute, b.heap_index_sgpr, nullptr, stage_base) < 0) {
+                if (root_parameter_containing_user_sgpr(rs, compute, b_heap_index_sgpr, nullptr, stage_base) < 0) {
                     *had_uncovered_user_sgpr = true;
                 }
-                fail(b, "s" + std::to_string(b.heap_index_sgpr) + " is not inside a root-constants parameter");
+                fail(b, "s" + std::to_string(b_heap_index_sgpr) + " is not inside a root-constants parameter");
                 continue;
             }
             const bool sampler_kind =
@@ -3015,10 +3086,10 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
                 continue;
             }
             const ImplicitHeapSgpr implicit_base =
-                implicit_heap_for_user_sgpr(rs, compute, b.heap_base_sgpr, stage_base);
+                implicit_heap_for_user_sgpr(rs, compute, b_heap_base_sgpr, stage_base);
             if (implicit_base != ImplicitHeapSgpr::None) {
                 if ((implicit_base == ImplicitHeapSgpr::Sampler) != (b.source == ReflectedSource::SamplerHeap)) {
-                    fail(b, "s" + std::to_string(b.heap_base_sgpr) + " is the implicit " +
+                    fail(b, "s" + std::to_string(b_heap_base_sgpr) + " is the implicit " +
                                 (implicit_base == ImplicitHeapSgpr::Sampler ? "sampler" : "resource") +
                                 " heap, not the " +
                                 (b.source == ReflectedSource::SamplerHeap ? "sampler" : "resource") + " heap");
@@ -3034,21 +3105,26 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
             lb.join.heap = sampler_kind ? d3d::HeapAccess::Sampler : d3d::HeapAccess::Resource;
             lb.join.heap_index_parameter = static_cast<uint32_t>(pi);
             lb.join.heap_index_dword = dword;
-            lb.join.heap_shift = b.heap_shift;
-            if (b.heap_stride != 0 && b.heap_stride != (1u << b.heap_shift)) {
-                lb.join.heap_stride = b.heap_stride;
+            lb.join.heap_shift = b_heap_shift;
+            if (b_heap_stride != 0 && b_heap_stride != (1u << b_heap_shift)) {
+                lb.join.heap_stride = b_heap_stride;
             }
         } else if (b.source == ReflectedSource::CbvIndexedSamplerHeap ||
                    b.source == ReflectedSource::CbvIndexedResourceHeap) {
-            if (b.heap_shift >= 32) {
-                fail(b, "heap shift " + std::to_string(b.heap_shift) + " must be < 32");
+            const uint32_t b_heap_shift = b.heap_shift();
+            const uint32_t b_heap_stride = b.heap_stride();
+            const uint32_t b_user_sgpr = b.user_sgpr();
+            const uint32_t b_cb_index_stride = b.cb_index_stride();
+            const uint32_t b_cb_index_user_sgpr = b.cb_index_user_sgpr();
+            if (b_heap_shift >= 32) {
+                fail(b, "heap shift " + std::to_string(b_heap_shift) + " must be < 32");
                 continue;
             }
             // CB-indexed heap (G62): the CB is the root parameter at user_sgpr; the index is read
             // from it at draw time, the class follows the kind.
             int pi = -1;
             d3d::HeapIndexSource from = d3d::HeapIndexSource::CbRootDescriptor;
-            uint32_t eff_cb_byte_offset = b.cb_byte_offset;
+            uint32_t eff_cb_byte_offset = b.cb_byte_offset();
             uint32_t cb_idx_param = d3d::kNoIndex;
             uint32_t cb_idx_dword = 0;
             uint32_t cb_idx_stride = 0;
@@ -3056,9 +3132,9 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
             if (!join_cb_dword(rs, compute, b, &pi, &from, &lb.join.cb_table_slot, &eff_cb_byte_offset, &cb_idx_param,
                                &cb_idx_dword, &cb_idx_stride, &is_root_table, &is_implicit_heap, root_table_coercions,
                                &why, stage_base)) {
-                if (root_parameter_containing_user_sgpr(rs, compute, b.user_sgpr, nullptr, stage_base) < 0 ||
-                    (b.cb_index_stride != 0 &&
-                     root_parameter_containing_user_sgpr(rs, compute, b.cb_index_user_sgpr, nullptr, stage_base) < 0)) {
+                if (root_parameter_containing_user_sgpr(rs, compute, b_user_sgpr, nullptr, stage_base) < 0 ||
+                    (b_cb_index_stride != 0 &&
+                     root_parameter_containing_user_sgpr(rs, compute, b_cb_index_user_sgpr, nullptr, stage_base) < 0)) {
                     *had_uncovered_user_sgpr = true;
                 }
                 fail(b, why);
@@ -3079,19 +3155,26 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
             lb.join.heap = sampler_kind ? d3d::HeapAccess::Sampler : d3d::HeapAccess::Resource;
             lb.join.heap_index_parameter = pi < 0 ? d3d::kNoIndex : static_cast<uint32_t>(pi);
             lb.join.heap_index_source = from;
-            lb.join.heap_shift = b.heap_shift;
-            if (b.heap_stride != 0 && b.heap_stride != (1u << b.heap_shift)) {
-                lb.join.heap_stride = b.heap_stride;
+            lb.join.heap_shift = b_heap_shift;
+            if (b_heap_stride != 0 && b_heap_stride != (1u << b_heap_shift)) {
+                lb.join.heap_stride = b_heap_stride;
             }
             lb.join.cb_byte_offset = eff_cb_byte_offset;
-            lb.join.cb_bit_offset = b.cb_bit_offset;
-            lb.join.cb_mask = b.cb_mask;
+            lb.join.cb_bit_offset = b.cb_bit_offset();
+            lb.join.cb_mask = b.cb_mask();
             lb.join.cb_index_parameter = cb_idx_param;
             lb.join.cb_index_dword = cb_idx_dword;
             lb.join.cb_index_stride = cb_idx_stride;
         } else if (b.source == ReflectedSource::LaneIndexedSamplerHeap ||
                    b.source == ReflectedSource::LaneIndexedResourceHeap) {
-            if (b.lane_max_count == 0 || b.lane_max_count > kMaxLaneIndexedWindow || b.heap_shift >= 32) {
+            const uint32_t b_lane_max_count = b.lane_max_count();
+            const uint32_t b_heap_shift = b.heap_shift();
+            const uint32_t b_heap_stride = b.heap_stride();
+            const bool b_lane_has_window_base = b.lane_has_window_base();
+            const uint32_t b_user_sgpr = b.user_sgpr();
+            const uint32_t b_cb_index_stride = b.cb_index_stride();
+            const uint32_t b_cb_index_user_sgpr = b.cb_index_user_sgpr();
+            if (b_lane_max_count == 0 || b_lane_max_count > kMaxLaneIndexedWindow || b_heap_shift >= 32) {
                 fail(b, "lane-indexed heap needs max_count in 1.." + std::to_string(kMaxLaneIndexedWindow) +
                             " and shift < 32");
                 continue;
@@ -3112,18 +3195,18 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
             int pi = -1;
             d3d::HeapIndexSource from = d3d::HeapIndexSource::Constant;
             uint32_t slot = 0;
-            uint32_t eff_cb_byte_offset = b.cb_byte_offset;
+            uint32_t eff_cb_byte_offset = b.cb_byte_offset();
             uint32_t cb_idx_param = d3d::kNoIndex;
             uint32_t cb_idx_dword = 0;
             uint32_t cb_idx_stride = 0;
-            if (b.lane_has_window_base) {
+            if (b_lane_has_window_base) {
                 std::string why;
                 if (!join_cb_dword(rs, compute, b, &pi, &from, &slot, &eff_cb_byte_offset, &cb_idx_param, &cb_idx_dword,
                                    &cb_idx_stride, &is_root_table, &is_implicit_heap, root_table_coercions, &why,
                                    stage_base)) {
-                    if (root_parameter_containing_user_sgpr(rs, compute, b.user_sgpr, nullptr, stage_base) < 0 ||
-                        (b.cb_index_stride != 0 &&
-                         root_parameter_containing_user_sgpr(rs, compute, b.cb_index_user_sgpr, nullptr, stage_base) <
+                    if (root_parameter_containing_user_sgpr(rs, compute, b_user_sgpr, nullptr, stage_base) < 0 ||
+                        (b_cb_index_stride != 0 &&
+                         root_parameter_containing_user_sgpr(rs, compute, b_cb_index_user_sgpr, nullptr, stage_base) <
                              0)) {
                         *had_uncovered_user_sgpr = true;
                     }
@@ -3138,25 +3221,25 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
                       : d3d::DescriptorRangeType::Srv;
             lb.join.heap = sampler_kind ? d3d::HeapAccess::Sampler : d3d::HeapAccess::Resource;
             lb.join.heap_index_source = from;
-            lb.join.heap_shift = b.heap_shift;
+            lb.join.heap_shift = b_heap_shift;
             // S63 emits a non-power-of-two scale (s_mul_i32 * 24) as shift 0 plus that stride;
             // a power-of-two stride is the shift itself.
-            if (b.heap_stride != 0 && b.heap_stride != (1u << b.heap_shift)) {
-                lb.join.heap_stride = b.heap_stride;
+            if (b_heap_stride != 0 && b_heap_stride != (1u << b_heap_shift)) {
+                lb.join.heap_stride = b_heap_stride;
             }
-            if (b.lane_has_window_base) {
+            if (b_lane_has_window_base) {
                 lb.join.heap_index_parameter = pi < 0 ? d3d::kNoIndex : static_cast<uint32_t>(pi);
                 lb.join.cb_table_slot = slot;
                 lb.join.cb_byte_offset = eff_cb_byte_offset;
-                lb.join.cb_bit_offset = b.cb_bit_offset;
-                lb.join.cb_mask = b.cb_mask;
+                lb.join.cb_bit_offset = b.cb_bit_offset();
+                lb.join.cb_mask = b.cb_mask();
                 lb.join.cb_index_parameter = cb_idx_param;
                 lb.join.cb_index_dword = cb_idx_dword;
                 lb.join.cb_index_stride = cb_idx_stride;
             }
             if (options.binding_arrays) {
-                lb.join.array_size = b.lane_max_count;
-                lb.entry.binding_array_size = static_cast<uint16_t>(b.lane_max_count);
+                lb.join.array_size = b_lane_max_count;
+                lb.entry.binding_array_size = static_cast<uint16_t>(b_lane_max_count);
                 is_lane_array = true;
             } else {
                 lb.join.array_size = 0;
@@ -3170,7 +3253,8 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
                 continue;
             }
             d3d::SamplerDesc desc;
-            const bridge::DecodeStatus st_dec = bridge::decode_sampler_words(b.sampler_words, &desc);
+            const std::array<uint32_t, 4> sw = b.sampler_words();
+            const bridge::DecodeStatus st_dec = bridge::decode_sampler_words(sw.data(), &desc);
             if (st_dec != bridge::DecodeStatus::Ok) {
                 fail(b, std::string("the inline sampler words do not decode (") + bridge::decode_status_name(st_dec) +
                             ")");
@@ -3197,9 +3281,10 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
             unresolved_reason = b.unresolved_reason_kind;
         } else if (b.source == ReflectedSource::StaticSampler) {
             cls = d3d::DescriptorRangeType::Sampler;
-            if (b.static_sampler < rs.static_samplers.size()) {
-                reg = rs.static_samplers[b.static_sampler].shader_register;
-                space = rs.static_samplers[b.static_sampler].register_space;
+            const uint32_t ss_idx = b.static_sampler();
+            if (ss_idx < rs.static_samplers.size()) {
+                reg = rs.static_samplers[ss_idx].shader_register;
+                space = rs.static_samplers[ss_idx].register_space;
             } else {
                 // A sampler the console stage builds from constants in its code: the root
                 // signature has no static sampler for it. Bound as the default sampler (an
@@ -3207,20 +3292,22 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
                 reg = space = d3d::kNoIndex;
             }
         } else {
+            const uint32_t b_user_sgpr = b.user_sgpr();
+            const uint32_t b_table_byte_offset = b.table_byte_offset();
             uint32_t into = 0;
-            const int pi = root_parameter_containing_user_sgpr(rs, compute, b.user_sgpr, &into, stage_base);
+            const int pi = root_parameter_containing_user_sgpr(rs, compute, b_user_sgpr, &into, stage_base);
             if (pi < 0) {
                 const ImplicitHeapSgpr implicit_heap =
-                    implicit_heap_for_user_sgpr(rs, compute, b.user_sgpr, stage_base);
+                    implicit_heap_for_user_sgpr(rs, compute, b_user_sgpr, stage_base);
                 if (implicit_heap == ImplicitHeapSgpr::None) {
                     *had_uncovered_user_sgpr = true;
-                    fail(b, "no root parameter covers s" + std::to_string(b.user_sgpr));
+                    fail(b, "no root parameter covers s" + std::to_string(b_user_sgpr));
                     continue;
                 }
                 const bool is_sampler_heap = implicit_heap == ImplicitHeapSgpr::Sampler;
                 if (b.source == ReflectedSource::RootConstants) {
                     *had_uncovered_user_sgpr = true;
-                    fail(b, "s" + std::to_string(b.user_sgpr) + " is an implicit " +
+                    fail(b, "s" + std::to_string(b_user_sgpr) + " is an implicit " +
                                 (is_sampler_heap ? "sampler" : "resource") + " heap pointer, not root constants");
                     continue;
                 }
@@ -3242,18 +3329,18 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
                         *had_uncovered_user_sgpr = true;
                         fail(b, std::string("a ") + kind_name(b.kind) + " binding cannot come from the implicit " +
                                     (is_sampler_heap ? "sampler" : "resource") + " heap at s" +
-                                    std::to_string(b.user_sgpr));
+                                    std::to_string(b_user_sgpr));
                         continue;
                     }
                     const uint32_t table_byte_offset =
                         (b.source == ReflectedSource::RootDescriptor && !b.root_table_offset_given)
                             ? 0u
-                            : b.table_byte_offset;
+                            : b_table_byte_offset;
                     const uint32_t slot_bytes = is_sampler_heap ? bridge::kSamplerSlotBytes : kTableSlotBytes;
                     if (table_byte_offset % slot_bytes != 0) {
                         *had_uncovered_user_sgpr = true;
                         fail(b, std::string("implicit ") + (is_sampler_heap ? "sampler" : "resource") + " heap at s" +
-                                    std::to_string(b.user_sgpr) + ": byte offset " + std::to_string(table_byte_offset) +
+                                    std::to_string(b_user_sgpr) + ": byte offset " + std::to_string(table_byte_offset) +
                                     " is not a descriptor boundary");
                         continue;
                     }
@@ -3274,20 +3361,20 @@ bool resolve_stage_bindings(const d3d::RootSignatureDesc& rs, bool compute, cons
             } else {
             if (into != 0 && (b.source == ReflectedSource::Table || b.source == ReflectedSource::RootDescriptor) &&
                 rs.parameters[static_cast<size_t>(pi)].parameter_type != d3d::RootParameterType::DescriptorTable) {
-                fail(b, "s" + std::to_string(b.user_sgpr) + " is dword " + std::to_string(into) + " of root parameter " +
+                fail(b, "s" + std::to_string(b_user_sgpr) + " is dword " + std::to_string(into) + " of root parameter " +
                             std::to_string(pi) + ", not a table pointer or root descriptor");
                 continue;
             }
             const d3d::RootParameterDesc& p = rs.parameters[static_cast<size_t>(pi)];
             const auto pname = [pi]() { return "root parameter " + std::to_string(pi); };
             ReflectedSource source = b.source;
-            uint32_t table_byte_offset = b.table_byte_offset;
+            uint32_t table_byte_offset = b_table_byte_offset;
             if (source == ReflectedSource::RootDescriptor &&
                 p.parameter_type == d3d::RootParameterType::DescriptorTable) {
                 // The stage builds its buffer from the SGPR that holds the table pointer (#482):
                 // join the table's descriptor the sidecar names, else its first one.
                 source = ReflectedSource::Table;
-                table_byte_offset = b.root_table_offset_given ? b.table_byte_offset : 0;
+                table_byte_offset = b.root_table_offset_given ? b_table_byte_offset : 0;
                 is_root_table = true;
                 if (!b.root_table_offset_given) {
                     ++(*root_table_coercions);
@@ -3479,8 +3566,8 @@ size_t shift_legacy_fragment_bindings(StageReflectionIndex* index, uint32_t shif
         uint32_t hi = 0;
         for (const ReflectedBinding& b : r.bindings) {
             if (b.group == 0) {
-                lo = std::min(lo, b.binding);
-                hi = std::max(hi, b.binding);
+                lo = std::min(lo, static_cast<uint32_t>(b.binding));
+                hi = std::max(hi, static_cast<uint32_t>(b.binding));
             }
         }
         if (lo == UINT32_MAX || hi >= shift || hi + shift >= kMaxGroup0Binding) {
@@ -3488,7 +3575,7 @@ size_t shift_legacy_fragment_bindings(StageReflectionIndex* index, uint32_t shif
         }
         for (ReflectedBinding& b : r.bindings) {
             if (b.group == 0) {
-                b.binding += shift;
+                b.binding = static_cast<uint16_t>(b.binding + shift);
             }
         }
         r.group0_binding_shift = shift;
@@ -3581,23 +3668,23 @@ bool join_pipeline_layout(const d3d::RootSignatureDesc& rs, bool compute, const 
                     case ReflectedSource::RootDescriptor:
                     case ReflectedSource::CbvIndexedSamplerHeap:
                     case ReflectedSource::CbvIndexedResourceHeap:
-                        note_sgpr(b.user_sgpr);
-                        if (b.cb_index_stride != 0) {
-                            note_sgpr(b.cb_index_user_sgpr);
+                        note_sgpr(b.user_sgpr());
+                        if (b.cb_index_stride() != 0) {
+                            note_sgpr(b.cb_index_user_sgpr());
                         }
                         break;
                     case ReflectedSource::LaneIndexedSamplerHeap:
                     case ReflectedSource::LaneIndexedResourceHeap:
-                        if (b.lane_has_window_base) {
-                            note_sgpr(b.user_sgpr);
-                            if (b.cb_index_stride != 0) {
-                                note_sgpr(b.cb_index_user_sgpr);
+                        if (b.lane_has_window_base()) {
+                            note_sgpr(b.user_sgpr());
+                            if (b.cb_index_stride() != 0) {
+                                note_sgpr(b.cb_index_user_sgpr());
                             }
                         }
                         break;
                     case ReflectedSource::SamplerHeap:
                     case ReflectedSource::ResourceHeap:
-                        note_sgpr(b.heap_index_sgpr);
+                        note_sgpr(b.heap_index_sgpr());
                         break;
                     case ReflectedSource::StaticSampler:
                     case ReflectedSource::InlineSampler:
@@ -3862,7 +3949,7 @@ bool join_vertex_inputs(const StageReflection& vs, const pso::D3D12InputElementD
             d.location = in.location;
             d.constant_default = true;
             d.offset = in.component_type == ReflectedComponentType::F32 ? 0u : pso::kDefaultVertexIntOffset;
-            d.format = dword_format(in.component_type, std::min(std::max(in.components, 1u), 4u));
+            d.format = dword_format(in.component_type, std::min(std::max(static_cast<uint32_t>(in.components), 1u), 4u));
             fetches.push_back(d);
             ++defaulted;
             continue;
@@ -3935,7 +4022,7 @@ bool join_vertex_inputs(const StageReflection& vs, const pso::D3D12InputElementD
             const uint32_t rel = in.byte_offset - hit->offset;
             const uint32_t dw_have = dword_components(hit->format);
             const uint32_t h_have = half_components(hit->format);
-            const uint32_t want = std::min(std::max(in.components, 1u), 4u);
+            const uint32_t want = std::min(std::max(static_cast<uint32_t>(in.components), 1u), 4u);
             if (dw_have != 0 && rel % 4u == 0 && in.byte_offset % 4u == 0) {
                 ReflectedComponentType hit_cls;
                 element_class(hit->format, &hit_cls);
@@ -4234,6 +4321,179 @@ std::string_view unresolved_reason_string(uint16_t reason_id) noexcept {
         return std::string_view(s.text, s.len);
     }
     return {};
+}
+
+namespace {
+
+// Lock-free-read, mutex-deduplicated chunked interning pool for rare/extended binding payloads.
+// Chunks are never moved or reallocated once published via release-store, so concurrent lookups
+// from any thread are lock-free O(1) array loads with acquire semantics.
+template <typename T, typename HashFn, uint32_t kChunkBits, uint32_t kMaxChunks>
+class DeduplicatedChunkPool {
+public:
+    static constexpr uint32_t kChunkSize = 1u << kChunkBits;
+    static constexpr uint32_t kChunkMask = kChunkSize - 1u;
+    static constexpr uint32_t kMaxEntries = kChunkSize * kMaxChunks;
+
+    struct Chunk {
+        T items[kChunkSize];
+    };
+
+    DeduplicatedChunkPool() {
+        for (auto& c : chunks_) {
+            c.store(nullptr, std::memory_order_relaxed);
+        }
+    }
+
+    ~DeduplicatedChunkPool() {
+        const uint32_t n = chunk_count_.load(std::memory_order_relaxed);
+        for (uint32_t i = 0; i < n; ++i) {
+            delete chunks_[i].load(std::memory_order_relaxed);
+        }
+    }
+
+    uint32_t intern(const T& value) noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto it = dedup_.find(value);
+        if (it != dedup_.end()) {
+            return it->second;
+        }
+        const uint32_t idx = count_.load(std::memory_order_relaxed);
+        if (idx >= kMaxEntries) {
+            return 0;  // bounded cap guard (never reached in practice)
+        }
+        const uint32_t ci = idx >> kChunkBits;
+        const uint32_t slot = idx & kChunkMask;
+        Chunk* chunk = chunks_[ci].load(std::memory_order_relaxed);
+        if (chunk == nullptr) {
+            chunk = new Chunk{};
+            chunks_[ci].store(chunk, std::memory_order_release);
+            chunk_count_.store(ci + 1u, std::memory_order_release);
+        }
+        chunk->items[slot] = value;
+        const uint32_t id = idx + 1u;  // 1-based id; 0 = default
+        count_.store(id, std::memory_order_release);
+        dedup_.emplace(value, id);
+        return id;
+    }
+
+    const T* lookup(uint32_t id) const noexcept {
+        if (id == 0) {
+            return nullptr;
+        }
+        const uint32_t idx = id - 1u;
+        if (idx >= count_.load(std::memory_order_acquire)) {
+            return nullptr;
+        }
+        const Chunk* chunk = chunks_[idx >> kChunkBits].load(std::memory_order_acquire);
+        if (chunk == nullptr) {
+            return nullptr;
+        }
+        return &chunk->items[idx & kChunkMask];
+    }
+
+    uint32_t size() const noexcept { return count_.load(std::memory_order_acquire); }
+
+    size_t allocated_bytes() const noexcept {
+        return static_cast<size_t>(chunk_count_.load(std::memory_order_acquire)) * sizeof(Chunk);
+    }
+
+private:
+    std::array<std::atomic<Chunk*>, kMaxChunks> chunks_{};
+    std::atomic<uint32_t> chunk_count_{0};
+    std::atomic<uint32_t> count_{0};
+    std::mutex mu_;
+    std::unordered_map<T, uint32_t, HashFn> dedup_;
+};
+
+struct InlineSamplerKey {
+    std::array<uint32_t, 4> words{};
+    bool operator==(const InlineSamplerKey&) const noexcept = default;
+};
+
+struct InlineSamplerKeyHash {
+    size_t operator()(const InlineSamplerKey& k) const noexcept {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (uint32_t w : k.words) {
+            h ^= w;
+            h *= 0x100000001b3ull;
+        }
+        return static_cast<size_t>(h ^ (h >> 33));
+    }
+};
+
+struct BindingExtHash {
+    size_t operator()(const ReflectedBindingExt& e) const noexcept {
+        auto mix = [](uint64_t h, uint64_t v) noexcept {
+            h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+            return h;
+        };
+        uint64_t h = 0x517cc1b727220a95ull;
+        h = mix(h, (uint64_t{e.user_sgpr} << 32) | e.table_byte_offset);
+        h = mix(h, (uint64_t{e.static_sampler} << 32) | e.heap_base_sgpr);
+        h = mix(h, (uint64_t{e.heap_stride} << 32) | e.heap_index_sgpr);
+        h = mix(h, (uint64_t{e.heap_shift} << 32) | e.cb_byte_offset);
+        h = mix(h, (uint64_t{e.cb_bit_offset} << 32) | e.cb_mask);
+        h = mix(h, (uint64_t{e.cb_index_user_sgpr} << 32) | e.cb_index_stride);
+        h = mix(h, (uint64_t{e.lane_max_count} << 32) | (uint64_t{static_cast<uint8_t>(e.cbv)} << 24) |
+                       (uint64_t{e.lane_has_window_base ? 1u : 0u} << 16) | e.unresolved_reason_id);
+        return static_cast<size_t>(h ^ (h >> 33));
+    }
+};
+
+using InlineSamplerPool = DeduplicatedChunkPool<InlineSamplerKey, InlineSamplerKeyHash, 8u, 256u>;
+using BindingExtPool = DeduplicatedChunkPool<ReflectedBindingExt, BindingExtHash, 9u, 1024u>;
+
+InlineSamplerPool& inline_sampler_pool() noexcept {
+    static InlineSamplerPool pool;
+    return pool;
+}
+
+BindingExtPool& binding_ext_pool() noexcept {
+    static BindingExtPool pool;
+    return pool;
+}
+
+}  // namespace
+
+namespace detail {
+
+uint32_t intern_inline_sampler_words(const uint32_t words[4]) noexcept {
+    if (words[0] == 0 && words[1] == 0 && words[2] == 0 && words[3] == 0) {
+        return 0;
+    }
+    InlineSamplerKey key{{words[0], words[1], words[2], words[3]}};
+    return inline_sampler_pool().intern(key);
+}
+
+std::array<uint32_t, 4> lookup_inline_sampler_words(uint32_t id) noexcept {
+    const InlineSamplerKey* k = inline_sampler_pool().lookup(id);
+    return k != nullptr ? k->words : std::array<uint32_t, 4>{0, 0, 0, 0};
+}
+
+uint32_t intern_binding_ext(const ReflectedBindingExt& ext) noexcept {
+    static const ReflectedBindingExt kDefault{};
+    if (ext == kDefault) {
+        return 0;
+    }
+    return binding_ext_pool().intern(ext);
+}
+
+const ReflectedBindingExt& lookup_binding_ext(uint32_t id) noexcept {
+    static const ReflectedBindingExt kDefault{};
+    const ReflectedBindingExt* p = binding_ext_pool().lookup(id);
+    return p != nullptr ? *p : kDefault;
+}
+
+}  // namespace detail
+
+StageReflectionPoolStats stage_reflection_pool_stats() noexcept {
+    StageReflectionPoolStats s;
+    s.inline_sampler_entries = inline_sampler_pool().size();
+    s.extended_source_entries = binding_ext_pool().size();
+    s.inline_sampler_bytes = inline_sampler_pool().allocated_bytes();
+    s.extended_source_bytes = binding_ext_pool().allocated_bytes();
+    return s;
 }
 
 UnresolvedReasonSummary summarize_unresolved_reasons(const StageReflectionIndex& index) noexcept {
