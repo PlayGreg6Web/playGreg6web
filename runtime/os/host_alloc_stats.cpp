@@ -140,10 +140,13 @@ std::string tags_provider(uint64_t mi_committed) {
 
 [[maybe_unused]] const bool registered = [] {
     // Return freed shader/Tint/DXC compile segments promptly to Windows instead of holding multi-GiB
-    // private commit in mimalloc arenas; mi_option_set_default still respects explicit MIMALLOC_* env
-    // overrides.
-    mi_option_set_default(mi_option_purge_delay, 25);
+    // private commit in mimalloc arenas: keep the 10 ms purge delay, decommit on purge, purge
+    // abandoned arena segments immediately on thread exit, and drop the 10x arena purge multiplier.
+    // mi_option_set_default still respects explicit MIMALLOC_* environment overrides.
+    mi_option_set_default(mi_option_purge_delay, 10);
     mi_option_set_default(mi_option_purge_decommits, 1);
+    mi_option_set_default(mi_option_abandoned_page_purge, 1);
+    mi_option_set_default(mi_option_arena_purge_mult, 1);
     enable_tags();
     playgta6::os::set_host_alloc_stats_provider(&provider);
     playgta6::os::set_host_alloc_collect_provider(&collect_provider);
