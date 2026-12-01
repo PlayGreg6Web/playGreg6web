@@ -123,6 +123,20 @@ class SessionTests(unittest.TestCase):
         self.assertIn("verdict: ok", out)
         self.assertNotIn("HOST BUSY", out)
 
+    def test_side_env_reaches_only_that_side(self):
+        rc, out, _, boots = self.run_main(lambda n: fake_report(), extra=["--control-env", "X_SWITCH=0", "--control-env", "Y=a=b"])
+        self.assertEqual(rc, 0, out)
+        for cmd, env in boots.calls:
+            side = "control" if "control" in cmd[cmd.index("--name") + 1] else "candidate"
+            self.assertEqual(env.get("X_SWITCH"), "0" if side == "control" else None)
+            self.assertEqual(env.get("Y"), "a=b" if side == "control" else None)
+
+    def test_bad_side_env_is_a_usage_error(self):
+        rc, _, err, boots = self.run_main(lambda n: fake_report(), extra=["--candidate-env", "NOEQUALS"])
+        self.assertEqual(rc, 2)
+        self.assertIn("--candidate-env wants KEY=VALUE", err)
+        self.assertEqual(boots.calls, [])
+
     def test_runs_see_the_lock_as_held_by_the_session(self):
         seen = {}
 

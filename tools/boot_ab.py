@@ -9,7 +9,8 @@ Everything after `--` is given to tools/run_native_boot.py for every run (preset
 --max-ms, ...), so both sides get the same flags; only the per-side options below differ. A/A (the same harness
 twice) is allowed and shows the noise floor. Per-side options: --control-harness / --candidate-harness (run_native_boot
 --harness), --control-build-dir / --candidate-build-dir (--build-dir), --control-args / --candidate-args (a quoted
-string of further run_native_boot options).
+string of further run_native_boot options), --control-env / --candidate-env (KEY=VALUE set in that side's runs only, for
+a same-binary A/B of an environment switch; repeatable).
 
 The whole session holds the machine-wide boot lock (tools/boot_lock.py) once, so no other boot starts between the
 control and the candidate; the runs inherit it (boot-report.json `boot_lock.inherited`). --no-boot-lock skips it.
@@ -102,6 +103,11 @@ def heavy_processes(procs: Sequence[tuple[int, str]], patterns: Sequence[str] = 
     return sorted(found)
 
 
+def side_env(opts: argparse.Namespace, side: str) -> dict[str, str]:
+    """Environment variables of one side's runs (--<side>-env KEY=VALUE)."""
+    return dict(item.split("=", 1) for item in getattr(opts, f"{side}_env"))
+
+
 def run_command(opts: argparse.Namespace, side: str, name: str, shared: Sequence[str]) -> list[str]:
     """run_native_boot.py command line of one run: shared options, then the side's, then name / runs dir / lock."""
     shared = list(shared)
@@ -131,7 +137,7 @@ def execute(opts: argparse.Namespace, shared: Sequence[str], runner: Runner, env
         res = RunResult(side, n, f"{opts.prefix}-{side}-{n}")
         res.foreign = heavy_processes(lister(), patterns, own)
         print(f"[ab] {res.name} ({len(results) + 1}/{opts.repeats * 2})", file=out, flush=True)
-        res.code = runner(run_command(opts, side, res.name, shared), env)
+        res.code = runner(run_command(opts, side, res.name, shared), {**env, **side_env(opts, side)})
         res.foreign = sorted(set(res.foreign) | set(heavy_processes(lister(), patterns, own)))
         res.report_path = Path(opts.runs_dir) / res.name / "boot-report.json"
         try:
@@ -297,6 +303,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         p.add_argument(f"--{side}-build-dir", type=Path, help=f"{side} build dir (run_native_boot --build-dir)")
         p.add_argument(f"--{side}-args", action="append", default=[], metavar="STR",
                        help=f"more run_native_boot options for the {side} only (one quoted string; repeatable)")
+        p.add_argument(f"--{side}-env", action="append", default=[], metavar="KEY=VALUE",
+                       help=f"environment variable for the {side} runs only (repeatable)")
         p.add_argument(f"--{side}-run", action="append", default=[], metavar="RUN",
                        help=f"a finished {side} run dir / boot-report.json to compare instead of booting (repeatable)")
     p.add_argument("--repeats", type=int, default=2, metavar="N", help="runs per side (default 2)")
@@ -334,6 +342,10 @@ def main(argv: Sequence[str] | None = None, runner: Runner = subprocess_runner, 
         lo, hi = bc.parse_draws(opts.draws)
         if opts.repeats < 1:
             raise ValueError("--repeats must be at least 1")
+        for side in SIDES:
+            for item in getattr(opts, f"{side}_env"):
+                if "=" not in item or item.startswith("="):
+                    raise ValueError(f"--{side}-env wants KEY=VALUE, got {item!r}")
         if existing and not (opts.control_run and opts.candidate_run):
             raise ValueError("--control-run and --candidate-run go together")
         if not existing and not shared and not opts.dry_run:
