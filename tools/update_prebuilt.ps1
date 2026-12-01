@@ -6,7 +6,7 @@
   breaks it. Writes prebuilt.json (source commit) into the build. Play it with: .\tools\play_native.ps1 -Prebuilt
   With -Web: the same for the browser build (tools/play_local.ps1 -Prebuilt); dir -Dir, else $env:PLAYGTA6_PREBUILT_WEB_DIR,
   else <data root>\prebuilt-web (-DataRoot / $env:PLAYGTA6_DATA_ROOT), else %LOCALAPPDATA%\playgta6\prebuilt-web. Also needs a shader pack: -ShaderPack, else derived from the std pack (-StdPack / PLAYGTA6_NATIVE_SHADER_PACK, tools/subset_wgsl_pack.py), else PLAYGTA6_SHADER_PACK; and emsdk;
-  reuses the lift cache and the previous object cache.
+  reuses the lift cache and the previous object cache. -Jobs N caps the parallel build jobs of the browser build (default: CPU count).
   Smoke gate (native): after the build, one headless ~75 s menu-flow boot (--live-executor, no window) runs from the new copy; it is
   swapped in only if it reached presents > 0 and ended on no fault or a known hard stop (tools/prebuilt_smoke.py). Otherwise the old
   prebuilt stays, the new one is left as <dir>.new, and the stop line and run dir are printed. -SkipSmoke opts out; -DryRun prints the plan.
@@ -31,6 +31,7 @@ param(
     [switch]$SkipSmoke,
     [switch]$StockDawn,
     [switch]$FetchWinSdk,
+    [int]$Jobs = 0,
     [string]$DataRoot = "",
     [switch]$DryRun
 )
@@ -88,9 +89,10 @@ if ($Web) {
     if (Test-Path -LiteralPath $target) { $seed = @("--seed-from", $target) }
     Invoke-Native python (Join-Path $PSScriptRoot "prebuilt_web.py") prepare --repo $repo --dest $tmp @seed
     if ($LASTEXITCODE -ne 0) { throw "prepare failed" }
+    $jobsArgs = @(); if ($Jobs -gt 0) { $jobsArgs = @("--jobs", "$Jobs") }  # cap parallel compile/link jobs (default: CPU count)
     Push-Location $repo
     try {
-        Invoke-Native python tools/run_browser_boot.py --build-only --exe $Exe --game-dir $GameDir --shader-pack $ShaderPack `
+        Invoke-Native python tools/run_browser_boot.py --build-only --exe $Exe --game-dir $GameDir --shader-pack $ShaderPack @jobsArgs `
             --build-dir (Join-Path $tmp "build") --boot-dir (Join-Path $tmp "boot") `
             --out-dir (Join-Path $tmp "web\dist") --web-dir (Join-Path $tmp "web")
         if ($LASTEXITCODE -ne 0) { throw "build failed (existing prebuilt left untouched; partial build in $tmp)" }

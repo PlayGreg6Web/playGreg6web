@@ -195,7 +195,7 @@ Build once (hours the first time, incremental after; never starts Chrome), then 
 ```
 The directory is `-Dir` (update) / `-PrebuiltDir` (play), else `$env:PLAYGTA6_PREBUILT_WEB_DIR`, else `%LOCALAPPDATA%\playgta6\prebuilt-web`; it holds
 `web/`, `boot/`, `build/` (staged shader pack, caches) and `prebuilt.json` (the source commit). It reuses the lift cache and
-the previous object cache, so refreshes are incremental. `tools/run_browser_boot.py --build-only` runs just the build stages
+the previous object cache, so refreshes are incremental. `-Jobs N` caps the parallel build jobs (default: CPU count). `tools/run_browser_boot.py --build-only` runs just the build stages
 (no server, no Chrome); `--web-dir` serves a web root other than `<repo>/web`.
 `-InputScript` defaults to `calibration-skip` (`-InputScript none` turns it off). `-ShaderPack` defaults to
 `$env:PLAYGTA6_SHADER_PACK`, else `work/splash.wgsl.pack`; if none exists the script prints the build command and stops.
