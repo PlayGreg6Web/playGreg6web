@@ -30,6 +30,10 @@ public:
         }
     }
     void reset_and_shrink(size_t max_retain_bytes = 0);
+    // clear(), and gives back what a past burst left: when the capacity is over 4x the recording just
+    // cleared and over `floor`, keeps 2x that recording (at least `floor`). A steady recording stays within
+    // 2x of its size by doubling, so it is never trimmed and never regrows.
+    void clear_and_trim(size_t floor);
     void append_raw(const void* bytes, size_t byte_size);
 
     void nop() { write_empty_packet(GpuOpcode::Nop); }

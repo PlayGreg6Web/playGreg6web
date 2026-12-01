@@ -86,6 +86,15 @@ void CommandEncoder::reset_and_shrink(size_t max_retain_bytes) {
     }
 }
 
+void CommandEncoder::clear_and_trim(size_t floor) {
+    const size_t used = size_;
+    if (capacity_ > floor && capacity_ / 4 > used) {
+        reset_and_shrink(used > floor / 2 ? used * 2 : floor);
+    } else {
+        clear();
+    }
+}
+
 void CommandEncoder::append_raw(const void* bytes, size_t byte_size) {
     if (bytes == nullptr || byte_size == 0) {
         return;

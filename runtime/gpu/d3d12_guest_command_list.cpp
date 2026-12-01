@@ -1884,7 +1884,10 @@ Resource* CommandList::resource(const InterfaceArg<IResourceHost>& arg) const {
 }
 
 void CommandList::reset(PipelineState* initial_state) {
-    encoder_.clear();
+    // A list keeps its encoder between recordings; one burst (a load-time upload) left it at its largest
+    // recording for good, ~0.9 GiB of malloc over the lists of a boot (#2419).
+    constexpr size_t kListEncoderFloor = size_t{256} << 10;
+    encoder_.clear_and_trim(kListEncoderFloor);
     deferred_.clear();
     immediate_writes_.clear();
     readbacks_.clear();

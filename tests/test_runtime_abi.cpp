@@ -1170,6 +1170,27 @@ void test_g76_command_encoder_buffer_lifecycle() {
     CHECK(enc.size() == sizeof(GpuPacketHeader));
     CHECK(enc.capacity() >= CommandEncoder::kMinCapacity);
     CHECK(enc.data() != nullptr);
+
+    // clear_and_trim: a steady recording keeps its buffer; what a burst left goes back to 2x the last one.
+    {
+        CommandEncoder list;
+        std::vector<uint8_t> bytes(300000, 0x5a);
+        list.append_raw(bytes.data(), bytes.size());  // steady: capacity within 2x of the recording
+        const size_t steady_cap = list.capacity();
+        const uint8_t* steady_ptr = list.data();
+        list.clear_and_trim(65536);
+        CHECK(list.empty() && list.capacity() == steady_cap && list.data() == steady_ptr);
+        list.reserve(size_t{8} << 20);  // a burst
+        list.append_raw(bytes.data(), 100000);
+        list.clear_and_trim(65536);
+        CHECK(list.empty() && list.capacity() == 200000);
+        list.append_raw(bytes.data(), 1000);
+        list.clear_and_trim(65536);  // far below the floor: back to the floor
+        CHECK(list.empty() && list.capacity() == 65536);
+        list.append_raw(bytes.data(), 100);
+        list.clear_and_trim(65536);  // at the floor: kept
+        CHECK(list.empty() && list.capacity() == 65536);
+    }
 }
 
 void test_g76_nop_padded_and_patch() {
