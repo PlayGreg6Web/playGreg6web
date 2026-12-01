@@ -14785,6 +14785,9 @@ std::unique_ptr<NativeExecutor> NativeExecutor::create(const ExecutorOptions& op
     g_shader_jobs_stop.store(false, std::memory_order_relaxed);
     g_slot_timeouts.store(0, std::memory_order_relaxed);
     impl->options = options;
+    // PG6_FORCE_WARP=1: Dawn's software adapter even where the caller did not ask for it (GPU-less CI, a test run that must not
+    // touch the real GPU).
+    if (const char* w = std::getenv("PG6_FORCE_WARP"); w && w[0] == '1') impl->options.force_fallback_adapter = true;
     impl->journal_init_budget();
     {
         // Env overrides for diagnosis (PG6_PIPELINE_WAIT_MS / PG6_PIPELINE_WAIT_FULLSCREEN_MS: ms, "inf", "0").

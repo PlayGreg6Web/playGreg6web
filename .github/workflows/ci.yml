@@ -140,6 +140,9 @@ jobs:
   native-executor-windows:
     name: Native Executor Build (Dawn, Windows)
     runs-on: windows-latest
+    env:
+      # The runner has no GPU: every executor the tests create uses Dawn's WARP software adapter, explicitly.
+      PG6_FORCE_WARP: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Check HTTP range cache replacement on Windows
@@ -158,7 +161,17 @@ jobs:
       # The Linux job skips every Windows-only branch (lazy commit, write tracking, the D3D12 export
       # surface, minidumps); the full suite runs here against the same build. GPU tests skip without an adapter.
       - name: Run all runtime unit tests (Windows paths) and executor tests
-        run: ctest --test-dir build-native-exec -C Release --output-on-failure --parallel 4 --timeout 300
+        run: ctest --test-dir build-native-exec -C Release --output-on-failure --parallel 4 --timeout 300 -E "test_native_exec_(warp_correctness|gpu_stall)"
+      # The WARP executor suites run one at a time (the stall watch is timing based) and a skip fails the step: they are the
+      # regression net for the executor (pass splits, submit cuts, replay/join, alias sharing, byte-exact vs a CPU model;
+      # GPU stall stop + recover). This job is not a required check; making it one is a repository setting.
+      - name: WARP executor suites (correctness + GPU stall watch e2e), must run, not skip
+        env:
+          PG6_RUN_GPU_STALL_E2E: "1"
+        run: |
+          ctest --test-dir build-native-exec -C Release --output-on-failure --timeout 240 -R "test_native_exec_(warp_correctness|gpu_stall)" | Tee-Object -Variable out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (($out | Out-String) -match "Skipped|Not Run") { throw "a WARP executor suite was skipped" }
       - name: E2E smoke on the WARP software adapter (replay, digests, PNG dump, native_replay_compare --self-check)
         run: python tests/native_exec_warp_smoke.py --exec build-native-exec/Release/pg6_native_exec.exe --gen build-native-exec/Release/gen_native_exec_trace.exe
 
