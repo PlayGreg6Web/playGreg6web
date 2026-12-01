@@ -38,6 +38,9 @@ inline constexpr uint16_t kAliasScratchNumClasses = 219;
 inline constexpr uint64_t kAliasScratchDefaultSoftBudgetBytes = uint64_t{64} << 20;  // 64 MiB
 inline constexpr uint64_t kAliasScratchDefaultIdleFrames = 16;
 inline constexpr uint64_t kAliasScratchPressureMinIdleFrames = 2;
+inline constexpr uint64_t kAliasScratchUrgentBytes = uint64_t{128} << 20;           // 128 MiB
+inline constexpr uint64_t kAliasScratchVramPressureBytes = uint64_t{1800} << 20;    // 1.8 GiB
+inline constexpr uint64_t kAliasScratchTrimDawnMinFreedBytes = uint64_t{32} << 20;  // 32 MiB
 
 struct AliasScratchClass {
     uint16_t index = 0;  // [0, kAliasScratchNumClasses) when bytes != 0
@@ -81,6 +84,29 @@ struct AliasScratchPolicy {
     uint64_t idle_frames = kAliasScratchDefaultIdleFrames;
     uint64_t pressure_min_idle_frames = kAliasScratchPressureMinIdleFrames;
 };
+
+// Computes the effective post-submit trim policy for the alias scratch pool.
+// Normally preserves 2-frame in-flight protection for small working sets, but drops
+// `pressure_min_idle_frames` to 0 for immediate post-submit eviction when live scratch
+// bytes exceed max(soft_budget_bytes, 128 MiB) or when live_bytes > soft_budget_bytes
+// while Dawn's allocator footprint is under VRAM pressure (>= 1.8 GiB).
+constexpr AliasScratchPolicy alias_scratch_effective_policy(uint64_t live_bytes,
+                                                            uint64_t soft_budget_bytes,
+                                                            uint64_t idle_frames,
+                                                            uint64_t allocator_allocated_bytes = 0) noexcept {
+    const uint64_t clamped_idle =
+        idle_frames < kAliasScratchPressureMinIdleFrames ? kAliasScratchPressureMinIdleFrames : idle_frames;
+    const uint64_t urgent_threshold =
+        soft_budget_bytes > kAliasScratchUrgentBytes ? soft_budget_bytes : kAliasScratchUrgentBytes;
+    const bool urgent =
+        live_bytes > urgent_threshold ||
+        (live_bytes > soft_budget_bytes && allocator_allocated_bytes >= kAliasScratchVramPressureBytes);
+    return AliasScratchPolicy{
+        soft_budget_bytes,
+        clamped_idle,
+        urgent ? uint64_t{0} : kAliasScratchPressureMinIdleFrames,
+    };
+}
 
 struct AliasScratchStats {
     uint64_t live_count = 0;

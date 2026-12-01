@@ -21,6 +21,7 @@
 #include "gpu/native_exec/clear_model.h"
 #include "gpu/native_exec/dispatch_watch_model.h"
 #include "gpu/native_exec/adapter_model.h"
+#include "gpu/native_exec/alias_scratch_model.h"
 #include "gpu/native_exec/binding_fit_model.h"
 #include "gpu/native_exec/error_scope_model.h"
 #include "gpu/native_exec/fragment_outputs_model.h"
@@ -4104,6 +4105,101 @@ void test_shader_module_lru() {
     CHECK(lru.empty() && lru.size() == 0 && !lru.contains(5));
 }
 
+void test_alias_scratch_urgent_trim() {
+    constexpr uint64_t kMiB = uint64_t{1} << 20;
+    struct MockBuf {
+        uint64_t id = 0;
+        uint64_t bytes = 0;
+    };
+    uint64_t next_id = 1;
+    auto factory = [&](uint64_t bytes) { return MockBuf{next_id++, bytes}; };
+
+    // 1. Policy selection thresholds (alias_scratch_effective_policy).
+    {
+        // Small pool over tiny soft budget without VRAM pressure keeps 2-frame protection.
+        const AliasScratchPolicy p = alias_scratch_effective_policy(10240, 2048, 16, 256 * kMiB);
+        CHECK(p.soft_budget_bytes == 2048);
+        CHECK(p.idle_frames == 16);
+        CHECK(p.pressure_min_idle_frames == kAliasScratchPressureMinIdleFrames);
+    }
+    {
+        // Oversized burst (> max(soft_budget, 128 MiB)) switches to immediate post-submit eviction (0 frames).
+        const AliasScratchPolicy p = alias_scratch_effective_policy(192 * kMiB, 64 * kMiB, 16, 0);
+        CHECK(p.soft_budget_bytes == 64 * kMiB);
+        CHECK(p.idle_frames == 16);
+        CHECK(p.pressure_min_idle_frames == 0);
+    }
+    {
+        // Respects a larger explicit soft budget (192 MiB <= max(256 MiB, 128 MiB)).
+        const AliasScratchPolicy p = alias_scratch_effective_policy(192 * kMiB, 256 * kMiB, 1, 0);
+        CHECK(p.idle_frames == kAliasScratchPressureMinIdleFrames);
+        CHECK(p.pressure_min_idle_frames == kAliasScratchPressureMinIdleFrames);
+    }
+    {
+        // Over soft budget under Dawn VRAM pressure (>= 1.8 GiB) also triggers immediate eviction.
+        const AliasScratchPolicy p =
+            alias_scratch_effective_policy(80 * kMiB, 64 * kMiB, 16, kAliasScratchVramPressureBytes);
+        CHECK(p.pressure_min_idle_frames == 0);
+    }
+
+    // 2. AliasScratchPool::trim_idle with pressure_min_idle_frames == 0:
+    //    evicts age == 0 non-borrowed entries largest-first on equal frame down to soft_budget_bytes,
+    //    while strictly preserving actively borrowed buffers.
+    AliasScratchPool<MockBuf> pool;
+    pool.begin_dispatch();
+    const MockBuf keep_borrowed = pool.acquire(16 * kMiB, 10, factory);  // 16 MiB
+    const MockBuf keep_steady = pool.acquire(30 * kMiB, 10, factory);    // 32 MiB
+    const MockBuf spike_a = pool.acquire(180 * kMiB, 10, factory);       // 192 MiB
+    const MockBuf spike_b = pool.acquire(180 * kMiB, 10, factory);       // 192 MiB
+    pool.end_dispatch();
+    CHECK(keep_borrowed.bytes == 16 * kMiB && keep_steady.bytes == 32 * kMiB);
+    CHECK(spike_a.bytes == 192 * kMiB && spike_b.bytes == 192 * kMiB);
+    CHECK(pool.live_bytes() == 432 * kMiB);
+
+    // Re-borrow the 16 MiB buffer on frame 10; all 4 entries have age == 0.
+    pool.begin_dispatch();
+    CHECK(pool.acquire(16 * kMiB, 10, factory).id == keep_borrowed.id);
+
+    std::vector<MockBuf> evicted_list;
+    const AliasScratchPolicy urgent{64 * kMiB, 16, /*pressure_min_idle_frames=*/0};
+    const size_t evicted = pool.trim_idle(/*current_frame=*/10, urgent, [&](MockBuf& b) {
+        evicted_list.push_back(b);
+    });
+    // Both 192 MiB spikes evicted immediately (largest first on frame 10 tie);
+    // 16 MiB borrowed + 32 MiB steady = 48 MiB <= 64 MiB remain intact.
+    CHECK(evicted == 2);
+    CHECK(evicted_list.size() == 2);
+    CHECK(evicted_list[0].bytes == 192 * kMiB);
+    CHECK(evicted_list[1].bytes == 192 * kMiB);
+    CHECK(pool.live_count() == 2);
+    CHECK(pool.live_bytes() == 48 * kMiB);
+    CHECK(pool.stats().evictions == 2);
+    CHECK(pool.stats().evicted_bytes == 384 * kMiB);
+
+    // Tightening soft budget to 0 MiB while 16 MiB is still borrowed evicts only the non-borrowed
+    // 32 MiB buffer and preserves the borrowed 16 MiB buffer without looping.
+    evicted_list.clear();
+    const size_t evicted2 =
+        pool.trim_idle(/*current_frame=*/10, AliasScratchPolicy{0, 16, 0}, [&](MockBuf& b) {
+            evicted_list.push_back(b);
+        });
+    CHECK(evicted2 == 1);
+    CHECK(evicted_list.size() == 1 && evicted_list[0].id == keep_steady.id);
+    CHECK(pool.live_count() == 1);
+    CHECK(pool.live_bytes() == 16 * kMiB);
+
+    pool.end_dispatch();
+    // Once unborrowed, soft_budget == 0 with pressure_min_idle_frames == 0 evicts it immediately.
+    evicted_list.clear();
+    const size_t evicted3 =
+        pool.trim_idle(/*current_frame=*/10, AliasScratchPolicy{0, 16, 0}, [&](MockBuf& b) {
+            evicted_list.push_back(b);
+        });
+    CHECK(evicted3 == 1);
+    CHECK(evicted_list.size() == 1 && evicted_list[0].id == keep_borrowed.id);
+    CHECK(pool.live_count() == 0 && pool.live_bytes() == 0);
+}
+
 int main() {
     test_memory_model();
     test_present_model();
@@ -4168,6 +4264,7 @@ int main() {
     test_pipeline_join_model();
     test_compile_cap_model();
     test_shader_module_lru();
+    test_alias_scratch_urgent_trim();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

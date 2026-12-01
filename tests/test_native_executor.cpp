@@ -6586,6 +6586,251 @@ void test_alias_scratch_pool_lifecycle() {
     run_lifecycle(2048, 16, 2);
 }
 
+// Pre-dispatch read-only alias snapshots are reused as `base` for twin writers on the same buffer
+// (saving one full-size scratch buffer + copy per twin writer, including sub-range `base_offset`).
+void test_alias_ro_snapshot_shared_as_twin_base() {
+    // Case A: ro + w0 + w1 over the same full 1024 B range -> 2 scratch buffers (ro/base + cur), not 3.
+    {
+        ExecutorOptions opts;
+        opts.width = kW;
+        opts.height = kH;
+        NativeExecutor::CreateStatus status;
+        std::string error;
+        auto ex = NativeExecutor::create(opts, &status, &error);
+        CHECK(ex != nullptr);
+        if (!ex) return;
+
+        constexpr uint32_t kBufBytes = 1024;
+        const uint32_t buf = 9756, shader = 9757, bgl0 = 9758, pl = 9759, pipe = 9760, bg0 = 9761;
+        gpu::CommandEncoder setup;
+        setup.create_buffer(buf, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst | GpuBufferUsage::CopySrc, kBufBytes);
+        std::vector<uint32_t> init(kBufBytes / 4, 0u);
+        for (uint32_t i = 0; i < 8; ++i) init[i] = i + 1;
+        setup.write_buffer(buf, 0, init.data(), kBufBytes);
+        setup.create_shader_module(shader, GpuShaderStage::Compute,
+                                   "@group(0) @binding(0) var<storage, read> ro: array<u32>;\n"
+                                   "@group(0) @binding(1) var<storage, read_write> w0: array<u32>;\n"
+                                   "@group(0) @binding(2) var<storage, read_write> w1: array<u32>;\n"
+                                   "@compute @workgroup_size(4) fn cs_main(@builtin(local_invocation_index) i: u32) {\n"
+                                   "  w0[i] = ro[i] + 10u;\n"
+                                   "  w1[i + 4u] = ro[i + 4u] + 20u;\n"
+                                   "}\n");
+        create_layouts(setup, bgl0, pl,
+                       {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 2),
+                        layout_entry(1, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1),
+                        layout_entry(2, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+        GpuCreateComputePipeline2Payload cp{};
+        cp.id = pipe;
+        cp.cs_module_id = shader;
+        cp.pipeline_layout_id = pl;
+        emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+        create_bind_group(setup, bg0, bgl0,
+                          {bg_entry(0, GpuBindResourceType::Buffer, buf),
+                           bg_entry(1, GpuBindResourceType::Buffer, buf),
+                           bg_entry(2, GpuBindResourceType::Buffer, buf)});
+        run(*ex, setup);
+
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        frame.set_compute_pipeline(pipe);
+        set_bind_group2(frame, 0, bg0);
+        frame.dispatch_compute(1, 1, 1);
+        frame.dispatch_compute(1, 1, 1);
+        frame.present();
+        CHECK(run(*ex, frame) == 1);
+        ex->wait_idle();
+        ex->poll();
+
+        const ExecutorStats s = ex->stats();
+        CHECK(s.device_errors == 0);
+        CHECK(s.storage_alias_copies == 2);
+        CHECK(s.storage_alias_twin_writers == 2);
+        // Sharing ro's snapshot as w1's `base` allocates only 2 x 1024 B buffers instead of 3.
+        CHECK(s.alias_scratch_live_count == 2);
+        CHECK(s.alias_scratch_misses == 2);
+        CHECK(s.alias_scratch_hits == 2);
+        CHECK(s.alias_scratch_live_bytes == uint64_t{2} * kBufBytes);
+        std::vector<uint8_t> out;
+        std::string err;
+        const uint32_t want[8] = {21, 22, 23, 24, 45, 46, 47, 48};
+        CHECK(ex->read_buffer(buf, 0, sizeof want, &out, &err) && out.size() == sizeof want &&
+              std::memcmp(out.data(), want, sizeof want) == 0);
+    }
+
+    // Case B: sub-range twin writers w1@[256..512) and w2@[512..768) both share ro@[0..1024) as `base`
+    // via non-zero `base_offset` (256 and 512), allocating 1x 1024 B + 2x 256 B = 3 buffers (instead of 5).
+    {
+        ExecutorOptions opts;
+        opts.width = kW;
+        opts.height = kH;
+        NativeExecutor::CreateStatus status;
+        std::string error;
+        auto ex = NativeExecutor::create(opts, &status, &error);
+        CHECK(ex != nullptr);
+        if (!ex) return;
+
+        constexpr uint32_t kBufBytes = 1024;
+        const uint32_t buf = 9762, shader = 9763, bgl0 = 9764, pl = 9765, pipe = 9766, bg0 = 9767;
+        gpu::CommandEncoder setup;
+        setup.create_buffer(buf, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst | GpuBufferUsage::CopySrc, kBufBytes);
+        std::vector<uint32_t> init(kBufBytes / 4, 777u);
+        for (uint32_t i = 0; i < 4; ++i) {
+            init[i] = 100u + i;
+            init[64 + i] = 200u + i;
+            init[128 + i] = 300u + i;
+        }
+        setup.write_buffer(buf, 0, init.data(), kBufBytes);
+        setup.create_shader_module(shader, GpuShaderStage::Compute,
+                                   "@group(0) @binding(0) var<storage, read> ro: array<u32>;\n"
+                                   "@group(0) @binding(1) var<storage, read_write> w0: array<u32>;\n"
+                                   "@group(0) @binding(2) var<storage, read_write> w1: array<u32>;\n"
+                                   "@group(0) @binding(3) var<storage, read_write> w2: array<u32>;\n"
+                                   "@compute @workgroup_size(4) fn cs_main(@builtin(local_invocation_index) i: u32) {\n"
+                                   "  w0[i] = ro[i] + 1u;\n"
+                                   "  w1[i] = ro[64u + i] + 2u;\n"
+                                   "  w2[i] = ro[128u + i] + 3u;\n"
+                                   "}\n");
+        create_layouts(setup, bgl0, pl,
+                       {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 2),
+                        layout_entry(1, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1),
+                        layout_entry(2, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1),
+                        layout_entry(3, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+        GpuCreateComputePipeline2Payload cp{};
+        cp.id = pipe;
+        cp.cs_module_id = shader;
+        cp.pipeline_layout_id = pl;
+        emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+        GpuBindGroupEntry2 e0 = bg_entry(0, GpuBindResourceType::Buffer, buf);
+        GpuBindGroupEntry2 e1 = bg_entry(1, GpuBindResourceType::Buffer, buf);
+        GpuBindGroupEntry2 e2 = bg_entry(2, GpuBindResourceType::Buffer, buf);
+        e2.offset = 256;
+        e2.size = 256;
+        GpuBindGroupEntry2 e3 = bg_entry(3, GpuBindResourceType::Buffer, buf);
+        e3.offset = 512;
+        e3.size = 256;
+        create_bind_group(setup, bg0, bgl0, {e0, e1, e2, e3});
+        run(*ex, setup);
+
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        frame.set_compute_pipeline(pipe);
+        set_bind_group2(frame, 0, bg0);
+        frame.dispatch_compute(1, 1, 1);
+        frame.present();
+        CHECK(run(*ex, frame) == 1);
+        ex->wait_idle();
+        ex->poll();
+
+        const ExecutorStats s = ex->stats();
+        CHECK(s.device_errors == 0);
+        CHECK(s.storage_alias_copies == 1);
+        CHECK(s.storage_alias_twin_writers == 2);
+        CHECK(s.alias_scratch_live_count == 3);
+        CHECK(s.alias_scratch_misses == 3);
+        CHECK(s.alias_scratch_live_bytes == 1024 + 256 + 256);
+
+        std::vector<uint8_t> out;
+        std::string err;
+        CHECK(ex->read_buffer(buf, 0, kBufBytes, &out, &err) && out.size() == kBufBytes);
+        const auto* words = reinterpret_cast<const uint32_t*>(out.data());
+        for (uint32_t i = 0; i < 4; ++i) {
+            CHECK(words[i] == 101u + i);
+            CHECK(words[64 + i] == 202u + i);
+            CHECK(words[128 + i] == 303u + i);
+        }
+        // Unchanged sentinel words inside w1 and w2 ranges remain untouched by the merge kernel.
+        CHECK(words[68] == 777u);
+        CHECK(words[132] == 777u);
+    }
+}
+
+// Post-submit urgent eviction in trim_alias_scratch(): an oversized burst (> 128 MiB) is evicted
+// immediately after present()'s e.submit() instead of staying pinned across frames when used every frame.
+void test_alias_scratch_urgent_post_submit_eviction() {
+    constexpr uint64_t kMiB = uint64_t{1} << 20;
+    constexpr uint64_t kBufBytes = 65 * kMiB;      // 65 MiB -> 80 MiB sub-bucket; 2 twin buffers = 160 MiB > 128 MiB
+    constexpr uint64_t kBucketBytes = 80 * kMiB;
+
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    opts.alias_scratch_soft_budget_bytes = 64 * kMiB;
+    opts.alias_scratch_idle_frames = 16;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    CHECK(ex != nullptr);
+    if (!ex) return;
+
+    const uint32_t buf = 9770, shader = 9771, bgl0 = 9772, pl = 9773, pipe = 9774, bg0 = 9775;
+    gpu::CommandEncoder setup;
+    setup.create_buffer(buf, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst | GpuBufferUsage::CopySrc, kBufBytes);
+    const uint32_t init[4] = {1, 2, 3, 4};
+    setup.write_buffer(buf, 0, init, sizeof init);
+    setup.create_shader_module(shader, GpuShaderStage::Compute,
+                               "@group(0) @binding(0) var<storage, read_write> a: array<u32>;\n"
+                               "@group(0) @binding(1) var<storage, read_write> b: array<u32>;\n"
+                               "@compute @workgroup_size(2) fn cs_main(@builtin(local_invocation_index) i: u32) {\n"
+                               "  a[i] = a[i] + 10u;\n  b[i + 2u] = b[i + 2u] + 20u;\n}\n");
+    create_layouts(setup, bgl0, pl,
+                   {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1),
+                    layout_entry(1, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    GpuCreateComputePipeline2Payload cp{};
+    cp.id = pipe;
+    cp.cs_module_id = shader;
+    cp.pipeline_layout_id = pl;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    create_bind_group(setup, bg0, bgl0,
+                      {bg_entry(0, GpuBindResourceType::Buffer, buf), bg_entry(1, GpuBindResourceType::Buffer, buf)});
+    run(*ex, setup);
+
+    auto run_dispatch_frame = [&]() {
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        frame.set_compute_pipeline(pipe);
+        set_bind_group2(frame, 0, bg0);
+        frame.dispatch_compute(1, 1, 1);
+        frame.present();
+        CHECK(run(*ex, frame) == 1);
+    };
+
+    // Frame 0: allocates 2 x 80 MiB = 160 MiB (> 128 MiB urgent threshold); evicted immediately after submit!
+    run_dispatch_frame();
+    ex->wait_idle();
+    ex->poll();
+    {
+        const ExecutorStats s = ex->stats();
+        CHECK(s.device_errors == 0);
+        CHECK(s.alias_scratch_peak_bytes == 2 * kBucketBytes);
+        CHECK(s.alias_scratch_evictions == 2);
+        CHECK(s.alias_scratch_evicted_bytes == 2 * kBucketBytes);
+        CHECK(s.alias_scratch_live_count == 0);
+        CHECK(s.alias_scratch_live_bytes <= opts.alias_scratch_soft_budget_bytes);
+        std::vector<uint8_t> out;
+        std::string err;
+        const uint32_t want[4] = {11, 12, 23, 24};
+        CHECK(ex->read_buffer(buf, 0, sizeof want, &out, &err) && out.size() == sizeof want &&
+              std::memcmp(out.data(), want, sizeof want) == 0);
+    }
+
+    // Frame 1: re-allocates cleanly after immediate eviction and evicts again post-submit.
+    run_dispatch_frame();
+    ex->wait_idle();
+    ex->poll();
+    {
+        const ExecutorStats s = ex->stats();
+        CHECK(s.device_errors == 0);
+        CHECK(s.alias_scratch_evictions == 4);
+        CHECK(s.alias_scratch_live_count == 0);
+        CHECK(s.alias_scratch_live_bytes == 0);
+        std::vector<uint8_t> out;
+        std::string err;
+        const uint32_t want[4] = {21, 22, 43, 44};
+        CHECK(ex->read_buffer(buf, 0, sizeof want, &out, &err) && out.size() == sizeof want &&
+              std::memcmp(out.data(), want, sizeof want) == 0);
+    }
+}
+
 // A texture bound as a writable storage texture and as a sampled texture in one dispatch (Dawn: usage conflict
 // in the dispatch): the sampled side reads a twin copy, so dst = src + 7 per dispatch and no device error.
 void test_storage_texture_aliasing(NativeExecutor& ex) {
@@ -8192,6 +8437,8 @@ int main() {
     test_storage_buffer_aliasing(*ex, true);
     test_storage_buffer_two_writers(*ex);
     test_alias_scratch_pool_lifecycle();
+    test_alias_ro_snapshot_shared_as_twin_base();
+    test_alias_scratch_urgent_post_submit_eviction();
     test_storage_texture_aliasing(*ex);
     test_wide_mrt_pipeline(*ex);
     test_screenshot();

@@ -133,9 +133,12 @@ std::atomic<int64_t> g_compile_pending{0};
 CompileGate g_gate;
 std::atomic<bool> g_shader_jobs_stop{false};  // a shader job waiting for a compile slot gives up when set
 std::atomic<uint64_t> g_slot_timeouts{0};     // shader jobs that started past the cap (no slot freed in time)
-// Slots are freed when the executor thread delivers a pipeline's callback; that thread may itself be waiting for the
-// job (a draw that needs the shader), so a job waits this long for a slot and then runs anyway.
-constexpr uint64_t kShaderSlotWaitNs = 100ull * 1000000ull;
+// Slots are freed when the executor thread delivers a pipeline's callback (ProcessEvents).
+// Executor waits on shader workers pump ProcessEvents in short slices so finished async pipelines
+// release slots promptly; workers wait up to kShaderSlotWaitNs before bursting (bounded to 2x cap
+// or 8), and up to kShaderSlotHardWaitNs as an unconditional deadlock backstop.
+constexpr uint64_t kShaderSlotWaitNs = 500ull * 1000000ull;
+constexpr uint64_t kShaderSlotHardWaitNs = 1000ull * 1000000ull;
 uint64_t compiles_in_flight() {
     const int64_t n = g_gate.inflight();
     return n > 0 ? static_cast<uint64_t>(n) : 0;
@@ -3768,6 +3771,8 @@ struct NativeExecutor::Impl {
         alias_scratch_pool.clear([](wgpu::Buffer& b) {
             if (b) b.Destroy();
         });
+        alias_merges.clear();
+        alias_snaps.clear();
         alias_tex_pool.clear();
         alias_tex_used.clear();
         alias_kernel_groups.clear();
@@ -6236,7 +6241,11 @@ struct NativeExecutor::Impl {
                     if (g_shader_jobs_stop.load(std::memory_order_relaxed)) {  // the executor is going away
                         return;
                     }
-                    if (now_ns() - t0 > kShaderSlotWaitNs) {
+                    const uint64_t elapsed = now_ns() - t0;
+                    const int64_t cap = static_cast<int64_t>(g_gate.cap());
+                    const int64_t soft_burst_limit = std::max<int64_t>(cap * 2, 8);
+                    if (elapsed > kShaderSlotHardWaitNs ||
+                        (elapsed > kShaderSlotWaitNs && g_gate.inflight() < soft_burst_limit)) {
                         g_gate.begin();
                         g_slot_timeouts.fetch_add(1, std::memory_order_relaxed);
                         break;
@@ -6257,6 +6266,27 @@ struct NativeExecutor::Impl {
         return false;
     }
 
+    // Waits on `shader_workers` while pumping Dawn `ProcessEvents()` in short slices so finished
+    // async pipeline callbacks release their `g_gate` compile slots instead of starving workers.
+    template <class Pred>
+    bool wait_shader_workers_pumping(Pred ready, uint64_t timeout_ns) {
+        if (ready()) return true;
+        constexpr uint64_t kSliceNs = 2ull * 1000000ull;  // 2 ms
+        const uint64_t t0 = timeout_ns == kPipeWaitUnlimited ? 0 : now_ns();
+        for (;;) {
+            if (instance) instance.ProcessEvents();
+            if (ready()) return true;
+            uint64_t slice = kSliceNs;
+            if (timeout_ns != kPipeWaitUnlimited) {
+                const uint64_t elapsed = now_ns() - t0;
+                if (elapsed >= timeout_ns) return ready();
+                slice = std::min(slice, timeout_ns - elapsed);
+            }
+            if (shader_workers.wait(ready, slice)) return true;
+            if (!shader_workers.running()) return ready();
+        }
+    }
+
     // v1 pipelines are created synchronously: a shader a v2 pipeline already handed to a worker is
     // waited for (unbudgeted, like the sync compile it replaces).
     void shader_here_now(const ShaderRef& e) {
@@ -6264,7 +6294,7 @@ struct NativeExecutor::Impl {
         if (!shader_ready(e)) {
             const uint64_t t0 = now_ns();
             ++stats.shader_async_waits;
-            shader_workers.wait([&] { return shader_ready(e); }, kPipeWaitUnlimited);
+            wait_shader_workers_pumping([&] { return shader_ready(e); }, kPipeWaitUnlimited);
             stats.shader_async_wait_ns += now_ns() - t0;
         }
         account_worker_shader(*e);
@@ -6438,7 +6468,7 @@ struct NativeExecutor::Impl {
             if (!e.ready.load(std::memory_order_acquire)) {
                 const uint64_t t0 = now_ns();
                 ++stats.shader_async_waits;
-                shader_workers.wait([&] { return e.ready.load(std::memory_order_acquire); }, kPipeWaitUnlimited);
+                wait_shader_workers_pumping([&] { return e.ready.load(std::memory_order_acquire); }, kPipeWaitUnlimited);
                 stats.shader_async_wait_ns += now_ns() - t0;
             }
             account_worker_shader(e);
@@ -8705,7 +8735,7 @@ struct NativeExecutor::Impl {
             if (timeout_ns == 0) return false;
             const uint64_t t0 = now_ns();
             ++stats.shader_async_waits;
-            const bool ok = shader_workers.wait(ready, timeout_ns);
+            const bool ok = wait_shader_workers_pumping(ready, timeout_ns);
             stats.shader_async_wait_ns += now_ns() - t0;
             if (!ok) return false;
         }
@@ -8718,6 +8748,10 @@ struct NativeExecutor::Impl {
     bool settle_budgeted(const AsyncSlot& slot) {
         if (!slot.deferred) return true;
         const uint64_t allow = pipe_budget.allowance(slot.fullscreen);
+        if (allow == 0 && g_gate.cap() && g_gate.full()) {
+            if (instance) instance.ProcessEvents();
+            if (g_gate.full()) return false;
+        }
         const uint64_t t0 = now_ns();
         const bool built = settle(slot, allow);
         pipe_budget.charge(slot.fullscreen, now_ns() - t0);
@@ -12918,16 +12952,24 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
     // Must only run after `queue.Submit` when no unsubmitted command encoder can reference a scratch buffer.
     void trim_alias_scratch() {
         alias_scratch_pool.end_dispatch();
-        const uint64_t idle_frames =
-            std::max<uint64_t>(options.alias_scratch_idle_frames, kAliasScratchPressureMinIdleFrames);
-        const size_t evicted = alias_scratch_pool.trim_idle(
-            frame_count, options.alias_scratch_soft_budget_bytes, idle_frames, [](wgpu::Buffer& buf) {
-                if (buf) buf.Destroy();
-            });
+        const uint64_t live_before = alias_scratch_pool.live_bytes();
+        const uint64_t urgent_threshold = std::max(options.alias_scratch_soft_budget_bytes, kAliasScratchUrgentBytes);
+        uint64_t alloc_bytes = 0;
+        if (live_before > options.alias_scratch_soft_budget_bytes && live_before <= urgent_threshold && device && !lost) {
+            alloc_bytes = dawn::native::GetAllocatorMemoryInfo(device.Get()).totalAllocatedMemory;
+        }
+        const AliasScratchPolicy policy = alias_scratch_effective_policy(
+            live_before, options.alias_scratch_soft_budget_bytes, options.alias_scratch_idle_frames, alloc_bytes);
+        const size_t evicted = alias_scratch_pool.trim_idle(frame_count, policy, [](wgpu::Buffer& buf) {
+            if (buf) buf.Destroy();
+        });
         if (evicted > 0) {
             // Drop cached copy/merge bind groups so none retain references to destroyed scratch buffers
             // (or collide on a newly allocated buffer at the same pointer address).
             alias_kernel_groups.clear();
+            const uint64_t live_after = alias_scratch_pool.live_bytes();
+            const uint64_t freed = live_before > live_after ? (live_before - live_after) : 0;
+            if (freed >= kAliasScratchTrimDawnMinFreedBytes) maybe_trim_dawn_slack(true);
         }
     }
 
@@ -13061,6 +13103,13 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         wgpu::Buffer dst;
         uint64_t offset, size;
         wgpu::Buffer cur, base;
+        uint64_t base_offset = 0;
+    };
+    struct AliasSnap {
+        uint64_t buffer = 0;
+        uint64_t offset = 0;
+        uint64_t size = 0;
+        wgpu::Buffer scratch;
     };
     // resolve_buffer_aliases scratch: the bound buffer / texture bindings of the dispatch and where they come from.
     struct AliasRef {
@@ -13073,6 +13122,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
     std::vector<AliasTexBinding> alias_ts;
     std::vector<std::pair<const BgInfo*, size_t>> alias_trefs;
     std::vector<AliasMerge> alias_merges;  // after the dispatch: fold the changed words of each twin writer back
+    std::vector<AliasSnap> alias_snaps;    // pre-dispatch read-only snapshots reusable as twin-writer `base`
     struct AliasCopyKey {
         uint64_t buffer, offset, size;
         bool operator==(const AliasCopyKey&) const = default;
@@ -13148,7 +13198,9 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                 alias_merges.clear();
             } else {
                 for (const AliasMerge& m : alias_merges)
-                    alias_run_kernel(e, ak.merge, {{m.dst, m.offset, m.size}, {m.cur, 0, m.size}, {m.base, 0, m.size}}, m.size / 4);
+                    alias_run_kernel(
+                        e, ak.merge, {{m.dst, m.offset, m.size}, {m.cur, 0, m.size}, {m.base, m.base_offset, m.size}},
+                        m.size / 4);
                 alias_merges.clear();
                 e.alias_replaced = 0;
                 alias_restore_state(e, {});
@@ -13335,19 +13387,22 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                 ++stats.storage_alias_shareable;
                 stats.storage_alias_shareable_bytes += bs[sc.members[m]].size;
             }
+        alias_snaps.clear();
         for (const SharedCopy& sc : runs) {
             if (!kernels) ensure_alias_kernels();
             kernels = true;
             const size_t lead = sc.members.front();
             const BgBufInfo& lb = refs[lead].info->bufs[refs[lead].buf];
             const uint64_t words = sc.size / 4;
+            const uint64_t copy_bytes = words * 4;
             wgpu::Buffer scratch = alias_scratch_buffer((sc.size + 3) / 4 * 4);
-            alias_run_kernel(e, ak.copy1, {{lb.buffer, sc.offset, words * 4}, {scratch, 0, words * 4}}, words);
-            stats.storage_alias_copy_bytes += words * 4;
+            alias_run_kernel(e, ak.copy1, {{lb.buffer, sc.offset, copy_bytes}, {scratch, 0, copy_bytes}}, words);
+            stats.storage_alias_copy_bytes += copy_bytes;
+            alias_snaps.push_back({sc.buffer, sc.offset, copy_bytes, scratch});
             const AliasCopyKey key{sc.buffer, sc.offset, sc.size};
             if (std::find(alias_prev_copies.begin(), alias_prev_copies.end(), key) != alias_prev_copies.end()) {
                 ++stats.storage_alias_repeat_prev;
-                stats.storage_alias_repeat_prev_bytes += words * 4;
+                stats.storage_alias_repeat_prev_bytes += copy_bytes;
             }
             alias_cur_copies.push_back(key);
             for (size_t m = 0; m < sc.members.size(); ++m) {
@@ -13369,6 +13424,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         }
         if (!alias_cur_copies.empty()) alias_prev_copies.swap(alias_cur_copies);
         alias_cur_copies.clear();
+        const uint64_t align = storage_offset_align ? storage_offset_align : 1;
         for (size_t c : plan.twin) {
             uint64_t words;
             if (!fit_words(c, &words)) continue;
@@ -13376,19 +13432,38 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             kernels = true;
             const AliasBinding& ab = bs[c];
             const BgBufInfo& b = refs[c].info->bufs[refs[c].buf];
+            const uint64_t twin_bytes = words * 4;
             wgpu::Buffer cur = alias_scratch_buffer((ab.size + 3) / 4 * 4);
-            wgpu::Buffer base = alias_scratch_buffer((ab.size + 3) / 4 * 4);
-            alias_run_kernel(e, ak.copy2, {{b.buffer, ab.offset, words * 4}, {cur, 0, words * 4}, {base, 0, words * 4}},
-                             words);
+            wgpu::Buffer base;
+            uint64_t base_offset = 0;
+            for (const AliasSnap& snap : alias_snaps) {
+                if (snap.buffer == ab.buffer && ab.offset >= snap.offset && twin_bytes <= snap.size &&
+                    (ab.offset - snap.offset) <= snap.size - twin_bytes &&
+                    (ab.offset - snap.offset) % align == 0) {
+                    base = snap.scratch;
+                    base_offset = ab.offset - snap.offset;
+                    break;
+                }
+            }
+            if (base) {
+                alias_run_kernel(e, ak.copy1, {{b.buffer, ab.offset, twin_bytes}, {cur, 0, twin_bytes}}, words);
+            } else {
+                base = alias_scratch_buffer((ab.size + 3) / 4 * 4);
+                alias_run_kernel(
+                    e, ak.copy2, {{b.buffer, ab.offset, twin_bytes}, {cur, 0, twin_bytes}, {base, 0, twin_bytes}},
+                    words);
+                alias_snaps.push_back({ab.buffer, ab.offset, twin_bytes, base});
+            }
             AliasSwap sw{};
             sw.group = ab.group;
             sw.entry = b.entry;
             sw.scratch = cur;
             sw.size = ab.size;
             swaps.push_back(std::move(sw));
-            alias_merges.push_back({b.buffer, ab.offset, words * 4, cur, base});
+            alias_merges.push_back({b.buffer, ab.offset, twin_bytes, cur, std::move(base), base_offset});
             ++stats.storage_alias_twin_writers;
         }
+        alias_snaps.clear();
         if (swaps.empty() && !kernels) return;
         alias_restore_state(e, swaps);
     }
