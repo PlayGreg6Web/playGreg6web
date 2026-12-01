@@ -581,7 +581,11 @@ void test_resource_destroy_reset_and_shutdown_cleanup() {
     CHECK(scene.device.bind_group_budget_stats().pinned == 0);
 }
 
-void test_multithreaded_recording_safety() {
+// One round races 4 recording lists against each other's budget enforcement and a presenter. A
+// foreign thread's eviction used to scrub the owner's scoped_bind_groups_ (an unordered_set the
+// recording thread clears at every pass boundary without cache_mutex_): a ~6% per-run segfault.
+// Repeating the round makes that window hit nearly every run if it ever comes back.
+void run_multithreaded_recording_round() {
     constexpr size_t kCap = 64;
     constexpr uint32_t kThreads = 4;
     constexpr uint32_t kSlotsPerThread = 40;
@@ -632,6 +636,12 @@ void test_multithreaded_recording_safety() {
     CHECK(s.pinned == 0);
     CHECK(s.live <= kCap);
     CHECK(s.tracked_total > 0);
+}
+
+void test_multithreaded_recording_safety() {
+    for (int round = 0; round < 24; ++round) {
+        run_multithreaded_recording_round();
+    }
 }
 
 }  // namespace

@@ -4221,19 +4221,7 @@ void CommandListBridge::invalidate_resources_locked(std::span<const uint32_t> re
             continue;  // #663: a shared group still named by a cache entry the retire did not evict
         }
         redirects_.erase(bg_id);
-        scoped_bind_groups_.erase(bg_id);
-        for (BoundGroup& b : render_groups_) {
-            if (b.bind_group_id == bg_id) {
-                b.bind_group_id = 0;
-                b.clear_offsets();
-            }
-        }
-        for (BoundGroup& b : compute_groups_) {
-            if (b.bind_group_id == bg_id) {
-                b.bind_group_id = 0;
-                b.clear_offsets();
-            }
-        }
+        forget_bound_bind_group_locked(bg_id);
         if (!last_ref) {
             continue;  // Another command list still holds a ref to this device-shared group.
         }
@@ -4303,7 +4291,9 @@ bool CommandListBridge::try_invalidate_immediately(std::span<const uint32_t> res
     if (!lock.owns_lock()) {
         return false;
     }
+    foreign_cache_access_ = true;
     invalidate_resources_locked(resource_ids, view_ids, retired_bgs);
+    foreign_cache_access_ = false;
     return true;
 }
 
@@ -4324,12 +4314,17 @@ void CommandListBridge::drain_invalidations_locked() {
     std::vector<uint32_t> resources;
     std::vector<uint32_t> views;
     std::vector<uint32_t> budget_evictions;
+    std::vector<uint32_t> bound_forgets;
     {
         std::lock_guard lock(pending_mutex_);
         resources.swap(pending_invalidated_resources_);
         views.swap(pending_invalidated_views_);
         budget_evictions.swap(pending_budget_evictions_);
+        bound_forgets.swap(pending_bound_forgets_);
         seen_invalidation_epoch_ = pending_invalidation_epoch_.load(std::memory_order_relaxed);
+    }
+    for (const uint32_t bg_id : bound_forgets) {
+        forget_bound_bind_group_locked(bg_id);
     }
     std::vector<uint32_t> retired_bgs;
     if (!resources.empty() || !views.empty()) {
@@ -4410,19 +4405,7 @@ void CommandListBridge::evict_budget_bind_groups_locked(std::span<const uint32_t
             continue;
         }
         redirects_.erase(bg_id);
-        scoped_bind_groups_.erase(bg_id);
-        for (BoundGroup& b : render_groups_) {
-            if (b.bind_group_id == bg_id) {
-                b.bind_group_id = 0;
-                b.clear_offsets();
-            }
-        }
-        for (BoundGroup& b : compute_groups_) {
-            if (b.bind_group_id == bg_id) {
-                b.bind_group_id = 0;
-                b.clear_offsets();
-            }
-        }
+        forget_bound_bind_group_locked(bg_id);
         if (!last_ref) {
             continue;  // Another command list still references this device-shared group.
         }
@@ -4436,18 +4419,7 @@ void CommandListBridge::evict_budget_bind_groups_locked(std::span<const uint32_t
             const uint32_t id = it->second;
             if (std::find(evictable.begin(), evictable.end(), id) != evictable.end()) {
                 it = empty_bind_groups_.erase(it);
-                for (BoundGroup& b : render_groups_) {
-                    if (b.bind_group_id == id) {
-                        b.bind_group_id = 0;
-                        b.clear_offsets();
-                    }
-                }
-                for (BoundGroup& b : compute_groups_) {
-                    if (b.bind_group_id == id) {
-                        b.bind_group_id = 0;
-                        b.clear_offsets();
-                    }
-                }
+                forget_bound_bind_group_locked(id);
                 device_.bind_group_budget().untrack(id, /*was_evicted=*/true);
                 if (to_destroy != nullptr) {
                     to_destroy->push_back(id);
@@ -4468,8 +4440,32 @@ bool CommandListBridge::try_evict_budget_bind_groups(std::span<const uint32_t> c
     if (!lock.owns_lock()) {
         return false;
     }
+    foreign_cache_access_ = true;
     evict_budget_bind_groups_locked(candidate_ids, to_destroy);
+    foreign_cache_access_ = false;
     return true;
+}
+
+void CommandListBridge::forget_bound_bind_group_locked(uint32_t bg_id) {
+    if (foreign_cache_access_) {
+        std::lock_guard lock(pending_mutex_);
+        pending_bound_forgets_.push_back(bg_id);
+        pending_invalidation_epoch_.fetch_add(1, std::memory_order_release);
+        return;
+    }
+    scoped_bind_groups_.erase(bg_id);
+    for (BoundGroup& b : render_groups_) {
+        if (b.bind_group_id == bg_id) {
+            b.bind_group_id = 0;
+            b.clear_offsets();
+        }
+    }
+    for (BoundGroup& b : compute_groups_) {
+        if (b.bind_group_id == bg_id) {
+            b.bind_group_id = 0;
+            b.clear_offsets();
+        }
+    }
 }
 
 void CommandListBridge::queue_budget_eviction(std::span<const uint32_t> candidate_ids) {

@@ -1693,6 +1693,10 @@ private:
     bool try_evict_budget_bind_groups(std::span<const uint32_t> candidate_ids,
                                       std::vector<uint32_t>* to_destroy);
     void queue_budget_eviction(std::span<const uint32_t> candidate_ids);
+    // Drops `bg_id` from the open pass's bound / usage-scoped groups. Those belong to the recording
+    // thread, which writes them without cache_mutex_: a try_* call from another thread queues it
+    // for that thread's next drain_invalidations_locked() instead.
+    void forget_bound_bind_group_locked(uint32_t bg_id);
     void note_recorded_resource(uint32_t resource_id);
     // note_recorded_resource for each id in order (zeros skipped), each lock taken once (#663).
     void note_recorded_resources(std::span<const uint32_t> resource_ids);
@@ -1829,6 +1833,8 @@ private:
     std::vector<uint32_t> pending_invalidated_resources_;
     std::vector<uint32_t> pending_invalidated_views_;
     std::vector<uint32_t> pending_budget_evictions_;
+    std::vector<uint32_t> pending_bound_forgets_;  // forget_bound_bind_group_locked from another thread
+    bool foreign_cache_access_ = false;            // a try_* call from another thread (cache_mutex_)
     std::unordered_set<uint64_t> invalidated_key_hashes_;
     std::vector<uint32_t> invalidated_bgs_to_retire_;
     std::atomic<uint64_t> pending_invalidation_epoch_{0};
