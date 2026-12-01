@@ -189,6 +189,19 @@
     './compile_concurrency_gate.js'
   );
 
+  // Lazy resolver for shader_module_lru.js (avoids load-time importScripts side effects).
+  let cachedShaderModuleLruMod = null;
+  function resolveShaderModuleLruMod() {
+    if (cachedShaderModuleLruMod !== null) {
+      return cachedShaderModuleLruMod;
+    }
+    const mod = resolveSiblingModule('PlayGta6ShaderModuleLru', './shader_module_lru.js');
+    if (mod) {
+      cachedShaderModuleLruMod = mod;
+    }
+    return mod;
+  }
+
   // Lazy resolver for bind_group_layout_guards.js (avoids load-time importScripts side effects).
   let cachedLayoutGuards = null;
   function resolveLayoutGuards() {
@@ -754,6 +767,13 @@
       this._bindGroupLayouts = new Map();
       this._lruMaps = [this._renderPipelines, this._computePipelines, this._bindGroupLayouts];
       this._interstagePatchedModules = new Map();
+      const lruMod = resolveShaderModuleLruMod();
+      this._shaderModuleLru =
+        lruMod && typeof lruMod.ShaderModuleLru === 'function'
+          ? new lruMod.ShaderModuleLru({ maxLive: this._maxInterstageModules })
+          : null;
+      this._overLimitBindGroupLayouts = 0;
+      this._overLimitPipelineLayouts = 0;
       this._interstageInterfaceCache = new Map();
       this._wgslSourceLru = new Map();
       this._wgslSourceBytesRetained = 0;
@@ -1452,14 +1472,40 @@
       return null;
     }
 
+    _touchPatchedInterstageModule(patchKey, cachedMod) {
+      this._interstagePatchedModules.delete(patchKey);
+      this._interstagePatchedModules.set(patchKey, cachedMod);
+      if (this._shaderModuleLru) {
+        this._shaderModuleLru.touch(patchKey);
+      }
+      this._stats.interstageModuleCacheHits += 1;
+    }
+
     _cachePatchedInterstageModule(patchKey, entry) {
+      const wasEvicted = this._shaderModuleLru ? this._shaderModuleLru.wasEvicted(patchKey) : false;
       this._interstagePatchedModules.set(patchKey, entry);
       this._stats.interstageModuleCacheMisses += 1;
+      if (this._shaderModuleLru) {
+        if (wasEvicted) {
+          this._shaderModuleLru.recordRematerialization(patchKey);
+        } else {
+          this._shaderModuleLru.touch(patchKey);
+        }
+        this._shaderModuleLru.evictIfNeeded(this._maxInterstageModules, null, (evictedKey) => {
+          this._interstagePatchedModules.delete(evictedKey);
+          this._stats.interstageModuleEvictions += 1;
+        });
+        return;
+      }
       while (this._interstagePatchedModules.size > this._maxInterstageModules) {
         const oldestKey = this._interstagePatchedModules.keys().next().value;
         this._interstagePatchedModules.delete(oldestKey);
         this._stats.interstageModuleEvictions += 1;
       }
+    }
+
+    getShaderModuleLruStats() {
+      return this._shaderModuleLru ? this._shaderModuleLru.getStats() : null;
     }
 
     _isNullOrPlaceholderVertexModule(vsModule, vsResolved) {
@@ -1515,9 +1561,7 @@
       const patchKey = `null-vs|${synth.entryPoint}|${synth.patchSignature}`;
       let cachedMod = this._interstagePatchedModules.get(patchKey);
       if (cachedMod !== undefined) {
-        this._interstagePatchedModules.delete(patchKey);
-        this._interstagePatchedModules.set(patchKey, cachedMod);
-        this._stats.interstageModuleCacheHits += 1;
+        this._touchPatchedInterstageModule(patchKey, cachedMod);
       } else if (typeof this._device.createShaderModule === 'function') {
         let synthModule = null;
         try {
@@ -1663,9 +1707,7 @@
             : null;
           let cachedPsMod = psPatchKey ? this._interstagePatchedModules.get(psPatchKey) : undefined;
           if (cachedPsMod !== undefined) {
-            this._interstagePatchedModules.delete(psPatchKey);
-            this._interstagePatchedModules.set(psPatchKey, cachedPsMod);
-            this._stats.interstageModuleCacheHits += 1;
+            this._touchPatchedInterstageModule(psPatchKey, cachedPsMod);
             nextFsModule = cachedPsMod.module;
             if (cachedPsMod.remappedPsIface) {
               effectivePsIface = cachedPsMod.remappedPsIface;
@@ -1692,9 +1734,7 @@
                   `ps:${finalFsToken}|${psIface.entryPoint || 'fs_main'}|${psRemap.remapSignature}`;
                 cachedPsMod = this._interstagePatchedModules.get(finalPsPatchKey);
                 if (cachedPsMod !== undefined) {
-                  this._interstagePatchedModules.delete(finalPsPatchKey);
-                  this._interstagePatchedModules.set(finalPsPatchKey, cachedPsMod);
-                  this._stats.interstageModuleCacheHits += 1;
+                  this._touchPatchedInterstageModule(finalPsPatchKey, cachedPsMod);
                 } else if (typeof this._device.createShaderModule === 'function') {
                   const baseFsLabel =
                     typeof fsModule.label === 'string' && fsModule.label.length > 0
@@ -1761,9 +1801,7 @@
         let cachedMod = patchKey ? this._interstagePatchedModules.get(patchKey) : undefined;
         if (cachedMod !== undefined) {
           // Refresh LRU recency (zero raw WGSL fetch needed on patched-module cache hit!)
-          this._interstagePatchedModules.delete(patchKey);
-          this._interstagePatchedModules.set(patchKey, cachedMod);
-          this._stats.interstageModuleCacheHits += 1;
+          this._touchPatchedInterstageModule(patchKey, cachedMod);
         } else if (typeof this._device.createShaderModule === 'function') {
           if (!vsCode) {
             vsCode = this._resolveStageWgslSource('vertex', vsModule, rawDescriptor, opts, {
@@ -2186,8 +2224,16 @@
         return cached;
       }
 
-      const bindGroupLayouts =
-        canonical === 'default' ? [] : [this.getOrCreateFallbackBindGroupLayout(canonical)];
+      let bindGroupLayouts;
+      if (canonical === 'default') {
+        bindGroupLayouts = [];
+      } else {
+        const bgl = this.getOrCreateFallbackBindGroupLayout(canonical);
+        if (!bgl) {
+          return 'auto';
+        }
+        bindGroupLayouts = [bgl];
+      }
 
       try {
         const layout = this._device.createPipelineLayout({
@@ -3361,6 +3407,9 @@
         this._mruMapKeys.delete(this._renderPipelines);
         this._mruMapKeys.delete(this._computePipelines);
         this._interstagePatchedModules.clear();
+        if (this._shaderModuleLru) {
+          this._shaderModuleLru.clear();
+        }
         this._interstageInterfaceCache.clear();
         this._inFlightRender.clear();
         this._inFlightCompute.clear();
@@ -3600,6 +3649,7 @@
           );
           if (!check.ok) {
             this._stats.layoutMisses += 1;
+            this._overLimitBindGroupLayouts += 1;
             this._recordStageLimitSkip('bind-group-layout', key, check, false);
             return null;
           }
@@ -3654,6 +3704,97 @@
         extractPriorityOption(options),
         options
       );
+    }
+
+    /**
+     * Pre-filter combined `bindGroupLayouts` against `device.limits` per-stage caps before
+     * calling `device.createPipelineLayout(descriptor)` (#2419, #663).
+     * Returns `null` without calling `device.createPipelineLayout` when any group is null/over-limit
+     * or the combined groups exceed `device.limits`.
+     *
+     * @param {GPUPipelineLayoutDescriptor} descriptor
+     * @param {string | bigint | number | object} [keyHint]
+     * @param {{ bypassStageLimitGuard?: boolean }} [options]
+     * @returns {GPUPipelineLayout | null}
+     */
+    getOrCreatePipelineLayout(descriptor, keyHint, options) {
+      if (!descriptor || typeof descriptor !== 'object') {
+        throw new TypeError('getOrCreatePipelineLayout requires a descriptor object');
+      }
+      if (typeof this._device.createPipelineLayout !== 'function') {
+        throw new TypeError('device must provide a createPipelineLayout(descriptor) method');
+      }
+      const bgls = Array.isArray(descriptor.bindGroupLayouts) ? descriptor.bindGroupLayouts : [];
+      const bypass = Boolean(options && options.bypassStageLimitGuard === true);
+      if (!bypass) {
+        const groups = this._scratchLimitGroups;
+        groups.length = 0;
+        let hasNullOrOverLimitGroup = false;
+        let overLimitReason = null;
+        for (let i = 0; i < bgls.length; i += 1) {
+          const bgl = bgls[i];
+          if (!bgl || (typeof bgl === 'object' && bgl.overLimits === true)) {
+            hasNullOrOverLimitGroup = true;
+            overLimitReason =
+              (bgl && bgl.overLimitsReason) || 'bind group layout exceeds per-stage binding limits';
+            break;
+          }
+          this._pushLayoutObjectEntriesForLimitCheck(bgl, groups);
+        }
+        if (hasNullOrOverLimitGroup) {
+          groups.length = 0;
+          this._overLimitPipelineLayouts += 1;
+          const res = this._scratchStageLimitResult;
+          res.ok = false;
+          res.stage = 'unknown';
+          res.category = 'unknown';
+          res.count = 0;
+          res.limit = 0;
+          res.reason = overLimitReason;
+          this._recordStageLimitSkip(
+            'pipeline-layout',
+            keyHint !== undefined ? String(keyHint) : null,
+            res,
+            false
+          );
+          return null;
+        }
+        if (groups.length > 0) {
+          const guards = resolveLayoutGuards();
+          if (guards && typeof guards.checkPerStageBindingLimits === 'function') {
+            const check = guards.checkPerStageBindingLimits(
+              groups,
+              this._device,
+              null,
+              this._scratchStageLimitResult
+            );
+            groups.length = 0;
+            if (!check.ok) {
+              this._overLimitPipelineLayouts += 1;
+              this._recordStageLimitSkip(
+                'pipeline-layout',
+                keyHint !== undefined ? String(keyHint) : null,
+                check,
+                false
+              );
+              return null;
+            }
+          } else {
+            groups.length = 0;
+          }
+        }
+      }
+      const layout = this._device.createPipelineLayout(descriptor);
+      if (layout && (typeof layout === 'object' || typeof layout === 'function')) {
+        const storedGroups = [];
+        for (let i = 0; i < bgls.length; i += 1) {
+          this._pushLayoutObjectEntriesForLimitCheck(bgls[i], storedGroups);
+        }
+        if (storedGroups.length > 0) {
+          this._layoutEntriesByObject.set(layout, storedGroups);
+        }
+      }
+      return layout;
     }
 
     /**
@@ -5309,6 +5450,9 @@
           this._mruMapKeys.delete(map);
         }
         this._interstagePatchedModules.clear();
+        if (this._shaderModuleLru) {
+          this._shaderModuleLru.clear();
+        }
         this._interstageInterfaceCache.clear();
         this.releaseAllShaderModuleSources();
         this._invalidateFastLookups();
@@ -5436,6 +5580,11 @@
       this._stageLimitTracker.byStage.fragment = 0;
       this._stageLimitTracker.byStage.compute = 0;
       this._stageLimitTracker.overflowKinds.clear();
+      this._overLimitBindGroupLayouts = 0;
+      this._overLimitPipelineLayouts = 0;
+      if (this._shaderModuleLru) {
+        this._shaderModuleLru.resetStats();
+      }
       this._compileLatencyHead = 0;
       this._compileLatencyCount = 0;
       this._pipelineErrors.length = 0;
@@ -5476,6 +5625,9 @@
         this._mruMapKeys.delete(map);
       }
       this._interstagePatchedModules.clear();
+      if (this._shaderModuleLru) {
+        this._shaderModuleLru.clear({ resetCounters: Boolean(options && options.resetStats) });
+      }
       this._interstageInterfaceCache.clear();
       this.releaseAllShaderModuleSources();
       this._fallbackPipelineLayouts.clear();
@@ -5729,6 +5881,21 @@
         },
         stageLimitByCategory: {
           value: { ...this._stageLimitTracker.byCategory },
+          enumerable: false,
+          configurable: true,
+        },
+        overLimitBindGroupLayouts: {
+          value: this._overLimitBindGroupLayouts,
+          enumerable: false,
+          configurable: true,
+        },
+        overLimitPipelineLayouts: {
+          value: this._overLimitPipelineLayouts,
+          enumerable: false,
+          configurable: true,
+        },
+        shaderModuleLru: {
+          value: this.getShaderModuleLruStats(),
           enumerable: false,
           configurable: true,
         },

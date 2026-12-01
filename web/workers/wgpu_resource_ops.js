@@ -2040,6 +2040,7 @@
 
       const capturedBgls = [];
       const capturedGroupDescs = [];
+      let overLimitBgl = false;
       const collectorCache = {
         createBindGroupLayoutFromReflection: (desc) => {
           let bgl;
@@ -2048,7 +2049,20 @@
           } else if (cache && typeof cache.getOrCreateBindGroupLayout === 'function') {
             bgl = cache.getOrCreateBindGroupLayout(desc);
           } else {
+            const guards =
+              (typeof globalThis !== 'undefined' && globalThis.PlayGta6BindGroupLayoutGuards) || null;
+            if (guards && typeof guards.checkPerStageBindingLimits === 'function') {
+              const check = guards.checkPerStageBindingLimits(desc, processor.device);
+              if (!check.ok) {
+                overLimitBgl = true;
+                return null;
+              }
+            }
             bgl = processor.device.createBindGroupLayout(desc);
+          }
+          if (!bgl) {
+            overLimitBgl = true;
+            return null;
           }
           capturedBgls.push(bgl);
           capturedGroupDescs.push(desc);
@@ -2063,6 +2077,9 @@
         reflections,
         layoutOptions
       );
+      if (!pipelineLayout || overLimitBgl) {
+        return null;
+      }
       return {
         pipelineLayout,
         bindGroupLayouts: capturedBgls,
@@ -3729,6 +3746,9 @@
       entry.module = module;
       entry._compilationInfoPromise = compilationInfoPromise;
       processor._materializedShaderCount += 1;
+      if (typeof processor._noteShaderModuleLive === 'function') {
+        processor._noteShaderModuleLive(id, entry);
+      }
       processor._registerShaderModuleWithPipelineCache(id, entry, code);
       if (processor.resourceRegistry && typeof processor.resourceRegistry.register === 'function') {
         const byteSize =
@@ -3886,6 +3906,9 @@
         return null;
       }
       if (entry.module) {
+        if (typeof processor._noteShaderModuleLive === 'function') {
+          processor._noteShaderModuleLive(id, entry);
+        }
         return entry;
       }
       if (entry.lazyRanged) {
@@ -3894,6 +3917,9 @@
       }
       if (entry.pendingRanged || entry.oversizedRejected) {
         return null;
+      }
+      if (entry._evictedByLru === true && typeof processor._rematerializeEvictedShaderEntry === 'function') {
+        return processor._rematerializeEvictedShaderEntry(id, entry);
       }
       return processor._compileShaderModuleEntry(id, entry, false);
     }
@@ -4211,6 +4237,7 @@
               requestedHash: lookupHashHex,
               resolvedHash: lookupHashHex,
               fallbackProfile: null,
+              _rangedPackRef: { packCache, lookupKey, lookupHashHex },
             };
             // Wave-5 (#663, #1077): Quarantine oversized ranged WGSL immediately BEFORE ever
             // entering _rangedShaderCompileQueue or calling device.createShaderModule().
@@ -4316,6 +4343,9 @@
       const hashOnlyHex = this._parseHashOnlyShaderPayload(trimmed);
 
       const prevShaderEntry = processor.shaderModules.get(id);
+      if (processor._shaderModuleLru) {
+        processor._shaderModuleLru.delete(id);
+      }
       if (prevShaderEntry && prevShaderEntry.lazyRanged) {
         prevShaderEntry.lazyRanged = null;
         processor._liveDeferredRangedShaderCount = Math.max(0, processor._liveDeferredRangedShaderCount - 1);
@@ -4773,6 +4803,9 @@
           byteSize: 0,
           label: `renderPipeline:${id}`,
         });
+      }
+      if (typeof processor._evictColdShaderModules === 'function') {
+        processor._evictColdShaderModules();
       }
     }
 
@@ -6640,6 +6673,9 @@
           label: `computePipeline:${id}`,
         });
       }
+      if (typeof processor._evictColdShaderModules === 'function') {
+        processor._evictColdShaderModules();
+      }
     }
 
     handleCreateBindGroup(processor, view, payloadOffset, payloadBytes) {
@@ -6929,6 +6965,9 @@
         processor._liveDeferredRangedShaderCount = Math.max(0, processor._liveDeferredRangedShaderCount - 1);
       }
       this._releaseGraphicsInterstageCode(processor, id);
+      if (processor._shaderModuleLru) {
+        processor._shaderModuleLru.delete(id);
+      }
       processor.shaderModules.delete(id);
       processor._shaderModuleGenerations.delete(id);
       processor._inFlightRangedShaders.delete(id);

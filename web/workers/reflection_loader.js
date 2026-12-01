@@ -132,6 +132,7 @@
     buildVertexLayoutCacheKey,
     buildBindGroupLayoutDescriptors,
     buildVertexBufferLayouts,
+    checkBindGroupLayoutDescriptorsLimits,
   } = layoutBuilder;
 
   // ---------------------------------------------------------------------------
@@ -2299,6 +2300,7 @@
         sidecarsLoaded: 0,
         layoutsBuilt: 0,
         pipelineLayoutsBuilt: 0,
+        overLimitLayoutsSkipped: 0,
         vertexLayoutsBuilt: 0,
         layoutDescriptorCacheHits: 0,
         vertexLayoutCacheHits: 0,
@@ -2849,6 +2851,20 @@
       }
 
       const descriptors = this.buildBindGroupLayoutDescriptors(shaderHashesOrReflections, options);
+      if (!descriptors) {
+        this._stats.overLimitLayoutsSkipped += 1;
+        return null;
+      }
+      if (
+        !(options && options.bypassStageLimitGuard === true) &&
+        typeof checkBindGroupLayoutDescriptorsLimits === 'function'
+      ) {
+        const limitCheck = checkBindGroupLayoutDescriptorsLimits(descriptors, device);
+        if (limitCheck && !limitCheck.ok) {
+          this._stats.overLimitLayoutsSkipped += 1;
+          return null;
+        }
+      }
       const bindGroupLayouts = new Array(descriptors.length);
 
       const useReflectionCache =
@@ -2866,13 +2882,19 @@
 
       for (let g = 0; g < descriptors.length; g += 1) {
         const desc = descriptors[g];
+        let bgl;
         if (useReflectionCache) {
-          bindGroupLayouts[g] = pipelineCache.createBindGroupLayoutFromReflection(desc);
+          bgl = pipelineCache.createBindGroupLayoutFromReflection(desc);
         } else if (useBasicCache) {
-          bindGroupLayouts[g] = pipelineCache.getOrCreateBindGroupLayout(desc);
+          bgl = pipelineCache.getOrCreateBindGroupLayout(desc);
         } else {
-          bindGroupLayouts[g] = device.createBindGroupLayout(desc);
+          bgl = device.createBindGroupLayout(desc);
         }
+        if (!bgl) {
+          this._stats.overLimitLayoutsSkipped += 1;
+          return null;
+        }
+        bindGroupLayouts[g] = bgl;
       }
 
       const layoutDesc =
@@ -2981,6 +3003,7 @@
       this._stats.sidecarsLoaded = 0;
       this._stats.layoutsBuilt = 0;
       this._stats.pipelineLayoutsBuilt = 0;
+      this._stats.overLimitLayoutsSkipped = 0;
       this._stats.vertexLayoutsBuilt = 0;
       this._stats.layoutDescriptorCacheHits = 0;
       this._stats.vertexLayoutCacheHits = 0;
@@ -3076,6 +3099,7 @@
         pipelineCount: this._pipelines.size,
         layoutsBuilt: this._stats.layoutsBuilt,
         pipelineLayoutsBuilt: this._stats.pipelineLayoutsBuilt,
+        overLimitLayoutsSkipped: this._stats.overLimitLayoutsSkipped,
         vertexLayoutsBuilt: this._stats.vertexLayoutsBuilt,
         layoutDescriptorCacheHits,
         vertexLayoutCacheHits,

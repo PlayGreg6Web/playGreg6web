@@ -2441,6 +2441,9 @@
       processor._v2BindGroupLayouts.clear();
       processor._v2PipelineLayouts.clear();
       processor.shaderModules.clear();
+      if (processor._shaderModuleLru) {
+        processor._shaderModuleLru.clear();
+      }
       processor._liveDeferredRangedShaderCount = 0;
       processor._cachedBuiltinShaderModules.clear();
       processor._shaderModuleGenerations.clear();

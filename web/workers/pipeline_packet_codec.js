@@ -1690,14 +1690,38 @@
     return false;
   }
 
-  function compilePipelineAsync(handler, asyncCache, kind, id, descriptor, fallbackDescriptor, install) {
+  function compilePipelineAsync(
+    handler,
+    asyncCache,
+    kind,
+    id,
+    descriptor,
+    fallbackDescriptor,
+    install,
+    shaderIdA = 0,
+    shaderIdB = 0
+  ) {
     const isCompute = kind === 'compute';
     const pending = isCompute ? handler.pendingAsyncComputePipelines : handler.pendingAsyncRenderPipelines;
     const live = isCompute ? handler.processor.computePipelines : handler.processor.pipelines;
     // A re-created id must never draw with its previous pipeline or receive an older compile.
+    const prevToken = pending.get(id);
+    if (
+      prevToken &&
+      handler.processor &&
+      typeof handler.processor._unpinShaderModuleIds === 'function'
+    ) {
+      handler.processor._unpinShaderModuleIds(prevToken.shaderIdA, prevToken.shaderIdB);
+    }
     if (typeof asyncCache.delete === 'function') asyncCache.delete(id);
     if (live && typeof live.delete === 'function') live.delete(id);
-    const token = {};
+    const token = { shaderIdA: shaderIdA || 0, shaderIdB: shaderIdB || 0 };
+    if (
+      handler.processor &&
+      typeof handler.processor._pinShaderModuleIds === 'function'
+    ) {
+      handler.processor._pinShaderModuleIds(token.shaderIdA, token.shaderIdB);
+    }
     pending.set(id, token);
     handler.telemetry.asyncPipelineCompiles += 1;
     const compile = isCompute ? asyncCache.compileComputePipeline : asyncCache.compileRenderPipeline;
@@ -1719,13 +1743,27 @@
       kind === 'compute' ? handler.pendingAsyncComputePipelines : handler.pendingAsyncRenderPipelines;
     if (pending.get(id) !== token) return; // destroyed or re-created meanwhile
     pending.delete(id);
+    if (
+      handler.processor &&
+      typeof handler.processor._unpinShaderModuleIds === 'function'
+    ) {
+      handler.processor._unpinShaderModuleIds(token.shaderIdA, token.shaderIdB);
+    }
     const status = result && result.status;
-    if (status === 'stale' || status === 'deleted') return; // device reset / resource destroyed
+    if (status === 'stale' || status === 'deleted') {
+      if (handler.processor && typeof handler.processor._evictColdShaderModules === 'function') {
+        handler.processor._evictColdShaderModules();
+      }
+      return; // device reset / resource destroyed
+    }
     if (status === 'ready' && result.pipeline) {
       try {
         install(result.pipeline, Boolean(result.retried));
       } catch (err) {
         handler._recordAsyncPipelineFailure(kind, id, err);
+      }
+      if (handler.processor && typeof handler.processor._evictColdShaderModules === 'function') {
+        handler.processor._evictColdShaderModules();
       }
       return;
     }
@@ -1739,6 +1777,9 @@
       return;
     }
     handler._recordAsyncPipelineFailure(kind, id, result && result.error);
+    if (handler.processor && typeof handler.processor._evictColdShaderModules === 'function') {
+      handler.processor._evictColdShaderModules();
+    }
   }
 
   function recordAsyncPipelineFailure(handler, kind, id, err) {
@@ -1777,7 +1818,9 @@
           ...info,
           autoLayoutRemap: info.autoLayoutRemap || usedFallback,
         });
-      }
+      },
+      info.vsId,
+      info.fsId
     );
   }
 
@@ -1883,6 +1926,9 @@
     if (typeof handler.processor._invalidateSpecializedPipelinesFor === 'function') {
       handler.processor._invalidateSpecializedPipelinesFor(id);
     }
+    if (typeof handler.processor._evictColdShaderModules === 'function') {
+      handler.processor._evictColdShaderModules();
+    }
   }
 
   function inspectComputeShaderEntryPoint(handler, cs, csId) {
@@ -1966,7 +2012,9 @@
             ...info,
             autoLayoutRemap: autoLayoutRemap || usedFallback,
           });
-        }
+        },
+        csId,
+        0
       );
     }
     let pipeline;
@@ -2009,6 +2057,9 @@
         csHash: (cs && (cs.requestedHash || cs.hashHex)) || null,
         autoLayoutRemap: Boolean(info.autoLayoutRemap),
       });
+    }
+    if (typeof handler.processor._evictColdShaderModules === 'function') {
+      handler.processor._evictColdShaderModules();
     }
   }
 
@@ -2128,7 +2179,9 @@
           wgslBindings: usedFallback ? wgslBindings : [],
         });
         handler.telemetry.computePipelineCount += 1;
-      }
+      },
+      csId,
+      0
     );
     return true;
   }

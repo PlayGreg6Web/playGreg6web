@@ -1046,6 +1046,8 @@ class RenderStatePackets {
       viewDimCoercions: 0,
       viewDimUnfixableKinds: new Map(),
       stageLimitLayoutSkips: 0,
+      overLimitBindGroupLayouts: 0,
+      overLimitPipelineLayouts: 0,
       remapLayoutsOverLimits: 0,
       remapOverLimitSkips: 0,
       unknownBindGroupErrors: 0,
@@ -1305,6 +1307,8 @@ class RenderStatePackets {
       viewDimCoercions: this.telemetry.viewDimCoercions,
       viewDimUnfixableKinds: this._snapshotViewDimUnfixableKinds(),
       stageLimitLayoutSkips: this.telemetry.stageLimitLayoutSkips,
+      overLimitBindGroupLayouts: this.telemetry.overLimitBindGroupLayouts,
+      overLimitPipelineLayouts: this.telemetry.overLimitPipelineLayouts,
       remapLayoutsOverLimits: this.telemetry.remapLayoutsOverLimits,
       remapOverLimitSkips: this.telemetry.remapOverLimitSkips,
       unknownBindGroupErrors: this.telemetry.unknownBindGroupErrors,
@@ -1365,6 +1369,8 @@ class RenderStatePackets {
       viewDimCoercions: this.telemetry.viewDimCoercions,
       viewDimUnfixableKinds: this._snapshotViewDimUnfixableKinds(),
       stageLimitLayoutSkips: this.telemetry.stageLimitLayoutSkips,
+      overLimitBindGroupLayouts: this.telemetry.overLimitBindGroupLayouts,
+      overLimitPipelineLayouts: this.telemetry.overLimitPipelineLayouts,
       remapLayoutsOverLimits: this.telemetry.remapLayoutsOverLimits,
       remapOverLimitSkips: this.telemetry.remapOverLimitSkips,
       unknownBindGroupErrors: this.telemetry.unknownBindGroupErrors,
@@ -1993,6 +1999,14 @@ class RenderStatePackets {
     this.pipelineLayoutMeta.clear();
     this.computePipelineMeta.clear();
     this.renderPipelineAutoLayoutMeta.clear();
+    if (this.processor && typeof this.processor._unpinShaderModuleIds === 'function') {
+      for (const tok of this.pendingAsyncRenderPipelines.values()) {
+        if (tok) this.processor._unpinShaderModuleIds(tok.shaderIdA, tok.shaderIdB);
+      }
+      for (const tok of this.pendingAsyncComputePipelines.values()) {
+        if (tok) this.processor._unpinShaderModuleIds(tok.shaderIdA, tok.shaderIdB);
+      }
+    }
     this.pendingAsyncRenderPipelines.clear();
     this.pendingAsyncComputePipelines.clear();
     this.bindGroupDescriptors.clear();
@@ -2029,8 +2043,20 @@ class RenderStatePackets {
     this.pipelineLayoutMeta.delete(id);
     this.computePipelineMeta.delete(id);
     this.renderPipelineAutoLayoutMeta.delete(id);
-    this.pendingAsyncRenderPipelines.delete(id);
-    this.pendingAsyncComputePipelines.delete(id);
+    const pendingRenderTok = this.pendingAsyncRenderPipelines.get(id);
+    if (pendingRenderTok) {
+      this.pendingAsyncRenderPipelines.delete(id);
+      if (this.processor && typeof this.processor._unpinShaderModuleIds === 'function') {
+        this.processor._unpinShaderModuleIds(pendingRenderTok.shaderIdA, pendingRenderTok.shaderIdB);
+      }
+    }
+    const pendingComputeTok = this.pendingAsyncComputePipelines.get(id);
+    if (pendingComputeTok) {
+      this.pendingAsyncComputePipelines.delete(id);
+      if (this.processor && typeof this.processor._unpinShaderModuleIds === 'function') {
+        this.processor._unpinShaderModuleIds(pendingComputeTok.shaderIdA, pendingComputeTok.shaderIdB);
+      }
+    }
     this.bindGroupDescriptors.delete(id);
     this.samplerMeta.delete(id);
     this._invalidateRemappedBindGroupsForPipeline(id, true);
@@ -2127,8 +2153,18 @@ class RenderStatePackets {
     return isAsyncPipelinePendingCodec(this, id, isCompute);
   }
 
-  _compilePipelineAsync(asyncCache, kind, id, descriptor, fallbackDescriptor, install) {
-    return compilePipelineAsyncCodec(this, asyncCache, kind, id, descriptor, fallbackDescriptor, install);
+  _compilePipelineAsync(asyncCache, kind, id, descriptor, fallbackDescriptor, install, shaderIdA = 0, shaderIdB = 0) {
+    return compilePipelineAsyncCodec(
+      this,
+      asyncCache,
+      kind,
+      id,
+      descriptor,
+      fallbackDescriptor,
+      install,
+      shaderIdA,
+      shaderIdB
+    );
   }
 
   _onAsyncPipelineSettled(kind, id, token, result, install) {

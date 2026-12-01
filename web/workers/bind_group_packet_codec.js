@@ -1022,6 +1022,8 @@
         if (handler.telemetry) {
           handler.telemetry.stageLimitLayoutSkips =
             (handler.telemetry.stageLimitLayoutSkips || 0) + 1;
+          handler.telemetry.overLimitBindGroupLayouts =
+            (handler.telemetry.overLimitBindGroupLayouts || 0) + 1;
         }
         handler._recordTelemetryWarningOnce(
           `bgl-over-limit:${id}:${limitCheck.stage}:${limitCheck.category}`,
@@ -1191,6 +1193,10 @@
       }
       _scratchPipelineGroupEntries.length = 0;
       if (anyGroupOverLimits) {
+        if (handler.telemetry) {
+          handler.telemetry.overLimitPipelineLayouts =
+            (handler.telemetry.overLimitPipelineLayouts || 0) + 1;
+        }
         layout = 'auto';
         meta = {
           groupCount: effectiveGroupCount,
