@@ -43,6 +43,7 @@
 #include "gpu/native_exec/reorder_window_model.h"
 #include "gpu/native_exec/replay_frames.h"
 #include "gpu/native_exec/rt_prelude_model.h"
+#include "gpu/native_exec/compile_cap_model.h"
 #include "gpu/native_exec/shader_workers.h"
 #include "gpu/native_exec/show_target_model.h"
 #include "gpu/native_exec/stream_model.h"
@@ -3602,6 +3603,86 @@ ReplayPipeline replay_render_sample() {
 }
 
 // In-flight join of the title's pipeline creations with the replay's (pipeline_join_model.h).
+void test_compile_cap_model() {
+    constexpr uint64_t G = uint64_t{1} << 30;
+    // The RAM policy: <= 16 GiB -> 2, <= 32 GiB -> 4, more (or unknown) -> not bounded.
+    CHECK(compile_cap_for_ram(8 * G) == 2);
+    CHECK(compile_cap_for_ram(16 * G) == 2);
+    CHECK(compile_cap_for_ram(16 * G + 1) == 4);
+    CHECK(compile_cap_for_ram(32 * G) == 4);
+    CHECK(compile_cap_for_ram(32 * G + 1) == 0);
+    CHECK(compile_cap_for_ram(64 * G) == 0);
+    CHECK(compile_cap_for_ram(0) == 0);
+
+    // Flag > env > RAM; an env that does not parse is ignored; 0 = not bounded.
+    CompileCap c = resolve_compile_cap(-1, nullptr, 16 * G);
+    CHECK(c.cap == 2 && c.source == CompileCapSource::Ram);
+    c = resolve_compile_cap(-1, "", 64 * G);
+    CHECK(c.cap == 0 && c.source == CompileCapSource::Ram);
+    c = resolve_compile_cap(-1, nullptr, 0);
+    CHECK(c.cap == 0 && c.source == CompileCapSource::Unknown);
+    c = resolve_compile_cap(-1, "6", 16 * G);
+    CHECK(c.cap == 6 && c.source == CompileCapSource::Env);
+    c = resolve_compile_cap(-1, "0", 16 * G);
+    CHECK(c.cap == 0 && c.source == CompileCapSource::Env);
+    c = resolve_compile_cap(-1, "many", 16 * G);
+    CHECK(c.cap == 2 && c.source == CompileCapSource::Ram);
+    c = resolve_compile_cap(-1, "-3", 16 * G);
+    CHECK(c.cap == 2 && c.source == CompileCapSource::Ram);
+    c = resolve_compile_cap(3, "6", 16 * G);
+    CHECK(c.cap == 3 && c.source == CompileCapSource::Flag);
+    c = resolve_compile_cap(0, "6", 16 * G);
+    CHECK(c.cap == 0 && c.source == CompileCapSource::Flag);
+    c = resolve_compile_cap(1000, nullptr, 16 * G);
+    CHECK(c.cap == kCompileCapMax);
+    CHECK(std::string(compile_cap_source_name(CompileCapSource::Ram)) == "ram");
+    CHECK(std::string(compile_cap_source_name(CompileCapSource::Flag)) == "flag");
+
+    // Builder threads: clamped to the cap, untouched when not bounded.
+    CHECK(clamp_to_compile_cap(6, 2) == 2);
+    CHECK(clamp_to_compile_cap(1, 4) == 1);
+    CHECK(clamp_to_compile_cap(6, 0) == 6);
+    CHECK(clamp_to_compile_cap(0, 2) == 0);
+
+    // The gate: full at the cap, a forced compile goes past it, try_begin never does.
+    CompileGate g;
+    g.configure(2);
+    CHECK(!g.full());
+    CHECK(g.try_begin() && g.try_begin());
+    CHECK(g.full() && !g.try_begin());
+    g.begin();  // needed now: starts past the cap
+    CHECK(g.inflight() == 3 && g.max_inflight() == 3);
+    g.end();
+    CHECK(g.full());  // 2 in flight
+    CHECK(g.ended() == 1);
+    g.end();
+    CHECK(!g.full() && g.try_begin());
+    CHECK(g.inflight() == 2 && g.max_inflight() == 3);
+    g.end();
+    g.end();
+    CHECK(g.inflight() == 0 && g.ended() == 4);
+    g.configure(0);  // not bounded
+    for (int i = 0; i < 50; ++i) CHECK(g.try_begin());
+    CHECK(!g.full() && g.max_inflight() == 50);
+
+    // Racing builders never overshoot the cap.
+    CompileGate rg;
+    rg.configure(3);
+    std::atomic<int> started{0};
+    std::vector<std::thread> ts;
+    for (int t = 0; t < 8; ++t)
+        ts.emplace_back([&] {
+            for (int i = 0; i < 200; ++i)
+                if (rg.try_begin()) {
+                    ++started;
+                    std::this_thread::yield();
+                    rg.end();
+                }
+        });
+    for (std::thread& t : ts) t.join();
+    CHECK(started.load() > 0 && rg.max_inflight() <= 3 && rg.inflight() == 0);
+}
+
 void test_pipeline_join_model() {
     using Payload = std::shared_ptr<int>;
     using Table = JoinTable<Payload>;
@@ -3923,6 +4004,7 @@ int main() {
     test_reorder_window_model();
     test_pipeline_replay_model();
     test_pipeline_join_model();
+    test_compile_cap_model();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

@@ -46,6 +46,16 @@ uint64_t available_physical_bytes() {
 #endif
 }
 
+uint64_t total_physical_bytes() {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    return GlobalMemoryStatusEx(&ms) ? ms.ullTotalPhys : 0;
+#else
+    return 0;
+#endif
+}
+
 uint64_t dedicated_video_memory_bytes() {
 #ifdef _WIN32
     // Loaded at run time: no link dependency on dxgi.lib.

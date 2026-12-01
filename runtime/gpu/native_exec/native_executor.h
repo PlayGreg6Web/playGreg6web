@@ -113,6 +113,11 @@ struct ExecutorOptions {
     std::string pipeline_replay;
     uint32_t pipeline_replay_threads = 0;
     bool pipeline_replay_only = false;
+    // Most pipeline compiles in flight at once (compile_cap_model.h): bounds the replay / prewarm builders and the
+    // title's async creations (the surplus waits, a draw that needs one builds it at once). -1 = from the machine's
+    // physical RAM (<= 16 GiB: 2, <= 32 GiB: 4, more: not bounded), 0 = not bounded. Overridable: --compile-concurrency,
+    // env PG6_COMPILE_CONCURRENCY (the option wins). The chosen cap is in stats_json "compile_cap".
+    int32_t compile_concurrency = -1;
     // Per-frame wait budget for a still-compiling async pipeline (pipe_budget_model.h): past it the draw
     // is skipped (drop table reason pipeline_pending) and the pipeline is used once ready. ns;
     // UINT64_MAX = wait forever (the old behaviour), 0 = never wait. Fullscreen = vertex-buffer-less
@@ -666,6 +671,16 @@ struct ExecutorStats {
     // Async pipeline creation (ExecutorOptions::async_pipelines).
     uint64_t async_pipelines = 0;          // pipelines handed to Dawn's worker threads
     uint64_t async_pipeline_waits = 0;     // first uses that still had to wait for the compile
+    // Compile concurrency cap (compile_cap_model.h): the cap (0 = not bounded) and where it came from, the machine's
+    // physical RAM it was derived from, creations held back at the cap (and of those, built early because a draw
+    // needed them) and the most compiles in flight at once.
+    uint64_t compile_cap = 0;
+    std::string compile_cap_source;
+    uint64_t compile_cap_ram_mb = 0;
+    uint64_t compile_gated = 0;
+    uint64_t compile_gated_forced = 0;
+    uint64_t compile_inflight_max = 0;
+    uint64_t replay_threads_requested = 0;  // replay builders asked for; the ones started are the requested count clamped to the cap
     uint64_t async_pipeline_wait_ns = 0;
     uint64_t pipeline_pending_skips = 0;   // draws / dispatches skipped: the pipeline was still compiling past the budget
     // Pipeline layouts fitted to the WGSL (fit_pipeline_layout): the title's layout lacked a group the

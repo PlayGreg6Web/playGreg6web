@@ -28,9 +28,12 @@
 // --gpu-validation  strict mode: backend validation + an error scope per packet (stats "validation")
 // --report      write executor statistics (packets handled / not yet handled by opcode) as JSON
 // --prewarm-only --pack <pack> [--dawn-cache <dir>] [--title <name>] [--pipeline-replay <file>] [--replay-threads N]
+//               [--compile-concurrency N]
 //               no trace: recreate the pipelines of the pack's pipeline replay file (pipeline_replay_model.h) on the
 //               title's Dawn blob cache (default %LOCALAPPDATA%/playgta6/dawn-cache, title "title"), then exit. Fills the
-//               blob cache for a new pack without running the game; prints the replay counters.
+//               blob cache for a new pack without running the game; prints the replay counters. The builders are
+//               capped by --compile-concurrency N (0 = not bounded; default from the machine's RAM: <= 16 GiB 2, <= 32 GiB 4,
+//               else not bounded; env PG6_COMPILE_CONCURRENCY), so --replay-threads 12 runs 12 only when that allows it.
 //
 // Exit codes: 0 ok, 1 error, 77 no WebGPU adapter.
 #include <cstdio>
@@ -147,6 +150,8 @@ int main(int argc, char** argv) {
         } else if (a == "--replay-threads" && (v = next())) {
             opts.pipeline_replay_threads = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
             replay_threads_set = true;
+        } else if (a == "--compile-concurrency" && (v = next())) {
+            opts.compile_concurrency = static_cast<int32_t>(std::strtol(v, nullptr, 10));
         } else if (a == "--trace" && (v = next())) {
             trace = v;
         } else if (a == "--pack" && (v = next())) {
