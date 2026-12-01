@@ -1989,6 +1989,7 @@ export class AudioEngine {
         this._forwardOutputStateToAudioWorker('suspended', {
           interrupted: nextState === 'interrupted',
         });
+        this._postWorkletRebuffer();
         if (this._autoRecoverOnInterruption) {
           this._armInterruptionRecovery();
         }
@@ -2592,6 +2593,7 @@ export class AudioEngine {
         }
       } else {
         this._forwardOutputStateToAudioWorker('suspended');
+        this._postWorkletRebuffer();
       }
       this._emitStateChange();
       return nextState === 'suspended';
@@ -2868,6 +2870,16 @@ export class AudioEngine {
       return true;
     } catch {
       return false;
+    }
+  }
+
+  _postWorkletRebuffer() {
+    if (this._node && this._node.port && typeof this._node.port.postMessage === 'function') {
+      try {
+        this._node.port.postMessage({ type: 'rebuffer' });
+      } catch {
+        // Ignore postMessage errors on closed/detached port.
+      }
     }
   }
 
@@ -4139,6 +4151,7 @@ export class AudioEngine {
       out.submittedFrames = submittedFrames;
       out.droppedFrames = droppedFrames;
       out.underruns = underruns;
+      out.underrunCount = underruns;
       out.underrunFrames = underrunFrames;
       out.overruns = overflows;
       out.contextState = outputState;
@@ -4193,6 +4206,7 @@ export class AudioEngine {
       out.consumedFrames = consumedFrames;
       out.sanitizedSamples = sanitizedSamples;
       out.underruns = underruns;
+      out.underrunCount = underruns;
       out.underrunFrames = underrunFrames;
       out.overflows = overflows;
       out.overruns = overflows;
@@ -4240,6 +4254,7 @@ export class AudioEngine {
     out.consumedFrames = consumedFrames;
     out.sanitizedSamples = sanitizedSamples;
     out.underruns = underruns;
+    out.underrunCount = underruns;
     out.underrunFrames = underrunFrames;
     out.overflows = overflows;
     out.overruns = overflows;

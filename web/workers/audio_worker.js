@@ -889,7 +889,7 @@
     }
 
     _effectiveTimerIntervalMs() {
-      if (this._explicitDrainInterval || this._targetLatencyConfigured) {
+      if (this._explicitDrainInterval) {
         return this._drainIntervalMs;
       }
       if (
@@ -897,6 +897,11 @@
         this._guestRing !== null &&
         this._guestRingAutoPump
       ) {
+        if (this._targetLatencyConfigured) {
+          return this._drainIntervalMs < DEFAULT_ACTIVE_PUMP_INTERVAL_MS
+            ? this._drainIntervalMs
+            : DEFAULT_ACTIVE_PUMP_INTERVAL_MS;
+        }
         return DEFAULT_ACTIVE_PUMP_INTERVAL_MS;
       }
       return this._drainIntervalMs;
@@ -1090,6 +1095,16 @@
         this._stopDrainTimer();
       }
 
+      if (
+        this.outputState === OUTPUT_STATES.ACTIVE &&
+        this.ring &&
+        this._guestRing &&
+        this._guestRingAutoPump &&
+        this._guestRing.availableFrames() > 0
+      ) {
+        this._pumpActiveGuestTick(this._now());
+      }
+
       this._publishAudioStatsInternal(true, false, this._now());
 
       return {
@@ -1135,6 +1150,7 @@
         this._stalledFullSinceMs = null;
         this._lastObservedReadCursor = null;
       }
+      let shouldPumpNow = false;
       if (
         this.outputState === OUTPUT_STATES.ACTIVE &&
         (prevState !== OUTPUT_STATES.ACTIVE || resyncRequested) &&
@@ -1154,6 +1170,7 @@
           this._guestResumeTargetWatermarkFrames,
           false
         );
+        shouldPumpNow = Boolean(this.ring && this._guestRingAutoPump);
       }
       if (this._shouldRunTimer()) {
         const desiredInterval = this._effectiveTimerIntervalMs();
@@ -1162,6 +1179,9 @@
         }
       } else {
         this._stopDrainTimer();
+      }
+      if (shouldPumpNow && this._guestRing && this._guestRing.availableFrames() > 0) {
+        this._pumpActiveGuestTick(this._now());
       }
       return this.outputState;
     }
@@ -1780,6 +1800,16 @@
         if (this._drainTimer === null || this._activeTimerIntervalMs !== desiredInterval) {
           this._startDrainTimer();
         }
+      }
+
+      if (
+        this.initialized &&
+        this.ring &&
+        this.outputState === OUTPUT_STATES.ACTIVE &&
+        this._guestRingAutoPump &&
+        this._guestRing.availableFrames() > 0
+      ) {
+        this._pumpActiveGuestTick(this._now());
       }
 
       this._publishAudioStatsInternal(true, false, this._now());

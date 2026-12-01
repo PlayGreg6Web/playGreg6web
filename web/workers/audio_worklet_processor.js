@@ -502,6 +502,7 @@
       this._lastTrackedChannels = 0;
       this._lastFadeInTrackedChannels = 0;
       this._hasActiveAudio = false;
+      this._hasStartedPlayback = false;
       this._inUnderrun = false;
       this._declickPos = 0;
       this._declickTotal = 0;
@@ -598,6 +599,7 @@
       this._rebufferHold = this._prebufferOnStart && this._prebufferFrames > 0;
       this._rebufferCount = 0;
       this._rebufferQuanta = 0;
+      this._idleQuanta = 0;
 
       // Pre-allocated reusable telemetry object for zero-allocation periodic port stats in process().
       this._periodicStatsPayload = {
@@ -618,9 +620,11 @@
         inRebuffer: this._rebufferHold,
         rebufferCount: 0,
         rebufferQuanta: 0,
+        idleQuanta: 0,
         overrunTrimmedFrames: 0,
         overrunTrimCount: 0,
         underruns: 0,
+        underrunCount: 0,
         underrunQuanta: 0,
         underrunFrames: 0,
         inUnderrun: false,
@@ -814,6 +818,14 @@
       return this._rebufferQuanta;
     }
 
+    get idleQuanta() {
+      return this._idleQuanta;
+    }
+
+    get underrunCount() {
+      return this.underruns;
+    }
+
     setPrebufferFrames(frames) {
       if (frames === false || frames === null || frames === 0) {
         this._prebufferFrames = 0;
@@ -894,6 +906,7 @@
       this._overrunTrimCount = 0;
       this._rebufferCount = 0;
       this._rebufferQuanta = 0;
+      this._idleQuanta = 0;
       this._lastFillRatio = 0.0;
       this._peakFillRatio = 0.0;
       this._statsQuantaCounter = 0;
@@ -961,6 +974,7 @@
       this._lastTrackedChannels = 0;
       this._lastFadeInTrackedChannels = 0;
       this._hasActiveAudio = false;
+      this._hasStartedPlayback = false;
       this._inUnderrun = false;
       this._rebufferHold = this._prebufferOnStart && this._prebufferFrames > 0;
       this._declickPos = 0;
@@ -1106,10 +1120,13 @@
       target.inRebuffer = this._rebufferHold;
       target.rebufferCount = this._rebufferCount;
       target.rebufferQuanta = this._rebufferQuanta;
+      target.idleQuanta = this._idleQuanta;
       target.overrunTrimmedFrames = this._overrunTrimmedFrames;
       target.overrunTrimCount = this._overrunTrimCount;
       target.statsIntervalQuanta = this._statsIntervalQuanta;
-      target.underruns = ctrl ? Atomics.load(ctrl, HDR_UNDERRUNS) : this._underruns;
+      const underruns = ctrl ? Atomics.load(ctrl, HDR_UNDERRUNS) : this._underruns;
+      target.underruns = underruns;
+      target.underrunCount = underruns;
       target.underrunQuanta = this._underrunQuanta;
       target.underrunFrames = ctrl ? Atomics.load(ctrl, HDR_UNDERRUN_FRAMES) : this._underrunFrames;
       target.inUnderrun = this._inUnderrun;
@@ -1150,9 +1167,12 @@
       p.inRebuffer = this._rebufferHold;
       p.rebufferCount = this._rebufferCount;
       p.rebufferQuanta = this._rebufferQuanta;
+      p.idleQuanta = this._idleQuanta;
       p.overrunTrimmedFrames = this._overrunTrimmedFrames;
       p.overrunTrimCount = this._overrunTrimCount;
-      p.underruns = ctrl ? Atomics.load(ctrl, HDR_UNDERRUNS) : this._underruns;
+      const underruns = ctrl ? Atomics.load(ctrl, HDR_UNDERRUNS) : this._underruns;
+      p.underruns = underruns;
+      p.underrunCount = underruns;
       p.underrunQuanta = this._underrunQuanta;
       p.underrunFrames = ctrl ? Atomics.load(ctrl, HDR_UNDERRUN_FRAMES) : this._underrunFrames;
       p.inUnderrun = this._inUnderrun;
@@ -1399,6 +1419,31 @@
                 id: msg.id,
               });
             }
+          }
+          break;
+        }
+
+        case 'rebuffer':
+        case 'prepareResume': {
+          this._lastSamples.fill(0);
+          this._fadeInFrom.fill(0);
+          this._lastTrackedChannels = 0;
+          this._lastFadeInTrackedChannels = 0;
+          this._hasActiveAudio = false;
+          this._hasStartedPlayback = false;
+          this._inUnderrun = false;
+          this._declickPos = 0;
+          this._declickTotal = 0;
+          this._fadeInPos = 0;
+          this._fadeInTotal = 0;
+          this._fadeInHasOffset = false;
+          this._rebufferHold = this._prebufferFrames > 0;
+          if (msg.id !== undefined) {
+            this._post({
+              type: 'rebuffer',
+              inRebuffer: this._rebufferHold,
+              id: msg.id,
+            });
           }
           break;
         }
@@ -1850,21 +1895,39 @@
         }
       }
 
-      // Hysteresis rebuffer hold (#1028/#663): after underrun (or on start if
-      // prebufferOnStart is enabled), wait until `used >= effectivePrebuffer` before
-      // resuming playback so bursty/jittery producers cannot trigger stop-start stutter.
+      // Hysteresis prebuffer / startup idle hold (#1028/#663/#2419):
+      // 1. Before any guest audio has ever played (`!this._hasStartedPlayback`),
+      //    an empty/sub-quantum ring (`used < quantumFrames`) or explicit
+      //    `prebufferOnStart` hold waits silently until `used >= effectivePrebuffer`
+      //    without counting startup boot/loading idle quanta as underruns.
+      // 2. After active playback suffers a genuine starvation (`this._inUnderrun`),
+      //    wait until `used >= effectivePrebuffer` before resuming playback so
+      //    bursty/jittery producers cannot trigger stop-start stutter, without
+      //    re-counting every 2.67 ms hold quantum as a separate underrun.
       let holdingForPrebuffer = false;
+      let isStartupIdleHold = false;
       let exitedInitialPrebufferHold = false;
-      if (effectivePrebuffer > 0 && (this._rebufferHold || this._inUnderrun)) {
-        if (used < effectivePrebuffer) {
-          this._rebufferHold = true;
-          holdingForPrebuffer = true;
-          this._rebufferQuanta++;
-        } else if (this._rebufferHold) {
-          this._rebufferHold = false;
-          this._rebufferCount++;
-          if (!this._inUnderrun && !this._hasActiveAudio && this._processedFrames === 0) {
+      if (effectivePrebuffer > 0) {
+        if (!this._hasStartedPlayback && (this._rebufferHold || used < quantumFrames)) {
+          if (used < effectivePrebuffer) {
+            this._rebufferHold = true;
+            holdingForPrebuffer = true;
+            isStartupIdleHold = true;
+            this._rebufferQuanta++;
+            this._idleQuanta++;
+          } else if (this._rebufferHold) {
+            this._rebufferHold = false;
+            this._rebufferCount++;
             exitedInitialPrebufferHold = true;
+          }
+        } else if (this._rebufferHold || this._inUnderrun) {
+          if (used < effectivePrebuffer) {
+            this._rebufferHold = true;
+            holdingForPrebuffer = true;
+            this._rebufferQuanta++;
+          } else if (this._rebufferHold) {
+            this._rebufferHold = false;
+            this._rebufferCount++;
           }
         }
       } else if (this._rebufferHold) {
@@ -1888,6 +1951,7 @@
       const useCosine = this._fadeCurve === 'cosine';
 
       if (framesToRead > 0) {
+        this._hasStartedPlayback = true;
         const wasInUnderrun = this._inUnderrun;
         const wasMidFadeOut = this._declickTotal > 0;
         const fadeInFrames =
@@ -2993,14 +3057,16 @@
         const missingFrames = quantumFrames - framesToRead;
         const declickFrames = this._declickFrames;
 
-        // Entering underrun cancels any in-flight recovery fade-in cleanly.
+        // Entering underrun or holding for prebuffer cancels any in-flight recovery fade-in cleanly.
         this._fadeInPos = 0;
         this._fadeInTotal = 0;
         this._fadeInHasOffset = false;
-        this._inUnderrun = true;
+        if (!isStartupIdleHold) {
+          this._inUnderrun = true;
+        }
 
         if (declickFrames > 0) {
-          if (this._declickTotal === 0 && this._hasActiveAudio) {
+          if (!isStartupIdleHold && this._declickTotal === 0 && this._hasActiveAudio) {
             this._declickPos = 0;
             this._declickTotal = declickFrames;
             this._declickFadeOuts++;
@@ -3106,11 +3172,19 @@
           }
         }
 
-        this._underruns++;
-        this._underrunQuanta++;
-        this._underrunFrames += missingFrames;
-        Atomics.add(ctrl, HDR_UNDERRUNS, 1);
-        Atomics.add(ctrl, HDR_UNDERRUN_FRAMES, missingFrames);
+        // Only count genuine playback starvation events (not pre-playback startup
+        // idle wait and not intentional hysteresis rebuffer hold quanta while the
+        // jitter cushion refills or the guest is silent/paused).
+        if (!holdingForPrebuffer) {
+          if (effectivePrebuffer > 0) {
+            this._rebufferHold = true;
+          }
+          this._underruns++;
+          this._underrunQuanta++;
+          this._underrunFrames += missingFrames;
+          Atomics.add(ctrl, HDR_UNDERRUNS, 1);
+          Atomics.add(ctrl, HDR_UNDERRUN_FRAMES, missingFrames);
+        }
       }
 
       this._processedQuanta++;
