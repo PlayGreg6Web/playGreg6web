@@ -1,6 +1,8 @@
 // playgta6_host_alloc: operator new / delete of a binary linking it allocate from mimalloc.
 #include <mimalloc.h>
 
+#include "os/host_memory.h"
+
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -14,6 +16,12 @@
 #include <windows.h>
 #include <psapi.h>
 #endif
+
+// playgta6_host_alloc registers its stats with os/host_memory.cpp (playgta6_core), which this test does not
+// link: a no-op stands in.
+namespace playgta6::os {
+void set_host_alloc_stats_provider(HostAllocStatsFn) {}
+}  // namespace playgta6::os
 
 namespace {
 
