@@ -6,8 +6,8 @@ unbounded VRAM/RAM) but crash or stall under Chrome + Wasm64 + WebGPU:
   - Excessive thread / pthread counts (>48 warn, >64 critical), including host_memory.peak/end.threads.count
   - Peak GPU / VRAM memory (>2.0 GiB warn, >3.0 GiB critical, including host_memory.peak/end.gpu.local_usage)
     and texture churn (>2.0x warn)
-  - Peak host private RAM (>8.0 GiB warn, >12.0 GiB critical via host_memory.peak/end.process.private
-    and memory_budget.host_private_bytes)
+  - Peak host private RAM (>8.0 GiB warn, >12.0 GiB critical; prefers host_memory.peak/end.process.private
+    over legacy memory_budget.host_private_bytes)
   - Concurrent pipeline compile bursts (>8 in-flight warn via host_memory.compile.max_in_flight)
   - Live runtime browser_parity_limit hard-stop faults (critical)
   - DirectStorage worker stalls (>30 s critical, matching sub_142215A60 hang watchdog)
@@ -507,7 +507,14 @@ def _extract_gpu_memory_metrics(
 
 
 def _extract_host_private_bytes(report: Mapping[str, Any]) -> tuple[float | None, str]:
-    """Return (peak_host_private_bytes, metric) from host_memory.{peak,end}.process and memory_budget."""
+    """Return (peak_host_private_bytes, metric) from OS process private commit or legacy memory_budget.
+
+    Prefers real OS process private commit (`host_memory.{peak,end}.process.{private,peak_private}`)
+    whenever present and > 0 so legacy `memory_budget.host_private_bytes` / `memory.host_private_bytes`
+    (which include mapped/reserved guest arena heuristics) do not override or false-trigger the ceiling.
+    Falls back to `memory_budget.host_private_bytes` / `memory.host_private_bytes` only when OS process
+    private commit is absent or 0.
+    """
     best: float | None = None
     best_metric = ""
 
@@ -527,10 +534,16 @@ def _extract_host_private_bytes(report: Mapping[str, Any]) -> tuple[float | None
             if proc:
                 consider(_num(proc.get("private")), f"host_memory.{sample_key}.process.private")
                 consider(_num(proc.get("peak_private")), f"host_memory.{sample_key}.process.peak_private")
+        if best is not None:
+            return best, best_metric
 
     mb = _d(report.get("memory_budget"))
     if mb:
         consider(_num(mb.get("host_private_bytes")), "memory_budget.host_private_bytes")
+
+    mem = _d(report.get("memory"))
+    if mem:
+        consider(_num(mem.get("host_private_bytes")), "memory.host_private_bytes")
 
     return best, best_metric
 
@@ -1002,7 +1015,7 @@ def evaluate_browser_parity(
                 )
             )
 
-    # 2b. Peak host private RAM (host_memory.{peak,end}.process.private & memory_budget.host_private_bytes)
+    # 2b. Peak host private RAM (prefers host_memory.{peak,end}.process.private over legacy memory_budget.host_private_bytes)
     host_private, host_private_metric = _extract_host_private_bytes(report)
     if host_private is not None:
         if host_private > th.max_host_private_bytes_crit:

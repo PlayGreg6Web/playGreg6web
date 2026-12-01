@@ -577,6 +577,82 @@ class GuardrailThresholdTests(unittest.TestCase):
         self.assertEqual(by_code_mb["HOST_PRIVATE_MEMORY_EXCEEDED"].severity, "critical")
         self.assertEqual(by_code_mb["HOST_PRIVATE_MEMORY_EXCEEDED"].metric, "memory_budget.host_private_bytes")
 
+    def test_host_memory_process_private_preferred_over_legacy_host_private_bytes(self) -> None:
+        # Live boot iter4/iter5/iter6 shape: real OS private commit is 4.8 GiB (clean), while legacy
+        # arena+shadows host_private_bytes is 9.65 GiB -> 0 HOST_PRIVATE_MEMORY_EXCEEDED findings.
+        rep_clean = {
+            "host_memory": {
+                "peak": {"process": {"private": int(4.8 * GIB), "peak_private": int(4.8 * GIB)}},
+                "end": {"process": {"private": int(4.6 * GIB), "peak_private": int(4.8 * GIB)}},
+            },
+            "memory_budget": {"host_private_bytes": int(9.65 * GIB)},
+            "memory": {"host_private_bytes": int(9.65 * GIB)},
+        }
+        findings_clean = bpg.evaluate_browser_parity(rep_clean)
+        self.assertEqual([f for f in findings_clean if f.code == "HOST_PRIVATE_MEMORY_EXCEEDED"], [])
+        self.assertEqual(findings_clean, [])
+
+        # host_memory.peak.process.private = 9.5 GiB -> exactly 1 WARN finding (not duplicated, and
+        # not escalated to CRITICAL by a higher legacy memory_budget.host_private_bytes).
+        rep_warn = {
+            "host_memory": {"peak": {"process": {"private": int(9.5 * GIB)}}},
+            "memory_budget": {"host_private_bytes": int(13.5 * GIB)},
+        }
+        findings_warn = [
+            f for f in bpg.evaluate_browser_parity(rep_warn) if f.code == "HOST_PRIVATE_MEMORY_EXCEEDED"
+        ]
+        self.assertEqual(len(findings_warn), 1)
+        self.assertEqual(findings_warn[0].severity, "warn")
+        self.assertEqual(findings_warn[0].metric, "host_memory.peak.process.private")
+        self.assertEqual(findings_warn[0].value, int(9.5 * GIB))
+
+        # host_memory.peak.process.private = 13.0 GiB -> exactly 1 CRITICAL finding (always-on hard fail).
+        rep_crit = {
+            "host_memory": {"peak": {"process": {"private": int(13.0 * GIB)}}},
+            "memory_budget": {"host_private_bytes": int(9.65 * GIB)},
+        }
+        enf_crit = bpg.enforce_browser_parity(rep_crit)
+        self.assertEqual(enf_crit.exit_code, 2)
+        self.assertTrue(enf_crit.failed)
+        findings_crit = [f for f in enf_crit.findings if f.code == "HOST_PRIVATE_MEMORY_EXCEEDED"]
+        self.assertEqual(len(findings_crit), 1)
+        self.assertEqual(findings_crit[0].severity, "critical")
+        self.assertEqual(findings_crit[0].metric, "host_memory.peak.process.private")
+        self.assertEqual(findings_crit[0].value, int(13.0 * GIB))
+
+        # Legacy report without host_memory: memory_budget.host_private_bytes = 9.65 GiB -> 1 WARN finding.
+        findings_legacy_mb = [
+            f
+            for f in bpg.evaluate_browser_parity({"memory_budget": {"host_private_bytes": int(9.65 * GIB)}})
+            if f.code == "HOST_PRIVATE_MEMORY_EXCEEDED"
+        ]
+        self.assertEqual(len(findings_legacy_mb), 1)
+        self.assertEqual(findings_legacy_mb[0].severity, "warn")
+        self.assertEqual(findings_legacy_mb[0].metric, "memory_budget.host_private_bytes")
+        self.assertEqual(findings_legacy_mb[0].value, int(9.65 * GIB))
+
+        # Legacy report with memory.host_private_bytes = 9.65 GiB -> 1 WARN finding.
+        findings_legacy_mem = [
+            f
+            for f in bpg.evaluate_browser_parity({"memory": {"host_private_bytes": int(9.65 * GIB)}})
+            if f.code == "HOST_PRIVATE_MEMORY_EXCEEDED"
+        ]
+        self.assertEqual(len(findings_legacy_mem), 1)
+        self.assertEqual(findings_legacy_mem[0].severity, "warn")
+        self.assertEqual(findings_legacy_mem[0].metric, "memory.host_private_bytes")
+
+        # Non-Windows / zero OS private commit falls back cleanly to legacy host_private_bytes.
+        rep_zero_os = {
+            "host_memory": {"peak": {"process": {"private": 0, "peak_private": 0}}},
+            "memory_budget": {"host_private_bytes": int(9.65 * GIB)},
+        }
+        findings_zero = [
+            f for f in bpg.evaluate_browser_parity(rep_zero_os) if f.code == "HOST_PRIVATE_MEMORY_EXCEEDED"
+        ]
+        self.assertEqual(len(findings_zero), 1)
+        self.assertEqual(findings_zero[0].severity, "warn")
+        self.assertEqual(findings_zero[0].metric, "memory_budget.host_private_bytes")
+
     def test_live_browser_parity_limit_fault_and_outcome_produce_critical_failure(self) -> None:
         detail_msg = "live hard stop: host private RAM 12.40 GiB exceeded 12.00 GiB browser limit"
         rep_fault = {
