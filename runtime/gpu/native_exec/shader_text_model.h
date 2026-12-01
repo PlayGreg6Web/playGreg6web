@@ -4,9 +4,29 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
+#include <string_view>
 
 namespace playgta6::gpu::native_exec {
 
 inline bool shader_text_droppable(uint64_t pack_hash, bool pack_miss) { return pack_hash != 0 && !pack_miss; }
+
+// The text handed to Dawn for a title shader, without each line's indentation (#2419). Dawn keeps its own
+// copy of every module's WGSL for the module's life (ShaderModuleBase::mWgsl, ~1 GiB over a std-pack boot)
+// and ~28% of the pack's bytes are indentation. No WGSL token spans a line break (block comments may, and
+// lose only their own blanks), so the module is the same; the line breaks stay, so error lines do too.
+// Every path that creates a title module (inline, shader workers, pipeline replay) uses it, so equal texts
+// still meet in Dawn's module cache. Idempotent.
+inline std::string strip_wgsl_indent(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    bool line_start = true;
+    for (const char c : text) {
+        if (line_start && (c == ' ' || c == '\t')) continue;
+        line_start = c == '\n';
+        out.push_back(c);
+    }
+    return out;
+}
 
 }  // namespace playgta6::gpu::native_exec

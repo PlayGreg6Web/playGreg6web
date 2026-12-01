@@ -6016,6 +6016,16 @@ struct NativeExecutor::Impl {
         return stage == 0 ? "vertex" : stage == 1 ? "fragment" : stage == 2 ? "compute" : "";
     }
 
+    // The WGSL a title module is created from (shader_text_model.h, strip_wgsl_indent); PG6_WGSL_KEEP_INDENT=1
+    // hands Dawn the text unchanged (A/B).
+    static std::string dawn_wgsl(std::string_view text) {
+        static const bool keep = [] {
+            const char* v = std::getenv("PG6_WGSL_KEEP_INDENT");
+            return v != nullptr && *v != '\0' && *v != '0';
+        }();
+        return keep ? std::string(text) : strip_wgsl_indent(text);
+    }
+
     // Shader worker job (any thread but the executor's): everything ensure_shader() and the pipeline
     // builders would do with the WGSL text, so the executor only picks up the results. Touches only
     // the entry (owned by the worker until `ready`), the pack (locked reads) and the device (thread-safe
@@ -6048,11 +6058,14 @@ struct NativeExecutor::Impl {
         e.explicit_ep = extract_wgsl_entry_point(e.code, stage_name);
         const uint64_t t0 = now_ns();
         const uint64_t c0 = os::this_thread_cpu_ns();
-        wgpu::ShaderSourceWGSL wgsl{};
-        wgsl.code = {e.code.data(), e.code.size()};
-        wgpu::ShaderModuleDescriptor desc{};
-        desc.nextInChain = &wgsl;
-        e.module = device.CreateShaderModule(&desc);
+        {
+            const std::string text = dawn_wgsl(e.code);  // Dawn's copy lives as long as the module
+            wgpu::ShaderSourceWGSL wgsl{};
+            wgsl.code = {text.data(), text.size()};
+            wgpu::ShaderModuleDescriptor desc{};
+            desc.nextInChain = &wgsl;
+            e.module = device.CreateShaderModule(&desc);
+        }
         const uint64_t t1 = now_ns();
         e.worker_ns = t1 - t0;
         const uint64_t c1 = os::this_thread_cpu_ns();
@@ -6351,16 +6364,17 @@ struct NativeExecutor::Impl {
         std::string patched;
         const std::string& src =
             maybe_inject_rt_bvh_prelude(code, playgta6::gpu::rt_bvh::prelude_wgsl(), false, &patched) ? patched : code;
+        const std::string text = dawn_wgsl(src);
         wgpu::ShaderSourceWGSL wgsl{};
-        wgsl.code = {src.data(), src.size()};
+        wgsl.code = {text.data(), text.size()};
         wgpu::ShaderModuleDescriptor desc{};
         desc.nextInChain = &wgsl;
         wgpu::ShaderModule m = device.CreateShaderModule(&desc);
         if (replay_text && replay_recording) {
             ReplayModule rm;
             rm.kind = kReplayModuleText;
-            rm.key = replay_text_module_key(src);
-            rm.text = src;
+            rm.key = replay_text_module_key(text);
+            rm.text = text;
             replay_note_module(m, std::move(rm));
         }
         return m;
@@ -8196,6 +8210,7 @@ struct NativeExecutor::Impl {
         } else {
             text = m.text;
         }
+        text = dawn_wgsl(text);  // as the title's creations hand it to Dawn: the same module in Dawn's cache
         wgpu::ShaderSourceWGSL wgsl{};
         wgsl.code = {text.data(), text.size()};
         wgpu::ShaderModuleDescriptor desc{};

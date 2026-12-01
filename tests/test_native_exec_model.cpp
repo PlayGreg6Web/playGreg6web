@@ -1694,6 +1694,32 @@ void test_pipe_wait_budget() {
     CHECK(!shader_text_droppable(0, false));      // inline WGSL: the only copy
     CHECK(!shader_text_droppable(0x1234, true));  // pack miss: the hash text is what compiled
 
+    // Dawn's copy of a title module: each line's indentation goes, line breaks and in-line blanks stay.
+    {
+        const std::string src =
+            "@group(0) @binding(0) var<uniform> u: vec4f;\n"
+            "fn f(a: f32) -> f32 {\n"
+            "    let b = a * 2.0;  // twice\n"
+            "\t\t/* a block\n"
+            "       comment */ return b;\n"
+            "   \n"
+            "}\r\n"
+            "  @compute @workgroup_size(64) fn main() {}";
+        const std::string out = strip_wgsl_indent(src);
+        CHECK(out ==
+              "@group(0) @binding(0) var<uniform> u: vec4f;\n"
+              "fn f(a: f32) -> f32 {\n"
+              "let b = a * 2.0;  // twice\n"
+              "/* a block\n"
+              "comment */ return b;\n"
+              "\n"
+              "}\r\n"
+              "@compute @workgroup_size(64) fn main() {}");
+        CHECK(std::count(out.begin(), out.end(), '\n') == std::count(src.begin(), src.end(), '\n'));
+        CHECK(strip_wgsl_indent(out) == out);  // idempotent: replay and title texts meet in Dawn's cache
+        CHECK(strip_wgsl_indent("").empty());
+    }
+
     PipeWaitBudget b;  // defaults: 0.5 s per frame, 1 s fullscreen
     CHECK(b.allowance(false) == 500ull * 1000000ull);
     CHECK(b.allowance(true) == 1000ull * 1000000ull);
