@@ -1,0 +1,355 @@
+// Always-on live Chrome Wasm64 browser-parity ceiling checks (guest/browser_parity_limit.h) and
+// `browser_parity_limit` fault-record emission in `guest/boot.cpp` (#2419, #663).
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include "guest/boot.h"
+#include "guest/browser_parity_limit.h"
+#include "guest/guest_runtime.h"
+#include "os/host_memory_attribution.h"
+#include "os/image_loader.h"
+#include "os/vmem.h"
+#include "os/win32_kernel.h"
+
+namespace {
+
+int g_failures = 0;
+
+void check_impl(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL [test_browser_parity_limit.cpp:%d]: %s\n", line, expr);
+        ++g_failures;
+    }
+}
+
+#define CHECK(cond) check_impl(static_cast<bool>(cond), #cond, __LINE__)
+
+using namespace playgta6;
+using namespace playgta6::guest;
+using namespace playgta6::os;
+
+constexpr uint64_t kGiB = uint64_t{1} << 30;
+constexpr uint64_t kMiB = uint64_t{1} << 20;
+
+void test_fixed_limits() {
+    static_assert(BrowserParityLimits::kMaxThreads == 64ULL);
+    static_assert(BrowserParityLimits::kMaxHostPrivateBytes == 12ULL * kGiB);
+    static_assert(BrowserParityLimits::kMaxGpuLocalBytes == 3ULL * kGiB);
+    static_assert(BrowserParityLimits::kMaxDStorageBusyMs == 30000ULL);
+    CHECK(BrowserParityLimits::kMaxThreads == 64ULL);
+    CHECK(BrowserParityLimits::kMaxHostPrivateBytes == 12ULL * kGiB);
+    CHECK(BrowserParityLimits::kMaxGpuLocalBytes == 3ULL * kGiB);
+    CHECK(BrowserParityLimits::kMaxDStorageBusyMs == 30000ULL);
+}
+
+void test_within_limits_and_zero_samples() {
+    // All-zero (missing / unavailable platform telemetry) must never false-trigger.
+    const BrowserParityBreach zero = check_browser_parity_limits(BrowserParityLiveSample{});
+    CHECK(!zero.exceeded);
+    CHECK(std::strcmp(zero.metric, "") == 0);
+    CHECK(zero.value == 0);
+    CHECK(zero.limit == 0);
+    CHECK(zero.message.empty());
+
+    // Exact-at-ceiling values are allowed (strictly `>` triggers the hard stop).
+    BrowserParityLiveSample at_limit;
+    at_limit.thread_count = BrowserParityLimits::kMaxThreads;
+    at_limit.host_private_bytes = BrowserParityLimits::kMaxHostPrivateBytes;
+    at_limit.gpu_local_bytes = BrowserParityLimits::kMaxGpuLocalBytes;
+    at_limit.dstorage_busy_ms = BrowserParityLimits::kMaxDStorageBusyMs;
+    const BrowserParityBreach ok = check_browser_parity_limits(at_limit);
+    CHECK(!ok.exceeded);
+    CHECK(ok.message.empty());
+
+    // Typical synthetic unit-test footprint.
+    BrowserParityLiveSample synthetic;
+    synthetic.thread_count = 6;
+    synthetic.host_private_bytes = 128ULL * kMiB;
+    synthetic.gpu_local_bytes = 0;
+    synthetic.dstorage_busy_ms = 0;
+    CHECK(!check_browser_parity_limits(synthetic).exceeded);
+}
+
+void test_individual_breaches_and_exact_messages() {
+    // 1. thread_count boundary (+1) and realistic Chrome pthread wall (67).
+    {
+        BrowserParityLiveSample s;
+        s.thread_count = 65;
+        const BrowserParityBreach b = check_browser_parity_limits(s);
+        CHECK(b.exceeded);
+        CHECK(std::strcmp(b.metric, "thread_count") == 0);
+        CHECK(b.value == 65);
+        CHECK(b.limit == 64);
+        CHECK(b.message ==
+              "[browser-parity] HARD STOP: thread_count (65) exceeded Chrome Wasm64 limit (64). "
+              "Fix this browser limit first before continuing native-only work (always-on, no opt-out; see #2419).");
+    }
+    {
+        BrowserParityLiveSample s;
+        s.thread_count = 67;
+        const BrowserParityBreach b = check_browser_parity_limits(s);
+        CHECK(b.exceeded);
+        CHECK(b.message ==
+              "[browser-parity] HARD STOP: thread_count (67) exceeded Chrome Wasm64 limit (64). "
+              "Fix this browser limit first before continuing native-only work (always-on, no opt-out; see #2419).");
+    }
+
+    // 2. host_private_bytes boundary (+1) and realistic 12.50 GiB.
+    {
+        BrowserParityLiveSample s;
+        s.host_private_bytes = BrowserParityLimits::kMaxHostPrivateBytes + 1;
+        const BrowserParityBreach b = check_browser_parity_limits(s);
+        CHECK(b.exceeded);
+        CHECK(std::strcmp(b.metric, "host_private_bytes") == 0);
+        CHECK(b.value == BrowserParityLimits::kMaxHostPrivateBytes + 1);
+        CHECK(b.limit == BrowserParityLimits::kMaxHostPrivateBytes);
+    }
+    {
+        BrowserParityLiveSample s;
+        s.host_private_bytes = 12ULL * kGiB + 512ULL * kMiB;
+        const BrowserParityBreach b = check_browser_parity_limits(s);
+        CHECK(b.exceeded);
+        CHECK(std::strcmp(b.metric, "host_private_bytes") == 0);
+        CHECK(b.message ==
+              "[browser-parity] HARD STOP: host_private_bytes (12.50 GiB) exceeded Chrome Wasm64 limit (12.00 GiB). "
+              "Fix this browser limit first before continuing native-only work (always-on, no opt-out; see #2419).");
+    }
+
+    // 3. gpu_local_bytes boundary (+1) and realistic 3.50 GiB.
+    {
+        BrowserParityLiveSample s;
+        s.gpu_local_bytes = BrowserParityLimits::kMaxGpuLocalBytes + 1;
+        const BrowserParityBreach b = check_browser_parity_limits(s);
+        CHECK(b.exceeded);
+        CHECK(std::strcmp(b.metric, "gpu_local_bytes") == 0);
+        CHECK(b.value == BrowserParityLimits::kMaxGpuLocalBytes + 1);
+        CHECK(b.limit == BrowserParityLimits::kMaxGpuLocalBytes);
+    }
+    {
+        BrowserParityLiveSample s;
+        s.gpu_local_bytes = 3ULL * kGiB + 512ULL * kMiB;
+        const BrowserParityBreach b = check_browser_parity_limits(s);
+        CHECK(b.exceeded);
+        CHECK(std::strcmp(b.metric, "gpu_local_bytes") == 0);
+        CHECK(b.message ==
+              "[browser-parity] HARD STOP: gpu_local_bytes (3.50 GiB) exceeded Chrome Wasm64 limit (3.00 GiB). "
+              "Fix this browser limit first before continuing native-only work (always-on, no opt-out; see #2419).");
+    }
+
+    // 4. dstorage_busy_ms boundary (+1) and realistic 35000 ms.
+    {
+        BrowserParityLiveSample s;
+        s.dstorage_busy_ms = 30001;
+        const BrowserParityBreach b = check_browser_parity_limits(s);
+        CHECK(b.exceeded);
+        CHECK(std::strcmp(b.metric, "dstorage_busy_ms") == 0);
+        CHECK(b.value == 30001);
+        CHECK(b.limit == 30000);
+        CHECK(b.message ==
+              "[browser-parity] HARD STOP: dstorage_busy_ms (30001 ms) exceeded Chrome Wasm64 limit (30000 ms). "
+              "Fix this browser limit first before continuing native-only work (always-on, no opt-out; see #2419).");
+    }
+}
+
+void test_first_breach_precedence() {
+    // All four exceeded -> thread_count reported first.
+    BrowserParityLiveSample s;
+    s.thread_count = 95;
+    s.host_private_bytes = 22ULL * kGiB;
+    s.gpu_local_bytes = 8ULL * kGiB;
+    s.dstorage_busy_ms = 45000;
+    CHECK(std::strcmp(check_browser_parity_limits(s).metric, "thread_count") == 0);
+
+    // Threads within limit -> host_private_bytes reported first.
+    s.thread_count = 64;
+    CHECK(std::strcmp(check_browser_parity_limits(s).metric, "host_private_bytes") == 0);
+
+    // Host private within limit -> gpu_local_bytes reported first.
+    s.host_private_bytes = 12ULL * kGiB;
+    CHECK(std::strcmp(check_browser_parity_limits(s).metric, "gpu_local_bytes") == 0);
+
+    // GPU local within limit -> dstorage_busy_ms reported.
+    s.gpu_local_bytes = 3ULL * kGiB;
+    CHECK(std::strcmp(check_browser_parity_limits(s).metric, "dstorage_busy_ms") == 0);
+}
+
+void test_parse_dstorage_busy_ms() {
+    CHECK(parse_dstorage_busy_ms("") == 0);
+    CHECK(parse_dstorage_busy_ms("worker idle after 0 batches") == 0);
+    CHECK(parse_dstorage_busy_ms("worker idle after 142 batches; queue 0x10") == 0);
+    CHECK(parse_dstorage_busy_ms("worker busy 0 ms after 1 batches") == 0);
+    CHECK(parse_dstorage_busy_ms("worker busy 1234 ms after 17 batches") == 1234);
+    CHECK(parse_dstorage_busy_ms("worker busy 30001 ms after 5 batches; queue 0x1234 pending 4") == 30001);
+    CHECK(parse_dstorage_busy_ms("worker busy 45000 ms") == 45000);
+    CHECK(parse_dstorage_busy_ms("worker busy 45000 ms; registry busy") == 45000);
+    CHECK(parse_dstorage_busy_ms("worker busy -5 ms after 2 batches") == 0);
+    CHECK(parse_dstorage_busy_ms("worker busy abc ms after 2 batches") == 0);
+    CHECK(parse_dstorage_busy_ms("worker busy 12345") == 0);
+    CHECK(parse_dstorage_busy_ms("worker busy 12345 msx after 1 batches") == 0);
+    CHECK(parse_dstorage_busy_ms("worker busy 999999999999999999999999999999 ms") ==
+          std::numeric_limits<uint64_t>::max());
+}
+
+void test_unavailable_platform_fields_guarded() {
+    // Even if stale/garbage numbers sit in the struct, `valid == false` / `have_gpu == false` must zero them.
+    HostMemorySample mem;
+    mem.private_bytes = 0;
+    mem.stacks.valid = false;
+    mem.stacks.threads = 250;
+    mem.have_gpu = false;
+    mem.gpu_local_usage = 10ULL * kGiB;
+
+    const BrowserParityLiveSample sample = make_browser_parity_sample(mem, "worker idle after 10 batches");
+    CHECK(sample.thread_count == 0);
+    CHECK(sample.host_private_bytes == 0);
+    CHECK(sample.gpu_local_bytes == 0);
+    CHECK(sample.dstorage_busy_ms == 0);
+    CHECK(!check_browser_parity_limits(sample).exceeded);
+
+    // When valid flags are true, values flow through and breach cleanly.
+    mem.stacks.valid = true;
+    mem.stacks.threads = 95;
+    mem.private_bytes = 21ULL * kGiB;
+    mem.have_gpu = true;
+    mem.gpu_local_usage = 7ULL * kGiB;
+    const BrowserParityLiveSample valid_sample =
+        make_browser_parity_sample(mem, "worker busy 32000 ms after 8 batches");
+    CHECK(valid_sample.thread_count == 95);
+    CHECK(valid_sample.host_private_bytes == 21ULL * kGiB);
+    CHECK(valid_sample.gpu_local_bytes == 7ULL * kGiB);
+    CHECK(valid_sample.dstorage_busy_ms == 32000);
+    const BrowserParityBreach breach = check_browser_parity_limits(valid_sample);
+    CHECK(breach.exceeded);
+    CHECK(std::strcmp(breach.metric, "thread_count") == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Minimal synthetic boot to verify `browser_parity_limit` fault_record JSON
+// ---------------------------------------------------------------------------
+
+constexpr uint64_t kTestBase = 0x140000000ULL;
+constexpr uint32_t kTestEntryRva = 0x1000;
+constexpr uint64_t kTestEntry = kTestBase + kTestEntryRva;
+constexpr uint64_t kTestCallee = kTestBase + 0x1080;
+
+void put32(std::vector<uint8_t>& out, uint32_t v) {
+    for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+}
+void put64(std::vector<uint8_t>& out, uint64_t v) {
+    for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+}
+
+std::vector<uint8_t> build_minimal_pgim() {
+    std::vector<uint8_t> text(0x200, 0x90);
+    const uint64_t data_off = 4096;
+    std::vector<uint8_t> out = {'P', 'G', 'I', 'M'};
+    put32(out, 1);                      // version
+    put32(out, 64);                     // header_size
+    put32(out, 64);                     // section_entry_size
+    put32(out, 0);                      // flags
+    put32(out, 4096);                   // page_size
+    put64(out, kTestBase);              // preferred_base
+    put32(out, 0x2000);                 // size_of_image
+    put32(out, 0x1000);                 // size_of_headers
+    put32(out, kTestEntryRva);          // entry_point_rva
+    put32(out, 1);                      // section_count
+    put32(out, 0);                      // reserved0
+    put32(out, 0);                      // reserved1
+    put64(out, data_off + text.size()); // file_size
+    // One .text section entry (64 bytes).
+    std::string name = ".text";
+    name.resize(16, '\0');
+    out.insert(out.end(), name.begin(), name.end());
+    put32(out, kTestEntryRva);
+    put32(out, 0x1000);
+    put32(out, os::pgim::kProtRead | os::pgim::kProtExecute);
+    put32(out, 0);
+    put64(out, data_off);
+    put64(out, text.size());
+    put64(out, os::pgim::fnv1a_64(text.data(), text.size()));
+    put32(out, 0);
+    put32(out, 0);
+    out.resize(static_cast<size_t>(data_off), 0);
+    out.insert(out.end(), text.begin(), text.end());
+    return out;
+}
+
+std::string g_expected_parity_message;
+
+void guest_callee(GuestState* state) {
+    // Should never be reached once browser_parity_limit stop fault fires on dispatch.
+    state->gpr[GuestReg::Rax] = 0;
+}
+
+void guest_entry_trigger_parity_stop(GuestState* state) {
+    request_boot_stop_fault("browser_parity_limit", g_expected_parity_message);
+    // Any indirect dispatch checks `g_stop_requested` -> `g_stop_fault_kind` and halts as Fault.
+    __playgta6_indirect_call(state, kTestCallee);
+}
+
+void test_boot_fault_record_emission() {
+    BrowserParityLiveSample over;
+    over.thread_count = 67;
+    const BrowserParityBreach breach = check_browser_parity_limits(over);
+    CHECK(breach.exceeded);
+    g_expected_parity_message = breach.message;
+
+    const std::vector<uint8_t> image_bytes = build_minimal_pgim();
+    os::pgim::MemoryImageReader reader(image_bytes.data(), image_bytes.size());
+
+    static const LiftedFunctionEntry kTable[] = {
+        {kTestEntry, &guest_entry_trigger_parity_stop},
+        {kTestCallee, &guest_callee},
+    };
+
+    VirtualMemoryArena arena;
+    os::win32::set_vmem_arena(&arena);
+
+    BootModule mod;
+    mod.image = &reader;
+    mod.name = "parity_test.exe";
+    mod.lifted_tables.push_back(kTable);
+
+    BootConfig cfg;
+    cfg.modules.push_back(std::move(mod));
+    cfg.arena = &arena;
+    cfg.run_tls_callbacks = false;
+    cfg.log_progress = false;
+    cfg.fault_record = true;
+
+    const BootResult result = run_boot(cfg);
+    CHECK(result.status == BootStatus::Fault);
+    CHECK(result.report_json.find("\"status\": \"fault\"") != std::string::npos);
+    CHECK(result.report_json.find("\"kind\": \"browser_parity_limit\"") != std::string::npos);
+    const size_t fr_pos = result.report_json.find("\"fault_record\":");
+    CHECK(fr_pos != std::string::npos);
+    if (fr_pos != std::string::npos) {
+        const std::string_view fr_tail = std::string_view(result.report_json).substr(fr_pos);
+        CHECK(fr_tail.find("\"kind\": \"browser_parity_limit\"") != std::string_view::npos);
+        CHECK(fr_tail.find("\"message\": \"" + breach.message + "\"") != std::string_view::npos);
+    }
+    reset_boot();
+}
+
+}  // namespace
+
+int main() {
+    test_fixed_limits();
+    test_within_limits_and_zero_samples();
+    test_individual_breaches_and_exact_messages();
+    test_first_breach_precedence();
+    test_parse_dstorage_busy_ms();
+    test_unavailable_platform_fields_guarded();
+    test_boot_fault_record_emission();
+    if (g_failures != 0) {
+        std::fprintf(stderr, "%d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::puts("test_browser_parity_limit: ok");
+    return 0;
+}

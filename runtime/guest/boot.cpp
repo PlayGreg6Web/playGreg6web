@@ -6,6 +6,9 @@
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
+#ifndef __EMSCRIPTEN__
+#include <condition_variable>
+#endif
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +24,7 @@
 #include "gpu/d3d12_guest_objects.h"
 #include "gpu/d3d12_xs_exports.h"
 #include "guest/audio_probes.h"
+#include "guest/browser_parity_limit.h"
 #include "guest/fault_gate.h"
 #include "guest/guest_probe.h"
 #include "guest/hash_registry_scan.h"
@@ -1691,7 +1695,7 @@ void check_dispatch_limits(BootState& b, GuestState* state, uint64_t target) {
         return;  // bounds can only stop the boot's own thread
     }
     ThreadLocalObserver& obs = t_observer;
-    if (g_stop_requested.load(std::memory_order_relaxed)) {
+    if (g_stop_requested.load(std::memory_order_acquire)) {
         obs.flush_dispatches();
         if (const char* kind = g_stop_fault_kind.load(std::memory_order_acquire)) {
             stop_on_host_failure(state, kind, target);
@@ -2836,6 +2840,16 @@ std::string fault_record_json(const FaultRecord& f) {
             o += ", \"unimplemented_slot\": " + slot;
         }
     }
+    if (f.kind == "browser_parity_limit") {
+        std::string stop_msg;
+        {
+            std::lock_guard<std::mutex> lock(g_stop_fault_mutex);
+            stop_msg = g_stop_fault_message;
+        }
+        if (!stop_msg.empty()) {
+            o += ", \"message\": " + json_string(stop_msg);
+        }
+    }
     o += ", \"registers\": ";
     if (regs != nullptr) {
         o += "{";
@@ -3689,6 +3703,16 @@ void log_fault_brief() {
     o += ", \"unimplemented_slot\": ";
     const std::string slot = f.kind == "unimplemented_slot" ? com::last_unimplemented_slot_json() : std::string();
     o += slot.empty() ? std::string("null") : slot;
+    if (f.kind == "browser_parity_limit") {
+        std::string stop_msg;
+        {
+            std::lock_guard<std::mutex> lock(g_stop_fault_mutex);
+            stop_msg = g_stop_fault_message;
+        }
+        if (!stop_msg.empty()) {
+            o += ", \"message\": " + json_string(stop_msg);
+        }
+    }
     o += ", \"callers\": [";
     const size_t callers = std::min<size_t>(f.frames.size(), 4);
     for (size_t i = 0; i < callers; ++i) {
@@ -3855,6 +3879,64 @@ void run_guest(const BootConfig& config) {
     b.has_exit_code = true;
     b.message = "entry point returned";
 }
+
+#ifndef __EMSCRIPTEN__
+// Always-on live Chrome Wasm64 browser-parity monitor (#2419, #663): samples native host RAM,
+// GPU local VRAM, process thread count, and DirectStorage worker busy duration every 1 s while
+// guest code runs. No opt-out or disable flag: if any browser ceiling is exceeded, logs the hard
+// stop and triggers `request_boot_stop_fault("browser_parity_limit", ...)` immediately.
+class BrowserParityMonitor {
+public:
+    BrowserParityMonitor() {
+        thread_ = std::thread([this] { run(); });
+    }
+    ~BrowserParityMonitor() { stop(); }
+    BrowserParityMonitor(const BrowserParityMonitor&) = delete;
+    BrowserParityMonitor& operator=(const BrowserParityMonitor&) = delete;
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stopped_) {
+                return;
+            }
+            stopped_ = true;
+        }
+        cv_.notify_one();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+private:
+    void run() {
+        os::name_this_thread(L"pg6_browser_parity");
+        std::unique_lock<std::mutex> lock(mutex_);
+        while (!cv_.wait_for(lock, std::chrono::seconds(1), [this] { return stopped_; })) {
+            lock.unlock();
+            if (g_stop_requested.load(std::memory_order_acquire)) {
+                return;
+            }
+            const os::HostMemorySample mem = os::host_memory_sample(false);
+            const std::string dstorage = os::scarlett::guest_api::dstorage_debug_state();
+            const BrowserParityLiveSample sample = make_browser_parity_sample(mem, dstorage);
+            const BrowserParityBreach breach = check_browser_parity_limits(sample);
+            if (breach.exceeded) {
+                os::log(breach.message);
+                std::fflush(stderr);
+                request_boot_stop_fault("browser_parity_limit", breach.message);
+                return;
+            }
+            lock.lock();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool stopped_ = false;
+    std::thread thread_;
+};
+#endif
 
 }  // namespace
 
@@ -4141,10 +4223,11 @@ void request_boot_stop() { g_stop_requested.store(true, std::memory_order_relaxe
 void request_boot_stop_fault(const char* kind, const std::string& message) {
     {
         std::lock_guard<std::mutex> lock(g_stop_fault_mutex);
-        g_stop_fault_message = message;
+        const char* expected = nullptr;
+        if (g_stop_fault_kind.compare_exchange_strong(expected, kind, std::memory_order_acq_rel)) {  // the first one wins
+            g_stop_fault_message = message;
+        }
     }
-    const char* expected = nullptr;
-    g_stop_fault_kind.compare_exchange_strong(expected, kind, std::memory_order_acq_rel);  // the first one wins
     g_stop_requested.store(true, std::memory_order_release);
 }
 
@@ -5233,15 +5316,20 @@ BootResult run_boot(const BootConfig& config) {
     b.running.store(true, std::memory_order_release);
     t_running_boot = true;
     t_boot_thread = true;
-#if PG6_BOOT_HAS_EXCEPTIONS
-    try {
-        run_guest(config);
-    } catch (const BootStop&) {
-        // Outcome already recorded.
-    }
-#else
-    run_guest(config);
+    {
+#ifndef __EMSCRIPTEN__
+        BrowserParityMonitor parity_monitor;
 #endif
+#if PG6_BOOT_HAS_EXCEPTIONS
+        try {
+            run_guest(config);
+        } catch (const BootStop&) {
+            // Outcome already recorded.
+        }
+#else
+        run_guest(config);
+#endif
+    }
     t_running_boot = false;
     b.outcome_final.store(true, std::memory_order_release);
     b.running.store(false, std::memory_order_release);
