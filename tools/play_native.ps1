@@ -97,7 +97,8 @@ if ($Prebuilt) {
     $pc = (Get-Content -LiteralPath $pjson -Raw | ConvertFrom-Json).commit
     $behind = "unknown"
     try {
-        & git -C $repo fetch --quiet origin main 2>$null
+        # A dry run only prints the plan: no network and no write into the shared repo (a stalled fetch hung the dry-run tests).
+        if (-not $DryRun) { & git -C $repo fetch --quiet origin main 2>$null }
         $n = (& git -C $repo rev-list --count "$pc..origin/main" 2>$null)
         if ($LASTEXITCODE -eq 0 -and "$n" -match '^\d+$') { $behind = $n }
     } catch { }

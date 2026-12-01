@@ -25,11 +25,11 @@ class PlayScriptsDryRunTests(unittest.TestCase):
         (staged / "s.pack").write_bytes(b"x")
 
     def run_script(self, name: str, *args: str, **env: str) -> str:
-        e = dict(os.environ, PLAYGTA6_EXE="C:\fake\game.exe", GTA6_GAME_DIR="C:\fake\pkg", **env)
+        e = dict(os.environ, GIT_TERMINAL_PROMPT="0", PLAYGTA6_EXE="C:\fake\game.exe", GTA6_GAME_DIR="C:\fake\pkg", **env)
         r = subprocess.run(
             [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
              str(REPO_ROOT / "tools" / name), "-DryRun", *args],
-            capture_output=True, text=True, env=e, timeout=180, cwd=str(self.tmp),
+            capture_output=True, text=True, env=e, timeout=60, cwd=str(self.tmp),
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r.stdout + r.stderr
@@ -83,7 +83,7 @@ class PlayScriptsDryRunTests(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != "PLAYGTA6_BCPACK_TABLES"}
         r = subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
                             str(REPO_ROOT / "tools" / "play_native.ps1"), "-DryRun", *base],
-                           capture_output=True, text=True, timeout=180, cwd=str(self.tmp),
+                           capture_output=True, text=True, timeout=60, cwd=str(self.tmp),
                            env=dict(env, PLAYGTA6_EXE="C:\fake\game.exe", GTA6_GAME_DIR="C:\fake\pkg",
                                     PLAYGTA6_PREBUILT_DIR=str(self.tmp)))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -94,11 +94,11 @@ class PlayScriptsDryRunTests(unittest.TestCase):
         bad = self.tmp / "bad.pg6bcpak"
         bad.write_bytes(b"not a table file")
         for path, why in ((self.tmp / "missing.pg6bcpak", "not found"), (bad, "layout check")):
-            e = dict(os.environ, PLAYGTA6_EXE="C:\fake\game.exe", GTA6_GAME_DIR="C:\fake\pkg",
+            e = dict(os.environ, GIT_TERMINAL_PROMPT="0", PLAYGTA6_EXE="C:\fake\game.exe", GTA6_GAME_DIR="C:\fake\pkg",
                      PLAYGTA6_PREBUILT_DIR=str(self.tmp))
             r = subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
                                 str(REPO_ROOT / "tools" / base[0]), "-DryRun", *base[1:], "-BcpackTables", str(path)],
-                               capture_output=True, text=True, timeout=180, cwd=str(self.tmp), env=e)
+                               capture_output=True, text=True, timeout=60, cwd=str(self.tmp), env=e)
             self.assertNotEqual(r.returncode, 0, r.stdout)
             self.assertIn(why, r.stdout + r.stderr)
 
