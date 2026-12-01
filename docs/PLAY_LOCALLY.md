@@ -386,6 +386,23 @@ when reached), `-NoBuild`, `-TrustBuild`, `-DryRun`, `-BuildDir`. The report lan
 Same thing from Python: `python tools/run_native_boot.py --play [--fresh-setup] [--save-dir DIR] ...`
 (or `--native-executor` for just the build).
 
+### Straight into the world: `--preset world-direct`
+
+The Legal / Terms setup screens only appear on a save the game has not written yet. Make one real run first (through
+the setup screens into the world, then close the window so the title has finished saving), snapshot its save directory,
+and every later boot starts from a copy of it:
+
+```
+python tools/make_save_template.py --out H:\pg6-save-template        # from the persistent play saves; --run RUN_DIR / --from DIR otherwise
+python tools/run_native_boot.py --preset world-direct --save-template H:\pg6-save-template
+```
+
+`make_save_template.py` copies the game-written files byte for byte (nothing is edited or generated; `.new-*` crash
+temporaries are skipped; a source without a container blob is refused). `world-direct` copies the template into a fresh
+`<run>/saves` and boots with it as `--save-dir`, so the template is never written to; the run's `command.json` records
+the copy's file count, size and tree hash. `$PLAYGTA6_SAVE_TEMPLATE` replaces `--save-template`; `--save-template` cannot
+be combined with `--save-dir` or `--fresh-setup`. Keep the template outside git (it is user data).
+
 ### A/B the audio thread's MMCSS class: `-AudioMmcss`
 
 The WASAPI render thread registers with MMCSS ("Pro Audio") for glitch-free output. If `--audio-out` runs show a lower fps

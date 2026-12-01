@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One-command native boot runner: rebuild what is stale, run `playgta6_boot`, keep the run.
 
-    python tools/run_native_boot.py [--preset smoke|start-screen|menu-flow|menu-flow-2|menu-flow-3|menu-flow-4|menu-to-ingame|long]
+    python tools/run_native_boot.py [--preset smoke|start-screen|menu-flow|menu-flow-2|menu-flow-3|menu-flow-4|menu-to-ingame|world-direct|long]
         [--name NAME]
         [--exe PATH] [--game-dir DIR] [options] [-- extra playgta6_boot options]
 
@@ -38,7 +38,13 @@ What it does, in order:
    `menu-to-ingame` (900 s limit; to the legal-document viewer, B / open, scroll, close each
    entry until the viewer is dismissed, then the browser
    preset's later phases, web/input/input_bridge.js: hold-A / Menu skip until the screen changes,
-   A confirmations, then left/right stick and trigger movement with A every 12 s), `long`
+   A confirmations, then left/right stick and trigger movement with A every 12 s), `world-direct`
+   (900 s limit; needs `--save-template DIR` / `PLAYGTA6_SAVE_TEMPLATE`, a save directory the game wrote in an
+   earlier real run, made with tools/make_save_template.py: it is copied byte for byte into a fresh `<run>/saves`
+   that the boot uses as `--save-dir`, so the Legal / Terms setup screens never appear and the short script
+   (A at the start screen, A until the 3D scene, then the movement round) goes straight into the world;
+   `command.json` records the template's file count, size and tree hash; other presets accept `--save-template`
+   too), `long`
    (600 s limit, 630 s watchdog). The menu-flow presets are screen-synchronised: they repeat the
    menu cycle until the list screen after LEGAL NOTICES holds (draws/frame 33 or 50, read live from
    the present counters; `wait` / `repeat` steps in runtime/guest/input_script.h), so a slower run
@@ -101,6 +107,7 @@ import screen_timeline  # noqa: E402
 import stop_message  # noqa: E402
 import clean_build_dirs  # noqa: E402
 import data_root  # noqa: E402
+import make_save_template  # noqa: E402
 import build_guard  # noqa: E402
 import boot_lock  # noqa: E402
 import host_load  # noqa: E402
@@ -127,6 +134,7 @@ PRESETS: dict[str, dict] = {
     "menu-flow-4": {"max_ms": 420_000, "watchdog_ms": 450_000, "input": "menu-flow-4"},
     "menu-to-ingame": {"max_ms": 900_000, "watchdog_ms": 930_000, "input": "menu-to-ingame"},
     "menu-to-ingame-setup": {"max_ms": 900_000, "watchdog_ms": 930_000, "input": "menu-to-ingame-setup"},
+    "world-direct": {"max_ms": 900_000, "watchdog_ms": 930_000, "input": "world-direct", "needs_save_template": True},
     "long": {"max_ms": 600_000, "watchdog_ms": 630_000, "input": None},
 }
 INPUT_START_MS = 5_000
@@ -160,6 +168,7 @@ def run_command(cmd: list[str], cwd: Path, log: Path | None = None, timeout: flo
 SHADER_PACK_ENV = "PLAYGTA6_NATIVE_SHADER_PACK"
 SHADER_PACK_DIR_ENV = "PLAYGTA6_SHADER_PACK_DIR"  # extra directory searched for *.wgsl.pack when no pack is given
 SAVE_DIR_ENV = "PLAYGTA6_SAVE_DIR"
+SAVE_TEMPLATE_ENV = make_save_template.SAVE_TEMPLATE_ENV
 
 
 def check_shader_pack_interstage_warning(shader_pack: Path) -> str | None:
@@ -663,14 +672,15 @@ START_SCREEN = "draws_per_frame==14"
 START_SCREEN_TIMEOUT_S = 20
 
 
-def menu_to_ingame_script_text(duration_ms: int) -> str:
+def menu_to_ingame_script_text(duration_ms: int, preset: str = "menu-to-ingame") -> str:
     """The menu-to-ingame preset (current flow): A as soon as the start screen is steady (START_SCREEN held 1 s,
     20 s at most), then A every 2.5 s only until the 3D scene holds
     (draws/frame >= SCENE_DRAWS for 2 s; the intro videos, loading artwork and UI screens before it need no exact
     count), a settle wait, then the movement round every 12 s until the time limit. Every wait / repeat step is
     named (`# step`), so the digest says which one missed. The fresh-setup flow with its LEGAL NOTICES screens
-    is menu-to-ingame-setup (picked automatically by --fresh-setup)."""
-    lines = ["# menu-to-ingame (tools/run_native_boot.py, current flow): A once the start screen is steady "
+    is menu-to-ingame-setup (picked automatically by --fresh-setup). The world-direct preset is this same minimal
+    script: on a save copied from a template (--save-template) the setup screens never appear."""
+    lines = [f"# {preset} (tools/run_native_boot.py, current flow): A once the start screen is steady "
              f"({START_SCREEN}, at most {START_SCREEN_TIMEOUT_S} s) until the scene (draws/frame >= "
              f"{SCENE_DRAWS}), then the movement round every 12 s",
              "# step start-screen",
@@ -738,6 +748,8 @@ def _terms_round() -> list[tuple[int, str, int]]:
 
 
 def input_script_text(duration_ms: int, kind: str = "start-screen") -> str:
+    if kind == "world-direct":
+        return menu_to_ingame_script_text(duration_ms, "world-direct")
     if kind == "menu-to-ingame-setup":
         return menu_to_ingame_setup_script_text(duration_ms)
     if kind == "menu-to-ingame":
@@ -1076,6 +1088,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="BCPack table file you supply (default: $PLAYGTA6_BCPACK_TABLES; without it BCPack textures "
                         "fail E_NOTIMPL). Never shipped or generated by the repo: docs/BCPACK.md")
     p.add_argument("--save-dir", type=Path, help="with --play: save directory (default: persistent, see docs)")
+    p.add_argument("--save-template", type=Path, metavar="DIR",
+                   help=f"copy this template save directory (tools/make_save_template.py; default ${SAVE_TEMPLATE_ENV}) into a "
+                        "fresh <run>/saves and boot with it as --save-dir; required by --preset world-direct")
     p.add_argument("--present-mode", choices=["auto", "fifo", "mailbox", "immediate"],
                    help="with --play: window present mode (default auto: mailbox, immediate, fifo; unsupported falls back)")
     p.add_argument("--present-interval", choices=["honor", "min1"], help="title-driven present gap: honor = the title's sync interval (console timing), min1 = 1 vblank (default)")
@@ -1209,6 +1224,27 @@ def resolve_live_mode(args, extra: list[str]) -> tuple[list[str], bool]:
     return extra, live
 
 
+def resolve_save_template(args, preset: Mapping, env: Mapping[str, str], extra: Sequence[str]) -> Path | None:
+    """The template save directory for this run (--save-template, else $PLAYGTA6_SAVE_TEMPLATE), or None when the
+    run uses none. world-direct needs one; a template is exclusive with an explicit save dir and with --fresh-setup
+    (the run gets its own copy under <run>/saves). Only a dry run may name a template that does not exist yet."""
+    named = args.save_template or (Path(env[SAVE_TEMPLATE_ENV]) if env.get(SAVE_TEMPLATE_ENV) else None)
+    if named is None:
+        if preset.get("needs_save_template"):
+            raise RunnerError(f"--preset {args.preset} needs a template save directory: pass --save-template DIR or set "
+                              f"${SAVE_TEMPLATE_ENV} (make one with tools/make_save_template.py)")
+        return None
+    if args.fresh_setup or args.save_dir or "--save-dir" in extra:
+        raise RunnerError("--save-template gives the run its own copy of the template as its save dir: it cannot be "
+                          "combined with --save-dir or --fresh-setup")
+    if not args.dry_run:
+        try:
+            make_save_template.validate_template(named)
+        except make_save_template.TemplateError as exc:
+            raise RunnerError(str(exc)) from exc
+    return named
+
+
 def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_dir, preset, run_dir,
                 lift_cache, recomp_cache) -> int:
     extra, live_run = resolve_live_mode(args, extra)
@@ -1227,6 +1263,10 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
                                       shard_cache_bytes=shard_cache_max_bytes(env))
     if args.trust_build:
         plan.steps = []
+    template = resolve_save_template(args, preset, env, extra)
+    if template is not None:
+        extra = ["--save-dir", str(run_dir / "saves")] + list(extra)
+        print(f"[run] save template {template} -> {run_dir / 'saves'} (a fresh copy for this run)", file=sys.stderr)
     if args.play:
         if not args.shader_pack and not args.build_only:
             found, why = find_shader_pack(repo, env)
@@ -1342,6 +1382,13 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
         print(f"[build] done; harness {harness}", file=sys.stderr, flush=True)
         return 0
     run_dir.mkdir(parents=True, exist_ok=True)
+    save_template = None
+    if template is not None:
+        try:
+            make_save_template.copy_tree(template, run_dir / "saves")
+        except (make_save_template.TemplateError, OSError) as exc:
+            raise RunnerError(f"cannot copy the save template: {exc}") from exc
+        save_template = {"path": str(template), **make_save_template.summarize(run_dir / "saves")}
     if prebuilt_guard.containing_prebuilt(build_dir) is None:
         clean_build_dirs.write_marker(build_dir, "run_native_boot.py", repo)
     if preset["input"] and not args.input_script:
@@ -1385,7 +1432,7 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
             lock.release()
     (run_dir / "command.json").write_text(json.dumps({
         "preset": args.preset, "command": cmd, "plan": plan.steps, "harness_exit": code,
-        "relaunches": relaunches}, indent=2), encoding="utf-8")
+        "relaunches": relaunches, **({"save_template": save_template} if save_template else {})}, indent=2), encoding="utf-8")
     if report is None:
         print(f"error: the harness (exit {code}) wrote no report; see {run_dir / 'boot.log'}", file=sys.stderr)
         return 3

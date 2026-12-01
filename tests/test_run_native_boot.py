@@ -1093,5 +1093,88 @@ class AnnotateReportTests(unittest.TestCase):
             self.assertEqual(rep2["build"]["source_commit"], "zzz")
 
 
+def make_template_dir(root: Path) -> Path:
+    tpl = root / "tpl"
+    blob = tpl / "cfg" / "local" / "c-main" / "b-data"
+    blob.parent.mkdir(parents=True)
+    blob.write_bytes(b"\x01save bytes\x00")
+    return tpl
+
+
+class WorldDirectTests(unittest.TestCase):
+    def test_preset_script_is_the_minimal_current_flow(self):
+        self.assertTrue(rnb.PRESETS["world-direct"]["needs_save_template"])
+        script = rnb.input_script_text(900_000, "world-direct")
+        self.assertTrue(script.startswith("# world-direct"))
+        self.assertEqual(script.split("\n", 1)[1], rnb.menu_to_ingame_script_text(900_000).split("\n", 1)[1])
+        self.assertNotIn("draws_per_frame==37", script)  # no LEGAL NOTICES / terms rounds
+        self.assertNotIn("capture", script)
+
+    def test_requires_a_template(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = Fixture(Path(d))
+            code, _out, err, _calls = fx.run("--preset", "world-direct", "--name", "w")
+            self.assertEqual(code, 2)
+            self.assertIn("--save-template", err)
+            self.assertIn(rnb.SAVE_TEMPLATE_ENV, err)
+
+    def test_missing_or_empty_template_is_an_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = Fixture(Path(d))
+            code, _out, err, _calls = fx.run("--preset", "world-direct", "--save-template", str(Path(d) / "none"))
+            self.assertEqual(code, 2)
+            self.assertIn("not found", err)
+            (Path(d) / "empty").mkdir()
+            code, _out, err, _calls = fx.run("--preset", "world-direct", "--save-template", str(Path(d) / "empty"))
+            self.assertEqual(code, 2)
+            self.assertIn("no container blob", err)
+
+    def test_template_conflicts_with_an_explicit_save_dir_or_fresh_setup(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = Fixture(Path(d))
+            tpl = make_template_dir(Path(d))
+            for extra in (["--save-dir", str(Path(d) / "s")], ["--fresh-setup"]):
+                code, _out, err, _calls = fx.run("--preset", "world-direct", "--save-template", str(tpl), *extra)
+                self.assertEqual(code, 2)
+                self.assertIn("cannot be combined", err)
+
+    def test_dry_run_points_the_boot_at_a_per_run_save_dir(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = Fixture(Path(d))
+            tpl = make_template_dir(Path(d))
+            code, out, _err, _calls = fx.run("--preset", "world-direct", "--save-template", str(tpl),
+                                             "--name", "w", "--dry-run")
+            self.assertEqual(code, 0)
+            cmd = json.loads(out)["command"]
+            self.assertEqual(Path(cmd[cmd.index("--save-dir") + 1]), fx.build / "runs" / "w" / "saves")
+            self.assertFalse((fx.build / "runs" / "w").exists())  # a dry run copies nothing
+
+    def test_run_copies_the_template_verbatim_and_records_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = Fixture(Path(d))
+            tpl = make_template_dir(Path(d))
+            env = {rnb.TARGETS_ENV: str(fx.targets), rnb.LIFT_CACHE_ENV: str(fx.lift_cache),
+                   "PLAYGTA6_RECOMP_CACHE": "off", rnb.SAVE_TEMPLATE_ENV: str(tpl)}
+            code, _out, _err, _calls = fx.run("--preset", "world-direct", "--name", "w", env=env)
+            self.assertEqual(code, 0)
+            run = fx.build / "runs" / "w"
+            self.assertEqual((run / "saves" / "cfg" / "local" / "c-main" / "b-data").read_bytes(),
+                             b"\x01save bytes\x00")
+            args = json.loads((run / "boot-report.json").read_text())["args"]
+            self.assertEqual(Path(args[args.index("--save-dir") + 1]), run / "saves")
+            self.assertIn("--input-script", args)
+            info = json.loads((run / "command.json").read_text())["save_template"]
+            self.assertEqual(info["path"], str(tpl))
+            self.assertEqual((info["files"], info["containers"]), (1, 1))
+
+    def test_other_presets_accept_a_template_too(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = Fixture(Path(d))
+            tpl = make_template_dir(Path(d))
+            code, out, _err, _calls = fx.run("--save-template", str(tpl), "--name", "m", "--dry-run")
+            self.assertEqual(code, 0)
+            self.assertIn("--save-dir", json.loads(out)["command"])
+
+
 if __name__ == "__main__":
     unittest.main()
