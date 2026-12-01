@@ -163,6 +163,12 @@ struct ExecutorOptions {
     // ~3,250, estimated at 15 ms) that really runs over the ~2 s TDR is never cut by them.
     uint32_t submit_max_passes = 512;
     uint32_t submit_max_indirect = 256;
+    // Breadcrumbs (--breadcrumbs): every pass is submitted on its own, so the oldest incomplete submit of a device loss
+    // is the first unfinished pass, and device_lost_breadcrumb names it (kind, timing key, its dispatches' shaders in
+    // order). With --compute-pass-max-dispatches 1 that is a single dispatch. Off by default: a submit per pass is far
+    // slower than the budgets' submits (counted in submit_count_splits_passes). A GPU-written marker would be cheaper
+    // but cannot be read after a loss (Dawn fails the map of a lost device).
+    bool breadcrumbs = false;
     // Usage-scope snapshots (opt-in, --usage-snapshots; usage_scope_model.h): a read-only binding of a
     // resource the same draw / dispatch writes is bound from a copy of its read range taken right before
     // it. Off by default: in the in-world scene of the std-pack --live-executor boot they copy ~950 GB in
@@ -310,6 +316,7 @@ struct ExecutorStats {
     std::string device_lost_reason;
     std::string device_lost_message;
     std::string device_lost_inflight;
+    std::string device_lost_breadcrumb;       // breadcrumbs: the oldest incomplete submits' pass tables at the loss (JSON)
     std::string device_removed_reason;        // GetDeviceRemovedReason of the last loss (e.g. DXGI_ERROR_DEVICE_HUNG)
     uint64_t recovery_attempts = 0;           // device creations tried by recoveries
     uint64_t recovery_instance_resets = 0;    // ... after dropping the instance (the removed adapter's D3D12 device)
@@ -340,6 +347,7 @@ struct ExecutorStats {
     uint64_t submit_count_splits_indirect = 0; // early submits at a pass boundary (submit_max_indirect)
     uint64_t submit_passes_max = 0;           // the most passes one submit held
     uint64_t submit_indirect_max = 0;         // the most indirect dispatches / draws one submit held
+    uint64_t breadcrumb_passes = 0;           // passes entered in the breadcrumb log (breadcrumbs)
     uint64_t compute_pass_splits = 0;         // compute passes ended early after compute_pass_max_dispatches dispatches
     uint64_t compute_pass_split_submits = 0;  // submit_budget_splits + submit_worst_splits that cut at such a boundary
     uint64_t compute_pass_max_dispatches = 0; // the most dispatches the title put into one compute pass (before any split)

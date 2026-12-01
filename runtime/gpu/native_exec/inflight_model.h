@@ -274,4 +274,119 @@ inline bool compute_pass_split_wanted(uint32_t max_dispatches, uint32_t dispatch
     return max_dispatches != 0 && dispatches_in_pass >= max_dispatches;
 }
 
+// ---- breadcrumbs: which pass of a lost submit was running ----
+//
+// With breadcrumbs on, every pass is submitted on its own, so the oldest incomplete submit of a loss is the first
+// unfinished pass (a GPU-written finished-pass marker would be cheaper, but a lost device fails the map that reads
+// it back). This log keeps each submit's pass table to name it: per pass its kind, timing key and the compute
+// dispatches in it, in order.
+struct BreadcrumbPass {
+    bool compute = false;
+    uint64_t key = 0;  // the pass's timing key (its first pipeline)
+    uint32_t first_dispatch = 0;  // into BreadcrumbSubmit::dispatches
+    uint32_t dispatches = 0, indirect = 0, draws = 0;
+};
+struct BreadcrumbDispatch {
+    SubPipeKey key;
+    bool indirect = false;
+};
+struct BreadcrumbSubmit {
+    uint64_t seq = 0;
+    std::vector<BreadcrumbPass> passes;
+    std::vector<BreadcrumbDispatch> dispatches;
+    bool truncated = false;  // more dispatches than kMaxDispatches: the later ones are only counted per pass
+};
+
+class BreadcrumbLog {
+public:
+    static constexpr size_t kMaxDispatches = size_t{1} << 16;  // listed per submit
+    static constexpr size_t kMaxSubmits = 64;                  // kept (the in-flight record's capacity)
+
+    // A dispatch in the open pass of the submit being built.
+    void note_dispatch(const SubPipeKey& key, bool indirect) {
+        ++open_dispatches_;
+        if (indirect) ++open_indirect_;
+        if (cur_.dispatches.size() < kMaxDispatches) cur_.dispatches.push_back({key, indirect});
+        else cur_.truncated = true;
+    }
+    // The open pass ended.
+    void end_pass(bool compute, uint64_t key, uint32_t draws) {
+        BreadcrumbPass p;
+        p.compute = compute;
+        p.key = key;
+        p.first_dispatch = static_cast<uint32_t>(cur_.dispatches.size() - std::min<size_t>(open_dispatches_, cur_.dispatches.size()));
+        p.dispatches = open_dispatches_;
+        p.indirect = open_indirect_;
+        p.draws = draws;
+        open_dispatches_ = open_indirect_ = 0;
+        cur_.passes.push_back(p);
+    }
+    // The submit being built was submitted as `seq`.
+    void seal(uint64_t seq) {
+        cur_.seq = seq;
+        submits_.push_back(std::move(cur_));
+        cur_ = BreadcrumbSubmit{};
+        open_dispatches_ = open_indirect_ = 0;
+        while (submits_.size() > kMaxSubmits) submits_.pop_front();
+    }
+    // Submit `seq` finished: it and everything older is complete.
+    void complete(uint64_t seq) {
+        while (!submits_.empty() && submits_.front().seq <= seq) submits_.pop_front();
+    }
+    void clear() {
+        submits_.clear();
+        cur_ = BreadcrumbSubmit{};
+        open_dispatches_ = open_indirect_ = 0;
+    }
+    size_t open_passes() const { return cur_.passes.size(); }
+    const std::deque<BreadcrumbSubmit>& submits() const { return submits_; }
+    const BreadcrumbSubmit* find(uint64_t seq) const {
+        for (const BreadcrumbSubmit& s : submits_)
+            if (s.seq == seq) return &s;
+        return nullptr;
+    }
+
+    // One pass as JSON: kind, key, counts, and with `list` its dispatches in order (at most 256).
+    static std::string pass_json(const BreadcrumbSubmit& sub, size_t index, bool list) {
+        const BreadcrumbPass& p = sub.passes[index];
+        std::string o = "{\"index\": " + std::to_string(index) + ", \"kind\": \"" + (p.compute ? "compute" : "render") +
+                        "\", \"key\": \"" + inflight_hash_hex(p.key) + "\", \"dispatches\": " + std::to_string(p.dispatches) +
+                        ", \"indirect\": " + std::to_string(p.indirect) + ", \"draws\": " + std::to_string(p.draws);
+        if (list && p.dispatches) {
+            constexpr size_t kMaxListed = 256;
+            o += ", \"dispatch_list\": [";
+            const size_t end = std::min<size_t>(sub.dispatches.size(), size_t{p.first_dispatch} + p.dispatches);
+            size_t n = 0;
+            for (size_t i = p.first_dispatch; i < end && n < kMaxListed; ++i, ++n) {
+                if (n) o += ", ";
+                const BreadcrumbDispatch& d = sub.dispatches[i];
+                o += "{\"cs\": \"" + inflight_hash_hex(d.key.hash) + "\"";
+                if (!d.key.hash && d.key.inline_hash) o += ", \"inline\": \"" + inflight_hash_hex(d.key.inline_hash) + "\"";
+                if (d.indirect) o += ", \"indirect\": true";
+                o += "}";
+            }
+            o += "]";
+        }
+        return o + "}";
+    }
+
+    // The loss record of one submit: its passes (the first is the one in flight when it is the oldest incomplete
+    // submit), the first 8 with their dispatches listed.
+    static std::string json(const BreadcrumbSubmit& sub) {
+        constexpr size_t kMaxPasses = 8;
+        std::string o = "{\"seq\": " + std::to_string(sub.seq) + ", \"passes\": " + std::to_string(sub.passes.size()) +
+                        (sub.truncated ? ", \"dispatches_truncated\": true" : "") + ", \"pass_list\": [";
+        for (size_t i = 0; i < sub.passes.size() && i < kMaxPasses; ++i) {
+            if (i) o += ", ";
+            o += pass_json(sub, i, true);
+        }
+        return o + "]}";
+    }
+
+private:
+    BreadcrumbSubmit cur_;
+    uint32_t open_dispatches_ = 0, open_indirect_ = 0;
+    std::deque<BreadcrumbSubmit> submits_;
+};
+
 }  // namespace playgta6::gpu::native_exec

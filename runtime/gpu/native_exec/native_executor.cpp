@@ -3702,6 +3702,7 @@ struct NativeExecutor::Impl {
             std::lock_guard<std::mutex> lock(inflight_mu);
             inflight.clear();
         }
+        bc_log.clear();
         sub_pipes.clear();
         ++submit_epoch;  // completions of the old device's submits are ignored
         submits_done = submit_seq = 0;
@@ -4000,7 +4001,39 @@ struct NativeExecutor::Impl {
         return k;
     }
     void note_sub_dispatch(const std::optional<uint32_t>& active, uint64_t groups, bool indirect) {
-        sub_pipes.note(sub_pipe_key(active), groups, indirect);
+        const SubPipeKey k = sub_pipe_key(active);
+        sub_pipes.note(k, groups, indirect);
+        if (options.breadcrumbs) bc_log.note_dispatch(k, indirect);
+    }
+    // ---- breadcrumbs (options.breadcrumbs, inflight_model.h BreadcrumbLog) ----
+    //
+    // Every pass is submitted on its own (Encoder::cut), so the oldest incomplete submit of a loss IS the first
+    // unfinished pass; this log keeps each submit's pass table (kind, timing key, dispatches in order) to name
+    // it. (A GPU-written finished-pass marker cannot be read after a loss: Dawn's map of a lost device fails with
+    // "[Device] is lost.", measured in tests/test_native_executor.cpp.)
+    BreadcrumbLog bc_log;
+    uint64_t bc_draws0 = 0;
+    // A pass of the open submit ended (before the encoder is cut): its table entry.
+    void breadcrumb_pass_end(bool compute, uint64_t key) {
+        if (!options.breadcrumbs) return;
+        bc_log.end_pass(compute, key, static_cast<uint32_t>(std::min<uint64_t>(stats.draws - bc_draws0, 0xffffffffu)));
+        bc_draws0 = stats.draws;
+        ++stats.breadcrumb_passes;
+    }
+    // At a loss: the oldest incomplete submits' pass tables (stats.device_lost_breadcrumb).
+    void breadcrumb_at_loss() {
+        if (!options.breadcrumbs || bc_log.submits().empty()) return;
+        std::string o = "{\"submits\": [";
+        size_t n = 0;
+        for (const BreadcrumbSubmit& sub : bc_log.submits()) {
+            if (n >= 3) break;  // the oldest incomplete ones: a hang is almost always the first
+            if (n++) o += ", ";
+            o += BreadcrumbLog::json(sub);
+        }
+        o += "]}";
+        stats.device_lost_breadcrumb = o;
+        std::fprintf(stderr, "[native_exec] breadcrumbs at the loss: %s\n", o.c_str());
+        bc_log.clear();
     }
     InflightRecord<InflightSubmit> inflight;  // inflight_model.h: oldest incomplete submits kept, newer ones summarised
     uint64_t submit_seq = 0, submits_done = 0, submit_epoch = 0;
@@ -4047,6 +4080,7 @@ struct NativeExecutor::Impl {
         f.passes = sub_passes;
         stats.submit_passes_max = std::max(stats.submit_passes_max, sub_passes);
         stats.submit_indirect_max = std::max(stats.submit_indirect_max, sub_indirect);
+        if (options.breadcrumbs) bc_log.seal(f.seq);
         f.est_ns = sub_est_ns;
         f.est_max_ns = sub_est_max_ns;
         f.top_hash = sub_top_hash;
@@ -4097,6 +4131,7 @@ struct NativeExecutor::Impl {
             submit_gpu_times.note(f->t_ns, t);
         }
         inflight.complete(seq);
+        bc_log.complete(seq);
     }
 
     // One in-flight submit as JSON (the loss record's entry, the stall record's oldest_submit).
@@ -4123,6 +4158,7 @@ struct NativeExecutor::Impl {
     // incomplete submit ("oldest_incomplete": true), the one a DEVICE_HUNG most likely is; submits beyond the
     // record's capacity were newer and are summarised by a trailing {"dropped_newer": ...} entry.
     void note_lost_inflight() {
+        breadcrumb_at_loss();
         std::lock_guard<std::mutex> lock(inflight_mu);
         if (inflight.empty()) return;
         const uint64_t t = now_ns();
@@ -10333,11 +10369,14 @@ struct NativeExecutor::Impl {
         void end_segment() {
             seg_close();
             occ_seg_close();
+            const bool was_compute = static_cast<bool>(cpass);
+            const uint64_t key = pass_key;
             if (rpass) { rpass.End(); rpass = nullptr; }
             if (cpass) { cpass.End(); cpass = nullptr; }
             reset_render_pass_state();
             reset_compute_pass_state();
             note_pass_timing(false, 0);
+            s.breadcrumb_pass_end(was_compute, key);
             cut();
             if (!input_caps.empty()) s.inputs_copy(*this);
             dirty_binds = want_mask;
@@ -10468,7 +10507,7 @@ struct NativeExecutor::Impl {
         void cut() {
             const SubmitSplit trigger = submit_split_trigger(s.options.submit_budget_ns, s.sub_est_ns,
                                                              s.options.submit_worst_budget_ns, s.sub_est_worst_ns,
-                                                             s.options.submit_max_passes, s.sub_passes,
+                                                             s.options.breadcrumbs ? 1 : s.options.submit_max_passes, s.sub_passes,
                                                              s.options.submit_max_indirect, s.sub_indirect);
             const bool over = trigger != SubmitSplit::None;
             if (!s.options.split_passes && !over) return;
@@ -10543,6 +10582,8 @@ struct NativeExecutor::Impl {
             seg_close();
             occ_seg_close();
             const bool ended = rpass || cpass;
+            const bool was_compute = static_cast<bool>(cpass);
+            const uint64_t key = pass_key;
             if (rpass) {
                 rpass.End();
                 rpass = nullptr;
@@ -10552,7 +10593,10 @@ struct NativeExecutor::Impl {
             reset_render_pass_state();
             reset_compute_pass_state();
             note_pass_timing(false, 0);
-            if (ended) cut();
+            if (ended) {
+                s.breadcrumb_pass_end(was_compute, key);
+                cut();
+            }
             if (!input_caps.empty()) s.inputs_copy(*this);
             proxies.clear();
             proxy_reload = false;
@@ -14883,6 +14927,8 @@ std::string NativeExecutor::stats_json() const {
     num("submit_count_splits_indirect", st.submit_count_splits_indirect);
     num("submit_passes_max", st.submit_passes_max);
     num("submit_indirect_max", st.submit_indirect_max);
+    num("breadcrumbs", impl_->options.breadcrumbs ? 1 : 0);
+    num("breadcrumb_passes", st.breadcrumb_passes);
     num("compute_pass_dispatch_limit", impl_->options.compute_pass_max_dispatches);
     num("compute_pass_splits", st.compute_pass_splits);
     num("compute_pass_split_submits", st.compute_pass_split_submits);
@@ -14937,6 +14983,7 @@ std::string NativeExecutor::stats_json() const {
         j += "\"device_removed_reason\": \"" + Impl::json_escape(st.device_removed_reason) + "\", ";
         j += "\"device_lost_message\": \"" + Impl::json_escape(st.device_lost_message) + "\", ";
         j += "\"device_lost_inflight\": " + (st.device_lost_inflight.empty() ? std::string("[]") : st.device_lost_inflight) + ", ";
+        if (!st.device_lost_breadcrumb.empty()) j += "\"device_lost_breadcrumb\": " + st.device_lost_breadcrumb + ", ";
     }
     if (st.faulted) j += "\"fault_record\": " + st.fault_record + ", ";
     num("render_pass_missing_texture", st.render_pass_missing_texture);

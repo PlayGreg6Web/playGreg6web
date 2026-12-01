@@ -2296,6 +2296,66 @@ void test_submit_count_cut() {
     CHECK(cuts == 1 && indirect == 14);
 }
 
+// BreadcrumbLog: per submit the passes in order with their dispatches, named by a loss record.
+void test_breadcrumb_log() {
+    using namespace playgta6::gpu::native_exec;
+    BreadcrumbLog log;
+    auto key = [](uint64_t h, uint64_t inl = 0) {
+        SubPipeKey k;
+        k.hash = h;
+        k.inline_hash = inl;
+        return k;
+    };
+    // Submit 5: a compute pass of 3 dispatches (one indirect), a render pass of 2 draws, a compute pass of an inline
+    // helper, an empty compute pass.
+    log.note_dispatch(key(0xaa), false);
+    log.note_dispatch(key(0xbb), true);
+    log.note_dispatch(key(0xaa), false);
+    log.end_pass(true, 0xaa, 0);
+    log.end_pass(false, 0xcc, 2);
+    log.note_dispatch(key(0, 0x1234), false);
+    log.end_pass(true, 0, 0);
+    log.end_pass(true, 0xdd, 0);
+    CHECK(log.open_passes() == 4);
+    log.seal(5);
+    CHECK(log.open_passes() == 0);
+    const BreadcrumbSubmit* sub = log.find(5);
+    CHECK(sub && sub->passes.size() == 4 && sub->dispatches.size() == 4);
+    if (!sub) return;
+    CHECK(sub->passes[0].dispatches == 3 && sub->passes[0].indirect == 1 && sub->passes[0].first_dispatch == 0);
+    CHECK(sub->passes[1].dispatches == 0 && sub->passes[1].draws == 2 && !sub->passes[1].compute);
+    CHECK(sub->passes[2].dispatches == 1 && sub->passes[2].first_dispatch == 3);
+    CHECK(sub->passes[3].dispatches == 0 && sub->passes[3].first_dispatch == 4);
+
+    const std::string j = BreadcrumbLog::json(*sub);
+    CHECK(j.find("{\"seq\": 5, \"passes\": 4, \"pass_list\": [{\"index\": 0, \"kind\": \"compute\", \"key\": \"0x00000000000000aa\"") == 0);
+    CHECK(j.find("\"dispatch_list\": [{\"cs\": \"0x00000000000000aa\"}, {\"cs\": \"0x00000000000000bb\", \"indirect\": true}, "
+                 "{\"cs\": \"0x00000000000000aa\"}]") != std::string::npos);
+    CHECK(j.find("{\"index\": 1, \"kind\": \"render\", \"key\": \"0x00000000000000cc\", \"dispatches\": 0, \"indirect\": 0, \"draws\": 2}") !=
+          std::string::npos);
+    CHECK(j.find("\"inline\": \"0x0000000000001234\"") != std::string::npos);  // the helper has no pack hash
+
+    // Completions prune the log in order; only the first 8 passes of a submit are listed.
+    for (int i = 0; i < 20; ++i) log.end_pass(true, 1, 0);
+    log.seal(6);
+    CHECK(log.submits().size() == 2);
+    const std::string big = BreadcrumbLog::json(*log.find(6));
+    CHECK(big.find("\"passes\": 20") != std::string::npos && big.find("{\"index\": 7,") != std::string::npos &&
+          big.find("{\"index\": 8,") == std::string::npos);
+    log.complete(5);
+    CHECK(!log.find(5) && log.find(6) && log.submits().size() == 1);
+    log.complete(6);
+    CHECK(log.submits().empty());
+    // More dispatches than the log keeps: the pass still counts them, the list is cut.
+    for (size_t i = 0; i < BreadcrumbLog::kMaxDispatches + 5; ++i) log.note_dispatch(key(7), false);
+    log.end_pass(true, 7, 0);
+    log.seal(7);
+    CHECK(log.find(7) && log.find(7)->truncated && log.find(7)->passes[0].dispatches == BreadcrumbLog::kMaxDispatches + 5);
+    CHECK(BreadcrumbLog::json(*log.find(7)).find("\"dispatches_truncated\": true") != std::string::npos);
+    log.clear();
+    CHECK(log.submits().empty() && log.open_passes() == 0);
+}
+
 // compute_pass_max_dispatches: the pass ends before the dispatch that would exceed the limit; together with the
 // submit budgets a pass of hundreds of dispatches is no longer one unsplittable submit.
 void test_compute_pass_split() {
@@ -3784,6 +3844,7 @@ int main() {
     test_submit_gpu_times();
     test_submit_split_trigger();
     test_submit_count_cut();
+    test_breadcrumb_log();
     test_compute_pass_split();
     test_time_split();
     test_inline_wgsl_signature();

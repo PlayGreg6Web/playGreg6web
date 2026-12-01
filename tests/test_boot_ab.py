@@ -75,6 +75,14 @@ class PlanTests(unittest.TestCase):
                                    "--runs-dir", "R", "--no-boot-lock", "--", "--foo"])
         self.assertNotIn("--harness", ab.run_command(opts, "control", "n0", []))
 
+    def test_run_command_appends_side_boot_options_after_the_shared_tail(self):
+        opts = ab.build_arg_parser().parse_args(["--candidate-boot-args", "--submit-max-passes 0", "--runs-dir", "R",
+                                                 "--no-boot-lock"])
+        cmd = ab.run_command(opts, "candidate", "n1", ["--preset", "long", "--", "--foo"])
+        self.assertEqual(cmd[cmd.index("--"):], ["--", "--foo", "--submit-max-passes", "0"])
+        self.assertEqual(ab.run_command(opts, "candidate", "n2", [])[-3:], ["--", "--submit-max-passes", "0"])  # no tail yet
+        self.assertEqual(ab.run_command(opts, "control", "n0", ["--", "--foo"])[-2:], ["--", "--foo"])  # not the control's
+
 
 class PowerAndSleepTests(unittest.TestCase):
     def test_sleep_stats_prefers_report_values_and_falls_back_to_buckets(self):

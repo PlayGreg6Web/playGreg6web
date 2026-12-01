@@ -9,7 +9,7 @@ Everything after `--` is given to tools/run_native_boot.py for every run (preset
 --max-ms, ...), so both sides get the same flags; only the per-side options below differ. A/A (the same harness
 twice) is allowed and shows the noise floor. Per-side options: --control-harness / --candidate-harness (run_native_boot
 --harness), --control-build-dir / --candidate-build-dir (--build-dir), --control-args / --candidate-args (a quoted
-string of further run_native_boot options), --control-env / --candidate-env (KEY=VALUE set in that side's runs only, for
+string of further run_native_boot options), --control-boot-args / --candidate-boot-args (the same for the playgta6_boot options after `--`), --control-env / --candidate-env (KEY=VALUE set in that side's runs only, for
 a same-binary A/B of an environment switch; repeatable).
 
 The whole session holds the machine-wide boot lock (tools/boot_lock.py) once, so no other boot starts between the
@@ -124,7 +124,10 @@ def run_command(opts: argparse.Namespace, side: str, name: str, shared: Sequence
     cmd += ["--name", name, "--runs-dir", str(opts.runs_dir)]
     if opts.no_boot_lock:
         cmd.append("--no-boot-lock")
-    return cmd + tail
+    boot_args = [a for text in getattr(opts, f"{side}_boot_args") for a in shlex.split(text)]
+    if boot_args and not tail:
+        tail = ["--"]
+    return cmd + tail + boot_args
 
 
 def execute(opts: argparse.Namespace, shared: Sequence[str], runner: Runner, env: Mapping[str, str],
@@ -303,6 +306,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         p.add_argument(f"--{side}-build-dir", type=Path, help=f"{side} build dir (run_native_boot --build-dir)")
         p.add_argument(f"--{side}-args", action="append", default=[], metavar="STR",
                        help=f"more run_native_boot options for the {side} only (one quoted string; repeatable)")
+        p.add_argument(f"--{side}-boot-args", action="append", default=[], metavar="STR",
+                       help=f"more playgta6_boot options (the ones after `--`) for the {side} only (one quoted string; repeatable)")
         p.add_argument(f"--{side}-env", action="append", default=[], metavar="KEY=VALUE",
                        help=f"environment variable for the {side} runs only (repeatable)")
         p.add_argument(f"--{side}-run", action="append", default=[], metavar="RUN",

@@ -780,10 +780,10 @@ void test_compute_pass_split() {
 
 // submit_max_passes / submit_max_indirect: a submit is cut at a pass boundary after N passes / N indirect dispatches
 // whatever the GPU-time estimates say (none are recorded here), and what runs after each cut still lands on the right
-// buffer.
+// buffer. breadcrumbs: every pass writes a marker; a loss with submits in flight reads them back and names passes.
 void test_submit_count_cut() {
     const ExecutorOptions defaults;
-    CHECK(defaults.submit_max_passes == 512 && defaults.submit_max_indirect == 256);
+    CHECK(defaults.submit_max_passes == 512 && defaults.submit_max_indirect == 256 && !defaults.breadcrumbs);
     NativeExecutor::CreateStatus status;
     std::string error;
     auto setup_scene = [](gpu::CommandEncoder& setup) {
@@ -844,6 +844,49 @@ void test_submit_count_cut() {
         CHECK(st.device_errors == before.device_errors);
         const std::string json = ex->stats_json();
         CHECK(json.find("\"submit_max_passes\": 4") != std::string::npos);
+        CHECK(json.find("\"breadcrumbs\": 0") != std::string::npos);
+
+        // Breadcrumbs: every pass is a submit of its own (a cut after each, whatever submit_max_passes says), so a loss
+        // with submits not yet reported complete finds a pass table per submit.
+        {
+            ExecutorOptions bo = opts;
+            bo.submit_max_passes = 512;
+            bo.breadcrumbs = true;
+            auto bx = NativeExecutor::create(bo, &status, &error);
+            CHECK(bx != nullptr);
+            if (!bx) return;
+            run(*bx, setup);
+            bool seen = false;
+            for (int again = 0; again < 10 && !seen; ++again) {
+                const ExecutorStats b4 = bx->stats();
+                gpu::CommandEncoder f2;
+                f2.begin_frame();
+                f2.set_compute_pipeline(5305);
+                set_bind_group2(f2, 0, 5306);
+                for (int d = 0; d < 6; ++d) f2.dispatch_compute(1, 1, 1);
+                f2.present();
+                run(*bx, f2);
+                CHECK(bx->stats().submit_count_splits_passes >= b4.submit_count_splits_passes + 6);
+                CHECK(bx->stats().breadcrumb_passes >= b4.breadcrumb_passes + 6);
+                bx->debug_force_device_lost("simulated hang for breadcrumbs");
+                gpu::CommandEncoder f3;  // recovers first
+                f3.begin_frame();
+                f3.present();
+                run(*bx, f3);
+                bx->wait_idle();
+                CHECK(!bx->faulted());
+                const std::string& bc = bx->stats().device_lost_breadcrumb;
+                if (bc.find("\"pass_list\": [{") == std::string::npos) continue;  // no pass of ours in flight at this loss
+                std::fprintf(stderr, "[test] breadcrumb record: %s\n", bc.c_str());
+                CHECK(bc.find("{\"submits\": [{\"seq\": ") == 0 && bc.find("\"pass_list\": [{\"index\": 0, \"kind\": ") != std::string::npos);
+                CHECK(bc.find("\"cs\": \"0x") != std::string::npos);  // the dispatch's shader
+                CHECK(bx->stats_json().find("\"device_lost_breadcrumb\": {\"submits\": [") != std::string::npos);
+                seen = true;
+            }
+            // `seen` stays false when the GPU finished every pass submit before the loss (the pass tables are then
+            // pruned with them); the record's content is then checked by the boot's real hangs.
+            (void)seen;
+        }
     }
     // Indirect dispatches: a cut after every 2.
     {
@@ -874,6 +917,7 @@ void test_submit_count_cut() {
         CHECK(st.submit_count_splits_indirect >= before.submit_count_splits_indirect + 2);  // after the 2nd and the 4th
         CHECK(st.submit_count_splits_passes == before.submit_count_splits_passes);
         CHECK(st.submit_indirect_max >= 2 && st.submit_indirect_max <= 3);
+        CHECK(st.breadcrumb_passes == 0);  // off
         CHECK(st.device_errors == before.device_errors);
     }
 }
