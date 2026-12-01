@@ -1969,3 +1969,113 @@ fn readonly_storage_texture_folds_into_existing_sampled_texture_at_16_sampled_ce
     assert!(!bindings.iter().any(|b| b.name == "ro_stex"));
     let _ = assert_module_wgsl_and_sidecar_parity(ShaderStage::Compute, &module, &bindings, false, None);
 }
+
+#[test]
+fn translate_and_pack_json_emit_stage_level_ro_pack_and_st_spill_end_to_end() {
+    use crate::rdna2_pack::{Rdna2BlobInput, Rdna2PackOptions, pack_rdna2_blobs};
+    use crate::reflect::{SidecarBuildOptions, StageReflectionSidecar};
+
+    // 1) Compute shader with 15 live CBVs + 15 live RW storage buffers -> triggers `ro_pack`
+    //    at `@group(3) @binding(5)` (15 RW SB leave 1 SB slot, so 3 excess CBVs pack into `ro_pack`
+    //    bringing the stage to 12 UB + 16 SB).
+    let mut ro_words = Vec::new();
+    ro_words.push(enc_sop1(0x03, 20, 4)); // s20 = s4 (descriptor table ptr)
+    ro_words.push(enc_sop1(0x03, 21, 0x80)); // s21 = 0
+    for i in 0..15i32 {
+        ro_words.extend_from_slice(&enc_smem(0x02, 24, 10, 0x7D, i * 32, false, false));
+        ro_words.extend_from_slice(&enc_smem(0x08, 28, 12, 0x7D, 0, false, false));
+        ro_words.push(enc_vop2(0x03, 4, 28, 4));
+    }
+    for i in 0..15i32 {
+        ro_words.extend_from_slice(&enc_smem(0x02, 32, 10, 0x7D, 0x200 + i * 32, false, false));
+        ro_words.extend_from_slice(&enc_mubuf(0x1C, 0, true, false, 0, 4, 8, 0x7D));
+    }
+    ro_words.push(enc_sopp(0x01, 0));
+
+    // 2) Compute shader with 10 live `image_store` storage textures -> triggers `st_spill`
+    //    at `@group(3) @binding(6)`.
+    let mut st_words = Vec::new();
+    st_words.push(enc_sop1(0x03, 20, 4));
+    st_words.push(enc_sop1(0x03, 21, 0x80));
+    for i in 0..10i32 {
+        st_words.extend_from_slice(&enc_smem(0x03, 32, 10, 0x7D, i * 32, false, false));
+        st_words.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 4, 8, 0));
+    }
+    st_words.push(enc_sopp(0x01, 0));
+
+    let ro_out = translate_compute(&ro_words);
+    assert!(ro_out.naga_validated);
+    let rp = ro_out
+        .ro_pack
+        .as_ref()
+        .expect("15 CBVs + 15 RW storage buffers must trigger ro_pack");
+    assert!(!rp.entries.is_empty());
+    let ro_translate_json = ro_out.to_json();
+    assert!(
+        ro_translate_json.contains("  \"ro_pack\": {\n    \"group\": 3,\n    \"binding\": 5,"),
+        "translate-rdna2 JSON missing ro_pack:\n{ro_translate_json}"
+    );
+    assert!(
+        !ro_translate_json.contains("  \"st_spill\":"),
+        "translate-rdna2 JSON should omit absent st_spill:\n{ro_translate_json}"
+    );
+
+    let st_out = translate_compute(&st_words);
+    assert!(st_out.naga_validated);
+    let sp = st_out
+        .st_spill
+        .as_ref()
+        .expect("10 live image_store UAVs must trigger st_spill");
+    assert!(!sp.entries.is_empty());
+    let st_translate_json = st_out.to_json();
+    assert!(
+        st_translate_json.contains("  \"st_spill\": {\n    \"group\": 3,\n    \"binding\": 6,"),
+        "translate-rdna2 JSON missing st_spill:\n{st_translate_json}"
+    );
+    assert!(
+        !st_translate_json.contains("  \"ro_pack\":"),
+        "translate-rdna2 JSON should omit absent ro_pack:\n{st_translate_json}"
+    );
+
+    // Pack both shaders through `pack_rdna2_blobs` and verify `pack.json` emits both tables
+    // and round-trips cleanly through `StageReflectionSidecar`.
+    let packed = pack_rdna2_blobs(
+        &[
+            Rdna2BlobInput::new("cs_000000000000aa01.rdna2", words_to_bytes(&ro_words))
+                .with_stage(Rdna2StageOverride::Compute),
+            Rdna2BlobInput::new("cs_000000000000aa02.rdna2", words_to_bytes(&st_words))
+                .with_stage(Rdna2StageOverride::Compute),
+        ],
+        &Rdna2PackOptions::default(),
+    )
+    .expect("pack_rdna2_blobs must succeed");
+
+    let pack_json = packed.summary.to_json();
+    assert!(
+        pack_json.contains("      \"ro_pack\": {\n        \"group\": 3,\n        \"binding\": 5,"),
+        "pack-rdna2 JSON missing stage-level ro_pack:\n{pack_json}"
+    );
+    assert!(
+        pack_json.contains("      \"st_spill\": {\n        \"group\": 3,\n        \"binding\": 6,"),
+        "pack-rdna2 JSON missing stage-level st_spill:\n{pack_json}"
+    );
+
+    let sidecar = packed
+        .summary
+        .to_stage_reflection_sidecar(&SidecarBuildOptions::default());
+    assert!(
+        sidecar.validate().is_empty(),
+        "sidecar validation errors: {:?}",
+        sidecar.validate()
+    );
+    let reparsed = StageReflectionSidecar::parse_json(&sidecar.render_json())
+        .expect("sidecar render_json must round-trip cleanly");
+    assert_eq!(
+        reparsed.stages[&0x0000_0000_0000_aa01].ro_pack.as_ref(),
+        Some(rp)
+    );
+    assert_eq!(
+        reparsed.stages[&0x0000_0000_0000_aa02].st_spill.as_ref(),
+        Some(sp)
+    );
+}

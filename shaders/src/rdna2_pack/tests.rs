@@ -1244,6 +1244,360 @@ fn pack_summary_json_emits_unresolved_reason_only_for_sourceless_bindings() {
     );
 }
 
+#[test]
+fn pack_summary_json_emits_ro_pack_and_st_spill_and_round_trips_sidecar() {
+    use crate::binding_pack::BindingPackStats;
+    use crate::rdna2_to_wgsl::{
+        WGPU_STORAGE_FORMAT_RGBA8_UNORM, WgslBindingInfo, WgslBindingSource,
+    };
+    use crate::reflect::{
+        RO_PACK_BIND_GROUP, RO_PACK_BINDING, RoPackEntry, ST_SPILL_BIND_GROUP, ST_SPILL_BINDING,
+        SidecarBindingKind, SidecarBindingSource, SidecarBuildOptions, StSpillEntry,
+        StageReflectionSidecar, StageRoPack, StageStSpill,
+    };
+
+    let ro_pack = StageRoPack {
+        group: RO_PACK_BIND_GROUP,
+        binding: RO_PACK_BINDING,
+        entries: vec![
+            RoPackEntry {
+                slot: 0,
+                kind: SidecarBindingKind::Uniform,
+                min_binding_size_bytes: 64,
+                source: SidecarBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0,
+                },
+            },
+            RoPackEntry {
+                slot: 1,
+                kind: SidecarBindingKind::ReadOnlyStorage,
+                min_binding_size_bytes: 0,
+                source: SidecarBindingSource::RootDescriptor {
+                    user_sgpr: 6,
+                    table_byte_offset: Some(32),
+                },
+            },
+        ],
+    };
+    let st_spill = StageStSpill {
+        group: ST_SPILL_BIND_GROUP,
+        binding: ST_SPILL_BINDING,
+        entries: vec![
+            StSpillEntry {
+                slot: 0,
+                view_dimension: "2d",
+                storage_format: WGPU_STORAGE_FORMAT_RGBA8_UNORM,
+                source: Some(SidecarBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 256,
+                }),
+            },
+            StSpillEntry {
+                slot: 1,
+                view_dimension: "3d",
+                storage_format: WGPU_STORAGE_FORMAT_RGBA8_UNORM,
+                source: Some(SidecarBindingSource::RootDescriptor {
+                    user_sgpr: 8,
+                    table_byte_offset: None,
+                }),
+            },
+        ],
+    };
+
+    let summary = Rdna2PackSummary {
+        pack_version: 1,
+        total_blobs: 3,
+        translated_ok: 3,
+        vertex_count: 1,
+        pixel_count: 1,
+        compute_count: 1,
+        vertex_packed: 1,
+        fragment_packed: 1,
+        compute_packed: 1,
+        entries: vec![
+            Rdna2PackEntrySummary {
+                hash_fnv1a64: 0x1111_2222_3333_4444,
+                stage: ShaderStage::Compute,
+                entry_point: "cs_main".to_string(),
+                naga_validated: true,
+                translated_op_count: 12,
+                unsupported_op_count: 0,
+                wgsl_byte_len: 512,
+                vertex_input_mode: "none".to_string(),
+                bindings: vec![
+                    WgslBindingInfo {
+                        group: RO_PACK_BIND_GROUP,
+                        binding: RO_PACK_BINDING,
+                        kind: "read-only-storage",
+                        name: "pg6_ro_pack".to_string(),
+                        view_dimension: None,
+                        storage_format: None,
+                        min_binding_size_bytes: None,
+                        highest_vec4_offset: None,
+                        source: Some(WgslBindingSource::RoPack),
+                        unresolved_reason: None,
+                    },
+                    WgslBindingInfo {
+                        group: ST_SPILL_BIND_GROUP,
+                        binding: ST_SPILL_BINDING,
+                        kind: "storage",
+                        name: "pg6_st_spill".to_string(),
+                        view_dimension: None,
+                        storage_format: None,
+                        min_binding_size_bytes: None,
+                        highest_vec4_offset: None,
+                        source: Some(WgslBindingSource::StSpill),
+                        unresolved_reason: None,
+                    },
+                ],
+                vertex_inputs: Vec::new(),
+                vs_outputs: Vec::new(),
+                ps_inputs: Vec::new(),
+                mesh_output: None,
+                rt_arena: false,
+                ro_pack: Some(ro_pack.clone()),
+                st_spill: Some(st_spill.clone()),
+                rt_prelude_version: None,
+                bvh_ops: 0,
+                raw_address: false,
+                atomic64: false,
+                rect_list_expanded: false,
+                binding_pack: BindingPackStats::default(),
+                barriers_split: 0,
+                barriers_dropped: 0,
+            },
+            Rdna2PackEntrySummary {
+                hash_fnv1a64: 0x2222_3333_4444_5555,
+                stage: ShaderStage::Vertex,
+                entry_point: "vs_main".to_string(),
+                naga_validated: true,
+                translated_op_count: 4,
+                unsupported_op_count: 0,
+                wgsl_byte_len: 128,
+                vertex_input_mode: "procedural".to_string(),
+                bindings: Vec::new(),
+                vertex_inputs: Vec::new(),
+                vs_outputs: Vec::new(),
+                ps_inputs: Vec::new(),
+                mesh_output: None,
+                rt_arena: false,
+                ro_pack: None,
+                st_spill: None,
+                rt_prelude_version: None,
+                bvh_ops: 0,
+                raw_address: false,
+                atomic64: false,
+                rect_list_expanded: true,
+                binding_pack: BindingPackStats::default(),
+                barriers_split: 0,
+                barriers_dropped: 0,
+            },
+            Rdna2PackEntrySummary {
+                hash_fnv1a64: 0x3333_4444_5555_6666,
+                stage: ShaderStage::Fragment,
+                entry_point: "fs_main".to_string(),
+                naga_validated: true,
+                translated_op_count: 3,
+                unsupported_op_count: 0,
+                wgsl_byte_len: 96,
+                vertex_input_mode: "none".to_string(),
+                bindings: Vec::new(),
+                vertex_inputs: Vec::new(),
+                vs_outputs: Vec::new(),
+                ps_inputs: Vec::new(),
+                mesh_output: None,
+                rt_arena: false,
+                ro_pack: Some(StageRoPack {
+                    group: RO_PACK_BIND_GROUP,
+                    binding: RO_PACK_BINDING,
+                    entries: Vec::new(),
+                }),
+                st_spill: Some(StageStSpill {
+                    group: ST_SPILL_BIND_GROUP,
+                    binding: ST_SPILL_BINDING,
+                    entries: Vec::new(),
+                }),
+                rt_prelude_version: None,
+                bvh_ops: 0,
+                raw_address: false,
+                atomic64: false,
+                rect_list_expanded: false,
+                binding_pack: BindingPackStats::default(),
+                barriers_split: 0,
+                barriers_dropped: 0,
+            },
+        ],
+        ..Rdna2PackSummary::default()
+    };
+
+    let pack_json = summary.to_json();
+    let parsed_pack = json::JsonParser::new(&pack_json)
+        .parse_root()
+        .expect("pack summary JSON with ro_pack and st_spill must parse cleanly");
+    let entries = parsed_pack
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .expect("entries array");
+    assert_eq!(entries.len(), 3);
+
+    // Entry 0: both ro_pack and st_spill emitted with exact fields.
+    let e0 = &entries[0];
+    let rp_json = e0.get("ro_pack").expect("entries[0].ro_pack must be emitted");
+    assert_eq!(rp_json.get("group").and_then(|v| v.as_u64()), Some(3));
+    assert_eq!(rp_json.get("binding").and_then(|v| v.as_u64()), Some(5));
+    let rp_entries = rp_json
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .expect("ro_pack.entries");
+    assert_eq!(rp_entries.len(), 2);
+    assert_eq!(rp_entries[0].get("slot").and_then(|v| v.as_u64()), Some(0));
+    assert_eq!(
+        rp_entries[0].get("kind").and_then(|v| v.as_str()),
+        Some("uniform")
+    );
+    assert_eq!(
+        rp_entries[0]
+            .get("min_binding_size_bytes")
+            .and_then(|v| v.as_u64()),
+        Some(64)
+    );
+    let rp0_src = rp_entries[0].get("source").expect("ro_pack[0].source");
+    assert_eq!(rp0_src.get("user_sgpr").and_then(|v| v.as_u64()), Some(4));
+    assert_eq!(
+        rp0_src.get("table_byte_offset").and_then(|v| v.as_u64()),
+        Some(0)
+    );
+    assert_eq!(rp_entries[1].get("slot").and_then(|v| v.as_u64()), Some(1));
+    assert_eq!(
+        rp_entries[1].get("kind").and_then(|v| v.as_str()),
+        Some("read_only_storage")
+    );
+    assert_eq!(
+        rp_entries[1]
+            .get("min_binding_size_bytes")
+            .and_then(|v| v.as_u64()),
+        Some(0)
+    );
+    let rp1_src = rp_entries[1].get("source").expect("ro_pack[1].source");
+    assert_eq!(rp1_src.get("user_sgpr").and_then(|v| v.as_u64()), Some(6));
+    assert_eq!(
+        rp1_src.get("root_descriptor"),
+        Some(&json::JsonValue::Bool(true))
+    );
+    assert_eq!(
+        rp1_src.get("table_byte_offset").and_then(|v| v.as_u64()),
+        Some(32)
+    );
+
+    let sp_json = e0
+        .get("st_spill")
+        .expect("entries[0].st_spill must be emitted");
+    assert_eq!(sp_json.get("group").and_then(|v| v.as_u64()), Some(3));
+    assert_eq!(sp_json.get("binding").and_then(|v| v.as_u64()), Some(6));
+    let sp_entries = sp_json
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .expect("st_spill.entries");
+    assert_eq!(sp_entries.len(), 2);
+    assert_eq!(sp_entries[0].get("slot").and_then(|v| v.as_u64()), Some(0));
+    assert_eq!(
+        sp_entries[0]
+            .get("view_dimension")
+            .and_then(|v| v.as_str()),
+        Some("2d")
+    );
+    assert_eq!(
+        sp_entries[0]
+            .get("storage_format")
+            .and_then(|v| v.as_u64()),
+        Some(u64::from(WGPU_STORAGE_FORMAT_RGBA8_UNORM))
+    );
+    let sp0_src = sp_entries[0].get("source").expect("st_spill[0].source");
+    assert_eq!(sp0_src.get("user_sgpr").and_then(|v| v.as_u64()), Some(4));
+    assert_eq!(
+        sp0_src.get("table_byte_offset").and_then(|v| v.as_u64()),
+        Some(256)
+    );
+    assert_eq!(sp_entries[1].get("slot").and_then(|v| v.as_u64()), Some(1));
+    assert_eq!(
+        sp_entries[1]
+            .get("view_dimension")
+            .and_then(|v| v.as_str()),
+        Some("3d")
+    );
+    assert_eq!(
+        sp_entries[1]
+            .get("storage_format")
+            .and_then(|v| v.as_u64()),
+        Some(u64::from(WGPU_STORAGE_FORMAT_RGBA8_UNORM))
+    );
+    let sp1_src = sp_entries[1].get("source").expect("st_spill[1].source");
+    assert_eq!(sp1_src.get("user_sgpr").and_then(|v| v.as_u64()), Some(8));
+    assert_eq!(
+        sp1_src.get("root_descriptor"),
+        Some(&json::JsonValue::Bool(true))
+    );
+
+    // Entry 1: None ro_pack / st_spill must be omitted; rect_list_expanded must stay emitted.
+    let e1 = &entries[1];
+    assert!(e1.get("ro_pack").is_none(), "None ro_pack must be omitted");
+    assert!(
+        e1.get("st_spill").is_none(),
+        "None st_spill must be omitted"
+    );
+    assert_eq!(
+        e1.get("rect_list_expanded"),
+        Some(&json::JsonValue::Bool(true))
+    );
+
+    // Entry 2: empty ro_pack / st_spill entries must be omitted.
+    let e2 = &entries[2];
+    assert!(
+        e2.get("ro_pack").is_none(),
+        "empty ro_pack must be omitted"
+    );
+    assert!(
+        e2.get("st_spill").is_none(),
+        "empty st_spill must be omitted"
+    );
+
+    // Exact JSON shape parity and round-trip compatibility with StageReflectionSidecar.
+    let sidecar = summary.to_stage_reflection_sidecar(&SidecarBuildOptions::default());
+    assert!(
+        sidecar.validate().is_empty(),
+        "sidecar validation errors: {:?}",
+        sidecar.validate()
+    );
+    let sidecar_json = sidecar.render_json();
+    let reparsed = StageReflectionSidecar::parse_json(&sidecar_json)
+        .expect("sidecar JSON must round-trip cleanly");
+    let cs_stage = &reparsed.stages[&0x1111_2222_3333_4444];
+    assert_eq!(cs_stage.ro_pack.as_ref(), Some(&ro_pack));
+    assert_eq!(cs_stage.st_spill.as_ref(), Some(&st_spill));
+    assert!(reparsed.stages[&0x2222_3333_4444_5555].rect_list_expanded);
+    assert!(reparsed.stages[&0x3333_4444_5555_6666].ro_pack.is_none());
+    assert!(reparsed.stages[&0x3333_4444_5555_6666].st_spill.is_none());
+
+    let parsed_sidecar = json::JsonParser::new(&sidecar_json)
+        .parse_root()
+        .expect("sidecar JSON must parse cleanly");
+    let sidecar_cs = parsed_sidecar
+        .get("stages")
+        .and_then(|s| s.get("0x1111222233334444"))
+        .expect("sidecar stage 0x1111222233334444");
+    assert_eq!(
+        e0.get("ro_pack"),
+        sidecar_cs.get("ro_pack"),
+        "pack.json ro_pack shape must match sidecar render_json() identically"
+    );
+    assert_eq!(
+        e0.get("st_spill"),
+        sidecar_cs.get("st_spill"),
+        "pack.json st_spill shape must match sidecar render_json() identically"
+    );
+}
+
 #[path = "tests_budget.rs"]
 mod budget;
 

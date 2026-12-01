@@ -175,6 +175,18 @@ impl Rdna2PackSummary {
                 if entry.rect_list_expanded {
                     out.push_str(",\n      \"rect_list_expanded\": true");
                 }
+                if let Some(ref rp) = entry.ro_pack
+                    && !rp.entries.is_empty()
+                {
+                    out.push_str(",\n      \"ro_pack\": ");
+                    rp.write_json(&mut out, "      ");
+                }
+                if let Some(ref sp) = entry.st_spill
+                    && !sp.entries.is_empty()
+                {
+                    out.push_str(",\n      \"st_spill\": ");
+                    sp.write_json(&mut out, "      ");
+                }
                 out.push('\n');
                 if i + 1 < self.entries.len() {
                     out.push_str("    },\n");
