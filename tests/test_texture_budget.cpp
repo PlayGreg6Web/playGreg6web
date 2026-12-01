@@ -429,47 +429,53 @@ void test_lossless_pressure_mip_cap_disabled() {
     CHECK(t.cap_with_extra(0) == kTextureCapHigh);
 }
 
-void test_lossless_1280mib_default_budget_reclaim_headroom() {
-    // Verify the 1280 MiB (1.25 GiB) browser-parity default lossless texture budget (#2419, #663):
-    // 80% reclaim trigger fires at 1024 MiB and reclaims cold textures down to 68% (~870 MiB)
-    // with zero mip capping (pressure_mip_cap_enabled == false, base_cap == 0).
-    constexpr uint64_t kBudget = 1280ull << 20;
+void test_lossless_960mib_default_budget_reclaim_headroom() {
+    // Verify the 960 MiB browser-parity default lossless texture budget (#2419, #663):
+    // 80% reclaim trigger fires at 768 MiB and reclaims cold textures down to 68% (~652.8 MiB),
+    // and 92% Critical fires at ~883.2 MiB with zero mip capping (pressure_mip_cap_enabled == false,
+    // base_cap == 0).
+    constexpr uint64_t kBudget = 960ull << 20;
     TextureBudget t;
     t.set_budget_bytes(kBudget);
     t.set_base_cap(0);
     t.set_pressure_mip_cap_enabled(false);
 
-    // Pinned render targets (256 MiB) + cold off-screen textures (767 MiB) = 1023 MiB (< 80% = 1024 MiB).
+    // Pinned render targets (256 MiB) + cold off-screen textures (511 MiB) = 767 MiB (< 80% = 768 MiB).
     t.register_texture(1, 256ull << 20, /*frame=*/1, /*pinned=*/true, /*evictable=*/false);
-    t.register_texture(2, 400ull << 20, /*frame=*/1, /*pinned=*/false, /*evictable=*/true);
-    t.register_texture(3, 367ull << 20, /*frame=*/1, /*pinned=*/false, /*evictable=*/true);
-    t.note_created(1023ull << 20);
+    t.register_texture(2, 300ull << 20, /*frame=*/1, /*pinned=*/false, /*evictable=*/true);
+    t.register_texture(3, 211ull << 20, /*frame=*/1, /*pinned=*/false, /*evictable=*/true);
+    t.note_created(767ull << 20);
     CHECK(t.current_pressure_tier() == BudgetPressureTier::Medium);
     CHECK(t.bytes_to_reclaim() == 0u);
     CHECK(t.current_cap() == 0u);
 
-    // Streaming another 1 MiB reaches 1024 MiB (exact 80% Reclaim threshold) and triggers soft LRU
-    // reclamation toward 68% (~870.4 MiB) while staying 100% lossless (cap == 0).
+    // Streaming another 1 MiB reaches 768 MiB (exact 80% Reclaim threshold) and triggers soft LRU
+    // reclamation toward 68% (652.8 MiB) while staying 100% lossless (cap == 0).
     t.register_texture(4, 1ull << 20, /*frame=*/5, /*pinned=*/false, /*evictable=*/true);
     t.note_created(1ull << 20);
     CHECK(t.current_pressure_tier() == BudgetPressureTier::Reclaim);
     CHECK(t.current_cap() == 0u);
     const uint64_t soft_goal = t.bytes_to_reclaim();
-    CHECK(soft_goal > (153ull << 20) && soft_goal < (154ull << 20));  // 1024 - 870.4 MiB
+    CHECK(soft_goal > (115ull << 20) && soft_goal < (116ull << 20));  // 768 - 652.8 MiB
 
-    // Streaming another 176 MiB (total 1200 MiB) crosses Critical (>= 92%) while staying 100%
-    // lossless (cap == 0) and triggering cold LRU eviction down to <= 870.4 MiB (68%).
-    t.register_texture(5, 176ull << 20, /*frame=*/5, /*pinned=*/false, /*evictable=*/true);
-    t.note_created(176ull << 20);
+    // Streaming another 115 MiB (total 883 MiB) is High (< 92% = 883.2 MiB); +1 MiB (884 MiB)
+    // crosses Critical (>= 92%) while staying 100% lossless (cap == 0) and triggering cold LRU
+    // eviction down to <= 652.8 MiB (68%).
+    t.register_texture(5, 115ull << 20, /*frame=*/5, /*pinned=*/false, /*evictable=*/true);
+    t.note_created(115ull << 20);
+    CHECK(t.current_pressure_tier() == BudgetPressureTier::High);
+    CHECK(t.current_cap() == 0u);
+    t.register_texture(6, 1ull << 20, /*frame=*/5, /*pinned=*/false, /*evictable=*/true);
+    t.note_created(1ull << 20);
     CHECK(t.current_pressure_tier() == BudgetPressureTier::Critical);
     CHECK(t.current_cap() == 0u);
     const uint64_t goal = t.bytes_to_reclaim();
-    CHECK(goal > (329ull << 20) && goal < (330ull << 20));  // 1200 - 870.4 MiB
+    CHECK(goal > (231ull << 20) && goal < (232ull << 20));  // 884 - 652.8 MiB
     const auto cands = t.select_eviction_candidates(/*current_frame=*/5);
-    CHECK(cands.size() == 1u && cands[0].resource_id == 2u && cands[0].bytes == (400ull << 20));
+    CHECK(cands.size() == 1u && cands[0].resource_id == 2u && cands[0].bytes == (300ull << 20));
     t.note_destroyed(cands[0].bytes);
     t.note_lru_evicted(cands[0].resource_id, cands[0].bytes);
-    CHECK(!t.is_reclaim_active());  // 800 MiB <= 870.4 MiB low watermark
+    CHECK(!t.is_reclaim_active());  // 584 MiB <= 652.8 MiB low watermark
     CHECK(t.bytes_to_reclaim() == 0u);
     CHECK(t.current_cap() == 0u);
     CHECK(t.stats().cap_changes == 0u);
@@ -603,7 +609,7 @@ int main() {
     test_pending_textures_stay_out_of_host_use();
     test_cap_floor_bitwidth_oracle_and_exact_pct_boundaries();
     test_lossless_pressure_mip_cap_disabled();
-    test_lossless_1280mib_default_budget_reclaim_headroom();
+    test_lossless_960mib_default_budget_reclaim_headroom();
     test_non_resident_evictable_textures_skipped_by_lru();
     test_min_age_zero_same_frame_fallback_respects_protections();
     test_large_max_candidates_reclaims_small_texture_tail();
