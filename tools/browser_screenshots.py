@@ -24,6 +24,7 @@ import io
 import math
 import re
 import struct
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -217,6 +218,264 @@ def _read_png_ihdr_dimensions(data: bytes) -> tuple[int, int] | None:
     return int(width), int(height)
 
 
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def decode_png_rgb_stdlib(data: bytes) -> tuple[int, int, bytes] | None:
+    """Pure-stdlib 8-bit non-interlaced PNG decoder returning `(width, height, rgb_bytes)`.
+
+    Supports PNG color types 0 (Grayscale), 2 (RGB), 3 (Indexed/PLTE), 4 (Grayscale+Alpha),
+    and 6 (RGBA) across all 5 PNG scanline filters (0=None, 1=Sub, 2=Up, 3=Average, 4=Paeth).
+    Returns `None` for non-PNG, truncated, corrupt, interlaced, or non-8-bit inputs.
+    """
+    if len(data) < 33 or data[:8] != PNG_SIGNATURE:
+        return None
+
+    view = memoryview(data)
+    pos = 8
+    width = 0
+    height = 0
+    bit_depth = 0
+    color_type = -1
+    palette = b""
+    idat_chunks: list[bytes] = []
+    ihdr_seen = False
+
+    while pos + 12 <= len(view):
+        length = struct.unpack_from(">I", view, pos)[0]
+        chunk_type = bytes(view[pos + 4 : pos + 8])
+        data_start = pos + 8
+        data_end = data_start + length
+        if data_end + 4 > len(view):
+            return None
+        chunk_data = view[data_start:data_end]
+        pos = data_end + 4
+
+        if chunk_type == b"IHDR":
+            if length < 13:
+                return None
+            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack_from(
+                ">IIBBBBB", chunk_data, 0
+            )
+            if (
+                width <= 0
+                or height <= 0
+                or bit_depth != 8
+                or comp != 0
+                or filt != 0
+                or interlace != 0
+                or color_type not in (0, 2, 3, 4, 6)
+            ):
+                return None
+            ihdr_seen = True
+        elif chunk_type == b"PLTE":
+            palette = bytes(chunk_data)
+        elif chunk_type == b"IDAT":
+            idat_chunks.append(bytes(chunk_data))
+        elif chunk_type == b"IEND":
+            break
+
+    if not ihdr_seen or not idat_chunks:
+        return None
+    if color_type == 3 and len(palette) < 3:
+        return None
+
+    bpp_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    bpp = bpp_map[color_type]
+    row_bytes = width * bpp
+    expected_len = height * (1 + row_bytes)
+
+    try:
+        raw = zlib.decompress(b"".join(idat_chunks))
+    except zlib.error:
+        return None
+    if len(raw) < expected_len:
+        return None
+
+    rgb = bytearray(width * height * 3)
+    prev_row = bytearray(row_bytes)
+    cur_row = bytearray(row_bytes)
+    raw_pos = 0
+    rgb_pos = 0
+
+    for _y in range(height):
+        filter_type = raw[raw_pos]
+        raw_pos += 1
+        src = raw[raw_pos : raw_pos + row_bytes]
+        raw_pos += row_bytes
+
+        if filter_type == 0:  # None
+            cur_row[:] = src
+        elif filter_type == 1:  # Sub
+            for i in range(row_bytes):
+                left = cur_row[i - bpp] if i >= bpp else 0
+                cur_row[i] = (src[i] + left) & 0xFF
+        elif filter_type == 2:  # Up
+            for i in range(row_bytes):
+                cur_row[i] = (src[i] + prev_row[i]) & 0xFF
+        elif filter_type == 3:  # Average
+            for i in range(row_bytes):
+                left = cur_row[i - bpp] if i >= bpp else 0
+                up = prev_row[i]
+                cur_row[i] = (src[i] + ((left + up) >> 1)) & 0xFF
+        elif filter_type == 4:  # Paeth
+            for i in range(row_bytes):
+                left = cur_row[i - bpp] if i >= bpp else 0
+                up = prev_row[i]
+                up_left = prev_row[i - bpp] if i >= bpp else 0
+                cur_row[i] = (src[i] + _paeth_predictor(left, up, up_left)) & 0xFF
+        else:
+            return None
+
+        if color_type == 2:  # RGB
+            rgb[rgb_pos : rgb_pos + row_bytes] = cur_row
+            rgb_pos += row_bytes
+        elif color_type == 6:  # RGBA
+            for i in range(0, row_bytes, 4):
+                rgb[rgb_pos] = cur_row[i]
+                rgb[rgb_pos + 1] = cur_row[i + 1]
+                rgb[rgb_pos + 2] = cur_row[i + 2]
+                rgb_pos += 3
+        elif color_type == 0:  # Grayscale
+            for g in cur_row:
+                rgb[rgb_pos] = g
+                rgb[rgb_pos + 1] = g
+                rgb[rgb_pos + 2] = g
+                rgb_pos += 3
+        elif color_type == 4:  # Grayscale+Alpha
+            for i in range(0, row_bytes, 2):
+                g = cur_row[i]
+                rgb[rgb_pos] = g
+                rgb[rgb_pos + 1] = g
+                rgb[rgb_pos + 2] = g
+                rgb_pos += 3
+        elif color_type == 3:  # Palette
+            max_idx = len(palette) // 3
+            for idx in cur_row:
+                if idx >= max_idx:
+                    return None
+                p_off = idx * 3
+                rgb[rgb_pos] = palette[p_off]
+                rgb[rgb_pos + 1] = palette[p_off + 1]
+                rgb[rgb_pos + 2] = palette[p_off + 2]
+                rgb_pos += 3
+
+        prev_row, cur_row = cur_row, prev_row
+
+    return width, height, bytes(rgb)
+
+
+def _classify_from_histogram_and_buckets(
+    *,
+    width: int,
+    height: int,
+    crop_left_px: int,
+    hist: Sequence[int],
+    unique_color_buckets: int,
+    pillow_available: bool,
+) -> dict[str, Any]:
+    total_pixels = width * height
+    mean_luma = sum(i * c for i, c in enumerate(hist)) / float(total_pixels)
+    max_luma = 0
+    for i in range(255, -1, -1):
+        if hist[i] > 0:
+            max_luma = i
+            break
+    p95_luma = _percentile_from_histogram(hist, total_pixels, 0.95)
+    variance = sum(c * ((i - mean_luma) ** 2) for i, c in enumerate(hist)) / float(total_pixels)
+    luma_stddev = math.sqrt(max(0.0, variance))
+    non_black_count = sum(hist[NON_BLACK_LUMA_THRESHOLD + 1 :])
+    non_black_pct = (100.0 * non_black_count) / float(total_pixels)
+
+    visual_class = classify_luma_metrics(
+        mean_luma=mean_luma,
+        max_luma=float(max_luma),
+        p95_luma=p95_luma,
+        luma_stddev=luma_stddev,
+        non_black_pct=non_black_pct,
+        unique_color_buckets=unique_color_buckets,
+    )
+
+    return {
+        "pillow_available": pillow_available,
+        "classified": True,
+        "width": int(width),
+        "height": int(height),
+        "crop_left_px": int(crop_left_px),
+        "mean_luma": round(mean_luma, 2),
+        "max_luma": int(max_luma),
+        "p95_luma": round(p95_luma, 2),
+        "luma_stddev": round(luma_stddev, 2),
+        "non_black_pct": round(non_black_pct, 2),
+        "unique_color_buckets": int(unique_color_buckets),
+        "visual_class": visual_class,
+    }
+
+
+def _analyze_rgb_bytes_stdlib(
+    orig_w: int,
+    orig_h: int,
+    rgb_bytes: bytes,
+    *,
+    crop_left_px: int,
+    pillow_available: bool,
+) -> dict[str, Any]:
+    effective_crop = min(crop_left_px, max(0, orig_w - 1)) if crop_left_px > 0 and orig_w > 1 else 0
+    width = orig_w - effective_crop
+    height = orig_h
+    if width <= 0 or height <= 0:
+        return {
+            "pillow_available": pillow_available,
+            "classified": False,
+            "width": width,
+            "height": height,
+            "crop_left_px": effective_crop,
+            "mean_luma": None,
+            "max_luma": None,
+            "p95_luma": None,
+            "luma_stddev": None,
+            "non_black_pct": None,
+            "unique_color_buckets": None,
+            "visual_class": "unknown",
+            "error": "empty_image",
+        }
+
+    hist = [0] * 256
+    buckets: set[int] = set()
+    stride = orig_w * 3
+    row_start_offset = effective_crop * 3
+    row_end_offset = orig_w * 3
+
+    for y in range(height):
+        base = y * stride
+        for off in range(base + row_start_offset, base + row_end_offset, 3):
+            r = rgb_bytes[off]
+            g = rgb_bytes[off + 1]
+            b = rgb_bytes[off + 2]
+            # Exact fixed-point ITU-R 601-2 luma matching Pillow's RGB -> L conversion.
+            luma = (r * 19595 + g * 38470 + b * 7471 + 32768) >> 16
+            hist[luma] += 1
+            buckets.add(((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4))
+
+    return _classify_from_histogram_and_buckets(
+        width=width,
+        height=height,
+        crop_left_px=effective_crop,
+        hist=hist,
+        unique_color_buckets=len(buckets),
+        pillow_available=pillow_available,
+    )
+
+
 def _percentile_from_histogram(hist: Sequence[int], total: int, quantile: float) -> float:
     if total <= 0 or not hist:
         return 0.0
@@ -300,6 +559,16 @@ def classify_screenshot_png(
     ihdr_dims = _read_png_ihdr_dimensions(raw_bytes)
     image_mod = _import_pil_image()
     if image_mod is None:
+        decoded = decode_png_rgb_stdlib(raw_bytes)
+        if decoded is not None:
+            dec_w, dec_h, rgb_bytes = decoded
+            return _analyze_rgb_bytes_stdlib(
+                dec_w,
+                dec_h,
+                rgb_bytes,
+                crop_left_px=crop_left,
+                pillow_available=False,
+            )
         fallback_w = ihdr_dims[0] if ihdr_dims else None
         fallback_h = ihdr_dims[1] if ihdr_dims else None
         effective_crop = min(crop_left, max(0, fallback_w - 1)) if fallback_w else 0
@@ -322,6 +591,16 @@ def classify_screenshot_png(
         with image_mod.open(io.BytesIO(raw_bytes)) as opened:
             rgb = opened.convert("RGB")
     except Exception:
+        decoded = decode_png_rgb_stdlib(raw_bytes)
+        if decoded is not None:
+            dec_w, dec_h, rgb_bytes = decoded
+            return _analyze_rgb_bytes_stdlib(
+                dec_w,
+                dec_h,
+                rgb_bytes,
+                crop_left_px=crop_left,
+                pillow_available=True,
+            )
         return {
             "pillow_available": True,
             "classified": False,
@@ -364,17 +643,6 @@ def classify_screenshot_png(
 
     luma_img = rgb.convert("L")
     hist = luma_img.histogram()
-    mean_luma = sum(i * c for i, c in enumerate(hist)) / float(total_pixels)
-    max_luma = 0
-    for i in range(255, -1, -1):
-        if hist[i] > 0:
-            max_luma = i
-            break
-    p95_luma = _percentile_from_histogram(hist, total_pixels, 0.95)
-    variance = sum(c * ((i - mean_luma) ** 2) for i, c in enumerate(hist)) / float(total_pixels)
-    luma_stddev = math.sqrt(max(0.0, variance))
-    non_black_count = sum(hist[NON_BLACK_LUMA_THRESHOLD + 1 :])
-    non_black_pct = (100.0 * non_black_count) / float(total_pixels)
 
     # Quantize RGB into 4-bit-per-channel (16x16x16 = max 4096) color buckets in C speed.
     lut = [i >> 4 for i in range(256)] * 3
@@ -382,29 +650,14 @@ def classify_screenshot_png(
     colors = quantized.getcolors(maxcolors=4096)
     unique_color_buckets = len(colors) if colors is not None else 4096
 
-    visual_class = classify_luma_metrics(
-        mean_luma=mean_luma,
-        max_luma=float(max_luma),
-        p95_luma=p95_luma,
-        luma_stddev=luma_stddev,
-        non_black_pct=non_black_pct,
+    return _classify_from_histogram_and_buckets(
+        width=width,
+        height=height,
+        crop_left_px=effective_crop,
+        hist=hist,
         unique_color_buckets=unique_color_buckets,
+        pillow_available=True,
     )
-
-    return {
-        "pillow_available": True,
-        "classified": True,
-        "width": int(width),
-        "height": int(height),
-        "crop_left_px": int(effective_crop),
-        "mean_luma": round(mean_luma, 2),
-        "max_luma": int(max_luma),
-        "p95_luma": round(p95_luma, 2),
-        "luma_stddev": round(luma_stddev, 2),
-        "non_black_pct": round(non_black_pct, 2),
-        "unique_color_buckets": int(unique_color_buckets),
-        "visual_class": visual_class,
-    }
 
 
 # ---------------------------------------------------------------------------

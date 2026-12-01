@@ -17,25 +17,66 @@ sys.path.insert(0, str(REPO_ROOT / "tools"))
 import browser_screenshots as bs  # noqa: E402
 
 
-def _make_rgb_png(width: int, height: int, pixel_fn) -> bytes:
-    """Minimal pure-Python valid RGB PNG encoder for deterministic offline tests."""
+def _make_png_custom(
+    width: int,
+    height: int,
+    *,
+    color_type: int,
+    row_bytes_fn,
+    filter_type_fn=lambda _y: 0,
+    interlace: int = 0,
+) -> bytes:
+    """Pure-stdlib PNG encoder supporting RGB/RGBA/Grayscale/Gray+Alpha and filters 0..4."""
+    bpp = {0: 1, 2: 3, 4: 2, 6: 4}[color_type]
     raw = bytearray()
+    prev = bytearray(width * bpp)
     for y in range(height):
-        raw.append(0)  # filter type 0 (None)
-        for x in range(width):
-            r, g, b = pixel_fn(x, y)
-            raw.extend((r & 0xFF, g & 0xFF, b & 0xFF))
+        cur = bytearray(row_bytes_fn(y))
+        ftype = filter_type_fn(y)
+        raw.append(ftype)
+        if ftype == 0:
+            raw.extend(cur)
+        elif ftype == 1:  # Sub
+            for i, v in enumerate(cur):
+                left = cur[i - bpp] if i >= bpp else 0
+                raw.append((v - left) & 0xFF)
+        elif ftype == 2:  # Up
+            for i, v in enumerate(cur):
+                raw.append((v - prev[i]) & 0xFF)
+        elif ftype == 3:  # Average
+            for i, v in enumerate(cur):
+                left = cur[i - bpp] if i >= bpp else 0
+                raw.append((v - ((left + prev[i]) >> 1)) & 0xFF)
+        elif ftype == 4:  # Paeth
+            for i, v in enumerate(cur):
+                left = cur[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                up_left = prev[i - bpp] if i >= bpp else 0
+                raw.append((v - bs._paeth_predictor(left, up, up_left)) & 0xFF)
+        prev = cur
 
     def _chunk(tag: bytes, data: bytes) -> bytes:
         crc = zlib.crc32(tag + data) & 0xFFFFFFFF
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
 
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, interlace)
     return (
         bs.PNG_SIGNATURE
         + _chunk(b"IHDR", ihdr)
         + _chunk(b"IDAT", zlib.compress(bytes(raw), level=6))
         + _chunk(b"IEND", b"")
+    )
+
+
+def _make_rgb_png(width: int, height: int, pixel_fn) -> bytes:
+    """Minimal pure-Python valid RGB PNG encoder for deterministic offline tests."""
+    return _make_png_custom(
+        width,
+        height,
+        color_type=2,
+        row_bytes_fn=lambda y: bytes(
+            c & 0xFF for x in range(width) for c in pixel_fn(x, y)
+        ),
     )
 
 
@@ -169,10 +210,93 @@ class TestScreenshotClassifier(unittest.TestCase):
         self.assertFalse(corrupt["classified"])
         self.assertEqual(corrupt["visual_class"], "unknown")
 
-    def test_pillow_absent_fallback_preserves_ihdr_dimensions(self) -> None:
-        png = _make_rgb_png(80, 45, lambda _x, _y: (120, 120, 120))
+    def test_no_pillow_stdlib_decoder_full_parity_and_filters(self) -> None:
+        black_png = _make_rgb_png(32, 20, lambda _x, _y: (0, 0, 0))
+        gray_png = _make_png_custom(
+            32,
+            20,
+            color_type=0,  # Grayscale
+            row_bytes_fn=lambda _y: bytes([40] * 32),
+            filter_type_fn=lambda y: y % 5,  # Exercises all PNG filters 0..4
+        )
+        dim_png = _make_png_custom(
+            32,
+            20,
+            color_type=4,  # Grayscale + Alpha
+            row_bytes_fn=lambda y: bytes(v for x in range(32) for v in ((x // 2 + y // 3) & 0x1F, 255)),
+            filter_type_fn=lambda y: (y + 1) % 5,
+        )
+        rgba_scene_png = _make_png_custom(
+            48,
+            24,
+            color_type=6,  # RGBA (typical Chrome CDP screenshot format)
+            row_bytes_fn=lambda y: bytes(
+                c
+                for x in range(48)
+                for c in (
+                    (x * 5) & 0xFF,
+                    (y * 10) & 0xFF,
+                    ((x ^ y) * 7) & 0xFF,
+                    255,
+                )
+            ),
+            filter_type_fn=lambda y: (y + 2) % 5,
+        )
+        hud_black_png = _make_rgb_png(
+            64,
+            24,
+            lambda x, y: (240, (y * 9) & 0xFF, (x * 11) & 0xFF) if x < 20 else (0, 0, 0),
+        )
+
+        cases = [
+            ("black", black_png, 0, "black"),
+            ("flat_gray", gray_png, 0, "flat_gray"),
+            ("dim", dim_png, 0, "dim"),
+            ("rgba_scene", rgba_scene_png, 0, "visible_scene"),
+            ("cropped_hud_black", hud_black_png, 20, "black"),
+        ]
+        compare_keys = (
+            "classified",
+            "width",
+            "height",
+            "crop_left_px",
+            "mean_luma",
+            "max_luma",
+            "p95_luma",
+            "luma_stddev",
+            "non_black_pct",
+            "unique_color_buckets",
+            "visual_class",
+        )
+        has_pil = bs._import_pil_image() is not None
+        for label, png, crop_px, expected_class in cases:
+            with self.subTest(case=label):
+                with mock.patch.object(bs, "_import_pil_image", return_value=None):
+                    stdlib_res = bs.classify_screenshot_png(png, crop_left_px=crop_px)
+                self.assertFalse(stdlib_res["pillow_available"])
+                self.assertTrue(stdlib_res["classified"])
+                self.assertEqual(stdlib_res["visual_class"], expected_class)
+
+                if has_pil:
+                    pil_res = bs.classify_screenshot_png(png, crop_left_px=crop_px)
+                    self.assertTrue(pil_res["pillow_available"])
+                    for key in compare_keys:
+                        self.assertEqual(
+                            stdlib_res[key],
+                            pil_res[key],
+                            f"mismatch on {label}.{key}: stdlib={stdlib_res[key]} pil={pil_res[key]}",
+                        )
+
+    def test_no_pillow_unsupported_interlaced_png_preserves_ihdr_dimensions(self) -> None:
+        interlaced = _make_png_custom(
+            80,
+            45,
+            color_type=2,
+            row_bytes_fn=lambda _y: bytes([120] * (80 * 3)),
+            interlace=1,
+        )
         with mock.patch.object(bs, "_import_pil_image", return_value=None):
-            res = bs.classify_screenshot_png(png, crop_left_px=10)
+            res = bs.classify_screenshot_png(interlaced, crop_left_px=10)
         self.assertFalse(res["pillow_available"])
         self.assertFalse(res["classified"])
         self.assertEqual(res["width"], 70)
