@@ -7706,6 +7706,30 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
     if (e.kind != IndirectKind::Dispatch) {
         opcode = e.kind == IndirectKind::DrawIndexed ? GpuOpcode::DrawIndexedIndirect : GpuOpcode::DrawIndirect;
     }
+    // Xbox DI_PT_RECTLIST (topology 17) has no WebGPU equivalent: prepare the render pipeline as
+    // TriangleList (matching prepare_mesh_draw and avoiding PipelineDiag::InvalidEnumValue) and
+    // restore the guest topology on scope exit. Vertex/index counts remain unmodified so procedural
+    // vertex_index rect-list shaders that divide vertex_index by 3 stay strictly in bounds.
+    struct RectListTopologyGuard {
+        pso::CommandListStateTracker& tracker;
+        pso::D3DPrimitiveTopology saved = pso::D3DPrimitiveTopology::Undefined;
+        bool active = false;
+        ~RectListTopologyGuard() {
+            if (active) {
+                tracker.IASetPrimitiveTopology(saved);
+            }
+        }
+    };
+    constexpr uint32_t kD3DTopologyRectList = 17u;
+    RectListTopologyGuard rect_list_guard{tracker_};
+    if (e.kind == IndirectKind::Draw || e.kind == IndirectKind::DrawIndexed) {
+        const pso::D3DPrimitiveTopology cur = tracker_.variant_state().topology;
+        if (static_cast<uint32_t>(cur) == kD3DTopologyRectList) {
+            rect_list_guard.saved = cur;
+            rect_list_guard.active = true;
+            tracker_.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
+        }
+    }
     if (!constants) {
         if (!prepare()) {
             return skip();

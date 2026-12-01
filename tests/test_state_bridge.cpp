@@ -1205,6 +1205,117 @@ void test_execute_indirect_root_constants() {
     list.Close();
 }
 
+// ExecuteIndirect with Xbox DI_PT_RECTLIST (topology 17): prepares the render pipeline as
+// TriangleList (no InvalidEnumValue diagnostic), preserves topology 17 afterward, supports Draw,
+// DrawIndexed, count buffers, root constants, and clamp batching across consecutive draws.
+void test_execute_indirect_rect_list() {
+    Scene scene(7400);
+    constexpr uint32_t kArgsA = 450;
+    constexpr uint32_t kArgsB = 451;
+    constexpr uint32_t kCount = 452;
+    constexpr uint32_t kIndex = 453;
+    scene.device.register_buffer(kArgsA, 0x600000, 4096);
+    scene.device.register_buffer(kArgsB, 0x610000, 4096);
+    scene.device.register_buffer(kCount, 0x620000, 256);
+    scene.device.register_buffer(kIndex, 0x630000, 1024);
+    const d3d::CpuDescriptorHandle rtv1 = scene.rtv(1);
+    const auto kRectList = static_cast<pso::D3DPrimitiveTopology>(17u);
+
+    bridge::IndirectExecution draw_a;
+    draw_a.kind = bridge::IndirectKind::Draw;
+    draw_a.max_count = 3;
+    draw_a.stride = 16;
+    draw_a.args_buffer = kArgsA;
+    draw_a.count_buffer = kCount;
+    draw_a.count_offset = 4;
+
+    bridge::IndirectExecution draw_b = draw_a;
+    draw_b.args_buffer = kArgsB;
+    draw_b.max_count = 2;
+
+    // Warm up clamp bind groups so subsequent rect-list indirect draws can batch in one render pass.
+    {
+        gpu::CommandEncoder warm;
+        bridge::CommandListBridge list(scene.device, warm);
+        scene.bind_root(list);
+        list.OMSetRenderTargets(1, &rtv1, false, nullptr);
+        list.IASetPrimitiveTopology(kRectList);
+        CHECK(list.ExecuteIndirect(draw_a) && list.ExecuteIndirect(draw_b));
+        CHECK((list.pipeline_diagnostics() & pso::PipelineDiag::InvalidEnumValue) == 0);
+        const std::vector<Packet> p = decode(warm);
+        const size_t pipe_idx = find_op(p, GpuOpcode::CreateRenderPipeline2);
+        CHECK(pipe_idx < p.size());
+        if (pipe_idx < p.size()) {
+            const auto pipe = pod<GpuCreateRenderPipeline2Payload>(p[pipe_idx]);
+            CHECK(pipe.key.primitive.topology == static_cast<uint8_t>(GpuPrimitiveTopology::TriangleList));
+        }
+        CHECK(count_op(p, GpuOpcode::DrawIndirect) == 5);
+        list.Close();
+    }
+
+    // Batched DrawIndirect + DrawIndexedIndirect + root-constant DrawIndirect under topology 17.
+    gpu::CommandEncoder enc;
+    bridge::CommandListBridge list(scene.device, enc);
+    scene.bind_root(list);
+    list.OMSetRenderTargets(1, &rtv1, false, nullptr);
+    list.IASetPrimitiveTopology(kRectList);
+
+    CHECK(list.ExecuteIndirect(draw_a));
+    CHECK(list.ExecuteIndirect(draw_b));
+    CHECK(list.stats().indirect_clamps_batched == 1);
+    CHECK((list.pipeline_diagnostics() & pso::PipelineDiag::InvalidEnumValue) == 0);
+    {
+        const std::vector<Packet> p = decode(enc);
+        CHECK(count_op(p, GpuOpcode::BeginRenderPass) == 1);
+        CHECK(count_op(p, GpuOpcode::DrawIndirect) == 5);
+        const size_t d0 = find_op(p, GpuOpcode::DispatchCompute);
+        const std::array<uint32_t, 8> params = indirect_params(p, d0);
+        // kind == 0 (Draw), count == 3, has_count == 1, count_word == 1 (unmodified vertex counts).
+        CHECK((params == std::array<uint32_t, 8>{0, 4, 3, 1, 1, 0, 0xFFFFFFFFu, bridge::kMaxIndirectWorkgroups}));
+    }
+
+    // DrawIndexedIndirect with rect-list topology and bound index buffer.
+    const gpu::d3d12_xs::D3D12IndexBufferView ib{kIndex, 0, 600, GpuIndexFormat::Uint16};
+    list.IASetIndexBuffer(&ib);
+    bridge::IndirectExecution indexed;
+    indexed.kind = bridge::IndirectKind::DrawIndexed;
+    indexed.max_count = 2;
+    indexed.stride = 20;
+    indexed.args_buffer = kArgsA;
+    const size_t mark_idx = enc.size();
+    CHECK(list.ExecuteIndirect(indexed));
+    CHECK((list.pipeline_diagnostics() & pso::PipelineDiag::InvalidEnumValue) == 0);
+    {
+        const std::vector<Packet> p = decode(enc, mark_idx);
+        CHECK(count_op(p, GpuOpcode::DrawIndexedIndirect) == 2);
+    }
+
+    // Root-constant DrawIndirect with rect-list topology.
+    bridge::IndirectExecution with_rc;
+    with_rc.kind = bridge::IndirectKind::Draw;
+    with_rc.max_count = 2;
+    with_rc.stride = 24;
+    with_rc.args_buffer = kArgsB;
+    with_rc.work_word = 2;
+    with_rc.constant_count = 1;
+    with_rc.constants[0] = {1, 0, 2, 0};
+    const size_t mark_rc = enc.size();
+    CHECK(list.ExecuteIndirect(with_rc));
+    CHECK((list.pipeline_diagnostics() & pso::PipelineDiag::InvalidEnumValue) == 0);
+    {
+        const std::vector<Packet> p = decode(enc, mark_rc);
+        CHECK(count_op(p, GpuOpcode::DispatchCompute) == 2);
+        CHECK(count_op(p, GpuOpcode::DrawIndirect) == 2);
+    }
+
+    // Verify guest topology 17 was restored after ExecuteIndirect: a direct DrawInstanced without
+    // changing topology sees InvalidEnumValue from map_primitive_topology(17).
+    list.DrawInstanced(3, 1, 0, 0);
+    CHECK((list.pipeline_diagnostics() & pso::PipelineDiag::InvalidEnumValue) != 0);
+    CHECK(list.stats().indirect_executions == 4 && list.stats().indirect_skipped == 0);
+    list.Close();
+}
+
 void test_execute_indirect_packets() {
     Scene scene(7000);
     constexpr uint32_t kArgs = 400;
@@ -8783,6 +8894,7 @@ int main() {
     test_indirect_clamp_batch_planner();
     test_execute_indirect_clamp_batching();
     test_execute_indirect_root_constants();
+    test_execute_indirect_rect_list();
     test_mesh_pipeline_packets();
     test_binding_array_layouts();
     test_diagnostics_and_closed_list();

@@ -4311,6 +4311,151 @@ void test_xbox_rect_lists() {
     scene.release_all({list, pso});
 }
 
+// #663, #2419: ExecuteIndirect with D3D_PRIMITIVE_TOPOLOGY_RECTLIST (kTopologyRectList).
+// Procedural rect-list PSOs (input_layout: [] or PerInstanceData-only, such as the deferred
+// material-shading and tiled-lighting passes) execute through the indirect clamp pass as
+// TriangleList without doubling vertex counts; PerVertexData rect-list PSOs still skip.
+void test_xbox_execute_indirect_rect_lists() {
+    namespace xb = dg::xbox;
+    Fixture fx;
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    int32_t result = -1;
+
+    auto make_rect_pso = [&](const dg::GuestInputElementDesc* elems, uint32_t num_elems) {
+        StreamBuilder s;
+        s.add<uint64_t>(0, 8, scene.rs);
+        const dg::GuestShaderBytecode vs{put_bytes(scene.vs_bytes.data(), scene.vs_bytes.size()), scene.vs_bytes.size()};
+        const dg::GuestShaderBytecode ps{put_bytes(scene.ps_bytes.data(), scene.ps_bytes.size()), scene.ps_bytes.size()};
+        s.add(1, 8, vs);
+        s.add(2, 8, ps);
+        dg::GuestBlendDesc blend{};
+        for (auto& t : blend.RenderTarget) {
+            t.SrcBlend = t.SrcBlendAlpha = 2;
+            t.DestBlend = t.DestBlendAlpha = 1;
+            t.BlendOp = t.BlendOpAlpha = 1;
+            t.LogicOp = 4;
+            t.RenderTargetWriteMask = 0xF;
+        }
+        s.add(8, 4, blend);
+        s.add<uint32_t>(9, 4, 0xFFFFFFFFu);
+        dg::GuestRasterizerDesc r{};
+        r.FillMode = 3;
+        r.CullMode = 1;  // NONE
+        r.DepthClipEnable = 1;
+        s.add(10, 4, r);
+        uint8_t ds1[56] = {};
+        s.add(21, 4, ds1);
+        const uint32_t sample[2] = {1, 0};
+        s.add(17, 4, sample);
+        const uint64_t elems_va = num_elems != 0 ? put_bytes(elems, num_elems * sizeof(dg::GuestInputElementDesc)) : 0;
+        s.add(12, 8, dg::GuestInputLayoutDesc{elems_va, num_elems});
+        s.add<uint32_t>(14, 4, xb::kTopologyTypeRect);
+        RtFormats f{};
+        f.formats[0] = 87;
+        f.count = 1;
+        s.add(15, 4, f);
+        s.add<uint32_t>(16, 4, 0);
+        s.finish();
+        return fx.create(scene.device, XSlot::CreatePsoStream,
+                         {I(put(xb::GuestPipelineStateStreamDesc{s.bytes.size(),
+                                                                 put_bytes(s.bytes.data(), s.bytes.size())}))},
+                         dg::IID_ID3D12PipelineState, &result);
+    };
+
+    static const char kInst[] = "INST";
+    static const char kPos[] = "POSITION";
+    dg::GuestInputElementDesc inst_elem{};
+    inst_elem.SemanticName = put_bytes(kInst, sizeof(kInst));
+    inst_elem.Format = 6;
+    inst_elem.InputSlotClass = 1;  // PerInstanceData
+    inst_elem.InstanceDataStepRate = 1;
+
+    dg::GuestInputElementDesc vert_elem{};
+    vert_elem.SemanticName = put_bytes(kPos, sizeof(kPos));
+    vert_elem.Format = 6;
+    vert_elem.InputSlotClass = 0;  // PerVertexData
+
+    const uint64_t pso_empty = make_rect_pso(nullptr, 0);
+    CHECK(result == 0 && pso_empty != 0);
+    const uint64_t pso_inst = make_rect_pso(&inst_elem, 1);
+    CHECK(result == 0 && pso_inst != 0);
+    const uint64_t pso_vert = make_rect_pso(&vert_elem, 1);
+    CHECK(result == 0 && pso_vert != 0);
+
+    auto make_sig = [&](uint32_t stride, uint32_t arg_type) {
+        const uint32_t words[4] = {arg_type, 0, 0, 0};
+        dg::GuestCommandSignatureDesc d{stride, 1, put_bytes(words, sizeof(words)), 0};
+        return fx.create(scene.device, Slot::CreateCommandSignature, {I(put(d)), I(0)},
+                         dg::IID_ID3D12CommandSignature, &result);
+    };
+    const uint64_t draw_sig = make_sig(16, dg::CommandSignature::kIndirectArgDraw);
+    const uint64_t draw_idx_sig = make_sig(20, dg::CommandSignature::kIndirectArgDrawIndexed);
+    CHECK(draw_sig != 0 && draw_idx_sig != 0);
+
+    const uint64_t args_buf = committed(fx, scene.device, 1, buffer_desc(1024), 0x800);
+    const uint64_t count_buf = committed(fx, scene.device, 1, buffer_desc(256), 0x800);
+    const uint64_t ib_buf = committed(fx, scene.device, 1, buffer_desc(256), 0x800);
+    const uint64_t ib_va = fx.vcall(ib_buf, Slot2::GetGPUVirtualAddress);
+    CHECK(args_buf != 0 && count_buf != 0 && ib_buf != 0 && ib_va != 0);
+
+    const uint64_t emitted0 = dg::work_total(dg::Work::IndirectExecutionsEmitted);
+    const uint64_t skipped0 = dg::work_total(dg::Work::IndirectExecutionsSkipped);
+    const uint64_t other0 = dg::work_total(dg::Work::IndirectOtherSkipped);
+
+    const uint64_t list = scene.new_list();
+    CHECK(hr(fx.vcall(list, Slot2::Reset, {I(scene.allocator), I(0)})) == 0);
+    fx.vcall(list, Slot2::SetGraphicsRootSignature, {I(scene.rs)});
+    fx.vcall(list, Slot2::OMSetRenderTargets, {I(1), I(put(scene.rtv)), I(0), I(0)});
+    fx.vcall(list, Slot2::RSSetViewports, {I(1), I(put(dg::GuestViewport{0, 0, 32, 32, 0, 1}))});
+    fx.vcall(list, Slot2::RSSetScissorRects, {I(1), I(put(dg::GuestRect{0, 0, 32, 32}))});
+    fx.vcall(list, Slot2::IASetIndexBuffer, {I(put(dg::GuestIndexBufferView{ib_va, 256, 57}))});  // R16_UINT
+    fx.vcall(list, Slot2::IASetPrimitiveTopology, {I(xb::kTopologyRectList)});
+
+    // 1. Procedural (input_layout: []) rect-list DrawIndirect with count buffer -> executed!
+    staged_set_pipeline_state(fx, fx.thread, list, pso_empty);
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(draw_sig), I(2), I(args_buf), I(0), I(count_buf), I(4)});
+
+    // 2. Procedural rect-list DrawIndexedIndirect -> executed!
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(draw_idx_sig), I(2), I(args_buf), I(0), I(0), I(0)});
+
+    // 3. Zero max_count under rect_list -> clean IndirectZeroCount no-op.
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(draw_sig), I(0), I(args_buf), I(0), I(0), I(0)});
+
+    // 4. PerInstanceData-only rect-list DrawIndirect -> executed!
+    staged_set_pipeline_state(fx, fx.thread, list, pso_inst);
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(draw_sig), I(1), I(args_buf), I(0), I(0), I(0)});
+
+    // 5. PerVertexData rect-list DrawIndirect -> still skipped (needs GPU VB expansion).
+    staged_set_pipeline_state(fx, fx.thread, list, pso_vert);
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(draw_sig), I(1), I(args_buf), I(0), I(0), I(0)});
+
+    // 6. Direct DrawIndexedInstanced confirms rect_list_ remained active on the command list.
+    fx.vcall(list, Slot2::DrawIndexedInstanced, {I(3), I(1), I(0), I(0), I(0)});
+
+    CHECK(hr(fx.vcall(list, Slot2::Close)) == 0);
+    const size_t mark = fx.captured.size();
+    scene.execute({list});
+    const auto ps = packets_since(fx, mark);
+
+    CHECK(count_op(ps, GpuOpcode::DrawIndirect) == 3);         // 2 (empty) + 1 (per-instance)
+    CHECK(count_op(ps, GpuOpcode::DrawIndexedIndirect) == 2);  // 2 (empty indexed)
+    const Packet* pipe = find_op(ps, GpuOpcode::CreateRenderPipeline2);
+    CHECK(pipe != nullptr &&
+          payload_as<GpuCreateRenderPipeline2Payload>(*pipe).key.primitive.topology ==
+              static_cast<uint8_t>(GpuPrimitiveTopology::TriangleList));
+
+    CHECK(counter(dev, xb::Counter::IndirectExecuted) == 3);
+    CHECK(counter(dev, xb::Counter::IndirectZeroCount) == 1);
+    CHECK(counter(dev, xb::Counter::IndirectSkipped) == 1);
+    CHECK(counter(dev, xb::Counter::RectListDrawsSkipped) == 1);
+    CHECK(dg::work_total(dg::Work::IndirectExecutionsEmitted) - emitted0 == 3);
+    CHECK(dg::work_total(dg::Work::IndirectExecutionsSkipped) - skipped0 == 1);
+    CHECK(dg::work_total(dg::Work::IndirectOtherSkipped) - other0 == 1);
+    CHECK(t_balanced);
+    scene.release_all({list, pso_empty, pso_inst, pso_vert, draw_sig, draw_idx_sig, args_buf, count_buf, ib_buf});
+}
+
 // G32: console-native pipelines (Xbox slot 57). Synthetic records built from the range layout in
 // d3d12_xs_xbox.h; the bytes are arbitrary patterns.
 std::vector<uint8_t> byte_pattern(size_t n, uint8_t seed) {
@@ -11974,6 +12119,7 @@ int main() {
     test_xbox_pipeline_streams_and_overrides();
     test_xbox_native_pipelines();
     test_xbox_rect_lists();
+    test_xbox_execute_indirect_rect_lists();
     test_xbox_native_dxil_join();
     test_xbox_unaligned_constant_buffers();
     test_xbox_shader_pack_resolution();

@@ -2769,6 +2769,35 @@ void CommandList::SetPipelineStateX(com::CallContext& ctx) {
     bind_pipeline(static_cast<PipelineState*>(state.get()));
 }
 
+namespace {
+
+bool has_per_vertex_input_layout(const PipelineState* pso) {
+    const GraphicsPsoSource* src = pso != nullptr ? pso->graphics_source() : nullptr;
+    if (src == nullptr) {
+        return true;
+    }
+    bool per_instance_slot[32] = {};
+    for (uint32_t i = 0; i < src->desc.NumInputElements && src->desc.pInputElementDescs != nullptr; ++i) {
+        const pso::D3D12InputElementDesc& el = src->desc.pInputElementDescs[i];
+        if (el.InputSlotClass == pso::D3D12InputClassification::PerVertexData) {
+            return true;
+        }
+        if (el.InputSlot < 32u) {
+            per_instance_slot[el.InputSlot] = true;
+        }
+    }
+    if (src->reflected) {
+        for (const pso::VertexInputFetch& f : src->vs_fetches) {
+            if (!f.constant_default && (f.slot >= 32u || !per_instance_slot[f.slot])) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 void CommandList::ExecuteIndirect(com::CallContext& ctx) {
     // (signature, max command count, argument buffer, argument offset, count buffer, count offset)
     if (!usable()) {
@@ -2882,11 +2911,23 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         }
         e.work_word = work_word;
     }
+    // Rectangle-list indirect draws (D3D_PRIMITIVE_TOPOLOGY_RECTLIST):
+    // - DispatchMesh ignores IA topology (emulated mesh output is always a triangle list).
+    // - Draw / DrawIndexed with no PerVertexData input layout (procedural vertex_index VSes, such
+    //   as deferred material-shading and tiled-lighting passes) execute through the bridge's
+    //   TriangleList fallback without doubling VertexCountPerInstance (the title's procedural
+    //   rect-list VSes divide vertex_index by a uniform verts_per_tile, so doubling vertex count
+    //   would read out-of-bounds tiles).
+    // - PerVertexData rect-list indirect draws still skip because GPU-written argument counts
+    //   cannot be expanded on the CPU.
+    const bool rect_list_draw =
+        rect_list_ && (e.kind == bridge::IndirectKind::Draw || e.kind == bridge::IndirectKind::DrawIndexed);
+    const bool rect_list_unsupported = rect_list_draw && has_per_vertex_input_layout(graphics_pso_);
     if ((signature->argument_count() != 1 && e.constant_count == 0) ||
         signature->byte_stride() < min_stride + work_word * 4u || args == nullptr ||
         !args->is_buffer() || (args_offset & 3u) != 0 ||
         (count_pointer != 0 && (count == nullptr || !count->is_buffer() || (count_offset & 3u) != 0)) ||
-        (pso != nullptr && !pso->resolved()) || (graphics && rect_list_)) {
+        (pso != nullptr && !pso->resolved()) || rect_list_unsupported) {
         skip(xbox::Counter::IndirectSkipped);
         return;
     }
