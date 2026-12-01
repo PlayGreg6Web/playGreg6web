@@ -250,6 +250,8 @@ bool parse_condition(std::string_view text, InputCondition& c) {
     const std::string_view metric = text.substr(0, at);
     if (metric == "draws_per_frame" || metric == "draws") {
         c.metric = InputCondition::Metric::DrawsPerFrame;
+    } else if (metric == "draws_avg") {
+        c.metric = InputCondition::Metric::DrawsAvg;
     } else if (metric == "presents") {
         c.metric = InputCondition::Metric::Presents;
     } else {
@@ -312,7 +314,9 @@ std::string hex(uint32_t v) {
 }  // namespace
 
 bool condition_holds(const InputCondition& cond, const InputStatus& status) {
-    const uint64_t v = cond.metric == InputCondition::Metric::Presents ? status.presents : status.draws_per_frame;
+    const uint64_t v = cond.metric == InputCondition::Metric::Presents ? status.presents
+                       : cond.metric == InputCondition::Metric::DrawsAvg ? status.draws_avg
+                                                                          : status.draws_per_frame;
     const bool any_eq = std::find(cond.values.begin(), cond.values.end(), v) != cond.values.end();
     const uint64_t x = cond.values.empty() ? 0 : cond.values[0];
     switch (cond.op) {
@@ -328,7 +332,9 @@ bool condition_holds(const InputCondition& cond, const InputStatus& status) {
 
 std::string condition_text(const InputCondition& cond) {
     static const char* const kOps[] = {"==", "!=", ">=", "<=", ">", "<"};
-    std::string s = cond.metric == InputCondition::Metric::Presents ? "presents" : "draws_per_frame";
+    std::string s = cond.metric == InputCondition::Metric::Presents ? "presents"
+                    : cond.metric == InputCondition::Metric::DrawsAvg ? "draws_avg"
+                                                                       : "draws_per_frame";
     s += kOps[static_cast<int>(cond.op)];
     for (size_t i = 0; i < cond.values.size(); ++i) {
         s += (i ? "|" : "") + std::to_string(cond.values[i]);

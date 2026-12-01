@@ -52,6 +52,28 @@ public:
         }
         return samples_[samples_.size() < capacity_ ? samples_.size() - 1 : (next_ + capacity_ - 1) % capacity_];
     }
+    // Mean draws per present over the samples of the `window_ms` ending at the newest one, rounded to the nearest
+    // whole draw (0 without samples). A screen's single-present draw count flickers (e.g. 9-71 around 37 on the setup
+    // screens), its mean over a second does not: this is what the input script's `draws_avg` conditions read.
+    uint64_t mean_draws(uint64_t window_ms) const {
+        const size_t n = samples_.size();
+        if (n == 0) {
+            return 0;
+        }
+        const size_t newest = n < capacity_ ? n - 1 : (next_ + capacity_ - 1) % capacity_;
+        const uint64_t end_ms = samples_[newest].wall_ms;
+        uint64_t sum = 0;
+        uint64_t count = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const PresentSample& s = samples_[(newest + n - i) % n];
+            if (i > 0 && s.wall_ms + window_ms <= end_ms) {
+                break;
+            }
+            sum += s.draws;
+            ++count;
+        }
+        return (2 * sum + count) / (2 * count);
+    }
     size_t size() const { return samples_.size(); }
     size_t capacity() const { return capacity_; }
 

@@ -628,31 +628,76 @@ class RunTests(unittest.TestCase):
         self.assertEqual(rnb.PRESETS["menu-to-ingame"]["max_ms"], 900_000)
         script = rnb.input_script_text(900_000, "menu-to-ingame-setup")
         lines = [x.strip() for x in script.splitlines() if x.strip() and not x.startswith("#")]
-        i = lines.index("repeat every 14s until draws_per_frame==37 for 500ms timeout 240s")
+        # No gate reads a single present's draw count: the setup screens flicker (LEGAL NOTICES 9-71 around 37).
+        self.assertFalse([x for x in lines if x.startswith(("wait", "repeat")) and "draws_per_frame" in x], lines)
+        i = lines.index("repeat every 14s until draws_avg==36|37|38 for 1s timeout 240s")
+        # A (every 14 s) until LEGAL NOTICES holds; then no A and no B at all until the menu cycle: B on LEGAL NOTICES
+        # goes BACK to the previous setup screen.
         self.assertEqual(lines[i + 1:i + 3], ["0 A 100", "end"])
-        # No A between reaching LEGAL NOTICES and the menu cycle: a plain wait, B only while not 37.
-        self.assertEqual(lines[i + 3:i + 8],
-                         ["wait draws_per_frame==37 for 2s timeout 30s",
-                          "repeat every 3s until draws_per_frame==37 for 1s timeout 30s", "0 B 150", "end",
-                          "repeat every 14s until draws_per_frame==33|50|51 for 1500ms timeout 240s"])
-        # Up x6 (cursor on Copyright), Down, Down ("Next >"), A; repeated until the next screen holds
-        # (44 is LEGAL NOTICES with the cursor moved, so "!= 37" is not a pass).
-        cycle = [e.split() for e in lines[i + 8:i + 17]]
+        self.assertFalse(any(" B " in x for x in lines), "B walks the run back out of LEGAL NOTICES")
+        self.assertEqual(lines[i + 3], f"repeat every 14s until {rnb.TERMS_AVG} for 3s timeout 300s")
+        # Up x6 (cursor on Copyright), Down, Down ("Next >"), A; repeated until the terms screen holds.
+        cycle = [e.split() for e in lines[i + 4:i + 13]]
         self.assertEqual([e[1] for e in cycle], ["DUp"] * 6 + ["DDown", "DDown", "A"])
-        self.assertEqual(lines[i + 17:i + 19], ["end", "capture"])
-        self.assertFalse(any("draws_per_frame!=37" in x for x in lines))
-        terms = lines[i + 19:i + 34]
-        # Gated on the loading screen after Confirm, not on leaving the terms screen's (jittery) draws/frame.
-        self.assertEqual(terms[0], "repeat every 16s until draws_per_frame<=4 for 3s timeout 200s")
+        self.assertEqual(lines[i + 13:i + 15], ["end", "capture"])
+        terms = lines[i + 15:i + 30]
+        # Gated on the loading screen after Confirm (steady mean), not on leaving the terms screen.
+        self.assertEqual(terms[0], "repeat every 16s until draws_avg<=4 for 2s timeout 200s")
         self.assertEqual([e.split()[1] for e in terms[1:14]],
                          ["DUp"] * 6 + ["RDown", "A", "DDown", "RDown", "A", "DDown", "A"])
         self.assertEqual(terms[14], "end")
-        after = lines[i + 34:]
-        self.assertEqual(after[:5], ["repeat every 15s until draws_per_frame!=34 for 3s timeout 120s",
+        after = lines[i + 30:]
+        self.assertEqual(after[:5], ["repeat every 15s until draws_avg>=38 for 2s timeout 240s",
                                      "0 A 600", "2500 Menu 150", "4500 A 100", "end"])
         self.assertTrue(after[5].startswith("repeat every 12s until presents>="))
         self.assertIn("7000 Up+RT 1000", after)
         self.assertEqual(after[-1], "end")
+
+    @staticmethod
+    def _holds(cond, frames, hold_ms, avg_window_ms=1000):
+        """The input script's `wait <cond> for <hold>` over (wall_ms, draws) presents: the first time the condition has
+        held continuously for hold_ms, else None. Mirrors runtime/guest/input_script.cpp (ConditionTracker, a status of
+        the newest present's draws and the rounded mean over the last avg_window_ms, PresentSampleRing::mean_draws)."""
+        import re
+        metric, op, rest = re.match(r"(draws_per_frame|draws_avg)(==|!=|>=|<=|>|<)(.+)", cond).groups()
+        values = [int(v) for v in rest.split("|")]
+        since = None
+        for i, (t, draws) in enumerate(frames):
+            window = [d for (u, d) in frames[:i + 1] if u + avg_window_ms > t or u == t]
+            value = draws if metric == "draws_per_frame" else (2 * sum(window) + len(window)) // (2 * len(window))
+            ok = {"==": value in values, "!=": value not in values, ">=": value >= values[0], "<=": value <= values[0],
+                  ">": value > values[0], "<": value < values[0]}[op]
+            if not ok:
+                since = None
+            elif since is None:
+                since = t
+            if ok and t - since >= hold_ms:
+                return t
+        return None
+
+    def test_setup_screen_gates_follow_the_steady_mean_not_the_flickering_count(self):
+        def screen(mean, spread, secs=8, start_ms=0):
+            # ~60 presents per second; the draws flicker around the screen's mean (LEGAL NOTICES measured 9-71 around 37,
+            # a mean over a second within +-1): a fixed zero-sum jitter pattern of +-spread, shuffled.
+            pattern = [0, 1, -1, 2, -2, 3, -3, 4, -4, 1, -1, 0]  # sums to 0
+            order = [(i * 5) % len(pattern) for i in range(len(pattern))]
+            return [(start_ms + i * 17, max(0, mean + pattern[order[i % len(order)]] * spread // 4))
+                    for i in range(int(secs * 1000 / 17))]
+        legal = screen(37, 28)
+        self.assertGreaterEqual(max(d for _, d in legal) - min(d for _, d in legal), 20)  # it really flickers
+        # The old per-present gates never held on it; the mean gate holds within a second.
+        self.assertIsNone(self._holds("draws_per_frame==37", legal, 500))
+        self.assertIsNotNone(self._holds(rnb.LEGAL_AVG, legal, 1000))
+        # The other screens of the flow are told apart by their mean: UI TEXT SIZE 20, FINISH SETUP? 30, 23, LEGAL NOTICES
+        # with the cursor moved 44, the terms screen 34 (cursor down) / 50, the black loading screen 3, the scene.
+        for mean, legal_gate, terms_gate, passed, scene in [
+                (20, False, False, False, False), (30, False, False, False, False), (23, False, False, False, False),
+                (37, True, False, False, False), (44, False, False, False, True), (34, False, True, False, False),
+                (50, False, True, False, True), (3, False, False, True, False), (120, False, False, False, True)]:
+            frames = screen(mean, max(4, mean // 2))
+            got = (self._holds(rnb.LEGAL_AVG, frames, 1000) is not None, self._holds(rnb.TERMS_AVG, frames, 3000) is not None,
+                   self._holds(rnb.TERMS_PASSED, frames, 2000) is not None, self._holds(rnb.SCENE_AVG, frames, 2000) is not None)
+            self.assertEqual(got, (legal_gate, terms_gate, passed, scene), f"screen with mean {mean}")
 
     def test_logged_input_times_and_wait_line(self):
         log = ("[harness] input script x: 12 event(s)\n"
@@ -905,6 +950,19 @@ class PlayConvenienceTests(unittest.TestCase):
             save = cmd[cmd.index("--save-dir") + 1].replace("\\", "/")
             self.assertIn("/playgta6/fresh-", save)
             self.assertIn("shader pack:", err.getvalue())
+
+    def test_setup_preset_uses_a_fresh_save_dir_outside_play(self):
+        # Without --play the harness would take the persistent save: the Legal / Terms screens never appear and the
+        # setup script waits for them until its timeouts run out.
+        plan = self._dry_command(["--preset", "menu-to-ingame-setup"])
+        cmd = plan["command"]
+        save = cmd[cmd.index("--save-dir") + 1].replace("\\", "/")
+        self.assertTrue(save.endswith("/saves"), save)
+        mine = self._dry_command(["--preset", "menu-to-ingame-setup", "--save-dir", "X"])["command"]
+        self.assertEqual(mine[mine.index("--save-dir") + 1], "X")
+        self.assertNotIn("--save-dir", self._dry_command(["--preset", "menu-to-ingame"])["command"])
+        passed = self._dry_command(["--preset", "smoke", "--", "--save-dir", "Y"])["command"]
+        self.assertEqual(passed.count("--save-dir"), 1)
 
     def _dry_command(self, extra_argv):
         with tempfile.TemporaryDirectory() as d:

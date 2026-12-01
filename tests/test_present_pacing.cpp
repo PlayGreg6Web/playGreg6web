@@ -487,6 +487,27 @@ void test_present_samples_ring() {
     CHECK(r.last().index == 5 && r.last().draws == 3);
     r.clear();
     CHECK(r.total() == 0 && r.snapshot().empty());
+    // Mean draws over the last window (rounded), also after the ring wrapped: a flickering screen reads steady.
+    playgta6::gpu::PresentSampleRing m(4);
+    CHECK(m.mean_draws(1000) == 0);
+    uint64_t total = 0;
+    uint64_t t = 0;
+    for (const uint64_t d : {9, 71, 30, 40, 20, 70}) {
+        total += d;
+        t += 100;
+        m.record(t, total, 0);
+    }
+    // The ring holds 30, 40, 20, 70 (at 300..600 ms).
+    CHECK(m.size() == 4 && m.mean_draws(1000) == 40);
+    CHECK(m.mean_draws(250) == 43);  // 400..600 ms: (40 + 20 + 70) / 3 = 43.3
+    CHECK(m.mean_draws(150) == 45);  // 500, 600 ms: (20 + 70) / 2
+    CHECK(m.mean_draws(100) == 70);  // a sample 100 ms older is out of a 100 ms window
+    CHECK(m.mean_draws(0) == 70);    // never empty: the newest sample counts
+    playgta6::gpu::PresentSampleRing h(8);
+    h.record(10, 1, 0);
+    h.record(20, 2, 0);
+    h.record(30, 5, 0);  // 1, 1, 3: 5 / 3 = 1.67 rounds to 2
+    CHECK(h.mean_draws(1000) == 2);
 }
 
 // R40: host sleeps wake near their deadline, not on the next system timer tick (15.6 ms by

@@ -3254,7 +3254,7 @@ int main(int argc, char** argv) {
         // wait / repeat steps follow the live present counters (the report's present_samples).
         script_player->set_status_probe([] {
             const guest::PresentStatus p = guest::present_status();
-            return playgta6::guest::InputStatus{p.presents, p.draws_per_frame};
+            return playgta6::guest::InputStatus{p.presents, p.draws_per_frame, p.draws_avg};
         });
         if (g_options.gpu_capture_start_at_script) {
             script_player->set_on_capture([] { gpu::frame_capture_begin(); });

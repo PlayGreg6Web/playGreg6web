@@ -4952,6 +4952,7 @@ PresentStatus present_status() {
     s.presents = b.present_samples.total();
     s.draws_per_frame = last.draws;
     s.wall_ms = last.wall_ms;
+    s.draws_avg = b.present_samples.mean_draws(1000);
     return s;
 }
 

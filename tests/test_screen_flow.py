@@ -158,8 +158,8 @@ class StepReportTests(unittest.TestCase):
         names = [s["name"] for s in sf.script_steps(self.SCRIPT)]
         self.assertEqual(names, ["start-screen", "intro-to-scene", "scene-settle", "movement-rounds*"])
         setup = [s["name"] for s in sf.script_steps(rnb.input_script_text(900_000, "menu-to-ingame-setup"))]
-        self.assertEqual(setup[:4], ["legal-notices", "legal-notices-steady", "close-viewer", "legal-terms-screen"])
-        self.assertEqual(setup[-1], "movement-rounds*")
+        self.assertEqual(setup, ["legal-notices", "legal-terms-screen", "terms-confirm", "loading-skip",
+                                 "movement-rounds*"])
 
     def test_first_a_waits_for_the_start_screen_not_a_fixed_time(self):
         lines = [l for l in self.SCRIPT.splitlines() if l and not l.startswith("#")]

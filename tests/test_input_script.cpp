@@ -185,6 +185,12 @@ void test_parse_screen_steps() {
     CHECK(parse_input_script("wait draws!=4|0 for 250\nwait presents<10\nwait presents>3 timeout 2s\n", ev, error) &&
           ev.size() == 3 && ev[0].cond.op == InputCondition::Op::Ne && ev[0].for_ms == 250 &&
           ev[1].cond.op == InputCondition::Op::Lt && ev[2].cond.op == InputCondition::Op::Gt);
+    // The smoothed draw count: parsed, read from the status' own field, printed under its own name.
+    CHECK(parse_input_script("wait draws_avg==36|37|38 for 1s\n", ev, error) && ev.size() == 1 &&
+          ev[0].cond.metric == InputCondition::Metric::DrawsAvg && ev[0].cond.values.size() == 3 &&
+          playgta6::guest::condition_text(ev[0].cond) == "draws_avg==36|37|38");
+    CHECK(playgta6::guest::condition_holds(ev[0].cond, InputStatus{5, 9, 37}));  // the average, not the newest present
+    CHECK(!playgta6::guest::condition_holds(ev[0].cond, InputStatus{5, 37, 44}));
     // Malformed steps.
     CHECK(!parse_input_script("wait fps==30\n", ev, error) && error.find("bad condition") != std::string::npos);
     CHECK(!parse_input_script("wait draws>=3|4\n", ev, error));  // alternatives only for == / !=

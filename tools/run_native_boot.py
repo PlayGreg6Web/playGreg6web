@@ -35,6 +35,9 @@ What it does, in order:
    Up x6 + Down, Down, A cycle on), `menu-flow-3` (420 s limit; the same to the list screen, then
    scrolls it with RDown + Down and presses A), `menu-flow-4` (420 s limit;
    Up + A on the list screen, which leads to the 34 draws/frame screen, then the menu cycle),
+   `menu-to-ingame-setup` (900 s limit; the fresh-save flow through the Legal Notices and Terms screens, boots with a new empty
+   `<run>/saves` (or `--save-dir DIR`) because the persistent save has no setup screens; steps are gated on `draws_avg`, the
+   mean draws/frame over the last second: a single present's count flickers by +-30 on those screens),
    `menu-to-ingame` (900 s limit; to the legal-document viewer, B / open, scroll, close each
    entry until the viewer is dismissed, then the browser
    preset's later phases, web/input/input_bridge.js: hold-A / Menu skip until the screen changes,
@@ -713,37 +716,44 @@ def menu_to_ingame_script_text(duration_ms: int, preset: str = "menu-to-ingame")
     return "\n".join(lines) + "\n"
 
 
+# The setup screens' draws/frame flicker (LEGAL NOTICES: 9-71 around 37 in one second), so no exact single-present
+# count holds for any time; their mean over the last second (the `draws_avg` metric) is steady: UI TEXT SIZE 20,
+# FINISH SETUP? 30, 23, LEGAL NOTICES 36-38 (38-44 with the cursor moved), the terms screen 33-35 with its cursor
+# down and 49-58 up / with a document open (measured natively on a fresh save, #663).
+LEGAL_AVG = "draws_avg==36|37|38"
+TERMS_AVG = "draws_avg==33|34|35|" + "|".join(str(n) for n in range(49, 59))
+SCENE_AVG = f"draws_avg>={SCENE_DRAWS}"
+
+
 def menu_to_ingame_setup_script_text(duration_ms: int) -> str:
-    """The menu-to-ingame-setup preset (fresh setup flow): A (every 14 s) to LEGAL NOTICES (37 draws/frame), then a plain wait until it
-    is steady (no A may go out there: a round-start A opened Copyright and the R40 run stayed in the
-    viewer to 900 s); B every 3 s only while the screen is not 37 (a document viewer that got opened
-    closes); then the menu cycle (Up x6, Down, Down, A on "Next >") every 14 s until the screen after
-    it (VIEWER_SCREEN) holds. Measured natively, "Next >" did not react early on LEGAL NOTICES (one
-    Down, Down, A ~9 s after it appeared did nothing; the first cycle ~18 s in did nothing, the
-    second ~32 s in passed), and 44 draws/frame is LEGAL NOTICES with the cursor moved, so neither a
-    single press nor "left 37" counts as having passed it. After that everything is screen-synced: the browser
-    preset's skip / confirm round (A hold, Menu, A) until the screen leaves 34 draws/frame, then the
-    movement round (A, left stick forward, right stick, LT, RT) every 12 s until the time limit."""
-    lines = ["# menu-to-ingame (tools/run_native_boot.py): A to LEGAL NOTICES (" + LEGAL_SCREEN + " draws/frame),",
-             "# wait (no A), B if a viewer is open, then Up x6, Down, Down, A on \"Next >\" every 14 s until "
-             + VIEWER_SCREEN + ", then screen-synced rounds"]
+    """The menu-to-ingame-setup preset (fresh setup flow): A every 2.5 s to LEGAL NOTICES (the setup screens before
+    it each take an A), then A every 14 s until LEGAL NOTICES holds (its mean draws/frame LEGAL_AVG for 1 s; no
+    press once it does: A there may open a document, and B there goes BACK to the previous setup screen, so
+    no B is sent at all), then the menu cycle (Up x6, Down, Down, A on "Next >") every 14 s until the terms screen
+    holds (TERMS_AVG for 3 s). Measured natively, "Next >" does not react early on LEGAL NOTICES (the first cycles
+    do nothing, a later one passes after ~10 s), and a single-present count is no screen signal: a `==37` gate
+    never held and a B-while-not-37 step sent B on the jittering screen, which walked the run back out of it.
+    After that, everything is screen-synced on the mean: the terms round every 16 s until the black loading
+    screen after Confirm holds, the browser preset's skip / confirm round (A hold, Menu, A) until the 3D scene
+    (mean >= SCENE_DRAWS), then the movement round (A, left stick forward, right stick, LT, RT) every 12 s until
+    the time limit."""
+    lines = ["# menu-to-ingame-setup (tools/run_native_boot.py): A to LEGAL NOTICES (" + LEGAL_AVG + "),",
+             "# the menu cycle (Up x6, Down, Down, A on \"Next >\") every 14 s until the terms screen,",
+             "# the terms round until the loading screen, then skip / confirm until the scene (" + SCENE_AVG + ")"]
     lines += _lines([(t, "A", INPUT_HOLD_MS) for t in range(20_000, 60_000, 2_500)])
-    lines += ["# step legal-notices", f"repeat every 14s until draws_per_frame=={LEGAL_SCREEN} for 500ms timeout 240s",
+    lines += ["# step legal-notices", f"repeat every 14s until {LEGAL_AVG} for 1s timeout 240s",
               "  0 A 100", "end",
-              "# step legal-notices-steady", f"wait draws_per_frame=={LEGAL_SCREEN} for 2s timeout 30s",
-              "# step close-viewer", f"repeat every 3s until draws_per_frame=={LEGAL_SCREEN} for 1s timeout 30s",
-              "  0 B 150", "end",
-              "# step legal-terms-screen", f"repeat every 14s until draws_per_frame=={VIEWER_SCREEN} for 1500ms timeout 240s"]
+              "# step legal-terms-screen", f"repeat every 14s until {TERMS_AVG} for 3s timeout 300s"]
     lines += ["  " + line for line in _lines(_menu_cycle())]
     lines += ["end", "capture"]
-    # Terms screen: one round per 16 s until Confirm has taken (the loading screen after it, TERMS_PASSED, held 3 s).
-    # Not "until draws/frame leaves VIEWER_SCREEN": the terms screen's draws/frame jump between ~17 and ~86 while
-    # its cursor and document panel animate, and a `repeat` sends no press while its condition holds even for
-    # one frame, so that gate dropped the round's checkbox A / Down / Confirm presses (#663).
-    lines += ["# step terms-confirm", f"repeat every 16s until {TERMS_PASSED} for 3s timeout 200s"]
+    # Terms screen: one round per 16 s until Confirm has taken (the loading screen after it, TERMS_PASSED, held 2 s).
+    # The terms screen's single-present draws/frame jump between ~17 and ~86 while its cursor and document panel
+    # animate, and a `repeat` sends no press while its condition holds even for one frame, so the gate is the
+    # steady black screen after it, not "left the terms screen" (#663).
+    lines += ["# step terms-confirm", f"repeat every 16s until {TERMS_PASSED} for 2s timeout 200s"]
     lines += ["  " + line for line in _lines(_terms_round())]
     lines += ["end"]
-    lines += ["# step loading-skip", "repeat every 15s until draws_per_frame!=34 for 3s timeout 120s",
+    lines += ["# step loading-skip", f"repeat every 15s until {SCENE_AVG} for 2s timeout 240s",
               "  0 A 600", "  2500 Menu 150", "  4500 A 100", "end",
               "# step movement-rounds*", "repeat every 12s until presents>=999999999 timeout 800s",
               "  0 A 100", "  1500 Up 1500", "  3500 RRight 1200", "  5500 LT 1000", "  7000 Up+RT 1000", "end"]
@@ -751,8 +761,8 @@ def menu_to_ingame_setup_script_text(duration_ms: int) -> str:
 
 
 # After "Confirm >" on the terms screen: a black loading screen (2-3 draws/frame). The terms screen itself never
-# drops this low (measured natively: 17 or more draws/frame through its rounds).
-TERMS_PASSED = "draws_per_frame<=4"
+# comes near this low (measured natively: a mean of 33 or more draws/frame through its rounds).
+TERMS_PASSED = "draws_avg<=4"
 
 
 def _terms_round() -> list[tuple[int, str, int]]:
@@ -1111,11 +1121,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="with --play: key/mouse rebinding file (default: %%LOCALAPPDATA%%/playgta6/keymap.ini "
                         "or <data root>/keymap.ini, written with the defaults on first run)")
     p.add_argument("--fresh-setup", action="store_true",
-                   help="with --play: a new empty save directory, so the setup screens appear again")
+                   help="a new empty save directory, so the setup screens appear again (without --play: <run>/saves)")
     p.add_argument("--bcpack-tables", type=Path, metavar="FILE",
                    help="BCPack table file you supply (default: $PLAYGTA6_BCPACK_TABLES; without it BCPack textures "
                         "fail E_NOTIMPL). Never shipped or generated by the repo: docs/BCPACK.md")
-    p.add_argument("--save-dir", type=Path, help="with --play: save directory (default: persistent, see docs)")
+    p.add_argument("--save-dir", type=Path, help="save directory (default: persistent, see docs; the "
+                   "menu-to-ingame-setup preset without --play: a new empty <run>/saves)")
     p.add_argument("--save-template", type=Path, metavar="DIR",
                    help=f"copy this template save directory (tools/make_save_template.py; default ${SAVE_TEMPLATE_ENV}) into a "
                         "fresh <run>/saves and boot with it as --save-dir; required by --preset world-direct")
@@ -1324,6 +1335,15 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
             extra = ["--save-dir", str(save)] + list(extra)
             print(f"[play] save dir: {save}" + (" (fresh: setup screens appear)" if args.fresh_setup else ""),
                   file=sys.stderr)
+    elif "--save-dir" not in extra and (args.save_dir or args.fresh_setup or preset["input"] == "menu-to-ingame-setup"):
+        # Without --play the harness would use the persistent save, whose setup is long done: the Legal / Terms
+        # screens the setup script waits for never appear. The setup preset (and --fresh-setup) get a new empty
+        # save dir of their own, --save-dir names another one.
+        save = args.save_dir or run_dir / "saves"
+        if not args.dry_run:
+            save.mkdir(parents=True, exist_ok=True)
+        extra = ["--save-dir", str(save)] + list(extra)
+        print(f"[run] save dir: {save}" + ("" if args.save_dir else " (fresh: setup screens appear)"), file=sys.stderr)
     max_ms = args.max_ms if args.max_ms is not None else preset["max_ms"]
     watchdog_ms = resolve_watchdog_ms(preset, args.max_ms, args.watchdog_ms)
 

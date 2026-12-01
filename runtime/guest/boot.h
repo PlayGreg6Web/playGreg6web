@@ -699,6 +699,7 @@ struct PresentStatus {
     uint64_t presents = 0;
     uint64_t draws_per_frame = 0;
     uint64_t wall_ms = 0;
+    uint64_t draws_avg = 0;  // mean draws per present over the last 1000 ms (rounded)
 };
 PresentStatus present_status();
 

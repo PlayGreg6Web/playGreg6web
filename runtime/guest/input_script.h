@@ -41,7 +41,8 @@
 //         Starts a deferred GPU capture here (playgta6_boot --gpu-capture-start-at-script).
 //
 // <cond> is one token `<metric><op><values>`: metric `draws_per_frame` (draws of the newest
-// present) or `presents` (presents so far); op ==, !=, >=, <=, >, <; `==` and `!=` take
+// present), `draws_avg` (mean draws per present over the last second, rounded: the steady
+// reading of a screen whose single-present count flickers) or `presents` (presents so far); op ==, !=, >=, <=, >, <; `==` and `!=` take
 // alternatives separated by `|` (draws_per_frame==33|50: either). <dur> is `500ms`, `2s`, `1.5s`
 // or plain milliseconds. Without wait/repeat steps the script plays exactly as before.
 //
@@ -64,7 +65,7 @@ namespace playgta6::guest {
 enum class InputStepKind : uint8_t { Press, Wait, RepeatBegin, RepeatEnd, Capture, State };
 
 struct InputCondition {
-    enum class Metric : uint8_t { DrawsPerFrame, Presents };
+    enum class Metric : uint8_t { DrawsPerFrame, Presents, DrawsAvg };
     enum class Op : uint8_t { Eq, Ne, Ge, Le, Gt, Lt };
     Metric metric = Metric::DrawsPerFrame;
     Op op = Op::Eq;
@@ -75,6 +76,7 @@ struct InputCondition {
 struct InputStatus {
     uint64_t presents = 0;
     uint64_t draws_per_frame = 0;
+    uint64_t draws_avg = 0;  // mean draws per present over the last second (rounded)
 };
 using InputStatusProbe = std::function<InputStatus()>;
 
