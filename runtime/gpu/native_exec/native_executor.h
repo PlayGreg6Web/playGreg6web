@@ -104,6 +104,14 @@ struct ExecutorOptions {
     // keeps consuming packets (the prewarm batches create hundreds ahead of use). The pipeline is
     // awaited, never skipped, when a pass first uses it, so output is identical to sync creation.
     bool async_pipelines = false;
+    // Pipeline descriptor replay (pipeline_replay_model.h): the async pipelines the title creates are recorded
+    // into a file keyed by the shader pack's identity, and the next boot with the same pack recreates them on
+    // `pipeline_replay_threads` background threads as soon as the pack is loaded (0 = record only). "" = the
+    // default file <blob_cache_root>/<blob_cache_title>/pipeline-replay-<pack id>.pg6r (off without a blob
+    // cache), "off" = disabled, else that file. `pipeline_replay_only`: replay without recording (prewarm-only).
+    std::string pipeline_replay;
+    uint32_t pipeline_replay_threads = 6;
+    bool pipeline_replay_only = false;
     // Per-frame wait budget for a still-compiling async pipeline (pipe_budget_model.h): past it the draw
     // is skipped (drop table reason pipeline_pending) and the pipeline is used once ready. ns;
     // UINT64_MAX = wait forever (the old behaviour), 0 = never wait. Fullscreen = vertex-buffer-less
@@ -731,6 +739,9 @@ public:
     // orchestrator derive the same URL); a bad sidecar is counted (reflection_load_errors), it does
     // not fail the pack.
     bool load_wgsl_pack(const std::string& path, std::string* error);
+    // Blocks until the pipeline replay builders (started by load_wgsl_pack) are done; their counters are in
+    // stats_json()'s "pipeline_replay" block.
+    void wait_pipeline_replay();
 
     // Loads a reflection document: a `playgta6-stage-reflection` sidecar (`*.reflect.json`, versions
     // 1..3) or an S6 `layout-manifest.json`, like `processor.loadReflectionManifest`. Later documents

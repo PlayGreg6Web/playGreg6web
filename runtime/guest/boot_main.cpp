@@ -318,6 +318,8 @@ struct Options {
     std::string live_digest;        // --live-digest <file>: per-frame replay digests from the live executor
     std::string dawn_cache;         // --dawn-cache: Dawn blob cache root ("off" disables; default %LOCALAPPDATA%/playgta6/dawn-cache)
     uint64_t dawn_cache_max_mb = 2048;  // --dawn-cache-max-mb: LRU cap of the title's cache directory (0 = unbounded)
+    std::string pipeline_replay;    // --pipeline-replay <file|off>: pipeline descriptor replay file (default beside the Dawn cache)
+    int64_t pipeline_replay_threads = -1;  // --pipeline-replay-threads N: background replay builders (0 = record only)
     uint64_t pipeline_wait_ns = playgta6::gpu::native_exec::kDefaultPipeWaitFrameNs;  // --pipeline-wait-ms
     uint64_t pipeline_wait_fullscreen_ns = playgta6::gpu::native_exec::kDefaultPipeWaitFullscreenNs;
     bool no_async_pipelines = false;    // --no-async-pipelines: live executor creates pipelines synchronously
@@ -408,6 +410,7 @@ void usage() {
                  "                     [--dump-pipelines <dir outside the repo, or under work/>]\n"
                  "                     [--pipeline-warm-list <file|off>] [--watch-pipeline <hash|dxil-id>[,...]]...\n"
                  "                     [--dawn-cache <dir|off>] [--dawn-cache-max-mb N] [--no-async-pipelines]\n"
+                 "                     [--pipeline-replay <file|off>] [--pipeline-replay-threads N]\n"
                  "                     [--pipeline-wait-ms N|inf] [--pipeline-wait-fullscreen-ms N|inf] [--submit-budget-ms N] [--submit-worst-budget-ms N]\n"
                  "                     [--gpu-stall-ms N] [--gpu-stall-action stop|recover|report]\n"
                  "                     [--shader-pack <file.wgsl.pack>] [--input-script <file>] [--host-input]\n"
@@ -488,6 +491,7 @@ bool parse(int argc, char** argv, Options& o) {
         {"--shader-pack", &Options::shader_pack},
         {"--pipeline-warm-list", &Options::pipeline_warm_list},
         {"--dawn-cache", &Options::dawn_cache},
+        {"--pipeline-replay", &Options::pipeline_replay},
         {"--live-digest", &Options::live_digest},
         {"--gpu-time-log", &Options::gpu_time_log},
         {"--window-script", &Options::window_script},
@@ -685,6 +689,8 @@ bool parse(int argc, char** argv, Options& o) {
             if (!playgta6::gpu::native_exec::parse_pipe_wait_ms(argv[++i], &o.pipeline_wait_ns)) return false;
         } else if (a == "--pipeline-wait-fullscreen-ms" && i + 1 < argc) {
             if (!playgta6::gpu::native_exec::parse_pipe_wait_ms(argv[++i], &o.pipeline_wait_fullscreen_ns)) return false;
+        } else if (a == "--pipeline-replay-threads" && i + 1 < argc) {
+            o.pipeline_replay_threads = std::strtoll(argv[++i], nullptr, 10);
         } else if (a == "--dawn-cache-max-mb" && i + 1 < argc) {
             o.dawn_cache_max_mb = std::strtoull(argv[++i], nullptr, 10);
         } else if (a == "--present-mode" && i + 1 < argc) {
@@ -1832,6 +1838,8 @@ bool start_live_window() {
         options.blob_cache_max_bytes = g_options.dawn_cache_max_mb << 20;
     }
     options.async_pipelines = !g_options.no_async_pipelines;
+    options.pipeline_replay = g_options.pipeline_replay;
+    if (g_options.pipeline_replay_threads >= 0) options.pipeline_replay_threads = static_cast<uint32_t>(g_options.pipeline_replay_threads);
     options.pipeline_wait_frame_ns = g_options.pipeline_wait_ns;
     options.pipeline_wait_fullscreen_ns = g_options.pipeline_wait_fullscreen_ns;
     options.gpu_validation = g_options.gpu_validation;

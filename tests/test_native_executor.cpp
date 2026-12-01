@@ -3405,6 +3405,131 @@ void test_shader_workers(const char* wait_ms) {
     std::filesystem::remove(path, ec);
 }
 
+// Pipeline descriptor replay (pipeline_replay_model.h): a first live executor records the pipelines the
+// stream creates (a pack compute shader with an explicit layout, an inline render pair on layout auto)
+// into the replay file; a second one with the same pack rebuilds them on its replay threads at load,
+// and the same stream then creates exactly those descriptors (hits: the encoded descriptors are equal)
+// after the replay finished them (ready_hits). The replayed dispatch still computes the right values.
+uint64_t replay_field(NativeExecutor& ex, const char* key) {
+    const std::string j = ex.stats_json();
+    const size_t at = j.find("\"pipeline_replay\": ");
+    if (at == std::string::npos) return UINT64_MAX;
+    const size_t k = j.find(std::string("\"") + key + "\": ", at);
+    if (k == std::string::npos) return UINT64_MAX;
+    return std::strtoull(j.c_str() + k + std::strlen(key) + 4, nullptr, 10);
+}
+
+void test_pipeline_replay() {
+    namespace fs = std::filesystem;
+    const std::string pack = "test_native_executor_replay.wgsl.pack";
+    const std::string file = "test_native_executor_replay.pg6r";
+    std::error_code ec;
+    fs::remove(file, ec);
+    CHECK(write_one_shader_pack(pack, 0x00c0ffee5eedf00dull, 3, big_compute_wgsl(20)));
+    auto stream = [](NativeExecutor& ex) {
+        gpu::CommandEncoder setup;
+        setup.create_buffer(9810, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+        setup.create_shader_module(9811, GpuShaderStage::Compute, "0x00c0ffee5eedf00d");
+        create_layouts(setup, 9812, 9813, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+        GpuCreateComputePipeline2Payload cp;
+        std::memset(&cp, 0, sizeof cp);
+        cp.id = 9814;
+        cp.cs_module_id = 9811;
+        cp.pipeline_layout_id = 9813;
+        emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+        create_bind_group(setup, 9815, 9812, {bg_entry(0, GpuBindResourceType::Buffer, 9810)});
+        setup.create_shader_module(9816, GpuShaderStage::Vertex,
+                                   "@vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {"
+                                   " var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));"
+                                   " return vec4f(p[i], 0.0, 1.0); }\n");
+        setup.create_shader_module(9817, GpuShaderStage::Fragment,
+                                   "@fragment fn fs_main() -> @location(0) vec4f { return vec4f(0.25, 0.5, 1.0, 1.0); }\n");
+        const GpuCreateRenderPipeline2Payload rp = pipeline_to_bgra(9818, 9816, 9817, 0);
+        emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(rp));
+        run(ex, setup);
+        const uint32_t want[4] = {2, 5, 8, 11};
+        bool ok = false;
+        for (int frame = 0; frame < 2000 && !(ok && replay_field(ex, "recorded") >= 2); ++frame) {
+            gpu::CommandEncoder f;
+            f.begin_frame();
+            f.set_compute_pipeline(9814);
+            set_bind_group2(f, 0, 9815);
+            f.dispatch_compute(1, 1, 1);
+            f.present();
+            run(ex, f);
+            ex.wait_idle();
+            ex.poll();
+            std::vector<uint8_t> out;
+            std::string err;
+            ok = ex.read_buffer(9810, 0, 16, &out, &err) && out.size() == 16 && std::memcmp(out.data(), want, 16) == 0;
+            if (!ok) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return ok;
+    };
+    auto make = [&](uint32_t threads) {
+        ExecutorOptions opts;
+        opts.width = kW;
+        opts.height = kH;
+        opts.async_pipelines = true;
+        opts.pipeline_replay = file;
+        opts.pipeline_replay_threads = threads;
+        NativeExecutor::CreateStatus status;
+        std::string error;
+        auto ex = NativeExecutor::create(opts, &status, &error);
+        if (!ex) CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+        return ex;
+    };
+    uint64_t errors_first = 0;
+    {
+        auto ex = make(0);
+        if (!ex) return;
+        std::string err;
+        CHECK(ex->load_wgsl_pack(pack, &err));
+        CHECK(replay_field(*ex, "loaded") == 0);
+        CHECK(stream(*ex));
+        CHECK(replay_field(*ex, "recorded") == 2);
+        CHECK(replay_field(*ex, "unrecordable") == 0);
+        CHECK(replay_field(*ex, "hits") == 0);
+        errors_first = ex->stats().device_errors;
+    }  // saved on teardown
+    CHECK(fs::exists(file, ec));
+    {
+        auto ex = make(2);
+        if (!ex) return;
+        std::string err;
+        CHECK(ex->load_wgsl_pack(pack, &err));
+        ex->wait_pipeline_replay();
+        CHECK(replay_field(*ex, "loaded") == 2);
+        CHECK(replay_field(*ex, "built") == 2);
+        CHECK(replay_field(*ex, "failed") == 0);
+        CHECK(stream(*ex));
+        CHECK(replay_field(*ex, "recorded") == 2);
+        CHECK(replay_field(*ex, "hits") == 2);        // the stream created exactly the replayed descriptors
+        CHECK(replay_field(*ex, "ready_hits") == 2);  // ... after the replay had built them
+        CHECK(ex->stats().device_errors == errors_first);
+        std::printf("pipeline replay: loaded %llu, built %llu, hits %llu, ready %llu\n",
+                    static_cast<unsigned long long>(replay_field(*ex, "loaded")),
+                    static_cast<unsigned long long>(replay_field(*ex, "built")),
+                    static_cast<unsigned long long>(replay_field(*ex, "hits")),
+                    static_cast<unsigned long long>(replay_field(*ex, "ready_hits")));
+    }
+    {
+        // Another pack (other identity): the file is ignored, nothing is replayed.
+        const std::string other = "test_native_executor_replay2.wgsl.pack";
+        CHECK(write_one_shader_pack(other, 0x00c0ffee5eedf00eull, 3, big_compute_wgsl(20)));
+        auto ex = make(2);
+        if (!ex) return;
+        std::string err;
+        CHECK(ex->load_wgsl_pack(other, &err));
+        ex->wait_pipeline_replay();
+        CHECK(replay_field(*ex, "loaded") == 0);
+        CHECK(replay_field(*ex, "built") == 0);
+        fs::remove(other, ec);
+    }
+    fs::remove(pack, ec);
+    fs::remove(file, ec);
+}
+
 // A rgba16unorm texture (unfilterable-float to Dawn) read through a float layout entry with a linear
 // sampler: the executor binds its float twin, so the bilinear blend of the real texels is what shows.
 void test_norm16_filtered_read(NativeExecutor& ex) {
@@ -7200,6 +7325,7 @@ int main() {
     test_async_pipelines_and_blob_cache();
     test_shader_workers("0");
     test_shader_workers("10000");
+    test_pipeline_replay();
     test_worker_group_metadata();
     for (const char* scenario : {"unchanged", "unknown-mask", "missing", "same-hash", "in-place", "truncated", "failed-open"})
         test_shader_pack_identity(scenario);

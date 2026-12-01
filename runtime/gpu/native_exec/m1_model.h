@@ -94,6 +94,12 @@ public:
             if (offset < data_start || offset > size || offset + length > size) return fail("WGPK entry out of bounds");
             entries_[hash] = Entry{stage, offset, length};
         }
+        // Identity for caches keyed by pack contents (pipeline_replay_model.h): FNV-1a 64 of the entry
+        // table and the file size, so a rebuilt pack with other shaders or offsets is another pack.
+        uint64_t id = 1469598103934665603ull;
+        for (const uint8_t b : table) id = (id ^ b) * 1099511628211ull;
+        for (int i = 0; i < 8; ++i) id = (id ^ ((size >> (8 * i)) & 0xff)) * 1099511628211ull;
+        identity_ = id;
         path_ = path;
         file_ = f;
         return true;
@@ -109,6 +115,7 @@ public:
     bool loaded() const { return file_ != nullptr; }
     size_t size() const { return entries_.size(); }
     bool has(uint64_t hash) const { return entries_.count(hash) != 0; }
+    uint64_t identity() const { return identity_; }
 
     // Thread-safe (the shader workers read concurrently): one seek + read at a time.
     std::optional<std::string> get(uint64_t hash) {
@@ -127,6 +134,7 @@ public:
 
 private:
     std::string path_;
+    uint64_t identity_ = 0;
     FILE* file_ = nullptr;
     std::mutex read_mu_;
     std::unordered_map<uint64_t, Entry> entries_;

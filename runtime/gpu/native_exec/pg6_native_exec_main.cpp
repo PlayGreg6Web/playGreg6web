@@ -27,6 +27,10 @@
 // --adapter warp|gpu  warp: Dawn's software fallback adapter (D3D12 WARP; no GPU needed, for CI smoke tests); gpu (default)
 // --gpu-validation  strict mode: backend validation + an error scope per packet (stats "validation")
 // --report      write executor statistics (packets handled / not yet handled by opcode) as JSON
+// --prewarm-only --pack <pack> [--dawn-cache <dir>] [--title <name>] [--pipeline-replay <file>] [--replay-threads N]
+//               no trace: recreate the pipelines of the pack's pipeline replay file (pipeline_replay_model.h) on the
+//               title's Dawn blob cache (default %LOCALAPPDATA%/playgta6/dawn-cache, title "title"), then exit. Fills the
+//               blob cache for a new pack without running the game; prints the replay counters.
 //
 // Exit codes: 0 ok, 1 error, 77 no WebGPU adapter.
 #include <cstdio>
@@ -37,6 +41,7 @@
 #include <string>
 #include <vector>
 
+#include "gpu/native_exec/blob_cache.h"
 #include "gpu/native_exec/native_executor.h"
 #include "gpu/native_exec/target_dump_model.h"
 #include "gpu/native_exec/replay_frames.h"
@@ -90,6 +95,8 @@ int main(int argc, char** argv) {
     uint64_t max_frames = UINT64_MAX;
     std::set<uint64_t> digest_at, dump_at;
     std::string dump_dir = ".";
+    bool prewarm_only = false;
+    std::string dawn_cache;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
@@ -118,6 +125,16 @@ int main(int argc, char** argv) {
             opts.usage_snapshots = true;
         } else if (a == "--no-usage-snapshots") {
             opts.usage_snapshots = false;
+        } else if (a == "--prewarm-only") {
+            prewarm_only = true;
+        } else if (a == "--dawn-cache" && (v = next())) {
+            dawn_cache = v;
+        } else if (a == "--title" && (v = next())) {
+            opts.blob_cache_title = v;
+        } else if (a == "--pipeline-replay" && (v = next())) {
+            opts.pipeline_replay = v;
+        } else if (a == "--replay-threads" && (v = next())) {
+            opts.pipeline_replay_threads = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
         } else if (a == "--trace" && (v = next())) {
             trace = v;
         } else if (a == "--pack" && (v = next())) {
@@ -153,6 +170,28 @@ int main(int argc, char** argv) {
         } else {
             return usage();
         }
+    }
+    if (prewarm_only) {
+        if (pack.empty()) return usage();
+        opts.blob_cache_root = dawn_cache.empty() ? BlobCache::default_root() : dawn_cache;
+        opts.async_pipelines = true;
+        opts.pipeline_replay_only = true;
+        NativeExecutor::CreateStatus status;
+        std::string error;
+        auto exec = NativeExecutor::create(opts, &status, &error);
+        if (!exec) {
+            std::fprintf(stderr, "pg6_native_exec: %s\n", error.c_str());
+            return status == NativeExecutor::CreateStatus::NoAdapter ? 77 : 1;
+        }
+        if (!exec->load_wgsl_pack(pack, &error)) {
+            std::fprintf(stderr, "pg6_native_exec: %s\n", error.c_str());
+            return 1;
+        }
+        exec->wait_pipeline_replay();
+        const std::string st = exec->stats_json();
+        const size_t at = st.find("\"pipeline_replay\": ");
+        std::printf("%s\n", at == std::string::npos ? "{}" : st.substr(at, st.find('}', at) - at + 1).c_str());
+        return 0;
     }
     if (trace.empty()) return usage();
     if (opts.window && (!digest_at.empty() || !dump_at.empty())) {
