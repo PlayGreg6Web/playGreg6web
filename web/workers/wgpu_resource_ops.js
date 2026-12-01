@@ -149,6 +149,8 @@
   const DEFAULT_MAX_DEFERRED_GPU_DESTROY_BYTES = 256 * 1024 * 1024;
   const HIGH_LIVE_VRAM_PRESSURE_BYTES = 1024 * 1024 * 1024; // 1 GiB live VRAM -> tighter 64 MiB deferred-destroy cap
   const HIGH_PRESSURE_DEFERRED_GPU_DESTROY_BYTES = 64 * 1024 * 1024;
+  const STALL_VRAM_PRESSURE_BYTES = Math.floor(1.25 * 1024 * 1024 * 1024); // 1.25 GiB live+deferred VRAM -> stall-time fence reclaim
+  const STALL_TEXTURE_CHURN_INTERVAL = 64; // Proactively fence-drain deferred destroys every N texture create/destroy ops even without Present
   const DEFAULT_OVERSIZED_RT_RECLAIM_IDLE_FRAMES = 2;
   const DEFAULT_OVERSIZED_RT_RECLAIM_INTERVAL_FRAMES = 2;
   const DEFAULT_MAX_WGSL_COMPILE_BYTES = 256 * 1024;
@@ -2281,6 +2283,346 @@
       return count;
     }
 
+    _hasUnsealedRegistryRetirements(registry) {
+      if (!registry || typeof registry !== 'object') {
+        return false;
+      }
+      const pending = registry._pendingRetire;
+      if (Array.isArray(pending)) {
+        for (let i = 0; i < pending.length; i += 1) {
+          const entry = pending[i];
+          if (entry && !entry.destroyed && !entry.hasFence) {
+            return true;
+          }
+        }
+        return false;
+      }
+      return typeof registry._pendingRetireBytes === 'number' && registry._pendingRetireBytes > 0;
+    }
+
+    /**
+     * Lossless stall-time VRAM reclamation (#1077 / #2419 / #663):
+     * During long world-loading stretches with high texture churn and no `Present` calls,
+     * proactively flush pending GPU uploads, fence-seal unsealed registry retirements via
+     * `onSubmittedWorkDone` so `collectFenceDone()` runs automatically when GPU work finishes,
+     * drain deferred destroys, reclaim idle pooled render targets, and under >= 1.25 GiB
+     * pressure trim replay shadows. Never drops mip levels, downscales, or destroys live textures.
+     *
+     * @param {object} processor
+     * @param {{ force?: boolean, pressureBytes?: number }} [options]
+     */
+    reclaimStallTimeVram(processor, options = null) {
+      if (!processor || processor._destroyed) {
+        return {
+          triggered: false,
+          underPressure: false,
+          directDrained: 0,
+          registrySealed: false,
+          registryDestroyed: 0,
+          rtReclaimedBytes: 0,
+          shadowReclaimedBytes: 0,
+        };
+      }
+
+      const opts = options && typeof options === 'object' ? options : null;
+      const liveTexBytes =
+        typeof processor._liveTextureBytes === 'number' && processor._liveTextureBytes > 0
+          ? processor._liveTextureBytes
+          : 0;
+      const pendingDirectBytes =
+        typeof processor._pendingDeferredDestroyBytes === 'number' &&
+        processor._pendingDeferredDestroyBytes > 0
+          ? processor._pendingDeferredDestroyBytes
+          : 0;
+      const pendingRegistryBytes =
+        processor.resourceRegistry &&
+        typeof processor.resourceRegistry._pendingRetireBytes === 'number' &&
+        processor.resourceRegistry._pendingRetireBytes > 0
+          ? processor.resourceRegistry._pendingRetireBytes
+          : 0;
+      const pendingTableBytes =
+        processor.resourceTable &&
+        typeof processor.resourceTable._pendingDeferredDestroyBytes === 'number' &&
+        processor.resourceTable._pendingDeferredDestroyBytes > 0
+          ? processor.resourceTable._pendingDeferredDestroyBytes
+          : 0;
+      const deferredDestroyBytes = pendingDirectBytes + pendingRegistryBytes + pendingTableBytes;
+      const pressureThreshold =
+        opts && typeof opts.pressureBytes === 'number' && opts.pressureBytes > 0
+          ? opts.pressureBytes
+          : typeof processor._stallVramPressureBytes === 'number' &&
+              processor._stallVramPressureBytes > 0
+            ? processor._stallVramPressureBytes
+            : STALL_VRAM_PRESSURE_BYTES;
+      const underPressure = liveTexBytes + deferredDestroyBytes >= pressureThreshold;
+
+      let registryDestroyed = 0;
+      if (
+        processor.resourceRegistry &&
+        processor.resourceRegistry._hasFenceDonePending &&
+        typeof processor.resourceRegistry.collectFenceDone === 'function'
+      ) {
+        try {
+          const doneRes = processor.resourceRegistry.collectFenceDone();
+          registryDestroyed += toNonNegativeInt(doneRes && doneRes.destroyedCount, 0);
+        } catch (_) {
+          // Ignore fence-done sweep errors.
+        }
+      }
+
+      const inPass = Array.isArray(processor._passCommands) && processor._passCommands.length > 0;
+      if (inPass) {
+        return {
+          triggered: registryDestroyed > 0,
+          underPressure,
+          directDrained: 0,
+          registrySealed: false,
+          registryDestroyed,
+          rtReclaimedBytes: 0,
+          shadowReclaimedBytes: 0,
+        };
+      }
+
+      if (processor._pendingEncoder !== null && !processor._hasPendingUploadCommands) {
+        processor._pendingEncoder = null;
+      } else if (
+        processor._pendingEncoder !== null &&
+        processor._hasPendingUploadCommands &&
+        typeof processor._flushPendingUploads === 'function'
+      ) {
+        processor._flushPendingUploads(false);
+      }
+
+      const hasDirectPending =
+        Array.isArray(processor._deferredGpuDestroys) && processor._deferredGpuDestroys.length > 0;
+      const hasRegistryUnsealed = Boolean(
+        processor.resourceRegistry &&
+          typeof processor.resourceRegistry.endFrame === 'function' &&
+          this._hasUnsealedRegistryRetirements(processor.resourceRegistry)
+      );
+      const hasTablePending = Boolean(
+        processor.resourceTable &&
+          !processor.resourceTable._destroyed &&
+          typeof processor.resourceTable.endFrame === 'function' &&
+          (pendingTableBytes > 0 ||
+            (Array.isArray(processor.resourceTable._deferredDestroys) &&
+              processor.resourceTable._deferredDestroys.length > 0))
+      );
+
+      let fence = null;
+      if (
+        (hasDirectPending || hasRegistryUnsealed || hasTablePending || Boolean(opts && opts.force)) &&
+        typeof processor._getWorkDoneFence === 'function'
+      ) {
+        fence = processor._getWorkDoneFence();
+      }
+
+      let directDrained = 0;
+      if (hasDirectPending && typeof processor._drainDeferredGpuDestroys === 'function') {
+        directDrained = toNonNegativeInt(
+          processor._drainDeferredGpuDestroys(
+            fence,
+            fence === null ? this._drainDeferredOptsImmediate : this._drainDeferredOptsDeferred
+          ),
+          0
+        );
+      }
+
+      let registrySealed = false;
+      if (hasRegistryUnsealed) {
+        try {
+          processor.resourceRegistry.endFrame(fence);
+          registrySealed = true;
+          if (fence && typeof fence.then === 'function') {
+            const sweepFenceDone = () => {
+              if (
+                !processor._destroyed &&
+                processor.resourceRegistry &&
+                typeof processor.resourceRegistry.collectFenceDone === 'function'
+              ) {
+                try {
+                  processor.resourceRegistry.collectFenceDone();
+                } catch (_) {
+                  // Ignore fence-done sweep errors after teardown or device loss.
+                }
+              }
+            };
+            if (fence instanceof Promise) {
+              fence.then(sweepFenceDone, sweepFenceDone);
+            } else {
+              Promise.resolve(fence)
+                .then(() => Promise.resolve())
+                .then(sweepFenceDone, sweepFenceDone);
+            }
+          }
+        } catch (_) {
+          // Ignore registry fence-seal errors.
+        }
+      }
+
+      if (hasTablePending) {
+        try {
+          processor.resourceTable.endFrame(processor.device ? processor.device.queue : undefined);
+        } catch (_) {
+          // Ignore resourceTable fence-drain errors.
+        }
+      }
+
+      let rtReclaimedBytes = 0;
+      if (
+        processor.rtPool &&
+        !processor.rtPool.isDestroyed &&
+        typeof processor.rtPool.reclaimUnused === 'function'
+      ) {
+        try {
+          const idleFrames = underPressure
+            ? 0
+            : typeof processor._oversizedRtReclaimIdleFrames === 'number'
+              ? processor._oversizedRtReclaimIdleFrames
+              : DEFAULT_OVERSIZED_RT_RECLAIM_IDLE_FRAMES;
+          const rtRes = processor.rtPool.reclaimUnused(idleFrames);
+          rtReclaimedBytes = toNonNegativeInt(
+            rtRes &&
+              (rtRes.reclaimedBytes !== undefined ? rtRes.reclaimedBytes : rtRes.evictedBytes),
+            0
+          );
+          if (rtReclaimedBytes > 0) {
+            processor._reclaimedOversizedBytes =
+              (typeof processor._reclaimedOversizedBytes === 'number'
+                ? processor._reclaimedOversizedBytes
+                : 0) + rtReclaimedBytes;
+          }
+        } catch (_) {
+          // Ignore RT pool reclaim errors.
+        }
+      }
+
+      let shadowReclaimedBytes = 0;
+      if (underPressure) {
+        if (this._fallbackWriteScratch) {
+          this._fallbackWriteScratch = null;
+        }
+        if (processor.replayShadows) {
+          try {
+            if (typeof processor.replayShadows.onMemoryPressure === 'function') {
+              const sRes = processor.replayShadows.onMemoryPressure('high');
+              shadowReclaimedBytes = toNonNegativeInt(sRes && sRes.reclaimedBytes, 0);
+            } else if (
+              typeof processor.replayShadows.trimToBytes === 'function' &&
+              processor.replayShadows.totalBytes > 16 * 1024 * 1024
+            ) {
+              const sRes = processor.replayShadows.trimToBytes(16 * 1024 * 1024);
+              shadowReclaimedBytes = toNonNegativeInt(sRes && sRes.reclaimedBytes, 0);
+            }
+          } catch (_) {
+            // Ignore replay shadow trim errors.
+          }
+        }
+      }
+
+      processor._stallVramReclaimPasses =
+        (typeof processor._stallVramReclaimPasses === 'number'
+          ? processor._stallVramReclaimPasses
+          : 0) + 1;
+      if (underPressure && (directDrained > 0 || registrySealed || hasTablePending)) {
+        processor._deferredHighWaterFlushes =
+          (typeof processor._deferredHighWaterFlushes === 'number'
+            ? processor._deferredHighWaterFlushes
+            : 0) + 1;
+      }
+
+      return {
+        triggered: true,
+        underPressure,
+        directDrained,
+        registrySealed,
+        registryDestroyed,
+        rtReclaimedBytes,
+        shadowReclaimedBytes,
+      };
+    }
+
+    /**
+     * Zero-alloc hot-path check invoked on texture create/destroy during loading stalls.
+     */
+    maybeReclaimStallTimeVram(processor) {
+      if (!processor || processor._destroyed) {
+        return null;
+      }
+      const nextOps =
+        (typeof processor._stallTextureChurnOps === 'number'
+          ? processor._stallTextureChurnOps
+          : 0) + 1;
+      processor._stallTextureChurnOps = nextOps;
+
+      const liveTexBytes =
+        typeof processor._liveTextureBytes === 'number' && processor._liveTextureBytes > 0
+          ? processor._liveTextureBytes
+          : 0;
+      const pendingDirectBytes =
+        typeof processor._pendingDeferredDestroyBytes === 'number' &&
+        processor._pendingDeferredDestroyBytes > 0
+          ? processor._pendingDeferredDestroyBytes
+          : 0;
+      const pendingRegistryBytes =
+        processor.resourceRegistry &&
+        typeof processor.resourceRegistry._pendingRetireBytes === 'number' &&
+        processor.resourceRegistry._pendingRetireBytes > 0
+          ? processor.resourceRegistry._pendingRetireBytes
+          : 0;
+      const pendingTableBytes =
+        processor.resourceTable &&
+        typeof processor.resourceTable._pendingDeferredDestroyBytes === 'number' &&
+        processor.resourceTable._pendingDeferredDestroyBytes > 0
+          ? processor.resourceTable._pendingDeferredDestroyBytes
+          : 0;
+      const deferredDestroyBytes = pendingDirectBytes + pendingRegistryBytes + pendingTableBytes;
+
+      const pressureThreshold =
+        typeof processor._stallVramPressureBytes === 'number' &&
+        processor._stallVramPressureBytes > 0
+          ? processor._stallVramPressureBytes
+          : STALL_VRAM_PRESSURE_BYTES;
+      const churnInterval =
+        typeof processor._stallTextureChurnInterval === 'number' &&
+        processor._stallTextureChurnInterval > 0
+          ? processor._stallTextureChurnInterval
+          : STALL_TEXTURE_CHURN_INTERVAL;
+
+      const overPressure = liveTexBytes + deferredDestroyBytes >= pressureThreshold;
+      const hitInterval = nextOps >= churnInterval;
+      if (!overPressure && !hitInterval) {
+        return null;
+      }
+
+      const hasReclaimableDeferred =
+        deferredDestroyBytes > 0 ||
+        (Array.isArray(processor._deferredGpuDestroys) &&
+          processor._deferredGpuDestroys.length > 0) ||
+        Boolean(
+          processor.resourceRegistry &&
+            (processor.resourceRegistry._hasFenceDonePending ||
+              (Array.isArray(processor.resourceRegistry._pendingRetire) &&
+                processor.resourceRegistry._pendingRetire.length > 0))
+        );
+
+      if (overPressure && !hasReclaimableDeferred && !hitInterval) {
+        return null;
+      }
+
+      processor._stallTextureChurnOps = 0;
+
+      if (
+        !overPressure &&
+        !hasReclaimableDeferred &&
+        !(processor.rtPool && !processor.rtPool.isDestroyed)
+      ) {
+        return null;
+      }
+
+      return this.reclaimStallTimeVram(processor);
+    }
+
     flushAllDeferredGpuDestroysImmediate(processor, alreadyDestroyed = null) {
       const seen = alreadyDestroyed instanceof Set ? alreadyDestroyed : new Set();
       const pending = Array.isArray(processor._deferredGpuDestroys) ? processor._deferredGpuDestroys : [];
@@ -2623,6 +2965,9 @@
         this._pruneBindGroupMetaForResource(processor, `texv:${id}`, existingView);
       }
       processor.textureViews.delete(id);
+      if (destroyedAny) {
+        this.maybeReclaimStallTimeVram(processor);
+      }
       return destroyedAny;
     }
 
@@ -4711,6 +5056,7 @@
           });
         }
       }
+      this.maybeReclaimStallTimeVram(processor);
     }
 
     recordTextureByteAccounting(processor, id, texture, meta) {
@@ -4940,6 +5286,7 @@
           usage,
         });
       }
+      this.maybeReclaimStallTimeVram(processor);
     }
 
     handleCreateTexture(processor, view, payloadOffset) {
@@ -6689,6 +7036,7 @@
         pendingDeferredDestroys,
         pendingDeferredDestroyBytes,
         deferredHighWaterFlushes: processor._deferredHighWaterFlushes,
+        stallVramReclaimPasses: toNonNegativeInt(processor._stallVramReclaimPasses, 0),
         totalLiveGpuBytes,
       };
     }
@@ -6721,6 +7069,8 @@
     MAX_CACHED_BIND_GROUPS,
     DEFAULT_MAX_DEFERRED_GPU_DESTROYS,
     DEFAULT_MAX_DEFERRED_GPU_DESTROY_BYTES,
+    STALL_VRAM_PRESSURE_BYTES,
+    STALL_TEXTURE_CHURN_INTERVAL,
     DEFAULT_OVERSIZED_RT_RECLAIM_IDLE_FRAMES,
     DEFAULT_OVERSIZED_RT_RECLAIM_INTERVAL_FRAMES,
     DEFAULT_MAX_WGSL_COMPILE_BYTES,

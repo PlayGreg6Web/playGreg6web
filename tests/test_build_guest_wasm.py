@@ -4406,6 +4406,7 @@ var PThread = {
                 "post_load_dylibs_cleanup": True,
                 "pthread_cmd_load_throttle": True,
                 "pthread_cmd_loaded_dispatch": True,
+                "pthread_idle_worker_reclaim": False,
             },
         )
         self.assertIn(bgw.SPLIT_PTHREAD_OPT_MARKER, patched)
@@ -4854,6 +4855,7 @@ console.log(JSON.stringify({ logs, errEventCaught, innerErrCaught, rejCaught }))
                     "post_load_dylibs_cleanup": True,
                     "pthread_cmd_load_throttle": True,
                     "pthread_cmd_loaded_dispatch": True,
+                    "pthread_idle_worker_reclaim": False,
                 },
             )
             patched_text = (dist_split / bgw.RUNTIME_JS).read_text(encoding="utf-8")
@@ -4905,6 +4907,205 @@ console.log(JSON.stringify({ logs, errEventCaught, innerErrCaught, rejCaught }))
             )
             self.assertTrue(rep_dry.ok, rep_dry.errors)
             self.assertIsNone(rep_dry.split_runtime_js_patches)
+
+    def test_optimize_split_runtime_js_reclaims_excess_idle_pthread_workers_emscripten_701(
+        self,
+    ) -> None:
+        """Emscripten 7.0.1 returnWorkerToPool keeps <=4 warm idle workers and terminates >4."""
+        em701_return_pool_js = r"""
+const CMD_LOAD = 'load';
+const CMD_LOADED = 'loaded';
+const clearedMailboxes = [];
+const freedPthreads = [];
+function __emscripten_thread_free_data(ptr) { freedPthreads.push(ptr); }
+var PThread = {
+  unusedWorkers: [],
+  runningWorkers: [],
+  pthreads: {},
+  clearMailboxAwait: pthread_ptr => {
+    clearedMailboxes.push(pthread_ptr);
+  },
+  returnWorkerToPool: worker => {
+    var pthread_ptr = worker.pthread_ptr;
+    delete PThread.pthreads[pthread_ptr];
+    // Note: worker is intentionally not terminated so the pool can
+    // dynamically grow.
+    PThread.unusedWorkers.push(worker);
+    // Not a running Worker anymore
+    worker.pthread_ptr = 0;
+    PThread.clearMailboxAwait(pthread_ptr);
+    __emscripten_thread_free_data(pthread_ptr);
+  },
+  loadWasmModuleToWorker: worker => new Promise(onFinishedLoading => {
+    worker.onmessage = e => {
+      var d = e.data;
+      switch (d.cmd) {
+        case CMD_LOADED:
+          onFinishedLoading(worker);
+          break;
+      }
+    };
+    worker.postMessage({ cmd: CMD_LOAD, wasmMemory: {} });
+  }),
+};
+"""
+        patched, status = bgw.optimize_split_runtime_js(em701_return_pool_js)
+        self.assertTrue(status["pthread_idle_worker_reclaim"])
+        self.assertTrue(status["pthread_cmd_load_throttle"])
+        self.assertTrue(status["pthread_cmd_loaded_dispatch"])
+        self._run_node_check(patched)
+
+        # Idempotent re-application.
+        patched_twice, status2 = bgw.optimize_split_runtime_js(patched)
+        self.assertEqual(patched_twice, patched)
+        self.assertTrue(status2["already_patched"])
+
+        # max_idle_pthread_workers=0 disables reclamation cleanly.
+        disabled, status_off = bgw.optimize_split_runtime_js(
+            em701_return_pool_js,
+            max_concurrent_pthread_loads=0,
+            max_idle_pthread_workers=0,
+        )
+        self.assertFalse(status_off["pthread_idle_worker_reclaim"])
+        self.assertEqual(disabled, em701_return_pool_js)
+
+        harness = patched + r"""
+(async () => {
+  function makeWorker(id) {
+    return {
+      id,
+      pthread_ptr: 1000 + id,
+      terminated: 0,
+      onmessage: () => 'active',
+      postMessage() {},
+      terminate() { this.terminated += 1; },
+    };
+  }
+
+  // 1) Exit 8 workers sequentially: first 4 stay warm in unusedWorkers, next 4 terminate.
+  const workers = [];
+  for (let i = 0; i < 8; i++) {
+    const w = makeWorker(i);
+    workers.push(w);
+    PThread.pthreads[w.pthread_ptr] = w;
+    PThread.runningWorkers.push(w);
+    PThread.returnWorkerToPool(w);
+  }
+
+  const warmIds = PThread.unusedWorkers.map((w) => w.id);
+  const terminatedById = workers.map((w) => w.terminated);
+  const runningRemaining = PThread.runningWorkers.map((w) => w.id);
+  const ptrsZeroed = workers.every((w) => w.pthread_ptr === 0);
+  const terminatedMsgCleared = workers.slice(4).every((w) => w.onmessage() === undefined);
+
+  // 2) Guard: never terminate a worker whose CMD_LOAD is still in flight.
+  const loadingWorker = makeWorker(100);
+  const loadPromise = PThread.loadWasmModuleToWorker(loadingWorker);
+  PThread.pthreads[loadingWorker.pthread_ptr] = loadingWorker;
+  PThread.returnWorkerToPool(loadingWorker);
+  const loadingTerminatedWhileInFlight = loadingWorker.terminated;
+  // Remove from unusedWorkers, complete CMD_LOADED, and re-return -> now terminates!
+  PThread.unusedWorkers.pop();
+  loadingWorker.onmessage({ data: { cmd: CMD_LOADED } });
+  await loadPromise;
+  loadingWorker.pthread_ptr = 2100;
+  PThread.pthreads[loadingWorker.pthread_ptr] = loadingWorker;
+  PThread.returnWorkerToPool(loadingWorker);
+  const loadingTerminatedAfterLoaded = loadingWorker.terminated;
+
+  // 3) Guard: never terminate a worker still referenced in PThread.pthreads under another slot.
+  const aliasedWorker = makeWorker(200);
+  PThread.pthreads[aliasedWorker.pthread_ptr] = aliasedWorker;
+  PThread.pthreads[99999] = aliasedWorker;
+  PThread.returnWorkerToPool(aliasedWorker);
+  const aliasedTerminated = aliasedWorker.terminated;
+  delete PThread.pthreads[99999];
+
+  console.log(JSON.stringify({
+    warmIds,
+    terminatedById,
+    runningRemaining,
+    ptrsZeroed,
+    terminatedMsgCleared,
+    reclaimedCount: PThread._reclaimedIdleWorkers,
+    clearedCount: clearedMailboxes.length,
+    freedCount: freedPthreads.length,
+    loadingTerminatedWhileInFlight,
+    loadingTerminatedAfterLoaded,
+    aliasedTerminated,
+  }));
+})();
+"""
+        res = self._run_node_script(harness)
+        self.assertEqual(res["warmIds"], [0, 1, 2, 3])
+        self.assertEqual(res["terminatedById"], [0, 0, 0, 0, 1, 1, 1, 1])
+        # Workers 4..7 were removed from PThread.runningWorkers on termination; 0..3 were kept warm.
+        self.assertEqual(res["runningRemaining"], [0, 1, 2, 3])
+        self.assertTrue(res["ptrsZeroed"])
+        self.assertTrue(res["terminatedMsgCleared"])
+        self.assertEqual(res["reclaimedCount"], 5)
+        self.assertEqual(res["clearedCount"], 11)
+        self.assertEqual(res["freedCount"], 11)
+        self.assertEqual(res["loadingTerminatedWhileInFlight"], 0)
+        self.assertEqual(res["loadingTerminatedAfterLoaded"], 1)
+        self.assertEqual(res["aliasedTerminated"], 0)
+
+    def test_optimize_split_runtime_js_reclaims_idle_workers_minified_and_method_variants(
+        self,
+    ) -> None:
+        """Idle worker reclamation handles minified comma expressions, method shorthand, and function expressions."""
+        variants = [
+            # Minified Emscripten 7.0.1 comma-expression body
+            (
+                "var freed=[];function __emscripten_thread_free_data(p){freed.push(p)}"
+                "var PThread={unusedWorkers:[],pthreads:{},clearMailboxAwait(p){},"
+                "returnWorkerToPool:e=>{var t=e.pthread_ptr;delete PThread.pthreads[t],"
+                "PThread.unusedWorkers.push(e),e.pthread_ptr=0,PThread.clearMailboxAwait(t),"
+                "__emscripten_thread_free_data(t)}};"
+            ),
+            # ES6 method shorthand
+            (
+                "var freed=[];function __emscripten_thread_free_data(p){freed.push(p)}"
+                "var PThread={unusedWorkers:[],pthreads:{},clearMailboxAwait(p){},"
+                "returnWorkerToPool(w){var t=w.pthread_ptr;delete PThread.pthreads[t];"
+                "PThread.unusedWorkers.push(w);w.pthread_ptr=0;__emscripten_thread_free_data(t);}};"
+            ),
+            # Function expression with custom cap
+            (
+                "var freed=[];function __emscripten_thread_free_data(p){freed.push(p)}"
+                "var PThread={unusedWorkers:[],pthreads:{},clearMailboxAwait(p){},"
+                "returnWorkerToPool:function(worker){var t=worker.pthread_ptr;"
+                "delete PThread.pthreads[t];PThread.unusedWorkers.push(worker);"
+                "worker.pthread_ptr=0;__emscripten_thread_free_data(t);}};"
+            ),
+        ]
+        for idx, snippet in enumerate(variants):
+            patched, status = bgw.optimize_split_runtime_js(
+                snippet,
+                max_concurrent_pthread_loads=0,
+                max_idle_pthread_workers=4,
+            )
+            self.assertTrue(status["pthread_idle_worker_reclaim"], f"variant {idx} failed to patch")
+            self._run_node_check(patched)
+            res = self._run_node_script(
+                patched
+                + r"""
+let terminated = 0;
+for (let i = 0; i < 6; i++) {
+  const w = { pthread_ptr: 500 + i, terminate() { terminated++; } };
+  PThread.pthreads[w.pthread_ptr] = w;
+  PThread.returnWorkerToPool(w);
+}
+console.log(JSON.stringify({
+  unusedLen: PThread.unusedWorkers.length,
+  terminated,
+  freedLen: freed.length,
+}));
+"""
+            )
+            self.assertEqual(res["unusedLen"], 4, f"variant {idx}: {res}")
+            self.assertEqual(res["terminated"], 2, f"variant {idx}: {res}")
+            self.assertEqual(res["freedLen"], 6, f"variant {idx}: {res}")
 
 
 class TestContiguousSplitBucketing(unittest.TestCase):
@@ -8338,6 +8539,7 @@ async function finishBoot() {
                 "post_load_dylibs_cleanup": True,
                 "pthread_cmd_load_throttle": False,
                 "pthread_cmd_loaded_dispatch": False,
+                "pthread_idle_worker_reclaim": False,
             },
         )
         self.assertIn(bgw.SPLIT_PTHREAD_OPT_MARKER, patched)

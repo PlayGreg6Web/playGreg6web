@@ -242,6 +242,7 @@ MAX_SIDE_MODULE_MIB_LIMIT = V8_MAX_WASM_MODULE_BYTES // (1024 * 1024)
 DEFAULT_SPLIT_NODE_MAX_OLD_SPACE_MB = 16384
 PROXY_TO_PTHREAD_FLAG = "-sPROXY_TO_PTHREAD=1"
 DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS = 2
+DEFAULT_MAX_IDLE_PTHREAD_WORKERS = 4
 SPLIT_PTHREAD_OPT_MARKER = "/* __playgta6_split_pthread_opt_v1__ */"
 
 # Shard-level indirect-call dispatch (R37: Pg6ShardDispatchTable).
@@ -1448,6 +1449,15 @@ def parse_max_concurrent_pthread_loads(raw: int) -> int:
         raise BuildGuestWasmError(
             f"invalid --max-concurrent-pthread-loads {raw!r}; "
             "expected an integer >= 0 (0 disables throttling)"
+        )
+    return raw
+
+
+def parse_max_idle_pthread_workers(raw: int) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise BuildGuestWasmError(
+            f"invalid --max-idle-pthread-workers {raw!r}; "
+            "expected an integer >= 0 (0 disables idle worker reclamation)"
         )
     return raw
 
@@ -3773,14 +3783,29 @@ _WORKER_ONERROR_THROW_RE = re.compile(
     r"\bthrow\s+(?P<thrown>[A-Za-z_$][\w$]*)(?:\s*;|\s*(?=\}))"
 )
 
+_RETURN_WORKER_TO_POOL_RE = re.compile(
+    r"\breturnWorkerToPool\s*"
+    r"(?:"
+    r":\s*(?:function\s*\(\s*(?P<p1>[A-Za-z_$][\w$]*)\s*\)"
+    r"|\(\s*(?P<p2>[A-Za-z_$][\w$]*)\s*\)\s*=>"
+    r"|(?P<p3>[A-Za-z_$][\w$]*)\s*=>)"
+    r"|\(\s*(?P<p4>[A-Za-z_$][\w$]*)\s*\)"
+    r")\s*\{"
+)
 
-def _find_balanced_call_end(js_text: str, open_paren_idx: int) -> int | None:
-    """Return index of the matching `)` for `js_text[open_paren_idx] == '('`."""
+
+def _find_balanced_delim_end(
+    js_text: str,
+    open_idx: int,
+    open_ch: str,
+    close_ch: str,
+) -> int | None:
+    """Return index of the matching `close_ch` for `js_text[open_idx] == open_ch`."""
     n = len(js_text)
-    if open_paren_idx < 0 or open_paren_idx >= n or js_text[open_paren_idx] != "(":
+    if open_idx < 0 or open_idx >= n or js_text[open_idx] != open_ch:
         return None
     depth = 0
-    idx = open_paren_idx
+    idx = open_idx
     quote: str | None = None
     while idx < n:
         ch = js_text[idx]
@@ -3810,14 +3835,24 @@ def _find_balanced_call_end(js_text: str, open_paren_idx: int) -> int | None:
             quote = ch
             idx += 1
             continue
-        if ch == "(":
+        if ch == open_ch:
             depth += 1
-        elif ch == ")":
+        elif ch == close_ch:
             depth -= 1
             if depth == 0:
                 return idx
         idx += 1
     return None
+
+
+def _find_balanced_call_end(js_text: str, open_paren_idx: int) -> int | None:
+    """Return index of the matching `)` for `js_text[open_paren_idx] == '('`."""
+    return _find_balanced_delim_end(js_text, open_paren_idx, "(", ")")
+
+
+def _find_balanced_brace_end(js_text: str, open_brace_idx: int) -> int | None:
+    """Return index of the matching `}` for `js_text[open_brace_idx] == '{'`."""
+    return _find_balanced_delim_end(js_text, open_brace_idx, "{", "}")
 
 
 def _patch_pthread_cmd_load_throttle(
@@ -3866,6 +3901,7 @@ def _patch_pthread_cmd_load_throttle(
         f" var _w = {worker_var};"
         f" var _loadArgs = [{args_text}];"
         f" var _maxLoads = {max_concurrent};"
+        " if (_w) _w.__pg6LoadInFlight = true;"
         " PThread._loadQueue ||= [];"
         " PThread._activeLoads ||= 0;"
         " PThread._dispatchCmdLoad ||= () => {"
@@ -3887,6 +3923,7 @@ def _patch_pthread_cmd_load_throttle(
         " var _onLoadErr = () => {"
         " if (_settled) return;"
         " _settled = true;"
+        " if (_w) _w.__pg6LoadInFlight = false;"
         " if (typeof _w.removeEventListener === 'function') {"
         " try { _w.removeEventListener('error', _onLoadErr); } catch (_e) {}"
         " try { _w.removeEventListener('message', _onLoadMsg); } catch (_e) {}"
@@ -3898,6 +3935,7 @@ def _patch_pthread_cmd_load_throttle(
         " var _d = _ev && _ev.data;"
         " if (_d && (_d.cmd === 'loaded' || _d.cmd === 'CMD_LOADED')) {"
         " _settled = true;"
+        " if (_w) _w.__pg6LoadInFlight = false;"
         " if (typeof _w.removeEventListener === 'function') {"
         " try { _w.removeEventListener('error', _onLoadErr); } catch (_e) {}"
         " try { _w.removeEventListener('message', _onLoadMsg); } catch (_e) {}"
@@ -3930,6 +3968,7 @@ def _patch_pthread_cmd_load_throttle(
     updated = js_text[:start_idx] + throttled_block + js_text[end_idx:]
 
     loaded_hook = (
+        f" if (typeof {worker_var} !== 'undefined' && {worker_var}) {worker_var}.__pg6LoadInFlight = false;"
         " if (typeof PThread !== 'undefined' && PThread) {"
         " if (PThread._activeLoads > 0) PThread._activeLoads--;"
         " if (typeof PThread._dispatchCmdLoad === 'function') PThread._dispatchCmdLoad();"
@@ -3945,12 +3984,83 @@ def _patch_pthread_cmd_load_throttle(
     return updated, True, True
 
 
+def _patch_pthread_idle_worker_reclaim(
+    js_text: str,
+    *,
+    max_idle_workers: int,
+) -> tuple[str, bool]:
+    """Patch Emscripten's `returnWorkerToPool(worker)` to cap `PThread.unusedWorkers`.
+
+    When a pthread exits and `PThread.unusedWorkers.length >= max_idle_workers`, removes
+    the worker from `PThread.runningWorkers` (if present) and calls `worker.terminate()`
+    instead of parking another full V8 Isolate + side-module instance indefinitely.
+    Guards cleanly so workers still present in `PThread.pthreads` or with an in-flight
+    `CMD_LOAD` (`__pg6LoadInFlight`) are never terminated. Works on both formatted and
+    minified Emscripten 7.0.1 output (including comma-expression bodies).
+    """
+    if max_idle_workers <= 0:
+        return js_text, False
+
+    for match in _RETURN_WORKER_TO_POOL_RE.finditer(js_text):
+        param_name = (
+            match.group("p1")
+            or match.group("p2")
+            or match.group("p3")
+            or match.group("p4")
+        )
+        if not param_name:
+            continue
+        open_brace = match.end() - 1
+        close_brace = _find_balanced_brace_end(js_text, open_brace)
+        if close_brace is None:
+            continue
+        body = js_text[open_brace + 1 : close_brace]
+        push_re = re.compile(
+            rf"\bPThread\s*\.\s*unusedWorkers\s*\.\s*push\s*\(\s*{re.escape(param_name)}\s*\)"
+        )
+        push_match = push_re.search(body)
+        if push_match is None:
+            continue
+
+        reclaim_expr = (
+            "((_w) => {"
+            f" var _maxIdle = {max_idle_workers};"
+            " var _loadBusy = Boolean(_w && _w.__pg6LoadInFlight);"
+            " var _stillRunning = false;"
+            " if (typeof PThread !== 'undefined' && PThread && PThread.pthreads) {"
+            " for (var _pk in PThread.pthreads) {"
+            " if (PThread.pthreads[_pk] === _w) { _stillRunning = true; break; }"
+            " }"
+            " }"
+            " if (!_stillRunning && !_loadBusy && _w && typeof _w.terminate === 'function'"
+            " && Array.isArray(PThread.unusedWorkers) && PThread.unusedWorkers.length >= _maxIdle) {"
+            " var _rw = PThread.runningWorkers;"
+            " if (Array.isArray(_rw)) {"
+            " var _ri = _rw.indexOf(_w);"
+            " if (_ri !== -1) _rw.splice(_ri, 1);"
+            " }"
+            " try { _w.onmessage = () => {}; } catch (_e) {}"
+            " _w.terminate();"
+            " PThread._reclaimedIdleWorkers = (PThread._reclaimedIdleWorkers || 0) + 1;"
+            " } else {"
+            " PThread.unusedWorkers.push(_w);"
+            " }"
+            f" }})({param_name})"
+        )
+        new_body = body[: push_match.start()] + reclaim_expr + body[push_match.end() :]
+        updated = js_text[: open_brace + 1] + new_body + js_text[close_brace:]
+        return updated, True
+
+    return js_text, False
+
+
 def optimize_split_runtime_js(
     js_text: str,
     *,
     max_concurrent_pthread_loads: int = DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS,
+    max_idle_pthread_workers: int = DEFAULT_MAX_IDLE_PTHREAD_WORKERS,
 ) -> tuple[str, dict[str, bool]]:
-    """Apply idempotent R33 V8-cage GC & throttled pthread `CMD_LOAD` patches to split `runtime.js`.
+    """Apply idempotent R33 V8-cage GC, throttled pthread `CMD_LOAD`, and idle worker reclaim patches to split `runtime.js`.
 
     Patch 1 (V8 4 GiB pointer-compression cage cleanup + T97 zero-alloc fixed-arity stubs):
       - Registers eager cross-shard stub binders inside `instantiateModule`'s `proxyHandler`
@@ -3971,8 +4081,14 @@ def optimize_split_runtime_js(
       - Wraps `worker.postMessage` until `_dispatchCmdLoad` posts `CMD_LOAD`, buffering any
         early `CMD_RUN` or other messages and flushing them strictly AFTER `CMD_LOAD`.
       - Decrements `PThread._activeLoads` and dispatches the next queued load on `CMD_LOADED`.
+
+    Patch 3 (Idle/exited `em-pthread` Web Worker reclamation, when `max_idle_pthread_workers > 0`):
+      - Caps `PThread.unusedWorkers` to `max_idle_pthread_workers` (default 4) inside
+        `returnWorkerToPool(worker)` by terminating excess exited workers instead of retaining
+        unbounded idle V8 Isolates + side-module instances.
     """
     max_loads = parse_max_concurrent_pthread_loads(max_concurrent_pthread_loads)
+    max_idle = parse_max_idle_pthread_workers(max_idle_pthread_workers)
     status: dict[str, bool] = {
         "already_patched": False,
         "stub_binders": False,
@@ -3980,6 +4096,7 @@ def optimize_split_runtime_js(
         "post_load_dylibs_cleanup": False,
         "pthread_cmd_load_throttle": False,
         "pthread_cmd_loaded_dispatch": False,
+        "pthread_idle_worker_reclaim": False,
     }
     if SPLIT_PTHREAD_OPT_MARKER in js_text:
         status["already_patched"] = True
@@ -4101,6 +4218,14 @@ def optimize_split_runtime_js(
         status["pthread_cmd_load_throttle"] = throttle_ok
         status["pthread_cmd_loaded_dispatch"] = dispatch_ok
 
+    # Patch 3: cap PThread.unusedWorkers in returnWorkerToPool (disabled when max_idle == 0).
+    if max_idle > 0:
+        updated, reclaim_ok = _patch_pthread_idle_worker_reclaim(
+            updated,
+            max_idle_workers=max_idle,
+        )
+        status["pthread_idle_worker_reclaim"] = reclaim_ok
+
     # Harden Emscripten `worker.onerror = (e) => { ... throw e; }` so Chrome surfaces an
     # informative Error message/location instead of opaque `Uncaught [object ErrorEvent]`.
     def _wrap_worker_onerror_throw(match: re.Match[str]) -> str:
@@ -4130,9 +4255,11 @@ def patch_split_runtime_js_file(
     runtime_js_path: Path,
     *,
     max_concurrent_pthread_loads: int = DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS,
+    max_idle_pthread_workers: int = DEFAULT_MAX_IDLE_PTHREAD_WORKERS,
 ) -> dict[str, bool]:
     """Read, optimize in-place, and return patch status for a split-module `runtime.js` file."""
     max_loads = parse_max_concurrent_pthread_loads(max_concurrent_pthread_loads)
+    max_idle = parse_max_idle_pthread_workers(max_idle_pthread_workers)
     if not runtime_js_path.is_file():
         return {
             "already_patched": False,
@@ -4141,11 +4268,13 @@ def patch_split_runtime_js_file(
             "post_load_dylibs_cleanup": False,
             "pthread_cmd_load_throttle": False,
             "pthread_cmd_loaded_dispatch": False,
+            "pthread_idle_worker_reclaim": False,
         }
     original = runtime_js_path.read_text(encoding="utf-8")
     patched, status = optimize_split_runtime_js(
         original,
         max_concurrent_pthread_loads=max_loads,
+        max_idle_pthread_workers=max_idle,
     )
     if patched != original:
         runtime_js_path.write_text(patched, encoding="utf-8")

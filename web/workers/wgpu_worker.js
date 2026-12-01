@@ -102,6 +102,8 @@ const wgpuBindGroupBudgetMod =
   resolveWgpuSiblingModule('PlayGta6WgpuBindGroupBudget', './wgpu_bind_group_budget.js') || {};
 const textureClearTrackerMod =
   resolveWgpuSiblingModule('PlayGta6TextureClearTracker', './texture_clear_tracker.js') || {};
+const compileConcurrencyGateMod =
+  resolveWgpuSiblingModule('PlayGta6CompileConcurrencyGate', './compile_concurrency_gate.js') || null;
 const WgpuDiagnosticsTracker = wgpuDiagnosticsSummaryMod.WgpuDiagnosticsTracker || null;
 const extractFullRenderStateStats = wgpuDiagnosticsSummaryMod.extractFullRenderStateStats || null;
 const {
@@ -1149,20 +1151,12 @@ function resolveGpuRingBuffer(injectedCtor) {
 }
 
 function resolveMaxConcurrentCompilesOption(options) {
+  if (compileConcurrencyGateMod && typeof compileConcurrencyGateMod.resolveWorkerCompileCap === 'function') {
+    return compileConcurrencyGateMod.resolveWorkerCompileCap(options, DEFAULT_MAX_CONCURRENT_PIPELINE_COMPILES);
+  }
   if (options && typeof options === 'object') {
-    if (
-      options.maxConcurrentCompiles === 0 ||
-      (Number.isInteger(options.maxConcurrentCompiles) && options.maxConcurrentCompiles >= 1)
-    ) {
-      return options.maxConcurrentCompiles;
-    }
-    if (
-      options.maxConcurrentPipelineCompiles === 0 ||
-      (Number.isInteger(options.maxConcurrentPipelineCompiles) &&
-        options.maxConcurrentPipelineCompiles >= 1)
-    ) {
-      return options.maxConcurrentPipelineCompiles;
-    }
+    const raw = options.maxConcurrentCompiles !== undefined ? options.maxConcurrentCompiles : options.maxConcurrentPipelineCompiles;
+    if (raw === 0 || (Number.isInteger(raw) && raw >= 1)) return raw;
   }
   return DEFAULT_MAX_CONCURRENT_PIPELINE_COMPILES;
 }
@@ -1972,6 +1966,10 @@ class WgpuCommandProcessor {
     this._deferredDestroyCount = 0;
     this._pendingDeferredDestroyBytes = 0;
     this._deferredHighWaterFlushes = 0;
+    this._stallTextureChurnOps = 0;
+    this._stallVramReclaimPasses = 0;
+    this._stallVramPressureBytes = resolvePositiveIntOption(options.stallVramPressureBytes, wgpuResourceOpsMod.STALL_VRAM_PRESSURE_BYTES || Math.floor(1.25 * 1024 * 1024 * 1024));
+    this._stallTextureChurnInterval = resolvePositiveIntOption(options.stallTextureChurnInterval, wgpuResourceOpsMod.STALL_TEXTURE_CHURN_INTERVAL || 64);
     this._maxDeferredGpuDestroys = resolvePositiveIntOption(
       options.maxDeferredGpuDestroys,
       DEFAULT_MAX_DEFERRED_GPU_DESTROYS
@@ -2054,10 +2052,10 @@ class WgpuCommandProcessor {
         './pipeline_cache.js'
       );
       if (PipelineCacheCtor) {
-        this.pipelineCache = new PipelineCacheCtor({
-          ...(options.pipelineCacheOptions || {}),
-          device,
-        });
+        const pipeOpts = compileConcurrencyGateMod && typeof compileConcurrencyGateMod.buildPipelineCacheInitOptions === 'function'
+          ? compileConcurrencyGateMod.buildPipelineCacheInitOptions(options, device)
+          : { ...(options.pipelineCacheOptions || {}), device };
+        this.pipelineCache = new PipelineCacheCtor(pipeOpts);
         this._ownsPipelineCache = true;
       }
     }
@@ -4698,9 +4696,9 @@ class WgpuCommandProcessor {
     return this._resourceOps.drainDeferredGpuDestroys(this, workDoneFence, opts);
   }
 
-  flushDeferredDestroys(options = {}) {
-    return this._resourceOps.flushDeferredDestroys(this, options);
-  }
+  flushDeferredDestroys(options = {}) { return this._resourceOps.flushDeferredDestroys(this, options); }
+  reclaimStallTimeVram(options = null) { return this._resourceOps.reclaimStallTimeVram(this, options); }
+  getCompileGateStats() { return this.pipelineCache && typeof this.pipelineCache.getCompileGateStats === 'function' ? this.pipelineCache.getCompileGateStats() : null; }
 
   _flushAllDeferredGpuDestroysImmediate(alreadyDestroyed = null) {
     return this._resourceOps.flushAllDeferredGpuDestroysImmediate(this, alreadyDestroyed);
@@ -6674,6 +6672,10 @@ function buildGpuTelemetrySnapshot(processor, options = {}) {
         // Ignore memory telemetry errors.
       }
     }
+    const cgStats = compileConcurrencyGateMod && typeof compileConcurrencyGateMod.extractSanitizedCompileGateStats === 'function'
+      ? compileConcurrencyGateMod.extractSanitizedCompileGateStats(processor, stats)
+      : null;
+    if (cgStats !== null) snapshot.compileGateStats = cgStats;
   }
   return snapshot;
 }
@@ -8433,6 +8435,9 @@ function createWgpuWorkerHandler(options = {}) {
         initPayload.maxConcurrentPipelineCompiles !== undefined
           ? initPayload.maxConcurrentPipelineCompiles
           : options.maxConcurrentPipelineCompiles,
+      deviceMemory: initPayload.deviceMemory !== undefined ? initPayload.deviceMemory : options.deviceMemory,
+      stallVramPressureBytes: initPayload.stallVramPressureBytes ?? options.stallVramPressureBytes,
+      stallTextureChurnInterval: initPayload.stallTextureChurnInterval ?? options.stallTextureChurnInterval,
       prioritizeGraphics:
         initPayload.prioritizeGraphics !== undefined
           ? initPayload.prioritizeGraphics

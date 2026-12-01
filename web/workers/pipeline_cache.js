@@ -184,6 +184,10 @@
 
   const keyCodec = resolveSiblingModule('PlayGta6PipelineKeyCodec', './pipeline_key_codec.js');
   const wgslCompat = resolveSiblingModule('PlayGta6PipelineWgslCompat', './pipeline_wgsl_compat.js');
+  const compileGateMod = resolveSiblingModule(
+    'PlayGta6CompileConcurrencyGate',
+    './compile_concurrency_gate.js'
+  );
 
   // Lazy resolver for bind_group_layout_guards.js (avoids load-time importScripts side effects).
   let cachedLayoutGuards = null;
@@ -807,6 +811,7 @@
           : null;
       this._activePrewarmQueues = new Set();
       this._psoPrewarmer = this._initPsoPrewarmer(options);
+      this._compileGate = this._initCompileGate(options);
       this._drawnFirstPromotions = 0;
       this._generation = 0;
       this._shaderPackGeneration = 0;
@@ -3045,6 +3050,18 @@
             promoted = true;
           }
         }
+        if (this._compileGate && typeof this._compileGate.promote === 'function') {
+          if (this._compileGate.promote(key)) {
+            promoted = true;
+          } else if (
+            rawHint !== undefined &&
+            rawHint !== null &&
+            rawHint !== key &&
+            this._compileGate.promote(rawHint)
+          ) {
+            promoted = true;
+          }
+        }
       }
 
       const asyncCache = this._asyncPipelineCache;
@@ -4009,6 +4026,12 @@
         }
         const hintInFlight = this._inFlightRender.get(hintKey);
         if (hintInFlight !== undefined) {
+          if (
+            priority === PIPELINE_PRIORITY_TIERS.CRITICAL ||
+            Boolean(options && (options.drawn === true || options.demand === true))
+          ) {
+            this._promoteKeyOnDraw(hintKey, 'render', keyHint);
+          }
           this._recordInFlightPriority('render', hintKey, priority);
           this._stats.inFlightDedupes += 1;
           return hintInFlight;
@@ -4150,61 +4173,89 @@
 
       const generation = this._generation;
       const shaderPackGeneration = this._shaderPackGeneration;
+      let compileStart = t0;
+      const runRenderCompile = () => {
+        if (generation !== this._generation) {
+          return Promise.resolve(null);
+        }
+        compileStart = this._now();
+        return createRenderPipelineWithRetryAsync(this._device, compileDescriptor, {
+          canRetryAutoLayout,
+          emptyMessage: 'createRenderPipelineAsync returned empty pipeline',
+        });
+      };
+      const gatePromise =
+        this._compileGate && typeof this._compileGate.run === 'function'
+          ? this._compileGate.run(key, runRenderCompile, {
+              force: isDrawnPriority,
+              priority,
+            })
+          : runRenderCompile();
 
-      const trackedPromise = createRenderPipelineWithRetryAsync(this._device, compileDescriptor, {
-        canRetryAutoLayout,
-        emptyMessage: 'createRenderPipelineAsync returned empty pipeline',
-      }).then((attempt) => {
-        if (this._inFlightRender.get(key) === trackedPromise) {
-          this._inFlightRender.delete(key);
-        }
-        for (let i = 0; i < attempt.recordedErrors.length; i += 1) {
-          const rec = attempt.recordedErrors[i];
-          this._recordPipelineError('render', rec.err, {
-            key,
-            fallbackProfile: norm.fallbackProfile,
-            recovered: rec.recovered,
-          });
-        }
-        if (attempt.recovered) {
-          this._stats.fallbackRecoveryCount += 1;
-          if (!norm.layoutNormalized) {
-            this._stats.layoutNormalizedCount += 1;
+      const trackedPromise = gatePromise.then(
+        (attempt) => {
+          if (this._inFlightRender.get(key) === trackedPromise) {
+            this._inFlightRender.delete(key);
           }
-          if (!norm.normalized) {
-            this._stats.fallbackNormalizedCount += 1;
+          if (!attempt) {
+            this._clearInFlightPriority('render', key);
+            return null;
           }
-        }
-        if (attempt.quarantineError !== null) {
+          for (let i = 0; i < attempt.recordedErrors.length; i += 1) {
+            const rec = attempt.recordedErrors[i];
+            this._recordPipelineError('render', rec.err, {
+              key,
+              fallbackProfile: norm.fallbackProfile,
+              recovered: rec.recovered,
+            });
+          }
+          if (attempt.recovered) {
+            this._stats.fallbackRecoveryCount += 1;
+            if (!norm.layoutNormalized) {
+              this._stats.layoutNormalizedCount += 1;
+            }
+            if (!norm.normalized) {
+              this._stats.fallbackNormalizedCount += 1;
+            }
+          }
+          if (attempt.quarantineError !== null) {
+            this._clearInFlightPriority('render', key);
+            if (generation === this._generation && shaderPackGeneration === this._shaderPackGeneration) {
+              this._quarantineKey(key, 'render', attempt.quarantineError);
+            }
+            if (attempt.throwError !== null) {
+              throw attempt.throwError;
+            }
+            return null;
+          }
+          const effectivePriority = this._consumeInFlightPriority('render', key, priority);
+          const pipeline = attempt.pipeline;
+          const compileMs = Math.max(0, this._now() - compileStart);
+          this._recordCompileTiming(compileMs);
+          if (generation === this._generation) {
+            this._recordRenderVariantStats(effectiveDescriptor);
+            const lruEntry = this._setLru(
+              this._renderPipelines,
+              key,
+              pipeline,
+              compileMs,
+              this._maxRenderPipelines,
+              effectivePriority
+            );
+            this._populateFastRenderEntry(descriptor, norm, key, keyHint, opts, lruEntry);
+            this._recordCompiledPsoRecipe('render', effectiveDescriptor, key, opts);
+            this._maybeReleaseLinkedPipelineSources(effectiveDescriptor);
+          }
+          return pipeline;
+        },
+        (err) => {
+          if (this._inFlightRender.get(key) === trackedPromise) {
+            this._inFlightRender.delete(key);
+          }
           this._clearInFlightPriority('render', key);
-          if (generation === this._generation && shaderPackGeneration === this._shaderPackGeneration) {
-            this._quarantineKey(key, 'render', attempt.quarantineError);
-          }
-          if (attempt.throwError !== null) {
-            throw attempt.throwError;
-          }
-          return null;
+          throw err;
         }
-        const effectivePriority = this._consumeInFlightPriority('render', key, priority);
-        const pipeline = attempt.pipeline;
-        const compileMs = Math.max(0, this._now() - t0);
-        this._recordCompileTiming(compileMs);
-        if (generation === this._generation) {
-          this._recordRenderVariantStats(effectiveDescriptor);
-          const lruEntry = this._setLru(
-            this._renderPipelines,
-            key,
-            pipeline,
-            compileMs,
-            this._maxRenderPipelines,
-            effectivePriority
-          );
-          this._populateFastRenderEntry(descriptor, norm, key, keyHint, opts, lruEntry);
-          this._recordCompiledPsoRecipe('render', effectiveDescriptor, key, opts);
-          this._maybeReleaseLinkedPipelineSources(effectiveDescriptor);
-        }
-        return pipeline;
-      });
+      );
 
       this._inFlightRender.set(key, trackedPromise);
       return trackedPromise;
@@ -4501,6 +4552,12 @@
         }
         const hintInFlight = this._inFlightCompute.get(hintKey);
         if (hintInFlight !== undefined) {
+          if (
+            priority === PIPELINE_PRIORITY_TIERS.CRITICAL ||
+            Boolean(options && (options.drawn === true || options.demand === true))
+          ) {
+            this._promoteKeyOnDraw(hintKey, 'compute', keyHint);
+          }
           this._recordInFlightPriority('compute', hintKey, priority);
           this._stats.inFlightDedupes += 1;
           return hintInFlight;
@@ -4616,19 +4673,40 @@
 
       const generation = this._generation;
       const shaderPackGeneration = this._shaderPackGeneration;
+      let compileStart = t0;
+      let startedComputeCompile = false;
+      const runComputeCompile = () => {
+        if (generation !== this._generation) {
+          return Promise.resolve(null);
+        }
+        startedComputeCompile = true;
+        compileStart = this._now();
+        return this._device.createComputePipelineAsync(effectiveDescriptor);
+      };
       let rawPromise;
-      try {
-        rawPromise = Promise.resolve(this._device.createComputePipelineAsync(effectiveDescriptor));
-      } catch (err) {
-        this._recordPipelineError('compute', err, { key });
-        this._quarantineKey(key, 'compute', err);
-        return Promise.reject(err);
+      if (this._compileGate && typeof this._compileGate.run === 'function') {
+        rawPromise = this._compileGate.run(key, runComputeCompile, {
+          force: isDrawnPriority,
+          priority,
+        });
+      } else {
+        try {
+          rawPromise = Promise.resolve(runComputeCompile());
+        } catch (err) {
+          this._recordPipelineError('compute', err, { key });
+          this._quarantineKey(key, 'compute', err);
+          return Promise.reject(err);
+        }
       }
 
       const trackedPromise = rawPromise.then(
         (pipeline) => {
           if (this._inFlightCompute.get(key) === trackedPromise) {
             this._inFlightCompute.delete(key);
+          }
+          if (!startedComputeCompile && (pipeline === null || pipeline === undefined)) {
+            this._clearInFlightPriority('compute', key);
+            return null;
           }
           const effectivePriority = this._consumeInFlightPriority('compute', key, priority);
           if (!pipeline) {
@@ -4642,7 +4720,7 @@
             }
             return null;
           }
-          const compileMs = Math.max(0, this._now() - t0);
+          const compileMs = Math.max(0, this._now() - compileStart);
           this._recordCompileTiming(compileMs);
           if (generation === this._generation) {
             const lruEntry = this._setLru(
@@ -4663,6 +4741,9 @@
             this._inFlightCompute.delete(key);
           }
           this._clearInFlightPriority('compute', key);
+          if (err && err.code === 'COMPILE_GATE_QUEUE_FULL') {
+            throw err;
+          }
           this._recordPipelineError('compute', err, { key });
           if (
             generation === this._generation &&
@@ -4898,6 +4979,43 @@
         this.getOrCreateComputePipelineAsync,
         false
       );
+    }
+
+    _initCompileGate(options) {
+      if (options && options.compileGate === false) {
+        return null;
+      }
+      if (options && options.compileGate && typeof options.compileGate.run === 'function') {
+        return options.compileGate;
+      }
+      const mod =
+        compileGateMod ||
+        (typeof globalThis !== 'undefined' && globalThis.PlayGta6CompileConcurrencyGate) ||
+        (root && root.PlayGta6CompileConcurrencyGate) ||
+        null;
+      if (!mod || typeof mod.CompileConcurrencyGate !== 'function') {
+        return null;
+      }
+      return new mod.CompileConcurrencyGate({
+        maxConcurrentCompiles:
+          options && options.maxConcurrentCompiles !== undefined
+            ? options.maxConcurrentCompiles
+            : options && options.maxConcurrentPipelineCompiles !== undefined
+              ? options.maxConcurrentPipelineCompiles
+              : options && options.compileCap !== undefined
+                ? options.compileCap
+                : undefined,
+        deviceMemory: options ? options.deviceMemory : undefined,
+        ramGiB: options ? options.ramGiB : undefined,
+        ramMb: options ? options.ramMb : undefined,
+        maxQueueSize: options ? options.maxCompileQueueSize : undefined,
+      });
+    }
+
+    getCompileGateStats() {
+      return this._compileGate && typeof this._compileGate.getStats === 'function'
+        ? this._compileGate.getStats()
+        : null;
     }
 
     _initPsoPrewarmer(options) {
@@ -5325,6 +5443,9 @@
       this._quarantineHitsByReason = createEmptyQuarantineReasonCounts();
       this._quarantineFailuresByReason = createEmptyQuarantineReasonCounts();
       this._drawnFirstPromotions = 0;
+      if (this._compileGate && typeof this._compileGate.resetStats === 'function') {
+        this._compileGate.resetStats();
+      }
     }
 
     /**
@@ -5367,6 +5488,9 @@
       this._invalidateFastLookups();
       if (this._psoPrewarmer && typeof this._psoPrewarmer.cancelAll === 'function') {
         this._psoPrewarmer.cancelAll();
+      }
+      if (this._compileGate && typeof this._compileGate.reset === 'function') {
+        this._compileGate.reset();
       }
 
       if (options && options.resetStats) {
@@ -5635,6 +5759,44 @@
         },
         maxRetainedWgslSourceBytes: {
           value: this._maxRetainedWgslSourceBytes,
+          enumerable: false,
+          configurable: true,
+        },
+      });
+      const gateStats = this.getCompileGateStats();
+      Object.defineProperties(stats, {
+        compileCap: {
+          value: gateStats ? gateStats.compileCap : 0,
+          enumerable: false,
+          configurable: true,
+        },
+        compileCapSource: {
+          value: gateStats ? gateStats.compileCapSource : 'unbounded',
+          enumerable: false,
+          configurable: true,
+        },
+        compileGated: {
+          value: gateStats ? gateStats.compileGated : 0,
+          enumerable: false,
+          configurable: true,
+        },
+        compileGatedForced: {
+          value: gateStats ? gateStats.compileGatedForced : 0,
+          enumerable: false,
+          configurable: true,
+        },
+        compileInflightMax: {
+          value: gateStats ? gateStats.compileInflightMax : 0,
+          enumerable: false,
+          configurable: true,
+        },
+        compileInFlight: {
+          value: gateStats ? gateStats.inFlight : 0,
+          enumerable: false,
+          configurable: true,
+        },
+        compileQueued: {
+          value: gateStats ? gateStats.queued : 0,
           enumerable: false,
           configurable: true,
         },
