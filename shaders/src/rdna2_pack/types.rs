@@ -229,6 +229,12 @@ pub struct Rdna2PackOptions {
     /// ahead of `budget_order` when `max_pack_bytes` limits how many translated stages fit in the
     /// `WGPK` archive. Duplicate hashes preserve their first-seen priority order.
     pub priority_hashes: Vec<u64>,
+    /// Optional allowlist of 64-bit shader hashes (`code_identity`, `hash_fnv1a64`, or salted
+    /// mesh-compute pack key). When `Some(set)`, stages outside the allowlist are filtered out
+    /// BEFORE RDNA2 -> WGSL translation (while keeping paired VS/PS/MS stages together in
+    /// `manifest.json` pipelines so inter-stage output validation and patching remain exact).
+    /// When `None` (default), all discovered stages are translated and packed.
+    pub only_hashes: Option<BTreeSet<u64>>,
     /// Optional worker thread count for parallel RDNA2 -> WGSL stage translation.
     /// When `None`, defaults to `std::thread::available_parallelism()` (falling back to `1`).
     /// Values `< 1` are clamped to `1`. Use `Some(1)` for single-threaded execution.

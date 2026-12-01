@@ -31,8 +31,9 @@ mod tests;
 pub use crate::rdna2_to_wgsl::{MESH_COMPUTE_KEY_SALT, MeshOutputLayout, mesh_compute_pack_key};
 
 pub use self::batch::{
-    pack_rdna2_blobs, pack_rdna2_directory, pack_rdna2_directory_to_file, pack_rdna2_manifest,
-    pack_rdna2_manifest_to_file, pack_rdna2_sources, pack_rdna2_sources_to_file,
+    load_only_hashes_file, pack_rdna2_blobs, pack_rdna2_directory, pack_rdna2_directory_to_file,
+    pack_rdna2_manifest, pack_rdna2_manifest_to_file, pack_rdna2_sources,
+    pack_rdna2_sources_to_file,
 };
 pub use self::manifest::parse_pipeline_dump_manifest;
 pub use self::scan::{

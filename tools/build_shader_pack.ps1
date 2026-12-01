@@ -5,6 +5,7 @@
   tools/stage_reflection_sidecar.py (--unresolved-sources) and, with -MergeWith, tools/merge_wgsl_packs.py.
 .EXAMPLE
   .\tools\build_shader_pack.ps1 -Dump D:\pg6\dump -MergeWith D:\pg6\old\merged.wgsl.pack
+  .\tools\build_shader_pack.ps1 -Dump D:\pg6\dump -MergeWith D:\pg6\old\merged.wgsl.pack -FromReport D:\pg6\boot-report.json
   $env:PLAYGTA6_NATIVE_SHADER_PACK = "<printed merged.wgsl.pack>"; .\tools\play_native.ps1 -Prebuilt
 .NOTES
   -Dump        directory of stage blobs written by a native boot (`python tools/run_native_boot.py --preset long
@@ -19,6 +20,13 @@
                Without it the translator sees only loose blobs and cannot type fragment MRT outputs from the pipelines'
                rtv_formats (uint/sint render targets then come out as Float and the pipeline fails to create), nor
                pair stages; a dump without a manifest warns.
+  -OnlyHashesFile  optional path to a hex-hash allowlist file (`0x<16-hex>` per line, `#` comments allowed) passed to
+               `pack-rdna2 --only-hashes-file` to translate only that active subset (plus paired manifest VS/PS stages).
+               Combine with `-MergeWith` for ~45-90s delta repacks.
+  -FromReport  one or more browser diagnostic reports (`playgta6-diagnostic-report*.json`), native `boot-report.json`,
+               `boot.log` files, or run directories; extracts active shader hashes via `tools/extract_active_shader_hashes.py`
+               and passes them to `pack-rdna2 --only-hashes-file`.
+  -Jobs        worker threads for `pack-rdna2 --jobs`. Default `0` uses all logical CPU cores (`[Environment]::ProcessorCount`).
   -Verify      after building, run the offline WGSL gate on the final pack (tools/check_shader_pack.py: naga parses and
                validates every module; counts by error class + sample hashes, no source) and write the report to
                <OutDir>\wgsl-check.json. Failing modules do not delete the pack; the script exits 1 so it is not mistaken for
@@ -38,6 +46,8 @@ param(
     [string]$OutDir = "",
     [string[]]$MergeWith = @(),
     [string]$Manifest = "",
+    [string]$OnlyHashesFile = "",
+    [string[]]$FromReport = @(),
     [int]$Jobs = 0,
     [switch]$Verify,
     [string]$Tint = "",
@@ -54,6 +64,8 @@ if (-not $Manifest) {
     else { Write-Warning "no manifest.json in ${Dump}: render-target formats (rtv_formats) are unknown to the translator, uint/sint fragment outputs will be typed Float" }
 } elseif (-not (Test-Path -LiteralPath $Manifest -PathType Leaf)) { throw "-Manifest not found: $Manifest" }
 foreach ($m in $MergeWith) { if (-not (Test-Path -LiteralPath $m -PathType Leaf)) { throw "-MergeWith pack not found: $m" } }
+if ($OnlyHashesFile -and -not (Test-Path -LiteralPath $OnlyHashesFile -PathType Leaf)) { throw "-OnlyHashesFile not found: $OnlyHashesFile" }
+foreach ($r in $FromReport) { if (-not (Test-Path -LiteralPath $r)) { throw "-FromReport input not found: $r" } }
 if (-not $OutDir) {
     $short = (& git -C $repo rev-parse --short=8 HEAD).Trim()
     $OutDir = Join-Path $repo "work/shader-packs/$short"
@@ -68,7 +80,18 @@ if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $parts | Out-Null 
 $pack = Join-Path $parts "std.wgsl.pack"
 $summary = Join-Path $parts "pack.json"
 $preferFirst = $MergeWith.Count -gt 0
-$jobArgs = if ($Jobs -gt 0) { @("--jobs", $Jobs) } else { @() }
+$effectiveJobs = if ($Jobs -gt 0) { $Jobs } else { [Math]::Max(1, [Environment]::ProcessorCount) }
+$jobArgs = @("--jobs", $effectiveJobs)
+$extractInputs = @()
+$resolvedOnlyHashesFile = ""
+if ($FromReport.Count -gt 0) {
+    if ($OnlyHashesFile) { $extractInputs += [IO.Path]::GetFullPath($OnlyHashesFile) }
+    foreach ($r in $FromReport) { $extractInputs += [IO.Path]::GetFullPath($r) }
+    $resolvedOnlyHashesFile = Join-Path $parts "active-hashes.txt"
+} elseif ($OnlyHashesFile) {
+    $resolvedOnlyHashesFile = [IO.Path]::GetFullPath($OnlyHashesFile)
+}
+$onlyHashesArgs = if ($resolvedOnlyHashesFile) { @("--only-hashes-file", "`"$resolvedOnlyHashesFile`"") } else { @() }
 # Manifest mode is strict about vertex shaders missing outputs a paired fragment shader reads and then fails the whole
 # pack on one such pair; --best-effort records those stages as failures and packs the rest.
 $manifestArgs = if ($Manifest) { @("--manifest", "`"$Manifest`"", "--best-effort") } else { @() }
@@ -84,8 +107,10 @@ function Get-BuildInfo([string]$Status, [string]$Final) {
         dirty = $dirty
         dump = [IO.Path]::GetFullPath($Dump)
         manifest = $(if ($Manifest) { [IO.Path]::GetFullPath($Manifest) } else { $null })
+        only_hashes_file = $(if ($resolvedOnlyHashesFile) { $resolvedOnlyHashesFile } else { $null })
+        from_report = @($FromReport | ForEach-Object { [IO.Path]::GetFullPath($_) })
         merge_with = @($MergeWith | ForEach-Object { $f = Get-Item -LiteralPath $_; [ordered]@{ path = $f.FullName; bytes = $f.Length; modified_utc = $f.LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ssZ") } })
-        flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $Jobs; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst; verify = [bool]$Verify }
+        flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $effectiveJobs; delta_pack = [bool]$resolvedOnlyHashesFile; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst; verify = [bool]$Verify }
         pack = $pack
         merged = $(if ($MergeWith.Count -gt 0) { Join-Path $OutDir "merged.wgsl.pack" } else { $null })
         wgsl_check = $(if ($Verify) { $wgslCheck } else { $null })
@@ -98,12 +123,17 @@ $wgslDetail = Join-Path $OutDir "wgsl-check.tsv"
 
 Push-Location $repo
 try {
-    Write-Host "[pack] translating $Dump -> $pack"
+    $deltaSuffix = if ($resolvedOnlyHashesFile) { ", delta=$resolvedOnlyHashesFile" } else { "" }
+    Write-Host "[pack] translating $Dump -> $pack (jobs=$effectiveJobs$deltaSuffix)"
     # The --json summary is ~160 MB: let the process write it raw instead of piping it through PowerShell.
-    $cargoArgs = @("run", "--release", "-p", "playgta6-shaders", "--", "pack-rdna2", "`"$Dump`"") + $manifestArgs + @("--out", "`"$pack`"", "--json") + $jobArgs
+    $cargoArgs = @("run", "--release", "-p", "playgta6-shaders", "--", "pack-rdna2", "`"$Dump`"") + $manifestArgs + @("--out", "`"$pack`"", "--json") + $onlyHashesArgs + $jobArgs
     if ($DryRun) {
         Write-Host "[dry-run] build-info.json -> $buildInfo"
         Write-Host (Get-BuildInfo "dry-run" "")
+        if ($FromReport.Count -gt 0) {
+            $extractArgsText = ($extractInputs | ForEach-Object { '"' + $_ + '"' }) -join ' '
+            Write-Host "[dry-run] python tools/extract_active_shader_hashes.py $extractArgsText --out `"$resolvedOnlyHashesFile`""
+        }
         Write-Host "[dry-run] cargo $($cargoArgs -join ' ') > $summary"
         Write-Host "[dry-run] python tools/stage_reflection_sidecar.py $summary --out $pack.reflect.json --unresolved-sources --verify-pack $pack"
         $stampFlag = if ($Manifest) { " --manifest-used" } else { "" }
@@ -117,6 +147,10 @@ try {
         exit 0
     }
     [IO.File]::WriteAllText($buildInfo, (Get-BuildInfo "started" ""))
+    if ($FromReport.Count -gt 0) {
+        & python tools/extract_active_shader_hashes.py @extractInputs --out $resolvedOnlyHashesFile
+        if ($LASTEXITCODE -ne 0) { throw "extract_active_shader_hashes failed (exit $LASTEXITCODE)" }
+    }
     # Below-normal priority and no start while a perf boot holds the boot lock (tools/build_yield.py).
     $p = Start-Process -FilePath "python" -ArgumentList (@("`"$(Join-Path $PSScriptRoot "build_yield.py")`"", "run", "--", "cargo") + $cargoArgs) -NoNewWindow -Wait -PassThru -RedirectStandardOutput $summary
     if ($p.ExitCode -ne 0) { throw "pack-rdna2 failed (exit $($p.ExitCode))" }

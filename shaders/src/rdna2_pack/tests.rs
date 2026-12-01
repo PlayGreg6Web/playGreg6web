@@ -1603,3 +1603,6 @@ mod budget;
 
 #[path = "tests_parallel_priority.rs"]
 mod parallel_priority;
+
+#[path = "tests_fast_pack.rs"]
+mod fast_pack;

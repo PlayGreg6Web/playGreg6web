@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -28,8 +28,8 @@ use playgta6_shaders::rdna2::{
     analyze_instructions, decode_program, format_disasm_with_summary, to_json_with_disasm,
 };
 use playgta6_shaders::rdna2_pack::{
-    BudgetOrder, Rdna2PackOptions, Rdna2PackResult, load_priority_hashes_file,
-    pack_rdna2_sources_to_file,
+    BudgetOrder, Rdna2PackOptions, Rdna2PackResult, load_only_hashes_file,
+    load_priority_hashes_file, pack_rdna2_sources_to_file,
 };
 use playgta6_shaders::rdna2_to_wgsl::{
     Rdna2StageOverride, Rdna2TranslateOptions, WaveEmulMode, parse_fssm_stage_metadata,
@@ -101,6 +101,7 @@ enum Command {
         max_pack_bytes: Option<u64>,
         budget_order: BudgetOrder,
         priority_hashes_path: Option<PathBuf>,
+        only_hashes_path: Option<PathBuf>,
         jobs: Option<usize>,
         json: bool,
     },
@@ -126,7 +127,7 @@ fn print_usage() {
         "  playgta6-shaders translate-rdna2 <file> [--out <file.wgsl>] [--stage auto|vertex|pixel|compute|mesh] [--wave-mode lds|subgroups] [--json]"
     );
     eprintln!(
-        "  playgta6-shaders pack-rdna2 [<input-dir>] [--manifest <manifest.json>] --out <out.wgsl.pack> [--pack-version auto|1|2] [--wave-mode lds|subgroups] [--best-effort] [--strict-barriers] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--jobs <N>] [--json]"
+        "  playgta6-shaders pack-rdna2 [<input-dir>] [--manifest <manifest.json>] --out <out.wgsl.pack> [--pack-version auto|1|2] [--wave-mode lds|subgroups] [--best-effort] [--strict-barriers] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--jobs <N>] [--json]"
     );
     eprintln!(
         "  --best-effort skips individual failed stages, including vertex shaders that lack outputs read by a paired fragment shader (recorded as failures); strict mode lists every such pair and fails."
@@ -495,6 +496,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             let mut max_pack_bytes: Option<u64> = None;
             let mut budget_order = BudgetOrder::HashOrder;
             let mut priority_hashes_path: Option<PathBuf> = None;
+            let mut only_hashes_path: Option<PathBuf> = None;
             let mut jobs: Option<usize> = None;
             let mut json = false;
 
@@ -573,6 +575,18 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                         }
                         priority_hashes_path = Some(PathBuf::from(val));
                     }
+                    flag @ ("--only-hashes-file" | "--only-hashes") => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| format!("missing value for {flag}"))?;
+                        if only_hashes_path.is_some() {
+                            return Err(
+                                "duplicate option --only-hashes-file for pack-rdna2".to_string(),
+                            );
+                        }
+                        only_hashes_path = Some(PathBuf::from(val));
+                    }
                     flag @ ("--jobs" | "-j") => {
                         i += 1;
                         let val = args
@@ -604,7 +618,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
 
             if input_dir.is_none() && manifest_path.is_none() {
                 return Err(
-                    "pack-rdna2 requires <input-dir> and/or --manifest <manifest.json> --out <out.wgsl.pack> [--pack-version auto|1|2] [--best-effort] [--strict-barriers] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--jobs <N>] [--json]"
+                    "pack-rdna2 requires <input-dir> and/or --manifest <manifest.json> --out <out.wgsl.pack> [--pack-version auto|1|2] [--best-effort] [--strict-barriers] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--jobs <N>] [--json]"
                         .to_string(),
                 );
             }
@@ -624,6 +638,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 max_pack_bytes,
                 budget_order,
                 priority_hashes_path,
+                only_hashes_path,
                 jobs,
                 json,
             })
@@ -1366,6 +1381,15 @@ fn load_cli_priority_hashes(path: Option<&Path>) -> Result<Vec<u64>, String> {
     }
 }
 
+fn load_cli_only_hashes(path: Option<&Path>) -> Result<Option<BTreeSet<u64>>, String> {
+    match path {
+        Some(p) => load_only_hashes_file(p)
+            .map(Some)
+            .map_err(|err| err.to_string()),
+        None => Ok(None),
+    }
+}
+
 fn run_pack_rdna2(
     input_dir: Option<&Path>,
     manifest_path: Option<&Path>,
@@ -1529,10 +1553,18 @@ fn main() -> ExitCode {
             max_pack_bytes,
             budget_order,
             priority_hashes_path,
+            only_hashes_path,
             jobs,
             json,
         }) => {
             let priority_hashes = match load_cli_priority_hashes(priority_hashes_path.as_deref()) {
+                Ok(hashes) => hashes,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let only_hashes = match load_cli_only_hashes(only_hashes_path.as_deref()) {
                 Ok(hashes) => hashes,
                 Err(err) => {
                     eprintln!("error: {err}");
@@ -1546,6 +1578,7 @@ fn main() -> ExitCode {
                 max_pack_bytes,
                 budget_order,
                 priority_hashes,
+                only_hashes,
                 jobs,
                 ..Rdna2PackOptions::default()
             };
@@ -2376,6 +2409,7 @@ mod tests {
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
                 priority_hashes_path: None,
+                only_hashes_path: None,
                 jobs: None,
                 json: true,
             }
@@ -2402,6 +2436,7 @@ mod tests {
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
                 priority_hashes_path: None,
+                only_hashes_path: None,
                 jobs: None,
                 json: false,
             }
@@ -2444,6 +2479,7 @@ mod tests {
                 max_pack_bytes: Some(536_870_912),
                 budget_order: BudgetOrder::SmallestFirst,
                 priority_hashes_path: Some(PathBuf::from("work/priority_hashes.txt")),
+                only_hashes_path: None,
                 jobs: Some(4),
                 json: true,
             }
@@ -2474,6 +2510,7 @@ mod tests {
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::ManifestOrder,
                 priority_hashes_path: None,
+                only_hashes_path: None,
                 jobs: None,
                 json: false,
             }
@@ -2502,6 +2539,7 @@ mod tests {
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
                 priority_hashes_path: None,
+                only_hashes_path: None,
                 jobs: None,
                 json: false,
             }
@@ -2531,6 +2569,7 @@ mod tests {
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
                 priority_hashes_path: None,
+                only_hashes_path: None,
                 jobs: Some(1),
                 json: false,
             }
@@ -2559,6 +2598,7 @@ mod tests {
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
                 priority_hashes_path: None,
+                only_hashes_path: None,
                 jobs: Some(4),
                 json: false,
             }
@@ -2588,6 +2628,7 @@ mod tests {
                 max_pack_bytes: None,
                 budget_order: BudgetOrder::HashOrder,
                 priority_hashes_path: None,
+                only_hashes_path: None,
                 jobs: None,
                 json: false,
             }
@@ -3179,6 +3220,7 @@ mod tests {
             max_pack_bytes,
             budget_order,
             priority_hashes_path: _,
+            only_hashes_path: _,
             jobs,
             json,
         } = parsed_cmd
@@ -3373,6 +3415,7 @@ mod tests {
             max_pack_bytes,
             budget_order,
             priority_hashes_path: _,
+            only_hashes_path: _,
             jobs,
             json,
         } = parsed
@@ -3492,6 +3535,7 @@ mod tests {
                 max_pack_bytes,
                 budget_order,
                 priority_hashes_path: _,
+                only_hashes_path: _,
                 jobs,
                 json,
             } = cmd
@@ -3592,6 +3636,7 @@ mod tests {
             max_pack_bytes,
             budget_order,
             priority_hashes_path: _,
+            only_hashes_path: _,
             jobs,
             json,
         } = cmd
@@ -3719,6 +3764,7 @@ mod tests {
             max_pack_bytes,
             budget_order,
             priority_hashes_path,
+            only_hashes_path: _,
             jobs,
             json,
         } = cmd
@@ -3873,6 +3919,7 @@ mod tests {
             max_pack_bytes,
             budget_order,
             priority_hashes_path: _,
+            only_hashes_path: _,
             jobs,
             json,
         } = cmd
@@ -3919,6 +3966,113 @@ mod tests {
         let corrupt_path = root.join("out/corrupt_v2.wgsl.pack");
         fs::write(&corrupt_path, &corrupt).unwrap();
         assert!(run_inspect_pack(&corrupt_path).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn end_to_end_pack_rdna2_cli_only_hashes_file_filters_deterministically() {
+        let root = make_temp_dir("playgta6_cli_only_hashes");
+        let in_dir = root.join("blobs");
+        let out_j1 = root.join("out/only_j1.wgsl.pack");
+        let out_j4 = root.join("out/only_j4.wgsl.pack");
+        let only_file = root.join("active_hashes.txt");
+        fs::create_dir_all(&in_dir).unwrap();
+
+        let cs_bytes = words_to_bytes(&[
+            (0b011_1111_u32 << 25) | (1u32 << 17) | (0x01u32 << 9) | 242,
+            (0b1_0111_1111_u32 << 23) | (0x0Au32 << 16),
+            (0b1_0111_1111_u32 << 23) | (0x01u32 << 16),
+        ]);
+        fs::write(in_dir.join("cs_0000000000008001.rdna2"), &cs_bytes).unwrap();
+        fs::write(in_dir.join("cs_0000000000008002.rdna2"), &cs_bytes).unwrap();
+        fs::write(in_dir.join("cs_0000000000008003.rdna2"), &cs_bytes).unwrap();
+        fs::write(
+            &only_file,
+            "# Active shader hashes\n0x0000000000008001\n0000000000008003 # trailing comment\n",
+        )
+        .unwrap();
+
+        // Duplicate --only-hashes-file / --only-hashes must error cleanly.
+        assert!(
+            parse_args(&[
+                "pack-rdna2".to_string(),
+                in_dir.to_string_lossy().into_owned(),
+                "--out".to_string(),
+                out_j1.to_string_lossy().into_owned(),
+                "--only-hashes-file".to_string(),
+                only_file.to_string_lossy().into_owned(),
+                "--only-hashes".to_string(),
+                only_file.to_string_lossy().into_owned(),
+            ])
+            .is_err()
+        );
+
+        let run_cli = |jobs_str: &str, out_file: &Path| {
+            let cmd = parse_args(&[
+                "pack-rdna2".to_string(),
+                in_dir.to_string_lossy().into_owned(),
+                "--out".to_string(),
+                out_file.to_string_lossy().into_owned(),
+                "--only-hashes-file".to_string(),
+                only_file.to_string_lossy().into_owned(),
+                "--jobs".to_string(),
+                jobs_str.to_string(),
+                "--json".to_string(),
+            ])
+            .expect("pack-rdna2 --only-hashes-file should parse");
+
+            let Command::PackRdna2 {
+                input_dir,
+                manifest_path,
+                out_path,
+                pack_version,
+                wave_mode: _,
+                best_effort,
+                strict_barriers: _,
+                max_wgsl_bytes,
+                max_pack_bytes,
+                budget_order,
+                priority_hashes_path: _,
+                only_hashes_path,
+                jobs,
+                json,
+            } = cmd
+            else {
+                panic!("expected Command::PackRdna2");
+            };
+
+            let only_hashes =
+                load_cli_only_hashes(only_hashes_path.as_deref()).expect("only_hashes file valid");
+            let opts = Rdna2PackOptions {
+                pack_version,
+                best_effort,
+                max_wgsl_bytes,
+                max_pack_bytes,
+                budget_order,
+                only_hashes,
+                jobs,
+                ..Rdna2PackOptions::default()
+            };
+            let (json_out, res) = format_and_write_pack_rdna2_sources(
+                input_dir.as_deref(),
+                manifest_path.as_deref(),
+                &out_path,
+                &opts,
+                json,
+            )
+            .expect("pack-rdna2 --only-hashes-file should succeed");
+            (json_out, fs::read(out_file).unwrap(), res)
+        };
+
+        let (json_j1, bytes_j1, _) = run_cli("1", &out_j1);
+        let (json_j4, bytes_j4, res_j4) = run_cli("4", &out_j4);
+        assert_eq!(bytes_j1, bytes_j4);
+        assert_eq!(json_j1, json_j4);
+        assert_eq!(res_j4.summary.translated_ok, 2);
+        let decoded = read_pack(&bytes_j4).unwrap();
+        let hashes: Vec<u64> = decoded.entries.iter().map(|e| e.hash).collect();
+        assert_eq!(hashes, vec![0x8001, 0x8003]);
 
         let _ = fs::remove_dir_all(&root);
     }

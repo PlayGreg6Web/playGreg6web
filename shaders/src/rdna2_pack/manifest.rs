@@ -319,6 +319,16 @@ pub(super) fn infer_manifest_ps_mrt_types(
     manifest: &PipelineDumpManifest,
     canonical_parent: &Path,
 ) -> BTreeMap<u64, BTreeMap<u8, MrtOutputType>> {
+    infer_manifest_ps_mrt_types_filtered(manifest, canonical_parent, None)
+}
+
+/// Same as [`infer_manifest_ps_mrt_types`], optionally restricting DXIL fallback disk reads and
+/// output entries to pixel shaders whose `code_identity` is in `only_ps_ids`.
+pub(super) fn infer_manifest_ps_mrt_types_filtered(
+    manifest: &PipelineDumpManifest,
+    canonical_parent: &Path,
+    only_ps_ids: Option<&BTreeSet<u64>>,
+) -> BTreeMap<u64, BTreeMap<u8, MrtOutputType>> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Agg {
         Same(MrtOutputType),
@@ -335,6 +345,11 @@ pub(super) fn infer_manifest_ps_mrt_types(
         let Some(ps_code_id) = ps.native_code_identity else {
             continue;
         };
+        if let Some(allowed) = only_ps_ids
+            && !allowed.contains(&ps_code_id)
+        {
+            continue;
+        }
         if let Some(dxil_id) = ps.dxil_identity {
             ps_dxil_ids.entry(ps_code_id).or_default().insert(dxil_id);
         }
@@ -717,6 +732,83 @@ pub(super) fn prepare_manifest_stages(
     unique_stages.sort_by_key(|prepared| manifest_stage_pack_key(&prepared.entry, false));
 
     (unique_stages, duplicates_skipped)
+}
+
+/// Expand a requested `--only-hashes-file` allowlist across `manifest.pipelines` by 1 hop so
+/// paired VS/PS (and MS/PS) stages stay together for manifest inter-stage output checking and
+/// compatibility patching (`#2419`, `#663`).
+///
+/// Matches both raw `code_identity` and salted `mesh_compute_pack_key(code_identity)`.
+pub(super) fn expand_manifest_only_hashes(
+    manifest: &PipelineDumpManifest,
+    requested: &BTreeSet<u64>,
+) -> BTreeSet<u64> {
+    if requested.is_empty() {
+        return BTreeSet::new();
+    }
+
+    let matches_requested = |id: u64| -> bool {
+        requested.contains(&id) || requested.contains(&mesh_compute_pack_key(id))
+    };
+
+    let mut expanded = requested.clone();
+    for pipe in &manifest.pipelines {
+        let vs_id = pipe.vs.and_then(|s| s.native_code_identity);
+        let ms_id = pipe.ms.and_then(|s| s.native_code_identity);
+        let ps_id = pipe.ps.and_then(|s| s.native_code_identity);
+
+        if vs_id.is_some_and(matches_requested)
+            && let Some(ps) = ps_id
+        {
+            expanded.insert(ps);
+        }
+        if ps_id.is_some_and(matches_requested) {
+            if let Some(vs) = vs_id {
+                expanded.insert(vs);
+            }
+            if let Some(ms) = ms_id {
+                expanded.insert(ms);
+                expanded.insert(mesh_compute_pack_key(ms));
+            }
+        }
+        if let Some(ms) = ms_id
+            && matches_requested(ms)
+        {
+            expanded.insert(ms);
+            expanded.insert(mesh_compute_pack_key(ms));
+            if let Some(ps) = ps_id {
+                expanded.insert(ps);
+            }
+        }
+    }
+    expanded
+}
+
+/// Filter prepared manifest stages BEFORE disk read / RDNA2 translation to only stages matching
+/// `allowed` (checking both `code_identity` and, for mesh or mesh-auto-promotable stages,
+/// `mesh_compute_pack_key(code_identity)`).
+pub(super) fn filter_manifest_stages_by_hashes(
+    unique_stages: Vec<PreparedManifestStage>,
+    allowed: &BTreeSet<u64>,
+) -> Vec<PreparedManifestStage> {
+    if allowed.is_empty() {
+        return Vec::new();
+    }
+    unique_stages
+        .into_iter()
+        .filter(|prepared| {
+            let code_id = prepared.entry.code_identity;
+            if allowed.contains(&code_id) {
+                return true;
+            }
+            if (prepared.entry.is_mesh || prepared.allow_mesh_auto_promote)
+                && allowed.contains(&mesh_compute_pack_key(code_id))
+            {
+                return true;
+            }
+            false
+        })
+        .collect()
 }
 
 pub(super) fn collect_missing_vs_output_pairs(

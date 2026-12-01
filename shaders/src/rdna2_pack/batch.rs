@@ -13,6 +13,7 @@ use crate::pack::{
     PACK_ENTRY_BYTES, PACK_ENTRY_BYTES_V2, PACK_HEADER_BYTES, PackEntry, PackError, PackVersion,
     resolve_pack_layout, write_pack_with_layout_versioned,
 };
+use crate::rdna2::{Rdna2InferredStage, analyze_program};
 use crate::rdna2_to_wgsl::{
     FssmStageMetadata, MeshOutputLayout, MrtOutputType, Rdna2StageOverride, Rdna2TranslateOptions,
     Rdna2WgslOutput, WgslBindingInfo, WgslStageParamInfo, WgslVertexInputInfo,
@@ -21,12 +22,14 @@ use crate::rdna2_to_wgsl::{
 
 use super::manifest::{
     collect_missing_vs_output_pairs, collect_missing_vs_output_params,
-    describe_missing_vs_output_pairs, failure_stage_from_error, infer_manifest_ps_mrt_types,
+    describe_missing_vs_output_pairs, expand_manifest_only_hashes, failure_stage_from_error,
+    filter_manifest_stages_by_hashes, infer_manifest_ps_mrt_types_filtered,
     infer_manifest_rect_list_vs_ids, manifest_stage_pack_key, parse_pipeline_dump_manifest,
     prepare_manifest_stages, reject_missing_vs_output_pairs, translate_manifest_stage,
 };
 use super::scan::{
-    collect_directory_blobs, override_to_stage, parse_filename_hint, stage_override_key,
+    collect_directory_blobs, load_priority_hashes_file, override_to_stage, parse_filename_hint,
+    stage_override_key,
 };
 use super::summary::barrier_totals;
 use super::types::{
@@ -691,6 +694,63 @@ pub(super) fn translate_blob_task(
     }
 }
 
+/// Read and parse an `--only-hashes-file` allowlist from disk using the same sanitized
+/// hex-hash syntax as `--priority-hashes` (optional `0x` prefix, 16 hex digits, `#` comments).
+pub fn load_only_hashes_file(path: &Path) -> Result<BTreeSet<u64>, Rdna2PackError> {
+    load_priority_hashes_file(path).map(|hashes| hashes.into_iter().collect())
+}
+
+fn matches_only_hashes(only: &BTreeSet<u64>, base_hash: u64, stage: Rdna2StageOverride) -> bool {
+    if only.contains(&base_hash) {
+        return true;
+    }
+    if stage != Rdna2StageOverride::Pixel {
+        return only.contains(&mesh_compute_pack_key(base_hash));
+    }
+    false
+}
+
+fn find_already_packed_key(
+    candidates_by_hash: &BTreeMap<u64, (usize, PackEntry, Rdna2PackEntrySummary)>,
+    bytes: &[u8],
+    stage: Rdna2StageOverride,
+    base_hash: u64,
+) -> Option<u64> {
+    if candidates_by_hash.is_empty() {
+        return None;
+    }
+    match stage {
+        Rdna2StageOverride::Mesh => {
+            let key = mesh_compute_pack_key(base_hash);
+            candidates_by_hash.contains_key(&key).then_some(key)
+        }
+        Rdna2StageOverride::Vertex | Rdna2StageOverride::Pixel | Rdna2StageOverride::Compute => {
+            candidates_by_hash
+                .contains_key(&base_hash)
+                .then_some(base_hash)
+        }
+        Rdna2StageOverride::Auto => {
+            let mesh_key = mesh_compute_pack_key(base_hash);
+            let has_base = candidates_by_hash.contains_key(&base_hash);
+            let has_mesh = candidates_by_hash.contains_key(&mesh_key);
+            if !has_base && !has_mesh {
+                return None;
+            }
+            if analyze_program(bytes).inferred_stage == Rdna2InferredStage::Mesh {
+                has_mesh.then_some(mesh_key)
+            } else {
+                has_base.then_some(base_hash)
+            }
+        }
+    }
+}
+
+enum BlobWorkKind {
+    TooShort,
+    AlreadyPacked(u64),
+    Translate(usize),
+}
+
 fn pack_blobs_into_map(
     blobs: &[Rdna2BlobInput],
     options: &Rdna2PackOptions,
@@ -712,7 +772,7 @@ fn pack_blobs_into_map(
 
     // Collect candidates in deterministic order and deduplicate identical `(bytes, stage)`
     // translation inputs so duplicate shader blobs are translated at most once.
-    let mut candidates: Vec<BlobCandidate<'_>> = Vec::with_capacity(order.len());
+    let mut candidates: Vec<(BlobCandidate<'_>, BlobWorkKind)> = Vec::with_capacity(order.len());
     let mut unique_tasks: Vec<BlobTranslateTask<'_>> = Vec::new();
     let mut task_uses: Vec<usize> = Vec::new();
     let mut dedup_map: HashMap<(u64, u8), Vec<usize>> = HashMap::with_capacity(order.len());
@@ -731,8 +791,19 @@ fn pack_blobs_into_map(
         let content_hash = fnv1a_64(&blob.bytes);
         let base_hash = explicit_hash.unwrap_or(content_hash);
 
-        let work_idx = if blob.bytes.len() < MIN_RDNA2_BLOB_BYTES {
-            None
+        if let Some(ref only) = options.only_hashes
+            && !matches_only_hashes(only, base_hash, stage)
+        {
+            continue;
+        }
+
+        let work = if blob.bytes.len() < MIN_RDNA2_BLOB_BYTES {
+            BlobWorkKind::TooShort
+        } else if let Some(existing_key) =
+            find_already_packed_key(&state.candidates_by_hash, &blob.bytes, stage, base_hash)
+        {
+            // Already translated and packed with manifest precedence: avoid redundant re-translation.
+            BlobWorkKind::AlreadyPacked(existing_key)
         } else {
             let key = (content_hash, stage_override_key(stage));
             let bucket = dedup_map.entry(key).or_default();
@@ -760,18 +831,28 @@ fn pack_blobs_into_map(
                 }
             };
             task_uses[assigned] += 1;
-            Some(assigned)
+            BlobWorkKind::Translate(assigned)
         };
 
-        candidates.push(BlobCandidate {
-            blob,
-            source_order: source_order_base.saturating_add(idx),
-            stage,
-            explicit_hash,
-            base_hash,
-            work_idx,
-        });
+        let work_idx = match work {
+            BlobWorkKind::Translate(i) => Some(i),
+            BlobWorkKind::TooShort | BlobWorkKind::AlreadyPacked(_) => None,
+        };
+
+        candidates.push((
+            BlobCandidate {
+                blob,
+                source_order: source_order_base.saturating_add(idx),
+                stage,
+                explicit_hash,
+                base_hash,
+                work_idx,
+            },
+            work,
+        ));
     }
+
+    state.total_blobs += candidates.len();
 
     let mut outcomes: Vec<Option<TranslatedStageOutcome>> = run_parallel_indexed(
         &unique_tasks,
@@ -780,19 +861,29 @@ fn pack_blobs_into_map(
         |_| false,
     );
 
-    for candidate in candidates {
-        let Some(work_idx) = candidate.work_idx else {
-            state.skipped_or_failed += 1;
-            state.failed += 1;
-            state.failures.push(Rdna2PackFailureSummary {
-                code_identity: candidate.explicit_hash,
-                stage: override_to_stage(candidate.stage),
-                reason: format!(
-                    "RDNA2 blob too short ({} bytes, minimum {MIN_RDNA2_BLOB_BYTES})",
-                    candidate.blob.bytes.len()
-                ),
-            });
-            continue;
+    for (candidate, work) in candidates {
+        let work_idx = match work {
+            BlobWorkKind::TooShort => {
+                state.skipped_or_failed += 1;
+                state.failed += 1;
+                state.failures.push(Rdna2PackFailureSummary {
+                    code_identity: candidate.explicit_hash,
+                    stage: override_to_stage(candidate.stage),
+                    reason: format!(
+                        "RDNA2 blob too short ({} bytes, minimum {MIN_RDNA2_BLOB_BYTES})",
+                        candidate.blob.bytes.len()
+                    ),
+                });
+                continue;
+            }
+            BlobWorkKind::AlreadyPacked(final_hash) => {
+                if let Some(existing) = state.candidates_by_hash.get_mut(&final_hash) {
+                    existing.0 = existing.0.min(candidate.source_order);
+                }
+                state.skipped_or_failed += 1;
+                continue;
+            }
+            BlobWorkKind::Translate(i) => i,
         };
 
         task_uses[work_idx] = task_uses[work_idx].saturating_sub(1);
@@ -863,7 +954,6 @@ pub fn pack_rdna2_blobs(
     options: &Rdna2PackOptions,
 ) -> Result<Rdna2PackResult, Rdna2PackError> {
     let mut state = PackBuildState::new();
-    state.total_blobs = blobs.len();
     pack_blobs_into_map(blobs, options, &mut state);
     build_pack_result(state, options)
 }
@@ -937,11 +1027,20 @@ fn pack_manifest_into_map(
         ))
     })?;
 
-    let inferred_ps_mrt_map = infer_manifest_ps_mrt_types(&manifest, &canonical_parent);
+    let expanded_only = options
+        .only_hashes
+        .as_ref()
+        .map(|requested| expand_manifest_only_hashes(&manifest, requested));
+
+    let inferred_ps_mrt_map =
+        infer_manifest_ps_mrt_types_filtered(&manifest, &canonical_parent, expanded_only.as_ref());
     let rect_list_vs_ids = infer_manifest_rect_list_vs_ids(&manifest);
 
-    let (unique_stages, duplicates_skipped) =
+    let (mut unique_stages, duplicates_skipped) =
         prepare_manifest_stages(&manifest, &mut state.next_source_order);
+    if let Some(ref allowed) = expanded_only {
+        unique_stages = filter_manifest_stages_by_hashes(unique_stages, allowed);
+    }
     state.manifest_duplicates_skipped += duplicates_skipped;
     state.total_blobs += unique_stages.len();
 
@@ -1152,7 +1251,7 @@ pub fn pack_rdna2_sources(
 
     if let Some(dir) = input_dir {
         let (blobs, read_failures) = collect_directory_blobs(dir)?;
-        state.total_blobs += blobs.len() + read_failures;
+        state.total_blobs += read_failures;
         state.skipped_or_failed += read_failures;
         state.failed += read_failures;
         pack_blobs_into_map(&blobs, options, &mut state);
