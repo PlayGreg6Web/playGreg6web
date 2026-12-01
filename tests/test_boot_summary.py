@@ -64,6 +64,24 @@ class BootSummaryTest(unittest.TestCase):
         out = bs.summarize(b)
         self.assertIn("gpu error kind: 2 x op 31: [Invalid BindGroupLayout (unlabeled)] is invalid", out)
 
+    def test_host_memory_attribution_lines(self):
+        gib = 1024 ** 3
+        sample = {"process": {"private": 21 * gib},
+                  "breakdown": {"guest_arena": 10 * gib, "mimalloc": 3 * gib, "mimalloc_journal": gib,
+                                "thread_stacks": 40 * 1024 ** 2, "remaining_unattributed": 8 * gib},
+                  "gpu": {"local_usage": 6 * gib, "nonlocal_usage": 2 * gib}}
+        b = base()
+        b["host_memory"] = {"peak": sample, "end": sample,
+                            "compile": {"bursts": 3, "max_peak_delta": 9 * gib, "max_retained_delta": gib,
+                                        "max_in_flight": 8}}
+        out = bs.summarize(b)
+        self.assertIn("host memory peak: private 21.0 GiB = arena 10.0 GiB + mimalloc 3.0 GiB (journal 1.0 GiB)"
+                      " + stacks 40.0 MiB + unattributed 8.0 GiB; gpu local 6.0 GiB, non-local 2.0 GiB", out)
+        self.assertIn("host memory end:", out)
+        self.assertIn("compile bursts: 3, peak +9.0 GiB (retained +1.0 GiB), up to 8 in flight", out)
+        self.assertNotIn("host memory", bs.summarize(base()))
+        self.assertNotIn("compile bursts", bs.summarize(base() | {"host_memory": {"peak": None, "compile": {"bursts": 0}}}))
+
     def test_folded_screen_segment(self):
         b = base()
         b["screen_timeline"].append({"start_time": 27904, "end_time": 888918, "presents": 1169,

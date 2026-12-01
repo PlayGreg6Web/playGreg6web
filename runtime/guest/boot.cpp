@@ -31,6 +31,7 @@
 #include "gpu/d3d12_xs_xbox.h"
 #include "gpu/descriptor_heap.h"
 #include "gpu/frame_breakdown.h"
+#include "os/host_memory.h"
 #include "os/host_sleep.h"
 #include "os/thread_name.h"
 #include "os/thread_spans.h"
@@ -82,6 +83,17 @@ void note_host_table_bytes(uint64_t shader_pack_index, uint64_t stage_reflection
 }
 uint64_t host_shader_pack_index_bytes() { return g_host_pack_index_bytes.load(std::memory_order_relaxed); }
 uint64_t host_stage_reflection_bytes() { return g_host_stage_reflection_bytes.load(std::memory_order_relaxed); }
+
+namespace {
+// The mimalloc-heap holders only the boot knows, for the host memory attribution (os/host_memory.h).
+os::HostMemoryNamed host_memory_named() {
+    os::HostMemoryNamed n;
+    if (const auto device = gpu::d3d12_xs_exports::current_device()) n.shadow_resident = device->stats().shadow_resident_bytes;
+    n.shader_pack_index = host_shader_pack_index_bytes();
+    n.stage_reflection = host_stage_reflection_bytes();
+    return n;
+}
+}  // namespace
 
 namespace {
 std::atomic<bool> g_stop_requested{false};  // request_boot_stop
@@ -3357,6 +3369,8 @@ std::string build_report() {
         mb.gpu_parked_bytes =
             gpu::small_texture_pool().stats().parked_bytes + gpu::large_texture_pool().stats().parked_bytes;
         o += "  \"memory_budget\": " + os::memory_budget_json(mb) + ",\n";
+        // #663: where the host's private memory outside the arena goes (peak and end samples).
+        o += "  \"host_memory\": " + os::host_memory_report_json_now() + ",\n";
     }
     // Schema 2: the import calls up to the first Present, per guest thread and import (null until a
     // Present was reported through mark_first_present), then the extension's members (per-Present samples).
@@ -4924,6 +4938,11 @@ BootResult run_boot(const BootConfig& config) {
     b.fault_gate.reset();
     b.outcome_final = false;
     b.arena = config.arena != nullptr ? config.arena : os::win32::get_vmem_arena();
+    if (b.arena != nullptr) {
+        const uint64_t lo = b.arena->guest_base() + b.arena->space_base();
+        os::set_host_memory_arena_range(lo, lo + b.arena->space_size());
+        os::set_host_memory_named_provider(&host_memory_named);
+    }
     // One arena everywhere: O16 bridge objects and lazily created guest threads live in it too.
     com::set_guest_memory(config.arena);
     // Guest-visible process state: O7 export registry (incl. the virtual xgameruntime.dll provider,

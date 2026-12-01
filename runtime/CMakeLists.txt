@@ -9,6 +9,7 @@ add_library(playgta6_core STATIC
     os/os_shim.cpp
     os/vmem.cpp
     os/process_memory.cpp
+    os/host_memory.cpp
     os/vmem_backing.cpp
     os/threading.cpp
     os/thread_name.cpp
@@ -186,7 +187,8 @@ if(PLAYGTA6_MIMALLOC AND WIN32 AND NOT EMSCRIPTEN)
     FetchContent_MakeAvailable(mimalloc)
     # An object library: the replacement operators must be linked in, not left in an archive the CRT's
     # own operator new already satisfies.
-    add_library(playgta6_host_alloc OBJECT os/host_new_delete.cpp)
+    add_library(playgta6_host_alloc OBJECT os/host_new_delete.cpp os/host_alloc_stats.cpp)
+    target_include_directories(playgta6_host_alloc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     # 2.5.5's mimalloc-new-delete.h guards the aligned operator new / delete overloads with
     # `__cplusplus > 201402L`, which MSVC only reports under /Zc:__cplusplus (2.1.7 also accepted
     # __cpp_aligned_new). Without it an over-aligned new went to the CRT, not mimalloc.
@@ -468,7 +470,7 @@ else()
     if(TARGET playgta6_host_alloc)
         target_link_libraries(playgta6_boot PRIVATE playgta6_host_alloc)
         add_executable(test_host_alloc ../tests/test_host_alloc.cpp)
-        target_link_libraries(test_host_alloc PRIVATE playgta6_host_alloc)
+        target_link_libraries(test_host_alloc PRIVATE playgta6_host_alloc playgta6_core)
         add_test(NAME playgta6_host_alloc_tests COMMAND test_host_alloc)
     endif()
     if(WIN32)
@@ -478,6 +480,9 @@ else()
     add_executable(test_memory_budget ../tests/test_memory_budget.cpp)
     target_link_libraries(test_memory_budget PRIVATE playgta6_core)
     add_test(NAME playgta6_memory_budget_tests COMMAND test_memory_budget)
+    add_executable(test_host_memory_attribution ../tests/test_host_memory_attribution.cpp)
+    target_link_libraries(test_host_memory_attribution PRIVATE playgta6_core)
+    add_test(NAME playgta6_host_memory_attribution_tests COMMAND test_host_memory_attribution)
     add_executable(test_texture_budget ../tests/test_texture_budget.cpp)
     target_link_libraries(test_texture_budget PRIVATE playgta6_core)
     add_test(NAME playgta6_texture_budget_tests COMMAND test_texture_budget)

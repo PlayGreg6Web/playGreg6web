@@ -165,7 +165,7 @@ uint64_t resident_bytes(uint64_t base, uint64_t size) {
 }  // namespace
 #endif
 
-bool process_commit_map(uint64_t arena_lo, uint64_t arena_hi, ProcessCommitMap* out) {
+bool process_commit_map(uint64_t arena_lo, uint64_t arena_hi, ProcessCommitMap* out, bool with_resident) {
 #ifdef _WIN32
     std::unordered_map<uint64_t, uint64_t> by_base;  // AllocationBase -> private commit outside the arena
     uint8_t* p = nullptr;
@@ -181,10 +181,10 @@ bool process_commit_map(uint64_t arena_lo, uint64_t arena_hi, ProcessCommitMap* 
                 (in_arena ? out->arena_mapped : out->other_mapped) += n;
             } else if (in_arena) {
                 out->arena_private += n;
-                out->arena_private_resident += resident_bytes(b, n);
+                if (with_resident) out->arena_private_resident += resident_bytes(b, n);
             } else {
                 out->other_private += n;
-                out->other_private_resident += resident_bytes(b, n);
+                if (with_resident) out->other_private_resident += resident_bytes(b, n);
                 by_base[reinterpret_cast<uintptr_t>(mbi.AllocationBase)] += n;
             }
         }
@@ -221,6 +221,7 @@ bool process_commit_map(uint64_t arena_lo, uint64_t arena_hi, ProcessCommitMap* 
     (void)arena_lo;
     (void)arena_hi;
     (void)out;
+    (void)with_resident;
     return false;
 #endif
 }

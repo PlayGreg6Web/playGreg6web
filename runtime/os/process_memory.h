@@ -46,6 +46,8 @@ struct ProcessCommitMap {
     uint64_t top_bytes[kTop] = {};
     uint64_t top_base[kTop] = {};
 };
-bool process_commit_map(uint64_t arena_lo, uint64_t arena_hi, ProcessCommitMap* out);
+// `with_resident` false skips the per-page working-set query (the *_resident fields stay 0): that query
+// walks every committed page and costs far more than the region walk itself, so periodic sampling skips it.
+bool process_commit_map(uint64_t arena_lo, uint64_t arena_hi, ProcessCommitMap* out, bool with_resident = true);
 
 }  // namespace playgta6::os

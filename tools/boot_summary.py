@@ -678,6 +678,22 @@ def summarize(report: dict[str, Any], syms: "gs.PeSymbols | None" = None, hard_s
         ga =_d(mb.get("guest_arena"))
         L.append(f"memory: arena peak {_bytes(ga.get('arena_peak_committed'))}, host private "
                  f"{_bytes(mb.get('host_private_bytes'))}, gpu visible {_bytes(mb.get('gpu_visible_bytes'))}")
+    hm = _d(report.get("host_memory"))
+    for tag in ("peak", "end"):
+        hs = _d(hm.get(tag))
+        bd = _d(hs.get("breakdown"))
+        if bd:
+            gp = _d(hs.get("gpu"))
+            L.append(f"host memory {tag}: private {_bytes(_d(hs.get('process')).get('private'))} = arena "
+                     f"{_bytes(bd.get('guest_arena'))} + mimalloc {_bytes(bd.get('mimalloc'))} (journal "
+                     f"{_bytes(bd.get('mimalloc_journal'))}) + stacks {_bytes(bd.get('thread_stacks'))} + unattributed "
+                     f"{_bytes(bd.get('remaining_unattributed'))}"
+                     + (f"; gpu local {_bytes(gp.get('local_usage'))}, non-local {_bytes(gp.get('nonlocal_usage'))}"
+                        if gp else ""))
+    cf = _d(hm.get("compile"))
+    if _n(cf.get("bursts")):
+        L.append(f"compile bursts: {_i(cf.get('bursts'))}, peak +{_bytes(cf.get('max_peak_delta'))} "
+                 f"(retained +{_bytes(cf.get('max_retained_delta'))}), up to {_i(cf.get('max_in_flight'))} in flight")
     gm = _gpu_memory_dict(report)
     rm = _renderer_memory_dict(report)
     if gm or rm:

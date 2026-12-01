@@ -81,6 +81,7 @@
 #include "gpu/native_exec/target_dump_model.h"
 #include "gpu/native_exec/stream_model.h"
 #include "gpu/native_exec/usage_scope_model.h"
+#include "os/host_memory.h"
 #include "os/process_memory.h"
 #include "os/thread_name.h"
 
@@ -91,6 +92,25 @@ namespace {
 // Shader-worker jobs plus async pipeline compiles handed out and not finished (compile_idle()). Signed: a
 // late callback of a torn-down executor may land after the count was reset.
 std::atomic<int64_t> g_compile_pending{0};
+
+// Synchronous pipeline creations in progress (CreateRenderPipeline / CreateComputePipeline on the executor
+// thread). With g_compile_pending they are the "compiles in flight" the host memory attribution measures
+// the private-commit footprint of (os/host_memory.h).
+std::atomic<int64_t> g_compile_sync{0};
+uint64_t compiles_in_flight() {
+    const int64_t n = g_compile_pending.load(std::memory_order_relaxed) + g_compile_sync.load(std::memory_order_relaxed);
+    return n > 0 ? static_cast<uint64_t>(n) : 0;
+}
+struct SyncCompileScope {
+    SyncCompileScope() {
+        g_compile_sync.fetch_add(1, std::memory_order_relaxed);
+        playgta6::os::host_memory_compile_observe(compiles_in_flight());
+    }
+    ~SyncCompileScope() {
+        g_compile_sync.fetch_sub(1, std::memory_order_relaxed);
+        playgta6::os::host_memory_compile_observe(compiles_in_flight());
+    }
+};
 
 // Set on the shader worker threads: a device error raised there is queued for the executor thread
 // instead of touching the stats from a second thread.
@@ -4670,7 +4690,10 @@ struct NativeExecutor::Impl {
         return s;
     }
     void sample_memory(const char* tag = "") {
+        playgta6::os::host_memory_compile_observe(compiles_in_flight());  // every frame: bursts are short
         if (!*tag && !mem_timeline.due((now_ns() - mem_t0_ns) / 1000000ull)) return;
+        playgta6::os::host_memory_set_journal_bytes(stats.journal_bytes);
+        playgta6::os::host_memory_sample_periodic();  // peak private commit for the boot report's host_memory
         mem_timeline.push(memory_sample(tag));
     }
     static void memory_sample_json(std::string& j, const MemorySample& s) {
@@ -7552,7 +7575,10 @@ struct NativeExecutor::Impl {
             ++stats.invalid_pipelines;
         } else if (options.async_pipelines) {
             create_render_async(rd, &e);
-        } else if (!created_valid([&] { e.pipeline = device.CreateRenderPipeline(&rd); })) {
+        } else if (!created_valid([&] {
+                       SyncCompileScope compiling;
+                       e.pipeline = device.CreateRenderPipeline(&rd);
+                   })) {
             e.failed = true;
             e.pipeline = error_render_placeholder();
             ++stats.invalid_pipelines;
@@ -8445,7 +8471,10 @@ struct NativeExecutor::Impl {
             ++stats.invalid_pipelines;
         } else if (options.async_pipelines) {
             create_compute_async(cd, &ce);
-        } else if (!created_valid([&] { ce.pipeline = device.CreateComputePipeline(&cd); })) {
+        } else if (!created_valid([&] {
+                       SyncCompileScope compiling;
+                       ce.pipeline = device.CreateComputePipeline(&cd);
+                   })) {
             ce.failed = true;
             ce.pipeline = error_compute_placeholder();
             ++stats.invalid_pipelines;
