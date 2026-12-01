@@ -262,4 +262,10 @@ inline SubmitSplit submit_split_trigger(uint64_t avg_budget_ns, uint64_t avg_est
     return SubmitSplit::None;
 }
 
+// A compute pass that already holds `max_dispatches` dispatches ends before the next one (0 = never): the pass
+// boundary is where the submit budgets can cut inside what the title recorded as one pass.
+inline bool compute_pass_split_wanted(uint32_t max_dispatches, uint32_t dispatches_in_pass) {
+    return max_dispatches != 0 && dispatches_in_pass >= max_dispatches;
+}
+
 }  // namespace playgta6::gpu::native_exec

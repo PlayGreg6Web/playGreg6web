@@ -2248,6 +2248,51 @@ void test_submit_split_trigger() {
     CHECK(avg_splits == 0 && splits == 3);
 }
 
+// compute_pass_max_dispatches: the pass ends before the dispatch that would exceed the limit; together with the
+// submit budgets a pass of hundreds of dispatches is no longer one unsplittable submit.
+void test_compute_pass_split() {
+    using namespace playgta6::gpu::native_exec;
+    CHECK(!compute_pass_split_wanted(0, 100000));  // 0 = off
+    CHECK(!compute_pass_split_wanted(128, 0));
+    CHECK(!compute_pass_split_wanted(128, 127));
+    CHECK(compute_pass_split_wanted(128, 128));
+
+    // The pack9 pass: 762 dispatches in one pass, ~3 ms each by the recent worst case. The budgets are checked at a
+    // pass boundary (Encoder::cut), over the estimate of the passes encoded so far.
+    constexpr uint64_t ms = 1000000ull;
+    constexpr uint32_t kDispatches = 762;
+    for (const uint32_t limit : {0u, 128u, 64u}) {
+        uint32_t in_pass = 0, passes = 1, splits = 0, max_in_pass = 0, submits = 0;
+        uint64_t worst = 0, max_submit_worst = 0;
+        for (uint32_t d = 0; d < kDispatches; ++d) {
+            if (compute_pass_split_wanted(limit, in_pass)) {
+                ++splits;
+                ++passes;
+                max_in_pass = std::max(max_in_pass, in_pass);
+                in_pass = 0;
+                if (submit_split_trigger(250 * ms, 0, 1000 * ms, worst) != SubmitSplit::None) {
+                    ++submits;
+                    max_submit_worst = std::max(max_submit_worst, worst);
+                    worst = 0;
+                }
+            }
+            ++in_pass;
+            worst += 3 * ms;
+        }
+        max_in_pass = std::max(max_in_pass, in_pass);
+        max_submit_worst = std::max(max_submit_worst, worst);
+        if (limit == 0) {  // one pass, one submit of ~2.3 s by the worst case: the TDR territory
+            CHECK(passes == 1 && splits == 0 && submits == 0 && max_in_pass == kDispatches);
+            CHECK(max_submit_worst == kDispatches * 3 * ms);
+        } else {  // every pass holds at most `limit` dispatches and no submit runs more than a pass past the budget
+            CHECK(max_in_pass == limit);
+            CHECK(splits == (kDispatches - 1) / limit && passes == splits + 1);
+            CHECK(submits >= 1);
+            CHECK(max_submit_worst < 1000 * ms + limit * 3 * ms);
+        }
+    }
+}
+
 // A runtime helper's text in one line: declarations, the @compute line, the entry point and its first statement.
 void test_inline_wgsl_signature() {
     using namespace playgta6::gpu::native_exec;
@@ -3690,6 +3735,7 @@ int main() {
     test_inflight_sub_pipes();
     test_submit_gpu_times();
     test_submit_split_trigger();
+    test_compute_pass_split();
     test_time_split();
     test_inline_wgsl_signature();
     test_dispatch_watch();

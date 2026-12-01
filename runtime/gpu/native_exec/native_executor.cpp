@@ -10402,6 +10402,11 @@ struct NativeExecutor::Impl {
         bool pass_timed = false;
         uint64_t pass_key = 0;
         uint32_t pass_ops = 0;
+        // compute_pass_max_dispatches: dispatches the title put into the open compute pass across its splits, and
+        // whether the pass is being ended by such a split right now (cut() counts the submits made there).
+        uint32_t cpass_dispatches = 0;
+        uint64_t cpass_key = 0;  // its timing key: every part of it is timed under this key (estimate = parts x average part)
+        bool splitting_compute = false;
         void note_pass_timing(bool timed, uint64_t key) {
             pass_timed = timed;
             pass_key = key;
@@ -10464,6 +10469,7 @@ struct NativeExecutor::Impl {
             for (wgpu::CommandBuffer& cb : done) s.queue.Submit(1, &cb);
             s.stats.command_buffers += done.size();
             ++(trigger == SubmitSplit::WorstCase ? s.stats.submit_worst_splits : s.stats.submit_budget_splits);
+            if (splitting_compute) ++s.stats.compute_pass_split_submits;
             s.track_submit(done.size());
             done.clear();
         }
@@ -10664,6 +10670,8 @@ struct NativeExecutor::Impl {
             reset_compute_pass_state();
             cpass = enc.BeginComputePass(&cd);
             note_pass_timing(cd.timestampWrites != nullptr, key);
+            cpass_dispatches = 0;
+            cpass_key = key;
         }
         std::optional<AttachmentSize> swapchain_size() const { return AttachmentSize{s.stream_w, s.stream_h}; }
         // _getActivePassTargetSize
@@ -13532,6 +13540,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         remap_before_dispatch(e);
         if (invalid_binds_block(e, true)) return false;
         e.ensure_compute();
+        compute_pass_split_before(e);
         time_split_before(e, true);
         restore_compute_pipeline(e);
         bind_compute_fit_dummies(e);
@@ -13589,11 +13598,30 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         return 0;
     }
 
+    // compute_pass_max_dispatches: before a dispatch, ends the open compute pass once it holds the limit and begins
+    // a new one with the same state (the bind groups are re-set by the dirty binds, the pipeline by resume_compute).
+    // The pass boundary is also a cut for the submit budgets (Encoder::cut), the point of the split. The new
+    // part is timed under the key of the pass it continues, so a pass's estimate stays parts x the average part
+    // (a key of its own would borrow the average of unrelated short passes and hide the cost from the budgets).
+    void compute_pass_split_before(Encoder& e) {
+        ++e.cpass_dispatches;
+        stats.compute_pass_max_dispatches = std::max<uint64_t>(stats.compute_pass_max_dispatches, e.cpass_dispatches);
+        if (!compute_pass_split_wanted(options.compute_pass_max_dispatches, e.pass_ops) || !e.cpass) return;
+        e.splitting_compute = true;
+        e.end_segment();
+        e.splitting_compute = false;
+        ++stats.compute_pass_splits;
+        e.resume_compute(true, e.cpass_key);
+    }
+
     // --gpu-time-per-dispatch: before a dispatch (compute) or a draw (render), ends the open pass and begins a
     // timed one keyed to the shader about to run, so the pass timestamps land on single shaders. The commands and
     // their state are unchanged (Encoder::end_segment / resume_*); only the pass boundaries move.
     void time_split_before(Encoder& e, bool compute) {
-        if (!options.gpu_time_per_dispatch || !time_ring) return;
+        if (!options.gpu_time_per_dispatch || !time_ring) {
+            ++e.pass_ops;
+            return;
+        }
         uint64_t key = 0;
         if (compute) {
             if (e.active_compute) key = compute_timing_key(*e.active_compute);
@@ -14775,6 +14803,10 @@ std::string NativeExecutor::stats_json() const {
     num("submit_budget_splits", st.submit_budget_splits);
     num("submit_worst_budget_ms", impl_->options.submit_worst_budget_ns / 1000000ull);
     num("submit_worst_splits", st.submit_worst_splits);
+    num("compute_pass_dispatch_limit", impl_->options.compute_pass_max_dispatches);
+    num("compute_pass_splits", st.compute_pass_splits);
+    num("compute_pass_split_submits", st.compute_pass_split_submits);
+    num("compute_pass_max_dispatches", st.compute_pass_max_dispatches);
     num("submit_est_worst_max_ms", st.submit_est_worst_max_ns / 1000000ull);
     num("submits_over_1s", impl_->submit_gpu_times.slow());
     num("recovery_attempts", st.recovery_attempts);

@@ -151,6 +151,12 @@ struct ExecutorOptions {
     // average can still run seconds when they hit their bad case together (a pack9 run: ~15 ms by average,
     // ~3.5 s by worst case, device lost after 2.3 s).
     uint64_t submit_worst_budget_ns = 1000ull * 1000000ull;
+    // A compute pass ends and a new one begins after this many dispatches (--compute-pass-max-dispatches, 0 =
+    // off): the title's state (pipeline, bind groups) carries into the new pass, only the pass boundary moves
+    // (pass boundaries add synchronization, nothing else). The submit budgets above cut at pass boundaries only,
+    // so one pass of hundreds of dispatches (pack9: 762, 270 indirect, device lost after ~2.4 s) was a single
+    // unsplittable submit; with this limit the budgets can split inside it. Render passes are never split here.
+    uint32_t compute_pass_max_dispatches = 128;
     // Usage-scope snapshots (opt-in, --usage-snapshots; usage_scope_model.h): a read-only binding of a
     // resource the same draw / dispatch writes is bound from a copy of its read range taken right before
     // it. Off by default: in the in-world scene of the std-pack --live-executor boot they copy ~950 GB in
@@ -324,6 +330,9 @@ struct ExecutorStats {
     uint64_t debug_gpu_hangs = 0;             // GPU hangs injected on purpose (debug_hang_gpu / PG6_DEBUG_GPU_HANG_AT_FRAME)
     uint64_t submit_budget_splits = 0;        // early submits at a pass boundary (submit_budget_ns)
     uint64_t submit_worst_splits = 0;         // early submits at a pass boundary (submit_worst_budget_ns)
+    uint64_t compute_pass_splits = 0;         // compute passes ended early after compute_pass_max_dispatches dispatches
+    uint64_t compute_pass_split_submits = 0;  // submit_budget_splits + submit_worst_splits that cut at such a boundary
+    uint64_t compute_pass_max_dispatches = 0; // the most dispatches the title put into one compute pass (before any split)
     uint64_t submit_est_max_ns = 0;           // the largest estimated GPU time of one submit
     uint64_t submit_est_worst_max_ns = 0;     // the largest recent-worst-case estimate of one submit
     uint64_t submits_tracked = 0;             // frame submits watched for completion

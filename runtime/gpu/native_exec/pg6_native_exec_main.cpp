@@ -118,6 +118,8 @@ int main(int argc, char** argv) {
             opts.submit_budget_ns = std::strtoull(v, nullptr, 10) * 1000000ull;
         } else if (a == "--submit-worst-budget-ms" && (v = next())) {
             opts.submit_worst_budget_ns = std::strtoull(v, nullptr, 10) * 1000000ull;
+        } else if (a == "--compute-pass-max-dispatches" && (v = next())) {
+            opts.compute_pass_max_dispatches = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
         } else if (a == "--split-passes") {
             opts.split_passes = true;
         } else if (a == "--no-split-passes") {
