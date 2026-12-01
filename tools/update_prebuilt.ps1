@@ -5,7 +5,7 @@
   playable copy is renamed aside and only deleted after the new one is in place, so a failed build never
   breaks it. Writes prebuilt.json (source commit) into the build. Play it with: .\tools\play_native.ps1 -Prebuilt
   With -Web: the same for the browser build (tools/play_local.ps1 -Prebuilt); dir -Dir, else $env:PLAYGTA6_PREBUILT_WEB_DIR,
-  else %LOCALAPPDATA%\playgta6\prebuilt-web. Also needs a shader pack: -ShaderPack, else derived from the std pack (-StdPack / PLAYGTA6_NATIVE_SHADER_PACK, tools/subset_wgsl_pack.py), else PLAYGTA6_SHADER_PACK; and emsdk;
+  else <data root>\prebuilt-web (-DataRoot / $env:PLAYGTA6_DATA_ROOT), else %LOCALAPPDATA%\playgta6\prebuilt-web. Also needs a shader pack: -ShaderPack, else derived from the std pack (-StdPack / PLAYGTA6_NATIVE_SHADER_PACK, tools/subset_wgsl_pack.py), else PLAYGTA6_SHADER_PACK; and emsdk;
   reuses the lift cache and the previous object cache.
   Smoke gate (native): after the build, one headless ~75 s menu-flow boot (--live-executor, no window) runs from the new copy; it is
   swapped in only if it reached presents > 0 and ended on no fault or a known hard stop (tools/prebuilt_smoke.py). Otherwise the old
@@ -18,7 +18,7 @@
   .\tools\update_prebuilt.ps1            # builds the checked-out commit
   .\tools\update_prebuilt.ps1 -Dir H:\pg6-play
 .NOTES
-  Target: -Dir, else $env:PLAYGTA6_PREBUILT_DIR, else %LOCALAPPDATA%\playgta6\prebuilt. Needs PLAYGTA6_EXE and GTA6_GAME_DIR
+  Target: -Dir, else $env:PLAYGTA6_PREBUILT_DIR, else <data root>\prebuilt (-DataRoot / $env:PLAYGTA6_DATA_ROOT), else %LOCALAPPDATA%\playgta6\prebuilt. Needs PLAYGTA6_EXE and GTA6_GAME_DIR
   (or -Exe/-GameDir); the shader pack is only needed at play time. Intermediates not needed to run are removed.
 #>
 param(
@@ -31,17 +31,20 @@ param(
     [switch]$SkipSmoke,
     [switch]$StockDawn,
     [switch]$FetchWinSdk,
+    [string]$DataRoot = "",
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot "data_root.ps1")
+Set-Pg6DataRoot $DataRoot
 . (Join-Path $PSScriptRoot "prebuilt_swap.ps1")  # Invoke-Native (stderr-safe native calls) and Invoke-PrebuiltSwap
 if ($Web) {
     # Windows PowerShell 5.1 turns any native stderr line (python progress such as "[plan] ...") into a terminating error under "Stop";
     # every native call below is checked via $LASTEXITCODE, so do not stop on stderr.
     $ErrorActionPreference = "Continue"
     $PrebuiltDir = if ($PSBoundParameters.ContainsKey("Dir")) { $Dir } else { $env:PLAYGTA6_PREBUILT_WEB_DIR }
-    if (-not $PrebuiltDir) { $PrebuiltDir = Join-Path $env:LOCALAPPDATA "playgta6\prebuilt-web" }
+    if (-not $PrebuiltDir) { $PrebuiltDir = Get-Pg6DataDir "prebuilt-web" }
     if (-not $Exe -or -not $GameDir) { throw "Pass -Exe and -GameDir (or set PLAYGTA6_EXE / GTA6_GAME_DIR)." }
     # Browser pack: explicit -ShaderPack wins. Else derive one from the full native (std) pack: same stages, v1 (the web
     # preloader reads v1 only and holds the pack in memory), per-shader cap 256 KiB, total cap 1.6 GB, stages of the
@@ -99,7 +102,7 @@ if ($Web) {
     Invoke-Native python (Join-Path $PSScriptRoot "prebuilt_web.py") info --prebuilt $target --repo $repo
     return
 }
-if (-not $Dir) { $Dir = Join-Path $env:LOCALAPPDATA "playgta6\prebuilt" }
+if (-not $Dir) { $Dir = Get-Pg6DataDir "prebuilt" }
 if (-not $Exe -or -not $GameDir) { throw "Pass -Exe and -GameDir (or set PLAYGTA6_EXE / GTA6_GAME_DIR)." }
 $Dir = [IO.Path]::GetFullPath($Dir)
 $tmp = "$Dir.new"; $old = "$Dir.old"

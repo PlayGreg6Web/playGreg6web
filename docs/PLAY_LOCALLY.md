@@ -24,7 +24,7 @@ stale and opens the game window. Add `-FreshSetup` to see the setup screens agai
 If it stops or crashes, see [WHEN_IT_CRASHES.md](WHEN_IT_CRASHES.md) for where the report is and what to send.
 
 **Play without compiling (prebuilt).** `tools\update_prebuilt.ps1` builds once into a folder (default
-`%LOCALAPPDATA%\playgta6\prebuilt`, or `-Dir` / `PLAYGTA6_PREBUILT_DIR`) into a temp dir and swaps it in only when the
+`%LOCALAPPDATA%\playgta6\prebuilt` or `<PLAYGTA6_DATA_ROOT>\prebuilt`, or `-Dir` / `PLAYGTA6_PREBUILT_DIR`) into a temp dir and swaps it in only when the
 build succeeded, so your playable copy is never broken; it records the source commit in `prebuilt.json`. Before the swap (native) it runs a ~75 s headless smoke boot from the new copy (`--live-executor`, menu-flow, no window) and swaps only if it reached presents > 0 and ended without a fault or on a known hard stop (`tools/prebuilt_smoke.py`); otherwise the old copy stays, the new build is left as `<dir>.new` and the stop line and run dir are printed (exit 3). `-SkipSmoke` opts out; `-DryRun` prints the plan. The browser build has no headless smoke boot (its build-only check is the gate).
 
 **Patched Dawn (recommended; the default when it can be built).** The native prebuilt uses the patched Dawn (`third_party/dawn/*.patch`; in a
@@ -128,6 +128,40 @@ Nothing past that point has been seen yet.
   `emsdk activate 7.0.1`). The native path does not need emsdk.
 - `run directory ... already exists`: that run name was used before; drop `-Name` (a unique name is generated) or pick
   another.
+
+## Moving the data to another drive (`PLAYGTA6_DATA_ROOT`)
+
+Everything the tools and the runtime keep per user lives under `%LOCALAPPDATA%\playgta6` and can reach 100 GB. One variable
+moves all of it: set `PLAYGTA6_DATA_ROOT` (or pass `-DataRoot <dir>` to `play_native.ps1` / `play_local.ps1` /
+`update_prebuilt.ps1`, `--data-root <dir>` to `run_native_boot.py`, `build_native_boot.py` and `saves.py`) and each folder
+below is used as `<root>\<same name>` instead of `%LOCALAPPDATA%\playgta6\<name>`. Unset, nothing changes.
+
+| Folder under the root | What |
+|---|---|
+| `cache` (`objcache`, `objcache-lift`, `objcache-lift-shards`, `objcache-recomp`, `objcache-targets`, `native-exec`, `wasm_obj_cache`) | build caches, the largest part; `PLAYGTA6_CACHE_ROOT` ([BUILD_CACHING.md](BUILD_CACHING.md)) still wins over `<root>\cache` |
+| `prebuilt`, `prebuilt-web`, `runs\<prebuilt name>` | `update_prebuilt.ps1` builds and the runs made from them |
+| `saves`, `recordings`, `screenshots` | native saves, `-Record` files, F12 PNGs |
+| `dawn-cache`, `pipeline-warm`, `winsdk-26100` | GPU shader/pipeline caches, the fetched Windows SDK |
+| `keymap.ini`, `native_window.ini`, `boot.lock` | key bindings, remembered window state, the boot lock |
+| `nb-<hash>` | short build dirs used for deep checkouts on Windows |
+
+Any single override still wins over the root: `PLAYGTA6_OBJ_CACHE` / `--cache-dir`, `PLAYGTA6_LIFT_CACHE`,
+`PLAYGTA6_RECOMP_CACHE`, `PLAYGTA6_PREBUILT_DIR`, `PLAYGTA6_PREBUILT_WEB_DIR`, `PLAYGTA6_SAVE_DIR` / `--save-dir`,
+`PG6_BOOT_LOCK_DIR`, `--dawn-cache`, `--keymap`. A variable that still points at the old folder keeps using the old folder,
+so unset it.
+
+To move what already exists (close the game first):
+
+```powershell
+.\tools\move_data_root.ps1 -To D:\pg6-data -DryRun    # what would move, free space on D:, nothing changed
+.\tools\move_data_root.ps1 -To D:\pg6-data            # robocopy /MOVE, then prints the variable to set
+setx PLAYGTA6_DATA_ROOT "D:\pg6-data"                 # new PowerShell windows pick it up
+```
+
+The script refuses while `playgta6_boot`, `pg6_native_exec` or `play_native` runs, when the target is not empty
+(`-Resume` continues an interrupted move), or when source and target contain each other. It never sets the variable itself.
+The `nb-<hash>` build directories stay where they are (CMake build trees keep absolute paths and are rebuilt from the caches;
+delete them, or pass `-IncludeBuildDirs`). Cache folders that live elsewhere (`PLAYGTA6_CACHE_ROOT`, `pg6nb-objcache*`) are not touched.
 
 ---
 

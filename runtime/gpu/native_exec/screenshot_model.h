@@ -21,6 +21,8 @@
 #include <system_error>
 #include <vector>
 
+#include "os/data_root.h"
+
 namespace playgta6::gpu::native_exec {
 
 // ---- PNG encoder ----
@@ -194,9 +196,11 @@ inline bool parse_screenshot_at(const std::string& text, std::vector<uint64_t>* 
     return true;
 }
 
-// %LOCALAPPDATA%\playgta6\screenshots (Windows), $XDG_DATA_HOME / ~/.local/share elsewhere. Empty if unknown.
+// <PLAYGTA6_DATA_ROOT>/screenshots when a data root is set, else %LOCALAPPDATA%\playgta6\screenshots (Windows),
+// $XDG_DATA_HOME / ~/.local/share elsewhere. Empty if unknown.
 inline std::filesystem::path default_screenshot_dir() {
     namespace fs = std::filesystem;
+    if (auto rooted = playgta6::os::data_root_subdir("screenshots"); !rooted.empty()) return rooted;
     if (const char* la = std::getenv("LOCALAPPDATA"); la && *la) return fs::path(la) / "playgta6" / "screenshots";
     if (const char* x = std::getenv("XDG_DATA_HOME"); x && *x) return fs::path(x) / "playgta6" / "screenshots";
     if (const char* h = std::getenv("HOME"); h && *h) return fs::path(h) / ".local" / "share" / "playgta6" / "screenshots";

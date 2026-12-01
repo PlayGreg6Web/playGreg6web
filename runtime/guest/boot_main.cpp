@@ -323,7 +323,7 @@ struct Options {
     bool gpu_time_split = false;    // --gpu-time-split: per-pipeline GPU timing inside a pass (native executor)
     std::string gpu_time_log;       // --gpu-time-log <file>: with --window, a gpu_time snapshot line per second
     std::string live_digest;        // --live-digest <file>: per-frame replay digests from the live executor
-    std::string dawn_cache;         // --dawn-cache: Dawn blob cache root ("off" disables; default %LOCALAPPDATA%/playgta6/dawn-cache)
+    std::string dawn_cache;         // --dawn-cache: Dawn blob cache root ("off" disables; default <PLAYGTA6_DATA_ROOT>/dawn-cache, else %LOCALAPPDATA%/playgta6/dawn-cache)
     uint64_t dawn_cache_max_mb = 2048;  // --dawn-cache-max-mb: LRU cap of the title's cache directory (0 = unbounded)
     std::string pipeline_replay;    // --pipeline-replay <file|off>: pipeline descriptor replay file (default beside the Dawn cache)
     int64_t pipeline_replay_threads = -1;  // --pipeline-replay-threads N: background replay builders (0 = record only)

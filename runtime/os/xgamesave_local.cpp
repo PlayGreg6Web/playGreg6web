@@ -1,5 +1,7 @@
 #include "os/xgamesave_local.h"
 
+#include "os/data_root.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -417,7 +419,10 @@ std::string root_under_base(const char* app) {
 }
 }  // namespace
 
-std::string default_save_dir() { return root_under_base("playgta6"); }
+std::string default_save_dir() {
+    if (const auto rooted = playgta6::os::data_root_subdir("saves"); !rooted.empty()) return rooted.string();
+    return root_under_base("playgta6");
+}
 
 std::string legacy_save_dir() { return root_under_base("playgta6web"); }
 

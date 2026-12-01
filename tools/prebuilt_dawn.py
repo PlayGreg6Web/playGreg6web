@@ -7,7 +7,7 @@
 
 Patched Dawn (third_party/dawn/*.patch, `-DPLAYGTA6_DAWN_PATCHED=ON`) needs the Windows SDK 10.0.26100 or newer. It is
 chosen by default when one is found: PLAYGTA6_WINSDK_DIR (a folder from tools/fetch_winsdk_nuget.py), the default fetch
-folder %LOCALAPPDATA%\\playgta6\\winsdk-26100, or a system install. Otherwise the decision says `fetch_needed` (the script
+folder <PLAYGTA6_DATA_ROOT>\\winsdk-26100 / %LOCALAPPDATA%\\playgta6\\winsdk-26100, or a system install. Otherwise the decision says `fetch_needed` (the script
 offers the download) and, if that is declined or impossible, falls back to stock Dawn with the reason logged. An explicit
 -DPLAYGTA6_DAWN_PATCHED=ON/OFF in PLAYGTA6_CMAKE_ARGS is respected. CI and default developer builds never go through here.
 """
@@ -22,6 +22,9 @@ import shlex
 import sys
 from pathlib import Path
 from typing import Mapping, Sequence
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import data_root  # noqa: E402
 
 MIN_SDK = (10, 0, 26100)
 PATCHED_FLAG = "-DPLAYGTA6_DAWN_PATCHED"
@@ -73,6 +76,9 @@ def system_sdk(env: Mapping[str, str]) -> tuple[Path, str] | None:
 
 
 def default_fetch_dir(env: Mapping[str, str]) -> Path:
+    rooted = data_root.data_subdir("winsdk-26100", env)
+    if rooted is not None:
+        return rooted
     base = env.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
     return Path(base) / "playgta6" / "winsdk-26100"
 

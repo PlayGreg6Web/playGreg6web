@@ -30,6 +30,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "os/data_root.h"
+
 namespace playgta6::gpu::native_exec {
 
 struct BlobCacheStats {
@@ -53,8 +55,10 @@ struct BlobCacheStats {
 
 class BlobCache {
 public:
-    // "<LOCALAPPDATA>/playgta6/dawn-cache" (XDG cache / ~/.cache elsewhere); "" when no base exists.
+    // "<PLAYGTA6_DATA_ROOT>/dawn-cache" when a data root is set, else "<LOCALAPPDATA>/playgta6/dawn-cache"
+    // (XDG cache / ~/.cache elsewhere); "" when no base exists.
     static std::string default_root() {
+        if (const auto rooted = playgta6::os::data_root_subdir("dawn-cache"); !rooted.empty()) return rooted.string();
         std::string base;
 #if defined(_WIN32)
         if (const char* v = std::getenv("LOCALAPPDATA")) base = v;

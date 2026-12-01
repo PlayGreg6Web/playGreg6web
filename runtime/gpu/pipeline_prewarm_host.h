@@ -3,7 +3,7 @@
 // Native side of the pipeline prewarm (backlog 27): the warm list file and the background builder.
 //
 // The warm list lives outside git in a per-title cache directory beside the object / lift caches
-// (%LOCALAPPDATA%/playgta6/pipeline-warm/<title>.pg6w; ~/.cache/playgta6/pipeline-warm elsewhere;
+// (%LOCALAPPDATA%/playgta6/pipeline-warm/<title>.pg6w; ~/.cache/playgta6/pipeline-warm elsewhere; <PLAYGTA6_DATA_ROOT>/pipeline-warm when set;
 // `--pipeline-warm-list <path>` overrides, "off" disables). It holds shader pack keys only, never game bytes.
 //
 // Boot: prewarm_host_configure() loads the file into pipeline_prewarm() (a missing or corrupt file is

@@ -33,7 +33,7 @@ through its own response file). C++ sources compile with `/MP` (MSBuild is other
 within a project), and `--delete-ir` drops the IR of cache hits too.
 
 Object cache: `--cache-dir`, else `PLAYGTA6_OBJ_CACHE`, else `<cache root>/objcache` (`PLAYGTA6_CACHE_ROOT`, default
-`%LOCALAPPDATA%/playgta6/cache`; `$XDG_CACHE_HOME`/`~/.cache` elsewhere): outside every
+`<PLAYGTA6_DATA_ROOT>/cache`, else `%LOCALAPPDATA%/playgta6/cache`; `$XDG_CACHE_HOME`/`~/.cache` elsewhere): outside every
 checkout (game-derived objects never land in a repository), so agent worktrees reuse each
 other's objects. Entries are `<sha256 key>.obj|.o`, written to a unique temporary and renamed
 into place; a `<entry>.lock` file (kept fresh by a heartbeat, broken when stale) makes
@@ -76,6 +76,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import data_root  # noqa: E402
 
 SCHEMA_VERSION = 1
 # Bump whenever retarget_ir changes its output (part of the object cache key).
@@ -331,7 +334,7 @@ TMP_STALE_S = 24 * 3600.0  # temporaries of a killed compile are removed by a tr
 
 def default_cache_dir(env: Mapping[str, str] | None = None, windows: bool | None = None) -> Path:
     """`PLAYGTA6_OBJ_CACHE`, else `<cache root>/objcache` (tools/cache_root.py: `PLAYGTA6_CACHE_ROOT`,
-    default `%LOCALAPPDATA%/playgta6/cache`, `$XDG_CACHE_HOME`/`~/.cache` elsewhere)."""
+    default `<PLAYGTA6_DATA_ROOT>/cache`, else `%LOCALAPPDATA%/playgta6/cache`, `$XDG_CACHE_HOME`/`~/.cache` elsewhere)."""
     import cache_root  # noqa: PLC0415
     return cache_root.obj_cache(env, windows)
 
@@ -1096,9 +1099,10 @@ def main(argv: Sequence[str] | None = None, runner: CommandRunner = run_command)
     parser.add_argument("--llvm-bin", type=Path, default=None)
     parser.add_argument(
         "--cache-dir", type=Path, default=None,
-        help=f"object cache shared by all checkouts (default ${CACHE_ENV}, else "
-        "%%LOCALAPPDATA%%/playgta6/objcache on Windows, ~/.cache/playgta6/objcache elsewhere)",
+        help=f"object cache shared by all checkouts (default ${CACHE_ENV}, else <cache root>/objcache: "
+        "$PLAYGTA6_CACHE_ROOT, else <data root>/cache, else %%LOCALAPPDATA%%/playgta6/cache; see tools/cache_root.py)",
     )
+    data_root.add_data_root_arg(parser)
     parser.add_argument(
         "--cache-max-gb", type=float, default=None,
         help=f"trim the cache to this size after a build (default ${CACHE_MAX_ENV} or "
@@ -1114,6 +1118,7 @@ def main(argv: Sequence[str] | None = None, runner: CommandRunner = run_command)
     parser.add_argument("--keep-going", action="store_true")
     parser.add_argument("--json", action="store_true", help="print a JSON summary")
     args = parser.parse_args(argv)
+    data_root.apply_data_root_arg(args.data_root)
 
     def say(msg: str) -> None:
         print(msg, file=sys.stderr, flush=True)

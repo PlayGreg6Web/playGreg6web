@@ -8,6 +8,7 @@ Names use the store encoding: [a-z0-9_-] stay, 'A'-'Z' -> '^a'-'^z', others -> %
 <root> defaults to %LOCALAPPDATA%\\playgta6\\saves (the native runtime's default; ~/Library/Application
 Support/playgta6/saves, $XDG_DATA_HOME or ~/.local/share/playgta6/saves elsewhere). list/export fall back
 to the legacy %LOCALAPPDATA%\\playgta6web\\saves when the canonical root has no saves (and say so).
+With `PLAYGTA6_DATA_ROOT` (or `--data-root DIR` before the command) set, the default is `<data root>/saves`.
 The zip format is in docs/SAVE_ZIP_FORMAT.md.
 
   saves.py list   [--root DIR]
@@ -26,6 +27,9 @@ import os
 import shutil
 import sys
 import zipfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import data_root  # noqa: E402
 
 FORMAT = "pg6-saves"
 FORMAT_VERSION = 1
@@ -123,6 +127,9 @@ def _app_data_base():
 
 def default_root():
     """Canonical save root; must match default_save_dir() in runtime/os/xgamesave_local.cpp."""
+    rooted = data_root.data_subdir("saves")
+    if rooted is not None:
+        return str(rooted)
     base = _app_data_base()
     return os.path.join(base, "playgta6", "saves") if base else "pg6-saves"
 
@@ -670,6 +677,7 @@ def cmd_migrate(args):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description="List, export and import native save containers.")
+    data_root.add_data_root_arg(p)
     sub = p.add_subparsers(dest="cmd", required=True)
     for name in ("list", "export", "import"):
         s = sub.add_parser(name)
@@ -689,6 +697,7 @@ def main(argv=None):
     s.add_argument("--force", action="store_true")
     s.add_argument("--dry-run", action="store_true")
     args = p.parse_args(argv)
+    data_root.apply_data_root_arg(args.data_root)
     try:
         return {"list": cmd_list, "export": cmd_export, "import": cmd_import, "migrate": cmd_migrate}[args.cmd](args)
     except SaveError as e:

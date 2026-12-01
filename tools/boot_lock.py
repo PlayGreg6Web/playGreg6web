@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Machine-wide boot lock: one game boot at a time per PC, so parallel agents do not skew timings or trip watchdogs.
 
-A lock file `<dir>/boot.lock` (default %LOCALAPPDATA%\\playgta6, else ~/.cache/playgta6) is created atomically
+A lock file `<dir>/boot.lock` (default $PLAYGTA6_DATA_ROOT, else %LOCALAPPDATA%\\playgta6, else ~/.cache/playgta6) is created atomically
 (O_CREAT|O_EXCL) and holds JSON {pid, started, name}. A lock whose PID is dead, or whose PID now belongs to a process
 that started after the lock was taken (PID reuse), is stale and is broken.
 Opt out with --no-boot-lock or PG6_NO_BOOT_LOCK=1 (intentional parallel runs).
@@ -36,6 +36,9 @@ import time
 from pathlib import Path
 from typing import Mapping
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import data_root  # noqa: E402
+
 DEFAULT_TIMEOUT_MIN = 60.0
 DEFAULT_EXPECTED_S = 300.0  # ETA estimate for a holder or ticket that did not say how long it needs
 PRIORITIES = ("normal", "interactive")
@@ -48,6 +51,9 @@ REUSE_SLACK_S = 5.0  # a live PID created this long after the lock was taken is 
 def lock_dir(env: Mapping[str, str]) -> Path:
     if env.get("PG6_BOOT_LOCK_DIR"):
         return Path(env["PG6_BOOT_LOCK_DIR"])
+    root = data_root.data_root(env)
+    if root is not None:
+        return root
     base = env.get("LOCALAPPDATA")
     return Path(base) / "playgta6" if base else Path.home() / ".cache" / "playgta6"
 
@@ -460,7 +466,7 @@ def wait_free(directory: Path, timeout_s: float, poll_s: float = 2.0, out=None) 
 def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) -> int:
     env = os.environ if env is None else env
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--dir", type=Path, help="lock directory (default: $PG6_BOOT_LOCK_DIR, then LOCALAPPDATA\\playgta6, then ~/.cache/playgta6)")
+    ap.add_argument("--dir", type=Path, help="lock directory (default: $PG6_BOOT_LOCK_DIR, then $PLAYGTA6_DATA_ROOT, then LOCALAPPDATA\\playgta6, then ~/.cache/playgta6)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     st = sub.add_parser("status", help="print who holds the lock (exit 0 free, 1 held)")
     st.add_argument("--json", action="store_true")

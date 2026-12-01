@@ -70,7 +70,7 @@ def cache_root(env=None):
     if env.get("PLAYGTA6_NATIVE_EXEC_CACHE"):
         return Path(env["PLAYGTA6_NATIVE_EXEC_CACHE"])
     import build_native_boot  # the #1639 object-cache location
-    return build_native_boot.default_cache_dir().parent / "native-exec"
+    return build_native_boot.default_cache_dir(env).parent / "native-exec"
 
 
 def find_cmake():

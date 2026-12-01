@@ -2,6 +2,8 @@
 #include "gpu/pipeline_pending_table.h"
 #include "os/thread_name.h"
 
+#include "os/data_root.h"
+
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -25,17 +27,21 @@ std::atomic<uint32_t> g_busy_builds{0};  // builds let through while the pump wa
 }  // namespace
 
 std::string default_warm_list_path(const std::string& title) {
-    std::string base;
+    fs::path dir = playgta6::os::data_root_subdir("pipeline-warm");  // PLAYGTA6_DATA_ROOT, when set
+    if (dir.empty()) {
+        std::string base;
 #if defined(_WIN32)
-    if (const char* v = std::getenv("LOCALAPPDATA")) base = v;
+        if (const char* v = std::getenv("LOCALAPPDATA")) base = v;
 #else
-    if (const char* v = std::getenv("XDG_CACHE_HOME")) {
-        base = v;
-    } else if (const char* h = std::getenv("HOME")) {
-        base = std::string(h) + "/.cache";
-    }
+        if (const char* v = std::getenv("XDG_CACHE_HOME")) {
+            base = v;
+        } else if (const char* h = std::getenv("HOME")) {
+            base = std::string(h) + "/.cache";
+        }
 #endif
-    if (base.empty()) return "";
+        if (base.empty()) return "";
+        dir = fs::path(base) / "playgta6" / "pipeline-warm";
+    }
     std::string name;
     for (char c : title) {
         const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
@@ -43,7 +49,7 @@ std::string default_warm_list_path(const std::string& title) {
         name += ok ? c : '_';
     }
     if (name.empty() || name == "." || name == "..") name = "title";
-    return (fs::path(base) / "playgta6" / "pipeline-warm" / (name + ".pg6w")).string();
+    return (dir / (name + ".pg6w")).string();
 }
 
 bool read_warm_list_file(const std::string& path, std::vector<uint8_t>* out) {

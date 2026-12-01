@@ -1,7 +1,8 @@
 """One canonical root for every build cache (object, lift, shard lift, recomp, targets, wasm objects).
 
 `PLAYGTA6_CACHE_ROOT` (a directory, or `auto` = `<fixed drive with the most free space>:/playgta6-cache`
-on Windows), else `%LOCALAPPDATA%/playgta6/cache` (`$XDG_CACHE_HOME`/`~/.cache` elsewhere). Below it:
+on Windows), else `<PLAYGTA6_DATA_ROOT>/cache` (tools/data_root.py), else `%LOCALAPPDATA%/playgta6/cache`
+(`$XDG_CACHE_HOME`/`~/.cache` elsewhere). Below it:
 
     objcache  objcache-lift  objcache-lift-shards  objcache-recomp  objcache-targets  wasm_obj_cache
 
@@ -18,6 +19,8 @@ import string
 import sys
 from pathlib import Path
 from typing import Callable, Mapping
+
+import data_root
 
 ROOT_ENV = "PLAYGTA6_CACHE_ROOT"
 OBJ_ENV = "PLAYGTA6_OBJ_CACHE"
@@ -58,6 +61,9 @@ def cache_root(env: Mapping[str, str] | None = None, windows: bool | None = None
             return auto
     elif value:
         return Path(value).expanduser()
+    rooted = data_root.data_subdir("cache", env)
+    if rooted is not None:
+        return rooted
     return _local_base(env, windows) / "playgta6" / "cache"
 
 

@@ -32,6 +32,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boot_summary as bs  # noqa: E402
+import data_root  # noqa: E402
 import guest_symbols as gs  # noqa: E402
 
 COLUMNS = ["time", "run", "commit", "preset", "duration", "ended", "stop", "hard_stop", "max_screen", "fps_p50", "fps_p5",
@@ -337,8 +338,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--root", action="append", default=None, help="directory holding build dirs (repeatable)")
     ap.add_argument("--pattern", default="pg6*", help="build dir name glob under each --root (default pg6*)")
     la = os.environ.get("LOCALAPPDATA")
-    ap.add_argument("--prebuilt-dir", default=str(Path(la) / "playgta6") if la else None,
-                    help="prebuilt runs root (default %%LOCALAPPDATA%%/playgta6)")
+    data = data_root.data_root()
+    ap.add_argument("--prebuilt-dir", default=str(data) if data else (str(Path(la) / "playgta6") if la else None),
+                    help="prebuilt runs root (default $PLAYGTA6_DATA_ROOT, else %%LOCALAPPDATA%%/playgta6)")
     ap.add_argument("--since", help="ISO date/time or Nd / Nh")
     ap.add_argument("--format", choices=("md", "csv"), default="md")
     ap.add_argument("--group-by", choices=("commit",))

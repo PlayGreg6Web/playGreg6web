@@ -13,6 +13,8 @@
   -Prebuilt: play the ready-made build in $env:PLAYGTA6_PREBUILT_DIR (default %LOCALAPPDATA%\playgta6\prebuilt, made by tools/update_prebuilt.ps1) with -TrustBuild; never builds, prints its source commit and how far behind origin/main it is.
   -InputScript <preset> (e.g. menu-to-ingame) plays that script first, then your real keyboard/pad takes over: at the end of the script or at your first key/pad press, whichever comes first (logged as "input: script finished, host input active"). Without it (-InputScript none, the default) only you play.
   -Keymap <file> rebinds keys/mouse (default %LOCALAPPDATA%\playgta6\keymap.ini, written on first run; see docs).
+  -DataRoot <dir> (or env PLAYGTA6_DATA_ROOT) keeps every %LOCALAPPDATA%\playgta6 folder (caches, saves, prebuilt, runs, recordings,
+  screenshots, dawn-cache, ...) under <dir> with the same subfolder names; individual overrides still win. tools\move_data_root.ps1 moves existing data.
   -BcpackTables <file>: your own BCPack table file (default $env:PLAYGTA6_BCPACK_TABLES); without it BCPack textures fail E_NOTIMPL. The layout is checked first (tools/check_bcpack_tables.py), the harness logs "BCPack tables: ..." at startup. The repo never ships or creates the file: docs/BCPACK.md "How to enable".
   -BrowserProfile: playgta6_boot --browser-profile (env PG6_BROWSER_PROFILE=1 does the same): every knob that serves a Chrome Wasm64 ceiling at its browser-fitting value in one switch (table: runtime/guest/browser_profile.h); knobs you set yourself (-ExtraArgs, env) win; the boot report's browser_profile block lists the effective values. Off by default.
   -SkipShader <hash[]>: each hash becomes its own --skip-shader (the native executor skips every draw/dispatch of that shader). -SafeSkips adds the built-in list of known GPU-hang shaders ($SafeSkipShaders in this script). -ExtraArgs <string[]>: further playgta6_boot options, appended verbatim after `--`.
@@ -46,6 +48,7 @@ param(
     [switch]$NoBootLock,
     [switch]$Update,
     [switch]$Prebuilt,
+    [string]$DataRoot = "",
     [switch]$Prewarm,
     [object[]]$SkipShader = @(),
     [switch]$SafeSkips,
@@ -79,6 +82,7 @@ play_native.ps1: build (if stale) and play natively.
   -Record        save real input to %LOCALAPPDATA%\playgta6\recordings   -Keymap <file>  rebind keys
   -BcpackTables <file>  your own BCPack table file (default env PLAYGTA6_BCPACK_TABLES); without it BCPack textures fail E_NOTIMPL. Docs: docs/BCPACK.md
   -Prebuilt      play the ready-made build (no compile; refresh it with tools\update_prebuilt.ps1)
+  -DataRoot DIR  keep all per-user data (caches, saves, prebuilt, ...) under DIR (env PLAYGTA6_DATA_ROOT; tools\move_data_root.ps1)
   -Prewarm       before playing: compile the pack's recorded pipelines into the play run's Dawn cache (pg6_native_exec --prewarm-only --title <exe name>; fails unless an earlier run recorded them). Docs: docs/PLAY_LOCALLY.md "Pipeline prewarm"
   -SkipShader h1,h2  skip these shader hashes (one --skip-shader each; quote them: '0x...')
   -SafeSkips     skip the known GPU-hang shader (until the translator fix #2435 lands)
@@ -94,9 +98,11 @@ play_native.ps1: build (if stale) and play natively.
     exit 0
 }
 $repo = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot "data_root.ps1")
+Set-Pg6DataRoot $DataRoot
 if ($Prebuilt) {
     if ($Update) { throw "-Prebuilt never rebuilds or updates; run tools\update_prebuilt.ps1 to refresh the build." }
-    $pdir = if ($env:PLAYGTA6_PREBUILT_DIR) { $env:PLAYGTA6_PREBUILT_DIR } else { Join-Path $env:LOCALAPPDATA "playgta6\prebuilt" }
+    $pdir = if ($env:PLAYGTA6_PREBUILT_DIR) { $env:PLAYGTA6_PREBUILT_DIR } else { Get-Pg6DataDir "prebuilt" }
     $pjson = Join-Path $pdir "prebuilt.json"
     if (-not (Test-Path -LiteralPath $pjson)) { throw "No prebuilt build at $pdir (prebuilt.json missing). Create it with tools\update_prebuilt.ps1." }
     $BuildDir = $pdir; $TrustBuild = $true
@@ -109,7 +115,7 @@ if ($Prebuilt) {
         if ($LASTEXITCODE -eq 0 -and "$n" -match '^\d+$') { $behind = $n }
     } catch { }
     Write-Host "[prebuilt] $pdir built from $pc ($behind commits behind origin/main). Refresh: .\tools\update_prebuilt.ps1"
-    $RunsDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "playgta6\runs\$(Split-Path -Leaf ([IO.Path]::GetFullPath($pdir)))" } else { "$([IO.Path]::GetFullPath($pdir).TrimEnd('\/'))-runs" }
+    $RunsDir = if (Get-Pg6DataDir "runs") { Get-Pg6DataDir "runs\$(Split-Path -Leaf ([IO.Path]::GetFullPath($pdir)))" } else { "$([IO.Path]::GetFullPath($pdir).TrimEnd('\/'))-runs" }
     Write-Host "[prebuilt] runs go to $RunsDir (the prebuilt itself is never written)"
     try { & python (Join-Path $PSScriptRoot "prebuilt_dawn.py") describe --prebuilt $pdir } catch { }  # "Dawn: patched (...)" / stock, if recorded
     if ($DryRun) { Write-Host "[dry-run] python tools/prebuilt_stale.py --prebuilt $pdir --repo $repo" }
@@ -164,8 +170,8 @@ if ($Prewarm) {
     $dawnCache = Get-ExtraArg "--dawn-cache"
     if ($dawnCache -eq "off") { throw "-Prewarm: -ExtraArgs has '--dawn-cache off', so the play run has no Dawn cache to warm." }
     if (-not $dawnCache) {
-        if (-not $env:LOCALAPPDATA) { throw "-Prewarm: LOCALAPPDATA is not set; pass -ExtraArgs '--dawn-cache','<dir>' (the same dir for the play run)." }
-        $dawnCache = Join-Path $env:LOCALAPPDATA "playgta6\dawn-cache"
+        $dawnCache = Get-Pg6DataDir "dawn-cache"
+        if (-not $dawnCache) { throw "-Prewarm: LOCALAPPDATA and PLAYGTA6_DATA_ROOT are not set; pass -ExtraArgs '--dawn-cache','<dir>' (the same dir for the play run)." }
     }
     $replayFile = Get-ExtraArg "--pipeline-replay"
     if ($replayFile -eq "off") { throw "-Prewarm: -ExtraArgs has '--pipeline-replay off', so nothing is recorded to prewarm from." }

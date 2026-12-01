@@ -8,6 +8,7 @@
 #include <fstream>
 #include <string_view>
 
+#include "os/data_root.h"
 #include "os/game_input.h"
 #include "os/window_hotkeys.h"
 
@@ -478,6 +479,9 @@ bool load_keymap(const std::string& explicit_path, Keymap& out, std::vector<std:
     bool create_default = false;
     if (!explicit_path.empty()) {
         path = explicit_path;
+    } else if (const std::string root = playgta6::os::data_root_override(); !root.empty()) {
+        path = fs::path(root) / "keymap.ini";
+        create_default = true;
     } else {
         std::string local_buf;
 #ifdef _MSC_VER

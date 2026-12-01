@@ -49,6 +49,7 @@ What produced these numbers:
 Every tool (`build_native_boot.py`, `run_native_boot.py`, `run_browser_boot.py`, `update_prebuilt.ps1`,
 `play_native`/`play_local`, `trim_caches.py`) derives its cache dirs from one root, `tools/cache_root.py`:
 `PLAYGTA6_CACHE_ROOT` (a directory, or `auto` = `<drive with most free space>:\playgta6-cache`), else
+`<PLAYGTA6_DATA_ROOT>\cache` when the one data root is set ([PLAY_LOCALLY.md](PLAY_LOCALLY.md), "Moving the data to another drive"), else
 `%LOCALAPPDATA%\playgta6\cache`. Below it: `objcache`, `objcache-lift`, `objcache-lift-shards`,
 `objcache-recomp`, `objcache-targets` and `wasm_obj_cache` (`PLAYGTA6_WASM_CACHE`, `off` = per build dir).
 Explicit `--cache-dir` / `PLAYGTA6_OBJ_CACHE` / per-cache env vars still win. Earlier locations

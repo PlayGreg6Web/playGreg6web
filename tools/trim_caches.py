@@ -38,6 +38,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import data_root  # noqa: E402
+
 GB = 1 << 30
 DEFAULT_BUDGET_GB = {"obj": 40.0, "lift": 20.0, "shard": 24.0, "recomp": 5.0, "targets": 1.0,
                      "wasm": 20.0, "dawn": 2.0}
@@ -139,8 +142,9 @@ def discover(env: Mapping[str, str], repo: Path = REPO_ROOT, extra_objs: Sequenc
     local = env.get("LOCALAPPDATA")
     base = Path(local) if local else (Path(env["XDG_CACHE_HOME"]) if env.get("XDG_CACHE_HOME")
                                       else Path.home() / ".cache")
-    roots.append(CacheRoot("dawn", base / "playgta6" / "dawn-cache"))
-    pw = base / "playgta6" / "prebuilt-web"
+    app = data_root.data_root(env) or base / "playgta6"  # PLAYGTA6_DATA_ROOT replaces <base>/playgta6
+    roots.append(CacheRoot("dawn", app / "dawn-cache"))
+    pw = app / "prebuilt-web"
     try:
         with os.scandir(pw) as it:
             roots.append(CacheRoot("wasm", pw / "build" / "wasm_obj_cache"))

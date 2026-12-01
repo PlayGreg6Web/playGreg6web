@@ -59,7 +59,7 @@ bool parse_keymap(const std::string& text, Keymap& out, std::vector<std::string>
 std::string default_keymap_text();
 
 // Loads the keymap for a run. `explicit_path` (--keymap) must exist; otherwise
-// %LOCALAPPDATA%\playgta6\keymap.ini is used and written with the defaults when missing.
+// <PLAYGTA6_DATA_ROOT>\keymap.ini when that is set, else %LOCALAPPDATA%\playgta6\keymap.ini is used and written with the defaults when missing.
 // Returns false with `errors` set when the file cannot be read or is invalid.
 bool load_keymap(const std::string& explicit_path, Keymap& out, std::vector<std::string>& errors, std::string& used_path);
 

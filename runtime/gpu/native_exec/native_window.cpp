@@ -1,6 +1,7 @@
 #include "gpu/native_exec/native_window.h"
 
 #include "gpu/native_exec/window_layout.h"
+#include "os/data_root.h"
 #include "os/raw_mouse.h"
 #include "os/window_hotkeys.h"
 
@@ -64,6 +65,7 @@ void adjust_rect_for_dpi(RECT* r, DWORD style, UINT dpi) {
 }
 
 std::wstring state_path() {
+    if (const auto rooted = playgta6::os::data_root_subdir("native_window.ini"); !rooted.empty()) return rooted.wstring();
     wchar_t buf[MAX_PATH * 2];
     const DWORD cap = static_cast<DWORD>(sizeof buf / sizeof buf[0]);
     const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, cap);
@@ -84,7 +86,8 @@ bool load_state(SavedWindowState* out) {
 void save_state(const SavedWindowState& st) {
     const std::wstring p = state_path();
     if (p.empty()) return;
-    CreateDirectoryW(p.substr(0, p.find_last_of(L'\\')).c_str(), nullptr);
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(p).parent_path(), ec);
     std::ofstream f(p, std::ios::binary | std::ios::trunc);
     if (f) f << format_window_state(st);
 }

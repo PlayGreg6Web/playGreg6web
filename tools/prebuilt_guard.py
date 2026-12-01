@@ -9,8 +9,12 @@ refuse_inside_prebuilt().
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Mapping
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import data_root  # noqa: E402
 
 MANIFEST = "prebuilt.json"
 
@@ -41,9 +45,12 @@ def refuse_inside_prebuilt(path: Path | str, what: str = "delete") -> None:
 
 
 def runs_root(prebuilt: Path, env: Mapping[str, str] | None = None) -> Path:
-    """Where runs of `prebuilt` go: <LOCALAPPDATA>/playgta6/runs/<name>, else the sibling <dir>-runs."""
+    """Where runs of `prebuilt` go: <data root>/runs/<name>, else <LOCALAPPDATA>/playgta6/runs/<name>, else the sibling <dir>-runs."""
     env = os.environ if env is None else env
     prebuilt = Path(prebuilt).resolve()
+    rooted = data_root.data_subdir("runs", env)
+    if rooted is not None:
+        return rooted / prebuilt.name
     la = env.get("LOCALAPPDATA")
     if la:
         return Path(la) / "playgta6" / "runs" / prebuilt.name

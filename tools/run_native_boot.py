@@ -20,7 +20,8 @@ What it does, in order:
    lifts and stores the result (the 2 most recent entries are kept, `PLAYGTA6_LIFT_CACHE_KEEP`);
    the harness (`python tools/build_native_boot.py
    <build-dir>/program --keep-going --delete-ir --debug-info`, objects from the machine-wide cache
-   shared by all checkouts, or `--cache-dir DIR` / `PLAYGTA6_OBJ_CACHE`;
+   shared by all checkouts, or `--cache-dir DIR` / `PLAYGTA6_OBJ_CACHE` (`--data-root DIR` / `PLAYGTA6_DATA_ROOT` moves
+   every per-user location, see tools/data_root.py);
    the PDB lets `--profile` name runtime functions) when the binary is missing or older than the
    program manifest, any `runtime/` source or `tools/build_native_boot.py`. Only stale stages run, in dependency order (a rebuilt stage makes
    the later ones stale). `--rebuild` forces all, `--no-build` fails instead of building,
@@ -99,6 +100,7 @@ import screen_flow  # noqa: E402
 import screen_timeline  # noqa: E402
 import stop_message  # noqa: E402
 import clean_build_dirs  # noqa: E402
+import data_root  # noqa: E402
 import build_guard  # noqa: E402
 import boot_lock  # noqa: E402
 import host_load  # noqa: E402
@@ -245,17 +247,23 @@ def find_shader_pack(repo: Path, env: Mapping[str, str]) -> tuple[Path | None, s
 
 
 def default_save_root(env: Mapping[str, str]) -> Path:
-    """Persistent save directory for --play: $PLAYGTA6_SAVE_DIR, else %LOCALAPPDATA%/playgta6/saves
-    (~/.local/share/playgta6/saves elsewhere)."""
+    """Persistent save directory for --play: $PLAYGTA6_SAVE_DIR, else `<data root>/saves`, else
+    %LOCALAPPDATA%/playgta6/saves (~/.local/share/playgta6/saves elsewhere)."""
     if env.get(SAVE_DIR_ENV):
         return Path(env[SAVE_DIR_ENV])
+    rooted = data_root.data_subdir("saves", env)
+    if rooted is not None:
+        return rooted
     local = env.get("LOCALAPPDATA")
     base = Path(local) if local else Path.home() / ".local" / "share"
     return base / "playgta6" / "saves"
 
 
 def default_recordings_dir(env: Mapping[str, str]) -> Path:
-    """Where --record-input recordings go: %LOCALAPPDATA%/playgta6/recordings."""
+    """Where --record-input recordings go: `<data root>/recordings`, else %LOCALAPPDATA%/playgta6/recordings."""
+    rooted = data_root.data_subdir("recordings", env)
+    if rooted is not None:
+        return rooted
     local = env.get("LOCALAPPDATA")
     base = Path(local) if local else Path.home() / ".local" / "share"
     return base / "playgta6" / "recordings"
@@ -361,7 +369,8 @@ def choose_build_dir(repo: Path, requested: Path | None, env: Mapping[str, str],
     """The build directory, and a note when the default was replaced by a short per-checkout one.
 
     An explicit --build-dir is always honored. On Windows the default `<repo>/work/native-boot` is
-    replaced by `%LOCALAPPDATA%/playgta6/nb-<hash of repo path>` (or `<drive>:/pg6b/<hash>`) when
+    replaced by `<data root>/nb-<hash of repo path>` when a data root is set, else
+    `%LOCALAPPDATA%/playgta6/nb-<hash of repo path>` (or `<drive>:/pg6b/<hash>`), when
     its deepest generated path would exceed `limit` (MAX_PATH trouble in deep agent worktrees).
     """
     if requested is not None:
@@ -372,7 +381,11 @@ def choose_build_dir(repo: Path, requested: Path | None, env: Mapping[str, str],
         return default, None
     digest = hashlib.sha256(str(repo.resolve()).lower().encode("utf-8")).hexdigest()[:10]
     local = env.get("LOCALAPPDATA")
-    short = Path(local) / "playgta6" / f"nb-{digest}" if local else Path(f"{default.drive or 'C:'}/pg6b") / digest
+    rooted = data_root.data_subdir(f"nb-{digest}", env)
+    if rooted is not None:
+        short = rooted
+    else:
+        short = Path(local) / "playgta6" / f"nb-{digest}" if local else Path(f"{default.drive or 'C:'}/pg6b") / digest
     note = (f"note: default build dir {default} is too long for Windows "
             f"({len(str(default)) + BUILD_SUBPATH_BUDGET} > {limit} chars); using {short}")
     return short, note
@@ -998,6 +1011,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     p.add_argument("--cache-dir", type=Path,
                    help="object cache (default: build_native_boot's machine-wide cache, $PLAYGTA6_OBJ_CACHE)")
+    data_root.add_data_root_arg(p)
     p.add_argument("--rebuild", action="store_true", help="rebuild every stage")
     p.add_argument("--rebuild-program", action="store_true",
                    help="regenerate the lifted program even when the stamps say it is current")
@@ -1052,10 +1066,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--record-input", nargs="?", const="auto", metavar="FILE",
                    help="with --play: record the real keyboard/pad input as an --input-script file (replay it with "
                         "--input-script; deterministic by present index). Without FILE: "
-                        "%%LOCALAPPDATA%%/playgta6/recordings/<name>.txt")
+                        "%%LOCALAPPDATA%%/playgta6/recordings/<name>.txt, or <data root>/recordings")
     p.add_argument("--keymap", metavar="FILE",
-                   help="with --play: key/mouse rebinding file (default: %%LOCALAPPDATA%%/playgta6/keymap.ini, "
-                        "written with the defaults on first run)")
+                   help="with --play: key/mouse rebinding file (default: %%LOCALAPPDATA%%/playgta6/keymap.ini "
+                        "or <data root>/keymap.ini, written with the defaults on first run)")
     p.add_argument("--fresh-setup", action="store_true",
                    help="with --play: a new empty save directory, so the setup screens appear again")
     p.add_argument("--bcpack-tables", type=Path, metavar="FILE",
@@ -1123,6 +1137,7 @@ def main(argv: Sequence[str] | None = None, runner: Runner = run_command,
         args = build_arg_parser().parse_args(argv)
     except SystemExit as exc:
         return 0 if exc.code in (0, None) else 2
+    data_root.apply_data_root_arg(args.data_root, env)
     extra = args.extra[1:] if args.extra[:1] == ["--"] else args.extra
     if env is os.environ and runner is run_command:  # real runs only: free disk under PLAYGTA6_MIN_FREE_GB trims the caches first
         import trim_caches  # noqa: PLC0415

@@ -7,7 +7,7 @@
 .NOTES
   Stop: close the Chrome window or press Ctrl+C here; the server stops with this script.
   At the end it prints the one-line Stopped/Crashed verdict (tools/stop_message.py) from the run's boot-report.json; on a crash send that run dir (docs/WHEN_IT_CRASHES.md).
-  -Prebuilt: play the build made by tools/update_prebuilt.ps1 -Web (dir: -PrebuiltDir, else $env:PLAYGTA6_PREBUILT_WEB_DIR, else %LOCALAPPDATA%\playgta6\prebuilt-web; -BuildDir is ignored). Never builds (-TrustBuild semantics); prints its source commit and how far behind origin/main it is.
+  -Prebuilt: play the build made by tools/update_prebuilt.ps1 -Web (dir: -PrebuiltDir, else $env:PLAYGTA6_PREBUILT_WEB_DIR, else <data root>\prebuilt-web (-DataRoot / $env:PLAYGTA6_DATA_ROOT), else %LOCALAPPDATA%\playgta6\prebuilt-web; -BuildDir is ignored). Never builds (-TrustBuild semantics); prints its source commit and how far behind origin/main it is.
   -StreamShaders [-StreamPack file]: serve the FULL std pack (WGPK v2 + .reflect.json; -StreamPack, else $env:PLAYGTA6_NATIVE_SHADER_PACK) with HTTP Range and open the page with ?streamShaders=1 (staged by hard link into a separate dir). With -Prebuilt this is the default when that pack exists; -NoStreamShaders forces the staged v1 subset.
   -LowRam / -NoLowRam: force 16 GB low-RAM browser mode ON/OFF (V8 lazy/no-tier-up Wasm flags, bounded pthread pool=4 & build/link jobs, Range-streamed v2 shaders when available, ramProfile=low; 100% lossless). Auto-enabled when host RAM <= 20 GB unless -NoLowRam is passed.
   -SkipShader <hash[]>: each hash becomes its own --skip-shader (appended as ?skipShaders=... to quarantine draws/dispatches). -SafeSkips forwards --safe-skips (?safeSkips=1, known GPU-hang shader 0x1d5ef96dc60f41ea).
@@ -43,6 +43,7 @@ param(
     [switch]$SkipShaderRepack,
     [switch]$AllowStale,
     [switch]$Update,
+    [string]$DataRoot = "",
     [switch]$DryRun
 )
 # Windows PowerShell 5.1 turns every native stderr line (git/python progress, the boot log) into a terminating error under "Stop"
@@ -50,6 +51,8 @@ param(
 # stop on stderr; cmdlets that must fail loudly carry -ErrorAction Stop and checks use throw.
 $ErrorActionPreference = "Continue"
 $repo = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot "data_root.ps1")
+Set-Pg6DataRoot $DataRoot
 $LowRamThresholdGb = 20.0
 function Get-HostRamGb {
     if ($env:PLAYGTA6_HOST_RAM_GB) {
@@ -85,13 +88,13 @@ if ($LowRam) {
 if ($Update) { & python (Join-Path $PSScriptRoot "repo_update.py") update --repo $repo }
 & python (Join-Path $PSScriptRoot "repo_update.py") check --repo $repo
 if ($Prebuilt) {
-    if (-not $PrebuiltDir) { $PrebuiltDir = Join-Path $env:LOCALAPPDATA "playgta6\prebuilt-web" }
+    if (-not $PrebuiltDir) { $PrebuiltDir = Get-Pg6DataDir "prebuilt-web" }
     $PrebuiltDir = [System.IO.Path]::GetFullPath($PrebuiltDir)
     if (-not (Test-Path -LiteralPath (Join-Path $PrebuiltDir "prebuilt.json"))) {
         throw "No prebuilt build in $PrebuiltDir. Create it with: .\tools\update_prebuilt.ps1 -Web"
     }
     $TrustBuild = $true
-    $RunsDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "playgta6\runs\$(Split-Path -Leaf $PrebuiltDir)" } else { "$($PrebuiltDir.TrimEnd('\/'))-runs" }
+    $RunsDir = if (Get-Pg6DataDir "runs") { Get-Pg6DataDir "runs\$(Split-Path -Leaf $PrebuiltDir)" } else { "$($PrebuiltDir.TrimEnd('\/'))-runs" }
     Write-Host "[prebuilt] runs go to $RunsDir (the prebuilt itself is never written)"
     & python (Join-Path $PSScriptRoot "prebuilt_web.py") info --prebuilt $PrebuiltDir --repo $repo
     if ($DryRun) { Write-Host "[dry-run] python tools/prebuilt_stale.py --prebuilt $PrebuiltDir --repo $repo --web" }
