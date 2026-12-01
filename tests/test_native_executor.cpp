@@ -3462,7 +3462,7 @@ void test_pipeline_replay() {
             std::vector<uint8_t> out;
             std::string err;
             ok = ex.read_buffer(9810, 0, 16, &out, &err) && out.size() == 16 && std::memcmp(out.data(), want, 16) == 0;
-            if (!ok) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            if (!ok || replay_field(ex, "recorded") < 2) std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         return ok;
     };

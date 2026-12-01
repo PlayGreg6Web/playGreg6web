@@ -7592,7 +7592,7 @@ struct NativeExecutor::Impl {
     void create_render_async(const wgpu::RenderPipelineDescriptor& rd, RenderPipelineEntry* e) {
         auto state = std::make_shared<PendingPipe>();
         std::shared_ptr<ReplayCapture> cap = replay_capture(&rd, nullptr);
-        if (join_replay(cap, *state)) {
+        if (join_replay(cap, state)) {
             e->pending = std::move(state);
             ++stats.async_pipelines;
             return;
@@ -7616,7 +7616,7 @@ struct NativeExecutor::Impl {
     void create_compute_async(const wgpu::ComputePipelineDescriptor& cd, ComputePipelineEntry* e) {
         auto state = std::make_shared<PendingPipe>();
         std::shared_ptr<ReplayCapture> cap = replay_capture(nullptr, &cd);
-        if (join_replay(cap, *state)) {
+        if (join_replay(cap, state)) {
             e->pending = std::move(state);
             ++stats.async_pipelines;
             return;
@@ -7685,13 +7685,23 @@ struct NativeExecutor::Impl {
         return std::string(enc.begin(), enc.end());
     }
     // True: `state` waits on a replay compile of the title descriptor (its own creation is not made).
-    bool join_replay(const std::shared_ptr<ReplayCapture>& cap, PendingPipe& state) {
+    bool join_replay(const std::shared_ptr<ReplayCapture>& cap, const std::shared_ptr<PendingPipe>& pending) {
+        PendingPipe& state = *pending;
         if (!cap || !replay_run || replay_run->active.load() == 0) return false;
         std::shared_ptr<PipeTicket> ticket;
         if (join_table.claim_title(replay_key(cap->first), &ticket) != JoinTable<JoinedPipe>::TitleClaim::Joined) return false;
         state.join = std::move(ticket);
         state.on_join_success = [rec = replay_rec, cap] { replay_commit(*rec, *cap); };
+        joined_unsettled.push_back(pending);
         return true;
+    }
+    // A joined pipeline is recorded when its outcome is taken (PendingPipe::ready); one the title never uses
+    // would wait for that forever, so poll() takes the finished ones.
+    std::vector<std::shared_ptr<PendingPipe>> joined_unsettled;
+    void settle_joined() {
+        joined_unsettled.erase(std::remove_if(joined_unsettled.begin(), joined_unsettled.end(),
+                                              [](const std::shared_ptr<PendingPipe>& p) { return p->ready(); }),
+                               joined_unsettled.end());
     }
     std::thread replay_save_thread;
 
@@ -14493,6 +14503,7 @@ uint32_t NativeExecutor::execute(const uint8_t* data, size_t len) {
 bool NativeExecutor::poll() {
     const uint64_t t0 = Impl::now_ns();
     impl_->instance.ProcessEvents();
+    impl_->settle_joined();
     if (impl_->gpu_stall_stop.load(std::memory_order_acquire)) impl_->fail_stall();  // the stall watch ended the run
     if (impl_->lost) impl_->ensure_device();  // a driver reset between batches: rebuild now, not at the next packet
     if (impl_->fatal) return false;           // not recoverable: end the run (fault record in stats_json)
