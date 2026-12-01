@@ -179,6 +179,13 @@ Known divergences, to be closed or documented as they come up:
   hash for a render pipeline (else the vertex shader's), the compute shader's hash for a compute
   pipeline, `0` for a pass without a pipeline (the v1 clearing pass) or an inline-WGSL shader. A pass
   that switches pipelines is attributed entirely to the first one; nothing is split or estimated.
+- `--gpu-time-split` also times the executor's own GPU work under reserved keys (`gpu_time.h` `GpuHelper`; the boot report's
+  `gpu_time.helpers`, `gpu_time_top.py` prints them with ms and count per frame, and `--log` / `--phase` per phase): depth and
+  norm16 twin refresh passes are timed whole, the storage-alias kernels are their own segment of the title's compute pass, and
+  the copies (read-back, title `CopyTexture`, pending clears, input capture, usage/alias snapshots, present blit) are bracketed by
+  two timestamp-only compute passes. Only without a pass open and with a free query pair; otherwise the region goes untimed.
+  Timestamps drain the pipeline, so read the helper share as an upper bound and the title shaders as a lower bound. The report's
+  GPU total then includes the helpers (the plain table sums title passes only).
 - `--gpu-time-per-dispatch` (live boot, `--window`) finds which shader a long pass belongs to on an adapter without
   timestamps inside passes: before every compute dispatch, and before a render draw of another pipeline, the open
   pass is ended and a new one begun (the executor's `end_segment` / `resume_*`, which carry the bind groups, pipeline and

@@ -41,6 +41,28 @@ class GpuTimeTop(unittest.TestCase):
         self.assertEqual(g.summarize(rep, top=1)["rows"][0]["hash"], "0xb")
         self.assertIn("per-dispatch run", g.render(s))
 
+    def test_helpers_split(self):
+        rep = {"gpu_time": {"available": True, "total_ns": 4_000_000, "other": {"passes": 0, "total_ns": 0},
+                            "top": [{"hash": "0xa", "kind": "render", "passes": 2, "total_ns": 3_000_000, "max_ns": 400_000}],
+                            "helpers": [{"name": "depth_twin", "passes": 10, "total_ns": 800_000, "max_ns": 100_000},
+                                        {"name": "readback_copy", "passes": 4, "total_ns": 200_000, "max_ns": 100_000}]}}
+        s = g.summarize(rep)
+        self.assertEqual([h["name"] for h in s["helpers"]], ["depth_twin", "readback_copy"])
+        self.assertAlmostEqual(s["helpers_ms"], 1.0)
+        self.assertAlmostEqual(s["helpers"][0]["share"], 0.2)
+        self.assertIn("25.0% of the GPU time is ours", g.render(s))
+
+    def test_phase_helper_deltas(self):
+        def snap(t_ms, presents, total, h_ns, h_n):
+            return {"t_ms": t_ms, "presents": presents, "gpu_time": {"available": True, "total_ns": total, "top": [],
+                    "helpers": [{"name": "depth_twin", "passes": h_n, "total_ns": h_ns}]}}
+        rows = g.load_log("\n".join(__import__("json").dumps(d) for d in [
+            snap(1000, 10, 1_000_000, 100_000, 10), snap(2000, 30, 5_000_000, 1_100_000, 50)]) + "\n")
+        p = g.phase(rows, 1, 2)
+        self.assertAlmostEqual(p["helpers"][0]["ms_per_frame"], 0.05)
+        self.assertAlmostEqual(p["helpers"][0]["count_per_frame"], 2.0)
+        self.assertAlmostEqual(p["helpers_share"], 0.25)
+
     def test_phase_deltas(self):
         def snap(t_ms, presents, total, a_ns, a_n, b_ns, b_n):
             return {"t_ms": t_ms, "presents": presents, "gpu_time": {"available": True, "total_ns": total, "top": [

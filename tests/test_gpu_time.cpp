@@ -121,6 +121,23 @@ int main() {
     for (int i = 0; i < 100; ++i) dec.record(0x8, GpuPassKind::Compute, 500000000ull);
     CHECK(dec.lookup(0x8, GpuPassKind::Compute, &ds) && ds.recent_max_ns == 500000000ull);  // a steady 500 ms stays
 
+    // Helper keys: named, always get a row (even with the table full of shader keys), and stay out of the top lists.
+    GpuTimeTable ht;
+    for (uint64_t h = 1; h <= GpuTimeTable::kMaxKeys; ++h) ht.record(h, GpuPassKind::Compute, 10);
+    ht.record(gpu_helper_key(GpuHelper::DepthTwin), GpuPassKind::Render, 700);
+    ht.record(gpu_helper_key(GpuHelper::DepthTwin), GpuPassKind::Render, 300);
+    ht.record(gpu_helper_key(GpuHelper::Readback), GpuPassKind::Copy, 50);
+    CHECK(std::string(gpu_helper_name(gpu_helper_key(GpuHelper::DepthTwin))) == "depth_twin");
+    CHECK(gpu_helper_name(0x1d5ef96dc60f41eaull) == nullptr);
+    for (const auto& e : ht.top(2000)) CHECK(gpu_helper_name(e.hash) == nullptr);
+    const std::string hj = ht.json(4);
+    CHECK(has(hj, "\"helpers\": [{"));
+    CHECK(has(hj, "\"name\": \"depth_twin\", \"passes\": 2, \"total_ns\": 1000, \"max_ns\": 700"));
+    CHECK(has(hj, "\"name\": \"readback_copy\", \"passes\": 1, \"total_ns\": 50"));
+    GpuTimeTable nh;
+    nh.record(0x5, GpuPassKind::Compute, 10);
+    CHECK(has(nh.json(), "\"helpers\": []"));
+
     if (g_failures == 0) std::printf("test_gpu_time: ok\n");
     return g_failures == 0 ? 0 : 1;
 }

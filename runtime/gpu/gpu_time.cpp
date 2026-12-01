@@ -16,6 +16,23 @@ const char* gpu_pass_kind_name(GpuPassKind k) {
     return "?";
 }
 
+const char* gpu_helper_name(uint64_t key) {
+    if ((key & ~0xFFFFull) != kGpuHelperKeyBase) return nullptr;
+    switch (static_cast<GpuHelper>(key & 0xFFFFull)) {
+    case GpuHelper::DepthTwin: return "depth_twin";
+    case GpuHelper::NormTwin: return "norm16_twin";
+    case GpuHelper::AliasKernel: return "alias_kernel";
+    case GpuHelper::UsageSnapshot: return "usage_snapshot";
+    case GpuHelper::Readback: return "readback_copy";
+    case GpuHelper::TitleCopy: return "title_copy";
+    case GpuHelper::PendingClear: return "pending_clear";
+    case GpuHelper::InputsCopy: return "inputs_copy";
+    case GpuHelper::Present: return "present";
+    case GpuHelper::Count: break;
+    }
+    return nullptr;
+}
+
 GpuTimeTable& gpu_time_table() {
     static GpuTimeTable t;
     return t;
@@ -60,7 +77,7 @@ void GpuTimeTable::record(uint64_t hash, GpuPassKind kind, uint64_t ns) {
     auto it = map_.find(k);
     if (it != map_.end()) {
         s = &it->second;
-    } else if (map_.size() < kMaxKeys) {
+    } else if (map_.size() < kMaxKeys || gpu_helper_name(hash)) {  // a helper key always gets its row
         keys_[k] = {hash, kind};
         s = &map_[k];
     }
@@ -119,6 +136,7 @@ std::vector<GpuTimeTable::Entry> GpuTimeTable::sorted(size_t n, bool by_max) con
         std::lock_guard<std::mutex> lock(mu_);
         for (const auto& e : map_) {
             const auto& k = keys_.at(e.first);
+            if (gpu_helper_name(k.first)) continue;
             v.push_back({k.first, k.second, e.second});
         }
     }
@@ -183,7 +201,20 @@ std::string GpuTimeTable::json(size_t top_n) const {
         }
         return l;
     };
-    o += list(top(top_n)) + "], \"top_by_max\": [" + list(top_by_max(top_n));
+    o += list(top(top_n)) + "], \"top_by_max\": [" + list(top_by_max(top_n)) + "], \"helpers\": [";
+    bool first = true;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (const auto& e : map_) {
+            const auto& k = keys_.at(e.first);
+            const char* hn = gpu_helper_name(k.first);
+            if (!hn) continue;
+            o += std::string(first ? "" : ", ") + "{\"name\": \"" + hn + "\", \"passes\": " +
+                 std::to_string(e.second.passes) + ", \"total_ns\": " + std::to_string(e.second.total_ns) +
+                 ", \"max_ns\": " + std::to_string(e.second.max_ns) + "}";
+            first = false;
+        }
+    }
     return o + "]}";
 }
 

@@ -48,11 +48,33 @@ def summarize(report: dict[str, Any], top: int = 20, by: str = "total") -> dict[
             "share": (t / total) if total else 0.0,
         })
     other = g.get("other") or {}
+    helpers = _helper_rows(g.get("helpers"), total)
     return {
+        "helpers": helpers, "helpers_ms": sum(h["total_ms"] for h in helpers),
         "available": True, "by": by, "per_dispatch": bool(g.get("per_dispatch")), "total_ms": total / 1e6, "frames_measured": g.get("frames_measured", 0),
         "frames_skipped": g.get("frames_skipped", 0), "passes_skipped": g.get("passes_skipped", 0),
         "other_ms": int(other.get("total_ns", 0)) / 1e6, "other_passes": other.get("passes", 0), "rows": rows,
     }
+
+
+def _helper_rows(raw: Any, total_ns: int, base: Any = None, frames: int = 0) -> list[dict[str, Any]]:
+    """The executor's own work (--gpu-time-split: `helpers` of gpu_time), minus `base` (an earlier snapshot's list)."""
+    prev = {h.get("name"): h for h in (base or []) if isinstance(h, dict)}
+    out = []
+    for h in raw or []:
+        if not isinstance(h, dict):
+            continue
+        o = prev.get(h.get("name"), {})
+        t = int(h.get("total_ns", 0)) - int(o.get("total_ns", 0))
+        n = int(h.get("passes", 0)) - int(o.get("passes", 0))
+        if n <= 0 and t <= 0:
+            continue
+        out.append({"name": h.get("name"), "passes": n, "total_ms": t / 1e6,
+                    "avg_us": (t / n / 1e3) if n else 0.0, "share": (t / total_ns) if total_ns > 0 else 0.0,
+                    "ms_per_frame": (t / 1e6 / frames) if frames else 0.0,
+                    "count_per_frame": (n / frames) if frames else 0.0})
+    out.sort(key=lambda r: (-r["total_ms"], str(r["name"])))
+    return out
 
 
 def load_log(text: str) -> list[dict[str, Any]]:
@@ -101,11 +123,14 @@ def phase(rows: list[dict[str, Any]], t0: float, t1: float, top: int = 15) -> di
     total = int(gb.get("total_ns", 0)) - int(ga.get("total_ns", 0))
     frames = int(b.get("presents", 0)) - int((a or {}).get("presents", 0))
     secs = (int(b.get("t_ms", 0)) - int((a or {}).get("t_ms", 0))) / 1000.0
+    helpers = _helper_rows(gb.get("helpers"), total, ga.get("helpers"), frames)
     rows_out = [{"hash": d["hash"], "kind": d["kind"], "passes": d["passes"], "total_ms": d["total_ns"] / 1e6,
                  "ms_per_frame": (d["total_ns"] / 1e6 / frames) if frames else 0.0,
                  "share": (d["total_ns"] / total) if total > 0 else 0.0} for d in deltas[:top]]
     return {"available": True, "seconds": secs, "presents": frames, "total_ms": total / 1e6,
             "gpu_ms_per_frame": (total / 1e6 / frames) if frames else 0.0, "rows": rows_out,
+            "helpers": helpers, "helpers_ms": sum(h["total_ms"] for h in helpers),
+            "helpers_share": (sum(h["total_ms"] for h in helpers) * 1e6 / total) if total > 0 else 0.0,
             "dominant": bool(rows_out) and rows_out[0]["share"] >= 0.5}
 
 
@@ -119,7 +144,20 @@ def render_phase(name: str, p: dict[str, Any]) -> str:
     for r in p["rows"]:
         out.append("%-20s %-8s %8d %10.3f %9.4f %5.1f%%" % (
             r["hash"], r["kind"], r["passes"], r["total_ms"], r["ms_per_frame"], r["share"] * 100))
+    out += _render_helpers(p["helpers"], p["total_ms"])
     return "\n".join(out) + "\n"
+
+
+def _render_helpers(helpers: list[dict[str, Any]], total_ms: float) -> list[str]:
+    if not helpers:
+        return []
+    ours = sum(h["total_ms"] for h in helpers)
+    out = ["runtime helpers (--gpu-time-split; %.1f%% of the GPU time is ours):" % (100.0 * ours / total_ms if total_ms > 0 else 0.0),
+           "%-16s %8s %10s %9s %9s %9s %6s" % ("helper", "count", "total_ms", "avg_us", "ms/frame", "count/fr", "share")]
+    for h in helpers:
+        out.append("%-16s %8d %10.3f %9.1f %9.4f %9.2f %5.1f%%" % (
+            h["name"], h["passes"], h["total_ms"], h["avg_us"], h["ms_per_frame"], h["count_per_frame"], h["share"] * 100))
+    return out
 
 
 def render(s: dict[str, Any]) -> str:
@@ -134,6 +172,7 @@ def render(s: dict[str, Any]) -> str:
             r["hash"], r["kind"], r["passes"], r["total_ms"], r["avg_us"], r["max_us"], r["share"] * 100))
     if s["other_passes"]:
         out.append("(untracked: %s passes, %.3f ms)" % (s["other_passes"], s["other_ms"]))
+    out += _render_helpers(s["helpers"], s["total_ms"])
     return "\n".join(out) + "\n"
 
 

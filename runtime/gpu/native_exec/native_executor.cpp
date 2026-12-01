@@ -6731,7 +6731,7 @@ struct NativeExecutor::Impl {
     // per mip/layer, so the pass about to run reads the depth written so far. With the encoder (`e`, its
     // command list known), a twin no pass reads before its texture's next depth write stays stale: it is
     // copied at the boundary of a pass that reads it (the depth unchanged since), not after every write.
-    void refresh_depth_twins(wgpu::CommandEncoder& enc, const Encoder* e = nullptr) {
+    void refresh_depth_twins(wgpu::CommandEncoder& enc, const Encoder* e = nullptr, Encoder* timer = nullptr) {
         const bool look = e && e->cmds && e->idx < e->cmds->size();
         for (auto sit = depth_twin_sources.begin(); sit != depth_twin_sources.end();) {
             const uint32_t id = *sit;
@@ -6777,6 +6777,9 @@ struct NativeExecutor::Impl {
                         wgpu::RenderPassDescriptor rp{};
                         rp.colorAttachmentCount = 1;
                         rp.colorAttachments = &ca;
+                        wgpu::PassTimestampWrites tw{};
+                        if (helper_pass(timer, d3d12_guest::GpuHelper::DepthTwin, d3d12_guest::GpuPassKind::Render, &tw))
+                            rp.timestampWrites = &tw;
                         wgpu::RenderPassEncoder pass = enc.BeginRenderPass(&rp);
                         pass.SetPipeline(pipe);
                         pass.SetBindGroup(0, device.CreateBindGroup(&bd));
@@ -6788,7 +6791,7 @@ struct NativeExecutor::Impl {
                 ++stats.depth_float_copies;
             }
         }
-        refresh_norm_twins(enc);
+        refresh_norm_twins(enc, timer);
     }
 
     // ---- norm16 twins ----
@@ -6880,7 +6883,7 @@ struct NativeExecutor::Impl {
     }
 
     // Before every pass begins (no pass open): re-copy each stale norm16 twin, one pass per mip/layer.
-    void refresh_norm_twins(wgpu::CommandEncoder& enc) {
+    void refresh_norm_twins(wgpu::CommandEncoder& enc, Encoder* timer = nullptr) {
         for (auto sit = norm_twin_sources.begin(); sit != norm_twin_sources.end();) {
             auto tit = textures.find(*sit);
             if (tit == textures.end()) { sit = norm_twin_sources.erase(sit); continue; }
@@ -6917,6 +6920,9 @@ struct NativeExecutor::Impl {
                     wgpu::RenderPassDescriptor rp{};
                     rp.colorAttachmentCount = 1;
                     rp.colorAttachments = &ca;
+                    wgpu::PassTimestampWrites tw{};
+                    if (helper_pass(timer, d3d12_guest::GpuHelper::NormTwin, d3d12_guest::GpuPassKind::Render, &tw))
+                        rp.timestampWrites = &tw;
                     wgpu::RenderPassEncoder pass = enc.BeginRenderPass(&rp);
                     pass.SetPipeline(pipe);
                     pass.SetBindGroup(0, device.CreateBindGroup(&bd));
@@ -10636,7 +10642,7 @@ struct NativeExecutor::Impl {
                 return;
             }
             end_active();
-            s.refresh_depth_twins(enc, this);
+            s.refresh_depth_twins(enc, this, this);
             wgpu::RenderPassColorAttachment a = s.swapchain_attachment(
                 target, render_pass_opened ? LoadOp::Load : LoadOp::Clear, StoreOp::Store, s.clear_color);
             wgpu::RenderPassDescriptor rp{};
@@ -10661,7 +10667,7 @@ struct NativeExecutor::Impl {
             } else {
                 end_active();
             }
-            s.refresh_depth_twins(enc, kept ? nullptr : this);  // kept groups are bound without a command ahead
+            s.refresh_depth_twins(enc, kept ? nullptr : this, this);  // kept groups are bound without a command ahead
             wgpu::ComputePassDescriptor cd{};
             wgpu::PassTimestampWrites tw{};
             const uint64_t key = s.lookahead_hash(*this, idx, true, active_compute);
@@ -10701,7 +10707,7 @@ struct NativeExecutor::Impl {
         if (!options.dump_targets_at.empty()) dump_note_pass(b);
         e.end_active();
         if (!options.dump_targets_at.empty()) dump_note_run_end(e.enc);
-        refresh_depth_twins(e.enc, &e);
+        refresh_depth_twins(e.enc, &e, &e);
         for (uint32_t i = 0; i < b.color_count; ++i) {  // a norm16 color target: its float twin goes stale
             auto cit = b.colors[i].swapchain ? textures.end() : textures.find(b.colors[i].texture_id);
             if (cit != textures.end() && cit->second.norm_twin.tex) ++cit->second.depth_gen;
@@ -11280,9 +11286,11 @@ struct NativeExecutor::Impl {
             }
         } else if (const auto* rb = std::get_if<ReadbackCmd>(&cmd)) {
             e.end_for_copy();  // _recordReadbackCopy: pc.endPass(); the title's state survives
+            HelperCopyScope timed(*this, e, d3d12_guest::GpuHelper::Readback);
             record_readback_copy(e.enc, rb->req);
         } else if (const auto* ct = std::get_if<CopyTextureCmd>(&cmd)) {
             e.end_for_copy();
+            HelperCopyScope timed(*this, e, d3d12_guest::GpuHelper::TitleCopy);
             record_texture_copy(e.enc, *ct);
         } else if (const auto* qc = std::get_if<QueryCmd>(&cmd)) {
             run_query(e, *qc);
@@ -11701,6 +11709,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
 
     // Outside a pass (the dumped draws' pass ended): copies the noted ranges into one staging buffer per draw.
     void inputs_copy(Encoder& e) {
+        HelperCopyScope timed(*this, e, d3d12_guest::GpuHelper::InputsCopy);
         for (Encoder::InputCap& cap : e.input_caps) {
             InputRead r;
             for (Encoder::InputCap::Range& rg : cap.ranges) {
@@ -12422,12 +12431,17 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             bd.entries = es.data();
             it = alias_kernel_groups.emplace(std::move(key), device.CreateBindGroup(&bd)).first;
         }
+        // --gpu-time-split: the kernel is its own segment of the title's pass; the title's key resumes after it.
+        const uint64_t seg_prev = e.seg_hash;
+        if (e.seg_open)
+            e.seg_switch(d3d12_guest::gpu_helper_key(d3d12_guest::GpuHelper::AliasKernel), d3d12_guest::GpuPassKind::Compute);
         e.set_compute_pipeline(pl);
         e.set_compute_bind_group(0, it->second, 0, nullptr);
         const uint64_t groups = (words + 63) / 64;
         const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(groups, max_workgroups_per_dim));
         const uint32_t gy = static_cast<uint32_t>((groups + gx - 1) / gx);
         e.cpass.DispatchWorkgroups(gx, std::max<uint32_t>(gy, 1), 1);
+        if (e.seg_open && e.seg_hash != seg_prev) e.seg_switch(seg_prev, d3d12_guest::GpuPassKind::Compute);
         ++stats.storage_alias_copy_dispatches;
     }
 
@@ -12633,6 +12647,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         if (!tcopies.empty()) {
             const uint8_t saved_subst = e.subst_applied, saved_drop = e.drop_applied;
             e.end_segment();
+            HelperCopyScope timed(*this, e, d3d12_guest::GpuHelper::UsageSnapshot);
             for (auto& tc : tcopies) {
                 const BgTexInfo& ti = trefs[tc.first].first->texs[trefs[tc.first].second];
                 const TexViewMeta& m = ti.meta;
@@ -12737,6 +12752,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                       wgpu::BindGroupEntry& entry, std::unordered_map<std::string, uint32_t>& tex_slots, uint32_t& buf_slot,
                       bool vol) {
         wgpu::CommandEncoder& enc = e.enc;
+        HelperCopyScope timed(*this, e, d3d12_guest::GpuHelper::UsageSnapshot);
         const ResUse& r = u.m.uses[ui];
         const BgSnapSrc& s = u.src[ui];
         if (!r.texture) {
@@ -13667,6 +13683,47 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         return true;
     }
 
+    // --gpu-time-split: the executor's own passes and copies get timing rows of their own (gpu_time.h GpuHelper).
+    bool helper_timing_on() const { return options.gpu_time_split && time_ring != nullptr; }
+
+    // A helper pass (twin refresh): its own query pair under the helper's key; false = untimed.
+    bool helper_pass(Encoder* e, d3d12_guest::GpuHelper h, d3d12_guest::GpuPassKind kind, wgpu::PassTimestampWrites* tw) {
+        if (!e || !helper_timing_on()) return false;
+        return timer_pass(*e, kind, d3d12_guest::gpu_helper_key(h), tw);
+    }
+
+    // Brackets the copies (or the pass) of one helper with two timestamp-only compute passes, so the GPU time
+    // between them lands on the helper's row. Needs no pass open on `e` at both ends; otherwise (or without a free
+    // query pair) the region goes untimed.
+    struct HelperCopyScope {
+        Encoder* e = nullptr;
+        wgpu::QuerySet qs;
+        uint32_t end_q = 0;
+        static void stamp(Encoder& enc, const wgpu::QuerySet& q, uint32_t index) {
+            wgpu::PassTimestampWrites t{};
+            t.querySet = q;
+            t.beginningOfPassWriteIndex = index;
+            t.endOfPassWriteIndex = wgpu::kQuerySetIndexUndefined;
+            wgpu::ComputePassDescriptor cd{};
+            cd.timestampWrites = &t;
+            enc.enc.BeginComputePass(&cd).End();
+        }
+        HelperCopyScope(Impl& s, Encoder& enc, d3d12_guest::GpuHelper h) {
+            if (!s.helper_timing_on() || enc.rpass || enc.cpass || enc.timer_slot == -1) return;
+            wgpu::PassTimestampWrites tw{};
+            if (!s.timer_pass(enc, d3d12_guest::GpuPassKind::Copy, d3d12_guest::gpu_helper_key(h), &tw)) return;
+            stamp(enc, tw.querySet, tw.beginningOfPassWriteIndex);
+            e = &enc;
+            qs = tw.querySet;
+            end_q = tw.endOfPassWriteIndex;
+        }
+        ~HelperCopyScope() {
+            if (e && !e->rpass && !e->cpass) stamp(*e, qs, end_q);
+        }
+        HelperCopyScope(const HelperCopyScope&) = delete;
+        HelperCopyScope& operator=(const HelperCopyScope&) = delete;
+    };
+
     // Before encoder.Finish(): resolves the slot's queries and copies them to the mappable buffer.
     void timer_resolve(Encoder& e) {
         if (e.timer_slot < 0) return;
@@ -14006,7 +14063,10 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         head.insert(head.end(), std::make_move_iterator(pass_cmds.begin()), std::make_move_iterator(split));
         pass_cmds.erase(pass_cmds.begin(), split);  // the tail stays queued, in place
         Encoder e{*this, *frame_target, device.CreateCommandEncoder()};
-        encode_pending_clears(e.enc);
+        {
+            HelperCopyScope timed(*this, e, d3d12_guest::GpuHelper::PendingClear);
+            encode_pending_clears(e.enc);
+        }
         e.render_pass_opened = true;  // readbackOnly: the canvas already holds this frame's work
         e.cmds = &head;
         for (size_t i = 0; i < head.size(); ++i) {
@@ -14121,7 +14181,10 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         const uint64_t tp0 = now_ns();
         FrameTarget& target = *frame_target;
         Encoder e{*this, target, device.CreateCommandEncoder()};
-        encode_pending_clears(e.enc);
+        {
+            HelperCopyScope timed(*this, e, d3d12_guest::GpuHelper::PendingClear);
+            encode_pending_clears(e.enc);
+        }
         e.render_pass_opened = early_flushed;  // `ps.renderPassOpened = readbackOnly || earlyFlushedThisFrame`
         e.cmds = &pass_cmds;
         for (size_t i = 0; i < pass_cmds.size(); ++i) {
@@ -14162,7 +14225,10 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             e.enc.CopyTextureToBuffer(&src, &dst, &extent);
         }
         const bool shown = show_spec.has_value() && encode_show_target(e.enc, target.canvas_view);
-        if (target.blit && !shown) encode_blit(e.enc, target.canvas_view);
+        if (target.blit && !shown) {
+            HelperCopyScope timed(*this, e, d3d12_guest::GpuHelper::Present);
+            encode_blit(e.enc, target.canvas_view);
+        }
         // Direct present: the swapchain image is gone after Present, so keep a snapshot (about once a second, not
         // per frame) that the stop banner can be redrawn over if the guest stops (overlay_snapshot_due).
         bool snapped = false;

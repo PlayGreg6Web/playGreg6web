@@ -22,6 +22,26 @@ namespace playgta6::gpu::d3d12_guest {
 enum class GpuPassKind : uint8_t { Render, Compute, Copy, Count };
 const char* gpu_pass_kind_name(GpuPassKind k);
 
+// Reserved timing keys (the top 48 bits set; a shader hash never lands there) for the executor's own GPU work, so a
+// --gpu-time-split run separates title shaders from helpers: a helper pass is timed whole, a helper copy is
+// bracketed by two timestamp-only compute passes, an inline helper dispatch is its own segment of the title's pass.
+enum class GpuHelper : uint16_t {
+    DepthTwin = 1,   // depth-plane twin refresh (fullscreen pass per mip/layer)
+    NormTwin,        // norm16 float twin refresh
+    AliasKernel,     // storage-alias scratch copy / twin kernels (dispatched inside the title's compute pass)
+    UsageSnapshot,   // usage-scope and alias texture/buffer snapshot copies
+    Readback,        // read-back copies to staging
+    TitleCopy,       // the title's own CopyTexture (context, not ours)
+    PendingClear,    // pending clear copies at the start of a submit
+    InputsCopy,      // input capture copies
+    Present,         // present blit / overlay
+    Count,
+};
+constexpr uint64_t kGpuHelperKeyBase = 0xFFFFFFFFFFFF0000ull;
+constexpr uint64_t gpu_helper_key(GpuHelper h) { return kGpuHelperKeyBase | static_cast<uint64_t>(h); }
+// The helper's name for a timing key, nullptr for a shader hash.
+const char* gpu_helper_name(uint64_t key);
+
 class GpuTimeTable {
 public:
     static constexpr size_t kMaxKeys = 1024;
@@ -63,7 +83,8 @@ public:
     void set_per_dispatch(bool on);
     // {"available","support","reason"?,"per_dispatch"?,"frames_measured","frames_skipped","passes_skipped",
     //  "frame_gpu_ns","total_ns","tracked","other":{..},"top":[{hash,kind,passes,total_ns,max_ns,avg_ns}],
-    //  "top_by_max":[same, sorted by max_ns]}
+    //  "top_by_max":[same, sorted by max_ns],"helpers":[{name,passes,total_ns,max_ns}]} (helper keys are in
+    // neither top list: they are the executor's own work)
     std::string json(size_t top_n = 32) const;
 
 private:
