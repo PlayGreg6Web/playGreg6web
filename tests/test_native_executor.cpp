@@ -7744,6 +7744,90 @@ void test_skip_host_teardown(const ExecutorOptions& opts) {
     if (next) test_clear_present(*next);
 }
 
+// A non-Present streaming burst that creates, uploads (>64 MiB), and destroys textures must flush
+// pending queue uploads mid-burst, purge retired handles, and keep subsequent uploads ordered (#2419, #663).
+void test_mid_burst_upload_flush_and_vram_reclaim() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    CHECK(ex != nullptr);
+    if (!ex) return;
+
+    constexpr uint32_t kTexDim = 1024;
+    constexpr uint32_t kRowBytes = kTexDim * 4;
+    constexpr uint32_t kTexBytes = kRowBytes * kTexDim;  // 4 MiB
+    constexpr uint32_t kBurstCount = 24;                 // 96 MiB (> 64 MiB flush + 32 MiB tail purge)
+
+    GpuWriteTexturePayload wt{};
+    wt.width = kTexDim;
+    wt.height = kTexDim;
+    wt.depth_or_layers = 1;
+    wt.bytes_per_row = kRowBytes;
+    wt.rows_per_image = kTexDim;
+    wt.data_len = kTexBytes;
+    std::vector<uint8_t> wt_packet(sizeof wt + kTexBytes, 0x5au);
+
+    gpu::CommandEncoder burst;
+    for (uint32_t i = 0; i < kBurstCount; ++i) {
+        const uint32_t id = 2000 + i;
+        emit(burst, GpuOpcode::CreateTexture2,
+             bytes_of(texture2(id, kTexDim, kTexDim, GpuTextureUsage::CopyDst | GpuTextureUsage::TextureBinding, 22)));
+        wt.texture_id = id;
+        std::memcpy(wt_packet.data(), &wt, sizeof wt);
+        emit(burst, GpuOpcode::WriteTexture, wt_packet);
+        burst.destroy_resource(id);
+    }
+
+    // Trailing live texture in the same batch verifies queue ordering across the mid-burst upload flush.
+    constexpr uint32_t kProbeId = 2100;
+    emit(burst, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(kProbeId, 4, 4, GpuTextureUsage::CopyDst | GpuTextureUsage::TextureBinding, 22)));
+    GpuWriteTexturePayload probe_wt{};
+    probe_wt.texture_id = kProbeId;
+    probe_wt.width = 4;
+    probe_wt.height = 4;
+    probe_wt.depth_or_layers = 1;
+    probe_wt.bytes_per_row = 256;
+    probe_wt.rows_per_image = 4;
+    probe_wt.data_len = 256 * 4;
+    std::vector<uint8_t> probe_pkt(sizeof probe_wt + probe_wt.data_len, 0);
+    std::memcpy(probe_pkt.data(), &probe_wt, sizeof probe_wt);
+    for (uint32_t y = 0; y < 4; ++y) {
+        for (uint32_t x = 0; x < 4; ++x) {
+            const size_t off = sizeof probe_wt + size_t{y} * 256 + size_t{x} * 4;
+            probe_pkt[off + 0] = 0x11;
+            probe_pkt[off + 1] = 0x22;
+            probe_pkt[off + 2] = 0x33;
+            probe_pkt[off + 3] = 0xff;
+        }
+    }
+    emit(burst, GpuOpcode::WriteTexture, probe_pkt);
+
+    CHECK(run(*ex, burst) == 0);
+    CHECK(ex->stats().device_errors == 0);
+    CHECK(ex->stats().cache_purges >= 2);
+    CHECK(ex->stats().cache_views_purged >= kBurstCount);
+    CHECK(ex->stats().texture_uploads >= kBurstCount + 1);
+    CHECK(ex->stats().texture_upload_bytes >= uint64_t{kBurstCount} * kTexBytes);
+    const std::string j = ex->stats_json();
+    CHECK(j.find("\"dead_textures_pinned\": 0,") != std::string::npos);
+    CHECK(j.find("\"retired_pending\": 0,") != std::string::npos);
+
+    ex->wait_idle();
+    std::vector<uint8_t> px;
+    uint32_t rw = 0, rh = 0;
+    std::string rerr;
+    CHECK(ex->read_texture(kProbeId, 0, &px, &rw, &rh, &rerr));
+    CHECK(rw == 4 && rh == 4 && px.size() >= 4);
+    if (px.size() >= 4) {
+        CHECK(px[0] == 0x11 && px[1] == 0x22 && px[2] == 0x33 && px[3] == 0xff);
+    }
+    CHECK(ex->stats().device_errors == 0);
+}
+
 int main() {
     if (const char* v = std::getenv("PG6_TEST_REAL_TDR"); v && *v == '1') return test_real_tdr();
     ExecutorOptions opts;
@@ -7849,6 +7933,7 @@ int main() {
     test_usage_scope_skips(*ex);
     test_rt_bvh_prelude_compute();
     test_skip_host_teardown(opts);
+    test_mid_burst_upload_flush_and_vram_reclaim();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;
