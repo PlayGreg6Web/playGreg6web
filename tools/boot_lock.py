@@ -14,6 +14,12 @@ every normal ticket but never preempts the boot that holds the lock. `expected_s
 only feeds the ETAs of `status` (a ticket without one counts as DEFAULT_EXPECTED_S).
 A process without tickets (an older checkout) still just races for the lock file, as before.
 
+Two lanes. The default "perf" lane is everything above: one boot at a time, for clean timings and A/B pairs. A boot that only
+needs correctness (does it reach the world, coverage, a crash repro) declares `--lane correctness` (PG6_BOOT_LANE) and
+queues for the second lane instead: its own FIFO tickets (`<dir>/lane-correctness/queue`), and it runs next to other
+correctness boots and next to one perf boot as long as the host has the free RAM and GPU memory for it (see `admit`). Every
+boot whose run overlapped a correctness boot, either way, records that in its report and is marked host busy.
+
 A process that holds the lock for a whole session (tools/boot_ab.py, `boot_lock.py run`) exports PG6_BOOT_LOCK_HELD_BY=<its
 pid>; a child that finds the lock owned by that pid counts as holding it (no wait, nothing released by the child).
 
@@ -33,8 +39,9 @@ import os
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Mapping
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import data_root  # noqa: E402
@@ -46,6 +53,17 @@ PRIORITY_ENV = "PG6_BOOT_LOCK_PRIORITY"
 ANNOUNCE_EVERY_S = 600.0  # a long wait repeats its position at least this often
 HELD_BY_ENV = "PG6_BOOT_LOCK_HELD_BY"
 REUSE_SLACK_S = 5.0  # a live PID created this long after the lock was taken is not the owner
+
+LANES = ("perf", "correctness")
+LANE_ENV = "PG6_BOOT_LANE"
+GIB = 1 << 30
+LANE_RAM_ENV, LANE_VRAM_ENV, LANE_MAX_ENV = "PG6_BOOT_LANE_RAM_GIB", "PG6_BOOT_LANE_VRAM_GIB", "PG6_BOOT_LANE_MAX"
+DEFAULT_LANE_MAX = 8  # safety net next to the memory test: CPU contention trips watchdogs well before RAM runs out
+ADMIT_SETTLE_S = 90.0  # a boot's memory grows for a while; the next admission waits until the newest one shows in the free figures
+OBSERVED_REPORTS = 12  # how many recent boot reports calibrate the footprint of one boot
+OBSERVED_MARGIN = 1.15
+LANE_REANNOUNCE_S = 30.0  # a lane waiter repeats a changed position / reason at most this often
+DONE_KEEP_S = 6 * 3600.0  # finished boots are remembered this long so a boot that ended meanwhile still counts as overlap
 
 
 def lock_dir(env: Mapping[str, str]) -> Path:
@@ -257,6 +275,7 @@ class BootLock:
         self.broke_stale = False
         self.acquired = False
         self.inherited = False
+        self.started: float | None = None  # when this lock was taken (the lock file's own record)
         self.ticket: Path | None = None
 
     def _record(self) -> dict:
@@ -269,8 +288,10 @@ class BootLock:
             fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
             return False
+        record = self._record()
+        self.started = record["started"]
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(self._record(), f)
+            json.dump(record, f)
         return True
 
     def _take_ticket(self) -> Path:
@@ -387,6 +408,8 @@ class BootLock:
             self.path.unlink()
         except OSError:
             pass
+        if self.started is not None:
+            record_done(self.directory, "perf", self.pid, self.name, self.started, self.now())
 
     def __enter__(self) -> "BootLock":
         self.acquire()
@@ -396,12 +419,370 @@ class BootLock:
         self.release()
 
 
-def status(directory: Path, now: float | None = None, alive=pid_alive, start_time=proc_start_time) -> dict:
+# --- the correctness lane -------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Footprint:
+    """What one boot needs free on the host: RAM and GPU memory in bytes."""
+    ram_bytes: int = 16 * GIB
+    vram_bytes: int = 4 * GIB
+
+
+DEFAULT_FOOTPRINT = Footprint()
+
+
+def lane_for(env: Mapping[str, str], flag: str = "auto", play: bool = False) -> str:
+    """The lane of this run: the flag, else PG6_BOOT_LANE, else "perf". A person playing is always "perf"."""
+    if play:
+        return "perf"
+    wanted = (flag if flag != "auto" else env.get(LANE_ENV, "")).strip().lower()
+    return wanted if wanted in LANES else "perf"
+
+
+def lane_root(directory: Path) -> Path:
+    return Path(directory) / "lane-correctness"
+
+
+def slots_dir(directory: Path) -> Path:
+    return lane_root(directory) / "slots"
+
+
+def done_dir(directory: Path) -> Path:
+    return Path(directory) / "lane-done"
+
+
+def _gib_env(env: Mapping[str, str], key: str) -> float | None:
+    try:
+        v = float(env.get(key, ""))
+    except ValueError:
+        return None
+    return v if v > 0 else None
+
+
+def observed_footprint(runs_dir: Path | None, limit: int = OBSERVED_REPORTS, margin: float = OBSERVED_MARGIN) -> Footprint | None:
+    """The footprint of one boot from the peaks the newest `limit` boot reports under `runs_dir` recorded
+    (host_memory.peak: private bytes of the process, local GPU usage), times `margin`; a peak no report has falls back to
+    the default. None when there is no usable report at all."""
+    if runs_dir is None:
+        return None
+    try:
+        reports = sorted(Path(runs_dir).glob("*/boot-report.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
+    except OSError:
+        return None
+    ram = vram = 0
+    for path in reports:
+        try:
+            peak = json.loads(path.read_text(encoding="utf-8")).get("host_memory", {}).get("peak", {})
+            ram = max(ram, int(peak.get("process", {}).get("private") or 0))
+            vram = max(vram, int(peak.get("gpu", {}).get("local_usage") or 0))
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue
+    if not ram and not vram:
+        return None
+    return Footprint(int(ram * margin) if ram else DEFAULT_FOOTPRINT.ram_bytes,
+                     int(vram * margin) if vram else DEFAULT_FOOTPRINT.vram_bytes)
+
+
+def lane_footprint(env: Mapping[str, str], runs_dir: Path | None = None, ram_gib: float | None = None,
+                   vram_gib: float | None = None) -> Footprint:
+    """Per-boot need: the explicit GiB (flags / PG6_BOOT_LANE_RAM_GIB, PG6_BOOT_LANE_VRAM_GIB), else the peaks of recent
+    reports, else 16 GiB RAM / 4 GiB GPU memory."""
+    seen = observed_footprint(runs_dir) or DEFAULT_FOOTPRINT
+    ram = ram_gib or _gib_env(env, LANE_RAM_ENV)
+    vram = vram_gib or _gib_env(env, LANE_VRAM_ENV)
+    return Footprint(int(ram * GIB) if ram else seen.ram_bytes, int(vram * GIB) if vram else seen.vram_bytes)
+
+
+def lane_max(env: Mapping[str, str]) -> int:
+    try:
+        return max(1, int(env.get(LANE_MAX_ENV, "")))
+    except ValueError:
+        return DEFAULT_LANE_MAX
+
+
+def free_resources() -> tuple[int | None, int | None]:
+    """(free RAM, free GPU memory) in bytes right now; None for a figure this host cannot tell. GPU memory comes from
+    nvidia-smi (the largest free figure of the GPUs), so without it only RAM and the boot cap limit the lane."""
+    ram: int | None = None
+    if os.name == "nt":
+        import ctypes  # noqa: PLC0415
+
+        class MemStatus(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong), ("total_phys", ctypes.c_ulonglong),
+                        ("avail_phys", ctypes.c_ulonglong), ("total_page", ctypes.c_ulonglong),
+                        ("avail_page", ctypes.c_ulonglong), ("total_virt", ctypes.c_ulonglong),
+                        ("avail_virt", ctypes.c_ulonglong), ("avail_ext", ctypes.c_ulonglong)]
+
+        st = MemStatus()
+        st.length = ctypes.sizeof(st)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            ram = int(st.avail_phys)
+    else:
+        try:
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemAvailable:"):
+                    ram = int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            pass
+    vram: int | None = None
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10, check=True).stdout
+        vram = max(int(float(ln)) for ln in out.split() if ln.strip()) * (1 << 20)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return ram, vram
+
+
+def _slot_entries(directory: Path, alive=pid_alive, start_time=proc_start_time, prune: bool = False) -> list[dict]:
+    """The correctness boots running now (slot files of live processes), oldest first."""
+    out = []
+    try:
+        files = sorted(slots_dir(directory).glob("*.slot"))
+    except OSError:
+        return out
+    for path in files:
+        data = read_owner(path)
+        if data is None:  # the creator may be mid-write: keep it unless the file is old
+            try:
+                stale = time.time() - path.stat().st_mtime > 10
+            except OSError:
+                continue
+            data = {}
+        else:
+            stale = not owner_alive(data, alive, start_time)
+        if stale:
+            if prune:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            continue
+        out.append({"pid": data.get("pid"), "name": data.get("name") or "", "started": _num(data.get("started")),
+                    "expected_s": _num(data.get("expected_s"))})
+    out.sort(key=lambda s: (s["started"] is None, s["started"] or 0.0))
+    return out
+
+
+def live_perf_owner(directory: Path, alive=pid_alive, start_time=proc_start_time) -> dict | None:
+    owner = read_owner(Path(directory) / "boot.lock")
+    return owner if owner and owner_alive(owner, alive, start_time) else None
+
+
+def admit(slots: list[dict], perf_owner: dict | None, need: Footprint, free: tuple[int | None, int | None], now: float,
+          max_boots: int = DEFAULT_LANE_MAX, settle_s: float = ADMIT_SETTLE_S, keep_perf_room: bool = True) -> tuple[bool, str]:
+    """May one more correctness boot start? Returns (yes, why or why not). `slots`: the correctness boots running,
+    `perf_owner`: the perf boot holding boot.lock (or None), `free`: free (RAM, GPU memory) in bytes, None where unknown
+    (that figure is not checked).
+    - an idle host (no boot running at all) always admits one, as before the lanes existed;
+    - at most `max_boots` correctness boots;
+    - the newest running boot started at least `settle_s` ago, so its memory already shows in the free figures;
+    - the free RAM and GPU memory cover `need` for this boot, plus one more `need` kept for a perf boot while the perf
+      lane is idle (`keep_perf_room`): correctness boots must not crowd out the next perf boot."""
+    if len(slots) >= max_boots:
+        return False, f"{len(slots)} correctness boots are running (limit {max_boots})"
+    running = [b for b in [*slots, perf_owner] if b]
+    if not running:
+        return True, "the host is idle"
+    newest = max((b["started"] for b in running if isinstance(b.get("started"), (int, float))), default=None)
+    if newest is not None and now - newest < settle_s:
+        return False, f"the newest boot started {now - newest:.0f} s ago, its memory is not in the free figures yet"
+    rooms = 1 + (1 if keep_perf_room and not perf_owner else 0)
+    for label, needed, avail in (("RAM", need.ram_bytes, free[0]), ("GPU memory", need.vram_bytes, free[1])):
+        if avail is not None and avail < needed * rooms:
+            kept = f" + {needed / GIB:.1f} kept for a perf boot" if rooms > 1 else ""
+            return False, f"free {label} {avail / GIB:.1f} GiB < {needed * rooms / GIB:.1f} GiB ({needed / GIB:.1f} for this boot{kept})"
+    return True, "fits"
+
+
+def record_done(directory: Path, lane: str, pid: int, name: str, started: float, ended: float) -> None:
+    """Remember a finished boot (either lane) for `overlaps`; records older than DONE_KEEP_S are dropped."""
+    dd = done_dir(directory)
+    try:
+        dd.mkdir(parents=True, exist_ok=True)
+        (dd / f"{int(started * 1000)}-{pid}.json").write_text(
+            json.dumps({"lane": lane, "pid": pid, "name": name, "started": started, "ended": ended}), encoding="utf-8")
+        for old in dd.glob("*.json"):
+            if time.time() - old.stat().st_mtime > DONE_KEEP_S:
+                old.unlink()
+    except OSError:
+        pass
+
+
+def overlaps(directory: Path, lane: str, start: float, end: float, exclude_pids=(), alive=pid_alive,
+             start_time=proc_start_time) -> list[dict]:
+    """Boots whose run overlapped [start, end] on this host and so make timings unreliable: for a perf boot the correctness
+    boots, for a correctness boot every other boot. Each is {lane, pid, name, overlap_s}; `exclude_pids` are this
+    process and the session holder that owns its lock."""
+    found: dict[tuple, dict] = {}
+
+    def see(entry_lane, pid, name, started, ended):
+        if pid in exclude_pids or started is None or started >= end or (ended is not None and ended <= start):
+            return
+        if lane == "perf" and entry_lane != "correctness":
+            return
+        span = min(end, ended if ended is not None else end) - max(start, started)
+        found[(pid, started)] = {"lane": entry_lane, "pid": pid, "name": name, "overlap_s": round(max(0.0, span), 1)}
+
+    for s in _slot_entries(directory, alive, start_time):
+        see("correctness", s["pid"], s["name"], s["started"], None)
+    owner = live_perf_owner(directory, alive, start_time)
+    if owner:
+        see("perf", owner.get("pid"), owner.get("name") or "", _num(owner.get("started")), None)
+    try:
+        done = list(done_dir(directory).glob("*.json"))
+    except OSError:
+        done = []
+    for path in done:
+        d = read_owner(path)
+        if d:
+            see(d.get("lane") or "perf", d.get("pid"), d.get("name") or "", _num(d.get("started")), _num(d.get("ended")))
+    return sorted(found.values(), key=lambda o: o["name"])
+
+
+def overlap_reason(lane: str, found: list[dict]) -> str | None:
+    """The host-busy reason for a report, or None when nothing overlapped."""
+    if not found:
+        return None
+    names = ", ".join(f"{o['name']} ({o['lane']}, {o['overlap_s']:.0f} s)" for o in found[:5]) + (" ..." if len(found) > 5 else "")
+    return (f"correctness lane: another boot ran at the same time: {names}" if lane == "correctness"
+            else f"a correctness-lane boot ran at the same time: {names}")
+
+
+class CorrectnessSlot(BootLock):
+    """The correctness lane's counterpart of BootLock: FIFO tickets under `<dir>/lane-correctness/queue`, and the head of
+    the queue starts once `admit` says the host has room (a slot file `slots/<pid>.slot` marks the boot as running).
+    Several slots exist at once and they never touch boot.lock. `footprint` is what one boot needs free, `free` returns
+    (free RAM, free GPU memory), `max_boots` / `settle_s` as in `admit`; the other arguments are BootLock's."""
+
+    def __init__(self, directory: Path, name: str = "", footprint: Footprint = DEFAULT_FOOTPRINT,
+                 free: Callable[[], tuple[int | None, int | None]] = free_resources, max_boots: int = DEFAULT_LANE_MAX,
+                 settle_s: float = ADMIT_SETTLE_S, **kw):
+        super().__init__(lane_root(directory), name, **kw)
+        self.root = Path(directory)
+        self.path = slots_dir(directory) / f"{self.pid}.slot"
+        self.footprint, self.free, self.max_boots, self.settle_s = footprint, free, max_boots, settle_s
+
+    def _try_create(self) -> bool:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        record = self._record()
+        self.started = record["started"]
+        self.path.write_text(json.dumps(record), encoding="utf-8")  # a leftover file of this (dead) pid is replaced
+        return True
+
+    def acquire(self) -> None:
+        t0 = self.mono()
+        announced_at: float | None = None
+        last: tuple | None = None
+        try:
+            while True:
+                slots = _slot_entries(self.root, self.alive, self.start_time, prune=True)
+                ahead = self._ahead(read_queue(self.directory, self.alive, self.start_time, prune=True))
+                if ahead:
+                    why = f"{len(ahead)} boot(s) queued ahead"
+                else:
+                    perf_owner = live_perf_owner(self.root, self.alive, self.start_time)
+                    free = self.free() if slots or perf_owner else (None, None)  # an idle host needs no probe
+                    ok, why = admit(slots, perf_owner, self.footprint, free, self.now(), self.max_boots, self.settle_s)
+                    if ok and self._try_create():
+                        break
+                if self.ticket is None:
+                    self.ticket = self._take_ticket()
+                    ahead = self._ahead(read_queue(self.directory, self.alive, self.start_time))
+                waited = self.mono() - t0
+                if waited >= self.timeout_s:
+                    raise TimeoutError(
+                        f"correctness lane still full after {waited:.0f} s ({why}; {len(slots)} correctness boot(s) running, "
+                        f"{len(ahead)} waiting ahead of this run); use --no-boot-lock / PG6_NO_BOOT_LOCK=1 to run anyway")
+                pos = len(ahead) + 1
+                since = None if announced_at is None else self.mono() - announced_at
+                if since is None or since >= ANNOUNCE_EVERY_S or ((pos, why) != last and since >= LANE_REANNOUNCE_S):
+                    left = sorted(r for r in (remaining_s(s, self.now()) for s in slots) if r is not None)
+                    eta = f"; the first of {len(slots)} running boot(s) ends in ~{fmt_dur(left[0])}" if left else ""
+                    print(f"[boot-lock] correctness lane: waiting, queue position {pos} ({len(ahead)} ahead): {why}{eta}; "
+                          f"timeout {self.timeout_s:.0f} s", file=self.out, flush=True)
+                    announced_at, last = self.mono(), (pos, why)
+                self.sleep(self.poll_s)
+        finally:
+            self._drop_ticket()
+        self.waited_s = self.mono() - t0
+        self.acquired = True
+        atexit.register(self.release)
+        if announced_at is not None:
+            print(f"[boot-lock] correctness lane: acquired after {self.waited_s:.0f} s", file=self.out, flush=True)
+
+    def release(self) -> None:
+        self._drop_ticket()
+        if not self.acquired:
+            return
+        self.acquired = False
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+        if self.started is not None:
+            record_done(self.root, "correctness", self.pid, self.name, self.started, self.now())
+
+
+def lane_status(directory: Path, now: float, footprint: Footprint = DEFAULT_FOOTPRINT, free=free_resources,
+                max_boots: int = DEFAULT_LANE_MAX, alive=pid_alive, start_time=proc_start_time) -> dict:
+    """{"running", "queue", "limit", "need", "free"} of the correctness lane. `queue` has `position`, `eta_s` (the k-th
+    ticket waits for the k-th running boot to end, then in rounds of the lane's current width) and `eta_approx` (always:
+    whether the memory then allows the start is not known)."""
+    slots = _slot_entries(directory, alive, start_time)
+    for s in slots:
+        s["remaining_s"] = remaining_s(s, now)
+        s["elapsed_s"] = None if not s["started"] else max(0.0, now - s["started"])
+    queue = read_queue(lane_root(directory), alive, start_time)
+    left = sorted(DEFAULT_EXPECTED_S if s["remaining_s"] is None else s["remaining_s"] for s in slots)
+    mean = sum(DEFAULT_EXPECTED_S if t["expected_s"] is None else t["expected_s"] for t in queue) / len(queue) if queue else 0.0
+    for i, t in enumerate(queue):
+        t["position"] = i + 1
+        t["eta_s"] = (left[i % len(left)] + (i // len(left)) * mean) if left else 0.0
+        t["eta_approx"] = True
+    ram, vram = free() if slots or queue else (None, None)
+    return {"running": slots, "queue": queue, "limit": max_boots,
+            "need": {"ram_bytes": footprint.ram_bytes, "vram_bytes": footprint.vram_bytes},
+            "free": {"ram_bytes": ram, "vram_bytes": vram}}
+
+
+def describe_lane(info: dict, now: float | None = None) -> list[str]:
+    if not info["running"] and not info["queue"]:
+        return []
+    need, free = info["need"], info["free"]
+
+    def gib(v):
+        return "?" if v is None else f"{v / GIB:.1f}"
+
+    lines = [f"correctness lane: {len(info['running'])} running (limit {info['limit']}); one boot needs "
+             f"{gib(need['ram_bytes'])} GiB RAM / {gib(need['vram_bytes'])} GiB GPU memory, free now "
+             f"{gib(free['ram_bytes'])} / {gib(free['vram_bytes'])} GiB"]
+    for s in info["running"]:
+        left = "" if s["remaining_s"] is None else f", ~{fmt_dur(s['remaining_s'])} left"
+        lines.append(f"  running: {describe_owner(s, now)}{left}")
+    if info["queue"]:
+        lines.append(f"  queue: {len(info['queue'])} waiting (first come, first served)")
+    for t in info["queue"]:
+        want = "no duration given" if t["expected_s"] is None else f"asks {fmt_dur(t['expected_s'])}"
+        lines.append(f"    {t['position']}. pid {t['pid']}, run {t['name'] or '?'}: {want}, "
+                     f"starts when a boot ends and memory allows (~{fmt_dur(t['eta_s'])} at the earliest)")
+    return lines
+
+
+def status(directory: Path, now: float | None = None, alive=pid_alive, start_time=proc_start_time,
+           footprint: Footprint = DEFAULT_FOOTPRINT, free=free_resources, max_boots: int = DEFAULT_LANE_MAX) -> dict:
+    """The perf lane (`_perf_status`) plus "lanes": {"correctness": lane_status(...)}."""
+    now = time.time() if now is None else now
+    info = _perf_status(directory, now, alive, start_time)
+    info["lanes"] = {"correctness": lane_status(directory, now, footprint, free, max_boots, alive, start_time)}
+    return info
+
+
+def _perf_status(directory: Path, now: float, alive=pid_alive, start_time=proc_start_time) -> dict:
     """{"held", "path", "owner", "stale", "elapsed_s", "expected_s", "remaining_s", "queue"}: `held` is False when
     there is no lock file and when it is stale. `queue`: the live tickets in service order with `position`, `eta_s`
     (seconds until that boot can start: the holder's remaining time plus the durations asked by the tickets ahead)
     and `eta_approx` (part of it is a DEFAULT_EXPECTED_S guess)."""
-    now = time.time() if now is None else now
     path = Path(directory) / "boot.lock"
     queue = read_queue(directory, alive, start_time)
     free = {"held": False, "path": str(path), "owner": None, "stale": False, "elapsed_s": None, "expected_s": None,
@@ -444,6 +825,7 @@ def describe_status(info: dict, now: float | None = None) -> str:
         eta = f"starts in {'~' if t['eta_approx'] else ''}{fmt_dur(t['eta_s'])}" if info["held"] else "next"
         tag = " [interactive]" if t["priority"] == "interactive" else ""
         lines.append(f"  {t['position']}. pid {t['pid']}, run {t['name'] or '?'}{tag}: {want}, {eta}")
+    lines += describe_lane(info["lanes"]["correctness"], now) if "lanes" in info else []
     return "\n".join(lines)
 
 
@@ -477,11 +859,16 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     rn.add_argument("--timeout-min", type=float, default=DEFAULT_TIMEOUT_MIN)
     rn.add_argument("--expected-min", type=float, help="how long the command needs (shown as ETAs to the queue)")
     rn.add_argument("--interactive", action="store_true", help="a person is playing: go ahead of the queued boots")
+    rn.add_argument("--lane", choices=("auto", *LANES), default="auto",
+                    help="perf (default, PG6_BOOT_LANE): one boot at a time for clean timings; correctness: run next to other "
+                         "correctness boots and one perf boot while the host has the free RAM / GPU memory")
+    rn.add_argument("--lane-ram-gib", type=float, help="free RAM one correctness boot needs (default: recent reports' peaks, else 16)")
+    rn.add_argument("--lane-vram-gib", type=float, help="free GPU memory one correctness boot needs (default: recent reports' peaks, else 4)")
     rn.add_argument("command", nargs=argparse.REMAINDER, help="-- CMD ARGS...")
     args = ap.parse_args(argv)
     directory = args.dir or lock_dir(env)
     if args.cmd == "status":
-        info = status(directory)
+        info = status(directory, footprint=lane_footprint(env), max_boots=lane_max(env))
         print(json.dumps(info) if args.json else describe_status(info))
         return 1 if info["held"] else 0
     if args.cmd == "wait":
@@ -493,7 +880,13 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
         return subprocess.call(cmd)
     try:
         expected = None if args.expected_min is None else args.expected_min * 60
-        with BootLock(directory, args.name or Path(cmd[0]).name, args.timeout_min * 60, expected_s=expected,
+        name = args.name or Path(cmd[0]).name
+        if lane_for(env, args.lane, args.interactive) == "correctness":
+            with CorrectnessSlot(directory, name, timeout_s=args.timeout_min * 60, expected_s=expected,
+                                 footprint=lane_footprint(env, None, args.lane_ram_gib, args.lane_vram_gib),
+                                 max_boots=lane_max(env)):
+                return subprocess.call(cmd)
+        with BootLock(directory, name, args.timeout_min * 60, expected_s=expected,
                       priority=priority_for(env, args.interactive)) as lock:
             return subprocess.call(cmd, env={**env, HELD_BY_ENV: str(lock.pid)})
     except TimeoutError as exc:

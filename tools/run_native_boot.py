@@ -1003,6 +1003,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--boot-lock-priority", choices=("auto", "normal", "interactive"), default="auto",
                    help="place in the boot lock queue: interactive goes ahead of the queued boots (auto: --play only, "
                         "PG6_BOOT_LOCK_PRIORITY=normal|interactive overrides auto); a running boot is never interrupted")
+    p.add_argument("--lane", choices=("auto", *boot_lock.LANES), default="auto",
+                   help="boot lock lane: perf (default, PG6_BOOT_LANE; one boot at a time, clean timings) or correctness "
+                        "(runs next to other correctness boots and one perf boot while the host has the free RAM and GPU "
+                        "memory; its timings are not evidence, and a boot it overlaps is marked host busy). --play is always perf")
+    p.add_argument("--lane-ram-gib", type=float, metavar="GIB",
+                   help="free RAM one correctness-lane boot needs (default: the peaks of recent reports in --runs-dir, else 16)")
+    p.add_argument("--lane-vram-gib", type=float, metavar="GIB",
+                   help="free GPU memory one correctness-lane boot needs (default: the peaks of recent reports, else 4)")
     p.add_argument("--host-load-tls-ref-ms", type=float, default=host_load.DEFAULT_TLS_INIT_MS, metavar="MS",
                    help="reference TLS_INIT time for the host_loaded verdict (default 340)")
     p.add_argument("--host-load-first-present-ref-s", type=float, default=host_load.DEFAULT_FIRST_PRESENT_MS / 1000, metavar="S",
@@ -1415,17 +1423,25 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
         # queue use --max-ms as the boot duration, a play session has none.
         priority = (args.boot_lock_priority if args.boot_lock_priority != "auto"
                     else boot_lock.priority_for(env, interactive=args.play))
-        lock = boot_lock.BootLock(boot_lock.lock_dir(env), run_dir.name, args.boot_lock_timeout_min * 60,
-                                  inherit_pid=boot_lock.held_by_env(env), priority=priority,
-                                  expected_s=None if args.play else max_ms / 1000)
+        held_by = boot_lock.held_by_env(env)
+        lane = "perf" if held_by else boot_lock.lane_for(env, args.lane, args.play)  # a session holder's lock is a perf one
+        if lane == "correctness":
+            lock = boot_lock.CorrectnessSlot(
+                boot_lock.lock_dir(env), run_dir.name, timeout_s=args.boot_lock_timeout_min * 60, expected_s=max_ms / 1000,
+                footprint=boot_lock.lane_footprint(env, runs_dir, args.lane_ram_gib, args.lane_vram_gib),
+                max_boots=boot_lock.lane_max(env))
+        else:
+            lock = boot_lock.BootLock(boot_lock.lock_dir(env), run_dir.name, args.boot_lock_timeout_min * 60,
+                                      inherit_pid=held_by, priority=priority, expected_s=None if args.play else max_ms / 1000)
         try:
             lock.acquire()
         except TimeoutError as exc:
             watch_done.set()
             raise RunnerError(str(exc)) from exc
-        lock_info = {"enabled": True, "waited_s": round(lock.waited_s, 1), "broke_stale": lock.broke_stale}
+        lock_info = {"enabled": True, "lane": lane, "waited_s": round(lock.waited_s, 1), "broke_stale": lock.broke_stale}
         if lock.inherited:
             lock_info["inherited"] = True  # a session holder (tools/boot_ab.py, boot_lock.py run) owns the lock
+    lane_t0 = time.time()
     host_start = host_load.sampler_for(runner is run_command)()  # after the lock wait: the load the boot actually met
     load_window = host_load.window_for(runner is run_command)  # per-process CPU of everything outside this boot's tree
     try:
@@ -1435,6 +1451,12 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
         watch_done.set()
         if lock is not None:
             lock.release()
+    lane_overlaps: list[dict] = []
+    if lock is not None:  # a correctness-lane boot next to this one (or, in that lane, any other boot) skews its timings
+        lane_overlaps = boot_lock.overlaps(boot_lock.lock_dir(env), lane, lane_t0, time.time(),
+                                           {os.getpid(), held_by or 0})
+        if lane_overlaps:
+            lock_info["overlaps"] = lane_overlaps
     (run_dir / "command.json").write_text(json.dumps({
         "preset": args.preset, "command": cmd, "plan": plan.steps, "harness_exit": code,
         "relaunches": relaunches, **({"save_template": save_template} if save_template else {})}, indent=2), encoding="utf-8")
@@ -1452,6 +1474,10 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
         first_present_ref_ms=args.host_load_first_present_ref_s * 1000,
         overshoot_p90_ms=args.host_load_overshoot_p90_ms, other_cores=args.host_load_other_cores,
         other_pct=args.host_load_other_pct)
+    lane_reason = boot_lock.overlap_reason(lane, lane_overlaps) if lock is not None else None
+    if lane_reason:
+        report["host_loaded"] = True
+        report.setdefault("host_load", {}).setdefault("reasons", []).append(lane_reason)
     presents = timeline_presents(report)
     log_text = ""
     try:

@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -1174,6 +1175,70 @@ class WorldDirectTests(unittest.TestCase):
             code, out, _err, _calls = fx.run("--save-template", str(tpl), "--name", "m", "--dry-run")
             self.assertEqual(code, 0)
             self.assertIn("--save-dir", json.loads(out)["command"])
+
+
+class BootLaneReportTests(unittest.TestCase):
+    """--lane correctness takes a lane slot instead of boot.lock; a report whose run overlapped a correctness boot is host busy."""
+
+    def boot(self, fx, lock_dir, *argv, env=None):
+        return fx.run("--preset", "start-screen", *argv, env={
+            rnb.LIFT_CACHE_ENV: str(fx.lift_cache), "PLAYGTA6_RECOMP_CACHE": "off", "PG6_BOOT_LOCK_DIR": str(lock_dir),
+            **(env or {})})
+
+    def report(self, fx, name):
+        return json.loads((fx.build / "runs" / name / "boot-report.json").read_text())
+
+    def remember(self, lock_dir, lane, name):
+        now = time.time()
+        rd = Path(lock_dir) / "lane-done"
+        rd.mkdir(parents=True)
+        (rd / f"{lane}.json").write_text(json.dumps(
+            {"lane": lane, "pid": 1, "name": name, "started": now - 3600, "ended": now + 3600}))
+
+    def test_a_correctness_boot_alone_is_not_marked(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx, locks = Fixture(Path(d)), Path(d) / "locks"
+            code, _, _, _ = self.boot(fx, locks, "--name", "c1", "--lane", "correctness")
+            self.assertEqual(code, 0)
+            lock = self.report(fx, "c1")["boot_lock"]
+            self.assertEqual((lock["enabled"], lock["lane"], "overlaps" in lock), (True, "correctness", False))
+            self.assertFalse((locks / "boot.lock").exists())
+            self.assertEqual(len(list((locks / "lane-done").glob("*.json"))), 1)
+
+    def test_the_lane_comes_from_the_environment(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx, locks = Fixture(Path(d)), Path(d) / "locks"
+            self.boot(fx, locks, "--name", "e1", env={"PG6_BOOT_LANE": "correctness"})
+            self.assertEqual(self.report(fx, "e1")["boot_lock"]["lane"], "correctness")
+            self.boot(fx, locks, "--name", "p1")
+            self.assertEqual(self.report(fx, "p1")["boot_lock"]["lane"], "perf")
+
+    def test_a_perf_boot_that_overlapped_a_correctness_boot_is_host_busy(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx, locks = Fixture(Path(d)), Path(d) / "locks"
+            self.remember(locks, "correctness", "agent-7-world")
+            self.boot(fx, locks, "--name", "p2")
+            rep = self.report(fx, "p2")
+            self.assertEqual(rep["boot_lock"]["lane"], "perf")
+            self.assertEqual([o["name"] for o in rep["boot_lock"]["overlaps"]], ["agent-7-world"])
+            self.assertTrue(rep["host_loaded"])
+            self.assertIn("agent-7-world", " ".join(rep["host_load"]["reasons"]))
+
+    def test_a_perf_boot_next_to_another_perf_boot_record_is_not_marked_by_the_lane(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx, locks = Fixture(Path(d)), Path(d) / "locks"
+            self.remember(locks, "perf", "earlier-perf")
+            self.boot(fx, locks, "--name", "p3")
+            self.assertNotIn("overlaps", self.report(fx, "p3")["boot_lock"])
+
+    def test_a_correctness_boot_that_overlapped_any_boot_is_host_busy(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx, locks = Fixture(Path(d)), Path(d) / "locks"
+            self.remember(locks, "perf", "a-perf-boot")
+            self.boot(fx, locks, "--name", "c2", "--lane", "correctness")
+            rep = self.report(fx, "c2")
+            self.assertTrue(rep["host_loaded"])
+            self.assertIn("another boot ran at the same time", " ".join(rep["host_load"]["reasons"]))
 
 
 if __name__ == "__main__":

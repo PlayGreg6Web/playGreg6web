@@ -274,5 +274,283 @@ class QueueCliTests(unittest.TestCase):
         self.assertEqual((info["held"], info["queue"]), (False, []))
 
 
+
+GIB = boot_lock.GIB
+NEED = boot_lock.Footprint(16 * GIB, 4 * GIB)
+
+
+class LaneTests(unittest.TestCase):
+    """The correctness lane with fake PIDs, a fake clock and fake free memory: nothing here starts a boot."""
+
+    LIVE = {1, 2, 3, 4, 5, 6}
+
+    def setUp(self):
+        self._t = tempfile.TemporaryDirectory()
+        self.d = Path(self._t.name)
+        self.out = io.StringIO()
+        self.t = T0
+        self.free = (64 * GIB, 24 * GIB)
+
+    def tearDown(self):
+        self._t.cleanup()
+
+    def tick(self, _=None):
+        self.t += 1
+
+    def slot(self, pid, name="", **kw):
+        kw.setdefault("timeout_s", 600)
+        kw.setdefault("settle_s", 10)
+        return boot_lock.CorrectnessSlot(
+            self.d, name or f"c{pid}", footprint=NEED, free=lambda: self.free, pid=pid, out=self.out, poll_s=1,
+            alive=lambda p: p in self.LIVE, start_time=lambda p: None, now=lambda: self.t, mono=lambda: self.t,
+            sleep=self.tick, **kw)
+
+    def perf(self, pid, name=""):
+        return boot_lock.BootLock(self.d, name or f"p{pid}", pid=pid, out=self.out, poll_s=1,
+                                  alive=lambda p: p in self.LIVE, start_time=lambda p: None, now=lambda: self.t,
+                                  mono=lambda: self.t, sleep=self.tick)
+
+    def running(self):
+        return [s["pid"] for s in boot_lock._slot_entries(self.d, lambda p: p in self.LIVE, lambda p: None)]
+
+    def queue(self):
+        return [t["pid"] for t in boot_lock.read_queue(boot_lock.lane_root(self.d), lambda p: p in self.LIVE, lambda p: None)]
+
+    def admit(self, slots=(), perf=None, free=(64 * GIB, 24 * GIB), now=T0 + 1000, **kw):
+        return boot_lock.admit([{"started": s} for s in slots], {"started": perf} if perf is not None else None, NEED,
+                               free, now, **kw)
+
+    # admission rule
+    def test_an_idle_host_admits_one_even_when_memory_is_short(self):
+        self.assertTrue(self.admit(free=(1 * GIB, 0))[0])
+
+    def test_admit_checks_ram_and_gpu_memory_and_keeps_room_for_a_perf_boot(self):
+        slots = [T0]
+        self.assertTrue(self.admit(slots, free=(32 * GIB, 8 * GIB))[0])
+        ok, why = self.admit(slots, free=(31 * GIB, 8 * GIB))
+        self.assertFalse(ok)
+        self.assertIn("RAM", why)
+        self.assertIn("kept for a perf boot", why)
+        ok, why = self.admit(slots, free=(64 * GIB, 7 * GIB))
+        self.assertFalse(ok)
+        self.assertIn("GPU memory", why)
+        # a perf boot already runs: nothing is kept for another one
+        self.assertTrue(self.admit([], perf=T0, free=(16 * GIB, 4 * GIB))[0])
+        self.assertFalse(self.admit([], perf=T0, free=(15 * GIB, 4 * GIB))[0])
+        self.assertTrue(self.admit(slots, free=(16 * GIB, 4 * GIB), keep_perf_room=False)[0])
+
+    def test_admit_ignores_a_figure_the_host_cannot_tell(self):
+        self.assertTrue(self.admit([T0], free=(32 * GIB, None))[0])
+        self.assertTrue(self.admit([T0], free=(None, None))[0])
+
+    def test_admit_waits_for_the_newest_boot_to_show_in_the_free_figures(self):
+        ok, why = self.admit([T0 + 995], now=T0 + 1000, settle_s=90)
+        self.assertFalse(ok)
+        self.assertIn("5 s ago", why)
+        self.assertTrue(self.admit([T0 + 995], now=T0 + 1100, settle_s=90)[0])
+        self.assertFalse(self.admit([], perf=T0 + 995, now=T0 + 1000, settle_s=90)[0], "a starting perf boot counts too")
+
+    def test_admit_caps_the_boots(self):
+        self.assertFalse(self.admit([T0, T0, T0], max_boots=3)[0])
+        self.assertTrue(self.admit([T0, T0], max_boots=3)[0])
+
+    # scheduling
+    def test_correctness_boots_run_together_when_the_memory_allows(self):
+        a, b, c = self.slot(1), self.slot(2), self.slot(3)
+        a.acquire()
+        self.assertEqual(a.waited_s, 0)
+        b.acquire()  # waits only for the settle time
+        self.assertGreaterEqual(b.waited_s, 10)
+        c.acquire()
+        self.assertEqual(self.running(), [1, 2, 3])
+        self.assertEqual(self.queue(), [])
+        self.assertFalse((self.d / "boot.lock").exists(), "the lane never touches the perf lock")
+        for lk in (a, b, c):
+            lk.release()
+        self.assertEqual(self.running(), [])
+
+    def test_a_correctness_boot_waits_for_memory_and_starts_when_a_boot_ends(self):
+        a = self.slot(1)
+        a.acquire()
+        self.free = (20 * GIB, 24 * GIB)  # below 2 x 16: the next perf boot keeps its room
+        b = self.slot(2, timeout_s=30)
+        with self.assertRaises(TimeoutError) as cm:
+            b.acquire()
+        self.assertIn("free RAM", str(cm.exception))
+        self.assertEqual(self.queue(), [], "a timed-out waiter leaves no ticket")
+        b = self.slot(2)
+        ends = {"n": 0}
+
+        def sleep(_):
+            self.tick()
+            ends["n"] += 1
+            if ends["n"] == 5:  # a finishes and its memory comes back
+                a.release()
+                self.free = (64 * GIB, 24 * GIB)
+
+        b.sleep = sleep
+        b.acquire()
+        self.assertEqual(self.running(), [2])
+        self.assertGreaterEqual(b.waited_s, 5)
+        b.release()
+
+    def test_the_lane_is_first_come_first_served(self):
+        a = self.slot(1)
+        a.acquire()
+        self.free = (20 * GIB, 24 * GIB)
+        b, c = self.slot(2), self.slot(3)
+
+        def b_sleep(_):  # while B waits: C arrives, then A ends and memory is back
+            self.tick()
+            if not c.ticket:
+                c.ticket = c._take_ticket()
+                a.release()
+                self.free = (64 * GIB, 24 * GIB)
+
+        b.sleep = b_sleep
+        b.acquire()
+        self.assertEqual(self.running(), [2], "C arrived after B and starts after it")
+        self.assertEqual(self.queue(), [3])
+        late = self.slot(4, timeout_s=0)  # a newcomer polling first must not pass C's ticket
+        with self.assertRaises(TimeoutError) as cm:
+            late.acquire()
+        self.assertIn("1 waiting ahead", str(cm.exception))
+        self.assertEqual(self.running(), [2])
+        b.release()
+        c.acquire()
+        self.assertEqual(self.running(), [3])
+        c.release()
+
+    def test_a_correctness_boot_runs_next_to_a_perf_boot_but_perf_boots_stay_alone(self):
+        p1 = self.perf(1)
+        p1.acquire()
+        a = self.slot(2)
+        a.acquire()
+        self.assertEqual((self.running(), boot_lock.read_owner(self.d / "boot.lock")["pid"]), ([2], 1))
+        p2 = self.perf(3)
+        p2.timeout_s = 3
+        with self.assertRaises(TimeoutError):
+            p2.acquire()  # a second perf boot still waits for the first
+        a.release()
+        p1.release()
+
+    def test_a_dead_slot_frees_its_place(self):
+        a = self.slot(1)
+        a.acquire()
+        self.LIVE.discard(1)
+        try:
+            self.assertEqual(self.running(), [])
+            b = self.slot(2)
+            b.acquire()
+            self.assertEqual(b.waited_s, 0)
+            b.release()
+        finally:
+            self.LIVE.add(1)
+
+    # overlap marking
+    def overlaps(self, lane, start, end, exclude=()):
+        return boot_lock.overlaps(self.d, lane, start, end, exclude, lambda p: p in self.LIVE, lambda p: None)
+
+    def test_a_perf_boot_notes_correctness_boots_that_overlapped_it(self):
+        a = self.slot(2, "c-before")
+        a.acquire()
+        self.t += 30
+        a.release()  # ended before the perf boot began: no overlap
+        start = self.t + 5
+        self.t = start
+        b = self.slot(3, "c-during")
+        b.acquire()
+        self.t += 20
+        b.release()  # started and ended inside the perf boot
+        c = self.slot(4, "c-running")
+        c.acquire()  # still running when the perf boot ends
+        self.t += 10
+        found = self.overlaps("perf", start, self.t)
+        self.assertEqual([o["name"] for o in found], ["c-during", "c-running"])
+        self.assertEqual(found[0]["overlap_s"], 20)
+        reason = boot_lock.overlap_reason("perf", found)
+        self.assertIn("c-during", reason)
+        self.assertIn("correctness-lane boot ran at the same time", reason)
+        self.assertEqual(self.overlaps("perf", start, self.t, exclude={4, 3}), [])
+        self.assertIsNone(boot_lock.overlap_reason("perf", []))
+        c.release()
+
+    def test_perf_boots_never_mark_each_other_but_a_correctness_boot_notes_everything(self):
+        p = self.perf(1, "perf-run")
+        p.acquire()
+        self.t += 40
+        self.assertEqual(self.overlaps("perf", T0, self.t), [])
+        found = self.overlaps("correctness", T0, self.t, exclude={9})
+        self.assertEqual([(o["name"], o["lane"]) for o in found], [("perf-run", "perf")])
+        p.release()  # its done record keeps counting
+        self.assertEqual([o["name"] for o in self.overlaps("correctness", T0 + 10, self.t + 1)], ["perf-run"])
+        self.assertEqual(self.overlaps("correctness", self.t + 1, self.t + 50), [])
+        self.assertIn("another boot ran", boot_lock.overlap_reason("correctness", found))
+
+    # status
+    def test_status_lists_running_boots_and_the_queue_with_etas(self):
+        a = self.slot(1, "first", expected_s=600)
+        a.acquire()
+        self.t += 100
+        q = self.slot(2, "second", expected_s=300)
+        q.ticket = q._take_ticket()
+        info = boot_lock.status(self.d, self.t, lambda p: p in self.LIVE, lambda p: None, NEED, lambda: (3 * GIB, None), 4)
+        lane = info["lanes"]["correctness"]
+        self.assertEqual([r["name"] for r in lane["running"]], ["first"])
+        self.assertAlmostEqual(lane["running"][0]["remaining_s"], 500)
+        self.assertEqual([(t["position"], t["eta_s"]) for t in lane["queue"]], [(1, 500)])
+        self.assertFalse(info["held"], "the perf lane is untouched")
+        text = boot_lock.describe_status(info, self.t)
+        self.assertIn("correctness lane: 1 running (limit 4)", text)
+        self.assertIn("16.0 GiB RAM / 4.0 GiB GPU memory, free now 3.0 / ?", text)
+        self.assertIn("1. pid 2, run second: asks 5 min", text)
+
+    def test_an_idle_lane_adds_nothing_to_the_status_text(self):
+        info = boot_lock.status(self.d, self.t, lambda p: p in self.LIVE, lambda p: None)
+        self.assertEqual(boot_lock.describe_status(info, self.t), "free")
+
+    # configuration
+    def test_lane_selection(self):
+        self.assertEqual(boot_lock.lane_for({}), "perf")
+        self.assertEqual(boot_lock.lane_for({"PG6_BOOT_LANE": "Correctness"}), "correctness")
+        self.assertEqual(boot_lock.lane_for({"PG6_BOOT_LANE": "correctness"}, "perf"), "perf")
+        self.assertEqual(boot_lock.lane_for({}, "correctness"), "correctness")
+        self.assertEqual(boot_lock.lane_for({}, "correctness", play=True), "perf", "a person playing needs the perf lane")
+        self.assertEqual(boot_lock.lane_for({"PG6_BOOT_LANE": "nonsense"}), "perf")
+
+    def test_footprint_comes_from_recent_reports_unless_given(self):
+        runs = self.d / "runs"
+        for name, priv, vram in (("old", 40 * GIB, 9 * GIB), ("new", 20 * GIB, 3 * GIB)):
+            rd = runs / name
+            rd.mkdir(parents=True)
+            (rd / "boot-report.json").write_text(json.dumps(
+                {"host_memory": {"peak": {"process": {"private": priv}, "gpu": {"local_usage": vram}}}}))
+            os.utime(rd / "boot-report.json", (T0 if name == "old" else T0 + 1,) * 2)
+        (runs / "broken").mkdir()
+        (runs / "broken" / "boot-report.json").write_text("{")
+        os.utime(runs / "broken" / "boot-report.json", (T0 - 5,) * 2)
+        seen = boot_lock.observed_footprint(runs, limit=1)
+        self.assertEqual((seen.ram_bytes, seen.vram_bytes), (int(20 * GIB * 1.15), int(3 * GIB * 1.15)))
+        biggest = boot_lock.observed_footprint(runs)
+        self.assertGreaterEqual(biggest.ram_bytes, 40 * GIB)
+        self.assertIsNone(boot_lock.observed_footprint(self.d / "none"))
+        self.assertEqual(boot_lock.lane_footprint({}, self.d / "none"), boot_lock.DEFAULT_FOOTPRINT)
+        fp = boot_lock.lane_footprint({"PG6_BOOT_LANE_RAM_GIB": "12"}, runs, vram_gib=2)
+        self.assertEqual((fp.ram_bytes, fp.vram_bytes), (12 * GIB, 2 * GIB))
+        self.assertEqual(boot_lock.lane_max({"PG6_BOOT_LANE_MAX": "3"}), 3)
+        self.assertEqual(boot_lock.lane_max({"PG6_BOOT_LANE_MAX": "x"}), boot_lock.DEFAULT_LANE_MAX)
+
+    def test_cli_run_in_the_correctness_lane_leaves_the_perf_lock_alone(self):
+        code = ("import sys,pathlib;d=pathlib.Path(sys.argv[1]);"
+                "sys.exit(0 if not (d/'boot.lock').exists() and list((d/'lane-correctness'/'slots').glob('*.slot')) else 1)")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = boot_lock.main(["--dir", str(self.d), "run", "--lane", "correctness", "--expected-min", "2", "--",
+                                 sys.executable, "-c", code, str(self.d)], env={})
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.running(), [])
+        self.assertEqual(len(list((self.d / "lane-done").glob("*.json"))), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

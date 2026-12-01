@@ -468,6 +468,43 @@ python tools/boot_lock.py run --name mytest --expected-min 10 -- C:\path\playgta
 and when that boot can start (the holder's remaining time plus the durations asked by the tickets ahead; `~` when a guess of 5 min
 stands in for a missing duration). `--json` adds `elapsed_s`, `remaining_s` and `queue` (with `position`, `eta_s`, `eta_approx`) to the old keys.
 
+### Two lanes: perf and correctness
+
+With many agents on one PC the single queue gets long, and most queued boots do not need clean timings: they check that a build
+reaches the world, collect coverage or reproduce a crash. Such a boot declares the **correctness lane** and does not wait for
+the perf queue:
+
+```
+python tools/run_native_boot.py --lane correctness ...        # or PG6_BOOT_LANE=correctness (play_native.ps1 / play_local.ps1 pass it on)
+python tools/boot_lock.py run --lane correctness --name crash-repro -- C:\path\playgta6_boot.exe ...
+```
+
+- **perf** (the default, `boot_ab.py` pairs, `--play`) is everything described above: one boot at a time among perf boots, FIFO.
+  It does not wait for correctness boots and does not take their places.
+- **correctness** boots have a FIFO queue of their own (`<lock dir>\lane-correctness\queue`) and run next to each other and next to
+  one perf boot. The head of that queue starts when the host has room, otherwise it keeps its place and says why (`waiting,
+  queue position 3 (2 ahead): free RAM 21.0 GiB < 32.0 GiB ...`). The rule (`boot_lock.admit`):
+  an idle host always admits one boot (as before the lanes); at most `PG6_BOOT_LANE_MAX` correctness boots (default 8, a safety net
+  for CPU contention); the newest running boot started 90 s ago or more, so its memory already shows in the free figures; free RAM
+  and free GPU memory cover one boot's need, plus a second need kept free for the next perf boot while the perf lane is idle, so
+  correctness boots cannot crowd a perf boot out.
+- **What one boot needs**: the largest peak of the newest 12 boot reports in `--runs-dir` (`host_memory.peak`: private bytes of the
+  process and local GPU usage) plus 15%, or 16 GiB RAM / 4 GiB GPU memory when no report has them. Override with
+  `--lane-ram-gib` / `--lane-vram-gib` (or `PG6_BOOT_LANE_RAM_GIB` / `PG6_BOOT_LANE_VRAM_GIB`). Free RAM is the OS's available
+  physical memory; free GPU memory comes from `nvidia-smi` and is not checked when it is not installed (RAM and the boot cap
+  still apply).
+- **Host busy**: a correctness boot shares the PC, so its timings are not evidence. Any boot whose run overlapped one (a perf boot
+  next to a correctness boot; a correctness boot next to any other boot) lists the overlapping runs in `boot-report.json`
+  `boot_lock.overlaps` and sets `host_loaded` with that reason, so the digest warns and `boot_ab.py` / `boot_compare.py` /
+  `compare_boot_reports.py` mark the comparison unreliable. `boot_lock.lane` records the lane. Finished boots are remembered for 6 h
+  (`<lock dir>\lane-done`) so a boot that ended meanwhile still counts. To get a clean perf number, boot in the perf lane
+  and rerun if the report says a correctness boot overlapped.
+- `boot_lock.py status` adds a `correctness lane:` block (running boots with time left, the lane's queue with the earliest start
+  per ticket, the per-boot need against the free RAM / GPU memory now; `--json`: `lanes.correctness`). The perf holder and queue
+  lines are unchanged, as is the exit code (1 only while the perf lock is held).
+- A session that holds the perf lock (`boot_ab.py`, `boot_lock.py run` without `--lane`) always boots in the perf lane, whatever
+  `PG6_BOOT_LANE` says. `--no-boot-lock` skips both lanes. `--boot-lock-timeout-min` applies to the correctness queue too.
+
 ### A/B comparison of two harnesses
 
 `tools/boot_ab.py` boots a control and a candidate harness back to back (same flags, N repeats, `--alternate` flips the order each
