@@ -1,11 +1,13 @@
 // Host memory attribution of the boot report (os/host_memory_attribution.h): the breakdown with its
 // "remaining unattributed" line, the peak tracker, the compile-burst footprint and the report JSON, all
 // with fake numbers.
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
 
+#include "os/host_memory.h"
 #include "os/host_memory_attribution.h"
 
 namespace {
@@ -200,10 +202,131 @@ void test_report_json() {
     const std::string empty = host_memory_report_json(p, fake_boot(), f);
     CHECK(empty.find("{\"peak\": null, \"end\": {") == 0);
     CHECK(empty.find("\"compile\": {\"bursts\": 0") != std::string::npos);
+    CHECK(empty.find("\"collect_count\": 0") != std::string::npos);
     p.note(fake_boot());
     const std::string full = host_memory_report_json(p, fake_boot(), f);
     CHECK(full.find("{\"peak\": {") == 0);
     CHECK(full.back() == '}');
+}
+
+void test_collect_trigger_policy() {
+    // Small single compile below retained threshold does not trigger collect.
+    CHECK(!should_collect_after_compile_burst(1, 31 * MiB, 5000, 0, false));
+    CHECK(!should_collect_after_compile_burst(0, 0, 5000, 0, false));
+    // First qualifying burst triggers even at t_ms == 0 when no previous collect ran.
+    CHECK(should_collect_after_compile_burst(2, 0, 0, 0, false));
+    CHECK(should_collect_after_compile_burst(1, 32 * MiB, 0, 0, false));
+    // Cooldown suppresses immediate repeat collects, then allows once elapsed.
+    CHECK(!should_collect_after_compile_burst(4, 128 * MiB, 1000, 1000, true));
+    CHECK(!should_collect_after_compile_burst(4, 128 * MiB, 2999, 1000, true));
+    CHECK(should_collect_after_compile_burst(4, 128 * MiB, 3000, 1000, true));
+    // Clock regression (now < last) is safely treated as within cooldown (no unsigned wraparound).
+    CHECK(!should_collect_after_compile_burst(4, 128 * MiB, 500, 1000, true));
+    // Custom cooldown works.
+    CHECK(!should_collect_after_compile_burst(2, 0, 1499, 1000, true, 500));
+    CHECK(should_collect_after_compile_burst(2, 0, 1500, 1000, true, 500));
+
+    // Periodic high-water pressure policy (>= 6 GiB, 15 s cooldown).
+    CHECK(!should_collect_on_periodic_pressure(6 * GiB - 1, 0, 0, false));
+    CHECK(should_collect_on_periodic_pressure(6 * GiB, 0, 0, false));
+    CHECK(!should_collect_on_periodic_pressure(8 * GiB, 15999, 1000, true));
+    CHECK(should_collect_on_periodic_pressure(8 * GiB, 16000, 1000, true));
+    CHECK(!should_collect_on_periodic_pressure(8 * GiB, 500, 1000, true));
+}
+
+void test_compile_footprint_note_collect() {
+    CompileFootprint f;
+    f.observe(3, 5 * GiB, 1000);
+    f.observe(3, 6 * GiB, 1500);
+    f.observe(0, 5 * GiB + 900 * MiB, 2000);
+    CHECK(f.bursts() == 1);
+    CHECK(f.last_burst_max_active() == 3);
+    CHECK(f.last_retained_delta() == 900 * MiB);
+    CHECK(f.max_retained_delta() == 900 * MiB);
+    CHECK(f.sum_retained_delta() == 900 * MiB);
+
+    // Forced collect reclaims 800 MiB -> post-collect retained drops from 900 MiB to 100 MiB.
+    f.note_collect(1, true, 5 * GiB + 900 * MiB, 5 * GiB + 100 * MiB);
+    CHECK(f.collect_count() == 1);
+    CHECK(f.collect_reclaimed_bytes() == 800 * MiB);
+    CHECK(f.last_retained_delta() == 100 * MiB);
+    CHECK(f.max_retained_delta() == 100 * MiB);
+    CHECK(f.sum_retained_delta() == 100 * MiB);
+    const std::string j1 = f.json();
+    CHECK(j1.find("\"collect_count\": 1") != std::string::npos);
+    CHECK(j1.find("\"collect_reclaimed_bytes\": 838860800") != std::string::npos);
+
+    // Second burst where collect reclaims past the opening commit -> post-collect retained clamps to 0
+    // and max_retained_delta restores burst 1's 100 MiB.
+    f.observe(2, 5 * GiB + 100 * MiB, 5000);
+    f.observe(0, 5 * GiB + 600 * MiB, 5500);
+    CHECK(f.bursts() == 2 && f.max_retained_delta() == 500 * MiB);
+    f.note_collect(2, true, 5 * GiB + 600 * MiB, 5 * GiB);
+    CHECK(f.collect_count() == 2);
+    CHECK(f.collect_reclaimed_bytes() == 1400 * MiB);
+    CHECK(f.last_retained_delta() == 0);
+    CHECK(f.max_retained_delta() == 100 * MiB);
+    CHECK(f.sum_retained_delta() == 100 * MiB);
+
+    // Stale burst id or unavailable post-collect sample still increments collect_count safely.
+    f.note_collect(1, true, 5 * GiB + 200 * MiB, 5 * GiB + 100 * MiB);
+    CHECK(f.collect_count() == 3 && f.collect_reclaimed_bytes() == 1500 * MiB);
+    CHECK(f.last_retained_delta() == 0 && f.max_retained_delta() == 100 * MiB);
+    f.note_collect(2, false, 0, 0);
+    CHECK(f.collect_count() == 4 && f.collect_reclaimed_bytes() == 1500 * MiB);
+}
+
+std::atomic<int> g_mock_collect_calls{0};
+std::atomic<int> g_mock_collect_forced{0};
+void mock_collect_provider(bool force) {
+    g_mock_collect_calls.fetch_add(1, std::memory_order_relaxed);
+    if (force) g_mock_collect_forced.fetch_add(1, std::memory_order_relaxed);
+}
+
+void test_host_memory_compile_observe_collect() {
+    // 1. Safe no-op when no collector is registered (e.g. Emscripten / non-mimalloc builds).
+    set_host_alloc_collect_provider(nullptr);
+    CHECK(!host_alloc_collect(true));
+    CHECK(!host_alloc_collect(false));
+    host_memory_compile_observe(2);
+    host_memory_compile_observe(0);
+    const std::string r0 = host_memory_report_json_now();
+    CHECK(r0.find("\"collect_count\": 0") != std::string::npos);
+
+    // 2. Registering a collector enables direct host_alloc_collect(...) calls.
+    g_mock_collect_calls.store(0, std::memory_order_relaxed);
+    g_mock_collect_forced.store(0, std::memory_order_relaxed);
+    set_host_alloc_collect_provider(&mock_collect_provider);
+    CHECK(host_alloc_collect(true));
+    CHECK(host_alloc_collect(false));
+    CHECK(g_mock_collect_calls.load(std::memory_order_relaxed) == 2);
+    CHECK(g_mock_collect_forced.load(std::memory_order_relaxed) == 1);
+
+    // 3. Single small compile (max_in_flight == 1, no 32 MiB jump) does not invoke collector.
+    g_mock_collect_calls.store(0, std::memory_order_relaxed);
+    g_mock_collect_forced.store(0, std::memory_order_relaxed);
+    host_memory_compile_observe(1);
+    host_memory_compile_observe(0);
+    CHECK(g_mock_collect_calls.load(std::memory_order_relaxed) == 0);
+    CHECK(host_memory_report_json_now().find("\"collect_count\": 0") != std::string::npos);
+
+    // 4. Closing a multi-compile burst (max_in_flight >= 2) invokes collector(true) and increments collect_count.
+    host_memory_compile_observe(2);
+    host_memory_compile_observe(3);
+    host_memory_compile_observe(0);
+    CHECK(g_mock_collect_calls.load(std::memory_order_relaxed) == 1);
+    CHECK(g_mock_collect_forced.load(std::memory_order_relaxed) == 1);
+    CHECK(host_memory_report_json_now().find("\"collect_count\": 1") != std::string::npos);
+
+    // 5. Immediate back-to-back burst is rate-limited by the 2000 ms cooldown.
+    host_memory_compile_observe(4);
+    host_memory_compile_observe(0);
+    CHECK(g_mock_collect_calls.load(std::memory_order_relaxed) == 1);
+    CHECK(host_memory_report_json_now().find("\"collect_count\": 1") != std::string::npos);
+
+    // Clean up global provider.
+    set_host_alloc_collect_provider(nullptr);
+    CHECK(!host_alloc_collect(true));
 }
 
 }  // namespace
@@ -216,6 +339,9 @@ int main() {
     test_peak_tracker();
     test_compile_footprint();
     test_report_json();
+    test_collect_trigger_policy();
+    test_compile_footprint_note_collect();
+    test_host_memory_compile_observe_collect();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

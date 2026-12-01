@@ -203,6 +203,47 @@ private:
     bool have_ = false;
 };
 
+// Thresholds for automatic mimalloc arena reclamation (`mi_collect(true)`) after a pipeline compile
+// burst closes (#663 / #2622). A burst triggers reclamation when it compiled >= 2 pipelines concurrently
+// or retained >= 32 MiB of private commit, rate-limited to at most once every 2000 ms so single small
+// compiles never thrash the allocator.
+inline constexpr uint64_t kCompileBurstCollectMinInFlight = 2;
+inline constexpr uint64_t kCompileBurstCollectMinRetainedBytes = uint64_t{32} << 20;  // 32 MiB
+inline constexpr uint64_t kCompileBurstCollectCooldownMs = 2000;
+
+// Periodic high-water pressure reclamation threshold & cooldown (host_memory_sample_periodic).
+inline constexpr uint64_t kPeriodicCollectPrivateThresholdBytes = uint64_t{6} << 30;  // 6 GiB
+inline constexpr uint64_t kPeriodicCollectCooldownMs = 15000;
+
+inline bool should_collect_after_compile_burst(uint64_t burst_max_active,
+                                               uint64_t burst_retained_bytes,
+                                               uint64_t now_ms,
+                                               uint64_t last_collect_ms,
+                                               bool have_last_collect,
+                                               uint64_t cooldown_ms = kCompileBurstCollectCooldownMs) {
+    const bool significant =
+        burst_max_active >= kCompileBurstCollectMinInFlight ||
+        burst_retained_bytes >= kCompileBurstCollectMinRetainedBytes;
+    if (!significant) return false;
+    if (have_last_collect && (now_ms < last_collect_ms || (now_ms - last_collect_ms) < cooldown_ms)) {
+        return false;
+    }
+    return true;
+}
+
+inline bool should_collect_on_periodic_pressure(uint64_t private_bytes,
+                                                uint64_t now_ms,
+                                                uint64_t last_collect_ms,
+                                                bool have_last_collect,
+                                                uint64_t threshold_bytes = kPeriodicCollectPrivateThresholdBytes,
+                                                uint64_t cooldown_ms = kPeriodicCollectCooldownMs) {
+    if (private_bytes < threshold_bytes) return false;
+    if (have_last_collect && (now_ms < last_collect_ms || (now_ms - last_collect_ms) < cooldown_ms)) {
+        return false;
+    }
+    return true;
+}
+
 // Private-memory footprint of pipeline compile bursts. A burst opens when a compile (sync or async) is in
 // flight and closes when none is. `peak_delta` is the highest private commit seen during the burst minus
 // the commit when it opened (the transient Dawn / DXC / driver cost); `retained_delta` is the commit when
@@ -227,6 +268,9 @@ public:
         ++bursts_;
         const uint64_t peak_delta = peak_ > base_ ? peak_ - base_ : 0;
         const uint64_t retained = private_bytes > base_ ? private_bytes - base_ : 0;
+        prev_max_retained_delta_ = max_retained_delta_;
+        last_burst_base_ = base_;
+        last_burst_max_active_ = burst_max_active_;
         sum_peak_delta_ += peak_delta;
         sum_retained_delta_ += retained;
         total_ms_ += t_ms - start_ms_;
@@ -240,10 +284,37 @@ public:
         last_peak_delta_ = peak_delta;
         last_retained_delta_ = retained;
     }
+    // Records an automatic allocator reclamation triggered when burst `burst_id` closed. When `have_post_priv`
+    // is true, updates `collect_reclaimed_bytes` and refreshes the closed burst's retained delta from the
+    // post-collect private commit (if no newer burst has closed in the meantime).
+    void note_collect(uint64_t burst_id, bool have_post_priv, uint64_t pre_collect_private,
+                      uint64_t post_collect_private) {
+        ++collect_count_;
+        if (!have_post_priv) return;
+        const uint64_t reclaimed =
+            pre_collect_private > post_collect_private ? pre_collect_private - post_collect_private : 0;
+        collect_reclaimed_bytes_ += reclaimed;
+        if (bursts_ != burst_id) return;
+        const uint64_t post_retained =
+            post_collect_private > last_burst_base_ ? post_collect_private - last_burst_base_ : 0;
+        if (sum_retained_delta_ >= last_retained_delta_) {
+            sum_retained_delta_ -= last_retained_delta_;
+        } else {
+            sum_retained_delta_ = 0;
+        }
+        sum_retained_delta_ += post_retained;
+        last_retained_delta_ = post_retained;
+        max_retained_delta_ = std::max(prev_max_retained_delta_, post_retained);
+    }
     bool is_open() const { return open_; }
     uint64_t bursts() const { return bursts_; }
     uint64_t max_peak_delta() const { return max_peak_delta_; }
+    uint64_t max_retained_delta() const { return max_retained_delta_; }
     uint64_t sum_retained_delta() const { return sum_retained_delta_; }
+    uint64_t last_retained_delta() const { return last_retained_delta_; }
+    uint64_t last_burst_max_active() const { return last_burst_max_active_; }
+    uint64_t collect_count() const { return collect_count_; }
+    uint64_t collect_reclaimed_bytes() const { return collect_reclaimed_bytes_; }
 
     std::string json() const {
         auto n = [](uint64_t v) { return std::to_string(v); };
@@ -253,7 +324,9 @@ public:
                ", \"max_burst_base_private\": " + n(max_burst_base_) + ", \"sum_peak_delta\": " + n(sum_peak_delta_) +
                ", \"max_retained_delta\": " + n(max_retained_delta_) +
                ", \"sum_retained_delta\": " + n(sum_retained_delta_) + ", \"last_peak_delta\": " + n(last_peak_delta_) +
-               ", \"last_retained_delta\": " + n(last_retained_delta_) + "}";
+               ", \"last_retained_delta\": " + n(last_retained_delta_) +
+               ", \"collect_count\": " + n(collect_count_) +
+               ", \"collect_reclaimed_bytes\": " + n(collect_reclaimed_bytes_) + "}";
     }
 
 private:
@@ -262,6 +335,8 @@ private:
     uint64_t bursts_ = 0, total_ms_ = 0, max_active_ = 0;
     uint64_t max_peak_delta_ = 0, max_burst_ms_ = 0, max_burst_base_ = 0, sum_peak_delta_ = 0;
     uint64_t max_retained_delta_ = 0, sum_retained_delta_ = 0, last_peak_delta_ = 0, last_retained_delta_ = 0;
+    uint64_t last_burst_base_ = 0, last_burst_max_active_ = 0, prev_max_retained_delta_ = 0;
+    uint64_t collect_count_ = 0, collect_reclaimed_bytes_ = 0;
 };
 
 // The "host_memory" object of the boot report: the sample at the highest private commit, the sample at the

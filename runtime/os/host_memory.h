@@ -18,6 +18,12 @@ namespace playgta6::os {
 using HostAllocStatsFn = bool (*)(HostAllocStats* out, bool with_text);
 void set_host_alloc_stats_provider(HostAllocStatsFn fn);
 
+// Optional host allocator reclamation hook (`mi_collect(force)` when mimalloc is linked). Returns true if a
+// collector was registered and ran, false safely when none is registered (e.g. Emscripten / non-mimalloc).
+using HostAllocCollectFn = void (*)(bool force);
+void set_host_alloc_collect_provider(HostAllocCollectFn fn);
+bool host_alloc_collect(bool force);
+
 // Threads of this process with their stack reservation / commit. False when unavailable.
 bool thread_stack_summary(ThreadStackSummary* out);
 

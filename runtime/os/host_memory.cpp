@@ -18,6 +18,7 @@ namespace playgta6::os {
 namespace {
 
 std::atomic<HostAllocStatsFn> g_alloc_stats{nullptr};
+std::atomic<HostAllocCollectFn> g_alloc_collect{nullptr};
 std::atomic<HostMemoryNamedFn> g_named{nullptr};
 std::atomic<uint64_t> g_arena_lo{0}, g_arena_hi{0};
 std::atomic<uint64_t> g_journal_bytes{0};
@@ -27,6 +28,12 @@ std::mutex g_sample_mutex;  // one sample at a time (the mimalloc text buffer is
 std::atomic<bool> g_burst_open{false};  // g_compile.is_open(), readable without the lock
 HostMemoryPeak g_peak;
 CompileFootprint g_compile;
+bool g_have_burst_collect = false;
+uint64_t g_last_burst_collect_ms = 0;
+bool g_burst_collect_in_flight = false;
+bool g_have_periodic_collect = false;
+uint64_t g_last_periodic_collect_ms = 0;
+bool g_periodic_collect_in_flight = false;
 
 uint64_t now_ms() {
     static const auto t0 = std::chrono::steady_clock::now();
@@ -36,7 +43,14 @@ uint64_t now_ms() {
 
 }  // namespace
 
-void set_host_alloc_stats_provider(HostAllocStatsFn fn) { g_alloc_stats.store(fn, std::memory_order_relaxed); }
+void set_host_alloc_stats_provider(HostAllocStatsFn fn) { g_alloc_stats.store(fn, std::memory_order_release); }
+void set_host_alloc_collect_provider(HostAllocCollectFn fn) { g_alloc_collect.store(fn, std::memory_order_release); }
+bool host_alloc_collect(bool force) {
+    const HostAllocCollectFn fn = g_alloc_collect.load(std::memory_order_acquire);
+    if (fn == nullptr) return false;
+    fn(force);
+    return true;
+}
 void set_host_memory_named_provider(HostMemoryNamedFn fn) { g_named.store(fn, std::memory_order_relaxed); }
 void host_memory_set_journal_bytes(uint64_t bytes) { g_journal_bytes.store(bytes, std::memory_order_relaxed); }
 void set_host_memory_arena_range(uint64_t lo, uint64_t hi) {
@@ -140,17 +154,72 @@ HostMemorySample host_memory_sample(bool deep) {
 
 void host_memory_sample_periodic() {
     const HostMemorySample s = host_memory_sample(false);
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_peak.note(s);
+    bool should_collect = false;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_peak.note(s);
+        if (!g_periodic_collect_in_flight &&
+            g_alloc_collect.load(std::memory_order_acquire) != nullptr &&
+            should_collect_on_periodic_pressure(s.private_bytes,
+                                                s.t_ms,
+                                                g_last_periodic_collect_ms,
+                                                g_have_periodic_collect)) {
+            g_periodic_collect_in_flight = true;
+            should_collect = true;
+        }
+    }
+    if (should_collect) {
+        const bool ran = host_alloc_collect(true);
+        const uint64_t done_ms = now_ms();
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_periodic_collect_in_flight = false;
+        if (ran) {
+            g_have_periodic_collect = true;
+            g_last_periodic_collect_ms = done_ms;
+        }
+    }
 }
 
 void host_memory_compile_observe(uint64_t active) {
     if (active == 0 && !g_burst_open.load(std::memory_order_relaxed)) return;
     uint64_t priv = 0, ws = 0;
-    if (!process_memory_bytes(&priv, &ws, nullptr)) return;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    g_compile.observe(active, priv, now_ms());
-    g_burst_open.store(g_compile.is_open(), std::memory_order_relaxed);
+    const bool have_priv = process_memory_bytes(&priv, &ws, nullptr);
+    bool should_collect = false;
+    uint64_t closed_burst_id = 0;
+    uint64_t pre_collect_priv = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        const uint64_t t_ms = now_ms();
+        const uint64_t prev_bursts = g_compile.bursts();
+        g_compile.observe(active, priv, t_ms);
+        g_burst_open.store(g_compile.is_open(), std::memory_order_relaxed);
+        if (g_compile.bursts() > prev_bursts &&
+            !g_burst_collect_in_flight &&
+            g_alloc_collect.load(std::memory_order_acquire) != nullptr &&
+            should_collect_after_compile_burst(g_compile.last_burst_max_active(),
+                                               g_compile.last_retained_delta(),
+                                               t_ms,
+                                               g_last_burst_collect_ms,
+                                               g_have_burst_collect)) {
+            g_burst_collect_in_flight = true;
+            should_collect = true;
+            closed_burst_id = g_compile.bursts();
+            pre_collect_priv = priv;
+        }
+    }
+    if (should_collect) {
+        const bool ran = host_alloc_collect(true);
+        uint64_t post_priv = 0, post_ws = 0;
+        const bool have_post_priv = ran && have_priv && process_memory_bytes(&post_priv, &post_ws, nullptr);
+        const uint64_t done_ms = now_ms();
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_burst_collect_in_flight = false;
+        if (ran) {
+            g_have_burst_collect = true;
+            g_last_burst_collect_ms = done_ms;
+            g_compile.note_collect(closed_burst_id, have_post_priv, pre_collect_priv, post_priv);
+        }
+    }
 }
 
 std::string host_memory_report_json_now() {

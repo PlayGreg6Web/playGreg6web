@@ -3,6 +3,7 @@
 
 #include "os/host_memory.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -17,10 +18,22 @@
 #include <psapi.h>
 #endif
 
-// playgta6_host_alloc registers its stats with os/host_memory.cpp (playgta6_core), which this test does not
-// link: a no-op stands in.
+// playgta6_host_alloc registers its stats and collector with os/host_memory.cpp (playgta6_core), which this
+// test does not link: capture the registered collector so we can verify registration and mi_collect(force).
 namespace playgta6::os {
+namespace {
+std::atomic<HostAllocCollectFn> g_registered_collect{nullptr};
+}  // namespace
 void set_host_alloc_stats_provider(HostAllocStatsFn) {}
+void set_host_alloc_collect_provider(HostAllocCollectFn fn) {
+    g_registered_collect.store(fn, std::memory_order_release);
+}
+bool host_alloc_collect(bool force) {
+    const HostAllocCollectFn fn = g_registered_collect.load(std::memory_order_acquire);
+    if (fn == nullptr) return false;
+    fn(force);
+    return true;
+}
 }  // namespace playgta6::os
 
 namespace {
@@ -100,6 +113,19 @@ int main() {
     check(mi_is_in_heap_region(m.at(500).data()), "std::string storage is a mimalloc block");
     auto shared = std::make_shared<std::vector<int>>(4096, 1);
     check(mi_is_in_heap_region(shared.get()), "make_shared storage is a mimalloc block");
+
+    // Verify playgta6_host_alloc registered its mi_collect provider and reclaims a large freed block cleanly.
+    {
+        constexpr size_t kLarge = size_t{16} << 20;
+        auto* big = new (std::nothrow) char[kLarge];
+        check(big != nullptr && mi_is_in_heap_region(big), "large allocation comes from mimalloc");
+        if (big != nullptr) {
+            std::memset(big, 0x5a, kLarge);
+            delete[] big;
+        }
+        check(playgta6::os::host_alloc_collect(true), "host_alloc_collect(true) is registered and runs");
+        check(playgta6::os::host_alloc_collect(false), "host_alloc_collect(false) is registered and runs");
+    }
 
 #if defined(_WIN32)
     huge_block_under_commit_cap();

@@ -1,10 +1,12 @@
-// playgta6_host_alloc: registers mimalloc's numbers with the boot report's host memory attribution
-// (os/host_memory.h). Linked into the native harness only, next to the replaced operator new / delete.
+// playgta6_host_alloc: registers mimalloc's numbers and forced-reclamation hook with the boot report's
+// host memory attribution (os/host_memory.h). Linked into the native harness only, next to the replaced
+// operator new / delete.
+#include "os/host_memory.h"
+
+#ifndef __EMSCRIPTEN__
 #include <mimalloc.h>
 
 #include <cstring>
-
-#include "os/host_memory.h"
 
 namespace {
 
@@ -72,9 +74,15 @@ bool provider(playgta6::os::HostAllocStats* out, bool /*with_text*/) {
     return out->valid;
 }
 
+void collect_provider(bool force) {
+    mi_collect(force);
+}
+
 [[maybe_unused]] const bool registered = [] {
     playgta6::os::set_host_alloc_stats_provider(&provider);
+    playgta6::os::set_host_alloc_collect_provider(&collect_provider);
     return true;
 }();
 
 }  // namespace
+#endif
