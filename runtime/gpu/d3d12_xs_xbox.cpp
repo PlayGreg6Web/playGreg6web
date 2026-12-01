@@ -3,6 +3,7 @@
 // Evidence, contracts and confidence: d3d12_xs_xbox.h.
 
 #include "gpu/d3d12_xs_xbox.h"
+#include "os/runtime_thread_counter.h"
 #include "os/thread_name.h"
 #include "os/thread_spans.h"
 
@@ -1305,6 +1306,7 @@ HResult Device::ScheduleFrameEventX(uint32_t type, uint32_t offset_us, uint64_t 
 }
 
 void Device::run_frame_events() {
+    playgta6::os::ScopedRuntimeWasmThread wasm_thread_scope;
     playgta6::os::name_this_thread(L"pg6-frame-events");
     for (;;) {
         uint64_t frame = 0;

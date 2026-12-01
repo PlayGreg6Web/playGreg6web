@@ -38,6 +38,7 @@
 #include "gpu/frame_breakdown.h"
 #include "os/host_memory.h"
 #include "os/host_sleep.h"
+#include "os/runtime_thread_counter.h"
 #include "os/thread_name.h"
 #include "os/thread_spans.h"
 #include "gpu/frame_time_hist.h"
@@ -114,6 +115,52 @@ std::atomic<const char*> g_stop_fault_kind{nullptr};  // request_boot_stop_fault
 std::mutex g_stop_fault_mutex;
 std::string g_stop_fault_message;  // under g_stop_fault_mutex
 BrowserParityPeakTracker g_parity_peaks;  // browser-parity running peaks (reporting only)
+
+#ifndef __EMSCRIPTEN__
+// Lock-free running peak of exact Chrome Wasm64 em-pthread-equivalent threads across the boot
+// (`1 main guest + live guest spawned + live ScopedRuntimeWasmThread + allowance`), emitted as
+// top-level `"wasm_threads"` in `boot-report.json` (#2419, #663).
+struct WasmThreadPeakTracker {
+    std::atomic<uint32_t> wasm_eq_peak{0};
+    std::atomic<uint32_t> guest_peak{0};
+    std::atomic<uint32_t> runtime_wasm_peak{0};
+
+    void reset() noexcept {
+        wasm_eq_peak.store(0u, std::memory_order_release);
+        guest_peak.store(0u, std::memory_order_release);
+        runtime_wasm_peak.store(0u, std::memory_order_release);
+        os::reset_runtime_wasm_thread_peak();
+    }
+
+    static void raise_max(std::atomic<uint32_t>& target, uint32_t value) noexcept {
+        uint32_t prev = target.load(std::memory_order_acquire);
+        while (value > prev &&
+               !target.compare_exchange_weak(prev, value, std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) {
+        }
+    }
+
+    void observe(uint32_t guest_total, uint32_t runtime_live, uint32_t wasm_eq) noexcept {
+        raise_max(guest_peak, guest_total);
+        raise_max(runtime_wasm_peak, runtime_live);
+        raise_max(wasm_eq_peak, wasm_eq);
+    }
+
+    std::string json() const {
+        const uint32_t peak = wasm_eq_peak.load(std::memory_order_acquire);
+        const uint32_t guest_p = guest_peak.load(std::memory_order_acquire);
+        const uint32_t runtime_p =
+            std::max(runtime_wasm_peak.load(std::memory_order_acquire),
+                     os::peak_runtime_wasm_thread_count());
+        return "{\"peak\": " + std::to_string(peak) +
+               ", \"guest_peak\": " + std::to_string(guest_p) +
+               ", \"runtime_peak\": " + std::to_string(runtime_p) +
+               ", \"allowance\": " + std::to_string(os::kUntrackedRuntimeWasmThreadAllowance) +
+               ", \"limit\": " + std::to_string(BrowserParityLimits::kMaxThreads) + "}";
+    }
+};
+WasmThreadPeakTracker g_wasm_thread_peaks;
+#endif
 
 using os::PageProtect;
 using os::VirtualMemoryArena;
@@ -3454,6 +3501,7 @@ std::string build_report() {
     }
 #ifndef __EMSCRIPTEN__
     o += "  \"browser_parity\": {\"peaks\": " + g_parity_peaks.json() + "},\n";
+    o += "  \"wasm_threads\": " + g_wasm_thread_peaks.json() + ",\n";
 #endif
     if (!build_info_json().empty()) {
         o += "  \"build\": " + build_info_json() + ",\n";
@@ -3911,6 +3959,8 @@ class BrowserParityMonitor {
 public:
     BrowserParityMonitor() {
         g_parity_peaks.reset();
+        g_wasm_thread_peaks.reset();
+        observe_wasm_threads_now();
         thread_ = std::thread([this] { run(); });
     }
     ~BrowserParityMonitor() { stop(); }
@@ -3929,9 +3979,17 @@ public:
         if (thread_.joinable()) {
             thread_.join();
         }
+        observe_wasm_threads_now();
     }
 
 private:
+    static void observe_wasm_threads_now() noexcept {
+        const uint32_t live_guest_spawned = os::win32::live_guest_thread_count();
+        const uint32_t runtime_live = os::live_runtime_wasm_thread_count();
+        const uint32_t exact_wasm = os::exact_wasm_equivalent_threads(live_guest_spawned);
+        g_wasm_thread_peaks.observe(1u + live_guest_spawned, runtime_live, exact_wasm);
+    }
+
     void run() {
         os::name_this_thread(L"pg6-native-parity");
         std::unique_lock<std::mutex> lock(mutex_);
@@ -3942,20 +4000,35 @@ private:
             }
             const os::HostMemorySample mem = os::host_memory_sample(false);
             const std::string dstorage = os::scarlett::guest_api::dstorage_debug_state();
-            const BrowserParityLiveSample sample = make_browser_parity_sample(mem, dstorage);
+            const uint32_t live_guest_spawned = os::win32::live_guest_thread_count();
+            const uint32_t guest_total = 1u + live_guest_spawned;
+            const uint32_t runtime_live = os::live_runtime_wasm_thread_count();
+            const uint32_t exact_wasm = os::exact_wasm_equivalent_threads(live_guest_spawned);
+            g_wasm_thread_peaks.observe(guest_total, runtime_live, exact_wasm);
+            const BrowserParityLiveSample sample = make_browser_parity_sample(mem, dstorage, exact_wasm);
             g_parity_peaks.observe(sample, elapsed_ms(), current_milestone_name());
             const BrowserParityBreach breach = check_browser_parity_limits(sample);
             if (breach.exceeded) {
                 os::log(breach.message);
-                if (std::strcmp(breach.metric, "thread_count") == 0 && mem.stacks.valid) {
-                    char detail[256];
-                    std::snprintf(detail, sizeof(detail),
-                                  "[browser-parity] threads breakdown: wasm_eq=%u guest=%u (spawned=%u) "
-                                  "exe=%u native_only=%u external_dll=%u total=%u",
-                                  os::effective_wasm_equivalent_threads(mem.stacks),
-                                  mem.stacks.guest_threads, os::win32::live_guest_thread_count(),
-                                  mem.stacks.exe_threads, mem.stacks.native_only_threads,
-                                  mem.stacks.external_dll_threads, mem.stacks.threads);
+                if (std::strcmp(breach.metric, "thread_count") == 0) {
+                    char detail[320];
+                    if (mem.stacks.valid) {
+                        std::snprintf(detail, sizeof(detail),
+                                      "[browser-parity] threads breakdown: exact_wasm=%u (guest=%u spawned=%u "
+                                      "runtime=%u allowance=%u) | os_wasm_eq=%u exe=%u native_only=%u "
+                                      "external_dll=%u total=%u",
+                                      exact_wasm, guest_total, live_guest_spawned, runtime_live,
+                                      os::kUntrackedRuntimeWasmThreadAllowance,
+                                      os::effective_wasm_equivalent_threads(mem.stacks),
+                                      mem.stacks.exe_threads, mem.stacks.native_only_threads,
+                                      mem.stacks.external_dll_threads, mem.stacks.threads);
+                    } else {
+                        std::snprintf(detail, sizeof(detail),
+                                      "[browser-parity] threads breakdown: exact_wasm=%u (guest=%u spawned=%u "
+                                      "runtime=%u allowance=%u)",
+                                      exact_wasm, guest_total, live_guest_spawned, runtime_live,
+                                      os::kUntrackedRuntimeWasmThreadAllowance);
+                    }
                     os::log(detail);
                 }
                 std::fflush(stderr);

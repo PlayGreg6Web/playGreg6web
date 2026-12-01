@@ -16,6 +16,7 @@
 #include "guest/guest_runtime.h"
 #include "os/host_memory_attribution.h"
 #include "os/image_loader.h"
+#include "os/runtime_thread_counter.h"
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
 
@@ -279,6 +280,51 @@ void test_wasm_equivalent_thread_attribution_enforces_chrome_limit() {
     CHECK(make_browser_parity_sample(floor_mem, "").thread_count == 0);
 }
 
+void test_exact_wasm_thread_counter_overrides_dawn_os_threads() {
+    // Live boot iter3-parity-f87773b5 shape: Dawn's statically-linked 16-thread WorkerTaskPool
+    // inflates OS `wasm_equivalent_threads` to 78 (exe=79, native_only=1, total=90), while the
+    // exact lock-free counter measures 50 guest + 6 runtime + 2 allowance = 58 Wasm64 pthreads.
+    HostMemorySample mem;
+    mem.stacks.valid = true;
+    mem.stacks.threads = 90;
+    mem.stacks.guest_threads = 50;
+    mem.stacks.exe_threads = 79;
+    mem.stacks.native_only_threads = 1;
+    mem.stacks.external_dll_threads = 11;
+    mem.stacks.wasm_equivalent_threads = 78;
+
+    const BrowserParityLiveSample exact_ok = make_browser_parity_sample(mem, "worker idle", 58);
+    CHECK(exact_ok.thread_count == 58);
+    CHECK(!check_browser_parity_limits(exact_ok).exceeded);
+
+    // Passing 0 preserves 100% backward compatibility with the 2-arg fallback.
+    const BrowserParityLiveSample fallback = make_browser_parity_sample(mem, "worker idle", 0);
+    CHECK(fallback.thread_count == 78);
+    CHECK(check_browser_parity_limits(fallback).exceeded);
+
+    // Exact overflow (> 64) ALWAYS triggers the hard stop even when OS stack telemetry is unavailable.
+    HostMemorySample no_stacks;
+    no_stacks.stacks.valid = false;
+    const BrowserParityLiveSample exact_over = make_browser_parity_sample(no_stacks, "", 65);
+    CHECK(exact_over.thread_count == 65);
+    const BrowserParityBreach breach = check_browser_parity_limits(exact_over);
+    CHECK(breach.exceeded);
+    CHECK(std::strcmp(breach.metric, "thread_count") == 0);
+    CHECK(breach.value == 65);
+    CHECK(breach.limit == 64);
+
+    // Verify helper formula with ScopedRuntimeWasmThread.
+    const uint32_t base_live = live_runtime_wasm_thread_count();
+    {
+        ScopedRuntimeWasmThread s1;
+        ScopedRuntimeWasmThread s2;
+        CHECK(live_runtime_wasm_thread_count() == base_live + 2u);
+        const uint32_t exact = exact_wasm_equivalent_threads(49u);
+        CHECK(exact == 1u + 49u + (base_live + 2u) + kUntrackedRuntimeWasmThreadAllowance);
+    }
+    CHECK(live_runtime_wasm_thread_count() == base_live);
+}
+
 // ---------------------------------------------------------------------------
 // Minimal synthetic boot to verify `browser_parity_limit` fault_record JSON
 // ---------------------------------------------------------------------------
@@ -388,6 +434,8 @@ void test_boot_fault_record_emission() {
         CHECK(fr_tail.find("\"browser_parity_peaks\": {\"sample_interval_ms\": 1000") != std::string_view::npos);
     }
     CHECK(result.report_json.find("\"browser_parity\": {\"peaks\": {\"sample_interval_ms\": 1000") != std::string::npos);
+    CHECK(result.report_json.find("\"wasm_threads\": {\"peak\": ") != std::string::npos);
+    CHECK(result.report_json.find("\"allowance\": 2, \"limit\": 64}") != std::string::npos);
     reset_boot();
 }
 
@@ -451,6 +499,7 @@ int main() {
     test_parse_dstorage_busy_ms();
     test_unavailable_platform_fields_guarded();
     test_wasm_equivalent_thread_attribution_enforces_chrome_limit();
+    test_exact_wasm_thread_counter_overrides_dawn_os_threads();
     test_peaks_track_running_maximum();
     test_peak_tracker_reset_and_phase_escaping();
     test_boot_fault_record_emission();

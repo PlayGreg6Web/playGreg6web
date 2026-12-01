@@ -128,6 +128,43 @@ class BootSummaryTest(unittest.TestCase):
         )
         self.assertNotIn("BROWSER PARITY LIMIT EXCEEDED", out)
 
+    def test_wasm_threads_summary_line_alongside_host_threads(self):
+        b = base()
+        b["native_executor"]["device_errors"] = 0
+        b["wasm_threads"] = {
+            "peak": 58,
+            "guest_peak": 50,
+            "runtime_peak": 6,
+            "allowance": 2,
+            "limit": 64,
+        }
+        b["host_memory"] = {
+            "peak": {
+                "threads": {
+                    "count": 90,
+                    "wasm_equivalent": 78,
+                    "guest": 50,
+                    "exe": 79,
+                    "native_only": 1,
+                    "external_dll": 11,
+                    "by_module": {"ucrtbase.dll": 76, "nvwgf2umx.dll": 7},
+                }
+            }
+        }
+        out = bs.summarize(b)
+        self.assertIn("wasm_threads peak: 58/64 (guest 50, runtime 6, +2 allowance) | OS total 90", out)
+        self.assertIn("host threads peak: wasm_eq 78", out)
+        self.assertNotIn("BROWSER PARITY LIMIT EXCEEDED", out)
+        self.assertEqual(bs.numeric_facts(b)["wasm_threads.peak"], 58.0)
+
+        # Without host_memory, omits "| OS total" cleanly.
+        b_no_hm = base()
+        b_no_hm["native_executor"]["device_errors"] = 0
+        b_no_hm["wasm_threads"] = {"peak": 44, "guest_peak": 36, "runtime_peak": 6, "allowance": 2, "limit": 64}
+        out_no_hm = bs.summarize(b_no_hm)
+        self.assertIn("wasm_threads peak: 44/64 (guest 36, runtime 6, +2 allowance)", out_no_hm)
+        self.assertNotIn("| OS total", out_no_hm)
+
     def test_parity_margin_line(self):
         gib = 1024 ** 3
         peaks = {"sample_interval_ms": 1000, "samples": 12,

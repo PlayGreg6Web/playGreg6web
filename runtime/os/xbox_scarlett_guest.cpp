@@ -24,6 +24,8 @@
 #include "guest/guest_runtime.h"
 #include "os/bcpack.h"
 #include "os/os_shim.h"
+#include "os/runtime_thread_counter.h"
+#include "os/thread_name.h"
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
 #include "os/win32_loader.h"
@@ -1650,6 +1652,8 @@ void Scheduler::run_parallel_impl(size_t count,
 }
 
 void Scheduler::worker() {
+    playgta6::os::ScopedRuntimeWasmThread wasm_thread_scope;
+    playgta6::os::name_this_thread(L"pg6-dstorage");
     HostReader reader;
     for (;;) {
         com::Ref<DStorageQueue> queue;

@@ -1,4 +1,5 @@
 #include "os/guest_window.h"
+#include "os/runtime_thread_counter.h"
 #include "os/thread_name.h"
 #include "os/thread_spans.h"
 #include "gpu/small_texture_pool.h"
@@ -357,6 +358,7 @@ void Device::register_lag_fence(Fence* fence) {
     if (!lag_publisher_.joinable() && !lag_stop_) {
         // Publishes capped values while no present comes (titles poll the completed-value word).
         lag_publisher_ = std::thread([this] {
+            playgta6::os::ScopedRuntimeWasmThread wasm_thread_scope;
             playgta6::os::name_this_thread(L"pg6-lag-publisher");
             std::unique_lock<std::mutex> l(lag_mutex_);
             while (!lag_stop_) {

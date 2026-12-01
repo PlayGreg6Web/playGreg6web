@@ -19,6 +19,7 @@
 #include "abi/playgta6_abi.h"
 #include "os/game_input.h"
 #include "os/httpfs_mailbox.h"
+#include "os/runtime_thread_counter.h"
 #include "os/threading.h"
 #include "os/vmem.h"
 
@@ -934,6 +935,111 @@ void test_httpfs_mailbox() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 7. Runtime Wasm64-equivalent thread counter tests (#2419, #663)
+// ---------------------------------------------------------------------------
+
+void test_runtime_wasm_thread_counter() {
+    using namespace playgta6::os;
+
+    static_assert(kUntrackedRuntimeWasmThreadAllowance == 2u);
+
+    const uint32_t initial_live = live_runtime_wasm_thread_count();
+    reset_runtime_wasm_thread_peak();
+    CHECK(peak_runtime_wasm_thread_count() == initial_live);
+
+    // 7a. Direct ScopedRuntimeWasmThread RAII increment/decrement and peak tracking.
+    {
+        ScopedRuntimeWasmThread s1;
+        CHECK(live_runtime_wasm_thread_count() == initial_live + 1u);
+        CHECK(peak_runtime_wasm_thread_count() == initial_live + 1u);
+        CHECK(exact_wasm_equivalent_threads(49u) ==
+              1u + 49u + (initial_live + 1u) + kUntrackedRuntimeWasmThreadAllowance);
+        {
+            ScopedRuntimeWasmThread s2;
+            CHECK(live_runtime_wasm_thread_count() == initial_live + 2u);
+            CHECK(peak_runtime_wasm_thread_count() == initial_live + 2u);
+        }
+        CHECK(live_runtime_wasm_thread_count() == initial_live + 1u);
+        CHECK(peak_runtime_wasm_thread_count() == initial_live + 2u);
+    }
+    CHECK(live_runtime_wasm_thread_count() == initial_live);
+    CHECK(peak_runtime_wasm_thread_count() == initial_live + 2u);
+    reset_runtime_wasm_thread_peak();
+    CHECK(peak_runtime_wasm_thread_count() == initial_live);
+
+    // 7b. Concurrent lock-free peak CAS across multiple OS threads.
+    {
+        constexpr int kThreads = 4;
+        std::atomic<int> arrived{0};
+        std::atomic<bool> release{false};
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (int i = 0; i < kThreads; ++i) {
+            threads.emplace_back([&]() {
+                ScopedRuntimeWasmThread guard;
+                arrived.fetch_add(1, std::memory_order_acq_rel);
+                while (!release.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+            });
+        }
+        while (arrived.load(std::memory_order_acquire) < kThreads) {
+            std::this_thread::yield();
+        }
+        CHECK(live_runtime_wasm_thread_count() == initial_live + static_cast<uint32_t>(kThreads));
+        CHECK(peak_runtime_wasm_thread_count() >= initial_live + static_cast<uint32_t>(kThreads));
+        release.store(true, std::memory_order_release);
+        for (auto& t : threads) {
+            t.join();
+        }
+        CHECK(live_runtime_wasm_thread_count() == initial_live);
+    }
+
+    // 7c. Dedicated XTaskQueue pool increments live/peak while active and decrements cleanly on terminate.
+    {
+        reset_runtime_wasm_thread_peak();
+        const uint32_t before = live_runtime_wasm_thread_count();
+        auto dedicated = XTaskQueue::create_dedicated_pool(2);
+        std::atomic<bool> inside{false};
+        std::atomic<bool> allow_finish{false};
+        CHECK(dedicated->submit_work([&]() {
+            inside.store(true, std::memory_order_release);
+            while (!allow_finish.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+        }));
+        while (!inside.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        CHECK(live_runtime_wasm_thread_count() >= before + 1u);
+        CHECK(peak_runtime_wasm_thread_count() >= before + 1u);
+        allow_finish.store(true, std::memory_order_release);
+        dedicated->terminate(true, false);
+        CHECK(live_runtime_wasm_thread_count() == before);
+    }
+
+    // 7d. SharedTaskPool workers increment live and peak counters cleanly.
+    {
+        reset_runtime_wasm_thread_peak();
+        XTaskQueue q(XTaskQueue::DispatchMode::ThreadPool, XTaskQueue::DispatchMode::Manual);
+        std::atomic<bool> done{false};
+        std::atomic<uint32_t> observed_live{0};
+        CHECK(q.submit_work([&]() {
+            observed_live.store(live_runtime_wasm_thread_count(), std::memory_order_release);
+            done.store(true, std::memory_order_release);
+        }));
+        while (!done.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        CHECK(observed_live.load(std::memory_order_acquire) >= 1u);
+        CHECK(XTaskQueue::shared_pool_worker_count() >= 1u);
+        CHECK(live_runtime_wasm_thread_count() >= static_cast<uint32_t>(XTaskQueue::shared_pool_worker_count()));
+        CHECK(peak_runtime_wasm_thread_count() >= static_cast<uint32_t>(XTaskQueue::shared_pool_worker_count()));
+        q.terminate(true, false);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -944,6 +1050,7 @@ int main() {
     test_xtask_queue();
     test_game_input_reader();
     test_httpfs_mailbox();
+    test_runtime_wasm_thread_counter();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "os_shim_tests failed with %d failure(s)\n", g_failures);

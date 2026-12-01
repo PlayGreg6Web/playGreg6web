@@ -82,15 +82,20 @@ inline uint64_t parse_dstorage_busy_ms(std::string_view debug_state) noexcept {
     return value;
 }
 
-// Projects a platform `HostMemorySample` and DirectStorage debug state into a live parity sample,
-// using Wasm-equivalent thread count (guest + runtime/os + runtime/gpu, excluding external OS/GPU
-// driver DLL threads and explicitly tagged native-only harness threads, falling back to total
-// threads when attribution is absent) and zeroing any unavailable platform telemetry
-// (`stacks.valid == false`, `have_gpu == false`) so unsupported host queries never false-trigger.
+// Projects a platform `HostMemorySample` and DirectStorage debug state into a live parity sample.
+// When `exact_wasm_threads != 0` (computed from lock-free guest + `ScopedRuntimeWasmThread`
+// counters in `os/runtime_thread_counter.h`), it is used directly as `sample.thread_count` so
+// Dawn's statically-linked GPU-process `WorkerTaskPool` threads never false-trigger the 64-thread
+// Chrome Wasm64 guardrail. Otherwise falls back to `os::effective_wasm_equivalent_threads(mem.stacks)`
+// (preserving 100% backward compatibility for 2-argument callers), zeroing any unavailable platform
+// telemetry (`stacks.valid == false`, `have_gpu == false`) so unsupported host queries never false-trigger.
 inline BrowserParityLiveSample make_browser_parity_sample(const os::HostMemorySample& mem,
-                                                          std::string_view dstorage_debug_state) noexcept {
+                                                          std::string_view dstorage_debug_state,
+                                                          uint64_t exact_wasm_threads = 0) noexcept {
     BrowserParityLiveSample sample;
-    sample.thread_count = static_cast<uint64_t>(os::effective_wasm_equivalent_threads(mem.stacks));
+    sample.thread_count = exact_wasm_threads != 0ULL
+                              ? exact_wasm_threads
+                              : static_cast<uint64_t>(os::effective_wasm_equivalent_threads(mem.stacks));
     sample.host_private_bytes = mem.private_bytes;
     sample.gpu_local_bytes = mem.have_gpu ? mem.gpu_local_usage : 0ULL;
     sample.dstorage_busy_ms = parse_dstorage_busy_ms(dstorage_debug_state);

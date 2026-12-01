@@ -596,6 +596,34 @@ _SCOPE_KEYS = ("usage_scope_splits", "usage_buffer_snapshots", "usage_texture_sn
 _SCOPE_SKIP_KEYS = ("skip_usage_rw_buffer", "skip_usage_rw_texture", "skip_usage_alias_buffer", "skip_usage_alias_texture")
 
 
+def _wasm_threads_line(report: dict[str, Any]) -> str | None:
+    wt = _d(report.get("wasm_threads"))
+    peak = _first_num(wt.get("peak"))
+    if peak is None or peak <= 0:
+        return None
+    limit = _first_num(wt.get("limit"))
+    head = f"wasm_threads peak: {_i(peak)}" + (f"/{_i(limit)}" if limit is not None and limit > 0 else "")
+    detail: list[str] = []
+    guest = _first_num(wt.get("guest_peak"))
+    if guest is not None:
+        detail.append(f"guest {_i(guest)}")
+    runtime = _first_num(wt.get("runtime_peak"))
+    if runtime is not None:
+        detail.append(f"runtime {_i(runtime)}")
+    allowance = _first_num(wt.get("allowance"))
+    if allowance is not None and allowance > 0:
+        detail.append(f"+{_i(allowance)} allowance")
+    line = head + (f" ({', '.join(detail)})" if detail else "")
+    hm = _d(report.get("host_memory"))
+    os_total = _first_num(
+        _d(_d(hm.get("peak")).get("threads")).get("count"),
+        _d(_d(hm.get("end")).get("threads")).get("count"),
+    )
+    if os_total is not None and os_total > 0:
+        line += f" | OS total {_i(os_total)}"
+    return line
+
+
 def _host_threads_line(tag: str, th: dict[str, Any]) -> str | None:
     if not th:
         return None
@@ -763,6 +791,9 @@ def summarize(report: dict[str, Any], syms: "gs.PeSymbols | None" = None, hard_s
         L.append(f"memory: arena peak {_bytes(ga.get('arena_peak_committed'))}, host private "
                  f"{_bytes(mb.get('host_private_bytes'))}, gpu visible {_bytes(mb.get('gpu_visible_bytes'))}")
     hm = _d(report.get("host_memory"))
+    wt_line = _wasm_threads_line(report)
+    if wt_line:
+        L.append(wt_line)
     for tag in ("peak", "end"):
         hs = _d(hm.get(tag))
         bd = _d(hs.get("breakdown"))
@@ -928,6 +959,9 @@ def numeric_facts(report: dict[str, Any]) -> dict[str, float]:
     peak = _d(_d(report.get("memory_budget")).get("guest_arena")).get("arena_peak_committed")
     if _is_num(peak):
         facts["memory.arena_peak_committed"] = float(peak)
+    wt_peak = _first_num(_d(report.get("wasm_threads")).get("peak"))
+    if wt_peak is not None:
+        facts["wasm_threads.peak"] = wt_peak
     lookup_null = _d(report.get("bink")).get("lookup_null")
     if isinstance(lookup_null, (int, float)) and not isinstance(lookup_null, bool):
         facts["bink.lookup_null"] = float(lookup_null)

@@ -782,7 +782,7 @@ void InputScriptPlayer::write(const InputScriptEvent* held) {
 }
 
 void InputScriptPlayer::run() {
-    playgta6::os::name_this_thread(L"pg6-input-script");
+    playgta6::os::name_this_thread(L"pg6-native-input");
     using clock = std::chrono::steady_clock;
     const clock::time_point t0 = clock::now();
     auto ms_since_start = [&] {

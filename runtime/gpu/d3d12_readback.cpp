@@ -1,4 +1,5 @@
 #include "gpu/d3d12_readback.h"
+#include "os/runtime_thread_counter.h"
 #include "os/thread_name.h"
 
 #include <limits>
@@ -449,6 +450,7 @@ void ReadbackGate::start_poller_locked() {
     // readbacks never busy-spin or waste CPU.
     std::shared_ptr<State> st = state_;
     poller_ = std::thread([st = std::move(st)] {
+        playgta6::os::ScopedRuntimeWasmThread wasm_thread_scope;
         playgta6::os::name_this_thread(L"pg6-readback-poller");
         constexpr int64_t kMinPollUs = 250;
         constexpr int64_t kMaxPollUs = 8000;

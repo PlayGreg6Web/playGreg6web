@@ -1,5 +1,6 @@
 #include "os/threading.h"
 #include "os/guest_window.h"
+#include "os/runtime_thread_counter.h"
 #include "os/thread_name.h"
 
 #include <chrono>
@@ -655,6 +656,7 @@ private:
     }
 
     void worker_loop() {
+        playgta6::os::ScopedRuntimeWasmThread wasm_thread_scope;
         playgta6::os::name_this_thread(L"pg6-xtask-pool");
         t_on_shared_pool_worker = true;
         std::unique_lock<std::mutex> lock(mutex_);
@@ -894,6 +896,7 @@ void XTaskQueue::run_shared_token(Port& port) {
 }
 
 void XTaskQueue::worker_loop(Port& port) {
+    playgta6::os::ScopedRuntimeWasmThread wasm_thread_scope;
     playgta6::os::name_this_thread(L"pg6-xtask-worker");
     std::unique_lock<std::mutex> lock(port.mutex);
     while (true) {
@@ -1317,6 +1320,7 @@ bool DelayTimer::thread_running() const {
 }
 
 void DelayTimer::run() {
+    playgta6::os::ScopedRuntimeWasmThread wasm_thread_scope;
     playgta6::os::name_this_thread(L"pg6-delay-timer");
     std::unique_lock<std::mutex> lock(mutex_);
     while (!stop_) {

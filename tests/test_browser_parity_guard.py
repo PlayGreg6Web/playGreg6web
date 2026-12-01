@@ -695,6 +695,85 @@ class GuardrailThresholdTests(unittest.TestCase):
         self.assertIn("total=98", crit_by_code["thread_budget"].summary)
         self.assertIn("nvwgf2umx.dll=19", crit_by_code["thread_budget"].summary)
 
+    def test_exact_wasm_threads_peak_takes_priority_over_dawn_os_threads(self) -> None:
+        # Live boot iter3-parity-f87773b5 shape: Dawn's 16-thread WorkerTaskPool inflates
+        # host_memory.peak.threads.wasm_equivalent to 78 (ucrtbase.dll=76, total=90), while
+        # exact wasm_threads.peak is 58 (guest 50, runtime 6, +2 allowance <= 64).
+        # Must warn (> 48), NOT critical-fail, and still include OS total & top modules.
+        rep_warn: dict[str, Any] = {
+            "wasm_threads": {
+                "peak": 58,
+                "guest_peak": 50,
+                "runtime_peak": 6,
+                "allowance": 2,
+                "limit": 64,
+            },
+            "host_memory": {
+                "peak": {
+                    "threads": {
+                        "count": 90,
+                        "wasm_equivalent": 78,
+                        "guest": 50,
+                        "exe": 79,
+                        "native_only": 1,
+                        "external_dll": 11,
+                        "by_module": {
+                            "ucrtbase.dll": 76,
+                            "nvwgf2umx.dll": 7,
+                            "ntdll.dll": 3,
+                            "playgta6_boot.exe": 3,
+                        },
+                    }
+                }
+            },
+        }
+        enf_warn = bpg.enforce_browser_parity(rep_warn)
+        self.assertEqual(enf_warn.exit_code, 0)
+        self.assertFalse(enf_warn.failed)
+        by_code = _codes(enf_warn.findings)
+        self.assertEqual(by_code["thread_budget"].severity, "warn")
+        self.assertEqual(by_code["thread_budget"].metric, "wasm_threads.peak")
+        self.assertEqual(by_code["thread_budget"].value, 58)
+        self.assertIn("wasm_eq=58", by_code["thread_budget"].summary)
+        self.assertIn("guest=50", by_code["thread_budget"].summary)
+        self.assertIn("runtime=6", by_code["thread_budget"].summary)
+        self.assertIn("allowance=2", by_code["thread_budget"].summary)
+        self.assertIn("total=90", by_code["thread_budget"].summary)
+        self.assertIn("ucrtbase.dll=76", by_code["thread_budget"].summary)
+        self.assertIn("nvwgf2umx.dll=7", by_code["thread_budget"].summary)
+
+        # Clean when exact wasm_threads.peak <= 48 even if host_memory OS count is 90 / 78.
+        rep_clean = {
+            "wasm_threads": {"peak": 46, "guest_peak": 38, "runtime_peak": 6, "allowance": 2, "limit": 64},
+            "host_memory": rep_warn["host_memory"],
+        }
+        self.assertEqual(bpg.evaluate_browser_parity(rep_clean), [])
+
+        # Critical failure when exact wasm_threads.peak > 64 (always-on, no opt-out).
+        rep_crit = {
+            "wasm_threads": {"peak": 65, "guest_peak": 57, "runtime_peak": 6, "allowance": 2, "limit": 64},
+            "host_memory": rep_warn["host_memory"],
+        }
+        enf_crit = bpg.enforce_browser_parity(rep_crit)
+        self.assertEqual(enf_crit.exit_code, 2)
+        self.assertTrue(enf_crit.failed)
+        crit_by_code = _codes(enf_crit.findings)
+        self.assertEqual(crit_by_code["thread_budget"].severity, "critical")
+        self.assertEqual(crit_by_code["thread_budget"].metric, "wasm_threads.peak")
+        self.assertEqual(crit_by_code["thread_budget"].value, 65)
+        self.assertIn("total=90", crit_by_code["thread_budget"].summary)
+        self.assertIn("ucrtbase.dll=76", crit_by_code["thread_budget"].summary)
+
+        # Zero / malformed wasm_threads falls back cleanly to host_memory.peak.threads.wasm_equivalent.
+        rep_fallback = {
+            "wasm_threads": {"peak": 0},
+            "host_memory": rep_warn["host_memory"],
+        }
+        fb_by_code = _codes(bpg.evaluate_browser_parity(rep_fallback))
+        self.assertEqual(fb_by_code["thread_budget"].severity, "critical")
+        self.assertEqual(fb_by_code["thread_budget"].metric, "host_memory.peak.threads.wasm_equivalent")
+        self.assertEqual(fb_by_code["thread_budget"].value, 78)
+
 
 class BootSummaryIntegrationTests(unittest.TestCase):
     def test_clean_report_has_zero_browser_parity_lines_and_exit_0(self) -> None:

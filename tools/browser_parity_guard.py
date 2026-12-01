@@ -221,7 +221,7 @@ def _format_thread_breakdown_detail(meta: Mapping[str, Any]) -> str:
     if not meta:
         return ""
     parts: list[str] = []
-    for key in ("wasm_eq", "guest", "external_dll", "total"):
+    for key in ("wasm_eq", "guest", "runtime", "allowance", "external_dll", "total"):
         val = meta.get(key)
         if isinstance(val, int):
             parts.append(f"{key}={val}")
@@ -232,7 +232,57 @@ def _format_thread_breakdown_detail(meta: Mapping[str, Any]) -> str:
     return f" ({', '.join(parts)})" if parts else ""
 
 
+def _host_memory_os_thread_context(report: Mapping[str, Any]) -> dict[str, Any]:
+    hm = _d(report.get("host_memory"))
+    if not hm:
+        return {}
+    for sample_key in ("peak", "end"):
+        sample = _d(hm.get(sample_key))
+        for threads_key in ("threads", "thread_stacks"):
+            src = _d(sample.get(threads_key))
+            if not src:
+                continue
+            ctx: dict[str, Any] = {}
+            ext = _whole_int(src.get("external_dll"))
+            if ext is not None:
+                ctx["external_dll"] = ext
+            total = _whole_int(src.get("count"))
+            if total is not None:
+                ctx["total"] = total
+            by_mod = _d(src.get("by_module"))
+            if by_mod:
+                ranked_items: list[tuple[str, int]] = []
+                for mod_name, raw_cnt in by_mod.items():
+                    cnt = _whole_int(raw_cnt)
+                    if cnt is not None and cnt > 0:
+                        ranked_items.append((str(mod_name), cnt))
+                ranked_items.sort(key=lambda kv: (-kv[1], kv[0]))
+                if ranked_items:
+                    ctx["top_modules"] = ranked_items[:4]
+            if ctx:
+                return ctx
+    return {}
+
+
 def _extract_thread_peak(report: Mapping[str, Any]) -> tuple[int | None, str, dict[str, Any]]:
+    # Exact lock-free Wasm64 em-pthread peak emitted by native boot (`wasm_threads.peak`) takes
+    # priority over OS thread snapshots (`host_memory.peak.threads.*`) so Dawn's statically-linked
+    # GPU-process WorkerTaskPool does not false-trigger the 64-thread Chrome Wasm64 ceiling.
+    wt = _d(report.get("wasm_threads"))
+    wt_peak = _whole_int(wt.get("peak"))
+    if wt_peak is not None and wt_peak > 0:
+        meta: dict[str, Any] = {"wasm_eq": wt_peak}
+        for dst, key in (
+            ("guest", "guest_peak"),
+            ("runtime", "runtime_peak"),
+            ("allowance", "allowance"),
+        ):
+            val = _whole_int(wt.get(key))
+            if val is not None:
+                meta[dst] = val
+        meta.update(_host_memory_os_thread_context(report))
+        return wt_peak, "wasm_threads.peak", meta
+
     best: int | None = None
     best_metric = ""
     best_meta: dict[str, Any] = {}

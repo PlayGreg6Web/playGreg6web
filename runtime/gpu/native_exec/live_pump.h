@@ -224,7 +224,7 @@ private:
     }
 
     void run(Factory factory) {
-        playgta6::os::name_this_thread(L"pg6-livepump");
+        playgta6::os::name_this_thread(L"pg6-native-live-pump");
         std::string error;
         std::unique_ptr<Executor> exec = factory ? factory(&error) : nullptr;
         {
