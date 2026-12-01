@@ -2215,8 +2215,8 @@ void test_submit_gpu_times() {
 // The per-submit split triggers on synthetic estimates: 250 ms average budget, 1 s recent-worst-case budget.
 void test_submit_split_trigger() {
     using namespace playgta6::gpu::native_exec;
-    static constexpr uint64_t ms = 1000000ull;
-    auto trig = [&](uint64_t avg_est, uint64_t worst_est, uint64_t avg_budget = 250 * ms, uint64_t worst_budget = 1000 * ms) {
+    constexpr uint64_t ms = 1000000ull;
+    auto trig = [&](uint64_t avg_est, uint64_t worst_est, uint64_t avg_budget = 250000000ull, uint64_t worst_budget = 1000000000ull) {
         return submit_split_trigger(avg_budget, avg_est, worst_budget, worst_est);
     };
     CHECK(trig(0, 0) == SubmitSplit::None);
