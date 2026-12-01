@@ -21,9 +21,9 @@ use super::batch::{
 use super::manifest::{
     StageInterstageMeta, collect_missing_vs_output_pairs_from_meta,
     collect_missing_vs_output_params_from_meta, describe_missing_vs_output_pairs,
-    failure_stage_from_error, infer_manifest_ps_mrt_types, manifest_stage_pack_key,
-    parse_pipeline_dump_manifest, prepare_manifest_stages, reject_missing_vs_output_pairs,
-    translate_manifest_stage,
+    failure_stage_from_error, infer_manifest_ps_mrt_types, infer_manifest_rect_list_vs_ids,
+    manifest_stage_pack_key, parse_pipeline_dump_manifest, prepare_manifest_stages,
+    reject_missing_vs_output_pairs, translate_manifest_stage,
 };
 use super::scan::{
     collect_directory_blobs, override_to_stage, parse_filename_hint, stage_override_key,
@@ -687,6 +687,7 @@ fn stream_manifest_into_spill(
     })?;
 
     let inferred_ps_mrt_map = infer_manifest_ps_mrt_types(&manifest, &canonical_parent);
+    let rect_list_vs_ids = infer_manifest_rect_list_vs_ids(&manifest);
 
     let (unique_stages, duplicates_skipped) =
         prepare_manifest_stages(&manifest, &mut state.next_source_order);
@@ -709,6 +710,9 @@ fn stream_manifest_into_spill(
                 } else {
                     None
                 };
+                let expand_rect_list = prepared.entry.stage == ShaderStage::Vertex
+                    && !prepared.entry.is_mesh
+                    && rect_list_vs_ids.contains(&prepared.entry.code_identity);
                 translate_manifest_stage(
                     &prepared.entry,
                     &canonical_parent,
@@ -716,6 +720,7 @@ fn stream_manifest_into_spill(
                     ps_mrt,
                     None,
                     prepared.allow_mesh_auto_promote,
+                    expand_rect_list,
                 )
             },
             |outcome| {
@@ -852,6 +857,9 @@ fn stream_manifest_into_spill(
                     patch_chunk,
                     options.effective_jobs(),
                     |_idx, &(prepared, extra_params)| {
+                        let expand_rect_list = prepared.entry.stage == ShaderStage::Vertex
+                            && !prepared.entry.is_mesh
+                            && rect_list_vs_ids.contains(&prepared.entry.code_identity);
                         translate_manifest_stage(
                             &prepared.entry,
                             &canonical_parent,
@@ -859,6 +867,7 @@ fn stream_manifest_into_spill(
                             None,
                             Some(extra_params),
                             false,
+                            expand_rect_list,
                         )
                     },
                     |_| false,

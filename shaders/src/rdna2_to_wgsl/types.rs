@@ -445,6 +445,10 @@ pub struct Rdna2TranslateOptions {
     /// control flow. When `false` (default), unproven `s_barrier`s are skipped as before and
     /// counted in [`Rdna2WgslOutput::barriers_dropped`].
     pub strict_barrier_uniformity: bool,
+    /// When `true` and translating a procedural (`@builtin(vertex_index)`, no per-vertex buffer
+    /// attributes) `D3D_PRIMITIVE_TOPOLOGY_RECTLIST` vertex shader, wrap it into a 6-vertex
+    /// 2-triangle quad expansion entry point and set [`Rdna2WgslOutput::rect_list_expanded`].
+    pub expand_rect_list: bool,
 }
 
 impl Default for Rdna2TranslateOptions {
@@ -461,6 +465,7 @@ impl Default for Rdna2TranslateOptions {
             ps_mrt_types: BTreeMap::new(),
             extra_vs_output_params: BTreeSet::new(),
             strict_barrier_uniformity: false,
+            expand_rect_list: false,
         }
     }
 }
@@ -947,6 +952,9 @@ pub struct Rdna2WgslOutput {
     pub atomic64: bool,
     /// `true` when hardware WebGPU `subgroups` (`enable subgroups;`) operations were emitted.
     pub uses_subgroups: bool,
+    /// `true` when this procedural `D3D_PRIMITIVE_TOPOLOGY_RECTLIST` vertex shader was expanded
+    /// from 3 vertices per rect into 6 vertices (2 triangles) per rect (`#663`).
+    pub rect_list_expanded: bool,
     pub binding_summary: Rdna2BindingSummary,
     /// Fragment locations statically accessed after IR optimization, for manifest pair checks.
     /// Unlike the declared interface summary, this excludes unused or unreachable inputs.
@@ -1041,6 +1049,9 @@ impl Rdna2WgslOutput {
         }
         if self.uses_subgroups {
             out.push_str("  \"uses_subgroups\": true,\n");
+        }
+        if self.rect_list_expanded {
+            out.push_str("  \"rect_list_expanded\": true,\n");
         }
         if !self.binding_pack.is_zero() {
             let bp = self.binding_pack;

@@ -719,6 +719,7 @@ pub fn match_dxil_to_root_signature(
         ps_inputs: Vec::new(),
         mesh_output: None,
         rt_arena: false,
+        rect_list_expanded: false,
     };
 
     Ok(DxilRootMatchReport {

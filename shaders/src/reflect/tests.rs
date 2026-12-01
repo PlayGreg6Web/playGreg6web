@@ -1226,6 +1226,7 @@ fn sidecar_unresolved_reason_fallback_and_validation() {
         ps_inputs: &[],
         mesh_output: None,
         rt_arena: false,
+        rect_list_expanded: false,
     };
 
     let opts = SidecarBuildOptions {
@@ -1291,6 +1292,7 @@ fn sidecar_unresolved_reason_fallback_and_validation() {
         ps_inputs: Vec::new(),
         mesh_output: None,
         rt_arena: false,
+        rect_list_expanded: false,
     });
     let errs = bad_sidecar.validate();
     assert!(
@@ -1595,6 +1597,7 @@ fn sidecar_all_binding_kinds_and_indexed_heap_sources_roundtrip_and_validate() {
         ps_inputs: &[],
         mesh_output: None,
         rt_arena: true,
+        rect_list_expanded: false,
     };
 
     let mut sidecar = StageReflectionSidecar::build(&[input], &SidecarBuildOptions::default());
@@ -1735,6 +1738,7 @@ fn sidecar_writable_without_source_skips_stage_and_validate_rejects_schema_viola
             ps_inputs: &[],
             mesh_output: None,
             rt_arena: false,
+            rect_list_expanded: false,
         },
         SidecarStageInput {
             hash: 0x1234_5678_9ABC_DEF0,
@@ -1746,6 +1750,7 @@ fn sidecar_writable_without_source_skips_stage_and_validate_rejects_schema_viola
             ps_inputs: &[],
             mesh_output: None,
             rt_arena: false,
+            rect_list_expanded: false,
         },
     ];
     for allow_ro in [true, false] {
@@ -1774,6 +1779,7 @@ fn sidecar_writable_without_source_skips_stage_and_validate_rejects_schema_viola
             ps_inputs: Vec::new(),
             mesh_output: None,
             rt_arena: false,
+            rect_list_expanded: false,
         });
         sc
     };
@@ -1955,6 +1961,7 @@ fn sidecar_cbv_root_index_offset_serializes_and_validates() {
             ps_inputs: Vec::new(),
             mesh_output: None,
             rt_arena: false,
+            rect_list_expanded: false,
         });
         sc
     };

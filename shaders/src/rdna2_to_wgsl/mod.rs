@@ -27,6 +27,7 @@ mod mem_image_exp;
 mod origin_analysis;
 mod origin_lattice;
 mod plan;
+mod rectlist_expand;
 mod rodata_pool;
 mod scalar_root_constants;
 mod sdwa;
@@ -58,5 +59,6 @@ pub(crate) use self::types::{
     write_mesh_output_json, write_wgsl_bindings_json, write_wgsl_stage_params_json,
     write_wgsl_vertex_inputs_json,
 };
+pub use self::rectlist_expand::expand_rectlist_vertex_shader;
 pub use self::wgsl_compact::compact_wgsl_temp_names;
 pub use self::wgsl_emit::{compact_wgsl_whitespace, translate_rdna2_to_wgsl};

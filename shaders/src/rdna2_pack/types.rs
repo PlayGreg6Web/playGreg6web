@@ -60,6 +60,10 @@ pub struct PipelineDumpGraphicsPipeline {
     pub ps: Option<PipelineDumpStageRef>,
     /// Public `DXGI_FORMAT` enum values for color targets `0..8`.
     pub rtv_formats: Vec<u32>,
+    /// `true` when the dumped PSO uses Xbox `D3D_PRIMITIVE_TOPOLOGY_RECTLIST` (`"rect_list": true`).
+    pub rect_list: bool,
+    /// `true` when `"input_layout"` contains at least one per-vertex element (`per_instance != true`).
+    pub has_per_vertex_input_layout: bool,
 }
 
 /// Parsed `playgta6-pipeline-dump` `manifest.json` (fields needed for RDNA2 packing).
@@ -266,6 +270,7 @@ pub struct Rdna2PackEntrySummary {
     pub bvh_ops: u32,
     pub raw_address: bool,
     pub atomic64: bool,
+    pub rect_list_expanded: bool,
     pub binding_pack: BindingPackStats,
     /// See [`crate::rdna2_to_wgsl::Rdna2WgslOutput::barriers_split`].
     pub barriers_split: usize,

@@ -24,6 +24,7 @@ use crate::wave_emul::WGSL_SUBGROUPS_ENABLE;
 use super::ir_state::{IrEmitter, MAX_WEBGPU_BIND_GROUPS};
 use super::isa_helpers::VertexInputMode;
 use super::plan::plan_program;
+use super::rectlist_expand::expand_rectlist_vertex_shader;
 use super::types::{
     RT_PRELUDE_VERSION, Rdna2BindingSummary, Rdna2TranslateError, Rdna2TranslateOptions,
     Rdna2WgslOutput, WgslBindingInfo, WgslVertexInputInfo,
@@ -975,6 +976,18 @@ pub fn translate_rdna2_to_wgsl(
         }
     }
 
+    // Procedural D3D_PRIMITIVE_TOPOLOGY_RECTLIST expansion (#663): wrap 3-vertex procedural
+    // rect-list vertex shaders into a 6-vertex 2-triangle quad expansion entry point.
+    let rect_list_expanded = if options.expand_rect_list
+        && plan.stage == ShaderStage::Vertex
+        && plan.mesh_output.is_none()
+        && plan.vertex_input_mode == VertexInputMode::VertexIndex
+    {
+        expand_rectlist_vertex_shader(&mut module, &entry_point)
+    } else {
+        false
+    };
+
     // Guarantee zero non-finite/unsafe `f32` literals (`NaN`, `±Inf`, `-0.0`, subnormals,
     // `>= 3.4e38`) and zero Tint-rejected const-eval `bitcast<f32>(...)` / `unpack2x16float(...)`
     // expressions reach WGSL emission.
@@ -1365,6 +1378,7 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         raw_address: plan.raw_address,
         atomic64: plan.atomic64,
         uses_subgroups,
+        rect_list_expanded,
         binding_summary,
         active_fragment_input_locations: used_fragment_input_locations(&module, &module_info),
         binding_pack,

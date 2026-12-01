@@ -458,6 +458,9 @@ pub struct SidecarStageEntry {
     pub ps_inputs: Vec<WgslStageParamInfo>,
     pub mesh_output: Option<MeshOutputLayout>,
     pub rt_arena: bool,
+    /// `true` when a procedural `D3D_PRIMITIVE_TOPOLOGY_RECTLIST` vertex stage was expanded from
+    /// 3 vertices per rect into 6 vertices (2 triangles) per rect (`#663`).
+    pub rect_list_expanded: bool,
 }
 
 /// Borrowed input for building a `StageReflectionSidecar` from translated stages.
@@ -472,6 +475,7 @@ pub struct SidecarStageInput<'a> {
     pub ps_inputs: &'a [WgslStageParamInfo],
     pub mesh_output: Option<MeshOutputLayout>,
     pub rt_arena: bool,
+    pub rect_list_expanded: bool,
 }
 
 /// Options controlling `StageReflectionSidecar::build`.
@@ -652,6 +656,7 @@ impl StageReflectionSidecar {
                 },
                 mesh_output: input.mesh_output,
                 rt_arena: input.rt_arena,
+                rect_list_expanded: input.stage == ShaderStage::Vertex && input.rect_list_expanded,
             };
             sidecar.stages.insert(entry.hash, entry);
         }
@@ -735,6 +740,12 @@ impl StageReflectionSidecar {
             {
                 errors.push(format!(
                     "stage {hash_hex}: invalid mesh_output ({mo:?}) for stage {}",
+                    entry.stage.as_str()
+                ));
+            }
+            if entry.rect_list_expanded && entry.stage != ShaderStage::Vertex {
+                errors.push(format!(
+                    "stage {hash_hex}: rect_list_expanded is only valid for vertex stages (got {})",
                     entry.stage.as_str()
                 ));
             }
@@ -1109,6 +1120,9 @@ impl StageReflectionSidecar {
             }
             if entry.rt_arena {
                 out.push_str(",\n      \"rt_arena\": true");
+            }
+            if entry.rect_list_expanded {
+                out.push_str(",\n      \"rect_list_expanded\": true");
             }
             out.push_str("\n    }");
         });

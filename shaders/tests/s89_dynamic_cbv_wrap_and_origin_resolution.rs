@@ -1202,6 +1202,7 @@ fn s89_compute_root_vsharp_lshl_add_pack_ll_dynamic_or_and_setreg_resolve_zero_u
             ps_inputs: &out.ps_inputs,
             mesh_output: out.mesh_output,
             rt_arena: out.rt_arena,
+            rect_list_expanded: out.rect_list_expanded,
         }],
         &SidecarBuildOptions::default(),
     );

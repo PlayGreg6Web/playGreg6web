@@ -172,6 +172,9 @@ impl Rdna2PackSummary {
                 if entry.atomic64 {
                     out.push_str(",\n      \"atomic64\": true");
                 }
+                if entry.rect_list_expanded {
+                    out.push_str(",\n      \"rect_list_expanded\": true");
+                }
                 out.push('\n');
                 if i + 1 < self.entries.len() {
                     out.push_str("    },\n");
@@ -300,6 +303,7 @@ impl Rdna2PackSummary {
                 ps_inputs: &e.ps_inputs,
                 mesh_output: e.mesh_output,
                 rt_arena: e.rt_arena,
+                rect_list_expanded: e.rect_list_expanded,
             })
             .collect();
         StageReflectionSidecar::build(&inputs, options)

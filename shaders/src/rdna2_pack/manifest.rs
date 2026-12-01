@@ -235,12 +235,23 @@ pub fn parse_pipeline_dump_manifest(
                     }
                 }
             }
+            let rect_list = matches!(item.get("rect_list"), Some(JsonValue::Bool(true)));
+            let has_per_vertex_input_layout = item
+                .get("input_layout")
+                .and_then(JsonValue::as_array)
+                .is_some_and(|elements| {
+                    elements.iter().any(|el| {
+                        !matches!(el.get("per_instance"), Some(JsonValue::Bool(true)))
+                    })
+                });
             if vs.is_some() || ms.is_some() || ps.is_some() || !rtv_formats.is_empty() {
                 pipelines.push(PipelineDumpGraphicsPipeline {
                     vs,
                     ms,
                     ps,
                     rtv_formats,
+                    rect_list,
+                    has_per_vertex_input_layout,
                 });
             }
         }
@@ -423,6 +434,28 @@ pub(super) fn infer_manifest_ps_mrt_types(
     }
 
     result
+}
+
+/// Infer vertex shaders that are exclusively bound in procedural `D3D_PRIMITIVE_TOPOLOGY_RECTLIST`
+/// pipelines (`rect_list == true` and no per-vertex `input_layout` elements), and never bound in
+/// non-rectlist or per-vertex-attribute pipelines (`#663`).
+pub(super) fn infer_manifest_rect_list_vs_ids(manifest: &PipelineDumpManifest) -> BTreeSet<u64> {
+    let mut proc_rect_list_vs: BTreeSet<u64> = BTreeSet::new();
+    let mut excluded_vs: BTreeSet<u64> = BTreeSet::new();
+    for pipe in &manifest.pipelines {
+        let Some(vs_id) = pipe.vs.and_then(|s| s.native_code_identity) else {
+            continue;
+        };
+        if pipe.rect_list && !pipe.has_per_vertex_input_layout {
+            proc_rect_list_vs.insert(vs_id);
+        } else {
+            excluded_vs.insert(vs_id);
+        }
+    }
+    proc_rect_list_vs
+        .difference(&excluded_vs)
+        .copied()
+        .collect()
 }
 
 /// Lightweight inter-stage I/O snapshot retained per VS/PS to detect missing VS outputs without
@@ -753,6 +786,7 @@ pub(super) fn translate_manifest_stage(
     inferred_ps_mrt_types: Option<&BTreeMap<u8, MrtOutputType>>,
     extra_vs_output_params: Option<&BTreeSet<u8>>,
     allow_mesh_auto_promote: bool,
+    expand_rect_list: bool,
 ) -> TranslatedStageOutcome {
     let make_shader_failure = |stage: ShaderStage, reason: String| -> TranslatedStageOutcome {
         TranslatedStageOutcome::Failed {
@@ -888,6 +922,7 @@ pub(super) fn translate_manifest_stage(
         fssm_meta,
         wave_emul_mode: options.translate.wave_emul_mode,
         strict_barrier_uniformity: options.translate.strict_barrier_uniformity,
+        expand_rect_list: options.translate.expand_rect_list || expand_rect_list,
         ps_mrt_types,
         extra_vs_output_params: vs_extra_params,
     };

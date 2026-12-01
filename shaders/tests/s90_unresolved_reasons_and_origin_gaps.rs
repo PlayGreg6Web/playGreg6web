@@ -188,6 +188,7 @@ fn build_single_stage_sidecar(
             ps_inputs: &out.ps_inputs,
             mesh_output: out.mesh_output,
             rt_arena: out.rt_arena,
+            rect_list_expanded: out.rect_list_expanded,
         }],
         options,
     );
@@ -537,6 +538,7 @@ fn s90_unresolved_reason_descriptor_loaded_from_cbv_or_buffer_and_sidecar_preced
             ps_inputs: &[],
             mesh_output: None,
             rt_arena: false,
+            rect_list_expanded: false,
         }],
         &SidecarBuildOptions {
             allow_unresolved_readonly: true,
@@ -557,6 +559,7 @@ fn s90_unresolved_reason_descriptor_loaded_from_cbv_or_buffer_and_sidecar_preced
             ps_inputs: &[],
             mesh_output: None,
             rt_arena: false,
+            rect_list_expanded: false,
         }],
         &SidecarBuildOptions::default(),
     );

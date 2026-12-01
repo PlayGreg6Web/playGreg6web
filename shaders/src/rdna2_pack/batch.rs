@@ -22,8 +22,8 @@ use crate::rdna2_to_wgsl::{
 use super::manifest::{
     collect_missing_vs_output_pairs, collect_missing_vs_output_params,
     describe_missing_vs_output_pairs, failure_stage_from_error, infer_manifest_ps_mrt_types,
-    manifest_stage_pack_key, parse_pipeline_dump_manifest, prepare_manifest_stages,
-    reject_missing_vs_output_pairs, translate_manifest_stage,
+    infer_manifest_rect_list_vs_ids, manifest_stage_pack_key, parse_pipeline_dump_manifest,
+    prepare_manifest_stages, reject_missing_vs_output_pairs, translate_manifest_stage,
 };
 use super::scan::{
     collect_directory_blobs, override_to_stage, parse_filename_hint, stage_override_key,
@@ -435,6 +435,7 @@ pub(super) struct TranslatedStageData {
     pub(super) bvh_ops: u32,
     pub(super) raw_address: bool,
     pub(super) atomic64: bool,
+    pub(super) rect_list_expanded: bool,
     pub(super) binding_pack: BindingPackStats,
     pub(super) barriers_split: usize,
     pub(super) barriers_dropped: usize,
@@ -463,6 +464,7 @@ impl TranslatedStageData {
             bvh_ops: output.bvh_ops,
             raw_address: output.raw_address,
             atomic64: output.atomic64,
+            rect_list_expanded: output.rect_list_expanded,
             binding_pack: output.binding_pack,
             barriers_split: output.barriers_split,
             barriers_dropped: output.barriers_dropped,
@@ -495,6 +497,7 @@ impl TranslatedStageData {
             bvh_ops: self.bvh_ops,
             raw_address: self.raw_address,
             atomic64: self.atomic64,
+            rect_list_expanded: self.rect_list_expanded,
             binding_pack: self.binding_pack,
             barriers_split: self.barriers_split,
             barriers_dropped: self.barriers_dropped,
@@ -654,6 +657,7 @@ pub(super) fn translate_blob_task(
             .or_else(|| options.translate.fssm_meta.clone()),
         wave_emul_mode: options.translate.wave_emul_mode,
         strict_barrier_uniformity: options.translate.strict_barrier_uniformity,
+        expand_rect_list: options.translate.expand_rect_list,
         ps_mrt_types,
         extra_vs_output_params,
     };
@@ -928,6 +932,7 @@ fn pack_manifest_into_map(
     })?;
 
     let inferred_ps_mrt_map = infer_manifest_ps_mrt_types(&manifest, &canonical_parent);
+    let rect_list_vs_ids = infer_manifest_rect_list_vs_ids(&manifest);
 
     let (unique_stages, duplicates_skipped) =
         prepare_manifest_stages(&manifest, &mut state.next_source_order);
@@ -943,6 +948,9 @@ fn pack_manifest_into_map(
             } else {
                 None
             };
+            let expand_rect_list = prepared.entry.stage == ShaderStage::Vertex
+                && !prepared.entry.is_mesh
+                && rect_list_vs_ids.contains(&prepared.entry.code_identity);
             translate_manifest_stage(
                 &prepared.entry,
                 &canonical_parent,
@@ -950,6 +958,7 @@ fn pack_manifest_into_map(
                 ps_mrt,
                 None,
                 prepared.allow_mesh_auto_promote,
+                expand_rect_list,
             )
         },
         |outcome| {
@@ -1014,6 +1023,9 @@ fn pack_manifest_into_map(
             &patch_targets,
             options.effective_jobs(),
             |_i, &(_, prepared, extra_params)| {
+                let expand_rect_list = prepared.entry.stage == ShaderStage::Vertex
+                    && !prepared.entry.is_mesh
+                    && rect_list_vs_ids.contains(&prepared.entry.code_identity);
                 translate_manifest_stage(
                     &prepared.entry,
                     &canonical_parent,
@@ -1021,6 +1033,7 @@ fn pack_manifest_into_map(
                     None,
                     Some(extra_params),
                     false,
+                    expand_rect_list,
                 )
             },
             |_| false,

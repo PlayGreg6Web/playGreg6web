@@ -164,6 +164,7 @@ fn assert_wgsl_and_reflection_in_sync(out: &Rdna2WgslOutput) -> naga::Module {
             ps_inputs: &out.ps_inputs,
             mesh_output: out.mesh_output,
             rt_arena: out.rt_arena,
+            rect_list_expanded: out.rect_list_expanded,
         }],
         &SidecarBuildOptions::default(),
     );
