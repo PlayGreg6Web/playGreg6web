@@ -29,6 +29,9 @@
   const MAX_LIVE_COMPUTE_PIPELINES = 256;
   const MAX_RETIRED_PIPELINES = 256;
   const MAX_BIND_GROUP_FLAGS = 4096;
+  const MAX_LAYOUT_OVER_LIMIT_ROWS = 64;
+  const MAX_SEEN_BGL_OVER_LIMIT_IDS = 1024;
+  const MAX_SEEN_REMAP_WARNING_KEYS = 256;
   const MAX_WARNINGS = 32;
   const MAX_WARNING_LENGTH = 240;
 
@@ -56,7 +59,48 @@
     'asyncPipelineCompiles',
     'asyncPipelineFailures',
     'pendingAsyncPipelineSkips',
+    'stageLimitLayoutSkips',
+    'overLimitBindGroupLayouts',
+    'overLimitPipelineLayouts',
+    'remapLayoutsOverLimits',
+    'remapOverLimitSkips',
   ]);
+
+  const OVER_LIMIT_STAGE_MAP = Object.freeze({
+    vertex: 'vertex',
+    vs: 'vertex',
+    fragment: 'fragment',
+    fs: 'fragment',
+    ps: 'fragment',
+    compute: 'compute',
+    cs: 'compute',
+  });
+
+  const OVER_LIMIT_RESOURCE_TYPE_MAP = Object.freeze({
+    uniformbuffers: 'uniform_buffers',
+    uniform_buffers: 'uniform_buffers',
+    'uniform buffers': 'uniform_buffers',
+    maxuniformbufferspershaderstage: 'uniform_buffers',
+    storagebuffers: 'storage_buffers',
+    storage_buffers: 'storage_buffers',
+    'storage buffers': 'storage_buffers',
+    maxstoragebufferspershaderstage: 'storage_buffers',
+    sampledtextures: 'sampled_textures',
+    sampled_textures: 'sampled_textures',
+    'sampled textures': 'sampled_textures',
+    maxsampledtexturespershaderstage: 'sampled_textures',
+    samplers: 'samplers',
+    maxsamplerspershaderstage: 'samplers',
+    storagetextures: 'storage_textures',
+    storage_textures: 'storage_textures',
+    'storage textures': 'storage_textures',
+    maxstoragetexturespershaderstage: 'storage_textures',
+  });
+
+  const LAYOUT_OVER_LIMIT_REASON_RE = /([a-zA-Z _]+?)\s+(\d+)\s*>\s*(\d+)\s*\(([a-zA-Z]+)\)/;
+  const REMAP_OVER_LIMIT_WARNING_RE =
+    /^auto-layout remap \(([^)]+)\): reflected group \d+ exceeds device per-stage limit \(([^)]+)\)/;
+  const PIPELINE_KEY_ID_RE = /^(render|compute):(\d+)$/;
 
   function toNonNegInt(value, fallback = 0) {
     if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
@@ -159,12 +203,137 @@
     };
   }
 
+  function normalizeOverLimitStage(raw) {
+    if (typeof raw !== 'string' || raw.length === 0) return 'unknown';
+    const key = raw.trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(OVER_LIMIT_STAGE_MAP, key)
+      ? OVER_LIMIT_STAGE_MAP[key]
+      : 'unknown';
+  }
+
+  function normalizeOverLimitResourceType(raw) {
+    if (typeof raw !== 'string' || raw.length === 0) return 'unknown';
+    const trimmed = raw.trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(OVER_LIMIT_RESOURCE_TYPE_MAP, trimmed)) {
+      return OVER_LIMIT_RESOURCE_TYPE_MAP[trimmed];
+    }
+    const compact = trimmed.replace(/[^a-z0-9]/g, '');
+    if (Object.prototype.hasOwnProperty.call(OVER_LIMIT_RESOURCE_TYPE_MAP, compact)) {
+      return OVER_LIMIT_RESOURCE_TYPE_MAP[compact];
+    }
+    return sanitizeShortToken(trimmed.replace(/\s+/g, '_'), 32) || 'unknown';
+  }
+
+  function parseOverLimitReason(reason, out = null) {
+    if (typeof reason !== 'string' || reason.length === 0) return null;
+    const m = LAYOUT_OVER_LIMIT_REASON_RE.exec(reason);
+    if (!m) return null;
+    const target = out || { stage: 'unknown', resourceType: 'unknown', needed: 0, limit: 0 };
+    target.resourceType = normalizeOverLimitResourceType(m[1]);
+    target.needed = toNonNegInt(Number(m[2]), 0);
+    target.limit = toNonNegInt(Number(m[3]), 0);
+    target.stage = normalizeOverLimitStage(m[4]);
+    return target;
+  }
+
+  function resolveShaderHashFromEntry(entry) {
+    if (!entry || typeof entry !== 'object') return null;
+    return sanitizeHashHex(entry.requestedHash || entry.resolvedHash || entry.hashHex || null);
+  }
+
+  function resolveRenderStateExtension(proc) {
+    if (!proc || typeof proc !== 'object') return null;
+    return proc.extension || proc.renderStateProcessor || proc._renderStatePackets || null;
+  }
+
+  function formatLayoutOverLimitRow(rec) {
+    return {
+      vsHash: rec.vsHash,
+      fsHash: rec.fsHash,
+      csHash: rec.csHash,
+      stage: rec.stage,
+      resourceType: rec.resourceType,
+      needed: rec.needed,
+      limit: rec.limit,
+      pipelines: rec.pipelines,
+    };
+  }
+
+  function compareLayoutOverLimitRows(a, b) {
+    const overA = a.needed > a.limit ? a.needed - a.limit : 0;
+    const overB = b.needed > b.limit ? b.needed - b.limit : 0;
+    if (overB !== overA) return overB - overA;
+    if (b.pipelines !== a.pipelines) return b.pipelines - a.pipelines;
+    if (b.needed !== a.needed) return b.needed - a.needed;
+    const keyA = `${a.vsHash || ''}|${a.fsHash || ''}|${a.csHash || ''}|${a.stage}|${a.resourceType}`;
+    const keyB = `${b.vsHash || ''}|${b.fsHash || ''}|${b.csHash || ''}|${b.stage}|${b.resourceType}`;
+    return keyA < keyB ? -1 : keyA > keyB ? 1 : 0;
+  }
+
+  function buildShaderModuleLruSummary(processor) {
+    if (!processor || typeof processor !== 'object') return null;
+    const lru = processor._shaderModuleLru || processor.shaderModuleLru || null;
+    if (!lru || typeof lru !== 'object') return null;
+    let raw = null;
+    if (typeof lru.getStats === 'function') {
+      try {
+        raw = lru.getStats();
+      } catch (_) {
+        raw = null;
+      }
+    }
+    if (!raw || typeof raw !== 'object') {
+      raw = lru;
+    }
+    const rawMax = raw.maxLive !== undefined ? raw.maxLive : raw.maxEntries;
+    const maxEntries =
+      typeof rawMax === 'number' && Number.isFinite(rawMax) && rawMax >= 0
+        ? Math.floor(rawMax)
+        : null;
+    let liveWgslBytes = 0;
+    if (lru._entries instanceof Map && processor.shaderModules instanceof Map) {
+      for (const id of lru._entries.keys()) {
+        const entry = processor.shaderModules.get(id);
+        if (!entry) continue;
+        if (typeof entry._compiledWgslBytes === 'number' && Number.isFinite(entry._compiledWgslBytes) && entry._compiledWgslBytes > 0) {
+          liveWgslBytes += Math.floor(entry._compiledWgslBytes);
+        } else if (typeof entry.code === 'string' && entry.code.length > 0) {
+          liveWgslBytes += entry.code.length;
+        } else if (typeof entry.codeLen === 'number' && Number.isFinite(entry.codeLen) && entry.codeLen > 0) {
+          liveWgslBytes += Math.floor(entry.codeLen);
+        }
+      }
+    } else if (typeof raw.liveWgslBytes === 'number' && Number.isFinite(raw.liveWgslBytes)) {
+      liveWgslBytes = toNonNegInt(raw.liveWgslBytes, 0);
+    }
+    const rawHits =
+      processor._shaderModuleLruHits !== undefined ? processor._shaderModuleLruHits : raw.hits;
+    const rawMisses =
+      processor._shaderModuleLruMisses !== undefined ? processor._shaderModuleLruMisses : raw.misses;
+    return {
+      live: toNonNegInt(raw.liveCount !== undefined ? raw.liveCount : raw.live, 0),
+      evicted: toNonNegInt(raw.evictions !== undefined ? raw.evictions : raw.evicted, 0),
+      maxEntries,
+      hits: toNonNegInt(rawHits, 0),
+      misses: toNonNegInt(rawMisses, 0),
+      liveWgslBytes,
+      peakLive: toNonNegInt(raw.peakLiveCount !== undefined ? raw.peakLiveCount : raw.peakLive, 0),
+      pinned: toNonNegInt(raw.pinnedCount !== undefined ? raw.pinnedCount : raw.pinned, 0),
+      rematerializations: toNonNegInt(raw.rematerializations, 0),
+    };
+  }
+
   class WgpuDiagnosticsTracker {
     constructor(options = {}) {
       this._maxRender = toNonNegInt(options.maxRenderPipelines, MAX_LIVE_RENDER_PIPELINES) || MAX_LIVE_RENDER_PIPELINES;
       this._maxCompute = toNonNegInt(options.maxComputePipelines, MAX_LIVE_COMPUTE_PIPELINES) || MAX_LIVE_COMPUTE_PIPELINES;
       this._maxRetired = toNonNegInt(options.maxRetiredPipelines, MAX_RETIRED_PIPELINES) || MAX_RETIRED_PIPELINES;
       this._maxBgFlags = toNonNegInt(options.maxBindGroupFlags, MAX_BIND_GROUP_FLAGS) || MAX_BIND_GROUP_FLAGS;
+      this._maxLayoutOverLimitRows =
+        toNonNegInt(options.maxLayoutOverLimitRows, MAX_LAYOUT_OVER_LIMIT_ROWS) ||
+        MAX_LAYOUT_OVER_LIMIT_ROWS;
+      this._processor =
+        options.processor && typeof options.processor === 'object' ? options.processor : null;
 
       this._renderPipelines = new Map();
       this._computePipelines = new Map();
@@ -172,6 +341,14 @@
       this._retiredCompute = new Map();
       // Packed integer flags per bind group id: bit 0 = hasDummyBindings, bit 1 = hasZeroPadCbv
       this._bindGroupFlags = new Map();
+      // Bounded (max 64 unique rows) per-shader/stage/resource over-limit layout census.
+      this._layoutOverLimitRows = new Map();
+      this._layoutOverLimitPipelines = 0;
+      this._overLimitBindGroupLayouts = 0;
+      this._layoutOverLimitRowsDropped = 0;
+      this._seenBglOverLimitIds = new Set();
+      this._seenRemapWarningKeys = new Set();
+      this._reasonScratch = { stage: 'unknown', resourceType: 'unknown', needed: 0, limit: 0 };
 
       const fbMod =
         options.frameBreakdownModule && typeof options.frameBreakdownModule === 'object'
@@ -371,6 +548,7 @@
       if (this._quarantine) {
         this._quarantine.registerRenderPipeline(id, vsHash, fsHash);
       }
+      this._noteOverLimitForRenderPipeline(id, vsHash, fsHash, info);
     }
 
     recordComputePipeline(id, info = {}) {
@@ -389,6 +567,320 @@
       if (this._quarantine) {
         this._quarantine.registerComputePipeline(id, csHash);
       }
+      this._noteOverLimitForComputePipeline(id, csHash, info);
+    }
+
+    attachProcessor(processor) {
+      this._processor = processor && typeof processor === 'object' ? processor : null;
+    }
+
+    // Bounded (max 64 unique rows) over-limit bind-group / pipeline layout recorder.
+    // Duplicate keys update in-place with zero row object allocation; new keys past the cap
+    // increment `rowsDropped` without allocating.
+    recordLayoutOverLimit(entry = {}) {
+      if (!entry || typeof entry !== 'object') return false;
+      const vsHash = sanitizeHashHex(entry.vsHash !== undefined ? entry.vsHash : entry.vs);
+      const fsHash = sanitizeHashHex(entry.fsHash !== undefined ? entry.fsHash : entry.fs);
+      const csHash = sanitizeHashHex(entry.csHash !== undefined ? entry.csHash : entry.cs);
+
+      let stage =
+        typeof entry.stage === 'string' && entry.stage.length > 0
+          ? normalizeOverLimitStage(entry.stage)
+          : null;
+      const rawType =
+        entry.resourceType !== undefined
+          ? entry.resourceType
+          : entry.type !== undefined
+            ? entry.type
+            : entry.category;
+      let resourceType =
+        typeof rawType === 'string' && rawType.length > 0
+          ? normalizeOverLimitResourceType(rawType)
+          : null;
+      let needed = toNonNegInt(
+        entry.needed !== undefined ? entry.needed : entry.count,
+        0
+      );
+      let limit = toNonNegInt(entry.limit, 0);
+
+      if (
+        typeof entry.reason === 'string' &&
+        entry.reason.length > 0 &&
+        (!stage || !resourceType || (needed === 0 && limit === 0))
+      ) {
+        const parsed = parseOverLimitReason(entry.reason, this._reasonScratch);
+        if (parsed) {
+          if (!stage) stage = parsed.stage;
+          if (!resourceType) resourceType = parsed.resourceType;
+          if (needed === 0) needed = parsed.needed;
+          if (limit === 0) limit = parsed.limit;
+        }
+      }
+      if (!stage) stage = 'unknown';
+      if (!resourceType) resourceType = 'unknown';
+
+      const isBgl = entry.isBindGroupLayout === true;
+      const hasExplicitPipelines = entry.pipelines !== undefined && entry.pipelines !== null;
+      const pipelineInc = hasExplicitPipelines
+        ? toNonNegInt(entry.pipelines, 0)
+        : isBgl
+          ? 0
+          : 1;
+      const counterInc = pipelineInc > 0 ? pipelineInc : 1;
+      if (isBgl) {
+        this._overLimitBindGroupLayouts += counterInc;
+      } else {
+        this._layoutOverLimitPipelines += counterInc;
+      }
+
+      const key = `${vsHash || ''}|${fsHash || ''}|${csHash || ''}|${stage}|${resourceType}`;
+      const existing = this._layoutOverLimitRows.get(key);
+      if (existing) {
+        existing.pipelines += pipelineInc;
+        if (needed > existing.needed) existing.needed = needed;
+        if (limit > 0) existing.limit = limit;
+        return true;
+      }
+      if (this._layoutOverLimitRows.size >= this._maxLayoutOverLimitRows) {
+        this._layoutOverLimitRowsDropped += 1;
+        return false;
+      }
+      this._layoutOverLimitRows.set(key, {
+        vsHash,
+        fsHash,
+        csHash,
+        stage,
+        resourceType,
+        needed,
+        limit,
+        pipelines: pipelineInc,
+      });
+      return true;
+    }
+
+    _noteOverLimitForRenderPipeline(id, vsHash, fsHash, info) {
+      if (info && info.overLimits === true) {
+        this.recordLayoutOverLimit({
+          vsHash,
+          fsHash,
+          csHash: null,
+          stage: info.overLimitStage,
+          resourceType: info.overLimitResourceType,
+          needed: info.overLimitNeeded,
+          limit: info.overLimitLimit,
+          reason: info.overLimitsReason,
+        });
+        return;
+      }
+      const proc = this._processor;
+      if (!proc) return;
+      const pipeMeta = proc._pipelineMeta && typeof proc._pipelineMeta.get === 'function'
+        ? proc._pipelineMeta.get(id)
+        : null;
+      if (!pipeMeta || !pipeMeta.layoutId) return;
+      const rs = resolveRenderStateExtension(proc);
+      const layoutMeta =
+        rs && rs.pipelineLayoutMeta && typeof rs.pipelineLayoutMeta.get === 'function'
+          ? rs.pipelineLayoutMeta.get(pipeMeta.layoutId)
+          : null;
+      if (layoutMeta && layoutMeta.overLimits === true) {
+        this.recordLayoutOverLimit({
+          vsHash,
+          fsHash,
+          csHash: null,
+          reason: layoutMeta.overLimitsReason,
+        });
+      }
+    }
+
+    _noteOverLimitForComputePipeline(id, csHash, info) {
+      if (info && info.overLimits === true) {
+        this.recordLayoutOverLimit({
+          vsHash: null,
+          fsHash: null,
+          csHash,
+          stage: info.overLimitStage,
+          resourceType: info.overLimitResourceType,
+          needed: info.overLimitNeeded,
+          limit: info.overLimitLimit,
+          reason: info.overLimitsReason,
+        });
+        return;
+      }
+      const proc = this._processor;
+      if (!proc) return;
+      const rs = resolveRenderStateExtension(proc);
+      const cMeta =
+        rs && rs.computePipelineMeta && typeof rs.computePipelineMeta.get === 'function'
+          ? rs.computePipelineMeta.get(id)
+          : null;
+      if (!cMeta || !cMeta.layoutId) return;
+      const layoutMeta =
+        rs.pipelineLayoutMeta && typeof rs.pipelineLayoutMeta.get === 'function'
+          ? rs.pipelineLayoutMeta.get(cMeta.layoutId)
+          : null;
+      if (layoutMeta && layoutMeta.overLimits === true) {
+        this.recordLayoutOverLimit({
+          vsHash: null,
+          fsHash: null,
+          csHash,
+          reason: layoutMeta.overLimitsReason,
+        });
+      }
+    }
+
+    _resolvePipelineHashesByKey(proc, rs, pipelineKey) {
+      const m = PIPELINE_KEY_ID_RE.exec(pipelineKey);
+      if (!m) return { vsHash: null, fsHash: null, csHash: null };
+      const kind = m[1];
+      const pid = Number(m[2]);
+      if (kind === 'render') {
+        const tracked = this._renderPipelines.get(pid);
+        if (tracked) {
+          return { vsHash: tracked.vsHash, fsHash: tracked.fsHash, csHash: null };
+        }
+        const meta = proc && proc._pipelineMeta && proc._pipelineMeta.get(pid);
+        if (meta && proc.shaderModules) {
+          return {
+            vsHash: resolveShaderHashFromEntry(proc.shaderModules.get(meta.vsShaderId)),
+            fsHash: resolveShaderHashFromEntry(proc.shaderModules.get(meta.fsShaderId)),
+            csHash: null,
+          };
+        }
+      } else if (kind === 'compute') {
+        const tracked = this._computePipelines.get(pid);
+        if (tracked) {
+          return { vsHash: null, fsHash: null, csHash: tracked.csHash };
+        }
+        const meta = rs && rs.computePipelineMeta && rs.computePipelineMeta.get(pid);
+        if (meta && proc && proc.shaderModules) {
+          return {
+            vsHash: null,
+            fsHash: null,
+            csHash: resolveShaderHashFromEntry(proc.shaderModules.get(meta.csId)),
+          };
+        }
+      }
+      return { vsHash: null, fsHash: null, csHash: null };
+    }
+
+    _hasPipelineRowForStageAndType(stage, resourceType) {
+      for (const row of this._layoutOverLimitRows.values()) {
+        if (
+          row.stage === stage &&
+          row.resourceType === resourceType &&
+          (row.vsHash !== null || row.fsHash !== null || row.csHash !== null)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    _syncOverLimitFromProcessor(processor, renderStateTelemetry) {
+      const proc = processor || this._processor;
+      const rs = resolveRenderStateExtension(proc);
+      const warnings =
+        (rs && rs.telemetry && Array.isArray(rs.telemetry.warnings) && rs.telemetry.warnings) ||
+        (renderStateTelemetry && Array.isArray(renderStateTelemetry.warnings) && renderStateTelemetry.warnings) ||
+        null;
+      if (warnings) {
+        for (let i = 0; i < warnings.length; i += 1) {
+          const w = warnings[i];
+          if (typeof w !== 'string' || w.indexOf('auto-layout remap (') !== 0) continue;
+          const m = REMAP_OVER_LIMIT_WARNING_RE.exec(w);
+          if (!m) continue;
+          const warnKey = `${m[1]}|${m[2]}`;
+          if (this._seenRemapWarningKeys.has(warnKey)) continue;
+          if (this._seenRemapWarningKeys.size < MAX_SEEN_REMAP_WARNING_KEYS) {
+            this._seenRemapWarningKeys.add(warnKey);
+          }
+          const hashes = this._resolvePipelineHashesByKey(proc, rs, m[1]);
+          this.recordLayoutOverLimit({
+            vsHash: hashes.vsHash,
+            fsHash: hashes.fsHash,
+            csHash: hashes.csHash,
+            reason: m[2],
+          });
+        }
+      }
+      if (rs && rs.bindGroupLayouts instanceof Map) {
+        for (const [bglId, rec] of rs.bindGroupLayouts.entries()) {
+          if (!rec || rec.overLimits !== true) continue;
+          if (this._seenBglOverLimitIds.has(bglId)) continue;
+          if (this._seenBglOverLimitIds.size < MAX_SEEN_BGL_OVER_LIMIT_IDS) {
+            this._seenBglOverLimitIds.add(bglId);
+          }
+          const parsed = parseOverLimitReason(rec.overLimitsReason, this._reasonScratch);
+          const stage = parsed ? parsed.stage : 'unknown';
+          const resourceType = parsed ? parsed.resourceType : 'unknown';
+          if (this._hasPipelineRowForStageAndType(stage, resourceType)) {
+            this._overLimitBindGroupLayouts += 1;
+          } else {
+            this.recordLayoutOverLimit({
+              vsHash: null,
+              fsHash: null,
+              csHash: null,
+              stage,
+              resourceType,
+              needed: parsed ? parsed.needed : 0,
+              limit: parsed ? parsed.limit : 0,
+              pipelines: 0,
+              isBindGroupLayout: true,
+            });
+          }
+        }
+      }
+    }
+
+    getLayoutOverLimitSummary(options = {}) {
+      const proc = options.processor || this._processor;
+      const rsObj = resolveRenderStateExtension(proc);
+      const rsTelemetry =
+        options.renderStateTelemetry || (rsObj && rsObj.telemetry) || null;
+      this._syncOverLimitFromProcessor(proc, rsTelemetry);
+
+      let cacheBgl = 0;
+      let cachePl = 0;
+      if (proc && proc.pipelineCache && typeof proc.pipelineCache.getStats === 'function') {
+        try {
+          const pcStats = proc.pipelineCache.getStats();
+          if (pcStats && typeof pcStats === 'object') {
+            cacheBgl = toNonNegInt(pcStats.overLimitBindGroupLayouts, 0);
+            cachePl = toNonNegInt(pcStats.overLimitPipelineLayouts, 0);
+          }
+        } catch (_) {
+          // Non-fatal on custom mock pipelineCache.
+        }
+      }
+      const rsBgl = rsTelemetry ? toNonNegInt(rsTelemetry.overLimitBindGroupLayouts, 0) : 0;
+      const rsPl = rsTelemetry ? toNonNegInt(rsTelemetry.overLimitPipelineLayouts, 0) : 0;
+      const rsRemapOver = rsTelemetry ? toNonNegInt(rsTelemetry.remapLayoutsOverLimits, 0) : 0;
+      const rsRemapSkips = rsTelemetry ? toNonNegInt(rsTelemetry.remapOverLimitSkips, 0) : 0;
+
+      const overLimitBindGroupLayouts = Math.max(this._overLimitBindGroupLayouts, rsBgl + cacheBgl);
+      const overLimitPipelineLayouts = rsPl + cachePl;
+      const layoutOverLimitPipelines = Math.max(
+        this._layoutOverLimitPipelines,
+        overLimitPipelineLayouts + rsRemapOver
+      );
+
+      const sortedRows = [];
+      for (const rec of this._layoutOverLimitRows.values()) {
+        sortedRows.push(rec);
+      }
+      sortedRows.sort(compareLayoutOverLimitRows);
+
+      return {
+        layoutOverLimitPipelines,
+        overLimitBindGroupLayouts,
+        overLimitPipelineLayouts,
+        remapLayoutsOverLimits: rsRemapOver,
+        remapOverLimitSkips: rsRemapSkips,
+        rowsDropped: this._layoutOverLimitRowsDropped,
+        maxRows: this._maxLayoutOverLimitRows,
+        rows: sortedRows.map(formatLayoutOverLimitRow),
+      };
     }
 
     recordBindGroupFlags(bindGroupId, dummyBindingCount, zeroPadCount) {
@@ -473,6 +965,12 @@
       this._retiredRender.clear();
       this._retiredCompute.clear();
       this._bindGroupFlags.clear();
+      this._layoutOverLimitRows.clear();
+      this._seenBglOverLimitIds.clear();
+      this._seenRemapWarningKeys.clear();
+      this._layoutOverLimitPipelines = 0;
+      this._overLimitBindGroupLayouts = 0;
+      this._layoutOverLimitRowsDropped = 0;
       this._activeComputePipelineId = null;
       if (this._quarantine) {
         this._quarantine.resetRuntimeState();
@@ -554,7 +1052,13 @@
         topRenderPipelines,
         topIssuePipelines,
         topComputePipelines,
+        layoutOverLimit: this.getLayoutOverLimitSummary(options),
       };
+      const proc = options.processor || this._processor;
+      const shaderModuleLru = buildShaderModuleLruSummary(proc);
+      if (shaderModuleLru !== null) {
+        summary.shaderModuleLru = shaderModuleLru;
+      }
       if (this._frameBreakdown) {
         summary.frame_breakdown = this._frameBreakdown.getFrameBreakdownSummary();
         summary.pass_cmd_ms = this._frameBreakdown.getPassCmdSummary();
@@ -571,8 +1075,11 @@
 
   const exportedApi = Object.freeze({
     FULL_RENDER_STATE_INT_KEYS,
+    MAX_LAYOUT_OVER_LIMIT_ROWS,
     WgpuDiagnosticsTracker,
     extractFullRenderStateStats,
+    parseOverLimitReason,
+    buildShaderModuleLruSummary,
     sanitizeWarningText,
     sanitizeHashHex,
   });

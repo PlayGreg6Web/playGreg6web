@@ -108,6 +108,7 @@ const compileConcurrencyGateMod =
   resolveWgpuSiblingModule('PlayGta6CompileConcurrencyGate', './compile_concurrency_gate.js') || null;
 const WgpuDiagnosticsTracker = wgpuDiagnosticsSummaryMod.WgpuDiagnosticsTracker || null;
 const extractFullRenderStateStats = wgpuDiagnosticsSummaryMod.extractFullRenderStateStats || null;
+const buildShaderModuleLruSummary = wgpuDiagnosticsSummaryMod.buildShaderModuleLruSummary || null;
 const {
   WgpuBindGroupBudget, resolveLiveBindGroupBudget, attachBindGroupBudgetToProcessor,
   ensureBindGroupLiveForBind, registerBindGroupMemoryPressurePools,
@@ -1444,6 +1445,7 @@ class WgpuCommandProcessor {
         ? new WgpuDiagnosticsTracker({
             skipShaders: options.skipShaders,
             safeSkips: options.safeSkips === true,
+            processor: this,
           })
         : null;
     const ResourceOpsCtor =
@@ -1954,6 +1956,8 @@ class WgpuCommandProcessor {
     this.bindGroupBudget = this._bindGroupBudget;
     this._shaderModuleLru = typeof attachShaderModuleLruToProcessor === 'function' ? attachShaderModuleLruToProcessor(this, options) : null;
     this.shaderModuleLru = this._shaderModuleLru;
+    this._shaderModuleLruHits = 0;
+    this._shaderModuleLruMisses = 0;
     this._skipCleanTextureClears = options.skipCleanTextureClears !== false;
     this._textureClearTracker = (options.textureClearTracker && typeof options.textureClearTracker === 'object')
       ? options.textureClearTracker
@@ -3886,7 +3890,16 @@ class WgpuCommandProcessor {
   _ensureBindGroupLiveForBind(bindGroupId) { return typeof ensureBindGroupLiveForBind === 'function' ? ensureBindGroupLiveForBind(this, bindGroupId) : false; }
   _enforceBindGroupBudgetEndOfFrame(completedFrame) { const b = this._bindGroupBudget; return b && !b.destroyed && b.live > b.budget ? b.evictOverBudget(completedFrame, this._bindGroupBudgetEvictOpts) : null; }
   getBindGroupBudgetStats(topLimit) { return this._bindGroupBudget ? this._bindGroupBudget.getStats(topLimit) : null; }
-  _noteShaderModuleLive(id, entry) { return typeof noteShaderModuleLiveForProcessor === 'function' ? noteShaderModuleLiveForProcessor(this, id, entry) : false; }
+  _noteShaderModuleLive(id, entry) {
+    if (typeof noteShaderModuleLiveForProcessor !== 'function') return false;
+    if (entry && typeof entry.code === 'string' && !entry._wasCompacted && entry.code.length > 0) {
+      entry._compiledWgslBytes = entry.code.length;
+    }
+    const wasLive = Boolean(this._shaderModuleLru && this._shaderModuleLru.has(id));
+    const tracked = noteShaderModuleLiveForProcessor(this, id, entry);
+    if (tracked) { if (wasLive) this._shaderModuleLruHits += 1; else this._shaderModuleLruMisses += 1; }
+    return tracked;
+  }
   _evictColdShaderModules(maxLive) { return typeof evictColdShaderModulesForProcessor === 'function' ? evictColdShaderModulesForProcessor(this, maxLive) : 0; }
   _rematerializeEvictedShaderEntry(id, entry) { return typeof rematerializeEvictedShaderEntry === 'function' ? rematerializeEvictedShaderEntry(this, this._resourceOps, id, entry) : null; }
   _pinShaderModuleIds(idA, idB) { if (typeof pinProcessorShaderIds === 'function') pinProcessorShaderIds(this, idA, idB); }
@@ -6430,7 +6443,7 @@ function buildGpuTelemetrySnapshot(processor, options = {}) {
     processor &&
     processor._diagnosticsTracker &&
     typeof processor._diagnosticsTracker.buildSummary === 'function'
-      ? processor._diagnosticsTracker.buildSummary()
+      ? processor._diagnosticsTracker.buildSummary({ processor, renderStateTelemetry, stats })
       : null;
 
   let timestamp;
@@ -6493,6 +6506,11 @@ function buildGpuTelemetrySnapshot(processor, options = {}) {
       if (pipelineDiagnostics.shader_quarantine) {
         snapshot.shader_quarantine = pipelineDiagnostics.shader_quarantine;
       }
+      if (pipelineDiagnostics.layoutOverLimit) snapshot.layoutOverLimit = pipelineDiagnostics.layoutOverLimit;
+      if (pipelineDiagnostics.shaderModuleLru) snapshot.shaderModuleLru = pipelineDiagnostics.shaderModuleLru;
+    } else if (typeof buildShaderModuleLruSummary === 'function') {
+      const lruSummary = buildShaderModuleLruSummary(processor);
+      if (lruSummary !== null) snapshot.shaderModuleLru = lruSummary;
     }
     // W100: WebGPU device-loss / recovery counters (zeros when the processor lacks them).
     snapshot.deviceStats = resolveDeviceLossTelemetry(processor, stats);

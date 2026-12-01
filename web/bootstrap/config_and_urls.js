@@ -740,6 +740,50 @@ export function extractGpuAdapterFromLogLine(line) {
   return null;
 }
 
+export const CONSOLE_WASM_LOG_PREFIX = '[pg6-boot] ';
+const CONSOLE_WASM_LOG_LINE_RE = /(?:\[wasm\]|\[boot\]|\bd3d12_xs:)/i;
+
+/**
+ * Parses the optional `?consoleWasmLog=1` (or `?console_wasm_log=1`) query parameter
+ * (`1`/`true`/`on`/`yes` -> `true`; `0`/`false`/`no`/`off`/absent/invalid -> `false`;
+ * case-insensitive; last occurrence wins). Defaults to `false` so normal users keep a
+ * clean DevTools console.
+ *
+ * @param {string|URLSearchParams|URL|Location|object|null|undefined} search
+ * @returns {boolean}
+ */
+export function parseConsoleWasmLogQuery(search) {
+  const params = toUrlSearchParams(search);
+  if (!params) {
+    return false;
+  }
+  let raw = null;
+  for (const [key, value] of params.entries()) {
+    const lower = String(key).trim().toLowerCase();
+    if (lower === 'consolewasmlog' || lower === 'console_wasm_log') {
+      raw = value;
+    }
+  }
+  if (raw === null) {
+    return false;
+  }
+  return parseBooleanQueryFlag(raw) === true;
+}
+
+/**
+ * Returns `true` when `line` is a guest/boot/d3d12_xs log line that should be streamed
+ * untruncated to `console.info('[pg6-boot] ' + line)` when `?consoleWasmLog=1` is enabled.
+ *
+ * @param {unknown} line
+ * @returns {boolean}
+ */
+export function shouldStreamConsoleWasmLogLine(line) {
+  if (typeof line !== 'string' || line.length === 0) {
+    return false;
+  }
+  return CONSOLE_WASM_LOG_LINE_RE.test(line);
+}
+
 /**
  * Parses the optional `?splashHold=` / `?holdUntilVisible=` query parameter
  * (`1`/`true`/`on`/`yes` -> `true`, `0`/`false`/`no`/`off` -> `false`;

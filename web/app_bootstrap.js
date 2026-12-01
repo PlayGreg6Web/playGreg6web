@@ -20,6 +20,7 @@ import { BootTracer } from './telemetry/boot_tracer.js';
 import './workers/perf_profile.js';
 
 import {
+  CONSOLE_WASM_LOG_PREFIX,
   DEFAULT_CANVAS_FORMAT,
   DEFAULT_DUMP_ENDPOINT,
   DEFAULT_LOADER_URL,
@@ -51,6 +52,7 @@ import {
   parseBcpackTablesQuery,
   parseBooleanQueryFlag,
   parseBootUrlOptions,
+  parseConsoleWasmLogQuery,
   parseSplashHoldQuery,
   parseWebGpuFramePresentedLabel,
   pickBootUrl,
@@ -76,6 +78,7 @@ import {
   sanitizeTelemetryUrl,
   shouldLogWebGpuPresentedFrame,
   shouldRelaunchGuest,
+  shouldStreamConsoleWasmLogLine,
   toNonNegativeInt,
   toSafeNonNegativeInt,
 } from './bootstrap/config_and_urls.js';
@@ -307,6 +310,21 @@ export function bootstrapPlayGta6App(options = {}) {
     }
   })();
   const parsedSplashHold = parseSplashHoldQuery(rawUrlSearch);
+  const parsedConsoleWasmLog = parseConsoleWasmLogQuery(rawUrlSearch);
+  const consoleWasmLogEnabled =
+    Object.prototype.hasOwnProperty.call(options, 'consoleWasmLog') &&
+    options.consoleWasmLog !== undefined &&
+    options.consoleWasmLog !== null
+      ? resolveBooleanOverride(options.consoleWasmLog, parsedConsoleWasmLog)
+      : parsedConsoleWasmLog;
+  const bootLogConsole =
+    options.consoleObj && typeof options.consoleObj.info === 'function'
+      ? options.consoleObj
+      : windowObj && windowObj.console && typeof windowObj.console.info === 'function'
+        ? windowObj.console
+        : typeof console !== 'undefined' && console && typeof console.info === 'function'
+          ? console
+          : null;
   const initialPerfResolution = resolveBootstrapPerfProfile({
     options,
     windowObj,
@@ -381,6 +399,7 @@ export function bootstrapPlayGta6App(options = {}) {
     splashHold: parsedSplashHold,
     holdUntilVisible: resolvedHoldUntilVisible,
     bcpackTables: resolvedBcpackTables,
+    consoleWasmLog: consoleWasmLogEnabled,
   });
 
   const smokeDemoOptions =
@@ -1864,6 +1883,48 @@ export function bootstrapPlayGta6App(options = {}) {
     });
   }
 
+  function emitConsoleWasmLogIfEnabled(line) {
+    if (!consoleWasmLogEnabled || state.destroyed || !bootLogConsole) {
+      return;
+    }
+    if (shouldStreamConsoleWasmLogLine(line)) {
+      try {
+        bootLogConsole.info(CONSOLE_WASM_LOG_PREFIX + line);
+      } catch {
+        // Console streaming must never disrupt runtime boot logs.
+      }
+    }
+  }
+
+  function feedBootLogWithConsoleStream(line) {
+    emitConsoleWasmLogIfEnabled(line);
+    return workerRouter.feedBootLog(line);
+  }
+
+  function handleWorkerMessageWithConsoleStream(data) {
+    if (
+      consoleWasmLogEnabled &&
+      data &&
+      typeof data === 'object' &&
+      (data.type === 'log' || data.type === 'worker-log')
+    ) {
+      const text =
+        typeof data.message === 'string'
+          ? data.message
+          : typeof data.line === 'string'
+            ? data.line
+            : typeof data.text === 'string'
+              ? data.text
+              : typeof data.label === 'string'
+                ? data.label
+                : null;
+      if (text) {
+        emitConsoleWasmLogIfEnabled(text);
+      }
+    }
+    return workerRouter.handleWorkerMessage(data);
+  }
+
   // Populate cross-controller action dispatch table before attaching listeners or launching.
   Object.assign(actions, {
     resolveFramesPresented: diagnosticsCtrl.resolveFramesPresented,
@@ -1889,10 +1950,14 @@ export function bootstrapPlayGta6App(options = {}) {
     ingestPerfAndIoTelemetry: workerRouter.ingestPerfAndIoTelemetry,
     ingestAudioRingTelemetry: workerRouter.ingestAudioRingTelemetry,
     ingestLoaderTelemetry: workerRouter.ingestLoaderTelemetry,
-    handleWorkerMessage: workerRouter.handleWorkerMessage,
+    handleWorkerMessage: consoleWasmLogEnabled
+      ? handleWorkerMessageWithConsoleStream
+      : workerRouter.handleWorkerMessage,
     syncFastBootMilestonesFromTracer: workerRouter.syncFastBootMilestonesFromTracer,
     recordFastBootMilestone: workerRouter.recordFastBootMilestone,
-    feedBootLog: workerRouter.feedBootLog,
+    feedBootLog: consoleWasmLogEnabled
+      ? feedBootLogWithConsoleStream
+      : workerRouter.feedBootLog,
     notifyAudioRingGuestMilestone: audioRingMgr.notifyAudioRingGuestMilestone,
     getAudioRingController: audioRingMgr.getController,
   });
