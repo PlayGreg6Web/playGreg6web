@@ -653,8 +653,13 @@ def summarize(report: dict[str, Any], syms: "gs.PeSymbols | None" = None, hard_s
                  + (f" ({direct} counted at entry, direct calls included)" if direct else ", indirect calls only"))
     af = _d(report.get("audio_files"))
     if af:
-        L.append(f"audio files: {_i(af.get('audio_open_ok'))} ok, {_i(af.get('audio_open_failed'))} failed "
-                 f"of {_i(af.get('audio_opens'))} opens")
+        # Not-found opens are the title probing for optional loose/changeset overrides, not failures.
+        L.append(f"audio files: {_i(af.get('audio_open_ok'))} ok, {_i(af.get('audio_open_failed'))} failed, "
+                 f"{_i(af.get('audio_open_not_found'))} probe misses of {_i(af.get('audio_opens'))} opens")
+        if "opens_total" in af:
+            L.append(f"file opens: {_i(af.get('opens_total'))} total, {_i(af.get('opens_failed'))} failed, "
+                     f"{_i(af.get('opens_not_found'))} probe misses "
+                     f"({len(af.get('not_found_probes') or [])} distinct paths)")
     ao = _d(report.get("audio_out"))
     if ao:
         L.append(f"audio out: device {'open' if ao.get('device_open') else 'closed'}, "
@@ -751,7 +756,8 @@ def numeric_facts(report: dict[str, Any]) -> dict[str, float]:
                       ("small_texture_pool", ("address_evictions", "address_recreates")),
                       ("boot_lock", ("waited_s",)),
                       ("audio", ("xapu_decoded_packets", "xapu_failed_packets", "non_silent_fraction")),
-                      ("audio_files", ("audio_open_ok", "audio_open_failed")),
+                      ("audio_files", ("audio_open_ok", "audio_open_failed", "audio_open_not_found",
+                                       "opens_failed", "opens_not_found")),
                       ("audio_out", ("frames_played", "underruns")),
                       ("bink", ("total_calls",)),
                       ("pipeline_prewarm", ("prewarmed", "hit_before_use", "wasted", "failed")),

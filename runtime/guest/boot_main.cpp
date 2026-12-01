@@ -129,6 +129,7 @@
 #include <csignal>
 #include "guest/fault_gate.h"
 #include <exception>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -962,14 +963,20 @@ public:
                 const std::filesystem::path path = std::filesystem::path(rel).lexically_normal();
                 if (rel.empty() || path.is_absolute() || path.has_root_name() ||
                     (!path.empty() && *path.begin() == "..")) {
+                    log_open_failure("path rejected", rel);
                     HttpfsMailboxClient::complete_response(mb, -2, HttpfsStatus::Error);
                     return;
                 }
                 std::FILE* f = std::fopen((root_ / path).string().c_str(), "rb");
                 if (f == nullptr) {
-                    // Capped on misses (not on successful opens), so late misses still show.
-                    if (missed_++ < 200) {
-                        os::log("[harness] file not found in --game-dir: " + rel);
+                    if (errno == ENOENT || errno == ENOTDIR) {
+                        // The title probes for optional loose/changeset overrides before using the
+                        // packed archive, so a miss is expected: a short sample, then silence.
+                        if (missed_++ < kMissLogLines) {
+                            os::log("[harness] probe miss (not in --game-dir): " + rel);
+                        }
+                    } else {
+                        log_open_failure(std::strerror(errno), rel);
                     }
                     HttpfsMailboxClient::complete_response(mb, -2, HttpfsStatus::Error);
                     return;
@@ -1035,7 +1042,21 @@ private:
     std::filesystem::path root_;
     std::mutex mutex_;
     std::unordered_map<int32_t, OpenFile> files_;
+    // Real failures (access denied, path rejected, ...) have their own cap, so a flood of expected
+    // probe misses can never crowd them out of the log.
+    void log_open_failure(const char* why, const std::string& rel) {
+        if (failed_ < kFailLogLines) {
+            os::log(std::string("[harness] open failed (") + why + "): " + rel);
+        } else if (failed_ == kFailLogLines) {
+            os::log("[harness] further open failures not logged");
+        }
+        ++failed_;
+    }
+
+    static constexpr uint32_t kMissLogLines = 20;
+    static constexpr uint32_t kFailLogLines = 200;
     uint32_t missed_ = 0;
+    uint32_t failed_ = 0;
     int32_t next_ = 1;
 };
 

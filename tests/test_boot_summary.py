@@ -137,6 +137,20 @@ class BootSummaryTest(unittest.TestCase):
         r["audio_probes"]["probes"] = [{"name": "a", "address": "0x1", "calls": 1}, {"name": "b", "address": "0x2", "calls": 0}]
         self.assertIn("audio probes: 1/2 called, indirect calls only", bs.summarize(r))
 
+    def test_file_opens_split_probe_misses_from_failures(self):
+        r = base()
+        self.assertIn("audio files: 3 ok, 1 failed, 0 probe misses of 4 opens", bs.summarize(r))
+        self.assertNotIn("file opens:", bs.summarize(r))  # older reports carry no split
+        r["audio_files"] = {"opens_total": 300, "opens_failed": 2, "opens_not_found": 180,
+                            "audio_opens": 25, "audio_open_ok": 2, "audio_open_failed": 0, "audio_open_not_found": 23,
+                            "not_found_probes": [{"hash": "0000000000000001", "count": 2}, {"hash": "0000000000000002", "count": 1}]}
+        out = bs.summarize(r)
+        self.assertIn("audio files: 2 ok, 0 failed, 23 probe misses of 25 opens", out)
+        self.assertIn("file opens: 300 total, 2 failed, 180 probe misses (2 distinct paths)", out)
+        facts = bs.numeric_facts(r)
+        self.assertEqual(facts["audio_files.audio_open_not_found"], 23.0)
+        self.assertEqual(facts["audio_files.opens_failed"], 2.0)
+
     def test_intentional_stop_is_not_a_fault(self):
         for kind in ("stop_requested", "wall_time_limit", "dispatch_limit"):
             r = base()

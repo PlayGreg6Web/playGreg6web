@@ -164,15 +164,31 @@ void test_files() {
     CHECK(af::path_names_audio("pack/AUDIO_music.rpf"));
     CHECK(!af::path_names_audio("x/common.rpf") && !af::path_names_audio("aud"));
     af::Stats s;
-    s.record("a/common.rpf", true);
-    s.record("a/audio1.rpf", true);
-    s.record("a/audio2.rpf", false);
+    s.record("a/common.rpf", af::Outcome::Ok);
+    s.record("a/audio1.rpf", af::Outcome::Ok);
+    s.record("a/audio2.rpf", af::Outcome::Failed);
     CHECK(s.opens_total == 3 && s.audio_opens == 2 && s.audio_open_ok == 1 && s.audio_open_failed == 1);
+    CHECK(s.opens_failed == 1 && s.opens_not_found == 0 && s.audio_open_not_found == 0);
     CHECK(s.failed_hash_count == 1 && s.failed_hash[0] == af::fnv1a("a/audio2.rpf"));
+    // Probe misses are not failures: counted apart, per path hash, never in failed_path_hashes.
+    s.record("pack/story000/data/audio/x.rpf", af::Outcome::NotFound);
+    s.record("pack/story000/data/audio/x.rpf", af::Outcome::NotFound);
+    s.record("changesets/a.meta", af::Outcome::NotFound);
+    CHECK(s.opens_total == 6 && s.opens_not_found == 3 && s.opens_failed == 1);
+    CHECK(s.audio_opens == 4 && s.audio_open_not_found == 2 && s.audio_open_failed == 1);
+    CHECK(s.failed_hash_count == 1);
+    CHECK(s.not_found_count(af::fnv1a("pack/story000/data/audio/x.rpf")) == 2);
+    CHECK(s.not_found_count(af::fnv1a("changesets/a.meta")) == 1 && s.not_found_count(1) == 0);
     const std::string j = s.to_json();
     CHECK(j.find("\"audio_open_failed\": 1") != std::string::npos && j.find("audio2") == std::string::npos);
+    CHECK(j.find("\"audio_open_not_found\": 2") != std::string::npos);
+    CHECK(j.find("\"opens_not_found\": 3") != std::string::npos && j.find("\"count\": 2}") != std::string::npos);
+    CHECK(j.find("\"not_found_overflow\": 0") != std::string::npos);
+    for (int i = 0; i < 100; ++i) s.record("probe/" + std::to_string(i), af::Outcome::NotFound);
+    CHECK(s.opens_not_found == 103 && s.to_json().find("\"not_found_overflow\": 38") != std::string::npos);
     s.reset();
-    CHECK(s.audio_opens == 0 && s.failed_hash_count == 0);
+    CHECK(s.audio_opens == 0 && s.failed_hash_count == 0 && s.opens_not_found == 0);
+    CHECK(s.not_found_count(af::fnv1a("changesets/a.meta")) == 0);
 }
 }  // namespace
 

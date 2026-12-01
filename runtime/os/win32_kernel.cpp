@@ -529,7 +529,9 @@ bool resolve_httpfs_file_size_locked(FileObject& file, uint64_t& out_size) {
 Handle create_file_impl_inner(std::string_view raw_path,
                         uint32_t desired_access,
                         uint32_t creation_disposition,
-                        uint32_t flags_and_attributes) {
+                        uint32_t flags_and_attributes,
+                        audio_files::Outcome& outcome) {
+    outcome = audio_files::Outcome::Failed;  // only the miss sites below downgrade it
     if (raw_path.empty()) {
         SetLastError(ERROR_PATH_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
@@ -571,6 +573,7 @@ Handle create_file_impl_inner(std::string_view raw_path,
 
             case OPEN_EXISTING:
                 if (!exists) {
+                    outcome = audio_files::Outcome::NotFound;
                     SetLastError(ERROR_FILE_NOT_FOUND);
                     return INVALID_HANDLE_VALUE;
                 }
@@ -589,6 +592,7 @@ Handle create_file_impl_inner(std::string_view raw_path,
 
             case TRUNCATE_EXISTING:
                 if (!exists) {
+                    outcome = audio_files::Outcome::NotFound;
                     SetLastError(ERROR_FILE_NOT_FOUND);
                     return INVALID_HANDLE_VALUE;
                 }
@@ -635,6 +639,7 @@ Handle create_file_impl_inner(std::string_view raw_path,
 
     const int32_t hfs_handle = client->open(normalized);
     if (hfs_handle < 0) {
+        outcome = audio_files::Outcome::NotFound;
         SetLastError(ERROR_FILE_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
@@ -656,8 +661,11 @@ Handle create_file_impl(std::string_view raw_path,
                         uint32_t desired_access,
                         uint32_t creation_disposition,
                         uint32_t flags_and_attributes) {
-    const Handle h = create_file_impl_inner(raw_path, desired_access, creation_disposition, flags_and_attributes);
-    audio_files::stats().record(raw_path, h != INVALID_HANDLE_VALUE);
+    audio_files::Outcome outcome = audio_files::Outcome::Failed;
+    const Handle h =
+        create_file_impl_inner(raw_path, desired_access, creation_disposition, flags_and_attributes, outcome);
+    if (h != INVALID_HANDLE_VALUE) outcome = audio_files::Outcome::Ok;
+    audio_files::stats().record(raw_path, outcome);
     // PG6_AUDIO_TRACE=1: every open of a path naming audio, with the key it resolved to.
     if (audio_trace_enabled() && audio_files::path_names_audio(raw_path)) {
         static std::atomic<uint32_t> lines{0};
