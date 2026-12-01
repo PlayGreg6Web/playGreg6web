@@ -264,7 +264,7 @@ audio, keyboard and pad.
 
 ### Pipeline prewarm: `-Prewarm`
 
-The first minutes of a run wait on Dawn compiling the title's pipelines (about 100 s of waiting in a measured run). Every run
+The first minutes of a run wait on Dawn compiling the title's pipelines (about 100 s of waiting in a measured run, on a cold Dawn cache). Every run
 records the pipeline descriptors the title creates into `pipeline-replay-<pack id>.pg6r` beside the Dawn cache (bounded,
 written atomically; `--pipeline-replay off` disables it). Recipe: **first run records; run prewarm once per pack; then play.**
 
@@ -277,6 +277,8 @@ written atomically; `--pipeline-replay off` disables it). Recipe: **first run re
 measured run it cut the pipeline wait from 101 s to 2.2 s and the draws skipped for a pending pipeline from 112,908 to 0
 (heavy ms/frame 411 -> 311). Replaying at boot inside the run (`--pipeline-replay-threads N`, off by default) was not a clear
 win; a title request for a pipeline a replay thread is still compiling joins that compile instead of starting a second one.
+Prewarm once per pack (about 10 min standalone for ~2,500 pipelines) and again after a Dawn or pack change: the blob cache is keyed by both.
+A prewarmed cache also lowers the host memory peak (~23.5 GiB private against ~29.9 with an empty cache). More: [NATIVE_PERF_NOTES.md](NATIVE_PERF_NOTES.md).
 
 ### Staying current: `-Update`
 
@@ -317,7 +319,9 @@ Logic: `tools/repo_update.py` (tests: `tests/test_repo_update.py`).
 
 Skip the menus, then play yourself: `.\tools\play_native.ps1 -InputScript menu-to-ingame` presses through the account
 picker and menus, and your keyboard/pad takes over when the script ends or at your first press (e.g. Enter on the picker
-if you are faster than the script). `-InputScript none` (the default) leaves everything to you.
+if you are faster than the script). `-InputScript none` (the default) leaves everything to you. `menu-to-ingame` presses the first A
+when the start screen is steady (up to 20 s); the report's `load_timing` gives the time to the first 3D frame from that first accepted A (the title's
+intro screen adds a fixed ~15 s, [NATIVE_PERF_NOTES.md](NATIVE_PERF_NOTES.md#7-loading-timeline-boot-to-first-3d-present)).
 
 Other options: `-InputScript none|start-screen|menu-flow|menu-flow-2|menu-flow-3|menu-flow-4|menu-to-ingame|menu-to-ingame-setup`
 (scripted setup input instead of waiting for you; default `none`), `-MaxMs` (default 2 h; closes the window
@@ -420,7 +424,10 @@ Caches hold only hashes, binaries and generated IR, never game bytes in git.
 
 Extra CMake options for the harness configure go through `PLAYGTA6_CMAKE_ARGS` (shell-split), e.g.
 `$env:PLAYGTA6_CMAKE_ARGS = "-DPLAYGTA6_DAWN_PATCHED=ON"` before `run_native_boot.py --native-executor`, `play_native.ps1`
-or `update_prebuilt.ps1`, to build against the opt-in patched Dawn ([NATIVE_EXECUTOR_DESIGN.md](NATIVE_EXECUTOR_DESIGN.md)).
+or `update_prebuilt.ps1`, to build against the opt-in patched Dawn ([NATIVE_EXECUTOR_DESIGN.md](NATIVE_EXECUTOR_DESIGN.md)); it needs the Windows SDK 10.0.26100 or newer,
+which `python tools/fetch_winsdk_nuget.py <dir>` fetches without a system install (then `-DPLAYGTA6_WINSDK_DIR=<dir>/sdk`), and `PLAYGTA6_DAWN_JOBS=N`
+caps the Dawn compile parallelism on big machines. Measured: heavy frames about 13% faster. A patched play build:
+`$env:PLAYGTA6_CMAKE_ARGS = "-DPLAYGTA6_DAWN_PATCHED=ON"; .\tools\update_prebuilt.ps1 -Dir <dir>`, then `$env:PLAYGTA6_PREBUILT_DIR = "<dir>"; .\tools\play_native.ps1 -Prebuilt`.
 
 **Build-dir lock.** A run holds `<build-dir>/.build.lock` (heartbeat-kept, taken over after
 120 s without heartbeat when its process died) for the whole build and run. A second run on

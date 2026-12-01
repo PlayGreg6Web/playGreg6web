@@ -12,6 +12,7 @@ $env:PLAYGTA6_EXE = "D:\game\game.exe"; $env:GTA6_GAME_DIR = "D:\game\package"
 .\tools\update_prebuilt.ps1          # build once into a folder (atomic swap, prebuilt.json), incremental after
 .\tools\play_native.ps1 -Prebuilt   # start that build in seconds: never compiles, prints its commit and how far behind main it is
 .\tools\play_native.ps1 -Prebuilt -ShaderPack <pack> -SafeSkips -InputScript menu-to-ingame   # the way to reach the 3D phase today
+.\tools\play_native.ps1 -ShaderPack <pack> -Prewarm   # once per pack, after one recorded run: compile the title's pipelines up front
 ```
 
 - Env vars: `PLAYGTA6_EXE`, `GTA6_GAME_DIR`, `PLAYGTA6_NATIVE_SHADER_PACK` (else the newest `*.wgsl.pack`
@@ -86,9 +87,10 @@ How to run it: [quick start](PLAY_LOCALLY.md#quick-start-play-natively-windows).
 
 Native gets through the account picker and the setup screens; the intro video and the loading art render; the title
 then streams its world and reaches the **3D phase at about 35 to 80 s, where it runs at about 3 fps**. Std shader
-pack reflection covers 31,777 of 31,822 shaders (#1735). Music has not started yet: the XMA decoder cannot decode real
-frames and the way forward is an owner decision ([XMA_AUDIO_DECISION.md](XMA_AUDIO_DECISION.md)); the audio probe counters in the
-boot report (#1737) show it. The page-table crash is fixed (#2101).
+pack reflection covers 31,777 of 31,822 shaders (#1735). Opus/PCM audio plays (14.7k voices, 0 failed), but **XMA music and ambience
+are silent**: the decoder's codebooks are not the real ones (0 of 530k frames decoded) and the way forward is an owner decision
+([XMA_AUDIO_DECISION.md](XMA_AUDIO_DECISION.md), #2527); the audio probe counters in the boot report (#1737) show it. The report's
+"audio files N failed" counts probes of loose files that do not exist in the package, not real failures; #2626 splits them out. The page-table crash is fixed (#2101).
 
 - **The 3D scene layer is black** (stdpack4, pack7 and pack9 alike). The visibility pass draws thousands of instanced
   draws with no coverage because its b6 per-instance buffer is 100% zero; b6 is written by 18 compute shaders that all run,
@@ -101,17 +103,30 @@ boot report (#1737) show it. The page-table crash is fixed (#2101).
   with only the first skipped); the hang ends in a device loss and the title's 30 s watchdog. `-SafeSkips`
   skips it (#2514); `--watch-gpu-va cs:0x<hash>` is the diagnosis tool (#2418). The translator fix is not merged
   yet (#2435 was closed unmerged), so keep the skips on.
-- **Frame time is executor-bound.** Heavy 3D frames take about 800 ms with the std pack (stdpack4), about 90% of it
-  on the single executor thread (pump, encode, bind groups). The steps so far: address-texture misses queue packets
-  (#2329), stale depth twins copied only when read (#2346), pass-command allocation out of line (#2357), faster
-  `CreateBindGroup2` resolution (#2380), `operator new`/`delete` on mimalloc, 881 to 796 ms per frame (#2518).
-  Menus run at about 55 to 60 fps. Compare long boots with `tools/boot_compare.py`, and A/B changes with `tools/boot_ab.py`.
-  Measured split of a heavy frame (stdpack4, 873 ms wall): 788 ms executor (encode 557, bind groups 106), ~123 ms GPU. Encode is
-  mostly recording the frame's ~3,200 passes: Dawn submit/`RecordCommands` ~129 ms, indirect-dispatch validation ~101 ms, pass
-  Begin/End ~64 ms. Ruled out with numbers: bind group reuse (~4%), dynamic offsets (<=2% of the frame), render pass merging
-  (<2%, 26 of 861k passes mergeable), deferring read-back flushes (slower), a prewarm gate change, Dawn toggles. Open levers:
-  patched Dawn 0001/0003, a compute/render reordering window, descriptor replay prewarm for a cold blob cache, a worst-case
-  submit split. Everything, with the numbers: [NATIVE_PERF_NOTES.md](NATIVE_PERF_NOTES.md).
+- **Frame time is executor-bound.** Heavy 3D frames (100-999 draws) take about 320-350 ms on a quiet host with the std pack
+  (stdpack4), **279 ms with the opt-in patched Dawn**; the older 800-900 ms figure came from slower boots and earlier builds.
+  About 85-90% of the frame is the single executor thread (pump, encode, bind groups), GPU ~85-120 ms. Steps so far: address-texture
+  misses queue packets (#2329), stale depth twins copied only when read (#2346), pass-command allocation out of line (#2357),
+  faster `CreateBindGroup2` resolution (#2380), `operator new`/`delete` on mimalloc (#2518), the patched Dawn (-13%, #2523, #2615),
+  and pipeline prewarm (-24% in one scene, #2617). Compare long boots with `tools/boot_compare.py`, and A/B changes with
+  `tools/boot_ab.py`. Encode is mostly recording the frame's ~3,200 passes (Dawn submit `RecordCommands`, indirect-dispatch
+  validation, pass Begin/End). Ruled out with numbers: bind group reuse (~4%), dynamic offsets (<=2%), render pass merging and a
+  compute/render reordering window (<=2%, ~0.3% hazard-checked), deferring read-back flushes (slower), a bigger Dawn allocator pool,
+  skipping redundant `SetBindGroup` (0.18%), trimming unused bindings (4.5%), a prewarm gate change, Dawn toggles. On the GPU side one
+  title compute shader is 49% of the frame and our storage-alias kernels 12%. Everything, with the numbers:
+  [NATIVE_PERF_NOTES.md](NATIVE_PERF_NOTES.md).
+- **Pipeline prewarm.** The first minutes wait on Dawn compiling the title's pipelines (~100 s in a measured run). Record once, prewarm
+  once per pack, then play: `play_native.ps1 -ShaderPack <pack> -Prewarm` (wait 101 s to 2.2 s,
+  [PLAY_LOCALLY.md](PLAY_LOCALLY.md#pipeline-prewarm--prewarm)).
+- **Loading is about 45-60 s to the first 3D frame**, of which ~15 s is a fixed-length intro screen the title plays to the end.
+  `menu-to-ingame` presses A as soon as the start screen is steady (#2621) and the boot report's `load_timing` gives time to 3D from the
+  first accepted A. Chain: [NATIVE_PERF_NOTES.md](NATIVE_PERF_NOTES.md#7-loading-timeline-boot-to-first-3d-present).
+- **A heavy submit can still lose the GPU device.** One submit of ~3,250 tiny passes runs 2-3 s and hits the TDR; the submit budgets
+  (#2608, #2627) do not see it. A GPU stall now ends the run cleanly with a `gpu_stall` fault and record instead of waiting for the
+  title's 30 s watchdog (#2616); `--gpu-stall-action recover` keeps going instead.
+- **Memory.** A run peaks at ~21.5 GiB private (working set ~17.5 GiB), about 8-10 GiB of it tied to the GPU device and ~9 GiB mimalloc
+  (mimalloc 2.5.5, #2618, #2624); the boot report has a `host_memory` block (#2622). A cold Dawn cache adds ~9 GiB. A 16 GB host does not
+  fit it yet ([NATIVE_PERF_NOTES.md](NATIVE_PERF_NOTES.md#8-memory-host)).
 - **Perf numbers need a quiet host.** A build or test run next to a boot makes it 3.5-7x slower from process start and also
   triggers the title's own pool-exhausted `int3` in a long loading window. The boot lock only serialises boots; `host_loaded` in
   the boot report (#2605) and `HOST BUSY` in `boot_ab.py` flag loaded runs ([PLAY_LOCALLY.md](PLAY_LOCALLY.md#one-boot-at-a-time-the-machine-wide-boot-lock)).
@@ -126,9 +141,10 @@ licence slots stay offline / not-found with no ownership claims.
 Pending owner decisions for the native runtime (agents implement none of them):
 
 - The patched Dawn build (merged opt-in, #2523, `-DPLAYGTA6_DAWN_PATCHED=ON`): caches the indirect-dispatch validation params
-  buffer so each `DispatchWorkgroupsIndirect` stops creating two resources (about 80-110 ms per heavy frame); two patches under
-  `third_party/dawn/`, built once into a per-user cache. Making it the default waits on a quiet-host A/B (the guest trap seen in
-  patched boots is the title's loading-window pool assert under host load, not the patch).
+  buffer and bind group so each `DispatchWorkgroupsIndirect` stops creating resources; patches under `third_party/dawn/`, built once
+  into a per-user cache. A/B on main (600 s each): heavy frames **-13%** (322 to 279 ms), executor -18%, no new errors or traps (patch 0003's
+  video-memory leak is fixed, #2628). Making it the default waits on a repeated quiet-host A/B (n=1 per side so far; the guest trap
+  seen in earlier patched boots is the title's loading-window pool assert under host load, not the patch).
 - The XMA codebooks licence: where the decoder's codebook data may come from (options and recommendation: [XMA_AUDIO_DECISION.md](XMA_AUDIO_DECISION.md)).
 - The BCPack tables file: none is created or committed here, you supply it at run time (`--bcpack-tables`, [BCPACK.md](BCPACK.md)).
 
@@ -175,10 +191,11 @@ Runtime pieces are merged (residency of BVH/address sources, fault readback, WGS
 
 ## Speed today
 
-- Native live window: about 55 to 60 fps in the menus.
+- Native live window: about 55 to 60 fps in the menus (30 fps with `-ConsoleTiming`).
 - Native headless: about 58 fps.
-- 3D phase (100 to 999 draws per frame): about 3 fps; heavy frames about 800-900 ms, executor-bound (see above and
-  [NATIVE_PERF_NOTES.md](NATIVE_PERF_NOTES.md)). Run-to-run swing is about +-15%.
+- 3D phase (100 to 999 draws per frame): about 3 fps; heavy frames about 320-350 ms on a quiet host (279 ms patched Dawn; 411 to
+  311 ms after prewarm in one scene), executor-bound (see above and [NATIVE_PERF_NOTES.md](NATIVE_PERF_NOTES.md)). Run-to-run swing is
+  about +-15%, more on a loaded host.
   `--profile-guest` also samples the pump thread (thread_id 4294901761).
 - Rough, scene-dependent figures; refresh them from a boot report (`gpu_time_top.py`, `[live]` lines, window title).
 
