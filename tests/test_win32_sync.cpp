@@ -2254,6 +2254,38 @@ void test_thread_inventory() {
     }
     CHECK(sleeping);
     sleeper.join();
+
+    // Regression: a first active park observed on the same tick (wait_ns == 0, when the worker enters
+    // ScopedThreadWait after thread_inventory() samples `now`) must still populate longest_wait_kind.
+    for (int iter = 0; iter < 16; ++iter) {
+        InventoryThreadArgs race_args;
+        race_args.event = CreateEventW(nullptr, false, false, nullptr);
+        CHECK(valid(race_args.event));
+        uint32_t race_tid = 0;
+        const Handle race_thread =
+            CreateThread(nullptr, 0, &inventory_thread_main, &race_args, 0, &race_tid);
+        CHECK(valid(race_thread) && race_tid != 0);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        const ThreadInventoryEntry* observed = nullptr;
+        std::vector<ThreadInventoryEntry> snap;
+        while (std::chrono::steady_clock::now() < deadline) {
+            snap = thread_inventory();
+            observed = inventory_entry(snap, race_tid);
+            if (observed != nullptr && observed->wait_kind != nullptr) {
+                break;
+            }
+            std::this_thread::yield();
+        }
+        CHECK(observed != nullptr && observed->wait_kind != nullptr &&
+              std::strcmp(observed->wait_kind, "event") == 0);
+        CHECK(observed != nullptr && observed->longest_wait_kind != nullptr &&
+              std::strcmp(observed->longest_wait_kind, "event") == 0);
+        CHECK(SetEvent(race_args.event));
+        CHECK(WaitForSingleObject(race_thread, kLongWait) == WAIT_OBJECT_0);
+        CHECK(CloseHandle(race_thread));
+        CHECK(CloseHandle(race_args.event));
+    }
+
     CHECK(CloseHandle(thread));
     CHECK(CloseHandle(args.event));
 }

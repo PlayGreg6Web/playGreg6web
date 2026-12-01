@@ -2724,7 +2724,7 @@ std::vector<ThreadInventoryEntry> thread_inventory() {
             if (e.wait_kind != nullptr) {
                 const int64_t since = info->wait.since_ns.load(std::memory_order_relaxed);
                 e.wait_ns = now > since ? static_cast<uint64_t>(now - since) : 0;
-                if (e.wait_ns > e.longest_wait_ns) {  // a park still in progress counts
+                if (e.wait_ns > e.longest_wait_ns || e.longest_wait_kind == nullptr) {  // a park still in progress counts
                     e.longest_wait_ns = e.wait_ns;
                     e.longest_wait_kind = e.wait_kind;
                 }
