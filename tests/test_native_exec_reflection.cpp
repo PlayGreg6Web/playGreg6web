@@ -688,6 +688,126 @@ void test_remap_wgsl_fragment_input_locations() {
     }
 }
 
+void test_cbv_index_offset_validation() {
+    auto make_cbv_source = [](const char* heap_key, const std::string& extra) {
+        return std::string(R"({")") + heap_key +
+               R"(":{"cbv":{"user_sgpr":9,"root_descriptor":true},"byte_offset":8,"shift":5)" + extra + "}}";
+    };
+    auto make_lane_source = [](const char* heap_key, const std::string& extra) {
+        return std::string(R"({")") + heap_key +
+               R"(":{"max_count":16,"shift":5,"window_base":{"cbv":{"user_sgpr":9,"root_descriptor":true},"byte_offset":8)" +
+               extra + "}}}";
+    };
+    auto make_stage_doc = [](const char* kind, const std::string& src_json) {
+        return sidecar(3, std::string(R"("0x1":{"stage":"compute","bindings":[{"group":0,"binding":0,"kind":")") +
+                              kind + R"(","source":)" + src_json + "}]}");
+    };
+    auto accepts_source = [&](const char* kind, const std::string& src_json) {
+        ReflectionRegistry r;
+        if (!r.load(make_stage_doc(kind, src_json)).empty() || r.shader_count() != 1) return false;
+        Json j;
+        parse_json(src_json, &j);
+        try {
+            (void)parse_binding_source(j, "src", 3, kind);
+        } catch (const ReflectError&) {
+            return false;
+        }
+        return true;
+    };
+    auto rejects_source = [&](const char* kind, const std::string& src_json, const std::string& expected_path) {
+        ReflectionRegistry r;
+        const std::string err = r.load(make_stage_doc(kind, src_json));
+        if (err.empty() || r.shader_count() != 0) return false;
+        if (err.find(expected_path) == std::string::npos) return false;
+        Json j;
+        parse_json(src_json, &j);
+        try {
+            (void)parse_binding_source(j, "src", 3, kind);
+            return false;
+        } catch (const ReflectError& e) {
+            return std::string(e.what()).find("src." + expected_path + ":") != std::string::npos;
+        }
+    };
+
+    // Valid: index_offset with stride=336, stride=4, max u32 values, null, and omitted across all 4 heap kinds.
+    const std::string valid_extras[] = {
+        "",
+        R"(,"index_offset":null)",
+        R"(,"index_offset":{"user_sgpr":10,"stride":336})",
+        R"(,"index_offset":{"user_sgpr":0,"stride":4})",
+        R"(,"index_offset":{"user_sgpr":4294967295,"stride":4294967292})",
+    };
+    for (const std::string& extra : valid_extras) {
+        CHECK(accepts_source("texture", make_cbv_source("cbv_indexed_resource_heap", extra)));
+        CHECK(accepts_source("sampler", make_cbv_source("cbv_indexed_sampler_heap", extra)));
+        CHECK(accepts_source("texture", make_lane_source("lane_indexed_resource_heap", extra)));
+        CHECK(accepts_source("sampler", make_lane_source("lane_indexed_sampler_heap", extra)));
+    }
+
+    // Invalid: non-object index_offset.
+    const char* bad_io_values[] = {"true", "false", "42", R"("bad")", "[]"};
+    for (const char* v : bad_io_values) {
+        const std::string extra = std::string(R"(,"index_offset":)") + v;
+        CHECK(rejects_source("texture", make_cbv_source("cbv_indexed_resource_heap", extra),
+                             "cbv_indexed_resource_heap.index_offset"));
+        CHECK(rejects_source("sampler", make_cbv_source("cbv_indexed_sampler_heap", extra),
+                             "cbv_indexed_sampler_heap.index_offset"));
+        CHECK(rejects_source("texture", make_lane_source("lane_indexed_resource_heap", extra),
+                             "lane_indexed_resource_heap.window_base.index_offset"));
+        CHECK(rejects_source("sampler", make_lane_source("lane_indexed_sampler_heap", extra),
+                             "lane_indexed_sampler_heap.window_base.index_offset"));
+    }
+
+    // Invalid: missing, negative, float, out-of-range, or non-numeric user_sgpr.
+    const char* bad_user_sgpr_objs[] = {
+        R"({"stride":336})",
+        R"({"user_sgpr":-1,"stride":336})",
+        R"({"user_sgpr":1.5,"stride":336})",
+        R"({"user_sgpr":4294967296,"stride":336})",
+        R"({"user_sgpr":"10","stride":336})",
+        R"({"user_sgpr":null,"stride":336})",
+        R"({"user_sgpr":true,"stride":336})",
+    };
+    for (const char* obj : bad_user_sgpr_objs) {
+        const std::string extra = std::string(R"(,"index_offset":)") + obj;
+        CHECK(rejects_source("texture", make_cbv_source("cbv_indexed_resource_heap", extra),
+                             "cbv_indexed_resource_heap.index_offset.user_sgpr"));
+        CHECK(rejects_source("sampler", make_cbv_source("cbv_indexed_sampler_heap", extra),
+                             "cbv_indexed_sampler_heap.index_offset.user_sgpr"));
+        CHECK(rejects_source("texture", make_lane_source("lane_indexed_resource_heap", extra),
+                             "lane_indexed_resource_heap.window_base.index_offset.user_sgpr"));
+        CHECK(rejects_source("sampler", make_lane_source("lane_indexed_sampler_heap", extra),
+                             "lane_indexed_sampler_heap.window_base.index_offset.user_sgpr"));
+    }
+
+    // Invalid: missing, zero, unaligned, negative, float, out-of-range, or non-numeric stride.
+    const char* bad_stride_objs[] = {
+        R"({"user_sgpr":10})",
+        R"({"user_sgpr":10,"stride":0})",
+        R"({"user_sgpr":10,"stride":1})",
+        R"({"user_sgpr":10,"stride":2})",
+        R"({"user_sgpr":10,"stride":6})",
+        R"({"user_sgpr":10,"stride":338})",
+        R"({"user_sgpr":10,"stride":-4})",
+        R"({"user_sgpr":10,"stride":4.5})",
+        R"({"user_sgpr":10,"stride":4294967296})",
+        R"({"user_sgpr":10,"stride":"336"})",
+        R"({"user_sgpr":10,"stride":null})",
+        R"({"user_sgpr":10,"stride":true})",
+    };
+    for (const char* obj : bad_stride_objs) {
+        const std::string extra = std::string(R"(,"index_offset":)") + obj;
+        CHECK(rejects_source("texture", make_cbv_source("cbv_indexed_resource_heap", extra),
+                             "cbv_indexed_resource_heap.index_offset.stride"));
+        CHECK(rejects_source("sampler", make_cbv_source("cbv_indexed_sampler_heap", extra),
+                             "cbv_indexed_sampler_heap.index_offset.stride"));
+        CHECK(rejects_source("texture", make_lane_source("lane_indexed_resource_heap", extra),
+                             "lane_indexed_resource_heap.window_base.index_offset.stride"));
+        CHECK(rejects_source("sampler", make_lane_source("lane_indexed_sampler_heap", extra),
+                             "lane_indexed_sampler_heap.window_base.index_offset.stride"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -703,6 +823,7 @@ int main() {
     test_interstage_parsing_and_merge();
     test_compute_interstage_location_remaps();
     test_remap_wgsl_fragment_input_locations();
+    test_cbv_index_offset_validation();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

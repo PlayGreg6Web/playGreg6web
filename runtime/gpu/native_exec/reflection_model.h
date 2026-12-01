@@ -647,6 +647,15 @@ inline void parse_cbv_dword_spec(const Json* body, const std::string& path) {
         fail("bit_offset must be an integer in 0..31", path + ".bit_offset");
     const Json* mask = body->get("mask");
     if (mask && !mask->is_null() && (!is_u32_int(mask) || as_u32(mask) == 0)) fail("mask must be a non-zero uint32 integer", path + ".mask");
+    const Json* io = body->get("index_offset");
+    if (io && !io->is_null()) {
+        if (!io->is_obj()) fail("index_offset must be an object", path + ".index_offset");
+        if (!is_u32_int(io->get("user_sgpr")))
+            fail("index_offset.user_sgpr must be a non-negative uint32 safe integer", path + ".index_offset.user_sgpr");
+        const Json* st = io->get("stride");
+        if (!is_u32_int(st) || as_u32(st) == 0 || as_u32(st) % 4 != 0)
+            fail("index_offset.stride must be a positive dword-aligned uint32 integer", path + ".index_offset.stride");
+    }
 }
 
 inline void check_opt_stride(const Json& body, const char* kind, const std::string& path) {
