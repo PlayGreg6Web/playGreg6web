@@ -3190,3 +3190,174 @@ fn align_source_one_modifiers_execute_like_rdna2() {
         }
     }
 }
+
+#[test]
+fn nested_structured_loops_share_single_per_invocation_iteration_budget() {
+    use crate::wave_emul::interp::{Memory, Val, run_compute};
+
+    // Synthetic compute shader with a depth-2 nested `!=` loop whose bounds come from
+    // UAV storage buffer dwords 0 (outer) and 1 (inner), writing total inner-body count
+    // to dword 2:
+    //   s[10:11] = Table(s4, 0) -> V# in s[16:19]
+    //   buffer_load_dword v2 (outer), v3 (inner) -> s20, s21 via v_readfirstlane_b32
+    //   s22 = 0 (outer idx), s24 = 0 (total inner count)
+    //   OUTER:
+    //     s23 = 0 (inner idx)
+    //     INNER:
+    //       s24 += 1; s23 += 1; s_cmp_eq_i32 s23, s21; s_cbranch_scc0 INNER
+    //     s22 += 1; s_cmp_eq_i32 s22, s20; s_cbranch_scc0 OUTER
+    //   buffer_store_dword dword[2] = s24
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 10, 4));
+    words.push(enc_sop1(0x03, 11, 128));
+    words.extend_from_slice(&enc_smem(0x02, 16, 5, 0x7D, 0, false, false)); // V# s[16:19] @ s4+0
+    words.push(enc_vop1(0x01, 1, 128)); // v1 = 0
+    words.extend_from_slice(&enc_mubuf(0x0C, 0, 2, 1, 4, false)); // v2 = buf[0]
+    words.extend_from_slice(&enc_mubuf(0x0C, 4, 3, 1, 4, false)); // v3 = buf[1]
+    words.push(enc_vop1(0x02, 20, 256 + 2)); // v_readfirstlane_b32 s20, v2 (outer)
+    words.push(enc_vop1(0x02, 21, 256 + 3)); // v_readfirstlane_b32 s21, v3 (inner)
+    words.push(enc_sop1(0x03, 24, 128)); // s24 = 0 (acc)
+    words.push(enc_sop1(0x03, 22, 128)); // s22 = 0 (outer i)
+    // Guard outer > 0 && inner > 0
+    words.push(enc_sopc(0x06, 20, 128)); // s_cmp_eq_u32 s20, 0
+    let skip_outer_br = words.len();
+    words.push(0); // s_cbranch_scc1 EXIT
+    words.push(enc_sopc(0x06, 21, 128)); // s_cmp_eq_u32 s21, 0
+    let skip_inner_br = words.len();
+    words.push(0); // s_cbranch_scc1 EXIT
+
+    let outer_pc = words.len() * 4;
+    words.push(enc_sop1(0x03, 23, 128)); // s23 = 0 (inner j)
+    let inner_pc = words.len() * 4;
+    words.push(enc_sop2(0x00, 24, 24, 129)); // s24 += 1
+    words.push(enc_sop2(0x00, 23, 23, 129)); // s23 += 1
+    words.push(enc_sopc(0x00, 23, 21)); // s_cmp_eq_i32 s23, s21
+    let inner_latch_pc = words.len() * 4;
+    words.push(enc_sopp(0x04, branch_simm(inner_latch_pc, inner_pc))); // s_cbranch_scc0 INNER
+    words.push(enc_sop2(0x00, 22, 22, 129)); // s22 += 1
+    words.push(enc_sopc(0x00, 22, 20)); // s_cmp_eq_i32 s22, s20
+    let outer_latch_pc = words.len() * 4;
+    words.push(enc_sopp(0x04, branch_simm(outer_latch_pc, outer_pc))); // s_cbranch_scc0 OUTER
+
+    let exit_pc = words.len() * 4;
+    words[skip_outer_br] = enc_sopp(0x05, branch_simm(skip_outer_br * 4, exit_pc));
+    words[skip_inner_br] = enc_sopp(0x05, branch_simm(skip_inner_br * 4, exit_pc));
+    words.push(enc_vop1(0x01, 4, 24)); // v4 = s24
+    words.extend_from_slice(&enc_mubuf(0x1C, 8, 4, 1, 4, false)); // buf[2] = v4
+    words.push(enc_sopp(0x01, 0));
+
+    let tree = structured_tree(&words);
+    assert!(tree.is_fully_structured(), "{tree:?}");
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert_eq!(out.wgsl.matches("loop {").count(), 2, "WGSL:\n{}", out.wgsl);
+    // Both loops must share a single per-invocation `_pg6_loop` budget counter initialized
+    // once to 0u before the outer loop (never reset inside the outer loop).
+    assert!(out.wgsl.contains("_pg6_loop0"), "WGSL:\n{}", out.wgsl);
+    assert!(!out.wgsl.contains("_pg6_loop1"), "WGSL:\n{}", out.wgsl);
+    assert_eq!(
+        out.wgsl.matches("_pg6_loop0_ = 0u;").count()
+            + out.wgsl.matches("_pg6_loop0 = 0u;").count(),
+        1,
+        "shared loop budget must be initialized exactly once:\n{}",
+        out.wgsl
+    );
+    assert_naga_wgsl_valid(&out.wgsl);
+
+    // Execute via Naga interpreter to confirm exact nested count on normal inputs.
+    let module = naga::front::wgsl::parse_str(&out.wgsl).unwrap();
+    let buf_name = module
+        .global_variables
+        .iter()
+        .find_map(|(_, g)| g.binding.as_ref().and_then(|_| g.name.as_deref()))
+        .expect("storage binding");
+    let mem = Memory::new(&module);
+    let mut init = vec![Val::U(0); 8];
+    init[0] = Val::U(5); // outer = 5
+    init[1] = Val::U(7); // inner = 7
+    mem.set(&module, buf_name, Val::C(init));
+    run_compute(&module, &mem, "cs_main", [1, 1, 1]);
+    assert_eq!(mem.get(&module, buf_name).comps()[2].u(), 35);
+}
+
+#[test]
+fn single_lane_exec_and_vcc_64bit_bitwise_ops_clear_scc_without_upper_bit_pollution() {
+    use crate::wave_emul::interp::{Memory, Val, run_compute};
+
+    // Exercises single-lane wave-mask 64-bit scalar ops that previously left upper bits [63:1]
+    // set (`0xFFFF_FFFE` / `0xFFFF_FFFF`), pinning `scc = true` and causing `s_cbranch_scc0`
+    // loop exits to spin to the 65,536-step cap:
+    //   1. `s_cselect_b64 s[14:15], -1, 0` (all-1s mask) + `s_andn2_b64 s[14:15], s[14:15], exec`
+    //      inside a `s_cbranch_scc1` loop -> must clear lane 0 and exit after 1 iteration!
+    //   2. `s_orn2_b64 s[16:17], s[16:17], exec` + `s_andn2_b64 exec, s[16:17], exec` -> must
+    //      set `exec = 0u` AND `scc = false`!
+    //   3. `s_not_b64 vcc, vcc` when `vcc == true` -> must set `vcc = false` AND `scc = false`!
+    //   4. `s_cmp_eq_u64 s[18:19], exec` where `s[18:19] == (-1, -1)` and `exec == 1u` -> `scc = true`!
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 10, 4));
+    words.push(enc_sop1(0x03, 11, 128));
+    words.extend_from_slice(&enc_smem(0x02, 20, 5, 0x7D, 0, false, false)); // UAV V# s[20:23] @ s4+0
+
+    // Enable `exec_local` via a harmless `s_and_saveexec_b64 s[24:25], -1` (lane 0 stays 1u).
+    words.push(enc_sop1(0x25, 24, 193)); // s_and_saveexec_b64 s[24:25], -1
+
+    // Part 1: Loop using `s_andn2_b64 s[14:15], s[14:15], exec` with initial (-1, -1) mask.
+    words.push(enc_sopc(0x06, 128, 128)); // scc = true
+    words.push(enc_sop2(0x0B, 14, 193, 128)); // s_cselect_b64 s[14:15], -1, 0
+    words.push(enc_sop1(0x03, 26, 128)); // s26 = 0 (iteration counter)
+    let loop_pc = words.len() * 4;
+    words.push(enc_sop2(0x00, 26, 26, 129)); // s26 += 1
+    words.push(enc_sop2(0x15, 14, 14, 126)); // s_andn2_b64 s[14:15], s[14:15], exec
+    let latch_pc = words.len() * 4;
+    words.push(enc_sopp(0x05, branch_simm(latch_pc, loop_pc))); // s_cbranch_scc1 LOOP
+
+    // Part 2: `s_orn2_b64` + `s_andn2_b64 exec, ..., exec` must set scc = false when exec -> 0.
+    words.push(enc_sop1(0x04, 16, 128)); // s[16:17] = 0
+    words.push(enc_sop2(0x17, 16, 16, 126)); // s_orn2_b64 s[16:17], s[16:17], exec (bit0 = 0, hi = 0)
+    words.push(enc_sop2(0x0B, 18, 193, 128)); // s[18:19] = (-1, -1) if scc else (0, 0)
+    // Now set s[16:17] = (-1, -1) via s_cmp_eq 0,0 + s_cselect_b64, then `s_andn2_b64 exec, s[16:17], exec`
+    words.push(enc_sopc(0x06, 128, 128)); // scc = true
+    words.push(enc_sop2(0x0B, 16, 193, 128)); // s[16:17] = (-1, -1)
+    words.push(enc_sop2(0x15, 126, 16, 126)); // s_andn2_b64 exec, s[16:17], exec -> exec=0, scc=false
+    words.push(enc_sop2(0x0A, 27, 129, 128)); // s27 = scc ? 1 : 0 (must be 0!)
+    // Restore exec = 1u from s[24:25]
+    words.push(enc_sop1(0x04, 126, 24)); // s_mov_b64 exec, s[24:25]
+
+    // Part 3: `s_not_b64 vcc, vcc` when vcc == true must clear scc to false.
+    words.push(enc_sop1(0x04, 106, 129)); // s_mov_b64 vcc, 1 (vcc = true)
+    words.push(enc_sop1(0x08, 106, 106)); // s_not_b64 vcc, vcc -> vcc=false, scc=false
+    words.push(enc_sop2(0x0A, 28, 129, 128)); // s28 = scc ? 1 : 0 (must be 0!)
+
+    // Part 4: `s_cmp_eq_u64 s[16:17], exec` with s[16:17] = (-1,-1) and exec = 1u -> scc = true.
+    words.push(enc_sopc(0x12, 16, 126)); // s_cmp_eq_u64 s[16:17], exec -> scc = true
+    words.push(enc_sop2(0x0A, 29, 129, 128)); // s29 = scc ? 1 : 0 (must be 1!)
+
+    // Store [s26, s27, s28, s29] into UAV buffer dwords 0..3.
+    words.push(enc_vop1(0x01, 1, 128)); // v1 = 0
+    words.push(enc_vop1(0x01, 4, 26));
+    words.push(enc_vop1(0x01, 5, 27));
+    words.push(enc_vop1(0x01, 6, 28));
+    words.push(enc_vop1(0x01, 7, 29));
+    words.extend_from_slice(&enc_mubuf(0x1E, 0, 4, 1, 5, false)); // buffer_store_dwordx4
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert_naga_wgsl_valid(&out.wgsl);
+
+    let module = naga::front::wgsl::parse_str(&out.wgsl).unwrap();
+    let buf_name = module
+        .global_variables
+        .iter()
+        .find_map(|(_, g)| g.binding.as_ref().and_then(|_| g.name.as_deref()))
+        .expect("storage binding");
+    let mem = Memory::new(&module);
+    mem.set(&module, buf_name, Val::C(vec![Val::U(0xDEAD); 8]));
+    run_compute(&module, &mem, "cs_main", [1, 1, 1]);
+    let got = mem.get(&module, buf_name);
+    let comps = got.comps();
+    assert_eq!(comps[0].u(), 1, "s_andn2_b64 loop must exit after 1 iter");
+    assert_eq!(comps[1].u(), 0, "s_andn2_b64 exec must clear scc to false");
+    assert_eq!(comps[2].u(), 0, "s_not_b64 vcc must clear scc to false");
+    assert_eq!(comps[3].u(), 1, "s_cmp_eq_u64 -1, exec must see lane 0 match");
+}

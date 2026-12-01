@@ -140,26 +140,41 @@ impl IrEmitter {
             };
             t
         };
-        let base_word_dyn = if has_dynamic_offset {
+        let (base_word_dyn, dyn_no_overflow) = if has_dynamic_offset {
             let s_off = if soffset == 124 {
                 self.load_m0()
             } else {
                 self.load_sgpr_u32(soffset)
             };
-            let imm_off = self.lit_u32(byte_offset as u32);
-            let byte_sum = self.emit_expr(Expression::Binary {
-                op: BinaryOperator::Add,
-                left: s_off,
-                right: imm_off,
-            });
+            let (byte_sum, no_overflow) = if byte_offset == 0 {
+                (s_off, None)
+            } else {
+                let imm_off = self.lit_u32(byte_offset as u32);
+                let sum = self.emit_expr(Expression::Binary {
+                    op: BinaryOperator::Add,
+                    left: s_off,
+                    right: imm_off,
+                });
+                // Guard unsigned 32-bit byte-offset wraparound for positive immediate offsets
+                // (e.g. sentinel `s_off = 0xFFFF_FFFCu` + `60u` wrapping to `56u` instead of OOB 0u).
+                let guard = if byte_offset > 0 {
+                    Some(self.emit_bin(BinaryOperator::GreaterEqual, sum, s_off))
+                } else {
+                    None
+                };
+                (sum, guard)
+            };
             let two = self.lit_u32(2);
-            Some(self.emit_expr(Expression::Binary {
-                op: BinaryOperator::ShiftRight,
-                left: byte_sum,
-                right: two,
-            }))
+            (
+                Some(self.emit_expr(Expression::Binary {
+                    op: BinaryOperator::ShiftRight,
+                    left: byte_sum,
+                    right: two,
+                })),
+                no_overflow,
+            )
         } else {
-            None
+            (None, None)
         };
 
         let static_base_word = if byte_offset > 0 {
@@ -174,7 +189,6 @@ impl IrEmitter {
                 vec4_count: cb_vec4_count,
             } => {
                 let total_dwords = cb_vec4_count.max(1).saturating_mul(4);
-                let is_buffer_load = matches!(op, 0x08..=0x0C);
                 let cb_ptr = self.raw_expr(Expression::GlobalVariable(cb_global));
                 let data_ptr = self.emit_expr(Expression::AccessIndex {
                     base: cb_ptr,
@@ -206,47 +220,33 @@ impl IrEmitter {
                             let k_lit = self.lit_u32(u32::from(k));
                             self.emit_bin(BinaryOperator::Add, base_w, k_lit)
                         };
-                        if is_buffer_load {
-                            // Exact RDNA2 V# OOB-zero semantics when a dynamic `s_buffer_load*`
-                            // remains on a fixed-size uniform fallback (e.g. stage at the
-                            // 16-storage-buffer ceiling): never wrap modulo `total_dwords`, which
-                            // aliases out-of-range offsets back to dword 0 and corrupts loop bounds.
-                            let in_bounds = self.emit_bin(BinaryOperator::Less, raw_word, total_lit);
-                            let safe_word = self.emit_expr(Expression::Math {
-                                fun: MathFunction::Min,
-                                arg: raw_word,
-                                arg1: Some(max_word_lit),
-                                arg2: None,
-                                arg3: None,
-                            });
-                            let vec_idx = self.emit_bin(BinaryOperator::ShiftRight, safe_word, two);
-                            let comp_idx = self.emit_bin(BinaryOperator::And, safe_word, three);
-                            let vec_ptr = self.emit_expr(Expression::Access {
-                                base: data_ptr,
-                                index: vec_idx,
-                            });
-                            let vec_val = self.emit_expr(Expression::Load { pointer: vec_ptr });
-                            let loaded = self.emit_expr(Expression::Access {
-                                base: vec_val,
-                                index: comp_idx,
-                            });
-                            self.emit_select(in_bounds, loaded, zero)
-                        } else {
-                            let bounded_word =
-                                self.emit_bin(BinaryOperator::Modulo, raw_word, total_lit);
-                            let vec_idx =
-                                self.emit_bin(BinaryOperator::ShiftRight, bounded_word, two);
-                            let comp_idx = self.emit_bin(BinaryOperator::And, bounded_word, three);
-                            let vec_ptr = self.emit_expr(Expression::Access {
-                                base: data_ptr,
-                                index: vec_idx,
-                            });
-                            let vec_val = self.emit_expr(Expression::Load { pointer: vec_ptr });
-                            self.emit_expr(Expression::Access {
-                                base: vec_val,
-                                index: comp_idx,
-                            })
+                        // Exact OOB-zero bounds check for every dynamic-offset uniform SMEM load
+                        // (`s_buffer_load*` and `s_load*`): never wrap modulo `total_dwords`
+                        // (`% 64u` / `& 63u` on a 256 B view), which aliases out-of-range offsets
+                        // back to dword 0 and corrupts loop bounds / record loads (#663).
+                        let mut in_bounds = self.emit_bin(BinaryOperator::Less, raw_word, total_lit);
+                        if let Some(no_ovf) = dyn_no_overflow {
+                            in_bounds = self.emit_bin(BinaryOperator::LogicalAnd, in_bounds, no_ovf);
                         }
+                        let safe_word = self.emit_expr(Expression::Math {
+                            fun: MathFunction::Min,
+                            arg: raw_word,
+                            arg1: Some(max_word_lit),
+                            arg2: None,
+                            arg3: None,
+                        });
+                        let vec_idx = self.emit_bin(BinaryOperator::ShiftRight, safe_word, two);
+                        let comp_idx = self.emit_bin(BinaryOperator::And, safe_word, three);
+                        let vec_ptr = self.emit_expr(Expression::Access {
+                            base: data_ptr,
+                            index: vec_idx,
+                        });
+                        let vec_val = self.emit_expr(Expression::Load { pointer: vec_ptr });
+                        let loaded = self.emit_expr(Expression::Access {
+                            base: vec_val,
+                            index: comp_idx,
+                        });
+                        self.emit_select(in_bounds, loaded, zero)
                     } else {
                         let word_idx =
                             (static_base_word.saturating_add(u32::from(k))) % total_dwords;
@@ -309,7 +309,10 @@ impl IrEmitter {
                     } else {
                         self.lit_u32(static_base_word.saturating_add(u32::from(k)))
                     };
-                    let in_bounds = self.emit_bin(BinaryOperator::Less, word_idx, buf_len);
+                    let mut in_bounds = self.emit_bin(BinaryOperator::Less, word_idx, buf_len);
+                    if let Some(no_ovf) = dyn_no_overflow {
+                        in_bounds = self.emit_bin(BinaryOperator::LogicalAnd, in_bounds, no_ovf);
+                    }
                     let safe_idx = self.emit_expr(Expression::Math {
                         fun: MathFunction::Min,
                         arg: word_idx,

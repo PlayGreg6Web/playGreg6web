@@ -317,6 +317,7 @@ struct ComputeInterp<'a> {
     workgroup_id: [u32; 3],
     global_id: [u32; 3],
     steps: usize,
+    max_steps: usize,
 }
 
 impl<'a> ComputeInterp<'a> {
@@ -326,13 +327,29 @@ impl<'a> ComputeInterp<'a> {
         workgroup_id: [u32; 3],
         local_id: [u32; 3],
     ) -> (BTreeMap<(u32, u32), Vec<u32>>, usize) {
+        Self::run_single_invocation_with_step_limit(
+            module,
+            buffers,
+            workgroup_id,
+            local_id,
+            50_000,
+        )
+    }
+
+    fn run_single_invocation_with_step_limit(
+        module: &'a Module,
+        buffers: BTreeMap<(u32, u32), Vec<u32>>,
+        workgroup_id: [u32; 3],
+        local_id: [u32; 3],
+        max_steps: usize,
+    ) -> (BTreeMap<(u32, u32), Vec<u32>>, usize) {
         let ep = &module.entry_points[0];
         let func = &ep.function;
         let wg = ep.workgroup_size;
         let global_id = [
-            workgroup_id[0] * wg[0].max(1) + local_id[0],
-            workgroup_id[1] * wg[1].max(1) + local_id[1],
-            workgroup_id[2] * wg[2].max(1) + local_id[2],
+            workgroup_id[0].wrapping_mul(wg[0].max(1)).wrapping_add(local_id[0]),
+            workgroup_id[1].wrapping_mul(wg[1].max(1)).wrapping_add(local_id[1]),
+            workgroup_id[2].wrapping_mul(wg[2].max(1)).wrapping_add(local_id[2]),
         ];
         let mut locals = BTreeMap::new();
         for (h, lv) in func.local_variables.iter() {
@@ -359,6 +376,7 @@ impl<'a> ComputeInterp<'a> {
             workgroup_id,
             global_id,
             steps: 0,
+            max_steps,
         };
         let _ = interp.exec_block(&func.body);
         (interp.buffers, interp.steps)
@@ -368,8 +386,9 @@ impl<'a> ComputeInterp<'a> {
         for stmt in block.iter() {
             self.steps += 1;
             assert!(
-                self.steps < 50_000,
-                "WGSL interpreter exceeded step budget (infinite loop / GPU hang)"
+                self.steps < self.max_steps,
+                "WGSL interpreter exceeded step budget {} (infinite loop / GPU hang)",
+                self.max_steps
             );
             match stmt {
                 Statement::Emit(range) => {
@@ -1406,4 +1425,247 @@ fn s89_bounded_cbv_heap_uav_buf_add_ptr_and_switch_executes_bit_exact() {
             }
         }
     }
+}
+
+#[test]
+fn s89_nested_dynamic_cbv_loops_share_budget_and_guard_32bit_offset_overflow() {
+    // End-to-end synthetic reproduction of the `0x1d5ef96dc60f41ea` two-level dynamic-CBV
+    // nested `!=` loop pattern:
+    //   1. `cb_buf0` @ Table(s5, +0): workgroup-indexed dynamic `s_buffer_load_dword` -> byte offset `s8`.
+    //   2. `cb_buf1` @ Table(s4, +0x20): dynamic `s_buffer_load_dwordx2` at `s8 + 60` -> `(outer, inner)`.
+    //      (Tests both normal offsets > 256 B AND sentinel `s8 = 0xFFFF_FFFC` + `60` 32-bit wrap!)
+    //   3. Depth-2 nested `!=` counted loops (`outer` x `inner`) incrementing `s28` and writing
+    //      the total inner-body count to `uav_buf0` @ Table(s4, +0x40)[0].
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 10, 5)); // s[10:11] = Table ptr s5
+    words.push(enc_sop1(0x03, 11, 128));
+    words.push(enc_sop1(0x03, 12, 4)); // s[12:13] = Table ptr s4
+    words.push(enc_sop1(0x03, 13, 128));
+    // Load V# descriptors: s[16:19] = Table(s5, +0), s[20:23] = Table(s4, +0x20), s[24:27] = Table(s4, +0x40)
+    words.extend_from_slice(&enc_smem(0x02, 16, 5, 0x7D, 0, false, false));
+    words.extend_from_slice(&enc_smem(0x02, 20, 6, 0x7D, 0x20, false, false));
+    words.extend_from_slice(&enc_smem(0x02, 24, 6, 0x7D, 0x40, false, false));
+    // s8 = workgroup_id.x << 2 -> load byte offset from s[16:19]
+    words.push(enc_sop2(0x1E, 8, 0, 128 + 2));
+    words.extend_from_slice(&enc_smem(0x08, 8, 8, 8, 0, false, false)); // s8 = cb_buf0[wg_x]
+    // Load (outer=s30, inner=s31) from s[20:23] at dynamic `s8 + 60`
+    words.extend_from_slice(&enc_smem(0x09, 30, 10, 8, 60, false, false));
+    // s28 = 0 (total inner-loop iterations), s32 = 0 (outer counter)
+    words.push(enc_sop1(0x03, 28, 128));
+    words.push(enc_sop1(0x03, 32, 128));
+    // Guard outer != 0 and inner != 0
+    words.push(enc_sopc(0x06, 30, 128));
+    let skip_outer = words.len();
+    words.push(0); // s_cbranch_scc1 EXIT
+    words.push(enc_sopc(0x06, 31, 128));
+    let skip_inner = words.len();
+    words.push(0); // s_cbranch_scc1 EXIT
+
+    let outer_pc = words.len() * 4;
+    words.push(enc_sop1(0x03, 33, 128)); // s33 = 0 (inner counter)
+    let inner_pc = words.len() * 4;
+    words.push(enc_sop2(0x00, 28, 28, 129)); // s28 += 1
+    words.push(enc_sop2(0x00, 33, 33, 129)); // s33 += 1
+    words.push(enc_sopc(0x00, 33, 31)); // s_cmp_eq_i32 s33, s31
+    let inner_latch = words.len() * 4;
+    words.push(enc_sopp(0x04, branch_simm(inner_latch, inner_pc))); // s_cbranch_scc0 INNER
+    words.push(enc_sop2(0x00, 32, 32, 129)); // s32 += 1
+    words.push(enc_sopc(0x00, 32, 30)); // s_cmp_eq_i32 s32, s30
+    let outer_latch = words.len() * 4;
+    words.push(enc_sopp(0x04, branch_simm(outer_latch, outer_pc))); // s_cbranch_scc0 OUTER
+
+    let exit_pc = words.len() * 4;
+    words[skip_outer] = enc_sopp(0x05, branch_simm(skip_outer * 4, exit_pc));
+    words[skip_inner] = enc_sopp(0x05, branch_simm(skip_inner * 4, exit_pc));
+    words.push(enc_vop1(0x01, 4, 28)); // v4 = s28
+    words.push(enc_vop1(0x01, 3, 128)); // v3 = 0
+    words.extend_from_slice(&enc_mubuf(0x1C, 0, true, false, false, 3, 4, 6, 128)); // uav[0] = v4
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_stage_with_tgid(&words, Rdna2StageOverride::Compute, Some(0));
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert_unique_binding_names_and_slots(&out);
+    assert!(
+        !out.wgsl.contains("% 64u") && !out.wgsl.contains("& 63u"),
+        "must not emit 256 B modulo wrap:\n{}",
+        out.wgsl
+    );
+    assert_eq!(out.wgsl.matches("loop {").count(), 2, "WGSL:\n{}", out.wgsl);
+    assert!(!out.wgsl.contains("_pg6_loop1"), "nested loops must share one budget:\n{}", out.wgsl);
+
+    let module = parse_and_validate_wgsl(&out);
+    let idx_cb = out
+        .bindings
+        .iter()
+        .find(|b| {
+            b.source
+                == Some(WgslBindingSource::Table {
+                    user_sgpr: 5,
+                    table_byte_offset: 0,
+                })
+        })
+        .expect("cb_buf0");
+    let rec_cb = out
+        .bindings
+        .iter()
+        .find(|b| {
+            b.source
+                == Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x20,
+                })
+        })
+        .expect("cb_buf1");
+    let uav = out
+        .bindings
+        .iter()
+        .find(|b| b.kind == "storage")
+        .expect("output UAV");
+
+    // Case 1: Normal bounds loaded from workgroup_id.x = 80 (byte offset 320 > 256 B!)
+    let mut idx_data = vec![0u32; 96];
+    idx_data[80] = 320; // byte offset 320 -> +60 = 380 -> dword 95
+    let mut rec_data = vec![0u32; 128];
+    rec_data[14] = 9999; // trap value at wrapped dword 14 (56 >> 2)
+    rec_data[15] = 9999;
+    rec_data[95] = 5; // outer = 5
+    rec_data[96] = 6; // inner = 6
+    let mut bufs = BTreeMap::new();
+    bufs.insert((idx_cb.group, idx_cb.binding), idx_data.clone());
+    bufs.insert((rec_cb.group, rec_cb.binding), rec_data.clone());
+    bufs.insert((uav.group, uav.binding), vec![0xDEAD; 4]);
+    let (after, _) = ComputeInterp::run_single_invocation(&module, bufs, [80, 0, 0], [0, 0, 0]);
+    assert_eq!(
+        after[&(uav.group, uav.binding)][0], 30,
+        "valid nested loop bounds past 256 B must run bit-exact 5 * 6 = 30"
+    );
+
+    // Case 2: Sentinel `s8 = 0xFFFF_FFFC` (`-4`) + imm `60` wraps 32-bit unsigned to `56` (dword 14).
+    // Must be caught as OOB (returning 0u -> 0 iterations), NOT reading trap values at dword 14!
+    idx_data[81] = 0xFFFF_FFFC;
+    let mut bufs2 = BTreeMap::new();
+    bufs2.insert((idx_cb.group, idx_cb.binding), idx_data.clone());
+    bufs2.insert((rec_cb.group, rec_cb.binding), rec_data.clone());
+    bufs2.insert((uav.group, uav.binding), vec![0xDEAD; 4]);
+    let (after2, _) = ComputeInterp::run_single_invocation(&module, bufs2, [81, 0, 0], [0, 0, 0]);
+    assert_eq!(
+        after2[&(uav.group, uav.binding)][0], 0,
+        "32-bit unsigned offset overflow must return 0u OOB instead of wrapping to dword 14"
+    );
+
+    // Case 3: Corrupted / huge nested bounds (outer = 2000, inner = 2000 => 4,000,000 iterations
+    // without a shared budget, or 4.29B for 65536 x 65536). With the shared 65,536-step budget,
+    // total outer + inner iterations MUST halt strictly within 65,536!
+    idx_data[82] = 320;
+    rec_data[95] = 2000;
+    rec_data[96] = 2000;
+    let mut bufs3 = BTreeMap::new();
+    bufs3.insert((idx_cb.group, idx_cb.binding), idx_data);
+    bufs3.insert((rec_cb.group, rec_cb.binding), rec_data);
+    bufs3.insert((uav.group, uav.binding), vec![0xDEAD; 4]);
+    let (after3, _) = ComputeInterp::run_single_invocation_with_step_limit(
+        &module,
+        bufs3,
+        [82, 0, 0],
+        [0, 0, 0],
+        2_000_000,
+    );
+    let inner_count = after3[&(uav.group, uav.binding)][0];
+    assert!(
+        inner_count > 0 && inner_count < 65_536,
+        "shared nested-loop budget must cap 2000x2000 strictly below 65,536 inner iterations (got {inner_count})"
+    );
+}
+
+#[test]
+fn s89_dynamic_s_load_uniform_cbv_returns_zero_oob_without_256b_modulo_wrap() {
+    // Reproduces the `0x07e8dcfdd420edb4` `cb3_` pattern: dynamic-offset `s_load_dwordx4` from a
+    // 64-bit RootDescriptor `var<uniform>` CBV (`user_sgpr: 7`, 256 B = 64 dwords).
+    // Previously `translate_smem` emitted `raw_word % 64u` (`& 63u`), aliasing OOB offsets >= 256 B
+    // onto dword 0..63 instead of returning `0u`.
+    let mut words = Vec::new();
+    // s[10:11] = Table(s4, +0x40) for output UAV V# in s[20:23]
+    words.push(enc_sop1(0x03, 10, 4));
+    words.push(enc_sop1(0x03, 11, 128));
+    words.extend_from_slice(&enc_smem(0x02, 20, 5, 0x7D, 0x40, false, false));
+    // s[14:15] = RootDescriptor CBV pointer from user_sgpr s7 (low=s7, high=0)
+    words.push(enc_sop1(0x03, 14, 7));
+    words.push(enc_sop1(0x03, 15, 128));
+    // Dynamic byte offset s8 = workgroup_id.x << 2
+    words.push(enc_sop2(0x1E, 8, 0, 128 + 2));
+    // Dynamic `s_load_dwordx4` (op 0x02) from RootDescriptor s[14:15] at dynamic `s8 + 16`
+    words.extend_from_slice(&enc_smem(0x02, 24, 7, 8, 16, false, false));
+    // Store loaded s[24:27] to output UAV dwords 0..3
+    words.push(enc_vop1(0x01, 4, 24));
+    words.push(enc_vop1(0x01, 5, 25));
+    words.push(enc_vop1(0x01, 6, 26));
+    words.push(enc_vop1(0x01, 7, 27));
+    words.push(enc_vop1(0x01, 3, 128));
+    words.extend_from_slice(&enc_mubuf(0x1E, 0, true, false, false, 3, 4, 5, 128)); // store_dwordx4
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_stage_with_tgid(&words, Rdna2StageOverride::Compute, Some(0));
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert_unique_binding_names_and_slots(&out);
+    assert!(
+        !out.wgsl.contains("% 64u") && !out.wgsl.contains("& 63u"),
+        "dynamic s_load_dword* on uniform CBV must NEVER wrap modulo 64 dwords:\n{}",
+        out.wgsl
+    );
+
+    let module = parse_and_validate_wgsl(&out);
+    let cb = out
+        .bindings
+        .iter()
+        .find(|b| b.kind == "uniform")
+        .expect("uniform RootDescriptor CBV");
+    let uav = out
+        .bindings
+        .iter()
+        .find(|b| b.kind == "storage")
+        .expect("output UAV");
+
+    let mut cb_data = vec![0u32; 64];
+    for (i, slot) in cb_data.iter_mut().enumerate() {
+        *slot = 0xA000_0000 + (i as u32);
+    }
+
+    // In-bounds: wg_x = 4 -> s8 = 16 -> +16 = byte 32 -> dwords 8..11
+    let mut bufs_in = BTreeMap::new();
+    bufs_in.insert((cb.group, cb.binding), cb_data.clone());
+    bufs_in.insert((uav.group, uav.binding), vec![0xDEAD; 4]);
+    let (after_in, _) = ComputeInterp::run_single_invocation(&module, bufs_in, [4, 0, 0], [0, 0, 0]);
+    assert_eq!(
+        after_in[&(uav.group, uav.binding)],
+        vec![0xA000_0008, 0xA000_0009, 0xA000_000A, 0xA000_000B],
+        "in-bounds dynamic s_load_dwordx4 must return exact dwords"
+    );
+
+    // Out-of-bounds: wg_x = 60 -> s8 = 240 -> +16 = byte 256 -> dword 64..67 (previously wrapped to 0..3!)
+    let mut bufs_oob = BTreeMap::new();
+    bufs_oob.insert((cb.group, cb.binding), cb_data.clone());
+    bufs_oob.insert((uav.group, uav.binding), vec![0xDEAD; 4]);
+    let (after_oob, _) =
+        ComputeInterp::run_single_invocation(&module, bufs_oob, [60, 0, 0], [0, 0, 0]);
+    assert_eq!(
+        after_oob[&(uav.group, uav.binding)],
+        vec![0, 0, 0, 0],
+        "OOB dynamic s_load_dwordx4 must return 0u instead of wrapping modulo 64 dwords"
+    );
+
+    // 32-bit unsigned overflow: wg_x = 0x3FFF_FFFF -> s8 = 0xFFFF_FFFC -> +16 wraps to byte 12 (dword 3)
+    let mut bufs_ovf = BTreeMap::new();
+    bufs_ovf.insert((cb.group, cb.binding), cb_data);
+    bufs_ovf.insert((uav.group, uav.binding), vec![0xDEAD; 4]);
+    let (after_ovf, _) = ComputeInterp::run_single_invocation(
+        &module,
+        bufs_ovf,
+        [0x3FFF_FFFF, 0, 0],
+        [0, 0, 0],
+    );
+    assert_eq!(
+        after_ovf[&(uav.group, uav.binding)],
+        vec![0, 0, 0, 0],
+        "32-bit byte-offset overflow must return 0u OOB"
+    );
 }

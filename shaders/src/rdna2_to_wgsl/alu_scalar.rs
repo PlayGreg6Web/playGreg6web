@@ -166,7 +166,19 @@ impl IrEmitter {
             0x12 | 0x13 => {
                 let (a_lo, a_hi) = self.read_ssrc_pair(ssrc0, literal);
                 let (b_lo, b_hi) = self.read_ssrc_pair(ssrc1, literal);
-                let cmp = if op == 0x12 {
+                let single_lane_exec =
+                    self.exec_local.is_some() && (ssrc0 == 126 || ssrc1 == 126);
+                let cmp = if single_lane_exec {
+                    let one = self.lit_u32(1);
+                    let a_bit = self.emit_bin(BinaryOperator::And, a_lo, one);
+                    let b_bit = self.emit_bin(BinaryOperator::And, b_lo, one);
+                    let cmp_op = if op == 0x12 {
+                        BinaryOperator::Equal
+                    } else {
+                        BinaryOperator::NotEqual
+                    };
+                    self.emit_bin(cmp_op, a_bit, b_bit)
+                } else if op == 0x12 {
                     let eq_lo = self.emit_bin(BinaryOperator::Equal, a_lo, b_lo);
                     let eq_hi = self.emit_bin(BinaryOperator::Equal, a_hi, b_hi);
                     self.emit_bin(BinaryOperator::LogicalAnd, eq_lo, eq_hi)
@@ -299,13 +311,27 @@ impl IrEmitter {
                 self.update_scc_nonzero(res);
                 true
             }
-            // s_not_b64: 64-bit bitwise NOT on SGPR pair; SCC = ((lo | hi) != 0)
+            // s_not_b64: 64-bit bitwise NOT on SGPR pair; SCC = ((lo | hi) != 0).
+            // For single-lane `exec` / non-subgroup `vcc` lane masks, mask to bit 0 with `hi = 0u`
+            // so upper lane bits `[63:1]` never pin `scc = true` when lane 0 becomes 0.
             0x08 => {
                 let (lo, hi) = self.read_ssrc_pair(ssrc0, literal);
-                let nlo = self.emit_bit_not(lo);
-                let nhi = self.emit_bit_not(hi);
-                self.store_sdst_pair(sdst, nlo, nhi);
-                self.update_scc_nonzero_pair(nlo, nhi);
+                let single_lane_mask =
+                    (self.exec_local.is_some() && (sdst == 126 || ssrc0 == 126))
+                        || (sdst == 106 && !self.subgroups_active());
+                if single_lane_mask {
+                    let nlo_raw = self.emit_bit_not(lo);
+                    let one = self.lit_u32(1);
+                    let nlo = self.emit_bin(BinaryOperator::And, nlo_raw, one);
+                    let zero = self.lit_u32(0);
+                    self.store_sdst_pair(sdst, nlo, zero);
+                    self.update_scc_nonzero(nlo);
+                } else {
+                    let nlo = self.emit_bit_not(lo);
+                    let nhi = self.emit_bit_not(hi);
+                    self.store_sdst_pair(sdst, nlo, nhi);
+                    self.update_scc_nonzero_pair(nlo, nhi);
+                }
                 true
             }
             // s_brev_b32
@@ -991,14 +1017,31 @@ impl IrEmitter {
                 self.store_sdst_pair(sdst, lo, hi);
                 true
             }
-            // s_{and,or,xor,andn2,orn2,nand,nor,xnor}_b64 on SGPR pairs; scc = ((lo | hi) != 0u)
+            // s_{and,or,xor,andn2,orn2,nand,nor,xnor}_b64 on SGPR pairs; scc = ((lo | hi) != 0u).
+            // In single-lane `exec_mask` mode (`exec` is 1-bit `0u`/`1u` with zero high dword),
+            // any 64-bit bitwise op touching `exec` (or writing single-lane `vcc` without
+            // subgroups) operates on lane 0: masking `lo` to bit 0 with `hi = 0u` prevents
+            // inverted upper bits `[63:1]` from keeping `scc` permanently true on `s_andn2_b64` /
+            // `s_orn2_b64` / `s_nand_b64` / `s_nor_b64` loop-exit checks (#663).
             0x0F | 0x11 | 0x13 | 0x15 | 0x17 | 0x19 | 0x1B | 0x1D => {
                 let (l_lo, l_hi) = self.read_ssrc_pair(ssrc0, literal);
                 let (r_lo, r_hi) = self.read_ssrc_pair(ssrc1, literal);
-                let lo = self.emit_sop2_bitwise_half(op, l_lo, r_lo);
-                let hi = self.emit_sop2_bitwise_half(op, l_hi, r_hi);
-                self.store_sdst_pair(sdst, lo, hi);
-                self.update_scc_nonzero_pair(lo, hi);
+                let single_lane_mask = (self.exec_local.is_some()
+                    && (sdst == 126 || ssrc0 == 126 || ssrc1 == 126))
+                    || (sdst == 106 && !self.subgroups_active());
+                if single_lane_mask {
+                    let raw_lo = self.emit_sop2_bitwise_half(op, l_lo, r_lo);
+                    let one = self.lit_u32(1);
+                    let lo = self.emit_bin(BinaryOperator::And, raw_lo, one);
+                    let zero = self.lit_u32(0);
+                    self.store_sdst_pair(sdst, lo, zero);
+                    self.update_scc_nonzero(lo);
+                } else {
+                    let lo = self.emit_sop2_bitwise_half(op, l_lo, r_lo);
+                    let hi = self.emit_sop2_bitwise_half(op, l_hi, r_hi);
+                    self.store_sdst_pair(sdst, lo, hi);
+                    self.update_scc_nonzero_pair(lo, hi);
+                }
                 true
             }
             // s_lshl_b64 / s_lshr_b64 / s_ashr_i64: 64-bit pair shift by (src1 & 63); scc = result != 0
