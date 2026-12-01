@@ -3605,22 +3605,22 @@ ReplayPipeline replay_render_sample() {
 // In-flight join of the title's pipeline creations with the replay's (pipeline_join_model.h).
 void test_compile_cap_model() {
     constexpr uint64_t G = uint64_t{1} << 30;
-    // The RAM policy: <= 16 GiB -> 2, <= 32 GiB -> 4, more (or unknown) -> not bounded.
+    // The RAM policy: <= 16 GiB -> 2, <= 32 GiB -> 4, more -> 6, unknown -> 4.
     CHECK(compile_cap_for_ram(8 * G) == 2);
     CHECK(compile_cap_for_ram(16 * G) == 2);
     CHECK(compile_cap_for_ram(16 * G + 1) == 4);
     CHECK(compile_cap_for_ram(32 * G) == 4);
-    CHECK(compile_cap_for_ram(32 * G + 1) == 0);
-    CHECK(compile_cap_for_ram(64 * G) == 0);
-    CHECK(compile_cap_for_ram(0) == 0);
+    CHECK(compile_cap_for_ram(32 * G + 1) == 6);
+    CHECK(compile_cap_for_ram(64 * G) == 6);
+    CHECK(compile_cap_for_ram(0) == 4);
 
     // Flag > env > RAM; an env that does not parse is ignored; 0 = not bounded.
     CompileCap c = resolve_compile_cap(-1, nullptr, 16 * G);
     CHECK(c.cap == 2 && c.source == CompileCapSource::Ram);
     c = resolve_compile_cap(-1, "", 64 * G);
-    CHECK(c.cap == 0 && c.source == CompileCapSource::Ram);
+    CHECK(c.cap == 6 && c.source == CompileCapSource::Ram);
     c = resolve_compile_cap(-1, nullptr, 0);
-    CHECK(c.cap == 0 && c.source == CompileCapSource::Unknown);
+    CHECK(c.cap == 4 && c.source == CompileCapSource::Unknown);
     c = resolve_compile_cap(-1, "6", 16 * G);
     CHECK(c.cap == 6 && c.source == CompileCapSource::Env);
     c = resolve_compile_cap(-1, "0", 16 * G);

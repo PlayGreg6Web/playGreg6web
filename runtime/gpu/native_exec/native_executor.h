@@ -115,7 +115,7 @@ struct ExecutorOptions {
     bool pipeline_replay_only = false;
     // Most pipeline compiles in flight at once (compile_cap_model.h): bounds the replay / prewarm builders and the
     // title's async creations (the surplus waits, a draw that needs one builds it at once). -1 = from the machine's
-    // physical RAM (<= 16 GiB: 2, <= 32 GiB: 4, more: not bounded), 0 = not bounded. Overridable: --compile-concurrency,
+    // physical RAM (<= 16 GiB: 2, <= 32 GiB: 4, more: 6), 0 = not bounded. Overridable: --compile-concurrency,
     // env PG6_COMPILE_CONCURRENCY (the option wins). The chosen cap is in stats_json "compile_cap".
     int32_t compile_concurrency = -1;
     // Per-frame wait budget for a still-compiling async pipeline (pipe_budget_model.h): past it the draw

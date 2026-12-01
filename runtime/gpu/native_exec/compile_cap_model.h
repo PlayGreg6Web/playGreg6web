@@ -28,13 +28,14 @@ inline const char* compile_cap_source_name(CompileCapSource s) noexcept {
     return "?";
 }
 
-// Default cap for `total_ram_bytes` of physical memory: <= 16 GiB -> 2, <= 32 GiB -> 4, more = 0 (not bounded:
-// the replay keeps its own thread count, the title's creations are not held back). 0 bytes (unknown) = 0.
+// Default cap for `total_ram_bytes` of physical memory: <= 16 GiB -> 2, <= 32 GiB -> 4, more -> 6 (the pipeline
+// prewarm's builder count). Unknown RAM (0) -> 4. Small on purpose: every compile is a Dawn worker thread, and the
+// boot's thread budget and host private ceiling are fixed. `--compile-concurrency 0` lifts the cap.
 inline uint32_t compile_cap_for_ram(uint64_t total_ram_bytes) noexcept {
-    if (total_ram_bytes == 0) return 0;
+    if (total_ram_bytes == 0) return 4;
     if (total_ram_bytes <= 16 * kCompileCapGiB) return 2;
     if (total_ram_bytes <= 32 * kCompileCapGiB) return 4;
-    return 0;
+    return 6;
 }
 
 // "N" -> N (0 = not bounded, clamped to kCompileCapMax). False (out untouched) on anything else.

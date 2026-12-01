@@ -33,7 +33,7 @@
 //               title's Dawn blob cache (default %LOCALAPPDATA%/playgta6/dawn-cache, title "title"), then exit. Fills the
 //               blob cache for a new pack without running the game; prints the replay counters. The builders are
 //               capped by --compile-concurrency N (0 = not bounded; default from the machine's RAM: <= 16 GiB 2, <= 32 GiB 4,
-//               else not bounded; env PG6_COMPILE_CONCURRENCY), so --replay-threads 12 runs 12 only when that allows it.
+//               else 6; env PG6_COMPILE_CONCURRENCY), so --replay-threads 12 runs 12 only when that allows it.
 //
 // Exit codes: 0 ok, 1 error, 77 no WebGPU adapter.
 #include <cstdio>
