@@ -252,6 +252,10 @@ at the title's pool assert (the loading window grows with `Sleep(1)` overshoot);
   run is not valid for timing.
 - **`tools/boot_ab.py`**: control and candidate back to back under one lock, per-side means and deltas; `HOST BUSY` (exit 1) on guest
   sleep overshoot p90 above 2 ms, another heavy process, the lock off, or overlapping spans. This is the tool for every perf claim.
+  It also prints a robust verdict (`tools/boot_ab_stats.py`, no extra boots): per-frame median / p90 / mean over the shared
+  steady-state window with a block-bootstrap 95% CI of candidate - control, and **INCONCLUSIVE** when the median CI crosses 0, one
+  frame range or one GPU pass (`gpu_time.top`) carries over half of the difference (the top one is named), or the run-to-run spread
+  of a side's repeats is as large as the difference. n=1 per side cannot show run-to-run noise: repeat before trusting a small win.
 - **Why a long loading window is host load, not a defect.** The title's streaming-drain wait is `while (counters != 0) {
   Sleep(1); ... }`, so its wall time scales with how long `Sleep(1)` really takes. In long-window runs most sleeps land in the
   8-16 ms bucket (4,721 of 6,016), about 10x slower than 1 ms: 2.5 s on a quiet host becomes 20-50 s. The overshoot is bimodal per

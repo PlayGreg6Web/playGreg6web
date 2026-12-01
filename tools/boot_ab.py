@@ -31,8 +31,15 @@ during the boot: per-process CPU time sampled over the run, tools/host_load.py),
 its time span overlaps another run's. Idle build processes (MSBuild.exe node reuse, ...) seen around a run are listed
 as info only, next to the top CPU consumers of the run. Flagged timings are not evidence: rerun on a quiet machine.
 
+After the table: the robust verdict (tools/boot_ab_stats.py): per-frame median / p90 / mean over the shared steady-state
+window (aligned by game phase, --warmup-frames skipped) with a block-bootstrap 95% CI of the candidate - control
+difference, the frame range and GPU pass that carry most of it, and INCONCLUSIVE when the CI of the median difference
+crosses 0, one range or pass dominates (--dominance-share), or the run-to-run spread is as large as the difference. The
+HOST BUSY flag of each side is listed there too, with a warning when a side was busy.
+
 --control-run / --candidate-run (repeatable) compare finished runs instead of booting.
-Exit code: 0 ok, 1 some run flagged HOST BUSY, 2 usage or build error, 3 a run wrote no report.
+Exit code: 0 ok (also INCONCLUSIVE: it is printed, not an error), 1 some run flagged HOST BUSY, 2 usage or build error,
+3 a run wrote no report.
 """
 
 from __future__ import annotations
@@ -52,6 +59,7 @@ from typing import Any, Callable, Mapping, Sequence
 TOOLS = Path(__file__).resolve().parent
 REPO = TOOLS.parent
 sys.path.insert(0, str(TOOLS))
+import boot_ab_stats as stats  # noqa: E402
 import boot_compare as bc  # noqa: E402
 import boot_lock  # noqa: E402
 import host_load as hl  # noqa: E402
@@ -349,19 +357,40 @@ def render(a: dict[str, Any], lo: int, hi: int, first_s: float | None, per_run: 
         flag = ("HOST BUSY: " + "; ".join(x["busy"]) if x["busy"] else "ok") + (f" [info: {x['info']}]" if x["info"] else "")
         L.append(f"  {res.name}: mean {_f(m['mean ms/frame'], 1)} ms/frame, p90 {_f(m['p90 ms/frame'], 1)}, "
                  f"sleep p90 {_f(m['sleep overshoot p90 ms'], 1)} ms, exit {res.code}; {flag}")
+    for side in SIDES:
+        mine = [x for x in a["runs"] if x["res"].side == side]
+        n_busy = sum(1 for x in mine if x["busy"])
+        L.append(f"host busy, {side}: " + (f"YES in {n_busy} of {len(mine)} runs" if n_busy else f"no (0 of {len(mine)} runs)"))
+    if any(x["busy"] for x in a["runs"]):
+        L.append("warning: " + " and ".join(s for s in SIDES if any(x["busy"] for x in a["runs"] if x["res"].side == s)) +
+                 " ran on a busy host; timings of a flagged side are not evidence")
     if per_run:
         L += ["", bc.render(a["entries"], lo, hi, first_s)]
     return "\n".join(L)
 
 
-def verdict(a: dict[str, Any], missing: Sequence[RunResult]) -> tuple[str, int]:
+def side_busy(a: dict[str, Any]) -> dict[str, list[str]]:
+    """side -> the HOST BUSY reasons of its runs, each prefixed with the run name."""
+    return {side: [f"{x['res'].name}: {r}" for x in a["runs"] if x["res"].side == side for r in x["busy"]] for side in SIDES}
+
+
+def robust_of(a: dict[str, Any], lo: int, hi: int, first_s: float | None, opts: argparse.Namespace | None = None) -> stats.Robust:
+    """The robust verdict over the runs' per-frame series (boot_ab_stats.robust)."""
+    o = opts if opts is not None else build_arg_parser().parse_args([])
+    reports = {side: [(x["res"].name, x["res"].report) for x in a["runs"] if x["res"].side == side] for side in SIDES}
+    return stats.robust(reports, lo, hi, first_s, o.warmup_frames, o.block_frames, o.resamples, o.dominance_share)
+
+
+def verdict(a: dict[str, Any], missing: Sequence[RunResult], rob: stats.Robust | None = None) -> tuple[str, int]:
     busy = [x for x in a["runs"] if x["busy"]]
     if missing:
         return "FAILED: no report from " + ", ".join(r.name for r in missing), 3
     if busy:
-        return (f"HOST BUSY in {len(busy)} of {len(a['runs'])} runs: the timings are not evidence; rerun on a quiet "
-                "machine (tools/boot_lock.py status shows who boots)"), 1
-    return "verdict: ok (no run flagged busy)", 0
+        sides = [s for s, why in side_busy(a).items() if why]
+        return (f"HOST BUSY in {len(busy)} of {len(a['runs'])} runs ({', '.join(sides)}): the timings are not evidence; rerun on a "
+                "quiet machine (tools/boot_lock.py status shows who boots)"), 1
+    line = stats.verdict_line(rob) if rob is not None else ""
+    return "verdict: " + (line if line else "ok (no run flagged busy)"), 0
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -400,6 +429,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         "boots interleave; session: hold it from the first run to the last")
     p.add_argument("--expected-run-min", type=float, metavar="MIN",
                    help="duration of one run for the queue ETAs (default: the --max-ms after `--`, else unknown)")
+    p.add_argument("--warmup-frames", type=int, default=stats.WARMUP_FRAMES, metavar="N",
+                   help="heavy-phase frames skipped before the compared window (default %(default)s)")
+    p.add_argument("--block-frames", type=int, default=stats.BLOCK_FRAMES, metavar="N",
+                   help="bootstrap block length in frames, so a stall is resampled as one unit (default %(default)s)")
+    p.add_argument("--resamples", type=int, default=stats.RESAMPLES, metavar="N", help="bootstrap resamples (default %(default)s)")
+    p.add_argument("--dominance-share", type=float, default=stats.DOMINANCE_SHARE, metavar="X",
+                   help="INCONCLUSIVE when one frame range / GPU pass carries more than this share of the difference (default %(default)s)")
     p.add_argument("--per-run", action="store_true", help="also print tools/boot_compare.py's table over every run")
     p.add_argument("--dry-run", action="store_true", help="print the run order and commands, then stop")
     return p
@@ -488,7 +524,11 @@ def main(argv: Sequence[str] | None = None, runner: Runner = subprocess_runner, 
         print("error: need at least one usable run per side to compare", file=sys.stderr)
         return 3
     print(render(a, lo, hi, opts.first_seconds, opts.per_run))
-    text, code = verdict(a, missing)
+    rob = robust_of(a, lo, hi, opts.first_seconds, opts)
+    print()
+    for line in stats.render(rob, side_busy(a)):
+        print(line)
+    text, code = verdict(a, missing, rob)
     print(text)
     return code
 

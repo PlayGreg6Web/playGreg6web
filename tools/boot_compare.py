@@ -78,17 +78,18 @@ def parse_draws(text: str) -> tuple[int, int]:
     return lo, hi
 
 
-def frame_ms(report: dict[str, Any], lo: int, hi: int, cutoff_ms: float | None) -> list[float] | None:
-    """ms between each present and the one before it, for presents with lo..hi draws (None: no usable samples)."""
+def frame_samples(report: dict[str, Any], cutoff_ms: float | None) -> list[tuple[int, int, float]] | None:
+    """(present index, draws, ms since the present before it) of every present, up to the cutoff (None: no usable
+    samples). The first present has no predecessor and is left out."""
     raw = report.get("present_samples")
     if not raw:
         return None
     total = _n(report.get("present_samples_total"))
-    out: list[float] = []
+    out: list[tuple[int, int, float]] = []
     n_dict = 0
     prev_w: float | None = None
     past_cutoff = False
-    for x in raw:
+    for pos, x in enumerate(raw):
         if not isinstance(x, dict):
             continue
         if "draws" not in x or "wall_ms" not in x:
@@ -100,12 +101,18 @@ def frame_ms(report: dict[str, Any], lo: int, hi: int, cutoff_ms: float | None) 
         if prev_w is not None:
             if cutoff_ms is not None and w > cutoff_ms:
                 past_cutoff = True
-            elif lo <= _n(x["draws"]) <= hi and w > prev_w:
-                out.append(w - prev_w)
+            elif w > prev_w:
+                out.append((int(x["index"]) if _is_num(x.get("index")) else pos, int(_n(x["draws"])), w - prev_w))
         prev_w = w
     if n_dict < 2 or (total and n_dict < 0.9 * total):
         return None  # browser reports keep sparse samples: no per-frame series
     return out
+
+
+def frame_ms(report: dict[str, Any], lo: int, hi: int, cutoff_ms: float | None) -> list[float] | None:
+    """ms between each present and the one before it, for presents with lo..hi draws (None: no usable samples)."""
+    samples = frame_samples(report, cutoff_ms)
+    return None if samples is None else [ms for _, draws, ms in samples if lo <= draws <= hi]
 
 
 def _bucket_name(lo: int, hi: int) -> str:
