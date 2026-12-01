@@ -4045,6 +4045,8 @@ struct NativeExecutor::Impl {
         sub_dispatches0 = stats.dispatches;
         sub_snap0 = stats.usage_snapshot_bytes;
         f.passes = sub_passes;
+        stats.submit_passes_max = std::max(stats.submit_passes_max, sub_passes);
+        stats.submit_indirect_max = std::max(stats.submit_indirect_max, sub_indirect);
         f.est_ns = sub_est_ns;
         f.est_max_ns = sub_est_max_ns;
         f.top_hash = sub_top_hash;
@@ -10465,7 +10467,9 @@ struct NativeExecutor::Impl {
         // are submitted now (at this pass boundary) so the rest of the frame goes into a later submit.
         void cut() {
             const SubmitSplit trigger = submit_split_trigger(s.options.submit_budget_ns, s.sub_est_ns,
-                                                             s.options.submit_worst_budget_ns, s.sub_est_worst_ns);
+                                                             s.options.submit_worst_budget_ns, s.sub_est_worst_ns,
+                                                             s.options.submit_max_passes, s.sub_passes,
+                                                             s.options.submit_max_indirect, s.sub_indirect);
             const bool over = trigger != SubmitSplit::None;
             if (!s.options.split_passes && !over) return;
             done.push_back(enc.Finish());
@@ -10473,7 +10477,12 @@ struct NativeExecutor::Impl {
             if (!over) return;
             for (wgpu::CommandBuffer& cb : done) s.queue.Submit(1, &cb);
             s.stats.command_buffers += done.size();
-            ++(trigger == SubmitSplit::WorstCase ? s.stats.submit_worst_splits : s.stats.submit_budget_splits);
+            switch (trigger) {
+                case SubmitSplit::WorstCase: ++s.stats.submit_worst_splits; break;
+                case SubmitSplit::CountPasses: ++s.stats.submit_count_splits_passes; break;
+                case SubmitSplit::CountIndirect: ++s.stats.submit_count_splits_indirect; break;
+                default: ++s.stats.submit_budget_splits; break;
+            }
             if (splitting_compute) ++s.stats.compute_pass_split_submits;
             s.track_submit(done.size());
             done.clear();
@@ -14868,6 +14877,12 @@ std::string NativeExecutor::stats_json() const {
     num("submit_budget_splits", st.submit_budget_splits);
     num("submit_worst_budget_ms", impl_->options.submit_worst_budget_ns / 1000000ull);
     num("submit_worst_splits", st.submit_worst_splits);
+    num("submit_max_passes", impl_->options.submit_max_passes);
+    num("submit_max_indirect", impl_->options.submit_max_indirect);
+    num("submit_count_splits_passes", st.submit_count_splits_passes);
+    num("submit_count_splits_indirect", st.submit_count_splits_indirect);
+    num("submit_passes_max", st.submit_passes_max);
+    num("submit_indirect_max", st.submit_indirect_max);
     num("compute_pass_dispatch_limit", impl_->options.compute_pass_max_dispatches);
     num("compute_pass_splits", st.compute_pass_splits);
     num("compute_pass_split_submits", st.compute_pass_split_submits);

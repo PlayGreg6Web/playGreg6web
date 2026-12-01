@@ -157,6 +157,12 @@ struct ExecutorOptions {
     // so one pass of hundreds of dispatches (pack9: 762, 270 indirect, device lost after ~2.4 s) was a single
     // unsplittable submit; with this limit the budgets can split inside it. Render passes are never split here.
     uint32_t compute_pass_max_dispatches = 128;
+    // Count-based submit cuts (--submit-max-passes / --submit-max-indirect, 0 = off): the open submit is submitted at
+    // a pass boundary once it holds this many passes / indirect dispatches and draws, whatever the GPU-time
+    // estimates say. The budgets above rest on measured averages, so a submit of thousands of small passes (pack9:
+    // ~3,250, estimated at 15 ms) that really runs over the ~2 s TDR is never cut by them.
+    uint32_t submit_max_passes = 512;
+    uint32_t submit_max_indirect = 256;
     // Usage-scope snapshots (opt-in, --usage-snapshots; usage_scope_model.h): a read-only binding of a
     // resource the same draw / dispatch writes is bound from a copy of its read range taken right before
     // it. Off by default: in the in-world scene of the std-pack --live-executor boot they copy ~950 GB in
@@ -330,6 +336,10 @@ struct ExecutorStats {
     uint64_t debug_gpu_hangs = 0;             // GPU hangs injected on purpose (debug_hang_gpu / PG6_DEBUG_GPU_HANG_AT_FRAME)
     uint64_t submit_budget_splits = 0;        // early submits at a pass boundary (submit_budget_ns)
     uint64_t submit_worst_splits = 0;         // early submits at a pass boundary (submit_worst_budget_ns)
+    uint64_t submit_count_splits_passes = 0;   // early submits at a pass boundary (submit_max_passes)
+    uint64_t submit_count_splits_indirect = 0; // early submits at a pass boundary (submit_max_indirect)
+    uint64_t submit_passes_max = 0;           // the most passes one submit held
+    uint64_t submit_indirect_max = 0;         // the most indirect dispatches / draws one submit held
     uint64_t compute_pass_splits = 0;         // compute passes ended early after compute_pass_max_dispatches dispatches
     uint64_t compute_pass_split_submits = 0;  // submit_budget_splits + submit_worst_splits that cut at such a boundary
     uint64_t compute_pass_max_dispatches = 0; // the most dispatches the title put into one compute pass (before any split)

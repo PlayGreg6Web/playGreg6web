@@ -2248,6 +2248,54 @@ void test_submit_split_trigger() {
     CHECK(avg_splits == 0 && splits == 3);
 }
 
+// The count-based cut: a submit is cut at a pass boundary after N passes or N indirect dispatches, whatever the
+// GPU-time estimates say.
+void test_submit_count_cut() {
+    using namespace playgta6::gpu::native_exec;
+    constexpr uint64_t ms = 1000000ull;
+    // Both budgets off or far away: only the counts decide.
+    auto cnt = [&](uint64_t passes, uint64_t indirect, uint64_t max_passes = 512, uint64_t max_indirect = 256) {
+        return submit_split_trigger(250 * ms, 15 * ms, 1000 * ms, 15 * ms, max_passes, passes, max_indirect, indirect);
+    };
+    CHECK(cnt(0, 0) == SubmitSplit::None);
+    CHECK(cnt(511, 255) == SubmitSplit::None);
+    CHECK(cnt(512, 0) == SubmitSplit::CountPasses);
+    CHECK(cnt(0, 256) == SubmitSplit::CountIndirect);
+    CHECK(cnt(512, 256) == SubmitSplit::CountPasses);          // both: the passes one is reported
+    CHECK(cnt(100000, 100000, 0, 0) == SubmitSplit::None);     // 0 = off
+    CHECK(cnt(100000, 3, 0, 256) == SubmitSplit::None);
+    CHECK(cnt(3, 100000, 512, 0) == SubmitSplit::None);
+    // A time budget that fires wins over the counts.
+    CHECK(submit_split_trigger(250 * ms, 300 * ms, 0, 0, 512, 600, 0, 0) == SubmitSplit::AvgBudget);
+    CHECK(submit_split_trigger(0, 0, 1000 * ms, 1500 * ms, 512, 600, 0, 0) == SubmitSplit::WorstCase);
+    // The old four-argument form is unchanged (the counts default to off).
+    CHECK(submit_split_trigger(250 * ms, 15 * ms, 1000 * ms, 15 * ms) == SubmitSplit::None);
+
+    // The lost pack9 submit: ~3,250 passes of one dispatch, estimated at 15 ms (4.6 us each): the budgets never
+    // fire, the pass count cuts it into submits of at most 512 passes.
+    uint64_t passes = 0, est = 0, submits = 0, max_passes_seen = 0;
+    for (int i = 0; i < 3250; ++i) {
+        ++passes;
+        est += 4600;
+        if (cnt(passes, 0) != SubmitSplit::None) {
+            max_passes_seen = std::max(max_passes_seen, passes);
+            ++submits;
+            passes = est = 0;
+        }
+    }
+    CHECK(submits == 6 && max_passes_seen == 512 && passes == 3250 - 6 * 512);
+    // 270 indirect dispatches (the other pack9 pass) cut at 256.
+    uint64_t indirect = 0, cuts = 0;
+    for (int i = 0; i < 270; ++i) {
+        ++indirect;
+        if (cnt(1, indirect) == SubmitSplit::CountIndirect) {
+            ++cuts;
+            indirect = 0;
+        }
+    }
+    CHECK(cuts == 1 && indirect == 14);
+}
+
 // compute_pass_max_dispatches: the pass ends before the dispatch that would exceed the limit; together with the
 // submit budgets a pass of hundreds of dispatches is no longer one unsplittable submit.
 void test_compute_pass_split() {
@@ -3735,6 +3783,7 @@ int main() {
     test_inflight_sub_pipes();
     test_submit_gpu_times();
     test_submit_split_trigger();
+    test_submit_count_cut();
     test_compute_pass_split();
     test_time_split();
     test_inline_wgsl_signature();

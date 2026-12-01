@@ -778,6 +778,106 @@ void test_compute_pass_split() {
     CHECK(out.size() == 16 && std::memcmp(out.data(), want_a, 16) == 0);
 }
 
+// submit_max_passes / submit_max_indirect: a submit is cut at a pass boundary after N passes / N indirect dispatches
+// whatever the GPU-time estimates say (none are recorded here), and what runs after each cut still lands on the right
+// buffer.
+void test_submit_count_cut() {
+    const ExecutorOptions defaults;
+    CHECK(defaults.submit_max_passes == 512 && defaults.submit_max_indirect == 256);
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto setup_scene = [](gpu::CommandEncoder& setup) {
+        setup.create_buffer(5300, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+        const uint32_t init[4] = {10, 20, 30, 40};
+        setup.write_buffer(5300, 0, init, 16);
+        setup.create_buffer(5301, GpuBufferUsage::Indirect | GpuBufferUsage::CopyDst, 12);
+        const uint32_t args[3] = {1, 1, 1};
+        setup.write_buffer(5301, 0, args, 12);
+        setup.create_shader_module(5302, GpuShaderStage::Compute, kComputeInc);
+        create_layouts(setup, 5303, 5304, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+        GpuCreateComputePipeline2Payload cp;
+        std::memset(&cp, 0, sizeof cp);
+        cp.id = 5305;
+        cp.cs_module_id = 5302;
+        cp.pipeline_layout_id = 5304;
+        emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+        create_bind_group(setup, 5306, 5303, {bg_entry(0, GpuBindResourceType::Buffer, 5300)});
+    };
+    const uint32_t want[4] = {20, 30, 40, 50};  // ten dispatches
+    auto check_values = [&](NativeExecutor& ex) {
+        std::vector<uint8_t> out;
+        std::string err;
+        CHECK(ex.read_buffer(5300, 0, 16, &out, &err));
+        CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+    };
+
+    // Passes: every dispatch is a pass of its own (compute_pass_max_dispatches = 1), a cut after every 4 passes.
+    {
+        ExecutorOptions opts;
+        opts.width = kW;
+        opts.height = kH;
+        opts.compute_pass_max_dispatches = 1;
+        opts.submit_max_passes = 4;
+        opts.submit_max_indirect = 0;
+        auto ex = NativeExecutor::create(opts, &status, &error);
+        CHECK(ex != nullptr);
+        if (!ex) return;
+        gpu::CommandEncoder setup;
+        setup_scene(setup);
+        run(*ex, setup);
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        frame.set_compute_pipeline(5305);
+        set_bind_group2(frame, 0, 5306);
+        for (int d = 0; d < 10; ++d) frame.dispatch_compute(1, 1, 1);
+        frame.present();
+        const ExecutorStats before = ex->stats();
+        run(*ex, frame);
+        ex->wait_idle();
+        check_values(*ex);
+        const ExecutorStats& st = ex->stats();
+        CHECK(st.dispatches == before.dispatches + 10);
+        CHECK(st.submit_count_splits_passes >= before.submit_count_splits_passes + 2);  // after the 4th and the 8th pass
+        CHECK(st.submit_count_splits_indirect == before.submit_count_splits_indirect);
+        CHECK(st.submits_tracked >= before.submits_tracked + 3);
+        CHECK(st.submit_passes_max >= 4 && st.submit_passes_max <= 5);
+        CHECK(st.device_errors == before.device_errors);
+        const std::string json = ex->stats_json();
+        CHECK(json.find("\"submit_max_passes\": 4") != std::string::npos);
+    }
+    // Indirect dispatches: a cut after every 2.
+    {
+        ExecutorOptions opts;
+        opts.width = kW;
+        opts.height = kH;
+        opts.compute_pass_max_dispatches = 1;
+        opts.submit_max_passes = 0;
+        opts.submit_max_indirect = 2;
+        auto ex = NativeExecutor::create(opts, &status, &error);
+        CHECK(ex != nullptr);
+        if (!ex) return;
+        gpu::CommandEncoder setup;
+        setup_scene(setup);
+        run(*ex, setup);
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        frame.set_compute_pipeline(5305);
+        set_bind_group2(frame, 0, 5306);
+        for (int d = 0; d < 5; ++d) frame.indirect(GpuOpcode::DispatchIndirect, 5301, 0);
+        for (int d = 0; d < 5; ++d) frame.dispatch_compute(1, 1, 1);
+        frame.present();
+        const ExecutorStats before = ex->stats();
+        run(*ex, frame);
+        ex->wait_idle();
+        check_values(*ex);
+        const ExecutorStats& st = ex->stats();
+        CHECK(st.submit_count_splits_indirect >= before.submit_count_splits_indirect + 2);  // after the 2nd and the 4th
+        CHECK(st.submit_count_splits_passes == before.submit_count_splits_passes);
+        CHECK(st.submit_indirect_max >= 2 && st.submit_indirect_max <= 3);
+        CHECK(st.device_errors == before.device_errors);
+    }
+}
+
 // A draw after a copy inside the render pass: the pipeline and bind group were set once before the copy.
 void test_render_bindings_survive_copy(NativeExecutor& ex) {
     const ExecutorStats before = ex.stats();
@@ -7481,6 +7581,7 @@ int main() {
     test_pipeline_pass_formats(*ex);
     test_split_passes(*ex);
     test_compute_pass_split();
+    test_submit_count_cut();
     test_usage_snapshots(*ex);
     test_usage_scope_skips(*ex);
     test_rt_bvh_prelude_compute();

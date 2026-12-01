@@ -253,12 +253,18 @@ private:
 // Why the passes encoded so far should be submitted now (at a pass boundary), or None. The estimate is a sum
 // over the open submit's passes of a per-timing-key GPU time: the average (avg_budget_ns, the throughput
 // budget) and the recent worst case (worst_budget_ns: a submit whose passes all hit their bad case together
-// must still stay well under the ~2 s TDR, even when the average says it is cheap). 0 disables a trigger; the
-// average one wins when both fire.
-enum class SubmitSplit : uint8_t { None, AvgBudget, WorstCase };
-inline SubmitSplit submit_split_trigger(uint64_t avg_budget_ns, uint64_t avg_est_ns, uint64_t worst_budget_ns, uint64_t worst_est_ns) {
+// must still stay well under the ~2 s TDR, even when the average says it is cheap). The count triggers need no
+// measurement: a submit of max_passes passes or max_indirect indirect dispatches / draws is cut whatever the
+// estimate says (a pack9 submit of ~3,250 passes was estimated at 15 ms and ran over 2 s). 0 disables a
+// trigger; the first that fires wins, in this order: average, worst case, passes, indirect.
+enum class SubmitSplit : uint8_t { None, AvgBudget, WorstCase, CountPasses, CountIndirect };
+inline SubmitSplit submit_split_trigger(uint64_t avg_budget_ns, uint64_t avg_est_ns, uint64_t worst_budget_ns, uint64_t worst_est_ns,
+                                        uint64_t max_passes = 0, uint64_t passes = 0, uint64_t max_indirect = 0,
+                                        uint64_t indirect = 0) {
     if (avg_budget_ns && avg_est_ns >= avg_budget_ns) return SubmitSplit::AvgBudget;
     if (worst_budget_ns && worst_est_ns >= worst_budget_ns) return SubmitSplit::WorstCase;
+    if (max_passes && passes >= max_passes) return SubmitSplit::CountPasses;
+    if (max_indirect && indirect >= max_indirect) return SubmitSplit::CountIndirect;
     return SubmitSplit::None;
 }
 
