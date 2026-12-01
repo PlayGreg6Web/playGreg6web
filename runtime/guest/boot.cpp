@@ -2719,6 +2719,31 @@ std::string json_cstr(const char* s) {
     return s != nullptr ? json_string(s) : std::string("null");
 }
 
+// Thread inventory members of one `threads[]` entry (no braces, leading ", "): when the thread was created
+// (ms into the boot), its CreateThread start routine and call site, scheduling hints the title set, CPU time,
+// the longest single park and what the thread is doing now. `state` is "exited", "waiting" (parked in a
+// tracked wait: wait_kind / wait_ms) or "running" (running, or blocked in an untracked call).
+std::string thread_inventory_members(const os::win32::ThreadInventoryEntry& e, int64_t boot_start_ns) {
+    char buf[512];
+    const int64_t created = e.created_ns - boot_start_ns;
+    const bool waiting = !e.exited && e.wait_kind != nullptr;
+    std::snprintf(buf, sizeof(buf),
+                  ", \"created_ms\": %.1f, \"affinity\": \"0x%" PRIx64 "\", \"priority\": %d, \"cpu_ms\": %.1f, "
+                  "\"longest_wait_ms\": %.1f, \"state\": \"%s\", \"wait_ms\": %.1f",
+                  created > 0 ? static_cast<double>(created) / 1e6 : 0.0, e.affinity_mask, e.priority,
+                  static_cast<double>(e.cpu_ns) / 1e6, static_cast<double>(e.longest_wait_ns) / 1e6,
+                  e.exited ? "exited" : (waiting ? "waiting" : "running"),
+                  waiting ? static_cast<double>(e.wait_ns) / 1e6 : 0.0);
+    std::string o = buf;
+    o += ", \"entry\": " + hex_or_null(e.entry) + ", \"creator_thread\": " +
+         (e.creator_thread_id != 0 ? std::to_string(e.creator_thread_id) : std::string("null")) +
+         ", \"creator_ret\": " + hex_or_null(e.creator_caller) + ", \"ideal_processor\": " +
+         (e.ideal_processor >= 0 ? std::to_string(e.ideal_processor) : std::string("null")) +
+         ", \"longest_wait_kind\": " + json_cstr(e.longest_wait_ns != 0 ? e.longest_wait_kind : nullptr) +
+         ", \"wait_kind\": " + json_cstr(waiting ? e.wait_kind : nullptr);
+    return o;
+}
+
 const char* const kGprNames[16] = {"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
                                    "r8",  "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
 
@@ -3236,6 +3261,12 @@ std::string build_report() {
         std::vector<uint32_t> drain_threads;  // threads inside the title's streaming-drain loop
         const bool drain_base_ok = !b.modules.empty() && b.modules[0].loaded && b.modules[0].image.base != 0;
         const uint64_t drain_base = drain_base_ok ? b.modules[0].image.base : 0;
+        std::unordered_map<uint32_t, os::win32::ThreadInventoryEntry> inventory;
+        for (const os::win32::ThreadInventoryEntry& e : os::win32::thread_inventory()) {
+            inventory.emplace(e.thread_id, e);
+        }
+        const int64_t boot_start_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(b.start.time_since_epoch()).count();
         for (size_t k = 0; k < b.threads.size(); ++k) {
             const GuestThreadContext* t = b.threads[k].get();
             GuestState snapshot = t->thread.state;
@@ -3251,7 +3282,10 @@ std::string build_report() {
             }
             const GuestState& s = snapshot;
             o += (k == 0 ? "\n    " : ",\n    ");
-            o += "{\"thread_id\": " + std::to_string(t->thread_id) + ", \"teb\": " + hex(t->teb) +
+            const auto inv = inventory.find(t->thread_id);
+            o += "{\"thread_id\": " + std::to_string(t->thread_id) +
+                 (inv != inventory.end() ? thread_inventory_members(inv->second, boot_start_ns) : std::string()) +
+                 ", \"teb\": " + hex(t->teb) +
                  ", \"stack_base\": " + hex(t->thread.stack_top) + ", \"stack_limit\": " +
                  hex(t->thread.stack_limit) + ", \"rsp\": " + hex(s.gpr[GuestReg::Rsp]) + ", \"rip\": " +
                  hex(s.rip) + ", \"last_import\": ";
@@ -3561,6 +3595,7 @@ std::string build_report() {
     if (os::win32::park_probe_min_timeout_ms() != 0) {
         o += "  \"park_probe\": " + g_park_probe.json() + ",\n";
     }
+    o += "  \"host_threads\": " + os::host_threads_json(elapsed_ms()) + ",\n";
 #endif
     if (!build_info_json().empty()) {
         o += "  \"build\": " + build_info_json() + ",\n";
@@ -3997,6 +4032,7 @@ void run_guest(const BootConfig& config) {
     }
     b.phase = "entry";
     b.entry_started = true;
+    os::win32::set_thread_entry(os::win32::GetCurrentThreadId(), exe.image.entry_point);
     milestone("ENTRY_CALL", "calling entry point 0x%016" PRIx64, exe.image.entry_point);
     const uint64_t rax = call_guest_args(arena, main.thread.state, exe.image.entry_point, b.peb);
     check_unowned_restore(main.thread.state);

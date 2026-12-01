@@ -6,6 +6,7 @@
 #include <bit>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -24,6 +25,7 @@
 #include "os/win32_compat_internal.h"
 #include "os/win32_loader.h"
 #include "os/thread_spans.h"
+#include "os/thread_wait_stats.h"
 #include "os/win32_sync.h"
 
 namespace playgta6::os::win32 {
@@ -119,11 +121,23 @@ bool is_thread_handle(Handle h) {
 // threads than the console ever had and exhaust Chrome's pthread cap.
 inline constexpr uint32_t kMaxGuestProcessors = 8u;
 
+// PG6_GUEST_CPUS=N (diagnostics, unset: no effect): the guest sees at most N processors, below the cap above.
+// Shows whether a title sizes any thread pool by the processor count.
+uint32_t guest_cpus_override() {
+    static const uint32_t forced = [] {
+        const char* text = std::getenv("PG6_GUEST_CPUS");
+        const unsigned long n = text != nullptr ? std::strtoul(text, nullptr, 10) : 0;
+        return static_cast<uint32_t>(std::min<unsigned long>(n, kMaxGuestProcessors));
+    }();
+    return forced;
+}
+
 uint32_t processor_count() {
     static const unsigned hw = std::thread::hardware_concurrency();
     const uint32_t bits = static_cast<uint32_t>(std::popcount(get_process_affinity_mask()));
     uint32_t n = std::min<uint32_t>(hw == 0 ? 1u : hw, bits == 0 ? 1u : bits);
-    return std::max<uint32_t>(1u, std::min<uint32_t>(n, kMaxGuestProcessors));
+    const uint32_t forced = guest_cpus_override();
+    return std::max<uint32_t>(1u, std::min<uint32_t>(n, forced != 0 ? forced : kMaxGuestProcessors));
 }
 
 uint64_t active_mask(uint32_t n) {
@@ -532,6 +546,7 @@ int32_t pg6_win32_set_thread_priority(Pg6Handle thread, int32_t priority) {
         return 0;
     }
     // Browsers cannot change thread priority: the value is recorded and has no scheduling effect.
+    win32::note_thread_priority(thread, priority);
     if (thread == win32::kCurrentThreadPseudoHandle) {
         win32::t_current_priority = priority;
     } else {
@@ -672,6 +687,7 @@ int32_t pg6_win32_set_thread_ideal_processor_ex(Pg6Handle thread,
         win32::SetLastError(win32::ERROR_INVALID_PARAMETER);
         return 0;
     }
+    win32::note_thread_ideal_processor(thread, ideal->number);
     if (thread == win32::kCurrentThreadPseudoHandle) {
         if (previous != nullptr) {
             *previous = Pg6ProcessorNumber{0, win32::t_ideal_processor, 0};
@@ -702,6 +718,8 @@ void pg6_win32_sleep(uint32_t milliseconds) {
     }
     const playgta6::os::guest_window::ScopedSuspendWritePins suspend_pins;
     const win32::ScopedParkableWait parkable(milliseconds);
+    playgta6::os::win32::GetCurrentThreadId();  // binds the thread's wait tracking before it parks
+    const playgta6::os::win32::ScopedThreadWait thread_wait("sleep");
     if (milliseconds == 0xFFFFFFFFu) {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::hours(1));

@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "os/win32_kernel.h"
 
@@ -224,6 +225,34 @@ public:
 private:
     bool counted_ = false;
 };
+
+// Thread inventory behind the boot report's `threads[]` (every thread that used the Win32 layer: CreateThread
+// threads, the boot thread, host-created pool threads; exited ones stay). Wait kinds are static strings:
+// "event" / "semaphore" / "mutex" / "thread" (first object of a WaitFor*), "cs", "srw_excl", "srw_shared",
+// "cv_cs", "cv_srw", "init_once", "addr" (WaitOnAddress), "sleep", "pool_work".
+struct ThreadInventoryEntry {
+    uint32_t thread_id = 0;
+    int64_t created_ns = 0;  // std::chrono::steady_clock epoch, like now_ns
+    int64_t now_ns = 0;
+    uint32_t creator_thread_id = 0;  // 0: not made by CreateThread
+    uint64_t creator_caller = 0;     // guest return address of the CreateThread call (0: unknown)
+    uint64_t entry = 0;              // guest start routine of CreateThread (0: unknown)
+    uint64_t affinity_mask = 0;
+    int32_t priority = 0;
+    int32_t ideal_processor = -1;  // -1: never set
+    bool exited = false;
+    uint64_t cpu_ns = 0;  // 0 where the host has no per-thread counter
+    uint64_t longest_wait_ns = 0;
+    const char* longest_wait_kind = nullptr;
+    const char* wait_kind = nullptr;  // what the thread is parked on now (null: not parked in a tracked wait)
+    uint64_t wait_ns = 0;             // for how long
+};
+std::vector<ThreadInventoryEntry> thread_inventory();
+// Guest layer: the start routine a CreateThread thread was given.
+void set_thread_entry(uint32_t thread_id, uint64_t entry);
+// SetThreadPriority / SetThreadIdealProcessorEx record into the inventory (affinity is read from the thread).
+void note_thread_priority(Handle thread, int32_t priority);
+void note_thread_ideal_processor(Handle thread, uint32_t processor);
 
 // ---------------------------------------------------------------------------
 // Vista thread pool (work objects + simple callbacks). Callback environments are accepted and

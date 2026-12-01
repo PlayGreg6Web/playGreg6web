@@ -2496,7 +2496,33 @@ void test_lockfree_dispatch_observer() {
                 CHECK(t["last_import"]["symbol"].text == it->second);
                 CHECK(guest_thread_last_import(tid) == "KERNEL32.dll!" + it->second);
             }
+            // Thread inventory members (#2419): creation time, scheduling hints, CPU time, waits and state.
+            CHECK(t["created_ms"].type == Json::Number && t["created_ms"].number >= 0);
+            CHECK(t["affinity"].type == Json::String && t["affinity"].hex() != 0);
+            CHECK(t["priority"].type == Json::Number);
+            CHECK(t["cpu_ms"].type == Json::Number && t["cpu_ms"].number >= 0);
+            CHECK(t["longest_wait_ms"].type == Json::Number && t["longest_wait_ms"].number >= 0);
+            CHECK(t["state"].type == Json::String &&
+                  (t["state"].text == "running" || t["state"].text == "waiting" || t["state"].text == "exited"));
+            CHECK(t["wait_ms"].type == Json::Number);
+            CHECK(t.has("entry") && t.has("creator_thread") && t.has("creator_ret") && t.has("ideal_processor") &&
+                  t.has("longest_wait_kind") && t.has("wait_kind"));
+            if (t["state"].text != "waiting") {
+                CHECK(t["wait_kind"].type == Json::Null);
+            }
         }
+        // Host OS threads (host_threads): at least this process's boot thread, each with a tid and a state.
+        const Json& host_threads = run.report["host_threads"];
+        CHECK(host_threads.type == Json::Array);
+#ifdef _WIN32
+        CHECK(!host_threads.items.empty());
+        for (const Json& h : host_threads.items) {
+            CHECK(h["tid"].type == Json::Number && h["tid"].number > 0);
+            CHECK(h["state"].type == Json::String && h["created_ms"].type == Json::Number);
+            CHECK(h.has("module") && h.has("name") && h.has("affinity") && h.has("ideal_processor") &&
+                  h.has("priority") && h.has("cpu_ms") && h.has("wait_reason"));
+        }
+#endif
     }
 }
 

@@ -3,6 +3,7 @@
 #include "os/guest_window.h"
 #include "os/host_sleep.h"
 #include "os/thread_name.h"
+#include "os/thread_wait_stats.h"
 
 #include <algorithm>
 #include <array>
@@ -222,10 +223,26 @@ struct AcquireOutcome {
 };
 
 struct ThreadInfo {
-    ThreadInfo(uint32_t thread_id, uint64_t affinity) : id(thread_id), affinity_mask(affinity) {}
+    ThreadInfo(uint32_t thread_id, uint64_t affinity)
+        : id(thread_id),
+          affinity_mask(affinity),
+          created_ns(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count()) {}
 
     const uint32_t id;
     std::atomic<uint64_t> affinity_mask;
+    // Thread inventory (boot report `threads[]`): written by the creator / the thread itself, read by the report.
+    const int64_t created_ns;
+    std::atomic<uint32_t> creator_thread_id{0};
+    std::atomic<uint64_t> creator_caller{0};  // guest return address of the CreateThread call
+    std::atomic<uint64_t> entry{0};           // guest start routine (set by the guest layer)
+    std::atomic<int32_t> priority{0};
+    std::atomic<int32_t> ideal_processor{-1};
+    std::atomic<bool> exited{false};
+    std::atomic<uintptr_t> cpu_probe{0};  // see os::open_this_thread_cpu_probe
+    std::atomic<uint64_t> cpu_final_ns{0};
+    ThreadWaitStats wait;
 };
 
 std::atomic<uint32_t> g_next_thread_index{1};
@@ -261,11 +278,51 @@ thread_local ThreadState t_thread;
 // TLS guard + shared_ptr deref on GetCurrentThreadId / EnterCriticalSection / WaitFor*).
 thread_local uint32_t t_thread_id = 0;
 
+// Every ThreadInfo ever created, in creation order (exited threads stay: the report lists them too).
+struct ThreadRegistry {
+    std::mutex mutex;
+    std::vector<std::shared_ptr<ThreadInfo>> all;
+};
+
+ThreadRegistry& thread_registry() {
+    static auto* registry = new ThreadRegistry();  // never destroyed: threads may register at exit
+    return *registry;
+}
+
+constexpr size_t kMaxRegisteredThreads = 4096;
+
+void register_thread_info(const std::shared_ptr<ThreadInfo>& info) {
+    ThreadRegistry& registry = thread_registry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    if (registry.all.size() < kMaxRegisteredThreads) {
+        registry.all.push_back(info);
+    }
+}
+
+// Called on the thread that owns `info`: wait tracking and a CPU-time probe other threads can read.
+void bind_thread_info(ThreadInfo& info) {
+    t_wait_stats = &info.wait;
+    if (info.cpu_probe.load(std::memory_order_relaxed) == 0) {
+        info.cpu_probe.store(open_this_thread_cpu_probe(), std::memory_order_relaxed);
+    }
+}
+
+// Called on the owning thread as it ends: freezes its CPU time and releases the probe.
+void finish_thread_info(ThreadInfo& info) {
+    const uintptr_t probe = info.cpu_probe.exchange(0, std::memory_order_relaxed);
+    info.cpu_final_ns.store(thread_cpu_ns_from_probe(probe), std::memory_order_relaxed);
+    close_thread_cpu_probe(probe);
+    info.exited.store(true, std::memory_order_release);
+    t_wait_stats = nullptr;
+}
+
 ThreadInfo& current_thread_info() {
     if (!t_thread.info) {
         t_thread.info = std::make_shared<ThreadInfo>(
             allocate_thread_id(), g_process_affinity_mask.load(std::memory_order_relaxed));
         t_thread_id = t_thread.info->id;
+        register_thread_info(t_thread.info);
+        bind_thread_info(*t_thread.info);
     }
     return *t_thread.info;
 }
@@ -868,6 +925,16 @@ struct alignas(64) BlockedWaitRecord {
 #pragma warning(pop)
 #endif
 
+const char* object_type_name(ObjectType type) {
+    switch (type) {
+        case ObjectType::Event: return "event";
+        case ObjectType::Semaphore: return "semaphore";
+        case ObjectType::Mutex: return "mutex";
+        case ObjectType::Thread: return "thread";
+    }
+    return "unknown";
+}
+
 struct BlockedWaits {
     std::mutex mutex;
     std::vector<std::weak_ptr<BlockedWaitRecord>> records;
@@ -906,7 +973,9 @@ public:
     ScopedBlockedWait(uint32_t thread_id, const WaitBlock& block, const Handle* handles,
                       const std::shared_ptr<DispatcherObject>* objects, uint32_t count, bool wait_all,
                       uint32_t timeout_ms)
-        : record_(current_thread_blocked_wait(thread_id)), parkable_(timeout_ms) {
+        : thread_wait_(count != 0 ? object_type_name(objects[0]->type) : nullptr),
+          record_(current_thread_blocked_wait(thread_id)),
+          parkable_(timeout_ms) {
         std::lock_guard<std::mutex> guard(record_.mutex);
         BlockedWait& w = record_.wait;
         w.block = &block;
@@ -939,19 +1008,10 @@ public:
     ScopedBlockedWait& operator=(const ScopedBlockedWait&) = delete;
 
 private:
+    ScopedThreadWait thread_wait_;  // thread inventory: the kind of the first object waited on
     BlockedWaitRecord& record_;
     const ScopedParkableWait parkable_;
 };
-
-const char* object_type_name(ObjectType type) {
-    switch (type) {
-        case ObjectType::Event: return "event";
-        case ObjectType::Semaphore: return "semaphore";
-        case ObjectType::Mutex: return "mutex";
-        case ObjectType::Thread: return "thread";
-    }
-    return "unknown";
-}
 
 // ---------------------------------------------------------------------------
 // Waiting
@@ -1757,12 +1817,14 @@ void thread_trampoline(std::shared_ptr<ThreadObject> self) {
     t_thread.info = self->info;
     t_thread_id = self->info->id;
     t_created_thread = true;
+    bind_thread_info(*self->info);
     {
         std::unique_lock<std::mutex> lock(self->lock);
         self->resume_cv.wait(lock, [&]() { return self->suspend_count == 0; });
     }
 
     const uint32_t exit_code = self->start(self->parameter);
+    finish_thread_info(*self->info);
 
     // Abandon owned mutexes before the thread handle becomes signaled, so a thread that waited
     // on the handle observes WAIT_ABANDONED on those mutexes.
@@ -2295,6 +2357,7 @@ bool WaitOnAddress(volatile void* address,
         if (load_wait_address(address, window_va, address_size) != expected) {
             return true;
         }
+        const ScopedThreadWait thread_wait("addr");
         bucket.push_back(&waiter);
         // Re-check after seq_cst increment of waiter_count (pairs with WakeByAddress*'s seq_cst fence).
         if (load_wait_address(address, window_va, address_size) != expected) {
@@ -2357,6 +2420,9 @@ Handle CreateThread(void* security_attributes,
 
     auto info = std::make_shared<ThreadInfo>(
         allocate_thread_id(), g_process_affinity_mask.load(std::memory_order_relaxed));
+    info->creator_thread_id.store(fast_current_thread_id(), std::memory_order_relaxed);
+    info->creator_caller.store(current_guest_caller(), std::memory_order_relaxed);
+    register_thread_info(info);
     auto thread = std::make_shared<ThreadObject>(
         info, start_address, parameter, (creation_flags & CREATE_SUSPENDED) != 0);
     {
@@ -2581,6 +2647,95 @@ ScopedParkableWait::~ScopedParkableWait() {
 }
 
 // ---------------------------------------------------------------------------
+// Thread inventory (boot report `threads[]`)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+std::shared_ptr<ThreadInfo> find_thread_info(uint32_t thread_id) {
+    ThreadRegistry& registry = thread_registry();
+    std::lock_guard<std::mutex> lock(registry.mutex);
+    for (const auto& info : registry.all) {
+        if (info->id == thread_id) {
+            return info;
+        }
+    }
+    return nullptr;
+}
+
+ThreadInfo* thread_info_for_handle(Handle thread, std::shared_ptr<ThreadObject>& keep_alive) {
+    if (thread == kCurrentThreadPseudoHandle) {
+        return &current_thread_info();
+    }
+    keep_alive = lookup_as<ThreadObject>(thread, ObjectType::Thread);
+    return keep_alive ? keep_alive->info.get() : nullptr;
+}
+
+}  // namespace
+
+void set_thread_entry(uint32_t thread_id, uint64_t entry) {
+    if (const auto info = find_thread_info(thread_id)) {
+        info->entry.store(entry, std::memory_order_relaxed);
+    }
+}
+
+void note_thread_priority(Handle thread, int32_t priority) {
+    std::shared_ptr<ThreadObject> keep_alive;
+    if (ThreadInfo* info = thread_info_for_handle(thread, keep_alive)) {
+        info->priority.store(priority, std::memory_order_relaxed);
+    }
+}
+
+void note_thread_ideal_processor(Handle thread, uint32_t processor) {
+    std::shared_ptr<ThreadObject> keep_alive;
+    if (ThreadInfo* info = thread_info_for_handle(thread, keep_alive)) {
+        info->ideal_processor.store(static_cast<int32_t>(processor), std::memory_order_relaxed);
+    }
+}
+
+std::vector<ThreadInventoryEntry> thread_inventory() {
+    std::vector<std::shared_ptr<ThreadInfo>> infos;
+    {
+        ThreadRegistry& registry = thread_registry();
+        std::lock_guard<std::mutex> lock(registry.mutex);
+        infos = registry.all;
+    }
+    const int64_t now = steady_ns();
+    std::vector<ThreadInventoryEntry> out;
+    out.reserve(infos.size());
+    for (const auto& info : infos) {
+        ThreadInventoryEntry e;
+        e.thread_id = info->id;
+        e.created_ns = info->created_ns;
+        e.now_ns = now;
+        e.creator_thread_id = info->creator_thread_id.load(std::memory_order_relaxed);
+        e.creator_caller = info->creator_caller.load(std::memory_order_relaxed);
+        e.entry = info->entry.load(std::memory_order_relaxed);
+        e.affinity_mask = info->affinity_mask.load(std::memory_order_relaxed);
+        e.priority = info->priority.load(std::memory_order_relaxed);
+        e.ideal_processor = info->ideal_processor.load(std::memory_order_relaxed);
+        e.exited = info->exited.load(std::memory_order_acquire);
+        e.cpu_ns = e.exited ? info->cpu_final_ns.load(std::memory_order_relaxed)
+                            : thread_cpu_ns_from_probe(info->cpu_probe.load(std::memory_order_relaxed));
+        e.longest_wait_ns = info->wait.longest_ns.load(std::memory_order_relaxed);
+        e.longest_wait_kind = info->wait.longest_kind.load(std::memory_order_relaxed);
+        if (!e.exited) {
+            e.wait_kind = info->wait.kind.load(std::memory_order_acquire);
+            if (e.wait_kind != nullptr) {
+                const int64_t since = info->wait.since_ns.load(std::memory_order_relaxed);
+                e.wait_ns = now > since ? static_cast<uint64_t>(now - since) : 0;
+                if (e.wait_ns > e.longest_wait_ns) {  // a park still in progress counts
+                    e.longest_wait_ns = e.wait_ns;
+                    e.longest_wait_kind = e.wait_kind;
+                }
+            }
+        }
+        out.push_back(e);
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
 // Thread pool
 // ---------------------------------------------------------------------------
 
@@ -2636,6 +2791,7 @@ void WaitForThreadpoolWorkCallbacks(Pg6TpWork* work, bool cancel_pending_callbac
     }
     const guest_window::ScopedSuspendWritePins suspend_pins;
     std::unique_lock<std::mutex> lock(work->mutex);
+    const ScopedThreadWait thread_wait("pool_work");
     if (cancel_pending_callbacks) {
         ++work->epoch;  // queued callbacks from older epochs become no-ops
         work->queued = 0;

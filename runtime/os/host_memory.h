@@ -33,6 +33,11 @@ void set_host_alloc_tags_provider(HostAllocTagsFn fn);
 // Threads of this process with their stack reservation / commit. False when unavailable.
 bool thread_stack_summary(ThreadStackSummary* out);
 
+// JSON array of every OS thread of the process (boot report `host_threads`): start module, thread description,
+// created_ms (into the boot; `boot_elapsed_ms` is the boot's age now), scheduling state and wait reason, CPU
+// time, affinity, ideal processor, priority. "[]" off Windows. Report time only.
+std::string host_threads_json(uint64_t boot_elapsed_ms);
+
 // The guest arena's host range (the commit map splits private commit by it); set once the arena exists.
 void set_host_memory_arena_range(uint64_t lo, uint64_t hi);
 

@@ -4,10 +4,14 @@
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
+#include <cstdio>
+#include <cstring>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "os/process_memory.h"
+#include "os/thread_name.h"
 #include "os/win32_sync.h"
 
 #ifdef _WIN32
@@ -229,6 +233,182 @@ bool thread_stack_summary(ThreadStackSummary* out) {
 #else
     (void)out;
     return false;
+#endif
+}
+
+std::string host_threads_json(uint64_t boot_elapsed_ms) {
+#if defined(_WIN64)
+    using QueryThread = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    using QuerySystem = LONG(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
+    const HMODULE ntdll = GetModuleHandleW(L"ntdll");
+    const auto query = reinterpret_cast<QueryThread>(
+        reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQueryInformationThread")));
+    const auto query_system = reinterpret_cast<QuerySystem>(
+        reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQuerySystemInformation")));
+    if (query == nullptr) return "[]";
+    using GetThreadDescFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
+    static const GetThreadDescFn get_thread_desc = reinterpret_cast<GetThreadDescFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32"), "GetThreadDescription")));
+
+    // SYSTEM_THREAD_INFORMATION (x64, 80 bytes) of this process, keyed by thread id: scheduling state + wait reason.
+    struct SysThread {
+        LONGLONG kernel_time, user_time, create_time;
+        ULONG wait_time, pad0;
+        PVOID start_address;
+        PVOID unique_process, unique_thread;
+        LONG priority, base_priority;
+        ULONG context_switches, thread_state, wait_reason, pad1;
+    };
+    static_assert(sizeof(SysThread) == 80, "SYSTEM_THREAD_INFORMATION on x64");
+    constexpr size_t kProcessHeader = 0x100;  // SYSTEM_PROCESS_INFORMATION before Threads[]
+    const DWORD pid = GetCurrentProcessId();
+    std::unordered_map<DWORD, SysThread> system_threads;
+    if (query_system != nullptr) {
+        std::vector<uint8_t> buf(1u << 20);
+        ULONG need = 0;
+        LONG status = -1;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            status = query_system(5 /* SystemProcessInformation */, buf.data(), static_cast<ULONG>(buf.size()), &need);
+            if (status >= 0 || need == 0) break;
+            buf.resize(static_cast<size_t>(need) + (256u << 10));
+        }
+        if (status >= 0) {
+            for (size_t off = 0; off + kProcessHeader <= buf.size();) {
+                const uint8_t* proc = buf.data() + off;
+                ULONG next = 0, count = 0;
+                PVOID proc_pid = nullptr;
+                std::memcpy(&next, proc, sizeof(next));
+                std::memcpy(&count, proc + 4, sizeof(count));
+                std::memcpy(&proc_pid, proc + 0x50, sizeof(proc_pid));
+                if (reinterpret_cast<uintptr_t>(proc_pid) == pid &&
+                    off + kProcessHeader + static_cast<size_t>(count) * sizeof(SysThread) <= buf.size()) {
+                    for (ULONG i = 0; i < count; ++i) {
+                        SysThread t{};
+                        std::memcpy(&t, proc + kProcessHeader + i * sizeof(SysThread), sizeof(t));
+                        system_threads[static_cast<DWORD>(reinterpret_cast<uintptr_t>(t.unique_thread))] = t;
+                    }
+                    break;
+                }
+                if (next == 0) break;
+                off += next;
+            }
+        }
+    }
+
+    FILETIME now_ft{};
+    GetSystemTimeAsFileTime(&now_ft);
+    const uint64_t now_100ns = (static_cast<uint64_t>(now_ft.dwHighDateTime) << 32) | now_ft.dwLowDateTime;
+    const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return "[]";
+    constexpr ULONG kThreadQuerySetWin32StartAddress = 9;
+    constexpr size_t kMaxHostThreads = 256;
+    struct ThreadBasic {  // THREAD_BASIC_INFORMATION
+        LONG exit_status;
+        PVOID teb;
+        PVOID pid, tid;
+        ULONG_PTR affinity;
+        LONG priority, base_priority;
+    };
+    const auto ascii_name = [](const wchar_t* w, char* out, size_t cap) {
+        size_t n = 0;
+        for (const wchar_t* p = w; *p != L'\0' && n + 1 < cap; ++p) {
+            const unsigned int ch = static_cast<unsigned int>(*p);
+            out[n++] = (ch >= 0x20u && ch < 0x7Fu && ch != '"' && ch != '\\') ? static_cast<char>(ch) : '?';
+        }
+        out[n] = '\0';
+    };
+    std::string o = "[";
+    size_t emitted = 0;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    for (BOOL ok = Thread32First(snap, &te); ok && emitted < kMaxHostThreads; ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != pid) continue;
+        HANDLE th = OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+        if (th == nullptr) th = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+        if (th == nullptr) continue;
+
+        char name[64] = {};
+        if (get_thread_desc != nullptr) {
+            PWSTR wdesc = nullptr;
+            if (SUCCEEDED(get_thread_desc(th, &wdesc)) && wdesc != nullptr) {
+                ascii_name(wdesc, name, sizeof(name));
+                LocalFree(wdesc);
+            }
+        }
+        char module[64] = {};
+        PVOID start_addr = nullptr;
+        HMODULE start_mod = nullptr;
+        if (query(th, kThreadQuerySetWin32StartAddress, &start_addr, sizeof(start_addr), nullptr) >= 0 &&
+            start_addr != nullptr &&
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(start_addr), &start_mod) &&
+            start_mod != nullptr) {
+            wchar_t path[512] = {};
+            const DWORD len = GetModuleFileNameW(start_mod, path, 511);
+            const wchar_t* base_name = path;
+            for (const wchar_t* p = path; p < path + len && *p != L'\0'; ++p) {
+                if (*p == L'\\' || *p == L'/') base_name = p + 1;
+            }
+            ascii_name(base_name, module, sizeof(module));
+        }
+        ThreadBasic tbi{};
+        const bool have_basic = query(th, 0, &tbi, sizeof(tbi), nullptr) >= 0;
+        FILETIME created{}, exited{}, kernel{}, user{};
+        double created_ms = 0.0;
+        if (GetThreadTimes(th, &created, &exited, &kernel, &user)) {
+            const uint64_t created_100ns = (static_cast<uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+            const double age_ms = now_100ns > created_100ns ? static_cast<double>(now_100ns - created_100ns) / 1e4 : 0.0;
+            created_ms = static_cast<double>(boot_elapsed_ms) > age_ms ? static_cast<double>(boot_elapsed_ms) - age_ms : 0.0;
+        }
+        const double cpu_ms = static_cast<double>(thread_cpu_ns_from_probe(reinterpret_cast<uintptr_t>(th))) / 1e6;
+        PROCESSOR_NUMBER ideal{};
+        const bool have_ideal = GetThreadIdealProcessorEx(th, &ideal) != 0;
+
+        const char* state = "unknown";
+        const char* reason = nullptr;
+        char reason_buf[16] = {};
+        const auto sys = system_threads.find(te.th32ThreadID);
+        if (sys != system_threads.end()) {
+            switch (sys->second.thread_state) {
+                case 2: case 3: state = "running"; break;
+                case 1: case 7: state = "ready"; break;
+                case 5: state = "waiting"; break;
+                case 4: state = "terminated"; break;
+                default: state = "other"; break;
+            }
+            if (sys->second.thread_state == 5) {
+                switch (sys->second.wait_reason) {
+                    case 4: case 11: reason = "sleep"; break;
+                    case 6: case 13: reason = "object"; break;
+                    case 15: reason = "queue"; break;
+                    case 5: case 12: reason = "suspended"; break;
+                    default:
+                        std::snprintf(reason_buf, sizeof(reason_buf), "wait_%lu",
+                                      static_cast<unsigned long>(sys->second.wait_reason));
+                        reason = reason_buf;
+                }
+            }
+        }
+        char buf[512];
+        std::snprintf(buf, sizeof(buf),
+                      "%s\n    {\"tid\": %lu, \"name\": \"%s\", \"module\": \"%s\", \"created_ms\": %.1f, "
+                      "\"affinity\": \"0x%llx\", \"ideal_processor\": %s, \"priority\": %d, \"cpu_ms\": %.1f, "
+                      "\"state\": \"%s\", \"wait_reason\": %s%s%s}",
+                      emitted == 0 ? "" : ",", static_cast<unsigned long>(te.th32ThreadID), name, module, created_ms,
+                      have_basic ? static_cast<unsigned long long>(tbi.affinity) : 0ull,
+                      have_ideal ? std::to_string(static_cast<unsigned>(ideal.Number)).c_str() : "null",
+                      GetThreadPriority(th), cpu_ms, state, reason != nullptr ? "\"" : "",
+                      reason != nullptr ? reason : "null", reason != nullptr ? "\"" : "");
+        o += buf;
+        ++emitted;
+        CloseHandle(th);
+    }
+    CloseHandle(snap);
+    o += emitted == 0 ? "]" : "\n  ]";
+    return o;
+#else
+    (void)boot_elapsed_ms;
+    return "[]";
 #endif
 }
 

@@ -16,6 +16,7 @@
 #include "os/os_shim.h"
 #include "os/win32_kernel.h"
 #include "os/win32_loader.h"
+#include "os/win32_sync.h"
 #include "os/xasync_provider.h"
 #include "os/xbox_middleware.h"
 
@@ -352,6 +353,7 @@ uint64_t create_thread_impl(CallContext& ctx,
         destroy_trampoline(cb.trampoline);
         return 0;
     }
+    os::win32::set_thread_entry(id, start_address);
     if (!thread_id.is_null() && !thread_id.write(id)) {
         com::detail::log_bad_pointer("CreateThread thread id", thread_id.va());
     }

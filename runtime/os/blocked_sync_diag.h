@@ -19,6 +19,8 @@
 #include <string>
 #include <type_traits>
 
+#include "os/thread_wait_stats.h"
+
 namespace playgta6::os::win32 {
 
 namespace detail {
@@ -68,7 +70,7 @@ inline BlockedSyncTable& blocked_sync_table() noexcept {
 // ("cs", "srw_excl", "srw_shared", "cv_cs", "cv_srw", "init_once").
 class ScopedBlockedSync {
 public:
-    ScopedBlockedSync(uint32_t tid, const char* kind, uint64_t key) noexcept {
+    ScopedBlockedSync(uint32_t tid, const char* kind, uint64_t key) noexcept : wait_(kind) {
         if (kind == nullptr) {
             return;
         }
@@ -112,6 +114,7 @@ public:
     ScopedBlockedSync& operator=(const ScopedBlockedSync&) = delete;
 
 private:
+    ScopedThreadWait wait_;  // thread inventory: what this thread is parked on and for how long
     size_t slot_index_ = detail::kBlockedSyncInvalidSlot;
 };
 

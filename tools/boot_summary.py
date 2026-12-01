@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -624,6 +625,95 @@ def _wasm_threads_line(report: dict[str, Any]) -> str | None:
     return line
 
 
+_THREAD_GROUP_ROWS = 12
+_FN_RE = re.compile(r"fn (0x[0-9A-Fa-f]+)")
+
+
+def _hex_int(v: Any) -> int | None:
+    if isinstance(v, str):
+        try:
+            return int(v, 0)
+        except ValueError:
+            return None
+    return int(v) if _is_num(v) else None
+
+
+def _site(v: Any, syms: "gs.PeSymbols | None") -> str:
+    """A guest address as the function it lies in (`fn 0xSTART`) when the PE is known, else the address."""
+    addr = _hex_int(v)
+    if not addr:
+        return "-"
+    if syms is not None:
+        m = _FN_RE.search(syms.describe(addr))
+        if m:
+            return m.group(1).lower()
+    return f"0x{addr:x}"
+
+
+def _count_text(counts: dict[str, int]) -> str:
+    return " ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def _distinct(values: list[str]) -> str:
+    uniq = sorted(set(values))
+    return uniq[0] if len(uniq) == 1 else f"{len(uniq)} values"
+
+
+def thread_group_lines(report: dict[str, Any], syms: "gs.PeSymbols | None" = None) -> list[str]:
+    """Compact per-group table of the boot report's `threads[]` (entry <- creator, one row per group, biggest first)
+    plus one line of `host_threads` by start module. Groups: CreateThread start routine and the function that made
+    the call; columns: threads, creation window, CPU, longest single wait (kind), states now, affinity / ideal / priority.
+    Reports from before the thread inventory (no created_ms) give no lines."""
+    L: list[str] = []
+    guest = [t for t in report.get("threads") or [] if isinstance(t, dict) and "created_ms" in t]
+    if guest:
+        groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for t in guest:
+            entry = _site(t.get("entry"), None)
+            creator = _site(t.get("creator_ret"), syms) if t.get("creator_ret") else "-"
+            groups.setdefault((entry, creator), []).append(t)
+        total_cpu = sum(_n(t.get("cpu_ms")) for t in guest)
+        L.append(f"guest thread groups ({len(guest)} threads, {len(groups)} groups, cpu {_dur(total_cpu)}): "
+                 "entry <- creator | n | created | cpu | longest wait | state now | affinity / ideal / prio")
+        ranked = sorted(groups.items(), key=lambda kv: (-len(kv[1]), -sum(_n(t.get("cpu_ms")) for t in kv[1]), kv[0]))
+        for (entry, creator), ts in ranked[:_THREAD_GROUP_ROWS]:
+            created = [_n(t.get("created_ms")) for t in ts]
+            longest = max(ts, key=lambda t: _n(t.get("longest_wait_ms")))
+            lw = _n(longest.get("longest_wait_ms"))
+            states: dict[str, int] = {}
+            for t in ts:
+                label = str(t.get("state") or "?")
+                if label == "waiting" and t.get("wait_kind"):
+                    label = f"wait:{t.get('wait_kind')}"
+                states[label] = states.get(label, 0) + 1
+            aff = _distinct([str(t.get("affinity")) for t in ts])
+            ideal = _distinct(["-" if t.get("ideal_processor") is None else str(t.get("ideal_processor")) for t in ts])
+            prio = _distinct([str(t.get("priority")) for t in ts])
+            L.append(f"  {entry} <- {creator} | {len(ts)} | {_dur(min(created))}-{_dur(max(created))} | "
+                     f"{_dur(sum(_n(t.get('cpu_ms')) for t in ts))} | "
+                     + (f"{_dur(lw)} {longest.get('longest_wait_kind')}" if lw > 0 else "-")
+                     + f" | {_count_text(states)} | {aff} / {ideal} / {prio}")
+        if len(ranked) > _THREAD_GROUP_ROWS:
+            rest = ranked[_THREAD_GROUP_ROWS:]
+            L.append(f"  ... {len(rest)} more groups, {sum(len(ts) for _, ts in rest)} threads")
+    host = [t for t in report.get("host_threads") or [] if isinstance(t, dict)]
+    if host:
+        by_mod: dict[str, list[dict[str, Any]]] = {}
+        for t in host:
+            by_mod.setdefault(str(t.get("module") or "?"), []).append(t)
+        parts = []
+        for mod, ts in sorted(by_mod.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:6]:
+            states: dict[str, int] = {}
+            for t in ts:
+                label = str(t.get("state") or "?")
+                if label == "waiting" and t.get("wait_reason"):
+                    label = f"wait:{t.get('wait_reason')}"
+                states[label] = states.get(label, 0) + 1
+            parts.append(f"{mod} {len(ts)} (cpu {_dur(sum(_n(t.get('cpu_ms')) for t in ts))}; {_count_text(states)})")
+        L.append(f"host thread groups ({len(host)} OS threads): " + ", ".join(parts))
+    return L
+
+
 def _host_threads_line(tag: str, th: dict[str, Any]) -> str | None:
     if not th:
         return None
@@ -808,6 +898,7 @@ def summarize(report: dict[str, Any], syms: "gs.PeSymbols | None" = None, hard_s
         th_line = _host_threads_line(tag, _d(hs.get("threads")))
         if th_line:
             L.append(th_line)
+    L += thread_group_lines(report, syms)
     cf = _d(hm.get("compile"))
     if _n(cf.get("bursts")):
         L.append(f"compile bursts: {_i(cf.get('bursts'))}, peak +{_bytes(cf.get('max_peak_delta'))} "

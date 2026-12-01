@@ -173,6 +173,69 @@ class BootSummaryTest(unittest.TestCase):
         self.assertIn("wasm_threads peak: 44/64 (guest 36, runtime 6, +2 allowance)", out_no_hm)
         self.assertNotIn("| OS total", out_no_hm)
 
+    @staticmethod
+    def _thread(tid, entry, creator, created, cpu, longest, kind, state, wait_kind=None, ideal=None):
+        return {"thread_id": tid, "created_ms": created, "entry": entry, "creator_thread": 4, "creator_ret": creator,
+                "affinity": "0xff", "ideal_processor": ideal, "priority": 0, "cpu_ms": cpu,
+                "longest_wait_ms": longest, "longest_wait_kind": kind, "state": state, "wait_ms": 0.0,
+                "wait_kind": wait_kind}
+
+    def test_thread_group_table_groups_by_entry_and_creator(self):
+        b = base()
+        t = self._thread
+        b["threads"] = [
+            t(4, "0x142215ea0", None, 0.0, 50.0, 0.0, None, "running"),
+            t(12, "0x142215ea0", "0x1455e8b10", 1200.0, 500.0, 590000.0, "event", "waiting", "event"),
+            t(16, "0x142215ea0", "0x1455e8b30", 1300.0, 700.0, 100.0, "semaphore", "waiting", "semaphore"),
+            t(20, "0x142215ea0", "0x1455e8b40", 1400.0, 100.0, 8000.0, "event", "running"),
+            t(24, "0x1456a1d54", "0x1456a1e00", 5000.0, 0.0, 0.0, None, "exited"),
+        ]
+        b["host_threads"] = [
+            {"tid": 100, "module": "ucrtbase.dll", "state": "waiting", "wait_reason": "object", "cpu_ms": 10.0},
+            {"tid": 101, "module": "ucrtbase.dll", "state": "running", "wait_reason": None, "cpu_ms": 90.0},
+            {"tid": 102, "module": "nvwgf2umx.dll", "state": "waiting", "wait_reason": "queue", "cpu_ms": 0.0},
+        ]
+        lines = bs.thread_group_lines(b)
+        self.assertEqual(len(lines), 7)
+        self.assertIn("guest thread groups (5 threads, 5 groups, cpu 1.4s)", lines[0])
+        # Without a PE the creator is the raw call-site address; the biggest-then-busiest groups come first.
+        self.assertIn("0x142215ea0 <- 0x1455e8b30 | 1 | 1.3s-1.3s | 0.7s | 0.1s semaphore | wait:semaphore 1", lines[1])
+        self.assertIn("0x142215ea0 <- 0x1455e8b10 | 1 | 1.2s-1.2s | 0.5s | 9m50.0s event | wait:event 1 | 0xff / - / 0", lines[2])
+        self.assertIn("0x142215ea0 <- - | 1 | 0.0s-0.0s | 0.1s | - | running 1 | 0xff / - / 0", " ".join(lines))
+        self.assertIn("0x1456a1d54 <- 0x1456a1e00 | 1 | 5.0s-5.0s | 0.0s | - | exited 1", " ".join(lines))
+        self.assertEqual(
+            lines[-1],
+            "host thread groups (3 OS threads): ucrtbase.dll 2 (cpu 0.1s; running 1 wait:object 1), "
+            "nvwgf2umx.dll 1 (cpu 0.0s; wait:queue 1)",
+        )
+        out = bs.summarize(b)
+        self.assertIn("guest thread groups (5 threads, 5 groups", out)
+        self.assertIn("host thread groups (3 OS threads)", out)
+
+    def test_thread_group_table_folds_pool_workers_and_resolves_creator_function(self):
+        class FakeSyms:
+            def describe(self, addr):
+                return f"game.exe fn 0x{addr & ~0xff:X}+0x{addr & 0xff:x}"
+
+        b = base()
+        t = self._thread
+        b["threads"] = [t(4 + 4 * i, "0x14221c1f0", f"0x1455e8b{i:02x}", 100.0 + i, 90.0, 0.0, None, "running", ideal=i % 2)
+                        for i in range(15)]
+        lines = bs.thread_group_lines(b, FakeSyms())
+        self.assertEqual(len(lines), 2)  # header + one group: all 15 creators lie in one function
+        self.assertIn("0x14221c1f0 <- 0x1455e8b00 | 15 | 0.1s-0.1s | 1.4s | - | running 15 | 0xff / 2 values / 0", lines[1])
+
+    def test_thread_group_table_skips_reports_without_inventory_and_caps_rows(self):
+        b = base()
+        b["threads"] = [{"thread_id": 4, "teb": "0x1", "rsp": "0x2"}]
+        self.assertEqual(bs.thread_group_lines(b), [])
+        self.assertNotIn("thread groups", bs.summarize(b))
+        t = self._thread
+        b["threads"] = [t(4 + 4 * i, f"0x1400{i:04x}", None, 1.0, 1.0, 0.0, None, "running") for i in range(20)]
+        lines = bs.thread_group_lines(b)
+        self.assertEqual(len(lines), 1 + 12 + 1)
+        self.assertEqual(lines[-1], "  ... 8 more groups, 8 threads")
+
     def test_parity_margin_line(self):
         gib = 1024 ** 3
         peaks = {"sample_interval_ms": 1000, "samples": 12,

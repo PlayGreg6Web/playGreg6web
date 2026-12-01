@@ -48,6 +48,38 @@ uint64_t this_thread_cpu_ns() {
 #endif
 }
 
+uintptr_t open_this_thread_cpu_probe() {
+#ifdef _WIN32
+    HANDLE dup = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &dup,
+                         THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0)) {
+        return 0;
+    }
+    return reinterpret_cast<uintptr_t>(dup);
+#else
+    return 0;
+#endif
+}
+
+uint64_t thread_cpu_ns_from_probe(uintptr_t probe) {
+#ifdef _WIN32
+    ULONG64 cycles = 0;
+    if (probe == 0 || !QueryThreadCycleTime(reinterpret_cast<HANDLE>(probe), &cycles)) return 0;
+    return static_cast<uint64_t>(static_cast<double>(cycles) / tsc_ticks_per_ns());
+#else
+    (void)probe;
+    return 0;
+#endif
+}
+
+void close_thread_cpu_probe(uintptr_t probe) {
+#ifdef _WIN32
+    if (probe != 0) CloseHandle(reinterpret_cast<HANDLE>(probe));
+#else
+    (void)probe;
+#endif
+}
+
 uint64_t process_cpu_ns() {
 #ifdef _WIN32
     FILETIME created{}, exited{}, kernel{}, user{};

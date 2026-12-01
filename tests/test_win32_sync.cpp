@@ -2153,6 +2153,111 @@ void test_blocked_wait_census() {
     CHECK(CloseHandle(event));
 }
 
+const ThreadInventoryEntry* inventory_entry(const std::vector<ThreadInventoryEntry>& all, uint32_t thread_id) {
+    for (const ThreadInventoryEntry& e : all) {
+        if (e.thread_id == thread_id) {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+struct InventoryThreadArgs {
+    Handle event = kNullHandle;
+    std::atomic<uint32_t> tid{0};
+};
+
+uint32_t inventory_thread_main(void* parameter) {
+    auto* args = static_cast<InventoryThreadArgs*>(parameter);
+    args->tid.store(GetCurrentThreadId());
+    return WaitForSingleObject(args->event, kLongWait);
+}
+
+// Thread inventory (boot report `threads[]`): creation facts, scheduling hints the title set, the wait a
+// thread is parked in, its longest park, and the state after it exits.
+void test_thread_inventory() {
+    InventoryThreadArgs args;
+    args.event = CreateEventW(nullptr, false, false, nullptr);
+    CHECK(valid(args.event));
+    const uint32_t creator = GetCurrentThreadId();
+    const int64_t before_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now().time_since_epoch()).count();
+    uint32_t thread_id = 0;
+    const Handle thread = CreateThread(nullptr, 0, &inventory_thread_main, &args, 0, &thread_id);
+    CHECK(valid(thread) && thread_id != 0);
+    set_thread_entry(thread_id, 0x142215EA0ull);
+    CHECK(pg6_win32_set_thread_priority(thread, 2) == 1);
+    const Pg6ProcessorNumber ideal{0, 0, 0};
+    CHECK(pg6_win32_set_thread_ideal_processor_ex(thread, &ideal, nullptr) == 1);
+
+    // Parked on an event: the inventory shows what and for how long.
+    const ThreadInventoryEntry* parked = nullptr;
+    std::vector<ThreadInventoryEntry> all;
+    for (int i = 0; i < 500; ++i) {
+        all = thread_inventory();
+        parked = inventory_entry(all, thread_id);
+        if (parked != nullptr && parked->wait_kind != nullptr) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    CHECK(parked != nullptr);
+    if (parked != nullptr) {
+        CHECK(parked->created_ns >= before_ns && parked->created_ns <= parked->now_ns);
+        CHECK(parked->creator_thread_id == creator);
+        CHECK(parked->entry == 0x142215EA0ull);
+        CHECK(parked->priority == 2);
+        CHECK(parked->ideal_processor == 0);
+        CHECK(parked->affinity_mask == get_process_affinity_mask());
+        CHECK(!parked->exited);
+        CHECK(parked->wait_kind != nullptr && std::strcmp(parked->wait_kind, "event") == 0);
+        CHECK(parked->longest_wait_kind != nullptr && std::strcmp(parked->longest_wait_kind, "event") == 0);
+    }
+    const ThreadInventoryEntry* me = inventory_entry(all, creator);
+    CHECK(me != nullptr && me->creator_thread_id == 0 && me->entry == 0);
+
+    // After the signal the park is the thread's longest wait; the entry stays and reads exited.
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    CHECK(SetEvent(args.event));
+    CHECK(WaitForSingleObject(thread, kLongWait) == WAIT_OBJECT_0);
+    bool exited = false;
+    for (int i = 0; i < 500 && !exited; ++i) {
+        all = thread_inventory();
+        const ThreadInventoryEntry* done = inventory_entry(all, thread_id);
+        exited = done != nullptr && done->exited;
+        if (!exited) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    }
+    const ThreadInventoryEntry* done = inventory_entry(all, thread_id);
+    CHECK(exited && done != nullptr);
+    if (done != nullptr) {
+        CHECK(done->wait_kind == nullptr);
+        CHECK(done->longest_wait_ns >= 30ull * 1000 * 1000);
+        CHECK(done->longest_wait_kind != nullptr && std::strcmp(done->longest_wait_kind, "event") == 0);
+    }
+
+    // A sleeping thread reports "sleep" as what it is parked on.
+    std::atomic<uint32_t> sleeper_tid{0};
+    std::thread sleeper([&] {
+        sleeper_tid.store(GetCurrentThreadId());
+        pg6_win32_sleep(200);
+    });
+    bool sleeping = false;
+    for (int i = 0; i < 100 && !sleeping; ++i) {
+        const std::vector<ThreadInventoryEntry> snapshot = thread_inventory();
+        const ThreadInventoryEntry* s = inventory_entry(snapshot, sleeper_tid.load());
+        sleeping = s != nullptr && s->wait_kind != nullptr && std::strcmp(s->wait_kind, "sleep") == 0;
+        if (!sleeping) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    }
+    CHECK(sleeping);
+    sleeper.join();
+    CHECK(CloseHandle(thread));
+    CHECK(CloseHandle(args.event));
+}
+
 // The title's job-counter wait (sub_145098940 and its workers): the waiter sets a flag bit in the
 // pending-job counter and parks on an auto-reset event only if jobs are left; the worker that
 // takes the counter to "flag only" sets the event. Jobs are handed to workers through a
@@ -2385,6 +2490,7 @@ int main() {
     test_thread_pool();
     test_handle_errors();
     test_blocked_wait_census();
+    test_thread_inventory();
     test_job_counter_wait_pattern_stress();
     shutdown_thread_pool();
 
