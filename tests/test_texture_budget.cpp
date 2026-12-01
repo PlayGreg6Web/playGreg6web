@@ -465,6 +465,120 @@ void test_lossless_1536mib_default_budget_reclaim_headroom() {
     CHECK(t.current_cap() == 0u);
     CHECK(t.stats().cap_changes == 0u);
 }
+
+void test_non_resident_evictable_textures_skipped_by_lru() {
+    TextureBudget t;
+    t.set_budget_bytes(1000);
+    t.set_pressure_mip_cap_enabled(false);
+
+    // Non-resident pending texture at the LRU tail (even when unpinned + evictable): consumes zero
+    // host VRAM and must never be returned by select_eviction_candidates().
+    t.register_texture(1, 500, /*frame=*/1, /*pinned=*/false, /*evictable=*/true, /*resident=*/false);
+    t.note_created(500);
+    // Resident textures push host usage to 950 / 1000 (95% Critical).
+    t.register_texture(2, 450, /*frame=*/1, /*pinned=*/false, /*evictable=*/true, /*resident=*/true);
+    t.note_created(450);
+    t.register_texture(3, 500, /*frame=*/1, /*pinned=*/false, /*evictable=*/true, /*resident=*/true);
+    t.note_created(500);
+
+    CHECK(t.stats().used_bytes == 950u && t.stats().pending_bytes == 500u);
+    CHECK(t.current_pressure_tier() == BudgetPressureTier::Critical);
+
+    // Both default min_age_frames and min_age_frames == 0 must skip non-resident id 1.
+    const auto cands = t.select_eviction_candidates(/*current_frame=*/5, /*target_bytes=*/900, 64, 2);
+    CHECK(cands.size() == 2u && cands[0].resource_id == 2u && cands[1].resource_id == 3u);
+    const auto cands_age0 = t.select_eviction_candidates(/*current_frame=*/1, /*target_bytes=*/900, 64, 0);
+    CHECK(cands_age0.size() == 2u && cands_age0[0].resource_id == 2u && cands_age0[1].resource_id == 3u);
+
+    // Once id 1 becomes resident on the host, it IS eligible at the LRU tail.
+    t.set_texture_resident(1);
+    CHECK(t.stats().used_bytes == 1450u && t.stats().pending_bytes == 0u);
+    const auto cands_after = t.select_eviction_candidates(/*current_frame=*/5, /*target_bytes=*/400, 64, 2);
+    CHECK(cands_after.size() == 1u && cands_after[0].resource_id == 1u && cands_after[0].bytes == 500u);
+}
+
+void test_min_age_zero_same_frame_fallback_respects_protections() {
+    TextureBudget t;
+    t.set_budget_bytes(1000);
+    t.set_pressure_mip_cap_enabled(false);
+
+    // All textures registered on the same frame (single-frame world-load burst at frame 10).
+    t.register_texture(1, 200, /*frame=*/10, /*pinned=*/true, /*evictable=*/true, /*resident=*/true);
+    t.note_created(200);
+    t.register_texture(2, 200, /*frame=*/10, /*pinned=*/false, /*evictable=*/false, /*resident=*/true);
+    t.note_created(200);
+    t.register_texture(3, 300, /*frame=*/10, /*pinned=*/false, /*evictable=*/true, /*resident=*/false);
+    t.note_created(300);
+    t.register_texture(4, 200, /*frame=*/10, /*pinned=*/false, /*evictable=*/true, /*resident=*/true);
+    t.note_created(200);
+    t.register_texture(5, 200, /*frame=*/10, /*pinned=*/false, /*evictable=*/true, /*resident=*/true);
+    t.note_created(200);
+    t.register_texture(6, 150, /*frame=*/10, /*pinned=*/false, /*evictable=*/true, /*resident=*/true);
+    t.note_created(150);
+
+    // Resident usage = 200 + 200 + 200 + 200 + 150 = 950 / 1000 (95% Critical), lossless cap == 0.
+    CHECK(t.stats().used_bytes == 950u);
+    CHECK(t.current_pressure_tier() == BudgetPressureTier::Critical);
+    CHECK(t.current_cap() == 0u);
+
+    const uint64_t goal = t.bytes_to_reclaim();
+    CHECK(goal == 270u);  // 950 - 680
+
+    // Default min_age_frames = 2 protects all same-frame textures even under Critical pressure.
+    CHECK(t.select_eviction_candidates(/*current_frame=*/10, goal, 512).empty());
+
+    // min_age_frames = 0 fallback selects same-frame unpinned evictable resident textures in LRU order,
+    // while still protecting pinned (id 1), non-evictable (id 2), and non-resident (id 3).
+    const auto fallback = t.select_eviction_candidates(/*current_frame=*/10, goal, 512, /*min_age_frames=*/0);
+    CHECK(fallback.size() == 2u);
+    CHECK(fallback[0].resource_id == 4u && fallback[0].bytes == 200u);
+    CHECK(fallback[1].resource_id == 5u && fallback[1].bytes == 200u);
+
+    // Requesting a huge target still never selects ids 1, 2, or 3.
+    const auto all_same_frame = t.select_eviction_candidates(/*current_frame=*/10, 10000, 512, /*min_age_frames=*/0);
+    CHECK(all_same_frame.size() == 3u);
+    CHECK(all_same_frame[0].resource_id == 4u && all_same_frame[1].resource_id == 5u &&
+          all_same_frame[2].resource_id == 6u);
+}
+
+void test_large_max_candidates_reclaims_small_texture_tail() {
+    TextureBudget t;
+    constexpr uint64_t kBudget = 50ull << 20;  // 50 MiB
+    constexpr uint64_t kSmall = 64ull << 10;   // 64 KiB each
+    t.set_budget_bytes(kBudget);
+    t.set_pressure_mip_cap_enabled(false);
+
+    // 12 MiB pinned render targets + 600 x 64 KiB (37.5 MiB) small evictable textures = 49.5 MiB (99% Critical).
+    t.register_texture(1, 12ull << 20, /*frame=*/1, /*pinned=*/true, /*evictable=*/false);
+    t.note_created(12ull << 20);
+    for (uint32_t i = 0; i < 600u; ++i) {
+        t.register_texture(100u + i, kSmall, /*frame=*/1, /*pinned=*/false, /*evictable=*/true);
+        t.note_created(kSmall);
+    }
+    CHECK(t.current_pressure_tier() == BudgetPressureTier::Critical);
+    const uint64_t goal = t.bytes_to_reclaim();
+    CHECK(goal == (49ull << 20) + (512ull << 10) - (34ull << 20));  // 15.5 MiB = 248 x 64 KiB
+
+    // Default max_candidates = 64 only grabs 4 MiB (< 15.5 MiB goal).
+    const auto cands_64 = t.select_eviction_candidates(/*current_frame=*/5, goal, /*max_candidates=*/64);
+    CHECK(cands_64.size() == 64u);
+    CHECK(cands_64.size() * kSmall < goal);
+
+    // Raising max_candidates to 512 satisfies the entire 15.5 MiB goal in one pass (248 victims).
+    const auto cands_512 = t.select_eviction_candidates(/*current_frame=*/5, goal, /*max_candidates=*/512);
+    CHECK(cands_512.size() == 248u);
+    CHECK(cands_512.size() * kSmall >= goal);
+    CHECK(cands_512.front().resource_id == 100u && cands_512.back().resource_id == 347u);
+
+    for (const auto& c : cands_512) {
+        t.note_destroyed(c.bytes);
+        t.note_lru_evicted(c.resource_id, c.bytes);
+    }
+    CHECK(!t.is_reclaim_active());
+    CHECK(t.bytes_to_reclaim() == 0u);
+    CHECK(t.stats().used_bytes <= (34ull << 20));
+    CHECK(t.current_cap() == 0u);
+}
 }  // namespace
 
 int main() {
@@ -481,6 +595,9 @@ int main() {
     test_cap_floor_bitwidth_oracle_and_exact_pct_boundaries();
     test_lossless_pressure_mip_cap_disabled();
     test_lossless_1536mib_default_budget_reclaim_headroom();
+    test_non_resident_evictable_textures_skipped_by_lru();
+    test_min_age_zero_same_frame_fallback_respects_protections();
+    test_large_max_candidates_reclaims_small_texture_tail();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

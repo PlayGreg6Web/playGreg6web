@@ -11662,6 +11662,56 @@ void test_native_storage_ia_cursor_advance_and_alias_fast_path() {
     scene.release_all();
 }
 
+void test_address_texture_same_frame_critical_burst_evicts_unused_only() {
+    Fixture fx;
+    dg::DeviceOptions opts;
+    opts.sink = [&fx](const uint8_t* data, size_t size) { fx.captured.emplace_back(data, data + size); };
+    dx::set_device_options(opts);
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+
+    gpu::TextureBudget& budget = gpu::texture_budget();
+    budget.reset();
+    budget.set_pressure_mip_cap_enabled(false);
+    // 256x256 RGBA8 (DXGI format 28), 1 mip = 256 KiB per address texture.
+    constexpr uint32_t kRgba8 = 28u, kW = 256u, kH = 256u, kMips = 1u, kLayout = 0u;
+    constexpr uint64_t kTexBytes = 256ull * 256ull * 4ull;
+    constexpr uint64_t kBudgetBytes = kTexBytes * 16ull;  // 4 MiB
+    budget.set_budget_bytes(kBudgetBytes);
+
+    // Create one address texture and mark it actively referenced in the current frame.
+    const uint64_t va_base = dg::Device::kFakeGpuVaBase + 0x1000000ull;
+    const uint32_t id_active =
+        dev->ensure_address_texture(va_base, kRgba8, kW, kH, 1u, kMips, kLayout, GpuTextureDimension::Dim2D, false);
+    CHECK(id_active != 0u);
+    dev->state_bridge().note_resource_used(id_active);
+
+    // Stream 40 more descriptor-only address textures (10 MiB = 2.5x budget) on the SAME frame
+    // without calling Present: Critical same-frame fallback must evict unused same-frame textures
+    // so peak usage stays within budget while never evicting `id_active`.
+    for (uint32_t i = 1; i <= 40u; ++i) {
+        const uint32_t id = dev->ensure_address_texture(va_base + uint64_t{i} * 0x10000ull, kRgba8, kW, kH, 1u, kMips,
+                                                        kLayout, GpuTextureDimension::Dim2D, false);
+        CHECK(id != 0u);
+    }
+
+    const gpu::TextureBudgetStats st = budget.stats();
+    CHECK(st.peak_used_bytes <= kBudgetBytes);
+    CHECK(st.used_bytes <= kBudgetBytes);
+    CHECK(st.lru_evictions > 0u);
+    CHECK(budget.current_cap() == 0u);
+
+    // The in-frame rendered texture must still be resident and resolve to the exact same id.
+    gpu::bridge::TextureInfo info{};
+    CHECK(dev->state_bridge().texture_info(id_active, &info));
+    const uint32_t id_active_again =
+        dev->ensure_address_texture(va_base, kRgba8, kW, kH, 1u, kMips, kLayout, GpuTextureDimension::Dim2D, false);
+    CHECK(id_active_again == id_active);
+
+    budget.reset();
+    scene.release_all();
+}
+
 int main() {
     // The flush of CPU-visible buffers uses the arena's write tracking where it exists (the boot
     // harness turns it on); exercise that path here too.
@@ -11758,6 +11808,7 @@ int main() {
     test_xbox_presentx_color_space_and_planes();
     test_xbox_presentx_base_plane_opaque_alpha();
     test_execute_indirect_skip_reasons_and_mesh_stream_parsing();
+    test_address_texture_same_frame_critical_burst_evicts_unused_only();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_d3d12_xs_exports: %d failure(s)\n", g_failures);
         return 1;

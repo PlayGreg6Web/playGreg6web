@@ -630,7 +630,7 @@ std::vector<LruEvictCandidate> TextureBudget::select_eviction_candidates(uint64_
             break;
         }
         const LruEntry& e = lru_nodes_[cur];
-        if (e.pinned || !e.evictable) {
+        if (e.pinned || !e.evictable || !e.resident) {
             continue;
         }
         if (min_age_frames > 0) {
