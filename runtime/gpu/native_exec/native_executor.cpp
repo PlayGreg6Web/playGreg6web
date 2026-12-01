@@ -845,6 +845,7 @@ struct NativeExecutor::Impl {
     ExecutorStats stats;
     DeviceFeatures features;
     uint32_t max_workgroups_per_dim = 65535;
+    uint64_t storage_offset_align = 256;  // minStorageBufferOffsetAlignment
     StageLimits stage_limits;  // the device's per-stage binding limits (fit_pipeline_layout)
     layout_limits::OverLimitTable layout_over_limit;  // pipelines over a limit, by shader hash (note_layout_fit)
     uint64_t fit_dummy_owner = 0;
@@ -1221,6 +1222,11 @@ struct NativeExecutor::Impl {
     // read-only ones apart (a buffer used both ways in one render pass is a usage-scope conflict of its own).
     std::vector<wgpu::Buffer> unref_dummy_w, unref_dummy_r;
     bool binding_access_on = std::getenv("PG6_NO_BINDING_ACCESS") == nullptr;
+    // PG6_ALIAS_SHARE=1 / =0 overrides ExecutorOptions::alias_share_copies (same-binary A/B)
+    int alias_share_env = [] {
+        const char* v = std::getenv("PG6_ALIAS_SHARE");
+        return v && *v ? (*v == '0' ? 0 : 1) : -1;
+    }();
     std::unordered_map<std::string, std::vector<wgpu::Texture>> snap_textures;
     size_t snap_texture_count = 0;
     std::unordered_map<uint32_t, AutoLayoutMeta> compute_meta;
@@ -1793,6 +1799,7 @@ struct NativeExecutor::Impl {
             if (limits.maxComputeWorkgroupsPerDimension >= 1) max_workgroups_per_dim = limits.maxComputeWorkgroupsPerDimension;
             max_uniform_binding = limits.maxUniformBufferBindingSize;
             max_storage_binding = limits.maxStorageBufferBindingSize;
+            if (limits.minStorageBufferOffsetAlignment >= 4) storage_offset_align = limits.minStorageBufferOffsetAlignment;
             stage_limits.uniform_buffers = limits.maxUniformBuffersPerShaderStage;
             stage_limits.storage_buffers = limits.maxStorageBuffersPerShaderStage;
             stage_limits.sampled_textures = limits.maxSampledTexturesPerShaderStage;
@@ -12566,8 +12573,8 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
     struct AliasSwap {
         uint32_t group = 0;
         size_t entry = 0;
-        wgpu::Buffer scratch;  // buffer swap (size bytes), or
-        uint64_t size = 0;
+        wgpu::Buffer scratch;  // buffer swap (size bytes at offset), or
+        uint64_t offset = 0, size = 0;
         wgpu::TextureView view;  // texture swap
     };
     struct AliasMerge {
@@ -12586,6 +12593,11 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
     std::vector<AliasTexBinding> alias_ts;
     std::vector<std::pair<const BgInfo*, size_t>> alias_trefs;
     std::vector<AliasMerge> alias_merges;  // after the dispatch: fold the changed words of each twin writer back
+    struct AliasCopyKey {
+        uint64_t buffer, offset, size;
+        bool operator==(const AliasCopyKey&) const = default;
+    };
+    std::vector<AliasCopyKey> alias_prev_copies, alias_cur_copies;  // storage_alias_repeat_prev
 
     // A new compute pass (after a copy ended the previous one) starts without a pipeline; the title's compute
     // pipeline is still the current one, so set it before the dispatch.
@@ -12625,7 +12637,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                         w.textureView = sw.view;
                     } else {
                         w.buffer = sw.scratch;
-                        w.offset = 0;
+                        w.offset = sw.offset;
                         w.size = sw.size;
                         for (const BgBufInfo& b : info->bufs)
                             if (b.entry == sw.entry && b.dyn_rank >= 0 && static_cast<size_t>(b.dyn_rank) < offs.size())
@@ -12821,23 +12833,60 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             return true;
         };
         bool kernels = false;
+        // Read-only sides: one copy per binding, or (alias_share_copies) one per group of bindings plan_shared_copies
+        // puts together. The bindings it could share are counted either way.
+        std::vector<size_t> copyable;
         for (size_t c : plan.copy) {
             uint64_t words;
-            if (!fit_words(c, &words)) continue;
+            if (fit_words(c, &words)) copyable.push_back(c);
+        }
+        const std::vector<SharedCopy> shared = plan_shared_copies(bs, copyable, storage_offset_align);
+        const bool share = alias_share_env >= 0 ? alias_share_env == 1 : options.alias_share_copies;
+        std::vector<SharedCopy> runs;
+        if (share) {
+            runs = shared;
+        } else {
+            for (size_t c : copyable) runs.push_back({bs[c].buffer, bs[c].offset, bs[c].size, {c}, {0}});
+        }
+        for (const SharedCopy& sc : shared)
+            for (size_t m = 1; m < sc.members.size(); ++m) {
+                ++stats.storage_alias_shareable;
+                stats.storage_alias_shareable_bytes += bs[sc.members[m]].size;
+            }
+        for (const SharedCopy& sc : runs) {
             if (!kernels) ensure_alias_kernels();
             kernels = true;
-            const AliasBinding& ab = bs[c];
-            const BgBufInfo& b = refs[c].info->bufs[refs[c].buf];
-            wgpu::Buffer scratch = alias_scratch_buffer((ab.size + 3) / 4 * 4);
-            alias_run_kernel(e, ak.copy1, {{b.buffer, ab.offset, words * 4}, {scratch, 0, words * 4}}, words);
-            AliasSwap sw{};
-            sw.group = ab.group;
-            sw.entry = b.entry;
-            sw.scratch = scratch;
-            sw.size = ab.size;
-            swaps.push_back(std::move(sw));
-            ++stats.storage_alias_copies;
+            const size_t lead = sc.members.front();
+            const BgBufInfo& lb = refs[lead].info->bufs[refs[lead].buf];
+            const uint64_t words = sc.size / 4;
+            wgpu::Buffer scratch = alias_scratch_buffer((sc.size + 3) / 4 * 4);
+            alias_run_kernel(e, ak.copy1, {{lb.buffer, sc.offset, words * 4}, {scratch, 0, words * 4}}, words);
+            stats.storage_alias_copy_bytes += words * 4;
+            const AliasCopyKey key{sc.buffer, sc.offset, sc.size};
+            if (std::find(alias_prev_copies.begin(), alias_prev_copies.end(), key) != alias_prev_copies.end()) {
+                ++stats.storage_alias_repeat_prev;
+                stats.storage_alias_repeat_prev_bytes += words * 4;
+            }
+            alias_cur_copies.push_back(key);
+            for (size_t m = 0; m < sc.members.size(); ++m) {
+                const size_t c = sc.members[m];
+                const AliasBinding& ab = bs[c];
+                AliasSwap sw{};
+                sw.group = ab.group;
+                sw.entry = refs[c].info->bufs[refs[c].buf].entry;
+                sw.scratch = scratch;
+                sw.offset = sc.at[m];
+                sw.size = ab.size;
+                swaps.push_back(std::move(sw));
+                ++stats.storage_alias_copies;
+                if (m) {
+                    ++stats.storage_alias_shared;
+                    stats.storage_alias_shared_bytes += ab.size;
+                }
+            }
         }
+        if (!alias_cur_copies.empty()) alias_prev_copies.swap(alias_cur_copies);
+        alias_cur_copies.clear();
         for (size_t c : plan.twin) {
             uint64_t words;
             if (!fit_words(c, &words)) continue;
@@ -15268,6 +15317,13 @@ std::string NativeExecutor::stats_json() const {
     num("storage_alias_unfixable_buf_range", st.storage_alias_unfixable_buf_range);
     num("storage_alias_twin_writers", st.storage_alias_twin_writers);
     num("storage_alias_copy_dispatches", st.storage_alias_copy_dispatches);
+    num("storage_alias_copy_bytes", st.storage_alias_copy_bytes);
+    num("storage_alias_shared", st.storage_alias_shared);
+    num("storage_alias_shared_bytes", st.storage_alias_shared_bytes);
+    num("storage_alias_shareable", st.storage_alias_shareable);
+    num("storage_alias_shareable_bytes", st.storage_alias_shareable_bytes);
+    num("storage_alias_repeat_prev", st.storage_alias_repeat_prev);
+    num("storage_alias_repeat_prev_bytes", st.storage_alias_repeat_prev_bytes);
     num("storage_tex_alias_copies", st.storage_tex_alias_copies);
     num("storage_tex_alias_restarts", st.storage_tex_alias_restarts);
     num("bind_group_unfilterable_dummies", st.bind_group_unfilterable_dummies);

@@ -1900,6 +1900,34 @@ void test_view_alias_model() {
     p = plan_alias_copies({bind(1, 0, 0, 0, 1 << 20, false), bind(1, 0, 1, 0, 1 << 19, true)});  // comparable: copy the reader
     CHECK(p.copy.size() == 1 && p.twin.empty());
 
+    // shared read-only copies: one copy per buffer range several read-only bindings fall into
+    {
+        const std::vector<AliasBinding> v = {bind(1, 0, 0, 0, 4096, true),    bind(1, 0, 1, 0, 4096, false),
+                                             bind(1, 0, 2, 0, 4096, false),   bind(1, 1, 0, 256, 512, false),
+                                             bind(1, 1, 1, 100, 64, false),   bind(1, 1, 2, 8192, 256, false),
+                                             bind(2, 1, 3, 0, 4096, false),   bind(1, 1, 4, 4096, 256, false)};
+        std::vector<SharedCopy> sc = plan_shared_copies(v, {1, 2, 3, 4, 5, 6, 7}, 256);
+        CHECK(sc.size() == 4);
+        // 1, 2 (identical), 3 (inside at 256) and 7 (touches the end at 4096) share [0, 4352)
+        CHECK(sc[0].buffer == 1 && sc[0].offset == 0 && sc[0].size == 4352);
+        CHECK((sc[0].members == std::vector<size_t>{1, 2, 3, 7}));
+        CHECK((sc[0].at == std::vector<uint64_t>{0, 0, 256, 4096}));
+        CHECK(sc[1].offset == 100 && sc[1].size == 64 && sc[1].members.size() == 1);  // 100 is not a 256 step: own copy
+        CHECK(sc[2].offset == 8192 && sc[2].members.size() == 1);  // a gap: own copy, never a copy of the gap
+        CHECK(sc[3].buffer == 2 && sc[3].members.size() == 1);     // other buffer
+        // every member reads its own range from the copy, inside it
+        for (const SharedCopy& s : sc)
+            for (size_t m = 0; m < s.members.size(); ++m) {
+                CHECK(s.offset + s.at[m] == v[s.members[m]].offset);
+                CHECK(s.at[m] + v[s.members[m]].size <= s.size);
+                CHECK(s.at[m] % 256 == 0);
+            }
+        sc = plan_shared_copies(v, {}, 256);
+        CHECK(sc.empty());
+        sc = plan_shared_copies(v, {4, 1}, 4);  // a smaller alignment: 100 is a 4-byte step inside [0, 4096)
+        CHECK(sc.size() == 1 && sc[0].size == 4096 && (sc[0].members == std::vector<size_t>{1, 4}) && sc[0].at[1] == 100);
+    }
+
     // texture aliasing
     auto tb = [](uint64_t tex, uint32_t mip, uint32_t mips, uint32_t layer, uint32_t layers, bool w) {
         AliasTexBinding t;

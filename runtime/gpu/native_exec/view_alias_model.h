@@ -176,6 +176,47 @@ inline AliasPlan plan_alias_copies(const std::vector<AliasBinding>& v) {
     return p;
 }
 
+// Several read-only bindings of one dispatch copied from the same buffer (the translator often binds a few SRVs of
+// one big buffer next to the UAV that writes it): one copy can serve them all. All of them read the buffer as it is
+// before the dispatch and none of them writes, so binding a sub-range of one copy gives every binding the same bytes
+// as its own copy. A binding joins a copy when its range overlaps or touches the copy's (so the copy never spans a
+// gap nobody reads) and it starts a multiple of `align` bytes (minStorageBufferOffsetAlignment) after the copy.
+struct SharedCopy {
+    uint64_t buffer = 0, offset = 0, size = 0;  // the range copied
+    std::vector<size_t> members;                // indexes into the bindings, in offset order
+    std::vector<uint64_t> at;                   // each member's offset inside the copy (a multiple of align)
+};
+
+inline std::vector<SharedCopy> plan_shared_copies(const std::vector<AliasBinding>& v, const std::vector<size_t>& copy,
+                                                  uint64_t align) {
+    std::vector<size_t> order = copy;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (v[a].buffer != v[b].buffer) return v[a].buffer < v[b].buffer;
+        if (v[a].offset != v[b].offset) return v[a].offset < v[b].offset;
+        return a < b;
+    });
+    std::vector<SharedCopy> out;
+    if (align == 0) align = 1;
+    for (size_t i : order) {
+        const AliasBinding& b = v[i];
+        SharedCopy* hit = nullptr;
+        for (SharedCopy& s : out)  // the open copies of this buffer (few per dispatch)
+            if (s.buffer == b.buffer && b.offset >= s.offset && b.offset <= s.offset + s.size &&
+                (b.offset - s.offset) % align == 0) {
+                hit = &s;
+                break;
+            }
+        if (!hit) {
+            out.push_back({b.buffer, b.offset, 0, {}, {}});
+            hit = &out.back();
+        }
+        hit->members.push_back(i);
+        hit->at.push_back(b.offset - hit->offset);
+        hit->size = std::max(hit->size, b.offset + b.size - hit->offset);
+    }
+    return out;
+}
+
 // One texture binding of a dispatch (a subresource range of a texture, used as sampled / read-only storage
 // or as a writable storage texture).
 struct AliasTexBinding {

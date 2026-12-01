@@ -7,7 +7,7 @@
 //   - early submits at pass boundaries (submit_budget_ns / submit_worst_budget_ns, driven by fake gpu_time estimates),
 //   - the same stream with the limits off,
 // on a chain of tiny dispatches (direct, indirect with GPU-written args, in-place storage aliasing, repeated without
-// any state change) and on that chain interleaved with draws that read the buffers the compute writes. The third group
+// any state change, two read-only views of a buffer the dispatch writes: shared alias copies on and off) and on that chain interleaved with draws that read the buffers the compute writes. The third group
 // builds the pipelines live, from a pipeline-replay file, and while the replay is still compiling (joined): the output
 // must be identical. Needs no game data. Skips (exit 77) without an adapter. A few seconds on WARP.
 #include <chrono>
@@ -75,7 +75,9 @@ void create_layouts(gpu::CommandEncoder& enc, uint32_t bgl_id, uint32_t pl_id, c
     append(pl, bgl_id);
     emit(enc, GpuOpcode::CreatePipelineLayout, pl);
 }
-void create_bind_group(gpu::CommandEncoder& enc, uint32_t id, uint32_t layout, const std::vector<uint32_t>& buffers) {
+// buffers[i] at binding i; ranges[i] (when given) = {offset, size} of that binding, else the whole buffer.
+void create_bind_group(gpu::CommandEncoder& enc, uint32_t id, uint32_t layout, const std::vector<uint32_t>& buffers,
+                       const std::vector<std::pair<uint64_t, uint64_t>>& ranges = {}) {
     std::vector<uint8_t> v;
     append(v, GpuCreateBindGroup2Payload{id, layout, static_cast<uint32_t>(buffers.size()), 0});
     for (uint32_t b = 0; b < buffers.size(); ++b) {
@@ -84,6 +86,10 @@ void create_bind_group(gpu::CommandEncoder& enc, uint32_t id, uint32_t layout, c
         e.binding = b;
         e.resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
         e.resource_id = buffers[b];
+        if (b < ranges.size()) {
+            e.offset = ranges[b].first;
+            e.size = ranges[b].second;
+        }
         append(v, e);
     }
     emit(enc, GpuOpcode::CreateBindGroup2, v);
@@ -141,6 +147,18 @@ const char* kInplace = R"(
   dst[i] = src[i] * 5u + 7u;
 }
 )";
+// Two read-only views of the buffer it writes: `lo` the whole 128 words, `hi` its second half (offset 256). Both read
+// the buffer as it was before the dispatch (alias copies; shared into one copy with alias_share_copies), so the
+// neighbour word another invocation overwrites is still the old one.
+const char* kShared = R"(
+@group(0) @binding(0) var<storage, read> lo: array<u32>;
+@group(0) @binding(1) var<storage, read> hi: array<u32>;
+@group(0) @binding(2) var<storage, read_write> dst: array<u32>;
+@compute @workgroup_size(32) fn cs_main(@builtin(global_invocation_id) g: vec3u) {
+  let i = g.x;
+  dst[i] = lo[i] * 3u + hi[(i + 7u) & 63u] + lo[(i + 1u) & 127u];
+}
+)";
 // One 8x8 cell of the 64x32 target per draw (instance = cell), coloured by the word `colors[cell]` the compute wrote.
 const char* kCellVs = R"(
 struct VOut { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) cell: u32 };
@@ -162,7 +180,8 @@ const char* kCellFs = R"(
 )";
 
 constexpr uint64_t kHashStep = 0x00c0de0000000001ull, kHashWriter = 0x00c0de0000000002ull,
-                   kHashInplace = 0x00c0de0000000003ull, kHashVs = 0x00c0de0000000004ull, kHashFs = 0x00c0de0000000005ull;
+                   kHashInplace = 0x00c0de0000000003ull, kHashVs = 0x00c0de0000000004ull, kHashFs = 0x00c0de0000000005ull,
+                   kHashShared = 0x00c0de0000000006ull;
 
 std::string hash_text(uint64_t h) {
     char b[24];
@@ -177,9 +196,9 @@ bool write_pack(const std::string& path) {
         const char* wgsl;
     };
     const E es[] = {{kHashStep, 3, kStep},     {kHashWriter, 3, kWriter}, {kHashInplace, 3, kInplace},
-                    {kHashVs, 1, kCellVs},     {kHashFs, 2, kCellFs}};
-    std::vector<uint8_t> pack = {'W', 'G', 'P', 'K', 1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0};
-    uint32_t offset = 16 + 20 * 5;
+                    {kHashVs, 1, kCellVs},     {kHashFs, 2, kCellFs},     {kHashShared, 3, kShared}};
+    std::vector<uint8_t> pack = {'W', 'G', 'P', 'K', 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0};
+    uint32_t offset = 16 + 20 * 6;
     for (const E& e : es) {
         append(pack, e.hash);
         pack.push_back(e.stage);
@@ -198,10 +217,12 @@ bool write_pack(const std::string& path) {
 }
 
 // ---- resource ids ----
-constexpr uint32_t kBuf[2] = {100, 101}, kArgs = 102;
-constexpr uint32_t kCsStep = 110, kCsWriter = 111, kCsInplace = 112, kVs = 113, kFs = 114;
-constexpr uint32_t kBglC = 120, kPlC = 121, kBglD = 122, kPlD = 123;
-constexpr uint32_t kPipeStep = 130, kPipeWriter = 131, kPipeInplace = 132, kPipeDraw = 133;
+constexpr uint32_t kBuf[2] = {100, 101}, kArgs = 102, kBig = 103;
+constexpr uint32_t kBigWords = 128;
+constexpr uint32_t kCsStep = 110, kCsWriter = 111, kCsInplace = 112, kVs = 113, kFs = 114, kCsShared = 115;
+constexpr uint32_t kBglC = 120, kPlC = 121, kBglD = 122, kPlD = 123, kBglS = 124, kPlS = 125;
+constexpr uint32_t kPipeStep = 130, kPipeWriter = 131, kPipeInplace = 132, kPipeDraw = 133, kPipeShared = 134;
+constexpr uint32_t kBgShared = 148;
 // bind groups: step (cur -> other), in-place (cur, cur), writer (cur -> args), draw (colors = buf)
 constexpr uint32_t kBgStep[2] = {140, 141}, kBgInplace[2] = {142, 143}, kBgWriter[2] = {144, 145}, kBgDraw[2] = {146, 147};
 
@@ -232,17 +253,28 @@ gpu::CommandEncoder setup_stream() {
     s.create_buffer(kBuf[1], usage, kWords * 4);
     s.write_buffer(kBuf[0], 0, a, sizeof a);
     s.write_buffer(kBuf[1], 0, b, sizeof b);
+    uint32_t big[kBigWords];
+    for (uint32_t i = 0; i < kBigWords; ++i) big[i] = i * 40503u + 17u;
+    s.create_buffer(kBig, usage, kBigWords * 4);
+    s.write_buffer(kBig, 0, big, sizeof big);
     s.create_buffer(kArgs, GpuBufferUsage::Storage | GpuBufferUsage::Indirect | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 12);
     s.create_shader_module(kCsStep, GpuShaderStage::Compute, hash_text(kHashStep).c_str());
     s.create_shader_module(kCsWriter, GpuShaderStage::Compute, hash_text(kHashWriter).c_str());
     s.create_shader_module(kCsInplace, GpuShaderStage::Compute, hash_text(kHashInplace).c_str());
     s.create_shader_module(kVs, GpuShaderStage::Vertex, hash_text(kHashVs).c_str());
     s.create_shader_module(kFs, GpuShaderStage::Fragment, hash_text(kHashFs).c_str());
+    s.create_shader_module(kCsShared, GpuShaderStage::Compute, hash_text(kHashShared).c_str());
     create_layouts(s, kBglC, kPlC, {layout_entry(0, GpuShaderStageBits::Compute, 2), layout_entry(1, GpuShaderStageBits::Compute, 1)});
     create_layouts(s, kBglD, kPlD, {layout_entry(0, GpuShaderStageBits::Fragment, 2)});
     compute_pipeline(s, kPipeStep, kCsStep, kPlC);
     compute_pipeline(s, kPipeWriter, kCsWriter, kPlC);
     compute_pipeline(s, kPipeInplace, kCsInplace, kPlC);
+    create_layouts(s, kBglS, kPlS,
+                   {layout_entry(0, GpuShaderStageBits::Compute, 2), layout_entry(1, GpuShaderStageBits::Compute, 2),
+                    layout_entry(2, GpuShaderStageBits::Compute, 1)});
+    compute_pipeline(s, kPipeShared, kCsShared, kPlS);
+    create_bind_group(s, kBgShared, kBglS, {kBig, kBig, kBig},
+                      {{0, kBigWords * 4}, {kBigWords * 2, kBigWords * 2}, {0, kBigWords * 4}});
     emit(s, GpuOpcode::CreateRenderPipeline2, bytes_of(cell_pipeline()));
     for (int c = 0; c < 2; ++c) {
         create_bind_group(s, kBgStep[c], kBglC, {kBuf[c], kBuf[1 - c]});
@@ -257,6 +289,7 @@ gpu::CommandEncoder setup_stream() {
 struct Stream {
     gpu::CommandEncoder f;
     uint32_t v[2][kWords];
+    uint32_t big[kBigWords];
     int cur = 0;  // the buffer the last step wrote (the next step reads it)
     uint32_t dispatches = 0;
     uint32_t rng = 12345;
@@ -270,6 +303,7 @@ struct Stream {
             v[0][i] = i * 2654435761u ^ 0x9e3779b9u;
             v[1][i] = i + 1000u;
         }
+        for (uint32_t i = 0; i < kBigWords; ++i) big[i] = i * 40503u + 17u;
         image.assign(kW * kH * 4, 0);
     }
     uint32_t next() {
@@ -317,9 +351,22 @@ struct Stream {
         for (uint32_t i = 0; i < 32 * wg; ++i) v[cur][i] = v[cur][i] * 5u + 7u;
         last_step_wg = 0;
     }
+    void shared(uint32_t wg) {
+        state(kPipeShared, kBgShared);
+        f.dispatch_compute(wg, 1, 1);
+        ++dispatches;
+        uint32_t old[kBigWords];
+        std::memcpy(old, big, sizeof old);
+        for (uint32_t i = 0; i < 32 * wg; ++i) big[i] = old[i] * 3u + old[64 + ((i + 7u) & 63u)] + old[(i + 1u) & 127u];
+        last_step_wg = 0;
+    }
     void random_op() {
         const uint32_t r = next();
         const uint32_t wg = 1 + ((r >> 4) & 1);
+        if ((r >> 12) % 5 == 0) {  // a fifth of the ops: the shared-view dispatch, 1-4 workgroups
+            shared(1 + ((r >> 5) & 3));
+            return;
+        }
         switch (r % 7) {
             case 0: case 1: step(wg); break;
             case 2: case 3: indirect_step(); break;
@@ -362,11 +409,12 @@ struct Cfg {
     bool async = false;         // async pipelines + a replay file
     uint32_t replay_threads = 0;
     bool wait_replay = false;
+    bool alias_share = false;  // alias_share_copies
 };
 
 struct Result {
     bool ok = false;
-    std::vector<uint8_t> a, b, image;
+    std::vector<uint8_t> a, b, big, image;
     ExecutorStats stats;
     std::string json;
 };
@@ -402,6 +450,7 @@ Result run(const Cfg& cfg, bool draws, int* skip, bool print = true) {
     o.split_passes = cfg.split_passes;
     o.submit_budget_ns = cfg.budget_ns;
     o.submit_worst_budget_ns = cfg.worst_ns;
+    o.alias_share_copies = cfg.alias_share;
     if (cfg.async) {
         o.async_pipelines = true;
         o.pipeline_replay = kReplayFile;
@@ -467,15 +516,19 @@ Result run(const Cfg& cfg, bool draws, int* skip, bool print = true) {
         for (const std::string& e : r.stats.device_error_log) std::fprintf(stderr, "  %s\n", e.c_str());
     }
     CHECK(r.stats.storage_alias_copies > 0);  // the in-place dispatches (one buffer bound read-only and writable) go through copies
+    CHECK(r.stats.storage_alias_shareable > 0);  // the shared-view dispatches: two read-only views of one written buffer
+    CHECK(r.stats.storage_alias_shared == (cfg.alias_share ? r.stats.storage_alias_shareable : 0));
     CHECK(r.stats.storage_alias_unfixable == 0 && r.stats.skip_usage_rw_buffer == 0 && r.stats.skip_usage_alias_buffer == 0);
     CHECK(r.stats.dispatches == s.dispatches);
     CHECK(r.stats.dispatches_skipped == 0);
     CHECK(!ex->faulted());
-    r.ok = ex->read_buffer(kBuf[0], 0, kWords * 4, &r.a, &err) && ex->read_buffer(kBuf[1], 0, kWords * 4, &r.b, &err);
+    r.ok = ex->read_buffer(kBuf[0], 0, kWords * 4, &r.a, &err) && ex->read_buffer(kBuf[1], 0, kWords * 4, &r.b, &err) &&
+           ex->read_buffer(kBig, 0, kBigWords * 4, &r.big, &err);
     CHECK(r.ok);
     if (r.ok) {
         CHECK(std::memcmp(r.a.data(), s.v[0], kWords * 4) == 0);
         CHECK(std::memcmp(r.b.data(), s.v[1], kWords * 4) == 0);
+        CHECK(std::memcmp(r.big.data(), s.big, kBigWords * 4) == 0);
     }
     if (draws) {
         FrameImage img;
@@ -502,7 +555,9 @@ Result run(const Cfg& cfg, bool draws, int* skip, bool print = true) {
     return r;
 }
 
-bool same(const Result& x, const Result& y) { return x.ok && y.ok && x.a == y.a && x.b == y.b && x.image == y.image; }
+bool same(const Result& x, const Result& y) {
+    return x.ok && y.ok && x.a == y.a && x.b == y.b && x.big == y.big && x.image == y.image;
+}
 
 // ---- 1. the dispatch chain, 2. the chain interleaved with draws: limits off vs split / cut ----
 void test_splits(bool draws, int* skip) {
@@ -552,6 +607,21 @@ void test_splits(bool draws, int* skip) {
         const Result r = run(c, draws, skip);
         CHECK(r.stats.submit_worst_splits > 0);
         CHECK(r.stats.submits_tracked > base.stats.submits_tracked);
+        CHECK(same(base, r));
+    }
+    {
+        Cfg c{"shared alias copies"};
+        c.alias_share = true;
+        const Result r = run(c, draws, skip);
+        CHECK(r.stats.storage_alias_shared > 0);
+        CHECK(r.stats.storage_alias_copy_bytes < base.stats.storage_alias_copy_bytes);
+        CHECK(same(base, r));
+    }
+    {
+        Cfg c{"shared copies + 1 per pass"};
+        c.alias_share = true;
+        c.pass_max = 1;
+        const Result r = run(c, draws, skip);
         CHECK(same(base, r));
     }
     {

@@ -179,6 +179,10 @@ struct ExecutorOptions {
     // (DXGI_ERROR_DEVICE_HUNG at ~90-98 s, then the device is lost for good); with them off the same build
     // runs past 170 s. Off, such a conflict is left to the buffer aliasing pass (resolve_buffer_aliases).
     bool usage_snapshots = false;
+    // Shared alias copies (opt-in, PG6_ALIAS_SHARE=1; plan_shared_copies in view_alias_model.h): read-only buffer
+    // bindings of one dispatch that resolve_buffer_aliases binds through copies of the same buffer share one copy when
+    // their ranges overlap / touch at a minStorageBufferOffsetAlignment step (one kernel instead of one per binding).
+    bool alias_share_copies = false;
     // With usage_snapshots off, small snapshots are still taken where nothing cheaper exists (a render draw's
     // read side, a compute read of a buffer range the dispatch does not write): at most `cap` bytes each and
     // `budget` bytes per command encoder. A conflict left after that skips the draw / dispatch (counted by
@@ -598,6 +602,15 @@ struct ExecutorStats {
     uint64_t storage_alias_unfixable_buf_range = 0;    // buffer copy impossible: zero words / range past the buffer end
     uint64_t storage_alias_twin_writers = 0;  // later writable buffer bindings run on a scratch copy whose changed words are merged back
     uint64_t storage_alias_copy_dispatches = 0;  // copies / merges done by a compute kernel inside the pass (no split)
+    // Alias copies by bytes; with alias_share_copies, the read-only bindings served by another binding's copy (no kernel
+    // of their own) and the bytes they did not copy. Counted with the option off too (what it would share), as
+    // storage_alias_shareable / _bytes.
+    uint64_t storage_alias_copy_bytes = 0;
+    uint64_t storage_alias_shared = 0, storage_alias_shared_bytes = 0;
+    uint64_t storage_alias_shareable = 0, storage_alias_shareable_bytes = 0;
+    // A copy of the same buffer range as one taken for the previous dispatch that copied (measurement only: the
+    // dispatch between them may have written the range, so it is never reused).
+    uint64_t storage_alias_repeat_prev = 0, storage_alias_repeat_prev_bytes = 0;
     uint64_t storage_tex_alias_copies = 0;  // texture bindings overlapping a storage-texture write, bound through a twin texture
     uint64_t storage_tex_alias_restarts = 0;  // compute passes split to take texture twins
     uint64_t bind_group_depth_layout_dummies = 0;  // depth view vs float/sint/uint layout entry (or the reverse): dummy bound
