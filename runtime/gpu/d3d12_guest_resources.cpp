@@ -1031,18 +1031,29 @@ void Device::track_guest_texture(const TrackedTexture& tex) {
     }
 }
 
-void Device::untrack_guest_texture(uint32_t resource_id) {
-    texture_budget().unregister_texture(resource_id);
-    std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
-    texture_slot_index_.remove(texture_slot_key(resource_id));
-    texture_watch_index_.remove(texture_slot_key(resource_id));
-    if (const auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
-        // A shrunk host texture is counted at its capped size; its owner note_destroyed()s the full size.
-        texture_budget().note_shrunk_released(it->second.host_saved_bytes);
-        tracked_textures_.erase(it);
+void Device::untrack_guest_texture(uint32_t resource_id, uint64_t destroy_budget_bytes) {
+    uint64_t saved_bytes = 0;
+    {
+        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        texture_slot_index_.remove(texture_slot_key(resource_id));
+        texture_watch_index_.remove(texture_slot_key(resource_id));
+        if (const auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
+            // A shrunk host texture is counted at its capped size; its owner note_destroyed()s the full size.
+            saved_bytes = it->second.host_saved_bytes;
+            tracked_textures_.erase(it);
+        }
+        copy_destinations_.erase(resource_id);
+        readback_owned_.erase(resource_id);
     }
-    copy_destinations_.erase(resource_id);
-    readback_owned_.erase(resource_id);
+    if (saved_bytes != 0) {
+        texture_budget().note_shrunk_released(saved_bytes);
+    }
+    // Call note_destroyed() BEFORE unregister_texture() so pending textures drop used_ before
+    // pending_ and host_used() (used_ - pending_) never momentarily spikes.
+    if (destroy_budget_bytes != 0) {
+        texture_budget().note_destroyed(destroy_budget_bytes);
+    }
+    texture_budget().unregister_texture(resource_id);
 }
 
 void Device::note_texture_readback_pending(uint32_t resource_id) {
@@ -2159,7 +2170,7 @@ void Device::note_address_texture_evicted(const AddressTextureKey& key) {
 
 uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, uint32_t width, uint32_t height,
                                         uint32_t depth, uint32_t mip_levels, uint32_t d3d12_layout,
-                                        GpuTextureDimension dim, bool uav) {
+                                        GpuTextureDimension dim, bool uav, bool defer_if_enabled) {
     if (gpu_va == 0 || width < 1u || height < 1u || width > 16384u || height > 16384u) {
         return 0;
     }
@@ -2216,133 +2227,156 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
         texture_budget().touch_texture(it->second.id, cur_frame);
         return it->second.id;
     }
+    const bool defer_this = defer_if_enabled && options_.defer_gpu_objects;
     // O36 / G70 (#691) / G82 (#1747): VRAM-budget LRU reclamation + bounded count LRU.
     // Reclaim cold address textures when VRAM pressure crosses the hysteresis trigger threshold,
     // then enforce the entry count ceiling. Prefer evicting textures not used in the current frame,
     // and defer DestroyResource until after Present for any in-frame victim.
     CommandEncoder drop;
     bridge_->advance_present_frame(presents(), drop);
-    // Parked large textures stay counted in the budget: give them back before the use nears the
-    // size-cap tiers or LRU reclamation, so they never cost a live texture its top levels.
-    if (const uint64_t parked_large = large_texture_pool().stats().parked_bytes; parked_large != 0) {
-        const TextureBudgetStats tb = texture_budget().stats();
-        const uint64_t limit = tb.budget_bytes / 100u * kLargeTexturePoolBudgetPercent;
-        if (tb.budget_bytes != 0 && tb.used_bytes + chain_bytes > limit) {
-            const uint64_t over = tb.used_bytes + chain_bytes - limit;
-            std::vector<uint32_t> ids;
-            std::vector<uint64_t> bytes;
-            large_texture_pool().trim(UINT32_MAX, parked_large - std::min(parked_large, over), &ids, &bytes);
-            for (size_t i = 0; i < ids.size(); ++i) {
-                texture_budget().note_destroyed(bytes[i]);
-            }
-            bridge_->unregister_resources(ids);
-            for (const uint32_t id : ids) {
-                bridge_->destroy_or_defer_resource(id, drop);
-            }
-        }
-    }
-    if (const uint64_t reclaim_goal = texture_budget().bytes_to_reclaim(chain_bytes); reclaim_goal != 0u) {
-        constexpr uint32_t kLruReclaimMaxCandidates = 512u;
-        // One bind-group invalidation pass for all victims (unregister_resources), not one per victim.
-        std::vector<uint32_t> victim_ids;
-        auto evict_pass = [&](uint64_t goal, uint64_t min_age_frames) -> size_t {
-            const std::vector<LruEvictCandidate> candidates =
-                texture_budget().select_eviction_candidates(cur_frame, goal, kLruReclaimMaxCandidates, min_age_frames);
-            if (candidates.empty()) {
-                return 0u;
-            }
-            victim_ids.reserve(victim_ids.size() + candidates.size());
-            size_t evicted = 0u;
-            for (const LruEvictCandidate& cand : candidates) {
-                if (bridge_->is_resource_used_in_frame(cand.resource_id) ||
-                    bridge_->is_resource_recorded(cand.resource_id)) {
-                    continue;
-                }
-                const auto key_it = address_texture_keys_.find(cand.resource_id);
-                const auto victim_it = key_it != address_texture_keys_.end() ? address_textures_.find(key_it->second)
-                                                                             : address_textures_.end();
-                if (victim_it == address_textures_.end() || victim_it->second.id != cand.resource_id) {
-                    continue;
-                }
-                const uint32_t victim = victim_it->second.id;
-                const uint64_t victim_bytes = victim_it->second.budget_bytes;
-                note_address_texture_evicted(victim_it->first);
-                address_texture_keys_.erase(victim);
-                address_textures_.erase(victim_it);
-                untrack_guest_texture(victim);
-                if (victim_bytes != 0) {
-                    texture_budget().note_destroyed(victim_bytes);
-                }
-                texture_budget().note_lru_evicted(victim, victim_bytes != 0 ? victim_bytes : cand.bytes);
-                victim_ids.push_back(victim);
-                ++evicted;
-            }
-            return evicted;
-        };
-        auto is_critical_or_over_budget = [&]() -> bool {
-            if (texture_budget().current_pressure_tier() == BudgetPressureTier::Critical) {
-                return true;
-            }
+    // A deferred descriptor allocates no host texture yet (resident = false), so it must not trim
+    // parked pool textures or trigger VRAM-pressure eviction of live resident textures.
+    if (!defer_this) {
+        // Parked large textures stay counted in the budget: give them back before the use nears the
+        // size-cap tiers or LRU reclamation, so they never cost a live texture its top levels.
+        if (const uint64_t parked_large = large_texture_pool().stats().parked_bytes; parked_large != 0) {
             const TextureBudgetStats tb = texture_budget().stats();
-            return tb.budget_bytes != 0u &&
-                   (tb.used_bytes >= tb.budget_bytes || chain_bytes >= tb.budget_bytes - tb.used_bytes);
-        };
-
-        // Pass 1: evict up to 512 cold LRU textures (age >= kTextureLruDefaultProtectFrames).
-        const size_t first_evicted = evict_pass(reclaim_goal, kTextureLruDefaultProtectFrames);
-
-        // Pass 2: if small textures saturated the first 512-victim pass under Critical / over-budget
-        // pressure, retry once on older textures before touching same-frame descriptor-only textures.
-        if (first_evicted > 0u) {
-            if (const uint64_t retry_goal = texture_budget().bytes_to_reclaim(chain_bytes);
-                retry_goal != 0u && is_critical_or_over_budget()) {
-                (void)evict_pass(retry_goal, kTextureLruDefaultProtectFrames);
-            }
-        }
-
-        // Pass 3: during a single-frame 3D world-load burst, hundreds of descriptor-only address
-        // textures may be created on `cur_frame` without ever being bound to a draw. Under Critical
-        // pressure (or projected >= budget), fall back to `min_age_frames = 0` while still strictly
-        // protecting every in-frame / recorded-command-list texture via `bridge_`.
-        if (const uint64_t remaining_goal = texture_budget().bytes_to_reclaim(chain_bytes);
-            remaining_goal != 0u && is_critical_or_over_budget()) {
-            const size_t burst_evicted = evict_pass(remaining_goal, /*min_age_frames=*/0u);
-            if (burst_evicted > 0u) {
-                if (const uint64_t burst_retry_goal = texture_budget().bytes_to_reclaim(chain_bytes);
-                    burst_retry_goal != 0u && is_critical_or_over_budget()) {
-                    (void)evict_pass(burst_retry_goal, /*min_age_frames=*/0u);
+            const uint64_t limit = tb.budget_bytes / 100u * kLargeTexturePoolBudgetPercent;
+            if (tb.budget_bytes != 0 && tb.used_bytes + chain_bytes > limit) {
+                const uint64_t over = tb.used_bytes + chain_bytes - limit;
+                std::vector<uint32_t> ids;
+                std::vector<uint64_t> bytes;
+                large_texture_pool().trim(UINT32_MAX, parked_large - std::min(parked_large, over), &ids, &bytes);
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    texture_budget().note_destroyed(bytes[i]);
+                }
+                bridge_->unregister_resources(ids);
+                for (const uint32_t id : ids) {
+                    bridge_->destroy_or_defer_resource(id, drop);
                 }
             }
         }
+        if (const uint64_t reclaim_goal = texture_budget().bytes_to_reclaim(chain_bytes); reclaim_goal != 0u) {
+            constexpr uint32_t kLruReclaimMaxCandidates = 512u;
+            // One bind-group invalidation pass for all victims (unregister_resources), not one per victim.
+            std::vector<uint32_t> victim_ids;
+            auto evict_pass = [&](uint64_t goal, uint64_t min_age_frames) -> size_t {
+                const std::vector<LruEvictCandidate> candidates =
+                    texture_budget().select_eviction_candidates(cur_frame, goal, kLruReclaimMaxCandidates, min_age_frames);
+                if (candidates.empty()) {
+                    return 0u;
+                }
+                victim_ids.reserve(victim_ids.size() + candidates.size());
+                size_t evicted = 0u;
+                for (const LruEvictCandidate& cand : candidates) {
+                    if (bridge_->is_resource_used_in_frame(cand.resource_id) ||
+                        bridge_->is_resource_recorded(cand.resource_id)) {
+                        continue;
+                    }
+                    const auto key_it = address_texture_keys_.find(cand.resource_id);
+                    const auto victim_it = key_it != address_texture_keys_.end() ? address_textures_.find(key_it->second)
+                                                                                 : address_textures_.end();
+                    if (victim_it == address_textures_.end() || victim_it->second.id != cand.resource_id) {
+                        continue;
+                    }
+                    const uint32_t victim = victim_it->second.id;
+                    const uint64_t victim_bytes = victim_it->second.budget_bytes;
+                    note_address_texture_evicted(victim_it->first);
+                    address_texture_keys_.erase(victim);
+                    address_textures_.erase(victim_it);
+                    untrack_guest_texture(victim, victim_bytes);
+                    texture_budget().note_lru_evicted(victim, victim_bytes != 0 ? victim_bytes : cand.bytes);
+                    victim_ids.push_back(victim);
+                    ++evicted;
+                }
+                return evicted;
+            };
+            auto is_critical_or_over_budget = [&]() -> bool {
+                if (texture_budget().current_pressure_tier() == BudgetPressureTier::Critical) {
+                    return true;
+                }
+                const TextureBudgetStats tb = texture_budget().stats();
+                return tb.budget_bytes != 0u &&
+                       (tb.used_bytes >= tb.budget_bytes || chain_bytes >= tb.budget_bytes - tb.used_bytes);
+            };
 
-        if (!victim_ids.empty()) {
-            bridge_->unregister_resources(victim_ids);
-            for (const uint32_t victim : victim_ids) {
-                bridge_->destroy_or_defer_resource(victim, drop);
+            // Pass 1: evict up to 512 cold LRU textures (age >= kTextureLruDefaultProtectFrames).
+            const size_t first_evicted = evict_pass(reclaim_goal, kTextureLruDefaultProtectFrames);
+
+            // Pass 2: if small textures saturated the first 512-victim pass under Critical / over-budget
+            // pressure, retry once on older textures before touching same-frame descriptor-only textures.
+            if (first_evicted > 0u) {
+                if (const uint64_t retry_goal = texture_budget().bytes_to_reclaim(chain_bytes);
+                    retry_goal != 0u && is_critical_or_over_budget()) {
+                    (void)evict_pass(retry_goal, kTextureLruDefaultProtectFrames);
+                }
+            }
+
+            // Pass 3: during a single-frame 3D world-load burst, hundreds of descriptor-only address
+            // textures may be created on `cur_frame` without ever being bound to a draw. Under Critical
+            // pressure (or projected >= budget), fall back to `min_age_frames = 0` while still strictly
+            // protecting every in-frame / recorded-command-list texture via `bridge_`.
+            if (const uint64_t remaining_goal = texture_budget().bytes_to_reclaim(chain_bytes);
+                remaining_goal != 0u && is_critical_or_over_budget()) {
+                const size_t burst_evicted = evict_pass(remaining_goal, /*min_age_frames=*/0u);
+                if (burst_evicted > 0u) {
+                    if (const uint64_t burst_retry_goal = texture_budget().bytes_to_reclaim(chain_bytes);
+                        burst_retry_goal != 0u && is_critical_or_over_budget()) {
+                        (void)evict_pass(burst_retry_goal, /*min_age_frames=*/0u);
+                    }
+                }
+            }
+
+            if (!victim_ids.empty()) {
+                bridge_->unregister_resources(victim_ids);
+                for (const uint32_t victim : victim_ids) {
+                    bridge_->destroy_or_defer_resource(victim, drop);
+                }
             }
         }
     }
     if (address_textures_.size() >= kMaxAddressTextures) {
         // Drop the least recently used down to kMaxAddressTextures - kAddressTextureEvictBatch in one
-        // pass, preferring textures the frame being recorded does not reference.
+        // pass, preferring:
+        //   1. textures not referenced by the frame being recorded (!in_frame),
+        //   2. pending (deferred, never-created) descriptors before resident host textures,
+        //   3. oldest last_use first.
         struct Candidate {
             decltype(address_textures_)::iterator it;
             bool in_frame;
+            bool pending;
             uint64_t use;
         };
         std::vector<Candidate> candidates;
+        std::vector<uint32_t> scan_ids;
         candidates.reserve(address_textures_.size());
+        scan_ids.reserve(address_textures_.size());
         {
             const bridge::StateBridgeDevice::ResourceUseScan use_scan(*bridge_);
             for (auto i = address_textures_.begin(); i != address_textures_.end(); ++i) {
-                candidates.push_back(Candidate{i, use_scan.in_frame(i->second.id),
-                                               std::max(i->second.last_use, use_scan.last_use_tick(i->second.id))});
+                const uint32_t cid = i->second.id;
+                scan_ids.push_back(cid);
+                candidates.push_back(Candidate{i, use_scan.in_frame(cid), false,
+                                               std::max(i->second.last_use, use_scan.last_use_tick(cid))});
+            }
+        }
+        {
+            std::vector<uint8_t> pending_flags(scan_ids.size(), 0u);
+            query_deferred_creates(scan_ids, pending_flags.data());
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                candidates[i].pending = pending_flags[i] != 0u;
             }
         }
         const size_t keep = kMaxAddressTextures - std::min(kAddressTextureEvictBatch, kMaxAddressTextures);
         const size_t n_evict = std::min(candidates.size(), candidates.size() - std::min(candidates.size(), keep) + 1u);
         const auto older = [](const Candidate& a, const Candidate& b) {
-            return a.in_frame != b.in_frame ? !a.in_frame : a.use < b.use;
+            if (a.in_frame != b.in_frame) {
+                return !a.in_frame;
+            }
+            if (a.pending != b.pending) {
+                return a.pending;
+            }
+            return a.use < b.use;
         };
         std::partial_sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(n_evict),
                           candidates.end(), older);
@@ -2350,6 +2384,8 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             uint32_t id;
             AddressTextureEntry entry;
             bool in_frame;
+            bool recorded;
+            bool pending;
             bool shrunk;  // host texture re-created at a capped size: not the shape it is keyed by
         };
         std::vector<Victim> victims;
@@ -2358,7 +2394,8 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
         victim_ids.reserve(n_evict);
         for (size_t v = 0; v < n_evict; ++v) {
             const auto oldest = candidates[v].it;
-            Victim victim{oldest->second.id, oldest->second, candidates[v].in_frame, false};
+            Victim victim{oldest->second.id, oldest->second, candidates[v].in_frame,
+                          bridge_->is_resource_recorded(oldest->second.id), candidates[v].pending, false};
             {
                 std::lock_guard<std::mutex> tracked_lock(tracked_textures_mutex_);
                 const auto t = tracked_textures_.find(victim.id);
@@ -2369,33 +2406,59 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             note_address_texture_evicted(oldest->first);
             address_texture_keys_.erase(victim.id);
             address_textures_.erase(oldest);
-            untrack_guest_texture(victim.id);
             victims.push_back(victim);
             victim_ids.push_back(victim.id);
         }
         bridge_->unregister_resources(victim_ids);
+        // Cancel still-deferred creates for victims not referenced by the current frame or any
+        // recorded command list under a single submit_mutex_ lock.
+        std::vector<uint32_t> cancel_ids;
+        cancel_ids.reserve(victims.size());
+        for (const Victim& victim : victims) {
+            if (victim.pending && !victim.in_frame && !victim.recorded) {
+                cancel_ids.push_back(victim.id);
+            }
+        }
+        std::vector<uint8_t> cancelled_flags(cancel_ids.size(), 0u);
+        if (!cancel_ids.empty()) {
+            cancel_deferred_creates(cancel_ids, cancelled_flags.data());
+        }
+        size_t cancel_idx = 0u;
         std::vector<uint32_t> pool_evicted;
         std::vector<uint64_t> pool_evicted_bytes;
         for (const Victim& victim : victims) {
-            // Backlog 38: a texture not referenced by the frame being recorded is parked for reuse
-            // instead of destroyed (it stays counted in the texture budget while parked). Chains over
-            // 64 KiB go to the large pool, only when the consumer zeroes reused textures on the GPU.
-            if (!victim.in_frame && victim.entry.budget_bytes != 0 && !victim.shrunk &&
+            if (victim.pending) {
+                const bool cancelled =
+                    (!victim.in_frame && !victim.recorded) && (cancelled_flags[cancel_idx++] != 0u);
+                // Never park a deferred texture (nor one that concurrently materialized right before
+                // eviction) into a texture pool. Untrack with destroy_budget_bytes so note_destroyed
+                // runs before unregister_texture and host_used() never spikes.
+                untrack_guest_texture(victim.id, victim.entry.budget_bytes);
+                if (!cancelled) {
+                    bridge_->destroy_or_defer_resource(victim.id, drop);
+                }
+                continue;
+            }
+            // Backlog 38: a resident texture not referenced by the frame being recorded is parked
+            // for reuse instead of destroyed (it stays counted in the texture budget while parked).
+            // Chains over 64 KiB go to the large pool, only when the consumer zeroes reused textures
+            // on the GPU.
+            if (!victim.in_frame && !victim.recorded && victim.entry.budget_bytes != 0 && !victim.shrunk &&
                 texture_pool_for(victim.entry.budget_bytes)
                     .release(victim.entry.shape, victim.id, victim.entry.budget_bytes, &pool_evicted,
                              &pool_evicted_bytes)) {
+                untrack_guest_texture(victim.id);
                 continue;
             }
+            untrack_guest_texture(victim.id, victim.entry.budget_bytes);
             if (victim.entry.budget_bytes != 0) {
-                texture_budget().note_destroyed(victim.entry.budget_bytes);
                 texture_budget().note_lru_evicted(victim.id, victim.entry.budget_bytes);
             }
             bridge_->destroy_or_defer_resource(victim.id, drop);
         }
         if (!pool_evicted.empty()) {
             for (size_t i = 0; i < pool_evicted.size(); ++i) {
-                texture_budget().note_destroyed(pool_evicted_bytes[i]);
-                untrack_guest_texture(pool_evicted[i]);
+                untrack_guest_texture(pool_evicted[i], pool_evicted_bytes[i]);
             }
             bridge_->unregister_resources(pool_evicted);
             for (const uint32_t id : pool_evicted) {
@@ -2407,7 +2470,8 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
 
     // Backlog 38: the host texture of a released texture of the same shape is reused; every texel of
     // every mip is zeroed below (on the GPU when the consumer can), so nothing of its previous
-    // content stays visible.
+    // content stays visible. Deferred descriptors skip the pool so unused descriptors never consume
+    // real parked host textures.
     const uint32_t features = bridge_->options().features;
     const pso::WgpuTextureFormat create_format = storage_base_format(mapping.format, uav, 1u, features);
     const bool can_store = uav && storage_capable(create_format, features);
@@ -2422,7 +2486,8 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
     shape.mip_levels = safe_mips;
     shape.dim = static_cast<uint8_t>(dim);
     shape.storage = can_store;
-    const uint32_t reused_id = can_render_uav ? 0u : texture_pool_for(chain_bytes).acquire(shape, chain_bytes);
+    const uint32_t reused_id =
+        (defer_this || can_render_uav) ? 0u : texture_pool_for(chain_bytes).acquire(shape, chain_bytes);
     const uint32_t id = reused_id != 0 ? reused_id : allocate_id();
     GpuCreateTexture2Payload payload{};
     payload.id = id;
@@ -2460,6 +2525,9 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             enc.write_texture(id, z.mip, 0, 0, 0, z.width, z.height, z.depth_or_layers, z.bytes_per_row,
                               z.rows_per_image, zero_bytes.data(), static_cast<uint32_t>(zero_bytes.size()));
         }
+    } else if (defer_this) {
+        enc.emit_packet(GpuOpcode::CreateTexture2, &payload, sizeof(payload));
+        defer_create(id, enc);
     } else {
         const auto t0 = std::chrono::steady_clock::now();
         enc.emit_packet(GpuOpcode::CreateTexture2, &payload, sizeof(payload));
@@ -2467,21 +2535,34 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             chain_bytes, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                    std::chrono::steady_clock::now() - t0)
                                                    .count()));
-        if (chain_bytes != 0) {
-            texture_budget().note_created(chain_bytes);
-        }
     }
     // Not submit(): the sink can block (live pump backpressure), and this runs with
     // address_textures_mutex_ held, so every thread creating a view at an address stalled behind
-    // it, and each miss was one or two tiny executor batches. The victims' destroys and the new
-    // texture's create / clear go out at the start of the next submission, queued before the
-    // texture is registered with the bridge (by id and by VA): any submission that can reference
-    // it emits them first.
-    {
+    // it, and each miss was one or two tiny executor batches. The victims' destroys and (when not
+    // deferred) the new texture's create / clear go out at the start of the next submission, queued
+    // before the texture is registered with the bridge (by id and by VA): any submission that can
+    // reference it emits them first.
+    if (defer_this) {
+        if (drop.size() != 0) {
+            std::lock_guard<std::mutex> queue(next_submission_mutex_);
+            next_submission_.insert(next_submission_.end(), drop.data(), drop.data() + drop.size());
+        }
+    } else {
         std::lock_guard<std::mutex> queue(next_submission_mutex_);
         for (const CommandEncoder* e : {&drop, &enc}) {
             next_submission_.insert(next_submission_.end(), e->data(), e->data() + e->size());
         }
+    }
+
+    // Register with texture_budget() (resident = !defer_this) BEFORE note_created() AND BEFORE
+    // publishing `id` to `bridge_`:
+    // - Deferred textures add to pending_ first so host_used() and peak_ never count them.
+    // - A concurrent submit that materializes `id` via emit_locked() is guaranteed to find `id`
+    //   already in texture_budget() when calling set_texture_resident(id).
+    texture_budget().register_texture(id, chain_bytes, cur_frame, /*pinned=*/false, /*evictable=*/true,
+                                      /*resident=*/!defer_this);
+    if (reused_id == 0 && chain_bytes != 0) {
+        texture_budget().note_created(chain_bytes);
     }
 
     bridge::TextureInfo info{};
@@ -2540,7 +2621,6 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
 
     address_textures_.emplace(key, AddressTextureEntry{id, ++address_texture_tick_, chain_bytes, shape});
     address_texture_keys_[id] = key;
-    texture_budget().register_texture(id, chain_bytes, cur_frame, /*pinned=*/false, /*evictable=*/true);
     return id;
 }
 
@@ -4473,14 +4553,17 @@ Resource::~Resource() {
         device_->note_shadow_bytes(-static_cast<int64_t>(shadow_size_), -static_cast<int64_t>(shadow_resident_));
     }
     if (texture_tracked_) {
-        device_->untrack_guest_texture(id_);
-    }
-    if (id_ != 0 && !is_buffer()) {
-        texture_budget().unregister_texture(id_);
-    }
-    if (budget_bytes_ != 0) {
-        texture_budget().note_destroyed(budget_bytes_);
+        device_->untrack_guest_texture(id_, budget_bytes_);
         budget_bytes_ = 0;
+    } else {
+        // Drop used_ before pending_ (unregister_texture) so pending textures never spike host_used().
+        if (budget_bytes_ != 0) {
+            texture_budget().note_destroyed(budget_bytes_);
+            budget_bytes_ = 0;
+        }
+        if (id_ != 0 && !is_buffer()) {
+            texture_budget().unregister_texture(id_);
+        }
     }
     if (id_ != 0) {
         device_->state_bridge().unregister_resource(id_);

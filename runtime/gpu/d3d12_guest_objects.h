@@ -1094,7 +1094,7 @@ public:
     // textures, and emits one WriteTexture per changed subresource (every mip and array slice of a
     // console-tiled surface) when bound SRV memory changes.
     void track_guest_texture(const TrackedTexture& tex);
-    void untrack_guest_texture(uint32_t resource_id);
+    void untrack_guest_texture(uint32_t resource_id, uint64_t destroy_budget_bytes = 0);
     bool tracked_texture_info(uint32_t resource_id, TrackedTexture* out) const;
     void set_detile_fn(DetileFn fn);
     bool sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& encoder);
@@ -1117,10 +1117,12 @@ public:
     // Creates (or returns a cached) WebGPU texture for a GPU VA that has no ID3D12Resource
     // (Xbox Slot-70/71 address views and raw GFX10 T# image descriptors in descriptor memory).
     // Registers TextureInfo in the state bridge and tracks guest memory for detiled WriteTexture
-    // uploads on bind. Returns 0 when dimensions or format are unsupported.
+    // uploads on bind. When `defer_if_enabled` is true and DeviceOptions::defer_gpu_objects is on,
+    // CreateTexture2 is held via defer_create() until first packet reference (and texture pools
+    // are not consumed). Returns 0 when dimensions or format are unsupported.
     uint32_t ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, uint32_t width, uint32_t height,
                                     uint32_t depth, uint32_t mip_levels, uint32_t d3d12_layout,
-                                    GpuTextureDimension dim, bool uav);
+                                    GpuTextureDimension dim, bool uav, bool defer_if_enabled = false);
     // Designates a texture as the presented back buffer: render passes that target it write the
     // canvas texture (kGpuSwapchainTextureId). For hosts that own the swapchain; PresentX does not
     // call it (it draws the presented texture into the canvas instead, Device::present). False if
@@ -1222,6 +1224,12 @@ public:
     // Resource `id` is released: true if its create packet was never written (it is dropped; the
     // GPU object never existed, so no DestroyResource must be sent).
     bool release_deferred(uint32_t id);
+    // Cancels a still-deferred create packet for `id` (erases from deferred_creates_, increments
+    // gpu_objects_never_created_, and returns true); returns false if already materialized.
+    bool cancel_deferred_create(uint32_t id);
+    // Batch versions acquiring submit_mutex_ once across all `ids`.
+    void cancel_deferred_creates(std::span<const uint32_t> ids, uint8_t* cancelled_out);
+    void query_deferred_creates(std::span<const uint32_t> ids, uint8_t* pending_out) const;
     // True while `id`'s create packet is held.
     bool gpu_object_pending(uint32_t id) const;
 

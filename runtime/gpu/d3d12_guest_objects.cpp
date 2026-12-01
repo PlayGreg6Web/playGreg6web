@@ -442,38 +442,49 @@ Device::~Device() {
         }
     }
     {
-        std::vector<uint32_t> ids;
+        std::vector<std::pair<uint32_t, uint64_t>> address_entries;
         {
             std::lock_guard<std::mutex> lock(address_textures_mutex_);
-            ids.reserve(address_textures_.size());
+            address_entries.reserve(address_textures_.size());
             for (const auto& entry : address_textures_) {
-                ids.push_back(entry.second.id);
-                if (entry.second.budget_bytes != 0) {
-                    texture_budget().note_destroyed(entry.second.budget_bytes);
-                }
+                address_entries.emplace_back(entry.second.id, entry.second.budget_bytes);
             }
             address_textures_.clear();
             address_texture_keys_.clear();
         }
+        std::vector<uint32_t> ids;
+        ids.reserve(address_entries.size());
+        for (const auto& [id, budget_bytes] : address_entries) {
+            untrack_guest_texture(id, budget_bytes);
+            ids.push_back(id);
+        }
         {
             // Backlog 38: textures parked for reuse go with the device.
+            std::vector<uint32_t> parked_ids;
             std::vector<uint64_t> parked_bytes;
-            small_texture_pool().drain(reinterpret_cast<uintptr_t>(this), &ids, &parked_bytes);
-            large_texture_pool().drain(reinterpret_cast<uintptr_t>(this), &ids, &parked_bytes);
-            for (const uint64_t b : parked_bytes) {
-                texture_budget().note_destroyed(b);
+            small_texture_pool().drain(reinterpret_cast<uintptr_t>(this), &parked_ids, &parked_bytes);
+            large_texture_pool().drain(reinterpret_cast<uintptr_t>(this), &parked_ids, &parked_bytes);
+            for (size_t i = 0; i < parked_ids.size(); ++i) {
+                untrack_guest_texture(parked_ids[i], i < parked_bytes.size() ? parked_bytes[i] : 0u);
+                ids.push_back(parked_ids[i]);
             }
         }
         if (!ids.empty()) {
+            std::vector<uint8_t> cancelled(ids.size(), 0u);
+            cancel_deferred_creates(ids, cancelled.data());
             CommandEncoder enc;
-            for (uint32_t id : ids) {
-                untrack_guest_texture(id);
+            for (size_t i = 0; i < ids.size(); ++i) {
+                const uint32_t id = ids[i];
                 if (bridge_) {
                     bridge_->unregister_resource(id);
                 }
-                enc.destroy_resource(id);
+                if (cancelled[i] == 0u) {
+                    enc.destroy_resource(id);
+                }
             }
-            submit(enc);
+            if (enc.size() != 0) {
+                submit(enc);
+            }
         }
     }
     flush_pipeline_dump();
@@ -802,7 +813,10 @@ void Device::replace_host_texture(const GpuCreateTexture2Payload& p, CommandEnco
     encoder.emit_packet(GpuOpcode::CreateTexture2, &p, sizeof(p));
 }
 
-bool Device::release_deferred(uint32_t id) {
+bool Device::cancel_deferred_create(uint32_t id) {
+    if (id == 0) {
+        return false;
+    }
     std::lock_guard<std::mutex> lock(submit_mutex_);
     const auto it = deferred_creates_.find(id);
     if (it == deferred_creates_.end()) {
@@ -813,6 +827,50 @@ bool Device::release_deferred(uint32_t id) {
     count_work(Work::GpuObjectsNeverCreated);
     return true;
 }
+
+void Device::cancel_deferred_creates(std::span<const uint32_t> ids, uint8_t* cancelled_out) {
+    if (ids.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(submit_mutex_);
+    if (deferred_creates_.empty()) {
+        std::memset(cancelled_out, 0, ids.size());
+        return;
+    }
+    uint64_t cancelled = 0;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const uint32_t id = ids[i];
+        const auto it = id != 0 ? deferred_creates_.find(id) : deferred_creates_.end();
+        if (it != deferred_creates_.end()) {
+            deferred_creates_.erase(it);
+            cancelled_out[i] = 1u;
+            ++cancelled;
+        } else {
+            cancelled_out[i] = 0u;
+        }
+    }
+    if (cancelled != 0) {
+        gpu_objects_never_created_ += cancelled;
+        count_work(Work::GpuObjectsNeverCreated, cancelled);
+    }
+}
+
+void Device::query_deferred_creates(std::span<const uint32_t> ids, uint8_t* pending_out) const {
+    if (ids.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(submit_mutex_);
+    if (deferred_creates_.empty()) {
+        std::memset(pending_out, 0, ids.size());
+        return;
+    }
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const uint32_t id = ids[i];
+        pending_out[i] = (id != 0 && deferred_creates_.count(id) != 0) ? 1u : 0u;
+    }
+}
+
+bool Device::release_deferred(uint32_t id) { return cancel_deferred_create(id); }
 
 bool Device::gpu_object_pending(uint32_t id) const {
     std::lock_guard<std::mutex> lock(submit_mutex_);
@@ -2024,7 +2082,7 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
                 const bool uav = range == d3d::DescriptorRangeType::Uav;
                 if (dxgi_format != 0 &&
                     device_.ensure_address_texture(img.base, dxgi_format, width, height, depth, mip_levels,
-                                                   d3d12_layout, dim, uav) != 0) {
+                                                   d3d12_layout, dim, uav, /*defer_if_enabled=*/false) != 0) {
                     status = bridge::decode_view_words(*device_.bridge_, words, range, &v);
                 }
             }

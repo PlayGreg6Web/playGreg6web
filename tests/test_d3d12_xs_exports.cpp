@@ -5399,16 +5399,18 @@ void test_g49c_slot70_address_texture_draw() {
     dg::GuestResourceDesc rd = texture_desc(kW, kH, kFmt, 0, 1);
     rd.Layout = kLayout;
 
-    // First Slot-70 call creates CreateTexture2 and binds the real resource_id into slot 0.
+    // First Slot-70 call defers CreateTexture2 (with defer_gpu_objects enabled) and binds the real
+    // resource_id into slot 0 without emitting a host texture before first use.
     const size_t mark_create = fx.captured.size();
     fx.vcall(scene.device, XSlot::SrvAtAddress,
              {I(put(rd)), I(put_bytes(srv_buf, sizeof(srv_buf))), I(harness.heap_cpu0)});
-    dev->submit(gpu::CommandEncoder{});  // the create goes out with the next submission
+    dev->submit(gpu::CommandEncoder{});  // deferred create must NOT go out on an empty submit
     const auto create_pkts = packets_since(fx, mark_create);
-    CHECK(count_op(create_pkts, GpuOpcode::CreateTexture2) == 1);
+    CHECK(count_op(create_pkts, GpuOpcode::CreateTexture2) == 0);
     const d3d::ViewDescriptor* v0 = harness.host_heap->view(0);
     CHECK(v0 != nullptr && v0->kind == d3d::DescriptorKind::Srv && v0->resource_id != 0);
     const uint32_t tex_id = v0 != nullptr ? v0->resource_id : 0u;
+    CHECK(dev->gpu_object_pending(tex_id));
 
     dg::TrackedTexture tt{};
     CHECK(dev->tracked_texture_info(tex_id, &tt));
@@ -5422,9 +5424,24 @@ void test_g49c_slot70_address_texture_draw() {
     const d3d::ViewDescriptor* v1 = harness.host_heap->view(1);
     CHECK(v1 != nullptr && v1->resource_id == tex_id);
 
-    // Draw bound to slot 0 emits WriteTexture with exact detiled linear rows.
+    // Draw bound to slot 0 materializes CreateTexture2 right before WriteTexture with exact detiled linear rows.
     const auto draw_pkts = harness.draw_with_slot(0);
     CHECK(count_op(draw_pkts, GpuOpcode::Draw) == 1);
+    CHECK(count_op(draw_pkts, GpuOpcode::CreateTexture2) == 1);
+    CHECK(!dev->gpu_object_pending(tex_id));
+    size_t create_idx = draw_pkts.size();
+    size_t write_idx = draw_pkts.size();
+    for (size_t i = 0; i < draw_pkts.size(); ++i) {
+        if (draw_pkts[i].opcode == GpuOpcode::CreateTexture2 &&
+            payload_as<GpuCreateTexture2Payload>(draw_pkts[i]).id == tex_id && create_idx == draw_pkts.size()) {
+            create_idx = i;
+        }
+        if (draw_pkts[i].opcode == GpuOpcode::WriteTexture &&
+            payload_as<GpuWriteTexturePayload>(draw_pkts[i]).texture_id == tex_id && write_idx == draw_pkts.size()) {
+            write_idx = i;
+        }
+    }
+    CHECK(create_idx < write_idx && write_idx < draw_pkts.size());
     const Packet* wt = find_op(draw_pkts, GpuOpcode::WriteTexture);
     CHECK(wt != nullptr);
     if (wt != nullptr) {
@@ -11712,6 +11729,199 @@ void test_address_texture_same_frame_critical_burst_evicts_unused_only() {
     scene.release_all();
 }
 
+// Deferred address-only textures (#2419, #663):
+// 1. SrvAtAddress with defer_gpu_objects=true holds CreateTexture2 in deferred_creates_ (0 host
+//    VRAM in used_bytes/peak_used_bytes, exact pending_bytes, 0 CreateTexture2 on empty submit).
+// 2. Drawing materializes CreateTexture2 right before WriteTexture + Draw and transitions the
+//    texture to resident in texture_budget().
+// 3. Evicting at kMaxAddressTextures evicts pending entries BEFORE older resident drawn textures,
+//    cancels them with 0 CreateTexture2 / 0 DestroyResource / 0 pool parks, and keeps budget exact.
+// 4. Device teardown cancels remaining pending address textures with 0 DestroyResource packets.
+// 5. With defer_gpu_objects=false, SrvAtAddress still emits CreateTexture2 on the next submission.
+void test_deferred_address_texture_lifecycle_and_eviction() {
+    namespace hw = playgta6::gpu::gfx10;
+    namespace xb = dg::xbox;
+    xb::clear_address_texture_views();
+
+    {
+        Fixture fx(/*defer_gpu_objects=*/true);
+        Scene scene(fx);
+        dg::Device* dev = host_device(scene.device);
+        TexturedDrawHarness harness(fx, scene);
+
+        gpu::TextureBudget& budget = gpu::texture_budget();
+        budget.reset();
+        gpu::small_texture_pool().reset();
+        gpu::large_texture_pool().reset();
+
+        constexpr uint32_t kW = 8, kH = 8, kFmt = 28 /*R8G8B8A8_UNORM*/, kLayout = 0x102u;
+        constexpr uint64_t kSmallBytes = uint64_t{kW} * kH * 4u;
+        std::vector<uint8_t> linear(kSmallBytes);
+        for (size_t i = 0; i < linear.size(); ++i) {
+            linear[i] = static_cast<uint8_t>((0x33u + i * 7u) | 1u);
+        }
+        hw::TextureLayoutDesc ld{};
+        ld.dxgi_format = kFmt;
+        ld.width = kW;
+        ld.height = kH;
+        ld.depth = 1u;
+        ld.mip_levels = 1u;
+        ld.d3d12_layout = kLayout;
+        std::vector<uint8_t> tiled;
+        CHECK(hw::tile_subresource_for_test(ld, 0u, linear.data(), linear.size(), tiled));
+        const uint64_t drawn_va = put_aligned(tiled, 256);
+
+        uint8_t srv_buf[48] = {};
+        dg::GuestShaderResourceViewDesc srv{};
+        srv.Format = kFmt;
+        srv.ViewDimension = 4;  // TEXTURE2D
+        srv.Shader4ComponentMapping = 0x1688;
+        srv.u[1] = 1;  // MipLevels
+        std::memcpy(srv_buf, &srv, sizeof(srv));
+        std::memcpy(srv_buf + xb::kViewAtAddressOffset, &drawn_va, sizeof(drawn_va));
+        dg::GuestResourceDesc rd = texture_desc(kW, kH, kFmt, 0, 1);
+        rd.Layout = kLayout;
+
+        // 1. SrvAtAddress defers CreateTexture2: pending_bytes grows, used_bytes & peak stay 0.
+        const size_t mark0 = fx.captured.size();
+        fx.vcall(scene.device, XSlot::SrvAtAddress,
+                 {I(put(rd)), I(put_bytes(srv_buf, sizeof(srv_buf))), I(harness.heap_cpu0)});
+        dev->submit(gpu::CommandEncoder{});
+        CHECK(count_op(packets_since(fx, mark0), GpuOpcode::CreateTexture2) == 0);
+        const uint32_t drawn_id = harness.host_heap->view(0)->resource_id;
+        CHECK(drawn_id != 0u);
+        CHECK(dev->gpu_object_pending(drawn_id));
+        {
+            const gpu::TextureBudgetStats st = budget.stats();
+            CHECK(st.used_bytes == 0u);
+            CHECK(st.peak_used_bytes == 0u);
+            CHECK(st.pending_bytes == kSmallBytes);
+            CHECK(st.pending_textures == 1u);
+        }
+
+        // 2. Drawing materializes CreateTexture2 right before WriteTexture + Draw and updates budget.
+        const auto draw_pkts = harness.draw_with_slot(0);
+        CHECK(count_op(draw_pkts, GpuOpcode::CreateTexture2) == 1);
+        CHECK(count_op(draw_pkts, GpuOpcode::WriteTexture) == 1);
+        CHECK(count_op(draw_pkts, GpuOpcode::Draw) == 1);
+        CHECK(!dev->gpu_object_pending(drawn_id));
+        {
+            const gpu::TextureBudgetStats st = budget.stats();
+            CHECK(st.used_bytes == kSmallBytes);
+            CHECK(st.peak_used_bytes == kSmallBytes);
+            CHECK(st.pending_bytes == 0u);
+            CHECK(st.pending_textures == 0u);
+        }
+
+        // Advance past the frame so `drawn_id` is no longer in-frame, yet still resident and OLDER
+        // than all the pending textures we are about to insert!
+        dev->present();
+
+        // 3. Fill address_textures_ past kMaxAddressTextures with unused deferred descriptors
+        //    (256x256 RGBA8 = 256 KiB each). Eviction must pick pending entries BEFORE older
+        //    resident `drawn_id`, emit 0 CreateTexture2 and 0 DestroyResource, never park them,
+        //    and never spike used_bytes / peak_used_bytes.
+        constexpr uint32_t kBigW = 256u, kBigH = 256u;
+        constexpr uint64_t kBigBytes = uint64_t{kBigW} * kBigH * 4u;
+        const uint64_t flood_base = dg::Device::kFakeGpuVaBase + 0x2000000ull;
+        const uint64_t never_before = dev->stats().gpu_objects_never_created;
+        const size_t mark_flood = fx.captured.size();
+        const size_t total_pending = dg::Device::kMaxAddressTextures + 64u;
+        for (size_t i = 0; i < total_pending; ++i) {
+            const uint32_t id = dev->ensure_address_texture(flood_base + uint64_t{i} * 0x10000ull, kFmt, kBigW, kBigH,
+                                                            1u, 1u, 0u, GpuTextureDimension::Dim2D, false,
+                                                            /*defer_if_enabled=*/true);
+            CHECK(id != 0u);
+            CHECK(dev->gpu_object_pending(id));
+        }
+        dev->submit(gpu::CommandEncoder{});
+        const auto flood_pkts = packets_since(fx, mark_flood);
+        CHECK(count_op(flood_pkts, GpuOpcode::CreateTexture2) == 0);
+        CHECK(count_op(flood_pkts, GpuOpcode::DestroyResource) == 0);
+        CHECK(gpu::small_texture_pool().stats().parked_count == 0u);
+        CHECK(gpu::large_texture_pool().stats().parked_count == 0u);
+
+        // Resident `drawn_id` (even though oldest and not in-frame!) MUST survive eviction of pending entries!
+        gpu::bridge::TextureInfo info{};
+        CHECK(dev->state_bridge().texture_info(drawn_id, &info));
+        CHECK(dev->ensure_address_texture(drawn_va, kFmt, kW, kH, 1u, 1u, kLayout, GpuTextureDimension::Dim2D, false,
+                                          /*defer_if_enabled=*/true) == drawn_id);
+
+        const size_t live_pending = dev->address_texture_count() - 1u;  // excluding resident drawn_id
+        const uint64_t expected_evicted = total_pending - live_pending;
+        CHECK(expected_evicted >= dg::Device::kAddressTextureEvictBatch);
+        CHECK(dev->stats().gpu_objects_never_created >= never_before + expected_evicted);
+        {
+            const gpu::TextureBudgetStats st = budget.stats();
+            CHECK(st.used_bytes == kSmallBytes);
+            CHECK(st.peak_used_bytes == kSmallBytes);
+            CHECK(st.pending_bytes == live_pending * kBigBytes);
+            CHECK(st.pending_textures == live_pending);
+        }
+
+        // 4. Teardown cancels all remaining pending textures (0 DestroyResource for them) and only
+        //    emits DestroyResource for resident `drawn_id`, leaving used_bytes == 0 and pending_bytes == 0.
+        harness.release();
+        const size_t mark_teardown = fx.captured.size();
+        scene.release_all();
+        const auto teardown_pkts = packets_since(fx, mark_teardown);
+        size_t destroy_drawn = 0u;
+        size_t destroy_other_pending = 0u;
+        for (const Packet& p : teardown_pkts) {
+            if (p.opcode == GpuOpcode::DestroyResource) {
+                const uint32_t id = payload_as<GpuDestroyResourcePayload>(p).id;
+                if (id == drawn_id) {
+                    ++destroy_drawn;
+                } else if (id > drawn_id) {
+                    ++destroy_other_pending;
+                }
+            }
+        }
+        CHECK(destroy_drawn == 1u);
+        CHECK(destroy_other_pending == 0u);
+        {
+            const gpu::TextureBudgetStats st = budget.stats();
+            CHECK(st.used_bytes == 0u);
+            CHECK(st.pending_bytes == 0u);
+            CHECK(st.pending_textures == 0u);
+        }
+        budget.reset();
+    }
+
+    // 5. With defer_gpu_objects=false, SrvAtAddress emits CreateTexture2 eagerly on next submit.
+    {
+        Fixture fx(/*defer_gpu_objects=*/false);
+        Scene scene(fx);
+        dg::Device* dev = host_device(scene.device);
+        const uint64_t heap = fx.create(scene.device, Slot::CreateDescriptorHeap,
+                                        {I(put(dg::GuestDescriptorHeapDesc{0, 4, 1, 0}))},
+                                        dg::IID_ID3D12DescriptorHeap);
+        const auto* host_heap = host_object<dg::DescriptorHeap, dg::IDescriptorHeapHost>(heap)->heap();
+        const uint64_t cpu0 = host_heap->cpu_handle(0).ptr;
+        const uint64_t va = dg::Device::kFakeGpuVaBase + 0x4000000ull;
+        uint8_t srv_buf[48] = {};
+        dg::GuestShaderResourceViewDesc srv{};
+        srv.Format = 28;
+        srv.ViewDimension = 4;
+        srv.Shader4ComponentMapping = 0x1688;
+        srv.u[1] = 1;
+        std::memcpy(srv_buf, &srv, sizeof(srv));
+        std::memcpy(srv_buf + xb::kViewAtAddressOffset, &va, sizeof(va));
+        dg::GuestResourceDesc rd = texture_desc(16, 16, 28, 0, 1);
+
+        const size_t mark = fx.captured.size();
+        fx.vcall(scene.device, XSlot::SrvAtAddress, {I(put(rd)), I(put_bytes(srv_buf, sizeof(srv_buf))), I(cpu0)});
+        dev->submit(gpu::CommandEncoder{});
+        const uint32_t id = host_heap->view(0)->resource_id;
+        CHECK(id != 0u);
+        CHECK(!dev->gpu_object_pending(id));
+        CHECK(count_op(packets_since(fx, mark), GpuOpcode::CreateTexture2) == 1);
+        scene.release_all({heap});
+    }
+
+    xb::clear_address_texture_views();
+}
+
 int main() {
     // The flush of CPU-visible buffers uses the arena's write tracking where it exists (the boot
     // harness turns it on); exercise that path here too.
@@ -11809,6 +12019,7 @@ int main() {
     test_xbox_presentx_base_plane_opaque_alpha();
     test_execute_indirect_skip_reasons_and_mesh_stream_parsing();
     test_address_texture_same_frame_critical_burst_evicts_unused_only();
+    test_deferred_address_texture_lifecycle_and_eviction();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_d3d12_xs_exports: %d failure(s)\n", g_failures);
         return 1;

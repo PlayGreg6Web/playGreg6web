@@ -1927,7 +1927,7 @@ void Device::view_at_address(bool uav, uint64_t resource_desc, const d3d::ViewDe
                                                                     : GpuTextureDimension::Dim2D);
             id = ensure_address_texture(va, tex_view_info.dxgi_format, tex_view_info.width, tex_view_info.height,
                                         tex_view_info.depth, tex_view_info.mip_levels, tex_view_info.d3d12_layout,
-                                        tex_dim, uav);
+                                        tex_dim, uav, /*defer_if_enabled=*/true);
         }
         if (count_texture_view_at_address() == 1) {
             os::log(std::string("d3d12_xs: ") + what + ": first texture view at an address (" + hex(va) + ", format " +
