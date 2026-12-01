@@ -230,7 +230,8 @@ guest sleep overshoot in the 8-16 ms bucket instead of under 1 ms. The same bina
 Consequences seen on one day: the "intro never finishes in 300 s" boots (host load, not a regression); the patched-Dawn trap
 at the title's pool assert (the loading window grows with `Sleep(1)` overshoot); a 300 s boot not reaching the 3D phase at all.
 
-- **Boot lock**: one boot at a time machine-wide (`tools/boot_lock.py status|wait|run -- CMD`; PID-reuse detection, #2604).
+- **Boot lock**: one boot at a time machine-wide (`tools/boot_lock.py status|wait|run -- CMD`; PID-reuse detection, #2604), FIFO
+  ticket queue with ETAs in `status`, `boot_ab.py` holds it per control+candidate pair and re-queues between pairs.
   `boot-report.json` records `boot_lock.waited_s` (up to 429 s was seen); `boot_compare.py` marks a run SUSPECT when the lock was off or
   spans overlap. It does not keep builds out of a boot's window.
 - **`host_loaded`** (#2605): `run_native_boot.py` samples host CPU % and the count of cl/ninja/cargo/rustc processes at boot start,

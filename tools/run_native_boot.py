@@ -975,6 +975,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="do not take the machine-wide boot lock (also PG6_NO_BOOT_LOCK=1); for intentional parallel runs")
     p.add_argument("--boot-lock-timeout-min", type=float, default=boot_lock.DEFAULT_TIMEOUT_MIN, metavar="MIN",
                    help="give up waiting for another boot after MIN minutes (default 60)")
+    p.add_argument("--boot-lock-priority", choices=("auto", "normal", "interactive"), default="auto",
+                   help="place in the boot lock queue: interactive goes ahead of the queued boots (auto: --play only, "
+                        "PG6_BOOT_LOCK_PRIORITY=normal|interactive overrides auto); a running boot is never interrupted")
     p.add_argument("--host-load-tls-ref-ms", type=float, default=host_load.DEFAULT_TLS_INIT_MS, metavar="MS",
                    help="reference TLS_INIT time for the host_loaded verdict (default 340)")
     p.add_argument("--host-load-first-present-ref-s", type=float, default=host_load.DEFAULT_FIRST_PRESENT_MS / 1000, metavar="S",
@@ -1331,8 +1334,13 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
     lock = None
     lock_info = {"enabled": False, "waited_s": 0.0}
     if not boot_lock.disabled(env, args.no_boot_lock) and (runner is run_command or env.get("PG6_BOOT_LOCK_DIR")):
+        # A person playing goes ahead of the queued boots (PG6_BOOT_LOCK_PRIORITY=normal opts out); the ETAs of the
+        # queue use --max-ms as the boot duration, a play session has none.
+        priority = (args.boot_lock_priority if args.boot_lock_priority != "auto"
+                    else boot_lock.priority_for(env, interactive=args.play))
         lock = boot_lock.BootLock(boot_lock.lock_dir(env), run_dir.name, args.boot_lock_timeout_min * 60,
-                                  inherit_pid=boot_lock.held_by_env(env))
+                                  inherit_pid=boot_lock.held_by_env(env), priority=priority,
+                                  expected_s=None if args.play else max_ms / 1000)
         try:
             lock.acquire()
         except TimeoutError as exc:

@@ -12,8 +12,12 @@ twice) is allowed and shows the noise floor. Per-side options: --control-harness
 string of further run_native_boot options), --control-boot-args / --candidate-boot-args (the same for the playgta6_boot options after `--`), --control-env / --candidate-env (KEY=VALUE set in that side's runs only, for
 a same-binary A/B of an environment switch; repeatable).
 
-The whole session holds the machine-wide boot lock (tools/boot_lock.py) once, so no other boot starts between the
-control and the candidate; the runs inherit it (boot-report.json `boot_lock.inherited`). --no-boot-lock skips it.
+Every pair (a control and a candidate run back to back, one per repeat) holds the machine-wide boot lock
+(tools/boot_lock.py), so no other boot starts between the control and the candidate; the runs inherit it
+(boot-report.json `boot_lock.inherited`). The lock is released between pairs and queued for again (FIFO), so boots of
+other agents interleave instead of waiting for the whole session: --hold-lock session keeps it for the whole session
+instead, --no-boot-lock skips it. --expected-run-min MIN (default: the --max-ms after `--`) is the duration of one run
+that the queue ETAs (boot_lock.py status) are based on.
 Runs go to --runs-dir (default work/boot-ab) as <prefix>-<side>-<n>. --alternate flips the order every repeat
 (control candidate, candidate control, ...) so a drift in host load does not favour one side.
 
@@ -130,26 +134,70 @@ def run_command(opts: argparse.Namespace, side: str, name: str, shared: Sequence
     return cmd + tail + boot_args
 
 
+def run_seconds(shared: Sequence[str], opts: argparse.Namespace | None = None) -> float | None:
+    """Expected duration of one run: --expected-run-min, else the --max-ms given after `--`; None when unknown."""
+    if opts is not None and getattr(opts, "expected_run_min", None):
+        return opts.expected_run_min * 60
+    args = list(shared)
+    for i, a in enumerate(args):
+        if a == "--max-ms" and i + 1 < len(args):
+            val = args[i + 1]
+        elif a.startswith("--max-ms="):
+            val = a.split("=", 1)[1]
+        else:
+            continue
+        try:
+            return float(val) / 1000
+        except ValueError:
+            return None
+    return None
+
+
+PairLock = Callable[[int, int], "boot_lock.BootLock"]  # (pair number, pairs) -> the lock to hold for that pair
+
+
 def execute(opts: argparse.Namespace, shared: Sequence[str], runner: Runner, env: Mapping[str, str],
-            lister: Callable[[], list[tuple[int, str]]] = list_processes, out=None) -> list[RunResult]:
+            lister: Callable[[], list[tuple[int, str]]] = list_processes, out=None,
+            pair_lock: PairLock | None = None) -> list[RunResult]:
+    """Runs the plan. With `pair_lock` every pair (two consecutive runs) runs holding the lock it returns, released
+    after the pair; a TimeoutError while queueing for a later pair stops the session with the pairs done so far."""
     out = out if out is not None else sys.stderr
     own = [os.getpid(), os.getppid()]
     patterns = tuple(HEAVY_PROCESSES) + tuple(opts.heavy_process)
     results: list[RunResult] = []
-    for side, n in plan(opts.repeats, "control" if opts.order == "control-first" else "candidate", opts.alternate):
-        res = RunResult(side, n, f"{opts.prefix}-{side}-{n}")
-        res.foreign = heavy_processes(lister(), patterns, own)
-        print(f"[ab] {res.name} ({len(results) + 1}/{opts.repeats * 2})", file=out, flush=True)
-        res.code = runner(run_command(opts, side, res.name, shared), {**env, **side_env(opts, side)})
-        res.foreign = sorted(set(res.foreign) | set(heavy_processes(lister(), patterns, own)))
-        res.report_path = Path(opts.runs_dir) / res.name / "boot-report.json"
+    steps = plan(opts.repeats, "control" if opts.order == "control-first" else "candidate", opts.alternate)
+    pairs = [steps[i:i + 2] for i in range(0, len(steps), 2)]
+    for k, pair in enumerate(pairs, 1):
+        lock = pair_lock(k, len(pairs)) if pair_lock else None
+        pair_env = env
+        if lock is not None:
+            try:
+                lock.acquire()
+            except TimeoutError as exc:
+                if not results:
+                    raise
+                print(f"error: {exc}; stopping after {k - 1} of {len(pairs)} pair(s)", file=sys.stderr)
+                break
+            if not lock.inherited:
+                pair_env = {**env, boot_lock.HELD_BY_ENV: str(lock.pid)}
         try:
-            res.report = bs.load(res.report_path)
-        except (OSError, ValueError):
-            res.report = None
-        results.append(res)
-        if res.code == 2 and res.report is None:  # usage or build error: the next run would fail the same way
-            break
+            for side, n in pair:
+                res = RunResult(side, n, f"{opts.prefix}-{side}-{n}")
+                res.foreign = heavy_processes(lister(), patterns, own)
+                print(f"[ab] {res.name} ({len(results) + 1}/{opts.repeats * 2})", file=out, flush=True)
+                res.code = runner(run_command(opts, side, res.name, shared), {**pair_env, **side_env(opts, side)})
+                res.foreign = sorted(set(res.foreign) | set(heavy_processes(lister(), patterns, own)))
+                res.report_path = Path(opts.runs_dir) / res.name / "boot-report.json"
+                try:
+                    res.report = bs.load(res.report_path)
+                except (OSError, ValueError):
+                    res.report = None
+                results.append(res)
+                if res.code == 2 and res.report is None:  # usage or build error: the next run would fail the same way
+                    return results
+        finally:
+            if lock is not None:
+                lock.release()
     return results
 
 
@@ -324,7 +372,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--heavy-process", action="append", default=[], metavar="PATTERN",
                    help="more process names (fnmatch on the lower-case stem) that count as heavy; repeatable")
     p.add_argument("--no-boot-lock", action="store_true", help="do not hold the machine-wide boot lock (also PG6_NO_BOOT_LOCK=1)")
-    p.add_argument("--boot-lock-timeout-min", type=float, default=boot_lock.DEFAULT_TIMEOUT_MIN, metavar="MIN")
+    p.add_argument("--boot-lock-timeout-min", type=float, default=boot_lock.DEFAULT_TIMEOUT_MIN, metavar="MIN",
+                   help="give up queueing for the lock after MIN minutes (per pair, or for the session; default 60)")
+    p.add_argument("--hold-lock", choices=("pair", "session"), default="pair",
+                   help="pair (default): hold the lock for each control+candidate pair and queue again for the next, so other "
+                        "boots interleave; session: hold it from the first run to the last")
+    p.add_argument("--expected-run-min", type=float, metavar="MIN",
+                   help="duration of one run for the queue ETAs (default: the --max-ms after `--`, else unknown)")
     p.add_argument("--per-run", action="store_true", help="also print tools/boot_compare.py's table over every run")
     p.add_argument("--dry-run", action="store_true", help="print the run order and commands, then stop")
     return p
@@ -380,18 +434,27 @@ def main(argv: Sequence[str] | None = None, runner: Runner = subprocess_runner, 
     else:
         lock = None
         child_env = env
-        if not opts.no_boot_lock:
-            lock = boot_lock.BootLock(boot_lock.lock_dir(env), f"boot_ab:{opts.prefix}", opts.boot_lock_timeout_min * 60,
-                                      inherit_pid=boot_lock.held_by_env(env))
-            try:
-                lock.acquire()
-            except TimeoutError as exc:
-                print(f"error: {exc}", file=sys.stderr)
-                return 2
-            if not lock.inherited:
-                child_env = {**env, boot_lock.HELD_BY_ENV: str(lock.pid)}
+        pair_lock: PairLock | None = None
+        run_s = run_seconds(shared, opts)
+
+        def make_lock(label: str, runs: int) -> boot_lock.BootLock:
+            return boot_lock.BootLock(boot_lock.lock_dir(env), f"boot_ab:{opts.prefix}{label}",
+                                      opts.boot_lock_timeout_min * 60, inherit_pid=boot_lock.held_by_env(env),
+                                      expected_s=None if run_s is None else run_s * runs,
+                                      priority=boot_lock.priority_for(env))
+
         try:
-            results = execute(opts, shared, runner, child_env, lister)
+            if not opts.no_boot_lock and opts.hold_lock == "session":
+                lock = make_lock("", opts.repeats * 2)
+                lock.acquire()
+                if not lock.inherited:
+                    child_env = {**env, boot_lock.HELD_BY_ENV: str(lock.pid)}
+            elif not opts.no_boot_lock:
+                pair_lock = lambda k, n: make_lock(f" pair {k}/{n}", 2)  # noqa: E731
+            results = execute(opts, shared, runner, child_env, lister, pair_lock=pair_lock)
+        except TimeoutError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         finally:
             if lock is not None:
                 lock.release()

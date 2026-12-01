@@ -215,6 +215,74 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(len(out.strip().splitlines()), 4)
         self.assertEqual(sum("B.exe" in ln for ln in out.splitlines()), 2)
 
+    def lock_trace(self, session=False, extra=()):
+        """Runs a session whose runner records the lock file it sees at every run: [(run name, lock name, lock pid)]."""
+        seen = []
+        lock_file = self.d / "lock" / "boot.lock"
+        boots = FakeBoots(self.runs, lambda n: fake_report())
+
+        def runner(cmd, env):
+            o = json.loads(lock_file.read_text())
+            seen.append((cmd[cmd.index("--name") + 1], o["name"], o["pid"], o.get("expected_s"), env.get(boot_lock.HELD_BY_ENV)))
+            return boots(cmd, env)
+
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["--runs-dir", str(self.runs), "--prefix", "t", "--repeats", "2", "--alternate", *extra,
+                *(["--hold-lock", "session"] if session else []), "--", "--preset", "long", "--max-ms", "90000"]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = ab.main(argv, runner=runner, env=self.env, lister=lambda: [])
+        return rc, seen, err.getvalue()
+
+    def test_each_pair_holds_its_own_lock(self):
+        rc, seen, _ = self.lock_trace()
+        self.assertEqual(rc, 0)
+        self.assertEqual([s[0] for s in seen], ["t-control-1", "t-candidate-1", "t-candidate-2", "t-control-2"])
+        self.assertEqual([s[1] for s in seen], ["boot_ab:t pair 1/2"] * 2 + ["boot_ab:t pair 2/2"] * 2)
+        self.assertEqual({s[2] for s in seen}, {os.getpid()})
+        self.assertEqual({s[4] for s in seen}, {str(os.getpid())}, "the runs inherit the pair's lock")
+        self.assertEqual({s[3] for s in seen}, {180.0}, "a pair asks for two runs of --max-ms")
+        self.assertFalse((self.d / "lock" / "boot.lock").exists())
+        self.assertFalse(list((self.d / "lock" / "queue").glob("*")))
+
+    def test_session_hold_keeps_one_lock_for_every_run(self):
+        rc, seen, _ = self.lock_trace(session=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual({s[1] for s in seen}, {"boot_ab:t"})
+        self.assertEqual({s[3] for s in seen}, {360.0})
+        self.assertFalse((self.d / "lock" / "boot.lock").exists())
+
+    def test_the_lock_is_released_between_pairs_and_requeued_behind_earlier_waiters(self):
+        waiting = boot_lock.BootLock(self.d / "lock", "other agent", pid=os.getpid(), expected_s=60)
+        boots = FakeBoots(self.runs, lambda n: fake_report())
+        lock_file = self.d / "lock" / "boot.lock"
+        held = []
+
+        def runner(cmd, env):
+            held.append(lock_file.exists())
+            if len(held) == 2:  # while pair 1 runs, another agent starts queueing
+                waiting.ticket = waiting._take_ticket()
+            return boots(cmd, env)
+
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = ab.main(["--runs-dir", str(self.runs), "--prefix", "t", "--repeats", "2", "--boot-lock-timeout-min", "0.003",
+                          "--", "--preset", "long"], runner=runner, env=self.env, lister=lambda: [])
+        self.assertEqual(held, [True, True], "pair 2 never starts: the other agent's ticket is first in line")
+        self.assertFalse(lock_file.exists(), "pair 1 released the lock for the waiting agent")
+        self.assertIn("stopping after 1 of 2 pair(s)", err.getvalue())
+        self.assertIn("1 waiting ahead", err.getvalue())
+        self.assertEqual(rc, 0, out.getvalue())  # the finished pair is still compared
+        waiting.acquire()  # the other agent now gets its turn
+        waiting.release()
+
+    def test_run_seconds(self):
+        self.assertEqual(ab.run_seconds(["--max-ms", "90000"]), 90)
+        self.assertEqual(ab.run_seconds(["--preset", "long", "--max-ms=30000"]), 30)
+        self.assertIsNone(ab.run_seconds(["--preset", "long"]))
+        self.assertIsNone(ab.run_seconds(["--max-ms", "x"]))
+        opts = ab.build_arg_parser().parse_args(["--expected-run-min", "4"])
+        self.assertEqual(ab.run_seconds(["--max-ms", "90000"], opts), 240)
+
     def test_waits_for_a_foreign_boot_before_starting(self):
         holder = subprocess.Popen([sys.executable, "-c", HOLDER, str(REPO_ROOT / "tools"), str(self.d / "lock"), "6"],
                                   stdout=subprocess.PIPE, text=True)

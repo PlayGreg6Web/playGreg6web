@@ -388,18 +388,32 @@ then it errors). A lock whose PID is dead (crash, kill) or was reused by a newer
 is recorded in `boot-report.json` as `boot_lock.waited_s`. For intentional parallel runs pass `--no-boot-lock` (`-NoBootLock` for
 `play_native.ps1`) or set `PG6_NO_BOOT_LOCK=1`. An interactive `--play` session holds the lock while the window is open.
 
+Waiting is first come, first served: a waiter takes a ticket (`<lock dir>\queue\<number>.ticket`: PID, label, requested duration;
+numbers only grow) and only the head of the queue may take the lock, so with several agents on one PC the order is the order of
+arrival, not whoever polls first. Tickets of dead PIDs are dropped, and the lock timeout also removes a waiter's ticket. A person
+playing (`--play`, so `play_native.ps1` / `play_local.ps1`) goes ahead of every queued boot, but never interrupts the boot that is
+running: it prints how many boots it passes and that `-NoBootLock` / `--no-boot-lock` starts right now next to the running one
+(both get slower). `PG6_BOOT_LOCK_PRIORITY=normal` (or `run_native_boot.py --boot-lock-priority normal`) lines a `--play` session up
+like any other boot; `interactive` does the opposite for something else that a person waits on. A process from a checkout without
+the queue just races for the lock file as before, so keep checkouts current when order matters.
+
 Anything that starts `playgta6_boot` by other means takes the same lock with the CLI:
 
 ```
-python tools/boot_lock.py status                         # who holds it (exit 0 free, 1 held)
+python tools/boot_lock.py status                         # holder + queue with ETAs (exit 0 free, 1 held)
 python tools/boot_lock.py wait --timeout-min 30          # block until it is free
-python tools/boot_lock.py run --name mytest -- C:\path\playgta6_boot.exe ...   # hold it while the command runs
+python tools/boot_lock.py run --name mytest --expected-min 10 -- C:\path\playgta6_boot.exe ...   # queue, then hold it while the command runs
 ```
+
+`status` shows the holder with its elapsed time and, when it said how long it needs (`run_native_boot.py` passes its `--max-ms`,
+`boot_ab.py` its pair, `boot_lock.py run --expected-min`), the time it has left, then the queue: position, label, requested duration
+and when that boot can start (the holder's remaining time plus the durations asked by the tickets ahead; `~` when a guess of 5 min
+stands in for a missing duration). `--json` adds `elapsed_s`, `remaining_s` and `queue` (with `position`, `eta_s`, `eta_approx`) to the old keys.
 
 ### A/B comparison of two harnesses
 
 `tools/boot_ab.py` boots a control and a candidate harness back to back (same flags, N repeats, `--alternate` flips the order each
-repeat), holding the boot lock for the whole session, then prints one table of the means per side with delta and delta %: heavy
+repeat), then prints one table of the means per side with delta and delta %: heavy
 frame ms (mean / median / p90, as `tools/boot_compare.py`), executor / encode / flush / GPU ms, device errors, traps, guest_sleep
 overshoot p50 / p90 / p99 and the power state (execution-speed opt-out, OS throttling, timer resolution). A run is flagged
 `HOST BUSY` (exit code 1: do not trust its timings) when its guest_sleep overshoot p90 is above 2 ms, another heavy process
@@ -413,6 +427,13 @@ python tools/boot_ab.py --control-harness A\playgta6_boot.exe --candidate-harnes
 Everything after `--` goes to `run_native_boot.py` for every run; `--control-build-dir` / `--candidate-build-dir` and
 `--control-args` / `--candidate-args` set per-side options. Use the same harness for both sides (A/A) to see the noise floor.
 `--control-run RUN` / `--candidate-run RUN` compare finished runs without booting; `--dry-run` prints the commands.
+
+Each pair (one control and one candidate run back to back; `--repeats 3` is three pairs) holds the boot lock, so no other boot
+lands between control and candidate and the host conditions of the two sides match. The lock is released after every pair and
+queued for again, behind everyone who arrived meanwhile: other agents' boots interleave instead of waiting for the whole session
+(an A/B of several repeats used to block the machine for the full time). `--hold-lock session` restores holding it from the first
+run to the last. The timeout (`--boot-lock-timeout-min`) applies to each pair; if a later pair times out the session stops and
+compares the pairs it finished. `--expected-run-min MIN` (default: the `--max-ms` after `--`) feeds the queue's ETAs.
 
 A build running next to a boot (the lock does not cover builds) makes it 3.5-7x slower from the start. `run_native_boot.py` samples host CPU % and the cl/ninja/cargo/rustc process count at boot start and records `host_loaded` / `host_load` in `boot-report.json`: true when TLS_INIT or FIRST_PRESENT exceed 2x their reference (~340 ms / ~3 s) or the guest sleep overshoot p90 is above 2 ms (`--host-load-*` flags tune the limits). A loaded boot prints a WARNING, and `boot_ab.py` / `boot_compare.py` / `compare_boot_reports.py` mark comparisons that involve it as unreliable.
 
