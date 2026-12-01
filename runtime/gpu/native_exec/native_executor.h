@@ -188,6 +188,10 @@ struct ExecutorOptions {
     // bindings of one dispatch that resolve_buffer_aliases binds through copies of the same buffer share one copy when
     // their ranges overlap / touch at a minStorageBufferOffsetAlignment step (one kernel instead of one per binding).
     bool alias_share_copies = false;
+    // Bounded storage-alias scratch pool (alias_scratch_model.h, #2419, #663): target resident ceiling
+    // (soft budget) and idle-frame expiry applied after each Present's queue submit.
+    uint64_t alias_scratch_soft_budget_bytes = uint64_t{64} << 20;
+    uint64_t alias_scratch_idle_frames = 16;
     // With usage_snapshots off, small snapshots are still taken where nothing cheaper exists (a render draw's
     // read side, a compute read of a buffer range the dispatch does not write): at most `cap` bytes each and
     // `budget` bytes per command encoder. A conflict left after that skips the draw / dispatch (counted by
@@ -616,6 +620,14 @@ struct ExecutorStats {
     // A copy of the same buffer range as one taken for the previous dispatch that copied (measurement only: the
     // dispatch between them may have written the range, so it is never reused).
     uint64_t storage_alias_repeat_prev = 0, storage_alias_repeat_prev_bytes = 0;
+    // Bounded storage-alias scratch pool telemetry (alias_scratch_model.h, #2419, #663).
+    uint64_t alias_scratch_live_count = 0;
+    uint64_t alias_scratch_live_bytes = 0;
+    uint64_t alias_scratch_peak_bytes = 0;
+    uint64_t alias_scratch_hits = 0;
+    uint64_t alias_scratch_misses = 0;
+    uint64_t alias_scratch_evictions = 0;
+    uint64_t alias_scratch_evicted_bytes = 0;
     uint64_t storage_tex_alias_copies = 0;  // texture bindings overlapping a storage-texture write, bound through a twin texture
     uint64_t storage_tex_alias_restarts = 0;  // compute passes split to take texture twins
     uint64_t bind_group_depth_layout_dummies = 0;  // depth view vs float/sint/uint layout entry (or the reverse): dummy bound

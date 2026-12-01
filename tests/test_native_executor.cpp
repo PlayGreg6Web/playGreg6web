@@ -6292,6 +6292,147 @@ void test_storage_buffer_two_writers(NativeExecutor& ex) {
     CHECK(s.storage_alias_unfixable == before.storage_alias_unfixable);
 }
 
+// Bounded storage-alias scratch pool (alias_scratch_model.h, #2419, #663): verifies 1/4-step sub-bucket
+// sizing (< 25% overhead vs full power-of-2), per-dispatch reuse, post-submit idle & soft-budget eviction
+// with >= 2-frame in-flight protection, alias_kernel_groups invalidation on eviction, and device-loss reset.
+void test_alias_scratch_pool_lifecycle() {
+    constexpr uint32_t kBufBytes = 5120;  // 5 KiB: exact 1/4-step sub-bucket (old pow2 would allocate 8192 B)
+    constexpr uint32_t kWords = kBufBytes / 4;
+    const auto run_lifecycle = [&](uint64_t soft_budget_bytes, uint64_t idle_frames, uint64_t expected_evict_frame) {
+        ExecutorOptions opts;
+        opts.width = kW;
+        opts.height = kH;
+        opts.alias_scratch_soft_budget_bytes = soft_budget_bytes;
+        opts.alias_scratch_idle_frames = idle_frames;
+        NativeExecutor::CreateStatus status;
+        std::string error;
+        auto ex = NativeExecutor::create(opts, &status, &error);
+        CHECK(ex != nullptr);
+        if (!ex) return;
+
+        const uint32_t buf = 9750, shader = 9751, bgl0 = 9752, pl = 9753, pipe = 9754, bg0 = 9755;
+        gpu::CommandEncoder setup;
+        setup.create_buffer(buf, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst | GpuBufferUsage::CopySrc, kBufBytes);
+        std::vector<uint32_t> init(kWords, 0u);
+        init[0] = 1;
+        init[1] = 2;
+        init[2] = 3;
+        init[3] = 4;
+        setup.write_buffer(buf, 0, init.data(), kBufBytes);
+        setup.create_shader_module(shader, GpuShaderStage::Compute,
+                                   "@group(0) @binding(0) var<storage, read_write> a: array<u32>;\n"
+                                   "@group(0) @binding(1) var<storage, read_write> b: array<u32>;\n"
+                                   "@compute @workgroup_size(2) fn cs_main(@builtin(local_invocation_index) i: u32) {\n"
+                                   "  a[i] = a[i] + 10u;\n  b[i + 2u] = b[i + 2u] + 20u;\n}\n");
+        create_layouts(setup, bgl0, pl,
+                       {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1),
+                        layout_entry(1, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+        GpuCreateComputePipeline2Payload cp;
+        std::memset(&cp, 0, sizeof cp);
+        cp.id = pipe;
+        cp.cs_module_id = shader;
+        cp.pipeline_layout_id = pl;
+        emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+        create_bind_group(setup, bg0, bgl0,
+                          {bg_entry(0, GpuBindResourceType::Buffer, buf), bg_entry(1, GpuBindResourceType::Buffer, buf)});
+        run(*ex, setup);
+
+        auto dispatch_frame = [&]() {
+            gpu::CommandEncoder frame;
+            frame.begin_frame();
+            frame.set_compute_pipeline(pipe);
+            set_bind_group2(frame, 0, bg0);
+            frame.dispatch_compute(1, 1, 1);
+            frame.dispatch_compute(1, 1, 1);
+            frame.present();
+            CHECK(run(*ex, frame) == 1);
+        };
+        auto idle_frame = [&]() {
+            gpu::CommandEncoder frame;
+            frame.begin_frame();
+            frame.present();
+            CHECK(run(*ex, frame) == 1);
+        };
+
+        // Frame 0: two twin-writer dispatches borrow 2 x 5120 B buffers on dispatch 1 and reuse both on dispatch 2.
+        dispatch_frame();
+        ex->wait_idle();
+        ex->poll();
+        {
+            const ExecutorStats s = ex->stats();
+            CHECK(s.device_errors == 0);
+            CHECK(s.alias_scratch_live_count == 2);
+            CHECK(s.alias_scratch_live_bytes == uint64_t{2} * kBufBytes);  // 10240 B, not 16384 B
+            CHECK(s.alias_scratch_peak_bytes == uint64_t{2} * kBufBytes);
+            CHECK(s.alias_scratch_misses == 2);
+            CHECK(s.alias_scratch_hits == 2);
+            CHECK(s.alias_scratch_evictions == 0);
+            std::vector<uint8_t> out;
+            std::string err;
+            const uint32_t want[4] = {21, 22, 43, 44};
+            CHECK(ex->read_buffer(buf, 0, 16, &out, &err) && out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+        }
+
+        // Advance `expected_evict_frame - 1` idle frames: buffers must stay resident (protects in-flight frames).
+        for (uint64_t f = 1; f < expected_evict_frame; ++f) {
+            idle_frame();
+            const ExecutorStats s = ex->stats();
+            CHECK(s.alias_scratch_live_count == 2);
+            CHECK(s.alias_scratch_evictions == 0);
+        }
+
+        // Next idle frame reaches age == expected_evict_frame: buffers are evicted and destroyed post-submit.
+        idle_frame();
+        ex->wait_idle();
+        ex->poll();
+        {
+            const ExecutorStats s = ex->stats();
+            CHECK(s.device_errors == 0);
+            CHECK(s.alias_scratch_live_count == 0);
+            CHECK(s.alias_scratch_live_bytes == 0);
+            CHECK(s.alias_scratch_evictions == 2);
+            CHECK(s.alias_scratch_evicted_bytes == uint64_t{2} * kBufBytes);
+            const std::string j = ex->stats_json();
+            CHECK(j.find("\"alias_scratch_evictions\": 2,") != std::string::npos);
+            CHECK(j.find("\"alias_scratch_live_count\": 0,") != std::string::npos);
+        }
+
+        // Re-running aliased dispatches after eviction must re-allocate cleanly (no stale alias_kernel_groups).
+        dispatch_frame();
+        ex->wait_idle();
+        ex->poll();
+        {
+            const ExecutorStats s = ex->stats();
+            CHECK(s.device_errors == 0);
+            CHECK(s.alias_scratch_live_count == 2);
+            CHECK(s.alias_scratch_live_bytes == uint64_t{2} * kBufBytes);
+            CHECK(s.alias_scratch_misses == 4);
+            CHECK(s.alias_scratch_hits == 4);
+            std::vector<uint8_t> out;
+            std::string err;
+            const uint32_t want[4] = {41, 42, 83, 84};
+            CHECK(ex->read_buffer(buf, 0, 16, &out, &err) && out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+        }
+
+        // Device-loss recovery clears the pool and allows subsequent aliased dispatches to run cleanly.
+        ex->debug_force_device_lost("alias scratch reset");
+        idle_frame();
+        CHECK(ex->stats().recoveries == 1 && !ex->faulted());
+        CHECK(ex->stats().alias_scratch_live_count == 0);
+        CHECK(ex->stats().alias_scratch_live_bytes == 0);
+        dispatch_frame();
+        ex->wait_idle();
+        ex->poll();
+        CHECK(ex->stats().device_errors == 0);
+        CHECK(ex->stats().alias_scratch_live_count == 2);
+    };
+
+    // 1. Default policy (64 MiB soft budget, 16 idle frames): evicts on frame 16.
+    run_lifecycle(uint64_t{64} << 20, 16, 16);
+    // 2. Pressure policy (2 KiB soft budget, 16 idle frames): respects 2-frame in-flight protection, evicts on frame 2.
+    run_lifecycle(2048, 16, 2);
+}
+
 // A texture bound as a writable storage texture and as a sampled texture in one dispatch (Dawn: usage conflict
 // in the dispatch): the sampled side reads a twin copy, so dst = src + 7 per dispatch and no device error.
 void test_storage_texture_aliasing(NativeExecutor& ex) {
@@ -7618,6 +7759,7 @@ int main() {
     test_storage_buffer_aliasing(*ex, false);
     test_storage_buffer_aliasing(*ex, true);
     test_storage_buffer_two_writers(*ex);
+    test_alias_scratch_pool_lifecycle();
     test_storage_texture_aliasing(*ex);
     test_wide_mrt_pipeline(*ex);
     test_screenshot();

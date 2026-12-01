@@ -44,6 +44,7 @@
 #include "gpu/present_pacing.h"
 #include "gpu/rt_bvh.h"
 #include "gpu/native_exec/adapter_model.h"
+#include "gpu/native_exec/alias_scratch_model.h"
 #include "gpu/native_exec/binding_access_model.h"
 #include "gpu/native_exec/blit_model.h"
 #include "gpu/native_exec/window_script.h"
@@ -1156,11 +1157,11 @@ struct NativeExecutor::Impl {
     std::unordered_map<DummyKey, wgpu::Buffer, DummyKeyHash> dummy_buffers;
     std::unordered_map<DummyKey, wgpu::Sampler, DummyKeyHash> dummy_samplers;
     std::unordered_map<DummyKey, wgpu::TextureView, DummyKeyHash> dummy_views;
-    // Buffer aliasing (view_alias_model.h): bind group handle -> its buffer bindings; scratch copies by size class.
+    // Buffer aliasing (view_alias_model.h, alias_scratch_model.h): bind group handle -> its buffer bindings;
+    // bounded 1/4-step scratch pool with post-submit idle & soft-budget eviction.
     std::unordered_map<const void*, std::shared_ptr<BgInfo>> bg_infos;
     std::unordered_map<const void*, TexViewMeta> view_meta;  // every created texture view -> its subresource range
-    std::unordered_map<uint64_t, std::vector<wgpu::Buffer>> alias_scratch;
-    std::unordered_map<uint64_t, size_t> alias_scratch_used;  // per dispatch
+    AliasScratchPool<wgpu::Buffer> alias_scratch_pool;
     std::unordered_map<std::string, std::vector<wgpu::Texture>> alias_tex_pool;  // twin textures by shape
     std::unordered_map<std::string, size_t> alias_tex_used;
     // Destroyed objects the handle-keyed caches above may still reference (memory_model.h): purged from
@@ -3729,8 +3730,9 @@ struct NativeExecutor::Impl {
         zero_buffer = nullptr;
         bg_infos.clear();
         view_meta.clear();
-        alias_scratch.clear();
-        alias_scratch_used.clear();
+        alias_scratch_pool.clear([](wgpu::Buffer& b) {
+            if (b) b.Destroy();
+        });
         alias_tex_pool.clear();
         alias_tex_used.clear();
         alias_kernel_groups.clear();
@@ -4734,10 +4736,9 @@ struct NativeExecutor::Impl {
                 ++s.alias_textures;
                 s.alias_texture_bytes += tex_bytes(x);
             }
-        for (const auto& kv : alias_scratch) {
-            s.alias_buffers += kv.second.size();
-            s.alias_buffer_bytes += kv.first * kv.second.size();
-        }
+        const AliasScratchStats& as = alias_scratch_pool.stats();
+        s.alias_buffers = as.live_count;
+        s.alias_buffer_bytes = as.live_bytes;
         for (const auto& kv : snap_textures)
             for (const wgpu::Texture& x : kv.second) {
                 live.insert(x.Get());
@@ -12536,16 +12537,29 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
     }
 
     wgpu::Buffer alias_scratch_buffer(uint64_t size) {
-        uint64_t cls = 256;
-        while (cls < size) cls <<= 1;
-        auto& pool = alias_scratch[cls];
-        size_t& used = alias_scratch_used[cls];
-        if (used < pool.size()) return pool[used++];
-        wgpu::BufferDescriptor bd{};
-        bd.size = cls;
-        bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
-        pool.push_back(device.CreateBuffer(&bd));
-        return pool[used++];
+        return alias_scratch_pool.acquire(size, frame_count, [&](uint64_t bucket_bytes) {
+            wgpu::BufferDescriptor bd{};
+            bd.size = bucket_bytes;
+            bd.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst;
+            return device.CreateBuffer(&bd);
+        });
+    }
+
+    // Post-submit idle / soft-budget trim for storage-alias scratch buffers (alias_scratch_model.h).
+    // Must only run after `queue.Submit` when no unsubmitted command encoder can reference a scratch buffer.
+    void trim_alias_scratch() {
+        alias_scratch_pool.end_dispatch();
+        const uint64_t idle_frames =
+            std::max<uint64_t>(options.alias_scratch_idle_frames, kAliasScratchPressureMinIdleFrames);
+        const size_t evicted = alias_scratch_pool.trim_idle(
+            frame_count, options.alias_scratch_soft_budget_bytes, idle_frames, [](wgpu::Buffer& buf) {
+                if (buf) buf.Destroy();
+            });
+        if (evicted > 0) {
+            // Drop cached copy/merge bind groups so none retain references to destroyed scratch buffers
+            // (or collide on a newly allocated buffer at the same pointer address).
+            alias_kernel_groups.clear();
+        }
     }
 
     static bool alias_fmt_depth(wgpu::TextureFormat f) {
@@ -12760,16 +12774,18 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
 
     // After a dispatch that ran on twin scratch buffers: fold the words the shader changed back into the buffer.
     void alias_post_dispatch(Encoder& e) {
-        if (alias_merges.empty()) return;
-        if (!e.cpass) {
-            alias_merges.clear();
-            return;
+        if (!alias_merges.empty()) {
+            if (!e.cpass) {
+                alias_merges.clear();
+            } else {
+                for (const AliasMerge& m : alias_merges)
+                    alias_run_kernel(e, ak.merge, {{m.dst, m.offset, m.size}, {m.cur, 0, m.size}, {m.base, 0, m.size}}, m.size / 4);
+                alias_merges.clear();
+                e.alias_replaced = 0;
+                alias_restore_state(e, {});
+            }
         }
-        for (const AliasMerge& m : alias_merges)
-            alias_run_kernel(e, ak.merge, {{m.dst, m.offset, m.size}, {m.cur, 0, m.size}, {m.base, 0, m.size}}, m.size / 4);
-        alias_merges.clear();
-        e.alias_replaced = 0;
-        alias_restore_state(e, {});
+        alias_scratch_pool.end_dispatch();
     }
 
     // Dawn rejects a dispatch whose writable storage buffer binding overlaps another binding of the same buffer
@@ -12847,7 +12863,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         }
         if (plan.copy.empty() && plan.twin.empty() && tplan.copy.empty()) return;
 
-        for (auto& kv : alias_scratch_used) kv.second = 0;
+        alias_scratch_pool.begin_dispatch();
         for (auto& kv : alias_tex_used) kv.second = 0;
         std::vector<AliasSwap> swaps;
 
@@ -14563,6 +14579,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         const uint64_t tp1 = now_ns();
         stats.ns_present_encode += tp1 - tp0;
         e.submit();
+        trim_alias_scratch();
         probe_collect();
         inputs_collect();
         timer_collect(e);
@@ -15086,6 +15103,14 @@ uint64_t NativeExecutor::frame_count() const { return impl_->frame_count; }
 void NativeExecutor::Impl::snapshot_blob_stats() {
     stats.compile_inflight_max = static_cast<uint64_t>(g_gate.max_inflight());
     stats.compile_slot_timeouts = g_slot_timeouts.load(std::memory_order_relaxed);
+    const AliasScratchStats& as = alias_scratch_pool.stats();
+    stats.alias_scratch_live_count = as.live_count;
+    stats.alias_scratch_live_bytes = as.live_bytes;
+    stats.alias_scratch_peak_bytes = as.peak_bytes;
+    stats.alias_scratch_hits = as.hits;
+    stats.alias_scratch_misses = as.misses;
+    stats.alias_scratch_evictions = as.evictions;
+    stats.alias_scratch_evicted_bytes = as.evicted_bytes;
     const BlobCacheStats b = blob_cache.stats();
     stats.blob_cache_enabled = b.enabled;
     stats.blob_cache_dir = b.dir;
@@ -15441,6 +15466,13 @@ std::string NativeExecutor::stats_json() const {
     num("storage_alias_shareable_bytes", st.storage_alias_shareable_bytes);
     num("storage_alias_repeat_prev", st.storage_alias_repeat_prev);
     num("storage_alias_repeat_prev_bytes", st.storage_alias_repeat_prev_bytes);
+    num("alias_scratch_live_count", st.alias_scratch_live_count);
+    num("alias_scratch_live_mb", st.alias_scratch_live_bytes / (1ull << 20));
+    num("alias_scratch_peak_mb", st.alias_scratch_peak_bytes / (1ull << 20));
+    num("alias_scratch_hits", st.alias_scratch_hits);
+    num("alias_scratch_misses", st.alias_scratch_misses);
+    num("alias_scratch_evictions", st.alias_scratch_evictions);
+    num("alias_scratch_evicted_mb", st.alias_scratch_evicted_bytes / (1ull << 20));
     num("storage_tex_alias_copies", st.storage_tex_alias_copies);
     num("storage_tex_alias_restarts", st.storage_tex_alias_restarts);
     num("bind_group_unfilterable_dummies", st.bind_group_unfilterable_dummies);
