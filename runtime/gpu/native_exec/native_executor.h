@@ -210,6 +210,12 @@ struct ExecutorOptions {
     uint64_t recovery_journal_bytes = kDefaultRecoveryJournalBytes;
     // With the default budget: raise it to 1/8 of the free physical memory at start (at most 2 GiB).
     bool recovery_journal_auto = true;
+    // Opt-in cap (--recovery-journal-cap-mb / PG6_RECOVERY_JOURNAL_CAP_MB), MiB, 0 = off (the budget above
+    // is the only limit). Creations (what a recovery cannot do without) and content share the cap, and
+    // content goes first when it is hit; creations alone may exceed it, up to the budget. A recovery then
+    // re-creates the evicted resources empty (recovery_contents_lost), so it is less faithful: not in
+    // --browser-profile, an owner decision (docs/NATIVE_PERF_NOTES.md section 10).
+    uint64_t recovery_journal_cap_mb = 0;
     // A recovery queues the journal's pipelines by recent use (recovery_replay_model.h): the ones drawn /
     // dispatched within the last `recovery_hot_frames` presents first, and waits up to
     // `recovery_hot_wait_ms` for those to finish compiling before the next frame, so the frames after a
@@ -328,6 +334,10 @@ struct ExecutorStats {
     uint64_t journal_overflows = 0;           // writes that did not fit the budget (their resource's content dropped)
     uint64_t journal_evicted_resources = 0;   // resources whose journaled content was dropped for the budget
     uint64_t journal_evicted_bytes = 0;
+    uint64_t journal_bytes_peak = 0;          // largest live journal size (the capped one with a cap)
+    uint64_t journal_dropped_bytes = 0;       // content bytes not journaled for the budget / cap: evicted + refused writes
+    uint64_t journal_cap_bytes = 0;           // recovery_journal_cap_mb in bytes (0 = no cap)
+    uint64_t recoveries_with_cap = 0;         // recoveries that ran with a cap in force
     uint64_t recovery_contents_lost = 0;      // live resources a recovery re-created without their uploaded content
     // Device loss diagnostics: Dawn's lost reason / message (also in the fault record), and the submits the
     // GPU had not finished when the device was lost (JSON array, oldest first: age, frame, work counts).

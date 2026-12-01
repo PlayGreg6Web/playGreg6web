@@ -5444,6 +5444,76 @@ void test_device_loss_journal() {
     CHECK(ex->stats().submits_tracked > 0);
 }
 
+// The opt-in journal cap (recovery_journal_cap_mb): creations and content share it, content goes first
+// (the resource rewritten in many frames, then the incoming write), and a recovery from the capped journal
+// gives the retained resources back exactly while the evicted one comes back empty (counted). Without a cap
+// the same sequence keeps everything.
+void test_device_loss_journal_cap() {
+    constexpr uint64_t kA = 600u << 10, kBC = 300u << 10;
+    std::vector<uint8_t> da(kA), db(kBC, 5), dc(kBC);
+    for (size_t i = 0; i < da.size(); ++i) da[i] = static_cast<uint8_t>(i * 7 + 1);
+    for (size_t i = 0; i < dc.size(); ++i) dc[i] = static_cast<uint8_t>(i * 13 + 3);
+    for (const uint64_t cap_mb : {uint64_t{1}, uint64_t{0}}) {
+        ExecutorOptions opts;
+        opts.width = kW;
+        opts.height = kH;
+        opts.recovery_journal_cap_mb = cap_mb;
+        NativeExecutor::CreateStatus status;
+        std::string error;
+        auto ex = NativeExecutor::create(opts, &status, &error);
+        CHECK(ex != nullptr);
+        if (!ex) return;
+        CHECK(ex->stats().journal_cap_bytes == (cap_mb << 20));
+        gpu::CommandEncoder setup;
+        for (uint32_t id : {41u, 42u, 43u}) setup.create_buffer(id, GpuBufferUsage::CopyDst | GpuBufferUsage::CopySrc, id == 41 ? kA : kBC);
+        run(*ex, setup);
+        // 41: one write. 42: rewritten in 5 frames (volatile). 43 is written last and needs room.
+        gpu::CommandEncoder wa;
+        wa.write_buffer(41, 0, da.data(), da.size());
+        run(*ex, wa);
+        for (int f = 0; f < 5; ++f) {
+            gpu::CommandEncoder wb;
+            wb.write_buffer(42, 0, db.data(), db.size());
+            run(*ex, wb);
+            gpu::CommandEncoder fr;
+            fr.begin_frame();
+            fr.clear_color(0.f, 0.f, 1.f, 1.f);
+            fr.present();
+            run(*ex, fr);
+        }
+        gpu::CommandEncoder wc;
+        wc.write_buffer(43, 0, dc.data(), dc.size());
+        run(*ex, wc);
+        const ExecutorStats& st = ex->stats();
+        CHECK(st.journal_bytes_peak >= kA + kBC);
+        if (cap_mb) {
+            CHECK(st.journal_bytes_peak <= (cap_mb << 20) && st.journal_bytes <= (cap_mb << 20));
+            CHECK(st.journal_evicted_resources == 1 && st.journal_dropped_bytes == kBC);
+        } else {
+            CHECK(st.journal_bytes_peak >= kA + 2 * kBC);
+            CHECK(st.journal_evicted_resources == 0 && st.journal_dropped_bytes == 0);
+        }
+        ex->debug_force_device_lost("simulated TDR");
+        gpu::CommandEncoder fr;
+        fr.begin_frame();
+        fr.clear_color(0.f, 1.f, 0.f, 1.f);
+        fr.present();
+        CHECK(run(*ex, fr) == 1);
+        CHECK(st.recoveries == 1 && !ex->faulted());
+        CHECK(st.recoveries_with_cap == (cap_mb ? 1u : 0u));
+        CHECK(st.recovery_contents_lost == (cap_mb ? 1u : 0u));
+        std::vector<uint8_t> got;
+        std::string err;
+        CHECK(ex->read_buffer(41, 0, kA, &got, &err) && got == da);
+        CHECK(ex->read_buffer(43, 0, kBC, &got, &err) && got == dc);
+        CHECK(ex->read_buffer(42, 0, kBC, &got, &err) && got == (cap_mb ? std::vector<uint8_t>(kBC, 0) : db));
+        const std::string js = ex->stats_json();
+        CHECK(js.find("\"recovery_journal\": {\"cap_mb\": " + std::to_string(cap_mb) + ", ") != std::string::npos);
+        CHECK(js.find("\"recoveries_with_cap\": " + std::to_string(cap_mb ? 1 : 0)) != std::string::npos);
+        CHECK(js.find("\"dropped_bytes\": " + std::to_string(cap_mb ? kBC : 0)) != std::string::npos);
+    }
+}
+
 // The ExecuteIndirect clamp pass (bridge::indirect_clamp_wgsl) on the GPU: garbage draw / dispatch records
 // are cut to the work limits (a TDR guard), sane ones pass unchanged.
 void test_indirect_clamp_work(NativeExecutor& ex) {
@@ -7742,6 +7812,7 @@ int main() {
     test_device_loss_lazy_bind_groups();
     test_device_loss_pipeline_replay();
     test_device_loss_journal();
+    test_device_loss_journal_cap();
     test_async_pipelines_and_blob_cache();
     test_shader_workers("0");
     test_shader_workers("10000");

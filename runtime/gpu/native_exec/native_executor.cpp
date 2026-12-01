@@ -3160,6 +3160,7 @@ struct NativeExecutor::Impl {
     size_t journal_dead = 0;
     bool journal_overflowed = false;  // creations alone outgrew the budget: a recovery is impossible
     uint64_t journal_budget = 0;
+    uint64_t journal_cap = 0;  // options.recovery_journal_cap_mb in bytes (0 = none): the limit content is held to
     bool fatal = false;
     bool drop_next_present = false;
     bool replaying = false;
@@ -3244,7 +3245,18 @@ struct NativeExecutor::Impl {
             journal_budget = std::clamp<uint64_t>(avail / 8, journal_budget, uint64_t{2} << 30);
         }
         stats.journal_budget = journal_budget;
+        journal_cap = options.recovery_journal_cap_mb << 20;
+        stats.journal_cap_bytes = journal_cap;
     }
+
+    // Whether `need` more bytes fit: the cap (when set, never above the budget) for content, and for the
+    // creations that make content give way. The budget alone decides whether a creation can be kept at all.
+    bool journal_fits(uint64_t need) const {
+        const uint64_t limit = journal_cap ? std::min(journal_cap, journal_budget) : journal_budget;
+        return stats.journal_bytes + need <= limit;
+    }
+
+    void journal_note_peak() { stats.journal_bytes_peak = std::max(stats.journal_bytes_peak, stats.journal_bytes); }
 
     static bool tex_box_contains(const GpuWriteTexturePayload& o, const GpuWriteTexturePayload& i) {
         return o.mip_level == i.mip_level && o.origin_x <= i.origin_x && o.origin_y <= i.origin_y &&
@@ -3270,6 +3282,7 @@ struct NativeExecutor::Impl {
         r.dropped = true;
         ++stats.journal_evicted_resources;
         stats.journal_evicted_bytes += r.content_bytes;
+        stats.journal_dropped_bytes += r.content_bytes;
         for (size_t idx : r.tex_writes) journal_kill(idx);
         r.tex_writes.clear();
         if (auto it = journal_buffers.find(id); it != journal_buffers.end()) {
@@ -3282,16 +3295,16 @@ struct NativeExecutor::Impl {
     // Room for `need` more content bytes: first the content of resources rewritten in many frames (the
     // title uploads them again after a recovery anyway), largest first. False: no room.
     bool journal_make_room(uint64_t need, uint32_t keep_id) {
-        if (stats.journal_bytes + need <= journal_budget) return true;
+        if (journal_fits(need)) return true;
         std::vector<std::pair<uint64_t, uint32_t>> volatile_res;
         for (auto& [id, r] : journal_res)
             if (id != keep_id && !r.dropped && r.frames >= 4 && r.content_bytes) volatile_res.push_back({r.content_bytes, id});
         std::sort(volatile_res.begin(), volatile_res.end(), std::greater<>());
         for (const auto& v : volatile_res) {
-            if (stats.journal_bytes + need <= journal_budget) break;
+            if (journal_fits(need)) break;
             journal_drop_content(v.second, journal_res[v.second]);
         }
-        return stats.journal_bytes + need <= journal_budget;
+        return journal_fits(need);
     }
 
     void journal_record(const Packet& p) {
@@ -3332,6 +3345,7 @@ struct NativeExecutor::Impl {
                 }
                 if (grow && !journal_make_room(grow, id)) {
                     ++stats.journal_overflows;
+                    stats.journal_dropped_bytes += grow;
                     journal_drop_content(id, r);
                     return;
                 }
@@ -3348,6 +3362,7 @@ struct NativeExecutor::Impl {
                 jb.flags = p.flags;
                 r.content_bytes += grow;
                 stats.journal_bytes += grow;
+                journal_note_peak();
                 return;
             }
             if (p.payload_bytes < sizeof(GpuWriteTexturePayload)) return;
@@ -3361,9 +3376,10 @@ struct NativeExecutor::Impl {
                 std::memcpy(&ob, old.payload.data(), sizeof(ob));
                 if (tex_box_contains(box, ob)) freed += old.payload.size();
             }
-            if (stats.journal_bytes - freed + p.payload_bytes > journal_budget &&
+            if (!journal_fits(p.payload_bytes > freed ? p.payload_bytes - freed : 0) &&
                 !journal_make_room(p.payload_bytes > freed ? p.payload_bytes - freed : 0, id)) {
                 ++stats.journal_overflows;
+                stats.journal_dropped_bytes += p.payload_bytes;
                 journal_drop_content(id, r);
                 return;
             }
@@ -3392,6 +3408,7 @@ struct NativeExecutor::Impl {
             r.tex_writes.push_back(journal.size());
             journal_by_id[id].push_back(journal.size());
             journal.push_back(std::move(e));
+            journal_note_peak();
             if (journal_dead > 4096 && journal_dead * 2 > journal.size()) journal_compact();
             return;
         }
@@ -3402,7 +3419,7 @@ struct NativeExecutor::Impl {
             for (auto& [rid, r] : journal_res)
                 if (!r.dropped && r.content_bytes) ids.push_back(rid);
             for (uint32_t rid : ids) {
-                if (stats.journal_bytes + p.payload_bytes <= journal_budget) break;
+                if (journal_fits(p.payload_bytes)) break;
                 journal_drop_content(rid, journal_res[rid]);
             }
             if (stats.journal_bytes + p.payload_bytes > journal_budget) {
@@ -3420,6 +3437,7 @@ struct NativeExecutor::Impl {
         stats.journal_create_bytes += p.payload_bytes;
         journal_by_id[id].push_back(journal.size());
         journal.push_back(std::move(e));
+        journal_note_peak();
     }
 
     void journal_prune(uint32_t id) {
@@ -4001,6 +4019,7 @@ struct NativeExecutor::Impl {
         stats.recovery_contents_lost += contents_lost;
         if (partial_frame) drop_next_present = true;
         ++stats.recoveries;
+        if (journal_cap) ++stats.recoveries_with_cap;
         stats.recovery_ns_total += now_ns() - t0;
         std::fprintf(stderr, "[native_exec] device recovered in %llu ms (%llu packet(s) replayed, %llu resource(s) without their content)\n",
                      static_cast<unsigned long long>((now_ns() - t0) / 1000000ull),
@@ -15225,6 +15244,10 @@ std::string NativeExecutor::stats_json() const {
     j += std::string("\"gpu_stall_action\": \"") + gpu_stall_action_name(impl_->gpu_stall_action) + "\", ";
     if (const std::string last = gpu_stall_record(); !last.empty()) j += "\"gpu_stall_last\": " + last + ", ";
     if (!st.recovery_timeline.empty()) j += "\"recovery_timeline\": " + st.recovery_timeline + ", ";
+    j += "\"recovery_journal\": {\"cap_mb\": " + std::to_string(st.journal_cap_bytes >> 20) + ", \"bytes\": " + std::to_string(st.journal_bytes) +
+         ", \"bytes_peak\": " + std::to_string(st.journal_bytes_peak) + ", \"dropped_bytes\": " + std::to_string(st.journal_dropped_bytes) +
+         ", \"evicted_resources\": " + std::to_string(st.journal_evicted_resources) + ", \"recoveries\": " + std::to_string(st.recoveries) +
+         ", \"recoveries_with_cap\": " + std::to_string(st.recoveries_with_cap) + ", \"contents_lost\": " + std::to_string(st.recovery_contents_lost) + "}, ";
     num("submit_gpu_max_frame", st.submit_gpu_max_frame);
     j += "\"submit_gpu_hist\": " + impl_->submit_gpu_times.json() + ", ";
     num("draws_clamped", st.draws_clamped);

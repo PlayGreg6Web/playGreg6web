@@ -353,7 +353,7 @@ callsites #2650's audit found, not a measured split):
   spawn before resume, the XMA worker, the `pg6-mmdevice` pacer, the GameInput sampler, DirectStorage workers started all at once
   (all #2650), plus the compile side: 4 shader workers, Dawn async compile threads and replay threads (up to 59 compiles in flight).
 - **Host private (21.8 GiB):** mimalloc 9.1-9.3 GiB retained (#2634); ~8-10 GiB that follows the GPU device (private minus GPU local was
-  13.2-14.5 GiB in five plain boots); recovery journal 1.2 GiB (capping it trades device-loss fidelity, needs a decision); guest arena
+  13.2-14.5 GiB in five plain boots); recovery journal 1.2 GiB (capping it trades device-loss fidelity: opt-in `--recovery-journal-cap-mb`, owner decision pending, below); guest arena
   2.5 GiB private plus 7.3 GiB mapped commit. A cold Dawn cache adds ~9 GiB (#2629).
 - **GPU local (7.9 GiB):** Dawn allocator heaps 8,064 MiB: textures 3,374 MiB, buffers 2,507 MiB (executor table 1,631 + alias scratch 866),
   slack 1,587 MiB, ~600 MiB other pools (#2642 breakdown on #663). The title's textures alone are above the 3 GiB ceiling (browser run: live
@@ -378,6 +378,24 @@ it is a diagnosis tool, not a ceiling knob; the 2 GiB VRAM budget (#2656) and th
 this profile leaves at its default). **Registering a knob a later PR adds** (host thread pools #2650, texture budget, ...): append one
 row to `kKnobs` and add its branch to `apply_browser_profile` in `runtime/guest/boot_main.cpp`; until then the knob is simply not part of
 the profile. Unit tests: `tests/test_browser_profile.cpp`.
+
+**Recovery journal cap: owner decision pending.** The device-loss journal is the largest named host-private item (1.09-1.2 GiB of ~11 GiB
+private at the GPU-local stop; `host_memory` `mimalloc_journal`). `--recovery-journal-cap-mb N` / `PG6_RECOVERY_JOURNAL_CAP_MB` (0 = off,
+the default, so behaviour is unchanged) holds the journal to N MiB; a 256-384 MiB cap would save about 0.75 GiB. It is **not** in
+`--browser-profile` and nothing sets it: whether the browser build should run with it is the owner's call.
+- **What is kept first:** the creations (shaders, layouts, pipelines, bind groups, buffer / texture objects) are what a recovery cannot do
+  without. Content (buffer pages, texture writes) shares the cap with them and goes first: the resources rewritten in 4+ frames, largest
+  first (the title uploads them again anyway), then the incoming write's resource. Creations alone may exceed the cap, up to the normal
+  budget; only past that is a recovery impossible, as without a cap.
+- **What it costs:** every resource whose content was dropped is re-created **empty** by a recovery and stays unjournaled until destroyed,
+  so a texture or buffer the title uploaded once and never rewrites (streamed textures, static geometry) is blank after a device loss
+  until the title writes it again. The retained resources come back byte-exact (WARP test `test_device_loss_journal_cap`). Without a loss
+  there is no visible difference; a loss with a tight cap shows up as missing content for the resources counted in `contents_lost`.
+- **Boot report:** `native_executor.recovery_journal` = `{cap_mb, bytes, bytes_peak, dropped_bytes, evicted_resources, recoveries,
+  recoveries_with_cap, contents_lost}`. `dropped_bytes` is the content evicted plus the writes refused for the budget / cap (a write to an
+  already dropped resource is not counted again); `recoveries_with_cap` counts recoveries that ran with a cap in force, read it with
+  `contents_lost` to see whether the cap cost anything. Not measured yet on a full boot: the saving above is the journal size, not a
+  before / after of host private.
 
 **How to measure.** Native `boot-report.json`:
 - `host_memory.peak` / `host_memory.end`: `process.private`, `gpu.local_usage`, `threads.count` (stacks), mimalloc, named heaps;

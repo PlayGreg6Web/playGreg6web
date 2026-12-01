@@ -387,6 +387,9 @@ one step further, it rebuilds.
   (largest first; the title uploads them again anyway), else the incoming write's resource. Such a
   resource is re-created empty by a recovery (`recovery_contents_lost`) and not journaled again until it is
   destroyed. Only creations that alone outgrow the budget make a recovery impossible.
+  Opt-in cap (`ExecutorOptions::recovery_journal_cap_mb`, `--recovery-journal-cap-mb` / `PG6_RECOVERY_JOURNAL_CAP_MB`, 0 = off): the
+  same eviction, but against the cap for creations plus content; reported as `recovery_journal` in `stats_json` (`cap_mb`,
+  `bytes_peak`, `dropped_bytes`, `recoveries_with_cap`, ...). See `docs/NATIVE_PERF_NOTES.md` section 10.
 - **Recover.** `recover()` fails the read-backs of the frame under construction (their fence counters
   advance as failed), destroys the old device, requests adapter + device again (the same feature / limit
   negotiation, the blob cache stays open, up to 5 attempts 250 ms apart), unconfigures the surface (it is
