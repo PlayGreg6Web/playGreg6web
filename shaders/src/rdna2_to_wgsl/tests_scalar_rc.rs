@@ -1,8 +1,15 @@
 //! Unit tests for vertex `@builtin(instance_index)` (`v3`) seeding and scalar-read console
 //! user-data SGPR -> `WgslBindingSource::RootConstants` uniform-buffer reflection (`#663`).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::alu_cfg::{branch_simm, enc_sopc, enc_sopk, translate_as};
 use super::*;
+use crate::rdna2::Rdna2Detail;
+use crate::rdna2_to_wgsl::isa_helpers::ResourceKey;
+use crate::rdna2_to_wgsl::scalar_root_constants::{
+    ScalarRootConstBlock, infer_scalar_root_const_blocks,
+};
 use crate::reflect::{SidecarBuildOptions, SidecarStageInput, StageReflectionSidecar};
 
 #[test]
@@ -519,4 +526,350 @@ fn non_regression_descriptor_pointers_and_root_descriptors_never_emit_root_const
         out.bindings
     );
     assert_naga_wgsl_valid(&out.wgsl);
+}
+
+fn rc_user_sgprs(bindings: &[WgslBindingInfo]) -> Vec<u32> {
+    let mut out: Vec<u32> = bindings
+        .iter()
+        .filter_map(|b| match b.source {
+            Some(WgslBindingSource::RootConstants { user_sgpr }) => Some(user_sgpr),
+            _ => None,
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+#[test]
+fn fragment_prim_mask_m0_direct_and_copy_chain_excluded_while_preserving_lower_rc() {
+    // 1. Direct `s_mov_b32 m0, s17` + `v_interp_p1_f32` + downstream `v_writelane_b32 v79, m0, 0`
+    //    spill (reproduces the 57-hit fragment `s17` PRIM_MASK false positive, #663 / #2419):
+    //    - s8  = DescriptorTable 0 (CBV at +0x00)
+    //    - s14 = genuine 32-bit scalar root constant (MUST emit RootConstants { user_sgpr: 14 })
+    //    - s16 = DescriptorTable 1 (sampler table at +0x00)
+    //    - s17 = hardware-seeded PRIM_MASK copied to `m0` -> MUST NOT emit RootConstants!
+    let mut direct_words = Vec::new();
+    // Table 0 (s8 + 0x00) -> V# s[20:23] -> CBV load s24
+    direct_words.push(enc_sop1(0x03, 18, 8));
+    direct_words.push(enc_sop1(0x03, 19, 128));
+    direct_words.extend_from_slice(&enc_smem(0x02, 20, 9, 0x7D, 0x00, false, false));
+    direct_words.extend_from_slice(&enc_smem(0x08, 24, 10, 0x7D, 0x00, false, false));
+    // PRIM_MASK -> m0, followed by interpolation
+    direct_words.push(enc_sop1(0x03, 124, 17)); // s_mov_b32 m0, s17
+    direct_words.push(enc_vintrp(0x00, 4, 0, 0, 0)); // v_interp_p1_f32 v4, v0, attr0.x
+    direct_words.push(enc_vintrp(0x01, 4, 0, 0, 1)); // v_interp_p2_f32 v4, v1, attr0.x
+    // Spill m0 into v79[0] and read v79 as a vector (what pulled m0 -> s17 into scalar_sgprs)
+    direct_words.extend_from_slice(&enc_vop3(0x361, 79, 124, 128 + 0, 0, false, 0, 0, 0));
+    direct_words.push(enc_vop2(0x03, 4, 256 + 79, 4));
+    // Table 1 (s16 + 0x00) -> V# s[28:31] -> CBV load s25
+    direct_words.push(enc_sop1(0x03, 17, 128)); // zero s17 after PRIM_MASK moved to m0
+    direct_words.extend_from_slice(&enc_smem(0x02, 28, 8, 0x7D, 0x00, false, false));
+    direct_words.extend_from_slice(&enc_smem(0x08, 25, 14, 0x7D, 0x00, false, false));
+    // Genuine scalar root constant s14
+    direct_words.push(enc_vop2(0x03, 5, 14, 4));
+    direct_words.push(enc_vop2(0x03, 6, 24, 5));
+    direct_words.push(enc_vop2(0x03, 7, 25, 6));
+    direct_words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [4, 5, 6, 7]));
+    direct_words.push(enc_sopp(0x01, 0));
+
+    let direct_out = translate_as(&direct_words, Rdna2StageOverride::Pixel);
+    assert!(direct_out.naga_validated, "WGSL:\n{}", direct_out.wgsl);
+    assert_eq!(
+        rc_user_sgprs(&direct_out.bindings),
+        vec![14],
+        "fragment PRIM_MASK s17 must be excluded while preserving genuine RC s14: {:?}",
+        direct_out.bindings
+    );
+    assert_naga_wgsl_valid(&direct_out.wgsl);
+
+    // 2. Indirect copy chain `s_mov_b32 s11, s17; s_mov_b32 s53, s11; s_mov_b32 m0, s53`
+    //    (reproduces the 8-hit fragment `s17` copy-chained PRIM_MASK false positive, #663 / #2419):
+    let mut chain_words = Vec::new();
+    chain_words.push(enc_sop1(0x03, 18, 8));
+    chain_words.push(enc_sop1(0x03, 19, 128));
+    chain_words.extend_from_slice(&enc_smem(0x02, 20, 9, 0x7D, 0x00, false, false));
+    chain_words.extend_from_slice(&enc_smem(0x08, 24, 10, 0x7D, 0x00, false, false));
+    // Move s17 -> s11 -> s53 -> m0 so s17 can be zeroed for s[16:17] table pointer
+    chain_words.push(enc_sop1(0x03, 11, 17));
+    chain_words.push(enc_sop1(0x03, 17, 128));
+    chain_words.extend_from_slice(&enc_smem(0x02, 28, 8, 0x7D, 0x00, false, false));
+    chain_words.extend_from_slice(&enc_smem(0x08, 25, 14, 0x7D, 0x00, false, false));
+    chain_words.push(enc_sop1(0x03, 53, 11));
+    chain_words.push(enc_sop1(0x03, 124, 53)); // s_mov_b32 m0, s53
+    chain_words.push(enc_vintrp(0x00, 4, 0, 0, 0));
+    chain_words.push(enc_vintrp(0x01, 4, 0, 0, 1));
+    chain_words.extend_from_slice(&enc_vop3(0x361, 79, 124, 128 + 0, 0, false, 0, 0, 0));
+    chain_words.push(enc_vop2(0x03, 4, 256 + 79, 4));
+    chain_words.push(enc_vop2(0x03, 5, 14, 4));
+    chain_words.push(enc_vop2(0x03, 6, 24, 5));
+    chain_words.push(enc_vop2(0x03, 7, 25, 6));
+    chain_words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [4, 5, 6, 7]));
+    chain_words.push(enc_sopp(0x01, 0));
+
+    let chain_out = translate_as(&chain_words, Rdna2StageOverride::Pixel);
+    assert!(chain_out.naga_validated, "WGSL:\n{}", chain_out.wgsl);
+    assert_eq!(
+        rc_user_sgprs(&chain_out.bindings),
+        vec![14],
+        "copy-chained fragment PRIM_MASK s17 -> s11 -> s53 -> m0 must be excluded: {:?}",
+        chain_out.bindings
+    );
+    assert_naga_wgsl_valid(&chain_out.wgsl);
+}
+
+#[test]
+fn wave64_lane_mask_implicit_def_phis_excluded_on_mesh_vertex_and_fragment() {
+    // 1. Vertex shader with `s_cbranch_execz` skipping a `v_cmp_*` write to `s[22:23]`, followed
+    //    by `s_and_b64 vcc, s[22:23], exec` + `v_cndmask_b32` (reproduces live VS `s23` false
+    //    positive, #663 / #2419): MUST emit ZERO RootConstants for s22/s23.
+    let mut vs_words = Vec::new();
+    vs_words.push(enc_sop1(0x04, 20, 126)); // s_mov_b64 s[20:21], exec
+    vs_words.push(enc_vopc(0x52, 128, 0)); // v_cmpx_eq_i32 exec, 0, v0
+    let cbr_vs = vs_words.len();
+    vs_words.push(0);
+    // Inside guarded block: write s[22:23] via v_cmp_gt_f32
+    vs_words.extend_from_slice(&enc_vop3(0x044, 22, 128, 256 + 0, 0, false, 0, 0, 0));
+    let merge_vs = vs_words.len() * 4;
+    vs_words[cbr_vs] = enc_sopp(0x08, branch_simm(cbr_vs * 4, merge_vs)); // s_cbranch_execz
+    vs_words.push(enc_sop2(0x0F, 106, 22, 126)); // s_and_b64 vcc, s[22:23], exec
+    vs_words.push(enc_sop1(0x04, 126, 20)); // s_mov_b64 exec, s[20:21]
+    vs_words.push(enc_vop2(0x00, 1, 128, 0)); // v_cndmask_b32 v1, 0, v0, vcc
+    vs_words.push(enc_vop1(0x01, 2, 242));
+    vs_words.extend_from_slice(&enc_exp(12, 0xF, false, true, false, [1, 1, 2, 2]));
+    vs_words.push(enc_sopp(0x01, 0));
+
+    let vs_out = translate_as(&vs_words, Rdna2StageOverride::Vertex);
+    assert!(vs_out.naga_validated, "WGSL:\n{}", vs_out.wgsl);
+    assert_eq!(
+        rc_user_sgprs(&vs_out.bindings),
+        Vec::<u32>::new(),
+        "vertex Wave64 lane-mask PHI s[22:23] must NOT emit RootConstants: {:?}",
+        vs_out.bindings
+    );
+    assert_naga_wgsl_valid(&vs_out.wgsl);
+
+    // 2. Fragment shader with `s_cbranch_scc0` skipping `s_mov_b64 s[30:31], -1`, followed by
+    //    `s_andn2_b64 s[22:23], s[30:31], exec` + `s_cbranch_scc0` (reproduces live PS `s30`/`s31`
+    //    false positives, #663 / #2419): MUST preserve genuine `s9` and exclude `s30`/`s31`.
+    let mut ps_words = Vec::new();
+    ps_words.push(enc_sopc(0x01, 9, 128)); // s_cmp_lg_i32 s9, 0 (genuine root constant s9!)
+    let cbr_ps = ps_words.len();
+    ps_words.push(0);
+    ps_words.push(enc_sop1(0x04, 30, 193)); // s_mov_b64 s[30:31], -1
+    let merge_ps = ps_words.len() * 4;
+    ps_words[cbr_ps] = enc_sopp(0x04, branch_simm(cbr_ps * 4, merge_ps)); // s_cbranch_scc0
+    ps_words.push(enc_sop2(0x15, 22, 30, 126)); // s_andn2_b64 s[22:23], s[30:31], exec
+    let cbr_ps2 = ps_words.len();
+    ps_words.push(0);
+    ps_words.push(enc_vop1(0x01, 4, 242));
+    let done_ps = ps_words.len() * 4;
+    ps_words[cbr_ps2] = enc_sopp(0x04, branch_simm(cbr_ps2 * 4, done_ps));
+    ps_words.push(enc_vop1(0x01, 5, 128));
+    ps_words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [4, 5, 5, 4]));
+    ps_words.push(enc_sopp(0x01, 0));
+
+    let ps_out = translate_as(&ps_words, Rdna2StageOverride::Pixel);
+    assert!(ps_out.naga_validated, "WGSL:\n{}", ps_out.wgsl);
+    assert_eq!(
+        rc_user_sgprs(&ps_out.bindings),
+        vec![9],
+        "fragment Wave64 lane-mask PHI s[30:31] must be excluded while preserving s9: {:?}",
+        ps_out.bindings
+    );
+    assert_naga_wgsl_valid(&ps_out.wgsl);
+
+    // 3. Mesh stage (`is_mesh = true`) with `s_cbranch_execz` skipping `s_and_b64 s[46:47], vcc, exec`
+    //    and `s_and_b64 vcc, s[34:35], exec`, followed by `s_and_b64 s[40:41], s[46:47], exec`,
+    //    `s_mov_b64 exec, s40`, `s_cbranch_execz`, and `v_cndmask_b32 v6, v4, v5, s46` (reproduces
+    //    live mesh `s35`/`s46`/`s47` false positives, #663 / #2419): MUST preserve genuine `s21`
+    //    and exclude `s34`/`s35`/`s46`/`s47`.
+    let mut mesh_words = Vec::new();
+    mesh_words.push(enc_sop1(0x04, 26, 126)); // s_mov_b64 s[26:27], exec
+    mesh_words.push(enc_vopc(0x52, 128, 0)); // v_cmpx_eq_i32 exec, 0, v0
+    let cbr_m1 = mesh_words.len();
+    mesh_words.push(0);
+    mesh_words.push(enc_sop2(0x0F, 46, 106, 126)); // s_and_b64 s[46:47], vcc, exec
+    mesh_words.push(enc_sop1(0x04, 34, 126)); // s_mov_b64 s[34:35], exec
+    let merge_m1 = mesh_words.len() * 4;
+    mesh_words[cbr_m1] = enc_sopp(0x08, branch_simm(cbr_m1 * 4, merge_m1));
+    mesh_words.push(enc_sop2(0x0F, 40, 46, 126)); // s_and_b64 s[40:41], s[46:47], exec
+    mesh_words.push(enc_sop2(0x0F, 106, 34, 126)); // s_and_b64 vcc, s[34:35], exec
+    mesh_words.push(enc_sop1(0x04, 126, 40)); // s_mov_b64 exec, s[40:41]
+    let cbr_m2 = mesh_words.len();
+    mesh_words.push(0);
+    mesh_words.extend_from_slice(&enc_vop3(
+        0x100,
+        6,
+        256 + 4,
+        256 + 5,
+        46,
+        false,
+        0,
+        0,
+        0,
+    )); // v_cndmask_b32 v6, v4, v5, s46
+    let merge_m2 = mesh_words.len() * 4;
+    mesh_words[cbr_m2] = enc_sopp(0x08, branch_simm(cbr_m2 * 4, merge_m2));
+    mesh_words.push(enc_sop1(0x04, 126, 26)); // restore exec
+    // Genuine mesh scalar root constant at s21
+    mesh_words.push(enc_vop2(0x25, 7, 21, 6));
+    mesh_words.push(enc_sopp(0x01, 0));
+
+    let mesh_bytes = words_to_bytes(&mesh_words);
+    let mesh_insts = crate::rdna2::decode_program(&mesh_bytes);
+    let mesh_blocks = infer_scalar_root_const_blocks(
+        &mesh_insts,
+        ShaderStage::Compute,
+        true,
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        &[],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
+    assert_eq!(
+        mesh_blocks,
+        vec![ScalarRootConstBlock {
+            base_sgpr: 21,
+            dword_count: 1,
+            seeded_sgprs: vec![(21, 0)],
+        }],
+        "mesh Wave64 lane-mask PHIs s35/s46/s47 must be excluded while preserving s21: {mesh_blocks:?}"
+    );
+}
+
+#[test]
+fn scalar_root_const_feeding_cselect_b64_saveexec_preserved() {
+    // Positive preservation test: a genuine 32-bit root constant `s10` compared via `s_cmp_lg_i32`
+    // and converted into a 64-bit wave mask via `s_cselect_b64 s[30:31], -1, 0` +
+    // `s_and_saveexec_b64 s[28:29], s30` MUST keep `s10` as RootConstants while excluding the
+    // compiler-synthesized lane masks `s28..s31`.
+    let mut words = Vec::new();
+    words.push(enc_sopc(0x01, 10, 128)); // s_cmp_lg_i32 s10, 0
+    words.push(enc_sop2(0x0B, 30, 193, 128)); // s_cselect_b64 s[30:31], -1, 0
+    words.push(enc_sop1(0x24, 28, 30)); // s_and_saveexec_b64 s[28:29], s[30:31]
+    let cbr = words.len();
+    words.push(0);
+    words.push(enc_vop1(0x01, 1, 242)); // v1 = 1.0
+    let merge = words.len() * 4;
+    words[cbr] = enc_sopp(0x08, branch_simm(cbr * 4, merge)); // s_cbranch_execz
+    words.push(enc_sop1(0x04, 126, 28)); // s_mov_b64 exec, s[28:29]
+    words.extend_from_slice(&enc_exp(12, 0xF, false, true, false, [1, 1, 1, 1]));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Vertex);
+    assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+    assert_eq!(
+        rc_user_sgprs(&out.bindings),
+        vec![10],
+        "s10 driving s_cmp -> s_cselect_b64 -> s_and_saveexec_b64 must stay RootConstants: {:?}",
+        out.bindings
+    );
+    assert_naga_wgsl_valid(&out.wgsl);
+}
+
+#[test]
+fn mesh_sm66_trailing_heap_sgpr_excludes_correlated_branch_scratch_s44_and_s47() {
+    // Reproduces the live mesh `s44` / `s47` correlated `s_cbranch_execz` false positive
+    // (`0xb6a97385ec9039c3`, `0x0394ca66ac08573c`, #663 / #2419):
+    //   s16 = explicit DescriptorTable 0
+    //   s21 = genuine mesh RootConstants (also used as CbvIndexedResourceHeap index)
+    //   s23 = trailing SM 6.6 implicit resource heap pointer (`s_res`)
+    //   s44..s47 = scratch loaded inside an `s_cbranch_execz`-guarded block and read inside a
+    //              second correlated `s_cbranch_execz` block -> MUST NOT emit RootConstants!
+    let mut words = Vec::new();
+    // Explicit table s16 -> V# s[36:39]
+    words.push(enc_sop1(0x03, 28, 16));
+    words.push(enc_sop1(0x03, 29, 128));
+    words.extend_from_slice(&enc_smem(0x02, 36, 14, 0x7D, 0x00, false, false));
+    // Trailing SM 6.6 implicit resource heap pointer s23 -> V# s[32:35]
+    words.push(enc_sop1(0x03, 30, 23));
+    words.push(enc_sop1(0x03, 31, 128));
+    words.extend_from_slice(&enc_smem(0x02, 32, 15, 0x7D, 0x00, false, false));
+    // Correlated guarded block 1: loads s[44:47] from s[36:39]
+    let cbr1 = words.len();
+    words.push(0);
+    words.extend_from_slice(&enc_smem(0x0A, 44, 18, 0x7D, 0x60, false, false)); // s_buffer_load_dwordx4 s[44:47]
+    let after1 = words.len() * 4;
+    words[cbr1] = enc_sopp(0x08, branch_simm(cbr1 * 4, after1));
+    // Correlated guarded block 2: reads s44 and s47
+    let cbr2 = words.len();
+    words.push(0);
+    words.push(enc_vop1(0x01, 7, 44)); // v_mov_b32 v7, s44
+    words.push(enc_vop1(0x01, 10, 47)); // v_mov_b32 v10, s47
+    let after2 = words.len() * 4;
+    words[cbr2] = enc_sopp(0x08, branch_simm(cbr2 * 4, after2));
+    // Genuine scalar read of s21
+    words.push(enc_vop2(0x25, 8, 21, 7));
+    words.push(enc_sopp(0x01, 0));
+
+    let bytes = words_to_bytes(&words);
+    let insts = crate::rdna2::decode_program(&bytes);
+    let mut vsharp_fetch_insts = BTreeSet::new();
+    for (idx, inst) in insts.iter().enumerate() {
+        if matches!(inst.detail, Rdna2Detail::Smem { op: 0x02, .. }) {
+            vsharp_fetch_insts.insert(idx);
+        }
+    }
+    assert_eq!(vsharp_fetch_insts.len(), 2);
+
+    let mut inst_storage_buf_keys = BTreeMap::new();
+    inst_storage_buf_keys.insert(
+        0,
+        ResourceKey::Table {
+            user_sgpr: 16,
+            table_byte_offset: 0,
+        },
+    );
+    inst_storage_buf_keys.insert(
+        1,
+        ResourceKey::CbvIndexedResourceHeap(CbvIndexedHeapSource {
+            cbv: CbvRefSource::RootConstants { user_sgpr: 21 },
+            byte_offset: 0,
+            bit_offset: 0,
+            mask: 0x3FF,
+            shift: 5,
+            stride: 32,
+            index_offset: None,
+        }),
+    );
+
+    let blocks = infer_scalar_root_const_blocks(
+        &insts,
+        ShaderStage::Compute,
+        true,
+        &vsharp_fetch_insts,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        &[],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &inst_storage_buf_keys,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
+
+    assert_eq!(
+        blocks,
+        vec![ScalarRootConstBlock {
+            base_sgpr: 21,
+            dword_count: 1,
+            seeded_sgprs: vec![(21, 0)],
+        }],
+        "mesh SM 6.6 trailing heap ptr s23 must exclude correlated-branch scratch s44/s47 while preserving s21: {blocks:?}"
+    );
 }

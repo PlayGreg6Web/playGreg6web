@@ -770,10 +770,13 @@ struct LiveDemandState {
     scalar_sgprs: u128,
     scalar_scc: bool,
     scalar_m0: bool,
-    scalar_exec: bool,
+    mask_sgprs: u128,
+    mask_vcc: bool,
+    mask_exec: bool,
     ptr_sgprs: u128,
     ptr_scc: bool,
     scalar_lanes: [u64; MAX_TRACKED_SPILL_VGPRS],
+    mask_lanes: [u64; MAX_TRACKED_SPILL_VGPRS],
     ptr_lanes: [u64; MAX_TRACKED_SPILL_VGPRS],
 }
 
@@ -783,11 +786,14 @@ impl LiveDemandState {
         self.scalar_sgprs |= other.scalar_sgprs;
         self.scalar_scc |= other.scalar_scc;
         self.scalar_m0 |= other.scalar_m0;
-        self.scalar_exec |= other.scalar_exec;
+        self.mask_sgprs |= other.mask_sgprs;
+        self.mask_vcc |= other.mask_vcc;
+        self.mask_exec |= other.mask_exec;
         self.ptr_sgprs |= other.ptr_sgprs;
         self.ptr_scc |= other.ptr_scc;
         for i in 0..spill_slots {
             self.scalar_lanes[i] |= other.scalar_lanes[i];
+            self.mask_lanes[i] |= other.mask_lanes[i];
             self.ptr_lanes[i] |= other.ptr_lanes[i];
         }
     }
@@ -795,6 +801,11 @@ impl LiveDemandState {
     #[inline]
     fn lane_in_scalar(self, slot: u8, lane: u8) -> bool {
         (self.scalar_lanes[usize::from(slot)] & (1u64 << (lane & 63))) != 0
+    }
+
+    #[inline]
+    fn lane_in_mask(self, slot: u8, lane: u8) -> bool {
+        (self.mask_lanes[usize::from(slot)] & (1u64 << (lane & 63))) != 0
     }
 
     #[inline]
@@ -808,6 +819,11 @@ impl LiveDemandState {
     }
 
     #[inline]
+    fn any_lane_in_mask(self, slot: u8) -> bool {
+        self.mask_lanes[usize::from(slot)] != 0
+    }
+
+    #[inline]
     fn any_lane_in_ptr(self, slot: u8) -> bool {
         self.ptr_lanes[usize::from(slot)] != 0
     }
@@ -815,6 +831,11 @@ impl LiveDemandState {
     #[inline]
     fn add_scalar_lane(&mut self, slot: u8, lane: u8) {
         self.scalar_lanes[usize::from(slot)] |= 1u64 << (lane & 63);
+    }
+
+    #[inline]
+    fn add_mask_lane(&mut self, slot: u8, lane: u8) {
+        self.mask_lanes[usize::from(slot)] |= 1u64 << (lane & 63);
     }
 
     #[inline]
@@ -828,6 +849,11 @@ impl LiveDemandState {
     }
 
     #[inline]
+    fn add_mask_all_lanes(&mut self, slot: u8) {
+        self.mask_lanes[usize::from(slot)] = u64::MAX;
+    }
+
+    #[inline]
     fn add_ptr_all_lanes(&mut self, slot: u8) {
         self.ptr_lanes[usize::from(slot)] = u64::MAX;
     }
@@ -836,6 +862,7 @@ impl LiveDemandState {
     fn kill_lane(&mut self, slot: u8, lane: u8) {
         let mask = !(1u64 << (lane & 63));
         self.scalar_lanes[usize::from(slot)] &= mask;
+        self.mask_lanes[usize::from(slot)] &= mask;
         self.ptr_lanes[usize::from(slot)] &= mask;
     }
 
@@ -858,6 +885,23 @@ impl LiveDemandState {
     }
 
     #[inline]
+    fn dst_in_mask(self, reg: u8, pair: bool) -> bool {
+        if reg <= MAX_SGPR_INDEX {
+            let mut mask = Self::sgpr_bit(reg);
+            if pair && let Some(hi) = checked_sgpr_reg(reg, 1) {
+                mask |= Self::sgpr_bit(hi);
+            }
+            (self.mask_sgprs & mask) != 0
+        } else if reg == 106 {
+            self.mask_vcc
+        } else if reg == 126 {
+            self.mask_exec
+        } else {
+            false
+        }
+    }
+
+    #[inline]
     fn dst_in_ptr(self, reg: u8, pair: bool) -> bool {
         let mut mask = Self::sgpr_bit(reg);
         if pair && let Some(hi) = checked_sgpr_reg(reg, 1) {
@@ -874,11 +918,14 @@ impl LiveDemandState {
                 mask |= Self::sgpr_bit(hi);
             }
             self.scalar_sgprs &= !mask;
+            self.mask_sgprs &= !mask;
             self.ptr_sgprs &= !mask;
+        } else if reg == 106 {
+            self.mask_vcc = false;
         } else if reg == 124 {
             self.scalar_m0 = false;
         } else if reg == 126 {
-            self.scalar_exec = false;
+            self.mask_exec = false;
         }
     }
 
@@ -888,11 +935,16 @@ impl LiveDemandState {
             if let Some(r) = checked_sgpr_reg(base, k) {
                 let bit = Self::sgpr_bit(r);
                 self.scalar_sgprs &= !bit;
+                self.mask_sgprs &= !bit;
                 self.ptr_sgprs &= !bit;
             }
         }
-        if base == 124 {
+        if base == 106 {
+            self.mask_vcc = false;
+        } else if base == 124 {
             self.scalar_m0 = false;
+        } else if base == 126 {
+            self.mask_exec = false;
         }
     }
 
@@ -906,8 +958,26 @@ impl LiveDemandState {
                     self.scalar_sgprs |= Self::sgpr_bit(hi);
                 }
             }
+            106 | 107 => self.mask_vcc = true,
             124 => self.scalar_m0 = true,
-            126 | 127 => self.scalar_exec = true,
+            126 | 127 => self.mask_exec = true,
+            253 => self.scalar_scc = true,
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn add_mask_src(&mut self, src: u16, pair: bool) {
+        match src {
+            0..=105 => {
+                let r = src as u8;
+                self.mask_sgprs |= Self::sgpr_bit(r);
+                if pair && let Some(hi) = checked_sgpr_reg(r, 1) {
+                    self.mask_sgprs |= Self::sgpr_bit(hi);
+                }
+            }
+            106 | 107 => self.mask_vcc = true,
+            126 | 127 => self.mask_exec = true,
             253 => self.scalar_scc = true,
             _ => {}
         }
@@ -980,15 +1050,16 @@ fn step_demand_backward(
                 return;
             }
             if let Some(write) = classify_exec_mask_op(inst) {
-                let needed = state.scalar_exec
+                let needed = state.mask_exec
                     || state.scalar_scc
+                    || state.dst_in_mask(*sdst, write.wave64)
                     || state.dst_in_scalar(*sdst, write.wave64);
                 state.kill_reg(*sdst, write.wave64);
                 state.scalar_scc = false;
                 state.ptr_scc = false;
                 if needed {
-                    state.scalar_exec = true;
-                    state.add_scalar_src(u16::from(*ssrc0), write.wave64);
+                    state.mask_exec = true;
+                    state.add_mask_src(u16::from(*ssrc0), write.wave64);
                 }
                 return;
             }
@@ -999,11 +1070,20 @@ fn step_demand_backward(
             let reads_sdst = matches!(*op, 0x05 | 0x06 | 0x1B..=0x1E);
             let writes_sdst = !matches!(*op, 0x20 | 0x22 | 0x30 | 0x31 | 0x49);
 
-            let scalar_needed = (*sdst == 126 && state.scalar_exec)
-                || (*sdst == 124 && state.scalar_m0)
-                || (writes_sdst && state.dst_in_scalar(*sdst, writes_pair))
-                || (writes_scc && state.scalar_scc)
-                || matches!(*op, 0x30 | 0x31);
+            let is_wave_mask_op = matches!(*op, 0x09 | 0x0A | 0x2C | 0x2D);
+            let dst_is_mask_reg = matches!(*sdst, 106 | 126);
+            let scc_is_mask_op =
+                (is_wave_mask_op || *op == 0x08) && writes_scc && state.scalar_scc;
+            let dst_mask = writes_sdst && state.dst_in_mask(*sdst, writes_pair);
+            let mask_needed = (is_wave_mask_op || dst_is_mask_reg || matches!(*op, 0x03..=0x08))
+                && (dst_mask || scc_is_mask_op);
+
+            let scalar_needed = !is_wave_mask_op
+                && !dst_is_mask_reg
+                && ((*sdst == 124 && state.scalar_m0)
+                    || (writes_sdst && state.dst_in_scalar(*sdst, writes_pair))
+                    || (writes_scc && state.scalar_scc && !scc_is_mask_op)
+                    || matches!(*op, 0x30 | 0x31));
             let ptr_needed =
                 matches!(*op, 0x03..=0x06) && writes_sdst && state.dst_in_ptr(*sdst, writes_pair);
 
@@ -1026,6 +1106,15 @@ fn step_demand_backward(
                     state.scalar_scc = true;
                 }
             }
+            if mask_needed {
+                state.add_mask_src(u16::from(*ssrc0), reads_pair);
+                if reads_sdst {
+                    state.add_mask_src(u16::from(*sdst), writes_pair);
+                }
+                if reads_scc {
+                    state.scalar_scc = true;
+                }
+            }
             if ptr_needed {
                 state.add_ptr_src(u16::from(*ssrc0), reads_pair);
                 if reads_sdst {
@@ -1042,11 +1131,14 @@ fn step_demand_backward(
                     state.add_scalar_src(u16::from(*sdst), false);
                 }
             }
-            0x00 => {
+            0x00 | 0x11 => {
                 state.kill_reg(*sdst, false);
             }
             0x02 => {
-                if state.dst_in_scalar(*sdst, false) || (*sdst == 124 && state.scalar_m0) {
+                if state.dst_in_scalar(*sdst, false)
+                    || state.dst_in_mask(*sdst, false)
+                    || (*sdst == 124 && state.scalar_m0)
+                {
                     state.scalar_scc = true;
                 }
             }
@@ -1087,10 +1179,32 @@ fn step_demand_backward(
                 *op,
                 0x0A | 0x0B | 0x24 | 0x25 | 0x26 | 0x2C | 0x2D | 0x32..=0x34
             );
-            let scalar_needed = (*sdst == 126 && state.scalar_exec)
-                || (*sdst == 124 && state.scalar_m0)
-                || state.dst_in_scalar(*sdst, writes_pair)
-                || (writes_scc && state.scalar_scc);
+            let is_64bit_bitwise =
+                matches!(*op, 0x0F | 0x11 | 0x13 | 0x15 | 0x17 | 0x19 | 0x1B | 0x1D);
+            let is_32bit_bitwise =
+                matches!(*op, 0x0E | 0x10 | 0x12 | 0x14 | 0x16 | 0x18 | 0x1A | 0x1C);
+            let is_cselect = matches!(*op, 0x0A | 0x0B);
+            let dst_is_mask_reg = matches!(*sdst, 106 | 126);
+            let src_is_mask_reg = matches!(*ssrc0, 106 | 107 | 126 | 127)
+                || matches!(*ssrc1, 106 | 107 | 126 | 127);
+            let touches_mask_reg = dst_is_mask_reg || src_is_mask_reg;
+            let dst_scalar = !dst_is_mask_reg && state.dst_in_scalar(*sdst, writes_pair);
+            let dst_mask = state.dst_in_mask(*sdst, writes_pair);
+            let scc_demanded = writes_scc && state.scalar_scc;
+
+            let (scalar_needed, mask_needed) = if is_64bit_bitwise {
+                let s = dst_scalar && !touches_mask_reg;
+                let m = !s && (dst_mask || scc_demanded);
+                (s, m)
+            } else if is_32bit_bitwise || is_cselect {
+                let s = !touches_mask_reg
+                    && ((*sdst == 124 && state.scalar_m0) || dst_scalar || scc_demanded);
+                let m = dst_mask || (touches_mask_reg && scc_demanded);
+                (s, m)
+            } else {
+                let s = (*sdst == 124 && state.scalar_m0) || dst_scalar || scc_demanded;
+                (s, false)
+            };
             let ptr_op = matches!(
                 *op,
                 0x00..=0x05 | 0x0A | 0x0B | 0x0E..=0x13 | 0x32..=0x34
@@ -1109,6 +1223,13 @@ fn step_demand_backward(
             if scalar_needed {
                 state.add_scalar_src(u16::from(*ssrc0), p0);
                 state.add_scalar_src(u16::from(*ssrc1), p1);
+                if reads_scc {
+                    state.scalar_scc = true;
+                }
+            }
+            if mask_needed {
+                state.add_mask_src(u16::from(*ssrc0), p0);
+                state.add_mask_src(u16::from(*ssrc1), p1);
                 if reads_scc {
                     state.scalar_scc = true;
                 }
@@ -1179,10 +1300,16 @@ fn step_demand_backward(
         } => {
             if let Some(sd) = vopc_sdwab_sdst(*op, *src0, *literal) {
                 state.kill_reg(sd, false);
+            } else if (*op & 0x10) == 0 {
+                // Non-`cmpx` VOPC overwrites `vcc`.
+                state.mask_vcc = false;
             }
             state.add_scalar_src(*src0, false);
         }
-        Rdna2Detail::Vop2 { src0, .. } => {
+        Rdna2Detail::Vop2 { op, src0, .. } => {
+            if matches!(*op, 0x00 | 0x28 | 0x29 | 0x2A) {
+                state.mask_vcc = true;
+            }
             state.add_scalar_src(*src0, false);
         }
         Rdna2Detail::Vop3 {
@@ -1212,12 +1339,13 @@ fn step_demand_backward(
                 }
                 return;
             } else if *op == 0x360 {
-                // `v_readlane_b32 sdst, vsrc0, lane`: propagate both scalar and pointer-base
+                // `v_readlane_b32 sdst, vsrc0, lane`: propagate scalar, lane-mask, and pointer-base
                 // demand backward into the spilled `(vgpr, lane)` slot so SGPR spills of
-                // implicit resource-heap base pointers stay classified as pointers (#663).
+                // implicit resource-heap base pointers and wave masks stay classified accurately (#663).
                 let sd = *vdst & 0x7F;
                 let scalar_needed =
                     state.dst_in_scalar(sd, false) || (sd == 124 && state.scalar_m0);
+                let mask_needed = state.dst_in_mask(sd, false);
                 let ptr_needed = state.dst_in_ptr(sd, false);
                 state.kill_reg(sd, false);
                 if (256..=511).contains(src0) {
@@ -1228,6 +1356,9 @@ fn step_demand_backward(
                             if scalar_needed {
                                 state.add_scalar_lane(slot, lane);
                             }
+                            if mask_needed {
+                                state.add_mask_lane(slot, lane);
+                            }
                             if ptr_needed {
                                 state.add_ptr_lane(slot, lane);
                             }
@@ -1235,6 +1366,9 @@ fn step_demand_backward(
                             if scalar_needed {
                                 state.add_scalar_src(*src1, false);
                                 state.add_scalar_all_lanes(slot);
+                            }
+                            if mask_needed {
+                                state.add_mask_all_lanes(slot);
                             }
                             if ptr_needed {
                                 state.add_ptr_all_lanes(slot);
@@ -1247,15 +1381,18 @@ fn step_demand_backward(
                     state.add_scalar_src(*src0, false);
                     state.add_scalar_src(*src1, false);
                 }
+                if mask_needed {
+                    state.add_mask_src(*src0, false);
+                }
                 if ptr_needed {
                     state.add_ptr_src(*src0, false);
                 }
                 return;
             } else if *op == 0x361 {
                 // `v_writelane_b32 vdst, src0, lane`: an SGPR-to-VGPR spill must only propagate
-                // scalar/pointer demand that is actually consumed from `(vdst, lane)` (or from
+                // scalar/mask/pointer demand that is actually consumed from `(vdst, lane)` (or from
                 // lane 0 when `vdst` is read as a regular vector VGPR), never unconditionally
-                // turning a spilled implicit heap pointer into a scalar root constant (#663).
+                // turning a spilled implicit heap pointer or wave mask into a scalar root constant (#663).
                 let vidx = usize::from(*vdst);
                 let slot = spill_vgprs.slot_of_vgpr[vidx];
                 if slot != u8::MAX {
@@ -1263,10 +1400,14 @@ fn step_demand_backward(
                     if let Some(lane) = decode_const_lane_index(*src1, *literal) {
                         let scalar_needed =
                             state.lane_in_scalar(slot, lane) || (lane == 0 && vec_read);
+                        let mask_needed = state.lane_in_mask(slot, lane);
                         let ptr_needed = state.lane_in_ptr(slot, lane);
                         state.kill_lane(slot, lane);
                         if scalar_needed {
                             state.add_scalar_src(*src0, false);
+                        }
+                        if mask_needed {
+                            state.add_mask_src(*src0, false);
                         }
                         if ptr_needed {
                             state.add_ptr_src(*src0, false);
@@ -1275,6 +1416,9 @@ fn step_demand_backward(
                         if state.any_lane_in_scalar(slot) || vec_read {
                             state.add_scalar_src(*src0, false);
                             state.add_scalar_src(*src1, false);
+                        }
+                        if state.any_lane_in_mask(slot) {
+                            state.add_mask_src(*src0, false);
                         }
                         if state.any_lane_in_ptr(slot) {
                             state.add_ptr_src(*src0, false);
@@ -1291,7 +1435,11 @@ fn step_demand_backward(
                 state.add_scalar_src(*src1, matches!(*op, 0x2FF..=0x301 | 0x364));
             }
             if is_vop3_ternary(*op) {
-                state.add_scalar_src(*src2, false);
+                if matches!(*op, 0x100 | 0x128..=0x12A) {
+                    state.add_mask_src(*src2, true);
+                } else {
+                    state.add_scalar_src(*src2, false);
+                }
             }
         }
         Rdna2Detail::Vop3P {
@@ -1361,6 +1509,181 @@ fn step_demand_backward(
         | Rdna2Detail::Exp { .. }
         | Rdna2Detail::Unknown { .. } => {}
     }
+}
+
+/// Detect the hardware-seeded RDNA2 fragment `PRIM_MASK` SGPR (`s(USER_SGPR)`) that the shader
+/// copies into `m0` (directly or through pure `s_mov_b32` register moves) to drive `v_interp_*`
+/// attribute interpolation (`#663`, `#2419`).
+///
+/// On AMD GFX10.3 fragment shaders, `PRIM_MASK` is placed immediately after the last user-data
+/// SGPR (`s(USER_SGPR)`), so every explicit root-signature SGPR strictly precedes it.
+fn detect_fragment_prim_mask_sgpr(
+    active: &[Rdna2Instruction],
+    cfg: &ControlFlowGraph,
+    entry: usize,
+    user_base: u8,
+    user_limit: u8,
+    explicit_mask: u64,
+) -> Option<u8> {
+    let has_interp = active.iter().any(|inst| {
+        !inst.truncated
+            && match &inst.detail {
+                Rdna2Detail::Vintrp { .. } => true,
+                Rdna2Detail::Vop3 { op, .. } => vop3_is_interp_f16(*op),
+                _ => false,
+            }
+    });
+    if !has_interp {
+        return None;
+    }
+
+    const SGPR_SLOTS: usize = (MAX_SGPR_INDEX as usize) + 1;
+    const UNVISITED: u8 = 0;
+    const NON_ENTRY: u8 = u8::MAX;
+
+    #[inline]
+    fn join_origin(a: u8, b: u8) -> u8 {
+        if a == UNVISITED {
+            b
+        } else if b == UNVISITED || a == b {
+            a
+        } else {
+            NON_ENTRY
+        }
+    }
+
+    #[inline]
+    fn kill_origin(state: &mut [u8; SGPR_SLOTS], reg: u8, pair: bool) {
+        if reg <= MAX_SGPR_INDEX {
+            state[usize::from(reg)] = NON_ENTRY;
+            if pair && let Some(hi) = checked_sgpr_reg(reg, 1) {
+                state[usize::from(hi)] = NON_ENTRY;
+            }
+        }
+    }
+
+    let num_blocks = cfg.blocks.len();
+    let mut block_in = vec![[UNVISITED; SGPR_SLOTS]; num_blocks];
+    let mut entry_state = [NON_ENTRY; SGPR_SLOTS];
+    for r in user_base..user_limit {
+        entry_state[usize::from(r)] = r + 1;
+    }
+    block_in[entry] = entry_state;
+
+    let mut m0_origin_mask: u64 = 0;
+    let max_iters = num_blocks.saturating_mul(4).saturating_add(8);
+    for _ in 0..max_iters {
+        let mut changed = false;
+        for bid in 0..num_blocks {
+            let block = &cfg.blocks[bid];
+            if block.synthetic_exit {
+                continue;
+            }
+            let mut cur = block_in[bid];
+            if cur[usize::from(user_base)] == UNVISITED {
+                continue;
+            }
+            for inst_idx in block.instr_range.clone() {
+                let Some(inst) = active.get(inst_idx) else {
+                    continue;
+                };
+                if inst.truncated {
+                    continue;
+                }
+                match &inst.detail {
+                    Rdna2Detail::Sop1 {
+                        op, sdst, ssrc0, ..
+                    } => {
+                        if *op == 0x03 {
+                            let src_origin = if *ssrc0 <= MAX_SGPR_INDEX {
+                                cur[usize::from(*ssrc0)]
+                            } else {
+                                NON_ENTRY
+                            };
+                            if *sdst == 124 {
+                                if src_origin != UNVISITED && src_origin != NON_ENTRY {
+                                    let orig = src_origin - 1;
+                                    if orig >= user_base && orig < user_limit {
+                                        m0_origin_mask |= 1u64 << orig;
+                                    }
+                                }
+                            } else if *sdst <= MAX_SGPR_INDEX {
+                                cur[usize::from(*sdst)] = src_origin;
+                            }
+                        } else if !matches!(*op, 0x20 | 0x22 | 0x30 | 0x31 | 0x49) {
+                            kill_origin(&mut cur, *sdst, sop1_writes_pair(*op));
+                        }
+                    }
+                    Rdna2Detail::Sopk { op, sdst, .. } => {
+                        if matches!(*op, 0x00 | 0x02 | 0x0F | 0x10 | 0x11) {
+                            kill_origin(&mut cur, *sdst, false);
+                        } else if *op == 0x16 {
+                            kill_origin(&mut cur, *sdst, true);
+                        }
+                    }
+                    Rdna2Detail::Sop2 { op, sdst, .. } => {
+                        let (p0, _) = sop2_src_pair_widths(*op);
+                        kill_origin(&mut cur, *sdst, p0 || *op == 0x25);
+                    }
+                    Rdna2Detail::Smem { op, sdata, .. } => {
+                        if let Some(count) = smem_load_dword_count(*op) {
+                            for k in 0..count {
+                                if let Some(r) = checked_sgpr_reg(*sdata, k) {
+                                    cur[usize::from(r)] = NON_ENTRY;
+                                }
+                            }
+                        }
+                    }
+                    Rdna2Detail::Vop1 { op, vdst, .. } if *op == 0x02 => {
+                        kill_origin(&mut cur, *vdst & 0x7F, false);
+                    }
+                    Rdna2Detail::Vopc {
+                        op, src0, literal, ..
+                    } => {
+                        if let Some(sd) = vopc_sdwab_sdst(*op, *src0, *literal) {
+                            kill_origin(&mut cur, sd, false);
+                        }
+                    }
+                    Rdna2Detail::Vop3 {
+                        op, vdst, sdst, ..
+                    } => {
+                        if let Some(sd) = sdst {
+                            kill_origin(&mut cur, *sd & 0x7F, true);
+                        }
+                        if *op <= 0xFF {
+                            kill_origin(&mut cur, *vdst & 0x7F, true);
+                        } else if matches!(*op, 0x182 | 0x360) {
+                            kill_origin(&mut cur, *vdst & 0x7F, false);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for succ in block.terminator.successors() {
+                if let Some(succ_in) = block_in.get_mut(succ) {
+                    for slot in 0..SGPR_SLOTS {
+                        let joined = join_origin(succ_in[slot], cur[slot]);
+                        if joined != succ_in[slot] {
+                            succ_in[slot] = joined;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let max_explicit = if explicit_mask == 0 {
+        None
+    } else {
+        Some((63 - explicit_mask.leading_zeros()) as u8)
+    };
+    (user_base..user_limit).find(|&r| {
+        (m0_origin_mask & (1u64 << r)) != 0 && max_explicit.is_none_or(|max_e| r > max_e)
+    })
 }
 
 /// Infer scalar-read console user-data SGPR blocks that must be backed by `var<uniform>`
@@ -1457,12 +1780,34 @@ pub(super) fn infer_scalar_root_const_blocks(
     let Some(entry) = cfg.entry() else {
         return Vec::new();
     };
+
+    // On RDNA2 fragment stages, hardware seeds `PRIM_MASK` into `s(USER_SGPR)` strictly after all
+    // user-data SGPRs; the shader copies it to `m0` for `v_interp_*`. Cap `user_limit` at
+    // `PRIM_MASK` so neither `PRIM_MASK` itself (even if `m0` is later spilled via `v_writelane`)
+    // nor any scratch SGPR above it can ever be misattributed as `RootConstants` (`#663`, `#2419`).
+    if stage == ShaderStage::Fragment
+        && !is_mesh
+        && let Some(prim_mask_sgpr) = detect_fragment_prim_mask_sgpr(
+            active,
+            &cfg,
+            entry,
+            user_base,
+            user_limit,
+            non_rc_mask | known_rc_mask,
+        )
+    {
+        user_limit = user_limit.min(prim_mask_sgpr);
+        if user_limit <= user_base {
+            return Vec::new();
+        }
+    }
+
     let spill_vgprs = collect_spill_vgpr_table(active);
     let num_blocks = cfg.blocks.len();
     let mut block_in = vec![LiveDemandState::default(); num_blocks];
 
     // Monotone backward dataflow fixpoint on
-    // `(scalar_sgprs, scalar_scc/m0/exec, ptr_sgprs, ptr_scc, scalar_lanes, ptr_lanes)`.
+    // `(scalar_sgprs, scalar_scc/m0, mask_sgprs, mask_vcc/exec, ptr_sgprs, ptr_scc, spill lanes)`.
     loop {
         let mut changed = false;
         for bid in (0..num_blocks).rev() {
@@ -1479,8 +1824,9 @@ pub(super) fn infer_scalar_root_const_blocks(
             if let Terminator::CondBranch { kind, .. } = block.terminator {
                 match kind {
                     BranchKind::Scc0 | BranchKind::Scc1 => state.scalar_scc = true,
-                    BranchKind::Execz | BranchKind::Execnz => state.scalar_exec = true,
-                    BranchKind::Vccz | BranchKind::Vccnz | BranchKind::Unconditional => {}
+                    BranchKind::Execz | BranchKind::Execnz => state.mask_exec = true,
+                    BranchKind::Vccz | BranchKind::Vccnz => state.mask_vcc = true,
+                    BranchKind::Unconditional => {}
                 }
             }
             for inst_idx in block.instr_range.clone().rev() {
@@ -1526,14 +1872,13 @@ pub(super) fn infer_scalar_root_const_blocks(
         }
     }
 
-    // On non-mesh compute stages using SM 6.6 directly-indexed descriptor heaps (`lane_indexed_*`
-    // / `cbv_indexed_*`), the console appends `s_res`/`s_smp` strictly after all explicit root
-    // parameters (`base + total_root_dwords`), immediately followed by hardware `TGID.x/y/z`
-    // (`runtime/gpu/stage_reflection.cpp`). When an inferred heap-pointer SGPR `r` sits strictly
+    // On compute and mesh stages (`ShaderStage::Compute`) using SM 6.6 directly-indexed descriptor
+    // heaps (`lane_indexed_*` / `cbv_indexed_*`), the console appends `s_res`/`s_smp` strictly
+    // after all explicit root parameters (`base + total_root_dwords`,
+    // `runtime/gpu/stage_reflection.cpp`). When an inferred heap-pointer SGPR `r` sits strictly
     // above all explicit root-parameter SGPRs (and no explicit binding or `known_rc_mask` exists
-    // above `r`), no explicit `Constants32Bit` root parameter can occupy `>= r` (#663).
-    if stage == ShaderStage::Compute && !is_mesh && has_sm66_implicit_heap && inferred_ptr_mask != 0
-    {
+    // above `r`), no explicit `Constants32Bit` root parameter can occupy `>= r` (#663, #2419).
+    if stage == ShaderStage::Compute && has_sm66_implicit_heap && inferred_ptr_mask != 0 {
         let explicit_any_mask = (non_rc_mask & !inferred_ptr_mask) | known_rc_mask;
         let max_explicit = if explicit_any_mask == 0 {
             None
