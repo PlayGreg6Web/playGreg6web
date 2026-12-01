@@ -33,10 +33,14 @@ use crate::rdna2_to_wgsl::{
     CbvIndexedHeapSource, CbvRefSource, LaneIndexedHeapSource, MAX_CBV_VEC4_COUNT, WgslBindingInfo,
     WgslBindingSource,
 };
-use crate::reflect::{SidecarBinding, SidecarBindingKind};
+use crate::reflect::{SidecarBinding, SidecarBindingKind, StageRoPack};
 
+#[path = "binding_pack_ro_pack.rs"]
+mod ro_pack;
 #[path = "binding_pack_unresolved.rs"]
 mod unresolved;
+
+pub use self::ro_pack::{RO_PACK_FN_LEN, RO_PACK_FN_U32, RO_PACK_FN_VEC4, RO_PACK_GLOBAL_NAME};
 
 /// WebGPU/D3D12 hardware ceiling for `maxUniformBuffersPerShaderStage`.
 pub const WEBGPU_D3D12_MAX_UNIFORM_BUFFERS_PER_STAGE: usize = 12;
@@ -6532,6 +6536,9 @@ fn prune_unreferenced_and_preserved_bindings(
 /// 7. If the stage still exceeds `limits.max_storage_textures`, fold read-only storage textures
 ///    into matching sampled textures (0 extra slots) and demote remaining read-only storage
 ///    textures (zero writes) to sampled textures within headroom.
+/// 8. If the stage still exceeds `limits.max_uniform_buffers` or `limits.max_storage_buffers`,
+///    losslessly pack excess read-only buffers (`var<uniform> Rdna2Cbv` and `var<storage, read>`)
+///    into `@group(3) @binding(5)` (`pg6_ro_pack`, `#2419`, `#663`).
 pub fn compact_module_bindings(
     module: &mut Module,
     bindings: &mut Vec<WgslBindingInfo>,
@@ -6540,6 +6547,27 @@ pub fn compact_module_bindings(
     preserve_when_within_limits: &BTreeSet<(u32, u32)>,
     limits: StageBindingLimits,
 ) -> BindingPackStats {
+    compact_module_bindings_with_ro_pack(
+        module,
+        bindings,
+        rt_arena,
+        has_mesh_output,
+        preserve_when_within_limits,
+        limits,
+    )
+    .0
+}
+
+/// Same as [`compact_module_bindings`], additionally returning the optional [`StageRoPack`] table
+/// produced by Step 8 when over-limit read-only buffers were packed into `@group(3) @binding(5)`.
+pub fn compact_module_bindings_with_ro_pack(
+    module: &mut Module,
+    bindings: &mut Vec<WgslBindingInfo>,
+    rt_arena: bool,
+    has_mesh_output: bool,
+    preserve_when_within_limits: &BTreeSet<(u32, u32)>,
+    limits: StageBindingLimits,
+) -> (BindingPackStats, Option<StageRoPack>) {
     let mut stats = BindingPackStats::default();
     stats.duplicate_bindings_folded += deduplicate_module_bindings(module, bindings);
 
@@ -6754,7 +6782,11 @@ pub fn compact_module_bindings(
         stats.duplicate_bindings_folded += deduplicate_module_bindings(module, bindings);
     }
 
-    stats
+    // Step 8: Lossless over-limit read-only buffer compaction (`ro_pack`, `@group(3) @binding(5)`).
+    let ro_pack =
+        ro_pack::pack_over_limit_readonly_buffers(module, bindings, rt_arena, has_mesh_output, limits);
+
+    (stats, ro_pack)
 }
 
 fn mark_non_switch_image_store_globals<'a>(

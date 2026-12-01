@@ -131,7 +131,9 @@ fn record_binding_source_user_sgprs(src: WgslBindingSource, smem_rbw_mask: u32, 
                 record_cbv_ref_user_sgprs(wb.cbv, smem_rbw_mask, occupied);
             }
         }
-        WgslBindingSource::StaticSampler { .. } | WgslBindingSource::InlineSampler { .. } => {}
+        WgslBindingSource::StaticSampler { .. }
+        | WgslBindingSource::InlineSampler { .. }
+        | WgslBindingSource::RoPack => {}
     }
 }
 

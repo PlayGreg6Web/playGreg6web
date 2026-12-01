@@ -718,6 +718,7 @@ fn sidecar_input_from_output<'a>(
         mesh_output: out.mesh_output,
         rt_arena: out.rt_arena,
         rect_list_expanded: out.rect_list_expanded,
+        ro_pack: out.ro_pack.as_ref(),
     }
 }
 
@@ -1095,6 +1096,7 @@ fn assert_module_wgsl_and_sidecar_parity(
             mesh_output,
             rt_arena,
             rect_list_expanded: false,
+            ro_pack: None,
         }],
         &SidecarBuildOptions::default(),
     );

@@ -592,6 +592,8 @@ pub enum WgslBindingSource {
     LaneIndexedResourceHeap(LaneIndexedHeapSource),
     /// SM 6.6 `SamplerDescriptorHeap[NonUniformResourceIndex(i)]` (G62 / S63 / #482 / #1394).
     LaneIndexedSamplerHeap(LaneIndexedHeapSource),
+    /// Runtime-managed read-only buffer compaction arena (`@group(3) @binding(5)` `pg6_ro_pack`).
+    RoPack,
 }
 
 /// Reflected vertex input attribute fetched by a vertex stage (`stage_reflection.h`).
@@ -826,6 +828,9 @@ pub(crate) fn write_wgsl_bindings_json(
                     }
                     out.push_str("}}");
                 }
+                WgslBindingSource::RoPack => {
+                    out.push_str("{\"ro_pack\": true}");
+                }
             }
         } else if let Some(reason) = b.unresolved_reason
             && !reason.is_empty()
@@ -946,6 +951,8 @@ pub struct Rdna2WgslOutput {
     pub ps_inputs: Vec<WgslStageParamInfo>,
     pub mesh_output: Option<MeshOutputLayout>,
     pub rt_arena: bool,
+    /// Optional read-only buffer pack descriptor (`@group(3) @binding(5)` `pg6_ro_pack`).
+    pub ro_pack: Option<crate::reflect::StageRoPack>,
     pub rt_prelude_version: Option<u32>,
     pub bvh_ops: u32,
     pub raw_address: bool,
@@ -1034,6 +1041,13 @@ impl Rdna2WgslOutput {
         }
         if self.rt_arena {
             out.push_str("  \"rt_arena\": true,\n");
+        }
+        if let Some(ref rp) = self.ro_pack
+            && !rp.entries.is_empty()
+        {
+            out.push_str("  \"ro_pack\": ");
+            rp.write_json(&mut out, "  ");
+            out.push_str(",\n");
         }
         if let Some(ver) = self.rt_prelude_version {
             let _ = writeln!(out, "  \"rt_prelude_version\": {ver},");

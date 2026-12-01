@@ -6,9 +6,9 @@ use std::fmt::Write as _;
 use crate::convert::{ShaderStage, format_shader_hash};
 use crate::pack::write_json_string;
 use crate::rdna2_to_wgsl::{
-    CbvIndexedHeapSource, CbvRefSource, LaneIndexedHeapSource, MeshOutputLayout, WgslBindingInfo,
-    WgslBindingSource, WgslStageParamInfo, WgslVertexInputInfo, write_mesh_output_json,
-    write_wgsl_stage_params_json, write_wgsl_vertex_inputs_json,
+    CbvDwordSource, CbvIndexedHeapSource, CbvRefSource, CbvRootIndexOffset, LaneIndexedHeapSource,
+    MeshOutputLayout, WgslBindingInfo, WgslBindingSource, WgslStageParamInfo, WgslVertexInputInfo,
+    write_mesh_output_json, write_wgsl_stage_params_json, write_wgsl_vertex_inputs_json,
 };
 
 use super::bindless::{
@@ -28,6 +28,12 @@ pub const STAGE_REFLECTION_VERSION_V2: u32 = 2;
 
 /// Stage-reflection sidecar schema version 3 (`unresolved` read-only binding sources).
 pub const STAGE_REFLECTION_VERSION_V3: u32 = 3;
+
+/// Reserved WebGPU bind group for the read-only buffer compaction arena (`@group(3) @binding(5)`).
+pub const RO_PACK_BIND_GROUP: u32 = 3;
+
+/// Reserved WebGPU binding index for the read-only buffer compaction arena (`@group(3) @binding(5)`).
+pub const RO_PACK_BINDING: u32 = 5;
 
 /// Binding kind vocabulary for `playgta6-stage-reflection` sidecars (`stage_reflection.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -145,6 +151,8 @@ pub enum SidecarBindingSource {
     LaneIndexedResourceHeap(LaneIndexedHeapSource),
     LaneIndexedSamplerHeap(LaneIndexedHeapSource),
     RtArena,
+    /// Runtime-managed read-only buffer compaction arena (`@group(3) @binding(5)` `pg6_ro_pack`).
+    RoPack,
     /// Sidecar v3 (`version >= 3`) unresolved read-only binding source.
     Unresolved {
         reason: Option<String>,
@@ -197,6 +205,7 @@ impl From<WgslBindingSource> for SidecarBindingSource {
             WgslBindingSource::CbvIndexedSamplerHeap(h) => Self::CbvIndexedSamplerHeap(h),
             WgslBindingSource::LaneIndexedResourceHeap(h) => Self::LaneIndexedResourceHeap(h),
             WgslBindingSource::LaneIndexedSamplerHeap(h) => Self::LaneIndexedSamplerHeap(h),
+            WgslBindingSource::RoPack => Self::RoPack,
         }
     }
 }
@@ -352,6 +361,9 @@ impl SidecarBindingSource {
             Self::RtArena => {
                 out.push_str("{\"rt_arena\": true}");
             }
+            Self::RoPack => {
+                out.push_str("{\"ro_pack\": true}");
+            }
             Self::Unresolved { reason } => {
                 if let Some(label) = reason.as_deref().filter(|r| is_safe_sidecar_label(r)) {
                     out.push_str("{\"unresolved\": ");
@@ -445,6 +457,67 @@ impl SidecarBinding {
     }
 }
 
+/// One read-only buffer packed into a stage's `@group(3) @binding(5)` `pg6_ro_pack` storage
+/// buffer (`#2419`, `#663`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoPackEntry {
+    /// Contiguous 0-based directory slot index (`0..N`).
+    pub slot: u32,
+    /// Original binding kind (`SidecarBindingKind::Uniform` or `SidecarBindingKind::ReadOnlyStorage`).
+    pub kind: SidecarBindingKind,
+    /// Original binding's `min_binding_size_bytes` (`0` if unknown / runtime-sized).
+    pub min_binding_size_bytes: u32,
+    /// Original descriptor origin (`SidecarBindingSource::Unresolved { .. }` if unresolved).
+    pub source: SidecarBindingSource,
+}
+
+impl RoPackEntry {
+    fn write_json(&self, out: &mut String) {
+        let _ = write!(
+            out,
+            "{{\"slot\": {}, \"kind\": \"{}\", \"min_binding_size_bytes\": {}, \"source\": ",
+            self.slot,
+            self.kind.as_str(),
+            self.min_binding_size_bytes
+        );
+        self.source.write_json(out);
+        out.push('}');
+    }
+}
+
+/// Optional stage-level read-only buffer pack table (`"ro_pack"` in `playgta6-stage-reflection`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageRoPack {
+    pub group: u32,
+    pub binding: u32,
+    pub entries: Vec<RoPackEntry>,
+}
+
+impl StageRoPack {
+    /// Render `"ro_pack"` JSON object body with the given leading indentation.
+    pub(crate) fn write_json(&self, out: &mut String, indent: &str) {
+        out.push_str("{\n");
+        let _ = writeln!(out, "{indent}  \"group\": {},", self.group);
+        let _ = writeln!(out, "{indent}  \"binding\": {},", self.binding);
+        if self.entries.is_empty() {
+            let _ = writeln!(out, "{indent}  \"entries\": []");
+        } else {
+            let _ = writeln!(out, "{indent}  \"entries\": [");
+            for (i, entry) in self.entries.iter().enumerate() {
+                let _ = write!(out, "{indent}    ");
+                entry.write_json(out);
+                out.push_str(if i + 1 < self.entries.len() {
+                    ",\n"
+                } else {
+                    "\n"
+                });
+            }
+            let _ = writeln!(out, "{indent}  ]");
+        }
+        let _ = write!(out, "{indent}}}");
+    }
+}
+
 /// One stage record inside a `playgta6-stage-reflection` sidecar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidecarStageEntry {
@@ -461,6 +534,8 @@ pub struct SidecarStageEntry {
     /// `true` when a procedural `D3D_PRIMITIVE_TOPOLOGY_RECTLIST` vertex stage was expanded from
     /// 3 vertices per rect into 6 vertices (2 triangles) per rect (`#663`).
     pub rect_list_expanded: bool,
+    /// Optional read-only buffer pack descriptor (`@group(3) @binding(5)` `pg6_ro_pack`).
+    pub ro_pack: Option<StageRoPack>,
 }
 
 /// Borrowed input for building a `StageReflectionSidecar` from translated stages.
@@ -476,6 +551,7 @@ pub struct SidecarStageInput<'a> {
     pub mesh_output: Option<MeshOutputLayout>,
     pub rt_arena: bool,
     pub rect_list_expanded: bool,
+    pub ro_pack: Option<&'a StageRoPack>,
 }
 
 /// Options controlling `StageReflectionSidecar::build`.
@@ -624,6 +700,51 @@ impl StageReflectionSidecar {
                 });
             }
 
+            let mut ro_pack_out: Option<StageRoPack> = None;
+            if !stage_skipped
+                && let Some(rp) = input.ro_pack
+                && !rp.entries.is_empty()
+            {
+                let mut entries = Vec::with_capacity(rp.entries.len());
+                for re in &rp.entries {
+                    let source = match &re.source {
+                        SidecarBindingSource::Unresolved { reason } => {
+                            if !options.allow_unresolved_readonly {
+                                stage_skipped = true;
+                                break;
+                            }
+                            SidecarBindingSource::Unresolved {
+                                reason: reason
+                                    .as_deref()
+                                    .filter(|r| is_safe_sidecar_label(r))
+                                    .map(str::to_string)
+                                    .or_else(|| {
+                                        options
+                                            .unresolved_reason
+                                            .as_deref()
+                                            .filter(|r| is_safe_sidecar_label(r))
+                                            .map(str::to_string)
+                                    }),
+                            }
+                        }
+                        other => other.clone(),
+                    };
+                    entries.push(RoPackEntry {
+                        slot: re.slot,
+                        kind: re.kind,
+                        min_binding_size_bytes: re.min_binding_size_bytes,
+                        source,
+                    });
+                }
+                if !stage_skipped {
+                    ro_pack_out = Some(StageRoPack {
+                        group: rp.group,
+                        binding: rp.binding,
+                        entries,
+                    });
+                }
+            }
+
             if stage_skipped {
                 sidecar.census.skipped_stages += 1;
                 if input.stage == ShaderStage::Compute {
@@ -657,6 +778,7 @@ impl StageReflectionSidecar {
                 mesh_output: input.mesh_output,
                 rt_arena: input.rt_arena,
                 rect_list_expanded: input.stage == ShaderStage::Vertex && input.rect_list_expanded,
+                ro_pack: ro_pack_out,
             };
             sidecar.stages.insert(entry.hash, entry);
         }
@@ -701,7 +823,13 @@ impl StageReflectionSidecar {
                 .bindings
                 .iter()
                 .filter(|b| b.source.is_unresolved())
-                .count();
+                .count()
+                + entry.ro_pack.as_ref().map_or(0, |rp| {
+                    rp.entries
+                        .iter()
+                        .filter(|e| e.source.is_unresolved())
+                        .count()
+                });
             if unresolved > 0 {
                 self.census.stages_with_unresolved += 1;
                 self.census.unresolved_bindings += unresolved;
@@ -716,6 +844,11 @@ impl StageReflectionSidecar {
         for entry in self.stages.values() {
             for b in &entry.bindings {
                 ver = ver.max(b.source.min_sidecar_version());
+            }
+            if let Some(ref rp) = entry.ro_pack {
+                for re in &rp.entries {
+                    ver = ver.max(re.source.min_sidecar_version());
+                }
             }
         }
         ver
@@ -830,6 +963,22 @@ impl StageReflectionSidecar {
                             errors.push(format!(
                                 "stage {hash_hex}: rt_arena binding @group({}) @binding({}) must be @group(3) @binding(16..=21)",
                                 b.group, b.binding
+                            ));
+                        }
+                    }
+                    SidecarBindingSource::RoPack => {
+                        if b.group != RO_PACK_BIND_GROUP || b.binding != RO_PACK_BINDING {
+                            errors.push(format!(
+                                "stage {hash_hex}: ro_pack binding @group({}) @binding({}) must be @group({RO_PACK_BIND_GROUP}) @binding({RO_PACK_BINDING})",
+                                b.group, b.binding
+                            ));
+                        }
+                        if b.kind != SidecarBindingKind::ReadOnlyStorage {
+                            errors.push(format!(
+                                "stage {hash_hex}: ro_pack binding @group({}) @binding({}) must have kind read_only_storage, got {}",
+                                b.group,
+                                b.binding,
+                                b.kind.as_str()
                             ));
                         }
                     }
@@ -1069,6 +1218,128 @@ impl StageReflectionSidecar {
             for v in direct_stride_violations {
                 errors.push(format!("stage {hash_hex}: {}", v.detail));
             }
+            let has_ro_pack_binding = entry
+                .bindings
+                .iter()
+                .any(|b| b.source == SidecarBindingSource::RoPack);
+            if let Some(ref rp) = entry.ro_pack {
+                if rp.group != RO_PACK_BIND_GROUP || rp.binding != RO_PACK_BINDING {
+                    errors.push(format!(
+                        "stage {hash_hex}: ro_pack table @group({}) @binding({}) must be @group({RO_PACK_BIND_GROUP}) @binding({RO_PACK_BINDING})",
+                        rp.group, rp.binding
+                    ));
+                }
+                if rp.entries.is_empty() {
+                    errors.push(format!(
+                        "stage {hash_hex}: ro_pack table must contain at least one entry"
+                    ));
+                }
+                if !has_ro_pack_binding {
+                    errors.push(format!(
+                        "stage {hash_hex}: ro_pack table present without matching @group({RO_PACK_BIND_GROUP}) @binding({RO_PACK_BINDING}) ro_pack binding"
+                    ));
+                }
+                for (idx, re) in rp.entries.iter().enumerate() {
+                    if re.slot != idx as u32 {
+                        errors.push(format!(
+                            "stage {hash_hex}: ro_pack entry {idx} has non-contiguous slot {} (expected {idx})",
+                            re.slot
+                        ));
+                    }
+                    if !matches!(
+                        re.kind,
+                        SidecarBindingKind::Uniform | SidecarBindingKind::ReadOnlyStorage
+                    ) {
+                        errors.push(format!(
+                            "stage {hash_hex}: ro_pack slot {} has invalid kind {} (must be uniform or read_only_storage)",
+                            re.slot,
+                            re.kind.as_str()
+                        ));
+                    }
+                    match &re.source {
+                        SidecarBindingSource::RoPack
+                        | SidecarBindingSource::RtArena
+                        | SidecarBindingSource::StaticSampler { .. }
+                        | SidecarBindingSource::InlineSampler { .. }
+                        | SidecarBindingSource::SamplerHeap { .. }
+                        | SidecarBindingSource::CbvIndexedSamplerHeap(_)
+                        | SidecarBindingSource::LaneIndexedSamplerHeap(_) => {
+                            errors.push(format!(
+                                "stage {hash_hex}: ro_pack slot {} has disallowed source {:?}",
+                                re.slot, re.source
+                            ));
+                        }
+                        SidecarBindingSource::RootDescriptor {
+                            table_byte_offset: Some(tbo),
+                            ..
+                        } if tbo % 32 != 0 => {
+                            errors.push(format!(
+                                "stage {hash_hex}: ro_pack slot {} root_descriptor table_byte_offset {tbo} is not 32-byte aligned",
+                                re.slot
+                            ));
+                        }
+                        SidecarBindingSource::ResourceHeap { index_shift, .. }
+                            if *index_shift >= 32 =>
+                        {
+                            errors.push(format!(
+                                "stage {hash_hex}: ro_pack slot {} resource_heap shift {index_shift} must be < 32",
+                                re.slot
+                            ));
+                        }
+                        SidecarBindingSource::CbvIndexedResourceHeap(h) => {
+                            if h.shift >= 32 {
+                                errors.push(format!(
+                                    "stage {hash_hex}: ro_pack slot {} cbv_indexed_resource_heap shift {} must be < 32",
+                                    re.slot, h.shift
+                                ));
+                            }
+                            validate_cbv_dword(
+                                &mut errors,
+                                "ro_pack.cbv_indexed_resource_heap",
+                                rp.group,
+                                rp.binding,
+                                h.byte_offset,
+                                h.bit_offset,
+                                h.mask,
+                                h.index_offset,
+                            );
+                        }
+                        SidecarBindingSource::LaneIndexedResourceHeap(h) => {
+                            if h.shift >= 32 {
+                                errors.push(format!(
+                                    "stage {hash_hex}: ro_pack slot {} lane_indexed_resource_heap shift {} must be < 32",
+                                    re.slot, h.shift
+                                ));
+                            }
+                            if let Some(wb) = h.window_base {
+                                validate_cbv_dword(
+                                    &mut errors,
+                                    "ro_pack.lane_indexed_resource_heap.window_base",
+                                    rp.group,
+                                    rp.binding,
+                                    wb.byte_offset,
+                                    wb.bit_offset,
+                                    wb.mask,
+                                    wb.index_offset,
+                                );
+                            }
+                        }
+                        SidecarBindingSource::Unresolved {
+                            reason: Some(reason),
+                        } if !is_safe_sidecar_label(reason) => {
+                            errors.push(format!(
+                                "stage {hash_hex}: ro_pack slot {} unresolved source has invalid diagnostic label",
+                                re.slot
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            } else if has_ro_pack_binding {
+                errors.push(format!(
+                    "stage {hash_hex}: ro_pack binding declared without stage ro_pack entries"
+                ));
+            }
         }
 
         errors
@@ -1124,10 +1395,140 @@ impl StageReflectionSidecar {
             if entry.rect_list_expanded {
                 out.push_str(",\n      \"rect_list_expanded\": true");
             }
+            if let Some(ref rp) = entry.ro_pack
+                && !rp.entries.is_empty()
+            {
+                out.push_str(",\n      \"ro_pack\": ");
+                rp.write_json(out, "      ");
+            }
             out.push_str("\n    }");
         });
         out.push_str("\n}\n");
         out
+    }
+
+    /// Parse a `playgta6-stage-reflection` JSON document (produced by [`Self::render_json`] or
+    /// compatible tools) back into a [`StageReflectionSidecar`], including `"ro_pack"` stage tables
+    /// and `{"ro_pack": true}` bindings.
+    pub fn parse_json(json_text: &str) -> Result<Self, String> {
+        let root = SidecarJsonParser::new(json_text).parse_root()?;
+        let schema = root
+            .get("schema")
+            .and_then(SidecarJson::as_str)
+            .ok_or_else(|| "missing string field \"schema\"".to_string())?;
+        if schema != STAGE_REFLECTION_SCHEMA {
+            return Err(format!(
+                "unsupported sidecar schema '{schema}' (expected '{STAGE_REFLECTION_SCHEMA}')"
+            ));
+        }
+        let version = root
+            .get("version")
+            .and_then(SidecarJson::as_u32)
+            .ok_or_else(|| "missing integer field \"version\"".to_string())?;
+        if version == 0 {
+            return Err("sidecar version must be >= 1".to_string());
+        }
+        let stages_obj = root
+            .get("stages")
+            .and_then(SidecarJson::as_object)
+            .ok_or_else(|| "missing object field \"stages\"".to_string())?;
+
+        let mut stages = BTreeMap::new();
+        for (hash_key, stage_val) in stages_obj {
+            let hash = parse_sidecar_hex_u64(hash_key)?;
+            let stage_str = stage_val
+                .get("stage")
+                .and_then(SidecarJson::as_str)
+                .ok_or_else(|| format!("stage {hash_key}: missing string \"stage\""))?;
+            let stage = match stage_str {
+                "vertex" => ShaderStage::Vertex,
+                "fragment" => ShaderStage::Fragment,
+                "compute" => ShaderStage::Compute,
+                other => {
+                    return Err(format!("stage {hash_key}: unknown stage '{other}'"));
+                }
+            };
+
+            let bindings_arr = stage_val
+                .get("bindings")
+                .and_then(SidecarJson::as_array)
+                .ok_or_else(|| format!("stage {hash_key}: missing array \"bindings\""))?;
+            let mut bindings = Vec::with_capacity(bindings_arr.len());
+            for (idx, bval) in bindings_arr.iter().enumerate() {
+                bindings.push(parse_sidecar_binding(bval).map_err(|e| {
+                    format!("stage {hash_key}: bindings[{idx}]: {e}")
+                })?);
+            }
+
+            let vertex_inputs = match stage_val.get("vertex_inputs") {
+                Some(v) => parse_sidecar_vertex_inputs(v)
+                    .map_err(|e| format!("stage {hash_key}: vertex_inputs: {e}"))?,
+                None => Vec::new(),
+            };
+            let vs_outputs = match stage_val.get("vs_outputs") {
+                Some(v) => parse_sidecar_stage_params(v)
+                    .map_err(|e| format!("stage {hash_key}: vs_outputs: {e}"))?,
+                None => Vec::new(),
+            };
+            let ps_inputs = match stage_val.get("ps_inputs") {
+                Some(v) => parse_sidecar_stage_params(v)
+                    .map_err(|e| format!("stage {hash_key}: ps_inputs: {e}"))?,
+                None => Vec::new(),
+            };
+            let mesh_output = match stage_val.get("mesh_output") {
+                Some(v) => Some(
+                    parse_sidecar_mesh_output(v)
+                        .map_err(|e| format!("stage {hash_key}: mesh_output: {e}"))?,
+                ),
+                None => None,
+            };
+            let rt_arena = stage_val
+                .get("rt_arena")
+                .and_then(SidecarJson::as_bool)
+                .unwrap_or(false);
+            let rect_list_expanded = stage_val
+                .get("rect_list_expanded")
+                .and_then(SidecarJson::as_bool)
+                .unwrap_or(false);
+            let ro_pack = match stage_val.get("ro_pack") {
+                Some(SidecarJson::Null) | None => None,
+                Some(v) => {
+                    let rp = parse_sidecar_ro_pack(v)
+                        .map_err(|e| format!("stage {hash_key}: ro_pack: {e}"))?;
+                    if rp.entries.is_empty() {
+                        None
+                    } else {
+                        Some(rp)
+                    }
+                }
+            };
+
+            stages.insert(
+                hash,
+                SidecarStageEntry {
+                    hash,
+                    stage,
+                    bindings,
+                    vertex_inputs,
+                    vs_outputs,
+                    ps_inputs,
+                    mesh_output,
+                    rt_arena,
+                    rect_list_expanded,
+                    ro_pack,
+                },
+            );
+        }
+
+        let mut sidecar = Self {
+            version,
+            stages,
+            census: SidecarStageCensus::default(),
+            stride_violations: Vec::new(),
+        };
+        sidecar.census.total_input_stages = sidecar.stages.len();
+        sidecar.recompute_counts_from_stages();
+        Ok(sidecar)
     }
 
     /// Audit every reflected stage in this sidecar against per-stage WebGPU/D3D12 binding limits,
@@ -1173,4 +1574,829 @@ impl SidecarBindingLimitAudit {
     pub fn all_within_limits(&self) -> bool {
         self.per_stage_overflows.is_empty()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-dependency JSON parser for `StageReflectionSidecar::parse_json`
+// ---------------------------------------------------------------------------
+
+const MAX_SIDECAR_JSON_DEPTH: usize = 64;
+
+#[derive(Debug, Clone)]
+enum SidecarJson {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<SidecarJson>),
+    Object(Vec<(String, SidecarJson)>),
+}
+
+impl SidecarJson {
+    fn as_object(&self) -> Option<&[(String, SidecarJson)]> {
+        match self {
+            Self::Object(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[SidecarJson]> {
+        match self {
+            Self::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    fn as_u32(&self) -> Option<u32> {
+        match self {
+            Self::Number(raw) => raw.parse::<u32>().ok(),
+            _ => None,
+        }
+    }
+
+    fn as_u8(&self) -> Option<u8> {
+        match self {
+            Self::Number(raw) => raw.parse::<u8>().ok(),
+            _ => None,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&SidecarJson> {
+        self.as_object()?
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+}
+
+struct SidecarJsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> SidecarJsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        let trimmed = input.strip_prefix('\u{feff}').unwrap_or(input);
+        Self {
+            bytes: trimmed.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn parse_root(mut self) -> Result<SidecarJson, String> {
+        self.skip_ws();
+        let val = self.parse_value(0)?;
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err(format!("unexpected trailing character at byte {}", self.pos));
+        }
+        Ok(val)
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn expect_bytes(&mut self, lit: &[u8]) -> Result<(), String> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(format!("unexpected token at byte {}", self.pos))
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<SidecarJson, String> {
+        if depth > MAX_SIDECAR_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".to_string());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'n') => {
+                self.expect_bytes(b"null")?;
+                Ok(SidecarJson::Null)
+            }
+            Some(b't') => {
+                self.expect_bytes(b"true")?;
+                Ok(SidecarJson::Bool(true))
+            }
+            Some(b'f') => {
+                self.expect_bytes(b"false")?;
+                Ok(SidecarJson::Bool(false))
+            }
+            Some(b'"') => self.parse_string().map(SidecarJson::String),
+            Some(b'[') => self.parse_array(depth + 1),
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b'-' | b'0'..=b'9') => self.parse_number().map(SidecarJson::Number),
+            _ => Err(format!("unexpected character at byte {}", self.pos)),
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err(format!("expected '\"' at byte {}", self.pos));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let esc = self
+                        .peek()
+                        .ok_or_else(|| "unterminated string escape".to_string())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = self
+                                .bytes
+                                .get(self.pos..self.pos + 4)
+                                .ok_or_else(|| "truncated \\u escape".to_string())?;
+                            let hex_str = std::str::from_utf8(hex)
+                                .map_err(|_| "invalid \\u escape".to_string())?;
+                            let code = u32::from_str_radix(hex_str, 16)
+                                .map_err(|_| "invalid hex in \\u escape".to_string())?;
+                            self.pos += 4;
+                            let ch = char::from_u32(code)
+                                .ok_or_else(|| "invalid unicode scalar in \\u escape".to_string())?;
+                            out.push(ch);
+                        }
+                        _ => return Err(format!("invalid escape at byte {}", self.pos)),
+                    }
+                }
+                c if c < 0x20 => {
+                    return Err(format!("unescaped control char at byte {}", self.pos));
+                }
+                _ => {
+                    let start = self.pos - 1;
+                    while let Some(next) = self.peek() {
+                        if next == b'"' || next == b'\\' || next < 0x20 {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
+                    out.push_str(slice);
+                }
+            }
+        }
+        Err("unterminated JSON string".to_string())
+    }
+
+    fn parse_number(&mut self) -> Result<String, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let digit_start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == digit_start {
+            return Err(format!("invalid number at byte {start}"));
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            while let Some(b) = self.peek() {
+                if b.is_ascii_digit() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while let Some(b) = self.peek() {
+                if b.is_ascii_digit() {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let raw = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid UTF-8 in number".to_string())?;
+        Ok(raw.to_string())
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<SidecarJson, String> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(SidecarJson::Array(items));
+        }
+        loop {
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(SidecarJson::Array(items));
+                }
+                _ => return Err(format!("expected ',' or ']' at byte {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<SidecarJson, String> {
+        self.pos += 1; // '{'
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(SidecarJson::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("expected ':' at byte {}", self.pos));
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(SidecarJson::Object(entries));
+                }
+                _ => return Err(format!("expected ',' or '}}' at byte {}", self.pos)),
+            }
+        }
+    }
+}
+
+fn parse_sidecar_hex_u64(raw: &str) -> Result<u64, String> {
+    let hex = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    u64::from_str_radix(hex, 16).map_err(|_| format!("invalid stage hash key '{raw}'"))
+}
+
+fn intern_view_dimension(dim: &str) -> Option<&'static str> {
+    match dim {
+        "1d" => Some("1d"),
+        "2d" => Some("2d"),
+        "2d-array" => Some("2d-array"),
+        "3d" => Some("3d"),
+        "cube" => Some("cube"),
+        "cube-array" => Some("cube-array"),
+        _ => None,
+    }
+}
+
+fn intern_sample_type(st: &str) -> Option<&'static str> {
+    match st {
+        "float" => Some("float"),
+        "unfilterable-float" => Some("unfilterable-float"),
+        "depth" => Some("depth"),
+        "sint" => Some("sint"),
+        "uint" => Some("uint"),
+        _ => None,
+    }
+}
+
+fn intern_component_type(ct: &str) -> Option<&'static str> {
+    match ct {
+        "f32" => Some("f32"),
+        "u32" => Some("u32"),
+        "i32" => Some("i32"),
+        _ => None,
+    }
+}
+
+fn intern_fetch_format(fmt: &str) -> Option<&'static str> {
+    match fmt {
+        "float32" => Some("float32"),
+        "float32x2" => Some("float32x2"),
+        "float32x3" => Some("float32x3"),
+        "float32x4" => Some("float32x4"),
+        "float16x2" => Some("float16x2"),
+        "float16x4" => Some("float16x4"),
+        "uint32" => Some("uint32"),
+        "uint32x2" => Some("uint32x2"),
+        "uint32x3" => Some("uint32x3"),
+        "uint32x4" => Some("uint32x4"),
+        "sint32" => Some("sint32"),
+        "sint32x2" => Some("sint32x2"),
+        "sint32x3" => Some("sint32x3"),
+        "sint32x4" => Some("sint32x4"),
+        "unorm8x2" => Some("unorm8x2"),
+        "unorm8x4" => Some("unorm8x4"),
+        "snorm8x2" => Some("snorm8x2"),
+        "snorm8x4" => Some("snorm8x4"),
+        "uint8x2" => Some("uint8x2"),
+        "uint8x4" => Some("uint8x4"),
+        "sint8x2" => Some("sint8x2"),
+        "sint8x4" => Some("sint8x4"),
+        "unorm16x2" => Some("unorm16x2"),
+        "unorm16x4" => Some("unorm16x4"),
+        "snorm16x2" => Some("snorm16x2"),
+        "snorm16x4" => Some("snorm16x4"),
+        "uint16x2" => Some("uint16x2"),
+        "uint16x4" => Some("uint16x4"),
+        "sint16x2" => Some("sint16x2"),
+        "sint16x4" => Some("sint16x4"),
+        "unorm10-10-10-2" => Some("unorm10-10-10-2"),
+        _ => None,
+    }
+}
+
+fn parse_sidecar_cbv_ref(val: &SidecarJson) -> Result<CbvRefSource, String> {
+    let user_sgpr = val
+        .get("user_sgpr")
+        .and_then(SidecarJson::as_u32)
+        .ok_or_else(|| "cbv ref missing \"user_sgpr\"".to_string())?;
+    if val.get("root_descriptor").and_then(SidecarJson::as_bool) == Some(true) {
+        Ok(CbvRefSource::RootDescriptor { user_sgpr })
+    } else if val.get("root_constants").and_then(SidecarJson::as_bool) == Some(true) {
+        Ok(CbvRefSource::RootConstants { user_sgpr })
+    } else if let Some(table_byte_offset) = val.get("table_byte_offset").and_then(SidecarJson::as_u32)
+    {
+        Ok(CbvRefSource::Table {
+            user_sgpr,
+            table_byte_offset,
+        })
+    } else {
+        Err("unrecognized cbv ref object".to_string())
+    }
+}
+
+fn parse_sidecar_index_offset(val: &SidecarJson) -> Result<Option<CbvRootIndexOffset>, String> {
+    let Some(obj) = val.get("index_offset") else {
+        return Ok(None);
+    };
+    let user_sgpr = obj
+        .get("user_sgpr")
+        .and_then(SidecarJson::as_u32)
+        .ok_or_else(|| "index_offset missing \"user_sgpr\"".to_string())?;
+    let stride = obj
+        .get("stride")
+        .and_then(SidecarJson::as_u32)
+        .ok_or_else(|| "index_offset missing \"stride\"".to_string())?;
+    Ok(Some(CbvRootIndexOffset { user_sgpr, stride }))
+}
+
+fn parse_sidecar_cbv_indexed_heap(val: &SidecarJson) -> Result<CbvIndexedHeapSource, String> {
+    let cbv_val = val
+        .get("cbv")
+        .ok_or_else(|| "cbv_indexed heap missing \"cbv\"".to_string())?;
+    let cbv = parse_sidecar_cbv_ref(cbv_val)?;
+    let byte_offset = val
+        .get("byte_offset")
+        .and_then(SidecarJson::as_u32)
+        .ok_or_else(|| "cbv_indexed heap missing \"byte_offset\"".to_string())?;
+    let shift = val
+        .get("shift")
+        .and_then(SidecarJson::as_u32)
+        .ok_or_else(|| "cbv_indexed heap missing \"shift\"".to_string())?;
+    let bit_offset = val
+        .get("bit_offset")
+        .and_then(SidecarJson::as_u32)
+        .unwrap_or(0);
+    let mask = val
+        .get("mask")
+        .and_then(SidecarJson::as_u32)
+        .unwrap_or(u32::MAX);
+    let stride = val.get("stride").and_then(SidecarJson::as_u32).unwrap_or(0);
+    let index_offset = parse_sidecar_index_offset(val)?;
+    Ok(CbvIndexedHeapSource {
+        cbv,
+        byte_offset,
+        shift,
+        bit_offset,
+        mask,
+        stride,
+        index_offset,
+    })
+}
+
+fn parse_sidecar_lane_indexed_heap(val: &SidecarJson) -> Result<LaneIndexedHeapSource, String> {
+    let max_count = val
+        .get("max_count")
+        .and_then(SidecarJson::as_u32)
+        .ok_or_else(|| "lane_indexed heap missing \"max_count\"".to_string())?;
+    let shift = val
+        .get("shift")
+        .and_then(SidecarJson::as_u32)
+        .ok_or_else(|| "lane_indexed heap missing \"shift\"".to_string())?;
+    let stride = val.get("stride").and_then(SidecarJson::as_u32).unwrap_or(0);
+    let window_base = match val.get("window_base") {
+        Some(wb) => {
+            let cbv_val = wb
+                .get("cbv")
+                .ok_or_else(|| "window_base missing \"cbv\"".to_string())?;
+            let cbv = parse_sidecar_cbv_ref(cbv_val)?;
+            let byte_offset = wb
+                .get("byte_offset")
+                .and_then(SidecarJson::as_u32)
+                .ok_or_else(|| "window_base missing \"byte_offset\"".to_string())?;
+            let bit_offset = wb
+                .get("bit_offset")
+                .and_then(SidecarJson::as_u32)
+                .unwrap_or(0);
+            let mask = wb
+                .get("mask")
+                .and_then(SidecarJson::as_u32)
+                .unwrap_or(u32::MAX);
+            let index_offset = parse_sidecar_index_offset(wb)?;
+            Some(CbvDwordSource {
+                cbv,
+                byte_offset,
+                bit_offset,
+                mask,
+                index_offset,
+            })
+        }
+        None => None,
+    };
+    Ok(LaneIndexedHeapSource {
+        max_count,
+        shift,
+        stride,
+        window_base,
+    })
+}
+
+fn parse_sidecar_source(val: &SidecarJson, allow_null: bool) -> Result<SidecarBindingSource, String> {
+    if matches!(val, SidecarJson::Null) {
+        if allow_null {
+            return Ok(SidecarBindingSource::Unresolved { reason: None });
+        }
+        return Err("source cannot be null".to_string());
+    }
+    if val.as_object().is_none() {
+        return Err("source must be a JSON object".to_string());
+    }
+    if val.get("ro_pack").and_then(SidecarJson::as_bool) == Some(true) {
+        return Ok(SidecarBindingSource::RoPack);
+    }
+    if val.get("rt_arena").and_then(SidecarJson::as_bool) == Some(true) {
+        return Ok(SidecarBindingSource::RtArena);
+    }
+    if let Some(unres) = val.get("unresolved") {
+        return match unres {
+            SidecarJson::Bool(true) => Ok(SidecarBindingSource::Unresolved { reason: None }),
+            SidecarJson::String(s) => Ok(SidecarBindingSource::Unresolved {
+                reason: Some(s.clone()),
+            }),
+            _ => Err("invalid \"unresolved\" value".to_string()),
+        };
+    }
+    if let Some(index) = val.get("static_sampler").and_then(SidecarJson::as_u32) {
+        return Ok(SidecarBindingSource::StaticSampler { index });
+    }
+    if let Some(inline) = val.get("inline_sampler") {
+        let arr = inline
+            .get("sdwords")
+            .and_then(SidecarJson::as_array)
+            .ok_or_else(|| "inline_sampler missing \"sdwords\"".to_string())?;
+        if arr.len() != 4 {
+            return Err("inline_sampler.sdwords must have 4 elements".to_string());
+        }
+        let mut sdwords = [0u32; 4];
+        for (i, item) in arr.iter().enumerate() {
+            sdwords[i] = item
+                .as_u32()
+                .ok_or_else(|| format!("inline_sampler.sdwords[{i}] must be u32"))?;
+        }
+        return Ok(SidecarBindingSource::InlineSampler { sdwords });
+    }
+    if let Some(heap) = val.get("sampler_heap").or_else(|| val.get("resource_heap")) {
+        let is_sampler = val.get("sampler_heap").is_some();
+        let base_user_sgpr = heap
+            .get("base_user_sgpr")
+            .and_then(SidecarJson::as_u32)
+            .ok_or_else(|| "heap source missing \"base_user_sgpr\"".to_string())?;
+        let stride = heap
+            .get("stride")
+            .and_then(SidecarJson::as_u32)
+            .ok_or_else(|| "heap source missing \"stride\"".to_string())?;
+        let idx = heap
+            .get("index")
+            .ok_or_else(|| "heap source missing \"index\"".to_string())?;
+        let index_user_sgpr = idx
+            .get("user_sgpr")
+            .and_then(SidecarJson::as_u32)
+            .ok_or_else(|| "heap source index missing \"user_sgpr\"".to_string())?;
+        let index_shift = idx
+            .get("shift")
+            .and_then(SidecarJson::as_u32)
+            .ok_or_else(|| "heap source index missing \"shift\"".to_string())?;
+        return Ok(if is_sampler {
+            SidecarBindingSource::SamplerHeap {
+                base_user_sgpr,
+                stride,
+                index_user_sgpr,
+                index_shift,
+            }
+        } else {
+            SidecarBindingSource::ResourceHeap {
+                base_user_sgpr,
+                stride,
+                index_user_sgpr,
+                index_shift,
+            }
+        });
+    }
+    if let Some(h) = val.get("cbv_indexed_resource_heap") {
+        return Ok(SidecarBindingSource::CbvIndexedResourceHeap(
+            parse_sidecar_cbv_indexed_heap(h)?,
+        ));
+    }
+    if let Some(h) = val.get("cbv_indexed_sampler_heap") {
+        return Ok(SidecarBindingSource::CbvIndexedSamplerHeap(
+            parse_sidecar_cbv_indexed_heap(h)?,
+        ));
+    }
+    if let Some(h) = val.get("lane_indexed_resource_heap") {
+        return Ok(SidecarBindingSource::LaneIndexedResourceHeap(
+            parse_sidecar_lane_indexed_heap(h)?,
+        ));
+    }
+    if let Some(h) = val.get("lane_indexed_sampler_heap") {
+        return Ok(SidecarBindingSource::LaneIndexedSamplerHeap(
+            parse_sidecar_lane_indexed_heap(h)?,
+        ));
+    }
+    if let Some(user_sgpr) = val.get("user_sgpr").and_then(SidecarJson::as_u32) {
+        if val.get("root_constants").and_then(SidecarJson::as_bool) == Some(true) {
+            return Ok(SidecarBindingSource::RootConstants { user_sgpr });
+        }
+        if val.get("root_descriptor").and_then(SidecarJson::as_bool) == Some(true) {
+            let table_byte_offset = val.get("table_byte_offset").and_then(SidecarJson::as_u32);
+            return Ok(SidecarBindingSource::RootDescriptor {
+                user_sgpr,
+                table_byte_offset,
+            });
+        }
+        if let Some(table_byte_offset) = val.get("table_byte_offset").and_then(SidecarJson::as_u32)
+        {
+            return Ok(SidecarBindingSource::Table {
+                user_sgpr,
+                table_byte_offset,
+            });
+        }
+    }
+    Err("unrecognized binding source object".to_string())
+}
+
+fn parse_sidecar_binding(val: &SidecarJson) -> Result<SidecarBinding, String> {
+    let group = val
+        .get("group")
+        .and_then(SidecarJson::as_u32)
+        .ok_or_else(|| "missing \"group\"".to_string())?;
+    let binding = val
+        .get("binding")
+        .and_then(SidecarJson::as_u32)
+        .ok_or_else(|| "missing \"binding\"".to_string())?;
+    let kind_str = val
+        .get("kind")
+        .and_then(SidecarJson::as_str)
+        .ok_or_else(|| "missing \"kind\"".to_string())?;
+    let kind = SidecarBindingKind::from_wgsl_kind(kind_str)
+        .ok_or_else(|| format!("unknown binding kind '{kind_str}'"))?;
+    let view_dimension = match val.get("view_dimension") {
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "\"view_dimension\" must be string".to_string())?;
+            Some(
+                intern_view_dimension(s)
+                    .ok_or_else(|| format!("unknown view_dimension '{s}'"))?,
+            )
+        }
+        None => None,
+    };
+    let sample_type = match val.get("sample_type") {
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "\"sample_type\" must be string".to_string())?;
+            Some(intern_sample_type(s).ok_or_else(|| format!("unknown sample_type '{s}'"))?)
+        }
+        None => None,
+    };
+    let multisampled = val
+        .get("multisampled")
+        .and_then(SidecarJson::as_bool)
+        .unwrap_or(false);
+    let storage_format = val.get("storage_format").and_then(SidecarJson::as_u8);
+    let min_binding_size_bytes = val
+        .get("min_binding_size_bytes")
+        .and_then(SidecarJson::as_u32);
+    let source_val = val
+        .get("source")
+        .ok_or_else(|| "missing \"source\"".to_string())?;
+    let source = parse_sidecar_source(source_val, false)?;
+    Ok(SidecarBinding {
+        group,
+        binding,
+        kind,
+        view_dimension,
+        sample_type,
+        multisampled,
+        storage_format,
+        min_binding_size_bytes,
+        source,
+    })
+}
+
+fn parse_sidecar_ro_pack(val: &SidecarJson) -> Result<StageRoPack, String> {
+    let group = val
+        .get("group")
+        .and_then(SidecarJson::as_u32)
+        .ok_or_else(|| "missing \"group\"".to_string())?;
+    let binding = val
+        .get("binding")
+        .and_then(SidecarJson::as_u32)
+        .ok_or_else(|| "missing \"binding\"".to_string())?;
+    let arr = val
+        .get("entries")
+        .and_then(SidecarJson::as_array)
+        .ok_or_else(|| "missing array \"entries\"".to_string())?;
+    let mut entries = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let slot = item
+            .get("slot")
+            .and_then(SidecarJson::as_u32)
+            .ok_or_else(|| format!("entries[{idx}]: missing \"slot\""))?;
+        let kind_str = item
+            .get("kind")
+            .and_then(SidecarJson::as_str)
+            .ok_or_else(|| format!("entries[{idx}]: missing \"kind\""))?;
+        let kind = SidecarBindingKind::from_wgsl_kind(kind_str)
+            .ok_or_else(|| format!("entries[{idx}]: unknown kind '{kind_str}'"))?;
+        let min_binding_size_bytes = item
+            .get("min_binding_size_bytes")
+            .and_then(SidecarJson::as_u32)
+            .unwrap_or(0);
+        let source = match item.get("source") {
+            Some(s) => parse_sidecar_source(s, true)
+                .map_err(|e| format!("entries[{idx}]: source: {e}"))?,
+            None => SidecarBindingSource::Unresolved { reason: None },
+        };
+        entries.push(RoPackEntry {
+            slot,
+            kind,
+            min_binding_size_bytes,
+            source,
+        });
+    }
+    Ok(StageRoPack {
+        group,
+        binding,
+        entries,
+    })
+}
+
+fn parse_sidecar_vertex_inputs(val: &SidecarJson) -> Result<Vec<WgslVertexInputInfo>, String> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "expected JSON array".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let location = item
+            .get("location")
+            .and_then(SidecarJson::as_u32)
+            .ok_or_else(|| format!("[{idx}]: missing \"location\""))?;
+        let vb_slot = item
+            .get("vb_slot")
+            .and_then(SidecarJson::as_u32)
+            .ok_or_else(|| format!("[{idx}]: missing \"vb_slot\""))?;
+        let byte_offset = item
+            .get("byte_offset")
+            .and_then(SidecarJson::as_u32)
+            .ok_or_else(|| format!("[{idx}]: missing \"byte_offset\""))?;
+        let components = item
+            .get("components")
+            .and_then(SidecarJson::as_u8)
+            .ok_or_else(|| format!("[{idx}]: missing \"components\""))?;
+        let ct_str = item
+            .get("component_type")
+            .and_then(SidecarJson::as_str)
+            .ok_or_else(|| format!("[{idx}]: missing \"component_type\""))?;
+        let component_type = intern_component_type(ct_str)
+            .ok_or_else(|| format!("[{idx}]: unknown component_type '{ct_str}'"))?;
+        let fetch_format = match item.get("fetch_format") {
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| format!("[{idx}]: fetch_format must be string"))?;
+                Some(
+                    intern_fetch_format(s)
+                        .ok_or_else(|| format!("[{idx}]: unknown fetch_format '{s}'"))?,
+                )
+            }
+            None => None,
+        };
+        let positional = item
+            .get("positional")
+            .and_then(SidecarJson::as_bool)
+            .unwrap_or(false);
+        out.push(WgslVertexInputInfo {
+            location,
+            vb_slot,
+            byte_offset,
+            components,
+            component_type,
+            fetch_format,
+            positional,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_sidecar_stage_params(val: &SidecarJson) -> Result<Vec<WgslStageParamInfo>, String> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "expected JSON array".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let semantic_reg = item
+            .get("semantic_reg")
+            .and_then(SidecarJson::as_u8)
+            .ok_or_else(|| format!("[{idx}]: missing \"semantic_reg\""))?;
+        let location = item
+            .get("location")
+            .and_then(SidecarJson::as_u32)
+            .ok_or_else(|| format!("[{idx}]: missing \"location\""))?;
+        let mask = item.get("mask").and_then(SidecarJson::as_u8);
+        out.push(WgslStageParamInfo {
+            semantic_reg,
+            location,
+            mask,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_sidecar_mesh_output(val: &SidecarJson) -> Result<MeshOutputLayout, String> {
+    let max_vertices = val
+        .get("max_vertices")
+        .and_then(SidecarJson::as_u32)
+        .ok_or_else(|| "missing \"max_vertices\"".to_string())?;
+    let max_primitives = val
+        .get("max_primitives")
+        .and_then(SidecarJson::as_u32)
+        .ok_or_else(|| "missing \"max_primitives\"".to_string())?;
+    let vertex_words = val
+        .get("vertex_words")
+        .and_then(SidecarJson::as_u32)
+        .ok_or_else(|| "missing \"vertex_words\"".to_string())?;
+    Ok(MeshOutputLayout {
+        max_vertices,
+        max_primitives,
+        vertex_words,
+    })
 }

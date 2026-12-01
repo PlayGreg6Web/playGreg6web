@@ -1071,6 +1071,7 @@ fn vs_main(in_v: VsIn) -> VsOut {
                     mesh_output: None,
                     rt_arena: false,
                     rect_list_expanded: expanded.rect_list_expanded,
+                    ro_pack: expanded.ro_pack.as_ref(),
                 },
                 SidecarStageInput {
                     hash: 0x5555_6666_7777_8888,
@@ -1083,6 +1084,7 @@ fn vs_main(in_v: VsIn) -> VsOut {
                     mesh_output: None,
                     rt_arena: false,
                     rect_list_expanded: plain.rect_list_expanded,
+                    ro_pack: plain.ro_pack.as_ref(),
                 },
             ],
             &SidecarBuildOptions::default(),
@@ -1109,6 +1111,7 @@ fn vs_main(in_v: VsIn) -> VsOut {
             mesh_output: None,
             rt_arena: false,
             rect_list_expanded: true,
+            ro_pack: None,
         });
         assert!(
             bad.validate()

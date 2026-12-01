@@ -266,6 +266,7 @@ fn vs_visibility_pattern_seeds_instance_id_and_contiguous_scalar_root_constants_
             mesh_output: None,
             rt_arena: false,
             rect_list_expanded: false,
+            ro_pack: None,
         }],
         &SidecarBuildOptions::default(),
     );

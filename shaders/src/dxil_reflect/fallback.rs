@@ -720,6 +720,7 @@ pub fn match_dxil_to_root_signature(
         mesh_output: None,
         rt_arena: false,
         rect_list_expanded: false,
+        ro_pack: None,
     };
 
     Ok(DxilRootMatchReport {

@@ -1339,6 +1339,7 @@ fn stage_reflection_sidecar_large_scale_and_determinism() {
             mesh_output: None,
             rt_arena: false,
             rect_list_expanded: false,
+            ro_pack: None,
         })
         .collect();
 

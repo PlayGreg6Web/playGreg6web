@@ -154,10 +154,11 @@ pub use self::multistage::{
 pub use self::naga_ir::{reflect_entry_point, reflect_module, reflect_spirv_bytes};
 pub use self::pipeline::{LimitViolation, check_pipeline_limits, merge_pipeline, stage_layout};
 pub use self::sidecar::{
-    STAGE_REFLECTION_SCHEMA, STAGE_REFLECTION_VERSION_V1, STAGE_REFLECTION_VERSION_V2,
-    STAGE_REFLECTION_VERSION_V3, SidecarBinding, SidecarBindingKind, SidecarBindingLimitAudit,
-    SidecarBindingSource, SidecarBuildOptions, SidecarStageCensus, SidecarStageEntry,
-    SidecarStageInput, StageReflectionSidecar,
+    RO_PACK_BIND_GROUP, RO_PACK_BINDING, RoPackEntry, STAGE_REFLECTION_SCHEMA,
+    STAGE_REFLECTION_VERSION_V1, STAGE_REFLECTION_VERSION_V2, STAGE_REFLECTION_VERSION_V3,
+    SidecarBinding, SidecarBindingKind, SidecarBindingLimitAudit, SidecarBindingSource,
+    SidecarBuildOptions, SidecarStageCensus, SidecarStageEntry, SidecarStageInput,
+    StageReflectionSidecar, StageRoPack,
 };
 pub(crate) use self::types::pipeline_layout_hash;
 pub use self::types::{

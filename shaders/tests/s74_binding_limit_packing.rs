@@ -135,7 +135,7 @@ fn assert_wgsl_and_reflection_in_sync(out: &Rdna2WgslOutput) -> naga::Module {
         .iter()
         .filter_map(|(_, var)| {
             let rb = var.binding?;
-            if rb.group == 3 {
+            if rb.group == 3 && rb.binding != 5 {
                 None
             } else {
                 Some((rb.group, rb.binding))
@@ -165,6 +165,7 @@ fn assert_wgsl_and_reflection_in_sync(out: &Rdna2WgslOutput) -> naga::Module {
             mesh_output: out.mesh_output,
             rt_arena: out.rt_arena,
             rect_list_expanded: out.rect_list_expanded,
+            ro_pack: out.ro_pack.as_ref(),
         }],
         &SidecarBuildOptions::default(),
     );
@@ -836,12 +837,14 @@ fn s74_uniform_spillover_respects_storage_buffer_ceiling_of_16() {
     );
     assert_eq!(out.binding_pack.uniform_promoted_to_storage, 2);
     assert_eq!(audit.counts.storage_buffers, 16);
-    assert_eq!(audit.counts.uniform_buffers, 13);
-    assert!(!audit.within_limits());
-    assert_eq!(audit.overflows.len(), 1);
-    assert_eq!(audit.overflows[0].kind, StageBindingLimitKind::UniformBuffers);
-    assert_eq!(audit.overflows[0].count, 13);
-    assert_eq!(audit.overflows[0].limit, 12);
+    assert_eq!(audit.counts.uniform_buffers, 12);
+    assert!(audit.within_limits(), "ro_pack should compact remaining UB overflow cleanly: {audit:?}");
+    let rp = out
+        .ro_pack
+        .as_ref()
+        .expect("ro_pack must compact the 13th UB + 1 RO-SB into @group(3) @binding(5)");
+    assert_eq!((rp.group, rp.binding), (3, 5));
+    assert_eq!(rp.entries.len(), 2);
 }
 
 // ===========================================================================

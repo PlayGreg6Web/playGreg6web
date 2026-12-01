@@ -802,9 +802,18 @@ mod tests {
             limits,
         );
         assert_eq!(stats_rw.duplicate_bindings_folded, 0);
+        // Both unresolved writable buffers (`w0`, `w1`) must survive untouched (never merged or
+        // packed), while Step 8 (`ro_pack`) compacts resolved read-only buffers down to 16 SB.
+        assert_eq!(
+            bindings_rw
+                .iter()
+                .filter(|b| b.kind == "storage" && b.source.is_none())
+                .count(),
+            2
+        );
         assert_eq!(
             StageBindingCounts::from_wgsl_bindings(&bindings_rw, false, false).storage_buffers,
-            17
+            16
         );
         validate_and_roundtrip(&mod_rw);
     }

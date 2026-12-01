@@ -510,7 +510,9 @@ fn classify_binding_source_sgprs(
                 }
             }
         }
-        WgslBindingSource::StaticSampler { .. } | WgslBindingSource::InlineSampler { .. } => {}
+        WgslBindingSource::StaticSampler { .. }
+        | WgslBindingSource::InlineSampler { .. }
+        | WgslBindingSource::RoPack => {}
     }
 }
 

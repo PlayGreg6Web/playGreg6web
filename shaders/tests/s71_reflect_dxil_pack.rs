@@ -802,6 +802,7 @@ fn reflect_v3_bindless_stride_validation_and_sidecar_v3_unresolved_and_compute_c
             mesh_output: None,
             rt_arena: false,
             rect_list_expanded: false,
+            ro_pack: None,
         }],
         &SidecarBuildOptions::default(),
     );
@@ -835,6 +836,7 @@ fn reflect_v3_bindless_stride_validation_and_sidecar_v3_unresolved_and_compute_c
             mesh_output: None,
             rt_arena: false,
             rect_list_expanded: false,
+            ro_pack: None,
         }],
         &SidecarBuildOptions::default(),
     );
@@ -880,6 +882,7 @@ fn reflect_v3_bindless_stride_validation_and_sidecar_v3_unresolved_and_compute_c
                 mesh_output: None,
                 rt_arena: false,
                 rect_list_expanded: false,
+                ro_pack: None,
             },
             SidecarStageInput {
                 hash: 0x2002,
@@ -892,6 +895,7 @@ fn reflect_v3_bindless_stride_validation_and_sidecar_v3_unresolved_and_compute_c
                 mesh_output: None,
                 rt_arena: false,
                 rect_list_expanded: false,
+                ro_pack: None,
             },
         ],
         &SidecarBuildOptions {

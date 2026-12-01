@@ -392,6 +392,7 @@ fn s75_mesh_s16_table_indirect_chain_and_extended_user_sgprs_join_cleanly() {
             mesh_output: out.mesh_output,
             rt_arena: out.rt_arena,
             rect_list_expanded: out.rect_list_expanded,
+            ro_pack: out.ro_pack.as_ref(),
         }],
         &SidecarBuildOptions::default(),
     );
