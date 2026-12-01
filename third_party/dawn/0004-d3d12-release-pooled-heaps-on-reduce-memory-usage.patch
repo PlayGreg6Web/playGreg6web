@@ -1,0 +1,68 @@
+Local patch to Dawn (BSD-3-Clause, https://dawn.googlesource.com/dawn) at the pinned commit
+7435fd87c506828e9b119c0052bfa19a8ba589c5; applied by third_party/dawn/patched_dawn.cmake after 0003.
+Could be upstreamed as is (upstream main has no D3D12 ReduceMemoryUsageImpl either, as of 2026-12).
+
+d3d12: release the pooled resource heaps in ReduceMemoryUsage
+
+D3D12 places every resource of up to 4 MiB in 4 MiB buddy heaps. A heap whose last resource is
+freed goes into a PooledResourceMemoryAllocator for reuse and stays allocated: the pools are only
+emptied in ~ResourceAllocatorManager, and the D3D12 backend does not override ReduceMemoryUsageImpl,
+so wgpu ReduceMemoryUsage frees none of that memory. After a burst that frees many small resources
+and allocates large (committed) ones, the pools hold gigabytes no later allocation reuses.
+
+ReduceMemoryUsageImpl now empties the pools (FreeRecycledAllocations, made public). Each heap goes
+through HeapAllocator::DeallocateResourceHeap, the path the destructor already takes: the
+ID3D12Heap is kept until the pending serial completes and the allocated-memory counter drops then.
+A pooled heap holds no resource, so nothing that is still in use is released.
+
+diff --git a/src/dawn/native/d3d12/DeviceD3D12.cpp b/src/dawn/native/d3d12/DeviceD3D12.cpp
+index 8f776b1..4e65473 100644
+--- a/src/dawn/native/d3d12/DeviceD3D12.cpp
++++ b/src/dawn/native/d3d12/DeviceD3D12.cpp
+@@ -921,4 +921,11 @@ AllocatorMemoryInfo Device::GetAllocatorMemoryInfo() const {
+     return info;
+ }
+ 
++bool Device::ReduceMemoryUsageImpl() {
++    // Hand the pooled, now unused resource heaps back to D3D12 (each is released once the GPU
++    // is done with it). Without this they stay allocated until the device is destroyed.
++    (*mResourceAllocatorManager)->FreeRecycledAllocations();
++    return false;
++}
++
+ }  // namespace dawn::native::d3d12
+diff --git a/src/dawn/native/d3d12/DeviceD3D12.h b/src/dawn/native/d3d12/DeviceD3D12.h
+index d23ad6e..6d5568d 100644
+--- a/src/dawn/native/d3d12/DeviceD3D12.h
++++ b/src/dawn/native/d3d12/DeviceD3D12.h
+@@ -179,6 +179,7 @@ class Device final : public d3d::Device {
+     uint64_t GetBufferCopyOffsetAlignmentForDepthStencil() const override;
+ 
+     AllocatorMemoryInfo GetAllocatorMemoryInfo() const override;
++    bool ReduceMemoryUsageImpl() override;
+ 
+     // Dawn APIs
+     void SetLabelImpl() override;
+diff --git a/src/dawn/native/d3d12/ResourceAllocatorManagerD3D12.h b/src/dawn/native/d3d12/ResourceAllocatorManagerD3D12.h
+index 4f34885..51bc8ec 100644
+--- a/src/dawn/native/d3d12/ResourceAllocatorManagerD3D12.h
++++ b/src/dawn/native/d3d12/ResourceAllocatorManagerD3D12.h
+@@ -93,6 +93,9 @@ class ResourceAllocatorManager {
+ 
+     void Tick(ExecutionSerial lastCompletedSerial);
+ 
++    // Releases the resource heaps kept in the pools for reuse (ReduceMemoryUsage).
++    void FreeRecycledAllocations();
++
+     uint64_t GetTotalAllocatedMemory() const;
+     uint64_t GetTotalUsedMemory() const;
+ 
+@@ -111,8 +114,6 @@ class ResourceAllocatorManager {
+         const D3D12_CLEAR_VALUE* optimizedClearValue,
+         D3D12_RESOURCE_STATES initialUsage);
+ 
+-    void FreeRecycledAllocations();
+-
+     raw_ptr<Device> mDevice;
+ 
+     static constexpr uint64_t kMaxHeapSize = 32ll * 1024ll * 1024ll * 1024ll;  // 32GB

@@ -156,6 +156,11 @@ also fires when a candidate multiplies the pass count (per-dispatch cut), where 
      through `update_prebuilt.ps1 -Dir <dir>` (it now picks patched Dawn by itself when the SDK is there, `-StockDawn` opts out; PLAY_LOCALLY.md), then `PLAYGTA6_PREBUILT_DIR=<dir>` and `play_native.ps1 -Prebuilt`.
    - **0003 follow-up (#2628):** the cached validation bind groups kept released title buffers alive in video memory until the
      4,096-entry clear. They are now dropped when their buffer is released (leak fixed).
+   - **0004 (#2419): D3D12 `ReduceMemoryUsage` releases the pooled resource heaps.** Resources up to 4 MiB live in 4 MiB buddy heaps;
+     an emptied heap goes to a pool that stock Dawn (pinned and upstream) only empties in the device destructor, so the executor's
+     slack trim freed 0 MiB on D3D12. With 0004, one boot on main `4307765b` freed 1,076 MiB over 10 trims, but GPU local still
+     stopped at 4.09 GiB (Dawn allocated 4,202 MiB for 1,540 MiB of objects): most of that slack sits in 4 MiB heaps that a few live
+     small resources keep, which no trim can return. `test_dawn_pooled_heap_trim` (WARP) checks both builds.
 2. **Pipeline prewarm (#2617): the biggest win after the Dawn patch.** The live executor records every async pipeline
    descriptor the title creates (bounded, atomic, on by default); `pg6_native_exec --prewarm-only` compiles them into the Dawn blob
    cache without booting the game; `play_native.ps1 -Prewarm` does that before playing. On pack9 (2,457 descriptors, 6 threads,

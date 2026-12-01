@@ -900,6 +900,18 @@ else()
         add_test(NAME test_native_exec_warp_correctness COMMAND test_native_exec_warp_correctness)
         set_tests_properties(test_native_exec_warp_correctness PROPERTIES SKIP_RETURN_CODE 77)
 
+        # Dawn D3D12's pooled 4 MiB resource heaps vs ReduceMemoryUsage on WARP: freed only with third_party/dawn/0004
+        # (the executor's slack trim, #2419). Exits 77 (skipped) without a D3D12 adapter.
+        if(WIN32)
+            add_executable(test_dawn_pooled_heap_trim ../tests/test_dawn_pooled_heap_trim.cpp)
+            target_link_libraries(test_dawn_pooled_heap_trim PRIVATE dawn::webgpu_dawn)
+            if(PLAYGTA6_DAWN_PATCHED)
+                target_compile_definitions(test_dawn_pooled_heap_trim PRIVATE PG6_DAWN_PATCHED=1)
+            endif()
+            add_test(NAME test_dawn_pooled_heap_trim COMMAND test_dawn_pooled_heap_trim)
+            set_tests_properties(test_dawn_pooled_heap_trim PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
+
         # Host-side thread budget under --browser-profile on WARP, no game: the executor, compile / replay workers, DirectStorage and
         # XTaskQueue pools, timers and the input sampler driven to their maxima; the guard's own thread count must stay within
         # the budget in the test (#2419, #663). Seconds; exits 77 (skipped) without an adapter.
@@ -953,7 +965,7 @@ else()
                 DOWNLOAD_EXTRACT_TIMESTAMP TRUE
             )
             FetchContent_MakeAvailable(dxc_prebuilt)
-            foreach(_t pg6_native_exec test_native_executor test_native_exec_gpu_stall test_native_exec_warp_correctness test_native_exec_thread_budget bench_native_bind_groups bench_dawn_pass_cost bench_tint_module_memory test_native_gpu_detiler test_rt_bvh_gpu playgta6_boot)
+            foreach(_t pg6_native_exec test_native_executor test_native_exec_gpu_stall test_native_exec_warp_correctness test_dawn_pooled_heap_trim test_native_exec_thread_budget bench_native_bind_groups bench_dawn_pass_cost bench_tint_module_memory test_native_gpu_detiler test_rt_bvh_gpu playgta6_boot)
                 add_custom_command(TARGET ${_t} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
                         "${dxc_prebuilt_SOURCE_DIR}/bin/x64/dxcompiler.dll"
