@@ -356,6 +356,18 @@ callsites #2650's audit found, not a measured split):
   1.20 GiB, peak 2.79 GiB); no PR yet changes texture residency. The alias scratch pool release is a proposal, not built.
 - **Unresolved bindings** (shaders side, Marc): 50,547 unresolved after #2638; the `b6` writer and `> 128`-bracket nesting PR is in flight.
 
+**One switch for the browser-fitting knobs: `--browser-profile`** (env `PG6_BROWSER_PROFILE=1`; `play_native.ps1 -BrowserProfile`,
+`run_native_boot.py --browser-profile`, `boot_ab.py --browser-profile` or `--candidate-browser-profile` for a one-sided A/B). Off by
+default (the owner and Marc decide when it becomes the default). It sets every knob that exists on `main` and serves a ceiling above to
+its browser-fitting value, from one table, `kKnobs` in `runtime/guest/browser_profile.h` (each row names its ceiling): DirectStorage
+workers (capped at the browser clamp 4), shader workers (`PG6_SHADER_WORKERS`, capped at 2), pipeline-replay threads (capped at 2), and
+the submit size caps (`--submit-max-passes` / `--submit-max-indirect`, pinned at 512 / 256 so profile runs stay comparable). A cap
+never raises a knob; a flag or env var you set yourself always wins. The boot report's `browser_profile` block lists, per knob, the
+value before, the effective value and why (`profile`, `explicit`, `native_fits`). The values marked "profile choice" in the table
+have no measured number yet. **Registering a knob a later PR adds** (compile concurrency cap #2629, host thread pools #2650, texture
+budget, ...): append one row to `kKnobs` and add its branch to `apply_browser_profile` in `runtime/guest/boot_main.cpp`; until then the
+knob is simply not part of the profile. Unit tests: `tests/test_browser_profile.cpp`.
+
 **How to measure.** Native `boot-report.json`:
 - `host_memory.peak` / `host_memory.end`: `process.private`, `gpu.local_usage`, `threads.count` (stacks), mimalloc, named heaps;
   `host_memory.compile.max_in_flight` and per-burst deltas; `host_memory.guest_resources` and each `memory_timeline` sample's Dawn

@@ -14,6 +14,7 @@
   -InputScript <preset> (e.g. menu-to-ingame) plays that script first, then your real keyboard/pad takes over: at the end of the script or at your first key/pad press, whichever comes first (logged as "input: script finished, host input active"). Without it (-InputScript none, the default) only you play.
   -Keymap <file> rebinds keys/mouse (default %LOCALAPPDATA%\playgta6\keymap.ini, written on first run; see docs).
   -BcpackTables <file>: your own BCPack table file (default $env:PLAYGTA6_BCPACK_TABLES); without it BCPack textures fail E_NOTIMPL. The layout is checked first (tools/check_bcpack_tables.py), the harness logs "BCPack tables: ..." at startup. The repo never ships or creates the file: docs/BCPACK.md "How to enable".
+  -BrowserProfile: playgta6_boot --browser-profile (env PG6_BROWSER_PROFILE=1 does the same): every knob that serves a Chrome Wasm64 ceiling at its browser-fitting value in one switch (table: runtime/guest/browser_profile.h); knobs you set yourself (-ExtraArgs, env) win; the boot report's browser_profile block lists the effective values. Off by default.
   -SkipShader <hash[]>: each hash becomes its own --skip-shader (the native executor skips every draw/dispatch of that shader). -SafeSkips adds the built-in list of known GPU-hang shaders ($SafeSkipShaders in this script). -ExtraArgs <string[]>: further playgta6_boot options, appended verbatim after `--`.
 .EXAMPLE
   .\tools\play_native.ps1 -Prebuilt -ShaderPack work\x.wgsl.pack -SafeSkips
@@ -34,6 +35,7 @@ param(
     [string]$AudioMmcss = "",
     [int]$MaxFps = 0,
     [switch]$ConsoleTiming,
+    [switch]$BrowserProfile,
     [switch]$FreshSetup,
     [switch]$Record,
     [string]$RecordFile = "",
@@ -72,6 +74,7 @@ play_native.ps1: build (if stale) and play natively.
   -PresentMode   auto|fifo|mailbox|immediate     -MaxFps N  (0 = off)
   -AudioMmcss    pro-audio|audio|off  (WASAPI render thread MMCSS class; A/B for audio-on fps drops)
   -ConsoleTiming honor the title's sync interval (menus at the console's 30 fps instead of 60)
+  -BrowserProfile every knob that serves a Chrome Wasm64 ceiling at its browser-fitting value (runtime/guest/browser_profile.h; your own flags/env win; report: browser_profile)
   -InputScript   menu-to-ingame (and the other presets): scripted menus first, then your keyboard/pad takes over (default none)
   -Record        save real input to %LOCALAPPDATA%\playgta6\recordings   -Keymap <file>  rebind keys
   -BcpackTables <file>  your own BCPack table file (default env PLAYGTA6_BCPACK_TABLES); without it BCPack textures fail E_NOTIMPL. Docs: docs/BCPACK.md
@@ -158,6 +161,7 @@ if ($PresentMode -ne "auto") { $argv += @("--present-mode", $PresentMode) }
 if ($AudioMmcss) { $argv += @("--audio-mmcss", $AudioMmcss) }
 if ($ConsoleTiming) { $argv += @("--present-interval", "honor") }
 if ($MaxFps -gt 0) { $argv += @("--max-fps", $MaxFps) }
+if ($BrowserProfile) { $argv += "--browser-profile" }
 if ($FreshSetup) { $argv += "--fresh-setup" }
 if ($NoBuild) { $argv += "--no-build" }
 if ($TrustBuild) { $argv += "--trust-build" }

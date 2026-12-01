@@ -85,6 +85,19 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(ab.run_command(opts, "control", "n0", ["--", "--foo"])[-2:], ["--", "--foo"])  # not the control's
 
 
+    def test_browser_profile_is_per_side_or_both(self):
+        shared = ["--preset", "long", "--", "--foo"]
+        opts = ab.build_arg_parser().parse_args(["--candidate-browser-profile", "--runs-dir", "R", "--no-boot-lock"])
+        self.assertIn("--browser-profile", ab.run_command(opts, "candidate", "n1", shared))
+        self.assertNotIn("--browser-profile", ab.run_command(opts, "control", "n0", shared))
+        both = ab.build_arg_parser().parse_args(["--browser-profile", "--runs-dir", "R", "--no-boot-lock"])
+        for side in ab.SIDES:
+            cmd = ab.run_command(both, side, "n", shared)
+            self.assertLess(cmd.index("--browser-profile"), cmd.index("--"))  # a run_native_boot option, not a harness one
+        off = ab.build_arg_parser().parse_args(["--runs-dir", "R", "--no-boot-lock"])
+        self.assertNotIn("--browser-profile", ab.run_command(off, "candidate", "n1", shared))
+
+
 class PowerAndSleepTests(unittest.TestCase):
     def test_sleep_stats_prefers_report_values_and_falls_back_to_buckets(self):
         self.assertEqual(ab.sleep_stats(fake_report(p90=1.5)), {"p50": 0.5, "p90": 1.5, "p99": 4.0})

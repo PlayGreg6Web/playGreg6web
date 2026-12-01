@@ -1019,6 +1019,20 @@ class PlayConvenienceTests(unittest.TestCase):
                 cmd = json.loads(out.getvalue())["command"]
                 self.assertTrue(check(cmd[cmd.index("--record-input") + 1]), cmd)
 
+    def test_browser_profile_reaches_the_harness_only_when_asked(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            fx = Fixture(root)
+            touch(fx.repo / "work" / "p.wgsl.pack", 5000.0)
+            for extra, expect in (([], False), (["--browser-profile"], True)):
+                out, err = io.StringIO(), io.StringIO()
+                argv = ["--play", "--dry-run", "--exe", str(fx.exe), "--game-dir", str(fx.pkg),
+                        "--build-dir", str(fx.build), "--harness", str(fx.harness)] + extra
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = rnb.main(argv, env={"LOCALAPPDATA": str(root / "local")}, repo_root=fx.repo)
+                self.assertEqual(code, 0, err.getvalue())
+                self.assertEqual("--browser-profile" in json.loads(out.getvalue())["command"], expect)
+
     def test_play_with_input_script_also_passes_host_input(self):
         # The harness plays the script first, then hands over to the real keyboard/pad (runtime/guest/input_script.h).
         with tempfile.TemporaryDirectory() as d:

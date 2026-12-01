@@ -9,7 +9,7 @@ Everything after `--` is given to tools/run_native_boot.py for every run (preset
 --max-ms, ...), so both sides get the same flags; only the per-side options below differ. A/A (the same harness
 twice) is allowed and shows the noise floor. Per-side options: --control-harness / --candidate-harness (run_native_boot
 --harness), --control-build-dir / --candidate-build-dir (--build-dir), --control-args / --candidate-args (a quoted
-string of further run_native_boot options), --control-boot-args / --candidate-boot-args (the same for the playgta6_boot options after `--`), --control-env / --candidate-env (KEY=VALUE set in that side's runs only, for
+string of further run_native_boot options), --control-boot-args / --candidate-boot-args (the same for the playgta6_boot options after `--`), --control-browser-profile / --candidate-browser-profile (--browser-profile on that side only; --browser-profile: both sides), --control-env / --candidate-env (KEY=VALUE set in that side's runs only, for
 a same-binary A/B of an environment switch; repeatable).
 
 Every pair (a control and a candidate run back to back, one per repeat) holds the machine-wide boot lock
@@ -129,6 +129,8 @@ def run_command(opts: argparse.Namespace, side: str, name: str, shared: Sequence
         cmd += ["--build-dir", str(build_dir)]
     for text in getattr(opts, f"{side}_args"):
         cmd += shlex.split(text)
+    if opts.browser_profile or getattr(opts, f"{side}_browser_profile"):
+        cmd.append("--browser-profile")
     cmd += ["--name", name, "--runs-dir", str(opts.runs_dir)]
     if opts.no_boot_lock:
         cmd.append("--no-boot-lock")
@@ -369,12 +371,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         p.add_argument(f"--{side}-build-dir", type=Path, help=f"{side} build dir (run_native_boot --build-dir)")
         p.add_argument(f"--{side}-args", action="append", default=[], metavar="STR",
                        help=f"more run_native_boot options for the {side} only (one quoted string; repeatable)")
+        p.add_argument(f"--{side}-browser-profile", action="store_true",
+                       help=f"run only the {side} side with run_native_boot --browser-profile (an A/B of the profile on one binary)")
         p.add_argument(f"--{side}-boot-args", action="append", default=[], metavar="STR",
                        help=f"more playgta6_boot options (the ones after `--`) for the {side} only (one quoted string; repeatable)")
         p.add_argument(f"--{side}-env", action="append", default=[], metavar="KEY=VALUE",
                        help=f"environment variable for the {side} runs only (repeatable)")
         p.add_argument(f"--{side}-run", action="append", default=[], metavar="RUN",
                        help=f"a finished {side} run dir / boot-report.json to compare instead of booting (repeatable)")
+    p.add_argument("--browser-profile", action="store_true",
+                   help="both sides with --browser-profile (runtime/guest/browser_profile.h; also PG6_BROWSER_PROFILE=1)")
     p.add_argument("--repeats", type=int, default=2, metavar="N", help="runs per side (default 2)")
     p.add_argument("--order", choices=("control-first", "candidate-first"), default="control-first")
     p.add_argument("--alternate", action="store_true", help="flip the order every repeat (AB BA AB ...)")

@@ -1068,6 +1068,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--audio-mmcss", choices=["pro-audio", "audio", "off"],
                    help="with --play: WASAPI render-thread MMCSS class (default: harness default pro-audio; env PLAYGTA6_AUDIO_MMCSS)")
     p.add_argument("--max-fps", type=int, help="with --play: host-side present cap (0 = off); guest pacing is unchanged")
+    p.add_argument("--browser-profile", action="store_true",
+                   help="harness --browser-profile (env PG6_BROWSER_PROFILE=1 does the same): every knob in "
+                        "runtime/guest/browser_profile.h at its browser-fitting value; flags and env vars you set win; "
+                        "boot report browser_profile")
     p.add_argument("extra", nargs=argparse.REMAINDER, help="after `--`: further playgta6_boot options")
     return p
 
@@ -1281,6 +1285,8 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
             cmd += ["--present-interval", args.present_interval]
         if args.max_fps:
             cmd += ["--max-fps", str(args.max_fps)]
+    if args.browser_profile:
+        cmd += ["--browser-profile"]
     if "--screenshot-at" in extra and "--screenshot-dir" not in extra:
         # keep the PNGs next to the report (default: %LOCALAPPDATA%/playgta6/screenshots, shared by every run)
         extra = list(extra) + ["--screenshot-dir", str(run_dir / "screenshots")]

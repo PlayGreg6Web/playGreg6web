@@ -49,6 +49,7 @@
 //   --summary <file>     also write the text summary there (it always goes to stderr)
 //   --import-trace <file> write every import call (sequence, thread, DLL!symbol, rcx rdx r8 r9
 //                        [rsp+0x28]) there, up to --import-trace-limit calls (default 200000)
+//   --browser-profile  (or PG6_BROWSER_PROFILE=1) every knob in guest/browser_profile.h at its browser-fitting value; flags and env vars you set win; report browser_profile
 //   --dstorage-workers <n>  DirectStorage (XCRDAPI) worker threads, 1..16 (default 1)
 //   --bcpack-tables <file>  BCPack format tables for DirectStorage texture requests (default: the
 //                        PLAYGTA6_BCPACK_TABLES environment variable; none = BCPack requests fail
@@ -160,6 +161,7 @@
 #include "gpu/d3d12_xs_xbox.h"
 #include "gpu/frame_capture.h"
 #include "gpu/small_texture_pool.h"
+#include "guest/browser_profile.h"
 #include "guest/com_bridge.h"
 #include "guest/guest_callbacks.h"
 #include "guest/host_input.h"
@@ -172,6 +174,7 @@
 #include "gpu/native_exec/show_target_model.h"
 #include "gpu/native_exec/dispatch_watch_model.h"
 #include "gpu/native_exec/shader_quarantine.h"
+#include "gpu/native_exec/shader_workers.h"
 #include "gpu/native_exec/target_dump_model.h"
 #ifdef PLAYGTA6_NATIVE_EXECUTOR
 #include "gpu/native_exec/blob_cache.h"
@@ -384,6 +387,8 @@ struct Options {
     bool test_stall = false;  // --test-stall: test seam, the boot thread hangs once the boot is active
     bool test_stall_report = false;  // --test-stall-report: also hang the report path (exit backstop, 2 s)
     bool present_pacing = true;  // O36: --no-present-pacing turns it off (benchmarks)
+    bool browser_profile = false;  // --browser-profile / PG6_BROWSER_PROFILE=1: browser-fitting values for the knobs in guest/browser_profile.h
+    std::vector<std::string> flags_seen;  // every option as given, so the profile can tell an explicit flag from a default
 };
 
 Options g_options;
@@ -423,7 +428,7 @@ void usage() {
                  "                     [--record-input <file>] [--keymap <file>]\n"
                  "                     [--wgpu-features <mask>] [--audio-dump <file.wav>] [--audio-out]\n"
                  "                     [--audio-mmcss pro-audio|audio|off]\n"
-                 "                     [--bcpack-tables <file>]\n"
+                 "                     [--bcpack-tables <file>] [--browser-profile]\n"
                  "                     [--watch-gpu-va <0xA-0xB|0xA+SIZE|textures:WxH[/WxH]|cs:0xHASH>[,...]]\n");
 }
 
@@ -474,6 +479,66 @@ bool parse_u64(const char* text, uint64_t& out) {
     char* end = nullptr;
     out = std::strtoull(text, &end, 0);
     return end != text && *end == '\0';
+}
+
+// guest/browser_profile.h: the effective settings (also the report's `browser_profile` block). Set by parse().
+std::string g_browser_profile_json = playgta6::guest::browser_profile::report_json(false, "", nullptr, 0);
+
+void set_env_value(const char* name, const std::string& value) {
+#ifdef _WIN32
+    _putenv_s(name, value.c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
+// --browser-profile / PG6_BROWSER_PROFILE=1: every knob in kKnobs gets its browser-fitting value unless the user set it
+// (flag given, env var set). A new knob gets a row there and a branch here.
+void apply_browser_profile(Options& o) {
+    namespace bp = playgta6::guest::browser_profile;
+    const bool from_env = bp::env_truthy(std::getenv("PG6_BROWSER_PROFILE"));
+    if (!o.browser_profile && !from_env) return;
+    const char* from = o.browser_profile ? "flag" : "env";
+#ifdef PLAYGTA6_NATIVE_EXECUTOR
+    const playgta6::gpu::native_exec::ExecutorOptions native_defaults{};
+#endif
+    std::vector<bp::Applied> applied;
+    for (const bp::Knob& k : bp::kKnobs) {
+        const std::string_view key = k.key;
+        const char* env_value = k.env != nullptr ? std::getenv(k.env) : nullptr;
+        const bool flag_given = k.flag != nullptr &&
+                                std::find(o.flags_seen.begin(), o.flags_seen.end(), k.flag) != o.flags_seen.end();
+        const bool is_explicit = flag_given || (env_value != nullptr && *env_value != '\0');
+        bp::Applied a;
+        a.knob = &k;
+        if (key == "dstorage_workers") {
+            a.res = bp::resolve(k, static_cast<int64_t>(o.dstorage_workers), is_explicit);
+            o.dstorage_workers = static_cast<uint64_t>(a.res.effective);
+        } else if (key == "shader_workers") {
+            a.res = bp::resolve(
+                k, playgta6::gpu::native_exec::shader_worker_count(std::thread::hardware_concurrency(), env_value), is_explicit);
+            if (a.res.source == bp::Source::Profile) set_env_value(k.env, std::to_string(a.res.effective));
+        } else if (key == "pipeline_replay_threads") {
+            a.res = bp::resolve(k, o.pipeline_replay_threads >= 0 ? o.pipeline_replay_threads : 0, is_explicit);
+            if (a.res.source == bp::Source::Profile) o.pipeline_replay_threads = a.res.effective;
+        } else if (key == "submit_max_passes" || key == "submit_max_indirect") {
+            const bool passes = key == "submit_max_passes";
+            int64_t& field = passes ? o.submit_max_passes : o.submit_max_indirect;
+#ifdef PLAYGTA6_NATIVE_EXECUTOR
+            const int64_t native = passes ? native_defaults.submit_max_passes : native_defaults.submit_max_indirect;
+#else
+            const int64_t native = k.value;
+#endif
+            a.res = bp::resolve(k, field >= 0 ? field : native, is_explicit);
+            if (a.res.source == bp::Source::Profile) field = a.res.effective;
+        } else {
+            a.res.source = bp::Source::Unwired;
+        }
+        applied.push_back(a);
+        std::fprintf(stderr, "[harness] browser profile: %s %lld -> %lld (%s)\n", k.key, static_cast<long long>(a.res.before),
+                     static_cast<long long>(a.res.effective), bp::source_name(a.res.source));
+    }
+    g_browser_profile_json = bp::report_json(true, from, applied.data(), applied.size());
 }
 
 bool parse(int argc, char** argv, Options& o) {
@@ -548,7 +613,10 @@ bool parse(int argc, char** argv, Options& o) {
             return true;
         };
         const char* v = nullptr;
-        if (a == "--survey") {
+        if (a.size() > 2 && a[0] == '-') o.flags_seen.emplace_back(a);
+        if (a == "--browser-profile") {
+            o.browser_profile = true;
+        } else if (a == "--survey") {
             o.survey = true;
         } else if (a == "--no-tls-callbacks") {
             o.tls_callbacks = false;
@@ -871,6 +939,7 @@ bool parse(int argc, char** argv, Options& o) {
         }
         o.watch_gpu_va = rest;
     }
+    apply_browser_profile(o);
     return true;
 }
 
@@ -2863,6 +2932,8 @@ int main(int argc, char** argv) {
             o.append(", \"drops_by_program\": ");
             o.append(dg::drop_table().by_program_json());
             o.push_back('}');
+            o.append(",\n  \"browser_profile\": ");
+            o.append(g_browser_profile_json);
             o.append(",\n  \"pipeline_prewarm\": ");
             o.append(gpu::prewarm_host_report_json());
             o.append(",\n  \"pipeline_pending\": ");
