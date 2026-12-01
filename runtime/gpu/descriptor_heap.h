@@ -1286,7 +1286,11 @@ private:
     void track_size() noexcept;
     size_t tracked_size_ = 0;
 
-    static constexpr size_t kMaxRecycledBindGroups = 512;
+    // #2419: every command list's cache keeps this pool, so it stays small and a recycled entry keeps
+    // only small vectors' storage (a large group's entries and words went with it into the pool).
+    static constexpr size_t kMaxRecycledBindGroups = 64;
+    static constexpr size_t kMaxRecycledEntryCapacity = 64;
+    static constexpr size_t kMaxRecycledWordBytes = 2048;
     std::unique_ptr<CachedBindGroup> acquire_entry();
     void recycle_entry(std::unique_ptr<CachedBindGroup> entry);
 

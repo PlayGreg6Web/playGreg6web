@@ -1613,11 +1613,17 @@ private:
     std::vector<GpuBindGroupEntry2> scratch_gpu_entries_;
     std::vector<uint32_t> gpu_entry_pin_scratch_;
     std::vector<uint32_t> warm_evict_scratch_;
-    // #663 accounting (BridgeStats::bind_groups_same_as_prev / _offsets_only): the entries of the last
-    // group created per group layout id.
+    // #663 accounting (BridgeStats::bind_groups_same_as_prev / _offsets_only): a digest of the last
+    // group created per group layout id (#2419: not a copy of its entries, one per list and layout).
     void note_created_entries(const StateBridgeDevice::GroupLayoutRecord& group,
                               const std::vector<GpuBindGroupEntry2>& entries, const d3d::BindGroupPlan* plan);
-    std::unordered_map<uint32_t, std::vector<GpuBindGroupEntry2>> last_created_entries_;
+    struct CreatedEntriesDigest {
+        size_t count = 0;
+        uint64_t hash = 0;                     // the entries with buffer offsets zeroed
+        std::vector<uint64_t> buffer_offsets;  // the buffer entries' offsets, in order
+    };
+    std::unordered_map<uint32_t, CreatedEntriesDigest> last_created_entries_;
+    std::vector<uint64_t> created_offsets_scratch_;
     // #663 (BridgeOptions::share_bind_groups): bind groups named by several cache entries. Keys carry
     // descriptor table bases and root view addresses, which ring allocators move per draw, so different
     // keys often build the same entries. Such a miss binds the live group with the same layout, flags
@@ -1784,10 +1790,6 @@ private:
     std::vector<uint32_t> refresh_owned_ids_;
     std::vector<uint32_t> refresh_member_ids_;  // refresh_memory_bind_groups scratch
     std::vector<uint32_t> used_ids_scratch_;  // note_bind_group_used_locked (cache_mutex_)
-    // refresh_memory_bind_groups (cache_mutex_): every group's slot windows, read in one batch, and
-    // each group's [begin, end) in it.
-    d3d::SlotWindowBatch slot_batch_;
-    std::vector<std::pair<size_t, size_t>> slot_batch_spans_;
     mutable std::mutex cache_mutex_;
     mutable std::mutex pending_mutex_;
     mutable std::mutex recorded_mutex_;

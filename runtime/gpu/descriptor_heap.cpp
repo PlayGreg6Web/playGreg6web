@@ -2541,6 +2541,12 @@ void BindGroupCache::recycle_entry(std::unique_ptr<CachedBindGroup> entry) {
         return;
     }
     if (free_entries_.size() < kMaxRecycledBindGroups) {
+        if (entry->entries.capacity() > kMaxRecycledEntryCapacity) {
+            std::vector<BindGroupEntry>().swap(entry->entries);
+        }
+        if (entry->built_words.capacity() > kMaxRecycledWordBytes) {
+            std::vector<uint8_t>().swap(entry->built_words);
+        }
         entry->layout_key = 0;
         entry->entries.clear();
         entry->gpu_id = 0;

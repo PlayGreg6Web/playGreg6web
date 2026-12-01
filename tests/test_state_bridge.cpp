@@ -1964,6 +1964,8 @@ void test_identical_tables_share_one_bind_group() {
         } else {
             CHECK(created.size() == 2);
             CHECK(list.stats().bind_groups_created == 2 && list.stats().bind_groups_shared == 0);
+            // The second group's entries equal the first's (#663 accounting, digest since #2419).
+            CHECK(list.stats().bind_groups_same_as_prev == 1 && list.stats().bind_groups_offsets_only == 0);
         }
         CHECK(list.cached_bind_group_count() == 2);
 

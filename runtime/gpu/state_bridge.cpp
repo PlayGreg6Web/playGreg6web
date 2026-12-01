@@ -5354,34 +5354,47 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint /*bind_point*/,
 void CommandListBridge::note_created_entries(const StateBridgeDevice::GroupLayoutRecord& group,
                                              const std::vector<GpuBindGroupEntry2>& entries,
                                              const d3d::BindGroupPlan* plan) {
-    std::vector<GpuBindGroupEntry2>& prev = last_created_entries_[group.id];
-    if (prev.size() == entries.size() && !entries.empty()) {
-        bool same = true, offsets_only = true, root_only = true;
-        for (size_t i = 0; i < entries.size() && offsets_only; ++i) {
-            const GpuBindGroupEntry2& a = prev[i];
-            const GpuBindGroupEntry2& b = entries[i];
-            if (std::memcmp(&a, &b, sizeof(a)) == 0) {
+    // Same as comparing the entries with the previous group's: equal digests with buffer offsets
+    // zeroed are offsets-only (or the same group, when no buffer offset moved either).
+    std::vector<uint64_t>& offsets = created_offsets_scratch_;
+    offsets.clear();
+    uint64_t hash = 0x9e3779b97f4a7c15ull ^ entries.size();
+    for (const GpuBindGroupEntry2& e : entries) {
+        GpuBindGroupEntry2 z = e;
+        if (e.resource_type == static_cast<uint32_t>(GpuBindResourceType::Buffer)) {
+            offsets.push_back(e.offset);
+            z.offset = 0;
+        }
+        hash = hash_combine64(hash, fnv1a_hash64(&z, sizeof(z)));
+    }
+    CreatedEntriesDigest& prev = last_created_entries_[group.id];
+    if (prev.count == entries.size() && !entries.empty() && prev.hash == hash &&
+        prev.buffer_offsets.size() == offsets.size()) {
+        bool same = true, root_only = true;
+        size_t k = 0;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i].resource_type != static_cast<uint32_t>(GpuBindResourceType::Buffer)) {
                 continue;
             }
-            same = false;
-            GpuBindGroupEntry2 a0 = a, b0 = b;
-            a0.offset = b0.offset = 0;
-            if (b.resource_type != static_cast<uint32_t>(GpuBindResourceType::Buffer) ||
-                std::memcmp(&a0, &b0, sizeof(a0)) != 0) {
-                offsets_only = false;
-            } else if (plan == nullptr || i >= plan->entries().size() ||
-                       plan->entries()[i].source != d3d::PlanSource::RootDescriptor) {
-                root_only = false;
+            if (prev.buffer_offsets[k] != offsets[k]) {
+                same = false;
+                if (plan == nullptr || i >= plan->entries().size() ||
+                    plan->entries()[i].source != d3d::PlanSource::RootDescriptor) {
+                    root_only = false;
+                }
             }
+            ++k;
         }
         if (same) {
             ++stats_.bind_groups_same_as_prev;
-        } else if (offsets_only) {
+        } else {
             ++stats_.bind_groups_offsets_only;
             stats_.bind_groups_offsets_only_root += root_only ? 1u : 0u;
         }
     }
-    prev.assign(entries.begin(), entries.end());
+    prev.count = entries.size();
+    prev.hash = hash;
+    prev.buffer_offsets.assign(offsets.begin(), offsets.end());
 }
 
 bool CommandListBridge::release_bind_group_locked(uint32_t id, bool allow_warm_park,
@@ -5820,14 +5833,17 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
     uint32_t refreshed = 0;
     // #663: the slot windows of every group read up front in one batch (one guest memory lock
     // acquisition for the list instead of one per window); each refresh below takes its own.
-    slot_batch_.clear();
-    slot_batch_spans_.clear();
+    // #2419: per thread, not per list (a list's high-water windows stayed allocated with every list).
+    thread_local d3d::SlotWindowBatch slot_batch;
+    thread_local std::vector<std::pair<size_t, size_t>> slot_spans;
+    slot_batch.clear();
+    slot_spans.clear();
     for (const MemoryBindGroup& m : memory_groups_) {
-        const size_t begin = slot_batch_.reads.size();
-        d3d::list_table_reads(device_.heaps(), *source, m.plan, m.built, &slot_batch_);
-        slot_batch_spans_.emplace_back(begin, slot_batch_.reads.size());
+        const size_t begin = slot_batch.reads.size();
+        d3d::list_table_reads(device_.heaps(), *source, m.plan, m.built, &slot_batch);
+        slot_spans.emplace_back(begin, slot_batch.reads.size());
     }
-    source->snapshot_batch(&slot_batch_);
+    source->snapshot_batch(&slot_batch);
     // #663: gpu ids named by several of this list's entries (a shared group): sorted, one per entry.
     std::vector<uint32_t>& member_ids = refresh_member_ids_;
     member_ids.clear();
@@ -5839,7 +5855,7 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
     }
     size_t group_index = 0;
     for (MemoryBindGroup& m : memory_groups_) {
-        const std::pair<size_t, size_t> span = slot_batch_spans_[group_index++];
+        const std::pair<size_t, size_t> span = slot_spans[group_index++];
         // #663: a home bound straight from descriptor memory may have been handed to another range
         // since these entries were resolved (unchanged slot words do not show it): resolve again.
         bool force_rebuild = m.invalidated;
@@ -5864,7 +5880,7 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
             BuildingBridgeGuard guard(this);
             changed = d3d::refresh_table_entries(device_.heaps(), *source, m.plan,
                                                  &StateBridgeDevice::gpu_va_trampoline, &device_, &m.built,
-                                                 force_rebuild, &slot_batch_, span.first, span.second);
+                                                 force_rebuild, &slot_batch, span.first, span.second);
         }
         m.relocation_epoch = relocation_epoch;
         if (changed) {
