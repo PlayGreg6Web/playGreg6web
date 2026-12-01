@@ -61,6 +61,24 @@ inline constexpr Knob kKnobs[] = {
      "device loss / watchdog on over-long submits (#663); keeps runs comparable"},
     {"submit_max_indirect", "--submit-max-indirect", nullptr, Mode::Set, 256,
      "device loss / watchdog on over-long submits (#663); keeps runs comparable"},
+    // Compile concurrency cap (#2629): shader jobs, the title's async pipelines, replay builders and synchronous
+    // creations share one gate. Native default is 4 / 6 / 8 by physical RAM (never above the browser budget 8; 0 =
+    // not bounded). 4 is the <= 16 GiB tier: every compile in flight is a thread (Dawn's async compile worker or a
+    // shader worker) and a DXC + driver memory burst, so the 4 count toward the 64-thread budget and the 12 GiB
+    // private ceiling (the cold-cache boot burst was ~9 GiB). Profile choice, below the guard's warn level of 8.
+    {"compile_concurrency", "--compile-concurrency", "PG6_COMPILE_CONCURRENCY", Mode::Cap, 4,
+     "compiles in flight (guard warn > 8); threads > 64 (4 compile threads count); host private > 12 GiB (cold-cache burst)"},
+    // Dawn slack trim (#2659): hands Dawn's unused pooled heaps back to the OS when the allocator holds >= 512 MiB
+    // more than its objects use. Native default is on; the row pins it on so a future default change cannot silently
+    // turn it off in profile runs. 1 = on, 0 = off.
+    {"dawn_trim", "--dawn-trim", nullptr, Mode::Set, 1,
+     "GPU local > 3 GiB (Dawn allocator slack, 1.5 GiB at the 7.9 GiB peak); host private > 12 GiB"},
+    // Shared storage-alias copies (#2660): read-only bindings of one buffer in a dispatch share one scratch copy
+    // instead of one each. Lossless: the WARP correctness suite is byte-exact against the CPU model and against the
+    // option off. Native default is off (opt-in, one A/B). The alias scratch pool is 866 MiB of the 7.9 GiB GPU local
+    // peak and the copies are GPU time. 1 = on.
+    {"alias_share", nullptr, "PG6_ALIAS_SHARE", Mode::Set, 1,
+     "GPU local > 3 GiB (alias scratch pool, 866 MiB at the peak); frame time"},
 };
 inline constexpr size_t kKnobCount = sizeof(kKnobs) / sizeof(kKnobs[0]);
 

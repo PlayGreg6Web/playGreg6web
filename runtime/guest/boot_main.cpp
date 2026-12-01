@@ -176,6 +176,8 @@
 #include "gpu/native_exec/dispatch_watch_model.h"
 #include "gpu/native_exec/shader_quarantine.h"
 #include "gpu/native_exec/shader_workers.h"
+#include "gpu/native_exec/compile_cap_model.h"
+#include "os/process_memory.h"
 #include "gpu/native_exec/target_dump_model.h"
 #ifdef PLAYGTA6_NATIVE_EXECUTOR
 #include "gpu/native_exec/blob_cache.h"
@@ -535,6 +537,26 @@ void apply_browser_profile(Options& o) {
 #endif
             a.res = bp::resolve(k, field >= 0 ? field : native, is_explicit);
             if (a.res.source == bp::Source::Profile) field = a.res.effective;
+        } else if (key == "compile_concurrency") {
+            // 0 = not bounded: above any cap, so it is lowered (reported as `before` 0).
+            const uint32_t cap = playgta6::gpu::native_exec::resolve_compile_cap(
+                                     o.compile_concurrency, env_value, playgta6::os::total_physical_bytes()).cap;
+            a.res = bp::resolve(k, cap == 0 ? playgta6::gpu::native_exec::kCompileCapMax : cap, is_explicit);
+            a.res.before = cap;
+            if (a.res.source == bp::Source::Profile) o.compile_concurrency = a.res.effective;
+        } else if (key == "dawn_trim") {
+            a.res = bp::resolve(k, o.dawn_trim ? 1 : 0, is_explicit);
+            if (a.res.source == bp::Source::Profile) o.dawn_trim = a.res.effective != 0;
+        } else if (key == "alias_share") {
+            // The executor reads PG6_ALIAS_SHARE itself (any value but "0" = on), so the profile sets the env var.
+#ifdef PLAYGTA6_NATIVE_EXECUTOR
+            const int64_t native = native_defaults.alias_share_copies ? 1 : 0;
+#else
+            const int64_t native = 0;
+#endif
+            const int64_t current = env_value != nullptr && *env_value != '\0' ? (*env_value == '0' ? 0 : 1) : native;
+            a.res = bp::resolve(k, current, is_explicit);
+            if (a.res.source == bp::Source::Profile) set_env_value(k.env, std::to_string(a.res.effective));
         } else {
             a.res.source = bp::Source::Unwired;
         }

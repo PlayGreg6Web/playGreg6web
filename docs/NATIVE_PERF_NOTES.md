@@ -364,13 +364,20 @@ callsites #2650's audit found, not a measured split):
 `run_native_boot.py --browser-profile`, `boot_ab.py --browser-profile` or `--candidate-browser-profile` for a one-sided A/B). Off by
 default (the owner and Marc decide when it becomes the default). It sets every knob that exists on `main` and serves a ceiling above to
 its browser-fitting value, from one table, `kKnobs` in `runtime/guest/browser_profile.h` (each row names its ceiling): DirectStorage
-workers (capped at the browser clamp 4), shader workers (`PG6_SHADER_WORKERS`, capped at 2), pipeline-replay threads (capped at 2), and
-the submit size caps (`--submit-max-passes` / `--submit-max-indirect`, pinned at 512 / 256 so profile runs stay comparable). A cap
-never raises a knob; a flag or env var you set yourself always wins. The boot report's `browser_profile` block lists, per knob, the
-value before, the effective value and why (`profile`, `explicit`, `native_fits`). The values marked "profile choice" in the table
-have no measured number yet. **Registering a knob a later PR adds** (compile concurrency cap #2629, host thread pools #2650, texture
-budget, ...): append one row to `kKnobs` and add its branch to `apply_browser_profile` in `runtime/guest/boot_main.cpp`; until then the
-knob is simply not part of the profile. Unit tests: `tests/test_browser_profile.cpp`.
+workers (capped at the browser clamp 4), shader workers (`PG6_SHADER_WORKERS`, capped at 2), pipeline-replay threads (capped at 2),
+the submit size caps (`--submit-max-passes` / `--submit-max-indirect`, pinned at 512 / 256 so profile runs stay comparable), the
+compile concurrency cap (`--compile-concurrency` / `PG6_COMPILE_CONCURRENCY`, capped at 4 = the <= 16 GiB RAM tier of #2629, half the
+guard's warn level of 8; the 4 compile threads count toward the 64-thread budget), the Dawn slack trim (`--dawn-trim`, pinned on, #2659)
+and shared storage-alias copies (`PG6_ALIAS_SHARE`, pinned on, #2660: byte-exact against the CPU model and against the option off in the
+WARP suite, so it is lossless; its single A/B is not repeated yet, which is why it is off natively). A cap never raises a knob; a flag or
+env var you set yourself always wins. The boot report's `browser_profile` block lists, per knob, the value before, the effective value
+and why (`profile`, `explicit`, `native_fits`). The values marked "profile choice" in the table have no measured number yet.
+**Deliberately not rows:** the GPU stall watch (`--gpu-stall-ms` / `--gpu-stall-action`, #2616) stays at its default (stop at 10 s) because
+it is a diagnosis tool, not a ceiling knob; the 2 GiB VRAM budget (#2656) and the 8-processor guest cap (#2657) are unconditional
+(no flag, nothing to set); there is no `--submit-max-dispatches` on `main` (only the pass-level `--compute-pass-max-dispatches`, which
+this profile leaves at its default). **Registering a knob a later PR adds** (host thread pools #2650, texture budget, ...): append one
+row to `kKnobs` and add its branch to `apply_browser_profile` in `runtime/guest/boot_main.cpp`; until then the knob is simply not part of
+the profile. Unit tests: `tests/test_browser_profile.cpp`.
 
 **How to measure.** Native `boot-report.json`:
 - `host_memory.peak` / `host_memory.end`: `process.private`, `gpu.local_usage`, `threads.count` (stacks), mimalloc, named heaps;

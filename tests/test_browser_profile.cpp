@@ -83,6 +83,51 @@ void test_explicit_wins() {
     CHECK(bp::resolve(knob("shader_workers"), 8, true).effective == 8);
 }
 
+void test_compile_concurrency_row() {
+    const bp::Knob& k = knob("compile_concurrency");
+    CHECK(k.mode == bp::Mode::Cap && k.value == 4);
+    CHECK(k.value <= 8);  // the guard warns above 8 compiles in flight
+    CHECK(k.flag != nullptr && std::strcmp(k.flag, "--compile-concurrency") == 0);
+    CHECK(k.env != nullptr && std::strcmp(k.env, "PG6_COMPILE_CONCURRENCY") == 0);
+    CHECK(std::strstr(k.ceiling, "64") != nullptr);  // the 4 compile threads count toward the thread budget
+    CHECK(bp::resolve(k, 4, false).source == bp::Source::AlreadyFits);  // <= 16 GiB RAM default
+    bp::Resolution r = bp::resolve(k, 8, false);                        // > 32 GiB RAM default: lowered
+    CHECK(r.before == 8 && r.effective == 4 && r.source == bp::Source::Profile);
+    r = bp::resolve(k, 64, false);  // "not bounded" mapped above every cap by the harness: lowered
+    CHECK(r.effective == 4 && r.source == bp::Source::Profile);
+    r = bp::resolve(k, 16, true);  // an explicit --compile-concurrency / env value survives
+    CHECK(r.effective == 16 && r.source == bp::Source::Explicit);
+}
+
+void test_pinned_on_rows() {
+    const bp::Knob& trim = knob("dawn_trim");  // #2659, flag, on by default
+    CHECK(trim.mode == bp::Mode::Set && trim.value == 1);
+    CHECK(trim.flag != nullptr && std::strcmp(trim.flag, "--dawn-trim") == 0 && trim.env == nullptr);
+    bp::Resolution r = bp::resolve(trim, 1, false);  // already on: still reported as pinned by the profile
+    CHECK(r.effective == 1 && r.source == bp::Source::Profile);
+    r = bp::resolve(trim, 0, true);  // an explicit `--dawn-trim off` survives
+    CHECK(r.effective == 0 && r.source == bp::Source::Explicit);
+
+    const bp::Knob& share = knob("alias_share");  // #2660, env only, off by default
+    CHECK(share.mode == bp::Mode::Set && share.value == 1);
+    CHECK(share.flag == nullptr && share.env != nullptr && std::strcmp(share.env, "PG6_ALIAS_SHARE") == 0);
+    r = bp::resolve(share, 0, false);
+    CHECK(r.before == 0 && r.effective == 1 && r.source == bp::Source::Profile);
+    r = bp::resolve(share, 0, true);  // PG6_ALIAS_SHARE=0 set by the user survives
+    CHECK(r.effective == 0 && r.source == bp::Source::Explicit);
+}
+
+void test_every_row_names_a_ceiling_from_the_table_of_ceilings() {
+    // Section 10 of NATIVE_PERF_NOTES.md lists four ceilings; each row must cite at least one of them.
+    static const char* const kCeilings[] = {"threads > 64", "host private", "GPU local", "DirectStorage", "compiles in flight",
+                                            "device loss"};
+    for (const bp::Knob& k : bp::kKnobs) {
+        bool cites = false;
+        for (const char* c : kCeilings) cites = cites || std::strstr(k.ceiling, c) != nullptr;
+        CHECK(cites);
+    }
+}
+
 void test_env_truthy() {
     CHECK(!bp::env_truthy(nullptr));
     CHECK(!bp::env_truthy(""));
@@ -120,6 +165,9 @@ int main() {
     test_cap_never_raises();
     test_set_pins_value();
     test_explicit_wins();
+    test_compile_concurrency_row();
+    test_pinned_on_rows();
+    test_every_row_names_a_ceiling_from_the_table_of_ceilings();
     test_env_truthy();
     test_report_json();
     if (g_failures != 0) {
