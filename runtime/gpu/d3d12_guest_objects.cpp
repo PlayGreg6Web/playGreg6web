@@ -658,11 +658,14 @@ void for_each_resource_ref(uint16_t opcode, const uint8_t* p, uint32_t len, Fn&&
     case GpuOpcode::CreateRenderPipeline2:
         if (len >= sizeof(GpuCreateRenderPipeline2Payload)) {
             fn(read_u32(p + offsetof(GpuCreateRenderPipeline2Payload, pipeline_layout_id)));
+            fn(read_u32(p + offsetof(GpuCreateRenderPipeline2Payload, vs_module_id)));
+            fn(read_u32(p + offsetof(GpuCreateRenderPipeline2Payload, fs_module_id)));
         }
         break;
     case GpuOpcode::CreateComputePipeline2:
         if (len >= sizeof(GpuCreateComputePipeline2Payload)) {
             fn(read_u32(p + offsetof(GpuCreateComputePipeline2Payload, pipeline_layout_id)));
+            fn(read_u32(p + offsetof(GpuCreateComputePipeline2Payload, cs_module_id)));
         }
         break;
     case GpuOpcode::CreatePipelineLayout:
@@ -778,8 +781,11 @@ void Device::emit_locked(const uint8_t* bytes, size_t n, MaterializedIds* materi
                 if (it->second.pending_evict_destroy) {
                     // Eviction DestroyResource(id) for a previously resident placed/committed
                     // texture: let DestroyResource reach the sink and keep the re-parked create
-                    // ready for transparent re-materialization on the next reference.
+                    // ready for transparent re-materialization on the next reference. Also
+                    // re-arm upload-tracking state in case a concurrent bind touched the old host
+                    // texture while DestroyResource was deferred past its frame.
                     it->second.pending_evict_destroy = false;
+                    reset_evicted_texture_upload_state(id);
                 } else {
                     const bool from_eviction = it->second.from_eviction;
                     deferred_creates_.erase(it);
@@ -2201,7 +2207,17 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
                 }
                 uint32_t width = img.width;
                 uint32_t height = img.height;
-                uint32_t depth = std::max<uint32_t>(1u, img.depth);
+                uint32_t min_depth = std::max<uint32_t>(1u, img.depth);
+                if (img.type == gfx10::ImageType::Cube) {
+                    // WebGPU cube / cube-array views require at least 6 layers past base_array
+                    // (and multiples of 6 faces for cube-array views).
+                    const uint32_t raw_slices = img.depth > img.base_array ? (img.depth - img.base_array) : 6u;
+                    const uint32_t aligned_faces = ((std::max<uint32_t>(6u, raw_slices) + 5u) / 6u) * 6u;
+                    min_depth = img.base_array + aligned_faces;
+                } else if (img.type == gfx10::ImageType::Tex2DArray || img.type == gfx10::ImageType::Tex1DArray) {
+                    min_depth = std::max<uint32_t>(min_depth, img.base_array + 1u);
+                }
+                uint32_t depth = min_depth;
                 uint32_t mip_levels = std::max<uint32_t>(img.max_mip, img.last_level) + 1u;
                 uint32_t d3d12_layout = (img.sw_mode == 0u) ? 1u : (0x100u | img.sw_mode);
                 uint32_t dxgi_format = gfx10::dxgi_format(img.format, img.dst_sel);
@@ -2220,10 +2236,10 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
                         height = view_info.height;
                     }
                     if (view_info.depth != 0) {
-                        depth = view_info.depth;
+                        depth = std::max<uint32_t>(min_depth, view_info.depth);
                     }
                     if (view_info.mip_levels != 0) {
-                        mip_levels = view_info.mip_levels;
+                        mip_levels = std::max<uint32_t>(mip_levels, view_info.mip_levels);
                     }
                 }
                 const bool uav = range == d3d::DescriptorRangeType::Uav;

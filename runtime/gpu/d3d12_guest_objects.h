@@ -69,6 +69,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <span>
 #include <tuple>
 #include <string>
@@ -1462,9 +1463,10 @@ private:
         return (uint64_t{buffer_id} << 32) | (offset & 0xffffffffull);
     }
     std::vector<uint32_t> storage_relocation_buffers_;
-    // The ids in storage_relocation_buffers_, under their own lock: storage_relocation_home is asked
-    // per bound buffer while recording and must not wait behind flushes or relocation misses.
-    mutable std::mutex storage_home_ids_mutex_;
+    // The ids in storage_relocation_buffers_, under their own read-mostly lock:
+    // storage_relocation_home is asked per bound buffer while recording and must not wait behind
+    // flushes, relocation misses, or concurrent recording threads.
+    mutable std::shared_mutex storage_home_ids_mutex_;
     std::unordered_set<uint32_t> storage_home_ids_;
     void note_storage_home_buffer(uint32_t buffer_id, bool live);
     // Slots of evicted small (non-dedicated) homes inside the shared chunks, by capacity: a new small
@@ -1699,6 +1701,10 @@ private:
     // calling sink_. Caller holds address_textures_mutex_ (and does NOT hold submit_mutex_).
     void commit_evicted_textures_locked(const CommandEncoder& drop,
                                         std::span<const EvictedTextureCreate> evicted_placed);
+    // Called when an eviction DestroyResource(id) actually reaches the command stream (clearing
+    // pending_evict_destroy): ensures upload-tracking state stays armed for full re-upload even if
+    // a concurrent bind touched the texture while DestroyResource was deferred by StateBridge.
+    void reset_evicted_texture_upload_state(uint32_t resource_id);
     // Called after submit_mutex_ is released when deferred creates were materialized in a batch:
     // fast-path lock-free no-op when bytes_to_reclaim(0) == 0; otherwise acquires
     // address_textures_mutex_ (preserving lock order address_textures_mutex_ -> submit_mutex_) to
