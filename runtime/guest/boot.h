@@ -469,6 +469,12 @@ struct BootConfig {
     // report's "guest_probes" counters only). Empty specs: off.
     std::vector<std::string> probe_specs;
     std::string probe_out;
+    // Watched sections (guest/section_tracker.h, #2419): entry VAs (main-executable link VAs) of a
+    // title's paired open / close functions, both in the build's `--probe-functions` list; 0: off.
+    // Sections open at least `section_report_ms` are listed in the report / runtime diagnostics.
+    uint64_t section_open_va = 0;
+    uint64_t section_close_va = 0;
+    uint64_t section_report_ms = 30000;
     // Non-empty: append every distinct (call site, target) pair of guest code the run dispatched
     // through the indirect-call path to this file (guest/indirect_targets.h), at the end of the
     // run and at a fault. Feed it back with `playgta6-recomp build-program --seed-targets`.
@@ -549,7 +555,8 @@ BootResult run_boot(const BootConfig& config);
 //    "texture_size_cap": 0, "bind_group_slot_budget": 0, "present_max_interval": 0,
 //    "fence_publish_lag": false, "fence_publish_lag_frames": 1, "fence_publish_cap_ms": 33,
 //    "defer_gpu_objects": true, "xmem_shared_pages": true, "present_frame_waits": true,
-//    "audio_endpoint": true, "dump_pipelines_dir": "/pg6_dump"}
+//    "audio_endpoint": true, "dump_pipelines_dir": "/pg6_dump", "section_open_va": 0,
+//    "section_close_va": 0, "section_report_ms": 30000}
 // Every key is optional, unknown keys are ignored; "report_to_log" sets report_sink to
 // log_report_json. False (config unchanged) if `json` is not a JSON object.
 bool apply_boot_options_json(std::string_view json, BootConfig& config);
@@ -715,6 +722,10 @@ std::string guest_thread_last_import(uint32_t thread_id);
 // When `drain_threads_out` is non-null, populates it with guest thread IDs currently inside the
 // streaming drain loop. Thread-safe and safe on windowed [16 GiB, 40 GiB) stacks.
 std::string live_threads_diagnostics_json(std::vector<uint32_t>* drain_threads_out = nullptr);
+
+// Watched sections (BootConfig::section_open_va, guest/section_tracker.h) as a JSON object: counts
+// and every section open at least section_report_ms, with thread, caller and open time. "" when off.
+std::string watched_sections_json();
 
 // Estimated host bytes of the shader pack key index and the parsed stage reflection (boot report,
 // memory_budget.process); set once by the harness after it loads them, 0 until then.

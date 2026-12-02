@@ -120,6 +120,7 @@ add_library(playgta6_core STATIC
     guest/audio_probes.cpp
     guest/guest_watch.cpp
     guest/guest_probe.cpp
+    guest/section_tracker.cpp
     guest/hw_watch.cpp
     guest/input_script.cpp
     guest/host_input.cpp
@@ -595,6 +596,9 @@ else()
     add_executable(test_guest_probe ../tests/test_guest_probe.cpp)
     target_link_libraries(test_guest_probe PRIVATE playgta6_core)
     add_test(NAME playgta6_guest_probe_tests COMMAND test_guest_probe)
+    add_executable(test_section_tracker ../tests/test_section_tracker.cpp)
+    target_link_libraries(test_section_tracker PRIVATE playgta6_core)
+    add_test(NAME playgta6_section_tracker_tests COMMAND test_section_tracker)
 
     add_executable(test_audio_probes ../tests/test_audio_probes.cpp)
     target_link_libraries(test_audio_probes PRIVATE playgta6_core)

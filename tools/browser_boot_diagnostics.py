@@ -20,6 +20,10 @@ from typing import Any, Mapping, Sequence
 
 MAX_BLOCKED_WAITS = 5
 MAX_BLOCKED_SYNC = 5
+# Every blocked wait / sync wait (with caller) goes into "all" when there are more than the top 5
+# (#2419: the stuck one was among the dropped ones); bounded like the runtime's census.
+MAX_BLOCKED_ALL = 64
+MAX_WATCHED_SECTIONS = 64
 MAX_PENDING_CATEGORIES = 5
 MAX_ACTIVE_THREADS = 16
 MAX_GPU_TABLE_ENTRIES = 5
@@ -451,14 +455,25 @@ def _summarize_blocked_waits(raw: Any) -> tuple[dict[str, Any] | None, set[int]]
         if tid is not None:
             blocked_tids.add(tid)
 
-        entries.append(
-            {
-                "thread_id": tid,
-                "blocked_ms": blocked_ms if blocked_ms is not None else 0.0,
-                "handle": handle,
-                "type": wait_type or "unknown",
-            }
-        )
+        entry: dict[str, Any] = {
+            "thread_id": tid,
+            "blocked_ms": blocked_ms if blocked_ms is not None else 0.0,
+            "handle": handle,
+            "type": wait_type or "unknown",
+        }
+        _add_wait_origin(entry, item)
+        name = _sanitize_inline(first_obj.get("name"), max_len=64)
+        if name:
+            entry["name"] = name
+        if isinstance(raw_objs, list) and len(raw_objs) > 1:
+            more = [
+                f"{_sanitize_inline(o.get('type'), max_len=16) or '?'}@{_sanitize_hex_or_label(o.get('handle')) or '?'}"
+                for o in raw_objs[1:8]
+                if isinstance(o, Mapping)
+            ]
+            if more:
+                entry["more_objects"] = more
+        entries.append(entry)
 
     entries.sort(
         key=lambda e: (
@@ -467,7 +482,10 @@ def _summarize_blocked_waits(raw: Any) -> tuple[dict[str, Any] | None, set[int]]
         )
     )
     total = max(len(entries), explicit_total) if explicit_total is not None else len(entries)
-    return {"total": total, "longest": entries[:MAX_BLOCKED_WAITS]}, blocked_tids
+    out: dict[str, Any] = {"total": total, "longest": entries[:MAX_BLOCKED_WAITS]}
+    if len(entries) > MAX_BLOCKED_WAITS:
+        out["all"] = entries[:MAX_BLOCKED_ALL]
+    return out, blocked_tids
 
 
 def _summarize_blocked_sync(raw: Any) -> dict[str, Any] | None:
@@ -503,14 +521,14 @@ def _summarize_blocked_sync(raw: Any) -> dict[str, Any] | None:
         if tid is None and not kind and key_val is None and blocked_ms is None:
             continue
 
-        entries.append(
-            {
-                "tid": tid,
-                "kind": kind or "unknown",
-                "key": key_val,
-                "blocked_ms": blocked_ms if blocked_ms is not None else 0.0,
-            }
-        )
+        entry = {
+            "tid": tid,
+            "kind": kind or "unknown",
+            "key": key_val,
+            "blocked_ms": blocked_ms if blocked_ms is not None else 0.0,
+        }
+        _add_wait_origin(entry, item)
+        entries.append(entry)
 
     entries.sort(
         key=lambda e: (
@@ -519,7 +537,54 @@ def _summarize_blocked_sync(raw: Any) -> dict[str, Any] | None:
         )
     )
     total = max(len(entries), explicit_total) if explicit_total is not None else len(entries)
-    return {"total": total, "longest": entries[:MAX_BLOCKED_SYNC]}
+    out: dict[str, Any] = {"total": total, "longest": entries[:MAX_BLOCKED_SYNC]}
+    if len(entries) > MAX_BLOCKED_SYNC:
+        out["all"] = entries[:MAX_BLOCKED_ALL]
+    return out
+
+
+def _summarize_watched_sections(raw: Any) -> dict[str, Any] | None:
+    """Watched sections (runtime `watched_sections`, #2419): counts plus every long-open section."""
+    if not isinstance(raw, Mapping):
+        return None
+    out: dict[str, Any] = {}
+    for key in ("open_va", "close_va"):
+        val = _sanitize_hex_or_label(raw.get(key))
+        if val is not None:
+            out[key] = val
+    for key in ("opens", "closes", "unmatched_closes", "open_now", "report_min_ms", "oldest_open_ms"):
+        val = _coerce_non_neg_int(raw.get(key))
+        if val is not None:
+            out[key] = val
+    rows: list[dict[str, Any]] = []
+    raw_open = raw.get("open")
+    for item in raw_open if isinstance(raw_open, list) else []:
+        if not isinstance(item, Mapping):
+            continue
+        row: dict[str, Any] = {"thread": _coerce_non_neg_int(item.get("thread"))}
+        _add_wait_origin(row, item)
+        for key in ("opened_ms", "open_ms", "depth"):
+            val = _coerce_non_neg_int(item.get(key))
+            if val is not None:
+                row[key] = val
+        rows.append(row)
+        if len(rows) >= MAX_WATCHED_SECTIONS:
+            break
+    out["open"] = rows
+    return out if len(out) > 1 else None
+
+
+def _add_wait_origin(entry: dict[str, Any], item: Mapping[str, Any]) -> None:
+    """Copies a waiter's guest caller (address, `sub_X+0x..`) and start (boot ms) when present."""
+    caller = _sanitize_hex_or_label(item.get("caller"))
+    if caller is not None and caller not in ("0x0", "0"):
+        entry["caller"] = caller
+    caller_fn = _sanitize_inline(item.get("caller_fn"), max_len=64)
+    if caller_fn:
+        entry["caller_fn"] = caller_fn
+    since_ms = _coerce_non_neg_int(item.get("since_ms"))
+    if since_ms is not None:
+        entry["since_ms"] = since_ms
 
 
 def _summarize_last_import(raw: Any) -> dict[str, Any] | None:
@@ -1490,6 +1555,10 @@ def summarize_runtime_diagnostics(payload: Any) -> dict[str, Any] | None:
         if blocked_sync is not None:
             summary["blocked_sync"] = blocked_sync
 
+        watched_sections = _summarize_watched_sections(raw.get("watched_sections"))
+        if watched_sections is not None:
+            summary["watched_sections"] = watched_sections
+
         raw_live = raw.get("live_threads")
         if raw_live is None and isinstance(raw.get("threads"), list):
             raw_live = raw.get("threads")
@@ -1626,6 +1695,9 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list
                 wtype = _sanitize_inline(entry.get("type"), max_len=64) or "unknown"
                 handle = _sanitize_inline(entry.get("handle"), max_len=64)
                 target = f"{wtype}@{handle}" if handle else wtype
+                caller_fn = _sanitize_inline(entry.get("caller_fn"), max_len=64)
+                if caller_fn:
+                    target += f" from {caller_fn}"
                 items_str.append(f"{tid_str} {ms_str} {target}")
             if items_str:
                 body.append(f"  blocked_waits: total={total}, longest=[{', '.join(items_str)}]")
@@ -1650,6 +1722,9 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list
                 kind = _sanitize_inline(entry.get("kind"), max_len=64) or "unknown"
                 key = _sanitize_inline(entry.get("key"), max_len=64)
                 target = f"{kind}@{key}" if key else kind
+                caller_fn = _sanitize_inline(entry.get("caller_fn"), max_len=64)
+                if caller_fn:
+                    target += f" from {caller_fn}"
                 items_str.append(f"{tid_str} {ms_str} {target}")
             if items_str:
                 body.append(f"  blocked_sync: total={total}, longest=[{', '.join(items_str)}]")
@@ -1657,6 +1732,22 @@ def format_runtime_diagnostics_digest(summary: Mapping[str, Any] | None) -> list
                 body.append(f"  blocked_sync: total={total}")
         else:
             body.append(f"  blocked_sync: total={total}")
+
+    ws = summary.get("watched_sections")
+    if isinstance(ws, Mapping) and ws:
+        rows = [r for r in (ws.get("open") or []) if isinstance(r, Mapping)]
+        head = (
+            f"  watched_sections: opens={ws.get('opens', 0)} closes={ws.get('closes', 0)} "
+            f"open_now={ws.get('open_now', 0)} oldest_open_ms={ws.get('oldest_open_ms', 0)}"
+        )
+        if rows:
+            items = [
+                f"tid={r.get('thread')} {r.get('open_ms', 0)}ms from "
+                f"{_sanitize_inline(r.get('caller_fn'), max_len=64) or r.get('caller') or '?'}"
+                for r in rows[:MAX_BLOCKED_WAITS]
+            ]
+            head += f", long_open=[{', '.join(items)}]"
+        body.append(head)
 
     lt = summary.get("live_threads")
     if isinstance(lt, Mapping) and lt:

@@ -72,10 +72,24 @@ bool event_trace_any();
 // Extra trace line for a traced handle (e.g. a fence wait registered on it).
 void event_trace_note(const char* op, Handle handle, const char* detail);
 
+// Blocked-wait diagnostics (#2419): the boot installs a guest symbolizer ("sub_X+0x..", "" when the
+// address is not in lifted code) and its clock (boot ms), so blocked_waits_json / blocked_sync_json
+// name each waiter's guest caller and when the wait started. Unset: callers stay hex, no start time.
+void set_wait_diag_hooks(std::string (*symbolize)(uint64_t va), uint64_t (*now_ms)());
+// Guest return address of the calling thread's latest import call (the event-trace caller hook), 0
+// on host threads or without the hook.
+uint64_t guest_wait_caller();
+// Boot ms from the installed clock; ~0 without one.
+uint64_t guest_wait_clock_ms();
+// The installed symbolizer's text for `va`; "" for 0 or without one.
+std::string guest_wait_symbol(uint64_t va);
+
 // Threads parked in a WaitFor* call for at least `min_blocked_ms`, as a JSON array: per object its
 // type and state (event signaled / semaphore count / mutex owner / thread exited), whether it is
 // signaled for the waiter while the waiter is still parked (a lost wakeup in this runtime), the
-// signals since the waiter parked, and the last signaler (thread, guest caller, how long ago).
+// signals since the waiter parked, and the last signaler (thread, guest caller, how long ago); per
+// waiter its guest caller (return address of the wait import, symbolized) and start (boot ms), per
+// object its name when it has one.
 std::string blocked_waits_json(uint32_t min_blocked_ms);
 
 // PG6_WAIT_PROFILE=1: per guest call site of Sleep / WaitFor*, call count and time spent, how far

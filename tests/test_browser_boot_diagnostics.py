@@ -396,6 +396,58 @@ class TestFullRuntimeDiagnosticsSummarization(unittest.TestCase):
         )
 
 
+class TestBlockedWaitOriginAndWatchedSections(unittest.TestCase):
+    """#2419: every blocked wait (not only the top 5) with its guest caller, plus watched sections."""
+
+    def test_all_waits_callers_and_watched_sections(self):
+        waits = [
+            {
+                "thread_id": 400 + i,
+                "blocked_ms": 1000.0 * (i + 1),
+                "caller": f"0x1400{i:05x}",
+                "caller_fn": f"sub_1400{i:05X}+0x10",
+                "since_ms": 100 + i,
+                "objects": [{"handle": f"0x{i + 1:x}", "type": "event", "name": "evt"}],
+            }
+            for i in range(7)
+        ]
+        diag = {
+            "blocked_waits": waits,
+            "blocked_sync": [{"tid": 9, "kind": "cv_cs", "key": "0x10", "blocked_ms": 5.0, "caller": "0x0"}],
+            "watched_sections": {
+                "open_va": "0x140b5b6b0",
+                "close_va": "0x140b5b6f0",
+                "opens": 12,
+                "closes": 10,
+                "unmatched_closes": 0,
+                "open_now": 2,
+                "report_min_ms": 30000,
+                "oldest_open_ms": 291000,
+                "open": [
+                    {"thread": 72, "caller": "0x140cc4510", "caller_fn": "sub_140CC44B0+0x60",
+                     "opened_ms": 109000, "open_ms": 291000, "depth": 1},
+                ],
+            },
+        }
+        summary = bbd.summarize_runtime_diagnostics({"runtimeDiagnostics": diag})
+        bw = summary["blocked_waits"]
+        self.assertEqual(len(bw["longest"]), 5)
+        self.assertEqual(len(bw["all"]), 7)
+        self.assertEqual(
+            bw["all"][-1],
+            {"thread_id": 400, "blocked_ms": 1000.0, "handle": "0x1", "type": "event", "caller": "0x140000000",
+             "caller_fn": "sub_140000000+0x10", "since_ms": 100, "name": "evt"},
+        )
+        self.assertNotIn("all", summary["blocked_sync"])
+        self.assertNotIn("caller", summary["blocked_sync"]["longest"][0])  # 0x0: no guest caller
+        ws = summary["watched_sections"]
+        self.assertEqual((ws["opens"], ws["closes"], ws["open_now"]), (12, 10, 2))
+        self.assertEqual(ws["open"][0]["caller_fn"], "sub_140CC44B0+0x60")
+        digest = "\n".join(bbd.format_runtime_diagnostics_digest(summary))
+        self.assertIn("tid=406 7000.0ms event@0x7 from sub_140000006+0x10", digest)
+        self.assertIn("long_open=[tid=72 291000ms from sub_140CC44B0+0x60]", digest)
+
+
 class TestStrictSanitization(unittest.TestCase):
     def test_host_paths_unc_posix_and_username_redacted_in_summary_and_digest(self):
         fake_user = "secretdeveloper42"

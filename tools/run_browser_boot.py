@@ -463,6 +463,9 @@ BOOT_OPTIONS_UINT_KEYS: frozenset[str] = frozenset(
         "texture_size_cap",
         "bind_group_slot_budget",
         "present_max_interval",
+        "section_open_va",
+        "section_close_va",
+        "section_report_ms",
     }
 )
 BOOT_OPTIONS_BOOL_KEYS: frozenset[str] = frozenset(
@@ -1423,6 +1426,7 @@ def make_build_plan(
     low_ram: bool = False,
     pthread_pool_size: int | None = None,
     link_jobs: int | None = None,
+    probe_functions: Path | None = None,
 ) -> tuple[Plan, Path]:
     """Compute the staleness build plan for browser Wasm64 artifacts.
 
@@ -1431,6 +1435,8 @@ def make_build_plan(
     never match): a hit hard-links the cached lift in instead of building the recompiler and
     running the lift; a miss lifts and stores the result. With `shard_cache`, a lift reuses every
     unchanged shard from it (`build-program --lift-cache`) and trims it to `shard_cache_bytes`.
+    With `probe_functions`, every listed function gets the lifter's entry / exit hook
+    (`build-program --probe-functions`; the list's content is part of the lift cache key).
 
     Returns `(plan, runtime_lib_path)`.
     """
@@ -1470,11 +1476,18 @@ def make_build_plan(
 
         exe_time = mtime(exe) if exe else 0.0
         shim_time = max([mtime(p) or 0.0 for p in lift_cache.shim_inputs(repo)] + [0.0])
+        probe_time = (mtime(probe_functions) or 0.0) if probe_functions is not None else 0.0
         prog_reason = stale(
             manifest,
             [("the recompiler", mtime(recomp) or 0.0), ("the exe", exe_time or 0.0),
-             ("the runtime shim headers or export tables", shim_time)],
+             ("the runtime shim headers or export tables", shim_time),
+             ("the probe function list", probe_time)],
         )
+        lift_options = list(BROWSER_LIFT_OPTIONS)
+        key_options = list(lift_options)
+        if probe_functions is not None:
+            key_options += ["probe-functions", lift_cache.file_digest(probe_functions)]
+            lift_options += ["--probe-functions", str(probe_functions)]
         if prog_reason is None and plan.has("recomp"):
             prog_reason = "the recompiler is rebuilt"
         if prog_reason and exe is None:
@@ -1485,7 +1498,7 @@ def make_build_plan(
         key = None
         if (prog_reason and lift_cache_dir is not None and exe is not None and exe.is_file()
                 and looks_like_program_dir(boot_dir)):
-            key = lift_cache.lift_inputs_key(repo, exe, game_dir, BROWSER_LIFT_OPTIONS)
+            key = lift_cache.lift_inputs_key(repo, exe, game_dir, key_options)
             if not force:
                 if lift_cache.read_stamp(boot_dir) == key and manifest.is_file():
                     prog_reason = None  # the program there is this exact lift (only mtimes moved)
@@ -1506,7 +1519,7 @@ def make_build_plan(
                 str(exe),
                 "--out",
                 str(boot_dir),
-                *BROWSER_LIFT_OPTIONS,
+                *lift_options,
                 *lift_cache.shard_cache_args(shard_cache),
                 "--jobs",
                 str(jobs),
@@ -8639,6 +8652,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument("--trust-build", action="store_true", help="skip build staleness checks and use existing artifacts")
+    p.add_argument("--probe-functions", type=Path, metavar="FILE",
+                   help="lift with an entry / exit hook in each function whose hex VA is listed in FILE (one per "
+                        "line; keep the file outside git); e.g. the watched-section open / close functions of the "
+                        "section_open_va / section_close_va boot options")
     p.add_argument("--rebuild", action="store_true", help="force rebuilding all real-game stages")
     p.add_argument("--no-build", action="store_true", help="fail instead of building any stale stage")
     p.add_argument("--dry-run", action="store_true", help="print sanitized build/launch plan as JSON and exit")
@@ -9084,6 +9101,7 @@ def _run(
             low_ram=low_ram_enabled,
             pthread_pool_size=effective_pthread_pool_size,
             link_jobs=effective_link_jobs,
+            probe_functions=getattr(args, "probe_functions", None),
         )
 
     prefer_in_place_shaders = _should_prefer_in_place_shader_serving(shader_pack, stream_threshold_mb)

@@ -2153,6 +2153,48 @@ void test_blocked_wait_census() {
     CHECK(CloseHandle(event));
 }
 
+// With the boot's diagnostic hooks installed, a blocked wait names its guest caller (address and
+// symbol), its start in boot ms and the object's name (#2419).
+uint64_t census_fake_caller() {
+    return 0x140001234;
+}
+std::string census_fake_symbol(uint64_t va) {
+    return va == 0x140001234 ? "sub_140001200+0x34" : "";
+}
+uint64_t census_fake_clock() {
+    return 4242;
+}
+
+void test_blocked_wait_census_caller_and_name() {
+    set_event_trace_caller(&census_fake_caller);
+    set_wait_diag_hooks(&census_fake_symbol, &census_fake_clock);
+    const Handle event = CreateEventA(nullptr, false, false, "census\"evt");
+    CHECK(valid(event));
+    std::atomic<uint32_t> waiter_tid{0};
+    std::thread waiter([&] {
+        waiter_tid.store(GetCurrentThreadId());
+        (void)WaitForSingleObject(event, kLongWait);
+    });
+    while (waiter_tid.load() == 0) {
+        std::this_thread::yield();
+    }
+    const std::string tid_key = "\"thread_id\": " + std::to_string(waiter_tid.load()) + ",";
+    std::string parked;
+    for (int i = 0; i < 500 && parked.find(tid_key) == std::string::npos; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        parked = blocked_waits_json(0);
+    }
+    CHECK(parked.find(tid_key) != std::string::npos);
+    CHECK(parked.find("\"caller\": \"0x140001234\", \"caller_fn\": \"sub_140001200+0x34\", \"since_ms\": 4242") !=
+          std::string::npos);
+    CHECK(parked.find("\"name\": \"census\\\"evt\"}") != std::string::npos);
+    CHECK(SetEvent(event));
+    waiter.join();
+    CHECK(CloseHandle(event));
+    set_wait_diag_hooks(nullptr, nullptr);
+    set_event_trace_caller(nullptr);
+}
+
 const ThreadInventoryEntry* inventory_entry(const std::vector<ThreadInventoryEntry>& all, uint32_t thread_id) {
     for (const ThreadInventoryEntry& e : all) {
         if (e.thread_id == thread_id) {
@@ -2522,6 +2564,7 @@ int main() {
     test_thread_pool();
     test_handle_errors();
     test_blocked_wait_census();
+    test_blocked_wait_census_caller_and_name();
     test_thread_inventory();
     test_job_counter_wait_pattern_stress();
     shutdown_thread_pool();

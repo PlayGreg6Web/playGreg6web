@@ -29,6 +29,7 @@
 #include "guest/budget_series.h"
 #include "guest/fault_gate.h"
 #include "guest/guest_probe.h"
+#include "guest/section_tracker.h"
 #include "guest/hash_registry_scan.h"
 #include "guest/streaming_drain_probe.h"
 #include "os/audio_stream_log.h"
@@ -691,6 +692,7 @@ struct BootState {
     // B2: call counters for the exports of the lifted Bink2Scarlett.dll and how its exports bound.
     ExportCounters bink;
     ProbeSet guest_probes;     // --probe / --probe-file (guest/guest_probe.h)
+    SectionTracker sections;   // section_open_va / section_close_va (guest/section_tracker.h)
     AudioProbes audio_probes;  // A4: title audio-stack call counters (main executable addresses)
     std::atomic<uint64_t> music_controller{0};  // rcx at the first music_controller_init entry (guest VA)
     GuestWatch watch;          // --watch-guest-va (guest/guest_watch.h)
@@ -1758,6 +1760,24 @@ void setup_guest_probes(BootState& b, const BootConfig& config) {
     }
 }
 
+// Watched sections: the open / close link VAs rebased onto the main executable like `--probe`.
+void setup_sections(BootState& b, const BootConfig& config) {
+    constexpr uint64_t kLinkBase = 0x140000000ull;
+    uint64_t open_va = config.section_open_va;
+    uint64_t close_va = config.section_close_va;
+    if (open_va == 0 || close_va == 0) {
+        b.sections.clear();
+        return;
+    }
+    if (!b.modules.empty() && b.modules[0].loaded && b.modules[0].image.base != 0) {
+        open_va = open_va >= kLinkBase ? b.modules[0].image.base + (open_va - kLinkBase) : open_va;
+        close_va = close_va >= kLinkBase ? b.modules[0].image.base + (close_va - kLinkBase) : close_va;
+    }
+    b.sections.configure(open_va, close_va, config.section_report_ms);
+    logf("[section] watching open sub_%" PRIX64 " / close sub_%" PRIX64 ", report sections open >= %" PRIu64 " ms",
+         open_va, close_va, config.section_report_ms);
+}
+
 // One `--probe` hit: counted always, logged (as a JSONL line) under the rate limits. `entry` is the
 // `__playgta6_probe_hit` entry counter, otherwise the dispatch observer. Reads go through the
 // arena's checked copy with the diagnostic-read scope (never blocks on the arena lock).
@@ -2366,9 +2386,17 @@ uint64_t boot_current_guest_caller() {
     return t_dispatch_count != 0 ? t_dispatch_ring[(t_dispatch_count - 1) % kDispatchRing].return_address : 0;
 }
 
+std::string function_text(uint64_t va);
+
+// "sub_X+0x.." of a guest code address, "" outside lifted code (blocked-wait / section diagnostics).
+std::string guest_symbol_text(uint64_t va) {
+    return nearest_entry(va) != 0 ? function_text(va) : std::string();
+}
+
 void install_hooks() {
     BootState& b = boot();
     os::win32::set_event_trace_caller(&boot_current_guest_caller);
+    os::win32::set_wait_diag_hooks(&guest_symbol_text, &elapsed_ms);
     b.previous_fault_handler = set_fault_handler(&boot_fault_handler);
     b.lean_observer.store(observer_is_lean(b), std::memory_order_relaxed);
     b.previous_observer = set_dispatch_observer(&boot_dispatch_observer);
@@ -2391,6 +2419,7 @@ void remove_hooks() {
     os::win32::set_process_exit_handler(nullptr, nullptr);
     os::win32::set_relaunch_prepare_hook(nullptr, nullptr);
     os::win32::set_event_trace_caller(nullptr);
+    os::win32::set_wait_diag_hooks(nullptr, nullptr);
     b.hooks_installed = false;
 }
 
@@ -3646,6 +3675,9 @@ std::string build_report() {
     o += "  \"guest_timed_wait\": " + os::host_sleep::guest_timed_wait_stats_json() + ",\n";
     // Threads parked in a WaitFor* call for over a second, with the state of what they wait on.
     o += "  \"blocked_waits\": " + os::win32::blocked_waits_json(1000) + ",\n";
+    if (const std::string sections = b.sections.report_json(elapsed_ms(), &guest_symbol_text); !sections.empty()) {
+        o += "  \"watched_sections\": " + sections + ",\n";
+    }
     // R40: per-present samples without a GPU capture (the last gpu::PresentSampleRing::kDefaultCapacity).
     {
         std::lock_guard<std::mutex> lock(b.mutex);
@@ -4320,6 +4352,10 @@ std::string guest_thread_last_import(uint32_t thread_id) {
     return label;
 }
 
+std::string watched_sections_json() {
+    return boot().sections.report_json(elapsed_ms(), &guest_symbol_text);
+}
+
 std::string live_threads_diagnostics_json(std::vector<uint32_t>* drain_threads_out) {
     if (drain_threads_out != nullptr) {
         drain_threads_out->clear();
@@ -4872,6 +4908,15 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (json_uint32(json, "present_max_interval", u32)) {
         config.present_max_interval = u32;
     }
+    if (json_uint(json, "section_open_va", n)) {
+        config.section_open_va = n;
+    }
+    if (json_uint(json, "section_close_va", n)) {
+        config.section_close_va = n;
+    }
+    if (json_uint(json, "section_report_ms", n)) {
+        config.section_report_ms = n;
+    }
     const std::string_view verify = json_value(json, "verify_window_marks");
     if (verify == "true" || verify == "false") {
         config.verify_window_marks = verify == "true";
@@ -5157,6 +5202,7 @@ void reset_boot() {
     b.bink_exports_shim = 0;
     b.audio_probes.clear();
     b.guest_probes.clear();
+    b.sections.clear();
     b.music_controller = 0;
     os::audio_stream_log::log().reset();
     os::audio_stream_log::log().set_sources(&boot_elapsed_ms, &boot_present_count);
@@ -5620,6 +5666,7 @@ BootResult run_boot(const BootConfig& config) {
     setup_bink_counters(b);
     setup_audio_probes(b);
     setup_guest_probes(b, config);
+    setup_sections(b, config);
     // R11 unwinder: every image's .pdata (RtlLookupFunctionEntry, exception dispatch, backtraces),
     // unless after_load (R12's register_program_modules) registered it already.
     for (ModuleState& m : b.modules) {
@@ -5732,6 +5779,15 @@ BootResult run_boot(const BootConfig& config) {
 extern "C" void __playgta6_probe_hit(playgta6::GuestState* state, uint64_t va) {
     using namespace playgta6::guest;
     BootState& b = boot();
+    if (b.sections.watches(va)) {
+        // The caller is the return address at [rsp] (the open / close function's call site).
+        uint64_t caller = 0;
+        if (b.arena != nullptr) {
+            (void)read_u64(*b.arena, state->gpr[playgta6::GuestReg::Rsp], caller);
+        }
+        b.sections.on_entry(va, t_active != nullptr ? t_active->thread_id : 0u, caller, elapsed_ms(),
+                            &guest_symbol_text, [](const std::string& line) { playgta6::os::log(line); });
+    }
     if (b.watch.active() && b.log_progress && b.watch.take_entry(va) && b.watch.take_line()) {
         // Entry order across threads, with what the watched ranges hold at that moment.
         char head[160];

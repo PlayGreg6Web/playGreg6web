@@ -79,6 +79,26 @@ uint64_t current_guest_caller() {
     return caller_fn != nullptr ? caller_fn() : 0;
 }
 
+std::atomic<std::string (*)(uint64_t)> g_wait_symbolizer{nullptr};
+std::atomic<uint64_t (*)()> g_wait_clock{nullptr};
+
+// JSON string literal of a diagnostic label (object name, symbol): printable ASCII kept, quotes and
+// backslashes escaped, anything else becomes '?', at most 96 characters.
+std::string json_string(std::string_view text) {
+    std::string out = "\"";
+    for (size_t i = 0; i < text.size() && i < 96; ++i) {
+        const char c = text[i];
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += c;
+        } else {
+            out += (c >= 0x20 && c < 0x7f) ? c : '?';
+        }
+    }
+    out += '"';
+    return out;
+}
+
 // Locking model: every dispatcher object has its own lock guarding its state and waiter list.
 // A wait-all locks all of its objects in address order; nothing else ever holds two object locks.
 // A WaitBlock's mutex is innermost: it is taken under an object lock (to wake the waiter) and is
@@ -422,6 +442,25 @@ void set_event_trace_caller(uint64_t (*caller)()) {
     g_event_trace_caller.store(caller, std::memory_order_relaxed);
 }
 
+void set_wait_diag_hooks(std::string (*symbolize)(uint64_t va), uint64_t (*now_ms)()) {
+    g_wait_symbolizer.store(symbolize, std::memory_order_relaxed);
+    g_wait_clock.store(now_ms, std::memory_order_relaxed);
+}
+
+uint64_t guest_wait_caller() {
+    return current_guest_caller();
+}
+
+uint64_t guest_wait_clock_ms() {
+    const auto clock = g_wait_clock.load(std::memory_order_relaxed);
+    return clock != nullptr ? clock() : ~uint64_t{0};
+}
+
+std::string guest_wait_symbol(uint64_t va) {
+    const auto symbolize = g_wait_symbolizer.load(std::memory_order_relaxed);
+    return va != 0 && symbolize != nullptr ? symbolize(va) : std::string{};
+}
+
 bool event_trace_enabled(Handle handle) {
     return event_traced(handle);
 }
@@ -678,6 +717,7 @@ public:
     void note_signal(bool had_waiters);
 
     const Type type;
+    std::string name;  // CreateEvent/Semaphore/Mutex name ("" unnamed); set before the object is shared
     std::mutex lock;
     std::vector<WaiterLink> waiters;  // FIFO
     std::atomic<bool> has_waiters{false};
@@ -864,6 +904,7 @@ Handle create_dispatcher_handle(std::string_view name, ObjectType type, Factory 
     }
 
     std::shared_ptr<DispatcherObject> object = make_object();
+    object->name = key;
     names.objects.emplace(key, object);
     const Handle handle = insert_dispatcher_object(std::move(object));
     SetLastError(ERROR_SUCCESS);
@@ -937,6 +978,8 @@ struct BlockedWait {
     bool wait_all = false;
     uint32_t timeout_ms = 0;
     int64_t since_ns = 0;
+    uint64_t caller = 0;    // guest return address of the wait import (0: host thread / no hook)
+    uint64_t since_ms = 0;  // boot ms at park (~0: no clock)
     std::array<Handle, kCensusObjects> handles{};
     std::array<std::shared_ptr<DispatcherObject>, kCensusObjects> objects{};
     std::array<uint32_t, kCensusObjects> seq_at_park{};
@@ -1020,6 +1063,8 @@ public:
         w.wait_all = wait_all;
         w.timeout_ms = timeout_ms;
         w.since_ns = steady_ns();
+        w.caller = current_guest_caller();
+        w.since_ms = guest_wait_clock_ms();
         for (uint32_t i = 0; i < count && i < kCensusObjects; ++i) {
             w.handles[i] = handles[i];
             w.objects[i] = objects[i];
@@ -2107,10 +2152,15 @@ std::string blocked_waits_json(uint32_t min_blocked_ms) {
         }
         std::snprintf(buf, sizeof(buf),
                       "%s\n    {\"thread_id\": %u, \"blocked_ms\": %.1f, \"timeout_ms\": %d, \"wait_all\": %s, "
-                      "\"handle_count\": %u, \"objects\": [",
+                      "\"handle_count\": %u, \"caller\": \"0x%" PRIx64 "\", ",
                       first ? "" : ",", e.thread_id, blocked_ms, static_cast<int32_t>(w.timeout_ms),
-                      w.wait_all ? "true" : "false", w.count);
+                      w.wait_all ? "true" : "false", w.count, w.caller);
         o += buf;
+        o += "\"caller_fn\": " + json_string(guest_wait_symbol(w.caller)) + ", ";
+        if (w.since_ms != ~uint64_t{0}) {
+            o += "\"since_ms\": " + std::to_string(w.since_ms) + ", ";
+        }
+        o += "\"objects\": [";
         first = false;
         for (uint32_t i = 0; i < w.count && i < kCensusObjects; ++i) {
             DispatcherObject& object = *w.objects[i];
@@ -2144,6 +2194,10 @@ std::string blocked_waits_json(uint32_t min_blocked_ms) {
                           last_ago_ms, object.last_signal_tid.load(std::memory_order_relaxed),
                           object.last_signal_caller.load(std::memory_order_relaxed));
             o += buf;
+            if (!object.name.empty()) {
+                o.pop_back();  // the closing brace
+                o += ", \"name\": " + json_string(object.name) + "}";
+            }
         }
         o += "]}";
     }

@@ -23,6 +23,10 @@
 
 namespace playgta6::os::win32 {
 
+// win32_sync.cpp (set_wait_diag_hooks): the waiter's guest caller and its symbol.
+uint64_t guest_wait_caller();
+std::string guest_wait_symbol(uint64_t va);
+
 namespace detail {
 
 inline constexpr size_t kBlockedSyncMaxSlots = 64;
@@ -46,6 +50,7 @@ struct alignas(64) BlockedSyncSlot {
     std::atomic<const char*> kind{nullptr};
     std::atomic<uint64_t> key{0};
     std::atomic<int64_t> since_ns{0};
+    std::atomic<uint64_t> caller{0};  // guest return address of the blocking import (0: none)
 };
 #if defined(_MSC_VER)
 #pragma warning(pop)
@@ -74,6 +79,7 @@ public:
         if (kind == nullptr) {
             return;
         }
+        const uint64_t caller = guest_wait_caller();
         auto& slots = detail::blocked_sync_table().slots;
         const size_t start = static_cast<size_t>((tid >> 2) & (detail::kBlockedSyncMaxSlots - 1));
         for (size_t i = 0; i < detail::kBlockedSyncMaxSlots; ++i) {
@@ -89,6 +95,7 @@ public:
                 slot.kind.store(kind, std::memory_order_relaxed);
                 slot.key.store(key, std::memory_order_relaxed);
                 slot.since_ns.store(detail::blocked_sync_steady_ns(), std::memory_order_relaxed);
+                slot.caller.store(caller, std::memory_order_relaxed);
                 slot.active.store(1, std::memory_order_relaxed);
                 slot.seq.store(s + 2, std::memory_order_release);
                 slot_index_ = idx;
@@ -119,13 +126,14 @@ private:
 };
 
 // Sanitized JSON array of active non-WaitFor* sync waits blocked for at least `min_blocked_ms`:
-// [{"tid":12,"kind":"cs","key":"0x...","blocked_ms":15.2}, ...]
+// [{"tid":12,"kind":"cs","key":"0x...","blocked_ms":15.2,"caller":"0x...","caller_fn":"sub_..+0x.."}, ...]
 inline std::string blocked_sync_json(uint32_t min_blocked_ms = 0) {
     struct SnapshotEntry {
         uint32_t tid = 0;
         const char* kind = nullptr;
         uint64_t key = 0;
         int64_t since_ns = 0;
+        uint64_t caller = 0;
     };
 
     std::array<SnapshotEntry, detail::kBlockedSyncMaxSlots> entries{};
@@ -149,6 +157,7 @@ inline std::string blocked_sync_json(uint32_t min_blocked_ms = 0) {
             e.kind = slot.kind.load(std::memory_order_relaxed);
             e.key = slot.key.load(std::memory_order_relaxed);
             e.since_ns = slot.since_ns.load(std::memory_order_relaxed);
+            e.caller = slot.caller.load(std::memory_order_relaxed);
             std::atomic_thread_fence(std::memory_order_acquire);
             const uint64_t s2 = slot.seq.load(std::memory_order_relaxed);
             if (s1 == s2 && e.kind != nullptr) {
@@ -180,9 +189,15 @@ inline std::string blocked_sync_json(uint32_t min_blocked_ms = 0) {
         }
         std::snprintf(buf, sizeof(buf),
                       "%s{\"tid\":%u,\"kind\":\"%s\",\"key\":\"0x%" PRIx64
-                      "\",\"blocked_ms\":%.1f}",
-                      first ? "" : ",", e.tid, e.kind, e.key, blocked_ms);
+                      "\",\"blocked_ms\":%.1f,\"caller\":\"0x%" PRIx64 "\"",
+                      first ? "" : ",", e.tid, e.kind, e.key, blocked_ms, e.caller);
         out += buf;
+        // Symbols are "sub_<hex>+0x<hex>" (no characters that need escaping).
+        const std::string fn = guest_wait_symbol(e.caller);
+        if (!fn.empty()) {
+            out += ",\"caller_fn\":\"" + fn + "\"";
+        }
+        out += "}";
         first = false;
     }
     out += "]";

@@ -395,6 +395,21 @@ class DryRunAndStalenessTests(unittest.TestCase):
             )
             self.assertEqual([s["stage"] for s in plan.steps], ["guest_wasm"])
 
+    def test_probe_functions_relifts_with_the_list(self):
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            probes = Path(d) / "probes.txt"
+            touch(probes, fx.base + 900, "0x140B5B6B0\n0x140B5B6F0\n")
+            plan, _ = rbb.make_build_plan(
+                repo=fx.repo, build_dir=fx.build, boot_dir=fx.boot_dir, out_dir=fx.out_dir,
+                exe=fx.exe, game_dir=fx.game_dir, runtime_lib_override=None, jobs=2, force=False, smoke=False,
+                probe_functions=probes,
+            )
+            program = next(s for s in plan.steps if s["stage"] == "program")
+            self.assertIn("probe function list", program["reason"])
+            cmd = program["cmd"]
+            self.assertEqual(cmd[cmd.index("--probe-functions") + 1], str(probes))
+
     def test_trust_build_and_no_build_and_build_failure(self):
         with tempfile.TemporaryDirectory() as d:
             fx = RepoFixture(Path(d))

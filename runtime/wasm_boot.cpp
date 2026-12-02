@@ -1974,6 +1974,14 @@ extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(vo
                 bounded_threads, drain_json, gw_enabled, gw_pins, gpu_snap,
                 /*gpu_max_table_entries=*/4u);
         }
+        // Watched sections (BootConfig::section_open_va, #2419): only when configured; at most 64 rows.
+        if (const std::string sections_raw = playgta6::guest::watched_sections_json();
+            !sections_raw.empty() && !json.empty() && json.back() == '}') {
+            json.pop_back();
+            json.append(",\"watched_sections\":");
+            json.append(sanitize_json_container(sections_raw, '{', '}', "{}"));
+            json.push_back('}');
+        }
         if (json.capacity() > kMaxRuntimeDiagnosticsJsonBytes * 2u) {
             std::string(json).swap(json);
         }
