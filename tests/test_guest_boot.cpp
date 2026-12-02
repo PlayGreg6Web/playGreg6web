@@ -2888,7 +2888,8 @@ void test_lockfree_callable_fast_table_and_boot_options_edge_cases() {
         R"("fence_publish_lag_frames": 2, "fence_publish_cap_ms": 50, "present_max_interval": 1, )"
         R"("present_interval": "honor", "dump_pipelines_dir": "/tmp/pg6\\dump\u0031", )"
         R"("defer_gpu_objects": false, "xmem_shared_pages": false, "present_frame_waits": false, )"
-        R"("audio_endpoint": false, "verify_window_marks": true, "present_pacing": false})";
+        R"("audio_endpoint": false, "verify_window_marks": true, "present_pacing": false, )"
+        R"("indirect_call_cache": false})";
     CHECK(apply_boot_options_json(opts, cfg));
     CHECK(cfg.max_wall_ms == 12345);
     CHECK(cfg.max_dispatches == 67890);
@@ -2904,6 +2905,7 @@ void test_lockfree_callable_fast_table_and_boot_options_edge_cases() {
     CHECK(cfg.audio_endpoint == false);
     CHECK(cfg.verify_window_marks == true);
     CHECK(cfg.present_pacing == false);
+    CHECK(cfg.indirect_call_cache == false);
     CHECK(!apply_boot_options_json("[1,2,3]", cfg));
 }
 

@@ -461,6 +461,10 @@ struct BootConfig {
     // stack, the last 64 dispatched function entries of the faulting thread, elapsed time and the
     // newest present's draws. Off: the entry ring keeps one slot and no record is written.
     bool fault_record = true;
+    // Inline cache of lifted indirect call sites (guest_runtime.h set_indirect_call_ic_enabled);
+    // off: every site goes through __playgta6_indirect_call (A/B runs). Boot option
+    // "indirect_call_cache".
+    bool indirect_call_cache = true;
     // `--watch-guest-va`: guest ranges whose runtime-side commit / decommit / release / MEM_RESET /
     // checked writes are logged, with a snapshot of their contents at each `--probe-functions`
     // entry and at the fault (guest/guest_watch.h). Empty: off.
@@ -563,7 +567,8 @@ BootResult run_boot(const BootConfig& config);
 //    "fence_publish_lag": false, "fence_publish_lag_frames": 1, "fence_publish_cap_ms": 33,
 //    "defer_gpu_objects": true, "xmem_shared_pages": true, "present_frame_waits": true,
 //    "audio_endpoint": true, "dump_pipelines_dir": "/pg6_dump", "section_open_va": 0,
-//    "section_close_va": 0, "section_report_ms": 30000, "wait_profile_ms": 0}
+//    "section_close_va": 0, "section_report_ms": 30000, "wait_profile_ms": 0,
+//    "indirect_call_cache": true}
 // Every key is optional, unknown keys are ignored; "report_to_log" sets report_sink to
 // log_report_json. False (config unchanged) if `json` is not a JSON object.
 bool apply_boot_options_json(std::string_view json, BootConfig& config);
