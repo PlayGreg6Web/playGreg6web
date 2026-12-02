@@ -32,6 +32,20 @@
     );
   }
 
+  function isNonProxyableFormat(fmt) {
+    if (typeof fmt !== 'string' || fmt.length === 0 || fmt === 'undefined') {
+      return true;
+    }
+    return (
+      fmt.startsWith('depth') ||
+      fmt === 'stencil8' ||
+      fmt.startsWith('bc') ||
+      fmt.startsWith('etc2') ||
+      fmt.startsWith('eac') ||
+      fmt.startsWith('astc')
+    );
+  }
+
   function isSlotProxyable(slot) {
     if (!slot || slot.swapchain || slot.textureId === SWAPCHAIN_TEXTURE_ID) {
       return false;
@@ -50,7 +64,7 @@
       return false;
     }
     const baseFormat = slot.textureFormat || slot.format || null;
-    if (typeof baseFormat !== 'string' || baseFormat.length === 0 || baseFormat === 'undefined') {
+    if (isNonProxyableFormat(baseFormat)) {
       return false;
     }
     const usage = typeof slot.usage === 'number' && Number.isFinite(slot.usage) ? slot.usage : null;
@@ -67,11 +81,19 @@
 
   /**
    * Pure planner matching `plan_attachment_proxies` in `stream_model.h`:
-   * Returns `null` when sizes already agree, no known-size depth attachment is present, or any
-   * mismatched color slot cannot be proxied (so normal `sanitizeRenderPassAttachments` applies).
+   * Returns `null` when sizes already agree, no known-size depth attachment is present, depth is
+   * multisampled, or any mismatched color slot cannot be proxied (so normal
+   * `sanitizeRenderPassAttachments` applies).
    */
-  function planAttachmentProxies(colorSlots, depthStencilSize) {
+  function planAttachmentProxies(colorSlots, depthStencilSize, depthSampleCount = null) {
     if (!Array.isArray(colorSlots) || colorSlots.length === 0 || !isKnownSize(depthStencilSize)) {
+      return null;
+    }
+    if (
+      depthSampleCount !== null &&
+      depthSampleCount !== undefined &&
+      depthSampleCount !== 1
+    ) {
       return null;
     }
     const passW = Math.floor(depthStencilSize.width);
@@ -96,6 +118,26 @@
       const copyH = ch < passH ? ch : passH;
       if (copyW < areaW) areaW = copyW;
       if (copyH < areaH) areaH = copyH;
+      const rawMip =
+        typeof c.mipLevel === 'number' && Number.isFinite(c.mipLevel) && c.mipLevel > 0
+          ? Math.floor(c.mipLevel)
+          : 0;
+      const maxMip =
+        typeof c.mipLevelCount === 'number' && Number.isFinite(c.mipLevelCount) && c.mipLevelCount >= 1
+          ? Math.floor(c.mipLevelCount) - 1
+          : null;
+      const clampedMip = maxMip !== null ? Math.min(maxMip, rawMip) : rawMip;
+      const rawLayer =
+        typeof c.arrayLayer === 'number' && Number.isFinite(c.arrayLayer) && c.arrayLayer > 0
+          ? Math.floor(c.arrayLayer)
+          : 0;
+      const maxLayer =
+        typeof c.depthOrArrayLayers === 'number' &&
+        Number.isFinite(c.depthOrArrayLayers) &&
+        c.depthOrArrayLayers >= 1
+          ? Math.floor(c.depthOrArrayLayers) - 1
+          : null;
+      const clampedLayer = maxLayer !== null ? Math.min(maxLayer, rawLayer) : rawLayer;
       if (!slots) slots = new Array(count).fill(null);
       slots[i] = {
         slotIndex: i,
@@ -104,14 +146,8 @@
         textureFormat: c.textureFormat || c.format,
         viewFormat: c.viewFormat || c.textureFormat || c.format,
         texture: c.texture,
-        mipLevel:
-          typeof c.mipLevel === 'number' && Number.isFinite(c.mipLevel) && c.mipLevel > 0
-            ? Math.floor(c.mipLevel)
-            : 0,
-        arrayLayer:
-          typeof c.arrayLayer === 'number' && Number.isFinite(c.arrayLayer) && c.arrayLayer > 0
-            ? Math.floor(c.arrayLayer)
-            : 0,
+        mipLevel: clampedMip,
+        arrayLayer: clampedLayer,
         loadOp: c.loadOp === 'clear' ? 'clear' : 'load',
         storeOp: c.storeOp === 'discard' ? 'discard' : 'store',
       };
@@ -214,11 +250,36 @@
       if (!device || typeof device.createTexture !== 'function') {
         return null;
       }
+      if (
+        typeof width !== 'number' ||
+        typeof height !== 'number' ||
+        !Number.isFinite(width) ||
+        !Number.isFinite(height) ||
+        width < 1 ||
+        height < 1
+      ) {
+        return null;
+      }
+      const maxDim =
+        device.limits &&
+        typeof device.limits.maxTextureDimension2D === 'number' &&
+        Number.isFinite(device.limits.maxTextureDimension2D) &&
+        device.limits.maxTextureDimension2D >= 1
+          ? Math.floor(device.limits.maxTextureDimension2D)
+          : null;
+      if (maxDim !== null && (width > maxDim || height > maxDim)) {
+        return null;
+      }
       const effViewFmt = viewFormat || textureFormat;
       const key = `${width}x${height}:${textureFormat}:${effViewFmt}:${slotIndex}`;
       const existing = this._cache.get(key);
       if (existing) {
-        if (existing.texture && existing.texture.destroyed !== true && existing.view) {
+        if (
+          existing.texture &&
+          existing.texture.destroyed !== true &&
+          existing.view &&
+          existing.view.destroyed !== true
+        ) {
           if (this._cache.size > 1) {
             this._cache.delete(key);
             this._cache.set(key, existing);
@@ -290,14 +351,22 @@
      * plan succeeds, emits pre-copies onto `encoder` for `loadOp === 'load'` slots, and returns
      * `{ proxies, passSize, renderArea, proxiedCount }` or `null`.
      */
-    preparePassProxies(device, encoder, descriptor, colorSlots, depthStencilSize, colorSizesOut = null) {
+    preparePassProxies(
+      device,
+      encoder,
+      descriptor,
+      colorSlots,
+      depthStencilSize,
+      colorSizesOut = null,
+      depthSampleCount = null
+    ) {
       if (!device || !encoder || !descriptor || !Array.isArray(descriptor.colorAttachments)) {
         return null;
       }
       if (typeof encoder.copyTextureToTexture !== 'function') {
         return null;
       }
-      const plan = planAttachmentProxies(colorSlots, depthStencilSize);
+      const plan = planAttachmentProxies(colorSlots, depthStencilSize, depthSampleCount);
       if (!plan) {
         return null;
       }
@@ -340,30 +409,38 @@
         return null;
       }
 
-      const activeProxies = new Array(prepared.length);
+      // Emit all pre-copies before mutating descriptor.colorAttachments / colorSizesOut so any
+      // copy failure leaves the caller's descriptor completely unmodified.
+      let preCopiesDone = 0;
       for (let i = 0; i < prepared.length; i += 1) {
         const p = prepared[i];
         if (p.loadOp !== 'clear') {
           try {
-            if (
-              emitProxyCopy(
-                encoder,
-                p.realTexture,
-                p.mipLevel,
-                p.arrayLayer,
-                p.proxyTexture,
-                0,
-                0,
-                p.width,
-                p.height
-              )
-            ) {
-              this._stats.preCopies += 1;
+            const ok = emitProxyCopy(
+              encoder,
+              p.realTexture,
+              p.mipLevel,
+              p.arrayLayer,
+              p.proxyTexture,
+              0,
+              0,
+              p.width,
+              p.height
+            );
+            if (!ok) {
+              return null;
             }
+            preCopiesDone += 1;
           } catch (_) {
             return null;
           }
         }
+      }
+      this._stats.preCopies += preCopiesDone;
+
+      const activeProxies = new Array(prepared.length);
+      for (let i = 0; i < prepared.length; i += 1) {
+        const p = prepared[i];
         const origAtt = descriptor.colorAttachments[p.slotIndex];
         const nextAtt = {
           view: p.proxyView,

@@ -218,6 +218,9 @@
   const sanitizeTextureDescriptor = bindExtractedFn(packetCodec, 'PlayGta6RenderPassPacketCodec', 'sanitizeTextureDescriptor');
   const sanitizeColorTargetBlendState = bindExtractedFn(packetCodec, 'PlayGta6RenderPassPacketCodec', 'sanitizeColorTargetBlendState');
   const sanitizeRenderPassAttachments = bindExtractedFn(packetCodec, 'PlayGta6RenderPassPacketCodec', 'sanitizeRenderPassAttachments');
+  const isDestroyedAttachmentView = bindExtractedFn(packetCodec, 'PlayGta6RenderPassPacketCodec', 'isDestroyedAttachmentView');
+  const getColorAttachmentByteCost = bindExtractedFn(packetCodec, 'PlayGta6RenderPassPacketCodec', 'getColorAttachmentByteCost');
+  const computeColorAttachmentBytesPerSample = bindExtractedFn(packetCodec, 'PlayGta6RenderPassPacketCodec', 'computeColorAttachmentBytesPerSample');
   const sanitizeSamplerDescriptor = bindExtractedFn(packetCodec, 'PlayGta6RenderPassPacketCodec', 'sanitizeSamplerDescriptor');
   const validateIndirectCommand = bindExtractedFn(packetCodec, 'PlayGta6RenderPassPacketCodec', 'validateIndirectCommand');
   const validateComputeDispatch = bindExtractedFn(packetCodec, 'PlayGta6RenderPassPacketCodec', 'validateComputeDispatch');
@@ -663,10 +666,18 @@ class BeginRenderPassCommand {
     h._activePassProxies = pendingProxies;
     h._activePassRenderArea = pendingRenderArea;
     const ps = h._resetPassState(activePass);
-    h._activePassTargetSize =
+    const resolvedTargetSize =
       pendingRenderArea ||
       refSize ||
       (this._targetIsSwapchain ? h._resolveSwapchainSize(ctl) : this._staticTargetSize);
+    if (resolvedTargetSize && resolvedTargetSize.width > 0 && resolvedTargetSize.height > 0) {
+      const slot = h._activePassTargetSizeSlot;
+      slot.width = resolvedTargetSize.width;
+      slot.height = resolvedTargetSize.height;
+      h._activePassTargetSize = slot;
+    } else {
+      h._activePassTargetSize = null;
+    }
     if (
       pendingRenderArea &&
       activePass &&
@@ -969,7 +980,9 @@ class RenderStatePackets {
       depthSampleCount: null,
       depthFormat: null,
       depthUsage: null,
+      device: null,
     };
+    this._activePassTargetSizeSlot = { width: 0, height: 0 };
     this.textureMeta = new Map(); // textureId -> { id, requestedFormat, format, bcFallback, usage, width, height }
     this.dummies = new Map();
     this._interstageFsModules = new Map();
@@ -1796,6 +1809,7 @@ class RenderStatePackets {
       this._textureViewWeakCache = new WeakMap();
       this._pipelineBglCache = new WeakMap();
       this._textureViewOwners.clear();
+      this._textureGenerations.clear();
       clearDummyResourcesFast(this.dummies);
       this._interstageFsModules.clear();
       this._interstageCompatCache.clear();
@@ -1807,6 +1821,9 @@ class RenderStatePackets {
       this._activePassRenderArea = null;
       this._pendingPassProxies = null;
       this._pendingPassRenderArea = null;
+      this._activePass = null;
+      this._activePassTargetSize = null;
+      this._lastPassReferenceSize = null;
       this.layoutsByContent.clear();
       this.remappedBindGroups.clear();
       if (this._remapFastIndex) this._remapFastIndex.clear();
@@ -1957,6 +1974,7 @@ class RenderStatePackets {
     this._textureViewWeakCache = new WeakMap();
     this._pipelineBglCache = new WeakMap();
     this._textureViewOwners.clear();
+    this._textureGenerations.clear();
     this.remappedBindGroups.clear();
     if (this._remapFastIndex) this._remapFastIndex.clear();
     if (this._remapEntryPool) this._remapEntryPool.clear();
@@ -2071,7 +2089,8 @@ class RenderStatePackets {
       this.textureViews.has(id) ||
       this._textureViewOwners.has(id) ||
       this._textureGenerations.has(id) ||
-      Boolean(this.processor && this.processor.textures && this.processor.textures.has(id));
+      Boolean(this.processor && this.processor.textures && this.processor.textures.has(id)) ||
+      Boolean(this.processor && this.processor._textureMeta && this.processor._textureMeta.has(id));
     this._invalidatePresentXCacheForResource(id);
     if (wasTrackedTexture) {
       this._bumpTextureGeneration(id);
@@ -2082,7 +2101,7 @@ class RenderStatePackets {
       this._textureViewOwners.delete(id);
     }
     const liveTex = this.processor && this.processor.textures ? this.processor.textures.get(id) : null;
-    if (liveTex) {
+    if (liveTex && liveTex !== prevOwner) {
       this._textureViewWeakCache.delete(liveTex);
     }
     this.textureViews.delete(id);
@@ -3252,6 +3271,15 @@ class RenderStatePackets {
       return null;
     }
     if (typeof texture.createView !== 'function') return null;
+    if (textureIdForError > 0) {
+      const prevOwner = this._textureViewOwners.get(textureIdForError);
+      if (prevOwner !== texture) {
+        if (prevOwner) {
+          this._textureViewWeakCache.delete(prevOwner);
+        }
+        this._textureViewOwners.set(textureIdForError, texture);
+      }
+    }
 
     const hasDesc = Boolean(desc && typeof desc === 'object');
     if (!hasDesc || desc === EMPTY_TEXTURE_VIEW_DESC) {
@@ -3909,6 +3937,24 @@ class RenderStatePackets {
           continue;
         }
       }
+      const resolvedColorView = this._resolveAttachmentEntry(resolvers.colors[i], ctl);
+      const colorTexDestroyed = Boolean(
+        isDestroyedAttachmentView(resolvedColorView) ||
+          (!isSwap && full && full.texture && full.texture.destroyed === true) ||
+          (isSwap && ctl && ctl.swapchainTexture && ctl.swapchainTexture.destroyed === true)
+      );
+      if (colorTexDestroyed) {
+        this.telemetry.sanitizedAttachments += 1;
+        this._recordTelemetryWarningOnce(
+          `rp-color-destroyed:${c.textureId}`,
+          `render pass: dropped colorAttachments[${i}] (texture ${c.textureId}) with missing or destroyed view`
+        );
+        colorSizes[i] = null;
+        colorSampleCounts[i] = null;
+        colorFormats[i] = null;
+        colorAttachments[i] = null;
+        continue;
+      }
       const sizeSlot = i < colorSizeSlots.length ? colorSizeSlots[i] : null;
       colorSizes[i] = isSwap
         ? this._resolveSwapchainSize(ctl, sizeSlot)
@@ -3922,7 +3968,7 @@ class RenderStatePackets {
       let attachment;
       if (canReuseScratchDesc) {
         attachment = this._scratchRpColorSlots[i];
-        attachment.view = this._resolveAttachmentEntry(resolvers.colors[i], ctl);
+        attachment.view = resolvedColorView;
         attachment.loadOp = loadOp;
         attachment.storeOp = storeOp;
         if (loadOp === 'clear') {
@@ -3938,7 +3984,7 @@ class RenderStatePackets {
         attachment.depthSlice = undefined;
       } else {
         attachment = {
-          view: this._resolveAttachmentEntry(resolvers.colors[i], ctl),
+          view: resolvedColorView,
           loadOp,
           storeOp,
         };
@@ -3982,6 +4028,18 @@ class RenderStatePackets {
     let depthUsage = null;
     if (d && d.textureId !== SWAPCHAIN_TEXTURE_ID) {
       const dsFull = this._resolveTextureMetaFull(d.textureId, this._scratchTexMeta);
+      const resolvedDsView = this._resolveAttachmentEntry(resolvers.depthStencil, ctl);
+      const dsDestroyed = Boolean(
+        isDestroyedAttachmentView(resolvedDsView) ||
+          (dsFull.texture && dsFull.texture.destroyed === true)
+      );
+      if (dsDestroyed) {
+        this.telemetry.sanitizedAttachments += 1;
+        this._recordTelemetryWarningOnce(
+          `rp-depth-destroyed:${d.textureId}`,
+          `render pass: dropped depthStencilAttachment (texture ${d.textureId}) with missing or destroyed view`
+        );
+      } else {
       depthFormat = dsFull.format || (d.view && d.view.format) || null;
       depthUsage = dsFull.usage;
       depthSampleCount = dsFull.sampleCount;
@@ -3989,7 +4047,7 @@ class RenderStatePackets {
       let ds;
       if (canReuseScratchDesc) {
         ds = this._scratchRpDepthSlot;
-        ds.view = this._resolveAttachmentEntry(resolvers.depthStencil, ctl);
+        ds.view = resolvedDsView;
         ds.depthReadOnly = undefined;
         ds.depthLoadOp = undefined;
         ds.depthStoreOp = undefined;
@@ -3999,7 +4057,7 @@ class RenderStatePackets {
         ds.stencilStoreOp = undefined;
         ds.stencilClearValue = undefined;
       } else {
-        ds = { view: this._resolveAttachmentEntry(resolvers.depthStencil, ctl) };
+        ds = { view: resolvedDsView };
       }
       const hasDepth = depthFormat ? hasDepthAspect(depthFormat) : null;
       const hasStencil = depthFormat ? hasStencilAspect(depthFormat) : null;
@@ -4035,6 +4093,7 @@ class RenderStatePackets {
         }
       }
       descriptor.depthStencilAttachment = ds;
+      }
     } else if (d && d.textureId === SWAPCHAIN_TEXTURE_ID) {
       this.telemetry.sanitizedAttachments += 1;
       this._recordTelemetryWarningOnce(
@@ -4049,6 +4108,7 @@ class RenderStatePackets {
       ctl &&
       ctl.encoder &&
       descriptor.depthStencilAttachment &&
+      (depthSampleCount === null || depthSampleCount === 1) &&
       depthStencilSize &&
       depthStencilSize.width > 0 &&
       depthStencilSize.height > 0
@@ -4077,6 +4137,14 @@ class RenderStatePackets {
           }
           const isSwap = c.textureId === SWAPCHAIN_TEXTURE_ID;
           const full = isSwap ? null : this._resolveTextureMetaFull(c.textureId, this._scratchTexMeta);
+          const rawMip = c.view && typeof c.view.baseMipLevel === 'number' && c.view.baseMipLevel > 0 ? Math.floor(c.view.baseMipLevel) : 0;
+          const clampedMip =
+            full && full.mipLevelCount !== null ? Math.min(full.mipLevelCount - 1, rawMip) : rawMip;
+          const rawLayer = c.view && typeof c.view.baseArrayLayer === 'number' && c.view.baseArrayLayer > 0 ? Math.floor(c.view.baseArrayLayer) : 0;
+          const clampedLayer =
+            full && full.depthOrArrayLayers >= 1
+              ? Math.min(full.depthOrArrayLayers - 1, rawLayer)
+              : rawLayer;
           proxySlots[i] = {
             textureId: c.textureId,
             swapchain: isSwap,
@@ -4088,8 +4156,10 @@ class RenderStatePackets {
             textureFormat: full ? full.format : colorFormats[i],
             viewFormat: colorFormats[i],
             usage: full ? full.usage : null,
-            mipLevel: c.view && typeof c.view.baseMipLevel === 'number' ? c.view.baseMipLevel : 0,
-            arrayLayer: c.view && typeof c.view.baseArrayLayer === 'number' ? c.view.baseArrayLayer : 0,
+            mipLevel: clampedMip,
+            mipLevelCount: full ? full.mipLevelCount : null,
+            arrayLayer: clampedLayer,
+            depthOrArrayLayers: full ? full.depthOrArrayLayers : null,
             loadOp: att.loadOp,
             storeOp: att.storeOp,
           };
@@ -4100,7 +4170,8 @@ class RenderStatePackets {
           descriptor,
           proxySlots,
           depthStencilSize,
-          colorSizes
+          colorSizes,
+          depthSampleCount
         );
         if (proxyResult) {
           this._pendingPassProxies = proxyResult.proxies;
@@ -4120,6 +4191,7 @@ class RenderStatePackets {
     this._scratchAttachmentSizes.depthSampleCount = depthSampleCount;
     this._scratchAttachmentSizes.depthFormat = depthFormat;
     this._scratchAttachmentSizes.depthUsage = depthUsage;
+    this._scratchAttachmentSizes.device = this.device;
     const sanitized = sanitizeRenderPassAttachments(
       descriptor,
       this._scratchAttachmentSizes,
@@ -4132,6 +4204,7 @@ class RenderStatePackets {
     this._scratchAttachmentSizes.depthSampleCount = null;
     this._scratchAttachmentSizes.depthFormat = null;
     this._scratchAttachmentSizes.depthUsage = null;
+    this._scratchAttachmentSizes.device = null;
     this._lastPassReferenceSize = sanitized.referenceSize;
     if (sanitized.sanitizedCount > 0) {
       this.telemetry.sanitizedAttachments += sanitized.sanitizedCount;
@@ -4333,6 +4406,9 @@ const exportedApi = {
   sanitizeTextureDescriptor,
   sanitizeColorTargetBlendState,
   sanitizeRenderPassAttachments,
+  getColorAttachmentByteCost,
+  computeColorAttachmentBytesPerSample,
+  isDestroyedAttachmentView,
   sanitizeSamplerDescriptor,
   validateIndirectCommand,
   validateComputeDispatch,

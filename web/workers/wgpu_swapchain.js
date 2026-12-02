@@ -1081,6 +1081,10 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         depthLoadOp: 'load',
         depthStoreOp: 'store',
       };
+      this._rpDepthReadOnly = {
+        view: null,
+        depthReadOnly: true,
+      };
       this._rpDepthStencilCC = {
         view: null,
         depthLoadOp: 'clear',
@@ -1113,6 +1117,37 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         stencilLoadOp: 'load',
         stencilStoreOp: 'store',
       };
+      this._rpDepthStencilRoRo = {
+        view: null,
+        depthReadOnly: true,
+        stencilReadOnly: true,
+      };
+      this._rpDepthStencilRoLoad = {
+        view: null,
+        depthReadOnly: true,
+        stencilLoadOp: 'load',
+        stencilStoreOp: 'store',
+      };
+      this._rpDepthStencilRoClear = {
+        view: null,
+        depthReadOnly: true,
+        stencilLoadOp: 'clear',
+        stencilStoreOp: 'store',
+        stencilClearValue: 0,
+      };
+      this._rpDepthStencilLoadRo = {
+        view: null,
+        depthLoadOp: 'load',
+        depthStoreOp: 'store',
+        stencilReadOnly: true,
+      };
+      this._rpDepthStencilClearRo = {
+        view: null,
+        depthLoadOp: 'clear',
+        depthStoreOp: 'store',
+        depthClearValue: 1.0,
+        stencilReadOnly: true,
+      };
       this._rpDescColorOnly = {
         colorAttachments: this._rpColorAttachmentsClear,
       };
@@ -1137,6 +1172,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       this._blitShaderModule = null;
       this._blitSrgbShaderModule = null;
       this._blitSampler = null;
+      this._blitSamplerDevice = null;
       this._blitPipeline = null;
       this._blitPipelineMeta = null;
       this._blitBindGroup = null;
@@ -1500,10 +1536,16 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
     _clearRenderPassDepthViews() {
       this._rpDepthClear.view = null;
       this._rpDepthLoad.view = null;
+      this._rpDepthReadOnly.view = null;
       this._rpDepthStencilCC.view = null;
       this._rpDepthStencilCL.view = null;
       this._rpDepthStencilLC.view = null;
       this._rpDepthStencilLL.view = null;
+      this._rpDepthStencilRoRo.view = null;
+      this._rpDepthStencilRoLoad.view = null;
+      this._rpDepthStencilRoClear.view = null;
+      this._rpDepthStencilLoadRo.view = null;
+      this._rpDepthStencilClearRo.view = null;
     }
 
     _destroyDepthTexture() {
@@ -1530,7 +1572,9 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       const meta = this._depthTextureMeta;
       if (
         this._depthTexture &&
+        this._depthTexture.destroyed !== true &&
         this._depthTextureView &&
+        this._depthTextureView.destroyed !== true &&
         meta &&
         meta.width === this._width &&
         meta.height === this._height &&
@@ -1627,6 +1671,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       this._blitShaderModule = null;
       this._blitSrgbShaderModule = null;
       this._blitSampler = null;
+      this._blitSamplerDevice = null;
       this._toneMapPipeline = null;
       this._toneMapPipelineMeta = null;
       this._toneMapShaderModule = null;
@@ -1723,16 +1768,15 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
     }
 
     _ensureBlitSampler() {
-      if (!this._blitSampler || (this._blitPipelineMeta && this._blitPipelineMeta.device !== this._device)) {
-        if (!this._blitSampler || (this._toneMapPipelineMeta && this._toneMapPipelineMeta.device !== this._device)) {
-          this._blitSampler = this._device.createSampler({
-            label: 'playgta6-swapchain-blit-sampler',
-            magFilter: 'linear',
-            minFilter: 'linear',
-            addressModeU: 'clamp-to-edge',
-            addressModeV: 'clamp-to-edge',
-          });
-        }
+      if (!this._blitSampler || this._blitSamplerDevice !== this._device) {
+        this._blitSampler = this._device.createSampler({
+          label: 'playgta6-swapchain-blit-sampler',
+          magFilter: 'linear',
+          minFilter: 'linear',
+          addressModeU: 'clamp-to-edge',
+          addressModeV: 'clamp-to-edge',
+        });
+        this._blitSamplerDevice = this._device;
       }
       return this._blitSampler;
     }
@@ -1806,15 +1850,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
           code: BLIT_TONEMAP_WGSL,
         });
       }
-      if (!this._blitSampler) {
-        this._blitSampler = this._device.createSampler({
-          label: 'playgta6-swapchain-blit-sampler',
-          magFilter: 'linear',
-          minFilter: 'linear',
-          addressModeU: 'clamp-to-edge',
-          addressModeV: 'clamp-to-edge',
-        });
-      }
+      this._ensureBlitSampler();
 
       this._toneMapPipeline = this._device.createRenderPipeline({
         label: 'playgta6-swapchain-tonemap-pipeline',
@@ -1936,7 +1972,9 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       const meta = this._intermediateTextureMeta;
       if (
         this._intermediateTexture &&
+        this._intermediateTexture.destroyed !== true &&
         this._intermediateTextureView &&
+        this._intermediateTextureView.destroyed !== true &&
         meta &&
         meta.width === this._width &&
         meta.height === this._height &&
@@ -1993,16 +2031,8 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       if (!meta || meta.device !== this._device) {
         this._blitShaderModule = null;
         this._blitSrgbShaderModule = null;
-        if (!this._blitSampler || (meta && meta.device !== this._device)) {
-          this._blitSampler = this._device.createSampler({
-            label: 'playgta6-swapchain-blit-sampler',
-            magFilter: 'linear',
-            minFilter: 'linear',
-            addressModeU: 'clamp-to-edge',
-            addressModeV: 'clamp-to-edge',
-          });
-        }
       }
+      this._ensureBlitSampler();
 
       let shaderModule;
       if (needsSrgbEncode) {
@@ -3157,10 +3187,15 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
 
     _getCurrentCanvasTextureView(viewDescriptor) {
       const currentTexture = this._context.getCurrentTexture();
+      if (!currentTexture || currentTexture.destroyed === true) {
+        this._clearCurrentTextureViewCache();
+        return null;
+      }
       if (viewDescriptor === undefined) {
         if (
           currentTexture === this._cachedCurrentTexture &&
-          this._cachedCurrentTextureView !== null
+          this._cachedCurrentTextureView !== null &&
+          this._cachedCurrentTextureView.destroyed !== true
         ) {
           return this._cachedCurrentTextureView;
         }
@@ -3189,7 +3224,8 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         if (
           currentTexture === this._cachedCurrentTexture &&
           this._cachedCurrentViewFormat === viewDescriptor.format &&
-          this._cachedCurrentTextureFormattedView !== null
+          this._cachedCurrentTextureFormattedView !== null &&
+          this._cachedCurrentTextureFormattedView.destroyed !== true
         ) {
           return this._cachedCurrentTextureFormattedView;
         }
@@ -3237,10 +3273,24 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
     }
 
     _recordBlitPass(commandEncoder, sourceView, canvasTextureView, sourceFormat) {
+      if (
+        !sourceView ||
+        sourceView.destroyed === true ||
+        (sourceView.texture && sourceView.texture.destroyed === true)
+      ) {
+        return false;
+      }
       const targetView =
         canvasTextureView !== undefined && canvasTextureView !== null
           ? canvasTextureView
           : this._getCurrentCanvasTextureView(undefined);
+      if (
+        !targetView ||
+        targetView.destroyed === true ||
+        (targetView.texture && targetView.texture.destroyed === true)
+      ) {
+        return false;
+      }
 
       const useToneMap = this._shouldUseToneMapPipeline(sourceFormat);
       let pipeline;
@@ -3428,14 +3478,30 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
 
       const opts = options && typeof options === 'object' ? options : EMPTY_OBJECT;
       const clearColor = opts.clearColor;
-      const loadOp = opts.loadOp !== undefined ? opts.loadOp : 'clear';
-      const storeOp = opts.storeOp !== undefined ? opts.storeOp : 'store';
-      const depthClearValue = opts.depthClearValue !== undefined ? opts.depthClearValue : 1.0;
-      const depthLoadOp = opts.depthLoadOp !== undefined ? opts.depthLoadOp : 'clear';
-      const depthStoreOp = opts.depthStoreOp !== undefined ? opts.depthStoreOp : 'store';
-      const stencilClearValue = opts.stencilClearValue !== undefined ? opts.stencilClearValue : 0;
-      const stencilLoadOp = opts.stencilLoadOp !== undefined ? opts.stencilLoadOp : 'clear';
-      const stencilStoreOp = opts.stencilStoreOp !== undefined ? opts.stencilStoreOp : 'store';
+      const loadOp = opts.loadOp === 'load' || opts.loadOp === 'clear' ? opts.loadOp : 'clear';
+      const storeOp = opts.storeOp === 'discard' || opts.storeOp === 'store' ? opts.storeOp : 'store';
+      const depthReadOnly = opts.depthReadOnly === true;
+      const stencilReadOnly = opts.stencilReadOnly === true;
+      const rawDepthClear = opts.depthClearValue !== undefined ? opts.depthClearValue : 1.0;
+      const depthClearValue =
+        typeof rawDepthClear === 'number' && Number.isFinite(rawDepthClear)
+          ? Math.min(1.0, Math.max(0.0, rawDepthClear)) || 0
+          : 1.0;
+      const depthLoadOp =
+        opts.depthLoadOp === 'load' || opts.depthLoadOp === 'clear' ? opts.depthLoadOp : 'clear';
+      const depthStoreOp =
+        opts.depthStoreOp === 'discard' || opts.depthStoreOp === 'store' ? opts.depthStoreOp : 'store';
+      const rawStencilClear = opts.stencilClearValue !== undefined ? opts.stencilClearValue : 0;
+      const stencilClearValue =
+        typeof rawStencilClear === 'number' && Number.isFinite(rawStencilClear)
+          ? rawStencilClear >>> 0
+          : 0;
+      const stencilLoadOp =
+        opts.stencilLoadOp === 'load' || opts.stencilLoadOp === 'clear' ? opts.stencilLoadOp : 'clear';
+      const stencilStoreOp =
+        opts.stencilStoreOp === 'discard' || opts.stencilStoreOp === 'store'
+          ? opts.stencilStoreOp
+          : 'store';
       const label = opts.label;
 
       const colorView = this.getRenderTargetView();
@@ -3458,26 +3524,55 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         this._ensureDepthTexture();
         let depthStencilAttachment;
         if (isStencilFormat(this._depthFormat)) {
-          if (depthLoadOp === 'clear') {
-            if (stencilLoadOp === 'clear') {
-              depthStencilAttachment = this._rpDepthStencilCC;
-              depthStencilAttachment.depthClearValue = depthClearValue;
+          if (depthReadOnly) {
+            if (stencilReadOnly) {
+              depthStencilAttachment = this._rpDepthStencilRoRo;
+            } else if (stencilLoadOp === 'clear') {
+              depthStencilAttachment = this._rpDepthStencilRoClear;
+              depthStencilAttachment.stencilLoadOp = stencilLoadOp;
+              depthStencilAttachment.stencilStoreOp = stencilStoreOp;
               depthStencilAttachment.stencilClearValue = stencilClearValue;
             } else {
-              depthStencilAttachment = this._rpDepthStencilCL;
-              depthStencilAttachment.depthClearValue = depthClearValue;
+              depthStencilAttachment = this._rpDepthStencilRoLoad;
+              depthStencilAttachment.stencilLoadOp = stencilLoadOp;
+              depthStencilAttachment.stencilStoreOp = stencilStoreOp;
             }
-          } else if (stencilLoadOp === 'clear') {
-            depthStencilAttachment = this._rpDepthStencilLC;
-            depthStencilAttachment.stencilClearValue = stencilClearValue;
+          } else if (stencilReadOnly) {
+            if (depthLoadOp === 'clear') {
+              depthStencilAttachment = this._rpDepthStencilClearRo;
+              depthStencilAttachment.depthLoadOp = depthLoadOp;
+              depthStencilAttachment.depthStoreOp = depthStoreOp;
+              depthStencilAttachment.depthClearValue = depthClearValue;
+            } else {
+              depthStencilAttachment = this._rpDepthStencilLoadRo;
+              depthStencilAttachment.depthLoadOp = depthLoadOp;
+              depthStencilAttachment.depthStoreOp = depthStoreOp;
+            }
           } else {
-            depthStencilAttachment = this._rpDepthStencilLL;
+            if (depthLoadOp === 'clear') {
+              if (stencilLoadOp === 'clear') {
+                depthStencilAttachment = this._rpDepthStencilCC;
+                depthStencilAttachment.depthClearValue = depthClearValue;
+                depthStencilAttachment.stencilClearValue = stencilClearValue;
+              } else {
+                depthStencilAttachment = this._rpDepthStencilCL;
+                depthStencilAttachment.depthClearValue = depthClearValue;
+              }
+            } else if (stencilLoadOp === 'clear') {
+              depthStencilAttachment = this._rpDepthStencilLC;
+              depthStencilAttachment.stencilClearValue = stencilClearValue;
+            } else {
+              depthStencilAttachment = this._rpDepthStencilLL;
+            }
+            depthStencilAttachment.depthLoadOp = depthLoadOp;
+            depthStencilAttachment.depthStoreOp = depthStoreOp;
+            depthStencilAttachment.stencilLoadOp = stencilLoadOp;
+            depthStencilAttachment.stencilStoreOp = stencilStoreOp;
           }
           depthStencilAttachment.view = this._depthTextureView;
-          depthStencilAttachment.depthLoadOp = depthLoadOp;
-          depthStencilAttachment.depthStoreOp = depthStoreOp;
-          depthStencilAttachment.stencilLoadOp = stencilLoadOp;
-          depthStencilAttachment.stencilStoreOp = stencilStoreOp;
+        } else if (depthReadOnly) {
+          depthStencilAttachment = this._rpDepthReadOnly;
+          depthStencilAttachment.view = this._depthTextureView;
         } else if (depthLoadOp === 'clear') {
           depthStencilAttachment = this._rpDepthClear;
           depthStencilAttachment.view = this._depthTextureView;
