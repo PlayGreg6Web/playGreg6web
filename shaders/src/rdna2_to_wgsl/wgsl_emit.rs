@@ -1305,7 +1305,24 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
     let binding_summary = Rdna2BindingSummary {
         has_cbv: bindings.iter().any(|b| b.kind == "uniform"),
         cbv_vec4_count: surviving_cbv_vec4_count,
-        has_texture_2d: bindings.iter().any(|b| b.kind == "texture_2d"),
+        has_texture_2d: bindings.iter().any(|b| {
+            matches!(
+                b.kind,
+                "texture"
+                    | "texture_1d"
+                    | "texture_2d"
+                    | "texture_2d_array"
+                    | "texture_3d"
+                    | "texture_cube"
+                    | "texture_cube_array"
+                    | "texture_depth_2d"
+                    | "texture_depth_2d_array"
+                    | "texture_depth_cube"
+                    | "texture_depth_cube_array"
+                    | "texture_multisampled_2d"
+                    | "texture_depth_multisampled_2d"
+            )
+        }),
         has_sampler: bindings
             .iter()
             .any(|b| matches!(b.kind, "sampler" | "sampler_comparison")),

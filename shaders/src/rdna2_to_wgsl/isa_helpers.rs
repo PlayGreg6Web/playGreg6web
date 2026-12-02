@@ -734,6 +734,25 @@ impl TexDim {
         matches!(self, Self::D2 | Self::D2Array | Self::Cube | Self::CubeArray)
     }
 
+    pub(super) const fn wgsl_binding_kind(self, is_depth: bool) -> &'static str {
+        if is_depth {
+            match self {
+                Self::D2Array => "texture_depth_2d_array",
+                Self::Cube => "texture_depth_cube",
+                Self::CubeArray => "texture_depth_cube_array",
+                Self::D2 | Self::D3 => "texture_depth_2d",
+            }
+        } else {
+            match self {
+                Self::D2 => "texture_2d",
+                Self::D2Array => "texture_2d_array",
+                Self::D3 => "texture_3d",
+                Self::Cube => "texture_cube",
+                Self::CubeArray => "texture_cube_array",
+            }
+        }
+    }
+
     pub(super) const fn supports_gather(self) -> bool {
         matches!(self, Self::D2 | Self::D2Array | Self::Cube | Self::CubeArray)
     }

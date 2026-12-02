@@ -180,7 +180,8 @@ impl StageBindingCounts {
                 "storage-texture" => counts.storage_textures += 1,
                 "texture_1d" | "texture_2d" | "texture_2d_array" | "texture_3d" | "texture_cube"
                 | "texture_cube_array" | "texture_depth_2d" | "texture_depth_2d_array"
-                | "texture_depth_cube" | "texture_depth_cube_array" | "texture" => {
+                | "texture_depth_cube" | "texture_depth_cube_array" | "texture_multisampled_2d"
+                | "texture_depth_multisampled_2d" | "texture" => {
                     counts.sampled_textures += 1;
                 }
                 "sampler" | "sampler_comparison" => counts.samplers += 1,
@@ -6636,7 +6637,8 @@ fn prune_unreferenced_and_preserved_bindings(
                     "texture_1d" | "texture_2d" | "texture_2d_array" | "texture_3d"
                     | "texture_cube" | "texture_cube_array" | "texture_depth_2d"
                     | "texture_depth_2d_array" | "texture_depth_cube"
-                    | "texture_depth_cube_array" | "texture" => {
+                    | "texture_depth_cube_array" | "texture_multisampled_2d"
+                    | "texture_depth_multisampled_2d" | "texture" => {
                         c.sampled_textures += 1;
                     }
                     "sampler" | "sampler_comparison" => c.samplers += 1,

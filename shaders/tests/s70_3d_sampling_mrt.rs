@@ -25,7 +25,12 @@ use playgta6_shaders::lower::{
     lower_pbr_sampling_and_interpolation, try_lower_module_for_webgpu,
 };
 use playgta6_shaders::rdna2_to_wgsl::{
-    Rdna2StageOverride, Rdna2TranslateOptions, Rdna2WgslOutput, translate_rdna2_to_wgsl,
+    Rdna2StageOverride, Rdna2TranslateOptions, Rdna2WgslOutput, WgslBindingInfo,
+    WgslBindingSource, translate_rdna2_to_wgsl,
+};
+use playgta6_shaders::reflect::{
+    BindingLayout, RegisterConvention, SidecarBindingKind, SidecarBuildOptions, SidecarStageInput,
+    StageReflectionSidecar, TextureSampleType, reflect_module,
 };
 
 // ---------------------------------------------------------------------------
@@ -1281,4 +1286,451 @@ fn s70_lower_guards_invalid_3d_gather_and_excess_mrt_locations() {
         matches!(err2, LoweringError::InvalidResourceBinding { .. }),
         "expected InvalidResourceBinding for fragment @location(8), got {err2:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 7. Depth & Multi-Dim Texture `WgslBindingInfo::kind` -> Sidecar `sample_type`
+//    End-to-End Parity (#2419, #663)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn s70_depth_and_sampled_textures_emit_exact_kinds_and_sidecar_depth_sample_type() {
+    let enc_sop1 = |op: u8, sdst: u8, ssrc0: u8| -> u32 {
+        (0b1011_1110_1u32 << 23)
+            | (u32::from(sdst & 0x7F) << 16)
+            | (u32::from(op) << 8)
+            | u32::from(ssrc0)
+    };
+    // SMEM s_load_dwordx8 / s_load_dwordx4 encoder (GFX10.3: op 0x03 = x8, 0x02 = x4).
+    let enc_smem = |op: u8, sdata: u8, sbase_pair: u8, offset: u32| -> [u32; 2] {
+        let w0 = (0b1111_01u32 << 26)
+            | (u32::from(op) << 18)
+            | (u32::from(sdata & 0x7F) << 6)
+            | u32::from(sbase_pair & 0x3F);
+        let w1 = (0x7Du32 << 25) | (offset & 0x001F_FFFF);
+        [w0, w1]
+    };
+
+    let mut words = Vec::new();
+    // Zero-extend 32-bit PS user SGPR table pointer s8 into 64-bit pointer pair s[12:13] (sbase_pair=6).
+    words.push(enc_sop1(0x03, 12, 8)); // s_mov_b32 s12, s8
+    words.push(enc_sop1(0x03, 13, 0x80)); // s_mov_b32 s13, 0
+    // Load 4 depth texture descriptors + 5 float texture descriptors + 2 samplers from s[12:13] table.
+    // Depth SRVs: srsrc 4 (s[16:23]), 6 (s[24:31]), 8 (s[32:39]), 10 (s[40:47])
+    words.extend_from_slice(&enc_smem(0x03, 16, 6, 0x000)); // depth 2d
+    words.extend_from_slice(&enc_smem(0x03, 24, 6, 0x020)); // depth 2d-array
+    words.extend_from_slice(&enc_smem(0x03, 32, 6, 0x040)); // depth cube
+    words.extend_from_slice(&enc_smem(0x03, 40, 6, 0x060)); // depth cube-array
+    // Color SRVs: srsrc 12 (s[48:55]), 14 (s[56:63]), 16 (s[64:71]), 18 (s[72:79]), 20 (s[80:87])
+    words.extend_from_slice(&enc_smem(0x03, 48, 6, 0x080)); // float 2d
+    words.extend_from_slice(&enc_smem(0x03, 56, 6, 0x0A0)); // float 2d-array
+    words.extend_from_slice(&enc_smem(0x03, 64, 6, 0x0C0)); // float 3d
+    words.extend_from_slice(&enc_smem(0x03, 72, 6, 0x0E0)); // float cube
+    words.extend_from_slice(&enc_smem(0x03, 80, 6, 0x100)); // float cube-array
+    // Samplers: ssamp 22 (s[88:91] cmp), ssamp 23 (s[92:95] regular)
+    words.extend_from_slice(&enc_smem(0x02, 88, 6, 0x120));
+    words.extend_from_slice(&enc_smem(0x02, 92, 6, 0x130));
+
+    // Coords + z_ref
+    words.push(enc_vop1(0x01, 1, 240)); // v1 = z_ref (0.5)
+    words.push(enc_vintrp(0, 2, 0, 0, 0)); // v2 = u
+    words.push(enc_vintrp(1, 2, 0, 0, 1));
+    words.push(enc_vintrp(0, 3, 0, 1, 0)); // v3 = v
+    words.push(enc_vintrp(1, 3, 0, 1, 1));
+    words.push(enc_vintrp(0, 4, 0, 2, 0)); // v4 = w / slice
+    words.push(enc_vintrp(1, 4, 0, 2, 1));
+    words.push(enc_vintrp(0, 5, 0, 3, 0)); // v5 = cube-array slice
+    words.push(enc_vintrp(1, 5, 0, 3, 1));
+
+    // Depth shadow PCF samples (`image_sample_c` = 0x28) across all 4 depth dimensions.
+    words.extend_from_slice(&enc_mimg(0x28, 0x1, 1, 1, 10, 4, 22)); // depth 2d
+    words.extend_from_slice(&enc_mimg(0x28, 0x1, 5, 1, 11, 6, 22)); // depth 2d-array
+    words.extend_from_slice(&enc_mimg(0x28, 0x1, 3, 1, 12, 8, 22)); // depth cube
+    words.extend_from_slice(&enc_mimg(0x28, 0x1, 7, 1, 13, 10, 22)); // depth cube-array
+
+    // Regular float samples (`image_sample` = 0x20) across all 5 sampled dimensions.
+    words.extend_from_slice(&enc_mimg(0x20, 0xF, 1, 2, 20, 12, 23)); // float 2d
+    words.extend_from_slice(&enc_mimg(0x20, 0xF, 5, 2, 24, 14, 23)); // float 2d-array
+    words.extend_from_slice(&enc_mimg(0x20, 0xF, 2, 2, 28, 16, 23)); // float 3d
+    words.extend_from_slice(&enc_mimg(0x20, 0xF, 3, 2, 32, 18, 23)); // float cube
+    words.extend_from_slice(&enc_mimg(0x20, 0xF, 7, 2, 36, 20, 23)); // float cube-array
+
+    // Combine every result so dead-binding pruning keeps all 9 textures and both samplers live.
+    words.push(enc_vop2(0x03, 10, 256 + 11, 10));
+    words.push(enc_vop2(0x03, 10, 256 + 12, 10));
+    words.push(enc_vop2(0x03, 10, 256 + 13, 10));
+    words.push(enc_vop2(0x03, 20, 256 + 24, 20));
+    words.push(enc_vop2(0x03, 20, 256 + 28, 20));
+    words.push(enc_vop2(0x03, 20, 256 + 32, 20));
+    words.push(enc_vop2(0x03, 20, 256 + 36, 20));
+    words.push(enc_vop2(0x03, 20, 256 + 10, 20));
+    words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [20, 21, 22, 23]));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_stage(&words, Rdna2StageOverride::Pixel);
+    assert!(out.binding_summary.has_texture_2d);
+    assert!(out.binding_summary.has_sampler);
+
+    // 1. WGSL declares every exact depth and sampled texture type.
+    for decl in [
+        "texture_depth_2d",
+        "texture_depth_2d_array",
+        "texture_depth_cube",
+        "texture_depth_cube_array",
+        "texture_2d<f32>",
+        "texture_2d_array<f32>",
+        "texture_3d<f32>",
+        "texture_cube<f32>",
+        "texture_cube_array<f32>",
+        "sampler_comparison",
+    ] {
+        assert!(out.wgsl.contains(decl), "expected {decl} in WGSL:\n{}", out.wgsl);
+    }
+
+    // 2. `WgslBindingInfo` carries exact `texture_depth_*` / `texture_*` kinds + view_dimension.
+    let expected_bindings = [
+        (0x000u32, "texture_depth_2d", "2d", true),
+        (0x020, "texture_depth_2d_array", "2d-array", true),
+        (0x040, "texture_depth_cube", "cube", true),
+        (0x060, "texture_depth_cube_array", "cube-array", true),
+        (0x080, "texture_2d", "2d", false),
+        (0x0A0, "texture_2d_array", "2d-array", false),
+        (0x0C0, "texture_3d", "3d", false),
+        (0x0E0, "texture_cube", "cube", false),
+        (0x100, "texture_cube_array", "cube-array", false),
+    ];
+    for &(off, expected_kind, expected_dim, is_depth) in &expected_bindings {
+        let src = WgslBindingSource::Table {
+            user_sgpr: 8,
+            table_byte_offset: off,
+        };
+        let b = out
+            .bindings
+            .iter()
+            .find(|b| b.source == Some(src))
+            .unwrap_or_else(|| {
+                panic!("missing binding for table offset {off:#x} in {:?}", out.bindings)
+            });
+        assert_eq!(b.kind, expected_kind, "wrong WgslBindingInfo.kind at offset {off:#x}");
+        assert_eq!(
+            b.view_dimension,
+            Some(expected_dim),
+            "wrong view_dimension at offset {off:#x}"
+        );
+        assert_eq!(
+            b.sample_type,
+            if is_depth { Some("depth") } else { None },
+            "wrong WgslBindingInfo.sample_type at offset {off:#x}"
+        );
+    }
+
+    // 3. `StageReflectionSidecar::build` -> JSON -> `from_json` round-trip emits
+    //    `"sample_type": "depth"` for all 4 depth bindings and omits it for all 5 float bindings.
+    let stage_hash = 0xD3AD_BEEF_CAFE_0001u64;
+    let sidecar = StageReflectionSidecar::build(
+        &[SidecarStageInput {
+            hash: stage_hash,
+            stage: out.stage,
+            bindings: &out.bindings,
+            vertex_inputs: &out.vertex_inputs,
+            vertex_input_mode: &out.binding_summary.vertex_input_mode,
+            vs_outputs: &out.vs_outputs,
+            ps_inputs: &out.ps_inputs,
+            mesh_output: out.mesh_output,
+            rt_arena: out.rt_arena,
+            rect_list_expanded: false,
+            ro_pack: out.ro_pack.as_ref(),
+            st_spill: out.st_spill.as_ref(),
+        }],
+        &SidecarBuildOptions {
+            allow_unresolved_readonly: false,
+            validate_bindless_strides: true,
+            unresolved_reason: None,
+        },
+    );
+    assert_eq!(sidecar.census.emitted_stages, 1);
+    assert!(sidecar.stride_violations.is_empty());
+
+    let json = sidecar.render_json();
+    assert_eq!(
+        json.matches("\"sample_type\": \"depth\"").count(),
+        4,
+        "expected exactly 4 depth bindings in sidecar JSON:\n{json}"
+    );
+
+    let parsed = StageReflectionSidecar::parse_json(&json)
+        .expect("StageReflectionSidecar JSON must round-trip cleanly");
+    assert!(
+        parsed.validate().is_empty(),
+        "sidecar validation errors: {:?}",
+        parsed.validate()
+    );
+    let stage = parsed
+        .stages
+        .get(&stage_hash)
+        .expect("stage entry must survive round-trip");
+
+    for &(off, expected_kind, expected_dim, is_depth) in &expected_bindings {
+        let orig = out
+            .bindings
+            .iter()
+            .find(|b| {
+                b.source
+                    == Some(WgslBindingSource::Table {
+                        user_sgpr: 8,
+                        table_byte_offset: off,
+                    })
+            })
+            .unwrap();
+        let sb = stage
+            .bindings
+            .iter()
+            .find(|b| b.group == orig.group && b.binding == orig.binding)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing sidecar binding ({}, {}) for {expected_kind}",
+                    orig.group, orig.binding
+                )
+            });
+        assert_eq!(sb.kind, SidecarBindingKind::Texture);
+        assert_eq!(sb.view_dimension, Some(expected_dim));
+        assert!(!sb.multisampled);
+        assert_eq!(
+            sb.sample_type,
+            if is_depth { Some("depth") } else { None },
+            "wrong sidecar sample_type for {expected_kind}"
+        );
+    }
+}
+
+#[test]
+fn s70_depth_only_mixed_and_int_uint_msaa_sidecar_sample_type_parity() {
+    // Part A: Depth-only shader (zero color textures) sets `has_texture_2d == true`,
+    // emits `texture_depth_2d`, and round-trips `"sample_type": "depth"`.
+    let mut depth_only = Vec::new();
+    depth_only.push(enc_vop1(0x01, 1, 240));
+    depth_only.push(enc_vintrp(0, 2, 0, 0, 0));
+    depth_only.push(enc_vintrp(1, 2, 0, 0, 1));
+    depth_only.push(enc_vintrp(0, 3, 0, 1, 0));
+    depth_only.push(enc_vintrp(1, 3, 0, 1, 1));
+    depth_only.extend_from_slice(&enc_mimg(0x28, 0x1, 1, 1, 10, 2, 1));
+    depth_only.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [10, 10, 10, 10]));
+    depth_only.push(enc_sopp(0x01, 0));
+
+    let depth_out = translate_stage(&depth_only, Rdna2StageOverride::Pixel);
+    assert!(depth_out.binding_summary.has_texture_2d);
+    assert!(depth_out.wgsl.contains("texture_depth_2d"), "WGSL:\n{}", depth_out.wgsl);
+    assert!(
+        depth_out
+            .bindings
+            .iter()
+            .any(|b| b.kind == "texture_depth_2d" && b.view_dimension == Some("2d")),
+        "expected texture_depth_2d binding in {:?}",
+        depth_out.bindings
+    );
+
+    let depth_sidecar = StageReflectionSidecar::build(
+        &[SidecarStageInput {
+            hash: 0xAA01,
+            stage: depth_out.stage,
+            bindings: &depth_out.bindings,
+            vertex_inputs: &depth_out.vertex_inputs,
+            vertex_input_mode: &depth_out.binding_summary.vertex_input_mode,
+            vs_outputs: &depth_out.vs_outputs,
+            ps_inputs: &depth_out.ps_inputs,
+            mesh_output: depth_out.mesh_output,
+            rt_arena: depth_out.rt_arena,
+            rect_list_expanded: false,
+            ro_pack: depth_out.ro_pack.as_ref(),
+            st_spill: depth_out.st_spill.as_ref(),
+        }],
+        &SidecarBuildOptions::default(),
+    );
+    let depth_json = depth_sidecar.render_json();
+    assert!(
+        depth_json.contains("\"sample_type\": \"depth\""),
+        "expected depth sample_type in JSON:\n{depth_json}"
+    );
+    let depth_parsed = StageReflectionSidecar::parse_json(&depth_json).unwrap();
+    assert!(depth_parsed.validate().is_empty());
+    let depth_tex = depth_parsed.stages[&0xAA01]
+        .bindings
+        .iter()
+        .find(|b| b.kind == SidecarBindingKind::Texture)
+        .unwrap();
+    assert_eq!(depth_tex.sample_type, Some("depth"));
+    assert_eq!(depth_tex.view_dimension, Some("2d"));
+
+    // Part B: Mixed-use SRV (`image_sample` + `image_gather4_c` on same srsrc) falls back to
+    // `texture_2d<f32>` -> MUST emit `kind == "texture_2d"` and `sample_type == None`.
+    let mut mixed = Vec::new();
+    mixed.push(enc_vop1(0x01, 1, 240));
+    mixed.push(enc_vintrp(0, 2, 0, 0, 0));
+    mixed.push(enc_vintrp(1, 2, 0, 0, 1));
+    mixed.push(enc_vintrp(0, 3, 0, 1, 0));
+    mixed.push(enc_vintrp(1, 3, 0, 1, 1));
+    mixed.extend_from_slice(&enc_mimg(0x20, 0xF, 1, 2, 6, 2, 1));
+    mixed.extend_from_slice(&enc_mimg(0x48, 0x1, 1, 1, 10, 2, 1));
+    mixed.push(enc_vop2(0x03, 6, 256 + 10, 6));
+    mixed.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [6, 11, 12, 13]));
+    mixed.push(enc_sopp(0x01, 0));
+
+    let mixed_out = translate_stage(&mixed, Rdna2StageOverride::Pixel);
+    assert!(
+        mixed_out.bindings.iter().any(|b| b.kind == "texture_2d"),
+        "mixed-use SRV must remain texture_2d: {:?}",
+        mixed_out.bindings
+    );
+    assert!(
+        !mixed_out.bindings.iter().any(|b| b.kind.starts_with("texture_depth_")),
+        "mixed-use SRV must NOT emit texture_depth_*: {:?}",
+        mixed_out.bindings
+    );
+    let mixed_sidecar = StageReflectionSidecar::build(
+        &[SidecarStageInput {
+            hash: 0xAA02,
+            stage: mixed_out.stage,
+            bindings: &mixed_out.bindings,
+            vertex_inputs: &mixed_out.vertex_inputs,
+            vertex_input_mode: &mixed_out.binding_summary.vertex_input_mode,
+            vs_outputs: &mixed_out.vs_outputs,
+            ps_inputs: &mixed_out.ps_inputs,
+            mesh_output: mixed_out.mesh_output,
+            rt_arena: mixed_out.rt_arena,
+            rect_list_expanded: false,
+            ro_pack: mixed_out.ro_pack.as_ref(),
+            st_spill: mixed_out.st_spill.as_ref(),
+        }],
+        &SidecarBuildOptions::default(),
+    );
+    let mixed_json = mixed_sidecar.render_json();
+    assert!(
+        !mixed_json.contains("\"sample_type\": \"depth\""),
+        "mixed-use float texture must NOT get depth sample_type:\n{mixed_json}"
+    );
+
+    // Part C: Non-depth 1D/MSAA vs depth MSAA in `StageReflectionSidecar::build` + float/sint/uint
+    // WGSL reflection parity.
+    let extra_bindings = [
+        WgslBindingInfo {
+            group: 0,
+            binding: 0,
+            kind: "texture_1d",
+            name: "t1d".to_string(),
+            view_dimension: Some("1d"),
+            storage_format: None,
+            min_binding_size_bytes: None,
+            highest_vec4_offset: None,
+            source: Some(WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: 0,
+            }),
+            unresolved_reason: None,
+            sample_type: None,
+        },
+        WgslBindingInfo {
+            group: 0,
+            binding: 1,
+            kind: "texture_multisampled_2d",
+            name: "tms".to_string(),
+            view_dimension: Some("2d"),
+            storage_format: None,
+            min_binding_size_bytes: None,
+            highest_vec4_offset: None,
+            source: Some(WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: 32,
+            }),
+            unresolved_reason: None,
+            sample_type: None,
+        },
+        WgslBindingInfo {
+            group: 0,
+            binding: 2,
+            kind: "texture_depth_multisampled_2d",
+            name: "tdms".to_string(),
+            view_dimension: Some("2d"),
+            storage_format: None,
+            min_binding_size_bytes: None,
+            highest_vec4_offset: None,
+            source: Some(WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: 64,
+            }),
+            unresolved_reason: None,
+            sample_type: None,
+        },
+    ];
+    let extra_sidecar = StageReflectionSidecar::build(
+        &[SidecarStageInput {
+            hash: 0xAA03,
+            stage: ShaderStage::Fragment,
+            bindings: &extra_bindings,
+            vertex_inputs: &[],
+            vertex_input_mode: "none",
+            vs_outputs: &[],
+            ps_inputs: &[],
+            mesh_output: None,
+            rt_arena: false,
+            rect_list_expanded: false,
+            ro_pack: None,
+            st_spill: None,
+        }],
+        &SidecarBuildOptions::default(),
+    );
+    let extra_json = extra_sidecar.render_json();
+    let extra_parsed = StageReflectionSidecar::parse_json(&extra_json).unwrap();
+    assert!(extra_parsed.validate().is_empty());
+    let eb = &extra_parsed.stages[&0xAA03].bindings;
+    assert_eq!(eb[0].view_dimension, Some("1d"));
+    assert_eq!(eb[0].sample_type, None);
+    assert!(!eb[0].multisampled);
+    assert_eq!(eb[1].view_dimension, Some("2d"));
+    assert_eq!(eb[1].sample_type, None);
+    assert!(eb[1].multisampled);
+    assert_eq!(eb[2].view_dimension, Some("2d"));
+    assert_eq!(eb[2].sample_type, Some("depth"));
+    assert!(eb[2].multisampled);
+
+    // Direct WGSL reflection verifies float / sint / uint textures never report Depth while
+    // `texture_depth_2d` reports `TextureSampleType::Depth`.
+    let wgsl_types = r#"
+@group(0) @binding(0) var t_f32: texture_2d<f32>;
+@group(0) @binding(1) var t_i32: texture_2d<i32>;
+@group(0) @binding(2) var t_u32: texture_2d<u32>;
+@group(0) @binding(3) var t_depth: texture_depth_2d;
+@fragment fn fs_main() -> @location(0) vec4<f32> {
+    let a = textureLoad(t_f32, vec2<i32>(0, 0), 0);
+    let b = vec4<f32>(textureLoad(t_i32, vec2<i32>(0, 0), 0));
+    let c = vec4<f32>(textureLoad(t_u32, vec2<i32>(0, 0), 0));
+    let d = textureLoad(t_depth, vec2<i32>(0, 0), 0);
+    return a + b + c + vec4<f32>(d);
+}
+"#;
+    let module = wgsl_in::parse_str(wgsl_types).expect("WGSL must parse");
+    let info = Validator::new(ValidationFlags::all(), Capabilities::empty())
+        .validate(&module)
+        .expect("WGSL must validate");
+    let reflected = reflect_module(&module, &info, None, &RegisterConvention::default())
+        .expect("WGSL reflection must succeed");
+    let ep = &reflected[0];
+    let expected_types = [
+        (0u32, TextureSampleType::UnfilterableFloat),
+        (1, TextureSampleType::Sint),
+        (2, TextureSampleType::Uint),
+        (3, TextureSampleType::Depth),
+    ];
+    for (binding, expected_st) in expected_types {
+        let entry = ep
+            .bindings
+            .iter()
+            .find(|b| b.group == 0 && b.binding == binding)
+            .unwrap();
+        match &entry.layout {
+            Some(BindingLayout::Texture { sample_type, .. }) => {
+                assert_eq!(*sample_type, expected_st, "binding {binding}");
+            }
+            other => panic!("expected Texture layout at binding {binding}, got {other:?}"),
+        }
+    }
 }

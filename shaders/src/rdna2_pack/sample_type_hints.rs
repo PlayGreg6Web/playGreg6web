@@ -116,7 +116,19 @@ fn hinted_table_slots(
 ) -> BTreeMap<(u32, u32), MrtOutputType> {
     out.bindings
         .iter()
-        .filter(|b| b.kind == "texture_2d")
+        .filter(|b| {
+            matches!(
+                b.kind,
+                "texture"
+                    | "texture_1d"
+                    | "texture_2d"
+                    | "texture_2d_array"
+                    | "texture_3d"
+                    | "texture_cube"
+                    | "texture_cube_array"
+                    | "texture_multisampled_2d"
+            )
+        })
         .filter_map(|b| {
             let ty = *slots.get(&(b.group, b.binding))?;
             let key = match b.source? {

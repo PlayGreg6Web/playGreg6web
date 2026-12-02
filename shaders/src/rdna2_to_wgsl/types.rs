@@ -752,8 +752,8 @@ pub struct WgslBindingInfo {
     /// Sanitized diagnostic reason tag explaining why `source` is `None` (emitted as
     /// `{"unresolved": "<reason>"}` in v3 reflection sidecars, `None` when `source.is_some()`).
     pub unresolved_reason: Option<&'static str>,
-    /// WebGPU texture sample type (`"uint"` / `"sint"`) of an integer sampled texture; `None` for
-    /// `f32` textures and non-texture bindings (Refs `#663`).
+    /// WebGPU texture sample type (`"depth"` / `"uint"` / `"sint"`) of a depth or integer sampled
+    /// texture; `None` for `f32` textures and non-texture bindings (Refs `#2419`, `#663`).
     pub sample_type: Option<&'static str>,
 }
 

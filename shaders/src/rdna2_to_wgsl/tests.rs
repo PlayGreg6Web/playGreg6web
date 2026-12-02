@@ -2446,3 +2446,74 @@ fn rt_arena_bvh_and_flat_load_roundtrip_test_prelude_cleanly() {
     assert!(!out.wgsl.contains("fn pg6_load32("), "WGSL:\n{}", out.wgsl);
     assert!(!out.wgsl.contains("fn pg6_bvh_intersect("), "WGSL:\n{}", out.wgsl);
 }
+
+#[test]
+fn tex_dim_wgsl_binding_kind_covers_all_depth_and_sampled_dimensions() {
+    use crate::binding_pack::StageBindingCounts;
+    use crate::rdna2_to_wgsl::isa_helpers::TexDim;
+    use crate::reflect::SidecarBindingKind;
+
+    let cases = [
+        (TexDim::D2, false, "texture_2d", "2d"),
+        (TexDim::D2Array, false, "texture_2d_array", "2d-array"),
+        (TexDim::D3, false, "texture_3d", "3d"),
+        (TexDim::Cube, false, "texture_cube", "cube"),
+        (TexDim::CubeArray, false, "texture_cube_array", "cube-array"),
+        (TexDim::D2, true, "texture_depth_2d", "2d"),
+        (TexDim::D2Array, true, "texture_depth_2d_array", "2d-array"),
+        (TexDim::D3, true, "texture_depth_2d", "3d"),
+        (TexDim::Cube, true, "texture_depth_cube", "cube"),
+        (TexDim::CubeArray, true, "texture_depth_cube_array", "cube-array"),
+    ];
+
+    for (dim, is_depth, expected_kind, expected_view_dim) in cases {
+        let kind = dim.wgsl_binding_kind(is_depth);
+        assert_eq!(kind, expected_kind, "dim={dim:?} is_depth={is_depth}");
+        assert_eq!(dim.view_dimension_name(), expected_view_dim);
+        assert_eq!(
+            SidecarBindingKind::from_wgsl_kind(kind),
+            Some(SidecarBindingKind::Texture),
+            "sidecar must accept kind={kind}"
+        );
+        assert_eq!(kind.starts_with("texture_depth_"), is_depth);
+    }
+
+    // Verify `StageBindingCounts::from_wgsl_bindings` counts every sampled/depth/MS texture kind.
+    let all_tex_kinds = [
+        "texture_1d",
+        "texture_2d",
+        "texture_2d_array",
+        "texture_3d",
+        "texture_cube",
+        "texture_cube_array",
+        "texture_depth_2d",
+        "texture_depth_2d_array",
+        "texture_depth_cube",
+        "texture_depth_cube_array",
+        "texture_multisampled_2d",
+        "texture_depth_multisampled_2d",
+    ];
+    let bindings: Vec<WgslBindingInfo> = all_tex_kinds
+        .iter()
+        .enumerate()
+        .map(|(i, &kind)| WgslBindingInfo {
+            group: 0,
+            binding: i as u32,
+            kind,
+            name: format!("tex{i}"),
+            view_dimension: Some("2d"),
+            storage_format: None,
+            min_binding_size_bytes: None,
+            highest_vec4_offset: None,
+            source: None,
+            unresolved_reason: None,
+            sample_type: if kind.starts_with("texture_depth_") {
+                Some("depth")
+            } else {
+                None
+            },
+        })
+        .collect();
+    let counts = StageBindingCounts::from_wgsl_bindings(&bindings, false, false);
+    assert_eq!(counts.sampled_textures, all_tex_kinds.len());
+}

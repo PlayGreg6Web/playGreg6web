@@ -1266,7 +1266,11 @@ fn s31_compute_descriptor_table_sources_2d_array_and_tight_16b_cbv() {
             table_byte_offset: 0x40,
         })
     );
-    let tex = out.bindings.iter().find(|b| b.kind == "texture_2d").unwrap();
+    let tex = out
+        .bindings
+        .iter()
+        .find(|b| b.kind == "texture_2d_array")
+        .unwrap();
     assert_eq!(tex.view_dimension, Some("2d-array"));
     assert_eq!(
         tex.source,
@@ -1671,7 +1675,7 @@ fn s33_mimg_dim2_emits_3d_sampled_and_storage_textures() {
         "WGSL:\n{}",
         out.wgsl
     );
-    let tex = out.bindings.iter().find(|b| b.kind == "texture_2d").unwrap();
+    let tex = out.bindings.iter().find(|b| b.kind == "texture_3d").unwrap();
     let uav = out.bindings.iter().find(|b| b.kind == "storage-texture").unwrap();
     assert_eq!(tex.view_dimension, Some("3d"));
     assert_eq!(uav.view_dimension, Some("3d"));

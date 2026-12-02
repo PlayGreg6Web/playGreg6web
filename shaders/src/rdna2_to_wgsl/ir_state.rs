@@ -894,19 +894,28 @@ impl IrEmitter {
                     Span::UNDEFINED,
                 );
                 tex_globals.insert(key, (g, tex_dim, is_depth));
-                let sample_type = match plan.tex_int_types.get(&key) {
-                    Some(MrtOutputType::Uint) => Some("uint"),
-                    Some(MrtOutputType::Sint) => Some("sint"),
-                    _ => None,
+                let int_sample_type = if is_depth {
+                    None
+                } else {
+                    match plan.tex_int_types.get(&key) {
+                        Some(MrtOutputType::Uint) => Some("uint"),
+                        Some(MrtOutputType::Sint) => Some("sint"),
+                        _ => None,
+                    }
                 };
-                if sample_type.is_some() {
+                if int_sample_type.is_some() {
                     int_tex_globals.insert(g);
                 }
+                let sample_type = if is_depth {
+                    Some("depth")
+                } else {
+                    int_sample_type
+                };
                 let source = key.to_source();
                 emitted_bindings.push(WgslBindingInfo {
                     group: 0,
                     binding: binding_num,
-                    kind: "texture_2d",
+                    kind: tex_dim.wgsl_binding_kind(is_depth),
                     name,
                     view_dimension: Some(tex_dim.view_dimension_name()),
                     storage_format: None,
