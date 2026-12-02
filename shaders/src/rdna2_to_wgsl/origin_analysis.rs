@@ -205,11 +205,209 @@ fn resolve_src_origin_with_m0(
     }
 }
 
+/// Uniform dword-masked root-constant CBV byte offset:
+/// `(root_const(user_sgpr) & !3) + byte_offset` (`CbvRootIndexOffset { stride: 1 }`, #663 / #2419).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CbvMaskedByteOffset {
+    user_sgpr: u32,
+    byte_offset: u32,
+}
+
+impl CbvMaskedByteOffset {
+    #[inline]
+    fn add_const_offset(self, delta: i32) -> Option<Self> {
+        if delta % 4 != 0 || delta.unsigned_abs() > 0x0100_0000 {
+            return None;
+        }
+        let next = i64::from(self.byte_offset) + i64::from(delta);
+        (0..=0x0100_0000).contains(&next).then_some(Self {
+            user_sgpr: self.user_sgpr,
+            byte_offset: next as u32,
+        })
+    }
+}
+
+/// Compact zero-alloc per-block side-state tracking SGPRs proven to hold
+/// `(root_const(user_sgpr) & !3) + byte_offset` (`stride == 1`).
+///
+/// Kept strictly disjoint from `LaneAuxState` (uniform root constants are NEVER promoted into
+/// `LaneIndex`) and from `OriginState::UserTable` (so unmasked pointers and invalid masks such
+/// as `-2`, `-3`, or `-8` never falsely emit `stride == 1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CbvByteOffsetState {
+    present: u128,
+    slots: [Option<CbvMaskedByteOffset>; TRACKED_SGPR_COUNT],
+}
+
+impl Default for CbvByteOffsetState {
+    fn default() -> Self {
+        Self {
+            present: 0,
+            slots: [None; TRACKED_SGPR_COUNT],
+        }
+    }
+}
+
+impl CbvByteOffsetState {
+    #[inline]
+    fn get(&self, reg: u8) -> Option<CbvMaskedByteOffset> {
+        if reg <= MAX_TRACKED_SGPR && ((self.present >> reg) & 1) != 0 {
+            self.slots[usize::from(reg)]
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, reg: u8, val: Option<CbvMaskedByteOffset>) {
+        if reg <= MAX_TRACKED_SGPR {
+            self.slots[usize::from(reg)] = val;
+            if val.is_some() {
+                self.present |= 1u128 << reg;
+            } else {
+                self.present &= !(1u128 << reg);
+            }
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self, reg: u8) {
+        if reg <= MAX_TRACKED_SGPR {
+            self.slots[usize::from(reg)] = None;
+            self.present &= !(1u128 << reg);
+        }
+    }
+
+    /// Strictly monotonic CFG join paired with `OriginState::origins` (must run BEFORE
+    /// `OriginState::join_from` so `SgprOrigin::Unwritten` bottom status is visible).
+    fn join_from(
+        &mut self,
+        dst_origins: &[SgprOrigin; TRACKED_SGPR_COUNT],
+        other: &Self,
+        src_origins: &[SgprOrigin; TRACKED_SGPR_COUNT],
+    ) -> bool {
+        let mut mask = self.present | other.present;
+        if mask == 0 {
+            return false;
+        }
+        let mut changed = false;
+        while mask != 0 {
+            let r = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if r >= TRACKED_SGPR_COUNT {
+                break;
+            }
+            let cur = self.slots[r];
+            let src = other.slots[r];
+            let joined = if matches!(dst_origins[r], SgprOrigin::Unwritten) {
+                src
+            } else if matches!(src_origins[r], SgprOrigin::Unwritten) {
+                cur
+            } else if cur == src {
+                cur
+            } else {
+                None
+            };
+            if joined != cur {
+                self.set(r as u8, joined);
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+#[inline]
+fn mask_dword_aligned_origin(
+    src_origin: SgprOrigin,
+    src_cbv_off: Option<CbvMaskedByteOffset>,
+) -> Option<CbvMaskedByteOffset> {
+    if let Some(m) = src_cbv_off {
+        return Some(m);
+    }
+    match src_origin {
+        SgprOrigin::UserTable {
+            user_sgpr,
+            byte_offset,
+        } if byte_offset >= 0 && byte_offset % 4 == 0 && byte_offset <= 0x0100_0000 => {
+            Some(CbvMaskedByteOffset {
+                user_sgpr,
+                byte_offset: byte_offset as u32,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn combine_add_masked_cbv_byte_offset(
+    src0_origin: SgprOrigin,
+    src0_cbv_off: Option<CbvMaskedByteOffset>,
+    src1_origin: SgprOrigin,
+    src1_cbv_off: Option<CbvMaskedByteOffset>,
+) -> Option<SgprOrigin> {
+    let (base_origin, masked) = match (src0_cbv_off, src1_cbv_off) {
+        (Some(m), None) => (src1_origin, m),
+        (None, Some(m)) => (src0_origin, m),
+        _ => return None,
+    };
+    match base_origin {
+        SgprOrigin::TableDesc {
+            def_inst_idx,
+            user_sgpr,
+            table_byte_offset,
+            addr_offset,
+            ..
+        } if table_byte_offset % 32 == 0 => {
+            let total = i64::from(addr_offset) + i64::from(masked.byte_offset);
+            if (0..=0x0100_0000).contains(&total) && (total as u32) % 4 == 0 {
+                Some(SgprOrigin::IndexedCbvPtr {
+                    def_inst_idx,
+                    cbv: CbvRefSource::Table {
+                        user_sgpr,
+                        table_byte_offset,
+                    },
+                    base_byte_offset: total as u32,
+                    index_offset: CbvRootIndexOffset {
+                        user_sgpr: masked.user_sgpr,
+                        stride: 1,
+                    },
+                })
+            } else {
+                None
+            }
+        }
+        SgprOrigin::UserTable {
+            user_sgpr: base_sgpr,
+            byte_offset: base_off,
+        } if base_sgpr != masked.user_sgpr => {
+            let total = i64::from(base_off) + i64::from(masked.byte_offset);
+            if (0..=0x0100_0000).contains(&total) && (total as u32) % 4 == 0 {
+                Some(SgprOrigin::IndexedCbvPtr {
+                    def_inst_idx: 0,
+                    cbv: CbvRefSource::RootDescriptor {
+                        user_sgpr: base_sgpr,
+                    },
+                    base_byte_offset: total as u32,
+                    index_offset: CbvRootIndexOffset {
+                        user_sgpr: masked.user_sgpr,
+                        stride: 1,
+                    },
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_origin_state(
     shader_bytes: &[u8],
     state: &mut OriginState,
     aux: &mut LaneAuxState,
+    cbv_byte_off: &mut CbvByteOffsetState,
     spill_map: &WritelaneSpillMap,
     inst_idx: usize,
     inst: &Rdna2Instruction,
@@ -401,7 +599,7 @@ fn step_origin_state(
                         .and_then(|v| u8::try_from(v).ok())
                     && dst_reg <= MAX_TRACKED_SGPR
                 {
-                    let (next, src_r, propagated_bound, src_lane) = if let Some(src_reg) =
+                    let (next, src_r, propagated_bound, src_lane, src_cbv_off) = if let Some(src_reg) =
                         u32::from(*ssrc0)
                             .checked_add(m0 >> 16)
                             .and_then(|v| u8::try_from(v).ok())
@@ -412,6 +610,7 @@ fn step_origin_state(
                             state.sgpr_reason(src_reg),
                             state.sgpr_bound(src_reg),
                             is_lane_derived_sgpr(state, aux, src_reg),
+                            cbv_byte_off.get(src_reg),
                         )
                     } else {
                         (
@@ -419,10 +618,12 @@ fn step_origin_state(
                             UnresolvedReason::UnsupportedSaluOp,
                             0,
                             false,
+                            None,
                         )
                     };
                     state.set_sgpr_origin_with_reason(dst_reg, next, src_r);
                     aux.sync(dst_reg, next, src_lane);
+                    cbv_byte_off.set(dst_reg, src_cbv_off);
                     if propagated_bound > 0 {
                         state.set_sgpr_bound(dst_reg, propagated_bound);
                     }
@@ -439,8 +640,10 @@ fn step_origin_state(
                         let src_r = operand_reason(state, *ssrc0);
                         let propagated_bound = operand_u32_bound(state, *ssrc0, *literal);
                         let src_lane = is_lane_derived_sgpr(state, aux, *ssrc0);
+                        let src_cbv_off = cbv_byte_off.get(*ssrc0);
                         state.set_sgpr_origin_with_reason(dst_base, next, src_r);
                         aux.sync(dst_base, next, src_lane);
+                        cbv_byte_off.set(dst_base, src_cbv_off);
                         if propagated_bound > 0 {
                             state.set_sgpr_bound(dst_base, propagated_bound);
                         }
@@ -457,12 +660,20 @@ fn step_origin_state(
                         let src_lo_lane = is_lane_derived_sgpr(state, aux, *ssrc0);
                         let src_hi_lane = *ssrc0 <= MAX_TRACKED_SGPR_PAIR
                             && is_lane_derived_sgpr(state, aux, ssrc0.saturating_add(1));
+                        let src_lo_cbv_off = cbv_byte_off.get(*ssrc0);
+                        let src_hi_cbv_off = if *ssrc0 <= MAX_TRACKED_SGPR_PAIR {
+                            cbv_byte_off.get(ssrc0.saturating_add(1))
+                        } else {
+                            None
+                        };
                         state.set_sgpr_origin_with_reason(dst_base, new_lo, src_lo_r);
                         aux.sync(dst_base, new_lo, src_lo_lane);
+                        cbv_byte_off.set(dst_base, src_lo_cbv_off);
                         clear_pending_xor_if(state, dst_base);
                         if let Some(hi_reg) = checked_tracked_sgpr_reg(dst_base, 1) {
                             state.set_sgpr_origin_with_reason(hi_reg, new_hi, src_hi_r);
                             aux.sync(hi_reg, new_hi, src_hi_lane);
+                            cbv_byte_off.set(hi_reg, src_hi_cbv_off);
                             clear_pending_xor_if(state, hi_reg);
                         }
                     }
@@ -730,9 +941,51 @@ fn step_origin_state(
                             ),
                         ),
                     };
+                    let (next_lo_cbv_off, next_hi_cbv_off) = match *op {
+                        0x04 => (
+                            cbv_byte_off.get(*ssrc0),
+                            if *ssrc0 <= MAX_TRACKED_SGPR_PAIR {
+                                cbv_byte_off.get(ssrc0.saturating_add(1))
+                            } else {
+                                None
+                            },
+                        ),
+                        0x2F => {
+                            if let Some(m0) = state.m0_const
+                                && let Some(base) = u32::from(*ssrc0)
+                                    .checked_add(m0)
+                                    .and_then(|v| u8::try_from(v).ok())
+                                && base <= MAX_TRACKED_SGPR_PAIR
+                            {
+                                (
+                                    cbv_byte_off.get(base),
+                                    cbv_byte_off.get(base.saturating_add(1)),
+                                )
+                            } else {
+                                (None, None)
+                            }
+                        }
+                        0x06 => {
+                            let prev_lo_c = cbv_byte_off.get(*sdst);
+                            let prev_hi_c = cbv_byte_off.get(sdst.saturating_add(1));
+                            let src_lo_c = cbv_byte_off.get(*ssrc0);
+                            let src_hi_c = if *ssrc0 <= MAX_TRACKED_SGPR_PAIR {
+                                cbv_byte_off.get(ssrc0.saturating_add(1))
+                            } else {
+                                None
+                            };
+                            (
+                                if prev_lo_c == src_lo_c { prev_lo_c } else { None },
+                                if prev_hi_c == src_hi_c { prev_hi_c } else { None },
+                            )
+                        }
+                        _ => (None, None),
+                    };
                     state.set_sgpr_origin_with_reason(*sdst, new_lo, lo_reason);
+                    cbv_byte_off.set(*sdst, next_lo_cbv_off);
                     if let Some(hi_reg) = checked_tracked_sgpr_reg(*sdst, 1) {
                         state.set_sgpr_origin_with_reason(hi_reg, new_hi, hi_reason);
+                        cbv_byte_off.set(hi_reg, next_hi_cbv_off);
                         clear_pending_xor_if(state, hi_reg);
                     }
                     update_sop1_pair_lane_aux(
@@ -759,6 +1012,7 @@ fn step_origin_state(
                     };
                     state.set_sgpr_origin_with_reason(MAX_TRACKED_SGPR, SgprOrigin::Unknown, r);
                     aux.clear(MAX_TRACKED_SGPR);
+                    cbv_byte_off.clear(MAX_TRACKED_SGPR);
                     clear_pending_xor_if(state, MAX_TRACKED_SGPR);
                 }
             } else if !matches!(*op, 0x20 | 0x22) && *sdst <= MAX_TRACKED_SGPR {
@@ -990,7 +1244,31 @@ fn step_origin_state(
                         UnresolvedReason::UnsupportedSaluOp,
                     ),
                 };
+                let next_cbv_off = match *op {
+                    0x03 => {
+                        if *ssrc0 == 253 && incoming_scc_const.is_some() {
+                            None
+                        } else {
+                            cbv_byte_off.get(*ssrc0)
+                        }
+                    }
+                    0x2E => state
+                        .m0_const
+                        .and_then(|m0| {
+                            u32::from(*ssrc0)
+                                .checked_add(m0)
+                                .and_then(|v| u8::try_from(v).ok())
+                        })
+                        .and_then(|base| cbv_byte_off.get(base)),
+                    0x05 => {
+                        let prev_c = cbv_byte_off.get(*sdst);
+                        let src_c = cbv_byte_off.get(*ssrc0);
+                        if prev_c == src_c { prev_c } else { None }
+                    }
+                    _ => None,
+                };
                 state.set_sgpr_origin_with_reason(*sdst, next, next_reason);
+                cbv_byte_off.set(*sdst, next_cbv_off);
                 update_sop1_u32_lane_aux(
                     aux,
                     *op,
@@ -1173,7 +1451,12 @@ fn step_origin_state(
                     0x16 => UnresolvedReason::ShaderCallClobber,
                     _ => UnresolvedReason::UnsupportedSaluOp,
                 };
+                let next_sopk_cbv_off = match *op {
+                    0x0F => cbv_byte_off.get(*sdst).and_then(|m| m.add_const_offset(imm)),
+                    _ => None,
+                };
                 state.set_sgpr_origin_with_reason(*sdst, next_sopk, sopk_reason);
+                cbv_byte_off.set(*sdst, next_sopk_cbv_off);
                 update_sopk_lane_aux(aux, *op, *sdst, next_sopk, prev_lane);
                 clear_pending_xor_if(state, *sdst);
                 // s_call_b64 writes the 64-bit return PC into s[sdst:sdst+1].
@@ -1186,6 +1469,7 @@ fn step_origin_state(
                         UnresolvedReason::ShaderCallClobber,
                     );
                     aux.clear(hi_reg);
+                    cbv_byte_off.clear(hi_reg);
                     clear_pending_xor_if(state, hi_reg);
                 }
             }
@@ -1910,8 +2194,10 @@ fn step_origin_state(
                     )
                 };
                 state.set_sgpr_origin_with_reason(*sdst, new_lo, lo_reason);
+                cbv_byte_off.clear(*sdst);
                 if let Some(hi_reg) = checked_tracked_sgpr_reg(*sdst, 1) {
                     state.set_sgpr_origin_with_reason(hi_reg, new_hi, hi_reason);
+                    cbv_byte_off.clear(hi_reg);
                     clear_pending_xor_if(state, hi_reg);
                 }
                 update_sop2_pair_lane_aux(
@@ -1942,9 +2228,12 @@ fn step_origin_state(
                 let src1_origin = state.sgpr_origin(*ssrc1);
                 let src0_lane = is_lane_derived_sgpr(state, aux, *ssrc0);
                 let src1_lane = is_lane_derived_sgpr(state, aux, *ssrc1);
+                let src0_cbv_off = cbv_byte_off.get(*ssrc0);
+                let src1_cbv_off = cbv_byte_off.get(*ssrc1);
                 let c0 = resolve_const_u32_with_m0(*ssrc0, *literal, state);
                 let c1 = resolve_const_u32_with_m0(*ssrc1, *literal, state);
                 let mut next_origin = SgprOrigin::Unknown;
+                let mut next_cbv_off: Option<CbvMaskedByteOffset> = None;
                 let mut next_pending_xor = state.pending_xor;
                 let mut next_scc_mask_bound: Option<(u8, u8, u8)> = None;
                 if let Some((r, _, _)) = next_pending_xor
@@ -1989,8 +2278,12 @@ fn step_origin_state(
                             };
                         } else if let Some(imm) = c1 {
                             next_origin = apply_const_offset(src0_origin, imm as i32);
+                            next_cbv_off =
+                                src0_cbv_off.and_then(|m| m.add_const_offset(imm as i32));
                         } else if let Some(imm) = c0 {
                             next_origin = apply_const_offset(src1_origin, imm as i32);
+                            next_cbv_off =
+                                src1_cbv_off.and_then(|m| m.add_const_offset(imm as i32));
                         } else if *ssrc1 == 253
                             && is_valid_carry_hi(*sdst, src0_origin, prev_carry_lo)
                         {
@@ -2012,6 +2305,13 @@ fn step_origin_state(
                         } else if let Some(combined) = combine_add_origins(src0_origin, src1_origin)
                         {
                             next_origin = combined;
+                        } else if let Some(indexed) = combine_add_masked_cbv_byte_offset(
+                            src0_origin,
+                            src0_cbv_off,
+                            src1_origin,
+                            src1_cbv_off,
+                        ) {
+                            next_origin = indexed;
                         } else if let Some((def_inst_idx, base)) =
                             patched_desc_word_of(src0_origin)
                                 .or_else(|| patched_desc_word_of(src1_origin))
@@ -2055,6 +2355,8 @@ fn step_origin_state(
                             };
                         } else if let Some(imm) = c1 {
                             next_origin = apply_const_offset(src0_origin, (imm as i32).wrapping_neg());
+                            next_cbv_off = src0_cbv_off
+                                .and_then(|m| m.add_const_offset((imm as i32).wrapping_neg()));
                         } else if *ssrc1 == 253
                             && is_valid_carry_hi(*sdst, src0_origin, prev_carry_lo)
                         {
@@ -2159,6 +2461,7 @@ fn step_origin_state(
                             };
                         } else if *ssrc0 == *ssrc1 && *ssrc0 <= MAX_TRACKED_SGPR {
                             next_origin = normalize_read_origin(src0_origin);
+                            next_cbv_off = src0_cbv_off;
                         } else if matches!(*op, 0x06 | 0x07) {
                             let signed = *op == 0x06;
                             if let Some(lim) = c1 {
@@ -2191,6 +2494,9 @@ fn step_origin_state(
                             None => (None, None),
                         };
                         next_origin = merge_select_origin(s0, s1, inst_idx, da, dda);
+                        if src0_cbv_off == src1_cbv_off {
+                            next_cbv_off = src0_cbv_off;
+                        }
                     }
                     // s_and_b32
                     0x0E => {
@@ -2201,10 +2507,21 @@ fn step_origin_state(
                             };
                         } else if *ssrc0 == *ssrc1 && *ssrc0 <= MAX_TRACKED_SGPR {
                             next_origin = normalize_read_origin(src0_origin);
+                            next_cbv_off = src0_cbv_off;
                         } else if let Some(m) = c1 {
                             next_origin = apply_and_const(src0_origin, m, inst_idx);
+                            if m == 0xFFFF_FFFC {
+                                next_cbv_off = mask_dword_aligned_origin(src0_origin, src0_cbv_off);
+                            } else if m == u32::MAX {
+                                next_cbv_off = src0_cbv_off;
+                            }
                         } else if let Some(m) = c0 {
                             next_origin = apply_and_const(src1_origin, m, inst_idx);
+                            if m == 0xFFFF_FFFC {
+                                next_cbv_off = mask_dword_aligned_origin(src1_origin, src1_cbv_off);
+                            } else if m == u32::MAX {
+                                next_cbv_off = src1_cbv_off;
+                            }
                         } else if is_const_src(*ssrc0, &state.origins)
                             && is_const_src(*ssrc1, &state.origins)
                         {
@@ -2228,6 +2545,11 @@ fn step_origin_state(
                             };
                         } else if let Some(m) = c1 {
                             next_origin = apply_and_const(src0_origin, !m, inst_idx);
+                            if m == 3 {
+                                next_cbv_off = mask_dword_aligned_origin(src0_origin, src0_cbv_off);
+                            } else if m == 0 {
+                                next_cbv_off = src0_cbv_off;
+                            }
                         } else if is_const_src(*ssrc0, &state.origins)
                             && is_const_src(*ssrc1, &state.origins)
                         {
@@ -2247,10 +2569,17 @@ fn step_origin_state(
                             };
                         } else if *ssrc0 == *ssrc1 && *ssrc0 <= MAX_TRACKED_SGPR {
                             next_origin = normalize_read_origin(src0_origin);
+                            next_cbv_off = src0_cbv_off;
                         } else if let Some(imm) = c1 {
                             next_origin = apply_or_const(src0_origin, imm, inst_idx);
+                            if imm == 0 {
+                                next_cbv_off = src0_cbv_off;
+                            }
                         } else if let Some(imm) = c0 {
                             next_origin = apply_or_const(src1_origin, imm, inst_idx);
+                            if imm == 0 {
+                                next_cbv_off = src1_cbv_off;
+                            }
                         } else if is_const_src(*ssrc0, &state.origins)
                             && is_const_src(*ssrc1, &state.origins)
                         {
@@ -2352,8 +2681,10 @@ fn step_origin_state(
                             next_origin = apply_or_const(src0_origin, !m, inst_idx);
                         } else if *op == 0x12 && state.pending_xor.is_none() && c1 == Some(0) {
                             next_origin = normalize_read_origin(src0_origin);
+                            next_cbv_off = src0_cbv_off;
                         } else if *op == 0x12 && state.pending_xor.is_none() && c0 == Some(0) {
                             next_origin = normalize_read_origin(src1_origin);
+                            next_cbv_off = src1_cbv_off;
                         } else if *op == 0x12
                             && *ssrc0 <= MAX_TRACKED_SGPR
                             && *ssrc1 <= MAX_TRACKED_SGPR
@@ -2556,6 +2887,7 @@ fn step_origin_state(
                         } else if let Some(v0) = c0 {
                             let delta = (v0 as i32).wrapping_shl(shift);
                             next_origin = apply_const_offset(src1_origin, delta);
+                            next_cbv_off = src1_cbv_off.and_then(|m| m.add_const_offset(delta));
                         } else {
                             let scaled = scale_user_sgpr_by_shift(src0_origin, shift);
                             if let SgprOrigin::ScaledLaneIndex(h) = scaled
@@ -2893,6 +3225,7 @@ fn step_origin_state(
                     )
                 };
                 state.set_sgpr_origin_with_reason(*sdst, next_origin, sop2_reason);
+                cbv_byte_off.set(*sdst, next_cbv_off);
                 update_sop2_u32_lane_aux(
                     aux,
                     *op,
@@ -2979,6 +3312,11 @@ fn step_origin_state(
             } else {
                 SgprOrigin::Unknown
             };
+            let soffset_cbv_byte_offset = if is_dynamic {
+                cbv_byte_off.get(*soffset)
+            } else {
+                None
+            };
             let soffset_is_lane = is_dynamic && is_lane_derived_sgpr(state, aux, *soffset);
 
             if matches!(*op, 0x08..=0x0C) {
@@ -3016,6 +3354,7 @@ fn step_origin_state(
                                     },
                                 );
                                 aux.clear(reg);
+                                cbv_byte_off.clear(reg);
                                 clear_pending_xor_if(state, reg);
                             }
                         }
@@ -3034,6 +3373,7 @@ fn step_origin_state(
                                     UnresolvedReason::DescriptorLoadedFromCbvOrBuffer,
                                 );
                                 aux.clear(reg);
+                                cbv_byte_off.clear(reg);
                                 clear_pending_xor_if(state, reg);
                             }
                         }
@@ -3237,6 +3577,46 @@ fn step_origin_state(
                                 load_dwords: 0,
                             });
                         }
+                        SgprOrigin::IndexedCbvPtr {
+                            def_inst_idx,
+                            cbv,
+                            base_byte_offset,
+                            ..
+                        } => match cbv {
+                            CbvRefSource::RootDescriptor { user_sgpr } => {
+                                col.direct_root_cbvs.push(DirectRootCbvLoad {
+                                    inst_idx,
+                                    user_sgpr,
+                                    is_32bit_table_ptr: base_hi_is_const,
+                                    const_byte_offset: None,
+                                    ptr_byte_offset: base_byte_offset as i32,
+                                    load_dwords: 0,
+                                });
+                            }
+                            CbvRefSource::Table {
+                                user_sgpr,
+                                table_byte_offset,
+                            } => {
+                                let key = CbvKey {
+                                    base_sbase: 0,
+                                    user_sgpr: Some(user_sgpr),
+                                    table_offset: Some(table_byte_offset as i32),
+                                    dynamic_heap: None,
+                                    cbv_indexed_heap: None,
+                                    lane_indexed_heap: None,
+                                };
+                                col.buffer_load_uses.push(BufferLoadUse {
+                                    inst_idx,
+                                    def_inst_idx,
+                                    cbv_key: Some(key),
+                                    source: Some(WgslBindingSource::Table {
+                                        user_sgpr,
+                                        table_byte_offset,
+                                    }),
+                                });
+                            }
+                            CbvRefSource::RootConstants { .. } => {}
+                        },
                         _ => {
                             let reason = classify_unresolved_descriptor(
                                 state,
@@ -3296,19 +3676,29 @@ fn step_origin_state(
                             (total >= 0 && total % 4 == 0).then_some((cbv, total as u32, index_offset))
                         } else if is_dynamic
                             && let Some((cbv, base_off)) = resolved_cbv_base
-                            && let SgprOrigin::ScaledUserSgpr {
-                                user_sgpr: idx_sgpr,
-                                stride,
-                                shift,
-                                byte_offset: scaled_off,
-                            } = soffset_origin
+                            && let Some((idx_sgpr, eff_stride, scaled_off)) = match soffset_origin {
+                                SgprOrigin::ScaledUserSgpr {
+                                    user_sgpr,
+                                    stride,
+                                    shift,
+                                    byte_offset,
+                                } if effective_heap_stride(stride, shift) >= 4
+                                    && effective_heap_stride(stride, shift) % 4 == 0 =>
+                                {
+                                    Some((
+                                        user_sgpr,
+                                        effective_heap_stride(stride, shift),
+                                        byte_offset,
+                                    ))
+                                }
+                                _ => soffset_cbv_byte_offset
+                                    .map(|m| (m.user_sgpr, 1u32, m.byte_offset)),
+                            }
                         {
-                            let eff_stride = effective_heap_stride(stride, shift);
                             let total = base_off
                                 .saturating_add(*offset)
                                 .saturating_add(scaled_off as i32);
-                            (eff_stride >= 4
-                                && eff_stride % 4 == 0
+                            (CbvRootIndexOffset::is_valid_stride(eff_stride)
                                 && scaled_off % 4 == 0
                                 && total >= 0
                                 && total % 4 == 0)
@@ -3504,6 +3894,7 @@ fn step_origin_state(
                                 UnresolvedReason::DescriptorLoadedFromCbvOrBuffer,
                             );
                             aux.sync(reg, next_orig, false);
+                            cbv_byte_off.clear(reg);
                             clear_pending_xor_if(state, reg);
                         }
                     }
@@ -3553,6 +3944,7 @@ fn step_origin_state(
                                     UnresolvedReason::DescriptorLoadedFromCbvOrBuffer,
                                 );
                                 aux.clear(reg);
+                                cbv_byte_off.clear(reg);
                                 clear_pending_xor_if(state, reg);
                             }
                         }
@@ -3597,7 +3989,7 @@ fn step_origin_state(
                                 user_sgpr: index_user_sgpr,
                                 byte_offset: 0,
                             },
-                        ) => Some(DynamicHeapOrigin {
+                        ) if soffset_cbv_byte_offset.is_none() => Some(DynamicHeapOrigin {
                             base_user_sgpr,
                             stride: 1,
                             index_user_sgpr,
@@ -4221,6 +4613,7 @@ fn step_origin_state(
                             default_sload_reason,
                         );
                         aux.clear(reg);
+                        cbv_byte_off.clear(reg);
                         clear_pending_xor_if(state, reg);
                     }
                 }
@@ -4655,20 +5048,22 @@ fn step_origin_state(
                                 );
                             }
                         }
-                    } else if let SgprOrigin::ScaledUserSgpr {
-                        user_sgpr: idx_sgpr,
-                        stride,
-                        shift,
-                        byte_offset: scaled_off,
-                    } = soffset_origin
-                        && effective_heap_stride(stride, shift) > 0
-                        && effective_heap_stride(stride, shift) % 4 == 0
-                        && matches!(
-                            base_origin,
-                            SgprOrigin::UserTable { .. } | SgprOrigin::TableDesc { .. }
-                        )
-                    {
-                        let eff_stride = effective_heap_stride(stride, shift);
+                    } else if let Some((idx_sgpr, eff_stride, scaled_off)) = match soffset_origin {
+                        SgprOrigin::ScaledUserSgpr {
+                            user_sgpr,
+                            stride,
+                            shift,
+                            byte_offset,
+                        } if effective_heap_stride(stride, shift) > 0
+                            && effective_heap_stride(stride, shift) % 4 == 0 =>
+                        {
+                            Some((user_sgpr, effective_heap_stride(stride, shift), byte_offset))
+                        }
+                        _ => soffset_cbv_byte_offset.map(|m| (m.user_sgpr, 1u32, m.byte_offset)),
+                    } && matches!(
+                        base_origin,
+                        SgprOrigin::UserTable { .. } | SgprOrigin::TableDesc { .. }
+                    ) {
                         let indexed = match base_origin {
                             SgprOrigin::UserTable {
                                 user_sgpr,
@@ -4847,6 +5242,7 @@ fn step_origin_state(
                                 UnresolvedReason::VgprSpillUntracked,
                             );
                             aux.sync(sd, restored, spilled_lane);
+                            cbv_byte_off.clear(sd);
                             clear_pending_xor_if(state, sd);
                         }
                     }
@@ -4885,6 +5281,7 @@ fn step_origin_state(
                 if dst <= MAX_TRACKED_SGPR {
                     state.set_sgpr_origin(dst, SgprOrigin::Unknown);
                     aux.clear(dst);
+                    cbv_byte_off.clear(dst);
                     clear_pending_xor_if(state, dst);
                     if !is_wave32
                         && dst <= MAX_TRACKED_SGPR_PAIR
@@ -4893,6 +5290,7 @@ fn step_origin_state(
                     {
                         state.set_sgpr_origin(hi, SgprOrigin::Unknown);
                         aux.clear(hi);
+                        cbv_byte_off.clear(hi);
                         clear_pending_xor_if(state, hi);
                     }
                 }
@@ -4932,10 +5330,12 @@ fn step_origin_state(
             if vop2_is_co_ci(*op) {
                 state.set_sgpr_origin(106, SgprOrigin::Unknown);
                 aux.clear(106);
+                cbv_byte_off.clear(106);
                 clear_pending_xor_if(state, 106);
                 if !is_wave32 {
                     state.set_sgpr_origin(107, SgprOrigin::Unknown);
                     aux.clear(107);
+                    cbv_byte_off.clear(107);
                     clear_pending_xor_if(state, 107);
                 }
             }
@@ -4993,6 +5393,7 @@ fn step_origin_state(
                 if sd7 <= MAX_TRACKED_SGPR {
                     state.set_sgpr_origin(sd7, SgprOrigin::Unknown);
                     aux.clear(sd7);
+                    cbv_byte_off.clear(sd7);
                     clear_pending_xor_if(state, sd7);
                     if !is_wave32
                         && sd7 % 2 == 0
@@ -5000,6 +5401,7 @@ fn step_origin_state(
                     {
                         state.set_sgpr_origin(hi, SgprOrigin::Unknown);
                         aux.clear(hi);
+                        cbv_byte_off.clear(hi);
                         clear_pending_xor_if(state, hi);
                     }
                 }
@@ -5010,6 +5412,7 @@ fn step_origin_state(
                     if sd <= MAX_TRACKED_SGPR {
                         state.set_sgpr_origin(sd, SgprOrigin::Unknown);
                         aux.clear(sd);
+                        cbv_byte_off.clear(sd);
                         clear_pending_xor_if(state, sd);
                         if !is_wave32
                             && sd % 2 == 0
@@ -5017,6 +5420,7 @@ fn step_origin_state(
                         {
                             state.set_sgpr_origin(hi, SgprOrigin::Unknown);
                             aux.clear(hi);
+                            cbv_byte_off.clear(hi);
                             clear_pending_xor_if(state, hi);
                         }
                     }
@@ -5068,6 +5472,7 @@ fn step_origin_state(
                         UnresolvedReason::VgprSpillUntracked,
                     );
                     aux.sync(sd, restored, spilled_lane);
+                    cbv_byte_off.clear(sd);
                     clear_pending_xor_if(state, sd);
                 }
             } else if *op == 0x1E5 {
@@ -5169,6 +5574,7 @@ fn step_origin_state(
                     };
                     state.set_sgpr_origin_with_reason(sd, restored, reason);
                     aux.sync(sd, restored, spilled_lane);
+                    cbv_byte_off.clear(sd);
                     clear_pending_xor_if(state, sd);
                 }
             } else {
@@ -6862,7 +7268,10 @@ pub(super) fn analyze_vsharp_indirections(
     // chained `if/else` diamonds converge linearly without burning the per-block visit budget.
     let mut block_in: Vec<Option<OriginState>> = vec![None; num_blocks];
     let mut block_aux_in: Vec<LaneAuxState> = vec![LaneAuxState::default(); num_blocks];
-    let mut guard_ft_in: Vec<Option<(OriginState, LaneAuxState)>> = vec![None; guard_slot_count];
+    let mut block_cbv_byte_off_in: Vec<CbvByteOffsetState> =
+        vec![CbvByteOffsetState::default(); num_blocks];
+    let mut guard_ft_in: Vec<Option<(OriginState, LaneAuxState, CbvByteOffsetState)>> =
+        vec![None; guard_slot_count];
     let mut visits: Vec<u8> = vec![0; num_blocks];
     let mut worklist: BTreeSet<BlockId> = BTreeSet::new();
     let mut pass1_def_aliases: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
@@ -6896,6 +7305,7 @@ pub(super) fn analyze_vsharp_indirections(
         };
         state.clone_from(in_state);
         let mut aux = block_aux_in.get(bid).copied().unwrap_or_default();
+        let mut cbv_byte_off = block_cbv_byte_off_in.get(bid).copied().unwrap_or_default();
         for inst_idx in block.instr_range.clone() {
             let Some(inst) = active.get(inst_idx) else {
                 continue;
@@ -6904,6 +7314,7 @@ pub(super) fn analyze_vsharp_indirections(
                 shader_bytes,
                 &mut state,
                 &mut aux,
+                &mut cbv_byte_off,
                 &spill_map,
                 inst_idx,
                 inst,
@@ -6914,9 +7325,12 @@ pub(super) fn analyze_vsharp_indirections(
         }
         let cur_guard = block_guards.get(bid).copied().flatten();
         let guard_ft_out = if let Some(guard) = cur_guard {
-            if let Some((ft_in_s, ft_in_a)) = guard_ft_in.get(guard.slot).and_then(Option::as_ref) {
+            if let Some((ft_in_s, ft_in_a, ft_in_c)) =
+                guard_ft_in.get(guard.slot).and_then(Option::as_ref)
+            {
                 let mut ft_s = ft_in_s.clone();
                 let mut ft_a = *ft_in_a;
+                let mut ft_c = *ft_in_c;
                 for inst_idx in block.instr_range.clone() {
                     let Some(inst) = active.get(inst_idx) else {
                         continue;
@@ -6925,6 +7339,7 @@ pub(super) fn analyze_vsharp_indirections(
                         shader_bytes,
                         &mut ft_s,
                         &mut ft_a,
+                        &mut ft_c,
                         &spill_map,
                         inst_idx,
                         inst,
@@ -6933,7 +7348,7 @@ pub(super) fn analyze_vsharp_indirections(
                         None,
                     );
                 }
-                Some((ft_s, ft_a))
+                Some((ft_s, ft_a, ft_c))
             } else {
                 None
             }
@@ -6952,15 +7367,18 @@ pub(super) fn analyze_vsharp_indirections(
             if cfg.blocks.get(succ).is_none_or(|b| b.synthetic_exit) {
                 continue;
             }
-            let (src_state, mut src_aux): (&OriginState, LaneAuxState) =
-                if cur_guard.is_some_and(|g| g.fallthrough == succ) {
-                    let Some((ref ft_s, ft_a)) = guard_ft_out else {
-                        continue;
-                    };
-                    (ft_s, ft_a)
-                } else {
-                    (&state, aux)
+            let (src_state, mut src_aux, src_cbv_off): (
+                &OriginState,
+                LaneAuxState,
+                CbvByteOffsetState,
+            ) = if cur_guard.is_some_and(|g| g.fallthrough == succ) {
+                let Some((ref ft_s, ft_a, ft_c)) = guard_ft_out else {
+                    continue;
                 };
+                (ft_s, ft_a, ft_c)
+            } else {
+                (&state, aux, cbv_byte_off)
+            };
             if let Terminator::CondBranch {
                 kind: kind @ (BranchKind::Scc0 | BranchKind::Scc1),
                 target,
@@ -7055,18 +7473,30 @@ pub(super) fn analyze_vsharp_indirections(
                     if let Some(succ_aux) = block_aux_in.get_mut(succ) {
                         *succ_aux = src_aux;
                     }
+                    if let Some(succ_cbv_off) = block_cbv_byte_off_in.get_mut(succ) {
+                        *succ_cbv_off = src_cbv_off;
+                    }
                     true
                 }
                 Some(existing) => {
                     let aux_changed = block_aux_in.get_mut(succ).is_some_and(|succ_aux| {
                         succ_aux.join_from(&existing.origins, &src_aux, &edge_state_ref.origins)
                     });
+                    let cbv_off_changed = block_cbv_byte_off_in
+                        .get_mut(succ)
+                        .is_some_and(|succ_cbv_off| {
+                            succ_cbv_off.join_from(
+                                &existing.origins,
+                                &src_cbv_off,
+                                &edge_state_ref.origins,
+                            )
+                        });
                     let state_changed = existing.join_from(
                         edge_state_ref,
                         &mut pass1_def_aliases,
                         &mut pass1_divergent_def_aliases,
                     );
-                    aux_changed || state_changed
+                    aux_changed || cbv_off_changed || state_changed
                 }
             };
             if let Some(succ_guard) = block_guards.get(succ).copied().flatten()
@@ -7075,13 +7505,18 @@ pub(super) fn analyze_vsharp_indirections(
             {
                 let ft_changed = match ft_slot {
                     None => {
-                        *ft_slot = Some((edge_state_ref.clone(), src_aux));
+                        *ft_slot = Some((edge_state_ref.clone(), src_aux, src_cbv_off));
                         true
                     }
-                    Some((ft_existing, ft_aux_existing)) => {
+                    Some((ft_existing, ft_aux_existing, ft_cbv_off_existing)) => {
                         let a_chg = ft_aux_existing.join_from(
                             &ft_existing.origins,
                             &src_aux,
+                            &edge_state_ref.origins,
+                        );
+                        let c_chg = ft_cbv_off_existing.join_from(
+                            &ft_existing.origins,
+                            &src_cbv_off,
                             &edge_state_ref.origins,
                         );
                         let s_chg = ft_existing.join_from(
@@ -7089,7 +7524,7 @@ pub(super) fn analyze_vsharp_indirections(
                             &mut pass1_def_aliases,
                             &mut pass1_divergent_def_aliases,
                         );
-                        a_chg || s_chg
+                        a_chg || c_chg || s_chg
                     }
                 };
                 if ft_changed {
@@ -7118,6 +7553,7 @@ pub(super) fn analyze_vsharp_indirections(
             .and_then(Option::take)
             .unwrap_or_else(|| entry_state.clone());
         let mut aux = block_aux_in.get(bid).copied().unwrap_or_default();
+        let mut cbv_byte_off = block_cbv_byte_off_in.get(bid).copied().unwrap_or_default();
         for inst_idx in block.instr_range.clone() {
             let Some(inst) = active.get(inst_idx) else {
                 continue;
@@ -7126,6 +7562,7 @@ pub(super) fn analyze_vsharp_indirections(
                 shader_bytes,
                 &mut state,
                 &mut aux,
+                &mut cbv_byte_off,
                 &spill_map,
                 inst_idx,
                 inst,
@@ -7312,5 +7749,447 @@ pub(super) fn analyze_vsharp_indirections(
     }
 
     out
+}
+
+#[cfg(test)]
+mod cbv_byte_stride_tests {
+    use super::*;
+    use crate::convert::ShaderStage;
+    use crate::rdna2_to_wgsl::{
+        Rdna2StageOverride, Rdna2TranslateOptions, translate_rdna2_to_wgsl,
+    };
+    use crate::reflect::{
+        SidecarBuildOptions, SidecarStageInput, StageReflectionSidecar,
+        validate_bindless_binding_strides,
+    };
+
+    fn enc_sop1(op: u8, sdst: u8, ssrc0: u8) -> u32 {
+        (0b1011_1110_1u32 << 23)
+            | (u32::from(sdst & 0x7F) << 16)
+            | (u32::from(op) << 8)
+            | u32::from(ssrc0)
+    }
+
+    fn enc_sopk(op: u8, sdst: u8, simm16: i16) -> u32 {
+        (0b1011u32 << 28)
+            | (u32::from(op & 0x1F) << 23)
+            | (u32::from(sdst & 0x7F) << 16)
+            | u32::from(simm16 as u16)
+    }
+
+    fn enc_sop2(op: u8, sdst: u8, ssrc0: u8, ssrc1: u8) -> u32 {
+        (0b10u32 << 30)
+            | (u32::from(op & 0x7F) << 23)
+            | (u32::from(sdst & 0x7F) << 16)
+            | (u32::from(ssrc1) << 8)
+            | u32::from(ssrc0)
+    }
+
+    fn enc_sopp(op: u8, simm16: u16) -> u32 {
+        (0b1011_1111_1u32 << 23) | (u32::from(op & 0x7F) << 16) | u32::from(simm16)
+    }
+
+    fn enc_smem(op: u8, sdata: u8, sbase: u8, soffset: u8, offset: i32) -> [u32; 2] {
+        let w0 = (0b1111_01u32 << 26)
+            | (u32::from(op) << 18)
+            | (u32::from(sdata & 0x7F) << 6)
+            | u32::from(sbase & 0x3F);
+        let w1 = (u32::from(soffset & 0x7F) << 25) | ((offset as u32) & 0x001F_FFFF);
+        [w0, w1]
+    }
+
+    fn enc_mimg_load(vaddr: u8, vdata: u8, srsrc: u8) -> [u32; 2] {
+        let w0 = (0b1111_00u32 << 26) | (0xFu32 << 8) | (1u32 << 3);
+        let w1 = (u32::from(srsrc & 0x1F) << 16) | (u32::from(vdata) << 8) | u32::from(vaddr);
+        [w0, w1]
+    }
+
+    fn enc_mimg_sample_lz(vaddr: u8, vdata: u8, srsrc: u8, ssamp: u8) -> [u32; 2] {
+        let w0 = (0b1111_00u32 << 26) | (0x27u32 << 18) | (0xFu32 << 8) | (1u32 << 3);
+        let w1 = (u32::from(ssamp & 0x1F) << 21)
+            | (u32::from(srsrc & 0x1F) << 16)
+            | (u32::from(vdata) << 8)
+            | u32::from(vaddr);
+        [w0, w1]
+    }
+
+    fn enc_exp_mrt0(v0: u8, v1: u8, v2: u8, v3: u8) -> [u32; 2] {
+        // EXP: target=0 (mrt0), en=0xF, done=1
+        let w0 = (0b1111_10u32 << 26) | (1u32 << 11) | 0xFu32;
+        let w1 = u32::from(v0)
+            | (u32::from(v1) << 8)
+            | (u32::from(v2) << 16)
+            | (u32::from(v3) << 24);
+        [w0, w1]
+    }
+
+    fn translate_stage(
+        words: &[u32],
+        stage: Rdna2StageOverride,
+    ) -> crate::rdna2_to_wgsl::Rdna2WgslOutput {
+        let mut bytes = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        translate_rdna2_to_wgsl(
+            &bytes,
+            &Rdna2TranslateOptions {
+                stage,
+                ..Rdna2TranslateOptions::default()
+            },
+        )
+        .expect("RDNA2 translation should succeed")
+    }
+
+    fn assert_naga_and_sidecar_valid(
+        out: &crate::rdna2_to_wgsl::Rdna2WgslOutput,
+        stage: ShaderStage,
+    ) {
+        assert!(out.naga_validated, "WGSL:\n{}", out.wgsl);
+        let module = naga::front::wgsl::parse_str(&out.wgsl).expect("WGSL must parse in Naga");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator
+            .validate(&module)
+            .expect("WGSL must pass Naga round-trip validation");
+
+        let stride_violations = validate_bindless_binding_strides(&out.bindings);
+        assert!(
+            stride_violations.is_empty(),
+            "expected 0 bindless stride violations, got: {stride_violations:?}"
+        );
+
+        let sidecar = StageReflectionSidecar::build(
+            &[SidecarStageInput {
+                hash: 0x0000_0000_0000_c001,
+                stage,
+                bindings: &out.bindings,
+                vertex_input_mode: &out.binding_summary.vertex_input_mode,
+                vertex_inputs: &out.vertex_inputs,
+                mesh_output: out.mesh_output,
+                rt_arena: out.rt_arena,
+                ro_pack: out.ro_pack.as_ref(),
+                st_spill: out.st_spill.as_ref(),
+                rect_list_expanded: out.rect_list_expanded,
+                vs_outputs: &out.vs_outputs,
+                ps_inputs: &out.ps_inputs,
+            }],
+            &SidecarBuildOptions::default(),
+        );
+        let sidecar_errors = sidecar.validate();
+        assert!(
+            sidecar_errors.is_empty(),
+            "expected 0 sidecar validation errors, got: {sidecar_errors:?}"
+        );
+    }
+
+    #[test]
+    fn pixel_and_neg4_cbv_indexed_texture_and_sampler_emit_stride_1() {
+        // Pixel stage (user data starts at s8):
+        //   s[12:13] = resource heap base from s9
+        //   s[14:15] = sampler heap base from s10
+        //   s[16:19] = CBV V# from Table(s8, 0)
+        //   s_and_b32 s20, s11, -4                         ; root-constant byte offset (stride = 1)
+        //   s_buffer_load_dwordx2 s[24:25], s[16:19], s20  ; s24 @ +0, s25 @ +4
+        //   s_lshl_b32 s24, s24, 5                         ; T# stride 32
+        //   s_lshl_b32 s25, s25, 4                         ; S# stride 16
+        //   s_load_dwordx8 s[32:39], s[12:13], s24
+        //   s_load_dwordx4 s[40:43], s[14:15], s25
+        //   image_sample_lz v[4:7], v0, s[32:39], s[40:43]
+        //   exp mrt0, v4, v5, v6, v7 done
+        let mut w = Vec::new();
+        w.push(enc_sop1(0x03, 12, 9));
+        w.push(enc_sop1(0x03, 13, 0x80));
+        w.push(enc_sop1(0x03, 14, 10));
+        w.push(enc_sop1(0x03, 15, 0x80));
+        w.extend_from_slice(&enc_smem(0x02, 16, 4, 0x7D, 0)); // sbase=4 -> s[8:9]
+        w.push(enc_sop2(0x0E, 20, 11, 196)); // s_and_b32 s20, s11, -4 (inline -4 = 196)
+        w.extend_from_slice(&enc_smem(0x09, 24, 8, 20, 0)); // s_buffer_load_dwordx2 s[24:25], s[16:19], s20
+        w.push(enc_sop2(0x1E, 24, 24, 128 + 5));
+        w.push(enc_sop2(0x1E, 25, 25, 128 + 4));
+        w.extend_from_slice(&enc_smem(0x03, 32, 6, 24, 0)); // T# from s[12:13]
+        w.extend_from_slice(&enc_smem(0x02, 40, 7, 25, 0)); // S# from s[14:15]
+        w.extend_from_slice(&enc_mimg_sample_lz(0, 4, 8, 10));
+        w.extend_from_slice(&enc_exp_mrt0(4, 5, 6, 7));
+        w.push(enc_sopp(0x01, 0));
+
+        let out = translate_stage(&w, Rdna2StageOverride::Pixel);
+        assert_naga_and_sidecar_valid(&out, ShaderStage::Fragment);
+
+        let tex = out
+            .bindings
+            .iter()
+            .find(|b| b.kind == "texture_2d")
+            .expect("expected texture_2d binding");
+        assert_eq!(
+            tex.source,
+            Some(WgslBindingSource::CbvIndexedResourceHeap(
+                CbvIndexedHeapSource {
+                    cbv: CbvRefSource::Table {
+                        user_sgpr: 8,
+                        table_byte_offset: 0,
+                    },
+                    byte_offset: 0,
+                    shift: 5,
+                    bit_offset: 0,
+                    mask: u32::MAX,
+                    stride: 32,
+                    index_offset: Some(CbvRootIndexOffset {
+                        user_sgpr: 11,
+                        stride: 1,
+                    }),
+                }
+            ))
+        );
+        assert_eq!(tex.unresolved_reason, None);
+
+        let samp = out
+            .bindings
+            .iter()
+            .find(|b| b.kind == "sampler")
+            .expect("expected sampler binding");
+        assert_eq!(
+            samp.source,
+            Some(WgslBindingSource::CbvIndexedSamplerHeap(
+                CbvIndexedHeapSource {
+                    cbv: CbvRefSource::Table {
+                        user_sgpr: 8,
+                        table_byte_offset: 0,
+                    },
+                    byte_offset: 4,
+                    shift: 4,
+                    bit_offset: 0,
+                    mask: u32::MAX,
+                    stride: 16,
+                    index_offset: Some(CbvRootIndexOffset {
+                        user_sgpr: 11,
+                        stride: 1,
+                    }),
+                }
+            ))
+        );
+        assert_eq!(samp.unresolved_reason, None);
+    }
+
+    #[test]
+    fn commuted_literal_mask_and_const_adds_accumulate_cb_byte_offset() {
+        // Tests commuted literal `0xFFFF_FFFC` + `s_add_u32` + `s_addk_i32` + `s_mov_b32` +
+        // `s_buffer_load_dword offset:8`: total cb_byte_offset = 16 + 12 + 8 = 36, stride = 1.
+        let mut w = Vec::new();
+        w.push(enc_sop1(0x03, 12, 9));
+        w.push(enc_sop1(0x03, 13, 0x80));
+        w.extend_from_slice(&enc_smem(0x02, 16, 4, 0x7D, 0)); // CBV V# from Table(s8, 0)
+        w.push(enc_sop2(0x0E, 20, 0xFF, 11)); // s_and_b32 s20, 0xFFFFFFFC, s11 (commuted!)
+        w.push(0xFFFF_FFFC);
+        w.push(enc_sop2(0x00, 20, 20, 128 + 16)); // s_add_u32 s20, s20, 16
+        w.push(enc_sopk(0x0F, 20, 12)); // s_addk_i32 s20, 12
+        w.push(enc_sop1(0x03, 21, 20)); // s_mov_b32 s21, s20
+        w.extend_from_slice(&enc_smem(0x08, 24, 8, 21, 8)); // s_buffer_load_dword s24, s[16:19], s21 offset:8
+        w.push(enc_sop2(0x1E, 24, 24, 128 + 5));
+        w.extend_from_slice(&enc_smem(0x03, 32, 6, 24, 0));
+        w.extend_from_slice(&enc_mimg_load(0, 4, 8));
+        w.extend_from_slice(&enc_exp_mrt0(4, 5, 6, 7));
+        w.push(enc_sopp(0x01, 0));
+
+        let out = translate_stage(&w, Rdna2StageOverride::Pixel);
+        assert_naga_and_sidecar_valid(&out, ShaderStage::Fragment);
+
+        let tex = out
+            .bindings
+            .iter()
+            .find(|b| b.kind == "texture_2d")
+            .expect("expected texture_2d binding");
+        assert_eq!(
+            tex.source,
+            Some(WgslBindingSource::CbvIndexedResourceHeap(
+                CbvIndexedHeapSource {
+                    cbv: CbvRefSource::Table {
+                        user_sgpr: 8,
+                        table_byte_offset: 0,
+                    },
+                    byte_offset: 36,
+                    shift: 5,
+                    bit_offset: 0,
+                    mask: u32::MAX,
+                    stride: 32,
+                    index_offset: Some(CbvRootIndexOffset {
+                        user_sgpr: 11,
+                        stride: 1,
+                    }),
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn andn2_3_and_indexed_cbv_ptr_add_emit_stride_1() {
+        // `s_andn2_b32 s20, s11, 3` (`s11 & ~3`) added into a 2-level CBV base VA (`TableDesc`)
+        // via `s_add_u32` + `s_addc_u32` -> `IndexedCbvPtr` with `stride: 1` -> `s_load_dword`.
+        let mut w = Vec::new();
+        w.push(enc_sop1(0x03, 12, 9));
+        w.push(enc_sop1(0x03, 13, 0x80));
+        w.extend_from_slice(&enc_smem(0x01, 16, 4, 0x7D, 0)); // s_load_dwordx2 s[16:17], s[8:9], 0 (CBV ptr)
+        w.push(enc_sop2(0x14, 20, 11, 128 + 3)); // s_andn2_b32 s20, s11, 3
+        w.push(enc_sop2(0x00, 16, 16, 20)); // s_add_u32 s16, s16, s20 -> IndexedCbvPtr(stride=1)
+        w.push(enc_sop2(0x04, 17, 17, 128)); // s_addc_u32 s17, s17, 0
+        w.extend_from_slice(&enc_smem(0x00, 24, 8, 0x7D, 16)); // s_load_dword s24, s[16:17], 16
+        w.push(enc_sop2(0x1E, 24, 24, 128 + 5));
+        w.extend_from_slice(&enc_smem(0x03, 32, 6, 24, 0));
+        w.extend_from_slice(&enc_mimg_load(0, 4, 8));
+        w.extend_from_slice(&enc_exp_mrt0(4, 5, 6, 7));
+        w.push(enc_sopp(0x01, 0));
+
+        let out = translate_stage(&w, Rdna2StageOverride::Pixel);
+        assert_naga_and_sidecar_valid(&out, ShaderStage::Fragment);
+
+        let tex = out
+            .bindings
+            .iter()
+            .find(|b| b.kind == "texture_2d")
+            .expect("expected texture_2d binding");
+        assert_eq!(
+            tex.source,
+            Some(WgslBindingSource::CbvIndexedResourceHeap(
+                CbvIndexedHeapSource {
+                    cbv: CbvRefSource::Table {
+                        user_sgpr: 8,
+                        table_byte_offset: 0,
+                    },
+                    byte_offset: 16,
+                    shift: 5,
+                    bit_offset: 0,
+                    mask: u32::MAX,
+                    stride: 32,
+                    index_offset: Some(CbvRootIndexOffset {
+                        user_sgpr: 11,
+                        stride: 1,
+                    }),
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn negative_invalid_masks_unmasked_unaligned_and_system_sgpr_do_not_emit_stride_1() {
+        // 1. Invalid masks: -3 (0xFFFFFFFD), -2 (0xFFFFFFFE), -8 (0xFFFFFFF8) must NOT match stride=1.
+        for bad_mask in [0xFFFF_FFFDu32, 0xFFFF_FFFEu32, 0xFFFF_FFF8u32] {
+            let mut w = Vec::new();
+            w.push(enc_sop1(0x03, 12, 9));
+            w.push(enc_sop1(0x03, 13, 0x80));
+            w.extend_from_slice(&enc_smem(0x02, 16, 4, 0x7D, 0));
+            w.push(enc_sop2(0x0E, 20, 11, 0xFF));
+            w.push(bad_mask);
+            w.extend_from_slice(&enc_smem(0x08, 24, 8, 20, 0));
+            w.push(enc_sop2(0x1E, 24, 24, 128 + 5));
+            w.extend_from_slice(&enc_smem(0x03, 32, 6, 24, 0));
+            w.extend_from_slice(&enc_mimg_load(0, 4, 8));
+            w.extend_from_slice(&enc_exp_mrt0(4, 5, 6, 7));
+            w.push(enc_sopp(0x01, 0));
+
+            let out = translate_stage(&w, Rdna2StageOverride::Pixel);
+            assert_naga_and_sidecar_valid(&out, ShaderStage::Fragment);
+            let tex = out
+                .bindings
+                .iter()
+                .find(|b| b.kind == "texture_2d")
+                .expect("expected texture_2d binding");
+            assert_eq!(
+                tex.source, None,
+                "mask {bad_mask:#010x} must NOT falsely emit stride=1"
+            );
+            assert_eq!(tex.unresolved_reason, Some("dynamic_offset_unbounded"));
+        }
+
+        // 2. Unaligned constant add (+2) after `s_and_b32 s11, -4` must NOT emit stride=1.
+        {
+            let mut w = Vec::new();
+            w.push(enc_sop1(0x03, 12, 9));
+            w.push(enc_sop1(0x03, 13, 0x80));
+            w.extend_from_slice(&enc_smem(0x02, 16, 4, 0x7D, 0));
+            w.push(enc_sop2(0x0E, 20, 11, 196)); // s_and_b32 s20, s11, -4
+            w.push(enc_sop2(0x00, 20, 20, 128 + 2)); // s_add_u32 s20, s20, 2 (misaligned!)
+            w.extend_from_slice(&enc_smem(0x08, 24, 8, 20, 0));
+            w.push(enc_sop2(0x1E, 24, 24, 128 + 5));
+            w.extend_from_slice(&enc_smem(0x03, 32, 6, 24, 0));
+            w.extend_from_slice(&enc_mimg_load(0, 4, 8));
+            w.extend_from_slice(&enc_exp_mrt0(4, 5, 6, 7));
+            w.push(enc_sopp(0x01, 0));
+
+            let out = translate_stage(&w, Rdna2StageOverride::Pixel);
+            assert_naga_and_sidecar_valid(&out, ShaderStage::Fragment);
+            let tex = out
+                .bindings
+                .iter()
+                .find(|b| b.kind == "texture_2d")
+                .expect("expected texture_2d binding");
+            assert_eq!(tex.source, None);
+            assert_eq!(tex.unresolved_reason, Some("dynamic_offset_unbounded"));
+        }
+
+        // 3. System SGPR (`s2`, below pixel user-data base s8) masked with -4 must NOT emit stride=1.
+        {
+            let mut w = Vec::new();
+            w.push(enc_sop1(0x03, 12, 9));
+            w.push(enc_sop1(0x03, 13, 0x80));
+            w.extend_from_slice(&enc_smem(0x02, 16, 4, 0x7D, 0));
+            w.push(enc_sop2(0x0E, 20, 2, 196)); // s_and_b32 s20, s2 (system SGPR!), -4
+            w.extend_from_slice(&enc_smem(0x08, 24, 8, 20, 0));
+            w.push(enc_sop2(0x1E, 24, 24, 128 + 5));
+            w.extend_from_slice(&enc_smem(0x03, 32, 6, 24, 0));
+            w.extend_from_slice(&enc_mimg_load(0, 4, 8));
+            w.extend_from_slice(&enc_exp_mrt0(4, 5, 6, 7));
+            w.push(enc_sopp(0x01, 0));
+
+            let out = translate_stage(&w, Rdna2StageOverride::Pixel);
+            assert_naga_and_sidecar_valid(&out, ShaderStage::Fragment);
+            let tex = out
+                .bindings
+                .iter()
+                .find(|b| b.kind == "texture_2d")
+                .expect("expected texture_2d binding");
+            assert_eq!(tex.source, None);
+            assert_eq!(tex.unresolved_reason, Some("dynamic_offset_unbounded"));
+        }
+    }
+
+    #[test]
+    fn cbv_byte_offset_state_join_is_monotonic() {
+        let m1 = CbvMaskedByteOffset {
+            user_sgpr: 11,
+            byte_offset: 16,
+        };
+        let m2 = CbvMaskedByteOffset {
+            user_sgpr: 11,
+            byte_offset: 32,
+        };
+        let mut dst = CbvByteOffsetState::default();
+        let mut src = CbvByteOffsetState::default();
+        src.set(20, Some(m1));
+
+        let mut dst_origins = [SgprOrigin::Unwritten; TRACKED_SGPR_COUNT];
+        let mut src_origins = [SgprOrigin::Unwritten; TRACKED_SGPR_COUNT];
+        src_origins[20] = SgprOrigin::UserTable {
+            user_sgpr: 11,
+            byte_offset: 16,
+        };
+
+        // Unwritten + Some(m1) -> Some(m1)
+        assert!(dst.join_from(&dst_origins, &src, &src_origins));
+        assert_eq!(dst.get(20), Some(m1));
+
+        // Same value on both non-Unwritten arms -> stable (no change)
+        dst_origins[20] = src_origins[20];
+        assert!(!dst.join_from(&dst_origins, &src, &src_origins));
+        assert_eq!(dst.get(20), Some(m1));
+
+        // Conflicting offset on another arm -> drops monotonically to None
+        src.set(20, Some(m2));
+        assert!(dst.join_from(&dst_origins, &src, &src_origins));
+        assert_eq!(dst.get(20), None);
+        // Joining again stays None (fixed point)
+        assert!(!dst.join_from(&dst_origins, &src, &src_origins));
+    }
 }
 

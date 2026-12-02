@@ -109,6 +109,7 @@
     VertexLayoutError,
     isPlainObject,
     isNonNegativeInt,
+    isValidCbvIndexStride,
     sanitizeNonNegativeInt,
     rememberBoundedNegativeKey,
     normalizeDiagnosticStage,
@@ -563,12 +564,7 @@
   function isNormalizedIndexOffset(idxOff) {
     if (!isPlainObject(idxOff)) return false;
     const userSgpr = idxOff.userSgpr !== undefined ? idxOff.userSgpr : idxOff.user_sgpr;
-    return (
-      isNonNegativeInt(userSgpr) &&
-      isNonNegativeInt(idxOff.stride) &&
-      idxOff.stride > 0 &&
-      idxOff.stride % 4 === 0
-    );
+    return isNonNegativeInt(userSgpr) && isValidCbvIndexStride(idxOff.stride);
   }
 
   function isNormalizedCbvSpec(spec) {
@@ -771,6 +767,9 @@
     const idxOff = spec.indexOffset !== undefined ? spec.indexOffset : spec.index_offset;
     if (idxOff) {
       const idxSgpr = idxOff.userSgpr !== undefined ? idxOff.userSgpr : idxOff.user_sgpr;
+      if (idxOff.stride === 1) {
+        return `[${spec.byteOffset} + (s${idxSgpr} & ~3)]`;
+      }
       return `[${spec.byteOffset} + s${idxSgpr} * ${idxOff.stride}]`;
     }
     return `[${spec.byteOffset}]`;
@@ -3309,6 +3308,8 @@
     parseStSpillLayout,
     parseReflectionManifest,
     parseStageReflectionSidecar,
+    isValidCbvIndexStride,
+    formatBindingSourceKey,
     buildBindGroupLayoutDescriptors,
     buildVertexBufferLayouts,
     diagnoseStageBindings,

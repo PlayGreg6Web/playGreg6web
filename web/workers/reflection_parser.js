@@ -497,6 +497,18 @@
     return typeof val === 'number' && Number.isSafeInteger(val) && val >= 0 && val <= U32_MAX;
   }
 
+  /**
+   * Whether an `index_offset.stride` value is valid under the shared sidecar/runtime ABI:
+   * `1` (dword-masked byte offset: `(root_const & ~3) + byte_offset`) or a positive
+   * multiple of 4 (`stride > 0 && stride % 4 === 0`).
+   *
+   * @param {unknown} val
+   * @returns {boolean}
+   */
+  function isValidCbvIndexStride(val) {
+    return isNonNegativeInt(val) && (val === 1 || (val > 0 && val % 4 === 0));
+  }
+
   function hasOwn(obj, key) {
     return Object.prototype.hasOwnProperty.call(obj, key);
   }
@@ -1974,9 +1986,9 @@
         );
       }
       const rawIdxStride = rawIndexOffset.stride;
-      if (!isNonNegativeInt(rawIdxStride) || rawIdxStride <= 0 || rawIdxStride % 4 !== 0) {
+      if (!isValidCbvIndexStride(rawIdxStride)) {
         throw new ManifestValidationError(
-          `index_offset.stride must be a positive dword-aligned (multiple of 4) uint32 safe integer, got ${JSON.stringify(rawIdxStride)}`,
+          `index_offset.stride must be 1 or a positive dword-aligned (multiple of 4) uint32 safe integer, got ${JSON.stringify(rawIdxStride)}`,
           resolveErrPath(path, `${subPrefix}.index_offset.stride`)
         );
       }
@@ -5700,6 +5712,7 @@
     // Hashing, normalization, lookup & interning helpers
     isPlainObject,
     isNonNegativeInt,
+    isValidCbvIndexStride,
     hasOwn,
     detachString,
     createCompactStringInterner,
