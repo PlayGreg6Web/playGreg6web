@@ -516,6 +516,49 @@ void test_stress_streaming_cycles_bounded_va_and_data_integrity() {
     CHECK(xmem_verify_compact_slab_invariants_for_testing());
 }
 
+// 6. One XMemMapPhysicalPagesScatter call over a long run of consecutive slots (how the title maps
+//    a large allocation): the slab for the run is sized for the pages still to come in the call, so
+//    each page moves about once. Before, the run outgrew its +4 MiB headroom every ~64 pages and was
+//    copied whole to a new slab each time (quadratic: ~2 GiB copied for a 128 MiB run, seconds of CPU).
+void test_single_scatter_call_long_run_moves_each_page_once() {
+    constexpr size_t kPages = 2048;  // 128 MiB
+    DeferredPoolFixture fx;
+    CHECK(fx.init(kPages));
+    const auto before = playgta6::os::scarlett::xmem_window_contiguity();
+    const uint64_t base = W + 4096 * k64K;
+    std::vector<uint64_t> vas(kPages);
+    for (size_t i = 0; i < kPages; ++i) {
+        vas[i] = base + i * k64K;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(vas.data(), kPages, fx.pfn.data()) == 1);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const auto after = playgta6::os::scarlett::xmem_window_contiguity();
+    const uint64_t moved = after.run_bytes_moved - before.run_bytes_moved;
+    const uint64_t relocations = after.run_relocations - before.run_relocations;
+    std::printf("  single scatter call, %zu pages: %.1f ms, %llu relocation(s), %llu MiB moved, slabs %llu MiB\n",
+                kPages, ms, static_cast<unsigned long long>(relocations),
+                static_cast<unsigned long long>(moved / MiB),
+                static_cast<unsigned long long>(xmem_compact_slab_bytes_for_testing() / MiB));
+    CHECK(g_violation == 0);
+    CHECK(relocations <= 2);
+    CHECK(moved <= 2 * kPages * k64K);
+    // The run's slab is sized for the run plus the usual headroom, not more.
+    CHECK(xmem_compact_slab_bytes_for_testing() <= kPages * k64K + 8 * MiB);
+    for (size_t i = 0; i < kPages; ++i) {
+        const uint32_t tag = 0x5C000000u | static_cast<uint32_t>(i);
+        CHECK(gw::copy_to_guest(vas[i], &tag, sizeof(tag)));
+    }
+    const uint8_t* h0 = static_cast<const uint8_t*>(gw::slot_host(base));
+    for (size_t i = 0; i < kPages; ++i) {
+        uint32_t got = 0;
+        CHECK(static_cast<const uint8_t*>(gw::slot_host(vas[i])) == h0 + i * k64K);
+        CHECK(gw::copy_from_guest(&got, vas[i], sizeof(got)));
+        CHECK(got == (0x5C000000u | static_cast<uint32_t>(i)));
+    }
+    CHECK(xmem_verify_compact_slab_invariants_for_testing());
+}
+
 }  // namespace
 
 int main() {
@@ -525,6 +568,7 @@ int main() {
     test_pass1_reclaim_before_growth_above_threshold_and_write_pin_safety();
     test_retired_frame_tight_grace_window();
     test_stress_streaming_cycles_bounded_va_and_data_integrity();
+    test_single_scatter_call_long_run_moves_each_page_once();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_compact_slab_reclaim: %d failure(s)\n", g_failures);
         return 1;

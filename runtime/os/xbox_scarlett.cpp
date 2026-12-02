@@ -266,6 +266,9 @@ struct XMemState {
     uint64_t run_breaks = 0;    // ... could not be kept contiguous
     uint64_t run_relocations = 0;  // whole runs moved to fresh frames (merges)
     bool keeping_runs = false;     // inside keep_window_run_locked (intermediate states are fine)
+    // Slots the current map_slots call maps right after the one being mapped, each one page further
+    // (the run keeps growing rightward): a relocation makes room for them too.
+    uint64_t run_grow_pages = 0;
     uint64_t run_bytes_moved = 0;
     // Guest VA -> handle of the page whose bytes live there after a frame swap (validated on use:
     // the page must still exist and have that home).
@@ -1696,11 +1699,17 @@ RelocateResult relocate_run_locked(XMemState& st,
         }
     }
 
-    uint64_t start = find_relocation_span_locked(st, frames, n, ps, member_positions, member_set);
+    // When the run grows rightward through one map_slots call (the title mapping a large allocation
+    // with one XMemMapPhysicalPagesScatter), make room for the pages still to come so they land
+    // next to it by place_at_locked. Otherwise the run outgrows its headroom every ~64 pages and is
+    // copied whole each time: quadratic (a 128 MiB run copied ~2.8 GiB and held the lock ~1 s).
+    const uint64_t span_n =
+        new_va == first + (n - 1) * ps && st.run_grow_pages != 0 ? n + st.run_grow_pages : n;
+    uint64_t start = find_relocation_span_locked(st, frames, span_n, ps, member_positions, member_set);
     if (start == 0) {
-        reclaim_retired_frames_locked(st, frames, n, ps, member_positions, member_set,
+        reclaim_retired_frames_locked(st, frames, span_n, ps, member_positions, member_set,
                                       /*safe_only=*/frames->pool_view_deferred);
-        start = find_relocation_span_locked(st, frames, n, ps, member_positions, member_set);
+        start = find_relocation_span_locked(st, frames, span_n, ps, member_positions, member_set);
     }
     if (start == 0 && frames->pool_view_deferred) {
         // Above the reclaim-before-grow threshold (1.5 GiB default), run a bounded pin-safe Pass-1
@@ -1708,9 +1717,9 @@ RelocateResult relocate_run_locked(XMemState& st,
         const uint64_t reclaim_threshold =
             g_compact_slab_reclaim_threshold_bytes.load(std::memory_order_relaxed);
         if (st.compact_slabs_total_bytes >= reclaim_threshold && !st.retired_frame_queue.empty()) {
-            reclaim_retired_frames_locked(st, frames, n, ps, member_positions, member_set,
+            reclaim_retired_frames_locked(st, frames, span_n, ps, member_positions, member_set,
                                           /*safe_only=*/false);
-            start = find_relocation_span_locked(st, frames, n, ps, member_positions, member_set);
+            start = find_relocation_span_locked(st, frames, span_n, ps, member_positions, member_set);
         }
     }
     if (start == 0 && frames->pool_view_deferred) {
@@ -1722,7 +1731,7 @@ RelocateResult relocate_run_locked(XMemState& st,
         // extra headroom capped at +4 MiB, and total compact_slabs strictly bounded by frames->size).
         constexpr uint64_t kMinCompactSlabBytes = uint64_t{8} << 20;       // 8 MiB (128 x 64 KiB)
         constexpr uint64_t kMaxCompactSlabExtraBytes = uint64_t{4} << 20;  // cap headroom at +4 MiB
-        const uint64_t run_bytes = n * ps;
+        const uint64_t run_bytes = span_n * ps;
         const uint64_t extra_bytes =
             std::min<uint64_t>(run_bytes / 2 + (uint64_t{1} << 20), kMaxCompactSlabExtraBytes);
         const uint64_t want_bytes =
@@ -1738,9 +1747,9 @@ RelocateResult relocate_run_locked(XMemState& st,
             if (slab_va == 0 && slab_bytes > run_bytes) {
                 // Arena headroom is tight: first try reclaiming remaining retired frames and
                 // releasing any empty slabs before falling back to an exact-fit run_bytes slab.
-                reclaim_retired_frames_locked(st, frames, n, ps, member_positions, member_set,
+                reclaim_retired_frames_locked(st, frames, span_n, ps, member_positions, member_set,
                                               /*safe_only=*/false);
-                start = find_relocation_span_locked(st, frames, n, ps, member_positions, member_set);
+                start = find_relocation_span_locked(st, frames, span_n, ps, member_positions, member_set);
                 if (start == 0) {
                     release_empty_compact_slabs_locked(st);
                     const uint64_t post_budget_left =
@@ -1758,14 +1767,17 @@ RelocateResult relocate_run_locked(XMemState& st,
                 insert_compact_slab_locked(st, slab_va, slab_bytes);
                 st.virtual_committed_bytes += slab_bytes;
                 st.update_peak_locked();
-                start = find_relocation_span_locked(st, frames, n, ps, member_positions, member_set);
+                start = find_relocation_span_locked(st, frames, span_n, ps, member_positions, member_set);
             }
         }
         if (start == 0) {
-            reclaim_retired_frames_locked(st, frames, n, ps, member_positions, member_set,
+            reclaim_retired_frames_locked(st, frames, span_n, ps, member_positions, member_set,
                                           /*safe_only=*/false);
-            start = find_relocation_span_locked(st, frames, n, ps, member_positions, member_set);
+            start = find_relocation_span_locked(st, frames, span_n, ps, member_positions, member_set);
         }
+    }
+    if (start == 0 && span_n != n) {
+        start = find_relocation_span_locked(st, frames, n, ps, member_positions, member_set);
     }
     if (start == 0) {
         return RelocateResult::Failed;
@@ -2542,6 +2554,14 @@ bool map_slots(const uint64_t* vas, size_t count, const uint64_t* pfns) {
     }
     bool ok = true;
     bool unmapped_any = false;
+    // grow[i]: how many of the following entries map the next 64 KiB slots in order (see
+    // XMemState::run_grow_pages).
+    std::vector<uint32_t> grow(pfns != nullptr ? count : 0, 0);
+    for (size_t i = grow.size(); i-- > 1;) {
+        if (pfns[i] != 0 && pfns[i - 1] != 0 && unmirror(vas[i]) == unmirror(vas[i - 1]) + kXMemPageSize64K) {
+            grow[i - 1] = grow[i] + 1;
+        }
+    }
     for (size_t i = 0; i < count; ++i) {
         const uint64_t va = unmirror(vas[i]);  // O37: a mirrored reservation's window VA
         const uint64_t handle = pfns == nullptr ? 0 : pfns[i];
@@ -2584,7 +2604,9 @@ bool map_slots(const uint64_t* vas, size_t count, const uint64_t* pfns) {
             } else {
                 uint64_t pin_first = 0;
                 uint64_t pin_last = 0;
+                st.run_grow_pages = grow.empty() ? 0 : grow[i];
                 const MapResult mr = map_slot_locked(st, va, *pit->second, &pin_first, &pin_last);
+                st.run_grow_pages = 0;
                 if (mr == MapResult::NeedWaitPin) {
                     lock.unlock();
                     guest_window::wait_other_thread_write_pins(pin_first, pin_last);
