@@ -108,7 +108,7 @@ void test_pinned_on_rows() {
     r = bp::resolve(trim, 0, true);  // an explicit `--dawn-trim off` survives
     CHECK(r.effective == 0 && r.source == bp::Source::Explicit);
 
-    const bp::Knob& share = knob("alias_share");  // #2660, env only, off by default
+    const bp::Knob& share = knob("alias_share");  // #2660, env only, on by default (#2419)
     CHECK(share.mode == bp::Mode::Set && share.value == 1);
     CHECK(share.flag == nullptr && share.env != nullptr && std::strcmp(share.env, "PG6_ALIAS_SHARE") == 0);
     r = bp::resolve(share, 0, false);

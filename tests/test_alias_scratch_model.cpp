@@ -1,7 +1,7 @@
 // AliasScratchPool (gpu/native_exec/alias_scratch_model.h): pure unit tests for the bounded
 // storage-alias scratch buffer pool (#2419, #663). Covers 1/4-step sub-bucket size classes,
 // per-dispatch reuse, idle-age eviction, soft-budget spike trimming (866 MiB -> <= 64 MiB),
-// borrowed-entry protection, and device-loss teardown. No GPU, no Dawn.
+// borrowed-entry protection, upsized reuse, and device-loss teardown. No GPU, no Dawn.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "gpu/native_exec/alias_scratch_model.h"
+#include "gpu/native_exec/view_alias_model.h"
 
 namespace {
 
@@ -314,7 +315,8 @@ void test_soft_budget_oldest_first_lru_order() {
     std::vector<MockBuffer> destroyed;
     auto on_destroy = [&](MockBuffer& b) { destroyed.push_back(b); };
 
-    // Allocate 32 MiB at frame 1, 48 MiB at frame 3, 40 MiB at frame 5 (total 120 MiB > 64 MiB).
+    // Allocate 32 MiB at frame 1, 48 MiB at frame 3, 56 MiB at frame 5 (total 136 MiB > 64 MiB; each larger than the
+    // last, so no request borrows an idle larger entry).
     pool.begin_dispatch();
     const MockBuffer f1 = pool.acquire(30 * kMiB, 1, factory);  // 32 MiB
     pool.end_dispatch();
@@ -324,26 +326,26 @@ void test_soft_budget_oldest_first_lru_order() {
     pool.end_dispatch();
 
     pool.begin_dispatch();
-    const MockBuffer f5 = pool.acquire(38 * kMiB, 5, factory);  // 40 MiB
+    const MockBuffer f5 = pool.acquire(54 * kMiB, 5, factory);  // 56 MiB
     pool.end_dispatch();
 
-    CHECK(f1.bytes == 32 * kMiB && f3.bytes == 48 * kMiB && f5.bytes == 40 * kMiB);
-    CHECK(pool.live_count() == 3 && pool.live_bytes() == 120 * kMiB);
+    CHECK(f1.bytes == 32 * kMiB && f3.bytes == 48 * kMiB && f5.bytes == 56 * kMiB);
+    CHECK(pool.live_count() == 3 && pool.live_bytes() == 136 * kMiB);
 
-    // At frame 7 (all have age >= 2, none >= 16): soft budget 64 MiB needs to shed 56 MiB.
+    // At frame 7 (all have age >= 2, none >= 16): soft budget 64 MiB needs to shed 72 MiB.
     // Strict LRU evicts f1 (frame 1, 32 MiB) FIRST even though f3 (frame 3, 48 MiB) is larger,
-    // then evicts f3 (frame 3, 48 MiB) to drop from 88 MiB -> 40 MiB <= 64 MiB, keeping f5!
+    // then evicts f3 (frame 3, 48 MiB) to drop from 104 MiB -> 56 MiB <= 64 MiB, keeping f5!
     const size_t evicted = pool.trim_idle(/*frame=*/7, 64 * kMiB, 16, on_destroy);
     CHECK(evicted == 2);
     CHECK(destroyed.size() == 2);
     CHECK(destroyed[0].id == f1.id);
     CHECK(destroyed[1].id == f3.id);
     CHECK(pool.live_count() == 1);
-    CHECK(pool.live_bytes() == 40 * kMiB);
+    CHECK(pool.live_bytes() == 56 * kMiB);
 
     // Next dispatch reuses f5.
     pool.begin_dispatch();
-    CHECK(pool.acquire(38 * kMiB, 8, factory).id == f5.id);
+    CHECK(pool.acquire(54 * kMiB, 8, factory).id == f5.id);
     pool.end_dispatch();
 }
 
@@ -406,6 +408,91 @@ void test_device_loss_clear() {
 
 }  // namespace
 
+void test_upsized_reuse() {
+    AliasScratchPool<MockBuffer> pool;
+    MockFactory factory;
+
+    pool.begin_dispatch();
+    const MockBuffer big = pool.acquire(174 * kMiB, 1, factory);  // -> 192 MiB
+    CHECK(big.bytes == 192 * kMiB);
+    // Same dispatch: the 192 MiB entry is borrowed, so a 150 MiB request creates its own 160 MiB buffer.
+    const MockBuffer mid = pool.acquire(150 * kMiB, 1, factory);
+    CHECK(mid.bytes == 160 * kMiB && factory.created_count == 2);
+    pool.end_dispatch();
+
+    // Next dispatch: the 160 MiB class hits itself first (no upsizing while its own class has an idle entry).
+    pool.begin_dispatch();
+    CHECK(pool.acquire(150 * kMiB, 2, factory).id == mid.id);
+    // A second 150 MiB request misses its class and borrows the idle 192 MiB entry (<= 2x) instead of creating.
+    CHECK(pool.acquire(150 * kMiB, 2, factory).id == big.id);
+    CHECK(factory.created_count == 2 && pool.stats().upsized == 1);
+    // 64 MiB: neither idle entry (both borrowed now) -> a new buffer.
+    CHECK(pool.acquire(64 * kMiB, 2, factory).bytes == 64 * kMiB && factory.created_count == 3);
+    pool.end_dispatch();
+
+    // An idle class more than 2x the request is never lent: a 4 KiB request does not take a 64 MiB buffer.
+    pool.begin_dispatch();
+    CHECK(pool.acquire(4096, 3, factory).bytes == 4096 && factory.created_count == 4);
+    pool.end_dispatch();
+
+    // The lent entry counts as used: it is not idle-evicted at the frame it was lent in.
+    std::vector<uint64_t> destroyed;
+    pool.trim_idle(/*frame=*/3, /*soft_budget=*/0, /*idle_frames=*/2, [&](MockBuffer& b) { destroyed.push_back(b.id); });
+    CHECK(std::find(destroyed.begin(), destroyed.end(), big.id) == destroyed.end());
+}
+
+// #2419 scene-start burst: a dispatch binds one 174 MiB buffer whole as its writer, twice whole read-only and once
+// read-only from 24 MiB on; the next dispatch reads 150 MiB of it read-only next to the writer. One copy per
+// read-only binding took 192 + 192 + 160 MiB of scratch at once; the shared copy plus upsized reuse keeps one
+// 192 MiB buffer for both dispatches.
+uint64_t scratch_peak_2419(bool share) {
+    auto bind = [](uint32_t binding, uint64_t off, uint64_t size, bool w) {
+        AliasBinding b;
+        b.buffer = 1;
+        b.binding = binding;
+        b.offset = off;
+        b.size = size;
+        b.writable = w;
+        return b;
+    };
+    const std::vector<std::vector<AliasBinding>> dispatches = {
+        {bind(0, 0, 174 * kMiB, true), bind(1, 0, 174 * kMiB, false), bind(2, 0, 174 * kMiB, false),
+         bind(3, 24 * kMiB, 150 * kMiB, false)},
+        {bind(0, 0, 174 * kMiB, true), bind(1, 24 * kMiB, 150 * kMiB, false)},
+    };
+    AliasScratchPool<MockBuffer> pool;
+    MockFactory factory;
+    uint64_t frame = 1;
+    for (int rep = 0; rep < 3; ++rep, ++frame)
+        for (const std::vector<AliasBinding>& bs : dispatches) {
+            const AliasPlan plan = plan_alias_copies(bs);
+            CHECK(plan.twin.empty() && plan.unfixable == 0);
+            std::vector<SharedCopy> runs;
+            if (share) {
+                runs = plan_shared_copies(bs, plan.copy, 256);
+            } else {
+                for (size_t c : plan.copy) runs.push_back({bs[c].buffer, bs[c].offset, bs[c].size, {c}, {0}});
+            }
+            pool.begin_dispatch();
+            for (const SharedCopy& sc : runs) {
+                const MockBuffer b = pool.acquire(sc.size, frame, factory);
+                CHECK(b.bytes >= sc.size);
+                // Every member reads exactly its own binding range from the copy (bit-exact source bytes).
+                for (size_t m = 0; m < sc.members.size(); ++m) {
+                    CHECK(sc.offset + sc.at[m] == bs[sc.members[m]].offset);
+                    CHECK(sc.at[m] + bs[sc.members[m]].size <= sc.size);
+                }
+            }
+            pool.end_dispatch();
+        }
+    return pool.peak_bytes();
+}
+
+void test_2419_scene_start_burst() {
+    CHECK(scratch_peak_2419(false) == (192 + 192 + 160) * kMiB);
+    CHECK(scratch_peak_2419(true) == 192 * kMiB);
+}
+
 int main() {
     test_size_classes_and_overflow();
     test_dispatch_reuse();
@@ -413,6 +500,8 @@ int main() {
     test_soft_budget_pressure_866mib_spike();
     test_soft_budget_oldest_first_lru_order();
     test_device_loss_clear();
+    test_upsized_reuse();
+    test_2419_scene_start_burst();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

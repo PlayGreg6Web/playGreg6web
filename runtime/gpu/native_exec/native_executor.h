@@ -186,10 +186,11 @@ struct ExecutorOptions {
     // (DXGI_ERROR_DEVICE_HUNG at ~90-98 s, then the device is lost for good); with them off the same build
     // runs past 170 s. Off, such a conflict is left to the buffer aliasing pass (resolve_buffer_aliases).
     bool usage_snapshots = false;
-    // Shared alias copies (opt-in, PG6_ALIAS_SHARE=1; plan_shared_copies in view_alias_model.h): read-only buffer
+    // Shared alias copies (PG6_ALIAS_SHARE=0 turns them off; plan_shared_copies in view_alias_model.h): read-only buffer
     // bindings of one dispatch that resolve_buffer_aliases binds through copies of the same buffer share one copy when
-    // their ranges overlap / touch at a minStorageBufferOffsetAlignment step (one kernel instead of one per binding).
-    bool alias_share_copies = false;
+    // their ranges overlap / touch at a minStorageBufferOffsetAlignment step (one kernel and one scratch buffer instead
+    // of one per binding: a 174 MB buffer bound whole twice read-only next to its writer was two 192 MiB copies, #2419).
+    bool alias_share_copies = true;
     // Bounded storage-alias scratch pool (alias_scratch_model.h, #2419, #663): target resident ceiling
     // (soft budget) and idle-frame expiry applied after each Present's queue submit.
     uint64_t alias_scratch_soft_budget_bytes = uint64_t{64} << 20;
@@ -657,6 +658,7 @@ struct ExecutorStats {
     uint64_t alias_scratch_live_bytes = 0;
     uint64_t alias_scratch_peak_bytes = 0;
     uint64_t alias_scratch_hits = 0;
+    uint64_t alias_scratch_upsized = 0;  // hits served by an idle larger-class buffer
     uint64_t alias_scratch_misses = 0;
     uint64_t alias_scratch_evictions = 0;
     uint64_t alias_scratch_evicted_bytes = 0;

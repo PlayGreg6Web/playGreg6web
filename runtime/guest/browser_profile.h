@@ -76,7 +76,7 @@ inline constexpr Knob kKnobs[] = {
      "GPU local > 3 GiB (Dawn allocator slack, 1.5 GiB at the 7.9 GiB peak); host private > 12 GiB"},
     // Shared storage-alias copies (#2660): read-only bindings of one buffer in a dispatch share one scratch copy
     // instead of one each. Lossless: the WARP correctness suite is byte-exact against the CPU model and against the
-    // option off. Native default is off (opt-in, one A/B). The alias scratch pool is 866 MiB of the 7.9 GiB GPU local
+    // option off. Native default is on (#2419); the row pins it on. The alias scratch pool is 866 MiB of the 7.9 GiB GPU local
     // peak and the copies are GPU time. 1 = on.
     {"alias_share", nullptr, "PG6_ALIAS_SHARE", Mode::Set, 1,
      "GPU local > 3 GiB (alias scratch pool, 866 MiB at the peak); frame time"},

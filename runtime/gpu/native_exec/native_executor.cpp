@@ -16261,6 +16261,7 @@ void NativeExecutor::Impl::snapshot_blob_stats() {
     stats.alias_scratch_live_bytes = as.live_bytes;
     stats.alias_scratch_peak_bytes = as.peak_bytes;
     stats.alias_scratch_hits = as.hits;
+    stats.alias_scratch_upsized = as.upsized;
     stats.alias_scratch_misses = as.misses;
     stats.alias_scratch_evictions = as.evictions;
     stats.alias_scratch_evicted_bytes = as.evicted_bytes;
@@ -16641,6 +16642,7 @@ std::string NativeExecutor::stats_json() const {
     num("alias_scratch_live_mb", st.alias_scratch_live_bytes / (1ull << 20));
     num("alias_scratch_peak_mb", st.alias_scratch_peak_bytes / (1ull << 20));
     num("alias_scratch_hits", st.alias_scratch_hits);
+    num("alias_scratch_upsized", st.alias_scratch_upsized);
     num("alias_scratch_misses", st.alias_scratch_misses);
     num("alias_scratch_evictions", st.alias_scratch_evictions);
     num("alias_scratch_evicted_mb", st.alias_scratch_evicted_bytes / (1ull << 20));

@@ -15,6 +15,8 @@
 //   3. Frame-age + soft-budget LRU trimming (`trim_idle`) that evicts non-borrowed entries
 //      unused for >= `idle_frames` and sheds bursts above `soft_budget_bytes` once unused for
 //      >= `pressure_min_idle_frames` (default 2), invoking the caller's destroy callback.
+//   4. Upsized reuse on a miss: an idle entry of a larger class (<= 2x) serves the request instead of a
+//      new buffer, so copies of different sizes in successive dispatches share one large buffer.
 #pragma once
 
 #include <array>
@@ -41,6 +43,8 @@ inline constexpr uint64_t kAliasScratchPressureMinIdleFrames = 2;
 inline constexpr uint64_t kAliasScratchUrgentBytes = uint64_t{128} << 20;           // 128 MiB
 inline constexpr uint64_t kAliasScratchVramPressureBytes = uint64_t{1800} << 20;    // 1.8 GiB
 inline constexpr uint64_t kAliasScratchTrimDawnMinFreedBytes = uint64_t{32} << 20;  // 32 MiB
+// A miss may borrow an idle entry of a larger class up to this many times the requested class bytes.
+inline constexpr uint64_t kAliasScratchUpsizeFactor = 2;
 
 struct AliasScratchClass {
     uint16_t index = 0;  // [0, kAliasScratchNumClasses) when bytes != 0
@@ -124,6 +128,7 @@ struct AliasScratchStats {
     uint64_t live_bytes = 0;
     uint64_t peak_bytes = 0;
     uint64_t hits = 0;
+    uint64_t upsized = 0;  // hits served by an idle entry of a larger class (borrow_larger)
     uint64_t misses = 0;
     uint64_t evictions = 0;
     uint64_t evicted_bytes = 0;
@@ -173,6 +178,9 @@ public:
             mark_borrowed(cls.index, b);
             ++stats_.hits;
             return e.handle;
+        }
+        if (Entry* up = borrow_larger(cls, current_frame)) {
+            return up->handle;
         }
         T created = create_fn(cls.bytes);
         const bool was_empty = b.entries.empty();
@@ -328,6 +336,7 @@ public:
 
     void reset_stats() noexcept {
         stats_.hits = 0;
+        stats_.upsized = 0;
         stats_.misses = 0;
         stats_.evictions = 0;
         stats_.evicted_bytes = 0;
@@ -350,6 +359,30 @@ private:
         uint16_t populated_pos = 0;
         bool in_borrowed_list = false;
     };
+
+    // A miss in the requested class: lend an idle entry of the smallest larger populated class of at most
+    // kAliasScratchUpsizeFactor x the class bytes instead of creating a new buffer (dispatches whose copies
+    // differ in size, e.g. a 150 MiB and a 174 MiB range of one buffer, share one 192 MiB buffer instead of a
+    // 160 MiB and a 192 MiB one). The entry stays in its own bucket. O(populated buckets), misses only.
+    Entry* borrow_larger(const AliasScratchClass& cls, uint64_t current_frame) noexcept {
+        const uint64_t limit = cls.bytes > kAliasScratchMaxBytes / kAliasScratchUpsizeFactor
+                                   ? kAliasScratchMaxBytes
+                                   : cls.bytes * kAliasScratchUpsizeFactor;
+        uint16_t best = kAliasScratchNumClasses;
+        for (uint16_t p = 0; p < populated_count_; ++p) {
+            const uint16_t idx = populated_buckets_[p];
+            const Bucket& b = buckets_[idx];
+            if (idx > cls.index && idx < best && b.class_bytes <= limit && b.used < b.entries.size()) best = idx;
+        }
+        if (best == kAliasScratchNumClasses) return nullptr;
+        Bucket& b = buckets_[best];
+        Entry& e = b.entries[b.used++];
+        e.last_used_frame = current_frame;
+        mark_borrowed(best, b);
+        ++stats_.hits;
+        ++stats_.upsized;
+        return &e;
+    }
 
     void mark_borrowed(uint16_t bucket_idx, Bucket& b) noexcept {
         if (!b.in_borrowed_list) {
