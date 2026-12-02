@@ -239,6 +239,9 @@ pub struct Rdna2PackOptions {
     /// When `None`, defaults to `std::thread::available_parallelism()` (falling back to `1`).
     /// Values `< 1` are clamped to `1`. Use `Some(1)` for single-threaded execution.
     pub jobs: Option<usize>,
+    /// Integer texture slots the runtime recorded (`--sample-type-hints`, Refs `#663`): a hinted
+    /// stage's load-only texture at that `(group, binding)` is declared `texture_*<u32|i32>`.
+    pub sample_type_hints: super::sample_type_hints::SampleTypeHints,
 }
 
 impl Rdna2PackOptions {
@@ -354,6 +357,7 @@ pub enum Rdna2PackError {
     InvalidInputDir(String),
     InvalidManifest(String),
     InvalidPriorityHashes(String),
+    InvalidSampleTypeHints(String),
     HashMismatch {
         expected: u64,
         actual: u64,
@@ -374,6 +378,7 @@ impl fmt::Display for Rdna2PackError {
             Self::InvalidInputDir(msg) => write!(f, "invalid RDNA2 input directory: {msg}"),
             Self::InvalidManifest(msg) => write!(f, "invalid pipeline-dump manifest: {msg}"),
             Self::InvalidPriorityHashes(msg) => write!(f, "invalid priority hashes list: {msg}"),
+            Self::InvalidSampleTypeHints(msg) => write!(f, "invalid sample type hints: {msg}"),
             Self::HashMismatch {
                 expected,
                 actual,

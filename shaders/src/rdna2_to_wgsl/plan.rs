@@ -672,6 +672,8 @@ pub(super) fn plan_program(
     let mut tex_has_compare: BTreeSet<ResourceKey> = BTreeSet::new();
     let mut tex_has_non_compare: BTreeSet<ResourceKey> = BTreeSet::new();
     let mut tex_has_load: BTreeSet<ResourceKey> = BTreeSet::new();
+    // Textures read through a sampler (sample / gather / compare): these stay `f32`.
+    let mut tex_has_sample: BTreeSet<ResourceKey> = BTreeSet::new();
     let mut samp_rsrc_set: BTreeSet<ResourceKey> = BTreeSet::new();
     let mut samp_has_compare: BTreeSet<ResourceKey> = BTreeSet::new();
     let mut samp_has_non_compare: BTreeSet<ResourceKey> = BTreeSet::new();
@@ -1501,8 +1503,10 @@ pub(super) fn plan_program(
                                         tex_has_non_compare.insert(k);
                                     } else if layout.compare_off.is_some() {
                                         tex_has_compare.insert(k);
+                                        tex_has_sample.insert(k);
                                     } else {
                                         tex_has_non_compare.insert(k);
+                                        tex_has_sample.insert(k);
                                     }
                                 }
                             }
@@ -1564,6 +1568,7 @@ pub(super) fn plan_program(
                                     tex_has_load.insert(key);
                                     tex_has_non_compare.insert(key);
                                 } else {
+                                    tex_has_sample.insert(key);
                                     let skey = desc_analysis
                                         .inst_samp_keys
                                         .get(&inst_idx)
@@ -2766,6 +2771,7 @@ pub(super) fn plan_program(
         tex_has_compare = tex_has_compare.into_iter().map(map_t).collect();
         tex_has_non_compare = tex_has_non_compare.into_iter().map(map_t).collect();
         tex_has_load = tex_has_load.into_iter().map(map_t).collect();
+        tex_has_sample = tex_has_sample.into_iter().map(map_t).collect();
         compare_tex_samp_pairs = compare_tex_samp_pairs
             .into_iter()
             .map(|(tk, sk)| (map_t(tk), sk))
@@ -3015,6 +3021,38 @@ pub(super) fn plan_program(
         }
     }
 
+    // Integer SRVs (the runtime's sample-type hints, mapped to their table slot by the packer):
+    // `texture_*<u32|i32>` when the stage only loads them. WGSL cannot sample an integer texture,
+    // and a 3D/array load of one is fine, so only sampled and depth textures stay `f32`.
+    let tex_int_types: BTreeMap<ResourceKey, MrtOutputType> = if options
+        .tex_component_types
+        .is_empty()
+    {
+        BTreeMap::new()
+    } else {
+        tex_has_load
+            .iter()
+            .filter(|k| !tex_has_sample.contains(k) && !tex_is_depth.contains(k))
+            .filter_map(|&k| {
+                let table_key = match k {
+                    ResourceKey::Table {
+                        user_sgpr,
+                        table_byte_offset,
+                    } => (user_sgpr, table_byte_offset),
+                    ResourceKey::RootDescriptor {
+                        user_sgpr,
+                        table_byte_offset,
+                    } => (user_sgpr, table_byte_offset.unwrap_or(0)),
+                    _ => return None,
+                };
+                match options.tex_component_types.get(&table_key).copied() {
+                    Some(ty @ (MrtOutputType::Uint | MrtOutputType::Sint)) => Some((k, ty)),
+                    _ => None,
+                }
+            })
+            .collect()
+    };
+
     let min_vec4s = options.min_cbv_vec4_count.clamp(1, MAX_CBV_VEC4_COUNT);
     let cbv_slots: Vec<CbvSlotPlan> = cbv_usage
         .into_iter()
@@ -3170,6 +3208,7 @@ pub(super) fn plan_program(
         choice_count: desc_analysis.choice_count,
         tex_dims,
         tex_is_depth,
+        tex_int_types,
         samp_is_comparison,
         storage_tex_dims,
         vertex_storage_buf_insts,

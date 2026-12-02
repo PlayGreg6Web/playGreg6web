@@ -93,6 +93,8 @@ pub(super) struct IrEmitter {
     /// static loads kept on a `uniform` `cbN` binding (`#2350`).
     pub(super) cb_dynamic_storage_globals: BTreeMap<CbvKey, Handle<GlobalVariable>>,
     pub(super) tex_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim, bool)>,
+    /// `texture_*<u32|i32>` globals: their `textureLoad` is bitcast back to `vec4<f32>` registers.
+    pub(super) int_tex_globals: BTreeSet<Handle<GlobalVariable>>,
     pub(super) samp_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool)>,
     pub(super) storage_buf_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool, bool)>,
     pub(super) storage_tex_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim)>,
@@ -322,6 +324,7 @@ impl IrEmitter {
             BTreeMap::new();
         let mut tex_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim, bool)> =
             BTreeMap::new();
+        let mut int_tex_globals: BTreeSet<Handle<GlobalVariable>> = BTreeSet::new();
         let mut samp_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool)> =
             BTreeMap::new();
         let mut storage_buf_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool, bool)> =
@@ -610,6 +613,7 @@ impl IrEmitter {
                         } else {
                             None
                         },
+                        sample_type: None,
                     });
                     uniform_promoted_to_storage += 1;
                     continue;
@@ -700,6 +704,7 @@ impl IrEmitter {
                     } else {
                         None
                     },
+                    sample_type: None,
                 });
             }
         }
@@ -778,6 +783,7 @@ impl IrEmitter {
                     user_sgpr: u32::from(block.base_sgpr),
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             });
             for &(reg, dword_off) in &block.seeded_sgprs {
                 scalar_root_const_seeds.push((reg, g, dword_off / 4, dword_off % 4));
@@ -785,11 +791,6 @@ impl IrEmitter {
         }
 
         if !plan.tex_slots.is_empty() {
-            let mut tex_2d_ty: Option<Handle<Type>> = None;
-            let mut tex_2d_array_ty: Option<Handle<Type>> = None;
-            let mut tex_3d_ty: Option<Handle<Type>> = None;
-            let mut tex_cube_ty: Option<Handle<Type>> = None;
-            let mut tex_cube_array_ty: Option<Handle<Type>> = None;
             let mut tex_depth_2d_ty: Option<Handle<Type>> = None;
             let mut tex_depth_2d_array_ty: Option<Handle<Type>> = None;
             let mut tex_depth_cube_ty: Option<Handle<Type>> = None;
@@ -847,78 +848,27 @@ impl IrEmitter {
                         }),
                     }
                 } else {
-                    match tex_dim {
-                        TexDim::D2Array => *tex_2d_array_ty.get_or_insert_with(|| {
-                            insert_type(
-                                &mut module,
-                                None,
-                                TypeInner::Image {
-                                    dim: ImageDimension::D2,
-                                    arrayed: true,
-                                    class: ImageClass::Sampled {
-                                        kind: ScalarKind::Float,
-                                        multi: false,
-                                    },
-                                },
-                            )
-                        }),
-                        TexDim::D3 => *tex_3d_ty.get_or_insert_with(|| {
-                            insert_type(
-                                &mut module,
-                                None,
-                                TypeInner::Image {
-                                    dim: ImageDimension::D3,
-                                    arrayed: false,
-                                    class: ImageClass::Sampled {
-                                        kind: ScalarKind::Float,
-                                        multi: false,
-                                    },
-                                },
-                            )
-                        }),
-                        TexDim::Cube => *tex_cube_ty.get_or_insert_with(|| {
-                            insert_type(
-                                &mut module,
-                                None,
-                                TypeInner::Image {
-                                    dim: ImageDimension::Cube,
-                                    arrayed: false,
-                                    class: ImageClass::Sampled {
-                                        kind: ScalarKind::Float,
-                                        multi: false,
-                                    },
-                                },
-                            )
-                        }),
-                        TexDim::CubeArray => *tex_cube_array_ty.get_or_insert_with(|| {
-                            insert_type(
-                                &mut module,
-                                None,
-                                TypeInner::Image {
-                                    dim: ImageDimension::Cube,
-                                    arrayed: true,
-                                    class: ImageClass::Sampled {
-                                        kind: ScalarKind::Float,
-                                        multi: false,
-                                    },
-                                },
-                            )
-                        }),
-                        TexDim::D2 => *tex_2d_ty.get_or_insert_with(|| {
-                            insert_type(
-                                &mut module,
-                                None,
-                                TypeInner::Image {
-                                    dim: ImageDimension::D2,
-                                    arrayed: false,
-                                    class: ImageClass::Sampled {
-                                        kind: ScalarKind::Float,
-                                        multi: false,
-                                    },
-                                },
-                            )
-                        }),
-                    }
+                    let kind = match plan.tex_int_types.get(&key) {
+                        Some(MrtOutputType::Uint) => ScalarKind::Uint,
+                        Some(MrtOutputType::Sint) => ScalarKind::Sint,
+                        _ => ScalarKind::Float,
+                    };
+                    let (dim, arrayed) = match tex_dim {
+                        TexDim::D2 => (ImageDimension::D2, false),
+                        TexDim::D2Array => (ImageDimension::D2, true),
+                        TexDim::D3 => (ImageDimension::D3, false),
+                        TexDim::Cube => (ImageDimension::Cube, false),
+                        TexDim::CubeArray => (ImageDimension::Cube, true),
+                    };
+                    insert_type(
+                        &mut module,
+                        None,
+                        TypeInner::Image {
+                            dim,
+                            arrayed,
+                            class: ImageClass::Sampled { kind, multi: false },
+                        },
+                    )
                 };
                 let preferred_binding = binding_base.saturating_add(if idx == 0 {
                     1
@@ -944,6 +894,14 @@ impl IrEmitter {
                     Span::UNDEFINED,
                 );
                 tex_globals.insert(key, (g, tex_dim, is_depth));
+                let sample_type = match plan.tex_int_types.get(&key) {
+                    Some(MrtOutputType::Uint) => Some("uint"),
+                    Some(MrtOutputType::Sint) => Some("sint"),
+                    _ => None,
+                };
+                if sample_type.is_some() {
+                    int_tex_globals.insert(g);
+                }
                 let source = key.to_source();
                 emitted_bindings.push(WgslBindingInfo {
                     group: 0,
@@ -960,6 +918,7 @@ impl IrEmitter {
                     } else {
                         None
                     },
+                    sample_type,
                 });
             }
             for (idx, &key) in plan.samp_slots.iter().enumerate() {
@@ -1025,6 +984,7 @@ impl IrEmitter {
                     } else {
                         None
                     },
+                    sample_type: None,
                 });
             }
         }
@@ -1118,6 +1078,7 @@ impl IrEmitter {
                     } else {
                         None
                     },
+                    sample_type: None,
                 });
             }
         }
@@ -1229,6 +1190,7 @@ impl IrEmitter {
                     } else {
                         None
                     },
+                    sample_type: None,
                 });
             }
         }
@@ -1885,6 +1847,7 @@ impl IrEmitter {
             cb_globals,
             cb_dynamic_storage_globals,
             tex_globals,
+            int_tex_globals,
             samp_globals,
             storage_buf_globals,
             storage_tex_globals,

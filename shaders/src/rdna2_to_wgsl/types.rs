@@ -438,6 +438,11 @@ pub struct Rdna2TranslateOptions {
     /// from `manifest.json` `pipelines[].rtv_formats` or DXIL `OSG1` (`#2340`, Refs `#663`).
     /// Any MRT absent from this map defaults to [`MrtOutputType::Float`].
     pub ps_mrt_types: BTreeMap<u8, MrtOutputType>,
+    /// Component types (`Uint`/`Sint`) of integer SRV textures keyed by their descriptor-table
+    /// source `(user_sgpr, table_byte_offset)`, from the runtime's sample-type hints
+    /// (`pack-rdna2 --sample-type-hints`, Refs `#663`). Such a texture is declared `texture_*<u32>` /
+    /// `<i32>` when the stage only `image_load`s it; absent keys stay `f32`.
+    pub tex_component_types: BTreeMap<(u32, u32), MrtOutputType>,
     /// Additional zero-initialized `@location(N)` `vec4<f32>` inter-stage outputs to emit on
     /// `VsOut` when a paired fragment shader reads an unwritten param (`#2340`, Refs `#663`).
     pub extra_vs_output_params: BTreeSet<u8>,
@@ -463,6 +468,7 @@ impl Default for Rdna2TranslateOptions {
             fssm_meta: None,
             wave_emul_mode: WaveEmulMode::WorkgroupLds,
             ps_mrt_types: BTreeMap::new(),
+            tex_component_types: BTreeMap::new(),
             extra_vs_output_params: BTreeSet::new(),
             strict_barrier_uniformity: false,
             expand_rect_list: false,
@@ -746,6 +752,9 @@ pub struct WgslBindingInfo {
     /// Sanitized diagnostic reason tag explaining why `source` is `None` (emitted as
     /// `{"unresolved": "<reason>"}` in v3 reflection sidecars, `None` when `source.is_some()`).
     pub unresolved_reason: Option<&'static str>,
+    /// WebGPU texture sample type (`"uint"` / `"sint"`) of an integer sampled texture; `None` for
+    /// `f32` textures and non-texture bindings (Refs `#663`).
+    pub sample_type: Option<&'static str>,
 }
 
 pub(super) fn write_cbv_ref_json(out: &mut String, cbv: CbvRefSource) {
@@ -797,6 +806,10 @@ pub(crate) fn write_wgsl_bindings_json(
         if let Some(dim) = b.view_dimension {
             out.push_str(", \"view_dimension\": ");
             write_json_string(out, dim);
+        }
+        if let Some(st) = b.sample_type {
+            out.push_str(", \"sample_type\": ");
+            write_json_string(out, st);
         }
         if let Some(fmt) = b.storage_format {
             let _ = write!(out, ", \"storage_format\": {fmt}");
@@ -1395,6 +1408,7 @@ mod tests {
                 }),
                 // Even if manually populated alongside Some(source), must be omitted.
                 unresolved_reason: Some("should_not_appear"),
+                sample_type: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -1407,6 +1421,7 @@ mod tests {
                 highest_vec4_offset: None,
                 source: None,
                 unresolved_reason: Some("dynamic_offset_unbounded"),
+                sample_type: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -1419,6 +1434,7 @@ mod tests {
                 highest_vec4_offset: None,
                 source: None,
                 unresolved_reason: None,
+                sample_type: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -1431,6 +1447,7 @@ mod tests {
                 highest_vec4_offset: None,
                 source: None,
                 unresolved_reason: Some(""),
+                sample_type: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -1443,6 +1460,7 @@ mod tests {
                 highest_vec4_offset: None,
                 source: None,
                 unresolved_reason: Some("escape\"quote\\slash"),
+                sample_type: None,
             },
         ];
 
@@ -1537,6 +1555,7 @@ mod tests {
                     highest_vec4_offset: None,
                     source: Some(WgslBindingSource::RoPack),
                     unresolved_reason: None,
+                    sample_type: None,
                 },
                 WgslBindingInfo {
                     group: ST_SPILL_BIND_GROUP,
@@ -1549,6 +1568,7 @@ mod tests {
                     highest_vec4_offset: None,
                     source: Some(WgslBindingSource::StSpill),
                     unresolved_reason: None,
+                    sample_type: None,
                 },
             ],
             vertex_inputs: Vec::new(),

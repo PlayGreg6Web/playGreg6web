@@ -26,6 +26,9 @@
   -FromReport  one or more browser diagnostic reports (`playgta6-diagnostic-report*.json`), native `boot-report.json`,
                `boot.log` files, or run directories; extracts active shader hashes via `tools/extract_active_shader_hashes.py`
                and passes them to `pack-rdna2 --only-hashes-file`.
+  -SampleTypeHints  a run's `sample_type_hints.json` (native executor: integer views it bound as a dummy on a
+               `texture_*<f32>` slot), passed to `pack-rdna2 --sample-type-hints`: those load-only slots become
+               `texture_*<u32|i32>` (#663).
   -Jobs        worker threads for `pack-rdna2 --jobs`. Default `0` uses all logical CPU cores (`[Environment]::ProcessorCount`).
   -Verify      after building, run the offline WGSL gate on the final pack (tools/check_shader_pack.py: naga parses and
                validates every module; counts by error class + sample hashes, no source) and write the report to
@@ -48,6 +51,7 @@ param(
     [string]$Manifest = "",
     [string]$OnlyHashesFile = "",
     [string[]]$FromReport = @(),
+    [string]$SampleTypeHints = "",
     [int]$Jobs = 0,
     [switch]$Verify,
     [string]$Tint = "",
@@ -65,6 +69,7 @@ if (-not $Manifest) {
 } elseif (-not (Test-Path -LiteralPath $Manifest -PathType Leaf)) { throw "-Manifest not found: $Manifest" }
 foreach ($m in $MergeWith) { if (-not (Test-Path -LiteralPath $m -PathType Leaf)) { throw "-MergeWith pack not found: $m" } }
 if ($OnlyHashesFile -and -not (Test-Path -LiteralPath $OnlyHashesFile -PathType Leaf)) { throw "-OnlyHashesFile not found: $OnlyHashesFile" }
+if ($SampleTypeHints -and -not (Test-Path -LiteralPath $SampleTypeHints -PathType Leaf)) { throw "-SampleTypeHints not found: $SampleTypeHints" }
 foreach ($r in $FromReport) { if (-not (Test-Path -LiteralPath $r)) { throw "-FromReport input not found: $r" } }
 if (-not $OutDir) {
     $short = (& git -C $repo rev-parse --short=8 HEAD).Trim()
@@ -92,6 +97,7 @@ if ($FromReport.Count -gt 0) {
     $resolvedOnlyHashesFile = [IO.Path]::GetFullPath($OnlyHashesFile)
 }
 $onlyHashesArgs = if ($resolvedOnlyHashesFile) { @("--only-hashes-file", "`"$resolvedOnlyHashesFile`"") } else { @() }
+$sampleTypeArgs = if ($SampleTypeHints) { @("--sample-type-hints", "`"$([IO.Path]::GetFullPath($SampleTypeHints))`"") } else { @() }
 # Manifest mode is strict about vertex shaders missing outputs a paired fragment shader reads and then fails the whole
 # pack on one such pair; --best-effort records those stages as failures and packs the rest.
 $manifestArgs = if ($Manifest) { @("--manifest", "`"$Manifest`"", "--best-effort") } else { @() }
@@ -126,7 +132,7 @@ try {
     $deltaSuffix = if ($resolvedOnlyHashesFile) { ", delta=$resolvedOnlyHashesFile" } else { "" }
     Write-Host "[pack] translating $Dump -> $pack (jobs=$effectiveJobs$deltaSuffix)"
     # The --json summary is ~160 MB: let the process write it raw instead of piping it through PowerShell.
-    $cargoArgs = @("run", "--release", "-p", "playgta6-shaders", "--", "pack-rdna2", "`"$Dump`"") + $manifestArgs + @("--out", "`"$pack`"", "--json") + $onlyHashesArgs + $jobArgs
+    $cargoArgs = @("run", "--release", "-p", "playgta6-shaders", "--", "pack-rdna2", "`"$Dump`"") + $manifestArgs + @("--out", "`"$pack`"", "--json") + $onlyHashesArgs + $sampleTypeArgs + $jobArgs
     if ($DryRun) {
         Write-Host "[dry-run] build-info.json -> $buildInfo"
         Write-Host (Get-BuildInfo "dry-run" "")

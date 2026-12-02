@@ -1625,6 +1625,7 @@ pub(super) fn pack_over_limit_readonly_buffers(
         highest_vec4_offset: None,
         source: Some(WgslBindingSource::RoPack),
         unresolved_reason: None,
+        sample_type: None,
     });
 
     Some(StageRoPack {
@@ -1700,6 +1701,7 @@ mod tests {
             highest_vec4_offset: Some(vec4_count.saturating_sub(1)),
             source,
             unresolved_reason,
+            sample_type: None,
         }
     }
 
@@ -1726,6 +1728,7 @@ mod tests {
             highest_vec4_offset: None,
             source,
             unresolved_reason,
+            sample_type: None,
         }
     }
 
@@ -2354,6 +2357,7 @@ mod tests {
                 highest_vec4_offset: None,
                 source: Some(WgslBindingSource::RoPack),
                 unresolved_reason: None,
+                sample_type: None,
             },
         ];
 

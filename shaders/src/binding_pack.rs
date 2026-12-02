@@ -7733,6 +7733,7 @@ mod tests {
             highest_vec4_offset: None,
             source: Some(WgslBindingSource::CbvIndexedResourceHeap(h_shift_only)),
             unresolved_reason: None,
+            sample_type: None,
         }];
         let known = collect_known_table_sgprs(&bindings);
         assert!(known.contains(&4));
@@ -7816,6 +7817,7 @@ mod tests {
                     table_byte_offset: i * 32,
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             });
         }
         // 16 live storage buffers where binding 20 (read) and binding 21 (read_write) share the
@@ -7852,6 +7854,7 @@ mod tests {
                 highest_vec4_offset: None,
                 source: Some(source),
                 unresolved_reason: None,
+                sample_type: None,
             });
         }
         wgsl.push_str("@compute @workgroup_size(1, 1, 1)\nfn main() {\n  var acc: u32 = 0u;\n");
@@ -7910,6 +7913,7 @@ mod tests {
                     table_byte_offset: i * 32,
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             });
         }
         // 15 live storage buffers + 1 unreferenced atomic-only placeholder in `preserve` = 16.
@@ -7930,6 +7934,7 @@ mod tests {
                     table_byte_offset: 0x400 + i * 32,
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             });
             if i == 15 {
                 preserve.insert((0, b));
@@ -8009,6 +8014,7 @@ mod tests {
                 highest_vec4_offset: None,
                 source: Some(source),
                 unresolved_reason: None,
+                sample_type: None,
             });
         }
         wgsl.push_str("@compute @workgroup_size(1, 1, 1)\nfn main() {\n");
@@ -8058,6 +8064,7 @@ mod tests {
                     table_byte_offset: 0,
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             });
             // 2 direct storage textures at bindings 1 and 2.
             for d in 0..2u32 {
@@ -8080,6 +8087,7 @@ mod tests {
                         table_byte_offset: 32 + d * 32,
                     }),
                     unresolved_reason: None,
+                    sample_type: None,
                 });
             }
             // `bounded_count` speculative BoundedIndexed storage textures at bindings 10..
@@ -8114,6 +8122,7 @@ mod tests {
                         },
                     )),
                     unresolved_reason: None,
+                    sample_type: None,
                 });
             }
             wgsl.push_str(
@@ -8193,6 +8202,7 @@ fn main() {
                     table_byte_offset: 64,
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -8208,6 +8218,7 @@ fn main() {
                     table_byte_offset: 0,
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -8223,6 +8234,7 @@ fn main() {
                     table_byte_offset: None,
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             },
         ];
 
@@ -8263,6 +8275,7 @@ fn main() {
                     table_byte_offset: i * 32,
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             });
         }
         // 15 live storage buffers (20..35) + 1 dead unpreserved (35) + 1 dead preserved (36).
@@ -8288,6 +8301,7 @@ fn main() {
                     table_byte_offset: 0x400 + i * 32,
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             });
             if i == 16 {
                 preserve.insert((0, b));
@@ -8341,6 +8355,7 @@ fn main() {
                 table_byte_offset: Some(32),
             }),
             unresolved_reason: None,
+            sample_type: None,
         }];
         let known = collect_known_table_sgprs(&bindings);
         assert!(known.contains(&4));
@@ -8458,6 +8473,7 @@ fn main() {
                 highest_vec4_offset: Some(3),
                 source: Some(source),
                 unresolved_reason: None,
+                sample_type: None,
             });
         }
         // 16 live `array<u32>` storage buffers (0 headroom!) + 1 `var<storage, read> Rdna2Cbv`
@@ -8490,6 +8506,7 @@ fn main() {
                 highest_vec4_offset: None,
                 source: Some(source),
                 unresolved_reason: None,
+                sample_type: None,
             });
         }
         wgsl.push_str("@group(0) @binding(40) var<storage, read> cb_ro: Rdna2Cbv;\n");
@@ -8507,6 +8524,7 @@ fn main() {
                 table_byte_offset: 0x420, // exact same source as sb1!
             }),
             unresolved_reason: None,
+            sample_type: None,
         });
 
         wgsl.push_str(
@@ -8577,6 +8595,7 @@ fn main() {
                     table_byte_offset: i * 32,
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             });
         }
         for i in 0..16u32 {
@@ -8596,6 +8615,7 @@ fn main() {
                     table_byte_offset: 0x200 + i * 32,
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             });
         }
         for i in 0..2u32 {
@@ -8615,6 +8635,7 @@ fn main() {
                     table_byte_offset: 0x500 + i * 32,
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             });
         }
         wgsl.push_str("@compute @workgroup_size(1, 1, 1)\nfn main() {\n  var acc: u32 = 0u;\n");
@@ -8676,6 +8697,7 @@ fn main() {
                     table_byte_offset: i * 32,
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             });
         }
         wgsl.push_str("@group(0) @binding(8) var ro_f: texture_storage_2d<rgba8unorm, read>;\n");
@@ -8702,6 +8724,7 @@ fn main() {
                     table_byte_offset: b * 32,
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             });
         }
         wgsl.push_str(
@@ -8777,6 +8800,7 @@ fn main() {
                     table_byte_offset: 0,
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -8792,6 +8816,7 @@ fn main() {
                     table_byte_offset: None,
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -8807,6 +8832,7 @@ fn main() {
                     table_byte_offset: 64,
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -8822,6 +8848,7 @@ fn main() {
                     table_byte_offset: 64,
                 }),
                 unresolved_reason: None,
+                sample_type: None,
             },
         ];
 

@@ -1216,6 +1216,7 @@ pub(super) fn spill_over_limit_storage_textures(
         highest_vec4_offset: None,
         source: Some(WgslBindingSource::StSpill),
         unresolved_reason: None,
+        sample_type: None,
     });
 
     Some(StageStSpill {
@@ -1294,6 +1295,7 @@ mod tests {
             highest_vec4_offset: None,
             source,
             unresolved_reason: None,
+            sample_type: None,
         }
     }
 
@@ -1315,6 +1317,7 @@ mod tests {
             highest_vec4_offset: Some(vec4_count.saturating_sub(1)),
             source,
             unresolved_reason: None,
+            sample_type: None,
         }
     }
 
@@ -1340,6 +1343,7 @@ mod tests {
             highest_vec4_offset: None,
             source,
             unresolved_reason: None,
+            sample_type: None,
         }
     }
 
@@ -2014,6 +2018,7 @@ mod tests {
                 highest_vec4_offset: None,
                 source: Some(WgslBindingSource::StSpill),
                 unresolved_reason: None,
+                sample_type: None,
             },
         ];
         let st_spill = StageStSpill {

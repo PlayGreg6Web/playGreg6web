@@ -278,6 +278,7 @@ fn translates_textured_splash_blit_pixel_shader_with_vintrp_mimg_exp() {
                 source: None,
                 storage_format: None,
                 unresolved_reason: Some("unwritten_sgpr"),
+                sample_type: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -290,6 +291,7 @@ fn translates_textured_splash_blit_pixel_shader_with_vintrp_mimg_exp() {
                 source: None,
                 storage_format: None,
                 unresolved_reason: Some("system_or_unmapped_sgpr"),
+                sample_type: None,
             },
         ]
     );
@@ -772,6 +774,7 @@ fn translates_frame1_vertex_shader_with_24b_offsets_and_all_new_opcodes() {
             source: None,
             storage_format: None,
             unresolved_reason: Some("system_or_unmapped_sgpr"),
+            sample_type: None,
         }]
     );
 
@@ -1073,6 +1076,7 @@ fn translates_textured_splash_ui_ps_with_cbv_image_sample_lz_v_pk_fma_f16_and_pk
                 source: None,
                 storage_format: None,
                 unresolved_reason: Some("system_or_unmapped_sgpr"),
+                sample_type: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -1085,6 +1089,7 @@ fn translates_textured_splash_ui_ps_with_cbv_image_sample_lz_v_pk_fma_f16_and_pk
                 source: None,
                 storage_format: None,
                 unresolved_reason: Some("unwritten_sgpr"),
+                sample_type: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -1097,6 +1102,7 @@ fn translates_textured_splash_ui_ps_with_cbv_image_sample_lz_v_pk_fma_f16_and_pk
                 source: None,
                 storage_format: None,
                 unresolved_reason: Some("unwritten_sgpr"),
+                sample_type: None,
             },
         ]
     );
@@ -1267,6 +1273,7 @@ fn translates_all_mimg_sampling_and_load_variants_with_dmask_and_multi_texture_b
                 source: None,
                 storage_format: None,
                 unresolved_reason: Some("unwritten_sgpr"),
+                sample_type: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -1279,6 +1286,7 @@ fn translates_all_mimg_sampling_and_load_variants_with_dmask_and_multi_texture_b
                 source: None,
                 storage_format: None,
                 unresolved_reason: Some("system_or_unmapped_sgpr"),
+                sample_type: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -1291,6 +1299,7 @@ fn translates_all_mimg_sampling_and_load_variants_with_dmask_and_multi_texture_b
                 source: None,
                 storage_format: None,
                 unresolved_reason: Some("unwritten_sgpr"),
+                sample_type: None,
             },
         ]
     );
@@ -1400,6 +1409,7 @@ fn tight_cbv_sizing_48_byte_frame1_cbv_avoids_256_byte_overdeclaration() {
             source: None,
             storage_format: None,
             unresolved_reason: Some("system_or_unmapped_sgpr"),
+            sample_type: None,
         }]
     );
     assert!(
@@ -1459,6 +1469,7 @@ fn tight_cbv_sizing_large_cbv_reads_vec4_20_without_clamping() {
             source: None,
             storage_format: None,
             unresolved_reason: Some("system_or_unmapped_sgpr"),
+            sample_type: None,
         }]
     );
     assert!(
@@ -1512,6 +1523,7 @@ fn tight_cbv_sizing_multiple_cbvs_sized_independently() {
                 source: None,
                 storage_format: None,
                 unresolved_reason: Some("system_or_unmapped_sgpr"),
+                sample_type: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -1524,6 +1536,7 @@ fn tight_cbv_sizing_multiple_cbvs_sized_independently() {
                 source: None,
                 storage_format: None,
                 unresolved_reason: Some("descriptor_loaded_from_cbv_or_buffer"),
+                sample_type: None,
             },
         ]
     );
@@ -1694,6 +1707,7 @@ fn translates_compute_buffer_copy_transform_with_storage_bindings_and_bounds_cla
                 source: None,
                 storage_format: None,
                 unresolved_reason: Some("unwritten_sgpr"),
+                sample_type: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -1706,6 +1720,7 @@ fn translates_compute_buffer_copy_transform_with_storage_bindings_and_bounds_cla
                 source: None,
                 storage_format: None,
                 unresolved_reason: Some("unwritten_sgpr"),
+                sample_type: None,
             },
         ]
     );
@@ -1778,6 +1793,7 @@ fn translates_compute_texture_filter_with_image_sample_lz_and_image_store() {
                 source: None,
                 storage_format: None,
                 unresolved_reason: Some("unwritten_sgpr"),
+                sample_type: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -1790,6 +1806,7 @@ fn translates_compute_texture_filter_with_image_sample_lz_and_image_store() {
                 source: None,
                 storage_format: None,
                 unresolved_reason: Some("unwritten_sgpr"),
+                sample_type: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -1802,6 +1819,7 @@ fn translates_compute_texture_filter_with_image_sample_lz_and_image_store() {
                 source: None,
                 storage_format: Some(WGPU_STORAGE_FORMAT_RGBA8_UNORM),
                 unresolved_reason: Some("unwritten_sgpr"),
+                sample_type: None,
             },
         ]
     );
@@ -2057,6 +2075,7 @@ fn coalesces_descriptor_table_s_load_vsharp_into_s_buffer_load_cb0() {
             source: None,
             storage_format: None,
             unresolved_reason: Some("loaded_from_unknown_ptr"),
+            sample_type: None,
         }]
     );
     assert_eq!(out.binding_summary.cbv_vec4_count, 3);

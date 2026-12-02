@@ -147,6 +147,24 @@ impl IrEmitter {
         }
     }
 
+    /// `textureLoad` of a `texture_*<u32|i32>` returns integer texels; the VGPRs hold their bits
+    /// as `vec4<f32>`, exactly as an RDNA `image_load` of a 32-bit integer format.
+    fn tex_load_as_f32_bits(
+        &mut self,
+        tex_global: Handle<GlobalVariable>,
+        loaded: Handle<Expression>,
+    ) -> Handle<Expression> {
+        if self.int_tex_globals.contains(&tex_global) {
+            self.emit_expr(Expression::As {
+                expr: loaded,
+                kind: ScalarKind::Float,
+                convert: None,
+            })
+        } else {
+            loaded
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn unpack_mimg_int_coords(
         &mut self,
@@ -1049,6 +1067,7 @@ impl IrEmitter {
                         sample: None,
                         level: Some(level_val),
                     });
+                    let loaded = s.tex_load_as_f32_bits(arm_global, loaded);
                     let loaded_vec4 = if arm_is_depth {
                         s.emit_expr(Expression::Splat {
                             size: VectorSize::Quad,
@@ -1150,6 +1169,7 @@ impl IrEmitter {
                             sample: None,
                             level: Some(level_val),
                         });
+                        let loaded = s.tex_load_as_f32_bits(arm_global, loaded);
                         let loaded_vec4 = if arm_is_depth {
                             s.emit_expr(Expression::Splat {
                                 size: VectorSize::Quad,
@@ -1262,6 +1282,7 @@ impl IrEmitter {
                     sample: None,
                     level: Some(level_val),
                 });
+                let loaded = self.tex_load_as_f32_bits(tex_global, loaded);
                 if tex_is_depth {
                     self.emit_expr(Expression::Splat {
                         size: VectorSize::Quad,

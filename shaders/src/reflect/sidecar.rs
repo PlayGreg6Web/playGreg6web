@@ -901,7 +901,7 @@ impl StageReflectionSidecar {
                 let sample_type = if b.kind.starts_with("texture_depth_") {
                     Some("depth")
                 } else {
-                    None
+                    b.sample_type.and_then(intern_sample_type)
                 };
                 let multisampled = b.kind.contains("multisampled");
                 sidecar_bindings.push(SidecarBinding {

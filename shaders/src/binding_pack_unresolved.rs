@@ -631,6 +631,7 @@ mod tests {
             highest_vec4_offset: if kind == "uniform" { Some(3) } else { None },
             source,
             unresolved_reason,
+            sample_type: None,
         }
     }
 

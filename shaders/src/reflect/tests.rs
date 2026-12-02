@@ -1171,6 +1171,7 @@ fn sidecar_unresolved_reason_fallback_and_validation() {
             highest_vec4_offset: None,
             source: None,
             unresolved_reason: Some("loaded_from_unknown_ptr"),
+            sample_type: None,
         },
         // 2) Unsafe per-binding label (contains host path separator) falls back to safe options label.
         WgslBindingInfo {
@@ -1184,6 +1185,7 @@ fn sidecar_unresolved_reason_fallback_and_validation() {
             highest_vec4_offset: None,
             source: None,
             unresolved_reason: Some("C:/secret/path"),
+            sample_type: None,
         },
         // 3) Missing per-binding label falls back to options label.
         WgslBindingInfo {
@@ -1197,6 +1199,7 @@ fn sidecar_unresolved_reason_fallback_and_validation() {
             highest_vec4_offset: None,
             source: None,
             unresolved_reason: None,
+            sample_type: None,
         },
         // 4) Resolved writable binding keeps stage eligible.
         WgslBindingInfo {
@@ -1213,6 +1216,7 @@ fn sidecar_unresolved_reason_fallback_and_validation() {
                 table_byte_offset: 0x40,
             }),
             unresolved_reason: None,
+            sample_type: None,
         },
     ];
 
@@ -1332,6 +1336,7 @@ fn sidecar_all_binding_kinds_and_indexed_heap_sources_roundtrip_and_validate() {
         highest_vec4_offset: None,
         source,
         unresolved_reason,
+        sample_type: None,
     };
 
     let bindings = vec![
@@ -1707,6 +1712,7 @@ fn sidecar_writable_without_source_skips_stage_and_validate_rejects_schema_viola
                 table_byte_offset: 0,
             }),
             unresolved_reason: None,
+            sample_type: None,
         },
         WgslBindingInfo {
             group: 0,
@@ -1719,6 +1725,7 @@ fn sidecar_writable_without_source_skips_stage_and_validate_rejects_schema_viola
             highest_vec4_offset: None,
             source: None,
             unresolved_reason: Some("dynamic_offset_unbounded"),
+            sample_type: None,
         },
     ];
     let uav_sbuf_bindings = vec![WgslBindingInfo {
@@ -1732,6 +1739,7 @@ fn sidecar_writable_without_source_skips_stage_and_validate_rejects_schema_viola
         highest_vec4_offset: None,
         source: None,
         unresolved_reason: Some("dynamic_offset_unbounded"),
+        sample_type: None,
     }];
     let inputs = [
         SidecarStageInput {

@@ -28,8 +28,8 @@ use playgta6_shaders::rdna2::{
     analyze_instructions, decode_program, format_disasm_with_summary, to_json_with_disasm,
 };
 use playgta6_shaders::rdna2_pack::{
-    BudgetOrder, Rdna2PackOptions, Rdna2PackResult, load_only_hashes_file,
-    load_priority_hashes_file, pack_rdna2_sources_to_file,
+    BudgetOrder, Rdna2PackOptions, Rdna2PackResult, SampleTypeHints, load_only_hashes_file,
+    load_priority_hashes_file, load_sample_type_hints_file, pack_rdna2_sources_to_file,
 };
 use playgta6_shaders::rdna2_to_wgsl::{
     Rdna2StageOverride, Rdna2TranslateOptions, WaveEmulMode, parse_fssm_stage_metadata,
@@ -102,6 +102,7 @@ enum Command {
         budget_order: BudgetOrder,
         priority_hashes_path: Option<PathBuf>,
         only_hashes_path: Option<PathBuf>,
+        sample_type_hints_path: Option<PathBuf>,
         jobs: Option<usize>,
         json: bool,
     },
@@ -127,7 +128,7 @@ fn print_usage() {
         "  playgta6-shaders translate-rdna2 <file> [--out <file.wgsl>] [--stage auto|vertex|pixel|compute|mesh] [--wave-mode lds|subgroups] [--json]"
     );
     eprintln!(
-        "  playgta6-shaders pack-rdna2 [<input-dir>] [--manifest <manifest.json>] --out <out.wgsl.pack> [--pack-version auto|1|2] [--wave-mode lds|subgroups] [--best-effort] [--strict-barriers] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--jobs <N>] [--json]"
+        "  playgta6-shaders pack-rdna2 [<input-dir>] [--manifest <manifest.json>] --out <out.wgsl.pack> [--pack-version auto|1|2] [--wave-mode lds|subgroups] [--best-effort] [--strict-barriers] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--sample-type-hints <file>] [--jobs <N>] [--json]"
     );
     eprintln!(
         "  --best-effort skips individual failed stages, including vertex shaders that lack outputs read by a paired fragment shader (recorded as failures); strict mode lists every such pair and fails."
@@ -497,6 +498,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             let mut budget_order = BudgetOrder::HashOrder;
             let mut priority_hashes_path: Option<PathBuf> = None;
             let mut only_hashes_path: Option<PathBuf> = None;
+            let mut sample_type_hints_path: Option<PathBuf> = None;
             let mut jobs: Option<usize> = None;
             let mut json = false;
 
@@ -587,6 +589,18 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                         }
                         only_hashes_path = Some(PathBuf::from(val));
                     }
+                    "--sample-type-hints" => {
+                        i += 1;
+                        let val = args
+                            .get(i)
+                            .ok_or_else(|| "missing value for --sample-type-hints".to_string())?;
+                        if sample_type_hints_path.is_some() {
+                            return Err(
+                                "duplicate option --sample-type-hints for pack-rdna2".to_string(),
+                            );
+                        }
+                        sample_type_hints_path = Some(PathBuf::from(val));
+                    }
                     flag @ ("--jobs" | "-j") => {
                         i += 1;
                         let val = args
@@ -618,7 +632,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
 
             if input_dir.is_none() && manifest_path.is_none() {
                 return Err(
-                    "pack-rdna2 requires <input-dir> and/or --manifest <manifest.json> --out <out.wgsl.pack> [--pack-version auto|1|2] [--best-effort] [--strict-barriers] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--jobs <N>] [--json]"
+                    "pack-rdna2 requires <input-dir> and/or --manifest <manifest.json> --out <out.wgsl.pack> [--pack-version auto|1|2] [--best-effort] [--strict-barriers] [--max-wgsl-bytes <N>] [--max-pack-bytes <N>] [--budget-order hash-order|smallest-first|manifest-order] [--priority-hashes <file>] [--only-hashes-file <file>] [--sample-type-hints <file>] [--jobs <N>] [--json]"
                         .to_string(),
                 );
             }
@@ -639,6 +653,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
                 budget_order,
                 priority_hashes_path,
                 only_hashes_path,
+                sample_type_hints_path,
                 jobs,
                 json,
             })
@@ -1554,6 +1569,7 @@ fn main() -> ExitCode {
             budget_order,
             priority_hashes_path,
             only_hashes_path,
+            sample_type_hints_path,
             jobs,
             json,
         }) => {
@@ -1571,6 +1587,16 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let sample_type_hints = match sample_type_hints_path.as_deref() {
+                Some(p) => match load_sample_type_hints_file(p) {
+                    Ok(hints) => hints,
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => SampleTypeHints::default(),
+            };
             let mut options = Rdna2PackOptions {
                 pack_version,
                 best_effort,
@@ -1580,6 +1606,7 @@ fn main() -> ExitCode {
                 priority_hashes,
                 only_hashes,
                 jobs,
+                sample_type_hints,
                 ..Rdna2PackOptions::default()
             };
             options.translate.wave_emul_mode = wave_mode;
@@ -2410,6 +2437,7 @@ mod tests {
                 budget_order: BudgetOrder::HashOrder,
                 priority_hashes_path: None,
                 only_hashes_path: None,
+                sample_type_hints_path: None,
                 jobs: None,
                 json: true,
             }
@@ -2437,6 +2465,7 @@ mod tests {
                 budget_order: BudgetOrder::HashOrder,
                 priority_hashes_path: None,
                 only_hashes_path: None,
+                sample_type_hints_path: None,
                 jobs: None,
                 json: false,
             }
@@ -2480,6 +2509,7 @@ mod tests {
                 budget_order: BudgetOrder::SmallestFirst,
                 priority_hashes_path: Some(PathBuf::from("work/priority_hashes.txt")),
                 only_hashes_path: None,
+                sample_type_hints_path: None,
                 jobs: Some(4),
                 json: true,
             }
@@ -2511,6 +2541,7 @@ mod tests {
                 budget_order: BudgetOrder::ManifestOrder,
                 priority_hashes_path: None,
                 only_hashes_path: None,
+                sample_type_hints_path: None,
                 jobs: None,
                 json: false,
             }
@@ -2540,6 +2571,7 @@ mod tests {
                 budget_order: BudgetOrder::HashOrder,
                 priority_hashes_path: None,
                 only_hashes_path: None,
+                sample_type_hints_path: None,
                 jobs: None,
                 json: false,
             }
@@ -2570,6 +2602,7 @@ mod tests {
                 budget_order: BudgetOrder::HashOrder,
                 priority_hashes_path: None,
                 only_hashes_path: None,
+                sample_type_hints_path: None,
                 jobs: Some(1),
                 json: false,
             }
@@ -2599,6 +2632,7 @@ mod tests {
                 budget_order: BudgetOrder::HashOrder,
                 priority_hashes_path: None,
                 only_hashes_path: None,
+                sample_type_hints_path: None,
                 jobs: Some(4),
                 json: false,
             }
@@ -2629,6 +2663,7 @@ mod tests {
                 budget_order: BudgetOrder::HashOrder,
                 priority_hashes_path: None,
                 only_hashes_path: None,
+                sample_type_hints_path: None,
                 jobs: None,
                 json: false,
             }
@@ -3221,6 +3256,7 @@ mod tests {
             budget_order,
             priority_hashes_path: _,
             only_hashes_path: _,
+            sample_type_hints_path: _,
             jobs,
             json,
         } = parsed_cmd
@@ -3416,6 +3452,7 @@ mod tests {
             budget_order,
             priority_hashes_path: _,
             only_hashes_path: _,
+            sample_type_hints_path: _,
             jobs,
             json,
         } = parsed
@@ -3536,6 +3573,7 @@ mod tests {
                 budget_order,
                 priority_hashes_path: _,
                 only_hashes_path: _,
+            sample_type_hints_path: _,
                 jobs,
                 json,
             } = cmd
@@ -3637,6 +3675,7 @@ mod tests {
             budget_order,
             priority_hashes_path: _,
             only_hashes_path: _,
+            sample_type_hints_path: _,
             jobs,
             json,
         } = cmd
@@ -3765,6 +3804,7 @@ mod tests {
             budget_order,
             priority_hashes_path,
             only_hashes_path: _,
+            sample_type_hints_path: _,
             jobs,
             json,
         } = cmd
@@ -3920,6 +3960,7 @@ mod tests {
             budget_order,
             priority_hashes_path: _,
             only_hashes_path: _,
+            sample_type_hints_path: _,
             jobs,
             json,
         } = cmd
@@ -4035,6 +4076,7 @@ mod tests {
                 budget_order,
                 priority_hashes_path: _,
                 only_hashes_path,
+                sample_type_hints_path: _,
                 jobs,
                 json,
             } = cmd

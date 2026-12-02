@@ -565,6 +565,7 @@ fn compact_module_bindings_spills_excess_uniforms_after_pruning_dead_storage_buf
             highest_vec4_offset: Some(3),
             source: Some(src),
             unresolved_reason: None,
+            sample_type: None,
         });
     }
 
@@ -621,6 +622,7 @@ fn compact_module_bindings_spills_excess_uniforms_after_pruning_dead_storage_buf
                 table_byte_offset: i * 32,
             }),
             unresolved_reason: None,
+            sample_type: None,
         });
     }
     func.body = body;

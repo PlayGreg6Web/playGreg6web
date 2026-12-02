@@ -10,11 +10,12 @@ use crate::dxil_reflect::{
 use crate::rdna2::{Rdna2InferredStage, analyze_program};
 use crate::rdna2_to_wgsl::{
     MrtOutputType, Rdna2TranslateOptions, WgslStageParamInfo, dxgi_format_mrt_output_type,
-    mesh_compute_pack_key, parse_fssm_stage_metadata, translate_rdna2_to_wgsl,
+    mesh_compute_pack_key, parse_fssm_stage_metadata,
 };
 
 use super::batch::{TranslatedStageData, TranslatedStageOutcome};
 use super::json::{JsonParser, JsonValue};
+use super::sample_type_hints::translate_with_sample_type_hints;
 use super::scan::{
     parse_manifest_hex_u64, parse_manifest_stage, stage_to_override,
     validate_manifest_relative_path,
@@ -1015,10 +1016,17 @@ pub(super) fn translate_manifest_stage(
         strict_barrier_uniformity: options.translate.strict_barrier_uniformity,
         expand_rect_list: options.translate.expand_rect_list || expand_rect_list,
         ps_mrt_types,
+        tex_component_types: options.translate.tex_component_types.clone(),
         extra_vs_output_params: vs_extra_params,
     };
+    let hints = &options.sample_type_hints;
+    let hinted = hints.for_hash(entry.code_identity).or_else(|| {
+        effective_is_mesh
+            .then(|| hints.for_hash(mesh_compute_pack_key(entry.code_identity)))
+            .flatten()
+    });
 
-    match translate_rdna2_to_wgsl(&bytes, &translate_opts) {
+    match translate_with_sample_type_hints(&bytes, &translate_opts, hinted) {
         Ok(out) if out.naga_validated => {
             if let Some(max_wgsl) = options.max_wgsl_bytes
                 && out.wgsl.len() > max_wgsl

@@ -528,6 +528,7 @@ fn s90_unresolved_reason_descriptor_loaded_from_cbv_or_buffer_and_sidecar_preced
         highest_vec4_offset: None,
         source: None,
         unresolved_reason: None,
+        sample_type: None,
     }];
     let sc_opt = StageReflectionSidecar::build(
         &[SidecarStageInput {

@@ -1337,6 +1337,7 @@ fn pack_summary_json_emits_ro_pack_and_st_spill_and_round_trips_sidecar() {
                         highest_vec4_offset: None,
                         source: Some(WgslBindingSource::RoPack),
                         unresolved_reason: None,
+                        sample_type: None,
                     },
                     WgslBindingInfo {
                         group: ST_SPILL_BIND_GROUP,
@@ -1349,6 +1350,7 @@ fn pack_summary_json_emits_ro_pack_and_st_spill_and_round_trips_sidecar() {
                         highest_vec4_offset: None,
                         source: Some(WgslBindingSource::StSpill),
                         unresolved_reason: None,
+                        sample_type: None,
                     },
                 ],
                 vertex_inputs: Vec::new(),

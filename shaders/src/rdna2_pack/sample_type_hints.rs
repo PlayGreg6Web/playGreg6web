@@ -1,0 +1,289 @@
+//! `--sample-type-hints`: integer texture slots recorded by the runtime (Refs `#663`).
+//!
+//! The translator cannot see a texture's format, so it declares every non-depth texture
+//! `texture_*<f32>`; an integer view bound there (e.g. an `rg32uint` visibility target) is
+//! rejected by WebGPU and the runtime binds a zero dummy. The native executor records each
+//! `(stage hash, group, binding)` that met such a view in `sample_type_hints.json`:
+//!
+//! ```json
+//! {"version": 1, "hints": [{"hash": "0x…", "stage": "compute", "group": 0, "binding": 12,
+//!   "sample_type": "uint", "format": "rg32uint"}]}
+//! ```
+//!
+//! A hinted stage is translated once to learn which descriptor-table slot
+//! `(user_sgpr, table_byte_offset)` its `(group, binding)` reads, then again with that slot in
+//! [`Rdna2TranslateOptions::tex_component_types`]. Only load-only textures change type (sampled
+//! and depth textures stay `f32`), so a hint the stage cannot honor is a no-op.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+use crate::dxil_reflect::sanitize_source_path;
+use crate::rdna2_to_wgsl::{
+    MrtOutputType, Rdna2TranslateError, Rdna2TranslateOptions, Rdna2WgslOutput, WgslBindingSource,
+    translate_rdna2_to_wgsl,
+};
+
+use super::json::{JsonParser, JsonValue};
+use super::types::Rdna2PackError;
+
+/// Integer component type per `(group, binding)` of each hinted stage hash.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SampleTypeHints {
+    by_hash: BTreeMap<u64, BTreeMap<(u32, u32), MrtOutputType>>,
+}
+
+impl SampleTypeHints {
+    pub fn is_empty(&self) -> bool {
+        self.by_hash.is_empty()
+    }
+
+    /// Number of hinted `(hash, group, binding)` slots.
+    pub fn len(&self) -> usize {
+        self.by_hash.values().map(BTreeMap::len).sum()
+    }
+
+    pub fn insert(&mut self, hash: u64, group: u32, binding: u32, ty: MrtOutputType) {
+        self.by_hash
+            .entry(hash)
+            .or_default()
+            .entry((group, binding))
+            .or_insert(ty);
+    }
+
+    /// The hinted slots of the stage packed under `hash`.
+    pub fn for_hash(&self, hash: u64) -> Option<&BTreeMap<(u32, u32), MrtOutputType>> {
+        self.by_hash.get(&hash)
+    }
+}
+
+/// Parse a `sample_type_hints.json` document. Hints with an unknown `sample_type` are skipped;
+/// a malformed document or hint is an error.
+pub fn parse_sample_type_hints(text: &str) -> Result<SampleTypeHints, Rdna2PackError> {
+    let bad = |msg: &str| Rdna2PackError::InvalidSampleTypeHints(msg.to_string());
+    let root = JsonParser::new(text).parse_root().map_err(|e| bad(&e))?;
+    if root.get("version").and_then(JsonValue::as_u64) != Some(1) {
+        return Err(bad("expected \"version\": 1"));
+    }
+    let list = root
+        .get("hints")
+        .and_then(JsonValue::as_array)
+        .ok_or_else(|| bad("expected a \"hints\" array"))?;
+    let mut hints = SampleTypeHints::default();
+    for (i, item) in list.iter().enumerate() {
+        let hash = item
+            .get("hash")
+            .and_then(JsonValue::as_str)
+            .and_then(|s| {
+                let hex = s.strip_prefix("0x").unwrap_or(s);
+                (hex.len() == 16).then(|| u64::from_str_radix(hex, 16).ok())?
+            })
+            .ok_or_else(|| bad(&format!("hints[{i}].hash must be 16 hex digits")))?;
+        let field = |key: &str| {
+            item.get(key)
+                .and_then(JsonValue::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| bad(&format!("hints[{i}].{key} must be a uint32")))
+        };
+        let (group, binding) = (field("group")?, field("binding")?);
+        let ty = match item.get("sample_type").and_then(JsonValue::as_str) {
+            Some("uint") => MrtOutputType::Uint,
+            Some("sint") => MrtOutputType::Sint,
+            _ => continue,
+        };
+        hints.insert(hash, group, binding, ty);
+    }
+    Ok(hints)
+}
+
+/// Read and parse a `--sample-type-hints` file via [`parse_sample_type_hints`].
+pub fn load_sample_type_hints_file(path: &Path) -> Result<SampleTypeHints, Rdna2PackError> {
+    let label = sanitize_source_path(path, None);
+    let text = fs::read_to_string(path).map_err(|err| {
+        Rdna2PackError::Io(format!(
+            "failed to read sample type hints file '{label}': {}",
+            err.kind()
+        ))
+    })?;
+    parse_sample_type_hints(&text)
+}
+
+/// The descriptor-table slots of `out`'s texture bindings named by `slots`.
+fn hinted_table_slots(
+    out: &Rdna2WgslOutput,
+    slots: &BTreeMap<(u32, u32), MrtOutputType>,
+) -> BTreeMap<(u32, u32), MrtOutputType> {
+    out.bindings
+        .iter()
+        .filter(|b| b.kind == "texture_2d")
+        .filter_map(|b| {
+            let ty = *slots.get(&(b.group, b.binding))?;
+            let key = match b.source? {
+                WgslBindingSource::Table {
+                    user_sgpr,
+                    table_byte_offset,
+                } => (user_sgpr, table_byte_offset),
+                WgslBindingSource::RootDescriptor {
+                    user_sgpr,
+                    table_byte_offset,
+                } => (user_sgpr, table_byte_offset.unwrap_or(0)),
+                _ => return None,
+            };
+            Some((key, ty))
+        })
+        .collect()
+}
+
+/// [`translate_rdna2_to_wgsl`], plus the `slots` hinted for this stage: when any of them is a
+/// table-sourced texture, the stage is translated again with those slots integer-typed. A
+/// second translation that fails or does not validate keeps the first one.
+pub(super) fn translate_with_sample_type_hints(
+    bytes: &[u8],
+    options: &Rdna2TranslateOptions,
+    slots: Option<&BTreeMap<(u32, u32), MrtOutputType>>,
+) -> Result<Rdna2WgslOutput, Rdna2TranslateError> {
+    let out = translate_rdna2_to_wgsl(bytes, options)?;
+    let Some(slots) = slots.filter(|s| !s.is_empty()) else {
+        return Ok(out);
+    };
+    if !out.naga_validated {
+        return Ok(out);
+    }
+    let table = hinted_table_slots(&out, slots);
+    if table.is_empty() {
+        return Ok(out);
+    }
+    let mut hinted = options.clone();
+    for (key, ty) in table {
+        hinted.tex_component_types.entry(key).or_insert(ty);
+    }
+    match translate_rdna2_to_wgsl(bytes, &hinted) {
+        Ok(retyped) if retyped.naga_validated => Ok(retyped),
+        _ => Ok(out),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rdna2_pack::tests::{enc_mimg, enc_smem, enc_sopp, words_to_bytes};
+    use crate::rdna2_to_wgsl::Rdna2StageOverride;
+
+    fn enc_sop1(op: u8, sdst: u8, ssrc0: u8) -> u32 {
+        (0b1_0111_1101_u32 << 23)
+            | (u32::from(sdst) << 16)
+            | (u32::from(op) << 8)
+            | u32::from(ssrc0)
+    }
+
+    /// A compute stage that `image_load`s one SRV (table slot 0x40 of the table in s4) and
+    /// `image_store`s the texel to a UAV (slot 0x00): the SRV is load-only.
+    fn load_only_srv_program() -> Vec<u8> {
+        let mut words = vec![enc_sop1(0x03, 20, 4), enc_sop1(0x03, 21, 0x80)]; // s[20:21] = table
+        words.extend_from_slice(&enc_smem(0x03, 40, 10, 0x7D, 0x40, false, false)); // SRV T#
+        words.extend_from_slice(&enc_smem(0x03, 32, 10, 0x7D, 0x00, false, false)); // UAV T#
+        words.extend_from_slice(&enc_mimg(0x00, 0xF, 1, 0, 8, 10, 0)); // image_load v[8:11]
+        words.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 8, 8, 0)); // image_store v[8:11]
+        words.push(enc_sopp(0x01, 0));
+        words_to_bytes(&words)
+    }
+
+    fn compute_options() -> Rdna2TranslateOptions {
+        Rdna2TranslateOptions {
+            stage: Rdna2StageOverride::Compute,
+            ..Rdna2TranslateOptions::default()
+        }
+    }
+
+    #[test]
+    fn parses_hints_and_skips_unknown_sample_types() {
+        let hints = parse_sample_type_hints(
+            r#"{"version": 1, "hints": [
+              {"hash": "0x0123456789abcdef", "stage": "compute", "group": 0, "binding": 12, "sample_type": "uint", "format": "rg32uint"},
+              {"hash": "0123456789abcdef", "stage": "compute", "group": 1, "binding": 3, "sample_type": "sint", "format": "r32sint"},
+              {"hash": "0x0123456789abcdef", "stage": "compute", "group": 0, "binding": 12, "sample_type": "sint"},
+              {"hash": "0x00000000000000ff", "stage": "fragment", "group": 0, "binding": 1, "sample_type": "float"}
+            ]}"#,
+        )
+        .expect("valid hints");
+        assert_eq!(hints.len(), 2);
+        let slots = hints.for_hash(0x0123_4567_89ab_cdef).expect("hinted hash");
+        assert_eq!(slots.get(&(0, 12)), Some(&MrtOutputType::Uint)); // first hint wins
+        assert_eq!(slots.get(&(1, 3)), Some(&MrtOutputType::Sint));
+        assert!(hints.for_hash(0xff).is_none());
+
+        assert!(parse_sample_type_hints(r#"{"version": 2, "hints": []}"#).is_err());
+        assert!(
+            parse_sample_type_hints(
+                r#"{"version": 1, "hints": [{"hash": "0x12", "group": 0, "binding": 0, "sample_type": "uint"}]}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn hinted_load_only_texture_becomes_uint_with_bitcast_and_unhinted_stays_f32() {
+        let bytes = load_only_srv_program();
+        let opts = compute_options();
+
+        let plain = translate_with_sample_type_hints(&bytes, &opts, None).expect("translates");
+        assert!(plain.naga_validated);
+        let tex = plain
+            .bindings
+            .iter()
+            .find(|b| b.kind == "texture_2d")
+            .expect("one sampled-texture binding");
+        assert_eq!(
+            tex.source,
+            Some(WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: 0x40
+            })
+        );
+        assert!(tex.sample_type.is_none());
+        assert!(
+            plain.wgsl.contains("texture_2d<f32>"),
+            "WGSL:\n{}",
+            plain.wgsl
+        );
+        assert!(!plain.wgsl.contains("texture_2d<u32>"));
+        let (group, binding) = (tex.group, tex.binding);
+
+        // A hint for a binding that is not a sampled texture changes nothing.
+        let mut other = BTreeMap::new();
+        other.insert((group, binding + 100), MrtOutputType::Uint);
+        let unchanged = translate_with_sample_type_hints(&bytes, &opts, Some(&other)).unwrap();
+        assert_eq!(unchanged.wgsl, plain.wgsl);
+
+        let mut slots = BTreeMap::new();
+        slots.insert((group, binding), MrtOutputType::Uint);
+        let hinted = translate_with_sample_type_hints(&bytes, &opts, Some(&slots)).unwrap();
+        assert!(hinted.naga_validated);
+        assert!(
+            hinted.wgsl.contains("texture_2d<u32>"),
+            "WGSL:\n{}",
+            hinted.wgsl
+        );
+        assert!(
+            !hinted.wgsl.contains("texture_2d<f32>"),
+            "WGSL:\n{}",
+            hinted.wgsl
+        );
+        assert!(
+            hinted.wgsl.contains("bitcast<vec4<f32>>"),
+            "WGSL:\n{}",
+            hinted.wgsl
+        );
+        let htex = hinted
+            .bindings
+            .iter()
+            .find(|b| b.kind == "texture_2d")
+            .expect("texture binding");
+        assert_eq!((htex.group, htex.binding), (group, binding));
+        assert_eq!(htex.sample_type, Some("uint"));
+        let mut json = String::new();
+        crate::rdna2_to_wgsl::write_wgsl_bindings_json(&mut json, &hinted.bindings, "");
+        assert!(json.contains("\"sample_type\": \"uint\""), "{json}");
+    }
+}

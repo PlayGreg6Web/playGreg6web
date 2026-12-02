@@ -19,6 +19,7 @@
 mod batch;
 mod json;
 mod manifest;
+mod sample_type_hints;
 mod scan;
 mod streaming_pack;
 mod summary;
@@ -36,6 +37,9 @@ pub use self::batch::{
     pack_rdna2_sources_to_file,
 };
 pub use self::manifest::parse_pipeline_dump_manifest;
+pub use self::sample_type_hints::{
+    SampleTypeHints, load_sample_type_hints_file, parse_sample_type_hints,
+};
 pub use self::scan::{
     is_supported_rdna2_extension, load_priority_hashes_file, parse_filename_hint,
     parse_priority_hashes,

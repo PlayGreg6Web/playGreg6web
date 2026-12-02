@@ -17,7 +17,7 @@ use crate::rdna2::{Rdna2InferredStage, analyze_program};
 use crate::rdna2_to_wgsl::{
     FssmStageMetadata, MeshOutputLayout, MrtOutputType, Rdna2StageOverride, Rdna2TranslateOptions,
     Rdna2WgslOutput, WgslBindingInfo, WgslStageParamInfo, WgslVertexInputInfo,
-    mesh_compute_pack_key, translate_rdna2_to_wgsl,
+    mesh_compute_pack_key,
 };
 
 use super::manifest::{
@@ -27,6 +27,7 @@ use super::manifest::{
     infer_manifest_rect_list_vs_ids, manifest_stage_pack_key, parse_pipeline_dump_manifest,
     prepare_manifest_stages, reject_missing_vs_output_pairs, translate_manifest_stage,
 };
+use super::sample_type_hints::translate_with_sample_type_hints;
 use super::scan::{
     collect_directory_blobs_filtered, load_priority_hashes_file, override_to_stage,
     parse_filename_hint, stage_override_key,
@@ -712,10 +713,16 @@ pub(super) fn translate_blob_task(
         strict_barrier_uniformity: options.translate.strict_barrier_uniformity,
         expand_rect_list: options.translate.expand_rect_list,
         ps_mrt_types,
+        tex_component_types: options.translate.tex_component_types.clone(),
         extra_vs_output_params,
     };
+    let hinted = if options.sample_type_hints.is_empty() {
+        None
+    } else {
+        options.sample_type_hints.for_hash(fnv1a_64(task.bytes))
+    };
 
-    match translate_rdna2_to_wgsl(task.bytes, &translate_opts) {
+    match translate_with_sample_type_hints(task.bytes, &translate_opts, hinted) {
         Ok(out) if out.naga_validated => {
             if let Some(max_wgsl) = options.max_wgsl_bytes
                 && out.wgsl.len() > max_wgsl
@@ -1023,7 +1030,7 @@ fn pack_blobs_into_map(
 /// `WGPK` v1 `.wgsl.pack` archive.
 ///
 /// Every shader is unconditionally translated and validated by Naga via
-/// [`translate_rdna2_to_wgsl`]. Blobs shorter than [`MIN_RDNA2_BLOB_BYTES`], blobs whose
+/// [`translate_rdna2_to_wgsl`](crate::rdna2_to_wgsl::translate_rdna2_to_wgsl). Blobs shorter than [`MIN_RDNA2_BLOB_BYTES`], blobs whose
 /// translation fails, or blobs colliding on an already-packed hash are counted in
 /// `summary.skipped_or_failed` without panicking.
 ///
@@ -1038,7 +1045,7 @@ pub fn pack_rdna2_blobs(
 }
 
 /// Scan `input_dir` for raw RDNA2 shader blobs (`*.bin`, `*.rdna2`, `*.shader`),
-/// translate every blob via [`translate_rdna2_to_wgsl`], and build a deterministic
+/// translate every blob via [`translate_rdna2_to_wgsl`](crate::rdna2_to_wgsl::translate_rdna2_to_wgsl), and build a deterministic
 /// `WGPK` v1 `.wgsl.pack` archive in memory.
 ///
 /// Non-files and symlinks resolving outside `input_dir` are safely ignored.
@@ -1287,7 +1294,7 @@ fn pack_manifest_into_map(
 ///
 /// Deduplicates entries by `code_identity`, verifies whole-file FNV-1a 64 hashes against
 /// `code_identity`, passes explicit `ShaderStage` (`Vertex` / `Fragment` / `Compute`) into
-/// [`translate_rdna2_to_wgsl`], and builds a deterministic `WGPK` v1 `.wgsl.pack` archive.
+/// [`translate_rdna2_to_wgsl`](crate::rdna2_to_wgsl::translate_rdna2_to_wgsl), and builds a deterministic `WGPK` v1 `.wgsl.pack` archive.
 ///
 /// In strict mode (`options.best_effort == false`), any missing file, escaping symlink, FNV-1a
 /// mismatch, short blob, or translation/Naga failure returns an error. When

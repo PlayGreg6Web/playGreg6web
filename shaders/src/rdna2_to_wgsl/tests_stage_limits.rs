@@ -1258,6 +1258,7 @@ fn fragment_ub_overflow_promotes_to_storage_and_dedups_same_source_with_index_of
             highest_vec4_offset: Some(0),
             source: Some(source),
             unresolved_reason: None,
+            sample_type: None,
         });
     }
     wgsl.push_str("@group(0) @binding(160) var<storage, read> ro_cb: Rdna2Cbv;\n");
@@ -1275,6 +1276,7 @@ fn fragment_ub_overflow_promotes_to_storage_and_dedups_same_source_with_index_of
             table_byte_offset: 0x300,
         }),
         unresolved_reason: None,
+        sample_type: None,
     });
     wgsl.push_str("@fragment\nfn fs_main() -> @location(0) vec4<f32> {\n  var acc: u32 = ro_cb.data[0].x;\n");
     for i in 0..15u32 {
@@ -1371,6 +1373,7 @@ fn compute_sb_overflow_reduced_via_dedup_cbv_offset_coalescing_and_dead_read_pru
             table_byte_offset: 0,
         }),
         unresolved_reason: None,
+        sample_type: None,
     });
 
     for i in 0..14u32 {
@@ -1410,6 +1413,7 @@ fn compute_sb_overflow_reduced_via_dedup_cbv_offset_coalescing_and_dead_read_pru
             highest_vec4_offset: None,
             source: Some(source),
             unresolved_reason: None,
+            sample_type: None,
         });
     }
 
@@ -1434,6 +1438,7 @@ fn compute_sb_overflow_reduced_via_dedup_cbv_offset_coalescing_and_dead_read_pru
             index_offset: None,
         })),
         unresolved_reason: None,
+        sample_type: None,
     });
     wgsl.push_str("@group(0) @binding(16) var<storage, read> dup_sb1: array<u32>;\n");
     bindings.push(WgslBindingInfo {
@@ -1452,6 +1457,7 @@ fn compute_sb_overflow_reduced_via_dedup_cbv_offset_coalescing_and_dead_read_pru
             index_shift: 0,
         }),
         unresolved_reason: None,
+        sample_type: None,
     });
 
     // 4 small read-only storage CBVs from the same `RootConstants` block at s4, s8, s12, s16:
@@ -1471,6 +1477,7 @@ fn compute_sb_overflow_reduced_via_dedup_cbv_offset_coalescing_and_dead_read_pru
             highest_vec4_offset: None,
             source: Some(WgslBindingSource::RootConstants { user_sgpr: sgpr }),
             unresolved_reason: None,
+            sample_type: None,
         });
     }
 
@@ -1492,6 +1499,7 @@ fn compute_sb_overflow_reduced_via_dedup_cbv_offset_coalescing_and_dead_read_pru
                 table_byte_offset: 0x500 + d * 32,
             }),
             unresolved_reason: None,
+            sample_type: None,
         });
     }
 
@@ -1579,6 +1587,7 @@ fn compute_static_cb_buf_reverse_spills_to_uniform_when_storage_over_16_and_unif
                 table_byte_offset: i * 32,
             }),
             unresolved_reason: None,
+            sample_type: None,
         });
     }
     for i in 0..16u32 {
@@ -1598,6 +1607,7 @@ fn compute_static_cb_buf_reverse_spills_to_uniform_when_storage_over_16_and_unif
                 table_byte_offset: 0x200 + i * 32,
             }),
             unresolved_reason: None,
+            sample_type: None,
         });
     }
     for i in 0..2u32 {
@@ -1617,6 +1627,7 @@ fn compute_static_cb_buf_reverse_spills_to_uniform_when_storage_over_16_and_unif
                 table_byte_offset: 0x600 + i * 32,
             }),
             unresolved_reason: None,
+            sample_type: None,
         });
     }
     wgsl.push_str(
@@ -1753,6 +1764,7 @@ fn sampled_texture_overflow_reduced_via_same_source_dim_dedup_and_dead_texture_p
             highest_vec4_offset: None,
             source: Some(source),
             unresolved_reason: None,
+            sample_type: None,
         });
     }
     // Compatible alias of srv0 via CbvIndexedResourceHeap(RootConstants { user_sgpr: 8 }) -> deduped!
@@ -1778,6 +1790,7 @@ fn sampled_texture_overflow_reduced_via_same_source_dim_dedup_and_dead_texture_p
             },
         )),
         unresolved_reason: None,
+        sample_type: None,
     });
     // Incompatible `texture_2d<u32>` with the SAME source as srv0 -> must NOT be merged!
     wgsl.push_str("@group(0) @binding(21) var srv0_uint: texture_2d<u32>;\n");
@@ -1797,6 +1810,7 @@ fn sampled_texture_overflow_reduced_via_same_source_dim_dedup_and_dead_texture_p
             stride: 32,
         }),
         unresolved_reason: None,
+        sample_type: None,
     });
     // 3 dead sampled textures + 1 dead sampler:
     wgsl.push_str(
@@ -1827,6 +1841,7 @@ fn sampled_texture_overflow_reduced_via_same_source_dim_dedup_and_dead_texture_p
                 table_byte_offset: off,
             }),
             unresolved_reason: None,
+            sample_type: None,
         });
     }
 
@@ -1896,6 +1911,7 @@ fn readonly_storage_texture_folds_into_existing_sampled_texture_at_16_sampled_ce
                 table_byte_offset: i * 32,
             }),
             unresolved_reason: None,
+            sample_type: None,
         });
     }
     for i in 0..8u32 {
@@ -1918,6 +1934,7 @@ fn readonly_storage_texture_folds_into_existing_sampled_texture_at_16_sampled_ce
                 table_byte_offset: 0x300 + i * 32,
             }),
             unresolved_reason: None,
+            sample_type: None,
         });
     }
     // 9th storage texture (read-only) with the EXACT same canonical source as `srv0`:
@@ -1936,6 +1953,7 @@ fn readonly_storage_texture_folds_into_existing_sampled_texture_at_16_sampled_ce
             table_byte_offset: None,
         }),
         unresolved_reason: None,
+        sample_type: None,
     });
 
     wgsl.push_str(

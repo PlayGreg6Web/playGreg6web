@@ -675,6 +675,7 @@ fn reflect_v3_bindless_stride_validation_and_sidecar_v3_unresolved_and_compute_c
                 },
             )),
             unresolved_reason: None,
+            sample_type: None,
         },
         WgslBindingInfo {
             group: 1,
@@ -694,6 +695,7 @@ fn reflect_v3_bindless_stride_validation_and_sidecar_v3_unresolved_and_compute_c
                 },
             )),
             unresolved_reason: None,
+            sample_type: None,
         },
         WgslBindingInfo {
             group: 1,
@@ -713,6 +715,7 @@ fn reflect_v3_bindless_stride_validation_and_sidecar_v3_unresolved_and_compute_c
                 },
             )),
             unresolved_reason: None,
+            sample_type: None,
         },
     ];
     assert!(validate_bindless_binding_strides(&valid_bindings).is_empty());
@@ -789,6 +792,7 @@ fn reflect_v3_bindless_stride_validation_and_sidecar_v3_unresolved_and_compute_c
             table_byte_offset: 0,
         }),
         unresolved_reason: None,
+        sample_type: None,
     }];
     let v1_sidecar = StageReflectionSidecar::build(
         &[SidecarStageInput {
@@ -824,6 +828,7 @@ fn reflect_v3_bindless_stride_validation_and_sidecar_v3_unresolved_and_compute_c
             table_byte_offset: Some(32),
         }),
         unresolved_reason: None,
+        sample_type: None,
     }];
     let v2_sidecar = StageReflectionSidecar::build(
         &[SidecarStageInput {
@@ -858,6 +863,7 @@ fn reflect_v3_bindless_stride_validation_and_sidecar_v3_unresolved_and_compute_c
         highest_vec4_offset: None,
         source: None,
         unresolved_reason: None,
+        sample_type: None,
     }];
     let cs_writable_unsourced = vec![WgslBindingInfo {
         group: 0,
@@ -870,6 +876,7 @@ fn reflect_v3_bindless_stride_validation_and_sidecar_v3_unresolved_and_compute_c
         highest_vec4_offset: None,
         source: None,
         unresolved_reason: None,
+        sample_type: None,
     }];
     let v3_sidecar = StageReflectionSidecar::build(
         &[
