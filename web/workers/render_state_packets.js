@@ -65,6 +65,15 @@
   const bindGroupFastpath = resolveSiblingModule('PlayGta6BindGroupV2Fastpath', './bind_group_v2_fastpath.js') || null;
   const attachmentProxyMod = resolveSiblingModule('PlayGta6AttachmentProxyPlanner', './attachment_proxy_planner.js') || null;
 
+  // Authoritative post-rewrite GPUTextureView format (e.g. -srgb views rewritten to linear
+  // sibling on STORAGE_BINDING textures, BC/depth/norm16 fallbacks, or attachment proxies).
+  const _effectiveViewFormatByView = new WeakMap();
+
+  function getEffectiveViewFormat(view) {
+    if (!view || typeof view !== 'object') return null;
+    return _effectiveViewFormatByView.get(view) || null;
+  }
+
   const {
     TEXTURE_FORMAT_NAMES,
     TEXTURE_DIMENSION_NAMES,
@@ -580,6 +589,30 @@ class SetBindGroup2Command {
       }
     }
   }
+  resolveForDeferredBind(ctl, out) {
+    const res = out || { bindGroup: null, bindGroupDesc: null, dynamicOffsets: null };
+    res.bindGroup = this.bindGroup || null;
+    res.bindGroupDesc = this.bindGroupDesc || null;
+    res.dynamicOffsets = this.offsets || null;
+    if (!ctl || !ctl.pass || !this.bindGroup) return res;
+    const h = this._handler;
+    let effectiveOffsets = this.offsets;
+    if (
+      h &&
+      effectiveOffsets &&
+      effectiveOffsets.length > 0 &&
+      this.bindGroupDesc &&
+      this.bindGroupDesc.dynamicSlotMeta
+    ) {
+      effectiveOffsets = h._sanitizeExplicitDynamicOffsets(
+        this.bindGroupId,
+        this.bindGroupDesc,
+        effectiveOffsets
+      );
+    }
+    res.dynamicOffsets = effectiveOffsets || null;
+    return res;
+  }
 }
 
 class RemappedSetBindGroupCommand {
@@ -624,6 +657,18 @@ class RemappedSetBindGroupCommand {
       }
     }
   }
+  resolveForDeferredBind(ctl, out) {
+    const res = out || { bindGroup: null, bindGroupDesc: null, dynamicOffsets: null };
+    res.bindGroup = this.bindGroup || null;
+    const h = this._handler;
+    res.bindGroupDesc =
+      (this.bindGroup && this.bindGroup._aliasDesc) ||
+      (h && this.bindGroupId > 0 && h.bindGroupDescriptors
+        ? h.bindGroupDescriptors.get(this.bindGroupId) || null
+        : null);
+    res.dynamicOffsets = null;
+    return res;
+  }
 }
 
 class NoopRenderGroup0Command {
@@ -632,6 +677,7 @@ class NoopRenderGroup0Command {
     this.kind = 'setBindGroup2';
     this.groupIndex = 0;
     this.bindGroupId = bindGroupId || 0;
+    this._isNoopBindGroup = true;
     this._wgpuMeta = this;
   }
   run() {}
@@ -670,6 +716,7 @@ class BeginRenderPassCommand {
     h._activePassTargetSize = null;
     h._activePassRenderArea = null;
     h._resetPassState(null);
+    h._clearActivePassFormats();
     const desc = h.buildRenderPassDescriptor(this._decoded, this._resolvers, ctl);
     const refSize = h._lastPassReferenceSize;
     h._lastPassReferenceSize = null;
@@ -702,6 +749,7 @@ class BeginRenderPassCommand {
         ctl.endPass();
       }
       h._resetPassState(null);
+      h._clearActivePassFormats();
       h._recordTelemetryWarningOnce(
         'rp-empty-attachments',
         'render pass: skipped beginRenderPass with zero valid color or depthStencil attachments'
@@ -744,6 +792,7 @@ class BeginRenderPassCommand {
       h._activePassRenderArea = null;
       h._activePassTargetSize = null;
       h._resetPassState(null);
+      h._clearActivePassFormats();
       return;
     }
     h._activePass = activePass;
@@ -1188,6 +1237,13 @@ class RenderStatePackets {
     this._activePass = null;
     this._activePassTargetSize = null;
     this._lastPassReferenceSize = null;
+    // Authoritative post-rewrite formats for the currently built/active render pass (zero-alloc).
+    this._activePassFormatsValid = false;
+    this._activePassColorFormats = [];
+    this._activePassDepthFormat = null;
+    this._activePassSampleCount = 1;
+    this._activePassDepthReadOnly = false;
+    this._activePassStencilReadOnly = false;
     // W302: pre-allocated scratch bag and reusable END_RENDER_PASS command for zero-alloc hot paths.
     this._scratch = createRenderStateScratch();
     this._scratchSanitizeRpResult = this._scratch.sanitizeRenderPass;
@@ -1209,10 +1265,24 @@ class RenderStatePackets {
             this._activePassRenderArea = null;
             this._lastPassReferenceSize = null;
             this._resetPassState(null);
+            this._clearActivePassFormats();
           }
         }
       },
     };
+  }
+
+  getEffectiveViewFormat(view) {
+    return getEffectiveViewFormat(view);
+  }
+
+  _clearActivePassFormats() {
+    this._activePassFormatsValid = false;
+    this._activePassColorFormats.length = 0;
+    this._activePassDepthFormat = null;
+    this._activePassSampleCount = 1;
+    this._activePassDepthReadOnly = false;
+    this._activePassStencilReadOnly = false;
   }
 
   _clearScratchRenderPassDescriptor() {
@@ -1965,6 +2035,7 @@ class RenderStatePackets {
       this.emptyLayout = null;
       this.emptyFragment = null;
       this._resetPassState(null);
+      this._clearActivePassFormats();
       this.device = liveDevice;
       this._cachedDeviceGeneration = liveGen;
       if (this._deviceBufferLimitsCache) {
@@ -2141,6 +2212,7 @@ class RenderStatePackets {
     this._scratchAttachmentSizes.depthUsage = null;
     this._scratchAttachmentSizes.device = null;
     this._resetPassState(null);
+    this._clearActivePassFormats();
     if (this._passState && Array.isArray(this._passState.bgOffsetsOverflow)) {
       this._passState.bgOffsetsOverflow.fill(null);
     }
@@ -3430,6 +3502,9 @@ class RenderStatePackets {
       } catch (_) {
         defaultView = null;
       }
+      if (defaultView && typeof defaultView === 'object' && sanitized.descriptor && typeof sanitized.descriptor.format === 'string') {
+        _effectiveViewFormatByView.set(defaultView, sanitized.descriptor.format);
+      }
       if (defaultView && this.processor.textureViews) {
         this.processor.textureViews.set(id, defaultView);
       }
@@ -3673,6 +3748,13 @@ class RenderStatePackets {
         return null;
       }
       if (defaultView && typeof defaultView === 'object') {
+        const defaultTexFmt =
+          (meta && typeof meta.format === 'string' ? meta.format : null) ||
+          (typeof texture.format === 'string' ? texture.format : null) ||
+          (texture.desc && typeof texture.desc.format === 'string' ? texture.desc.format : null);
+        if (defaultTexFmt) {
+          _effectiveViewFormatByView.set(defaultView, defaultTexFmt);
+        }
         if (!defaultRecord) {
           this._textureViewWeakCache.set(texture, createTextureViewCacheRecordFast(defaultView));
         } else {
@@ -3950,6 +4032,9 @@ class RenderStatePackets {
         return null;
       }
       if (view && typeof view === 'object') {
+        if (actualTexFormat) {
+          _effectiveViewFormatByView.set(view, actualTexFormat);
+        }
         if (!record) {
           this._textureViewWeakCache.set(texture, createTextureViewCacheRecordFast(view));
         } else {
@@ -4017,6 +4102,14 @@ class RenderStatePackets {
       return null;
     }
     if (textureView && typeof textureView === 'object') {
+      const recordedFmt =
+        effFormat ||
+        (actualTexFormat
+          ? resolveEffectiveViewFormat(actualTexFormat, effAspect || 'all') || actualTexFormat
+          : null);
+      if (recordedFmt) {
+        _effectiveViewFormatByView.set(textureView, recordedFmt);
+      }
       if (!record) {
         record = createTextureViewCacheRecordFast(null);
         this._textureViewWeakCache.set(texture, record);
@@ -4341,9 +4434,20 @@ class RenderStatePackets {
         ? this._resolveSwapchainSize(ctl, sizeSlot)
         : this._textureAttachmentSize(c.textureId, c.view, sizeSlot);
       colorSampleCounts[i] = isSwap ? 1 : full && full.sampleCount !== null ? full.sampleCount : null;
+      const resolvedViewFmt =
+        (resolvedColorView && typeof resolvedColorView === 'object'
+          ? _effectiveViewFormatByView.get(resolvedColorView) || null
+          : null) ||
+        (resolvedColorView && typeof resolvedColorView.format === 'string'
+          ? resolvedColorView.format
+          : null);
       colorFormats[i] = isSwap
-        ? (c.view && c.view.format) || (this.processor && this.processor._swapchainFormat) || null
-        : (c.view && c.view.format) || (full ? full.format : null);
+        ? resolvedViewFmt ||
+          (c.view && c.view.format) ||
+          (this.processor && this.processor._swapchainViewFormat) ||
+          (this.processor && this.processor._swapchainFormat) ||
+          null
+        : resolvedViewFmt || (c.view && c.view.format) || (full ? full.format : null);
       const loadOp = c.loadOp === 'clear' || c.loadOp === 'load' ? c.loadOp : 'load';
       const storeOp = c.storeOp === 'discard' || c.storeOp === 'store' ? c.storeOp : 'store';
       let attachment;
@@ -4421,7 +4525,12 @@ class RenderStatePackets {
           `render pass: dropped depthStencilAttachment (texture ${d.textureId}) with missing or destroyed view`
         );
       } else {
-      depthFormat = dsFull.format || (d.view && d.view.format) || null;
+      const resolvedDsViewFmt =
+        (resolvedDsView && typeof resolvedDsView === 'object'
+          ? _effectiveViewFormatByView.get(resolvedDsView) || null
+          : null) ||
+        (resolvedDsView && typeof resolvedDsView.format === 'string' ? resolvedDsView.format : null);
+      depthFormat = resolvedDsViewFmt || dsFull.format || (d.view && d.view.format) || null;
       depthUsage = dsFull.usage;
       depthSampleCount = dsFull.sampleCount;
       depthStencilSize = this._textureAttachmentSize(d.textureId, d.view, this._scratchDepthSizeSlot);
@@ -4557,6 +4666,17 @@ class RenderStatePackets {
         if (proxyResult) {
           this._pendingPassProxies = proxyResult.proxies;
           this._pendingPassRenderArea = proxyResult.renderArea;
+          if (Array.isArray(proxyResult.proxies)) {
+            for (let pi = 0; pi < proxyResult.proxies.length; pi += 1) {
+              const p = proxyResult.proxies[pi];
+              if (!p) continue;
+              const pAtt = descriptor.colorAttachments[p.slotIndex];
+              const pFmt = p.slotIndex < colorFormats.length ? colorFormats[p.slotIndex] : null;
+              if (pAtt && pAtt.view && typeof pAtt.view === 'object' && pFmt) {
+                _effectiveViewFormatByView.set(pAtt.view, pFmt);
+              }
+            }
+          }
           this.telemetry.attachmentProxiesUsed += proxyResult.proxiedCount;
           this._recordTelemetryWarningOnce(
             `rp-attachment-proxy:${proxyResult.passSize.width}x${proxyResult.passSize.height}:${proxyResult.renderArea.width}x${proxyResult.renderArea.height}`,
@@ -4588,7 +4708,43 @@ class RenderStatePackets {
           this._recordTelemetryWarningOnce(w.key, w.message);
         }
       }
-      return sanitized.descriptor;
+      const outDesc = sanitized.descriptor;
+      const outColors = outDesc && Array.isArray(outDesc.colorAttachments) ? outDesc.colorAttachments : null;
+      const activeColors = this._activePassColorFormats;
+      activeColors.length = outColors ? outColors.length : 0;
+      let effectiveSampleCount = 1;
+      let foundSampleCount = false;
+      if (outColors) {
+        for (let i = 0; i < outColors.length; i += 1) {
+          const att = outColors[i];
+          if (att && att.view) {
+            activeColors[i] = i < colorFormats.length ? colorFormats[i] || null : null;
+            if (!foundSampleCount && i < colorSampleCounts.length && colorSampleCounts[i] > 0) {
+              effectiveSampleCount = colorSampleCounts[i];
+              foundSampleCount = true;
+            }
+          } else {
+            activeColors[i] = null;
+          }
+        }
+      }
+      const outDs = outDesc && outDesc.depthStencilAttachment ? outDesc.depthStencilAttachment : null;
+      if (outDs && outDs.view) {
+        this._activePassDepthFormat = depthFormat || null;
+        this._activePassDepthReadOnly = Boolean(outDs.depthReadOnly === true);
+        this._activePassStencilReadOnly = Boolean(outDs.stencilReadOnly === true);
+        if (!foundSampleCount && depthSampleCount !== null && depthSampleCount > 0) {
+          effectiveSampleCount = depthSampleCount;
+          foundSampleCount = true;
+        }
+      } else {
+        this._activePassDepthFormat = null;
+        this._activePassDepthReadOnly = false;
+        this._activePassStencilReadOnly = false;
+      }
+      this._activePassSampleCount = effectiveSampleCount;
+      this._activePassFormatsValid = true;
+      return outDesc;
     } finally {
       colorSizes.length = 0;
       colorSampleCounts.length = 0;
@@ -4797,6 +4953,7 @@ const exportedApi = {
   getColorAttachmentByteCost,
   computeColorAttachmentBytesPerSample,
   isDestroyedAttachmentView,
+  getEffectiveViewFormat,
   sanitizeSamplerDescriptor,
   validateIndirectCommand,
   validateComputeDispatch,
