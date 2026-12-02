@@ -109,6 +109,7 @@ import compare_boot_reports  # noqa: E402
 import browser_boot_diagnostics  # noqa: E402
 import browser_screenshots  # noqa: E402
 import browser_cpu_profile  # noqa: E402
+import browser_gpu_trace  # noqa: E402
 import chrome_host_memory  # noqa: E402
 import guest_symbols  # noqa: E402
 import stop_message  # noqa: E402
@@ -3583,6 +3584,7 @@ class BrowserSessionResult:
     screenshots: dict[str, Any] | None = None
     screenshot_at: list[str] = field(default_factory=list)
     cpu_profile: dict[str, Any] | None = None
+    chrome_trace: dict[str, Any] | None = None
     user_data_dir_persisted: bool = False
 
 
@@ -6663,6 +6665,7 @@ def run_browser_session(
     console_wasm_log: bool | None = None,
     screenshot_at: Sequence[str] | str | None = None,
     cpu_profile: str | None = None,
+    chrome_trace: str | None = None,
     boot_options: Mapping[str, Any] | None = None,
     dump_pipelines: bool = False,
     allow_dump_dir: Path | None = None,
@@ -6694,6 +6697,10 @@ def run_browser_session(
     screenshot_triggers = validate_screenshot_at_specs(screenshot_at)
     cpu_profile_window = browser_cpu_profile.parse_window(cpu_profile) if cpu_profile else None
     cpu_profiler: browser_cpu_profile.TraceCpuProfiler | None = None
+    chrome_trace_window = browser_cpu_profile.parse_window(chrome_trace) if chrome_trace else None
+    chrome_tracer: browser_cpu_profile.TraceCpuProfiler | None = None
+    if cpu_profile_window is not None and chrome_trace_window is not None:
+        raise RunnerError("--cpu-profile and --chrome-trace cannot run together (one Chrome trace at a time)")
     screenshot_schedule = (
         browser_screenshots.ScreenshotSchedule(
             [t.raw for t in screenshot_triggers],
@@ -6979,6 +6986,14 @@ def run_browser_session(
                 cdp_factory=cdp_factory,
                 log=lambda msg: print(msg, file=sys.stderr, flush=True),
             )
+        if chrome_trace_window is not None:
+            chrome_tracer = browser_gpu_trace.make_tracer(
+                chrome_trace_window,
+                run_dir,
+                cdp_port,
+                cdp_factory=cdp_factory,
+                log=lambda msg: print(msg, file=sys.stderr, flush=True),
+            )
         next_poll = nav_start + min(DEFAULT_POLL_INTERVAL_S, duration_s)
         next_frame = nav_start + min(effective_frame_interval, duration_s) if want_frames else float("inf")
         next_input = nav_start + INPUT_START_S if cdp_send_input else float("inf")
@@ -7194,6 +7209,8 @@ def run_browser_session(
             elapsed_now_s = max(0.0, now - nav_start)
             if cpu_profiler is not None:
                 cpu_profiler.tick(elapsed_now_s)
+            if chrome_tracer is not None:
+                chrome_tracer.tick(elapsed_now_s)
 
             if now >= next_poll:
                 probe = evaluate_probe()
@@ -7264,6 +7281,10 @@ def run_browser_session(
         if cpu_profiler is not None:
             cpu_profiler.finish(max(0.0, time.monotonic() - nav_start))
             result.cpu_profile = cpu_profiler.report()
+        if chrome_tracer is not None:
+            # Ends early (and still saves) when the run stopped before the window closed, e.g. on a trap.
+            chrome_tracer.finish(max(0.0, time.monotonic() - nav_start))
+            result.chrome_trace = chrome_tracer.report()
         # Final telemetry sample + drain (plus one short flush cycle when --dump-pipelines is active
         # so loader.js's periodic MEMFS /pg6_dump syncer completes its HTTP POSTs to serve_local.py).
         if not result.crashed:
@@ -9201,6 +9222,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         "pthreads) from START to END seconds after navigation, e.g. 9-30; writes cpu-trace.json.gz "
                         "and a per-thread self-time digest cpu-profile.txt (tools/browser_cpu_profile.py). Pair with "
                         "--wasm-symbols so wasm frames are named")
+    p.add_argument("--chrome-trace", metavar="START-END", type=_cpu_profile_window_arg,
+                   help="record a Chrome trace of the GPU process (gpu, gpu.dawn, gpu.service, ipc, mojom, toplevel; "
+                        "no V8) from START to END seconds after navigation and end it explicitly at END, so it is saved "
+                        "even if the page traps later; writes chrome-trace.json.gz and a per-thread slice digest "
+                        "chrome-trace.txt (tools/browser_gpu_trace.py). Not together with --cpu-profile")
     p.add_argument("--rebuild", action="store_true", help="force rebuilding all real-game stages")
     p.add_argument("--no-build", action="store_true", help="fail instead of building any stale stage")
     p.add_argument("--dry-run", action="store_true", help="print sanitized build/launch plan as JSON and exit")
@@ -9470,6 +9496,8 @@ def _run(
         raise RunnerError(f"invalid --port {args.port} (expected 0..65535)")
     if args.duration_s is not None and args.duration_s <= 0:
         raise RunnerError("--duration-s must be > 0")
+    if getattr(args, "cpu_profile", None) and getattr(args, "chrome_trace", None):
+        raise RunnerError("--cpu-profile and --chrome-trace cannot run together (one Chrome trace at a time)")
     if not math.isfinite(args.frame_interval_s) or args.frame_interval_s <= 0:
         raise RunnerError("--frame-interval-s must be > 0")
     capture_interval_sec = validate_capture_interval_sec(args.capture_interval_sec)
@@ -9942,6 +9970,8 @@ def _run(
             cold_kwargs["allow_stale"] = True
         if args.cpu_profile:
             cold_kwargs["cpu_profile"] = args.cpu_profile
+        if args.chrome_trace:
+            cold_kwargs["chrome_trace"] = args.chrome_trace
         session = session_runner(**cold_kwargs)
         if args.smoke:
             _classify_smoke_session(session)
@@ -10210,6 +10240,7 @@ def _run(
             "plan": sanitized_plan,
             "staged_shaders": staged_shaders,
             "cpu_profile": getattr(session, "cpu_profile", None),
+            "chrome_trace": getattr(session, "chrome_trace", None),
             "exit_code": session.exit_code,
         }
     )

@@ -110,6 +110,12 @@ class TraceCpuProfiler:
         ws_url_fn: Callable[[int], str] = browser_ws_url,
         hires: bool = False,
         log: Callable[[str], None] | None = None,
+        categories: Sequence[str] = CATEGORIES,
+        trace_file: str = TRACE_FILE,
+        summarizer: Callable[[list[dict[str, Any]], float], tuple[dict[str, Any], str]] | None = None,
+        summary_files: tuple[str, str] = (SUMMARY_FILE, SUMMARY_JSON_FILE),
+        tag: str = "cpu-profile",
+        buffer_kb: int | None = None,
     ) -> None:
         self.start_s, self.end_s = window
         self.run_dir = Path(run_dir)
@@ -118,6 +124,12 @@ class TraceCpuProfiler:
         self.ws_url_fn = ws_url_fn
         self.hires = hires
         self.log = log or (lambda _msg: None)
+        self.categories = tuple(categories)
+        self.trace_file = trace_file
+        self.summarizer = summarizer or _cpu_summarizer
+        self.summary_files = summary_files
+        self.tag = tag
+        self.buffer_kb = buffer_kb
         self.client: Any = None
         self.started_at_s: float | None = None
         self.stopped_at_s: float | None = None
@@ -152,15 +164,18 @@ class TraceCpuProfiler:
         try:
             client = self.cdp_factory(self.ws_url_fn(self.cdp_port))
             client.connect()
-            categories = list(CATEGORIES) + ([HIRES_CATEGORY] if self.hires else [])
+            categories = list(self.categories) + ([HIRES_CATEGORY] if self.hires else [])
+            trace_config: dict[str, Any] = {
+                "recordMode": "recordAsMuchAsPossible",
+                "includedCategories": categories,
+                "excludedCategories": ["*"],
+            }
+            if self.buffer_kb:
+                trace_config["traceBufferSizeInKb"] = int(self.buffer_kb)
             client.send(
                 "Tracing.start",
                 {
-                    "traceConfig": {
-                        "recordMode": "recordAsMuchAsPossible",
-                        "includedCategories": categories,
-                        "excludedCategories": ["*"],
-                    },
+                    "traceConfig": trace_config,
                     "transferMode": "ReturnAsStream",
                     "streamFormat": "json",
                     "streamCompression": "gzip",
@@ -170,11 +185,11 @@ class TraceCpuProfiler:
         except Exception as exc:  # noqa: BLE001 - profiling must never break the run
             self.done = True
             self.error = f"Tracing.start failed: {exc}"
-            self.log(f"[cpu-profile] {self.error}")
+            self.log(f"[{self.tag}] {self.error}")
             return
         self.client = client
         self.started_at_s = elapsed_s
-        self.log(f"[cpu-profile] tracing started at {elapsed_s:.2f}s (window {self.start_s:g}-{self.end_s:g}s)")
+        self.log(f"[{self.tag}] tracing started at {elapsed_s:.2f}s (window {self.start_s:g}-{self.end_s:g}s)")
 
     def _stop(self, elapsed_s: float) -> None:
         client, self.client = self.client, None
@@ -184,14 +199,14 @@ class TraceCpuProfiler:
             client.send("Tracing.end", timeout=30.0)
         except Exception as exc:  # noqa: BLE001
             self.error = f"Tracing.end failed: {exc}"
-            self.log(f"[cpu-profile] {self.error}")
+            self.log(f"[{self.tag}] {self.error}")
             try:
                 client.close()
             except Exception:  # noqa: BLE001
                 pass
             return
-        self.log(f"[cpu-profile] tracing stopped at {elapsed_s:.2f}s; collecting {TRACE_FILE} in the background")
-        self._collector = threading.Thread(target=self._collect, args=(client,), name="cpu-profile", daemon=True)
+        self.log(f"[{self.tag}] tracing stopped at {elapsed_s:.2f}s; collecting {self.trace_file} in the background")
+        self._collector = threading.Thread(target=self._collect, args=(client,), name=self.tag, daemon=True)
         self._collector.start()
 
     def _collect(self, client: Any) -> None:
@@ -206,7 +221,7 @@ class TraceCpuProfiler:
                             raise OSError("tracingComplete without a stream handle")
             if stream is None:
                 raise TimeoutError("no Tracing.tracingComplete")
-            self.trace_path = self.run_dir / TRACE_FILE
+            self.trace_path = self.run_dir / self.trace_file
             with self.trace_path.open("wb") as fh:
                 while True:
                     chunk = client.send("IO.read", {"handle": stream, "size": IO_READ_CHUNK}, timeout=60.0)
@@ -219,13 +234,13 @@ class TraceCpuProfiler:
             except Exception:  # noqa: BLE001
                 pass
             events = load_trace_events(self.trace_path)
-            self.summary = summarize(events, origin_s=self.started_at_s or 0.0)
-            (self.run_dir / SUMMARY_FILE).write_text(format_summary(self.summary), encoding="utf-8")
-            (self.run_dir / SUMMARY_JSON_FILE).write_text(json.dumps(self.summary, indent=1), encoding="utf-8")
-            self.log(f"[cpu-profile] wrote {TRACE_FILE} and {SUMMARY_FILE}")
+            self.summary, text = self.summarizer(events, self.started_at_s or 0.0)
+            (self.run_dir / self.summary_files[0]).write_text(text, encoding="utf-8")
+            (self.run_dir / self.summary_files[1]).write_text(json.dumps(self.summary, indent=1), encoding="utf-8")
+            self.log(f"[{self.tag}] wrote {self.trace_file} and {self.summary_files[0]}")
         except Exception as exc:  # noqa: BLE001
             self.error = f"collecting the trace failed: {exc}"
-            self.log(f"[cpu-profile] {self.error}")
+            self.log(f"[{self.tag}] {self.error}")
         finally:
             try:
                 client.close()
@@ -241,10 +256,15 @@ class TraceCpuProfiler:
         if self.trace_path is not None:
             out["trace"] = self.trace_path.name
         if self.summary is not None:
-            out["summary"] = SUMMARY_FILE
+            out["summary"] = self.summary_files[0]
         if self.error:
             out["error"] = self.error
         return out
+
+
+def _cpu_summarizer(events: list[dict[str, Any]], origin_s: float) -> tuple[dict[str, Any], str]:
+    summary = summarize(events, origin_s=origin_s)
+    return summary, format_summary(summary)
 
 
 def load_trace_events(path: Path) -> list[dict[str, Any]]:
