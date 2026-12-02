@@ -34,6 +34,8 @@ pub(super) fn is_move_supported(m: Mnemonic) -> bool {
             | M::Vmovntdq
             | M::Movntdqa
             | M::Vmovntdqa
+            | M::Movntss
+            | M::Movntsd
             | M::Movss
             | M::Vmovss
             | M::Movsd
@@ -128,8 +130,8 @@ impl FunctionLifter<'_> {
                     self.set_v128(ins, 0, &v, I64)?;
                 }
             }
-            M::Movss | M::Vmovss => self.move_scalar(ins, I32)?,
-            M::Movsd | M::Vmovsd => self.move_scalar(ins, I64)?,
+            M::Movss | M::Vmovss | M::Movntss => self.move_scalar(ins, I32)?,
+            M::Movsd | M::Vmovsd | M::Movntsd => self.move_scalar(ins, I64)?,
             M::Movd | M::Vmovd => self.move_gpr(ins, 32)?,
             M::Movq | M::Vmovq => self.move_gpr(ins, 64)?,
             M::Movlps | M::Vmovlps | M::Movlpd | M::Vmovlpd => self.move_half(ins, 0)?,

@@ -1622,6 +1622,27 @@ fn used_and_written_state(ins: &Instruction, info: &InstructionInfo) -> (StateMa
         touched |= b;
         written |= b;
     }
+    // AVX2 gathers read the VSIB index register and write (zero) the entire 256-bit mask
+    // register (`op2`), including VEX-128 upper-half zeroing on both `dst` and `mask`.
+    if simd::is_gather(ins.mnemonic()) {
+        let vindex = ins.memory_index();
+        if (vindex.is_xmm() || vindex.is_ymm()) && vindex.number() < 16 {
+            let idx = vindex.number();
+            touched |= xmm_state_bit(idx);
+            if vindex.is_ymm() {
+                touched |= ymmh_state_bit(idx);
+            }
+        }
+        if ins.op_count() == 3 && ins.op_kind(2) == OpKind::Register {
+            let mreg = ins.op_register(2);
+            if (mreg.is_xmm() || mreg.is_ymm()) && mreg.number() < 16 {
+                let idx = mreg.number();
+                let b = xmm_state_bit(idx) | ymmh_state_bit(idx);
+                touched |= b;
+                written |= b;
+            }
+        }
+    }
     (touched, written)
 }
 
@@ -1897,6 +1918,19 @@ pub(super) fn state_rw_masks(ins: &Instruction, info: &InstructionInfo) -> (Stat
         ) {
             // Implicitly writes xmm0 and zeroes ymmh0 (VEX-128).
             ymmh_full_writes |= 1u16 << 0;
+        }
+        if simd::is_gather(ins.mnemonic()) {
+            let vindex = ins.memory_index();
+            if vindex.is_ymm() && vindex.number() < 16 {
+                ymmh_reads |= 1u16 << vindex.number();
+            }
+            if ins.op_count() == 3 && ins.op_kind(2) == OpKind::Register {
+                let mreg = ins.op_register(2);
+                if mreg.is_xmm() && mreg.number() < 16 {
+                    // VEX-128 gather unconditionally zeroes ymmh(mask) without reading it.
+                    ymmh_full_writes |= 1u16 << mreg.number();
+                }
+            }
         }
         reads |= u64::from(ymmh_reads) << YMMH_STATE_SHIFT;
         full_writes |= u64::from(ymmh_full_writes & !ymmh_reads) << YMMH_STATE_SHIFT;

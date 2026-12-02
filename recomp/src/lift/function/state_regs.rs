@@ -520,7 +520,7 @@ impl FunctionLifter<'_> {
         out
     }
 
-    fn read_addr_reg(&mut self, reg: Register) -> R<String> {
+    pub(in crate::lift) fn read_addr_reg(&mut self, reg: Register) -> R<String> {
         match reg_ref(reg)? {
             // For 32-bit address registers (`addr32 == true`), `address()` applies a single final
             // `and i64 ..., 4294967295` (modulo 2^32), so pre-masking base/index is redundant.

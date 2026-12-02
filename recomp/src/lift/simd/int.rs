@@ -205,6 +205,8 @@ pub(super) fn is_int_supported(m: Mnemonic) -> bool {
             | M::Vpmaddubsw
             | M::Psadbw
             | M::Vpsadbw
+            | M::Mpsadbw
+            | M::Vmpsadbw
             | M::Palignr
             | M::Vpalignr
             | M::Pblendw
@@ -456,6 +458,7 @@ impl FunctionLifter<'_> {
                 ));
                 self.xset(ins.op_register(f.dst), &r, I32)?;
             }
+            M::Mpsadbw | M::Vmpsadbw => self.mpsadbw(ins, f)?,
             M::Palignr | M::Vpalignr => {
                 let i = Self::imm8(ins)?;
                 let hi = self.v128(ins, f.a, I8)?;
@@ -1038,5 +1041,75 @@ impl FunctionLifter<'_> {
         let a = self.xget(ins.op_register(f.a), e)?;
         let r = self.insert(&a, e, &s, i);
         self.xset(ins.op_register(f.dst), &r, e)
+    }
+
+    /// SSE4.1 / AVX2 `(v)mpsadbw`: eight 4-byte sums of absolute unsigned byte differences into
+    /// `<8 x i16>`. Per 128-bit lane (`imm8[2:0]` low, `imm8[5:3]` high):
+    /// `dst[k] = sum_{j=0..4} |a[src_off + k + j] - b[blk_off + j]|`.
+    /// Lowers in pure Wasm SIMD128 (two paired `<16 x i8>` `umax`/`umin`/`sub` ops + widening adds,
+    /// zero scalarization or stack spills).
+    fn mpsadbw(&mut self, ins: &Instruction, f: Form) -> R<()> {
+        use Elem::{I8, I16};
+        let i = self.lane_imm(Self::imm8(ins)?, 3);
+        let blk_off = (i & 3) * 4;
+        let src_off = ((i >> 2) & 1) * 4;
+        let a = self.v128(ins, f.a, I8)?;
+        let b = if same_reg(ins, f.a, f.b) {
+            a.clone()
+        } else {
+            self.v128(ins, f.b, I8)?
+        };
+        if a == "zeroinitializer" && b == "zeroinitializer" {
+            return self.xset(ins.op_register(f.dst), "zeroinitializer", I16);
+        }
+        let lo_mask = super::mask(&[0, 1, 2, 3, 4, 5, 6, 7]);
+        let hi_mask = super::mask(&[8, 9, 10, 11, 12, 13, 14, 15]);
+        let mut pair_sums = Vec::with_capacity(2);
+        for pair in [(0u32, 1u32), (2u32, 3u32)] {
+            let (j0, j1) = pair;
+            let a_idx: [u32; 16] = std::array::from_fn(|k| {
+                let k = k as u32;
+                if k < 8 {
+                    src_off + k + j0
+                } else {
+                    src_off + (k - 8) + j1
+                }
+            });
+            let b_idx: [u32; 16] =
+                std::array::from_fn(|k| if k < 8 { blk_off + j0 } else { blk_off + j1 });
+            let av = if a == "zeroinitializer" {
+                "zeroinitializer".to_string()
+            } else {
+                self.shuffle(&a, "poison", I8, &a_idx)
+            };
+            let bv = if b == "zeroinitializer" {
+                "zeroinitializer".to_string()
+            } else {
+                self.shuffle(&b, "poison", I8, &b_idx)
+            };
+            let diff = if av == "zeroinitializer" {
+                bv
+            } else if bv == "zeroinitializer" {
+                av
+            } else {
+                let hi = self.intr(Intr::UMax, Ty::v(I8), &[&av, &bv]);
+                let lo = self.intr(Intr::UMin, Ty::v(I8), &[&av, &bv]);
+                self.val(&format!("sub <16 x i8> {hi}, {lo}"))
+            };
+            let d_lo8 = self.val(&format!(
+                "shufflevector <16 x i8> {diff}, <16 x i8> poison, {lo_mask}"
+            ));
+            let d_hi8 = self.val(&format!(
+                "shufflevector <16 x i8> {diff}, <16 x i8> poison, {hi_mask}"
+            ));
+            let d_lo16 = self.val(&format!("zext <8 x i8> {d_lo8} to <8 x i16>"));
+            let d_hi16 = self.val(&format!("zext <8 x i8> {d_hi8} to <8 x i16>"));
+            pair_sums.push(self.val(&format!("add nuw <8 x i16> {d_lo16}, {d_hi16}")));
+        }
+        let r = self.val(&format!(
+            "add nuw <8 x i16> {}, {}",
+            pair_sums[0], pair_sums[1]
+        ));
+        self.xset(ins.op_register(f.dst), &r, I16)
     }
 }

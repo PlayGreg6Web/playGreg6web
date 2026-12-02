@@ -25,9 +25,10 @@
 //!
 //! # Supported instructions
 //! Legacy-SSE, VEX-128 and (where they exist) VEX-256 forms of:
-//! - moves: `movaps/movups/movapd/movupd/movdqa/movdqu/lddqu`, `movnt{ps,pd,dq,dqa,i}`,
+//! - moves: `movaps/movups/movapd/movupd/movdqa/movdqu/lddqu`, `movnt{ps,pd,dq,dqa,ss,sd,i}`,
 //!   `movss/movsd`, `movd/movq`, `mov{l,h}{ps,pd}`, `movlhps/movhlps`, `movmskps/movmskpd/pmovmskb`,
-//!   `movsldup/movshdup/movddup`, `vmaskmovps/pd`, `vpmaskmovd/q`;
+//!   `movsldup/movshdup/movddup`, `vmaskmovps/pd`, `vpmaskmovd/q`, `maskmovdqu/vmaskmovdqu`,
+//!   AVX2 gathers `vgather{d,q}p{s,d}` / `vpgather{d,q}{d,q}`;
 //! - float arithmetic: `add/sub/mul/div/min/max/sqrt` `ss/sd/ps/pd`, `rcp/rsqrt` `ss/ps`,
 //!   `and/andn/or/xor` `ps/pd`, `hadd/hsub/addsub` `ps/pd`, `round{ss,sd,ps,pd}`, `dpps/dppd`,
 //!   FMA3 `vf{,n}m{add,sub}{132,213,231}{ps,pd,ss,sd}` and `vfm{addsub,subadd}*{ps,pd}`;
@@ -56,8 +57,7 @@
 //! - `ldmxcsr/stmxcsr`, `vzeroupper/vzeroall`.
 //!
 //! Everything else that touches vector registers traps with a precise reason: AVX-512 (EVEX),
-//! XOP/FMA4, MMX, x87 (not routed here), SHA, gathers, `mpsadbw`,
-//! `maskmovdqu`.
+//! XOP/FMA4, MMX, x87 (not routed here), SHA, overlapping-register gathers (`#UD`).
 //!
 //! # Floating point semantics
 //! Arithmetic, square root, conversions and rounding are IEEE-754 binary32/binary64 with
@@ -101,10 +101,13 @@
 mod avx;
 mod crypto;
 mod float;
+mod gather;
 mod helpers;
 mod int;
 mod moves;
 mod strcmp;
+
+pub(in crate::lift) use gather::is_gather;
 
 use std::fmt::Write as _;
 
@@ -614,6 +617,24 @@ pub(super) fn note_instruction(ins: &Instruction, info: &InstructionInfo, regs: 
             }
         }
     }
+    if ins.is_vsib() {
+        let idx = ins.memory_index();
+        if (idx.is_xmm() || idx.is_ymm()) && idx.number() < 16 {
+            regs.xmm[idx.number()] = true;
+            if idx.is_ymm() {
+                regs.ymmh[idx.number()] = true;
+            }
+        }
+        if ins.op_count() > 0 && ins.op_kind(0) == OpKind::Register {
+            let dst = ins.op_register(0);
+            if (dst.is_xmm() || dst.is_ymm()) && dst.number() < 16 {
+                regs.xmm[dst.number()] = true;
+                if dst.is_ymm() {
+                    regs.ymmh[dst.number()] = true;
+                }
+            }
+        }
+    }
 }
 
 /// AVX-512VL 128/256-bit encodings that compute exactly what their VEX form does: the 64-bit
@@ -797,6 +818,22 @@ pub(super) fn xmm_rw_masks(ins: &Instruction, info: &InstructionInfo) -> (u16, u
         M::Vzeroupper => return (0, 0),
         _ => {}
     }
+    if ins.is_vsib() {
+        let mut reads = 0u16;
+        let idx = ins.memory_index();
+        if (idx.is_xmm() || idx.is_ymm()) && idx.number() < 16 {
+            reads |= 1u16 << idx.number();
+        }
+        for i in [0u32, 2u32] {
+            if i < ins.op_count() && ins.op_kind(i) == OpKind::Register {
+                let r = ins.op_register(i);
+                if (r.is_xmm() || r.is_ymm()) && r.number() < 16 {
+                    reads |= 1u16 << r.number();
+                }
+            }
+        }
+        return (reads, 0);
+    }
     if is_const_idiom(ins)
         && ins.op_count() > 0
         && ins.op_kind(0) == OpKind::Register
@@ -891,7 +928,21 @@ pub(in crate::lift) fn is_supported_non_trapping_simd(ins: &Instruction) -> bool
                         && ins.memory_size().size() == r.size()
                 };
         }
+        M::Maskmovdqu | M::Vmaskmovdqu => {
+            return matches!(ins.encoding(), EncodingKind::Legacy | EncodingKind::VEX)
+                && ins.op_count() == 3
+                && avx::maskmovdqu_base(ins).is_some()
+                && ins.op_kind(1) == OpKind::Register
+                && ins.op_kind(2) == OpKind::Register
+                && ins.op_register(1).is_xmm()
+                && ins.op_register(2).is_xmm()
+                && ins.op_register(1).number() < 16
+                && ins.op_register(2).number() < 16;
+        }
         _ => {}
+    }
+    if ins.is_vsib() {
+        return gather::is_valid_gather(ins);
     }
     if !(ins.encoding() == EncodingKind::Legacy || is_vex_encoded(ins)) {
         return false;
@@ -1593,7 +1644,7 @@ impl FunctionLifter<'_> {
                     }
                 }
                 OpKind::Memory => {
-                    if ins.is_vsib() {
+                    if ins.is_vsib() && !gather::is_gather(ins.mnemonic()) {
                         return unsupported("gather (VSIB) instructions are not supported");
                     }
                     if Self::mem_bytes(ins) > 32 {

@@ -24,6 +24,8 @@ mod host_diff_bitops_atomics_string;
 #[cfg(target_arch = "x86_64")]
 mod host_diff_crypto;
 #[cfg(target_arch = "x86_64")]
+mod host_diff_gather_misc;
+#[cfg(target_arch = "x86_64")]
 mod host_diff_integer;
 #[cfg(target_arch = "x86_64")]
 mod host_diff_simd;

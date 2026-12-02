@@ -590,10 +590,6 @@ fn lifted_functions_require_wasm_simd() {
 fn unsupported_vector_forms_trap_with_precise_reasons() {
     let cases: Vec<(Vec<u8>, &str)> = vec![
         (
-            super::assemble(0x1000, |a| a.vmpsadbw(ymm0, ymm1, ymm2, 0)),
-            "256-bit form of Vmpsadbw is not supported yet",
-        ),
-        (
             super::assemble(0x1000, |a| a.sha1rnds4(xmm0, xmm1, 0)),
             "Sha1rnds4 is not supported yet",
         ),
@@ -606,20 +602,6 @@ fn unsupported_vector_forms_trap_with_precise_reasons() {
             "MMX instructions",
         ),
         (super::assemble(0x1000, |a| a.emms()), "MMX instructions"),
-        (
-            super::assemble(0x1000, |a| a.mpsadbw(xmm0, xmm1, 0)),
-            "Mpsadbw is not supported yet",
-        ),
-        (
-            super::assemble(0x1000, |a| a.maskmovdqu(xmm0, xmm1)),
-            "Maskmovdqu is not supported yet",
-        ),
-        (
-            super::assemble(0x1000, |a| {
-                a.vpgatherdd_3(xmm0, dword_ptr(rax + xmm1), xmm2)
-            }),
-            "gather",
-        ),
     ];
     for (bytes, reason) in cases {
         let code = [bytes.as_slice(), &[0xC3]].concat();
@@ -628,8 +610,7 @@ fn unsupported_vector_forms_trap_with_precise_reasons() {
         assert_eq!(
             lifted.unsupported.len(),
             1,
-            "{reason}: {:?}
-{}",
+            "{reason}: {:?}\n{}",
             lifted.unsupported,
             lifted.ir
         );
@@ -639,6 +620,32 @@ fn unsupported_vector_forms_trap_with_precise_reasons() {
             lifted.unsupported[0]
         );
         assert!(lifted.ir.contains(HELPER_UNIMPLEMENTED));
+    }
+    // AVX2 gathers with overlapping dst/index/mask register numbers raise #UD on hardware; the
+    // decoder marks them invalid so they lower to an architectural fault trap.
+    let ud_gathers = [
+        super::assemble(0x1000, |a| {
+            a.vpgatherdd_3(xmm0, dword_ptr(rax + xmm0), xmm2)
+        }),
+        super::assemble(0x1000, |a| {
+            a.vpgatherdd_3(xmm0, dword_ptr(rax + xmm1), xmm0)
+        }),
+        super::assemble(0x1000, |a| {
+            a.vpgatherdd_3(xmm0, dword_ptr(rax + xmm1), xmm1)
+        }),
+        super::assemble(0x1000, |a| {
+            a.vgatherqps_3(xmm1, dword_ptr(rax + ymm1 * 4), xmm2)
+        }),
+    ];
+    for bytes in ud_gathers {
+        let code = [bytes.as_slice(), &[0xC3]].concat();
+        let func = Program::new().bytes(0x1000, &code).function(0x1000);
+        let lifted = lift_function(&func).expect("lifts");
+        assert!(
+            lifted.ir.contains("@__playgta6_trap"),
+            "overlapping-register gather must trap:\n{}",
+            lifted.ir
+        );
     }
 }
 

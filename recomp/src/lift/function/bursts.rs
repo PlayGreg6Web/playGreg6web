@@ -453,6 +453,7 @@ fn is_burst_barrier(ins: &Instruction) -> bool {
             | M::Vpmaskmovd
             | M::Vpmaskmovq
             | M::Maskmovdqu
+            | M::Vmaskmovdqu
             | M::Emms
             | M::Int3
             | M::Ud2

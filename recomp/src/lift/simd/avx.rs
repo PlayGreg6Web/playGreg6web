@@ -7,7 +7,8 @@
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 
 use super::super::{Flag, FunctionLifter, R, imm, unsupported};
-use super::{Elem, Intr, Ty, fconst, is_256, is_identity_mask, mask, same_reg};
+use super::{Elem, Intr, Ty, fconst, gather, is_256, is_identity_mask, mask, same_reg};
+use crate::lift::{BitIntrinsic, Support};
 
 /// 256-bit forms that operate on each 128-bit lane independently (with the same per-lane
 /// semantics as the 128-bit form; per-lane immediate bits are handled by the lane lifters).
@@ -213,6 +214,7 @@ pub(super) fn in_lane(m: Mnemonic) -> bool {
             | M::Vpackuswb
             | M::Vpackusdw
             | M::Vpsadbw
+            | M::Vmpsadbw
             | M::Vpalignr
             | M::Vpblendw
             | M::Vpblendd
@@ -257,6 +259,8 @@ pub(super) fn is_avx_supported(ins: &Instruction) -> bool {
         | M::Vpmaskmovd
         | M::Vmaskmovpd
         | M::Vpmaskmovq
+        | M::Maskmovdqu
+        | M::Vmaskmovdqu
         | M::Pmovsxbw
         | M::Vpmovsxbw
         | M::Pmovsxbd
@@ -283,6 +287,7 @@ pub(super) fn is_avx_supported(ins: &Instruction) -> bool {
         | M::Vpmovzxdq
         | M::Vcvtph2ps
         | M::Vcvtps2ph => true,
+        m if gather::is_gather(m) => gather::is_valid_gather(ins),
         M::Vmovmskps
         | M::Vmovmskpd
         | M::Vpmovmskb
@@ -292,6 +297,18 @@ pub(super) fn is_avx_supported(ins: &Instruction) -> bool {
         | M::Vcvtpd2dq
         | M::Vcvttpd2dq => wide,
         _ => false,
+    }
+}
+
+/// Returns the implicit address register (`RDI` or `EDI`) of `maskmovdqu`/`vmaskmovdqu`.
+pub(super) fn maskmovdqu_base(ins: &Instruction) -> Option<Register> {
+    if ins.op_count() != 3 {
+        return None;
+    }
+    match ins.op_kind(0) {
+        OpKind::MemorySegRDI => Some(Register::RDI),
+        OpKind::MemorySegEDI => Some(Register::EDI),
+        _ => None,
     }
 }
 
@@ -307,7 +324,7 @@ enum Round {
 impl FunctionLifter<'_> {
     /// Writes the 128-bit halves of a destination register: both halves for a YMM register, the
     /// low half for an XMM register (VEX zeroing of the upper half follows in `lift_simd`).
-    fn set_halves(&mut self, reg: Register, lo: &str, hi: Option<&str>, e: Elem) -> R<()> {
+    pub(super) fn set_halves(&mut self, reg: Register, lo: &str, hi: Option<&str>, e: Elem) -> R<()> {
         self.xset_half(reg, 0, lo, e)?;
         if reg.is_ymm() {
             let Some(hi) = hi else {
@@ -475,6 +492,8 @@ impl FunctionLifter<'_> {
             M::Vtestpd => self.test(ins, Some(I64))?,
             M::Vmaskmovps | M::Vpmaskmovd => self.masked_move(ins, I32)?,
             M::Vmaskmovpd | M::Vpmaskmovq => self.masked_move(ins, I64)?,
+            M::Maskmovdqu | M::Vmaskmovdqu => self.maskmovdqu(ins)?,
+            m if gather::is_gather(m) => self.lift_gather(ins)?,
             M::Pmovsxbw | M::Vpmovsxbw => self.extend(ins, I8, I16, "sext")?,
             M::Pmovsxbd | M::Vpmovsxbd => self.extend(ins, I8, I32, "sext")?,
             M::Pmovsxbq | M::Vpmovsxbq => self.extend(ins, I8, I64, "sext")?,
@@ -884,6 +903,77 @@ impl FunctionLifter<'_> {
                 self.xset_half(reg, 0, &out_halves[0], e)?;
             }
         }
+        Ok(())
+    }
+
+    /// `maskmovdqu`/`vmaskmovdqu xmm1, xmm2`: stores bytes of `xmm1` to `[rdi]` (or `[edi]` under
+    /// a 32-bit address-size override, plus any `fs:`/`gs:` segment base) where the corresponding
+    /// byte of `xmm2` has bit 7 set. Masked-out bytes are never touched (cannot fault).
+    fn maskmovdqu(&mut self, ins: &Instruction) -> R<()> {
+        let Some(base) = maskmovdqu_base(ins) else {
+            return unsupported("maskmovdqu with unsupported address size");
+        };
+        let data = self.xget_half(ins.op_register(1), 0, Elem::I8)?;
+        let mask_v = self.xget_half(ins.op_register(2), 0, Elem::I8)?;
+        if mask_v == "zeroinitializer" {
+            return Ok(());
+        }
+        let addr32 = base == Register::EDI;
+        let seg = ins.segment_prefix();
+        let base_raw = self.read_addr_reg(base)?;
+        let bm = self.intr(Intr::Bitmask, Ty::v(Elem::I8), &[&mask_v]);
+
+        let nonzero = self.new_label("mm_nz");
+        let loop_hdr = self.new_label("mm_loop");
+        let loop_latch = self.new_label("mm_latch");
+        let done = self.new_label("mm_done");
+
+        let is_zero = self.val(&format!("icmp eq i32 {bm}, 0"));
+        self.emit(&format!("br i1 {is_zero}, label %{done}, label %{nonzero}"));
+
+        self.start_block(&nonzero);
+        if !addr32 {
+            let full = self.new_label("mm_full");
+            let is_all = self.val(&format!("icmp eq i32 {bm}, 65535"));
+            self.emit(&format!("br i1 {is_all}, label %{full}, label %{loop_hdr}"));
+            self.start_block(&full);
+            let ea = self.add_segment_base(&base_raw, seg);
+            self.guest_store(&ea, "<16 x i8>", &data, 16);
+            self.emit(&format!("br label %{done}"));
+        } else {
+            self.emit(&format!("br label %{loop_hdr}"));
+        }
+
+        self.start_block(&loop_hdr);
+        let rem = self.fresh_name();
+        let rem_next = self.fresh_name();
+        self.emit(&format!(
+            "{rem} = phi i32 [ {bm}, %{nonzero} ], [ {rem_next}, %{loop_latch} ]"
+        ));
+        self.support
+            .insert(Support::BitIntrinsic(BitIntrinsic::Cttz, 32));
+        let idx = self.val(&format!("call i32 @llvm.cttz.i32(i32 {rem}, i1 true)"));
+        let idx64 = self.val(&format!("zext i32 {idx} to i64"));
+        let mut ea = self.val(&format!("add i64 {base_raw}, {idx64}"));
+        if addr32 {
+            ea = self.val(&format!("and i64 {ea}, 4294967295"));
+        }
+        ea = self.add_segment_base(&ea, seg);
+        let byte = if data == "zeroinitializer" {
+            "0".to_string()
+        } else {
+            self.val(&format!("extractelement <16 x i8> {data}, i32 {idx}"))
+        };
+        self.guest_store(&ea, "i8", &byte, 1);
+        self.emit(&format!("br label %{loop_latch}"));
+
+        self.start_block(&loop_latch);
+        let rem_m1 = self.val(&format!("add i32 {rem}, -1"));
+        self.emit(&format!("{rem_next} = and i32 {rem}, {rem_m1}"));
+        let more = self.val(&format!("icmp ne i32 {rem_next}, 0"));
+        self.emit(&format!("br i1 {more}, label %{loop_hdr}, label %{done}"));
+
+        self.start_block(&done);
         Ok(())
     }
 
