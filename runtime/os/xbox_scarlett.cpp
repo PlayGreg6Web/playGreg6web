@@ -1,6 +1,7 @@
 #include "os/xbox_scarlett.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -2786,6 +2787,21 @@ public:
         return S_OK_HR;
     }
 
+    // For read batches: when this file reads through a live HTTPFS client, takes the shared lock
+    // into `lock` (held until the batch finishes, so Close() cannot pull the handle away) and
+    // returns the handle and client; otherwise false and the read goes through read_at().
+    bool batch_target(std::shared_lock<std::shared_mutex>* lock, int32_t* handle, HttpfsMailboxClient** client) {
+        std::shared_lock<std::shared_mutex> held(mutex_);
+        if (closed_ || backend_ != DStorageFileBackend::Httpfs || httpfs_client_ == nullptr || httpfs_handle_ < 0 ||
+            win32::get_httpfs_client() != httpfs_client_ || win32::httpfs_client_generation() != httpfs_gen_) {
+            return false;
+        }
+        *handle = httpfs_handle_;
+        *client = httpfs_client_;
+        *lock = std::move(held);
+        return true;
+    }
+
     Pg6HResult read_at(uint64_t offset, void* dst, uint32_t size) {
         const HostAllocTagScope alloc_tag(HostAllocTag::DStorage);
         if (size == 0) {
@@ -4765,6 +4781,86 @@ Pg6HResult dstorage_file_read_at(Pg6IDStorageFile* file, uint64_t offset, void* 
         return E_INVALIDARG_HR;
     }
     return static_cast<DStorageFileImpl*>(file)->read_at(offset, dst, size);
+}
+
+void dstorage_file_read_batch(DStorageBatchRead* reads, size_t n) {
+    constexpr size_t kMax = kHttpfsMaxReadv;
+    for (size_t base = 0; base < n; base += kMax) {
+        DStorageBatchRead* const group = reads + base;
+        const size_t count = std::min(n - base, kMax);
+        const HostAllocTagScope alloc_tag(HostAllocTag::DStorage);
+        std::array<HttpfsReadvItem, kMax> items;
+        std::array<size_t, kMax> owner{};
+        std::array<bool, kMax> batched{};
+        std::array<DStorageFileImpl*, kMax> locked_files{};
+        std::array<int32_t, kMax> locked_handles{};
+        std::array<HttpfsMailboxClient*, kMax> locked_clients{};
+        std::array<std::shared_lock<std::shared_mutex>, kMax> locks;
+        std::array<guest_window::WritePin, kMax> pins;
+        size_t locked = 0;
+        size_t m = 0;
+        HttpfsMailboxClient* client = nullptr;
+        for (size_t i = 0; i < count; ++i) {
+            auto* file = static_cast<DStorageFileImpl*>(group[i].file);
+            if (file == nullptr || group[i].dst == nullptr || group[i].size == 0) {
+                continue;
+            }
+            // A file twice in one batch keeps its first shared lock (re-taking a shared lock on
+            // this thread could deadlock against a waiting Close()).
+            size_t slot = locked;
+            for (size_t k = 0; k < locked; ++k) {
+                if (locked_files[k] == file) {
+                    slot = k;
+                }
+            }
+            if (slot == locked) {
+                if (!file->batch_target(&locks[locked], &locked_handles[locked], &locked_clients[locked])) {
+                    continue;
+                }
+                locked_files[locked++] = file;
+            }
+            const int32_t handle = locked_handles[slot];
+            HttpfsMailboxClient* const file_client = locked_clients[slot];
+            if (client != nullptr && client != file_client) {
+                continue;
+            }
+            client = file_client;
+            if (guest_window::enabled()) {
+                const uint64_t dst_va = guest_window::guest_address(group[i].dst);
+                if (guest_window::in_window(dst_va)) {
+                    pins[i] = guest_window::WritePin(dst_va, group[i].size);
+                }
+            }
+            items[m] = HttpfsReadvItem{handle, group[i].offset, group[i].dst, group[i].size, -1};
+            owner[m] = i;
+            batched[i] = true;
+            ++m;
+        }
+        if (m >= 2 && client->supports_readv()) {
+            client->readv(items.data(), m);
+            for (size_t j = 0; j < m; ++j) {
+                const int64_t got = items[j].result;
+                group[owner[j]].hr = got < 0 ? E_FAIL_HR
+                                     : static_cast<uint64_t>(got) < group[owner[j]].size ? E_EOF_HR
+                                                                                         : S_OK_HR;
+            }
+        } else {
+            std::fill(batched.begin(), batched.end(), false);
+        }
+        for (auto& lock : locks) {
+            if (lock.owns_lock()) {
+                lock.unlock();
+            }
+        }
+        for (auto& pin : pins) {
+            pin.release();
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (!batched[i]) {
+                group[i].hr = dstorage_file_read_at(group[i].file, group[i].offset, group[i].dst, group[i].size);
+            }
+        }
+    }
 }
 
 void reset_dstorage_for_testing() {

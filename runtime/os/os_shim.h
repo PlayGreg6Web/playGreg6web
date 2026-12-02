@@ -7,6 +7,7 @@
 namespace playgta6::os {
 
 struct HttpfsMailbox;
+struct HttpfsReadvItem;
 class HttpfsMailboxClient;
 
 void log(std::string_view message);
@@ -27,6 +28,8 @@ bool httpfs_has_attached_mailbox();
 
 int32_t httpfs_open(std::string_view rel_path);
 int64_t httpfs_read(int32_t handle, uint64_t offset, void* dst, size_t len);
+// Concurrent batch of ranges (n <= kHttpfsMaxReadv); fills each item's result. False: not run here.
+bool httpfs_readv(HttpfsReadvItem* items, size_t n);
 void httpfs_close(int32_t handle);
 int64_t httpfs_stat(std::string_view rel_path);
 void wgpu_submit(const uint8_t* data, size_t len);

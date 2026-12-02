@@ -98,9 +98,22 @@ private:
 
 // Host calls a client can forward requests to directly instead of staging them in a mailbox
 // (the in-process browser bridge: the host reads straight into the caller's buffer).
+// One range of a batched read (HttpfsMailboxClient::readv); `result` is the byte count or <0.
+struct HttpfsReadvItem {
+    int32_t handle = -1;
+    uint64_t offset = 0;
+    void* dst = nullptr;
+    size_t len = 0;
+    int64_t result = -1;
+};
+inline constexpr size_t kHttpfsMaxReadv = 16;
+
 struct HttpfsDirectBackend {
     std::function<int32_t(std::string_view rel_path)> open;
     std::function<int64_t(int32_t handle, uint64_t offset, void* dst, size_t len)> read;
+    // Optional: runs the ranges concurrently (several requests in flight) and fills each
+    // item's result; returns false when it could not run the batch at all.
+    std::function<bool(HttpfsReadvItem* items, size_t n)> readv;
     std::function<bool(int32_t handle)> close;
     // Optional fast 1-roundtrip file size query: returns exact byte size (>= 0), or < 0 on error
     // (-2 = ENOENT, -38 = unsupported). When unset, HttpfsMailboxClient::stat() returns -38.
@@ -154,6 +167,12 @@ public:
     // Automatically chunks reads exceeding payload_capacity().
     // Returns total bytes read (>= 0), or < 0 on error.
     int64_t read(int32_t handle, uint64_t offset, void* dst, size_t len);
+
+    // Reads up to kHttpfsMaxReadv ranges (possibly of different handles). A transport with a
+    // concurrent batch path keeps them all in flight at once; otherwise, and for any range the
+    // batch path failed, each one is an ordinary read() (chunking, retries).
+    bool supports_readv() const { return direct_mode_ && direct_.concurrent && static_cast<bool>(direct_.readv); }
+    void readv(HttpfsReadvItem* items, size_t n);
 
     // Closes a virtual file handle. Returns true on success.
     bool close(int32_t handle);

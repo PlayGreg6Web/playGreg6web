@@ -111,7 +111,7 @@
     'host_httpfs_close',
     'host_wgpu_submit',
   ]);
-  const OPTIONAL_HOST_ABI_IMPORT_NAMES = Object.freeze(['host_httpfs_stat']);
+  const OPTIONAL_HOST_ABI_IMPORT_NAMES = Object.freeze(['host_httpfs_stat', 'host_httpfs_readv']);
   const ALL_HOST_ABI_IMPORT_NAMES = Object.freeze([
     ...HOST_ABI_IMPORT_NAMES,
     ...OPTIONAL_HOST_ABI_IMPORT_NAMES,
@@ -3375,6 +3375,48 @@
       }
     }
 
+    // Batch read (DirectStorage worker): `count` 40-byte items { i32 handle, i32 pad, u64 offset,
+    // u64 dst, u64 len, i64 result } at itemsPtr; each item's result is written back. The client's
+    // readv() keeps several range requests in flight on this one thread. Returns -1 when the batch
+    // cannot run here (the runtime then reads the items one by one).
+    function host_httpfs_readv(itemsPtr, count) {
+      const fsClient = activeHttpfsClient();
+      if (!fsClient || typeof fsClient.readv !== 'function') {
+        return -1;
+      }
+      const buf = activeBuffer();
+      if (!buf) return -1;
+      try {
+        const base = ptrToNumber(itemsPtr, 'itemsPtr');
+        const n = ptrToNumber(count, 'count');
+        if (n === 0) return 0;
+        if (n > 64 || base + n * 40 > buf.byteLength) return -1;
+        const view = new DataView(buf);
+        const items = new Array(n);
+        for (let i = 0; i < n; i += 1) {
+          const p = base + i * 40;
+          const dstOffset = Number(view.getBigUint64(p + 16, true));
+          const len = Number(view.getBigUint64(p + 24, true));
+          if (dstOffset + len > buf.byteLength) return -1;
+          items[i] = {
+            handle: view.getInt32(p, true),
+            offset: Number(view.getBigUint64(p + 8, true)),
+            dst: new Uint8Array(buf, dstOffset, len),
+            len,
+            result: -1,
+          };
+        }
+        fsClient.readv(items);
+        for (let i = 0; i < n; i += 1) {
+          const r = items[i].result;
+          view.setBigInt64(base + i * 40 + 32, Number.isFinite(r) ? BigInt(Math.trunc(r)) : -1n, true);
+        }
+        return 0;
+      } catch {
+        return -1;
+      }
+    }
+
     function host_httpfs_stat(ptr, len) {
       const fsClient = activeHttpfsClient();
       if (!fsClient || typeof fsClient.stat !== 'function') {
@@ -3401,6 +3443,7 @@
       host_httpfs_read,
       host_httpfs_close,
       host_httpfs_stat,
+      host_httpfs_readv,
     };
 
     const userdata = {

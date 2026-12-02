@@ -773,6 +773,69 @@ void test_mailbox_1mb_default_and_custom_smaller_capacities() {
     }
 }
 
+// readv(): ranges of several handles go through the backend's batch path in one call; a range the
+// batch left failed falls back to read() (with its retries); without a batch path every range is
+// an ordinary read().
+void test_readv_batches_and_falls_back() {
+    using namespace playgta6::os;
+
+    std::atomic<int> batch_calls{0};
+    std::atomic<int> read_calls{0};
+    bool fail_second_in_batch = true;
+    HttpfsDirectBackend backend;
+    backend.concurrent = true;
+    backend.read = [&](int32_t handle, uint64_t offset, void* dst, size_t len) -> int64_t {
+        read_calls.fetch_add(1, std::memory_order_relaxed);
+        auto* out = static_cast<uint8_t*>(dst);
+        for (size_t i = 0; i < len; ++i) {
+            out[i] = pattern_byte(handle, offset + i);
+        }
+        return static_cast<int64_t>(len);
+    };
+    backend.readv = [&](HttpfsReadvItem* items, size_t n) -> bool {
+        batch_calls.fetch_add(1, std::memory_order_relaxed);
+        for (size_t i = 0; i < n; ++i) {
+            if (i == 1 && fail_second_in_batch) {
+                items[i].result = -5;
+                continue;
+            }
+            auto* out = static_cast<uint8_t*>(items[i].dst);
+            for (size_t b = 0; b < items[i].len; ++b) {
+                out[b] = pattern_byte(items[i].handle, items[i].offset + b);
+            }
+            items[i].result = static_cast<int64_t>(items[i].len);
+        }
+        return true;
+    };
+
+    HttpfsMailboxClient client(backend);
+    CHECK(client.supports_readv());
+    std::vector<uint8_t> a(1000), b(2000), c(300);
+    HttpfsReadvItem items[3] = {
+        {4, 100, a.data(), a.size(), -1},
+        {5, 7, b.data(), b.size(), -1},
+        {4, 5000, c.data(), c.size(), -1},
+    };
+    client.readv(items, 3);
+    CHECK(batch_calls.load() == 1);
+    CHECK(read_calls.load() == 1);  // only the failed second range was re-read
+    CHECK(items[0].result == 1000 && items[1].result == 2000 && items[2].result == 300);
+    bool match = true;
+    for (size_t i = 0; i < a.size(); ++i) match = match && a[i] == pattern_byte(4, 100 + i);
+    for (size_t i = 0; i < b.size(); ++i) match = match && b[i] == pattern_byte(5, 7 + i);
+    for (size_t i = 0; i < c.size(); ++i) match = match && c[i] == pattern_byte(4, 5000 + i);
+    CHECK(match);
+
+    HttpfsDirectBackend plain;
+    plain.concurrent = true;
+    plain.read = backend.read;
+    HttpfsMailboxClient plain_client(plain);
+    CHECK(!plain_client.supports_readv());
+    read_calls = 0;
+    plain_client.readv(items, 3);
+    CHECK(read_calls.load() == 3 && items[0].result == 1000 && items[2].result == 300);
+}
+
 }  // namespace
 
 int main() {
@@ -782,6 +845,7 @@ int main() {
     test_concurrent_direct_retries_multithreaded();
     test_stat_mailbox_and_direct();
     test_mailbox_1mb_default_and_custom_smaller_capacities();
+    test_readv_batches_and_falls_back();
 
     const int failures = g_failures.load(std::memory_order_relaxed);
     if (failures != 0) {

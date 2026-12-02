@@ -446,6 +446,18 @@ void set_dstorage_host_callbacks(DStorageHostOpenCallback open_cb,
                                  DStorageHostReadCallback read_cb);
 // Direct synchronous read on a Pg6IDStorageFile without a synthetic host queue/status roundtrip.
 Pg6HResult dstorage_file_read_at(Pg6IDStorageFile* file, uint64_t offset, void* dst, uint32_t size);
+// One read of dstorage_file_read_batch(); `hr` is filled in.
+struct DStorageBatchRead {
+    Pg6IDStorageFile* file = nullptr;
+    uint64_t offset = 0;
+    void* dst = nullptr;
+    uint32_t size = 0;
+    Pg6HResult hr = 0;
+};
+// Reads several ranges, keeping them all in flight at once when their files are HTTPFS-backed and
+// the transport has a concurrent batch path (HttpfsMailboxClient::supports_readv); every other
+// read is a plain dstorage_file_read_at(). Results are identical either way.
+void dstorage_file_read_batch(DStorageBatchRead* reads, size_t n);
 void reset_dstorage_for_testing();
 
 // xg_xs tile mode & resource dimension constants.

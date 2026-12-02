@@ -2,9 +2,11 @@
 #include "os/vmem.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <optional>
 #include <thread>
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -337,6 +339,32 @@ int64_t HttpfsMailboxClient::read(int32_t handle, uint64_t offset, void* dst, si
     }
 
     return total_read;
+}
+
+void HttpfsMailboxClient::readv(HttpfsReadvItem* items, size_t n) {
+    n = std::min(n, kHttpfsMaxReadv);
+    std::array<std::optional<HostWriteScope>, kHttpfsMaxReadv> scopes;
+    bool batched = false;
+    if (supports_readv() && n >= 2) {
+        const size_t cap = direct_chunk_capacity(direct_);
+        batched = true;
+        for (size_t i = 0; i < n; ++i) {
+            batched = batched && items[i].handle >= 0 && items[i].dst != nullptr && items[i].len > 0 &&
+                      items[i].len <= cap;
+        }
+        if (batched) {
+            for (size_t i = 0; i < n; ++i) {
+                items[i].result = -1;
+                scopes[i].emplace(items[i].dst, items[i].len);  // R40, as in read()
+            }
+            batched = direct_.readv(items, n);
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (!batched || items[i].result < 0) {
+            items[i].result = read(items[i].handle, items[i].offset, items[i].dst, items[i].len);
+        }
+    }
 }
 
 int64_t HttpfsMailboxClient::read_chunk(int32_t handle,

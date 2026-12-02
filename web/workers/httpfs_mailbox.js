@@ -4177,7 +4177,11 @@ class HttpfsMailboxClient {
     if (this._responder) {
       this._responder(this.sab);
     }
+    this._awaitRoundtripSync();
+  }
 
+  // Waits for the host to answer a request already published with `_publishRequestReady()`.
+  _awaitRoundtripSync() {
     let cur = this._isShared ? Atomics.load(this._statusView, 0) : this._statusView[0];
     if (!this._isShared) {
       if (cur === HttpfsStatus.RequestReady) {
@@ -4318,6 +4322,17 @@ class HttpfsMailboxClient {
           ? -110n
           : this._headerView.getBigInt64(HttpfsOffsets.RESULT, true);
     return out;
+  }
+
+  _writeReadRequest(h, offsetNum, chunk) {
+    const header = this._headerView;
+    header.setUint32(HttpfsOffsets.OP, HttpfsOp.Read, true);
+    header.setInt32(HttpfsOffsets.HANDLE, h, true);
+    writeUint64LE(header, HttpfsOffsets.OFFSET, offsetNum);
+    header.setUint32(HttpfsOffsets.LENGTH, chunk >>> 0, true);
+    header.setUint32(HttpfsOffsets.LENGTH + 4, 0, true);
+    header.setInt32(HttpfsOffsets.RESULT, -1, true);
+    header.setInt32(HttpfsOffsets.RESULT + 4, -1, true);
   }
 
   _copyPayloadToDst(got, dst, outCursor) {
@@ -5343,6 +5358,149 @@ class HttpfsMailboxSyncPoolClient extends HttpfsMailboxClient {
       }
     }
     return this._lanes[laneIdx]._readAsyncWithClaimedLane(h, offset, dst, reqLen);
+  }
+
+  // Concurrent multi-range read: spreads the chunks of several ranges over every lane that is free
+  // right now (it blocks for the first lane only), so one pthread keeps several HTTP range requests
+  // in flight without extra threads. Items are `{ handle, offset, dst, len }`; `item.result` gets
+  // the bytes read (a short read ends that item, like read()) or a negative errno.
+  readv(items) {
+    const n = items.length;
+    const lanes = this._lanes;
+    let cap = lanes[0].payloadCapacity;
+    for (let i = 1; i < lanes.length; i += 1) {
+      cap = Math.min(cap, lanes[i].payloadCapacity);
+    }
+    let chunkTotal = 0;
+    let eligible = !this._destroyed && !this._responder && lanes.length > 1 && cap > 0;
+    for (let i = 0; eligible && i < n; i += 1) {
+      const it = items[i];
+      eligible =
+        isValidMailboxHandle(it.handle) &&
+        it.dst instanceof Uint8Array &&
+        Number.isSafeInteger(it.offset) &&
+        it.offset >= 0 &&
+        it.len > 0 &&
+        it.len <= it.dst.byteLength &&
+        Number.isSafeInteger(it.offset + it.len);
+      chunkTotal += eligible ? Math.ceil(it.len / cap) : 0;
+    }
+    for (let i = 0; eligible && i < lanes.length; i += 1) {
+      eligible = this._isSharedLanes[i] === 1;
+    }
+    if (!eligible || chunkTotal < 2) {
+      for (let i = 0; i < n; i += 1) {
+        const it = items[i];
+        it.result = this.read(it.handle, it.offset, it.dst, it.len);
+      }
+      return n;
+    }
+
+    const chunkItem = new Int32Array(chunkTotal);
+    const chunkPos = new Float64Array(chunkTotal);
+    const chunkGot = new Float64Array(chunkTotal).fill(-1);
+    for (let i = 0, c = 0; i < n; i += 1) {
+      for (let pos = 0; pos < items[i].len; pos += cap) {
+        chunkItem[c] = i;
+        chunkPos[c] = pos;
+        c += 1;
+      }
+    }
+
+    const first = this._acquireLaneSync();
+    if (first < 0) {
+      for (let i = 0; i < n; i += 1) {
+        items[i].result = -1;
+      }
+      return n;
+    }
+    const held = [first];
+    // Leave two lanes for the title's own single reads (Chrome runs 6 connections per host anyway).
+    const want = Math.min(chunkTotal, Math.max(2, lanes.length - 2));
+    while (held.length < want) {
+      const laneIdx = this._tryAcquireAnyLaneImmediate();
+      if (laneIdx < 0) {
+        break;
+      }
+      this._recordAcquire(laneIdx);
+      held.push(laneIdx);
+    }
+    const laneStatus = new Int32Array(held.length).fill(HttpfsStatus.Claimed);
+    const chunkErr = new Float64Array(chunkTotal);
+    try {
+      for (let next = 0; next < chunkTotal; ) {
+        const wave = Math.min(held.length, chunkTotal - next);
+        for (let w = 0; w < wave; w += 1) {
+          const c = next + w;
+          const it = items[chunkItem[c]];
+          const lane = lanes[held[w]];
+          const chunk = Math.min(cap, it.len - chunkPos[c]);
+          lane._writeReadRequest(it.handle | 0, it.offset + chunkPos[c], chunk);
+          if (!lane._publishRequestReady()) {
+            laneStatus[w] = HttpfsStatus.Shutdown;
+            chunkErr[c] = -1;
+          }
+        }
+        for (let w = 0; w < wave; w += 1) {
+          const c = next + w;
+          if (laneStatus[w] === HttpfsStatus.Shutdown) {
+            continue;
+          }
+          const it = items[chunkItem[c]];
+          const lane = lanes[held[w]];
+          const chunk = Math.min(cap, it.len - chunkPos[c]);
+          lane._awaitRoundtripSync();
+          const status = lane._lastStatus;
+          const result = lane._lastResultNum;
+          laneStatus[w] = status;
+          if (
+            status !== HttpfsStatus.ResponseReady ||
+            !Number.isSafeInteger(result) ||
+            result < 0 ||
+            result > chunk
+          ) {
+            chunkErr[c] = Number.isFinite(result) && result < 0 ? result : -1;
+            continue;
+          }
+          if (result > 0) {
+            lane._copyPayloadToDst(result, it.dst, chunkPos[c]);
+          }
+          chunkGot[c] = result;
+        }
+        next += wave;
+      }
+    } finally {
+      for (let w = 0; w < held.length; w += 1) {
+        lanes[held[w]]._resetToIdle(laneStatus[w]);
+      }
+    }
+
+    // Per item: the contiguous prefix of full chunks, ending at the first short chunk; an error
+    // chunk reached before that fails the item like a failed read().
+    for (let i = 0, c = 0; i < n; i += 1) {
+      const it = items[i];
+      let total = 0;
+      let ended = false;
+      it.result = 0;
+      for (; c < chunkTotal && chunkItem[c] === i; c += 1) {
+        if (ended) {
+          continue;
+        }
+        if (chunkGot[c] < 0) {
+          it.result = chunkErr[c] < 0 ? chunkErr[c] : -1;
+          ended = true;
+          continue;
+        }
+        total += chunkGot[c];
+        if (chunkGot[c] < Math.min(cap, it.len - chunkPos[c])) {
+          ended = true;
+        }
+      }
+      if (!ended || it.result === 0) {
+        it.result = total;
+      }
+    }
+    return n;
   }
 
   close(handle) {

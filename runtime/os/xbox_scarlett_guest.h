@@ -330,6 +330,10 @@ void set_dstorage_worker_threads(uint32_t count);
 // spawning stops whenever `live_runtime_wasm_thread_count() >= runtime_thread_ceiling` so Chrome's
 // 64-pthread ceiling is never crossed. Defaults: Wasm64 = (4, 6), native = (0, 0) (disabled).
 void set_dstorage_burst_worker_threads(uint32_t max_total_workers, uint32_t runtime_thread_ceiling = 0);
+// Range reads one worker keeps in flight when a batch has more file spans than workers (1 = one
+// blocking read per worker; clamped to [1, 8]). Needs an HTTPFS client with a concurrent batch
+// path (HttpfsMailboxClient::supports_readv). Default: Wasm64 = 3, native = 1.
+void set_dstorage_read_batch_depth(uint32_t depth);
 // Per-slice batch caps (defaults: 64 requests / 8 MiB source bytes; 0 restores each default).
 // Bounds each run_batch() slice so huge submits release queue slots and yield to higher-priority
 // or status-waiting queues without head-of-line stalls while preserving exact fence/error order.

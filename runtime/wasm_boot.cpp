@@ -101,6 +101,12 @@ int64_t read_path(const WasmBootConfig& cfg,
     return os::httpfs_read(handle, offset, dst, len);
 }
 
+// Concurrent batch read; false when this config has no batch path (custom read_fn callbacks) or
+// the host cannot run one, so the caller reads the ranges one by one.
+bool readv_path(const WasmBootConfig& cfg, os::HttpfsReadvItem* items, size_t n) {
+    return !cfg.read_fn && os::httpfs_readv(items, n);
+}
+
 void close_path(const WasmBootConfig& cfg, int32_t handle) {
     if (cfg.close_fn) {
         cfg.close_fn(handle);
@@ -517,6 +523,7 @@ public:
         backend.read = [this](int32_t handle, uint64_t offset, void* dst, size_t len) -> int64_t {
             return handle < 0 ? -9 : read_path(*cfg_, handle, offset, dst, len);
         };
+        backend.readv = [this](os::HttpfsReadvItem* items, size_t n) { return readv_path(*cfg_, items, n); };
         backend.close = [this](int32_t handle) {
             if (handle < 0) {
                 return false;

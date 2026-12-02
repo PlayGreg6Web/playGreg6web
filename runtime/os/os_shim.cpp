@@ -16,6 +16,7 @@ EM_IMPORT(host_log) void host_log(const char* ptr, size_t len);
 EM_IMPORT(host_httpfs_open) int32_t host_httpfs_open(const char* ptr, size_t len);
 EM_IMPORT(host_httpfs_read) int64_t host_httpfs_read(int32_t handle, uint64_t offset, void* dst, size_t len);
 EM_IMPORT(host_httpfs_close) void host_httpfs_close(int32_t handle);
+EM_IMPORT(host_httpfs_readv) int32_t host_httpfs_readv(void* items, size_t count);
 EM_IMPORT(host_httpfs_stat) int64_t host_httpfs_stat(const char* ptr, size_t len);
 EM_IMPORT(host_wgpu_submit) void host_wgpu_submit(const uint8_t* ptr, size_t len);
 
@@ -133,6 +134,43 @@ int64_t httpfs_read(int32_t handle, uint64_t offset, void* dst, size_t len) {
     (void)dst;
     (void)len;
     return -1;
+#endif
+}
+
+bool httpfs_readv(HttpfsReadvItem* items, size_t n) {
+    if (n == 0 || n > kHttpfsMaxReadv) {
+        return false;
+    }
+    if (auto lease = acquire_httpfs_client(); lease.client != nullptr) {
+        lease.client->readv(items, n);
+        return true;
+    }
+#ifdef __EMSCRIPTEN__
+    // Wire layout shared with the JS host_httpfs_readv: i32 handle, i32 pad, u64 offset, u64 dst,
+    // u64 len, i64 result (40 bytes).
+    struct Wire {
+        int32_t handle;
+        int32_t pad;
+        uint64_t offset;
+        uint64_t dst;
+        uint64_t len;
+        int64_t result;
+    };
+    static_assert(sizeof(Wire) == 40);
+    Wire wire[kHttpfsMaxReadv];
+    for (size_t i = 0; i < n; ++i) {
+        wire[i] = Wire{items[i].handle, 0, items[i].offset, reinterpret_cast<uint64_t>(items[i].dst),
+                       static_cast<uint64_t>(items[i].len), -1};
+    }
+    if (host_httpfs_readv(wire, n) != 0) {
+        return false;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        items[i].result = wire[i].result;
+    }
+    return true;
+#else
+    return false;
 #endif
 }
 

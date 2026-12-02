@@ -185,6 +185,21 @@ constexpr uint32_t kDefaultBurstRuntimeThreadCeiling =
 // BrowserParityLimits::kMaxThreads = 64, keeping 3 threads headroom below Chrome's 67-pthread
 // crash wall while letting Iter 8's 62-thread workload burst from 4 -> 6 DStorage workers).
 constexpr uint32_t kBurstTotalWasmThreadSafeCeiling = 64u;
+// Range reads one DirectStorage worker keeps in flight when a batch has more file spans than
+// workers (#2419): the worker takes a group of spans and issues their reads together through the
+// HTTPFS transport's concurrent batch path (dstorage_file_read_batch), instead of the pool adding
+// threads (each Wasm64 thread costs V8 cage memory). 1 = one blocking read per worker. Chrome allows
+// 6 connections per host and the page has 8 HTTPFS lanes, so a few per worker is plenty.
+constexpr uint32_t kDefaultReadBatchDepth =
+#ifdef __EMSCRIPTEN__
+    3u;
+#else
+    1u;
+#endif
+constexpr uint32_t kMaxReadBatchDepth = 8u;
+// Spans above this keep the ordinary one-read path (and its Level-2 sub-range fan-out): batching
+// is for the many small reads, and it bounds the per-worker batch staging to depth x 1 MiB.
+constexpr uint64_t kReadBatchMaxSpanBytes = 1024ull * 1024ull;
 constexpr size_t kDefaultMaxBatchRequests = 64u;
 constexpr uint64_t kDefaultMaxBatchSourceBytes = 8ull * 1024ull * 1024ull;
 // Under HTTPFS (__EMSCRIPTEN__ or active HTTPFS client), allow larger per-slice request and
@@ -228,6 +243,7 @@ struct Counters {
 
     std::atomic<uint32_t> worker_threads{1};
     std::atomic<uint32_t> burst_worker_limit{kDefaultBurstWorkerLimit};
+    std::atomic<uint32_t> read_batch_depth{kDefaultReadBatchDepth};
     std::atomic<uint32_t> burst_runtime_thread_ceiling{kDefaultBurstRuntimeThreadCeiling};
     std::atomic<size_t> max_batch_requests{kDefaultMaxBatchRequests};
     std::atomic<bool> max_batch_requests_explicit{false};
@@ -1632,6 +1648,8 @@ public:
     static constexpr size_t kMaxRetainedVectorBytes = 1u * 1024u * 1024u;
 
     UninitByteBuffer staging;
+    // One buffer per span of a batched read group (see kDefaultReadBatchDepth).
+    std::array<UninitByteBuffer, kMaxReadBatchDepth> batch_staging;
     UninitByteBuffer scratch;
     UninitByteBuffer intermediate;
     InflateWorkspace inflate_ws;
@@ -1651,6 +1669,9 @@ public:
     // Trims staging + decompression scratch (safe for span helpers without touching plan vectors).
     void trim_scratch_buffers() {
         staging.trim(kMaxRetainedStagingBytes);
+        for (UninitByteBuffer& b : batch_staging) {
+            b.trim(kReadBatchMaxSpanBytes);
+        }
         trim_deliver_buffers();
     }
 
@@ -1675,6 +1696,11 @@ public:
     }
 
     bool has_retained_buffers() const {
+        for (const UninitByteBuffer& b : batch_staging) {
+            if (b.capacity() > 0u) {
+                return true;
+            }
+        }
         return staging.capacity() > 0u || scratch.capacity() > 0u || intermediate.capacity() > 0u ||
                mem_reads.capacity() > 0u || file_reads.capacity() > 0u || spans.capacity() > 0u ||
                results.capacity() > 0u;
@@ -1683,6 +1709,9 @@ public:
     // Releases all retained buffers when a worker goes idle so streaming RAM returns to the OS (#1077).
     void release_all_buffers() {
         staging.release();
+        for (UninitByteBuffer& b : batch_staging) {
+            b.release();
+        }
         scratch.release();
         intermediate.release();
         std::vector<size_t>().swap(mem_reads);
@@ -3096,7 +3125,14 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             return kOk;
         };
 
-        auto read_single = [&](HostReader& worker_reader, size_t i) -> HResult {
+        // A read already issued by a batched group (see run_span_group): its result, and where it
+        // landed (the request's direct destination, or one of the worker's batch staging buffers).
+        struct PreRead {
+            HResult hr = kOk;
+            const uint8_t* data = nullptr;
+        };
+
+        auto read_single = [&](HostReader& worker_reader, size_t i, const PreRead* pre = nullptr) -> HResult {
             const Item& item = items[i];
             const DStorageRequest& r = item.req;
             const DStorageOptions opts = parse_dstorage_options(r.options);
@@ -3108,15 +3144,20 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
                 }
                 void* direct = com::guest_to_host(r.destination, r.source_size);
                 if (direct != nullptr) {
-                    const HResult hr = read_range_maybe_parallel(
-                        worker_reader, item.file->host(), r.source_offset, static_cast<uint8_t*>(direct),
-                        r.source_size);
+                    const HResult hr = pre != nullptr
+                                           ? pre->hr
+                                           : read_range_maybe_parallel(worker_reader, item.file->host(),
+                                                                       r.source_offset, static_cast<uint8_t*>(direct),
+                                                                       r.source_size);
                     guest_window::mark_written(r.destination, static_cast<size_t>(r.source_size));  // O37
                     if (gdk::succeeded(hr)) {
                         counters().bytes_delivered.fetch_add(r.source_size, std::memory_order_relaxed);
                     }
                     return hr;
                 }
+            }
+            if (pre != nullptr) {
+                return gdk::failed(pre->hr) ? pre->hr : deliver(item, pre->data, r.source_size, worker_reader, tables);
             }
             if (!worker_reader.staging.resize(r.source_size)) {
                 return com::E_OUTOFMEMORY_HR;
@@ -3130,23 +3171,25 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
         // Level-1 parallel span execution: each span reads into its worker's own staging buffer
         // (overlapping HTTPFS lanes concurrently across workers) and fans out Level-2 leaf
         // decompression/delivery across idle workers while keeping staging immutable.
-        auto run_span = [&](size_t span_idx, HostReader& worker_reader) {
+        auto run_span = [&](size_t span_idx, HostReader& worker_reader, const PreRead* pre = nullptr) {
             const HostReader::ReadSpan& span = spans[span_idx];
             const size_t span_count = span.end - span.begin;
             if (span_count == 1u) {
-                results[file_reads[span.begin]] = read_single(worker_reader, file_reads[span.begin]);
+                results[file_reads[span.begin]] = read_single(worker_reader, file_reads[span.begin], pre);
                 return;
             }
             const Item& head = items[file_reads[span.begin]];
-            if (!worker_reader.staging.resize(static_cast<size_t>(span.length))) {
+            if (pre == nullptr && !worker_reader.staging.resize(static_cast<size_t>(span.length))) {
                 for (size_t k = span.begin; k < span.end; ++k) {
                     results[file_reads[k]] = read_single(worker_reader, file_reads[k]);
                 }
                 return;
             }
-            const HResult hr = read_range_maybe_parallel(
-                worker_reader, head.file->host(), span.start, worker_reader.staging.data(),
-                static_cast<uint32_t>(span.length));
+            const HResult hr = pre != nullptr
+                                   ? pre->hr
+                                   : read_range_maybe_parallel(worker_reader, head.file->host(), span.start,
+                                                               worker_reader.staging.data(),
+                                                               static_cast<uint32_t>(span.length));
             if (gdk::failed(hr)) {
                 // One of the ranges is bad (e.g. past the end): attribute errors request by request.
                 for (size_t k = span.begin; k < span.end; ++k) {
@@ -3161,7 +3204,7 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
                     ++compressed_in_span;
                 }
             }
-            const uint8_t* const span_bytes = worker_reader.staging.data();
+            const uint8_t* const span_bytes = pre != nullptr ? pre->data : worker_reader.staging.data();
             auto deliver_one = [&](size_t offset_in_span, HostReader& deliver_reader) {
                 const size_t req_idx = file_reads[span.begin + offset_in_span];
                 const Item& item = items[req_idx];
@@ -3177,8 +3220,69 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             }
         };
 
-        if (spans.size() >= 2u) {
-            scheduler().run_parallel(spans.size(), reader, /*is_leaf=*/false, run_span);
+        // With more spans than workers, one worker issues the reads of a group of spans together
+        // (dstorage_file_read_batch) so the same threads keep more range requests in flight.
+        size_t group_size = 1u;
+        if (httpfs_client != nullptr && httpfs_client->supports_readv() && spans.size() > max_workers) {
+            group_size = std::min<size_t>({counters().read_batch_depth.load(std::memory_order_relaxed),
+                                           kMaxReadBatchDepth, os::kHttpfsMaxReadv});
+        }
+        auto run_span_group = [&](size_t group_idx, HostReader& worker_reader) {
+            const size_t first = group_idx * group_size;
+            const size_t last = std::min(first + group_size, spans.size());
+            std::array<PreRead, kMaxReadBatchDepth> pre{};
+            std::array<bool, kMaxReadBatchDepth> pre_valid{};
+            std::array<scarlett::DStorageBatchRead, kMaxReadBatchDepth> batch{};
+            std::array<size_t, kMaxReadBatchDepth> batch_slot{};
+            size_t m = 0;
+            for (size_t k = first; k < last; ++k) {
+                const HostReader::ReadSpan& span = spans[k];
+                const Item& head = items[file_reads[span.begin]];
+                const bool single = span.end - span.begin == 1u;
+                const DStorageRequest& r = head.req;
+                const uint64_t read_size = single ? r.source_size : span.length;
+                if (read_size > kReadBatchMaxSpanBytes) {
+                    continue;  // large: the ordinary read keeps its Level-2 sub-range fan-out
+                }
+                uint8_t* dst = nullptr;
+                if (single) {
+                    const DStorageOptions opts = parse_dstorage_options(r.options);
+                    if (!opts.compressed() && !opts.physical_pages) {
+                        dst = static_cast<uint8_t*>(com::guest_to_host(r.destination, r.source_size));
+                    }
+                }
+                UninitByteBuffer& buf = worker_reader.batch_staging[k - first];
+                if (dst == nullptr) {
+                    if (!buf.resize(static_cast<size_t>(read_size))) {
+                        continue;
+                    }
+                    dst = buf.data();
+                }
+                batch[m] = scarlett::DStorageBatchRead{head.file->host(), single ? r.source_offset : span.start, dst,
+                                                       static_cast<uint32_t>(read_size), kOk};
+                batch_slot[m] = k - first;
+                pre[k - first].data = dst;
+                ++m;
+            }
+            if (m >= 2u) {
+                counters().file_reads.fetch_add(m, std::memory_order_relaxed);
+                scarlett::dstorage_file_read_batch(batch.data(), m);
+                for (size_t j = 0; j < m; ++j) {
+                    pre[batch_slot[j]].hr = batch[j].hr;
+                    pre_valid[batch_slot[j]] = true;
+                }
+            }
+            for (size_t k = first; k < last; ++k) {
+                run_span(k, worker_reader, pre_valid[k - first] ? &pre[k - first] : nullptr);
+            }
+        };
+
+        if (group_size >= 2u) {
+            scheduler().run_parallel((spans.size() + group_size - 1u) / group_size, reader, /*is_leaf=*/false,
+                                     run_span_group);
+        } else if (spans.size() >= 2u) {
+            scheduler().run_parallel(spans.size(), reader, /*is_leaf=*/false,
+                                     [&](size_t span_idx, HostReader& worker_reader) { run_span(span_idx, worker_reader); });
         } else {
             run_span(0u, reader);
         }
@@ -3479,6 +3583,11 @@ void set_dstorage_burst_worker_threads(uint32_t max_total_workers, uint32_t runt
     counters().burst_runtime_thread_ceiling.store(runtime_thread_ceiling, std::memory_order_relaxed);
 }
 
+void set_dstorage_read_batch_depth(uint32_t depth) {
+    counters().read_batch_depth.store(std::clamp<uint32_t>(depth, 1u, kMaxReadBatchDepth),
+                                      std::memory_order_relaxed);
+}
+
 void set_dstorage_batch_limits(size_t max_requests, uint64_t max_source_bytes) {
     counters().max_batch_requests.store(max_requests != 0u ? max_requests : kDefaultMaxBatchRequests,
                                         std::memory_order_relaxed);
@@ -3562,6 +3671,7 @@ void reset_xbox_scarlett_guest() {
     c.bcpack_decoded = 0;
     c.worker_threads = 1;
     c.burst_worker_limit = kDefaultBurstWorkerLimit;
+    c.read_batch_depth = kDefaultReadBatchDepth;
     c.burst_runtime_thread_ceiling = kDefaultBurstRuntimeThreadCeiling;
     c.max_batch_requests = kDefaultMaxBatchRequests;
     c.max_batch_requests_explicit = false;

@@ -10,5 +10,6 @@ addToLibrary({
   host_httpfs_open: (ptr, len) => -1,
   host_httpfs_read: (handle, offset, dst, len) => -1n,
   host_httpfs_close: (handle) => {},
+  host_httpfs_readv: (items, count) => -1,
   host_wgpu_submit: (ptr, len) => {},
 });

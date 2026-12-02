@@ -16,6 +16,7 @@ Declared in `runtime/os/os_shim.cpp`:
 | `host_httpfs_open` | `(path_ptr: i64, path_len: i64) -> i32` | Open relative `/data/` path; returns handle `>= 0` or `-1` |
 | `host_httpfs_read` | `(handle: i32, offset: i64, dst_ptr: i64, len: i64) -> i64` | Range read via `io_worker.js` |
 | `host_httpfs_close` | `(handle: i32) -> ()` | Close virtual file handle |
+| `host_httpfs_readv` | `(items_ptr: i64, count: i64) -> i32` | Optional. Batch of `count` (<= 16) range reads, 40-byte items `{i32 handle, i32 pad, u64 offset, u64 dst, u64 len, i64 result}`; `result` is written back per item. Several requests stay in flight on the calling thread. Returns `-1` when the host cannot run the batch (the runtime then reads the items one by one) |
 | `host_wgpu_submit` | `(cmd_ptr: i64, cmd_len: i64) -> ()` | Forward binary command buffer to `wgpu_worker.js` |
 
 ## Shared Input Block (`InputState`, 40 bytes)
