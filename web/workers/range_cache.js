@@ -2099,7 +2099,9 @@ class RangeCache {
     const chunkEnd = chunkStart + this.chunkSize - 1;
     const url = `${this.dataBase}${relPath}`;
 
+    // no-store: skip Chrome's per-URL HTTP cache lock, which serializes concurrent range requests (#2419).
     const res = await this.fetchImpl(url, {
+      cache: 'no-store',
       headers: { Range: `bytes=${chunkStart}-${chunkEnd}` },
     });
 
@@ -2184,6 +2186,7 @@ class RangeCache {
     const url = `${this.dataBase}${relPath}`;
 
     const res = await this.fetchImpl(url, {
+      cache: 'no-store',
       headers: { Range: `bytes=${runStart}-${reqEnd}` },
     });
 

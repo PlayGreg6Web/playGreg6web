@@ -2955,7 +2955,11 @@
       }
 
       this._stats.networkFetches += 1;
+      // no-store: Chrome's HTTP cache serializes concurrent requests to one URL behind its cache
+      // entry lock, so random range reads of one big archive ran one at a time (~700 req/s at any
+      // concurrency); the bytes are cached here and in OPFS anyway (#2419).
       const res = await this.fetchImpl(url, {
+        cache: 'no-store',
         headers: { Range: `bytes=${reqStart}-${reqEnd}` },
       });
 

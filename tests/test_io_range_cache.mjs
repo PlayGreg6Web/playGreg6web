@@ -10,6 +10,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const rangeMod = require('../web/workers/io_range_cache.js');
+const { RangeCache } = require('../web/workers/range_cache.js');
 const {
   ImmutableHttpfsCache,
   DEFAULT_SLAB_SIZE,
@@ -64,7 +65,7 @@ function createVirtualRangeFetch(fileSpecs, opts = {}) {
       end = start + maxServeBytes - 1;
     }
     const len = end >= start ? end - start + 1 : 0;
-    requests.push({ url, start, end, len });
+    requests.push({ url, start, end, len, cache: init && init.cache });
     const body = makeExpected(start, len, seed);
     return {
       ok: true,
@@ -345,4 +346,26 @@ test('io_range_cache strictly enforces slabMaxBytes budget across mixed full sla
   assert.ok(api && typeof api.ImmutableHttpfsCache === 'function');
   assert.equal(api.DEFAULT_ADAPTIVE_SUB_SLAB_MIN_BYTES, 256 * KiB);
   assert.equal(api.DEFAULT_ADAPTIVE_SUB_SLAB_MID_BYTES, 512 * KiB);
+});
+
+test('range fetches bypass the browser HTTP cache (cache: no-store) so same-URL reads run in parallel', async () => {
+  // Chrome's HTTP cache serializes concurrent requests to one URL behind its entry lock (#2419).
+  const RPF = '/game/levels_random.rpf';
+  const { fetchImpl, requests } = createVirtualRangeFetch({ [RPF]: { size: 16 * MiB, seed: 0x33 } });
+  const cache = new ImmutableHttpfsCache({ fetchImpl, prefetchAheadSlabs: 0, opfsDir: null });
+  for (const off of [0, 9 * MiB, 3 * MiB]) {
+    assert.deepEqual(await cache.read(RPF, off, 4 * KiB), makeExpected(off, 4 * KiB, 0x33));
+  }
+  assert.ok(requests.length > 0);
+  for (const r of requests) {
+    assert.equal(r.cache, 'no-store');
+  }
+
+  const rcFetch = createVirtualRangeFetch({ '/data/a.bin': { size: 256 * KiB, seed: 0x44 } });
+  const rc = new RangeCache({ dataBase: '/data/', chunkSize: 64 * KiB, maxBytes: MiB, fetchImpl: rcFetch.fetchImpl });
+  assert.deepEqual(await rc.read('a.bin', 70 * KiB, 100 * KiB), makeExpected(70 * KiB, 100 * KiB, 0x44));
+  assert.ok(rcFetch.requests.length > 0);
+  for (const r of rcFetch.requests) {
+    assert.equal(r.cache, 'no-store');
+  }
 });

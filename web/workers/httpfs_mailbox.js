@@ -965,8 +965,10 @@ class HttpfsLruChunkCache {
 
   async _fetchRawRangeOnce(url, start, end) {
     const fetchFn = this._requireFetch();
+    // no-store: skip Chrome's per-URL HTTP cache lock, which serializes concurrent range requests (#2419).
     const res = await fetchFn(url, {
       method: 'GET',
+      cache: 'no-store',
       headers: {
         Range: `bytes=${start}-${end}`,
       },
