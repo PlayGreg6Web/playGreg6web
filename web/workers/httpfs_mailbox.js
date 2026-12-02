@@ -75,11 +75,13 @@ const HTTPFS_DEFAULT_MAX_CONCURRENT_PREFETCHES = 4;      // Cap in-flight backgr
 const HTTPFS_DEFAULT_RETRY_BACKOFF_MS = 20;              // Base backoff for opt-in transient retries
 const HTTPFS_MAX_RETRY_BACKOFF_MS = 1000;                // Cap for opt-in transient retry backoff
 const HTTPFS_CLIENT_SYNC_SPIN_ITERS = 64;                // Brief user-space spin before Atomics.wait
+const HTTPFS_CLIENT_POOL_WAIT_SLICE_MS = 2;              // Bounded wait slice when all N lanes are busy so sibling releases are noticed fast
 const HTTPFS_HOST_SYNC_SPIN_SINGLE_ITERS = 64;           // Brief host spin after sync hit (1 lane)
 const HTTPFS_HOST_SYNC_SPIN_POOL_ITERS = 16;             // Brief host spin after sync hit (pool)
 const HTTPFS_MAX_TRACKED_URLS = 1024;                    // Bounded metadata maps per worker
 const HTTPFS_CLIENT_VIEW_CACHE_MAX = 16;                 // Bounded per-client partial payload view cache
 const HTTPFS_INITIAL_PATH_SCRATCH_BYTES = 256;           // Initial reusable non-shared UTF-8 path scratch
+const HTTPFS_POOL_SUPER_SENTINEL = Symbol('HttpfsMailboxSyncPoolClient');
 const IMMUTABLE_GAME_RPF_RE = /^\/game\/.+\.rpf$/i;
 const IMMUTABLE_SHADERS_RE = /^\/shaders\/.+$/i;
 
@@ -3826,8 +3828,42 @@ class HttpfsMailboxHost {
   }
 }
 
+function normalizePreferredLane(preferredLane, laneCount) {
+  if (laneCount <= 1 || typeof preferredLane !== 'number' || !Number.isFinite(preferredLane)) {
+    return 0;
+  }
+  const n = Math.floor(preferredLane);
+  return ((n % laneCount) + laneCount) % laneCount;
+}
+
+function validateReadOffset(offset) {
+  if (typeof offset === 'number') {
+    if (!Number.isFinite(offset) || offset < 0 || !Number.isInteger(offset)) {
+      throw new RangeError('offset must be a non-negative integer');
+    }
+    return;
+  }
+  if (typeof offset === 'bigint') {
+    if (offset < 0n) {
+      throw new RangeError('offset must be non-negative');
+    }
+    return;
+  }
+  throw new TypeError('offset must be a Number or BigInt');
+}
+
 class HttpfsMailboxClient {
   constructor(sab, optionsOrResponder = {}) {
+    if (sab === HTTPFS_POOL_SUPER_SENTINEL) {
+      return;
+    }
+    if (Array.isArray(sab)) {
+      if (sab.length === 1) {
+        sab = sab[0];
+      } else {
+        return new HttpfsMailboxSyncPoolClient(sab, optionsOrResponder);
+      }
+    }
     assertValidMailboxBuffer(sab);
     const options =
       typeof optionsOrResponder === 'function'
@@ -3877,6 +3913,12 @@ class HttpfsMailboxClient {
   }
 
   static shutdownWaiter(sab) {
+    if (Array.isArray(sab)) {
+      for (let i = 0; i < sab.length; i += 1) {
+        HttpfsMailboxClient.shutdownWaiter(sab[i]);
+      }
+      return;
+    }
     assertValidMailboxBuffer(sab);
     const statusView = new Int32Array(sab, 0, 1);
     Atomics.store(statusView, 0, HttpfsStatus.Shutdown);
@@ -4290,6 +4332,48 @@ class HttpfsMailboxClient {
     return true;
   }
 
+  _openWithClaimedLane(relPath, measured) {
+    let lastStatus = HttpfsStatus.Claimed;
+    try {
+      const byteLen = measured > 0 ? measured : -measured;
+      if (byteLen === 0 || byteLen > this.payloadCapacity) {
+        return -1;
+      }
+      this._writePathPayload(HttpfsOp.Open, relPath, measured);
+      this._runRoundtripSyncCore();
+      const status = this._lastStatus;
+      const result = this._lastResultNum;
+      lastStatus = status;
+      if (status !== HttpfsStatus.ResponseReady || result < 0) {
+        return -1;
+      }
+      return result | 0;
+    } finally {
+      this._resetToIdle(lastStatus);
+    }
+  }
+
+  async _openAsyncWithClaimedLane(relPath, measured) {
+    let lastStatus = HttpfsStatus.Claimed;
+    try {
+      const byteLen = measured > 0 ? measured : -measured;
+      if (byteLen === 0 || byteLen > this.payloadCapacity) {
+        return -1;
+      }
+      this._writePathPayload(HttpfsOp.Open, relPath, measured);
+      await this._runRoundtripAsyncCore();
+      const status = this._lastStatus;
+      const result = this._lastResultNum;
+      lastStatus = status;
+      if (status !== HttpfsStatus.ResponseReady || result < 0) {
+        return -1;
+      }
+      return result | 0;
+    } finally {
+      this._resetToIdle(lastStatus);
+    }
+  }
+
   open(relPath) {
     if (typeof relPath !== 'string' || relPath.length === 0) {
       return -1;
@@ -4306,20 +4390,7 @@ class HttpfsMailboxClient {
     if (!this._acquireLaneSync()) {
       return -1;
     }
-    let lastStatus = HttpfsStatus.Claimed;
-    try {
-      this._writePathPayload(HttpfsOp.Open, relPath, measured);
-      this._runRoundtripSyncCore();
-      const status = this._lastStatus;
-      const result = this._lastResultNum;
-      lastStatus = status;
-      if (status !== HttpfsStatus.ResponseReady || result < 0) {
-        return -1;
-      }
-      return result | 0;
-    } finally {
-      this._resetToIdle(lastStatus);
-    }
+    return this._openWithClaimedLane(relPath, measured);
   }
 
   async openAsync(relPath) {
@@ -4342,70 +4413,37 @@ class HttpfsMailboxClient {
     if (fast !== HttpfsStatus.Idle && !(await this._acquireLaneAsync())) {
       return -1;
     }
-    let lastStatus = HttpfsStatus.Claimed;
-    try {
-      this._writePathPayload(HttpfsOp.Open, relPath, measured);
-      await this._runRoundtripAsyncCore();
-      const status = this._lastStatus;
-      const result = this._lastResultNum;
-      lastStatus = status;
-      if (status !== HttpfsStatus.ResponseReady || result < 0) {
-        return -1;
-      }
-      return result | 0;
-    } finally {
-      this._resetToIdle(lastStatus);
-    }
+    return this._openAsyncWithClaimedLane(relPath, measured);
   }
 
-  read(handle, offset, dst, len) {
-    const h = Number(handle) | 0;
-    if (h < 0) return -1;
-    if (!(dst instanceof Uint8Array)) return -1;
-    const reqLen = len === undefined ? dst.byteLength : toSafeNonNegNumber(len, 'len');
-    if (reqLen === 0) return 0;
-    if (reqLen > dst.byteLength) return -1;
+  _readWithClaimedLane(h, offset, dst, reqLen) {
+    let lastStatus = HttpfsStatus.Claimed;
+    const header = this._headerView;
+    try {
+      const cap = this.payloadCapacity;
+      if (cap === 0) return -1;
 
-    const cap = this.payloadCapacity;
-    if (cap === 0) return -1;
-
-    let useNumericOffset = false;
-    let curOffsetNum = 0;
-    let curOffsetBig = 0n;
-    if (typeof offset === 'number') {
-      if (!Number.isFinite(offset) || offset < 0 || !Number.isInteger(offset)) {
-        throw new RangeError('offset must be a non-negative integer');
-      }
-      if (offset + reqLen <= Number.MAX_SAFE_INTEGER) {
-        useNumericOffset = true;
-        curOffsetNum = offset;
-      } else {
-        curOffsetBig = BigInt(offset);
-      }
-    } else if (typeof offset === 'bigint') {
-      if (offset < 0n) {
-        throw new RangeError('offset must be non-negative');
-      }
-      if (offset <= MAX_SAFE_INT_BIGINT && Number(offset) + reqLen <= Number.MAX_SAFE_INTEGER) {
+      let useNumericOffset = false;
+      let curOffsetNum = 0;
+      let curOffsetBig = 0n;
+      if (typeof offset === 'number') {
+        if (offset + reqLen <= Number.MAX_SAFE_INTEGER) {
+          useNumericOffset = true;
+          curOffsetNum = offset;
+        } else {
+          curOffsetBig = BigInt(offset);
+        }
+      } else if (offset <= MAX_SAFE_INT_BIGINT && Number(offset) + reqLen <= Number.MAX_SAFE_INTEGER) {
         useNumericOffset = true;
         curOffsetNum = Number(offset);
       } else {
         curOffsetBig = offset;
       }
-    } else {
-      throw new TypeError('offset must be a Number or BigInt');
-    }
 
-    let remaining = reqLen;
-    let outCursor = 0;
-    let totalRead = 0;
+      let remaining = reqLen;
+      let outCursor = 0;
+      let totalRead = 0;
 
-    if (!this._acquireLaneSync()) {
-      return -1;
-    }
-    let lastStatus = HttpfsStatus.Claimed;
-    const header = this._headerView;
-    try {
       // Keep the lane claimed across all chunks of a multi-chunk read (W367 optimization),
       // releasing to Idle + notify once in `finally`.
       while (remaining > 0) {
@@ -4455,58 +4493,34 @@ class HttpfsMailboxClient {
     }
   }
 
-  async readAsync(handle, offset, dst, len) {
-    const h = Number(handle) | 0;
-    if (h < 0) return -1;
-    if (!(dst instanceof Uint8Array)) return -1;
-    const reqLen = len === undefined ? dst.byteLength : toSafeNonNegNumber(len, 'len');
-    if (reqLen === 0) return 0;
-    if (reqLen > dst.byteLength) return -1;
+  async _readAsyncWithClaimedLane(h, offset, dst, reqLen) {
+    let lastStatus = HttpfsStatus.Claimed;
+    const header = this._headerView;
+    try {
+      const cap = this.payloadCapacity;
+      if (cap === 0) return -1;
 
-    const cap = this.payloadCapacity;
-    if (cap === 0) return -1;
-
-    let useNumericOffset = false;
-    let curOffsetNum = 0;
-    let curOffsetBig = 0n;
-    if (typeof offset === 'number') {
-      if (!Number.isFinite(offset) || offset < 0 || !Number.isInteger(offset)) {
-        throw new RangeError('offset must be a non-negative integer');
-      }
-      if (offset + reqLen <= Number.MAX_SAFE_INTEGER) {
-        useNumericOffset = true;
-        curOffsetNum = offset;
-      } else {
-        curOffsetBig = BigInt(offset);
-      }
-    } else if (typeof offset === 'bigint') {
-      if (offset < 0n) {
-        throw new RangeError('offset must be non-negative');
-      }
-      if (offset <= MAX_SAFE_INT_BIGINT && Number(offset) + reqLen <= Number.MAX_SAFE_INTEGER) {
+      let useNumericOffset = false;
+      let curOffsetNum = 0;
+      let curOffsetBig = 0n;
+      if (typeof offset === 'number') {
+        if (offset + reqLen <= Number.MAX_SAFE_INTEGER) {
+          useNumericOffset = true;
+          curOffsetNum = offset;
+        } else {
+          curOffsetBig = BigInt(offset);
+        }
+      } else if (offset <= MAX_SAFE_INT_BIGINT && Number(offset) + reqLen <= Number.MAX_SAFE_INTEGER) {
         useNumericOffset = true;
         curOffsetNum = Number(offset);
       } else {
         curOffsetBig = offset;
       }
-    } else {
-      throw new TypeError('offset must be a Number or BigInt');
-    }
 
-    let remaining = reqLen;
-    let outCursor = 0;
-    let totalRead = 0;
+      let remaining = reqLen;
+      let outCursor = 0;
+      let totalRead = 0;
 
-    const fast = this._tryAcquireLaneImmediate();
-    if (fast === HttpfsStatus.Shutdown) {
-      return -1;
-    }
-    if (fast !== HttpfsStatus.Idle && !(await this._acquireLaneAsync())) {
-      return -1;
-    }
-    let lastStatus = HttpfsStatus.Claimed;
-    const header = this._headerView;
-    try {
       while (remaining > 0) {
         const chunk = remaining < cap ? remaining : cap;
         header.setUint32(HttpfsOffsets.OP, HttpfsOp.Read, true);
@@ -4554,12 +4568,45 @@ class HttpfsMailboxClient {
     }
   }
 
-  close(handle) {
+  read(handle, offset, dst, len) {
     const h = Number(handle) | 0;
-    if (h < 0) return false;
+    if (h < 0) return -1;
+    if (!(dst instanceof Uint8Array)) return -1;
+    const reqLen = len === undefined ? dst.byteLength : toSafeNonNegNumber(len, 'len');
+    if (reqLen === 0) return 0;
+    if (reqLen > dst.byteLength) return -1;
+
+    if (this.payloadCapacity === 0) return -1;
+    validateReadOffset(offset);
+
     if (!this._acquireLaneSync()) {
-      return false;
+      return -1;
     }
+    return this._readWithClaimedLane(h, offset, dst, reqLen);
+  }
+
+  async readAsync(handle, offset, dst, len) {
+    const h = Number(handle) | 0;
+    if (h < 0) return -1;
+    if (!(dst instanceof Uint8Array)) return -1;
+    const reqLen = len === undefined ? dst.byteLength : toSafeNonNegNumber(len, 'len');
+    if (reqLen === 0) return 0;
+    if (reqLen > dst.byteLength) return -1;
+
+    if (this.payloadCapacity === 0) return -1;
+    validateReadOffset(offset);
+
+    const fast = this._tryAcquireLaneImmediate();
+    if (fast === HttpfsStatus.Shutdown) {
+      return -1;
+    }
+    if (fast !== HttpfsStatus.Idle && !(await this._acquireLaneAsync())) {
+      return -1;
+    }
+    return this._readAsyncWithClaimedLane(h, offset, dst, reqLen);
+  }
+
+  _closeWithClaimedLane(h) {
     let lastStatus = HttpfsStatus.Claimed;
     const header = this._headerView;
     try {
@@ -4582,16 +4629,7 @@ class HttpfsMailboxClient {
     }
   }
 
-  async closeAsync(handle) {
-    const h = Number(handle) | 0;
-    if (h < 0) return false;
-    const fast = this._tryAcquireLaneImmediate();
-    if (fast === HttpfsStatus.Shutdown) {
-      return false;
-    }
-    if (fast !== HttpfsStatus.Idle && !(await this._acquireLaneAsync())) {
-      return false;
-    }
+  async _closeAsyncWithClaimedLane(h) {
     let lastStatus = HttpfsStatus.Claimed;
     const header = this._headerView;
     try {
@@ -4614,6 +4652,70 @@ class HttpfsMailboxClient {
     }
   }
 
+  close(handle) {
+    const h = Number(handle) | 0;
+    if (h < 0) return false;
+    if (!this._acquireLaneSync()) {
+      return false;
+    }
+    return this._closeWithClaimedLane(h);
+  }
+
+  async closeAsync(handle) {
+    const h = Number(handle) | 0;
+    if (h < 0) return false;
+    const fast = this._tryAcquireLaneImmediate();
+    if (fast === HttpfsStatus.Shutdown) {
+      return false;
+    }
+    if (fast !== HttpfsStatus.Idle && !(await this._acquireLaneAsync())) {
+      return false;
+    }
+    return this._closeAsyncWithClaimedLane(h);
+  }
+
+  _statWithClaimedLane(relPath, measured) {
+    let lastStatus = HttpfsStatus.Claimed;
+    try {
+      const byteLen = measured > 0 ? measured : -measured;
+      if (byteLen === 0 || byteLen > this.payloadCapacity) {
+        return -22;
+      }
+      this._writePathPayload(HttpfsOp.Stat, relPath, measured);
+      this._runRoundtripSyncCore();
+      const status = this._lastStatus;
+      const result = this._lastResultNum;
+      lastStatus = status;
+      if (status !== HttpfsStatus.ResponseReady || result < 0) {
+        return result < 0 ? result : -1;
+      }
+      return result;
+    } finally {
+      this._resetToIdle(lastStatus);
+    }
+  }
+
+  async _statAsyncWithClaimedLane(relPath, measured) {
+    let lastStatus = HttpfsStatus.Claimed;
+    try {
+      const byteLen = measured > 0 ? measured : -measured;
+      if (byteLen === 0 || byteLen > this.payloadCapacity) {
+        return -22;
+      }
+      this._writePathPayload(HttpfsOp.Stat, relPath, measured);
+      await this._runRoundtripAsyncCore();
+      const status = this._lastStatus;
+      const result = this._lastResultNum;
+      lastStatus = status;
+      if (status !== HttpfsStatus.ResponseReady || result < 0) {
+        return result < 0 ? result : -1;
+      }
+      return result;
+    } finally {
+      this._resetToIdle(lastStatus);
+    }
+  }
+
   stat(relPath) {
     if (typeof relPath !== 'string' || relPath.length === 0) {
       return -22;
@@ -4630,20 +4732,7 @@ class HttpfsMailboxClient {
     if (!this._acquireLaneSync()) {
       return -1;
     }
-    let lastStatus = HttpfsStatus.Claimed;
-    try {
-      this._writePathPayload(HttpfsOp.Stat, relPath, measured);
-      this._runRoundtripSyncCore();
-      const status = this._lastStatus;
-      const result = this._lastResultNum;
-      lastStatus = status;
-      if (status !== HttpfsStatus.ResponseReady || result < 0) {
-        return result < 0 ? result : -1;
-      }
-      return result;
-    } finally {
-      this._resetToIdle(lastStatus);
-    }
+    return this._statWithClaimedLane(relPath, measured);
   }
 
   async statAsync(relPath) {
@@ -4666,20 +4755,532 @@ class HttpfsMailboxClient {
     if (fast !== HttpfsStatus.Idle && !(await this._acquireLaneAsync())) {
       return -1;
     }
-    let lastStatus = HttpfsStatus.Claimed;
-    try {
-      this._writePathPayload(HttpfsOp.Stat, relPath, measured);
-      await this._runRoundtripAsyncCore();
-      const status = this._lastStatus;
-      const result = this._lastResultNum;
-      lastStatus = status;
-      if (status !== HttpfsStatus.ResponseReady || result < 0) {
-        return result < 0 ? result : -1;
-      }
-      return result;
-    } finally {
-      this._resetToIdle(lastStatus);
+    return this._statAsyncWithClaimedLane(relPath, measured);
+  }
+}
+
+HttpfsMailboxClient.supportsLanePool = true;
+
+/**
+ * Zero-contention dynamic multi-lane HTTPFS mailbox client across all N SAB lanes.
+ *
+ * Eliminates birthday-paradox head-of-line blocking when many Wasm64 pthreads share an
+ * N-lane SAB pool: each acquire performs a zero-allocation lock-free CAS scan starting at
+ * `preferredLane` and wrapping across `(preferredLane + i) % N` before ever blocking on
+ * `Atomics.wait()` on `preferredLane`, and rescans all N lanes after every wake.
+ */
+class HttpfsMailboxSyncPoolClient extends HttpfsMailboxClient {
+  constructor(slotBuffers, optionsOrResponder = {}) {
+    super(HTTPFS_POOL_SUPER_SENTINEL);
+    if (
+      !Array.isArray(slotBuffers) ||
+      slotBuffers.length < 1 ||
+      slotBuffers.length > HTTPFS_MAX_PIPELINE_SLOTS
+    ) {
+      throw new RangeError(
+        `HttpfsMailboxSyncPoolClient requires 1..${HTTPFS_MAX_PIPELINE_SLOTS} SharedArrayBuffer slots`,
+      );
     }
+    const options =
+      typeof optionsOrResponder === 'function'
+        ? { responder: optionsOrResponder }
+        : optionsOrResponder || {};
+    const count = slotBuffers.length;
+    this._laneCount = count;
+    this._preferredLane = normalizePreferredLane(options.preferredLane, count);
+    this._sabs = new Array(count);
+    this._lanes = new Array(count);
+    this._statusViews = new Array(count);
+    this._isSharedLanes = new Uint8Array(count);
+    this._responder = typeof options.responder === 'function' ? options.responder : null;
+    this._timeoutMs =
+      typeof options.timeoutMs === 'number' && options.timeoutMs > 0
+        ? options.timeoutMs
+        : 30000;
+    this._waitSliceMs =
+      typeof options.waitSliceMs === 'number' && options.waitSliceMs > 0
+        ? Math.min(options.waitSliceMs, this._timeoutMs)
+        : Math.min(HTTPFS_CLIENT_POOL_WAIT_SLICE_MS, this._timeoutMs);
+
+    const laneOptions = {
+      responder: this._responder,
+      timeoutMs: this._timeoutMs,
+    };
+    let maxCap = 0;
+    for (let i = 0; i < count; i += 1) {
+      const sab = slotBuffers[i];
+      assertValidMailboxBuffer(sab);
+      const lane = new HttpfsMailboxClient(sab, laneOptions);
+      this._sabs[i] = sab;
+      this._lanes[i] = lane;
+      this._statusViews[i] = lane._statusView;
+      this._isSharedLanes[i] = lane._isShared ? 1 : 0;
+      const cap = lane.payloadCapacity;
+      if (cap > maxCap) {
+        maxCap = cap;
+      }
+    }
+    this.sab = this._sabs[this._preferredLane];
+    this._maxPayloadCapacity = maxCap;
+    this._acquires = 0;
+    this._preferredHits = 0;
+    this._spillHits = 0;
+    this._waitCount = 0;
+    this._lastLaneIndex = -1;
+    this._acquiresByLane = new Uint32Array(count);
+  }
+
+  get laneCount() {
+    return this._laneCount;
+  }
+
+  get preferredLane() {
+    return this._preferredLane;
+  }
+
+  get sabs() {
+    return this._sabs;
+  }
+
+  get lastLaneIndex() {
+    return this._lastLaneIndex;
+  }
+
+  get payloadCapacity() {
+    return this._lanes[this._preferredLane].payloadCapacity;
+  }
+
+  setResponder(responder) {
+    this._responder = typeof responder === 'function' ? responder : null;
+    const lanes = this._lanes;
+    for (let i = 0; i < lanes.length; i += 1) {
+      lanes[i].setResponder(this._responder);
+    }
+  }
+
+  getStats() {
+    return {
+      laneCount: this._laneCount,
+      preferredLane: this._preferredLane,
+      acquires: this._acquires,
+      preferredHits: this._preferredHits,
+      spillHits: this._spillHits,
+      waitCount: this._waitCount,
+      lastLaneIndex: this._lastLaneIndex,
+      acquiresByLane: Array.from(this._acquiresByLane),
+    };
+  }
+
+  resetStats() {
+    this._acquires = 0;
+    this._preferredHits = 0;
+    this._spillHits = 0;
+    this._waitCount = 0;
+    this._lastLaneIndex = -1;
+    this._acquiresByLane.fill(0);
+  }
+
+  destroy() {
+    this._responder = null;
+    const lanes = this._lanes;
+    for (let i = 0; i < lanes.length; i += 1) {
+      lanes[i].destroy();
+    }
+  }
+
+  _recordAcquire(laneIdx) {
+    this._acquires += 1;
+    this._lastLaneIndex = laneIdx;
+    this._acquiresByLane[laneIdx] += 1;
+    if (laneIdx === this._preferredLane) {
+      this._preferredHits += 1;
+    } else {
+      this._spillHits += 1;
+    }
+  }
+
+  _tryAcquireAnyLaneImmediate() {
+    const count = this._laneCount;
+    const preferred = this._preferredLane;
+    const statusViews = this._statusViews;
+    const isSharedLanes = this._isSharedLanes;
+    const hasCas = typeof Atomics.compareExchange === 'function';
+    let shutdownCount = 0;
+
+    for (let i = 0; i < count; i += 1) {
+      const idx = preferred + i;
+      const laneIdx = idx < count ? idx : idx - count;
+      const sv = statusViews[laneIdx];
+      let observed;
+      if (!isSharedLanes[laneIdx] || !hasCas) {
+        observed = sv[0];
+        if (observed === HttpfsStatus.Idle) {
+          sv[0] = HttpfsStatus.Claimed;
+          return laneIdx;
+        }
+      } else {
+        observed = Atomics.compareExchange(
+          sv,
+          0,
+          HttpfsStatus.Idle,
+          HttpfsStatus.Claimed,
+        );
+        if (observed === HttpfsStatus.Idle) {
+          return laneIdx;
+        }
+      }
+      if (observed === HttpfsStatus.Shutdown) {
+        shutdownCount += 1;
+      }
+    }
+    return shutdownCount === count ? -2 : -1;
+  }
+
+  _acquireLaneSync() {
+    const immediate = this._tryAcquireAnyLaneImmediate();
+    if (immediate >= 0) {
+      this._recordAcquire(immediate);
+      return immediate;
+    }
+    if (immediate === -2) {
+      return -1;
+    }
+
+    const count = this._laneCount;
+    const preferred = this._preferredLane;
+    const statusViews = this._statusViews;
+    const isSharedLanes = this._isSharedLanes;
+    const spinRounds = Math.max(1, (HTTPFS_CLIENT_SYNC_SPIN_ITERS / count) | 0);
+
+    // Brief bounded spin across all lanes before entering OS futex sleep.
+    for (let s = 0; s < spinRounds; s += 1) {
+      let shutdownCount = 0;
+      for (let i = 0; i < count; i += 1) {
+        const idx = preferred + i;
+        const laneIdx = idx < count ? idx : idx - count;
+        const sv = statusViews[laneIdx];
+        let observed = isSharedLanes[laneIdx] ? Atomics.load(sv, 0) : sv[0];
+        if (observed === HttpfsStatus.Idle) {
+          if (isSharedLanes[laneIdx]) {
+            observed = Atomics.compareExchange(
+              sv,
+              0,
+              HttpfsStatus.Idle,
+              HttpfsStatus.Claimed,
+            );
+          } else {
+            sv[0] = HttpfsStatus.Claimed;
+          }
+          if (observed === HttpfsStatus.Idle) {
+            this._recordAcquire(laneIdx);
+            return laneIdx;
+          }
+        }
+        if (observed === HttpfsStatus.Shutdown) {
+          shutdownCount += 1;
+        }
+      }
+      if (shutdownCount === count) {
+        return -1;
+      }
+    }
+
+    const deadline = defaultNowMs() + this._timeoutMs;
+    const waitSliceMs = this._waitSliceMs;
+    while (true) {
+      let shutdownCount = 0;
+      let waitLane = -1;
+      let waitObserved = HttpfsStatus.Idle;
+      for (let i = 0; i < count; i += 1) {
+        const idx = preferred + i;
+        const laneIdx = idx < count ? idx : idx - count;
+        const sv = statusViews[laneIdx];
+        if (!isSharedLanes[laneIdx]) {
+          const obs = sv[0];
+          if (obs === HttpfsStatus.Idle) {
+            sv[0] = HttpfsStatus.Claimed;
+            this._recordAcquire(laneIdx);
+            return laneIdx;
+          }
+          if (obs === HttpfsStatus.Shutdown) {
+            shutdownCount += 1;
+          }
+          continue;
+        }
+        const obs = Atomics.compareExchange(
+          sv,
+          0,
+          HttpfsStatus.Idle,
+          HttpfsStatus.Claimed,
+        );
+        if (obs === HttpfsStatus.Idle) {
+          this._recordAcquire(laneIdx);
+          return laneIdx;
+        }
+        if (obs === HttpfsStatus.Shutdown) {
+          shutdownCount += 1;
+          continue;
+        }
+        if (waitLane < 0) {
+          waitLane = laneIdx;
+          waitObserved = obs;
+        }
+      }
+      if (shutdownCount === count || waitLane < 0) {
+        return -1;
+      }
+      const remaining = deadline - defaultNowMs();
+      if (remaining <= 0) {
+        return -1;
+      }
+      const slice = count > 1 && remaining > waitSliceMs ? waitSliceMs : remaining;
+      this._waitCount += 1;
+      Atomics.wait(statusViews[waitLane], 0, waitObserved, slice);
+    }
+  }
+
+  async _acquireLaneAsync() {
+    const immediate = this._tryAcquireAnyLaneImmediate();
+    if (immediate >= 0) {
+      this._recordAcquire(immediate);
+      return immediate;
+    }
+    if (immediate === -2) {
+      return -1;
+    }
+
+    const count = this._laneCount;
+    const preferred = this._preferredLane;
+    const statusViews = this._statusViews;
+    const isSharedLanes = this._isSharedLanes;
+    const deadline = defaultNowMs() + this._timeoutMs;
+    const waitSliceMs = this._waitSliceMs;
+
+    while (true) {
+      let shutdownCount = 0;
+      let waitLane = -1;
+      let waitObserved = HttpfsStatus.Idle;
+      for (let i = 0; i < count; i += 1) {
+        const idx = preferred + i;
+        const laneIdx = idx < count ? idx : idx - count;
+        const sv = statusViews[laneIdx];
+        if (!isSharedLanes[laneIdx]) {
+          const obs = sv[0];
+          if (obs === HttpfsStatus.Idle) {
+            sv[0] = HttpfsStatus.Claimed;
+            this._recordAcquire(laneIdx);
+            return laneIdx;
+          }
+          if (obs === HttpfsStatus.Shutdown) {
+            shutdownCount += 1;
+          }
+          continue;
+        }
+        const obs = Atomics.compareExchange(
+          sv,
+          0,
+          HttpfsStatus.Idle,
+          HttpfsStatus.Claimed,
+        );
+        if (obs === HttpfsStatus.Idle) {
+          this._recordAcquire(laneIdx);
+          return laneIdx;
+        }
+        if (obs === HttpfsStatus.Shutdown) {
+          shutdownCount += 1;
+          continue;
+        }
+        if (waitLane < 0) {
+          waitLane = laneIdx;
+          waitObserved = obs;
+        }
+      }
+      if (shutdownCount === count || waitLane < 0) {
+        return -1;
+      }
+      const remaining = deadline - defaultNowMs();
+      if (remaining <= 0) {
+        return -1;
+      }
+      const slice = count > 1 && remaining > waitSliceMs ? waitSliceMs : remaining;
+      this._waitCount += 1;
+      if (typeof Atomics.waitAsync === 'function') {
+        const waitObj = Atomics.waitAsync(statusViews[waitLane], 0, waitObserved, slice);
+        if (waitObj.async) {
+          await waitObj.value;
+        }
+      } else {
+        await new Promise((r) => setTimeout(r, 1));
+      }
+    }
+  }
+
+  open(relPath) {
+    if (typeof relPath !== 'string' || relPath.length === 0) {
+      return -1;
+    }
+    const maxCap = this._maxPayloadCapacity;
+    if (relPath.length > maxCap) {
+      return -1;
+    }
+    const measured = measurePathUtf8(relPath);
+    const byteLen = measured > 0 ? measured : -measured;
+    if (byteLen === 0 || byteLen > maxCap) {
+      return -1;
+    }
+    const laneIdx = this._acquireLaneSync();
+    if (laneIdx < 0) {
+      return -1;
+    }
+    return this._lanes[laneIdx]._openWithClaimedLane(relPath, measured);
+  }
+
+  async openAsync(relPath) {
+    if (typeof relPath !== 'string' || relPath.length === 0) {
+      return -1;
+    }
+    const maxCap = this._maxPayloadCapacity;
+    if (relPath.length > maxCap) {
+      return -1;
+    }
+    const measured = measurePathUtf8(relPath);
+    const byteLen = measured > 0 ? measured : -measured;
+    if (byteLen === 0 || byteLen > maxCap) {
+      return -1;
+    }
+    let laneIdx = this._tryAcquireAnyLaneImmediate();
+    if (laneIdx === -2) {
+      return -1;
+    }
+    if (laneIdx >= 0) {
+      this._recordAcquire(laneIdx);
+    } else {
+      laneIdx = await this._acquireLaneAsync();
+      if (laneIdx < 0) {
+        return -1;
+      }
+    }
+    return this._lanes[laneIdx]._openAsyncWithClaimedLane(relPath, measured);
+  }
+
+  read(handle, offset, dst, len) {
+    const h = Number(handle) | 0;
+    if (h < 0) return -1;
+    if (!(dst instanceof Uint8Array)) return -1;
+    const reqLen = len === undefined ? dst.byteLength : toSafeNonNegNumber(len, 'len');
+    if (reqLen === 0) return 0;
+    if (reqLen > dst.byteLength) return -1;
+
+    if (this._maxPayloadCapacity === 0) return -1;
+    validateReadOffset(offset);
+
+    const laneIdx = this._acquireLaneSync();
+    if (laneIdx < 0) {
+      return -1;
+    }
+    return this._lanes[laneIdx]._readWithClaimedLane(h, offset, dst, reqLen);
+  }
+
+  async readAsync(handle, offset, dst, len) {
+    const h = Number(handle) | 0;
+    if (h < 0) return -1;
+    if (!(dst instanceof Uint8Array)) return -1;
+    const reqLen = len === undefined ? dst.byteLength : toSafeNonNegNumber(len, 'len');
+    if (reqLen === 0) return 0;
+    if (reqLen > dst.byteLength) return -1;
+
+    if (this._maxPayloadCapacity === 0) return -1;
+    validateReadOffset(offset);
+
+    let laneIdx = this._tryAcquireAnyLaneImmediate();
+    if (laneIdx === -2) {
+      return -1;
+    }
+    if (laneIdx >= 0) {
+      this._recordAcquire(laneIdx);
+    } else {
+      laneIdx = await this._acquireLaneAsync();
+      if (laneIdx < 0) {
+        return -1;
+      }
+    }
+    return this._lanes[laneIdx]._readAsyncWithClaimedLane(h, offset, dst, reqLen);
+  }
+
+  close(handle) {
+    const h = Number(handle) | 0;
+    if (h < 0) return false;
+    const laneIdx = this._acquireLaneSync();
+    if (laneIdx < 0) {
+      return false;
+    }
+    return this._lanes[laneIdx]._closeWithClaimedLane(h);
+  }
+
+  async closeAsync(handle) {
+    const h = Number(handle) | 0;
+    if (h < 0) return false;
+    let laneIdx = this._tryAcquireAnyLaneImmediate();
+    if (laneIdx === -2) {
+      return false;
+    }
+    if (laneIdx >= 0) {
+      this._recordAcquire(laneIdx);
+    } else {
+      laneIdx = await this._acquireLaneAsync();
+      if (laneIdx < 0) {
+        return false;
+      }
+    }
+    return this._lanes[laneIdx]._closeAsyncWithClaimedLane(h);
+  }
+
+  stat(relPath) {
+    if (typeof relPath !== 'string' || relPath.length === 0) {
+      return -22;
+    }
+    const maxCap = this._maxPayloadCapacity;
+    if (relPath.length > maxCap) {
+      return -22;
+    }
+    const measured = measurePathUtf8(relPath);
+    const byteLen = measured > 0 ? measured : -measured;
+    if (byteLen === 0 || byteLen > maxCap) {
+      return -22;
+    }
+    const laneIdx = this._acquireLaneSync();
+    if (laneIdx < 0) {
+      return -1;
+    }
+    return this._lanes[laneIdx]._statWithClaimedLane(relPath, measured);
+  }
+
+  async statAsync(relPath) {
+    if (typeof relPath !== 'string' || relPath.length === 0) {
+      return -22;
+    }
+    const maxCap = this._maxPayloadCapacity;
+    if (relPath.length > maxCap) {
+      return -22;
+    }
+    const measured = measurePathUtf8(relPath);
+    const byteLen = measured > 0 ? measured : -measured;
+    if (byteLen === 0 || byteLen > maxCap) {
+      return -22;
+    }
+    let laneIdx = this._tryAcquireAnyLaneImmediate();
+    if (laneIdx === -2) {
+      return -1;
+    }
+    if (laneIdx >= 0) {
+      this._recordAcquire(laneIdx);
+    } else {
+      laneIdx = await this._acquireLaneAsync();
+      if (laneIdx < 0) {
+        return -1;
+      }
+    }
+    return this._lanes[laneIdx]._statAsyncWithClaimedLane(relPath, measured);
   }
 }
 
@@ -5302,6 +5903,7 @@ const exportedApi = {
   createHttpfsMailboxPool,
   HttpfsMailboxHost,
   HttpfsMailboxClient,
+  HttpfsMailboxSyncPoolClient,
   HttpfsMailboxPoolHost,
   HttpfsMailboxPoolClient,
 };

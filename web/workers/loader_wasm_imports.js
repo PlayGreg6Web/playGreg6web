@@ -535,6 +535,13 @@
   }
 
   function isPthreadBootstrapControlMessage(msg) {
+    if (
+      msg &&
+      typeof msg === 'object' &&
+      (msg.__playgta6_httpfs_sabs || msg.__playgta6_httpfs_lane_sab)
+    ) {
+      return true;
+    }
     const env = getEnvHelpers();
     if (env && typeof env.isPthreadBootstrapControlMessage === 'function') {
       return env.isPthreadBootstrapControlMessage(msg);
@@ -3454,6 +3461,8 @@
 
     let pthreadHttpfsClient = null;
     let attachedHttpfsSab = null;
+    let attachedHttpfsSabs = null;
+    let attachedHttpfsPreferredLane = 0;
     let httpfsChannel = null;
 
     // W371 (#1077): Track precompiled WebAssembly.Module side modules delivered via CMD_LOAD
@@ -3632,17 +3641,140 @@
       getHttpfsClient: () => pthreadHttpfsClient,
     });
 
-    const attachHttpfsSab = (sab) => {
-      if (!sab || !mailboxApi || typeof mailboxApi.HttpfsMailboxClient !== 'function') {
+    const sameSabArray = (a, b) => {
+      if (a === b) return true;
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i += 1) {
+        if (a[i] !== b[i]) return false;
+      }
+      return true;
+    };
+
+    const normalizePreferredLaneIndex = (raw, count, fallbackSab, sabs) => {
+      if (count <= 1) {
+        return 0;
+      }
+      if (typeof raw === 'number' && Number.isFinite(raw)) {
+        const n = Math.floor(raw);
+        return ((n % count) + count) % count;
+      }
+      if (fallbackSab && Array.isArray(sabs)) {
+        const found = sabs.indexOf(fallbackSab);
+        if (found >= 0) {
+          return found;
+        }
+      }
+      return 0;
+    };
+
+    const attachHttpfsSab = (sabOrSabs, laneOpt) => {
+      if (!sabOrSabs || !mailboxApi) {
         return false;
       }
-      if (attachedHttpfsSab === sab && pthreadHttpfsClient) {
-        closeHttpfsChannel();
-        return true;
+      const hasPoolCtor = typeof mailboxApi.HttpfsMailboxSyncPoolClient === 'function';
+      const hasClientCtor = typeof mailboxApi.HttpfsMailboxClient === 'function';
+      if (!hasPoolCtor && !hasClientCtor) {
+        return false;
       }
+
+      let poolSabs = null;
+      let primarySab = null;
+      let preferredLane =
+        typeof laneOpt === 'number'
+          ? laneOpt
+          : laneOpt && typeof laneOpt === 'object'
+            ? laneOpt.preferredLane
+            : undefined;
+      const hintSab =
+        laneOpt && typeof laneOpt === 'object' && laneOpt.preferredSab
+          ? laneOpt.preferredSab
+          : null;
+
+      if (Array.isArray(sabOrSabs)) {
+        const valid = [];
+        for (let i = 0; i < sabOrSabs.length; i += 1) {
+          if (sabOrSabs[i]) {
+            valid.push(sabOrSabs[i]);
+          }
+        }
+        if (valid.length === 0) {
+          return false;
+        }
+        if (valid.length > 1) {
+          poolSabs = valid;
+          preferredLane = normalizePreferredLaneIndex(preferredLane, valid.length, hintSab, valid);
+          primarySab = valid[preferredLane];
+        } else {
+          primarySab = valid[0];
+          preferredLane = 0;
+        }
+      } else {
+        primarySab = sabOrSabs;
+        preferredLane = 0;
+      }
+
+      if (pthreadHttpfsClient) {
+        if (poolSabs) {
+          if (
+            attachedHttpfsSabs &&
+            sameSabArray(attachedHttpfsSabs, poolSabs) &&
+            attachedHttpfsPreferredLane === preferredLane
+          ) {
+            closeHttpfsChannel();
+            return true;
+          }
+        } else if (!attachedHttpfsSabs && attachedHttpfsSab === primarySab) {
+          closeHttpfsChannel();
+          return true;
+        } else if (attachedHttpfsSabs) {
+          // Already attached to a multi-lane pool; ignore late single-SAB broadcasts.
+          closeHttpfsChannel();
+          return true;
+        }
+      }
+
       try {
-        pthreadHttpfsClient = new mailboxApi.HttpfsMailboxClient(sab);
-        attachedHttpfsSab = sab;
+        let nextClient = null;
+        let nextPoolSabs = null;
+        let nextPreferredLane = 0;
+        if (poolSabs) {
+          if (hasPoolCtor) {
+            nextClient = new mailboxApi.HttpfsMailboxSyncPoolClient(poolSabs, {
+              preferredLane,
+            });
+            nextPoolSabs = poolSabs;
+            nextPreferredLane = preferredLane;
+          } else if (hasClientCtor && mailboxApi.HttpfsMailboxClient.supportsLanePool === true) {
+            nextClient = new mailboxApi.HttpfsMailboxClient(poolSabs, {
+              preferredLane,
+            });
+            nextPoolSabs = poolSabs;
+            nextPreferredLane = preferredLane;
+          } else if (hasClientCtor) {
+            // Single-SAB fallback for legacy or mock HttpfsMailboxClient implementations.
+            nextClient = new mailboxApi.HttpfsMailboxClient(primarySab);
+          }
+        } else if (hasClientCtor) {
+          nextClient = new mailboxApi.HttpfsMailboxClient(primarySab);
+        } else if (hasPoolCtor) {
+          nextClient = new mailboxApi.HttpfsMailboxSyncPoolClient([primarySab], {
+            preferredLane: 0,
+          });
+        }
+        if (!nextClient) {
+          return false;
+        }
+        if (pthreadHttpfsClient && typeof pthreadHttpfsClient.destroy === 'function') {
+          try {
+            pthreadHttpfsClient.destroy();
+          } catch {
+            // Ignore cleanup errors on superseded client.
+          }
+        }
+        pthreadHttpfsClient = nextClient;
+        attachedHttpfsSab = primarySab;
+        attachedHttpfsSabs = nextPoolSabs;
+        attachedHttpfsPreferredLane = nextPreferredLane;
         hostImports.setHttpfsClient(pthreadHttpfsClient);
         closeHttpfsChannel();
         return true;
@@ -3651,7 +3783,15 @@
       }
     };
 
-    if (options.httpfsMailboxSab) {
+    if (Array.isArray(options.httpfsMailboxSabs) && options.httpfsMailboxSabs.length > 0) {
+      attachHttpfsSab(options.httpfsMailboxSabs, {
+        preferredLane:
+          options.httpfsPreferredLane !== undefined
+            ? options.httpfsPreferredLane
+            : options.httpfsMailboxLane,
+        preferredSab: options.httpfsMailboxSab || null,
+      });
+    } else if (options.httpfsMailboxSab) {
       attachHttpfsSab(options.httpfsMailboxSab);
     }
 
@@ -3661,8 +3801,18 @@
         return;
       }
       let handled = false;
+      const incomingHttpfsSabs =
+        Array.isArray(msg.__playgta6_httpfs_sabs) && msg.__playgta6_httpfs_sabs.length > 0
+          ? msg.__playgta6_httpfs_sabs
+          : null;
       const incomingHttpfsSab = msg.__playgta6_httpfs_lane_sab || msg.__playgta6_httpfs_sab;
-      if (incomingHttpfsSab) {
+      if (incomingHttpfsSabs) {
+        attachHttpfsSab(incomingHttpfsSabs, {
+          preferredLane: msg.__playgta6_httpfs_lane,
+          preferredSab: incomingHttpfsSab || null,
+        });
+        handled = true;
+      } else if (incomingHttpfsSab) {
         attachHttpfsSab(incomingHttpfsSab);
         handled = true;
       }
@@ -3730,7 +3880,9 @@
     }
 
     const canAttachHttpfs = Boolean(
-      mailboxApi && typeof mailboxApi.HttpfsMailboxClient === 'function',
+      mailboxApi &&
+        (typeof mailboxApi.HttpfsMailboxClient === 'function' ||
+          typeof mailboxApi.HttpfsMailboxSyncPoolClient === 'function'),
     );
     if (!attachedHttpfsSab && canAttachHttpfs) {
       httpfsChannel = tryOpenBroadcastChannel(
@@ -3741,10 +3893,13 @@
         httpfsChannel.onmessage = (ev) => {
           const msg = ev && ev.data;
           if (msg && msg.type === 'httpfs-sab') {
-            const candidateSab =
-              msg.sab || (Array.isArray(msg.sabs) && msg.sabs.length > 0 ? msg.sabs[0] : null);
-            if (candidateSab) {
-              attachHttpfsSab(candidateSab);
+            if (Array.isArray(msg.sabs) && msg.sabs.length > 0) {
+              attachHttpfsSab(msg.sabs, {
+                preferredLane: msg.lane,
+                preferredSab: msg.sab || null,
+              });
+            } else if (msg.sab) {
+              attachHttpfsSab(msg.sab);
             }
           }
         };
@@ -3792,6 +3947,13 @@
       attachHttpfsSab,
       hasHttpfsSab: () => Boolean(pthreadHttpfsClient),
       getHttpfsSab: () => attachedHttpfsSab,
+      getHttpfsSabs: () =>
+        attachedHttpfsSabs
+          ? attachedHttpfsSabs.slice()
+          : attachedHttpfsSab
+            ? [attachedHttpfsSab]
+            : [],
+      getHttpfsClient: () => pthreadHttpfsClient,
       attachTxPort,
       hasTxPort: () => Boolean(txPort && !txPortClosed),
       getLastFaultRecord: () => (lastPthreadFaultRecord ? cloneFaultRecord(lastPthreadFaultRecord) : null),
@@ -3817,7 +3979,16 @@
         pthreadSharedModulesByName.clear();
         pthreadSharedModulesSet.clear();
         pthreadSharedModulesList.length = 0;
+        if (pthreadHttpfsClient && typeof pthreadHttpfsClient.destroy === 'function') {
+          try {
+            pthreadHttpfsClient.destroy();
+          } catch {
+            // Ignore cleanup errors on HTTPFS mailbox client.
+          }
+        }
         attachedHttpfsSab = null;
+        attachedHttpfsSabs = null;
+        attachedHttpfsPreferredLane = 0;
         pthreadHttpfsClient = null;
         if (hostImports && typeof hostImports.setHttpfsClient === 'function') {
           hostImports.setHttpfsClient(null);
@@ -7863,8 +8034,22 @@
         return {
           primarySab: explicitSab,
           laneSab: explicitSab,
+          sabs: explicitSab ? [explicitSab] : null,
           laneIndex: explicitSab ? 0 : -1,
           laneCount: explicitSab ? 1 : 0,
+        };
+      }
+      if (meta && Array.isArray(meta.httpfsMailboxSabs) && meta.httpfsMailboxSabs.length > 0) {
+        const poolLen = meta.httpfsMailboxSabs.length;
+        const laneIndex = nextHttpfsMailboxLane % poolLen;
+        nextHttpfsMailboxLane += 1;
+        const laneSab = meta.httpfsMailboxSabs[laneIndex] || null;
+        return {
+          primarySab: laneSab,
+          laneSab,
+          sabs: meta.httpfsMailboxSabs.slice(),
+          laneIndex,
+          laneCount: poolLen,
         };
       }
       const rawPool = getHttpfsMailboxSabs ? getHttpfsMailboxSabs() : null;
@@ -7874,8 +8059,9 @@
         nextHttpfsMailboxLane += 1;
         const laneSab = rawPool[laneIndex] || null;
         // Preserve __playgta6_httpfs_sab pointing to lane 0 when a legacy single-SAB getter is
-        // supplied alongside the multi-lane pool; dedicated per-pthread lanes arrive via
-        // __playgta6_httpfs_lane_sab (preferred by bootstrapEmscriptenPthreadWorker).
+        // supplied alongside the multi-lane pool; dedicated preferred lane arrives via
+        // __playgta6_httpfs_lane_sab / __playgta6_httpfs_lane and the full dynamic lane pool
+        // arrives via __playgta6_httpfs_sabs.
         const primarySab =
           hasExplicitSingleSabOption && poolLen > 1
             ? getHttpfsMailboxSab() || rawPool[0] || laneSab
@@ -7883,18 +8069,20 @@
         return {
           primarySab,
           laneSab,
+          sabs: rawPool.slice(),
           laneIndex,
           laneCount: poolLen,
         };
       }
       const single = getHttpfsMailboxSab();
       if (!single) {
-        return { primarySab: null, laneSab: null, laneIndex: -1, laneCount: 0 };
+        return { primarySab: null, laneSab: null, sabs: null, laneIndex: -1, laneCount: 0 };
       }
       nextHttpfsMailboxLane += 1;
       return {
         primarySab: single,
         laneSab: single,
+        sabs: null,
         laneIndex: 0,
         laneCount: 1,
       };
@@ -8278,6 +8466,10 @@
       const laneAssignment = assignNextHttpfsMailboxLane(meta);
       const sab = laneAssignment.primarySab;
       const laneSab = laneAssignment.laneSab;
+      const poolSabs =
+        Array.isArray(laneAssignment.sabs) && laneAssignment.sabs.length > 1
+          ? laneAssignment.sabs
+          : null;
 
       let coordPort = null;
       let pthreadPort = null;
@@ -8316,7 +8508,7 @@
         }
       }
 
-      if (origPostMessage && (sab || laneSab || pthreadPort)) {
+      if (origPostMessage && (sab || laneSab || poolSabs || pthreadPort)) {
         const bootstrapMsg = {};
         let transferList = null;
         if (sab) {
@@ -8327,6 +8519,9 @@
           if (laneAssignment.laneIndex >= 0) {
             bootstrapMsg.__playgta6_httpfs_lane = laneAssignment.laneIndex;
           }
+        }
+        if (poolSabs) {
+          bootstrapMsg.__playgta6_httpfs_sabs = poolSabs;
         }
         if (pthreadPort) {
           bootstrapMsg.__playgta6_tx_port = pthreadPort;
@@ -8344,7 +8539,7 @@
             closeMessagePort(pthreadPort);
             coordPort = null;
             pthreadPort = null;
-            if (sab || laneSab) {
+            if (sab || laneSab || poolSabs) {
               const fallbackMsg = {};
               if (sab) {
                 fallbackMsg.__playgta6_httpfs_sab = sab;
@@ -8354,6 +8549,9 @@
                 if (laneAssignment.laneIndex >= 0) {
                   fallbackMsg.__playgta6_httpfs_lane = laneAssignment.laneIndex;
                 }
+              }
+              if (poolSabs) {
+                fallbackMsg.__playgta6_httpfs_sabs = poolSabs;
               }
               try {
                 origPostMessage.call(worker, fallbackMsg);
