@@ -13,6 +13,97 @@
   const RAM_HIGH_CAP = 6;
   const DEFAULT_UNKNOWN_RAM_COMPILE_CAP = 4;
   const DEFAULT_MAX_QUEUE_SIZE = 2048;
+  const MAX_HARD_CONCURRENT = 16;
+  const DEFAULT_MAX_FORCED_HEADROOM = 4;
+
+  const GATE_PRIORITY = Object.freeze({
+    BACKGROUND: -10,
+    PREWARM: -10,
+    WARMUP: -10,
+    SPECULATIVE: -10,
+    LOW: 0,
+    COMPUTE: 0,
+    NORMAL: 10,
+    RENDER: 10,
+    HIGH: 20,
+    DEMAND: 100,
+    URGENT: 100,
+    CRITICAL: 100,
+    DRAWN: 100,
+  });
+
+  const TIER_TO_GATE_PRIORITY = Object.freeze({
+    0: GATE_PRIORITY.CRITICAL,
+    1: GATE_PRIORITY.HIGH,
+    2: GATE_PRIORITY.NORMAL,
+    3: GATE_PRIORITY.BACKGROUND,
+  });
+
+  function resolveHardCap(cap, opts) {
+    if (cap === 0) {
+      return 0;
+    }
+    if (opts && opts.strictCap === true) {
+      return cap;
+    }
+    if (opts && opts.maxForcedConcurrent !== undefined) {
+      const explicitHard = toNonNegativeIntOrNull(opts.maxForcedConcurrent);
+      if (explicitHard !== null) {
+        return explicitHard === 0 ? cap : Math.min(MAX_HARD_CONCURRENT, Math.max(cap, explicitHard));
+      }
+    }
+    if (opts && opts.maxForcedHeadroom !== undefined) {
+      const explicitHeadroom = toNonNegativeIntOrNull(opts.maxForcedHeadroom);
+      if (explicitHeadroom !== null) {
+        return Math.min(MAX_HARD_CONCURRENT, cap + explicitHeadroom);
+      }
+    }
+    const defaultHeadroom = Math.max(DEFAULT_MAX_FORCED_HEADROOM, cap);
+    return Math.min(MAX_HARD_CONCURRENT, cap + defaultHeadroom);
+  }
+
+  function resolveGatePriority(options) {
+    if (!options || typeof options !== 'object') {
+      return GATE_PRIORITY.NORMAL;
+    }
+    if (options.force === true || options.drawn === true || options.demand === true) {
+      if (typeof options.priority === 'number' && Number.isFinite(options.priority) && options.priority > GATE_PRIORITY.CRITICAL) {
+        return options.priority;
+      }
+      return GATE_PRIORITY.CRITICAL;
+    }
+    const rawTier = options.priorityTier !== undefined ? options.priorityTier : options.tier;
+    if (typeof rawTier === 'number' && Number.isInteger(rawTier)) {
+      if (Object.prototype.hasOwnProperty.call(TIER_TO_GATE_PRIORITY, rawTier)) {
+        return TIER_TO_GATE_PRIORITY[rawTier];
+      }
+    } else if (typeof rawTier === 'string') {
+      const key = rawTier.trim().toUpperCase();
+      if (key && Object.prototype.hasOwnProperty.call(GATE_PRIORITY, key)) {
+        return GATE_PRIORITY[key];
+      }
+    }
+    if (typeof options.priority === 'number' && Number.isFinite(options.priority)) {
+      return options.priority;
+    }
+    if (typeof options.priority === 'string') {
+      const key = options.priority.trim().toUpperCase();
+      if (key && Object.prototype.hasOwnProperty.call(GATE_PRIORITY, key)) {
+        return GATE_PRIORITY[key];
+      }
+    }
+    if (options.prewarm === true || options.warmup === true || options.background === true) {
+      return GATE_PRIORITY.PREWARM;
+    }
+    return GATE_PRIORITY.NORMAL;
+  }
+
+  function entryHasHigherPriority(a, b) {
+    if (a.priority !== b.priority) {
+      return a.priority > b.priority;
+    }
+    return a.seq < b.seq;
+  }
 
   function toFinitePositiveNumber(value) {
     if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
@@ -173,6 +264,10 @@
       this._cap = policy.cap;
       this._capSource = policy.source;
       this._deviceMemoryGiB = policy.deviceMemoryGiB;
+      this._strictCap = opts.strictCap === true;
+      this._explicitMaxForcedConcurrent = opts.maxForcedConcurrent;
+      this._explicitMaxForcedHeadroom = opts.maxForcedHeadroom;
+      this._hardCap = resolveHardCap(this._cap, opts);
 
       const rawQueueMax = opts.maxQueueSize;
       this._maxQueueSize =
@@ -185,9 +280,12 @@
       this._compileGated = 0;
       this._compileGatedForced = 0;
       this._compileCoalesced = 0;
+      this._priorityPromotions = 0;
+      this._prewarmDropped = 0;
+      /** Indexed binary max-heap ordered by (priority DESC, seq ASC) with O(log N) ops */
       this._queue = [];
-      this._queueHead = 0;
       this._queuedCount = 0;
+      this._nextSeq = 0;
       this._queuedByKey = new Map();
       this._inFlightByKey = new Map();
       this._generation = 0;
@@ -222,6 +320,18 @@
       return this._cap;
     }
 
+    get hardCap() {
+      return this._hardCap;
+    }
+
+    get strictCap() {
+      return this._strictCap;
+    }
+
+    get generation() {
+      return this._generation;
+    }
+
     get capSource() {
       return this._capSource;
     }
@@ -249,6 +359,11 @@
       }
       this._cap = parsed;
       this._capSource = typeof source === 'string' && source.length > 0 ? source : 'explicit';
+      this._hardCap = resolveHardCap(this._cap, {
+        strictCap: this._strictCap,
+        maxForcedConcurrent: this._explicitMaxForcedConcurrent,
+        maxForcedHeadroom: this._explicitMaxForcedHeadroom,
+      });
       this._pump();
       return this._cap;
     }
@@ -296,6 +411,9 @@
       const lookupKey = resolveGateLookupKey(key, options);
       const allowCoalesce = lookupKey !== null && (!options || options.coalesce !== false);
       const force = isForcedOptions(options);
+      const priority = resolveGatePriority(options);
+      const underCap = this._cap === 0 || this._inFlight < this._cap;
+      const underHardCap = this._hardCap === 0 || this._inFlight < this._hardCap;
 
       if (allowCoalesce) {
         const active = this._inFlightByKey.get(lookupKey);
@@ -309,18 +427,24 @@
           if (targetEntry && targetEntry.state === 'queued' && targetEntry.generation === this._generation) {
             const queuedPromise = targetEntry.promise;
             this._compileCoalesced += 1;
-            if (force) {
+            if (force && underHardCap) {
               this._removeIndexedEntry(lookupKey, targetEntry);
-              this._startQueuedEntry(targetEntry, true);
-              this._compactQueueIfNeeded();
+              this._heapRemove(targetEntry);
+              this._startQueuedEntry(targetEntry, !underCap);
+            } else {
+              if (force) {
+                targetEntry.forced = true;
+              }
+              if (priority > targetEntry.priority) {
+                this._promoteQueuedEntryPriority(targetEntry, priority);
+              }
             }
             return queuedPromise;
           }
         }
       }
 
-      const underCap = this._cap === 0 || this._inFlight < this._cap;
-      if (underCap || force) {
+      if (underCap || (force && underHardCap)) {
         if (!underCap && force) {
           this._compileGatedForced += 1;
         }
@@ -328,11 +452,15 @@
       }
 
       if (this._queuedCount >= this._maxQueueSize) {
-        const err = new RangeError(
-          `CompileConcurrencyGate queue capacity exceeded (maxQueueSize=${this._maxQueueSize})`
-        );
-        err.code = 'COMPILE_GATE_QUEUE_FULL';
-        return Promise.reject(err);
+        // Never reject an active draw / higher-priority compile when background prewarm work
+        // can be shed cleanly without unhandled rejections.
+        if (!this._evictLowestBackgroundEntry(priority)) {
+          const err = new RangeError(
+            `CompileConcurrencyGate queue capacity exceeded (maxQueueSize=${this._maxQueueSize})`
+          );
+          err.code = 'COMPILE_GATE_QUEUE_FULL';
+          return Promise.reject(err);
+        }
       }
 
       this._compileGated += 1;
@@ -352,11 +480,13 @@
         reject: rejectFn,
         promise,
         generation,
+        priority,
+        forced: force,
+        seq: (this._nextSeq += 1),
         state: 'queued',
-        slotIndex: this._queue.length,
+        heapIndex: -1,
       };
-      this._queue.push(entry);
-      this._queuedCount += 1;
+      this._heapPush(entry);
       if (entry.key !== null) {
         this._indexQueuedEntry(entry.key, entry);
       }
@@ -364,12 +494,13 @@
     }
 
     /**
-     * Promote a queued speculative compile to start immediately (bypassing the cap) when an
-     * active draw or compute dispatch needs it.
+     * Promote a queued speculative compile to start immediately (up to `hardCap`, or to the
+     * front of the priority heap at CRITICAL priority when `strictCap` / `hardCap` is saturated)
+     * when an active draw or compute dispatch needs it.
      *
      * @param {string | number | bigint} key
      * @param {string | null} [kind]
-     * @returns {boolean} True if at least one queued entry for `key` was promoted immediately.
+     * @returns {boolean} True if at least one queued entry for `key` was promoted or started.
      */
     promote(key, kind = null) {
       if (key === undefined || key === null) {
@@ -380,19 +511,31 @@
       if (existing === undefined) {
         return false;
       }
-      this._queuedByKey.delete(lookupKey);
 
+      const candidates = Array.isArray(existing) ? existing.slice() : [existing];
       let promotedAny = false;
-      if (Array.isArray(existing)) {
-        for (let i = 0; i < existing.length; i += 1) {
-          if (this._startQueuedEntry(existing[i], true)) {
+      for (let i = 0; i < candidates.length; i += 1) {
+        const entry = candidates[i];
+        if (!entry || entry.state !== 'queued' || entry.generation !== this._generation) {
+          continue;
+        }
+        const underCap = this._cap === 0 || this._inFlight < this._cap;
+        const underHardCap = this._hardCap === 0 || this._inFlight < this._hardCap;
+        if (underCap || underHardCap) {
+          this._removeIndexedEntry(lookupKey, entry);
+          this._heapRemove(entry);
+          if (this._startQueuedEntry(entry, !underCap)) {
+            promotedAny = true;
+          }
+        } else {
+          const wasForced = entry.forced;
+          entry.forced = true;
+          const lifted = this._promoteQueuedEntryPriority(entry, GATE_PRIORITY.CRITICAL);
+          if (lifted || !wasForced) {
             promotedAny = true;
           }
         }
-      } else {
-        promotedAny = this._startQueuedEntry(existing, true);
       }
-      this._compactQueueIfNeeded();
       return promotedAny;
     }
 
@@ -404,18 +547,17 @@
       this._generation += 1;
       this._inFlight = 0;
       const q = this._queue;
-      const head = this._queueHead;
       this._queue = [];
-      this._queueHead = 0;
       this._queuedCount = 0;
       this._queuedByKey.clear();
       this._inFlightByKey.clear();
 
-      for (let i = head; i < q.length; i += 1) {
+      for (let i = 0; i < q.length; i += 1) {
         const entry = q[i];
         if (!entry || entry.state !== 'queued') {
           continue;
         }
+        entry.heapIndex = -1;
         entry.state = 'cancelled';
         const resolve = entry.resolve;
         entry.taskFn = null;
@@ -442,22 +584,169 @@
       this._compileGated = 0;
       this._compileGatedForced = 0;
       this._compileCoalesced = 0;
+      this._priorityPromotions = 0;
+      this._prewarmDropped = 0;
       this._inFlightMax = this._inFlight;
     }
 
     getStats() {
       return {
         compileCap: this._cap,
+        hardCap: this._hardCap,
+        strictCap: this._strictCap,
         compileCapSource: this._capSource,
         deviceMemoryGiB: this._deviceMemoryGiB,
+        generation: this._generation,
         inFlight: this._inFlight,
         queued: this._queuedCount,
         compileGated: this._compileGated,
         compileGatedForced: this._compileGatedForced,
         compileCoalesced: this._compileCoalesced,
+        priorityPromotions: this._priorityPromotions,
+        prewarmDropped: this._prewarmDropped,
         compileInflightMax: this._inFlightMax,
         maxQueueSize: this._maxQueueSize,
       };
+    }
+
+    _heapSiftUp(idx) {
+      const heap = this._queue;
+      const entry = heap[idx];
+      while (idx > 0) {
+        const parentIdx = (idx - 1) >>> 1;
+        const parent = heap[parentIdx];
+        if (!entryHasHigherPriority(entry, parent)) break;
+        heap[idx] = parent;
+        parent.heapIndex = idx;
+        idx = parentIdx;
+      }
+      heap[idx] = entry;
+      entry.heapIndex = idx;
+    }
+
+    _heapSiftDown(idx) {
+      const heap = this._queue;
+      const len = heap.length;
+      const entry = heap[idx];
+      while (true) {
+        const left = (idx << 1) + 1;
+        if (left >= len) break;
+        const right = left + 1;
+        let best = left;
+        if (right < len && entryHasHigherPriority(heap[right], heap[left])) {
+          best = right;
+        }
+        const bestEntry = heap[best];
+        if (!entryHasHigherPriority(bestEntry, entry)) break;
+        heap[idx] = bestEntry;
+        bestEntry.heapIndex = idx;
+        idx = best;
+      }
+      heap[idx] = entry;
+      entry.heapIndex = idx;
+    }
+
+    _heapPush(entry) {
+      const idx = this._queue.length;
+      this._queue.push(entry);
+      entry.heapIndex = idx;
+      this._queuedCount = this._queue.length;
+      this._heapSiftUp(idx);
+    }
+
+    _heapPop() {
+      const heap = this._queue;
+      const len = heap.length;
+      if (len === 0) {
+        this._queuedCount = 0;
+        return null;
+      }
+      const top = heap[0];
+      top.heapIndex = -1;
+      const last = heap.pop();
+      if (len > 1) {
+        heap[0] = last;
+        last.heapIndex = 0;
+        this._heapSiftDown(0);
+      }
+      this._queuedCount = heap.length;
+      return top;
+    }
+
+    _heapRemove(entry) {
+      const heap = this._queue;
+      const idx = entry.heapIndex;
+      if (idx < 0 || idx >= heap.length || heap[idx] !== entry) {
+        return false;
+      }
+      entry.heapIndex = -1;
+      const last = heap.pop();
+      if (idx < heap.length) {
+        heap[idx] = last;
+        last.heapIndex = idx;
+        const parentIdx = (idx - 1) >>> 1;
+        if (idx > 0 && entryHasHigherPriority(last, heap[parentIdx])) {
+          this._heapSiftUp(idx);
+        } else {
+          this._heapSiftDown(idx);
+        }
+      }
+      this._queuedCount = heap.length;
+      return true;
+    }
+
+    _promoteQueuedEntryPriority(entry, newPriority) {
+      if (!entry || entry.state !== 'queued' || newPriority <= entry.priority) {
+        return false;
+      }
+      const idx = entry.heapIndex;
+      if (idx < 0 || idx >= this._queue.length || this._queue[idx] !== entry) {
+        return false;
+      }
+      entry.priority = newPriority;
+      this._heapSiftUp(idx);
+      this._priorityPromotions += 1;
+      return true;
+    }
+
+    _evictLowestBackgroundEntry(incomingPriority) {
+      if (incomingPriority <= GATE_PRIORITY.BACKGROUND) {
+        return false;
+      }
+      const heap = this._queue;
+      let victim = null;
+      for (let i = 0; i < heap.length; i += 1) {
+        const cand = heap[i];
+        if (!cand || cand.state !== 'queued' || cand.forced || cand.priority >= 0) {
+          continue;
+        }
+        if (cand.priority >= incomingPriority) {
+          continue;
+        }
+        if (
+          victim === null ||
+          cand.priority < victim.priority ||
+          (cand.priority === victim.priority && cand.seq > victim.seq)
+        ) {
+          victim = cand;
+        }
+      }
+      if (victim === null) {
+        return false;
+      }
+      this._removeIndexedEntry(victim.key, victim);
+      this._heapRemove(victim);
+      victim.state = 'cancelled';
+      const resolve = victim.resolve;
+      victim.taskFn = null;
+      victim.resolve = null;
+      victim.reject = null;
+      victim.promise = null;
+      this._prewarmDropped += 1;
+      if (resolve) {
+        resolve(null);
+      }
+      return true;
     }
 
     _indexQueuedEntry(key, entry) {
@@ -565,14 +854,7 @@
         return false;
       }
       entry.state = 'running';
-      if (entry.slotIndex >= this._queueHead && entry.slotIndex < this._queue.length) {
-        if (this._queue[entry.slotIndex] === entry) {
-          this._queue[entry.slotIndex] = null;
-        }
-      }
-      if (this._queuedCount > 0) {
-        this._queuedCount -= 1;
-      }
+      entry.heapIndex = -1;
       if (isForced) {
         this._compileGatedForced += 1;
       }
@@ -588,58 +870,33 @@
       return true;
     }
 
-    _compactQueueIfNeeded() {
-      const q = this._queue;
-      while (this._queueHead < q.length && q[this._queueHead] === null) {
-        this._queueHead += 1;
-      }
-      if (this._queueHead === q.length) {
-        q.length = 0;
-        this._queueHead = 0;
-        return;
-      }
-      if (this._queueHead >= 64 && this._queueHead * 2 >= q.length) {
-        let writeIdx = 0;
-        for (let i = this._queueHead; i < q.length; i += 1) {
-          const entry = q[i];
-          if (entry !== null && entry.state === 'queued') {
-            entry.slotIndex = writeIdx;
-            q[writeIdx] = entry;
-            writeIdx += 1;
-          }
-        }
-        q.length = writeIdx;
-        this._queueHead = 0;
-      }
-    }
-
     _pump() {
-      if (this._pumping || this._queuedCount === 0) {
+      if (this._pumping || this._destroyed || this._queuedCount === 0) {
         return;
       }
       this._pumping = true;
+      const pumpGen = this._generation;
       try {
-        while (this._queuedCount > 0 && (this._cap === 0 || this._inFlight < this._cap)) {
-          const q = this._queue;
-          while (this._queueHead < q.length && q[this._queueHead] === null) {
-            this._queueHead += 1;
-          }
-          if (this._queueHead >= q.length) {
-            q.length = 0;
-            this._queueHead = 0;
+        while (this._queuedCount > 0 && !this._destroyed && this._generation === pumpGen) {
+          const top = this._queue[0];
+          if (!top) {
+            this._queue.length = 0;
             this._queuedCount = 0;
             break;
           }
-          const entry = q[this._queueHead];
-          q[this._queueHead] = null;
-          this._queueHead += 1;
+          const underCap = this._cap === 0 || this._inFlight < this._cap;
+          const canForceStart =
+            !underCap && top.forced && (this._hardCap === 0 || this._inFlight < this._hardCap);
+          if (!underCap && !canForceStart) {
+            break;
+          }
+          const entry = this._heapPop();
           if (!entry || entry.state !== 'queued') {
             continue;
           }
           this._removeIndexedEntry(entry.key, entry);
-          this._startQueuedEntry(entry, false);
+          this._startQueuedEntry(entry, canForceStart);
         }
-        this._compactQueueIfNeeded();
       } finally {
         this._pumping = false;
       }
@@ -741,6 +998,9 @@
     RAM_HIGH_CAP,
     DEFAULT_UNKNOWN_RAM_COMPILE_CAP,
     DEFAULT_MAX_QUEUE_SIZE,
+    MAX_HARD_CONCURRENT,
+    DEFAULT_MAX_FORCED_HEADROOM,
+    GATE_PRIORITY,
     resolveDefaultCompileCap,
     resolveCompileCapPolicy,
     resolveWorkerCompileCap,

@@ -31,6 +31,8 @@ const DEFAULT_COMPILE_STALL_THRESHOLD_MS = 16;
 const DEFAULT_COMPILE_LATENCY_RING_SIZE = 128;
 const DEFAULT_MAX_QUARANTINED_PIPELINES = 512;
 const DEFAULT_MAX_COMPLETED_DEDUPE_ENTRIES = 4096;
+const DEFAULT_MAX_CACHED_PIPELINES = 2048;
+const IGNORE_TOP_LEVEL_LABEL_OPTS = Object.freeze({ ignoreTopLevelLabel: true });
 
 const PIPELINE_FAILURE_REASON = Object.freeze({
   VALIDATION: 'validation',
@@ -168,6 +170,41 @@ function percentileFromSorted(sorted, count, fraction) {
 const _opaqueObjectIds = new WeakMap();
 let _nextOpaqueObjectId = 1;
 
+const SMALL_INT_STRINGS = new Array(257);
+for (let i = 0; i <= 256; i += 1) {
+  SMALL_INT_STRINGS[i] = String(i);
+}
+
+const HEX_BYTE_STRINGS = new Array(256);
+for (let i = 0; i < 256; i += 1) {
+  HEX_BYTE_STRINGS[i] = i < 16 ? `0${i.toString(16)}` : i.toString(16);
+}
+
+const _canonKeyPool = [];
+const MAX_CANON_KEY_POOL_DEPTH = 16;
+const _canonSeenScratch = new Set();
+let _canonSeenBusy = false;
+const _canonSinkScratch = { buf: '' };
+let _canonSinkBusy = false;
+
+function acquireCanonKeysArray() {
+  return _canonKeyPool.length > 0 ? _canonKeyPool.pop() : [];
+}
+
+function releaseCanonKeysArray(arr) {
+  arr.length = 0;
+  if (_canonKeyPool.length < MAX_CANON_KEY_POOL_DEPTH) {
+    _canonKeyPool.push(arr);
+  }
+}
+
+function formatSmallInt(n) {
+  if (n >= 0 && n <= 256 && (n | 0) === n) {
+    return SMALL_INT_STRINGS[n];
+  }
+  return String(n);
+}
+
 function getOpaqueObjectId(obj) {
   let id = _opaqueObjectIds.get(obj);
   if (id === undefined) {
@@ -184,10 +221,132 @@ function isPlainObject(value) {
   return proto === Object.prototype || proto === null;
 }
 
+function writeCanonicalNode(node, depth, ignoreTopLevelLabel, seen, sink) {
+  if (node === null) {
+    sink.buf += 'null';
+    return;
+  }
+  const type = typeof node;
+  if (type === 'undefined') {
+    sink.buf += 'undefined';
+    return;
+  }
+  if (type === 'string') {
+    sink.buf += 's';
+    sink.buf += formatSmallInt(node.length);
+    sink.buf += ':';
+    sink.buf += node;
+    return;
+  }
+  if (type === 'number') {
+    if (Number.isFinite(node)) {
+      sink.buf += 'n:';
+      sink.buf += Object.is(node, -0) ? '0' : formatSmallInt(node);
+    } else {
+      sink.buf += 'nf:';
+      sink.buf += String(node);
+    }
+    return;
+  }
+  if (type === 'boolean') {
+    sink.buf += node ? 'b:1' : 'b:0';
+    return;
+  }
+  if (type === 'bigint') {
+    sink.buf += 'bi:';
+    sink.buf += node.toString();
+    return;
+  }
+  if (type === 'function' || type === 'symbol') {
+    sink.buf += '@ref#';
+    sink.buf += formatSmallInt(getOpaqueObjectId(node));
+    return;
+  }
+
+  if (seen.has(node)) {
+    sink.buf += '@cycle#';
+    sink.buf += formatSmallInt(getOpaqueObjectId(node));
+    return;
+  }
+  seen.add(node);
+  try {
+    if (Array.isArray(node)) {
+      sink.buf += '[';
+      sink.buf += formatSmallInt(node.length);
+      sink.buf += ':';
+      for (let i = 0; i < node.length; i += 1) {
+        if (i > 0) sink.buf += ',';
+        writeCanonicalNode(node[i], depth + 1, ignoreTopLevelLabel, seen, sink);
+      }
+      sink.buf += ']';
+      return;
+    }
+    if (ArrayBuffer.isView(node)) {
+      const bytes = new Uint8Array(node.buffer, node.byteOffset, node.byteLength);
+      const tag = node.constructor ? node.constructor.name : 'View';
+      sink.buf += '@';
+      sink.buf += tag;
+      sink.buf += ':';
+      sink.buf += formatSmallInt(bytes.length);
+      sink.buf += ':';
+      for (let i = 0; i < bytes.length; i += 1) {
+        sink.buf += HEX_BYTE_STRINGS[bytes[i]];
+      }
+      return;
+    }
+    if (node instanceof ArrayBuffer) {
+      const bytes = new Uint8Array(node);
+      sink.buf += '@ArrayBuffer:';
+      sink.buf += formatSmallInt(bytes.length);
+      sink.buf += ':';
+      for (let i = 0; i < bytes.length; i += 1) {
+        sink.buf += HEX_BYTE_STRINGS[bytes[i]];
+      }
+      return;
+    }
+    if (!isPlainObject(node)) {
+      sink.buf += '@obj#';
+      sink.buf += formatSmallInt(getOpaqueObjectId(node));
+      return;
+    }
+    const keys = acquireCanonKeysArray();
+    try {
+      for (const k in node) {
+        if (!Object.prototype.hasOwnProperty.call(node, k)) continue;
+        if (depth === 0 && ignoreTopLevelLabel && k === 'label') continue;
+        if (node[k] === undefined) continue;
+        keys.push(k);
+      }
+      if (keys.length > 1) {
+        keys.sort();
+      }
+      sink.buf += '{';
+      sink.buf += formatSmallInt(keys.length);
+      sink.buf += ':';
+      for (let i = 0; i < keys.length; i += 1) {
+        if (i > 0) sink.buf += ',';
+        const k = keys[i];
+        sink.buf += formatSmallInt(k.length);
+        sink.buf += ':';
+        sink.buf += k;
+        sink.buf += '=';
+        writeCanonicalNode(node[k], depth + 1, ignoreTopLevelLabel, seen, sink);
+      }
+      sink.buf += '}';
+    } finally {
+      releaseCanonKeysArray(keys);
+    }
+  } finally {
+    seen.delete(node);
+  }
+}
+
 /**
- * Deterministically serialize a pipeline key or descriptor into a stable canonical string.
- * Preserves non-empty strings verbatim for O(1) hot-path overhead, sorts plain object keys,
- * and assigns stable WeakMap identities to opaque objects (e.g. GPUShaderModule / GPUPipelineLayout).
+ * Deterministically serialize a pipeline key or descriptor into a stable, 100% injective canonical
+ * string with zero `JSON.stringify` and zero `Object.keys` allocations.
+ * Preserves non-empty strings verbatim for O(1) hot-path overhead, sorts plain object keys via
+ * pooled scratch arrays, and assigns stable WeakMap identities to opaque objects (e.g.
+ * GPUShaderModule / GPUPipelineLayout).
  *
  * @param {unknown} value
  * @param {{ ignoreTopLevelLabel?: boolean }} [options]
@@ -196,71 +355,36 @@ function isPlainObject(value) {
 function canonicalizePipelineKey(value, options = null) {
   if (value === null || value === undefined) return null;
   if (typeof value === 'string') return value !== '' ? value : null;
-  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : null;
+  if (typeof value === 'number') return Number.isFinite(value) ? formatSmallInt(value) : null;
   if (typeof value === 'bigint' || typeof value === 'boolean') return String(value);
 
   const ignoreTopLevelLabel = !!(options && options.ignoreTopLevelLabel);
-  const seen = new Set();
-
-  const serialize = (node, depth) => {
-    if (node === null) return 'null';
-    const type = typeof node;
-    if (type === 'undefined') return 'undefined';
-    if (type === 'string') return JSON.stringify(node);
-    if (type === 'number') return Number.isFinite(node) ? String(node) : `"${String(node)}"`;
-    if (type === 'boolean') return node ? 'true' : 'false';
-    if (type === 'bigint') return `${node.toString()}n`;
-    if (type === 'function' || type === 'symbol') return `"@ref#${getOpaqueObjectId(node)}"`;
-
-    if (seen.has(node)) {
-      return `"@cycle#${getOpaqueObjectId(node)}"`;
+  const reuseSeen = !_canonSeenBusy;
+  const reuseSink = !_canonSinkBusy;
+  const seen = reuseSeen ? _canonSeenScratch : new Set();
+  const sink = reuseSink ? _canonSinkScratch : { buf: '' };
+  if (reuseSeen) {
+    _canonSeenBusy = true;
+    seen.clear();
+  }
+  if (reuseSink) {
+    _canonSinkBusy = true;
+    sink.buf = '';
+  }
+  try {
+    writeCanonicalNode(value, 0, ignoreTopLevelLabel, seen, sink);
+    const result = sink.buf;
+    return result !== '' ? result : null;
+  } finally {
+    if (reuseSink) {
+      sink.buf = '';
+      _canonSinkBusy = false;
     }
-    seen.add(node);
-    try {
-      if (Array.isArray(node)) {
-        const parts = new Array(node.length);
-        for (let i = 0; i < node.length; i += 1) {
-          parts[i] = serialize(node[i], depth + 1);
-        }
-        return `[${parts.join(',')}]`;
-      }
-      if (ArrayBuffer.isView(node)) {
-        const bytes = new Uint8Array(node.buffer, node.byteOffset, node.byteLength);
-        const tag = node.constructor ? node.constructor.name : 'View';
-        let hex = '';
-        for (let i = 0; i < bytes.length; i += 1) {
-          hex += bytes[i].toString(16).padStart(2, '0');
-        }
-        return `"@${tag}:${hex}"`;
-      }
-      if (node instanceof ArrayBuffer) {
-        const bytes = new Uint8Array(node);
-        let hex = '';
-        for (let i = 0; i < bytes.length; i += 1) {
-          hex += bytes[i].toString(16).padStart(2, '0');
-        }
-        return `"@ArrayBuffer:${hex}"`;
-      }
-      if (!isPlainObject(node)) {
-        return `"@obj#${getOpaqueObjectId(node)}"`;
-      }
-      const keys = Object.keys(node).sort();
-      const entries = [];
-      for (let i = 0; i < keys.length; i += 1) {
-        const k = keys[i];
-        if (depth === 0 && ignoreTopLevelLabel && k === 'label') continue;
-        const v = node[k];
-        if (v === undefined) continue;
-        entries.push(`${JSON.stringify(k)}:${serialize(v, depth + 1)}`);
-      }
-      return `{${entries.join(',')}}`;
-    } finally {
-      seen.delete(node);
+    if (reuseSeen) {
+      seen.clear();
+      _canonSeenBusy = false;
     }
-  };
-
-  const result = serialize(value, 0);
-  return result !== '' ? result : null;
+  }
 }
 
 /**
@@ -304,6 +428,18 @@ function normalizeMaxCompletedDedupeEntries(value) {
   if (value === Infinity) return Infinity;
   const n = Number(value);
   return Number.isInteger(n) && n >= 1 ? n : DEFAULT_MAX_COMPLETED_DEDUPE_ENTRIES;
+}
+
+/**
+ * Normalize bounded compiled-pipeline LRU capacity (`0` or `Infinity` opts out of LRU eviction;
+ * positive integers cap ready compiled render+compute entries; invalid values default to 2048).
+ * @param {unknown} value
+ * @returns {number}
+ */
+function normalizeMaxCachedPipelines(value) {
+  if (value === 0 || value === Infinity) return Infinity;
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 ? n : DEFAULT_MAX_CACHED_PIPELINES;
 }
 
 /**
@@ -531,6 +667,9 @@ class AsyncPipelineCache {
     maxQuarantinedKeys,
     maxDedupeEntries,
     maxCompletedDedupeEntries,
+    maxCachedPipelines,
+    maxEntries,
+    maxPipelines,
     nowFn = null,
     onReady = null,
     onError = null,
@@ -574,6 +713,11 @@ class AsyncPipelineCache {
     this._maxCompletedDedupeEntries = normalizeMaxCompletedDedupeEntries(
       maxCompletedDedupeEntries !== undefined ? maxCompletedDedupeEntries : maxDedupeEntries,
     );
+    const rawMaxCached = maxCachedPipelines !== undefined
+      ? maxCachedPipelines
+      : (maxEntries !== undefined ? maxEntries : maxPipelines);
+    this._maxCachedPipelines = normalizeMaxCachedPipelines(rawMaxCached);
+    this._maxFailedEntries = Math.max(this._maxQuarantined, 512);
     this._nowFn = typeof nowFn === 'function' ? nowFn : defaultNow;
     this.onReady = typeof onReady === 'function' ? onReady : null;
     this.onError = typeof onError === 'function' ? onError : null;
@@ -581,9 +725,14 @@ class AsyncPipelineCache {
     this.logger = logger;
     this.generation = 0;
 
-    /** id -> { id, kind, state, pipeline, error, job, dedupeKey, promise, resolve } */
+    /** id -> { id, kind, state, pipeline, error, job, dedupeKey, dedupeMapKey, promise, resolve, _readyPromise } */
     this._entries = new Map();
-    /** `${kind}\0${dedupeKey}` -> pending job, or { kind, done: true, pipeline } once compiled */
+    /** Bounded O(1) LRU order of READY compiled pipeline IDs (never evicts PENDING entries) */
+    this._readyLruIds = new Set();
+    this._readyLruMruId = undefined;
+    /** Bounded FIFO/LRU set of FAILED entry IDs so failed records never leak unboundedly */
+    this._failedEntryIds = new Set();
+    /** `${kind}\0${dedupeKey}` -> pending job, or { kind, done: true, pipeline, refCount } once compiled */
     this._dedupe = new Map();
     /** Bounded LRU order of completed dedupeMapKeys (never evicts pending in-flight/queued jobs) */
     this._completedDedupeKeys = new Set();
@@ -634,6 +783,7 @@ class AsyncPipelineCache {
     this._quarantineHits = 0;
     this._quarantineEvictions = 0;
     this._dedupeEvictions = 0;
+    this._pipelineEvictions = 0;
     this._quarantineHitsByReason = createEmptyReasonCounts();
     this._failuresByReason = createEmptyReasonCounts();
   }
@@ -675,17 +825,20 @@ class AsyncPipelineCache {
 
     const canonicalKey = canonicalizePipelineKey(idOrKey);
     if (canonicalKey !== null) {
-      const kinds = kind === PIPELINE_KIND.RENDER || kind === PIPELINE_KIND.COMPUTE
-        ? [kind]
-        : [PIPELINE_KIND.RENDER, PIPELINE_KIND.COMPUTE];
       let promoted = false;
-      for (const candidateKind of kinds) {
-        const dedupeMapKey = makeDedupeMapKey(candidateKind, canonicalKey);
-        const shared = this._dedupe.get(dedupeMapKey);
+      if (kind === PIPELINE_KIND.RENDER || kind === PIPELINE_KIND.COMPUTE) {
+        const shared = this._dedupe.get(makeDedupeMapKey(kind, canonicalKey));
         if (shared && !shared.done && !shared.started) {
-          if (this._promoteQueuedJob(shared, targetPriority)) {
-            promoted = true;
-          }
+          promoted = this._promoteQueuedJob(shared, targetPriority);
+        }
+      } else {
+        const sharedR = this._dedupe.get(makeDedupeMapKey(PIPELINE_KIND.RENDER, canonicalKey));
+        if (sharedR && !sharedR.done && !sharedR.started && this._promoteQueuedJob(sharedR, targetPriority)) {
+          promoted = true;
+        }
+        const sharedC = this._dedupe.get(makeDedupeMapKey(PIPELINE_KIND.COMPUTE, canonicalKey));
+        if (sharedC && !sharedC.done && !sharedC.started && this._promoteQueuedJob(sharedC, targetPriority)) {
+          promoted = true;
         }
       }
       return promoted;
@@ -730,16 +883,29 @@ class AsyncPipelineCache {
 
     const canonicalKey = canonicalizePipelineKey(idOrKey);
     if (canonicalKey !== null) {
-      const kinds = kind === PIPELINE_KIND.RENDER || kind === PIPELINE_KIND.COMPUTE
-        ? [kind]
-        : [PIPELINE_KIND.RENDER, PIPELINE_KIND.COMPUTE];
       let promoted = false;
-      for (const candidateKind of kinds) {
-        const dedupeMapKey = makeDedupeMapKey(candidateKind, canonicalKey);
-        const shared = this._dedupe.get(dedupeMapKey);
+      if (kind === PIPELINE_KIND.RENDER || kind === PIPELINE_KIND.COMPUTE) {
+        const shared = this._dedupe.get(makeDedupeMapKey(kind, canonicalKey));
         if (shared && !shared.done) {
           shared.drawn = true;
           if (!shared.started && this._promoteQueuedJob(shared, PIPELINE_PRIORITY_LANE.DEMAND)) {
+            this._drawPreemptions += 1;
+            promoted = true;
+          }
+        }
+      } else {
+        const sharedR = this._dedupe.get(makeDedupeMapKey(PIPELINE_KIND.RENDER, canonicalKey));
+        if (sharedR && !sharedR.done) {
+          sharedR.drawn = true;
+          if (!sharedR.started && this._promoteQueuedJob(sharedR, PIPELINE_PRIORITY_LANE.DEMAND)) {
+            this._drawPreemptions += 1;
+            promoted = true;
+          }
+        }
+        const sharedC = this._dedupe.get(makeDedupeMapKey(PIPELINE_KIND.COMPUTE, canonicalKey));
+        if (sharedC && !sharedC.done) {
+          sharedC.drawn = true;
+          if (!sharedC.started && this._promoteQueuedJob(sharedC, PIPELINE_PRIORITY_LANE.DEMAND)) {
             this._drawPreemptions += 1;
             promoted = true;
           }
@@ -767,9 +933,9 @@ class AsyncPipelineCache {
    * immediately preempts queued background prewarm compiles while honoring `maxConcurrentCompiles`.
    * @param {unknown} id
    * @param {GPURenderPipelineDescriptor | GPUComputePipelineDescriptor} descriptor
-   * @param {object} [options]
+   * @param {object | null} [options]
    */
-  compileOnDraw(id, descriptor, options = {}) {
+  compileOnDraw(id, descriptor, options = null) {
     const opts = options && typeof options === 'object' ? options : null;
     const kind = opts && opts.kind === PIPELINE_KIND.COMPUTE
       ? PIPELINE_KIND.COMPUTE
@@ -796,13 +962,13 @@ class AsyncPipelineCache {
     }
     const canonicalKey = canonicalizePipelineKey(idOrKey);
     if (canonicalKey !== null) {
-      const kinds = kind === PIPELINE_KIND.RENDER || kind === PIPELINE_KIND.COMPUTE
-        ? [kind]
-        : [PIPELINE_KIND.RENDER, PIPELINE_KIND.COMPUTE];
-      for (const candidateKind of kinds) {
-        const rec = this._quarantineDedupeIndex.get(makeDedupeMapKey(candidateKind, canonicalKey));
-        if (rec) return true;
+      if (kind === PIPELINE_KIND.RENDER || kind === PIPELINE_KIND.COMPUTE) {
+        return this._quarantineDedupeIndex.has(makeDedupeMapKey(kind, canonicalKey));
       }
+      return (
+        this._quarantineDedupeIndex.has(makeDedupeMapKey(PIPELINE_KIND.RENDER, canonicalKey)) ||
+        this._quarantineDedupeIndex.has(makeDedupeMapKey(PIPELINE_KIND.COMPUTE, canonicalKey))
+      );
     }
     return false;
   }
@@ -870,7 +1036,7 @@ class AsyncPipelineCache {
    * Batch calls dispatch higher-priority tiers first into available concurrency slots while
    * returning results aligned 1:1 with the caller's request order.
    */
-  prewarm(idOrRequests, descriptorOrOptions, options = {}) {
+  prewarm(idOrRequests, descriptorOrOptions, options = null) {
     if (Array.isArray(idOrRequests)) {
       const batchDefaults = descriptorOrOptions && typeof descriptorOrOptions === 'object'
         ? descriptorOrOptions
@@ -915,7 +1081,7 @@ class AsyncPipelineCache {
    *   fallbackDescriptor?: GPURenderPipelineDescriptor | null }} [options]
    * @returns {Promise<{ id: unknown, status: string, pipeline?: GPURenderPipeline, error?: Error }>}
    */
-  compileRenderPipeline(id, descriptor, options = {}) {
+  compileRenderPipeline(id, descriptor, options = null) {
     return this._compile(PIPELINE_KIND.RENDER, id, descriptor, options, null, null, false);
   }
 
@@ -924,17 +1090,21 @@ class AsyncPipelineCache {
    * @param {unknown} id
    * @param {GPUComputePipelineDescriptor} descriptor
    * @param {{ dedupeKey?: string, priority?: number, allowSyncFallback?: boolean,
-   *   fallbackDescriptor?: GPUComputePipelineDescriptor | null }} [options]
+   *   fallbackDescriptor?: GPUComputePipelineDescriptor | null } | null} [options]
    * @returns {Promise<{ id: unknown, status: string, pipeline?: GPUComputePipeline, error?: Error }>}
    */
-  compileComputePipeline(id, descriptor, options = {}) {
+  compileComputePipeline(id, descriptor, options = null) {
     return this._compile(PIPELINE_KIND.COMPUTE, id, descriptor, options, null, null, false);
   }
 
   /** @returns {object | null} the ready pipeline for `id`, else null. */
   get(id) {
     const entry = this._entries.get(id);
-    return entry && entry.state === PIPELINE_STATUS.READY ? entry.pipeline : null;
+    if (entry && entry.state === PIPELINE_STATUS.READY) {
+      this._touchReadyEntry(id);
+      return entry.pipeline;
+    }
+    return null;
   }
 
   hasReady(id) {
@@ -972,6 +1142,18 @@ class AsyncPipelineCache {
     }
     if (!entry) return false;
     this._entries.delete(id);
+    if (this._readyLruIds.delete(id) && this._readyLruMruId === id) {
+      this._readyLruMruId = undefined;
+    }
+    this._failedEntryIds.delete(id);
+    if (entry.state === PIPELINE_STATUS.READY && entry.dedupeMapKey !== null) {
+      const rec = this._dedupe.get(entry.dedupeMapKey);
+      if (rec && rec.done === true && rec.refCount > 0) {
+        rec.refCount -= 1;
+      }
+    }
+    entry.pipeline = null;
+    entry._readyPromise = null;
     const job = entry.job;
     if (job) {
       job.ids.delete(id);
@@ -1004,6 +1186,9 @@ class AsyncPipelineCache {
       if (entry.state === PIPELINE_STATUS.PENDING) pending.push(entry);
     }
     this._entries.clear();
+    this._readyLruIds.clear();
+    this._readyLruMruId = undefined;
+    this._failedEntryIds.clear();
     this._dedupe.clear();
     this._completedDedupeKeys.clear();
     this._completedDedupeMruKey = undefined;
@@ -1094,6 +1279,7 @@ class AsyncPipelineCache {
     this._quarantineHits = 0;
     this._quarantineEvictions = 0;
     this._dedupeEvictions = 0;
+    this._pipelineEvictions = 0;
     this._quarantineHitsByReason = createEmptyReasonCounts();
     this._failuresByReason = createEmptyReasonCounts();
     this._latencyRing.fill(0);
@@ -1161,6 +1347,9 @@ class AsyncPipelineCache {
       quarantinedByReason: { value: quarantinedByReason, enumerable: false, configurable: true },
       dedupeCacheSize: { value: this._completedDedupeKeys.size, enumerable: false, configurable: true },
       dedupeEvictions: { value: this._dedupeEvictions, enumerable: false, configurable: true },
+      cachedPipelineCount: { value: this._readyLruIds.size, enumerable: false, configurable: true },
+      maxCachedPipelines: { value: this._maxCachedPipelines, enumerable: false, configurable: true },
+      pipelineEvictions: { value: this._pipelineEvictions, enumerable: false, configurable: true },
     });
     return stats;
   }
@@ -1196,6 +1385,9 @@ class AsyncPipelineCache {
       queuedDedupedCount: this._queuedDedupedCount,
       dedupeCacheSize: this._completedDedupeKeys.size,
       dedupeEvictions: this._dedupeEvictions,
+      cachedPipelineCount: this._readyLruIds.size,
+      maxCachedPipelines: this._maxCachedPipelines,
+      pipelineEvictions: this._pipelineEvictions,
       completedCount: this._stats.compiled,
       failedCount: this._stats.failed,
       compileErrors: this._compileErrors,
@@ -1256,6 +1448,7 @@ class AsyncPipelineCache {
     const existing = this._entries.get(id);
     if (existing !== undefined) {
       if (existing.state === PIPELINE_STATUS.READY) {
+        this._touchReadyEntry(id);
         if (existing._readyPromise === null) {
           existing._readyPromise = Promise.resolve({
             id,
@@ -1299,7 +1492,7 @@ class AsyncPipelineCache {
     const shouldCoalesceByDescriptor = optCoalesce === true
       || (optCoalesce !== false && this.coalesceByDescriptor);
     if (dedupeKey === null && shouldCoalesceByDescriptor && descriptor && typeof descriptor === 'object') {
-      dedupeKey = canonicalizePipelineKey(descriptor, { ignoreTopLevelLabel: true });
+      dedupeKey = canonicalizePipelineKey(descriptor, IGNORE_TOP_LEVEL_LABEL_OPTS);
     }
     const dedupeMapKey = makeDedupeMapKey(kind, dedupeKey);
 
@@ -1407,10 +1600,12 @@ class AsyncPipelineCache {
       error: null,
       job: null,
       dedupeKey,
+      dedupeMapKey,
       promise: entryPromise,
       resolve: entryResolve,
       _readyPromise: null,
     };
+    this._failedEntryIds.delete(id);
     this._entries.set(id, entry);
 
     if (dedupeMapKey !== null) {
@@ -1669,6 +1864,66 @@ class AsyncPipelineCache {
     };
   }
 
+  _touchReadyEntry(id) {
+    if (this._readyLruMruId === id) return;
+    if (this._readyLruIds.delete(id)) {
+      this._readyLruIds.add(id);
+      this._readyLruMruId = id;
+    }
+  }
+
+  _evictReadyPipelinesIfNeeded(protectedId) {
+    if (this._maxCachedPipelines === Infinity) return;
+    while (this._readyLruIds.size > this._maxCachedPipelines) {
+      let evictId;
+      for (const candidateId of this._readyLruIds) {
+        if (candidateId !== protectedId) {
+          evictId = candidateId;
+          break;
+        }
+      }
+      if (evictId === undefined) break;
+      this._readyLruIds.delete(evictId);
+      if (this._readyLruMruId === evictId) {
+        this._readyLruMruId = undefined;
+      }
+      const evicted = this._entries.get(evictId);
+      if (!evicted || evicted.state !== PIPELINE_STATUS.READY) continue;
+      this._entries.delete(evictId);
+      if (evicted.dedupeMapKey !== null) {
+        const rec = this._dedupe.get(evicted.dedupeMapKey);
+        if (rec && rec.done === true) {
+          if (rec.refCount > 0) rec.refCount -= 1;
+          if (rec.refCount <= 0) {
+            this._dedupe.delete(evicted.dedupeMapKey);
+            if (this._completedDedupeKeys.delete(evicted.dedupeMapKey) && this._completedDedupeMruKey === evicted.dedupeMapKey) {
+              this._completedDedupeMruKey = undefined;
+            }
+          }
+        }
+      }
+      evicted.pipeline = null;
+      evicted._readyPromise = null;
+      evicted.promise = null;
+      evicted.job = null;
+      this._pipelineEvictions += 1;
+    }
+  }
+
+  _trackFailedEntry(id) {
+    this._failedEntryIds.delete(id);
+    this._failedEntryIds.add(id);
+    while (this._failedEntryIds.size > this._maxFailedEntries) {
+      const oldestId = this._failedEntryIds.values().next().value;
+      if (oldestId === undefined) break;
+      this._failedEntryIds.delete(oldestId);
+      const existing = this._entries.get(oldestId);
+      if (existing && existing.state === PIPELINE_STATUS.FAILED) {
+        this._entries.delete(oldestId);
+      }
+    }
+  }
+
   _touchCompletedDedupe(dedupeMapKey) {
     if (this._completedDedupeMruKey === dedupeMapKey) return;
     if (this._completedDedupeKeys.delete(dedupeMapKey)) {
@@ -1685,7 +1940,7 @@ class AsyncPipelineCache {
       }
       return;
     }
-    this._dedupe.set(dedupeMapKey, { kind, done: true, pipeline });
+    this._dedupe.set(dedupeMapKey, { kind, done: true, pipeline, refCount: 0 });
     if (this._completedDedupeMruKey !== dedupeMapKey) {
       this._completedDedupeKeys.delete(dedupeMapKey);
       this._completedDedupeKeys.add(dedupeMapKey);
@@ -1886,7 +2141,19 @@ class AsyncPipelineCache {
       }
       this._completeJob(job, pipeline, error, false);
     } catch (err) {
-      this._log('warn', 'AsyncPipelineCache internal error', { message: toError(err).message });
+      const internalErr = toError(err);
+      this._log('warn', 'AsyncPipelineCache internal error', { message: internalErr.message });
+      if (job.generation === this.generation) {
+        if (job.dedupeMapKey !== null && this._dedupe.get(job.dedupeMapKey) === job) {
+          this._dedupe.delete(job.dedupeMapKey);
+        }
+        for (const id of job.ids) {
+          const entry = this._entries.get(id);
+          if (entry && entry.job === job && entry.state === PIPELINE_STATUS.PENDING) {
+            this._finishFailed(entry, error || internalErr, id !== job.ownerId, false, job.retried, PIPELINE_FAILURE_REASON.OTHER, false);
+          }
+        }
+      }
     } finally {
       if (!slotReleased && job.generation === this.generation && this._inFlight > 0) {
         this._inFlight -= 1;
@@ -2062,6 +2329,19 @@ class AsyncPipelineCache {
     entry.state = PIPELINE_STATUS.READY;
     entry.pipeline = pipeline;
     entry.job = null;
+    this._failedEntryIds.delete(entry.id);
+    if (entry.dedupeMapKey !== null) {
+      const rec = this._dedupe.get(entry.dedupeMapKey);
+      if (rec && rec.done === true) {
+        rec.refCount = (rec.refCount || 0) + 1;
+      }
+    }
+    if (this._readyLruMruId !== entry.id) {
+      this._readyLruIds.delete(entry.id);
+      this._readyLruIds.add(entry.id);
+      this._readyLruMruId = entry.id;
+    }
+    this._evictReadyPipelinesIfNeeded(entry.id);
     const generation = this.generation;
     const kind = entry.kind;
     const dedupeKey = entry.dedupeKey;
@@ -2099,6 +2379,10 @@ class AsyncPipelineCache {
     entry.state = PIPELINE_STATUS.FAILED;
     entry.error = error;
     entry.job = null;
+    if (this._readyLruIds.delete(entry.id) && this._readyLruMruId === entry.id) {
+      this._readyLruMruId = undefined;
+    }
+    this._trackFailedEntry(entry.id);
     const generation = this.generation;
     const kind = entry.kind;
     const dedupeKey = entry.dedupeKey;
@@ -2205,6 +2489,7 @@ const exportedApi = {
   DEFAULT_COMPILE_LATENCY_RING_SIZE,
   DEFAULT_MAX_QUARANTINED_PIPELINES,
   DEFAULT_MAX_COMPLETED_DEDUPE_ENTRIES,
+  DEFAULT_MAX_CACHED_PIPELINES,
   PIPELINE_KIND,
   PIPELINE_PRIORITY_LANE,
   PIPELINE_PRIORITY_TIER,

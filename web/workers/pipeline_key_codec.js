@@ -385,6 +385,10 @@
   const _fastIntHashState = { h1: 0, h2: 0 };
   const _fastHandleHashState = { h1: 0, h2: 0 };
   const _constKeysScratch = [];
+  const _canonicalKeysPool = [];
+  const MAX_CANONICAL_KEYS_POOL_DEPTH = 16;
+  const _canonicalAncestors = new Set();
+  let _canonicalAncestorsBusy = false;
   const _blendColorScratch = { component: null, changed: false };
   const _blendAlphaScratch = { component: null, changed: false };
   const _stencilFrontScratch = { face: null, changed: false };
@@ -511,6 +515,23 @@
     SMALL_INT_STRINGS[i] = String(i);
   }
 
+  // Precomputed 2-char lowercase hex strings for zero-alloc binary/TypedArray canonicalization.
+  const HEX_BYTE_STRINGS = new Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    HEX_BYTE_STRINGS[i] = i < 16 ? `0${i.toString(16)}` : i.toString(16);
+  }
+
+  function acquireCanonicalKeysArray() {
+    return _canonicalKeysPool.length > 0 ? _canonicalKeysPool.pop() : [];
+  }
+
+  function releaseCanonicalKeysArray(arr) {
+    arr.length = 0;
+    if (_canonicalKeysPool.length < MAX_CANONICAL_KEYS_POOL_DEPTH) {
+      _canonicalKeysPool.push(arr);
+    }
+  }
+
   // WeakMaps for stable identity of opaque WebGPU objects (GPUShaderModule, GPUBindGroupLayout, etc.)
   // and user-registered WGPK/numeric shader module IDs without leaking GC references.
   const registeredObjectIds = new WeakMap();
@@ -529,11 +550,13 @@
 
   function setRegisteredObjectId(gpuObject, token) {
     registeredObjectIds.set(gpuObject, token);
+    gpuHandleFastCache.delete(gpuObject);
     shaderModuleRegistryVersion += 1;
   }
 
   function setRegisteredObjectIdDirect(gpuObject, token) {
     registeredObjectIds.set(gpuObject, token);
+    gpuHandleFastCache.delete(gpuObject);
   }
 
   function getShaderModuleRegistryVersion() {
@@ -753,7 +776,62 @@
     return true;
   }
 
+  function computeGpuHandleTokenForObject(val) {
+    const registered = registeredObjectIds.get(val);
+    if (registered !== undefined) {
+      return `reg:${registered}`;
+    }
+    const explicitId = extractExplicitShaderId(val);
+    if (explicitId !== null) {
+      return `gpu:${explicitId}`;
+    }
+    if (isDuckTypedShaderModule(val) || isNativeWebGpuObject(val)) {
+      return `gpu-oid:${getOpaqueObjectId(val)}`;
+    }
+    return null;
+  }
+
+  function getOrComputeGpuHandleEntry(val) {
+    const cached = gpuHandleFastCache.get(val);
+    if (
+      cached !== undefined &&
+      cached.regVer === shaderModuleRegistryVersion &&
+      cached.label === val.label &&
+      cached.wgpkHash === val.wgpkHash &&
+      cached.shaderHash === val.shaderHash &&
+      cached.hashHex === val.hashHex &&
+      cached.hash === val.hash &&
+      cached.shaderId === val.shaderId &&
+      cached.moduleId === val.moduleId
+    ) {
+      return cached;
+    }
+    const token = computeGpuHandleTokenForObject(val);
+    if (token === null) {
+      return null;
+    }
+    _fastHandleHashState.h1 = 0x9e3779b9;
+    _fastHandleHashState.h2 = 0x85ebca6b;
+    mixFastString(_fastHandleHashState, token);
+    const entry = {
+      token,
+      h1: _fastHandleHashState.h1,
+      h2: _fastHandleHashState.h2,
+      regVer: shaderModuleRegistryVersion,
+      label: val.label,
+      wgpkHash: val.wgpkHash,
+      shaderHash: val.shaderHash,
+      hashHex: val.hashHex,
+      hash: val.hash,
+      shaderId: val.shaderId,
+      moduleId: val.moduleId,
+    };
+    gpuHandleFastCache.set(val, entry);
+    return entry;
+  }
+
   // Resolve a `module` or `layout` slot to a canonical token without allocating key arrays.
+  // Reuses `gpuHandleFastCache` on repeated object handles for zero-alloc hot lookups.
   // Returns null if `val` is a structured non-GPU object that needs generic recursive traversal.
   function resolveGpuHandleToken(val) {
     if (val === null) return 'null';
@@ -770,15 +848,11 @@
     if (t !== 'object') {
       return null;
     }
-    const registered = registeredObjectIds.get(val);
-    if (registered !== undefined) {
-      return `reg:${registered}`;
+    const entry = getOrComputeGpuHandleEntry(val);
+    if (entry !== null) {
+      return entry.token;
     }
-    const explicitId = extractExplicitShaderId(val);
-    if (explicitId !== null) {
-      return `gpu:${explicitId}`;
-    }
-    if (isDuckTypedShaderModule(val) || isNativeWebGpuObject(val) || !hasEnumerableDataKeys(val)) {
+    if (!hasEnumerableDataKeys(val)) {
       return `gpu-oid:${getOpaqueObjectId(val)}`;
     }
     return null;
@@ -1690,7 +1764,7 @@
       emitToken(sink, formatCanonicalNumber(bytes.byteLength));
       emitToken(sink, ':');
       for (let i = 0; i < bytes.length; i += 1) {
-        emitToken(sink, bytes[i].toString(16).padStart(2, '0'));
+        emitToken(sink, HEX_BYTE_STRINGS[bytes[i]]);
       }
       return;
     }
@@ -1704,7 +1778,7 @@
       emitToken(sink, formatCanonicalNumber(bytes.byteLength));
       emitToken(sink, ':');
       for (let i = 0; i < bytes.length; i += 1) {
-        emitToken(sink, bytes[i].toString(16).padStart(2, '0'));
+        emitToken(sink, HEX_BYTE_STRINGS[bytes[i]]);
       }
       return;
     }
@@ -1753,34 +1827,36 @@
       return;
     }
 
-    // Plain/structured object: sort keys lexicographically for insertion-order invariance.
+    // Plain/structured object: sort own defined keys lexicographically via pooled scratch array
+    // (zero Object.keys allocation) for insertion-order invariance.
     ancestors.add(val);
-    const keys = Object.keys(val).sort();
-    let count = 0;
-    for (let i = 0; i < keys.length; i += 1) {
-      const v = val[keys[i]];
-      if (v !== undefined && typeof v !== 'function') {
-        count += 1;
+    const keys = acquireCanonicalKeysArray();
+    try {
+      for (const k in val) {
+        if (!Object.prototype.hasOwnProperty.call(val, k)) continue;
+        const v = val[k];
+        if (v !== undefined && typeof v !== 'function') {
+          keys.push(k);
+        }
       }
-    }
-    emitToken(sink, 'o:');
-    emitToken(sink, formatCanonicalNumber(count));
-    emitToken(sink, ':{');
-    let emitted = 0;
-    for (let i = 0; i < keys.length; i += 1) {
-      const k = keys[i];
-      const v = val[k];
-      if (v === undefined || typeof v === 'function') {
-        continue;
+      if (keys.length > 1) {
+        keys.sort();
       }
-      if (emitted > 0) emitToken(sink, ',');
-      emitLenStr(sink, k);
-      emitToken(sink, '=');
-      canonicalizeToSink(v, k, ancestors, sink);
-      emitted += 1;
+      emitToken(sink, 'o:');
+      emitToken(sink, formatCanonicalNumber(keys.length));
+      emitToken(sink, ':{');
+      for (let i = 0; i < keys.length; i += 1) {
+        if (i > 0) emitToken(sink, ',');
+        const k = keys[i];
+        emitLenStr(sink, k);
+        emitToken(sink, '=');
+        canonicalizeToSink(val[k], k, ancestors, sink);
+      }
+      emitToken(sink, '}');
+    } finally {
+      releaseCanonicalKeysArray(keys);
+      ancestors.delete(val);
     }
-    emitToken(sink, '}');
-    ancestors.delete(val);
   }
 
   function emitDescriptorToSink(obj, sink) {
@@ -1796,7 +1872,18 @@
       emitFastBindGroupLayoutDescriptor(obj, sink);
       return;
     }
-    canonicalizeToSink(obj, null, new Set(), sink);
+    if (_canonicalAncestorsBusy) {
+      canonicalizeToSink(obj, null, new Set(), sink);
+      return;
+    }
+    _canonicalAncestorsBusy = true;
+    _canonicalAncestors.clear();
+    try {
+      canonicalizeToSink(obj, null, _canonicalAncestors, sink);
+    } finally {
+      _canonicalAncestors.clear();
+      _canonicalAncestorsBusy = false;
+    }
   }
 
   /**
@@ -1908,42 +1995,18 @@
     }
     const t = typeof val;
     if (t === 'object' || t === 'function') {
-      const cached = gpuHandleFastCache.get(val);
-      if (
-        cached !== undefined &&
-        cached.regVer === shaderModuleRegistryVersion &&
-        cached.label === val.label &&
-        cached.wgpkHash === val.wgpkHash &&
-        cached.shaderHash === val.shaderHash &&
-        cached.hashHex === val.hashHex &&
-        cached.hash === val.hash &&
-        cached.shaderId === val.shaderId &&
-        cached.moduleId === val.moduleId
-      ) {
-        return cached;
+      const entry = getOrComputeGpuHandleEntry(val);
+      if (entry !== null) {
+        return entry;
       }
-      const token = resolveGpuHandleToken(val);
-      if (token === null) {
-        return null;
+      if (t === 'object' && !hasEnumerableDataKeys(val)) {
+        const token = `gpu-oid:${getOpaqueObjectId(val)}`;
+        _fastHandleHashState.h1 = 0x9e3779b9;
+        _fastHandleHashState.h2 = 0x85ebca6b;
+        mixFastString(_fastHandleHashState, token);
+        return { token, h1: _fastHandleHashState.h1, h2: _fastHandleHashState.h2 };
       }
-      _fastHandleHashState.h1 = 0x9e3779b9;
-      _fastHandleHashState.h2 = 0x85ebca6b;
-      mixFastString(_fastHandleHashState, token);
-      const entry = {
-        token,
-        h1: _fastHandleHashState.h1,
-        h2: _fastHandleHashState.h2,
-        regVer: shaderModuleRegistryVersion,
-        label: val.label,
-        wgpkHash: val.wgpkHash,
-        shaderHash: val.shaderHash,
-        hashHex: val.hashHex,
-        hash: val.hash,
-        shaderId: val.shaderId,
-        moduleId: val.moduleId,
-      };
-      gpuHandleFastCache.set(val, entry);
-      return entry;
+      return null;
     }
     const token = resolveGpuHandleToken(val);
     if (token === null) {
@@ -2044,6 +2107,44 @@
     return true;
   }
 
+  function hashAndValidateConstants(obj, tag, state) {
+    if (!isPlainRecordObject(obj)) return false;
+    const keys = _constKeysScratch;
+    keys.length = 0;
+    try {
+      for (const k in obj) {
+        if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+        const v = obj[k];
+        if (v === undefined || typeof v === 'function') continue;
+        if (typeof v === 'number') {
+          if (!Number.isFinite(v)) return false;
+        } else if (typeof v !== 'boolean') {
+          return false;
+        }
+        keys.push(k);
+      }
+      if (keys.length > 1) {
+        keys.sort();
+      }
+      mixFastInt(state, tag);
+      mixFastInt(state, keys.length);
+      for (let i = 0; i < keys.length; i += 1) {
+        const k = keys[i];
+        const v = obj[k];
+        mixFastString(state, k);
+        if (typeof v === 'boolean') {
+          mixFastInt(state, v ? 0x51 : 0x50);
+        } else {
+          mixFastInt(state, 0x52);
+          mixFastNumber(state, v);
+        }
+      }
+      return true;
+    } finally {
+      keys.length = 0;
+    }
+  }
+
   /**
    * Single-pass, zero-allocation, key-order-invariant 53-bit integer hash for standard
    * `GPURenderPipelineDescriptor` objects. Returns `null` for non-standard, fallback, or
@@ -2097,7 +2198,7 @@
       if (!Object.prototype.hasOwnProperty.call(v, vk)) continue;
       const vv = v[vk];
       if (vv === undefined || typeof vv === 'function') continue;
-      if (vk === 'module' || vk === 'entryPoint' || vk === 'buffers') {
+      if (vk === 'module' || vk === 'entryPoint' || vk === 'buffers' || vk === 'constants') {
         continue;
       }
       return null;
@@ -2184,6 +2285,9 @@
         }
       }
     }
+    if (v.constants !== undefined) {
+      if (!hashAndValidateConstants(v.constants, 0x204, state)) return null;
+    }
 
     // Fragment state
     if (desc.fragment !== undefined) {
@@ -2194,7 +2298,7 @@
         if (!Object.prototype.hasOwnProperty.call(f, fk)) continue;
         const fv = f[fk];
         if (fv === undefined || typeof fv === 'function') continue;
-        if (fk === 'module' || fk === 'entryPoint' || fk === 'targets') {
+        if (fk === 'module' || fk === 'entryPoint' || fk === 'targets' || fk === 'constants') {
           continue;
         }
         return null;
@@ -2256,6 +2360,9 @@
             if (!hashAndValidateBlendComponent(t.blend.alpha, 0x317, state)) return null;
           }
         }
+      }
+      if (f.constants !== undefined) {
+        if (!hashAndValidateConstants(f.constants, 0x304, state)) return null;
       }
     }
 
@@ -2443,7 +2550,7 @@
       if (!Object.prototype.hasOwnProperty.call(cs, ck)) continue;
       const cv = cs[ck];
       if (cv === undefined || typeof cv === 'function') continue;
-      if (ck !== 'module' && ck !== 'entryPoint') return null;
+      if (ck !== 'module' && ck !== 'entryPoint' && ck !== 'constants') return null;
     }
 
     const state = _fastIntHashState;
@@ -2467,6 +2574,9 @@
       if (typeof cs.entryPoint !== 'string') return null;
       mixFastInt(state, 0x704);
       mixFastString(state, cs.entryPoint);
+    }
+    if (cs.constants !== undefined) {
+      if (!hashAndValidateConstants(cs.constants, 0x705, state)) return null;
     }
 
     return finalizeFastHash53(state);
@@ -2533,6 +2643,55 @@
     );
   }
 
+  function captureConstantsSnapshot(obj) {
+    if (obj === undefined) return undefined;
+    if (!isPlainRecordObject(obj)) return null;
+    const keys = [];
+    for (const k in obj) {
+      if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+      const v = obj[k];
+      if (v === undefined || typeof v === 'function') continue;
+      if (typeof v === 'number') {
+        if (!Number.isFinite(v)) return null;
+      } else if (typeof v !== 'boolean') {
+        return null;
+      }
+      keys.push(k);
+    }
+    if (keys.length > 1) {
+      keys.sort();
+    }
+    const values = new Array(keys.length);
+    for (let i = 0; i < keys.length; i += 1) {
+      const v = obj[keys[i]];
+      values[i] = v === 0 ? 0 : v;
+    }
+    return { keys, values };
+  }
+
+  function matchesConstantsSnapshot(obj, snap) {
+    if (snap === undefined) return obj === undefined;
+    if (!obj || typeof obj !== 'object') return false;
+    const skeys = snap.keys;
+    const svals = snap.values;
+    let count = 0;
+    for (const k in obj) {
+      if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+      const v = obj[k];
+      if (v === undefined || typeof v === 'function') continue;
+      count += 1;
+    }
+    if (count !== skeys.length) return false;
+    for (let i = 0; i < skeys.length; i += 1) {
+      const k = skeys[i];
+      if (!Object.prototype.hasOwnProperty.call(obj, k)) return false;
+      const actual = obj[k];
+      const normalized = actual === 0 ? 0 : actual;
+      if (normalized !== svals[i]) return false;
+    }
+    return true;
+  }
+
   function captureRenderSnapshot(desc) {
     if (!isPlainRecordObject(desc) || !isPlainRecordObject(desc.vertex)) {
       return null;
@@ -2543,7 +2702,8 @@
       return null;
     }
     const v = desc.vertex;
-    if (v.constants !== undefined) return null;
+    const vConstantsSnap = captureConstantsSnapshot(v.constants);
+    if (vConstantsSnap === null) return null;
     const vsFast =
       v.module !== undefined && v.module !== null ? resolveGpuHandleFast(v.module) : null;
     if (v.module !== undefined && v.module !== null && vsFast === null) {
@@ -2586,7 +2746,9 @@
     let fragmentSnap = undefined;
     if (desc.fragment !== undefined) {
       const f = desc.fragment;
-      if (!isPlainRecordObject(f) || f.constants !== undefined) return null;
+      if (!isPlainRecordObject(f)) return null;
+      const fConstantsSnap = captureConstantsSnapshot(f.constants);
+      if (fConstantsSnap === null) return null;
       const fsFast =
         f.module !== undefined && f.module !== null ? resolveGpuHandleFast(f.module) : null;
       if (f.module !== undefined && f.module !== null && fsFast === null) {
@@ -2625,6 +2787,7 @@
         moduleToken: fsFast ? fsFast.token : null,
         entryPoint: f.entryPoint,
         targets: targetsSnap,
+        constants: fConstantsSnap,
       };
     }
 
@@ -2683,6 +2846,7 @@
         moduleToken: vsFast ? vsFast.token : null,
         entryPoint: v.entryPoint,
         buffers: vBuffers,
+        constants: vConstantsSnap,
       },
       fragment: fragmentSnap,
       primitive: primitiveSnap,
@@ -2708,8 +2872,9 @@
 
     // Vertex
     const v = desc.vertex;
-    if (!v || typeof v !== 'object' || v.constants !== undefined) return false;
+    if (!v || typeof v !== 'object') return false;
     const sv = snap.vertex;
+    if (!matchesConstantsSnapshot(v.constants, sv.constants)) return false;
     if (v.entryPoint !== sv.entryPoint) return false;
     if (sv.moduleToken === null) {
       if (v.module !== sv.moduleRef) return false;
@@ -2760,7 +2925,8 @@
       if (desc.fragment !== undefined) return false;
     } else {
       const f = desc.fragment;
-      if (!f || typeof f !== 'object' || f.constants !== undefined) return false;
+      if (!f || typeof f !== 'object') return false;
+      if (!matchesConstantsSnapshot(f.constants, sf.constants)) return false;
       if (f.entryPoint !== sf.entryPoint) return false;
       if (sf.moduleToken === null) {
         if (f.module !== sf.moduleRef) return false;
@@ -2870,7 +3036,8 @@
       return null;
     }
     const cs = desc.compute;
-    if (cs.constants !== undefined) return null;
+    const constantsSnap = captureConstantsSnapshot(cs.constants);
+    if (constantsSnap === null) return null;
     const csFast =
       cs.module !== undefined && cs.module !== null ? resolveGpuHandleFast(cs.module) : null;
     if (cs.module !== undefined && cs.module !== null && csFast === null) {
@@ -2883,6 +3050,7 @@
       moduleRef: cs.module,
       moduleToken: csFast ? csFast.token : null,
       entryPoint: cs.entryPoint,
+      constants: constantsSnap,
     };
   }
 
@@ -2895,7 +3063,8 @@
       return false;
     }
     const cs = desc.compute;
-    if (!cs || typeof cs !== 'object' || cs.constants !== undefined) return false;
+    if (!cs || typeof cs !== 'object') return false;
+    if (!matchesConstantsSnapshot(cs.constants, snap.constants)) return false;
     if (cs.entryPoint !== snap.entryPoint) return false;
     if (snap.moduleToken === null) {
       if (cs.module !== snap.moduleRef) return false;
