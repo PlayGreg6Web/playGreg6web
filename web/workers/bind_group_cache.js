@@ -143,6 +143,7 @@
       this._size = 0;
       this._resourceIndex = new WeakMap();
       this._bindGroupMeta = new WeakMap();
+      this._deviceEpoch = 1;
 
       // Preallocated flat typed scratch slots for 1..8 entry zero-allocation steady-state lookups.
       this._scratchBindings = new Int32Array(MAX_FAST_BIND_GROUP_ENTRIES);
@@ -393,7 +394,12 @@
     }
 
     _isNodeFresh(node) {
-      if (!node || !node.bindGroup || node.bindGroup.destroyed === true) {
+      if (
+        !node ||
+        !node.bindGroup ||
+        node.bindGroup.destroyed === true ||
+        node.deviceEpoch !== this._deviceEpoch
+      ) {
         return false;
       }
       const owner = node.owner;
@@ -533,6 +539,7 @@
     }
 
     _lookupNode(
+      device,
       hash,
       ownerKind,
       owner,
@@ -558,6 +565,7 @@
       while (node !== undefined && node !== null) {
         const next = node.bucketNext;
         if (
+          node.device === device &&
           this._nodeKeyMatches(
             node,
             ownerKind,
@@ -576,6 +584,7 @@
           // verified liveness and read live generations for every entry resource, so
           // zero redundant WeakMap lookups are performed on cache hit).
           let genMatch =
+            node.deviceEpoch === this._deviceEpoch &&
             node.ownerIntGen === ownerIntGen &&
             node.ownerExtGen === ownerExtGen &&
             node.bindGroup !== null &&
@@ -611,6 +620,7 @@
     }
 
     _storeNode(
+      device,
       hash,
       ownerKind,
       owner,
@@ -684,6 +694,8 @@
       }
 
       const node = {
+        device,
+        deviceEpoch: this._deviceEpoch,
         hash,
         ownerKind,
         owner,
@@ -880,7 +892,7 @@
           (typeof res.createView === 'function' || res.texture !== undefined)
         ) {
           const srcTex = res.texture !== undefined ? res.texture : res;
-          if (!srcTex || srcTex.destroyed === true) {
+          if (!srcTex || srcTex.destroyed === true || res.destroyed === true) {
             if (srcTex && srcTex.destroyed === true) {
               if (this._onTextureDestroyed !== null) {
                 this._onTextureDestroyed(srcTex);
@@ -888,6 +900,8 @@
               if (this._resourceIndex.has(srcTex)) {
                 this._stats.staleRejects += 1;
               }
+            } else if (res.destroyed === true && this._resourceIndex.has(res)) {
+              this._stats.staleRejects += 1;
             }
             if (useScratch) this._clearScratchRefs(i);
             this._stats.errors += 1;
@@ -1033,6 +1047,7 @@
       }
 
       const cachedBg = this._lookupNode(
+        device,
         h,
         ownerKind,
         owner,
@@ -1148,6 +1163,7 @@
         });
         this._stats.creates += 1;
         this._storeNode(
+          device,
           h,
           ownerKind,
           owner,
@@ -1217,6 +1233,10 @@
       const label = opts !== null && typeof opts.label === 'string' ? opts.label : null;
       const effectiveDevice = opts !== null && opts.device !== undefined ? opts.device : device;
       const cloneEntries = opts !== null && opts.cloneEntriesOnMiss === true;
+      const extraTracked =
+        opts !== null && Array.isArray(opts.extraTrackedResources)
+          ? opts.extraTrackedResources
+          : null;
 
       return this._getOrCreateStructuredCore(
         effectiveDevice,
@@ -1226,7 +1246,7 @@
         entries,
         label,
         cloneEntries,
-        null
+        extraTracked
       );
     }
 
@@ -1276,6 +1296,10 @@
       const label = opts !== null && typeof opts.label === 'string' ? opts.label : null;
       const effectiveDevice = opts !== null && opts.device !== undefined ? opts.device : device;
       const cloneEntries = opts !== null && opts.cloneEntriesOnMiss === true;
+      const extraTracked =
+        opts !== null && Array.isArray(opts.extraTrackedResources)
+          ? opts.extraTrackedResources
+          : null;
 
       return this._getOrCreateStructuredCore(
         effectiveDevice,
@@ -1285,7 +1309,7 @@
         entries,
         label,
         cloneEntries,
-        null
+        extraTracked
       );
     }
 
@@ -1353,7 +1377,10 @@
       this._tail = null;
       this._size = 0;
       this._resourceIndex = new WeakMap();
-      this._bindGroupMeta = new WeakMap();
+      this._pipelineLayoutCache = new WeakMap();
+      let nextEpoch = (this._deviceEpoch + 1) | 0;
+      if (nextEpoch === 0) nextEpoch = 1;
+      this._deviceEpoch = nextEpoch;
       this.lastLookupHit = false;
     }
 

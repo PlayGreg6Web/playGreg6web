@@ -117,13 +117,22 @@
     };
   }
 
+  function isTextureViewLive(view) {
+    return Boolean(
+      view &&
+        typeof view === 'object' &&
+        view.destroyed !== true &&
+        !(view.texture && view.texture.destroyed === true)
+    );
+  }
+
   function lookupTextureViewRecord(record, packedKey, fallbackKey) {
     if (!record) return null;
     if (record.overflow != null) {
       const lookupKey = packedKey >= 0 ? packedKey : fallbackKey;
       const cached = record.overflow.get(lookupKey);
       if (!cached) return null;
-      if (cached.destroyed !== true) return cached;
+      if (isTextureViewLive(cached)) return cached;
       record.overflow.delete(lookupKey);
       return null;
     }
@@ -134,7 +143,7 @@
     for (let i = 0; i < len; i += 1) {
       if (keys[i] === packedKey) {
         const view = views[i];
-        if (view && view.destroyed !== true) {
+        if (isTextureViewLive(view)) {
           return view;
         }
         // Swap-remove destroyed view cleanly in O(1).
@@ -159,7 +168,7 @@
     view,
     maxViewsPerTexture = MAX_VIEWS_PER_TEXTURE_DEFAULT
   ) {
-    if (!record || !view || typeof view !== 'object') return;
+    if (!record || !isTextureViewLive(view)) return;
     if (packedKey >= 0 && record.overflow == null) {
       let keys = record.flatKeys || null;
       let views = record.flatViews || null;
@@ -189,7 +198,7 @@
       const overflow = new Map();
       for (let i = 0; i < len; i += 1) {
         const v = views[i];
-        if (v && v.destroyed !== true) {
+        if (isTextureViewLive(v)) {
           overflow.set(keys[i], v);
         }
         views[i] = null;
@@ -206,7 +215,7 @@
       if (record.flatLen > 0 && record.flatKeys && record.flatViews) {
         for (let i = 0; i < record.flatLen; i += 1) {
           const v = record.flatViews[i];
-          if (v && v.destroyed !== true) {
+          if (isTextureViewLive(v)) {
             overflow.set(record.flatKeys[i], v);
           }
           record.flatViews[i] = null;
@@ -348,6 +357,10 @@
       bufferSize: undefined,
       hasDynamicOffset: undefined,
       dynamicOffsetIndex: undefined,
+      textureObj: undefined,
+      bufferObj: undefined,
+      boundResource: undefined,
+      entryUsedDummy: undefined,
     };
   }
 
@@ -555,8 +568,9 @@
     constructor(maxEntries = DEFAULT_V2_BG_DEDUP_LIMIT) {
       this.maxEntries =
         Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEFAULT_V2_BG_DEDUP_LIMIT;
-      this._entries = new Map(); // dedupKey -> { bindGroup, device, deviceGen, layout, resources, resourceIds }
+      this._entries = new Map(); // dedupKey -> { bindGroup, device, deviceGen, layout, resources, extraResources, resourceIds }
       this._byResourceId = new Map(); // resourceId -> Set<dedupKey>
+      this._byGpuObject = new WeakMap(); // GPUObject -> Set<dedupKey> (O(k) object-level invalidation)
       this._keyByBindGroup = new WeakMap(); // GPUBindGroup -> dedupKey (O(1) budget eviction)
       this.hits = 0;
       this.misses = 0;
@@ -582,7 +596,7 @@
           const sz = typeof r.size === 'number' ? r.size : 0;
           key += `|${e.binding}:b${bId}:${off}:${sz}`;
         } else {
-          if (r.destroyed === true) return null;
+          if (r.destroyed === true || (r.texture && r.texture.destroyed === true)) return null;
           const oId = gpuObjectIdFn(r);
           if (!oId) return null;
           key += `|${e.binding}:o${oId}`;
@@ -602,15 +616,25 @@
         !rec.bindGroup ||
         rec.bindGroup.destroyed === true
       ) {
-        this._deleteEntry(key, rec);
+        this._deleteEntry(key, rec, -1, null);
         return null;
       }
       const resList = rec.resources;
       for (let i = 0; i < resList.length; i += 1) {
         const obj = resList[i];
-        if (!obj || obj.destroyed === true) {
-          this._deleteEntry(key, rec);
+        if (!obj || obj.destroyed === true || (obj.texture && obj.texture.destroyed === true)) {
+          this._deleteEntry(key, rec, -1, null);
           return null;
+        }
+      }
+      const extraList = rec.extraResources;
+      if (extraList !== null) {
+        for (let i = 0; i < extraList.length; i += 1) {
+          const obj = extraList[i];
+          if (!obj || obj.destroyed === true || (obj.texture && obj.texture.destroyed === true)) {
+            this._deleteEntry(key, rec, -1, null);
+            return null;
+          }
         }
       }
       // LRU refresh on hit.
@@ -620,25 +644,45 @@
       return rec.bindGroup;
     }
 
-    set(key, bindGroup, device, deviceGen, layout, entries, resourceIds) {
+    set(key, bindGroup, device, deviceGen, layout, entries, resourceIds, extraResources = null) {
       if (!key || !bindGroup || typeof bindGroup !== 'object') return;
       const prev = this._entries.get(key);
       if (prev) {
-        this._deleteEntry(key, prev);
+        this._deleteEntry(key, prev, -1, null);
       }
       const resources = new Array(entries.length);
       for (let i = 0; i < entries.length; i += 1) {
         const r = entries[i].resource;
         resources[i] = r && r.buffer ? r.buffer : r;
       }
-      const trackedIds =
-        Array.isArray(resourceIds) && resourceIds.length > 0 ? resourceIds.slice() : null;
+      let trackedIds = null;
+      if (Array.isArray(resourceIds) && resourceIds.length > 0) {
+        trackedIds = [];
+        for (let i = 0; i < resourceIds.length; i += 1) {
+          const rid = resourceIds[i];
+          if (trackedIds.indexOf(rid) === -1) {
+            trackedIds.push(rid);
+          }
+        }
+      }
+      let trackedExtras = null;
+      if (Array.isArray(extraResources) && extraResources.length > 0) {
+        trackedExtras = [];
+        for (let i = 0; i < extraResources.length; i += 1) {
+          const obj = extraResources[i];
+          if (obj && typeof obj === 'object' && trackedExtras.indexOf(obj) === -1) {
+            trackedExtras.push(obj);
+          }
+        }
+        if (trackedExtras.length === 0) trackedExtras = null;
+      }
       const rec = {
         bindGroup,
         device,
         deviceGen,
         layout,
         resources,
+        extraResources: trackedExtras,
         resourceIds: trackedIds,
       };
       this._entries.set(key, rec);
@@ -654,12 +698,16 @@
           set.add(key);
         }
       }
+      this._linkGpuObjects(key, resources);
+      if (trackedExtras) {
+        this._linkGpuObjects(key, trackedExtras);
+      }
       this.misses += 1;
       while (this._entries.size > this.maxEntries) {
         const oldestKey = this._entries.keys().next().value;
         if (oldestKey === undefined) break;
         const oldestRec = this._entries.get(oldestKey);
-        this._deleteEntry(oldestKey, oldestRec);
+        this._deleteEntry(oldestKey, oldestRec, -1, null);
         this.evictions += 1;
       }
     }
@@ -673,8 +721,23 @@
       for (const key of keys) {
         const rec = this._entries.get(key);
         if (rec) {
-          this._entries.delete(key);
-          this._unlinkResourceIds(key, rec, resourceId);
+          this._deleteEntry(key, rec, resourceId, null);
+          removed += 1;
+        }
+      }
+      return removed;
+    }
+
+    invalidateObject(gpuObj) {
+      if (!gpuObj || (typeof gpuObj !== 'object' && typeof gpuObj !== 'function')) return 0;
+      const keys = this._byGpuObject.get(gpuObj);
+      if (!keys || keys.size === 0) return 0;
+      this._byGpuObject.delete(gpuObj);
+      let removed = 0;
+      for (const key of keys) {
+        const rec = this._entries.get(key);
+        if (rec) {
+          this._deleteEntry(key, rec, -1, gpuObj);
           removed += 1;
         }
       }
@@ -688,23 +751,74 @@
       this._keyByBindGroup.delete(bindGroup);
       const rec = this._entries.get(key);
       if (!rec || rec.bindGroup !== bindGroup) return false;
-      this._deleteEntry(key, rec);
+      this._deleteEntry(key, rec, -1, null);
       return true;
     }
 
     clear() {
       this._entries.clear();
       this._byResourceId.clear();
+      this._byGpuObject = new WeakMap();
       this._keyByBindGroup = new WeakMap();
     }
 
-    _deleteEntry(key, rec) {
+    _linkGpuObjects(key, list) {
+      for (let i = 0; i < list.length; i += 1) {
+        const obj = list[i];
+        if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) continue;
+        let set = this._byGpuObject.get(obj);
+        if (!set) {
+          set = new Set();
+          this._byGpuObject.set(obj, set);
+        }
+        set.add(key);
+        if (obj.texture && typeof obj.texture === 'object' && obj.texture !== obj) {
+          let tSet = this._byGpuObject.get(obj.texture);
+          if (!tSet) {
+            tSet = new Set();
+            this._byGpuObject.set(obj.texture, tSet);
+          }
+          tSet.add(key);
+        }
+      }
+    }
+
+    _unlinkGpuObjects(key, list, skipObj) {
+      if (!list) return;
+      for (let i = 0; i < list.length; i += 1) {
+        const obj = list[i];
+        if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) continue;
+        if (obj !== skipObj) {
+          const set = this._byGpuObject.get(obj);
+          if (set) {
+            set.delete(key);
+            if (set.size === 0) {
+              this._byGpuObject.delete(obj);
+            }
+          }
+        }
+        const parentTex = obj.texture;
+        if (parentTex && typeof parentTex === 'object' && parentTex !== obj && parentTex !== skipObj) {
+          const tSet = this._byGpuObject.get(parentTex);
+          if (tSet) {
+            tSet.delete(key);
+            if (tSet.size === 0) {
+              this._byGpuObject.delete(parentTex);
+            }
+          }
+        }
+      }
+    }
+
+    _deleteEntry(key, rec, skipResourceId = -1, skipGpuObj = null) {
       this._entries.delete(key);
       if (rec) {
         if (rec.bindGroup && typeof rec.bindGroup === 'object') {
           this._keyByBindGroup.delete(rec.bindGroup);
         }
-        this._unlinkResourceIds(key, rec, -1);
+        this._unlinkResourceIds(key, rec, skipResourceId);
+        this._unlinkGpuObjects(key, rec.resources, skipGpuObj);
+        this._unlinkGpuObjects(key, rec.extraResources, skipGpuObj);
       }
     }
 

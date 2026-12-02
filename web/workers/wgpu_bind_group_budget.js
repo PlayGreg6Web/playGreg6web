@@ -18,6 +18,7 @@
   const DEFAULT_MIN_IDLE_FRAMES = 2;
   const DEFAULT_TOP_LAYOUTS_LIMIT = 8;
   const MAX_TRACKED_LAYOUT_STATS = 4096;
+  const DEFAULT_MAX_EVICTED_IDS = 65536;
 
   function isLowRamProfileName(name) {
     if (typeof name !== 'string' || name.length === 0) {
@@ -99,7 +100,18 @@
       this._framesMonotonic = true;
 
       // Evicted bind-group IDs that can still be transparently recreated from _replayLog:
-      // id -> layoutId.
+      // id -> layoutId (strictly bounded to prevent unbounded growth under churn).
+      const explicitMaxEvicted =
+        typeof opts.maxEvictedIds === 'number' &&
+        Number.isFinite(opts.maxEvictedIds) &&
+        opts.maxEvictedIds >= 1
+          ? Math.floor(opts.maxEvictedIds)
+          : 0;
+      this._hasExplicitMaxEvictedIds = explicitMaxEvicted > 0;
+      this._maxEvictedIds =
+        explicitMaxEvicted > 0
+          ? explicitMaxEvicted
+          : Math.max(DEFAULT_MAX_EVICTED_IDS, this._budget * 4);
       this._evictedIds = new Map();
 
       // Per-layout census: layoutId -> { layoutId, live, peakLive, evicted, recreated }.
@@ -166,6 +178,9 @@
         return this._budget;
       }
       this._budget = Math.floor(maxLiveBindGroups);
+      if (!this._hasExplicitMaxEvictedIds) {
+        this._maxEvictedIds = Math.max(DEFAULT_MAX_EVICTED_IDS, this._budget * 4);
+      }
       return this._budget;
     }
 
@@ -451,7 +466,13 @@
         if (this._tailId === id) {
           this._tailId = undefined;
         }
+        this._evictedIds.delete(id);
         this._evictedIds.set(id, entry.layoutId);
+        while (this._evictedIds.size > this._maxEvictedIds) {
+          const oldestEvicted = this._evictedIds.keys().next().value;
+          if (oldestEvicted === undefined) break;
+          this._evictedIds.delete(oldestEvicted);
+        }
 
         const stat = this._layoutStats.get(entry.layoutId);
         if (stat) {
@@ -639,7 +660,8 @@
     if (!budget || budget.evictedPendingCount === 0 || !budget.wasEvicted(bindGroupId)) {
       return false;
     }
-    if (processor.bindGroups.has(bindGroupId)) {
+    const existingBg = processor.bindGroups.get(bindGroupId);
+    if (existingBg && existingBg.destroyed !== true) {
       budget.recordRecreated(bindGroupId, budget.getEvictedLayoutId(bindGroupId), processor.frameCount);
       return true;
     }
@@ -706,9 +728,17 @@
           rs._lastRemappedBgKey = null;
           if (rs._remappedBgByBindGroupId) rs._remappedBgByBindGroupId.clear();
           if (rs._remappedBgByPipelineKey) rs._remappedBgByPipelineKey.clear();
+          if (rs._remappedBgByResourceId) rs._remappedBgByResourceId.clear();
+          if (rs._remappedBgDepsByKey) rs._remappedBgDepsByKey.clear();
+          if (rs._remapFastIndex && typeof rs._remapFastIndex.clear === 'function') {
+            rs._remapFastIndex.clear();
+          }
           return beforeCount * REMAPPED_BIND_GROUP_ESTIMATED_BYTES;
         }
         let evicted = 0;
+        const fastIdx = rs._remapFastIndex || null;
+        const depsByKey = rs._remappedBgDepsByKey || null;
+        const byResId = rs._remappedBgByResourceId || null;
         while (rs.remappedBindGroups.size > maxEntries) {
           const oldest = rs.remappedBindGroups.keys().next().value;
           if (oldest === undefined) break;
@@ -719,6 +749,23 @@
           }
           if (typeof rs._removeRemappedBgFromPipelineIndex === 'function') {
             rs._removeRemappedBgFromPipelineIndex(oldest);
+          }
+          if (depsByKey) {
+            const deps = depsByKey.get(oldest);
+            depsByKey.delete(oldest);
+            if (byResId && deps && Array.isArray(deps.resourceIds)) {
+              const rids = deps.resourceIds;
+              for (let ri = 0; ri < rids.length; ri += 1) {
+                const rSet = byResId.get(rids[ri]);
+                if (rSet) {
+                  rSet.delete(oldest);
+                  if (rSet.size === 0) byResId.delete(rids[ri]);
+                }
+              }
+            }
+          }
+          if (fastIdx && typeof fastIdx.deleteByCacheKey === 'function') {
+            fastIdx.deleteByCacheKey(oldest);
           }
           evicted += 1;
         }

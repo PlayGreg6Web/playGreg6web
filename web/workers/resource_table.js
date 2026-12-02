@@ -1596,6 +1596,8 @@
           }
           this._advanceResourceGeneration('textureView', childViewId, false);
           this._invalidateBindGroupsForBucketHandle('textureView', childViewId);
+          this._resourceVersions.texture.delete(childViewId);
+          this._invalidateSlotsForResource('texture', childViewId, 0);
         }
       }
 
@@ -2182,6 +2184,10 @@
       this._textureViewParents.clear();
       this._textureChildViews.clear();
       this._textureMeta.clear();
+      if (this._primitiveLayoutIds) {
+        this._primitiveLayoutIds.clear();
+      }
+      this._probeEpoch = (this._probeEpoch + 1) >>> 0;
       if (options && options.resetStats) {
         this.resetStats();
       }

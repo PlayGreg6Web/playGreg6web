@@ -1068,7 +1068,7 @@
   }
 
   function isBindGroupEntryValidOnTable(table, entry) {
-    if (!entry) {
+    if (!entry || !entry.bindGroup || entry.bindGroup.destroyed === true) {
       return false;
     }
     const stamps = entry.stamps;
@@ -1086,6 +1086,9 @@
           return false;
         }
         if (res.buffer && res.buffer.destroyed === true) {
+          return false;
+        }
+        if (res.texture && res.texture.destroyed === true) {
           return false;
         }
         if (table._objectOrigin !== null) {
@@ -1632,7 +1635,15 @@
         }
 
         if (bucket === 'buffer') {
-          const buf = table.buffers.get(handle);
+          let buf = table.buffers.get(handle);
+          if (
+            buf === undefined &&
+            table._deferredBuffers &&
+            table._deferredBuffers.size > 0 &&
+            typeof table.materializeBuffer === 'function'
+          ) {
+            buf = table.materializeBuffer(handle);
+          }
           if (!buf || buf.destroyed === true) {
             invalidateBindGroupsForResourceOnTable(table, 'buffer', handle);
             table._missingLookups += 1;
@@ -1661,7 +1672,12 @@
           const parentTexId =
             bucket === 'texture' ? handle : table._textureViewParents.get(handle);
           const parentTex = parentTexId !== undefined ? table.textures.get(parentTexId) : undefined;
-          if (!view || view.destroyed === true || (parentTex && parentTex.destroyed === true)) {
+          if (
+            !view ||
+            view.destroyed === true ||
+            (view.texture && view.texture.destroyed === true) ||
+            (parentTexId !== undefined && (!parentTex || parentTex.destroyed === true))
+          ) {
             if (parentTexId !== undefined) {
               invalidateBindGroupsForResourceOnTable(table, 'texture', parentTexId);
             } else {
@@ -1709,7 +1725,12 @@
       const isBufferBinding = Boolean(resource.buffer && typeof resource.buffer === 'object');
       const targetObj = isBufferBinding ? resource.buffer : resource;
       const origin = table._objectOrigin !== null ? table._objectOrigin.get(targetObj) : undefined;
-      if (targetObj.destroyed === true || resource.destroyed === true) {
+      if (
+        targetObj.destroyed === true ||
+        resource.destroyed === true ||
+        (targetObj.texture && targetObj.texture.destroyed === true) ||
+        (resource.texture && resource.texture.destroyed === true)
+      ) {
         if (origin !== undefined) {
           invalidateBindGroupsForResourceOnTable(table, origin.kind, origin.handle);
         } else {
@@ -1791,7 +1812,10 @@
 
   function isSlotEntryLiveForFastProbeOnTable(table, slotEntry) {
     if (slotEntry.resource !== null) {
-      if (slotEntry.resource.destroyed === true) {
+      if (
+        slotEntry.resource.destroyed === true ||
+        (slotEntry.resource.texture && slotEntry.resource.texture.destroyed === true)
+      ) {
         return false;
       }
       if (table._objectOrigin !== null) {
@@ -1831,16 +1855,36 @@
       const buf = table.buffers.get(slotEntry.handle);
       return Boolean(buf && buf.destroyed !== true);
     }
-    if (bucket === 'texture' || bucket === 'textureView') {
+    if (bucket === 'texture') {
       const tex = table.textures.get(slotEntry.handle);
       const view = table.textureViews.get(slotEntry.handle);
-      if ((tex && tex.destroyed === true) || (view && view.destroyed === true)) {
+      if (!tex || tex.destroyed === true || (view && view.destroyed === true)) {
         return false;
       }
       if (slotEntry.cachedView && slotEntry.cachedView.destroyed === true) {
         return false;
       }
       return Boolean(view || tex);
+    }
+    if (bucket === 'textureView') {
+      const view = table.textureViews.get(slotEntry.handle);
+      if (!view || view.destroyed === true || (view.texture && view.texture.destroyed === true)) {
+        return false;
+      }
+      const parentTexId = table._textureViewParents.get(slotEntry.handle);
+      if (parentTexId !== undefined) {
+        if (!table._liveResourceGenerations.texture.has(parentTexId)) {
+          return false;
+        }
+        const parentTex = table.textures.get(parentTexId);
+        if (!parentTex || parentTex.destroyed === true) {
+          return false;
+        }
+      }
+      if (slotEntry.cachedView && slotEntry.cachedView.destroyed === true) {
+        return false;
+      }
+      return true;
     }
     if (bucket === 'sampler') {
       const sampler = table.samplers.get(slotEntry.handle);
@@ -1970,7 +2014,7 @@
           } else if (bucket === 'texture') {
             const view = table.textureViews.get(handle);
             const tex = table.textures.get(handle);
-            if (!view || view.destroyed === true || (tex && tex.destroyed === true)) {
+            if (!tex || tex.destroyed === true || !view || view.destroyed === true) {
               return -1;
             }
             const viewGen = table._liveResourceGenerations.textureView.get(handle);
@@ -2022,7 +2066,12 @@
           }
           const isBufferBinding = Boolean(resource.buffer && typeof resource.buffer === 'object');
           const targetObj = isBufferBinding ? resource.buffer : resource;
-          if (targetObj.destroyed === true || resource.destroyed === true) {
+          if (
+            targetObj.destroyed === true ||
+            resource.destroyed === true ||
+            (targetObj.texture && targetObj.texture.destroyed === true) ||
+            (resource.texture && resource.texture.destroyed === true)
+          ) {
             return -1;
           }
           const origin = table._objectOrigin !== null ? table._objectOrigin.get(targetObj) : undefined;
@@ -2549,8 +2598,15 @@
     if (Array.isArray(table._fastSlots)) {
       table._fastSlots.length = 0;
     }
+    if (Array.isArray(table._boundFastSlotIndices)) {
+      table._boundFastSlotIndices.length = 0;
+    }
     if (table._overflowSlots) {
       table._overflowSlots.clear();
+    }
+    if (table._deferredBuffers && typeof table._deferredBuffers.clear === 'function') {
+      table._deferredBuffers.clear();
+      table._deferredBufferBytes = 0;
     }
     table._activeSlots = 0;
     table._tableVersion += 1;
