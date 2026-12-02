@@ -6081,8 +6081,7 @@ struct NativeExecutor::Impl {
         const std::string text = path + ": " + err;
         stats.last_reflection_error = text;
         if (stats.reflection_load_error.empty()) stats.reflection_load_error = text;
-        std::fprintf(stderr, "[native_exec] reflection sidecar rejected: %s
-", text.c_str());
+        std::fprintf(stderr, "[native_exec] reflection sidecar rejected: %s\n", text.c_str());
     }
 
     bool load_reflection_text(const std::string& text, std::string* error) {
