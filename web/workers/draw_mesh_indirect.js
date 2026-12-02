@@ -43,6 +43,7 @@
   const I32_MIN = -0x80000000;
   const I32_MAX = 0x7fffffff;
   const DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION = 65535;
+  const DEFAULT_MAX_INDIRECT_BATCH_COUNT = 4096;
 
   // BindGroupCache owner kind constants (matching web/workers/bind_group_cache.js).
   const BG_OWNER_LAYOUT = 1;
@@ -719,18 +720,24 @@
     return null;
   }
 
-  function unwrapRouterResult(raw, stageName) {
+  function unwrapRouterResultInto(raw, stageName, out) {
     if (raw === null || raw === undefined) {
       return null;
     }
     if (typeof raw === 'string' && raw.length > 0) {
-      return {
-        wgsl: raw,
-        source: 'builtin',
-        entryPoint: extractEntryPoint(raw, stageName),
+      const target = out || {
+        wgsl: null,
+        source: null,
+        entryPoint: null,
         resolvedHash: null,
         profile: null,
       };
+      target.wgsl = raw;
+      target.source = 'builtin';
+      target.entryPoint = extractEntryPoint(raw, stageName);
+      target.resolvedHash = null;
+      target.profile = null;
+      return target;
     }
     if (typeof raw === 'object') {
       const wgsl =
@@ -754,15 +761,25 @@
         typeof raw.profile === 'string' && raw.profile.length > 0
           ? normalizeProfileName(raw.profile)
           : null;
-      return {
-        wgsl,
-        source,
-        entryPoint,
-        resolvedHash: raw.resolvedHash !== undefined ? raw.resolvedHash : null,
-        profile,
+      const target = out || {
+        wgsl: null,
+        source: null,
+        entryPoint: null,
+        resolvedHash: null,
+        profile: null,
       };
+      target.wgsl = wgsl;
+      target.source = source;
+      target.entryPoint = entryPoint;
+      target.resolvedHash = raw.resolvedHash !== undefined ? raw.resolvedHash : null;
+      target.profile = profile;
+      return target;
     }
     return null;
+  }
+
+  function unwrapRouterResult(raw, stageName) {
+    return unwrapRouterResultInto(raw, stageName, null);
   }
 
   function inferEffectiveProfileFromWgsl(vsResult, fsResult) {
@@ -1095,13 +1112,8 @@
     return false;
   }
 
-  /**
-   * Initialize preallocated zero-allocation scratch structs for compute dispatch,
-   * GPU-clamped indirect arguments, mesh-shader compute-then-draw, and multi-pass
-   * instanced draws directly on `target` (`DrawExecutor` instance).
-   */
-  function initMeshIndirectScratch(target) {
-    target._reusableComputeResult = {
+  function createComputeResultObject() {
+    return {
       executed: false,
       skipped: false,
       reason: null,
@@ -1114,7 +1126,38 @@
       bindGroupsElided: 0,
       bindGroupCacheHits: 0,
       bindGroupCacheMisses: 0,
+      clamped: false,
+      clampedBuffer: null,
+      clampedOffset: 0,
     };
+  }
+
+  function resetComputeResultInPlace(result, indirect, indirectOffset, x, y, z) {
+    result.executed = false;
+    result.skipped = false;
+    result.reason = null;
+    result.indirect = indirect;
+    result.indirectOffset = indirectOffset;
+    result.workgroupCountX = x;
+    result.workgroupCountY = y;
+    result.workgroupCountZ = z;
+    result.pipelineElided = false;
+    result.bindGroupsElided = 0;
+    result.bindGroupCacheHits = 0;
+    result.bindGroupCacheMisses = 0;
+    result.clamped = false;
+    result.clampedBuffer = null;
+    result.clampedOffset = 0;
+    return result;
+  }
+
+  /**
+   * Initialize preallocated zero-allocation scratch structs for compute dispatch,
+   * GPU-clamped indirect arguments, mesh-shader compute-then-draw, and multi-pass
+   * instanced draws directly on `target` (`DrawExecutor` instance).
+   */
+  function initMeshIndirectScratch(target) {
+    target._reusableComputeResult = createComputeResultObject();
     target._scratchClampOptions = {
       srcBuffer: null,
       srcOffset: 0,
@@ -1222,6 +1265,17 @@
     if (!target || typeof target !== 'object') {
       return;
     }
+    if (target._reusableComputeResult) {
+      target._reusableComputeResult.clamped = false;
+      target._reusableComputeResult.clampedBuffer = null;
+      target._reusableComputeResult.clampedOffset = 0;
+    }
+    if (target._reusableIndirectResult && 'clampedBuffer' in target._reusableIndirectResult) {
+      target._reusableIndirectResult.clamped = false;
+      target._reusableIndirectResult.clampedBuffer = null;
+      target._reusableIndirectResult.clampedOffset = 0;
+      target._reusableIndirectResult.zeroedFirstInstance = false;
+    }
     if (target._scratchClampOptions) {
       target._scratchClampOptions.srcBuffer = null;
       target._scratchClampOptions.dstBuffer = null;
@@ -1255,6 +1309,11 @@
         target._meshSavedVbSizes[i] = null;
         target._meshSavedVbStrides[i] = null;
       }
+    }
+    if (target._meshSavedVbOptsScratch) {
+      target._meshSavedVbOptsScratch.offset = 0;
+      target._meshSavedVbOptsScratch.size = null;
+      target._meshSavedVbOptsScratch.stride = null;
     }
   }
 
@@ -1360,36 +1419,14 @@
     const indirectBuffer = args && args.indirectBuffer !== undefined ? args.indirectBuffer : null;
     const indirectOffset = args && args.indirectOffset !== undefined ? args.indirectOffset : 0;
     const reuse = exec._reuseDrawResult || (args !== null && args.reuseResult === true);
-    const result = reuse
-      ? exec._reusableComputeResult
-      : {
-          executed: false,
-          skipped: false,
-          reason: null,
-          indirect: false,
-          indirectOffset: 0,
-          workgroupCountX: 0,
-          workgroupCountY: 0,
-          workgroupCountZ: 0,
-          pipelineElided: false,
-          bindGroupsElided: 0,
-          bindGroupCacheHits: 0,
-          bindGroupCacheMisses: 0,
-        };
-
-    result.executed = false;
-    result.skipped = false;
-    result.reason = null;
-    result.indirect = indirect;
-    result.indirectOffset =
-      indirect && Number.isInteger(indirectOffset) && indirectOffset >= 0 ? indirectOffset : 0;
-    result.workgroupCountX = indirect ? 0 : x;
-    result.workgroupCountY = indirect ? 0 : y;
-    result.workgroupCountZ = indirect ? 0 : z;
-    result.pipelineElided = false;
-    result.bindGroupsElided = 0;
-    result.bindGroupCacheHits = 0;
-    result.bindGroupCacheMisses = 0;
+    const result = resetComputeResultInPlace(
+      reuse ? exec._reusableComputeResult : createComputeResultObject(),
+      indirect,
+      indirect && Number.isInteger(indirectOffset) && indirectOffset >= 0 ? indirectOffset : 0,
+      indirect ? 0 : x,
+      indirect ? 0 : y,
+      indirect ? 0 : z
+    );
 
     if (exec._destroyed) {
       exec._stats.skippedComputeDispatches += 1;
@@ -1505,7 +1542,11 @@
             continue;
           }
           const dynOffsets = spec.dynamicOffsets !== undefined ? spec.dynamicOffsets : null;
-          const bound = exec._bindBindGroupOnPass(pass, groupIndex, bg, dynOffsets);
+          const dynStart =
+            spec.dynamicOffsetsDataStart !== undefined ? spec.dynamicOffsetsDataStart : 0;
+          const dynLen =
+            spec.dynamicOffsetsDataLength !== undefined ? spec.dynamicOffsetsDataLength : -1;
+          const bound = exec._bindBindGroupOnPass(pass, groupIndex, bg, dynOffsets, dynStart, dynLen);
           if (!bound) {
             bindGroupsElided += 1;
           }
@@ -1547,7 +1588,8 @@
           }
         }
         if (exec._stagedBgOverflow !== null && exec._stagedBgOverflow.size > 0) {
-          for (const [groupIndex, entry] of exec._stagedBgOverflow.entries()) {
+          for (const groupIndex of exec._stagedBgOverflow.keys()) {
+            const entry = exec._stagedBgOverflow.get(groupIndex);
             if (!entry || !exec._isBindGroupLive(entry.bindGroup)) {
               if (exec._boundBgOverflow !== null) {
                 exec._boundBgOverflow.delete(groupIndex);
@@ -1682,10 +1724,14 @@
         : undefined;
     opts.clampBatch = !options || options.clampBatch !== false;
 
-    const res = clampExec.encodeClamp(passOrEncoder, kind, opts, target);
-    opts.srcBuffer = null;
-    opts.dstBuffer = null;
-    opts.countBuffer = null;
+    let res;
+    try {
+      res = clampExec.encodeClamp(passOrEncoder, kind, opts, target);
+    } finally {
+      opts.srcBuffer = null;
+      opts.dstBuffer = null;
+      opts.countBuffer = null;
+    }
     if (res.ok && res.encoded) {
       // If the clamp compute shader encoded directly onto a compute pass currently tracked
       // by exec, its setPipeline/setBindGroup(0) invalidated our tracked pass state.
@@ -1700,9 +1746,9 @@
     return res;
   }
 
-  function executeClampedDrawIndirect(exec, encoder, renderPass, drawArgs = {}) {
+  function executeClampedDrawIndirectCore(exec, encoder, renderPass, drawArgs, forceIndexed) {
     const args = drawArgs && typeof drawArgs === 'object' ? drawArgs : null;
-    const indexed = Boolean(args && args.indexed);
+    const indexed = forceIndexed !== null ? forceIndexed : Boolean(args && args.indexed);
     const srcBuf = args && args.indirectBuffer !== undefined ? args.indirectBuffer : null;
     const srcOff = args && args.indirectOffset !== undefined ? args.indirectOffset : 0;
     const clampTarget = args && args.clampComputePass ? args.clampComputePass : encoder;
@@ -1716,7 +1762,17 @@
       args,
       exec._scratchClampResult
     );
-    if (!clampRes.ok) {
+    const clampOk = clampRes.ok;
+    const clampEncoded = clampRes.encoded;
+    const clampDstBuf = clampRes.dstBuffer;
+    const clampDstOff = clampRes.dstOffset;
+    const clampStride = clampRes.stride > 0 ? clampRes.stride : indexed ? 20 : 16;
+    const clampCount = clampRes.commandCount > 0 ? clampRes.commandCount : 1;
+    const clampZeroedFirstInstance = clampRes.zeroedFirstInstance;
+    const clampReason = clampRes.reason;
+    exec._scratchClampResult.dstBuffer = null;
+
+    if (!clampOk) {
       const result = exec._acquireDrawResult(
         indexed,
         true,
@@ -1727,16 +1783,16 @@
       );
       exec._recordSkip('invalid-indirect-buffer', true);
       result.skipped = true;
-      result.reason = clampRes.reason || 'indirect-clamp-failed';
+      result.reason = clampReason || 'indirect-clamp-failed';
       return result;
     }
-    if (!clampRes.encoded) {
+    if (!clampEncoded) {
       const result = exec._acquireDrawResult(
         indexed,
         true,
         0,
         0,
-        clampRes.dstOffset,
+        clampDstOff,
         args !== null ? args.reuseResult : false
       );
       exec._recordSkip('zero-draw-count', false);
@@ -1745,84 +1801,47 @@
       return result;
     }
 
-    const drawRes = executeDrawIndirectCore(
-      exec,
-      renderPass,
-      args,
-      indexed,
-      clampRes.dstBuffer,
-      clampRes.dstOffset
-    );
-    if (drawRes.executed) {
-      exec._stats.clampedIndirectDraws += 1;
+    let drawRes = null;
+    let drawsIssued = 0;
+    if (clampCount === 1) {
+      drawRes = executeDrawIndirectCore(exec, renderPass, args, indexed, clampDstBuf, clampDstOff);
+      if (drawRes.executed) {
+        drawsIssued = 1;
+      }
+    } else {
+      let lastFailReason = null;
+      for (let i = 0, off = clampDstOff; i < clampCount; i += 1, off += clampStride) {
+        drawRes = executeDrawIndirectCore(exec, renderPass, args, indexed, clampDstBuf, off);
+        if (drawRes.executed) {
+          drawsIssued += 1;
+        } else if (lastFailReason === null) {
+          lastFailReason = drawRes.reason;
+        }
+      }
+      if (drawRes !== null) {
+        drawRes.executed = drawsIssued > 0;
+        drawRes.skipped = drawsIssued === 0;
+        drawRes.reason = drawsIssued > 0 ? null : lastFailReason;
+        drawRes.indirectOffset = clampDstOff;
+        drawRes.drawsIssued = drawsIssued;
+      }
+    }
+    if (drawsIssued > 0) {
+      exec._stats.clampedIndirectDraws += drawsIssued;
     }
     drawRes.clamped = true;
-    drawRes.clampedBuffer = clampRes.dstBuffer;
-    drawRes.clampedOffset = clampRes.dstOffset;
-    drawRes.zeroedFirstInstance = clampRes.zeroedFirstInstance;
+    drawRes.clampedBuffer = clampDstBuf;
+    drawRes.clampedOffset = clampDstOff;
+    drawRes.zeroedFirstInstance = clampZeroedFirstInstance;
     return drawRes;
   }
 
+  function executeClampedDrawIndirect(exec, encoder, renderPass, drawArgs = {}) {
+    return executeClampedDrawIndirectCore(exec, encoder, renderPass, drawArgs, null);
+  }
+
   function executeClampedDrawIndexedIndirect(exec, encoder, renderPass, drawArgs = {}) {
-    const args = drawArgs && typeof drawArgs === 'object' ? drawArgs : null;
-    const srcBuf = args && args.indirectBuffer !== undefined ? args.indirectBuffer : null;
-    const srcOff = args && args.indirectOffset !== undefined ? args.indirectOffset : 0;
-    const clampTarget = args && args.clampComputePass ? args.clampComputePass : encoder;
-
-    const clampRes = clampIndirectArgs(
-      exec,
-      clampTarget,
-      'drawIndexed',
-      srcBuf,
-      srcOff,
-      args,
-      exec._scratchClampResult
-    );
-    if (!clampRes.ok) {
-      const result = exec._acquireDrawResult(
-        true,
-        true,
-        0,
-        0,
-        Number.isInteger(srcOff) && srcOff >= 0 ? srcOff : 0,
-        args !== null ? args.reuseResult : false
-      );
-      exec._recordSkip('invalid-indirect-buffer', true);
-      result.skipped = true;
-      result.reason = clampRes.reason || 'indirect-clamp-failed';
-      return result;
-    }
-    if (!clampRes.encoded) {
-      const result = exec._acquireDrawResult(
-        true,
-        true,
-        0,
-        0,
-        clampRes.dstOffset,
-        args !== null ? args.reuseResult : false
-      );
-      exec._recordSkip('zero-draw-count', false);
-      result.skipped = true;
-      result.reason = 'zero-draw-count';
-      return result;
-    }
-
-    const drawRes = executeDrawIndirectCore(
-      exec,
-      renderPass,
-      args,
-      true,
-      clampRes.dstBuffer,
-      clampRes.dstOffset
-    );
-    if (drawRes.executed) {
-      exec._stats.clampedIndirectDraws += 1;
-    }
-    drawRes.clamped = true;
-    drawRes.clampedBuffer = clampRes.dstBuffer;
-    drawRes.clampedOffset = clampRes.dstOffset;
-    drawRes.zeroedFirstInstance = clampRes.zeroedFirstInstance;
-    return drawRes;
+    return executeClampedDrawIndirectCore(exec, encoder, renderPass, drawArgs, true);
   }
 
   function executeClampedDispatchIndirect(exec, encoder, computePass, computeArgs = {}) {
@@ -1840,58 +1859,41 @@
       args,
       exec._scratchClampResult
     );
-    if (!clampRes.ok) {
+    const clampOk = clampRes.ok;
+    const clampEncoded = clampRes.encoded;
+    const clampDstBuf = clampRes.dstBuffer;
+    const clampDstOff = clampRes.dstOffset;
+    const clampReason = clampRes.reason;
+    exec._scratchClampResult.dstBuffer = null;
+
+    if (!clampOk) {
       exec._stats.skippedComputeDispatches += 1;
       const reuse = exec._reuseDrawResult || (args !== null && args.reuseResult === true);
-      const r = reuse
-        ? exec._reusableComputeResult
-        : {
-            executed: false,
-            skipped: true,
-            reason: null,
-            indirect: true,
-            indirectOffset: 0,
-            workgroupCountX: 0,
-            workgroupCountY: 0,
-            workgroupCountZ: 0,
-            pipelineElided: false,
-            bindGroupsElided: 0,
-            bindGroupCacheHits: 0,
-            bindGroupCacheMisses: 0,
-          };
-      r.executed = false;
+      const r = resetComputeResultInPlace(
+        reuse ? exec._reusableComputeResult : createComputeResultObject(),
+        true,
+        0,
+        0,
+        0,
+        0
+      );
       r.skipped = true;
-      r.reason = clampRes.reason || 'indirect-clamp-failed';
-      r.indirect = true;
-      r.indirectOffset = 0;
-      r.clamped = false;
+      r.reason = clampReason || 'indirect-clamp-failed';
       return r;
     }
-    if (!clampRes.encoded) {
+    if (!clampEncoded) {
       exec._stats.skippedComputeDispatches += 1;
       const reuse = exec._reuseDrawResult || (args !== null && args.reuseResult === true);
-      const r = reuse
-        ? exec._reusableComputeResult
-        : {
-            executed: false,
-            skipped: true,
-            reason: null,
-            indirect: true,
-            indirectOffset: 0,
-            workgroupCountX: 0,
-            workgroupCountY: 0,
-            workgroupCountZ: 0,
-            pipelineElided: false,
-            bindGroupsElided: 0,
-            bindGroupCacheHits: 0,
-            bindGroupCacheMisses: 0,
-          };
-      r.executed = false;
+      const r = resetComputeResultInPlace(
+        reuse ? exec._reusableComputeResult : createComputeResultObject(),
+        true,
+        clampDstOff,
+        0,
+        0,
+        0
+      );
       r.skipped = true;
       r.reason = 'zero-workgroup-count';
-      r.indirect = true;
-      r.indirectOffset = clampRes.dstOffset;
-      r.clamped = false;
       return r;
     }
 
@@ -1909,23 +1911,28 @@
     cArgs.workgroupCountY = 0;
     cArgs.workgroupCountZ = 0;
     cArgs.indirect = true;
-    cArgs.indirectBuffer = clampRes.dstBuffer;
-    cArgs.indirectOffset = clampRes.dstOffset;
+    cArgs.indirectBuffer = clampDstBuf;
+    cArgs.indirectOffset = clampDstOff;
     cArgs.reuseResult = Boolean(exec._reuseDrawResult || (args !== null && args.reuseResult === true));
 
-    const execRes = executeCompute(exec, targetPass, cArgs);
-    cArgs.pipeline = null;
-    cArgs.bindGroups = null;
-    cArgs.indirectBuffer = null;
-    if (ownedPass && targetPass && typeof targetPass.end === 'function') {
-      targetPass.end();
+    let execRes;
+    try {
+      execRes = executeCompute(exec, targetPass, cArgs);
+    } finally {
+      cArgs.pipeline = null;
+      cArgs.bindGroups = null;
+      cArgs.indirectBuffer = null;
+      if (ownedPass && targetPass && typeof targetPass.end === 'function') {
+        targetPass.end();
+        exec._clearBoundPassState();
+      }
     }
     if (execRes.executed) {
       exec._stats.clampedIndirectDispatches += 1;
     }
     execRes.clamped = true;
-    execRes.clampedBuffer = clampRes.dstBuffer;
-    execRes.clampedOffset = clampRes.dstOffset;
+    execRes.clampedBuffer = clampDstBuf;
+    execRes.clampedOffset = clampDstOff;
     return execRes;
   }
 
@@ -2108,23 +2115,38 @@
         clampOpts.clampBatch = true;
 
         const clampExec = spec.clampExecutor || getIndirectClampExecutor(exec);
-        const cRes = clampExec.encodeClamp(
-          clampTarget,
-          'dispatch',
-          clampOpts,
-          exec._scratchClampResult
-        );
-        clampOpts.srcBuffer = null;
-        clampOpts.dstBuffer = null;
-        clampOpts.countBuffer = null;
-        if (!cRes.ok) {
+        let cRes;
+        let cOk = false;
+        let cEncoded = false;
+        let cDstBuf = null;
+        let cDstOff = 0;
+        let cReason = null;
+        try {
+          cRes = clampExec.encodeClamp(
+            clampTarget,
+            'dispatch',
+            clampOpts,
+            exec._scratchClampResult
+          );
+          cOk = cRes.ok;
+          cEncoded = cRes.encoded;
+          cDstBuf = cRes.dstBuffer;
+          cDstOff = cRes.dstOffset;
+          cReason = cRes.reason;
+        } finally {
+          clampOpts.srcBuffer = null;
+          clampOpts.dstBuffer = null;
+          clampOpts.countBuffer = null;
+          exec._scratchClampResult.dstBuffer = null;
+        }
+        if (!cOk) {
           exec._stats.skippedComputeDispatches += 1;
           exec._recordSkip('invalid-indirect-buffer', true);
           result.skipped = true;
-          result.reason = cRes.reason || 'dispatch-clamp-failed';
+          result.reason = cReason || 'dispatch-clamp-failed';
           return result;
         }
-        if (!cRes.encoded) {
+        if (!cEncoded) {
           exec._stats.meshZeroCountElided += 1;
           result.ok = true;
           result.elided = true;
@@ -2137,8 +2159,8 @@
         }
         exec._stats.indirectClampPasses += 1;
         exec._stats.clampedIndirectDispatches += 1;
-        dispatchBuf = cRes.dstBuffer;
-        dispatchOff = cRes.dstOffset;
+        dispatchBuf = cDstBuf;
+        dispatchOff = cDstOff;
         result.dispatchClamped = true;
       }
     }
@@ -2151,6 +2173,9 @@
         ? commandEncoder.beginComputePass(spec.computePassDescriptor)
         : null);
     if (!computePass || typeof computePass.setPipeline !== 'function') {
+      if (ownedComputePass && computePass && typeof computePass.end === 'function') {
+        computePass.end();
+      }
       exec._stats.skippedComputeDispatches += 1;
       exec._recordSkip('invalid-compute-pass', false);
       result.skipped = true;
@@ -2169,13 +2194,17 @@
     cArgs.indirectOffset = indirectDispatch ? dispatchOff : 0;
     cArgs.reuseResult = true;
 
-    const compRes = executeCompute(exec, computePass, cArgs);
-    cArgs.pipeline = null;
-    cArgs.bindGroups = null;
-    cArgs.indirectBuffer = null;
-    if (ownedComputePass && typeof computePass.end === 'function') {
-      computePass.end();
-      exec._clearBoundPassState();
+    let compRes;
+    try {
+      compRes = executeCompute(exec, computePass, cArgs);
+    } finally {
+      cArgs.pipeline = null;
+      cArgs.bindGroups = null;
+      cArgs.indirectBuffer = null;
+      if (ownedComputePass && typeof computePass.end === 'function') {
+        computePass.end();
+        exec._clearBoundPassState();
+      }
     }
     if (!compRes.executed) {
       exec._recordSkip(compRes.reason || 'mesh-compute-failed', false);
@@ -2223,22 +2252,42 @@
         clampOpts.clampBatch = spec.clampBatch !== false;
 
         const clampExec = spec.clampExecutor || getIndirectClampExecutor(exec);
-        const dClamp = clampExec.encodeClamp(
-          clampTarget,
-          indexed ? 'drawIndexed' : 'draw',
-          clampOpts,
-          exec._scratchClampResult
-        );
-        clampOpts.srcBuffer = null;
-        clampOpts.dstBuffer = null;
-        clampOpts.countBuffer = null;
-        if (!dClamp.ok) {
+        let dOk = false;
+        let dEncoded = false;
+        let dDstBuf = null;
+        let dDstOff = 0;
+        let dStride = drawStride;
+        let dCount = effectiveDrawCount;
+        let dZeroFirst = false;
+        let dReason = null;
+        try {
+          const dClamp = clampExec.encodeClamp(
+            clampTarget,
+            indexed ? 'drawIndexed' : 'draw',
+            clampOpts,
+            exec._scratchClampResult
+          );
+          dOk = dClamp.ok;
+          dEncoded = dClamp.encoded;
+          dDstBuf = dClamp.dstBuffer;
+          dDstOff = dClamp.dstOffset;
+          dStride = dClamp.stride;
+          dCount = dClamp.commandCount;
+          dZeroFirst = dClamp.zeroedFirstInstance;
+          dReason = dClamp.reason;
+        } finally {
+          clampOpts.srcBuffer = null;
+          clampOpts.dstBuffer = null;
+          clampOpts.countBuffer = null;
+          exec._scratchClampResult.dstBuffer = null;
+        }
+        if (!dOk) {
           exec._recordSkip('invalid-indirect-buffer', true);
           result.skipped = true;
-          result.reason = dClamp.reason || 'draw-clamp-failed';
+          result.reason = dReason || 'draw-clamp-failed';
           return result;
         }
-        if (!dClamp.encoded) {
+        if (!dEncoded) {
           exec._stats.meshZeroCountElided += 1;
           result.ok = true;
           result.elided = true;
@@ -2250,24 +2299,41 @@
           exec._clearBoundPassState();
         }
         exec._stats.indirectClampPasses += 1;
-        if (dClamp.zeroedFirstInstance) {
-          exec._stats.indirectFirstInstanceClamped += dClamp.commandCount;
+        if (dZeroFirst) {
+          exec._stats.indirectFirstInstanceClamped += dCount;
         }
-        drawBuf = dClamp.dstBuffer;
-        drawOff = dClamp.dstOffset;
-        drawStride = dClamp.stride;
-        effectiveDrawCount = dClamp.commandCount;
+        drawBuf = dDstBuf;
+        drawOff = dDstOff;
+        drawStride = dStride;
+        effectiveDrawCount = dCount;
         result.drawClamped = true;
-        result.zeroedFirstInstance = dClamp.zeroedFirstInstance;
+        result.zeroedFirstInstance = dZeroFirst;
       }
-    } else if (
-      effectiveDrawCount > 1 &&
-      (!Number.isSafeInteger(drawStride) || drawStride < recordBytes || drawStride % 4 !== 0)
-    ) {
-      exec._recordSkip('invalid-indirect-buffer', true);
-      result.skipped = true;
-      result.reason = 'INVALID_STRIDE';
-      return result;
+    } else {
+      if (
+        effectiveDrawCount > 1 &&
+        (!Number.isSafeInteger(drawStride) || drawStride < recordBytes || drawStride % 4 !== 0)
+      ) {
+        exec._recordSkip('invalid-indirect-buffer', true);
+        result.skipped = true;
+        result.reason = 'INVALID_STRIDE';
+        return result;
+      }
+      const maxBatch =
+        typeof spec.maxIndirectBatchCount === 'number' &&
+        Number.isInteger(spec.maxIndirectBatchCount) &&
+        spec.maxIndirectBatchCount >= 1
+          ? spec.maxIndirectBatchCount
+          : DEFAULT_MAX_INDIRECT_BATCH_COUNT;
+      if (effectiveDrawCount > maxBatch) {
+        if (spec.clampBatch === false) {
+          exec._recordSkip('invalid-indirect-buffer', true);
+          result.skipped = true;
+          result.reason = 'BATCH_LIMIT_EXCEEDED';
+          return result;
+        }
+        effectiveDrawCount = maxBatch;
+      }
     }
 
     // Stage 4: Render pass over generated mesh vertex/index buffers + indirect draw args.
@@ -2278,6 +2344,9 @@
         ? commandEncoder.beginRenderPass(spec.renderPassDescriptor)
         : null);
     if (!renderPass || typeof renderPass.setPipeline !== 'function') {
+      if (ownedRenderPass && renderPass && typeof renderPass.end === 'function') {
+        renderPass.end();
+      }
       exec._recordSkip('invalid-render-pass', false);
       result.skipped = true;
       result.reason = 'invalid-render-pass';
@@ -2305,6 +2374,8 @@
 
     let drawsIssued = 0;
     let lastFailReason = null;
+    let renderBgFailed = false;
+    const dArgs = exec._scratchMeshDrawArgs;
 
     try {
       if (hasPipelineOverride) {
@@ -2370,7 +2441,9 @@
           }
 
           let handle = null;
-          if (Array.isArray(bg.entries) && !bg.bindGroup && bg.kind !== 'GPUBindGroup') {
+          const builtFromEntries =
+            Array.isArray(bg.entries) && !bg.bindGroup && bg.kind !== 'GPUBindGroup';
+          if (builtFromEntries) {
             const bgLabel = typeof bg.label === 'string' ? bg.label : null;
             if (bg.layout) {
               handle =
@@ -2397,6 +2470,12 @@
                 bgLabel
               );
             }
+            if (!handle) {
+              renderBgFailed = true;
+              lastFailReason = 'render-bindgroup-failed';
+              exec._recordSkip('render-bindgroup-failed', false);
+              break;
+            }
           } else {
             handle = bg.bindGroup !== undefined ? bg.bindGroup : bg;
           }
@@ -2412,7 +2491,7 @@
         }
       }
 
-      if (Array.isArray(spec.vertexBuffers)) {
+      if (!renderBgFailed && Array.isArray(spec.vertexBuffers)) {
         for (let i = 0; i < spec.vertexBuffers.length; i += 1) {
           const vb = spec.vertexBuffers[i];
           if (!vb) continue;
@@ -2480,7 +2559,7 @@
         }
       }
 
-      if (hasIbOverride) {
+      if (!renderBgFailed && hasIbOverride) {
         savedHasIb = exec._hasStagedIb;
         if (savedHasIb) {
           savedIbBuf = exec._stagedIbBuffer;
@@ -2499,24 +2578,25 @@
         );
       }
 
-      const dArgs = exec._scratchMeshDrawArgs;
-      dArgs.pipeline = renderPipeline;
-      dArgs.indirect = true;
-      dArgs.reuseResult = true;
+      if (!renderBgFailed) {
+        dArgs.pipeline = renderPipeline;
+        dArgs.indirect = true;
+        dArgs.reuseResult = true;
 
-      for (let i = 0, off = drawOff; i < effectiveDrawCount; i += 1, off += drawStride) {
-        dArgs.indirectBuffer = drawBuf;
-        dArgs.indirectOffset = off;
-        const dr = executeDrawIndirectCore(exec, renderPass, dArgs, indexed, drawBuf, off);
-        if (dr.executed) {
-          drawsIssued += 1;
-        } else if (lastFailReason === null) {
-          lastFailReason = dr.reason;
+        for (let i = 0, off = drawOff; i < effectiveDrawCount; i += 1, off += drawStride) {
+          dArgs.indirectBuffer = drawBuf;
+          dArgs.indirectOffset = off;
+          const dr = executeDrawIndirectCore(exec, renderPass, dArgs, indexed, drawBuf, off);
+          if (dr.executed) {
+            drawsIssued += 1;
+          } else if (lastFailReason === null) {
+            lastFailReason = dr.reason;
+          }
         }
       }
+    } finally {
       dArgs.pipeline = null;
       dArgs.indirectBuffer = null;
-    } finally {
       if (hasPipelineOverride) {
         exec.setPipeline(savedPipeline);
       }
@@ -2594,18 +2674,17 @@
           }
         }
       }
-      if (hasIbOverride) {
+      if (!renderBgFailed && hasIbOverride) {
         if (savedHasIb) {
           exec.setIndexBuffer(savedIbBuf, savedIbFmt, savedIbOff, savedIbSize);
         } else {
           exec.setIndexBuffer(null);
         }
       }
-    }
-
-    if (ownedRenderPass && typeof renderPass.end === 'function') {
-      renderPass.end();
-      exec._clearBoundPassState();
+      if (ownedRenderPass && typeof renderPass.end === 'function') {
+        renderPass.end();
+        exec._clearBoundPassState();
+      }
     }
 
     if (drawsIssued > 0) {
@@ -2707,7 +2786,13 @@
           if (!bg) continue;
           const groupIdx = Number.isInteger(bg.groupIndex) ? bg.groupIndex : b;
           const handle = bg.bindGroup !== undefined ? bg.bindGroup : bg;
-          exec.setBindGroup(groupIdx, handle, bg.dynamicOffsets || null);
+          exec.setBindGroup(
+            groupIdx,
+            handle,
+            bg.dynamicOffsets || null,
+            bg.dynamicOffsetsDataStart,
+            bg.dynamicOffsetsDataLength
+          );
         }
       }
       if (Array.isArray(entry.vertexBuffers)) {
@@ -2716,7 +2801,15 @@
           if (!vb) continue;
           const slot = Number.isInteger(vb.slot) ? vb.slot : v;
           const buf = vb.buffer !== undefined ? vb.buffer : vb;
-          exec.setVertexBuffer(slot, buf, vb.offset || 0, vb.size !== undefined ? vb.size : null);
+          if (vb.stride !== undefined || vb.arrayStride !== undefined) {
+            const vbOpts = exec._meshSavedVbOptsScratch;
+            vbOpts.offset = vb.offset || 0;
+            vbOpts.size = vb.size !== undefined ? vb.size : null;
+            vbOpts.stride = vb.stride !== undefined ? vb.stride : vb.arrayStride;
+            exec.setVertexBuffer(slot, buf, vbOpts);
+          } else {
+            exec.setVertexBuffer(slot, buf, vb.offset || 0, vb.size !== undefined ? vb.size : null);
+          }
         }
       }
       if (entry.indexBuffer) {
@@ -2826,22 +2919,29 @@
           entry,
           exec._scratchClampResult
         );
-        if (!clampRes.ok) {
+        const clampOk = clampRes.ok;
+        const clampEncoded = clampRes.encoded;
+        const clampDstBuf = clampRes.dstBuffer;
+        const clampDstOff = clampRes.dstOffset;
+        const clampZeroFirst = clampRes.zeroedFirstInstance;
+        const clampReason = clampRes.reason;
+        exec._scratchClampResult.dstBuffer = null;
+        if (!clampOk) {
           exec._recordSkip('invalid-indirect-buffer', true);
           result.skipped += 1;
-          if (result.reason === null) result.reason = clampRes.reason || 'indirect-clamp-failed';
+          if (result.reason === null) result.reason = clampReason || 'indirect-clamp-failed';
           continue;
         }
-        if (!clampRes.encoded) {
+        if (!clampEncoded) {
           result.elided += 1;
           result.skipped += 1;
           continue;
         }
-        drawBuf = clampRes.dstBuffer;
-        drawOff = clampRes.dstOffset;
+        drawBuf = clampDstBuf;
+        drawOff = clampDstOff;
         didClamp = true;
         result.clamped += 1;
-        if (clampRes.zeroedFirstInstance) {
+        if (clampZeroFirst) {
           result.firstInstanceClamped += 1;
         }
       }
@@ -2852,9 +2952,13 @@
       dArgs.indirectBuffer = drawBuf;
       dArgs.indirectOffset = drawOff;
       dArgs.reuseResult = true;
-      const dr = executeDrawIndirectCore(exec, targetPass, dArgs, indexed, drawBuf, drawOff);
-      dArgs.pipeline = null;
-      dArgs.indirectBuffer = null;
+      let dr;
+      try {
+        dr = executeDrawIndirectCore(exec, targetPass, dArgs, indexed, drawBuf, drawOff);
+      } finally {
+        dArgs.pipeline = null;
+        dArgs.indirectBuffer = null;
+      }
       if (dr.executed) {
         result.executed += 1;
         if (didClamp) {
@@ -2870,7 +2974,7 @@
       exec._stats.multiPassInstancedDraws += 1;
       exec._stats.multiPassInstancedSubDraws += result.executed;
     }
-    result.ok = result.executed > 0 || (result.skipped === 0 && result.elided > 0);
+    result.ok = result.executed > 0 || (result.elided > 0 && result.skipped === result.elided);
     return result;
   }
 
@@ -2885,6 +2989,12 @@
       safeOffset,
       args !== null ? args.reuseResult : false
     );
+    if (result.clampedBuffer !== undefined || result.clamped !== undefined) {
+      result.clamped = false;
+      result.clampedBuffer = null;
+      result.clampedOffset = 0;
+      result.zeroedFirstInstance = false;
+    }
 
     if (exec._destroyed) {
       exec._recordSkip('executor-destroyed', false);
@@ -3153,6 +3263,7 @@
     expandRectListVertices24B,
     selectFallbackShaderProfile,
     resolveIndirectDrawModule,
+    unwrapRouterResultInto,
     unwrapRouterResult,
     inferEffectiveProfileFromWgsl,
     isValidGpuBuffer,

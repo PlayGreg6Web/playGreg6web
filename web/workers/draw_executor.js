@@ -118,6 +118,7 @@
   const DEFAULT_MAX_BIND_GROUP_CACHE_ENTRIES = 2048;
   const DEFAULT_MAX_WGSL_HASH_CACHE_ENTRIES = 256;
   const MAX_VIEWS_PER_TEXTURE = 64;
+  const MAX_OVERFLOW_BIND_GROUP_LAYOUTS = 64;
 
   const ROUTER_PROFILE_OPTS = Object.freeze({
     [FALLBACK_PROFILE.DEFAULT]: Object.freeze({ profile: FALLBACK_PROFILE.DEFAULT }),
@@ -291,6 +292,10 @@
         return FALLBACK_PROFILE.DEFAULT;
       };
   const unwrapRouterResult = meshIndirectMod ? meshIndirectMod.unwrapRouterResult : () => null;
+  const unwrapRouterResultInto =
+    meshIndirectMod && typeof meshIndirectMod.unwrapRouterResultInto === 'function'
+      ? meshIndirectMod.unwrapRouterResultInto
+      : (raw, stageName) => unwrapRouterResult(raw, stageName);
   const inferEffectiveProfileFromWgsl = meshIndirectMod
     ? meshIndirectMod.inferEffectiveProfileFromWgsl
     : () => FALLBACK_PROFILE.DEFAULT;
@@ -639,6 +644,20 @@
         vertex: null,
         fragment: null,
       };
+      this._scratchRouterVs = {
+        wgsl: null,
+        source: null,
+        entryPoint: null,
+        resolvedHash: null,
+        profile: null,
+      };
+      this._scratchRouterFs = {
+        wgsl: null,
+        source: null,
+        entryPoint: null,
+        resolvedHash: null,
+        profile: null,
+      };
       this._scratchComputeArgs = {
         workgroupCountX: 0,
         workgroupCountY: 1,
@@ -747,6 +766,16 @@
         dimension: '2d',
         baseArrayLayer: 0,
         arrayLayerCount: 1,
+      };
+      this._scratchCoercedFullViewDesc = {
+        format: undefined,
+        dimension: '2d',
+        aspect: undefined,
+        baseMipLevel: undefined,
+        mipLevelCount: undefined,
+        baseArrayLayer: 0,
+        arrayLayerCount: undefined,
+        usage: undefined,
       };
       this._scratchViewDimCheckInput = {
         textureDimension: '2d',
@@ -1061,18 +1090,26 @@
       }
 
       this._stats.textureViewCacheMisses += 1;
-      const createDesc = coerced
-        ? buildCoercedViewDescriptor(
-            viewDescriptor,
-            formatCoerced,
-            effFormat,
-            effDim,
-            effBaseLayer,
-            effLayerCount,
-            effBaseMip,
-            effMipCount
-          )
-        : viewDescriptor;
+      const isScratchDesc =
+        viewDescriptor === this._scratchCoercedViewDesc ||
+        viewDescriptor === this._scratchCoercedFullViewDesc;
+      const createDesc =
+        coerced || isScratchDesc
+          ? buildCoercedViewDescriptor(
+              isScratchDesc ? null : viewDescriptor,
+              formatCoerced || (isScratchDesc && effFormat !== ''),
+              effFormat,
+              effDim,
+              effBaseLayer,
+              effLayerCount,
+              effBaseMip,
+              effMipCount
+            )
+          : viewDescriptor;
+      if (isScratchDesc && createDesc && typeof createDesc === 'object') {
+        if (rawAspect !== '') createDesc.aspect = rawAspect;
+        if (rawUsage !== '') createDesc.usage = rawUsage;
+      }
 
       try {
         const view = texture.createView(createDesc);
@@ -1250,16 +1287,21 @@
             effDesc.mipLevelCount !== undefined ||
             effDesc.usage !== undefined)
         ) {
-          coercedDesc = {
-            ...effDesc,
-            dimension: compat.coercedDimension || effDesc.dimension,
-          };
-          if (compat.coercedBaseArrayLayer !== null) {
-            coercedDesc.baseArrayLayer = compat.coercedBaseArrayLayer;
-          }
-          if (compat.coercedArrayLayerCount !== null) {
-            coercedDesc.arrayLayerCount = compat.coercedArrayLayerCount;
-          }
+          coercedDesc = this._scratchCoercedFullViewDesc;
+          coercedDesc.format = effDesc.format;
+          coercedDesc.dimension = compat.coercedDimension || effDesc.dimension;
+          coercedDesc.aspect = effDesc.aspect;
+          coercedDesc.baseMipLevel = effDesc.baseMipLevel;
+          coercedDesc.mipLevelCount = effDesc.mipLevelCount;
+          coercedDesc.baseArrayLayer =
+            compat.coercedBaseArrayLayer !== null
+              ? compat.coercedBaseArrayLayer
+              : effDesc.baseArrayLayer;
+          coercedDesc.arrayLayerCount =
+            compat.coercedArrayLayerCount !== null
+              ? compat.coercedArrayLayerCount
+              : effDesc.arrayLayerCount;
+          coercedDesc.usage = effDesc.usage;
         } else {
           coercedDesc = this._scratchCoercedViewDesc;
           coercedDesc.dimension = compat.coercedDimension || '2d';
@@ -1348,6 +1390,9 @@
         } else {
           if (slots[4] === null) {
             slots[4] = new Map();
+          } else if (slots[4].size >= MAX_OVERFLOW_BIND_GROUP_LAYOUTS) {
+            const oldestKey = slots[4].keys().next().value;
+            slots[4].delete(oldestKey);
           }
           slots[4].set(groupIndex, layout);
         }
@@ -1602,6 +1647,18 @@
       this._scratchResolvedFallback.effectiveProfile = null;
       this._scratchResolvedFallback.vertex = null;
       this._scratchResolvedFallback.fragment = null;
+      this._scratchRouterVs.wgsl = null;
+      this._scratchRouterVs.source = null;
+      this._scratchRouterVs.entryPoint = null;
+      this._scratchRouterVs.resolvedHash = null;
+      this._scratchRouterVs.profile = null;
+      this._scratchRouterFs.wgsl = null;
+      this._scratchRouterFs.source = null;
+      this._scratchRouterFs.entryPoint = null;
+      this._scratchRouterFs.resolvedHash = null;
+      this._scratchRouterFs.profile = null;
+      this._lastResolvedTextureSubstituted = false;
+      this._lastResolvedTextureSource = null;
       this._scratchFallbackCbvRes.buffer = null;
       this._scratchFallbackTexEntries[0].resource = null;
       this._scratchFallbackTexEntries[1].resource = null;
@@ -2069,6 +2126,22 @@
           this._clearFallbackPipelineFastCache();
           this._fallbackShaderModuleCache.clear();
           this._wgslHashCache.clear();
+          if (this._dummyViewCache !== null && typeof this._dummyViewCache.clear === 'function') {
+            this._dummyViewCache.clear();
+          }
+          if (this._ownsIndirectClampExecutor && this._indirectClampExecutor) {
+            try {
+              if (typeof this._indirectClampExecutor.reset === 'function') {
+                this._indirectClampExecutor.reset();
+              } else if (typeof this._indirectClampExecutor.destroy === 'function') {
+                this._indirectClampExecutor.destroy();
+                this._indirectClampExecutor = null;
+                this._ownsIndirectClampExecutor = false;
+              }
+            } catch (_err) {
+              // Ignore cleanup errors on already-lost devices.
+            }
+          }
         }
       }
     }
@@ -2365,7 +2438,7 @@
       return fnv1a64Hex(`missing:${stageName}:${pipeId}`);
     }
 
-    _invokeRouterResolve(hash, stageName, profile) {
+    _invokeRouterResolve(hash, stageName, profile, scratchOut) {
       const router = this._shaderFallbackRouter;
       if (!router || typeof router.resolve !== 'function') {
         return stageName === 'fragment'
@@ -2391,7 +2464,9 @@
         }
       }
 
-      return unwrapRouterResult(raw, stageName);
+      return scratchOut
+        ? unwrapRouterResultInto(raw, stageName, scratchOut)
+        : unwrapRouterResult(raw, stageName);
     }
 
     _resolveFallbackShadersInto(out, state, overrideProfile) {
@@ -2403,8 +2478,19 @@
       const vsHash = this._extractShaderHash(state, 'vertex');
       const fsHash = this._extractShaderHash(state, 'fragment');
 
-      const vertex = this._invokeRouterResolve(vsHash, 'vertex', selectedProfile);
-      const fragment = this._invokeRouterResolve(fsHash, 'fragment', selectedProfile);
+      const useScratch = out === this._scratchResolvedFallback;
+      const vertex = this._invokeRouterResolve(
+        vsHash,
+        'vertex',
+        selectedProfile,
+        useScratch ? this._scratchRouterVs : null
+      );
+      const fragment = this._invokeRouterResolve(
+        fsHash,
+        'fragment',
+        selectedProfile,
+        useScratch ? this._scratchRouterFs : null
+      );
 
       if (!vertex || !fragment) {
         return null;
@@ -3070,6 +3156,7 @@
         ? this.resolveCompatibleTextureView(rawTexture, FALLBACK_2D_FLOAT_TEXTURE_ENTRY)
         : null;
       let sourceTexture = this._lastResolvedTextureSource || (rawTexture && rawTexture.texture ? rawTexture.texture : rawTexture);
+      this._lastResolvedTextureSource = null;
       if (this._lastResolvedTextureSubstituted) {
         this._stats.bindGroupGuards += 1;
         this._stats.invalidTextureSubstitutions += 1;
@@ -3280,6 +3367,7 @@
         ? this.resolveCompatibleTextureView(rawTexture, FALLBACK_2D_FLOAT_TEXTURE_ENTRY)
         : null;
       let sourceTexture = this._lastResolvedTextureSource || (rawTexture && rawTexture.texture ? rawTexture.texture : rawTexture);
+      this._lastResolvedTextureSource = null;
       if (this._lastResolvedTextureSubstituted) {
         this._stats.bindGroupGuards += 1;
         this._stats.invalidTextureSubstitutions += 1;

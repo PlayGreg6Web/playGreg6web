@@ -105,6 +105,8 @@
     ? clampShaders.DISPATCH_MESH_CLAMP_OUTPUT_BYTES
     : 28;
   const MAX_DIRTY_RANGE_POOL_SIZE = 64;
+  const MAX_DIRTY_RANGES = 256;
+  const DEFAULT_MAX_INDIRECT_ARGS_CAPACITY = 1048576;
 
   const BUFFER_USAGE = commandCodec
     ? commandCodec.BUFFER_USAGE
@@ -317,20 +319,7 @@
     };
   }
 
-  /**
-   * Validate indirect offset alignment/bounds (16 bytes) and issue one `drawIndirect`.
-   *
-   * @param {{drawIndirect: Function}} pass GPURenderPassEncoder.
-   * @param {{usage:number, size?:number, destroyed?:boolean}} buffer Indirect buffer.
-   * @param {number} [indirectOffset=0]
-   * @param {object} [options]
-   * @param {number} [options.bufferSize] Optional explicit buffer byte length.
-   * @param {boolean} [options.skipInvalid=false] Skip instead of throwing on invalid args.
-   * @param {object} [options.out] Optional scratch result object.
-   * @param {object} [out] Optional scratch result object.
-   * @returns {{offset:number, byteSize:number, executed?:boolean, skipped?:boolean, reason?:string}}
-   */
-  function encodeIndirectDraw(pass, buffer, indirectOffset = 0, options, out) {
+  function encodeIndirectSingle(pass, kind, recordBytes, method, buffer, indirectOffset, options, out) {
     const hasOpts = options !== undefined && options !== null;
     const outTarget = resolveOutTarget(options, out);
     const statsTarget = hasOpts ? options._statsTarget || null : null;
@@ -340,256 +329,83 @@
       recordStat('zeroBatchSkips', 1, statsTarget);
       recordStat('skippedZeroCountDraws', 1, statsTarget);
       recordStat('zeroCountElided', 1, statsTarget);
-      return writeEncodeSingleResult(
-        outTarget,
-        indirectOffset,
-        DRAW_INDIRECT_BYTES,
-        false,
-        true,
-        'ZERO_COUNT'
-      );
+      return writeEncodeSingleResult(outTarget, indirectOffset, recordBytes, false, true, 'ZERO_COUNT');
     }
-    if (!pass || typeof pass.drawIndirect !== 'function') {
+    if (!pass || typeof pass[method] !== 'function') {
       if (skipInvalid) {
         recordBoundsRejection(statsTarget);
-        return writeEncodeSingleResult(
-          outTarget,
-          indirectOffset,
-          DRAW_INDIRECT_BYTES,
-          false,
-          true,
-          'MISSING_PASS_METHOD'
-        );
+        return writeEncodeSingleResult(outTarget, indirectOffset, recordBytes, false, true, 'MISSING_PASS_METHOD');
       }
-      throw new TypeError('pass must implement drawIndirect');
+      throw new TypeError(`pass must implement ${method}`);
     }
     const explicitSize = hasOpts ? options.bufferSize : undefined;
-    const status = fastCheckIndirectRange(buffer, indirectOffset, DRAW_INDIRECT_BYTES, explicitSize);
+    const status = fastCheckIndirectRange(buffer, indirectOffset, recordBytes, explicitSize);
     if (status !== RANGE_OK) {
       recordRangeRejection(status, statsTarget, 1, skipInvalid);
       if (skipInvalid) {
-        return writeEncodeSingleResult(
-          outTarget,
-          indirectOffset,
-          DRAW_INDIRECT_BYTES,
-          false,
-          true,
-          RANGE_CODE_TO_REASON[status]
-        );
+        return writeEncodeSingleResult(outTarget, indirectOffset, recordBytes, false, true, RANGE_CODE_TO_REASON[status]);
       }
-      throwForRangeCode(status, buffer, indirectOffset, DRAW_INDIRECT_BYTES, explicitSize);
+      throwForRangeCode(status, buffer, indirectOffset, recordBytes, explicitSize);
     }
     if (
       hasOpts &&
       options.elideZeroCount !== false &&
-      (hasZeroCountOption(INDIRECT_KIND.DRAW, options) ||
-        isZeroCountShadowAt(INDIRECT_KIND.DRAW, options.shadowData, indirectOffset))
+      (hasZeroCountOption(kind, options) || isZeroCountShadowAt(kind, options.shadowData, indirectOffset))
     ) {
       recordStat('skippedZeroCountDraws', 1, statsTarget);
       recordStat('zeroCountElided', 1, statsTarget);
-      return writeEncodeSingleResult(
-        outTarget,
-        indirectOffset,
-        DRAW_INDIRECT_BYTES,
-        false,
-        true,
-        'ZERO_COUNT'
-      );
+      return writeEncodeSingleResult(outTarget, indirectOffset, recordBytes, false, true, 'ZERO_COUNT');
     }
-    pass.drawIndirect(buffer, indirectOffset);
-    recordEncodedKind(INDIRECT_KIND.DRAW, 1, statsTarget);
-    return writeEncodeSingleResult(outTarget, indirectOffset, DRAW_INDIRECT_BYTES, true, false, null);
+    pass[method](buffer, indirectOffset);
+    recordEncodedKind(kind, 1, statsTarget);
+    return writeEncodeSingleResult(outTarget, indirectOffset, recordBytes, true, false, null);
+  }
+
+  /**
+   * Validate indirect offset alignment/bounds (16 bytes) and issue one `drawIndirect`.
+   */
+  function encodeIndirectDraw(pass, buffer, indirectOffset = 0, options, out) {
+    return encodeIndirectSingle(
+      pass,
+      INDIRECT_KIND.DRAW,
+      DRAW_INDIRECT_BYTES,
+      'drawIndirect',
+      buffer,
+      indirectOffset,
+      options,
+      out
+    );
   }
 
   /**
    * Validate indirect offset alignment/bounds (20 bytes) and issue one `drawIndexedIndirect`.
-   *
-   * @param {{drawIndexedIndirect: Function}} pass GPURenderPassEncoder.
-   * @param {{usage:number, size?:number, destroyed?:boolean}} buffer Indirect buffer.
-   * @param {number} [indirectOffset=0]
-   * @param {object} [options]
-   * @param {number} [options.bufferSize] Optional explicit buffer byte length.
-   * @param {boolean} [options.skipInvalid=false] Skip instead of throwing on invalid args.
-   * @param {object} [options.out] Optional scratch result object.
-   * @param {object} [out] Optional scratch result object.
-   * @returns {{offset:number, byteSize:number, executed?:boolean, skipped?:boolean, reason?:string}}
    */
   function encodeIndirectDrawIndexed(pass, buffer, indirectOffset = 0, options, out) {
-    const hasOpts = options !== undefined && options !== null;
-    const outTarget = resolveOutTarget(options, out);
-    const statsTarget = hasOpts ? options._statsTarget || null : null;
-    const skipInvalid = hasOpts && Boolean(options.skipInvalid);
-    recordStat('commandsValidated', 1, statsTarget);
-    if (hasOpts && options.count === 0) {
-      recordStat('zeroBatchSkips', 1, statsTarget);
-      recordStat('skippedZeroCountDraws', 1, statsTarget);
-      recordStat('zeroCountElided', 1, statsTarget);
-      return writeEncodeSingleResult(
-        outTarget,
-        indirectOffset,
-        DRAW_INDEXED_INDIRECT_BYTES,
-        false,
-        true,
-        'ZERO_COUNT'
-      );
-    }
-    if (!pass || typeof pass.drawIndexedIndirect !== 'function') {
-      if (skipInvalid) {
-        recordBoundsRejection(statsTarget);
-        return writeEncodeSingleResult(
-          outTarget,
-          indirectOffset,
-          DRAW_INDEXED_INDIRECT_BYTES,
-          false,
-          true,
-          'MISSING_PASS_METHOD'
-        );
-      }
-      throw new TypeError('pass must implement drawIndexedIndirect');
-    }
-    const explicitSize = hasOpts ? options.bufferSize : undefined;
-    const status = fastCheckIndirectRange(
+    return encodeIndirectSingle(
+      pass,
+      INDIRECT_KIND.DRAW_INDEXED,
+      DRAW_INDEXED_INDIRECT_BYTES,
+      'drawIndexedIndirect',
       buffer,
       indirectOffset,
-      DRAW_INDEXED_INDIRECT_BYTES,
-      explicitSize
-    );
-    if (status !== RANGE_OK) {
-      recordRangeRejection(status, statsTarget, 1, skipInvalid);
-      if (skipInvalid) {
-        return writeEncodeSingleResult(
-          outTarget,
-          indirectOffset,
-          DRAW_INDEXED_INDIRECT_BYTES,
-          false,
-          true,
-          RANGE_CODE_TO_REASON[status]
-        );
-      }
-      throwForRangeCode(status, buffer, indirectOffset, DRAW_INDEXED_INDIRECT_BYTES, explicitSize);
-    }
-    if (
-      hasOpts &&
-      options.elideZeroCount !== false &&
-      (hasZeroCountOption(INDIRECT_KIND.DRAW_INDEXED, options) ||
-        isZeroCountShadowAt(INDIRECT_KIND.DRAW_INDEXED, options.shadowData, indirectOffset))
-    ) {
-      recordStat('skippedZeroCountDraws', 1, statsTarget);
-      recordStat('zeroCountElided', 1, statsTarget);
-      return writeEncodeSingleResult(
-        outTarget,
-        indirectOffset,
-        DRAW_INDEXED_INDIRECT_BYTES,
-        false,
-        true,
-        'ZERO_COUNT'
-      );
-    }
-    pass.drawIndexedIndirect(buffer, indirectOffset);
-    recordEncodedKind(INDIRECT_KIND.DRAW_INDEXED, 1, statsTarget);
-    return writeEncodeSingleResult(
-      outTarget,
-      indirectOffset,
-      DRAW_INDEXED_INDIRECT_BYTES,
-      true,
-      false,
-      null
+      options,
+      out
     );
   }
 
   /**
    * Validate indirect offset alignment/bounds (12 bytes) and issue one `dispatchWorkgroupsIndirect`.
-   *
-   * @param {{dispatchWorkgroupsIndirect: Function}} pass GPUComputePassEncoder.
-   * @param {{usage:number, size?:number, destroyed?:boolean}} buffer Indirect buffer.
-   * @param {number} [indirectOffset=0]
-   * @param {object} [options]
-   * @param {number} [options.bufferSize] Optional explicit buffer byte length.
-   * @param {boolean} [options.skipInvalid=false] Skip instead of throwing on invalid args.
-   * @param {object} [options.out] Optional scratch result object.
-   * @param {object} [out] Optional scratch result object.
-   * @returns {{offset:number, byteSize:number, executed?:boolean, skipped?:boolean, reason?:string}}
    */
   function encodeIndirectDispatch(pass, buffer, indirectOffset = 0, options, out) {
-    const hasOpts = options !== undefined && options !== null;
-    const outTarget = resolveOutTarget(options, out);
-    const statsTarget = hasOpts ? options._statsTarget || null : null;
-    const skipInvalid = hasOpts && Boolean(options.skipInvalid);
-    recordStat('commandsValidated', 1, statsTarget);
-    if (hasOpts && options.count === 0) {
-      recordStat('zeroBatchSkips', 1, statsTarget);
-      recordStat('skippedZeroCountDraws', 1, statsTarget);
-      recordStat('zeroCountElided', 1, statsTarget);
-      return writeEncodeSingleResult(
-        outTarget,
-        indirectOffset,
-        DISPATCH_INDIRECT_BYTES,
-        false,
-        true,
-        'ZERO_COUNT'
-      );
-    }
-    if (!pass || typeof pass.dispatchWorkgroupsIndirect !== 'function') {
-      if (skipInvalid) {
-        recordBoundsRejection(statsTarget);
-        return writeEncodeSingleResult(
-          outTarget,
-          indirectOffset,
-          DISPATCH_INDIRECT_BYTES,
-          false,
-          true,
-          'MISSING_PASS_METHOD'
-        );
-      }
-      throw new TypeError('pass must implement dispatchWorkgroupsIndirect');
-    }
-    const explicitSize = hasOpts ? options.bufferSize : undefined;
-    const status = fastCheckIndirectRange(
+    return encodeIndirectSingle(
+      pass,
+      INDIRECT_KIND.DISPATCH,
+      DISPATCH_INDIRECT_BYTES,
+      'dispatchWorkgroupsIndirect',
       buffer,
       indirectOffset,
-      DISPATCH_INDIRECT_BYTES,
-      explicitSize
-    );
-    if (status !== RANGE_OK) {
-      recordRangeRejection(status, statsTarget, 1, skipInvalid);
-      if (skipInvalid) {
-        return writeEncodeSingleResult(
-          outTarget,
-          indirectOffset,
-          DISPATCH_INDIRECT_BYTES,
-          false,
-          true,
-          RANGE_CODE_TO_REASON[status]
-        );
-      }
-      throwForRangeCode(status, buffer, indirectOffset, DISPATCH_INDIRECT_BYTES, explicitSize);
-    }
-    if (
-      hasOpts &&
-      options.elideZeroCount !== false &&
-      (hasZeroCountOption(INDIRECT_KIND.DISPATCH, options) ||
-        isZeroCountShadowAt(INDIRECT_KIND.DISPATCH, options.shadowData, indirectOffset))
-    ) {
-      recordStat('skippedZeroCountDraws', 1, statsTarget);
-      recordStat('zeroCountElided', 1, statsTarget);
-      return writeEncodeSingleResult(
-        outTarget,
-        indirectOffset,
-        DISPATCH_INDIRECT_BYTES,
-        false,
-        true,
-        'ZERO_COUNT'
-      );
-    }
-    pass.dispatchWorkgroupsIndirect(buffer, indirectOffset);
-    recordEncodedKind(INDIRECT_KIND.DISPATCH, 1, statsTarget);
-    return writeEncodeSingleResult(
-      outTarget,
-      indirectOffset,
-      DISPATCH_INDIRECT_BYTES,
-      true,
-      false,
-      null
+      options,
+      out
     );
   }
 
@@ -2408,11 +2224,20 @@
       }
       const capacity = options.capacity === undefined ? 256 : options.capacity;
       assertPositiveInteger(capacity, 'capacity');
+      const maxCapacity =
+        options.maxCapacity === undefined
+          ? Math.max(DEFAULT_MAX_INDIRECT_ARGS_CAPACITY, capacity)
+          : options.maxCapacity;
+      assertPositiveInteger(maxCapacity, 'maxCapacity');
+      if (maxCapacity < capacity) {
+        throw new RangeError(`maxCapacity (${maxCapacity}) must be >= capacity (${capacity})`);
+      }
       this.device = options.device;
       this.kind = kind;
       this.stride = recordByteSize(kind);
       this.copySrc = options.copySrc !== false;
       this.autoGrow = options.autoGrow !== false;
+      this.maxCapacity = maxCapacity;
       this.growthFactor = options.growthFactor === undefined ? 2 : options.growthFactor;
       if (!(this.growthFactor > 1)) {
         throw new RangeError('growthFactor must be > 1');
@@ -2529,10 +2354,14 @@
         slot = this.freeSlots.pop();
       } else {
         if (this.nextSlot >= this.capacity) {
-          if (!this.autoGrow) {
+          if (!this.autoGrow || this.capacity >= this.maxCapacity) {
             throw new IndirectDrawError('FULL', `indirect args buffer is full (${this.capacity} slots)`);
           }
-          this.grow(Math.max(this.nextSlot + 1, Math.ceil(this.capacity * this.growthFactor)));
+          const targetCap = Math.min(
+            this.maxCapacity,
+            Math.max(this.nextSlot + 1, Math.ceil(this.capacity * this.growthFactor))
+          );
+          this.grow(targetCap);
         }
         slot = this.nextSlot;
         this.nextSlot += 1;
@@ -2654,6 +2483,40 @@
       return decodeRecord(this.kind, this.shadow, slot * this.stride, out);
     }
 
+    _coalesceDirtyInPlace() {
+      const dirty = this.dirty;
+      const len = dirty.length;
+      if (len <= 1) {
+        this._dirtyUnsorted = false;
+        return len;
+      }
+      if (this._dirtyUnsorted) {
+        dirty.sort(compareDirtyRangeStart);
+      }
+      this._dirtyUnsorted = false;
+      let writeIdx = 0;
+      let cur = dirty[0];
+      const gap = this.mergeGap;
+      for (let i = 1; i < len; i += 1) {
+        const range = dirty[i];
+        if (range.start <= cur.end + gap) {
+          if (range.end > cur.end) {
+            cur.end = range.end;
+          }
+          if (this._dirtyRangePool.length < MAX_DIRTY_RANGE_POOL_SIZE) {
+            this._dirtyRangePool.push(range);
+          }
+        } else {
+          writeIdx += 1;
+          dirty[writeIdx] = range;
+          cur = range;
+        }
+      }
+      const mergedCount = writeIdx + 1;
+      dirty.length = mergedCount;
+      return mergedCount;
+    }
+
     _markDirty(start, length) {
       const end = start + length;
       const dirty = this.dirty;
@@ -2669,6 +2532,23 @@
           }
         } else {
           this._dirtyUnsorted = true;
+        }
+      }
+      if (len >= MAX_DIRTY_RANGES) {
+        const merged = this._coalesceDirtyInPlace();
+        if (merged >= MAX_DIRTY_RANGES) {
+          // Collapse into one bounding range so dirty tracking stays strictly bounded.
+          const first = dirty[0];
+          const tail = dirty[merged - 1];
+          first.start = Math.min(first.start, start);
+          first.end = Math.max(tail.end, end);
+          for (let i = 1; i < merged; i += 1) {
+            if (this._dirtyRangePool.length < MAX_DIRTY_RANGE_POOL_SIZE) {
+              this._dirtyRangePool.push(dirty[i]);
+            }
+          }
+          dirty.length = 1;
+          return;
         }
       }
       let entry;
@@ -2691,35 +2571,10 @@
     flush() {
       this._assertAlive();
       const dirty = this.dirty;
-      const len = dirty.length;
-      if (len === 0) {
+      if (dirty.length === 0) {
         return 0;
       }
-      if (len > 1 && this._dirtyUnsorted) {
-        dirty.sort(compareDirtyRangeStart);
-      }
-      this._dirtyUnsorted = false;
-
-      // Coalesce sorted ranges in-place.
-      let writeIdx = 0;
-      let cur = dirty[0];
-      const gap = this.mergeGap;
-      for (let i = 1; i < len; i += 1) {
-        const range = dirty[i];
-        if (range.start <= cur.end + gap) {
-          if (range.end > cur.end) {
-            cur.end = range.end;
-          }
-          if (this._dirtyRangePool.length < MAX_DIRTY_RANGE_POOL_SIZE) {
-            this._dirtyRangePool.push(range);
-          }
-        } else {
-          writeIdx += 1;
-          dirty[writeIdx] = range;
-          cur = range;
-        }
-      }
-      const mergedCount = writeIdx + 1;
+      const mergedCount = this._coalesceDirtyInPlace();
       const queue = this.device.queue;
       const supportsOffsetWrite =
         (typeof GPUQueue !== 'undefined' && queue instanceof GPUQueue) ||
@@ -2778,15 +2633,32 @@
       if (minCapacity <= this.capacity) {
         return false;
       }
+      if (minCapacity > this.maxCapacity) {
+        throw new IndirectDrawError(
+          'FULL',
+          `indirect args buffer growth to ${minCapacity} exceeds maxCapacity (${this.maxCapacity})`
+        );
+      }
       if (!this.copySrc) {
         throw new IndirectDrawError('GROW_UNSUPPORTED', 'growth requires copySrc: true');
       }
       const oldBuffer = this.buffer;
       const oldCapacity = this.capacity;
       const newBuffer = this._createBuffer(minCapacity);
-      const encoder = this.device.createCommandEncoder({ label: `${this.label}-grow` });
-      encoder.copyBufferToBuffer(oldBuffer, 0, newBuffer, 0, oldCapacity * this.stride);
-      this.device.queue.submit([encoder.finish()]);
+      try {
+        const encoder = this.device.createCommandEncoder({ label: `${this.label}-grow` });
+        encoder.copyBufferToBuffer(oldBuffer, 0, newBuffer, 0, oldCapacity * this.stride);
+        this.device.queue.submit([encoder.finish()]);
+      } catch (err) {
+        if (newBuffer && typeof newBuffer.destroy === 'function') {
+          try {
+            newBuffer.destroy();
+          } catch (_destroyErr) {
+            // Ignore cleanup errors on failed grow.
+          }
+        }
+        throw err;
+      }
       const shadow = new Uint8Array(minCapacity * this.stride);
       shadow.set(this.shadow);
       this.shadow = shadow;
@@ -2795,7 +2667,13 @@
       this._liveFlags = nextLiveFlags;
       this.buffer = newBuffer;
       this.capacity = minCapacity;
-      oldBuffer.destroy();
+      if (oldBuffer && typeof oldBuffer.destroy === 'function') {
+        try {
+          oldBuffer.destroy();
+        } catch (_err) {
+          // Ignore cleanup errors on already-lost GPU devices.
+        }
+      }
       if (this.onGrow) {
         this.onGrow({ buffer: newBuffer, oldBuffer, capacity: minCapacity, oldCapacity });
       }
@@ -2843,11 +2721,13 @@
       o.skipInvalid = hasOpts && Boolean(options.skipInvalid);
       o.out = out !== undefined ? out : hasOpts ? options.out : undefined;
       o._statsTarget = this._stats;
-      const result = encodeMultiDraw(pass, this.buffer, o, o.out);
-      o.visibility = undefined;
-      o.shadowData = undefined;
-      o.out = undefined;
-      return result;
+      try {
+        return encodeMultiDraw(pass, this.buffer, o, o.out);
+      } finally {
+        o.visibility = undefined;
+        o.shadowData = undefined;
+        o.out = undefined;
+      }
     }
 
     /**
@@ -2889,11 +2769,13 @@
       o.strict = hasOpts && Boolean(options.strict);
       o.out = out !== undefined ? out : hasOpts ? options.out : undefined;
       o._statsTarget = this._stats;
-      const result = executeIndirect(pass, this.kind, this.buffer, 0, o, o.out);
-      o.visibility = undefined;
-      o.shadowData = undefined;
-      o.out = undefined;
-      return result;
+      try {
+        return executeIndirect(pass, this.kind, this.buffer, 0, o, o.out);
+      } finally {
+        o.visibility = undefined;
+        o.shadowData = undefined;
+        o.out = undefined;
+      }
     }
 
     /**
@@ -3026,6 +2908,44 @@
       this.resetStats();
     }
 
+    /**
+     * Handle WebGPU device loss cleanly: releases the old GPU buffer, clears staged slot and
+     * dirty-range state, and (when `nextDevice` is provided) allocates a fresh GPU buffer on
+     * the replacement device so 3D world streaming can resume with zero GPU buffer leaks.
+     */
+    onDeviceLost(nextDevice) {
+      if (this.buffer && typeof this.buffer.destroy === 'function') {
+        try {
+          this.buffer.destroy();
+        } catch (_err) {
+          // Ignore cleanup errors on already-lost GPU devices.
+        }
+      }
+      this.dirty.length = 0;
+      this._dirtyRangePool.length = 0;
+      this._dirtyUnsorted = false;
+      this.shadow.fill(0);
+      this._liveFlags.fill(0);
+      this._liveCount = 0;
+      this.freeSlots.length = 0;
+      this.nextSlot = 0;
+      this._encodeDrawsOpts.visibility = undefined;
+      this._encodeDrawsOpts.shadowData = undefined;
+      this._encodeDrawsOpts.out = undefined;
+      this._executeDrawsOpts.visibility = undefined;
+      this._executeDrawsOpts.shadowData = undefined;
+      this._executeDrawsOpts.out = undefined;
+      if (nextDevice && typeof nextDevice === 'object') {
+        this.device = nextDevice;
+        this.buffer = this._createBuffer(this.capacity);
+        this.destroyed = false;
+        this._encodeDrawsOpts._statsTarget = this._stats;
+        this._executeDrawsOpts._statsTarget = this._stats;
+      } else {
+        this.destroyed = true;
+      }
+    }
+
     /** Destroy the GPU buffer; further use throws. Idempotent. */
     destroy() {
       if (this.destroyed) {
@@ -3047,7 +2967,13 @@
       this.freeSlots.length = 0;
       this.nextSlot = 0;
       this.onGrow = null;
+      this._encodeDrawsOpts.visibility = undefined;
+      this._encodeDrawsOpts.shadowData = undefined;
+      this._encodeDrawsOpts.out = undefined;
       this._encodeDrawsOpts._statsTarget = null;
+      this._executeDrawsOpts.visibility = undefined;
+      this._executeDrawsOpts.shadowData = undefined;
+      this._executeDrawsOpts.out = undefined;
       this._executeDrawsOpts._statsTarget = null;
     }
   }
@@ -3141,6 +3067,12 @@
     baseOffset: 0,
     stride: DRAW_INDIRECT_BYTES,
     useNative: false,
+    maxIndirectBatchCount: undefined,
+    clampBatch: undefined,
+    bufferSize: undefined,
+    visibility: undefined,
+    shadowData: undefined,
+    elideZeroCount: undefined,
   };
 
   function clearMeshClampScratchRefs() {
@@ -3150,6 +3082,19 @@
     _meshClampOptsScratch.dstBuffer = null;
     _meshClampOptsScratch.countBuffer = null;
     _meshClampScratch.dstBuffer = null;
+    _meshDrawBatchOptsScratch.visibility = undefined;
+    _meshDrawBatchOptsScratch.shadowData = undefined;
+  }
+
+  function clearCaches(device) {
+    clearMeshClampScratchRefs();
+    if (clampShaders && typeof clampShaders.clearCaches === 'function') {
+      clampShaders.clearCaches(device);
+    }
+  }
+
+  function onDeviceLost(device) {
+    clearCaches(device);
   }
 
   /**
@@ -3346,18 +3291,26 @@
         co.maxWorkgroupsY = spec.maxWorkgroupsY;
         co.maxWorkgroupsZ = spec.maxWorkgroupsZ;
         co.indirectFirstInstance = undefined;
-        const clampRes = encodeClampedIndirectPass(
-          spec.clampComputePass || encoder,
-          INDIRECT_CLAMP_KIND.DISPATCH,
-          co,
-          _meshClampScratch
-        );
-        const clampedDispatchOk = clampRes.ok;
-        const clampedDispatchBuf = clampRes.dstBuffer;
-        const clampedDispatchOff = clampRes.dstOffset;
-        const clampedDispatchEncoded = clampRes.encoded;
-        const clampedDispatchReason = clampRes.reason;
-        clearMeshClampScratchRefs();
+        let clampedDispatchOk = false;
+        let clampedDispatchBuf = null;
+        let clampedDispatchOff = 0;
+        let clampedDispatchEncoded = false;
+        let clampedDispatchReason = null;
+        try {
+          const clampRes = encodeClampedIndirectPass(
+            spec.clampComputePass || encoder,
+            INDIRECT_CLAMP_KIND.DISPATCH,
+            co,
+            _meshClampScratch
+          );
+          clampedDispatchOk = clampRes.ok;
+          clampedDispatchBuf = clampRes.dstBuffer;
+          clampedDispatchOff = clampRes.dstOffset;
+          clampedDispatchEncoded = clampRes.encoded;
+          clampedDispatchReason = clampRes.reason;
+        } finally {
+          clearMeshClampScratchRefs();
+        }
         if (!clampedDispatchOk) {
           return writeMeshOrchestrationResult(
             outTarget,
@@ -3454,31 +3407,47 @@
       );
     }
 
-    computePass.setPipeline(spec.meshPipeline);
-    if (Array.isArray(spec.meshBindGroups)) {
-      for (let i = 0; i < spec.meshBindGroups.length; i += 1) {
-        const bg = spec.meshBindGroups[i];
-        if (!bg) continue;
-        const groupIdx = Number.isInteger(bg.groupIndex) ? bg.groupIndex : i;
-        if (groupIdx < 0) continue;
-        const handle = bg.bindGroup !== undefined ? bg.bindGroup : bg;
-        if (!handle || handle.destroyed === true) continue;
-        if (bg.dynamicOffsets) {
-          computePass.setBindGroup(groupIdx, handle, bg.dynamicOffsets);
-        } else {
-          computePass.setBindGroup(groupIdx, handle);
+    try {
+      computePass.setPipeline(spec.meshPipeline);
+      if (Array.isArray(spec.meshBindGroups)) {
+        for (let i = 0; i < spec.meshBindGroups.length; i += 1) {
+          const bg = spec.meshBindGroups[i];
+          if (!bg) continue;
+          const groupIdx = Number.isInteger(bg.groupIndex) ? bg.groupIndex : i;
+          if (groupIdx < 0) continue;
+          const handle = bg.bindGroup !== undefined ? bg.bindGroup : bg;
+          if (!handle || handle.destroyed === true) continue;
+          if (bg.dynamicOffsets) {
+            if (
+              bg.dynamicOffsetsDataStart !== undefined &&
+              bg.dynamicOffsetsDataLength !== undefined
+            ) {
+              computePass.setBindGroup(
+                groupIdx,
+                handle,
+                bg.dynamicOffsets,
+                bg.dynamicOffsetsDataStart,
+                bg.dynamicOffsetsDataLength
+              );
+            } else {
+              computePass.setBindGroup(groupIdx, handle, bg.dynamicOffsets);
+            }
+          } else {
+            computePass.setBindGroup(groupIdx, handle);
+          }
         }
       }
-    }
-    if (indirectDispatch) {
-      computePass.dispatchWorkgroupsIndirect(dispatchBuf, dispatchOff);
-      recordStat('meshIndirectDispatches', 1, null);
-      recordEncodedKind(INDIRECT_KIND.DISPATCH, 1, null);
-    } else {
-      computePass.dispatchWorkgroups(gx, gy, gz);
-    }
-    if (ownedComputePass && typeof computePass.end === 'function') {
-      computePass.end();
+      if (indirectDispatch) {
+        computePass.dispatchWorkgroupsIndirect(dispatchBuf, dispatchOff);
+        recordStat('meshIndirectDispatches', 1, null);
+        recordEncodedKind(INDIRECT_KIND.DISPATCH, 1, null);
+      } else {
+        computePass.dispatchWorkgroups(gx, gy, gz);
+      }
+    } finally {
+      if (ownedComputePass && typeof computePass.end === 'function') {
+        computePass.end();
+      }
     }
 
     // 3. Optional GPU clamp of generated draw-indirect arguments.
@@ -3510,20 +3479,30 @@
       co.maxWorkgroupsY = undefined;
       co.maxWorkgroupsZ = undefined;
       co.indirectFirstInstance = spec.indirectFirstInstance;
-      const drawClampRes = encodeClampedIndirectPass(
-        spec.drawClampComputePass || encoder,
-        indexed ? INDIRECT_CLAMP_KIND.DRAW_INDEXED : INDIRECT_CLAMP_KIND.DRAW,
-        co,
-        _meshClampScratch
-      );
-      const drawClampOk = drawClampRes.ok;
-      const drawClampBuf = drawClampRes.dstBuffer;
-      const drawClampOff = drawClampRes.dstOffset;
-      const drawClampStride = drawClampRes.stride;
-      const drawClampCount = drawClampRes.commandCount;
-      const drawClampEncoded = drawClampRes.encoded;
-      const drawClampReason = drawClampRes.reason;
-      clearMeshClampScratchRefs();
+      let drawClampOk = false;
+      let drawClampBuf = null;
+      let drawClampOff = 0;
+      let drawClampStride = drawStride;
+      let drawClampCount = drawCount;
+      let drawClampEncoded = false;
+      let drawClampReason = null;
+      try {
+        const drawClampRes = encodeClampedIndirectPass(
+          spec.drawClampComputePass || encoder,
+          indexed ? INDIRECT_CLAMP_KIND.DRAW_INDEXED : INDIRECT_CLAMP_KIND.DRAW,
+          co,
+          _meshClampScratch
+        );
+        drawClampOk = drawClampRes.ok;
+        drawClampBuf = drawClampRes.dstBuffer;
+        drawClampOff = drawClampRes.dstOffset;
+        drawClampStride = drawClampRes.stride;
+        drawClampCount = drawClampRes.commandCount;
+        drawClampEncoded = drawClampRes.encoded;
+        drawClampReason = drawClampRes.reason;
+      } finally {
+        clearMeshClampScratchRefs();
+      }
       if (!drawClampOk) {
         return writeMeshOrchestrationResult(
           outTarget,
@@ -3574,6 +3553,9 @@
         ? encoder.beginRenderPass(spec.renderPassDescriptor)
         : null);
     if (!renderPass || typeof renderPass.setPipeline !== 'function') {
+      if (ownedRenderPass && renderPass && typeof renderPass.end === 'function') {
+        renderPass.end();
+      }
       recordBoundsRejection(null);
       return writeMeshOrchestrationResult(
         outTarget,
@@ -3591,162 +3573,173 @@
       );
     }
 
-    renderPass.setPipeline(spec.renderPipeline);
-    if (Array.isArray(spec.renderBindGroups)) {
-      for (let i = 0; i < spec.renderBindGroups.length; i += 1) {
-        const bg = spec.renderBindGroups[i];
-        if (!bg) continue;
-        const groupIdx = Number.isInteger(bg.groupIndex) ? bg.groupIndex : i;
-        if (groupIdx < 0) continue;
-        const handle = bg.bindGroup !== undefined ? bg.bindGroup : bg;
-        if (!handle || handle.destroyed === true) continue;
-        if (bg.dynamicOffsets) {
-          renderPass.setBindGroup(groupIdx, handle, bg.dynamicOffsets);
-        } else {
-          renderPass.setBindGroup(groupIdx, handle);
-        }
-      }
-    }
-    if (Array.isArray(spec.vertexBuffers)) {
-      for (let i = 0; i < spec.vertexBuffers.length; i += 1) {
-        const vb = spec.vertexBuffers[i];
-        if (!vb) continue;
-        const slot = Number.isInteger(vb.slot) ? vb.slot : i;
-        const buf = vb.buffer !== undefined ? vb.buffer : vb;
-        const off = vb.offset !== undefined ? vb.offset : 0;
-        const hasExplicitSize = vb.size !== undefined && vb.size !== null;
-        let vbValid =
-          slot >= 0 &&
-          Boolean(buf) &&
-          buf.destroyed !== true &&
-          isNonNegSafeIntFast(off) &&
-          isAligned4Fast(off);
-        if (vbValid && hasExplicitSize && !isPosSafeIntFast(vb.size)) {
-          vbValid = false;
-        }
-        if (vbValid && typeof buf.size === 'number') {
-          if (
-            !isNonNegSafeIntFast(buf.size) ||
-            off >= buf.size ||
-            (hasExplicitSize && (!Number.isSafeInteger(off + vb.size) || off + vb.size > buf.size))
-          ) {
-            vbValid = false;
-          }
-        }
-        if (!vbValid) {
-          if (ownedRenderPass && typeof renderPass.end === 'function') {
-            renderPass.end();
-          }
-          recordBoundsRejection(null);
-          return writeMeshOrchestrationResult(
-            outTarget,
-            false,
-            false,
-            false,
-            indirectDispatch,
-            dispatchClamped,
-            drawClamped,
-            indexed,
-            0,
-            finalDrawBuf,
-            finalDrawOff,
-            'INVALID_VERTEX_BUFFER'
-          );
-        }
-        if (hasExplicitSize) {
-          renderPass.setVertexBuffer(slot, buf, off, vb.size);
-        } else {
-          renderPass.setVertexBuffer(slot, buf, off);
-        }
-      }
-    }
-    if (indexed && spec.indexBuffer) {
-      const ib = spec.indexBuffer;
-      const ibBuf = ib.buffer !== undefined ? ib.buffer : ib;
-      const ibFmt = ib.format || ib.indexFormat || 'uint32';
-      const ibOff = ib.offset !== undefined ? ib.offset : 0;
-      const hasExplicitSize = ib.size !== undefined && ib.size !== null;
-      const ibAlign = ibFmt === 'uint16' ? 2 : ibFmt === 'uint32' ? 4 : 0;
-      let ibValid =
-        ibAlign !== 0 &&
-        Boolean(ibBuf) &&
-        ibBuf.destroyed !== true &&
-        isNonNegSafeIntFast(ibOff) &&
-        ibOff % ibAlign === 0;
-      if (ibValid && hasExplicitSize && !isPosSafeIntFast(ib.size)) {
-        ibValid = false;
-      }
-      if (ibValid && typeof ibBuf.size === 'number') {
-        if (
-          !isNonNegSafeIntFast(ibBuf.size) ||
-          ibOff >= ibBuf.size ||
-          (hasExplicitSize && (!Number.isSafeInteger(ibOff + ib.size) || ibOff + ib.size > ibBuf.size))
-        ) {
-          ibValid = false;
-        }
-      }
-      if (!ibValid) {
-        if (ownedRenderPass && typeof renderPass.end === 'function') {
-          renderPass.end();
-        }
-        recordBoundsRejection(null);
-        return writeMeshOrchestrationResult(
-          outTarget,
-          false,
-          false,
-          false,
-          indirectDispatch,
-          dispatchClamped,
-          drawClamped,
-          indexed,
-          0,
-          finalDrawBuf,
-          finalDrawOff,
-          'INVALID_INDEX_BUFFER'
-        );
-      }
-      if (hasExplicitSize) {
-        renderPass.setIndexBuffer(ibBuf, ibFmt, ibOff, ib.size);
-      } else {
-        renderPass.setIndexBuffer(ibBuf, ibFmt, ibOff);
-      }
-    }
-
     let drawsIssued = 0;
     let drawOk = true;
     let drawReason = null;
-    if (effectiveDrawCount === 1) {
-      const dr = dispatchIndirectSingle(
-        renderPass,
-        indexed ? INDIRECT_KIND.DRAW_INDEXED : INDIRECT_KIND.DRAW,
-        finalDrawBuf,
-        finalDrawOff,
-        null,
-        _meshDrawBatchScratch
-      );
-      drawOk = dr.ok;
-      drawsIssued = dr.executed;
-      drawReason = dr.reason;
-    } else {
-      const bo = _meshDrawBatchOptsScratch;
-      bo.indexed = indexed;
-      bo.count = effectiveDrawCount;
-      bo.baseOffset = finalDrawOff;
-      bo.stride = finalDrawStride;
-      bo.useNative = Boolean(spec.useNativeMultiDraw);
-      const br = dispatchIndirectBatch(
-        renderPass,
-        finalDrawBuf,
-        bo,
-        _meshDrawBatchScratch
-      );
-      drawOk = br.ok;
-      drawsIssued = br.dispatched;
-      drawReason = br.reason;
+    let earlyReturnReason = null;
+    try {
+      renderPass.setPipeline(spec.renderPipeline);
+      if (Array.isArray(spec.renderBindGroups)) {
+        for (let i = 0; i < spec.renderBindGroups.length; i += 1) {
+          const bg = spec.renderBindGroups[i];
+          if (!bg) continue;
+          const groupIdx = Number.isInteger(bg.groupIndex) ? bg.groupIndex : i;
+          if (groupIdx < 0) continue;
+          const handle = bg.bindGroup !== undefined ? bg.bindGroup : bg;
+          if (!handle || handle.destroyed === true) continue;
+          if (bg.dynamicOffsets) {
+            if (
+              bg.dynamicOffsetsDataStart !== undefined &&
+              bg.dynamicOffsetsDataLength !== undefined
+            ) {
+              renderPass.setBindGroup(
+                groupIdx,
+                handle,
+                bg.dynamicOffsets,
+                bg.dynamicOffsetsDataStart,
+                bg.dynamicOffsetsDataLength
+              );
+            } else {
+              renderPass.setBindGroup(groupIdx, handle, bg.dynamicOffsets);
+            }
+          } else {
+            renderPass.setBindGroup(groupIdx, handle);
+          }
+        }
+      }
+      if (Array.isArray(spec.vertexBuffers)) {
+        for (let i = 0; i < spec.vertexBuffers.length; i += 1) {
+          const vb = spec.vertexBuffers[i];
+          if (!vb) continue;
+          const slot = Number.isInteger(vb.slot) ? vb.slot : i;
+          const buf = vb.buffer !== undefined ? vb.buffer : vb;
+          const off = vb.offset !== undefined ? vb.offset : 0;
+          const hasExplicitSize = vb.size !== undefined && vb.size !== null;
+          let vbValid =
+            slot >= 0 &&
+            Boolean(buf) &&
+            buf.destroyed !== true &&
+            isNonNegSafeIntFast(off) &&
+            isAligned4Fast(off);
+          if (vbValid && hasExplicitSize && !isPosSafeIntFast(vb.size)) {
+            vbValid = false;
+          }
+          if (vbValid && typeof buf.size === 'number') {
+            if (
+              !isNonNegSafeIntFast(buf.size) ||
+              off >= buf.size ||
+              (hasExplicitSize && (!Number.isSafeInteger(off + vb.size) || off + vb.size > buf.size))
+            ) {
+              vbValid = false;
+            }
+          }
+          if (!vbValid) {
+            recordBoundsRejection(null);
+            earlyReturnReason = 'INVALID_VERTEX_BUFFER';
+            break;
+          }
+          if (hasExplicitSize) {
+            renderPass.setVertexBuffer(slot, buf, off, vb.size);
+          } else {
+            renderPass.setVertexBuffer(slot, buf, off);
+          }
+        }
+      }
+      if (earlyReturnReason === null && indexed && spec.indexBuffer) {
+        const ib = spec.indexBuffer;
+        const ibBuf = ib.buffer !== undefined ? ib.buffer : ib;
+        const ibFmt = ib.format || ib.indexFormat || 'uint32';
+        const ibOff = ib.offset !== undefined ? ib.offset : 0;
+        const hasExplicitSize = ib.size !== undefined && ib.size !== null;
+        const ibAlign = ibFmt === 'uint16' ? 2 : ibFmt === 'uint32' ? 4 : 0;
+        let ibValid =
+          ibAlign !== 0 &&
+          Boolean(ibBuf) &&
+          ibBuf.destroyed !== true &&
+          isNonNegSafeIntFast(ibOff) &&
+          ibOff % ibAlign === 0;
+        if (ibValid && hasExplicitSize && !isPosSafeIntFast(ib.size)) {
+          ibValid = false;
+        }
+        if (ibValid && typeof ibBuf.size === 'number') {
+          if (
+            !isNonNegSafeIntFast(ibBuf.size) ||
+            ibOff >= ibBuf.size ||
+            (hasExplicitSize && (!Number.isSafeInteger(ibOff + ib.size) || ibOff + ib.size > ibBuf.size))
+          ) {
+            ibValid = false;
+          }
+        }
+        if (!ibValid) {
+          recordBoundsRejection(null);
+          earlyReturnReason = 'INVALID_INDEX_BUFFER';
+        } else if (hasExplicitSize) {
+          renderPass.setIndexBuffer(ibBuf, ibFmt, ibOff, ib.size);
+        } else {
+          renderPass.setIndexBuffer(ibBuf, ibFmt, ibOff);
+        }
+      }
+
+      if (earlyReturnReason === null) {
+        if (effectiveDrawCount === 1) {
+          const dr = dispatchIndirectSingle(
+            renderPass,
+            indexed ? INDIRECT_KIND.DRAW_INDEXED : INDIRECT_KIND.DRAW,
+            finalDrawBuf,
+            finalDrawOff,
+            null,
+            _meshDrawBatchScratch
+          );
+          drawOk = dr.ok;
+          drawsIssued = dr.executed;
+          drawReason = dr.reason;
+        } else {
+          const bo = _meshDrawBatchOptsScratch;
+          bo.indexed = indexed;
+          bo.count = effectiveDrawCount;
+          bo.baseOffset = finalDrawOff;
+          bo.stride = finalDrawStride;
+          bo.useNative = Boolean(spec.useNativeMultiDraw);
+          bo.maxIndirectBatchCount = spec.maxIndirectBatchCount;
+          bo.clampBatch = spec.clampBatch;
+          bo.bufferSize = drawClamped ? undefined : spec.bufferSize;
+          bo.visibility = spec.visibility;
+          bo.shadowData = drawClamped ? undefined : spec.shadowData;
+          bo.elideZeroCount = spec.elideZeroCount;
+          const br = dispatchIndirectBatch(
+            renderPass,
+            finalDrawBuf,
+            bo,
+            _meshDrawBatchScratch
+          );
+          drawOk = br.ok;
+          drawsIssued = br.dispatched;
+          drawReason = br.reason;
+        }
+      }
+    } finally {
+      _meshDrawBatchOptsScratch.visibility = undefined;
+      _meshDrawBatchOptsScratch.shadowData = undefined;
+      if (ownedRenderPass && typeof renderPass.end === 'function') {
+        renderPass.end();
+      }
     }
 
-    if (ownedRenderPass && typeof renderPass.end === 'function') {
-      renderPass.end();
+    if (earlyReturnReason !== null) {
+      return writeMeshOrchestrationResult(
+        outTarget,
+        false,
+        false,
+        false,
+        indirectDispatch,
+        dispatchClamped,
+        drawClamped,
+        indexed,
+        0,
+        finalDrawBuf,
+        finalDrawOff,
+        earlyReturnReason
+      );
     }
 
     if (drawOk && drawsIssued > 0) {
@@ -3838,6 +3831,8 @@
     dispatchIndirectBatch,
     getStats,
     resetStats,
+    clearCaches,
+    onDeviceLost,
     IndirectArgsBuffer,
   });
 
