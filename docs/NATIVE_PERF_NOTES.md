@@ -418,6 +418,14 @@ thread as the peaks, in bytes) shows how the GPU memory moves up to a stop: text
 evictable split, executor buffer bytes, Dawn allocator heaps allocated / used, GPU local usage, and LRU evictions since the previous row.
 Reporting only: it reads the budget's and the executor's counters and changes no budget or eviction decision.
 
+**I/O and wait timeline (#2419).** `runtime_diagnostics.io_timeline` in a browser boot report (columns + rows, one row a second, plus the boot
+milestones on the same clock) shows what the guest waited on while it loaded: file reads through the HTTPFS client (count, bytes, summed
+latency, peak reads in flight, errors), DirectStorage requests (submitted / completed / failed, bytes), guest `Sleep` and finite timed waits
+(count, requested vs actual ms, timed-out waits). Rows are changes per interval and come from `os/io_timeline.h`: any read or wait that finds
+a second elapsed takes the row (one relaxed load otherwise), and the runtime-diagnostics poll takes one too, so there is no extra thread.
+`digest.txt` prints the run total and the totals between `FIRST_PRESENT` and `BINK_OPEN` (rows cut by a milestone count pro rata). Infinite
+waits are not recorded, so a thread parked on an event shows only in the gap between the rows' wait time and the interval. Reporting only.
+
 **Other open items on the same loop:** unresolved bindings (shaders side, Marc): 50,547 after #2638; #2654 (lossless per-stage binding
 compaction) landed. A cold Dawn cache adds ~9 GiB of private memory outside the live-stop window (#2629 bounds the compile burst).
 
