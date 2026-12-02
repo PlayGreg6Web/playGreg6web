@@ -1628,6 +1628,62 @@ static void test_stall_compensation() {
     ResetHostStallForTesting();
 }
 
+// #2419: guest threads blocked on host GPU work freeze the guest clock while they wait.
+static void test_gpu_wait_clock_freeze() {
+    using namespace playgta6::os::win32;
+    constexpr int64_t ms = 1'000'000LL;
+    ResetHostStallForTesting();
+    SetHostGpuWaitCompensation(100 * ms, 10'000 * ms);
+    const auto at = [](int64_t raw_ms) { return GuestClockNsAtForTesting(raw_ms * 1'000'000LL) / 1'000'000LL; };
+    CHECK(at(1000) == 1000);
+    // One long wait: the first 100 ms count, then the clock holds still.
+    const int64_t a = BeginHostGpuWaitAtForTesting(1000 * ms);
+    CHECK(a >= 0);
+    CHECK(at(1050) == 1050);
+    CHECK(at(1100) == 1100);
+    CHECK(at(5000) == 1100);
+    // A second wait overlapping the first: the freeze continues until the last one ends.
+    const int64_t b = BeginHostGpuWaitAtForTesting(2000 * ms);
+    EndHostGpuWaitAtForTesting(a, 6000 * ms);
+    CHECK(at(6000) == 1100);
+    CHECK(at(7000) == 1100);
+    EndHostGpuWaitAtForTesting(b, 8000 * ms);
+    CHECK(at(8000) == 1100);
+    CHECK(at(9000) == 2100);
+    CHECK(TotalHostGpuWaitNs() == 6900 * ms);
+    CHECK(ActiveHostGpuWaits() == 0);
+    // A wait shorter than the threshold changes nothing.
+    const int64_t c = BeginHostGpuWaitAtForTesting(10'000 * ms);
+    EndHostGpuWaitAtForTesting(c, 10'050 * ms);
+    CHECK(at(10'100) - at(9000) == 1100);
+    // A wait that never ends: the clock runs again after max_freeze, continuously.
+    const int64_t d = BeginHostGpuWaitAtForTesting(20'000 * ms);
+    const int64_t held = at(20'100);
+    CHECK(at(30'100) == held);
+    CHECK(at(30'600) == held + 500);
+    const int64_t before_end = at(40'000);
+    EndHostGpuWaitAtForTesting(d, 40'000 * ms);
+    CHECK(at(40'000) == before_end);
+    CHECK(at(41'000) == before_end + 1000);
+    // Off: waits are not tracked.
+    SetHostGpuWaitCompensation(0, kHostGpuWaitMaxFreezeNs);
+    CHECK(BeginHostGpuWaitAtForTesting(50'000 * ms) == -1);
+    CHECK(ActiveHostGpuWaits() == 0);
+    // Live waits on the real clock keep QueryPerformanceCounter monotonic.
+    SetHostGpuWaitCompensation(kHostGpuWaitThresholdNs, kHostGpuWaitMaxFreezeNs);
+    ResetHostStallForTesting();
+    int64_t q0 = 0;
+    QueryPerformanceCounter(&q0);
+    {
+        HostGpuWaitScope wait;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    int64_t q1 = 0;
+    QueryPerformanceCounter(&q1);
+    CHECK(q1 >= q0);
+    ResetHostStallForTesting();
+}
+
 static void test_httpfs_stat_cache_and_invalidation() {
     using playgta6::os::HttpfsMailbox;
     using playgta6::os::HttpfsMailboxClient;
@@ -2234,6 +2290,7 @@ static void test_perf_hotpaths_and_concurrency() {
 
 int main() {
     test_stall_compensation();
+    test_gpu_wait_clock_freeze();
     test_httpfs_size_cache();
     test_httpfs_stat_cache_and_invalidation();
     test_concurrent_handles_and_spin_cs();

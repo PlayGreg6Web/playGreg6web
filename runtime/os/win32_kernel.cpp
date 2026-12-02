@@ -82,7 +82,15 @@ struct alignas(64) StallClockState {
     std::atomic<uint64_t> seq{0};       // even = stable, odd = update in progress
     std::atomic<int64_t> stall_ns{0};
     std::atomic<int64_t> floor_ns{0};
+    // Live GPU waits: the clock freezes at raw time freeze_at_ns (earliest active wait's start +
+    // threshold; INT64_MAX: none) for at most max_freeze_ns.
+    std::atomic<int64_t> freeze_at_ns{INT64_MAX};
+    std::atomic<int64_t> max_freeze_ns{kHostGpuWaitMaxFreezeNs};
     std::mutex write_mutex;
+    // Guarded by write_mutex.
+    std::multiset<int64_t> gpu_wait_starts;
+    int64_t gpu_wait_threshold_ns = kHostGpuWaitThresholdNs;
+    std::atomic<int64_t> gpu_wait_hidden_ns{0};
 };
 #ifdef _MSC_VER
 #pragma warning(pop)
@@ -107,6 +115,15 @@ inline void clock_retry_pause() noexcept {
 #endif
 }
 
+// Raw elapsed time with the live GPU-wait freeze applied: flat from `freeze_at` for at most
+// `max_freeze`, then running again (shifted by max_freeze). Continuous and non-decreasing.
+inline int64_t frozen_elapsed(int64_t elapsed, int64_t freeze_at, int64_t max_freeze) noexcept {
+    if (elapsed <= freeze_at) [[likely]] {
+        return elapsed;
+    }
+    return elapsed - freeze_at > max_freeze ? elapsed - max_freeze : freeze_at;
+}
+
 // Guest-visible nanoseconds since process start, minus compensated host stalls; never regresses.
 int64_t guest_clock_ns() {
     StallClockState& sc = stall_clock();
@@ -118,10 +135,12 @@ int64_t guest_clock_ns() {
         }
         const int64_t stall_ns = sc.stall_ns.load(std::memory_order_relaxed);
         const int64_t floor_ns = sc.floor_ns.load(std::memory_order_relaxed);
+        const int64_t freeze_at = sc.freeze_at_ns.load(std::memory_order_relaxed);
+        const int64_t max_freeze = sc.max_freeze_ns.load(std::memory_order_relaxed);
         const int64_t elapsed = raw_elapsed_ns();
         std::atomic_thread_fence(std::memory_order_acquire);
         if (sc.seq.load(std::memory_order_relaxed) == seq1) [[likely]] {
-            const int64_t ns = elapsed - stall_ns;
+            const int64_t ns = frozen_elapsed(elapsed, freeze_at, max_freeze) - stall_ns;
             return ns < floor_ns ? floor_ns : ns;
         }
     }
@@ -2970,7 +2989,9 @@ void ReportHostStall(int64_t stall_ns) {
     sc.seq.store(seq + 1, std::memory_order_release);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const int64_t old_stall = sc.stall_ns.load(std::memory_order_relaxed);
-    const int64_t elapsed_now = raw_elapsed_ns();
+    const int64_t elapsed_now =
+        frozen_elapsed(raw_elapsed_ns(), sc.freeze_at_ns.load(std::memory_order_relaxed),
+                       sc.max_freeze_ns.load(std::memory_order_relaxed));
     const int64_t candidate_floor = elapsed_now > old_stall ? elapsed_now - old_stall : 0;
     const int64_t prev_floor = sc.floor_ns.load(std::memory_order_relaxed);
     if (candidate_floor > prev_floor) {
@@ -2984,6 +3005,122 @@ int64_t TotalHostStallNs() {
     return stall_clock().stall_ns.load(std::memory_order_acquire);
 }
 
+namespace {
+
+// Moves the freeze point to the earliest active wait and re-anchors stall_ns so the guest clock
+// keeps its value at `now`. Called with write_mutex held and seq odd.
+int64_t retarget_gpu_freeze_locked(StallClockState& sc, int64_t now) {
+    const int64_t max_freeze = sc.max_freeze_ns.load(std::memory_order_relaxed);
+    const int64_t old_freeze = sc.freeze_at_ns.load(std::memory_order_relaxed);
+    const int64_t new_freeze = sc.gpu_wait_starts.empty() || sc.gpu_wait_threshold_ns <= 0
+                                   ? INT64_MAX
+                                   : *sc.gpu_wait_starts.begin() + sc.gpu_wait_threshold_ns;
+    if (new_freeze == old_freeze) {
+        return 0;
+    }
+    // A wait that ends (or a later one taking over) can only move the freeze later: hidden >= 0.
+    const int64_t hidden = frozen_elapsed(now, new_freeze, max_freeze) - frozen_elapsed(now, old_freeze, max_freeze);
+    sc.stall_ns.store(sc.stall_ns.load(std::memory_order_relaxed) + hidden, std::memory_order_relaxed);
+    sc.gpu_wait_hidden_ns.fetch_add(hidden, std::memory_order_relaxed);
+    sc.freeze_at_ns.store(new_freeze, std::memory_order_relaxed);
+    return hidden;
+}
+
+// raw_ns < 0: sample the host clock inside the update (after seq turns odd, as ReportHostStall).
+int64_t begin_gpu_wait(int64_t raw_ns) {
+    StallClockState& sc = stall_clock();
+    std::lock_guard<std::mutex> guard(sc.write_mutex);
+    if (sc.gpu_wait_threshold_ns <= 0) {
+        return -1;
+    }
+    const uint64_t seq = sc.seq.load(std::memory_order_relaxed);
+    sc.seq.store(seq + 1, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const int64_t now = raw_ns >= 0 ? raw_ns : raw_elapsed_ns();
+    sc.gpu_wait_starts.insert(now);
+    (void)retarget_gpu_freeze_locked(sc, now);
+    sc.seq.store(seq + 2, std::memory_order_release);
+    return now;
+}
+
+// Returns the guest time this end hid (banked frozen time), 0 when the clock was not frozen.
+int64_t end_gpu_wait(int64_t token, int64_t raw_ns) {
+    if (token < 0) {
+        return 0;
+    }
+    StallClockState& sc = stall_clock();
+    std::lock_guard<std::mutex> guard(sc.write_mutex);
+    const auto it = sc.gpu_wait_starts.find(token);
+    if (it == sc.gpu_wait_starts.end()) {
+        return 0;  // reset (tests) or switched off while waiting
+    }
+    const uint64_t seq = sc.seq.load(std::memory_order_relaxed);
+    sc.seq.store(seq + 1, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const int64_t now = raw_ns >= 0 ? raw_ns : raw_elapsed_ns();
+    sc.gpu_wait_starts.erase(it);
+    const int64_t hidden = retarget_gpu_freeze_locked(sc, now);
+    sc.seq.store(seq + 2, std::memory_order_release);
+    return hidden;
+}
+
+}  // namespace
+
+void SetHostGpuWaitCompensation(int64_t threshold_ns, int64_t max_freeze_ns) {
+    StallClockState& sc = stall_clock();
+    std::lock_guard<std::mutex> guard(sc.write_mutex);
+    const uint64_t seq = sc.seq.load(std::memory_order_relaxed);
+    sc.seq.store(seq + 1, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const int64_t now = raw_elapsed_ns();
+    // Bank the freeze so far under the old settings, then apply the new ones from `now`.
+    sc.gpu_wait_starts.clear();
+    (void)retarget_gpu_freeze_locked(sc, now);
+    sc.gpu_wait_threshold_ns = threshold_ns;
+    sc.max_freeze_ns.store(max_freeze_ns > 0 ? max_freeze_ns : 0, std::memory_order_relaxed);
+    sc.seq.store(seq + 2, std::memory_order_release);
+}
+
+int64_t BeginHostGpuWait() {
+    return begin_gpu_wait(-1);
+}
+
+void EndHostGpuWait(int64_t token) {
+    if (const int64_t hidden = end_gpu_wait(token, -1); hidden >= 1'000'000'000LL) {
+        std::fprintf(stderr, "[gpu-wait] guest clock held %.1f s for a host GPU wait (total %.1f s)
+",
+                     static_cast<double>(hidden) / 1e9, static_cast<double>(TotalHostGpuWaitNs()) / 1e9);
+    }
+}
+
+int64_t TotalHostGpuWaitNs() {
+    return stall_clock().gpu_wait_hidden_ns.load(std::memory_order_relaxed);
+}
+
+uint32_t ActiveHostGpuWaits() {
+    StallClockState& sc = stall_clock();
+    std::lock_guard<std::mutex> guard(sc.write_mutex);
+    return static_cast<uint32_t>(sc.gpu_wait_starts.size());
+}
+
+int64_t BeginHostGpuWaitAtForTesting(int64_t raw_ns) {
+    return begin_gpu_wait(raw_ns);
+}
+
+void EndHostGpuWaitAtForTesting(int64_t token, int64_t raw_ns) {
+    (void)end_gpu_wait(token, raw_ns);
+}
+
+int64_t GuestClockNsAtForTesting(int64_t raw_ns) {
+    StallClockState& sc = stall_clock();
+    std::lock_guard<std::mutex> guard(sc.write_mutex);
+    const int64_t ns = frozen_elapsed(raw_ns, sc.freeze_at_ns.load(std::memory_order_relaxed),
+                                      sc.max_freeze_ns.load(std::memory_order_relaxed)) -
+                       sc.stall_ns.load(std::memory_order_relaxed);
+    const int64_t floor_ns = sc.floor_ns.load(std::memory_order_relaxed);
+    return ns < floor_ns ? floor_ns : ns;
+}
+
 void ResetHostStallForTesting() {
     StallClockState& sc = stall_clock();
     std::lock_guard<std::mutex> guard(sc.write_mutex);
@@ -2991,6 +3128,9 @@ void ResetHostStallForTesting() {
     sc.seq.store(seq + 1, std::memory_order_release);
     sc.stall_ns.store(0, std::memory_order_relaxed);
     sc.floor_ns.store(0, std::memory_order_relaxed);
+    sc.gpu_wait_starts.clear();
+    sc.freeze_at_ns.store(INT64_MAX, std::memory_order_relaxed);
+    sc.gpu_wait_hidden_ns.store(0, std::memory_order_relaxed);
     sc.seq.store(0, std::memory_order_release);
 }
 

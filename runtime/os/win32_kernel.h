@@ -405,6 +405,39 @@ private:
     std::chrono::steady_clock::time_point start_;
 };
 
+// Live GPU-wait compensation (#2419): HostStallScope subtracts a stall only once it ends, so a guest
+// watchdog thread that samples the clock during a long stall still sees it pass. A guest thread
+// blocked in the runtime on host GPU work (a fence event or null-event fence wait, packet-ring
+// backpressure in wgpu_submit) instead freezes the guest clock for every thread while it waits:
+// once a wait has lasted `threshold_ns` the clock stops, until the wait ends or has been frozen for
+// `max_freeze_ns` (so a GPU that never answers still trips the title's hang watchdog). Overlapping
+// waits freeze the union of their frozen intervals; the clock stays continuous and monotonic. On a
+// console these waits are frame-sized: only the browser's shader/pipeline compile stalls are hidden.
+// threshold_ns <= 0 switches it off. PG6_GPU_WAIT_STALL_MS overrides the threshold (0: off).
+constexpr int64_t kHostGpuWaitThresholdNs = 100'000'000LL;
+constexpr int64_t kHostGpuWaitMaxFreezeNs = 180'000'000'000LL;
+void SetHostGpuWaitCompensation(int64_t threshold_ns, int64_t max_freeze_ns);
+int64_t BeginHostGpuWait();  // token for EndHostGpuWait; -1 when off
+void EndHostGpuWait(int64_t token);
+int64_t TotalHostGpuWaitNs();  // guest time hidden by GPU waits so far
+uint32_t ActiveHostGpuWaits();
+// The same operations at an explicit host time (ns since process start), for clock unit tests.
+int64_t BeginHostGpuWaitAtForTesting(int64_t raw_ns);
+void EndHostGpuWaitAtForTesting(int64_t token, int64_t raw_ns);
+int64_t GuestClockNsAtForTesting(int64_t raw_ns);
+
+// RAII: one host GPU wait (see BeginHostGpuWait).
+class HostGpuWaitScope {
+public:
+    HostGpuWaitScope() : token_(BeginHostGpuWait()) {}
+    ~HostGpuWaitScope() { EndHostGpuWait(token_); }
+    HostGpuWaitScope(const HostGpuWaitScope&) = delete;
+    HostGpuWaitScope& operator=(const HostGpuWaitScope&) = delete;
+
+private:
+    int64_t token_;
+};
+
 uint32_t GetLastError();
 void SetLastError(uint32_t error_code);
 

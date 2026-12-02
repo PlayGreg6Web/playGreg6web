@@ -71,6 +71,10 @@ bool event_trace_enabled(Handle handle);
 bool event_trace_any();
 // Extra trace line for a traced handle (e.g. a fence wait registered on it).
 void event_trace_note(const char* op, Handle handle, const char* detail);
+// #2419: a fence wait was registered on (armed) or fired/dropped from (disarmed) this event. While
+// armed, a guest thread blocking on it counts as a host GPU wait for the guest clock
+// (HostGpuWaitScope in win32_kernel.h).
+void note_gpu_fence_event(Handle handle, bool armed);
 
 // Blocked-wait diagnostics (#2419): the boot installs a guest symbolizer ("sub_X+0x..", "" when the
 // address is not in lifted code) and its clock (boot ms), so blocked_waits_json / blocked_sync_json

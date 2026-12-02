@@ -7,6 +7,7 @@
 
 #include "os/httpfs_mailbox.h"
 #include "os/threading.h"
+#include "os/win32_kernel.h"
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
@@ -211,6 +212,8 @@ void wgpu_submit(const uint8_t* data, size_t len) {
         observer(data, len);
     }
 #ifdef __EMSCRIPTEN__
+    // Blocks on packet-ring backpressure while the GPU worker is behind (#2419): host time only.
+    win32::HostGpuWaitScope gpu_wait;
     host_wgpu_submit(data, len);
 #else
     (void)data;

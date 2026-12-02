@@ -863,6 +863,9 @@ public:
     std::atomic<int64_t> last_signal_ns{0};  // steady clock, 0 = never
     std::atomic<uint32_t> last_signal_tid{0};
     std::atomic<uint64_t> last_signal_caller{0};
+    // Fence waits registered on this event (ID3D12Fence::SetEventOnCompletion, #2419): a guest
+    // thread blocked on it waits for host GPU work (HostGpuWaitScope).
+    std::atomic<int32_t> gpu_fence_arms{0};
 };
 
 namespace {
@@ -1097,6 +1100,12 @@ int64_t steady_ns() {
 }
 
 }  // namespace
+
+void note_gpu_fence_event(Handle handle, bool armed) {
+    if (auto object = lookup_dispatcher_object(handle)) {
+        object->gpu_fence_arms.fetch_add(armed ? 1 : -1, std::memory_order_relaxed);
+    }
+}
 
 void DispatcherObject::note_signal(bool had_waiters) {
     if (had_waiters || wait_profile_on()) {
@@ -1487,6 +1496,11 @@ uint32_t wait_for_single_object(Handle handle, uint32_t timeout_ms) {
     const Clock::time_point deadline =
         infinite ? Clock::time_point::max() : now + std::chrono::milliseconds(timeout_ms);
 
+    std::optional<HostGpuWaitScope> gpu_wait;
+    if (object->gpu_fence_arms.load(std::memory_order_relaxed) > 0) {
+        gpu_wait.emplace();
+    }
+
     spin_for_single_signal(*object, initial_seq, infinite, now, deadline);
 
     ScopedWaitBlock scoped_block(thread_id, false);
@@ -1681,6 +1695,16 @@ uint32_t wait_for_objects(uint32_t count,
                     SetLastError(ERROR_INVALID_PARAMETER);
                     return WAIT_FAILED;
                 }
+            }
+        }
+    }
+
+    std::optional<HostGpuWaitScope> gpu_wait;
+    if (timeout_ms != 0) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (objects[i]->gpu_fence_arms.load(std::memory_order_relaxed) > 0) {
+                gpu_wait.emplace();
+                break;
             }
         }
     }

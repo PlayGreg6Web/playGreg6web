@@ -258,6 +258,11 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
     if (readback_release_ms != 0) {
         readback_gate_->set_release_on_timeout(true, std::chrono::milliseconds(readback_release_ms));
     }
+    // #2419: guest waits on host GPU work past this freeze the guest clock (0: off).
+    if (const char* env = std::getenv("PG6_GPU_WAIT_STALL_MS"); env != nullptr && env[0] != ' ') {
+        os::win32::SetHostGpuWaitCompensation(
+            static_cast<int64_t>(std::strtoull(env, nullptr, 10)) * 1'000'000LL, os::win32::kHostGpuWaitMaxFreezeNs);
+    }
     // The title creates constant-buffer views at 16-byte aligned addresses and sizes (Xbox; PC
     // D3D12 requires 256).
     heaps_.set_cbv_alignment(16);
@@ -2891,6 +2896,9 @@ Fence::~Fence() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         destroyed_ = true;
+        for (const auto& [value, handle] : waits_) {
+            os::win32::note_gpu_fence_event(handle, false);
+        }
         waits_.clear();
     }
     cv_.notify_all();
@@ -2933,6 +2941,7 @@ HResult Fence::SetEventOnCompletion(uint64_t value, uint64_t event_handle) {
     if (event_handle == 0) {
         // D3D12: a null event blocks synchronously until the fence reaches `value`.
         if (value_.load(std::memory_order_acquire) < value) {
+            os::win32::HostGpuWaitScope gpu_wait;  // #2419: host GPU work, not guest time
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait(lock, [&] { return value_.load(std::memory_order_acquire) >= value || destroyed_; });
         }
@@ -2945,6 +2954,7 @@ HResult Fence::SetEventOnCompletion(uint64_t value, uint64_t event_handle) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (value_.load(std::memory_order_acquire) < value) {
             waits_.emplace(value, event_handle);
+            os::win32::note_gpu_fence_event(event_handle, true);
             if (os::win32::event_trace_enabled(event_handle)) {
                 char detail[96];
                 std::snprintf(detail, sizeof(detail), "fence=%p wants %llu, executed %llu", static_cast<void*>(this),
@@ -3063,6 +3073,7 @@ void Fence::fire_events_locked(std::vector<uint64_t>* to_set) {
     auto end = waits_.upper_bound(v);
     for (auto it = waits_.begin(); it != end; ++it) {
         to_set->push_back(it->second);
+        os::win32::note_gpu_fence_event(it->second, false);
     }
     waits_.erase(waits_.begin(), end);
 }
