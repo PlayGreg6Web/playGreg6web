@@ -350,8 +350,8 @@ function createMockDevice(opts = {}) {
 
 test('Wave-5 #1: enableShadowBufferReplay=false skips WriteBuffer shadow copies while replaying creation packets & >512 bind groups across device.lost with 0 unknown bind group errors', async () => {
   assert.equal(REPLAY_LOG_MAX_ENTRIES, 262144);
-  assert.equal(REPLAY_LOG_MAX_BYTES, 256 * 1024 * 1024);
-  assert.equal(REPLAY_LOG_MAX_BIND_GROUPS, 65536);
+  assert.equal(REPLAY_LOG_MAX_BYTES, 64 * 1024 * 1024);
+  assert.equal(REPLAY_LOG_MAX_BIND_GROUPS, 16384);
 
   // 1a. Standalone WgpuCommandProcessor defaults to shadowBufferReplayEnabled = true for unit tests.
   const standaloneEnv = createMockDevice();

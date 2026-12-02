@@ -44,16 +44,29 @@
   const REPLAY_SHADOW_BUFFER_MAX_BYTES = 2 * 1024 * 1024;
   const REPLAY_SHADOW_TOTAL_MAX_BYTES = 64 * 1024 * 1024;
   const REPLAY_LOG_MAX_ENTRIES = 262144;
-  const REPLAY_LOG_MAX_BYTES = 256 * 1024 * 1024;
-  const REPLAY_LOG_MAX_BIND_GROUPS = 65536;
+  const REPLAY_LOG_MAX_BYTES = 64 * 1024 * 1024;
+  const REPLAY_LOG_MAX_BIND_GROUPS = 16384;
   const BALANCED_REPLAY_LOG_MAX_ENTRIES = 196608;
-  const BALANCED_REPLAY_LOG_MAX_BYTES = 128 * 1024 * 1024;
-  const BALANCED_REPLAY_LOG_MAX_BIND_GROUPS = 49152;
+  const BALANCED_REPLAY_LOG_MAX_BYTES = 48 * 1024 * 1024;
+  const BALANCED_REPLAY_LOG_MAX_BIND_GROUPS = 12288;
   const LOW_RAM_REPLAY_LOG_MAX_ENTRIES = 131072;
-  const LOW_RAM_REPLAY_LOG_MAX_BYTES = 64 * 1024 * 1024;
-  const LOW_RAM_REPLAY_LOG_MAX_BIND_GROUPS = 32768;
+  const LOW_RAM_REPLAY_LOG_MAX_BYTES = 32 * 1024 * 1024;
+  const LOW_RAM_REPLAY_LOG_MAX_BIND_GROUPS = 8192;
   const REPLAY_ASYNC_CHUNK_SIZE = 24;
   const REPLAY_PHASE_COUNT = 5;
+
+  // Compact numeric dependency-key encoding (`depKind * 2^32 + resourceId`) for O(1) dead
+  // bind-group pruning on resource destroy or overwrite without per-lookup string allocations.
+  const REPLAY_DEP_KEY_STRIDE = 0x100000000;
+  const REPLAY_DEP_KIND_BUFFER = 1;
+  const REPLAY_DEP_KIND_TEXTURE = 2;
+  const REPLAY_DEP_KIND_SAMPLER = 3;
+  const REPLAY_DEP_KIND_LAYOUT = 4;
+  const REPLAY_DEP_KIND_PIPELINE = 5;
+  const REPLAY_BIND_RESOURCE_TYPE_BUFFER = 0;
+  const REPLAY_BIND_RESOURCE_TYPE_TEXTURE_VIEW = 1;
+  const REPLAY_BIND_RESOURCE_TYPE_SAMPLER = 2;
+  const REPLAY_MAX_BIND_GROUP_ENTRIES = 4096;
 
   function resolveReplayLogLimitsForProfile(memoryProfile, perfProfileName) {
     const memNorm =
@@ -131,6 +144,229 @@
       const remaining = existing.values().next().value;
       idx.set(id, remaining);
     }
+  }
+
+  function makeReplayDepKey(depKind, resourceId) {
+    return depKind * REPLAY_DEP_KEY_STRIDE + (resourceId >>> 0);
+  }
+
+  function addReplayBindGroupDepEdge(processor, depKey, bgId) {
+    let depMap = processor._replayDepToBindGroups;
+    if (!depMap) {
+      depMap = new Map();
+      processor._replayDepToBindGroups = depMap;
+    }
+    const existing = depMap.get(depKey);
+    if (existing === undefined) {
+      depMap.set(depKey, bgId);
+      return;
+    }
+    if (typeof existing === 'number') {
+      if (existing === bgId) {
+        return;
+      }
+      const set = new Set();
+      set.add(existing);
+      set.add(bgId);
+      depMap.set(depKey, set);
+      return;
+    }
+    existing.add(bgId);
+  }
+
+  function removeReplayBindGroupDepEdge(processor, depKey, bgId) {
+    const depMap = processor._replayDepToBindGroups;
+    if (!depMap || depMap.size === 0) {
+      return;
+    }
+    const existing = depMap.get(depKey);
+    if (existing === undefined) {
+      return;
+    }
+    if (typeof existing === 'number') {
+      if (existing === bgId) {
+        depMap.delete(depKey);
+      }
+      return;
+    }
+    existing.delete(bgId);
+    if (existing.size === 0) {
+      depMap.delete(depKey);
+    } else if (existing.size === 1) {
+      depMap.set(depKey, existing.values().next().value);
+    }
+  }
+
+  function unlinkReplayBindGroupDeps(processor, bgId) {
+    const fwd = processor._replayBindGroupDeps;
+    if (!fwd || fwd.size === 0) {
+      return;
+    }
+    const deps = fwd.get(bgId);
+    if (deps === undefined) {
+      return;
+    }
+    fwd.delete(bgId);
+    if (typeof deps === 'number') {
+      removeReplayBindGroupDepEdge(processor, deps, bgId);
+      return;
+    }
+    for (let i = 0; i < deps.length; i += 1) {
+      removeReplayBindGroupDepEdge(processor, deps[i], bgId);
+    }
+  }
+
+  function indexReplayBindGroupDeps(processor, bgId, opcode, view, payloadOffset, payloadBytes) {
+    unlinkReplayBindGroupDeps(processor, bgId);
+    if (payloadBytes < 16) {
+      return;
+    }
+
+    let firstDep = -1;
+    let depList = null;
+
+    const recordDep = (depKind, resId) => {
+      if (resId === 0) {
+        return;
+      }
+      const depKey = makeReplayDepKey(depKind, resId);
+      if (firstDep === -1) {
+        firstDep = depKey;
+        return;
+      }
+      if (depList === null) {
+        if (depKey === firstDep) {
+          return;
+        }
+        depList = [firstDep, depKey];
+        return;
+      }
+      for (let k = 0; k < depList.length; k += 1) {
+        if (depList[k] === depKey) {
+          return;
+        }
+      }
+      depList.push(depKey);
+    };
+
+    if (opcode === OPCODES_LOCAL.CREATE_BIND_GROUP2) {
+      const layoutId = view.getUint32(payloadOffset + 4, true);
+      if (layoutId > 0) {
+        recordDep(REPLAY_DEP_KIND_LAYOUT, layoutId);
+      }
+      const count = view.getUint32(payloadOffset + 8, true);
+      if (count > 0 && count <= REPLAY_MAX_BIND_GROUP_ENTRIES && 16 + count * 48 <= payloadBytes) {
+        for (let i = 0; i < count; i += 1) {
+          const entryOff = payloadOffset + 16 + i * 48;
+          const resType = view.getUint32(entryOff + 4, true);
+          const resId = view.getUint32(entryOff + 8, true);
+          if (resId === 0) {
+            continue;
+          }
+          if (resType === REPLAY_BIND_RESOURCE_TYPE_BUFFER) {
+            recordDep(REPLAY_DEP_KIND_BUFFER, resId);
+          } else if (resType === REPLAY_BIND_RESOURCE_TYPE_TEXTURE_VIEW) {
+            recordDep(REPLAY_DEP_KIND_TEXTURE, resId);
+          } else if (resType === REPLAY_BIND_RESOURCE_TYPE_SAMPLER) {
+            recordDep(REPLAY_DEP_KIND_SAMPLER, resId);
+          }
+        }
+      }
+    } else if (opcode === OPCODES_LOCAL.CREATE_BIND_GROUP) {
+      const pipelineOrLayoutId = view.getUint32(payloadOffset + 4, true);
+      if (pipelineOrLayoutId > 0) {
+        recordDep(REPLAY_DEP_KIND_PIPELINE, pipelineOrLayoutId);
+      }
+      const entryCount = view.getUint32(payloadOffset + 12, true);
+      if (
+        entryCount > 0 &&
+        entryCount <= REPLAY_MAX_BIND_GROUP_ENTRIES &&
+        16 + entryCount * 32 <= payloadBytes
+      ) {
+        for (let i = 0; i < entryCount; i += 1) {
+          const entryOff = payloadOffset + 16 + i * 32;
+          const resType = view.getUint32(entryOff + 4, true);
+          const resId = view.getUint32(entryOff + 8, true);
+          if (resId === 0) {
+            continue;
+          }
+          if (resType === REPLAY_BIND_RESOURCE_TYPE_BUFFER) {
+            recordDep(REPLAY_DEP_KIND_BUFFER, resId);
+          } else if (resType === REPLAY_BIND_RESOURCE_TYPE_TEXTURE_VIEW) {
+            recordDep(REPLAY_DEP_KIND_TEXTURE, resId);
+          } else if (resType === REPLAY_BIND_RESOURCE_TYPE_SAMPLER) {
+            recordDep(REPLAY_DEP_KIND_SAMPLER, resId);
+          }
+        }
+      }
+    }
+
+    if (firstDep === -1) {
+      return;
+    }
+
+    if (!processor._replayBindGroupDeps) {
+      processor._replayBindGroupDeps = new Map();
+    }
+    if (depList === null) {
+      processor._replayBindGroupDeps.set(bgId, firstDep);
+      addReplayBindGroupDepEdge(processor, firstDep, bgId);
+      return;
+    }
+    processor._replayBindGroupDeps.set(bgId, depList);
+    for (let i = 0; i < depList.length; i += 1) {
+      addReplayBindGroupDepEdge(processor, depList[i], bgId);
+    }
+  }
+
+  function removeDeadReplayBindGroupById(processor, bgId) {
+    unlinkReplayBindGroupDeps(processor, bgId);
+    const bgKey = `bindGroup:${bgId}`;
+    if (processor._replayBindGroupKeys) {
+      if (processor._replayBindGroupKeys.delete(bgId) && processor._replayBindGroupTailId === bgId) {
+        processor._replayBindGroupTailId = undefined;
+      }
+    }
+    removeReplayIdIndex(processor, bgId, bgKey);
+    if (
+      processor._bindGroupBudget &&
+      typeof processor._bindGroupBudget.forgetEvicted === 'function'
+    ) {
+      processor._bindGroupBudget.forgetEvicted(bgId);
+    }
+    const entry = processor._replayLog.get(bgKey);
+    if (!entry) {
+      return 0;
+    }
+    processor._replayLog.delete(bgKey);
+    const bytes = entry.payload.byteLength;
+    processor._replayLogBytes = Math.max(0, processor._replayLogBytes - bytes);
+    processor._replayBindGroupBytes = Math.max(0, (processor._replayBindGroupBytes || 0) - bytes);
+    processor._replayBindGroupPrunedCount = (processor._replayBindGroupPrunedCount || 0) + 1;
+    if (processor._replayAsyncActive && !processor._replayingResources) {
+      processor._replayAsyncDeltaKeys.delete(bgKey);
+    }
+    return 1;
+  }
+
+  function pruneReplayBindGroupsForDepKey(processor, depKey) {
+    const depMap = processor._replayDepToBindGroups;
+    if (!depMap || depMap.size === 0) {
+      return 0;
+    }
+    const stored = depMap.get(depKey);
+    if (stored === undefined) {
+      return 0;
+    }
+    depMap.delete(depKey);
+    if (typeof stored === 'number') {
+      return removeDeadReplayBindGroupById(processor, stored);
+    }
+    let pruned = 0;
+    for (const bgId of stored) {
+      pruned += removeDeadReplayBindGroupById(processor, bgId);
+    }
+    return pruned;
   }
 
   // opcode -> [resource kind, replay phase (1 = leaf resources ... 5 = bind groups)]
@@ -1438,6 +1674,7 @@
         replayedBufferWriteCount: processor._replayedBufferWriteCount,
         replayLogEntries: processor._replayLog.size,
         replayBindGroupEvictions: processor._replayBindGroupEvictions,
+        replayBindGroupPrunedCount: processor._replayBindGroupPrunedCount || 0,
         replayLogOverflowCount: processor._replayLogOverflowCount,
       };
     }
@@ -1488,6 +1725,12 @@
         processor._replayBindGroupKeys.clear();
         if (processor._replayKeysById) {
           processor._replayKeysById.clear();
+        }
+        if (processor._replayBindGroupDeps) {
+          processor._replayBindGroupDeps.clear();
+        }
+        if (processor._replayDepToBindGroups) {
+          processor._replayDepToBindGroups.clear();
         }
         processor._replayBindGroupTailId = undefined;
         processor._replayBindGroupBytes = 0;
@@ -1563,6 +1806,7 @@
         if (processor._replayBindGroupTailId === oldestId) {
           processor._replayBindGroupTailId = undefined;
         }
+        unlinkReplayBindGroupDeps(processor, oldestId);
         removeReplayIdIndex(processor, oldestId, oldestKey);
         if (
           processor._bindGroupBudget &&
@@ -1677,8 +1921,75 @@
         limits.maxBindGroups
       );
       processor._replayBindGroupKeys = new Map();
+      processor._replayBindGroupDeps = new Map();
+      processor._replayDepToBindGroups = new Map();
+      processor._replayBindGroupPrunedCount = 0;
       processor._replayBindGroupTailId = undefined;
       processor._replayLogOverflowCount = 0;
+    }
+
+    /**
+     * Prune dead or superseded bind-group replay entries that depend on `resourceId`.
+     * When `kind` is specified (e.g. `'buffer'`, `'texture'`, `'sampler'`, `'bindGroupLayout'`,
+     * `'renderPipeline'`, `'computePipeline'`), only bind groups referencing that exact resource
+     * kind + ID are pruned; when `kind` is omitted/null (full `DESTROY_RESOURCE`), all resource
+     * kinds for `resourceId` are pruned cleanly in O(1 + dead_dependents).
+     */
+    pruneReplayBindGroupsForResource(processor, resourceId, kind = null) {
+      if (
+        !processor ||
+        !processor._replayDepToBindGroups ||
+        processor._replayDepToBindGroups.size === 0
+      ) {
+        return 0;
+      }
+      const id = resourceId >>> 0;
+      if (id === 0) {
+        return 0;
+      }
+      if (kind === 'buffer') {
+        return pruneReplayBindGroupsForDepKey(
+          processor,
+          makeReplayDepKey(REPLAY_DEP_KIND_BUFFER, id)
+        );
+      }
+      if (kind === 'texture') {
+        return pruneReplayBindGroupsForDepKey(
+          processor,
+          makeReplayDepKey(REPLAY_DEP_KIND_TEXTURE, id)
+        );
+      }
+      if (kind === 'sampler') {
+        return pruneReplayBindGroupsForDepKey(
+          processor,
+          makeReplayDepKey(REPLAY_DEP_KIND_SAMPLER, id)
+        );
+      }
+      if (kind === 'bindGroupLayout') {
+        return (
+          pruneReplayBindGroupsForDepKey(
+            processor,
+            makeReplayDepKey(REPLAY_DEP_KIND_LAYOUT, id)
+          ) +
+          pruneReplayBindGroupsForDepKey(
+            processor,
+            makeReplayDepKey(REPLAY_DEP_KIND_PIPELINE, id)
+          )
+        );
+      }
+      if (kind === 'renderPipeline' || kind === 'computePipeline' || kind === 'pipeline') {
+        return pruneReplayBindGroupsForDepKey(
+          processor,
+          makeReplayDepKey(REPLAY_DEP_KIND_PIPELINE, id)
+        );
+      }
+      return (
+        pruneReplayBindGroupsForDepKey(processor, makeReplayDepKey(REPLAY_DEP_KIND_BUFFER, id)) +
+        pruneReplayBindGroupsForDepKey(processor, makeReplayDepKey(REPLAY_DEP_KIND_TEXTURE, id)) +
+        pruneReplayBindGroupsForDepKey(processor, makeReplayDepKey(REPLAY_DEP_KIND_SAMPLER, id)) +
+        pruneReplayBindGroupsForDepKey(processor, makeReplayDepKey(REPLAY_DEP_KIND_LAYOUT, id)) +
+        pruneReplayBindGroupsForDepKey(processor, makeReplayDepKey(REPLAY_DEP_KIND_PIPELINE, id))
+      );
     }
 
     recordReplayPacket(processor, opcode, view, payloadOffset, payloadBytes) {
@@ -1709,6 +2020,7 @@
         processor._replayLogBytes = Math.max(0, processor._replayLogBytes - prevBytes);
         removeReplayIdIndex(processor, id, key);
         if (kind === 'bindGroup') {
+          unlinkReplayBindGroupDeps(processor, id);
           processor._replayBindGroupKeys.delete(id);
           if (processor._replayBindGroupTailId === id) {
             processor._replayBindGroupTailId = undefined;
@@ -1717,6 +2029,17 @@
             0,
             (processor._replayBindGroupBytes || 0) - prevBytes
           );
+        } else if (
+          kind === 'buffer' ||
+          kind === 'texture' ||
+          kind === 'sampler' ||
+          kind === 'bindGroupLayout' ||
+          kind === 'renderPipeline' ||
+          kind === 'computePipeline'
+        ) {
+          // Re-creating a GPU resource invalidates the prior GPU object, so any recorded
+          // bind groups referencing the superseded resource ID are dead and pruned cleanly.
+          this.pruneReplayBindGroupsForResource(processor, id, kind);
         }
       }
       if (kind === 'buffer') {
@@ -1771,6 +2094,7 @@
         processor._replayBindGroupKeys.set(id, key);
         processor._replayBindGroupTailId = id;
         processor._replayBindGroupBytes = (processor._replayBindGroupBytes || 0) + payloadBytes;
+        indexReplayBindGroupDeps(processor, id, opcode, view, payloadOffset, payloadBytes);
       }
       if (processor._replayAsyncActive && !processor._replayingResources) {
         processor._replayAsyncDeltaKeys.add(key);
@@ -1861,6 +2185,8 @@
       if (processor._replayBindGroupKeys.delete(id) && processor._replayBindGroupTailId === id) {
         processor._replayBindGroupTailId = undefined;
       }
+      unlinkReplayBindGroupDeps(processor, id);
+      this.pruneReplayBindGroupsForResource(processor, id, null);
       processor._dropShadowBuffer(id);
       if (processor._replayAsyncActive && !processor._replayingResources) {
         processor._replayAsyncDestroyedIds.add(id);
@@ -2370,6 +2696,7 @@
         replayLogMaxBindGroups: processor._replayLogMaxBindGroups,
         replayLogOverflowCount: processor._replayLogOverflowCount,
         replayBindGroupEvictions: processor._replayBindGroupEvictions,
+        replayBindGroupPrunedCount: processor._replayBindGroupPrunedCount || 0,
         shadowBufferCount: shadowCount,
         shadowBufferBytes: processor._shadowBufferBytes,
         shadowBufferEvictions: processor._shadowBufferEvictions,
