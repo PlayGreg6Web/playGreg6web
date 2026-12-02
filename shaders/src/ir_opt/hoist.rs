@@ -25,7 +25,8 @@ use naga::{
 
 use super::ir_helpers::{
     compute_escaped_locals, compute_local_ptr_origins, exprs_same_or_bit_equal_literal,
-    is_emittable_expr, remap_block_exprs, remap_expr_children, visit_expr_children,
+    is_emittable_expr, is_safe_wgsl_f32_literal, remap_block_exprs, remap_expr_children,
+    visit_expr_children,
 };
 use super::type_infer::infer_all_expr_types;
 use super::{IrOptStats, ModuleContext};
@@ -69,7 +70,7 @@ fn canonicalize_storage_array_length_chain(
     None
 }
 
-fn collect_emitted_handles_in_order(block: &Block, out: &mut Vec<Handle<Expression>>) {
+pub(super) fn collect_emitted_handles_in_order(block: &Block, out: &mut Vec<Handle<Expression>>) {
     for stmt in block.iter() {
         match stmt {
             Statement::Emit(range) => {
@@ -101,7 +102,7 @@ fn collect_emitted_handles_in_order(block: &Block, out: &mut Vec<Handle<Expressi
 /// Shared block rewriter for arena-rebuilding hoisting passes:
 /// filters out `dropped_emits` from `Statement::Emit`, optionally drops matched `Statement::Call`s,
 /// groups surviving handles into maximal contiguous `Range`s, and remaps all statement handles.
-fn rewrite_block_after_hoist(
+pub(super) fn rewrite_block_after_hoist(
     block: &mut Block,
     old_to_new: &[Handle<Expression>],
     dropped_emits: &[bool],
@@ -245,7 +246,7 @@ fn rewrite_block_after_hoist(
 }
 
 /// Push maximal contiguous `Statement::Emit` ranges for `handles` into `out`.
-fn push_contiguous_emits(out: &mut Block, handles: &[Handle<Expression>]) {
+pub(super) fn push_contiguous_emits(out: &mut Block, handles: &[Handle<Expression>]) {
     let mut i = 0;
     while i < handles.len() {
         let first = handles[i];
@@ -548,10 +549,17 @@ pub(super) fn hoist_dispatch_invariant_array_lengths(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ConstCallArg {
+    U32(u32),
+    I32(i32),
+    /// Bit-exact IEEE-754 `f32` bits (`f.to_bits()`) so `-0.0` vs `+0.0` never collide.
+    F32(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ConstCallKey {
     callee: Handle<Function>,
-    is_u32: bool,
-    bits: u32,
+    arg: ConstCallArg,
 }
 
 fn collect_pure_const_calls(
@@ -574,14 +582,18 @@ fn collect_pure_const_calls(
                 let key = match func.expressions[arguments[0]] {
                     Expression::Literal(Literal::U32(u)) => Some(ConstCallKey {
                         callee: *function,
-                        is_u32: true,
-                        bits: u,
+                        arg: ConstCallArg::U32(u),
                     }),
                     Expression::Literal(Literal::I32(i)) => Some(ConstCallKey {
                         callee: *function,
-                        is_u32: false,
-                        bits: i as u32,
+                        arg: ConstCallArg::I32(i),
                     }),
+                    Expression::Literal(Literal::F32(f)) if is_safe_wgsl_f32_literal(f) => {
+                        Some(ConstCallKey {
+                            callee: *function,
+                            arg: ConstCallArg::F32(f.to_bits()),
+                        })
+                    }
                     _ => None,
                 };
                 if let Some(k) = key {
@@ -655,10 +667,10 @@ pub(super) fn deduplicate_pure_const_helper_calls(
         HashMap::with_capacity(dedup_keys.len());
 
     for &key in &dedup_keys {
-        let lit = if key.is_u32 {
-            Literal::U32(key.bits)
-        } else {
-            Literal::I32(key.bits as i32)
+        let lit = match key.arg {
+            ConstCallArg::U32(u) => Literal::U32(u),
+            ConstCallArg::I32(i) => Literal::I32(i),
+            ConstCallArg::F32(bits) => Literal::F32(f32::from_bits(bits)),
         };
         let lit_h = new_exprs.append(Expression::Literal(lit), Span::UNDEFINED);
         let res_h = new_exprs.append(Expression::CallResult(key.callee), Span::UNDEFINED);

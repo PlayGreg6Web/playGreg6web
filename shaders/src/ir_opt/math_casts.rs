@@ -359,6 +359,7 @@ pub(super) fn simplify_math_expr(
     result_ty: Option<&TypeInner>,
     resolved: &[Option<TypeInner>],
     pure: &[bool],
+    known_zero: &[u32],
     func: &Function,
     safe_to_become_literal: &impl Fn(Literal) -> bool,
     safe_to_redirect_to: &impl Fn(Handle<Expression>) -> bool,
@@ -470,6 +471,33 @@ pub(super) fn simplify_math_expr(
             {
                 return Some(Rewrite::Redirect(arg, RewriteKind::MathFold));
             }
+            // Idempotent nested integer `min(min(a, b), b) -> min(a, b)` (NEVER float!).
+            if let Expression::Math {
+                fun: MathFunction::Min,
+                arg: ia,
+                arg1: Some(ib),
+                arg2: None,
+                arg3: None,
+            } = exprs[arg]
+                && (rhs == ia || rhs == ib)
+                && resolved[arg.index()].as_ref() == Some(res_ty)
+                && safe_to_redirect_to(arg)
+            {
+                return Some(Rewrite::Redirect(arg, RewriteKind::MathFold));
+            }
+            if let Expression::Math {
+                fun: MathFunction::Min,
+                arg: ia,
+                arg1: Some(ib),
+                arg2: None,
+                arg3: None,
+            } = exprs[rhs]
+                && (arg == ia || arg == ib)
+                && resolved[rhs.index()].as_ref() == Some(res_ty)
+                && safe_to_redirect_to(rhs)
+            {
+                return Some(Rewrite::Redirect(rhs, RewriteKind::MathFold));
+            }
             // Scalar `u32` bounds identities.
             if res_vec.is_none() && res_scalar == Scalar::U32 {
                 // `min(x, 0u) -> 0u` / `min(0u, x) -> 0u` (requires pure `x`!).
@@ -483,14 +511,16 @@ pub(super) fn simplify_math_expr(
                         return Some(Rewrite::Literal(out, RewriteKind::MathFold));
                     }
                 }
-                // `min(x, u32::MAX) -> x` / `min(u32::MAX, x) -> x`.
-                if matches!(exprs[rhs], Expression::Literal(Literal::U32(u32::MAX)))
+                // `min(x, k) -> x` when known-zero bits guarantee unsigned `x <= k` (subsumes `u32::MAX`).
+                if let Expression::Literal(Literal::U32(k)) = exprs[rhs]
+                    && (!known_zero.get(arg.index()).copied().unwrap_or(0)) <= k
                     && resolved[arg.index()].as_ref() == Some(res_ty)
                     && safe_to_redirect_to(arg)
                 {
                     return Some(Rewrite::Redirect(arg, RewriteKind::MathFold));
                 }
-                if matches!(exprs[arg], Expression::Literal(Literal::U32(u32::MAX)))
+                if let Expression::Literal(Literal::U32(k)) = exprs[arg]
+                    && (!known_zero.get(rhs.index()).copied().unwrap_or(0)) <= k
                     && resolved[rhs.index()].as_ref() == Some(res_ty)
                     && safe_to_redirect_to(rhs)
                 {
@@ -511,6 +541,33 @@ pub(super) fn simplify_math_expr(
             {
                 return Some(Rewrite::Redirect(arg, RewriteKind::MathFold));
             }
+            // Idempotent nested integer `max(max(a, b), b) -> max(a, b)` (NEVER float!).
+            if let Expression::Math {
+                fun: MathFunction::Max,
+                arg: ia,
+                arg1: Some(ib),
+                arg2: None,
+                arg3: None,
+            } = exprs[arg]
+                && (rhs == ia || rhs == ib)
+                && resolved[arg.index()].as_ref() == Some(res_ty)
+                && safe_to_redirect_to(arg)
+            {
+                return Some(Rewrite::Redirect(arg, RewriteKind::MathFold));
+            }
+            if let Expression::Math {
+                fun: MathFunction::Max,
+                arg: ia,
+                arg1: Some(ib),
+                arg2: None,
+                arg3: None,
+            } = exprs[rhs]
+                && (arg == ia || arg == ib)
+                && resolved[rhs.index()].as_ref() == Some(res_ty)
+                && safe_to_redirect_to(rhs)
+            {
+                return Some(Rewrite::Redirect(rhs, RewriteKind::MathFold));
+            }
             // Scalar `u32` bounds identities.
             if res_vec.is_none() && res_scalar == Scalar::U32 {
                 // `max(x, 0u) -> x` / `max(0u, x) -> x`.
@@ -526,13 +583,21 @@ pub(super) fn simplify_math_expr(
                 {
                     return Some(Rewrite::Redirect(rhs, RewriteKind::MathFold));
                 }
-                // `max(x, u32::MAX) -> u32::MAX` / `max(u32::MAX, x) -> u32::MAX` (requires pure `x`!).
-                if (matches!(exprs[rhs], Expression::Literal(Literal::U32(u32::MAX)))
-                    && pure[arg.index()])
-                    || (matches!(exprs[arg], Expression::Literal(Literal::U32(u32::MAX)))
-                        && pure[rhs.index()])
+                // `max(x, k) -> k` when known-zero bits guarantee unsigned `x <= k` (subsumes `u32::MAX`, pure `x`!).
+                if let Expression::Literal(Literal::U32(k)) = exprs[rhs]
+                    && (!known_zero.get(arg.index()).copied().unwrap_or(0)) <= k
+                    && pure[arg.index()]
                 {
-                    let out = Literal::U32(u32::MAX);
+                    let out = Literal::U32(k);
+                    if safe_to_become_literal(out) {
+                        return Some(Rewrite::Literal(out, RewriteKind::MathFold));
+                    }
+                }
+                if let Expression::Literal(Literal::U32(k)) = exprs[arg]
+                    && (!known_zero.get(rhs.index()).copied().unwrap_or(0)) <= k
+                    && pure[rhs.index()]
+                {
+                    let out = Literal::U32(k);
                     if safe_to_become_literal(out) {
                         return Some(Rewrite::Literal(out, RewriteKind::MathFold));
                     }

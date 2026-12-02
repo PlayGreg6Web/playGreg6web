@@ -1051,6 +1051,7 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                 cur_ty.as_ref(),
                 &resolved,
                 &pure,
+                &known_bits.expr_zero,
                 func,
                 &safe_to_become_literal,
                 &safe_to_redirect_to,
@@ -1431,9 +1432,6 @@ pub(super) fn collapse_single_use_chained_bitcasts(
         else {
             continue;
         };
-        if use_counts[mid.index()] != 1 {
-            continue;
-        }
         let Expression::As {
             expr: orig,
             kind: _mid_kind,
@@ -1472,7 +1470,7 @@ pub(super) fn collapse_single_use_chained_bitcasts(
             convert: None,
         };
         func.named_expressions.shift_remove(&h);
-        use_counts[mid.index()] = 0;
+        use_counts[mid.index()] = use_counts[mid.index()].saturating_sub(1);
         use_counts[orig.index()] = use_counts[orig.index()].saturating_add(1);
         stats.bitcasts_cancelled += 1;
     }
