@@ -4805,6 +4805,7 @@ function releasePreloadedWireBytes(options = {}) {
     }
   }
 
+  if (releasedBytes > 0) _ptTel.wire += releasedBytes;
   return {
     releasedBytes,
     droppedBuffers,
@@ -5214,14 +5215,65 @@ function handlePthreadTxMessage(data, _workerName, sourcePort) {
   return false;
 }
 
+const PTHREAD_TELEMETRY_EMIT_INTERVAL_MS = 100;
+const _ptTel = { hits: 0, misses: 0, wire: 0, logged: false, timer: null, at: -Infinity, s: 0, a: 0, p: 0, q: 0, l: 0, h: 0, m: 0, w: 0 };
+
+function resetPthreadTelemetryEmitter() {
+  if (_ptTel.timer !== null) { try { clearTimeout(_ptTel.timer); } catch {} _ptTel.timer = null; }
+  _ptTel.hits = _ptTel.misses = _ptTel.wire = _ptTel.s = _ptTel.a = _ptTel.p = _ptTel.q = _ptTel.l = _ptTel.h = _ptTel.m = _ptTel.w = 0;
+  _ptTel.logged = false; _ptTel.at = -Infinity;
+}
+function emitPthreadTelemetry(force = false, telemetryOverride = null, hydrated = false) {
+  const t = telemetryOverride || coordinatorPthreadPool.getTelemetry();
+  if (!t || typeof t !== 'object') return false;
+  const s = toNonNegativeInt(t.pthreadSpawnedCount, 0), a = toNonNegativeInt(t.pthreadActiveCount, 0);
+  const p = toNonNegativeInt(t.pthreadPeakCount, 0), q = toNonNegativeInt(t.pthreadLoadQueueDepth, 0);
+  const l = toNonNegativeInt(t.pthreadLoadedCount, 0), d = toNonNegativeInt(t.pthreadSharedModulesDelivered, 0);
+  const h = _ptTel.hits + d, m = _ptTel.misses, w = _ptTel.wire;
+  if (!force && s === _ptTel.s && a === _ptTel.a && p === _ptTel.p && q === _ptTel.q && l === _ptTel.l && h === _ptTel.h && m === _ptTel.m && w === _ptTel.w) return false;
+  const nowMs = Date.now(), elapsed = nowMs - _ptTel.at;
+  if (!force && elapsed >= 0 && elapsed < PTHREAD_TELEMETRY_EMIT_INTERVAL_MS) {
+    if (_ptTel.timer === null && typeof setTimeout === 'function') {
+      _ptTel.timer = setTimeout(() => { _ptTel.timer = null; emitPthreadTelemetry(false); }, Math.max(1, PTHREAD_TELEMETRY_EMIT_INTERVAL_MS - elapsed));
+      if (_ptTel.timer && typeof _ptTel.timer.unref === 'function') { try { _ptTel.timer.unref(); } catch {} }
+    }
+    return false;
+  }
+  if (_ptTel.timer !== null) { try { clearTimeout(_ptTel.timer); } catch {} _ptTel.timer = null; }
+  const totalWire = Math.max(w, toNonNegativeInt(getWasmMemoryTelemetry().wireBytesReleased, 0));
+  _ptTel.at = nowMs; _ptTel.s = s; _ptTel.a = a; _ptTel.p = p; _ptTel.q = q; _ptTel.l = l; _ptTel.h = h; _ptTel.m = m; _ptTel.w = w;
+  const payload = {
+    type: 'pthread-stats', pthreadSpawnedCount: s, pthreadActiveCount: a, pthreadPeakCount: p, pthreadLoadQueueDepth: q, pthreadLoadedCount: l,
+    pthreadFailedCount: toNonNegativeInt(t.pthreadFailedCount, 0), pthreadActiveLoads: toNonNegativeInt(t.pthreadActiveLoads, 0),
+    pthreadPeakConcurrentLoads: toNonNegativeInt(t.pthreadPeakConcurrentLoads, 0), maxConcurrentPthreadLoads: toNonNegativeInt(t.maxConcurrentPthreadLoads, DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS),
+    pthreadActiveTxPorts: toNonNegativeInt(t.pthreadActiveTxPorts, 0), pthreadSharedModulesDelivered: d,
+    sharedHits: h, sharedMisses: m, wireBytesReleased: totalWire, releasedWireBytesTotal: totalWire,
+    retainedWireBytesEstimate: estimateRetainedWireBytes(), timestamp: nowMs,
+  };
+  if (activeGuestManifestSummary && activeGuestManifestSummary.indirectDispatch) payload.indirectDispatch = activeGuestManifestSummary.indirectDispatch;
+  if (hydrated) payload.initialPthreadsHydrated = true;
+  if (typeof coordinatorPostToMain === 'function') { try { coordinatorPostToMain(payload); return true; } catch {} }
+  return postProgress(payload);
+}
+
 const coordinatorPthreadPool = createPthreadPoolCoordinator({
   getHttpfsMailboxSab: () => httpfsMailboxSab,
   getHttpfsMailboxSabs: () => httpfsMailboxSabs,
   getSharedModules: () => coordinatorSharedWasmModules.getSharedModulesArray(),
   getSharedModuleNames: () => coordinatorSharedWasmModules.getSharedModuleNames(),
   onPthreadTxMessage: handlePthreadTxMessage,
-  onInitialPthreadsHydrated: () => {
-    releasePreloadedWireBytes();
+  onTelemetryChange: (telemetry) => { emitPthreadTelemetry(false, telemetry); },
+  onInitialPthreadsHydrated: (telemetry) => {
+    const rel = releasePreloadedWireBytes();
+    if (!_ptTel.logged) {
+      _ptTel.logged = true;
+      const totalReleased = Math.max(toNonNegativeInt(rel && rel.releasedBytes, 0), toNonNegativeInt(getWasmMemoryTelemetry().wireBytesReleased, 0));
+      const loadedCount = telemetry ? toNonNegativeInt(telemetry.pthreadLoadedCount, 0) : 0;
+      const line = `[loader] Initial pthreads hydrated (${loadedCount}): released ${(totalReleased / (1024 * 1024)).toFixed(2)} MiB preloaded wire bytes`;
+      report(line);
+      if (typeof console !== 'undefined' && console && typeof console.log === 'function') { try { console.log(line); } catch {} }
+    }
+    emitPthreadTelemetry(true, telemetry, true);
   },
 });
 
@@ -5271,7 +5323,11 @@ function teardownCoordinatorAudioWorker(options = {}) {
 }
 
 function getPthreadTelemetry() {
-  return coordinatorPthreadPool.getTelemetry();
+  const t = coordinatorPthreadPool.getTelemetry();
+  return Object.assign({}, t, {
+    sharedHits: _ptTel.hits + toNonNegativeInt(t && t.pthreadSharedModulesDelivered, 0),
+    sharedMisses: _ptTel.misses,
+  });
 }
 
 function toSafeIoNonNegInt(val, fallback = 0) {
@@ -5347,7 +5403,7 @@ function handleIoWorkerMessage(data, hooks = {}) {
 }
 
 function getLoaderStatus() {
-  const pthread = coordinatorPthreadPool.getTelemetry();
+  const pthread = getPthreadTelemetry();
   const audioBridgeState = coordinatorAudioBridge.getState();
   const sideModules =
     typeof activeSideModuleProgressGetter === 'function'
@@ -5384,6 +5440,8 @@ function getLoaderStatus() {
     pthreadActiveLoads: pthread.pthreadActiveLoads,
     pthreadPeakConcurrentLoads: pthread.pthreadPeakConcurrentLoads,
     maxConcurrentPthreadLoads: pthread.maxConcurrentPthreadLoads,
+    sharedHits: pthread.sharedHits,
+    sharedMisses: pthread.sharedMisses,
     httpfsMailboxLanes: httpfsMailboxSabs.length || (httpfsMailboxSab ? 1 : 0),
     mailboxAttached: Boolean(ioWorkerMailboxAttached),
     ioWorkerStats: buildCoordinatorIoWorkerStats(),
@@ -5623,7 +5681,12 @@ async function tryBootWasmRuntime() {
 
       restoreCoordinatorSharedModuleShim();
       activeCoordinatorSharedModuleShimRestore = installCoordinatorSharedWasmGuard(self, {
-        resolveSharedModule: (urlOrName) => coordinatorSharedWasmModules.getModule(urlOrName),
+        resolveSharedModule: (urlOrName) => {
+          const mod = coordinatorSharedWasmModules.getModule(urlOrName);
+          if (mod) { _ptTel.hits += 1; emitPthreadTelemetry(false); }
+          return mod;
+        },
+        onSharedModuleMiss: () => { _ptTel.misses += 1; emitPthreadTelemetry(false); },
         onModuleCompiled: (urlOrName, compiledMod, meta) => {
           const base = extractWasmBasename(urlOrName);
           if (base && GUEST_SIDE_MODULE_BASENAME_RE.test(base)) {
@@ -5668,6 +5731,7 @@ async function tryBootWasmRuntime() {
           }
           restoreCoordinatorSharedModuleShim();
           coordinatorPthreadPool.closeTxPorts();
+          resetPthreadTelemetryEmitter();
           coordinatorActivePthreadWorkers.clear();
           coordinatorSharedWasmModules.clear();
           coordinatorAudioBridge.clearPending();
@@ -5696,6 +5760,7 @@ async function tryBootWasmRuntime() {
           }
           restoreCoordinatorSharedModuleShim();
           coordinatorPthreadPool.closeTxPorts();
+          resetPthreadTelemetryEmitter();
           coordinatorActivePthreadWorkers.clear();
           coordinatorSharedWasmModules.clear();
           coordinatorAudioBridge.clearPending();
@@ -6277,6 +6342,7 @@ if (typeof self !== 'undefined') {
         coordinatorPthreadPool.closeTxPorts();
         coordinatorActivePthreadWorkers.clear();
         releasePreloadedWireBytes();
+        resetPthreadTelemetryEmitter();
         coordinatorSharedWasmModules.clear();
         if (activeCoordinatorInputBridge) {
           try {
@@ -6338,6 +6404,7 @@ if (typeof self !== 'undefined') {
           : DEFAULT_MAX_IN_FLIGHT_GPU_PRESENTS,
     });
     coordinatorPthreadPool.closeTxPorts();
+    resetPthreadTelemetryEmitter();
     if (activeCoordinatorInputBridge) {
       try {
         activeCoordinatorInputBridge.stop();
@@ -6816,6 +6883,7 @@ const exportedApi = {
   createPthreadPoolCoordinator: loaderWasmImportsApi ? loaderWasmImportsApi.createPthreadPoolCoordinator : createPthreadPoolCoordinator,
   installPthreadWorkerProxy: loaderWasmImportsApi ? loaderWasmImportsApi.installPthreadWorkerProxy : installPthreadWorkerProxy,
   getPthreadTelemetry,
+  emitPthreadTelemetry,
   getLoaderStatus,
   sanitizeIoWorkerStats: loaderFaultDiagnosticsApi ? loaderFaultDiagnosticsApi.sanitizeIoWorkerStats : sanitizeIoWorkerStats,
   createRuntimePrewarmBridge: loaderAssetManifestApi ? loaderAssetManifestApi.createRuntimePrewarmBridge : createRuntimePrewarmBridge,
