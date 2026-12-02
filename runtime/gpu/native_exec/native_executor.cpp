@@ -8613,6 +8613,7 @@ struct NativeExecutor::Impl {
             fill_remap_min_sizes(auto_meta, rf);
         }
         fill_by_binding_min_sizes(auto_meta);
+        if (auto_meta.remap) raise_remap_min_sizes_from_wgsl(auto_meta.bindings, &auto_meta.min_sizes);
         rd.layout = fitted_pl ? fitted_pl : reflected_pl ? reflected_pl : auto_layout || auto_meta.remap ? nullptr : layout;
         // The title's own layout is invalid and nothing replaced it: the pipeline would be an error object.
         const bool layout_invalid = !fitted_pl && !reflected_pl && !auto_layout && !auto_meta.remap && pl->invalid;
@@ -9619,6 +9620,7 @@ struct NativeExecutor::Impl {
             fill_remap_min_sizes(auto_meta, rf);
         }
         fill_by_binding_min_sizes(auto_meta);
+        if (auto_meta.remap) raise_remap_min_sizes_from_wgsl(auto_meta.bindings, &auto_meta.min_sizes);
         cd.layout = fitted_pl ? fitted_pl : reflected_pl ? reflected_pl : auto_layout || auto_meta.remap ? nullptr : layout;
         const bool layout_invalid = !fitted_pl && !reflected_pl && !auto_layout && !auto_meta.remap && pl->invalid;
         cd.compute.module = cs.module;

@@ -1239,6 +1239,79 @@ void test_raise_remap_min_sizes() {
     CHECK(none.size() == 2 && none[0] == 0 && none[1] == 64);
 }
 
+// A layout:'auto' pipeline without a reflection record: Dawn derives minBindingSize from the WGSL block
+// (WGSL host-shareable layout), so the remap needs the declared sizes. Synthetic shader text.
+void test_wgsl_declared_min_sizes() {
+    using namespace playgta6::gpu::native_exec;
+    const char* src = R"(
+struct Pair { a: vec4<f32>, b: vec2<f32>, }          // 16 + 8 -> align 16 -> 32
+struct Mixed { x: f32, v: vec3<f32>, m: mat3x3<f32>, }  // 0, 16 (+12), 32 (+48) -> 80
+struct Arr { head: u32, tail: array<vec4<f32>, 3>, }   // 0, 16 (+48) -> 64
+struct Rt { n: u32, data: array<vec2<u32>>, }          // runtime array counts one element: 8 + 8 -> 16
+struct Pad { @align(32) a: f32, @size(16) b: f32, }    // 0 (+4), 4 (+16) -> align 32 -> 32
+struct Half { h: vec3<f16>, g: f16, }                  // 0 (+6), 6 (+2) -> align 8 -> 8
+struct Gap { @size(24) a: vec3<f32>, b: f32, }          // 0 (+24), 24 (+4) -> align 16 -> 32
+@group(0) @binding(13) var<uniform> cbv13: Pair;
+@group(0) @binding(14) var<uniform> mixed: Mixed;
+@group(0) @binding(15) var<uniform> arr: Arr;
+@group(0) @binding(16) var<storage, read> rt: Rt;
+@group(0) @binding(17) var<uniform> pad: Pad;
+@group(0) @binding(18) var<uniform> half_: Half;
+@group(0) @binding(19) var<uniform> gap: Gap;
+@group(0) @binding(20) var<uniform> loose: array<vec4<f32>, 8u>;
+@group(0) @binding(21) var<uniform> unknown: Missing;
+@group(0) @binding(22) var<uniform> sized: array<vec4<f32>, kCount>;
+@vertex fn vs() -> @builtin(position) vec4<f32> {
+  let z = cbv13.a.x + mixed.x + arr.head + rt.n + pad.a + half_.g + gap.b + loose[0].x + unknown.q + sized[0].x;
+  return vec4<f32>(z);
+}
+)";
+    const auto b = parse_wgsl_group0_bindings(src);
+    auto min_of = [&](uint32_t binding) -> int64_t {
+        for (const WgslBinding& x : b)
+            if (x.binding == binding) return static_cast<int64_t>(x.min_size);
+        return -1;
+    };
+    CHECK(min_of(13) == 32);
+    CHECK(min_of(14) == 80);
+    CHECK(min_of(15) == 64);
+    CHECK(min_of(16) == 16);
+    CHECK(min_of(17) == 32);
+    CHECK(min_of(18) == 8);
+    CHECK(min_of(19) == 32);
+    CHECK(min_of(20) == 128);
+    CHECK(min_of(21) == 0);  // an undeclared type: unknown, not guessed
+    CHECK(min_of(22) == 0);  // a named array length: unknown
+
+    // Vertex and fragment both declare it: the larger block counts (what Dawn's auto layout takes).
+    WgslBinding v, f;
+    v.binding = f.binding = 13;
+    v.min_size = 16;
+    f.min_size = 32;
+    CHECK(merge_wgsl_group0_bindings({v}, {f})[0].min_size == 32);
+    CHECK(merge_wgsl_group0_bindings({f}, {v})[0].min_size == 32);
+
+    // The remap's minimum per binding: raised for a uniform / read-only storage, never lowered, and not for
+    // written storage (a padded copy of it would swallow the writes).
+    WgslBinding rw = v;
+    rw.binding = 50;
+    rw.kind = WgslBindingKind::Storage;
+    rw.min_size = 64;
+    WgslBinding tex;
+    tex.binding = 51;
+    tex.kind = WgslBindingKind::Texture;
+    std::vector<uint64_t> mins = {48, 0, 0};
+    raise_remap_min_sizes_from_wgsl({f, rw, tex}, &mins);
+    CHECK(mins.size() == 3 && mins[0] == 48 && mins[1] == 0 && mins[2] == 0);
+    std::vector<uint64_t> none;
+    raise_remap_min_sizes_from_wgsl({f, rw, tex}, &none);
+    CHECK(none.size() == 3 && none[0] == 32);
+
+    // Bound range 16 of a 4096-byte buffer at offset 0 (the title's CBV) against the declared 32: extended in place.
+    const BufferBindingFit fit = fit_buffer_binding(false, 4096, 0, 16, min_of(13), 65536, true);
+    CHECK(fit.ok && fit.extended && !fit.padded && fit.size == 32);
+}
+
 // Layout fitting: every @group of a WGSL is parsed (group 0 exactly as the remap parses it).
 void test_wgsl_group_bindings() {
     using namespace playgta6::gpu::native_exec;
@@ -4585,6 +4658,7 @@ int main() {
     test_shader_workers();
     test_remap_bindings_match();
     test_raise_remap_min_sizes();
+    test_wgsl_declared_min_sizes();
     test_shifted_pack_shader();
     test_wgsl_group_bindings();
     test_fit_missing_groups();

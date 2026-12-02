@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -34,6 +35,9 @@ struct WgslBinding {
     bool multisampled = false;
     WgslSampleType sample_type = WgslSampleType::Float;  // texture (default 'float')
     std::string storage_format;    // storage-texture format name as written ("" = none)
+    // Buffer: the size of the declared type (WGSL host-shareable layout; a runtime-sized array counts one
+    // element), the minBindingSize Dawn derives for a layout:'auto' entry. 0 = unknown. Not part of ==.
+    uint64_t min_size = 0;
     bool operator==(const WgslBinding& o) const {
         return binding == o.binding && kind == o.kind && comparison == o.comparison && view_dim == o.view_dim &&
                multisampled == o.multisampled && sample_type == o.sample_type && storage_format == o.storage_format;
@@ -328,6 +332,212 @@ inline std::optional<WgslBinding> classify_wgsl_var(const VarMatch& m) {
     return entry;
 }
 
+// ---- WGSL host-shareable type sizes (the minBindingSize Dawn derives for layout:'auto') ----
+
+struct WgslTypeLayout {
+    uint64_t size = 0, align = 1;
+    bool ok = false;
+};
+
+inline uint64_t lw_round_up(uint64_t align, uint64_t v) { return (v + align - 1) / align * align; }
+
+// `struct Name { ... }` declarations of a comment-stripped source, by name (body without the braces).
+class WgslTypeSizer {
+public:
+    explicit WgslTypeSizer(std::string_view src) {
+        size_t pos = 0;
+        while ((pos = src.find("struct", pos)) != std::string_view::npos) {
+            const size_t at = pos;
+            pos += 6;
+            if (at > 0 && lw_is_ident_char(src[at - 1])) continue;
+            size_t q = lw_skip_ws(src, pos);
+            if (q == pos || q >= src.size() || !lw_is_ident_start(src[q])) continue;
+            const size_t n0 = q;
+            while (q < src.size() && lw_is_ident_char(src[q])) ++q;
+            const std::string_view name = src.substr(n0, q - n0);
+            q = lw_skip_ws(src, q);
+            if (q >= src.size() || src[q] != '{') continue;
+            const size_t close = src.find('}', q + 1);  // members hold no braces
+            if (close == std::string_view::npos) break;
+            structs_[std::string(name)] = src.substr(q + 1, close - q - 1);
+            pos = close + 1;
+        }
+    }
+
+    WgslTypeLayout layout_of(std::string_view type, int depth = 0) const {
+        WgslTypeLayout r;
+        type = trim_view(type);
+        if (type.empty() || depth > 16) return r;
+        if (const auto s = scalar_of(type)) return ok(s->first, s->second);
+        // vecN<T> / vecNx
+        if (type.size() >= 4 && type.substr(0, 3) == "vec" && type[3] >= '2' && type[3] <= '4') {
+            const uint64_t n = static_cast<uint64_t>(type[3] - '0');
+            const auto e = component_of(type.substr(4));
+            if (!e) return r;
+            return ok(n * *e, (n == 3 ? 4 : n) * *e);
+        }
+        // matCxR<T> / matCxRx
+        if (type.size() >= 6 && type.substr(0, 3) == "mat" && type[3] >= '2' && type[3] <= '4' && type[4] == 'x' &&
+            type[5] >= '2' && type[5] <= '4') {
+            const uint64_t c = static_cast<uint64_t>(type[3] - '0'), rows = static_cast<uint64_t>(type[5] - '0');
+            const auto e = component_of(type.substr(6));
+            if (!e) return r;
+            const uint64_t col_align = rows == 3 ? 4 * *e : rows * *e;
+            r.size = c * lw_round_up(col_align, rows == 3 ? 3 * *e : rows * *e);
+            r.align = col_align;
+            r.ok = true;
+            return r;
+        }
+        if (type.substr(0, 5) == "array" && (type.size() == 5 || !lw_is_ident_char(type[5]))) return array_of(type, depth);
+        if (type.substr(0, 6) == "atomic") {
+            const auto inner = angle_args(type.substr(6));
+            if (inner.size() != 1) return r;
+            return layout_of(inner[0], depth + 1);
+        }
+        const auto it = structs_.find(std::string(type));
+        if (it == structs_.end()) return r;
+        return struct_of(it->second, depth);
+    }
+
+private:
+    static std::string_view trim_view(std::string_view s) {
+        size_t a = 0, b = s.size();
+        while (a < b && lw_is_ws(s[a])) ++a;
+        while (b > a && lw_is_ws(s[b - 1])) --b;
+        return s.substr(a, b - a);
+    }
+    static WgslTypeLayout ok(uint64_t size, uint64_t align) {
+        WgslTypeLayout r;
+        r.size = size;
+        r.align = align;
+        r.ok = true;
+        return r;
+    }
+
+    static std::optional<std::pair<uint64_t, uint64_t>> scalar_of(std::string_view t) {
+        if (t == "f32" || t == "i32" || t == "u32") return std::make_pair(uint64_t{4}, uint64_t{4});
+        if (t == "f16") return std::make_pair(uint64_t{2}, uint64_t{2});
+        return std::nullopt;
+    }
+    // The component byte size of the `<T>` or `f` / `i` / `u` / `h` suffix after `vecN` / `matCxR`.
+    static std::optional<uint64_t> component_of(std::string_view rest) {
+        rest = trim_view(rest);
+        if (rest == "f" || rest == "i" || rest == "u") return 4;
+        if (rest == "h") return 2;
+        if (rest.empty() || rest[0] != '<') return std::nullopt;
+        const auto a = angle_args(rest);
+        if (a.size() != 1) return std::nullopt;
+        const auto s = scalar_of(trim_view(a[0]));
+        return s ? std::optional<uint64_t>(s->first) : std::nullopt;
+    }
+    // The top-level comma separated arguments of `<a, b<c, d>>` (empty on a malformed list).
+    static std::vector<std::string_view> angle_args(std::string_view s) {
+        std::vector<std::string_view> out;
+        s = trim_view(s);
+        if (s.size() < 2 || s.front() != '<' || s.back() != '>') return out;
+        int depth = 0;
+        size_t start = 1;
+        for (size_t i = 1; i + 1 < s.size(); ++i) {
+            const char c = s[i];
+            if (c == '<' || c == '(') ++depth;
+            else if (c == '>' || c == ')') --depth;
+            else if (c == ',' && depth == 0) {
+                out.push_back(s.substr(start, i - start));
+                start = i + 1;
+            }
+            if (depth < 0) return {};
+        }
+        out.push_back(s.substr(start, s.size() - 1 - start));
+        return out;
+    }
+    static std::optional<uint64_t> int_literal(std::string_view s) {
+        s = trim_view(s);
+        if (!s.empty() && (s.back() == 'u' || s.back() == 'i')) s.remove_suffix(1);
+        if (s.empty() || s.size() > 9) return std::nullopt;
+        uint64_t v = 0;
+        for (char c : s) {
+            if (!lw_is_digit(c)) return std::nullopt;
+            v = v * 10 + static_cast<uint64_t>(c - '0');
+        }
+        return v;
+    }
+
+    WgslTypeLayout array_of(std::string_view t, int depth) const {
+        WgslTypeLayout r;
+        const auto args = angle_args(t.substr(5));
+        if (args.empty() || args.size() > 2) return r;
+        const WgslTypeLayout e = layout_of(args[0], depth + 1);
+        if (!e.ok) return r;
+        uint64_t count = 1;  // runtime-sized: one element
+        if (args.size() == 2) {
+            const auto n = int_literal(args[1]);
+            if (!n || *n == 0) return r;
+            count = *n;
+        }
+        const uint64_t stride = lw_round_up(e.align, e.size);
+        r.size = count * stride;
+        r.align = e.align;
+        r.ok = true;
+        return r;
+    }
+
+    // Members split on top-level commas: `@align(16) @size(32) name: type`.
+    WgslTypeLayout struct_of(std::string_view body, int depth) const {
+        WgslTypeLayout r;
+        uint64_t offset = 0, align = 1;
+        size_t start = 0;
+        int nest = 0;
+        auto member = [&](std::string_view m) {
+            m = trim_view(m);
+            if (m.empty()) return true;
+            std::optional<uint64_t> a_attr, s_attr;
+            while (!m.empty() && m[0] == '@') {
+                size_t i = 1;
+                while (i < m.size() && lw_is_ident_char(m[i])) ++i;
+                const std::string_view attr = m.substr(1, i - 1);
+                size_t j = lw_skip_ws(m, i);
+                std::string_view args;
+                if (j < m.size() && m[j] == '(') {
+                    const size_t close = m.find(')', j);
+                    if (close == std::string_view::npos) return false;
+                    args = m.substr(j + 1, close - j - 1);
+                    j = close + 1;
+                }
+                if (attr == "align" || attr == "size") {
+                    const auto v = int_literal(args);
+                    if (!v) return false;
+                    (attr == "align" ? a_attr : s_attr) = v;
+                }
+                m = trim_view(m.substr(j));
+            }
+            const size_t colon = m.find(':');
+            if (colon == std::string_view::npos) return false;
+            const WgslTypeLayout t = layout_of(m.substr(colon + 1), depth + 1);
+            if (!t.ok) return false;
+            const uint64_t al = a_attr ? std::max(*a_attr, uint64_t{1}) : t.align;
+            offset = lw_round_up(al, offset) + (s_attr ? *s_attr : t.size);
+            align = std::max(align, al);
+            return true;
+        };
+        for (size_t i = 0; i <= body.size(); ++i) {
+            const char c = i < body.size() ? body[i] : ',';
+            if (c == '<' || c == '(') ++nest;
+            else if (c == '>' || c == ')') --nest;
+            else if (c == ',' && nest == 0) {
+                if (!member(body.substr(start, i - start))) return r;
+                start = i + 1;
+            }
+        }
+        if (offset == 0) return r;
+        r.size = lw_round_up(align, offset);
+        r.align = align;
+        r.ok = true;
+        return r;
+    }
+
+    std::unordered_map<std::string, std::string_view> structs_;
+};
+
 }  // namespace layout_detail
 
 // parseWgslGroup0Bindings: the statically referenced @group(0) bindings of a WGSL source, sorted by
@@ -355,6 +565,7 @@ inline std::vector<WgslBinding> parse_wgsl_group0_bindings(std::string_view wgsl
     const bool has_function = extract_function_bodies(cleaned, &usage);
 
     std::vector<WgslBinding> by_binding;
+    std::optional<WgslTypeSizer> sizer;
     auto seen = [&](uint32_t b) {
         for (const WgslBinding& x : by_binding)
             if (x.binding == b) return true;
@@ -364,8 +575,15 @@ inline std::vector<WgslBinding> parse_wgsl_group0_bindings(std::string_view wgsl
         if (seen(m.binding)) continue;
         if (has_function && !references_name(usage, m.var_name)) continue;
 
-        const std::optional<WgslBinding> entry = classify_wgsl_var(m);
-        if (entry) by_binding.push_back(*entry);
+        std::optional<WgslBinding> entry = classify_wgsl_var(m);
+        if (!entry) continue;
+        if (entry->kind == WgslBindingKind::Uniform || entry->kind == WgslBindingKind::ReadOnlyStorage ||
+            entry->kind == WgslBindingKind::Storage) {
+            if (!sizer) sizer.emplace(cleaned);
+            const WgslTypeLayout t = sizer->layout_of(m.type_raw);
+            if (t.ok) entry->min_size = t.size;
+        }
+        by_binding.push_back(*entry);
     }
     result = std::move(by_binding);
     std::sort(result.begin(), result.end(), [](const WgslBinding& a, const WgslBinding& b) { return a.binding < b.binding; });
@@ -387,8 +605,14 @@ inline std::vector<WgslBinding> merge_wgsl_group0_bindings(const std::vector<Wgs
     }
     for (const WgslBinding& fb : fs) {
         WgslBinding* e = find(fb.binding);
-        if (!e) out.push_back(fb);
-        else if (e->kind == WgslBindingKind::ReadOnlyStorage && fb.kind == WgslBindingKind::Storage) *e = fb;
+        if (!e) {
+            out.push_back(fb);
+        } else {
+            // Dawn's auto layout takes the largest minimum any stage's declaration gives the binding.
+            const uint64_t min_size = std::max(e->min_size, fb.min_size);
+            if (e->kind == WgslBindingKind::ReadOnlyStorage && fb.kind == WgslBindingKind::Storage) *e = fb;
+            e->min_size = min_size;
+        }
     }
     std::sort(out.begin(), out.end(), [](const WgslBinding& a, const WgslBinding& b) { return a.binding < b.binding; });
     return out;
@@ -789,6 +1013,18 @@ inline void raise_remap_min_sizes(const std::vector<WgslBinding>& bindings,
     for (size_t i = 0; i < bindings.size(); ++i)
         for (const auto& [binding, min_size] : entry_min_sizes)
             if (binding == bindings[i].binding) (*min_sizes)[i] = std::max((*min_sizes)[i], min_size);
+}
+
+// The remap's minimum size per WGSL binding (`min_sizes`) raised to what the WGSL's own declaration
+// needs (WgslBinding::min_size): a layout:'auto' pipeline without a usable reflection record takes its
+// minBindingSize from the shader, so a range shorter than the declared block (a title CBV smaller than
+// the translator's struct) is rejected by Dawn. Written storage is left alone: a padded copy of it
+// would swallow the shader's writes.
+inline void raise_remap_min_sizes_from_wgsl(const std::vector<WgslBinding>& bindings, std::vector<uint64_t>* min_sizes) {
+    if (min_sizes->size() < bindings.size()) min_sizes->resize(bindings.size(), 0);
+    for (size_t i = 0; i < bindings.size(); ++i)
+        if (bindings[i].kind == WgslBindingKind::Uniform || bindings[i].kind == WgslBindingKind::ReadOnlyStorage)
+            (*min_sizes)[i] = std::max((*min_sizes)[i], bindings[i].min_size);
 }
 
 // synthLayoutEntryForWgslBinding -> the executor's LayoutEntry fields (kind / subtype / format / dim)
