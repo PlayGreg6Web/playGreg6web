@@ -522,6 +522,10 @@ struct BootConfig {
     // honor the title's SetFrameIntervalX interval; > 0 clamps interval = min(interval, cap),
     // e.g. 1 for 60 Hz cap).
     uint32_t present_max_interval = 0;
+    // #2419 debug: quarantine of compute read-back scratch buffers in ms (gpu/readback_scratch_guard.h:
+    // canaries, poison on release, logs out-of-order completions and late writes). 0 = off (default);
+    // env PG6_READBACK_GUARD_MS sets it where no boot option does.
+    uint32_t readback_guard_ms = 0;
     // O36: runtime switches mirroring the playgta6_boot harness flags (A/B runs of a browser
     // regression without a rebuild). All on by default, except the fence publish lag (#663): queue
     // fence values publish at issue unless it is on; its frames / cap apply only then.
@@ -552,7 +556,7 @@ BootResult run_boot(const BootConfig& config);
 //   {"max_wall_ms": 300000, "max_dispatches": 0, "arena_log_limit": 4096,
 //    "import_trace_limit": 0, "report_to_log": true, "verify_window_marks": false,
 //    "present_pacing": true, "present_interval": "min1", "gpu_memory_budget_mb": 0,
-//    "texture_size_cap": 0, "bind_group_slot_budget": 0, "present_max_interval": 0,
+//    "texture_size_cap": 0, "bind_group_slot_budget": 0, "present_max_interval": 0, "readback_guard_ms": 0,
 //    "fence_publish_lag": false, "fence_publish_lag_frames": 1, "fence_publish_cap_ms": 33,
 //    "defer_gpu_objects": true, "xmem_shared_pages": true, "present_frame_waits": true,
 //    "audio_endpoint": true, "dump_pipelines_dir": "/pg6_dump", "section_open_va": 0,

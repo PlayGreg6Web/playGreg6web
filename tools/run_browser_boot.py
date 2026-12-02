@@ -463,6 +463,7 @@ BOOT_OPTIONS_UINT_KEYS: frozenset[str] = frozenset(
         "texture_size_cap",
         "bind_group_slot_budget",
         "present_max_interval",
+        "readback_guard_ms",
         "section_open_va",
         "section_close_va",
         "section_report_ms",

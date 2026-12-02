@@ -48,6 +48,7 @@
 #include "gpu/phase_hash_counts.h"
 #include "gpu/present_pacing.h"
 #include "gpu/present_samples.h"
+#include "gpu/readback_scratch_guard.h"
 #include "gpu/small_texture_pool.h"
 #include "gpu/storage_texture_census.h"
 #include "gpu/gpu_heap_probe.h"
@@ -4908,6 +4909,9 @@ bool apply_boot_options_json(std::string_view json, BootConfig& config) {
     if (json_uint32(json, "present_max_interval", u32)) {
         config.present_max_interval = u32;
     }
+    if (json_uint32(json, "readback_guard_ms", u32)) {
+        config.readback_guard_ms = u32;
+    }
     if (json_uint(json, "section_open_va", n)) {
         config.section_open_va = n;
     }
@@ -5352,6 +5356,16 @@ BootResult run_boot(const BootConfig& config) {
     gpu::texture_budget().set_pressure_mip_cap_enabled(config.texture_size_cap != 0);
     gpu::d3d12_state::set_bind_group_slot_budget(config.bind_group_slot_budget);
     gpu::d3d12_guest::xbox::set_present_max_interval(config.present_max_interval);
+    {
+        // #2419 debug: opt-in canary / quarantine guard of compute read-back scratch buffers.
+        uint32_t guard_ms = config.readback_guard_ms;
+        if (const char* v = std::getenv("PG6_READBACK_GUARD_MS"); guard_ms == 0 && v != nullptr) {
+            guard_ms = static_cast<uint32_t>(std::strtoul(v, nullptr, 10));
+        }
+        gpu::readback_guard::Options guard_options;
+        guard_options.quarantine_ms = guard_ms;
+        gpu::readback_guard::global().configure(guard_options, [](const std::string& line) { os::log(line); });
+    }
     // A switched-off defer_gpu_objects disables the harness setting; the fence publish lag (off by
     // default since #663), its tuning fields, and any non-empty dump_pipelines_dir from
     // boot-options.json are wired through from BootConfig before the guest creates its D3D12 device.
