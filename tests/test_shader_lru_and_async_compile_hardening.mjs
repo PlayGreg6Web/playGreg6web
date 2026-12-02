@@ -111,8 +111,8 @@ function createManualAsyncDevice(name = 'gpu') {
 // =============================================================================
 
 test('#2419/#663 ShaderModuleLru: dual count & WGSL byte-budget eviction with pinned-module protection and telemetry', () => {
-  assert.equal(DEFAULT_MAX_LIVE_SHADER_MODULES, 64);
-  assert.equal(DEFAULT_MAX_WGSL_BYTES, 24 * 1024 * 1024);
+  assert.equal(DEFAULT_MAX_LIVE_SHADER_MODULES, 32);
+  assert.equal(DEFAULT_MAX_WGSL_BYTES, 12 * 1024 * 1024);
 
   const lru = createShaderModuleLru({ maxLive: 10, maxWgslBytes: 4096 });
   assert.equal(lru.maxLive, 10);

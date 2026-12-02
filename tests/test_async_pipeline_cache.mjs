@@ -17,6 +17,7 @@ const {
   DEFAULT_COMPILE_STALL_THRESHOLD_MS,
   DEFAULT_COMPILE_LATENCY_RING_SIZE,
   DEFAULT_MAX_QUARANTINED_PIPELINES,
+  DEFAULT_MEGA_SHADER_WGSL_BYTES,
   PIPELINE_KIND,
   PIPELINE_PRIORITY_LANE,
   PIPELINE_PRIORITY_TIER,
@@ -1606,5 +1607,167 @@ test('#2419/#663: dedupeKey coalescing propagates retried flag after completion 
   assert.equal(resQB.status, PIPELINE_STATUS.READY);
   assert.equal(resQB.pipeline.tag, 'compiled-by-b');
   assert.deepEqual(events, ['startB:q_b', 'settleB:q_b']);
+  assert.deepEqual(unhandledRejections, []);
+});
+
+test('#2419/#663: mega-shader (>= 512 KiB) deprioritization and strict two-way serialization', async () => {
+  assert.equal(DEFAULT_MEGA_SHADER_WGSL_BYTES, 512 * 1024);
+
+  const makeTaggedMod = (hash, bytes) => {
+    const mod = { kind: 'GPUShaderModule', hash };
+    Object.defineProperty(mod, '__pg6Shader', { value: { hash, bytes }, configurable: true });
+    return mod;
+  };
+  const makeComputeDesc = (label, bytes) => ({
+    label,
+    layout: 'auto',
+    compute: { module: makeTaggedMod(label, bytes), entryPoint: 'cs_main' },
+  });
+  const makeRenderDesc = (label, vsBytes, fsBytes) => ({
+    label,
+    layout: 'auto',
+    vertex: { module: makeTaggedMod(`${label}_vs`, vsBytes), entryPoint: 'vs_main' },
+    fragment: { module: makeTaggedMod(`${label}_fs`, fsBytes), entryPoint: 'fs_main' },
+  });
+
+  // 1) Mega waits for in-flight normal compiles to drain, AND normal shaders deprioritize mega!
+  const dev = createManualDevice('mega-serial');
+  const cache = new AsyncPipelineCache({ device: dev, maxConcurrentCompiles: 4 });
+  assert.equal(cache.megaShaderWgslBytes, 512 * 1024);
+
+  // Start 1 normal render shader (occupies 1 of 4 slots).
+  const pNorm0 = cache.compileRenderPipeline('norm0', makeRenderDesc('norm0', 8192, 16384));
+  assert.equal(dev.calls.length, 1);
+  assert.equal(dev.inFlight, 1);
+
+  // Enqueue a 1.08 MiB mega compute shader while norm0 is in-flight (3 slots are still free!).
+  // Strict serialization: mega MUST NOT launch while inFlight > 0!
+  const pMega0 = cache.compileComputePipeline('mega0', makeComputeDesc('mega0', 1_081_797));
+  assert.equal(dev.calls.length, 1, 'mega-shader must wait until inFlight === 0 even with free slots');
+  assert.equal(cache.getTelemetry().queuedMegaCount, 1);
+  assert.equal(cache.getTelemetry().megaInFlight, 0);
+
+  // Enqueue normal shaders (both render and compute, plus explicit options.wgslBytes) behind mega0:
+  // they MUST bypass mega0 and run concurrently with norm0!
+  const pNorm1 = cache.compileComputePipeline('norm1', makeComputeDesc('norm1', 32 * 1024));
+  const pNorm2 = cache.compileRenderPipeline('norm2', makeRenderDesc('norm2', 12 * 1024, 24 * 1024));
+  assert.equal(dev.calls.length, 3, 'normal shaders must bypass queued mega-shader and run concurrently');
+  assert.deepEqual(
+    dev.calls.map((c) => c.descriptor.label),
+    ['norm0', 'norm1', 'norm2'],
+  );
+  assert.equal(dev.inFlight, 3);
+
+  // Finish norm0 and norm1 (inFlight drops 3 -> 1): mega0 MUST STILL WAIT while norm2 is in-flight!
+  dev.calls[0].resolve();
+  dev.calls[1].resolve();
+  await tick();
+  assert.equal(dev.inFlight, 1);
+  assert.equal(dev.calls.length, 3, 'mega-shader must still wait while any normal compile is in-flight');
+
+  // Finish norm2 (inFlight drops 1 -> 0): NOW mega0 launches ALONE!
+  dev.calls[2].resolve();
+  await tick();
+  assert.equal(dev.calls.length, 4);
+  assert.equal(dev.calls[3].descriptor.label, 'mega0');
+  assert.equal(dev.inFlight, 1);
+  assert.equal(cache.getTelemetry().megaInFlight, 1);
+  assert.equal(cache.getTelemetry().megaShaderCompiles, 1);
+  assert.equal(cache.isAtCapacity(), true, 'isAtCapacity must be true while a mega-shader is in-flight');
+
+  // 2) Reverse direction: while mega0 is in-flight, newly arriving normal & mega shaders MUST WAIT!
+  const pAfterMegaA = cache.compileRenderPipeline('after_a', makeRenderDesc('after_a', 4096, 4096));
+  const pAfterMegaB = cache.compileComputePipeline('after_b', makeComputeDesc('after_b', 8192));
+  const pMega1 = cache.compileComputePipeline('mega1', { label: 'mega1' }, { wgslBytes: 600 * 1024 });
+  assert.equal(dev.calls.length, 4, 'no new compiles may launch concurrently while a mega-shader is in-flight');
+  assert.equal(dev.inFlight, 1);
+  assert.equal(cache.getTelemetry().queuedCount, 3);
+  assert.equal(cache.getTelemetry().queuedMegaCount, 1);
+
+  // Finish mega0 -> normal shaders after_a and after_b launch concurrently ahead of mega1!
+  dev.calls[3].resolve();
+  await tick();
+  assert.equal(cache.getTelemetry().megaInFlight, 0);
+  assert.equal(dev.calls.length, 6, 'both normal shaders launch concurrently after mega0 finishes');
+  assert.deepEqual(
+    dev.calls.slice(4).map((c) => c.descriptor.label),
+    ['after_a', 'after_b'],
+  );
+  assert.equal(dev.inFlight, 2);
+
+  // Finish after_a and after_b -> mega1 runs alone and completes cleanly!
+  dev.calls[4].resolve();
+  dev.calls[5].resolve();
+  await tick();
+  assert.equal(dev.calls.length, 7);
+  assert.equal(dev.calls[6].descriptor.label, 'mega1');
+  assert.equal(dev.inFlight, 1);
+  assert.equal(cache.getTelemetry().megaInFlight, 1);
+
+  dev.calls[6].resolve();
+  const settled = await Promise.all([pNorm0, pMega0, pNorm1, pNorm2, pAfterMegaA, pAfterMegaB, pMega1]);
+  await cache.whenIdle();
+  assert.ok(settled.every((r) => r.status === PIPELINE_STATUS.READY));
+  assert.equal(cache.getTelemetry().megaInFlight, 0);
+  assert.equal(cache.getTelemetry().queuedMegaCount, 0);
+  assert.equal(cache.getTelemetry().megaShaderCompiles, 2);
+
+  // 3) DEMAND/CRITICAL mega-shader drains current in-flight work then preempts non-critical normal shaders,
+  //    while still running strictly serialized alone!
+  const devCrit = createManualDevice('mega-crit');
+  const cacheCrit = new AsyncPipelineCache({ device: devCrit, maxConcurrentCompiles: 4 });
+  const cActive = cacheCrit.compileRenderPipeline('c_active', makeRenderDesc('c_active', 4096, 4096));
+  const cMegaCrit = cacheCrit.compileOnDraw('c_mega_crit', makeRenderDesc('c_mega_crit', 300 * 1024, 300 * 1024));
+  const cNormLow = cacheCrit.compileRenderPipeline('c_norm_low', makeRenderDesc('c_norm_low', 4096, 4096));
+  assert.equal(devCrit.calls.length, 1, 'CRITICAL mega-shader drains active compile without launching lower-priority work ahead');
+  devCrit.calls[0].resolve();
+  await tick();
+  assert.equal(devCrit.calls.length, 2);
+  assert.equal(devCrit.calls[1].descriptor.label, 'c_mega_crit');
+  assert.equal(devCrit.inFlight, 1);
+  devCrit.calls[1].resolve();
+  await tick();
+  assert.equal(devCrit.calls.length, 3);
+  assert.equal(devCrit.calls[2].descriptor.label, 'c_norm_low');
+  devCrit.calls[2].resolve();
+  await Promise.all([cActive, cMegaCrit, cNormLow]);
+  await cacheCrit.whenIdle();
+
+  // 4) Disabling via megaShaderWgslBytes: 0 (or Infinity) restores full concurrent execution.
+  for (const disabledThreshold of [0, Infinity]) {
+    const devOff = createManualDevice(`mega-off-${disabledThreshold}`);
+    const cacheOff = new AsyncPipelineCache({
+      device: devOff,
+      maxConcurrentCompiles: 4,
+      megaShaderWgslBytes: disabledThreshold,
+    });
+    assert.equal(cacheOff.megaShaderWgslBytes, Infinity);
+    const a = cacheOff.compileComputePipeline('m_a', makeComputeDesc('m_a', 1_200_000));
+    const b = cacheOff.compileRenderPipeline('n_b', makeRenderDesc('n_b', 4096, 4096));
+    assert.equal(devOff.calls.length, 2, `threshold=${disabledThreshold} disables mega serialization`);
+    assert.equal(devOff.inFlight, 2);
+    devOff.calls[0].resolve();
+    devOff.calls[1].resolve();
+    await Promise.all([a, b]);
+  }
+
+  // 5) Failing mega-shader cleanly releases _megaInFlight so subsequent compiles proceed.
+  const devFail = createManualDevice('mega-fail');
+  const cacheFail = new AsyncPipelineCache({ device: devFail, maxConcurrentCompiles: 4 });
+  const pBadMega = cacheFail.compileComputePipeline('bad_mega', makeComputeDesc('bad_mega', 900 * 1024));
+  const pGoodNorm = cacheFail.compileRenderPipeline('good_norm', makeRenderDesc('good_norm', 4096, 4096));
+  assert.equal(devFail.calls.length, 1);
+  assert.equal(cacheFail.getTelemetry().megaInFlight, 1);
+  devFail.calls[0].reject(new Error('WGSL compile error'));
+  const badRes = await pBadMega;
+  await tick();
+  assert.equal(badRes.status, PIPELINE_STATUS.FAILED);
+  assert.equal(cacheFail.getTelemetry().megaInFlight, 0);
+  assert.equal(devFail.calls.length, 2);
+  assert.equal(devFail.calls[1].descriptor.label, 'good_norm');
+  devFail.calls[1].resolve();
+  assert.equal((await pGoodNorm).status, PIPELINE_STATUS.READY);
+  await cacheFail.whenIdle();
+
   assert.deepEqual(unhandledRejections, []);
 });

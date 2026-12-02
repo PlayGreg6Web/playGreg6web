@@ -7168,12 +7168,26 @@
       for (let g = 0; g < 4; g += 1) {
         const bg = (passBgs && passBgs[g]) || (bgs && bgs[g]) || null;
         if (!bg && (autoMask & (1 << g)) !== 0) continue;
-        if (bg && (bg._remappedForPipeline || bg._aliasDesc)) {
+        if (bg && bg._remappedForPipeline) {
           if (bg._sampleTypeDummies && bg._sampleTypeDummies.length > 0) {
             anyDummies = true;
             break;
           }
           continue;
+        }
+        if (bg) {
+          if (bg._sampleTypeDummies && bg._sampleTypeDummies.length > 0) {
+            anyDummies = true;
+            break;
+          }
+          if (
+            bg._aliasDesc &&
+            bg._aliasDesc.sampleTypeDummies &&
+            bg._aliasDesc.sampleTypeDummies.length > 0
+          ) {
+            anyDummies = true;
+            break;
+          }
         }
         const desc =
           (rawDescs && rawDescs[g]) ||
@@ -7277,8 +7291,17 @@
         const bg = (passBgs && passBgs[g]) || (bgs && bgs[g]) || null;
         if (!bg && (autoMask & (1 << g)) !== 0) continue;
         let dummies = null;
-        if (bg && (bg._remappedForPipeline || bg._aliasDesc)) {
+        if (bg && bg._remappedForPipeline) {
           dummies = bg._sampleTypeDummies || null;
+        } else if (bg && bg._sampleTypeDummies && bg._sampleTypeDummies.length > 0) {
+          dummies = bg._sampleTypeDummies;
+        } else if (
+          bg &&
+          bg._aliasDesc &&
+          bg._aliasDesc.sampleTypeDummies &&
+          bg._aliasDesc.sampleTypeDummies.length > 0
+        ) {
+          dummies = bg._aliasDesc.sampleTypeDummies;
         } else {
           const desc =
             (rawDescs && rawDescs[g]) ||

@@ -235,5 +235,48 @@ class PlayScriptsDryRunTests(unittest.TestCase):
         self.assertTrue(info["flags"]["verify"])
         self.assertEqual(info["wgsl_check"], str(out_dir / "wgsl-check.json"))
 
+    def test_build_shader_pack_auto_discovers_work_sample_type_hints(self) -> None:
+        # Copy build_shader_pack.ps1 into an isolated fake repo so we can test work/sample_type_hints.json
+        # auto-discovery and -NoSampleTypeHints without touching the real repo workspace.
+        fake_repo = self.tmp / "fake_repo"
+        (fake_repo / "tools").mkdir(parents=True)
+        (fake_repo / "work").mkdir(parents=True)
+        script = fake_repo / "tools" / "build_shader_pack.ps1"
+        shutil.copy2(REPO_ROOT / "tools" / "build_shader_pack.ps1", script)
+        subprocess.run(["git", "init", "-q", str(fake_repo)], check=True)
+        subprocess.run(["git", "-C", str(fake_repo), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(fake_repo), "config", "user.name", "Test"], check=True)
+        (fake_repo / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(fake_repo), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(fake_repo), "commit", "-q", "-m", "init"], check=True)
+
+        dump = self.tmp / "dump"
+        dump.mkdir()
+        hints = fake_repo / "work" / "sample_type_hints.json"
+        hints.write_text('{"version": 1, "hints": []}\n', encoding="utf-8")
+
+        def run_fake(*args: str) -> str:
+            r = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                 str(script), "-DryRun", "-Dump", str(dump), "-OutDir", str(self.tmp / "out"), *args],
+                capture_output=True, text=True, timeout=60, cwd=str(fake_repo),
+            )
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return r.stdout + r.stderr
+
+        out_auto = run_fake()
+        self.assertIn("[pack] auto-using work/sample_type_hints.json", out_auto)
+        self.assertIn(f'--sample-type-hints "{hints.resolve()}"', out_auto)
+
+        out_no = run_fake("-NoSampleTypeHints")
+        self.assertNotIn("[pack] auto-using work/sample_type_hints.json", out_no)
+        self.assertNotIn("--sample-type-hints", out_no)
+
+        explicit = self.tmp / "custom_hints.json"
+        explicit.write_text('{"version": 1, "hints": []}\n', encoding="utf-8")
+        out_explicit = run_fake("-SampleTypeHints", str(explicit))
+        self.assertNotIn("[pack] auto-using work/sample_type_hints.json", out_explicit)
+        self.assertIn(f'--sample-type-hints "{explicit.resolve()}"', out_explicit)
+
 if __name__ == "__main__":
     unittest.main()

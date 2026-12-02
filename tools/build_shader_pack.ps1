@@ -26,9 +26,11 @@
   -FromReport  one or more browser diagnostic reports (`playgta6-diagnostic-report*.json`), native `boot-report.json`,
                `boot.log` files, or run directories; extracts active shader hashes via `tools/extract_active_shader_hashes.py`
                and passes them to `pack-rdna2 --only-hashes-file`.
-  -SampleTypeHints  a run's `sample_type_hints.json` (native executor: integer views it bound as a dummy on a
+  -SampleTypeHints  a run's `sample_type_hints.json` (native executor or browser HUD: integer views bound as a dummy on a
                `texture_*<f32>` slot), passed to `pack-rdna2 --sample-type-hints`: those load-only slots become
                `texture_*<u32|i32>` (#663). Several runs: merge them first (tools/merge_sample_type_hints.py).
+               When omitted, automatically uses `work/sample_type_hints.json` if present (pass `-NoSampleTypeHints` to skip).
+  -NoSampleTypeHints  skip auto-discovering `work/sample_type_hints.json` when `-SampleTypeHints` is not set.
   -Jobs        worker threads for `pack-rdna2 --jobs`. Default `0` uses all logical CPU cores (`[Environment]::ProcessorCount`).
   -Verify      after building, run the offline WGSL gate on the final pack (tools/check_shader_pack.py: naga parses and
                validates every module; counts by error class + sample hashes, no source) and write the report to
@@ -52,6 +54,7 @@ param(
     [string]$OnlyHashesFile = "",
     [string[]]$FromReport = @(),
     [string]$SampleTypeHints = "",
+    [switch]$NoSampleTypeHints,
     [int]$Jobs = 0,
     [switch]$Verify,
     [string]$Tint = "",
@@ -69,7 +72,15 @@ if (-not $Manifest) {
 } elseif (-not (Test-Path -LiteralPath $Manifest -PathType Leaf)) { throw "-Manifest not found: $Manifest" }
 foreach ($m in $MergeWith) { if (-not (Test-Path -LiteralPath $m -PathType Leaf)) { throw "-MergeWith pack not found: $m" } }
 if ($OnlyHashesFile -and -not (Test-Path -LiteralPath $OnlyHashesFile -PathType Leaf)) { throw "-OnlyHashesFile not found: $OnlyHashesFile" }
-if ($SampleTypeHints -and -not (Test-Path -LiteralPath $SampleTypeHints -PathType Leaf)) { throw "-SampleTypeHints not found: $SampleTypeHints" }
+if ($SampleTypeHints) {
+    if (-not (Test-Path -LiteralPath $SampleTypeHints -PathType Leaf)) { throw "-SampleTypeHints not found: $SampleTypeHints" }
+} elseif (-not $NoSampleTypeHints) {
+    $autoHints = Join-Path $repo "work/sample_type_hints.json"
+    if (Test-Path -LiteralPath $autoHints -PathType Leaf) {
+        $SampleTypeHints = $autoHints
+        Write-Host "[pack] auto-using work/sample_type_hints.json"
+    }
+}
 foreach ($r in $FromReport) { if (-not (Test-Path -LiteralPath $r)) { throw "-FromReport input not found: $r" } }
 if (-not $OutDir) {
     $short = (& git -C $repo rev-parse --short=8 HEAD).Trim()

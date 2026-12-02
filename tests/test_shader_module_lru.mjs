@@ -418,8 +418,8 @@ function createRangeMockFetch(filesByUrl) {
 test('#2419/#663 shader_module_lru.js: Node CJS + classic Web Worker VM dual export, double importScripts safety, zero lexical leaks', () => {
   assert.strictEqual(globalThis.PlayGta6ShaderModuleLru, shaderModuleLruMod);
   assert.equal(Object.isFrozen(shaderModuleLruMod), true);
-  assert.equal(DEFAULT_MAX_LIVE_SHADER_MODULES, 64);
-  assert.equal(shaderModuleLruMod.DEFAULT_MAX_WGSL_BYTES, 24 * 1024 * 1024);
+  assert.equal(DEFAULT_MAX_LIVE_SHADER_MODULES, 32);
+  assert.equal(shaderModuleLruMod.DEFAULT_MAX_WGSL_BYTES, 12 * 1024 * 1024);
   assert.equal(typeof ShaderModuleLru, 'function');
   assert.equal(typeof createShaderModuleLru, 'function');
 
@@ -449,8 +449,8 @@ test('#2419/#663 shader_module_lru.js: Node CJS + classic Web Worker VM dual exp
   assert.doesNotThrow(() => vmCtx.importScripts('./shader_module_lru.js'));
   assert.doesNotThrow(() => vmCtx.importScripts('./shader_module_lru.js'), 'double importScripts must not throw');
   assert.ok(vmCtx.PlayGta6ShaderModuleLru, 'globalThis.PlayGta6ShaderModuleLru must be defined');
-  assert.equal(vmCtx.PlayGta6ShaderModuleLru.DEFAULT_MAX_LIVE_SHADER_MODULES, 64);
-  assert.equal(vmCtx.PlayGta6ShaderModuleLru.DEFAULT_MAX_WGSL_BYTES, 24 * 1024 * 1024);
+  assert.equal(vmCtx.PlayGta6ShaderModuleLru.DEFAULT_MAX_LIVE_SHADER_MODULES, 32);
+  assert.equal(vmCtx.PlayGta6ShaderModuleLru.DEFAULT_MAX_WGSL_BYTES, 12 * 1024 * 1024);
 
   // Zero leaked top-level lexical declarations
   assert.doesNotThrow(() => {
@@ -595,8 +595,8 @@ test('#2419/#663 ShaderModuleLru: O(1) touch ordering, ref-counted pin/unpin, pr
 // 3. WgpuCommandProcessor End-to-End Eviction & Transparent Re-Materialization
 // =============================================================================
 
-test('#2419/#663 WgpuCommandProcessor: bounds live pack GPUShaderModules to 64, preserves metadata, and transparently re-materializes evicted shaders', async () => {
-  const SHADER_COUNT = 74;
+test('#2419/#663 WgpuCommandProcessor: bounds live pack GPUShaderModules to 32, preserves metadata, and transparently re-materializes evicted shaders', async () => {
+  const SHADER_COUNT = 42;
   const packEntries = [];
   for (let i = 0; i < SHADER_COUNT; i += 1) {
     const hash = 0x00a1b2c3d4000000n + BigInt(i + 1);
@@ -655,9 +655,9 @@ test('#2419/#663 WgpuCommandProcessor: bounds live pack GPUShaderModules to 64, 
   );
 
   const midLru = processor.getShaderModuleLruStats();
-  assert.equal(midLru.maxLive, 64);
-  assert.equal(midLru.liveCount, 64);
-  assert.equal(midLru.evictions, SHADER_COUNT - 64);
+  assert.equal(midLru.maxLive, 32);
+  assert.equal(midLru.liveCount, 32);
+  assert.equal(midLru.evictions, SHADER_COUNT - 32);
   assert.equal(midLru.rematerializations, 0);
   assert.deepEqual(processor.getStats().shaderModuleLru, midLru);
 
@@ -703,8 +703,8 @@ test('#2419/#663 WgpuCommandProcessor: bounds live pack GPUShaderModules to 64, 
   assert.ok(rematEntry.module, 'shader 100 must be live again after re-materialization');
   assert.equal(rematEntry._evictedByLru, false);
   const afterLru = processor.getShaderModuleLruStats();
-  assert.equal(afterLru.liveCount, 64);
-  assert.equal(afterLru.evictions, SHADER_COUNT - 64 + 1);
+  assert.equal(afterLru.liveCount, 32);
+  assert.equal(afterLru.evictions, SHADER_COUNT - 32 + 1);
   assert.equal(afterLru.rematerializations, 1);
 
   // Release pack WGSL text stayed clean (0 retained bytes after re-materialization)

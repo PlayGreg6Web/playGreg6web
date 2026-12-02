@@ -3689,6 +3689,53 @@
     return false;
   }
 
+  function estimateShaderEntryWgslBytes(proc, shaderId) {
+    if (!shaderId || !proc || !proc.shaderModules) return 0;
+    const entry = proc.shaderModules.get(shaderId);
+    if (!entry || typeof entry !== 'object') return 0;
+    if (
+      entry.module &&
+      entry.module.__pg6Shader &&
+      typeof entry.module.__pg6Shader.bytes === 'number' &&
+      Number.isFinite(entry.module.__pg6Shader.bytes) &&
+      entry.module.__pg6Shader.bytes > 0
+    ) {
+      return Math.floor(entry.module.__pg6Shader.bytes);
+    }
+    if (typeof entry.wgslBytes === 'number' && Number.isFinite(entry.wgslBytes) && entry.wgslBytes > 0) {
+      return Math.floor(entry.wgslBytes);
+    }
+    if (
+      typeof entry._compiledWgslBytes === 'number' &&
+      Number.isFinite(entry._compiledWgslBytes) &&
+      entry._compiledWgslBytes > 0
+    ) {
+      return Math.floor(entry._compiledWgslBytes);
+    }
+    if (typeof entry.code === 'string' && entry.code.length > 0 && entry._wasCompacted !== true) {
+      return entry.code.length;
+    }
+    const lazyRanged = entry.lazyRanged;
+    if (
+      lazyRanged &&
+      lazyRanged.packCache &&
+      typeof lazyRanged.packCache.getShaderMetadata === 'function'
+    ) {
+      try {
+        const meta = lazyRanged.packCache.getShaderMetadata(lazyRanged.lookupKey);
+        if (meta && typeof meta.length === 'number' && Number.isFinite(meta.length) && meta.length > 0) {
+          return Math.floor(meta.length);
+        }
+      } catch (_) {
+        // Optional metadata lookup failure is non-fatal.
+      }
+    }
+    if (typeof entry.codeLen === 'number' && Number.isFinite(entry.codeLen) && entry.codeLen > 0) {
+      return Math.floor(entry.codeLen);
+    }
+    return 0;
+  }
+
   function compilePipelineAsync(
     handler,
     asyncCache,
@@ -3750,6 +3797,8 @@
       }
     }
     let compileOpts = dedupeKey !== null ? { fallbackDescriptor, dedupeKey } : { fallbackDescriptor };
+    const estimatedWgslBytes =
+      estimateShaderEntryWgslBytes(proc, shaderIdA) + estimateShaderEntryWgslBytes(proc, shaderIdB);
     let detachedAny = false;
 
     if (supportsLifecycle) {
@@ -3904,6 +3953,9 @@
       // Legacy / custom mock asyncPipelineCache without lifecycle hooks: pin up front and unpin in
       // onAsyncPipelineSettled's finally block.
       pinTokenForActiveCompile(handler, token);
+    }
+    if (estimatedWgslBytes > 0) {
+      compileOpts.wgslBytes = estimatedWgslBytes;
     }
 
     let promise;

@@ -594,3 +594,144 @@ test('wgpu_pass_dispatch records sample-type hints on explicit render/compute dr
   assert.equal(snap.renderStateDiagnostics.sampleTypeHintsCount, 3);
   assert.deepEqual(snap.renderStateDiagnostics.sampleTypeHints, telemetry.sampleTypeHints);
 });
+
+test('wgpu_pass_dispatch records sampleTypeDummies on aliased compute/render bind groups (_aliasDesc set, _remappedForPipeline falsy)', () => {
+  const dispatcher = new passDispatchMod.WgpuPassDispatch();
+  const device = makeMockDevice();
+  const processor = {
+    device,
+    textures: new Map(),
+    buffers: new Map(),
+    samplers: new Map(),
+    bindGroups: new Map(),
+    pipelines: new Map(),
+    computePipelines: new Map(),
+    shaderModules: new Map([
+      [10, { resolvedHash: '0xaaaa0000aaaa0010', group0Shift: 0 }],
+      [11, { resolvedHash: '0xbbbb0000bbbb0011', group0Shift: 0 }],
+      [12, { resolvedHash: '0xcccc0000cccc0012', group0Shift: 0 }],
+    ]),
+    _pipelineMeta: new Map([
+      [30, { id: 30, vsShaderId: 11, fsShaderId: 12 }],
+    ]),
+    _activePassState: {
+      bindGroups: [null, null, null, null],
+    },
+    _presentState: {
+      activeGroupBindGroups: [null, null, null, null],
+      activeGroupDescs: [null, null, null, null],
+      activeGroupIds: [0, 0, 0, 0],
+      autoLayoutBoundGroupsMask: 0,
+      specializedActiveKey: null,
+    },
+  };
+
+  const rsHandler = new renderStateMod.RenderStatePackets(processor, {});
+  processor._renderStatePackets = rsHandler;
+  rsHandler.computePipelineMeta.set(40, { id: 40, csId: 10, autoLayoutRemap: false });
+
+  // Case 1: Aliased compute bind group (bg._aliasDesc set by PassAliasResolver, _remappedForPipeline falsy,
+  // bg._sampleTypeDummies undefined) -> MUST fall back to desc.sampleTypeDummies!
+  const aliasedComputeBg = {
+    id: 700,
+    _aliasDesc: { id: 700, entries: [] },
+  };
+  const computeDesc = {
+    id: 700,
+    sampleTypeDummies: [{ binding: 9, format: 'rg32uint', sampleType: 'uint' }],
+  };
+  rsHandler.bindGroupDescriptors.set(700, computeDesc);
+  processor._presentState.activeGroupBindGroups[0] = aliasedComputeBg;
+  processor._presentState.activeGroupDescs[0] = computeDesc;
+  processor._presentState.activeGroupIds[0] = 700;
+  processor._activePassState.bindGroups[0] = aliasedComputeBg;
+
+  dispatcher._noteSampleTypeHintsForActivePass(processor, true, 40, rsHandler);
+
+  // Case 2: Aliased compute bind group where _aliasDesc itself carries sampleTypeDummies (group 1).
+  const aliasedWithOwnDummiesBg = {
+    id: 701,
+    _aliasDesc: {
+      id: 701,
+      sampleTypeDummies: [{ binding: 3, format: 'r32sint', sampleType: 'sint' }],
+    },
+  };
+  processor._presentState.activeGroupBindGroups[1] = aliasedWithOwnDummiesBg;
+  processor._presentState.activeGroupDescs[1] = { id: 701, sampleTypeDummies: null };
+  processor._presentState.activeGroupIds[1] = 701;
+  processor._activePassState.bindGroups[1] = aliasedWithOwnDummiesBg;
+
+  dispatcher._noteSampleTypeHintsForActivePass(processor, true, 40, rsHandler);
+
+  // Case 3: Aliased render bind group (bg._aliasDesc set, _remappedForPipeline falsy) -> records VS + FS!
+  const aliasedRenderBg = {
+    id: 702,
+    _aliasDesc: { id: 702, entries: [] },
+  };
+  const renderDesc = {
+    id: 702,
+    sampleTypeDummies: [{ binding: 4, format: 'rgba16uint', sampleType: 'uint' }],
+  };
+  rsHandler.bindGroupDescriptors.set(702, renderDesc);
+  processor._presentState.activeGroupBindGroups = [aliasedRenderBg, null, null, null];
+  processor._presentState.activeGroupDescs = [renderDesc, null, null, null];
+  processor._presentState.activeGroupIds = [702, 0, 0, 0];
+  processor._activePassState.bindGroups = [aliasedRenderBg, null, null, null];
+
+  dispatcher._noteSampleTypeHintsForActivePass(processor, false, 30, rsHandler);
+
+  // Case 4: Remapped bind group (_remappedForPipeline truthy) with NO _sampleTypeDummies MUST STILL ignore raw desc!
+  const cleanRemappedBg = {
+    id: 703,
+    _remappedForPipeline: { id: 40 },
+    _aliasDesc: { id: 703 },
+  };
+  processor._presentState.activeGroupBindGroups = [cleanRemappedBg, null, null, null];
+  processor._presentState.activeGroupDescs = [
+    { id: 703, sampleTypeDummies: [{ binding: 99, format: 'r32uint', sampleType: 'uint' }] },
+    null,
+    null,
+    null,
+  ];
+  processor._presentState.activeGroupIds = [703, 0, 0, 0];
+  processor._activePassState.bindGroups = [cleanRemappedBg, null, null, null];
+
+  dispatcher._noteSampleTypeHintsForActivePass(processor, true, 40, rsHandler);
+
+  const telemetry = rsHandler.getTelemetry();
+  assert.equal(telemetry.sampleTypeHintsCount, 4);
+  assert.deepEqual(telemetry.sampleTypeHints, [
+    {
+      hash: '0xaaaa0000aaaa0010',
+      stage: 'compute',
+      group: 0,
+      binding: 9,
+      sample_type: 'uint',
+      format: 'rg32uint',
+    },
+    {
+      hash: '0xaaaa0000aaaa0010',
+      stage: 'compute',
+      group: 1,
+      binding: 3,
+      sample_type: 'sint',
+      format: 'r32sint',
+    },
+    {
+      hash: '0xbbbb0000bbbb0011',
+      stage: 'vertex',
+      group: 0,
+      binding: 4,
+      sample_type: 'uint',
+      format: 'rgba16uint',
+    },
+    {
+      hash: '0xcccc0000cccc0012',
+      stage: 'fragment',
+      group: 0,
+      binding: 4,
+      sample_type: 'uint',
+      format: 'rgba16uint',
+    },
+  ]);
+});
