@@ -296,8 +296,10 @@ struct XMemState {
     // Previously-live pool frames and store blocks retired by relocate_run_locked so concurrent
     // readers holding cached host pointers / window-table deltas never see another page's bytes.
     struct RetiredFrame {
-        uint64_t va = 0;           // pool-view or compact-slab arena VA
-        uint64_t source_slot = 0;  // window VA that was relocated away from this frame
+        uint64_t va = 0;             // pool-view or compact-slab arena VA
+        uint64_t source_slot = 0;    // window VA that was relocated away from this frame
+        uint64_t retired_epoch = 0;  // monotonic retire_epoch at retirement
+        uint64_t retired_us = 0;     // steady_microseconds() at retirement
     };
     struct RetiredStore {
         uint64_t store_va = 0;       // guest-heap store VA
@@ -394,6 +396,27 @@ const XMemState::CompactSlab* find_compact_slab_locked(const XMemState& st, uint
     return nullptr;
 }
 
+bool is_deferred_pool_page_locked(XMemState& st, const PhysicalPage& page) {
+    if (page.pool_va == 0) {
+        return false;
+    }
+    const VirtualRegion* r = st.region_containing_locked(page.pool_va, 1);
+    return r != nullptr && r->pool_view_deferred;
+}
+
+// Fast O(1) owner lookup for CompactSlab frames (which are never in st.page_slots, avoiding an
+// O(log N) walk over the 63,632-entry pool_view map on every empty slab frame).
+PhysicalPage* compact_slab_owner_locked(XMemState& st, uint64_t va) {
+    if (auto it = st.moved_homes.find(va); it != st.moved_homes.end()) {
+        auto pit = st.physical_pages.find(it->second);
+        if (pit != st.physical_pages.end() && pit->second->home_va == va) {
+            return pit->second.get();
+        }
+        st.moved_homes.erase(it);
+    }
+    return nullptr;
+}
+
 // Epoch-bounded retirement for displaced 64 KiB GuestHeap store blocks: keeps recently retired
 // stores alive across a generous grace window (matching reclaim_retired_frames_locked's reader
 // safety discipline) so concurrent readers holding cached window-table deltas never UAF, while
@@ -405,6 +428,8 @@ constexpr uint64_t kRetiredStoreUnmappedGraceUs = 50000;  // 50 ms after source 
 constexpr uint64_t kRetiredStoreMappedEpochGrace = 256;   // epochs when source slot stays mapped
 constexpr uint64_t kRetiredStoreMappedGraceUs = 250000;   // 250 ms when source slot stays mapped
 constexpr uint64_t kRetiredStoreSegmentReclaimBatch = 32; // 2 MiB of freed stores -> trim GuestHeap
+constexpr uint64_t kRetiredFrameMappedEpochGrace = 256;   // epochs before reusing a mapped retired frame
+constexpr uint64_t kRetiredFrameMappedGraceUs = 250000;   // 250 ms before reusing a mapped retired frame
 
 void retire_store_locked(XMemState& st, uint64_t store_va, uint64_t source_slot) {
     if (store_va == 0) {
@@ -626,14 +651,27 @@ void unmap_window_page(uint64_t slot_va, uint64_t ps) {
 }
 
 // R19: points every translated-window slot of `page` at the page's current bytes (after its home
-// or store moved).
+// or store moved). Publishes non-alias primary translated slots before mirrored alias slots so
+// guest_window::alias_groups always links both regardless of map order.
 void retarget_window_slots_locked(PhysicalPage& page) {
     if (page.window_slots.empty()) {
         return;
     }
     uint8_t* bytes = page_bytes_locked(page);
+    if (bytes == nullptr) {
+        return;
+    }
     for (uint64_t slot : page.window_slots) {
-        map_window_page(slot, bytes, page.page_size, slot >= guest_window::kRuntimeRangeBase);
+        if (slot < guest_window::kRuntimeRangeBase) {
+            map_window_page(slot, bytes, page.page_size, false);
+        }
+    }
+    for (uint64_t slot : page.window_slots) {
+        if (slot >= guest_window::kRuntimeRangeBase) {
+            map_window_page(slot, bytes, page.page_size, true);
+        }
+    }
+    for (uint64_t slot : page.window_slots) {
         // O29: the bytes moved (their home was unmapped or the page was mapped elsewhere): with
         // contiguous runs required, the slot's neighbours in the primary CPU window must still be
         // host-adjacent. Mirrored reservation alias slots (>= kRuntimeRangeBase) can legitimately
@@ -955,7 +993,11 @@ bool is_frame_locked(XMemState& st, uint64_t va, const PhysicalPage& page) {
 // retired, or outside the pool view (or compact slabs when pool_view is deferred), or `page`'s
 // bytes also serve another window slot. Never touches any live mapped host frame.
 bool place_at_locked(XMemState& st, PhysicalPage& page, uint64_t want) {
-    if (page_position(page) == want) {
+    if (page.view != nullptr) {
+        return false;
+    }
+    const uint64_t cur_pos = page_position(page);
+    if (cur_pos != 0 && cur_pos == want) {
         return true;
     }
     const VirtualRegion* fr = frame_region_locked(st, page);
@@ -966,15 +1008,20 @@ bool place_at_locked(XMemState& st, PhysicalPage& page, uint64_t want) {
         (page.home_va != 0 && !is_frame_locked(st, page.home_va, page))) {
         return false;
     }
-    PhysicalPage* other = home_owner_locked(st, want);
+    PhysicalPage* other =
+        compact ? compact_slab_owner_locked(st, want) : home_owner_locked(st, want);
     if (other == &page) {
         return false;
     }
+    const uint64_t ps = page.page_size;
     if (other == nullptr) {
-        // Free unowned pool frame: copy directly, zero live frames touched, no swap needed.
-        const uint64_t ps = page.page_size;
-        const uint64_t from = page_position(page);
-        std::memcpy(host_of(want), host_of(from), static_cast<size_t>(ps));
+        // Free unowned pool frame: copy (or zero-fill for a fresh deferred page) directly,
+        // zero live frames touched, no swap and no throwaway GuestHeap store needed.
+        if (cur_pos == 0) {
+            std::memset(host_of(want), 0, static_cast<size_t>(ps));
+        } else {
+            std::memcpy(host_of(want), host_of(cur_pos), static_cast<size_t>(ps));
+        }
         mark_mirror_locked(st, want, ps);
         if (page.home_va == 0 && page.store_va != 0) {
             default_guest_heap().free(page.store_va);
@@ -988,8 +1035,21 @@ bool place_at_locked(XMemState& st, PhysicalPage& page, uint64_t want) {
         st.run_bytes_moved += ps;
         return true;
     }
-    if (!other->window_slots.empty() || other->page_size != page.page_size) {
+    if (!other->window_slots.empty() || other->page_size != ps) {
         return false;
+    }
+    if (cur_pos == 0) {
+        // Fresh untouched deferred-pool page replacing an unmapped occupant: evict occupant to
+        // store (0 bytes if all-zero) and zero `want` directly instead of allocating a throwaway store.
+        save_page_contents(*other, static_cast<const uint8_t*>(host_of(want)));
+        other->home_va = 0;
+        std::memset(host_of(want), 0, static_cast<size_t>(ps));
+        mark_mirror_locked(st, want, ps);
+        page.home_va = want;
+        st.moved_homes[want] = page.handle;
+        ++st.run_moves;
+        st.run_bytes_moved += ps;
+        return true;
     }
     swap_frames_locked(st, page, *other, want);
     return true;
@@ -1009,9 +1069,69 @@ uint64_t find_relocation_span_locked(XMemState& st,
     const uint64_t end = base + frames->size;
     uint64_t best_start = 0;
     uint64_t best_len = 0;
+    uint64_t best_slab_base = 0;
     uint64_t run_start = 0;
     uint64_t run_len = 0;
     uint64_t prev = 0;
+
+    if (frames->pool_view_deferred) {
+        // For CompactSlabs, give generous rightward growth headroom (runs almost always grow up in
+        // VA) AND leave a buffer after any preceding live run (run_start > slab.base) so adjacent
+        // runs don't collide every 16 pages. Uses O(1) compact_slab_owner_locked (never walks the
+        // 63,632-entry st.page_slots std::map!).
+        const uint64_t right_pad = std::clamp<uint64_t>(n, 32, 512);
+        const uint64_t mid_left_pad = std::clamp<uint64_t>(n * 2, 64, 256);
+        for (const auto& slab : st.compact_slabs) {
+            auto finish_slab_run = [&]() -> uint64_t {
+                if (run_len >= n) {
+                    const uint64_t left_pad = run_start == slab.base ? kDesiredPad : mid_left_pad;
+                    if (run_len >= n + left_pad + right_pad) {
+                        return run_start + left_pad * ps;
+                    }
+                    if (run_len > best_len) {
+                        best_start = run_start;
+                        best_len = run_len;
+                        best_slab_base = slab.base;
+                    }
+                }
+                return 0;
+            };
+            run_len = 0;
+            for (uint64_t va = slab.base; va + ps <= slab.base + slab.size; va += ps) {
+                bool free = st.retired_frames.count(va) == 0 && member_positions.count(va) == 0;
+                if (free) {
+                    PhysicalPage* owner = compact_slab_owner_locked(st, va);
+                    if (owner != nullptr) {
+                        free = owner->window_slots.empty() && owner->page_size == ps &&
+                               member_set.count(owner) == 0;
+                    }
+                }
+                if (!free) {
+                    if (const uint64_t exact = finish_slab_run(); exact != 0) {
+                        return exact;
+                    }
+                    run_len = 0;
+                    continue;
+                }
+                if (run_len == 0) {
+                    run_start = va;
+                    run_len = 1;
+                } else {
+                    ++run_len;
+                }
+            }
+            if (const uint64_t exact = finish_slab_run(); exact != 0) {
+                return exact;
+            }
+        }
+        if (best_len >= n) {
+            const uint64_t slack = best_len - n;
+            const uint64_t cap = best_start == best_slab_base ? kDesiredPad : mid_left_pad;
+            const uint64_t lp = std::min<uint64_t>(slack / 4, cap);
+            return best_start + lp * ps;
+        }
+        return 0;
+    }
 
     auto finish_run = [&]() -> uint64_t {
         if (run_len >= n) {
@@ -1025,42 +1145,6 @@ uint64_t find_relocation_span_locked(XMemState& st,
         }
         return 0;
     };
-
-    if (frames->pool_view_deferred) {
-        for (const auto& slab : st.compact_slabs) {
-            run_len = 0;
-            for (uint64_t va = slab.base; va + ps <= slab.base + slab.size; va += ps) {
-                bool free = st.retired_frames.count(va) == 0 && member_positions.count(va) == 0;
-                if (free) {
-                    PhysicalPage* owner = home_owner_locked(st, va);
-                    if (owner != nullptr) {
-                        free = owner->window_slots.empty() && owner->page_size == ps &&
-                               member_set.count(owner) == 0;
-                    }
-                }
-                if (!free) {
-                    if (const uint64_t exact = finish_run(); exact != 0) {
-                        return exact;
-                    }
-                    run_len = 0;
-                    continue;
-                }
-                if (run_len == 0) {
-                    run_start = va;
-                    run_len = 1;
-                } else {
-                    ++run_len;
-                }
-            }
-            if (const uint64_t exact = finish_run(); exact != 0) {
-                return exact;
-            }
-        }
-        if (best_len >= n) {
-            return best_start + ((best_len - n) / 2) * ps;
-        }
-        return 0;
-    }
 
     for (auto it = st.page_slots.lower_bound(base); it != st.page_slots.end() && it->first < end; ++it) {
         const uint64_t va = it->first;
@@ -1098,21 +1182,25 @@ uint64_t find_relocation_span_locked(XMemState& st,
     return 0;
 }
 
-// Reclaims retired frames only when the pool has no non-retired span of length `n` left (e.g. a
-// tiny synthetic pool under repeated relocations). Prefers retired frames whose original window
-// slot is already unmapped; falls back to oldest retired frames only if still short.
+// Reclaims retired frames in O(R) batches instead of calling find_relocation_span_locked per
+// frame (which was O(R * F * log(pool_slots)) under st.mutex!).
+// Pass 0 (safe_only): in one O(R) sweep, reclaims every retired frame whose original window slot
+// is already unmapped OR whose mapped grace window (epochs or wall time) has elapsed.
+// Pass 1 (only when safe_only == false, i.e. pool/slab budget exhausted): reclaims oldest
+// remaining retired frames in batches of max(n, 64) until a span of length `n` fits.
 void reclaim_retired_frames_locked(XMemState& st,
                                    const VirtualRegion* frames,
                                    uint64_t n,
                                    uint64_t ps,
                                    const std::unordered_set<uint64_t>& member_positions,
                                    const std::unordered_set<PhysicalPage*>& member_set,
-                                   bool unmapped_only = false) {
+                                   bool safe_only = false) {
     if (st.retired_frame_queue.empty()) {
         return;
     }
-    const int max_passes = unmapped_only ? 1 : 2;
-    for (int pass = 0; pass < max_passes && !st.retired_frame_queue.empty(); ++pass) {
+    // Pass 0: single O(R) sweep over safe-to-reclaim frames (unmapped source or past grace window).
+    {
+        const uint64_t now_us = steady_microseconds();
         std::deque<XMemState::RetiredFrame> kept;
         while (!st.retired_frame_queue.empty()) {
             const auto rf = st.retired_frame_queue.front();
@@ -1121,31 +1209,60 @@ void reclaim_retired_frames_locked(XMemState& st,
                 continue;
             }
             const bool unmapped_source = guest_window::slot_host(rf.source_slot) == nullptr;
-            if (pass == 0 && !unmapped_source) {
+            const uint64_t age_epochs =
+                st.retire_epoch >= rf.retired_epoch ? (st.retire_epoch - rf.retired_epoch) : 0;
+            const uint64_t age_us = now_us >= rf.retired_us ? (now_us - rf.retired_us) : 0;
+            const bool aged_out = age_epochs >= kRetiredFrameMappedEpochGrace ||
+                                  age_us >= kRetiredFrameMappedGraceUs;
+            if (unmapped_source || aged_out) {
+                st.retired_frames.erase(rf.va);
+            } else {
                 kept.push_back(rf);
-                continue;
-            }
-            st.retired_frames.erase(rf.va);
-            if (find_relocation_span_locked(st, frames, n, ps, member_positions, member_set) != 0) {
-                // Put the remaining unexamined queue entries back after `kept` in FIFO order.
-                while (!kept.empty()) {
-                    st.retired_frame_queue.push_front(kept.back());
-                    kept.pop_back();
-                }
-                return;
             }
         }
         st.retired_frame_queue = std::move(kept);
     }
+    if (safe_only || st.retired_frame_queue.empty()) {
+        return;
+    }
+    if (find_relocation_span_locked(st, frames, n, ps, member_positions, member_set) != 0) {
+        return;
+    }
+    // Pass 1: emergency fallback when pool/budget is full — reclaim in chunks of max(n, 64).
+    const size_t chunk = std::max<size_t>(static_cast<size_t>(n), 64u);
+    while (!st.retired_frame_queue.empty()) {
+        size_t erased = 0;
+        while (!st.retired_frame_queue.empty() && erased < chunk) {
+            const auto rf = st.retired_frame_queue.front();
+            st.retired_frame_queue.pop_front();
+            if (st.retired_frames.erase(rf.va) != 0) {
+                ++erased;
+            }
+        }
+        if (erased != 0 &&
+            find_relocation_span_locked(st, frames, n, ps, member_positions, member_set) != 0) {
+            return;
+        }
+    }
 }
+
+enum class RelocateResult { Ok, Failed, NeedWaitPin };
 
 // O29: merging runs without in-place live-page corruption. Copies the pages of the window run
 // [first, first + n slots) into `n` consecutive unmapped, non-retired frames of their pool view
-// FIRST (evicting any unmapped owners of the target frames to their own stores instead of writing
-// into the live source frames), then atomically publishes all `n` window-table entries together
-// via map_slots_batch and retires the old live frames so concurrent readers holding cached host
-// pointers / deltas never observe torn or wrong-page bytes.
-bool relocate_run_locked(XMemState& st, uint64_t first, uint64_t n, uint64_t ps, uint64_t new_va) {
+// (or CompactSlabs when pool_view is deferred) FIRST, then atomically publishes all `n`
+// window-table entries together via map_slots_batch and retires the old live frames so concurrent
+// readers holding cached host pointers / deltas never observe torn or wrong-page bytes.
+// All arena/GuestHeap allocations (CompactSlab growth and evicting unmapped target occupants)
+// happen BEFORE acquiring guest_window::RelocationScope, so no VirtualMemoryArena or GuestHeap
+// lock is ever acquired while RelocationScope is held.
+RelocateResult relocate_run_locked(XMemState& st,
+                                   uint64_t first,
+                                   uint64_t n,
+                                   uint64_t ps,
+                                   uint64_t new_va,
+                                   uint64_t* wait_pin_first = nullptr,
+                                   uint64_t* wait_pin_last = nullptr) {
     std::vector<PhysicalPage*> members;
     std::vector<uint64_t> old_pos;
     members.reserve(static_cast<size_t>(n));
@@ -1157,8 +1274,8 @@ bool relocate_run_locked(XMemState& st, uint64_t first, uint64_t n, uint64_t ps,
     for (uint64_t i = 0; i < n; ++i) {
         const uint64_t slot_va = first + i * ps;
         PhysicalPage* m = window_page_locked(st, slot_va);
-        if (m == nullptr || m->page_size != ps || !member_set.insert(m).second) {
-            return false;
+        if (m == nullptr || m->view != nullptr || m->page_size != ps || !member_set.insert(m).second) {
+            return RelocateResult::Failed;
         }
         // A page mapped at multiple window slots can still be relocated if all of its other slots
         // are isolated (no mapped neighbours and outside this run); otherwise moving it would
@@ -1169,11 +1286,11 @@ bool relocate_run_locked(XMemState& st, uint64_t first, uint64_t n, uint64_t ps,
                     continue;
                 }
                 if (other_slot >= first && other_slot < run_end) {
-                    return false;
+                    return RelocateResult::Failed;
                 }
                 if (window_neighbour_locked(st, other_slot, -static_cast<int64_t>(ps)) != nullptr ||
                     window_neighbour_locked(st, other_slot, static_cast<int64_t>(ps)) != nullptr) {
-                    return false;
+                    return RelocateResult::Failed;
                 }
             }
         }
@@ -1184,30 +1301,34 @@ bool relocate_run_locked(XMemState& st, uint64_t first, uint64_t n, uint64_t ps,
                  ? find_compact_slab_locked(st, m->home_va) != nullptr
                  : st.region_containing_locked(m->home_va, 1) == r);
         if (r == nullptr || (frames != nullptr && r != frames) || !home_ok) {
-            return false;
+            return RelocateResult::Failed;
         }
-        if (page_bytes_locked(*m) == nullptr) {
-            return false;
+        uint64_t pos = page_position(*m);
+        if (pos == 0 && (slot_va != new_va || m->window_slots.size() > 1)) {
+            if (page_bytes_locked(*m) == nullptr) {
+                return RelocateResult::Failed;
+            }
+            pos = page_position(*m);
         }
         frames = r;
-        const uint64_t pos = page_position(*m);
         members.push_back(m);
         old_pos.push_back(pos);
-        member_positions.insert(pos);
+        if (pos != 0) {
+            member_positions.insert(pos);
+        }
     }
 
     uint64_t start = find_relocation_span_locked(st, frames, n, ps, member_positions, member_set);
     if (start == 0) {
         reclaim_retired_frames_locked(st, frames, n, ps, member_positions, member_set,
-                                      /*unmapped_only=*/frames->pool_view_deferred);
+                                      /*safe_only=*/frames->pool_view_deferred);
         start = find_relocation_span_locked(st, frames, n, ps, member_positions, member_set);
     }
     if (start == 0 && frames->pool_view_deferred) {
-        // Grow bottom-up compact frame slabs on demand (bounded by frames->size so we never commit
-        // more linear memory than the deferred pool view itself).
-        constexpr uint64_t kDesiredPad = 16;
+        // Grow bottom-up compact frame slabs geometrically on demand (at least 2x run length + 4 MiB
+        // headroom, bounded by frames->size so we never commit more than the deferred pool view).
         constexpr uint64_t kMinCompactSlabBytes = uint64_t{32} << 20;  // 32 MiB (512 x 64 KiB)
-        const uint64_t min_for_run = (n + 2 * kDesiredPad) * ps;
+        const uint64_t min_for_run = (n * 2 + 64) * ps;
         const uint64_t want_bytes =
             align_up_u64(std::max(kMinCompactSlabBytes, min_for_run), kXMemPageSize64K);
         uint64_t total_compact = 0;
@@ -1229,20 +1350,25 @@ bool relocate_run_locked(XMemState& st, uint64_t first, uint64_t n, uint64_t ps,
         }
         if (start == 0) {
             reclaim_retired_frames_locked(st, frames, n, ps, member_positions, member_set,
-                                          /*unmapped_only=*/false);
+                                          /*safe_only=*/false);
             start = find_relocation_span_locked(st, frames, n, ps, member_positions, member_set);
         }
     }
     if (start == 0) {
-        return false;
+        return RelocateResult::Failed;
     }
 
-    // Step 1: Evict unmapped pages currently owning [start, start + n*ps) to their own stores
-    // (0 bytes allocated when all-zero), NEVER touching any live source frame in `old_pos`.
+    // Step 1 (before RelocationScope): Evict unmapped pages currently owning [start, start + n*ps)
+    // to their own stores (0 bytes allocated when all-zero), NEVER touching any live source frame
+    // in `old_pos`. Because all evicted pages have window_slots.empty(), doing this before
+    // try_begin avoids calling GuestHeap::alloc / xmem_arena() while RelocationScope is held.
     uint64_t extra_bytes_moved = 0;
+    const bool deferred_frames = frames->pool_view_deferred;
     for (uint64_t i = 0; i < n; ++i) {
         const uint64_t want = start + i * ps;
-        if (PhysicalPage* other = home_owner_locked(st, want)) {
+        PhysicalPage* other =
+            deferred_frames ? compact_slab_owner_locked(st, want) : home_owner_locked(st, want);
+        if (other != nullptr) {
             save_page_contents(*other, static_cast<const uint8_t*>(host_of(want)));
             if (other->store_va != 0) {
                 extra_bytes_moved += ps;
@@ -1252,11 +1378,31 @@ bool relocate_run_locked(XMemState& st, uint64_t first, uint64_t n, uint64_t ps,
         }
     }
 
-    // Step 2: Copy ALL `n` pages into the contiguous target span BEFORE modifying any window
-    // table entry. Every existing live frame in `old_pos` remains 100% intact and untouched.
+    // Acquire RelocationScope only after all VirtualMemoryArena / GuestHeap allocations have
+    // completed so no arena or heap lock is ever taken while RelocationScope is active.
+    const uint64_t last_inclusive = first + n * ps - 1;
+    guest_window::RelocationScope relocation_scope;
+    if (!relocation_scope.try_begin(first, last_inclusive)) {
+        if (wait_pin_first != nullptr) {
+            *wait_pin_first = first;
+        }
+        if (wait_pin_last != nullptr) {
+            *wait_pin_last = last_inclusive;
+        }
+        return RelocateResult::NeedWaitPin;
+    }
+
+    // Step 2: Copy ALL `n` pages (or zero-fill an unbacked newly-mapped deferred page) into the
+    // contiguous target span BEFORE modifying any window table entry. Every existing live frame
+    // in `old_pos` remains 100% intact and untouched.
     for (uint64_t i = 0; i < n; ++i) {
         const uint64_t want = start + i * ps;
-        std::memcpy(host_of(want), host_of(old_pos[static_cast<size_t>(i)]), static_cast<size_t>(ps));
+        const uint64_t src_pos = old_pos[static_cast<size_t>(i)];
+        if (src_pos == 0) {
+            std::memset(host_of(want), 0, static_cast<size_t>(ps));
+        } else {
+            std::memcpy(host_of(want), host_of(src_pos), static_cast<size_t>(ps));
+        }
         mark_mirror_locked(st, want, ps);
     }
 
@@ -1265,23 +1411,26 @@ bool relocate_run_locked(XMemState& st, uint64_t first, uint64_t n, uint64_t ps,
     std::vector<guest_window::SlotMapping> batch;
     batch.reserve(static_cast<size_t>(n));
     std::vector<guest_window::SlotMapping> alias_batch;
+    std::vector<uint64_t> free_stores_after_scope;
+    const uint64_t now_us = steady_microseconds();
     for (uint64_t i = 0; i < n; ++i) {
         const uint64_t slot_va = first + i * ps;
         const uint64_t want = start + i * ps;
-        const bool was_live = slot_va != new_va;
         PhysicalPage* m = members[static_cast<size_t>(i)];
+        const bool was_live = slot_va != new_va || m->window_slots.size() > 1;
         if (m->home_va == 0 && m->store_va != 0) {
             if (was_live) {
                 retire_store_locked(st, m->store_va, slot_va);
             } else {
-                default_guest_heap().free(m->store_va);
+                free_stores_after_scope.push_back(m->store_va);
             }
             m->store_va = 0;
         } else if (m->home_va != 0) {
             const uint64_t prev_home = m->home_va;
             st.moved_homes.erase(prev_home);
             if (was_live && st.retired_frames.insert(prev_home).second) {
-                st.retired_frame_queue.push_back({prev_home, slot_va});
+                ++st.retire_epoch;
+                st.retired_frame_queue.push_back({prev_home, slot_va, st.retire_epoch, now_us});
             }
         }
         m->home_va = want;
@@ -1297,11 +1446,16 @@ bool relocate_run_locked(XMemState& st, uint64_t first, uint64_t n, uint64_t ps,
     }
     batch.insert(batch.end(), alias_batch.begin(), alias_batch.end());
     guest_window::map_slots_batch(batch.data(), batch.size());
+    relocation_scope.end();
+
+    for (const uint64_t store_va : free_stores_after_scope) {
+        default_guest_heap().free(store_va);
+    }
 
     st.run_moves += n;
     st.run_bytes_moved += n * ps + extra_bytes_moved;
     ++st.run_relocations;
-    return true;
+    return RelocateResult::Ok;
 }
 
 enum class KeepResult { Ok, Relocated, NeedWaitPin };
@@ -1343,10 +1497,9 @@ KeepResult keep_window_run_locked(XMemState& st,
     if (right != nullptr) {
         page_bytes_locked(*right);
     }
-    page_bytes_locked(page);
     const uint64_t want = left != nullptr ? page_position(*left) + ps : page_position(*right) - ps;
     const bool sides_line_up = left == nullptr || right == nullptr || page_position(*right) == page_position(*left) + 2 * ps;
-    if (sides_line_up && page_position(page) == want) {
+    if (sides_line_up && page_position(page) != 0 && page_position(page) == want) {
         ++st.run_kept;
         return KeepResult::Ok;
     }
@@ -1362,19 +1515,15 @@ KeepResult keep_window_run_locked(XMemState& st,
     while (window_neighbour_locked(st, last, static_cast<int64_t>(ps)) != nullptr) {
         last += ps;
     }
-    const uint64_t last_inclusive = last + (ps - 1);
-    guest_window::RelocationScope relocation_scope;
-    if (!relocation_scope.try_begin(first, last_inclusive)) {
-        if (wait_pin_first != nullptr) {
-            *wait_pin_first = first;
+    if (ps == kXMemPageSize64K) {
+        const RelocateResult rr = relocate_run_locked(
+            st, first, (last - first) / ps + 1, ps, va, wait_pin_first, wait_pin_last);
+        if (rr == RelocateResult::Ok) {
+            return KeepResult::Relocated;
         }
-        if (wait_pin_last != nullptr) {
-            *wait_pin_last = last_inclusive;
+        if (rr == RelocateResult::NeedWaitPin) {
+            return KeepResult::NeedWaitPin;
         }
-        return KeepResult::NeedWaitPin;
-    }
-    if (ps == kXMemPageSize64K && relocate_run_locked(st, first, (last - first) / ps + 1, ps, va)) {
-        return KeepResult::Relocated;
     }
     ++st.run_breaks;
     if (va < guest_window::kRuntimeRangeBase) {
@@ -1412,8 +1561,18 @@ const PhysicalPage* mirrored_home_locked(XMemState& st, uint64_t va, const Virtu
 // stays committed and the window slots stay shown across the remap and the new bytes are copied
 // over the old ones under the arena lock: the title's own loads (window table, no lock) see the
 // old or the new page, never the trap delta or a page committed again but not filled yet.
+bool has_translated_window_slot(const PhysicalPage& page) {
+    for (const uint64_t slot : page.window_slots) {
+        if (slot < guest_window::kRuntimeRangeBase) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool remap_in_place_locked(XMemState& st, uint64_t va, const PhysicalPage& page, const VirtualRegion* region) {
-    if (page.home_va != 0 || page.view != nullptr) {
+    if (page.home_va != 0 || page.view != nullptr || is_deferred_pool_page_locked(st, page) ||
+        has_translated_window_slot(page)) {
         return false;
     }
     const PhysicalPage* old = mirrored_home_locked(st, va, region);
@@ -1448,13 +1607,8 @@ MapResult map_slot_locked(XMemState& st,
     }
     if (region != nullptr && region->translated) {
         // R19: the window slot aliases the page's bytes (its home or store) through the table.
-        uint8_t* bytes = page_bytes_locked(page);
-        if (bytes == nullptr) {
-            st.page_slots.erase(va);
-            --page.mapped_slots;
-            st.mapped_physical_bytes -= ps;
-            return MapResult::Failed;
-        }
+        // Defer page_bytes_locked until after keep_window_run_locked so fresh deferred-pool pages
+        // placed into a CompactSlab skip allocating and freeing a throwaway 64 KiB GuestHeap store.
         page.window_slots.push_back(va);
         const KeepResult keep = keep_window_run_locked(st, va, page, wait_pin_first, wait_pin_last);
         if (keep == KeepResult::NeedWaitPin) {
@@ -1465,25 +1619,45 @@ MapResult map_slot_locked(XMemState& st,
             return MapResult::NeedWaitPin;
         }
         if (keep != KeepResult::Relocated) {
-            bytes = page_bytes_locked(page);
-            map_window_page(va, bytes, ps, false);
-        }
-        xmem_windows::note_cpu_window_mapping(static_cast<int64_t>(ps));
-        note_cpu_window_map_locked(st, va, page, *region);
-        return MapResult::Ok;
-    }
-    // O36: the page already lives at another real slot and this slot belongs to a mirrored
-    // reservation: its window VA shows those bytes (one copy, aliased as on the console), and
-    // keeps contiguous runs under --contiguous-runs just like the primary translated CPU window.
-    if (page.home_va != 0 && page.home_va != va) {
-        if (const uint64_t w = mirror_window_va_locked(st, va)) {
             uint8_t* bytes = page_bytes_locked(page);
             if (bytes == nullptr) {
+                page.window_slots.pop_back();
                 st.page_slots.erase(va);
                 --page.mapped_slots;
                 st.mapped_physical_bytes -= ps;
                 return MapResult::Failed;
             }
+            if (page.window_slots.size() > 1 && ps == kXMemPageSize64K) {
+                // Re-publish primary translated slot(s) before mirrored alias slot(s) in one
+                // batch so guest_window::alias_groups always links both regardless of map order.
+                std::vector<guest_window::SlotMapping> batch;
+                batch.reserve(page.window_slots.size());
+                for (const uint64_t s : page.window_slots) {
+                    if (s < guest_window::kRuntimeRangeBase) {
+                        batch.push_back({s, bytes, false});
+                    }
+                }
+                for (const uint64_t s : page.window_slots) {
+                    if (s >= guest_window::kRuntimeRangeBase) {
+                        batch.push_back({s, bytes, true});
+                    }
+                }
+                guest_window::map_slots_batch(batch.data(), batch.size());
+            } else {
+                map_window_page(va, bytes, ps, false);
+            }
+        }
+        xmem_windows::note_cpu_window_mapping(static_cast<int64_t>(ps));
+        note_cpu_window_map_locked(st, va, page, *region);
+        return MapResult::Ok;
+    }
+    // O36: the page already lives at another real slot (or is already shown in a translated/window
+    // slot, or belongs to a deferred pool view) and this slot belongs to a mirrored reservation:
+    // its window VA shows those bytes (one copy, aliased as on the console), and keeps contiguous
+    // runs under --contiguous-runs just like the primary translated CPU window.
+    if ((page.home_va != 0 && page.home_va != va) || is_deferred_pool_page_locked(st, page) ||
+        has_translated_window_slot(page)) {
+        if (const uint64_t w = mirror_window_va_locked(st, va)) {
             page.window_slots.push_back(w);
             const KeepResult keep = keep_window_run_locked(st, w, page, wait_pin_first, wait_pin_last);
             if (keep == KeepResult::NeedWaitPin) {
@@ -1494,7 +1668,14 @@ MapResult map_slot_locked(XMemState& st,
                 return MapResult::NeedWaitPin;
             }
             if (keep != KeepResult::Relocated) {
-                bytes = page_bytes_locked(page);
+                uint8_t* bytes = page_bytes_locked(page);
+                if (bytes == nullptr) {
+                    page.window_slots.pop_back();
+                    st.page_slots.erase(va);
+                    --page.mapped_slots;
+                    st.mapped_physical_bytes -= ps;
+                    return MapResult::Failed;
+                }
                 map_window_page(w, bytes, ps, true);
             }
             ++st.alias_slots;
@@ -1679,16 +1860,22 @@ FastResult map_slot_fast(XMemState& st, std::unique_lock<std::mutex>& lock, uint
         }
         return FastResult::Ok;
     }
-    if (const uint64_t mirror_w = mirror_window_va_locked(st, va);
-        mirror_w != 0 && guest_window::contiguous_runs_required()) {
-        auto* const want_host = static_cast<uint8_t*>(host_of(va));
-        if (window_neighbour_locked(st, mirror_w, -static_cast<int64_t>(ps)) != nullptr &&
-            static_cast<uint8_t*>(guest_window::slot_host(mirror_w - ps)) + ps != want_host) {
+    if (const uint64_t mirror_w = mirror_window_va_locked(st, va); mirror_w != 0) {
+        // Deferred pool pages always alias through window_slots rather than homing inside a
+        // mirrored reservation (matching committed pool_view semantics where page.home_va != 0).
+        if (is_deferred_pool_page_locked(st, page)) {
             return FastResult::NotTaken;
         }
-        if (window_neighbour_locked(st, mirror_w, static_cast<int64_t>(ps)) != nullptr &&
-            static_cast<uint8_t*>(guest_window::slot_host(mirror_w + ps)) != want_host + ps) {
-            return FastResult::NotTaken;
+        if (guest_window::contiguous_runs_required()) {
+            auto* const want_host = static_cast<uint8_t*>(host_of(va));
+            if (window_neighbour_locked(st, mirror_w, -static_cast<int64_t>(ps)) != nullptr &&
+                static_cast<uint8_t*>(guest_window::slot_host(mirror_w - ps)) + ps != want_host) {
+                return FastResult::NotTaken;
+            }
+            if (window_neighbour_locked(st, mirror_w, static_cast<int64_t>(ps)) != nullptr &&
+                static_cast<uint8_t*>(guest_window::slot_host(mirror_w + ps)) != want_host + ps) {
+                return FastResult::NotTaken;
+            }
         }
     }
     const bool shared = region->shared;

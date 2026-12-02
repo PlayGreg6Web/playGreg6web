@@ -1886,9 +1886,21 @@ void test_top_down_uncommitted_placement() {
         constexpr uint64_t kSlots = 64;
         VirtualMemoryArena arena(kDefaultArenaBase, kSlots * gran);
         CHECK(arena.valid());
-#ifndef __EMSCRIPTEN__
+        // Regression 2 (#2419): top_down_uncommitted must default to false on ALL platforms
+        // (including __EMSCRIPTEN__) so committable large reserves (e.g. Series X 1.03 GiB heap
+        // or split placeholders) pack bottom-up rather than inflating Wasm64 linear memory to
+        // 11-16 GiB on first commit; only explicit kMemTopDown goes top-down.
         CHECK(!arena.top_down_uncommitted());
-#endif
+        CHECK(arena.top_down_uncommitted_min_size() == 0);
+        const uint64_t default_res =
+            arena.virtual_alloc(0, 8 * gran, kMemReserve, PageProtect::NoAccess);
+        CHECK(default_res == kDefaultArenaBase);
+        const uint64_t default_td =
+            arena.virtual_alloc(0, 4 * gran, kMemReserve | kMemTopDown, PageProtect::NoAccess);
+        CHECK(default_td == arena.space_base() + arena.space_size() - 4 * gran);
+        CHECK(arena.release(default_td));
+        CHECK(arena.release(default_res));
+
         arena.set_top_down_uncommitted(true, 0);
         CHECK(arena.top_down_uncommitted());
         CHECK(arena.top_down_uncommitted_min_size() == 0);

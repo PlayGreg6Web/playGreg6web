@@ -240,11 +240,11 @@ public:
 
     // Places uncommitted virtual_alloc reservations (reserve-only / placeholder without commit)
     // top-down from the upper end of the arena when requested size >= min_size, while keeping
-    // committed allocations bottom-up. On Wasm64 (__EMSCRIPTEN__), linear memory grows
-    // monotonically to the highest committed address and cannot shrink, so keeping large
-    // uncommitted holes above committed memory avoids growing linear memory across empty gaps.
-    // Defaults to enabled (min_size = kDefaultWasmTopDownMinSize) on __EMSCRIPTEN__, disabled on
-    // native hosts.
+    // committed allocations bottom-up. Disabled by default on all platforms (including
+    // __EMSCRIPTEN__): committable reserves such as large heaps or split placeholders would
+    // otherwise land near the top of the 16 GiB Wasm64 arena and grow linear memory to 11-16 GiB
+    // on the very first committed page. Pass explicit `kMemTopDown` for reservations guaranteed
+    // to remain uncommitted (e.g. a deferred streaming pool view).
     static constexpr uint64_t kDefaultWasmTopDownMinSize = uint64_t{256} << 20;
     void set_top_down_uncommitted(bool enabled, uint64_t min_size = 0);
     bool top_down_uncommitted() const;
@@ -578,13 +578,8 @@ private:
     std::atomic<uint64_t> decommitted_bytes_total_{0};
     std::atomic<uint64_t> reclaimed_pages_reused_{0};
     std::atomic<size_t> reservation_count_{0};
-#ifdef __EMSCRIPTEN__
-    std::atomic<bool> top_down_uncommitted_{true};
-    std::atomic<uint64_t> top_down_uncommitted_min_size_{kDefaultWasmTopDownMinSize};
-#else
     std::atomic<bool> top_down_uncommitted_{false};
     std::atomic<uint64_t> top_down_uncommitted_min_size_{0};
-#endif
 };
 
 // #1077: Windows lazy commit (commit-on-first-touch via leaf-locked VEH). Enabled by default on

@@ -3096,6 +3096,217 @@ void test_xmem_retired_store_reclamation_bounded_and_safe() {
     gw::reset_for_testing();
 }
 
+// Regression 1a (#2419): deferred-pool pages mapped into BOTH a mirrored reservation (0x8_xxxx_xxxx)
+// and the translated CPU window (0x4_xxxx_xxxx) in either order must always alias through
+// window_slots (never committing the mirrored arena slot or homing the page inside the mirrored
+// reservation), propagate write marks across both aliases, and keep translated runs relocatable
+// with zero contiguity violations and zero split pairs.
+void test_xmem_deferred_pool_view_mirrored_alias_and_relocation() {
+    xmem_reset_for_testing();
+    gw::reset_for_testing();
+    gw::set_enabled(true);
+    xw::set_policy(xw::PlacementPolicy::PhantomGpuTranslatedCpu);
+    gw::set_contiguous_runs_required(true, &record_violation);
+    g_violation = 0;
+
+    xmem_set_defer_pool_view_commit_for_testing(true);
+
+    void* cpu = pg6_xbox_XMemVirtualAlloc(nullptr, 16 * GiB, kWindowType, 0x21u, kCpuProtect);
+    void* pool = pg6_xbox_XMemVirtualAlloc(nullptr, 2 * GiB, kWindowType, 0x23u, kCpuProtect);
+    void* gpu_buf_win = pg6_xbox_XMemVirtualAlloc(nullptr, 1 * GiB, kWindowType, 0x21u, kCpuProtect);
+    CHECK(cpu != nullptr && pool != nullptr && gpu_buf_win != nullptr);
+
+    constexpr size_t kPool = 64;
+    size_t count = kPool;
+    std::vector<uint64_t> pfn(kPool, 0);
+    CHECK(pg6_xbox_XMemAllocatePhysicalPages(0x380u, &count, pfn.data()) == 1 && count == kPool);
+    CHECK(pg6_xbox_XMemMapPhysicalPages(pool, kPool, pfn.data()) == pool);
+
+    const uint64_t m_base = reinterpret_cast<uint64_t>(gpu_buf_win) - arena().guest_base();
+    const uint64_t m_arena_base =
+        reinterpret_cast<uint64_t>(gw::runtime_range_host(m_base)) - arena().guest_base();
+
+    // Order A: map pfn[5] into mirrored reservation FIRST, then into translated CPU window.
+    const uint64_t m_slot_a = m_base;
+    const uint64_t t_slot_a = W + 32 * k64K;
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&m_slot_a, 1, &pfn[5]) == 1);
+    // Mirrored arena backing must remain uncommitted (aliased, not homed in mirrored region).
+    CHECK(arena().query(m_arena_base).state == playgta6::os::MemState::Reserve);
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&t_slot_a, 1, &pfn[5]) == 1);
+    CHECK(gw::slot_host(m_slot_a) != nullptr && gw::slot_host(m_slot_a) == gw::slot_host(t_slot_a));
+
+    // Order B: map pfn[6] into translated CPU window FIRST, then into mirrored reservation.
+    const uint64_t m_slot_b = m_base + 4 * k64K;
+    const uint64_t t_slot_b = W + 40 * k64K;
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&t_slot_b, 1, &pfn[6]) == 1);
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&m_slot_b, 1, &pfn[6]) == 1);
+    CHECK(arena().query(m_arena_base + 4 * k64K).state == playgta6::os::MemState::Reserve);
+    CHECK(gw::slot_host(m_slot_b) != nullptr && gw::slot_host(m_slot_b) == gw::slot_host(t_slot_b));
+
+    // Writes through one alias must be visible through the other AND propagate dirty marks via
+    // MarkPass in BOTH orders.
+    gw::MarkPass pass;
+    pass.begin();
+    std::vector<uint64_t> dirty;
+    CHECK(pass.take_dirty(&dirty));  // drain initial map marks
+
+    std::vector<uint8_t> pat_a(k64K, 0xA5u);
+    std::vector<uint8_t> pat_b(k64K, 0x5Au);
+    CHECK(gw::copy_to_guest(m_slot_a, pat_a.data(), k64K));
+    CHECK(gw::copy_to_guest(t_slot_b, pat_b.data(), k64K));
+
+    std::vector<uint8_t> got(k64K, 0);
+    CHECK(gw::copy_from_guest(got.data(), t_slot_a, k64K) && got == pat_a);
+    CHECK(gw::copy_from_guest(got.data(), m_slot_b, k64K) && got == pat_b);
+
+    pass.begin();
+    dirty.clear();
+    CHECK(pass.take_dirty(&dirty));
+    const uint64_t t_idx_a = (t_slot_a - W) / k64K;
+    const uint64_t m_idx_a = (m_slot_a - W) / k64K;
+    const uint64_t t_idx_b = (t_slot_b - W) / k64K;
+    const uint64_t m_idx_b = (m_slot_b - W) / k64K;
+    CHECK(std::find(dirty.begin(), dirty.end(), t_idx_a) != dirty.end());
+    CHECK(std::find(dirty.begin(), dirty.end(), m_idx_a) != dirty.end());
+    CHECK(std::find(dirty.begin(), dirty.end(), t_idx_b) != dirty.end());
+    CHECK(std::find(dirty.begin(), dirty.end(), m_idx_b) != dirty.end());
+
+    // Map neighbours next to t_slot_a and t_slot_b to force relocate_run_locked into CompactSlab:
+    // must succeed with zero contiguity violations, zero split pairs, and keep mirrored aliases live.
+    const uint64_t adj_a = t_slot_a + k64K;
+    const uint64_t adj_b = t_slot_b + k64K;
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&adj_a, 1, &pfn[7]) == 1);
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&adj_b, 1, &pfn[8]) == 1);
+    CHECK(g_violation == 0);
+    CHECK(gw::stats().split_pairs == 0);
+    CHECK(gw::slot_host(m_slot_a) == gw::slot_host(t_slot_a));
+    CHECK(gw::slot_host(m_slot_b) == gw::slot_host(t_slot_b));
+    CHECK(gw::copy_from_guest(got.data(), m_slot_a, k64K) && got == pat_a);
+    CHECK(gw::copy_from_guest(got.data(), m_slot_b, k64K) && got == pat_b);
+
+    gw::set_contiguous_runs_required(false);
+    CHECK(xmem_virtual_free(gpu_buf_win));
+    CHECK(xmem_virtual_free(pool));
+    CHECK(xmem_virtual_free(cpu));
+    CHECK(pg6_xbox_XMemFreePhysicalPages(kPool, pfn.data()) == 1);
+    xmem_reset_for_testing();
+    gw::reset_for_testing();
+}
+
+// Regression 1b (#2419): large deferred pool (4,096 pages) with runs growing past 32 MiB (512
+// pages) plus interleaved multi-run growth and concurrent WritePin must NOT hit O(R * F * log N)
+// retired-frame reclamation stalls, linear 16-page slab explosion, or RelocationScope/arena deadlocks.
+void test_xmem_deferred_pool_view_large_growth_reclaim_and_write_pin() {
+    xmem_reset_for_testing();
+    gw::reset_for_testing();
+    gw::set_enabled(true);
+    xw::set_policy(xw::PlacementPolicy::PhantomGpuTranslatedCpu);
+    gw::set_contiguous_runs_required(true, &record_violation);
+    g_violation = 0;
+
+    xmem_set_defer_pool_view_commit_for_testing(true);
+
+    void* cpu = pg6_xbox_XMemVirtualAlloc(nullptr, 16 * GiB, kWindowType, 0x21u, kCpuProtect);
+    void* pool = pg6_xbox_XMemVirtualAlloc(nullptr, 2 * GiB, kWindowType, 0x23u, kCpuProtect);
+    CHECK(cpu != nullptr && pool != nullptr);
+
+    constexpr size_t kPool = 4096;  // 256 MiB streaming pool
+    size_t count = kPool;
+    std::vector<uint64_t> pfn(kPool, 0);
+    CHECK(pg6_xbox_XMemAllocatePhysicalPages(0x380u, &count, pfn.data()) == 1 && count == kPool);
+    CHECK(pg6_xbox_XMemMapPhysicalPages(pool, kPool, pfn.data()) == pool);
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    // 1. Interleave 8 concurrently growing runs of 48 pages each (would collide every 16 pages
+    //    under the old kDesiredPad=16 policy) and verify zero split pairs & intact data.
+    constexpr size_t kRuns = 8;
+    constexpr size_t kPagesPerRun = 48;
+    size_t next_pfn = 0;
+    for (size_t step = 0; step < kPagesPerRun; ++step) {
+        for (size_t r = 0; r < kRuns; ++r) {
+            const uint64_t slot = W + (static_cast<uint64_t>(r) * 128 + step) * k64K;
+            CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&slot, 1, &pfn[next_pfn++]) == 1);
+            const uint32_t tag = static_cast<uint32_t>((r << 16) | step);
+            CHECK(gw::copy_to_guest(slot, &tag, sizeof(tag)));
+        }
+    }
+    CHECK(g_violation == 0);
+    CHECK(gw::stats().split_pairs == 0);
+    for (size_t r = 0; r < kRuns; ++r) {
+        for (size_t step = 0; step < kPagesPerRun; ++step) {
+            const uint64_t slot = W + (static_cast<uint64_t>(r) * 128 + step) * k64K;
+            uint32_t got_tag = 0;
+            CHECK(gw::copy_from_guest(&got_tag, slot, sizeof(got_tag)));
+            CHECK(got_tag == static_cast<uint32_t>((r << 16) | step));
+        }
+    }
+
+    // 2. Grow a single contiguous run past the 32 MiB (512-page) slab boundary to 700 pages
+    //    (43.75 MiB) while another thread periodically takes short WritePins on its head slot.
+    //    Old linear (n + 32) slab growth allocated >12 slabs (>450 MiB) and stalled in O(R*F*logN)
+    //    reclaim; geometric growth keeps CompactSlabs bounded and completes in milliseconds.
+    constexpr size_t kBigRun = 700;
+    const uint64_t big_base = W + 2048 * k64K;
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&big_base, 1, &pfn[next_pfn++]) == 1);
+    const uint32_t head_magic = 0xDEADBEEFu;
+    CHECK(gw::copy_to_guest(big_base, &head_magic, sizeof(head_magic)));
+
+    std::atomic<bool> stop_pinner{false};
+    std::atomic<uint32_t> pin_ops{0};
+    std::thread pinner([&] {
+        while (!stop_pinner.load(std::memory_order_acquire)) {
+            gw::WritePin pin(big_base, k64K);
+            uint32_t v = 0;
+            if (gw::copy_from_guest(&v, big_base, sizeof(v))) {
+                if (v == head_magic) {
+                    pin_ops.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            pin.release();
+            std::this_thread::yield();
+        }
+    });
+
+    for (size_t i = 1; i < kBigRun; ++i) {
+        const uint64_t slot = big_base + i * k64K;
+        CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&slot, 1, &pfn[next_pfn++]) == 1);
+        const uint32_t tag = static_cast<uint32_t>(0xBEEF0000u | i);
+        CHECK(gw::copy_to_guest(slot, &tag, sizeof(tag)));
+    }
+
+    stop_pinner.store(true, std::memory_order_release);
+    pinner.join();
+
+    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+    CHECK(g_violation == 0);
+    CHECK(gw::stats().split_pairs == 0);
+    CHECK(elapsed_ms < 10000);  // must complete quickly with zero quadratic stall
+    // Geometric slab sizing keeps committed CompactSlabs well below linear 16-page explosion.
+    CHECK(xmem_compact_slab_bytes_for_testing() <= (uint64_t{256} << 20));
+
+    // Spot-check head, middle, and tail of the 700-page run + contiguous host address.
+    const uint8_t* h0 = static_cast<const uint8_t*>(gw::slot_host(big_base));
+    CHECK(h0 != nullptr);
+    CHECK(static_cast<const uint8_t*>(gw::slot_host(big_base + (kBigRun - 1) * k64K)) ==
+          h0 + (kBigRun - 1) * k64K);
+    uint32_t v0 = 0, v_mid = 0, v_end = 0;
+    CHECK(gw::copy_from_guest(&v0, big_base, sizeof(v0)) && v0 == head_magic);
+    CHECK(gw::copy_from_guest(&v_mid, big_base + 350 * k64K, sizeof(v_mid)) &&
+          v_mid == (0xBEEF0000u | 350u));
+    CHECK(gw::copy_from_guest(&v_end, big_base + (kBigRun - 1) * k64K, sizeof(v_end)) &&
+          v_end == (0xBEEF0000u | static_cast<uint32_t>(kBigRun - 1)));
+
+    gw::set_contiguous_runs_required(false);
+    CHECK(xmem_virtual_free(pool));
+    CHECK(xmem_virtual_free(cpu));
+    CHECK(pg6_xbox_XMemFreePhysicalPages(kPool, pfn.data()) == 1);
+    xmem_reset_for_testing();
+    gw::reset_for_testing();
+}
+
 int main() {
     std::printf("test_guest_window\n");
     test_table_translation_and_copies();
@@ -3126,6 +3337,8 @@ int main() {
     test_numeric_string_window_and_perf();
     test_xmem_deferred_pool_view_compact_slabs_and_evacuation();
     test_xmem_retired_store_reclamation_bounded_and_safe();
+    test_xmem_deferred_pool_view_mirrored_alias_and_relocation();
+    test_xmem_deferred_pool_view_large_growth_reclaim_and_write_pin();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_guest_window: %d failure(s)\n", g_failures);
         return 1;
