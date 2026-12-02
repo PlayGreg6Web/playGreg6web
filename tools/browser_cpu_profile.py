@@ -12,7 +12,11 @@ Summarize again (other window, more rows) without a run:
     python tools/browser_cpu_profile.py summarize <run>/cpu-trace.json.gz --window 11-13 --top 40
 
 Frames are classified as `guest` (lifted `sub_<VA>` code), `runtime` (other wasm: the C++ runtime),
-`js` (JS glue / workers) and `v8` (`(program)`, `(garbage collector)`, `(idle)`).
+`js` (loader / worker JS), `glue` (V8's js-to-wasm / wasm-to-js trampolines), `wait` and `v8`
+(`(program)`, `(garbage collector)`, `(idle)`). V8's sampler records a thread that is blocked in
+`memory.atomic.wait` / `Atomics.wait` with the waiting frame on top, so those frames (`WAIT_FUNCTIONS`)
+are blocked time, not CPU; `busy` leaves out `wait`, `(idle)` and `(program)`.
+The trace is collected on a background thread, so the run loop keeps going while it is read.
 """
 
 from __future__ import annotations
@@ -23,6 +27,7 @@ import gzip
 import json
 import re
 import sys
+import threading
 import time
 import urllib.request
 from collections import Counter, defaultdict
@@ -41,7 +46,16 @@ IO_READ_CHUNK = 4 << 20
 
 _WINDOW_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)s?\s*-\s*(\d+(?:\.\d+)?)s?\s*$")
 _GUEST_RE = re.compile(r"^(?:sub|loc|guest)_[0-9A-Fa-f]{6,}")
-V8_SPECIAL = frozenset({"(program)", "(garbage collector)", "(idle)", "(root)"})
+V8_SPECIAL = frozenset({"(program)", "(garbage collector)", "(idle)", "(root)", "Instance", "Module"})
+# Frames whose self time is a thread blocked in a futex / Atomics.wait (musl/emscripten waits, and the
+# HTTPFS mailbox's synchronous round trip, which spins briefly then Atomics.waits for the IO worker).
+WAIT_FUNCTIONS = frozenset({
+    "_do_futex_wait", "emscripten_futex_wait", "__timedwait_cp", "__timedwait", "__wait",
+    "_emscripten_thread_sleep", "emscripten_thread_sleep", "_runRoundtripSyncCore",
+})
+GLUE_PREFIXES = ("js-to-wasm", "wasm-to-js", "js-to-js", "wasm-to-capi")
+NOT_BUSY_KINDS = frozenset({"wait"})
+NOT_BUSY_NAMES = frozenset({"(idle)", "(program)"})
 
 
 def parse_window(spec: str) -> tuple[float, float]:
@@ -55,13 +69,17 @@ def parse_window(spec: str) -> tuple[float, float]:
     return start, end
 
 
-def classify_frame(function_name: str, url: str) -> str:
+def classify_frame(function_name: str, url: str, code_type: str = "") -> str:
     name = function_name or ""
     if name in V8_SPECIAL:
         return "v8"
+    if name in WAIT_FUNCTIONS:
+        return "wait"
+    if name.startswith(GLUE_PREFIXES):
+        return "glue"
     if _GUEST_RE.match(name):
         return "guest"
-    if url.startswith("wasm://"):
+    if code_type.lower() == "wasm" or url.startswith("wasm://") or url.split("?")[0].endswith(".wasm"):
         return "runtime"
     return "js"
 
@@ -107,6 +125,7 @@ class TraceCpuProfiler:
         self.error: str | None = None
         self.trace_path: Path | None = None
         self.summary: dict[str, Any] | None = None
+        self._collector: threading.Thread | None = None
 
     def tick(self, elapsed_s: float) -> None:
         if self.done:
@@ -116,14 +135,18 @@ class TraceCpuProfiler:
         elif self.client is not None and elapsed_s >= self.end_s:
             self._stop(elapsed_s)
 
-    def finish(self, elapsed_s: float) -> None:
-        if self.done:
-            return
-        if self.client is not None:
-            self._stop(elapsed_s)
-        else:
-            self.done = True
-            self.error = self.error or f"run ended at {elapsed_s:.1f}s before the profile window started"
+    def finish(self, elapsed_s: float, timeout_s: float = 600.0) -> None:
+        """Stop if still tracing and wait for the collector (Chrome must still be running)."""
+        if not self.done:
+            if self.client is not None:
+                self._stop(elapsed_s)
+            else:
+                self.done = True
+                self.error = self.error or f"run ended at {elapsed_s:.1f}s before the profile window started"
+        if self._collector is not None:
+            self._collector.join(timeout_s)
+            if self._collector.is_alive():
+                self.error = self.error or f"trace collection still running after {timeout_s:.0f}s"
 
     def _start(self, elapsed_s: float) -> None:
         try:
@@ -159,6 +182,20 @@ class TraceCpuProfiler:
         self.stopped_at_s = elapsed_s
         try:
             client.send("Tracing.end", timeout=30.0)
+        except Exception as exc:  # noqa: BLE001
+            self.error = f"Tracing.end failed: {exc}"
+            self.log(f"[cpu-profile] {self.error}")
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        self.log(f"[cpu-profile] tracing stopped at {elapsed_s:.2f}s; collecting {TRACE_FILE} in the background")
+        self._collector = threading.Thread(target=self._collect, args=(client,), name="cpu-profile", daemon=True)
+        self._collector.start()
+
+    def _collect(self, client: Any) -> None:
+        try:
             stream = None
             deadline = time.monotonic() + TRACE_COMPLETE_TIMEOUT_S
             while stream is None and time.monotonic() < deadline:
@@ -181,11 +218,11 @@ class TraceCpuProfiler:
                 client.send("IO.close", {"handle": stream}, timeout=10.0)
             except Exception:  # noqa: BLE001
                 pass
-            self.log(f"[cpu-profile] tracing stopped at {elapsed_s:.2f}s -> {TRACE_FILE}")
             events = load_trace_events(self.trace_path)
             self.summary = summarize(events, origin_s=self.started_at_s or 0.0)
             (self.run_dir / SUMMARY_FILE).write_text(format_summary(self.summary), encoding="utf-8")
             (self.run_dir / SUMMARY_JSON_FILE).write_text(json.dumps(self.summary, indent=1), encoding="utf-8")
+            self.log(f"[cpu-profile] wrote {TRACE_FILE} and {SUMMARY_FILE}")
         except Exception as exc:  # noqa: BLE001
             self.error = f"collecting the trace failed: {exc}"
             self.log(f"[cpu-profile] {self.error}")
@@ -253,7 +290,8 @@ def _collect_profiles(events: Iterable[Mapping[str, Any]]) -> tuple[dict[str, _P
         for node in cpu.get("nodes") or []:
             frame = node.get("callFrame") or {}
             fname = str(frame.get("functionName") or "(anonymous)")
-            prof.nodes[int(node["id"])] = (fname, classify_frame(fname, str(frame.get("url") or "")), int(node.get("parent") or 0))
+            kind = classify_frame(fname, str(frame.get("url") or ""), str(frame.get("codeType") or ""))
+            prof.nodes[int(node["id"])] = (fname, kind, int(node.get("parent") or 0))
         if prof.last_us is None:
             prof.last_us = prof.start_us if prof.start_us is not None else float(ev.get("ts", 0))
         for node_id, delta in zip(cpu.get("samples") or [], data.get("timeDeltas") or []):
@@ -342,15 +380,15 @@ def summarize(
             self_ms[fname] += dur_ms
             kind_ms[kind] += dur_ms
             name_kind[fname] = kind
-            if fname not in ("(idle)", "(program)"):
+            if fname not in NOT_BUSY_NAMES and kind not in NOT_BUSY_KINDS:
                 per_second[int(t_s)] += dur_ms
-            if kind in ("runtime", "js"):
+            if kind in ("runtime", "js", "glue", "wait"):
                 guest = _nearest(prof, node[2], "guest")
                 if guest:
                     callers[fname][guest] += dur_ms
         profiled.add((prof.pid, prof.tid))
         total = sum(kind_ms.values())
-        busy = total - self_ms.get("(idle)", 0.0) - self_ms.get("(program)", 0.0)
+        busy = total - sum(self_ms.get(n, 0.0) for n in NOT_BUSY_NAMES) - sum(kind_ms.get(k, 0.0) for k in NOT_BUSY_KINDS)
         if busy < min_busy_ms:
             continue
         rows = []
@@ -386,7 +424,7 @@ def summarize(
 def format_summary(summary: Mapping[str, Any]) -> str:
     lines = []
     win = summary.get("window_s")
-    lines.append(f"CPU profile: self time per thread (busy = not idle/program)" + (f", window {win[0]:g}-{win[1]:g}s" if win else ""))
+    lines.append(f"CPU profile: self time per thread (busy = not wait/idle/program)" + (f", window {win[0]:g}-{win[1]:g}s" if win else ""))
     for t in summary.get("threads") or []:
         kinds = " ".join(f"{k}={v:.0f}" for k, v in (t.get("kinds_ms") or {}).items())
         lines.append("")
