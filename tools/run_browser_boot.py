@@ -11,6 +11,8 @@
         [--input-script PRESET] [--shader-stage-dir DIR]
         [--stream-threshold-mb MB] [--low-ram | --no-low-ram] [--pthread-pool-size N]
         [--safe-skips] [--skip-shader HASH]
+        [--console-wasm-log | --no-console-wasm-log] [--screenshot-at SPEC]
+        [--user-data-dir DIR | --persist-profile]
         [--boot-options JSON|FILE] [--report-to-log] [--max-wall-ms MS] [--dump-pipelines]
         [--quiet-server] [--warm-boot-check] [--warm-duration-s N]
 
@@ -52,11 +54,12 @@ What it does, in order:
 3. Uniform artifacts under `<runs-dir>/<name>/` (default `work/browser-boot/runs/<name>/`,
    gitignored, zero host paths in shared outputs):
    - `boot-report.json` (`playgta6-boot-report` v2, compatible with `compare_boot_reports.py`)
+   - `boot.log` (full untruncated `[pg6-boot] ` guest/boot/d3d12_xs stream, page errors, WebGPU validation, milestones)
    - `console.log`
    - `telemetry.json`
    - `command.json`
    - `digest.txt`
-   - optional `frames/frame_0001.jpg`... and `capture.mp4`
+   - optional `screenshots/shot_<tag>.png` (`--screenshot-at`), `frames/frame_0001.jpg`... and `capture.mp4`
 4. Optional `--baseline NAME|DIR` invokes `tools/compare_boot_reports.py`.
 
 Exit code: 0 ok (and matches baseline if given), 1 fault, smoke failure or baseline differences,
@@ -101,6 +104,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_boot_reports  # noqa: E402
 import browser_boot_diagnostics  # noqa: E402
+import browser_screenshots  # noqa: E402
+import chrome_host_memory  # noqa: E402
 import guest_symbols  # noqa: E402
 import stop_message  # noqa: E402
 import clean_build_dirs  # noqa: E402
@@ -160,6 +165,48 @@ LOW_RAM_MAX_LINK_JOBS = 1
 # web/workers/wgpu_frame_breakdown.js (SAFE_SKIP_SHADERS).
 SAFE_SKIP_SHADERS: tuple[str, ...] = ("0x1d5ef96dc60f41ea",)
 _SHADER_HASH_HEX_RE = re.compile(r"^(?:0[xX])?([0-9a-fA-F]{1,16})$")
+
+CONSOLE_WASM_LOG_PREFIX = "[pg6-boot] "
+DEFAULT_SCREENSHOT_AT_SPECS: tuple[str, ...] = ("FIRST_VISIBLE_FRAME", "30s", "60s", "end")
+_SCREENSHOT_AT_ALIASES: dict[str, str] = {
+    "first_visible": "FIRST_VISIBLE_FRAME",
+    "first_visible_frame": "FIRST_VISIBLE_FRAME",
+    "first-visible": "FIRST_VISIBLE_FRAME",
+    "first-visible-frame": "FIRST_VISIBLE_FRAME",
+    "first_present": "FIRST_PRESENT",
+    "first-present": "FIRST_PRESENT",
+    "start_screen": "START_SCREEN",
+    "start-screen": "START_SCREEN",
+    "intro_video": "INTRO_VIDEO",
+    "intro-video": "INTRO_VIDEO",
+    "main_menu": "MAIN_MENU",
+    "main-menu": "MAIN_MENU",
+    "in_game": "IN_GAME",
+    "in-game": "IN_GAME",
+}
+_BOOT_LOG_RELEVANT_RE = re.compile(
+    r"(?:\[pg6-boot\]|\[wasm\]|\[boot\]|\[wgpu_worker\]|\bd3d12_xs:|webgpu|validation\s+error|uncapturederror|device\s+lost|\[pageerror\]|\[milestone\])",
+    re.IGNORECASE,
+)
+_DEFAULT_PERSIST_PROFILE_NAME = "chrome-profile"
+_RUNTIME_DIAG_GPU_KEYS: tuple[str, ...] = (
+    "texture_budget",
+    "textureBudget",
+    "binding_fallbacks",
+    "bindingFallbacks",
+    "gpu_drop_table",
+    "gpuDropTable",
+    "ro_pack",
+    "roPack",
+    "st_spill",
+    "stSpill",
+    "rect_list",
+    "rectList",
+    "layout_over_limit",
+    "layoutOverLimit",
+    "shader_module_lru",
+    "shaderModuleLru",
+)
 
 COPY_CHUNK_BYTES = 256 * 1024
 
@@ -708,6 +755,102 @@ def wait_for_port_released(host: str, port: int, timeout_s: float = 3.0) -> bool
             if time.monotonic() >= deadline:
                 return False
             time.sleep(0.05)
+
+
+CHROME_PROFILE_LOCK_FILES: tuple[str, ...] = (
+    "lockfile",
+    "SingletonLock",
+    "SingletonCookie",
+    "SingletonSocket",
+)
+
+
+def wait_for_chrome_profile_unlocked(
+    profile_dir: Path | None,
+    *,
+    timeout_s: float = 10.0,
+    poll_interval_s: float = 0.1,
+) -> bool:
+    """Poll until Chrome's profile singleton lock files are removable/released (prevents Windows exit 21)."""
+    if profile_dir is None:
+        return True
+    pdir = Path(profile_dir)
+    if not pdir.is_dir():
+        return True
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    interval = max(0.01, float(poll_interval_s))
+    while True:
+        locked = False
+        for lock_name in CHROME_PROFILE_LOCK_FILES:
+            lock_path = pdir / lock_name
+            if not (lock_path.exists() or lock_path.is_symlink()):
+                continue
+            try:
+                lock_path.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                locked = True
+        if not locked:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+
+
+def _close_chrome_gracefully_and_reap(
+    cdp: Any,
+    chrome_proc: Any,
+    chrome_guard: ProcessTreeGuard,
+    *,
+    grace_wait_s: float = 3.0,
+) -> None:
+    """Ask Chrome to exit cleanly via CDP `Browser.close`, then reap any remaining tree processes."""
+    is_real_popen = isinstance(chrome_proc, subprocess.Popen)
+    if cdp is not None and chrome_proc is not None:
+        try:
+            still_alive = chrome_proc.poll() is None
+        except Exception:
+            still_alive = False
+        if still_alive:
+            try:
+                cdp.send("Browser.close", timeout=2.0)
+            except Exception:
+                pass
+            if is_real_popen:
+                try:
+                    chrome_proc.wait(timeout=max(0.1, float(grace_wait_s)))
+                except Exception:
+                    pass
+    if cdp is not None:
+        try:
+            cdp.close()
+        except Exception:
+            pass
+    chrome_guard.close()
+    terminate_process(chrome_proc)
+    if sys.platform == "win32" and is_real_popen:
+        pid = getattr(chrome_proc, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            try:
+                still_alive = chrome_proc.poll() is None
+            except Exception:
+                still_alive = False
+            if still_alive:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5.0,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                try:
+                    chrome_proc.wait(timeout=2.0)
+                except Exception:
+                    pass
 
 
 def terminate_process(proc: Any, wait_s: float = 5.0) -> int | None:
@@ -1859,6 +2002,64 @@ def validate_skip_shaders(raw_values: Sequence[str] | str | None) -> list[str]:
     return out
 
 
+def resolve_console_wasm_log(explicit: bool | None, *, smoke: bool) -> bool:
+    """Resolve `?consoleWasmLog=1`: enabled by default for real-game boots, off for `--smoke`."""
+    if explicit is not None:
+        return bool(explicit)
+    return not bool(smoke)
+
+
+def validate_screenshot_at_specs(
+    raw_specs: Sequence[str] | str | None,
+) -> list[browser_screenshots.ScreenshotTrigger]:
+    """Normalize aliases (e.g. `first_visible`, `default`/`auto`) and validate `--screenshot-at` specs."""
+    if raw_specs is None:
+        return []
+    raw_items: Sequence[str] = [raw_specs] if isinstance(raw_specs, str) else raw_specs
+    expanded: list[str] = []
+    for entry in raw_items:
+        if not isinstance(entry, str):
+            raise RunnerError(f"invalid --screenshot-at spec {sanitize_text(str(entry))!r}")
+        for piece in re.split(r"[,;\s]+", entry.strip()):
+            if not piece:
+                continue
+            low = piece.lower()
+            if low in ("default", "auto"):
+                expanded.extend(DEFAULT_SCREENSHOT_AT_SPECS)
+            else:
+                expanded.append(_SCREENSHOT_AT_ALIASES.get(low, piece))
+    if not expanded:
+        return []
+    try:
+        return browser_screenshots.parse_screenshot_specs(expanded)
+    except ValueError as exc:
+        raise RunnerError(sanitize_text(str(exc))) from exc
+
+
+def validate_user_data_dir_arg(
+    raw: Path | str | None,
+    *,
+    persist_profile: bool,
+    build_dir: Path,
+    repo_root: Path,
+) -> Path | None:
+    """Validate `--user-data-dir` / `--persist-profile` and refuse tracked repo directories."""
+    target: Path | None = None
+    if raw is not None:
+        text = str(raw).strip()
+        if not text:
+            raise RunnerError("--user-data-dir path must not be empty")
+        target = resolve_against_repo(text, repo_root)
+    elif persist_profile:
+        target = (build_dir / _DEFAULT_PERSIST_PROFILE_NAME).resolve()
+    if target is None:
+        return None
+    _validate_untracked_output_dir(target, repo_root, "Chrome user-data-dir")
+    if target.exists() and not target.is_dir():
+        raise RunnerError(f"--user-data-dir path is not a directory: {basename_label(target)}")
+    return target
+
+
 def build_target_url(
     host: str,
     port: int | str,
@@ -1873,6 +2074,7 @@ def build_target_url(
     low_ram: bool = False,
     safe_skips: bool = False,
     skip_shaders: Sequence[str] | None = None,
+    console_wasm_log: bool = False,
 ) -> str:
     """Construct the local browser boot URL with sanitized query parameters."""
     params: list[tuple[str, str]] = []
@@ -1903,6 +2105,8 @@ def build_target_url(
     clean_skip_shaders = validate_skip_shaders(skip_shaders)
     if clean_skip_shaders:
         params.append(("skipShaders", ",".join(clean_skip_shaders)))
+    if console_wasm_log:
+        params.append(("consoleWasmLog", "1"))
     base = f"http://{host}:{port}/"
     if not params:
         return base
@@ -2988,6 +3192,19 @@ TELEMETRY_PROBE_JS = r"""(() => {
       gpuHangRecovery = ghr;
     }
   } catch {}
+  let bridgeStats = null;
+  try {
+    const app = window.playgta6App;
+    const sessStats = app && app.session && typeof app.session.getStats === 'function' ? app.session.getStats() : null;
+    const rawBridge =
+      (bootState && bootState.gpu && (bootState.gpu.bridgeStats || bootState.gpu.bridge_stats)) ||
+      (diagnostics && (diagnostics.bridgeStats || diagnostics.bridge_stats)) ||
+      (sessStats && (sessStats.bridgeStats || sessStats.bridge_stats)) ||
+      null;
+    if (rawBridge && typeof rawBridge === 'object') {
+      bridgeStats = JSON.parse(JSON.stringify(rawBridge));
+    }
+  } catch {}
   const hudLog = [];
   try {
     const logRoot = document.getElementById('hud-log');
@@ -3016,6 +3233,7 @@ TELEMETRY_PROBE_JS = r"""(() => {
     gpuMemory,
     rendererMemory,
     gpuHangRecovery,
+    bridgeStats,
     hud: {
       stage: safeText('hud-boot-stage'),
       status: safeText('hud-status'),
@@ -3132,6 +3350,12 @@ class BrowserSessionResult:
     fps_p50_window: float | None = None
     fps_max_window: float | None = None
     windows_ge_30fps_pct: float | None = None
+    console_wasm_log: bool = False
+    boot_log_lines: list[str] = field(default_factory=list)
+    host_memory: dict[str, Any] | None = None
+    screenshots: dict[str, Any] | None = None
+    screenshot_at: list[str] = field(default_factory=list)
+    user_data_dir_persisted: bool = False
 
 
 def _format_console_event(params: Mapping[str, Any], elapsed_s: float) -> tuple[str, bool]:
@@ -3157,6 +3381,176 @@ def _format_exception_event(params: Mapping[str, Any], elapsed_s: float) -> str:
     desc = exc_obj.get("description") or exc_obj.get("value") or ""
     msg = f"{text}: {desc}" if desc and str(desc) not in str(text) else str(text)
     return f"[{elapsed_s:7.2f}s] [pageerror] {sanitize_text(msg)}"
+
+
+def _extract_console_raw_text(params: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    for arg in params.get("args") or []:
+        if not isinstance(arg, Mapping):
+            continue
+        if "value" in arg and arg["value"] is not None:
+            parts.append(str(arg["value"]))
+        elif "description" in arg and arg["description"]:
+            parts.append(str(arg["description"]))
+        elif "type" in arg:
+            parts.append(f"<{arg['type']}>")
+    return sanitize_text(" ".join(parts).strip())
+
+
+def _extract_boot_log_line(
+    formatted_line: str,
+    raw_text: str,
+    elapsed_s: float,
+    *,
+    is_error: bool = False,
+) -> str | None:
+    """Select and sanitize lines belonging in `<run>/boot.log` (full `[pg6-boot] ` + errors/GPU/milestones)."""
+    if CONSOLE_WASM_LOG_PREFIX in raw_text:
+        idx = raw_text.find(CONSOLE_WASM_LOG_PREFIX)
+        return f"[{elapsed_s:7.2f}s] {sanitize_text(raw_text[idx:])}"
+    if is_error or _BOOT_LOG_RELEVANT_RE.search(raw_text):
+        return sanitize_text(formatted_line)
+    return None
+
+
+def build_boot_log_lines(session: BrowserSessionResult) -> list[str]:
+    """Assemble sanitized `<run>/boot.log` lines from a live or mocked `BrowserSessionResult`."""
+    if session.boot_log_lines:
+        return [sanitize_text(line) for line in session.boot_log_lines]
+    out: list[str] = []
+    seen: set[str] = set()
+    for line in session.console_lines:
+        clean = sanitize_text(str(line))
+        if (
+            CONSOLE_WASM_LOG_PREFIX in clean
+            or "[console.error]" in clean
+            or "[log.error]" in clean
+            or "[pageerror]" in clean
+            or _BOOT_LOG_RELEVANT_RE.search(clean)
+        ):
+            out.append(clean)
+            seen.add(clean)
+    for err in session.page_errors:
+        clean_err = sanitize_text(str(err))
+        if clean_err and clean_err not in seen:
+            out.append(clean_err)
+            seen.add(clean_err)
+    return out
+
+
+def _update_chrome_roles_from_cdp(cdp: Any, sampler: Any) -> None:
+    """Query CDP `SystemInfo.getProcessInfo` (best-effort) to map Chrome PIDs to roles."""
+    if cdp is None or sampler is None or not hasattr(sampler, "update_role_map"):
+        return
+    try:
+        resp = cdp.send("SystemInfo.getProcessInfo", timeout=2.0)
+    except (CdpError, TimeoutError, OSError, AttributeError):
+        return
+    if not isinstance(resp, Mapping):
+        return
+    proc_info = resp.get("processInfo")
+    if not isinstance(proc_info, list):
+        return
+    role_map: dict[int, str] = {}
+    for entry in proc_info:
+        if not isinstance(entry, Mapping):
+            continue
+        pid = entry.get("id")
+        ptype = entry.get("type")
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and isinstance(ptype, str) and ptype.strip():
+            role_map[pid] = ptype.strip()
+    if role_map:
+        sampler.update_role_map(role_map)
+
+
+def _resolve_screenshot_crop_left_px(png_bytes: bytes, *, hide_hud: bool) -> int:
+    """Crop the left HUD sidebar (`CANVAS_MIN_X`) when HUD is visible and the image is wider."""
+    if hide_hud:
+        return 0
+    dims = browser_screenshots._read_png_ihdr_dimensions(png_bytes)
+    if dims is not None and dims[0] > CANVAS_MIN_X:
+        return CANVAS_MIN_X
+    return 0
+
+
+def _collect_live_milestones(
+    probe: Mapping[str, Any] | None,
+    *,
+    present_count: int = 0,
+    console_lines: Sequence[str] = (),
+) -> set[str]:
+    """Collect milestone names currently reached for live `ScreenshotSchedule` and `boot.log` markers."""
+    reached: set[str] = set()
+    if present_count > 0:
+        reached.add("FIRST_PRESENT")
+    if isinstance(probe, Mapping):
+        tracer = probe.get("tracerSummary")
+        if isinstance(tracer, Mapping):
+            raw_ms = tracer.get("milestones")
+            if isinstance(raw_ms, list):
+                for item in raw_ms:
+                    if isinstance(item, Mapping) and item.get("reached") is True:
+                        name = item.get("milestone")
+                        if isinstance(name, str) and name.strip():
+                            reached.add(name.strip().upper())
+        boot_state = probe.get("bootState") if isinstance(probe.get("bootState"), Mapping) else {}
+        boot_gpu = boot_state.get("gpu") if isinstance(boot_state.get("gpu"), Mapping) else {}
+        diag = probe.get("diagnostics") if isinstance(probe.get("diagnostics"), Mapping) else {}
+        for container in (boot_state, boot_gpu, diag):
+            for fvf_key in ("firstVisibleFrameMs", "first_visible_frame_ms", "firstVisibleFrameS", "first_visible_frame_s"):
+                val = container.get(fvf_key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) and float(val) >= 0.0:
+                    reached.add("FIRST_VISIBLE_FRAME")
+            for m4_key in ("m4Milestones", "m4_milestones"):
+                m4 = container.get(m4_key)
+                if isinstance(m4, Mapping):
+                    for mk, mv in m4.items():
+                        if mv is not None and mv is not False and isinstance(mk, str) and mk.strip():
+                            reached.add(mk.strip().upper())
+            ps = sanitize_playability_state(container.get("playabilityState") or container.get("playability_state"))
+            if ps and ps != "BOOTING":
+                reached.add(ps)
+    if console_lines:
+        m4_from_console, console_playability = extract_m4_milestones_from_console_lines(console_lines)
+        for mk in m4_from_console:
+            reached.add(mk)
+        if console_playability and console_playability != "BOOTING":
+            reached.add(console_playability)
+    return reached
+
+
+def _enrich_runtime_diagnostics_probe(probe: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+    """Surface nested `pipelineDiagnostics` / `bridgeStats` / `renderStateStats` GPU fields for `browser_boot_diagnostics`."""
+    if not isinstance(probe, Mapping):
+        return probe
+    boot_state = probe.get("bootState") if isinstance(probe.get("bootState"), Mapping) else {}
+    boot_gpu = boot_state.get("gpu") if isinstance(boot_state.get("gpu"), Mapping) else {}
+    diag = probe.get("diagnostics") if isinstance(probe.get("diagnostics"), Mapping) else {}
+    diag_gpu = diag.get("gpu") if isinstance(diag.get("gpu"), Mapping) else {}
+
+    nested_sources: list[Mapping[str, Any]] = []
+    for container in (boot_gpu, boot_state, diag_gpu, diag, probe):
+        for key in ("pipelineDiagnostics", "bridgeStats", "bridge_stats", "renderStateStats"):
+            sub = container.get(key)
+            if isinstance(sub, Mapping):
+                nested_sources.append(sub)
+
+    surfaced: dict[str, Any] = {}
+    for src in nested_sources:
+        for gpu_key in _RUNTIME_DIAG_GPU_KEYS:
+            if gpu_key not in surfaced and gpu_key in src and src[gpu_key] is not None:
+                surfaced[gpu_key] = src[gpu_key]
+
+    if not surfaced:
+        return probe
+
+    enriched = dict(probe)
+    existing_gpu = enriched.get("gpu")
+    merged_gpu = dict(existing_gpu) if isinstance(existing_gpu, Mapping) else {}
+    for k, v in surfaced.items():
+        merged_gpu.setdefault(k, v)
+    enriched["gpu"] = merged_gpu
+    return enriched
 
 
 def _extract_present_count(probe: Mapping[str, Any]) -> int:
@@ -5630,6 +6024,8 @@ def run_browser_session(
     low_ram: bool = False,
     safe_skips: bool = False,
     skip_shaders: Sequence[str] | None = None,
+    console_wasm_log: bool | None = None,
+    screenshot_at: Sequence[str] | str | None = None,
     boot_options: Mapping[str, Any] | None = None,
     dump_pipelines: bool = False,
     allow_dump_dir: Path | None = None,
@@ -5646,6 +6042,7 @@ def run_browser_session(
     wait_server_fn: Callable[..., dict[str, Any]] = wait_for_server_ready,
     wait_cdp_fn: Callable[..., str] = wait_for_cdp_page_ws,
     which_fn: WhichFn = shutil.which,
+    host_memory_sampler_factory: Callable[..., Any] | None = None,
 ) -> BrowserSessionResult:
     """Start `serve_local.py` + Chrome, drive CDP for `duration_s`, and always clean up."""
     host = "127.0.0.1"
@@ -5656,6 +6053,16 @@ def run_browser_session(
     clean_mp4_fps = validate_mp4_fps(mp4_fps)
     clean_hold_until_visible = validate_hold_until_visible(hold_until_visible)
     clean_skip_shaders = validate_skip_shaders(skip_shaders)
+    effective_console_wasm_log = resolve_console_wasm_log(console_wasm_log, smoke=smoke)
+    screenshot_triggers = validate_screenshot_at_specs(screenshot_at)
+    screenshot_schedule = (
+        browser_screenshots.ScreenshotSchedule(
+            [t.raw for t in screenshot_triggers],
+            run_dir=run_dir,
+        )
+        if screenshot_triggers
+        else None
+    )
     effective_safe_skips = bool(safe_skips)
     effective_hide_hud = bool(hide_hud)
     effective_mp4_skip_black = bool(mp4_skip_black)
@@ -5686,6 +6093,7 @@ def run_browser_session(
         low_ram=bool(low_ram),
         safe_skips=effective_safe_skips,
         skip_shaders=clean_skip_shaders,
+        console_wasm_log=effective_console_wasm_log,
     )
 
     if capture_frames_dir is not None:
@@ -5715,15 +6123,19 @@ def run_browser_session(
         profile_dir = Path(tempfile.mkdtemp(prefix="playgta6-chrome-profile-"))
     server_log_path = run_dir / f"{log_prefix}server.log"
     chrome_log_path = run_dir / f"{log_prefix}chrome.log"
+    boot_log_path = run_dir / f"{log_prefix}boot.log"
     smoke_boot_dir: Path | None = None
     boot_options_backup: BootOptionsBackup | None = None
     stale_dump_warning: str | None = None
     server_proc: Any = None
     chrome_proc: Any = None
     proc_guard = ProcessTreeGuard()
+    chrome_guard = ProcessTreeGuard()
+    host_memory_sampler: Any = None
     cdp: CdpClient | None = None
     server_log_fh = None
     chrome_log_fh = None
+    boot_log_fh = None
 
     result = BrowserSessionResult(
         target_url=target_url,
@@ -5742,6 +6154,9 @@ def run_browser_session(
         hold_until_visible=clean_hold_until_visible,
         mp4_fps=clean_mp4_fps,
         mp4_skip_black=effective_mp4_skip_black,
+        console_wasm_log=effective_console_wasm_log,
+        screenshot_at=[t.tag for t in screenshot_triggers],
+        user_data_dir_persisted=bool(user_data_dir is not None and not cleanup_user_data_dir),
     )
 
     pil_image_mod: Any = None
@@ -5826,14 +6241,32 @@ def run_browser_session(
         proc_guard.adopt(server_proc)
         result.server_ready = wait_server_fn(host, server_port, timeout_s=SERVER_READY_TIMEOUT_S, proc=server_proc)
 
+        if user_data_dir is not None:
+            wait_for_chrome_profile_unlocked(profile_dir, timeout_s=10.0)
         chrome_log_fh = chrome_log_path.open("wb")
+        boot_log_fh = boot_log_path.open("w", encoding="utf-8")
         chrome_proc = popen_fn(
             chrome_cmd,
             cwd=repo,
             stdout=chrome_log_fh,
             stderr=subprocess.STDOUT,
         )
-        proc_guard.adopt(chrome_proc)
+        chrome_guard.adopt(chrome_proc)
+        chrome_pid = getattr(chrome_proc, "pid", None)
+        valid_chrome_pid = (
+            chrome_pid if isinstance(chrome_pid, int) and not isinstance(chrome_pid, bool) and chrome_pid > 0 else None
+        )
+        chrome_job = getattr(chrome_guard, "_job", None)
+        if host_memory_sampler_factory is not None:
+            host_memory_sampler = host_memory_sampler_factory(
+                job_handle=chrome_job,
+                root_pid=valid_chrome_pid,
+            )
+        elif chrome_job is not None or valid_chrome_pid is not None:
+            host_memory_sampler = chrome_host_memory.ChromeHostMemorySampler(
+                job_handle=chrome_job,
+                root_pid=valid_chrome_pid,
+            )
         ws_url = wait_cdp_fn(cdp_port, timeout_s=CDP_READY_TIMEOUT_S, proc=chrome_proc)
 
         cdp = cdp_factory(ws_url)
@@ -5861,6 +6294,8 @@ def run_browser_session(
                 cdp.send("Performance.enable")
             except (CdpError, TimeoutError, OSError):
                 pass
+            if host_memory_sampler is not None:
+                _update_chrome_roles_from_cdp(cdp, host_memory_sampler)
             cdp.send("Page.navigate", {"url": target_url})
         except (CdpError, TimeoutError, OSError) as exc:
             result.ok = False
@@ -5883,6 +6318,71 @@ def run_browser_session(
         observed_gpu_hang_recovery: dict[str, Any] | None = None
         observed_input_script_state: dict[str, Any] | None = None
         observed_input_script_presses = 0
+        seen_milestones: set[str] = set()
+        host_mem_role_refresh_counter = 0
+
+        def write_boot_log_line(line: str) -> None:
+            clean = sanitize_text(line)
+            result.boot_log_lines.append(clean)
+            if boot_log_fh is not None:
+                try:
+                    boot_log_fh.write(clean + "\n")
+                    boot_log_fh.flush()
+                except OSError:
+                    pass
+
+        def sync_live_milestones(probe: Mapping[str, Any] | None, elapsed_s: float) -> None:
+            reached = _collect_live_milestones(
+                probe,
+                present_count=last_present_count,
+                console_lines=result.console_lines,
+            )
+            newly_reached = sorted(reached - seen_milestones)
+            for milestone_name in newly_reached:
+                seen_milestones.add(milestone_name)
+                write_boot_log_line(f"[{elapsed_s:7.2f}s] [milestone] {milestone_name}")
+
+        def sample_host_memory(*, refresh_roles: bool = False) -> None:
+            if host_memory_sampler is None:
+                return
+            if refresh_roles and cdp is not None:
+                _update_chrome_roles_from_cdp(cdp, host_memory_sampler)
+            try:
+                host_memory_sampler.sample()
+            except Exception:
+                pass
+
+        def capture_due_screenshots(elapsed_s: float, *, is_end: bool = False) -> None:
+            if screenshot_schedule is None or cdp is None:
+                return
+            due_tags = screenshot_schedule.due(
+                elapsed_s=elapsed_s,
+                frame_count=last_present_count,
+                present_count=last_present_count,
+                reached_milestones=seen_milestones,
+                is_end=is_end,
+            )
+            for tag in due_tags:
+                try:
+                    shot = cdp.send("Page.captureScreenshot", {"format": "png"}, timeout=8.0)
+                    b64_data = shot.get("data")
+                    if not isinstance(b64_data, str) or not b64_data:
+                        continue
+                    raw_bytes = base64.b64decode(b64_data)
+                    if not raw_bytes:
+                        continue
+                    crop_left_px = _resolve_screenshot_crop_left_px(raw_bytes, hide_hud=effective_hide_hud)
+                    milestone_label = tag if tag in browser_screenshots.NAMED_SCREENSHOT_EVENTS else None
+                    screenshot_schedule.save_screenshot(
+                        tag,
+                        raw_bytes,
+                        elapsed_s=elapsed_s,
+                        frame_count=last_present_count,
+                        milestone=milestone_label,
+                        crop_left_px=crop_left_px,
+                    )
+                except (CdpError, TimeoutError, ValueError, OSError):
+                    pass
 
         def observe_probe(probe: Mapping[str, Any]) -> None:
             nonlocal observed_gpu_memory, observed_renderer_memory, observed_gpu_hang_recovery
@@ -5946,8 +6446,12 @@ def run_browser_session(
                 method = ev.get("method")
                 params = ev.get("params") or {}
                 if method == "Runtime.consoleAPICalled":
-                    line, _is_err = _format_console_event(params, now_s)
+                    line, is_err = _format_console_event(params, now_s)
                     result.console_lines.append(line)
+                    raw_text = _extract_console_raw_text(params)
+                    boot_line = _extract_boot_log_line(line, raw_text, now_s, is_error=is_err)
+                    if boot_line is not None:
+                        write_boot_log_line(boot_line)
                     adapter = extract_gpu_adapter_from_line(line)
                     if adapter is not None:
                         result.gpu_adapter = adapter
@@ -5955,12 +6459,21 @@ def run_browser_session(
                     line = _format_exception_event(params, now_s)
                     result.console_lines.append(line)
                     result.page_errors.append(line)
+                    write_boot_log_line(line)
                 elif method == "Log.entryAdded":
                     entry = params.get("entry") or {}
                     lvl = str(entry.get("level") or "info")
                     txt = sanitize_text(str(entry.get("text") or ""))
                     entry_line = f"[{now_s:7.2f}s] [log.{lvl}] {txt}"
                     result.console_lines.append(entry_line)
+                    boot_line = _extract_boot_log_line(
+                        entry_line,
+                        txt,
+                        now_s,
+                        is_error=(lvl.lower() in ("error", "warning")),
+                    )
+                    if boot_line is not None:
+                        write_boot_log_line(boot_line)
                     adapter = extract_gpu_adapter_from_line(entry_line)
                     if adapter is not None:
                         result.gpu_adapter = adapter
@@ -5968,6 +6481,7 @@ def run_browser_session(
                     result.crashed = True
                     result.status = "error"
                     result.message = "browser target crashed"
+                    write_boot_log_line(f"[{now_s:7.2f}s] [pageerror] browser target crashed")
 
         def evaluate_probe() -> dict[str, Any]:
             assert cdp is not None
@@ -5993,6 +6507,7 @@ def run_browser_session(
             sleep_for = min(0.15, max(0.0, end_time - now))
             process_events(cdp.drain_events(timeout=sleep_for))
             now = time.monotonic()
+            elapsed_now_s = max(0.0, now - nav_start)
 
             if now >= next_poll:
                 probe = evaluate_probe()
@@ -6018,13 +6533,24 @@ def run_browser_session(
                             result.first_present_ms = round(wall_ms, 2)
                         result.presents.append(_sample_present_record(probe, len(result.presents), wall_ms))
                         last_present_count = present_count
+                    sync_live_milestones(probe, elapsed_now_s)
+                    host_mem_role_refresh_counter += 1
+                    sample_host_memory(refresh_roles=(host_mem_role_refresh_counter % 4 == 1))
+                    capture_due_screenshots(elapsed_now_s, is_end=False)
                     tracer = probe.get("tracerSummary") or {}
                     last_trap = tracer.get("lastTrap") if isinstance(tracer, Mapping) else None
                     if isinstance(last_trap, Mapping) and last_trap.get("fatal") is True:
                         result.status = "fault"
                         result.message = sanitize_text(str(last_trap.get("message") or last_trap.get("kind") or "fatal trap"))
                         break
+                else:
+                    sync_live_milestones(None, elapsed_now_s)
+                    sample_host_memory(refresh_roles=False)
+                    capture_due_screenshots(elapsed_now_s, is_end=False)
                 next_poll = now + DEFAULT_POLL_INTERVAL_S
+            elif screenshot_schedule is not None:
+                sync_live_milestones(None, elapsed_now_s)
+                capture_due_screenshots(elapsed_now_s, is_end=False)
 
             if cdp_send_input and now >= next_input:
                 try:
@@ -6071,15 +6597,20 @@ def run_browser_session(
             if want_frames and not result.captured_frames:
                 capture_one_frame()
             final_probe = evaluate_probe()
+            final_elapsed_s = max(0.0, time.monotonic() - nav_start)
             if final_probe:
                 result.final_probe = final_probe
                 observe_probe(final_probe)
                 present_count = _extract_present_count(final_probe)
-                wall_ms = (time.monotonic() - nav_start) * 1000.0
+                wall_ms = final_elapsed_s * 1000.0
                 if present_count > last_present_count:
                     if result.first_present_ms is None:
                         result.first_present_ms = round(wall_ms, 2)
                     result.presents.append(_sample_present_record(final_probe, len(result.presents), wall_ms))
+                    last_present_count = present_count
+            sync_live_milestones(final_probe or result.final_probe, final_elapsed_s)
+            sample_host_memory(refresh_roles=True)
+            capture_due_screenshots(final_elapsed_s, is_end=True)
             # CDP Performance.getMetrics captures multi-isolate JSHeapUsedSize / JSHeapTotalSize;
             # keep these under cdpTotalJsHeap* so they never clobber main-thread performance.memory.
             try:
@@ -6107,6 +6638,24 @@ def run_browser_session(
                         )
             except (CdpError, TimeoutError, OSError):
                 pass
+
+        if host_memory_sampler is not None:
+            try:
+                hm_summary = host_memory_sampler.summary()
+            except Exception:
+                hm_summary = None
+            if isinstance(hm_summary, Mapping) and hm_summary.get("available"):
+                peak_snap = hm_summary.get("peak") if isinstance(hm_summary.get("peak"), Mapping) else {}
+                peak_gpu = peak_snap.get("gpu") if isinstance(peak_snap.get("gpu"), Mapping) else {}
+                has_real_data = (
+                    host_memory_sampler_factory is not None
+                    or int(peak_snap.get("process_count") or 0) > 0
+                    or bool(peak_gpu.get("available"))
+                )
+                if has_real_data:
+                    result.host_memory = dict(hm_summary)
+        if screenshot_schedule is not None:
+            result.screenshots = screenshot_schedule.summary()
 
         result.elapsed_ms = round((time.monotonic() - start_mono) * 1000.0, 2)
         result.input_script_presses_sent = observed_input_script_presses
@@ -6191,26 +6740,29 @@ def run_browser_session(
 
         return result
     finally:
-        if cdp is not None:
+        if host_memory_sampler is not None:
             try:
-                cdp.close()
+                host_memory_sampler.close()
             except Exception:
                 pass
-        terminate_process(chrome_proc)
+        _close_chrome_gracefully_and_reap(cdp, chrome_proc, chrome_guard)
         terminate_process(server_proc)
-        proc_guard.close()  # also reaps Chrome's renderer/GPU/utility children that terminate() alone leaves behind
+        proc_guard.close()
         if effective_dump_pipelines and effective_dump_dir is not None:
             result.pipeline_dump = summarize_pipeline_dump_dir(effective_dump_dir, repo)
         if server_proc is not None:
             wait_for_port_released(host, server_port)
-        for fh in (chrome_log_fh, server_log_fh):
+        for fh in (boot_log_fh, chrome_log_fh, server_log_fh):
             if fh is not None:
                 try:
                     fh.close()
                 except OSError:
                     pass
         if cleanup_user_data_dir:
+            wait_for_chrome_profile_unlocked(profile_dir, timeout_s=2.0)
             shutil.rmtree(profile_dir, ignore_errors=True)
+        else:
+            wait_for_chrome_profile_unlocked(profile_dir, timeout_s=10.0)
         if smoke_boot_dir is not None:
             shutil.rmtree(smoke_boot_dir, ignore_errors=True)
         if boot_options_backup is not None:
@@ -6472,7 +7024,9 @@ def build_boot_report(
     effective_rolling_fps = _extract_rolling_fps_stats(session, probe)
     effective_swapchain_probe = _extract_swapchain_probe_stats(probe)
     effective_gpu_hang_recovery = _extract_gpu_hang_recovery_stats(session, probe)
-    effective_runtime_diagnostics = browser_boot_diagnostics.summarize_runtime_diagnostics(probe)
+    effective_runtime_diagnostics = browser_boot_diagnostics.summarize_runtime_diagnostics(
+        _enrich_runtime_diagnostics_probe(probe)
+    )
 
     milestones: list[dict[str, Any]] = []
     raw_milestones = tracer.get("milestones")
@@ -6733,6 +7287,14 @@ def build_boot_report(
         report["boot_options"] = dict(effective_boot_options)
     if effective_runtime_diagnostics is not None:
         report["runtime_diagnostics"] = effective_runtime_diagnostics
+    if isinstance(session.host_memory, Mapping) and session.host_memory:
+        report["host_memory"] = dict(session.host_memory)
+        summary["host_memory"] = dict(session.host_memory)
+    if isinstance(session.screenshots, Mapping) and session.screenshots:
+        report["screenshots"] = dict(session.screenshots)
+        summary["screenshots"] = dict(session.screenshots)
+    if session.console_wasm_log:
+        summary["console_wasm_log"] = True
     boot_state = probe.get("bootState") if isinstance(probe.get("bootState"), Mapping) else {}
     boot_gpu = boot_state.get("gpu") if isinstance(boot_state.get("gpu"), Mapping) else {}
     diag_snap = probe.get("diagnostics") if isinstance(probe.get("diagnostics"), Mapping) else {}
@@ -7028,6 +7590,20 @@ def build_telemetry_payload(
         telemetry_payload["memory_timeline"] = memory_timeline
     if shader_quarantine is not None:
         telemetry_payload["shader_quarantine"] = shader_quarantine
+    effective_runtime_diagnostics = browser_boot_diagnostics.summarize_runtime_diagnostics(
+        _enrich_runtime_diagnostics_probe(probe)
+    )
+    if effective_runtime_diagnostics is not None:
+        telemetry_payload["runtime_diagnostics"] = effective_runtime_diagnostics
+    if isinstance(session.host_memory, Mapping) and session.host_memory:
+        telemetry_payload["host_memory"] = dict(session.host_memory)
+        summary["host_memory"] = dict(session.host_memory)
+    if isinstance(session.screenshots, Mapping) and session.screenshots:
+        telemetry_payload["screenshots"] = dict(session.screenshots)
+        summary["screenshots"] = dict(session.screenshots)
+    if session.console_wasm_log:
+        telemetry_payload["console_wasm_log"] = True
+        summary["console_wasm_log"] = True
     return sanitize_value(telemetry_payload)
 
 
@@ -7420,6 +7996,18 @@ def digest(report: dict[str, Any], exit_code: int, max_counters: int = 12) -> st
         non_black = summary.get("nonBlackCanvasFrames")
         nb_label = "skipped" if non_black is None else str(non_black)
         lines.append(f"captured_frames: {summary['capturedFrames']} (non_black_canvas={nb_label})")
+    host_memory = report.get("host_memory") if isinstance(report.get("host_memory"), Mapping) else (
+        summary.get("host_memory") if isinstance(summary.get("host_memory"), Mapping) else None
+    )
+    if isinstance(host_memory, Mapping) and host_memory:
+        hm_line = chrome_host_memory.format_host_memory_digest_line(host_memory)
+        if hm_line:
+            lines.append(hm_line)
+    screenshots_summary = report.get("screenshots") if isinstance(report.get("screenshots"), Mapping) else (
+        summary.get("screenshots") if isinstance(summary.get("screenshots"), Mapping) else None
+    )
+    if isinstance(screenshots_summary, Mapping) and screenshots_summary:
+        lines.extend(browser_screenshots.format_screenshot_digest(screenshots_summary))
     runtime_diagnostics = report.get("runtime_diagnostics")
     if isinstance(runtime_diagnostics, Mapping) and runtime_diagnostics:
         lines.extend(browser_boot_diagnostics.format_runtime_diagnostics_digest(runtime_diagnostics))
@@ -7733,6 +8321,53 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "skipShaders=... to quarantine draws/dispatches in wgpu_worker"
         ),
     )
+    wasm_log_group = p.add_mutually_exclusive_group()
+    wasm_log_group.add_argument(
+        "--console-wasm-log",
+        dest="console_wasm_log",
+        action="store_true",
+        default=None,
+        help=(
+            "append consoleWasmLog=1 to stream untruncated [pg6-boot] Wasm/boot/d3d12_xs logs "
+            "into <run>/boot.log (default: enabled for real-game boots, disabled for --smoke)"
+        ),
+    )
+    wasm_log_group.add_argument(
+        "--no-console-wasm-log",
+        dest="console_wasm_log",
+        action="store_false",
+        help="disable ?consoleWasmLog=1 console streaming into <run>/boot.log",
+    )
+    p.add_argument(
+        "--screenshot-at",
+        action="append",
+        default=[],
+        metavar="SPEC",
+        help=(
+            "repeatable/comma-separated Native-parity screenshot schedule saved to "
+            "<run>/screenshots/shot_<tag>.png with visual classification "
+            "(time: 30s/500ms, frames: f1/p500, milestones: FIRST_VISIBLE_FRAME/first_visible/START_SCREEN/"
+            "INTRO_VIDEO/MAIN_MENU/IN_GAME/end, or 'default'/'auto')"
+        ),
+    )
+    p.add_argument(
+        "--user-data-dir",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help=(
+            "persistent Chrome user-data directory preserved across runs (retains OPFS/IndexedDB "
+            "userdata for returning-boot testing; refuses tracked repository directories)"
+        ),
+    )
+    p.add_argument(
+        "--persist-profile",
+        action="store_true",
+        help=(
+            f"keep a persistent Chrome profile under <build-dir>/{_DEFAULT_PERSIST_PROFILE_NAME} "
+            "across runs (when --user-data-dir is not specified)"
+        ),
+    )
     p.add_argument(
         "--boot-options",
         default=None,
@@ -7896,6 +8531,10 @@ def _run(
     stream_threshold_mb = validate_stream_threshold_mb(args.stream_threshold_mb)
     safe_skips = bool(args.safe_skips)
     skip_shaders = validate_skip_shaders(args.skip_shader)
+    console_wasm_log = resolve_console_wasm_log(args.console_wasm_log, smoke=bool(args.smoke))
+    screenshot_triggers = validate_screenshot_at_specs(args.screenshot_at)
+    screenshot_at_specs = [t.raw for t in screenshot_triggers]
+    screenshot_at_tags = [t.tag for t in screenshot_triggers]
     dump_pipelines = bool(args.dump_pipelines)
     resolved_boot_options = parse_and_validate_boot_options(
         boot_options=args.boot_options,
@@ -7922,6 +8561,12 @@ def _run(
     input_mode = "input-script" if input_script is not None else ("cdp-enter" if cdp_send_input else "none")
 
     build_dir = resolve_against_repo(args.build_dir or DEFAULT_BUILD_DIR_REL, repo)
+    persistent_profile_dir = validate_user_data_dir_arg(
+        args.user_data_dir,
+        persist_profile=bool(args.persist_profile),
+        build_dir=build_dir,
+        repo_root=repo,
+    )
     runs_dir = resolve_against_repo(args.runs_dir or prebuilt_guard.default_runs_dir(build_dir) or (build_dir / "runs"), repo)
     if prebuilt_guard.containing_prebuilt(build_dir) is not None:
         if prebuilt_guard.containing_prebuilt(runs_dir) is not None:
@@ -8090,6 +8735,7 @@ def _run(
             low_ram=low_ram_enabled,
             safe_skips=safe_skips,
             skip_shaders=skip_shaders,
+            console_wasm_log=console_wasm_log,
         )
         dry_payload = sanitize_value(
             {
@@ -8109,6 +8755,14 @@ def _run(
                 "stream_threshold_mb": stream_threshold_mb,
                 "safe_skips": safe_skips,
                 "skip_shaders": list(skip_shaders),
+                "console_wasm_log": console_wasm_log,
+                "screenshot_at": list(screenshot_at_tags),
+                "persist_profile": persistent_profile_dir is not None,
+                "user_data_dir": (
+                    repo_relative_label(persistent_profile_dir, repo)
+                    if persistent_profile_dir is not None
+                    else None
+                ),
                 "low_ram": low_ram_enabled,
                 "low_ram_reason": low_ram_reason,
                 "host_ram_gb": host_ram_gb,
@@ -8224,12 +8878,22 @@ def _run(
         print(f"[run] {repo_relative_label(run_dir, repo)}", file=sys.stderr, flush=True)
 
         session_port = args.port
-        if warm_boot_check:
+        effective_profile_dir: Path | None = persistent_profile_dir
+        if persistent_profile_dir is not None:
+            if session_port == 0 and not warm_boot_check:
+                print(
+                    "[profile] persistent user-data-dir active (pass a fixed --port e.g. --port 8080 "
+                    "so OPFS/IndexedDB origin matches across runs)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        elif warm_boot_check:
             shared_profile_dir = Path(tempfile.mkdtemp(prefix="playgta6-chrome-warm-profile-"))
-            if session_port == 0:
-                # Pick one free localhost port upfront so cold and warm passes share the exact
-                # same http://127.0.0.1:<port> origin (required for Chrome OPFS cache reuse).
-                session_port = find_free_port("127.0.0.1")
+            effective_profile_dir = shared_profile_dir
+        if warm_boot_check and session_port == 0:
+            # Pick one free localhost port upfront so cold and warm passes share the exact
+            # same http://127.0.0.1:<port> origin (required for Chrome OPFS cache reuse).
+            session_port = find_free_port("127.0.0.1")
 
         cold_kwargs: dict[str, Any] = {
             "repo": repo,
@@ -8257,14 +8921,16 @@ def _run(
             "low_ram": low_ram_enabled,
             "safe_skips": safe_skips,
             "skip_shaders": list(skip_shaders),
+            "console_wasm_log": console_wasm_log,
+            "screenshot_at": list(screenshot_at_specs),
             "boot_options": resolved_boot_options,
             "dump_pipelines": effective_dump_pipelines,
             "allow_dump_dir": dump_dir,
             "quiet_server": quiet_server,
             "runner": runner,
         }
-        if shared_profile_dir is not None:
-            cold_kwargs["user_data_dir"] = shared_profile_dir
+        if effective_profile_dir is not None:
+            cold_kwargs["user_data_dir"] = effective_profile_dir
             cold_kwargs["cleanup_user_data_dir"] = False
 
         if args.web_dir:
@@ -8295,7 +8961,36 @@ def _run(
                 boot_options=resolved_boot_options,
             )
 
-        if warm_boot_check and cold_report is not None and shared_profile_dir is not None:
+        if warm_boot_check and cold_report is not None and effective_profile_dir is not None:
+            # Flush cold-pass logs and report BEFORE launching the warm pass so a warm-pass failure
+            # never loses the cold pass's artifacts.
+            cold_boot_log_path = run_dir / "boot.log"
+            cold_boot_log_lines = build_boot_log_lines(session)
+            if not cold_boot_log_path.is_file() or (
+                cold_boot_log_path.stat().st_size == 0 and cold_boot_log_lines
+            ):
+                cold_boot_log_path.write_text(
+                    ("\n".join(cold_boot_log_lines) + "\n") if cold_boot_log_lines else "",
+                    encoding="utf-8",
+                )
+            cold_console_lines = list(session.console_lines)
+            cold_hud_lines = ((session.final_probe or {}).get("hud") or {}).get("logLines")
+            if isinstance(cold_hud_lines, list) and cold_hud_lines:
+                cold_console_lines.append("--- HUD LOG ---")
+                cold_console_lines.extend(sanitize_text(str(line)) for line in cold_hud_lines)
+            (run_dir / "console.log").write_text(
+                ("\n".join(sanitize_text(line) for line in cold_console_lines) + "\n")
+                if cold_console_lines
+                else "",
+                encoding="utf-8",
+            )
+            cold_snapshot = dict(cold_report)
+            if shader_pack_info is not None:
+                cold_snapshot["shader_pack"] = dict(shader_pack_info)
+            cold_report_json = json.dumps(cold_snapshot, indent=2) + "\n"
+            (run_dir / "cold-boot-report.json").write_text(cold_report_json, encoding="utf-8")
+            (run_dir / "boot-report.json").write_text(cold_report_json, encoding="utf-8")
+            wait_for_chrome_profile_unlocked(effective_profile_dir, timeout_s=10.0)
             print(
                 f"[warm] running warm reload pass ({warm_duration_s:g}s) in shared Chrome profile "
                 f"on 127.0.0.1:{session_port}",
@@ -8328,11 +9023,13 @@ def _run(
                 "low_ram": low_ram_enabled,
                 "safe_skips": safe_skips,
                 "skip_shaders": list(skip_shaders),
+                "console_wasm_log": console_wasm_log,
+                "screenshot_at": [],
                 "boot_options": resolved_boot_options,
                 "dump_pipelines": effective_dump_pipelines,
                 "allow_dump_dir": (run_dir / f"warm-{DEFAULT_DUMP_SUBDIR_NAME}") if effective_dump_pipelines else None,
                 "quiet_server": quiet_server,
-                "user_data_dir": shared_profile_dir,
+                "user_data_dir": effective_profile_dir,
                 "cleanup_user_data_dir": False,
                 "log_prefix": "warm-",
                 "runner": runner,
@@ -8357,6 +9054,15 @@ def _run(
                 else "",
                 encoding="utf-8",
             )
+            warm_boot_log_path = run_dir / "warm-boot.log"
+            warm_boot_lines = build_boot_log_lines(warm_session)
+            if not warm_boot_log_path.is_file() or (
+                warm_boot_log_path.stat().st_size == 0 and warm_boot_lines
+            ):
+                warm_boot_log_path.write_text(
+                    ("\n".join(warm_boot_lines) + "\n") if warm_boot_lines else "",
+                    encoding="utf-8",
+                )
             warm_report = build_boot_report(
                 warm_session,
                 smoke=args.smoke,
@@ -8378,7 +9084,15 @@ def _run(
         if boot_options_backup is not None:
             restore_boot_options_file(boot_options_backup, repo_root=repo)
 
-    # Always write console.log, telemetry.json, and command.json
+    # Always write boot.log, console.log, telemetry.json, and command.json
+    boot_log_path = run_dir / "boot.log"
+    boot_log_lines = build_boot_log_lines(session)
+    if not boot_log_path.is_file() or (boot_log_path.stat().st_size == 0 and boot_log_lines):
+        boot_log_path.write_text(
+            ("\n".join(boot_log_lines) + "\n") if boot_log_lines else "",
+            encoding="utf-8",
+        )
+
     console_lines = list(session.console_lines)
     hud_lines = ((session.final_probe or {}).get("hud") or {}).get("logLines")
     if isinstance(hud_lines, list) and hud_lines:
@@ -8425,6 +9139,14 @@ def _run(
             "stream_threshold_mb": stream_threshold_mb,
             "safe_skips": safe_skips,
             "skip_shaders": list(skip_shaders),
+            "console_wasm_log": console_wasm_log,
+            "screenshot_at": list(screenshot_at_tags),
+            "persist_profile": persistent_profile_dir is not None,
+            "user_data_dir": (
+                repo_relative_label(persistent_profile_dir, repo)
+                if persistent_profile_dir is not None
+                else None
+            ),
             "low_ram": low_ram_enabled,
             "low_ram_reason": low_ram_reason,
             "host_ram_gb": host_ram_gb,
