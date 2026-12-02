@@ -768,21 +768,48 @@ class EncryptedArchiveError extends RpfFormatError {
   }
 }
 
+function isDetachedArrayBuffer(buf) {
+  if (!buf || typeof buf !== 'object') {
+    return false;
+  }
+  if (typeof buf.detached === 'boolean') {
+    return buf.detached === true;
+  }
+  if (typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer) {
+    return false;
+  }
+  if (
+    buf instanceof ArrayBuffer ||
+    Object.prototype.toString.call(buf) === '[object ArrayBuffer]'
+  ) {
+    if (buf.byteLength !== 0) {
+      return false;
+    }
+    try {
+      new DataView(buf);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
 function toUint8Array(input, label = 'bytes') {
   if (input instanceof Uint8Array) {
-    if (input.buffer && input.buffer.detached === true) {
+    if (isDetachedArrayBuffer(input.buffer)) {
       throw new RpfFormatError('DETACHED_BUFFER', `${label} backing ArrayBuffer is detached`);
     }
     return input;
   }
   if (input instanceof ArrayBuffer) {
-    if (input.detached === true) {
+    if (isDetachedArrayBuffer(input)) {
       throw new RpfFormatError('DETACHED_BUFFER', `${label} ArrayBuffer is detached`);
     }
     return new Uint8Array(input);
   }
   if (ArrayBuffer.isView(input)) {
-    if (input.buffer && input.buffer.detached === true) {
+    if (isDetachedArrayBuffer(input.buffer)) {
       throw new RpfFormatError('DETACHED_BUFFER', `${label} backing ArrayBuffer is detached`);
     }
     return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);

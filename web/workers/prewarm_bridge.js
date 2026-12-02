@@ -53,20 +53,41 @@
     return Date.now();
   }
 
+  function isDetachedArrayBuffer(buf) {
+    if (!buf || typeof buf !== 'object') {
+      return false;
+    }
+    if (typeof buf.detached === 'boolean') {
+      return buf.detached === true;
+    }
+    if (typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer) {
+      return false;
+    }
+    if (
+      buf instanceof ArrayBuffer ||
+      Object.prototype.toString.call(buf) === '[object ArrayBuffer]'
+    ) {
+      if (buf.byteLength !== 0) {
+        return false;
+      }
+      try {
+        new DataView(buf);
+        return false;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function isDetachedInput(input) {
     if (!input || typeof input !== 'object') {
       return false;
     }
     if (ArrayBuffer.isView(input)) {
-      return Boolean(input.buffer && input.buffer.detached === true);
+      return isDetachedArrayBuffer(input.buffer);
     }
-    if (
-      input instanceof ArrayBuffer ||
-      Object.prototype.toString.call(input) === '[object ArrayBuffer]'
-    ) {
-      return input.detached === true;
-    }
-    return false;
+    return isDetachedArrayBuffer(input);
   }
 
   function toUint8View(input) {
@@ -1767,9 +1788,6 @@
               true,
             );
           }, taskTimeoutMs);
-          if (active.timer && typeof active.timer.unref === 'function') {
-            active.timer.unref();
-          }
         }
 
         executePrewarmTask(processor, item.task, opts)

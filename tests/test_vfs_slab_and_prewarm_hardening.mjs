@@ -728,7 +728,9 @@ test('PrewarmBridge: taskTimeoutMs recovers stuck worker tasks and reset() isola
   assert.equal(posted[0].type, PREWARM_MSG_REQUEST);
   assert.equal(posted[0].task.id, 1);
 
-  await new Promise((r) => setTimeout(r, 45));
+  for (let i = 0; i < 40 && rt.completeCalls.length < 1; i += 1) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
   assert.ok(rt.completeCalls.some((c) => c.id === 1 && c.ok === false), 'timed-out task must report failure to Wasm');
   assert.equal(bridge.getDiagnostics().tasksTimedOut >= 1, true);
   assert.equal(posted.length, 2, 'timeout recovery must pump next queued task');

@@ -72,7 +72,15 @@
     if (typeof buf.detached === 'boolean') {
       return buf.detached === true;
     }
-    return false;
+    if (buf.byteLength !== 0) {
+      return false;
+    }
+    try {
+      new DataView(buf);
+      return false;
+    } catch {
+      return true;
+    }
   }
 
   function isEntryBufferDetachedOrAltered(rec) {
