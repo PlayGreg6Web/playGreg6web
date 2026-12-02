@@ -435,14 +435,15 @@ impl IrEmitter {
                 self.store_vgpr_f16_lo(vdst, out);
                 true
             }
-            // v_cvt_u16_f16: f16 in src0[15:0] -> u16 in vdst[15:0]
+            // v_cvt_u16_f16: f16 in src0[15:0] -> u16 in vdst[15:0] (NaN -> 0)
             0x52 => {
                 let f = self.read_src_mixed_f16_or_f32(src0, literal, true, false, abs0, neg0);
+                let safe = self.emit_sanitize_nan_f32(f);
                 let lo = self.lit_f32(0.0);
                 let hi = self.lit_f32(65535.0);
                 let clamped = self.emit_expr(Expression::Math {
                     fun: MathFunction::Clamp,
-                    arg: f,
+                    arg: safe,
                     arg1: Some(lo),
                     arg2: Some(hi),
                     arg3: None,
@@ -455,14 +456,15 @@ impl IrEmitter {
                 self.store_vgpr_u16_lo(vdst, u);
                 true
             }
-            // v_cvt_i16_f16: f16 in src0[15:0] -> i16 in vdst[15:0]
+            // v_cvt_i16_f16: f16 in src0[15:0] -> i16 in vdst[15:0] (NaN -> 0)
             0x53 => {
                 let f = self.read_src_mixed_f16_or_f32(src0, literal, true, false, abs0, neg0);
+                let safe = self.emit_sanitize_nan_f32(f);
                 let lo = self.lit_f32(-32768.0);
                 let hi = self.lit_f32(32767.0);
                 let clamped = self.emit_expr(Expression::Math {
                     fun: MathFunction::Clamp,
-                    arg: f,
+                    arg: safe,
                     arg1: Some(lo),
                     arg2: Some(hi),
                     arg3: None,
@@ -583,62 +585,10 @@ impl IrEmitter {
                 self.store_vgpr_u16_lo(vdst, packed16);
                 true
             }
-            // v_cvt_norm_i16_f16: round(clamp(f16, -1.0, 1.0) * 32767.0) -> i16 in vdst[15:0]
-            0x63 => {
+            // v_cvt_norm_i16_f16 / v_cvt_norm_u16_f16: NaN-safe SNORM16/UNORM16 in vdst[15:0]
+            0x63 | 0x64 => {
                 let f = self.read_src_mixed_f16_or_f32(src0, literal, true, false, abs0, neg0);
-                let lo = self.lit_f32(-1.0);
-                let hi = self.lit_f32(1.0);
-                let clamped = self.emit_expr(Expression::Math {
-                    fun: MathFunction::Clamp,
-                    arg: f,
-                    arg1: Some(lo),
-                    arg2: Some(hi),
-                    arg3: None,
-                });
-                let scale = self.lit_f32(32767.0);
-                let scaled = self.emit_bin(BinaryOperator::Multiply, clamped, scale);
-                let rounded = self.emit_expr(Expression::Math {
-                    fun: MathFunction::Round,
-                    arg: scaled,
-                    arg1: None,
-                    arg2: None,
-                    arg3: None,
-                });
-                let i = self.emit_expr(Expression::As {
-                    expr: rounded,
-                    kind: ScalarKind::Sint,
-                    convert: Some(4),
-                });
-                let u = self.bitcast_i32_to_u32(i);
-                self.store_vgpr_u16_lo(vdst, u);
-                true
-            }
-            // v_cvt_norm_u16_f16: round(clamp(f16, 0.0, 1.0) * 65535.0) -> u16 in vdst[15:0]
-            0x64 => {
-                let f = self.read_src_mixed_f16_or_f32(src0, literal, true, false, abs0, neg0);
-                let lo = self.lit_f32(0.0);
-                let hi = self.lit_f32(1.0);
-                let clamped = self.emit_expr(Expression::Math {
-                    fun: MathFunction::Clamp,
-                    arg: f,
-                    arg1: Some(lo),
-                    arg2: Some(hi),
-                    arg3: None,
-                });
-                let scale = self.lit_f32(65535.0);
-                let scaled = self.emit_bin(BinaryOperator::Multiply, clamped, scale);
-                let rounded = self.emit_expr(Expression::Math {
-                    fun: MathFunction::Round,
-                    arg: scaled,
-                    arg1: None,
-                    arg2: None,
-                    arg3: None,
-                });
-                let u = self.emit_expr(Expression::As {
-                    expr: rounded,
-                    kind: ScalarKind::Uint,
-                    convert: Some(4),
-                });
+                let u = self.emit_f32_to_norm16(f, op == 0x63);
                 self.store_vgpr_u16_lo(vdst, u);
                 true
             }
@@ -1008,6 +958,14 @@ impl IrEmitter {
                 let l = self.read_src_i32(src0, literal);
                 let r = self.read_src_i32(src1, literal);
                 self.emit_int_cmp(cc, l, r)
+            }
+            // i64 / u64 comparisons: 0xA0..=0xA7 / 0xB0..=0xB7 (i64) and 0xE0..=0xE7 / 0xF0..=0xF7 (u64)
+            0xA0..=0xA7 | 0xB0..=0xB7 | 0xE0..=0xE7 | 0xF0..=0xF7 => {
+                let cc = op & 0x7;
+                let is_signed = op < 0xE0;
+                let (l_lo, l_hi) = self.read_vsrc_pair(src0, literal);
+                let (r_lo, r_hi) = self.read_vsrc_pair(src1, literal);
+                self.emit_int64_cmp(cc, is_signed, l_lo, l_hi, r_lo, r_hi)
             }
             // u32 comparisons: 0xC0..=0xC7 / 0xD0..=0xD7
             0xC0..=0xC7 | 0xD0..=0xD7 => {
@@ -2509,14 +2467,15 @@ impl IrEmitter {
                 self.store_vgpr_u32(vdst, res);
                 true
             }
-            // v_cvt_pk_u8_f32: clamp f32 src0 to [0, 255], convert to u8, pack into byte (src1 & 3) of src2
+            // v_cvt_pk_u8_f32: clamp f32 src0 to [0, 255] (NaN -> 0), convert to u8, pack into byte (src1 & 3) of src2
             0x15E => {
                 let f = self.read_src_f32(src0, literal, abs0, neg0);
+                let safe = self.emit_sanitize_nan_f32(f);
                 let lo = self.lit_f32(0.0);
                 let hi = self.lit_f32(255.0);
                 let clamped = self.emit_expr(Expression::Math {
                     fun: MathFunction::Clamp,
-                    arg: f,
+                    arg: safe,
                     arg1: Some(lo),
                     arg2: Some(hi),
                     arg3: None,
@@ -2715,6 +2674,15 @@ impl IrEmitter {
                 if vdst < 255 {
                     self.store_vgpr_u32(vdst + 1, rhi);
                 }
+                true
+            }
+            // GFX10.3 16-bit integer 2-operand VOP3 ALU:
+            //   v_add_nc_u16 (0x303), v_sub_nc_u16 (0x304), v_mul_lo_u16 (0x305),
+            //   v_max_u16 (0x309), v_max_i16 (0x30A), v_min_u16 (0x30B), v_min_i16 (0x30C),
+            //   v_add_nc_i16 (0x30D), v_sub_nc_i16 (0x30E),
+            //   v_lshlrev_b16 (0x314), v_lshrrev_b16 (0x315), v_ashrrev_i16 (0x316)
+            0x303..=0x305 | 0x309..=0x30E | 0x314..=0x316 => {
+                self.emit_vop3_int16_alu(op, vdst, src0, src1, clamp, op_sel, literal);
                 true
             }
             // v_mad_u16: u16(src0) * u16(src1) + u16(src2) with op_sel & optional u16 saturation clamp
@@ -2991,68 +2959,14 @@ impl IrEmitter {
                 }
                 true
             }
-            // v_med3_f16: median of 3 f16 values respecting op_sel/abs/neg/omod/clamp.
-            // Uses symmetric min(max(a, b), max(min(a, b), c)) so single-NaN returns min of the
-            // two non-NaN operands (matching GFX10.3 IEEE minNum/maxNum without clamp preconditions).
-            0x357 => {
-                let a = self.read_src_mixed_f16_or_f32(
-                    src0,
-                    literal,
-                    true,
-                    (op_sel & 1) != 0,
-                    abs0,
-                    neg0,
+            // GFX10.3 16-bit 3-operand min3 / max3 / med3:
+            //   0x351..=0x353: v_min3_{f16,i16,u16}
+            //   0x354..=0x356: v_max3_{f16,i16,u16}
+            //   0x357..=0x359: v_med3_{f16,i16,u16}
+            0x351..=0x359 => {
+                self.emit_vop3_minmaxmed3_16(
+                    op, vdst, src0, src1, src2, clamp, omod, abs, neg, op_sel, literal,
                 );
-                let b = self.read_src_mixed_f16_or_f32(
-                    src1,
-                    literal,
-                    true,
-                    (op_sel & 2) != 0,
-                    abs1,
-                    neg1,
-                );
-                let c = self.read_src_mixed_f16_or_f32(
-                    src2,
-                    literal,
-                    true,
-                    (op_sel & 4) != 0,
-                    abs2,
-                    neg2,
-                );
-                let min_ab = self.emit_expr(Expression::Math {
-                    fun: MathFunction::Min,
-                    arg: a,
-                    arg1: Some(b),
-                    arg2: None,
-                    arg3: None,
-                });
-                let max_ab = self.emit_expr(Expression::Math {
-                    fun: MathFunction::Max,
-                    arg: a,
-                    arg1: Some(b),
-                    arg2: None,
-                    arg3: None,
-                });
-                let max_min_c = self.emit_expr(Expression::Math {
-                    fun: MathFunction::Max,
-                    arg: min_ab,
-                    arg1: Some(c),
-                    arg2: None,
-                    arg3: None,
-                });
-                let res = self.emit_expr(Expression::Math {
-                    fun: MathFunction::Min,
-                    arg: max_ab,
-                    arg1: Some(max_min_c),
-                    arg2: None,
-                    arg3: None,
-                });
-                let out = self.apply_float_out_mods(res, omod, clamp);
-                if (op_sel & 8) != 0 {
-                    self.store_vgpr_f16_hi(vdst, out);
-                } else {
-                    self.store_vgpr_f16_lo(vdst, out);
-                }
                 true
             }
             // v_mad_i16: i16(src0) * i16(src1) + i16(src2) with op_sel & optional i16 saturation clamp
@@ -3323,54 +3237,15 @@ impl IrEmitter {
                 self.store_vgpr_u32(vdst, res);
                 true
             }
-            // v_cvt_pknorm_u16_f32: pack 2x UNORM16 from f32 src0 (lo) and f32 src1 (hi):
-            //   u16(round(clamp(src, 0.0, 1.0) * 65535.0)) (NaN -> 0 via IEEE clamp).
-            0x369 => {
+            // v_cvt_pknorm_i16_f32 (0x368) / v_cvt_pknorm_u16_f32 (0x369):
+            //   pack 2x SNORM16 (round(clamp(f, -1, 1) * 32767)) or UNORM16
+            //   (round(clamp(f, 0, 1) * 65535)) from f32 src0 (lo) and src1 (hi), NaN -> 0.
+            0x368 | 0x369 => {
+                let is_signed = op == 0x368;
                 let f0 = self.read_src_f32(src0, literal, abs0, neg0);
                 let f1 = self.read_src_f32(src1, literal, abs1, neg1);
-                let lo = self.lit_f32(0.0);
-                let hi = self.lit_f32(1.0);
-                let scale = self.lit_f32(65535.0);
-                let c0 = self.emit_expr(Expression::Math {
-                    fun: MathFunction::Clamp,
-                    arg: f0,
-                    arg1: Some(lo),
-                    arg2: Some(hi),
-                    arg3: None,
-                });
-                let s0 = self.emit_bin(BinaryOperator::Multiply, c0, scale);
-                let r0 = self.emit_expr(Expression::Math {
-                    fun: MathFunction::Round,
-                    arg: s0,
-                    arg1: None,
-                    arg2: None,
-                    arg3: None,
-                });
-                let u0 = self.emit_expr(Expression::As {
-                    expr: r0,
-                    kind: ScalarKind::Uint,
-                    convert: Some(4),
-                });
-                let c1 = self.emit_expr(Expression::Math {
-                    fun: MathFunction::Clamp,
-                    arg: f1,
-                    arg1: Some(lo),
-                    arg2: Some(hi),
-                    arg3: None,
-                });
-                let s1 = self.emit_bin(BinaryOperator::Multiply, c1, scale);
-                let r1 = self.emit_expr(Expression::Math {
-                    fun: MathFunction::Round,
-                    arg: s1,
-                    arg1: None,
-                    arg2: None,
-                    arg3: None,
-                });
-                let u1 = self.emit_expr(Expression::As {
-                    expr: r1,
-                    kind: ScalarKind::Uint,
-                    convert: Some(4),
-                });
+                let u0 = self.emit_f32_to_norm16(f0, is_signed);
+                let u1 = self.emit_f32_to_norm16(f1, is_signed);
                 self.pack_u16_pair_and_store(vdst, u0, u1);
                 true
             }
@@ -3394,6 +3269,31 @@ impl IrEmitter {
                     arg3: None,
                 });
                 self.pack_u16_pair_and_store(vdst, lo, hi);
+                true
+            }
+            // v_cvt_pk_i16_i32: saturate i32 src0 and src1 to [-32768, 32767] and pack into (lo, hi) i16.
+            0x36B => {
+                let a = self.read_src_i32(src0, literal);
+                let b = self.read_src_i32(src1, literal);
+                let lo_i16 = self.lit_i32(-32768);
+                let hi_i16 = self.lit_i32(32767);
+                let lo_i = self.emit_expr(Expression::Math {
+                    fun: MathFunction::Clamp,
+                    arg: a,
+                    arg1: Some(lo_i16),
+                    arg2: Some(hi_i16),
+                    arg3: None,
+                });
+                let hi_i = self.emit_expr(Expression::Math {
+                    fun: MathFunction::Clamp,
+                    arg: b,
+                    arg1: Some(lo_i16),
+                    arg2: Some(hi_i16),
+                    arg3: None,
+                });
+                let lo_u = self.bitcast_i32_to_u32(lo_i);
+                let hi_u = self.bitcast_i32_to_u32(hi_i);
+                self.pack_u16_pair_and_store(vdst, lo_u, hi_u);
                 true
             }
             // v_add3_u32
@@ -3646,6 +3546,394 @@ impl IrEmitter {
             if sel_lo { hi_raw.unwrap() } else { lo_raw.unwrap() },
             if sel_hi { hi_raw.unwrap() } else { lo_raw.unwrap() },
         )
+    }
+
+    /// Store `val_u32[15:0]` into `v[vdst][31:16]` when `op_sel[3]` is set, else `v[vdst][15:0]`,
+    /// preserving the untouched half.
+    pub(super) fn store_vgpr_u16_sel(
+        &mut self,
+        vdst: u8,
+        op_sel: u8,
+        val_u32: Handle<Expression>,
+    ) {
+        if (op_sel & 8) != 0 {
+            self.store_vgpr_u16_hi(vdst, val_u32);
+        } else {
+            self.store_vgpr_u16_lo(vdst, val_u32);
+        }
+    }
+
+    /// Replace IEEE-754 `NaN` with `+0.0` via bit classification so downstream `clamp` and
+    /// float-to-integer conversions never see an unguarded `NaN` (matches RDNA2 `NaN -> 0`).
+    pub(super) fn emit_sanitize_nan_f32(&mut self, f: Handle<Expression>) -> Handle<Expression> {
+        if let Expression::Literal(Literal::F32(v)) = self.func.expressions[f] {
+            return if v.is_nan() { self.lit_f32(0.0) } else { f };
+        }
+        let bits = self.bitcast_f32_to_u32(f);
+        let mag_mask = self.lit_u32(0x7FFF_FFFF);
+        let mag = self.emit_bin(BinaryOperator::And, bits, mag_mask);
+        let inf = self.lit_u32(0x7F80_0000);
+        let is_nan = self.emit_bin(BinaryOperator::Greater, mag, inf);
+        let zero = self.lit_f32(0.0);
+        self.emit_select(is_nan, zero, f)
+    }
+
+    /// Convert an `f32` value to a 16-bit normalized integer (`SNORM16` in `[-32767, 32767]` when
+    /// `is_signed`, or `UNORM16` in `[0, 65535]` otherwise), mapping `NaN -> 0` bit-exactly.
+    pub(super) fn emit_f32_to_norm16(
+        &mut self,
+        f: Handle<Expression>,
+        is_signed: bool,
+    ) -> Handle<Expression> {
+        if let Expression::Literal(Literal::F32(v)) = self.func.expressions[f] {
+            if v.is_nan() {
+                return self.lit_u32(0);
+            }
+            let bits = if is_signed {
+                ((v.clamp(-1.0, 1.0) * 32767.0).round_ties_even() as i32 as u32) & 0xFFFF
+            } else {
+                ((v.clamp(0.0, 1.0) * 65535.0).round_ties_even() as u32) & 0xFFFF
+            };
+            return self.lit_u32(bits);
+        }
+        let safe = self.emit_sanitize_nan_f32(f);
+        let lo = self.lit_f32(if is_signed { -1.0 } else { 0.0 });
+        let hi = self.lit_f32(1.0);
+        let scale = self.lit_f32(if is_signed { 32767.0 } else { 65535.0 });
+        let clamped = self.emit_expr(Expression::Math {
+            fun: MathFunction::Clamp,
+            arg: safe,
+            arg1: Some(lo),
+            arg2: Some(hi),
+            arg3: None,
+        });
+        let scaled = self.emit_bin(BinaryOperator::Multiply, clamped, scale);
+        let rounded = self.emit_expr(Expression::Math {
+            fun: MathFunction::Round,
+            arg: scaled,
+            arg1: None,
+            arg2: None,
+            arg3: None,
+        });
+        if is_signed {
+            let i = self.emit_expr(Expression::As {
+                expr: rounded,
+                kind: ScalarKind::Sint,
+                convert: Some(4),
+            });
+            self.bitcast_i32_to_u32(i)
+        } else {
+            self.emit_expr(Expression::As {
+                expr: rounded,
+                kind: ScalarKind::Uint,
+                convert: Some(4),
+            })
+        }
+    }
+
+    /// Exact 64-bit integer comparison on `(lo, hi)` `u32` register pairs for all 8 VOPC condition
+    /// codes (`0=f, 1=lt, 2=eq, 3=le, 4=gt, 5=ne, 6=ge, 7=t`). High dwords compare as `i32` when
+    /// `is_signed`; low dwords always compare unsigned (`u32`).
+    pub(super) fn emit_int64_cmp(
+        &mut self,
+        cc: u8,
+        is_signed: bool,
+        l_lo: Handle<Expression>,
+        l_hi: Handle<Expression>,
+        r_lo: Handle<Expression>,
+        r_hi: Handle<Expression>,
+    ) -> Handle<Expression> {
+        match cc {
+            0 => self.lit_bool(false),
+            2 => {
+                let eq_lo = self.emit_bin(BinaryOperator::Equal, l_lo, r_lo);
+                let eq_hi = self.emit_bin(BinaryOperator::Equal, l_hi, r_hi);
+                self.emit_bin(BinaryOperator::LogicalAnd, eq_lo, eq_hi)
+            }
+            5 => {
+                let ne_lo = self.emit_bin(BinaryOperator::NotEqual, l_lo, r_lo);
+                let ne_hi = self.emit_bin(BinaryOperator::NotEqual, l_hi, r_hi);
+                self.emit_bin(BinaryOperator::LogicalOr, ne_lo, ne_hi)
+            }
+            1 | 3 | 4 | 6 => {
+                let (hi_op, lo_op) = match cc {
+                    1 => (BinaryOperator::Less, BinaryOperator::Less),
+                    3 => (BinaryOperator::Less, BinaryOperator::LessEqual),
+                    4 => (BinaryOperator::Greater, BinaryOperator::Greater),
+                    _ => (BinaryOperator::Greater, BinaryOperator::GreaterEqual),
+                };
+                let (hi_l, hi_r) = if is_signed {
+                    (
+                        self.bitcast_u32_to_i32(l_hi),
+                        self.bitcast_u32_to_i32(r_hi),
+                    )
+                } else {
+                    (l_hi, r_hi)
+                };
+                let hi_strict = self.emit_bin(hi_op, hi_l, hi_r);
+                let hi_eq = self.emit_bin(BinaryOperator::Equal, l_hi, r_hi);
+                let lo_cmp = self.emit_bin(lo_op, l_lo, r_lo);
+                let tie = self.emit_bin(BinaryOperator::LogicalAnd, hi_eq, lo_cmp);
+                self.emit_bin(BinaryOperator::LogicalOr, hi_strict, tie)
+            }
+            _ => self.lit_bool(true),
+        }
+    }
+
+    /// Lower GFX10.3 2-operand 16-bit integer VOP3 ops (`0x303..=0x305`, `0x309..=0x30E`,
+    /// `0x314..=0x316`) with exact `op_sel[0,1,3]`, destination half preservation, shift-by-`&15`
+    /// masking, and optional 16-bit integer saturation (`clamp`).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_vop3_int16_alu(
+        &mut self,
+        op: u16,
+        vdst: u8,
+        src0: u16,
+        src1: u16,
+        clamp: bool,
+        op_sel: u8,
+        literal: Option<u32>,
+    ) {
+        let hi0 = (op_sel & 1) != 0;
+        let hi1 = (op_sel & 2) != 0;
+        let res_u = match op {
+            // v_add_nc_u16 / v_sub_nc_u16 / v_mul_lo_u16 / v_max_u16 / v_min_u16
+            0x303 | 0x304 | 0x305 | 0x309 | 0x30B => {
+                let a = self.read_src_u16_half(src0, literal, hi0);
+                let b = self.read_src_u16_half(src1, literal, hi1);
+                match op {
+                    0x303 => {
+                        let sum = self.emit_bin(BinaryOperator::Add, a, b);
+                        if clamp {
+                            let max_u16 = self.lit_u32(0xFFFF);
+                            self.emit_expr(Expression::Math {
+                                fun: MathFunction::Min,
+                                arg: sum,
+                                arg1: Some(max_u16),
+                                arg2: None,
+                                arg3: None,
+                            })
+                        } else {
+                            sum
+                        }
+                    }
+                    0x304 => {
+                        let diff = self.emit_bin(BinaryOperator::Subtract, a, b);
+                        if clamp {
+                            let underflow = self.emit_bin(BinaryOperator::Less, a, b);
+                            let zero = self.lit_u32(0);
+                            self.emit_select(underflow, zero, diff)
+                        } else {
+                            diff
+                        }
+                    }
+                    0x305 => self.emit_bin(BinaryOperator::Multiply, a, b),
+                    0x309 => self.emit_expr(Expression::Math {
+                        fun: MathFunction::Max,
+                        arg: a,
+                        arg1: Some(b),
+                        arg2: None,
+                        arg3: None,
+                    }),
+                    _ => self.emit_expr(Expression::Math {
+                        fun: MathFunction::Min,
+                        arg: a,
+                        arg1: Some(b),
+                        arg2: None,
+                        arg3: None,
+                    }),
+                }
+            }
+            // v_max_i16 / v_min_i16 / v_add_nc_i16 / v_sub_nc_i16
+            0x30A | 0x30C | 0x30D | 0x30E => {
+                let a = self.read_src_i16_half(src0, literal, hi0);
+                let b = self.read_src_i16_half(src1, literal, hi1);
+                let mut res_i = match op {
+                    0x30A => self.emit_expr(Expression::Math {
+                        fun: MathFunction::Max,
+                        arg: a,
+                        arg1: Some(b),
+                        arg2: None,
+                        arg3: None,
+                    }),
+                    0x30C => self.emit_expr(Expression::Math {
+                        fun: MathFunction::Min,
+                        arg: a,
+                        arg1: Some(b),
+                        arg2: None,
+                        arg3: None,
+                    }),
+                    0x30D => self.emit_bin(BinaryOperator::Add, a, b),
+                    _ => self.emit_bin(BinaryOperator::Subtract, a, b),
+                };
+                if clamp && matches!(op, 0x30D | 0x30E) {
+                    let lo_i16 = self.lit_i32(-32768);
+                    let hi_i16 = self.lit_i32(32767);
+                    res_i = self.emit_expr(Expression::Math {
+                        fun: MathFunction::Clamp,
+                        arg: res_i,
+                        arg1: Some(lo_i16),
+                        arg2: Some(hi_i16),
+                        arg3: None,
+                    });
+                }
+                self.bitcast_i32_to_u32(res_i)
+            }
+            // v_lshlrev_b16 (0x314) / v_lshrrev_b16 (0x315): u16(src1) <</>> (src0[3:0])
+            0x314 | 0x315 => {
+                let sh_raw = self.read_src_u16_half(src0, literal, hi0);
+                let val = self.read_src_u16_half(src1, literal, hi1);
+                let mask15 = self.lit_u32(15);
+                let sh = self.emit_bin(BinaryOperator::And, sh_raw, mask15);
+                let bin = if op == 0x314 {
+                    BinaryOperator::ShiftLeft
+                } else {
+                    BinaryOperator::ShiftRight
+                };
+                self.emit_bin(bin, val, sh)
+            }
+            // v_ashrrev_i16 (0x316): i16(src1) >> (src0[3:0])
+            _ => {
+                let sh_raw = self.read_src_u16_half(src0, literal, hi0);
+                let val = self.read_src_i16_half(src1, literal, hi1);
+                let mask15 = self.lit_u32(15);
+                let sh = self.emit_bin(BinaryOperator::And, sh_raw, mask15);
+                let res_i = self.emit_bin(BinaryOperator::ShiftRight, val, sh);
+                self.bitcast_i32_to_u32(res_i)
+            }
+        };
+        self.store_vgpr_u16_sel(vdst, op_sel, res_u);
+    }
+
+    /// Lower GFX10.3 3-operand 16-bit `v_{min3,max3,med3}_{f16,i16,u16}` (`0x351..=0x359`).
+    /// Float median uses symmetric `min(max(a, b), max(min(a, b), c))` so single-NaN returns the
+    /// min of the two non-NaN operands (matching GFX10.3 IEEE minNum/maxNum).
+    #[allow(clippy::too_many_arguments)]
+    fn emit_vop3_minmaxmed3_16(
+        &mut self,
+        op: u16,
+        vdst: u8,
+        src0: u16,
+        src1: u16,
+        src2: u16,
+        clamp: bool,
+        omod: u8,
+        abs: u8,
+        neg: u8,
+        op_sel: u8,
+        literal: Option<u32>,
+    ) {
+        let hi0 = (op_sel & 1) != 0;
+        let hi1 = (op_sel & 2) != 0;
+        let hi2 = (op_sel & 4) != 0;
+        let kind = (op - 0x351) % 3; // 0 = f16, 1 = i16, 2 = u16
+        let mode = (op - 0x351) / 3; // 0 = min3, 1 = max3, 2 = med3
+        let (a, b, c) = match kind {
+            0 => (
+                self.read_src_mixed_f16_or_f32(
+                    src0,
+                    literal,
+                    true,
+                    hi0,
+                    (abs & 1) != 0,
+                    (neg & 1) != 0,
+                ),
+                self.read_src_mixed_f16_or_f32(
+                    src1,
+                    literal,
+                    true,
+                    hi1,
+                    (abs & 2) != 0,
+                    (neg & 2) != 0,
+                ),
+                self.read_src_mixed_f16_or_f32(
+                    src2,
+                    literal,
+                    true,
+                    hi2,
+                    (abs & 4) != 0,
+                    (neg & 4) != 0,
+                ),
+            ),
+            1 => (
+                self.read_src_i16_half(src0, literal, hi0),
+                self.read_src_i16_half(src1, literal, hi1),
+                self.read_src_i16_half(src2, literal, hi2),
+            ),
+            _ => (
+                self.read_src_u16_half(src0, literal, hi0),
+                self.read_src_u16_half(src1, literal, hi1),
+                self.read_src_u16_half(src2, literal, hi2),
+            ),
+        };
+        let res = match mode {
+            0 | 1 => {
+                let fun = if mode == 0 {
+                    MathFunction::Min
+                } else {
+                    MathFunction::Max
+                };
+                let ab = self.emit_expr(Expression::Math {
+                    fun,
+                    arg: a,
+                    arg1: Some(b),
+                    arg2: None,
+                    arg3: None,
+                });
+                self.emit_expr(Expression::Math {
+                    fun,
+                    arg: ab,
+                    arg1: Some(c),
+                    arg2: None,
+                    arg3: None,
+                })
+            }
+            _ => {
+                let min_ab = self.emit_expr(Expression::Math {
+                    fun: MathFunction::Min,
+                    arg: a,
+                    arg1: Some(b),
+                    arg2: None,
+                    arg3: None,
+                });
+                let max_ab = self.emit_expr(Expression::Math {
+                    fun: MathFunction::Max,
+                    arg: a,
+                    arg1: Some(b),
+                    arg2: None,
+                    arg3: None,
+                });
+                let max_min_c = self.emit_expr(Expression::Math {
+                    fun: MathFunction::Max,
+                    arg: min_ab,
+                    arg1: Some(c),
+                    arg2: None,
+                    arg3: None,
+                });
+                self.emit_expr(Expression::Math {
+                    fun: MathFunction::Min,
+                    arg: max_ab,
+                    arg1: Some(max_min_c),
+                    arg2: None,
+                    arg3: None,
+                })
+            }
+        };
+        match kind {
+            0 => {
+                let out = self.apply_float_out_mods(res, omod, clamp);
+                if (op_sel & 8) != 0 {
+                    self.store_vgpr_f16_hi(vdst, out);
+                } else {
+                    self.store_vgpr_f16_lo(vdst, out);
+                }
+            }
+            1 => {
+                let res_u = self.bitcast_i32_to_u32(res);
+                self.store_vgpr_u16_sel(vdst, op_sel, res_u);
+            }
+            _ => self.store_vgpr_u16_sel(vdst, op_sel, res),
+        }
     }
 
     /// Pack two 16-bit lane values `(lo, hi)` (as `u32`) into a 32-bit VGPR.
@@ -4335,5 +4623,831 @@ impl IrEmitter {
             _ => false,
         }
     }
+}
 
+#[cfg(test)]
+mod tests_wave3_valu_bitexact {
+    use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+    use crate::rdna2_to_wgsl::{
+        Rdna2StageOverride, Rdna2TranslateOptions, translate_rdna2_to_wgsl,
+    };
+    use crate::wave_emul::interp::{Memory, Val, run_compute};
+
+    fn words_to_bytes(words: &[u32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(words.len() * 4);
+        for &w in words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    fn enc_sopp(op: u8, simm16: i16) -> u32 {
+        (0b1011_1111_1u32 << 23) | (u32::from(op & 0x7F) << 16) | u32::from(simm16 as u16)
+    }
+
+    fn enc_sop1(op: u8, sdst: u8, ssrc0: u8) -> u32 {
+        (0b1011_1110_1u32 << 23)
+            | (u32::from(sdst & 0x7F) << 16)
+            | (u32::from(op) << 8)
+            | u32::from(ssrc0)
+    }
+
+    fn enc_vop1(op: u8, vdst: u8, src0: u16) -> u32 {
+        (0b0111_111u32 << 25)
+            | (u32::from(vdst) << 17)
+            | (u32::from(op) << 9)
+            | u32::from(src0 & 0x1FF)
+    }
+
+    fn enc_vopc(op: u8, src0: u16, vsrc1: u8) -> u32 {
+        (0b0111_110u32 << 25)
+            | (u32::from(op) << 17)
+            | (u32::from(vsrc1) << 9)
+            | u32::from(src0 & 0x1FF)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enc_vop3a(
+        op: u16,
+        vdst: u8,
+        src0: u16,
+        src1: u16,
+        src2: u16,
+        clamp: bool,
+        omod: u8,
+        abs: u8,
+        neg: u8,
+        op_sel: u8,
+    ) -> [u32; 2] {
+        let w0 = (0b1101_01u32 << 26)
+            | (u32::from(op & 0x3FF) << 16)
+            | (u32::from(clamp) << 15)
+            | (u32::from(op_sel & 0xF) << 11)
+            | (u32::from(abs & 0x7) << 8)
+            | u32::from(vdst);
+        let w1 = (u32::from(neg & 0x7) << 29)
+            | (u32::from(omod & 0x3) << 27)
+            | (u32::from(src2 & 0x1FF) << 18)
+            | (u32::from(src1 & 0x1FF) << 9)
+            | u32::from(src0 & 0x1FF);
+        [w0, w1]
+    }
+
+    fn enc_smem(op: u8, sdata: u8, sbase: u8, soffset: u8, offset: u32) -> [u32; 2] {
+        let w0 = (0b1111_01u32 << 26)
+            | (u32::from(op) << 18)
+            | (u32::from(sdata & 0x7F) << 6)
+            | u32::from(sbase & 0x3F);
+        let w1 = (u32::from(soffset & 0x7F) << 25) | (offset & 0x001F_FFFF);
+        [w0, w1]
+    }
+
+    fn enc_mubuf(op: u8, offset: u16, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+        let w0 = (0b1110_00u32 << 26)
+            | (u32::from(op & 0x7F) << 18)
+            | u32::from(offset & 0x0FFF);
+        let w1 = (u32::from(srsrc & 0x1F) << 16) | (u32::from(vdata) << 8) | u32::from(vaddr);
+        [w0, w1]
+    }
+
+    fn validate_wgsl_roundtrip(wgsl: &str) -> naga::Module {
+        let module = naga::front::wgsl::parse_str(wgsl)
+            .unwrap_or_else(|e| panic!("WGSL parse failed:\n{wgsl}\nerror: {e}"));
+        Validator::new(
+            ValidationFlags::all(),
+            Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("Naga validation failed:\n{wgsl}\nerror: {e:#?}"));
+        module
+    }
+
+    /// Test-only WGSL rewriter that replaces builtins unimplemented in `wave_emul::interp`
+    /// (`clamp`, `round`, `unpack2x16float`, `pack2x16float`) with bit-exact WGSL helpers
+    /// *after* the unmodified production WGSL has already passed strict Naga validation.
+    fn polyfill_wgsl_for_interp(wgsl: &str) -> String {
+        fn split_top_level_args(s: &str) -> Vec<String> {
+            let mut args = Vec::new();
+            let mut depth = 0usize;
+            let mut start = 0usize;
+            for (i, ch) in s.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => {
+                        args.push(s[start..i].trim().to_string());
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            args.push(s[start..].trim().to_string());
+            args
+        }
+
+        fn rewrite_call(src: &str, name: &str, f: &dyn Fn(&[String]) -> String) -> String {
+            let needle = format!("{name}(");
+            let mut out = src.to_string();
+            loop {
+                // Find the innermost occurrence so nested calls rewrite cleanly.
+                let mut found = None;
+                let mut search_from = 0usize;
+                while let Some(rel) = out[search_from..].find(&needle) {
+                    let pos = search_from + rel;
+                    let prev_ok = pos == 0
+                        || !out.as_bytes()[pos - 1].is_ascii_alphanumeric()
+                            && out.as_bytes()[pos - 1] != b'_';
+                    if prev_ok {
+                        found = Some(pos);
+                    }
+                    search_from = pos + needle.len();
+                }
+                let Some(pos) = found else { break };
+                let after = &out[pos + needle.len()..];
+                let mut depth = 1usize;
+                let mut end = 0usize;
+                for (i, ch) in after.char_indices() {
+                    match ch {
+                        '(' => depth += 1,
+                        ')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = i;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let args = split_top_level_args(&after[..end]);
+                let repl = f(&args);
+                out = format!("{}{repl}{}", &out[..pos], &after[end + 1..]);
+            }
+            out
+        }
+
+        let mut s = wgsl.to_string();
+        let needs_round = s.contains("round(");
+        let needs_unpack = s.contains("unpack2x16float(");
+        let needs_pack = s.contains("pack2x16float(");
+        s = rewrite_call(&s, "clamp", &|a| {
+            format!("min(max({}, {}), {})", a[0], a[1], a[2])
+        });
+        s = rewrite_call(&s, "abs", &|a| {
+            format!("bitcast<f32>((bitcast<u32>({}) & 2147483647u))", a[0])
+        });
+        if needs_round {
+            s = rewrite_call(&s, "round", &|a| format!("pg6_test_round({})", a[0]));
+        }
+        if needs_unpack {
+            s = rewrite_call(&s, "unpack2x16float", &|a| {
+                format!("pg6_test_unpack2x16f({})", a[0])
+            });
+        }
+        if needs_pack {
+            s = rewrite_call(&s, "pack2x16float", &|a| {
+                format!("pg6_test_pack2x16f({})", a[0])
+            });
+        }
+
+        let mut helpers = String::new();
+        if needs_round {
+            // Exact round-to-nearest-even for |x| <= 65535.0 (covers all SNORM16/UNORM16 inputs).
+            helpers.push_str(
+                "fn pg6_test_round(x: f32) -> f32 {\n\
+                 let is_neg = (x < 0.0);\n\
+                 let ax = select(x, -x, is_neg);\n\
+                 let ti = i32(ax);\n\
+                 let tf = f32(ti);\n\
+                 let frac = (ax - tf);\n\
+                 let is_odd = ((ti & 1i) != 0i);\n\
+                 let up = ((frac > 0.5) || ((frac == 0.5) && is_odd));\n\
+                 let r = select(tf, (tf + 1.0), up);\n\
+                 return select(r, -r, is_neg);\n\
+                 }\n",
+            );
+        }
+        if needs_unpack {
+            helpers.push_str(
+                "fn pg6_test_f16_to_f32(h: u32) -> f32 {\n\
+                 let sign = ((h & 32768u) << 16u);\n\
+                 let exp = ((h >> 10u) & 31u);\n\
+                 let mant = (h & 1023u);\n\
+                 if (exp == 0u) {\n\
+                   if (mant == 0u) { return bitcast<f32>(sign); }\n\
+                   var m = mant;\n\
+                   var e = 113u;\n\
+                   loop {\n\
+                     if ((m & 1024u) != 0u) { break; }\n\
+                     m = (m << 1u);\n\
+                     e = (e - 1u);\n\
+                   }\n\
+                   return bitcast<f32>((sign | (e << 23u)) | ((m & 1023u) << 13u));\n\
+                 }\n\
+                 if (exp == 31u) {\n\
+                   return bitcast<f32>((sign | 2139095040u) | (mant << 13u));\n\
+                 }\n\
+                 return bitcast<f32>((sign | ((exp + 112u) << 23u)) | (mant << 13u));\n\
+                 }\n\
+                 fn pg6_test_unpack2x16f(u: u32) -> vec2<f32> {\n\
+                 return vec2<f32>(pg6_test_f16_to_f32(u & 65535u), pg6_test_f16_to_f32(u >> 16u));\n\
+                 }\n",
+            );
+        }
+        if needs_pack {
+            helpers.push_str(
+                "fn pg6_test_f32_to_f16(v: f32) -> u32 {\n\
+                 let b = bitcast<u32>(v);\n\
+                 let sign = ((b >> 16u) & 32768u);\n\
+                 let exp = i32((b >> 23u) & 255u);\n\
+                 let mant = (b & 8388607u);\n\
+                 if (exp == 255i) {\n\
+                   return (sign | 31744u) | select(0u, 512u, (mant != 0u));\n\
+                 }\n\
+                 let he = (exp - 112i);\n\
+                 if (he >= 31i) { return (sign | 31744u); }\n\
+                 if (he <= 0i) { return sign; }\n\
+                 return (sign | (u32(he) << 10u)) | (mant >> 13u);\n\
+                 }\n\
+                 fn pg6_test_pack2x16f(v: vec2<f32>) -> u32 {\n\
+                 return (pg6_test_f32_to_f16(v.x) & 65535u) | (pg6_test_f32_to_f16(v.y) << 16u);\n\
+                 }\n",
+            );
+        }
+        if !helpers.is_empty() {
+            if let Some(idx) = s.find("@compute") {
+                s.insert_str(idx, &helpers);
+            }
+        }
+        s
+    }
+
+    fn compile_vec_probe(body: &[u32]) -> (naga::Module, String, String) {
+        let mut words = Vec::new();
+        words.push(enc_sop1(0x03, 10, 4));
+        words.push(enc_sop1(0x03, 11, 128));
+        words.extend_from_slice(&enc_smem(0x02, 16, 5, 0x7D, 0));
+        words.push(enc_vop1(0x01, 1, 128));
+        for i in 0..5u8 {
+            words.extend_from_slice(&enc_mubuf(0x0C, u16::from(i) * 4, 2 + i, 1, 4));
+        }
+        for i in 0..4u8 {
+            words.push(enc_vop1(0x02, 20 + i, 256 + u16::from(2 + i)));
+        }
+        words.push(enc_vop1(0x01, 7, 128));
+        words.extend_from_slice(body);
+        words.extend_from_slice(&enc_mubuf(0x1C, 20, 6, 1, 4));
+        words.extend_from_slice(&enc_mubuf(0x1C, 24, 7, 1, 4));
+        words.push(enc_sopp(0x01, 0));
+
+        let opts = Rdna2TranslateOptions {
+            stage: Rdna2StageOverride::Compute,
+            workgroup_size: [1, 1, 1],
+            ..Default::default()
+        };
+        let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &opts)
+            .unwrap_or_else(|e| panic!("translation failed: {e}"));
+        assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+        let _orig = validate_wgsl_roundtrip(&out.wgsl);
+        let poly_wgsl = polyfill_wgsl_for_interp(&out.wgsl);
+        let module = validate_wgsl_roundtrip(&poly_wgsl);
+        let buf_name = module
+            .global_variables
+            .iter()
+            .find_map(|(_, g)| {
+                (g.space
+                    == naga::AddressSpace::Storage {
+                        access: naga::StorageAccess::LOAD | naga::StorageAccess::STORE,
+                    })
+                .then(|| g.name.clone())
+                .flatten()
+            })
+            .expect("read_write storage buffer");
+        (module, buf_name, out.wgsl)
+    }
+
+    fn run_vec_probe(
+        module: &naga::Module,
+        buf_name: &str,
+        in0: u32,
+        in1: u32,
+        in2: u32,
+        in3: u32,
+        dst_init: u32,
+    ) -> (u32, u32) {
+        let mem = Memory::new(module);
+        let data = vec![
+            Val::U(in0),
+            Val::U(in1),
+            Val::U(in2),
+            Val::U(in3),
+            Val::U(dst_init),
+            Val::U(0),
+            Val::U(0),
+            Val::U(0),
+        ];
+        mem.set(module, buf_name, Val::C(data));
+        run_compute(module, &mem, "cs_main", [1, 1, 1]);
+        let out = mem.get(module, buf_name);
+        let c = out.comps();
+        (c[5].u(), c[6].u())
+    }
+
+    fn f32_to_f16_bits(v: f32) -> u16 {
+        let b = v.to_bits();
+        let sign = ((b >> 16) & 0x8000) as u16;
+        let exp = ((b >> 23) & 0xFF) as i32;
+        let mant = b & 0x007F_FFFF;
+        if exp == 0xFF {
+            return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+        }
+        let half_exp = exp - 127 + 15;
+        if half_exp >= 31 {
+            return sign | 0x7C00;
+        }
+        if half_exp <= 0 {
+            return sign;
+        }
+        sign | ((half_exp as u16) << 10) | ((mant >> 13) as u16)
+    }
+
+    fn f16_bits_to_f32(h: u16) -> f32 {
+        let sign = u32::from(h & 0x8000) << 16;
+        let exp = u32::from((h >> 10) & 0x1F);
+        let mant = u32::from(h & 0x03FF);
+        let bits = if exp == 0 {
+            if mant == 0 {
+                sign
+            } else {
+                let mut m = mant;
+                let mut e = 127 - 14;
+                while (m & 0x0400) == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                sign | (e << 23) | ((m & 0x03FF) << 13)
+            }
+        } else if exp == 31 {
+            sign | 0x7F80_0000 | (mant << 13)
+        } else {
+            sign | ((exp + 127 - 15) << 23) | (mant << 13)
+        };
+        f32::from_bits(bits)
+    }
+
+    fn ref_int64_cmp(cc: u8, is_signed: bool, a: u64, b: u64) -> bool {
+        if is_signed {
+            let (sa, sb) = (a as i64, b as i64);
+            match cc {
+                0 => false,
+                1 => sa < sb,
+                2 => sa == sb,
+                3 => sa <= sb,
+                4 => sa > sb,
+                5 => sa != sb,
+                6 => sa >= sb,
+                _ => true,
+            }
+        } else {
+            match cc {
+                0 => false,
+                1 => a < b,
+                2 => a == b,
+                3 => a <= b,
+                4 => a > b,
+                5 => a != b,
+                6 => a >= b,
+                _ => true,
+            }
+        }
+    }
+
+    fn ref_snorm16(f: f32) -> u16 {
+        if f.is_nan() {
+            0
+        } else {
+            (f.clamp(-1.0, 1.0) * 32767.0).round_ties_even() as i32 as i16 as u16
+        }
+    }
+
+    fn ref_unorm16(f: f32) -> u16 {
+        if f.is_nan() {
+            0
+        } else {
+            (f.clamp(0.0, 1.0) * 65535.0).round_ties_even() as u32 as u16
+        }
+    }
+
+    #[test]
+    fn vopc_64bit_i64_and_u64_all_condition_codes_bit_exact() {
+        let pairs: &[(u64, u64)] = &[
+            (0, 0),
+            (0, 1),
+            (1, 0),
+            (u64::MAX, 0),
+            (0, u64::MAX),
+            (i64::MIN as u64, i64::MAX as u64),
+            (i64::MAX as u64, i64::MIN as u64),
+            (i64::MIN as u64, i64::MIN as u64),
+            (0x0000_0000_7FFF_FFFF, 0x0000_0000_8000_0000),
+            (0x0000_0000_8000_0000, 0x0000_0000_7FFF_FFFF),
+            (0xFFFF_FFFF_7FFF_FFFF, 0xFFFF_FFFF_8000_0000),
+            (0xFFFF_FFFF_8000_0000, 0xFFFF_FFFF_7FFF_FFFF),
+            (0x1234_5678_9ABC_DEF0, 0x1234_5678_9ABC_DEF0),
+            (0x1234_5678_9ABC_DEF0, 0x1234_5678_9ABC_DEF1),
+        ];
+
+        for (base_op, is_signed) in [(0xA0u8, true), (0xE0u8, false)] {
+            for cc in 0..8u8 {
+                let op = base_op + cc;
+                let mut body = Vec::new();
+                body.push(enc_vopc(op, 20, 4));
+                body.extend_from_slice(&enc_vop3a(
+                    0x101, 6, 128, 129, 106, false, 0, 0, 0, 0,
+                ));
+                body.extend_from_slice(&enc_vop3a(
+                    u16::from(op),
+                    26,
+                    256 + 2,
+                    256 + 4,
+                    0,
+                    false,
+                    0,
+                    0,
+                    0,
+                    0,
+                ));
+                body.extend_from_slice(&enc_vop3a(
+                    0x101, 7, 128, 129, 26, false, 0, 0, 0, 0,
+                ));
+
+                let (module, buf, _wgsl) = compile_vec_probe(&body);
+                for &(a, b) in pairs {
+                    let (got_vopc, got_vop3) = run_vec_probe(
+                        &module,
+                        &buf,
+                        a as u32,
+                        (a >> 32) as u32,
+                        b as u32,
+                        (b >> 32) as u32,
+                        0,
+                    );
+                    let expected = u32::from(ref_int64_cmp(cc, is_signed, a, b));
+                    assert_eq!(got_vopc, expected, "VOPC 0x{op:02X} a=0x{a:016X} b=0x{b:016X}");
+                    assert_eq!(got_vop3, expected, "VOP3 0x{op:02X} a=0x{a:016X} b=0x{b:016X}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vopc_64bit_cmpx_updates_exec_mask_i64_and_u64() {
+        for (op, is_signed, cc) in [(0xB5u8, true, 5u8), (0xF1u8, false, 1u8)] {
+            let body = [
+                enc_sop1(0x04, 26, 126),
+                enc_vopc(op, 20, 4),
+                enc_vop1(0x01, 6, 126),
+                enc_sop1(0x04, 126, 26),
+            ];
+            let (module, buf, _wgsl) = compile_vec_probe(&body);
+            for &(a, b) in &[
+                (0u64, 0u64),
+                (0x0000_0001_0000_0000, 0x0000_0001_0000_0000),
+                (0x0000_0001_0000_0000, 0x0000_0002_0000_0000),
+                (0xFFFF_FFFF_FFFF_FFFF, 0x0000_0000_0000_0000),
+                (0x0000_0000_FFFF_FFFF, 0x0000_0001_0000_0000),
+            ] {
+                let (got_exec, _) = run_vec_probe(
+                    &module,
+                    &buf,
+                    a as u32,
+                    (a >> 32) as u32,
+                    b as u32,
+                    (b >> 32) as u32,
+                    0,
+                );
+                let expected = u32::from(ref_int64_cmp(cc, is_signed, a, b));
+                assert_eq!(got_exec, expected, "v_cmpx 0x{op:02X} a=0x{a:016X} b=0x{b:016X}");
+            }
+        }
+    }
+
+    #[test]
+    fn vop3_cvt_pknorm_i16_u16_and_pk_i16_i32_bit_exact() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&enc_vop3a(0x368, 6, 256 + 2, 256 + 3, 0, false, 0, 0, 0, 0));
+        body.extend_from_slice(&enc_vop3a(0x369, 7, 256 + 2, 256 + 3, 0, false, 0, 0, 0, 0));
+        let (module, buf, _wgsl) = compile_vec_probe(&body);
+
+        let vals: &[f32] = &[
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            2.5,
+            -2.5,
+            1.0 / 32767.0,
+            -1.0 / 32767.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(0x7FC0_0000),
+            f32::from_bits(0xFFC0_0001),
+        ];
+        for &a in vals {
+            for &b in &[0.0f32, -1.0, 1.0, 0.5, f32::from_bits(0x7FC0_0000)] {
+                let (got_i16, got_u16) =
+                    run_vec_probe(&module, &buf, a.to_bits(), b.to_bits(), 0, 0, 0);
+                let exp_i16 = u32::from(ref_snorm16(a)) | (u32::from(ref_snorm16(b)) << 16);
+                let exp_u16 = u32::from(ref_unorm16(a)) | (u32::from(ref_unorm16(b)) << 16);
+                assert_eq!(got_i16, exp_i16, "0x368({a:?}, {b:?})");
+                assert_eq!(got_u16, exp_u16, "0x369({a:?}, {b:?})");
+            }
+        }
+
+        // Source modifiers (abs0 + neg1) and inline constant 0.0 (src1 = 128)
+        let mut mod_body = Vec::new();
+        mod_body.extend_from_slice(&enc_vop3a(0x368, 6, 256 + 2, 256 + 3, 0, false, 0, 1, 2, 0));
+        mod_body.extend_from_slice(&enc_vop3a(0x368, 7, 256 + 2, 128, 0, false, 0, 0, 0, 0));
+        let (m2, b2, _) = compile_vec_probe(&mod_body);
+        let (got_mod, got_zero_hi) = run_vec_probe(
+            &m2,
+            &b2,
+            (-0.5f32).to_bits(),
+            (1.0f32).to_bits(),
+            0,
+            0,
+            0,
+        );
+        assert_eq!(
+            got_mod,
+            u32::from(ref_snorm16(0.5)) | (u32::from(ref_snorm16(-1.0)) << 16)
+        );
+        assert_eq!(got_zero_hi, u32::from(ref_snorm16(-0.5)));
+
+        // v_cvt_pk_i16_i32 (0x36B)
+        let pk_body = enc_vop3a(0x36B, 6, 256 + 2, 256 + 3, 0, false, 0, 0, 0, 0);
+        let (m3, b3, _) = compile_vec_probe(&pk_body);
+        for &(a, b) in &[
+            (0i32, 0i32),
+            (-1, 1),
+            (i32::MIN, i32::MAX),
+            (-32769, 32768),
+            (-32768, 32767),
+        ] {
+            let (got, _) = run_vec_probe(&m3, &b3, a as u32, b as u32, 0, 0, 0);
+            let lo = a.clamp(-32768, 32767) as i16 as u16;
+            let hi = b.clamp(-32768, 32767) as i16 as u16;
+            assert_eq!(got, u32::from(lo) | (u32::from(hi) << 16));
+        }
+    }
+
+    #[test]
+    fn vop1_f16_and_vop3_u8_conversions_nan_safe() {
+        let f16_nan = 0x7E00u32;
+        let f16_half = u32::from(f32_to_f16_bits(0.5));
+        let f16_neg1 = u32::from(f32_to_f16_bits(-1.0));
+        let f16_neg_zero = 0x8000u32;
+
+        for (vop1_op, input_h, exp_lo) in [
+            (0x52u8, f16_nan, 0u16),
+            (0x52u8, f16_neg1, 0u16),
+            (0x52u8, f16_neg_zero, 0u16),
+            (0x53u8, f16_nan, 0u16),
+            (0x53u8, f16_neg1, (-1i16) as u16),
+            (0x63u8, f16_nan, 0u16),
+            (0x63u8, f16_neg1, (-32767i16) as u16),
+            (0x64u8, f16_nan, 0u16),
+            (0x64u8, f16_half, ref_unorm16(0.5)),
+        ] {
+            let body = [enc_vop1(vop1_op, 6, 256 + 2)];
+            let (module, buf, _) = compile_vec_probe(&body);
+            let (got, _) = run_vec_probe(&module, &buf, input_h, 0, 0, 0, 0xCAFE_1234);
+            assert_eq!(got, 0xCAFE_0000 | u32::from(exp_lo));
+        }
+
+        let body = enc_vop3a(0x15E, 6, 256 + 2, 256 + 3, 256 + 4, false, 0, 0, 0, 0);
+        let (module, buf, _) = compile_vec_probe(&body);
+        let (got_nan, _) = run_vec_probe(&module, &buf, 0x7FC0_0000, 1, 0xAABB_CCDD, 0, 0);
+        assert_eq!(got_nan, 0xAABB_00DD);
+        let (got_ok, _) = run_vec_probe(&module, &buf, 200.0f32.to_bits(), 2, 0xAABB_CCDD, 0, 0);
+        assert_eq!(got_ok, 0xAAC8_CCDD);
+    }
+
+    #[test]
+    fn vop3_int16_alu_family_op_sel_clamp_and_shift_masking_bit_exact() {
+        let dst_seed = 0xDEAD_BEEFu32;
+        let ops: &[(u16, bool)] = &[
+            (0x303, false),
+            (0x303, true),
+            (0x304, false),
+            (0x304, true),
+            (0x305, false),
+            (0x309, false),
+            (0x30A, false),
+            (0x30B, false),
+            (0x30C, false),
+            (0x30D, false),
+            (0x30D, true),
+            (0x30E, false),
+            (0x30E, true),
+            (0x314, false),
+            (0x315, false),
+            (0x316, false),
+        ];
+        let sample_pairs: &[(u16, u16)] = &[
+            (0x0000, 0x0000),
+            (0xFFFF, 0x0001),
+            (0x0003, 0x0007),
+            (0x8000, 0x7FFF),
+            (0x7FFF, 0x8000),
+            (0x8000, 0x8000),
+            (0x0013, 0x8001),
+            (0x0024, 0xF0F0),
+            (0x000F, 0x8000),
+            (0x1234, 0x5678),
+        ];
+        let ref_eval = |op: u16, clamp: bool, a: u16, b: u16| -> u16 {
+            let (ai, bi) = (a as i16, b as i16);
+            match op {
+                0x303 => if clamp { a.saturating_add(b) } else { a.wrapping_add(b) },
+                0x304 => if clamp { a.saturating_sub(b) } else { a.wrapping_sub(b) },
+                0x305 => a.wrapping_mul(b),
+                0x309 => a.max(b),
+                0x30A => ai.max(bi) as u16,
+                0x30B => a.min(b),
+                0x30C => ai.min(bi) as u16,
+                0x30D => if clamp { ai.saturating_add(bi) as u16 } else { ai.wrapping_add(bi) as u16 },
+                0x30E => if clamp { ai.saturating_sub(bi) as u16 } else { ai.wrapping_sub(bi) as u16 },
+                0x314 => b.wrapping_shl(u32::from(a & 15)),
+                0x315 => b.wrapping_shr(u32::from(a & 15)),
+                0x316 => bi.wrapping_shr(u32::from(a & 15)) as u16,
+                _ => unreachable!(),
+            }
+        };
+
+        for &(op, clamp) in ops {
+            let mut body = Vec::new();
+            body.push(enc_vop1(0x01, 7, 256 + 6));
+            body.extend_from_slice(&enc_vop3a(
+                op,
+                6,
+                256 + 2,
+                256 + 3,
+                0,
+                clamp,
+                0,
+                0,
+                0,
+                0x0,
+            ));
+            body.extend_from_slice(&enc_vop3a(
+                op,
+                7,
+                256 + 2,
+                256 + 3,
+                0,
+                clamp,
+                0,
+                0,
+                0,
+                0xB,
+            ));
+            let (module, buf, _) = compile_vec_probe(&body);
+            for &(a, b) in sample_pairs {
+                let a_hi = a.wrapping_add(5);
+                let b_hi = b.wrapping_add(9);
+                let v2 = u32::from(a) | (u32::from(a_hi) << 16);
+                let v3 = u32::from(b) | (u32::from(b_hi) << 16);
+                let (got_lo, got_hi) = run_vec_probe(&module, &buf, v2, v3, 0, 0, dst_seed);
+                let exp_lo = (dst_seed & 0xFFFF_0000) | u32::from(ref_eval(op, clamp, a, b));
+                let exp_hi =
+                    (dst_seed & 0x0000_FFFF) | (u32::from(ref_eval(op, clamp, a_hi, b_hi)) << 16);
+                assert_eq!(got_lo, exp_lo, "VOP3 0x{op:03X} clamp={clamp} lo");
+                assert_eq!(got_hi, exp_hi, "VOP3 0x{op:03X} clamp={clamp} hi");
+            }
+        }
+    }
+
+    #[test]
+    fn vop3_minmaxmed3_16_f16_i16_u16_bit_exact() {
+        let dst_seed = 0x1357_2468u32;
+        let int_triples: &[(u16, u16, u16)] = &[
+            (0x8000, 0x7FFF, 0x0000),
+            (0xFFFF, 0x0000, 0x8000),
+            (0x0005, 0x0001, 0x0003),
+            (0xFFFE, 0xFFFD, 0xFFFF),
+            (0x1234, 0x1234, 0x0001),
+        ];
+        for op in [0x352u16, 0x353, 0x355, 0x356, 0x358, 0x359] {
+            let mut body = Vec::new();
+            body.push(enc_vop1(0x01, 7, 256 + 6));
+            body.extend_from_slice(&enc_vop3a(
+                op,
+                6,
+                256 + 2,
+                256 + 3,
+                256 + 4,
+                false,
+                0,
+                0,
+                0,
+                0x0,
+            ));
+            body.extend_from_slice(&enc_vop3a(
+                op,
+                7,
+                256 + 2,
+                256 + 3,
+                256 + 4,
+                false,
+                0,
+                0,
+                0,
+                0xF,
+            ));
+            let (module, buf, _) = compile_vec_probe(&body);
+            let is_signed = matches!(op, 0x352 | 0x355 | 0x358);
+            let sorted_idx = match (op - 0x351) / 3 {
+                0 => 0usize, // min3
+                1 => 2usize, // max3
+                _ => 1usize, // med3
+            };
+            let ref_int = |a: u16, b: u16, c: u16| -> u16 {
+                if is_signed {
+                    let mut v = [a as i16, b as i16, c as i16];
+                    v.sort();
+                    v[sorted_idx] as u16
+                } else {
+                    let mut v = [a, b, c];
+                    v.sort();
+                    v[sorted_idx]
+                }
+            };
+            for &(a, b, c) in int_triples {
+                let v2 = u32::from(a) | (u32::from(c) << 16);
+                let v3 = u32::from(b) | (u32::from(a) << 16);
+                let v4 = u32::from(c) | (u32::from(b) << 16);
+                let (got_lo, got_hi) = run_vec_probe(&module, &buf, v2, v3, v4, 0, dst_seed);
+                assert_eq!(
+                    got_lo,
+                    (dst_seed & 0xFFFF_0000) | u32::from(ref_int(a, b, c)),
+                    "0x{op:03X} lo"
+                );
+                assert_eq!(
+                    got_hi,
+                    (dst_seed & 0x0000_FFFF) | (u32::from(ref_int(c, a, b)) << 16),
+                    "0x{op:03X} hi"
+                );
+            }
+        }
+
+        for op in [0x351u16, 0x354, 0x357] {
+            let mut body = Vec::new();
+            body.push(enc_vop1(0x01, 7, 256 + 6));
+            body.extend_from_slice(&enc_vop3a(
+                op,
+                6,
+                256 + 2,
+                256 + 3,
+                256 + 4,
+                false,
+                0,
+                0,
+                0,
+                0x0,
+            ));
+            body.extend_from_slice(&enc_vop3a(
+                op,
+                7,
+                256 + 2,
+                256 + 3,
+                256 + 4,
+                true,
+                0,
+                0,
+                1,
+                0xF,
+            ));
+            let (module, buf, _) = compile_vec_probe(&body);
+            let a = f32_to_f16_bits(-2.0);
+            let b = f32_to_f16_bits(0.5);
+            let c = f32_to_f16_bits(3.0);
+            let v2 = u32::from(a) | (u32::from(a) << 16);
+            let v3 = u32::from(b) | (u32::from(b) << 16);
+            let v4 = u32::from(c) | (u32::from(c) << 16);
+            let (got_lo, got_hi) = run_vec_probe(&module, &buf, v2, v3, v4, 0, dst_seed);
+            let (exp_lo_f, exp_hi_f) = match op {
+                0x351 => (-2.0f32, 0.5f32),
+                0x354 => (3.0f32, 1.0f32),
+                _ => (0.5f32, 1.0f32),
+            };
+            assert_eq!(got_lo & 0xFFFF_0000, dst_seed & 0xFFFF_0000);
+            assert_eq!(f16_bits_to_f32((got_lo & 0xFFFF) as u16), exp_lo_f);
+            assert_eq!(got_hi & 0x0000_FFFF, dst_seed & 0x0000_FFFF);
+            assert_eq!(f16_bits_to_f32((got_hi >> 16) as u16), exp_hi_f);
+        }
+    }
 }

@@ -247,9 +247,12 @@ impl IrEmitter {
                 }
                 true
             }
-            // s_mov_b64 / s_wqm_b64: 64-bit scalar register-pair move (evaluate both halves before storing)
+            // s_mov_b64 / s_wqm_b64: 64-bit scalar register-pair move (evaluate both halves before storing).
+            // s_wqm_b64 (0x0A) also updates SCC = (D.u64 != 0).
             0x04 | 0x0A => {
                 let (lo, hi) = self.read_ssrc_pair(ssrc0, literal);
+                let single_lane_mask = (self.exec_local.is_some() && (sdst == 126 || ssrc0 == 126))
+                    || (sdst == 106 && !self.subgroups_active());
                 match sdst {
                     0..=104 => {
                         self.store_sgpr_u32(sdst, lo);
@@ -274,6 +277,15 @@ impl IrEmitter {
                     }
                     126 => self.store_exec_lane_bit(lo),
                     _ => {}
+                }
+                if op == 0x0A {
+                    if single_lane_mask {
+                        let one = self.lit_u32(1);
+                        let lo_bit = self.emit_bin(BinaryOperator::And, lo, one);
+                        self.update_scc_nonzero(lo_bit);
+                    } else {
+                        self.update_scc_nonzero_pair(lo, hi);
+                    }
                 }
                 true
             }
@@ -1535,11 +1547,12 @@ impl IrEmitter {
                 self.update_scc_nonzero(res);
                 true
             }
-            // s_lshl{1,2,3,4}_add_u32
+            // s_lshl{1,2,3,4}_add_u32: D = (S0 << k) + S1; SCC = (((u64(S0) << k) + u64(S1)) >= 2^32)
             0x2E..=0x31 => {
                 let l = self.read_src_u32(s0_u(), literal);
                 let r = self.read_src_u32(s1_u(), literal);
-                let sh = self.lit_u32(u32::from(op - 0x2D));
+                let k = u32::from(op - 0x2D);
+                let sh = self.lit_u32(k);
                 let shifted = self.emit_expr(Expression::Binary {
                     op: BinaryOperator::ShiftLeft,
                     left: l,
@@ -1550,7 +1563,18 @@ impl IrEmitter {
                     left: shifted,
                     right: r,
                 });
+                let scc = self.scc_local.is_some().then(|| {
+                    let hi_sh = self.lit_u32(32 - k);
+                    let shifted_out = self.emit_bin(BinaryOperator::ShiftRight, l, hi_sh);
+                    let zero = self.lit_u32(0);
+                    let shift_ovf = self.emit_bin(BinaryOperator::NotEqual, shifted_out, zero);
+                    let add_ovf = self.emit_bin(BinaryOperator::Less, res, shifted);
+                    self.emit_bin(BinaryOperator::LogicalOr, shift_ovf, add_ovf)
+                });
                 self.store_sgpr_u32(sdst, res);
+                if let Some(scc) = scc {
+                    self.store_scc(scc);
+                }
                 true
             }
             // s_pack_ll_b32_b16 / s_pack_lh_b32_b16 / s_pack_hh_b32_b16
@@ -2184,6 +2208,63 @@ mod tests_alu_scalar_fixes {
                 (exp_res, exp_scc),
                 "literal s_abs_i32({lit:#010x})"
             );
+        }
+    }
+
+    #[test]
+    fn s_lshl1_to_4_add_u32_updates_scc_for_shift_and_add_overflow() {
+        for (op, k) in [(0x2Eu8, 1u32), (0x2Fu8, 2), (0x30u8, 3), (0x31u8, 4)] {
+            // Test aliased sdst == ssrc0 (s20) and capture SCC via s_cselect_b32 s24, 1, 0.
+            let (module, buf, _wgsl) = compile_scalar_probe(&[
+                enc_sop2(op, 20, 20, 21),     // s20 = (s20 << k) + s21; scc = 64-bit overflow
+                enc_sop2(0x0A, 24, 129, 128), // s24 = scc ? 1 : 0
+                enc_sop1(0x03, 22, 20),       // s22 = s20
+            ]);
+            let top_bit = 1u32 << (32 - k);
+            let cases: &[(u32, u32)] = &[
+                (0, 0),
+                (1, 2),
+                // Shift overflows while low-32 add does not wrap: SCC must still be 1.
+                (top_bit, 0),
+                (top_bit, 7),
+                // Shift does not overflow while add wraps: SCC must be 1.
+                (top_bit - 1, 0xFFFF_FFFF),
+                (1, 0xFFFF_FFFF),
+                // Exact boundary without overflow vs +1 overflow.
+                (top_bit - 1, (1u32 << k) - 1),
+                (top_bit - 1, 1u32 << k),
+                (0xFFFF_FFFF, 0xFFFF_FFFF),
+            ];
+            for &(a, b) in cases {
+                let (got_res, _, got_scc) = run_probe(&module, &buf, a, b);
+                let wide = (u64::from(a) << k) + u64::from(b);
+                let exp_res = wide as u32;
+                let exp_scc = u32::from(wide >= 0x1_0000_0000);
+                assert_eq!(
+                    (got_res, got_scc),
+                    (exp_res, exp_scc),
+                    "SOP2 0x{op:02X} (k={k}) a=0x{a:08X} b=0x{b:08X}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn s_wqm_b64_updates_scc_nonzero() {
+        let (module, buf, _wgsl) = compile_scalar_probe(&[
+            enc_sop1(0x0A, 22, 20),       // s_wqm_b64 s[22:23], s[20:21]
+            enc_sop2(0x0A, 24, 129, 128), // s24 = scc ? 1 : 0
+        ]);
+        for &(lo, hi, exp_scc) in &[
+            (0u32, 0u32, 0u32),
+            (1, 0, 1),
+            (0, 1, 1), // only high dword non-zero -> SCC must be 1
+            (0x8000_0000, 0, 1),
+            (0, 0x8000_0000, 1),
+            (0xDEAD_BEEF, 0xCAFE_BABE, 1),
+        ] {
+            let (got_lo, got_hi, got_scc) = run_probe(&module, &buf, lo, hi);
+            assert_eq!((got_lo, got_hi, got_scc), (lo, hi, exp_scc));
         }
     }
 }
