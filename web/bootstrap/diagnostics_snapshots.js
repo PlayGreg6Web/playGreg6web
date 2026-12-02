@@ -117,6 +117,10 @@ export function createDiagnosticsSnapshotsController({
     if (!raw) {
       return null;
     }
+    const jsHeapUsedBytes =
+      raw.usedJSHeapSize !== null ? Math.floor(raw.usedJSHeapSize) : null;
+    const jsHeapTotalBytes =
+      raw.totalJSHeapSize !== null ? Math.floor(raw.totalJSHeapSize) : null;
     const jsHeapUsedMb =
       raw.usedJSHeapSize !== null
         ? Math.round((raw.usedJSHeapSize / BYTES_PER_MIB) * 100) / 100
@@ -128,7 +132,147 @@ export function createDiagnosticsSnapshotsController({
     if (jsHeapUsedMb === null && jsHeapTotalMb === null) {
       return null;
     }
-    return { jsHeapUsedMb, jsHeapTotalMb };
+    return { jsHeapUsedMb, jsHeapTotalMb, jsHeapUsedBytes, jsHeapTotalBytes };
+  }
+
+  function resolveCurrentJsHeapUsedBytes() {
+    const raw = readRawPerformanceMemory();
+    if (raw && raw.usedJSHeapSize !== null && raw.usedJSHeapSize > 0) {
+      return Math.floor(raw.usedJSHeapSize);
+    }
+    const perfTel = state.perfTelemetry;
+    if (perfTel && typeof perfTel === 'object') {
+      if (
+        typeof perfTel.jsHeapUsedBytes === 'number' &&
+        Number.isFinite(perfTel.jsHeapUsedBytes) &&
+        perfTel.jsHeapUsedBytes > 0
+      ) {
+        return Math.floor(perfTel.jsHeapUsedBytes);
+      }
+      if (
+        typeof perfTel.jsHeapUsedMb === 'number' &&
+        Number.isFinite(perfTel.jsHeapUsedMb) &&
+        perfTel.jsHeapUsedMb > 0
+      ) {
+        return Math.round(perfTel.jsHeapUsedMb * BYTES_PER_MIB);
+      }
+    }
+    return 0;
+  }
+
+  function sampleNeedsHeapBytes(sample) {
+    return Boolean(
+      sample &&
+        typeof sample === 'object' &&
+        !(
+          typeof sample.jsHeapUsedBytes === 'number' &&
+          Number.isFinite(sample.jsHeapUsedBytes) &&
+          sample.jsHeapUsedBytes > 0
+        )
+    );
+  }
+
+  function enrichMemoryTimelineForSnapshot(rawTimeline) {
+    if (!rawTimeline || typeof rawTimeline !== 'object' || Array.isArray(rawTimeline)) {
+      return null;
+    }
+    let needsEnrichment =
+      sampleNeedsHeapBytes(rawTimeline.latest) || sampleNeedsHeapBytes(rawTimeline.peak);
+    if (!needsEnrichment && Array.isArray(rawTimeline.samples)) {
+      for (let i = 0; i < rawTimeline.samples.length; i += 1) {
+        if (sampleNeedsHeapBytes(rawTimeline.samples[i])) {
+          needsEnrichment = true;
+          break;
+        }
+      }
+    }
+    if (!needsEnrichment && Array.isArray(rawTimeline.taggedSamples)) {
+      for (let i = 0; i < rawTimeline.taggedSamples.length; i += 1) {
+        if (sampleNeedsHeapBytes(rawTimeline.taggedSamples[i])) {
+          needsEnrichment = true;
+          break;
+        }
+      }
+    }
+    if (!needsEnrichment) {
+      return rawTimeline;
+    }
+    const heapBytes = resolveCurrentJsHeapUsedBytes();
+    if (heapBytes <= 0) {
+      return rawTimeline;
+    }
+    const nextSamples = Array.isArray(rawTimeline.samples)
+      ? rawTimeline.samples.map((s) =>
+          sampleNeedsHeapBytes(s) ? { ...s, jsHeapUsedBytes: heapBytes } : s
+        )
+      : rawTimeline.samples;
+    const nextLatest = sampleNeedsHeapBytes(rawTimeline.latest)
+      ? { ...rawTimeline.latest, jsHeapUsedBytes: heapBytes }
+      : rawTimeline.latest;
+    const nextPeak = sampleNeedsHeapBytes(rawTimeline.peak)
+      ? { ...rawTimeline.peak, jsHeapUsedBytes: heapBytes }
+      : rawTimeline.peak;
+    const out = {
+      ...rawTimeline,
+      samples: nextSamples,
+      latest: nextLatest,
+      peak: nextPeak,
+    };
+    if (Array.isArray(rawTimeline.taggedSamples)) {
+      out.taggedSamples = rawTimeline.taggedSamples.map((s) =>
+        sampleNeedsHeapBytes(s) ? { ...s, jsHeapUsedBytes: heapBytes } : s
+      );
+    }
+    return out;
+  }
+
+  function resolveSwapchainProbeSnapshot(gpuTelemetry) {
+    return Object.freeze({
+      count: toSafeNonNegativeInt(gpuTelemetry.swapchainProbeCount, 0),
+      inFlight: Boolean(gpuTelemetry.swapchainProbeInFlight),
+      supported:
+        typeof gpuTelemetry.swapchainProbeSupported === 'boolean'
+          ? gpuTelemetry.swapchainProbeSupported
+          : null,
+      errorCount: toSafeNonNegativeInt(gpuTelemetry.swapchainProbeErrorCount, 0),
+      timeoutCount: toSafeNonNegativeInt(gpuTelemetry.swapchainProbeTimeoutCount, 0),
+      lastSampledMaxLuma: Math.max(
+        0,
+        Math.min(255, toSafeNonNegativeInt(gpuTelemetry.lastSampledMaxLuma, 0))
+      ),
+      suppressedBlackFrames: toSafeNonNegativeInt(gpuTelemetry.suppressedBlackFrames, 0),
+    });
+  }
+
+  function resolvePipelineDiagnosticsBundle() {
+    const gpuTelemetry = state.gpuTelemetry;
+    const rawPd =
+      state.latestPanelPipelineDiagnostics &&
+      typeof state.latestPanelPipelineDiagnostics === 'object'
+        ? state.latestPanelPipelineDiagnostics
+        : null;
+    const rawLol =
+      (rawPd && (rawPd.layoutOverLimit ?? rawPd.layout_over_limit)) ??
+      gpuTelemetry.layoutOverLimit ??
+      null;
+    const rawLru =
+      (rawPd && (rawPd.shaderModuleLru ?? rawPd.shader_module_lru)) ??
+      gpuTelemetry.shaderModuleLru ??
+      null;
+    const rawTimeline =
+      (rawPd && rawPd.memory_timeline) ?? gpuTelemetry.memory_timeline ?? null;
+    const enrichedTimeline = rawTimeline ? enrichMemoryTimelineForSnapshot(rawTimeline) : null;
+
+    let pipelineDiagnostics = rawPd;
+    if (rawPd && enrichedTimeline !== null && rawPd.memory_timeline !== enrichedTimeline) {
+      pipelineDiagnostics = { ...rawPd, memory_timeline: enrichedTimeline };
+    }
+    return {
+      pipelineDiagnostics,
+      layoutOverLimit: rawLol && typeof rawLol === 'object' ? rawLol : null,
+      shaderModuleLru: rawLru && typeof rawLru === 'object' ? rawLru : null,
+      memory_timeline: enrichedTimeline,
+    };
   }
 
   function resolveCurrentBootMode() {
@@ -657,6 +801,14 @@ export function createDiagnosticsSnapshotsController({
         ? toNonNegativeInt(perfSnap.gpu.totalComputeDispatches, null)
         : null);
 
+    const swapchainProbeSnap = resolveSwapchainProbeSnapshot(gpuTelemetry);
+    const {
+      pipelineDiagnostics: resolvedPipelineDiag,
+      layoutOverLimit: resolvedLayoutOverLimit,
+      shaderModuleLru: resolvedShaderModuleLru,
+      memory_timeline: resolvedMemoryTimeline,
+    } = resolvePipelineDiagnosticsBundle();
+
     const payload = {
       backend: 'webgpu',
       framesPresented: effectivePresentCount,
@@ -671,9 +823,42 @@ export function createDiagnosticsSnapshotsController({
       lastValidationErrorCode: gpuTelemetry.lastValidationErrorCode,
       lastValidationErrorMessage: gpuTelemetry.lastValidationErrorMessage,
       gpuAdapter,
+      hasVisibleContent: Boolean(gpuTelemetry.hasVisibleContent),
       firstVisibleFrameMs,
       blackLoadingMs,
+      swapchainProbeCount: swapchainProbeSnap.count,
+      swapchainProbeInFlight: swapchainProbeSnap.inFlight,
+      swapchainProbeSupported: swapchainProbeSnap.supported,
+      swapchainProbeErrorCount: swapchainProbeSnap.errorCount,
+      swapchainProbeTimeoutCount: swapchainProbeSnap.timeoutCount,
+      lastSampledMaxLuma: swapchainProbeSnap.lastSampledMaxLuma,
+      suppressedBlackFrames: swapchainProbeSnap.suppressedBlackFrames,
+      swapchain_probe: swapchainProbeSnap,
+      coalescedPresents: toSafeNonNegativeInt(gpuTelemetry.coalescedPresents, 0),
+      oversizedWgslFallbacks: toSafeNonNegativeInt(gpuTelemetry.oversizedWgslFallbacks, 0),
+      deviceLostCount: toSafeNonNegativeInt(gpuTelemetry.deviceLostCount, 0),
+      deviceRecoveredCount: toSafeNonNegativeInt(gpuTelemetry.deviceRecoveredCount, 0),
+      gpuStallWarnCount: toSafeNonNegativeInt(gpuTelemetry.gpuStallWarnCount, 0),
+      rangedPackActive:
+        typeof gpuTelemetry.rangedPackActive === 'boolean' ? gpuTelemetry.rangedPackActive : null,
+      rangedShaderReady: toSafeNonNegativeInt(gpuTelemetry.rangedShaderReady, 0),
+      rangedShaderFetches: toSafeNonNegativeInt(gpuTelemetry.rangedShaderFetches, 0),
+      rangedShaderErrors: toSafeNonNegativeInt(gpuTelemetry.rangedShaderErrors, 0),
+      asyncShaderPendingCount: toSafeNonNegativeInt(gpuTelemetry.asyncShaderPendingCount, 0),
+      hasSubgroups:
+        typeof gpuTelemetry.hasSubgroups === 'boolean' ? gpuTelemetry.hasSubgroups : null,
     };
+    if (gpuTelemetry.subgroupMinSize !== null && gpuTelemetry.subgroupMinSize !== undefined) {
+      payload.subgroupMinSize = gpuTelemetry.subgroupMinSize;
+    }
+    if (gpuTelemetry.subgroupMaxSize !== null && gpuTelemetry.subgroupMaxSize !== undefined) {
+      payload.subgroupMaxSize = gpuTelemetry.subgroupMaxSize;
+    }
+    if (gpuTelemetry.gpuMemory && typeof gpuTelemetry.gpuMemory === 'object') {
+      payload.gpuMemory = Object.isFrozen(gpuTelemetry.gpuMemory)
+        ? gpuTelemetry.gpuMemory
+        : Object.freeze({ ...gpuTelemetry.gpuMemory });
+    }
 
     if (totalPackets !== null) {
       payload.packetsProcessed = totalPackets;
@@ -738,11 +923,17 @@ export function createDiagnosticsSnapshotsController({
     if (state.latestPanelRenderStateStats && typeof state.latestPanelRenderStateStats === 'object') {
       payload.renderStateStats = state.latestPanelRenderStateStats;
     }
-    if (
-      state.latestPanelPipelineDiagnostics &&
-      typeof state.latestPanelPipelineDiagnostics === 'object'
-    ) {
-      payload.pipelineDiagnostics = state.latestPanelPipelineDiagnostics;
+    if (resolvedPipelineDiag) {
+      payload.pipelineDiagnostics = resolvedPipelineDiag;
+    }
+    if (resolvedLayoutOverLimit) {
+      payload.layoutOverLimit = resolvedLayoutOverLimit;
+    }
+    if (resolvedShaderModuleLru) {
+      payload.shaderModuleLru = resolvedShaderModuleLru;
+    }
+    if (resolvedMemoryTimeline) {
+      payload.memory_timeline = resolvedMemoryTimeline;
     }
     return payload;
   }
@@ -804,9 +995,16 @@ export function createDiagnosticsSnapshotsController({
       firstVisibleFrameMs !== null ||
       blackLoadingMs !== null ||
       state.validationErrorCount > 0 ||
+      gpuTelemetry.swapchainProbeCount > 0 ||
+      gpuTelemetry.gpuMemory !== null ||
+      gpuTelemetry.layoutOverLimit != null ||
+      gpuTelemetry.shaderModuleLru != null ||
+      gpuTelemetry.memory_timeline != null ||
       state.latestPanelFrameStats !== undefined ||
       state.latestPanelFallbackStats !== undefined ||
-      state.latestPanelMissingShaders !== undefined;
+      state.latestPanelMissingShaders !== undefined ||
+      state.latestPanelRenderStateStats !== undefined ||
+      state.latestPanelPipelineDiagnostics !== undefined;
     if (hasLiveGpuActivity && typeof crashReporter.setGpuTelemetry === 'function') {
       try {
         crashReporter.setGpuTelemetry(
@@ -921,6 +1119,13 @@ export function createDiagnosticsSnapshotsController({
         ? gpuTelemetry.gpuMemory
         : Object.freeze({ ...gpuTelemetry.gpuMemory })
       : null;
+    const swapchainProbeSnap = resolveSwapchainProbeSnapshot(gpuTelemetry);
+    const {
+      pipelineDiagnostics: resolvedPipelineDiag,
+      layoutOverLimit: resolvedLayoutOverLimit,
+      shaderModuleLru: resolvedShaderModuleLru,
+      memory_timeline: resolvedMemoryTimeline,
+    } = resolvePipelineDiagnosticsBundle();
     return Object.freeze({
       bootMode: resolveCurrentBootMode(),
       sessionState,
@@ -939,19 +1144,14 @@ export function createDiagnosticsSnapshotsController({
       hasVisibleContent: Boolean(gpuTelemetry.hasVisibleContent),
       firstVisibleFrameMs,
       blackLoadingMs,
-      swapchainProbeCount: toSafeNonNegativeInt(gpuTelemetry.swapchainProbeCount, 0),
-      swapchainProbeInFlight: Boolean(gpuTelemetry.swapchainProbeInFlight),
-      swapchainProbeSupported:
-        typeof gpuTelemetry.swapchainProbeSupported === 'boolean'
-          ? gpuTelemetry.swapchainProbeSupported
-          : null,
-      swapchainProbeErrorCount: toSafeNonNegativeInt(gpuTelemetry.swapchainProbeErrorCount, 0),
-      swapchainProbeTimeoutCount: toSafeNonNegativeInt(gpuTelemetry.swapchainProbeTimeoutCount, 0),
-      lastSampledMaxLuma: Math.max(
-        0,
-        Math.min(255, toSafeNonNegativeInt(gpuTelemetry.lastSampledMaxLuma, 0))
-      ),
-      suppressedBlackFrames: toSafeNonNegativeInt(gpuTelemetry.suppressedBlackFrames, 0),
+      swapchainProbeCount: swapchainProbeSnap.count,
+      swapchainProbeInFlight: swapchainProbeSnap.inFlight,
+      swapchainProbeSupported: swapchainProbeSnap.supported,
+      swapchainProbeErrorCount: swapchainProbeSnap.errorCount,
+      swapchainProbeTimeoutCount: swapchainProbeSnap.timeoutCount,
+      lastSampledMaxLuma: swapchainProbeSnap.lastSampledMaxLuma,
+      suppressedBlackFrames: swapchainProbeSnap.suppressedBlackFrames,
+      swapchain_probe: swapchainProbeSnap,
       coalescedPresents: toSafeNonNegativeInt(gpuTelemetry.coalescedPresents, 0),
       oversizedWgslFallbacks: toSafeNonNegativeInt(gpuTelemetry.oversizedWgslFallbacks, 0),
       deviceLostCount: toSafeNonNegativeInt(gpuTelemetry.deviceLostCount, 0),
@@ -968,11 +1168,10 @@ export function createDiagnosticsSnapshotsController({
         state.latestPanelRenderStateStats && typeof state.latestPanelRenderStateStats === 'object'
           ? state.latestPanelRenderStateStats
           : null,
-      pipelineDiagnostics:
-        state.latestPanelPipelineDiagnostics &&
-        typeof state.latestPanelPipelineDiagnostics === 'object'
-          ? state.latestPanelPipelineDiagnostics
-          : null,
+      pipelineDiagnostics: resolvedPipelineDiag,
+      layoutOverLimit: resolvedLayoutOverLimit,
+      shaderModuleLru: resolvedShaderModuleLru,
+      memory_timeline: resolvedMemoryTimeline,
       bootToStartScreenMs,
       bootToIntroVideoMs,
       bootToMainMenuMs,
@@ -983,6 +1182,7 @@ export function createDiagnosticsSnapshotsController({
       dominantBottleneck: perf.dominantBottleneck,
       frameJitterMs: perf.frameJitterMs,
       jsHeapUsedMb: perf.jsHeapUsedMb,
+      jsHeapTotalMb: perf.jsHeapTotalMb,
       vramBudgetUtilization: perf.vramBudgetUtilization,
       bindGroupHitRate: perf.bindGroupHitRate,
       mailboxLanes: perf.mailboxLanes,
@@ -1036,6 +1236,13 @@ export function createDiagnosticsSnapshotsController({
         ? gpuTelemetry.gpuMemory
         : Object.freeze({ ...gpuTelemetry.gpuMemory })
       : null;
+    const swapchainProbeSnap = resolveSwapchainProbeSnapshot(gpuTelemetry);
+    const {
+      pipelineDiagnostics: resolvedPipelineDiag,
+      layoutOverLimit: resolvedLayoutOverLimit,
+      shaderModuleLru: resolvedShaderModuleLru,
+      memory_timeline: resolvedMemoryTimeline,
+    } = resolvePipelineDiagnosticsBundle();
 
     const gpu = Object.freeze({
       realPackDrawCount: toSafeNonNegativeInt(gpuTelemetry.realPackDrawCount, 0),
@@ -1051,19 +1258,14 @@ export function createDiagnosticsSnapshotsController({
       firstVisibleFrameMs,
       blackLoadingMs,
       loadingAssets,
-      swapchainProbeCount: toSafeNonNegativeInt(gpuTelemetry.swapchainProbeCount, 0),
-      swapchainProbeInFlight: Boolean(gpuTelemetry.swapchainProbeInFlight),
-      swapchainProbeSupported:
-        typeof gpuTelemetry.swapchainProbeSupported === 'boolean'
-          ? gpuTelemetry.swapchainProbeSupported
-          : null,
-      swapchainProbeErrorCount: toSafeNonNegativeInt(gpuTelemetry.swapchainProbeErrorCount, 0),
-      swapchainProbeTimeoutCount: toSafeNonNegativeInt(gpuTelemetry.swapchainProbeTimeoutCount, 0),
-      lastSampledMaxLuma: Math.max(
-        0,
-        Math.min(255, toSafeNonNegativeInt(gpuTelemetry.lastSampledMaxLuma, 0))
-      ),
-      suppressedBlackFrames: toSafeNonNegativeInt(gpuTelemetry.suppressedBlackFrames, 0),
+      swapchainProbeCount: swapchainProbeSnap.count,
+      swapchainProbeInFlight: swapchainProbeSnap.inFlight,
+      swapchainProbeSupported: swapchainProbeSnap.supported,
+      swapchainProbeErrorCount: swapchainProbeSnap.errorCount,
+      swapchainProbeTimeoutCount: swapchainProbeSnap.timeoutCount,
+      lastSampledMaxLuma: swapchainProbeSnap.lastSampledMaxLuma,
+      suppressedBlackFrames: swapchainProbeSnap.suppressedBlackFrames,
+      swapchain_probe: swapchainProbeSnap,
       coalescedPresents: toSafeNonNegativeInt(gpuTelemetry.coalescedPresents, 0),
       oversizedWgslFallbacks: toSafeNonNegativeInt(gpuTelemetry.oversizedWgslFallbacks, 0),
       deviceLostCount: toSafeNonNegativeInt(gpuTelemetry.deviceLostCount, 0),
@@ -1080,11 +1282,10 @@ export function createDiagnosticsSnapshotsController({
         state.latestPanelRenderStateStats && typeof state.latestPanelRenderStateStats === 'object'
           ? state.latestPanelRenderStateStats
           : null,
-      pipelineDiagnostics:
-        state.latestPanelPipelineDiagnostics &&
-        typeof state.latestPanelPipelineDiagnostics === 'object'
-          ? state.latestPanelPipelineDiagnostics
-          : null,
+      pipelineDiagnostics: resolvedPipelineDiag,
+      layoutOverLimit: resolvedLayoutOverLimit,
+      shaderModuleLru: resolvedShaderModuleLru,
+      memory_timeline: resolvedMemoryTimeline,
     });
 
     const audio = Object.freeze({
@@ -1141,6 +1342,7 @@ export function createDiagnosticsSnapshotsController({
       swapchainProbeTimeoutCount: gpu.swapchainProbeTimeoutCount,
       lastSampledMaxLuma: gpu.lastSampledMaxLuma,
       suppressedBlackFrames: gpu.suppressedBlackFrames,
+      swapchain_probe: gpu.swapchain_probe,
       coalescedPresents: gpu.coalescedPresents,
       oversizedWgslFallbacks: gpu.oversizedWgslFallbacks,
       deviceLostCount: gpu.deviceLostCount,
@@ -1151,6 +1353,9 @@ export function createDiagnosticsSnapshotsController({
       subgroupMinSize: gpu.subgroupMinSize,
       subgroupMaxSize: gpu.subgroupMaxSize,
       gpuMemory: gpu.gpuMemory,
+      layoutOverLimit: gpu.layoutOverLimit,
+      shaderModuleLru: gpu.shaderModuleLru,
+      memory_timeline: gpu.memory_timeline,
       bootToStartScreenMs,
       bootToIntroVideoMs,
       bootToMainMenuMs,

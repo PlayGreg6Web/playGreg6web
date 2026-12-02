@@ -289,10 +289,12 @@ const LOADER_SUBSOURCE_PROPS = Object.freeze([
 ]);
 const INDIRECT_DISPATCH_LABEL_RE = /\bindirect[_ -]?dispatch\s*[:=]\s*(shard|table)\b/i;
 const SHARD_DISPATCH_LABEL_RE = /\bshard[_ -]?dispatch\b/i;
+const EMPTY_PANEL_PATCH = Object.freeze({});
 const EMPTY_PERF_RESULT = Object.freeze({
   updated: false,
   panelFieldUpdated: false,
-  panelPatch: Object.freeze({}),
+  panelPatch: EMPTY_PANEL_PATCH,
+  recordedDetailedFrame: false,
 });
 
 function fillPlainSources(data, propNames, out, includeRoot = true) {
@@ -382,7 +384,14 @@ export function createWorkerTelemetryRouter({
     let memoryUpdated = false;
     let mailboxUpdated = false;
     let panelFieldUpdated = false;
-    const panelPatch = {};
+    let panelPatch = null;
+    function setPanelField(key, val) {
+      if (panelPatch === null) {
+        panelPatch = {};
+      }
+      panelPatch[key] = val;
+      panelFieldUpdated = true;
+    }
 
     // 1. Feed detailed per-stage frame timing into PerfMonitor.recordDetailedFrame() (W287).
     const frameMsField = pickFirstDefinedField(sources, FRAME_MS_KEYS);
@@ -440,18 +449,16 @@ export function createWorkerTelemetryRouter({
       const rate = sanitizeUnitInterval(complianceField.value);
       if (rate !== null) {
         perfTelemetry.fps30ComplianceRate = rate;
-        panelPatch.fps30ComplianceRate = rate;
+        setPanelField('fps30ComplianceRate', rate);
         frameBudgetUpdated = true;
-        panelFieldUpdated = true;
         updated = true;
       }
     } else if (perfSnap && typeof perfSnap.fps30ComplianceRate === 'number') {
       const rate = sanitizeUnitInterval(perfSnap.fps30ComplianceRate);
       if (rate !== null) {
         perfTelemetry.fps30ComplianceRate = rate;
-        panelPatch.fps30ComplianceRate = rate;
+        setPanelField('fps30ComplianceRate', rate);
         frameBudgetUpdated = true;
-        panelFieldUpdated = true;
         updated = true;
       }
     }
@@ -479,8 +486,7 @@ export function createWorkerTelemetryRouter({
       const jitter = sanitizeNonNegativeFiniteNumber(jitterField.value);
       if (jitter !== null) {
         perfTelemetry.frameJitterMs = jitter;
-        panelPatch.frameJitterMs = jitter;
-        panelFieldUpdated = true;
+        setPanelField('frameJitterMs', jitter);
         updated = true;
       }
     }
@@ -491,8 +497,7 @@ export function createWorkerTelemetryRouter({
       const util = sanitizeUnitInterval(vramField.value);
       if (util !== null) {
         perfTelemetry.vramBudgetUtilization = util;
-        panelPatch.vramBudgetUtilization = util;
-        panelFieldUpdated = true;
+        setPanelField('vramBudgetUtilization', util);
         updated = true;
       }
     } else {
@@ -505,8 +510,7 @@ export function createWorkerTelemetryRouter({
           const util = sanitizeUnitInterval(used / budget);
           if (util !== null) {
             perfTelemetry.vramBudgetUtilization = util;
-            panelPatch.vramBudgetUtilization = util;
-            panelFieldUpdated = true;
+            setPanelField('vramBudgetUtilization', util);
             updated = true;
           }
         }
@@ -519,8 +523,7 @@ export function createWorkerTelemetryRouter({
       const hitRate = sanitizeUnitInterval(bgHitField.value);
       if (hitRate !== null) {
         perfTelemetry.bindGroupHitRate = hitRate;
-        panelPatch.bindGroupHitRate = hitRate;
-        panelFieldUpdated = true;
+        setPanelField('bindGroupHitRate', hitRate);
         updated = true;
       }
     } else {
@@ -533,8 +536,7 @@ export function createWorkerTelemetryRouter({
           const hitRate = sanitizeUnitInterval(hits / (hits + misses));
           if (hitRate !== null) {
             perfTelemetry.bindGroupHitRate = hitRate;
-            panelPatch.bindGroupHitRate = hitRate;
-            panelFieldUpdated = true;
+            setPanelField('bindGroupHitRate', hitRate);
             updated = true;
           }
         }
@@ -553,20 +555,23 @@ export function createWorkerTelemetryRouter({
       const usedMb = sanitizeNonNegativeFiniteNumber(heapUsedMbField.value);
       if (usedMb !== null) {
         perfTelemetry.jsHeapUsedMb = usedMb;
-        panelPatch.jsHeapUsedMb = usedMb;
+        if (usedMb > 0) {
+          perfTelemetry.jsHeapUsedBytes = Math.round(usedMb * BYTES_PER_MIB);
+        }
+        setPanelField('jsHeapUsedMb', usedMb);
         memoryUpdated = true;
-        panelFieldUpdated = true;
         updated = true;
       }
     } else if (heapUsedBytesField.found) {
-      sawExplicitMemory = true;
       const usedBytes = sanitizeNonNegativeFiniteNumber(heapUsedBytesField.value);
-      if (usedBytes !== null) {
+      // Treat 0-byte worker reports as missing performance.memory so main-thread sampling still runs.
+      if (usedBytes !== null && usedBytes > 0) {
+        sawExplicitMemory = true;
         const usedMb = Math.round((usedBytes / BYTES_PER_MIB) * 100) / 100;
+        perfTelemetry.jsHeapUsedBytes = Math.floor(usedBytes);
         perfTelemetry.jsHeapUsedMb = usedMb;
-        panelPatch.jsHeapUsedMb = usedMb;
+        setPanelField('jsHeapUsedMb', usedMb);
         memoryUpdated = true;
-        panelFieldUpdated = true;
         updated = true;
       }
     }
@@ -580,9 +585,9 @@ export function createWorkerTelemetryRouter({
         updated = true;
       }
     } else if (heapTotalBytesField.found) {
-      sawExplicitMemory = true;
       const totalBytes = sanitizeNonNegativeFiniteNumber(heapTotalBytesField.value);
-      if (totalBytes !== null) {
+      if (totalBytes !== null && totalBytes > 0) {
+        sawExplicitMemory = true;
         perfTelemetry.jsHeapTotalMb = Math.round((totalBytes / BYTES_PER_MIB) * 100) / 100;
         memoryUpdated = true;
         updated = true;
@@ -602,13 +607,25 @@ export function createWorkerTelemetryRouter({
         const sampledMem = actions.sampleJsHeapMemory();
         if (sampledMem) {
           if (
+            typeof sampledMem.jsHeapUsedBytes === 'number' &&
+            Number.isFinite(sampledMem.jsHeapUsedBytes) &&
+            sampledMem.jsHeapUsedBytes > 0
+          ) {
+            perfTelemetry.jsHeapUsedBytes = Math.floor(sampledMem.jsHeapUsedBytes);
+          } else if (
+            typeof sampledMem.jsHeapUsedMb === 'number' &&
+            Number.isFinite(sampledMem.jsHeapUsedMb) &&
+            sampledMem.jsHeapUsedMb > 0
+          ) {
+            perfTelemetry.jsHeapUsedBytes = Math.round(sampledMem.jsHeapUsedMb * BYTES_PER_MIB);
+          }
+          if (
             sampledMem.jsHeapUsedMb !== null &&
             (sampledMem.jsHeapUsedMb !== perfTelemetry.jsHeapUsedMb || needsFirstHudNotify)
           ) {
             perfTelemetry.jsHeapUsedMb = sampledMem.jsHeapUsedMb;
-            panelPatch.jsHeapUsedMb = sampledMem.jsHeapUsedMb;
+            setPanelField('jsHeapUsedMb', sampledMem.jsHeapUsedMb);
             memoryUpdated = true;
-            panelFieldUpdated = true;
             updated = true;
           }
           if (
@@ -642,9 +659,8 @@ export function createWorkerTelemetryRouter({
       const lanes = sanitizePositiveInt(mailboxField.value);
       if (lanes !== null) {
         perfTelemetry.mailboxLanes = lanes;
-        panelPatch.mailboxLanes = lanes;
+        setPanelField('mailboxLanes', lanes);
         mailboxUpdated = true;
-        panelFieldUpdated = true;
         updated = true;
       }
     }
@@ -764,11 +780,19 @@ export function createWorkerTelemetryRouter({
     }
 
     // 9. Forward cleanly to GpuBootPanel (W292) when requested.
-    if (updatePanel && panelFieldUpdated && gpuBootPanel) {
+    if (updatePanel && panelFieldUpdated && gpuBootPanel && panelPatch !== null) {
       actions.safeUpdateGpuBootPanel(panelPatch);
     }
 
-    return { updated, panelFieldUpdated, panelPatch, recordedDetailedFrame };
+    if (!updated && !recordedDetailedFrame) {
+      return EMPTY_PERF_RESULT;
+    }
+    return {
+      updated,
+      panelFieldUpdated,
+      panelPatch: panelPatch || EMPTY_PANEL_PATCH,
+      recordedDetailedFrame,
+    };
   }
 
   function ingestAudioRingTelemetry(data, { allowGenericAttached = false } = {}) {
@@ -914,8 +938,100 @@ export function createWorkerTelemetryRouter({
     return true;
   }
 
+  function normalizeRuntimeDiagnosticsPayload(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return null;
+    }
+    const next = Object.assign({}, raw);
+    const bridgeStats =
+      next.bridge_stats && typeof next.bridge_stats === 'object' && !Array.isArray(next.bridge_stats)
+        ? next.bridge_stats
+        : next.bridgeStats && typeof next.bridgeStats === 'object' && !Array.isArray(next.bridgeStats)
+          ? next.bridgeStats
+          : null;
+    if (bridgeStats && !next.bridge_stats) {
+      next.bridge_stats = bridgeStats;
+    }
+    if (!next.texture_budget && next.textureBudget && typeof next.textureBudget === 'object') {
+      next.texture_budget = next.textureBudget;
+    }
+    if (!next.binding_fallbacks && next.bindingFallbacks && typeof next.bindingFallbacks === 'object') {
+      next.binding_fallbacks = next.bindingFallbacks;
+    }
+    if (!next.gpu_drop_table && next.gpuDropTable && typeof next.gpuDropTable === 'object') {
+      next.gpu_drop_table = next.gpuDropTable;
+    }
+    if (!next.ro_pack) {
+      const rp =
+        (next.roPack && typeof next.roPack === 'object' ? next.roPack : null) ||
+        (bridgeStats && bridgeStats.ro_pack && typeof bridgeStats.ro_pack === 'object'
+          ? bridgeStats.ro_pack
+          : null);
+      if (rp) next.ro_pack = rp;
+    }
+    if (!next.st_spill) {
+      const ss =
+        (next.stSpill && typeof next.stSpill === 'object' ? next.stSpill : null) ||
+        (bridgeStats && bridgeStats.st_spill && typeof bridgeStats.st_spill === 'object'
+          ? bridgeStats.st_spill
+          : null);
+      if (ss) next.st_spill = ss;
+    }
+    if (next.rect_list === undefined || next.rect_list === null) {
+      if (next.rectList !== undefined && next.rectList !== null) {
+        next.rect_list = next.rectList;
+      } else if (
+        bridgeStats &&
+        bridgeStats.rect_list_expanded &&
+        typeof bridgeStats.rect_list_expanded === 'object'
+      ) {
+        const rl = Object.assign({}, bridgeStats.rect_list_expanded);
+        if (
+          rl.pipelines === undefined &&
+          typeof rl.pipeline_states === 'number' &&
+          Number.isFinite(rl.pipeline_states)
+        ) {
+          rl.pipelines = rl.pipeline_states;
+        }
+        next.rect_list = Object.freeze(rl);
+      }
+    } else if (
+      next.rect_list &&
+      typeof next.rect_list === 'object' &&
+      !Array.isArray(next.rect_list) &&
+      next.rect_list.pipelines === undefined &&
+      typeof next.rect_list.pipeline_states === 'number' &&
+      Number.isFinite(next.rect_list.pipeline_states)
+    ) {
+      next.rect_list = Object.freeze(
+        Object.assign({}, next.rect_list, { pipelines: next.rect_list.pipeline_states })
+      );
+    }
+    if (!next.layout_over_limit && next.layoutOverLimit !== undefined && next.layoutOverLimit !== null) {
+      next.layout_over_limit = next.layoutOverLimit;
+    }
+    if (!next.shader_module_lru && next.shaderModuleLru && typeof next.shaderModuleLru === 'object') {
+      next.shader_module_lru = next.shaderModuleLru;
+    }
+    if (!next.swapchain_probe && next.swapchainProbe && typeof next.swapchainProbe === 'object') {
+      next.swapchain_probe = next.swapchainProbe;
+    }
+    if (next.dstorage && typeof next.dstorage === 'object' && !Array.isArray(next.dstorage)) {
+      const ds = next.dstorage;
+      const needReq = ds.bcpack_requests === undefined && ds.bcpackRequests !== undefined;
+      const needDec = ds.bcpack_decoded === undefined && ds.bcpackDecoded !== undefined;
+      if (needReq || needDec) {
+        const normalizedDs = Object.assign({}, ds);
+        if (needReq) normalizedDs.bcpack_requests = ds.bcpackRequests;
+        if (needDec) normalizedDs.bcpack_decoded = ds.bcpackDecoded;
+        next.dstorage = Object.freeze(normalizedDs);
+      }
+    }
+    return Object.freeze(next);
+  }
+
   function ingestIoWorkerTelemetry(data) {
-    if (!data || typeof data !== 'object') {
+    if (!data || typeof data !== 'object' || state.destroyed) {
       return false;
     }
     let updated = false;
@@ -949,9 +1065,18 @@ export function createWorkerTelemetryRouter({
       state.latestIoWorkerStats = Object.freeze(next);
       updated = true;
     }
-    if (data.runtimeDiagnostics && typeof data.runtimeDiagnostics === 'object') {
-      state.latestRuntimeDiagnostics = Object.freeze(Object.assign({}, data.runtimeDiagnostics));
-      updated = true;
+    const rawRtDiag =
+      data.runtimeDiagnostics && typeof data.runtimeDiagnostics === 'object'
+        ? data.runtimeDiagnostics
+        : data.type === 'runtime-diagnostics'
+          ? data
+          : null;
+    if (rawRtDiag) {
+      const normalized = normalizeRuntimeDiagnosticsPayload(rawRtDiag);
+      if (normalized) {
+        state.latestRuntimeDiagnostics = normalized;
+        updated = true;
+      }
     }
     return updated;
   }
@@ -1326,8 +1451,11 @@ export function createWorkerTelemetryRouter({
   }
 
   function handleWorkerMessage(data) {
-    if (!data || typeof data !== 'object') {
+    if (!data || typeof data !== 'object' || state.destroyed) {
       return false;
+    }
+    if (data.type === 'runtime-diagnostics') {
+      return ingestIoWorkerTelemetry(data);
     }
     if (data.type === GUEST_RELAUNCH_MESSAGE_TYPE) {
       // XLaunchNewGame of the running title: reload the page, i.e. boot again with the same URL.

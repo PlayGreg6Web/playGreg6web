@@ -4,6 +4,7 @@
 // Pure ES module compatible with Browser and Node.js.
 
 import {
+  BYTES_PER_MIB,
   DEFAULT_MAX_VALIDATION_ERRORS,
   MAX_SYNTHETIC_FRAME_DELTA_STEPS,
   MAX_VALIDATION_ERROR_MESSAGE_LENGTH,
@@ -23,6 +24,8 @@ import {
 } from './config_and_urls.js';
 
 const MAX_VALIDATION_EVENT_DEDUPE_KEYS = 64;
+const MAX_MEMORY_TIMELINE_HEAP_CACHE = 256;
+const MAX_GPU_MEMORY_KEYS = 64;
 
 const GPU_MEM_FLAT_KEYS = Object.freeze([
   'liveBufferBytes',
@@ -252,6 +255,7 @@ export function createGpuTelemetryController({
       : DEFAULT_MAX_VALIDATION_ERRORS;
   let validationErrorSeq = 0;
   const recentValidationEventKeys = new Set();
+  const memoryTimelineHeapBySampleKey = new Map();
 
   let wasmPerfLastFrames = 0;
   let wasmPerfLastDrawCalls = 0;
@@ -259,6 +263,237 @@ export function createGpuTelemetryController({
   let wasmPerfLastComputeDispatches = 0;
   let wasmPerfLastFrameNowMs = null;
   const flatSourceScratch = [null];
+
+  function resolveMainThreadJsHeapUsedBytes() {
+    if (actions && typeof actions.sampleJsHeapMemory === 'function') {
+      try {
+        const sampled = actions.sampleJsHeapMemory();
+        if (sampled && typeof sampled === 'object') {
+          if (
+            typeof sampled.jsHeapUsedBytes === 'number' &&
+            Number.isFinite(sampled.jsHeapUsedBytes) &&
+            sampled.jsHeapUsedBytes > 0
+          ) {
+            return Math.floor(sampled.jsHeapUsedBytes);
+          }
+          if (
+            typeof sampled.jsHeapUsedMb === 'number' &&
+            Number.isFinite(sampled.jsHeapUsedMb) &&
+            sampled.jsHeapUsedMb > 0
+          ) {
+            return Math.round(sampled.jsHeapUsedMb * BYTES_PER_MIB);
+          }
+        }
+      } catch {
+        // Ignore performance.memory sampling errors in restricted environments.
+      }
+    }
+    const perfTel = state.perfTelemetry;
+    if (perfTel && typeof perfTel === 'object') {
+      if (
+        typeof perfTel.jsHeapUsedBytes === 'number' &&
+        Number.isFinite(perfTel.jsHeapUsedBytes) &&
+        perfTel.jsHeapUsedBytes > 0
+      ) {
+        return Math.floor(perfTel.jsHeapUsedBytes);
+      }
+      if (
+        typeof perfTel.jsHeapUsedMb === 'number' &&
+        Number.isFinite(perfTel.jsHeapUsedMb) &&
+        perfTel.jsHeapUsedMb > 0
+      ) {
+        return Math.round(perfTel.jsHeapUsedMb * BYTES_PER_MIB);
+      }
+    }
+    try {
+      if (
+        typeof performance !== 'undefined' &&
+        performance &&
+        performance.memory &&
+        typeof performance.memory.usedJSHeapSize === 'number' &&
+        Number.isFinite(performance.memory.usedJSHeapSize) &&
+        performance.memory.usedJSHeapSize > 0
+      ) {
+        return Math.floor(performance.memory.usedJSHeapSize);
+      }
+    } catch {
+      // Non-Chromium / restricted performance.memory getter.
+    }
+    return 0;
+  }
+
+  function sampleNeedsJsHeapEnrichment(sample) {
+    return Boolean(
+      sample &&
+        typeof sample === 'object' &&
+        !(
+          typeof sample.jsHeapUsedBytes === 'number' &&
+          Number.isFinite(sample.jsHeapUsedBytes) &&
+          sample.jsHeapUsedBytes > 0
+        )
+    );
+  }
+
+  function resolveSampleJsHeapBytes(sample, currentHeapBytes) {
+    if (!sample || typeof sample !== 'object') {
+      return 0;
+    }
+    if (
+      typeof sample.jsHeapUsedBytes === 'number' &&
+      Number.isFinite(sample.jsHeapUsedBytes) &&
+      sample.jsHeapUsedBytes > 0
+    ) {
+      return Math.floor(sample.jsHeapUsedBytes);
+    }
+    const key = `${toSafeNonNegativeInt(sample.frame, 0)}:${toSafeNonNegativeInt(sample.tMs, 0)}`;
+    const cached = memoryTimelineHeapBySampleKey.get(key);
+    if (cached !== undefined && cached > 0) {
+      return cached;
+    }
+    if (currentHeapBytes > 0) {
+      if (memoryTimelineHeapBySampleKey.size >= MAX_MEMORY_TIMELINE_HEAP_CACHE) {
+        const oldest = memoryTimelineHeapBySampleKey.keys().next().value;
+        if (oldest !== undefined) {
+          memoryTimelineHeapBySampleKey.delete(oldest);
+        }
+      }
+      memoryTimelineHeapBySampleKey.set(key, currentHeapBytes);
+      return currentHeapBytes;
+    }
+    return 0;
+  }
+
+  function enrichMemoryTimelineWithJsHeap(rawTimeline) {
+    if (!isPlainCandidate(rawTimeline)) {
+      return rawTimeline;
+    }
+    let needsEnrichment =
+      sampleNeedsJsHeapEnrichment(rawTimeline.latest) ||
+      sampleNeedsJsHeapEnrichment(rawTimeline.peak);
+    if (!needsEnrichment && Array.isArray(rawTimeline.samples)) {
+      for (let i = 0; i < rawTimeline.samples.length; i += 1) {
+        if (sampleNeedsJsHeapEnrichment(rawTimeline.samples[i])) {
+          needsEnrichment = true;
+          break;
+        }
+      }
+    }
+    if (!needsEnrichment && Array.isArray(rawTimeline.taggedSamples)) {
+      for (let i = 0; i < rawTimeline.taggedSamples.length; i += 1) {
+        if (sampleNeedsJsHeapEnrichment(rawTimeline.taggedSamples[i])) {
+          needsEnrichment = true;
+          break;
+        }
+      }
+    }
+    if (!needsEnrichment) {
+      return rawTimeline;
+    }
+
+    const currentHeapBytes = resolveMainThreadJsHeapUsedBytes();
+    if (currentHeapBytes <= 0 && memoryTimelineHeapBySampleKey.size === 0) {
+      return rawTimeline;
+    }
+
+    let changed = false;
+    let nextSamples = rawTimeline.samples;
+    if (Array.isArray(rawTimeline.samples)) {
+      const len = rawTimeline.samples.length;
+      let copied = null;
+      for (let i = 0; i < len; i += 1) {
+        const s = rawTimeline.samples[i];
+        if (sampleNeedsJsHeapEnrichment(s)) {
+          const heapBytes = resolveSampleJsHeapBytes(s, currentHeapBytes);
+          if (heapBytes > 0) {
+            if (copied === null) {
+              copied = rawTimeline.samples.slice();
+            }
+            copied[i] = { ...s, jsHeapUsedBytes: heapBytes };
+            changed = true;
+          }
+        }
+      }
+      if (copied !== null) {
+        nextSamples = copied;
+      }
+    }
+
+    let nextTagged = rawTimeline.taggedSamples;
+    if (Array.isArray(rawTimeline.taggedSamples)) {
+      const len = rawTimeline.taggedSamples.length;
+      let copied = null;
+      for (let i = 0; i < len; i += 1) {
+        const s = rawTimeline.taggedSamples[i];
+        if (sampleNeedsJsHeapEnrichment(s)) {
+          const heapBytes = resolveSampleJsHeapBytes(s, currentHeapBytes);
+          if (heapBytes > 0) {
+            if (copied === null) {
+              copied = rawTimeline.taggedSamples.slice();
+            }
+            copied[i] = { ...s, jsHeapUsedBytes: heapBytes };
+            changed = true;
+          }
+        }
+      }
+      if (copied !== null) {
+        nextTagged = copied;
+      }
+    }
+
+    let nextLatest = rawTimeline.latest;
+    if (sampleNeedsJsHeapEnrichment(rawTimeline.latest)) {
+      const heapBytes = resolveSampleJsHeapBytes(rawTimeline.latest, currentHeapBytes);
+      if (heapBytes > 0) {
+        nextLatest = { ...rawTimeline.latest, jsHeapUsedBytes: heapBytes };
+        changed = true;
+      }
+    }
+
+    let nextPeak = rawTimeline.peak;
+    if (sampleNeedsJsHeapEnrichment(rawTimeline.peak)) {
+      const heapBytes = resolveSampleJsHeapBytes(rawTimeline.peak, currentHeapBytes);
+      if (heapBytes > 0) {
+        nextPeak = { ...rawTimeline.peak, jsHeapUsedBytes: heapBytes };
+        changed = true;
+      }
+    }
+    if (nextPeak && typeof nextPeak === 'object' && Array.isArray(nextSamples)) {
+      let bestPeak = nextPeak;
+      const peakVram = toSafeNonNegativeInt(bestPeak.vramBytes, 0);
+      let bestVram = peakVram;
+      let bestHeap = toSafeNonNegativeInt(bestPeak.jsHeapUsedBytes, 0);
+      for (let i = 0; i < nextSamples.length; i += 1) {
+        const s = nextSamples[i];
+        if (!s || typeof s !== 'object') continue;
+        const sVram = toSafeNonNegativeInt(s.vramBytes, 0);
+        const sHeap = toSafeNonNegativeInt(s.jsHeapUsedBytes, 0);
+        if (sVram > bestVram || (sVram === bestVram && sHeap > bestHeap)) {
+          bestPeak = s;
+          bestVram = sVram;
+          bestHeap = sHeap;
+        }
+      }
+      if (bestPeak !== nextPeak) {
+        nextPeak = { ...bestPeak };
+        changed = true;
+      }
+    }
+
+    if (!changed) {
+      return rawTimeline;
+    }
+
+    const out = {
+      ...rawTimeline,
+      samples: nextSamples,
+      latest: nextLatest,
+      peak: nextPeak,
+    };
+    if (nextTagged !== undefined) {
+      out.taggedSamples = nextTagged;
+    }
+    return out;
+  }
 
   function safeUpdateGpuBootPanel(patch = {}) {
     if (state.destroyed) {
@@ -328,9 +563,14 @@ export function createGpuTelemetryController({
     wasmPerfLastPackets = 0;
     wasmPerfLastComputeDispatches = 0;
     wasmPerfLastFrameNowMs = null;
+    flatSourceScratch[0] = null;
+    memoryTimelineHeapBySampleKey.clear();
     state.wgpuFramesPresented = 0;
     state.gpuTelemetry.presentCount = 0;
     state.gpuTelemetry.gpuMemory = null;
+    state.gpuTelemetry.layoutOverLimit = null;
+    state.gpuTelemetry.shaderModuleLru = null;
+    state.gpuTelemetry.memory_timeline = null;
     if (perfMonitor && typeof perfMonitor.reset === 'function') {
       try {
         perfMonitor.reset();
@@ -1450,14 +1690,19 @@ export function createGpuTelemetryController({
     }
     let extractedGpuMem = null;
     if (rawGpuMemoryObj) {
+      let memKeyCount = 0;
       for (const key in rawGpuMemoryObj) {
         if (!Object.prototype.hasOwnProperty.call(rawGpuMemoryObj, key)) {
           continue;
+        }
+        if (memKeyCount >= MAX_GPU_MEMORY_KEYS) {
+          break;
         }
         const val = rawGpuMemoryObj[key];
         if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
           if (extractedGpuMem === null) extractedGpuMem = {};
           extractedGpuMem[key] = val;
+          memKeyCount += 1;
         }
       }
     }
@@ -1526,6 +1771,116 @@ export function createGpuTelemetryController({
     return matchedW83Field;
   }
 
+  function ingestPipelineAndRenderDiagnostics(data, patch = null) {
+    let updated = false;
+    const rsDiag =
+      data.renderStateDiagnostics && typeof data.renderStateDiagnostics === 'object'
+        ? data.renderStateDiagnostics
+        : data.renderStateStats && typeof data.renderStateStats === 'object'
+          ? data.renderStateStats
+          : null;
+    if (rsDiag) {
+      state.latestPanelRenderStateStats = rsDiag;
+      if (patch) patch.renderStateStats = rsDiag;
+      updated = true;
+    }
+
+    const rawPd = isPlainCandidate(data.pipelineDiagnostics) ? data.pipelineDiagnostics : null;
+    const rawLol =
+      (rawPd && (rawPd.layoutOverLimit ?? rawPd.layout_over_limit)) ??
+      data.layoutOverLimit ??
+      data.layout_over_limit ??
+      null;
+    const rawLru =
+      (rawPd && (rawPd.shaderModuleLru ?? rawPd.shader_module_lru)) ??
+      data.shaderModuleLru ??
+      data.shader_module_lru ??
+      null;
+    const rawTimeline =
+      (rawPd && rawPd.memory_timeline) ??
+      data.memory_timeline ??
+      null;
+    const enrichedTimeline = rawTimeline ? enrichMemoryTimelineWithJsHeap(rawTimeline) : null;
+
+    if (rawLol && typeof rawLol === 'object') {
+      state.gpuTelemetry.layoutOverLimit = rawLol;
+      updated = true;
+    }
+    if (rawLru && typeof rawLru === 'object') {
+      state.gpuTelemetry.shaderModuleLru = rawLru;
+      updated = true;
+    }
+    if (enrichedTimeline && typeof enrichedTimeline === 'object') {
+      state.gpuTelemetry.memory_timeline = enrichedTimeline;
+      updated = true;
+    }
+
+    if (rawPd) {
+      let nextPd = rawPd;
+      const needTimelineReplace =
+        enrichedTimeline !== null && rawPd.memory_timeline !== enrichedTimeline;
+      const needLolAttach = rawLol && !rawPd.layoutOverLimit;
+      const needLruAttach = rawLru && !rawPd.shaderModuleLru;
+      const needFrameBreakdown =
+        isPlainCandidate(data.frame_breakdown) && !rawPd.frame_breakdown;
+      const needPassCmd = isPlainCandidate(data.pass_cmd_ms) && !rawPd.pass_cmd_ms;
+      const needQuarantine =
+        isPlainCandidate(data.shader_quarantine) && !rawPd.shader_quarantine;
+      if (
+        needTimelineReplace ||
+        needLolAttach ||
+        needLruAttach ||
+        needFrameBreakdown ||
+        needPassCmd ||
+        needQuarantine
+      ) {
+        nextPd = { ...rawPd };
+        if (needTimelineReplace) nextPd.memory_timeline = enrichedTimeline;
+        if (needLolAttach) nextPd.layoutOverLimit = rawLol;
+        if (needLruAttach) nextPd.shaderModuleLru = rawLru;
+        if (needFrameBreakdown) nextPd.frame_breakdown = data.frame_breakdown;
+        if (needPassCmd) nextPd.pass_cmd_ms = data.pass_cmd_ms;
+        if (needQuarantine) nextPd.shader_quarantine = data.shader_quarantine;
+      }
+      state.latestPanelPipelineDiagnostics = nextPd;
+      if (patch) patch.pipelineDiagnostics = nextPd;
+      updated = true;
+    } else if (
+      rawLol ||
+      rawLru ||
+      enrichedTimeline ||
+      isPlainCandidate(data.frame_breakdown) ||
+      isPlainCandidate(data.pass_cmd_ms) ||
+      isPlainCandidate(data.shader_quarantine)
+    ) {
+      const prevPd = isPlainCandidate(state.latestPanelPipelineDiagnostics)
+        ? state.latestPanelPipelineDiagnostics
+        : {};
+      const nextPd = { ...prevPd };
+      if (rawLol) nextPd.layoutOverLimit = rawLol;
+      if (rawLru) nextPd.shaderModuleLru = rawLru;
+      if (enrichedTimeline) nextPd.memory_timeline = enrichedTimeline;
+      if (isPlainCandidate(data.frame_breakdown)) nextPd.frame_breakdown = data.frame_breakdown;
+      if (isPlainCandidate(data.pass_cmd_ms)) nextPd.pass_cmd_ms = data.pass_cmd_ms;
+      if (isPlainCandidate(data.shader_quarantine)) {
+        nextPd.shader_quarantine = data.shader_quarantine;
+      }
+      state.latestPanelPipelineDiagnostics = nextPd;
+      if (patch) patch.pipelineDiagnostics = nextPd;
+      updated = true;
+    }
+
+    if (
+      isPlainCandidate(data.runtimeDiagnostics) &&
+      actions &&
+      typeof actions.ingestIoWorkerTelemetry === 'function'
+    ) {
+      actions.ingestIoWorkerTelemetry(data);
+      updated = true;
+    }
+    return updated;
+  }
+
   function handleGpuStatsMessage(data) {
     if (!data || typeof data !== 'object' || state.destroyed) {
       return false;
@@ -1533,6 +1888,7 @@ export function createGpuTelemetryController({
     const sources = collectGpuStatsSources(data);
     applyGpuStatsFields(data, sources);
     const perfRes = actions.ingestPerfAndIoTelemetry(data, { notifyHud: true, updatePanel: false });
+    ingestPipelineAndRenderDiagnostics(data, null);
     recordRealWasmPerfUpdate(data, {
       framesPresented: state.gpuTelemetry.presentCount > 0 ? state.gpuTelemetry.presentCount : null,
       detailedFrameRecorded: Boolean(perfRes && perfRes.recordedDetailedFrame),
@@ -1565,7 +1921,7 @@ export function createGpuTelemetryController({
   }
 
   function handleGpuTelemetryMessage(data) {
-    if (!data || typeof data !== 'object' || data.type !== 'gpu-telemetry') {
+    if (!data || typeof data !== 'object' || data.type !== 'gpu-telemetry' || state.destroyed) {
       return false;
     }
     const patch = {};
@@ -1601,23 +1957,10 @@ export function createGpuTelemetryController({
     if (data.deviceStats !== undefined) {
       patch.deviceStats = data.deviceStats;
     }
-    const rsDiag =
-      data.renderStateDiagnostics && typeof data.renderStateDiagnostics === 'object'
-        ? data.renderStateDiagnostics
-        : data.renderStateStats && typeof data.renderStateStats === 'object'
-          ? data.renderStateStats
-          : null;
-    if (rsDiag) {
-      state.latestPanelRenderStateStats = rsDiag;
-      patch.renderStateStats = rsDiag;
-    }
-    if (data.pipelineDiagnostics && typeof data.pipelineDiagnostics === 'object') {
-      state.latestPanelPipelineDiagnostics = data.pipelineDiagnostics;
-      patch.pipelineDiagnostics = data.pipelineDiagnostics;
-    }
     const sources = collectGpuStatsSources(data);
     const hadDrawOrBindFields = applyGpuStatsFields(data, sources);
     const perfRes = actions.ingestPerfAndIoTelemetry(data, { notifyHud: true, updatePanel: false });
+    ingestPipelineAndRenderDiagnostics(data, patch);
     recordRealWasmPerfUpdate(data, {
       framesPresented: state.wgpuFramesPresented > 0 ? state.wgpuFramesPresented : null,
       detailedFrameRecorded: Boolean(perfRes && perfRes.recordedDetailedFrame),
@@ -1745,6 +2088,13 @@ export function createGpuTelemetryController({
         // Ignore teardown errors.
       }
     }
+    recentValidationEventKeys.clear();
+    memoryTimelineHeapBySampleKey.clear();
+    latestPanelBootSummary = null;
+    flatSourceScratch[0] = null;
+    for (let i = 0; i < PANEL_PERF_TELEMETRY_KEYS.length; i += 1) {
+      delete latestPanelPerfFields[PANEL_PERF_TELEMETRY_KEYS[i]];
+    }
   }
 
   return {
@@ -1767,5 +2117,6 @@ export function createGpuTelemetryController({
     handleGpuTelemetryMessage,
     hookBootTracerForPanel,
     cleanupBootTracerHooks,
+    destroy: cleanupBootTracerHooks,
   };
 }

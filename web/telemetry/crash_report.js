@@ -34,10 +34,15 @@ export const LOG_LEVELS = Object.freeze(['debug', 'info', 'ok', 'warn', 'error']
 const ERROR_CATEGORY_SET = new Set(ERROR_CATEGORIES);
 const LOG_LEVEL_SET = new Set(LOG_LEVELS);
 const MAX_SANITIZE_DEPTH = 16;
+const MAX_SANITIZE_ARRAY_LENGTH = 2048;
+const MAX_SANITIZE_OBJECT_KEYS = 512;
 const MAX_BOOT_MILESTONES = 32;
 const MAX_BOOT_TRAPS = 32;
 const MAX_BOOT_UNRESOLVED_IMPORTS = 64;
 const MAX_GPU_MISSING_SHADERS = 64;
+const MAX_LAYOUT_OVER_LIMIT_ROWS = 64;
+const MAX_MEMORY_TIMELINE_SAMPLES = 256;
+const MAX_MEMORY_TIMELINE_TAGGED_SAMPLES = 32;
 const MAX_ERROR_MESSAGE_LENGTH = 4096;
 const MAX_ERROR_STACK_LENGTH = 16384;
 const MAX_LOG_MESSAGE_LENGTH = 4096;
@@ -75,7 +80,7 @@ const PEM_PRIVATE_KEY_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 
 const SECRET_KV_RE =
-  /\b(authorization|api[_-]?key|apikey|api[_-]?secret|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|oauth[_-]?token|bearer[_-]?token|github[_-]?token|npm[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|signing[_-]?key|secret[_-]?token|session[_-]?token|session[_-]?id|csrf[_-]?token|x-csrf-token|sas[_-]?token|aws[_-]?secret[_-]?access[_-]?key|aws[_-]?access[_-]?key[_-]?id|aws[_-]?session[_-]?token|x-api-key|x-auth-token|x-access-token|x-session-token|x-amz-signature|x-amz-security-token|x-amz-credential|cookie|set-cookie|password|passwd|secret|token|jwt|username|user[_-]?name|os[_-]?user|host[_-]?user|user[_-]?profile|home[_-]?dir|homedir)(["']?\s*[:=]\s*)(?!(?:(?:Bearer|Basic)\s+)?\[REDACTED\])(?:"[^"]*"|'[^']*'|[^\s,;}\])&]+)/gi;
+  /\b(authorization|api[_-]?key|apikey|api[_-]?secret|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|oauth[_-]?token|bearer[_-]?token|github[_-]?token|npm[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|signing[_-]?key|secret[_-]?token|session[_-]?token|session[_-]?id|csrf[_-]?token|x-csrf-token|sas[_-]?token|aws[_-]?secret[_-]?access[_-]?key|aws[_-]?access[_-]?key[_-]?id|aws[_-]?session[_-]?token|x-api-key|x-auth-token|x-access-token|x-session-token|x-amz-signature|x-amz-security-token|x-amz-credential|cookie|set-cookie|password|passwd|secret|token|jwt|username|user[_-]?name|os[_-]?user(?:name)?|host[_-]?user(?:name)?|user[_-]?profile|userprofile|home[_-]?dir|homedir|homepath|homedrive|logname)(["']?\s*[:=]\s*)(?!(?:(?:Bearer|Basic)\s+)?\[REDACTED\])(?:"[^"]*"|'[^']*'|[^\s,;}\])&]+)/gi;
 
 const BARE_TOKEN_RE =
   /\b(?:eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35,})\b/g;
@@ -134,7 +139,23 @@ const TILDE_HOME_PATH_RE =
   /(^|[\s"'`(\[={<,:;|])(~[A-Za-z0-9._-]*(?:\/|\\)[^\s"'`<>)\]},;]+?)(?=:\d+:\d+(?:[)\s"'`<>\]};,]|$)|[\s"'`<>)\]},;]|$)/g;
 
 const SENSITIVE_KEY_RE =
-  /^(?:authorization|cookie|set[_-]?cookie|password|passwd|secret|client[_-]?secret|api[_-]?key|apikey|api[_-]?secret|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|oauth[_-]?token|bearer[_-]?token|github[_-]?token|npm[_-]?token|session[_-]?token|session[_-]?id|csrf[_-]?token|x[_-]?csrf[_-]?token|sas[_-]?token|private[_-]?key|secret[_-]?key|signing[_-]?key|secret[_-]?token|aws[_-]?(?:secret[_-]?access[_-]?key|access[_-]?key[_-]?id|session[_-]?token)|x[_-]?api[_-]?key|x[_-]?auth[_-]?token|x[_-]?access[_-]?token|x[_-]?session[_-]?token|x[_-]?amz[_-]?(?:signature|security[_-]?token|credential)|jwt|token|username|user[_-]?name|os[_-]?user|host[_-]?user|user[_-]?profile|home[_-]?dir|homedir)$/i;
+  /^(?:authorization|cookie|set[_-]?cookie|password|passwd|secret|client[_-]?secret|api[_-]?key|apikey|api[_-]?secret|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|oauth[_-]?token|bearer[_-]?token|github[_-]?token|npm[_-]?token|session[_-]?token|session[_-]?id|csrf[_-]?token|x[_-]?csrf[_-]?token|sas[_-]?token|private[_-]?key|secret[_-]?key|signing[_-]?key|secret[_-]?token|aws[_-]?(?:secret[_-]?access[_-]?key|access[_-]?key[_-]?id|session[_-]?token)|x[_-]?api[_-]?key|x[_-]?auth[_-]?token|x[_-]?access[_-]?token|x[_-]?session[_-]?token|x[_-]?amz[_-]?(?:signature|security[_-]?token|credential)|jwt|token|username|user[_-]?name|os[_-]?user(?:name)?|host[_-]?user(?:name)?|user[_-]?profile|userprofile|home[_-]?dir|homedir|homepath|homedrive|logname)$/i;
+
+const WGSL_SOURCE_KEY_RE =
+  /^(?:wgsl|wgsl[_-]?source|wgsl[_-]?code|shader[_-]?source|shader[_-]?code|shader[_-]?wgsl)$/i;
+
+const IR_SOURCE_KEY_RE =
+  /^(?:llvm[_-]?ir|ir[_-]?source|ir[_-]?code|spirv[_-]?source|rdna2?[_-]?disasm|disassembly)$/i;
+
+const RAW_WGSL_STAGE_FN_RE =
+  /@(?:vertex|fragment|compute)\b[\s\S]{0,160}?\bfn\s+[A-Za-z_][A-Za-z0-9_]*\s*\((?:[^()]|\([^()]*\))*\)(?:\s*->[^{;\r\n]+)?\s*\{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*\}/g;
+const RAW_WGSL_BINDING_DECL_RE =
+  /@group\s*\(\s*\d+\s*\)\s*@binding\s*\(\s*\d+\s*\)\s*var(?:<[^>]+>)?\s+[A-Za-z_][A-Za-z0-9_]*\s*:[^;\r\n]+;?/g;
+const RAW_WGSL_STRUCT_RE =
+  /\bstruct\s+[A-Za-z_][A-Za-z0-9_]*\s*\{[^}]*@(?:location|builtin)\s*\([^)]*\)[^}]*\}/g;
+const RAW_LLVM_IR_DEFINE_RE =
+  /\b(?:define|declare)\s+(?:(?:internal|private|dso_local|linkonce_odr|weak|external|hidden|protected|unnamed_addr|local_unnamed_addr|noundef|zeroext|signext|inreg|noalias|nocapture|readonly|writeonly|fastcc|ccc|win64cc)\s+)*(?:void|i\d+|float|double|ptr|<[^>]+>|%[A-Za-z0-9_.$"-]+)\s+@[A-Za-z0-9_.$"-]+\s*\((?:[^()]|\([^()]*\))*\)[^{;\r\n]*(?:\{(?:[^{}]|\{[^{}]*\})*\}|(?=\r?\n|$))/g;
+const RAW_LLVM_IR_HEADER_RE = /\btarget\s+(?:datalayout|triple)\s*=\s*"[^"\r\n]+"/g;
 
 const CLASSIFY_DEVICE_LOST_RE = /\b(?:device[\s_-]*lost|gpudevicelostinfo|webgpu.*lost)\b/i;
 const CLASSIFY_WGPU_VALIDATION_RE =
@@ -222,6 +243,7 @@ export function sanitizeString(text) {
   let hasQuestion = false;
   let hasTilde = false;
   let hasAt = false;
+  let hasBrace = false;
   let hasDash = false;
   let hasUnderscore = false;
   let hasDot = false;
@@ -260,6 +282,8 @@ export function sanitizeString(text) {
       hasTilde = true;
     } else if (c === 0x40) {
       hasAt = true;
+    } else if (c === 0x7b) {
+      hasBrace = true;
     } else if (c === 0x2d) {
       hasDash = true;
     } else if (c === 0x5f) {
@@ -373,6 +397,23 @@ export function sanitizeString(text) {
     out = out.replace(TILDE_HOME_PATH_RE, '$1[REDACTED_PATH]');
   }
 
+  // 7. Redact raw game WGSL shader source and LLVM IR dumps while preserving short diagnostics.
+  if (hasAt && origLen >= 18) {
+    if (hasBrace) {
+      out = out.replace(RAW_WGSL_STAGE_FN_RE, '[REDACTED_WGSL]');
+      out = out.replace(RAW_WGSL_STRUCT_RE, '[REDACTED_WGSL]');
+    }
+    if (hasColon) {
+      out = out.replace(RAW_WGSL_BINDING_DECL_RE, '[REDACTED_WGSL]');
+    }
+    if (hasWhitespace) {
+      out = out.replace(RAW_LLVM_IR_DEFINE_RE, '[REDACTED_IR]');
+    }
+  }
+  if (hasEquals && hasWhitespace && origLen >= 20 && out.includes('target ')) {
+    out = out.replace(RAW_LLVM_IR_HEADER_RE, '[REDACTED_IR]');
+  }
+
   if (out === original && origLen <= MAX_SANITIZE_CACHE_STRING_LENGTH) {
     if (_cleanSanitizeCache.size >= MAX_SANITIZE_CLEAN_CACHE) {
       const oldest = _cleanSanitizeCache.values().next().value;
@@ -476,9 +517,15 @@ export function sanitizeValue(value, seen = new WeakSet(), depth = 0) {
 
   // Never dump raw binary buffers (e.g. game assets or Wasm memory slices) into crash reports.
   if (isBinaryBuffer(value)) {
+    let byteLength = 0;
+    try {
+      byteLength = typeof value.byteLength === 'number' && Number.isFinite(value.byteLength) ? value.byteLength : 0;
+    } catch {
+      byteLength = 0;
+    }
     return {
       type: value.constructor ? sanitizeString(value.constructor.name) : 'BinaryBuffer',
-      byteLength: typeof value.byteLength === 'number' ? value.byteLength : 0,
+      byteLength,
     };
   }
   if (isSerializedNodeBuffer(value)) {
@@ -501,10 +548,11 @@ export function sanitizeValue(value, seen = new WeakSet(), depth = 0) {
 
   try {
     if (Array.isArray(value)) {
-      const out = [];
-      for (let i = 0; i < value.length; i += 1) {
+      const limit = Math.min(value.length, MAX_SANITIZE_ARRAY_LENGTH);
+      const out = new Array(limit);
+      for (let i = 0; i < limit; i += 1) {
         const sanitized = sanitizeValue(value[i], seen, depth + 1);
-        out.push(sanitized === undefined ? null : sanitized);
+        out[i] = sanitized === undefined ? null : sanitized;
       }
       return out;
     }
@@ -512,6 +560,9 @@ export function sanitizeValue(value, seen = new WeakSet(), depth = 0) {
     if (value instanceof Set) {
       const out = [];
       for (const item of value) {
+        if (out.length >= MAX_SANITIZE_ARRAY_LENGTH) {
+          break;
+        }
         const sanitized = sanitizeValue(item, seen, depth + 1);
         out.push(sanitized === undefined ? null : sanitized);
       }
@@ -520,15 +571,27 @@ export function sanitizeValue(value, seen = new WeakSet(), depth = 0) {
 
     if (value instanceof Map) {
       const out = {};
+      let keyCount = 0;
       for (const [k, v] of value.entries()) {
+        if (keyCount >= MAX_SANITIZE_OBJECT_KEYS) {
+          break;
+        }
         const rawKey = typeof k === 'string' ? k : String(k);
         const safeKey = sanitizeString(rawKey);
         if (SENSITIVE_KEY_RE.test(rawKey) && typeof v === 'string' && v.length > 0) {
           out[safeKey] = '[REDACTED]';
+          keyCount += 1;
+        } else if (WGSL_SOURCE_KEY_RE.test(rawKey) && typeof v === 'string' && v.length > 0) {
+          out[safeKey] = '[REDACTED_WGSL]';
+          keyCount += 1;
+        } else if (IR_SOURCE_KEY_RE.test(rawKey) && typeof v === 'string' && v.length > 0) {
+          out[safeKey] = '[REDACTED_IR]';
+          keyCount += 1;
         } else {
           const sanitized = sanitizeValue(v, seen, depth + 1);
           if (sanitized !== undefined) {
             out[safeKey] = sanitized;
+            keyCount += 1;
           }
         }
       }
@@ -554,9 +617,13 @@ export function sanitizeValue(value, seen = new WeakSet(), depth = 0) {
     }
 
     const out = {};
+    let keyCount = 0;
     for (const key in value) {
       if (!Object.prototype.hasOwnProperty.call(value, key)) {
         continue;
+      }
+      if (keyCount >= MAX_SANITIZE_OBJECT_KEYS) {
+        break;
       }
       const raw = value[key];
       if (raw === undefined || typeof raw === 'function' || typeof raw === 'symbol') {
@@ -565,11 +632,23 @@ export function sanitizeValue(value, seen = new WeakSet(), depth = 0) {
       const safeKey = sanitizeString(key);
       if (SENSITIVE_KEY_RE.test(key) && typeof raw === 'string' && raw.length > 0) {
         out[safeKey] = '[REDACTED]';
+        keyCount += 1;
+        continue;
+      }
+      if (WGSL_SOURCE_KEY_RE.test(key) && typeof raw === 'string' && raw.length > 0) {
+        out[safeKey] = '[REDACTED_WGSL]';
+        keyCount += 1;
+        continue;
+      }
+      if (IR_SOURCE_KEY_RE.test(key) && typeof raw === 'string' && raw.length > 0) {
+        out[safeKey] = '[REDACTED_IR]';
+        keyCount += 1;
         continue;
       }
       const sanitized = sanitizeValue(raw, seen, depth + 1);
       if (sanitized !== undefined) {
         out[safeKey] = sanitized;
+        keyCount += 1;
       }
     }
     return out;
@@ -1029,6 +1108,115 @@ const GPU_TEL_INT_KEYS = Object.freeze([
   'vramBytes',
   'framesWithin30FpsBudget',
   'framesOver30FpsBudget',
+  'swapchainProbeCount',
+  'swapchainProbeErrorCount',
+  'swapchainProbeTimeoutCount',
+  'lastSampledMaxLuma',
+  'suppressedBlackFrames',
+  'coalescedPresents',
+  'oversizedWgslFallbacks',
+  'deviceLostCount',
+  'deviceRecoveredCount',
+  'gpuStallWarnCount',
+  'rangedShaderReady',
+  'rangedShaderFetches',
+  'rangedShaderErrors',
+  'asyncShaderPendingCount',
+  'subgroupMinSize',
+  'subgroupMaxSize',
+]);
+const GPU_TEL_BOOL_OR_NULL_KEYS = Object.freeze([
+  'swapchainProbeSupported',
+  'rangedPackActive',
+  'hasSubgroups',
+]);
+const GPU_MEM_NUM_KEYS = Object.freeze([
+  'liveBufferBytes',
+  'liveTextureBytes',
+  'peakBufferBytes',
+  'peakTextureBytes',
+  'stagingPoolBytes',
+  'totalLiveGpuBytes',
+  'pendingDeferredDestroys',
+  'pendingDeferredDestroyBytes',
+  'deferredHighWaterFlushes',
+]);
+const RENDER_STATE_INT_KEYS = Object.freeze([
+  'computeDispatchCount',
+  'computePipelineCount',
+  'skippedComputeDispatchCount',
+  'clampedComputeDispatchCount',
+  'autoLayoutFallbacks',
+  'rootSigGroup0Layouts',
+  'legacyEntryPointRemaps',
+  'depthCompareDefaults',
+  'bindGroupKindMismatches',
+  'bindGroupValidationFallbacks',
+  'missingResourceFallbacks',
+  'fallbackSamplersBound',
+  'dynamicOffsetRemaps',
+  'dynamicOffsetClamps',
+  'skippedInvalidIndirectOps',
+  'interstagePatchedPipelines',
+  'interstageLocationRemapFixes',
+  'interstageRemapCacheHits',
+  'undersizedBufferZeroPads',
+  'paddedBufferWriteSyncs',
+  'asyncPipelineCompiles',
+  'asyncPipelineFailures',
+  'pendingAsyncPipelineSkips',
+  'stageLimitLayoutSkips',
+  'overLimitBindGroupLayouts',
+  'overLimitPipelineLayouts',
+  'remapLayoutsOverLimits',
+  'remapOverLimitSkips',
+]);
+const PIPELINE_DIAG_INT_KEYS = Object.freeze([
+  'liveRenderPipelines',
+  'liveComputePipelines',
+  'drawnRenderPipelines',
+  'dispatchedComputePipelines',
+  'autoLayoutRenderPipelines',
+  'interstagePatchedPipelines',
+  'fallbackRenderPipelines',
+  'pipelinesWithDummyDraws',
+  'pipelinesWithZeroPadDraws',
+  'pipelinesWithSkippedDraws',
+]);
+const SHADER_MODULE_LRU_INT_KEYS = Object.freeze([
+  'live',
+  'liveCount',
+  'evicted',
+  'evictions',
+  'maxEntries',
+  'maxLive',
+  'hits',
+  'misses',
+  'liveWgslBytes',
+  'peakLive',
+  'peakLiveCount',
+  'pinned',
+  'rematerializations',
+]);
+const LAYOUT_OVER_LIMIT_INT_KEYS = Object.freeze([
+  'layoutOverLimitPipelines',
+  'overLimitBindGroupLayouts',
+  'overLimitPipelineLayouts',
+  'remapLayoutsOverLimits',
+  'remapOverLimitSkips',
+  'rowsDropped',
+  'maxRows',
+]);
+const MEMORY_TIMELINE_SAMPLE_INT_KEYS = Object.freeze([
+  'tMs',
+  'frame',
+  'liveBindGroups',
+  'liveTextures',
+  'liveBuffers',
+  'liveViews',
+  'liveDummies',
+  'vramBytes',
+  'jsHeapUsedBytes',
 ]);
 const GPU_TEL_NUM_KEYS = Object.freeze([
   'fps',
@@ -1901,6 +2089,245 @@ function sanitizeIoWorkerStatsSnapshot(raw) {
   return hasField ? out : null;
 }
 
+function sanitizeLayoutOverLimitRow(raw) {
+  if (!isPlainObject(raw)) {
+    return null;
+  }
+  const out = {};
+  for (const hKey of ['vsHash', 'fsHash', 'csHash', 'vs_hash', 'fs_hash', 'cs_hash']) {
+    if (raw[hKey] === null) {
+      out[hKey] = null;
+    } else if (raw[hKey] !== undefined) {
+      const cleanHex = sanitizeHexAddress(raw[hKey]) ?? clipSanitizedString(raw[hKey], 32);
+      if (cleanHex !== undefined) out[hKey] = cleanHex;
+    }
+  }
+  for (const sKey of ['stage', 'resourceType', 'resource_type', 'reason', 'kind']) {
+    const val = clipSanitizedString(raw[sKey], 64);
+    if (val !== undefined) out[sKey] = val;
+  }
+  for (const iKey of ['needed', 'limit', 'over', 'pipelines', 'count', 'group']) {
+    const val = pickNonNegInt(raw, iKey);
+    if (val !== undefined) out[iKey] = val;
+  }
+  return hasOwnKeys(out) ? out : null;
+}
+
+function sanitizeLayoutOverLimit(raw) {
+  if (Array.isArray(raw)) {
+    const rows = [];
+    for (let i = 0; i < raw.length && rows.length < MAX_LAYOUT_OVER_LIMIT_ROWS; i += 1) {
+      const clean = sanitizeLayoutOverLimitRow(raw[i]);
+      if (clean) rows.push(clean);
+    }
+    return rows;
+  }
+  if (!isPlainObject(raw)) {
+    return null;
+  }
+  const out = {};
+  for (let i = 0; i < LAYOUT_OVER_LIMIT_INT_KEYS.length; i += 1) {
+    const key = LAYOUT_OVER_LIMIT_INT_KEYS[i];
+    const val = pickNonNegInt(raw, key);
+    if (val !== undefined) out[key] = val;
+  }
+  if (Array.isArray(raw.rows)) {
+    const rows = [];
+    for (let i = 0; i < raw.rows.length && rows.length < MAX_LAYOUT_OVER_LIMIT_ROWS; i += 1) {
+      const clean = sanitizeLayoutOverLimitRow(raw.rows[i]);
+      if (clean) rows.push(clean);
+    }
+    out.rows = rows;
+  }
+  return hasOwnKeys(out) ? out : null;
+}
+
+function sanitizeShaderModuleLru(raw) {
+  if (!isPlainObject(raw)) {
+    return null;
+  }
+  const out = {};
+  for (let i = 0; i < SHADER_MODULE_LRU_INT_KEYS.length; i += 1) {
+    const key = SHADER_MODULE_LRU_INT_KEYS[i];
+    const val = pickNonNegInt(raw, key);
+    if (val !== undefined) out[key] = val;
+  }
+  return hasOwnKeys(out) ? out : null;
+}
+
+function sanitizeMemoryTimelineSample(raw) {
+  if (!isPlainObject(raw)) {
+    return null;
+  }
+  const out = {};
+  for (let i = 0; i < MEMORY_TIMELINE_SAMPLE_INT_KEYS.length; i += 1) {
+    const key = MEMORY_TIMELINE_SAMPLE_INT_KEYS[i];
+    const val = pickNonNegInt(raw, key);
+    if (val !== undefined) out[key] = val;
+  }
+  if (typeof raw.tag === 'string' && raw.tag.length > 0) {
+    const cleanTag = clipSanitizedString(raw.tag, 32);
+    if (cleanTag) out.tag = cleanTag;
+  }
+  return hasOwnKeys(out) ? out : null;
+}
+
+function sanitizeMemoryTimeline(raw) {
+  if (!isPlainObject(raw)) {
+    return null;
+  }
+  const out = {};
+  for (const key of ['capacity', 'sampleCount', 'totalSamplesRecorded', 'thinnedCount', 'frameStride']) {
+    const val = pickNonNegInt(raw, key);
+    if (val !== undefined) out[key] = val;
+  }
+  const intervalMs = pickNonNegNumber(raw, 'intervalMs');
+  if (intervalMs !== undefined) out.intervalMs = intervalMs;
+  if (raw.peak === null) {
+    out.peak = null;
+  } else if (isPlainObject(raw.peak)) {
+    const peak = sanitizeMemoryTimelineSample(raw.peak);
+    if (peak) out.peak = peak;
+  }
+  if (raw.latest === null) {
+    out.latest = null;
+  } else if (isPlainObject(raw.latest)) {
+    const latest = sanitizeMemoryTimelineSample(raw.latest);
+    if (latest) out.latest = latest;
+  }
+  if (Array.isArray(raw.samples)) {
+    const samples = [];
+    for (let i = 0; i < raw.samples.length && samples.length < MAX_MEMORY_TIMELINE_SAMPLES; i += 1) {
+      const clean = sanitizeMemoryTimelineSample(raw.samples[i]);
+      if (clean) samples.push(clean);
+    }
+    out.samples = samples;
+  }
+  if (Array.isArray(raw.taggedSamples)) {
+    const tagged = [];
+    for (
+      let i = 0;
+      i < raw.taggedSamples.length && tagged.length < MAX_MEMORY_TIMELINE_TAGGED_SAMPLES;
+      i += 1
+    ) {
+      const clean = sanitizeMemoryTimelineSample(raw.taggedSamples[i]);
+      if (clean) tagged.push(clean);
+    }
+    if (tagged.length > 0) out.taggedSamples = tagged;
+  }
+  return hasOwnKeys(out) ? out : null;
+}
+
+function sanitizeSwapchainProbe(raw) {
+  if (!isPlainObject(raw)) {
+    return null;
+  }
+  const out = {};
+  const count = pickNonNegInt(raw, 'count') ?? pickNonNegInt(raw, 'swapchainProbeCount') ?? pickNonNegInt(raw, 'swapchain_probe_count');
+  if (count !== undefined) out.count = count;
+  const inFlight =
+    typeof raw.inFlight === 'boolean'
+      ? raw.inFlight
+      : typeof raw.swapchainProbeInFlight === 'boolean'
+        ? raw.swapchainProbeInFlight
+        : typeof raw.swapchain_probe_in_flight === 'boolean'
+          ? raw.swapchain_probe_in_flight
+          : undefined;
+  if (inFlight !== undefined) out.inFlight = inFlight;
+  const rawSupported =
+    raw.supported !== undefined
+      ? raw.supported
+      : raw.swapchainProbeSupported !== undefined
+        ? raw.swapchainProbeSupported
+        : raw.swapchain_probe_supported;
+  if (typeof rawSupported === 'boolean' || rawSupported === null) {
+    out.supported = rawSupported;
+  }
+  const errorCount =
+    pickNonNegInt(raw, 'errorCount') ??
+    pickNonNegInt(raw, 'swapchainProbeErrorCount') ??
+    pickNonNegInt(raw, 'swapchain_probe_error_count');
+  if (errorCount !== undefined) out.errorCount = errorCount;
+  const timeoutCount =
+    pickNonNegInt(raw, 'timeoutCount') ??
+    pickNonNegInt(raw, 'swapchainProbeTimeoutCount') ??
+    pickNonNegInt(raw, 'swapchain_probe_timeout_count');
+  if (timeoutCount !== undefined) out.timeoutCount = timeoutCount;
+  const maxLuma =
+    pickNonNegInt(raw, 'lastSampledMaxLuma') ??
+    pickNonNegInt(raw, 'last_sampled_max_luma') ??
+    pickNonNegInt(raw, 'maxLuma');
+  if (maxLuma !== undefined) out.lastSampledMaxLuma = Math.min(255, maxLuma);
+  const suppressedBlackFrames =
+    pickNonNegInt(raw, 'suppressedBlackFrames') ?? pickNonNegInt(raw, 'suppressed_black_frames');
+  if (suppressedBlackFrames !== undefined) out.suppressedBlackFrames = suppressedBlackFrames;
+  return hasOwnKeys(out) ? out : null;
+}
+
+function sanitizeGpuMemorySnapshot(raw) {
+  if (!isPlainObject(raw)) {
+    return null;
+  }
+  const out = {};
+  for (let i = 0; i < GPU_MEM_NUM_KEYS.length; i += 1) {
+    const key = GPU_MEM_NUM_KEYS[i];
+    const val = pickNonNegNumber(raw, key);
+    if (val !== undefined) out[key] = val;
+  }
+  return hasOwnKeys(out) ? out : null;
+}
+
+function sanitizeShaderQuarantine(raw) {
+  if (!isPlainObject(raw)) {
+    return null;
+  }
+  const out = {};
+  if (typeof raw.enabled === 'boolean') out.enabled = raw.enabled;
+  if (typeof raw.safeSkipsEnabled === 'boolean') out.safeSkipsEnabled = raw.safeSkipsEnabled;
+  for (const key of [
+    'quarantinedCount',
+    'quarantinedDrawsSkipped',
+    'quarantinedDispatchesSkipped',
+    'totalSkipped',
+  ]) {
+    const val = pickNonNegInt(raw, key);
+    if (val !== undefined) out[key] = val;
+  }
+  if (Array.isArray(raw.quarantinedHashes)) {
+    const hashes = [];
+    for (let i = 0; i < raw.quarantinedHashes.length && hashes.length < MAX_GPU_MISSING_SHADERS; i += 1) {
+      const h = sanitizeHexAddress(raw.quarantinedHashes[i]) ?? clipSanitizedString(raw.quarantinedHashes[i], 32);
+      if (h) hashes.push(h);
+    }
+    out.quarantinedHashes = hashes;
+  }
+  if (isPlainObject(raw.perHashCounts)) {
+    const perHash = {};
+    let count = 0;
+    for (const rawHash in raw.perHashCounts) {
+      if (!Object.prototype.hasOwnProperty.call(raw.perHashCounts, rawHash)) continue;
+      if (count >= MAX_GPU_MISSING_SHADERS) break;
+      const entry = raw.perHashCounts[rawHash];
+      if (!isPlainObject(entry)) continue;
+      const safeHash = sanitizeHexAddress(rawHash) ?? clipSanitizedString(rawHash, 32);
+      if (!safeHash) continue;
+      const cleanEntry = {};
+      const draws = pickNonNegInt(entry, 'draws');
+      if (draws !== undefined) cleanEntry.draws = draws;
+      const dispatches = pickNonNegInt(entry, 'dispatches');
+      if (dispatches !== undefined) cleanEntry.dispatches = dispatches;
+      const total = pickNonNegInt(entry, 'total');
+      if (total !== undefined) cleanEntry.total = total;
+      if (hasOwnKeys(cleanEntry)) {
+        perHash[safeHash] = cleanEntry;
+        count += 1;
+      }
+    }
+    if (hasOwnKeys(perHash)) out.perHashCounts = perHash;
+  }
+  return hasOwnKeys(out) ? out : null;
+}
+
 function sanitizeRuntimeDiagnosticsSnapshot(raw) {
   if (!isPlainObject(raw)) {
     return null;
@@ -1913,12 +2340,25 @@ function sanitizeRuntimeDiagnosticsSnapshot(raw) {
       const v = pickNonNegInt(raw.dstorage, k);
       if (v !== undefined) ds[k] = v;
     }
+    if (ds.bcpack_requests === undefined) {
+      const camelReq = pickNonNegInt(raw.dstorage, 'bcpackRequests');
+      if (camelReq !== undefined) ds.bcpack_requests = camelReq;
+    }
+    if (ds.bcpack_decoded === undefined) {
+      const camelDec = pickNonNegInt(raw.dstorage, 'bcpackDecoded');
+      if (camelDec !== undefined) ds.bcpack_decoded = camelDec;
+    }
     if (typeof raw.dstorage.bcpack_tables_loaded === 'boolean') {
       ds.bcpack_tables_loaded = raw.dstorage.bcpack_tables_loaded;
+    } else if (typeof raw.dstorage.bcpackTablesLoaded === 'boolean') {
+      ds.bcpack_tables_loaded = raw.dstorage.bcpackTablesLoaded;
     }
-    const bpFormats = clipSanitizedString(raw.dstorage.bcpack_formats, 256);
+    const bpFormats = clipSanitizedString(
+      raw.dstorage.bcpack_formats ?? raw.dstorage.bcpackFormats,
+      256
+    );
     if (bpFormats !== undefined) ds.bcpack_formats = bpFormats;
-    const dbg = clipSanitizedString(raw.dstorage.debug_state, 512);
+    const dbg = clipSanitizedString(raw.dstorage.debug_state ?? raw.dstorage.debugState, 512);
     if (dbg !== undefined) ds.debug_state = dbg;
     if (hasOwnKeys(ds)) out.dstorage = ds;
   }
@@ -2005,7 +2445,16 @@ function sanitizeRuntimeDiagnosticsSnapshot(raw) {
   if (typeof rawRectList === 'number' && Number.isFinite(rawRectList) && rawRectList >= 0) {
     out.rect_list = Math.floor(rawRectList);
   } else if (isPlainObject(rawRectList)) {
-    out.rect_list = sanitizeValue(rawRectList);
+    const rl = sanitizeValue(rawRectList);
+    if (
+      isPlainObject(rl) &&
+      rl.pipelines === undefined &&
+      typeof rl.pipeline_states === 'number' &&
+      Number.isFinite(rl.pipeline_states)
+    ) {
+      rl.pipelines = rl.pipeline_states;
+    }
+    out.rect_list = rl;
   } else if (rawBridgeStats && isPlainObject(rawBridgeStats.rect_list_expanded)) {
     const rl = sanitizeValue(rawBridgeStats.rect_list_expanded);
     if (
@@ -2025,8 +2474,11 @@ function sanitizeRuntimeDiagnosticsSnapshot(raw) {
       : raw.layoutOverLimit !== undefined && raw.layoutOverLimit !== null
         ? raw.layoutOverLimit
         : null;
-  if (Array.isArray(rawLayoutOverLimit) || isPlainObject(rawLayoutOverLimit)) {
-    out.layout_over_limit = sanitizeValue(rawLayoutOverLimit);
+  if (rawLayoutOverLimit !== null) {
+    const cleanLol = sanitizeLayoutOverLimit(rawLayoutOverLimit);
+    if (cleanLol !== null) {
+      out.layout_over_limit = cleanLol;
+    }
   }
 
   const rawShaderModuleLru = isPlainObject(raw.shader_module_lru)
@@ -2035,7 +2487,22 @@ function sanitizeRuntimeDiagnosticsSnapshot(raw) {
       ? raw.shaderModuleLru
       : null;
   if (rawShaderModuleLru) {
-    out.shader_module_lru = sanitizeValue(rawShaderModuleLru);
+    const cleanLru = sanitizeShaderModuleLru(rawShaderModuleLru);
+    if (cleanLru !== null) {
+      out.shader_module_lru = cleanLru;
+    }
+  }
+
+  const rawSwapchainProbe = isPlainObject(raw.swapchain_probe)
+    ? raw.swapchain_probe
+    : isPlainObject(raw.swapchainProbe)
+      ? raw.swapchainProbe
+      : null;
+  if (rawSwapchainProbe) {
+    const cleanProbe = sanitizeSwapchainProbe(rawSwapchainProbe);
+    if (cleanProbe !== null) {
+      out.swapchain_probe = cleanProbe;
+    }
   }
 
   return hasOwnKeys(out) ? out : null;
@@ -2118,6 +2585,48 @@ function sanitizeGpuTelemetry(raw) {
     const intKey = GPU_TEL_INT_KEYS[i];
     const val = pickNonNegInt(raw, intKey);
     if (val !== undefined) out[intKey] = val;
+  }
+  if (typeof raw.swapchainProbeInFlight === 'boolean') {
+    out.swapchainProbeInFlight = raw.swapchainProbeInFlight;
+  }
+  if (typeof raw.hasVisibleContent === 'boolean') {
+    out.hasVisibleContent = raw.hasVisibleContent;
+  }
+  for (let i = 0; i < GPU_TEL_BOOL_OR_NULL_KEYS.length; i += 1) {
+    const bKey = GPU_TEL_BOOL_OR_NULL_KEYS[i];
+    if (typeof raw[bKey] === 'boolean' || raw[bKey] === null) {
+      out[bKey] = raw[bKey];
+    }
+  }
+  if (isPlainObject(raw.gpuMemory)) {
+    const cleanGpuMem = sanitizeGpuMemorySnapshot(raw.gpuMemory);
+    if (cleanGpuMem !== null) {
+      out.gpuMemory = cleanGpuMem;
+    }
+  }
+  const rawSwapchainProbe = isPlainObject(raw.swapchain_probe)
+    ? raw.swapchain_probe
+    : isPlainObject(raw.swapchainProbe)
+      ? raw.swapchainProbe
+      : null;
+  if (rawSwapchainProbe) {
+    const cleanProbe = sanitizeSwapchainProbe(rawSwapchainProbe);
+    if (cleanProbe !== null) {
+      out.swapchain_probe = cleanProbe;
+    }
+  } else if (
+    out.swapchainProbeCount !== undefined ||
+    out.swapchainProbeInFlight !== undefined ||
+    out.swapchainProbeSupported !== undefined ||
+    out.swapchainProbeErrorCount !== undefined ||
+    out.swapchainProbeTimeoutCount !== undefined ||
+    out.lastSampledMaxLuma !== undefined ||
+    out.suppressedBlackFrames !== undefined
+  ) {
+    const synthProbe = sanitizeSwapchainProbe(out);
+    if (synthProbe !== null) {
+      out.swapchain_probe = synthProbe;
+    }
   }
 
   for (let i = 0; i < GPU_TEL_NUM_KEYS.length; i += 1) {
@@ -2208,64 +2717,43 @@ function sanitizeGpuTelemetry(raw) {
     }
   }
 
-  if (isPlainObject(raw.renderStateStats)) {
+  const rawRenderState = isPlainObject(raw.renderStateStats)
+    ? raw.renderStateStats
+    : isPlainObject(raw.renderStateDiagnostics)
+      ? raw.renderStateDiagnostics
+      : null;
+  if (rawRenderState) {
     const rs = {};
-    for (const intKey of [
-      'computeDispatchCount',
-      'computePipelineCount',
-      'skippedComputeDispatchCount',
-      'clampedComputeDispatchCount',
-      'autoLayoutFallbacks',
-      'rootSigGroup0Layouts',
-      'legacyEntryPointRemaps',
-      'depthCompareDefaults',
-      'bindGroupKindMismatches',
-      'bindGroupValidationFallbacks',
-      'missingResourceFallbacks',
-      'fallbackSamplersBound',
-      'dynamicOffsetRemaps',
-      'dynamicOffsetClamps',
-      'skippedInvalidIndirectOps',
-      'interstagePatchedPipelines',
-      'interstageLocationRemapFixes',
-      'interstageRemapCacheHits',
-      'undersizedBufferZeroPads',
-      'paddedBufferWriteSyncs',
-      'asyncPipelineCompiles',
-      'asyncPipelineFailures',
-      'pendingAsyncPipelineSkips',
-    ]) {
-      const val = pickNonNegInt(raw.renderStateStats, intKey);
+    for (let i = 0; i < RENDER_STATE_INT_KEYS.length; i += 1) {
+      const intKey = RENDER_STATE_INT_KEYS[i];
+      const val = pickNonNegInt(rawRenderState, intKey);
       if (val !== undefined) rs[intKey] = val;
     }
-    if (Array.isArray(raw.renderStateStats.warnings)) {
+    if (Array.isArray(rawRenderState.warnings)) {
       const warnings = [];
-      for (let i = 0; i < raw.renderStateStats.warnings.length && warnings.length < 32; i += 1) {
-        const clean = clipSanitizedString(raw.renderStateStats.warnings[i], 240);
+      for (let i = 0; i < rawRenderState.warnings.length && warnings.length < 32; i += 1) {
+        const clean = clipSanitizedString(rawRenderState.warnings[i], 240);
         if (clean) warnings.push(clean);
       }
       rs.warnings = warnings;
     }
-    if (Object.keys(rs).length > 0) {
+    if (hasOwnKeys(rs)) {
       out.renderStateStats = rs;
     }
   }
 
+  let sanitizedLayoutOverLimit = null;
+  let sanitizedShaderModuleLru = null;
+  let sanitizedMemoryTimeline = null;
+  let sanitizedFrameBreakdown = null;
+  let sanitizedPassCmdMs = null;
+  let sanitizedShaderQuarantine = null;
+
   if (isPlainObject(raw.pipelineDiagnostics)) {
     const pdRaw = raw.pipelineDiagnostics;
     const pd = {};
-    for (const intKey of [
-      'liveRenderPipelines',
-      'liveComputePipelines',
-      'drawnRenderPipelines',
-      'dispatchedComputePipelines',
-      'autoLayoutRenderPipelines',
-      'interstagePatchedPipelines',
-      'fallbackRenderPipelines',
-      'pipelinesWithDummyDraws',
-      'pipelinesWithZeroPadDraws',
-      'pipelinesWithSkippedDraws',
-    ]) {
+    for (let i = 0; i < PIPELINE_DIAG_INT_KEYS.length; i += 1) {
+      const intKey = PIPELINE_DIAG_INT_KEYS[i];
       const val = pickNonNegInt(pdRaw, intKey);
       if (val !== undefined) pd[intKey] = val;
     }
@@ -2289,7 +2777,7 @@ function sanitizeGpuTelemetry(raw) {
         const s = clipSanitizedString(entry[sKey], 40);
         if (s) e[sKey] = s;
       }
-      return Object.keys(e).length > 0 ? e : null;
+      return hasOwnKeys(e) ? e : null;
     };
     const sanitizeComputeEntry = (entry) => {
       if (!isPlainObject(entry)) return null;
@@ -2303,7 +2791,7 @@ function sanitizeGpuTelemetry(raw) {
         if (v !== undefined) e[cKey] = v;
       }
       if (typeof entry.autoLayoutRemap === 'boolean') e.autoLayoutRemap = entry.autoLayoutRemap;
-      return Object.keys(e).length > 0 ? e : null;
+      return hasOwnKeys(e) ? e : null;
     };
     for (const listKey of ['topRenderPipelines', 'topIssuePipelines']) {
       if (Array.isArray(pdRaw[listKey])) {
@@ -2323,9 +2811,90 @@ function sanitizeGpuTelemetry(raw) {
       }
       pd.topComputePipelines = items;
     }
-    if (Object.keys(pd).length > 0) {
+    if (pdRaw.layoutOverLimit !== undefined && pdRaw.layoutOverLimit !== null) {
+      sanitizedLayoutOverLimit = sanitizeLayoutOverLimit(pdRaw.layoutOverLimit);
+      if (sanitizedLayoutOverLimit !== null) pd.layoutOverLimit = sanitizedLayoutOverLimit;
+    }
+    if (pdRaw.shaderModuleLru !== undefined && pdRaw.shaderModuleLru !== null) {
+      sanitizedShaderModuleLru = sanitizeShaderModuleLru(pdRaw.shaderModuleLru);
+      if (sanitizedShaderModuleLru !== null) pd.shaderModuleLru = sanitizedShaderModuleLru;
+    }
+    if (pdRaw.memory_timeline !== undefined && pdRaw.memory_timeline !== null) {
+      sanitizedMemoryTimeline = sanitizeMemoryTimeline(pdRaw.memory_timeline);
+      if (sanitizedMemoryTimeline !== null) pd.memory_timeline = sanitizedMemoryTimeline;
+    }
+    if (isPlainObject(pdRaw.frame_breakdown)) {
+      sanitizedFrameBreakdown = sanitizeValue(pdRaw.frame_breakdown);
+      if (isPlainObject(sanitizedFrameBreakdown) && hasOwnKeys(sanitizedFrameBreakdown)) {
+        pd.frame_breakdown = sanitizedFrameBreakdown;
+      }
+    }
+    if (isPlainObject(pdRaw.pass_cmd_ms)) {
+      sanitizedPassCmdMs = sanitizeValue(pdRaw.pass_cmd_ms);
+      if (isPlainObject(sanitizedPassCmdMs) && hasOwnKeys(sanitizedPassCmdMs)) {
+        pd.pass_cmd_ms = sanitizedPassCmdMs;
+      }
+    }
+    if (isPlainObject(pdRaw.shader_quarantine)) {
+      sanitizedShaderQuarantine = sanitizeShaderQuarantine(pdRaw.shader_quarantine);
+      if (sanitizedShaderQuarantine !== null) pd.shader_quarantine = sanitizedShaderQuarantine;
+    }
+    if (hasOwnKeys(pd)) {
       out.pipelineDiagnostics = pd;
     }
+  }
+
+  const topLol =
+    raw.layoutOverLimit !== undefined && raw.layoutOverLimit !== null
+      ? sanitizeLayoutOverLimit(raw.layoutOverLimit)
+      : raw.layout_over_limit !== undefined && raw.layout_over_limit !== null
+        ? sanitizeLayoutOverLimit(raw.layout_over_limit)
+        : sanitizedLayoutOverLimit;
+  if (topLol !== null) {
+    out.layoutOverLimit = topLol;
+  }
+
+  const topLru =
+    raw.shaderModuleLru !== undefined && raw.shaderModuleLru !== null
+      ? sanitizeShaderModuleLru(raw.shaderModuleLru)
+      : raw.shader_module_lru !== undefined && raw.shader_module_lru !== null
+        ? sanitizeShaderModuleLru(raw.shader_module_lru)
+        : sanitizedShaderModuleLru;
+  if (topLru !== null) {
+    out.shaderModuleLru = topLru;
+  }
+
+  const topMt =
+    raw.memory_timeline !== undefined && raw.memory_timeline !== null
+      ? sanitizeMemoryTimeline(raw.memory_timeline)
+      : sanitizedMemoryTimeline;
+  if (topMt !== null) {
+    out.memory_timeline = topMt;
+  }
+
+  if (isPlainObject(raw.frame_breakdown)) {
+    const fbClean = sanitizeValue(raw.frame_breakdown);
+    if (isPlainObject(fbClean) && hasOwnKeys(fbClean)) {
+      out.frame_breakdown = fbClean;
+    }
+  } else if (sanitizedFrameBreakdown !== null && hasOwnKeys(sanitizedFrameBreakdown)) {
+    out.frame_breakdown = sanitizedFrameBreakdown;
+  }
+
+  if (isPlainObject(raw.pass_cmd_ms)) {
+    const pcmClean = sanitizeValue(raw.pass_cmd_ms);
+    if (isPlainObject(pcmClean) && hasOwnKeys(pcmClean)) {
+      out.pass_cmd_ms = pcmClean;
+    }
+  } else if (sanitizedPassCmdMs !== null && hasOwnKeys(sanitizedPassCmdMs)) {
+    out.pass_cmd_ms = sanitizedPassCmdMs;
+  }
+
+  const topQuarantine = isPlainObject(raw.shader_quarantine)
+    ? sanitizeShaderQuarantine(raw.shader_quarantine)
+    : sanitizedShaderQuarantine;
+  if (topQuarantine !== null) {
+    out.shader_quarantine = topQuarantine;
   }
 
   return out;
@@ -3772,6 +4341,14 @@ export class CrashReporter {
     this._boundOnError = null;
     this._boundOnRejection = null;
   }
+
+  /**
+   * Detaches global handlers and clears all buffered state. Idempotent.
+   */
+  destroy() {
+    this.detachGlobalHandlers();
+    this.clear();
+  }
 }
 
 function formatCompactNumber(value) {
@@ -4175,6 +4752,25 @@ export function formatGitHubIssueMarkdown(report, options = {}) {
       }
       if (fb.uniqueMissing !== undefined) {
         gpuParts.push(`uniqueMissingShaders=${fb.uniqueMissing}`);
+      }
+    }
+    if (gpuTelemetry && isPlainObject(gpuTelemetry.swapchain_probe)) {
+      const sp = gpuTelemetry.swapchain_probe;
+      if (sp.count !== undefined) gpuParts.push(`swapchainProbes=${sp.count}`);
+      if (sp.lastSampledMaxLuma !== undefined) gpuParts.push(`maxLuma=${sp.lastSampledMaxLuma}`);
+    }
+    if (gpuTelemetry && isPlainObject(gpuTelemetry.layoutOverLimit)) {
+      const lol = gpuTelemetry.layoutOverLimit;
+      if (lol.layoutOverLimitPipelines !== undefined && lol.layoutOverLimitPipelines > 0) {
+        gpuParts.push(`layoutOverLimitPipelines=${lol.layoutOverLimitPipelines}`);
+      }
+    }
+    if (gpuTelemetry && isPlainObject(gpuTelemetry.shaderModuleLru)) {
+      const lru = gpuTelemetry.shaderModuleLru;
+      const live = lru.live ?? lru.liveCount;
+      const maxE = lru.maxEntries ?? lru.maxLive;
+      if (live !== undefined) {
+        gpuParts.push(maxE !== undefined ? `shaderLru=${live}/${maxE}` : `shaderLru=${live}`);
       }
     }
 

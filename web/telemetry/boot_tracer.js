@@ -8,6 +8,8 @@
 import { sanitizeString, sanitizeValue } from './crash_report.js';
 
 export const DEFAULT_MAX_TRAPS = 256;
+export const DEFAULT_MAX_TRAP_SIGNATURES = 1024;
+export const DEFAULT_MAX_UNRESOLVED_IMPORTS = 512;
 export const DEFAULT_SLOW_THRESHOLD_MS = null;
 export const CHROME_TRACE_CATEGORY = 'playgta6.boot';
 export const DEFAULT_TRACE_PID = 1;
@@ -1164,6 +1166,8 @@ export class BootTracer {
     }
     const {
       maxTraps = DEFAULT_MAX_TRAPS,
+      maxTrapSignatures,
+      maxUnresolvedImports = DEFAULT_MAX_UNRESOLVED_IMPORTS,
       now = defaultNow,
       startMs,
       slowThresholdMs = DEFAULT_SLOW_THRESHOLD_MS,
@@ -1178,6 +1182,20 @@ export class BootTracer {
     if (!Number.isInteger(maxTraps) || maxTraps < 1) {
       throw new RangeError(`maxTraps must be a positive integer, got ${maxTraps}`);
     }
+    const resolvedMaxTrapSignatures =
+      maxTrapSignatures !== undefined
+        ? maxTrapSignatures
+        : Math.max(DEFAULT_MAX_TRAP_SIGNATURES, maxTraps * 4);
+    if (!Number.isInteger(resolvedMaxTrapSignatures) || resolvedMaxTrapSignatures < 1) {
+      throw new RangeError(
+        `maxTrapSignatures must be a positive integer, got ${resolvedMaxTrapSignatures}`
+      );
+    }
+    if (!Number.isInteger(maxUnresolvedImports) || maxUnresolvedImports < 1) {
+      throw new RangeError(
+        `maxUnresolvedImports must be a positive integer, got ${maxUnresolvedImports}`
+      );
+    }
     if (typeof now !== 'function') {
       throw new TypeError('now must be a function returning milliseconds');
     }
@@ -1187,6 +1205,8 @@ export class BootTracer {
     const validatedSlowThresholdMs = validateSlowThresholdMs(slowThresholdMs);
 
     this._maxTraps = maxTraps;
+    this._maxTrapSignatures = resolvedMaxTrapSignatures;
+    this._maxUnresolvedImports = maxUnresolvedImports;
     this._now = now;
     this._slowThresholdMs = validatedSlowThresholdMs;
     this._crashReporter = crashReporter && typeof crashReporter === 'object' ? crashReporter : null;
@@ -1253,6 +1273,9 @@ export class BootTracer {
     const set = this._eventListeners.get(type);
     if (set) {
       set.delete(listener);
+      if (set.size === 0) {
+        this._eventListeners.delete(type);
+      }
     }
   }
 
@@ -1270,6 +1293,17 @@ export class BootTracer {
     if (!set || set.size === 0) {
       return true;
     }
+    if (set.size === 1) {
+      const onlyListener = set.values().next().value;
+      if (typeof onlyListener === 'function') {
+        try {
+          onlyListener(event);
+        } catch {
+          // Telemetry listeners must never break the boot or fault capture path.
+        }
+      }
+      return true;
+    }
     for (const listener of Array.from(set)) {
       try {
         listener(event);
@@ -1278,6 +1312,20 @@ export class BootTracer {
       }
     }
     return true;
+  }
+
+  /**
+   * Tears down all event listeners, external observer references, and bounded buffers.
+   * Idempotent.
+   */
+  destroy() {
+    this._eventListeners.clear();
+    this._crashReporter = null;
+    this._hud = null;
+    this._onFaultRecord = null;
+    this._eventTarget = null;
+    this._console = null;
+    this.reset();
   }
 
   /**
@@ -1539,16 +1587,35 @@ export class BootTracer {
       overwrite = opts.overwrite;
     }
 
-    const nonControlKeys = Object.keys(opts).filter((key) => key !== 'elapsedMs' && key !== 'overwrite');
+    let nonControlCount = 0;
+    let firstNonControlKey = null;
+    for (const key in opts) {
+      if (
+        Object.prototype.hasOwnProperty.call(opts, key) &&
+        key !== 'elapsedMs' &&
+        key !== 'overwrite'
+      ) {
+        if (nonControlCount === 0) {
+          firstNonControlKey = key;
+        }
+        nonControlCount += 1;
+      }
+    }
     let detail;
-    if (nonControlKeys.length === 0) {
+    if (nonControlCount === 0) {
       detail = undefined;
-    } else if (nonControlKeys.length === 1 && nonControlKeys[0] === 'detail') {
+    } else if (nonControlCount === 1 && firstNonControlKey === 'detail') {
       detail = opts.detail;
     } else {
       detail = {};
-      for (const key of nonControlKeys) {
-        detail[key] = opts[key];
+      for (const key in opts) {
+        if (
+          Object.prototype.hasOwnProperty.call(opts, key) &&
+          key !== 'elapsedMs' &&
+          key !== 'overwrite'
+        ) {
+          detail[key] = opts[key];
+        }
       }
     }
 
@@ -1741,7 +1808,14 @@ export class BootTracer {
     const elapsedMs = this._elapsed();
 
     const signature = `${kind}|${guestVa ?? ''}|${(dll ?? '').toLowerCase()}!${symbol ?? ''}`;
-    const occurrences = (this._signatures.get(signature) ?? 0) + 1;
+    const existingSigCount = this._signatures.get(signature);
+    const occurrences = (existingSigCount ?? 0) + 1;
+    if (existingSigCount === undefined && this._signatures.size >= this._maxTrapSignatures) {
+      const oldestSig = this._signatures.keys().next().value;
+      if (oldestSig !== undefined) {
+        this._signatures.delete(oldestSig);
+      }
+    }
     this._signatures.set(signature, occurrences);
 
     this._trapSeq += 1;
@@ -1772,6 +1846,12 @@ export class BootTracer {
           existing.guestVa = guestVa;
         }
       } else {
+        if (this._imports.size >= this._maxUnresolvedImports) {
+          const oldestImportKey = this._imports.keys().next().value;
+          if (oldestImportKey !== undefined) {
+            this._imports.delete(oldestImportKey);
+          }
+        }
         this._imports.set(key, {
           name: importName,
           dll,

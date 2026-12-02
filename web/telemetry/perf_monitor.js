@@ -471,7 +471,8 @@ export class PerfMonitor {
    * Keeps any attached HUD timer active so subsequent ticks push fresh values.
    */
   reset() {
-    const nowMs = this._now();
+    const rawNowMs = this._now();
+    const nowMs = typeof rawNowMs === 'number' && Number.isFinite(rawNowMs) ? rawNowMs : 0;
 
     this._frameDeltas.fill(0);
     this._scratchSorted.fill(0);
@@ -682,7 +683,9 @@ export class PerfMonitor {
       this._snapshotVersion += 1;
     }
 
-    this._lastFrameTimestamp = ts;
+    if (Number.isFinite(ts)) {
+      this._lastFrameTimestamp = ts;
+    }
     return deltaMs;
   }
 
@@ -791,7 +794,9 @@ export class PerfMonitor {
       const diff = ts - this._gpuEpochMs;
       dtMs = diff > 0 ? diff : 0;
     }
-    this._gpuLastTimestamp = ts;
+    if (Number.isFinite(ts)) {
+      this._gpuLastTimestamp = ts;
+    }
 
     this._totalGpuBatches += 1;
     this._totalGpuPackets += packets;
@@ -846,7 +851,9 @@ export class PerfMonitor {
       const diff = ts - this._ioEpochMs;
       dtMs = diff > 0 ? diff : 0;
     }
-    this._ioLastTimestamp = ts;
+    if (Number.isFinite(ts)) {
+      this._ioLastTimestamp = ts;
+    }
 
     this._totalBytesRead += bytes;
     if (cacheHit) {
@@ -1452,7 +1459,11 @@ export class PerfMonitor {
 
     this._hud = hud;
     this._hudTimerId = this._setInterval(() => {
-      this.pushHudMetrics();
+      try {
+        this.pushHudMetrics();
+      } catch {
+        // Periodic HUD push errors must never break the interval loop.
+      }
     }, intervalMs);
 
     return () => {
@@ -1470,6 +1481,14 @@ export class PerfMonitor {
       this._clearInterval(id);
     }
     this._hud = null;
+  }
+
+  /**
+   * Detaches any active HUD timer and resets all rolling buffers/counters. Idempotent.
+   */
+  destroy() {
+    this.detachHud();
+    this.reset();
   }
 }
 
