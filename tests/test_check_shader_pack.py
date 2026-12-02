@@ -5,8 +5,10 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -33,14 +35,29 @@ DEEP = (
     + ")" * 130
     + "; }"
 )
-# A stand-in for Dawn's tint (CI has none): reads the module path (last argument), exits 1 with a Tint-style diagnostic
-# on stderr when the module contains "tint_reject", sleeps when it contains "tint_hang", else exits 0.
+# Prefer compiling a tiny native fake_tint binary once in setUpClass (rustc is always present alongside cargo):
+# on Windows this avoids cmd.exe + findstr.exe + Defender .bat-scan stalls that can exceed short probe timeouts
+# under load, and avoids any grandchild process when killed on timeout. Script shims stay as a fallback.
+FAKE_TINT_RS = """\
+fn main() {
+    let path = std::env::args().last().unwrap_or_default();
+    let src = std::fs::read_to_string(&path).unwrap_or_default();
+    if src.contains("tint_reject") {
+        eprintln!("f.wgsl:1:1 error: fake rejection of 'zz'");
+        std::process::exit(1);
+    }
+    if src.contains("tint_hang") {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+}
+"""
 FAKE_TINT_BAT = "\r\n".join(
     [
         "@echo off",
+        'findstr /C:"tint_reject" /C:"tint_hang" "%~3" >nul || exit /b 0',
         'findstr /C:"tint_reject" "%~3" >nul && (echo f.wgsl:1:1 error: fake rejection of \'zz\' 1>&2 & exit /b 1)',
-        'findstr /C:"tint_hang" "%~3" >nul && ping -n 6 127.0.0.1 >nul',
-        "exit /b 0",
+        ":hang",
+        "goto hang",
         "",
     ]
 )
@@ -58,9 +75,33 @@ FAKE_TINT_SH = "\n".join(
 
 @unittest.skipUnless(shutil.which("cargo"), "cargo not available")
 class CheckShaderPackTests(unittest.TestCase):
+    _fake_tint_dir: tempfile.TemporaryDirectory[str] | None = None
+    _fake_tint_exe: Path | None = None
+
     @classmethod
     def setUpClass(cls):
         csp.build("debug")
+        cls._fake_tint_dir = None
+        cls._fake_tint_exe = None
+        rustc = shutil.which("rustc")
+        if rustc:
+            td = tempfile.TemporaryDirectory()
+            src = Path(td.name) / "fake_tint.rs"
+            exe = Path(td.name) / ("fake_tint.exe" if sys.platform == "win32" else "fake_tint")
+            src.write_text(FAKE_TINT_RS, encoding="utf-8")
+            proc = subprocess.run([rustc, str(src), "-o", str(exe)], capture_output=True)
+            if proc.returncode == 0 and exe.is_file():
+                cls._fake_tint_dir = td
+                cls._fake_tint_exe = exe
+            else:
+                td.cleanup()
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls._fake_tint_dir is not None:
+            cls._fake_tint_dir.cleanup()
+            cls._fake_tint_dir = None
+            cls._fake_tint_exe = None
 
     def run_check(self, entries, version=None, extra=()):
         with tempfile.TemporaryDirectory() as d:
@@ -71,6 +112,7 @@ class CheckShaderPackTests(unittest.TestCase):
             # The example writes to the inherited stdout handle, so capture through the report file instead.
             with contextlib.redirect_stdout(out):
                 code = csp.main([str(pack), "--debug", "--no-build", "--json-out", str(report), *extra])
+            self.assertTrue(report.is_file(), f"check_shader_pack exited {code} without writing report.json")
             rep = json.loads(report.read_text())
             # The report echoes the pack path, whose random temp-dir name can contain any substring a test asserts
             # is absent from the report (e.g. "zz"); nothing here checks it.
@@ -109,6 +151,8 @@ class CheckShaderPackTests(unittest.TestCase):
         self.assertEqual((code, rep["failed"]), (1, 1))
 
     def make_fake_tint(self, d):
+        if self._fake_tint_exe is not None and self._fake_tint_exe.is_file():
+            return self._fake_tint_exe
         win = sys.platform == "win32"
         exe = Path(d) / ("fake_tint.bat" if win else "fake_tint.sh")
         exe.write_bytes((FAKE_TINT_BAT if win else FAKE_TINT_SH).encode())
@@ -163,12 +207,17 @@ class CheckShaderPackTests(unittest.TestCase):
         self.assertEqual((code, rep["failed"], rep["tint"]["rejected"]), (0, 0, 0))
 
     def test_tint_timeout_is_no_verdict_not_a_rejection(self):
-        code, rep, rows = self.run_tint_check([(1, COMPUTE, GOOD + "\n// tint_hang")], "--tint-timeout", "0.5")
+        timeout_arg = "0.5" if self._fake_tint_exe is not None else "1.5"
+        t0 = time.monotonic()
+        code, rep, rows = self.run_tint_check([(1, COMPUTE, GOOD + "\n// tint_hang")], "--tint-timeout", timeout_arg)
+        elapsed = time.monotonic() - t0
         self.assertEqual(code, 1)
         t = rep["tint"]
         self.assertEqual((t["ok"], t["rejected"], t["unavailable"]), (0, 0, 1))
         self.assertEqual((t["tint_only"], t["naga_only"]), ([], []))
         self.assertTrue(rows[1].endswith("tint-unavailable"))
+        # Killing the timed-out shim must not leave an orphaned grandchild blocking exit for 5+ seconds.
+        self.assertLess(elapsed, 4.5)
 
     def test_without_tint_the_report_has_no_tint_section(self):
         code, rep = self.run_check([(1, COMPUTE, GOOD)])
@@ -205,6 +254,57 @@ class CheckShaderPackTests(unittest.TestCase):
 
     def test_missing_pack_exits_two(self):
         self.assertEqual(csp.main([str(Path(tempfile.gettempdir()) / "nope.wgsl.pack"), "--no-build"]), 2)
+
+
+class CheckShaderPackSubprocessTests(unittest.TestCase):
+    def test_invalid_tint_timeout_exits_two(self):
+        with tempfile.TemporaryDirectory() as d:
+            pack = Path(d) / "t.wgsl.pack"
+            pack.write_bytes(wgpk.build_wgpk([(1, COMPUTE, GOOD)]))
+            for bad in ("0", "-1.5", "nan", "inf"):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    rc = csp.main([str(pack), "--no-build", "--tint-timeout", bad])
+                self.assertEqual(rc, 2)
+                self.assertIn("invalid --tint-timeout", stderr.getvalue())
+
+    def test_run_subprocess_handles_missing_executable_without_oserror(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc = csp._run_subprocess([str(Path(tempfile.gettempdir()) / "definitely_missing_binary_pg6.exe")])
+        self.assertEqual(rc, 2)
+        self.assertIn("failed to run", stderr.getvalue())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows Job Object descendant cleanup test")
+    def test_windows_job_object_reaps_orphaned_grandchild_on_exit(self):
+        with tempfile.TemporaryDirectory() as d:
+            pid_file = Path(d) / "grandchild.pid"
+            # Parent spawns a sleeping Python grandchild and exits immediately; the kill-on-close
+            # Job Object must terminate the grandchild so no orphan survives.
+            parent_code = (
+                "import pathlib, subprocess, sys; "
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid), encoding='utf-8')"
+            )
+            t0 = time.monotonic()
+            rc = csp._run_subprocess([sys.executable, "-c", parent_code])
+            elapsed = time.monotonic() - t0
+            self.assertEqual(rc, 0)
+            self.assertLess(elapsed, 5.0)
+            child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            # Confirm the grandchild is no longer running (WaitForSingleObject on process handle).
+            import ctypes
+
+            SYNCHRONIZE = 0x00100000
+            WAIT_OBJECT_0 = 0x00000000
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel32.OpenProcess(SYNCHRONIZE, False, child_pid)
+            if handle:
+                try:
+                    wait_rc = kernel32.WaitForSingleObject(handle, 2000)
+                    self.assertEqual(wait_rc, WAIT_OBJECT_0, "grandchild process was not reaped by Job Object")
+                finally:
+                    kernel32.CloseHandle(handle)
 
 
 if __name__ == "__main__":

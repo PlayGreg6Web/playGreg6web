@@ -21,6 +21,8 @@ docs/SHADER_PACKS.md ("Verify a pack").
 from __future__ import annotations
 
 import argparse
+import ctypes
+import math
 import shutil
 import subprocess
 import sys
@@ -28,6 +30,141 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 EXAMPLE = "check_wgsl_pack"
+
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+
+def _create_kill_on_close_job() -> int | None:
+    """Create an anonymous Windows Job Object that kills all descendants when its handle closes."""
+    if sys.platform != "win32":
+        return None
+    try:
+        from ctypes import wintypes
+
+        class _BasicLimitInfo(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _ExtendedLimitInfo(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BasicLimitInfo),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _ExtendedLimitInfo()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(
+            job,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            kernel32.CloseHandle(job)
+            return None
+        return int(job)
+    except Exception:
+        return None
+
+
+def _assign_to_job(job: int | None, proc: subprocess.Popen[bytes]) -> bool:
+    if job is None or sys.platform != "win32":
+        return False
+    handle = getattr(proc, "_handle", None)
+    if handle is None:
+        return False
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        return bool(kernel32.AssignProcessToJobObject(wintypes.HANDLE(job), wintypes.HANDLE(int(handle))))
+    except Exception:
+        return False
+
+
+def _close_job(job: int | None) -> None:
+    if job is None or sys.platform != "win32":
+        return
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(wintypes.HANDLE(job))
+    except Exception:
+        pass
+
+
+def _run_subprocess(cmd: list[str], *, cwd: Path | None = None) -> int:
+    """Run `cmd` and ensure Windows descendant trees are reaped cleanly on exit or interrupt."""
+    job = _create_kill_on_close_job()
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        proc = subprocess.Popen(cmd, cwd=cwd)
+        _assign_to_job(job, proc)
+        return proc.wait()
+    except KeyboardInterrupt:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        return 130
+    except OSError as exc:
+        print(f"check_shader_pack: failed to run {cmd[0]}: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        # Closing the kill-on-close Job Object terminates any surviving grandchild processes
+        # (such as a timed-out Windows .bat Tint shim's children) so handles/pipes never hang.
+        _close_job(job)
 
 
 def example_path(profile: str) -> Path:
@@ -42,7 +179,7 @@ def build(profile: str) -> None:
     cmd = [cargo, "build", "-q", "-p", "playgta6-shaders", "--example", EXAMPLE]
     if profile == "release":
         cmd.append("--release")
-    if subprocess.run(cmd, cwd=REPO).returncode != 0:
+    if _run_subprocess(cmd, cwd=REPO) != 0:
         raise SystemExit(2)
 
 
@@ -64,6 +201,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"check_shader_pack: pack not found: {pack}", file=sys.stderr)
         return 2
     profile = "debug" if args.debug else "release"
+    if not math.isfinite(args.tint_timeout) or args.tint_timeout <= 0:
+        print(f"check_shader_pack: invalid --tint-timeout: {args.tint_timeout}", file=sys.stderr)
+        return 2
     if args.tint and not Path(args.tint).is_file():
         print(f"check_shader_pack: tint not found: {args.tint}", file=sys.stderr)
         return 2
@@ -83,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.tint:
         cmd += ["--tint", args.tint, "--tint-timeout", str(args.tint_timeout)]
     sys.stdout.flush()
-    return subprocess.run(cmd).returncode
+    return _run_subprocess(cmd)
 
 
 if __name__ == "__main__":

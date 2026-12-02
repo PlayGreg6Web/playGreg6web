@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -53,40 +54,90 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return doc if isinstance(doc, dict) else None
 
 
+def _name_matches(pack_name: str, built_names: Sequence[str]) -> bool:
+    if pack_name in built_names:
+        return True
+    if os.name == "nt":
+        target = pack_name.lower()
+        return any(name.lower() == target for name in built_names)
+    return False
+
+
+def _commit_from_build_info(
+    info_path: Path,
+    pack_name: str,
+    *,
+    keys: tuple[str, ...] = ("final", "merged", "pack"),
+    require_listed: bool = False,
+) -> str | None:
+    info = _read_json(info_path)
+    if not info or info.get("schema") != "playgta6-shader-pack-build-info":
+        return None
+    built = [re.split(r"[\\/]", str(info[k]))[-1] for k in keys if info.get(k)]
+    if built:
+        if not _name_matches(pack_name, built):
+            return None
+    elif require_listed:
+        return None
+    return _sha(info.get("commit"))
+
+
 def translator_commit(pack: Path) -> tuple[str | None, str | None]:
     """(commit, source) of the translator that built `pack`: its stamp's git_head, else build-info.json's commit."""
-    stamp = _read_json(Path(f"{pack}.stamp.json")) or _read_json(pack.with_suffix(".stamp.json"))
-    sha = _sha(stamp.get("git_head")) if stamp else None
+    pack = Path(pack)
+    for stamp_path in (Path(f"{pack}.stamp.json"), pack.with_suffix(".stamp.json")):
+        stamp = _read_json(stamp_path)
+        sha = _sha(stamp.get("git_head")) if stamp else None
+        if sha:
+            return sha, "stamp"
+    sha = _commit_from_build_info(pack.parent / "build-info.json", pack.name)
     if sha:
-        return sha, "stamp"
-    info = _read_json(pack.parent / "build-info.json")
-    if info and info.get("schema") == "playgta6-shader-pack-build-info":
-        built = [re.split(r"[\\/]", str(info[k]))[-1] for k in ("final", "merged", "pack") if info.get(k)]
-        if not built or pack.name in built:
-            sha = _sha(info.get("commit"))
-            if sha:
-                return sha, "build-info"
+        return sha, "build-info"
+    # `tools/build_shader_pack.ps1` places the plain/delta part at `<OutDir>/parts/std.wgsl.pack`
+    # while writing `<OutDir>/build-info.json` one level up.
+    if pack.parent.name.lower() == "parts":
+        sha = _commit_from_build_info(
+            pack.parent.parent / "build-info.json",
+            pack.name,
+            keys=("pack",),
+            require_listed=True,
+        )
+        if sha:
+            return sha, "build-info"
     return None, None
 
 
 def git_is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool | None:
     """True/False from `git merge-base --is-ancestor`; None when git or one of the commits is unavailable."""
+    repo_str = str(Path(repo))
     try:
+        rc = subprocess.run(
+            ["git", "-C", repo_str, "merge-base", "--is-ancestor", ancestor, descendant],
+            capture_output=True,
+            timeout=_GIT_TIMEOUT_S,
+        ).returncode
+        if rc == 0:
+            return True
+        if rc != 1:
+            return None
         for sha in (ancestor, descendant):
-            if subprocess.run(["git", "-C", str(repo), "cat-file", "-e", f"{sha}^{{commit}}"],
-                              capture_output=True, timeout=_GIT_TIMEOUT_S).returncode != 0:
+            if subprocess.run(
+                ["git", "-C", repo_str, "cat-file", "-e", f"{sha}^{{commit}}"],
+                capture_output=True,
+                timeout=_GIT_TIMEOUT_S,
+            ).returncode != 0:
                 return None
-        rc = subprocess.run(["git", "-C", str(repo), "merge-base", "--is-ancestor", ancestor, descendant],
-                            capture_output=True, timeout=_GIT_TIMEOUT_S).returncode
     except (OSError, subprocess.SubprocessError):
         return None
-    return {0: True, 1: False}.get(rc)
+    return False
 
 
 def check_pack(pack: Path, repo: Path = REPO, *, allow_stale: bool = False,
                requirements: Sequence[tuple[str, str]] = REQUIRED_FIXES,
                is_ancestor: IsAncestor = git_is_ancestor) -> dict[str, Any]:
     """The `shader_pack` block of a boot report: name only (no host paths), status, stale flag, what is missing."""
+    pack = Path(pack)
+    repo = Path(repo)
     commit, source = translator_commit(pack)
     info: dict[str, Any] = {"name": pack.name, "status": "unknown", "stale": False, "allow_stale": bool(allow_stale),
                             "translator_commit": commit, "commit_source": source, "missing": []}

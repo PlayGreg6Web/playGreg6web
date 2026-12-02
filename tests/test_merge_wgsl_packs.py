@@ -464,6 +464,158 @@ class MergeTests(unittest.TestCase):
             self.assertEqual(mp.resolved_bindings(vs_ro_pack_stage), 4)
             self.assertEqual(mp.resolved_bindings(cs_st_spill_stage), 3)
 
+    def test_streaming_multi_chunk_merge_bit_exact_and_zero_full_pack_reads(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            # Payloads larger than the forced 64-byte chunk size, including contiguous runs,
+            # interleaved overrides, and an empty payload to exercise chunk-straddling hashing.
+            wgsl_10 = "@vertex fn vs10() -> @builtin(position) vec4<f32> {\n" + ("    // pad10\n" * 16) + "    return vec4<f32>(0.0);\n}\n"
+            wgsl_20_old = "@fragment fn fs20_old() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }\n"
+            wgsl_20_new = "@fragment fn fs20_new() -> @location(0) vec4<f32> {\n" + ("    // pad20\n" * 20) + "    return vec4<f32>(1.0);\n}\n"
+            wgsl_30 = "@compute @workgroup_size(64, 1, 1) fn cs30() {\n" + ("    var x: u32 = 1u;\n" * 18) + "}\n"
+            wgsl_40 = "@compute @workgroup_size(1, 1, 1) fn cs40() {\n" + ("    var y: u32 = 2u;\n" * 14) + "}\n"
+            wgsl_50 = ""  # zero-length payload edge case
+
+            delta = write_pack(
+                d,
+                "delta.wgsl.pack",
+                [(0x20, "fragment", wgsl_20_new), (0x50, "compute", wgsl_50)],
+                {
+                    "0x0000000000000020": stage(1, stage_name="fragment"),
+                    "0x0000000000000050": stage(1, stage_name="compute"),
+                },
+                version=2,
+            )
+            base = write_pack(
+                d,
+                "base.wgsl.pack",
+                [
+                    (0x10, "vertex", wgsl_10),
+                    (0x20, "fragment", wgsl_20_old),
+                    (0x30, "compute", wgsl_30),
+                    (0x40, "compute", wgsl_40),
+                ],
+                {
+                    "0x0000000000000010": stage(1, stage_name="vertex"),
+                    "0x0000000000000020": stage(3, stage_name="fragment"),
+                    "0x0000000000000030": stage(2, stage_name="compute"),
+                    "0x0000000000000040": stage(2, stage_name="compute"),
+                },
+                version=1,
+            )
+
+            out = d / "merged.wgsl.pack"
+            old_chunk = mp.CHUNK
+            orig_read_bytes = Path.read_bytes
+            pack_read_bytes_calls: list[Path] = []
+
+            def guarded_read_bytes(path_self: Path) -> bytes:
+                if path_self.name.endswith(".wgsl.pack"):
+                    pack_read_bytes_calls.append(path_self)
+                return orig_read_bytes(path_self)
+
+            mp.CHUNK = 64
+            Path.read_bytes = guarded_read_bytes  # type: ignore[method-assign]
+            try:
+                summary = mp.merge([delta, base], out, force_v2=True, prefer_first=True, verify=True)
+                standalone = mp.verify_merged_pack(out, [delta, base], prefer_first=True)
+            finally:
+                mp.CHUNK = old_chunk
+                Path.read_bytes = orig_read_bytes  # type: ignore[method-assign]
+
+            self.assertEqual(pack_read_bytes_calls, [], "merge/verify must never load .wgsl.pack via read_bytes()")
+            self.assertTrue(summary["verified"])
+            self.assertTrue(standalone["verified"])
+            self.assertEqual(summary["pack_version"], 2)
+            self.assertEqual(summary["merged_entries"], 5)
+
+            expected_bytes = wgpk.build_wgpk(
+                [
+                    (0x10, "vertex", wgsl_10),
+                    (0x20, "fragment", wgsl_20_new),
+                    (0x30, "compute", wgsl_30),
+                    (0x40, "compute", wgsl_40),
+                    (0x50, "compute", wgsl_50),
+                ],
+                version=2,
+            )
+            self.assertEqual(out.read_bytes(), expected_bytes)
+
+    def test_merge_preserves_stride1_cbv_index_offset_and_unresolved_ranking(self):
+        cs_wgsl = "@compute @workgroup_size(64, 1, 1) fn cs_main() {}\n"
+        stride1_stage = {
+            "stage": "compute",
+            "bindings": [
+                {
+                    "group": 0,
+                    "binding": 0,
+                    "kind": "read_only_storage",
+                    "source": {
+                        "cbv_indexed_resource_heap": {
+                            "cbv": {"user_sgpr": 4, "root_descriptor": True},
+                            "byte_offset": 16,
+                            "shift": 0,
+                            "stride": 32,
+                            "index_offset": {"user_sgpr": 6, "stride": 1},
+                        }
+                    },
+                },
+                {
+                    "group": 0,
+                    "binding": 1,
+                    "kind": "uniform",
+                    "source": {"unresolved": "cb_dynamic_offset"},
+                },
+            ],
+        }
+        all_unresolved_stage = {
+            "stage": "compute",
+            "bindings": [
+                {"group": 0, "binding": 0, "kind": "read_only_storage", "source": {"unresolved": True}},
+                {"group": 0, "binding": 1, "kind": "uniform", "source": {"unresolved": True}},
+            ],
+        }
+        self.assertEqual(mp.resolved_bindings(stride1_stage), 1)
+        self.assertEqual(mp.resolved_bindings(all_unresolved_stage), 0)
+
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            # Pack A has 2 unresolved direct bindings (resolved_bindings == 0);
+            # Pack B has 1 resolved stride=1 CBV-indexed binding + 1 unresolved (resolved_bindings == 1).
+            pack_a = write_pack(
+                d,
+                "a.wgsl.pack",
+                [(0x555, "compute", cs_wgsl)],
+                {"0x0000000000000555": all_unresolved_stage},
+                version=2,
+                reflect_version=3,
+            )
+            pack_b = write_pack(
+                d,
+                "b.wgsl.pack",
+                [(0x555, "compute", cs_wgsl)],
+                {"0x0000000000000555": stride1_stage},
+                version=2,
+                reflect_version=3,
+            )
+            out = d / "merged_stride1.wgsl.pack"
+            summary = mp.merge([pack_a, pack_b], out, force_v2=True, verify=True)
+            self.assertTrue(summary["verified"])
+            merged_sc = json.loads((d / "merged_stride1.wgsl.pack.reflect.json").read_text(encoding="utf-8"))
+            self.assertEqual(merged_sc["stages"]["0x0000000000000555"], stride1_stage)
+            self.assertEqual(
+                merged_sc["stages"]["0x0000000000000555"]["bindings"][0]["source"]["cbv_indexed_resource_heap"][
+                    "index_offset"
+                ]["stride"],
+                1,
+            )
+
+    def test_wgpk_v2_64bit_offsets_over_2gib_and_4gib_roundtrip(self):
+        for offset in ((1 << 31) + 4096, (1 << 32) + 8192, (5 << 30) + 12345):
+            packed = mp._pack_toc_entry(2, 0xCAFEBABE12345678, 3, offset, 2 * 1024 * 1024)
+            h, stage_code, reserved, length, got_offset = mp.ENTRY_V2.unpack(packed)
+            self.assertEqual((h, stage_code, reserved, length, got_offset), (0xCAFEBABE12345678, 3, b"\0\0\0", 2 * 1024 * 1024, offset))
+
 
 class WgslMinifyTests(unittest.TestCase):
     def test_minify_preserves_tokens_idempotence_and_downstream_parsers(self):

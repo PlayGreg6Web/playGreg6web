@@ -114,8 +114,60 @@ class FreshnessTests(unittest.TestCase):
             self.assertRegex(sha, r"^[0-9a-f]{40}$")
             self.assertTrue(label)
 
+    def test_delta_merged_pack_and_parts_fallback_without_false_warnings(self):
+        parts_dir = self.d / "parts"
+        parts_dir.mkdir()
+        part_pack = parts_dir / "std.wgsl.pack"
+        part_pack.write_bytes(b"WGPK")
+        other_part = parts_dir / "other.wgsl.pack"
+        other_part.write_bytes(b"WGPK")
+
+        self.build_info(
+            status="done",
+            commit=NEW,
+            flags={"delta_pack": True, "prefer_first": True},
+            merge_with=[{"path": "H:\\old\\base.wgsl.pack", "bytes": 1_500_000_000}],
+            pack=str(part_pack),
+            merged=str(self.pack),
+            final=str(self.pack),
+        )
+
+        # Merged delta pack via build-info fallback -> fresh, no warning.
+        info = self.check({NEW: True})
+        self.assertEqual((info["status"], info["stale"], info["commit_source"]), ("fresh", False, "build-info"))
+        self.assertIsNone(spf.warning_line(info))
+
+        # Delta part under parts/std.wgsl.pack resolves via parent build-info.json -> fresh.
+        part_info = spf.check_pack(part_pack, self.d, requirements=REQS, is_ancestor=ancestry({NEW: True}))
+        self.assertEqual((part_info["status"], part_info["stale"], part_info["commit_source"]), ("fresh", False, "build-info"))
+        self.assertIsNone(spf.warning_line(part_info))
+
+        # Unrelated file under parts/ does not inherit parent build-info.json.
+        other_info = spf.check_pack(other_part, self.d, requirements=REQS, is_ancestor=ancestry({NEW: True}))
+        self.assertEqual((other_info["status"], other_info["stale"]), ("unknown", False))
+
+    def test_stamp_without_git_head_falls_back_to_build_info(self):
+        Path(f"{self.pack}.stamp.json").write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
+        self.build_info(commit=NEW, final=str(self.pack))
+        info = self.check({NEW: True})
+        self.assertEqual((info["status"], info["commit_source"]), ("fresh", "build-info"))
+
 
 class GitAncestryTests(unittest.TestCase):
+    def test_current_repo_head_satisfies_required_fixes(self):
+        head = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        with tempfile.TemporaryDirectory() as t:
+            pack = Path(t) / "merged.wgsl.pack"
+            pack.write_bytes(b"WGPK")
+            Path(f"{pack}.stamp.json").write_text(json.dumps({"schema_version": 1, "git_head": head}), encoding="utf-8")
+            info = spf.check_pack(pack, REPO_ROOT)
+            self.assertEqual((info["status"], info["stale"], info["missing"]), ("fresh", False, []))
+            self.assertIsNone(spf.warning_line(info))
     def test_real_repo_ancestry(self):
         with tempfile.TemporaryDirectory() as t:
             repo = Path(t)
