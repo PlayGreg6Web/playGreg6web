@@ -49,6 +49,11 @@ python tools/merge_sample_type_hints.py <run dir> <run dir> ... -o H:\pg6-hints\
 .\tools\build_shader_pack.ps1 -Dump ... -MergeWith ... -SampleTypeHints H:\pg6-hints\merged.json
 ```
 
+Browser hints: add `--reflect <merge-with pack>.reflect.json`. The browser recorder keys some fragment slots without the
+128 group-0 shift and, without known shifts, names a draw's slots under both the vertex and the fragment hash; the flag
+moves those onto the pack's texture bindings and drops the rest (`reflect: kept/shifted/dropped/unknown_stage`). A hint
+on a sampled slot is still a no-op: the translator only retypes load-only textures.
+
 Keep real hints files out of the repo (they name the title's shader hashes).
 
 ## What the tools do

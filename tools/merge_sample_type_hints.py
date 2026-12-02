@@ -11,6 +11,12 @@ dropped (the translator skips them too).
 
 A run directory means its `sample_type_hints.json`; a run without one (no hints recorded) is skipped with a note.
 Exit 0 when written (conflicts only warn), 2 on a bad input or when no input had a hints file.
+
+`--reflect <pack>.reflect.json` checks each hint against the texture bindings the pack declares (the translator
+matches hints by its own `(group, binding)`, #2419). The browser recorder keys a fragment slot without the stage's
+group-0 shift (binding 1 for the pack's 129) and, when it does not know the shifts, names every slot of a draw under
+both the vertex and the fragment hash. A fragment hint whose binding is not a texture but `binding + 128` is moves
+there; a hint on a non-texture slot of a known stage is dropped; hints for stages missing from the sidecar are kept.
 """
 
 from __future__ import annotations
@@ -23,6 +29,8 @@ from typing import Any, Iterable
 
 HINTS_NAME = "sample_type_hints.json"
 SAMPLE_TYPES = ("uint", "sint")
+# First group-0 binding of a fragment stage in the pack (vertex and compute stages start at 0).
+FRAGMENT_GROUP0_BASE = 128
 
 
 class HintsError(Exception):
@@ -85,6 +93,44 @@ def merge(sources: Iterable[tuple[str, list[dict[str, Any]]]]) -> tuple[list[dic
     return list(merged.values()), warnings
 
 
+def load_texture_slots(path: Path) -> dict[str, set[tuple[int, int]]]:
+    """`hash -> {(group, binding)}` of the texture bindings in a stage reflection sidecar."""
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as err:
+        raise HintsError(f"{path}: {err}") from err
+    stages = doc.get("stages") if isinstance(doc, dict) else None
+    if not isinstance(stages, dict):
+        raise HintsError(f'{path}: expected a stage reflection sidecar ({{"stages": {{...}}}})')
+    return {
+        "0x" + h.removeprefix("0x").lower(): {
+            (b["group"], b["binding"]) for b in s.get("bindings", []) if b.get("kind") == "texture"
+        }
+        for h, s in stages.items()
+        if isinstance(s, dict)
+    }
+
+
+def rebind(hints: list[dict[str, Any]], slots: dict[str, set[tuple[int, int]]]) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """The hints moved onto the pack's texture bindings (see the module doc) and a count per outcome."""
+    out: list[dict[str, Any]] = []
+    counts = {"kept": 0, "shifted": 0, "dropped": 0, "unknown_stage": 0}
+    for h in hints:
+        tex = slots.get(h["hash"])
+        if tex is None:
+            counts["unknown_stage"] += 1
+            out.append(h)
+        elif (h["group"], h["binding"]) in tex:
+            counts["kept"] += 1
+            out.append(h)
+        elif h["stage"] == "fragment" and h["group"] == 0 and (0, h["binding"] + FRAGMENT_GROUP0_BASE) in tex:
+            counts["shifted"] += 1
+            out.append({**h, "binding": h["binding"] + FRAGMENT_GROUP0_BASE})
+        else:
+            counts["dropped"] += 1
+    return out, counts
+
+
 def resolve(arg: str) -> Path | None:
     p = Path(arg)
     if p.is_dir():
@@ -107,7 +153,9 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("inputs", nargs="+", help=f"run directories (their {HINTS_NAME}) or hints files")
     ap.add_argument("-o", "--out", required=True, help="merged hints file to write")
+    ap.add_argument("--reflect", help="the pack's .reflect.json: move/drop hints that miss its texture bindings")
     args = ap.parse_args(argv)
+    counts = None
     sources = []
     try:
         for arg in args.inputs:
@@ -119,6 +167,10 @@ def main(argv: list[str] | None = None) -> int:
         if not sources:
             raise HintsError(f"no input had a {HINTS_NAME}")
         hints, warnings = merge(sources)
+        if args.reflect:
+            hints, counts = rebind(hints, load_texture_slots(Path(args.reflect)))
+            hints, more = merge([("rebound", hints)])
+            warnings += more
     except HintsError as err:
         print(f"error: {err}", file=sys.stderr)
         return 2
@@ -128,6 +180,8 @@ def main(argv: list[str] | None = None) -> int:
     total = sum(len(h) for _, h in sources)
     print(f"{len(hints)} hints from {len(sources)} file(s) ({total} read, {len(warnings)} conflicting slot(s) skipped)"
           f" -> {args.out}")
+    if counts is not None:
+        print("reflect: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
     return 0
 
 
