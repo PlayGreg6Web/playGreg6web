@@ -179,6 +179,26 @@ void test_sidecar_validation() {
         const StageRecord* s = r.by_hash(1);
         CHECK(s && s->group_layouts.size() == 1 && s->group_layouts[0].size() == 1);  // the arena binding is not in the layout
     }
+    // ro_pack (group 3 binding 5, read_only_storage) / st_spill (group 3 binding 6, storage): runtime-owned buffers
+    // that stay in the layout. One such binding used to reject the whole merged-pack sidecar.
+    const std::string ro_pack = R"({"group":3,"binding":5,"kind":"read_only_storage","source":{"ro_pack":true}})";
+    const std::string st_spill = R"({"group":3,"binding":6,"kind":"storage","source":{"st_spill":true}})";
+    CHECK(accepts(3, stage(R"("ro_pack":{"group":3,"binding":5,"entries":[]},)" + bnd(ro_pack + "," + st_spill))));
+    CHECK(rejects(3, stage(bnd(R"({"group":3,"binding":4,"kind":"read_only_storage","source":{"ro_pack":true}})"))));
+    CHECK(rejects(3, stage(bnd(R"({"group":3,"binding":5,"kind":"storage","source":{"ro_pack":true}})"))));
+    CHECK(rejects(3, stage(bnd(R"({"group":3,"binding":5,"kind":"read_only_storage","source":{"ro_pack":false}})"))));
+    CHECK(rejects(3, stage(bnd(R"({"group":3,"binding":5,"kind":"read_only_storage","source":{"ro_pack":true,"user_sgpr":1}})"))));
+    CHECK(rejects(3, stage(bnd(R"({"group":3,"binding":6,"kind":"read_only_storage","source":{"st_spill":true}})"))));
+    CHECK(rejects(3, stage(bnd(R"({"group":2,"binding":6,"kind":"storage","source":{"st_spill":true}})"))));
+    CHECK(rejects(3, stage(bnd(R"({"group":3,"binding":6,"kind":"storage","source":{"st_spill":true,"ro_pack":true}})"))));
+    {
+        ReflectionRegistry r;
+        CHECK(r.load(sidecar(3, stage(bnd(ro_pack + "," + st_spill)))).empty());
+        const StageRecord* s = r.by_hash(1);
+        CHECK(s && s->layout_complete && s->group_layouts.size() == 4 && s->group_layouts[3].size() == 2);
+        CHECK(s && s->group_layouts[3][0].binding == 5 && s->group_layouts[3][0].buffer_type == 2);
+        CHECK(s && s->group_layouts[3][1].binding == 6 && s->group_layouts[3][1].buffer_type == 1);
+    }
     // texture details
     CHECK(rejects(1, stage(bnd(R"({"group":0,"binding":0,"kind":"texture","view_dimension":"cube-sphere","source":{"static_sampler":0}})"))));
     CHECK(rejects(1, stage(bnd(R"({"group":0,"binding":0,"kind":"texture","sample_type":"half","source":{"static_sampler":0}})"))));

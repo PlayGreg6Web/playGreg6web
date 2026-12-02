@@ -678,6 +678,7 @@ struct ExecutorStats {
     uint64_t manifest_layouts_resolved = 0;    // ManifestReference layouts served from a loaded layout-manifest.json
     uint64_t v1_synth_samplers = 0;            // v1 bind group samplers synthesized from the layout (default samplers)
     std::string last_reflection_error;
+    std::string reflection_load_error;    // the first rejected document's error (path: loader message), stats_json
     uint64_t timer_frames = 0;            // submits with timestamp queries attached
     uint64_t timer_passes = 0;            // passes that carried timestamp writes
     uint64_t timer_segments = 0;          // extra per-pipeline segments written inside passes (gpu_time_split)

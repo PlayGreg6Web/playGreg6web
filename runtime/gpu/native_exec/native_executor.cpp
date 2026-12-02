@@ -6063,16 +6063,26 @@ struct NativeExecutor::Impl {
         const std::string sidecar = path + ".reflect.json";
         if (std::filesystem::is_regular_file(sidecar, ec)) {
             std::string rerr;
-            if (!load_reflection_file(sidecar, &rerr)) stats.last_reflection_error = sidecar + ": " + rerr;
+            if (!load_reflection_file(sidecar, &rerr)) note_reflection_load_error(sidecar, rerr);
         }
         // Optional compact FSSM inter-stage sidecar (`<pack>.interstage.json`, #2085 / #2242).
         ec.clear();
         const std::string interstage = path + ".interstage.json";
         if (std::filesystem::is_regular_file(interstage, ec)) {
             std::string ierr;
-            if (!load_reflection_file(interstage, &ierr)) stats.last_reflection_error = interstage + ": " + ierr;
+            if (!load_reflection_file(interstage, &ierr)) note_reflection_load_error(interstage, ierr);
         }
         return true;
+    }
+
+    // A rejected pack sidecar registers nothing, so every pipeline of the pack falls back to layout:'auto':
+    // keep the loader's message (the first one in stats_json, the latest in last_reflection_error) and log it.
+    void note_reflection_load_error(const std::string& path, const std::string& err) {
+        const std::string text = path + ": " + err;
+        stats.last_reflection_error = text;
+        if (stats.reflection_load_error.empty()) stats.reflection_load_error = text;
+        std::fprintf(stderr, "[native_exec] reflection sidecar rejected: %s
+", text.c_str());
     }
 
     bool load_reflection_text(const std::string& text, std::string* error) {
@@ -16565,6 +16575,8 @@ std::string NativeExecutor::stats_json() const {
     num("reflection_unavailable", st.reflection_unavailable);
     num("reflection_documents", st.reflection_documents);
     num("reflection_load_errors", st.reflection_load_errors);
+    if (!st.reflection_load_error.empty())
+        j += "\"reflection_load_error\": \"" + Impl::json_escape(st.reflection_load_error) + "\", ";
     num("reflection_shaders", st.reflection_shaders);
     num("reflection_interstage_stages", st.reflection_interstage_stages);
     num("reflected_render_pipelines", st.reflected_render_pipelines);
