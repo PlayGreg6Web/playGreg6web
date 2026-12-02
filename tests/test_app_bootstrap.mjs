@@ -7139,6 +7139,21 @@ test('parseBcpackTablesQuery / parseBcpackTablesOption parse ?bcpackTables= and 
   const withDefault = await runBootstrap({ search: '' });
   assert.equal(withDefault.bootUrlOptions.bcpackTables, null);
   assert.equal('bcpackTables' in withDefault.initMsg, false);
+  assert.equal('skipShaders' in withDefault.initMsg, false);
+  assert.equal('safeSkips' in withDefault.initMsg, false);
+
+  // #2419: ?skipShaders= / ?safeSkips= reach the loader worker (it cannot read the page URL) and
+  // from there the GPU worker's quarantine.
+  const withSkips = await runBootstrap({
+    search: '?skipShaders=0xc2b595e0d3eea5e5%2C0x0d6ee81b213c2b4d&skip_shader=0x1&safeSkips=1',
+  });
+  assert.equal(withSkips.initMsg.skipShaders, '0xc2b595e0d3eea5e5,0x0d6ee81b213c2b4d,0x1');
+  assert.equal(withSkips.initMsg.safeSkips, true);
+  const { createRequire } = await import('node:module');
+  const { applySkipShadersToGpuInit } = createRequire(import.meta.url)('../web/loader.js');
+  const gpuInit = applySkipShadersToGpuInit({}, withSkips.initMsg);
+  assert.equal(gpuInit.skipShaders.length, 3);
+  assert.equal(gpuInit.safeSkips, true);
 });
 
 test('plain URL defaults to 64 MiB auto-streaming end-to-end: small packs load in memory, >64 MiB & 3.24 GB WGPK v2 packs stream via HTTP 206 Range, and non-Range 200 OK falls back cleanly', async () => {

@@ -351,6 +351,29 @@ export function bootstrapPlayGta6App(options = {}) {
     options.bcpackTables !== undefined
       ? parseBcpackTablesOption(options.bcpackTables)
       : parsedBcpackTables;
+  // #2419: `?skipShaders=` / `?safeSkips=` (run_browser_boot.py --skip-shader / --safe-skips) feed the
+  // GPU worker's shader quarantine. loader.js runs in a worker and cannot see the page URL, so they
+  // travel in the init message (loader.js applySkipShadersToGpuInit); hashes are normalized there.
+  const skipShaderQuery = (() => {
+    try {
+      const qs = String(rawUrlSearch || '');
+      const q = qs.indexOf('?');
+      const params = new URLSearchParams(q >= 0 ? qs.slice(q + 1) : qs);
+      const hashes = [];
+      let safeSkips = null;
+      for (const [k, v] of params.entries()) {
+        const lower = k.toLowerCase();
+        if (['skipshaders', 'skip_shaders', 'skipshader', 'skip_shader'].includes(lower)) {
+          hashes.push(v);
+        } else if (lower === 'safeskips' || lower === 'safe_skips') {
+          safeSkips = parseBooleanQueryFlag(v);
+        }
+      }
+      return { skipShaders: hashes.join(','), safeSkips };
+    } catch {
+      return { skipShaders: '', safeSkips: null };
+    }
+  })();
   const splashOverlayOptions =
     options.splashOverlayOptions && typeof options.splashOverlayOptions === 'object'
       ? options.splashOverlayOptions
@@ -836,6 +859,12 @@ export function bootstrapPlayGta6App(options = {}) {
     }
     if (resolvedBcpackTables !== null) {
       fields.bcpackTables = resolvedBcpackTables;
+    }
+    if (skipShaderQuery.skipShaders) {
+      fields.skipShaders = skipShaderQuery.skipShaders;
+    }
+    if (typeof skipShaderQuery.safeSkips === 'boolean') {
+      fields.safeSkips = skipShaderQuery.safeSkips;
     }
     if (typeof options.requireNonBlackFrame === 'boolean') {
       fields.requireNonBlackFrame = options.requireNonBlackFrame;
