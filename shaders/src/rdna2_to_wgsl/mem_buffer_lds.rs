@@ -12,10 +12,10 @@ use crate::rdna2::{Rdna2SwizzleMode, decode_ds_swizzle_offset};
 
 use super::ir_state::{CbvGlobalTarget, IrEmitter, insert_type};
 use super::isa_helpers::{
-    BufferAtomicOp, CbvKey, ChoiceWrite, DsAtomicOp, DsLdsOp, ResourceKey, StorageBufOpKind,
-    StorageDispatch, VertexInputMode, checked_sgpr_reg, checked_vgpr_reg, ds_lds_op,
-    mtbuf_load_components, mtbuf_storage_op, mubuf_atomic_op, mubuf_load_components,
-    mubuf_storage_op, smem_load_dword_count,
+    BufferAtomicOp, CbvKey, ChoiceWrite, DsAtomicOp, DsLdsOp, DsSignedAtomicOp, ResourceKey,
+    StorageBufOpKind, StorageDispatch, VertexInputMode, checked_sgpr_reg, checked_vgpr_reg,
+    ds_lds_op, ds_signed_atomic_op, mtbuf_load_components, mtbuf_storage_op, mubuf_atomic_op,
+    mubuf_load_components, mubuf_storage_op, smem_load_dword_count,
 };
 use super::plan::vertex_fetch_slot;
 use super::types::{LDS_WORKGROUP_DWORDS, LDS_WORKGROUP_INDEX_MASK};
@@ -3108,6 +3108,34 @@ impl IrEmitter {
         if matches!(op, 0xA0..=0xA7) {
             return self.translate_ds_d16(op, offset0, offset1, addr, data0, vdst);
         }
+        // Signed 32-bit LDS min/max (`0x05` ds_min_i32, `0x06` ds_max_i32,
+        // `0x25` ds_min_rtn_i32, `0x26` ds_max_rtn_i32): kept separate from `ds_lds_op`
+        // (`DsAtomicOp::UMin`/`UMax`) so signed ops never degrade to unsigned
+        // `atomicMin`/`atomicMax` on `array<atomic<u32>>`. Lower via bit-exact
+        // `atomicCompareExchangeWeak` CAS comparing `bitcast<i32>`.
+        if let Some((signed_op, returns_value)) = ds_signed_atomic_op(op) {
+            if self.stage != ShaderStage::Compute {
+                return false;
+            }
+            let Some(lds_global) = self.lds_global else {
+                return false;
+            };
+            let lds_ptr = self.raw_expr(Expression::GlobalVariable(lds_global));
+            let addr_u = self.load_vgpr_u32_with_compute_id_fallback(addr);
+            let imm16 = u32::from(offset0) | (u32::from(offset1) << 8);
+            let idx = self.lds_masked_dword_index(addr_u, imm16);
+            let val = self.load_vgpr_u32_with_compute_id_fallback(data0);
+            if let Some(old_val) = self.emit_signed_atomic_minmax_cas(
+                lds_ptr,
+                idx,
+                val,
+                matches!(signed_op, DsSignedAtomicOp::SMax),
+                returns_value,
+            ) {
+                self.store_vgpr_u32(vdst, old_val);
+            }
+            return true;
+        }
         let Some(lds_op) = ds_lds_op(op) else {
             return false;
         };
@@ -3307,25 +3335,6 @@ impl IrEmitter {
             } => {
                 let imm16 = u32::from(offset0) | (u32::from(offset1) << 8);
                 let idx = self.lds_masked_dword_index(addr_u, imm16);
-                // Signed 32-bit LDS min/max (`0x05` ds_min_i32, `0x06` ds_max_i32,
-                // `0x25` ds_min_rtn_i32, `0x26` ds_max_rtn_i32): `lds` is `array<atomic<u32>>`,
-                // so lowering to unsigned `atomicMin`/`atomicMax` breaks negative/INT_MIN values.
-                // Use a bit-exact `atomicCompareExchangeWeak` CAS loop comparing `bitcast<i32>`.
-                if matches!(op, 0x05 | 0x06 | 0x25 | 0x26) {
-                    let is_max = matches!(op, 0x06 | 0x26);
-                    let vf = self.load_vgpr_f32(data0);
-                    let val = self.bitcast_f32_to_u32(vf);
-                    if let Some(old_val) = self.emit_signed_atomic_minmax_cas(
-                        lds_ptr,
-                        idx,
-                        val,
-                        is_max,
-                        returns_value,
-                    ) {
-                        self.store_vgpr_u32(vdst, old_val);
-                    }
-                    return true;
-                }
                 if matches!(atomic_op, DsAtomicOp::Inc | DsAtomicOp::Dec) {
                     // Exact AMD RDNA2 wrap-modulo-`data0` semantics via CAS loop:
                     //   ds_inc_u32: next = (old >= limit) ? 0u : (old + 1u)
