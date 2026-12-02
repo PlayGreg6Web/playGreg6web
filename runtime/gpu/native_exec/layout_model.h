@@ -679,6 +679,11 @@ public:
         for (size_t i = 0; i < av_.size(); ++i) {
             const RemapResource& r = av_[i];
             if (used_[i] || r.is_dummy || r.binding != b.binding) continue;
+            // An integer view on a float texture binding (or the reverse) is never valid: a dummy, the view left
+            // for pick_integer_texture.
+            if (b.kind == WgslBindingKind::Texture && r.kind == WgslBindingKind::Texture && r.format &&
+                integer_view(*r.format) != (b.sample_type == WgslSampleType::Uint || b.sample_type == WgslSampleType::Sint))
+                return PickResult{PickResult::Kind::Dummy};
             used_[i] = true;
             const bool r_buf = r.kind == WgslBindingKind::Uniform || r.kind == WgslBindingKind::Storage ||
                                r.kind == WgslBindingKind::ReadOnlyStorage;
@@ -696,7 +701,35 @@ public:
         return PickResult{PickResult::Kind::Dummy};
     }
 
+    // After pick() / pick_binding() gave a float texture binding a dummy: the integer view it passed over only
+    // for its sample type (the same binding number when `by_binding`, else the first unused one of the binding's
+    // dimension and sample count), taken. Its slot is a sample-type hint (sample_type_hints_model.h): with the
+    // WGSL declaring it integer, pick() binds that view. nullopt: none.
+    std::optional<size_t> pick_integer_texture(const WgslBinding& b, bool by_binding) {
+        if (b.kind != WgslBindingKind::Texture || b.sample_type == WgslSampleType::Uint ||
+            b.sample_type == WgslSampleType::Sint || b.sample_type == WgslSampleType::Depth)
+            return std::nullopt;
+        for (size_t i = 0; i < av_.size(); ++i) {
+            const RemapResource& r = av_[i];
+            if (used_[i] || r.is_dummy || r.kind != WgslBindingKind::Texture || !r.format || !integer_view(*r.format))
+                continue;
+            if (by_binding ? r.binding != b.binding
+                           : (r.texture_usage && (*r.texture_usage & kRemapTextureUsageBinding) == 0) ||
+                                 (r.view_dim && *r.view_dim != b.view_dim) ||
+                                 (r.multisampled && *r.multisampled != b.multisampled))
+                continue;
+            used_[i] = true;
+            return i;
+        }
+        return std::nullopt;
+    }
+
 private:
+    static bool integer_view(uint8_t format) {
+        const WgslSampleType t = texture_sample_type(format, true);
+        return t == WgslSampleType::Uint || t == WgslSampleType::Sint;
+    }
+
     PickResult buffer_result(size_t i, const RemapResource& r) {
         PickResult out{PickResult::Kind::Resource, i};
         out.offset = r.buffer_offset;

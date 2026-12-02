@@ -10566,6 +10566,17 @@ struct NativeExecutor::Impl {
                                integer_sample_type_mismatch(le->subtype, tex_format)) {
                         ++stats.bind_group_sample_type_dummies;
                         st_dummies.push_back(SampleTypeDummy{e.binding, tex_format});
+                        // The view is still recorded for the remap: an auto-layout group 0 binds it where the WGSL
+                        // declares the slot integer, and records the hint where it does not (get_remapped).
+                        pe.view = texture_view(t, vd);
+                        if (pe.view) {
+                            rec_real = true;
+                            rh.view = pe.view;
+                            if (t.usage & 0x8u) {
+                                tex_use(t, e.view, false, UseKind::Sampled, tex_format);
+                                remap_only_use = true;
+                            }
+                        }
                         use_dummy(*le);
                     } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && tex_format &&
                                unfilterable_float_mismatch(le->subtype, tex_format, features.float32_filterable)) {
@@ -12264,6 +12275,7 @@ struct NativeExecutor::Impl {
                 e.cpass.DispatchWorkgroupsIndirect(it->second.buffer, in->offset);
                 ++stats.dispatches;
                 note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, true);
+                note_dispatch_dummies(e);
                 ++sub_indirect;
                 note_sub_dispatch(e.active_compute, 0, true);
                 if (!options.dump_targets_at.empty()) dump_note_dispatch(e);
@@ -12343,16 +12355,7 @@ struct NativeExecutor::Impl {
             ++stats.dispatches;
             ++sub_direct;
             note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, true);
-            if (e.view_dim_binds) {
-                auto hit = e.active_compute ? compute_hash.find(*e.active_compute) : compute_hash.end();
-                note_view_dim_dummy(hit != compute_hash.end() ? hit->second : 0, 0);
-            }
-            if (e.sample_type_binds && e.active_compute) {
-                if (auto cit = compute_pipelines.find(*e.active_compute); cit != compute_pipelines.end()) {
-                    const auto mit = compute_meta.find(*e.active_compute);
-                    note_sample_type_hints(e, cit->second, mit != compute_meta.end() && mit->second.remap, true);
-                }
-            }
+            note_dispatch_dummies(e);
             if (!options.dump_targets_at.empty()) dump_note_dispatch(e);
             if (!options.dump_targets_at.empty()) dump_note_work(e, true);
             note_sub_dispatch(e.active_compute, uint64_t{x} * y * z, false);
@@ -13346,6 +13349,9 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                     ++stats.remap_fallback_samplers;
                 } else {
                     if (r.dyn_oob) ++stats.remap_dynamic_clamps;
+                    if (b.kind == WgslBindingKind::Texture)
+                        if (const auto k = picker.pick_integer_texture(b, meta.by_binding))
+                            note_remap_sample_type_hint(compute, pipeline_id, b.binding, *av[*k].format);
                     const SynthLayoutEntry se = synth_layout_entry(b);
                     LayoutEntry le;
                     le.binding = se.binding;
@@ -15490,7 +15496,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
     // A draw / dispatch that bound sample-type dummies: each such entry, by the stage(s) of the pipeline
     // (sample_type_hints_model.h). The vertex and fragment stage are both named (the hint's consumer keeps
     // the stage whose own reflection has a texture there). A remapped group 0 is skipped: its bindings
-    // are the title's, not the WGSL's.
+    // are the title's, not the WGSL's (get_remapped records it: note_remap_sample_type_hint).
     void note_sample_type_hints(const Encoder& e, const AsyncSlot& pipe, bool g0_remap, bool compute) {
         for (uint32_t g = 0; g < e.sample_type_groups.size(); ++g) {
             if (!(e.sample_type_binds >> g & 1u) || !e.sample_type_groups[g] || (g == 0 && g0_remap)) continue;
@@ -15506,6 +15512,42 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                     note(pipe.vs_hash, 0, pipe.vs_g0_shift);
                     note(pipe.fs_hash, 1, pipe.fs_g0_shift);
                 }
+            }
+        }
+    }
+
+    // A remapped group 0 that bound a dummy where the WGSL declares a float texture and the title's group has an
+    // integer view (RemapPicker::pick_integer_texture): the hint, by the pipeline's stage(s). `binding` is the
+    // WGSL's (renumbered by the stage's group0_binding_shift).
+    void note_remap_sample_type_hint(bool compute, uint32_t pipeline_id, uint32_t binding, uint8_t format) {
+        const AsyncSlot* pipe = nullptr;
+        if (compute) {
+            if (auto it = compute_pipelines.find(pipeline_id); it != compute_pipelines.end()) pipe = &it->second;
+        } else if (auto it = render_pipelines.find(pipeline_id); it != render_pipelines.end()) {
+            pipe = &it->second;
+        }
+        if (!pipe) return;
+        auto note = [&](uint64_t hash, uint8_t stage, uint32_t shift) {
+            if (binding >= shift && sample_type_hints.note(hash, stage, 0, binding - shift, format)) ++stats.sample_type_hints;
+        };
+        if (compute) {
+            note(pipe->vs_hash, 2, pipe->vs_g0_shift);
+        } else {
+            note(pipe->vs_hash, 0, pipe->vs_g0_shift);
+            note(pipe->fs_hash, 1, pipe->fs_g0_shift);
+        }
+    }
+
+    // A dispatch (direct or indirect) that bound dummies: the view-dimension and sample-type records.
+    void note_dispatch_dummies(const Encoder& e) {
+        if (e.view_dim_binds) {
+            auto hit = e.active_compute ? compute_hash.find(*e.active_compute) : compute_hash.end();
+            note_view_dim_dummy(hit != compute_hash.end() ? hit->second : 0, 0);
+        }
+        if (e.sample_type_binds && e.active_compute) {
+            if (auto cit = compute_pipelines.find(*e.active_compute); cit != compute_pipelines.end()) {
+                const auto mit = compute_meta.find(*e.active_compute);
+                note_sample_type_hints(e, cit->second, mit != compute_meta.end() && mit->second.remap, true);
             }
         }
     }

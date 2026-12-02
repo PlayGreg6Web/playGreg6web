@@ -4322,6 +4322,39 @@ void test_sample_type_hints() {
     CHECK(!h.note(0x98, 0, 0, 0, 14));  // bounded
     h.clear();
     CHECK(h.size() == 0 && h.note(0x0123456789abcdefull, 2, 0, 12, 33));
+
+    // An auto-layout group 0 remap: a float texture binding passes over the integer view (a dummy); the view
+    // is its hint, taken once. With the binding declared integer the remap binds the view.
+    std::vector<RemapResource> av(3);
+    av[0].binding = 4; av[0].kind = WgslBindingKind::Texture; av[0].format = 22; av[0].view_dim = 2;  // rgba8unorm
+    av[1].binding = 5; av[1].kind = WgslBindingKind::Texture; av[1].format = 33; av[1].view_dim = 2;  // rg32uint
+    av[2].binding = 6; av[2].kind = WgslBindingKind::Texture; av[2].format = 15; av[2].view_dim = 3;  // r32sint array
+    WgslBinding wf; wf.kind = WgslBindingKind::Texture; wf.binding = 1; wf.view_dim = 2;
+    RemapPicker pk(av, {}, true);
+    CHECK(pk.pick(wf).index == 0);
+    CHECK(pk.pick(wf).kind == PickResult::Kind::Dummy);
+    auto k = pk.pick_integer_texture(wf, false);
+    CHECK(k && *k == 1);
+    CHECK(!pk.pick_integer_texture(wf, false));  // taken; the sint view has another dimension
+    wf.view_dim = 3;
+    CHECK(pk.pick(wf).kind == PickResult::Kind::Dummy);
+    k = pk.pick_integer_texture(wf, false);
+    CHECK(k && *k == 2);
+    WgslBinding wu = wf; wu.view_dim = 2; wu.sample_type = WgslSampleType::Uint;
+    RemapPicker pk2(av, {}, true);
+    CHECK(pk2.pick(wu).index == 1);
+    CHECK(!pk2.pick_integer_texture(wu, false));  // an integer binding is no hint
+    // by binding number: the integer view at the float binding's number is a dummy, not an invalid group
+    WgslBinding wb = wf; wb.binding = 5; wb.view_dim = 2;
+    RemapPicker pk3(av, {}, true);
+    CHECK(pk3.pick_binding(wb).kind == PickResult::Kind::Dummy);
+    k = pk3.pick_integer_texture(wb, true);
+    CHECK(k && *k == 1);
+    wb.sample_type = WgslSampleType::Uint;
+    RemapPicker pk4(av, {}, true);
+    CHECK(pk4.pick_binding(wb).index == 1);
+    wb.binding = 4;
+    CHECK(pk4.pick_binding(wb).kind == PickResult::Kind::Dummy);  // a float view at an integer binding
 }
 
 void test_shader_module_lru() {

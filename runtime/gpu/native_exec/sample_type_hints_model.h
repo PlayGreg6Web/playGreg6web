@@ -1,6 +1,7 @@
 // Sample-type hints (#663): the translator declares every non-depth texture `texture_*<f32>`, so a bind
 // group that binds an integer view there (r32uint, rg32uint, ...) gets the entry's zero dummy
-// (bind_group_sample_type_dummies). The draws / dispatches that use such a group record the stage, its
+// (bind_group_sample_type_dummies). The draws / dispatches (direct and indirect) that use such a group, and
+// an auto-layout group 0 remap that binds a dummy for it (RemapPicker::pick_integer_texture), record the stage, its
 // group and binding (as the pack numbers it) and the view's integer sample type once, and the run writes
 // them to `sample_type_hints.json`; `pack-rdna2 --sample-type-hints` reads that file and declares the
 // slot `texture_*<u32|i32>`. Pure; no GPU involved.
