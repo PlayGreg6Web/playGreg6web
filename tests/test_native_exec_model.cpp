@@ -44,6 +44,7 @@
 #include "gpu/native_exec/reorder_window_model.h"
 #include "gpu/native_exec/replay_frames.h"
 #include "gpu/native_exec/rt_prelude_model.h"
+#include "gpu/native_exec/sample_type_hints_model.h"
 #include "gpu/native_exec/compile_cap_model.h"
 #include "gpu/native_exec/shader_module_lru.h"
 #include "gpu/native_exec/shader_workers.h"
@@ -4299,6 +4300,30 @@ void test_pipeline_replay_model() {
     CHECK(third.snapshot(0xabc).records.size() == 1);
 }
 
+void test_sample_type_hints() {
+    using namespace playgta6::gpu::native_exec;
+    SampleTypeHints h;
+    CHECK(h.json() == "{\"version\": 1, \"hints\": []}\n");
+    CHECK(h.note(0x0123456789abcdefull, 2, 0, 12, 33));   // rg32uint
+    CHECK(!h.note(0x0123456789abcdefull, 2, 0, 12, 33));  // the same slot once
+    CHECK(!h.note(0x0123456789abcdefull, 2, 0, 12, 34));  // ... whatever the view's format
+    CHECK(h.note(0x0123456789abcdefull, 2, 1, 12, 15));   // another group: r32sint
+    CHECK(!h.note(0x1234, 1, 0, 3, 22));                  // rgba8unorm: not an integer view
+    CHECK(!h.note(0x1234, 1, 0, 3, 47));                  // depth
+    CHECK(!h.note(0, 1, 0, 3, 14));                       // no hash (inline WGSL)
+    CHECK(h.size() == 2);
+    CHECK(h.list()[0].sample_type == WgslSampleType::Uint && h.list()[1].sample_type == WgslSampleType::Sint);
+    const std::string j = h.json();
+    CHECK(j.find("{\"hash\": \"0x0123456789abcdef\", \"stage\": \"compute\", \"group\": 0, \"binding\": 12, "
+                 "\"sample_type\": \"uint\", \"format\": \"rg32uint\"}") != std::string::npos);
+    CHECK(j.find("\"group\": 1, \"binding\": 12, \"sample_type\": \"sint\", \"format\": \"r32sint\"") != std::string::npos);
+    for (uint32_t i = 0; i < SampleTypeHints::kMax; ++i) h.note(0x99, 0, 2, i, 14);
+    CHECK(h.size() == SampleTypeHints::kMax);
+    CHECK(!h.note(0x98, 0, 0, 0, 14));  // bounded
+    h.clear();
+    CHECK(h.size() == 0 && h.note(0x0123456789abcdefull, 2, 0, 12, 33));
+}
+
 void test_shader_module_lru() {
     using namespace playgta6::gpu::native_exec;
     ShaderModuleLru lru;
@@ -4562,6 +4587,7 @@ int main() {
     test_pipeline_join_model();
     test_compile_cap_model();
     test_shader_module_lru();
+    test_sample_type_hints();
     test_alias_scratch_urgent_trim();
     test_compile_budget_model();
     if (g_failures) {

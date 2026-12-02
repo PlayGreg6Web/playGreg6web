@@ -78,6 +78,7 @@
 #include "gpu/native_exec/reorder_window_model.h"
 #include "gpu/native_exec/replay_frames.h"
 #include "gpu/native_exec/rt_prelude_model.h"
+#include "gpu/native_exec/sample_type_hints_model.h"
 #include "gpu/native_exec/screenshot_model.h"
 #include "gpu/native_exec/journal_queue_model.h"
 #include "gpu/native_exec/shader_module_lru.h"
@@ -675,6 +676,8 @@ struct AsyncSlot {
     bool fullscreen = false;  // vertex-buffer-less pipeline: the long wait budget (pipe_budget_model.h)
     mutable bool failed = false;  // the async compile failed: draws / dispatches using it are dropped, never submitted
     uint64_t vs_hash = 0, fs_hash = 0;  // stage shader hashes, for the failure log
+    // The stages' group0_binding_shift: a sample-type hint names the binding as the pack numbers it.
+    uint32_t vs_g0_shift = 0, fs_g0_shift = 0;
     // Deferred: a shader of it is still being materialized on a shader worker, so the pipeline is not
     // created yet (Impl::deferred_render / deferred_compute hold its packet). `pending` is set and never done.
     mutable bool deferred = false;
@@ -854,6 +857,8 @@ struct SetBindGroup2Cmd {
     uint32_t bind_group_id = 0;
     bool invalid = false;  // Dawn rejected the group at creation: never encoded, its draws / dispatches are skipped
     bool view_dim_dummy = false;  // an entry is its dummy (no view of the texture has the entry's dimension)
+    // Entries bound as their dummy for an integer-vs-float sample type (null: none): sample_type_hints.
+    std::shared_ptr<const std::vector<SampleTypeDummy>> sample_type_dummies;
     std::shared_ptr<BgDesc> desc;  // the recorded descriptor at packet time (the layout:'auto' remap reads it)
     std::shared_ptr<const BgUsage> usage;  // its storage-capable resources (null: none)
 };
@@ -1300,6 +1305,10 @@ struct NativeExecutor::Impl {
     // Bind groups (by id) with an entry bound as its dummy because no view of the texture has the layout
     // entry's dimension: the draws / dispatches using them are counted per pipeline (view_dim_dummy_pipelines).
     std::unordered_set<uint32_t> view_dim_dummy_bg_ids;
+    // Bind groups (by id) with entries bound as their dummy for an integer view on a float entry (or the
+    // reverse), and the stage slots the draws / dispatches using them recorded (sample_type_hints_model.h).
+    std::unordered_map<uint32_t, std::shared_ptr<const std::vector<SampleTypeDummy>>> sample_type_dummy_bgs;
+    SampleTypeHints sample_type_hints;
     std::shared_ptr<WgslPack> pack;  // shared with the shader workers
     // Shader workers (live mode, shader_workers.h) and the pipelines waiting for their shaders: the
     // packet (with the pipeline layout as it was at packet time and the shader entries) is replayed
@@ -3990,6 +3999,7 @@ struct NativeExecutor::Impl {
         error_compute_pipe = nullptr;
         invalid_bind_group_ids.clear();
         view_dim_dummy_bg_ids.clear();
+        sample_type_dummy_bgs.clear();
         reflected_render.clear();
         reflected_compute.clear();
         manifest_bgls.clear();
@@ -8618,6 +8628,8 @@ struct NativeExecutor::Impl {
         e.fullscreen = vbs.empty();
         e.vs_hash = vs.hash;
         e.fs_hash = fs ? fs->hash : 0;
+        e.vs_g0_shift = vs.group0_binding_shift;
+        e.fs_g0_shift = fs ? fs->group0_binding_shift : 0;
         if (layout_invalid) {
             e.failed = true;  // never created; draws using it are skipped (pipeline_failed_skips)
             e.pipeline = error_render_placeholder();
@@ -9613,6 +9625,7 @@ struct NativeExecutor::Impl {
         cd.compute.entryPoint = {ep.data(), ep.size()};
         ComputePipelineEntry ce;
         ce.vs_hash = cs.hash;  // the compute stage's hash (the failure summary groups by it)
+        ce.vs_g0_shift = cs.group0_binding_shift;
         ce.fit = std::move(fit);
         ce.access = pipeline_access(cs, nullptr);
         if (layout_invalid) {
@@ -10291,6 +10304,7 @@ struct NativeExecutor::Impl {
         // Bindings seen so far (duplicates): a bit per binding below 256, a scan of the entries above.
         uint64_t seen[4] = {};
         bool view_dim_dummied = false;  // an entry got its dummy: no view of the texture has the entry's dimension
+        std::vector<SampleTypeDummy> st_dummies;  // entries that got their dummy for the view's sample type
         for (uint32_t i = 0; i < h.entry_count; ++i) {
             const auto e = read_payload<GpuBindGroupEntry2>(p, 16 + size_t{i} * 48);
             if (e.binding < 256) {
@@ -10551,6 +10565,7 @@ struct NativeExecutor::Impl {
                     } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && tex_format &&
                                integer_sample_type_mismatch(le->subtype, tex_format)) {
                         ++stats.bind_group_sample_type_dummies;
+                        st_dummies.push_back(SampleTypeDummy{e.binding, tex_format});
                         use_dummy(*le);
                     } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && tex_format &&
                                unfilterable_float_mismatch(le->subtype, tex_format, features.float32_filterable)) {
@@ -10717,6 +10732,10 @@ struct NativeExecutor::Impl {
         bg_descs[h.id] = std::move(desc);
         if (view_dim_dummied) view_dim_dummy_bg_ids.insert(h.id);
         else view_dim_dummy_bg_ids.erase(h.id);
+        if (!st_dummies.empty())
+            sample_type_dummy_bgs[h.id] = std::make_shared<const std::vector<SampleTypeDummy>>(std::move(st_dummies));
+        else
+            sample_type_dummy_bgs.erase(h.id);
         if (!uses.uses.empty() && !rec.over_limits) {
             auto u = std::make_shared<BgUsage>();
             u->m = std::move(uses);
@@ -10855,6 +10874,9 @@ struct NativeExecutor::Impl {
         c.bind_group_id = h.bind_group_id;
         c.invalid = invalid_bind_group_ids.count(h.bind_group_id) != 0;
         c.view_dim_dummy = view_dim_dummy_bg_ids.count(h.bind_group_id) != 0;
+        if (!sample_type_dummy_bgs.empty())
+            if (auto sit = sample_type_dummy_bgs.find(h.bind_group_id); sit != sample_type_dummy_bgs.end())
+                c.sample_type_dummies = sit->second;
         if (auto dit = bg_descs.find(h.bind_group_id); dit != bg_descs.end()) c.desc = dit->second;
         if (auto uit = bg_usage.find(h.bind_group_id); uit != bg_usage.end()) c.usage = uit->second;
         for (uint32_t i = 0; i < h.dynamic_offset_count; ++i) c.offsets.push_back(read_payload<uint32_t>(p, 16 + size_t{i} * 4));
@@ -11072,6 +11094,9 @@ struct NativeExecutor::Impl {
         // draw / dispatch is skipped until the slot is set to a valid group or the pass ends.
         uint32_t invalid_binds = 0;
         uint32_t view_dim_binds = 0;  // groups set to a group with a view-dimension dummy (bit = group)
+        // Groups set to a group with sample-type dummies (bit = group < 8) and those entries.
+        uint32_t sample_type_binds = 0;
+        std::array<std::shared_ptr<const std::vector<SampleTypeDummy>>, 8> sample_type_groups;
         // The stream's own bind groups 1..3 of the active pass, to restore after a padded pipeline's
         // draw bound its padding over them (`overridden`).
         struct StreamGroup {
@@ -11674,6 +11699,8 @@ struct NativeExecutor::Impl {
             bound_groups = 0;
             invalid_binds = 0;
             view_dim_binds = 0;
+            sample_type_binds = 0;
+            for (auto& g : sample_type_groups) g.reset();
             overridden = 0;
             for (auto& sg : stream_groups) sg = StreamGroup{};
             for (auto& sg : cbound) sg = StreamGroup{};
@@ -11706,7 +11733,8 @@ struct NativeExecutor::Impl {
             const uint8_t kind = rpass ? 1 : cpass ? 2 : keep_kind;
             auto w = want;
             const uint8_t wm = want_mask, bg = bound_groups;
-            const uint32_t ib_mask = invalid_binds, vd_mask = view_dim_binds;
+            const uint32_t ib_mask = invalid_binds, vd_mask = view_dim_binds, st_mask = sample_type_binds;
+            auto st_groups = sample_type_groups;
             auto cb = vbs;
             auto sgs = stream_groups;
             auto ibuf = ib;
@@ -11732,6 +11760,8 @@ struct NativeExecutor::Impl {
             bound_groups = bg;
             invalid_binds = ib_mask;
             view_dim_binds = vd_mask;
+            sample_type_binds = st_mask;
+            sample_type_groups = std::move(st_groups);
             stream_groups = std::move(sgs);
             group0_bound = g0;
             if (kind == 1) {
@@ -12317,6 +12347,12 @@ struct NativeExecutor::Impl {
                 auto hit = e.active_compute ? compute_hash.find(*e.active_compute) : compute_hash.end();
                 note_view_dim_dummy(hit != compute_hash.end() ? hit->second : 0, 0);
             }
+            if (e.sample_type_binds && e.active_compute) {
+                if (auto cit = compute_pipelines.find(*e.active_compute); cit != compute_pipelines.end()) {
+                    const auto mit = compute_meta.find(*e.active_compute);
+                    note_sample_type_hints(e, cit->second, mit != compute_meta.end() && mit->second.remap, true);
+                }
+            }
             if (!options.dump_targets_at.empty()) dump_note_dispatch(e);
             if (!options.dump_targets_at.empty()) dump_note_work(e, true);
             note_sub_dispatch(e.active_compute, uint64_t{x} * y * z, false);
@@ -12362,6 +12398,11 @@ struct NativeExecutor::Impl {
                 e.invalid_binds &= ~(1u << bg->group);
                 if (bg->view_dim_dummy) e.view_dim_binds |= 1u << bg->group;
                 else e.view_dim_binds &= ~(1u << bg->group);
+                if (bg->group < e.sample_type_groups.size()) {
+                    e.sample_type_groups[bg->group] = bg->sample_type_dummies;
+                    if (bg->sample_type_dummies) e.sample_type_binds |= 1u << bg->group;
+                    else e.sample_type_binds &= ~(1u << bg->group);
+                }
             }
             if (bg->group == 0 && remap_set_group0(e, *bg)) return;  // layout:'auto' remap
             if (!e.rpass && !e.cpass) return;  // `if (!ctl.pass) return`
@@ -15441,8 +15482,32 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             }
             bind_fit_dummies(e, it->second.fit);
             if (e.view_dim_binds) note_view_dim_dummy(it->second.vs_hash, it->second.fs_hash);
+            if (e.sample_type_binds) note_sample_type_hints(e, it->second, it->second.auto_meta.remap, false);
         }
         return true;
+    }
+
+    // A draw / dispatch that bound sample-type dummies: each such entry, by the stage(s) of the pipeline
+    // (sample_type_hints_model.h). The vertex and fragment stage are both named (the hint's consumer keeps
+    // the stage whose own reflection has a texture there). A remapped group 0 is skipped: its bindings
+    // are the title's, not the WGSL's.
+    void note_sample_type_hints(const Encoder& e, const AsyncSlot& pipe, bool g0_remap, bool compute) {
+        for (uint32_t g = 0; g < e.sample_type_groups.size(); ++g) {
+            if (!(e.sample_type_binds >> g & 1u) || !e.sample_type_groups[g] || (g == 0 && g0_remap)) continue;
+            for (const SampleTypeDummy& d : *e.sample_type_groups[g]) {
+                auto note = [&](uint64_t hash, uint8_t stage, uint32_t shift) {
+                    if (g == 0 && d.binding < shift) return;
+                    if (sample_type_hints.note(hash, stage, g, g == 0 ? d.binding - shift : d.binding, d.format))
+                        ++stats.sample_type_hints;
+                };
+                if (compute) {
+                    note(pipe.vs_hash, 2, pipe.vs_g0_shift);
+                } else {
+                    note(pipe.vs_hash, 0, pipe.vs_g0_shift);
+                    note(pipe.fs_hash, 1, pipe.fs_g0_shift);
+                }
+            }
+        }
     }
 
     // A draw / dispatch that bound a view-dimension dummy, by its stage hashes (fs 0: a compute pipeline).
@@ -16180,6 +16245,7 @@ const ExecutorStats& NativeExecutor::stats() const {
     return impl_->stats;
 }
 const AdapterDescription& NativeExecutor::adapter() const { return impl_->adapter; }
+std::string NativeExecutor::sample_type_hints_json() const { return impl_->sample_type_hints.json(); }
 
 std::string NativeExecutor::stats_json() const {
     impl_->journal_stats_sync();
@@ -16540,6 +16606,7 @@ std::string NativeExecutor::stats_json() const {
     num("storage_tex_alias_restarts", st.storage_tex_alias_restarts);
     num("bind_group_unfilterable_dummies", st.bind_group_unfilterable_dummies);
     num("bind_group_sample_type_dummies", st.bind_group_sample_type_dummies);
+    num("sample_type_hints", st.sample_type_hints);
     num("buffer_bindings_clamped", st.buffer_bindings_clamped);
     num("buffer_bindings_dummied", st.buffer_bindings_dummied);
     num("remap_min_size_extended", st.remap_min_size_extended);

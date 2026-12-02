@@ -594,6 +594,7 @@ struct ExecutorStats {
     uint64_t unfilterable_dummy_no_twin = 0;      // ... norm16 but the texture cannot have a twin (msaa, non-2d, promoted 1d, create failed)
     uint64_t bind_group_unfilterable_dummies = 0;  // float layout entry vs an unfilterable-float-only view (norm16, f32 without float32-filterable): dummy bound
     uint64_t bind_group_sample_type_dummies = 0;  // integer view vs float layout entry (or the reverse): dummy bound
+    uint64_t sample_type_hints = 0;  // distinct stage slots that drew / dispatched with such a dummy (sample_type_hints_json)
     uint64_t buffer_bindings_clamped = 0;  // buffer ranges cut to the device's binding-size rules (fit_buffer_binding)
     uint64_t buffer_bindings_dummied = 0;  // buffer bindings no range of which fits those rules: dummy bound
     // Remapped group 0 buffer ranges shorter than the WGSL binding's minimum size (its reflection):
@@ -932,6 +933,9 @@ public:
     const ExecutorStats& stats() const;
     const AdapterDescription& adapter() const;
     std::string stats_json() const;
+    // The stage slots that met an integer view on a float texture entry (sample_type_hints_model.h): the
+    // `sample_type_hints.json` document `pack-rdna2 --sample-type-hints` reads. Executor thread only.
+    std::string sample_type_hints_json() const;
 
     // Headless only: the swapchain contents after the last submitted frame.
     bool read_last_frame(FrameImage* out, std::string* error);

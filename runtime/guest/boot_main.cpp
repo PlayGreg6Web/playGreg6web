@@ -1882,6 +1882,18 @@ void on_gpu_stall(const std::string& record) {
     g_live.abort();
 }
 
+// sample_type_hints.json next to the report (the run dir), rewritten when a new hint was recorded: the
+// integer views bound as a dummy on a texture_*<f32> slot, for `pack-rdna2 --sample-type-hints` (#663).
+void write_sample_type_hints(ne::NativeExecutor& exec) {
+    static uint64_t written = 0;
+    const uint64_t n = exec.stats().sample_type_hints;
+    if (n == written || g_options.report.empty()) return;
+    written = n;
+    const size_t cut = g_options.report.find_last_of("/\\");
+    const std::string dir = cut == std::string::npos ? std::string() : g_options.report.substr(0, cut + 1);
+    write_text(dir + "sample_type_hints.json", exec.sample_type_hints_json());
+}
+
 // Window title on the pump thread, about 4 times a second: fps, frames presented, draws per frame
 // of the newest interval, and the fault state.
 void live_title_tick(ne::NativeExecutor& exec) {
@@ -1898,6 +1910,7 @@ void live_title_tick(ne::NativeExecutor& exec) {
     if (now - last_snapshot >= std::chrono::seconds(1)) {
         last_snapshot = now;
         stall_counters_sample();
+        write_sample_type_hints(exec);
         std::string json = exec.stats_json();
         std::lock_guard<std::mutex> lock(g_live_final_mutex);
         g_live_final_stats = std::move(json);
@@ -2035,6 +2048,7 @@ bool start_live_window() {
     g_live.set_tick_hook(&live_title_tick, 250);
     g_live.set_finish_hook([](ne::NativeExecutor& exec) {
         exec.skip_host_teardown();  // the harness exits after the pump: no object-by-object free
+        write_sample_type_hints(exec);
         std::lock_guard<std::mutex> lock(g_live_final_mutex);
         g_live_final_stats = exec.stats_json();
         if (exec.faulted() && !exec.gpu_stall_stopped()) {
