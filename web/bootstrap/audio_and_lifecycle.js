@@ -27,6 +27,104 @@ const GAMEPAD_AUDIO_UNLOCK_POLL_MS = 120;
 const GAMEPAD_AXIS_ACTIVITY_THRESHOLD = 0.25;
 const NO_EXPORT_AUDIO_RING_RESULT = Object.freeze({ hasExport: false, ptr: null });
 
+export const DEFAULT_AUDIO_SAMPLE_RATE = 48000;
+export const DEFAULT_AUDIO_CHANNELS = 2;
+export const AUDIO_RING_HEADER_INT32_COUNT = 8;
+export const AUDIO_RING_HEADER_BYTES = AUDIO_RING_HEADER_INT32_COUNT * Int32Array.BYTES_PER_ELEMENT;
+export const DEFAULT_AUDIO_WORKLET_MAX_START_RETRIES = 3;
+export const DEFAULT_AUDIO_WORKLET_RETRY_DELAY_MS = 150;
+const MAX_AUDIO_RING_CHANNELS = 8;
+
+/**
+ * Validates that a SharedArrayBuffer conforms to the lossless 48 kHz float32
+ * audio ring layout (8x Int32 atomic header + interleaved Float32 PCM frames).
+ */
+export function validateAudioRingSab(sab) {
+  if (typeof SharedArrayBuffer === 'undefined' || !(sab instanceof SharedArrayBuffer)) {
+    return { valid: false, reason: 'not-sab', capacityFrames: 0, channels: 0 };
+  }
+  if (sab.byteLength < AUDIO_RING_HEADER_BYTES) {
+    return { valid: false, reason: 'too-small', capacityFrames: 0, channels: 0 };
+  }
+  try {
+    const hdr = new Int32Array(sab, 0, AUDIO_RING_HEADER_INT32_COUNT);
+    const capacityFrames = Atomics.load(hdr, 2);
+    const channels = Atomics.load(hdr, 3);
+    if (capacityFrames < 0 || channels < 0 || channels > MAX_AUDIO_RING_CHANNELS) {
+      return { valid: false, reason: 'invalid-header', capacityFrames, channels };
+    }
+    if (capacityFrames > 0) {
+      const effectiveChannels = channels > 0 ? channels : DEFAULT_AUDIO_CHANNELS;
+      const requiredBytes =
+        AUDIO_RING_HEADER_BYTES +
+        capacityFrames * effectiveChannels * Float32Array.BYTES_PER_ELEMENT;
+      if (sab.byteLength < requiredBytes) {
+        return {
+          valid: false,
+          reason: 'truncated-buffer',
+          capacityFrames,
+          channels: effectiveChannels,
+        };
+      }
+      return { valid: true, reason: null, capacityFrames, channels: effectiveChannels };
+    }
+    const availableSampleBytes = sab.byteLength - AUDIO_RING_HEADER_BYTES;
+    const minFrameBytes = DEFAULT_AUDIO_CHANNELS * Float32Array.BYTES_PER_ELEMENT;
+    if (availableSampleBytes < minFrameBytes) {
+      return { valid: false, reason: 'zero-capacity', capacityFrames: 0, channels };
+    }
+    return { valid: true, reason: null, capacityFrames: 0, channels: channels || DEFAULT_AUDIO_CHANNELS };
+  } catch {
+    return { valid: false, reason: 'read-error', capacityFrames: 0, channels: 0 };
+  }
+}
+
+function safeReadAudioState(audioEngine) {
+  if (!audioEngine || typeof audioEngine !== 'object') {
+    return 'closed';
+  }
+  try {
+    const st = audioEngine.state;
+    return typeof st === 'string' && st.length > 0 ? st : 'idle';
+  } catch {
+    return 'unknown';
+  }
+}
+
+function safeReadAudioContext(audioEngine) {
+  if (!audioEngine || typeof audioEngine !== 'object') {
+    return null;
+  }
+  try {
+    return audioEngine.context || null;
+  } catch {
+    return null;
+  }
+}
+
+function safeReadAudioSampleRate(audioEngine) {
+  if (!audioEngine || typeof audioEngine !== 'object') {
+    return null;
+  }
+  try {
+    const rate = audioEngine.sampleRate;
+    return typeof rate === 'number' && Number.isFinite(rate) && rate > 0 ? rate : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeReadAudioProp(audioEngine, prop, fallback) {
+  if (!audioEngine || typeof audioEngine !== 'object') {
+    return fallback;
+  }
+  try {
+    return audioEngine[prop];
+  } catch {
+    return fallback;
+  }
+}
+
 export function resolveAudioRingPtrFromModule(mod) {
   if (!mod || typeof mod !== 'object') {
     return NO_EXPORT_AUDIO_RING_RESULT;
@@ -515,8 +613,10 @@ export function createAudioRingManager({
       return;
     }
     detachExternalWorkerListeners();
+    const seenWorkers = new Set();
     for (const workerCandidate of [options.gpuWorker, options.audioWorker, options.ioWorker]) {
-      if (isEventTargetLike(workerCandidate)) {
+      if (isEventTargetLike(workerCandidate) && !seenWorkers.has(workerCandidate)) {
+        seenWorkers.add(workerCandidate);
         const isAudioCandidate = workerCandidate === externalAudioWorker;
         const onExternalWorkerMessage = (ev) => {
           if (state.destroyed) {
@@ -632,8 +732,18 @@ export function createAudioAndLifecycleController({
   resolvedClearInterval,
   state,
 }) {
+  let hasNotifiedActiveForCurrentWorker = false;
+  let suppressInitialSuspendedNotify = false;
+
   function notifyRuntimeAudioContextState(outputState) {
     if (state.destroyed || !audioEngine || typeof audioEngine !== 'object') {
+      return;
+    }
+    if (
+      outputState === 'suspended' &&
+      suppressInitialSuspendedNotify &&
+      !hasNotifiedActiveForCurrentWorker
+    ) {
       return;
     }
     const loaderWorker =
@@ -650,19 +760,24 @@ export function createAudioAndLifecycleController({
         type: 'audio-context-state',
         setOutputState: true,
         outputState,
-        unlockedOnGesture: Boolean(audioEngine.unlockedOnGesture),
+        unlockedOnGesture: Boolean(safeReadAudioProp(audioEngine, 'unlockedOnGesture', false)),
       };
-      if (
-        typeof audioEngine.sampleRate === 'number' &&
-        Number.isFinite(audioEngine.sampleRate) &&
-        audioEngine.sampleRate > 0
-      ) {
-        payload.sampleRate = audioEngine.sampleRate;
+      const sampleRate = safeReadAudioSampleRate(audioEngine);
+      if (sampleRate !== null) {
+        payload.sampleRate = sampleRate;
       }
-      if (audioEngine.sab) {
-        payload.ringSab = audioEngine.sab;
+      const sab = safeReadAudioProp(audioEngine, 'sab', null);
+      if (sab) {
+        const isNativeSab =
+          typeof SharedArrayBuffer !== 'undefined' && sab instanceof SharedArrayBuffer;
+        if (!isNativeSab || validateAudioRingSab(sab).valid) {
+          payload.ringSab = sab;
+        }
       }
       loaderWorker.postMessage(payload);
+      if (outputState === 'active') {
+        hasNotifiedActiveForCurrentWorker = true;
+      }
     } catch {
       // Non-fatal audio-context-state forwarding error.
     }
@@ -676,28 +791,130 @@ export function createAudioAndLifecycleController({
         : isEventTargetLike(documentObj)
           ? documentObj
           : null;
+  const maxWorkletStartRetries =
+    toNonNegativeInt(
+      options.audioWorkletMaxRetries !== undefined
+        ? options.audioWorkletMaxRetries
+        : options.maxWorkletStartRetries,
+      null
+    ) ?? DEFAULT_AUDIO_WORKLET_MAX_START_RETRIES;
+  const workletRetryDelayMs =
+    toNonNegativeInt(
+      options.audioWorkletRetryDelayMs !== undefined
+        ? options.audioWorkletRetryDelayMs
+        : options.workletStartRetryDelayMs,
+      null
+    ) ?? DEFAULT_AUDIO_WORKLET_RETRY_DELAY_MS;
+  const resolvedSetTimeout =
+    options.setTimeout ||
+    (windowObj && typeof windowObj.setTimeout === 'function'
+      ? windowObj.setTimeout.bind(windowObj)
+      : typeof setTimeout === 'function'
+        ? (fn, ms) => setTimeout(fn, ms)
+        : null);
+  const resolvedClearTimeout =
+    options.clearTimeout ||
+    (windowObj && typeof windowObj.clearTimeout === 'function'
+      ? windowObj.clearTimeout.bind(windowObj)
+      : typeof clearTimeout === 'function'
+        ? (id) => clearTimeout(id)
+        : null);
+
   let audioGestureUnlockAttempted = false;
   let audioGestureUnlockInFlight = false;
+  let audioUnlockInFlightPromise = null;
+  let audioStartInFlightPromise = null;
+  let workletStartAttempts = 0;
+  let workletStartFailures = 0;
   let audioGestureRetriesRemaining = 5;
   let audioGestureCleanup = null;
   let audioVisibilityRecoveries = 0;
   let audioVisibilityInFlight = false;
   let gamepadUnlockTimerId = null;
   let visibilityLifecycleCleanup = null;
+  let canvasClickCleanup = null;
   let pointerLockUiCleanup = null;
+  const pendingRetryTimers = new Set();
+
+  function clearPendingRetryTimers() {
+    if (pendingRetryTimers.size === 0) {
+      return;
+    }
+    const entries = Array.from(pendingRetryTimers);
+    pendingRetryTimers.clear();
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (entry.timerId !== null && typeof resolvedClearTimeout === 'function') {
+        try {
+          resolvedClearTimeout(entry.timerId);
+        } catch {
+          // Ignore timer clear errors.
+        }
+      }
+      entry.resolve(false);
+    }
+  }
+
+  function waitRetryDelay(delayMs) {
+    if (state.destroyed) {
+      return Promise.resolve(false);
+    }
+    if (!delayMs || delayMs <= 0 || typeof resolvedSetTimeout !== 'function') {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      const entry = { timerId: null, resolve };
+      pendingRetryTimers.add(entry);
+      try {
+        entry.timerId = resolvedSetTimeout(() => {
+          pendingRetryTimers.delete(entry);
+          entry.timerId = null;
+          resolve(!state.destroyed);
+        }, delayMs);
+      } catch {
+        pendingRetryTimers.delete(entry);
+        resolve(false);
+      }
+    });
+  }
 
   function isAudioCurrentlyRunning() {
-    return Boolean(
-      audioEngine && typeof audioEngine === 'object' && audioEngine.state === 'running'
-    );
+    return safeReadAudioState(audioEngine) === 'running';
+  }
+
+  function canRetryWorkletStart() {
+    if (
+      state.destroyed ||
+      !audioEngine ||
+      typeof audioEngine !== 'object' ||
+      typeof audioEngine.start !== 'function'
+    ) {
+      return false;
+    }
+    const rawState = safeReadAudioState(audioEngine);
+    if (rawState === 'unsupported' || rawState === 'closed' || rawState === 'running') {
+      return false;
+    }
+    if (safeReadAudioContext(audioEngine)) {
+      return false;
+    }
+    return workletStartFailures <= maxWorkletStartRetries;
   }
 
   function isAudioNeedsUnlock() {
     if (state.destroyed || !audioEngine || typeof audioEngine !== 'object') {
       return false;
     }
-    const st = audioEngine.state;
-    return st === 'idle' || st === 'suspended' || st === 'interrupted';
+    const st = safeReadAudioState(audioEngine);
+    if (st === 'idle' || st === 'suspended' || st === 'interrupted') {
+      return true;
+    }
+    return Boolean(
+      st === 'error' &&
+        !hasExplicitAudioEngine &&
+        hasWebAudioSupport &&
+        canRetryWorkletStart()
+    );
   }
 
   function readConnectedGamepads() {
@@ -892,6 +1109,89 @@ export function createAudioAndLifecycleController({
     }
   }
 
+  function startAudioEngineBounded(startOpts = {}) {
+    if (state.destroyed || !audioEngine || typeof audioEngine !== 'object') {
+      return Promise.resolve({ ok: false, reason: 'destroyed' });
+    }
+    if (safeReadAudioContext(audioEngine) || safeReadAudioState(audioEngine) === 'running') {
+      return Promise.resolve({ ok: true, alreadyStarted: true, reason: null });
+    }
+    if (audioStartInFlightPromise) {
+      return audioStartInFlightPromise;
+    }
+    if (!canRetryWorkletStart()) {
+      const st = safeReadAudioState(audioEngine);
+      return Promise.resolve({
+        ok: false,
+        reason: st === 'unsupported' ? 'unsupported' : 'worklet-retries-exhausted',
+      });
+    }
+
+    const allowInlineRetry = startOpts.retryOnFailure !== false;
+    const retryDelay =
+      startOpts.retryDelayMs !== undefined
+        ? toNonNegativeInt(startOpts.retryDelayMs, workletRetryDelayMs)
+        : workletRetryDelayMs;
+
+    const promise = (async () => {
+      while (!state.destroyed && canRetryWorkletStart()) {
+        workletStartAttempts += 1;
+        let startRes = null;
+        let threw = false;
+        try {
+          startRes = await audioEngine.start();
+        } catch {
+          threw = true;
+        }
+        if (state.destroyed) {
+          return { ok: false, reason: 'destroyed' };
+        }
+        const stAfter = safeReadAudioState(audioEngine);
+        const succeeded =
+          !threw &&
+          !(startRes && typeof startRes === 'object' && startRes.ok === false) &&
+          stAfter !== 'error' &&
+          stAfter !== 'unsupported' &&
+          stAfter !== 'closed';
+        if (succeeded) {
+          workletStartFailures = 0;
+          return { ok: true, state: stAfter, reason: null };
+        }
+        workletStartFailures += 1;
+        if (stAfter === 'unsupported') {
+          return { ok: false, state: 'unsupported', reason: 'unsupported' };
+        }
+        if (!allowInlineRetry || !canRetryWorkletStart()) {
+          return {
+            ok: false,
+            state: normalizeAudioOutputState(stAfter),
+            reason:
+              workletStartFailures > maxWorkletStartRetries
+                ? 'worklet-retries-exhausted'
+                : 'worklet-start-failed',
+          };
+        }
+        const waited = await waitRetryDelay(retryDelay);
+        if (!waited || state.destroyed) {
+          return { ok: false, reason: 'destroyed' };
+        }
+      }
+      return {
+        ok: false,
+        state: normalizeAudioOutputState(safeReadAudioState(audioEngine)),
+        reason: state.destroyed ? 'destroyed' : 'worklet-retries-exhausted',
+      };
+    })();
+
+    const tracked = promise.finally(() => {
+      if (audioStartInFlightPromise === tracked) {
+        audioStartInFlightPromise = null;
+      }
+    });
+    audioStartInFlightPromise = tracked;
+    return tracked;
+  }
+
   function runAudioUnlockAttempt(opts = {}) {
     if (state.destroyed || !audioEngine || typeof audioEngine !== 'object') {
       return Promise.resolve({
@@ -902,23 +1202,21 @@ export function createAudioAndLifecycleController({
         reason: state.destroyed ? 'destroyed' : 'no-audio-engine',
       });
     }
-    if (audioGestureUnlockInFlight) {
-      return Promise.resolve({
-        ok: isAudioCurrentlyRunning(),
-        state: normalizeAudioOutputState(audioEngine.state),
-        unlocked: isAudioCurrentlyRunning(),
-        unlockedOnGesture: Boolean(audioEngine.unlockedOnGesture),
-        reason: 'in-flight',
-      });
+    if (audioUnlockInFlightPromise) {
+      return audioUnlockInFlightPromise;
     }
 
     audioGestureUnlockInFlight = true;
-    detachAudioGestureUnlock();
-
     const source = typeof opts.source === 'string' ? opts.source : 'gesture';
+    const isAutoplay = source === 'autoplay';
     const isRecovery = source === 'visibilitychange' || source === 'focus' || source === 'pageshow';
+    const consumeGestureRetry = opts.consumeGestureRetry !== false && !isAutoplay;
 
-    const finalize = (failedExplicitly) => {
+    if (!isAutoplay) {
+      detachAudioGestureUnlock();
+    }
+
+    const finalize = (failedExplicitly, explicitReason = null) => {
       audioGestureUnlockInFlight = false;
       if (state.destroyed || !audioEngine || typeof audioEngine !== 'object') {
         audioGestureUnlockAttempted = true;
@@ -931,45 +1229,64 @@ export function createAudioAndLifecycleController({
           reason: 'destroyed',
         };
       }
-      const rawState = audioEngine.state;
+      const rawState = safeReadAudioState(audioEngine);
+      const hasContext = Boolean(safeReadAudioContext(audioEngine));
       const stillSuspended = Boolean(
-        (audioEngine.context || rawState === 'suspended' || rawState === 'interrupted') &&
+        (hasContext || rawState === 'suspended' || rawState === 'interrupted') &&
           (rawState === 'suspended' || rawState === 'interrupted')
       );
-      if (failedExplicitly || stillSuspended) {
-        if (audioGestureRetriesRemaining > 0) {
-          audioGestureRetriesRemaining -= 1;
+      if (failedExplicitly || stillSuspended || rawState === 'error' || rawState === 'unsupported') {
+        if (rawState === 'unsupported') {
+          audioGestureUnlockAttempted = true;
+          detachAudioGestureUnlock();
+          stopGamepadAudioUnlockPoll();
+        } else if (consumeGestureRetry) {
+          if (audioGestureRetriesRemaining > 0) {
+            audioGestureRetriesRemaining -= 1;
+            audioGestureUnlockAttempted = false;
+            armAudioGestureUnlock();
+          } else {
+            audioGestureUnlockAttempted = true;
+          }
+        } else {
           audioGestureUnlockAttempted = false;
           armAudioGestureUnlock();
-        } else {
-          audioGestureUnlockAttempted = true;
         }
-        if (scanConnectedGamepadActivity() > 0) {
+        if (rawState !== 'unsupported' && scanConnectedGamepadActivity() > 0 && !isPageHidden()) {
           startGamepadAudioUnlockPoll();
         }
         return {
           ok: false,
           state: normalizeAudioOutputState(rawState),
           unlocked: false,
-          unlockedOnGesture: Boolean(audioEngine.unlockedOnGesture),
-          reason: failedExplicitly ? 'resume-rejected' : 'still-suspended',
+          unlockedOnGesture: Boolean(safeReadAudioProp(audioEngine, 'unlockedOnGesture', false)),
+          reason:
+            explicitReason ||
+            (rawState === 'unsupported'
+              ? 'unsupported'
+              : failedExplicitly
+                ? 'resume-rejected'
+                : 'still-suspended'),
         };
       }
 
       audioGestureUnlockAttempted = true;
+      detachAudioGestureUnlock();
       stopGamepadAudioUnlockPoll();
       if (rawState === 'running') {
         notifyRuntimeAudioContextState('active');
       }
+      const sampleRate = safeReadAudioSampleRate(audioEngine);
+      const unlockedOnGesture = Boolean(
+        safeReadAudioProp(audioEngine, 'unlockedOnGesture', false) ||
+          (!isAutoplay && rawState === 'running')
+      );
       return {
         ok: true,
         state: normalizeAudioOutputState(rawState),
         unlocked: true,
-        unlockedOnGesture: Boolean(audioEngine.unlockedOnGesture || rawState === 'running'),
-        sampleRate:
-          typeof audioEngine.sampleRate === 'number' && Number.isFinite(audioEngine.sampleRate)
-            ? audioEngine.sampleRate
-            : null,
+        unlockedOnGesture,
+        sampleRate,
         reason: null,
       };
     };
@@ -978,9 +1295,25 @@ export function createAudioAndLifecycleController({
       if (state.destroyed || !audioEngine || typeof audioEngine !== 'object') {
         return Promise.resolve(finalize(false));
       }
+      if (isAutoplay && opts.allowResume !== true) {
+        const rawState = safeReadAudioState(audioEngine);
+        if (rawState === 'running') {
+          return Promise.resolve(finalize(false));
+        }
+        return Promise.resolve(finalize(false, 'autoplay-suspended'));
+      }
       try {
         let result;
-        if (isRecovery && typeof audioEngine.recoverFromInterruption === 'function') {
+        if (isAutoplay) {
+          if (safeReadAudioState(audioEngine) === 'running') {
+            return Promise.resolve(finalize(false));
+          }
+          if (typeof audioEngine.resume === 'function') {
+            result = audioEngine.resume();
+          } else if (typeof audioEngine.unlockOnUserGesture === 'function') {
+            result = audioEngine.unlockOnUserGesture();
+          }
+        } else if (isRecovery && typeof audioEngine.recoverFromInterruption === 'function') {
           result = audioEngine.recoverFromInterruption({ armGestureFallback: false });
         } else if (typeof audioEngine.unlockOnUserGesture === 'function') {
           result = audioEngine.unlockOnUserGesture();
@@ -1012,30 +1345,176 @@ export function createAudioAndLifecycleController({
       }
     };
 
+    const rawState = safeReadAudioState(audioEngine);
     const needsLazyStart =
       !isRecovery &&
       !hasExplicitAudioEngine &&
       hasWebAudioSupport &&
-      !audioEngine.context &&
-      audioEngine.state === 'idle' &&
+      !safeReadAudioContext(audioEngine) &&
+      (rawState === 'idle' || (rawState === 'error' && canRetryWorkletStart())) &&
       typeof audioEngine.start === 'function';
 
-    if (needsLazyStart) {
-      try {
-        return Promise.resolve(audioEngine.start())
-          .then((startRes) => {
-            if (startRes && typeof startRes === 'object' && startRes.ok === false) {
-              return finalize(true);
-            }
-            return invokeMethod();
-          })
-          .catch(() => finalize(true));
-      } catch {
-        return Promise.resolve(finalize(true));
-      }
+    let attemptPromise;
+    if (needsLazyStart || audioStartInFlightPromise) {
+      attemptPromise = startAudioEngineBounded({
+        retryOnFailure: opts.retryWorkletStart !== false,
+        retryDelayMs: opts.workletRetryDelayMs,
+      })
+        .then((startRes) => {
+          if (!startRes || !startRes.ok) {
+            return finalize(true, (startRes && startRes.reason) || 'worklet-start-failed');
+          }
+          return invokeMethod();
+        })
+        .catch(() => finalize(true, 'worklet-start-failed'));
+    } else {
+      attemptPromise = invokeMethod();
     }
 
-    return invokeMethod();
+    const tracked = attemptPromise.finally(() => {
+      if (audioUnlockInFlightPromise === tracked) {
+        audioUnlockInFlightPromise = null;
+      }
+      audioGestureUnlockInFlight = false;
+    });
+    audioUnlockInFlightPromise = tracked;
+    return tracked;
+  }
+
+  function attemptAutoplayResume(opts = {}) {
+    if (state.destroyed || !audioEngine || typeof audioEngine !== 'object') {
+      return Promise.resolve({
+        ok: false,
+        state: 'closed',
+        unlocked: false,
+        unlockedOnGesture: false,
+        reason: state.destroyed ? 'destroyed' : 'no-audio-engine',
+      });
+    }
+    const rawState = safeReadAudioState(audioEngine);
+    if (rawState === 'running') {
+      audioGestureUnlockAttempted = true;
+      detachAudioGestureUnlock();
+      stopGamepadAudioUnlockPoll();
+      notifyRuntimeAudioContextState('active');
+      return Promise.resolve({
+        ok: true,
+        state: 'running',
+        unlocked: true,
+        alreadyRunning: true,
+        unlockedOnGesture: Boolean(safeReadAudioProp(audioEngine, 'unlockedOnGesture', false)),
+        sampleRate: safeReadAudioSampleRate(audioEngine),
+        reason: null,
+      });
+    }
+    if (options.autoResumeAudio === false && opts.force !== true) {
+      return Promise.resolve({
+        ok: false,
+        state: normalizeAudioOutputState(rawState),
+        unlocked: false,
+        unlockedOnGesture: false,
+        reason: 'autoplay-disabled',
+      });
+    }
+    const hasUserActivation = Boolean(
+      navigatorObj &&
+        typeof navigatorObj === 'object' &&
+        navigatorObj.userActivation &&
+        navigatorObj.userActivation.hasBeenActive === true
+    );
+    const allowResume = Boolean(
+      opts.allowResume === true || options.autoResumeAudio === true || hasUserActivation
+    );
+    if (!hasWebAudioSupport && !allowResume && rawState === 'idle') {
+      return Promise.resolve({
+        ok: false,
+        state: 'idle',
+        unlocked: false,
+        unlockedOnGesture: false,
+        reason: 'webaudio-unavailable',
+      });
+    }
+    if (allowResume) {
+      return runAudioUnlockAttempt({
+        source: 'autoplay',
+        allowResume: true,
+        consumeGestureRetry: false,
+        retryWorkletStart: opts.retryWorkletStart !== false,
+        workletRetryDelayMs: opts.workletRetryDelayMs,
+      });
+    }
+    // Pre-start AudioContext + AudioWorklet without blocking concurrent user-gesture unlocks.
+    // Under Chrome --autoplay-policy=no-user-gesture-required, AudioContext starts in 'running'
+    // immediately and forwards 'active' to loader/audio_worker with zero gesture delay.
+    suppressInitialSuspendedNotify = true;
+    return startAudioEngineBounded({
+      retryOnFailure: opts.retryWorkletStart !== false,
+      retryDelayMs: opts.workletRetryDelayMs,
+    })
+      .finally(() => {
+        suppressInitialSuspendedNotify = false;
+      })
+      .then((startRes) => {
+        if (state.destroyed || !audioEngine || typeof audioEngine !== 'object') {
+          return {
+            ok: false,
+            state: 'closed',
+            unlocked: false,
+            unlockedOnGesture: false,
+            reason: 'destroyed',
+          };
+        }
+        const postState = safeReadAudioState(audioEngine);
+        if (postState === 'running') {
+          audioGestureUnlockAttempted = true;
+          detachAudioGestureUnlock();
+          stopGamepadAudioUnlockPoll();
+          notifyRuntimeAudioContextState('active');
+          return {
+            ok: true,
+            state: 'running',
+            unlocked: true,
+            unlockedOnGesture: Boolean(safeReadAudioProp(audioEngine, 'unlockedOnGesture', false)),
+            sampleRate: safeReadAudioSampleRate(audioEngine),
+            reason: null,
+          };
+        }
+        if (postState === 'unsupported') {
+          audioGestureUnlockAttempted = true;
+          detachAudioGestureUnlock();
+          stopGamepadAudioUnlockPoll();
+          return {
+            ok: false,
+            state: 'unsupported',
+            unlocked: false,
+            unlockedOnGesture: false,
+            reason: 'unsupported',
+          };
+        }
+        if (!audioGestureUnlockInFlight && !audioGestureUnlockAttempted) {
+          armAudioGestureUnlock();
+          if (scanConnectedGamepadActivity() > 0 && !isPageHidden()) {
+            startGamepadAudioUnlockPoll();
+          }
+        }
+        return {
+          ok: false,
+          state: normalizeAudioOutputState(postState),
+          unlocked: false,
+          unlockedOnGesture: Boolean(safeReadAudioProp(audioEngine, 'unlockedOnGesture', false)),
+          reason:
+            startRes && !startRes.ok && startRes.reason
+              ? startRes.reason
+              : 'autoplay-suspended',
+        };
+      })
+      .catch(() => ({
+        ok: false,
+        state: normalizeAudioOutputState(safeReadAudioState(audioEngine)),
+        unlocked: false,
+        unlockedOnGesture: false,
+        reason: 'worklet-start-failed',
+      }));
   }
 
   function invokeAudioGestureUnlock(ev) {
@@ -1062,7 +1541,10 @@ export function createAudioAndLifecycleController({
         reason: state.destroyed ? 'destroyed' : 'no-audio-engine',
       });
     }
-    if (audioEngine.state === 'running') {
+    if (audioUnlockInFlightPromise) {
+      return audioUnlockInFlightPromise;
+    }
+    if (safeReadAudioState(audioEngine) === 'running') {
       audioGestureUnlockAttempted = true;
       detachAudioGestureUnlock();
       stopGamepadAudioUnlockPoll();
@@ -1072,11 +1554,8 @@ export function createAudioAndLifecycleController({
         state: 'running',
         unlocked: true,
         alreadyRunning: true,
-        unlockedOnGesture: Boolean(audioEngine.unlockedOnGesture || true),
-        sampleRate:
-          typeof audioEngine.sampleRate === 'number' && Number.isFinite(audioEngine.sampleRate)
-            ? audioEngine.sampleRate
-            : null,
+        unlockedOnGesture: Boolean(safeReadAudioProp(audioEngine, 'unlockedOnGesture', false) || true),
+        sampleRate: safeReadAudioSampleRate(audioEngine),
         reason: null,
       });
     }
@@ -1084,40 +1563,45 @@ export function createAudioAndLifecycleController({
     audioGestureRetriesRemaining = Math.max(audioGestureRetriesRemaining, 5);
     return runAudioUnlockAttempt({
       source: opts && typeof opts.source === 'string' ? opts.source : 'manual',
+      retryWorkletStart: opts && opts.retryWorkletStart !== false,
+      workletRetryDelayMs: opts ? opts.workletRetryDelayMs : undefined,
     });
   }
 
   function getAudioStatus() {
-    const rawState =
-      audioEngine && typeof audioEngine === 'object' ? (audioEngine.state ?? 'idle') : 'closed';
+    const rawState = safeReadAudioState(audioEngine);
     const visState =
       documentObj && typeof documentObj.visibilityState === 'string'
         ? documentObj.visibilityState
         : documentObj && documentObj.hidden === true
           ? 'hidden'
           : 'visible';
+    const sab = safeReadAudioProp(audioEngine, 'sab', null);
+    const ringValidation =
+      typeof SharedArrayBuffer !== 'undefined' && sab instanceof SharedArrayBuffer
+        ? validateAudioRingSab(sab)
+        : null;
+    const rawVolume = safeReadAudioProp(audioEngine, 'volume', 1.0);
     return {
       state: normalizeAudioOutputState(rawState),
       rawState: typeof rawState === 'string' ? rawState : 'unknown',
       unlocked: Boolean(
-        audioEngine && (audioEngine.unlockedOnGesture || audioEngine.state === 'running')
+        audioEngine &&
+          (safeReadAudioProp(audioEngine, 'unlockedOnGesture', false) || rawState === 'running')
       ),
-      unlockedOnGesture: Boolean(audioEngine && audioEngine.unlockedOnGesture),
+      unlockedOnGesture: Boolean(safeReadAudioProp(audioEngine, 'unlockedOnGesture', false)),
       gestureArmed: Boolean(audioGestureCleanup),
       gamepadPollActive: gamepadUnlockTimerId !== null,
-      sampleRate:
-        audioEngine &&
-        typeof audioEngine.sampleRate === 'number' &&
-        Number.isFinite(audioEngine.sampleRate)
-          ? audioEngine.sampleRate
-          : null,
-      muted: Boolean(audioEngine && audioEngine.muted),
+      sampleRate: safeReadAudioSampleRate(audioEngine),
+      muted: Boolean(safeReadAudioProp(audioEngine, 'muted', false)),
       volume:
-        audioEngine && typeof audioEngine.volume === 'number' && Number.isFinite(audioEngine.volume)
-          ? audioEngine.volume
-          : 1.0,
+        typeof rawVolume === 'number' && Number.isFinite(rawVolume) ? rawVolume : 1.0,
       visibilityRecoveries: audioVisibilityRecoveries,
       visibilityState: visState,
+      workletStartAttempts,
+      workletStartFailures,
+      workletStartExhausted: workletStartFailures > maxWorkletStartRetries,
+      ringValid: ringValidation ? ringValidation.valid : null,
     };
   }
 
@@ -1288,15 +1772,18 @@ export function createAudioAndLifecycleController({
     if (isPageHidden()) {
       return;
     }
-    const rawState = audioEngine.state;
+    const rawState = safeReadAudioState(audioEngine);
     if (rawState === 'running') {
       notifyRuntimeAudioContextState('active');
       return;
     }
     const hasRecoverableContext = Boolean(
-      audioEngine.context || rawState === 'suspended' || rawState === 'interrupted'
+      safeReadAudioContext(audioEngine) || rawState === 'suspended' || rawState === 'interrupted'
     );
     if (!hasRecoverableContext || (rawState !== 'suspended' && rawState !== 'interrupted')) {
+      if (isAudioNeedsUnlock() && scanConnectedGamepadActivity() > 0) {
+        startGamepadAudioUnlockPoll();
+      }
       return;
     }
 
@@ -1315,6 +1802,9 @@ export function createAudioAndLifecycleController({
         } else {
           notifyRuntimeAudioContextState('suspended');
           armAudioGestureUnlock();
+          if (scanConnectedGamepadActivity() > 0 && !isPageHidden()) {
+            startGamepadAudioUnlockPoll();
+          }
         }
       })
       .catch(() => {
@@ -1349,6 +1839,7 @@ export function createAudioAndLifecycleController({
     }
     if (isPageHidden()) {
       postFlushUserdataToLoader('visibilitychange');
+      stopGamepadAudioUnlockPoll();
       if (isPointerLocked()) {
         exitPointerLock();
       }
@@ -1362,7 +1853,9 @@ export function createAudioAndLifecycleController({
       return;
     }
     const reason = ev && typeof ev.type === 'string' ? ev.type : 'pagehide';
+    // Flush userdata without permanently closing AudioContext so bfcache pageshow restores audio.
     postFlushUserdataToLoader(reason);
+    stopGamepadAudioUnlockPoll();
   }
 
   function handleWindowFocusOrShow(ev) {
@@ -1371,6 +1864,63 @@ export function createAudioAndLifecycleController({
     }
     const src = ev && typeof ev.type === 'string' ? ev.type : 'focus';
     recoverAudioOnVisibility(src);
+  }
+
+  function detachCanvasClickListener() {
+    if (!canvasClickCleanup) {
+      return;
+    }
+    const fn = canvasClickCleanup;
+    canvasClickCleanup = null;
+    try {
+      fn();
+    } catch {
+      // Ignore canvas click cleanup errors.
+    }
+  }
+
+  function attachCanvasClickListener(targetCanvas) {
+    detachCanvasClickListener();
+    if (state.destroyed || !isEventTargetLike(targetCanvas)) {
+      return;
+    }
+    const boundCanvas = targetCanvas;
+    const onCanvasClick = () => {
+      if (state.destroyed) return;
+      // Clicking the viewport unlocks audio on the same user gesture even if
+      // the event does not bubble to window/document in embedded hosts.
+      if (isAudioNeedsUnlock() && !audioGestureUnlockInFlight) {
+        invokeAudioGestureUnlock({ type: 'click' });
+      }
+      // InputBridge already handles canvas click -> requestPointerLock when active;
+      // only fall back here if InputBridge is disposed while session is running.
+      if (
+        options.autoPointerLockOnCanvasClick !== false &&
+        inputBridge &&
+        inputBridge.disposed &&
+        !isPointerLocked() &&
+        state.session &&
+        (state.session.getState() === SESSION_STATE.RUNNING_WASM ||
+          state.session.getState() === SESSION_STATE.RUNNING_SMOKE)
+      ) {
+        void requestPointerLock({ unlockAudio: false });
+      }
+    };
+    try {
+      boundCanvas.addEventListener('click', onCanvasClick, { passive: true });
+      canvasClickCleanup = () => {
+        boundCanvas.removeEventListener('click', onCanvasClick);
+      };
+    } catch {
+      // Ignore listener registration errors.
+    }
+  }
+
+  function rebindCanvas(nextCanvas) {
+    if (state.destroyed || !visibilityLifecycleCleanup) {
+      return;
+    }
+    attachCanvasClickListener(nextCanvas || state.canvas);
   }
 
   function attachVisibilityAndPointerLockLifecycle() {
@@ -1441,41 +1991,11 @@ export function createAudioAndLifecycleController({
         // Ignore listener registration errors.
       }
     }
-    if (isEventTargetLike(state.canvas)) {
-      const boundCanvas = state.canvas;
-      const onCanvasClick = () => {
-        if (state.destroyed) return;
-        // Clicking the viewport unlocks audio on the same user gesture even if
-        // the event does not bubble to window/document in embedded hosts.
-        if (isAudioNeedsUnlock() && !audioGestureUnlockInFlight) {
-          invokeAudioGestureUnlock({ type: 'click' });
-        }
-        // InputBridge already handles canvas click -> requestPointerLock when active;
-        // only fall back here if InputBridge is disposed while session is running.
-        if (
-          options.autoPointerLockOnCanvasClick !== false &&
-          inputBridge &&
-          inputBridge.disposed &&
-          !isPointerLocked() &&
-          state.session &&
-          (state.session.getState() === SESSION_STATE.RUNNING_WASM ||
-            state.session.getState() === SESSION_STATE.RUNNING_SMOKE)
-        ) {
-          void requestPointerLock({ unlockAudio: false });
-        }
-      };
-      try {
-        boundCanvas.addEventListener('click', onCanvasClick, { passive: true });
-        cleanups.push(() => {
-          boundCanvas.removeEventListener('click', onCanvasClick);
-        });
-      } catch {
-        // Ignore listener registration errors.
-      }
-    }
+    attachCanvasClickListener(state.canvas);
 
-    if (cleanups.length > 0) {
+    if (cleanups.length > 0 || canvasClickCleanup) {
       visibilityLifecycleCleanup = () => {
+        detachCanvasClickListener();
         for (let i = 0; i < cleanups.length; i += 1) {
           try {
             cleanups[i]();
@@ -1488,6 +2008,7 @@ export function createAudioAndLifecycleController({
   }
 
   function detachVisibilityAndPointerLockLifecycle() {
+    detachCanvasClickListener();
     if (visibilityLifecycleCleanup) {
       const fn = visibilityLifecycleCleanup;
       visibilityLifecycleCleanup = null;
@@ -1500,13 +2021,76 @@ export function createAudioAndLifecycleController({
     }
   }
 
+  function onWasmWorkerReady() {
+    hasNotifiedActiveForCurrentWorker = false;
+    if (state.destroyed || !audioEngine || typeof audioEngine !== 'object') {
+      return;
+    }
+    const rawState = safeReadAudioState(audioEngine);
+    if (rawState === 'running') {
+      notifyRuntimeAudioContextState('active');
+      return;
+    }
+    if (
+      options.autoResumeAudio !== false &&
+      hasWebAudioSupport &&
+      !hasExplicitAudioEngine &&
+      (rawState === 'idle' || (rawState === 'error' && canRetryWorkletStart()))
+    ) {
+      void attemptAutoplayResume();
+    }
+  }
+
+  // Register internal non-enumerable hooks on shared bootstrap state so
+  // runtime_launchers.js can sync autoplay/active state and rebind cloned canvases.
+  if (state && typeof state === 'object') {
+    try {
+      Object.defineProperty(state, '_onWasmWorkerReady', {
+        value: onWasmWorkerReady,
+        configurable: true,
+        writable: true,
+        enumerable: false,
+      });
+      const existingCanvasHooks = Array.isArray(state._onCanvasReplaced)
+        ? state._onCanvasReplaced
+        : [];
+      existingCanvasHooks.push(rebindCanvas);
+      Object.defineProperty(state, '_onCanvasReplaced', {
+        value: existingCanvasHooks,
+        configurable: true,
+        writable: true,
+        enumerable: false,
+      });
+    } catch {
+      // Ignore frozen or non-extensible state objects in tests.
+    }
+  }
+
   function destroy() {
     audioGestureUnlockAttempted = true;
     audioGestureUnlockInFlight = false;
+    audioUnlockInFlightPromise = null;
+    audioStartInFlightPromise = null;
     audioVisibilityInFlight = false;
+    clearPendingRetryTimers();
     detachAudioGestureUnlock();
     stopGamepadAudioUnlockPoll();
     detachVisibilityAndPointerLockLifecycle();
+    if (state && typeof state === 'object') {
+      try {
+        if (state._onWasmWorkerReady === onWasmWorkerReady) {
+          delete state._onWasmWorkerReady;
+        }
+        if (Array.isArray(state._onCanvasReplaced)) {
+          const idx = state._onCanvasReplaced.indexOf(rebindCanvas);
+          if (idx !== -1) {
+            state._onCanvasReplaced.splice(idx, 1);
+          }
+        }
+      } catch {
+        // Ignore frozen state objects.
+      }
+    }
   }
 
   return {
@@ -1517,8 +2101,10 @@ export function createAudioAndLifecycleController({
     stopGamepadAudioUnlockPoll,
     armAudioGestureUnlock,
     detachAudioGestureUnlock,
+    attemptAutoplayResume,
     unlockAudio,
     getAudioStatus,
+    rebindCanvas,
     isPointerLocked,
     exitPointerLock,
     requestPointerLock,

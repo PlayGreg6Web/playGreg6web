@@ -31,6 +31,10 @@ export function resetGuestRelaunchCount(windowObj) {
  * Without storage the relaunch is allowed.
  */
 export function shouldRelaunchGuest(windowObj, max = MAX_GUEST_RELAUNCHES) {
+  const safeMax = toNonNegativeInt(max, MAX_GUEST_RELAUNCHES);
+  if (safeMax === 0) {
+    return false;
+  }
   let storage = null;
   try {
     storage = windowObj && windowObj.sessionStorage ? windowObj.sessionStorage : null;
@@ -41,8 +45,9 @@ export function shouldRelaunchGuest(windowObj, max = MAX_GUEST_RELAUNCHES) {
     return true;
   }
   try {
-    const count = Number.parseInt(storage.getItem(GUEST_RELAUNCH_COUNT_KEY) || '0', 10) || 0;
-    if (count >= max) {
+    const rawCount = Number.parseInt(storage.getItem(GUEST_RELAUNCH_COUNT_KEY) || '0', 10);
+    const count = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 0;
+    if (count >= safeMax) {
       return false;
     }
     storage.setItem(GUEST_RELAUNCH_COUNT_KEY, String(count + 1));
@@ -104,15 +109,17 @@ const FIRST_VISIBLE_FRAME_ANCHOR_PRESET_SET = new Set(
 );
 
 export function resolveInputScriptStartOptions(preset, callerOptions) {
-  const hasCallerOptions = Boolean(callerOptions && typeof callerOptions === 'object');
+  const hasCallerOptions = Boolean(
+    callerOptions && typeof callerOptions === 'object' && !Array.isArray(callerOptions)
+  );
   if (!FIRST_VISIBLE_FRAME_ANCHOR_PRESET_SET.has(preset)) {
-    return hasCallerOptions ? callerOptions : null;
+    return hasCallerOptions ? { ...callerOptions } : null;
   }
   if (
     hasCallerOptions &&
     (callerOptions.startOn !== undefined || callerOptions.waitForFirstVisibleFrame !== undefined)
   ) {
-    return callerOptions;
+    return { ...callerOptions };
   }
   return hasCallerOptions
     ? { ...callerOptions, startOn: 'FIRST_VISIBLE_FRAME' }
@@ -409,15 +416,17 @@ export function detectWasm64(wasmApi) {
 }
 
 export function resolveDefaultWindow(options) {
-  if (options.windowObj !== undefined) {
-    return options.windowObj;
+  const opts = options && typeof options === 'object' ? options : {};
+  if (opts.windowObj !== undefined) {
+    return opts.windowObj;
   }
   return typeof window !== 'undefined' ? window : null;
 }
 
 export function resolveDefaultDocument(options, windowObj) {
-  if (options.documentObj !== undefined) {
-    return options.documentObj;
+  const opts = options && typeof options === 'object' ? options : {};
+  if (opts.documentObj !== undefined) {
+    return opts.documentObj;
   }
   if (windowObj && windowObj.document) {
     return windowObj.document;
@@ -426,8 +435,9 @@ export function resolveDefaultDocument(options, windowObj) {
 }
 
 export function resolveDefaultNavigator(options, windowObj) {
-  if (options.navigatorObj !== undefined) {
-    return options.navigatorObj;
+  const opts = options && typeof options === 'object' ? options : {};
+  if (opts.navigatorObj !== undefined) {
+    return opts.navigatorObj;
   }
   if (windowObj && windowObj.navigator) {
     return windowObj.navigator;
@@ -436,11 +446,12 @@ export function resolveDefaultNavigator(options, windowObj) {
 }
 
 export function resolveDefaultStorage(options, windowObj, hasExplicitWindow) {
-  if (options.inputProfileOptions && options.inputProfileOptions.storage !== undefined) {
-    return options.inputProfileOptions.storage;
+  const opts = options && typeof options === 'object' ? options : {};
+  if (opts.inputProfileOptions && opts.inputProfileOptions.storage !== undefined) {
+    return opts.inputProfileOptions.storage;
   }
-  if (options.storage !== undefined) {
-    return options.storage;
+  if (opts.storage !== undefined) {
+    return opts.storage;
   }
   if (hasExplicitWindow) {
     try {
@@ -457,8 +468,9 @@ export function resolveDefaultStorage(options, windowObj, hasExplicitWindow) {
 }
 
 export function resolveDefaultFetch(options, windowObj) {
-  if (options.fetchImpl !== undefined) {
-    return options.fetchImpl;
+  const opts = options && typeof options === 'object' ? options : {};
+  if (opts.fetchImpl !== undefined) {
+    return opts.fetchImpl;
   }
   if (windowObj && typeof windowObj.fetch === 'function') {
     return windowObj.fetch.bind(windowObj);
@@ -470,8 +482,9 @@ export function resolveDefaultFetch(options, windowObj) {
 }
 
 export function resolveDefaultDataBase(options, windowObj) {
-  if (typeof options.dataBase === 'string' && options.dataBase.length > 0) {
-    return options.dataBase;
+  const opts = options && typeof options === 'object' ? options : {};
+  if (typeof opts.dataBase === 'string' && opts.dataBase.length > 0) {
+    return opts.dataBase;
   }
   const origin = windowObj && windowObj.location && windowObj.location.origin;
   if (typeof origin === 'string' && origin.length > 0 && origin !== 'null') {
@@ -481,8 +494,9 @@ export function resolveDefaultDataBase(options, windowObj) {
 }
 
 export function resolveDefaultBootBase(options, windowObj) {
-  if (typeof options.bootBase === 'string' && options.bootBase.length > 0) {
-    return options.bootBase;
+  const opts = options && typeof options === 'object' ? options : {};
+  if (typeof opts.bootBase === 'string' && opts.bootBase.length > 0) {
+    return opts.bootBase;
   }
   const origin = windowObj && windowObj.location && windowObj.location.origin;
   if (typeof origin === 'string' && origin.length > 0 && origin !== 'null') {
@@ -492,8 +506,9 @@ export function resolveDefaultBootBase(options, windowObj) {
 }
 
 export function resolveDefaultGameBase(options = {}, windowObj = null) {
-  if (options && typeof options.gameBase === 'string' && options.gameBase.length > 0) {
-    return options.gameBase;
+  const opts = options && typeof options === 'object' ? options : {};
+  if (typeof opts.gameBase === 'string' && opts.gameBase.length > 0) {
+    return opts.gameBase;
   }
   const origin = windowObj && windowObj.location && windowObj.location.origin;
   if (typeof origin === 'string' && origin.length > 0 && origin !== 'null') {
@@ -814,6 +829,185 @@ export function parseSplashHoldQuery(search) {
 const BCPACK_TABLES_CONTROL_RE = /[\x00-\x1f\x7f]/;
 const BCPACK_TABLES_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
+export const VALID_MEMORY_PROFILES = Object.freeze([
+  'default',
+  'balanced',
+  'high',
+  'low',
+  'low-ram',
+  '16gb',
+]);
+const VALID_MEMORY_PROFILE_SET = new Set(VALID_MEMORY_PROFILES);
+
+function hasUnsafeEncodedSegment(seg) {
+  if (!seg.includes('%')) {
+    return false;
+  }
+  let current = seg;
+  for (let pass = 0; pass < 2; pass += 1) {
+    let decoded;
+    try {
+      decoded = decodeURIComponent(current);
+    } catch {
+      return true;
+    }
+    if (
+      decoded === '..' ||
+      decoded === '.' ||
+      BCPACK_TABLES_CONTROL_RE.test(decoded) ||
+      decoded.includes('/') ||
+      decoded.includes('\\')
+    ) {
+      return true;
+    }
+    if (decoded === current || !decoded.includes('%')) {
+      break;
+    }
+    current = decoded;
+  }
+  return false;
+}
+
+function hasRawTraversalSegment(pathPart) {
+  if (typeof pathPart !== 'string' || pathPart.length === 0) {
+    return false;
+  }
+  const segments = pathPart.split('/');
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (seg === '..' || hasUnsafeEncodedSegment(seg)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function getLastQueryParamAcrossAliases(params, aliases) {
+  if (!params) {
+    return null;
+  }
+  let raw = null;
+  for (const [key, value] of params.entries()) {
+    const lower = String(key).trim().toLowerCase();
+    for (let i = 0; i < aliases.length; i += 1) {
+      if (lower === aliases[i]) {
+        raw = value;
+        break;
+      }
+    }
+  }
+  return raw;
+}
+
+/**
+ * Parses `?hud=0|1|false|true|off|on|no|yes` (case-insensitive, last occurrence wins).
+ * Returns `true`, `false`, or `null` when absent or malformed.
+ */
+export function parseHudQuery(search) {
+  const params = toUrlSearchParams(search);
+  if (!params) {
+    return null;
+  }
+  const raw = getLastQueryParamAcrossAliases(params, ['hud', 'showhud', 'show_hud']);
+  if (raw === null) {
+    return null;
+  }
+  return parseBooleanQueryFlag(raw);
+}
+
+/**
+ * Parses `?lowRam=1|0` / `?low_ram=1|0` (case-insensitive, last occurrence wins).
+ * Returns `true`, `false`, or `null` when absent or malformed.
+ */
+export function parseLowRamQuery(search) {
+  const params = toUrlSearchParams(search);
+  if (!params) {
+    return null;
+  }
+  const raw = getLastQueryParamAcrossAliases(params, ['lowram', 'low_ram']);
+  if (raw === null) {
+    return null;
+  }
+  return parseBooleanQueryFlag(raw);
+}
+
+/**
+ * Parses `?ramProfile=` / `?ram_profile=` / `?memoryProfile=` (with `?lowRam=1` fallback
+ * to `'low'`), strictly allowlisted to `VALID_MEMORY_PROFILES`.
+ * Returns a canonical profile string or `null` when absent or invalid.
+ */
+export function parseMemoryProfileQuery(search) {
+  const params = toUrlSearchParams(search);
+  if (!params) {
+    return null;
+  }
+  const raw = getLastQueryParamAcrossAliases(params, [
+    'ramprofile',
+    'ram_profile',
+    'memoryprofile',
+    'memory_profile',
+  ]);
+  if (typeof raw === 'string') {
+    const normalized = raw.trim().toLowerCase();
+    if (normalized.length > 0 && normalized.length <= 32 && VALID_MEMORY_PROFILE_SET.has(normalized)) {
+      return normalized;
+    }
+    return null;
+  }
+  if (parseLowRamQuery(params) === true) {
+    return 'low';
+  }
+  return null;
+}
+
+/**
+ * Parses `?opfsL2=0|1` / `?opfs_l2=0|1` (case-insensitive, last occurrence wins).
+ * Returns `true`, `false`, or `null` when absent or malformed.
+ */
+export function parseOpfsL2Query(search) {
+  const params = toUrlSearchParams(search);
+  if (!params) {
+    return null;
+  }
+  const raw = getLastQueryParamAcrossAliases(params, ['opfsl2', 'opfs_l2']);
+  if (raw === null) {
+    return null;
+  }
+  return parseBooleanQueryFlag(raw);
+}
+
+/**
+ * Parses `?shaderPack=` / `?shaderPackUrl=` / `?shader_pack=` / `?wgslPack=`
+ * (case-insensitive, last occurrence wins), rejecting host-path injections,
+ * traversal segments, control chars, and non-HTTP(S) schemes.
+ */
+export function parseShaderPackQuery(search) {
+  const params = toUrlSearchParams(search);
+  if (!params) {
+    return null;
+  }
+  const raw = getLastQueryParamAcrossAliases(params, [
+    'shaderpack',
+    'shaderpackurl',
+    'shader_pack',
+    'shader_pack_url',
+    'wgslpack',
+  ]);
+  if (raw === null) {
+    return null;
+  }
+  const clean = sanitizeTelemetryUrl(raw);
+  if (!clean) {
+    return null;
+  }
+  // Reject bare scalar garbage (e.g. `?shaderPack=NaN`, `?shaderPack=-1`, `?shaderPack=0`)
+  // that does not reference a shader pack path or file.
+  if (!clean.includes('/') && !/\.(?:pack|wgsl|wgpk)$/i.test(clean)) {
+    return null;
+  }
+  return clean;
+}
+
 /**
  * Normalizes a user-supplied BCPack table option or `?bcpackTables=` query value.
  * Returns `false` when explicitly disabled (`0`, `false`, `off`, `no`, `none`, `""`),
@@ -842,11 +1036,15 @@ export function parseBcpackTablesOption(rawValue) {
     return false;
   }
   if (
+    trimmed.length > MAX_TELEMETRY_URL_LENGTH ||
     BCPACK_TABLES_CONTROL_RE.test(trimmed) ||
     trimmed.includes('\\') ||
     trimmed.includes('?') ||
     trimmed.includes('#') ||
     trimmed.startsWith('//') ||
+    trimmed.startsWith('~') ||
+    WIN_DRIVE_PREFIX_RE.test(trimmed) ||
+    POSIX_HOST_ROOT_RE.test(trimmed) ||
     BCPACK_TABLES_SCHEME_RE.test(trimmed)
   ) {
     return null;
@@ -862,27 +1060,11 @@ export function parseBcpackTablesOption(rawValue) {
   const cleanSegments = [];
   for (let i = 0; i < rawSegments.length; i += 1) {
     const seg = rawSegments[i];
-    if (!seg || seg === '.') {
+    if (!seg || seg === '.' || seg === '..' || seg === '~') {
       return null;
     }
-    if (seg === '..') {
+    if (hasUnsafeEncodedSegment(seg)) {
       return null;
-    }
-    if (seg.includes('%')) {
-      try {
-        const decoded = decodeURIComponent(seg);
-        if (
-          decoded === '..' ||
-          decoded === '.' ||
-          decoded.includes('\0') ||
-          decoded.includes('/') ||
-          decoded.includes('\\')
-        ) {
-          return null;
-        }
-      } catch {
-        return null;
-      }
     }
     cleanSegments.push(seg);
   }
@@ -905,42 +1087,11 @@ export function parseBcpackTablesOption(rawValue) {
  */
 export function parseBcpackTablesQuery(searchOrHref) {
   try {
-    let params = null;
-    if (searchOrHref instanceof URLSearchParams) {
-      params = searchOrHref;
-    } else {
-      let raw = '';
-      if (typeof searchOrHref === 'string') {
-        raw = searchOrHref;
-      } else if (searchOrHref && typeof searchOrHref === 'object') {
-        raw =
-          typeof searchOrHref.search === 'string'
-            ? searchOrHref.search
-            : typeof searchOrHref.href === 'string'
-              ? searchOrHref.href
-              : '';
-      }
-      const trimmed = raw.trim();
-      if (!trimmed) {
-        return null;
-      }
-      const hashIdx = trimmed.indexOf('#');
-      const beforeHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
-      const qIdx = beforeHash.indexOf('?');
-      const qs =
-        qIdx >= 0
-          ? beforeHash.slice(qIdx + 1)
-          : beforeHash.includes('://') || beforeHash.startsWith('/')
-            ? ''
-            : beforeHash;
-      if (!qs) {
-        return null;
-      }
-      params = new URLSearchParams(qs);
+    const params = toUrlSearchParams(searchOrHref);
+    if (!params) {
+      return null;
     }
-    const raw =
-      getQueryParamInsensitive(params, 'bcpackTables') ??
-      getQueryParamInsensitive(params, 'bcpack_tables');
+    const raw = getLastQueryParamAcrossAliases(params, ['bcpacktables', 'bcpack_tables']);
     if (raw === null) {
       return null;
     }
@@ -961,27 +1112,33 @@ export function toUrlSearchParams(search) {
   if (typeof search === 'string') {
     raw = search;
   } else if (typeof search === 'object') {
-    if (typeof search.search === 'string') {
-      raw = search.search;
-    } else if (typeof search.href === 'string') {
-      raw = search.href;
+    try {
+      if (typeof search.search === 'string') {
+        raw = search.search;
+      } else if (typeof search.href === 'string') {
+        raw = search.href;
+      }
+    } catch {
+      return null;
     }
   }
   if (typeof raw !== 'string' || raw.length === 0) {
     return null;
   }
-  const withoutHash = raw.split('#', 1)[0];
+  const withoutHash = raw.split('#', 1)[0].trim();
   if (!withoutHash) {
     return null;
   }
   let query = '';
-  if (ABSOLUTE_URL_RE.test(withoutHash)) {
+  if (ABSOLUTE_URL_RE.test(withoutHash) || withoutHash.includes('://')) {
     const qIdx = withoutHash.indexOf('?');
     query = qIdx >= 0 ? withoutHash.slice(qIdx + 1) : '';
   } else if (withoutHash.startsWith('?')) {
     query = withoutHash.slice(1);
   } else if (withoutHash.includes('?')) {
     query = withoutHash.slice(withoutHash.indexOf('?') + 1);
+  } else if (withoutHash.startsWith('/') || !withoutHash.includes('=')) {
+    query = '';
   } else {
     query = withoutHash;
   }
@@ -1192,14 +1349,22 @@ export function pickBootUrl(...candidates) {
     const candidate = candidates[c];
     if (typeof candidate === 'string') {
       const trimmed = candidate.trim();
-      if (trimmed.length > 0) {
+      if (trimmed.length > 0 && !CONTROL_CHAR_RE.test(trimmed)) {
         return trimmed;
       }
     } else if (candidate && typeof candidate === 'object') {
       for (let p = 0; p < BOOT_URL_PROPS.length; p += 1) {
-        const val = candidate[BOOT_URL_PROPS[p]];
-        if (typeof val === 'string' && val.trim().length > 0) {
-          return val.trim();
+        let val;
+        try {
+          val = candidate[BOOT_URL_PROPS[p]];
+        } catch {
+          val = undefined;
+        }
+        if (typeof val === 'string') {
+          const trimmed = val.trim();
+          if (trimmed.length > 0 && !CONTROL_CHAR_RE.test(trimmed)) {
+            return trimmed;
+          }
         }
       }
     }
@@ -1369,6 +1534,9 @@ export function sanitizeTelemetryUrl(raw) {
     trimmed.length > MAX_TELEMETRY_URL_LENGTH ||
     CONTROL_CHAR_RE.test(trimmed) ||
     trimmed.includes('\\') ||
+    trimmed.startsWith('//') ||
+    trimmed === '~' ||
+    trimmed.startsWith('~/') ||
     WIN_DRIVE_PREFIX_RE.test(trimmed)
   ) {
     return null;
@@ -1381,14 +1549,23 @@ export function sanitizeTelemetryUrl(raw) {
     if (!HTTP_SCHEME_RE.test(trimmed)) {
       return null;
     }
+    const schemeEnd = withoutQuery.indexOf('://');
+    if (schemeEnd !== -1) {
+      const firstSlash = withoutQuery.indexOf('/', schemeEnd + 3);
+      if (firstSlash !== -1) {
+        const rawPath = withoutQuery.slice(firstSlash);
+        if (hasRawTraversalSegment(rawPath) || POSIX_HOST_ROOT_RE.test(rawPath)) {
+          return null;
+        }
+      }
+    }
     if (typeof URL === 'function') {
       try {
         const parsed = new URL(trimmed);
         if (parsed.username || parsed.password) {
           return null;
         }
-        const pathSegs = parsed.pathname.split('/');
-        if (pathSegs.includes('..') || POSIX_HOST_ROOT_RE.test(parsed.pathname)) {
+        if (hasRawTraversalSegment(parsed.pathname) || POSIX_HOST_ROOT_RE.test(parsed.pathname)) {
           return null;
         }
         return `${parsed.origin}${parsed.pathname}`;
@@ -1401,11 +1578,9 @@ export function sanitizeTelemetryUrl(raw) {
   if (POSIX_HOST_ROOT_RE.test(withoutQuery)) {
     return null;
   }
-  const segments = withoutQuery.replace(LEADING_SLASHES_RE, '').split('/');
-  for (let i = 0; i < segments.length; i += 1) {
-    if (segments[i] === '..') {
-      return null;
-    }
+  const stripped = withoutQuery.replace(LEADING_SLASHES_RE, '');
+  if (hasRawTraversalSegment(stripped)) {
+    return null;
   }
   return withoutQuery;
 }
@@ -1489,45 +1664,11 @@ function sanitizeSideModuleUrl(raw) {
   if (typeof raw !== 'string') {
     return null;
   }
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.includes('\0') || trimmed.includes('\\')) {
+  const clean = sanitizeTelemetryUrl(raw);
+  if (!clean || !WASM_EXT_RE.test(clean)) {
     return null;
   }
-  const withoutQuery = trimmed.split(QUERY_OR_HASH_RE, 1)[0];
-  if (!WASM_EXT_RE.test(withoutQuery)) {
-    return null;
-  }
-  if (ABSOLUTE_URL_RE.test(trimmed)) {
-    if (!HTTP_SCHEME_RE.test(trimmed)) {
-      return null;
-    }
-    if (typeof URL === 'function') {
-      try {
-        const parsed = new URL(trimmed);
-        if (parsed.username || parsed.password) {
-          return null;
-        }
-        const pathSegs = parsed.pathname.split('/');
-        if (pathSegs.includes('..') || POSIX_HOST_ROOT_RE.test(parsed.pathname)) {
-          return null;
-        }
-        return `${parsed.origin}${parsed.pathname}`;
-      } catch {
-        return null;
-      }
-    }
-    return withoutQuery;
-  }
-  if (POSIX_HOST_ROOT_RE.test(withoutQuery)) {
-    return null;
-  }
-  const segments = withoutQuery.replace(LEADING_SLASHES_RE, '').split('/');
-  for (let i = 0; i < segments.length; i += 1) {
-    if (segments[i] === '..') {
-      return null;
-    }
-  }
-  return withoutQuery;
+  return clean;
 }
 
 export function sanitizeSideModuleUrls(rawList) {
@@ -1546,32 +1687,45 @@ export function sanitizeSideModuleUrls(rawList) {
   return out;
 }
 
+function pickSanitizedBootUrl(...candidates) {
+  for (let c = 0; c < candidates.length; c += 1) {
+    const picked = pickBootUrl(candidates[c]);
+    if (picked) {
+      const clean = sanitizeTelemetryUrl(picked);
+      if (clean) {
+        return clean;
+      }
+    }
+  }
+  return null;
+}
+
 export function extractBootAssetUrls(source) {
   if (!source || typeof source !== 'object') {
     return {};
   }
   const out = {};
-  const bootBase = pickBootUrl(source.bootBase);
-  const gameBase = pickBootUrl(source.gameBase);
-  const shaderPackUrl = pickBootUrl(
+  const bootBase = pickSanitizedBootUrl(source.bootBase);
+  const gameBase = pickSanitizedBootUrl(source.gameBase);
+  const shaderPackUrl = pickSanitizedBootUrl(
     source.preferredShaderPackUrl,
     source.shaderPackUrl,
     source.shaderPack,
     source.wgslPack
   );
-  const wgslSubgroupsPackUrl = pickBootUrl(
+  const wgslSubgroupsPackUrl = pickSanitizedBootUrl(
     source.wgslSubgroupsPackUrl,
     source.subgroupsShaderPackUrl,
     source.subgroupsPackUrl,
     source.wgslSubgroupsPack
   );
-  const reflectionManifestUrl = pickBootUrl(
+  const reflectionManifestUrl = pickSanitizedBootUrl(
     source.reflectionManifestUrl,
     source.reflectionUrl,
     source.reflectionManifest
   );
-  const pgimUrl = pickBootUrl(source.pgimUrl, source.pgim, source.pgimImage);
-  const programManifestUrl = pickBootUrl(source.programManifestUrl, source.programManifest);
+  const pgimUrl = pickSanitizedBootUrl(source.pgimUrl, source.pgim, source.pgimImage);
+  const programManifestUrl = pickSanitizedBootUrl(source.programManifestUrl, source.programManifest);
   if (bootBase) out.bootBase = bootBase;
   if (gameBase) out.gameBase = gameBase;
   if (shaderPackUrl) out.shaderPackUrl = shaderPackUrl;

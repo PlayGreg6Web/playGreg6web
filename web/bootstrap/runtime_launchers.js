@@ -394,10 +394,71 @@ export function createRuntimeLaunchers({
   state,
   actions,
 }) {
+  let wasmLaunchGen = 0;
+  let smokeLaunchGen = 0;
+  const effectiveMaxDevicePixelRatio = isPositiveFinite(maxDevicePixelRatio)
+    ? Math.max(1, maxDevicePixelRatio)
+    : 2;
+
+  async function terminateWorkerSafely(targetWorker) {
+    if (!targetWorker || typeof targetWorker !== 'object') {
+      return;
+    }
+    try {
+      if (typeof targetWorker.terminate === 'function') {
+        targetWorker.terminate();
+      } else if (typeof targetWorker.stop === 'function') {
+        await targetWorker.stop();
+      } else if (typeof targetWorker.destroy === 'function') {
+        await targetWorker.destroy();
+      }
+    } catch {
+      // Ignore worker teardown errors during cleanup/cancellation.
+    }
+  }
+
+  function notifyCanvasReplaced(nextCanvas, prevCanvas) {
+    if (!state || typeof state !== 'object' || !Array.isArray(state._onCanvasReplaced)) {
+      return;
+    }
+    const hooks = state._onCanvasReplaced.slice();
+    for (let i = 0; i < hooks.length; i += 1) {
+      if (typeof hooks[i] === 'function') {
+        try {
+          hooks[i](nextCanvas, prevCanvas);
+        } catch {
+          // Canvas rebind hooks must never disrupt runtime restart.
+        }
+      }
+    }
+  }
+
   // 6a. Wasm64 runtime launcher (spawns web/loader.js worker or injected createWasmWorker).
   async function startWasmRuntime(launchContext) {
     if (state.destroyed) {
       throw new Error('Cannot start Wasm64 runtime on a destroyed PlayGta6AppHandle');
+    }
+
+    const launchGen = ++wasmLaunchGen;
+
+    // Tear down any prior active Wasm worker cleanly so rapid/overlapping restarts never leak.
+    if (state.activeWasmHandle && typeof state.activeWasmHandle.stop === 'function') {
+      const prevHandle = state.activeWasmHandle;
+      state.activeWasmHandle = null;
+      if (state.activeWasmWorker === prevHandle.worker) {
+        state.activeWasmWorker = null;
+      }
+      try {
+        await prevHandle.stop();
+      } catch {
+        // Ignore teardown errors from superseded handle.
+      }
+      if (state.destroyed) {
+        throw new Error('PlayGta6AppHandle was destroyed while restarting Wasm64 worker');
+      }
+      if (launchGen !== wasmLaunchGen) {
+        throw new Error('Wasm64 runtime launch superseded by a newer start or stop');
+      }
     }
 
     actions.resetWasmPerfTracking();
@@ -411,7 +472,10 @@ export function createRuntimeLaunchers({
       state.viewportWidth = state.canvas.clientWidth;
       state.viewportHeight = state.canvas.clientHeight;
       if (isPositiveFinite(windowObj && windowObj.devicePixelRatio)) {
-        state.viewportDpr = Math.min(windowObj.devicePixelRatio, maxDevicePixelRatio);
+        state.viewportDpr = Math.max(
+          1,
+          Math.min(windowObj.devicePixelRatio, effectiveMaxDevicePixelRatio)
+        );
       }
     }
 
@@ -480,20 +544,23 @@ export function createRuntimeLaunchers({
     }
 
     if (state.destroyed) {
-      if (typeof worker.terminate === 'function') {
-        worker.terminate();
-      } else if (typeof worker.stop === 'function') {
-        await worker.stop();
-      }
+      await terminateWorkerSafely(worker);
       throw new Error('PlayGta6AppHandle was destroyed while starting Wasm64 worker');
+    }
+
+    if (launchGen !== wasmLaunchGen) {
+      await terminateWorkerSafely(worker);
+      throw new Error('Wasm64 runtime launch superseded by a newer start or stop');
     }
 
     let stopped = false;
     let stopPromise = null;
     const perfUpdateOpts = { framesPresented: 0, detailedFrameRecorded: false };
 
+    const isStaleOrStopped = () => stopped || state.destroyed || launchGen !== wasmLaunchGen;
+
     const onWorkerError = (ev) => {
-      if (stopped || state.destroyed) {
+      if (isStaleOrStopped()) {
         return;
       }
       const errObj =
@@ -527,7 +594,7 @@ export function createRuntimeLaunchers({
     };
 
     const onMessageError = (ev) => {
-      if (stopped || state.destroyed) {
+      if (isStaleOrStopped()) {
         return;
       }
       crashReporter.recordError(
@@ -538,7 +605,7 @@ export function createRuntimeLaunchers({
     };
 
     const onWorkerMessage = (ev) => {
-      if (stopped || state.destroyed) {
+      if (isStaleOrStopped()) {
         return;
       }
       const data = ev && typeof ev === 'object' && ev.data !== undefined ? ev.data : ev;
@@ -548,6 +615,8 @@ export function createRuntimeLaunchers({
     let usedAddEventListener = false;
     let prevOnError = null;
     let attachedWorkerMessageListener = false;
+    let usedOnMessageProp = false;
+    let prevOnMessage = null;
     let progressChannel = null;
 
     const detachWorkerListenersAndChannel = () => {
@@ -555,12 +624,20 @@ export function createRuntimeLaunchers({
         usedAddEventListener = false;
         try {
           worker.removeEventListener('error', onWorkerError);
+        } catch {
+          // Ignore listener removal errors.
+        }
+        try {
           worker.removeEventListener('messageerror', onMessageError);
         } catch {
           // Ignore listener removal errors.
         }
       } else if (worker.onerror === onWorkerError) {
-        worker.onerror = prevOnError;
+        try {
+          worker.onerror = prevOnError;
+        } catch {
+          // Ignore onerror restore errors.
+        }
       }
 
       if (attachedWorkerMessageListener) {
@@ -572,18 +649,37 @@ export function createRuntimeLaunchers({
             // Ignore listener removal errors.
           }
         }
+      } else if (usedOnMessageProp) {
+        usedOnMessageProp = false;
+        if (worker.onmessage === onWorkerMessage) {
+          try {
+            worker.onmessage = prevOnMessage;
+          } catch {
+            // Ignore onmessage restore errors.
+          }
+        }
       }
 
       if (progressChannel) {
+        const ch = progressChannel;
+        progressChannel = null;
         try {
-          progressChannel.onmessage = null;
-          if (typeof progressChannel.close === 'function') {
-            progressChannel.close();
+          ch.onmessage = null;
+        } catch {
+          // Ignore channel handler clear errors.
+        }
+        try {
+          ch.onmessageerror = null;
+        } catch {
+          // Ignore channel handler clear errors.
+        }
+        try {
+          if (typeof ch.close === 'function') {
+            ch.close();
           }
         } catch {
           // Ignore channel close errors.
         }
-        progressChannel = null;
       }
     };
 
@@ -604,6 +700,14 @@ export function createRuntimeLaunchers({
         } catch {
           attachedWorkerMessageListener = false;
         }
+      } else if ('onmessage' in worker) {
+        try {
+          prevOnMessage = worker.onmessage ?? null;
+          worker.onmessage = onWorkerMessage;
+          usedOnMessageProp = true;
+        } catch {
+          usedOnMessageProp = false;
+        }
       }
 
       let lastLoggedFrameNumber = 0;
@@ -617,7 +721,7 @@ export function createRuntimeLaunchers({
         try {
           progressChannel = new BroadcastChannelCtor('game-progress');
           progressChannel.onmessage = (ev) => {
-            if (stopped || state.destroyed) return;
+            if (isStaleOrStopped()) return;
             const data = ev && ev.data && typeof ev.data === 'object' ? ev.data : null;
             if (!data) return;
 
@@ -798,9 +902,11 @@ export function createRuntimeLaunchers({
             typeof state.canvas.cloneNode === 'function' &&
             typeof state.canvas.parentNode.replaceChild === 'function'
           ) {
-            const freshCanvas = state.canvas.cloneNode(false);
-            state.canvas.parentNode.replaceChild(freshCanvas, state.canvas);
+            const prevCanvas = state.canvas;
+            const freshCanvas = prevCanvas.cloneNode(false);
+            prevCanvas.parentNode.replaceChild(freshCanvas, prevCanvas);
             state.canvas = freshCanvas;
+            notifyCanvasReplaced(freshCanvas, prevCanvas);
             const offscreen = state.canvas.transferControlToOffscreen();
             state.transferredOffscreenCanvas = offscreen;
             transferCanvas = offscreen;
@@ -933,19 +1039,27 @@ export function createRuntimeLaunchers({
       mode: SESSION_MODE.WASM,
       worker,
       resize(nextWidth, nextHeight, nextDpr = state.viewportDpr) {
-        if (stopped) {
+        if (isStaleOrStopped()) {
           return false;
         }
-        const pw = Math.max(1, Math.round(nextWidth * nextDpr));
-        const ph = Math.max(1, Math.round(nextHeight * nextDpr));
+        if (!isPositiveFinite(nextWidth) || !isPositiveFinite(nextHeight)) {
+          return false;
+        }
+        const safeDpr = isPositiveFinite(nextDpr) ? Math.max(1, nextDpr) : 1;
+        const pw = Math.max(1, Math.round(nextWidth * safeDpr));
+        const ph = Math.max(1, Math.round(nextHeight * safeDpr));
         if (pw === lastSentPixelWidth && ph === lastSentPixelHeight) {
           return false;
         }
         if (typeof worker.postMessage === 'function') {
-          lastSentPixelWidth = pw;
-          lastSentPixelHeight = ph;
-          worker.postMessage({ resize: true, width: pw, height: ph });
-          return true;
+          try {
+            worker.postMessage({ resize: true, width: pw, height: ph });
+            lastSentPixelWidth = pw;
+            lastSentPixelHeight = ph;
+            return true;
+          } catch {
+            return false;
+          }
         }
         return false;
       },
@@ -957,17 +1071,20 @@ export function createRuntimeLaunchers({
           return Promise.resolve();
         }
         stopped = true;
+        if (launchGen === wasmLaunchGen) {
+          wasmLaunchGen += 1;
+        }
         detachWorkerListenersAndChannel();
+        if (state.activeWasmHandle === wasmHandle) {
+          state.activeWasmHandle = null;
+        }
+        if (state.activeWasmWorker === worker) {
+          state.activeWasmWorker = null;
+        }
 
         stopPromise = (async () => {
           try {
-            if (typeof worker.terminate === 'function') {
-              worker.terminate();
-            } else if (typeof worker.stop === 'function') {
-              await worker.stop();
-            } else if (typeof worker.destroy === 'function') {
-              await worker.destroy();
-            }
+            await terminateWorkerSafely(worker);
           } finally {
             if (state.activeWasmHandle === wasmHandle) {
               state.activeWasmHandle = null;
@@ -986,6 +1103,13 @@ export function createRuntimeLaunchers({
 
     state.activeWasmHandle = wasmHandle;
     state.activeWasmWorker = worker;
+    if (typeof state._onWasmWorkerReady === 'function') {
+      try {
+        state._onWasmWorkerReady();
+      } catch {
+        // Non-fatal audio autoplay/state sync error.
+      }
+    }
     return wasmHandle;
   }
 
@@ -994,6 +1118,20 @@ export function createRuntimeLaunchers({
     if (state.destroyed) {
       throw new Error('Cannot start SmokeDemoRunner on a destroyed PlayGta6AppHandle');
     }
+    const launchGen = ++smokeLaunchGen;
+
+    if (state.activeSmokeRunner) {
+      const prevRunner = state.activeSmokeRunner;
+      state.activeSmokeRunner = null;
+      try {
+        if (!prevRunner.destroyed && typeof prevRunner.destroy === 'function') {
+          prevRunner.destroy();
+        }
+      } catch {
+        // Ignore teardown errors from superseded smoke runner.
+      }
+    }
+
     if (launchContext && launchContext.serverStatus) {
       recordDiscoveredBootAssets(launchContext.serverStatus);
     }
@@ -1043,7 +1181,7 @@ export function createRuntimeLaunchers({
       actions.recordGpuAdapter(adapter.info);
     }
 
-    if (state.destroyed) {
+    if (state.destroyed || launchGen !== smokeLaunchGen) {
       if (typeof device.destroy === 'function') {
         try {
           device.destroy();
@@ -1051,7 +1189,11 @@ export function createRuntimeLaunchers({
           // Ignore.
         }
       }
-      throw new Error('PlayGta6AppHandle was destroyed while acquiring WebGPU device');
+      throw new Error(
+        state.destroyed
+          ? 'PlayGta6AppHandle was destroyed while acquiring WebGPU device'
+          : 'SmokeDemoRunner launch superseded by a newer start or stop'
+      );
     }
 
     const gpu = navigatorObj && navigatorObj.gpu;
@@ -1063,8 +1205,9 @@ export function createRuntimeLaunchers({
           : DEFAULT_CANVAS_FORMAT;
 
     let deviceStopped = false;
+    const isSmokeStale = () => deviceStopped || state.destroyed || launchGen !== smokeLaunchGen;
     const onUncapturedError = (ev) => {
-      if (deviceStopped || state.destroyed) return;
+      if (isSmokeStale()) return;
       const errObj = ev && ev.error ? ev.error : ev;
       const sessionRecordsCrash =
         Boolean(state.session) && typeof state.session.recordGpuValidationError === 'function';
@@ -1085,7 +1228,7 @@ export function createRuntimeLaunchers({
     if (device.lost && typeof device.lost.then === 'function') {
       device.lost
         .then((info) => {
-          if (deviceStopped || state.destroyed) return;
+          if (isSmokeStale()) return;
           if (info && info.reason === 'destroyed') return;
           crashReporter.recordError('webgpu_device_lost', info || 'WebGPU device lost', {
             source: 'smokeDemo',
@@ -1155,12 +1298,20 @@ export function createRuntimeLaunchers({
       throw smokeInitErr;
     }
 
+    let smokeStopped = false;
     return {
       mode: SESSION_MODE.SMOKE,
       runner,
       adapter,
       device,
       stop() {
+        if (smokeStopped) {
+          return;
+        }
+        smokeStopped = true;
+        if (launchGen === smokeLaunchGen) {
+          smokeLaunchGen += 1;
+        }
         cleanupDeviceListeners();
         if (!runner.destroyed) {
           runner.destroy();

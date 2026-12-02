@@ -15,13 +15,15 @@ import {
 export const DEFAULT_MAX_DEVICE_PIXEL_RATIO = 2;
 
 export function resolveViewportMetrics(canvas, windowObj, overrides = {}) {
-  const maxDpr = isPositiveFinite(overrides.maxDevicePixelRatio)
-    ? overrides.maxDevicePixelRatio
+  const opts = overrides && typeof overrides === 'object' ? overrides : {};
+  // Enforce 100% lossless canvas/DPR invariant: never downscale below 1.0x native CSS resolution.
+  const maxDpr = isPositiveFinite(opts.maxDevicePixelRatio)
+    ? Math.max(1, opts.maxDevicePixelRatio)
     : DEFAULT_MAX_DEVICE_PIXEL_RATIO;
-  const dpr = isPositiveFinite(overrides.devicePixelRatio)
-    ? overrides.devicePixelRatio
+  const dpr = isPositiveFinite(opts.devicePixelRatio)
+    ? Math.max(1, opts.devicePixelRatio)
     : isPositiveFinite(windowObj && windowObj.devicePixelRatio)
-      ? Math.min(windowObj.devicePixelRatio, maxDpr)
+      ? Math.max(1, Math.min(windowObj.devicePixelRatio, maxDpr))
       : 1;
 
   const isHtmlDefaultCanvasSize = Boolean(
@@ -32,8 +34,8 @@ export function resolveViewportMetrics(canvas, windowObj, overrides = {}) {
       canvas.height === 150
   );
 
-  const width = isPositiveFinite(overrides.width)
-    ? overrides.width
+  const width = isPositiveFinite(opts.width)
+    ? opts.width
     : isPositiveFinite(canvas && canvas.clientWidth)
       ? canvas.clientWidth
       : !isHtmlDefaultCanvasSize && isPositiveFinite(canvas && canvas.width)
@@ -44,8 +46,8 @@ export function resolveViewportMetrics(canvas, windowObj, overrides = {}) {
             ? canvas.width
             : DEFAULT_VIEWPORT_WIDTH;
 
-  const height = isPositiveFinite(overrides.height)
-    ? overrides.height
+  const height = isPositiveFinite(opts.height)
+    ? opts.height
     : isPositiveFinite(canvas && canvas.clientHeight)
       ? canvas.clientHeight
       : !isHtmlDefaultCanvasSize && isPositiveFinite(canvas && canvas.height)
@@ -160,9 +162,9 @@ export function resolveDisplayBounds(params = {}) {
     }
     if (isPositiveFinite(explicit.maxDisplayWidth) && isPositiveFinite(explicit.maxDisplayHeight)) {
       const explicitDpr = isPositiveFinite(explicit.devicePixelRatio)
-        ? explicit.devicePixelRatio
+        ? Math.max(1, explicit.devicePixelRatio)
         : isPositiveFinite(explicit.dpr)
-          ? explicit.dpr
+          ? Math.max(1, explicit.dpr)
           : 1;
       const maxW = Math.max(1, Math.round(explicit.maxDisplayWidth));
       const maxH = Math.max(1, Math.round(explicit.maxDisplayHeight));
@@ -246,7 +248,9 @@ export function resolveDisplayBounds(params = {}) {
         : windowObj && isPositiveFinite(windowObj.devicePixelRatio)
           ? windowObj.devicePixelRatio
           : 1;
-    dpr = isPositiveFinite(rawDpr) ? rawDpr : 1;
+    dpr = isPositiveFinite(rawDpr) ? Math.max(1, rawDpr) : 1;
+  } else {
+    dpr = Math.max(1, dpr);
   }
 
   if (api && typeof api.computeDisplayNativeBounds === 'function') {
@@ -319,9 +323,9 @@ export function toCloneablePerfProfile(profile, displayBounds = null) {
     gcDeferFrames: profile.gcDeferFrames,
     ioSlabCacheBytes: profile.ioSlabCacheBytes,
     ioMaxConcurrentLanes: profile.ioMaxConcurrentLanes,
-    // Always preserve full visual quality (lossless textureMipCap: 0).
+    // Always preserve 100% lossless visual quality (textureMipCap: 0, dprCap: null).
     textureMipCap: 0,
-    dprCap: profile.dprCap ?? null,
+    dprCap: null,
     preserveFullQuality: true,
     clampToDisplayResolution: profile.clampToDisplayResolution !== false,
     clampToDisplayNative: profile.clampToDisplayNative !== false,
@@ -431,6 +435,7 @@ export function resolveBootstrapPerfProfile(params = {}) {
     resolveInput.overrides = {
       ...explicitProfile,
       textureMipCap: 0,
+      dprCap: null,
       preserveFullQuality: true,
     };
   } else if (typeof bootstrapOpts.quality === 'string') {
@@ -685,6 +690,10 @@ export function createDisplayAndPerfController({
     return state.activeDisplayBounds;
   }
 
+  const effectiveMaxDevicePixelRatio = isPositiveFinite(maxDevicePixelRatio)
+    ? Math.max(1, maxDevicePixelRatio)
+    : DEFAULT_MAX_DEVICE_PIXEL_RATIO;
+
   function resize(nextWidth, nextHeight, nextDpr) {
     if (state.destroyed) {
       return false;
@@ -693,28 +702,64 @@ export function createDisplayAndPerfController({
       return false;
     }
 
+    // Never downscale canvas resolution below 1.0x native CSS pixels.
     const resolvedDpr = isPositiveFinite(nextDpr)
-      ? nextDpr
+      ? Math.max(1, nextDpr)
       : isPositiveFinite(windowObj && windowObj.devicePixelRatio)
-        ? Math.min(windowObj.devicePixelRatio, maxDevicePixelRatio)
-        : state.viewportDpr;
+        ? Math.max(1, Math.min(windowObj.devicePixelRatio, effectiveMaxDevicePixelRatio))
+        : Math.max(1, isPositiveFinite(state.viewportDpr) ? state.viewportDpr : 1);
 
     state.viewportWidth = nextWidth;
     state.viewportHeight = nextHeight;
     state.viewportDpr = resolvedDpr;
 
     let handled = false;
-    if (state.activeSmokeRunner && !state.activeSmokeRunner.destroyed) {
-      handled = state.activeSmokeRunner.resize(nextWidth, nextHeight, resolvedDpr);
-    } else if (state.activeWasmHandle) {
-      handled = state.activeWasmHandle.resize(nextWidth, nextHeight, resolvedDpr);
+    try {
+      if (state.activeSmokeRunner && !state.activeSmokeRunner.destroyed) {
+        handled = state.activeSmokeRunner.resize(nextWidth, nextHeight, resolvedDpr);
+      } else if (state.activeWasmHandle) {
+        handled = state.activeWasmHandle.resize(nextWidth, nextHeight, resolvedDpr);
+      }
+    } catch {
+      handled = false;
     }
-    syncDisplayBoundsFromWindow(isPositiveFinite(nextDpr) ? nextDpr : undefined);
+    syncDisplayBoundsFromWindow(isPositiveFinite(nextDpr) ? Math.max(1, nextDpr) : undefined);
     return handled;
   }
 
   let resizeListenerAttached = false;
+  let fullscreenListenerAttached = false;
+  let fullscreenTarget = null;
+  let fullscreenRafId = null;
   let canvasResizeObserver = null;
+  let observedCanvas = null;
+
+  function readDimensionsFromResizeEntries(entries, targetCanvas) {
+    if (!Array.isArray(entries) || entries.length === 0) {
+      return null;
+    }
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      const entry = entries[i];
+      if (!entry || typeof entry !== 'object') {
+        continue;
+      }
+      if (targetCanvas && entry.target && entry.target !== targetCanvas) {
+        continue;
+      }
+      const boxList = entry.contentBoxSize;
+      if (boxList) {
+        const box = Array.isArray(boxList) ? boxList[0] : boxList;
+        if (box && isPositiveFinite(box.inlineSize) && isPositiveFinite(box.blockSize)) {
+          return { width: box.inlineSize, height: box.blockSize };
+        }
+      }
+      const rect = entry.contentRect;
+      if (rect && isPositiveFinite(rect.width) && isPositiveFinite(rect.height)) {
+        return { width: rect.width, height: rect.height };
+      }
+    }
+    return null;
+  }
 
   const measureAndResizeViewport = () => {
     if (state.destroyed) return;
@@ -738,14 +783,136 @@ export function createDisplayAndPerfController({
     measureAndResizeViewport();
   };
 
+  // Prefer ResizeObserverEntry dimensions directly to avoid forced synchronous layout
+  // reflows (`clientWidth`/`clientHeight`) inside ResizeObserver callbacks.
+  const onResizeObserver = (entries) => {
+    if (state.destroyed) return;
+    const entryDims = readDimensionsFromResizeEntries(entries, state.canvas);
+    if (entryDims) {
+      resize(entryDims.width, entryDims.height);
+      return;
+    }
+    measureAndResizeViewport();
+  };
+
+  const cancelPendingFullscreenRaf = () => {
+    if (fullscreenRafId === null) {
+      return;
+    }
+    const id = fullscreenRafId;
+    fullscreenRafId = null;
+    const cancelFn =
+      (options && typeof options.cancelRaf === 'function' && options.cancelRaf) ||
+      (windowObj && typeof windowObj.cancelAnimationFrame === 'function'
+        ? windowObj.cancelAnimationFrame.bind(windowObj)
+        : null);
+    if (cancelFn) {
+      try {
+        cancelFn(id);
+      } catch {
+        // Ignore rAF cancellation errors.
+      }
+    }
+  };
+
+  const onFullscreenChange = () => {
+    if (state.destroyed) return;
+    const rafFn =
+      options && options.coalesceFullscreenResize === false
+        ? null
+        : (options && typeof options.raf === 'function' && options.raf) ||
+          (windowObj && typeof windowObj.requestAnimationFrame === 'function'
+            ? windowObj.requestAnimationFrame.bind(windowObj)
+            : null);
+    if (rafFn) {
+      if (fullscreenRafId !== null) {
+        return;
+      }
+      try {
+        fullscreenRafId = rafFn(() => {
+          fullscreenRafId = null;
+          if (!state.destroyed) {
+            measureAndResizeViewport();
+          }
+        });
+        return;
+      } catch {
+        fullscreenRafId = null;
+      }
+    }
+    measureAndResizeViewport();
+  };
+
+  function reobserveCanvas(nextCanvas, prevCanvas = observedCanvas) {
+    if (state.destroyed || !canvasResizeObserver) {
+      return;
+    }
+    const targetNext = nextCanvas || state.canvas;
+    if (prevCanvas && prevCanvas !== targetNext && typeof canvasResizeObserver.unobserve === 'function') {
+      try {
+        canvasResizeObserver.unobserve(prevCanvas);
+      } catch {
+        // Ignore ResizeObserver unobserve errors.
+      }
+    }
+    if (targetNext && typeof targetNext === 'object' && typeof canvasResizeObserver.observe === 'function') {
+      try {
+        canvasResizeObserver.observe(targetNext);
+        observedCanvas = targetNext;
+      } catch {
+        observedCanvas = null;
+      }
+    }
+  }
+
+  function registerCanvasHook() {
+    if (state && typeof state === 'object') {
+      try {
+        const existingCanvasHooks = Array.isArray(state._onCanvasReplaced)
+          ? state._onCanvasReplaced
+          : [];
+        if (!existingCanvasHooks.includes(reobserveCanvas)) {
+          existingCanvasHooks.push(reobserveCanvas);
+        }
+        Object.defineProperty(state, '_onCanvasReplaced', {
+          value: existingCanvasHooks,
+          configurable: true,
+          writable: true,
+          enumerable: false,
+        });
+      } catch {
+        // Ignore frozen or non-extensible state objects in tests.
+      }
+    }
+  }
+
   function attachResizeListeners() {
     if (state.destroyed) {
       return;
     }
     detachResizeListeners();
+    registerCanvasHook();
     if (options.autoResize !== false && isEventTargetLike(windowObj)) {
-      windowObj.addEventListener('resize', onWindowResize, { passive: true });
-      resizeListenerAttached = true;
+      try {
+        windowObj.addEventListener('resize', onWindowResize, { passive: true });
+        resizeListenerAttached = true;
+      } catch {
+        resizeListenerAttached = false;
+      }
+    }
+
+    const docCandidate =
+      (options && options.documentObj) ||
+      (windowObj && typeof windowObj === 'object' ? windowObj.document : null);
+    if (options.autoResize !== false && isEventTargetLike(docCandidate)) {
+      try {
+        docCandidate.addEventListener('fullscreenchange', onFullscreenChange, { passive: true });
+        fullscreenTarget = docCandidate;
+        fullscreenListenerAttached = true;
+      } catch {
+        fullscreenTarget = null;
+        fullscreenListenerAttached = false;
+      }
     }
 
     const ResizeObserverCtor =
@@ -760,20 +927,24 @@ export function createDisplayAndPerfController({
       typeof state.canvas === 'object'
     ) {
       try {
-        canvasResizeObserver = new ResizeObserverCtor(onWindowResize);
+        canvasResizeObserver = new ResizeObserverCtor(onResizeObserver);
         if (typeof canvasResizeObserver.observe === 'function') {
           canvasResizeObserver.observe(state.canvas);
+          observedCanvas = state.canvas;
         }
       } catch {
         canvasResizeObserver = null;
+        observedCanvas = null;
       }
     }
   }
 
   function detachResizeListeners() {
+    cancelPendingFullscreenRaf();
     if (canvasResizeObserver) {
       const observer = canvasResizeObserver;
       canvasResizeObserver = null;
+      observedCanvas = null;
       try {
         if (typeof observer.disconnect === 'function') {
           observer.disconnect();
@@ -783,9 +954,35 @@ export function createDisplayAndPerfController({
       }
     }
 
+    if (fullscreenListenerAttached && fullscreenTarget && isEventTargetLike(fullscreenTarget)) {
+      const target = fullscreenTarget;
+      fullscreenListenerAttached = false;
+      fullscreenTarget = null;
+      try {
+        target.removeEventListener('fullscreenchange', onFullscreenChange);
+      } catch {
+        // Ignore fullscreenchange listener removal errors.
+      }
+    }
+
     if (resizeListenerAttached && isEventTargetLike(windowObj)) {
       resizeListenerAttached = false;
-      windowObj.removeEventListener('resize', onWindowResize);
+      try {
+        windowObj.removeEventListener('resize', onWindowResize);
+      } catch {
+        // Ignore resize listener removal errors.
+      }
+    }
+
+    if (state && typeof state === 'object' && Array.isArray(state._onCanvasReplaced)) {
+      try {
+        const idx = state._onCanvasReplaced.indexOf(reobserveCanvas);
+        if (idx !== -1) {
+          state._onCanvasReplaced.splice(idx, 1);
+        }
+      } catch {
+        // Ignore frozen state objects.
+      }
     }
   }
 
@@ -795,7 +992,9 @@ export function createDisplayAndPerfController({
     setPerfProfile,
     setDisplayBounds,
     resize,
+    reobserveCanvas,
     attachResizeListeners,
     detachResizeListeners,
+    destroy: detachResizeListeners,
   };
 }
