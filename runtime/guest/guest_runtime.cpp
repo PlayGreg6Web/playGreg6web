@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "os/guest_window.h"
 #include "os/os_shim.h"
 #include "os/win32_kernel.h"
 
@@ -73,6 +74,7 @@ constexpr SyntheticSnapshot kEmptySyntheticSnapshot{nullptr, 1};
 // function-local static init guards.
 struct alignas(64) HotDispatchGlobals {
     std::atomic<DispatchObserver> observer{nullptr};
+    std::atomic<const DispatchFilter*> filter{nullptr};
     std::atomic<uint64_t> generation{1};  // 0 marks an empty/invalidated L1 cache
     std::atomic<const SyntheticSnapshot*> synthetic_snapshot{&kEmptySyntheticSnapshot};
     std::atomic<bool> cache_enabled{true};
@@ -159,6 +161,33 @@ static_assert(std::is_trivially_default_constructible_v<DispatchL1Cache>, "zero-
 static_assert(std::is_trivially_destructible_v<DispatchL1Cache>, "safe during thread exit");
 
 thread_local DispatchL1Cache t_l1_dispatch_cache;
+
+// Entry ring and untold count a dispatch filter keeps per thread (see DispatchFilter).
+struct DispatchEntryRing {
+    uint64_t count;    // dispatches written since the last restart
+    uint32_t untold;   // unobserved lifted dispatches not yet handed to the filter's tick
+    DispatchEntry entries[kDispatchEntryRing];
+};
+static_assert((kDispatchEntryRing & (kDispatchEntryRing - 1)) == 0, "ring index is a mask");
+static_assert(std::is_trivially_destructible_v<DispatchEntryRing>, "safe during thread exit");
+
+thread_local DispatchEntryRing t_dispatch_entries;
+
+// The filtered dispatch: records the entry, then true when the observer can be skipped (a lifted
+// target that is not watched). The return address is read like the callee's `ret` reads it.
+inline bool filter_dispatch(const DispatchFilter& filter, const GuestState* state, uint64_t target) {
+    DispatchEntryRing& ring = t_dispatch_entries;
+    DispatchEntry& e = ring.entries[ring.count++ & (kDispatchEntryRing - 1)];
+    e.target = target;
+    e.rcx = state->gpr[GuestReg::Rcx];
+    e.rdx = state->gpr[GuestReg::Rdx];
+    const void* top = os::guest_window::translate(state->gpr[GuestReg::Rsp]);
+    e.return_address = 0;
+    if (top != nullptr) {
+        std::memcpy(&e.return_address, top, sizeof(e.return_address));
+    }
+    return !is_synthetic_address(target) && !filter.watches(target);
+}
 
 inline size_t dispatch_l1_index(uint64_t va) noexcept {
     // Lifted functions (16-byte aligned) and synthetic addresses (stride 16) vary from bit 4 up;
@@ -737,6 +766,36 @@ DispatchObserver set_dispatch_observer(DispatchObserver observer) {
     return g_hot.observer.exchange(observer, std::memory_order_acq_rel);
 }
 
+const DispatchFilter* set_dispatch_filter(const DispatchFilter* filter) {
+    return g_hot.filter.exchange(filter, std::memory_order_acq_rel);
+}
+
+uint32_t take_untold_dispatches() {
+    DispatchEntryRing& ring = t_dispatch_entries;
+    const uint32_t n = ring.untold;
+    ring.untold = 0;
+    return n;
+}
+
+size_t recent_dispatch_entries(DispatchEntry* out) {
+    const DispatchEntryRing& ring = t_dispatch_entries;
+    const uint64_t n = std::min<uint64_t>(ring.count, kDispatchEntryRing);
+    for (uint64_t k = ring.count - n; k < ring.count; ++k) {
+        *out++ = ring.entries[k & (kDispatchEntryRing - 1)];
+    }
+    return static_cast<size_t>(n);
+}
+
+void restart_dispatch_entries(bool keep_latest) {
+    DispatchEntryRing& ring = t_dispatch_entries;
+    if (keep_latest && ring.count != 0) {
+        ring.entries[0] = ring.entries[(ring.count - 1) & (kDispatchEntryRing - 1)];
+        ring.count = 1;
+    } else {
+        ring.count = 0;
+    }
+}
+
 bool set_dispatch_cache_enabled(bool enabled) {
     const bool previous = g_hot.cache_enabled.exchange(enabled, std::memory_order_acq_rel);
     invalidate_dispatch_caches();  // a disabled cache must not keep serving old fills
@@ -908,6 +967,7 @@ void reset_guest_runtime() {
     reg.proc_to_synthetic.clear();
     reg.fault_handler.store(nullptr, std::memory_order_release);
     g_hot.observer.store(nullptr, std::memory_order_release);
+    g_hot.filter.store(nullptr, std::memory_order_release);
     invalidate_dispatch_caches();
 }
 
@@ -926,7 +986,14 @@ PG6_GUEST_HELPER void __playgta6_indirect_call(GuestState* state, uint64_t targe
     state->rip = target;
     if (guest::DispatchObserver observer =
             guest::g_hot.observer.load(std::memory_order_acquire)) [[unlikely]] {
-        observer(state, target);
+        const guest::DispatchFilter* filter = guest::g_hot.filter.load(std::memory_order_acquire);
+        if (filter == nullptr || !guest::filter_dispatch(*filter, state, target)) {
+            observer(state, target);
+        } else if (++guest::t_dispatch_entries.untold >= guest::kDispatchTickBatch) {
+            const uint32_t n = guest::t_dispatch_entries.untold;
+            guest::t_dispatch_entries.untold = 0;
+            filter->tick(state, target, n);
+        }
     }
     // Fast path: inline 256-slot L1 TLS cache validated by a single generation comparison.
     const uint64_t generation = guest::g_hot.generation.load(std::memory_order_acquire);

@@ -231,6 +231,43 @@ size_t format_fault(const FaultInfo& info, char* buffer, size_t size);
 using DispatchObserver = void (*)(GuestState* state, uint64_t target);
 DispatchObserver set_dispatch_observer(DispatchObserver observer);
 
+// One dispatch of the entry ring a dispatch filter keeps: target, the guest return address read
+// at [rsp], and rcx / rdx.
+struct DispatchEntry {
+    uint64_t target = 0;
+    uint64_t return_address = 0;
+    uint64_t rcx = 0;
+    uint64_t rdx = 0;
+};
+constexpr size_t kDispatchEntryRing = 64;   // entries kept per thread
+constexpr uint32_t kDispatchTickBatch = 256;  // unobserved lifted dispatches per tick
+
+// Optional filter in front of the observer, for observers that look at a few lifted addresses,
+// not at every call. With a filter set, __playgta6_indirect_call writes each dispatch into the
+// thread's entry ring itself and runs the observer only for synthetic targets (imports, host
+// callables) and lifted targets whose watch bit is set (a 4096-bit Bloom filter: false positives
+// reach the observer, no false negatives). Any other lifted dispatch is only counted; `tick` gets
+// the count every kDispatchTickBatch of them (run bounds, dispatch totals). `tick` may leave like
+// the observer. The filter must stay alive while set; nullptr: the observer sees every dispatch.
+struct DispatchFilter {
+    static constexpr size_t kWatchBits = 4096;
+    uint64_t watch[kWatchBits / 64] = {};
+    void (*tick)(GuestState* state, uint64_t target, uint32_t dispatches) = nullptr;
+
+    static size_t watch_bit(uint64_t va) noexcept { return ((va >> 4) ^ (va >> 16)) & (kWatchBits - 1); }
+    void add_watch(uint64_t va) noexcept { watch[watch_bit(va) >> 6] |= uint64_t{1} << (watch_bit(va) & 63); }
+    bool watches(uint64_t va) const noexcept { return (watch[watch_bit(va) >> 6] >> (watch_bit(va) & 63)) & 1u; }
+};
+const DispatchFilter* set_dispatch_filter(const DispatchFilter* filter);
+
+// This thread's lifted dispatches counted by the filter but not yet handed to `tick`; resets it.
+uint32_t take_untold_dispatches();
+// This thread's entry ring, oldest first (at most kDispatchEntryRing). Returns the count.
+size_t recent_dispatch_entries(DispatchEntry* out);
+// Empties this thread's entry ring; with `keep_latest` the newest entry (the dispatch in
+// progress) stays.
+void restart_dispatch_entries(bool keep_latest);
+
 // Per-thread dispatch cache (see "Dispatch" above). On by default; turning it off (benchmarks,
 // A/B runs) invalidates every thread's entries and stops new fills. Returns the previous setting.
 bool set_dispatch_cache_enabled(bool enabled);

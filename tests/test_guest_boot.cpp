@@ -2907,18 +2907,26 @@ void test_lockfree_callable_fast_table_and_boot_options_edge_cases() {
     CHECK(!apply_boot_options_json("[1,2,3]", cfg));
 }
 
-// Lean dispatch observer: with no per-call consumer on (fault record off, no indirect-target
-// recording, wall bound or event trace) a lifted target is only counted and checked
-// against the stop bounds. Counts, limits and the import statistics must not change; every
+// Lean dispatch observer: with no per-call consumer on (fault record off or kept by the runtime's
+// dispatch filter, no indirect-target recording, wall bound or event trace) a lifted target is
+// only counted and checked against the stop bounds. Counts, limits and the import statistics must not change; every
 // consumer switches the lean path off.
 void test_lean_dispatch_observer() {
-    // Consumers on (the default fault record): full path.
+    // The default fault record: the runtime filters lifted dispatches and keeps the entry ring,
+    // the observer takes its lean path for the lifted targets it still sees.
     {
         g_o42 = O42Observed{};
         const Run run = boot_scenario(Scenario::O42PostPresentBatch);
-        CHECK(!g_o42.lean_observer);
+        CHECK(g_o42.lean_observer);
         CHECK(run.result.stats.dispatches == 606);
         CHECK(!dispatch_observer_lean());  // hooks removed after the run
+    }
+    // An exact dispatch bound needs every call: full path with the fault record on.
+    {
+        g_o42 = O42Observed{};
+        const Run run = boot_scenario(Scenario::O42PostPresentBatch, [](BootConfig& cfg) { cfg.max_dispatches = 100000; });
+        CHECK(!g_o42.lean_observer);
+        CHECK(run.result.stats.dispatches == 606);
     }
     // Consumers off: lean path, same counters and import statistics.
     {

@@ -1058,6 +1058,72 @@ void test_l1_dispatch_cache_and_observer() {
     reset_guest_runtime();
 }
 
+// Dispatch filter: unwatched lifted targets skip the observer (counted, ticked every
+// kDispatchTickBatch), synthetic and watched targets reach it; every dispatch lands in the ring
+// with the return address at [rsp].
+thread_local uint64_t t_tick_calls = 0;
+thread_local uint64_t t_tick_dispatches = 0;
+
+void counting_tick(GuestState*, uint64_t, uint32_t dispatches) {
+    ++t_tick_calls;
+    t_tick_dispatches += dispatches;
+}
+
+void test_dispatch_filter() {
+    reset_guest_runtime();
+    set_fault_handler(throwing_handler);
+    static const LiftedFunctionEntry table[] = {{kCacheBase + 0x5000, cache_fn_a}, {kCacheBase + 0x6000, cache_fn_b}};
+    CHECK(register_lifted_functions(table));
+    const uint64_t host_va = register_host_callable(cache_thunk, "filter_host");
+    CHECK(host_va != 0);
+
+    static DispatchFilter filter;
+    filter = DispatchFilter{};
+    filter.tick = counting_tick;
+    filter.add_watch(kCacheBase + 0x6000);
+    CHECK(filter.watches(kCacheBase + 0x6000));
+    CHECK(set_dispatch_observer(counting_observer) == nullptr);
+    CHECK(set_dispatch_filter(&filter) == nullptr);
+    restart_dispatch_entries(false);
+    (void)take_untold_dispatches();
+    t_observer_calls = 0;
+    t_tick_calls = 0;
+    t_tick_dispatches = 0;
+
+    // The return address sits at [rsp] in host memory reached through the guest base.
+    alignas(8) static uint64_t stack_slot = 0x1400010ABull;
+    GuestState state{};
+    state.gpr[GuestReg::Rsp] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&stack_slot)) - __playgta6_guest_base;
+    state.gpr[GuestReg::Rcx] = 0x11;
+    for (uint32_t i = 0; i < kDispatchTickBatch + 3; ++i) {
+        g_indirect_call(&state, kCacheBase + 0x5000);
+    }
+    CHECK(t_observer_calls == 0);
+    CHECK(t_tick_calls == 1 && t_tick_dispatches == kDispatchTickBatch);
+    g_indirect_call(&state, kCacheBase + 0x6000);  // watched
+    g_indirect_call(&state, host_va);              // synthetic
+    CHECK(t_observer_calls == 2 && t_observer_last_target == host_va);
+    CHECK(take_untold_dispatches() == 3);
+    CHECK(take_untold_dispatches() == 0);
+
+    DispatchEntry entries[kDispatchEntryRing];
+    CHECK(recent_dispatch_entries(entries) == kDispatchEntryRing);
+    CHECK(entries[kDispatchEntryRing - 1].target == host_va);
+    CHECK(entries[kDispatchEntryRing - 2].target == kCacheBase + 0x6000);
+    CHECK(entries[0].target == kCacheBase + 0x5000);
+    CHECK(entries[0].return_address == 0x1400010ABull && entries[0].rcx == 0x11);
+    restart_dispatch_entries(true);
+    CHECK(recent_dispatch_entries(entries) == 1 && entries[0].target == host_va);
+
+    // Without the filter the observer sees every dispatch again and the ring stays put.
+    CHECK(set_dispatch_filter(nullptr) == &filter);
+    g_indirect_call(&state, kCacheBase + 0x5000);
+    CHECK(t_observer_calls == 3);
+    CHECK(recent_dispatch_entries(entries) == 1);
+    CHECK(set_dispatch_observer(nullptr) == counting_observer);
+    reset_guest_runtime();
+}
+
 void test_describe_synthetic_bounds_and_concurrency() {
     reset_guest_runtime();
     set_fault_handler(throwing_handler);
@@ -1279,6 +1345,7 @@ int main() {
     test_dispatch_cache_collisions();
     test_dispatch_cache_concurrent_invalidation();
     test_l1_dispatch_cache_and_observer();
+    test_dispatch_filter();
     test_describe_synthetic_bounds_and_concurrency();
     test_call_guest_inline_and_overflow_stack_args();
 

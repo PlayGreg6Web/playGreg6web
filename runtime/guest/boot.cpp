@@ -555,6 +555,11 @@ struct BootState {
     // target (not a probe address) only has its dispatch counted and the stop bounds checked. Set
     // by install_hooks.
     std::atomic<bool> lean_observer{false};
+    // The runtime filters lifted dispatches for the observer (see observer_filters_lifted): it
+    // keeps the entry ring itself and only watched lifted targets reach the observer. Set by
+    // install_hooks.
+    std::atomic<bool> filtered_observer{false};
+    DispatchFilter dispatch_filter;  // the filter while filtered_observer is set
     std::atomic<uint64_t> generation{1}; // bumped on every reset_boot()
     VirtualMemoryArena* arena = nullptr;
 
@@ -757,6 +762,7 @@ struct ThreadLocalObserver {
 
     void flush_dispatches() noexcept {
         flush_indirect_targets();
+        dispatch_pending += take_untold_dispatches();
         if (dispatch_pending != 0) {
             if (dispatch_target && dispatch_target->active.load(std::memory_order_relaxed)) {
                 dispatch_target->dispatches.fetch_add(dispatch_pending, std::memory_order_relaxed);
@@ -794,6 +800,8 @@ struct ThreadLocalObserver {
 thread_local ThreadLocalObserver t_observer;
 
 void bind_thread_observer(BootState& b) {
+    // Lifted dispatches the runtime counted before this thread's first observed call of the run.
+    const uint32_t untold = take_untold_dispatches();
     t_observer.flush_dispatches();
     std::lock_guard<std::mutex> lock(b.mutex);
     const uint64_t gen = b.generation.load(std::memory_order_acquire);
@@ -808,9 +816,11 @@ void bind_thread_observer(BootState& b) {
     }
     b.thread_slots.push_back(t_observer.slot);
     t_observer.generation = gen;
+    t_observer.dispatch_pending = untold;
     t_last_import = -1;
     t_last_import_seq = 0;
     t_dispatch_count = 0;
+    restart_dispatch_entries(true);  // bound from inside a dispatch: it stays the first entry
 }
 
 uint64_t current_dispatches(BootState& b) {
@@ -1314,9 +1324,18 @@ void capture_fault(const char* kind, GuestState* state, uint64_t va, uint64_t de
             r.draws_per_frame = b.present_samples.last().draws;
         }
     }
-    const uint64_t count = b.fault_record ? std::min<uint64_t>(t_dispatch_count, kDispatchRing) : 0;
-    for (uint64_t k = t_dispatch_count - count; k < t_dispatch_count; ++k) {
-        r.recent_dispatches.push_back(t_dispatch_ring[k % kDispatchRing]);
+    if (b.fault_record && b.filtered_observer.load(std::memory_order_relaxed)) {
+        DispatchEntry entries[kDispatchEntryRing];
+        const size_t n = recent_dispatch_entries(entries);
+        for (size_t i = 0; i < n; ++i) {
+            r.recent_dispatches.push_back(
+                DispatchRecord{entries[i].target, entries[i].return_address, entries[i].rcx, entries[i].rdx});
+        }
+    } else {
+        const uint64_t count = b.fault_record ? std::min<uint64_t>(t_dispatch_count, kDispatchRing) : 0;
+        for (uint64_t k = t_dispatch_count - count; k < t_dispatch_count; ++k) {
+            r.recent_dispatches.push_back(t_dispatch_ring[k % kDispatchRing]);
+        }
     }
     if (g_fault_hook != nullptr && b.fault_record) {
         g_fault_hook(fault_record_json(r));
@@ -1900,6 +1919,32 @@ bool observer_is_lean(const BootState& b) {
     return !b.fault_record && !b.indirect_log && b.max_wall_ms == 0 && !os::win32::event_trace_any();
 }
 
+// True when lifted dispatches need no observer call each: the runtime then keeps the fault
+// record's entry ring itself, counts the dispatches and hands them over in batches (exact
+// dispatch bounds, the wall bound, indirect-target recording, the event trace and --probe guest
+// probes still see every call). Bink exports and audio probes are watched addresses.
+bool observer_filters_lifted(const BootState& b) {
+    return !b.indirect_log && b.max_wall_ms == 0 && b.max_dispatches == 0 && !os::win32::event_trace_any() &&
+           !b.guest_probes.active();
+}
+
+// The filter's batch of unobserved lifted dispatches: counted, then the stop bounds.
+void boot_dispatch_tick(GuestState* state, uint64_t target, uint32_t dispatches) {
+    BootState& b = boot();
+    if (!b.running.load(std::memory_order_relaxed)) {
+        return;
+    }
+    ThreadLocalObserver& obs = t_observer;
+    if (obs.generation != b.generation.load(std::memory_order_acquire)) {
+        bind_thread_observer(b);
+    }
+    obs.dispatch_pending += dispatches;
+    if (obs.dispatch_pending >= kDispatchBatchSize) {
+        obs.flush_dispatches();
+    }
+    check_dispatch_limits(b, state, target);
+}
+
 void boot_dispatch_observer(GuestState* state, uint64_t target) {
     BootState& b = boot();
     if (!b.running.load(std::memory_order_relaxed)) {
@@ -1947,11 +1992,12 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
     {
         // With the fault record off only the latest slot is kept (event-trace caller / import
         // return address), so the write cost stays one slot.
-        if (!b.fault_record) {
+        // With the filter the runtime keeps the ring (this dispatch is already in it).
+        const bool own_ring = b.fault_record && !b.filtered_observer.load(std::memory_order_relaxed);
+        if (!own_ring) {
             dispatch_count = 1;
         }
-        DispatchRecord& d = b.fault_record ? t_dispatch_ring[dispatch_count++ % kDispatchRing]
-                                           : t_dispatch_ring[0];
+        DispatchRecord& d = own_ring ? t_dispatch_ring[dispatch_count++ % kDispatchRing] : t_dispatch_ring[0];
         d.target = target;
         d.rcx = state->gpr[GuestReg::Rcx];
         d.rdx = state->gpr[GuestReg::Rdx];
@@ -2399,7 +2445,20 @@ void install_hooks() {
     os::win32::set_event_trace_caller(&boot_current_guest_caller);
     os::win32::set_wait_diag_hooks(&guest_symbol_text, &elapsed_ms);
     b.previous_fault_handler = set_fault_handler(&boot_fault_handler);
-    b.lean_observer.store(observer_is_lean(b), std::memory_order_relaxed);
+    const bool filtered = observer_filters_lifted(b);
+    b.filtered_observer.store(filtered, std::memory_order_relaxed);
+    b.lean_observer.store(filtered || observer_is_lean(b), std::memory_order_relaxed);
+    if (filtered) {
+        b.dispatch_filter = DispatchFilter{};
+        b.dispatch_filter.tick = &boot_dispatch_tick;
+        for (size_t i = 0; i < b.bink.size(); ++i) {
+            b.dispatch_filter.add_watch(b.bink.address(i));
+        }
+        for (size_t i = 0; i < b.audio_probes.size(); ++i) {
+            b.dispatch_filter.add_watch(b.audio_probes.address(i));
+        }
+        set_dispatch_filter(&b.dispatch_filter);
+    }
     b.previous_observer = set_dispatch_observer(&boot_dispatch_observer);
     b.previous_exit_hook = pg6_crt_set_exit_hook(&boot_exit_hook);
     os::win32::set_process_exit_handler(&boot_terminate_process_handler, nullptr);
@@ -2415,7 +2474,9 @@ void remove_hooks() {
     }
     set_fault_handler(b.previous_fault_handler);
     set_dispatch_observer(b.previous_observer);
+    set_dispatch_filter(nullptr);
     b.lean_observer.store(false, std::memory_order_relaxed);
+    b.filtered_observer.store(false, std::memory_order_relaxed);
     pg6_crt_set_exit_hook(b.previous_exit_hook);
     os::win32::set_process_exit_handler(nullptr, nullptr);
     os::win32::set_relaunch_prepare_hook(nullptr, nullptr);
@@ -5285,6 +5346,7 @@ void reset_boot() {
     t_last_import = -1;
     t_last_import_seq = 0;
     t_dispatch_count = 0;
+    restart_dispatch_entries(false);
     {
         std::lock_guard<std::mutex> lock(b.arena_mutex);
         b.arena_log.clear();
