@@ -28,7 +28,7 @@
                and passes them to `pack-rdna2 --only-hashes-file`.
   -SampleTypeHints  a run's `sample_type_hints.json` (native executor: integer views it bound as a dummy on a
                `texture_*<f32>` slot), passed to `pack-rdna2 --sample-type-hints`: those load-only slots become
-               `texture_*<u32|i32>` (#663).
+               `texture_*<u32|i32>` (#663). Several runs: merge them first (tools/merge_sample_type_hints.py).
   -Jobs        worker threads for `pack-rdna2 --jobs`. Default `0` uses all logical CPU cores (`[Environment]::ProcessorCount`).
   -Verify      after building, run the offline WGSL gate on the final pack (tools/check_shader_pack.py: naga parses and
                validates every module; counts by error class + sample hashes, no source) and write the report to

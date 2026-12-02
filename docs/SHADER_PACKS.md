@@ -40,6 +40,17 @@ A deeper or longer boot gives a dump with more stages: make a new one when the t
 (always on in the script) makes the new translation win every hash it has, so an old entry with more resolved bindings never
 hides a translator fix. The old pack must have its `.reflect.json` next to it.
 
+**Integer texture slots (#663).** The translator types every non-depth texture `f32`; a native run records each slot
+that met an integer view (bound as a zero dummy) in `<run dir>\sample_type_hints.json`. The loop: boot, merge the hints
+of every run so far, repack with them, boot again (it reaches further and records new slots), repeat until a run adds none.
+
+```powershell
+python tools/merge_sample_type_hints.py <run dir> <run dir> ... -o H:\pg6-hints\merged.json   # uint/sint conflicts: warned, skipped
+.\tools\build_shader_pack.ps1 -Dump ... -MergeWith ... -SampleTypeHints H:\pg6-hints\merged.json
+```
+
+Keep real hints files out of the repo (they name the title's shader hashes).
+
 ## What the tools do
 
 | Step | Tool | Flags that matter |
